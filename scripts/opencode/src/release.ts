@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { validateEvalSkipOverride, withOverrideNote } from "./nightly_release.ts";
 import { describeShaBinding } from "./release_binding.ts";
 
 export const CONTRACT_PATH = "deploy/contract.md";
@@ -1276,9 +1277,24 @@ export async function runPublishGitHub(opts: {
   owner: string;
   repo: string;
   sha: string;
+  override?: { actor: string; actorType?: string; reason: string; allowlist?: string };
   fetchImpl?: (input: string, init?: RequestInit) => Promise<Response>;
 }): Promise<void> {
   const { repoDir: root, apiUrl, token, owner, repo, sha, fetchImpl } = opts;
+  // An override fails before anything is tagged: a disallowed or bot actor,
+  // or a missing reason, throws here, ahead of every tag/release call.
+  let overrideNote: { actor: string; reason: string } | null = null;
+  if (opts.override) {
+    const checked = validateEvalSkipOverride({
+      skip: true,
+      actor: opts.override.actor,
+      actorType: opts.override.actorType,
+      allowlistRaw: opts.override.allowlist,
+      reason: opts.override.reason,
+    });
+    if (!checked.ok) throw new Error(checked.message);
+    if (checked.skipped) overrideNote = { actor: checked.actor ?? "", reason: checked.reason ?? "" };
+  }
   const plan = computeReleaseForSha(root, sha);
   const latest = latestSemverTag(root);
   if (plan?.bump === "reuse") {
@@ -1348,11 +1364,11 @@ export async function runPublishGitHub(opts: {
     repo,
     sha,
     version: plan.version,
-    body: plan.body,
+    body: overrideNote ? withOverrideNote(plan.body, overrideNote.actor, overrideNote.reason) : plan.body,
     fetchImpl,
   });
   console.log(
-    `Published ${plan.version} bump=${plan.bump} tagCreated=${result.tagCreated} releaseCreated=${result.releaseCreated}`
+    `Published ${plan.version} bump=${plan.bump}${overrideNote ? " override" : ""} tagCreated=${result.tagCreated} releaseCreated=${result.releaseCreated}`
   );
   if (latest && latest !== plan.version) {
     const tagCommit = peeledCommitForTag(root, latest);
@@ -1430,7 +1446,27 @@ async function main(args: string[]): Promise<void> {
     if (!repository?.includes("/")) throw new Error("GITHUB_REPOSITORY is required");
     if (!sha) throw new Error("GITHUB_SHA is required");
     const [owner, repo] = repository.split("/");
-    await runPublishGitHub({ repoDir: root, apiUrl, token, owner, repo, sha });
+    const overrideFlag = (flag: string): string | undefined => {
+      const idx = args.indexOf(flag);
+      return idx >= 0 && idx + 1 < args.length ? args[idx + 1] : undefined;
+    };
+    const overrideActor = overrideFlag("--override-actor");
+    const overrideReason = overrideFlag("--override-reason");
+    let override: { actor: string; actorType?: string; reason: string; allowlist?: string } | undefined;
+    if (overrideActor !== undefined || overrideReason !== undefined) {
+      if (!overrideActor || !overrideReason) {
+        throw new Error(
+          "publish-github --override-actor and --override-reason are both required for an override release"
+        );
+      }
+      override = {
+        actor: overrideActor,
+        actorType: overrideFlag("--override-actor-type"),
+        reason: overrideReason,
+        allowlist: overrideFlag("--override-allowlist"),
+      };
+    }
+    await runPublishGitHub({ repoDir: root, apiUrl, token, owner, repo, sha, override });
     return;
   }
   throw new Error(`Unknown command: ${command}`);

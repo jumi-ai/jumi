@@ -1544,6 +1544,104 @@ describe("publishGitHubRelease", () => {
   });
 });
 
+describe("publishGitHubRelease override", () => {
+  async function withHotfixRepo(run: (dir: string, head: string) => Promise<void>): Promise<void> {
+    await withRepo(
+      async (dir) => {
+        await mkdir(join(dir, "deploy"), { recursive: true });
+        await writeFile(join(dir, "deploy/contract.md"), BASE_CONTRACT);
+        git(["add", "deploy/contract.md"], dir);
+        git(["commit", "-m", "baseline"], dir);
+        git(["tag", "-a", "v1.0.0", "-m", "v1.0.0"], dir);
+        await writeFile(join(dir, "fix.txt"), "hotfix\n");
+        git(["add", "fix.txt"], dir);
+        git(["commit", "-m", "hotfix"], dir);
+      },
+      async (dir) => {
+        const head = spawnSync("git", ["rev-parse", "HEAD"], { cwd: dir, encoding: "utf8" }).stdout.trim();
+        await run(dir, head);
+      }
+    );
+  }
+
+  function overrideFetch(calls: { method: string; url: string; body?: unknown }[], known: { tagCommit: string }) {
+    return async (input: string, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      calls.push({ method, url, body });
+      const refMatch = /\/git\/ref\/tags\/(.+)$/.exec(url);
+      if (refMatch && method === "GET") {
+        // v1.0.1 is new; the v1.0.0 backfill finds its tag already in place.
+        if (refMatch[1] === "v1.0.1") return new Response("Not Found", { status: 404 });
+        return new Response(JSON.stringify({ object: { sha: known.tagCommit, type: "commit" } }), { status: 200 });
+      }
+      if (url.endsWith("/git/tags") && method === "POST") {
+        return new Response(JSON.stringify({ sha: "tagobj" }), { status: 201 });
+      }
+      if (url.endsWith("/git/refs") && method === "POST") return new Response("{}", { status: 201 });
+      const releaseMatch = /\/releases\/tags\/(.+)$/.exec(url);
+      if (releaseMatch && method === "GET") {
+        if (releaseMatch[1] === "v1.0.1") return new Response("Not Found", { status: 404 });
+        return new Response(JSON.stringify({ tag_name: releaseMatch[1] }), { status: 200 });
+      }
+      if (url.endsWith("/releases") && method === "POST") return new Response("{}", { status: 201 });
+      return new Response("unexpected", { status: 500 });
+    };
+  }
+
+  test("allowed actor with a reason releases, with the skip line first in the notes", async () => {
+    await withHotfixRepo(async (dir, head) => {
+      const tagCommit = spawnSync("git", ["rev-parse", "v1.0.0^{commit}"], {
+        cwd: dir,
+        encoding: "utf8",
+      }).stdout.trim();
+      const calls: { method: string; url: string; body?: unknown }[] = [];
+      await runPublishGitHub({
+        repoDir: dir,
+        apiUrl: "https://api.github.com",
+        token: "t",
+        owner: "jumi-ai",
+        repo: "jumi",
+        sha: head,
+        override: { actor: "kirmanak", reason: "hotfix for the outage" },
+        fetchImpl: overrideFetch(calls, { tagCommit }),
+      });
+      expect(calls.some((call) => call.method === "POST" && call.url.endsWith("/git/tags"))).toBe(true);
+      const created = calls.find((call) => call.method === "POST" && call.url.endsWith("/releases"));
+      expect(created?.body).toMatchObject({ tag_name: "v1.0.1" });
+      const notes = String((created?.body as { body?: string } | undefined)?.body ?? "");
+      expect(notes.startsWith("Evals skipped by @kirmanak: hotfix for the outage\n\n## GitOps")).toBe(true);
+    });
+  });
+
+  test("disallowed actor, bot actor, or missing reason fails with nothing tagged", async () => {
+    await withHotfixRepo(async (dir, head) => {
+      for (const override of [
+        { actor: "mallory", reason: "hotfix for the outage" },
+        { actor: "deploy[bot]", reason: "hotfix for the outage" },
+        { actor: "kirmanak", actorType: "Bot", reason: "hotfix for the outage" },
+        { actor: "kirmanak", reason: "   " },
+      ]) {
+        const calls: { method: string; url: string; body?: unknown }[] = [];
+        await expect(
+          runPublishGitHub({
+            repoDir: dir,
+            apiUrl: "https://api.github.com",
+            token: "t",
+            owner: "jumi-ai",
+            repo: "jumi",
+            sha: head,
+            override,
+            fetchImpl: overrideFetch(calls, { tagCommit: head }),
+          })
+        ).rejects.toThrow(/eval skip/);
+        expect(calls).toEqual([]);
+      }
+    });
+  });
+});
+
 describe("parseSemVerTag", () => {
   test("accepts vX.Y.Z only", () => {
     expect(parseSemVerTag("v1.0.0")).toEqual({ major: 1, minor: 0, patch: 0 });
