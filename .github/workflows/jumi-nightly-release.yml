@@ -166,7 +166,7 @@ jobs:
             -e JUMI_PI_PROFILES_FILE=/nightly/pi-profiles.json \
             -e JUMI_PI_ALLOWED_ROUTES \
             -e JUMI_PI_GO_KEY \
-            "${REVIEWER_IMAGE}@${{ steps.gate.outputs.reviewer-digest }}" \
+            "${WORKER_IMAGE}@${{ steps.gate.outputs.worker-digest }}" \
             sh -c 'cd /app/scripts/opencode && bun src/worker_eval.ts --out /nightly/worker --harness pi --trials 3 --budget-usd "$0" --spend-file "$1"' \
             "${BUDGET}" "${SPEND_FILE}" || WORKER_EXIT=$?
           echo "worker-exit=${WORKER_EXIT}" >> "$GITHUB_OUTPUT"
@@ -176,7 +176,7 @@ jobs:
             -e JUMI_PI_PROFILES_FILE=/nightly/pi-profiles.json \
             -e JUMI_PI_ALLOWED_ROUTES \
             -e JUMI_PI_GO_KEY \
-            "${WORKER_IMAGE}@${{ steps.gate.outputs.worker-digest }}" \
+            "${REVIEWER_IMAGE}@${{ steps.gate.outputs.reviewer-digest }}" \
             sh -c 'cd /app/scripts/opencode && bun src/review_eval.ts --out /nightly/review --harness pi --trials 3 --budget-usd "$0" --spend-file "$1"' \
             "${BUDGET}" "${SPEND_FILE}" || REVIEW_EXIT=$?
           echo "review-exit=${REVIEW_EXIT}" >> "$GITHUB_OUTPUT"
@@ -284,7 +284,7 @@ jobs:
               bun src/nightly_release.ts issue-open \
                 --title "Nightly release blocked (${OUTCOME})" \
                 --body-file "${BODY_FILE}" \
-                --labels "release-blocked,${LABELS}"
+                --labels "${LABELS}"
             fi
           fi
 
