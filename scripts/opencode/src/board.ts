@@ -1162,6 +1162,12 @@ export interface BoardHandlerDeps {
    * used; there is never a push and never a job insert on this path.
    */
   forgeApi?: BoardPullForge;
+  /**
+   * GitHub App subscription warnings from the router startup check
+   * (`GET /app` once on `FORGE=github`). Empty when every required event
+   * is subscribed or when the forge is not GitHub.
+   */
+  githubAppWarnings?: readonly string[];
 }
 
 export interface BoardPullForge {
@@ -2306,6 +2312,7 @@ export function createBoardFetchHandler(deps: BoardHandlerDeps) {
         secrets: deps.mcpSecrets ?? [],
         logger,
         canKick,
+        ...(deps.githubAppWarnings !== undefined ? { githubAppWarnings: [...deps.githubAppWarnings] } : {}),
         runKick: async (body: unknown, idempotencyKey: string) => {
           // Inner kick logs echo the refusal `why`, which can carry a
           // planted secret from the ledger: redact them with the same MCP

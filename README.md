@@ -403,6 +403,23 @@ The GitHub App posts to `https://<your-ingress>/webhooks/github` with secret = `
 - `pull_request` `labeled` / `unlabeled` → pickup-label handover and automerge label interception, same rules as Gitea; `closed` / `merged` settles the PR's rows
 - `ping` → `200 {"ok":true}`; other events → `202` skip
 
+<!-- readme-drift: github-app-events -->
+Subscribe the App to these events (App settings → Permissions first, then Subscribe to events; the event checkbox only appears when the permission is held). The router reads its own subscriptions once at startup (`GET /app` with the App JWT) and logs one line per missing event; a missing subscription never stops the router. The same lines are surfaced in the board MCP `runners` result as `githubAppWarnings`.
+
+| Event | App permission | Without it |
+|---|---|---|
+| `issues` | Issues (read) | first-run implement pickup and cancel will not fire |
+| `issue_comment` | Issues (read) | follow-up wake on issue comments will not fire |
+| `pull_request` | Pull requests (read) | review enqueue, pickup-label handover and automerge label handling will not fire |
+| `pull_request_review` | Pull requests (read) | follow-up wake on pull request reviews will not fire |
+| `pull_request_review_comment` | Pull requests (read) | follow-up wake on review comments will not fire |
+| `push` | Contents (read) | conflict, shared-waiter and strict-refresh wakes on push will not fire |
+| `workflow_job` | Actions (read) | Actions CI review wake will not fire |
+| `workflow_run` | Actions (read) | Actions CI review wake on workflow runs will not fire |
+| `status` | Commit statuses (read) | review-green strict-refresh wake and non-Actions sibling-check wake will not fire |
+| `check_run` | Checks (read) | review-green strict-refresh wake and Checks sibling-check wake will not fire |
+| `issue_dependencies` | Issues (read) | blocked-issue re-enqueue on dependency removal will not fire |
+
 Skip follow-up when the sender is the bot, the comment was `edited`/`deleted`, the body is empty or contains `<!-- jumi-worker:` / `<!-- jumi-check:`, the PR is a fork/draft/`WIP:`, the closing issue is not assigned to the bot, or a foreign PR is not assigned to the bot.
 
 The service also exposes:
