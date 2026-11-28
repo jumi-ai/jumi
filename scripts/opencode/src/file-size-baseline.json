@@ -134,7 +134,7 @@
   "quota_wait.ts": 172,
   "reclaim_publish.ts": 113,
   "regenerate_file_size_baseline.ts": 59,
-  "release.ts": 1477,
+  "release.ts": 1586,
   "release_binding.ts": 112,
   "replay.ts": 1485,
   "replay_inputs.ts": 79,

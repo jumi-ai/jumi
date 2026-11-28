@@ -82,7 +82,7 @@ jobs:
         run: bun install --frozen-lockfile
         working-directory: scripts/opencode
 
-      - name: Resolve HEAD, version, and candidates
+      - name: Resolve HEAD, releasable target, version, and candidates
         id: gate
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -93,43 +93,72 @@ jobs:
           set -euo pipefail
           ARTIFACT_DIR="${RUNNER_TEMP}/nightly-artifact"
           mkdir -p "${ARTIFACT_DIR}"
-          echo "artifact-dir=${ARTIFACT_DIR}" >> "$GITHUB_OUTPUT"
+          # Single append site for step outputs (SC2129).
+          gout() {
+            printf '%s\n' "$1" >> "$GITHUB_OUTPUT"
+          }
+          gout "artifact-dir=${ARTIFACT_DIR}"
           HEAD_SHA="$(git rev-parse HEAD)"
-          echo "head-sha=${HEAD_SHA}" >> "$GITHUB_OUTPUT"
+          gout "head-sha=${HEAD_SHA}"
+          TARGET_SHA=""
+          VERSION=""
+          SKIPPED_JSON="[]"
           write_summary() {
             jq -n \
               --arg decision "$1" \
               --arg reason "$2" \
               --arg head "${HEAD_SHA}" \
+              --arg target "${TARGET_SHA}" \
               --arg version "${VERSION:-}" \
-              '{decision:$decision, reason:$reason, head:$head, version:$version}' \
+              --argjson skipped "${SKIPPED_JSON:-[]}" \
+              '{decision:$decision, reason:$reason, head:$head, target:$target, version:$version, skipped:$skipped}' \
               > "${ARTIFACT_DIR}/summary.json"
           }
-          VERSION="$(bun src/release.ts next-version)"
+          log_skipped() {
+            printf '%s' "${TARGET_JSON}" | jq -r '.skipped[] | "skipped: \(.sha) \(.kind) \(.subject)"'
+            if printf '%s' "${TARGET_JSON}" | jq -e '.skipped[] | select(.kind == "workflow-and-code")' > /dev/null; then
+              echo "note: workflow-and-code commits carry code that ships with the next code-only commit"
+            fi
+          }
+          # The night releases the newest releasable commit at or below HEAD,
+          # never HEAD itself when HEAD only touches workflows.
+          if ! TARGET_JSON="$(bun src/release.ts releasable-sha HEAD 2>"${ARTIFACT_DIR}/releasable-err.txt")"; then
+            REASON="missing-case: $(cat "${ARTIFACT_DIR}/releasable-err.txt")"
+            gout "decision=inconclusive"
+            gout "reason=${REASON}"
+            gout "target-sha="
+            printf '%s' "${SKIPPED_JSON}" > "${ARTIFACT_DIR}/skipped.json"
+            write_summary inconclusive "${REASON}"
+            exit 0
+          fi
+          TARGET_SHA="$(printf '%s' "${TARGET_JSON}" | jq -r '.sha')"
+          VERSION="$(printf '%s' "${TARGET_JSON}" | jq -r '.version')"
+          ALREADY_RELEASED="$(printf '%s' "${TARGET_JSON}" | jq -r '.alreadyReleased')"
+          SKIPPED_JSON="$(printf '%s' "${TARGET_JSON}" | jq -c '.skipped')"
+          SKIPPED_COUNT="$(printf '%s' "${TARGET_JSON}" | jq '.skipped | length')"
+          gout "target-sha=${TARGET_SHA}"
+          printf '%s' "${SKIPPED_JSON}" > "${ARTIFACT_DIR}/skipped.json"
+          echo "target=${TARGET_SHA} version=${VERSION} alreadyReleased=${ALREADY_RELEASED}"
+          log_skipped
+          if [ "${ALREADY_RELEASED}" = "true" ]; then
+            gout "decision=noop"
+            gout "reason=newest releasable commit ${TARGET_SHA} already released as ${VERSION}; skipped ${SKIPPED_COUNT} workflow commits"
+            write_summary noop "newest releasable commit ${TARGET_SHA} already released as ${VERSION}; skipped ${SKIPPED_COUNT} workflow commits"
+            exit 0
+          fi
           if [ -z "${VERSION}" ]; then
-            echo "decision=inconclusive" >> "$GITHUB_OUTPUT"
-            echo "reason=missing-case: no next version" >> "$GITHUB_OUTPUT"
+            gout "decision=inconclusive"
+            gout "reason=missing-case: no next version"
             write_summary inconclusive "missing-case: no next version"
             exit 0
           fi
-          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          gout "version=${VERSION}"
           LATEST_TAG="$(bun src/nightly_release.ts latest-tag)"
-          echo "base-tag=${LATEST_TAG}" >> "$GITHUB_OUTPUT"
-          if [ -n "${LATEST_TAG}" ]; then
-            TAG_SHA="$(git rev-list -n 1 "${LATEST_TAG}")"
-          else
-            TAG_SHA=""
-          fi
-          if [ "$(bun src/nightly_release.ts is-head-released "${HEAD_SHA}" "${TAG_SHA}")" = "yes" ]; then
-            echo "decision=noop" >> "$GITHUB_OUTPUT"
-            echo "reason=head ${HEAD_SHA} already released as ${LATEST_TAG}" >> "$GITHUB_OUTPUT"
-            write_summary noop "head already released as ${LATEST_TAG}"
-            exit 0
-          fi
-          if ! CANDIDATES="$(bun src/nightly_release.ts candidate-status --sha "${HEAD_SHA}" 2>"${ARTIFACT_DIR}/candidate-err.txt")"; then
+          gout "base-tag=${LATEST_TAG}"
+          if ! CANDIDATES="$(bun src/nightly_release.ts candidate-status --sha "${TARGET_SHA}" 2>"${ARTIFACT_DIR}/candidate-err.txt")"; then
             REASON="missing-candidate: $(cat "${ARTIFACT_DIR}/candidate-err.txt")"
-            echo "decision=inconclusive" >> "$GITHUB_OUTPUT"
-            echo "reason=${REASON}" >> "$GITHUB_OUTPUT"
+            gout "decision=inconclusive"
+            gout "reason=${REASON}"
             write_summary inconclusive "${REASON}"
             exit 0
           fi
@@ -138,24 +167,22 @@ jobs:
           WORKER_DIGEST="$(printf '%s' "${CANDIDATES}" | jq -r '.worker.digest')"
           WORKER_VERSION="$(printf '%s' "${CANDIDATES}" | jq -r '.worker.version')"
           if ! CHECK="$(bun src/nightly_release.ts check-candidates \
-            --head-sha "${HEAD_SHA}" \
+            --head-sha "${TARGET_SHA}" \
             --expected-version "${VERSION}" \
             --reviewer-digest "${REVIEWER_DIGEST}" \
             --reviewer-version "${REVIEWER_VERSION}" \
-            --reviewer-revision "${HEAD_SHA}" \
+            --reviewer-revision "${TARGET_SHA}" \
             --worker-digest "${WORKER_DIGEST}" \
             --worker-version "${WORKER_VERSION}" \
-            --worker-revision "${HEAD_SHA}")"; then
-            echo "decision=inconclusive" >> "$GITHUB_OUTPUT"
-            echo "reason=${CHECK}" >> "$GITHUB_OUTPUT"
+            --worker-revision "${TARGET_SHA}")"; then
+            gout "decision=inconclusive"
+            gout "reason=${CHECK}"
             write_summary inconclusive "${CHECK}"
             exit 0
           fi
-          {
-            echo "decision=eval"
-            echo "reviewer-digest=${REVIEWER_DIGEST}"
-            echo "worker-digest=${WORKER_DIGEST}"
-          } >> "$GITHUB_OUTPUT"
+          gout "decision=eval"
+          gout "reviewer-digest=${REVIEWER_DIGEST}"
+          gout "worker-digest=${WORKER_DIGEST}"
           write_summary eval "candidates verified; running evals"
 
       - name: Validate eval-skip override
@@ -239,6 +266,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           jq -n \
             --arg head "${{ steps.gate.outputs.head-sha }}" \
+            --arg target "${{ steps.gate.outputs.target-sha }}" \
             --arg version "${{ steps.gate.outputs.version }}" \
             --arg outcome "$(jq -r '.outcome' "${NIGHTLY_DIR}/evaluate.json")" \
             --arg reason "$(jq -r '.reasonCategory' "${NIGHTLY_DIR}/evaluate.json")" \
@@ -248,7 +276,8 @@ jobs:
             --argjson workerExit "${WORKER_EXIT}" \
             --argjson reviewExit "${REVIEW_EXIT}" \
             --argjson evaluateExit "${EVALUATE_EXIT}" \
-            '{head:$head, version:$version, outcome:$outcome, reason:$reason, reviewerDigest:$reviewer, workerDigest:$worker, budgetUsd:$budget, workerExit:$workerExit, reviewExit:$reviewExit, evaluateExit:$evaluateExit}' \
+            --argjson skipped "$(cat "${NIGHTLY_DIR}/skipped.json")" \
+            '{head:$head, target:$target, version:$version, outcome:$outcome, reason:$reason, reviewerDigest:$reviewer, workerDigest:$worker, budgetUsd:$budget, workerExit:$workerExit, reviewExit:$reviewExit, evaluateExit:$evaluateExit, skipped:$skipped}' \
             > "${NIGHTLY_DIR}/summary.json"
 
       - name: Mint release-issue token
@@ -294,7 +323,7 @@ jobs:
               bun src/nightly_release.ts issue-body \
                 --evaluate-file "${NIGHTLY_DIR}/evaluate.json" \
                 --version "${{ steps.gate.outputs.version }}" \
-                --head-sha "${{ steps.gate.outputs.head-sha }}" \
+                --head-sha "${{ steps.gate.outputs.target-sha }}" \
                 --base-tag "${{ steps.gate.outputs.base-tag }}" \
                 --reviewer-digest "${{ steps.gate.outputs.reviewer-digest }}" \
                 --worker-digest "${{ steps.gate.outputs.worker-digest }}" \
@@ -305,9 +334,9 @@ jobs:
               printf 'outcome: inconclusive\nreason: %s\nversion: %s\nhead: %s\nrange: %s..%s\nreviewer-digest: %s\nworker-digest: %s\nrun: %s\ncases:\n- none\n' \
                 "${REASON}" \
                 "${{ steps.gate.outputs.version }}" \
-                "${{ steps.gate.outputs.head-sha }}" \
+                "${{ steps.gate.outputs.target-sha }}" \
                 "${{ steps.gate.outputs.base-tag }}" \
-                "${{ steps.gate.outputs.head-sha }}" \
+                "${{ steps.gate.outputs.target-sha }}" \
                 "${{ steps.gate.outputs.reviewer-digest }}" \
                 "${{ steps.gate.outputs.worker-digest }}" \
                 "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
@@ -345,7 +374,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           GITHUB_API_URL: ${{ github.api_url }}
-          GITHUB_SHA: ${{ steps.gate.outputs.head-sha }}
+          GITHUB_SHA: ${{ steps.gate.outputs.target-sha }}
           OVERRIDE_ACTOR: ${{ github.actor }}
           OVERRIDE_ACTOR_TYPE: ${{ github.event.sender.type }}
           OVERRIDE_REASON: ${{ inputs.reason }}
@@ -363,11 +392,11 @@ jobs:
           else
             TAG_SHA=""
           fi
-          if [ "$(bun src/nightly_release.ts is-head-released "${{ steps.gate.outputs.head-sha }}" "${TAG_SHA}")" = "yes" ]; then
+          if [ "$(bun src/nightly_release.ts is-head-released "${{ steps.gate.outputs.target-sha }}" "${TAG_SHA}")" = "yes" ]; then
             echo "HEAD was released during the evals; refusing to publish" >&2
             exit 1
           fi
-          bun src/nightly_release.ts candidate-status --sha "${{ steps.gate.outputs.head-sha }}" > /dev/null
+          bun src/nightly_release.ts candidate-status --sha "${{ steps.gate.outputs.target-sha }}" > /dev/null
           EXTRA_ARGS=()
           if [ "${OVERRIDE_SKIPPED}" = "true" ]; then
             EXTRA_ARGS+=(--override-actor "${OVERRIDE_ACTOR}" --override-reason "${OVERRIDE_REASON}" --override-allowlist "${OVERRIDE_ALLOWLIST:-}")
@@ -408,7 +437,7 @@ jobs:
           ISSUE_NUMBER="$(printf '%s' "${OPEN_ISSUES}" | jq -r '.[0].number')"
           bun src/nightly_release.ts override-comment \
             --version "${{ steps.gate.outputs.version }}" \
-            --head-sha "${{ steps.gate.outputs.head-sha }}" \
+            --head-sha "${{ steps.gate.outputs.target-sha }}" \
             --actor "${OVERRIDE_ACTOR}" \
             --reason "${OVERRIDE_REASON}" \
             --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
@@ -434,7 +463,7 @@ jobs:
           ISSUE_NUMBER="$(printf '%s' "${OPEN_ISSUES}" | jq -r '.[0].number')"
           printf 'Night passed: released %s for %s.\nrun: %s/actions/runs/%s\n' \
             "${{ steps.gate.outputs.version }}" \
-            "${{ steps.gate.outputs.head-sha }}" \
+            "${{ steps.gate.outputs.target-sha }}" \
             "${{ github.server_url }}/${{ github.repository }}" \
             "${{ github.run_id }}" > "${RUNNER_TEMP}/close-body.txt"
           bun src/nightly_release.ts issue-close \
@@ -445,7 +474,7 @@ jobs:
         if: always() && steps.gate.outputs.decision != 'noop'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: nightly-eval-${{ steps.gate.outputs.head-sha }}
+          name: nightly-eval-${{ steps.gate.outputs.target-sha }}
           path: ${{ steps.gate.outputs.artifact-dir }}
           retention-days: 30
           if-no-files-found: warn

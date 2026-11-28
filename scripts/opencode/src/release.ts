@@ -1119,6 +1119,105 @@ export function peeledCommitForTag(repoDir: string, tag: string): string | null 
   return sha || null;
 }
 
+export type ReleasableSkippedKind = "workflow-only" | "workflow-and-code";
+
+export interface ReleasableSkipped {
+  sha: string;
+  subject: string;
+  kind: ReleasableSkippedKind;
+}
+
+export interface ReleasableTarget {
+  sha: string;
+  version: string;
+  alreadyReleased: boolean;
+  skipped: ReleasableSkipped[];
+}
+
+function subjectForCommit(repoDir: string, sha: string): string {
+  const out = gitAllowFail(["log", "-1", "--format=%s", sha], repoDir) ?? "";
+  return out.split("\n")[0]?.trim() ?? "";
+}
+
+/**
+ * A skipped commit touches `.github/workflows` (otherwise it would have a
+ * version). It is `workflow-only` when every file it touches lives under
+ * `.github/workflows`; any other file makes it `workflow-and-code`, whose
+ * code ships with the next code-only commit.
+ */
+function kindForSkippedCommit(repoDir: string, sha: string): ReleasableSkippedKind {
+  const out = gitAllowFail(["diff-tree", "--no-commit-id", "--name-only", "-r", "--root", sha], repoDir) ?? "";
+  const files = out
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean);
+  return files.every((file) => file === ".github/workflows" || file.startsWith(".github/workflows/"))
+    ? "workflow-only"
+    : "workflow-and-code";
+}
+
+/**
+ * Newest releasable commit at or below `ref`: the first-parent walk from
+ * `ref` back to the newest ancestor semver tag's commit (inclusive) whose
+ * `computeReleaseForSha` is non-null. A tagged commit counts (reported via
+ * `alreadyReleased`), so with an ancestor tag on the chain there is always a
+ * target. Returns null only when nothing on the walk is releasable (no tag
+ * and only workflow-touching commits), which the nightly gate reports as
+ * `inconclusive` / `missing-case`. Never skips a releasable commit: the walk
+ * stops at the first non-null binding, so a releasable target with missing
+ * candidates stays `inconclusive` instead of falling back to older code.
+ */
+export function findReleasableSha(repoDir: string, ref = "HEAD"): ReleasableTarget | null {
+  const resolved = gitAllowFail(["rev-parse", `${ref}^{commit}`], repoDir)?.trim();
+  if (!resolved) return null;
+  const firstParent = (gitAllowFail(["rev-list", "--first-parent", resolved], repoDir) ?? "")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (firstParent.length === 0) return null;
+  let baseCommit: string | null = null;
+  {
+    let base: string | null = null;
+    for (const tag of listSemverTags(repoDir)) {
+      const commit = peeledCommitForTag(repoDir, tag);
+      if (!commit) continue;
+      if (spawnSync("git", ["merge-base", "--is-ancestor", commit, resolved], { cwd: repoDir }).status !== 0) {
+        continue;
+      }
+      if (!base || compareSemVer(parseSemVerTag(tag)!, parseSemVerTag(base)!) > 0) base = tag;
+    }
+    baseCommit = base ? peeledCommitForTag(repoDir, base) : null;
+  }
+  const baseOnChain = baseCommit ? firstParent.includes(baseCommit) : false;
+  const walk = baseOnChain && baseCommit ? firstParent.slice(0, firstParent.indexOf(baseCommit) + 1) : firstParent;
+  for (let index = 0; index < walk.length; index++) {
+    const sha = walk[index]!;
+    const plan = computeReleaseForSha(repoDir, sha);
+    if (!plan) continue;
+    const skipped: ReleasableSkipped[] = walk.slice(0, index).map((skippedSha) => ({
+      sha: skippedSha,
+      subject: subjectForCommit(repoDir, skippedSha),
+      kind: kindForSkippedCommit(repoDir, skippedSha),
+    }));
+    return { sha, version: plan.version, alreadyReleased: plan.bump === "reuse", skipped };
+  }
+  // The ancestor tag sits off the first-parent chain, so the walk above never
+  // visits it; it is still released, so report it rather than going
+  // inconclusive. The skipped list is the whole first-parent walk.
+  if (baseCommit && !baseOnChain) {
+    const plan = computeReleaseForSha(repoDir, baseCommit);
+    if (plan) {
+      const skipped: ReleasableSkipped[] = firstParent.map((skippedSha) => ({
+        sha: skippedSha,
+        subject: subjectForCommit(repoDir, skippedSha),
+        kind: kindForSkippedCommit(repoDir, skippedSha),
+      }));
+      return { sha: baseCommit, version: plan.version, alreadyReleased: plan.bump === "reuse", skipped };
+    }
+  }
+  return null;
+}
+
 function changesBetween(repoDir: string, fromTag: string | null, toRef: string): string[] {
   const out = fromTag
     ? (gitAllowFail(["log", "--oneline", `${fromTag}..${toRef}`], repoDir) ?? "")
@@ -1400,6 +1499,16 @@ async function main(args: string[]): Promise<void> {
     const sha = args[1] ?? process.env.GITHUB_SHA ?? "HEAD";
     const version = advertisedNextVersion(root, sha);
     process.stdout.write(`${version ?? ""}\n`);
+    return;
+  }
+  if (command === "releasable-sha") {
+    const ref = args[1] ?? "HEAD";
+    const target = findReleasableSha(root, ref);
+    if (!target) {
+      process.stderr.write(`missing-case: no releasable commit at or below ${ref}\n`);
+      process.exit(2);
+    }
+    process.stdout.write(`${JSON.stringify(target, null, 2)}\n`);
     return;
   }
   if (command === "release-body") {
