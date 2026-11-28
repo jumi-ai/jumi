@@ -1,0 +1,228 @@
+/**
+ * Parent-owned git merge for Pi conflict jobs (jumi#1023).
+ *
+ * The Pi session must see real conflict markers, so the parent starts the
+ * merge (`merge --no-ff --no-commit`) before the session runs and verifies
+ * the resolution afterwards: no markers may remain, the base must be an
+ * ancestor of HEAD before any push, and an unresolved tree aborts instead
+ * of pushing. A clean merge (or an already-merged base) settles
+ * `up-to-date` without running a session or pushing.
+ */
+
+import { EngineFailedError } from "./engine.ts";
+import type { IssueApi } from "./ports.ts";
+import { gitConfigArgs, runGit } from "./workspace.ts";
+
+export async function piCommitAll(
+  workdir: string,
+  env: Record<string, string | undefined>,
+  message: string,
+  author: { name: string; email: string },
+  abortSignal?: AbortSignal
+): Promise<boolean> {
+  const configArgs = gitConfigArgs();
+  const run = (args: string[]) =>
+    abortSignal
+      ? runGit([...configArgs, ...args], { cwd: workdir, env, signal: abortSignal })
+      : runGit([...configArgs, ...args], { cwd: workdir, env });
+  const status = await run(["status", "--porcelain"]);
+  if (!status.trim()) return false;
+  await run(["add", "-A"]);
+  const again = await run(["status", "--porcelain"]);
+  if (!again.trim()) return false;
+  await run(["-c", `user.name=${author.name}`, "-c", `user.email=${author.email}`, "commit", "-m", message]);
+  return true;
+}
+
+function piGitLines(text: string): string[] {
+  return text
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean);
+}
+
+async function piGitOrThrow(
+  workdir: string,
+  env: Record<string, string | undefined>,
+  args: string[],
+  abortSignal?: AbortSignal
+): Promise<string> {
+  const configArgs = gitConfigArgs();
+  return abortSignal
+    ? runGit([...configArgs, ...args], { cwd: workdir, env, signal: abortSignal })
+    : runGit([...configArgs, ...args], { cwd: workdir, env });
+}
+
+async function piIsAncestor(
+  workdir: string,
+  env: Record<string, string | undefined>,
+  ancestorRef: string,
+  headRef: string,
+  abortSignal?: AbortSignal
+): Promise<boolean> {
+  try {
+    await piGitOrThrow(workdir, env, ["merge-base", "--is-ancestor", ancestorRef, headRef], abortSignal);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function piUnmergedPaths(
+  workdir: string,
+  env: Record<string, string | undefined>,
+  abortSignal?: AbortSignal
+): Promise<string[]> {
+  try {
+    return piGitLines(await piGitOrThrow(workdir, env, ["diff", "--name-only", "--diff-filter=U"], abortSignal));
+  } catch {
+    return [];
+  }
+}
+
+async function piMarkerPaths(
+  workdir: string,
+  env: Record<string, string | undefined>,
+  abortSignal?: AbortSignal
+): Promise<string[]> {
+  try {
+    return piGitLines(await piGitOrThrow(workdir, env, ["grep", "-l", "^<<<<<<<"], abortSignal));
+  } catch {
+    return [];
+  }
+}
+
+export async function piAbortMerge(
+  workdir: string,
+  env: Record<string, string | undefined>,
+  abortSignal?: AbortSignal
+): Promise<void> {
+  try {
+    await piGitOrThrow(workdir, env, ["merge", "--abort"], abortSignal);
+  } catch {
+    // No merge in progress or abort unsupported: leave the tree as-is.
+  }
+}
+
+export async function piResolveConflictDefaultBranch(opts: {
+  defaultBranch?: string;
+  owner: string;
+  repo: string;
+  api: Pick<IssueApi, "getRepo">;
+}): Promise<string> {
+  if (opts.defaultBranch?.trim()) return opts.defaultBranch.trim();
+  const repo = await opts.api.getRepo(opts.owner, opts.repo);
+  const fallback = repo.default_branch?.trim();
+  if (!fallback) throw new EngineFailedError("pi conflict needs a default branch", false);
+  return fallback;
+}
+
+/**
+ * Fetch the default branch, then run `merge --no-ff --no-commit` so the
+ * session sees real conflict markers. A clean merge (or an already-merged
+ * base) aborts back to a clean tree and reports `up-to-date`; a real
+ * conflict stays in the worktree for the session to resolve.
+ */
+export async function startPiConflictMerge(opts: {
+  workdir: string;
+  env: Record<string, string | undefined>;
+  defaultBranch: string;
+  log: (message: string) => void;
+  abortSignal?: AbortSignal;
+}): Promise<{ status: "up-to-date" | "conflicted"; headSha: string; baseSha: string }> {
+  const { workdir, env, defaultBranch, log, abortSignal } = opts;
+  const originDefault = `origin/${defaultBranch}`;
+  await piGitOrThrow(
+    workdir,
+    env,
+    ["fetch", "origin", `+refs/heads/${defaultBranch}:refs/remotes/${originDefault}`],
+    abortSignal
+  );
+  const headSha = (await piGitOrThrow(workdir, env, ["rev-parse", "HEAD"], abortSignal)).trim();
+  const baseSha = (await piGitOrThrow(workdir, env, ["rev-parse", originDefault], abortSignal)).trim();
+  if (await piIsAncestor(workdir, env, originDefault, "HEAD", abortSignal)) {
+    return { status: "up-to-date", headSha, baseSha };
+  }
+  try {
+    await piGitOrThrow(workdir, env, ["merge", "--no-ff", "--no-commit", originDefault], abortSignal);
+  } catch (err) {
+    const unmerged = await piUnmergedPaths(workdir, env, abortSignal);
+    if (unmerged.length === 0) throw err;
+    log(`pi conflict merge started: ${unmerged.length} conflicted path(s)`);
+    return { status: "conflicted", headSha, baseSha };
+  }
+  // Clean merge with no conflicts: nothing for the session to resolve.
+  await piAbortMerge(workdir, env, abortSignal);
+  log(`pi conflict merge of ${defaultBranch} is clean; nothing to resolve`);
+  return { status: "up-to-date", headSha, baseSha };
+}
+
+/**
+ * Verify the session's resolution before the parent commits: no conflict
+ * markers may remain. The resolution is staged first, because a resolved
+ * file still carries unmerged index entries until `git add` runs; staged
+ * leftovers fail the check below instead of being committed.
+ */
+export async function checkPiConflictPreCommit(opts: {
+  workdir: string;
+  env: Record<string, string | undefined>;
+  defaultBranch: string;
+  abortSignal?: AbortSignal;
+}): Promise<{ ok: true } | { ok: false; reason: string }> {
+  const { workdir, env, defaultBranch, abortSignal } = opts;
+  const originDefault = `origin/${defaultBranch}`;
+  try {
+    await piGitOrThrow(
+      workdir,
+      env,
+      ["fetch", "origin", `+refs/heads/${defaultBranch}:refs/remotes/${originDefault}`],
+      abortSignal
+    );
+  } catch {
+    // The checks below fail closed when the fetch fails.
+  }
+  const markers = await piMarkerPaths(workdir, env, abortSignal);
+  if (markers.length > 0) {
+    return {
+      ok: false,
+      reason: `pi conflict unresolved: conflict markers remain in: ${markers.slice(0, 10).join(", ")}`,
+    };
+  }
+  try {
+    await piGitOrThrow(workdir, env, ["add", "-A"], abortSignal);
+  } catch {
+    // The unmerged check below fails closed when staging fails.
+  }
+  const unmerged = await piUnmergedPaths(workdir, env, abortSignal);
+  if (unmerged.length > 0) {
+    return { ok: false, reason: `pi conflict unresolved: unmerged paths remain: ${unmerged.slice(0, 10).join(", ")}` };
+  }
+  return { ok: true };
+}
+
+/**
+ * Verify the committed (or clean) tree before any push: the base must be
+ * an ancestor of HEAD and no markers may remain. A clean tree whose base
+ * is still unmerged (for example after a session-side `merge --abort`)
+ * fails here instead of settling `up-to-date`.
+ */
+export async function checkPiConflictCommitted(opts: {
+  workdir: string;
+  env: Record<string, string | undefined>;
+  defaultBranch: string;
+  abortSignal?: AbortSignal;
+}): Promise<{ ok: true } | { ok: false; reason: string }> {
+  const { workdir, env, defaultBranch, abortSignal } = opts;
+  const originDefault = `origin/${defaultBranch}`;
+  if (!(await piIsAncestor(workdir, env, originDefault, "HEAD", abortSignal))) {
+    return { ok: false, reason: `pi conflict unresolved: base ${defaultBranch} is not an ancestor of HEAD` };
+  }
+  const markers = await piMarkerPaths(workdir, env, abortSignal);
+  if (markers.length > 0) {
+    return {
+      ok: false,
+      reason: `pi conflict unresolved: conflict markers remain in: ${markers.slice(0, 10).join(", ")}`,
+    };
+  }
+  return { ok: true };
+}

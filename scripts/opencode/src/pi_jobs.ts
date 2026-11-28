@@ -29,6 +29,14 @@ import { mkdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { EngineFailedError } from "./engine.ts";
 import { buildPiAttemptStamp, type PiAttemptRole, type PiAttemptStamp } from "./pi_attempt.ts";
+import {
+  checkPiConflictCommitted,
+  checkPiConflictPreCommit,
+  piAbortMerge,
+  piCommitAll,
+  piResolveConflictDefaultBranch,
+  startPiConflictMerge,
+} from "./pi_conflict_merge.ts";
 import { runPiHop } from "./pi_hop.ts";
 import { classifyPiGoError } from "./pi_opencode_go.ts";
 import { checkPiHandoff, type PiAdapterResult, type PiResolvedRoute } from "./pi_profiles.ts";
@@ -703,27 +711,6 @@ async function piCloneRepo(opts: {
   return env;
 }
 
-async function piCommitAll(
-  workdir: string,
-  env: Record<string, string | undefined>,
-  message: string,
-  author: { name: string; email: string },
-  abortSignal?: AbortSignal
-): Promise<boolean> {
-  const configArgs = gitConfigArgs();
-  const run = (args: string[]) =>
-    abortSignal
-      ? runGit([...configArgs, ...args], { cwd: workdir, env, signal: abortSignal })
-      : runGit([...configArgs, ...args], { cwd: workdir, env });
-  const status = await run(["status", "--porcelain"]);
-  if (!status.trim()) return false;
-  await run(["add", "-A"]);
-  const again = await run(["status", "--porcelain"]);
-  if (!again.trim()) return false;
-  await run(["-c", `user.name=${author.name}`, "-c", `user.email=${author.email}`, "commit", "-m", message]);
-  return true;
-}
-
 /**
  * Run one worker intent through the Pi session on the Go route with the
  * parent doing the push and publication. Returns the legacy result shape so
@@ -786,6 +773,29 @@ export async function runPiWorkerJob(
       : await preparePiWorkerCheckout(opts, workdir, log);
   }
   try {
+    if (opts.kind === "conflict" && release) {
+      const defaultBranch = await piResolveConflictDefaultBranch({
+        defaultBranch: opts.defaultBranch,
+        owner: opts.owner,
+        repo: opts.repo,
+        api: opts.api,
+      });
+      const started = await startPiConflictMerge({
+        workdir,
+        env: release.env,
+        defaultBranch,
+        log,
+        ...(opts.abortSignal ? { abortSignal: opts.abortSignal } : {}),
+      });
+      if (started.status === "up-to-date") {
+        await savePi({
+          kind: "skip",
+          reason: "pi worker: no changes",
+          piAttempt: buildPiAttemptStamp({ route: firstRoute, role, outcome: "ok" }),
+        });
+        return { status: "up-to-date" };
+      }
+    }
     const hop = await runPiHop({
       routes: names.length === 1 ? [names[0]!] : [names[0]!, names[1]!],
       catalog: opts.deployment.catalog,
@@ -994,6 +1004,25 @@ async function publishPiWorkerRelease(
 ): Promise<ImplementResult | FollowUpResult | ConflictResult> {
   const gitName = process.env.JUMI_GIT_NAME?.trim() || "jumi";
   const gitEmail = process.env.JUMI_GIT_EMAIL?.trim() || "jumi@localhost";
+  if (opts.kind === "conflict") {
+    const defaultBranch = await piResolveConflictDefaultBranch({
+      defaultBranch: opts.defaultBranch,
+      owner: opts.owner,
+      repo: opts.repo,
+      api: opts.api,
+    });
+    const checked = await checkPiConflictPreCommit({
+      workdir,
+      env: release.env,
+      defaultBranch,
+      ...(opts.abortSignal ? { abortSignal: opts.abortSignal } : {}),
+    });
+    if (!checked.ok) {
+      await piAbortMerge(workdir, release.env, opts.abortSignal);
+      await opts.savePi({ kind: "error", error: checked.reason, piAttempt: opts.stamp });
+      return { status: "skipped", reason: checked.reason };
+    }
+  }
   const dirty = await piCommitAll(
     workdir,
     release.env,
@@ -1002,9 +1031,46 @@ async function publishPiWorkerRelease(
     opts.abortSignal
   );
   if (!dirty) {
+    if (opts.kind === "conflict") {
+      const defaultBranch = await piResolveConflictDefaultBranch({
+        defaultBranch: opts.defaultBranch,
+        owner: opts.owner,
+        repo: opts.repo,
+        api: opts.api,
+      });
+      const checked = await checkPiConflictCommitted({
+        workdir,
+        env: release.env,
+        defaultBranch,
+        ...(opts.abortSignal ? { abortSignal: opts.abortSignal } : {}),
+      });
+      if (!checked.ok) {
+        await piAbortMerge(workdir, release.env, opts.abortSignal);
+        await opts.savePi({ kind: "error", error: checked.reason, piAttempt: opts.stamp });
+        return { status: "skipped", reason: checked.reason };
+      }
+    }
     await opts.savePi({ kind: "skip", reason: "pi worker: no changes", piAttempt: opts.stamp });
     if (opts.kind === "conflict") return { status: "up-to-date" };
     return { status: "no-changes" };
+  }
+  if (opts.kind === "conflict") {
+    const defaultBranch = await piResolveConflictDefaultBranch({
+      defaultBranch: opts.defaultBranch,
+      owner: opts.owner,
+      repo: opts.repo,
+      api: opts.api,
+    });
+    const checked = await checkPiConflictCommitted({
+      workdir,
+      env: release.env,
+      defaultBranch,
+      ...(opts.abortSignal ? { abortSignal: opts.abortSignal } : {}),
+    });
+    if (!checked.ok) {
+      await opts.savePi({ kind: "error", error: checked.reason, piAttempt: opts.stamp });
+      return { status: "skipped", reason: checked.reason };
+    }
   }
   const run = (args: string[], cwd: string) =>
     opts.abortSignal

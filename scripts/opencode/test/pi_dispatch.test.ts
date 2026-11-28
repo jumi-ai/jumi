@@ -213,6 +213,30 @@ async function seedBare(bare: string, seed: string): Promise<void> {
   git(process.cwd(), ["clone", "-q", "--bare", seed, bare]);
 }
 
+/** Seed a bare repo where `main` and `feature` diverge on the same lines after a common commit. */
+async function seedConflictBare(bare: string, seed: string): Promise<void> {
+  git(process.cwd(), ["init", "-q", seed]);
+  git(seed, ["config", "user.email", "test@example.com"]);
+  git(seed, ["config", "user.name", "test"]);
+  await writeFile(join(seed, "app.txt"), "common\n");
+  git(seed, ["add", "-A"]);
+  git(seed, ["commit", "-qm", "init"]);
+  git(seed, ["branch", "-M", "main"]);
+  const base = String(Bun.spawnSync(["git", "rev-parse", "HEAD"], { cwd: seed, stdout: "pipe" }).stdout).trim();
+  await writeFile(join(seed, "app.txt"), "main version\n");
+  git(seed, ["commit", "-qam", "main change"]);
+  git(seed, ["checkout", "-qb", "feature", base]);
+  await writeFile(join(seed, "app.txt"), "feature version\n");
+  git(seed, ["commit", "-qam", "feature change"]);
+  git(process.cwd(), ["clone", "-q", "--bare", seed, bare]);
+}
+
+function gitOut(cwd: string, args: string[]): string {
+  const proc = Bun.spawnSync(["git", ...args], { cwd, stdout: "pipe", stderr: "pipe" });
+  if (proc.exitCode !== 0) throw new Error(`git ${args.join(" ")} failed: ${String(proc.stderr)}`);
+  return String(proc.stdout).trim();
+}
+
 describe("pi startup validation", () => {
   test("pi mode without a profiles file fails naming the key", () => {
     expect(() =>
@@ -703,87 +727,293 @@ describe("pi worker ticks", () => {
     );
   });
 
-  test("follow-up and conflict each record a stamp with the parent pushing", async () => {
+  test("follow-up records a stamp with no changes", async () => {
     allowUnsandboxed();
-    for (const kind of ["follow-up", "conflict"] as const) {
-      await withTempDirs(
-        ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
-        async (home, work, bare, seed) => {
-          await seedBare(bare!, seed!);
-          const store = new MemoryReviewJobStore();
-          await store.enqueueIssue(makeIssueJob({ mode: kind, prNumber: 19, headSha: "abc123" }));
-          const api = makeIssueApi({
-            getRepo: async () => ({
-              name: "demo",
-              full_name: "kirmanak/demo",
-              html_url: "https://gitea.example/kirmanak/demo",
-              clone_url: "https://gitea.example/kirmanak/demo.git",
-              default_branch: "main",
-              owner: { login: "kirmanak" },
-              private: false,
-            }),
-            getPR: async () => ({
-              number: 19,
-              title: "t",
-              body: "b",
-              state: "open",
-              html_url: "https://gitea.example/kirmanak/demo/pulls/19",
-              user: { login: "alice" },
-              head: { ref: "feature", sha: "abc123", repo: { full_name: "kirmanak/demo", clone_url: "x" } },
-              base: { ref: "main", sha: "basesha" },
-              merged: false,
-              created_at: "",
-              updated_at: "",
-            }),
-          });
-          const config = makeWorkerConfig({ workdir: work!, home: home!, harnessMode: "pi" });
-          const steps: Array<{ tool: string; args: Record<string, unknown> }> =
-            kind === "follow-up"
-              ? [
-                  { tool: "jumi_set_pr_body", args: { markdown: "follow-up notes" } },
-                  { tool: "jumi_set_handoff", args: { notes: "done" } },
-                  { tool: "jumi_no_changes", args: { reason: "already fixed" } },
-                ]
-              : [
-                  { tool: "edit", args: { path: "app.txt", edits: [{ oldText: "broken", newText: "fixed" }] } },
-                  { tool: "jumi_set_pr_body", args: { markdown: "resolved" } },
-                  { tool: "jumi_set_handoff", args: { notes: "resolved" } },
-                ];
-          const tick = await processWorkerTick(
-            store,
-            config,
-            api as unknown as IssueApi,
-            "worker-1",
-            {
-              piDeployment: piDeployment(),
-              piSeams: {
-                ...loopbackSeams(steps),
-                prepareCheckout: async (workdir) => {
-                  await rm(workdir, { recursive: true, force: true });
-                  git(process.cwd(), ["clone", "-q", bare!, workdir]);
-                  git(workdir, ["checkout", "-qB", "feature", "origin/feature"]);
-                  return {
-                    branch: "feature",
-                    env: { ...process.env, GIT_ALLOW_PROTOCOL: "file" },
-                    cleanup: async () => undefined,
-                  };
-                },
+    await withTempDirs(
+      ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
+      async (home, work, bare, seed) => {
+        await seedBare(bare!, seed!);
+        const store = new MemoryReviewJobStore();
+        await store.enqueueIssue(makeIssueJob({ mode: "follow-up", prNumber: 19, headSha: "abc123" }));
+        const api = makeIssueApi({
+          getRepo: async () => ({
+            name: "demo",
+            full_name: "kirmanak/demo",
+            html_url: "https://gitea.example/kirmanak/demo",
+            clone_url: "https://gitea.example/kirmanak/demo.git",
+            default_branch: "main",
+            owner: { login: "kirmanak" },
+            private: false,
+          }),
+          getPR: async () => ({
+            number: 19,
+            title: "t",
+            body: "b",
+            state: "open",
+            html_url: "https://gitea.example/kirmanak/demo/pulls/19",
+            user: { login: "alice" },
+            head: { ref: "feature", sha: "abc123", repo: { full_name: "kirmanak/demo", clone_url: "x" } },
+            base: { ref: "main", sha: "basesha" },
+            merged: false,
+            created_at: "",
+            updated_at: "",
+          }),
+        });
+        const config = makeWorkerConfig({ workdir: work!, home: home!, harnessMode: "pi" });
+        const steps: Array<{ tool: string; args: Record<string, unknown> }> = [
+          { tool: "jumi_set_pr_body", args: { markdown: "follow-up notes" } },
+          { tool: "jumi_set_handoff", args: { notes: "done" } },
+          { tool: "jumi_no_changes", args: { reason: "already fixed" } },
+        ];
+        const tick = await processWorkerTick(
+          store,
+          config,
+          api as unknown as IssueApi,
+          "worker-1",
+          {
+            piDeployment: piDeployment(),
+            piSeams: {
+              ...loopbackSeams(steps),
+              prepareCheckout: async (workdir) => {
+                await rm(workdir, { recursive: true, force: true });
+                git(process.cwd(), ["clone", "-q", bare!, workdir]);
+                git(workdir, ["checkout", "-qB", "feature", "origin/feature"]);
+                return {
+                  branch: "feature",
+                  env: { ...process.env, GIT_ALLOW_PROTOCOL: "file" },
+                  cleanup: async () => undefined,
+                };
               },
             },
-            () => undefined
-          );
-          expect(tick).toBe("processed");
-          const row = await store.get(1);
-          expect(row?.harnessMode).toBe("pi");
-          expect(row?.piProfile).toBe("pi-go-spark");
-          expect(row?.piOutcome).toBe("ok");
-          if (kind === "conflict") {
-            const pushed = Bun.spawnSync(["git", "log", "--oneline", "feature"], { cwd: bare!, stdout: "pipe" });
-            expect(String(pushed.stdout)).toContain("Fix the thing");
-          }
-        }
-      );
-    }
+          },
+          () => undefined
+        );
+        expect(tick).toBe("processed");
+        const row = await store.get(1);
+        expect(row?.harnessMode).toBe("pi");
+        expect(row?.piProfile).toBe("pi-go-spark");
+        expect(row?.piOutcome).toBe("ok");
+      }
+    );
+  });
+
+  test("pi conflict resolves a real divergent merge and pushes a merge commit", async () => {
+    allowUnsandboxed();
+    await withTempDirs(
+      ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
+      async (home, work, bare, seed) => {
+        await seedConflictBare(bare!, seed!);
+        const store = new MemoryReviewJobStore();
+        await store.enqueueIssue(makeIssueJob({ mode: "conflict", prNumber: 19, headSha: "abc123" }));
+        const api = makeIssueApi({
+          getRepo: async () => ({
+            name: "demo",
+            full_name: "kirmanak/demo",
+            html_url: "https://gitea.example/kirmanak/demo",
+            clone_url: "https://gitea.example/kirmanak/demo.git",
+            default_branch: "main",
+            owner: { login: "kirmanak" },
+            private: false,
+          }),
+          getPR: async () => ({
+            number: 19,
+            title: "t",
+            body: "b",
+            state: "open",
+            html_url: "https://gitea.example/kirmanak/demo/pulls/19",
+            user: { login: "alice" },
+            head: { ref: "feature", sha: "abc123", repo: { full_name: "kirmanak/demo", clone_url: "x" } },
+            base: { ref: "main", sha: "basesha" },
+            merged: false,
+            created_at: "",
+            updated_at: "",
+          }),
+        });
+        const config = makeWorkerConfig({ workdir: work!, home: home!, harnessMode: "pi" });
+        const tick = await processWorkerTick(
+          store,
+          config,
+          api as unknown as IssueApi,
+          "worker-1",
+          {
+            piDeployment: piDeployment(),
+            piSeams: {
+              ...loopbackSeams([
+                { tool: "write", args: { path: "app.txt", content: "resolved\n" } },
+                { tool: "jumi_set_pr_body", args: { markdown: "resolved" } },
+                { tool: "jumi_set_handoff", args: { notes: "resolved" } },
+              ]),
+              prepareCheckout: async (workdir) => {
+                await rm(workdir, { recursive: true, force: true });
+                git(process.cwd(), ["clone", "-q", bare!, workdir]);
+                git(workdir, ["checkout", "-qB", "feature", "origin/feature"]);
+                return {
+                  branch: "feature",
+                  env: { ...process.env, GIT_ALLOW_PROTOCOL: "file" },
+                  cleanup: async () => undefined,
+                };
+              },
+            },
+          },
+          () => undefined
+        );
+        expect(tick).toBe("processed");
+        const row = await store.get(1);
+        expect(row?.harnessMode).toBe("pi");
+        expect(row?.piProfile).toBe("pi-go-spark");
+        expect(row?.piOutcome).toBe("ok");
+        const pushed = gitOut(bare!, ["log", "--oneline", "feature"]);
+        expect(pushed).toContain("Fix the thing");
+        const parents = gitOut(bare!, ["rev-list", "--parents", "-n", "1", "feature"]).split(" ");
+        expect(parents).toHaveLength(3);
+        expect(gitOut(bare!, ["merge-base", "--is-ancestor", "main", "feature"])).toBe("");
+        const content = gitOut(bare!, ["show", "feature:app.txt"]);
+        expect(content).not.toContain("<<<<<<<");
+        expect(content).toContain("resolved");
+      }
+    );
+  });
+
+  test("pi conflict with leftover markers pushes nothing and settles skipped", async () => {
+    allowUnsandboxed();
+    await withTempDirs(
+      ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
+      async (home, work, bare, seed) => {
+        await seedConflictBare(bare!, seed!);
+        const before = gitOut(bare!, ["rev-parse", "feature"]);
+        const store = new MemoryReviewJobStore();
+        await store.enqueueIssue(makeIssueJob({ mode: "conflict", prNumber: 19, headSha: "abc123" }));
+        const api = makeIssueApi({
+          getRepo: async () => ({
+            name: "demo",
+            full_name: "kirmanak/demo",
+            html_url: "https://gitea.example/kirmanak/demo",
+            clone_url: "https://gitea.example/kirmanak/demo.git",
+            default_branch: "main",
+            owner: { login: "kirmanak" },
+            private: false,
+          }),
+          getPR: async () => ({
+            number: 19,
+            title: "t",
+            body: "b",
+            state: "open",
+            html_url: "https://gitea.example/kirmanak/demo/pulls/19",
+            user: { login: "alice" },
+            head: { ref: "feature", sha: "abc123", repo: { full_name: "kirmanak/demo", clone_url: "x" } },
+            base: { ref: "main", sha: "basesha" },
+            merged: false,
+            created_at: "",
+            updated_at: "",
+          }),
+        });
+        const config = makeWorkerConfig({ workdir: work!, home: home!, harnessMode: "pi" });
+        const tick = await processWorkerTick(
+          store,
+          config,
+          api as unknown as IssueApi,
+          "worker-1",
+          {
+            piDeployment: piDeployment(),
+            piSeams: {
+              ...loopbackSeams([
+                { tool: "write", args: { path: "other.txt", content: "unrelated\n" } },
+                { tool: "jumi_set_pr_body", args: { markdown: "touched other file" } },
+                { tool: "jumi_set_handoff", args: { notes: "left conflict alone" } },
+              ]),
+              prepareCheckout: async (workdir) => {
+                await rm(workdir, { recursive: true, force: true });
+                git(process.cwd(), ["clone", "-q", bare!, workdir]);
+                git(workdir, ["checkout", "-qB", "feature", "origin/feature"]);
+                return {
+                  branch: "feature",
+                  env: { ...process.env, GIT_ALLOW_PROTOCOL: "file" },
+                  cleanup: async () => undefined,
+                };
+              },
+            },
+          },
+          () => undefined
+        );
+        expect(tick).toBe("processed");
+        expect(gitOut(bare!, ["rev-parse", "feature"])).toBe(before);
+        const row = await store.get(1);
+        expect(["skipped", "failed"].includes(row?.state ?? "")).toBe(true);
+        expect(`${row?.error ?? ""} ${row?.resultReason ?? ""}`).toMatch(/unresolved|markers|unmerged/i);
+      }
+    );
+  });
+
+  test("pi conflict on a clean fast-forwardable head settles up-to-date without a push or session", async () => {
+    allowUnsandboxed();
+    await withTempDirs(
+      ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
+      async (home, work, bare, seed) => {
+        await seedBare(bare!, seed!);
+        const before = gitOut(bare!, ["rev-parse", "feature"]);
+        const store = new MemoryReviewJobStore();
+        await store.enqueueIssue(makeIssueJob({ mode: "conflict", prNumber: 19, headSha: "abc123" }));
+        let sessions = 0;
+        const api = makeIssueApi({
+          getRepo: async () => ({
+            name: "demo",
+            full_name: "kirmanak/demo",
+            html_url: "https://gitea.example/kirmanak/demo",
+            clone_url: "https://gitea.example/kirmanak/demo.git",
+            default_branch: "main",
+            owner: { login: "kirmanak" },
+            private: false,
+          }),
+          getPR: async () => ({
+            number: 19,
+            title: "t",
+            body: "b",
+            state: "open",
+            html_url: "https://gitea.example/kirmanak/demo/pulls/19",
+            user: { login: "alice" },
+            head: { ref: "feature", sha: "abc123", repo: { full_name: "kirmanak/demo", clone_url: "x" } },
+            base: { ref: "main", sha: "basesha" },
+            merged: false,
+            created_at: "",
+            updated_at: "",
+          }),
+        });
+        const config = makeWorkerConfig({ workdir: work!, home: home!, harnessMode: "pi" });
+        const tick = await processWorkerTick(
+          store,
+          config,
+          api as unknown as IssueApi,
+          "worker-1",
+          {
+            piDeployment: piDeployment(),
+            piSeams: {
+              sandboxAvailable: true,
+              sessionDepsFor: async () => {
+                sessions++;
+                const { runtime, model } = await makeLoopback([]);
+                return { modelRuntime: runtime, model, allowedFetchHosts: ["127.0.0.1"] };
+              },
+              prepareCheckout: async (workdir) => {
+                await rm(workdir, { recursive: true, force: true });
+                git(process.cwd(), ["clone", "-q", bare!, workdir]);
+                git(workdir, ["checkout", "-qB", "feature", "origin/feature"]);
+                return {
+                  branch: "feature",
+                  env: { ...process.env, GIT_ALLOW_PROTOCOL: "file" },
+                  cleanup: async () => undefined,
+                };
+              },
+            },
+          },
+          () => undefined
+        );
+        expect(tick).toBe("processed");
+        expect(sessions).toBe(0);
+        expect(gitOut(bare!, ["rev-parse", "feature"])).toBe(before);
+        const row = await store.get(1);
+        expect(row?.harnessMode).toBe("pi");
+      }
+    );
   });
 
   test("private repo refuses without a session call and without legacy spawn", async () => {
