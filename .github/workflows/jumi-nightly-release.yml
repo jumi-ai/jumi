@@ -42,9 +42,10 @@ jobs:
     if: github.repository == 'jumi-ai/jumi'
     runs-on: ubuntu-latest
     # Operator setup: the `release` environment (restricted to `main`) holds
-    # JUMI_PI_GO_KEY plus the jumi-ai-release App credentials, and defines
-    # the EVAL_BUDGET_USD variable. No PR-triggered workflow may reference
-    # this environment.
+    # the `OPENCODE_API_KEY` secret, the `JUMI_AI_RELEASES_APP_ID` variable,
+    # and the `JUMI_AI_RELEASES_PRIVATE_KEY` secret for the jumi-ai-releases
+    # App, and defines the EVAL_BUDGET_USD variable. No PR-triggered workflow
+    # may reference this environment.
     environment: release
     permissions:
       contents: write
@@ -184,7 +185,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           GITHUB_API_URL: ${{ github.api_url }}
-          JUMI_PI_GO_KEY: ${{ secrets.JUMI_PI_GO_KEY }}
+          JUMI_PI_GO_KEY: ${{ secrets.OPENCODE_API_KEY }}
           JUMI_PI_ALLOWED_ROUTES: pi-contributor
         working-directory: scripts/opencode
         run: |
@@ -255,8 +256,8 @@ jobs:
         if: steps.gate.outputs.decision == 'inconclusive' || steps.gate.outputs.decision == 'eval'
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
         with:
-          app-id: ${{ secrets.JUMI_RELEASE_APP_ID }}
-          private-key: ${{ secrets.JUMI_RELEASE_APP_PRIVATE_KEY }}
+          app-id: ${{ vars.JUMI_AI_RELEASES_APP_ID }}
+          private-key: ${{ secrets.JUMI_AI_RELEASES_PRIVATE_KEY }}
           permission-issues: write
 
       - name: Report a failing night
