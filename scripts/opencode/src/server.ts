@@ -1735,6 +1735,30 @@ export async function startReviewer(config: ServiceConfig, deps: StartReviewerDe
   deps = { ...deps, store };
 
   if (config.role === "router") {
+    // GitHub App subscription check: once at router start, fail-open. Reads
+    // the App's own subscribed events (`GET /app` with the App JWT) and logs
+    // one line per missing required event. Never blocks startup or any job:
+    // the check itself is time-bounded (GITHUB_APP_SUBSCRIPTIONS_TIMEOUT_MS)
+    // and a stall logs the same one-line `unreadable` warning as a failure.
+    let githubAppWarnings: string[] = [];
+    if (config.forge === "github" && config.githubAppId && config.githubAppPrivateKey) {
+      try {
+        const { checkGithubAppSubscriptions, GITHUB_APP_SUBSCRIPTIONS_TIMEOUT_MS } = await import(
+          "./github_app_events.ts"
+        );
+        const status = await checkGithubAppSubscriptions({
+          appId: config.githubAppId,
+          privateKey: config.githubAppPrivateKey,
+          timeoutMs: GITHUB_APP_SUBSCRIPTIONS_TIMEOUT_MS,
+          log: logger,
+        });
+        githubAppWarnings = status.warnings;
+      } catch (err) {
+        const line = `github app subscriptions unreadable: ${(err as Error).message}`;
+        logger(line);
+        githubAppWarnings = [line];
+      }
+    }
     const started = await serveAndWait(
       config,
       createFetchHandler(config, {
@@ -1813,6 +1837,7 @@ export async function startReviewer(config: ServiceConfig, deps: StartReviewerDe
             ],
             forgeApi: boardForge,
             home: config.home,
+            githubAppWarnings,
           }),
         });
       } catch (err) {
