@@ -2,6 +2,8 @@ import { describe, expect, test } from "bun:test";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
+  buildOverrideIssueComment,
+  buildOverrideReleasePrefix,
   buildReleaseBlockedBody,
   CANDIDATE_STATUS_CONTEXTS,
   categorizeInconclusive,
@@ -10,6 +12,7 @@ import {
   commentReleaseBlockedIssue,
   createReleaseBlockedIssue,
   decideIssueAction,
+  decideOverrideIssueAction,
   defaultNightlyPiCatalog,
   evalCaseKey,
   evaluateGate,
@@ -18,7 +21,9 @@ import {
   type GateRecord,
   getCommitStatusStates,
   getLatestReleaseTag,
+  isBotActor,
   isHeadReleased,
+  isOverrideActorAllowed,
   issueBodyFromEvaluation,
   labelsForOutcome,
   NIGHTLY_EVAL_BUDGET_DEFAULT,
@@ -28,10 +33,15 @@ import {
   NIGHTLY_PI_SKU,
   nightlyBudgetFromEnv,
   normalizeEvalRecords,
+  OVERRIDE_ACTORS_DEFAULT,
+  overrideActors,
+  parseOverrideActors,
   parseReleaseBlockedBody,
   resolveCandidatesFromStatuses,
   reviewRecordsToGate,
   shouldTagAndPromote,
+  validateEvalSkipOverride,
+  withOverrideNote,
   workerRecordsToGate,
   workflowsReferencingReleaseEnv,
 } from "../src/nightly_release.ts";
@@ -350,6 +360,99 @@ describe("rolling release-blocked issue", () => {
   });
 });
 
+describe("eval-skip override", () => {
+  test("allowlist parses comma-separated logins, defaulting to kirmanak", () => {
+    expect(parseOverrideActors("kirmanak, alice ")).toEqual(["kirmanak", "alice"]);
+    expect(parseOverrideActors("")).toEqual([]);
+    expect(parseOverrideActors(undefined)).toEqual([]);
+    expect(overrideActors("")).toEqual([OVERRIDE_ACTORS_DEFAULT]);
+    expect(overrideActors(undefined)).toEqual(["kirmanak"]);
+    expect(overrideActors("alice, bob")).toEqual(["alice", "bob"]);
+  });
+
+  test("allowed actor with a reason validates; comparison is case-insensitive", () => {
+    const validated = validateEvalSkipOverride({
+      skip: true,
+      actor: "KirmaNak",
+      allowlistRaw: "kirmanak",
+      reason: "hotfix for the outage",
+    });
+    expect(validated).toEqual({ ok: true, skipped: true, actor: "KirmaNak", reason: "hotfix for the outage" });
+    expect(isOverrideActorAllowed("kirmanak", "")).toBe(true);
+    expect(isOverrideActorAllowed("alice", "alice, bob")).toBe(true);
+    expect(isOverrideActorAllowed("ALICE", "alice, bob")).toBe(true);
+  });
+
+  test("disallowed actor, bot actor, or missing reason fails closed", () => {
+    expect(
+      validateEvalSkipOverride({ skip: true, actor: "mallory", allowlistRaw: "kirmanak", reason: "hotfix" }).ok
+    ).toBe(false);
+    expect(isOverrideActorAllowed("mallory", "kirmanak")).toBe(false);
+    // Bots are never allowed, even when the variable names them.
+    expect(isBotActor("deploy[bot]")).toBe(true);
+    expect(isBotActor("someone", "Bot")).toBe(true);
+    expect(isBotActor("someone", "user")).toBe(false);
+    expect(
+      validateEvalSkipOverride({ skip: true, actor: "kirmanak", allowlistRaw: "kirmanak, deploy[bot]", reason: "x" }).ok
+    ).toBe(true);
+    expect(
+      validateEvalSkipOverride({ skip: true, actor: "deploy[bot]", allowlistRaw: "deploy[bot]", reason: "x" })
+    ).toEqual({ ok: false, message: "eval skip refused for bot actor deploy[bot]" });
+    expect(validateEvalSkipOverride({ skip: true, actor: "kirmanak", actorType: "Bot", reason: "x" }).ok).toBe(false);
+    for (const reason of ["", "   "]) {
+      const validated = validateEvalSkipOverride({ skip: true, actor: "kirmanak", reason });
+      expect(validated.ok).toBe(false);
+      if (!validated.ok) expect(validated.message).toContain("reason");
+    }
+    const empty = validateEvalSkipOverride({ skip: true, actor: "", reason: "hotfix" });
+    expect(empty.ok).toBe(false);
+  });
+
+  test("no skip means the gate still runs", () => {
+    expect(validateEvalSkipOverride({ skip: false, actor: "mallory", reason: "" })).toEqual({
+      ok: true,
+      skipped: false,
+    });
+  });
+
+  test("override release notes lead with the skip line and the verbatim reason", () => {
+    const reason = "hotfix for the outage: ship it";
+    const prefix = buildOverrideReleasePrefix("kirmanak", reason);
+    expect(prefix).toBe("Evals skipped by @kirmanak: hotfix for the outage: ship it");
+    const body = withOverrideNote("## GitOps\nnone\n", "kirmanak", reason);
+    expect(body.startsWith(`${prefix}\n\n## GitOps`)).toBe(true);
+    expect(body).toContain(reason);
+  });
+
+  test("override comments on the rolling issue and never closes it", async () => {
+    expect(decideOverrideIssueAction(true)).toBe("comment");
+    expect(decideOverrideIssueAction(false)).toBe("none");
+    const comment = buildOverrideIssueComment({
+      version: "v1.2.4",
+      headSha: "ABC123",
+      actor: "kirmanak",
+      reason: "hotfix for the outage",
+      runUrl: "https://github.com/jumi-ai/jumi/actions/runs/42",
+    });
+    expect(comment).toContain("v1.2.4");
+    expect(comment).toContain("abc123");
+    expect(comment).toContain("@kirmanak");
+    expect(comment).toContain("hotfix for the outage");
+    expect(comment).toContain("https://github.com/jumi-ai/jumi/actions/runs/42");
+    // The comment path issues no PATCH: the issue stays open until a night passes.
+    const calls: Array<{ method: string; url: string }> = [];
+    const fetchImpl = async (input: string, init?: RequestInit) => {
+      calls.push({ method: init?.method ?? "GET", url: String(input) });
+      return new Response("{}", { status: 201 });
+    };
+    const base = { apiUrl: "https://api.github.com", token: "t", owner: "jumi-ai", repo: "jumi", fetchImpl };
+    await commentReleaseBlockedIssue({ ...base, issueNumber: 9, body: comment });
+    expect(calls.length).toBe(1);
+    expect(calls[0]?.url).toContain("/issues/9/comments");
+    expect(calls.some((call) => call.method === "PATCH")).toBe(false);
+  });
+});
+
 describe("nightly Pi profile and budget", () => {
   test("profile catalog names the wired OpenCode Go route with public scope", () => {
     expect(NIGHTLY_PI_PROVIDER).toBe("opencode-go");
@@ -382,5 +485,18 @@ describe("release environment guard", () => {
       const text = files[name] ?? (await readFile(join(dir, name), "utf8").catch(() => ""));
       expect(text).not.toMatch(/environment\s*:\s*['"]?release['"]?/);
     }
+  });
+
+  test("manual dispatch gains the eval-skip override while the gate still runs without it", async () => {
+    const yaml = await readFile(join(repoRoot, ".github", "workflows", "jumi-nightly-release.yml"), "utf8");
+    expect(yaml).toContain("skip_evals:");
+    expect(yaml).toMatch(/reason:\s*\n\s*description: "Reason for skipping the evals/);
+    expect(yaml).toContain("check-override");
+    expect(yaml).toContain("override-comment");
+    expect(yaml).toContain("RELEASE_OVERRIDE_ACTORS");
+    // Without the skip the evals still gate the night.
+    expect(yaml).toContain("steps.gate.outputs.decision == 'eval' && steps.override.outputs.skipped != 'true'");
+    // The override publishes like a passing night but never closes the rolling issue.
+    expect(yaml).toContain("steps.override.outputs.skipped == 'true' && steps.gate.outputs.decision == 'eval'");
   });
 });
