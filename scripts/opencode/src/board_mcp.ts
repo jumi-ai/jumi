@@ -74,6 +74,11 @@ export interface BoardMcpDeps {
   secrets?: Array<string | undefined>;
   logger?: (message: string) => void;
   /**
+   * GitHub App subscription warnings from the router startup check. Surfaced
+   * in the `runners` result so "why is nothing happening" has an answer.
+   */
+  githubAppWarnings?: readonly string[];
+  /**
    * True when this request authenticated with the kick bearer. Only then is
    * the `kick` tool listed; a `kick` call without it is a tool error and
    * never a kick.
@@ -276,7 +281,7 @@ function createBoardMcpServer(deps: BoardMcpDeps): McpServer {
     "runners",
     {
       description:
-        "Current runner cooldowns (engine and worker roles) and runner quota resets, so 'why is nothing running?' has an answer.",
+        "Current runner cooldowns (engine and worker roles), runner quota resets, and GitHub App subscription warnings, so 'why is nothing running?' has an answer.",
     },
     async () => {
       const started = Date.now();
@@ -308,10 +313,11 @@ function createBoardMcpServer(deps: BoardMcpDeps): McpServer {
         const quotaResets = (await store.getRunnerQuotaResets())
           .map((row) => ({ runner: redact(row.runner, secrets), resetAtSeconds: row.resetAtSeconds }))
           .sort((a, b) => a.runner.localeCompare(b.runner));
+        const githubAppWarnings = [...(deps.githubAppWarnings ?? [])].map((line) => redact(line, secrets));
         logger(
           `[board-mcp] tool=runners -/-#- rows=${cooldowns.length + quotaResets.length} ms=${Date.now() - started}`
         );
-        return mcpResult(redact(JSON.stringify({ cooldowns, quotaResets }), secrets));
+        return mcpResult(redact(JSON.stringify({ cooldowns, quotaResets, githubAppWarnings }), secrets));
       } catch (err) {
         logger(`[board-mcp] tool=runners -/-#- rows=0 ms=${Date.now() - started}`);
         return mcpError(redact(`runners unavailable: ${errorMessage(err)}`, secrets));
