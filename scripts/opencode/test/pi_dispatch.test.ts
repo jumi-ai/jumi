@@ -1332,3 +1332,255 @@ describe("pi go loopback endpoint", () => {
     });
   });
 });
+
+describe("pi worker engine-scratch guard", () => {
+  function bareBranchFiles(bare: string, branch: string): string[] {
+    const proc = Bun.spawnSync(["git", "ls-tree", "-r", "--name-only", branch], {
+      cwd: bare,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    if (proc.exitCode !== 0) return [];
+    return String(proc.stdout)
+      .split("\n")
+      .map((line) => line.trim())
+      .filter(Boolean);
+  }
+
+  function bareFileAt(bare: string, branch: string, path: string): string {
+    const proc = Bun.spawnSync(["git", "show", `${branch}:${path}`], {
+      cwd: bare,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    return String(proc.stdout ?? "");
+  }
+
+  function bareHasRef(bare: string, branch: string): boolean {
+    const proc = Bun.spawnSync(["git", "show-ref", "--verify", `refs/heads/${branch}`], {
+      cwd: bare,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    return proc.exitCode === 0;
+  }
+
+  for (const kind of ["implement", "follow-up"] as const) {
+    test(`${kind} with scratch writes pushes the edit without any .jumi-tmp path`, async () => {
+      allowUnsandboxed();
+      await withTempDirs(
+        ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
+        async (home, work, bare, seed) => {
+          await seedBare(bare!, seed!);
+          const store = new MemoryReviewJobStore();
+          await store.enqueueIssue(
+            kind === "implement" ? makeIssueJob() : makeIssueJob({ mode: "follow-up", prNumber: 19, headSha: "abc123" })
+          );
+          const api = makeIssueApi({
+            getRepo: async () => ({
+              name: "demo",
+              full_name: "kirmanak/demo",
+              html_url: "https://gitea.example/kirmanak/demo",
+              clone_url: "https://gitea.example/kirmanak/demo.git",
+              default_branch: "main",
+              owner: { login: "kirmanak" },
+              private: false,
+            }),
+            ...(kind === "follow-up"
+              ? {
+                  getPR: async () => ({
+                    number: 19,
+                    title: "t",
+                    body: "b",
+                    state: "open",
+                    html_url: "https://gitea.example/kirmanak/demo/pulls/19",
+                    user: { login: "alice" },
+                    head: {
+                      ref: "feature",
+                      sha: "abc123",
+                      repo: { full_name: "kirmanak/demo", clone_url: "x" },
+                    },
+                    base: { ref: "main", sha: "basesha" },
+                    merged: false,
+                    created_at: "",
+                    updated_at: "",
+                  }),
+                }
+              : {}),
+          });
+          const config = makeWorkerConfig({ workdir: work!, home: home!, harnessMode: "pi" });
+          const branch = kind === "implement" ? "jumi/issue-12-fix-the-thing" : "feature";
+          const tick = await processWorkerTick(
+            store,
+            config,
+            api as unknown as IssueApi,
+            "worker-1",
+            {
+              piDeployment: piDeployment(),
+              piSeams: {
+                ...loopbackSeams([
+                  { tool: "write", args: { path: ".jumi-tmp/scratch/leak.txt", content: "secret\n" } },
+                  { tool: "edit", args: { path: "app.txt", edits: [{ oldText: "broken", newText: "fixed" }] } },
+                  { tool: "jumi_set_pr_body", args: { markdown: "fix the app" } },
+                  { tool: "jumi_set_handoff", args: { notes: "edited app.txt" } },
+                ]),
+                prepareCheckout: async (workdir) => {
+                  await rm(workdir, { recursive: true, force: true });
+                  git(process.cwd(), ["clone", "-q", bare!, workdir]);
+                  if (kind === "implement") {
+                    git(workdir, ["checkout", "-qb", branch, "origin/main"]);
+                  } else {
+                    git(workdir, ["checkout", "-qB", branch, "origin/feature"]);
+                  }
+                  return {
+                    branch,
+                    env: { ...process.env, GIT_ALLOW_PROTOCOL: "file" },
+                    cleanup: async () => undefined,
+                  };
+                },
+              },
+            },
+            () => undefined
+          );
+          expect(tick).toBe("processed");
+          const row = await store.get(1);
+          expect(row?.state).toBe("succeeded");
+          const files = bareBranchFiles(bare!, branch);
+          expect(files).toContain("app.txt");
+          expect(files.every((file) => file !== ".jumi-tmp" && !file.startsWith(".jumi-tmp/"))).toBe(true);
+          expect(bareFileAt(bare!, branch, "app.txt")).toContain("fixed");
+        }
+      );
+    });
+  }
+
+  test("scratch-only session settles no-changes with no push", async () => {
+    allowUnsandboxed();
+    await withTempDirs(
+      ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
+      async (home, work, bare, seed) => {
+        await seedBare(bare!, seed!);
+        const store = new MemoryReviewJobStore();
+        await store.enqueueIssue(makeIssueJob());
+        const api = makeIssueApi({
+          getRepo: async () => ({
+            name: "demo",
+            full_name: "kirmanak/demo",
+            html_url: "https://gitea.example/kirmanak/demo",
+            clone_url: "https://gitea.example/kirmanak/demo.git",
+            default_branch: "main",
+            owner: { login: "kirmanak" },
+            private: false,
+          }),
+        });
+        const config = makeWorkerConfig({ workdir: work!, home: home!, harnessMode: "pi" });
+        const branch = "jumi/issue-12-fix-the-thing";
+        const tick = await processWorkerTick(
+          store,
+          config,
+          api as unknown as IssueApi,
+          "worker-1",
+          {
+            piDeployment: piDeployment(),
+            piSeams: {
+              ...loopbackSeams([
+                { tool: "write", args: { path: ".jumi-tmp/scratch/leak.txt", content: "secret\n" } },
+                { tool: "jumi_skip", args: { reason: "nothing to change" } },
+              ]),
+              prepareCheckout: async (workdir) => {
+                await rm(workdir, { recursive: true, force: true });
+                git(process.cwd(), ["clone", "-q", bare!, workdir]);
+                git(workdir, ["checkout", "-qb", branch, "origin/main"]);
+                return {
+                  branch,
+                  env: { ...process.env, GIT_ALLOW_PROTOCOL: "file" },
+                  cleanup: async () => undefined,
+                };
+              },
+            },
+          },
+          () => undefined
+        );
+        expect(tick).toBe("processed");
+        const row = await store.get(1);
+        expect(row?.state).toBe("skipped");
+        expect(bareHasRef(bare!, branch)).toBe(false);
+        expect(api.callsTo("createPullRequest")).toHaveLength(0);
+      }
+    );
+  });
+
+  test("a head that already tracks .jumi-tmp refuses to push", async () => {
+    allowUnsandboxed();
+    await withTempDirs(
+      ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
+      async (home, work, bare, seed) => {
+        git(process.cwd(), ["init", "-q", seed!]);
+        git(seed!, ["config", "user.email", "test@example.com"]);
+        git(seed!, ["config", "user.name", "test"]);
+        await writeFile(join(seed!, "app.txt"), "broken\n");
+        await Bun.write(join(seed!, ".jumi-tmp", "tracked.txt"), "tracked scratch\n");
+        git(seed!, ["add", "-A"]);
+        git(seed!, ["commit", "-qm", "init with tracked scratch"]);
+        git(seed!, ["branch", "-M", "main"]);
+        git(process.cwd(), ["clone", "-q", "--bare", seed!, bare!]);
+        const before = String(
+          Bun.spawnSync(["git", "rev-parse", "main"], { cwd: bare!, stdout: "pipe" }).stdout ?? ""
+        ).trim();
+        const store = new MemoryReviewJobStore();
+        await store.enqueueIssue(makeIssueJob());
+        const api = makeIssueApi({
+          getRepo: async () => ({
+            name: "demo",
+            full_name: "kirmanak/demo",
+            html_url: "https://gitea.example/kirmanak/demo",
+            clone_url: "https://gitea.example/kirmanak/demo.git",
+            default_branch: "main",
+            owner: { login: "kirmanak" },
+            private: false,
+          }),
+        });
+        const config = makeWorkerConfig({ workdir: work!, home: home!, harnessMode: "pi" });
+        const branch = "jumi/issue-12-fix-the-thing";
+        const tick = await processWorkerTick(
+          store,
+          config,
+          api as unknown as IssueApi,
+          "worker-1",
+          {
+            piDeployment: piDeployment(),
+            piSeams: {
+              ...loopbackSeams([
+                { tool: "edit", args: { path: "app.txt", edits: [{ oldText: "broken", newText: "fixed" }] } },
+                { tool: "jumi_set_pr_body", args: { markdown: "fix the app" } },
+                { tool: "jumi_set_handoff", args: { notes: "edited app.txt" } },
+              ]),
+              prepareCheckout: async (workdir) => {
+                await rm(workdir, { recursive: true, force: true });
+                git(process.cwd(), ["clone", "-q", bare!, workdir]);
+                git(workdir, ["checkout", "-qb", branch, "origin/main"]);
+                return {
+                  branch,
+                  env: { ...process.env, GIT_ALLOW_PROTOCOL: "file" },
+                  cleanup: async () => undefined,
+                };
+              },
+            },
+          },
+          () => undefined
+        );
+        expect(tick).toBe("processed");
+        const row = await store.get(1);
+        expect(row?.state).toBe("skipped");
+        const refusal = String((row as unknown as { resultReason?: unknown }).resultReason ?? row?.error ?? "");
+        expect(refusal).toContain(".jumi-tmp");
+        expect(bareHasRef(bare!, branch)).toBe(false);
+        const after = String(
+          Bun.spawnSync(["git", "rev-parse", "main"], { cwd: bare!, stdout: "pipe" }).stdout ?? ""
+        ).trim();
+        expect(after).toBe(before);
+        expect(api.callsTo("createPullRequest")).toHaveLength(0);
+      }
+    );
+  });
+});

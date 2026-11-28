@@ -28,6 +28,15 @@
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { EngineFailedError } from "./engine.ts";
+import {
+  ATTACHMENTS_DIR,
+  attachmentsTrackedReason,
+  ENGINE_TEMP_DIR,
+  engineScratchTrackedReason,
+  ensureEngineScratchIgnored,
+  tipTracksAttachments,
+  tipTracksEngineScratch,
+} from "./engine_scratch.ts";
 import { buildPiAttemptStamp, type PiAttemptRole, type PiAttemptStamp } from "./pi_attempt.ts";
 import { runPiHop } from "./pi_hop.ts";
 import { classifyPiGoError } from "./pi_opencode_go.ts";
@@ -730,11 +739,38 @@ async function piCommitAll(
     abortSignal
       ? runGit([...configArgs, ...args], { cwd: workdir, env, signal: abortSignal })
       : runGit([...configArgs, ...args], { cwd: workdir, env });
+  const withoutScratch = (status: string): string =>
+    status
+      .split(/\r?\n/)
+      .filter((line) => {
+        if (!line.trim()) return false;
+        const rest = line.length >= 4 ? line.slice(3) : line;
+        const parts = rest.split(" -> ").map((part) => part.trim().replace(/^"|"$/g, "").replace(/\/$/, ""));
+        if (parts.length === 0) return true;
+        // A rename line counts as scratch-only when every side is scratch.
+        return !parts.every(
+          (path) =>
+            path === ENGINE_TEMP_DIR ||
+            path.startsWith(`${ENGINE_TEMP_DIR}/`) ||
+            path === ATTACHMENTS_DIR ||
+            path.startsWith(`${ATTACHMENTS_DIR}/`)
+        );
+      })
+      .join("\n")
+      .trim();
   const status = await run(["status", "--porcelain"]);
-  if (!status.trim()) return false;
+  if (!withoutScratch(status)) return false;
+  // The checkout's `.git/info/exclude` (written by `preparePiWorkerCheckout`)
+  // already ignores scratch, so a plain `add -A` skips provider auth and
+  // session transcripts. An explicit `:(exclude)` pathspec is not used here:
+  // on some git versions it errors when the path is ignored. As defense in
+  // depth for a missing exclude entry, unstage anything under scratch that
+  // the add above may have picked up; this is a no-op when nothing was
+  // staged and exits quietly when the paths do not exist.
   await run(["add", "-A"]);
+  await run(["reset", "-q", "--", ENGINE_TEMP_DIR, ATTACHMENTS_DIR]);
   const again = await run(["status", "--porcelain"]);
-  if (!again.trim()) return false;
+  if (!withoutScratch(again)) return false;
   await run(["-c", `user.name=${author.name}`, "-c", `user.email=${author.email}`, "commit", "-m", message]);
   return true;
 }
@@ -1117,6 +1153,11 @@ async function preparePiWorkerCheckout(
     }
     branch = headRef;
   }
+  // Parent-owned harness scratch lives inside this worktree
+  // (`.jumi-tmp/scratch`, `.jumi-tmp/pi-shell-home`): keep it untracked and
+  // out of `git status` noise the same way legacy checkouts do, so the
+  // release commit below cannot stage provider auth or transcripts.
+  await ensureEngineScratchIgnored(workdir);
   return { branch, env, cleanup: async () => rm(workdir, { recursive: true, force: true }).catch(() => undefined) };
 }
 
@@ -1149,6 +1190,24 @@ async function publishPiWorkerRelease(
     opts.abortSignal
       ? runGit([...gitConfigArgs(), ...args], { cwd, env: release.env, signal: opts.abortSignal })
       : runGit([...gitConfigArgs(), ...args], { cwd, env: release.env });
+  // Legacy refuses to push when the tip tracks scratch or staged inputs
+  // (fixes for #333 and #421): the same refusal applies here so a tracked
+  // `.jumi-tmp` or `.jumi-attachments` path can never be published, even when
+  // the session's own edit is legitimate.
+  const configuredGit = (
+    args: string[],
+    gitOpts: { cwd: string; env: Record<string, string | undefined> }
+  ): Promise<string> => run(args, gitOpts.cwd);
+  if (await tipTracksEngineScratch(configuredGit, { cwd: workdir, env: release.env })) {
+    const reason = engineScratchTrackedReason(release.branch);
+    await opts.savePi({ kind: "skip", reason, piAttempt: opts.stamp });
+    return { status: "skipped", reason };
+  }
+  if (await tipTracksAttachments(configuredGit, { cwd: workdir, env: release.env })) {
+    const reason = attachmentsTrackedReason(release.branch);
+    await opts.savePi({ kind: "skip", reason, piAttempt: opts.stamp });
+    return { status: "skipped", reason };
+  }
   if (!opts.seams?.skipPush) {
     await run(["push", "origin", release.branch], workdir);
   }
