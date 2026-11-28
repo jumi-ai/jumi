@@ -1072,6 +1072,7 @@ export async function processWorkerTick(
             body: job.body,
             ...(job.defaultBranch ? { defaultBranch: job.defaultBranch } : {}),
             ...(job.cloneUrl ? { cloneUrl: job.cloneUrl } : {}),
+            ...(job.trigger ? { trigger: job.trigger } : {}),
             config: {
               workdir: effectiveConfig.workdir,
               home: effectiveConfig.home,
