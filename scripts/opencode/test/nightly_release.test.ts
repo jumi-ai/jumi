@@ -500,3 +500,75 @@ describe("release environment guard", () => {
     expect(yaml).toContain("steps.override.outputs.skipped == 'true' && steps.gate.outputs.decision == 'eval'");
   });
 });
+
+describe("nightly releasable target", () => {
+  async function nightlyYaml(): Promise<string> {
+    return readFile(join(repoRoot, ".github", "workflows", "jumi-nightly-release.yml"), "utf8");
+  }
+
+  test("the gate resolves the newest releasable commit before the override check", async () => {
+    const yaml = await nightlyYaml();
+    expect(yaml).toContain("bun src/release.ts releasable-sha");
+    expect(yaml).toContain('gout "head-sha=${HEAD_SHA}"');
+    expect(yaml).toContain('gout "target-sha=${TARGET_SHA}"');
+    expect(yaml.indexOf("releasable-sha")).toBeLessThan(yaml.indexOf("check-override"));
+  });
+
+  test("an already-released target is a noop with no issue opened or commented", async () => {
+    const yaml = await nightlyYaml();
+    expect(yaml).toContain("already released as ${VERSION}; skipped ${SKIPPED_COUNT} workflow commits");
+    expect(yaml).toContain(
+      "if: steps.gate.outputs.decision == 'inconclusive' || (steps.gate.outputs.decision == 'eval'"
+    );
+    // A noop uploads no artifact and reports no failing night.
+    expect(yaml).toContain("if: always() && steps.gate.outputs.decision != 'noop'");
+  });
+
+  test("version and candidates resolve against the target, never HEAD", async () => {
+    const yaml = await nightlyYaml();
+    expect(yaml).not.toContain("bun src/release.ts next-version");
+    expect(yaml).toContain('candidate-status --sha "${TARGET_SHA}"');
+    expect(yaml).toContain('candidate-status --sha "${{ steps.gate.outputs.target-sha }}"');
+    expect(yaml).toContain('--head-sha "${TARGET_SHA}"');
+    expect(yaml).toContain('--reviewer-revision "${TARGET_SHA}"');
+    expect(yaml).toContain('--worker-revision "${TARGET_SHA}"');
+    expect(yaml).not.toContain('candidate-status --sha "${HEAD_SHA}"');
+    expect(yaml).not.toContain('--head-sha "${HEAD_SHA}"');
+    expect(yaml).not.toContain('--reviewer-revision "${HEAD_SHA}"');
+    expect(yaml).not.toContain('--worker-revision "${HEAD_SHA}"');
+  });
+
+  test("every release use switches to target-sha while head-sha stays the real HEAD", async () => {
+    const yaml = await nightlyYaml();
+    expect(yaml).toContain("GITHUB_SHA: ${{ steps.gate.outputs.target-sha }}");
+    expect(yaml).toContain('is-head-released "${{ steps.gate.outputs.target-sha }}"');
+    expect(yaml).toContain('--head-sha "${{ steps.gate.outputs.target-sha }}"');
+    expect(yaml).toContain("name: nightly-eval-${{ steps.gate.outputs.target-sha }}");
+    expect(yaml).toContain('--arg head "${{ steps.gate.outputs.head-sha }}"');
+    expect(yaml).toContain('--arg target "${{ steps.gate.outputs.target-sha }}"');
+  });
+
+  test("the issue range and both summaries use the target and record the skipped commits", async () => {
+    const yaml = await nightlyYaml();
+    expect(yaml).toContain(
+      "'{decision:$decision, reason:$reason, head:$head, target:$target, version:$version, skipped:$skipped}'"
+    );
+    expect(yaml).toContain("skipped.json");
+    expect(yaml).toContain("ships with the next code-only commit");
+    // The fallback issue body ranges from the base tag to the target commit.
+    expect(yaml).toContain(
+      '"${{ steps.gate.outputs.base-tag }}" \\\n                "${{ steps.gate.outputs.target-sha }}"'
+    );
+    // The eval summary overwrites summary.json with the same target and the
+    // skipped list.
+    expect(yaml).toContain("evaluateExit:$evaluateExit, skipped:$skipped}");
+  });
+
+  test("the override publishes the same target the scheduled night resolved", async () => {
+    const yaml = await nightlyYaml();
+    // One publish step serves both the passing night and the override, and it
+    // tags the target: the override resolves no SHA of its own.
+    expect(yaml).toContain("GITHUB_SHA: ${{ steps.gate.outputs.target-sha }}");
+    expect(yaml.split("bun src/release.ts releasable-sha").length - 1).toBe(1);
+  });
+});

@@ -4,6 +4,7 @@ import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { checkCandidates } from "../src/nightly_release.ts";
 import {
   advertisedNextVersion,
   buildReleaseBody,
@@ -11,6 +12,7 @@ import {
   computeRelease,
   computeReleaseForSha,
   contractEnvIssues,
+  findReleasableSha,
   formatContractEnvIssue,
   gitOpsLoaderEnv,
   nextVersionFrom,
@@ -1647,5 +1649,226 @@ describe("parseSemVerTag", () => {
     expect(parseSemVerTag("v1.0.0")).toEqual({ major: 1, minor: 0, patch: 0 });
     expect(parseSemVerTag("v1.0.0-rc.1")).toBeNull();
     expect(parseSemVerTag("1.0.0")).toBeNull();
+  });
+});
+
+describe("releasable-sha target walk", () => {
+  const revParse = (dir: string, ref: string): string => {
+    const result = spawnSync("git", ["rev-parse", ref], { cwd: dir, encoding: "utf8" });
+    if (result.status !== 0) throw new Error(`git rev-parse ${ref} failed`);
+    return String(result.stdout).trim();
+  };
+
+  async function seedTaggedRepo(dir: string): Promise<void> {
+    await mkdir(join(dir, "deploy"), { recursive: true });
+    await writeFile(join(dir, "deploy/contract.md"), BASE_CONTRACT);
+    git(["add", "deploy/contract.md"], dir);
+    git(["commit", "-m", "baseline"], dir);
+    git(["tag", "-a", "v1.0.0", "-m", "v1.0.0"], dir);
+  }
+
+  async function codeCommit(dir: string, name: string): Promise<string> {
+    await writeFile(join(dir, `${name}.txt`), `${name}\n`);
+    git(["add", `${name}.txt`], dir);
+    git(["commit", "-m", `code ${name}`], dir);
+    return revParse(dir, "HEAD");
+  }
+
+  async function workflowCommit(dir: string, name: string): Promise<string> {
+    await mkdir(join(dir, ".github/workflows"), { recursive: true });
+    await writeFile(join(dir, ".github/workflows", `${name}.yml`), `name: ${name}\non: push\n`);
+    git(["add", `.github/workflows/${name}.yml`], dir);
+    git(["commit", "-m", `workflow ${name}`], dir);
+    return revParse(dir, "HEAD");
+  }
+
+  async function workflowAndCodeCommit(dir: string, name: string): Promise<string> {
+    await mkdir(join(dir, ".github/workflows"), { recursive: true });
+    await writeFile(join(dir, ".github/workflows", `${name}.yml`), `name: ${name}\non: push\n`);
+    await writeFile(join(dir, `${name}.txt`), `${name}\n`);
+    git(["add", `.github/workflows/${name}.yml`, `${name}.txt`], dir);
+    git(["commit", "-m", `workflow and code ${name}`], dir);
+    return revParse(dir, "HEAD");
+  }
+
+  test("workflow-only HEAD over an untagged code commit targets the code commit", async () => {
+    await withRepo(
+      async (dir) => {
+        await seedTaggedRepo(dir);
+        await codeCommit(dir, "a");
+        await workflowCommit(dir, "b");
+      },
+      async (dir) => {
+        const head = revParse(dir, "HEAD");
+        const code = revParse(dir, "HEAD~1");
+        for (const target of [findReleasableSha(dir, "HEAD"), findReleasableSha(dir)]) {
+          expect(target?.sha).toBe(code);
+          expect(target?.alreadyReleased).toBe(false);
+          expect(target?.version).toBe(computeReleaseForSha(dir, code)?.version);
+          expect(target?.skipped.map((entry) => entry.sha)).toEqual([head]);
+          expect(target?.skipped[0]?.kind).toBe("workflow-only");
+          expect(target?.skipped[0]?.subject).toBe("workflow b");
+        }
+      }
+    );
+  });
+
+  test("workflow-only HEAD over the tagged commit is already released", async () => {
+    await withRepo(
+      async (dir) => {
+        await seedTaggedRepo(dir);
+        await workflowCommit(dir, "b");
+      },
+      async (dir) => {
+        const head = revParse(dir, "HEAD");
+        const tagged = revParse(dir, "HEAD~1");
+        const target = findReleasableSha(dir, "HEAD");
+        expect(target?.sha).toBe(tagged);
+        expect(target?.alreadyReleased).toBe(true);
+        expect(target?.version).toBe("v1.0.0");
+        expect(target?.skipped.map((entry) => entry.sha)).toEqual([head]);
+        expect(target?.skipped[0]?.kind).toBe("workflow-only");
+      }
+    );
+  });
+
+  test("code commit at HEAD targets HEAD with nothing skipped", async () => {
+    await withRepo(
+      async (dir) => {
+        await seedTaggedRepo(dir);
+        await codeCommit(dir, "a");
+      },
+      async (dir) => {
+        const head = revParse(dir, "HEAD");
+        const target = findReleasableSha(dir, "HEAD");
+        expect(target?.sha).toBe(head);
+        expect(target?.alreadyReleased).toBe(false);
+        expect(target?.version).toBe(computeReleaseForSha(dir, head)?.version);
+        expect(target?.skipped).toEqual([]);
+      }
+    );
+  });
+
+  test("code, workflow, code, workflow targets the second code commit only", async () => {
+    await withRepo(
+      async (dir) => {
+        await seedTaggedRepo(dir);
+        await codeCommit(dir, "a");
+        await workflowCommit(dir, "b");
+        await codeCommit(dir, "c");
+        await workflowCommit(dir, "d");
+      },
+      async (dir) => {
+        const secondCode = revParse(dir, "HEAD~1");
+        const head = revParse(dir, "HEAD");
+        const target = findReleasableSha(dir, "HEAD");
+        expect(target?.sha).toBe(secondCode);
+        expect(target?.alreadyReleased).toBe(false);
+        expect(target?.version).toBe(computeReleaseForSha(dir, secondCode)?.version);
+        expect(target?.skipped.map((entry) => entry.sha)).toEqual([head]);
+      }
+    );
+  });
+
+  test("a workflow-and-code commit at HEAD is skipped and reported with that kind", async () => {
+    await withRepo(
+      async (dir) => {
+        await seedTaggedRepo(dir);
+        await codeCommit(dir, "a");
+        await workflowAndCodeCommit(dir, "b");
+      },
+      async (dir) => {
+        const code = revParse(dir, "HEAD~1");
+        const head = revParse(dir, "HEAD");
+        const target = findReleasableSha(dir, "HEAD");
+        expect(target?.sha).toBe(code);
+        expect(target?.alreadyReleased).toBe(false);
+        expect(target?.skipped.map((entry) => entry.sha)).toEqual([head]);
+        expect(target?.skipped[0]?.kind).toBe("workflow-and-code");
+        expect(target?.skipped[0]?.subject).toBe("workflow and code b");
+      }
+    );
+  });
+
+  test("a releasable HEAD with a missing candidate stays inconclusive, never falls back", async () => {
+    await withRepo(
+      async (dir) => {
+        await seedTaggedRepo(dir);
+        await codeCommit(dir, "a");
+        await codeCommit(dir, "b");
+      },
+      async (dir) => {
+        const older = revParse(dir, "HEAD~1");
+        const head = revParse(dir, "HEAD");
+        const target = findReleasableSha(dir, "HEAD");
+        // The walk stops at HEAD: it never falls back to the older commit.
+        expect(target?.sha).toBe(head);
+        expect(target?.sha).not.toBe(older);
+        const checked = checkCandidates({
+          headSha: target!.sha,
+          expectedVersion: target!.version,
+          reviewer: null,
+          worker: { digest: "sha256:bbb", version: target!.version, revision: target!.sha },
+        });
+        expect(checked.ok).toBe(false);
+        if (!checked.ok) expect(checked.reason).toBe("missing-candidate");
+      }
+    );
+  });
+
+  test("no tag and only workflow commits has no releasable commit", async () => {
+    await withRepo(
+      async (dir) => {
+        await mkdir(join(dir, ".github/workflows"), { recursive: true });
+        await writeFile(join(dir, ".github/workflows/ci.yml"), "name: ci\non: push\n");
+        git(["add", ".github/workflows/ci.yml"], dir);
+        git(["commit", "-m", "workflow only"], dir);
+      },
+      async (dir) => {
+        expect(findReleasableSha(dir, "HEAD")).toBeNull();
+      }
+    );
+  });
+
+  test("releasable-sha CLI prints the target JSON and exits 2 with no target", async () => {
+    const script = join(repoRoot, "scripts", "opencode", "src", "release.ts");
+    await withRepo(
+      async (dir) => {
+        await seedTaggedRepo(dir);
+        await codeCommit(dir, "a");
+        await workflowCommit(dir, "b");
+      },
+      async (dir) => {
+        const head = revParse(dir, "HEAD");
+        const code = revParse(dir, "HEAD~1");
+        const ok = spawnSync("bun", [script, "releasable-sha", "HEAD"], { cwd: dir, encoding: "utf8" });
+        expect(ok.status).toBe(0);
+        const parsed = JSON.parse(String(ok.stdout)) as {
+          sha: string;
+          version: string;
+          alreadyReleased: boolean;
+          skipped: Array<{ sha: string; subject: string; kind: string }>;
+        };
+        expect(parsed.sha).toBe(code);
+        expect(parsed.alreadyReleased).toBe(false);
+        expect(parsed.skipped.map((entry) => entry.sha)).toEqual([head]);
+        const missing = spawnSync("bun", [script, "releasable-sha", "HEAD~100"], { cwd: dir, encoding: "utf8" });
+        expect(missing.status).not.toBe(0);
+      }
+    );
+    await withRepo(
+      async (dir) => {
+        await mkdir(join(dir, ".github/workflows"), { recursive: true });
+        await writeFile(join(dir, ".github/workflows/ci.yml"), "name: ci\non: push\n");
+        git(["add", ".github/workflows/ci.yml"], dir);
+        git(["commit", "-m", "workflow only"], dir);
+      },
+      async (dir) => {
+        const missing = spawnSync("bun", [script, "releasable-sha"], { cwd: dir, encoding: "utf8" });
+        expect(missing.status).toBe(2);
+        expect(String(missing.stderr)).toContain("missing-case");
+        expect(String(missing.stdout).trim()).toBe("");
+      }
+    );
   });
 });
