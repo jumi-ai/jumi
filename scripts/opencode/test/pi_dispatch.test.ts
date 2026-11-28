@@ -786,6 +786,224 @@ describe("pi worker ticks", () => {
     }
   });
 
+  test("follow-up push applies set_pr_body to the pull request body", async () => {
+    allowUnsandboxed();
+    await withTempDirs(
+      ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
+      async (home, work, bare, seed) => {
+        await seedBare(bare!, seed!);
+        const store = new MemoryReviewJobStore();
+        await store.enqueueIssue(makeIssueJob({ mode: "follow-up", prNumber: 19, headSha: "abc123" }));
+        const api = makeIssueApi({
+          getRepo: async () => ({
+            name: "demo",
+            full_name: "kirmanak/demo",
+            html_url: "https://gitea.example/kirmanak/demo",
+            clone_url: "https://gitea.example/kirmanak/demo.git",
+            default_branch: "main",
+            owner: { login: "kirmanak" },
+            private: false,
+          }),
+          getPR: async () => ({
+            number: 19,
+            title: "t",
+            body: "maintainer notes",
+            state: "open",
+            html_url: "https://gitea.example/kirmanak/demo/pulls/19",
+            user: { login: "alice" },
+            head: { ref: "feature", sha: "abc123", repo: { full_name: "kirmanak/demo", clone_url: "x" } },
+            base: { ref: "main", sha: "basesha" },
+            merged: false,
+            created_at: "",
+            updated_at: "",
+          }),
+        });
+        const config = makeWorkerConfig({ workdir: work!, home: home!, harnessMode: "pi" });
+        const tick = await processWorkerTick(
+          store,
+          config,
+          api as unknown as IssueApi,
+          "worker-1",
+          {
+            piDeployment: piDeployment(),
+            piSeams: {
+              ...loopbackSeams([
+                { tool: "edit", args: { path: "app.txt", edits: [{ oldText: "broken", newText: "fixed" }] } },
+                { tool: "jumi_set_pr_body", args: { markdown: "follow-up notes for the fix" } },
+                { tool: "jumi_set_handoff", args: { notes: "done" } },
+              ]),
+              prepareCheckout: async (workdir) => {
+                await rm(workdir, { recursive: true, force: true });
+                git(process.cwd(), ["clone", "-q", bare!, workdir]);
+                git(workdir, ["checkout", "-qB", "feature", "origin/feature"]);
+                return {
+                  branch: "feature",
+                  env: { ...process.env, GIT_ALLOW_PROTOCOL: "file" },
+                  cleanup: async () => undefined,
+                };
+              },
+            },
+          },
+          () => undefined
+        );
+        expect(tick).toBe("processed");
+        const bodies = api.callsTo("updatePullRequestBody");
+        expect(bodies).toHaveLength(1);
+        const published = String(bodies[0]!.args[3]);
+        expect(published.startsWith("maintainer notes")).toBe(true);
+        expect(published).toContain("<!-- jumi-pr-body:start -->");
+        expect(published).toContain("follow-up notes for the fix");
+        const pushed = Bun.spawnSync(["git", "log", "--oneline", "feature"], { cwd: bare!, stdout: "pipe" });
+        expect(String(pushed.stdout)).toContain("Fix the thing");
+      }
+    );
+  });
+
+  test("follow-up no-changes still applies set_pr_body without a push", async () => {
+    allowUnsandboxed();
+    await withTempDirs(
+      ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
+      async (home, work, bare, seed) => {
+        await seedBare(bare!, seed!);
+        const store = new MemoryReviewJobStore();
+        await store.enqueueIssue(makeIssueJob({ mode: "follow-up", prNumber: 19, headSha: "abc123" }));
+        const api = makeIssueApi({
+          getRepo: async () => ({
+            name: "demo",
+            full_name: "kirmanak/demo",
+            html_url: "https://gitea.example/kirmanak/demo",
+            clone_url: "https://gitea.example/kirmanak/demo.git",
+            default_branch: "main",
+            owner: { login: "kirmanak" },
+            private: false,
+          }),
+          getPR: async () => ({
+            number: 19,
+            title: "t",
+            body: "maintainer notes",
+            state: "open",
+            html_url: "https://gitea.example/kirmanak/demo/pulls/19",
+            user: { login: "alice" },
+            head: { ref: "feature", sha: "abc123", repo: { full_name: "kirmanak/demo", clone_url: "x" } },
+            base: { ref: "main", sha: "basesha" },
+            merged: false,
+            created_at: "",
+            updated_at: "",
+          }),
+        });
+        const config = makeWorkerConfig({ workdir: work!, home: home!, harnessMode: "pi" });
+        const tick = await processWorkerTick(
+          store,
+          config,
+          api as unknown as IssueApi,
+          "worker-1",
+          {
+            piDeployment: piDeployment(),
+            piSeams: {
+              ...loopbackSeams([
+                { tool: "jumi_set_pr_body", args: { markdown: "nothing left to do" } },
+                { tool: "jumi_no_changes", args: { reason: "already fixed" } },
+              ]),
+              prepareCheckout: async (workdir) => {
+                await rm(workdir, { recursive: true, force: true });
+                git(process.cwd(), ["clone", "-q", bare!, workdir]);
+                git(workdir, ["checkout", "-qB", "feature", "origin/feature"]);
+                return {
+                  branch: "feature",
+                  env: { ...process.env, GIT_ALLOW_PROTOCOL: "file" },
+                  cleanup: async () => undefined,
+                };
+              },
+            },
+          },
+          () => undefined
+        );
+        expect(tick).toBe("processed");
+        const bodies = api.callsTo("updatePullRequestBody");
+        expect(bodies).toHaveLength(1);
+        const published = String(bodies[0]!.args[3]);
+        expect(published.startsWith("maintainer notes")).toBe(true);
+        expect(published).toContain("<!-- jumi-pr-body:start -->");
+        expect(published).toContain("nothing left to do");
+        const count = Bun.spawnSync(["git", "rev-list", "--count", "feature"], { cwd: bare!, stdout: "pipe" });
+        expect(String(count.stdout).trim()).toBe("1");
+      }
+    );
+  });
+
+  test("conflict push applies set_pr_body to the pull request body", async () => {
+    allowUnsandboxed();
+    await withTempDirs(
+      ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
+      async (home, work, bare, seed) => {
+        await seedBare(bare!, seed!);
+        const store = new MemoryReviewJobStore();
+        await store.enqueueIssue(makeIssueJob({ mode: "conflict", prNumber: 19, headSha: "abc123" }));
+        const api = makeIssueApi({
+          getRepo: async () => ({
+            name: "demo",
+            full_name: "kirmanak/demo",
+            html_url: "https://gitea.example/kirmanak/demo",
+            clone_url: "https://gitea.example/kirmanak/demo.git",
+            default_branch: "main",
+            owner: { login: "kirmanak" },
+            private: false,
+          }),
+          getPR: async () => ({
+            number: 19,
+            title: "t",
+            body: "conflict base body",
+            state: "open",
+            html_url: "https://gitea.example/kirmanak/demo/pulls/19",
+            user: { login: "alice" },
+            head: { ref: "feature", sha: "abc123", repo: { full_name: "kirmanak/demo", clone_url: "x" } },
+            base: { ref: "main", sha: "basesha" },
+            merged: false,
+            created_at: "",
+            updated_at: "",
+          }),
+        });
+        const config = makeWorkerConfig({ workdir: work!, home: home!, harnessMode: "pi" });
+        const tick = await processWorkerTick(
+          store,
+          config,
+          api as unknown as IssueApi,
+          "worker-1",
+          {
+            piDeployment: piDeployment(),
+            piSeams: {
+              ...loopbackSeams([
+                { tool: "edit", args: { path: "app.txt", edits: [{ oldText: "broken", newText: "fixed" }] } },
+                { tool: "jumi_set_pr_body", args: { markdown: "resolved the conflict" } },
+                { tool: "jumi_set_handoff", args: { notes: "resolved" } },
+              ]),
+              prepareCheckout: async (workdir) => {
+                await rm(workdir, { recursive: true, force: true });
+                git(process.cwd(), ["clone", "-q", bare!, workdir]);
+                git(workdir, ["checkout", "-qB", "feature", "origin/feature"]);
+                return {
+                  branch: "feature",
+                  env: { ...process.env, GIT_ALLOW_PROTOCOL: "file" },
+                  cleanup: async () => undefined,
+                };
+              },
+            },
+          },
+          () => undefined
+        );
+        expect(tick).toBe("processed");
+        const bodies = api.callsTo("updatePullRequestBody");
+        expect(bodies).toHaveLength(1);
+        const published = String(bodies[0]!.args[3]);
+        expect(published.startsWith("conflict base body")).toBe(true);
+        expect(published).toContain("<!-- jumi-pr-body:start -->");
+        expect(published).toContain("resolved the conflict");
+        const pushed = Bun.spawnSync(["git", "log", "--oneline", "feature"], { cwd: bare!, stdout: "pipe" });
+        expect(String(pushed.stdout)).toContain("Fix the thing");
+      }
+    );
+  });
+
   test("private repo refuses without a session call and without legacy spawn", async () => {
     allowUnsandboxed();
     await withTempDirs(["jumi-pi-home-", "jumi-pi-work-"], async (home, work) => {

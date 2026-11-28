@@ -60,7 +60,13 @@ import {
 import type { ConflictResult } from "./conflict.ts";
 import type { FollowUpResult } from "./followup.ts";
 import type { ImplementResult } from "./implement.ts";
-import { wrapJumiPrBody } from "./implement.ts";
+import {
+  buildFollowupPullRequestBody,
+  type RemainingItem,
+  replaceJumiPrBodyRegion,
+  resolveWorkerPrBody,
+  wrapJumiPrBody,
+} from "./implement.ts";
 import { pullAuthorCanPush } from "./permissions.ts";
 import { runPiReviewAttempt } from "./pi_review.ts";
 import { type PiWorkerIntent, runPiWorkerAttempt } from "./pi_worker.ts";
@@ -80,6 +86,7 @@ import {
 } from "./review.ts";
 import { checkReviewSandbox } from "./review_sandbox.ts";
 import { ReviewVerdictStore } from "./review_verdict_store.ts";
+import type { RunnerStamp } from "./runners.ts";
 import { errorMessage, isAbortError } from "./util/error.ts";
 import { WorkerResultStore } from "./worker_mcp.ts";
 
@@ -878,6 +885,24 @@ export async function runPiWorkerJob(
     }
     if (skipReason) {
       await savePi({ kind: "skip", reason: skipReason, piAttempt: stamp });
+      if (
+        (opts.kind === "follow-up" || opts.kind === "conflict") &&
+        opts.prNumber !== undefined &&
+        seamWorkdir === undefined
+      ) {
+        const description = await resolveWorkerPrBody(store, workdir, log);
+        await refreshPiWorkerPrBody({
+          api: opts.api,
+          owner: opts.owner,
+          repo: opts.repo,
+          prNumber: opts.prNumber,
+          issueNumber: opts.issueNumber,
+          description,
+          remaining: store.getPrRemaining(),
+          runner: { type: "pi", model: hop.route.name },
+          log,
+        });
+      }
       return intent === "follow-up" || opts.kind === "implement"
         ? { status: "no-changes" }
         : { status: "skipped", reason: skipReason };
@@ -906,11 +931,26 @@ export async function runPiWorkerJob(
 
     // Production release from the same worktree the session edited.
     const prBody = store.getPrBody() ?? store.getHandoff() ?? `Pi ${opts.kind} for #${opts.issueNumber}.`;
-    return await publishPiWorkerRelease(
+    const result = await publishPiWorkerRelease(
       { ...opts, savePi, stamp, hopRoute: hop.route, log, prBody },
       release!,
       workdir
     );
+    if ((opts.kind === "follow-up" || opts.kind === "conflict") && opts.prNumber !== undefined) {
+      const description = await resolveWorkerPrBody(store, workdir, log);
+      await refreshPiWorkerPrBody({
+        api: opts.api,
+        owner: opts.owner,
+        repo: opts.repo,
+        prNumber: opts.prNumber,
+        issueNumber: opts.issueNumber,
+        description,
+        remaining: store.getPrRemaining(),
+        runner: { type: "pi", model: hop.route.name },
+        log,
+      });
+    }
+    return result;
   } finally {
     await release?.cleanup().catch(() => undefined);
   }
@@ -979,6 +1019,54 @@ async function preparePiWorkerCheckout(
     branch = headRef;
   }
   return { branch, env, cleanup: async () => rm(workdir, { recursive: true, force: true }).catch(() => undefined) };
+}
+
+/**
+ * Follow-up/conflict body refresh for Pi workers: apply the session's
+ * `jumi_set_pr_body` (tool-first, `JUMI_PR.md` file fallback) through the
+ * same legacy refresh logic (`buildFollowupPullRequestBody` plus the
+ * fenced-region replace, so an unfenced maintainer body gains a fenced Jumi
+ * section and later rounds replace only that region). Runs on pushed and
+ * no-changes outcomes; a missing description or forge failure only logs and
+ * never fails a good code fix.
+ */
+async function refreshPiWorkerPrBody(opts: {
+  api: IssueApi;
+  owner: string;
+  repo: string;
+  prNumber: number;
+  issueNumber: number;
+  description: string | null | undefined;
+  remaining?: readonly RemainingItem[] | null | undefined;
+  runner: RunnerStamp;
+  log: (message: string) => void;
+}): Promise<void> {
+  if (opts.description == null || !opts.description.replaceAll("\0", "").trim()) {
+    opts.log("PR body not refreshed: empty description");
+    return;
+  }
+  try {
+    const live = await opts.api.getPR(opts.owner, opts.repo, opts.prNumber);
+    const built = buildFollowupPullRequestBody(
+      opts.issueNumber,
+      opts.description,
+      live.body,
+      opts.runner,
+      [],
+      undefined,
+      opts.remaining
+    );
+    const body = replaceJumiPrBodyRegion(live.body, built);
+    if (body === live.body) {
+      opts.log("PR body not refreshed: identical text");
+      return;
+    }
+    await opts.api.updatePullRequestBody(opts.owner, opts.repo, opts.prNumber, body);
+  } catch (err) {
+    opts.log(
+      `PR body not refreshed: forge error for ${opts.owner}/${opts.repo}#${opts.prNumber}: ${errorMessage(err)}`
+    );
+  }
 }
 
 async function publishPiWorkerRelease(
