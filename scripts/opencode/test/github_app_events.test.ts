@@ -89,6 +89,44 @@ describe("github app subscriptions (#1010)", () => {
     expect(logs[0]).toBe(status.warnings[0]);
   });
 
+  test("missing issue_dependencies produces exactly the expected warning line", async () => {
+    const all = GITHUB_REQUIRED_APP_EVENTS.map((required) => required.event);
+    const withoutDeps = all.filter((event) => event !== "issue_dependencies");
+    const logs: string[] = [];
+    const status = await checkGithubAppSubscriptions({
+      appId: "123",
+      privateKey: testPrivateKey(),
+      fetchImpl: async () => appResponse(withoutDeps),
+      log: (message) => {
+        logs.push(message);
+      },
+    });
+    const expected =
+      'github app not subscribed to "issue_dependencies": blocked-issue re-enqueue on dependency removal will not fire';
+    expect(status.warnings).toEqual([expected]);
+    expect(logs).toEqual([expected]);
+    expect(status.missing).toEqual(["issue_dependencies"]);
+  });
+
+  test("hung GET /app times out with one unreadable line and still resolves", async () => {
+    const logs: string[] = [];
+    const startedAt = Date.now();
+    const status = await checkGithubAppSubscriptions({
+      appId: "123",
+      privateKey: testPrivateKey(),
+      fetchImpl: () => new Promise<Response>(() => {}),
+      timeoutMs: 50,
+      log: (message) => {
+        logs.push(message);
+      },
+    });
+    expect(Date.now() - startedAt).toBeLessThan(5000);
+    expect(status.warnings).toHaveLength(1);
+    expect(logs).toHaveLength(1);
+    expect(status.warnings[0]).toMatch(/unreadable/);
+    expect(logs[0]).toBe(status.warnings[0]);
+  });
+
   test("missing helper is case-insensitive", () => {
     const warnings = missingGithubAppWarnings(["STATUS", "Check_Run"]);
     expect(warnings.some((line) => line.includes('"status"'))).toBe(false);

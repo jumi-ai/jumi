@@ -69,6 +69,11 @@ export const GITHUB_REQUIRED_APP_EVENTS: readonly GithubAppEventRequirement[] = 
     permission: "Checks (read)",
     effect: "review-green strict-refresh wake and Checks sibling-check wake will not fire",
   },
+  {
+    event: "issue_dependencies",
+    permission: "Issues (read)",
+    effect: "blocked-issue re-enqueue on dependency removal will not fire",
+  },
 ];
 
 export function githubAppWarningFor(event: string, effect: string): string {
@@ -94,6 +99,15 @@ export type GithubAppSubscriptionStatus = {
 
 type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
 
+/**
+ * Default ceiling for the startup `GET /app` metadata read. The router
+ * awaits this check before binding, so an unbounded wait would delay
+ * serving (webhooks, health probes) on a hung api.github.com. The default
+ * keeps the existing fail-open contract: a stall logs the same one-line
+ * `unreadable` warning as a failure and the router keeps starting.
+ */
+export const GITHUB_APP_SUBSCRIPTIONS_TIMEOUT_MS = 10_000;
+
 function parseGithubAppEvents(body: unknown): string[] | undefined {
   if (!body || typeof body !== "object" || Array.isArray(body)) return undefined;
   const events = (body as { events?: unknown }).events;
@@ -116,23 +130,43 @@ export async function checkGithubAppSubscriptions(opts: {
   apiUrl?: string;
   fetchImpl?: FetchLike;
   log?: (message: string) => void;
+  /** Ceiling for the `GET /app` read. Defaults to GITHUB_APP_SUBSCRIPTIONS_TIMEOUT_MS. */
+  timeoutMs?: number;
 }): Promise<GithubAppSubscriptionStatus> {
   const log = opts.log ?? ((message: string) => console.log(message));
   const base = (opts.apiUrl ?? GITHUB_API_URL).replace(/\/+$/, "");
+  const timeoutMs = opts.timeoutMs ?? GITHUB_APP_SUBSCRIPTIONS_TIMEOUT_MS;
   let subscribed: string[] = [];
+  let fetchTimer: ReturnType<typeof setTimeout> | undefined;
+  let timeoutTimer: ReturnType<typeof setTimeout> | undefined;
   try {
     const jwt = createGithubAppJwt({ appId: opts.appId, privateKey: opts.privateKey });
     const fetchImpl = opts.fetchImpl ?? ((input, init) => globalThis.fetch(input, init));
-    const res = await fetchImpl(`${base}/app`, {
-      method: "GET",
-      headers: {
-        Accept: "application/vnd.github+json",
-        Authorization: `Bearer ${jwt}`,
-        "X-GitHub-Api-Version": "2022-11-28",
-        "User-Agent": "jumi",
-      },
+    const controller = new AbortController();
+    fetchTimer = setTimeout(() => controller.abort(), timeoutMs);
+    const timeout = new Promise<never>((_, reject) => {
+      timeoutTimer = setTimeout(() => reject(new Error(`GET /app timed out after ${timeoutMs}ms`)), timeoutMs);
     });
-    const text = await res.text().catch(() => "");
+    // Swallow the loser's late rejection: after the fetch wins the race the
+    // timeout timer still fires until the `finally` below clears it.
+    timeout.catch(() => undefined);
+    const { res, text } = await Promise.race([
+      (async () => {
+        const res = await fetchImpl(`${base}/app`, {
+          method: "GET",
+          headers: {
+            Accept: "application/vnd.github+json",
+            Authorization: `Bearer ${jwt}`,
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "jumi",
+          },
+          signal: controller.signal,
+        });
+        const text = await res.text().catch(() => "");
+        return { res, text };
+      })(),
+      timeout,
+    ]);
     if (!res.ok) throw new Error(`GET /app → ${res.status}${text ? `: ${text.slice(0, 200)}` : ""}`);
     let parsed: unknown;
     try {
@@ -147,6 +181,9 @@ export async function checkGithubAppSubscriptions(opts: {
     const line = `github app subscriptions unreadable: ${errorMessage(err)}`;
     log(line);
     return { subscribed: [], missing: [], warnings: [line] };
+  } finally {
+    if (fetchTimer !== undefined) clearTimeout(fetchTimer);
+    if (timeoutTimer !== undefined) clearTimeout(timeoutTimer);
   }
   const warnings = missingGithubAppWarnings(subscribed);
   for (const line of warnings) log(line);

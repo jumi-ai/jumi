@@ -418,6 +418,7 @@ Subscribe the App to these events (App settings → Permissions first, then Subs
 | `workflow_run` | Actions (read) | Actions CI review wake on workflow runs will not fire |
 | `status` | Commit statuses (read) | review-green strict-refresh wake and non-Actions sibling-check wake will not fire |
 | `check_run` | Checks (read) | review-green strict-refresh wake and Checks sibling-check wake will not fire |
+| `issue_dependencies` | Issues (read) | blocked-issue re-enqueue on dependency removal will not fire |
 
 Skip follow-up when the sender is the bot, the comment was `edited`/`deleted`, the body is empty or contains `<!-- jumi-worker:` / `<!-- jumi-check:`, the PR is a fork/draft/`WIP:`, the closing issue is not assigned to the bot, or a foreign PR is not assigned to the bot.
 
