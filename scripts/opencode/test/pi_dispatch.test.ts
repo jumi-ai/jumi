@@ -992,6 +992,178 @@ describe("pi worker ticks", () => {
     );
   });
 
+  test("pi follow-up never commits the parent-written JUMI_FEEDBACK.md", async () => {
+    allowUnsandboxed();
+    await withTempDirs(
+      ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
+      async (home, work, bare, seed) => {
+        await seedBare(bare!, seed!);
+        const before = String(
+          Bun.spawnSync(["git", "rev-parse", "feature"], { cwd: bare!, stdout: "pipe" }).stdout ?? ""
+        ).trim();
+        const store = new MemoryReviewJobStore();
+        await store.enqueueIssue(
+          makeIssueJob({
+            mode: "follow-up",
+            prNumber: 19,
+            headSha: "abc123",
+            trigger: { event: "comment", commentId: 101, sender: "alice", body: "please fix foo-bar-971" },
+          })
+        );
+        const api = makeIssueApi({
+          getRepo: async () => ({
+            name: "demo",
+            full_name: "kirmanak/demo",
+            html_url: "https://gitea.example/kirmanak/demo",
+            clone_url: "https://gitea.example/kirmanak/demo.git",
+            default_branch: "main",
+            owner: { login: "kirmanak" },
+            private: false,
+          }),
+          getPR: async () => ({
+            number: 19,
+            title: "t",
+            body: "b",
+            state: "open",
+            html_url: "https://gitea.example/kirmanak/demo/pulls/19",
+            user: { login: "alice" },
+            head: { ref: "feature", sha: "abc123", repo: { full_name: "kirmanak/demo", clone_url: "x" } },
+            base: { ref: "main", sha: "basesha" },
+            merged: false,
+            created_at: "",
+            updated_at: "",
+          }),
+          listIssueComments: async () => [
+            {
+              id: 101,
+              body: "please fix foo-bar-971",
+              user: { login: "alice" },
+              created_at: "",
+              updated_at: "",
+            },
+          ],
+          listPullReviews: async () => [],
+          listPullReviewComments: async () => [
+            {
+              id: 202,
+              body: "inline nit baz-qux-472 on app.txt",
+              user: { login: "alice" },
+              created_at: "",
+              updated_at: "",
+              path: "app.txt",
+              commit_id: "abc123",
+            },
+          ],
+          getCollaboratorPermission: async () => ({ permission: "write", role_name: "write" }),
+          listCommitStatuses: async () => [],
+          listCheckRuns: async () => [],
+          listActionJobs: async () => [],
+        });
+        const config = makeWorkerConfig({ workdir: work!, home: home!, harnessMode: "pi" });
+        // The session fixes app.txt; the parent-written JUMI_FEEDBACK.md sits
+        // next to it in the same worktree and must not ride along.
+        const tick = await processWorkerTick(
+          store,
+          config,
+          api as unknown as IssueApi,
+          "worker-1",
+          {
+            piDeployment: piDeployment(),
+            piSeams: {
+              ...loopbackSeams([
+                { tool: "edit", args: { path: "app.txt", edits: [{ oldText: "broken", newText: "fixed" }] } },
+                { tool: "jumi_set_pr_body", args: { markdown: "addressed review feedback" } },
+                { tool: "jumi_set_handoff", args: { notes: "fixed app.txt" } },
+              ]),
+              prepareCheckout: async (workdir) => {
+                await rm(workdir, { recursive: true, force: true });
+                git(process.cwd(), ["clone", "-q", bare!, workdir]);
+                git(workdir, ["checkout", "-qB", "feature", "origin/feature"]);
+                return {
+                  branch: "feature",
+                  env: { ...process.env, GIT_ALLOW_PROTOCOL: "file" },
+                  cleanup: async () => undefined,
+                };
+              },
+            },
+          },
+          () => undefined
+        );
+        expect(tick).toBe("processed");
+        const files = String(
+          Bun.spawnSync(["git", "ls-tree", "-r", "--name-only", "feature"], {
+            cwd: bare!,
+            stdout: "pipe",
+          }).stdout ?? ""
+        )
+          .split("\n")
+          .map((line) => line.trim())
+          .filter(Boolean);
+        expect(files).toContain("app.txt");
+        expect(files).not.toContain("JUMI_FEEDBACK.md");
+        const afterEdit = String(
+          Bun.spawnSync(["git", "rev-parse", "feature"], { cwd: bare!, stdout: "pipe" }).stdout ?? ""
+        ).trim();
+        expect(afterEdit).not.toBe(before);
+
+        // A session that makes no edit and forgets jumi_no_changes must not
+        // produce a feedback-only commit from JUMI_FEEDBACK.md alone.
+        const store2 = new MemoryReviewJobStore();
+        await store2.enqueueIssue(
+          makeIssueJob({
+            mode: "follow-up",
+            prNumber: 19,
+            headSha: "abc123",
+            trigger: { event: "comment", commentId: 101, sender: "alice", body: "please fix foo-bar-971" },
+          })
+        );
+        const tick2 = await processWorkerTick(
+          store2,
+          config,
+          api as unknown as IssueApi,
+          "worker-1",
+          {
+            piDeployment: piDeployment(),
+            piSeams: {
+              ...loopbackSeams([
+                { tool: "jumi_set_pr_body", args: { markdown: "nothing to do" } },
+                { tool: "jumi_set_handoff", args: { notes: "no edit" } },
+              ]),
+              prepareCheckout: async (workdir) => {
+                await rm(workdir, { recursive: true, force: true });
+                git(process.cwd(), ["clone", "-q", bare!, workdir]);
+                git(workdir, ["checkout", "-qB", "feature", "origin/feature"]);
+                git(workdir, ["fetch", "-q", "origin", "feature"]);
+                git(workdir, ["reset", "-q", "--hard", "origin/feature"]);
+                return {
+                  branch: "feature",
+                  env: { ...process.env, GIT_ALLOW_PROTOCOL: "file" },
+                  cleanup: async () => undefined,
+                };
+              },
+            },
+          },
+          () => undefined
+        );
+        expect(tick2).toBe("processed");
+        const afterNoop = String(
+          Bun.spawnSync(["git", "rev-parse", "feature"], { cwd: bare!, stdout: "pipe" }).stdout ?? ""
+        ).trim();
+        expect(afterNoop).toBe(afterEdit);
+        const files2 = String(
+          Bun.spawnSync(["git", "ls-tree", "-r", "--name-only", "feature"], {
+            cwd: bare!,
+            stdout: "pipe",
+          }).stdout ?? ""
+        )
+          .split("\n")
+          .map((line) => line.trim())
+          .filter(Boolean);
+        expect(files2).not.toContain("JUMI_FEEDBACK.md");
+      }
+    );
+  });
+
   test("private repo refuses without a session call and without legacy spawn", async () => {
     allowUnsandboxed();
     await withTempDirs(["jumi-pi-home-", "jumi-pi-work-"], async (home, work) => {

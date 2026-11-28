@@ -66,6 +66,7 @@ import {
   resolveCiGate,
   reviewSkipReasonForCi,
 } from "./ci.ts";
+import { stripSentinels } from "./claimed_worktree.ts";
 import type { ConflictResult } from "./conflict.ts";
 import type { FollowUpResult } from "./followup.ts";
 import type { ImplementResult } from "./implement.ts";
@@ -89,6 +90,7 @@ import {
 } from "./review.ts";
 import { checkReviewSandbox } from "./review_sandbox.ts";
 import { ReviewVerdictStore } from "./review_verdict_store.ts";
+import { JUMI_SENTINEL_FILES } from "./sentinels.ts";
 import { errorMessage, isAbortError } from "./util/error.ts";
 import { WorkerResultStore } from "./worker_mcp.ts";
 
@@ -1174,6 +1176,12 @@ async function publishPiWorkerRelease(
 ): Promise<ImplementResult | FollowUpResult | ConflictResult> {
   const gitName = process.env.JUMI_GIT_NAME?.trim() || "jumi";
   const gitEmail = process.env.JUMI_GIT_EMAIL?.trim() || "jumi@localhost";
+  // Parent-written JUMI_FEEDBACK.md (and any other sentinel the session may
+  // have touched) must never be committed or pushed: strip the shared
+  // sentinel list exactly as the legacy follow-up/implement/conflict paths do
+  // before checking porcelain. Otherwise the feedback file alone makes
+  // piCommitAll dirty and produces a feedback-only commit.
+  await stripSentinels(workdir, [...JUMI_SENTINEL_FILES]);
   const dirty = await piCommitAll(
     workdir,
     release.env,
