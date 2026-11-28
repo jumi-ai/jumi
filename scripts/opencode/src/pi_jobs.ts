@@ -25,9 +25,16 @@
  *   into the existing quota-hold / auth handling.
  */
 
-import { mkdir, rm } from "node:fs/promises";
+import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { EngineFailedError } from "./engine.ts";
+import {
+  attachmentsTrackedReason,
+  engineScratchTrackedReason,
+  ensureEngineScratchIgnored,
+  tipTracksAttachments,
+  tipTracksEngineScratch,
+} from "./engine_scratch.ts";
 import { buildPiAttemptStamp, type PiAttemptRole, type PiAttemptStamp } from "./pi_attempt.ts";
 import {
   checkPiConflictCommitted,
@@ -65,6 +72,7 @@ import {
   resolveCiGate,
   reviewSkipReasonForCi,
 } from "./ci.ts";
+import { stripSentinels } from "./claimed_worktree.ts";
 import type { ConflictResult } from "./conflict.ts";
 import type { FollowUpResult } from "./followup.ts";
 import type { ImplementResult } from "./implement.ts";
@@ -88,6 +96,7 @@ import {
 } from "./review.ts";
 import { checkReviewSandbox } from "./review_sandbox.ts";
 import { ReviewVerdictStore } from "./review_verdict_store.ts";
+import { JUMI_SENTINEL_FILES } from "./sentinels.ts";
 import { errorMessage, isAbortError } from "./util/error.ts";
 import { WorkerResultStore } from "./worker_mcp.ts";
 
@@ -98,6 +107,8 @@ export interface PiJobSeams {
     route: PiResolvedRoute,
     sessionId: string
   ) => Promise<{ modelRuntime: unknown; model: unknown; allowedFetchHosts: readonly string[] }>;
+  /** Observe the worker prompt the Pi session receives (tests capture feedback). */
+  onWorkerPrompt?: (prompt: string) => void;
   /** Override the shell-sandbox probe (production probes Landlock for real). */
   sandboxAvailable?: boolean;
   /** Override the review checkout (production prepares a real checkout). */
@@ -630,6 +641,14 @@ export interface PiWorkerJobOptions {
   body?: string;
   defaultBranch?: string;
   cloneUrl?: string;
+  /** Follow-up wake cause; feeds the trigger section of the feedback markdown. */
+  trigger?: {
+    event?: string;
+    commentId?: number;
+    reviewId?: number;
+    sender?: string;
+    body?: string;
+  };
   config: {
     workdir: string;
     home: string;
@@ -650,7 +669,7 @@ export interface PiWorkerJobOptions {
   seams?: PiJobSeams;
 }
 
-function piWorkerPrompt(kind: PiWorkerJobKind, opts: PiWorkerJobOptions): string {
+function piWorkerPrompt(kind: PiWorkerJobKind, opts: PiWorkerJobOptions, feedbackMarkdown?: string): string {
   const header = `Repository ${opts.owner}/${opts.repo}, issue #${opts.issueNumber}.`;
   const issue = `Issue title: ${(opts.title ?? "").slice(0, 500)}\nIssue body:\n${(opts.body ?? "").slice(0, 6000)}`;
   if (kind === "implement") {
@@ -664,10 +683,15 @@ function piWorkerPrompt(kind: PiWorkerJobKind, opts: PiWorkerJobOptions): string
   if (kind === "follow-up") {
     const pr =
       opts.prNumber !== undefined ? ` Pull request #${opts.prNumber} at head ${opts.headSha ?? "unknown"}.` : "";
+    const feedback =
+      feedbackMarkdown && feedbackMarkdown.trim()
+        ? `\nFeedback (same snapshot the legacy path stages in JUMI_FEEDBACK.md, already bounded):\n${feedbackMarkdown.slice(0, 24000)}\n`
+        : `\nNo review comments staged (JUMI_FEEDBACK.md holds the full snapshot when present).\n`;
     return (
       `${header}${pr} Address the follow-up feedback below in the worktree. ` +
       `Do not commit, push, or open pulls; the parent owns releases. ` +
-      `Use jumi_no_changes when the tree stays clean.\n${issue}`
+      `Use jumi_no_changes when the tree stays clean.\n${issue}${feedback}` +
+      `JUMI_FEEDBACK.md in the worktree holds the same feedback when present; read it before editing.`
     );
   }
   const pr = opts.prNumber !== undefined ? ` Pull request #${opts.prNumber}.` : "";
@@ -709,6 +733,95 @@ async function piCloneRepo(opts: {
   const remote = gitRemoteUrl(validateCloneUrl(opts.cloneUrl, opts.giteaUrl), auth);
   await run(["clone", remote, opts.workdir], process.cwd());
   return env;
+}
+
+/**
+ * Build the follow-up feedback markdown with the same snapshot/feedback
+ * builders the legacy path stages (buildFollowUpSnapshot +
+ * buildFeedbackMarkdown). Returns undefined when the pull cannot be read or
+ * the snapshot fails, so the session still runs on the issue text.
+ */
+async function loadPiFollowUpFeedback(
+  opts: PiWorkerJobOptions,
+  pr: Pull,
+  log: (message: string) => void
+): Promise<string | undefined> {
+  try {
+    const defaultBranch = opts.defaultBranch ?? pr.base.ref;
+    const trigger =
+      opts.trigger &&
+      (opts.trigger.event ||
+        opts.trigger.sender ||
+        opts.trigger.body ||
+        opts.trigger.commentId !== undefined ||
+        opts.trigger.reviewId !== undefined)
+        ? {
+            event: opts.trigger.event ?? "comment",
+            sender: opts.trigger.sender ?? "",
+            ...(opts.trigger.commentId !== undefined ? { commentId: opts.trigger.commentId } : {}),
+            ...(opts.trigger.reviewId !== undefined ? { reviewId: opts.trigger.reviewId } : {}),
+            ...(opts.trigger.body !== undefined ? { body: opts.trigger.body } : {}),
+          }
+        : undefined;
+    const job = {
+      delivery: `pi-follow-up-${opts.owner}/${opts.repo}#${opts.issueNumber}`,
+      owner: opts.owner,
+      repo: opts.repo,
+      issueNumber: opts.issueNumber,
+      action: "follow-up",
+      title: opts.title ?? "",
+      body: opts.body ?? "",
+      htmlUrl: pr.html_url,
+      issueUpdatedAt: new Date().toISOString(),
+      defaultBranch,
+      cloneUrl: opts.cloneUrl ?? "",
+      receivedAt: new Date().toISOString(),
+      mode: "follow-up" as const,
+      ...(opts.prNumber !== undefined ? { prNumber: opts.prNumber } : {}),
+      headSha: opts.headSha ?? pr.head.sha,
+      ...(trigger ? { trigger } : {}),
+    };
+    const { skipLatchesFor } = await import("./skip_latches.ts");
+    const skipLatches = skipLatchesFor({ home: opts.config.home });
+    const { buildFollowUpSnapshot } = await import("./pr_snapshot.ts");
+    const snapshot = await buildFollowUpSnapshot(
+      {
+        owner: opts.owner,
+        repo: opts.repo,
+        issueNumber: opts.issueNumber,
+        pr,
+        job: job as unknown as import("./types.ts").IssueJob,
+        botUsername: opts.config.botUsername,
+        home: opts.config.home,
+        defaultBranch,
+        deployment: { maxFollowupRounds: 3, maxConflictRounds: 3 },
+        skipLatches,
+      },
+      { api: opts.api as unknown as never, log }
+    );
+    const { buildFeedbackMarkdown, briefInlines, unresolvedJumiInlines } = await import("./followup.ts");
+    const feedback = buildFeedbackMarkdown({
+      pr,
+      ...(trigger ? { trigger: trigger as unknown as import("./types.ts").IssueJob["trigger"] } : {}),
+      triggerBody: snapshot.pendingTriggerBody,
+      comments: snapshot.items.comments,
+      inlines: briefInlines(snapshot.items),
+      reviews: snapshot.items.reviews,
+      ...(snapshot.pendingLastReview ? { lastReview: snapshot.pendingLastReview } : {}),
+      currentInlines: unresolvedJumiInlines(snapshot.items),
+    });
+    const headFailure = (snapshot as { headSettingsFailure?: string }).headSettingsFailure;
+    if (headFailure && headFailure.trim()) {
+      const { headSettingsFollowUpFeedback } = await import("./repo_settings.ts");
+      return `${feedback.markdown.trimEnd()}\n\n## Invalid head settings\n\n${headSettingsFollowUpFeedback(headFailure)}\n`;
+    }
+    return feedback.markdown;
+  } catch (err) {
+    log(
+      `pi follow-up feedback unavailable for ${opts.owner}/${opts.repo}#${opts.issueNumber}: ${(err as Error)?.message ?? String(err)}`
+    );
+    return undefined;
+  }
 }
 
 /**
@@ -772,6 +885,41 @@ export async function runPiWorkerJob(
       ? await opts.seams.prepareCheckout(workdir)
       : await preparePiWorkerCheckout(opts, workdir, log);
   }
+  // Follow-up carries the same snapshot/feedback markdown the legacy path
+  // stages: the parent builds it here, writes JUMI_FEEDBACK.md into the Pi
+  // worktree, and inlines it (bounded) in the session prompt.
+  let followUpFeedback: string | undefined;
+  if (opts.kind === "follow-up" && opts.prNumber !== undefined) {
+    try {
+      const pr = await (opts.api as unknown as { getPR: (o: string, r: string, n: number) => Promise<Pull> }).getPR(
+        opts.owner,
+        opts.repo,
+        opts.prNumber
+      );
+      followUpFeedback = await loadPiFollowUpFeedback(opts, pr, log);
+      if (followUpFeedback) {
+        try {
+          await writeFile(join(workdir, "JUMI_FEEDBACK.md"), followUpFeedback, "utf8");
+        } catch (err) {
+          log(`pi follow-up feedback write failed: ${(err as Error)?.message ?? String(err)}`);
+        }
+      }
+    } catch (err) {
+      log(
+        `pi follow-up feedback unavailable for ${opts.owner}/${opts.repo}#${opts.issueNumber}: ${(err as Error)?.message ?? String(err)}`
+      );
+    }
+  }
+  const workerPrompt = piWorkerPrompt(
+    opts.kind,
+    opts,
+    ...(opts.kind === "follow-up" ? [followUpFeedback] : [undefined])
+  );
+  try {
+    opts.seams?.onWorkerPrompt?.(workerPrompt);
+  } catch {
+    // Observation only; never fail the job.
+  }
   try {
     if (opts.kind === "conflict" && release) {
       const defaultBranch = await piResolveConflictDefaultBranch({
@@ -826,7 +974,7 @@ export async function runPiWorkerJob(
             workdir,
             ...(opts.baseInstructions ? { baseInstructions: opts.baseInstructions } : {}),
             intent,
-            prompt: piWorkerPrompt(opts.kind, opts),
+            prompt: workerPrompt,
             store,
             modelRuntime: deps.modelRuntime,
             model: deps.model,
@@ -988,6 +1136,11 @@ async function preparePiWorkerCheckout(
     }
     branch = headRef;
   }
+  // Parent-owned harness scratch lives inside this worktree
+  // (`.jumi-tmp/scratch`, `.jumi-tmp/pi-shell-home`): keep it untracked and
+  // out of `git status` noise the same way legacy checkouts do, so the
+  // release commit below cannot stage provider auth or transcripts.
+  await ensureEngineScratchIgnored(workdir);
   return { branch, env, cleanup: async () => rm(workdir, { recursive: true, force: true }).catch(() => undefined) };
 }
 
@@ -1004,6 +1157,12 @@ async function publishPiWorkerRelease(
 ): Promise<ImplementResult | FollowUpResult | ConflictResult> {
   const gitName = process.env.JUMI_GIT_NAME?.trim() || "jumi";
   const gitEmail = process.env.JUMI_GIT_EMAIL?.trim() || "jumi@localhost";
+  // Parent-written JUMI_FEEDBACK.md (and any other sentinel the session may
+  // have touched) must never be committed or pushed: strip the shared
+  // sentinel list exactly as the legacy follow-up/implement/conflict paths do
+  // before checking porcelain. Otherwise the feedback file alone makes
+  // piCommitAll dirty and produces a feedback-only commit.
+  await stripSentinels(workdir, [...JUMI_SENTINEL_FILES]);
   if (opts.kind === "conflict") {
     const defaultBranch = await piResolveConflictDefaultBranch({
       defaultBranch: opts.defaultBranch,
@@ -1076,6 +1235,24 @@ async function publishPiWorkerRelease(
     opts.abortSignal
       ? runGit([...gitConfigArgs(), ...args], { cwd, env: release.env, signal: opts.abortSignal })
       : runGit([...gitConfigArgs(), ...args], { cwd, env: release.env });
+  // Legacy refuses to push when the tip tracks scratch or staged inputs
+  // (fixes for #333 and #421): the same refusal applies here so a tracked
+  // `.jumi-tmp` or `.jumi-attachments` path can never be published, even when
+  // the session's own edit is legitimate.
+  const configuredGit = (
+    args: string[],
+    gitOpts: { cwd: string; env: Record<string, string | undefined> }
+  ): Promise<string> => run(args, gitOpts.cwd);
+  if (await tipTracksEngineScratch(configuredGit, { cwd: workdir, env: release.env })) {
+    const reason = engineScratchTrackedReason(release.branch);
+    await opts.savePi({ kind: "skip", reason, piAttempt: opts.stamp });
+    return { status: "skipped", reason };
+  }
+  if (await tipTracksAttachments(configuredGit, { cwd: workdir, env: release.env })) {
+    const reason = attachmentsTrackedReason(release.branch);
+    await opts.savePi({ kind: "skip", reason, piAttempt: opts.stamp });
+    return { status: "skipped", reason };
+  }
   if (!opts.seams?.skipPush) {
     await run(["push", "origin", release.branch], workdir);
   }

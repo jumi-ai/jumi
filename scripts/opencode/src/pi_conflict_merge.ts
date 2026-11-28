@@ -10,6 +10,7 @@
  */
 
 import { EngineFailedError } from "./engine.ts";
+import { ATTACHMENTS_DIR, ENGINE_TEMP_DIR } from "./engine_scratch.ts";
 import type { IssueApi } from "./ports.ts";
 import { gitConfigArgs, runGit } from "./workspace.ts";
 
@@ -25,11 +26,38 @@ export async function piCommitAll(
     abortSignal
       ? runGit([...configArgs, ...args], { cwd: workdir, env, signal: abortSignal })
       : runGit([...configArgs, ...args], { cwd: workdir, env });
+  const withoutScratch = (status: string): string =>
+    status
+      .split(/\r?\n/)
+      .filter((line) => {
+        if (!line.trim()) return false;
+        const rest = line.length >= 4 ? line.slice(3) : line;
+        const parts = rest.split(" -> ").map((part) => part.trim().replace(/^"|"$/g, "").replace(/\/$/, ""));
+        if (parts.length === 0) return true;
+        // A rename line counts as scratch-only when every side is scratch.
+        return !parts.every(
+          (path) =>
+            path === ENGINE_TEMP_DIR ||
+            path.startsWith(`${ENGINE_TEMP_DIR}/`) ||
+            path === ATTACHMENTS_DIR ||
+            path.startsWith(`${ATTACHMENTS_DIR}/`)
+        );
+      })
+      .join("\n")
+      .trim();
   const status = await run(["status", "--porcelain"]);
-  if (!status.trim()) return false;
+  if (!withoutScratch(status)) return false;
+  // The checkout's `.git/info/exclude` (written by `preparePiWorkerCheckout`)
+  // already ignores scratch, so a plain `add -A` skips provider auth and
+  // session transcripts. An explicit `:(exclude)` pathspec is not used here:
+  // on some git versions it errors when the path is ignored. As defense in
+  // depth for a missing exclude entry, unstage anything under scratch that
+  // the add above may have picked up; this is a no-op when nothing was
+  // staged and exits quietly when the paths do not exist.
   await run(["add", "-A"]);
+  await run(["reset", "-q", "--", ENGINE_TEMP_DIR, ATTACHMENTS_DIR]);
   const again = await run(["status", "--porcelain"]);
-  if (!again.trim()) return false;
+  if (!withoutScratch(again)) return false;
   await run(["-c", `user.name=${author.name}`, "-c", `user.email=${author.email}`, "commit", "-m", message]);
   return true;
 }
