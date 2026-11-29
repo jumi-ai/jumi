@@ -27,23 +27,6 @@
 
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import {
-  PI_WORKER_TASK_PREVIEW_BODY_CHARS,
-  PI_WORKER_TASK_PREVIEW_TITLE_CHARS,
-  buildPiWorkerTaskBlock,
-  piWorkerHasTaskText,
-  stagePiWorkerTaskFile,
-} from "./pi_task_brief.ts";
-
-export {
-  PI_WORKER_TASK_FILE,
-  PI_WORKER_TASK_PREVIEW_BODY_CHARS,
-  PI_WORKER_TASK_PREVIEW_TITLE_CHARS,
-  buildPiWorkerTaskBlock,
-  buildPiWorkerTaskFileContent,
-  piWorkerHasTaskText,
-  stagePiWorkerTaskFile,
-} from "./pi_task_brief.ts";
 import { EngineFailedError } from "./engine.ts";
 import {
   attachmentsTrackedReason,
@@ -66,6 +49,7 @@ import { classifyPiGoError } from "./pi_opencode_go.ts";
 import { checkPiHandoff, type PiAdapterResult, type PiResolvedRoute } from "./pi_profiles.ts";
 import type { PiDeployment } from "./pi_runtime.ts";
 import { createPiGoSessionDeps, piChainForJob, piScopeForRepo } from "./pi_runtime.ts";
+import { buildPiWorkerTaskBlock, stagePiWorkerTaskFile } from "./pi_task_brief.ts";
 import {
   checkoutPullRequestWorkspace,
   createReviewWorkspace,

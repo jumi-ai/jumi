@@ -5,11 +5,14 @@ import { join } from "node:path";
 import { createAssistantMessageEventStream, createProvider } from "@earendil-works/pi-ai";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import {
-  PI_WORKER_TASK_FILE,
+  buildPiWorkerTaskBlock,
   buildPiWorkerTaskFileContent,
+  PI_WORKER_TASK_FILE,
+  PI_WORKER_TASK_PREVIEW_BODY_CHARS,
+  PI_WORKER_TASK_PREVIEW_TITLE_CHARS,
   piWorkerHasTaskText,
   stagePiWorkerTaskFile,
-} from "../src/pi_jobs.ts";
+} from "../src/pi_task_brief.ts";
 import { runPiWorkerAttempt } from "../src/pi_worker.ts";
 import { WorkerResultStore } from "../src/worker_mcp.ts";
 
@@ -29,7 +32,14 @@ async function makeLoopback(steps: ScriptStep[]) {
             api: (model as { api: string }).api,
             provider: (model as { provider: string }).provider,
             model: (model as { id: string }).id,
-            usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+            usage: {
+              input: 1,
+              output: 1,
+              cacheRead: 0,
+              cacheWrite: 0,
+              totalTokens: 2,
+              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+            },
             stopReason: "stop",
             timestamp: Date.now(),
           };
@@ -40,17 +50,36 @@ async function makeLoopback(steps: ScriptStep[]) {
         }
         const msg = {
           role: "assistant",
-          content: [{ type: "toolCall", id: `call-${Date.now()}-${Math.random()}`, name: (next as { tool: string }).tool, arguments: (next as { tool: string }).args }],
+          content: [
+            {
+              type: "toolCall",
+              id: `call-${Date.now()}-${Math.random()}`,
+              name: (next as { tool: string; args: Record<string, unknown> }).tool,
+              arguments: (next as { tool: string; args: Record<string, unknown> }).args,
+            },
+          ],
           api: (model as { api: string }).api,
           provider: (model as { provider: string }).provider,
           model: (model as { id: string }).id,
-          usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+          usage: {
+            input: 1,
+            output: 1,
+            cacheRead: 0,
+            cacheWrite: 0,
+            totalTokens: 2,
+            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+          },
           stopReason: "toolUse",
           timestamp: Date.now(),
         };
         stream.push({ type: "start", partial: msg } as never);
         stream.push({ type: "toolcall_start", contentIndex: 0, partial: msg } as never);
-        stream.push({ type: "toolcall_end", contentIndex: 0, toolCall: (msg.content as Array<never>)[0], partial: msg } as never);
+        stream.push({
+          type: "toolcall_end",
+          contentIndex: 0,
+          toolCall: (msg.content as Array<never>)[0],
+          partial: msg,
+        } as never);
         stream.push({ type: "done", reason: "toolUse", message: msg } as never);
         stream.end(msg as never);
       });
@@ -63,8 +92,23 @@ async function makeLoopback(steps: ScriptStep[]) {
   const provider = createProvider({
     id: "jumi-task-loopback",
     name: "loopback",
-    models: [{ id: "loopback-1", name: "loopback", api: "openai-completions", provider: "jumi-task-loopback", baseUrl: "http://127.0.0.1/loopback", input: [], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, reasoning: false, contextWindow: 16000, maxTokens: 1000 }],
-    auth: { apiKey: { name: "loopback", resolve: async () => ({ auth: { type: "apiKey", key: "k" }, source: "test" }) } },
+    models: [
+      {
+        id: "loopback-1",
+        name: "loopback",
+        api: "openai-completions",
+        provider: "jumi-task-loopback",
+        baseUrl: "http://127.0.0.1/loopback",
+        input: [],
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        reasoning: false,
+        contextWindow: 16000,
+        maxTokens: 1000,
+      },
+    ],
+    auth: {
+      apiKey: { name: "loopback", resolve: async () => ({ auth: { type: "apiKey", key: "k" }, source: "test" }) },
+    },
     api: api as never,
   } as never);
   const runtime = await ModelRuntime.create({ modelsPath: null, refreshOnCreate: false } as never);
@@ -104,9 +148,14 @@ describe("pi worker complete task brief", () => {
       const title = `Title ${BEGIN} with unicode`;
       const body = longBody();
       expect(body.length).toBeGreaterThan(9000);
-      expect(body.indexOf(FINAL)).toBeGreaterThan(6000);
+      expect(body.indexOf(FINAL)).toBeGreaterThan(PI_WORKER_TASK_PREVIEW_BODY_CHARS);
       const opts = { owner: "o", repo: "r", issueNumber: 1, title, body };
       expect(piWorkerHasTaskText(opts)).toBe(true);
+      expect(PI_WORKER_TASK_PREVIEW_TITLE_CHARS).toBe(500);
+      expect(PI_WORKER_TASK_PREVIEW_BODY_CHARS).toBe(6000);
+      const block = buildPiWorkerTaskBlock("implement", opts, PI_WORKER_TASK_FILE);
+      expect(block).toContain(PI_WORKER_TASK_FILE);
+      expect(block).toContain(String(PI_WORKER_TASK_PREVIEW_BODY_CHARS));
       const content = buildPiWorkerTaskFileContent("implement", opts);
       expect(content).toContain(BEGIN);
       expect(content).toContain(MIDDLE);
@@ -122,8 +171,16 @@ describe("pi worker complete task brief", () => {
         { tool: "jumi_set_handoff", args: { notes: "did it" } },
       ]);
       const store = new WorkerResultStore();
-      const prompt = `preview:\n${title.slice(0, 500)}\n${body.slice(0, 6000)}\nRead ${PI_WORKER_TASK_FILE} with read/bash.`;
-      const result = await runPiWorkerAttempt({ workdir: dir, intent: "implement", prompt, store, modelRuntime: runtime, model, timeoutMs: 30000 });
+      const prompt = `preview:\n${title.slice(0, PI_WORKER_TASK_PREVIEW_TITLE_CHARS)}\n${body.slice(0, PI_WORKER_TASK_PREVIEW_BODY_CHARS)}\nRead ${PI_WORKER_TASK_FILE} with read/bash.`;
+      const result = await runPiWorkerAttempt({
+        workdir: dir,
+        intent: "implement",
+        prompt,
+        store,
+        modelRuntime: runtime,
+        model,
+        timeoutMs: 30000,
+      });
       expect(result.status).toBe("complete");
       const observed = await readFile(join(dir, "observed-task.md"), "utf8");
       expect(observed).toBe(content);
@@ -139,11 +196,15 @@ describe("pi worker complete task brief", () => {
     const dir = await mkdtemp(join(tmpdir(), "jumi-task-empty-"));
     try {
       expect(piWorkerHasTaskText({ title: "", body: "   " })).toBe(false);
-      expect(await stagePiWorkerTaskFile(dir, "implement", { owner: "o", repo: "r", issueNumber: 1, title: "", body: "" })).toBeNull();
+      expect(
+        await stagePiWorkerTaskFile(dir, "implement", { owner: "o", repo: "r", issueNumber: 1, title: "", body: "" })
+      ).toBeNull();
       const { mkdir } = await import("node:fs/promises");
       await mkdir(join(dir, ".jumi-tmp"), { recursive: true });
       await writeFile(join(dir, PI_WORKER_TASK_FILE), "repo-owned\n");
-      await expect(stagePiWorkerTaskFile(dir, "implement", { owner: "o", repo: "r", issueNumber: 1, title: "t", body: "b" })).rejects.toThrow(/input-delivery failure/);
+      await expect(
+        stagePiWorkerTaskFile(dir, "implement", { owner: "o", repo: "r", issueNumber: 1, title: "t", body: "b" })
+      ).rejects.toThrow(/input-delivery failure/);
       expect(await readFile(join(dir, PI_WORKER_TASK_FILE), "utf8")).toBe("repo-owned\n");
     } finally {
       await rm(dir, { recursive: true, force: true });
