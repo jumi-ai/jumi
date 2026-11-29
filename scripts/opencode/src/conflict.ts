@@ -51,6 +51,7 @@ import { isGithubRateLimitError, isGithubRateLimitWaitError } from "./github_rat
 import { type HandoffKey, type HandoffStore, handoffKeyForJob, handoffsFor, injectStoredHandoff } from "./handoff.ts";
 import { hasIgnoreConflictsLabel, isIgnoreConflictsAuthor } from "./ignore_conflicts.ts";
 import {
+  abandonProvenanceIntent,
   buildTaskMarkdown,
   confirmProvenancePublication,
   ensureProvenanceIntent,
@@ -1658,16 +1659,25 @@ export async function implementConflict(opts: ImplementOptions): Promise<Conflic
         const publishedHead = (
           await loop.runConfiguredGit(["rev-parse", "HEAD"], { cwd: worktree, env: loop.env }).catch(() => "")
         ).trim();
-        await confirmProvenancePublication(
-          opts,
-          {
-            prNumber: pr.number,
-            branch,
-            headSha: publishedHead || mergeResult.headSha,
-            collector: provenanceCollector,
-          },
-          log
-        );
+        // Parity with followup.ts merge-only push: a pure git merge on a PR
+        // with no prior provenance leaves the collector empty. Confirming it
+        // would record a `known` head with zero contributors that refuses
+        // independent review forever, so abandon the intent and leave the
+        // head `unknown` instead.
+        if (provenanceCollector.isEmpty()) {
+          await abandonProvenanceIntent(opts, "merge-only push with unknown authorship", log);
+        } else {
+          await confirmProvenancePublication(
+            opts,
+            {
+              prNumber: pr.number,
+              branch,
+              headSha: publishedHead || mergeResult.headSha,
+              collector: provenanceCollector,
+            },
+            log
+          );
+        }
         await sticky(`Pushed merge of ${opts.job.defaultBranch}.`, pr.number);
         await writeConflictLatch(latches, latchKey, {
           prNumber: pr.number,
