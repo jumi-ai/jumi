@@ -519,8 +519,7 @@ export function classifyPiProviderOutcome(
   if (PI_QUOTA_RE.test(errorMessage)) {
     const delaySeconds = piQuotaDelaySeconds(errorMessage);
     const headerRetryAfterMs = parsePiProviderRetryAfterMs(outcome?.headers, nowMs);
-    const retryAfterMs =
-      delaySeconds !== undefined ? delaySeconds * 1000 : headerRetryAfterMs;
+    const retryAfterMs = delaySeconds !== undefined ? delaySeconds * 1000 : headerRetryAfterMs;
     return {
       ...piAdapterQuota(errorMessage.slice(0, 500), {
         resetting: false,
