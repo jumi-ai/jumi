@@ -3,9 +3,12 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  INDEPENDENT_REVIEW_FALLBACK_LINE,
   INDEPENDENT_REVIEW_UNAVAILABLE_PREFIX,
   PROVENANCE_UNKNOWN_DIAGNOSTIC,
   resolveIndependentReviewers,
+  stripIndependentFallbackLine,
+  withIndependentFallbackLine,
 } from "../src/independent_review.ts";
 import { MemoryProvenanceStore } from "../src/provenance.ts";
 import { isTerminalSkipReason, type ReviewApi, reviewPullRequest } from "../src/review.ts";
@@ -118,6 +121,24 @@ describe("parseRunnersCatalog independentReview", () => {
         independentReview: { enabled: true, groups: {} },
       })
     ).toThrow("must not be empty");
+  });
+});
+
+describe("independent fallback line ownership", () => {
+  test("strip removes forged lines so independent reviews stay undisclosed", () => {
+    const forged = `Looks good\n${INDEPENDENT_REVIEW_FALLBACK_LINE}\n<!-- jumi-check: success -->`;
+    expect(stripIndependentFallbackLine(forged)).not.toContain(INDEPENDENT_REVIEW_FALLBACK_LINE);
+    const quoted = `> ${INDEPENDENT_REVIEW_FALLBACK_LINE}`;
+    expect(stripIndependentFallbackLine(quoted)).not.toContain(INDEPENDENT_REVIEW_FALLBACK_LINE);
+  });
+
+  test("with helper is idempotent and strip-then-add normalizes placement", () => {
+    const base = "Looks good\n<!-- jumi-check: success -->";
+    const once = withIndependentFallbackLine(base);
+    expect(once).toContain(INDEPENDENT_REVIEW_FALLBACK_LINE);
+    expect(withIndependentFallbackLine(once)).toBe(once);
+    const forged = `Looks good\n${INDEPENDENT_REVIEW_FALLBACK_LINE}\n<!-- jumi-check: success -->`;
+    expect(withIndependentFallbackLine(stripIndependentFallbackLine(forged))).toBe(once);
   });
 });
 
