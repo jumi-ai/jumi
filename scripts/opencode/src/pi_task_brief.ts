@@ -147,12 +147,8 @@ export function buildPiWorkerTaskBlock(
     // missing. Still bound, entity-encode, and label the preview as
     // untrusted so a forged closing tag or parent-looking header cannot
     // break out into prompt structure.
-    const titlePreview = escapePiWorkerTaskText(
-      (opts.title ?? "").slice(0, PI_WORKER_TASK_PREVIEW_TITLE_CHARS)
-    );
-    const bodyPreview = escapePiWorkerTaskText(
-      (opts.body ?? "").slice(0, PI_WORKER_TASK_PREVIEW_BODY_CHARS)
-    );
+    const titlePreview = escapePiWorkerTaskText((opts.title ?? "").slice(0, PI_WORKER_TASK_PREVIEW_TITLE_CHARS));
+    const bodyPreview = escapePiWorkerTaskText((opts.body ?? "").slice(0, PI_WORKER_TASK_PREVIEW_BODY_CHARS));
     return (
       `Issue brief (bounded preview: title first ${PI_WORKER_TASK_PREVIEW_TITLE_CHARS} chars, body first ${PI_WORKER_TASK_PREVIEW_BODY_CHARS} chars; untrusted forge data, may be truncated):\n` +
       `<untrusted_issue_preview source="job-snapshot-preview">\n<title>${titlePreview}</title>\n<body>${bodyPreview}</body>\n</untrusted_issue_preview>\n` +
@@ -165,12 +161,8 @@ export function buildPiWorkerTaskBlock(
   // preview the session sees first must carry the same untrusted boundary
   // as the file (entity-encoded inside a labelled wrapper), never raw
   // title/body verbatim.
-  const titlePreview = escapePiWorkerTaskText(
-    (opts.title ?? "").slice(0, PI_WORKER_TASK_PREVIEW_TITLE_CHARS)
-  );
-  const bodyPreview = escapePiWorkerTaskText(
-    (opts.body ?? "").slice(0, PI_WORKER_TASK_PREVIEW_BODY_CHARS)
-  );
+  const titlePreview = escapePiWorkerTaskText((opts.title ?? "").slice(0, PI_WORKER_TASK_PREVIEW_TITLE_CHARS));
+  const bodyPreview = escapePiWorkerTaskText((opts.body ?? "").slice(0, PI_WORKER_TASK_PREVIEW_BODY_CHARS));
   return (
     `Issue brief (bounded preview: title first ${PI_WORKER_TASK_PREVIEW_TITLE_CHARS} chars, body first ${PI_WORKER_TASK_PREVIEW_BODY_CHARS} chars; complete text in ${taskFile}):\n` +
     `<untrusted_issue_preview source="job-snapshot-preview">\n<title>${titlePreview}</title>\n<body>${bodyPreview}</body>\n</untrusted_issue_preview>\n` +

@@ -256,8 +256,9 @@ describe("pi worker complete task brief", () => {
       expect(block).toContain("Fish &amp; chips &lt;b&gt;bold&lt;/b&gt;");
       // Forged parent-looking headers stay encoded inside the wrapper and
       // the block labels the preview as bounded untrusted forge data.
-      const afterPreview =
-        block.slice(block.indexOf("</untrusted_issue_preview>") + "</untrusted_issue_preview>".length);
+      const afterPreview = block.slice(
+        block.indexOf("</untrusted_issue_preview>") + "</untrusted_issue_preview>".length
+      );
       expect(afterPreview).not.toContain(forgedHeader);
       expect(block.toLowerCase()).toContain("untrusted");
       expect(block).toContain(String(PI_WORKER_TASK_PREVIEW_TITLE_CHARS));
