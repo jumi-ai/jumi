@@ -212,7 +212,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           GITHUB_API_URL: ${{ github.api_url }}
-          JUMI_PI_GO_KEY: ${{ secrets.OPENCODE_API_KEY }}
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
           JUMI_PI_ALLOWED_ROUTES: pi-contributor
         working-directory: scripts/opencode
         run: |
@@ -226,12 +226,16 @@ jobs:
           echo "budget-usd=${BUDGET}" >> "$GITHUB_OUTPUT"
           # In-container path (the host dir is mounted at /nightly).
           SPEND_FILE="/nightly/spend.txt"
+          if [ -z "${OPENCODE_API_KEY:-}" ]; then
+            echo "OPENCODE_API_KEY is not set: refusing the OpenCode Go request (provider auth failure)" >&2
+            exit 1
+          fi
           WORKER_EXIT=0
           docker run --rm \
             -v "${NIGHTLY_DIR}:/nightly" \
             -e JUMI_PI_PROFILES_FILE=/nightly/pi-profiles.json \
             -e JUMI_PI_ALLOWED_ROUTES \
-            -e JUMI_PI_GO_KEY \
+            -e OPENCODE_API_KEY \
             "${WORKER_IMAGE}@${{ steps.gate.outputs.worker-digest }}" \
             sh -c 'cd /app/scripts/opencode && bun src/worker_eval.ts --out /nightly/worker --harness pi --trials 3 --budget-usd "$0" --spend-file "$1"' \
             "${BUDGET}" "${SPEND_FILE}" || WORKER_EXIT=$?
@@ -241,7 +245,7 @@ jobs:
             -v "${NIGHTLY_DIR}:/nightly" \
             -e JUMI_PI_PROFILES_FILE=/nightly/pi-profiles.json \
             -e JUMI_PI_ALLOWED_ROUTES \
-            -e JUMI_PI_GO_KEY \
+            -e OPENCODE_API_KEY \
             "${REVIEWER_IMAGE}@${{ steps.gate.outputs.reviewer-digest }}" \
             sh -c 'cd /app/scripts/opencode && bun src/review_eval.ts --out /nightly/review --harness pi --trials 3 --budget-usd "$0" --spend-file "$1"' \
             "${BUDGET}" "${SPEND_FILE}" || REVIEW_EXIT=$?

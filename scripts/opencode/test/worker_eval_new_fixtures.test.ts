@@ -1,8 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { cp, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Engine } from "../src/engine.ts";
+import { listReviewEvalFixtures } from "../src/review_eval.ts";
 import {
   listWorkerEvalFixtures,
   loadWorkerEvalFixture,
@@ -219,5 +220,37 @@ describe("worker eval new fixtures", () => {
       const issueText = `${fixture.title}\n${fixture.body}`;
       expect(issueText).not.toContain(name);
     }
+  });
+});
+
+describe("worker eval fixture roster", () => {
+  const REVIEW_ONLY_FIXTURES = ["adult-boundary", "missing-await", "money-rounding", "path-traversal"];
+
+  test("review-only fixtures are excluded and everything listed loads", async () => {
+    const names = await listWorkerEvalFixtures();
+    for (const name of REVIEW_ONLY_FIXTURES) {
+      expect(names).not.toContain(name);
+    }
+    for (const name of names) {
+      const fixture = await loadWorkerEvalFixture(name);
+      expect(fixture.name).toBe(name);
+    }
+  });
+
+  test("every directory under eval_fixtures is a worker fixture, a review fixture, or both", async () => {
+    const root = join(import.meta.dir, "..", "src", "eval_fixtures");
+    const entries = await readdir(root, { withFileTypes: true });
+    const dirs = entries
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => entry.name)
+      .sort();
+    expect(dirs.length).toBeGreaterThan(0);
+    const worker = new Set(await listWorkerEvalFixtures());
+    const review = new Set(await listReviewEvalFixtures());
+    const neither: string[] = [];
+    for (const dir of dirs) {
+      if (!worker.has(dir) && !review.has(dir)) neither.push(dir);
+    }
+    expect(neither).toEqual([]);
   });
 });
