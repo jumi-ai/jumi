@@ -1246,8 +1246,11 @@ describe("image labels and no double-build", () => {
     expect(reviewer).toContain("ghcr.io/jumi-ai/jumi-reviewer");
     const nightly = await readFile(join(repoRoot, ".github/workflows/jumi-nightly-release.yml"), "utf8");
     expect(nightly).toContain("imagetools create");
-    expect(nightly).toContain("$" + "{IMAGE}:$" + "{{ steps.gate.outputs.version }}");
-    expect(nightly).toContain("$" + "{IMAGE}:latest");
+    expect(nightly).toContain("imagetools inspect");
+    expect(nightly).toContain("promote-refs");
+    expect(nightly).toContain("VERSION_TAG");
+    expect(nightly).toContain("LATEST_TAG");
+    expect(nightly).not.toContain("${pair##*:}");
     const release = await readFile(join(repoRoot, ".github/workflows/jumi-release.yml"), "utf8");
     expect(release).toContain("bun src/release.ts publish-github");
     expect(release).not.toMatch(/bun src\/release\.ts publish\s*$/m);

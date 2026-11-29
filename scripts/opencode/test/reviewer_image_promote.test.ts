@@ -146,8 +146,11 @@ describe("reviewer image promote-before-probe ordering", () => {
     // The nightly workflow promotes the tested digests after its gate.
     const nightly = await readFile(join(repoRoot, ".github/workflows/jumi-nightly-release.yml"), "utf8");
     expect(nightly).toContain("imagetools create");
-    expect(nightly).toContain("$" + "{IMAGE}:$" + "{{ steps.gate.outputs.version }}");
-    expect(nightly).toContain("$" + "{IMAGE}:latest");
+    expect(nightly).toContain("imagetools inspect");
+    expect(nightly).toContain("promote-refs");
+    expect(nightly).toContain("VERSION_TAG");
+    expect(nightly).toContain("LATEST_TAG");
+    expect(nightly).not.toContain("${pair##*:}");
   });
 
   test("simulated failing probe leaves public tags unchanged; passing probe moves them", () => {

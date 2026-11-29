@@ -472,6 +472,48 @@ export function resolveCandidatesFromStatuses(
   return { ok: true, reviewer: images.reviewer as CandidateImage, worker: images.worker as CandidateImage };
 }
 
+/** Digest shape the gate outputs and the registry promotes (`sha256:` + 64 hex). */
+export const PROMOTE_DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
+
+export interface PromoteImageRefs {
+  image: string;
+  digest: string;
+  source: string;
+  versionTag: string;
+  latestTag: string;
+}
+
+/** Build registry refs from the gate's digests without bash string slicing. */
+export function buildPromoteRefs(opts: {
+  reviewerImage: string;
+  reviewerDigest: string;
+  workerImage: string;
+  workerDigest: string;
+  version: string;
+}): { reviewer: PromoteImageRefs; worker: PromoteImageRefs } {
+  const version = opts.version.trim();
+  if (!version) throw new Error("promote-refs needs a non-empty version");
+  const make = (name: string, image: string, digest: string): PromoteImageRefs => {
+    const trimmedImage = image.trim();
+    const trimmedDigest = digest.trim();
+    if (!trimmedImage) throw new Error(`promote-refs needs a non-empty ${name} image`);
+    if (!PROMOTE_DIGEST_RE.test(trimmedDigest)) {
+      throw new Error(`invalid ${name} digest ${JSON.stringify(digest)} (want sha256:<64 hex>)`);
+    }
+    return {
+      image: trimmedImage,
+      digest: trimmedDigest,
+      source: `${trimmedImage}@${trimmedDigest}`,
+      versionTag: `${trimmedImage}:${version}`,
+      latestTag: `${trimmedImage}:latest`,
+    };
+  };
+  return {
+    reviewer: make("reviewer", opts.reviewerImage, opts.reviewerDigest),
+    worker: make("worker", opts.workerImage, opts.workerDigest),
+  };
+}
+
 /**
  * Expected gate cases for a full night: every shipped worker fixture plus
  * every shipped review fixture in both halves.
@@ -882,6 +924,22 @@ async function main(args: string[]): Promise<void> {
     );
     return;
   }
+  if (command === "promote-refs") {
+    const get = (flag: string): string => {
+      const idx = args.indexOf(flag);
+      if (idx < 0 || idx + 1 >= args.length) throw new Error(`promote-refs needs ${flag} <value>`);
+      return args[idx + 1];
+    };
+    const refs = buildPromoteRefs({
+      reviewerImage: get("--reviewer-image"),
+      reviewerDigest: get("--reviewer-digest"),
+      workerImage: get("--worker-image"),
+      workerDigest: get("--worker-digest"),
+      version: get("--version"),
+    });
+    process.stdout.write(`${JSON.stringify(refs, null, 2)}\n`);
+    return;
+  }
   if (command === "latest-tag") {
     process.stdout.write(`${(await getLatestReleaseTag(readApiEnv())) ?? ""}\n`);
     return;
@@ -975,7 +1033,7 @@ async function main(args: string[]): Promise<void> {
   }
   process.stdout.write(
     `"usage: nightly_release.ts <budget|pi-catalog|is-head-released|check-candidates|evaluate|normalize|expected|` +
-      `latest-tag|open-issues|candidate-status|labels|issue-action|issue-body|issue-open|issue-comment|issue-close|` +
+      `latest-tag|open-issues|candidate-status|promote-refs|labels|issue-action|issue-body|issue-open|issue-comment|issue-close|` +
       `check-override|override-comment|override-issue-action>\\n"`
   );
 }

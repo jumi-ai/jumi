@@ -397,6 +397,31 @@ jobs:
             exit 1
           fi
           bun src/nightly_release.ts candidate-status --sha "${{ steps.gate.outputs.target-sha }}" > /dev/null
+          PROMOTE_REFS="$(bun src/nightly_release.ts promote-refs \
+            --reviewer-image "${REVIEWER_IMAGE}" \
+            --reviewer-digest "${{ steps.gate.outputs.reviewer-digest }}" \
+            --worker-image "${WORKER_IMAGE}" \
+            --worker-digest "${{ steps.gate.outputs.worker-digest }}" \
+            --version "${{ steps.gate.outputs.version }}")"
+          REVIEWER_SOURCE="$(printf '%s' "${PROMOTE_REFS}" | jq -r '.reviewer.source')"
+          REVIEWER_VERSION_TAG="$(printf '%s' "${PROMOTE_REFS}" | jq -r '.reviewer.versionTag')"
+          REVIEWER_LATEST_TAG="$(printf '%s' "${PROMOTE_REFS}" | jq -r '.reviewer.latestTag')"
+          WORKER_SOURCE="$(printf '%s' "${PROMOTE_REFS}" | jq -r '.worker.source')"
+          WORKER_VERSION_TAG="$(printf '%s' "${PROMOTE_REFS}" | jq -r '.worker.versionTag')"
+          WORKER_LATEST_TAG="$(printf '%s' "${PROMOTE_REFS}" | jq -r '.worker.latestTag')"
+          # Fail before tagging when either tested digest is unreadable.
+          docker buildx imagetools inspect "${REVIEWER_SOURCE}"
+          docker buildx imagetools inspect "${WORKER_SOURCE}"
+          # Tag the tested digests first, so a promotion failure leaves no
+          # tag or release for a later night to retry.
+          docker buildx imagetools create \
+            --tag "${REVIEWER_VERSION_TAG}" \
+            "${REVIEWER_SOURCE}"
+          echo "Promoted ${REVIEWER_SOURCE} to ${REVIEWER_VERSION_TAG}"
+          docker buildx imagetools create \
+            --tag "${WORKER_VERSION_TAG}" \
+            "${WORKER_SOURCE}"
+          echo "Promoted ${WORKER_SOURCE} to ${WORKER_VERSION_TAG}"
           EXTRA_ARGS=()
           if [ "${OVERRIDE_SKIPPED}" = "true" ]; then
             EXTRA_ARGS+=(--override-actor "${OVERRIDE_ACTOR}" --override-reason "${OVERRIDE_REASON}" --override-allowlist "${OVERRIDE_ALLOWLIST:-}")
@@ -405,16 +430,16 @@ jobs:
             fi
           fi
           bun src/release.ts publish-github "${EXTRA_ARGS[@]}"
-          for pair in "REVIEWER_IMAGE:${{ steps.gate.outputs.reviewer-digest }}" "WORKER_IMAGE:${{ steps.gate.outputs.worker-digest }}"; do
-            IMAGE_NAME="${pair%%:*}"
-            DIGEST="${pair##*:}"
-            IMAGE="${!IMAGE_NAME}"
-            docker buildx imagetools create \
-              --tag "${IMAGE}:${{ steps.gate.outputs.version }}" \
-              --tag "${IMAGE}:latest" \
-              "${IMAGE}@${DIGEST}"
-            echo "Promoted ${IMAGE}@${DIGEST} to :${{ steps.gate.outputs.version }} and :latest"
-          done
+          # Move :latest last: a failure here leaves a release whose
+          # :version images exist and only a stale :latest.
+          docker buildx imagetools create \
+            --tag "${REVIEWER_LATEST_TAG}" \
+            "${REVIEWER_SOURCE}"
+          echo "Promoted ${REVIEWER_SOURCE} to ${REVIEWER_LATEST_TAG}"
+          docker buildx imagetools create \
+            --tag "${WORKER_LATEST_TAG}" \
+            "${WORKER_SOURCE}"
+          echo "Promoted ${WORKER_SOURCE} to ${WORKER_LATEST_TAG}"
 
       - name: Comment the override on the rolling issue
         if: steps.override.outputs.skipped == 'true' && steps.gate.outputs.decision == 'eval'
