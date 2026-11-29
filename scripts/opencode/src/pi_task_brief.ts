@@ -32,7 +32,7 @@ export function piWorkerHasTaskText(opts: Pick<PiTaskBriefOpts, "title" | "body"
 }
 
 /** Element text needs only `&<>`: quotes are harmless outside attributes. */
-export function escapePiWorkerTaskText(value: string): string {
+function escapePiWorkerTaskText(value: string): string {
   return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
