@@ -66,6 +66,7 @@ import {
 } from "./eval_harness.ts";
 import { buildPiAttemptStamp, normalizePiAttemptUsage } from "./pi_attempt.ts";
 import { runPiHop } from "./pi_hop.ts";
+import { piGoMissingKeyMessage, resolvePiGoApiKey } from "./pi_opencode_go.ts";
 import { runPiReviewAttempt } from "./pi_review.ts";
 import { createPiGoSessionDeps } from "./pi_runtime.ts";
 import { buildPROpenedPrompt } from "./prompt.ts";
@@ -1545,6 +1546,13 @@ async function main(): Promise<void> {
     throw new Error("Missing required --out");
   }
   const env = process.env as Record<string, string | undefined>;
+  const harnesses = parseEvalHarness(args.harness);
+  if (harnesses.includes("pi")) {
+    const keyResolution = resolvePiGoApiKey();
+    if (!keyResolution.key) {
+      throw new Error(piGoMissingKeyMessage(keyResolution.filePath, keyResolution.fileError));
+    }
+  }
   const allNames = await listReviewEvalFixtures();
   const names = args.fixture ? [args.fixture] : allNames;
   const fixtures: LoadedReviewEvalFixture[] = [];
@@ -1552,7 +1560,6 @@ async function main(): Promise<void> {
     fixtures.push(await loadReviewEvalFixture(name));
   }
   const runners = loadReviewEvalCliRunners(args.runners);
-  const harnesses = parseEvalHarness(args.harness);
   const halves: ReviewEvalHalf[] = args.half ? [args.half] : ["defective", "repaired"];
   const workdirRoot = join(env.WORKDIR ?? "/work", "jumi-review-eval");
   const homeRoot = env.HOME?.trim() ? env.HOME : "/data";
