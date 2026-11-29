@@ -47,6 +47,7 @@ import {
 } from "./engine_scratch.ts";
 import { forgeCommitterEmail, forgeCommitterName } from "./forge.ts";
 import { isEligibleWorkerPR, resolveWorkerPullRequest, upsertWorkerComment, workerMarker } from "./gitea_issues.ts";
+import { isGithubRateLimitError, isGithubRateLimitWaitError } from "./github_rate_limit.ts";
 import { type HandoffKey, type HandoffStore, handoffKeyForJob, handoffsFor, injectStoredHandoff } from "./handoff.ts";
 import { hasIgnoreConflictsLabel, isIgnoreConflictsAuthor } from "./ignore_conflicts.ts";
 import {
@@ -1396,6 +1397,7 @@ export async function implementConflict(opts: ImplementOptions): Promise<Conflic
             },
           });
         } catch (err: unknown) {
+          if (isGithubRateLimitWaitError(err) || isGithubRateLimitError(err)) throw err;
           if (isQuotaError(err)) {
             throwIfQuotaWait({
               err,
@@ -1481,6 +1483,7 @@ export async function implementConflict(opts: ImplementOptions): Promise<Conflic
             botUsername: opts.botUsername,
             snapshot: snapshotFromJob(taskJob),
             closerPrNumber: pr.number,
+            previousError: opts.previousError,
             continueOpenCode: async (issue) => {
               throwIfAborted(opts.abortSignal);
               const continuedTaskMarkdown = conflictSetupBlock
@@ -1678,6 +1681,7 @@ export async function implementConflict(opts: ImplementOptions): Promise<Conflic
         return { status: "pushed", prNumber: pr.number, htmlUrl: pr.html_url };
       },
       async (err) => {
+        if (isGithubRateLimitWaitError(err) || isGithubRateLimitError(err)) throw err;
         runner = thrownRunner(err) ?? runner;
         provenanceCollector.noteError(err);
         await noteProvenanceRunners(opts, provenanceCollector, log);

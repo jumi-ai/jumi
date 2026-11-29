@@ -14,6 +14,7 @@ import {
   bulkEligibleForRequeueItem,
   handleBulkHttpRequest,
 } from "./bulk_requeue.ts";
+import { describeGithubRateLimitWait, isGithubRateLimitWaitMarker } from "./github_rate_limit.ts";
 import {
   disabledKickWhy,
   isFailingVerdictRow,
@@ -440,9 +441,13 @@ function inflightMessage(kind: string, state: string): string {
 
 function inflightItem(row: ReviewJobRecord, forge?: string): BoardItem {
   const reason = `${row.kind} ${row.state}`;
+  let message = inflightMessage(row.kind, row.state);
+  if (isGithubRateLimitWaitMarker(row.error)) {
+    message = `${capitalizeKind(row.kind)} is ${describeGithubRateLimitWait(row.error)}.`;
+  }
   const item: BoardItem = {
     reason,
-    message: inflightMessage(row.kind, row.state),
+    message,
     owner: row.owner,
     repo: row.repo,
     number: primaryNumber(row),
@@ -456,6 +461,11 @@ function inflightItem(row: ReviewJobRecord, forge?: string): BoardItem {
   }
   if (Number.isFinite(row.createdAt)) item.createdAt = row.createdAt;
   return item;
+}
+
+function capitalizeKind(kind: string): string {
+  if (!kind) return kind;
+  return kind.charAt(0).toUpperCase() + kind.slice(1);
 }
 
 function sitItem(

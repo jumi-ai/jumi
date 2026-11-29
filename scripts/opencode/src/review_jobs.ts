@@ -13,6 +13,7 @@ import {
   payloadGenerationOf,
   resolveFollowUpWakeCauseId,
 } from "./followup_wake_causes.ts";
+import { GITHUB_RATE_LIMIT_WAIT_PREFIX, isGithubRateLimitWaitMarker } from "./github_rate_limit.ts";
 import { type HandoffStore, ISSUE_HANDOFFS_SCHEMA_SQL, MemoryHandoffStore, PgHandoffStore } from "./handoff.ts";
 import { INFRA_BREAKER_CONSECUTIVE, INFRA_BREAKER_COOLDOWN_MS, isInfraRetryMarker } from "./infra.ts";
 import {
@@ -1154,13 +1155,13 @@ function roleGateStatusFromMs(input: {
   };
 }
 
-const BACKOFF_ERROR_PREDICATE =
-  "(error IS NULL OR error LIKE 'infra-retry:%' OR error LIKE 'quota-wait:%' OR error LIKE 'ci-lookup-retry:%' OR error LIKE 'ci-wait-pending:%' OR error LIKE 'ci-wait-absent:%' OR error LIKE 'strict-refresh-wait:%')";
+const BACKOFF_ERROR_PREDICATE = `(error IS NULL OR error LIKE 'infra-retry:%' OR error LIKE 'quota-wait:%' OR error LIKE '${GITHUB_RATE_LIMIT_WAIT_PREFIX}%' OR error LIKE 'ci-lookup-retry:%' OR error LIKE 'ci-wait-pending:%' OR error LIKE 'ci-wait-absent:%' OR error LIKE 'strict-refresh-wait:%')`;
 
 function isBackoffMarker(error: string | null | undefined): boolean {
   return (
     isInfraRetryMarker(error) ||
     isQuotaWaitMarker(error) ||
+    isGithubRateLimitWaitMarker(error) ||
     isCiLookupRetryMarker(error) ||
     isCiWaitMarker(error) ||
     isStrictRefreshWaitMarker(error)

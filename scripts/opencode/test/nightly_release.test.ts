@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
+import { piAllowedHostsForRoute, resolveEvalPiRoute, resolveEvalPiRouteNamed } from "../src/eval_harness.ts";
 import {
   buildOverrideIssueComment,
   buildOverrideReleasePrefix,
@@ -24,9 +25,11 @@ import {
   isBotActor,
   isHeadReleased,
   isOverrideActorAllowed,
+  isSafeNightlyCron,
   issueBodyFromEvaluation,
   labelsForOutcome,
   NIGHTLY_EVAL_BUDGET_DEFAULT,
+  NIGHTLY_PI_ENDPOINT,
   NIGHTLY_PI_MODEL,
   NIGHTLY_PI_PROVIDER,
   NIGHTLY_PI_ROUTE_NAME,
@@ -45,6 +48,7 @@ import {
   workerRecordsToGate,
   workflowsReferencingReleaseEnv,
 } from "../src/nightly_release.ts";
+import type { PiProfileCatalog } from "../src/pi_profiles.ts";
 
 const repoRoot = join(import.meta.dir, "..", "..", "..");
 
@@ -469,6 +473,41 @@ describe("nightly Pi profile and budget", () => {
     expect(nightlyBudgetFromEnv({ EVAL_BUDGET_USD: "2.5" })).toBe(2.5);
     expect(() => nightlyBudgetFromEnv({ EVAL_BUDGET_USD: "0" })).toThrow("Invalid EVAL_BUDGET_USD");
   });
+
+  test("nightly catalog resolves through the eval Pi route with the Go endpoint", () => {
+    const catalog = defaultNightlyPiCatalog() as unknown as PiProfileCatalog;
+    const deployment = { catalog, allowlist: [NIGHTLY_PI_ROUTE_NAME] };
+    for (const route of [resolveEvalPiRoute(deployment), resolveEvalPiRouteNamed(NIGHTLY_PI_ROUTE_NAME, deployment)]) {
+      expect(route.name).toBe(NIGHTLY_PI_ROUTE_NAME);
+      expect(route.endpoint).toBe("https://opencode.ai/inference/go");
+      expect(route.endpoint).toBe(NIGHTLY_PI_ENDPOINT);
+      expect(piAllowedHostsForRoute(route)).toEqual(["opencode.ai"]);
+    }
+  });
+
+  test("evil Go-lookalike endpoint still fails closed with unknown endpoint", () => {
+    const catalog = {
+      [NIGHTLY_PI_ROUTE_NAME]: {
+        ...defaultNightlyPiCatalog()[NIGHTLY_PI_ROUTE_NAME],
+        endpoint: "https://evil.example/inference/go",
+      },
+    } as unknown as PiProfileCatalog;
+    const deployment = { catalog, allowlist: [NIGHTLY_PI_ROUTE_NAME] };
+    expect(() => resolveEvalPiRoute(deployment)).toThrow(/unknown endpoint/);
+    expect(() => resolveEvalPiRouteNamed(NIGHTLY_PI_ROUTE_NAME, deployment)).toThrow(/unknown endpoint/);
+  });
+
+  test("legacy zen/go/v1 catalogs still resolve through the eval Pi route", () => {
+    const catalog = {
+      [NIGHTLY_PI_ROUTE_NAME]: {
+        ...defaultNightlyPiCatalog()[NIGHTLY_PI_ROUTE_NAME],
+        endpoint: "https://opencode.ai/zen/go/v1",
+      },
+    } as unknown as PiProfileCatalog;
+    const deployment = { catalog, allowlist: [NIGHTLY_PI_ROUTE_NAME] };
+    expect(resolveEvalPiRoute(deployment).endpoint).toBe("https://opencode.ai/zen/go/v1");
+    expect(resolveEvalPiRouteNamed(NIGHTLY_PI_ROUTE_NAME, deployment).endpoint).toBe("https://opencode.ai/zen/go/v1");
+  });
 });
 
 describe("release environment guard", () => {
@@ -498,6 +537,25 @@ describe("release environment guard", () => {
     expect(yaml).toContain("steps.gate.outputs.decision == 'eval' && steps.override.outputs.skipped != 'true'");
     // The override publishes like a passing night but never closes the rolling issue.
     expect(yaml).toContain("steps.override.outputs.skipped == 'true' && steps.gate.outputs.decision == 'eval'");
+  });
+});
+
+describe("nightly schedule", () => {
+  function scheduleCrons(yaml: string): string[] {
+    return [...yaml.matchAll(/cron:\s*["']([^"']+)["']/g)].map((match) => match[1] ?? "").filter((cron) => cron !== "");
+  }
+
+  test("the scheduled night runs off the top of the hour", async () => {
+    const yaml = await readFile(join(repoRoot, ".github", "workflows", "jumi-nightly-release.yml"), "utf8");
+    const crons = scheduleCrons(yaml);
+    expect(crons.length).toBeGreaterThan(0);
+    for (const cron of crons) expect(isSafeNightlyCron(cron)).toBe(true);
+  });
+
+  test("top-of-hour and every-minute crons are unsafe", () => {
+    expect(isSafeNightlyCron("0 2 * * *")).toBe(false);
+    expect(isSafeNightlyCron("* 2 * * *")).toBe(false);
+    expect(isSafeNightlyCron("17 2 * * *")).toBe(true);
   });
 });
 
