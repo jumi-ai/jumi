@@ -450,6 +450,110 @@ for (const forge of ["gitea", "github"] as const) {
       }
     });
 
+    test("stranded merge-only push without a confirm resolves to earlier contributors", async () => {
+      const store = new MemoryProvenanceStore();
+      // Jumi-written PR: an earlier implement recorded the writer.
+      await store.confirmPublication({
+        forge,
+        owner: "personal",
+        repo: "server_configuration",
+        prNumber: 7122,
+        branch: "jumi/issue-1-x",
+        headSha: "045efbff",
+        contributors: [CLAUDE_OPUS],
+        publisher: CLAUDE_OPUS,
+        jobId: 1,
+        jobKey: "implement:personal/server_configuration#1",
+        delivery: "d1",
+        jobKind: "implement",
+      });
+      // Pre-fix merge-only job 36669 pushed 045effbb without confirming:
+      // the intent stays `pending` with no runners and the new head has
+      // no writer row.
+      await store.ensureIntent({
+        forge,
+        owner: "personal",
+        repo: "server_configuration",
+        issueNumber: 1,
+        prNumber: 7122,
+        branch: "jumi/issue-1-x",
+        jobId: 36669,
+        jobKey: "follow-up:personal/server_configuration#7122:045effbb",
+        jobKind: "follow-up",
+        delivery: "d36669",
+      });
+      const input = {
+        forge,
+        owner: "personal",
+        repo: "server_configuration",
+        prNumber: 7122,
+        headSha: "045effbb",
+        branch: "jumi/issue-1-x",
+      };
+      // No verdict: the race fails closed.
+      expect((await store.lookupForReview(input)).status).toBe("pending");
+      // Live job (may still push) keeps failing closed.
+      expect((await store.lookupForReview(input, { isSucceededPush: () => false })).status).toBe("pending");
+      // Ledger proves a push: the head resolves as known with the PR's
+      // earlier contributors and no new author, and review prefers a
+      // family instead of refusing.
+      const healed = await store.lookupForReview(input, { isSucceededPush: (jobId) => jobId === 36669 });
+      expect(healed.status).toBe("known");
+      expect(healed.contributors).toEqual([CLAUDE_OPUS]);
+      expect(healed.publisher ?? null).toBeNull();
+      expect(healed.jobId).toBe(36669);
+      const outcome = resolveIndependentReviewers({
+        chain: chain(),
+        provenance: healed,
+        policy: policy(),
+        headSha: "045effbb",
+      });
+      expect(outcome.kind).toBe("selected");
+      // A runner-noted push that crashed before confirming keeps failing
+      // closed even when the ledger says it succeeded: the model author
+      // is unknown, so the head must not be attributed to earlier writers.
+      const runnerStore = new MemoryProvenanceStore();
+      await runnerStore.confirmPublication({
+        forge,
+        owner: "personal",
+        repo: "server_configuration",
+        prNumber: 7122,
+        branch: "jumi/issue-1-x",
+        headSha: "045efbff",
+        contributors: [CLAUDE_OPUS],
+        publisher: CLAUDE_OPUS,
+        jobId: 1,
+        jobKey: "implement:personal/server_configuration#1",
+        delivery: "d1",
+        jobKind: "implement",
+      });
+      await runnerStore.ensureIntent({
+        forge,
+        owner: "personal",
+        repo: "server_configuration",
+        issueNumber: 1,
+        prNumber: 7122,
+        branch: "jumi/issue-1-x",
+        jobId: 36670,
+        jobKey: "follow-up:personal/server_configuration#7122:045effcc",
+        jobKind: "follow-up",
+        delivery: "d36670",
+      });
+      await runnerStore.noteIntentRunners(36670, [GROK_OPENCODE], GROK_OPENCODE);
+      const runnerPush = await runnerStore.lookupForReview(
+        {
+          forge,
+          owner: "personal",
+          repo: "server_configuration",
+          prNumber: 7122,
+          headSha: "045effcc",
+          branch: "jumi/issue-1-x",
+        },
+        { isSucceededPush: () => true }
+      );
+      expect(runnerPush.status).toBe("pending");
+    });
+
     test("pending refusal names the blocking job id and kind", async () => {
       const store = new MemoryProvenanceStore();
       await store.ensureIntent({

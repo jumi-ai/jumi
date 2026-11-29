@@ -490,6 +490,101 @@ describePg("PgProvenanceStore abandoned intents against real postgres", () => {
       }
     });
 
+    test(`stranded merge-only push without a confirm resolves to earlier contributors (${forge})`, async () => {
+      await reset();
+      await sql.unsafe(
+        `CREATE TABLE review_jobs (id BIGINT PRIMARY KEY, state TEXT NOT NULL CHECK (state IN ('queued','leased','succeeded','skipped','failed','cancelled')), result_reason TEXT)`
+      );
+      try {
+        // Jumi-written PR: an earlier implement recorded the writer.
+        await store.confirmPublication({
+          forge,
+          owner: "personal",
+          repo: "server_configuration",
+          prNumber: 7122,
+          branch: "jumi/issue-1-x",
+          headSha: "045efbff",
+          contributors: [{ type: "claude", model: "claude-opus-5", effort: "high" }],
+          publisher: { type: "claude", model: "claude-opus-5", effort: "high" },
+          jobId: 1,
+          jobKey: "implement:personal/server_configuration#1",
+          delivery: "d1",
+          jobKind: "implement",
+        });
+        // Pre-fix merge-only job 36669 pushed without confirming: the
+        // intent stays `pending` with no runners and the new head has no
+        // writer row, while the ledger proves a push (`succeeded`, NULL).
+        await store.ensureIntent({
+          forge,
+          owner: "personal",
+          repo: "server_configuration",
+          issueNumber: 7122,
+          prNumber: 7122,
+          branch: "jumi/issue-1-x",
+          jobId: 36669,
+          jobKey: "follow-up:personal/server_configuration#7122:045effbb",
+          jobKind: "follow-up",
+          delivery: "d36669",
+        });
+        await sql.unsafe(`INSERT INTO review_jobs (id, state, result_reason) VALUES (36669, 'succeeded', NULL)`);
+        const lookup = await reopen().lookupForReview({
+          forge,
+          owner: "personal",
+          repo: "server_configuration",
+          prNumber: 7122,
+          headSha: "045effbb",
+          branch: "jumi/issue-1-x",
+        });
+        expect(lookup.status).toBe("known");
+        expect(lookup.contributors).toEqual([{ type: "claude", model: "claude-opus-5", effort: "high" }]);
+        expect(lookup.publisher ?? null).toBeNull();
+        expect(lookup.jobId).toBe(36669);
+        // Live jobs keep failing closed: a leased row is not a push.
+        await store.ensureIntent({
+          forge,
+          owner: "personal",
+          repo: "server_configuration",
+          issueNumber: 7123,
+          prNumber: 7123,
+          branch: "jumi/issue-1-y",
+          jobId: 36670,
+          jobKey: "follow-up:personal/server_configuration#7123:headQ",
+          jobKind: "follow-up",
+          delivery: "d36670",
+        });
+        await sql.unsafe(`INSERT INTO review_jobs (id, state, result_reason) VALUES (36670, 'leased', NULL)`);
+        // Seed a writer for 7123 so only the ledger state differs.
+        await store.confirmPublication({
+          forge,
+          owner: "personal",
+          repo: "server_configuration",
+          prNumber: 7123,
+          branch: "jumi/issue-1-y",
+          headSha: "oldhead",
+          contributors: [{ type: "claude", model: "claude-opus-5", effort: "high" }],
+          publisher: { type: "claude", model: "claude-opus-5", effort: "high" },
+          jobId: 2,
+          jobKey: "implement:personal/server_configuration#2",
+          delivery: "d2",
+          jobKind: "implement",
+        });
+        expect(
+          (
+            await reopen().lookupForReview({
+              forge,
+              owner: "personal",
+              repo: "server_configuration",
+              prNumber: 7123,
+              headSha: "headQ",
+              branch: "jumi/issue-1-y",
+            })
+          ).status
+        ).toBe("pending");
+      } finally {
+        await sql.unsafe(`DROP TABLE IF EXISTS review_jobs`);
+      }
+    });
+
     test(`legacy succeeded without a reason heals where Jumi never wrote (${forge})`, async () => {
       await reset();
       await sql.unsafe(

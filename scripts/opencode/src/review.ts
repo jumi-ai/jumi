@@ -269,6 +269,13 @@ export interface ReviewOptions {
    * (memory twin without a verdict).
    */
   provenanceNoPublishTerminal?: (jobId: number) => boolean | Promise<boolean>;
+  /**
+   * Lookup-time fallback for pre-fix merge-only pushes that landed
+   * without confirming: return true only when the job is known to have
+   * ended with a push. Unset keeps the Pg store's own `review_jobs`
+   * join (production) or fails closed (memory twin without a verdict).
+   */
+  provenanceSucceededPush?: (jobId: number) => boolean | Promise<boolean>;
   remainingLeaseMs?: () => number | Promise<number>;
   extendLease?: () => Promise<boolean>;
   workspace: string;
@@ -1233,7 +1240,10 @@ function activeReviewChain(
 }
 
 async function resolveProvenanceForReview(
-  opts: Pick<ReviewOptions, "provenance" | "forgeKind" | "owner" | "repo" | "prNumber" | "provenanceNoPublishTerminal">,
+  opts: Pick<
+    ReviewOptions,
+    "provenance" | "forgeKind" | "owner" | "repo" | "prNumber" | "provenanceNoPublishTerminal" | "provenanceSucceededPush"
+  >,
   pr: Pull,
   headSha: string
 ): Promise<ProvenanceLookup> {
@@ -1250,7 +1260,12 @@ async function resolveProvenanceForReview(
       headSha,
       branch: pr.head.ref,
     },
-    opts.provenanceNoPublishTerminal ? { isNoPublishTerminal: opts.provenanceNoPublishTerminal } : undefined
+    opts.provenanceNoPublishTerminal || opts.provenanceSucceededPush
+      ? {
+          ...(opts.provenanceNoPublishTerminal ? { isNoPublishTerminal: opts.provenanceNoPublishTerminal } : {}),
+          ...(opts.provenanceSucceededPush ? { isSucceededPush: opts.provenanceSucceededPush } : {}),
+        }
+      : undefined
   );
 }
 

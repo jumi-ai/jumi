@@ -352,6 +352,16 @@ export interface ProvenanceStore {
        * store's own `review_jobs` join below).
        */
       isNoPublishTerminal?: NoPublishTerminalVerdict;
+      /**
+       * Lookup-time fallback for pre-fix merge-only pushes that landed
+       * without confirming: return true only when the job is known to
+       * have ended with a push (`succeeded` with no ledger reason).
+       * A merge-only-like `pending` intent (no runners recorded) with a
+       * succeeded push and a known writer for the PR resolves as `known`
+       * with the PR's earlier contributors and no new author. Live,
+       * failed, and unknown jobs keep failing closed.
+       */
+      isSucceededPush?: NoPublishTerminalVerdict;
     }
   ): Promise<ProvenanceLookup>;
 }
@@ -551,6 +561,7 @@ export class MemoryProvenanceStore implements ProvenanceStore {
     },
     opts?: {
       isNoPublishTerminal?: NoPublishTerminalVerdict;
+      isSucceededPush?: NoPublishTerminalVerdict;
     }
   ): Promise<ProvenanceLookup> {
     const norm = normalizeForge(input.forge);
@@ -573,6 +584,43 @@ export class MemoryProvenanceStore implements ProvenanceStore {
         jobKind: known.jobKind,
       };
     }
+    const synthesizePushAsKnown = async (chosen: IntentRecord): Promise<ProvenanceLookup | undefined> => {
+      // Pre-fix merge-only pushes landed without confirming: the intent
+      // stays `pending` with no runners and the new head has no writer
+      // row. A git-only merge adds no model author, so the head carries
+      // the PR's earlier contributors with no new publisher.
+      if (chosen.status !== "pending") return undefined;
+      if (chosen.contributors.length !== 0 || chosen.publisher != null) return undefined;
+      if (!opts?.isSucceededPush) return undefined;
+      let push = false;
+      try {
+        push = await opts.isSucceededPush(chosen.jobId);
+      } catch {
+        return undefined;
+      }
+      if (!push) return undefined;
+      let merged: import("./runners.ts").RunnerStamp[] = [];
+      for (const row of this.provenance.values()) {
+        if (row.forge === norm && row.owner === input.owner && row.repo === input.repo && row.prNumber === input.prNumber) {
+          merged = mergeContributors(merged, row.contributors);
+        }
+      }
+      if (merged.length === 0) return undefined;
+      return {
+        status: "known",
+        forge: norm,
+        owner: input.owner,
+        repo: input.repo,
+        prNumber: input.prNumber,
+        branch,
+        headSha: head,
+        contributors: merged,
+        publisher: null,
+        jobId: chosen.jobId,
+        jobKey: chosen.jobKey,
+        jobKind: chosen.jobKind,
+      };
+    };
     const candidates = [...this.intents.values()]
       .filter((intent) => intent.status === "pending" || intent.status === "failed")
       .filter((intent) => intentTargetsReview(intent, input.owner, input.repo, input.prNumber, branch))
@@ -584,6 +632,8 @@ export class MemoryProvenanceStore implements ProvenanceStore {
       const live = await filterStrandedNoPushIntents(candidates, opts.isNoPublishTerminal);
       const chosen = chooseIntentForReview(live, input.owner, input.repo, input.prNumber, branch);
       if (chosen && (chosen.status === "pending" || chosen.status === "failed")) {
+        const synthesized = await synthesizePushAsKnown(chosen);
+        if (synthesized) return synthesized;
         return lookupFromIntent(chosen, chosen.status, head, input.prNumber, branch);
       }
       return unknownLookup({
@@ -597,6 +647,8 @@ export class MemoryProvenanceStore implements ProvenanceStore {
     }
     const chosen = chooseIntentForReview(candidates, input.owner, input.repo, input.prNumber, branch);
     if (chosen && (chosen.status === "pending" || chosen.status === "failed")) {
+      const synthesized = await synthesizePushAsKnown(chosen);
+      if (synthesized) return synthesized;
       return lookupFromIntent(chosen, chosen.status, head, input.prNumber, branch);
     }
     return unknownLookup({
@@ -930,6 +982,7 @@ export class PgProvenanceStore implements ProvenanceStore {
     },
     opts?: {
       isNoPublishTerminal?: NoPublishTerminalVerdict;
+      isSucceededPush?: NoPublishTerminalVerdict;
     }
   ): Promise<ProvenanceLookup> {
     const norm = normalizeForge(input.forge);
@@ -983,6 +1036,64 @@ export class PgProvenanceStore implements ProvenanceStore {
     }
     const chosen = chooseIntentForReview(candidates, input.owner, input.repo, input.prNumber, branch);
     if (chosen && (chosen.status === "pending" || chosen.status === "failed")) {
+      // Pre-fix merge-only pushes landed without confirming: the intent
+      // stays `pending` with no runners and the new head has no writer
+      // row. A git-only merge adds no model author, so the head carries
+      // the PR's earlier contributors with no new publisher. Only
+      // merge-only-like intents (no runners recorded) whose ledger row
+      // proves a push (`succeeded` with no reason) synthesize; live,
+      // failed, no-push, and runner-noted pushes keep failing closed.
+      if (chosen.status === "pending" && chosen.contributors.length === 0 && chosen.publisher == null) {
+        let push = false;
+        if (opts?.isSucceededPush) {
+          try {
+            push = await opts.isSucceededPush(chosen.jobId);
+          } catch {
+            push = false;
+          }
+        } else {
+          try {
+            const ledger = asRows<{ state: unknown; result_reason: unknown }>(
+              await this.sql.unsafe(`SELECT state, result_reason FROM review_jobs WHERE id = $1`, [chosen.jobId])
+            );
+            const state = ledger[0] ? String(ledger[0].state ?? "") : "";
+            const reason = ledger[0]?.result_reason == null ? "" : String(ledger[0]?.result_reason ?? "");
+            push = state === "succeeded" && reason === "";
+          } catch {
+            push = false;
+          }
+        }
+        if (push) {
+          try {
+            const prior = asRows<{ contributors: unknown }>(
+              await this.sql.unsafe(
+                `SELECT contributors FROM pr_writer_provenance WHERE forge = $1 AND owner = $2 AND repo = $3 AND pr_number = $4`,
+                [norm, input.owner, input.repo, input.prNumber]
+              )
+            );
+            let merged: import("./runners.ts").RunnerStamp[] = [];
+            for (const row of prior) merged = mergeContributors(merged, parseContributorsJson(row.contributors));
+            if (merged.length > 0) {
+              return {
+                status: "known",
+                forge: norm,
+                owner: input.owner,
+                repo: input.repo,
+                prNumber: input.prNumber,
+                branch,
+                headSha: head,
+                contributors: merged,
+                publisher: null,
+                jobId: chosen.jobId,
+                jobKey: chosen.jobKey,
+                jobKind: chosen.jobKind,
+              };
+            }
+          } catch {
+            // Fail closed to the pending intent below.
+          }
+        }
+      }
       return lookupFromIntent(chosen, chosen.status, head, input.prNumber, branch);
     }
     return unknownLookup({
