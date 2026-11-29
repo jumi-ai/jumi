@@ -83,6 +83,8 @@ export type PiSelectionMode = "ordered" | "random-start";
 export const KNOWN_PI_ENDPOINTS: readonly string[] = [
   "https://opencode.ai/zen/v1",
   "https://opencode.ai/zen/go/v1",
+  // Documented Go API base (matches PI_GO_BASE_URL in pi_opencode_go.ts).
+  "https://opencode.ai/inference/go",
   "https://opencode.ai/inference/v1",
   // Official xAI API base (Pi built-in `xai` provider model details). The
   // direct SuperGrok subscription route addresses this base with an OAuth
