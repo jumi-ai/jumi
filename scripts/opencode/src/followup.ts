@@ -76,7 +76,6 @@ import { handoffKeyForJob, handoffsFor, injectStoredHandoff } from "./handoff.ts
 import { settleFollowUpHold } from "./hold_settlement.ts";
 import { hasJumiCommit } from "./ignore_conflicts.ts";
 import {
-  abandonProvenanceIntent,
   buildRefreshedWorkerPrBody,
   buildTaskMarkdown,
   confirmMergeOnlyProvenance,

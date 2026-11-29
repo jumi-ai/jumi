@@ -51,10 +51,8 @@ import { isGithubRateLimitError, isGithubRateLimitWaitError } from "./github_rat
 import { type HandoffKey, type HandoffStore, handoffKeyForJob, handoffsFor, injectStoredHandoff } from "./handoff.ts";
 import { hasIgnoreConflictsLabel, isIgnoreConflictsAuthor } from "./ignore_conflicts.ts";
 import {
-  abandonProvenanceIntent,
   buildTaskMarkdown,
   confirmMergeOnlyProvenance,
-  confirmProvenancePublication,
   ensureProvenanceIntent,
   failProvenanceIntent,
   type HelmRunner,
