@@ -42,7 +42,7 @@ When several bypasses or symptoms share a mechanism, report the mechanism once w
 - Cancel, unassign, and unlabel reset every counter that can cap a later pickup (#80).
 - SIGTERM frees the lease within seconds and spends no attempt (#148).
 
-## implement.ts, followup.ts, conflict.ts, claimed_worktree.ts, workspace.ts
+## implement.ts, followup.ts, conflict.ts, claimed_worktree.ts, workspace.ts, pi_jobs.ts, pi_worker.ts
 
 - A fix or new option in `implement`, `followup`, or `conflict` reaches its siblings, or the PR says why they differ (#181, #293, #315).
 - A block that repeats one already in a sibling worker flow (implement, follow-up, conflict) is a 💡 to share it (#244).
