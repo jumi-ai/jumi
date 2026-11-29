@@ -2,18 +2,15 @@ import { RUNNER_AUTH_API_KEY } from "./claude_credentials.ts";
 import type { EngineResult } from "./engine.ts";
 import { thrownChainIndex, thrownRunner } from "./engine.ts";
 import type { ForgeKind } from "./forge.ts";
-import { type NamedRunner, type RunnerStamp, runnerStamp } from "./runners.ts";
-import type { SqlClient } from "./sql_client.ts";
+import type { ProvenanceJobLookup, ProvenanceJobState } from "./provenance_review_gate.ts";
 import {
   chooseIntentForReview,
   choosePendingIntentForReview,
   lookupFromIntent,
   unknownLookup,
 } from "./provenance_review_gate.ts";
-import type {
-  ProvenanceJobLookup,
-  ProvenanceJobState,
-} from "./provenance_review_gate.ts";
+import { type NamedRunner, type RunnerStamp, runnerStamp } from "./runners.ts";
+import type { SqlClient } from "./sql_client.ts";
 
 export type { ProvenanceJobLookup, ProvenanceJobState } from "./provenance_review_gate.ts";
 
@@ -398,8 +395,6 @@ function parseRunnerObject(value: unknown): RunnerStamp | null {
     }) ?? null
   );
 }
-
-
 
 export class MemoryProvenanceStore implements ProvenanceStore {
   private nextProvenanceId = 1;
