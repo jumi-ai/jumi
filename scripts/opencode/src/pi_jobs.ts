@@ -27,6 +27,23 @@
 
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import {
+  PI_WORKER_TASK_PREVIEW_BODY_CHARS,
+  PI_WORKER_TASK_PREVIEW_TITLE_CHARS,
+  buildPiWorkerTaskBlock,
+  piWorkerHasTaskText,
+  stagePiWorkerTaskFile,
+} from "./pi_task_brief.ts";
+
+export {
+  PI_WORKER_TASK_FILE,
+  PI_WORKER_TASK_PREVIEW_BODY_CHARS,
+  PI_WORKER_TASK_PREVIEW_TITLE_CHARS,
+  buildPiWorkerTaskBlock,
+  buildPiWorkerTaskFileContent,
+  piWorkerHasTaskText,
+  stagePiWorkerTaskFile,
+} from "./pi_task_brief.ts";
 import { EngineFailedError } from "./engine.ts";
 import {
   attachmentsTrackedReason,
@@ -689,15 +706,20 @@ export interface PiWorkerJobOptions {
   seams?: PiJobSeams;
 }
 
-function piWorkerPrompt(kind: PiWorkerJobKind, opts: PiWorkerJobOptions, feedbackMarkdown?: string): string {
+function piWorkerPrompt(
+  kind: PiWorkerJobKind,
+  opts: PiWorkerJobOptions,
+  feedbackMarkdown?: string,
+  taskFile?: string | null
+): string {
   const header = `Repository ${opts.owner}/${opts.repo}, issue #${opts.issueNumber}.`;
-  const issue = `Issue title: ${(opts.title ?? "").slice(0, 500)}\nIssue body:\n${(opts.body ?? "").slice(0, 6000)}`;
+  const task = buildPiWorkerTaskBlock(kind, opts, taskFile ?? null);
   if (kind === "implement") {
     return (
       `${header} Implement the change described below in the worktree. ` +
       `Make the code change with the edit/write tools and verify it by running the repo's tests through bash. ` +
       `Do not commit, push, or open pulls; the parent owns releases. ` +
-      `Record results only through the jumi_* tools.\n${issue}`
+      `Record results only through the jumi_* tools.\n${task}`
     );
   }
   if (kind === "follow-up") {
@@ -710,14 +732,14 @@ function piWorkerPrompt(kind: PiWorkerJobKind, opts: PiWorkerJobOptions, feedbac
     return (
       `${header}${pr} Address the follow-up feedback below in the worktree. ` +
       `Do not commit, push, or open pulls; the parent owns releases. ` +
-      `Use jumi_no_changes when the tree stays clean.\n${issue}${feedback}` +
+      `Use jumi_no_changes when the tree stays clean.\n${task}${feedback}` +
       `JUMI_FEEDBACK.md in the worktree holds the same feedback when present; JUMI_CI.md holds the same failing-check log tail when CI is red; read them before editing.`
     );
   }
   const pr = opts.prNumber !== undefined ? ` Pull request #${opts.prNumber}.` : "";
   return (
     `${header}${pr} Resolve the merge conflict in the worktree. ` +
-    `Do not commit, push, or open pulls; the parent owns releases.\n${issue}`
+    `Do not commit, push, or open pulls; the parent owns releases.\n${task}`
   );
 }
 
@@ -1164,10 +1186,16 @@ export async function runPiWorkerJob(
     prSeed = prepared.prSeed;
     piClosingKeyword = prepared.closingKeyword;
   }
+  // Complete task snapshot (jumi#1064): the session must be able to read the
+  // full title/body from the job snapshot, not a silent inline prefix. Stage
+  // the file before the prompt; a staging failure throws an
+  // input-delivery failure instead of running on a silent prefix.
+  const taskFile = await stagePiWorkerTaskFile(workdir, opts.kind, opts, log);
   const workerPrompt = piWorkerPrompt(
     opts.kind,
     opts,
-    ...(opts.kind === "follow-up" ? [followUpFeedback] : [undefined])
+    ...(opts.kind === "follow-up" ? [followUpFeedback] : [undefined]),
+    taskFile
   );
   try {
     opts.seams?.onWorkerPrompt?.(workerPrompt);
