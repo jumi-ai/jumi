@@ -2709,16 +2709,16 @@ describe("pi transient retry decisions", () => {
     expect(decision.error.piAttempt).toBeUndefined();
   });
 
-  test("infra exhaustion with a 429 escalates to a quota hold, other statuses fail as today", () => {
+  test("infra exhaustion stays terminal, including for a 429: never a role hold", () => {
     // Eight consecutive infra retries exhaust the ladder.
     const exhausted = "infra-retry:8:1000";
-    const quota = decidePiTransientRetry(
+    const bare429 = decidePiTransientRetry(
       exhausted,
       2_000,
       { kind: "provider-failure", message: "busy", retryable: true, providerStatus: 429 },
       "pi worker failed: busy"
     );
-    expect(quota.action).toBe("quota-throw");
+    expect(bare429.action).toBe("terminal");
     const terminal = decidePiTransientRetry(
       exhausted,
       2_000,

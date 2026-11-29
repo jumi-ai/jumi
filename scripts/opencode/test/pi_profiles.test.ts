@@ -406,14 +406,26 @@ describe("adapter result contract", () => {
     ).toBe("provider-failure");
     // Status 401 without text is still auth.
     expect(classifyPiProviderOutcome({ stopReason: "error", status: 401 }).kind).toBe("auth-expired");
-    // Pi's retry-overflow error is quota with a stated reset.
+    // A sub-quota-scale retry delay is a transient rate limit for the infra
+    // ladder with Ns as the floor, never a role hold.
     const overflow = classifyPiProviderOutcome({
       stopReason: "error",
       errorMessage: "Server requested 45s retry delay (max: 60s). upstream busy",
       status: 429,
     });
-    expect(overflow.kind).toBe("quota");
-    expect(overflow.quota?.retryAfterMs).toBe(45_000);
+    expect(overflow.kind).toBe("provider-failure");
+    expect(overflow.retryable).toBe(true);
+    expect(overflow.retryAfterMs).toBe(45_000);
+    expect(overflow.providerStatus).toBe(429);
+    // Only a quota-scale stated delay (>= 1h, the quota-wait floor) may hold
+    // the role; smaller values would otherwise be clamped up to a 1h hold.
+    const quotaScale = classifyPiProviderOutcome({
+      stopReason: "error",
+      errorMessage: "Server requested 3700s retry delay (max: 60s). upstream busy",
+      status: 429,
+    });
+    expect(quotaScale.kind).toBe("quota");
+    expect(quotaScale.quota?.retryAfterMs).toBe(3_700_000);
     // Caller-side aborts are cancelled, never provider errors.
     expect(classifyPiProviderOutcome({ stopReason: "aborted", abortedByCaller: true }).kind).toBe("cancelled");
     // A Retry-After header rides along as the next-attempt floor, capped at 60s.

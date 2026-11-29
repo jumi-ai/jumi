@@ -23,7 +23,8 @@
  *   stamp (`harness_mode` plus the `PiAttemptStamp`); unknown usage stays
  *   NULL. Quota, auth, and transient provider failures are classified from
  *   the provider outcome (`classifyPiProviderOutcome`) into the quota-hold,
- *   auth, and infra-ladder handling: a transient 429 is never a role hold.
+ *   auth, and infra-ladder handling: a transient 429 is never a role hold,
+ *   including at infra-ladder exhaustion.
  */
 
 import { mkdir, rm, writeFile } from "node:fs/promises";
@@ -101,7 +102,7 @@ import { preparePiWorkerPrSeed, refreshPiWorkerPrBody } from "./pi_pr_body.ts";
 import { runPiReviewAttempt } from "./pi_review.ts";
 import { type PiWorkerIntent, runPiWorkerAttempt } from "./pi_worker.ts";
 import type { IssueApi, Pull, ReviewApi } from "./ports.ts";
-import { decideQuotaRetry, QUOTA_WAIT_DEFAULT_MS, type QuotaWaitDecision, QuotaWaitError } from "./quota.ts";
+import { decideQuotaRetry, type QuotaWaitDecision, QuotaWaitError } from "./quota.ts";
 import type { CiGateWait } from "./repo_settings.ts";
 import {
   failOpenLoadFromSnapshot,
@@ -216,8 +217,8 @@ async function depsForRoute(
  * `errorMessage` plus the final captured model response): never from
  * Jumi's reason strings, never from process-wide status sniffing, and
  * never from bare numbers in text. A clean session is `ok`. Usage-limit
- * markers (or pi's `Server requested Ns retry delay` overflow) are
- * `quota`; auth expiry stays `auth-expired`; a 429 without limit markers
+ * markers (or pi's `Server requested Ns retry delay` overflow at quota
+ * scale, Ns >= 1h) are `quota`; auth expiry stays `auth-expired`; a 429 without limit markers
  * (like bare `Rate limit exceeded` / `too many requests` / 5xx / 529 /
  * network timeouts, or the incident's bare `429`) is a transient
  * `provider-failure` (`retryable: true`) for the infra ladder — never a
@@ -285,11 +286,7 @@ export function piQuotaDecision(
   return { action: "throw", error: new PiQuotaWaitError(decision, piAttempt) };
 }
 
-export type PiTransientDecision =
-  | { action: "quota-throw"; error: PiQuotaWaitError }
-  | { action: "quota-exhaust"; reason: string }
-  | { action: "infra-throw"; error: PiInfraRetryError }
-  | { action: "terminal" };
+export type PiTransientDecision = { action: "infra-throw"; error: PiInfraRetryError } | { action: "terminal" };
 
 /**
  * Infra-ladder error carrying the Pi attempt stamp. The tick's infra path
@@ -307,14 +304,13 @@ export class PiInfraRetryError extends EngineFailedError {
 
 /**
  * Route a transient provider failure (a 429 without limit markers, 5xx/529,
- * network/timeout). No role hold and no terminal failure: the same job
- * retries on the existing infra ladder (`infra-retry:`, 2s→60s,
- * `INFRA_MAX_RETRIES`, `INFRA_BUDGET_MS`) with a stated `Retry-After` (up
- * to 60s) as the next-attempt floor. Escalation: when the infra ladder is
- * exhausted and the last failure was a 429, record a quota hold with
- * `QUOTA_WAIT_DEFAULT_MS` instead of failing the job — a real limit
- * without markers. Other exhausted transients fall through to `terminal`
- * and fail as today.
+ * network/timeout, or a sub-quota-scale retry delay). No role hold and no
+ * terminal failure: the same job retries on the existing infra ladder
+ * (`infra-retry:`, 2s→60s, `INFRA_MAX_RETRIES`, `INFRA_BUDGET_MS`) with a
+ * stated `Retry-After` (up to 60s) as the next-attempt floor. Ladder
+ * exhaustion is `terminal` and fails as today: an exhausted bare 429 never
+ * becomes a role-wide quota hold without quota markers or a quota-scale
+ * stated reset.
  */
 export function decidePiTransientRetry(
   prevError: string | null | undefined,
@@ -325,11 +321,6 @@ export function decidePiTransientRetry(
 ): PiTransientDecision {
   const peek = decideInfraRetry(prevError, nowMs);
   if (peek.action === "exhaust") {
-    if (result.providerStatus === 429) {
-      const quota = piQuotaDecision(prevError, nowMs, nowMs + QUOTA_WAIT_DEFAULT_MS, piAttempt);
-      if (quota.action === "exhaust") return { action: "quota-exhaust", reason: quota.reason };
-      return { action: "quota-throw", error: quota.error };
-    }
     return { action: "terminal" };
   }
   const retryAfterMs = result.retryAfterMs;
@@ -682,13 +673,12 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
     }
     if (failedKind === "provider-failure" && hop.result?.retryable) {
       // Transient provider failure: same job on the infra ladder, no role
-      // hold. A 429 at ladder exhaustion escalates to a quota hold.
+      // hold, including at ladder exhaustion (terminal there).
       // No saveResult before the throw: the tick carries the stamp into
       // `requeueInfra`, and a persisted result would block the requeue.
       const transient = decidePiTransientRetry(opts.prevError ?? null, nowMsOf(opts.seams), hop.result, reason, stamp);
-      if (transient.action === "quota-throw" || transient.action === "infra-throw") throw transient.error;
+      if (transient.action === "infra-throw") throw transient.error;
       await persistPi({ kind: "error", error: reason, piAttempt: stamp });
-      if (transient.action === "quota-exhaust") return { status: "skipped", reason: transient.reason };
     }
     await persistPi({ kind: "error", error: reason, piAttempt: stamp });
     throw new EngineFailedError(reason, false);
@@ -1312,7 +1302,7 @@ export async function runPiWorkerJob(
       }
       if (hop.result?.kind === "provider-failure" && hop.result?.retryable) {
         // Transient provider failure: same job on the infra ladder, no role
-        // hold. A 429 at ladder exhaustion escalates to a quota hold.
+        // hold, including at ladder exhaustion (terminal there).
         // No saveResult before the throw: the tick carries the stamp into
         // `requeueInfra`, and a persisted result would block the requeue.
         const transient = decidePiTransientRetry(
@@ -1322,9 +1312,8 @@ export async function runPiWorkerJob(
           reason,
           stamp
         );
-        if (transient.action === "quota-throw" || transient.action === "infra-throw") throw transient.error;
+        if (transient.action === "infra-throw") throw transient.error;
         await savePi({ kind: "error", error: reason, piAttempt: stamp });
-        if (transient.action === "quota-exhaust") return { status: "skipped", reason: transient.reason };
       }
       await savePi({ kind: "error", error: reason, piAttempt: stamp });
       throw new EngineFailedError(reason, false);

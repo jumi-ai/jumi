@@ -341,6 +341,14 @@ const PI_QUOTA_RE =
 /** Pi's provider-retry overflow error: the server asked for Ns (reset = now + Ns). */
 const PI_QUOTA_DELAY_RE = /Server requested (\d+)s retry delay \(max: (\d+)s\)/i;
 
+/**
+ * Only a stated retry delay at quota scale (at or above the quota-wait floor
+ * in `quota.ts`, where smaller values would be clamped up to a 1h role hold)
+ * may become a quota hold. Anything smaller is a per-request rate limit for
+ * the infra ladder with Ns as the floor, never a role hold.
+ */
+const PI_QUOTA_DELAY_QUOTA_MIN_MS = 60 * 60 * 1000;
+
 /** Go subscription entitlement: denied (fix: subscribe), never quota. */
 const PI_DENIED_RE = /entitlementerror|go subscription required|subscription required/i;
 
@@ -485,14 +493,16 @@ export function isPiRetryableProviderStatus(status: number | undefined): boolean
 /**
  * Classify one finished Pi turn from the provider outcome only, never from
  * Jumi's reason strings:
- * - Usage limit (quota markers or pi's `Server requested Ns retry delay`
- *   overflow) → `quota` (role hold, unchanged). Reset from a stated reset
+ * - Usage limit (quota markers, optionally with a stated reset; or pi's
+ *   `Server requested Ns retry delay` overflow at quota scale, Ns >= 1h) →
+ *   `quota` (role hold, unchanged). Reset from a stated reset
  *   or `Retry-After`; else the caller falls back to `QUOTA_WAIT_DEFAULT_MS`.
  * - Auth expiry → `auth-expired` (unchanged handling).
  * - Entitlement → `denied` (never quota).
  * - Everything else provider-side (a 429 without limit markers, 5xx/529,
- *   network/timeout, or an error stop with no status) → transient
- *   `provider-failure` (`retryable: true`): retry the same job on the
+ *   network/timeout, a sub-quota-scale `Server requested Ns` delay, or an
+ *   error stop with no status) → transient `provider-failure`
+ *   (`retryable: true`): retry the same job on the
  *   infra ladder with no role hold. A `Retry-After` up to 60s rides along
  *   as the next-attempt floor.
  */
@@ -506,25 +516,37 @@ export function classifyPiProviderOutcome(
   if (outcome?.abortedByCaller) return piAdapterCancelled(errorMessage || "aborted");
   if (PI_DENIED_RE.test(errorMessage)) return piAdapterDenied(errorMessage.slice(0, 500));
   if (PI_AUTH_RE.test(errorMessage)) return piAdapterAuthExpired(errorMessage.slice(0, 500));
-  const delaySeconds = piQuotaDelaySeconds(errorMessage);
-  if (delaySeconds !== undefined) {
-    const retryAfterMs = delaySeconds * 1000;
-    return {
-      ...piAdapterQuota(errorMessage.slice(0, 500), {
-        resetting: false,
-        retryAfterMs,
-        resetAtMs: nowMs + retryAfterMs,
-      }),
-      ...(status !== undefined ? { providerStatus: status } : {}),
-    };
-  }
   if (PI_QUOTA_RE.test(errorMessage)) {
-    const retryAfterMs = parsePiProviderRetryAfterMs(outcome?.headers, nowMs);
+    const delaySeconds = piQuotaDelaySeconds(errorMessage);
+    const headerRetryAfterMs = parsePiProviderRetryAfterMs(outcome?.headers, nowMs);
+    const retryAfterMs =
+      delaySeconds !== undefined ? delaySeconds * 1000 : headerRetryAfterMs;
     return {
       ...piAdapterQuota(errorMessage.slice(0, 500), {
         resetting: false,
         ...(retryAfterMs !== undefined ? { retryAfterMs, resetAtMs: nowMs + retryAfterMs } : {}),
       }),
+      ...(status !== undefined ? { providerStatus: status } : {}),
+    };
+  }
+  const delaySeconds = piQuotaDelaySeconds(errorMessage);
+  if (delaySeconds !== undefined) {
+    const retryAfterMs = delaySeconds * 1000;
+    if (retryAfterMs >= PI_QUOTA_DELAY_QUOTA_MIN_MS) {
+      return {
+        ...piAdapterQuota(errorMessage.slice(0, 500), {
+          resetting: false,
+          retryAfterMs,
+          resetAtMs: nowMs + retryAfterMs,
+        }),
+        ...(status !== undefined ? { providerStatus: status } : {}),
+      };
+    }
+    // Sub-quota-scale retry delay: a per-request rate limit for the infra
+    // ladder with Ns as the floor (capped at 60s), never a role hold.
+    return {
+      ...piAdapterProviderFailure(errorMessage.slice(0, 500), true),
+      retryAfterMs: Math.min(retryAfterMs, PI_PROVIDER_RETRY_AFTER_MAX_MS),
       ...(status !== undefined ? { providerStatus: status } : {}),
     };
   }
