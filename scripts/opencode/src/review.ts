@@ -31,6 +31,7 @@ import { ensureEngineScratchIgnored } from "./engine_scratch.ts";
 import { hasResumableSession, withEngineChain } from "./fallback.ts";
 import { forgeCapabilities } from "./forge_capabilities.ts";
 import { extractClosingIssueNumbers, extractWorkingIssueNumber, isWipOrDraft } from "./gitea_issues.ts";
+import { isGithubRateLimitError, isGithubRateLimitWaitError, throwIfGithubRateLimitWait } from "./github_rate_limit.ts";
 import { extractOriginalTitle } from "./implement.ts";
 import {
   isIndependentReviewRefusal,
@@ -3490,6 +3491,27 @@ export async function reviewPullRequest(opts: ReviewOptions): Promise<ReviewResu
     if (isAbortError(err) || opts.abortSignal?.aborted) throw err;
     if (isInfraFailure(err)) throw err;
     if (isQuotaWaitError(err)) throw err;
+    if (isGithubRateLimitWaitError(err)) throw err;
+    if (isGithubRateLimitError(err)) {
+      const exhausted = throwIfGithubRateLimitWait({
+        err,
+        previousError: opts.previousError,
+        ...(opts.cooldownNowMs ? { nowMs: opts.cooldownNowMs() } : {}),
+      });
+      if (!exhausted) throw err;
+      // Budget out: settle like quota exhaustion, with a rate-limit reason
+      // the board offers a requeue for. Never persist a failure first: the
+      // tick requeue path requires no persisted result.
+      if (!persisted && !persistFailed) {
+        await opts.persistResult?.({ kind: "skip", reason: exhausted });
+        await upsertStuckText(forgeApi, opts.owner, opts.repo, opts.prNumber, opts.botUsername, exhausted);
+        const skipped: ReviewResult = { status: "skipped", reason: exhausted };
+        const { state, description } = statusForResult(skipped);
+        await postReviewStatus(forgeApi, opts.owner, opts.repo, reviewedHeadSha, state, description, pr.html_url);
+        return skipped;
+      }
+      throw err;
+    }
     if (isQuotaError(err)) {
       // Resetting quota with wait budget left waits and retries the same
       // head; QuotaWaitError propagates to the queue. Hard or exhausted

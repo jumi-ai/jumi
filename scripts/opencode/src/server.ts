@@ -29,6 +29,13 @@ import { webhookWakeDeliveryFallback } from "./followup_wake_causes.ts";
 import { createForge, type Forge, type Tracker } from "./forge.ts";
 import { forgeCapabilities } from "./forge_capabilities.ts";
 import { upsertWorkerComment } from "./gitea_issues.ts";
+import {
+  decideGithubRateLimitRetry,
+  githubRateLimitResetAtMs,
+  githubRateLimitRetryAfterMs,
+  isGithubRateLimitError,
+  isGithubRateLimitWaitError,
+} from "./github_rate_limit.ts";
 import { handleGithubWebhook, pickupPolicyForForge } from "./github_webhook.ts";
 import { enqueueFollowUpFromReview } from "./handover.ts";
 import { harnessModeMatches, normalizeHarnessMode, throwIfPiHarness } from "./harness_mode.ts";
@@ -1564,6 +1571,92 @@ export async function processEngineTick(
         logger(`engine quota requeue failed ${row.jobKey}: ${errorMessage(quotaErr)}`);
         try {
           await store.expireLease(row.id, leasedBy, new Date(), failedRunner);
+        } catch (expireErr) {
+          logger(`engine expire failed ${row.jobKey}: ${errorMessage(expireErr)}`);
+        }
+      }
+      return "processed";
+    }
+    if (!shutdown && !abort.signal.aborted && isGithubRateLimitWaitError(err)) {
+      try {
+        const now = Date.now();
+        const ok = await store.requeueInfra(row.id, leasedBy, err.backoffMs, err.marker, new Date(now), null);
+        if (!ok) {
+          logger(`engine rate-limit requeue failed ${row.jobKey}: lease lost or result persisted`);
+          try {
+            await store.expireLease(row.id, leasedBy, new Date(), failedRunnerNameForRetry(config, err));
+          } catch (expireErr) {
+            logger(`engine expire failed ${row.jobKey}: ${errorMessage(expireErr)}`);
+          }
+        } else {
+          const resetSuffix = err.resetAtMs != null ? ` reset=${new Date(err.resetAtMs).toISOString()}` : "";
+          logger(`github-rate-limit-wait ${row.jobKey} backoff=${err.backoffMs} n=${err.count}${resetSuffix}`);
+        }
+      } catch (rateErr) {
+        logger(`engine rate-limit requeue failed ${row.jobKey}: ${errorMessage(rateErr)}`);
+        try {
+          await store.expireLease(row.id, leasedBy, new Date(), failedRunnerNameForRetry(config, err));
+        } catch (expireErr) {
+          logger(`engine expire failed ${row.jobKey}: ${errorMessage(expireErr)}`);
+        }
+      }
+      return "processed";
+    }
+    if (!shutdown && !abort.signal.aborted && isGithubRateLimitError(err)) {
+      const nowMs = Date.now();
+      const waitMs = githubRateLimitRetryAfterMs(err, nowMs);
+      const resetAtMs = githubRateLimitResetAtMs(err);
+      const decision = decideGithubRateLimitRetry(row.error, nowMs, waitMs, resetAtMs);
+      if (decision.action === "requeue") {
+        try {
+          const ok = await store.requeueInfra(
+            row.id,
+            leasedBy,
+            decision.backoffMs,
+            decision.marker,
+            new Date(nowMs),
+            null
+          );
+          if (!ok) {
+            logger(`engine rate-limit requeue failed ${row.jobKey}: lease lost or result persisted`);
+            try {
+              await store.expireLease(row.id, leasedBy, new Date(), failedRunnerNameForRetry(config, err));
+            } catch (expireErr) {
+              logger(`engine expire failed ${row.jobKey}: ${errorMessage(expireErr)}`);
+            }
+          } else {
+            const resetSuffix =
+              decision.resetAtMs != null ? ` reset=${new Date(decision.resetAtMs).toISOString()}` : "";
+            logger(
+              `github-rate-limit-wait ${row.jobKey} backoff=${decision.backoffMs} n=${decision.count}${resetSuffix}`
+            );
+          }
+        } catch (rateErr) {
+          logger(`engine rate-limit requeue failed ${row.jobKey}: ${errorMessage(rateErr)}`);
+          try {
+            await store.expireLease(row.id, leasedBy, new Date(), failedRunnerNameForRetry(config, err));
+          } catch (expireErr) {
+            logger(`engine expire failed ${row.jobKey}: ${errorMessage(expireErr)}`);
+          }
+        }
+        return "processed";
+      }
+      try {
+        await store.saveResult(row.id, leasedBy, {
+          kind: "error",
+          error: decision.reason,
+          harnessMode: config.harnessMode ?? "legacy",
+        });
+        const current = await store.get(row.id);
+        if (current) {
+          const published = await publishAndCompleteJob(store, api, config, current, logger);
+          recordJobCompleted(current.kind, publishedJobResult(current, published));
+        }
+        logger(`github-rate-limit-exhausted ${row.jobKey}: ${decision.reason}`);
+      } catch (exhaustErr) {
+        logger(`engine rate-limit exhaust failed ${row.jobKey}: ${errorMessage(exhaustErr)}`);
+        try {
+          await store.expireLease(row.id, leasedBy, new Date(), failedRunnerNameForRetry(config, err));
         } catch (expireErr) {
           logger(`engine expire failed ${row.jobKey}: ${errorMessage(expireErr)}`);
         }

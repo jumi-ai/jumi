@@ -61,6 +61,7 @@ import {
   upsertWorkerComment,
   visibleClosingText,
 } from "./gitea_issues.ts";
+import { isGithubRateLimitError, isGithubRateLimitWaitError } from "./github_rate_limit.ts";
 import {
   type HandoffKey,
   type HandoffStore,
@@ -2049,6 +2050,7 @@ export async function implementIssue(
               issueNumber,
               botUsername: opts.botUsername,
               snapshot,
+              previousError: opts.previousError,
               continueOpenCode: async (issue) => {
                 await writeTaskFiles(await withIssueAuthorPermission(jobWithIssue(opts.job, issue), opts.api));
                 const quotaContinued = await runEngine(
@@ -2292,6 +2294,7 @@ export async function implementIssue(
         return { status: "pr", htmlUrl: pr.html_url, prNumber: pr.number };
       },
       async (err) => {
+        if (isGithubRateLimitWaitError(err) || isGithubRateLimitError(err)) throw err;
         runner = thrownRunner(err) ?? runner;
         provenanceCollector.noteError(err);
         await noteProvenanceRunners(opts, provenanceCollector, log);
