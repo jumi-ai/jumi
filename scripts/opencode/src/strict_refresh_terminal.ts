@@ -445,13 +445,11 @@ async function readFreshBranchTip(
   branch: string,
   log?: (message: string) => void
 ): Promise<string | null> {
-  const getBranch = (
-    api as { getBranch?: (o: string, r: string, b: string) => Promise<{ sha?: string; commit?: { sha?: string } }> }
-  ).getBranch;
-  if (typeof getBranch !== "function") return null;
+  const readHead = (api as { getBranchHeadSha?: (o: string, r: string, b: string) => Promise<string> })
+    .getBranchHeadSha;
+  if (typeof readHead !== "function") return null;
   try {
-    const fetched = await getBranch.call(api, owner, repo, branch);
-    const sha = (fetched as { sha?: string })?.sha ?? (fetched as { commit?: { sha?: string } })?.commit?.sha ?? "";
+    const sha = await readHead.call(api, owner, repo, branch);
     return typeof sha === "string" && sha.trim() ? sha.trim() : null;
   } catch (err) {
     log?.(`strict refresh branch tip unreadable for ${owner}/${repo}@${branch}: ${errorMessage(err)}`);
@@ -537,45 +535,48 @@ export async function expireStrictRefreshSlotsOnTick(opts: {
   try {
     const dueAdmit = typeof opts.slots.listAdmitNextDue === "function" ? await opts.slots.listAdmitNextDue(now) : [];
     for (const target of dueAdmit) {
-      let keepObligation = false;
+      let keepReason: string | null = null;
       try {
-        let repo: { full_name: string; html_url: string; clone_url: string; default_branch: string };
+        let repo: { full_name: string; html_url: string; clone_url: string; default_branch: string } | null = null;
         try {
           repo = await opts.api.getRepo(target.owner, target.repo);
         } catch (err) {
           opts.log?.(`strict refresh tick repo lookup failed for ${target.owner}/${target.repo}: ${errorMessage(err)}`);
-          keepObligation = true;
-          continue;
+          keepReason = `repo lookup failed: ${errorMessage(err)}`;
         }
-        const freshTip = await readFreshBranchTip(opts.api, target.owner, target.repo, target.baseBranch, opts.log);
-        if (!freshTip) {
+        const freshTip = keepReason
+          ? null
+          : await readFreshBranchTip(opts.api, target.owner, target.repo, target.baseBranch, opts.log);
+        if (!keepReason && !freshTip) {
           opts.log?.(
             `strict refresh tick branch tip unreadable for ${target.owner}/${target.repo}@${target.baseBranch}`
           );
-          keepObligation = true;
-          continue;
+          keepReason = "branch tip unreadable";
         }
-        const { jobs } = await shouldEnqueueStrictRefreshOnPush(
-          {
-            ref: `refs/heads/${target.baseBranch}`,
-            before: freshTip,
-            after: freshTip,
-            repository: {
-              full_name: repo.full_name,
-              default_branch: repo.default_branch,
-              clone_url: repo.clone_url,
-              html_url: repo.html_url,
-            },
-            pusher: { login: "strict-refresh-admit-next" },
-            sender: { login: "strict-refresh-admit-next" },
-          } as never,
-          opts.policy,
-          opts.api,
-          opts.log,
-          opts.slots,
-          now,
-          opts.hasPendingFollowUp
-        );
+        const { jobs } =
+          keepReason || !repo || !freshTip
+            ? { jobs: [] }
+            : await shouldEnqueueStrictRefreshOnPush(
+                {
+                  ref: `refs/heads/${target.baseBranch}`,
+                  before: freshTip,
+                  after: freshTip,
+                  repository: {
+                    full_name: repo.full_name,
+                    default_branch: repo.default_branch,
+                    clone_url: repo.clone_url,
+                    html_url: repo.html_url,
+                  },
+                  pusher: { login: "strict-refresh-admit-next" },
+                  sender: { login: "strict-refresh-admit-next" },
+                } as never,
+                opts.policy,
+                opts.api,
+                opts.log,
+                opts.slots,
+                now,
+                opts.hasPendingFollowUp
+              );
         for (const partial of jobs) {
           const job: IssueJob = {
             ...partial,
@@ -586,7 +587,7 @@ export async function expireStrictRefreshSlotsOnTick(opts: {
             await opts.enqueueIssue(job);
           } catch (err) {
             opts.log?.(`strict refresh tick enqueue failed: ${errorMessage(err)}`);
-            keepObligation = true;
+            keepReason = `enqueue failed: ${errorMessage(err)}`;
             continue;
           }
           await opts.slots
@@ -599,11 +600,19 @@ export async function expireStrictRefreshSlotsOnTick(opts: {
         }
       } catch (err) {
         opts.log?.(`strict refresh admit-next failed: ${errorMessage(err)}`);
-        keepObligation = true;
+        keepReason = `drain failed: ${errorMessage(err)}`;
       }
-      if (keepObligation) {
+      if (keepReason) {
+        // Keep the obligation but push its due time out (bounded backoff) so
+        // the next ticks make no forge calls for this branch until it is due.
+        let nextDue: number | null = null;
+        try {
+          nextDue = (await opts.slots.deferAdmitNext?.(target.owner, target.repo, target.baseBranch, now)) ?? null;
+        } catch (err) {
+          opts.log?.(`strict refresh admit-next defer failed: ${errorMessage(err)}`);
+        }
         opts.log?.(
-          `strict refresh admit-next kept for ${target.owner}/${target.repo}#${target.baseBranch} (transient failure; tick retries)`
+          `strict refresh admit-next kept for ${target.owner}/${target.repo}#${target.baseBranch} (${keepReason}; next due ${nextDue === null ? "unchanged (retries next tick)" : new Date(nextDue).toISOString()})`
         );
         continue;
       }

@@ -172,6 +172,10 @@ export function makeForgeApi(overrides: Partial<Forge> = {}): ForgeFake<Forge> {
       const out: BranchProtection = { protected: false };
       return out;
     },
+    getBranchHeadSha: async (...args) => {
+      record("getBranchHeadSha", args);
+      return "fake-branch-head-sha";
+    },
     getRepoFile: async (...args) => {
       record("getRepoFile", args);
       return { found: false };

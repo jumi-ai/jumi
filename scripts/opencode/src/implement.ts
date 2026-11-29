@@ -857,6 +857,51 @@ export function buildFollowupPullRequestBody(
   return built;
 }
 
+/**
+ * Shared worker PR-body refresh builder for the legacy follow-up path and
+ * the Pi follow-up/conflict paths. It lives here next to
+ * `buildFollowupPullRequestBody` (rather than in `pi_jobs.ts` or
+ * `followup.ts`) so the two callers cannot drift: build the follow-up body,
+ * preserve the adopted-PR original-title marker, replace only the
+ * Jumi-owned fenced region, and derive the persisted closing record for the
+ * published region in one place.
+ */
+export function buildRefreshedWorkerPrBody(opts: {
+  issueNumber: number;
+  description: string;
+  liveBody: string | null | undefined;
+  prNumber: number;
+  runner?: RunnerStamp;
+  secrets?: readonly (string | undefined)[];
+  closingKeyword?: string;
+  remaining?: readonly RemainingItem[] | null | undefined;
+  persisted?: { persistedClosing?: PersistedPrClosing; prNumber?: number };
+}): { body: string; publishedRecord: PersistedPrClosing } {
+  const built = buildFollowupPullRequestBody(
+    opts.issueNumber,
+    opts.description,
+    opts.liveBody,
+    opts.runner,
+    opts.secrets ?? [],
+    opts.closingKeyword,
+    opts.remaining,
+    opts.persisted
+  );
+  const existingMarker = extractOriginalTitle(opts.liveBody);
+  const inner = existingMarker !== undefined ? withOriginalTitleMarker(built, existingMarker) : built;
+  const body = replaceJumiPrBodyRegion(opts.liveBody, inner);
+  const publishedRegion = jumiPrBodyRegion(body) ?? body;
+  const publishedDecision = isNonClosingLiveBody(publishedRegion, opts.issueNumber) ? "refs" : "fixes";
+  return {
+    body,
+    publishedRecord: {
+      prNumber: opts.prNumber,
+      decision: publishedDecision,
+      regionSha256: sha256Hex(publishedRegion),
+    },
+  };
+}
+
 /** Render the PR title template for one forge issue. Defaults to the issue title verbatim. */
 function renderPrTitle(template: string | undefined, title: string, issueNumber: number): string {
   return renderIssueTemplate(template ?? DEFAULT_PR_TITLE_TEMPLATE, title, issueNumber);

@@ -22,6 +22,14 @@ import { wrapSqlError } from "./sql_client.ts";
  */
 
 export const STRICT_REFRESH_SLOT_TIMEOUT_MS = 2 * 60 * 60 * 1000;
+export const STRICT_REFRESH_ADMIT_NEXT_BACKOFF_BASE_MS = 60 * 1000;
+export const STRICT_REFRESH_ADMIT_NEXT_BACKOFF_CAP_MS = 5 * 60 * 1000;
+
+/** Delay before the next admit-next drain retry: 60s, doubling per kept attempt, capped at 5 min. */
+export function admitNextBackoffMs(attempts: number): number {
+  const n = Math.max(0, Math.min(Math.floor(attempts), 16));
+  return Math.min(STRICT_REFRESH_ADMIT_NEXT_BACKOFF_BASE_MS * 2 ** n, STRICT_REFRESH_ADMIT_NEXT_BACKOFF_CAP_MS);
+}
 
 export const STRICT_REFRESH_MAX_LAPS = 3;
 
@@ -211,6 +219,14 @@ export interface StrictRefreshSlotStore {
    * to land; true when a due obligation is now stored.
    */
   ensureAdmitNextDue(owner: string, repo: string, baseBranch: string, nowMs?: number): Promise<boolean>;
+  /**
+   * Push a kept admit-next obligation's due time into the future after a
+   * transient drain failure (bounded backoff, `admitNextBackoffMs`) so the
+   * engine tick stops re-reading the forge every tick. The obligation stays
+   * stored; only a completed drain consumes it. Returns the new due time, or
+   * null when no admit-next obligation exists for the branch.
+   */
+  deferAdmitNext(owner: string, repo: string, baseBranch: string, nowMs?: number): Promise<number | null>;
   /** Slots whose retry budget is exhausted and need an operator kick. */
   listNeedsKick(): Promise<StrictRefreshSlot[]>;
   /** Branches with an admit-next obligation due. */
@@ -333,7 +349,10 @@ function asRows<T>(result: unknown): T[] {
 export class MemoryStrictRefreshSlotStore implements StrictRefreshSlotStore {
   private readonly slots = new Map<string, StrictRefreshSlot>();
   private readonly terminals = new Map<string, StrictRefreshTerminal>();
-  private readonly admitNext = new Map<string, { owner: string; repo: string; baseBranch: string; dueAtMs: number }>();
+  private readonly admitNext = new Map<
+    string,
+    { owner: string; repo: string; baseBranch: string; dueAtMs: number; attempts?: number }
+  >();
   private chain = Promise.resolve();
   private nextGeneration = 1;
 
@@ -581,6 +600,17 @@ export class MemoryStrictRefreshSlotStore implements StrictRefreshSlotStore {
     });
   }
 
+  async deferAdmitNext(owner: string, repo: string, baseBranch: string, nowMs?: number): Promise<number | null> {
+    return this.locked(() => {
+      const entry = this.admitNext.get(slotKey(owner, repo, baseBranch));
+      if (!entry) return null;
+      const attempts = entry.attempts ?? 0;
+      entry.dueAtMs = (nowMs ?? Date.now()) + admitNextBackoffMs(attempts);
+      entry.attempts = attempts + 1;
+      return entry.dueAtMs;
+    });
+  }
+
   async listNeedsKick(): Promise<StrictRefreshSlot[]> {
     return this.locked(() =>
       [...this.slots.values()].filter((s) => s.phase === "needs-kick").map((s) => ({ ...this.withDefaults(s) }))
@@ -588,7 +618,11 @@ export class MemoryStrictRefreshSlotStore implements StrictRefreshSlotStore {
   }
 
   async listAdmitNextDue(nowMs: number): Promise<Array<{ owner: string; repo: string; baseBranch: string }>> {
-    return this.locked(() => [...this.admitNext.values()].filter((r) => r.dueAtMs <= nowMs).map((r) => ({ ...r })));
+    return this.locked(() =>
+      [...this.admitNext.values()]
+        .filter((r) => r.dueAtMs <= nowMs)
+        .map(({ owner, repo, baseBranch }) => ({ owner, repo, baseBranch }))
+    );
   }
 
   async consumeAdmitNext(owner: string, repo: string, baseBranch: string): Promise<boolean> {
@@ -1235,7 +1269,7 @@ export class PgStrictRefreshSlotStore implements StrictRefreshSlotStore {
         // for held branches.
         const updated = asRows<{ one: unknown }>(
           await tx.unsafe(
-            `UPDATE ${STRICT_REFRESH_SLOT_TABLE} SET phase = 'admit-next', due_at = $4::timestamptz, updated_at = $4::timestamptz, retry_marker = NULL, last_error = NULL WHERE owner = $1 AND repo = $2 AND base_branch = $3 AND pr_number IS NULL RETURNING 1 AS one`,
+            `UPDATE ${STRICT_REFRESH_SLOT_TABLE} SET phase = 'admit-next', due_at = $4::timestamptz, updated_at = $4::timestamptz, laps = 0, retry_marker = NULL, last_error = NULL WHERE owner = $1 AND repo = $2 AND base_branch = $3 AND pr_number IS NULL RETURNING 1 AS one`,
             [owner, repo, baseBranch, nowIso]
           )
         );
@@ -1261,6 +1295,35 @@ export class PgStrictRefreshSlotStore implements StrictRefreshSlotStore {
         // A concurrent admission winning the race leaves a held row: the
         // holder path owns the retry, so report no obligation stored.
         return check[0]?.pr_number == null;
+      });
+    } catch (err) {
+      wrapSqlError(err);
+    }
+  }
+
+  /**
+   * Backoff state rides on existing columns, no schema change: `due_at` is the
+   * next retry time and `laps` (otherwise unused on a row with no holder, and
+   * zeroed by every admission and release) counts kept attempts. The previous
+   * release only reads `phase`/`due_at` for admit-next rows.
+   */
+  async deferAdmitNext(owner: string, repo: string, baseBranch: string, nowMs?: number): Promise<number | null> {
+    try {
+      return await this.withSlotLock(owner, repo, baseBranch, async (tx) => {
+        const rows = asRows<{ laps: unknown }>(
+          await tx.unsafe(
+            `SELECT laps FROM ${STRICT_REFRESH_SLOT_TABLE} WHERE owner = $1 AND repo = $2 AND base_branch = $3 AND phase = 'admit-next' AND pr_number IS NULL`,
+            [owner, repo, baseBranch]
+          )
+        );
+        if (rows.length === 0) return null;
+        const attempts = Math.max(0, Number(rows[0]?.laps ?? 0) || 0);
+        const dueAtMs = (nowMs ?? Date.now()) + admitNextBackoffMs(attempts);
+        await tx.unsafe(
+          `UPDATE ${STRICT_REFRESH_SLOT_TABLE} SET due_at = $4::timestamptz, laps = $5 WHERE owner = $1 AND repo = $2 AND base_branch = $3 AND phase = 'admit-next' AND pr_number IS NULL`,
+          [owner, repo, baseBranch, new Date(dueAtMs).toISOString(), attempts + 1]
+        );
+        return dueAtMs;
       });
     } catch (err) {
       wrapSqlError(err);

@@ -871,6 +871,17 @@ export class GithubAPI {
     return { permission: info.permission, role_name: info.role_name };
   }
 
+  /** Head commit SHA of a branch (`commit.sha`). Throws on 404 or a missing SHA. */
+  async getBranchHeadSha(owner: string, repo: string, branch: string): Promise<string> {
+    const raw = await this.get<{ commit?: { sha?: unknown } }>(
+      `/repos/${this.repoPath(owner, repo)}/branches/${encodeURIComponent(branch)}`
+    );
+    const sha = raw?.commit?.sha;
+    if (typeof sha !== "string" || !sha.trim())
+      throw new Error(`branch ${owner}/${repo}@${branch} has no head commit sha`);
+    return sha.trim();
+  }
+
   /**
    * Required status checks the App can read for the fail-closed auto-merge
    * gate. Reads classic protection first; classic 404s on ruleset-managed
