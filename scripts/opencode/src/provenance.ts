@@ -1,6 +1,4 @@
 import { RUNNER_AUTH_API_KEY } from "./claude_credentials.ts";
-import type { EngineResult } from "./engine.ts";
-import { thrownChainIndex, thrownRunner } from "./engine.ts";
 import type { ForgeKind } from "./forge.ts";
 import type { ProvenanceJobLookup, ProvenanceJobState } from "./provenance_review_gate.ts";
 import {
@@ -9,8 +7,12 @@ import {
   lookupFromIntent,
   unknownLookup,
 } from "./provenance_review_gate.ts";
-import { type NamedRunner, type RunnerStamp, runnerStamp } from "./runners.ts";
+import { mergeContributors, normalizeRunnerStamp, provenanceRunnerKey } from "./provenance_contributors.ts";
+import type { RunnerStamp } from "./runners.ts";
 import type { SqlClient } from "./sql_client.ts";
+
+export { ProvenanceCollector } from "./provenance_collector.ts";
+export { mergeContributors, provenanceRunnerKey } from "./provenance_contributors.ts";
 
 export type { ProvenanceJobLookup, ProvenanceJobState } from "./provenance_review_gate.ts";
 
@@ -157,175 +159,6 @@ CREATE INDEX IF NOT EXISTS pr_publication_intents_pr_idx
 CREATE INDEX IF NOT EXISTS pr_publication_intents_branch_idx
   ON pr_publication_intents (owner, repo, branch);
 `;
-
-export function provenanceRunnerKey(runner: RunnerStamp): string {
-  const level = runner.effort ?? runner.variant ?? "";
-  // The credential is part of the identity: two catalog entries may share
-  // type, model and effort and differ only in billing (subscription token vs
-  // API key), and both must be recorded. The public stamp and the
-  // independence family ignore it (see `independenceIdentityKey`).
-  return `${runner.type}|${runner.model}|${level}|${runner.auth ?? ""}`;
-}
-
-function normalizeRunnerStamp(runner: RunnerStamp): RunnerStamp | undefined {
-  const type = (runner.type ?? "").trim();
-  const model = (runner.model ?? "").trim();
-  if (!type || !model) return undefined;
-  const effort = typeof runner.effort === "string" && runner.effort ? runner.effort : undefined;
-  const variant = typeof runner.variant === "string" && runner.variant ? runner.variant : undefined;
-  const auth = runner.auth === RUNNER_AUTH_API_KEY ? RUNNER_AUTH_API_KEY : undefined;
-  if (effort) return auth ? { type, model, effort, auth } : { type, model, effort };
-  if (variant) return auth ? { type, model, variant, auth } : { type, model, variant };
-  return auth ? { type, model, auth } : { type, model };
-}
-
-export function mergeContributors(existing: RunnerStamp[], incoming: RunnerStamp[]): RunnerStamp[] {
-  const seen = new Set<string>();
-  const out: RunnerStamp[] = [];
-  for (const runner of [...existing, ...incoming]) {
-    const normalized = normalizeRunnerStamp(runner);
-    if (!normalized) continue;
-    const key = provenanceRunnerKey(normalized);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push(normalized);
-  }
-  return out;
-}
-
-function sameContributor(left: RunnerStamp, right: RunnerStamp): boolean {
-  return (
-    provenanceRunnerKey(normalizeRunnerStamp(left) ?? left) ===
-    provenanceRunnerKey(normalizeRunnerStamp(right) ?? right)
-  );
-}
-
-function runnerStampsFromChain(chain: readonly NamedRunner[], uptoIndex?: number): RunnerStamp[] {
-  const end = uptoIndex == null ? chain.length - 1 : Math.min(uptoIndex, chain.length - 1);
-  const out: RunnerStamp[] = [];
-  for (let i = 0; i <= end; i++) {
-    const entry = chain[i];
-    if (!entry) continue;
-    out.push(runnerStamp(entry));
-  }
-  return out;
-}
-
-function chainIndexForRunner(chain: readonly NamedRunner[], runner: RunnerStamp): number | undefined {
-  const normalized = normalizeRunnerStamp(runner);
-  if (!normalized) return undefined;
-  const want = provenanceRunnerKey(normalized);
-  for (let i = 0; i < chain.length; i++) {
-    const entry = chain[i];
-    if (!entry) continue;
-    if (provenanceRunnerKey(runnerStamp(entry)) === want) return i;
-  }
-  return undefined;
-}
-
-/** Conservative per-job collector: every code-writing runner that ran, plus the actual publisher. */
-export class ProvenanceCollector {
-  private contributors: RunnerStamp[] = [];
-  private publisher: RunnerStamp | undefined;
-
-  constructor(private readonly chain?: readonly NamedRunner[]) {}
-
-  noteRunner(runner: RunnerStamp | undefined, chainIndex?: number): void {
-    if (!runner) return;
-    const normalized = normalizeRunnerStamp(runner);
-    if (!normalized) return;
-    let toAdd: RunnerStamp[];
-    if (this.chain && this.chain.length > 0) {
-      let idx = chainIndex;
-      if (idx == null) idx = chainIndexForRunner(this.chain, normalized);
-      if (idx != null && idx >= 0) {
-        toAdd = runnerStampsFromChain(this.chain, idx);
-      } else {
-        toAdd = [normalized];
-      }
-    } else {
-      toAdd = [normalized];
-    }
-    this.contributors = mergeContributors(this.contributors, toAdd);
-    this.publisher = normalized;
-  }
-
-  /**
-   * Merge an explicit narrowed writer set (clean quota/auth hops excluded).
-   * Used when the engine chain could verify the worktree state; otherwise the
-   * conservative `noteRunner` expansion applies and ambiguity fails closed.
-   */
-  noteContributors(contributors: readonly RunnerStamp[], publisher?: RunnerStamp | null): void {
-    if (contributors.length > 0) {
-      this.contributors = mergeContributors(this.contributors, [...contributors]);
-    }
-    if (publisher) {
-      const normalized = normalizeRunnerStamp(publisher);
-      if (normalized) this.publisher = normalized;
-    } else if (contributors.length > 0) {
-      const last = normalizeRunnerStamp(contributors[contributors.length - 1]!);
-      if (last) this.publisher = last;
-    }
-  }
-
-  noteResult(
-    result: EngineResult,
-    fallback?: { type?: string; model: string; variant?: string; effort?: string }
-  ): void {
-    if (result.contributors && result.contributors.length > 0) {
-      const publisher = result.runner ?? (fallback ? runnerStamp(fallback) : undefined);
-      this.noteContributors(result.contributors, publisher ?? null);
-      // The narrowed list already names the publisher; keep the stamp exact.
-      if (result.runner) {
-        const normalized = normalizeRunnerStamp(result.runner);
-        if (normalized) this.publisher = normalized;
-      } else if (fallback) {
-        const normalized = normalizeRunnerStamp(runnerStamp(fallback));
-        if (normalized) this.publisher = normalized;
-      }
-      return;
-    }
-    const runner = result.runner ?? (fallback ? runnerStamp(fallback) : undefined);
-    this.noteRunner(runner, result.chainIndex);
-  }
-
-  noteError(err: unknown): void {
-    const narrowed = (err as { contributors?: unknown } | null | undefined)?.contributors;
-    if (Array.isArray(narrowed) && narrowed.length > 0) {
-      const stamps: RunnerStamp[] = [];
-      for (const entry of narrowed) {
-        if (!entry || typeof entry !== "object") continue;
-        const rec = entry as { type?: unknown; model?: unknown; variant?: unknown; effort?: unknown; auth?: unknown };
-        if (typeof rec.type !== "string" || typeof rec.model !== "string") continue;
-        const normalized = normalizeRunnerStamp({
-          type: rec.type,
-          model: rec.model,
-          ...(typeof rec.variant === "string" ? { variant: rec.variant } : {}),
-          ...(typeof rec.effort === "string" ? { effort: rec.effort } : {}),
-          ...(rec.auth === RUNNER_AUTH_API_KEY ? { auth: rec.auth } : {}),
-        });
-        if (normalized) stamps.push(normalized);
-      }
-      if (stamps.length > 0) {
-        this.noteContributors(stamps, thrownRunner(err) ?? null);
-        return;
-      }
-    }
-    this.noteRunner(thrownRunner(err), thrownChainIndex(err));
-  }
-
-  getContributors(): RunnerStamp[] {
-    return [...this.contributors];
-  }
-
-  getPublisher(): RunnerStamp | undefined {
-    return this.publisher ? { ...this.publisher } : undefined;
-  }
-
-  isEmpty(): boolean {
-    return this.contributors.length === 0 && this.publisher == null;
-  }
-}
 
 export function normalizeForge(value: string | ForgeKind | undefined): string {
   if (value === "github") return "github";
