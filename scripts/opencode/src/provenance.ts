@@ -633,12 +633,14 @@ export class PgProvenanceStore implements ProvenanceStore {
 
   /**
    * One-time healing for intents stranded by pre-upgrade jobs that ended
-   * without publishing. Only `pending` intents whose ledger row is terminal
-   * without a publication (`skipped`/`cancelled`, or `succeeded` still
-   * `pending` so no confirm landed) become `abandoned`. Leased/queued
-   * (may still push), `failed` (recoverable), and missing rows stay
-   * `pending` and keep failing closed. Guarded on a missing `review_jobs`
-   * table (standalone provenance tests) so migrate stays green.
+   * without publishing. Only `pending` intents whose ledger row ended in a
+   * state that never publishes (`skipped`/`cancelled`) become `abandoned`.
+   * `succeeded` never heals by ledger state alone: pushed heads settle to
+   * `succeeded`, and a transient confirm failure after a real push must
+   * stay `pending` (fail closed) rather than erase a pushed writer.
+   * Leased/queued (may still push), `failed` (recoverable), and missing
+   * rows stay `pending` and keep failing closed. Guarded on a missing
+   * `review_jobs` table (standalone provenance tests) so migrate stays green.
    */
   private async healStrandedNoPushIntents(): Promise<void> {
     await this.sql.unsafe(HEAL_STRANDED_NO_PUSH_SQL);

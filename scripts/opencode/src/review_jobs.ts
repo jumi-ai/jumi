@@ -4748,6 +4748,9 @@ export class PgReviewJobStore implements ReviewJobStore {
         await tx.unsafe(
           `ALTER TABLE pr_publication_intents ADD CONSTRAINT pr_publication_intents_status_check CHECK (status IN ('pending', 'confirmed', 'failed', 'abandoned'))`
         );
+        // Heal only `skipped`/`cancelled` ledger rows: `succeeded` covers
+        // pushed heads, so a transient confirm failure after a real push
+        // must stay `pending` (fail closed) rather than erase a pushed writer.
         await tx.unsafe(
           `UPDATE pr_publication_intents
            SET status = 'abandoned', updated_at = NOW()
@@ -4755,7 +4758,7 @@ export class PgReviewJobStore implements ReviewJobStore {
              AND EXISTS (
                SELECT 1 FROM review_jobs
                WHERE review_jobs.id = pr_publication_intents.job_id
-                 AND review_jobs.state IN ('skipped', 'succeeded', 'cancelled')
+                 AND review_jobs.state IN ('skipped', 'cancelled')
              )`
         );
         await tx.unsafe(RUN_USAGE_SCHEMA_SQL);

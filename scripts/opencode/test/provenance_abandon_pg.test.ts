@@ -232,5 +232,47 @@ describePg("PgProvenanceStore abandoned intents against real postgres", () => {
         await sql.unsafe(`DROP TABLE IF EXISTS review_jobs`);
       }
     });
+
+    test(`succeeded ledger row never heals a pending intent (${forge})`, async () => {
+      await reset();
+      await sql.unsafe(
+        `CREATE TABLE review_jobs (id BIGINT PRIMARY KEY, state TEXT NOT NULL CHECK (state IN ('queued','leased','succeeded','skipped','failed','cancelled')))`
+      );
+      try {
+        // A pushed head whose confirm failed transiently settles to ledger
+        // `succeeded` while its intent stays `pending`. Healing `succeeded`
+        // by ledger state alone would erase the pushed writer (head goes
+        // `pending` to `unknown`), so lookup and migrate must fail closed.
+        await store.ensureIntent({
+          forge,
+          owner: "personal",
+          repo: "server_configuration",
+          issueNumber: 7122,
+          prNumber: 7122,
+          branch: "jumi/issue-1-x",
+          jobId: 36669,
+          jobKey: "follow-up:personal/server_configuration#7122:headP",
+          jobKind: "follow-up",
+          delivery: "d36669",
+        });
+        await sql.unsafe(`INSERT INTO review_jobs (id, state) VALUES (36669, 'succeeded')`);
+        expect(
+          (
+            await reopen().lookupForReview({
+              forge,
+              owner: "personal",
+              repo: "server_configuration",
+              prNumber: 7122,
+              headSha: "headP",
+              branch: "jumi/issue-1-x",
+            })
+          ).status
+        ).toBe("pending");
+        await store.migrate();
+        expect((await store.getIntent(36669))?.status).toBe("pending");
+      } finally {
+        await sql.unsafe(`DROP TABLE IF EXISTS review_jobs`);
+      }
+    });
   }
 });
