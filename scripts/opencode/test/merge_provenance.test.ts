@@ -114,6 +114,63 @@ describe("confirmMergeOnlyProvenance", () => {
     expect(review.status).toBe("known");
   });
 
+  test("publisher-only previous head still confirms the merge head as known", async () => {
+    const store = new MemoryProvenanceStore();
+    await store.confirmPublication({
+      forge: "gitea",
+      owner: "o",
+      repo: "r",
+      prNumber: 7,
+      branch: "jumi/issue-7-a",
+      headSha: "prev-head",
+      contributors: [],
+      publisher: WRITER,
+      jobId: 95,
+      jobKey: "implement:o/r#7",
+      delivery: "d95",
+      jobKind: "implement",
+      issueNumber: 12,
+    });
+    await store.ensureIntent({
+      forge: "gitea",
+      owner: "o",
+      repo: "r",
+      issueNumber: 12,
+      prNumber: 7,
+      branch: "jumi/issue-7-a",
+      jobId: 96,
+      jobKey: "follow-up:o/r#7:96",
+      jobKind: "follow-up",
+      delivery: "d96",
+    });
+    await confirmMergeOnlyProvenance(
+      mergeOpts(store, 96),
+      {
+        prNumber: 7,
+        branch: "jumi/issue-7-a",
+        headSha: "merge-head",
+        previousHeadSha: "prev-head",
+        owner: "o",
+        repo: "r",
+      },
+      log
+    );
+    // A publisher-only collector must confirm, not abandon: abandoning
+    // would leave the head `unknown` and fail open independent review to
+    // the publisher family.
+    expect((await store.getIntent(96))?.status).toBe("confirmed");
+    const review = await store.lookupForReview({
+      forge: "gitea",
+      owner: "o",
+      repo: "r",
+      prNumber: 7,
+      headSha: "merge-head",
+      branch: "jumi/issue-7-a",
+    });
+    expect(review.status).toBe("known");
+    expect(review.publisher).toMatchObject({ type: WRITER.type, model: WRITER.model });
+  });
+
   test("conflict sibling: pure merge with an empty extra collector also abandons", async () => {
     const store = new MemoryProvenanceStore();
     await store.ensureIntent({

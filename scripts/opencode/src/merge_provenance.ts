@@ -75,8 +75,9 @@ export async function confirmMergeOnlyProvenance(
     } else if (input.mergeRunner) {
       collector.noteRunner(input.mergeRunner, input.mergeRunnerChainIndex);
     }
-    const hasWriters = collector.getContributors().length > 0 || collector.getPublisher() != null;
-    if (!hasWriters) {
+    // isEmpty() covers both contributors and publisher: a publisher-only
+    // collector still confirms so the publisher family stays excluded.
+    if (collector.isEmpty()) {
       await abandonProvenanceIntent(opts, "merge-only push with unknown authorship", log);
     } else {
       await confirmProvenancePublication(

@@ -324,7 +324,7 @@ export class ProvenanceCollector {
   }
 
   isEmpty(): boolean {
-    return this.contributors.length === 0;
+    return this.contributors.length === 0 && this.publisher == null;
   }
 }
 
