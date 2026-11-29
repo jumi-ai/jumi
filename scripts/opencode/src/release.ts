@@ -2,7 +2,8 @@ import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { validateEvalSkipOverride, withOverrideNote } from "./nightly_release.ts";
-import { describeCandidateIdentifier, describeShaBinding } from "./release_binding.ts";
+import { describeCandidateIdentifier } from "./release_allocation.ts";
+import { describeShaBinding } from "./release_binding.ts";
 
 export const CONTRACT_PATH = "deploy/contract.md";
 export const REVIEWER_LOADER_PATH = "scripts/opencode/src/config.ts";

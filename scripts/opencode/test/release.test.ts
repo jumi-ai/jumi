@@ -27,15 +27,9 @@ import {
   touchesGitHubWorkflows,
   workflowRebuildsOnTag,
 } from "../src/release.ts";
+import { allocateReleaseVersion, describeCandidateIdentifier, strongestBump } from "../src/release_allocation.ts";
 import type { BindingStep, ShaBindingDeps } from "../src/release_binding.ts";
-import {
-  allocateReleaseVersion,
-  allocateShaVersion,
-  assertSingleOwner,
-  describeCandidateIdentifier,
-  describeShaBinding,
-  strongestBump,
-} from "../src/release_binding.ts";
+import { allocateShaVersion, assertSingleOwner, describeShaBinding } from "../src/release_binding.ts";
 import { ANTIGRAVITY_HOMELAB_CONSTRAINT } from "../src/runners.ts";
 
 const repoRoot = join(process.cwd(), "../..");

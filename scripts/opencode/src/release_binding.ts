@@ -1,4 +1,5 @@
 import type { BumpKind } from "./release.ts";
+import { allocateReleaseVersion, strongestBump } from "./release_allocation.ts";
 
 export interface BindingStep {
   sha: string;
@@ -28,46 +29,6 @@ export interface ShaAllocation {
  * (the release backfills instead). A SHA that already owns a tag reuses it;
  * existing tags are never moved.
  */
-function bumpRank(bump: BumpKind): number {
-  if (bump === "initial") return 4;
-  if (bump === "major") return 3;
-  if (bump === "minor") return 2;
-  return 1;
-}
-
-function maxBump(a: BumpKind, b: BumpKind): BumpKind {
-  return bumpRank(a) >= bumpRank(b) ? a : b;
-}
-
-export function strongestBump(bumps: readonly BumpKind[]): BumpKind | null {
-  let best: BumpKind | null = null;
-  for (const bump of bumps) {
-    best = best === null ? bump : maxBump(best, bump);
-  }
-  return best;
-}
-
-/** Single allocation from the base: one bump, then patch-until-free against all tags. */
-export function allocateReleaseVersion(opts: {
-  baseVersion: string | null;
-  bump: BumpKind;
-  taken: readonly string[];
-  nextVersion: (latest: string | null, bump: BumpKind) => string;
-}): string {
-  let candidate = opts.nextVersion(opts.baseVersion, opts.bump);
-  const taken = new Set(opts.taken);
-  while (taken.has(candidate)) {
-    candidate = opts.nextVersion(candidate, "patch");
-  }
-  return candidate;
-}
-
-/** `git describe --long` style build identifier: never a semver tag, never pushed as one. */
-export function describeCandidateIdentifier(base: string | null, count: number, sha: string): string {
-  const short = sha.slice(0, 12).toLowerCase();
-  return `${base ?? "v0.0.0"}-${count}-g${short}`;
-}
-
 export function allocateShaVersion(allocation: ShaAllocation): string | null {
   if (allocation.reuseVersion) return allocation.reuseVersion;
   const targetIndex = allocation.steps.findIndex((step) => step.sha === allocation.targetSha);
@@ -125,9 +86,9 @@ export interface ShaBinding {
 
 /**
  * Git-backed binding behind injected queries so the walk stays testable:
- * the newest ancestor tag is the base, every commit from after the base
- * through the target allocates in history order, and the target reuses its
- * own tag when it already has one.
+ * the newest ancestor tag is the base, and the target binds one release
+ * version from the strongest bump in `base..target` (reusing its own tag
+ * when it already has one).
  */
 export function describeShaBinding(fullSha: string, deps: ShaBindingDeps): ShaBinding {
   const tags = deps.listTags();
