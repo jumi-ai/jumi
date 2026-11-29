@@ -615,6 +615,9 @@ export async function reclaimExpiredWorkerJobs(
           const { settleStrictSlotForWorkerRow } = await import("./strict_refresh_terminal.ts");
           await settleStrictSlotForWorkerRow({ slots: store.strictSlots, row, status: "failed", reason, log: logger });
         }
+        // Terminal max-attempts publish without a push: abandon a stranded
+        // pending intent. No-op for confirmed/failed intents.
+        await abandonWorkerProvenance(store, row.id, "reclaim max attempts without push");
       } else {
         const published = await store.markPublished(row.id, row.leasedBy, {
           state: "failed",
@@ -626,6 +629,10 @@ export async function reclaimExpiredWorkerJobs(
           await settleStrictSlotForWorkerRow({ slots: store.strictSlots, row, status: "failed", log: logger });
           logger(`reclaim-published ${row.jobKey} failed${row.error ? `: ${row.error}` : ""}`);
         }
+        // Max-attempts publish is terminal without a push: settle the intent
+        // as abandoned so a stranded pending intent cannot block later
+        // reviews. No-op for confirmed/failed intents.
+        await abandonWorkerProvenance(store, row.id, "reclaim max attempts without push");
       }
     } catch (err) {
       logger(`reclaim-publish failed ${row.jobKey}: ${errorMessage(err)}`);
@@ -962,11 +969,18 @@ export async function processWorkerTick(
           logger(`cancel cleanup failed ${issueJobKey(job)}: ${errorMessage(err)}`);
         }
         logger(`${issueJobKey(job)} cancelled`);
+        // Terminal skip-latch cancel without a run: settle any intent left
+        // pending by an earlier attempt so later reviews do not refuse.
+        await abandonWorkerProvenance(store, row.id, "skip latch cancelled without push");
         return "processed";
       }
       recordJobCompleted(row.kind, "skipped");
       logger(`${issueJobKey(job)} skipped: ${latch.skipReason}`);
       await rememberSitBestEffort(store.sits, job.owner, job.repo, job.issueNumber, latch.skipReason, logger);
+      // Terminal skip-latch exit without a run: a retried row reuses the
+      // same job id, so abandon a pending intent stranded by an earlier
+      // attempt. No-op when no intent exists or it already settled.
+      await abandonWorkerProvenance(store, row.id, latch.skipReason ?? "skip latch without push");
       return "processed";
     }
     // Cancel that landed between the lease and the first heartbeat: settle
@@ -979,6 +993,8 @@ export async function processWorkerTick(
     if (cancelObserved) {
       stopHeartbeat();
       await settleObservedCancel(job.owner, job.repo, job.issueNumber, issueJobKey(job));
+      // Terminal pre-run cancel: settle a pending intent from an earlier attempt.
+      await abandonWorkerProvenance(store, row.id, "job cancelled before run without push");
       return "processed";
     }
     const shared = {
@@ -1440,6 +1456,10 @@ export async function processWorkerTick(
     }
     if (abort.signal.aborted) {
       logger(`${row.jobKey} cancelled`);
+      // Per-job abort without an observed cancel: the lease stays held for
+      // reclaim/retry, which may still push. Re-pend to heal an intent
+      // abandoned by an earlier attempt (no-op when still pending).
+      await rependWorkerProvenance(store, row.id);
       return "processed";
     }
     {
