@@ -783,6 +783,33 @@ function mapIntentRow(row: IntentRow): IntentRecord {
   };
 }
 
+/**
+ * Idempotent widening for live databases: existing pr_publication_intents
+ * tables keep the old CHECK without `abandoned` because CREATE TABLE IF NOT
+ * EXISTS is a no-op. Dropping by the deterministic auto-name and re-adding
+ * is safe to rerun; fresh tables just recreate the same check. Shared by
+ * PgProvenanceStore.migrate() (tests) and PgReviewJobStore.migrate() (the
+ * production ledger migration) so both paths widen the constraint.
+ */
+export async function widenPublicationIntentsStatusCheck(
+  sql: Pick<SqlClient, "unsafe">,
+): Promise<void> {
+  try {
+    await sql.unsafe(
+      `ALTER TABLE pr_publication_intents DROP CONSTRAINT IF EXISTS pr_publication_intents_status_check`,
+    );
+  } catch {
+    // Best-effort: an old server without IF EXISTS still gets the add below.
+  }
+  try {
+    await sql.unsafe(
+      `ALTER TABLE pr_publication_intents ADD CONSTRAINT pr_publication_intents_status_check CHECK (status IN ('pending', 'confirmed', 'failed', 'abandoned'))`,
+    );
+  } catch {
+    // Concurrent migrates or an already-widened table: the CHECK is present.
+  }
+}
+
 export class PgProvenanceStore implements ProvenanceStore {
   private jobLookup?: ProvenanceJobLookup;
 
@@ -794,23 +821,7 @@ export class PgProvenanceStore implements ProvenanceStore {
 
   async migrate(): Promise<void> {
     await this.sql.unsafe(PROVENANCE_SCHEMA_SQL);
-    // Idempotent widening for live databases: existing tables keep the old
-    // CHECK without `abandoned`. Dropping by the deterministic auto-name and
-    // re-adding is safe to rerun; fresh tables just recreate the same check.
-    try {
-      await this.sql.unsafe(
-        `ALTER TABLE pr_publication_intents DROP CONSTRAINT IF EXISTS pr_publication_intents_status_check`
-      );
-    } catch {
-      // Best-effort: an old server without IF EXISTS still gets the add below.
-    }
-    try {
-      await this.sql.unsafe(
-        `ALTER TABLE pr_publication_intents ADD CONSTRAINT pr_publication_intents_status_check CHECK (status IN ('pending', 'confirmed', 'failed', 'abandoned'))`
-      );
-    } catch {
-      // Concurrent migrates or an already-widened table: the CHECK is present.
-    }
+    await widenPublicationIntentsStatusCheck(this.sql);
   }
 
   async ensureIntent(input: EnsureIntentInput): Promise<IntentRecord> {

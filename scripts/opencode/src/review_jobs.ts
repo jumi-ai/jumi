@@ -25,7 +25,7 @@ import {
 } from "./kick.ts";
 import { type PiAttemptStamp, piAttemptStampFromRecord, piAttemptStampToRecord } from "./pi_attempt.ts";
 import { parseSkipWhy } from "./pr_decision.ts";
-import { MemoryProvenanceStore, PgProvenanceStore, PROVENANCE_SCHEMA_SQL, type ProvenanceStore } from "./provenance.ts";
+import { MemoryProvenanceStore, PgProvenanceStore, PROVENANCE_SCHEMA_SQL, type ProvenanceStore, widenPublicationIntentsStatusCheck } from "./provenance.ts";
 import {
   MemoryPushConfirmStore,
   PgPushConfirmStore,
@@ -4747,6 +4747,9 @@ export class PgReviewJobStore implements ReviewJobStore {
         await tx.unsafe(CLOSED_PULLS_SCHEMA_SQL);
         await tx.unsafe(REVIEW_KICKS_SCHEMA_SQL);
         await tx.unsafe(PROVENANCE_SCHEMA_SQL);
+        // Widen the pr_publication_intents status CHECK for live databases
+        // where CREATE TABLE IF NOT EXISTS is a no-op (see provenance.ts).
+        await widenPublicationIntentsStatusCheck(tx);
         await tx.unsafe(RUN_USAGE_SCHEMA_SQL);
         await tx.unsafe(REVIEW_SUGGESTIONS_SCHEMA_SQL);
         await tx.unsafe(REVIEW_FINDINGS_SCHEMA_SQL);
