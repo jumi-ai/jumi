@@ -215,6 +215,47 @@ describe("confirmMergeOnlyProvenance", () => {
     expect(review.status).toBe("unknown");
   });
 
+  test("a previous-head lookup error keeps the intent pending (fail closed)", async () => {
+    const store = new MemoryProvenanceStore();
+    await store.ensureIntent({
+      forge: "gitea",
+      owner: "o",
+      repo: "r",
+      issueNumber: 12,
+      prNumber: 7,
+      branch: "jumi/issue-7-a",
+      jobId: 97,
+      jobKey: "follow-up:o/r#7:97",
+      jobKind: "follow-up",
+      delivery: "d97",
+    });
+    // A transient ledger read failure is distinct from empty/unknown: the
+    // intent must stay pending for a later round, not abandon to `unknown`
+    // (which would let independent review proceed on the ordinary chain).
+    const failingProvenance = new Proxy(store, {
+      get(target, prop, receiver) {
+        if (prop === "getByHead") {
+          return () => Promise.reject(new Error("transient ledger failure"));
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    await confirmMergeOnlyProvenance(
+      { ...mergeOpts(store, 97), provenance: failingProvenance as unknown as MemoryProvenanceStore },
+      {
+        prNumber: 7,
+        branch: "jumi/issue-7-a",
+        headSha: "merge-head",
+        previousHeadSha: "prev-head",
+        owner: "o",
+        repo: "r",
+      },
+      log
+    );
+    expect((await store.getIntent(97))?.status).toBe("pending");
+  });
+
   test("a resolving runner on an unknown head records a known merge head", async () => {
     const store = new MemoryProvenanceStore();
     await store.ensureIntent({

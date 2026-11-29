@@ -12,7 +12,7 @@
  * excluded from independent review.
  */
 import { confirmProvenancePublication, type ImplementOptions, provenanceForgeFor } from "./implement.ts";
-import { ProvenanceCollector, type ProvenanceRecord } from "./provenance.ts";
+import { ProvenanceCollector } from "./provenance.ts";
 import type { NamedRunner, RunnerStamp } from "./runners.ts";
 import { errorMessage } from "./util/error.ts";
 
@@ -51,12 +51,10 @@ export async function confirmMergeOnlyProvenance(
   if (!input.headSha) return;
   try {
     const forge = provenanceForgeFor(opts);
-    let previous: ProvenanceRecord | undefined;
-    try {
-      previous = await opts.provenance.getByHead(forge, input.owner, input.repo, input.previousHeadSha);
-    } catch {
-      previous = undefined;
-    }
+    // A failed previous-head read must stay distinct from empty/unknown and
+    // fail closed: let it throw to the outer best-effort catch so the intent
+    // stays pending for a later round instead of recording `unknown`.
+    const previous = await opts.provenance.getByHead(forge, input.owner, input.repo, input.previousHeadSha);
     const collector = new ProvenanceCollector(opts.chain);
     if (previous && previous.contributors.length > 0) {
       collector.noteContributors(previous.contributors, previous.publisher ?? null);
