@@ -524,7 +524,7 @@ describe("MemoryProvenanceStore", () => {
     void jobState;
   });
 
-  test("terminal jobs never block, even for pre-existing pending rows", async () => {
+  test("terminal skipped jobs never block, even for pre-existing pending rows", async () => {
     const store = new MemoryProvenanceStore();
     store.setJobLookup(async (jobId) => (jobId === 82 ? { state: "skipped", headSha: "oldHead" } : undefined));
     await store.ensureIntent({

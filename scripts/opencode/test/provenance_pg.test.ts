@@ -448,7 +448,7 @@ describePg("PgProvenanceStore against real postgres", () => {
     expect(released.status).toBe("unknown");
   });
 
-  test("terminal jobs never block pre-existing pending rows", async () => {
+  test("terminal skipped jobs never block pre-existing pending rows", async () => {
     await reset();
     await store.ensureIntent({
       forge: "gitea",
