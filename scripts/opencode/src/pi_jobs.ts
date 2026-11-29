@@ -56,6 +56,7 @@ import {
   gitConfigArgs,
   gitEnv,
   gitRemoteUrl,
+  redactGitSecrets,
   removeReviewWorkspace,
   runGit,
   validateCloneUrl,
@@ -899,6 +900,8 @@ async function handlePiRedCiNoChanges(opts: {
   autoRerunEnabled: boolean;
   noChangesReason: string | undefined;
   runnerLabel: string | undefined;
+  /** Values withheld from the child-written reason (forge token, etc.), exactly like legacy. */
+  publishSecrets: readonly (string | undefined)[];
   baseRef?: string | undefined;
   baseShaFallback?: string | undefined;
   log: (message: string) => void;
@@ -913,7 +916,9 @@ async function handlePiRedCiNoChanges(opts: {
       opts.runnerLabel ? appendRunnerStamp(body, `_Jumi \u00b7 pi \u00b7 ${opts.runnerLabel}_`) : body,
       { index: opts.prNumber }
     );
-  const noChangesSticky = buildNoChangesSticky(opts.noChangesReason);
+  const redactedReason =
+    opts.noChangesReason !== undefined ? redactGitSecrets(opts.noChangesReason, opts.publishSecrets) : undefined;
+  const noChangesSticky = buildNoChangesSticky(redactedReason);
   const redChecks = opts.ci.unhandled;
   const latchKey = { owner: opts.owner, repo: opts.repo, issueNumber: opts.issueNumber };
   const latches = skipLatchesFor({ home: opts.home });
@@ -1292,6 +1297,8 @@ export async function runPiWorkerJob(
       // Test seam with no work to release: record the stamp and report the
       // session outcome without touching git or the forge.
       if (redCi !== undefined && opts.kind === "follow-up" && opts.prNumber !== undefined) {
+        const publishSecrets = workerPublishSecrets(opts.config.giteaToken, []);
+        const redactedSkipReason = redactGitSecrets(skipReason, publishSecrets);
         const redResult = await handlePiRedCiNoChanges({
           api: opts.api as unknown as IssueApi,
           owner: opts.owner,
@@ -1303,13 +1310,14 @@ export async function runPiWorkerJob(
           botUsername: opts.config.botUsername,
           ci: redCi,
           autoRerunEnabled: followUpAutoRerun,
-          noChangesReason: skipReason,
+          noChangesReason: redactedSkipReason,
           runnerLabel: hop.route.name,
+          publishSecrets,
           ...(followUpBaseRef !== undefined ? { baseRef: followUpBaseRef } : {}),
           ...(followUpBaseSha !== undefined ? { baseShaFallback: followUpBaseSha } : {}),
           log,
         });
-        const saveReason = redResult.status === "skipped" ? redResult.reason : skipReason;
+        const saveReason = redResult.status === "skipped" ? redResult.reason : redactedSkipReason;
         await savePi({ kind: "skip", reason: saveReason, piAttempt: stamp });
         return redResult;
       }
@@ -1345,6 +1353,8 @@ export async function runPiWorkerJob(
       redCi !== undefined && opts.kind === "follow-up" && opts.prNumber !== undefined ? redCi : undefined;
     if (skipReason) {
       if (redForNoChanges !== undefined) {
+        const publishSecrets = workerPublishSecrets(opts.config.giteaToken, []);
+        const redactedSkipReason = redactGitSecrets(skipReason, publishSecrets);
         const redResult = await handlePiRedCiNoChanges({
           api: opts.api as unknown as IssueApi,
           owner: opts.owner,
@@ -1356,13 +1366,14 @@ export async function runPiWorkerJob(
           botUsername: opts.config.botUsername,
           ci: redForNoChanges,
           autoRerunEnabled: followUpAutoRerun,
-          noChangesReason: skipReason,
+          noChangesReason: redactedSkipReason,
           runnerLabel: hop.route.name,
+          publishSecrets,
           ...(followUpBaseRef !== undefined ? { baseRef: followUpBaseRef } : {}),
           ...(followUpBaseSha !== undefined ? { baseShaFallback: followUpBaseSha } : {}),
           log,
         });
-        const saveReason = redResult.status === "skipped" ? redResult.reason : skipReason;
+        const saveReason = redResult.status === "skipped" ? redResult.reason : redactedSkipReason;
         await savePi({ kind: "skip", reason: saveReason, piAttempt: stamp });
         result = redResult;
       } else {
@@ -1381,6 +1392,10 @@ export async function runPiWorkerJob(
         workdir
       );
       if (redForNoChanges !== undefined && result.status === "no-changes") {
+        const publishSecrets = workerPublishSecrets(opts.config.giteaToken, []);
+        const rawNoChangesReason = store.getNoChangesReason() ?? undefined;
+        const redactedNoChangesReason =
+          rawNoChangesReason !== undefined ? redactGitSecrets(rawNoChangesReason, publishSecrets) : undefined;
         const redResult = await handlePiRedCiNoChanges({
           api: opts.api as unknown as IssueApi,
           owner: opts.owner,
@@ -1392,14 +1407,15 @@ export async function runPiWorkerJob(
           botUsername: opts.config.botUsername,
           ci: redForNoChanges,
           autoRerunEnabled: followUpAutoRerun,
-          noChangesReason: store.getNoChangesReason() ?? undefined,
+          noChangesReason: redactedNoChangesReason,
           runnerLabel: hop.route.name,
+          publishSecrets,
           ...(followUpBaseRef !== undefined ? { baseRef: followUpBaseRef } : {}),
           ...(followUpBaseSha !== undefined ? { baseShaFallback: followUpBaseSha } : {}),
           log,
         });
         const saveReason =
-          redResult.status === "skipped" ? redResult.reason : (store.getNoChangesReason() ?? "pi worker: no changes");
+          redResult.status === "skipped" ? redResult.reason : (redactedNoChangesReason ?? "pi worker: no changes");
         await savePi({ kind: "skip", reason: saveReason, piAttempt: stamp });
         result = redResult;
       }
