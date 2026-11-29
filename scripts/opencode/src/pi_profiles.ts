@@ -303,6 +303,10 @@ export interface PiAdapterResult {
   message?: string;
   /** Whether the caller may retry (quota with reset, transient 5xx/529). */
   retryable?: boolean;
+  /** Minimum delay before the next attempt from a stated `Retry-After` (capped at 60s). */
+  retryAfterMs?: number;
+  /** Final model-response HTTP status that ended the turn, when the provider stated one. */
+  providerStatus?: number;
 }
 
 /** True only when the adapter reported usage. Missing (`undefined`) is not zero. */
@@ -310,15 +314,49 @@ export function hasPiUsage(result: PiAdapterResult): boolean {
   return result.usage !== undefined;
 }
 
+/**
+ * In-request provider retry shared by every Pi settings object (review,
+ * worker, codemode loader). A 429/408/409/5xx is retried inside the
+ * provider request, honouring `Retry-After`/`retry-after-ms` up to
+ * `maxRetryDelayMs`; a 429'd request had no side effects. Session-level
+ * (agent-loop) retry stays off: `retry.enabled` remains `false`.
+ */
+export const PI_PROVIDER_RETRY = { maxRetries: 2, maxRetryDelayMs: 60_000 } as const;
+
+/** Cap for a provider-stated `Retry-After` carried as the next-attempt floor. */
+export const PI_PROVIDER_RETRY_AFTER_MAX_MS = 60_000;
+
 const PI_AUTH_RE =
   /invalid_grant|oauth.+expired|expired.+oauth|refresh_token_invalidated|token_invalidated|ProviderAuthError|failed to retrieve token|error getting token source|not logged in|login expired|please run \/login|401\s*Unauthorized|API Error:\s*401/i;
 
+/**
+ * Real usage-limit markers only. Bare HTTP numbers (`429`) and generic
+ * throttle wording (`Rate limit exceeded`, `too many requests`,
+ * `account_rate_limit`) are transient, never quota: the status comes from
+ * the captured model response, never from matching Jumi's reason text.
+ */
 const PI_QUOTA_RE =
-  /FreeUsageLimitError|GoUsageLimitError|Free usage exceeded|Free limit reached|Go limit reached|free_tier_limit|account_rate_limit|quota exceeded|insufficient_quota|insufficient balance|Insufficient account funds|Rate limit exceeded|429|too many requests/i;
+  /FreeUsageLimitError|GoUsageLimitError|Free usage exceeded|Free limit reached|Go limit reached|free_tier_limit|quota exceeded|insufficient_quota|insufficient balance|Insufficient account funds/i;
+
+/** Pi's provider-retry overflow error: the server asked for Ns (reset = now + Ns). */
+const PI_QUOTA_DELAY_RE = /Server requested (\d+)s retry delay \(max: (\d+)s\)/i;
+
+/**
+ * Only a stated retry delay at quota scale (at or above the quota-wait floor
+ * in `quota.ts`, where smaller values would be clamped up to a 1h role hold)
+ * may become a quota hold. Anything smaller is a per-request rate limit for
+ * the infra ladder with Ns as the floor, never a role hold.
+ */
+const PI_QUOTA_DELAY_QUOTA_MIN_MS = 60 * 60 * 1000;
+
+/** Go subscription entitlement: denied (fix: subscribe), never quota. */
+const PI_DENIED_RE = /entitlementerror|go subscription required|subscription required/i;
 
 const PI_CANCEL_RE = /AbortError|cancelled|The operation was aborted/i;
 
-const PI_TRANSIENT_RE = /529|overloaded|fetch failed|Connection error|timeout|timed out|502|503|500/i;
+/** Transient transport/server wording. Bare numbers stay out: status classifies, not text. */
+const PI_TRANSIENT_RE =
+  /overloaded|fetch failed|Connection error|timeout|timed out|Service unavailable|temporarily unavailable|server error|internal error|connection reset|socket hang up|ECONNRESET|ETIMEDOUT|EAI_AGAIN|upstream/i;
 
 /**
  * Classify one adapter failure into the result contract. Auth expiry stays
@@ -359,8 +397,321 @@ export function piAdapterCancelled(message: string): PiAdapterResult {
   return { kind: "cancelled", message, retryable: false };
 }
 
-export function piAdapterProviderFailure(message: string, retryable?: boolean): PiAdapterResult {
-  return { kind: "provider-failure", message, retryable: retryable ?? PI_TRANSIENT_RE.test(message) };
+export function piAdapterProviderFailure(
+  message: string,
+  retryable?: boolean,
+  extra?: { retryAfterMs?: number; providerStatus?: number }
+): PiAdapterResult {
+  return {
+    kind: "provider-failure",
+    message,
+    retryable: retryable ?? PI_TRANSIENT_RE.test(message),
+    ...(extra?.retryAfterMs !== undefined ? { retryAfterMs: extra.retryAfterMs } : {}),
+    ...(extra?.providerStatus !== undefined ? { providerStatus: extra.providerStatus } : {}),
+  };
+}
+
+/**
+ * Provider outcome carried from one finished Pi session. `stopReason` and
+ * `errorMessage` come from the last assistant message; `status`/`headers`
+ * are the final model response captured via pi's `onResponse` /
+ * `after_provider_response` hook (model calls only). Only the response
+ * that ended the turn is recorded: `onErrorResponse` fires per retried
+ * attempt, so each delivery overwrites the last and intermediates never
+ * accumulate. Never Jumi's own reason strings.
+ */
+export interface PiProviderOutcome {
+  stopReason?: string;
+  errorMessage?: string;
+  /** Final model-response HTTP status, when the provider stated one. */
+  status?: number;
+  /** Final model-response headers (lowercased names), when stated. */
+  headers?: Record<string, string>;
+  /** True when Jumi's own cancel/timeout aborted the turn (never a provider error). */
+  abortedByCaller?: boolean;
+}
+
+/** Normalize response headers to a lowercase-name record. */
+export function normalizePiResponseHeaders(
+  headers: Record<string, string> | Headers | undefined
+): Record<string, string> | undefined {
+  if (!headers) return undefined;
+  const out: Record<string, string> = {};
+  if (typeof (headers as Headers).forEach === "function") {
+    (headers as Headers).forEach((value, key) => {
+      out[key.toLowerCase()] = value;
+    });
+  } else {
+    for (const [key, value] of Object.entries(headers as Record<string, string>)) {
+      if (typeof value === "string") out[key.toLowerCase()] = value;
+    }
+  }
+  return out;
+}
+
+/**
+ * Stated `Retry-After` delay in ms, capped at 60s. Reads `retry-after-ms`
+ * (milliseconds) then `Retry-After` (seconds or an HTTP date). Returns
+ * `undefined` when the provider stated nothing usable.
+ */
+export function parsePiProviderRetryAfterMs(
+  headers: Record<string, string> | undefined,
+  nowMs = Date.now()
+): number | undefined {
+  if (!headers) return undefined;
+  const afterMs = headers["retry-after-ms"];
+  if (afterMs !== undefined) {
+    const value = Number.parseFloat(afterMs);
+    if (Number.isFinite(value) && value >= 0) return Math.min(value, PI_PROVIDER_RETRY_AFTER_MAX_MS);
+  }
+  const after = headers["retry-after"];
+  if (after !== undefined) {
+    const seconds = Number.parseFloat(after);
+    if (!Number.isNaN(seconds) && Number.isFinite(seconds) && seconds >= 0) {
+      return Math.min(seconds * 1000, PI_PROVIDER_RETRY_AFTER_MAX_MS);
+    }
+    const at = Date.parse(after);
+    if (Number.isFinite(at)) return Math.min(Math.max(0, at - nowMs), PI_PROVIDER_RETRY_AFTER_MAX_MS);
+  }
+  return undefined;
+}
+
+function piQuotaDelaySeconds(text: string): number | undefined {
+  const match = PI_QUOTA_DELAY_RE.exec(text);
+  if (!match) return undefined;
+  const seconds = Number(match[1]);
+  if (!Number.isFinite(seconds) || seconds < 0) return undefined;
+  return seconds;
+}
+
+/** Whether this HTTP status is retried in-request / on the infra ladder. */
+export function isPiRetryableProviderStatus(status: number | undefined): boolean {
+  if (status === undefined) return false;
+  return status === 408 || status === 409 || status === 429 || status >= 500;
+}
+
+/**
+ * Classify one finished Pi turn from the provider outcome only, never from
+ * Jumi's reason strings:
+ * - Usage limit (quota markers, optionally with a stated reset; or pi's
+ *   `Server requested Ns retry delay` overflow at quota scale, Ns >= 1h) →
+ *   `quota` (role hold, unchanged). Reset from a stated reset
+ *   or `Retry-After`; else the caller falls back to `QUOTA_WAIT_DEFAULT_MS`.
+ * - Auth expiry → `auth-expired` (unchanged handling).
+ * - Entitlement → `denied` (never quota).
+ * - Everything else provider-side (a 429 without limit markers, 5xx/529,
+ *   network/timeout, a sub-quota-scale `Server requested Ns` delay, or an
+ *   error stop with no status) → transient `provider-failure`
+ *   (`retryable: true`): retry the same job on the
+ *   infra ladder with no role hold. A `Retry-After` up to 60s rides along
+ *   as the next-attempt floor.
+ */
+export function classifyPiProviderOutcome(
+  outcome: PiProviderOutcome | null | undefined,
+  nowMs = Date.now()
+): PiAdapterResult {
+  const errorMessage = outcome?.errorMessage ?? "";
+  const stopReason = outcome?.stopReason;
+  const status = outcome?.status;
+  if (outcome?.abortedByCaller) return piAdapterCancelled(errorMessage || "aborted");
+  if (PI_DENIED_RE.test(errorMessage)) return piAdapterDenied(errorMessage.slice(0, 500));
+  if (PI_AUTH_RE.test(errorMessage)) return piAdapterAuthExpired(errorMessage.slice(0, 500));
+  if (PI_QUOTA_RE.test(errorMessage)) {
+    const delaySeconds = piQuotaDelaySeconds(errorMessage);
+    const headerRetryAfterMs = parsePiProviderRetryAfterMs(outcome?.headers, nowMs);
+    const retryAfterMs = delaySeconds !== undefined ? delaySeconds * 1000 : headerRetryAfterMs;
+    return {
+      ...piAdapterQuota(errorMessage.slice(0, 500), {
+        resetting: false,
+        ...(retryAfterMs !== undefined ? { retryAfterMs, resetAtMs: nowMs + retryAfterMs } : {}),
+      }),
+      ...(status !== undefined ? { providerStatus: status } : {}),
+    };
+  }
+  const delaySeconds = piQuotaDelaySeconds(errorMessage);
+  if (delaySeconds !== undefined) {
+    const retryAfterMs = delaySeconds * 1000;
+    if (retryAfterMs >= PI_QUOTA_DELAY_QUOTA_MIN_MS) {
+      return {
+        ...piAdapterQuota(errorMessage.slice(0, 500), {
+          resetting: false,
+          retryAfterMs,
+          resetAtMs: nowMs + retryAfterMs,
+        }),
+        ...(status !== undefined ? { providerStatus: status } : {}),
+      };
+    }
+    // Sub-quota-scale retry delay: a per-request rate limit for the infra
+    // ladder with Ns as the floor (capped at 60s), never a role hold.
+    return {
+      ...piAdapterProviderFailure(errorMessage.slice(0, 500), true),
+      retryAfterMs: Math.min(retryAfterMs, PI_PROVIDER_RETRY_AFTER_MAX_MS),
+      ...(status !== undefined ? { providerStatus: status } : {}),
+    };
+  }
+  if (status === 401) return piAdapterAuthExpired((errorMessage || "401 Unauthorized").slice(0, 500));
+  if (status !== undefined) {
+    const retryAfterMs = parsePiProviderRetryAfterMs(outcome?.headers, nowMs);
+    if (isPiRetryableProviderStatus(status)) {
+      return {
+        ...piAdapterProviderFailure((errorMessage || `provider HTTP ${status}`).slice(0, 500), true),
+        ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+        providerStatus: status,
+      };
+    }
+    return {
+      ...piAdapterProviderFailure(
+        (errorMessage || `provider HTTP ${status}`).slice(0, 500),
+        PI_TRANSIENT_RE.test(errorMessage)
+      ),
+      ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+      providerStatus: status,
+    };
+  }
+  const providerSided = stopReason === "error" || stopReason === "aborted";
+  if (providerSided) {
+    const headerRetryAfterMs = parsePiProviderRetryAfterMs(outcome?.headers, nowMs);
+    return piAdapterProviderFailure(
+      (errorMessage || "provider failure").slice(0, 500),
+      true,
+      headerRetryAfterMs !== undefined ? { retryAfterMs: headerRetryAfterMs } : undefined
+    );
+  }
+  return piAdapterProviderFailure(
+    (errorMessage || "provider failure").slice(0, 500),
+    PI_TRANSIENT_RE.test(errorMessage)
+  );
+}
+
+/** Last model-response captured from the wrapped runtime (model calls only). */
+export interface PiCapturedModelResponse {
+  status?: number;
+  headers?: Record<string, string>;
+}
+
+type PiStreamFn = (model: unknown, context: unknown, options?: Record<string, unknown>) => unknown;
+
+function wrapPiStreamFnWithResponseCapture(
+  fn: PiStreamFn,
+  record: (response: { status?: unknown; headers?: unknown }) => void
+): PiStreamFn {
+  return (model: unknown, context: unknown, options?: Record<string, unknown>) => {
+    const opts: Record<string, unknown> = { ...(options ?? {}) };
+    const prevOnResponse = opts.onResponse as
+      | ((response: { status?: unknown; headers?: unknown }, model: unknown) => unknown)
+      | undefined;
+    const prevOnErrorResponse = opts.onErrorResponse as
+      | ((response: { status?: unknown; headers?: unknown }) => unknown)
+      | undefined;
+    opts.onResponse = (response: { status?: unknown; headers?: unknown }, responseModel: unknown) => {
+      record(response);
+      return prevOnResponse?.(response, responseModel);
+    };
+    opts.onErrorResponse = (response: { status?: unknown; headers?: unknown }) => {
+      record(response);
+      return prevOnErrorResponse?.(response);
+    };
+    return fn(model, context, opts);
+  };
+}
+
+/**
+ * Wrap a Pi `ModelRuntime` so the final model response (`onResponse` /
+ * `onErrorResponse`) is captured for classification. Model calls only:
+ * the wrapper sits on the runtime the session streams through, never on
+ * `globalThis.fetch`. Each delivery overwrites the last, so only the
+ * response that ended the turn is kept — retried intermediates (which fire
+ * `onErrorResponse` per attempt) never accumulate.
+ */
+export function wrapPiModelRuntimeWithResponseCapture(runtime: unknown): {
+  modelRuntime: unknown;
+  getLastResponse: () => PiCapturedModelResponse;
+} {
+  const captured: PiCapturedModelResponse = {};
+  const record = (response: { status?: unknown; headers?: unknown }): void => {
+    if (typeof response?.status === "number") captured.status = response.status;
+    const headers = normalizePiResponseHeaders(response?.headers as Record<string, string> | Headers | undefined);
+    if (headers) captured.headers = headers;
+  };
+  const modelRuntime = new Proxy((runtime ?? {}) as Record<string | symbol, unknown>, {
+    get(target, prop, receiver) {
+      if (prop === "streamSimple" || prop === "stream") {
+        const fn = Reflect.get(target, prop, receiver);
+        if (typeof fn === "function") {
+          return wrapPiStreamFnWithResponseCapture(fn.bind(target) as PiStreamFn, record);
+        }
+      }
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+  return { modelRuntime, getLastResponse: () => ({ ...captured }) };
+}
+
+/** Last assistant message outcome from a Pi session branch (stop + provider error). */
+export function readPiAssistantOutcome(branch: readonly unknown[]): {
+  stopReason?: string;
+  errorMessage?: string;
+} {
+  for (let index = branch.length - 1; index >= 0; index--) {
+    const entry = branch[index] as {
+      type?: unknown;
+      message?: { role?: unknown; stopReason?: unknown; errorMessage?: unknown };
+    };
+    if (entry?.type !== "message") continue;
+    const message = entry.message;
+    if (message?.role !== "assistant") continue;
+    const out: { stopReason?: string; errorMessage?: string } = {};
+    if (typeof message.stopReason === "string") out.stopReason = message.stopReason;
+    if (typeof message.errorMessage === "string") out.errorMessage = message.errorMessage;
+    return out;
+  }
+  return {};
+}
+
+/**
+ * Assemble the provider outcome for one finished turn: the last assistant
+ * message's stop/error plus the final captured model response. When Jumi's
+ * own cancel/timeout aborted the turn, the outcome is marked caller-side
+ * so it classifies as cancelled, never as a provider error.
+ */
+export function buildPiProviderOutcome(
+  branch: readonly unknown[],
+  lastResponse: PiCapturedModelResponse,
+  abortedByCaller: boolean
+): PiProviderOutcome {
+  const assistant = readPiAssistantOutcome(branch);
+  const outcome: PiProviderOutcome = { ...assistant };
+  if (lastResponse.status !== undefined) outcome.status = lastResponse.status;
+  if (lastResponse.headers !== undefined) outcome.headers = lastResponse.headers;
+  if (abortedByCaller) outcome.abortedByCaller = true;
+  return outcome;
+}
+
+function singleLine(text: string, maxChars: number): string {
+  return text.replace(/\s+/g, " ").trim().slice(0, maxChars) || "none";
+}
+
+/**
+ * One log line per Pi attempt: role, route, session status, assistant stop
+ * reason, final provider status, and the provider error (truncated). Never
+ * a secret: the error is provider text, and the route is a deployment name.
+ */
+export function formatPiAttemptDiag(input: {
+  role: string;
+  route?: string;
+  status: string;
+  provider: PiProviderOutcome;
+}): string {
+  const provider = input.provider ?? {};
+  const error = typeof provider.errorMessage === "string" ? provider.errorMessage : "";
+  return (
+    `[diag] pi ${input.role} attempt` +
+    ` route=${input.route?.trim() ? input.route.trim() : "unknown"}` +
+    ` status=${input.status}` +
+    ` stop=${provider.stopReason ?? "none"}` +
+    ` providerStatus=${provider.status ?? "none"}` +
+    ` error=${error ? singleLine(error, 300) : "none"}`
+  );
 }
 
 // --- Chain order (ordered / random-start), never independent review ---
