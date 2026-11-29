@@ -1551,6 +1551,14 @@ export class MemoryReviewJobStore implements ReviewJobStore {
   private nextFindingId = 1;
   readonly reviewFindings: Array<NewReviewFindingRow & { id: number }> = [];
 
+  constructor() {
+    this.provenance.setJobLookup((jobId) => {
+      const row = this.rows.find((candidate) => candidate.id === jobId);
+      if (!row) return undefined;
+      return { state: row.state, headSha: row.headSha };
+    });
+  }
+
   private locked<T>(fn: () => T | Promise<T>): Promise<T> {
     const run = this.chain.then(fn, fn);
     this.chain = run.then(

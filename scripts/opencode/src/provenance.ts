@@ -6,7 +6,17 @@ import { type NamedRunner, type RunnerStamp, runnerStamp } from "./runners.ts";
 import type { SqlClient } from "./sql_client.ts";
 
 type ProvenanceStatus = "known" | "unknown" | "pending" | "failed";
-type IntentStatus = "pending" | "confirmed" | "failed";
+type IntentStatus = "pending" | "confirmed" | "failed" | "abandoned";
+
+/** Minimal job state for provenance gating: terminal jobs never block a review. */
+export interface ProvenanceJobState {
+  state: string;
+  headSha?: string;
+}
+
+export type ProvenanceJobLookup = (
+  jobId: number
+) => ProvenanceJobState | undefined | Promise<ProvenanceJobState | undefined>;
 
 interface ProvenanceContributors {
   contributors: RunnerStamp[];
@@ -130,7 +140,7 @@ CREATE TABLE IF NOT EXISTS pr_publication_intents (
   job_key TEXT NOT NULL,
   job_kind TEXT NOT NULL,
   delivery TEXT NOT NULL,
-  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'confirmed', 'failed')),
+  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'confirmed', 'failed', 'abandoned')),
   contributors JSONB NOT NULL DEFAULT '[]',
   publisher JSONB,
   head_sha TEXT NOT NULL DEFAULT '',
@@ -354,19 +364,23 @@ export interface ProvenanceStore {
   setIntentTarget(jobId: number, target: { prNumber?: number; branch?: string }): Promise<void>;
   noteIntentRunners(jobId: number, contributors: RunnerStamp[], publisher?: RunnerStamp | null): Promise<void>;
   markIntentFailed(jobId: number, error: string, headSha?: string): Promise<void>;
+  abandonIntent(jobId: number, reason?: string): Promise<void>;
   confirmPublication(input: ConfirmPublicationInput): Promise<ProvenanceRecord>;
   getIntent(jobId: number): Promise<IntentRecord | undefined>;
   getByHead(forge: string, owner: string, repo: string, headSha: string): Promise<ProvenanceRecord | undefined>;
   listByPr(forge: string, owner: string, repo: string, prNumber: number): Promise<ProvenanceRecord[]>;
   lookupByHead(forge: string, owner: string, repo: string, headSha: string): Promise<ProvenanceLookup>;
-  lookupForReview(input: {
-    forge: string;
-    owner: string;
-    repo: string;
-    prNumber: number;
-    headSha: string;
-    branch?: string;
-  }): Promise<ProvenanceLookup>;
+  lookupForReview(
+    input: {
+      forge: string;
+      owner: string;
+      repo: string;
+      prNumber: number;
+      headSha: string;
+      branch?: string;
+    },
+    jobLookup?: ProvenanceJobLookup
+  ): Promise<ProvenanceLookup>;
 }
 
 function parseRunnerArray(value: unknown): RunnerStamp[] {
@@ -441,6 +455,55 @@ function chooseIntentForReview(
   return pending ?? failed;
 }
 
+// A pending intent can only explain a head its job could have produced: the
+// job must still be in flight and must not have started from the reviewed
+// head. Terminal jobs never block; a job that started on H can't have
+// produced H. Failed intents keep their fail-closed meaning.
+function isInFlightJobState(state: string | undefined): boolean {
+  return state === "queued" || state === "leased";
+}
+
+async function pendingIntentExplainsHead(
+  intent: IntentRecord,
+  reviewedHead: string,
+  jobLookup: ProvenanceJobLookup | undefined
+): Promise<boolean> {
+  if (!jobLookup) return true;
+  let job: ProvenanceJobState | undefined;
+  try {
+    job = await jobLookup(intent.jobId);
+  } catch {
+    return true;
+  }
+  // No ledger row: fail closed and keep the refusal (existing store-only
+  // tests create intents without jobs). Terminal rows never block.
+  if (!job) return true;
+  if (!isInFlightJobState(job.state)) return false;
+  const started = (job.headSha ?? "").trim().toLowerCase();
+  const reviewed = (reviewedHead ?? "").trim().toLowerCase();
+  if (started && reviewed && started === reviewed) return false;
+  return true;
+}
+
+async function choosePendingIntentForReview(
+  candidates: IntentRecord[],
+  owner: string,
+  repo: string,
+  prNumber: number,
+  branch: string,
+  reviewedHead: string,
+  jobLookup: ProvenanceJobLookup | undefined
+): Promise<IntentRecord | undefined> {
+  const ordered = [...candidates].sort((a, b) => a.id - b.id);
+  for (const intent of ordered) {
+    if (intent.status !== "pending") continue;
+    if (!intentTargetsReview(intent, owner, repo, prNumber, branch)) continue;
+    if (!(await pendingIntentExplainsHead(intent, reviewedHead, jobLookup))) continue;
+    return intent;
+  }
+  return undefined;
+}
+
 function lookupFromIntent(
   intent: IntentRecord,
   status: "pending" | "failed",
@@ -468,6 +531,11 @@ export class MemoryProvenanceStore implements ProvenanceStore {
   private nextIntentId = 1;
   private readonly provenance = new Map<string, ProvenanceRecord>();
   private readonly intents = new Map<number, IntentRecord>();
+  private jobLookup?: ProvenanceJobLookup;
+
+  setJobLookup(lookup: ProvenanceJobLookup | undefined): void {
+    this.jobLookup = lookup;
+  }
 
   async migrate(): Promise<void> {}
 
@@ -522,10 +590,19 @@ export class MemoryProvenanceStore implements ProvenanceStore {
   async markIntentFailed(jobId: number, error: string, headSha?: string): Promise<void> {
     const intent = this.intents.get(jobId);
     if (!intent) return;
-    if (intent.status === "confirmed") return;
+    if (intent.status === "confirmed" || intent.status === "abandoned") return;
     intent.status = "failed";
     intent.error = error.slice(0, 2000);
     if (headSha) intent.headSha = normalizeHead(headSha);
+    intent.updatedAt = Date.now();
+  }
+
+  async abandonIntent(jobId: number, reason?: string): Promise<void> {
+    const intent = this.intents.get(jobId);
+    if (!intent) return;
+    if (intent.status !== "pending") return;
+    intent.status = "abandoned";
+    if (reason) intent.error = reason.slice(0, 2000);
     intent.updatedAt = Date.now();
   }
 
@@ -637,14 +714,17 @@ export class MemoryProvenanceStore implements ProvenanceStore {
     return unknownLookup({ forge: norm, owner, repo, prNumber: 0, branch: "", headSha: head });
   }
 
-  async lookupForReview(input: {
-    forge: string;
-    owner: string;
-    repo: string;
-    prNumber: number;
-    headSha: string;
-    branch?: string;
-  }): Promise<ProvenanceLookup> {
+  async lookupForReview(
+    input: {
+      forge: string;
+      owner: string;
+      repo: string;
+      prNumber: number;
+      headSha: string;
+      branch?: string;
+    },
+    jobLookup?: ProvenanceJobLookup
+  ): Promise<ProvenanceLookup> {
     const norm = normalizeForge(input.forge);
     const head = normalizeHead(input.headSha);
     const branch = input.branch ?? "";
@@ -664,8 +744,21 @@ export class MemoryProvenanceStore implements ProvenanceStore {
         jobKey: known.jobKey,
       };
     }
+    const effectiveLookup = jobLookup ?? this.jobLookup;
+    const pending = await choosePendingIntentForReview(
+      [...this.intents.values()],
+      input.owner,
+      input.repo,
+      input.prNumber,
+      branch,
+      head,
+      effectiveLookup
+    );
+    if (pending) {
+      return lookupFromIntent(pending, "pending", head, input.prNumber, branch);
+    }
     const chosen = chooseIntentForReview(this.intents.values(), input.owner, input.repo, input.prNumber, branch);
-    if (chosen && (chosen.status === "pending" || chosen.status === "failed")) {
+    if (chosen && chosen.status === "failed") {
       return lookupFromIntent(chosen, chosen.status, head, input.prNumber, branch);
     }
     return unknownLookup({
@@ -796,6 +889,8 @@ function mapProvenanceRow(row: ProvenanceRow): ProvenanceRecord {
 
 function mapIntentRow(row: IntentRow): IntentRecord {
   const status = str(row.status);
+  const mapped: IntentStatus =
+    status === "confirmed" || status === "failed" || status === "abandoned" ? status : "pending";
   return {
     id: num(row.id),
     forge: str(row.forge) || "gitea",
@@ -808,7 +903,7 @@ function mapIntentRow(row: IntentRow): IntentRecord {
     jobKey: str(row.job_key),
     jobKind: str(row.job_kind),
     delivery: str(row.delivery),
-    status: status === "confirmed" || status === "failed" ? status : "pending",
+    status: mapped,
     contributors: parseContributorsJson(row.contributors),
     publisher: parsePublisherJson(row.publisher),
     headSha: str(row.head_sha),
@@ -819,10 +914,33 @@ function mapIntentRow(row: IntentRow): IntentRecord {
 }
 
 export class PgProvenanceStore implements ProvenanceStore {
+  private jobLookup?: ProvenanceJobLookup;
+
   constructor(private readonly sql: SqlClient) {}
+
+  setJobLookup(lookup: ProvenanceJobLookup | undefined): void {
+    this.jobLookup = lookup;
+  }
 
   async migrate(): Promise<void> {
     await this.sql.unsafe(PROVENANCE_SCHEMA_SQL);
+    // Idempotent widening for live databases: existing tables keep the old
+    // CHECK without `abandoned`. Dropping by the deterministic auto-name and
+    // re-adding is safe to rerun; fresh tables just recreate the same check.
+    try {
+      await this.sql.unsafe(
+        `ALTER TABLE pr_publication_intents DROP CONSTRAINT IF EXISTS pr_publication_intents_status_check`
+      );
+    } catch {
+      // Best-effort: an old server without IF EXISTS still gets the add below.
+    }
+    try {
+      await this.sql.unsafe(
+        `ALTER TABLE pr_publication_intents ADD CONSTRAINT pr_publication_intents_status_check CHECK (status IN ('pending', 'confirmed', 'failed', 'abandoned'))`
+      );
+    } catch {
+      // Concurrent migrates or an already-widened table: the CHECK is present.
+    }
   }
 
   async ensureIntent(input: EnsureIntentInput): Promise<IntentRecord> {
@@ -897,6 +1015,15 @@ export class PgProvenanceStore implements ProvenanceStore {
         [jobId, error.slice(0, 2000)]
       );
     }
+  }
+
+  async abandonIntent(jobId: number, reason?: string): Promise<void> {
+    await this.sql.unsafe(
+      `UPDATE pr_publication_intents
+       SET status = 'abandoned', error = COALESCE($2, error), updated_at = NOW()
+       WHERE job_id = $1 AND status = 'pending'`,
+      [jobId, reason ? reason.slice(0, 2000) : null]
+    );
   }
 
   async confirmPublication(input: ConfirmPublicationInput): Promise<ProvenanceRecord> {
@@ -1086,14 +1213,17 @@ export class PgProvenanceStore implements ProvenanceStore {
     return unknownLookup({ forge: norm, owner, repo, prNumber: 0, branch: "", headSha: head });
   }
 
-  async lookupForReview(input: {
-    forge: string;
-    owner: string;
-    repo: string;
-    prNumber: number;
-    headSha: string;
-    branch?: string;
-  }): Promise<ProvenanceLookup> {
+  async lookupForReview(
+    input: {
+      forge: string;
+      owner: string;
+      repo: string;
+      prNumber: number;
+      headSha: string;
+      branch?: string;
+    },
+    jobLookup?: ProvenanceJobLookup
+  ): Promise<ProvenanceLookup> {
     const norm = normalizeForge(input.forge);
     const head = normalizeHead(input.headSha);
     const branch = input.branch ?? "";
@@ -1121,8 +1251,22 @@ export class PgProvenanceStore implements ProvenanceStore {
         [input.owner, input.repo]
       )
     );
-    const chosen = chooseIntentForReview(intents.map(mapIntentRow), input.owner, input.repo, input.prNumber, branch);
-    if (chosen && (chosen.status === "pending" || chosen.status === "failed")) {
+    const mapped = intents.map(mapIntentRow);
+    const effectiveLookup = jobLookup ?? this.jobLookup ?? (async (jobId: number) => this.jobStateForReview(jobId));
+    const pending = await choosePendingIntentForReview(
+      mapped,
+      input.owner,
+      input.repo,
+      input.prNumber,
+      branch,
+      head,
+      effectiveLookup
+    );
+    if (pending) {
+      return lookupFromIntent(pending, "pending", head, input.prNumber, branch);
+    }
+    const chosen = chooseIntentForReview(mapped, input.owner, input.repo, input.prNumber, branch);
+    if (chosen && chosen.status === "failed") {
       return lookupFromIntent(chosen, chosen.status, head, input.prNumber, branch);
     }
     return unknownLookup({
@@ -1133,5 +1277,22 @@ export class PgProvenanceStore implements ProvenanceStore {
       branch,
       headSha: head,
     });
+  }
+
+  private async jobStateForReview(jobId: number): Promise<ProvenanceJobState | undefined> {
+    try {
+      const rows = asRows<{ state: unknown; head_sha: unknown }>(
+        await this.sql.unsafe(`SELECT state, head_sha FROM review_jobs WHERE id = $1`, [jobId])
+      );
+      const row = rows[0];
+      if (!row) return undefined;
+      const state = str(row.state);
+      if (!state) return undefined;
+      const headSha = row.head_sha == null ? undefined : str(row.head_sha);
+      return headSha ? { state, headSha } : { state };
+    } catch {
+      // Fail closed: an unreadable ledger keeps the pending refusal.
+      return { state: "leased" };
+    }
   }
 }

@@ -373,4 +373,148 @@ describePg("PgProvenanceStore against real postgres", () => {
     expect(review.jobId).toBe(62);
     expect(review.contributors).toEqual([{ type: "opencode", model: "xai/grok-4.6", variant: "high" }]);
   });
+
+  test("abandoned intents never block a later review", async () => {
+    await reset();
+    await store.ensureIntent({
+      forge: "gitea",
+      owner: "kirmanak",
+      repo: "demo",
+      issueNumber: 12,
+      prNumber: 7,
+      branch: "jumi/issue-12-a",
+      jobId: 701,
+      jobKey: "follow-up:kirmanak/demo#7:head1",
+      jobKind: "follow-up",
+      delivery: "d701",
+    });
+    await store.abandonIntent(701, "no unhandled feedback");
+    expect((await reopen().getIntent(701))?.status).toBe("abandoned");
+    const review = await reopen().lookupForReview({
+      forge: "gitea",
+      owner: "kirmanak",
+      repo: "demo",
+      prNumber: 7,
+      headSha: "external-head",
+      branch: "jumi/issue-12-a",
+    });
+    expect(review.status).toBe("unknown");
+  });
+
+  test("in-flight same-head does not block, older head does until abandoned", async () => {
+    await reset();
+    await store.ensureIntent({
+      forge: "gitea",
+      owner: "kirmanak",
+      repo: "demo",
+      issueNumber: 12,
+      prNumber: 7,
+      branch: "jumi/issue-12-a",
+      jobId: 702,
+      jobKey: "follow-up:kirmanak/demo#7:old",
+      jobKind: "follow-up",
+      delivery: "d702",
+    });
+    const scoped = reopen();
+    scoped.setJobLookup(async (jobId) => (jobId === 702 ? { state: "leased", headSha: "headH" } : undefined));
+    const sameHead = await scoped.lookupForReview({
+      forge: "gitea",
+      owner: "kirmanak",
+      repo: "demo",
+      prNumber: 7,
+      headSha: "headH",
+      branch: "jumi/issue-12-a",
+    });
+    expect(sameHead.status).toBe("unknown");
+    scoped.setJobLookup(async (jobId) => (jobId === 702 ? { state: "leased", headSha: "oldHead" } : undefined));
+    const blocked = await scoped.lookupForReview({
+      forge: "gitea",
+      owner: "kirmanak",
+      repo: "demo",
+      prNumber: 7,
+      headSha: "newHead",
+      branch: "jumi/issue-12-a",
+    });
+    expect(blocked.status).toBe("pending");
+    await scoped.abandonIntent(702, "no unhandled feedback");
+    const released = await reopen().lookupForReview({
+      forge: "gitea",
+      owner: "kirmanak",
+      repo: "demo",
+      prNumber: 7,
+      headSha: "newHead",
+      branch: "jumi/issue-12-a",
+    });
+    expect(released.status).toBe("unknown");
+  });
+
+  test("terminal jobs never block pre-existing pending rows", async () => {
+    await reset();
+    await store.ensureIntent({
+      forge: "gitea",
+      owner: "kirmanak",
+      repo: "demo",
+      issueNumber: 12,
+      prNumber: 7,
+      branch: "jumi/issue-12-a",
+      jobId: 703,
+      jobKey: "follow-up:kirmanak/demo#7:old",
+      jobKind: "follow-up",
+      delivery: "d703",
+    });
+    const scoped = reopen();
+    scoped.setJobLookup(async (jobId) => (jobId === 703 ? { state: "skipped", headSha: "oldHead" } : undefined));
+    const review = await scoped.lookupForReview({
+      forge: "gitea",
+      owner: "kirmanak",
+      repo: "demo",
+      prNumber: 7,
+      headSha: "newHead",
+      branch: "jumi/issue-12-a",
+    });
+    expect(review.status).toBe("unknown");
+  });
+
+  test("merge-only push carries previous writers to the merge head", async () => {
+    await reset();
+    await store.confirmPublication({
+      forge: "gitea",
+      owner: "kirmanak",
+      repo: "demo",
+      prNumber: 9,
+      branch: "jumi/issue-12-a",
+      headSha: "base1",
+      contributors: [{ type: "claude", model: "claude-opus-5", effort: "high" }],
+      publisher: { type: "claude", model: "claude-opus-5", effort: "high" },
+      jobId: 704,
+      jobKey: "implement:kirmanak/demo#12",
+      delivery: "d704",
+      jobKind: "implement",
+    });
+    // Pure merge: previous writers carry forward to the merge head.
+    await store.confirmPublication({
+      forge: "gitea",
+      owner: "kirmanak",
+      repo: "demo",
+      prNumber: 9,
+      branch: "jumi/issue-12-a",
+      headSha: "merge2",
+      contributors: [{ type: "claude", model: "claude-opus-5", effort: "high" }],
+      publisher: { type: "claude", model: "claude-opus-5", effort: "high" },
+      jobId: 705,
+      jobKey: "follow-up:kirmanak/demo#9:base1",
+      delivery: "d705",
+      jobKind: "follow-up",
+    });
+    const lookup = await reopen().lookupForReview({
+      forge: "gitea",
+      owner: "kirmanak",
+      repo: "demo",
+      prNumber: 9,
+      headSha: "merge2",
+      branch: "jumi/issue-12-a",
+    });
+    expect(lookup.status).toBe("known");
+    expect(lookup.contributors).toEqual([{ type: "claude", model: "claude-opus-5", effort: "high" }]);
+  });
 });

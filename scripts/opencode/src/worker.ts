@@ -1113,6 +1113,22 @@ export async function processWorkerTick(
               maxConflictRounds: effectiveConfig.maxConflictRounds,
             });
     stopHeartbeat();
+    // Every non-push exit settles its publication intent as abandoned: a
+    // no-change, skip, stuck, up-to-date, or cancelled round must not leave a
+    // pending intent that blocks later reviews. Pushed rounds already
+    // confirmed; abandon is a no-op for confirmed/failed intents. Best-effort.
+    try {
+      const status = (result as { status?: string }).status;
+      if (status !== "pushed" && status !== "pr") {
+        const reason =
+          status === "skipped" && typeof (result as { reason?: unknown }).reason === "string"
+            ? ((result as { reason: string }).reason ?? status)
+            : (status ?? "no-push");
+        await store.provenance.abandonIntent(row.id, reason.slice(0, 2000));
+      }
+    } catch {
+      // Never fail the job on provenance settlement.
+    }
     if (await settleObservedCancel(job.owner, job.repo, job.issueNumber, issueJobKey(job))) {
       if (job.mode === "follow-up") {
         await resolveWorkerHeld(
@@ -1356,6 +1372,14 @@ export async function processWorkerTick(
     return "processed";
   } catch (err) {
     stopHeartbeat();
+    // A throw without a push (engine failure, quota, teardown) also settles
+    // the intent: push failures already marked `failed` above, so abandon is
+    // a no-op for them. Best-effort, never replaces the failure handling.
+    try {
+      await store.provenance.abandonIntent(row.id, "worker threw without push");
+    } catch {
+      // Never fail the job on provenance settlement.
+    }
     if (await settleObservedCancel(row.owner, row.repo, row.issueNumber ?? 0, row.jobKey).catch(() => false)) {
       if (row.kind === "follow-up" && row.issueNumber != null) {
         await resolveWorkerHeld(

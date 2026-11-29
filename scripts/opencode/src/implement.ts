@@ -641,6 +641,19 @@ export async function failProvenanceIntent(
   }
 }
 
+export async function abandonProvenanceIntent(
+  opts: Pick<ImplementOptions, "provenance" | "provenanceJob" | "logger">,
+  reason: string,
+  log: (message: string) => void
+): Promise<void> {
+  if (!opts.provenance || !opts.provenanceJob) return;
+  try {
+    await opts.provenance.abandonIntent(opts.provenanceJob.jobId, reason);
+  } catch (err) {
+    log(`provenance abandon unavailable: ${errorMessage(err)}`);
+  }
+}
+
 function issueBranchName(issueNumber: number, title: string, branchPrefix?: string): string {
   const prefix = (branchPrefix ?? "jumi").trim() || "jumi";
   const slug =
