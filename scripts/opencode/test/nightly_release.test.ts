@@ -5,6 +5,7 @@ import { piAllowedHostsForRoute, resolveEvalPiRoute, resolveEvalPiRouteNamed } f
 import {
   buildOverrideIssueComment,
   buildOverrideReleasePrefix,
+  buildPromoteRefs,
   buildReleaseBlockedBody,
   CANDIDATE_STATUS_CONTEXTS,
   categorizeInconclusive,
@@ -628,5 +629,90 @@ describe("nightly releasable target", () => {
     // tags the target: the override resolves no SHA of its own.
     expect(yaml).toContain("GITHUB_SHA: ${{ steps.gate.outputs.target-sha }}");
     expect(yaml.split("bun src/release.ts releasable-sha").length - 1).toBe(1);
+  });
+});
+
+describe("promote-refs helper", () => {
+  const reviewerDigest = `sha256:${"a".repeat(64)}`;
+  const workerDigest = `sha256:${"b".repeat(64)}`;
+
+  test("real-format digests keep the sha256 prefix with version and latest targets", () => {
+    const refs = buildPromoteRefs({
+      reviewerImage: "ghcr.io/jumi-ai/jumi-reviewer",
+      reviewerDigest,
+      workerImage: "ghcr.io/jumi-ai/jumi-worker",
+      workerDigest,
+      version: "v11.9.15",
+    });
+    expect(refs.reviewer.source).toBe(`ghcr.io/jumi-ai/jumi-reviewer@${reviewerDigest}`);
+    expect(refs.reviewer.versionTag).toBe("ghcr.io/jumi-ai/jumi-reviewer:v11.9.15");
+    expect(refs.reviewer.latestTag).toBe("ghcr.io/jumi-ai/jumi-reviewer:latest");
+    expect(refs.worker.source).toBe(`ghcr.io/jumi-ai/jumi-worker@${workerDigest}`);
+    expect(refs.worker.versionTag).toBe("ghcr.io/jumi-ai/jumi-worker:v11.9.15");
+    expect(refs.worker.latestTag).toBe("ghcr.io/jumi-ai/jumi-worker:latest");
+  });
+
+  test("a digest without the sha256 prefix throws naming the image", () => {
+    const bareHex = "46b8edd0d23e23e5f746006be69b2f3ba7c251176b683cc28e3d1995693ec163";
+    expect(() =>
+      buildPromoteRefs({
+        reviewerImage: "ghcr.io/jumi-ai/jumi-reviewer",
+        reviewerDigest: bareHex,
+        workerImage: "ghcr.io/jumi-ai/jumi-worker",
+        workerDigest,
+        version: "v11.9.15",
+      })
+    ).toThrow(/reviewer/);
+  });
+
+  test("empty, wrong-length, and non-hex digests throw", () => {
+    const base = {
+      reviewerImage: "ghcr.io/jumi-ai/jumi-reviewer",
+      workerImage: "ghcr.io/jumi-ai/jumi-worker",
+      version: "v11.9.15",
+    };
+    expect(() => buildPromoteRefs({ ...base, reviewerDigest: "", workerDigest })).toThrow(/reviewer/);
+    expect(() => buildPromoteRefs({ ...base, reviewerDigest, workerDigest: "" })).toThrow(/worker/);
+    expect(() => buildPromoteRefs({ ...base, reviewerDigest: "sha256:abc", workerDigest })).toThrow(/reviewer/);
+    expect(() => buildPromoteRefs({ ...base, reviewerDigest, workerDigest: `sha256:${"z".repeat(64)}` })).toThrow(
+      /worker/
+    );
+    expect(() => buildPromoteRefs({ ...base, reviewerDigest: `sha256:${"a".repeat(63)}`, workerDigest })).toThrow(
+      /reviewer/
+    );
+  });
+});
+
+describe("nightly promotion ordering", () => {
+  async function publishScript(): Promise<string> {
+    const yaml = await readFile(join(repoRoot, ".github", "workflows", "jumi-nightly-release.yml"), "utf8");
+    const start = yaml.indexOf("- name: Publish the release and promote the tested digests");
+    if (start < 0) throw new Error("publish step not found");
+    const next = yaml.indexOf("\n      - name: ", start + 1);
+    return next < 0 ? yaml.slice(start) : yaml.slice(start, next);
+  }
+
+  test("inspect and version promotion come before publish-github; latest moves after", async () => {
+    const yaml = await readFile(join(repoRoot, ".github", "workflows", "jumi-nightly-release.yml"), "utf8");
+    expect(yaml).not.toContain("${pair##*:}");
+    const script = await publishScript();
+    expect(script).toContain("promote-refs");
+    expect(script).toContain("imagetools inspect");
+    expect(script).toContain("imagetools create");
+    expect(script).toContain("publish-github");
+    const inspectIndex = script.indexOf("imagetools inspect");
+    const publishIndex = script.indexOf("publish-github");
+    const firstCreate = script.indexOf("imagetools create");
+    const lastCreate = script.lastIndexOf("imagetools create");
+    const versionTagIndex = script.indexOf("VERSION_TAG");
+    const latestTagIndex = script.lastIndexOf("LATEST_TAG");
+    expect(inspectIndex).toBeGreaterThan(-1);
+    expect(publishIndex).toBeGreaterThan(-1);
+    expect(inspectIndex).toBeLessThan(publishIndex);
+    expect(firstCreate).toBeLessThan(publishIndex);
+    expect(versionTagIndex).toBeGreaterThan(-1);
+    expect(versionTagIndex).toBeLessThan(publishIndex);
+    expect(latestTagIndex).toBeGreaterThan(publishIndex);
+    expect(lastCreate).toBeGreaterThan(publishIndex);
   });
 });
