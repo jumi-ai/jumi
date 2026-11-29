@@ -70,8 +70,9 @@ import { stripSentinels } from "./claimed_worktree.ts";
 import type { ConflictResult } from "./conflict.ts";
 import type { FollowUpResult } from "./followup.ts";
 import type { ImplementResult } from "./implement.ts";
-import { wrapJumiPrBody } from "./implement.ts";
+import { PR_DESCRIPTION_FILE, resolveWorkerPrBody, workerPublishSecrets, wrapJumiPrBody } from "./implement.ts";
 import { pullAuthorCanPush } from "./permissions.ts";
+import { preparePiWorkerPrSeed, refreshPiWorkerPrBody } from "./pi_pr_body.ts";
 import { runPiReviewAttempt } from "./pi_review.ts";
 import { type PiWorkerIntent, runPiWorkerAttempt } from "./pi_worker.ts";
 import type { IssueApi, Pull, ReviewApi } from "./ports.ts";
@@ -930,27 +931,64 @@ export async function runPiWorkerJob(
   // Follow-up carries the same snapshot/feedback markdown the legacy path
   // stages: the parent builds it here, writes JUMI_FEEDBACK.md into the Pi
   // worktree, and inlines it (bounded) in the session prompt.
+  // JUMI_PR.md is a read-only seed like legacy: the pre-session posted
+  // region is written before the session runs, so an untouched file counts
+  // as no result at `resolveWorkerPrBody` time. `prSeed` stays undefined
+  // when the seed read fails, preserving the old unguarded fallback.
+  // Helpers live in `pi_pr_body.ts` for the file-size ratchet.
   let followUpFeedback: string | undefined;
+  let prSeed: string | null | undefined;
+  let piClosingKeyword: string | undefined;
   if (opts.kind === "follow-up" && opts.prNumber !== undefined) {
-    try {
-      const pr = await (opts.api as unknown as { getPR: (o: string, r: string, n: number) => Promise<Pull> }).getPR(
-        opts.owner,
-        opts.repo,
-        opts.prNumber
-      );
-      followUpFeedback = await loadPiFollowUpFeedback(opts, pr, log);
-      if (followUpFeedback) {
-        try {
-          await writeFile(join(workdir, "JUMI_FEEDBACK.md"), followUpFeedback, "utf8");
-        } catch (err) {
-          log(`pi follow-up feedback write failed: ${(err as Error)?.message ?? String(err)}`);
-        }
-      }
-    } catch (err) {
-      log(
-        `pi follow-up feedback unavailable for ${opts.owner}/${opts.repo}#${opts.issueNumber}: ${(err as Error)?.message ?? String(err)}`
-      );
+    const prepared = await preparePiWorkerPrSeed({
+      api: opts.api,
+      owner: opts.owner,
+      repo: opts.repo,
+      prNumber: opts.prNumber,
+      ...(opts.defaultBranch !== undefined ? { defaultBranch: opts.defaultBranch } : {}),
+      workdir,
+      log,
+    });
+    if (seamWorkdir !== undefined) {
+      // Test seam: the caller observes the workdir diff, so drop the
+      // parent-staged seed file again instead of leaking it into the
+      // observed tree. The prompt still carries the feedback snapshot.
+      await rm(join(workdir, PR_DESCRIPTION_FILE), { recursive: true, force: true }).catch(() => undefined);
+      prSeed = undefined;
+      piClosingKeyword = undefined;
+    } else {
+      prSeed = prepared.prSeed;
+      piClosingKeyword = prepared.closingKeyword;
     }
+    if (prepared.pr !== undefined) {
+      try {
+        followUpFeedback = await loadPiFollowUpFeedback(opts, prepared.pr, log);
+        if (followUpFeedback) {
+          try {
+            await writeFile(join(workdir, "JUMI_FEEDBACK.md"), followUpFeedback, "utf8");
+          } catch (err) {
+            log(`pi follow-up feedback write failed: ${(err as Error)?.message ?? String(err)}`);
+          }
+        }
+      } catch (err) {
+        log(
+          `pi follow-up feedback unavailable for ${opts.owner}/${opts.repo}#${opts.issueNumber}: ${(err as Error)?.message ?? String(err)}`
+        );
+      }
+    }
+  }
+  if (opts.kind === "conflict" && opts.prNumber !== undefined && seamWorkdir === undefined) {
+    const prepared = await preparePiWorkerPrSeed({
+      api: opts.api,
+      owner: opts.owner,
+      repo: opts.repo,
+      prNumber: opts.prNumber,
+      ...(opts.defaultBranch !== undefined ? { defaultBranch: opts.defaultBranch } : {}),
+      workdir,
+      log,
+    });
+    prSeed = prepared.prSeed;
+    piClosingKeyword = prepared.closingKeyword;
   }
   const workerPrompt = piWorkerPrompt(
     opts.kind,
@@ -1046,6 +1084,9 @@ export async function runPiWorkerJob(
 
     // Parent-owned release: the session never commits, pushes, or opens a
     // pull. Skip/blocked and no-change reports settle without touching git.
+    // The PR-body refresh below is the single post-settlement call site for
+    // both the no-changes path and the pushed path, so the two outcomes
+    // cannot drift.
     const skipReason = store.getSkipReason() ?? (intent === "follow-up" ? store.getNoChangesReason() : undefined);
     const blocked = store.getBlockedOn();
     if (blocked) {
@@ -1053,11 +1094,14 @@ export async function runPiWorkerJob(
       await savePi({ kind: "skip", reason, piAttempt: stamp });
       return { status: "skipped", reason };
     }
-    if (skipReason) {
+
+    if (seamWorkdir !== undefined && skipReason) {
+      // Test seam with no work to release: record the stamp and report the
+      // session outcome without touching git or the forge.
       await savePi({ kind: "skip", reason: skipReason, piAttempt: stamp });
-      return intent === "follow-up" || opts.kind === "implement"
-        ? { status: "no-changes" }
-        : { status: "skipped", reason: skipReason };
+      if (opts.kind === "implement") return { status: "no-changes" };
+      if (opts.kind === "follow-up") return { status: "no-changes" };
+      return { status: "skipped", reason: skipReason };
     }
 
     if (seamWorkdir !== undefined) {
@@ -1081,13 +1125,39 @@ export async function runPiWorkerJob(
       return { status: "up-to-date" };
     }
 
-    // Production release from the same worktree the session edited.
-    const prBody = store.getPrBody() ?? store.getHandoff() ?? `Pi ${opts.kind} for #${opts.issueNumber}.`;
-    return await publishPiWorkerRelease(
-      { ...opts, savePi, stamp, hopRoute: hop.route, log, prBody },
-      release!,
-      workdir
-    );
+    let result: ImplementResult | FollowUpResult | ConflictResult;
+    if (skipReason) {
+      await savePi({ kind: "skip", reason: skipReason, piAttempt: stamp });
+      result =
+        intent === "follow-up" || opts.kind === "implement"
+          ? { status: "no-changes" }
+          : { status: "skipped", reason: skipReason };
+    } else {
+      // Production release from the same worktree the session edited.
+      const prBody = store.getPrBody() ?? store.getHandoff() ?? `Pi ${opts.kind} for #${opts.issueNumber}.`;
+      result = await publishPiWorkerRelease(
+        { ...opts, savePi, stamp, hopRoute: hop.route, log, prBody },
+        release!,
+        workdir
+      );
+    }
+    if ((opts.kind === "follow-up" || opts.kind === "conflict") && opts.prNumber !== undefined) {
+      const description = await resolveWorkerPrBody(store, workdir, log, prSeed);
+      await refreshPiWorkerPrBody({
+        api: opts.api,
+        owner: opts.owner,
+        repo: opts.repo,
+        prNumber: opts.prNumber,
+        issueNumber: opts.issueNumber,
+        description,
+        remaining: store.getPrRemaining(),
+        runner: { type: "pi", model: hop.route.name },
+        secrets: workerPublishSecrets(opts.config.giteaToken, []),
+        ...(piClosingKeyword !== undefined ? { closingKeyword: piClosingKeyword } : {}),
+        log,
+      });
+    }
+    return result;
   } finally {
     await release?.cleanup().catch(() => undefined);
   }
