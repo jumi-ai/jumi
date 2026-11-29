@@ -8,6 +8,7 @@ import { checkCandidates } from "../src/nightly_release.ts";
 import {
   advertisedNextVersion,
   buildReleaseBody,
+  candidateIdentifierForSha,
   classifyBump,
   computeRelease,
   computeReleaseForSha,
@@ -26,6 +27,7 @@ import {
   touchesGitHubWorkflows,
   workflowRebuildsOnTag,
 } from "../src/release.ts";
+import { allocateReleaseVersion, describeCandidateIdentifier, strongestBump } from "../src/release_allocation.ts";
 import type { BindingStep, ShaBindingDeps } from "../src/release_binding.ts";
 import { allocateShaVersion, assertSingleOwner, describeShaBinding } from "../src/release_binding.ts";
 import { ANTIGRAVITY_HOMELAB_CONSTRAINT } from "../src/runners.ts";
@@ -1008,7 +1010,7 @@ describe("computeRelease git adapter", () => {
     );
   });
 
-  test("untagged code HEAD still advertises the version that will be minted", async () => {
+  test("untagged code HEAD advertises a describe-style build identifier, not a semver", async () => {
     await withRepo(
       async (dir) => {
         await mkdir(join(dir, "deploy"));
@@ -1023,7 +1025,11 @@ describe("computeRelease git adapter", () => {
       },
       async (dir) => {
         expect(touchesGitHubWorkflows(dir)).toBe(false);
-        expect(advertisedNextVersion(dir)).toBe("v1.0.1");
+        // The release version is assigned at release time; candidates only
+        // carry a describe-style identifier that never becomes a tag.
+        expect(computeReleaseForSha(dir, "HEAD")?.version).toBe("v1.0.1");
+        expect(advertisedNextVersion(dir)).toMatch(/^v1\.0\.0-1-g[0-9a-f]{12}$/);
+        expect(candidateIdentifierForSha(dir, "HEAD")).toBe(advertisedNextVersion(dir));
       }
     );
   });
@@ -1033,7 +1039,7 @@ describe("sha-pinned version binding", () => {
   const stepsFor = (shas: string[], touches = false): BindingStep[] =>
     shas.map((sha) => ({ sha, bump: "patch" as const, touchesWorkflows: touches }));
 
-  test("mocked tags/refs: overlapping runs and a retry agree; another SHA never reuses", () => {
+  test("mocked tags/refs: release-time single allocation; overlapping runs agree", () => {
     const firstView = { baseVersion: "v1.2.3", taken: ["v1.2.3"] as string[] };
     const runA = (): string | null =>
       allocateShaVersion({
@@ -1045,6 +1051,8 @@ describe("sha-pinned version binding", () => {
       });
     expect(runA()).toBe("v1.2.4");
     expect(runA()).toBe("v1.2.4");
+    // Commits between the base and the target allocate nothing: the child
+    // computes the same release version until the parent is tagged.
     const childView = allocateShaVersion({
       reuseVersion: null,
       ...firstView,
@@ -1052,8 +1060,8 @@ describe("sha-pinned version binding", () => {
       targetSha: "bbb",
       nextVersion: nextVersionFrom,
     });
-    expect(childView).toBe("v1.2.5");
-    expect(childView).not.toBe(runA());
+    expect(childView).toBe("v1.2.4");
+    expect(childView).toBe(runA());
     const retryA = allocateShaVersion({
       reuseVersion: "v1.2.4",
       ...firstView,
@@ -1071,10 +1079,10 @@ describe("sha-pinned version binding", () => {
       targetSha: "bbb",
       nextVersion: nextVersionFrom,
     });
-    expect(childAfterTag).toBe(childView);
+    expect(childAfterTag).toBe("v1.2.5");
     assertSingleOwner([
       ["v1.2.4", "aaa"],
-      [childView!, "bbb"],
+      [childAfterTag!, "bbb"],
     ]);
     expect(() =>
       assertSingleOwner([
@@ -1082,6 +1090,37 @@ describe("sha-pinned version binding", () => {
         ["v1.2.4", "bbb"],
       ])
     ).toThrow("two SHAs");
+  });
+
+  test("strongest bump wins; workflow steps count toward the range bump", () => {
+    expect(strongestBump(["patch", "minor", "patch"])).toBe("minor");
+    expect(strongestBump(["patch", "major", "minor"])).toBe("major");
+    expect(strongestBump([])).toBeNull();
+    // A workflow-touching step still contributes its bump; only the target
+    // being workflow-touching binds null.
+    expect(
+      allocateShaVersion({
+        reuseVersion: null,
+        baseVersion: "v1.0.0",
+        taken: ["v1.0.0"],
+        steps: [
+          { sha: "wf", bump: "major", touchesWorkflows: true },
+          { sha: "aaa", bump: "patch", touchesWorkflows: false },
+        ],
+        targetSha: "aaa",
+        nextVersion: nextVersionFrom,
+      })
+    ).toBe("v2.0.0");
+    expect(
+      allocateReleaseVersion({
+        baseVersion: "v1.0.0",
+        bump: "minor",
+        taken: ["v1.0.0", "v1.1.0"],
+        nextVersion: nextVersionFrom,
+      })
+    ).toBe("v1.1.1");
+    expect(describeCandidateIdentifier("v1.2.3", 7, "ABCDEF1234567890")).toBe("v1.2.3-7-gabcdef123456");
+    expect(describeCandidateIdentifier(null, 3, "ABCDEF1234567890")).toBe("v0.0.0-3-gabcdef123456");
   });
 
   test("mocked tags/refs: taken candidates bump patch; workflow SHAs bind null", () => {
@@ -1130,13 +1169,14 @@ describe("sha-pinned version binding", () => {
       compareMax: () => 1,
     };
     expect(describeShaBinding("new-sha", deps).version).toBe("v1.0.1");
+    expect(describeShaBinding("new-sha", deps).bump).toBe("patch");
     expect(describeShaBinding("new-sha", { ...deps, touchesWorkflows: () => true }).version).toBeNull();
     const reuse = describeShaBinding("new-sha", {
       ...deps,
       listTags: () => ["v1.0.0", "v1.0.1"],
       peeledCommit: (tag) => (tag === "v1.0.1" ? "new-sha" : "base-sha"),
     });
-    expect(reuse).toEqual({ version: "v1.0.1", reuse: "v1.0.1", base: null });
+    expect(reuse).toEqual({ version: "v1.0.1", reuse: "v1.0.1", base: null, bump: null });
   });
 
   test("git walk binds each commit to one version; retries reuse; no publish calls", async () => {
@@ -1164,13 +1204,17 @@ describe("sha-pinned version binding", () => {
         shaB = revParse(dir, "HEAD");
       },
       async (dir) => {
-        expect(advertisedNextVersion(dir, shaA)).toBe("v1.0.1");
-        expect(advertisedNextVersion(dir, shaA)).toBe("v1.0.1");
-        expect(advertisedNextVersion(dir, shaB)).toBe("v1.0.2");
+        // Release time assigns one version: both untagged commits share it.
+        expect(computeReleaseForSha(dir, shaA)?.version).toBe("v1.0.1");
+        expect(computeReleaseForSha(dir, shaB)?.version).toBe("v1.0.1");
         expect(computeReleaseForSha(dir, shaB)?.bump).toBe("patch");
+        expect(advertisedNextVersion(dir, shaA)).toMatch(/^v1\.0\.0-1-g[0-9a-f]{12}$/);
+        expect(advertisedNextVersion(dir, shaA)).toBe(advertisedNextVersion(dir, shaA));
+        expect(advertisedNextVersion(dir, shaB)).toMatch(/^v1\.0\.0-2-g[0-9a-f]{12}$/);
         git(["tag", "-a", "v1.0.1", "-m", "v1.0.1", shaA], dir);
-        expect(advertisedNextVersion(dir, shaA)).toBe("v1.0.1");
-        expect(advertisedNextVersion(dir, shaB)).toBe("v1.0.2");
+        expect(computeReleaseForSha(dir, shaA)?.version).toBe("v1.0.1");
+        expect(computeReleaseForSha(dir, shaA)?.bump).toBe("reuse");
+        expect(computeReleaseForSha(dir, shaB)?.version).toBe("v1.0.2");
         expect(peeledCommitForTag(dir, "v1.0.1")).toBe(shaA);
       }
     );
@@ -1192,6 +1236,76 @@ describe("sha-pinned version binding", () => {
       async (dir) => {
         expect(advertisedNextVersion(dir, "HEAD")).toBeNull();
         expect(computeReleaseForSha(dir, "HEAD")).toBeNull();
+      }
+    );
+  });
+
+  test("BREAKING added then removed in one night still releases major", async () => {
+    await withRepo(
+      async (dir) => {
+        await mkdir(join(dir, "deploy"));
+        await writeFile(join(dir, "deploy/contract.md"), BASE_CONTRACT);
+        git(["add", "deploy/contract.md"], dir);
+        git(["commit", "-m", "baseline"], dir);
+        git(["tag", "-a", "v1.0.0", "-m", "v1.0.0"], dir);
+        await writeFile(join(dir, "deploy/contract.md"), `${BASE_CONTRACT}\n## BREAKING change\n`);
+        git(["add", "deploy/contract.md"], dir);
+        git(["commit", "-m", "breaking"], dir);
+        await writeFile(join(dir, "deploy/contract.md"), BASE_CONTRACT);
+        git(["add", "deploy/contract.md"], dir);
+        git(["commit", "-m", "revert breaking"], dir);
+      },
+      async (dir) => {
+        // A single base-to-target diff would be patch; the strongest
+        // per-commit diff is major.
+        expect(classifyBump(BASE_CONTRACT, BASE_CONTRACT)).toBe("patch");
+        const plan = computeReleaseForSha(dir, "HEAD");
+        expect(plan?.bump).toBe("major");
+        expect(plan?.version).toBe("v2.0.0");
+      }
+    );
+  });
+
+  test("contract change in a workflow-touching commit ships with the next target", async () => {
+    await withRepo(
+      async (dir) => {
+        await mkdir(join(dir, "deploy"));
+        await writeFile(join(dir, "deploy/contract.md"), BASE_CONTRACT);
+        git(["add", "deploy/contract.md"], dir);
+        git(["commit", "-m", "baseline"], dir);
+        git(["tag", "-a", "v1.0.0", "-m", "v1.0.0"], dir);
+        await mkdir(join(dir, ".github/workflows"), { recursive: true });
+        await writeFile(join(dir, ".github/workflows/ci.yml"), "name: ci\non: push\n");
+        await writeFile(
+          join(dir, "deploy/contract.md"),
+          addListItem(BASE_CONTRACT, "worker", "optional env", "NEW_OPTIONAL")
+        );
+        git(["add", ".github/workflows/ci.yml", "deploy/contract.md"], dir);
+        git(["commit", "-m", "workflow and code"], dir);
+        await writeFile(join(dir, "a.txt"), "a\n");
+        git(["add", "a.txt"], dir);
+        git(["commit", "-m", "code only"], dir);
+      },
+      async (dir) => {
+        const plan = computeReleaseForSha(dir, "HEAD");
+        expect(plan?.bump).toBe("minor");
+        expect(plan?.version).toBe("v1.1.0");
+        expect(candidateIdentifierForSha(dir, "HEAD")).toMatch(/^v1\.0\.0-2-g[0-9a-f]{12}$/);
+      }
+    );
+  });
+
+  test("candidate identifier counts base..sha and falls back to v0.0.0", async () => {
+    await withRepo(
+      async (dir) => {
+        await mkdir(join(dir, "deploy"));
+        await writeFile(join(dir, "deploy/contract.md"), BASE_CONTRACT);
+        git(["add", "deploy/contract.md"], dir);
+        git(["commit", "-m", "baseline"], dir);
+      },
+      async (dir) => {
+        expect(candidateIdentifierForSha(dir, "HEAD")).toMatch(/^v0\.0\.0-1-g[0-9a-f]{12}$/);
+        expect(computeReleaseForSha(dir, "HEAD")?.version).toBe("v1.0.0");
       }
     );
   });
