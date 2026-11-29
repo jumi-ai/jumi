@@ -52,7 +52,6 @@ import { type HandoffKey, type HandoffStore, handoffKeyForJob, handoffsFor, inje
 import { hasIgnoreConflictsLabel, isIgnoreConflictsAuthor } from "./ignore_conflicts.ts";
 import {
   buildTaskMarkdown,
-  confirmMergeOnlyProvenance,
   ensureProvenanceIntent,
   failProvenanceIntent,
   type HelmRunner,
@@ -64,6 +63,7 @@ import {
   workerPublishSecrets,
 } from "./implement.ts";
 import { gateShipAfterOpenCode, jobWithIssue, type ShipGate, snapshotFromJob } from "./issue_recheck.ts";
+import { confirmMergeOnlyProvenance } from "./merge_provenance.ts";
 import { withIssueAuthorPermission } from "./permissions.ts";
 import type { Pull } from "./ports.ts";
 import { ProvenanceCollector } from "./provenance.ts";

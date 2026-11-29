@@ -1,0 +1,155 @@
+import { describe, expect, test } from "bun:test";
+import type { ImplementOptions } from "../src/implement.ts";
+import { confirmMergeOnlyProvenance } from "../src/merge_provenance.ts";
+import { MemoryProvenanceStore } from "../src/provenance.ts";
+
+const WRITER = { type: "claude", model: "claude-opus-5", effort: "high" } as const;
+const RESOLVER = { type: "opencode", model: "xai/grok-4.6", variant: "high" } as const;
+
+function mergeOpts(store: MemoryProvenanceStore, jobId: number): ImplementOptions {
+  return {
+    provenance: store,
+    provenanceJob: {
+      jobId,
+      jobKey: `follow-up:o/r#7:${jobId}`,
+      delivery: `d${jobId}`,
+      kind: "follow-up",
+      forge: "gitea",
+      issueNumber: 12,
+    },
+    job: { owner: "o", repo: "r", issueNumber: 7 },
+  } as unknown as ImplementOptions;
+}
+
+const log = () => {};
+
+describe("confirmMergeOnlyProvenance", () => {
+  test("pure git merge on an unknown head abandons the intent and stays unknown", async () => {
+    const store = new MemoryProvenanceStore();
+    await store.ensureIntent({
+      forge: "gitea",
+      owner: "o",
+      repo: "r",
+      issueNumber: 12,
+      prNumber: 7,
+      branch: "jumi/issue-7-a",
+      jobId: 90,
+      jobKey: "follow-up:o/r#7:90",
+      jobKind: "follow-up",
+      delivery: "d90",
+    });
+    await confirmMergeOnlyProvenance(
+      mergeOpts(store, 90),
+      {
+        prNumber: 7,
+        branch: "jumi/issue-7-a",
+        headSha: "merge-head",
+        previousHeadSha: "external-head",
+        owner: "o",
+        repo: "r",
+      },
+      log
+    );
+    expect((await store.getIntent(90))?.status).toBe("abandoned");
+    const review = await store.lookupForReview({
+      forge: "gitea",
+      owner: "o",
+      repo: "r",
+      prNumber: 7,
+      headSha: "merge-head",
+      branch: "jumi/issue-7-a",
+    });
+    expect(review.status).toBe("unknown");
+  });
+
+  test("merge head inherits the previous head's known writers", async () => {
+    const store = new MemoryProvenanceStore();
+    await store.confirmPublication({
+      forge: "gitea",
+      owner: "o",
+      repo: "r",
+      prNumber: 7,
+      branch: "jumi/issue-7-a",
+      headSha: "prev-head",
+      contributors: [WRITER],
+      publisher: WRITER,
+      jobId: 91,
+      jobKey: "implement:o/r#7",
+      delivery: "d91",
+      jobKind: "implement",
+      issueNumber: 12,
+    });
+    await store.ensureIntent({
+      forge: "gitea",
+      owner: "o",
+      repo: "r",
+      issueNumber: 12,
+      prNumber: 7,
+      branch: "jumi/issue-7-a",
+      jobId: 92,
+      jobKey: "follow-up:o/r#7:92",
+      jobKind: "follow-up",
+      delivery: "d92",
+    });
+    await confirmMergeOnlyProvenance(
+      mergeOpts(store, 92),
+      {
+        prNumber: 7,
+        branch: "jumi/issue-7-a",
+        headSha: "merge-head",
+        previousHeadSha: "prev-head",
+        owner: "o",
+        repo: "r",
+      },
+      log
+    );
+    const review = await store.lookupForReview({
+      forge: "gitea",
+      owner: "o",
+      repo: "r",
+      prNumber: 7,
+      headSha: "merge-head",
+      branch: "jumi/issue-7-a",
+    });
+    expect(review.status).toBe("known");
+  });
+
+  test("a resolving runner on an unknown head records a known merge head", async () => {
+    const store = new MemoryProvenanceStore();
+    await store.ensureIntent({
+      forge: "gitea",
+      owner: "o",
+      repo: "r",
+      issueNumber: 12,
+      prNumber: 7,
+      branch: "jumi/issue-7-a",
+      jobId: 93,
+      jobKey: "conflict:o/r#7:93",
+      jobKind: "conflict",
+      delivery: "d93",
+    });
+    await confirmMergeOnlyProvenance(
+      { ...mergeOpts(store, 93), chain: [{ name: "primary", ...RESOLVER }] },
+      {
+        prNumber: 7,
+        branch: "jumi/issue-7-a",
+        headSha: "merge-head",
+        previousHeadSha: "external-head",
+        owner: "o",
+        repo: "r",
+        mergeRunner: RESOLVER,
+        mergeRunnerChainIndex: 0,
+      },
+      log
+    );
+    const review = await store.lookupForReview({
+      forge: "gitea",
+      owner: "o",
+      repo: "r",
+      prNumber: 7,
+      headSha: "merge-head",
+      branch: "jumi/issue-7-a",
+    });
+    expect(review.status).toBe("known");
+  });
+});

@@ -78,7 +78,6 @@ import { hasJumiCommit } from "./ignore_conflicts.ts";
 import {
   buildRefreshedWorkerPrBody,
   buildTaskMarkdown,
-  confirmMergeOnlyProvenance,
   confirmProvenancePublication,
   ensureProvenanceIntent,
   extractOriginalTitle,
@@ -98,6 +97,7 @@ import {
   workerPublishSecrets,
 } from "./implement.ts";
 import { gateShipAfterOpenCode, jobWithIssue, type ShipGate, snapshotFromJob } from "./issue_recheck.ts";
+import { confirmMergeOnlyProvenance } from "./merge_provenance.ts";
 import { senderCanSteer, trustedPushLogins, withIssueAuthorPermission } from "./permissions.ts";
 import type { Comment, InlineComment, Pull, PullReview } from "./ports.ts";
 import { type PersistedPrClosing, parsePersistedPrClosing, type RemainingItem } from "./pr_closing.ts";
