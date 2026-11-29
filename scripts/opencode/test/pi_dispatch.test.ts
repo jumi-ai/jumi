@@ -1386,6 +1386,198 @@ describe("pi worker ticks", () => {
     );
   });
 
+  test("pi follow-up prompt carries failing CI checks and the log tail", async () => {
+    allowUnsandboxed();
+    await withTempDirs(
+      ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
+      async (home, work, bare, seed) => {
+        await seedBare(bare!, seed!);
+        const store = new MemoryReviewJobStore();
+        await store.enqueueIssue(
+          makeIssueJob({
+            mode: "follow-up",
+            prNumber: 19,
+            headSha: "abc123",
+            trigger: { event: "comment", commentId: 101, sender: "alice", body: "please fix" },
+          })
+        );
+        const api = makeIssueApi({
+          getRepo: async () => ({
+            name: "demo",
+            full_name: "kirmanak/demo",
+            html_url: "https://gitea.example/kirmanak/demo",
+            clone_url: "https://gitea.example/kirmanak/demo.git",
+            default_branch: "main",
+            owner: { login: "kirmanak" },
+            private: false,
+          }),
+          getPR: async () => ({
+            number: 19,
+            title: "t",
+            body: "b",
+            state: "open",
+            html_url: "https://gitea.example/kirmanak/demo/pulls/19",
+            user: { login: "alice" },
+            head: { ref: "feature", sha: "abc123", repo: { full_name: "kirmanak/demo", clone_url: "x" } },
+            base: { ref: "main", sha: "basesha" },
+            merged: false,
+            created_at: "",
+            updated_at: "",
+          }),
+          listIssueComments: async () => [],
+          listPullReviews: async () => [],
+          listPullReviewComments: async () => [],
+          getCollaboratorPermission: async () => ({ permission: "write", role_name: "write" }),
+          listCommitStatuses: async (_owner: string, _repo: string, sha: string) =>
+            String(sha) === "abc123"
+              ? [{ id: 1, context: "checks", status: "failure" }]
+              : [{ id: 2, context: "checks", status: "success" }],
+          listCheckRuns: async () => [],
+          listActionJobs: async (_owner: string, _repo: string, filter?: unknown) =>
+            (filter as { headSha?: string } | undefined)?.headSha === "abc123"
+              ? [{ id: 9, name: "checks", head_sha: "abc123", status: "completed", conclusion: "failure" }]
+              : [],
+          getActionJobLogs: async () => "##[error]boom tail",
+        });
+        let captured = "";
+        const config = makeWorkerConfig({ workdir: work!, home: home!, harnessMode: "pi" });
+        const tick = await processWorkerTick(
+          store,
+          config,
+          api as unknown as IssueApi,
+          "worker-1",
+          {
+            piDeployment: piDeployment(),
+            piSeams: {
+              ...loopbackSeams([{ tool: "jumi_no_changes", args: { reason: "nothing" } }]),
+              onWorkerPrompt: (prompt) => {
+                captured = prompt;
+              },
+              prepareCheckout: async (workdir) => {
+                await rm(workdir, { recursive: true, force: true });
+                git(process.cwd(), ["clone", "-q", bare!, workdir]);
+                git(workdir, ["checkout", "-qB", "feature", "origin/feature"]);
+                return {
+                  branch: "feature",
+                  env: { ...process.env, GIT_ALLOW_PROTOCOL: "file" },
+                  cleanup: async () => undefined,
+                };
+              },
+            },
+          },
+          () => undefined
+        );
+        expect(tick).toBe("processed");
+        expect(captured).toContain("checks");
+        expect(captured).toContain("boom tail");
+        expect(captured).toContain("green on base");
+      }
+    );
+  });
+
+  test("pi follow-up red CI reruns once and then reports stuck, never silent no-changes", async () => {
+    allowUnsandboxed();
+    await withTempDirs(
+      ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
+      async (home, work, bare, seed) => {
+        await seedBare(bare!, seed!);
+        const redCiApi = () =>
+          makeIssueApi({
+            getRepo: async () => ({
+              name: "demo",
+              full_name: "kirmanak/demo",
+              html_url: "https://gitea.example/kirmanak/demo",
+              clone_url: "https://gitea.example/kirmanak/demo.git",
+              default_branch: "main",
+              owner: { login: "kirmanak" },
+              private: false,
+            }),
+            getPR: async () => ({
+              number: 19,
+              title: "t",
+              body: "b",
+              state: "open",
+              html_url: "https://gitea.example/kirmanak/demo/pulls/19",
+              user: { login: "alice" },
+              head: { ref: "feature", sha: "abc123", repo: { full_name: "kirmanak/demo", clone_url: "x" } },
+              base: { ref: "main", sha: "basesha" },
+              merged: false,
+              created_at: "",
+              updated_at: "",
+            }),
+            listIssueComments: async () => [],
+            listPullReviews: async () => [],
+            listPullReviewComments: async () => [],
+            getCollaboratorPermission: async () => ({ permission: "write", role_name: "write" }),
+            listCommitStatuses: async (_owner: string, _repo: string, sha: string) =>
+              String(sha) === "abc123"
+                ? [{ id: 1, context: "checks", status: "failure" }]
+                : [{ id: 2, context: "checks", status: "success" }],
+            listCheckRuns: async () => [],
+            listActionJobs: async (_owner: string, _repo: string, filter?: unknown) =>
+              (filter as { headSha?: string } | undefined)?.headSha === "abc123"
+                ? [{ id: 9, name: "checks", head_sha: "abc123", status: "completed", conclusion: "failure" }]
+                : [],
+            getActionJobLogs: async () => "##[error]boom tail",
+            rerunActionJob: async () => undefined,
+          });
+        const runNoChangesOnce = async () => {
+          const store = new MemoryReviewJobStore();
+          await store.enqueueIssue(
+            makeIssueJob({
+              mode: "follow-up",
+              prNumber: 19,
+              headSha: "abc123",
+              trigger: { event: "comment", commentId: 101, sender: "alice", body: "please fix" },
+            })
+          );
+          const api = redCiApi();
+          const config = makeWorkerConfig({ workdir: work!, home: home!, harnessMode: "pi" });
+          const tick = await processWorkerTick(
+            store,
+            config,
+            api as unknown as IssueApi,
+            "worker-1",
+            {
+              piDeployment: piDeployment(),
+              piSeams: {
+                ...loopbackSeams([{ tool: "jumi_no_changes", args: { reason: "nothing to do" } }]),
+                prepareCheckout: async (workdir) => {
+                  await rm(workdir, { recursive: true, force: true });
+                  git(process.cwd(), ["clone", "-q", bare!, workdir]);
+                  git(workdir, ["checkout", "-qB", "feature", "origin/feature"]);
+                  return {
+                    branch: "feature",
+                    env: { ...process.env, GIT_ALLOW_PROTOCOL: "file" },
+                    cleanup: async () => undefined,
+                  };
+                },
+              },
+            },
+            () => undefined
+          );
+          expect(tick).toBe("processed");
+          return api;
+        };
+        const firstApi = await runNoChangesOnce();
+        expect(firstApi.callsTo("rerunActionJob")).toHaveLength(1);
+        const firstSticky = [...firstApi.callsTo("createIssueComment"), ...firstApi.callsTo("updateIssueComment")]
+          .map((call) => String(call.args[call.args.length - 1] ?? ""))
+          .join("\n");
+        expect(firstSticky).toContain("Automatic rerun 1/1");
+        expect(firstSticky).not.toContain("stuck:");
+        const secondApi = await runNoChangesOnce();
+        expect(secondApi.callsTo("rerunActionJob")).toHaveLength(0);
+        const secondSticky = [...secondApi.callsTo("createIssueComment"), ...secondApi.callsTo("updateIssueComment")]
+          .map((call) => String(call.args[call.args.length - 1] ?? ""))
+          .join("\n");
+        expect(secondSticky).toContain("already happened");
+        expect(secondSticky).toContain("stuck:");
+        expect(secondSticky).toContain("attributable to");
+      }
+    );
+  });
+
   test("pi follow-up edit made in response to the comment is pushed", async () => {
     allowUnsandboxed();
     await withTempDirs(
