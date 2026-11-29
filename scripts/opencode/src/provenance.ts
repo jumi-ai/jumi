@@ -883,8 +883,7 @@ function mapIntentRow(row: IntentRow): IntentRecord {
     jobKey: str(row.job_key),
     jobKind: str(row.job_kind),
     delivery: str(row.delivery),
-    status:
-      status === "confirmed" || status === "failed" || status === "abandoned" ? status : "pending",
+    status: status === "confirmed" || status === "failed" || status === "abandoned" ? status : "pending",
     contributors: parseContributorsJson(row.contributors),
     publisher: parsePublisherJson(row.publisher),
     headSha: str(row.head_sha),
@@ -1271,16 +1270,18 @@ export class PgProvenanceStore implements ProvenanceStore {
       }
     } else {
       try {
-        const terminal = asRows<{ job_id: unknown }>(await this.sql.unsafe(
-          `SELECT pr_publication_intents.job_id AS job_id
+        const terminal = asRows<{ job_id: unknown }>(
+          await this.sql.unsafe(
+            `SELECT pr_publication_intents.job_id AS job_id
            FROM pr_publication_intents
            JOIN review_jobs ON review_jobs.id = pr_publication_intents.job_id
            WHERE pr_publication_intents.owner = $1
              AND pr_publication_intents.repo = $2
              AND pr_publication_intents.status = 'pending'
              AND review_jobs.state IN ('skipped', 'succeeded', 'cancelled')`,
-          [input.owner, input.repo]
-        ));
+            [input.owner, input.repo]
+          )
+        );
         for (const row of terminal) {
           const id = num(row.job_id);
           if (Number.isFinite(id)) strandedNoPush.add(id);
@@ -1291,9 +1292,7 @@ export class PgProvenanceStore implements ProvenanceStore {
       }
     }
     if (strandedNoPush.size > 0) {
-      candidates = candidates.filter(
-        (intent) => intent.status !== "pending" || !strandedNoPush.has(intent.jobId)
-      );
+      candidates = candidates.filter((intent) => intent.status !== "pending" || !strandedNoPush.has(intent.jobId));
     }
     const chosen = chooseIntentForReview(candidates, input.owner, input.repo, input.prNumber, branch);
     if (chosen && (chosen.status === "pending" || chosen.status === "failed")) {

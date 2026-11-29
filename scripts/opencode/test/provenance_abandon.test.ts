@@ -61,7 +61,8 @@ for (const forge of ["gitea", "github"] as const) {
         headSha: "headA",
       });
       expect(outcome.kind).toBe("unknown");
-      if (outcome.kind === "unknown") expect(outcome.eligible.map((r) => r.name)).toEqual(["opus-review", "grok-review"]);
+      if (outcome.kind === "unknown")
+        expect(outcome.eligible.map((r) => r.name)).toEqual(["opus-review", "grok-review"]);
     });
 
     test("conflict success without moving head leaves no blocking intent", async () => {

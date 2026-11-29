@@ -181,7 +181,8 @@ export function resolveIndependentReviewers(input: {
   }
 
   if (provenance.status === "pending") {
-    const job = provenance.jobId != null ? ` (job ${provenance.jobId}${provenance.jobKind ? ` ${provenance.jobKind}` : ""})` : "";
+    const job =
+      provenance.jobId != null ? ` (job ${provenance.jobId}${provenance.jobKind ? ` ${provenance.jobKind}` : ""})` : "";
     return refusal(
       head,
       provenance.status,
@@ -190,7 +191,8 @@ export function resolveIndependentReviewers(input: {
   }
 
   if (provenance.status === "failed") {
-    const job = provenance.jobId != null ? ` (job ${provenance.jobId}${provenance.jobKind ? ` ${provenance.jobKind}` : ""})` : "";
+    const job =
+      provenance.jobId != null ? ` (job ${provenance.jobId}${provenance.jobKind ? ` ${provenance.jobKind}` : ""})` : "";
     return refusal(
       head,
       provenance.status,
