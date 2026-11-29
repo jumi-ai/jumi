@@ -53,6 +53,7 @@ import { hasIgnoreConflictsLabel, isIgnoreConflictsAuthor } from "./ignore_confl
 import {
   abandonProvenanceIntent,
   buildTaskMarkdown,
+  confirmMergeOnlyProvenance,
   confirmProvenancePublication,
   ensureProvenanceIntent,
   failProvenanceIntent,
@@ -1659,25 +1660,27 @@ export async function implementConflict(opts: ImplementOptions): Promise<Conflic
         const publishedHead = (
           await loop.runConfiguredGit(["rev-parse", "HEAD"], { cwd: worktree, env: loop.env }).catch(() => "")
         ).trim();
-        // Parity with followup.ts merge-only push: a pure git merge on a PR
-        // with no prior provenance leaves the collector empty. Confirming it
-        // would record a `known` head with zero contributors that refuses
-        // independent review forever, so abandon the intent and leave the
-        // head `unknown` instead.
-        if (provenanceCollector.isEmpty()) {
-          await abandonProvenanceIntent(opts, "merge-only push with unknown authorship", log);
-        } else {
-          await confirmProvenancePublication(
-            opts,
-            {
-              prNumber: pr.number,
-              branch,
-              headSha: publishedHead || mergeResult.headSha,
-              collector: provenanceCollector,
-            },
-            log
-          );
-        }
+        // Shared with followup.ts merge-only push: the merged head inherits
+        // the previous head's known writers plus any runner that resolved
+        // conflicts. A pure git merge on a PR with no prior provenance
+        // abandons the intent and leaves the head `unknown` instead of
+        // recording a `known` head with zero contributors.
+        await confirmMergeOnlyProvenance(
+          { ...opts, chain: jobChain },
+          {
+            prNumber: pr.number,
+            branch,
+            headSha: publishedHead || mergeResult.headSha,
+            previousHeadSha: pr.head.sha,
+            owner,
+            repo,
+            mergeContributors: mergeResult.contributors,
+            mergeRunner: mergeResult.runner,
+            mergeRunnerChainIndex: mergeResult.runnerChainIndex,
+            extraCollector: provenanceCollector,
+          },
+          log
+        );
         await sticky(`Pushed merge of ${opts.job.defaultBranch}.`, pr.number);
         await writeConflictLatch(latches, latchKey, {
           prNumber: pr.number,

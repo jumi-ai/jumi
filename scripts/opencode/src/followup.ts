@@ -79,6 +79,7 @@ import {
   abandonProvenanceIntent,
   buildRefreshedWorkerPrBody,
   buildTaskMarkdown,
+  confirmMergeOnlyProvenance,
   confirmProvenancePublication,
   ensureProvenanceIntent,
   extractOriginalTitle,
@@ -1899,47 +1900,31 @@ async function runMergeOnlyFollowUp(
         }
         throw err instanceof Error ? err : new Error(message);
       }
-      // Merge-only push records provenance: the previous head's known writers
-      // plus any runner that resolved conflicts. A pure git merge adds no
-      // model author; an unknown previous head stays unknown, never pending.
+      // Merge-only push records provenance via the shared helper (previous
+      // head's known writers plus any runner that resolved conflicts). A
+      // pure git merge adds no model author; an unknown previous head stays
+      // unknown, never pending.
       try {
         const publishedHead = (
           await loop.runConfiguredGit(["rev-parse", "HEAD"], { cwd: worktree, env: loop.env }).catch(() => "")
         ).trim();
-        const mergeHead = publishedHead || mergeResult.headSha;
-        const provenanceOpts = opts as unknown as import("./implement.ts").ImplementOptions;
-        if (provenanceOpts.provenance && provenanceOpts.provenanceJob && mergeHead) {
-          const forge = provenanceForgeFor(provenanceOpts);
-          const previousHead = pr.head.sha;
-          let previous: import("./provenance.ts").ProvenanceRecord | undefined;
-          try {
-            previous = await provenanceOpts.provenance.getByHead(forge, owner, repo, previousHead);
-          } catch {
-            previous = undefined;
-          }
-          const collector = new ProvenanceCollector((opts as { chain?: import("./runners.ts").NamedRunner[] }).chain);
-          if (previous && previous.contributors.length > 0) {
-            collector.noteContributors(previous.contributors, previous.publisher ?? null);
-          } else if (previous && previous.publisher) {
-            collector.noteContributors([], previous.publisher);
-          }
-          if (mergeResult.contributors && mergeResult.contributors.length > 0) {
-            collector.noteContributors(mergeResult.contributors, mergeResult.runner ?? null);
-          } else if (mergeResult.runner) {
-            collector.noteRunner(mergeResult.runner, mergeResult.runnerChainIndex);
-          }
-          if (collector.isEmpty()) {
-            await abandonProvenanceIntent(provenanceOpts as never, "merge-only push with unknown authorship", log);
-          } else {
-            await confirmProvenancePublication(
-              provenanceOpts as never,
-              { prNumber: pr.number, branch, headSha: mergeHead, collector },
-              log
-            );
-          }
-        }
+        await confirmMergeOnlyProvenance(
+          opts as unknown as import("./implement.ts").ImplementOptions,
+          {
+            prNumber: pr.number,
+            branch,
+            headSha: publishedHead || mergeResult.headSha,
+            previousHeadSha: pr.head.sha,
+            owner,
+            repo,
+            mergeContributors: mergeResult.contributors,
+            mergeRunner: mergeResult.runner,
+            mergeRunnerChainIndex: mergeResult.runnerChainIndex,
+          },
+          log
+        );
       } catch {
-        // Best-effort: the push already landed; a failed confirm keeps the
+        // Best-effort: the push already landed; a failed settlement keeps the
         // pending intent for a later round rather than failing the merge.
       }
       await runtime.destroyRuntimeWorkspace(loop, { pushLanded: true, logger: log });
