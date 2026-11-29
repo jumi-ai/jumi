@@ -524,6 +524,61 @@ describe("MemoryProvenanceStore", () => {
     void jobState;
   });
 
+  test("rependIntentForRetry restores an abandoned intent to pending", async () => {
+    const store = new MemoryProvenanceStore();
+    const jobState: { state: string; headSha?: string } = { state: "queued", headSha: "oldHead" };
+    store.setJobLookup(async (jobId) => (jobId === 83 ? jobState : undefined));
+    await store.ensureIntent({
+      forge: "gitea",
+      owner: "kirmanak",
+      repo: "demo",
+      issueNumber: 12,
+      prNumber: 7,
+      branch: "jumi/issue-12-a",
+      jobId: 83,
+      jobKey: "follow-up:kirmanak/demo#7:oldHead",
+      jobKind: "follow-up",
+      delivery: "d83",
+    });
+    const review = {
+      forge: "gitea",
+      owner: "kirmanak",
+      repo: "demo",
+      prNumber: 7,
+      headSha: "newHead",
+      branch: "jumi/issue-12-a",
+    };
+    expect((await store.lookupForReview(review)).status).toBe("pending");
+    await store.abandonIntent(83, "worker threw without push");
+    expect((await store.lookupForReview(review)).status).toBe("unknown");
+    // The job was requeued for another attempt that may still push, so the
+    // re-pended intent blocks again instead of staying fail-open.
+    await store.rependIntentForRetry(83);
+    expect((await store.getIntent(83))?.status).toBe("pending");
+    expect((await store.lookupForReview(review)).status).toBe("pending");
+    // No-ops: missing jobs, and non-abandoned intents are untouched.
+    await store.rependIntentForRetry(999);
+    await store.rependIntentForRetry(83);
+    expect((await store.getIntent(83))?.status).toBe("pending");
+    await store.confirmPublication({
+      forge: "gitea",
+      owner: "kirmanak",
+      repo: "demo",
+      prNumber: 7,
+      branch: "jumi/issue-12-a",
+      headSha: "newHead",
+      contributors: [],
+      publisher: null,
+      jobId: 83,
+      jobKey: "follow-up:kirmanak/demo#7:oldHead",
+      delivery: "d83",
+      jobKind: "follow-up",
+    });
+    await store.rependIntentForRetry(83);
+    expect((await store.getIntent(83))?.status).toBe("confirmed");
+    void jobState;
+  });
+
   test("terminal skipped jobs never block, even for pre-existing pending rows", async () => {
     const store = new MemoryProvenanceStore();
     store.setJobLookup(async (jobId) => (jobId === 82 ? { state: "skipped", headSha: "oldHead" } : undefined));

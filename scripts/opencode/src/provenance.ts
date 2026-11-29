@@ -343,6 +343,8 @@ export interface ProvenanceStore {
   noteIntentRunners(jobId: number, contributors: RunnerStamp[], publisher?: RunnerStamp | null): Promise<void>;
   markIntentFailed(jobId: number, error: string, headSha?: string): Promise<void>;
   abandonIntent(jobId: number, reason?: string): Promise<void>;
+  /** Restore an `abandoned` intent to `pending` when its job is requeued for another attempt. No-op otherwise. */
+  rependIntentForRetry(jobId: number): Promise<void>;
   confirmPublication(input: ConfirmPublicationInput): Promise<ProvenanceRecord>;
   getIntent(jobId: number): Promise<IntentRecord | undefined>;
   getByHead(forge: string, owner: string, repo: string, headSha: string): Promise<ProvenanceRecord | undefined>;
@@ -473,6 +475,14 @@ export class MemoryProvenanceStore implements ProvenanceStore {
     if (intent.status !== "pending") return;
     intent.status = "abandoned";
     if (reason) intent.error = reason.slice(0, 2000);
+    intent.updatedAt = Date.now();
+  }
+
+  async rependIntentForRetry(jobId: number): Promise<void> {
+    const intent = this.intents.get(jobId);
+    if (!intent) return;
+    if (intent.status !== "abandoned") return;
+    intent.status = "pending";
     intent.updatedAt = Date.now();
   }
 
@@ -902,6 +912,15 @@ export class PgProvenanceStore implements ProvenanceStore {
        SET status = 'abandoned', error = COALESCE($2, error), updated_at = NOW()
        WHERE job_id = $1 AND status = 'pending'`,
       [jobId, reason ? reason.slice(0, 2000) : null]
+    );
+  }
+
+  async rependIntentForRetry(jobId: number): Promise<void> {
+    await this.sql.unsafe(
+      `UPDATE pr_publication_intents
+       SET status = 'pending', updated_at = NOW()
+       WHERE job_id = $1 AND status = 'abandoned'`,
+      [jobId]
     );
   }
 

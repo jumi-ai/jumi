@@ -1169,6 +1169,30 @@
   },
   "worker.test.ts::51": {
     "claimExists": null,
+    "effects": [],
+    "input": {
+      "botUsername": "jumi",
+      "leasedBy": "worker-1"
+    },
+    "latchAfter": null,
+    "latchBefore": null,
+    "name": "processWorkerTick",
+    "result": "processed"
+  },
+  "worker.test.ts::52": {
+    "claimExists": null,
+    "effects": [],
+    "input": {
+      "botUsername": "jumi",
+      "leasedBy": "worker-1"
+    },
+    "latchAfter": null,
+    "latchBefore": null,
+    "name": "processWorkerTick",
+    "result": "processed"
+  },
+  "worker.test.ts::53": {
+    "claimExists": null,
     "effects": [
       {
         "args": [
@@ -1249,115 +1273,6 @@
         "op": "remember",
         "seam": "sits",
         "seq": 6
-      }
-    ],
-    "input": {
-      "botUsername": "jumi",
-      "leasedBy": "worker-1"
-    },
-    "latchAfter": null,
-    "latchBefore": null,
-    "name": "processWorkerTick",
-    "result": "processed"
-  },
-  "worker.test.ts::52": {
-    "claimExists": null,
-    "effects": [
-      {
-        "args": [
-          "kirmanak",
-          "demo",
-          9,
-          "<!-- jumi-worker:kirmanak/demo#12 -->\nJumi is implementing this issue."
-        ],
-        "method": "updateIssueComment",
-        "seam": "forge",
-        "seq": 0
-      },
-      {
-        "args": [
-          "kirmanak",
-          "demo",
-          {
-            "base": "main",
-            "body": "<!-- jumi-pr-body:start -->\nFixes #12\n\n_Jumi · opencode · anthropic/claude-sonnet-4-6_\n<!-- jumi-pr-body:end -->",
-            "head": "jumi/issue-12-fix-the-thing",
-            "title": "Fix the thing"
-          }
-        ],
-        "method": "createPullRequest",
-        "seam": "forge",
-        "seq": 1
-      },
-      {
-        "key": {
-          "issueNumber": 12,
-          "owner": "kirmanak",
-          "repo": "demo"
-        },
-        "op": "put",
-        "patch": {
-          "followup": {
-            "prClosing": {
-              "decision": "fixes",
-              "prNumber": 3,
-              "regionSha256": "d4cce80876c586736c427ff539853ab14b05ce26a4d3f45b8e8ba69660f53e0b"
-            }
-          }
-        },
-        "seam": "latch",
-        "seq": 2
-      },
-      {
-        "args": [
-          "kirmanak",
-          "demo",
-          9,
-          "<!-- jumi-worker:kirmanak/demo#12 -->\nOpened https://gitea.kirmanak.stream/kirmanak/demo/pulls/3\n\n_Jumi · opencode · anthropic/claude-sonnet-4-6_"
-        ],
-        "method": "updateIssueComment",
-        "seam": "forge",
-        "seq": 3
-      },
-      {
-        "method": "markPublished",
-        "seam": "ledger",
-        "seq": 4,
-        "state": "succeeded"
-      },
-      {
-        "args": [
-          "kirmanak",
-          "demo",
-          12
-        ],
-        "op": "clear",
-        "seam": "sits",
-        "seq": 5
-      }
-    ],
-    "input": {
-      "botUsername": "jumi",
-      "leasedBy": "worker-1"
-    },
-    "latchAfter": null,
-    "latchBefore": null,
-    "name": "processWorkerTick",
-    "result": "processed"
-  },
-  "worker.test.ts::53": {
-    "claimExists": null,
-    "effects": [
-      {
-        "args": [
-          "kirmanak",
-          "demo",
-          9,
-          "<!-- jumi-worker:kirmanak/demo#12 -->\nJumi is implementing this issue."
-        ],
-        "method": "updateIssueComment",
-        "seam": "forge",
-        "seq": 0
       }
     ],
     "input": {
@@ -1480,7 +1395,80 @@
   },
   "worker.test.ts::56": {
     "claimExists": null,
-    "effects": [],
+    "effects": [
+      {
+        "args": [
+          "kirmanak",
+          "demo",
+          9,
+          "<!-- jumi-worker:kirmanak/demo#12 -->\nJumi is implementing this issue."
+        ],
+        "method": "updateIssueComment",
+        "seam": "forge",
+        "seq": 0
+      },
+      {
+        "args": [
+          "kirmanak",
+          "demo",
+          {
+            "base": "main",
+            "body": "<!-- jumi-pr-body:start -->\nFixes #12\n\n_Jumi · opencode · anthropic/claude-sonnet-4-6_\n<!-- jumi-pr-body:end -->",
+            "head": "jumi/issue-12-fix-the-thing",
+            "title": "Fix the thing"
+          }
+        ],
+        "method": "createPullRequest",
+        "seam": "forge",
+        "seq": 1
+      },
+      {
+        "key": {
+          "issueNumber": 12,
+          "owner": "kirmanak",
+          "repo": "demo"
+        },
+        "op": "put",
+        "patch": {
+          "followup": {
+            "prClosing": {
+              "decision": "fixes",
+              "prNumber": 3,
+              "regionSha256": "d4cce80876c586736c427ff539853ab14b05ce26a4d3f45b8e8ba69660f53e0b"
+            }
+          }
+        },
+        "seam": "latch",
+        "seq": 2
+      },
+      {
+        "args": [
+          "kirmanak",
+          "demo",
+          9,
+          "<!-- jumi-worker:kirmanak/demo#12 -->\nOpened https://gitea.kirmanak.stream/kirmanak/demo/pulls/3\n\n_Jumi · opencode · anthropic/claude-sonnet-4-6_"
+        ],
+        "method": "updateIssueComment",
+        "seam": "forge",
+        "seq": 3
+      },
+      {
+        "method": "markPublished",
+        "seam": "ledger",
+        "seq": 4,
+        "state": "succeeded"
+      },
+      {
+        "args": [
+          "kirmanak",
+          "demo",
+          12
+        ],
+        "op": "clear",
+        "seam": "sits",
+        "seq": 5
+      }
+    ],
     "input": {
       "botUsername": "jumi",
       "leasedBy": "worker-1"
@@ -1492,7 +1480,19 @@
   },
   "worker.test.ts::57": {
     "claimExists": null,
-    "effects": [],
+    "effects": [
+      {
+        "args": [
+          "kirmanak",
+          "demo",
+          9,
+          "<!-- jumi-worker:kirmanak/demo#12 -->\nJumi is implementing this issue."
+        ],
+        "method": "updateIssueComment",
+        "seam": "forge",
+        "seq": 0
+      }
+    ],
     "input": {
       "botUsername": "jumi",
       "leasedBy": "worker-1"
@@ -1500,7 +1500,7 @@
     "latchAfter": null,
     "latchBefore": null,
     "name": "processWorkerTick",
-    "result": "idle"
+    "result": "processed"
   },
   "worker.test.ts::58": {
     "claimExists": null,
@@ -1548,7 +1548,7 @@
     "latchAfter": null,
     "latchBefore": null,
     "name": "processWorkerTick",
-    "result": "idle"
+    "result": "processed"
   },
   "worker.test.ts::61": {
     "claimExists": null,
@@ -1596,9 +1596,33 @@
     "latchAfter": null,
     "latchBefore": null,
     "name": "processWorkerTick",
-    "result": "processed"
+    "result": "idle"
   },
   "worker.test.ts::65": {
+    "claimExists": null,
+    "effects": [],
+    "input": {
+      "botUsername": "jumi",
+      "leasedBy": "worker-1"
+    },
+    "latchAfter": null,
+    "latchBefore": null,
+    "name": "processWorkerTick",
+    "result": "idle"
+  },
+  "worker.test.ts::66": {
+    "claimExists": null,
+    "effects": [],
+    "input": {
+      "botUsername": "jumi",
+      "leasedBy": "worker-1"
+    },
+    "latchAfter": null,
+    "latchBefore": null,
+    "name": "processWorkerTick",
+    "result": "processed"
+  },
+  "worker.test.ts::67": {
     "claimExists": null,
     "effects": [
       {
@@ -1618,86 +1642,6 @@
         "op": "remember",
         "seam": "sits",
         "seq": 1
-      }
-    ],
-    "input": {
-      "botUsername": "jumi",
-      "leasedBy": "worker-1"
-    },
-    "latchAfter": null,
-    "latchBefore": null,
-    "name": "processWorkerTick",
-    "result": "processed"
-  },
-  "worker.test.ts::66": {
-    "claimExists": null,
-    "effects": [
-      {
-        "method": "markPublished",
-        "seam": "ledger",
-        "seq": 0,
-        "state": "succeeded"
-      },
-      {
-        "args": [
-          "kirmanak",
-          "demo",
-          12
-        ],
-        "op": "clear",
-        "seam": "sits",
-        "seq": 1
-      }
-    ],
-    "input": {
-      "botUsername": "jumi",
-      "leasedBy": "worker-1"
-    },
-    "latchAfter": null,
-    "latchBefore": null,
-    "name": "processWorkerTick",
-    "result": "processed"
-  },
-  "worker.test.ts::67": {
-    "claimExists": null,
-    "effects": [
-      {
-        "issueNumber": 12,
-        "method": "setIssueSkipReason",
-        "owner": "kirmanak",
-        "reason": "stuck: repeated error",
-        "repo": "demo",
-        "seam": "ledger",
-        "seq": 0
-      },
-      {
-        "method": "markPublished",
-        "reason": "stuck: repeated error",
-        "seam": "ledger",
-        "seq": 1,
-        "state": "skipped"
-      },
-      {
-        "args": [
-          "kirmanak",
-          "demo",
-          12,
-          "implement-latch"
-        ],
-        "op": "remember",
-        "seam": "sits",
-        "seq": 2
-      },
-      {
-        "args": [
-          "kirmanak",
-          "demo",
-          12,
-          "implement-latch"
-        ],
-        "op": "remember",
-        "seam": "sits",
-        "seq": 3
       }
     ],
     "input": {
@@ -1713,18 +1657,9 @@
     "claimExists": null,
     "effects": [
       {
-        "issueNumber": 12,
-        "method": "setIssueSkipReason",
-        "owner": "kirmanak",
-        "reason": "stuck: cannot resolve conflicts",
-        "repo": "demo",
-        "seam": "ledger",
-        "seq": 0
-      },
-      {
         "method": "markPublished",
         "seam": "ledger",
-        "seq": 1,
+        "seq": 0,
         "state": "succeeded"
       },
       {
@@ -1734,6 +1669,46 @@
           12
         ],
         "op": "clear",
+        "seam": "sits",
+        "seq": 1
+      }
+    ],
+    "input": {
+      "botUsername": "jumi",
+      "leasedBy": "worker-1"
+    },
+    "latchAfter": null,
+    "latchBefore": null,
+    "name": "processWorkerTick",
+    "result": "processed"
+  },
+  "worker.test.ts::69": {
+    "claimExists": null,
+    "effects": [
+      {
+        "issueNumber": 12,
+        "method": "setIssueSkipReason",
+        "owner": "kirmanak",
+        "reason": "stuck: repeated error",
+        "repo": "demo",
+        "seam": "ledger",
+        "seq": 0
+      },
+      {
+        "method": "markPublished",
+        "reason": "stuck: repeated error",
+        "seam": "ledger",
+        "seq": 1,
+        "state": "skipped"
+      },
+      {
+        "args": [
+          "kirmanak",
+          "demo",
+          12,
+          "implement-latch"
+        ],
+        "op": "remember",
         "seam": "sits",
         "seq": 2
       },
@@ -1749,18 +1724,6 @@
         "seq": 3
       }
     ],
-    "input": {
-      "botUsername": "jumi",
-      "leasedBy": "worker-1"
-    },
-    "latchAfter": null,
-    "latchBefore": null,
-    "name": "processWorkerTick",
-    "result": "processed"
-  },
-  "worker.test.ts::69": {
-    "claimExists": null,
-    "effects": [],
     "input": {
       "botUsername": "jumi",
       "leasedBy": "worker-1"
@@ -1800,6 +1763,67 @@
     "result": "processed"
   },
   "worker.test.ts::70": {
+    "claimExists": null,
+    "effects": [
+      {
+        "issueNumber": 12,
+        "method": "setIssueSkipReason",
+        "owner": "kirmanak",
+        "reason": "stuck: cannot resolve conflicts",
+        "repo": "demo",
+        "seam": "ledger",
+        "seq": 0
+      },
+      {
+        "method": "markPublished",
+        "seam": "ledger",
+        "seq": 1,
+        "state": "succeeded"
+      },
+      {
+        "args": [
+          "kirmanak",
+          "demo",
+          12
+        ],
+        "op": "clear",
+        "seam": "sits",
+        "seq": 2
+      },
+      {
+        "args": [
+          "kirmanak",
+          "demo",
+          12,
+          "implement-latch"
+        ],
+        "op": "remember",
+        "seam": "sits",
+        "seq": 3
+      }
+    ],
+    "input": {
+      "botUsername": "jumi",
+      "leasedBy": "worker-1"
+    },
+    "latchAfter": null,
+    "latchBefore": null,
+    "name": "processWorkerTick",
+    "result": "processed"
+  },
+  "worker.test.ts::71": {
+    "claimExists": null,
+    "effects": [],
+    "input": {
+      "botUsername": "jumi",
+      "leasedBy": "worker-1"
+    },
+    "latchAfter": null,
+    "latchBefore": null,
+    "name": "processWorkerTick",
+    "result": "processed"
+  },
+  "worker.test.ts::72": {
     "claimExists": null,
     "effects": [
       {

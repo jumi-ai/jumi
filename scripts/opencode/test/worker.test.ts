@@ -1254,6 +1254,60 @@ describe("processWorkerTick", () => {
     expect(calls).toBe(2);
   });
 
+  test("quota-throw requeue keeps the publication intent pending (fail-closed)", async () => {
+    const store = new MemoryReviewJobStore();
+    await store.enqueueIssue(makeIssueJob());
+    const jobId = store.rows[0]!.id;
+    const cooldown = new QuotaCooldown();
+    let calls = 0;
+    const extras = {
+      breaker: new InfraCircuitBreaker(),
+      quotaCooldown: cooldown,
+      implement: async (opts: Parameters<typeof implementIssue>[0]) => {
+        calls += 1;
+        await opts.provenance!.ensureIntent({
+          forge: "gitea",
+          owner: opts.job.owner,
+          repo: opts.job.repo,
+          issueNumber: 12,
+          prNumber: 7,
+          branch: "jumi/issue-12-fix-the-thing",
+          jobId: opts.provenanceJob!.jobId,
+          jobKey: opts.provenanceJob!.jobKey,
+          jobKind: opts.provenanceJob!.kind,
+          delivery: opts.provenanceJob!.delivery,
+        });
+        const decision = decideQuotaRetry(null, Date.now(), undefined, () => 0);
+        if (decision.action !== "requeue") throw new Error("expected requeue");
+        throw new QuotaWaitError(decision);
+      },
+    };
+    await processWorkerTick(store, makeWorkerConfig(), workerApi(), "worker-1", extras);
+    expect(calls).toBe(1);
+    expect(store.rows[0]?.state).toBe("queued");
+    // The requeued attempt may still push, so the intent stays pending and a
+    // later review of another head still refuses fail-closed.
+    expect((await store.provenance.getIntent(jobId))?.status).toBe("pending");
+    const blocked = await store.provenance.lookupForReview({
+      forge: "gitea",
+      owner: "kirmanak",
+      repo: "demo",
+      prNumber: 7,
+      headSha: "some-other-head",
+      branch: "jumi/issue-12-fix-the-thing",
+    });
+    expect(blocked.status).toBe("pending");
+    // An intent abandoned by an earlier attempt is re-pended by the requeue.
+    await store.provenance.abandonIntent(jobId, "simulated earlier abandon");
+    expect((await store.provenance.getIntent(jobId))?.status).toBe("abandoned");
+    store.rows[0]!.leasedUntil = Date.now() - 1;
+    cooldown.reset();
+    await processWorkerTick(store, makeWorkerConfig(), workerApi(), "worker-1", extras);
+    expect(calls).toBe(2);
+    expect(store.rows[0]?.state).toBe("queued");
+    expect((await store.provenance.getIntent(jobId))?.status).toBe("pending");
+  });
+
   test("quota wait exhaust at 30h posts stuck and does not retry", async () => {
     await withDirs(async (home, workdir) => {
       const store = new MemoryReviewJobStore();
