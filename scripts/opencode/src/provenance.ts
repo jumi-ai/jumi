@@ -1,5 +1,6 @@
 import { RUNNER_AUTH_API_KEY } from "./claude_credentials.ts";
 import type { ForgeKind } from "./forge.ts";
+import { mergeContributors, normalizeRunnerStamp, provenanceRunnerKey } from "./provenance_contributors.ts";
 import type { ProvenanceJobLookup, ProvenanceJobState } from "./provenance_review_gate.ts";
 import {
   chooseIntentForReview,
@@ -7,7 +8,6 @@ import {
   lookupFromIntent,
   unknownLookup,
 } from "./provenance_review_gate.ts";
-import { mergeContributors, normalizeRunnerStamp, provenanceRunnerKey } from "./provenance_contributors.ts";
 import type { RunnerStamp } from "./runners.ts";
 import type { SqlClient } from "./sql_client.ts";
 

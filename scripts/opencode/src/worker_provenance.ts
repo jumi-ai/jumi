@@ -14,10 +14,7 @@ export async function abandonWorkerProvenance(
 }
 
 /** Best-effort re-pend: a requeued/released job may still push, so heal an abandoned intent. */
-export async function rependWorkerProvenance(
-  store: Pick<ReviewJobStore, "provenance">,
-  jobId: number
-): Promise<void> {
+export async function rependWorkerProvenance(store: Pick<ReviewJobStore, "provenance">, jobId: number): Promise<void> {
   try {
     await store.provenance.rependIntentForRetry(jobId);
   } catch {

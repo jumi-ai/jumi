@@ -65,11 +65,6 @@ import { runnerAuthFingerprints } from "./runner_cooldown.ts";
 import { orderedRunners, runnerNameForStamp } from "./runners.ts";
 import { type StandingPodRuntime, standingPodRuntime } from "./runtime.ts";
 import { releaseLeaseOnShutdown } from "./shutdown.ts";
-import {
-  abandonWorkerProvenance,
-  rependWorkerProvenance,
-  settleWorkerProvenanceForResult,
-} from "./worker_provenance.ts";
 import { type SkipLatchStore, skipLatchesFor } from "./skip_latches.ts";
 import { MERGE_DEFAULT_STUCK_TEXT } from "./skip_why_texts.ts";
 import { describeTriedRunnersSuffix } from "./sticky_failure.ts";
@@ -83,6 +78,11 @@ import {
   settleWorkerLatchFenceFailure,
   type WorkerLatchFenceFailure,
 } from "./worker_latch_fence.ts";
+import {
+  abandonWorkerProvenance,
+  rependWorkerProvenance,
+  settleWorkerProvenanceForResult,
+} from "./worker_provenance.ts";
 import { gitAuthResolverFor } from "./workspace.ts";
 
 export { issueJobKey };
