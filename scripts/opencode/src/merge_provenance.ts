@@ -4,10 +4,12 @@
  * Extracted from `implement.ts` to keep that file within the file-size
  * ratchet: the merged head inherits the previous head's known writers plus
  * any runner that resolved conflicts during the merge. A pure git merge adds
- * no model author: when the merged collector is empty (unknown previous
- * head + no resolving runner) the intent is abandoned so the head stays
- * `unknown` instead of recording a `known` head with zero contributors
- * that would refuse independent review forever.
+ * no model author: when the merged collector names no writer (no contributors
+ * and no publisher: unknown previous head + no resolving runner) the intent
+ * is abandoned so the head stays `unknown` instead of recording a `known`
+ * head with zero writers that would refuse independent review forever.
+ * A publisher-only collector still confirms: the publisher family stays
+ * excluded from independent review.
  */
 import { confirmProvenancePublication, type ImplementOptions, provenanceForgeFor } from "./implement.ts";
 import { ProvenanceCollector, type ProvenanceRecord } from "./provenance.ts";
@@ -73,7 +75,8 @@ export async function confirmMergeOnlyProvenance(
     } else if (input.mergeRunner) {
       collector.noteRunner(input.mergeRunner, input.mergeRunnerChainIndex);
     }
-    if (collector.isEmpty()) {
+    const hasWriters = collector.getContributors().length > 0 || collector.getPublisher() != null;
+    if (!hasWriters) {
       await abandonProvenanceIntent(opts, "merge-only push with unknown authorship", log);
     } else {
       await confirmProvenancePublication(
