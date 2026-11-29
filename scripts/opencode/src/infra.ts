@@ -74,22 +74,39 @@ function infraBackoffMs(count: number): number {
   return INFRA_BACKOFF_MS[index] ?? 60_000;
 }
 
+/** Cap for a provider-stated `Retry-After` carried as the next-attempt floor. */
+export const INFRA_RETRY_AFTER_MAX_MS = 60_000;
+
 export type InfraDecision =
   | { action: "requeue"; count: number; firstFailAt: number; backoffMs: number; marker: string }
   | { action: "exhaust"; reason: string };
 
-export function decideInfraRetry(prevError: string | null | undefined, nowMs: number): InfraDecision {
+/**
+ * Decide the next infra-ladder step. A stated `Retry-After` (capped at 60s)
+ * raises the floor: the next attempt waits at least that long, never less
+ * than the ladder backoff. The marker itself is unchanged so attempt
+ * counting and the budget stay exactly as before.
+ */
+export function decideInfraRetry(
+  prevError: string | null | undefined,
+  nowMs: number,
+  retryAfterMs?: number | null
+): InfraDecision {
   const prev = parseInfraMarker(prevError);
   const count = (prev?.count ?? 0) + 1;
   const firstFailAt = prev?.firstFailAt ?? nowMs;
   if (count >= INFRA_MAX_RETRIES || nowMs - firstFailAt >= INFRA_BUDGET_MS) {
     return { action: "exhaust", reason: INFRA_SPAWN_REASON };
   }
+  const floor =
+    typeof retryAfterMs === "number" && Number.isFinite(retryAfterMs)
+      ? Math.min(Math.max(0, retryAfterMs), INFRA_RETRY_AFTER_MAX_MS)
+      : 0;
   return {
     action: "requeue",
     count,
     firstFailAt,
-    backoffMs: infraBackoffMs(count),
+    backoffMs: Math.max(infraBackoffMs(count), floor),
     marker: encodeInfraMarker(count, firstFailAt),
   };
 }

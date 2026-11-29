@@ -52,6 +52,13 @@ import {
   withPiCodemodeScratch,
 } from "./pi_codemode.ts";
 import {
+  buildPiProviderOutcome,
+  formatPiAttemptDiag,
+  PI_PROVIDER_RETRY,
+  type PiProviderOutcome,
+  wrapPiModelRuntimeWithResponseCapture,
+} from "./pi_profiles.ts";
+import {
   allowUnsandboxedReviews,
   ensureSandboxedShellHome,
   findReviewEnvViolations,
@@ -105,11 +112,11 @@ export function createTrustedPiResourceLoader(baseInstructions?: string): Resour
   return createTrustedPiLoaderWithCodemode(systemPrompt);
 }
 
-/** In-memory settings: no telemetry, no update checks, no packages, no retries. */
+/** In-memory settings: no telemetry, no update checks, no packages, no agent retry (provider retry on). */
 export function createPiReviewSettings(): SettingsManager {
   return SettingsManager.inMemory({
     compaction: { enabled: false },
-    retry: { enabled: false },
+    retry: { enabled: false, provider: { ...PI_PROVIDER_RETRY } },
     enableAnalytics: false,
     enableInstallTelemetry: false,
     packages: [],
@@ -543,6 +550,8 @@ export interface PiReviewAttemptOptions {
   abortSignal?: AbortSignal;
   logger?: (message: string) => void;
   timeoutMs?: number;
+  /** Deployment route name behind this attempt, for the per-attempt diag line. */
+  routeName?: string;
 }
 
 export interface PiReviewAttemptResult {
@@ -551,6 +560,8 @@ export interface PiReviewAttemptResult {
   reason?: string;
   destinations: string[];
   toolCalls: PiToolCallRecord[];
+  /** Provider outcome that ended the turn (stop, provider error, final model response). */
+  provider: PiProviderOutcome;
 }
 
 /**
@@ -641,6 +652,8 @@ export async function runPiReviewAttempt(opts: PiReviewAttemptOptions): Promise<
   await resourceLoader.reload();
   const settingsManager = createPiReviewSettings();
   const sessionManager = SessionManager.inMemory(opts.workdir);
+  // Model calls only: capture the final model response for classification.
+  const { modelRuntime: attemptRuntime, getLastResponse } = wrapPiModelRuntimeWithResponseCapture(opts.modelRuntime);
 
   let session: Awaited<ReturnType<typeof createAgentSession>>["session"] | undefined;
   try {
@@ -649,7 +662,7 @@ export async function runPiReviewAttempt(opts: PiReviewAttemptOptions): Promise<
         cwd: opts.workdir,
         agentDir,
         model: opts.model as never,
-        modelRuntime: opts.modelRuntime as never,
+        modelRuntime: attemptRuntime as never,
         resourceLoader,
         tools: ["read", "bash", PI_CODEMODE_TOOL_NAME, ...PI_REVIEW_TOOL_NAMES],
         customTools: [
@@ -720,40 +733,50 @@ export async function runPiReviewAttempt(opts: PiReviewAttemptOptions): Promise<
     // Codemode outer calls are extension tools, not guarded custom tools, so
     // record them from the branch for telemetry and evidence. Nested calls
     // are already in `toolCalls` via the guarded tools' `onCall`.
+    const branch = sessionManager.getBranch() as readonly unknown[];
     try {
-      const codemodeCalls = collectPiCodemodeCalls(sessionManager.getBranch() as readonly unknown[]);
+      const codemodeCalls = collectPiCodemodeCalls(branch);
       for (const call of codemodeCalls) {
         toolCalls.push({ name: call.name, args: call.args, ok: call.ok, text: call.text });
       }
       const escapedPath = findCodemodeEscape(codemodeCalls, scratchDir, opts.workdir);
       if (escapedPath) {
+        const provider = buildPiProviderOutcome(branch, getLastResponse(), callerAborted || timedOut);
+        log(formatPiAttemptDiag({ role: "review", route: opts.routeName, status: "incomplete", provider }));
         return {
           status: "incomplete",
           markdown: opts.store.toMarkdown(),
           reason: `Incomplete review: codemode file write escaped scratch: ${escapedPath.slice(0, 120)}`,
           destinations,
           toolCalls,
+          provider,
         };
       }
     } catch {
       // Evidence collection never fails the attempt.
     }
     if (callerAborted) {
+      const provider = buildPiProviderOutcome(branch, getLastResponse(), callerAborted || timedOut);
+      log(formatPiAttemptDiag({ role: "review", route: opts.routeName, status: "incomplete", provider }));
       return {
         status: "incomplete",
         markdown: opts.store.toMarkdown(),
         reason: "Incomplete review: aborted",
         destinations,
         toolCalls,
+        provider,
       };
     }
     if (timedOut) {
+      const provider = buildPiProviderOutcome(branch, getLastResponse(), callerAborted || timedOut);
+      log(formatPiAttemptDiag({ role: "review", route: opts.routeName, status: "incomplete", provider }));
       return {
         status: "incomplete",
         markdown: opts.store.toMarkdown(),
         reason: "Incomplete review: timed out",
         destinations,
         toolCalls,
+        provider,
       };
     }
 
@@ -766,12 +789,31 @@ export async function runPiReviewAttempt(opts: PiReviewAttemptOptions): Promise<
       }
     });
     if (ambient.length > 0) {
+      const provider = buildPiProviderOutcome(branch, getLastResponse(), callerAborted || timedOut);
+      log(formatPiAttemptDiag({ role: "review", route: opts.routeName, status: "incomplete", provider }));
       return {
         status: "incomplete",
         markdown: opts.store.toMarkdown(),
         reason: `Incomplete review: ambient network destinations observed: ${[...new Set(ambient)].join(", ")}`,
         destinations,
         toolCalls,
+        provider,
+      };
+    }
+
+    // A provider error stop is never complete: the turn ended in a provider
+    // failure, whatever the verdict store holds. Nothing publishes.
+    const provider = buildPiProviderOutcome(branch, getLastResponse(), callerAborted || timedOut);
+    if (provider.stopReason === "error" || provider.stopReason === "aborted") {
+      const detail = provider.errorMessage ? `: ${provider.errorMessage.slice(0, 200)}` : "";
+      log(formatPiAttemptDiag({ role: "review", route: opts.routeName, status: "incomplete", provider }));
+      return {
+        status: "incomplete",
+        markdown: opts.store.toMarkdown(),
+        reason: `Incomplete review: provider ${provider.stopReason}${detail}`,
+        destinations,
+        toolCalls,
+        provider,
       };
     }
 
@@ -787,15 +829,18 @@ export async function runPiReviewAttempt(opts: PiReviewAttemptOptions): Promise<
     const record = opts.store.toRecord();
     if (record.state === "incomplete" || !opts.store.hasVerdict()) {
       void fileClaimsSuccess;
+      log(formatPiAttemptDiag({ role: "review", route: opts.routeName, status: "incomplete", provider }));
       return {
         status: "incomplete",
         markdown: opts.store.toMarkdown(),
         reason: "Incomplete review: no verdict",
         destinations,
         toolCalls,
+        provider,
       };
     }
-    return { status: "complete", markdown: opts.store.toMarkdown(), destinations, toolCalls };
+    log(formatPiAttemptDiag({ role: "review", route: opts.routeName, status: "complete", provider }));
+    return { status: "complete", markdown: opts.store.toMarkdown(), destinations, toolCalls, provider };
   } catch (err) {
     if (err instanceof EngineFailedError) throw err;
     const message = err instanceof Error ? err.message : String(err);
@@ -805,6 +850,7 @@ export async function runPiReviewAttempt(opts: PiReviewAttemptOptions): Promise<
       reason: `Incomplete review: ${message}`,
       destinations,
       toolCalls,
+      provider: { errorMessage: message },
     };
   } finally {
     globalThis.fetch = realFetch;

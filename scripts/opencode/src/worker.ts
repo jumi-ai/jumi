@@ -13,7 +13,7 @@ import {
 import { implementConflict } from "./conflict.ts";
 import { recordJobCompleted } from "./control_metrics.ts";
 import { logDiagnostic } from "./diagnostics.ts";
-import { thrownRunner } from "./engine.ts";
+import { EngineFailedError, thrownRunner } from "./engine.ts";
 import { resolveWorkerHeld } from "./exhausted_hold.ts";
 import { implementFollowUp, parsePrHeadChangedReason } from "./followup.ts";
 import { payloadGenerationOf } from "./followup_wake_causes.ts";
@@ -33,6 +33,7 @@ import { harnessModeMatches, normalizeHarnessMode } from "./harness_mode.ts";
 import { settleHeldCancelThroughGate } from "./hold_cancel.ts";
 import { abandonProvenanceIntent, cancelIssueWork, implementIssue, issueJobKey } from "./implement.ts";
 import { decideInfraRetry, type InfraCircuitBreaker, isInfraFailure } from "./infra.ts";
+import type { PiInfraRetryError } from "./pi_jobs.ts";
 import { conflictJobIfUnmergeable, pushedPrNumber } from "./pickup.ts";
 import { parseSkipWhy } from "./pr_decision.ts";
 import { ReviewQueue } from "./queue.ts";
@@ -1551,7 +1552,11 @@ export async function processWorkerTick(
       if (extras.breaker) extras.breaker.recordInfra();
       else await store.recordRoleInfra("worker");
       try {
-        const decision = decideInfraRetry(row.error, Date.now());
+        const decision = decideInfraRetry(
+          row.error,
+          Date.now(),
+          err instanceof EngineFailedError ? err.retryAfterMs : undefined
+        );
         if (decision.action === "exhaust") {
           await store.saveResult(row.id, leasedBy, {
             kind: "error",
@@ -1605,7 +1610,18 @@ export async function processWorkerTick(
             logger(`infra-published ${row.jobKey} failed: ${decision.reason}`);
           }
         } else {
-          await store.requeueInfra(row.id, leasedBy, decision.backoffMs, decision.marker, undefined, failedRunner);
+          // A Pi transient carries its attempt stamp through the requeue (the
+          // tick path never calls `saveResult`, which would block the requeue).
+          const piAttempt = (err as Partial<Pick<PiInfraRetryError, "piAttempt">>).piAttempt;
+          await store.requeueInfra(
+            row.id,
+            leasedBy,
+            decision.backoffMs,
+            decision.marker,
+            undefined,
+            failedRunner,
+            piAttempt ? { harnessMode: "pi", piAttempt } : undefined
+          );
           logger(`infra-retry ${row.jobKey} backoff=${decision.backoffMs} n=${decision.count}`);
         }
       } catch (infraErr) {

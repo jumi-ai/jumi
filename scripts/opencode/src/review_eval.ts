@@ -1026,37 +1026,25 @@ export async function runReviewEvalCasePi(opts: RunReviewEvalCaseOptions): Promi
               const perDeps = opts.piSessionDepsFor
                 ? await opts.piSessionDepsFor(invokedRoute as never, ctx.sessionId)
                 : { modelRuntime: deps.modelRuntime, model: deps.model };
-              const seenStatuses: number[] = [];
-              const outerFetch = globalThis.fetch;
-              globalThis.fetch = (async (input: never, init: never) => {
-                const response = await outerFetch(input, init);
-                try {
-                  seenStatuses.push(response.status);
-                } catch {}
-                return response;
-              }) as typeof fetch;
-              try {
-                const result = await runPiReviewAttempt({
-                  workdir,
-                  ...(baseInstructions ? { baseInstructions: baseInstructions.text } : {}),
-                  prompt,
-                  store: verdictStore,
-                  modelRuntime: perDeps.modelRuntime,
-                  model: perDeps.model,
-                  allowedFetchHosts,
-                  timeoutMs: opts.timeoutMs,
-                  logger: log,
-                });
-                const { piSessionToAdapterResult } = await import("./pi_jobs.ts");
-                return piSessionToAdapterResult(
-                  result.status === "complete" ? "complete" : "incomplete",
-                  result.reason,
-                  "pi review session finished",
-                  seenStatuses
-                );
-              } finally {
-                globalThis.fetch = outerFetch;
-              }
+              const result = await runPiReviewAttempt({
+                workdir,
+                ...(baseInstructions ? { baseInstructions: baseInstructions.text } : {}),
+                prompt,
+                store: verdictStore,
+                modelRuntime: perDeps.modelRuntime,
+                model: perDeps.model,
+                allowedFetchHosts,
+                timeoutMs: opts.timeoutMs,
+                logger: log,
+                routeName: invokedRoute.name,
+              });
+              const { piSessionToAdapterResult } = await import("./pi_jobs.ts");
+              return piSessionToAdapterResult(
+                result.status === "complete" ? "complete" : "incomplete",
+                result.reason,
+                "pi review session finished",
+                result.provider
+              );
             },
           });
           if (hop.status !== "ok" || !hop.result) {

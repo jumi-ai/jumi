@@ -450,10 +450,16 @@ export async function postPiGoChatCompletion(input: PiGoChatCompletionInput): Pr
   if (response.status === 401) return toPiGoAdapterResult(`API Error: 401 Unauthorized: ${text}`);
   if (response.status === 403 && PI_GO_ENTITLEMENT_RE.test(text)) return toPiGoAdapterResult(text);
   if (response.status === 429 || /rate-limited|rate limited|Go limit reached|usage limit/i.test(text)) {
-    return toPiGoAdapterResult(message, undefined, {
-      resetting: retryAfterMs !== undefined || /reset/i.test(text),
-      ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
-    });
+    // Single-shot HTTP inference keeps its explicit status contract: an
+    // HTTP 429 here is a quota refusal with the stated `Retry-After` (the
+    // Pi session path classifies from the provider outcome instead and
+    // treats a bare 429 as transient; see `classifyPiProviderOutcome`).
+    return {
+      ...piAdapterQuota(message, {
+        resetting: retryAfterMs !== undefined || /reset/i.test(text),
+        ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+      }),
+    };
   }
   return toPiGoAdapterResult(message);
 }
