@@ -25,7 +25,13 @@ import {
 } from "./kick.ts";
 import { type PiAttemptStamp, piAttemptStampFromRecord, piAttemptStampToRecord } from "./pi_attempt.ts";
 import { parseSkipWhy } from "./pr_decision.ts";
-import { MemoryProvenanceStore, PgProvenanceStore, PROVENANCE_SCHEMA_SQL, type ProvenanceStore, widenPublicationIntentsStatusCheck } from "./provenance.ts";
+import {
+  MemoryProvenanceStore,
+  PgProvenanceStore,
+  PROVENANCE_SCHEMA_SQL,
+  type ProvenanceStore,
+  widenPublicationIntentsStatusCheck,
+} from "./provenance.ts";
 import {
   MemoryPushConfirmStore,
   PgPushConfirmStore,

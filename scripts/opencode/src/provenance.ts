@@ -791,19 +791,17 @@ function mapIntentRow(row: IntentRow): IntentRecord {
  * PgProvenanceStore.migrate() (tests) and PgReviewJobStore.migrate() (the
  * production ledger migration) so both paths widen the constraint.
  */
-export async function widenPublicationIntentsStatusCheck(
-  sql: Pick<SqlClient, "unsafe">,
-): Promise<void> {
+export async function widenPublicationIntentsStatusCheck(sql: Pick<SqlClient, "unsafe">): Promise<void> {
   try {
     await sql.unsafe(
-      `ALTER TABLE pr_publication_intents DROP CONSTRAINT IF EXISTS pr_publication_intents_status_check`,
+      `ALTER TABLE pr_publication_intents DROP CONSTRAINT IF EXISTS pr_publication_intents_status_check`
     );
   } catch {
     // Best-effort: an old server without IF EXISTS still gets the add below.
   }
   try {
     await sql.unsafe(
-      `ALTER TABLE pr_publication_intents ADD CONSTRAINT pr_publication_intents_status_check CHECK (status IN ('pending', 'confirmed', 'failed', 'abandoned'))`,
+      `ALTER TABLE pr_publication_intents ADD CONSTRAINT pr_publication_intents_status_check CHECK (status IN ('pending', 'confirmed', 'failed', 'abandoned'))`
     );
   } catch {
     // Concurrent migrates or an already-widened table: the CHECK is present.
