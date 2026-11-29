@@ -92,6 +92,20 @@ export function isWriterFamilyRunner(
 
 const CHECK_LINE_RE = /<!--\s*jumi-check:\s*(success|failure)(?:\s*;.*?)?\s*-->\s*$/i;
 
+/** Remove every parent-owned fallback disclosure line. The fallback line is
+ * parent-owned: child output (file artifact or MCP verdict) must never be
+ * able to forge it on an independent review, so the parent strips any such
+ * line when not in fallback and normalizes to the canonical placement when
+ * in fallback. Matching is by substring so quoted or emphasized forgeries
+ * are also removed. Identity when the line is absent. */
+export function stripIndependentFallbackLine(markdown: string): string {
+  if (!markdown.includes(INDEPENDENT_REVIEW_FALLBACK_LINE)) return markdown;
+  const kept = markdown.split("\n").filter((line) => !line.includes(INDEPENDENT_REVIEW_FALLBACK_LINE));
+  const collapsed = kept.join("\n").replace(/\n{3,}/g, "\n\n");
+  if (collapsed.trim() === "") return "";
+  return collapsed.trimEnd();
+}
+
 /** Insert the fallback line before the `jumi-check` trailer (or append when no trailer). Idempotent. */
 export function withIndependentFallbackLine(markdown: string): string {
   if (markdown.includes(INDEPENDENT_REVIEW_FALLBACK_LINE)) return markdown;

@@ -39,6 +39,7 @@ import {
   isWriterFamilyRunner,
   provenanceLookupFailureReason,
   resolveIndependentReviewers,
+  stripIndependentFallbackLine,
   withIndependentFallbackLine,
 } from "./independent_review.ts";
 import { isInfraFailure } from "./infra.ts";
@@ -3115,8 +3116,11 @@ export async function reviewPullRequest(opts: ReviewOptions): Promise<ReviewResu
     };
     const applyIndependentFallback = (markdown: string): string => {
       const check = independentFallbackForRunner();
-      if (!check.fellBack) return markdown;
-      const withLine = withIndependentFallbackLine(markdown);
+      // Parent-owned disclosure: add iff fallback, strip otherwise, so child
+      // output can never forge the line on an independent review. Stripping
+      // first also normalizes a forged line to the canonical placement.
+      if (!check.fellBack) return stripIndependentFallbackLine(markdown);
+      const withLine = withIndependentFallbackLine(stripIndependentFallbackLine(markdown));
       if (!independentFallbackLogged) {
         independentFallbackLogged = true;
         logDiagnostic(log, "independent_review", {
