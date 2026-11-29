@@ -189,14 +189,43 @@ afterEach(() => {
   savedUnsandboxed = undefined;
 });
 
-function git(cwd: string, args: string[]): void {
+function git(cwd: string, args: string[], env?: Record<string, string>): void {
   const proc = Bun.spawnSync(["git", ...args], {
     cwd,
     stdout: "pipe",
     stderr: "pipe",
-    env: process.env as Record<string, string>,
+    env: (env ?? process.env) as Record<string, string>,
   });
   if (proc.exitCode !== 0) throw new Error(`git ${args.join(" ")} failed: ${String(proc.stderr)}`);
+}
+
+/**
+ * Hermetic git env for the conflict-merge tests. Production git calls
+ * neutralize ambient config (`GIT_CONFIG_NOSYSTEM`, `GIT_CONFIG_GLOBAL`;
+ * see `gitEnv`), but these tests inject their own env for the release
+ * checkout, so every git invocation the conflict tests perform — seeding,
+ * checkout, and the env the parent merges, commits, and pushes through —
+ * gets the same discipline here. Otherwise ambient state on the machine
+ * running the suite (global or system gitconfig, identity, signing,
+ * hooks, protocol policy) leaks into the merge flow and the tests pass
+ * locally but fail in CI. `GIT_ALLOW_PROTOCOL=file` keeps file-remotes
+ * working under production's `protocol.file.allow=never`, exactly as the
+ * previous inline env did.
+ */
+function piConflictGitEnv(): Record<string, string> {
+  return {
+    PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+    HOME: process.env.HOME ?? "/tmp",
+    ...(process.env.LANG !== undefined ? { LANG: process.env.LANG } : {}),
+    ...(process.env.LC_ALL !== undefined ? { LC_ALL: process.env.LC_ALL } : {}),
+    ...(process.env.TZ !== undefined ? { TZ: process.env.TZ } : {}),
+    ...(process.env.TMPDIR !== undefined ? { TMPDIR: process.env.TMPDIR } : {}),
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_TERMINAL_PROMPT: "0",
+    GIT_OPTIONAL_LOCKS: "0",
+    GIT_ALLOW_PROTOCOL: "file",
+  };
 }
 
 /** Seed a bare repo with `main` and `feature` branches, plus a file the session edits. */
@@ -215,24 +244,32 @@ async function seedBare(bare: string, seed: string): Promise<void> {
 
 /** Seed a bare repo where `main` and `feature` diverge on the same lines after a common commit. */
 async function seedConflictBare(bare: string, seed: string): Promise<void> {
-  git(process.cwd(), ["init", "-q", seed]);
-  git(seed, ["config", "user.email", "test@example.com"]);
-  git(seed, ["config", "user.name", "test"]);
+  const env = piConflictGitEnv();
+  git(process.cwd(), ["init", "-q", seed], env);
+  git(seed, ["config", "user.email", "test@example.com"], env);
+  git(seed, ["config", "user.name", "test"], env);
   await writeFile(join(seed, "app.txt"), "common\n");
-  git(seed, ["add", "-A"]);
-  git(seed, ["commit", "-qm", "init"]);
-  git(seed, ["branch", "-M", "main"]);
-  const base = String(Bun.spawnSync(["git", "rev-parse", "HEAD"], { cwd: seed, stdout: "pipe" }).stdout).trim();
+  git(seed, ["add", "-A"], env);
+  git(seed, ["commit", "-qm", "init"], env);
+  git(seed, ["branch", "-M", "main"], env);
+  // Exit-checked: a silent empty SHA here would branch `feature` off the
+  // wrong commit and turn the divergent fixture into a fast-forward.
+  const base = gitOut(seed, ["rev-parse", "HEAD"], env);
   await writeFile(join(seed, "app.txt"), "main version\n");
-  git(seed, ["commit", "-qam", "main change"]);
-  git(seed, ["checkout", "-qb", "feature", base]);
+  git(seed, ["commit", "-qam", "main change"], env);
+  git(seed, ["checkout", "-qb", "feature", base], env);
   await writeFile(join(seed, "app.txt"), "feature version\n");
-  git(seed, ["commit", "-qam", "feature change"]);
-  git(process.cwd(), ["clone", "-q", "--bare", seed, bare]);
+  git(seed, ["commit", "-qam", "feature change"], env);
+  git(process.cwd(), ["clone", "-q", "--bare", seed, bare], env);
 }
 
-function gitOut(cwd: string, args: string[]): string {
-  const proc = Bun.spawnSync(["git", ...args], { cwd, stdout: "pipe", stderr: "pipe" });
+function gitOut(cwd: string, args: string[], env?: Record<string, string>): string {
+  const proc = Bun.spawnSync(["git", ...args], {
+    cwd,
+    stdout: "pipe",
+    stderr: "pipe",
+    ...(env ? { env } : {}),
+  });
   if (proc.exitCode !== 0) throw new Error(`git ${args.join(" ")} failed: ${String(proc.stderr)}`);
   return String(proc.stdout).trim();
 }
@@ -803,6 +840,10 @@ describe("pi worker ticks", () => {
       ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
       async (home, work, bare, seed) => {
         await seedConflictBare(bare!, seed!);
+        // Hermetic git env (see `piConflictGitEnv`): the release checkout
+        // below is the env the parent merges, commits, and pushes through,
+        // so it gets the same ambient-config discipline as production.
+        const gitEnv = piConflictGitEnv();
         const store = new MemoryReviewJobStore();
         await store.enqueueIssue(makeIssueJob({ mode: "conflict", prNumber: 19, headSha: "abc123" }));
         const api = makeIssueApi({
@@ -845,11 +886,11 @@ describe("pi worker ticks", () => {
               ]),
               prepareCheckout: async (workdir) => {
                 await rm(workdir, { recursive: true, force: true });
-                git(process.cwd(), ["clone", "-q", bare!, workdir]);
-                git(workdir, ["checkout", "-qB", "feature", "origin/feature"]);
+                git(process.cwd(), ["clone", "-q", bare!, workdir], gitEnv);
+                git(workdir, ["checkout", "-qB", "feature", "origin/feature"], gitEnv);
                 return {
                   branch: "feature",
-                  env: { ...process.env, GIT_ALLOW_PROTOCOL: "file" },
+                  env: gitEnv,
                   cleanup: async () => undefined,
                 };
               },
@@ -862,12 +903,12 @@ describe("pi worker ticks", () => {
         expect(row?.harnessMode).toBe("pi");
         expect(row?.piProfile).toBe("pi-go-spark");
         expect(row?.piOutcome).toBe("ok");
-        const pushed = gitOut(bare!, ["log", "--oneline", "feature"]);
+        const pushed = gitOut(bare!, ["log", "--oneline", "feature"], gitEnv);
         expect(pushed).toContain("Fix the thing");
-        const parents = gitOut(bare!, ["rev-list", "--parents", "-n", "1", "feature"]).split(" ");
+        const parents = gitOut(bare!, ["rev-list", "--parents", "-n", "1", "feature"], gitEnv).split(" ");
         expect(parents).toHaveLength(3);
-        expect(gitOut(bare!, ["merge-base", "--is-ancestor", "main", "feature"])).toBe("");
-        const content = gitOut(bare!, ["show", "feature:app.txt"]);
+        expect(gitOut(bare!, ["merge-base", "--is-ancestor", "main", "feature"], gitEnv)).toBe("");
+        const content = gitOut(bare!, ["show", "feature:app.txt"], gitEnv);
         expect(content).not.toContain("<<<<<<<");
         expect(content).toContain("resolved");
       }
@@ -880,7 +921,10 @@ describe("pi worker ticks", () => {
       ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
       async (home, work, bare, seed) => {
         await seedConflictBare(bare!, seed!);
-        const before = gitOut(bare!, ["rev-parse", "feature"]);
+        // Hermetic git env (see `piConflictGitEnv`): same discipline as the
+        // resolve-and-push test above.
+        const gitEnv = piConflictGitEnv();
+        const before = gitOut(bare!, ["rev-parse", "feature"], gitEnv);
         const store = new MemoryReviewJobStore();
         await store.enqueueIssue(makeIssueJob({ mode: "conflict", prNumber: 19, headSha: "abc123" }));
         const api = makeIssueApi({
@@ -923,11 +967,11 @@ describe("pi worker ticks", () => {
               ]),
               prepareCheckout: async (workdir) => {
                 await rm(workdir, { recursive: true, force: true });
-                git(process.cwd(), ["clone", "-q", bare!, workdir]);
-                git(workdir, ["checkout", "-qB", "feature", "origin/feature"]);
+                git(process.cwd(), ["clone", "-q", bare!, workdir], gitEnv);
+                git(workdir, ["checkout", "-qB", "feature", "origin/feature"], gitEnv);
                 return {
                   branch: "feature",
-                  env: { ...process.env, GIT_ALLOW_PROTOCOL: "file" },
+                  env: gitEnv,
                   cleanup: async () => undefined,
                 };
               },
@@ -936,7 +980,7 @@ describe("pi worker ticks", () => {
           () => undefined
         );
         expect(tick).toBe("processed");
-        expect(gitOut(bare!, ["rev-parse", "feature"])).toBe(before);
+        expect(gitOut(bare!, ["rev-parse", "feature"], gitEnv)).toBe(before);
         const row = await store.get(1);
         expect(["skipped", "failed"].includes(row?.state ?? "")).toBe(true);
         expect(`${row?.error ?? ""} ${row?.resultReason ?? ""}`).toMatch(/unresolved|markers|unmerged/i);
@@ -950,7 +994,10 @@ describe("pi worker ticks", () => {
       ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
       async (home, work, bare, seed) => {
         await seedBare(bare!, seed!);
-        const before = gitOut(bare!, ["rev-parse", "feature"]);
+        // Hermetic git env (see `piConflictGitEnv`): same discipline as the
+        // divergent-merge tests above.
+        const gitEnv = piConflictGitEnv();
+        const before = gitOut(bare!, ["rev-parse", "feature"], gitEnv);
         const store = new MemoryReviewJobStore();
         await store.enqueueIssue(makeIssueJob({ mode: "conflict", prNumber: 19, headSha: "abc123" }));
         let sessions = 0;
@@ -995,11 +1042,11 @@ describe("pi worker ticks", () => {
               },
               prepareCheckout: async (workdir) => {
                 await rm(workdir, { recursive: true, force: true });
-                git(process.cwd(), ["clone", "-q", bare!, workdir]);
-                git(workdir, ["checkout", "-qB", "feature", "origin/feature"]);
+                git(process.cwd(), ["clone", "-q", bare!, workdir], gitEnv);
+                git(workdir, ["checkout", "-qB", "feature", "origin/feature"], gitEnv);
                 return {
                   branch: "feature",
-                  env: { ...process.env, GIT_ALLOW_PROTOCOL: "file" },
+                  env: gitEnv,
                   cleanup: async () => undefined,
                 };
               },
@@ -1009,7 +1056,7 @@ describe("pi worker ticks", () => {
         );
         expect(tick).toBe("processed");
         expect(sessions).toBe(0);
-        expect(gitOut(bare!, ["rev-parse", "feature"])).toBe(before);
+        expect(gitOut(bare!, ["rev-parse", "feature"], gitEnv)).toBe(before);
         const row = await store.get(1);
         expect(row?.harnessMode).toBe("pi");
       }
