@@ -301,6 +301,12 @@ export interface Forge extends AttachmentSupport {
   /** Branch protection readable with a write-level token (gate for auto-merge). Throws when unreadable. */
   getBranch?(owner: string, repo: string, branch: string): Promise<BranchProtection>;
   /**
+   * Current head commit SHA of a branch (`GET /repos/{o}/{r}/branches/{b}`).
+   * Separate from `getBranch`, which is the protection reader and carries no
+   * SHA. Throws on 404 or an empty SHA.
+   */
+  getBranchHeadSha?(owner: string, repo: string, branch: string): Promise<string>;
+  /**
    * Compare a head SHA against a base ref (`head...base`). Resolves the
    * number of base commits not reachable from the head (`total_commits`).
    * Gitea only; absent on forges without an equivalent. Throws when unreadable.
@@ -430,6 +436,7 @@ export type IssueApi = Tracker &
     | "getPR"
     | "listOpenPulls"
     | "getBranch"
+    | "getBranchHeadSha"
     | "scheduleAutoMerge"
     | "cancelAutoMerge"
     | "getRepoFile"

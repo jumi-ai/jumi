@@ -479,6 +479,17 @@ export class GiteaAPI {
     return { permission: info.permission, role_name: info.role_name };
   }
 
+  /** Head commit SHA of a branch (`commit.id` on Gitea). Throws on 404 or a missing SHA. */
+  async getBranchHeadSha(owner: string, repo: string, branch: string): Promise<string> {
+    const raw = await this.get<{ commit?: { id?: unknown } }>(
+      `/repos/${this.repoPath(owner, repo)}/branches/${encodeURIComponent(branch)}`
+    );
+    const id = raw?.commit?.id;
+    if (typeof id !== "string" || !id.trim())
+      throw new Error(`branch ${owner}/${repo}@${branch} has no head commit id`);
+    return id.trim();
+  }
+
   /**
    * Branch protection as a write-level token can read it. Used as the
    * fail-closed auto-merge gate: only schedule when the base branch requires

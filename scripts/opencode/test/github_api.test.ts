@@ -1795,3 +1795,25 @@ describe("GithubAPI cancelAutoMerge", () => {
     await expect(api().cancelAutoMerge("owner", "repo", 7)).resolves.toBe(false);
   });
 });
+
+describe("GithubAPI getBranchHeadSha (#1035)", () => {
+  test("reads commit.sha from /branches/{b} and never the protection endpoints", async () => {
+    const urls: string[] = [];
+    globalThis.fetch = (async (url: RequestInfo | URL) => {
+      urls.push(String(url));
+      return Response.json({ name: "main", commit: { sha: " abc123 " } });
+    }) as unknown as typeof fetch;
+    expect(await api().getBranchHeadSha("owner", "repo", "feat/x")).toBe("abc123");
+    expect(urls).toHaveLength(1);
+    expect(urls[0]).toMatch(/\/repos\/owner\/repo\/branches\/feat%2Fx$/);
+  });
+
+  test("throws on 404 and on a missing or empty sha", async () => {
+    globalThis.fetch = (async () => new Response("Not Found", { status: 404 })) as unknown as typeof fetch;
+    await expect(api().getBranchHeadSha("owner", "repo", "main")).rejects.toThrow("404");
+    for (const body of [{ name: "main" }, { commit: {} }, { commit: { sha: "  " } }]) {
+      globalThis.fetch = (async () => Response.json(body)) as unknown as typeof fetch;
+      await expect(api().getBranchHeadSha("owner", "repo", "main")).rejects.toThrow("no head commit sha");
+    }
+  });
+});

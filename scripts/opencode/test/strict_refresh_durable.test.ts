@@ -71,7 +71,8 @@ const policy = {
 function strictApi(pulls: Pull[]) {
   return {
     listOpenPulls: async () => pulls,
-    getBranch: async (_o: string, _r: string, b: string) => ({ protected: true, strict: true, sha: "base-2" }) as never,
+    getBranch: async () => ({ protected: true, strict: true }) as never,
+    getBranchHeadSha: async () => "base-2",
     getRepo: async () => ({
       full_name: "o/r",
       html_url: "https://github.com/o/r",
