@@ -316,32 +316,66 @@ export function decideGithubRateLimitRetry(
 ): GithubRateLimitDecision {
   const prev = parseGithubRateLimitMarker(prevError);
   const count = (prev?.count ?? 0) + 1;
-  const firstHitAt = prev?.firstHitAt ?? nowMs;
-  const elapsed = nowMs - firstHitAt;
-  if (count >= GITHUB_RATE_LIMIT_WAIT_MAX_ATTEMPTS || elapsed >= GITHUB_RATE_LIMIT_WAIT_BUDGET_MS) {
+  // The attempt cap always bounds stated-reset waits too, so a job that
+  // keeps hitting the limit still gives up eventually with the rate-limit
+  // reason. There is no env knob for this bound.
+  if (count >= GITHUB_RATE_LIMIT_WAIT_MAX_ATTEMPTS) {
     return { action: "exhaust", reason: GITHUB_RATE_LIMIT_EXHAUSTED_REASON };
   }
-  const reset = resetAtMs ?? prev?.resetAtMs;
-  let backoff: number;
-  if (waitMs != null && Number.isFinite(waitMs) && waitMs > 0) {
-    backoff = clampGithubRateLimitWaitMs(waitMs) + githubRateLimitJitterMs(waitMs, random);
-  } else if (reset != null && Number.isFinite(reset) && reset > nowMs) {
-    const untilReset = reset - nowMs;
-    backoff = clampGithubRateLimitWaitMs(untilReset) + githubRateLimitJitterMs(untilReset, random);
-  } else {
-    const ladder = ladderBackoffMs(count);
-    backoff = ladder + githubRateLimitJitterMs(ladder, random);
+  const prevReset = prev?.resetAtMs;
+  const prevFinished = prevReset != null && Number.isFinite(prevReset) && nowMs >= prevReset;
+  // A hit after a finished wait (the stored reset has passed) is not the
+  // same wait continuing: the budget window restarts here. Stated waits
+  // never counted against the budget, so dropping the finished stated
+  // interval is exact, not a reset of unstated backoff.
+  const effectiveFirstHitAt = prev == null ? nowMs : prevFinished ? nowMs : prev.firstHitAt;
+  const hasStated =
+    (waitMs != null && Number.isFinite(waitMs) && waitMs > 0) ||
+    (resetAtMs != null && Number.isFinite(resetAtMs) && resetAtMs > nowMs);
+  if (hasStated) {
+    // Time spent waiting for a reset or `retry-after` GitHub actually stated
+    // does not count against the budget: only the attempt cap applies, and
+    // the single-wait clamp (not the budget remainder) bounds this wait.
+    const base = waitMs != null && Number.isFinite(waitMs) && waitMs > 0 ? waitMs : (resetAtMs as number) - nowMs;
+    const backoff = clampGithubRateLimitWaitMs(base) + githubRateLimitJitterMs(base, random);
+    const newReset =
+      resetAtMs != null && Number.isFinite(resetAtMs) && resetAtMs > nowMs
+        ? Math.trunc(resetAtMs)
+        : waitMs != null && Number.isFinite(waitMs) && waitMs > 0
+          ? Math.trunc(nowMs + waitMs)
+          : prevFinished
+            ? undefined
+            : prevReset;
+    const elapsed = Math.max(0, nowMs - effectiveFirstHitAt);
+    const budgetRemainingMs = Math.max(0, GITHUB_RATE_LIMIT_WAIT_BUDGET_MS - elapsed);
+    return {
+      action: "requeue",
+      count,
+      firstHitAt: effectiveFirstHitAt,
+      backoffMs: backoff,
+      marker: encodeGithubRateLimitMarker(count, effectiveFirstHitAt, newReset),
+      ...(newReset != null && Number.isFinite(newReset) ? { resetAtMs: newReset } : {}),
+      budgetRemainingMs,
+    };
   }
+  // No stated reset and no `retry-after`: the bounded ladder budget applies.
+  const elapsed = nowMs - effectiveFirstHitAt;
+  if (elapsed >= GITHUB_RATE_LIMIT_WAIT_BUDGET_MS) {
+    return { action: "exhaust", reason: GITHUB_RATE_LIMIT_EXHAUSTED_REASON };
+  }
+  const ladder = ladderBackoffMs(count);
+  const backoff = ladder + githubRateLimitJitterMs(ladder, random);
   const budgetRemainingMs = Math.max(0, GITHUB_RATE_LIMIT_WAIT_BUDGET_MS - elapsed);
-  // Never overshoot the budget in one wait: cap, and the next hit exhausts.
+  // Never overshoot the budget in one unstated wait: cap, and the next hit exhausts.
   const capped = Math.min(backoff, Math.max(GITHUB_RATE_LIMIT_WAIT_MIN_MS, budgetRemainingMs));
+  const carriedReset = prevFinished ? undefined : prevReset;
   return {
     action: "requeue",
     count,
-    firstHitAt,
+    firstHitAt: effectiveFirstHitAt,
     backoffMs: capped,
-    marker: encodeGithubRateLimitMarker(count, firstHitAt, reset),
-    ...(reset != null && Number.isFinite(reset) ? { resetAtMs: reset } : {}),
+    marker: encodeGithubRateLimitMarker(count, effectiveFirstHitAt, carriedReset),
+    ...(carriedReset != null && Number.isFinite(carriedReset) ? { resetAtMs: carriedReset } : {}),
     budgetRemainingMs,
   };
 }
