@@ -118,6 +118,64 @@ describePg("PgProvenanceStore abandoned intents against real postgres", () => {
       expect(known.status).toBe("known");
     });
 
+    test(`merge-only push carries earlier contributors with no new author (${forge})`, async () => {
+      await reset();
+      await store.confirmPublication({
+        forge,
+        owner: "personal",
+        repo: "server_configuration",
+        prNumber: 7122,
+        branch: "jumi/issue-1-x",
+        headSha: "045efbff",
+        contributors: [{ type: "claude", model: "claude-opus-5", effort: "high" }],
+        publisher: { type: "claude", model: "claude-opus-5", effort: "high" },
+        jobId: 1,
+        jobKey: "implement:personal/server_configuration#1",
+        delivery: "d1",
+        jobKind: "implement",
+      });
+      await store.ensureIntent({
+        forge,
+        owner: "personal",
+        repo: "server_configuration",
+        issueNumber: 1,
+        prNumber: 7122,
+        branch: "jumi/issue-1-x",
+        jobId: 36669,
+        jobKey: "follow-up:personal/server_configuration#7122:045effbb",
+        jobKind: "follow-up",
+        delivery: "d36669",
+      });
+      // Git-only merge: no model author, so the confirm carries an empty
+      // contributor set and inherits the PR's earlier writers.
+      await store.confirmPublication({
+        forge,
+        owner: "personal",
+        repo: "server_configuration",
+        prNumber: 7122,
+        branch: "jumi/issue-1-x",
+        headSha: "045effbb",
+        contributors: [],
+        publisher: null,
+        jobId: 36669,
+        jobKey: "follow-up:personal/server_configuration#7122:045effbb",
+        delivery: "d36669",
+        jobKind: "follow-up",
+      });
+      expect((await store.getIntent(36669))?.status).toBe("confirmed");
+      const lookup = await reopen().lookupForReview({
+        forge,
+        owner: "personal",
+        repo: "server_configuration",
+        prNumber: 7122,
+        headSha: "045effbb",
+        branch: "jumi/issue-1-x",
+      });
+      expect(lookup.status).toBe("known");
+      expect(lookup.contributors).toEqual([{ type: "claude", model: "claude-opus-5", effort: "high" }]);
+      expect(lookup.publisher ?? null).toBeNull();
+    });
+
     test(`live pending still fails closed while stranded heals (${forge})`, async () => {
       await reset();
       await store.ensureIntent({
@@ -356,11 +414,11 @@ describePg("PgProvenanceStore abandoned intents against real postgres", () => {
           jobKind: "follow-up",
           delivery: "d36669",
         });
-        await store.noteIntentRunners(
-          36669,
-          [{ type: "claude", model: "claude-opus-5", effort: "high" }],
-          { type: "claude", model: "claude-opus-5", effort: "high" }
-        );
+        await store.noteIntentRunners(36669, [{ type: "claude", model: "claude-opus-5", effort: "high" }], {
+          type: "claude",
+          model: "claude-opus-5",
+          effort: "high",
+        });
         await sql.unsafe(`INSERT INTO review_jobs (id, state, result_reason) VALUES (36669, 'succeeded', NULL)`);
         expect(
           (
@@ -406,7 +464,9 @@ describePg("PgProvenanceStore abandoned intents against real postgres", () => {
             jobKind: "conflict",
             delivery: `d${jobId}`,
           });
-          await sql.unsafe(`INSERT INTO review_jobs (id, state, result_reason) VALUES (${jobId}, 'succeeded', '${reason}')`);
+          await sql.unsafe(
+            `INSERT INTO review_jobs (id, state, result_reason) VALUES (${jobId}, 'succeeded', '${reason}')`
+          );
         }
         for (const jobId of [700, 701]) {
           expect(

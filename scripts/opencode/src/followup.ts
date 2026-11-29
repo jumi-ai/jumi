@@ -1898,6 +1898,27 @@ async function runMergeOnlyFollowUp(
         }
         throw err instanceof Error ? err : new Error(message);
       }
+      // A git-only merge of the default branch adds no model author: the
+      // new head carries the PR's existing contributors. `confirmPublication`
+      // merges prior contributors for the PR, so an empty collector records
+      // the merge push without attributing a new writer.
+      try {
+        const mergeOnlySha = (
+          await loop.runConfiguredGit(["rev-parse", "HEAD"], { cwd: worktree, env: loop.env })
+        ).trim();
+        await confirmProvenancePublication(
+          opts,
+          {
+            prNumber: pr.number,
+            branch,
+            headSha: mergeOnlySha || pr.head.sha,
+            collector: new ProvenanceCollector(),
+          },
+          log
+        );
+      } catch (err) {
+        log(`merge-only provenance confirm unavailable: ${errorMessage(err)}`);
+      }
       await runtime.destroyRuntimeWorkspace(loop, { pushLanded: true, logger: log });
       return { status: "pushed", prNumber: pr.number, htmlUrl: pr.html_url };
     });

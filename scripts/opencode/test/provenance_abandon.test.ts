@@ -379,6 +379,77 @@ for (const forge of ["gitea", "github"] as const) {
       expect(failed.jobId).toBe(603);
     });
 
+    test("merge-only push carries earlier contributors with no new author", async () => {
+      const store = new MemoryProvenanceStore();
+      // Jumi-written PR: an earlier implement recorded the writer.
+      await store.confirmPublication({
+        forge,
+        owner: "personal",
+        repo: "server_configuration",
+        prNumber: 7122,
+        branch: "jumi/issue-1-x",
+        headSha: "045efbff",
+        contributors: [CLAUDE_OPUS],
+        publisher: CLAUDE_OPUS,
+        jobId: 1,
+        jobKey: "implement:personal/server_configuration#1",
+        delivery: "d1",
+        jobKind: "implement",
+      });
+      // Merge-only follow-up pushes a merge of the default branch: no
+      // model author, so the confirm carries an empty contributor set and
+      // inherits the PR's earlier writers.
+      await store.ensureIntent({
+        forge,
+        owner: "personal",
+        repo: "server_configuration",
+        issueNumber: 1,
+        prNumber: 7122,
+        branch: "jumi/issue-1-x",
+        jobId: 36669,
+        jobKey: "follow-up:personal/server_configuration#7122:045effbb",
+        jobKind: "follow-up",
+        delivery: "d36669",
+      });
+      await store.confirmPublication({
+        forge,
+        owner: "personal",
+        repo: "server_configuration",
+        prNumber: 7122,
+        branch: "jumi/issue-1-x",
+        headSha: "045effbb",
+        contributors: [],
+        publisher: null,
+        jobId: 36669,
+        jobKey: "follow-up:personal/server_configuration#7122:045effbb",
+        delivery: "d36669",
+        jobKind: "follow-up",
+      });
+      expect((await store.getIntent(36669))?.status).toBe("confirmed");
+      const lookup = await store.lookupForReview({
+        forge,
+        owner: "personal",
+        repo: "server_configuration",
+        prNumber: 7122,
+        headSha: "045effbb",
+        branch: "jumi/issue-1-x",
+      });
+      expect(lookup.status).toBe("known");
+      expect(lookup.contributors).toEqual([CLAUDE_OPUS]);
+      expect(lookup.publisher ?? null).toBeNull();
+      const outcome = resolveIndependentReviewers({
+        chain: chain(),
+        provenance: lookup,
+        policy: policy(),
+        headSha: "045effbb",
+      });
+      expect(outcome.kind).toBe("selected");
+      if (outcome.kind === "selected") {
+        expect(outcome.eligible.map((r) => r.name)).toEqual(["grok-review"]);
+        expect(outcome.chosen.name).toBe("grok-review");
+      }
+    });
+
     test("pending refusal names the blocking job id and kind", async () => {
       const store = new MemoryProvenanceStore();
       await store.ensureIntent({
