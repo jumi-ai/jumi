@@ -24,6 +24,7 @@ import {
   type ResourceLoader,
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
+import { PI_PROVIDER_RETRY } from "./pi_profiles.ts";
 
 /** The only Pi tool scripts may use to call other tools. */
 export const PI_CODEMODE_TOOL_NAME = "codemode" as const;
@@ -50,7 +51,7 @@ function createPiCodemodeFactory(): ReturnType<typeof createCodemodeExtension> {
 export function createTrustedPiLoaderWithCodemode(systemPrompt: string): ResourceLoader {
   const settings = SettingsManager.inMemory({
     compaction: { enabled: false },
-    retry: { enabled: false },
+    retry: { enabled: false, provider: { ...PI_PROVIDER_RETRY } },
     enableAnalytics: false,
     enableInstallTelemetry: false,
     packages: [],

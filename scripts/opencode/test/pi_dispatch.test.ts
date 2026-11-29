@@ -17,7 +17,14 @@ import {
   validatePiStartupEnv,
 } from "../src/pi_env.ts";
 import type { PiJobSeams } from "../src/pi_jobs.ts";
-import { piQuotaDecision, piScopeRefusalReason, piSessionToAdapterResult, runPiReviewJob } from "../src/pi_jobs.ts";
+import {
+  decidePiTransientRetry,
+  PiInfraRetryError,
+  piQuotaDecision,
+  piScopeRefusalReason,
+  piSessionToAdapterResult,
+  runPiReviewJob,
+} from "../src/pi_jobs.ts";
 import { PI_GO_MODEL_ID, PI_GO_PROVIDER_ID, postPiGoChatCompletion } from "../src/pi_opencode_go.ts";
 import type { PiProfileCatalog } from "../src/pi_profiles.ts";
 import { loadPiDeployment, piChainForJob, piScopeForRepo, resolvePiDataScope } from "../src/pi_runtime.ts";
@@ -50,12 +57,24 @@ function piDeployment() {
   return { mode: "pi" as const, catalog: goCatalog(), allowlist: ["pi-go-spark"] };
 }
 
-type ScriptStep = { tool: string; args: Record<string, unknown> } | { text: string } | { fetch: string };
+type ScriptStep =
+  | { tool: string; args: Record<string, unknown> }
+  | { text: string }
+  | { fetch: string }
+  | { providerError: { status?: number; errorMessage: string; headers?: Record<string, string> } };
 
 async function makeLoopback(steps: ScriptStep[]) {
   const queue = [...steps];
+  let stickyProviderError: { status?: number; errorMessage: string; headers?: Record<string, string> } | null = null;
   const api = {
-    streamSimple(model: never, _context: never) {
+    streamSimple(
+      model: never,
+      _context: never,
+      streamOptions?: {
+        onResponse?: (response: unknown, responseModel: unknown) => unknown;
+        onErrorResponse?: (response: unknown) => unknown;
+      }
+    ) {
       const stream = createAssistantMessageEventStream();
       queueMicrotask(async () => {
         let next: ScriptStep | { text: string } = { text: "done" };
@@ -68,9 +87,46 @@ async function makeLoopback(steps: ScriptStep[]) {
             await res.text().catch(() => undefined);
           } catch {}
         }
-        next = queue.shift() ?? { text: "done" };
+        next = queue.shift() ?? (stickyProviderError ? { providerError: stickyProviderError } : { text: "done" });
         if ("fetch" in next) {
           stream.end({ role: "assistant", content: [] } as never);
+          return;
+        }
+        if ("providerError" in next) {
+          const spec = (
+            next as { providerError: { status?: number; errorMessage: string; headers?: Record<string, string> } }
+          ).providerError;
+          // Sticky: later turns in the same attempt fail the same way.
+          stickyProviderError = spec;
+          const status = spec.status ?? 429;
+          const headers = new Headers(spec.headers ?? {});
+          try {
+            await streamOptions?.onErrorResponse?.({ status, headers });
+          } catch {}
+          try {
+            await streamOptions?.onResponse?.({ status, headers }, model);
+          } catch {}
+          const msg = {
+            role: "assistant",
+            content: [{ type: "text", text: spec.errorMessage }],
+            api: (model as { api: string }).api,
+            provider: (model as { provider: string }).provider,
+            model: (model as { id: string }).id,
+            usage: {
+              input: 1,
+              output: 1,
+              cacheRead: 0,
+              cacheWrite: 0,
+              totalTokens: 2,
+              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+            },
+            stopReason: "error",
+            errorMessage: spec.errorMessage,
+            timestamp: Date.now(),
+          };
+          stream.push({ type: "start", partial: msg } as never);
+          stream.push({ type: "done", reason: "error", message: msg } as never);
+          stream.end(msg as never);
           return;
         }
         if ("text" in next) {
@@ -399,13 +455,41 @@ describe("pi scope and chain", () => {
     );
   });
 
-  test("session outcomes classify into quota, auth, and provider results", () => {
+  test("session outcomes classify from the provider outcome, never Jumi's strings", () => {
     expect(piSessionToAdapterResult("complete", undefined, "ok").kind).toBe("ok");
-    expect(piSessionToAdapterResult("incomplete", "Go request failed (429): rate limited", "x").kind).toBe("quota");
-    expect(piSessionToAdapterResult("incomplete", "API Error: 401 Unauthorized: bad key", "x").kind).toBe(
-      "auth-expired"
-    );
-    expect(piSessionToAdapterResult("incomplete", "fetch failed", "x").kind).toBe("provider-failure");
+    expect(
+      piSessionToAdapterResult("incomplete", "Incomplete review: provider error", "x", {
+        stopReason: "error",
+        errorMessage: "FreeUsageLimitError: Free usage exceeded",
+        status: 429,
+      }).kind
+    ).toBe("quota");
+    expect(
+      piSessionToAdapterResult("incomplete", "Incomplete review: provider error", "x", {
+        stopReason: "error",
+        errorMessage: "API Error: 401 Unauthorized: bad key",
+        status: 401,
+      }).kind
+    ).toBe("auth-expired");
+    // A bare transient 429 (the incident: no limit markers) is transient, never a quota hold.
+    const bare429 = piSessionToAdapterResult("incomplete", "Incomplete worker: provider error", "x", {
+      stopReason: "error",
+      errorMessage: "The inference request failed.",
+      status: 429,
+    });
+    expect(bare429.kind).toBe("provider-failure");
+    expect(bare429.retryable).toBe(true);
+    const rateLimited = piSessionToAdapterResult("incomplete", "r", "x", {
+      stopReason: "error",
+      errorMessage: "Rate limit exceeded, retry in 5s",
+      status: 429,
+    });
+    expect(rateLimited.kind).toBe("provider-failure");
+    expect(rateLimited.retryable).toBe(true);
+    // No provider signal (harness-side incomplete) stays a terminal failure, not quota.
+    const noSignal = piSessionToAdapterResult("incomplete", "Incomplete review: no verdict", "x");
+    expect(noSignal.kind).toBe("provider-failure");
+    expect(noSignal.retryable).toBe(false);
     expect(piQuotaDecision(null, 1_000).action).toBe("throw");
   });
 });
@@ -571,118 +655,171 @@ describe("pi review tick", () => {
 
   test("loopback quota requeues with a quota stamp and no legacy fallback", async () => {
     allowUnsandboxed();
-    const server = Bun.serve({
-      hostname: "127.0.0.1",
-      port: 0,
-      fetch: () => new Response("rate limited", { status: 429 }),
-    });
-    try {
-      await withTempDirs(["jumi-pi-work-"], async (workdir) => {
-        const checkout = join(workdir!, "checkout");
-        await Bun.write(join(checkout, "src", "demo.ts"), "old\n");
-        const store = new MemoryReviewJobStore();
-        await store.enqueue(makeJob());
-        let legacyRan = 0;
-        const api = makeReviewApi({
-          getRepo: async () => ({
-            name: "demo",
-            full_name: "kirmanak/demo",
-            html_url: "https://gitea.example/kirmanak/demo",
-            clone_url: "https://gitea.example/kirmanak/demo.git",
-            default_branch: "main",
-            owner: { login: "kirmanak" },
-            private: false,
-          }),
-          getPRFiles: async () => [makeFile()],
-          listCommitStatuses: async () => [{ id: 1, context: "build", status: "success" }],
-        });
-        const config = makeConfig({ workdir: workdir!, home: workdir!, harnessMode: "pi" });
-        const tick = await processEngineTick(
-          store,
-          config,
-          api as unknown as ReviewApi,
-          "engine-1",
-          {
-            engine: async () => {
-              legacyRan++;
-              throw new Error("must not spawn legacy on pi");
-            },
-            piDeployment: piDeployment(),
-            piSeams: {
-              ...loopbackSeams([{ fetch: `http://127.0.0.1:${server.port}/quota` }]),
-              workdirForReview: checkout,
-            },
-          },
-          () => undefined
-        );
-        expect(tick).toBe("processed");
-        expect(legacyRan).toBe(0);
-        const row = await store.get(1);
-        expect(row?.state).toBe("queued");
-        expect(row?.harnessMode).toBe("pi");
-        expect(row?.piOutcome).toBe("quota");
+    await withTempDirs(["jumi-pi-work-"], async (workdir) => {
+      const checkout = join(workdir!, "checkout");
+      await Bun.write(join(checkout, "src", "demo.ts"), "old\n");
+      const store = new MemoryReviewJobStore();
+      await store.enqueue(makeJob());
+      let legacyRan = 0;
+      const api = makeReviewApi({
+        getRepo: async () => ({
+          name: "demo",
+          full_name: "kirmanak/demo",
+          html_url: "https://gitea.example/kirmanak/demo",
+          clone_url: "https://gitea.example/kirmanak/demo.git",
+          default_branch: "main",
+          owner: { login: "kirmanak" },
+          private: false,
+        }),
+        getPRFiles: async () => [makeFile()],
+        listCommitStatuses: async () => [{ id: 1, context: "build", status: "success" }],
       });
-    } finally {
-      server.stop(true);
-    }
+      const config = makeConfig({ workdir: workdir!, home: workdir!, harnessMode: "pi" });
+      const tick = await processEngineTick(
+        store,
+        config,
+        api as unknown as ReviewApi,
+        "engine-1",
+        {
+          engine: async () => {
+            legacyRan++;
+            throw new Error("must not spawn legacy on pi");
+          },
+          piDeployment: piDeployment(),
+          piSeams: {
+            ...loopbackSeams([
+              {
+                providerError: {
+                  status: 429,
+                  errorMessage: "FreeUsageLimitError: Free usage exceeded",
+                  headers: { "retry-after": "120" },
+                },
+              },
+            ]),
+            workdirForReview: checkout,
+          },
+        },
+        () => undefined
+      );
+      expect(tick).toBe("processed");
+      expect(legacyRan).toBe(0);
+      const row = await store.get(1);
+      expect(row?.state).toBe("queued");
+      expect(row?.harnessMode).toBe("pi");
+      expect(row?.piOutcome).toBe("quota");
+    });
   });
 
   test("loopback auth failure records an auth stamp and never falls back", async () => {
     allowUnsandboxed();
-    const server = Bun.serve({
-      hostname: "127.0.0.1",
-      port: 0,
-      fetch: () => new Response("bad key", { status: 401 }),
-    });
-    try {
-      await withTempDirs(["jumi-pi-work-"], async (workdir) => {
-        const checkout = join(workdir!, "checkout");
-        await Bun.write(join(checkout, "src", "demo.ts"), "old\n");
-        const store = new MemoryReviewJobStore();
-        await store.enqueue(makeJob());
-        let legacyRan = 0;
-        const api = makeReviewApi({
-          getRepo: async () => ({
-            name: "demo",
-            full_name: "kirmanak/demo",
-            html_url: "https://gitea.example/kirmanak/demo",
-            clone_url: "https://gitea.example/kirmanak/demo.git",
-            default_branch: "main",
-            owner: { login: "kirmanak" },
-            private: false,
-          }),
-          getPRFiles: async () => [makeFile()],
-          listCommitStatuses: async () => [{ id: 1, context: "build", status: "success" }],
-        });
-        const config = makeConfig({ workdir: workdir!, home: workdir!, harnessMode: "pi" });
-        const tick = await processEngineTick(
-          store,
-          config,
-          api as unknown as ReviewApi,
-          "engine-1",
-          {
-            engine: async () => {
-              legacyRan++;
-              throw new Error("must not spawn legacy on pi");
-            },
-            piDeployment: piDeployment(),
-            piSeams: {
-              ...loopbackSeams([{ fetch: `http://127.0.0.1:${server.port}/auth` }]),
-              workdirForReview: checkout,
-            },
-          },
-          () => undefined
-        );
-        expect(tick).toBe("processed");
-        expect(legacyRan).toBe(0);
-        const row = await store.get(1);
-        expect(row?.state).toBe("failed");
-        expect(row?.harnessMode).toBe("pi");
-        expect(row?.piOutcome).toBe("auth-expired");
+    await withTempDirs(["jumi-pi-work-"], async (workdir) => {
+      const checkout = join(workdir!, "checkout");
+      await Bun.write(join(checkout, "src", "demo.ts"), "old\n");
+      const store = new MemoryReviewJobStore();
+      await store.enqueue(makeJob());
+      let legacyRan = 0;
+      const api = makeReviewApi({
+        getRepo: async () => ({
+          name: "demo",
+          full_name: "kirmanak/demo",
+          html_url: "https://gitea.example/kirmanak/demo",
+          clone_url: "https://gitea.example/kirmanak/demo.git",
+          default_branch: "main",
+          owner: { login: "kirmanak" },
+          private: false,
+        }),
+        getPRFiles: async () => [makeFile()],
+        listCommitStatuses: async () => [{ id: 1, context: "build", status: "success" }],
       });
-    } finally {
-      server.stop(true);
-    }
+      const config = makeConfig({ workdir: workdir!, home: workdir!, harnessMode: "pi" });
+      const tick = await processEngineTick(
+        store,
+        config,
+        api as unknown as ReviewApi,
+        "engine-1",
+        {
+          engine: async () => {
+            legacyRan++;
+            throw new Error("must not spawn legacy on pi");
+          },
+          piDeployment: piDeployment(),
+          piSeams: {
+            ...loopbackSeams([
+              {
+                providerError: { status: 401, errorMessage: "API Error: 401 Unauthorized: bad key" },
+              },
+            ]),
+            workdirForReview: checkout,
+          },
+        },
+        () => undefined
+      );
+      expect(tick).toBe("processed");
+      expect(legacyRan).toBe(0);
+      const row = await store.get(1);
+      expect(row?.state).toBe("failed");
+      expect(row?.harnessMode).toBe("pi");
+      expect(row?.piOutcome).toBe("auth-expired");
+    });
+  });
+
+  test("loopback bare 429 retries on the infra ladder, never a quota hold", async () => {
+    allowUnsandboxed();
+    await withTempDirs(["jumi-pi-work-"], async (workdir) => {
+      const checkout = join(workdir!, "checkout");
+      await Bun.write(join(checkout, "src", "demo.ts"), "old\n");
+      const store = new MemoryReviewJobStore();
+      await store.enqueue(makeJob());
+      let legacyRan = 0;
+      const api = makeReviewApi({
+        getRepo: async () => ({
+          name: "demo",
+          full_name: "kirmanak/demo",
+          html_url: "https://gitea.example/kirmanak/demo",
+          clone_url: "https://gitea.example/kirmanak/demo.git",
+          default_branch: "main",
+          owner: { login: "kirmanak" },
+          private: false,
+        }),
+        getPRFiles: async () => [makeFile()],
+        listCommitStatuses: async () => [{ id: 1, context: "build", status: "success" }],
+      });
+      const config = makeConfig({ workdir: workdir!, home: workdir!, harnessMode: "pi" });
+      const lines: string[] = [];
+      const tick = await processEngineTick(
+        store,
+        config,
+        api as unknown as ReviewApi,
+        "engine-1",
+        {
+          engine: async () => {
+            legacyRan++;
+            throw new Error("must not spawn legacy on pi");
+          },
+          piDeployment: piDeployment(),
+          piSeams: {
+            // The incident shape: a single transient 429 with no limit
+            // markers and no stated reset. Must not hold the role.
+            ...loopbackSeams([{ providerError: { status: 429, errorMessage: "The inference request failed." } }]),
+            workdirForReview: checkout,
+          },
+        },
+        (message) => lines.push(String(message))
+      );
+      expect(tick).toBe("processed");
+      expect(legacyRan).toBe(0);
+      const row = await store.get(1);
+      expect(row?.state).toBe("queued");
+      expect(row?.harnessMode).toBe("pi");
+      expect(row?.piOutcome).toBe("provider-failure");
+      expect(row?.error ?? "").toMatch(/^infra-retry:/);
+      expect(row?.error ?? "").not.toContain("quota-wait:");
+      const diag = lines.filter((line) => line.includes("[diag] pi review attempt"));
+      expect(diag).toHaveLength(1);
+      expect(diag[0]).toContain("route=pi-go-spark");
+      expect(diag[0]).toContain("providerStatus=429");
+      expect(diag[0]).toContain("stop=error");
+    });
   });
 });
 
@@ -1382,6 +1519,301 @@ describe("pi worker ticks", () => {
         const row = await store.get(1);
         expect(row?.harnessMode).toBe("pi");
         expect(row?.piOutcome).toBe("ok");
+      }
+    );
+  });
+
+  test("pi follow-up prompt carries failing CI checks and the log tail", async () => {
+    allowUnsandboxed();
+    await withTempDirs(
+      ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
+      async (home, work, bare, seed) => {
+        await seedBare(bare!, seed!);
+        const store = new MemoryReviewJobStore();
+        await store.enqueueIssue(
+          makeIssueJob({
+            mode: "follow-up",
+            prNumber: 19,
+            headSha: "abc123",
+            trigger: { event: "comment", commentId: 101, sender: "alice", body: "please fix" },
+          })
+        );
+        const api = makeIssueApi({
+          getRepo: async () => ({
+            name: "demo",
+            full_name: "kirmanak/demo",
+            html_url: "https://gitea.example/kirmanak/demo",
+            clone_url: "https://gitea.example/kirmanak/demo.git",
+            default_branch: "main",
+            owner: { login: "kirmanak" },
+            private: false,
+          }),
+          getPR: async () => ({
+            number: 19,
+            title: "t",
+            body: "b",
+            state: "open",
+            html_url: "https://gitea.example/kirmanak/demo/pulls/19",
+            user: { login: "alice" },
+            head: { ref: "feature", sha: "abc123", repo: { full_name: "kirmanak/demo", clone_url: "x" } },
+            base: { ref: "main", sha: "basesha" },
+            merged: false,
+            created_at: "",
+            updated_at: "",
+          }),
+          listIssueComments: async () => [],
+          listPullReviews: async () => [],
+          listPullReviewComments: async () => [],
+          getCollaboratorPermission: async () => ({ permission: "write", role_name: "write" }),
+          listCommitStatuses: async (_owner: string, _repo: string, sha: string) =>
+            String(sha) === "abc123"
+              ? [{ id: 1, context: "checks", status: "failure" }]
+              : [{ id: 2, context: "checks", status: "success" }],
+          listCheckRuns: async () => [],
+          listActionJobs: async (_owner: string, _repo: string, filter?: unknown) =>
+            (filter as { headSha?: string } | undefined)?.headSha === "abc123"
+              ? [{ id: 9, name: "checks", head_sha: "abc123", status: "completed", conclusion: "failure" }]
+              : [],
+          getActionJobLogs: async () => "##[error]boom tail",
+        });
+        let captured = "";
+        const config = makeWorkerConfig({ workdir: work!, home: home!, harnessMode: "pi" });
+        const tick = await processWorkerTick(
+          store,
+          config,
+          api as unknown as IssueApi,
+          "worker-1",
+          {
+            piDeployment: piDeployment(),
+            piSeams: {
+              ...loopbackSeams([{ tool: "jumi_no_changes", args: { reason: "nothing" } }]),
+              onWorkerPrompt: (prompt) => {
+                captured = prompt;
+              },
+              prepareCheckout: async (workdir) => {
+                await rm(workdir, { recursive: true, force: true });
+                git(process.cwd(), ["clone", "-q", bare!, workdir]);
+                git(workdir, ["checkout", "-qB", "feature", "origin/feature"]);
+                return {
+                  branch: "feature",
+                  env: { ...process.env, GIT_ALLOW_PROTOCOL: "file" },
+                  cleanup: async () => undefined,
+                };
+              },
+            },
+          },
+          () => undefined
+        );
+        expect(tick).toBe("processed");
+        expect(captured).toContain("checks");
+        expect(captured).toContain("boom tail");
+        expect(captured).toContain("green on base");
+      }
+    );
+  });
+
+  test("pi follow-up red CI reruns once and then reports stuck, never silent no-changes", async () => {
+    allowUnsandboxed();
+    await withTempDirs(
+      ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
+      async (home, work, bare, seed) => {
+        await seedBare(bare!, seed!);
+        const redCiApi = () =>
+          makeIssueApi({
+            getRepo: async () => ({
+              name: "demo",
+              full_name: "kirmanak/demo",
+              html_url: "https://gitea.example/kirmanak/demo",
+              clone_url: "https://gitea.example/kirmanak/demo.git",
+              default_branch: "main",
+              owner: { login: "kirmanak" },
+              private: false,
+            }),
+            getPR: async () => ({
+              number: 19,
+              title: "t",
+              body: "b",
+              state: "open",
+              html_url: "https://gitea.example/kirmanak/demo/pulls/19",
+              user: { login: "alice" },
+              head: { ref: "feature", sha: "abc123", repo: { full_name: "kirmanak/demo", clone_url: "x" } },
+              base: { ref: "main", sha: "basesha" },
+              merged: false,
+              created_at: "",
+              updated_at: "",
+            }),
+            listIssueComments: async () => [],
+            listPullReviews: async () => [],
+            listPullReviewComments: async () => [],
+            getCollaboratorPermission: async () => ({ permission: "write", role_name: "write" }),
+            listCommitStatuses: async (_owner: string, _repo: string, sha: string) =>
+              String(sha) === "abc123"
+                ? [{ id: 1, context: "checks", status: "failure" }]
+                : [{ id: 2, context: "checks", status: "success" }],
+            listCheckRuns: async () => [],
+            listActionJobs: async (_owner: string, _repo: string, filter?: unknown) =>
+              (filter as { headSha?: string } | undefined)?.headSha === "abc123"
+                ? [{ id: 9, name: "checks", head_sha: "abc123", status: "completed", conclusion: "failure" }]
+                : [],
+            getActionJobLogs: async () => "##[error]boom tail",
+            rerunActionJob: async () => undefined,
+          });
+        const runNoChangesOnce = async () => {
+          const store = new MemoryReviewJobStore();
+          await store.enqueueIssue(
+            makeIssueJob({
+              mode: "follow-up",
+              prNumber: 19,
+              headSha: "abc123",
+              trigger: { event: "comment", commentId: 101, sender: "alice", body: "please fix" },
+            })
+          );
+          const api = redCiApi();
+          const config = makeWorkerConfig({ workdir: work!, home: home!, harnessMode: "pi" });
+          const tick = await processWorkerTick(
+            store,
+            config,
+            api as unknown as IssueApi,
+            "worker-1",
+            {
+              piDeployment: piDeployment(),
+              piSeams: {
+                ...loopbackSeams([{ tool: "jumi_no_changes", args: { reason: "nothing to do" } }]),
+                prepareCheckout: async (workdir) => {
+                  await rm(workdir, { recursive: true, force: true });
+                  git(process.cwd(), ["clone", "-q", bare!, workdir]);
+                  git(workdir, ["checkout", "-qB", "feature", "origin/feature"]);
+                  return {
+                    branch: "feature",
+                    env: { ...process.env, GIT_ALLOW_PROTOCOL: "file" },
+                    cleanup: async () => undefined,
+                  };
+                },
+              },
+            },
+            () => undefined
+          );
+          expect(tick).toBe("processed");
+          return api;
+        };
+        const firstApi = await runNoChangesOnce();
+        expect(firstApi.callsTo("rerunActionJob")).toHaveLength(1);
+        const firstSticky = [...firstApi.callsTo("createIssueComment"), ...firstApi.callsTo("updateIssueComment")]
+          .map((call) => String(call.args[call.args.length - 1] ?? ""))
+          .join("\n");
+        expect(firstSticky).toContain("Automatic rerun 1/1");
+        expect(firstSticky).not.toContain("stuck:");
+        const secondApi = await runNoChangesOnce();
+        expect(secondApi.callsTo("rerunActionJob")).toHaveLength(0);
+        const secondSticky = [...secondApi.callsTo("createIssueComment"), ...secondApi.callsTo("updateIssueComment")]
+          .map((call) => String(call.args[call.args.length - 1] ?? ""))
+          .join("\n");
+        expect(secondSticky).toContain("already happened");
+        expect(secondSticky).toContain("stuck:");
+        expect(secondSticky).toContain("attributable to");
+      }
+    );
+  });
+
+  test("pi follow-up snapshot failure on a red head never sits as silent no-changes", async () => {
+    allowUnsandboxed();
+    await withTempDirs(
+      ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
+      async (home, work, bare, seed) => {
+        await seedBare(bare!, seed!);
+        const store = new MemoryReviewJobStore();
+        await store.enqueueIssue(
+          makeIssueJob({
+            mode: "follow-up",
+            prNumber: 19,
+            headSha: "abc123",
+            trigger: { event: "comment", commentId: 101, sender: "alice", body: "please fix" },
+          })
+        );
+        const api = makeIssueApi({
+          getRepo: async () => ({
+            name: "demo",
+            full_name: "kirmanak/demo",
+            html_url: "https://gitea.example/kirmanak/demo",
+            clone_url: "https://gitea.example/kirmanak/demo.git",
+            default_branch: "main",
+            owner: { login: "kirmanak" },
+            private: false,
+          }),
+          getPR: async () => ({
+            number: 19,
+            title: "t",
+            body: "b",
+            state: "open",
+            html_url: "https://gitea.example/kirmanak/demo/pulls/19",
+            user: { login: "alice" },
+            head: { ref: "feature", sha: "abc123", repo: { full_name: "kirmanak/demo", clone_url: "x" } },
+            base: { ref: "main", sha: "basesha" },
+            merged: false,
+            created_at: "",
+            updated_at: "",
+          }),
+          // Snapshot read fails while the head stays red: fail-closed must
+          // retry instead of running blind and sitting as silent no-changes.
+          listIssueComments: async () => {
+            throw new Error("forge unavailable for snapshot");
+          },
+          listPullReviews: async () => [],
+          listPullReviewComments: async () => [],
+          getCollaboratorPermission: async () => ({ permission: "write", role_name: "write" }),
+          listCommitStatuses: async (_owner: string, _repo: string, sha: string) =>
+            String(sha) === "abc123"
+              ? [{ id: 1, context: "checks", status: "failure" }]
+              : [{ id: 2, context: "checks", status: "success" }],
+          listCheckRuns: async () => [],
+          listActionJobs: async (_owner: string, _repo: string, filter?: unknown) =>
+            (filter as { headSha?: string } | undefined)?.headSha === "abc123"
+              ? [{ id: 9, name: "checks", head_sha: "abc123", status: "completed", conclusion: "failure" }]
+              : [],
+          getActionJobLogs: async () => "##[error]boom tail",
+        });
+        let prompted = false;
+        const config = makeWorkerConfig({ workdir: work!, home: home!, harnessMode: "pi" });
+        const tick = await processWorkerTick(
+          store,
+          config,
+          api as unknown as IssueApi,
+          "worker-1",
+          {
+            piDeployment: piDeployment(),
+            piSeams: {
+              ...loopbackSeams([{ tool: "jumi_no_changes", args: { reason: "nothing to do" } }]),
+              onWorkerPrompt: () => {
+                prompted = true;
+              },
+              prepareCheckout: async (workdir) => {
+                await rm(workdir, { recursive: true, force: true });
+                git(process.cwd(), ["clone", "-q", bare!, workdir]);
+                git(workdir, ["checkout", "-qB", "feature", "origin/feature"]);
+                return {
+                  branch: "feature",
+                  env: { ...process.env, GIT_ALLOW_PROTOCOL: "file" },
+                  cleanup: async () => undefined,
+                };
+              },
+            },
+          },
+          () => undefined
+        );
+        expect(tick).toBe("processed");
+        // Fail-closed: the blind session never runs, so no silent no-changes
+        // settlement and no red-CI rerun/stuck either; the lease expires for
+        // a retry instead of publishing a terminal result.
+        expect(prompted).toBe(false);
+        const row = await store.get(1);
+        expect(row?.state).toBe("leased");
+        expect(row?.state).not.toBe("succeeded");
+        expect(row?.state).not.toBe("skipped");
+        const stickies = [...api.callsTo("createIssueComment"), ...api.callsTo("updateIssueComment")]
+          .map((call) => String(call.args[call.args.length - 1] ?? ""))
+          .join("\n");
+        expect(stickies).not.toContain("No changes");
+        expect(api.callsTo("rerunActionJob")).toHaveLength(0);
       }
     );
   });
@@ -2252,5 +2684,55 @@ describe("pi worker engine-scratch guard", () => {
         expect(api.callsTo("createPullRequest")).toHaveLength(0);
       }
     );
+  });
+});
+
+describe("pi transient retry decisions", () => {
+  test("fresh transient 429 rides the infra ladder with the stamp and no hold", () => {
+    const decision = decidePiTransientRetry(
+      null,
+      1_000,
+      {
+        kind: "provider-failure",
+        message: "The inference request failed.",
+        retryable: true,
+        providerStatus: 429,
+        retryAfterMs: 45_000,
+      },
+      "pi review failed: The inference request failed."
+    );
+    expect(decision.action).toBe("infra-throw");
+    if (decision.action !== "infra-throw") throw new Error("expected infra-throw");
+    expect(decision.error).toBeInstanceOf(PiInfraRetryError);
+    expect(decision.error.infra).toBe(true);
+    expect(decision.error.retryAfterMs).toBe(45_000);
+    expect(decision.error.piAttempt).toBeUndefined();
+  });
+
+  test("infra exhaustion stays terminal, including for a 429: never a role hold", () => {
+    // Eight consecutive infra retries exhaust the ladder.
+    const exhausted = "infra-retry:8:1000";
+    const bare429 = decidePiTransientRetry(
+      exhausted,
+      2_000,
+      { kind: "provider-failure", message: "busy", retryable: true, providerStatus: 429 },
+      "pi worker failed: busy"
+    );
+    expect(bare429.action).toBe("terminal");
+    const terminal = decidePiTransientRetry(
+      exhausted,
+      2_000,
+      { kind: "provider-failure", message: "boom", retryable: true, providerStatus: 503 },
+      "pi worker failed: boom"
+    );
+    expect(terminal.action).toBe("terminal");
+  });
+
+  test("stated Retry-After raises the infra floor, capped at 60s", async () => {
+    const { decideInfraRetry, INFRA_RETRY_AFTER_MAX_MS } = await import("../src/infra.ts");
+    expect(INFRA_RETRY_AFTER_MAX_MS).toBe(60_000);
+    expect(decideInfraRetry(null, 1_000, 45_000)).toMatchObject({ action: "requeue", backoffMs: 45_000 });
+    expect(decideInfraRetry(null, 1_000, 600_000)).toMatchObject({ action: "requeue", backoffMs: 60_000 });
+    expect(decideInfraRetry(null, 1_000)).toMatchObject({ action: "requeue", backoffMs: 2_000 });
   });
 });
