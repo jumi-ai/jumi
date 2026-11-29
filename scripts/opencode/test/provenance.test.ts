@@ -550,6 +550,91 @@ describe("MemoryProvenanceStore", () => {
     expect(review.status).toBe("unknown");
   });
 
+  test("terminal succeeded from an older head still blocks (confirm may have failed after a push)", async () => {
+    const store = new MemoryProvenanceStore();
+    // A push that landed but whose ledger confirm write failed leaves the
+    // intent `pending` while the worker publishes `succeeded`. Healing that
+    // row as `unknown` would let independent review use the ordinary chain
+    // and select the writer's own family, so it must keep blocking.
+    store.setJobLookup(async (jobId) => (jobId === 84 ? { state: "succeeded", headSha: "oldHead" } : undefined));
+    await store.ensureIntent({
+      forge: "gitea",
+      owner: "kirmanak",
+      repo: "demo",
+      issueNumber: 12,
+      prNumber: 7,
+      branch: "jumi/issue-12-a",
+      jobId: 84,
+      jobKey: "follow-up:kirmanak/demo#7:old",
+      jobKind: "follow-up",
+      delivery: "d84",
+    });
+    const review = await store.lookupForReview({
+      forge: "gitea",
+      owner: "kirmanak",
+      repo: "demo",
+      prNumber: 7,
+      headSha: "newHead",
+      branch: "jumi/issue-12-a",
+    });
+    expect(review.status).toBe("pending");
+  });
+
+  test("terminal succeeded on the reviewed head does not block (no-push up-to-date/stuck)", async () => {
+    const store = new MemoryProvenanceStore();
+    // Conflict `up-to-date`/`stuck` exits publish `succeeded` without a push
+    // and settle their intents as `abandoned`; a row stranded before that
+    // settlement (job started on H, review on H) provably produced nothing.
+    store.setJobLookup(async (jobId) => (jobId === 85 ? { state: "succeeded", headSha: "sameHead" } : undefined));
+    await store.ensureIntent({
+      forge: "gitea",
+      owner: "kirmanak",
+      repo: "demo",
+      issueNumber: 12,
+      prNumber: 7,
+      branch: "jumi/issue-12-a",
+      jobId: 85,
+      jobKey: "conflict:kirmanak/demo#7:same",
+      jobKind: "conflict",
+      delivery: "d85",
+    });
+    const review = await store.lookupForReview({
+      forge: "gitea",
+      owner: "kirmanak",
+      repo: "demo",
+      prNumber: 7,
+      headSha: "sameHead",
+      branch: "jumi/issue-12-a",
+    });
+    expect(review.status).toBe("unknown");
+  });
+
+  test("terminal failed jobs with a pending intent stay fail-closed", async () => {
+    const store = new MemoryProvenanceStore();
+    store.setJobLookup(async (jobId) => (jobId === 86 ? { state: "failed", headSha: "oldHead" } : undefined));
+    await store.ensureIntent({
+      forge: "gitea",
+      owner: "kirmanak",
+      repo: "demo",
+      issueNumber: 12,
+      prNumber: 7,
+      branch: "jumi/issue-12-a",
+      jobId: 86,
+      jobKey: "follow-up:kirmanak/demo#7:old",
+      jobKind: "follow-up",
+      delivery: "d86",
+    });
+    const review = await store.lookupForReview({
+      forge: "gitea",
+      owner: "kirmanak",
+      repo: "demo",
+      prNumber: 7,
+      headSha: "newHead",
+      branch: "jumi/issue-12-a",
+    });
+    expect(review.status).toBe("pending");
+  });
+
   test("failed intents keep their fail-closed meaning", async () => {
     const store = new MemoryProvenanceStore();
     store.setJobLookup(async (jobId) => (jobId === 83 ? { state: "succeeded", headSha: "oldHead" } : undefined));

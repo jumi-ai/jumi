@@ -2,14 +2,17 @@
  * Provenance review gating: which publication intents may block a review.
  *
  * Split from `provenance.ts` for the file-size ratchet. A pending intent can
- * only explain a head its job could have produced: the job must still be in
- * flight and must not have started from the reviewed head. Terminal jobs
- * never block; a job that started on H can't have produced H. Failed intents
- * keep their fail-closed meaning.
+ * only explain a head its job could have produced: the job must not have
+ * started from the reviewed head (a job that started on H can't have
+ * produced H). Terminal `skipped`/`cancelled` jobs definitively pushed
+ * nothing and never block. Terminal `succeeded` may follow a landed push
+ * whose ledger confirm failed, so it keeps blocking unless the job started
+ * on the reviewed head. Failed intents and unknown job states keep their
+ * fail-closed meaning.
  */
 import type { IntentRecord, ProvenanceLookup } from "./provenance.ts";
 
-/** Minimal job state for provenance gating: terminal jobs never block a review. */
+/** Minimal job state for provenance gating: only no-push terminals never block. */
 export interface ProvenanceJobState {
   state: string;
   headSha?: string;
@@ -94,12 +97,31 @@ async function pendingIntentExplainsHead(
     return true;
   }
   // No ledger row: fail closed and keep the refusal (existing store-only
-  // tests create intents without jobs). Terminal rows never block.
+  // tests create intents without jobs).
   if (!job) return true;
-  if (!isInFlightJobState(job.state)) return false;
   const started = (job.headSha ?? "").trim().toLowerCase();
   const reviewed = (reviewedHead ?? "").trim().toLowerCase();
-  if (started && reviewed && started === reviewed) return false;
+  const startedOnReviewedHead = Boolean(started && reviewed && started === reviewed);
+  if (isInFlightJobState(job.state)) {
+    // A job that started on H can't have produced H.
+    if (startedOnReviewedHead) return false;
+    return true;
+  }
+  // No-push terminals healed: `skipped`/`cancelled` publish no commit, so a
+  // still-`pending` intent from such a job (abandon write lost, or a row
+  // stranded before the abandon settlement) can never explain any head.
+  if (job.state === "skipped" || job.state === "cancelled") return false;
+  if (job.state === "succeeded") {
+    // `succeeded` covers both landed pushes (`pushed`/`pr`) and no-push
+    // exits (`up-to-date`/`stuck`): every push path leaves the intent
+    // `pending` when the ledger confirm write fails, and the worker then
+    // publishes `succeeded`. Only a job that started on the reviewed head
+    // provably produced nothing new; any other `succeeded` row may have
+    // landed the reviewed head without confirming, so it keeps blocking.
+    if (startedOnReviewedHead) return false;
+    return true;
+  }
+  // `failed` and unknown states fail closed: the push may have landed.
   return true;
 }
 
