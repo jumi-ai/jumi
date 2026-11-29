@@ -1197,8 +1197,19 @@ export async function processWorkerTick(
       });
       if (fenced) return fenced;
     }
+    // `up-to-date`/`stuck` settle the ledger as `succeeded` (the run itself
+    // succeeded) but published nothing: record the outcome as the ledger
+    // reason so stranded-pending healing can tell them apart from real
+    // pushes, which settle as `succeeded` with no reason. `no-changes`
+    // already settles as `skipped` with its own reason.
     const reason =
-      result.status === "no-changes" ? "no-changes" : result.status === "skipped" ? result.reason : undefined;
+      result.status === "no-changes"
+        ? "no-changes"
+        : result.status === "skipped"
+          ? result.reason
+          : result.status === "up-to-date" || result.status === "stuck"
+            ? result.status
+            : undefined;
     const latchReason = skipLatchReasonFromResult(result);
     if (latchReason) {
       await store.setIssueSkipReason(job.owner, job.repo, job.issueNumber, latchReason);

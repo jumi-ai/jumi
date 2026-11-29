@@ -182,7 +182,7 @@ describePg("PgProvenanceStore abandoned intents against real postgres", () => {
     test(`migrate heals stranded pending from a terminal ledger row (${forge})`, async () => {
       await reset();
       await sql.unsafe(
-        `CREATE TABLE review_jobs (id BIGINT PRIMARY KEY, state TEXT NOT NULL CHECK (state IN ('queued','leased','succeeded','skipped','failed','cancelled')))`
+        `CREATE TABLE review_jobs (id BIGINT PRIMARY KEY, state TEXT NOT NULL CHECK (state IN ('queued','leased','succeeded','skipped','failed','cancelled')), result_reason TEXT)`
       );
       try {
         await store.ensureIntent({
@@ -318,16 +318,32 @@ describePg("PgProvenanceStore abandoned intents against real postgres", () => {
       expect(failed.jobId).toBe(603);
     });
 
-    test(`succeeded ledger row never heals a pending intent (${forge})`, async () => {
+    test(`succeeded ledger row with a push and no confirm stays pending (${forge})`, async () => {
       await reset();
       await sql.unsafe(
-        `CREATE TABLE review_jobs (id BIGINT PRIMARY KEY, state TEXT NOT NULL CHECK (state IN ('queued','leased','succeeded','skipped','failed','cancelled')))`
+        `CREATE TABLE review_jobs (id BIGINT PRIMARY KEY, state TEXT NOT NULL CHECK (state IN ('queued','leased','succeeded','skipped','failed','cancelled')), result_reason TEXT)`
       );
       try {
         // A pushed head whose confirm failed transiently settles to ledger
-        // `succeeded` while its intent stays `pending`. Healing `succeeded`
-        // by ledger state alone would erase the pushed writer (head goes
-        // `pending` to `unknown`), so lookup and migrate must fail closed.
+        // `succeeded` with no reason while its intent stays `pending`.
+        // Healing it would erase a pushed writer (head goes `pending` to
+        // `unknown`), so lookup and migrate must fail closed. Realistic
+        // fixture: the PR already has a Jumi writer (earlier head) and the
+        // job noted its runners before the confirm failed.
+        await store.confirmPublication({
+          forge,
+          owner: "personal",
+          repo: "server_configuration",
+          prNumber: 7122,
+          branch: "jumi/issue-1-x",
+          headSha: "045efbff",
+          contributors: [{ type: "claude", model: "claude-opus-5", effort: "high" }],
+          publisher: { type: "claude", model: "claude-opus-5", effort: "high" },
+          jobId: 1,
+          jobKey: "implement:personal/server_configuration#1",
+          delivery: "d1",
+          jobKind: "implement",
+        });
         await store.ensureIntent({
           forge,
           owner: "personal",
@@ -340,7 +356,12 @@ describePg("PgProvenanceStore abandoned intents against real postgres", () => {
           jobKind: "follow-up",
           delivery: "d36669",
         });
-        await sql.unsafe(`INSERT INTO review_jobs (id, state) VALUES (36669, 'succeeded')`);
+        await store.noteIntentRunners(
+          36669,
+          [{ type: "claude", model: "claude-opus-5", effort: "high" }],
+          { type: "claude", model: "claude-opus-5", effort: "high" }
+        );
+        await sql.unsafe(`INSERT INTO review_jobs (id, state, result_reason) VALUES (36669, 'succeeded', NULL)`);
         expect(
           (
             await reopen().lookupForReview({
@@ -355,6 +376,97 @@ describePg("PgProvenanceStore abandoned intents against real postgres", () => {
         ).toBe("pending");
         await store.migrate();
         expect((await store.getIntent(36669))?.status).toBe("pending");
+      } finally {
+        await sql.unsafe(`DROP TABLE IF EXISTS review_jobs`);
+      }
+    });
+
+    test(`succeeded with a no-push reason heals a stranded pending (${forge})`, async () => {
+      await reset();
+      await sql.unsafe(
+        `CREATE TABLE review_jobs (id BIGINT PRIMARY KEY, state TEXT NOT NULL CHECK (state IN ('queued','leased','succeeded','skipped','failed','cancelled')), result_reason TEXT)`
+      );
+      try {
+        // Post-fix workers record the no-push outcome (`up-to-date`/`stuck`)
+        // as the ledger reason on `succeeded` rows, so the healer can tell
+        // them apart from real pushes (which settle with no reason).
+        for (const [jobId, reason] of [
+          [700, "up-to-date"],
+          [701, "stuck"],
+        ] as const) {
+          await store.ensureIntent({
+            forge,
+            owner: "personal",
+            repo: "server_configuration",
+            issueNumber: 7147,
+            prNumber: 7147,
+            branch: "renovate/all-minor",
+            jobId,
+            jobKey: `conflict:personal/server_configuration#7147:head${jobId}`,
+            jobKind: "conflict",
+            delivery: `d${jobId}`,
+          });
+          await sql.unsafe(`INSERT INTO review_jobs (id, state, result_reason) VALUES (${jobId}, 'succeeded', '${reason}')`);
+        }
+        for (const jobId of [700, 701]) {
+          expect(
+            (
+              await reopen().lookupForReview({
+                forge,
+                owner: "personal",
+                repo: "server_configuration",
+                prNumber: 7147,
+                headSha: `head${jobId}`,
+                branch: "renovate/all-minor",
+              })
+            ).status
+          ).toBe("unknown");
+        }
+        await store.migrate();
+        expect((await store.getIntent(700))?.status).toBe("abandoned");
+        expect((await store.getIntent(701))?.status).toBe("abandoned");
+      } finally {
+        await sql.unsafe(`DROP TABLE IF EXISTS review_jobs`);
+      }
+    });
+
+    test(`legacy succeeded without a reason heals where Jumi never wrote (${forge})`, async () => {
+      await reset();
+      await sql.unsafe(
+        `CREATE TABLE review_jobs (id BIGINT PRIMARY KEY, state TEXT NOT NULL CHECK (state IN ('queued','leased','succeeded','skipped','failed','cancelled')), result_reason TEXT)`
+      );
+      try {
+        // Pre-fix conflict `up-to-date`/`stuck` jobs settled to `succeeded`
+        // with no reason and left their intent `pending`. On a PR with no
+        // known Jumi writer and an intent that recorded no runners, there
+        // is no pushed writer to protect: the head resolves as unknown.
+        await store.ensureIntent({
+          forge,
+          owner: "personal",
+          repo: "server_configuration",
+          issueNumber: 7147,
+          prNumber: 7147,
+          branch: "renovate/all-minor",
+          jobId: 36760,
+          jobKey: "conflict:personal/server_configuration#7147:headA",
+          jobKind: "conflict",
+          delivery: "d36760",
+        });
+        await sql.unsafe(`INSERT INTO review_jobs (id, state, result_reason) VALUES (36760, 'succeeded', NULL)`);
+        expect(
+          (
+            await reopen().lookupForReview({
+              forge,
+              owner: "personal",
+              repo: "server_configuration",
+              prNumber: 7147,
+              headSha: "headA",
+              branch: "renovate/all-minor",
+            })
+          ).status
+        ).toBe("unknown");
+        await store.migrate();
+        expect((await store.getIntent(36760))?.status).toBe("abandoned");
       } finally {
         await sql.unsafe(`DROP TABLE IF EXISTS review_jobs`);
       }

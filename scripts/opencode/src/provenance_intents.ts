@@ -329,14 +329,57 @@ export async function filterStrandedNoPushIntents(
   return live;
 }
 
-/** Ledger join for stranded pre-upgrade `pending` intents: only `pending` intents whose ledger row ended in a state that never publishes (`skipped`/`cancelled`) heal. `succeeded` is excluded on purpose: pushed heads (`pr`/`pushed`) settle to ledger `succeeded`, and a transient confirm failure after a real push leaves the intent `pending` — healing it would erase a pushed writer (head goes `pending` to `unknown`, and review may then pick an author-family reviewer). Leased/queued (may still push), `failed` (recoverable), `succeeded`, and missing rows stay blocking. No-push `succeeded` terminals (`up-to-date`, `stuck`, `no-changes`) are abandoned explicitly at worker settlement going forward. */
+/**
+ * Ledger reasons that prove a `succeeded` row published nothing. The worker
+ * records the terminal outcome (`up-to-date`/`stuck`/`no-changes`) as the
+ * ledger reason for no-push `succeeded` terminals; real pushes settle as
+ * `succeeded` with no reason, so they stay fail-closed.
+ */
+const NO_PUSH_SUCCEEDED_REASONS = ["up-to-date", "stuck", "no-changes"] as const;
+
+const NO_PUSH_SUCCEEDED_REASON_LIST = NO_PUSH_SUCCEEDED_REASONS.map((reason) => `'${reason}'`).join(", ");
+
+/**
+ * Ledger predicate for stranded pre-upgrade `pending` intents whose job is
+ * known to have ended without publishing:
+ * - `skipped`/`cancelled` never publish;
+ * - `succeeded` with a no-push reason (`up-to-date`/`stuck`/`no-changes`)
+ *   published nothing (real pushes settle with no reason);
+ * - legacy `succeeded` rows with no reason are only healable when the intent
+ *   recorded no runners and the PR has no known writer at all: real pushes
+ *   always note runners before pushing, and Jumi-written PRs carry
+ *   provenance rows, so both stay fail-closed. This is the Renovate/human
+ *   case from #1057: Jumi never wrote the PR, the no-push job ran no model,
+ *   and nothing was ever confirmed for it.
+ * Leased/queued (may still push), `failed` (recoverable), other `succeeded`
+ * rows, and missing rows stay blocking. No-push terminals going forward are
+ * also abandoned explicitly at worker settlement.
+ */
+const NO_PUSH_LEDGER_PREDICATE = `(
+  review_jobs.state IN ('skipped', 'cancelled')
+  OR (review_jobs.state = 'succeeded' AND review_jobs.result_reason IN (${NO_PUSH_SUCCEEDED_REASON_LIST}))
+  OR (
+    review_jobs.state = 'succeeded'
+    AND (review_jobs.result_reason IS NULL OR review_jobs.result_reason = '')
+    AND pr_publication_intents.contributors = '[]'::jsonb
+    AND pr_publication_intents.publisher IS NULL
+    AND NOT EXISTS (
+      SELECT 1 FROM pr_writer_provenance writer
+      WHERE writer.owner = pr_publication_intents.owner
+        AND writer.repo = pr_publication_intents.repo
+        AND writer.pr_number = pr_publication_intents.pr_number
+    )
+  )
+)`;
+
+/** Ledger join for stranded pre-upgrade `pending` intents: only `pending` intents whose ledger row ended without publishing heal (see predicate). */
 const STRANDED_NO_PUSH_LEDGER_SQL = `SELECT pr_publication_intents.job_id AS job_id
            FROM pr_publication_intents
            JOIN review_jobs ON review_jobs.id = pr_publication_intents.job_id
            WHERE pr_publication_intents.owner = $1
              AND pr_publication_intents.repo = $2
              AND pr_publication_intents.status = 'pending'
-             AND review_jobs.state IN ('skipped', 'cancelled')`;
+             AND ${NO_PUSH_LEDGER_PREDICATE}`;
 
 /** Ledger-backed stranded set; an unreadable ledger (standalone provenance tests, missing privileges) heals nothing and keeps every pending intent blocking. */
 export async function listLedgerStrandedNoPush(sql: SqlClient, owner: string, repo: string): Promise<Set<number>> {
@@ -354,14 +397,14 @@ export async function listLedgerStrandedNoPush(sql: SqlClient, owner: string, re
   return stranded;
 }
 
-/** One-time healing for intents stranded by pre-upgrade jobs that ended without publishing. Only `skipped`/`cancelled` ledger rows heal: `succeeded` covers pushed heads, so a transient confirm failure after a real push must stay `pending` (fail closed) rather than heal to `abandoned`. */
+/** One-time healing for intents stranded by pre-upgrade jobs that ended without publishing (see predicate). `succeeded` rows with no reason heal only when the intent recorded no runners and the PR has no known writer; pushed heads (runners noted, or a writer already recorded for the PR) stay `pending` (fail closed) rather than heal to `abandoned`. */
 export const HEAL_STRANDED_NO_PUSH_SQL = `UPDATE pr_publication_intents
        SET status = 'abandoned', updated_at = NOW()
        WHERE status = 'pending'
          AND EXISTS (
            SELECT 1 FROM review_jobs
            WHERE review_jobs.id = pr_publication_intents.job_id
-             AND review_jobs.state IN ('skipped', 'cancelled')
+             AND ${NO_PUSH_LEDGER_PREDICATE}
          )`;
 
 /** Pre-`abandoned` deployments reject the new status: allow it, then settle stranded no-push pendings. Idempotent inside the migration lock (unnamed CHECKs are named `<table>_status_check`). */

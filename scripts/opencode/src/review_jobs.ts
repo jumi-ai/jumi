@@ -26,6 +26,7 @@ import {
 import { type PiAttemptStamp, piAttemptStampFromRecord, piAttemptStampToRecord } from "./pi_attempt.ts";
 import { parseSkipWhy } from "./pr_decision.ts";
 import { MemoryProvenanceStore, PgProvenanceStore, PROVENANCE_SCHEMA_SQL, type ProvenanceStore } from "./provenance.ts";
+import { HEAL_STRANDED_NO_PUSH_SQL } from "./provenance_intents.ts";
 import {
   MemoryPushConfirmStore,
   PgPushConfirmStore,
@@ -4748,19 +4749,13 @@ export class PgReviewJobStore implements ReviewJobStore {
         await tx.unsafe(
           `ALTER TABLE pr_publication_intents ADD CONSTRAINT pr_publication_intents_status_check CHECK (status IN ('pending', 'confirmed', 'failed', 'abandoned'))`
         );
-        // Heal only `skipped`/`cancelled` ledger rows: `succeeded` covers
-        // pushed heads, so a transient confirm failure after a real push
-        // must stay `pending` (fail closed) rather than erase a pushed writer.
-        await tx.unsafe(
-          `UPDATE pr_publication_intents
-           SET status = 'abandoned', updated_at = NOW()
-           WHERE status = 'pending'
-             AND EXISTS (
-               SELECT 1 FROM review_jobs
-               WHERE review_jobs.id = pr_publication_intents.job_id
-                 AND review_jobs.state IN ('skipped', 'cancelled')
-             )`
-        );
+        // Heal stranded no-push pendings so one board kick after deploy
+        // produces a real review. Idempotent inside the migration lock.
+        // See HEAL_STRANDED_NO_PUSH_SQL: `succeeded` rows heal only with a
+        // recorded no-push reason (or legacy reason-less rows where the
+        // intent recorded no runners and the PR has no known writer), so a
+        // transient confirm failure after a real push stays `pending`.
+        await tx.unsafe(HEAL_STRANDED_NO_PUSH_SQL);
         await tx.unsafe(RUN_USAGE_SCHEMA_SQL);
         await tx.unsafe(REVIEW_SUGGESTIONS_SCHEMA_SQL);
         await tx.unsafe(REVIEW_FINDINGS_SCHEMA_SQL);
