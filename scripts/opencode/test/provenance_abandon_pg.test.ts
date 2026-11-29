@@ -233,6 +233,91 @@ describePg("PgProvenanceStore abandoned intents against real postgres", () => {
       }
     });
 
+    test(`abandoned on the same PR does not suppress live intents (${forge})`, async () => {
+      await reset();
+      // Older abandoned row has the lowest intent id on this PR/branch: a
+      // regression that drops every row once any abandoned exists (or that
+      // picks the suppressed id) would return unknown here.
+      await store.ensureIntent({
+        forge,
+        owner: "personal",
+        repo: "server_configuration",
+        issueNumber: 7147,
+        prNumber: 7147,
+        branch: "renovate/all-minor",
+        jobId: 600,
+        jobKey: "follow-up:personal/server_configuration#7147:headA",
+        jobKind: "follow-up",
+        delivery: "d600",
+      });
+      await store.markIntentAbandoned(600, "skipped: no unhandled feedback");
+      await store.ensureIntent({
+        forge,
+        owner: "personal",
+        repo: "server_configuration",
+        issueNumber: 7147,
+        prNumber: 7147,
+        branch: "renovate/all-minor",
+        jobId: 601,
+        jobKey: "follow-up:personal/server_configuration#7147:headA",
+        jobKind: "follow-up",
+        delivery: "d601",
+      });
+      const pending = await reopen().lookupForReview({
+        forge,
+        owner: "personal",
+        repo: "server_configuration",
+        prNumber: 7147,
+        headSha: "headA",
+        branch: "renovate/all-minor",
+      });
+      expect(pending.status).toBe("pending");
+      expect(pending.jobId).toBe(601);
+
+      // A live failure co-located with the same abandoned row still blocks
+      // as failed.
+      await reset();
+      await store.ensureIntent({
+        forge,
+        owner: "personal",
+        repo: "server_configuration",
+        issueNumber: 7147,
+        prNumber: 7147,
+        branch: "renovate/all-minor",
+        jobId: 602,
+        jobKey: "follow-up:personal/server_configuration#7147:headA",
+        jobKind: "follow-up",
+        delivery: "d602",
+      });
+      await store.markIntentAbandoned(602, "skipped: no unhandled feedback");
+      await store.ensureIntent({
+        forge,
+        owner: "personal",
+        repo: "server_configuration",
+        issueNumber: 7147,
+        prNumber: 7147,
+        branch: "renovate/all-minor",
+        jobId: 603,
+        jobKey: "follow-up:personal/server_configuration#7147:headA",
+        jobKind: "follow-up",
+        delivery: "d603",
+      });
+      await store.markIntentFailed(603, "push rejected", "headA");
+      const failed = await reopen().lookupForReview(
+        {
+          forge,
+          owner: "personal",
+          repo: "server_configuration",
+          prNumber: 7147,
+          headSha: "headA",
+          branch: "renovate/all-minor",
+        },
+        { isNoPublishTerminal: () => true }
+      );
+      expect(failed.status).toBe("failed");
+      expect(failed.jobId).toBe(603);
+    });
+
     test(`succeeded ledger row never heals a pending intent (${forge})`, async () => {
       await reset();
       await sql.unsafe(

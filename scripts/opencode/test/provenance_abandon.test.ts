@@ -293,6 +293,92 @@ for (const forge of ["gitea", "github"] as const) {
       expect((await store.getIntent(701))?.status).toBe("confirmed");
     });
 
+    test("abandoned on the same PR does not suppress live intents", async () => {
+      const store = new MemoryProvenanceStore();
+      // Older abandoned row has the lowest intent id on this PR/branch: a
+      // regression that drops every row once any abandoned exists (or that
+      // picks the suppressed id) would return unknown here.
+      await store.ensureIntent({
+        forge,
+        owner: "personal",
+        repo: "server_configuration",
+        issueNumber: 7147,
+        prNumber: 7147,
+        branch: "renovate/all-minor",
+        jobId: 600,
+        jobKey: "follow-up:personal/server_configuration#7147:headA",
+        jobKind: "follow-up",
+        delivery: "d600",
+      });
+      await store.markIntentAbandoned(600, "skipped: no unhandled feedback");
+      await store.ensureIntent({
+        forge,
+        owner: "personal",
+        repo: "server_configuration",
+        issueNumber: 7147,
+        prNumber: 7147,
+        branch: "renovate/all-minor",
+        jobId: 601,
+        jobKey: "follow-up:personal/server_configuration#7147:headA",
+        jobKind: "follow-up",
+        delivery: "d601",
+      });
+      await store.noteIntentRunners(601, [GROK_OPENCODE], GROK_OPENCODE);
+      const pending = await store.lookupForReview({
+        forge,
+        owner: "personal",
+        repo: "server_configuration",
+        prNumber: 7147,
+        headSha: "headA",
+        branch: "renovate/all-minor",
+      });
+      expect(pending.status).toBe("pending");
+      expect(pending.jobId).toBe(601);
+
+      // A live failure co-located with the same abandoned row still blocks
+      // as failed (pending wins while it is live).
+      const failedStore = new MemoryProvenanceStore();
+      await failedStore.ensureIntent({
+        forge,
+        owner: "personal",
+        repo: "server_configuration",
+        issueNumber: 7147,
+        prNumber: 7147,
+        branch: "renovate/all-minor",
+        jobId: 602,
+        jobKey: "follow-up:personal/server_configuration#7147:headA",
+        jobKind: "follow-up",
+        delivery: "d602",
+      });
+      await failedStore.markIntentAbandoned(602, "skipped: no unhandled feedback");
+      await failedStore.ensureIntent({
+        forge,
+        owner: "personal",
+        repo: "server_configuration",
+        issueNumber: 7147,
+        prNumber: 7147,
+        branch: "renovate/all-minor",
+        jobId: 603,
+        jobKey: "follow-up:personal/server_configuration#7147:headA",
+        jobKind: "follow-up",
+        delivery: "d603",
+      });
+      await failedStore.markIntentFailed(603, "push rejected", "headA");
+      const failed = await failedStore.lookupForReview(
+        {
+          forge,
+          owner: "personal",
+          repo: "server_configuration",
+          prNumber: 7147,
+          headSha: "headA",
+          branch: "renovate/all-minor",
+        },
+        { isNoPublishTerminal: () => true }
+      );
+      expect(failed.status).toBe("failed");
+      expect(failed.jobId).toBe(603);
+    });
+
     test("pending refusal names the blocking job id and kind", async () => {
       const store = new MemoryProvenanceStore();
       await store.ensureIntent({
