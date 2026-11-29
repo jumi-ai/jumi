@@ -11,6 +11,7 @@
 
 import { EngineFailedError } from "./engine.ts";
 import { ATTACHMENTS_DIR, ENGINE_TEMP_DIR } from "./engine_scratch.ts";
+import { forgeCommitterEmail, forgeCommitterName } from "./forge.ts";
 import type { IssueApi } from "./ports.ts";
 import { gitConfigArgs, runGit } from "./workspace.ts";
 
@@ -160,21 +161,32 @@ export async function startPiConflictMerge(opts: {
 }): Promise<{ status: "up-to-date" | "conflicted"; headSha: string; baseSha: string }> {
   const { workdir, env, defaultBranch, log, abortSignal } = opts;
   const originDefault = `origin/${defaultBranch}`;
+  // `git merge` (even `--no-commit`) requires a committer identity and
+  // fails with exit 128 when neither the repo, the config, nor the env
+  // provides one. Plain CI runners have none, so fall back exactly as the
+  // legacy conflict commit does instead of depending on ambient identity.
+  const mergeEnv: Record<string, string | undefined> = {
+    ...env,
+    GIT_AUTHOR_NAME: env.GIT_AUTHOR_NAME ?? forgeCommitterName(),
+    GIT_AUTHOR_EMAIL: env.GIT_AUTHOR_EMAIL ?? forgeCommitterEmail(),
+    GIT_COMMITTER_NAME: env.GIT_COMMITTER_NAME ?? forgeCommitterName(),
+    GIT_COMMITTER_EMAIL: env.GIT_COMMITTER_EMAIL ?? forgeCommitterEmail(),
+  };
   await piGitOrThrow(
     workdir,
-    env,
+    mergeEnv,
     ["fetch", "origin", `+refs/heads/${defaultBranch}:refs/remotes/${originDefault}`],
     abortSignal
   );
-  const headSha = (await piGitOrThrow(workdir, env, ["rev-parse", "HEAD"], abortSignal)).trim();
-  const baseSha = (await piGitOrThrow(workdir, env, ["rev-parse", originDefault], abortSignal)).trim();
-  if (await piIsAncestor(workdir, env, originDefault, "HEAD", abortSignal)) {
+  const headSha = (await piGitOrThrow(workdir, mergeEnv, ["rev-parse", "HEAD"], abortSignal)).trim();
+  const baseSha = (await piGitOrThrow(workdir, mergeEnv, ["rev-parse", originDefault], abortSignal)).trim();
+  if (await piIsAncestor(workdir, mergeEnv, originDefault, "HEAD", abortSignal)) {
     return { status: "up-to-date", headSha, baseSha };
   }
   try {
-    await piGitOrThrow(workdir, env, ["merge", "--no-ff", "--no-commit", originDefault], abortSignal);
+    await piGitOrThrow(workdir, mergeEnv, ["merge", "--no-ff", "--no-commit", originDefault], abortSignal);
   } catch (err) {
-    const unmerged = await piUnmergedPaths(workdir, env, abortSignal);
+    const unmerged = await piUnmergedPaths(workdir, mergeEnv, abortSignal);
     if (unmerged.length === 0) throw err;
     log(`pi conflict merge started: ${unmerged.length} conflicted path(s)`);
     return { status: "conflicted", headSha, baseSha };
