@@ -1242,7 +1242,13 @@ function activeReviewChain(
 async function resolveProvenanceForReview(
   opts: Pick<
     ReviewOptions,
-    "provenance" | "forgeKind" | "owner" | "repo" | "prNumber" | "provenanceNoPublishTerminal" | "provenanceSucceededPush"
+    | "provenance"
+    | "forgeKind"
+    | "owner"
+    | "repo"
+    | "prNumber"
+    | "provenanceNoPublishTerminal"
+    | "provenanceSucceededPush"
   >,
   pr: Pull,
   headSha: string

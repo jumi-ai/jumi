@@ -601,7 +601,12 @@ export class MemoryProvenanceStore implements ProvenanceStore {
       if (!push) return undefined;
       let merged: import("./runners.ts").RunnerStamp[] = [];
       for (const row of this.provenance.values()) {
-        if (row.forge === norm && row.owner === input.owner && row.repo === input.repo && row.prNumber === input.prNumber) {
+        if (
+          row.forge === norm &&
+          row.owner === input.owner &&
+          row.repo === input.repo &&
+          row.prNumber === input.prNumber
+        ) {
           merged = mergeContributors(merged, row.contributors);
         }
       }
