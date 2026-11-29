@@ -181,18 +181,20 @@ export function resolveIndependentReviewers(input: {
   }
 
   if (provenance.status === "pending") {
+    const job = provenance.jobId != null ? ` (job ${provenance.jobId}${provenance.jobKind ? ` ${provenance.jobKind}` : ""})` : "";
     return refusal(
       head,
       provenance.status,
-      `${INDEPENDENT_REVIEW_UNAVAILABLE_PREFIX} writer provenance pending for ${head}; deferring rather than bypassing the independence rule`
+      `${INDEPENDENT_REVIEW_UNAVAILABLE_PREFIX} writer provenance pending for ${head}${job}; deferring rather than bypassing the independence rule`
     );
   }
 
   if (provenance.status === "failed") {
+    const job = provenance.jobId != null ? ` (job ${provenance.jobId}${provenance.jobKind ? ` ${provenance.jobKind}` : ""})` : "";
     return refusal(
       head,
       provenance.status,
-      `${INDEPENDENT_REVIEW_UNAVAILABLE_PREFIX} writer provenance failed for ${head}; deferring rather than bypassing the independence rule`
+      `${INDEPENDENT_REVIEW_UNAVAILABLE_PREFIX} writer provenance failed for ${head}${job}; deferring rather than bypassing the independence rule`
     );
   }
 

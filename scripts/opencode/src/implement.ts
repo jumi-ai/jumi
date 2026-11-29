@@ -642,6 +642,27 @@ export async function failProvenanceIntent(
   }
 }
 
+/**
+ * Settle a `pending` intent whose job ended without publishing (skipped,
+ * no-changes, up-to-date, cancelled before any push). The intent becomes
+ * `abandoned`: the ledger still shows the job ran, but review no longer
+ * fails closed on it. Only `pending` transitions; pushed (`confirmed`) and
+ * real-failure (`failed`) intents are kept so the publication race stays
+ * covered.
+ */
+export async function abandonProvenanceIntent(
+  opts: Pick<ImplementOptions, "provenance" | "provenanceJob" | "logger">,
+  detail: string | undefined,
+  log: (message: string) => void
+): Promise<void> {
+  if (!opts.provenance || !opts.provenanceJob) return;
+  try {
+    await opts.provenance.markIntentAbandoned(opts.provenanceJob.jobId, detail);
+  } catch (err) {
+    log(`provenance abandon unavailable: ${errorMessage(err)}`);
+  }
+}
+
 function issueBranchName(issueNumber: number, title: string, branchPrefix?: string): string {
   const prefix = (branchPrefix ?? "jumi").trim() || "jumi";
   const slug =

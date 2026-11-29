@@ -6,7 +6,7 @@ import { type NamedRunner, type RunnerStamp, runnerStamp } from "./runners.ts";
 import type { SqlClient } from "./sql_client.ts";
 
 type ProvenanceStatus = "known" | "unknown" | "pending" | "failed";
-type IntentStatus = "pending" | "confirmed" | "failed";
+type IntentStatus = "pending" | "confirmed" | "failed" | "abandoned";
 
 interface ProvenanceContributors {
   contributors: RunnerStamp[];
@@ -90,6 +90,7 @@ export interface ProvenanceLookup {
   publisher?: RunnerStamp | null;
   jobId?: number | null;
   jobKey?: string | null;
+  jobKind?: string | null;
 }
 
 export const PROVENANCE_SCHEMA_SQL = `
@@ -130,7 +131,7 @@ CREATE TABLE IF NOT EXISTS pr_publication_intents (
   job_key TEXT NOT NULL,
   job_kind TEXT NOT NULL,
   delivery TEXT NOT NULL,
-  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'confirmed', 'failed')),
+  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'confirmed', 'failed', 'abandoned')),
   contributors JSONB NOT NULL DEFAULT '[]',
   publisher JSONB,
   head_sha TEXT NOT NULL DEFAULT '',
@@ -354,19 +355,39 @@ export interface ProvenanceStore {
   setIntentTarget(jobId: number, target: { prNumber?: number; branch?: string }): Promise<void>;
   noteIntentRunners(jobId: number, contributors: RunnerStamp[], publisher?: RunnerStamp | null): Promise<void>;
   markIntentFailed(jobId: number, error: string, headSha?: string): Promise<void>;
+  /**
+   * Settle a `pending` intent whose job ended without publishing (skipped,
+   * no-changes, up-to-date, cancelled). The ledger still shows the job ran
+   * and published nothing; the intent stops blocking review. Only
+   * `pending` transitions; `confirmed`/`failed`/`abandoned` are kept.
+   */
+  markIntentAbandoned(jobId: number, detail?: string): Promise<void>;
   confirmPublication(input: ConfirmPublicationInput): Promise<ProvenanceRecord>;
   getIntent(jobId: number): Promise<IntentRecord | undefined>;
   getByHead(forge: string, owner: string, repo: string, headSha: string): Promise<ProvenanceRecord | undefined>;
   listByPr(forge: string, owner: string, repo: string, prNumber: number): Promise<ProvenanceRecord[]>;
   lookupByHead(forge: string, owner: string, repo: string, headSha: string): Promise<ProvenanceLookup>;
-  lookupForReview(input: {
-    forge: string;
-    owner: string;
-    repo: string;
-    prNumber: number;
-    headSha: string;
-    branch?: string;
-  }): Promise<ProvenanceLookup>;
+  lookupForReview(
+    input: {
+      forge: string;
+      owner: string;
+      repo: string;
+      prNumber: number;
+      headSha: string;
+      branch?: string;
+    },
+    opts?: {
+      /**
+       * Lookup-time healing for intents stranded by pre-upgrade jobs that
+       * ended without a push. Return true only when the job is known to
+       * have ended without publishing; leased/reclaimable jobs, crashes
+       * around push, and unknown jobs keep failing closed. When omitted,
+       * every `pending`/`failed` intent blocks as before (plus the Pg
+       * store's own `review_jobs` join below).
+       */
+      isNoPublishTerminal?: (jobId: number) => boolean | Promise<boolean>;
+    }
+  ): Promise<ProvenanceLookup>;
 }
 
 function parseRunnerArray(value: unknown): RunnerStamp[] {
@@ -420,6 +441,8 @@ function intentTargetsReview(
 // Earliest pending intent wins; otherwise the earliest failed intent.
 // The choice is the lowest intent id, independent of scan order, with no row
 // cap. Capping before the PR or branch match turns a real failure into unknown.
+// `confirmed` and `abandoned` intents never block: abandoned is the distinct
+// non-blocking terminal for jobs that ended without publishing.
 function chooseIntentForReview(
   intents: Iterable<IntentRecord>,
   owner: string,
@@ -460,6 +483,7 @@ function lookupFromIntent(
     publisher: intent.publisher,
     jobId: intent.jobId,
     jobKey: intent.jobKey,
+    jobKind: intent.jobKind,
   };
 }
 
@@ -522,10 +546,19 @@ export class MemoryProvenanceStore implements ProvenanceStore {
   async markIntentFailed(jobId: number, error: string, headSha?: string): Promise<void> {
     const intent = this.intents.get(jobId);
     if (!intent) return;
-    if (intent.status === "confirmed") return;
+    if (intent.status !== "pending") return;
     intent.status = "failed";
     intent.error = error.slice(0, 2000);
     if (headSha) intent.headSha = normalizeHead(headSha);
+    intent.updatedAt = Date.now();
+  }
+
+  async markIntentAbandoned(jobId: number, detail?: string): Promise<void> {
+    const intent = this.intents.get(jobId);
+    if (!intent) return;
+    if (intent.status !== "pending") return;
+    intent.status = "abandoned";
+    if (detail) intent.error = detail.slice(0, 2000);
     intent.updatedAt = Date.now();
   }
 
@@ -632,19 +665,25 @@ export class MemoryProvenanceStore implements ProvenanceStore {
         publisher: row.publisher,
         jobId: row.jobId,
         jobKey: row.jobKey,
+        jobKind: row.jobKind,
       };
     }
     return unknownLookup({ forge: norm, owner, repo, prNumber: 0, branch: "", headSha: head });
   }
 
-  async lookupForReview(input: {
-    forge: string;
-    owner: string;
-    repo: string;
-    prNumber: number;
-    headSha: string;
-    branch?: string;
-  }): Promise<ProvenanceLookup> {
+  async lookupForReview(
+    input: {
+      forge: string;
+      owner: string;
+      repo: string;
+      prNumber: number;
+      headSha: string;
+      branch?: string;
+    },
+    opts?: {
+      isNoPublishTerminal?: (jobId: number) => boolean | Promise<boolean>;
+    }
+  ): Promise<ProvenanceLookup> {
     const norm = normalizeForge(input.forge);
     const head = normalizeHead(input.headSha);
     const branch = input.branch ?? "";
@@ -662,9 +701,45 @@ export class MemoryProvenanceStore implements ProvenanceStore {
         publisher: known.publisher,
         jobId: known.jobId,
         jobKey: known.jobKey,
+        jobKind: known.jobKind,
       };
     }
-    const chosen = chooseIntentForReview(this.intents.values(), input.owner, input.repo, input.prNumber, branch);
+    const candidates = [...this.intents.values()]
+      .filter((intent) => intent.status === "pending" || intent.status === "failed")
+      .filter((intent) => intentTargetsReview(intent, input.owner, input.repo, input.prNumber, branch))
+      .sort((a, b) => a.id - b.id);
+    // Stranded no-push pendings never block: only intents whose job may
+    // still publish (live/failed-unknown) fail closed. `failed` intents
+    // always block: a real publication failure must not become unknown.
+    if (opts?.isNoPublishTerminal) {
+      const live: IntentRecord[] = [];
+      for (const intent of candidates) {
+        if (intent.status === "failed") {
+          live.push(intent);
+          continue;
+        }
+        let terminal = false;
+        try {
+          terminal = await opts.isNoPublishTerminal(intent.jobId);
+        } catch {
+          terminal = false;
+        }
+        if (!terminal) live.push(intent);
+      }
+      const chosen = chooseIntentForReview(live, input.owner, input.repo, input.prNumber, branch);
+      if (chosen && (chosen.status === "pending" || chosen.status === "failed")) {
+        return lookupFromIntent(chosen, chosen.status, head, input.prNumber, branch);
+      }
+      return unknownLookup({
+        forge: norm,
+        owner: input.owner,
+        repo: input.repo,
+        prNumber: input.prNumber,
+        branch,
+        headSha: head,
+      });
+    }
+    const chosen = chooseIntentForReview(candidates, input.owner, input.repo, input.prNumber, branch);
     if (chosen && (chosen.status === "pending" || chosen.status === "failed")) {
       return lookupFromIntent(chosen, chosen.status, head, input.prNumber, branch);
     }
@@ -808,7 +883,8 @@ function mapIntentRow(row: IntentRow): IntentRecord {
     jobKey: str(row.job_key),
     jobKind: str(row.job_kind),
     delivery: str(row.delivery),
-    status: status === "confirmed" || status === "failed" ? status : "pending",
+    status:
+      status === "confirmed" || status === "failed" || status === "abandoned" ? status : "pending",
     contributors: parseContributorsJson(row.contributors),
     publisher: parsePublisherJson(row.publisher),
     headSha: str(row.head_sha),
@@ -823,6 +899,47 @@ export class PgProvenanceStore implements ProvenanceStore {
 
   async migrate(): Promise<void> {
     await this.sql.unsafe(PROVENANCE_SCHEMA_SQL);
+    // Upgrade pre-abandoned deployments: the original CHECK rejected
+    // `abandoned`, so allow it, then settle stranded no-push pendings.
+    // Idempotent: unnamed CHECKs are named `<table>_status_check`.
+    try {
+      await this.sql.unsafe(
+        `ALTER TABLE pr_publication_intents DROP CONSTRAINT IF EXISTS pr_publication_intents_status_check`
+      );
+    } catch {
+      // Best-effort: a missing table or insufficient privilege leaves the
+      // base schema above; lookups still ignore `abandoned` rows.
+    }
+    try {
+      await this.sql.unsafe(
+        `ALTER TABLE pr_publication_intents ADD CONSTRAINT pr_publication_intents_status_check CHECK (status IN ('pending', 'confirmed', 'failed', 'abandoned'))`
+      );
+    } catch {
+      // Already constrained (concurrent migrate) or table missing.
+    }
+    await this.healStrandedNoPushIntents().catch(() => undefined);
+  }
+
+  /**
+   * One-time healing for intents stranded by pre-upgrade jobs that ended
+   * without publishing. Only `pending` intents whose ledger row is terminal
+   * without a publication (`skipped`/`cancelled`, or `succeeded` still
+   * `pending` so no confirm landed) become `abandoned`. Leased/queued
+   * (may still push), `failed` (recoverable), and missing rows stay
+   * `pending` and keep failing closed. Guarded on a missing `review_jobs`
+   * table (standalone provenance tests) so migrate stays green.
+   */
+  private async healStrandedNoPushIntents(): Promise<void> {
+    await this.sql.unsafe(
+      `UPDATE pr_publication_intents
+       SET status = 'abandoned', updated_at = NOW()
+       WHERE status = 'pending'
+         AND EXISTS (
+           SELECT 1 FROM review_jobs
+           WHERE review_jobs.id = pr_publication_intents.job_id
+             AND review_jobs.state IN ('skipped', 'succeeded', 'cancelled')
+         )`
+    );
   }
 
   async ensureIntent(input: EnsureIntentInput): Promise<IntentRecord> {
@@ -897,6 +1014,15 @@ export class PgProvenanceStore implements ProvenanceStore {
         [jobId, error.slice(0, 2000)]
       );
     }
+  }
+
+  async markIntentAbandoned(jobId: number, detail?: string): Promise<void> {
+    await this.sql.unsafe(
+      `UPDATE pr_publication_intents
+       SET status = 'abandoned', error = COALESCE($2, error), updated_at = NOW()
+       WHERE job_id = $1 AND status = 'pending'`,
+      [jobId, detail ? detail.slice(0, 2000) : null]
+    );
   }
 
   async confirmPublication(input: ConfirmPublicationInput): Promise<ProvenanceRecord> {
@@ -1081,19 +1207,25 @@ export class PgProvenanceStore implements ProvenanceStore {
         publisher: row.publisher,
         jobId: row.jobId,
         jobKey: row.jobKey,
+        jobKind: row.jobKind,
       };
     }
     return unknownLookup({ forge: norm, owner, repo, prNumber: 0, branch: "", headSha: head });
   }
 
-  async lookupForReview(input: {
-    forge: string;
-    owner: string;
-    repo: string;
-    prNumber: number;
-    headSha: string;
-    branch?: string;
-  }): Promise<ProvenanceLookup> {
+  async lookupForReview(
+    input: {
+      forge: string;
+      owner: string;
+      repo: string;
+      prNumber: number;
+      headSha: string;
+      branch?: string;
+    },
+    opts?: {
+      isNoPublishTerminal?: (jobId: number) => boolean | Promise<boolean>;
+    }
+  ): Promise<ProvenanceLookup> {
     const norm = normalizeForge(input.forge);
     const head = normalizeHead(input.headSha);
     const branch = input.branch ?? "";
@@ -1111,6 +1243,7 @@ export class PgProvenanceStore implements ProvenanceStore {
         publisher: known.publisher,
         jobId: known.jobId,
         jobKey: known.jobKey,
+        jobKind: known.jobKind,
       };
     }
     const intents = asRows<IntentRow>(
@@ -1121,7 +1254,48 @@ export class PgProvenanceStore implements ProvenanceStore {
         [input.owner, input.repo]
       )
     );
-    const chosen = chooseIntentForReview(intents.map(mapIntentRow), input.owner, input.repo, input.prNumber, branch);
+    let candidates = intents.map(mapIntentRow);
+    // Lookup-time healing for stranded pre-upgrade pendings: ignore a
+    // `pending` intent whose job is known to have ended without a
+    // publication. `failed` always blocks. An explicit caller override
+    // wins; otherwise consult the ledger when it exists.
+    const strandedNoPush = new Set<number>();
+    if (opts?.isNoPublishTerminal) {
+      for (const intent of candidates) {
+        if (intent.status !== "pending") continue;
+        try {
+          if (await opts.isNoPublishTerminal(intent.jobId)) strandedNoPush.add(intent.jobId);
+        } catch {
+          // Fail closed: an unreadable verdict keeps the intent blocking.
+        }
+      }
+    } else {
+      try {
+        const terminal = asRows<{ job_id: unknown }>(await this.sql.unsafe(
+          `SELECT pr_publication_intents.job_id AS job_id
+           FROM pr_publication_intents
+           JOIN review_jobs ON review_jobs.id = pr_publication_intents.job_id
+           WHERE pr_publication_intents.owner = $1
+             AND pr_publication_intents.repo = $2
+             AND pr_publication_intents.status = 'pending'
+             AND review_jobs.state IN ('skipped', 'succeeded', 'cancelled')`,
+          [input.owner, input.repo]
+        ));
+        for (const row of terminal) {
+          const id = num(row.job_id);
+          if (Number.isFinite(id)) strandedNoPush.add(id);
+        }
+      } catch {
+        // No ledger table (standalone provenance tests) or insufficient
+        // privilege: keep every pending intent blocking.
+      }
+    }
+    if (strandedNoPush.size > 0) {
+      candidates = candidates.filter(
+        (intent) => intent.status !== "pending" || !strandedNoPush.has(intent.jobId)
+      );
+    }
+    const chosen = chooseIntentForReview(candidates, input.owner, input.repo, input.prNumber, branch);
     if (chosen && (chosen.status === "pending" || chosen.status === "failed")) {
       return lookupFromIntent(chosen, chosen.status, head, input.prNumber, branch);
     }

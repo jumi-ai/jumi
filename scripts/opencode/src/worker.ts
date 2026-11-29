@@ -31,7 +31,7 @@ import { pickupPolicyForForge } from "./github_webhook.ts";
 import { type HandoffStore, handoffsFor } from "./handoff.ts";
 import { harnessModeMatches, normalizeHarnessMode } from "./harness_mode.ts";
 import { settleHeldCancelThroughGate } from "./hold_cancel.ts";
-import { cancelIssueWork, implementIssue, issueJobKey } from "./implement.ts";
+import { abandonProvenanceIntent, cancelIssueWork, implementIssue, issueJobKey } from "./implement.ts";
 import { decideInfraRetry, type InfraCircuitBreaker, isInfraFailure } from "./infra.ts";
 import { conflictJobIfUnmergeable, pushedPrNumber } from "./pickup.ts";
 import { parseSkipWhy } from "./pr_decision.ts";
@@ -1223,6 +1223,33 @@ export async function processWorkerTick(
       }
     }
     const state = workerPublishedState(result.status);
+    // Terminal no-push outcomes settle their publication intent as
+    // `abandoned` so later reviews do not fail closed on a stale pending
+    // intent. Pushed (`pr`/`pushed`) and thrown failures keep their
+    // `confirmed`/`failed` path; only known no-publication terminals abandon.
+    if (
+      result.status === "no-changes" ||
+      result.status === "skipped" ||
+      result.status === "cancelled" ||
+      result.status === "up-to-date" ||
+      result.status === "stuck"
+    ) {
+      await abandonProvenanceIntent(
+        {
+          provenance: store.provenance,
+          provenanceJob: {
+            jobId: row.id,
+            jobKey: row.jobKey,
+            delivery: row.delivery,
+            kind: row.kind,
+            forge: effectiveConfig.forge,
+            issueNumber: job.issueNumber,
+          },
+        },
+        result.status === "skipped" && reason ? reason.slice(0, 2000) : result.status,
+        logger
+      );
+    }
     const published = await store.markPublished(
       row.id,
       leasedBy,

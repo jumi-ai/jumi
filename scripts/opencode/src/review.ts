@@ -262,6 +262,13 @@ export interface ReviewOptions {
   provenance?: ProvenanceStore;
   /** Forge kind for the provenance lookup. Defaults to `gitea`; shared parent behavior for both forges. */
   forgeKind?: string;
+  /**
+   * Lookup-time healing for stranded pre-upgrade intents: return true only
+   * when the job is known to have ended without publishing. Unset keeps
+   * the Pg store's own `review_jobs` join (production) or fails closed
+   * (memory twin without a verdict).
+   */
+  provenanceNoPublishTerminal?: (jobId: number) => boolean | Promise<boolean>;
   remainingLeaseMs?: () => number | Promise<number>;
   extendLease?: () => Promise<boolean>;
   workspace: string;
@@ -1226,7 +1233,7 @@ function activeReviewChain(
 }
 
 async function resolveProvenanceForReview(
-  opts: Pick<ReviewOptions, "provenance" | "forgeKind" | "owner" | "repo" | "prNumber">,
+  opts: Pick<ReviewOptions, "provenance" | "forgeKind" | "owner" | "repo" | "prNumber" | "provenanceNoPublishTerminal">,
   pr: Pull,
   headSha: string
 ): Promise<ProvenanceLookup> {
@@ -1234,14 +1241,17 @@ async function resolveProvenanceForReview(
     throw new Error(provenanceLookupFailureReason(headSha, "provenance store unavailable"));
   }
   const forge = forgeCapabilities(opts.forgeKind).kind;
-  return opts.provenance.lookupForReview({
-    forge,
-    owner: opts.owner,
-    repo: opts.repo,
-    prNumber: opts.prNumber,
-    headSha,
-    branch: pr.head.ref,
-  });
+  return opts.provenance.lookupForReview(
+    {
+      forge,
+      owner: opts.owner,
+      repo: opts.repo,
+      prNumber: opts.prNumber,
+      headSha,
+      branch: pr.head.ref,
+    },
+    opts.provenanceNoPublishTerminal ? { isNoPublishTerminal: opts.provenanceNoPublishTerminal } : undefined
+  );
 }
 
 function prepareFiles(

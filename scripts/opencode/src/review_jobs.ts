@@ -4739,6 +4739,25 @@ export class PgReviewJobStore implements ReviewJobStore {
         await tx.unsafe(CLOSED_PULLS_SCHEMA_SQL);
         await tx.unsafe(REVIEW_KICKS_SCHEMA_SQL);
         await tx.unsafe(PROVENANCE_SCHEMA_SQL);
+        // Pre-`abandoned` deployments reject the new status: allow it, then
+        // heal stranded no-push pendings so one board kick after deploy
+        // produces a real review. Idempotent inside the migration lock.
+        await tx.unsafe(
+          `ALTER TABLE pr_publication_intents DROP CONSTRAINT IF EXISTS pr_publication_intents_status_check`
+        );
+        await tx.unsafe(
+          `ALTER TABLE pr_publication_intents ADD CONSTRAINT pr_publication_intents_status_check CHECK (status IN ('pending', 'confirmed', 'failed', 'abandoned'))`
+        );
+        await tx.unsafe(
+          `UPDATE pr_publication_intents
+           SET status = 'abandoned', updated_at = NOW()
+           WHERE status = 'pending'
+             AND EXISTS (
+               SELECT 1 FROM review_jobs
+               WHERE review_jobs.id = pr_publication_intents.job_id
+                 AND review_jobs.state IN ('skipped', 'succeeded', 'cancelled')
+             )`
+        );
         await tx.unsafe(RUN_USAGE_SCHEMA_SQL);
         await tx.unsafe(REVIEW_SUGGESTIONS_SCHEMA_SQL);
         await tx.unsafe(REVIEW_FINDINGS_SCHEMA_SQL);

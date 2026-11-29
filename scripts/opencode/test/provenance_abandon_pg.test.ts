@@ -1,0 +1,236 @@
+import { afterAll, expect, test } from "bun:test";
+import { PgProvenanceStore } from "../src/provenance.ts";
+import type { SqlClient } from "../src/sql_client.ts";
+import { describePg, openTestSqlClient, pgDatabaseUrl } from "./pg.ts";
+
+// Durable twin of `provenance_abandon.test.ts`: the same SQL runs against
+// real Postgres. Skipped without JUMI_TEST_DATABASE_URL.
+
+describePg("PgProvenanceStore abandoned intents against real postgres", () => {
+  let sql!: SqlClient;
+  let store!: PgProvenanceStore;
+
+  function reopen(): PgProvenanceStore {
+    return new PgProvenanceStore(sql);
+  }
+
+  async function setup(): Promise<void> {
+    if ((setup as { done?: boolean }).done) return;
+    (setup as { done?: boolean }).done = true;
+    sql = openTestSqlClient(pgDatabaseUrl);
+    store = new PgProvenanceStore(sql);
+    await sql.unsafe(`DROP TABLE IF EXISTS pr_writer_provenance, pr_publication_intents`);
+    await store.migrate();
+  }
+
+  afterAll(async () => {
+    await (sql as SqlClient | undefined)?.close?.();
+  });
+
+  async function reset(): Promise<void> {
+    await setup();
+    await sql.unsafe(`TRUNCATE pr_writer_provenance, pr_publication_intents RESTART IDENTITY`);
+    // A minimal ledger for the stranded-join test below. Production
+    // `review_jobs` has many more columns; the provenance join only needs
+    // `id` and `state`, so tests create the narrow shape and drop it after.
+    await sql.unsafe(`DROP TABLE IF EXISTS review_jobs`);
+    await store.migrate();
+    store = reopen();
+  }
+
+  for (const forge of ["gitea", "github"] as const) {
+    test(`follow-up skip settles to abandoned and review goes unknown (${forge})`, async () => {
+      await reset();
+      await store.ensureIntent({
+        forge,
+        owner: "personal",
+        repo: "server_configuration",
+        issueNumber: 7147,
+        prNumber: 7147,
+        branch: "renovate/all-minor",
+        jobId: 36761,
+        jobKey: "follow-up:personal/server_configuration#7147:headA",
+        jobKind: "follow-up",
+        delivery: "d36761",
+      });
+      const pending = await reopen().lookupForReview({
+        forge,
+        owner: "personal",
+        repo: "server_configuration",
+        prNumber: 7147,
+        headSha: "headA",
+        branch: "renovate/all-minor",
+      });
+      expect(pending.status).toBe("pending");
+      expect(pending.jobId).toBe(36761);
+      expect(pending.jobKind).toBe("follow-up");
+
+      await store.markIntentAbandoned(36761, "skipped: no unhandled feedback");
+      expect((await store.getIntent(36761))?.status).toBe("abandoned");
+      const after = await reopen().lookupForReview({
+        forge,
+        owner: "personal",
+        repo: "server_configuration",
+        prNumber: 7147,
+        headSha: "headA",
+        branch: "renovate/all-minor",
+      });
+      expect(after.status).toBe("unknown");
+    });
+
+    test(`conflict up-to-date leaves no blocking intent (${forge})`, async () => {
+      await reset();
+      await store.confirmPublication({
+        forge,
+        owner: "personal",
+        repo: "server_configuration",
+        prNumber: 7122,
+        branch: "jumi/issue-1-x",
+        headSha: "045efbff",
+        contributors: [{ type: "claude", model: "claude-opus-5", effort: "high" }],
+        publisher: { type: "claude", model: "claude-opus-5", effort: "high" },
+        jobId: 1,
+        jobKey: "implement:personal/server_configuration#1",
+        delivery: "d1",
+        jobKind: "implement",
+      });
+      await store.ensureIntent({
+        forge,
+        owner: "personal",
+        repo: "server_configuration",
+        issueNumber: 1,
+        prNumber: 7122,
+        branch: "jumi/issue-1-x",
+        jobId: 99,
+        jobKey: "conflict:personal/server_configuration#7122:045efbff",
+        jobKind: "conflict",
+        delivery: "d99",
+      });
+      await store.markIntentAbandoned(99, "up-to-date");
+      const known = await reopen().lookupForReview({
+        forge,
+        owner: "personal",
+        repo: "server_configuration",
+        prNumber: 7122,
+        headSha: "045efbff",
+        branch: "jumi/issue-1-x",
+      });
+      expect(known.status).toBe("known");
+    });
+
+    test(`live pending still fails closed while stranded heals (${forge})`, async () => {
+      await reset();
+      await store.ensureIntent({
+        forge,
+        owner: "personal",
+        repo: "server_configuration",
+        issueNumber: 7147,
+        prNumber: 7147,
+        branch: "renovate/all-minor",
+        jobId: 500,
+        jobKey: "follow-up:personal/server_configuration#7147:headA",
+        jobKind: "follow-up",
+        delivery: "d500",
+      });
+      // No ledger row and no override: the race fails closed.
+      expect(
+        (
+          await reopen().lookupForReview({
+            forge,
+            owner: "personal",
+            repo: "server_configuration",
+            prNumber: 7147,
+            headSha: "headA",
+            branch: "renovate/all-minor",
+          })
+        ).status
+      ).toBe("pending");
+      // Explicit crash-around-push verdict keeps it pending.
+      expect(
+        (
+          await reopen().lookupForReview(
+            {
+              forge,
+              owner: "personal",
+              repo: "server_configuration",
+              prNumber: 7147,
+              headSha: "headA",
+              branch: "renovate/all-minor",
+            },
+            { isNoPublishTerminal: () => false }
+          )
+        ).status
+      ).toBe("pending");
+      // A job known to have ended without publishing heals at lookup time.
+      expect(
+        (
+          await reopen().lookupForReview(
+            {
+              forge,
+              owner: "personal",
+              repo: "server_configuration",
+              prNumber: 7147,
+              headSha: "headA",
+              branch: "renovate/all-minor",
+            },
+            { isNoPublishTerminal: (jobId) => jobId === 500 }
+          )
+        ).status
+      ).toBe("unknown");
+    });
+
+    test(`migrate heals stranded pending from a terminal ledger row (${forge})`, async () => {
+      await reset();
+      await sql.unsafe(
+        `CREATE TABLE review_jobs (id BIGINT PRIMARY KEY, state TEXT NOT NULL CHECK (state IN ('queued','leased','succeeded','skipped','failed','cancelled')))`
+      );
+      try {
+        await store.ensureIntent({
+          forge,
+          owner: "personal",
+          repo: "server_configuration",
+          issueNumber: 7151,
+          prNumber: 7151,
+          branch: "renovate/all-minor",
+          jobId: 36778,
+          jobKey: "follow-up:personal/server_configuration#7151:headC",
+          jobKind: "follow-up",
+          delivery: "d36778",
+        });
+        await sql.unsafe(`INSERT INTO review_jobs (id, state) VALUES (36778, 'skipped')`);
+        // The lookup-time ledger join already heals stranded pendings, so
+        // one board kick after deploy produces a real review even before
+        // the durable migrate below runs.
+        expect(
+          (
+            await reopen().lookupForReview({
+              forge,
+              owner: "personal",
+              repo: "server_configuration",
+              prNumber: 7151,
+              headSha: "headC",
+              branch: "renovate/all-minor",
+            })
+          ).status
+        ).toBe("unknown");
+        // migrate makes it durable.
+        await store.migrate();
+        expect((await store.getIntent(36778))?.status).toBe("abandoned");
+        expect(
+          (
+            await reopen().lookupForReview({
+              forge,
+              owner: "personal",
+              repo: "server_configuration",
+              prNumber: 7151,
+              headSha: "headC",
+              branch: "renovate/all-minor",
+            })
+          ).status
+        ).toBe("unknown");
+      } finally {
+        await sql.unsafe(`DROP TABLE IF EXISTS review_jobs`);
+      }
+    });
+  }
+});
