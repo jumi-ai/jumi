@@ -507,6 +507,15 @@ export function workflowsReferencingReleaseEnv(files: Record<string, string>): s
   return names.sort();
 }
 
+/**
+ * The `schedule` event drops queued jobs under top-of-hour load, so the nightly
+ * release must not run on minute `0` (or every minute via `*`).
+ */
+export function isSafeNightlyCron(cron: string): boolean {
+  const minute = cron.trim().split(/\s+/)[0] ?? "";
+  return minute !== "" && minute !== "0" && minute !== "*";
+}
+
 type FetchImpl = (input: string, init?: RequestInit) => Promise<Response>;
 
 function githubHeaders(token: string): Record<string, string> {
