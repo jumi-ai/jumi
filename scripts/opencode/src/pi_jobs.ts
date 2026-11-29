@@ -92,6 +92,7 @@ import { PR_DESCRIPTION_FILE, resolveWorkerPrBody, workerPublishSecrets, wrapJum
 import { pullAuthorCanPush } from "./permissions.ts";
 import { preparePiWorkerPrSeed, refreshPiWorkerPrBody } from "./pi_pr_body.ts";
 import { runPiReviewAttempt } from "./pi_review.ts";
+import { loadPiReviewBaseInstructions } from "./pi_review_instructions.ts";
 import { type PiWorkerIntent, runPiWorkerAttempt } from "./pi_worker.ts";
 import type { IssueApi, Pull, ReviewApi } from "./ports.ts";
 import { decideQuotaRetry, type QuotaWaitDecision, QuotaWaitError } from "./quota.ts";
@@ -511,14 +512,14 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
     let baseInstructions = opts.baseInstructions;
     if (baseInstructions === undefined) {
       try {
-        const info = await opts.api.getRepo(opts.owner, opts.repo);
-        const ref = info.default_branch?.trim();
-        if (ref && opts.api.getRepoFile) {
-          const file = await opts.api.getRepoFile(opts.owner, opts.repo, "REVIEW.md", ref);
-          if (file.found && file.content?.trim()) {
-            baseInstructions = `Repository review instructions (default branch):\n${file.content.slice(0, 8000)}`;
-          }
-        }
+        baseInstructions = await loadPiReviewBaseInstructions({
+          cwd: workspace,
+          baseSha: pr.base.sha,
+          files,
+          api: opts.api,
+          owner: opts.owner,
+          repo: opts.repo,
+        });
       } catch (err) {
         log(`pi base instructions unreadable for ${opts.owner}/${opts.repo}: ${errorMessage(err)}`);
       }
