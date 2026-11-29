@@ -2,22 +2,29 @@ import { describe, expect, test } from "bun:test";
 import {
   checkPiHandoff,
   classifyPiAdapterError,
+  classifyPiProviderOutcome,
   hasPiUsage,
   isContributorSku,
   isGooglePiModel,
+  isPiRetryableProviderStatus,
   isPiRouteAllowed,
   KNOWN_PI_ENDPOINTS,
   narrowPiRoutesWithRepo,
+  normalizePiResponseHeaders,
   orderPiRoutes,
   PI_ALLOWED_ROUTES_ENV,
+  PI_PROVIDER_RETRY,
+  PI_PROVIDER_RETRY_AFTER_MAX_MS,
   type PiProfileCatalog,
   type PiProfileDefinition,
+  type PiProviderOutcome,
   PiRouteDeniedError,
   PiRouteNotAllowedError,
   PiRouteNotFoundError,
   PiRouteScopeRefusedError,
   type PiUsage,
   parsePiAllowedRoutes,
+  parsePiProviderRetryAfterMs,
   piAdapterAuthExpired,
   piAdapterCancelled,
   piAdapterDenied,
@@ -25,6 +32,7 @@ import {
   piAdapterQuota,
   piAllowedRoutesFromEnv,
   piFamilyOf,
+  readPiAssistantOutcome,
   resolvePiProfile,
   selectPiRoute,
 } from "../src/pi_profiles.ts";
@@ -340,6 +348,92 @@ describe("adapter result contract", () => {
     expect(piAdapterProviderFailure("fetch failed").retryable).toBe(true);
     expect(piAdapterProviderFailure("529 overloaded").retryable).toBe(true);
     expect(piAdapterProviderFailure("ModelProtocolUnsupported").retryable).toBe(false);
+  });
+
+  test("provider retry stays on while agent retry stays off", () => {
+    expect(PI_PROVIDER_RETRY.maxRetries).toBe(2);
+    expect(PI_PROVIDER_RETRY.maxRetryDelayMs).toBe(60_000);
+    expect(PI_PROVIDER_RETRY_AFTER_MAX_MS).toBe(60_000);
+    expect(isPiRetryableProviderStatus(429)).toBe(true);
+    expect(isPiRetryableProviderStatus(503)).toBe(true);
+    expect(isPiRetryableProviderStatus(408)).toBe(true);
+    expect(isPiRetryableProviderStatus(400)).toBe(false);
+    expect(isPiRetryableProviderStatus(undefined)).toBe(false);
+    expect(normalizePiResponseHeaders({ "Retry-After": "7" })).toEqual({ "retry-after": "7" });
+    expect(normalizePiResponseHeaders(undefined)).toBeUndefined();
+    expect(
+      readPiAssistantOutcome([
+        { type: "message", message: { role: "user", content: "hi" } },
+        { type: "message", message: { role: "assistant", stopReason: "error", errorMessage: "boom" } },
+      ])
+    ).toEqual({ stopReason: "error", errorMessage: "boom" });
+    expect(readPiAssistantOutcome([])).toEqual({});
+  });
+
+  test("bare numbers and generic throttle words are never quota", () => {
+    expect(classifyPiAdapterError("request failed with 429")).toBe("provider-failure");
+    expect(classifyPiAdapterError("Rate limit exceeded, retry in 5s")).toBe("provider-failure");
+    expect(classifyPiAdapterError("too many requests")).toBe("provider-failure");
+    expect(classifyPiAdapterError("account_rate_limit hit")).toBe("provider-failure");
+    expect(classifyPiAdapterError("upstream 503")).toBe("provider-failure");
+    expect(classifyPiAdapterError("FreeUsageLimitError: Free usage exceeded")).toBe("quota");
+  });
+
+  test("provider outcome classifies from outcome only, never Jumi's strings", () => {
+    const quota = classifyPiProviderOutcome({
+      stopReason: "error",
+      errorMessage: "FreeUsageLimitError: Free usage exceeded",
+      status: 429,
+    });
+    expect(quota.kind).toBe("quota");
+    // Incident shape: bare 429 with no limit markers is transient.
+    const bare: PiProviderOutcome = {
+      stopReason: "error",
+      errorMessage: "The inference request failed.",
+      status: 429,
+    };
+    const transient = classifyPiProviderOutcome(bare);
+    expect(transient.kind).toBe("provider-failure");
+    expect(transient.retryable).toBe(true);
+    expect(transient.providerStatus).toBe(429);
+    // Generic throttle words stay transient even on a 429.
+    expect(
+      classifyPiProviderOutcome({
+        stopReason: "error",
+        errorMessage: "Rate limit exceeded, retry in 5s",
+        status: 429,
+      }).kind
+    ).toBe("provider-failure");
+    // Status 401 without text is still auth.
+    expect(classifyPiProviderOutcome({ stopReason: "error", status: 401 }).kind).toBe("auth-expired");
+    // A sub-quota-scale retry delay is a transient rate limit for the infra
+    // ladder with Ns as the floor, never a role hold.
+    const overflow = classifyPiProviderOutcome({
+      stopReason: "error",
+      errorMessage: "Server requested 45s retry delay (max: 60s). upstream busy",
+      status: 429,
+    });
+    expect(overflow.kind).toBe("provider-failure");
+    expect(overflow.retryable).toBe(true);
+    expect(overflow.retryAfterMs).toBe(45_000);
+    expect(overflow.providerStatus).toBe(429);
+    // Only a quota-scale stated delay (>= 1h, the quota-wait floor) may hold
+    // the role; smaller values would otherwise be clamped up to a 1h hold.
+    const quotaScale = classifyPiProviderOutcome({
+      stopReason: "error",
+      errorMessage: "Server requested 3700s retry delay (max: 60s). upstream busy",
+      status: 429,
+    });
+    expect(quotaScale.kind).toBe("quota");
+    expect(quotaScale.quota?.retryAfterMs).toBe(3_700_000);
+    // Caller-side aborts are cancelled, never provider errors.
+    expect(classifyPiProviderOutcome({ stopReason: "aborted", abortedByCaller: true }).kind).toBe("cancelled");
+    // A Retry-After header rides along as the next-attempt floor, capped at 60s.
+    const withHeader = classifyPiProviderOutcome({ stopReason: "error", errorMessage: "boom", status: 503 }, 1_000);
+    expect(withHeader.kind).toBe("provider-failure");
+    expect(parsePiProviderRetryAfterMs({ "retry-after": "120" })).toBe(60_000);
+    expect(parsePiProviderRetryAfterMs({ "retry-after-ms": "2500" })).toBe(2500);
+    expect(parsePiProviderRetryAfterMs({})).toBeUndefined();
   });
 });
 
