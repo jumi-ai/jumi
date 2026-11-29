@@ -189,14 +189,43 @@ afterEach(() => {
   savedUnsandboxed = undefined;
 });
 
-function git(cwd: string, args: string[]): void {
+function git(cwd: string, args: string[], env?: Record<string, string>): void {
   const proc = Bun.spawnSync(["git", ...args], {
     cwd,
     stdout: "pipe",
     stderr: "pipe",
-    env: process.env as Record<string, string>,
+    env: (env ?? process.env) as Record<string, string>,
   });
   if (proc.exitCode !== 0) throw new Error(`git ${args.join(" ")} failed: ${String(proc.stderr)}`);
+}
+
+/**
+ * Hermetic git env for the conflict-merge tests. Production git calls
+ * neutralize ambient config (`GIT_CONFIG_NOSYSTEM`, `GIT_CONFIG_GLOBAL`;
+ * see `gitEnv`), but these tests inject their own env for the release
+ * checkout, so every git invocation the conflict tests perform — seeding,
+ * checkout, and the env the parent merges, commits, and pushes through —
+ * gets the same discipline here. Otherwise ambient state on the machine
+ * running the suite (global or system gitconfig, identity, signing,
+ * hooks, protocol policy) leaks into the merge flow and the tests pass
+ * locally but fail in CI. `GIT_ALLOW_PROTOCOL=file` keeps file-remotes
+ * working under production's `protocol.file.allow=never`, exactly as the
+ * previous inline env did.
+ */
+function piConflictGitEnv(): Record<string, string> {
+  return {
+    PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+    HOME: process.env.HOME ?? "/tmp",
+    ...(process.env.LANG !== undefined ? { LANG: process.env.LANG } : {}),
+    ...(process.env.LC_ALL !== undefined ? { LC_ALL: process.env.LC_ALL } : {}),
+    ...(process.env.TZ !== undefined ? { TZ: process.env.TZ } : {}),
+    ...(process.env.TMPDIR !== undefined ? { TMPDIR: process.env.TMPDIR } : {}),
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_TERMINAL_PROMPT: "0",
+    GIT_OPTIONAL_LOCKS: "0",
+    GIT_ALLOW_PROTOCOL: "file",
+  };
 }
 
 /** Seed a bare repo with `main` and `feature` branches, plus a file the session edits. */
@@ -211,6 +240,38 @@ async function seedBare(bare: string, seed: string): Promise<void> {
   git(seed, ["branch", "-M", "main"]);
   git(seed, ["checkout", "-qb", "feature"]);
   git(process.cwd(), ["clone", "-q", "--bare", seed, bare]);
+}
+
+/** Seed a bare repo where `main` and `feature` diverge on the same lines after a common commit. */
+async function seedConflictBare(bare: string, seed: string): Promise<void> {
+  const env = piConflictGitEnv();
+  git(process.cwd(), ["init", "-q", seed], env);
+  git(seed, ["config", "user.email", "test@example.com"], env);
+  git(seed, ["config", "user.name", "test"], env);
+  await writeFile(join(seed, "app.txt"), "common\n");
+  git(seed, ["add", "-A"], env);
+  git(seed, ["commit", "-qm", "init"], env);
+  git(seed, ["branch", "-M", "main"], env);
+  // Exit-checked: a silent empty SHA here would branch `feature` off the
+  // wrong commit and turn the divergent fixture into a fast-forward.
+  const base = gitOut(seed, ["rev-parse", "HEAD"], env);
+  await writeFile(join(seed, "app.txt"), "main version\n");
+  git(seed, ["commit", "-qam", "main change"], env);
+  git(seed, ["checkout", "-qb", "feature", base], env);
+  await writeFile(join(seed, "app.txt"), "feature version\n");
+  git(seed, ["commit", "-qam", "feature change"], env);
+  git(process.cwd(), ["clone", "-q", "--bare", seed, bare], env);
+}
+
+function gitOut(cwd: string, args: string[], env?: Record<string, string>): string {
+  const proc = Bun.spawnSync(["git", ...args], {
+    cwd,
+    stdout: "pipe",
+    stderr: "pipe",
+    ...(env ? { env } : {}),
+  });
+  if (proc.exitCode !== 0) throw new Error(`git ${args.join(" ")} failed: ${String(proc.stderr)}`);
+  return String(proc.stdout).trim();
 }
 
 describe("pi startup validation", () => {
@@ -703,87 +764,303 @@ describe("pi worker ticks", () => {
     );
   });
 
-  test("follow-up and conflict each record a stamp with the parent pushing", async () => {
+  test("follow-up records a stamp with no changes", async () => {
     allowUnsandboxed();
-    for (const kind of ["follow-up", "conflict"] as const) {
-      await withTempDirs(
-        ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
-        async (home, work, bare, seed) => {
-          await seedBare(bare!, seed!);
-          const store = new MemoryReviewJobStore();
-          await store.enqueueIssue(makeIssueJob({ mode: kind, prNumber: 19, headSha: "abc123" }));
-          const api = makeIssueApi({
-            getRepo: async () => ({
-              name: "demo",
-              full_name: "kirmanak/demo",
-              html_url: "https://gitea.example/kirmanak/demo",
-              clone_url: "https://gitea.example/kirmanak/demo.git",
-              default_branch: "main",
-              owner: { login: "kirmanak" },
-              private: false,
-            }),
-            getPR: async () => ({
-              number: 19,
-              title: "t",
-              body: "b",
-              state: "open",
-              html_url: "https://gitea.example/kirmanak/demo/pulls/19",
-              user: { login: "alice" },
-              head: { ref: "feature", sha: "abc123", repo: { full_name: "kirmanak/demo", clone_url: "x" } },
-              base: { ref: "main", sha: "basesha" },
-              merged: false,
-              created_at: "",
-              updated_at: "",
-            }),
-          });
-          const config = makeWorkerConfig({ workdir: work!, home: home!, harnessMode: "pi" });
-          const steps: Array<{ tool: string; args: Record<string, unknown> }> =
-            kind === "follow-up"
-              ? [
-                  { tool: "jumi_set_pr_body", args: { markdown: "follow-up notes" } },
-                  { tool: "jumi_set_handoff", args: { notes: "done" } },
-                  { tool: "jumi_no_changes", args: { reason: "already fixed" } },
-                ]
-              : [
-                  { tool: "edit", args: { path: "app.txt", edits: [{ oldText: "broken", newText: "fixed" }] } },
-                  { tool: "jumi_set_pr_body", args: { markdown: "resolved" } },
-                  { tool: "jumi_set_handoff", args: { notes: "resolved" } },
-                ];
-          const tick = await processWorkerTick(
-            store,
-            config,
-            api as unknown as IssueApi,
-            "worker-1",
-            {
-              piDeployment: piDeployment(),
-              piSeams: {
-                ...loopbackSeams(steps),
-                prepareCheckout: async (workdir) => {
-                  await rm(workdir, { recursive: true, force: true });
-                  git(process.cwd(), ["clone", "-q", bare!, workdir]);
-                  git(workdir, ["checkout", "-qB", "feature", "origin/feature"]);
-                  return {
-                    branch: "feature",
-                    env: { ...process.env, GIT_ALLOW_PROTOCOL: "file" },
-                    cleanup: async () => undefined,
-                  };
-                },
+    await withTempDirs(
+      ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
+      async (home, work, bare, seed) => {
+        await seedBare(bare!, seed!);
+        const store = new MemoryReviewJobStore();
+        await store.enqueueIssue(makeIssueJob({ mode: "follow-up", prNumber: 19, headSha: "abc123" }));
+        const api = makeIssueApi({
+          getRepo: async () => ({
+            name: "demo",
+            full_name: "kirmanak/demo",
+            html_url: "https://gitea.example/kirmanak/demo",
+            clone_url: "https://gitea.example/kirmanak/demo.git",
+            default_branch: "main",
+            owner: { login: "kirmanak" },
+            private: false,
+          }),
+          getPR: async () => ({
+            number: 19,
+            title: "t",
+            body: "b",
+            state: "open",
+            html_url: "https://gitea.example/kirmanak/demo/pulls/19",
+            user: { login: "alice" },
+            head: { ref: "feature", sha: "abc123", repo: { full_name: "kirmanak/demo", clone_url: "x" } },
+            base: { ref: "main", sha: "basesha" },
+            merged: false,
+            created_at: "",
+            updated_at: "",
+          }),
+        });
+        const config = makeWorkerConfig({ workdir: work!, home: home!, harnessMode: "pi" });
+        const steps: Array<{ tool: string; args: Record<string, unknown> }> = [
+          { tool: "jumi_set_pr_body", args: { markdown: "follow-up notes" } },
+          { tool: "jumi_set_handoff", args: { notes: "done" } },
+          { tool: "jumi_no_changes", args: { reason: "already fixed" } },
+        ];
+        const tick = await processWorkerTick(
+          store,
+          config,
+          api as unknown as IssueApi,
+          "worker-1",
+          {
+            piDeployment: piDeployment(),
+            piSeams: {
+              ...loopbackSeams(steps),
+              prepareCheckout: async (workdir) => {
+                await rm(workdir, { recursive: true, force: true });
+                git(process.cwd(), ["clone", "-q", bare!, workdir]);
+                git(workdir, ["checkout", "-qB", "feature", "origin/feature"]);
+                return {
+                  branch: "feature",
+                  env: { ...process.env, GIT_ALLOW_PROTOCOL: "file" },
+                  cleanup: async () => undefined,
+                };
               },
             },
-            () => undefined
-          );
-          expect(tick).toBe("processed");
-          const row = await store.get(1);
-          expect(row?.harnessMode).toBe("pi");
-          expect(row?.piProfile).toBe("pi-go-spark");
-          expect(row?.piOutcome).toBe("ok");
-          if (kind === "conflict") {
-            const pushed = Bun.spawnSync(["git", "log", "--oneline", "feature"], { cwd: bare!, stdout: "pipe" });
-            expect(String(pushed.stdout)).toContain("Fix the thing");
-          }
-        }
-      );
-    }
+          },
+          () => undefined
+        );
+        expect(tick).toBe("processed");
+        const row = await store.get(1);
+        expect(row?.harnessMode).toBe("pi");
+        expect(row?.piProfile).toBe("pi-go-spark");
+        expect(row?.piOutcome).toBe("ok");
+      }
+    );
+  });
+
+  test("pi conflict resolves a real divergent merge and pushes a merge commit", async () => {
+    allowUnsandboxed();
+    await withTempDirs(
+      ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
+      async (home, work, bare, seed) => {
+        await seedConflictBare(bare!, seed!);
+        // Hermetic git env (see `piConflictGitEnv`): the release checkout
+        // below is the env the parent merges, commits, and pushes through,
+        // so it gets the same ambient-config discipline as production.
+        const gitEnv = piConflictGitEnv();
+        const store = new MemoryReviewJobStore();
+        await store.enqueueIssue(makeIssueJob({ mode: "conflict", prNumber: 19, headSha: "abc123" }));
+        const api = makeIssueApi({
+          getRepo: async () => ({
+            name: "demo",
+            full_name: "kirmanak/demo",
+            html_url: "https://gitea.example/kirmanak/demo",
+            clone_url: "https://gitea.example/kirmanak/demo.git",
+            default_branch: "main",
+            owner: { login: "kirmanak" },
+            private: false,
+          }),
+          getPR: async () => ({
+            number: 19,
+            title: "t",
+            body: "b",
+            state: "open",
+            html_url: "https://gitea.example/kirmanak/demo/pulls/19",
+            user: { login: "alice" },
+            head: { ref: "feature", sha: "abc123", repo: { full_name: "kirmanak/demo", clone_url: "x" } },
+            base: { ref: "main", sha: "basesha" },
+            merged: false,
+            created_at: "",
+            updated_at: "",
+          }),
+        });
+        const config = makeWorkerConfig({ workdir: work!, home: home!, harnessMode: "pi" });
+        const tick = await processWorkerTick(
+          store,
+          config,
+          api as unknown as IssueApi,
+          "worker-1",
+          {
+            piDeployment: piDeployment(),
+            piSeams: {
+              ...loopbackSeams([
+                { tool: "write", args: { path: "app.txt", content: "resolved\n" } },
+                { tool: "jumi_set_pr_body", args: { markdown: "resolved" } },
+                { tool: "jumi_set_handoff", args: { notes: "resolved" } },
+              ]),
+              prepareCheckout: async (workdir) => {
+                await rm(workdir, { recursive: true, force: true });
+                git(process.cwd(), ["clone", "-q", bare!, workdir], gitEnv);
+                git(workdir, ["checkout", "-qB", "feature", "origin/feature"], gitEnv);
+                return {
+                  branch: "feature",
+                  env: gitEnv,
+                  cleanup: async () => undefined,
+                };
+              },
+            },
+          },
+          () => undefined
+        );
+        expect(tick).toBe("processed");
+        const row = await store.get(1);
+        expect(row?.harnessMode).toBe("pi");
+        expect(row?.piProfile).toBe("pi-go-spark");
+        expect(row?.piOutcome).toBe("ok");
+        const pushed = gitOut(bare!, ["log", "--oneline", "feature"], gitEnv);
+        expect(pushed).toContain("Fix the thing");
+        const parents = gitOut(bare!, ["rev-list", "--parents", "-n", "1", "feature"], gitEnv).split(" ");
+        expect(parents).toHaveLength(3);
+        expect(gitOut(bare!, ["merge-base", "--is-ancestor", "main", "feature"], gitEnv)).toBe("");
+        const content = gitOut(bare!, ["show", "feature:app.txt"], gitEnv);
+        expect(content).not.toContain("<<<<<<<");
+        expect(content).toContain("resolved");
+      }
+    );
+  });
+
+  test("pi conflict with leftover markers pushes nothing and settles skipped", async () => {
+    allowUnsandboxed();
+    await withTempDirs(
+      ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
+      async (home, work, bare, seed) => {
+        await seedConflictBare(bare!, seed!);
+        // Hermetic git env (see `piConflictGitEnv`): same discipline as the
+        // resolve-and-push test above.
+        const gitEnv = piConflictGitEnv();
+        const before = gitOut(bare!, ["rev-parse", "feature"], gitEnv);
+        const store = new MemoryReviewJobStore();
+        await store.enqueueIssue(makeIssueJob({ mode: "conflict", prNumber: 19, headSha: "abc123" }));
+        const api = makeIssueApi({
+          getRepo: async () => ({
+            name: "demo",
+            full_name: "kirmanak/demo",
+            html_url: "https://gitea.example/kirmanak/demo",
+            clone_url: "https://gitea.example/kirmanak/demo.git",
+            default_branch: "main",
+            owner: { login: "kirmanak" },
+            private: false,
+          }),
+          getPR: async () => ({
+            number: 19,
+            title: "t",
+            body: "b",
+            state: "open",
+            html_url: "https://gitea.example/kirmanak/demo/pulls/19",
+            user: { login: "alice" },
+            head: { ref: "feature", sha: "abc123", repo: { full_name: "kirmanak/demo", clone_url: "x" } },
+            base: { ref: "main", sha: "basesha" },
+            merged: false,
+            created_at: "",
+            updated_at: "",
+          }),
+        });
+        const config = makeWorkerConfig({ workdir: work!, home: home!, harnessMode: "pi" });
+        const tick = await processWorkerTick(
+          store,
+          config,
+          api as unknown as IssueApi,
+          "worker-1",
+          {
+            piDeployment: piDeployment(),
+            piSeams: {
+              ...loopbackSeams([
+                { tool: "write", args: { path: "other.txt", content: "unrelated\n" } },
+                { tool: "jumi_set_pr_body", args: { markdown: "touched other file" } },
+                { tool: "jumi_set_handoff", args: { notes: "left conflict alone" } },
+              ]),
+              prepareCheckout: async (workdir) => {
+                await rm(workdir, { recursive: true, force: true });
+                git(process.cwd(), ["clone", "-q", bare!, workdir], gitEnv);
+                git(workdir, ["checkout", "-qB", "feature", "origin/feature"], gitEnv);
+                return {
+                  branch: "feature",
+                  env: gitEnv,
+                  cleanup: async () => undefined,
+                };
+              },
+            },
+          },
+          () => undefined
+        );
+        expect(tick).toBe("processed");
+        expect(gitOut(bare!, ["rev-parse", "feature"], gitEnv)).toBe(before);
+        const row = await store.get(1);
+        expect(["skipped", "failed"].includes(row?.state ?? "")).toBe(true);
+        expect(`${row?.error ?? ""} ${row?.resultReason ?? ""}`).toMatch(/unresolved|markers|unmerged/i);
+      }
+    );
+  });
+
+  test("pi conflict on a clean fast-forwardable head settles up-to-date without a push or session", async () => {
+    allowUnsandboxed();
+    await withTempDirs(
+      ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
+      async (home, work, bare, seed) => {
+        await seedBare(bare!, seed!);
+        // Hermetic git env (see `piConflictGitEnv`): same discipline as the
+        // divergent-merge tests above.
+        const gitEnv = piConflictGitEnv();
+        const before = gitOut(bare!, ["rev-parse", "feature"], gitEnv);
+        const store = new MemoryReviewJobStore();
+        await store.enqueueIssue(makeIssueJob({ mode: "conflict", prNumber: 19, headSha: "abc123" }));
+        let sessions = 0;
+        const api = makeIssueApi({
+          getRepo: async () => ({
+            name: "demo",
+            full_name: "kirmanak/demo",
+            html_url: "https://gitea.example/kirmanak/demo",
+            clone_url: "https://gitea.example/kirmanak/demo.git",
+            default_branch: "main",
+            owner: { login: "kirmanak" },
+            private: false,
+          }),
+          getPR: async () => ({
+            number: 19,
+            title: "t",
+            body: "b",
+            state: "open",
+            html_url: "https://gitea.example/kirmanak/demo/pulls/19",
+            user: { login: "alice" },
+            head: { ref: "feature", sha: "abc123", repo: { full_name: "kirmanak/demo", clone_url: "x" } },
+            base: { ref: "main", sha: "basesha" },
+            merged: false,
+            created_at: "",
+            updated_at: "",
+          }),
+        });
+        const config = makeWorkerConfig({ workdir: work!, home: home!, harnessMode: "pi" });
+        const tick = await processWorkerTick(
+          store,
+          config,
+          api as unknown as IssueApi,
+          "worker-1",
+          {
+            piDeployment: piDeployment(),
+            piSeams: {
+              sandboxAvailable: true,
+              sessionDepsFor: async () => {
+                sessions++;
+                const { runtime, model } = await makeLoopback([]);
+                return { modelRuntime: runtime, model, allowedFetchHosts: ["127.0.0.1"] };
+              },
+              prepareCheckout: async (workdir) => {
+                await rm(workdir, { recursive: true, force: true });
+                git(process.cwd(), ["clone", "-q", bare!, workdir], gitEnv);
+                git(workdir, ["checkout", "-qB", "feature", "origin/feature"], gitEnv);
+                return {
+                  branch: "feature",
+                  env: gitEnv,
+                  cleanup: async () => undefined,
+                };
+              },
+            },
+          },
+          () => undefined
+        );
+        expect(tick).toBe("processed");
+        expect(sessions).toBe(0);
+        expect(gitOut(bare!, ["rev-parse", "feature"], gitEnv)).toBe(before);
+        const row = await store.get(1);
+        expect(row?.harnessMode).toBe("pi");
+      }
+    );
   });
 
   test("follow-up push applies set_pr_body to the pull request body", async () => {
@@ -936,7 +1213,10 @@ describe("pi worker ticks", () => {
     await withTempDirs(
       ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
       async (home, work, bare, seed) => {
-        await seedBare(bare!, seed!);
+        // Real divergence: a clean head settles `up-to-date` without a
+        // session or push (see the test above), so the pr-body assertion
+        // needs a conflicted merge for the session to resolve and push.
+        await seedConflictBare(bare!, seed!);
         const store = new MemoryReviewJobStore();
         await store.enqueueIssue(makeIssueJob({ mode: "conflict", prNumber: 19, headSha: "abc123" }));
         const api = makeIssueApi({
@@ -973,7 +1253,7 @@ describe("pi worker ticks", () => {
             piDeployment: piDeployment(),
             piSeams: {
               ...loopbackSeams([
-                { tool: "edit", args: { path: "app.txt", edits: [{ oldText: "broken", newText: "fixed" }] } },
+                { tool: "write", args: { path: "app.txt", content: "resolved\n" } },
                 { tool: "jumi_set_pr_body", args: { markdown: "resolved the conflict" } },
                 { tool: "jumi_set_handoff", args: { notes: "resolved" } },
               ]),

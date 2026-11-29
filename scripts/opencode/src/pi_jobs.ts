@@ -29,15 +29,21 @@ import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { EngineFailedError } from "./engine.ts";
 import {
-  ATTACHMENTS_DIR,
   attachmentsTrackedReason,
-  ENGINE_TEMP_DIR,
   engineScratchTrackedReason,
   ensureEngineScratchIgnored,
   tipTracksAttachments,
   tipTracksEngineScratch,
 } from "./engine_scratch.ts";
 import { buildPiAttemptStamp, type PiAttemptRole, type PiAttemptStamp } from "./pi_attempt.ts";
+import {
+  checkPiConflictCommitted,
+  checkPiConflictPreCommit,
+  piAbortMerge,
+  piCommitAll,
+  piResolveConflictDefaultBranch,
+  startPiConflictMerge,
+} from "./pi_conflict_merge.ts";
 import { runPiHop } from "./pi_hop.ts";
 import { classifyPiGoError } from "./pi_opencode_go.ts";
 import { checkPiHandoff, type PiAdapterResult, type PiResolvedRoute } from "./pi_profiles.ts";
@@ -730,54 +736,6 @@ async function piCloneRepo(opts: {
   return env;
 }
 
-async function piCommitAll(
-  workdir: string,
-  env: Record<string, string | undefined>,
-  message: string,
-  author: { name: string; email: string },
-  abortSignal?: AbortSignal
-): Promise<boolean> {
-  const configArgs = gitConfigArgs();
-  const run = (args: string[]) =>
-    abortSignal
-      ? runGit([...configArgs, ...args], { cwd: workdir, env, signal: abortSignal })
-      : runGit([...configArgs, ...args], { cwd: workdir, env });
-  const withoutScratch = (status: string): string =>
-    status
-      .split(/\r?\n/)
-      .filter((line) => {
-        if (!line.trim()) return false;
-        const rest = line.length >= 4 ? line.slice(3) : line;
-        const parts = rest.split(" -> ").map((part) => part.trim().replace(/^"|"$/g, "").replace(/\/$/, ""));
-        if (parts.length === 0) return true;
-        // A rename line counts as scratch-only when every side is scratch.
-        return !parts.every(
-          (path) =>
-            path === ENGINE_TEMP_DIR ||
-            path.startsWith(`${ENGINE_TEMP_DIR}/`) ||
-            path === ATTACHMENTS_DIR ||
-            path.startsWith(`${ATTACHMENTS_DIR}/`)
-        );
-      })
-      .join("\n")
-      .trim();
-  const status = await run(["status", "--porcelain"]);
-  if (!withoutScratch(status)) return false;
-  // The checkout's `.git/info/exclude` (written by `preparePiWorkerCheckout`)
-  // already ignores scratch, so a plain `add -A` skips provider auth and
-  // session transcripts. An explicit `:(exclude)` pathspec is not used here:
-  // on some git versions it errors when the path is ignored. As defense in
-  // depth for a missing exclude entry, unstage anything under scratch that
-  // the add above may have picked up; this is a no-op when nothing was
-  // staged and exits quietly when the paths do not exist.
-  await run(["add", "-A"]);
-  await run(["reset", "-q", "--", ENGINE_TEMP_DIR, ATTACHMENTS_DIR]);
-  const again = await run(["status", "--porcelain"]);
-  if (!withoutScratch(again)) return false;
-  await run(["-c", `user.name=${author.name}`, "-c", `user.email=${author.email}`, "commit", "-m", message]);
-  return true;
-}
-
 /**
  * Build the follow-up feedback markdown with the same snapshot/feedback
  * builders the legacy path stages (buildFollowUpSnapshot +
@@ -1001,6 +959,29 @@ export async function runPiWorkerJob(
     // Observation only; never fail the job.
   }
   try {
+    if (opts.kind === "conflict" && release) {
+      const defaultBranch = await piResolveConflictDefaultBranch({
+        defaultBranch: opts.defaultBranch,
+        owner: opts.owner,
+        repo: opts.repo,
+        api: opts.api,
+      });
+      const started = await startPiConflictMerge({
+        workdir,
+        env: release.env,
+        defaultBranch,
+        log,
+        ...(opts.abortSignal ? { abortSignal: opts.abortSignal } : {}),
+      });
+      if (started.status === "up-to-date") {
+        await savePi({
+          kind: "skip",
+          reason: "pi worker: no changes",
+          piAttempt: buildPiAttemptStamp({ route: firstRoute, role, outcome: "ok" }),
+        });
+        return { status: "up-to-date" };
+      }
+    }
     const hop = await runPiHop({
       routes: names.length === 1 ? [names[0]!] : [names[0]!, names[1]!],
       catalog: opts.deployment.catalog,
@@ -1252,6 +1233,25 @@ async function publishPiWorkerRelease(
   // before checking porcelain. Otherwise the feedback file alone makes
   // piCommitAll dirty and produces a feedback-only commit.
   await stripSentinels(workdir, [...JUMI_SENTINEL_FILES]);
+  if (opts.kind === "conflict") {
+    const defaultBranch = await piResolveConflictDefaultBranch({
+      defaultBranch: opts.defaultBranch,
+      owner: opts.owner,
+      repo: opts.repo,
+      api: opts.api,
+    });
+    const checked = await checkPiConflictPreCommit({
+      workdir,
+      env: release.env,
+      defaultBranch,
+      ...(opts.abortSignal ? { abortSignal: opts.abortSignal } : {}),
+    });
+    if (!checked.ok) {
+      await piAbortMerge(workdir, release.env, opts.abortSignal);
+      await opts.savePi({ kind: "error", error: checked.reason, piAttempt: opts.stamp });
+      return { status: "skipped", reason: checked.reason };
+    }
+  }
   const dirty = await piCommitAll(
     workdir,
     release.env,
@@ -1260,9 +1260,46 @@ async function publishPiWorkerRelease(
     opts.abortSignal
   );
   if (!dirty) {
+    if (opts.kind === "conflict") {
+      const defaultBranch = await piResolveConflictDefaultBranch({
+        defaultBranch: opts.defaultBranch,
+        owner: opts.owner,
+        repo: opts.repo,
+        api: opts.api,
+      });
+      const checked = await checkPiConflictCommitted({
+        workdir,
+        env: release.env,
+        defaultBranch,
+        ...(opts.abortSignal ? { abortSignal: opts.abortSignal } : {}),
+      });
+      if (!checked.ok) {
+        await piAbortMerge(workdir, release.env, opts.abortSignal);
+        await opts.savePi({ kind: "error", error: checked.reason, piAttempt: opts.stamp });
+        return { status: "skipped", reason: checked.reason };
+      }
+    }
     await opts.savePi({ kind: "skip", reason: "pi worker: no changes", piAttempt: opts.stamp });
     if (opts.kind === "conflict") return { status: "up-to-date" };
     return { status: "no-changes" };
+  }
+  if (opts.kind === "conflict") {
+    const defaultBranch = await piResolveConflictDefaultBranch({
+      defaultBranch: opts.defaultBranch,
+      owner: opts.owner,
+      repo: opts.repo,
+      api: opts.api,
+    });
+    const checked = await checkPiConflictCommitted({
+      workdir,
+      env: release.env,
+      defaultBranch,
+      ...(opts.abortSignal ? { abortSignal: opts.abortSignal } : {}),
+    });
+    if (!checked.ok) {
+      await opts.savePi({ kind: "error", error: checked.reason, piAttempt: opts.stamp });
+      return { status: "skipped", reason: checked.reason };
+    }
   }
   const run = (args: string[], cwd: string) =>
     opts.abortSignal
