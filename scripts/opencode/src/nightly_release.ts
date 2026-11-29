@@ -41,7 +41,7 @@ export const NIGHTLY_PI_PROFILE = {
   endpoint: NIGHTLY_PI_ENDPOINT,
   fundingPool: "go-subscription",
   payer: "go-subscription",
-  credentialRef: "env:JUMI_PI_GO_KEY",
+  credentialRef: "env:OPENCODE_API_KEY",
   scopes: ["public"],
   sku: NIGHTLY_PI_SKU,
 } as const;

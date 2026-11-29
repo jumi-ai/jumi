@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { readFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { piAllowedHostsForRoute, resolveEvalPiRoute, resolveEvalPiRouteNamed } from "../src/eval_harness.ts";
 import {
@@ -32,6 +33,7 @@ import {
   NIGHTLY_EVAL_BUDGET_DEFAULT,
   NIGHTLY_PI_ENDPOINT,
   NIGHTLY_PI_MODEL,
+  NIGHTLY_PI_PROFILE,
   NIGHTLY_PI_PROVIDER,
   NIGHTLY_PI_ROUTE_NAME,
   NIGHTLY_PI_SKU,
@@ -50,6 +52,8 @@ import {
   workflowsReferencingReleaseEnv,
 } from "../src/nightly_release.ts";
 import type { PiProfileCatalog } from "../src/pi_profiles.ts";
+import { listReviewEvalFixtures } from "../src/review_eval.ts";
+import { listWorkerEvalFixtures } from "../src/worker_eval.ts";
 
 const repoRoot = join(import.meta.dir, "..", "..", "..");
 
@@ -729,5 +733,99 @@ describe("nightly promotion ordering", () => {
     expect(versionTagIndex).toBeLessThan(publishIndex);
     expect(latestTagIndex).toBeGreaterThan(publishIndex);
     expect(lastCreate).toBeGreaterThan(publishIndex);
+  });
+});
+
+describe("nightly eval gate roster", () => {
+  test("shipped fixtures yield exactly 4 worker and 8 review gate cases", async () => {
+    const worker = await listWorkerEvalFixtures();
+    const review = await listReviewEvalFixtures();
+    expect([...worker].sort()).toEqual(["done-while-ci-pending", "greet-shout", "median-fix", "notes-deploy"]);
+    expect([...review].sort()).toEqual(["adult-boundary", "missing-await", "money-rounding", "path-traversal"]);
+    const keys = expectedCaseKeys(worker, review);
+    expect(keys).toHaveLength(12);
+    expect(keys.filter((key) => key.startsWith("worker/"))).toHaveLength(4);
+    expect(keys.filter((key) => key.startsWith("review/"))).toHaveLength(8);
+    expect(keys).toEqual([...keys].sort());
+    expect(keys).toContain("worker/median-fix/single");
+    expect(keys).toContain("review/adult-boundary/defective");
+    expect(keys).toContain("review/adult-boundary/repaired");
+  });
+
+  test("nightly Pi profile labels the Go key env without resolving it", () => {
+    expect(NIGHTLY_PI_PROFILE.credentialRef).toBe("env:OPENCODE_API_KEY");
+    expect(defaultNightlyPiCatalog()[NIGHTLY_PI_ROUTE_NAME].credentialRef).toBe("env:OPENCODE_API_KEY");
+  });
+
+  test("the eval step delivers the Go key as OPENCODE_API_KEY and fails fast when empty", async () => {
+    const yaml = await readFile(join(repoRoot, ".github", "workflows", "jumi-nightly-release.yml"), "utf8");
+    expect(yaml).not.toContain("JUMI_PI_GO_KEY");
+    const start = yaml.indexOf("- name: Run Pi evals in the tested images and decide");
+    expect(start).toBeGreaterThan(-1);
+    const next = yaml.indexOf("\n      - name: ", start + 1);
+    const step = next < 0 ? yaml.slice(start) : yaml.slice(start, next);
+    expect(step).toContain("OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}");
+    const passthroughs = step.match(/-e OPENCODE_API_KEY\b/g) ?? [];
+    expect(passthroughs).toHaveLength(2);
+    const guardIndex = step.indexOf('if [ -z "${OPENCODE_API_KEY:-}"');
+    const firstDocker = step.indexOf("docker run");
+    expect(guardIndex).toBeGreaterThan(-1);
+    expect(firstDocker).toBeGreaterThan(-1);
+    expect(guardIndex).toBeLessThan(firstDocker);
+  });
+
+  test("both eval CLIs gate pi harnesses on the Go key before the trial loop", async () => {
+    for (const file of ["src/worker_eval.ts", "src/review_eval.ts"]) {
+      const source = await readFile(join(repoRoot, "scripts", "opencode", file), "utf8");
+      expect(source).toContain("resolvePiGoApiKey");
+      expect(source).toContain("piGoMissingKeyMessage");
+      expect(source).toContain('harnesses.includes("pi")');
+    }
+  });
+});
+
+describe("eval pi fail-fast without a key", () => {
+  async function runEvalCli(script: string, outDir: string): Promise<{ code: number; text: string }> {
+    const env: Record<string, string> = {};
+    for (const [key, value] of Object.entries(process.env)) {
+      if (key === "OPENCODE_API_KEY" || key === "OPENCODE_API_KEY_FILE") continue;
+      if (value !== undefined) env[key] = value;
+    }
+    const proc = Bun.spawn(["bun", script, "--out", outDir, "--harness", "pi"], {
+      cwd: join(repoRoot, "scripts", "opencode"),
+      stdout: "pipe",
+      stderr: "pipe",
+      env,
+    });
+    const [out, err, code] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+    return { code, text: `${out}\n${err}` };
+  }
+
+  test("worker eval with --harness pi and no key exits non-zero with one key-free message", async () => {
+    const outDir = await mkdtemp(join(tmpdir(), "worker-eval-nokey-"));
+    try {
+      const { code, text } = await runEvalCli("src/worker_eval.ts", outDir);
+      expect(code).not.toBe(0);
+      expect(text).toContain("OPENCODE_API_KEY is not set");
+      await expect(readFile(join(outDir, "results.jsonl"), "utf8")).rejects.toThrow();
+    } finally {
+      await rm(outDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  });
+
+  test("review eval with --harness pi and no key exits non-zero with one key-free message", async () => {
+    const outDir = await mkdtemp(join(tmpdir(), "review-eval-nokey-"));
+    try {
+      const { code, text } = await runEvalCli("src/review_eval.ts", outDir);
+      expect(code).not.toBe(0);
+      expect(text).toContain("OPENCODE_API_KEY is not set");
+      await expect(readFile(join(outDir, "results.jsonl"), "utf8")).rejects.toThrow();
+    } finally {
+      await rm(outDir, { recursive: true, force: true }).catch(() => undefined);
+    }
   });
 });
