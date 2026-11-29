@@ -7,6 +7,7 @@ import { logDiagnostic } from "./diagnostics.ts";
 import { type Engine, resolveEngine } from "./engine.ts";
 import { ATTACHMENTS_DIR, ENGINE_TEMP_DIR, ensureEngineScratchIgnored } from "./engine_scratch.ts";
 import { withEngineChain } from "./fallback.ts";
+import { isGithubRateLimitWaitError } from "./github_rate_limit.ts";
 import { isInfraFailure } from "./infra.ts";
 import type { IssueApi } from "./ports.ts";
 import { isQuotaWaitError } from "./quota.ts";
@@ -732,7 +733,7 @@ export async function runClaimedLoop<T>(
       await loop.detachWorktree();
       return { status: "cancelled" };
     }
-    if (isInfraFailure(err) || isQuotaWaitError(err)) {
+    if (isInfraFailure(err) || isQuotaWaitError(err) || isGithubRateLimitWaitError(err)) {
       await loop.stopHeartbeat();
       await loop.detachWorktree();
       throw err;
@@ -740,7 +741,7 @@ export async function runClaimedLoop<T>(
     try {
       if (onFailure) await onFailure(err);
     } catch (next) {
-      if (isInfraFailure(next) || isQuotaWaitError(next)) {
+      if (isInfraFailure(next) || isQuotaWaitError(next) || isGithubRateLimitWaitError(next)) {
         await loop.stopHeartbeat();
         await loop.detachWorktree();
         throw next;
