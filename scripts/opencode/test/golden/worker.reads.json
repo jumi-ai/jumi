@@ -331,21 +331,14 @@
   "worker.test.ts::53": {
     "name": "processWorkerTick",
     "reads": {
-      "findStickyIssueComment": 2,
-      "getIssue": 1,
-      "getRepo": 1,
-      "listIssueDependencies": 2,
-      "listOpenPulls": 1,
-      "listRepoIssues": 1
+      "getRepo": 1
     }
   },
   "worker.test.ts::54": {
     "name": "processWorkerTick",
     "reads": {
       "findStickyIssueComment": 2,
-      "getCollaboratorPermission": 1,
-      "getIssue": 2,
-      "getPR": 2,
+      "getIssue": 1,
       "getRepo": 1,
       "listIssueDependencies": 2,
       "listOpenPulls": 1,
@@ -355,6 +348,19 @@
   "worker.test.ts::55": {
     "name": "processWorkerTick",
     "reads": {
+      "findStickyIssueComment": 2,
+      "getCollaboratorPermission": 1,
+      "getIssue": 2,
+      "getPR": 2,
+      "getRepo": 1,
+      "listIssueDependencies": 2,
+      "listOpenPulls": 1,
+      "listRepoIssues": 1
+    }
+  },
+  "worker.test.ts::56": {
+    "name": "processWorkerTick",
+    "reads": {
       "findStickyIssueComment": 1,
       "getIssue": 1,
       "getRepo": 1,
@@ -363,7 +369,7 @@
       "listRepoIssues": 1
     }
   },
-  "worker.test.ts::56": {
+  "worker.test.ts::57": {
     "name": "processWorkerTick",
     "reads": {
       "findStickyIssueComment": 2,
@@ -376,7 +382,7 @@
       "listRepoIssues": 1
     }
   },
-  "worker.test.ts::57": {
+  "worker.test.ts::58": {
     "name": "processWorkerTick",
     "reads": {
       "findStickyIssueComment": 1,
@@ -387,15 +393,11 @@
       "listRepoIssues": 1
     }
   },
-  "worker.test.ts::58": {
+  "worker.test.ts::59": {
     "name": "processWorkerTick",
     "reads": {
       "getRepo": 1
     }
-  },
-  "worker.test.ts::59": {
-    "name": "processWorkerTick",
-    "reads": {}
   },
   "worker.test.ts::6": {
     "name": "processWorkerTick",
@@ -403,13 +405,13 @@
   },
   "worker.test.ts::60": {
     "name": "processWorkerTick",
-    "reads": {
-      "getRepo": 1
-    }
+    "reads": {}
   },
   "worker.test.ts::61": {
     "name": "processWorkerTick",
-    "reads": {}
+    "reads": {
+      "getRepo": 1
+    }
   },
   "worker.test.ts::62": {
     "name": "processWorkerTick",
@@ -429,9 +431,7 @@
   },
   "worker.test.ts::66": {
     "name": "processWorkerTick",
-    "reads": {
-      "getRepo": 1
-    }
+    "reads": {}
   },
   "worker.test.ts::67": {
     "name": "processWorkerTick",
@@ -442,13 +442,13 @@
   "worker.test.ts::68": {
     "name": "processWorkerTick",
     "reads": {
-      "getPR": 1,
       "getRepo": 1
     }
   },
   "worker.test.ts::69": {
     "name": "processWorkerTick",
     "reads": {
+      "getPR": 1,
       "getRepo": 1
     }
   },
@@ -472,6 +472,12 @@
     }
   },
   "worker.test.ts::72": {
+    "name": "processWorkerTick",
+    "reads": {
+      "getRepo": 1
+    }
+  },
+  "worker.test.ts::73": {
     "name": "processWorkerTick",
     "reads": {
       "findStickyIssueComment": 1,

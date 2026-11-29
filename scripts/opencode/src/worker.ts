@@ -1186,6 +1186,13 @@ export async function processWorkerTick(
         );
       }
       await releaseLeaseOnShutdown(store, row.id, row.jobKey, leasedBy, logger, "worker expire failed");
+      // Released for a later attempt: the retried run may still push, so the
+      // intent stays pending (mirrors the throw-path abort handling below).
+      try {
+        await store.provenance.rependIntentForRetry(row.id);
+      } catch {
+        // Never fail the job on provenance settlement.
+      }
       return "processed";
     }
     // Cancel, lost-owner, and external-shutdown above win. A recorded fence

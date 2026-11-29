@@ -1308,6 +1308,57 @@ describe("processWorkerTick", () => {
     expect((await store.provenance.getIntent(jobId))?.status).toBe("pending");
   });
 
+  test("cancelled shutdown release keeps the publication intent pending (fail-closed)", async () => {
+    const store = new MemoryReviewJobStore();
+    await store.enqueueIssue(makeIssueJob());
+    const jobId = store.rows[0]!.id;
+    const abort = new AbortController();
+    const started = Promise.withResolvers<void>();
+    const tick = processWorkerTick(
+      store,
+      makeWorkerConfig(),
+      workerApi(),
+      "worker-1",
+      {
+        abortSignal: abort.signal,
+        implement: async (opts: Parameters<typeof implementIssue>[0]) => {
+          await opts.provenance!.ensureIntent({
+            forge: "gitea",
+            owner: opts.job.owner,
+            repo: opts.job.repo,
+            issueNumber: 12,
+            prNumber: 7,
+            branch: "jumi/issue-12-fix-the-thing",
+            jobId: opts.provenanceJob!.jobId,
+            jobKey: opts.provenanceJob!.jobKey,
+            jobKind: opts.provenanceJob!.kind,
+            delivery: opts.provenanceJob!.delivery,
+          });
+          started.resolve();
+          await waitUntilAborted(opts.abortSignal);
+          return { status: "cancelled" };
+        },
+      },
+      () => undefined
+    );
+    await started.promise;
+    abort.abort();
+    await tick;
+    expect(store.rows[0]?.state).toBe("queued");
+    // Released for a later attempt that may still push: the intent stays
+    // pending and a later review of another head still refuses fail-closed.
+    expect((await store.provenance.getIntent(jobId))?.status).toBe("pending");
+    const blocked = await store.provenance.lookupForReview({
+      forge: "gitea",
+      owner: "kirmanak",
+      repo: "demo",
+      prNumber: 7,
+      headSha: "some-other-head",
+      branch: "jumi/issue-12-fix-the-thing",
+    });
+    expect(blocked.status).toBe("pending");
+  });
+
   test("quota wait exhaust at 30h posts stuck and does not retry", async () => {
     await withDirs(async (home, workdir) => {
       const store = new MemoryReviewJobStore();
