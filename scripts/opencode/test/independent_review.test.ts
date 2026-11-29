@@ -188,40 +188,50 @@ describe("resolveIndependentReviewers", () => {
     if (outcome.kind === "selected") expect(outcome.chosen.name).toBe("third");
   });
 
-  test("filtering to none fails closed without success", () => {
+  test("filtering to none falls back to the whole chain with a fallback diagnostic", () => {
     const outcome = resolveIndependentReviewers({
       chain: chain(),
       provenance: knownProvenance([OPUS_CLAUDE, GROK_OPENCODE]),
       policy: policy(),
       headSha: "headX",
     });
-    expect(outcome.kind).toBe("refused");
-    if (outcome.kind === "refused") {
-      expect(outcome.reason.startsWith(INDEPENDENT_REVIEW_UNAVAILABLE_PREFIX)).toBe(true);
-      expect(isTerminalSkipReason(outcome.reason)).toBe(true);
+    expect(outcome.kind).toBe("selected");
+    if (outcome.kind === "selected") {
+      expect(outcome.fallback).toBe(true);
+      expect(outcome.eligible.map((r) => r.name)).toEqual(["opus-review", "grok-review"]);
+      expect(outcome.diagnostics.fallback).toBe(true);
+      expect(outcome.diagnostics.fallbackReason ?? outcome.diagnostics.reason ?? "").toContain("falling back");
+      expect(outcome.diagnostics.reason?.startsWith(INDEPENDENT_REVIEW_UNAVAILABLE_PREFIX) ?? false).toBe(false);
     }
   });
 
-  test("unmapped writer fails closed rather than reinterpreting as primary", () => {
+  test("unmapped writer reviews on the ordinary chain with a diagnostic", () => {
     const outcome = resolveIndependentReviewers({
       chain: chain(),
       provenance: knownProvenance([{ type: "opencode", model: "old/legacy-model" }]),
       policy: policy(),
       headSha: "oldhead",
     });
-    expect(outcome.kind).toBe("refused");
-    if (outcome.kind === "refused") expect(outcome.reason).toContain("unmapped");
+    expect(outcome.kind).toBe("unknown");
+    if (outcome.kind === "unknown") {
+      expect(outcome.eligible.map((r) => r.name)).toEqual(["opus-review", "grok-review"]);
+      expect(outcome.diagnostics.reason ?? "").toContain("unmapped");
+      expect(outcome.diagnostics.reason?.startsWith(INDEPENDENT_REVIEW_UNAVAILABLE_PREFIX) ?? false).toBe(false);
+    }
   });
 
-  test("unmapped candidate fails closed", () => {
+  test("unmapped candidate reviews on the ordinary chain with a diagnostic", () => {
     const outcome = resolveIndependentReviewers({
       chain: [...chain(), { name: "new", type: "opencode", model: "new/model" }],
       provenance: knownProvenance([OPUS_CLAUDE]),
       policy: policy(),
       headSha: "h",
     });
-    expect(outcome.kind).toBe("refused");
-    if (outcome.kind === "refused") expect(outcome.reason).toContain("reviewer lacks");
+    expect(outcome.kind).toBe("unknown");
+    if (outcome.kind === "unknown") {
+      expect(outcome.diagnostics.reason ?? "").toContain("reviewer lacks");
+      expect(outcome.diagnostics.reason?.startsWith(INDEPENDENT_REVIEW_UNAVAILABLE_PREFIX) ?? false).toBe(false);
+    }
   });
 
   test("dormant catalog entries are never eligible", () => {
@@ -232,8 +242,10 @@ describe("resolveIndependentReviewers", () => {
       policy: policy(),
       headSha: "h",
     });
-    // Only the active chain filters; the dormant grok runner cannot rescue it.
-    expect(outcome.kind).toBe("refused");
+    // Only the active chain filters; the dormant grok runner cannot rescue it,
+    // so the single-writer chain falls back to itself with a fallback diagnostic.
+    expect(outcome.kind).toBe("selected");
+    if (outcome.kind === "selected") expect(outcome.fallback).toBe(true);
   });
 
   test("unknown external authorship follows the ordinary chain", () => {
@@ -260,7 +272,7 @@ describe("resolveIndependentReviewers", () => {
     }
   });
 
-  test("pending and failed provenance never bypass the rule", () => {
+  test("pending and failed provenance review on the ordinary chain", () => {
     for (const status of ["pending", "failed"] as const) {
       const outcome = resolveIndependentReviewers({
         chain: chain(),
@@ -278,7 +290,11 @@ describe("resolveIndependentReviewers", () => {
         policy: policy(),
         headSha: "h",
       });
-      expect(outcome.kind).toBe("refused");
+      expect(outcome.kind).toBe("unknown");
+      if (outcome.kind === "unknown") {
+        expect(outcome.eligible.map((r) => r.name)).toEqual(["opus-review", "grok-review"]);
+        expect(outcome.diagnostics.reason?.startsWith(INDEPENDENT_REVIEW_UNAVAILABLE_PREFIX) ?? false).toBe(false);
+      }
     }
   });
 
@@ -428,7 +444,7 @@ describe("reviewPullRequest independent selection", () => {
     });
   });
 
-  test("no eligible reviewer fails closed with failure status and no artifact", async () => {
+  test("no eligible reviewer falls back with a fallback line and success status", async () => {
     const store = new MemoryProvenanceStore();
     await store.confirmPublication({
       forge: "gitea",
@@ -447,7 +463,8 @@ describe("reviewPullRequest independent selection", () => {
     await withWorkspace(async (workspace) => {
       const statuses: Array<{ state: string; description?: string }> = [];
       let ran = 0;
-      const persisted: Array<{ kind: string; reason?: string }> = [];
+      const persisted: Array<{ kind: string; reason?: string; markdown?: string }> = [];
+      const logs: string[] = [];
       const result = await reviewPullRequest({
         ...baseOptions,
         workspace,
@@ -463,19 +480,26 @@ describe("reviewPullRequest independent selection", () => {
         independentReview: policy(),
         provenance: store,
         forgeKind: "gitea",
-        persistResult: async (value) => {
-          persisted.push(value as { kind: string; reason?: string });
+        logger: (msg: string) => {
+          logs.push(msg);
         },
-        engine: async () => {
+        runnerSelection: "random-start",
+        runnerRandom: () => 0,
+        persistResult: async (value) => {
+          persisted.push(value as { kind: string; reason?: string; markdown?: string });
+        },
+        engine: async (opts) => {
           ran++;
-          return { status: "ok" };
+          await writeFile(join(workspace, "JUMI_REVIEW.md"), "Looks good\n<!-- jumi-check: success -->");
+          return { status: "ok", runner: { type: opts.type ?? "opencode", model: opts.model } };
         },
       });
-      expect(result.status).toBe("skipped");
-      expect(result.reason?.startsWith(INDEPENDENT_REVIEW_UNAVAILABLE_PREFIX)).toBe(true);
-      expect(ran).toBe(0);
-      expect(statuses.at(-1)?.state).toBe("failure");
-      expect(persisted[0]?.kind).toBe("skip");
+      expect(result).toEqual({ status: "posted" });
+      expect(ran).toBe(1);
+      expect(result.reason?.startsWith(INDEPENDENT_REVIEW_UNAVAILABLE_PREFIX) ?? false).toBe(false);
+      const markdown = persisted.find((p) => p.kind === "markdown")?.markdown ?? "";
+      expect(markdown).toContain("Reviewer family also wrote this PR");
+      expect(statuses.at(-1)?.state).not.toBe("failure");
     });
   });
 
@@ -504,7 +528,7 @@ describe("reviewPullRequest independent selection", () => {
     });
   });
 
-  test("pending provenance fails closed without running the model", async () => {
+  test("pending provenance reviews on the ordinary chain without refusing", async () => {
     const store = new MemoryProvenanceStore();
     await store.ensureIntent({
       forge: "gitea",
@@ -529,17 +553,19 @@ describe("reviewPullRequest independent selection", () => {
         independentReview: policy(),
         provenance: store,
         forgeKind: "gitea",
-        engine: async () => {
+        engine: async (opts) => {
           ran++;
-          return { status: "ok" };
+          await writeFile(join(workspace, "JUMI_REVIEW.md"), "Looks good\n<!-- jumi-check: success -->");
+          return { status: "ok", runner: { type: opts.type ?? "opencode", model: opts.model } };
         },
       });
-      expect(result.reason?.startsWith(INDEPENDENT_REVIEW_UNAVAILABLE_PREFIX)).toBe(true);
-      expect(ran).toBe(0);
+      expect(result).toEqual({ status: "posted" });
+      expect(ran).toBe(1);
+      expect(result.reason?.startsWith(INDEPENDENT_REVIEW_UNAVAILABLE_PREFIX) ?? false).toBe(false);
     });
   });
 
-  test("provenance storage failure fails closed when enabled", async () => {
+  test("provenance storage failure reviews on the ordinary chain when enabled", async () => {
     const failing = {
       lookupForReview: async () => {
         throw new Error("db down");
@@ -556,13 +582,15 @@ describe("reviewPullRequest independent selection", () => {
         independentReview: policy(),
         provenance: failing,
         forgeKind: "gitea",
-        engine: async () => {
+        engine: async (opts) => {
           ran++;
-          return { status: "ok" };
+          await writeFile(join(workspace, "JUMI_REVIEW.md"), "Looks good\n<!-- jumi-check: success -->");
+          return { status: "ok", runner: { type: opts.type ?? "opencode", model: opts.model } };
         },
       });
-      expect(result.reason).toContain("lookup failed");
-      expect(ran).toBe(0);
+      expect(result).toEqual({ status: "posted" });
+      expect(ran).toBe(1);
+      expect(result.reason?.startsWith(INDEPENDENT_REVIEW_UNAVAILABLE_PREFIX) ?? false).toBe(false);
     });
   });
 
@@ -641,6 +669,311 @@ describe("reviewPullRequest independent selection", () => {
       });
       expect(result).toEqual({ status: "posted" });
       expect(seen).toEqual(["openai/gpt-5.5"]);
+    });
+  });
+
+  test("preferred family reviews with no fallback line", async () => {
+    const store = new MemoryProvenanceStore();
+    await store.confirmPublication({
+      forge: "gitea",
+      owner: "kirmanak",
+      repo: "demo",
+      prNumber: 7,
+      branch: "feature",
+      headSha: "head1",
+      contributors: [{ ...OPUS_CLAUDE }],
+      publisher: { ...OPUS_CLAUDE },
+      jobId: 1,
+      jobKey: "k",
+      delivery: "d",
+      jobKind: "implement",
+    });
+    await withWorkspace(async (workspace) => {
+      const seen: string[] = [];
+      const persisted: Array<{ kind: string; markdown?: string }> = [];
+      const result = await reviewPullRequest({
+        ...baseOptions,
+        workspace,
+        gitRunner: frozenGit("head1"),
+        api: independentApi({ getPR: async () => makePR({ head: makeBranch({ ref: "feature", sha: "head1" }) }) }),
+        chain: [
+          { name: "codex-review", type: "codex", model: "gpt-6", effort: "high" },
+          { name: "opus-review", type: "claude", model: "claude-opus-5", effort: "high" },
+        ],
+        independentReview: {
+          enabled: true,
+          groups: {
+            opus: [{ type: "claude", model: "claude-opus-5" }],
+            codex: [{ type: "codex", model: "gpt-6" }],
+          },
+        },
+        provenance: store,
+        forgeKind: "gitea",
+        persistResult: async (value) => {
+          persisted.push(value as { kind: string; markdown?: string });
+        },
+        engine: async (opts) => {
+          seen.push(opts.model);
+          await writeFile(join(workspace, "JUMI_REVIEW.md"), "Looks good\n<!-- jumi-check: success -->");
+          return { status: "ok", runner: { type: opts.type ?? "opencode", model: opts.model } };
+        },
+      });
+      expect(result).toEqual({ status: "posted" });
+      expect(seen).toEqual(["gpt-6"]);
+      const markdown = persisted.find((p) => p.kind === "markdown")?.markdown ?? "";
+      expect(markdown).not.toContain("Reviewer family also wrote this PR");
+    });
+  });
+
+  test("quota hop into a writer family completes with the fallback line", async () => {
+    const store = new MemoryProvenanceStore();
+    const threePolicy = {
+      enabled: true,
+      groups: {
+        opus: [{ type: "claude", model: "claude-opus-5" }],
+        grok: [{ type: "opencode", model: "xai/grok-4.6" }],
+        gpt: [{ type: "codex", model: "gpt-6" }],
+      },
+    };
+    await store.confirmPublication({
+      forge: "gitea",
+      owner: "kirmanak",
+      repo: "demo",
+      prNumber: 7,
+      branch: "feature",
+      headSha: "head1",
+      contributors: [{ ...OPUS_CLAUDE }, { ...GROK_OPENCODE }],
+      publisher: { ...GROK_OPENCODE },
+      jobId: 1,
+      jobKey: "k",
+      delivery: "d",
+      jobKind: "implement",
+    });
+    await withWorkspace(async (workspace) => {
+      const seen: string[] = [];
+      const persisted: Array<{ kind: string; markdown?: string }> = [];
+      const result = await reviewPullRequest({
+        ...baseOptions,
+        workspace,
+        gitRunner: frozenGit("head1"),
+        api: independentApi({ getPR: async () => makePR({ head: makeBranch({ ref: "feature", sha: "head1" }) }) }),
+        chain: [
+          { name: "gpt-review", type: "codex", model: "gpt-6", effort: "high" },
+          { name: "opus-review", type: "claude", model: "claude-opus-5", effort: "high" },
+          { name: "grok-review", type: "opencode", model: "xai/grok-4.6", variant: "high" },
+        ],
+        independentReview: threePolicy,
+        provenance: store,
+        forgeKind: "gitea",
+        persistResult: async (value) => {
+          persisted.push(value as { kind: string; markdown?: string });
+        },
+        engine: async (opts) => {
+          seen.push(opts.model);
+          if (seen.length === 1) {
+            return { status: "exit", exitCode: 1, message: "429 rate limit exceeded" };
+          }
+          await writeFile(join(workspace, "JUMI_REVIEW.md"), "Looks good\n<!-- jumi-check: success -->");
+          return { status: "ok", runner: { type: opts.type ?? "opencode", model: opts.model } };
+        },
+      });
+      expect(result).toEqual({ status: "posted" });
+      expect(seen.length).toBe(2);
+      expect(seen[0]).toBe("gpt-6");
+      const markdown = persisted.find((p) => p.kind === "markdown")?.markdown ?? "";
+      expect(markdown).toContain("Reviewer family also wrote this PR");
+    });
+  });
+
+  test("failed and unmapped provenance review on the ordinary chain", async () => {
+    // failed intent
+    const failedStore = new MemoryProvenanceStore();
+    await failedStore.ensureIntent({
+      forge: "gitea",
+      owner: "kirmanak",
+      repo: "demo",
+      issueNumber: 12,
+      prNumber: 7,
+      branch: "feature",
+      jobId: 11,
+      jobKey: "k",
+      jobKind: "implement",
+      delivery: "d",
+    });
+    await failedStore.markIntentFailed(11, "boom", "head1");
+    for (const store of [failedStore]) {
+      await withWorkspace(async (workspace) => {
+        const result = await reviewPullRequest({
+          ...baseOptions,
+          workspace,
+          gitRunner: frozenGit("head1"),
+          api: independentApi({ getPR: async () => makePR({ head: makeBranch({ ref: "feature", sha: "head1" }) }) }),
+          chain: chain(),
+          independentReview: policy(),
+          provenance: store,
+          forgeKind: "gitea",
+          engine: async (opts) => {
+            await writeFile(join(workspace, "JUMI_REVIEW.md"), "Looks good\n<!-- jumi-check: success -->");
+            return { status: "ok", runner: { type: opts.type ?? "opencode", model: opts.model } };
+          },
+        });
+        expect(result).toEqual({ status: "posted" });
+        expect(result.reason?.startsWith(INDEPENDENT_REVIEW_UNAVAILABLE_PREFIX) ?? false).toBe(false);
+      });
+    }
+    // unmapped writer
+    const unmappedStore = new MemoryProvenanceStore();
+    await unmappedStore.confirmPublication({
+      forge: "gitea",
+      owner: "kirmanak",
+      repo: "demo",
+      prNumber: 7,
+      branch: "feature",
+      headSha: "head1",
+      contributors: [{ type: "opencode", model: "old/legacy-model" }],
+      publisher: { type: "opencode", model: "old/legacy-model" },
+      jobId: 2,
+      jobKey: "k2",
+      delivery: "d",
+      jobKind: "implement",
+    });
+    await withWorkspace(async (workspace) => {
+      const persisted: Array<{ kind: string; markdown?: string }> = [];
+      const result = await reviewPullRequest({
+        ...baseOptions,
+        workspace,
+        gitRunner: frozenGit("head1"),
+        api: independentApi({ getPR: async () => makePR({ head: makeBranch({ ref: "feature", sha: "head1" }) }) }),
+        chain: chain(),
+        independentReview: policy(),
+        provenance: unmappedStore,
+        forgeKind: "gitea",
+        persistResult: async (value) => {
+          persisted.push(value as { kind: string; markdown?: string });
+        },
+        engine: async (opts) => {
+          await writeFile(join(workspace, "JUMI_REVIEW.md"), "Looks good\n<!-- jumi-check: success -->");
+          return { status: "ok", runner: { type: opts.type ?? "opencode", model: opts.model } };
+        },
+      });
+      expect(result).toEqual({ status: "posted" });
+      expect(result.reason?.startsWith(INDEPENDENT_REVIEW_UNAVAILABLE_PREFIX) ?? false).toBe(false);
+    });
+    // unmapped reviewer candidate
+    const unmappedCandidateStore = new MemoryProvenanceStore();
+    await unmappedCandidateStore.confirmPublication({
+      forge: "gitea",
+      owner: "kirmanak",
+      repo: "demo",
+      prNumber: 7,
+      branch: "feature",
+      headSha: "head1",
+      contributors: [{ ...OPUS_CLAUDE }],
+      publisher: { ...OPUS_CLAUDE },
+      jobId: 3,
+      jobKey: "k3",
+      delivery: "d",
+      jobKind: "implement",
+    });
+    await withWorkspace(async (workspace) => {
+      const result = await reviewPullRequest({
+        ...baseOptions,
+        workspace,
+        gitRunner: frozenGit("head1"),
+        api: independentApi({ getPR: async () => makePR({ head: makeBranch({ ref: "feature", sha: "head1" }) }) }),
+        chain: [...chain(), { name: "new", type: "opencode", model: "new/model" }],
+        independentReview: policy(),
+        provenance: unmappedCandidateStore,
+        forgeKind: "gitea",
+        engine: async (opts) => {
+          await writeFile(join(workspace, "JUMI_REVIEW.md"), "Looks good\n<!-- jumi-check: success -->");
+          return { status: "ok", runner: { type: opts.type ?? "opencode", model: opts.model } };
+        },
+      });
+      expect(result).toEqual({ status: "posted" });
+      expect(result.reason?.startsWith(INDEPENDENT_REVIEW_UNAVAILABLE_PREFIX) ?? false).toBe(false);
+    });
+  });
+
+  test("old refusal stays kickable: same commit requeues into a real review", async () => {
+    const legacyReason = `${INDEPENDENT_REVIEW_UNAVAILABLE_PREFIX} no eligible reviewer for head1 (writers: claude:claude-opus-5)`;
+    expect(isTerminalSkipReason(legacyReason)).toBe(true);
+    const store = new MemoryProvenanceStore();
+    await store.confirmPublication({
+      forge: "gitea",
+      owner: "kirmanak",
+      repo: "demo",
+      prNumber: 7,
+      branch: "feature",
+      headSha: "head1",
+      contributors: [{ ...OPUS_CLAUDE }, { ...GROK_OPENCODE }],
+      publisher: { ...GROK_OPENCODE },
+      jobId: 1,
+      jobKey: "k",
+      delivery: "d",
+      jobKind: "implement",
+    });
+    await withWorkspace(async (workspace) => {
+      const result = await reviewPullRequest({
+        ...baseOptions,
+        workspace,
+        gitRunner: frozenGit("head1"),
+        api: independentApi({ getPR: async () => makePR({ head: makeBranch({ ref: "feature", sha: "head1" }) }) }),
+        chain: chain(),
+        independentReview: policy(),
+        provenance: store,
+        forgeKind: "gitea",
+        runnerSelection: "random-start",
+        runnerRandom: () => 0,
+        engine: async (opts) => {
+          await writeFile(join(workspace, "JUMI_REVIEW.md"), "Looks good\n<!-- jumi-check: success -->");
+          return { status: "ok", runner: { type: opts.type ?? "opencode", model: opts.model } };
+        },
+      });
+      expect(result).toEqual({ status: "posted" });
+    });
+  });
+
+  test("independent preference behaves the same on github", async () => {
+    const store = new MemoryProvenanceStore();
+    await store.confirmPublication({
+      forge: "github",
+      owner: "kirmanak",
+      repo: "demo",
+      prNumber: 7,
+      branch: "feature",
+      headSha: "head1",
+      contributors: [{ ...OPUS_CLAUDE }, { ...GROK_OPENCODE }],
+      publisher: { ...GROK_OPENCODE },
+      jobId: 1,
+      jobKey: "k",
+      delivery: "d",
+      jobKind: "implement",
+    });
+    await withWorkspace(async (workspace) => {
+      const persisted: Array<{ kind: string; markdown?: string }> = [];
+      const result = await reviewPullRequest({
+        ...baseOptions,
+        workspace,
+        gitRunner: frozenGit("head1"),
+        api: independentApi({ getPR: async () => makePR({ head: makeBranch({ ref: "feature", sha: "head1" }) }) }),
+        chain: chain(),
+        independentReview: policy(),
+        provenance: store,
+        forgeKind: "github",
+        runnerSelection: "random-start",
+        runnerRandom: () => 0,
+        persistResult: async (value) => {
+          persisted.push(value as { kind: string; markdown?: string });
+        },
+        engine: async (opts) => {
+          await writeFile(join(workspace, "JUMI_REVIEW.md"), "Looks good\n<!-- jumi-check: success -->");
+          return { status: "ok", runner: { type: opts.type ?? "opencode", model: opts.model } };
+        },
+      });
+      expect(result).toEqual({ status: "posted" });
+      const markdown = persisted.find((p) => p.kind === "markdown")?.markdown ?? "";
+      expect(markdown).toContain("Reviewer family also wrote this PR");
     });
   });
 });
