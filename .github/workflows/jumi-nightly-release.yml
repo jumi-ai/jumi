@@ -15,8 +15,8 @@ name: Jumi nightly release
 
 on:
   schedule:
-    # 02:00 UTC is ~03:00 Stockholm (Default).
-    - cron: "0 2 * * *"
+    # 02:17 UTC is ~03:17 Stockholm (Default).
+    - cron: "17 2 * * *"
   workflow_dispatch:
     inputs:
       skip_evals:

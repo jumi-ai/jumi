@@ -25,6 +25,7 @@ import {
   isBotActor,
   isHeadReleased,
   isOverrideActorAllowed,
+  isSafeNightlyCron,
   issueBodyFromEvaluation,
   labelsForOutcome,
   NIGHTLY_EVAL_BUDGET_DEFAULT,
@@ -499,6 +500,25 @@ describe("release environment guard", () => {
     expect(yaml).toContain("steps.gate.outputs.decision == 'eval' && steps.override.outputs.skipped != 'true'");
     // The override publishes like a passing night but never closes the rolling issue.
     expect(yaml).toContain("steps.override.outputs.skipped == 'true' && steps.gate.outputs.decision == 'eval'");
+  });
+});
+
+describe("nightly schedule", () => {
+  function scheduleCrons(yaml: string): string[] {
+    return [...yaml.matchAll(/cron:\s*["']([^"']+)["']/g)].map((match) => match[1] ?? "").filter((cron) => cron !== "");
+  }
+
+  test("the scheduled night runs off the top of the hour", async () => {
+    const yaml = await readFile(join(repoRoot, ".github", "workflows", "jumi-nightly-release.yml"), "utf8");
+    const crons = scheduleCrons(yaml);
+    expect(crons.length).toBeGreaterThan(0);
+    for (const cron of crons) expect(isSafeNightlyCron(cron)).toBe(true);
+  });
+
+  test("top-of-hour and every-minute crons are unsafe", () => {
+    expect(isSafeNightlyCron("0 2 * * *")).toBe(false);
+    expect(isSafeNightlyCron("* 2 * * *")).toBe(false);
+    expect(isSafeNightlyCron("17 2 * * *")).toBe(true);
   });
 });
 
