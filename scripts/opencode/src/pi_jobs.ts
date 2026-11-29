@@ -772,15 +772,16 @@ interface PiFollowUpFeedback {
  * builders the legacy path stages (buildFollowUpSnapshot +
  * buildFeedbackMarkdown) plus the same failing-CI markdown the legacy path
  * stages in JUMI_CI.md (buildCiMarkdown + baseForMarkdown, same size
- * limits). Returns undefined when the pull cannot be read or the snapshot
- * fails, so the session still runs on the issue text. Pending or green CI
+ * limits). Fail-closed like legacy: a snapshot failure rethrows so the tick
+ * retries instead of running the session blind with no CI evidence (which
+ * would sit as a silent `no-changes` on a red head). Pending or green CI
  * leaves today's behaviour unchanged: no CI section is added.
  */
 async function loadPiFollowUpFeedback(
   opts: PiWorkerJobOptions,
   pr: Pull,
   log: (message: string) => void
-): Promise<PiFollowUpFeedback | undefined> {
+): Promise<PiFollowUpFeedback> {
   try {
     const defaultBranch = opts.defaultBranch ?? pr.base.ref;
     const trigger =
@@ -875,7 +876,7 @@ async function loadPiFollowUpFeedback(
     log(
       `pi follow-up feedback unavailable for ${opts.owner}/${opts.repo}#${opts.issueNumber}: ${(err as Error)?.message ?? String(err)}`
     );
-    return undefined;
+    throw err;
   }
 }
 
@@ -1119,32 +1120,34 @@ export async function runPiWorkerJob(
       prSeed = prepared.prSeed;
       piClosingKeyword = prepared.closingKeyword;
     }
-    if (prepared.pr !== undefined) {
+    if (prepared.pr === undefined) {
+      // Fail-closed like legacy: without the pull there is no feedback and
+      // no CI evidence, so running the session blind could sit as a silent
+      // `no-changes` on a red head. Throw so the tick retries instead.
+      throw new EngineFailedError(
+        `pi follow-up feedback unavailable for ${opts.owner}/${opts.repo}#${opts.issueNumber}: pull request unreadable`,
+        false
+      );
+    }
+    // Fail-closed like legacy: a snapshot throw propagates (after the log
+    // in `loadPiFollowUpFeedback`) so the tick retries instead of running
+    // the session blind with no CI evidence on a possibly red head.
+    const loaded = await loadPiFollowUpFeedback(opts, prepared.pr, log);
+    followUpFeedback = loaded.markdown;
+    followUpCi = loaded.ci;
+    followUpAutoRerun = loaded.autoRerunEnabled;
+    followUpBaseRef = prepared.pr.base.ref || opts.defaultBranch;
+    followUpBaseSha = prepared.pr.base.sha;
+    try {
+      await writeFile(join(workdir, "JUMI_FEEDBACK.md"), followUpFeedback, "utf8");
+    } catch (err) {
+      log(`pi follow-up feedback write failed: ${(err as Error)?.message ?? String(err)}`);
+    }
+    if (loaded.ciMarkdown) {
       try {
-        const loaded = await loadPiFollowUpFeedback(opts, prepared.pr, log);
-        if (loaded) {
-          followUpFeedback = loaded.markdown;
-          followUpCi = loaded.ci;
-          followUpAutoRerun = loaded.autoRerunEnabled;
-          followUpBaseRef = prepared.pr.base.ref || opts.defaultBranch;
-          followUpBaseSha = prepared.pr.base.sha;
-          try {
-            await writeFile(join(workdir, "JUMI_FEEDBACK.md"), followUpFeedback, "utf8");
-          } catch (err) {
-            log(`pi follow-up feedback write failed: ${(err as Error)?.message ?? String(err)}`);
-          }
-          if (loaded.ciMarkdown) {
-            try {
-              await writeFile(join(workdir, CI_LOG_FILE), loaded.ciMarkdown, "utf8");
-            } catch (err) {
-              log(`pi follow-up CI write failed: ${(err as Error)?.message ?? String(err)}`);
-            }
-          }
-        }
+        await writeFile(join(workdir, CI_LOG_FILE), loaded.ciMarkdown, "utf8");
       } catch (err) {
-        log(
-          `pi follow-up feedback unavailable for ${opts.owner}/${opts.repo}#${opts.issueNumber}: ${(err as Error)?.message ?? String(err)}`
-        );
+        log(`pi follow-up CI write failed: ${(err as Error)?.message ?? String(err)}`);
       }
     }
   }
