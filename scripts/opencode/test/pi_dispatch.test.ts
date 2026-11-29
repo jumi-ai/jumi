@@ -1213,7 +1213,10 @@ describe("pi worker ticks", () => {
     await withTempDirs(
       ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
       async (home, work, bare, seed) => {
-        await seedBare(bare!, seed!);
+        // Real divergence: a clean head settles `up-to-date` without a
+        // session or push (see the test above), so the pr-body assertion
+        // needs a conflicted merge for the session to resolve and push.
+        await seedConflictBare(bare!, seed!);
         const store = new MemoryReviewJobStore();
         await store.enqueueIssue(makeIssueJob({ mode: "conflict", prNumber: 19, headSha: "abc123" }));
         const api = makeIssueApi({
@@ -1250,7 +1253,7 @@ describe("pi worker ticks", () => {
             piDeployment: piDeployment(),
             piSeams: {
               ...loopbackSeams([
-                { tool: "edit", args: { path: "app.txt", edits: [{ oldText: "broken", newText: "fixed" }] } },
+                { tool: "write", args: { path: "app.txt", content: "resolved\n" } },
                 { tool: "jumi_set_pr_body", args: { markdown: "resolved the conflict" } },
                 { tool: "jumi_set_handoff", args: { notes: "resolved" } },
               ]),
