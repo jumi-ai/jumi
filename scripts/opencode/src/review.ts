@@ -136,8 +136,8 @@ import {
   OPENCODE_RUNNER_TYPE,
   orderChainForJob,
   orderChainForRetry,
-  resolveRunnerSelection,
   type RunnerStamp,
+  resolveRunnerSelection,
 } from "./runners.ts";
 import type { SkipLatchStore } from "./skip_latches.ts";
 import { INCOMPLETE_REVIEW_STUCK } from "./skip_why_texts.ts";
@@ -2451,9 +2451,7 @@ export async function reviewPullRequest(opts: ReviewOptions): Promise<ReviewResu
         chosen: outcome.diagnostics.chosen ?? null,
         reason: outcome.diagnostics.reason ?? outcome.diagnostics.fallbackReason ?? null,
         fallback: outcome.kind === "selected" ? (outcome.fallback ? true : false) : false,
-        ...(outcome.kind === "selected" && outcome.fallbackReason
-          ? { fallback_reason: outcome.fallbackReason }
-          : {}),
+        ...(outcome.kind === "selected" && outcome.fallbackReason ? { fallback_reason: outcome.fallbackReason } : {}),
       });
       if (outcome.kind === "disabled" || outcome.kind === "unknown") {
         // Writers unknown: ordinary chain with a diagnostic, never a refusal.
@@ -2483,7 +2481,13 @@ export async function reviewPullRequest(opts: ReviewOptions): Promise<ReviewResu
         let rotatedPreferred: NamedRunner[];
         if (preferred.length > 1) {
           rotatedPreferred = opts.failedRunner
-            ? orderChainForRetry(preferred, runnerSelection, opts.runnerRandom ?? Math.random, opts.failedRunner, cooldownOrdering)
+            ? orderChainForRetry(
+                preferred,
+                runnerSelection,
+                opts.runnerRandom ?? Math.random,
+                opts.failedRunner,
+                cooldownOrdering
+              )
             : orderChainForJob(preferred, runnerSelection, opts.runnerRandom ?? Math.random, cooldownOrdering);
           if (rotatedPreferred.length === 0) rotatedPreferred = [...preferred];
         } else {

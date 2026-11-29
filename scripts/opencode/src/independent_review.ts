@@ -13,8 +13,7 @@ export const INDEPENDENT_REVIEW_UNAVAILABLE_PREFIX = "Independent review unavail
 export const PROVENANCE_UNKNOWN_DIAGNOSTIC = "provenance-unknown/independence-not-established";
 
 /** One short line published when the chosen reviewer's family also wrote the head. */
-export const INDEPENDENT_REVIEW_FALLBACK_LINE =
-  "Reviewer family also wrote this PR: no other family available";
+export const INDEPENDENT_REVIEW_FALLBACK_LINE = "Reviewer family also wrote this PR: no other family available";
 
 export function isIndependentReviewRefusal(reason: string | null | undefined): boolean {
   if (!reason) return false;
@@ -287,7 +286,12 @@ export function resolveIndependentReviewers(input: {
     if (!writerGroups.includes(family)) writerGroups.push(family);
   }
   if (unmappedWriters.length > 0) {
-    return unknownOutcome(head, provenance.status, chain, `writer lacks independence group for ${head} (unmapped: ${unmappedWriters.join(", ")}); ordinary reviewer chain applies with independence not attested`);
+    return unknownOutcome(
+      head,
+      provenance.status,
+      chain,
+      `writer lacks independence group for ${head} (unmapped: ${unmappedWriters.join(", ")}); ordinary reviewer chain applies with independence not attested`
+    );
   }
 
   // Unmapped chain candidates likewise mean independence cannot be
