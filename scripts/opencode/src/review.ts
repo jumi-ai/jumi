@@ -34,13 +34,9 @@ import { extractClosingIssueNumbers, extractWorkingIssueNumber, isWipOrDraft } f
 import { isGithubRateLimitError, isGithubRateLimitWaitError, throwIfGithubRateLimitWait } from "./github_rate_limit.ts";
 import { extractOriginalTitle } from "./implement.ts";
 import {
-  INDEPENDENT_REVIEW_FALLBACK_LINE,
   isIndependentReviewRefusal,
-  isWriterFamilyRunner,
   provenanceLookupFailureReason,
   resolveIndependentReviewers,
-  stripIndependentFallbackLine,
-  withIndependentFallbackLine,
 } from "./independent_review.ts";
 import { isInfraFailure } from "./infra.ts";
 import { resolvePermissions } from "./permissions.ts";
@@ -106,6 +102,11 @@ import { findPreviousReview, isJumiReviewComment, loadReviewDelta, type ReviewDe
 import { parseBlockingFindings, partitionRisksForAdvisoryRule } from "./review_findings.ts";
 import { recordBlockingFindingOutcomes, resolveFindingWriterRunner } from "./review_findings_publish.ts";
 import { collectRecentHistory } from "./review_history.ts";
+import {
+  createIndependentFallbackApplier,
+  initialIndependentReviewChainState,
+  planIndependentChain,
+} from "./review_independent.ts";
 import { randomReviewMcpToken, startReviewMcpServer } from "./review_mcp.ts";
 import { DEFAULT_MAX_REVIEW_MD_BYTES, loadReviewMdSectionsFromBase } from "./review_md.ts";
 import {
@@ -2402,12 +2403,13 @@ export async function reviewPullRequest(opts: ReviewOptions): Promise<ReviewResu
   // (selection over that set), then fall back to the whole active chain;
   // unknown or unsure provenance reviews on the ordinary chain with a diagnostic.
   // Availability/auth/quota hops continue into writer families instead of ending.
-  let independentPolicy: IndependentReviewConfig | undefined;
-  let independentWriterFamilies: string[] = [];
-  let independentWritersKnown = false;
-  let independentFallbackAtSelection = false;
-  let independentFallbackReason: string | undefined;
-  let independentSelectionDone = false;
+  let independentChainState = initialIndependentReviewChainState();
+  const applyPlannedChain = (planned: { effectiveChain: NamedRunner[]; state: typeof independentChainState }) => {
+    independentChainState = planned.state;
+    effectiveChain = planned.effectiveChain;
+    effectiveFallbackModel = undefined;
+    effectiveFallbackVariant = undefined;
+  };
   if (opts.independentReview?.enabled === true) {
     const active = effectiveChain && effectiveChain.length > 0 ? [...effectiveChain] : activeReviewChain(opts);
     let lookup: ProvenanceLookup | undefined;
@@ -2454,58 +2456,21 @@ export async function reviewPullRequest(opts: ReviewOptions): Promise<ReviewResu
         fallback: outcome.kind === "selected" ? (outcome.fallback ? true : false) : false,
         ...(outcome.kind === "selected" && outcome.fallbackReason ? { fallback_reason: outcome.fallbackReason } : {}),
       });
-      if (outcome.kind === "disabled" || outcome.kind === "unknown") {
-        // Writers unknown: ordinary chain with a diagnostic, never a refusal.
-        effectiveChain = outcome.eligible;
-        effectiveFallbackModel = undefined;
-        effectiveFallbackVariant = undefined;
-      } else if (outcome.fallback) {
-        // Writers cover the chain: whole chain under the normal selection mode.
-        independentPolicy = opts.independentReview;
-        independentWriterFamilies = [...outcome.writerFamilies];
-        independentWritersKnown = true;
-        independentFallbackAtSelection = true;
-        independentFallbackReason = outcome.fallbackReason;
-        effectiveChain = outcome.eligible;
-        effectiveFallbackModel = undefined;
-        effectiveFallbackVariant = undefined;
-      } else {
-        // Preferred non-writer set exists: random-start over that set, with
-        // writer families appended so quota/auth/provider hops continue
-        // into them instead of ending the review.
-        independentPolicy = opts.independentReview;
-        independentWriterFamilies = [...outcome.writerFamilies];
-        independentWritersKnown = true;
-        const preferred = outcome.eligible;
-        const preferredNames = new Set(preferred.map((r) => r.name));
-        const remainder = active.filter((r) => !preferredNames.has(r.name));
-        let rotatedPreferred: NamedRunner[];
-        if (preferred.length > 1) {
-          rotatedPreferred = opts.failedRunner
-            ? orderChainForRetry(
-                preferred,
-                runnerSelection,
-                opts.runnerRandom ?? Math.random,
-                opts.failedRunner,
-                cooldownOrdering
-              )
-            : orderChainForJob(preferred, runnerSelection, opts.runnerRandom ?? Math.random, cooldownOrdering);
-          if (rotatedPreferred.length === 0) rotatedPreferred = [...preferred];
-        } else {
-          rotatedPreferred = [...preferred];
-        }
-        logDiagnostic(log, "runner_selection", {
+      // Ordinary chain when unknown, whole chain on fallback, else preferred set first.
+      applyPlannedChain(
+        planIndependentChain({
+          active,
+          outcome,
+          policy: opts.independentReview,
+          runnerSelection,
+          ...(opts.failedRunner ? { failedRunner: opts.failedRunner } : {}),
+          ...(opts.runnerRandom ? { runnerRandom: opts.runnerRandom } : {}),
+          ...(cooldownOrdering ? { cooldownOrdering } : {}),
+          log,
           review: `${repoFullName}#${pr.number}`,
           head: reviewedHeadSha,
-          selection: runnerSelection,
-          start: rotatedPreferred[0]?.name ?? null,
-          order: describeAttemptOrder([...rotatedPreferred, ...remainder]),
-        });
-        effectiveChain = [...rotatedPreferred, ...remainder];
-        effectiveFallbackModel = undefined;
-        effectiveFallbackVariant = undefined;
-        independentSelectionDone = true;
-      }
+        })
+      );
     }
   }
 
@@ -2515,7 +2480,7 @@ export async function reviewPullRequest(opts: ReviewOptions): Promise<ReviewResu
   // artifact-recovery calls reuse this order via the engine wrapper. Cooled
   // runners are excluded before the pick so a dead runner is not rediscovered.
   // Skipped when independent preference already rotated its preferred set above.
-  if (!independentSelectionDone && effectiveChain && effectiveChain.length > 1) {
+  if (!independentChainState.selectionDone && effectiveChain && effectiveChain.length > 1) {
     const rotated = opts.failedRunner
       ? orderChainForRetry(
           effectiveChain,
@@ -3100,46 +3065,14 @@ export async function reviewPullRequest(opts: ReviewOptions): Promise<ReviewResu
     // Stamp for the spawn that produced the verdict; after a hop, the runner that ran.
     let runner: string | undefined;
     let runnerStampForIndependence: RunnerStamp | undefined;
-    let independentFallbackLogged = false;
-    const independentFallbackForRunner = (): { fellBack: boolean; reason?: string } => {
-      if (!independentWritersKnown || !independentPolicy) return { fellBack: false };
-      const stamp = runnerStampForIndependence;
-      if (!stamp) return { fellBack: false };
-      if (!isWriterFamilyRunner(independentPolicy, independentWriterFamilies, stamp)) return { fellBack: false };
-      if (independentFallbackAtSelection && independentFallbackReason) {
-        return { fellBack: true, reason: independentFallbackReason };
-      }
-      return {
-        fellBack: true,
-        reason: `reviewer shares writer family (${independentWriterFamilies.join(", ")}); ${INDEPENDENT_REVIEW_FALLBACK_LINE}`,
-      };
-    };
-    const applyIndependentFallback = (markdown: string): string => {
-      const check = independentFallbackForRunner();
-      // Parent-owned disclosure: add iff fallback, strip otherwise, so child
-      // output can never forge the line on an independent review. Stripping
-      // first also normalizes a forged line to the canonical placement.
-      if (!check.fellBack) return stripIndependentFallbackLine(markdown);
-      const withLine = withIndependentFallbackLine(stripIndependentFallbackLine(markdown));
-      if (!independentFallbackLogged) {
-        independentFallbackLogged = true;
-        logDiagnostic(log, "independent_review", {
-          review: reviewLabel,
-          head: reviewedHeadSha,
-          policy: "enabled",
-          provenance_status: "known",
-          writers: null,
-          writer_groups: independentWriterFamilies.join(",") || null,
-          excluded: independentWriterFamilies.join(",") || null,
-          eligible: null,
-          chosen: runner ?? null,
-          reason: check.reason ?? null,
-          fallback: true,
-          ...(check.reason ? { fallback_reason: check.reason } : {}),
-        });
-      }
-      return withLine;
-    };
+    const applyIndependentFallback = createIndependentFallbackApplier({
+      state: independentChainState,
+      log,
+      reviewLabel,
+      head: reviewedHeadSha,
+      getRunnerStamp: () => runnerStampForIndependence,
+      getRunner: () => runner,
+    }).applyMarkdown;
     // Parent-owned per-spawn review verdict server. The model records findings
     // and the verdict through MCP tools; the parent publishes from this
     // in-memory state, never from a file. The token rides only in the harness

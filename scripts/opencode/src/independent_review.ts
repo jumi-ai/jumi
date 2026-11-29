@@ -1,6 +1,20 @@
+import {
+  INDEPENDENT_REVIEW_FALLBACK_LINE,
+  stripIndependentFallbackLine,
+  withIndependentFallbackLine,
+} from "./independent_review_fallback.ts";
+import {
+  buildFamilyMap,
+  describeIdentity,
+  familyOfRunner,
+  familyOfStamp,
+  identityKeyOfStamp,
+} from "./independent_review_family.ts";
 import type { ProvenanceLookup } from "./provenance.ts";
 import type { IndependentReviewConfig, NamedRunner, RunnerStamp } from "./runners.ts";
 import { errorMessage } from "./util/error.ts";
+
+export { INDEPENDENT_REVIEW_FALLBACK_LINE, stripIndependentFallbackLine, withIndependentFallbackLine };
 
 /**
  * Prefix for historical fail-closed refusals. New code never produces it:
@@ -12,120 +26,11 @@ import { errorMessage } from "./util/error.ts";
 export const INDEPENDENT_REVIEW_UNAVAILABLE_PREFIX = "Independent review unavailable:";
 export const PROVENANCE_UNKNOWN_DIAGNOSTIC = "provenance-unknown/independence-not-established";
 
-/** One short line published when the chosen reviewer's family also wrote the head. */
-export const INDEPENDENT_REVIEW_FALLBACK_LINE = "Reviewer family also wrote this PR: no other family available";
+export { isWriterFamilyRunner } from "./independent_review_family.ts";
 
 export function isIndependentReviewRefusal(reason: string | null | undefined): boolean {
   if (!reason) return false;
   return reason.startsWith(INDEPENDENT_REVIEW_UNAVAILABLE_PREFIX);
-}
-
-/** Family identity ignores effort/variant AND credential: a subscription Claude
- * and an API-key Claude on the same model are the same writer. Same family
- * across levels or billing stays one family. Nothing is guessed from harness,
- * provider prefix, or fuzzy model-name matching. */
-function independenceIdentityKey(type: string, model: string): string {
-  return `${type.trim().toLowerCase()}|${model.trim()}`;
-}
-
-function identityKeyOfStamp(stamp: RunnerStamp): string | undefined {
-  const type = (stamp.type ?? "").trim();
-  const model = (stamp.model ?? "").trim();
-  if (!type || !model) return undefined;
-  return independenceIdentityKey(type, model);
-}
-
-function identityKeyOfRunner(runner: { type?: string; model: string }): string | undefined {
-  const type = (runner.type ?? "opencode").trim();
-  const model = (runner.model ?? "").trim();
-  if (!type || !model) return undefined;
-  return independenceIdentityKey(type, model);
-}
-
-function describeIdentity(type: string, model: string): string {
-  return `${type.trim()}:${model.trim()}`;
-}
-
-function buildFamilyMap(policy: IndependentReviewConfig): Map<string, string> {
-  const map = new Map<string, string>();
-  for (const [family, members] of Object.entries(policy.groups)) {
-    for (const member of members) {
-      const key = independenceIdentityKey(member.type, member.model);
-      const owner = map.get(key);
-      if (owner && owner !== family) {
-        throw new Error(
-          `Invalid JUMI_RUNNERS_FILE: independence identity ${member.type}:${member.model} in contradictory groups ${owner} and ${family}`
-        );
-      }
-      map.set(key, family);
-    }
-  }
-  return map;
-}
-
-function familyOfStamp(stamp: RunnerStamp, familyMap: Map<string, string>): string | undefined {
-  const key = identityKeyOfStamp(stamp);
-  if (!key) return undefined;
-  return familyMap.get(key);
-}
-
-function familyOfRunner(runner: { type?: string; model: string }, familyMap: Map<string, string>): string | undefined {
-  const key = identityKeyOfRunner(runner);
-  if (!key) return undefined;
-  return familyMap.get(key);
-}
-
-/** True when the stamp's independence family is one of the writer families. */
-export function isWriterFamilyRunner(
-  policy: IndependentReviewConfig,
-  writerFamilies: readonly string[],
-  runner: { type?: string; model: string }
-): boolean {
-  if (writerFamilies.length === 0) return false;
-  try {
-    const family = familyOfRunner(runner, buildFamilyMap(policy));
-    return family != null && writerFamilies.includes(family);
-  } catch {
-    return false;
-  }
-}
-
-const CHECK_LINE_RE = /<!--\s*jumi-check:\s*(success|failure)(?:\s*;.*?)?\s*-->\s*$/i;
-
-/** Remove every parent-owned fallback disclosure line. The fallback line is
- * parent-owned: child output (file artifact or MCP verdict) must never be
- * able to forge it on an independent review, so the parent strips any such
- * line when not in fallback and normalizes to the canonical placement when
- * in fallback. Matching is by substring so quoted or emphasized forgeries
- * are also removed. Identity when the line is absent. */
-export function stripIndependentFallbackLine(markdown: string): string {
-  if (!markdown.includes(INDEPENDENT_REVIEW_FALLBACK_LINE)) return markdown;
-  const kept = markdown.split("\n").filter((line) => !line.includes(INDEPENDENT_REVIEW_FALLBACK_LINE));
-  const collapsed = kept.join("\n").replace(/\n{3,}/g, "\n\n");
-  if (collapsed.trim() === "") return "";
-  return collapsed.trimEnd();
-}
-
-/** Insert the fallback line before the `jumi-check` trailer (or append when no trailer). Idempotent. */
-export function withIndependentFallbackLine(markdown: string): string {
-  if (markdown.includes(INDEPENDENT_REVIEW_FALLBACK_LINE)) return markdown;
-  const text = markdown.trimEnd();
-  if (!text) return INDEPENDENT_REVIEW_FALLBACK_LINE;
-  const lines = text.split("\n");
-  let trailerIndex = -1;
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const line = (lines[i] ?? "").trim();
-    if (!line) continue;
-    if (CHECK_LINE_RE.test(line)) trailerIndex = i;
-    break;
-  }
-  if (trailerIndex >= 0) {
-    const before = lines.slice(0, trailerIndex).join("\n").trimEnd();
-    const trailer = lines.slice(trailerIndex).join("\n");
-    const insert = before ? `${before}\n\n${INDEPENDENT_REVIEW_FALLBACK_LINE}` : INDEPENDENT_REVIEW_FALLBACK_LINE;
-    return `${insert}\n${trailer}`;
-  }
-  return `${text}\n\n${INDEPENDENT_REVIEW_FALLBACK_LINE}`;
 }
 
 interface IndependentReviewDiagnostics {
