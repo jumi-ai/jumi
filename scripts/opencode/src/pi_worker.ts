@@ -58,6 +58,13 @@ import {
   PI_CODEMODE_TOOL_NAME,
   withPiCodemodeScratch,
 } from "./pi_codemode.ts";
+import {
+  buildPiProviderOutcome,
+  formatPiAttemptDiag,
+  PI_PROVIDER_RETRY,
+  type PiProviderOutcome,
+  wrapPiModelRuntimeWithResponseCapture,
+} from "./pi_profiles.ts";
 import { buildPiSessionEnv, createGuardedPiReadTool } from "./pi_review.ts";
 import { validateFindingResponse } from "./review_findings.ts";
 import {
@@ -117,11 +124,11 @@ export function createTrustedPiWorkerResourceLoader(
   return createTrustedPiLoaderWithCodemode(systemPrompt);
 }
 
-/** In-memory settings: no telemetry, no update checks, no packages, no retries. */
+/** In-memory settings: no telemetry, no update checks, no packages, no agent retry (provider retry on). */
 export function createPiWorkerSettings(intent: PiWorkerIntent): SettingsManager {
   return SettingsManager.inMemory({
     compaction: { enabled: false },
-    retry: { enabled: false },
+    retry: { enabled: false, provider: { ...PI_PROVIDER_RETRY } },
     enableAnalytics: false,
     enableInstallTelemetry: false,
     packages: [],
@@ -1062,6 +1069,8 @@ export interface PiWorkerAttemptOptions {
   logger?: (message: string) => void;
   timeoutMs?: number;
   toolTimeoutMs?: number;
+  /** Deployment route name behind this attempt, for the per-attempt diag line. */
+  routeName?: string;
 }
 
 export interface PiWorkerAttemptResult {
@@ -1072,6 +1081,8 @@ export interface PiWorkerAttemptResult {
   /** Parent-observed `git diff` after the attempt (never written by the model). */
   diff: string;
   dirty: boolean;
+  /** Provider outcome that ended the turn (stop, provider error, final model response). */
+  provider: PiProviderOutcome;
 }
 
 async function parentGitDiff(workdir: string): Promise<{ diff: string; dirty: boolean }> {
@@ -1232,6 +1243,8 @@ export async function runPiWorkerAttempt(opts: PiWorkerAttemptOptions): Promise<
   await resourceLoader.reload();
   const settingsManager = createPiWorkerSettings(opts.intent);
   const sessionManager = SessionManager.inMemory(opts.workdir);
+  // Model calls only: capture the final model response for classification.
+  const { modelRuntime: attemptRuntime, getLastResponse } = wrapPiModelRuntimeWithResponseCapture(opts.modelRuntime);
 
   let session: Awaited<ReturnType<typeof createAgentSession>>["session"] | undefined;
   try {
@@ -1241,7 +1254,7 @@ export async function runPiWorkerAttempt(opts: PiWorkerAttemptOptions): Promise<
         cwd: opts.workdir,
         agentDir,
         model: opts.model as never,
-        modelRuntime: opts.modelRuntime as never,
+        modelRuntime: attemptRuntime as never,
         resourceLoader,
         tools: ["read", "bash", "edit", "write", PI_CODEMODE_TOOL_NAME, ...roleTools],
         customTools: [
@@ -1306,14 +1319,19 @@ export async function runPiWorkerAttempt(opts: PiWorkerAttemptOptions): Promise<
       clearTimeout(timer);
       opts.abortSignal?.removeEventListener("abort", onAbort);
     }
+    const branch = sessionManager.getBranch() as readonly unknown[];
     try {
-      const codemodeCalls = collectPiCodemodeCalls(sessionManager.getBranch() as readonly unknown[]);
+      const codemodeCalls = collectPiCodemodeCalls(branch);
       for (const call of codemodeCalls) {
         toolCalls.push({ name: call.name, args: call.args, ok: call.ok, text: call.text });
       }
       const escapedPath = findCodemodeEscape(codemodeCalls, scratchDir, opts.workdir);
       if (escapedPath) {
         const observed = await parentGitDiff(opts.workdir);
+        const provider = buildPiProviderOutcome(branch, getLastResponse(), callerAborted || timedOut);
+        log(
+          formatPiAttemptDiag({ role: `worker:${opts.intent}`, route: opts.routeName, status: "incomplete", provider })
+        );
         return {
           status: "incomplete",
           reason: `Incomplete worker: codemode file write escaped scratch: ${escapedPath.slice(0, 120)}`,
@@ -1321,6 +1339,7 @@ export async function runPiWorkerAttempt(opts: PiWorkerAttemptOptions): Promise<
           toolCalls,
           diff: observed.diff,
           dirty: observed.dirty,
+          provider,
         };
       }
     } catch {
@@ -1328,6 +1347,10 @@ export async function runPiWorkerAttempt(opts: PiWorkerAttemptOptions): Promise<
     }
     if (callerAborted) {
       const observed = await parentGitDiff(opts.workdir);
+      const provider = buildPiProviderOutcome(branch, getLastResponse(), callerAborted || timedOut);
+      log(
+        formatPiAttemptDiag({ role: `worker:${opts.intent}`, route: opts.routeName, status: "incomplete", provider })
+      );
       return {
         status: "incomplete",
         reason: "Incomplete worker: aborted",
@@ -1335,10 +1358,15 @@ export async function runPiWorkerAttempt(opts: PiWorkerAttemptOptions): Promise<
         toolCalls,
         diff: observed.diff,
         dirty: observed.dirty,
+        provider,
       };
     }
     if (timedOut) {
       const observed = await parentGitDiff(opts.workdir);
+      const provider = buildPiProviderOutcome(branch, getLastResponse(), callerAborted || timedOut);
+      log(
+        formatPiAttemptDiag({ role: `worker:${opts.intent}`, route: opts.routeName, status: "incomplete", provider })
+      );
       return {
         status: "incomplete",
         reason: "Incomplete worker: timed out",
@@ -1346,6 +1374,7 @@ export async function runPiWorkerAttempt(opts: PiWorkerAttemptOptions): Promise<
         toolCalls,
         diff: observed.diff,
         dirty: observed.dirty,
+        provider,
       };
     }
 
@@ -1359,6 +1388,10 @@ export async function runPiWorkerAttempt(opts: PiWorkerAttemptOptions): Promise<
     });
     if (ambient.length > 0) {
       const observed = await parentGitDiff(opts.workdir);
+      const provider = buildPiProviderOutcome(branch, getLastResponse(), callerAborted || timedOut);
+      log(
+        formatPiAttemptDiag({ role: `worker:${opts.intent}`, route: opts.routeName, status: "incomplete", provider })
+      );
       return {
         status: "incomplete",
         reason: `Incomplete worker: ambient network destinations observed: ${[...new Set(ambient)].join(", ")}`,
@@ -1366,19 +1399,45 @@ export async function runPiWorkerAttempt(opts: PiWorkerAttemptOptions): Promise<
         toolCalls,
         diff: observed.diff,
         dirty: observed.dirty,
+        provider,
+      };
+    }
+
+    // An error stop is never complete: the turn ended in a provider
+    // failure, whatever the worktree holds. Nothing is committed or
+    // pushed; the parent discards the worktree as for any failed attempt.
+    const provider = buildPiProviderOutcome(branch, getLastResponse(), callerAborted || timedOut);
+    if (provider.stopReason === "error" || provider.stopReason === "aborted") {
+      const observed = await parentGitDiff(opts.workdir);
+      const detail = provider.errorMessage ? `: ${provider.errorMessage.slice(0, 200)}` : "";
+      log(
+        formatPiAttemptDiag({ role: `worker:${opts.intent}`, route: opts.routeName, status: "incomplete", provider })
+      );
+      return {
+        status: "incomplete",
+        reason: `Incomplete worker: provider ${provider.stopReason}${detail}`,
+        destinations,
+        toolCalls,
+        diff: observed.diff,
+        dirty: observed.dirty,
+        provider,
       };
     }
 
     const observed = await parentGitDiff(opts.workdir);
     if (opts.intent === "follow-up" && opts.store.getNoChangesReason() && !observed.dirty) {
-      return { status: "complete", destinations, toolCalls, diff: observed.diff, dirty: observed.dirty };
+      log(formatPiAttemptDiag({ role: `worker:${opts.intent}`, route: opts.routeName, status: "complete", provider }));
+      return { status: "complete", destinations, toolCalls, diff: observed.diff, dirty: observed.dirty, provider };
     }
     if (opts.intent === "implement" && (opts.store.getSkipReason() || opts.store.getBlockedOn())) {
-      return { status: "complete", destinations, toolCalls, diff: observed.diff, dirty: observed.dirty };
+      log(formatPiAttemptDiag({ role: `worker:${opts.intent}`, route: opts.routeName, status: "complete", provider }));
+      return { status: "complete", destinations, toolCalls, diff: observed.diff, dirty: observed.dirty, provider };
     }
     if (observed.dirty) {
-      return { status: "complete", destinations, toolCalls, diff: observed.diff, dirty: observed.dirty };
+      log(formatPiAttemptDiag({ role: `worker:${opts.intent}`, route: opts.routeName, status: "complete", provider }));
+      return { status: "complete", destinations, toolCalls, diff: observed.diff, dirty: observed.dirty, provider };
     }
+    log(formatPiAttemptDiag({ role: `worker:${opts.intent}`, route: opts.routeName, status: "incomplete", provider }));
     return {
       status: "incomplete",
       reason: "Incomplete worker: no changes and no skip/no-changes",
@@ -1386,6 +1445,7 @@ export async function runPiWorkerAttempt(opts: PiWorkerAttemptOptions): Promise<
       toolCalls,
       diff: observed.diff,
       dirty: observed.dirty,
+      provider,
     };
   } catch (err) {
     if (err instanceof EngineFailedError) throw err;
@@ -1397,6 +1457,7 @@ export async function runPiWorkerAttempt(opts: PiWorkerAttemptOptions): Promise<
       toolCalls,
       diff: "",
       dirty: false,
+      provider: { errorMessage: message },
     };
   } finally {
     globalThis.fetch = realFetch;

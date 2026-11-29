@@ -21,8 +21,10 @@
  *   `allowedFetchHosts` stay in force.
  * - Every attempt, including refused and failed ones, persists the attempt
  *   stamp (`harness_mode` plus the `PiAttemptStamp`); unknown usage stays
- *   NULL. Quota and auth failures are classified with `classifyPiGoError`
- *   into the existing quota-hold / auth handling.
+ *   NULL. Quota, auth, and transient provider failures are classified from
+ *   the provider outcome (`classifyPiProviderOutcome`) into the quota-hold,
+ *   auth, and infra-ladder handling: a transient 429 is never a role hold,
+ *   including at infra-ladder exhaustion.
  */
 
 import { mkdir, rm, writeFile } from "node:fs/promises";
@@ -35,6 +37,7 @@ import {
   tipTracksAttachments,
   tipTracksEngineScratch,
 } from "./engine_scratch.ts";
+import { decideInfraRetry } from "./infra.ts";
 import { buildPiAttemptStamp, type PiAttemptRole, type PiAttemptStamp } from "./pi_attempt.ts";
 import {
   checkPiConflictCommitted,
@@ -45,8 +48,13 @@ import {
   startPiConflictMerge,
 } from "./pi_conflict_merge.ts";
 import { runPiHop } from "./pi_hop.ts";
-import { classifyPiGoError } from "./pi_opencode_go.ts";
-import { checkPiHandoff, type PiAdapterResult, type PiResolvedRoute } from "./pi_profiles.ts";
+import {
+  checkPiHandoff,
+  classifyPiProviderOutcome,
+  type PiAdapterResult,
+  type PiProviderOutcome,
+  type PiResolvedRoute,
+} from "./pi_profiles.ts";
 import type { PiDeployment } from "./pi_runtime.ts";
 import { createPiGoSessionDeps, piChainForJob, piScopeForRepo } from "./pi_runtime.ts";
 import {
@@ -205,47 +213,42 @@ async function depsForRoute(
 }
 
 /**
- * Map one finished Pi session to the shared adapter result. Session-level
- * quota/auth text (loopback 429/401 on Go) classifies through
- * `classifyPiGoError` into the existing quota-hold / auth handling. A clean
- * session is `ok`. Provider HTTP statuses observed on the wire cover the
- * case where the SDK ends the turn without surfacing the status in the
- * session result (a loopback 429 still holds, a 401 still follows the auth
- * handling). Anything else that is not quota/auth/cancelled is a provider
- * failure (retryable when transient) and never a legacy fallback.
+ * Map one finished Pi session to the shared adapter result. Classification
+ * comes from the provider outcome only (last assistant `stopReason` /
+ * `errorMessage` plus the final captured model response): never from
+ * Jumi's reason strings, never from process-wide status sniffing, and
+ * never from bare numbers in text. A clean session is `ok`. Usage-limit
+ * markers (or pi's `Server requested Ns retry delay` overflow at quota
+ * scale, Ns >= 1h) are `quota`; auth expiry stays `auth-expired`; a 429 without limit markers
+ * (like bare `Rate limit exceeded` / `too many requests` / 5xx / 529 /
+ * network timeouts, or the incident's bare `429`) is a transient
+ * `provider-failure` (`retryable: true`) for the infra ladder — never a
+ * role-wide quota hold and never a legacy fallback.
  */
 export function piSessionToAdapterResult(
   status: "complete" | "incomplete",
   reason: string | undefined,
   message: string,
-  fetchStatuses: readonly number[] = []
+  provider?: PiProviderOutcome | null
 ): PiAdapterResult {
-  if (status === "complete") return { kind: "ok", message };
-  const text = reason ?? message;
-  const kind = classifyPiGoError(text);
-  switch (kind) {
-    case "quota":
-      return { kind: "quota", message: text.slice(0, 500), quota: { resetting: false }, retryable: true };
-    case "auth-expired":
-      return { kind: "auth-expired", message: text.slice(0, 500), authExpired: true, retryable: false };
-    case "cancelled":
-      return { kind: "cancelled", message: text.slice(0, 500), retryable: false };
-    case "denied":
-      return { kind: "denied", message: text.slice(0, 500), retryable: false };
-    default: {
-      if (fetchStatuses.includes(429)) {
-        return { kind: "quota", message: text.slice(0, 500), quota: { resetting: false }, retryable: true };
-      }
-      if (fetchStatuses.includes(401)) {
-        return { kind: "auth-expired", message: text.slice(0, 500), authExpired: true, retryable: false };
-      }
-      return {
-        kind: "provider-failure",
-        message: text.slice(0, 500),
-        retryable: /529|overloaded|fetch failed|Connection error|timeout|timed out|502|503|500/i.test(text),
-      };
+  if (status === "complete") {
+    if (provider?.stopReason === "error" || provider?.stopReason === "aborted") {
+      return classifyPiProviderOutcome(provider ?? null);
     }
+    return { kind: "ok", message };
   }
+  const classified = classifyPiProviderOutcome(provider ?? null);
+  if (
+    provider &&
+    (provider.stopReason !== undefined || provider.errorMessage !== undefined || provider.status !== undefined)
+  ) {
+    return classified;
+  }
+  // No provider signal (harness-side incomplete: no verdict, ambient
+  // destinations, timeout with no turn): keep the terminal failure.
+  if (classified.kind === "cancelled") return classified;
+  const text = (reason ?? message).slice(0, 500);
+  return { kind: "provider-failure", message: text, retryable: false };
 }
 
 /**
@@ -282,6 +285,50 @@ export function piQuotaDecision(
   const decision = decideQuotaRetry(prevError, nowMs, retryAfterMs);
   if (decision.action === "exhaust") return { action: "exhaust", reason: decision.reason };
   return { action: "throw", error: new PiQuotaWaitError(decision, piAttempt) };
+}
+
+export type PiTransientDecision = { action: "infra-throw"; error: PiInfraRetryError } | { action: "terminal" };
+
+/**
+ * Infra-ladder error carrying the Pi attempt stamp. The tick's infra path
+ * requeues without a `saveResult`, so the stamp rides on the error and the
+ * tick passes it to `requeueInfra`; every Pi attempt still writes its
+ * stamp. Never a role quota hold.
+ */
+export class PiInfraRetryError extends EngineFailedError {
+  readonly piAttempt?: PiAttemptStamp;
+  constructor(message: string, retryAfterMs?: number, piAttempt?: PiAttemptStamp) {
+    super(message, true, retryAfterMs !== undefined ? { retryAfterMs } : undefined);
+    if (piAttempt) this.piAttempt = piAttempt;
+  }
+}
+
+/**
+ * Route a transient provider failure (a 429 without limit markers, 5xx/529,
+ * network/timeout, or a sub-quota-scale retry delay). No role hold and no
+ * terminal failure: the same job retries on the existing infra ladder
+ * (`infra-retry:`, 2s→60s, `INFRA_MAX_RETRIES`, `INFRA_BUDGET_MS`) with a
+ * stated `Retry-After` (up to 60s) as the next-attempt floor. Ladder
+ * exhaustion is `terminal` and fails as today: an exhausted bare 429 never
+ * becomes a role-wide quota hold without quota markers or a quota-scale
+ * stated reset.
+ */
+export function decidePiTransientRetry(
+  prevError: string | null | undefined,
+  nowMs: number,
+  result: PiAdapterResult,
+  reason: string,
+  piAttempt?: PiAttemptStamp
+): PiTransientDecision {
+  const peek = decideInfraRetry(prevError, nowMs);
+  if (peek.action === "exhaust") {
+    return { action: "terminal" };
+  }
+  const retryAfterMs = result.retryAfterMs;
+  return {
+    action: "infra-throw",
+    error: new PiInfraRetryError(reason, retryAfterMs, piAttempt),
+  };
 }
 
 // --- Reviews ---
@@ -540,40 +587,25 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
       lease,
       invoke: async (route, ctx) => {
         const deps = await depsForRoute(route, ctx.sessionId, opts.seams);
-        // The Pi SDK ends a turn on provider HTTP failures without surfacing
-        // the status in the session result; record response statuses on the
-        // wire so a loopback 429/401 still classifies into the quota-hold and
-        // auth handling. The attempt's own destinations spy stays in force
-        // inside (it chains through this wrapper and is restored first).
-        const seenStatuses: number[] = [];
-        const outerFetch = globalThis.fetch;
-        globalThis.fetch = (async (input: never, init: never) => {
-          const response = await outerFetch(input, init);
-          try {
-            seenStatuses.push(response.status);
-          } catch {
-            // A broken response still counts as observed; ignore the read.
-          }
-          return response;
-        }) as typeof fetch;
-        try {
-          const result = await runPiReviewAttempt({
-            workdir: workspace,
-            ...(baseInstructions ? { baseInstructions } : {}),
-            prompt: piReviewPrompt(pr, opts.headSha, files, noCiNote),
-            store,
-            modelRuntime: deps.modelRuntime,
-            model: deps.model,
-            allowedFetchHosts: deps.allowedFetchHosts,
-            sandboxProbe: sandboxProbeOf(opts.seams),
-            ...(opts.abortSignal ? { abortSignal: opts.abortSignal } : {}),
-            timeoutMs: opts.timeoutMs ?? opts.config.opencodeTimeoutMs ?? 15 * 60 * 1000,
-            logger: log,
-          });
-          return piSessionToAdapterResult(result.status, result.reason, "pi review session finished", seenStatuses);
-        } finally {
-          globalThis.fetch = outerFetch;
-        }
+        // The attempt carries the provider outcome (last assistant
+        // stop/error plus the final captured model response); no
+        // process-wide fetch sniffing. The attempt's own destinations spy
+        // stays in force inside for the ambient-destination check.
+        const result = await runPiReviewAttempt({
+          workdir: workspace,
+          ...(baseInstructions ? { baseInstructions } : {}),
+          prompt: piReviewPrompt(pr, opts.headSha, files, noCiNote),
+          store,
+          modelRuntime: deps.modelRuntime,
+          model: deps.model,
+          allowedFetchHosts: deps.allowedFetchHosts,
+          sandboxProbe: sandboxProbeOf(opts.seams),
+          ...(opts.abortSignal ? { abortSignal: opts.abortSignal } : {}),
+          timeoutMs: opts.timeoutMs ?? opts.config.opencodeTimeoutMs ?? 15 * 60 * 1000,
+          logger: log,
+          routeName: route.name,
+        });
+        return piSessionToAdapterResult(result.status, result.reason, "pi review session finished", result.provider);
       },
     });
 
@@ -639,6 +671,15 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
         return { status: "skipped", reason: decision.reason };
       }
       throw decision.error;
+    }
+    if (failedKind === "provider-failure" && hop.result?.retryable) {
+      // Transient provider failure: same job on the infra ladder, no role
+      // hold, including at ladder exhaustion (terminal there).
+      // No saveResult before the throw: the tick carries the stamp into
+      // `requeueInfra`, and a persisted result would block the requeue.
+      const transient = decidePiTransientRetry(opts.prevError ?? null, nowMsOf(opts.seams), hop.result, reason, stamp);
+      if (transient.action === "infra-throw") throw transient.error;
+      await persistPi({ kind: "error", error: reason, piAttempt: stamp });
     }
     await persistPi({ kind: "error", error: reason, piAttempt: stamp });
     throw new EngineFailedError(reason, false);
@@ -1210,39 +1251,27 @@ export async function runPiWorkerJob(
       invoke: async (route, ctx) => {
         const deps = await depsForRoute(route, ctx.sessionId, opts.seams);
         // The session owns one conversation over the worktree; the parent
-        // observes the diff afterwards and alone decides what to push. As in
-        // reviews, provider HTTP statuses are recorded on the wire because
-        // the SDK ends the turn without surfacing them in the result.
-        const seenStatuses: number[] = [];
-        const outerFetch = globalThis.fetch;
-        globalThis.fetch = (async (input: never, init: never) => {
-          const response = await outerFetch(input, init);
-          try {
-            seenStatuses.push(response.status);
-          } catch {
-            // A broken response still counts as observed; ignore the read.
-          }
-          return response;
-        }) as typeof fetch;
-        try {
-          const result = await runPiWorkerAttempt({
-            workdir,
-            ...(opts.baseInstructions ? { baseInstructions: opts.baseInstructions } : {}),
-            intent,
-            prompt: workerPrompt,
-            store,
-            modelRuntime: deps.modelRuntime,
-            model: deps.model,
-            allowedFetchHosts: deps.allowedFetchHosts,
-            sandboxProbe: sandboxProbeOf(opts.seams),
-            ...(opts.abortSignal ? { abortSignal: opts.abortSignal } : {}),
-            timeoutMs: opts.timeoutMs ?? opts.config.opencodeTimeoutMs ?? 60 * 60 * 1000,
-            logger: log,
-          });
-          return piSessionToAdapterResult(result.status, result.reason, "pi worker session finished", seenStatuses);
-        } finally {
-          globalThis.fetch = outerFetch;
-        }
+        // observes the diff afterwards and alone decides what to push. The
+        // attempt carries the provider outcome (last assistant stop/error
+        // plus the final captured model response); no process-wide fetch
+        // sniffing. The attempt's own destinations spy stays in force
+        // inside for the ambient-destination check.
+        const result = await runPiWorkerAttempt({
+          workdir,
+          ...(opts.baseInstructions ? { baseInstructions: opts.baseInstructions } : {}),
+          intent,
+          prompt: workerPrompt,
+          store,
+          modelRuntime: deps.modelRuntime,
+          model: deps.model,
+          allowedFetchHosts: deps.allowedFetchHosts,
+          sandboxProbe: sandboxProbeOf(opts.seams),
+          ...(opts.abortSignal ? { abortSignal: opts.abortSignal } : {}),
+          timeoutMs: opts.timeoutMs ?? opts.config.opencodeTimeoutMs ?? 60 * 60 * 1000,
+          logger: log,
+          routeName: route.name,
+        });
+        return piSessionToAdapterResult(result.status, result.reason, "pi worker session finished", result.provider);
       },
     });
 
@@ -1271,6 +1300,21 @@ export async function runPiWorkerJob(
           return { status: "skipped", reason: decision.reason };
         }
         throw decision.error;
+      }
+      if (hop.result?.kind === "provider-failure" && hop.result?.retryable) {
+        // Transient provider failure: same job on the infra ladder, no role
+        // hold, including at ladder exhaustion (terminal there).
+        // No saveResult before the throw: the tick carries the stamp into
+        // `requeueInfra`, and a persisted result would block the requeue.
+        const transient = decidePiTransientRetry(
+          opts.prevError ?? null,
+          nowMsOf(opts.seams),
+          hop.result,
+          reason,
+          stamp
+        );
+        if (transient.action === "infra-throw") throw transient.error;
+        await savePi({ kind: "error", error: reason, piAttempt: stamp });
       }
       await savePi({ kind: "error", error: reason, piAttempt: stamp });
       throw new EngineFailedError(reason, false);
