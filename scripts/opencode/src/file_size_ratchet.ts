@@ -12,8 +12,10 @@
  *   default branch make it the previous tip).
  * - Outside CI the base is the merge-base of `HEAD` with the default
  *   branch's remote-tracking ref, compared against the working tree.
- * - With no resolvable base the check passes with a one-line skip notice;
- *   CI is where it is enforced.
+ * - With no resolvable base the check passes locally with a one-line skip
+ *   notice. In CI an unresolvable base (or an unreadable baseline) is an
+ *   error, never a pass, so a shallow or misconfigured checkout cannot go
+ *   green without checking anything.
  */
 import { readdirSync, readFileSync } from "node:fs";
 import { join, relative, sep } from "node:path";
@@ -140,7 +142,9 @@ export function readLineCountsAtCommit(repoRoot: string, sha: string, srcPrefix:
     stderr: "pipe",
     env: { ...process.env } as Record<string, string>,
   });
-  if (list.exitCode !== 0) return out;
+  if (list.exitCode !== 0) {
+    throw new Error(`file-size ratchet: git ls-tree failed for ${sha}: ${list.stderr.toString().trim()}`);
+  }
   const names = list.stdout
     .toString()
     .split("\0")
@@ -155,7 +159,9 @@ export function readLineCountsAtCommit(repoRoot: string, sha: string, srcPrefix:
       stderr: "pipe",
       env: { ...process.env } as Record<string, string>,
     });
-    if (shown.exitCode !== 0) continue;
+    if (shown.exitCode !== 0) {
+      throw new Error(`file-size ratchet: git show failed for ${sha}:${name}: ${shown.stderr.toString().trim()}`);
+    }
     out[key] = countLines(shown.stdout.toString());
   }
   return out;
@@ -163,7 +169,8 @@ export function readLineCountsAtCommit(repoRoot: string, sha: string, srcPrefix:
 
 export type RatchetResult =
   | { kind: "compared"; baseSha: string; via: string; ref: string; failures: string[]; notice: string }
-  | { kind: "skipped"; reason: string; notice: string };
+  | { kind: "skipped"; reason: string; notice: string }
+  | { kind: "error"; reason: string; notice: string };
 
 /** Compare the working tree under `srcDir` against the base commit. */
 export function runFileSizeRatchet(
@@ -174,9 +181,18 @@ export function runFileSizeRatchet(
 ): RatchetResult {
   const base = resolveBaseCommit(repoRoot, env);
   if (base.kind === "skipped") {
+    if (env.GITHUB_ACTIONS === "true") {
+      return { kind: "error", reason: base.reason, notice: `file-size ratchet error: ${base.reason}` };
+    }
     return { kind: "skipped", reason: base.reason, notice: `file-size ratchet skipped: ${base.reason}` };
   }
-  const baseline = readLineCountsAtCommit(repoRoot, base.sha, srcPrefix);
+  let baseline: Record<string, number>;
+  try {
+    baseline = readLineCountsAtCommit(repoRoot, base.sha, srcPrefix);
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    return { kind: "error", reason, notice: `file-size ratchet error: ${reason}` };
+  }
   const current = readLineCounts(srcDir);
   const failures = checkFileSizes(baseline, current);
   return {

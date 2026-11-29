@@ -64,6 +64,9 @@ function checkAgainstBase(
 
 function expectPass(result: ReturnType<typeof runFileSizeRatchet>): void {
   console.log(result.notice);
+  if (result.kind === "error") {
+    throw new Error(`expected a pass but the check errored: ${result.notice}`);
+  }
   if (result.kind === "skipped") {
     throw new Error(`expected a comparison but the check skipped: ${result.notice}`);
   }
@@ -74,6 +77,9 @@ function expectPass(result: ReturnType<typeof runFileSizeRatchet>): void {
 
 function expectFail(result: ReturnType<typeof runFileSizeRatchet>, file: string): void {
   console.log(result.notice);
+  if (result.kind === "error") {
+    throw new Error(`expected failures but the check errored: ${result.notice}`);
+  }
   if (result.kind === "skipped") {
     throw new Error(`expected failures but the check skipped: ${result.notice}`);
   }
@@ -96,7 +102,15 @@ describe("file-size ratchet", () => {
     }
     const result = runFileSizeRatchet(repoRoot, srcDir, "scripts/opencode/src", process.env);
     console.log(result.notice);
-    if (result.kind === "skipped") return;
+    if (result.kind === "error") {
+      throw new Error(result.notice);
+    }
+    if (result.kind === "skipped") {
+      if (process.env.GITHUB_ACTIONS === "true") {
+        throw new Error(`expected a comparison in CI but the check skipped: ${result.notice}`);
+      }
+      return;
+    }
     if (result.failures.length > 0) {
       throw new Error(`${result.notice}\n${result.failures.join("\n")}`);
     }
@@ -209,6 +223,34 @@ describe("file-size ratchet", () => {
       expect(result.notice).toContain("skipped");
       expect(result.notice).toContain("no resolvable base");
       expect(result.notice.trim().split("\n")).toHaveLength(1);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  test("in CI with no resolvable base the check errors instead of passing", () => {
+    const repo = initRepo();
+    try {
+      writeSrcFile(repo, "a.ts", 10);
+      commitAll(repo, "only commit");
+      const result = checkAgainstBase(repo, CI_ENV);
+      if (result.kind !== "error") {
+        throw new Error(`expected an error but got: ${result.notice}`);
+      }
+      expect(result.notice).toContain("file-size ratchet error");
+      expect(result.notice).toContain("no resolvable base");
+      expect(result.notice.trim().split("\n")).toHaveLength(1);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  test("an unreadable baseline fails instead of passing as empty", () => {
+    const repo = initRepo();
+    try {
+      writeSrcFile(repo, "a.ts", 10);
+      commitAll(repo, "base");
+      expect(() => readLineCountsAtCommit(repo, "deadbeef".repeat(5), "src")).toThrow();
     } finally {
       rmSync(repo, { recursive: true, force: true });
     }
