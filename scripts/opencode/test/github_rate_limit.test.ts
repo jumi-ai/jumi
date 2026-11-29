@@ -293,7 +293,7 @@ describe("re-check-issue path waits on rate limit", () => {
 });
 
 describe("permissions 403 still fails as today", () => {
-  test("no wait marker, no wait error", async () => {
+  test("no wait marker, settles failed without a rate-limit reason", async () => {
     await withDirs(async (home, workdir) => {
       const store = new MemoryReviewJobStore();
       const config = makeWorkerConfig({ home, workdir });
@@ -326,12 +326,57 @@ describe("permissions 403 still fails as today", () => {
         },
       });
       expect(result).toBe("processed");
+      // A real 403 never parks as a rate-limit wait: the row stays in-flight
+      // (leased, not queued with a wait marker) and keeps its attempt.
       const rows = await store.listInflight(10);
-      // A real 403 never parks as a rate-limit wait.
+      expect(rows).toHaveLength(1);
       for (const row of rows) {
         expect(isGithubRateLimitWaitMarker(row.error)).toBe(false);
       }
       expect(isGithubRateLimitError(permissionsError())).toBe(false);
+      // Drive the retry to terminal: reclaim counts attempts and publishes
+      // max-attempts failure. The job really settles failed (not waiting,
+      // not stuck on a rate-limit reason).
+      const { reclaimExpiredWorkerJobs } = await import("../src/worker.ts");
+      const terminal = await (async () => {
+        for (let i = 0; i < 5; i++) {
+          const inflight = await store.listInflight(10);
+          if (inflight.length === 0) break;
+          // Expire the lease so reclaim counts the next attempt.
+          for (const row of inflight) {
+            if (row.state === "leased" && row.leasedBy) {
+              await store.expireLease(row.id, row.leasedBy, new Date()).catch(() => undefined);
+            }
+          }
+          await reclaimExpiredWorkerJobs(store, 2, () => undefined, {
+            api: api as never,
+            botUsername: "jumi",
+          });
+          // Retry the failed attempt (permissions still 403) until attempts run out.
+          const again = await store.listInflight(10);
+          if (again.length === 0) break;
+          const leased = again.find((r) => r.state === "queued");
+          if (!leased) break;
+          await processWorkerTick(store, config, api as never, `worker-${i + 2}`, {
+            followUp: async () => {
+              throw permissionsError();
+            },
+          });
+        }
+        return await store.listInflight(10);
+      })();
+      // After max attempts the ledger has no in-flight rows left.
+      expect(terminal).toHaveLength(0);
+      const stored = (
+        store as unknown as { rows: Array<{ state: string; error: string | null; resultReason: string | null }> }
+      ).rows;
+      expect(stored.length).toBeGreaterThan(0);
+      for (const row of stored) {
+        expect(row.state).not.toBe("queued");
+        expect(row.state).not.toBe("leased");
+        expect(isGithubRateLimitWaitMarker(row.error)).toBe(false);
+        expect(row.error ?? row.resultReason ?? "").not.toContain("GitHub rate limit wait exhausted");
+      }
     });
   });
 });
@@ -359,5 +404,217 @@ describe("board shows the rate-limit wait with its reset", () => {
     expect(waiting).toBeDefined();
     expect(waiting?.message).toContain("GitHub rate limit");
     expect(waiting?.message).toContain(new Date(resetAtMs).toISOString());
+  });
+});
+
+describe("stated waits do not consume the budget", () => {
+  test("first wait with a stated reset nearly the whole budget, then a retry-after waits again", () => {
+    const firstHitAt = 1_700_000_000_000;
+    // Primary reset 58 minutes after the first hit: nearly the whole hour budget.
+    const resetAtMs = firstHitAt + 58 * 60 * 1000;
+    const first = decideGithubRateLimitRetry(null, firstHitAt, resetAtMs - firstHitAt, resetAtMs, () => 0);
+    expect(first.action).toBe("requeue");
+    if (first.action !== "requeue") throw new Error("expected requeue");
+    // Waking right after the stated reset, a secondary limit with only
+    // retry-after must wait again instead of giving up.
+    const wakeMs = firstHitAt + first.backoffMs;
+    const secondNow = Math.max(wakeMs, resetAtMs) + 1_000;
+    const second = decideGithubRateLimitRetry(first.marker, secondNow, 30_000, undefined, () => 0);
+    expect(second.action).toBe("requeue");
+    if (second.action !== "requeue") throw new Error("expected second requeue");
+    expect(isGithubRateLimitWaitMarker(second.marker)).toBe(true);
+  });
+
+  test("unstated backoff still exhausts on the bounded budget", () => {
+    const firstHitAt = 1_700_000_000_000;
+    let marker: string | null = null;
+    let now = firstHitAt;
+    let last: ReturnType<typeof decideGithubRateLimitRetry> | undefined;
+    // Repeated secondary hits with no reset and no retry-after back off on
+    // the ladder; the hour budget still bounds them.
+    for (let i = 0; i < 30; i++) {
+      const decision = decideGithubRateLimitRetry(marker, now, undefined, undefined, () => 0);
+      last = decision;
+      if (decision.action === "exhaust") break;
+      marker = decision.marker;
+      now += decision.backoffMs;
+      if (i > 25) break;
+    }
+    expect(last?.action).toBe("exhaust");
+    if (last?.action !== "exhaust") throw new Error("expected exhaust");
+    expect(last.reason).toBe(GITHUB_RATE_LIMIT_EXHAUSTED_REASON);
+  });
+});
+
+describe("raw rate-limit errors clean the worktree like quota waits", () => {
+  test("claimed loop detaches for raw GitHub rate-limit errors", async () => {
+    const { beginClaimedWorktree, isClaimedEarlyResult, openClaimedLoop, runClaimedLoop } = await import(
+      "../src/claimed_worktree.ts"
+    );
+    const { decideQuotaRetry, QuotaWaitError } = await import("../src/quota.ts");
+    const { makeIssueJob, stripGitConfigArgs } = await import("./fixtures.ts");
+    const { withDirs } = await import("./harness/temp.ts");
+    const fallbackEngine = async () => ({ status: "ok" as const });
+    const loopAuth = {
+      giteaUrl: "https://gitea.kirmanak.stream",
+      giteaToken: "bot-token",
+      botUsername: "jumi",
+    };
+    const collectDetaches = async (throwErr: () => Error | InstanceType<typeof QuotaWaitError>) => {
+      let removes = 0;
+      await withDirs(async (home, workdir) => {
+        const gitCalls: string[][] = [];
+        const git = async (args: string[]) => {
+          gitCalls.push(stripGitConfigArgs(args));
+          return "";
+        };
+        const claimed = await beginClaimedWorktree({
+          job: makeIssueJob(),
+          home,
+          workdir,
+          fallbackEngine: fallbackEngine as never,
+          gitRunner: git as never,
+          useClaim: false,
+        });
+        if (isClaimedEarlyResult(claimed)) throw new Error("expected session");
+        const loop = openClaimedLoop(claimed, { ...loopAuth, heartbeatIntervalMs: 0 });
+        await runClaimedLoop(
+          loop,
+          undefined,
+          async () => {
+            throw throwErr();
+          },
+          async () => undefined
+        ).catch((err) => err);
+        removes = gitCalls.filter((args) => args[0] === "worktree" && args[1] === "remove").length;
+      });
+      return removes;
+    };
+    const quotaDecision = decideQuotaRetry(null, Date.now(), 60_000, () => 0);
+    if (quotaDecision.action !== "requeue") throw new Error("expected quota requeue");
+    const quotaRemoves = await collectDetaches(() => new QuotaWaitError(quotaDecision));
+    expect(quotaRemoves).toBeGreaterThan(0);
+    const rawRemoves = await collectDetaches(() => primaryError(Date.now() + 60_000));
+    expect(rawRemoves).toBeGreaterThan(0);
+    expect(rawRemoves).toBe(quotaRemoves);
+  });
+});
+
+describe("engine tick requeues rate-limited reviews without using an attempt", () => {
+  test("raw GitHub rate limit on a review requeues with a marker and keeps the attempt", async () => {
+    const { processEngineTick } = await import("../src/server.ts");
+    const { makeReviewApi } = await import("./fakes/forge.ts");
+    const { makeConfig, makeJob } = await import("./fixtures.ts");
+    const { withWorkspace } = await import("./harness/temp.ts");
+    const { frozenGit } = await import("./harness/git.ts");
+    await withWorkspace(async (workspace) => {
+      const store = new MemoryReviewJobStore();
+      await store.enqueue(makeJob());
+      const before = await store.listInflight(10);
+      expect(before).toHaveLength(1);
+      const attemptBefore = before[0]?.attempt ?? 0;
+      const resetAtMs = Date.now() + 120_000;
+      const api = makeReviewApi({
+        getPR: async () => {
+          throw primaryError(resetAtMs);
+        },
+      });
+      const config = makeConfig({ workdir: workspace, home: workspace, forge: "github" as never });
+      const result = await processEngineTick(store, config, api as never, "engine-1", {
+        gitRunner: frozenGit(),
+        workspacePreparer: async () => undefined,
+        verdictContract: "legacy" as const,
+        openCodeRunner: async () => {
+          throw new Error("must not run while rate-limited at getPR");
+        },
+      });
+      expect(result).toBe("processed");
+      const waiting = await store.listInflight(10);
+      expect(waiting).toHaveLength(1);
+      expect(waiting[0]?.state).toBe("queued");
+      expect(isGithubRateLimitWaitMarker(waiting[0]?.error)).toBe(true);
+      expect(waiting[0]?.attempt).toBe(attemptBefore);
+    });
+  });
+});
+
+describe("rate-limit give-up never fails on GitHub writes", () => {
+  test("review exhaust settles with the rate-limit reason when stuck comment/status throw", async () => {
+    const { processEngineTick } = await import("../src/server.ts");
+    const { makeReviewApi } = await import("./fakes/forge.ts");
+    const { makeConfig, makeJob } = await import("./fixtures.ts");
+    const { withWorkspace } = await import("./harness/temp.ts");
+    const { frozenGit } = await import("./harness/git.ts");
+    await withWorkspace(async (workspace) => {
+      const store = new MemoryReviewJobStore();
+      await store.enqueue(makeJob());
+      const before = await store.listInflight(10);
+      expect(before).toHaveLength(1);
+      const attemptBefore = before[0]?.attempt ?? 0;
+      // Previous waits already used 23 attempts: park the row with that marker
+      // so the next hit exhausts. Requeue with no backoff so it is leasable.
+      const rowId = before[0]?.id;
+      if (rowId == null) throw new Error("expected a row");
+      const prevMarker = encodeGithubRateLimitMarker(23, Date.now() - 1_000, Date.now() - 500);
+      const leased = await store.leaseJobById(rowId, "setup-1", 60_000, new Date());
+      expect(leased.leased).toBe(true);
+      if (!leased.leased) throw new Error("expected a lease");
+      expect(await store.requeueInfra(rowId, "setup-1", 0, prevMarker, new Date())).toBe(true);
+      const api = makeReviewApi({
+        getPR: async () => {
+          throw primaryError(Date.now() + 60_000);
+        },
+        createIssueComment: async () => {
+          throw primaryError(Date.now() + 60_000);
+        },
+        updateIssueComment: async () => {
+          throw primaryError(Date.now() + 60_000);
+        },
+        createCommitStatus: async () => {
+          throw primaryError(Date.now() + 60_000);
+        },
+      });
+      const config = makeConfig({ workdir: workspace, home: workspace, forge: "github" as never });
+      const result = await processEngineTick(
+        store,
+        config,
+        api as never,
+        "engine-1",
+        {
+          gitRunner: frozenGit(),
+          workspacePreparer: async () => undefined,
+          verdictContract: "legacy" as const,
+          previousError: prevMarker,
+          openCodeRunner: async () => {
+            throw primaryError(Date.now() + 60_000);
+          },
+        },
+        () => undefined
+      );
+      expect(result).toBe("processed");
+      // The review settled with the rate-limit reason and without consuming
+      // an attempt via lease expiry, even though the stuck comment and the
+      // commit status threw rate-limit 403s (best-effort GitHub writes).
+      const stored = (
+        store as unknown as {
+          rows: Array<{
+            kind: string;
+            state: string;
+            attempt: number;
+            error: string | null;
+            resultReason: string | null;
+          }>;
+        }
+      ).rows;
+      expect(stored.length).toBeGreaterThan(0);
+      const reviewRows = stored.filter((r) => r.kind === "review");
+      expect(reviewRows.length).toBeGreaterThan(0);
+      const row = reviewRows[0];
+      expect(["skipped", "failed"]).toContain(row?.state);
+      expect(row?.attempt).toBe(attemptBefore);
+      const reason = row?.error ?? row?.resultReason ?? "";
+      expect(reason).toContain("rate limit");
+      expect(reason).toBe(GITHUB_RATE_LIMIT_EXHAUSTED_REASON);
+    });
   });
 });

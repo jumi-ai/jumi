@@ -3619,12 +3619,22 @@ export async function reviewPullRequest(opts: ReviewOptions): Promise<ReviewResu
       // Budget out: settle like quota exhaustion, with a rate-limit reason
       // the board offers a requeue for. Never persist a failure first: the
       // tick requeue path requires no persisted result.
+      // Give-up GitHub writes are best-effort while still rate-limited:
+      // the settled reason stays the rate-limit reason and no attempt is used.
       if (!persisted && !persistFailed) {
         await opts.persistResult?.({ kind: "skip", reason: exhausted });
-        await upsertStuckText(forgeApi, opts.owner, opts.repo, opts.prNumber, opts.botUsername, exhausted);
+        try {
+          await upsertStuckText(forgeApi, opts.owner, opts.repo, opts.prNumber, opts.botUsername, exhausted);
+        } catch {
+          // Best-effort: settling must not fail while GitHub is limited.
+        }
         const skipped: ReviewResult = { status: "skipped", reason: exhausted };
         const { state, description } = statusForResult(skipped);
-        await postReviewStatus(forgeApi, opts.owner, opts.repo, reviewedHeadSha, state, description, pr.html_url);
+        try {
+          await postReviewStatus(forgeApi, opts.owner, opts.repo, reviewedHeadSha, state, description, pr.html_url);
+        } catch {
+          // Best-effort: settling must not fail while GitHub is limited.
+        }
         return skipped;
       }
       throw err;
