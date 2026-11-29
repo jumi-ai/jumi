@@ -48,6 +48,7 @@ import { closesIssuePattern, refsIssuePattern, visibleClosingText } from "./gite
 import { implementIssue, jumiPrBodyRegion } from "./implement.ts";
 import { buildPiAttemptStamp, normalizePiAttemptUsage } from "./pi_attempt.ts";
 import { runPiHop } from "./pi_hop.ts";
+import { piGoMissingKeyMessage, resolvePiGoApiKey } from "./pi_opencode_go.ts";
 import { createPiGoSessionDeps } from "./pi_runtime.ts";
 import { runPiWorkerAttempt } from "./pi_worker.ts";
 import type { IssueApi } from "./ports.ts";
@@ -340,10 +341,18 @@ export async function listWorkerEvalFixtures(baseDir?: string): Promise<string[]
   const { readdir } = await import("node:fs/promises");
   const root = baseDir ?? fixtureBaseDir();
   const entries = await readdir(root, { withFileTypes: true });
-  return entries
-    .filter((entry) => entry.isDirectory())
-    .map((entry) => entry.name)
-    .sort();
+  const out: string[] = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    try {
+      await readFile(join(root, entry.name, "issue.json"), "utf8");
+      await readFile(join(root, entry.name, "hidden_check.sh"), "utf8");
+      out.push(entry.name);
+    } catch {
+      // Not a worker fixture (e.g. a review-only fixture): skip.
+    }
+  }
+  return out.sort();
 }
 
 /** Git runner mapping only the inert eval host to a local bare; refuses any other network host. */
@@ -1649,6 +1658,13 @@ async function main(): Promise<void> {
     throw new Error("Missing required --out");
   }
   const env = process.env as Record<string, string | undefined>;
+  const harnesses = parseEvalHarness(args.harness);
+  if (harnesses.includes("pi")) {
+    const keyResolution = resolvePiGoApiKey();
+    if (!keyResolution.key) {
+      throw new Error(piGoMissingKeyMessage(keyResolution.filePath, keyResolution.fileError));
+    }
+  }
   const allNames = await listWorkerEvalFixtures();
   const names = args.fixture ? [args.fixture] : allNames;
   const fixtures: LoadedWorkerEvalFixture[] = [];
@@ -1656,7 +1672,6 @@ async function main(): Promise<void> {
     fixtures.push(await loadWorkerEvalFixture(name));
   }
   const runners = loadWorkerEvalCliRunners(args.runners);
-  const harnesses = parseEvalHarness(args.harness);
   const workdirRoot = join(env.WORKDIR ?? "/work", "jumi-worker-eval");
   const homeRoot = env.HOME?.trim() ? env.HOME : "/data";
   const tmpRoot = process.env.TMPDIR?.trim() ? process.env.TMPDIR : tmpdir();
