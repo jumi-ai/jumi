@@ -12,7 +12,7 @@ import {
   shouldEnqueueStrictRefreshOnPush,
   shouldEnqueueStrictRefreshOnReviewGreen,
 } from "../src/strict_refresh.ts";
-import { MemoryStrictRefreshSlotStore } from "../src/strict_refresh_queue.ts";
+import { admitNextBackoffMs, MemoryStrictRefreshSlotStore } from "../src/strict_refresh_queue.ts";
 import { expireStrictRefreshSlotsOnTick, isStrictRefreshRetryableSkipReason } from "../src/strict_refresh_terminal.ts";
 import type { IssueJob } from "../src/types.ts";
 
@@ -108,9 +108,9 @@ function githubApi(opts: { pulls: Pull[]; statuses: Record<string, Check[]> | "t
     getBranch: async () => ({
       protected: true,
       strict: true,
-      sha: "base-2",
       requiredContexts: opts.requiredContexts ?? ["ci"],
     }),
+    getBranchHeadSha: async () => "base-2",
     listCommitStatuses: async (_o: string, _r: string, sha: string) => {
       if (opts.statuses === "throw") throw new Error("GitHub GET /repos/o/r/commits/x/status → 503: boom");
       return opts.statuses[sha] ?? [];
@@ -141,7 +141,8 @@ function giteaApi(opts: {
       if (!found) throw new Error(`Gitea pull request #${index} unreadable`);
       return found;
     },
-    getBranch: async () => ({ protected: true, strict: true, sha: "base-2" }) as never,
+    getBranch: async () => ({ protected: true, strict: true }) as never,
+    getBranchHeadSha: async () => "base-2",
     listIssueTimeline: async () =>
       scheduled ? [{ type: "pull_scheduled_merge" }] : [{ type: "pull_cancel_scheduled_merge" }],
     compareCommits: async () => ({ totalCommits: behind }),
@@ -472,7 +473,8 @@ describe("review-green wake without a target push (#900)", () => {
         if (failReads) throw new Error("GitHub GET /repos/o/r/pulls/100 → 503: boom");
         return githubPull(100);
       },
-      getBranch: async () => ({ protected: true, strict: true, sha: "base-2", requiredContexts: ["ci"] }),
+      getBranch: async () => ({ protected: true, strict: true, requiredContexts: ["ci"] }),
+      getBranchHeadSha: async () => "base-2",
       listCommitStatuses: async () => {
         if (failReads) throw new Error("GitHub GET /repos/o/r/commits/head-100/status → 503: boom");
         return [reviewCheck("success")];
@@ -684,7 +686,8 @@ describe("shared status-event entry (#900)", () => {
         return found;
       },
       getCollaboratorPermission: async () => ({ permission: "write", role_name: "write" }),
-      getBranch: async () => ({ protected: true, strict: true, sha: "base-2", requiredContexts: ["ci"] }),
+      getBranch: async () => ({ protected: true, strict: true, requiredContexts: ["ci"] }),
+      getBranchHeadSha: async () => "base-2",
       listOpenPulls: async () => [githubPull(100)],
       listCommitStatuses: async (_o: string, _r: string, sha: string) =>
         sha === "head-100" ? [reviewCheck("success")] : [],
@@ -752,7 +755,8 @@ describe("shared status-event entry (#900)", () => {
     const api = {
       listOpenPulls: async () => [githubPull(100)],
       getPR: async () => githubPull(100),
-      getBranch: async () => ({ protected: true, strict: true, sha: "base-2", requiredContexts: ["ci"] }),
+      getBranch: async () => ({ protected: true, strict: true, requiredContexts: ["ci"] }),
+      getBranchHeadSha: async () => "base-2",
       listCommitStatuses: async () => {
         statusCalls += 1;
         if (statusCalls === 1) return [reviewCheck("success")];
@@ -791,7 +795,8 @@ describe("worker recheck review gate (#900)", () => {
   test("green proceeds, red refuses, unreadable retries", async () => {
     const greenApi = {
       getPR: async () => githubPull(100),
-      getBranch: async () => ({ protected: true, strict: true, sha: "base-2" }),
+      getBranch: async () => ({ protected: true, strict: true }),
+      getBranchHeadSha: async () => "base-2",
       listCommitStatuses: async () => [reviewCheck("success")],
       listCheckRuns: async () => [],
       getRepoFile: async () => ({ found: false }),
@@ -809,7 +814,8 @@ describe("worker recheck review gate (#900)", () => {
 
     const redApi = {
       getPR: async () => githubPull(100),
-      getBranch: async () => ({ protected: true, strict: true, sha: "base-2" }),
+      getBranch: async () => ({ protected: true, strict: true }),
+      getBranchHeadSha: async () => "base-2",
       listCommitStatuses: async () => [reviewCheck("failure")],
       listCheckRuns: async () => [],
       getRepoFile: async () => ({ found: false }),
@@ -827,7 +833,8 @@ describe("worker recheck review gate (#900)", () => {
 
     const throwingApi = {
       getPR: async () => githubPull(100),
-      getBranch: async () => ({ protected: true, strict: true, sha: "base-2" }),
+      getBranch: async () => ({ protected: true, strict: true }),
+      getBranchHeadSha: async () => "base-2",
       listCommitStatuses: async () => {
         throw new Error("GitHub GET /repos/o/r/commits/head-100/status → 503: boom");
       },
@@ -999,8 +1006,10 @@ describe("ensureAdmitNextDue (#900)", () => {
     });
     expect(kept.enqueued).toBe(0);
     expect(enqueued).toHaveLength(0);
-    // The transient failure does not consume the wake: it is still due.
-    expect(await slots.listAdmitNextDue(2_000)).toHaveLength(1);
+    // The transient failure does not consume the wake: it is stored, due
+    // after the backoff (not on the next tick).
+    expect(await slots.listAdmitNextDue(2_000)).toHaveLength(0);
+    expect(await slots.listAdmitNextDue(2_000 + admitNextBackoffMs(0))).toHaveLength(1);
 
     const drained = await expireStrictRefreshSlotsOnTick({
       slots,
@@ -1010,10 +1019,10 @@ describe("ensureAdmitNextDue (#900)", () => {
         enqueued.push(job);
         return { queued: true, key: "k" };
       },
-      nowMs: 3_000,
+      nowMs: 2_000 + admitNextBackoffMs(0),
     });
     expect(drained.enqueued).toBe(1);
     expect(enqueued[0]?.prNumber).toBe(100);
-    expect(await slots.listAdmitNextDue(3_000)).toHaveLength(0);
+    expect(await slots.listAdmitNextDue(2_000 + admitNextBackoffMs(0))).toHaveLength(0);
   });
 });

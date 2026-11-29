@@ -1046,3 +1046,27 @@ describe("GiteaAPI cancelAutoMerge", () => {
     await expect(api.cancelAutoMerge("owner", "repo", 7)).rejects.toThrow("403");
   });
 });
+
+describe("GiteaAPI getBranchHeadSha (#1035)", () => {
+  const api = () => new GiteaAPI("https://gitea.example.test/", "token-1");
+
+  test("reads commit.id from /branches/{b}", async () => {
+    const urls: string[] = [];
+    globalThis.fetch = (async (url: RequestInfo | URL) => {
+      urls.push(String(url));
+      return Response.json({ name: "main", protected: true, commit: { id: " deadbeef " } });
+    }) as unknown as typeof fetch;
+    expect(await api().getBranchHeadSha("owner", "repo", "feat/x")).toBe("deadbeef");
+    expect(urls).toHaveLength(1);
+    expect(urls[0]).toContain("/repos/owner/repo/branches/feat%2Fx");
+  });
+
+  test("throws on 404 and on a missing or empty id", async () => {
+    globalThis.fetch = (async () => new Response("not found", { status: 404 })) as unknown as typeof fetch;
+    await expect(api().getBranchHeadSha("owner", "repo", "main")).rejects.toThrow("404");
+    for (const body of [{ name: "main" }, { commit: {} }, { commit: { id: "" } }]) {
+      globalThis.fetch = (async () => Response.json(body)) as unknown as typeof fetch;
+      await expect(api().getBranchHeadSha("owner", "repo", "main")).rejects.toThrow("no head commit id");
+    }
+  });
+});
