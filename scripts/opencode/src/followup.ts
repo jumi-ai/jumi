@@ -1908,7 +1908,14 @@ async function runMergeOnlyFollowUp(
           await loop.runConfiguredGit(["rev-parse", "HEAD"], { cwd: worktree, env: loop.env }).catch(() => "")
         ).trim();
         await confirmMergeOnlyProvenance(
-          opts as unknown as import("./implement.ts").ImplementOptions,
+          {
+            ...(opts as unknown as import("./implement.ts").ImplementOptions),
+            // Same effective chain the conflict sibling passes: the claimed
+            // effective chain wins so runner expansion matches the merge.
+            chain:
+              (claimed as unknown as { effectiveChain?: import("./runners.ts").NamedRunner[] }).effectiveChain ??
+              (opts as unknown as { chain?: import("./runners.ts").NamedRunner[] }).chain,
+          },
           {
             prNumber: pr.number,
             branch,

@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { ImplementOptions } from "../src/implement.ts";
 import { confirmMergeOnlyProvenance } from "../src/merge_provenance.ts";
-import { MemoryProvenanceStore } from "../src/provenance.ts";
+import { MemoryProvenanceStore, ProvenanceCollector } from "../src/provenance.ts";
 
 const WRITER = { type: "claude", model: "claude-opus-5", effort: "high" } as const;
 const RESOLVER = { type: "opencode", model: "xai/grok-4.6", variant: "high" } as const;
@@ -112,6 +112,50 @@ describe("confirmMergeOnlyProvenance", () => {
       branch: "jumi/issue-7-a",
     });
     expect(review.status).toBe("known");
+  });
+
+  test("conflict sibling: pure merge with an empty extra collector also abandons", async () => {
+    const store = new MemoryProvenanceStore();
+    await store.ensureIntent({
+      forge: "gitea",
+      owner: "o",
+      repo: "r",
+      issueNumber: 12,
+      prNumber: 7,
+      branch: "jumi/issue-7-a",
+      jobId: 94,
+      jobKey: "conflict:o/r#7:94",
+      jobKind: "conflict",
+      delivery: "d94",
+    });
+    // The conflict push path forwards its worker collector as
+    // `extraCollector`. A pure git merge leaves it empty, so the shared
+    // helper must abandon rather than record a known head with zero
+    // contributors (which would refuse independent review forever).
+    const emptyCollector = new ProvenanceCollector([{ name: "primary", ...RESOLVER }]);
+    await confirmMergeOnlyProvenance(
+      { ...mergeOpts(store, 94), chain: [{ name: "primary", ...RESOLVER }] },
+      {
+        prNumber: 7,
+        branch: "jumi/issue-7-a",
+        headSha: "merge-head",
+        previousHeadSha: "external-head",
+        owner: "o",
+        repo: "r",
+        extraCollector: emptyCollector,
+      },
+      log
+    );
+    expect((await store.getIntent(94))?.status).toBe("abandoned");
+    const review = await store.lookupForReview({
+      forge: "gitea",
+      owner: "o",
+      repo: "r",
+      prNumber: 7,
+      headSha: "merge-head",
+      branch: "jumi/issue-7-a",
+    });
+    expect(review.status).toBe("unknown");
   });
 
   test("a resolving runner on an unknown head records a known merge head", async () => {
