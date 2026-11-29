@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { validateEvalSkipOverride, withOverrideNote } from "./nightly_release.ts";
-import { describeShaBinding } from "./release_binding.ts";
+import { describeCandidateIdentifier, describeShaBinding } from "./release_binding.ts";
 
 export const CONTRACT_PATH = "deploy/contract.md";
 export const REVIEWER_LOADER_PATH = "scripts/opencode/src/config.ts";
@@ -1070,8 +1070,32 @@ export function touchesGitHubWorkflows(repoDir: string, sha = "HEAD"): boolean {
   );
 }
 
+/**
+ * Build identifier for a candidate image: `<base>-<n>-g<12-hex sha>` where
+ * `<n>` is the number of commits in `base..sha` (`v0.0.0` when there is no
+ * ancestor tag). Workflow-touching commits bind null (the image job skips
+ * the build). The value is only ever a label/status string; it is never
+ * pushed as a registry tag.
+ */
+export function candidateIdentifierForSha(repoDir: string, sha: string): string | null {
+  const full = gitAllowFail(["rev-parse", `${sha}^{commit}`], repoDir)?.trim() ?? sha;
+  if (touchesGitHubWorkflows(repoDir, full)) return null;
+  let base: string | null = null;
+  for (const tag of listSemverTags(repoDir)) {
+    const commit = peeledCommitForTag(repoDir, tag);
+    if (!commit) continue;
+    if (spawnSync("git", ["merge-base", "--is-ancestor", commit, full], { cwd: repoDir }).status !== 0) continue;
+    if (!base || compareSemVer(parseSemVerTag(tag)!, parseSemVerTag(base)!) > 0) base = tag;
+  }
+  const commits = (gitAllowFail(["log", "--reverse", "--format=%H", base ? `${base}..${full}` : full], repoDir) ?? "")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean);
+  return describeCandidateIdentifier(base, commits.length, full);
+}
+
 export function advertisedNextVersion(repoDir: string, sha = "HEAD"): string | null {
-  return computeReleaseForSha(repoDir, sha)?.version ?? null;
+  return candidateIdentifierForSha(repoDir, sha);
 }
 
 /** Queries binding the SHA walk to this checkout (one version per commit SHA). */
@@ -1094,8 +1118,10 @@ function shaBindingDeps(repoDir: string) {
   };
 }
 
-/** One version per commit SHA: tagged SHAs reuse their tag, otherwise the ancestor walk allocates in
- * history order; workflow SHAs bind null, tags never move. */
+/** Release version assigned at release time: one bump from the newest ancestor
+ * semver tag (the base), using the strongest change of any commit in
+ * `base..target`, then patch-until-free against all tags. Workflow SHAs bind
+ * null, tags never move. */
 export function computeReleaseForSha(repoDir: string, sha: string): ReleasePlan | null {
   const full = gitAllowFail(["rev-parse", `${sha}^{commit}`], repoDir)?.trim() ?? sha;
   const binding = describeShaBinding(full, shaBindingDeps(repoDir));
@@ -1110,7 +1136,11 @@ export function computeReleaseForSha(repoDir: string, sha: string): ReleasePlan 
     currentContract: current,
     changes: changesBetween(repoDir, binding.base, full),
   });
-  return { version: binding.version, bump: classifyBump(previous, current), body };
+  return {
+    version: binding.version,
+    bump: (binding.bump ?? classifyBump(previous, current)) as ReleasePlan["bump"],
+    body,
+  };
 }
 
 export function peeledCommitForTag(repoDir: string, tag: string): string | null {
@@ -1492,9 +1522,10 @@ async function main(args: string[]): Promise<void> {
   const command = args[0] ?? "next-version";
   const root = repoRoot();
   // Note: `computeRelease` is the legacy HEAD-based derivation kept for the `release-body` /
-  // `publish` CLI paths and their pinned tests. Production workflows (`next-version`,
-  // `publish-github`) use the per-SHA binding via `computeReleaseForSha`, so the HEAD plan is
-  // computed lazily only where it is used.
+  // `publish` CLI paths and their pinned tests. `next-version` prints the candidate build
+  // identifier (`candidateIdentifierForSha`); `publish-github` and `releasable-sha` use the
+  // release-time binding via `computeReleaseForSha`, so the HEAD plan is computed lazily
+  // only where it is used.
   if (command === "next-version") {
     const sha = args[1] ?? process.env.GITHUB_SHA ?? "HEAD";
     const version = advertisedNextVersion(root, sha);

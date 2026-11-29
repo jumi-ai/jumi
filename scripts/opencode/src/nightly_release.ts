@@ -6,9 +6,9 @@
  * YAML in `.github/workflows/jumi-nightly-release.yml` just calls it:
  *
  * - HEAD already released → no-op.
- * - Both candidate digests must exist and be probed for HEAD, and the baked
- *   version labels must match `release.ts next-version`. Otherwise
- *   `inconclusive`.
+ * - Both candidates must exist with a non-empty digest, build identifier, and
+ *   revision for the target SHA (the baked identifier is describe-style and
+ *   is never compared to the release version). Otherwise `inconclusive`.
  * - Real-model Pi evals (`worker_eval.ts`, then `review_eval.ts`) run inside
  *   the tested candidate images with `--harness pi --trials 3` over all
  *   shipped fixtures and both review halves.
@@ -159,12 +159,11 @@ export function categorizeInconclusive(reason: string | undefined): NightlyReaso
 
 export function checkCandidates(opts: {
   headSha: string;
-  expectedVersion: string;
+  expectedVersion?: string;
   reviewer: NightlyCandidate | null;
   worker: NightlyCandidate | null;
 }): { ok: true } | { ok: false; reason: NightlyReasonCategory; detail: string } {
   const head = opts.headSha.trim().toLowerCase();
-  const want = opts.expectedVersion.trim();
   for (const [name, candidate] of [
     ["reviewer", opts.reviewer],
     ["worker", opts.worker],
@@ -172,13 +171,9 @@ export function checkCandidates(opts: {
     if (!candidate || !candidate.digest.trim() || !candidate.version.trim() || !candidate.revision.trim()) {
       return { ok: false, reason: "missing-candidate", detail: `missing ${name} candidate for ${head}` };
     }
-    if (candidate.version.trim() !== want) {
-      return {
-        ok: false,
-        reason: "version-mismatch",
-        detail: `${name} candidate version ${candidate.version.trim()} != expected ${want}`,
-      };
-    }
+    // Candidates carry a describe-style build identifier, not the release
+    // version: only the revision must match the target SHA. The tested
+    // digests are promoted unchanged (no rebuild, no relabel).
     if (candidate.revision.trim().toLowerCase() !== head) {
       return {
         ok: false,

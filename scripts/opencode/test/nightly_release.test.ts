@@ -95,15 +95,22 @@ describe("candidate gate", () => {
     if (!empty.ok) expect(empty.reason).toBe("missing-candidate");
   });
 
-  test("a version mismatch is inconclusive", () => {
+  test("build identifiers are never compared; only the revision must match the target", () => {
+    // Candidates carry describe-style identifiers, not the release version:
+    // a different version still passes when the revision matches the target.
     const mismatch = checkCandidates({
       headSha: head,
       expectedVersion: "v1.2.4",
       reviewer: good,
       worker: goodWorker,
     });
-    expect(mismatch.ok).toBe(false);
-    if (!mismatch.ok) expect(mismatch.reason).toBe("version-mismatch");
+    expect(mismatch).toEqual({ ok: true });
+    const describeStyle = checkCandidates({
+      headSha: head,
+      reviewer: { digest: "sha256:aaa", version: "v1.2.3-7-gabcdef123456", revision: head },
+      worker: { digest: "sha256:bbb", version: "v1.2.3-7-gabcdef123456", revision: head },
+    });
+    expect(describeStyle).toEqual({ ok: true });
     const revision = checkCandidates({
       headSha: "other",
       expectedVersion: "v1.2.3",
@@ -525,6 +532,14 @@ describe("release environment guard", () => {
       const text = files[name] ?? (await readFile(join(dir, name), "utf8").catch(() => ""));
       expect(text).not.toMatch(/environment\s*:\s*['"]?release['"]?/);
     }
+  });
+
+  test("manual and nightly releases share one group so they never run together", async () => {
+    const dir = join(repoRoot, ".github", "workflows");
+    const nightly = await readFile(join(dir, "jumi-nightly-release.yml"), "utf8");
+    const manual = await readFile(join(dir, "jumi-release.yml"), "utf8");
+    expect(nightly).toMatch(/group:\s*jumi-release-\$\{\{\s*github\.ref\s*\}\}/);
+    expect(manual).toMatch(/group:\s*jumi-release-\$\{\{\s*github\.ref\s*\}\}/);
   });
 
   test("manual dispatch gains the eval-skip override while the gate still runs without it", async () => {
