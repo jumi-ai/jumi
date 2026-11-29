@@ -33,6 +33,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { z } from "zod";
 import { type BoardItem, buildBoardGroups } from "./board.ts";
+import { githubRateLimitMarkerResetAtMs, isGithubRateLimitWaitMarker } from "./github_rate_limit.ts";
 import type { ReviewJobStore } from "./review_jobs.ts";
 import { errorMessage } from "./util/error.ts";
 import { redactGitSecrets } from "./workspace.ts";
@@ -138,6 +139,61 @@ function mcpResult(text: string): { content: Array<{ type: "text"; text: string 
 
 function mcpError(text: string): { content: Array<{ type: "text"; text: string }>; isError: boolean } {
   return { content: [{ type: "text", text }], isError: true };
+}
+
+async function listGithubRateLimitWaits(store: ReviewJobStore): Promise<
+  Array<{
+    jobKey: string;
+    kind: string;
+    owner: string;
+    repo: string;
+    number: number;
+    resetAtMs: number | null;
+    resetAt: string | null;
+  }>
+> {
+  let rows: Array<{
+    jobKey: string;
+    kind: string;
+    owner: string;
+    repo: string;
+    prNumber: number;
+    issueNumber: number | null;
+    headSha: string | null;
+    error: string | null;
+  }> = [];
+  try {
+    if (typeof store.listInflight !== "function") return [];
+    rows = (await store.listInflight(500)) as typeof rows;
+  } catch {
+    return [];
+  }
+  const out: Array<{
+    jobKey: string;
+    kind: string;
+    owner: string;
+    repo: string;
+    number: number;
+    resetAtMs: number | null;
+    resetAt: string | null;
+  }> = [];
+  for (const row of rows) {
+    if (!isGithubRateLimitWaitMarker(row.error)) continue;
+    const resetAtMs = githubRateLimitMarkerResetAtMs(row.error);
+    const number =
+      row.kind === "review" ? row.prNumber : typeof row.issueNumber === "number" ? row.issueNumber : row.prNumber;
+    out.push({
+      jobKey: row.jobKey,
+      kind: row.kind,
+      owner: row.owner,
+      repo: row.repo,
+      number,
+      resetAtMs: resetAtMs ?? null,
+      resetAt: resetAtMs != null ? new Date(resetAtMs).toISOString() : null,
+    });
+  }
+  out.sort((a, b) => `${a.owner}\0${a.repo}\0${a.number}`.localeCompare(`${b.owner}\0${b.repo}\0${b.number}`));
+  return out;
 }
 
 function createBoardMcpServer(deps: BoardMcpDeps): McpServer {
@@ -281,7 +337,7 @@ function createBoardMcpServer(deps: BoardMcpDeps): McpServer {
     "runners",
     {
       description:
-        "Current runner cooldowns (engine and worker roles), runner quota resets, and GitHub App subscription warnings, so 'why is nothing running?' has an answer.",
+        "Current runner cooldowns (engine and worker roles), runner quota resets, GitHub rate-limit waits, and GitHub App subscription warnings, so 'why is nothing running?' has an answer.",
     },
     async () => {
       const started = Date.now();
@@ -313,11 +369,14 @@ function createBoardMcpServer(deps: BoardMcpDeps): McpServer {
         const quotaResets = (await store.getRunnerQuotaResets())
           .map((row) => ({ runner: redact(row.runner, secrets), resetAtSeconds: row.resetAtSeconds }))
           .sort((a, b) => a.runner.localeCompare(b.runner));
+        const githubRateLimitWaits = await listGithubRateLimitWaits(store);
         const githubAppWarnings = [...(deps.githubAppWarnings ?? [])].map((line) => redact(line, secrets));
         logger(
-          `[board-mcp] tool=runners -/-#- rows=${cooldowns.length + quotaResets.length} ms=${Date.now() - started}`
+          `[board-mcp] tool=runners -/-#- rows=${cooldowns.length + quotaResets.length + githubRateLimitWaits.length} ms=${Date.now() - started}`
         );
-        return mcpResult(redact(JSON.stringify({ cooldowns, quotaResets, githubAppWarnings }), secrets));
+        return mcpResult(
+          redact(JSON.stringify({ cooldowns, quotaResets, githubRateLimitWaits, githubAppWarnings }), secrets)
+        );
       } catch (err) {
         logger(`[board-mcp] tool=runners -/-#- rows=0 ms=${Date.now() - started}`);
         return mcpError(redact(`runners unavailable: ${errorMessage(err)}`, secrets));

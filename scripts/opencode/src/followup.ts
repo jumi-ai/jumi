@@ -71,6 +71,7 @@ import {
 import { isJumiInternalBody, isJumiWorkerBody, loginInList } from "./followup_webhook.ts";
 import type { IssueApi } from "./gitea_issues.ts";
 import { isEligibleWorkerPR, isJumiPrIdentity, resolveWorkerPullRequest, upsertWorkerComment } from "./gitea_issues.ts";
+import { isGithubRateLimitError, isGithubRateLimitWaitError } from "./github_rate_limit.ts";
 import { handoffKeyForJob, handoffsFor, injectStoredHandoff } from "./handoff.ts";
 import { settleFollowUpHold } from "./hold_settlement.ts";
 import { hasJumiCommit } from "./ignore_conflicts.ts";
@@ -3164,6 +3165,7 @@ export async function implementFollowUp(
               },
             });
           } catch (err: unknown) {
+            if (isGithubRateLimitWaitError(err) || isGithubRateLimitError(err)) throw err;
             if (isQuotaError(err)) {
               throwIfQuotaWait({
                 err,
@@ -3523,6 +3525,7 @@ export async function implementFollowUp(
             botUsername: opts.botUsername,
             snapshot: snapshotFromJob(taskJob),
             closerPrNumber: pr.number,
+            previousError: opts.previousError,
             continueOpenCode: async (issue) => {
               await writeFile(
                 join(worktree, "JUMI_TASK.md"),
@@ -3871,6 +3874,7 @@ export async function implementFollowUp(
         return { status: "pushed", prNumber: pr.number, htmlUrl: pr.html_url };
       },
       async (err) => {
+        if (isGithubRateLimitWaitError(err) || isGithubRateLimitError(err)) throw err;
         runner = thrownRunner(err) ?? runner;
         provenanceCollector.noteError(err);
         await noteProvenanceRunners(opts, provenanceCollector, log);

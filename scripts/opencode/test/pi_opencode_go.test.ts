@@ -39,6 +39,7 @@ import {
   withPiGoTransport,
 } from "../src/pi_opencode_go.ts";
 import {
+  KNOWN_PI_ENDPOINTS,
   type PiProfileCatalog,
   PiRouteDeniedError,
   PiRouteNotAllowedError,
@@ -236,6 +237,10 @@ async function tempWorkdir(): Promise<string> {
 }
 
 describe("Go key delivery is fresh per call and fails closed", () => {
+  test("documented Go API base is a known Pi endpoint", () => {
+    expect(KNOWN_PI_ENDPOINTS).toContain(PI_GO_BASE_URL);
+  });
+
   test("gateway and operator URLs are pinned to the documented endpoints", () => {
     expect(PI_GO_BASE_URL).toBe("https://opencode.ai/inference/go");
     expect(PI_GO_USAGE_URL).toBe("https://opencode.ai/inference/go/v1/usage");

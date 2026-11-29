@@ -98,6 +98,9 @@ export async function gateShipAfterOpenCode(opts: {
   snapshot: IssueSnapshot;
   closerPrNumber?: number;
   continueOpenCode: (issue: Task) => Promise<void>;
+  previousError?: string | null | undefined;
+  nowMs?: number;
+  random?: () => number;
 }): Promise<ShipGate> {
   let snapshot = opts.snapshot;
   let continued = false;
@@ -106,6 +109,17 @@ export async function gateShipAfterOpenCode(opts: {
     try {
       issue = await opts.api.getIssue(opts.owner, opts.repo, opts.issueNumber);
     } catch (err) {
+      const { throwIfGithubRateLimitWait, isGithubRateLimitWaitError } = await import("./github_rate_limit.ts");
+      if (isGithubRateLimitWaitError(err)) throw err;
+      const exhausted = throwIfGithubRateLimitWait({
+        err,
+        previousError: opts.previousError,
+        ...(opts.nowMs !== undefined ? { nowMs: opts.nowMs } : {}),
+        ...(opts.random ? { random: opts.random } : {}),
+      });
+      if (exhausted) {
+        return { action: "skip", reason: exhausted, keepLocalWork: true };
+      }
       const reason = errorMessage(err);
       await sticky(
         opts.api,

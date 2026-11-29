@@ -2,6 +2,12 @@ import { readBoundedAttachmentBytes, readBoundedErrorText } from "./attachment_t
 import { FORGE_CAPABILITIES, type ForgeCapabilities } from "./forge_capabilities.ts";
 import { forgeRequestError, isForbiddenError, isNotFoundError } from "./forge_errors.ts";
 import { GITHUB_API_URL, GITHUB_GIT_USERNAME, type GithubTokenTarget } from "./github_auth.ts";
+import {
+  attachGithubRateLimitInfo,
+  githubRateLimitInfoFromParts,
+  isRateLimitBodyText,
+  normalizeGithubRateLimitHeaders,
+} from "./github_rate_limit.ts";
 import type {
   ActionJob,
   BranchProtection,
@@ -665,7 +671,12 @@ export class GithubAPI {
     });
     if (!res.ok) {
       const text = await res.text().catch(() => "");
-      throw forgeRequestError({
+      const info = githubRateLimitInfoFromParts({
+        status: res.status,
+        headers: normalizeGithubRateLimitHeaders(res.headers),
+        body: text,
+      });
+      const err = forgeRequestError({
         service: "GitHub API",
         method,
         url,
@@ -673,6 +684,7 @@ export class GithubAPI {
         body: text,
         secrets: [token, this.staticToken],
       });
+      throw attachGithubRateLimitInfo(err, info);
     }
     if (res.status === 204) return undefined as T;
     return res.json() as Promise<T>;
@@ -701,7 +713,12 @@ export class GithubAPI {
       const signed = await fetch(new URL(location, url).toString(), { method: "GET" });
       if (!signed.ok) {
         const text = await signed.text().catch(() => "");
-        throw forgeRequestError({
+        const signedInfo = githubRateLimitInfoFromParts({
+          status: signed.status,
+          headers: normalizeGithubRateLimitHeaders(signed.headers),
+          body: text,
+        });
+        const signedErr = forgeRequestError({
           service: "GitHub API",
           method: "GET",
           url,
@@ -709,12 +726,18 @@ export class GithubAPI {
           body: text,
           secrets: [token, this.staticToken, location.includes("=") ? location : undefined],
         });
+        throw attachGithubRateLimitInfo(signedErr, signedInfo);
       }
       return decodeTail(new Uint8Array(await signed.arrayBuffer()), maxBytes);
     }
     if (!res.ok) {
       const text = await res.text().catch(() => "");
-      throw forgeRequestError({
+      const info = githubRateLimitInfoFromParts({
+        status: res.status,
+        headers: normalizeGithubRateLimitHeaders(res.headers),
+        body: text,
+      });
+      const err = forgeRequestError({
         service: "GitHub API",
         method: "GET",
         url,
@@ -722,6 +745,7 @@ export class GithubAPI {
         body: text,
         secrets: [token, this.staticToken],
       });
+      throw attachGithubRateLimitInfo(err, info);
     }
     return decodeTail(new Uint8Array(await res.arrayBuffer()), maxBytes);
   }
@@ -778,7 +802,12 @@ export class GithubAPI {
       target ?? tokenTargetFromGraphql(variables)
     );
     if (payload.errors?.length) {
-      throw new Error(`GitHub GraphQL → ${payload.errors[0]?.message ?? "error"}`);
+      const message = payload.errors[0]?.message ?? "error";
+      const err = new Error(`GitHub GraphQL → ${message}`);
+      if (isRateLimitBodyText(message)) {
+        attachGithubRateLimitInfo(err, { status: 429, isRateLimit: true });
+      }
+      throw err;
     }
     if (payload.data == null) throw new Error("GitHub GraphQL → empty data");
     return payload.data;
@@ -1169,7 +1198,12 @@ export class GithubAPI {
     });
     if (!res.ok) {
       const text = await readBoundedErrorText(res).catch(() => "");
-      throw forgeRequestError({
+      const attachmentInfo = githubRateLimitInfoFromParts({
+        status: res.status,
+        headers: normalizeGithubRateLimitHeaders(res.headers),
+        body: text,
+      });
+      const attachmentErr = forgeRequestError({
         service: "GitHub attachment",
         method: "GET",
         url,
@@ -1177,6 +1211,7 @@ export class GithubAPI {
         body: text,
         secrets: [token, this.staticToken],
       });
+      throw attachGithubRateLimitInfo(attachmentErr, attachmentInfo);
     }
     return readBoundedAttachmentBytes(res, maxBytes);
   }

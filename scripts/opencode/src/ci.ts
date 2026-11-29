@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { type CiRefreshRecord, parseCiRefreshes } from "./ci_refresh.ts";
+import { isGithubRateLimitError, isGithubRateLimitWaitError } from "./github_rate_limit.ts";
 import type { ActionJob, BranchProtection, Check, CheckState, Forge, Pull } from "./ports.ts";
 import { fallbackPolicyDeployment, resolveRepoPolicy } from "./repo_policy.ts";
 import { type CiGateWait, DEFAULT_CI_GATE_WAIT } from "./repo_settings.ts";
@@ -454,6 +455,7 @@ export async function resolveRequiredCiContexts(
       const pr = await api.getPR(opts.owner, opts.repo, opts.prNumber);
       baseBranch = pr?.base?.ref;
     } catch (err) {
+      if (isGithubRateLimitWaitError(err) || isGithubRateLimitError(err)) throw err;
       opts.log?.(
         `CI required checks unreadable for ${label}: base branch unreadable (${errorMessage(err)}); falling back to any-check pending`
       );
@@ -474,6 +476,7 @@ export async function resolveRequiredCiContexts(
   try {
     branch = await api.getBranch(opts.owner, opts.repo, baseBranch);
   } catch (err) {
+    if (isGithubRateLimitWaitError(err) || isGithubRateLimitError(err)) throw err;
     opts.log?.(
       `CI required checks unreadable for ${label}: ${baseBranch} unreadable (${errorMessage(err)}); falling back to any-check pending`
     );
@@ -966,7 +969,8 @@ async function logsForCheck(
   try {
     const text = await api.getActionJobLogs(owner, repo, jobId);
     return { text, jobId, ...(runId !== undefined ? { runId } : {}) };
-  } catch {
+  } catch (err) {
+    if (isGithubRateLimitWaitError(err) || isGithubRateLimitError(err)) throw err;
     const fallback = [status.description, status.target_url].filter(Boolean).join("\n");
     return { text: fallback, jobId, ...(runId !== undefined ? { runId } : {}) };
   }
@@ -1005,6 +1009,7 @@ export async function inspectCi(opts: {
   try {
     statuses = await opts.api.listCommitStatuses(opts.owner, opts.repo, opts.sha);
   } catch (err) {
+    if (isGithubRateLimitWaitError(err) || isGithubRateLimitError(err)) throw err;
     statuses = [];
     noteLookupFailure(err);
   }
@@ -1012,6 +1017,7 @@ export async function inspectCi(opts: {
   try {
     checkRuns = await opts.api.listCheckRuns(opts.owner, opts.repo, opts.sha);
   } catch (err) {
+    if (isGithubRateLimitWaitError(err) || isGithubRateLimitError(err)) throw err;
     checkRuns = [];
     noteLookupFailure(err);
   }
@@ -1022,6 +1028,7 @@ export async function inspectCi(opts: {
   try {
     live = checksFromActionJobs(await opts.api.listActionJobs(opts.owner, opts.repo, { headSha: opts.sha }), opts.sha);
   } catch (err) {
+    if (isGithubRateLimitWaitError(err) || isGithubRateLimitError(err)) throw err;
     live = [];
     noteLookupFailure(err);
   }
@@ -1168,6 +1175,7 @@ export async function resolveCiGate(
       const branch = info?.default_branch?.trim() ? (info.default_branch as string).trim() : "";
       if (branch) settingsRef = branch;
     } catch (err) {
+      if (isGithubRateLimitWaitError(err) || isGithubRateLimitError(err)) throw err;
       opts.log?.(`ci gate settings unreadable for ${opts.owner}/${opts.repo}: ${errorMessage(err)}`);
     }
   }
@@ -1184,6 +1192,7 @@ export async function resolveCiGate(
         wait = policy.ciGateWait;
       }
     } catch (err) {
+      if (isGithubRateLimitWaitError(err) || isGithubRateLimitError(err)) throw err;
       opts.log?.(`ci gate settings unreadable for ${opts.owner}/${opts.repo}@${settingsRef}: ${errorMessage(err)}`);
     }
   }
@@ -1258,7 +1267,8 @@ export async function needsCiFollowUp(opts: {
       maxConflictRounds: 0,
       conflictSameHeadBase: true,
     }).ci;
-  } catch {
+  } catch (err) {
+    if (isGithubRateLimitWaitError(err) || isGithubRateLimitError(err)) throw err;
     return false;
   }
 }
