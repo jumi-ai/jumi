@@ -75,7 +75,7 @@ import { handoffKeyForJob, handoffsFor, injectStoredHandoff } from "./handoff.ts
 import { settleFollowUpHold } from "./hold_settlement.ts";
 import { hasJumiCommit } from "./ignore_conflicts.ts";
 import {
-  buildFollowupPullRequestBody,
+  buildRefreshedWorkerPrBody,
   buildTaskMarkdown,
   confirmProvenancePublication,
   ensureProvenanceIntent,
@@ -98,13 +98,7 @@ import {
 import { gateShipAfterOpenCode, jobWithIssue, type ShipGate, snapshotFromJob } from "./issue_recheck.ts";
 import { senderCanSteer, trustedPushLogins, withIssueAuthorPermission } from "./permissions.ts";
 import type { Comment, InlineComment, Pull, PullReview } from "./ports.ts";
-import {
-  isNonClosingLiveBody,
-  type PersistedPrClosing,
-  parsePersistedPrClosing,
-  type RemainingItem,
-  sha256Hex,
-} from "./pr_closing.ts";
+import { type PersistedPrClosing, parsePersistedPrClosing, type RemainingItem } from "./pr_closing.ts";
 import {
   applyEffects,
   decide,
@@ -2841,28 +2835,20 @@ export async function implementFollowUp(
       const liveHeadSha = live.head?.sha ?? fallback;
       const liveUpdatedAt = typeof live.updated_at === "string" && live.updated_at ? live.updated_at : undefined;
       const seen = { headSha: liveHeadSha, ...(liveUpdatedAt ? { prUpdatedAt: liveUpdatedAt } : {}) };
-      const built = buildFollowupPullRequestBody(
+      const { body, publishedRecord } = buildRefreshedWorkerPrBody({
         issueNumber,
         description,
-        live.body,
-        runner,
-        workerPublishSecrets(loop.auth.token, jobChain),
-        followupConventions.closingKeyword,
-        remaining,
-        remaining == null && followupConventions.closingKeyword !== "refs" && latestPrClosing
-          ? { persistedClosing: latestPrClosing, prNumber: pr.number }
-          : undefined
-      );
-      const existingMarker = extractOriginalTitle(live.body);
-      const inner = existingMarker !== undefined ? withOriginalTitleMarker(built, existingMarker) : built;
-      const body = replaceJumiPrBodyRegion(live.body, inner);
-      const publishedRegion = jumiPrBodyRegion(body) ?? body;
-      const publishedDecision = isNonClosingLiveBody(publishedRegion, issueNumber) ? "refs" : "fixes";
-      const publishedRecord: PersistedPrClosing = {
+        liveBody: live.body,
         prNumber: pr.number,
-        decision: publishedDecision,
-        regionSha256: sha256Hex(publishedRegion),
-      };
+        runner,
+        secrets: workerPublishSecrets(loop.auth.token, jobChain),
+        closingKeyword: followupConventions.closingKeyword,
+        remaining,
+        persisted:
+          remaining == null && followupConventions.closingKeyword !== "refs" && latestPrClosing
+            ? { persistedClosing: latestPrClosing, prNumber: pr.number }
+            : undefined,
+      });
       latestPrClosing = publishedRecord;
       if (body === live.body) {
         log("PR body not refreshed: identical text");
