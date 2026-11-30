@@ -12,6 +12,7 @@ Pickup depends on `FORGE` (unset stays the `gitea` homelab default). There is no
 
 - Gitea default: assign the issue to the bot.
 - GitHub (`FORGE=github`): add label `jumi` (or the repository's `pickup_label` in `.jumi.yml`) to a non-PR issue (first-run) or to an open same-repo non-draft non-fork PR (follow-up on that head ref); removing that label cancels. Do not assign the GitHub App.
+- Owner gate: when the owner file `<owner>/.jumi/.jumi.yml` (alias `<owner>/jumi-config`) is invalid or unreadable (including missing for a required owner), no pickup, handover, takeover, steering, or automerge-label admission happens on either forge, no automerge schedule is created/restored/re-armed (an existing Jumi-owned schedule is cancelled on the next event; a failed cancel retries), the first refused request leaves one note naming the owner file and cause, a pull touching root `.jumi.yml` (including renames away) or with an unreadable file list never auto-merges, and unlabelling/unassigning still cancels. See `docs/repo-settings.md` (Owner file).
 
 ```text
 assign issue to bot

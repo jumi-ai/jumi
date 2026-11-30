@@ -22,6 +22,19 @@ invalid instead of being dropped. An explicitly empty `allowed_runners` or `trus
 list is invalid (no runner could work on the repository, or no sender could start work,
 so use `mode: off` or `mode: review-only` instead). A missing file is normal and silent.
 
+## Owner file (`<owner>/.jumi`)
+
+An owner file sets defaults for every repository the owner serves, in `.jumi.yml` at the root of the `<owner>/.jumi` repository's default branch (`<owner>/jumi-config` is accepted as an alias; `.jumi` wins when both exist). Same file name, same strict parsing: text that does not parse, an unknown key, or a value of the wrong type makes the whole owner file invalid, and `setup`, `verify`, `conflict_regenerate`, and `review_exclude` must not be set there (an owner file that sets one is invalid). No value is inherited yet (out of scope for this slice): the owner file only gates admission and auto-merge.
+
+When the owner state is invalid or unreadable -- including missing for a required owner (an owner the deployment serves via its allowlist) -- the router denies admission and auto-merge:
+
+- Admission: on either forge, no issue pickup (Gitea assignment, GitHub `jumi` label or the configured pickup label), no pull handover, no takeover and no takeover marker, no follow-up steering from comments or reviews, and no admission of an automerge label. Nobody is admitted, and the collaborator write-access lookup is not used as a fallback. Removing the existing assignment or pickup label still cancels work as today.
+- Automerge: no new schedule, no label-forced schedule, and no restore or re-arm. On the next event for a pull that already has a Jumi-owned schedule, that schedule is cancelled. A failed cancel is logged and tried again on the next event. Jumi does not scan dormant pulls for this.
+- Notes: on the first refused request for an issue or pull (a pickup, a takeover, a steering comment, a schedule), Jumi leaves one note naming the owner file (for example `"acme/.jumi/.jumi.yml"`) and the cause (invalid with the parser error, unreadable with the read error, or missing for a required owner). Retries and later refused events during the same continuous denial add none. Unrelated webhooks get no comment.
+- Policy-file pulls: whatever the owner state, a pull that adds, edits, deletes, or renames away a root `.jumi.yml` can neither get nor keep a Jumi-owned merge schedule, and neither can a pull whose changed-file list cannot be read. This includes pulls in `<owner>/.jumi` and `<owner>/jumi-config`.
+- Recovery: once the owner file is fixed, the next pickup, comment, or event is handled normally.
+- A missing owner file for a non-required owner changes nothing.
+
 ## Key table
 
 Types are what the parser enforces; a value of any other type invalidates the whole
@@ -314,11 +327,11 @@ everywhere except auto-merge, which stays silent only for missing/`false`.
 | Setup (`setup`) | No setup: the job runs as today, with no extra log line and no prompt change | Whole file invalid, so like any other runner job, no runner job starts (a review posts `failure` naming the parser's error; a worker job comments once where it was started) | No setup, logged; the job otherwise runs as today |
 | Verify (`verify`) | No verify: the job pushes as today, with no `Verify:` line | Whole file invalid, so like any other runner job, no runner job starts (a review posts `failure` naming the parser's error; a worker job comments once where it was started) | No verify, logged; the job otherwise pushes as today |
 
-Two related guards: a pull request that changes `.jumi.yml` never auto-merges through
+Three related guards: a pull request that changes `.jumi.yml` never auto-merges through
 Jumi (a schedule Jumi set earlier is cancelled when a Jumi push brings the file into the
-pull), and a pull whose head leaves the file invalid gets a failing
+pull; renames away and owner-config pulls count, and an unreadable file list fails closed the same way), a pull whose head leaves the file invalid gets a failing
 `jumi/opencode-review` status naming the error — the head copy is only ever checked,
-never applied.
+never applied — and an invalid or unreadable owner file (including missing for a required owner) denies admission and auto-merge with one owner note (see Owner file above).
 
 ## Before you set
 
