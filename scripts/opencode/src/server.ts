@@ -649,7 +649,7 @@ export function createFetchHandler(config: ServiceConfig, deps: FetchHandlerDeps
                       try {
                         const { resolveReviewLastEnabled } = await import("./strict_refresh_review_last.ts");
                         return await resolveReviewLastEnabled({
-                          api: deps.worker.api as never,
+                          api: deps.worker?.api as never,
                           owner: strictOwner,
                           repo: strictRepo,
                           defaultBranch: payload.repository.default_branch,

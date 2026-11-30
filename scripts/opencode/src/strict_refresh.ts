@@ -25,8 +25,8 @@ import {
   type StrictRefreshPendingJob,
   type StrictRefreshSlotStore,
 } from "./strict_refresh_queue.ts";
-import type { GiteaPushPayload, IssueJob } from "./types.ts";
 import { resolveReviewLastEnabled } from "./strict_refresh_review_last.ts";
+import type { GiteaPushPayload, IssueJob } from "./types.ts";
 import { errorMessage } from "./util/error.ts";
 import { assertRepositoryPolicy, type WebhookPolicy } from "./webhook.ts";
 
