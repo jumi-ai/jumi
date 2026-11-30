@@ -2043,8 +2043,11 @@ describe("PR base branch required checks diverge from default", () => {
   }
 
   function captureSettingsRef(api: ReturnType<typeof automergeApi>, seenRefs: string[]) {
-    api.getRepoFile = async (_o: string, _r: string, _p: string, ref: string) => {
+    api.getRepoFile = async (_o: string, repo: string, _p: string, ref: string) => {
       api.calls.push("getRepoFile");
+      // The owner baseline read serves `<owner>/jumi-config`, not the repository
+      // file this helper tracks.
+      if (repo === "jumi-config") return { found: true, content: "automerge: true\n" };
       seenRefs.push(ref);
       return { found: true, content: "automerge: true\n" };
     };
@@ -2071,7 +2074,7 @@ describe("PR base branch required checks diverge from default", () => {
     expect(closed).toEqual({ scheduled: false });
     expect(closedApi.calls).not.toContain("scheduleAutoMerge");
     expect(closedBranches).toEqual(["release-1"]);
-    expect(closedRefs).toEqual(["main", "main"]);
+    expect(closedRefs).toEqual(["main"]);
     expect(closedApi.notes).toHaveLength(1);
     expect(closedApi.notes[0]).toContain("`release-1`");
     expect(closedApi.notes[0]).toContain(JUMI_REVIEW_CONTEXT);
@@ -2098,7 +2101,7 @@ describe("PR base branch required checks diverge from default", () => {
     });
     expect(open).toEqual({ scheduled: true });
     expect(openBranches).toEqual(["main"]);
-    expect(openRefs).toEqual(["main", "main"]);
+    expect(openRefs).toEqual(["main"]);
   });
 
   test("schedule: PR into release-1 schedules while main stays closed", async () => {
@@ -2124,7 +2127,7 @@ describe("PR base branch required checks diverge from default", () => {
     });
     expect(open).toEqual({ scheduled: true });
     expect(openBranches).toEqual(["release-1"]);
-    expect(openRefs).toEqual(["main", "main"]);
+    expect(openRefs).toEqual(["main"]);
 
     const closedApi = automergeApi();
     const closedBranches: string[] = [];

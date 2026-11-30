@@ -926,33 +926,62 @@ async function loadRepoFollowupPolicy(
 }
 
 /**
- * Effective blocking-question authors for a repository: the deployer's list
- * plus the repository file's list. The file cannot remove a login the
- * deployer listed; matching stays case-insensitive whole-login. Invalid or
- * missing files contribute nothing (the deployer list still applies).
+ * Owner baseline for additive login lists (`blocking_question_authors`,
+ * `followup_ignore_logins`). The owner file's list unions with the deployer
+ * and repository lists; either file may be absent or empty.
+ */
+export interface OwnerLoginListOptions {
+  ownerLogins?: readonly string[] | undefined | null;
+  log?: ((message: string) => void) | undefined;
+}
+
+/** Normalize the owner argument accepted by the additive-list helpers. */
+function normalizeOwnerLogins(
+  ownerOrOpts: readonly string[] | OwnerLoginListOptions | undefined | null
+): readonly string[] | undefined {
+  if (ownerOrOpts == null) return undefined;
+  if (Array.isArray(ownerOrOpts)) return ownerOrOpts;
+  return (ownerOrOpts as OwnerLoginListOptions).ownerLogins ?? undefined;
+}
+
+/** Append trimmed, case-insensitive-deduped logins to `merged`/`seen`. */
+function appendUniqueLogins(merged: string[], seen: Set<string>, entries: readonly string[] | undefined | null): void {
+  for (const entry of entries ?? []) {
+    const trimmed = entry.trim();
+    const key = trimmed.toLowerCase();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    merged.push(trimmed);
+  }
+}
+
+/**
+ * Effective blocking-question authors for a repository: the union of the
+ * deployer's list, the owner file's list, and the repository file's list.
+ * No list can remove a login another listed; matching stays
+ * case-insensitive whole-login. Invalid or missing files contribute nothing
+ * (the deployer and owner lists still apply). An empty list in either file
+ * adds nothing, and duplicates within and across sources fold.
  */
 export function effectiveBlockingQuestionAuthors(
   deployerAuthors: readonly string[] | undefined | null,
-  settings: RepoSettingsLoad
+  settings: RepoSettingsLoad,
+  ownerOrOpts?: readonly string[] | OwnerLoginListOptions | undefined | null
 ): string[] {
   const merged = [...(deployerAuthors ?? [])];
   const seen = new Set(merged.map((entry) => entry.trim().toLowerCase()).filter(Boolean));
+  appendUniqueLogins(merged, seen, normalizeOwnerLogins(ownerOrOpts));
   if (settings.state === "valid") {
-    for (const entry of settings.blockingQuestionAuthors) {
-      const key = entry.trim().toLowerCase();
-      if (!key || seen.has(key)) continue;
-      seen.add(key);
-      merged.push(entry.trim());
-    }
+    appendUniqueLogins(merged, seen, settings.blockingQuestionAuthors);
   }
   return merged;
 }
 
 /**
  * Load the default-branch settings file and merge its
- * `blocking_question_authors` with the deployer list. Missing, invalid, or
- * unreadable files fall back to the deployer list so one repository's file
- * never changes another repository. Never throws.
+ * `blocking_question_authors` with the deployer and owner lists. Missing,
+ * invalid, or unreadable files fall back to the deployer plus owner lists so
+ * one repository's file never changes another repository. Never throws.
  */
 export async function loadEffectiveBlockingQuestionAuthors(
   api: RepoSettingsFileApi,
@@ -960,21 +989,24 @@ export async function loadEffectiveBlockingQuestionAuthors(
   repo: string,
   defaultBranch: string,
   deployerAuthors: readonly string[] | undefined | null,
-  log?: (message: string) => void
+  logOrOpts?: ((message: string) => void) | OwnerLoginListOptions
 ): Promise<string[]> {
-  if (!defaultBranch.trim()) return [...(deployerAuthors ?? [])];
+  const ownerLogins = typeof logOrOpts === "function" ? undefined : normalizeOwnerLogins(logOrOpts);
+  const log = typeof logOrOpts === "function" ? logOrOpts : logOrOpts?.log;
+  const fallback = effectiveBlockingQuestionAuthors(deployerAuthors, { state: "missing" }, ownerLogins);
+  if (!defaultBranch.trim()) return fallback;
   let settings: RepoSettingsLoad;
   try {
     settings = await loadRepoSettings(api, owner, repo, defaultBranch);
   } catch (err) {
     log?.(`blocking settings unreadable for ${owner}/${repo}@${defaultBranch}: ${errorMessage(err)}`);
-    return [...(deployerAuthors ?? [])];
+    return fallback;
   }
   if (settings.state === "invalid") {
     log?.(`blocking settings invalid for ${owner}/${repo}@${defaultBranch}: ${settings.error}`);
-    return [...(deployerAuthors ?? [])];
+    return fallback;
   }
-  return effectiveBlockingQuestionAuthors(deployerAuthors, settings);
+  return effectiveBlockingQuestionAuthors(deployerAuthors, settings, ownerLogins);
 }
 
 /**
@@ -1028,32 +1060,32 @@ export async function loadEffectiveTrustedSenderLogins(
 }
 
 /**
- * Effective follow-up ignore logins for a repository: the deployer's list
- * plus the repository file's list. The file cannot remove a login the
- * deployer listed, the same rule as `blocking_question_authors`. Invalid or
- * missing files contribute nothing (the deployer list still applies).
+ * Effective follow-up ignore logins for a repository: the union of the
+ * deployer's list, the owner file's list, and the repository file's list.
+ * No list can remove a login another listed, the same rule as
+ * `blocking_question_authors`. Invalid or missing files contribute nothing
+ * (the deployer and owner lists still apply). An empty list in either file
+ * adds nothing, and duplicates fold case-insensitively.
  */
 export function effectiveFollowupIgnoreLogins(
   deployerLogins: readonly string[] | undefined | null,
-  settings: RepoSettingsLoad
+  settings: RepoSettingsLoad,
+  ownerOrOpts?: readonly string[] | OwnerLoginListOptions | undefined | null
 ): string[] {
   const merged = [...(deployerLogins ?? [])];
   const seen = new Set(merged.map((entry) => entry.trim().toLowerCase()).filter(Boolean));
+  appendUniqueLogins(merged, seen, normalizeOwnerLogins(ownerOrOpts));
   if (settings.state === "valid") {
-    for (const entry of settings.followupIgnoreLogins ?? []) {
-      const key = entry.trim().toLowerCase();
-      if (!key || seen.has(key)) continue;
-      seen.add(key);
-      merged.push(entry.trim());
-    }
+    appendUniqueLogins(merged, seen, settings.followupIgnoreLogins ?? []);
   }
   return merged;
 }
 
 /**
  * Load the default-branch settings file and merge its
- * `followup_ignore_logins` with the deployer list. Missing, invalid, or
- * unreadable files fall back to the deployer list. Never throws.
+ * `followup_ignore_logins` with the deployer and owner lists. Missing,
+ * invalid, or unreadable files fall back to the deployer plus owner lists.
+ * Never throws.
  */
 export async function loadEffectiveFollowupIgnoreLogins(
   api: RepoSettingsFileApi,
@@ -1061,21 +1093,24 @@ export async function loadEffectiveFollowupIgnoreLogins(
   repo: string,
   defaultBranch: string,
   deployerLogins: readonly string[] | undefined | null,
-  log?: (message: string) => void
+  logOrOpts?: ((message: string) => void) | OwnerLoginListOptions
 ): Promise<string[]> {
-  if (!defaultBranch.trim()) return [...(deployerLogins ?? [])];
+  const ownerLogins = typeof logOrOpts === "function" ? undefined : normalizeOwnerLogins(logOrOpts);
+  const log = typeof logOrOpts === "function" ? logOrOpts : logOrOpts?.log;
+  const fallback = effectiveFollowupIgnoreLogins(deployerLogins, { state: "missing" }, ownerLogins);
+  if (!defaultBranch.trim()) return fallback;
   let settings: RepoSettingsLoad;
   try {
     settings = await loadRepoSettings(api, owner, repo, defaultBranch);
   } catch (err) {
     log?.(`followup ignore settings unreadable for ${owner}/${repo}@${defaultBranch}: ${errorMessage(err)}`);
-    return [...(deployerLogins ?? [])];
+    return fallback;
   }
   if (settings.state === "invalid") {
     log?.(`followup ignore settings invalid for ${owner}/${repo}@${defaultBranch}: ${settings.error}`);
-    return [...(deployerLogins ?? [])];
+    return fallback;
   }
-  return effectiveFollowupIgnoreLogins(deployerLogins, settings);
+  return effectiveFollowupIgnoreLogins(deployerLogins, settings, ownerLogins);
 }
 
 /**

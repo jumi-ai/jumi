@@ -98,6 +98,7 @@ import {
 } from "./implement.ts";
 import { gateShipAfterOpenCode, jobWithIssue, type ShipGate, snapshotFromJob } from "./issue_recheck.ts";
 import { confirmMergeOnlyProvenance } from "./merge_provenance.ts";
+import { loadOwnerLoginLists } from "./owner_login_lists.ts";
 import { resolveEffectiveTrustedSenderLogins } from "./owner_trust.ts";
 import { senderCanSteer, trustedPushLogins, withIssueAuthorPermission } from "./permissions.ts";
 import type { Comment, InlineComment, Pull, PullReview } from "./ports.ts";
@@ -1376,8 +1377,17 @@ export async function needsFollowUp(opts: {
   const effectiveMax = effectiveFollowupRounds(opts.maxFollowupRounds ?? MAX_FOLLOWUP_ROUNDS, failOpen);
   const followupOnSuggestions = isSuggestionFollowupEnabled(failOpen);
   const followupOnRisks = isRiskFollowupEnabled(failOpen);
-  const effectiveBlocking = effectiveBlockingQuestionAuthors(opts.blockingQuestionAuthors, failOpen);
-  const effectiveIgnore = effectiveFollowupIgnoreLogins(opts.followupIgnoreLogins, failOpen);
+  const ownerLists = await loadOwnerLoginLists(opts.api, opts.owner);
+  const effectiveBlocking = effectiveBlockingQuestionAuthors(
+    opts.blockingQuestionAuthors,
+    failOpen,
+    ownerLists.blockingQuestionAuthors
+  );
+  const effectiveIgnore = effectiveFollowupIgnoreLogins(
+    opts.followupIgnoreLogins,
+    failOpen,
+    ownerLists.followupIgnoreLogins
+  );
   const effectiveTrusted = await resolveEffectiveTrustedSenderLogins(
     opts.api as never,
     opts.owner,
@@ -2138,7 +2148,12 @@ export async function implementFollowUp(
     }
   }
   const failOpenUpFront = failOpenLoadFromSnapshot(settingsSnapshot);
-  const effectiveFollowupIgnoreUpFront = effectiveFollowupIgnoreLogins(opts.followupIgnoreLogins, failOpenUpFront);
+  const ownerListsUpFront = await loadOwnerLoginLists(opts.api, opts.job.owner, log);
+  const effectiveFollowupIgnoreUpFront = effectiveFollowupIgnoreLogins(
+    opts.followupIgnoreLogins,
+    failOpenUpFront,
+    ownerListsUpFront.followupIgnoreLogins
+  );
   const effectiveTrustedUpFront = await resolveEffectiveTrustedSenderLogins(
     opts.api as never,
     opts.job.owner,

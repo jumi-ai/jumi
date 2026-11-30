@@ -117,3 +117,7 @@ Renovate PRs automerge behind the required checks, so this review is their only 
 ## scripts/opencode/src/eval_fixtures/**, worker_eval.ts, review_eval.ts
 
 - When `eval_fixtures/` or discovery changes, exercise the default worker and review listings on a mixed tree: a review-only directory must not reach the worker loader, and a real worker fixture must still run. Explicit case lists can hide bad discovery (#1053).
+
+## strict_refresh_terminal.ts, ports.ts, api.ts, github_api.ts
+
+- For strict-refresh admit-next, follow the SHA through `getBranchHeadSha` on both forges. The `getBranch` fake must return protection only; test that an unreadable tip defers the obligation rather than hammering the next tick.

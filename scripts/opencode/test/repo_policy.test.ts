@@ -61,7 +61,8 @@ describe("resolveRepoPolicy load-state table", () => {
     expect(policy.pickupLabel).toBe("jumi");
     expect(policy.ciGateWait).toBe("required");
     expect(policy.mode).toBe("full");
-    // Repository read plus the owner-default read (`<owner>/jumi-config`).
+    // One repository read plus one owner-file read: both files are missing,
+    // so the deployer lists apply unchanged.
     expect(api.callsTo("getRepoFile")).toHaveLength(2);
   });
 
@@ -151,7 +152,7 @@ describe("resolveRepoPolicy load-state table", () => {
     expect((thrown as Error).message).toContain("boom");
   });
 
-  test("no file API or empty branch returns missing without reading", async () => {
+  test("no repository read still resolves the owner baseline", async () => {
     const noApi = await resolveRepoPolicy({ api: undefined, owner: "o", repo: "r", ref: "main" }, deployment, {
       onUnreadable: "fallback",
     });
@@ -168,8 +169,11 @@ describe("resolveRepoPolicy load-state table", () => {
       onUnreadable: "fallback",
     });
     expect(empty.status).toBe("missing");
-    // The repository ref is empty so only the owner-default read happens.
+    // No repository read, but the owner default still applies: the same file
+    // content serves the owner lists, unioned under the deployer lists.
     expect(api.callsTo("getRepoFile")).toHaveLength(1);
+    expect(empty.blockingQuestionAuthors).toEqual(["reviewer", "repo-reviewer"]);
+    expect(empty.followupIgnoreLogins).toEqual(["deploy-bot", "repo-bot"]);
   });
 
   test("reuse returns the memoised policy without reading", async () => {

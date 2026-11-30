@@ -1,4 +1,6 @@
-import { effectiveTrustedSenderLoginsWithOwner, loadOwnerTrustedSenders } from "./owner_trust.ts";
+import { type OwnerLoginLists, ownerLoginListsFromSnapshot } from "./owner_login_lists.ts";
+import { effectiveTrustedSenderLoginsWithOwner } from "./owner_trust.ts";
+import { type OwnerSnapshot, resolveOwnerSnapshot } from "./owner_settings.ts";
 import type { Forge } from "./ports.ts";
 import {
   type CiGateWait,
@@ -78,8 +80,11 @@ export interface RepoPolicy {
 
 export interface ResolveRepoPolicyOptions {
   onUnreadable: "fallback" | "throw";
-  /** Memoised policy: when present no forge read happens. */
+  /** Memoised policy: returned verbatim unless combined with new owner baselines. */
   reuse?: RepoPolicy | undefined;
+  /** Owner baselines; when absent the resolver reads `<owner>/jumi-config` itself. */
+  ownerBlockingQuestionAuthors?: readonly string[] | undefined | null;
+  ownerFollowupIgnoreLogins?: readonly string[] | undefined | null;
 }
 
 /**
@@ -101,18 +106,36 @@ export function fallbackPolicyDeployment(overrides?: Partial<RepoPolicyDeploymen
   };
 }
 
+/** Owner baselines combined for one derivation: additive lists plus the trusted-sender default. */
+export type RepoPolicyOwner = OwnerLoginLists & {
+  trustedSenders?: readonly string[] | undefined | null;
+};
+
 /** Pure derivation from an already-loaded settings file. Reuses the existing `effective*` helpers. */
 export function deriveRepoPolicy(
   load: RepoSettingsLoad,
   deployment: RepoPolicyDeployment,
-  ownerTrusted?: readonly string[] | undefined | null
+  owner?: RepoPolicyOwner | readonly string[] | undefined | null
 ): Omit<RepoPolicy, "load" | "status" | "error"> {
   const valid = load.state === "valid";
+  const norm: RepoPolicyOwner | undefined = Array.isArray(owner) ? { trustedSenders: owner } : (owner ?? undefined);
   return {
-    trustedSenderLogins: effectiveTrustedSenderLoginsWithOwner(deployment.trustedSenderLogins, load, ownerTrusted),
-    followupIgnoreLogins: effectiveFollowupIgnoreLogins(deployment.followupIgnoreLogins, load),
+    trustedSenderLogins: effectiveTrustedSenderLoginsWithOwner(
+      deployment.trustedSenderLogins,
+      load,
+      norm?.trustedSenders
+    ),
+    followupIgnoreLogins: effectiveFollowupIgnoreLogins(
+      deployment.followupIgnoreLogins,
+      load,
+      norm?.followupIgnoreLogins
+    ),
     ignoreConflictsLabel: effectiveIgnoreConflictsLabel(deployment.ignoreConflictsLabel, load),
-    blockingQuestionAuthors: effectiveBlockingQuestionAuthors(deployment.blockingQuestionAuthors, load),
+    blockingQuestionAuthors: effectiveBlockingQuestionAuthors(
+      deployment.blockingQuestionAuthors,
+      load,
+      norm?.blockingQuestionAuthors
+    ),
     maxFollowupRounds: effectiveFollowupRounds(deployment.maxFollowupRounds, load),
     maxConflictRounds: effectiveConflictRounds(deployment.maxConflictRounds, load),
     followupOnSuggestions: isSuggestionFollowupEnabled(load),
@@ -136,9 +159,9 @@ function deploymentOnlyPolicy(
   status: RepoPolicyStatus,
   deployment: RepoPolicyDeployment,
   error?: string,
-  ownerTrusted?: readonly string[] | undefined | null
+  owner?: RepoPolicyOwner | readonly string[] | undefined | null
 ): RepoPolicy {
-  const derived = deriveRepoPolicy(load, deployment, ownerTrusted);
+  const derived = deriveRepoPolicy(load, deployment, owner);
   return {
     load,
     status,
@@ -148,60 +171,113 @@ function deploymentOnlyPolicy(
 }
 
 /**
- * Resolve the effective per-repository policy with one `.jumi.yml` read
- * through `loadRepoSettings` (still the only reader). Callers keep their own
- * log wording by reading `status`/`error`. `onUnreadable: "fallback"` returns
- * the deployment-only policy with `status: "unreadable"`; `"throw"` rethrows
- * so the caller can log in its own catch. Empty refs and a missing file API
- * return the deployment-only policy with `status: "missing"` without reading.
+ * Resolve the effective per-repository policy: one `.jumi.yml` read through
+ * `loadRepoSettings` plus the owner baselines from `<owner>/jumi-config` when
+ * the caller does not supply them (a missing, invalid, or unreadable owner
+ * file contributes nothing). Callers keep their own log wording by reading
+ * `status`/`error`. `onUnreadable: "fallback"` returns the deployment-only
+ * policy with `status: "unreadable"`; `"throw"` rethrows. A memoised `reuse`
+ * policy already carries its derivation, so it is returned verbatim unless
+ * combined with new owner baselines (re-derived from the memoised load).
  */
 export async function resolveRepoPolicy(
   ctx: RepoPolicyContext,
   deployment: RepoPolicyDeployment,
   opts: ResolveRepoPolicyOptions
 ): Promise<RepoPolicy> {
-  if (opts.reuse) return opts.reuse;
-  const ref = (ctx.ref ?? ctx.defaultBranch ?? "").trim();
-  // The owner default applies even without a repository ref or file API
-  // read: a missing repository file still inherits the owner list.
-  const loadOwner = async (): Promise<readonly string[] | undefined> => {
-    try {
-      const api = ctx.api as Parameters<typeof loadOwnerTrustedSenders>[0];
-      return await loadOwnerTrustedSenders(api, ctx.owner);
-    } catch {
-      return undefined;
-    }
-  };
-  if (!ref) {
-    return deploymentOnlyPolicy({ state: "missing" }, "missing", deployment, undefined, await loadOwner());
-  }
-  const api = ctx.api;
-  if (!api || typeof api.getRepoFile !== "function") {
-    return deploymentOnlyPolicy({ state: "missing" }, "missing", deployment, undefined, await loadOwner());
-  }
-  let load: RepoSettingsLoad;
-  try {
-    load = await loadRepoSettings(api, ctx.owner, ctx.repo, ref);
-  } catch (err) {
-    if (opts.onUnreadable === "throw") throw err;
-    return deploymentOnlyPolicy({ state: "missing" }, "unreadable", deployment, errorMessage(err), await loadOwner());
-  }
-  if (load.state === "missing") {
-    return deploymentOnlyPolicy(load, "missing", deployment, undefined, await loadOwner());
-  }
-  if (load.state === "invalid") {
-    return deploymentOnlyPolicy(load, "invalid", deployment, load.error, await loadOwner());
-  }
-  if (load.state === "valid" && load.trustedSenders !== undefined) {
+  const explicit: OwnerLoginLists | undefined =
+    opts.ownerBlockingQuestionAuthors !== undefined || opts.ownerFollowupIgnoreLogins !== undefined
+      ? {
+          blockingQuestionAuthors: opts.ownerBlockingQuestionAuthors ?? undefined,
+          followupIgnoreLogins: opts.ownerFollowupIgnoreLogins ?? undefined,
+        }
+      : undefined;
+  if (opts.reuse) {
+    if (explicit === undefined) return opts.reuse;
+    const { load, status, error } = opts.reuse;
     return {
       load,
-      status: "ok",
-      ...deriveRepoPolicy(load, deployment),
+      status,
+      ...(error !== undefined ? { error } : {}),
+      ...deriveRepoPolicy(load, deployment, explicit),
     };
   }
-  return {
-    load,
-    status: "ok",
-    ...deriveRepoPolicy(load, deployment, await loadOwner()),
+  const ref = (ctx.ref ?? ctx.defaultBranch ?? "").trim();
+  const api = ctx.api;
+  // Single owner-file read serving both the trusted-sender default (HEAD)
+  // and the additive baselines (MAIN). Explicit caller lists win for the
+  // additive keys; the repository list replaces the owner trusted list.
+  const ownerFor = async (load: RepoSettingsLoad): Promise<RepoPolicyOwner | undefined> => {
+    const isSelf = ctx.repo.trim().toLowerCase() === "jumi-config";
+    if (isSelf) {
+      if (load.state !== "valid") {
+        if (explicit === undefined) return undefined;
+        return { ...explicit, trustedSenders: undefined };
+      }
+      const selfBlocking =
+        explicit?.blockingQuestionAuthors ??
+        (load.blockingQuestionAuthors !== undefined ? [...load.blockingQuestionAuthors] : undefined);
+      const selfIgnore =
+        explicit?.followupIgnoreLogins ??
+        (load.followupIgnoreLogins !== undefined ? [...load.followupIgnoreLogins] : undefined);
+      if (selfBlocking === undefined && selfIgnore === undefined) return explicit ? { ...explicit } : undefined;
+      return { blockingQuestionAuthors: selfBlocking, followupIgnoreLogins: selfIgnore, trustedSenders: undefined };
+    }
+    const repoSetsTrusted = load.state === "valid" && load.trustedSenders !== undefined;
+    if (repoSetsTrusted && explicit !== undefined) return { ...explicit, trustedSenders: undefined };
+    let snapshot: OwnerSnapshot | undefined;
+    try {
+      snapshot = await resolveOwnerSnapshot(api as never, ctx.owner);
+    } catch {
+      snapshot = undefined;
+    }
+    if (!snapshot || snapshot.state !== "valid") {
+      if (explicit === undefined) return undefined;
+      return { ...explicit, trustedSenders: undefined };
+    }
+    const additive = ownerLoginListsFromSnapshot(snapshot);
+    const rec = snapshot as unknown as Record<string, unknown>;
+    const rawTrusted = (rec["trustedSenders"] as readonly string[] | undefined) ??
+      (rec["trusted_senders"] as readonly string[] | undefined);
+    const ownerTrusted = Array.isArray(rawTrusted) ? [...rawTrusted] : undefined;
+    const result: RepoPolicyOwner = {
+      blockingQuestionAuthors: explicit?.blockingQuestionAuthors ?? additive.blockingQuestionAuthors,
+      followupIgnoreLogins: explicit?.followupIgnoreLogins ?? additive.followupIgnoreLogins,
+      trustedSenders: repoSetsTrusted ? undefined : ownerTrusted,
+    };
+    if (
+      result.blockingQuestionAuthors === undefined &&
+      result.followupIgnoreLogins === undefined &&
+      result.trustedSenders === undefined
+    ) {
+      return undefined;
+    }
+    return result;
   };
+  let load: RepoSettingsLoad = { state: "missing" };
+  let status: RepoPolicyStatus = "missing";
+  let error: string | undefined;
+  if (ref && api && typeof api.getRepoFile === "function") {
+    try {
+      load = await loadRepoSettings(api, ctx.owner, ctx.repo, ref);
+    } catch (err) {
+      if (opts.onUnreadable === "throw") throw err;
+      return deploymentOnlyPolicy(
+        { state: "missing" },
+        "unreadable",
+        deployment,
+        errorMessage(err),
+        await ownerFor(load)
+      );
+    }
+    if (load.state === "invalid") {
+      status = "invalid";
+      error = load.error;
+    } else if (load.state === "valid") {
+      status = "ok";
+    }
+  }
+  const owner = await ownerFor(load);
+  if (status === "ok") return { load, status, ...deriveRepoPolicy(load, deployment, owner) };
+  return deploymentOnlyPolicy(load, status, deployment, error, owner);
 }
