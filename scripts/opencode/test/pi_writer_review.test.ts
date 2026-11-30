@@ -159,6 +159,44 @@ describe("pi writer/reviewer toggle", () => {
     ).toEqual(["route-a", "route-b"]);
   });
 
+  test("follow-up with gone writer still rotates past the failed route", () => {
+    let calls = 0;
+    const random = () => {
+      calls++;
+      return 0;
+    };
+    expect(
+      orderPiWorkerRouteNames({
+        names: ["route-a", "route-b"],
+        catalog: catalog(),
+        enabled: true,
+        random,
+        failedRouteName: "route-a",
+        writerFamilies: ["gamma|m9"],
+      })
+    ).toEqual(["route-b", "route-a"]);
+    expect(calls).toBe(0);
+  });
+
+  test("follow-up rotates past the failed route when it is the sticky writer", () => {
+    let calls = 0;
+    const random = () => {
+      calls++;
+      return 0;
+    };
+    expect(
+      orderPiWorkerRouteNames({
+        names: ["route-a", "route-b"],
+        catalog: catalog(),
+        enabled: true,
+        random,
+        failedRouteName: "route-b",
+        writerFamilies: ["beta|m2"],
+      })
+    ).toEqual(["route-a", "route-b"]);
+    expect(calls).toBe(0);
+  });
+
   test("failed route marker parses pi:name", () => {
     expect(piFailedRouteFromPrevError(null)).toBeUndefined();
     expect(piFailedRouteFromPrevError("pi worker failed: boom")).toBeUndefined();

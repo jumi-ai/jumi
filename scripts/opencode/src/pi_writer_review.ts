@@ -128,8 +128,12 @@ export function orderPiWorkerRouteNames(input: {
       const family = familyByName.get(name);
       return family != null && families.includes(family);
     });
-    if (idx > 0) return rotateNamesForStart(names, idx);
-    return names;
+    const stickyOrdered = idx > 0 ? rotateNamesForStart(names, idx) : names;
+    if (input.failedRouteName) {
+      const failedIndex = stickyOrdered.findIndex((name) => name === input.failedRouteName);
+      if (failedIndex >= 0) return rotateNamesForStart(stickyOrdered, failedIndex + 1);
+    }
+    return stickyOrdered;
   }
   if (input.failedRouteName) {
     const failedIndex = names.findIndex((name) => name === input.failedRouteName);
