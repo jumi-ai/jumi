@@ -91,14 +91,19 @@ describe("owner queued then broken and recovery", () => {
 
   test("after fix the next review is not denied", async () => {
     await withWorkspace(async (workspace) => {
+      const HEAD = "c".repeat(40);
       const statuses: Array<{ state: string; description?: string }> = [];
+      let ran = 0;
       const api = makeReviewApi({
+        getPR: async () => makePR({ head: makeBranch({ sha: HEAD }) }),
         getPRFiles: async () => [makeFile()],
         createCommitStatus: async (_o: string, _r: string, _sha: string, s: CheckPayload) => {
           statuses.push({ state: s.state, description: s.description });
           return s;
         },
         listCommitStatuses: async () => [{ id: 1, context: "build", status: "success" as const }],
+        listCheckRuns: async () => [],
+        listActionJobs: async () => [],
         getRepo: async (o: string, r: string) => {
           if (r === "jumi-config") return { ...makeRepo(), name: "jumi-config", default_branch: "main" };
           return { ...makeRepo(), default_branch: "main" };
@@ -108,6 +113,15 @@ describe("owner queued then broken and recovery", () => {
           return { found: true, content: "automerge: true\n" };
         },
       });
+      // Stubbed git keeps the review off host git paths: with a bare temp
+      // workspace `git rev-parse HEAD` throws outside a repo (CI TMPDIR) but
+      // resolves via a parent repo locally, so real git is environment
+      // dependent here. The owner file is valid so no owner denial applies.
+      const gitRunner = (async (args: string[]) => {
+        if (args[0] === "rev-parse") return HEAD;
+        if (args[0] === "status") return "";
+        return "";
+      }) as never;
       // Owner is valid, so the denial reason never appears. The review may
       // still skip for unrelated reasons, but never with the owner file text.
       const result = await reviewPullRequest({
@@ -122,9 +136,15 @@ describe("owner queued then broken and recovery", () => {
         botUsername: "jumi",
         workspacePreparer: async () => undefined,
         logger: () => undefined,
+        gitRunner,
         chain: chain() as never,
-        openCodeRunner: async () => ({ status: "ok" }),
+        openCodeRunner: async () => {
+          ran++;
+          return { status: "ok" };
+        },
       } as never);
+      // Recovery means the runner starts again instead of an owner denial.
+      expect(ran).toBeGreaterThan(0);
       expect(result.reason ?? "").not.toContain("jumi-config/.jumi.yml");
       expect(statuses.map((s) => s.description ?? "").join("\n")).not.toContain("jumi-config/.jumi.yml");
     });
