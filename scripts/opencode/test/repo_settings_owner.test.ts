@@ -1,10 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import {
+  effectiveCiGateWait,
   effectiveTimeoutMsForKind,
   isRepoUnreadableMergedLoad,
   isRetitleAdoptedPrsEnabled,
   isStrictBranchRefreshEnabled,
-  effectiveCiGateWait,
   loadRepoSettings,
   parseAndMergeOwnerRepoTexts,
   REPO_SETTINGS_REGISTRY,
@@ -13,7 +13,10 @@ import { invalidHeadSettingsFailure } from "../src/review.ts";
 
 // One valid example per inheritable key (repo-only keys excluded from owner cases).
 const examples: Record<string, { yaml: string; check: (s: any) => boolean }> = {
-  allowed_runners: { yaml: "allowed_runners:\n  - primary\n", check: (s) => (s.allowedRunners ?? []).includes("primary") },
+  allowed_runners: {
+    yaml: "allowed_runners:\n  - primary\n",
+    check: (s) => (s.allowedRunners ?? []).includes("primary"),
+  },
   auto_rerun_flakes: { yaml: "auto_rerun_flakes: false\n", check: (s) => s.autoRerunFlakes === false },
   automerge: { yaml: "automerge: true\n", check: (s) => s.automerge === true },
   automerge_label: { yaml: "automerge_label: ship-it\n", check: (s) => s.automergeLabel === "ship-it" },
@@ -26,7 +29,10 @@ const examples: Record<string, { yaml: string; check: (s: any) => boolean }> = {
   branch_prefix: { yaml: "branch_prefix: bot\n", check: (s) => s.branchPrefix === "bot" },
   ci_gate: { yaml: "ci_gate:\n  wait: all\n", check: (s) => s.ciGate?.wait === "all" },
   closing_keyword: { yaml: "closing_keyword: refs\n", check: (s) => s.closingKeyword === "refs" },
-  commit_message: { yaml: 'commit_message: "chore: {title} (#{issue})"\n', check: (s) => typeof s.commitMessage === "string" },
+  commit_message: {
+    yaml: 'commit_message: "chore: {title} (#{issue})"\n',
+    check: (s) => typeof s.commitMessage === "string",
+  },
   followup_ignore_logins: {
     yaml: "followup_ignore_logins:\n  - preview-bot\n",
     check: (s) => (s.followupIgnoreLogins ?? []).map((x: string) => x.toLowerCase()).includes("preview-bot"),
@@ -142,10 +148,7 @@ describe("owner inheritance registry", () => {
   });
 
   test("{} on a merging mapping keeps the inherited sub-keys", () => {
-    const timeouts = parseAndMergeOwnerRepoTexts(
-      "timeouts:\n  review: 11\n  implement: 22\n",
-      "timeouts: {}\n"
-    );
+    const timeouts = parseAndMergeOwnerRepoTexts("timeouts:\n  review: 11\n  implement: 22\n", "timeouts: {}\n");
     expect(timeouts.ok).toBe(true);
     if (timeouts.ok) {
       expect((timeouts.settings as any).timeouts).toEqual({ review: 11, implement: 22 });

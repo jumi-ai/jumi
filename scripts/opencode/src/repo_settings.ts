@@ -79,24 +79,19 @@ import { errorMessage } from "./util/error.ts";
 export const REPO_SETTINGS_PATH = ".jumi.yml";
 
 /** Owner-level defaults repository: `<owner>/.jumi` holds the owner `.jumi.yml`. */
-export const OWNER_SETTINGS_REPO = ".jumi";
+const OWNER_SETTINGS_REPO = ".jumi";
 
 /** Owner file name: same `.jumi.yml`, read from the owner repo's default branch. */
-export const OWNER_SETTINGS_PATH = REPO_SETTINGS_PATH;
+const OWNER_SETTINGS_PATH = REPO_SETTINGS_PATH;
 
 /**
  * Repository-only keys: read only from the repository file. The owner file
  * must not set them (`#1026`); an owner file that does is invalid.
  */
-export const REPO_ONLY_KEYS: ReadonlySet<string> = new Set([
-  "setup",
-  "verify",
-  "conflict_regenerate",
-  "review_exclude",
-]);
+const REPO_ONLY_KEYS: ReadonlySet<string> = new Set(["setup", "verify", "conflict_regenerate", "review_exclude"]);
 
 /** Marker set on an effective load built while the repository file was unreadable. */
-export const REPO_UNREADABLE_MARKER = "__repoUnreadable";
+const REPO_UNREADABLE_MARKER = "__repoUnreadable";
 
 /** Labels that can never match a real PR label: force no automerge schedule while unreadable. */
 const UNREADABLE_AUTOMERGE_LABEL = "__jumi-unreadable-no-automerge__";
@@ -482,7 +477,6 @@ export function isRepoUnreadableMergedLoad(load: RepoSettingsLoad): boolean {
   if (load.state !== "valid") return false;
   return (load as Record<string, unknown>)[REPO_UNREADABLE_MARKER] === true;
 }
-
 
 /** Render a validated title/commit template for one forge issue. */
 export function renderIssueTemplate(template: string, title: string, issueNumber: number): string {

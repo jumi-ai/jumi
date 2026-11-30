@@ -483,7 +483,16 @@ describe("automerge gate", () => {
       log: () => undefined,
     });
     expect(result).toEqual({ scheduled: true });
-    expect(api.calls).toEqual(["getPRFiles", "getRepoFile", "getRepo", "getRepoFile", "getPR", "getBranch", "getRepo", "scheduleAutoMerge"]);
+    expect(api.calls).toEqual([
+      "getPRFiles",
+      "getRepoFile",
+      "getRepo",
+      "getRepoFile",
+      "getPR",
+      "getBranch",
+      "getRepo",
+      "scheduleAutoMerge",
+    ]);
     expect(api.notes).toEqual([]);
     expect(api.scheduled).toEqual([{ mergeMethod: "merge" }]);
   });
@@ -506,7 +515,15 @@ describe("automerge gate", () => {
       log: () => undefined,
     });
     expect(result).toEqual({ scheduled: false });
-    expect(api.calls).toEqual(["getPRFiles", "getRepoFile", "getRepo", "getRepoFile", "getPR", "getBranch", "createIssueComment"]);
+    expect(api.calls).toEqual([
+      "getPRFiles",
+      "getRepoFile",
+      "getRepo",
+      "getRepoFile",
+      "getPR",
+      "getBranch",
+      "createIssueComment",
+    ]);
     expect(api.notes).toHaveLength(1);
     expect(api.notes[0]).toContain(AUTOMERGE_NOTE_MARKER);
     expect(api.notes[0]).toContain(JUMI_REVIEW_CONTEXT);
@@ -627,7 +644,16 @@ describe("automerge gate", () => {
       log: () => undefined,
     });
     expect(result).toEqual({ scheduled: false });
-    expect(api.calls).toEqual(["getPRFiles", "getRepoFile", "getRepo", "getRepoFile", "getPR", "getBranch", "getRepo", "createIssueComment"]);
+    expect(api.calls).toEqual([
+      "getPRFiles",
+      "getRepoFile",
+      "getRepo",
+      "getRepoFile",
+      "getPR",
+      "getBranch",
+      "getRepo",
+      "createIssueComment",
+    ]);
     expect(api.notes[0]).toContain("disabled on this repository");
   });
 });
@@ -776,7 +802,16 @@ describe("automerge after push", () => {
       botUsername: "jumi",
       log: () => undefined,
     });
-    expect(api.calls).toEqual(["getPRFiles", "getPR", "getRepo", "getRepoFile", "getRepo", "getRepoFile", "getBranch", "scheduleAutoMerge"]);
+    expect(api.calls).toEqual([
+      "getPRFiles",
+      "getPR",
+      "getRepo",
+      "getRepoFile",
+      "getRepo",
+      "getRepoFile",
+      "getBranch",
+      "scheduleAutoMerge",
+    ]);
   });
 
   test("merged pull request ends quietly", async () => {
