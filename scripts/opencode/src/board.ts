@@ -1195,7 +1195,7 @@ export interface BoardPullForge {
    */
   addIssueLabel?(owner: string, repo: string, index: number, label: string): Promise<unknown>;
   /**
-   * Owner-file branch lookup for `<owner>/.jumi`. Required whenever the
+   * Owner-file branch lookup for `<owner>/jumi-config`. Required whenever the
    * settings file can be read: without it the read fails closed instead of
    * silently skipping owner inheritance.
    */

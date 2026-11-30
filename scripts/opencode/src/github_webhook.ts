@@ -306,7 +306,7 @@ export async function effectiveGithubPolicyForRepo(
           ref: string
         ) => Promise<{ found: boolean; content?: string }>;
         /**
-         * Owner-file branch lookup: required for `<owner>/.jumi` inheritance
+         * Owner-file branch lookup: required for `<owner>/jumi-config` inheritance
          * in the settings read. Without it the read fails closed instead of
          * silently skipping owner inheritance.
          */
@@ -708,7 +708,7 @@ export async function handleGithubWebhookEvent(
                   ref: string
                 ) => Promise<{ found: boolean; content?: string }>;
                 /**
-                 * Owner-file branch lookup: required for `<owner>/.jumi`
+                 * Owner-file branch lookup: required for `<owner>/jumi-config`
                  * inheritance. Without it the read fails closed instead of
                  * silently skipping owner inheritance.
                  */

@@ -448,7 +448,7 @@ describe("owner inheritance registry", () => {
   });
 
   test("owner lookup error fails closed instead of dropping owner entries", async () => {
-    const boom = new Error("Gitea API GET https://example.invalid/api/v1/repos/o/.jumi → 500: boom");
+    const boom = new Error("Gitea API GET https://example.invalid/api/v1/repos/o/jumi-config → 500: boom");
     // Owner branch lookup throws: the read throws, it must not silently
     // apply repo-only values (trusted_senders intersection / author unions).
     const lookupApi = {
@@ -469,7 +469,7 @@ describe("owner inheritance registry", () => {
     };
     await expect(loadRepoSettings(readApi as any, "o", "r", "main")).rejects.toBe(boom);
     // A 404 owner lookup stays missing: repo-only values apply.
-    const notFound = new Error("Gitea API GET https://example.invalid/api/v1/repos/o/.jumi → 404: not found");
+    const notFound = new Error("Gitea API GET https://example.invalid/api/v1/repos/o/jumi-config → 404: not found");
     const missingApi = {
       getRepo: async (_o: string, r: string) => {
         if (r === "jumi-config") throw notFound;
@@ -487,7 +487,7 @@ describe("owner inheritance registry", () => {
 
   test("missing getRepo fails closed instead of skipping owner inheritance", async () => {
     // A settings read without the owner branch lookup would silently drop
-    // `<owner>/.jumi` entries (widening `trusted_senders`, losing union
+    // `<owner>/jumi-config` entries (widening `trusted_senders`, losing union
     // authors), so it throws instead of returning repo-only values.
     const api = {
       getRepoFile: async () => ({ found: true, content: "automerge: true\n" }),

@@ -123,7 +123,7 @@ export async function isLeftToAuthor(
           ref: string
         ) => Promise<{ found: boolean; content?: string }>;
         /**
-         * Owner-file branch lookup: required for `<owner>/.jumi`
+         * Owner-file branch lookup: required for `<owner>/jumi-config`
          * inheritance in the settings read. Without it the settings read
          * fails closed instead of silently skipping owner inheritance.
          */
@@ -216,7 +216,7 @@ export async function loadIgnoreConflictsAuthors(
           ref: string
         ) => Promise<{ found: boolean; content?: string }>;
         /**
-         * Owner-file branch lookup: required for `<owner>/.jumi`
+         * Owner-file branch lookup: required for `<owner>/jumi-config`
          * inheritance in the settings read. Without it the settings read
          * fails closed instead of silently skipping owner inheritance.
          */

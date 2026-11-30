@@ -1139,7 +1139,7 @@ export type CiGateResolverApi = CiApi &
   Partial<RequiredCiResolver> & {
     getRepoFile?(owner: string, repo: string, path: string, ref: string): Promise<{ found: boolean; content?: string }>;
     /**
-     * Owner-file branch lookup for `<owner>/.jumi`. Required whenever the
+     * Owner-file branch lookup for `<owner>/jumi-config`. Required whenever the
      * settings file can be read: without it the read fails closed instead
      * of silently skipping owner inheritance.
      */
