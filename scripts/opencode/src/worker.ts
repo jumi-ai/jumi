@@ -31,7 +31,7 @@ import { pickupPolicyForForge } from "./github_webhook.ts";
 import { type HandoffStore, handoffsFor } from "./handoff.ts";
 import { harnessModeMatches, normalizeHarnessMode } from "./harness_mode.ts";
 import { settleHeldCancelThroughGate } from "./hold_cancel.ts";
-import { cancelIssueWork, implementIssue, issueJobKey } from "./implement.ts";
+import { abandonProvenanceIntent, cancelIssueWork, implementIssue, issueJobKey } from "./implement.ts";
 import { decideInfraRetry, type InfraCircuitBreaker, isInfraFailure } from "./infra.ts";
 import { loadOwnerLoginLists } from "./owner_login_lists.ts";
 import type { PiInfraRetryError } from "./pi_jobs.ts";
@@ -1225,8 +1225,19 @@ export async function processWorkerTick(
       });
       if (fenced) return fenced;
     }
+    // `up-to-date`/`stuck` settle the ledger as `succeeded` (the run itself
+    // succeeded) but published nothing: record the outcome as the ledger
+    // reason so stranded-pending healing can tell them apart from real
+    // pushes, which settle as `succeeded` with no reason. `no-changes`
+    // already settles as `skipped` with its own reason.
     const reason =
-      result.status === "no-changes" ? "no-changes" : result.status === "skipped" ? result.reason : undefined;
+      result.status === "no-changes"
+        ? "no-changes"
+        : result.status === "skipped"
+          ? result.reason
+          : result.status === "up-to-date" || result.status === "stuck"
+            ? result.status
+            : undefined;
     const latchReason = skipLatchReasonFromResult(result);
     if (latchReason) {
       await store.setIssueSkipReason(job.owner, job.repo, job.issueNumber, latchReason);
@@ -1252,6 +1263,33 @@ export async function processWorkerTick(
       }
     }
     const state = workerPublishedState(result.status);
+    // Terminal no-push outcomes settle their publication intent as
+    // `abandoned` so later reviews do not fail closed on a stale pending
+    // intent. Pushed (`pr`/`pushed`) and thrown failures keep their
+    // `confirmed`/`failed` path; only known no-publication terminals abandon.
+    if (
+      result.status === "no-changes" ||
+      result.status === "skipped" ||
+      result.status === "cancelled" ||
+      result.status === "up-to-date" ||
+      result.status === "stuck"
+    ) {
+      await abandonProvenanceIntent(
+        {
+          provenance: store.provenance,
+          provenanceJob: {
+            jobId: row.id,
+            jobKey: row.jobKey,
+            delivery: row.delivery,
+            kind: row.kind,
+            forge: effectiveConfig.forge,
+            issueNumber: job.issueNumber,
+          },
+        },
+        result.status === "skipped" && reason ? reason.slice(0, 2000) : result.status,
+        logger
+      );
+    }
     const published = await store.markPublished(
       row.id,
       leasedBy,

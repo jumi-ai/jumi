@@ -25,6 +25,7 @@ import {
 } from "./ignore_conflicts.ts";
 import { loadOwnerLoginLists, ownerLoginListsFromSnapshot } from "./owner_login_lists.ts";
 import type { OwnerSnapshot } from "./owner_settings.ts";
+import { effectiveTrustedSenderLoginsWithOwner, resolveEffectiveTrustedSenderLogins } from "./owner_trust.ts";
 import type { Comment, Pull } from "./ports.ts";
 import type { CloserSnapshot, PrDecisionSnapshot } from "./pr_decision.ts";
 import {
@@ -35,7 +36,6 @@ import {
   effectiveFollowupIgnoreLogins,
   effectiveFollowupRounds,
   effectiveIgnoreConflictsLabel,
-  effectiveTrustedSenderLogins,
   failOpenLoadFromSnapshot,
   isRiskFollowupEnabled,
   isSuggestionFollowupEnabled,
@@ -110,7 +110,7 @@ interface PrSnapshotDeployment {
   followupIgnoreLogins?: readonly string[] | undefined | null;
   trustedSenderLogins?: readonly string[] | undefined | null;
   ignoreConflictsLabel?: string | undefined | null;
-  configRequiredOwners?: readonly string[] | undefined | null;
+  configRequiredOwners?: readonly string[] | Set<string> | Record<string, string | undefined> | undefined | null;
 }
 
 export interface PrSnapshotOpts {
@@ -268,6 +268,13 @@ export async function buildFollowUpSnapshot(opts: PrSnapshotOpts, deps: PrSnapsh
     followupOnSuggestions: isSuggestionFollowupEnabled(failOpen),
     followupOnRisks: isRiskFollowupEnabled(failOpen),
   };
+  // Reuse the owner snapshot just loaded for the diagnostic: its valid list
+  // is the owner default, so the trusted list needs no second owner read.
+  const ownerTrustedForLists =
+    ownerSnapshot.state === "valid"
+      ? (((ownerSnapshot as unknown as Record<string, unknown>).trustedSenders as readonly string[] | undefined) ??
+        ((ownerSnapshot as unknown as Record<string, unknown>).trusted_senders as readonly string[] | undefined))
+      : undefined;
   const lists: PrSnapshotLists = {
     blockingAuthors: effectiveBlockingQuestionAuthors(
       opts.deployment.blockingQuestionAuthors,
@@ -279,7 +286,12 @@ export async function buildFollowUpSnapshot(opts: PrSnapshotOpts, deps: PrSnapsh
       failOpen,
       ownerLists.followupIgnoreLogins
     ),
-    trusted: effectiveTrustedSenderLogins(opts.deployment.trustedSenderLogins, failOpen),
+    trusted: effectiveTrustedSenderLoginsWithOwner(
+      opts.deployment.trustedSenderLogins,
+      failOpen,
+      ownerTrustedForLists,
+      log
+    ),
     ignoreLabel: effectiveIgnoreConflictsLabel(opts.deployment.ignoreConflictsLabel, failOpen),
     ignoreAuthors: ignoreConflictsAuthorsFromSnapshot(settings),
   };
@@ -653,7 +665,13 @@ export async function buildCloserSnapshot(
     failOpen,
     ownerLists.followupIgnoreLogins
   );
-  const trusted = effectiveTrustedSenderLogins(opts.trustedSenderLogins, failOpen);
+  const trusted = await resolveEffectiveTrustedSenderLogins(
+    api as never,
+    opts.owner,
+    opts.repo,
+    opts.trustedSenderLogins,
+    failOpen
+  );
   const ignoreLabel = effectiveIgnoreConflictsLabel(opts.ignoreConflictsLabel, failOpen);
   const followupOnSuggestions = isSuggestionFollowupEnabled(failOpen);
   const followupOnRisks = isRiskFollowupEnabled(failOpen);

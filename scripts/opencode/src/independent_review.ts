@@ -160,13 +160,16 @@ export function resolveIndependentReviewers(input: {
   }
 
   // Pending/failed provenance means the writers are not known yet: review on
-  // the ordinary chain with a diagnostic, never refuse.
+  // the ordinary chain with a diagnostic, never refuse. Name the consulted
+  // intent's job id and kind so a provenance state is traceable from the board.
   if (provenance.status === "pending" || provenance.status === "failed") {
+    const job =
+      provenance.jobId != null ? ` (job ${provenance.jobId}${provenance.jobKind ? ` ${provenance.jobKind}` : ""})` : "";
     return unknownOutcome(
       head,
       provenance.status,
       chain,
-      `writer provenance ${provenance.status} for ${head}; ordinary reviewer chain applies with independence not attested`
+      `writer provenance ${provenance.status} for ${head}${job}; ordinary reviewer chain applies with independence not attested`
     );
   }
 

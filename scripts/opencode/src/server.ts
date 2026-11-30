@@ -255,6 +255,11 @@ export async function runReviewJob(
     logger(`${job.owner}/${job.repo}#${job.prNumber} skipped: ${PR_AUTHOR_CANNOT_PUSH}`);
     return { status: "skipped", reason: PR_AUTHOR_CANNOT_PUSH };
   }
+  const conflict = (await import("./review_conflict.ts")).conflictReason(pr);
+  if (conflict) {
+    logger(`${job.owner}/${job.repo}#${job.prNumber} skipped: ${conflict}`);
+    return { status: "skipped", reason: conflict };
+  }
   let noCiNote: string | undefined;
   let ciChecks: CiCheckSummary[] | undefined;
   let ciPendingOptional: readonly string[] | undefined;
@@ -712,7 +717,8 @@ export function createFetchHandler(config: ServiceConfig, deps: FetchHandlerDeps
             }
           }
           const result = await enqueueReviewWithCiGate(deps.queue, job, {
-            ciApi: deps.ciApi,
+            ciApi: deps.ciApi as never,
+            conflictApi: deps.worker?.api as never,
             home: deps.ciHome ?? config.home,
             logger,
             ...(typeof payload.pull_request.base?.ref === "string" && payload.pull_request.base.ref
@@ -780,6 +786,22 @@ export function createFetchHandler(config: ServiceConfig, deps: FetchHandlerDeps
         }
       }
 
+      if (event === "pull_request" && reviewAction === "edited" && deps.worker?.api) {
+        const { editedWakeFromBody } = await import("./review_conflict.ts");
+        const w = await editedWakeFromBody({
+          api: deps.worker.api as never,
+          review: deps.queue as never,
+          ciHome: deps.ciHome ?? config.home,
+          logger,
+          rawBody,
+          delivery: `conflict-edited-${delivery}`,
+        });
+        if (w) return markDurable(json(202, w));
+      }
+      if (deps.worker && (reviewAction === "closed" || reviewAction === "merged")) {
+        const { settleClosedFromBody } = await import("./review_conflict.ts");
+        await settleClosedFromBody((deps.queue as { sits?: unknown })?.sits, deps.queue, rawBody, logger);
+      }
       if (deps.worker) {
         return markDurable(
           await handleWorkerWebhookEvent(
@@ -1267,6 +1289,17 @@ export async function processEngineTick(
   } catch {
     // Fail-open to the forge-authoritative check below.
   }
+  if (
+    await (await import("./review_conflict.ts")).requeueIfConflicted(
+      store as never,
+      api as never,
+      row as never,
+      leasedBy,
+      extras.now?.() ?? Date.now(),
+      logger
+    )
+  )
+    return "processed";
   // Repository mode is read when the job starts so a change on the default
   // branch applies to the next job without a restart; a running job finishes.
   // Off mode starts no job of any kind and posts no status: settle the row as
