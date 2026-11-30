@@ -4,8 +4,8 @@
     "reads": {
       "findStickyIssueComment": 1,
       "getPR": 1,
-      "getRepo": 1,
-      "getRepoFile": 1,
+      "getRepo": 2,
+      "getRepoFile": 2,
       "listCommitStatuses": 1
     }
   },
