@@ -57,11 +57,10 @@ function ownerFileDisplay(owner: string): string {
  * repository's default branch. Never throws: every failure maps to a state.
  *
  * - No file API or blank owner means `missing` (changes nothing).
- * - A missing `jumi-config` repository means `missing` for other owners
- *   but `missing-required` (denies) for a listed required owner.
- * - A present repository whose file is absent, or whose default branch
- *   cannot be resolved to a name, means `missing-required` (denies).
- * - A failed read (non-404) means `unreadable` (denies).
+ * - A missing `jumi-config` repository or file means `missing` for other
+ *   owners but `missing-required` (denies) for a listed required owner.
+ * - A present repository whose default branch cannot be resolved, a read
+ *   failure (non-404), or content without text means `unreadable` (denies).
  * - A file that does not parse, names an unknown key, or sets a
  *   repository-only key means `invalid` (denies).
  */
@@ -91,18 +90,33 @@ export async function loadOwnerState(
     return { state: "unreadable", error: msg };
   }
   if (!ownerRef) {
-    return { state: "missing-required" };
+    const msg = `default branch for ${trimmedOwner}/${OWNER_CONFIG_REPO} cannot be resolved`;
+    log?.(`owner settings unreadable for ${trimmedOwner}/${OWNER_CONFIG_REPO}: ${msg}`);
+    return { state: "unreadable", error: msg };
   }
   let file: { found: boolean; content?: string };
   try {
     file = await api.getRepoFile(trimmedOwner, OWNER_CONFIG_REPO, OWNER_SETTINGS_PATH, ownerRef);
   } catch (err) {
-    if (isNotFoundError(err)) return { state: "missing-required" };
+    if (isNotFoundError(err)) {
+      const required = requiredSetFromDenialOpt(requiredOwners);
+      if (isOwnerRequired(trimmedOwner, required)) return { state: "missing-required" };
+      return { state: "missing" };
+    }
     const msg = errorMessage(err);
     log?.(`owner settings unreadable for ${trimmedOwner}/${OWNER_CONFIG_REPO}@${ownerRef}: ${msg}`);
     return { state: "unreadable", error: msg };
   }
-  if (file.found !== true || typeof file.content !== "string") return { state: "missing-required" };
+  if (file.found !== true) {
+    const required = requiredSetFromDenialOpt(requiredOwners);
+    if (isOwnerRequired(trimmedOwner, required)) return { state: "missing-required" };
+    return { state: "missing" };
+  }
+  if (typeof file.content !== "string") {
+    const msg = `owner file has no content for ${trimmedOwner}/${OWNER_CONFIG_REPO}@${ownerRef}`;
+    log?.(`owner settings unreadable for ${trimmedOwner}/${OWNER_CONFIG_REPO}@${ownerRef}: ${msg}`);
+    return { state: "unreadable", error: msg };
+  }
   const parsed = parseOwnerSettingsText(file.content);
   if (!parsed.ok) {
     log?.(`owner settings invalid for ${trimmedOwner}/${OWNER_CONFIG_REPO}@${ownerRef}: ${parsed.error}`);
@@ -187,6 +201,22 @@ export async function invalidHeadOwnerSettingsFailure(opts: {
   if (file.found !== true || typeof file.content !== "string") return undefined;
   const parsed = parseOwnerSettingsText(file.content);
   if (!parsed.ok) return `${ownerFileDisplay(opts.owner)} is invalid: ${parsed.error}`;
+  return undefined;
+}
+
+/** Worker-time owner denial: default-branch state only (no head check). Never throws. */
+export async function resolveOwnerWorkerDenial(
+  api: OwnerSettingsFileApi | undefined,
+  owner: string,
+  log: (message: string) => void,
+  requiredOwners?: OwnerRequiredOwners
+): Promise<string | undefined> {
+  try {
+    const state = await loadOwnerState(api, owner, log, requiredOwners);
+    if (isOwnerDenied(state)) return ownerDenialReason(owner, state);
+  } catch (err) {
+    return `${ownerFileDisplay(owner)} could not be read: ${errorMessage(err)}`;
+  }
   return undefined;
 }
 

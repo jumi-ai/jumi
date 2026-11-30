@@ -457,8 +457,8 @@ Owner-file states and what each does:
 | Valid | Runs normally under the repository settings | Runs normally |
 | Invalid (parser error, unknown key, or repository-only key) | No runner starts; the head gets a `failure` status naming `<owner>/jumi-config/.jumi.yml` and the parser error. No earlier green verdict is carried onto the head. A failed status publish is logged and still starts no runner | No runner starts; nothing is pushed, refreshed, re-run in CI, or released from a merge hold through a path that would use default settings. One note where the job was started names the owner file and the cause; retries do not repeat the note |
 | Unreadable (failed read) | Same denial as invalid, with `could not be read` as the cause | Same denial as invalid, with `could not be read` as the cause |
-| Missing for a required owner (the `jumi-config` repository exists but the file is absent) | Same denial as unreadable | Same denial as unreadable |
-| Missing for a non-required owner (no `jumi-config` repository) | Changes nothing; the review runs normally | Changes nothing; the job runs normally |
+| Missing for a required owner (no `jumi-config` repository or file) | Same denial as unreadable | Same denial as unreadable |
+| Missing for a non-required owner (no `jumi-config` repository or file) | Changes nothing; the review runs normally | Changes nothing; the job runs normally |
 
 Queued work checks the owner state again when it starts, so a job queued while the
 file was valid still stops once the file is invalid; a job that is already running

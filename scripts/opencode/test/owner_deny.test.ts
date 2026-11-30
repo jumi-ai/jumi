@@ -89,7 +89,8 @@ describe("owner states", () => {
       }) as never;
     expect(isOwnerDenied(await loadOwnerState(api("invalid"), "o"))).toBe(true);
     expect(isOwnerDenied(await loadOwnerState(api("unreadable"), "o"))).toBe(true);
-    expect(isOwnerDenied(await loadOwnerState(api("missing-required"), "o"))).toBe(true);
+    expect(isOwnerDenied(await loadOwnerState(api("missing-required"), "o", undefined, ["o"]))).toBe(true);
+    expect(isOwnerDenied(await loadOwnerState(api("missing-required"), "o"))).toBe(false);
     expect(isOwnerDenied(await loadOwnerState(api("missing"), "o"))).toBe(false);
     expect(isOwnerDenied(await loadOwnerState(api("valid"), "o"))).toBe(false);
     expect(ownerDenialReason("o", { state: "invalid", error: "boom" })).toContain("o/jumi-config/.jumi.yml");
@@ -131,6 +132,7 @@ describe("review owner denial", () => {
           workspacePreparer: async () => undefined,
           logger: () => undefined,
           chain: chain() as never,
+          ...(mode === "missing-required" ? { configRequiredOwners: ["o"] } : {}),
           openCodeRunner: async () => {
             ran++;
             return { status: "ok" };
@@ -298,6 +300,7 @@ describe("worker owner denial", () => {
           workdir,
           logger: () => undefined,
           chain: chain() as never,
+          ...(mode === "missing-required" ? { configRequiredOwners: ["o"] } : {}),
           openCodeRunner: async () => {
             ran++;
             throw new Error("runner should not run");
@@ -328,6 +331,7 @@ describe("worker owner denial", () => {
           workdir,
           logger: () => undefined,
           chain: chain() as never,
+          ...(mode === "missing-required" ? { configRequiredOwners: ["o"] } : {}),
           openCodeRunner: async () => {
             ran++;
             throw new Error("runner should not run");
@@ -352,6 +356,7 @@ describe("worker owner denial", () => {
           workdir,
           logger: () => undefined,
           chain: chain() as never,
+          ...(mode === "missing-required" ? { configRequiredOwners: ["o"] } : {}),
           openCodeRunner: async () => {
             ran++;
             throw new Error("runner should not run");
