@@ -187,6 +187,45 @@ describe("automerge opt-in", () => {
     expect(api.notes).toEqual([]);
   });
 
+  test("owner lookup error fails closed: no schedule, one note", async () => {
+    const boom = new Error(
+      "Gitea API GET https://example.invalid/api/v1/repos/kirmanak/jumi-config → 500: boom"
+    );
+    const api = automergeApi({
+      getRepo: async (_owner: string, repo: string) => {
+        if (repo === "jumi-config") throw boom;
+        return {
+          name: "demo",
+          full_name: "kirmanak/demo",
+          html_url: "https://gitea.example.test/kirmanak/demo",
+          clone_url: "https://gitea.example.test/kirmanak/demo.git",
+          default_branch: "main",
+          owner: { login: "kirmanak" },
+          defaultMergeStyle: "merge",
+        };
+      },
+    });
+    const logs: string[] = [];
+    const result = await scheduleAutomergeForPr({
+      api,
+      forgeKind: "gitea",
+      owner: "kirmanak",
+      repo: "demo",
+      prNumber: 3,
+      baseBranch: "main",
+      prBaseBranch: "main",
+      automergeRepos: ["kirmanak/demo"],
+      automergeEnabled: true,
+      botUsername: "jumi",
+      log: (m) => logs.push(m),
+    });
+    expect(result).toEqual({ scheduled: false });
+    expect(api.scheduled).toEqual([]);
+    expect(api.notes).toHaveLength(1);
+    expect(api.notes[0]).toContain("could not be read");
+    expect(logs.some((m) => m.includes("unreadable"))).toBe(true);
+  });
+
   test("matching is case-insensitive", () => {
     expect(isAutomergeRepo("Kirmanak", "Demo", ["kirmanak/demo"])).toBe(true);
     expect(isAutomergeRepo("kirmanak", "demo", [" Kirmanak/Demo "])).toBe(true);
