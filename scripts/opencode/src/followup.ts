@@ -98,6 +98,7 @@ import {
 } from "./implement.ts";
 import { gateShipAfterOpenCode, jobWithIssue, type ShipGate, snapshotFromJob } from "./issue_recheck.ts";
 import { confirmMergeOnlyProvenance } from "./merge_provenance.ts";
+import { loadOwnerLoginLists } from "./owner_login_lists.ts";
 import { senderCanSteer, trustedPushLogins, withIssueAuthorPermission } from "./permissions.ts";
 import type { Comment, InlineComment, Pull, PullReview } from "./ports.ts";
 import { type PersistedPrClosing, parsePersistedPrClosing, type RemainingItem } from "./pr_closing.ts";
@@ -1376,8 +1377,17 @@ export async function needsFollowUp(opts: {
   const effectiveMax = effectiveFollowupRounds(opts.maxFollowupRounds ?? MAX_FOLLOWUP_ROUNDS, failOpen);
   const followupOnSuggestions = isSuggestionFollowupEnabled(failOpen);
   const followupOnRisks = isRiskFollowupEnabled(failOpen);
-  const effectiveBlocking = effectiveBlockingQuestionAuthors(opts.blockingQuestionAuthors, failOpen);
-  const effectiveIgnore = effectiveFollowupIgnoreLogins(opts.followupIgnoreLogins, failOpen);
+  const ownerLists = await loadOwnerLoginLists(opts.api, opts.owner);
+  const effectiveBlocking = effectiveBlockingQuestionAuthors(
+    opts.blockingQuestionAuthors,
+    failOpen,
+    ownerLists.blockingQuestionAuthors
+  );
+  const effectiveIgnore = effectiveFollowupIgnoreLogins(
+    opts.followupIgnoreLogins,
+    failOpen,
+    ownerLists.followupIgnoreLogins
+  );
   const effectiveTrusted = effectiveTrustedSenderLogins(opts.trustedSenderLogins, failOpen);
   if (state.round >= effectiveMax) return false;
   const items = await collectFollowUpItems(
@@ -2110,7 +2120,7 @@ export async function implementFollowUp(
         path: string,
         ref: string
       ) => Promise<{ found: boolean; content?: string }>;
-      /** Owner-file branch lookup: required for `<owner>/.jumi` inheritance in the settings read. */
+      /** Owner-file branch lookup: required for `<owner>/jumi-config` inheritance in the settings read. */
       getRepo?: (owner: string, repo: string) => Promise<{ default_branch?: string }>;
     };
     if (!ref || typeof fileApi.getRepoFile !== "function") {
@@ -2134,7 +2144,12 @@ export async function implementFollowUp(
     }
   }
   const failOpenUpFront = failOpenLoadFromSnapshot(settingsSnapshot);
-  const effectiveFollowupIgnoreUpFront = effectiveFollowupIgnoreLogins(opts.followupIgnoreLogins, failOpenUpFront);
+  const ownerListsUpFront = await loadOwnerLoginLists(opts.api, opts.job.owner, log);
+  const effectiveFollowupIgnoreUpFront = effectiveFollowupIgnoreLogins(
+    opts.followupIgnoreLogins,
+    failOpenUpFront,
+    ownerListsUpFront.followupIgnoreLogins
+  );
   const effectiveTrustedUpFront = effectiveTrustedSenderLogins(opts.trustedSenderLogins, failOpenUpFront, {
     log,
   });

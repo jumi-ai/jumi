@@ -246,7 +246,7 @@ describe("owner inheritance registry", () => {
     const api = {
       getPRFiles: async () => [{ filename: ".jumi.yml" }],
       getRepoFile: async (_o: string, r: string) => {
-        if (r === ".jumi") return { found: true, content: "automerge_label: same\n" };
+        if (r === "jumi-config") return { found: true, content: "automerge_label: same\n" };
         return { found: true, content: "no_automerge_label: same\n" };
       },
       getRepo: async () => ({ default_branch: "main" }),
@@ -270,7 +270,7 @@ describe("owner inheritance registry", () => {
     const distinctApi = {
       getRepo: async () => ({ default_branch: "main" }),
       getRepoFile: async (_o: string, r: string) => {
-        if (r === ".jumi") return { found: true, content: "automerge: true\n" };
+        if (r === "jumi-config") return { found: true, content: "automerge: true\n" };
         return { found: true, content: "branch_prefix: repox\n" };
       },
     };
@@ -310,7 +310,7 @@ describe("owner inheritance registry", () => {
     const api = {
       getRepo: async (_o: string, r: string) => ({ default_branch: "main" }),
       getRepoFile: async (_o: string, r: string) => {
-        if (r === ".jumi") {
+        if (r === "jumi-config") {
           return {
             found: true,
             content:
@@ -341,7 +341,7 @@ describe("owner inheritance registry", () => {
     // apply repo-only values (trusted_senders intersection / author unions).
     const lookupApi = {
       getRepo: async (_o: string, r: string) => {
-        if (r === ".jumi") throw boom;
+        if (r === "jumi-config") throw boom;
         return { default_branch: "main" };
       },
       getRepoFile: async () => ({ found: true, content: "automerge: true\n" }),
@@ -351,7 +351,7 @@ describe("owner inheritance registry", () => {
     const readApi = {
       getRepo: async () => ({ default_branch: "main" }),
       getRepoFile: async (_o: string, r: string) => {
-        if (r === ".jumi") throw boom;
+        if (r === "jumi-config") throw boom;
         return { found: true, content: "automerge: true\n" };
       },
     };
@@ -360,11 +360,11 @@ describe("owner inheritance registry", () => {
     const notFound = new Error("Gitea API GET https://example.invalid/api/v1/repos/o/.jumi → 404: not found");
     const missingApi = {
       getRepo: async (_o: string, r: string) => {
-        if (r === ".jumi") throw notFound;
+        if (r === "jumi-config") throw notFound;
         return { default_branch: "main" };
       },
       getRepoFile: async (_o: string, r: string) => {
-        if (r === ".jumi") throw new Error("must not read owner file");
+        if (r === "jumi-config") throw new Error("must not read owner file");
         return { found: true, content: "automerge: true\n" };
       },
     };

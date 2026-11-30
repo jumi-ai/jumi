@@ -9,6 +9,7 @@ import {
 } from "./followup.ts";
 import { loginInList } from "./followup_webhook.ts";
 import { resolveSettledHoldThreads } from "./hold_resolve.ts";
+import { loadOwnerLoginLists } from "./owner_login_lists.ts";
 import { hasTrustedSenders, type PermissionApi, senderCanSteer } from "./permissions.ts";
 import type { Comment, InlineComment, Pull, PullReview } from "./ports.ts";
 import {
@@ -119,7 +120,8 @@ export async function tryReleaseMaintainerHold(opts: {
     log(`maintainer hold skipped for ${opts.owner}/${opts.repo}#${opts.prNumber}: hold disabled`);
     return { outcome: "skip", reason: "maintainer hold disabled" };
   }
-  const blockingAuthors = effectiveBlockingQuestionAuthors(undefined, load);
+  const ownerLists = await loadOwnerLoginLists(api, opts.owner, log);
+  const blockingAuthors = effectiveBlockingQuestionAuthors(undefined, load, ownerLists.blockingQuestionAuthors);
 
   let rawReviews: PullReview[];
   let rawComments: Comment[];

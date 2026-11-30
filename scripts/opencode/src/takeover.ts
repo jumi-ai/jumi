@@ -60,7 +60,7 @@ export type TakeoverFileApi = {
     ref: string
   ) => Promise<{ found: boolean; content?: string }>;
   /**
-   * Owner-file branch lookup: required for `<owner>/.jumi` inheritance in
+   * Owner-file branch lookup: required for `<owner>/jumi-config` inheritance in
    * the settings read. Without it the read fails closed instead of silently
    * skipping owner inheritance.
    */

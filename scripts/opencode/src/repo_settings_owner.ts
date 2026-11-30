@@ -2,7 +2,7 @@
  * Owner-file inheritance for `.jumi.yml`.
  *
  * Split out of `repo_settings.ts` so that file stays within the file-size
- * ratchet: this module merges the `<owner>/.jumi` owner file with the
+ * ratchet: this module merges the `<owner>/jumi-config` owner file with the
  * repository file and loads the effective settings. `repo_settings.ts`
  * re-exports the public surface so existing importers keep working.
  */
@@ -21,8 +21,8 @@ import {
 } from "./repo_settings_registry.ts";
 import type { CiGateWait } from "./repo_settings_shared.ts";
 
-/** Owner-level defaults repository: `<owner>/.jumi` holds the owner `.jumi.yml`. */
-const OWNER_SETTINGS_REPO = ".jumi";
+/** Owner-level defaults repository: `<owner>/jumi-config` holds the owner `.jumi.yml`. */
+const OWNER_SETTINGS_REPO = "jumi-config";
 
 /** Owner file name: same `.jumi.yml`, read from the owner repo's default branch. */
 const OWNER_SETTINGS_PATH = REPO_SETTINGS_PATH;
@@ -313,7 +313,7 @@ export function isRepoUnreadableMergedLoad(load: RepoSettingsLoad): boolean {
 export interface RepoSettingsFileApi {
   getRepoFile?(owner: string, repo: string, path: string, ref: string): Promise<{ found: boolean; content?: string }>;
   /**
-   * Owner-file branch lookup for `<owner>/.jumi`. Required whenever the
+   * Owner-file branch lookup for `<owner>/jumi-config`. Required whenever the
    * settings file can be read: without it the owner branch cannot be
    * resolved, so the read fails closed instead of silently skipping owner
    * inheritance (which would widen `trusted_senders` and drop union entries).
@@ -322,7 +322,7 @@ export interface RepoSettingsFileApi {
 }
 
 /**
- * Owner file text for `owner`: `.jumi.yml` in `<owner>/.jumi` at that repo's
+ * Owner file text for `owner`: `.jumi.yml` in `<owner>/jumi-config` at that repo's
  * default branch. Missing when there is no file API, no owner repo (including
  * a 404 from the owner-repo lookup), no default branch, or no file. A forge
  * error while resolving the owner branch or reading the owner file throws so
@@ -383,7 +383,7 @@ function applyUnreadableRepoSafeguards(settings: RepoSettings): RepoSettings {
  * Load the settings file at a ref (a default-branch name for scheduling, a
  * head SHA for review), merged with the owner file. Missing (or no file API)
  * is `{state:"missing"}`. Precedence per key: built-in default, then the
- * owner file (`<owner>/.jumi` at its default branch), then the repository
+ * owner file (`<owner>/jumi-config` at its default branch), then the repository
  * file at `ref`. An unreadable repository file throws when there is no owner
  * file to fall back to (today's fail-closed/fail-open split); when the owner
  * file exists its values apply with the unreadable safeguards (no automerge
@@ -420,7 +420,7 @@ export async function loadRepoSettings(
       return { state: "valid", ...guarded };
     }
   }
-  // Avoid an owner-repo self-read: `<owner>/.jumi` reads its own file as the
+  // Avoid an owner-repo self-read: `<owner>/jumi-config` reads its own file as the
   // repository file, so there is no separate owner file to merge.
   const isOwnerRepo = repo === OWNER_SETTINGS_REPO;
   const ownerFile = isOwnerRepo ? { state: "missing" as const } : await loadOwnerFileText(api, owner);
