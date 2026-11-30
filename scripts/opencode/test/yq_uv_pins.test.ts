@@ -127,8 +127,8 @@ describe("yq/uv build consumes one effective pin and fails closed", () => {
     expect(dockerfile).toMatch(/curl.*procps.*python-is-python3.*python3-yaml.*shellcheck.*unzip/s);
     // biome-ignore lint/suspicious/noTemplateCurlyInString: shell parameter expansion, not a JS template.
     expect(dockerfile).toContain("https://github.com/mikefarah/yq/releases/download/v${YQ_VERSION}/${yq_bin}");
-    // biome-ignore lint/suspicious/noTemplateCurlyInString: shell parameter expansion, not a JS template.
     expect(dockerfile).toContain(
+      // biome-ignore lint/suspicious/noTemplateCurlyInString: shell parameter expansion, not a JS template.
       "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-${uv_target}.tar.gz"
     );
     // biome-ignore lint/suspicious/noTemplateCurlyInString: shell parameter expansion, not a JS template.

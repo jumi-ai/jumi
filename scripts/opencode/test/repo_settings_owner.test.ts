@@ -520,6 +520,12 @@ describe("owner inheritance registry", () => {
     expect(await settings.loadEffectiveTrustedSenderLogins(api as any, "o", "r", "main", ["alice"])).toEqual([]);
     const trust = await import("../src/owner_trust.ts");
     expect(await trust.loadEffectiveTrustedSenderLogins(api as any, "o", "r", "main", ["alice"])).toEqual([]);
+    // The standalone owner trust read fails closed too: a forge error (not a 404)
+    // throws the marked owner error instead of returning no owner list.
+    await expect(trust.loadOwnerTrustedSenders(api as any, "o")).rejects.toBe(boom);
+    expect(
+      await trust.resolveEffectiveTrustedSenderLogins(api as any, "o", "r", ["alice"], { state: "missing" } as any)
+    ).toEqual([]);
     expect(
       await trust.resolveEffectiveTrustedSenderLogins(api as any, "o", "r", ["alice"], {
         state: "invalid",
@@ -535,6 +541,21 @@ describe("owner inheritance registry", () => {
     expect(policy.status).toBe("unreadable");
     expect(policy.mode).toBe("off");
     expect(policy.trustedSenderLogins).toEqual([]);
+    // Webhook early branches (no repo read) deny on an owner lookup error too.
+    const { effectiveGithubPolicyForRepo } = await import("../src/github_webhook.ts");
+    const ghBase = {
+      trustedSenderLogins: ["alice"],
+      followupIgnoreLogins: [],
+      ignoreConflictsLabel: "ignore-conflicts",
+      blockingQuestionAuthors: [],
+      maxFollowupRounds: 0,
+      maxConflictRounds: 0,
+    } as never;
+    const ghPolicy = await effectiveGithubPolicyForRepo(api as never, "o", "r", "", ghBase);
+    expect(ghPolicy.trustedSenderLogins).toEqual([]);
+    const { effectiveWorkerPolicyForRepo } = await import("../src/worker_webhook.ts");
+    const workerPolicy = await effectiveWorkerPolicyForRepo(api as never, "o", "r", "", ghBase as never);
+    expect(workerPolicy.trustedSenderLogins).toEqual([]);
     // A repository-file error with no owner file still fails open (not tagged).
     const repoBoom = new Error("forge exploded");
     const notFound = new Error("Gitea API GET https://example.invalid/api/v1/repos/o/jumi-config → 404: nope");
@@ -568,15 +589,9 @@ describe("owner inheritance registry", () => {
     expect(branchLoad.load.state).toBe("invalid");
     if (branchLoad.load.state === "invalid") expect(branchLoad.load.error).toContain("owner file");
     await expect(settings.loadReviewDraftsEnabled(api as any, "o", "r", "main")).rejects.toBe(boom);
-    await expect(
-      settings.loadEffectiveBlockingQuestionAuthors(api as any, "o", "r", "main", [])
-    ).rejects.toBe(boom);
-    await expect(
-      settings.loadEffectiveFollowupIgnoreLogins(api as any, "o", "r", "main", [])
-    ).rejects.toBe(boom);
-    await expect(
-      settings.loadEffectiveIgnoreConflictsLabel(api as any, "o", "r", "main", "lbl")
-    ).rejects.toBe(boom);
+    await expect(settings.loadEffectiveBlockingQuestionAuthors(api as any, "o", "r", "main", [])).rejects.toBe(boom);
+    await expect(settings.loadEffectiveFollowupIgnoreLogins(api as any, "o", "r", "main", [])).rejects.toBe(boom);
+    await expect(settings.loadEffectiveIgnoreConflictsLabel(api as any, "o", "r", "main", "lbl")).rejects.toBe(boom);
     await expect(settings.loadEffectivePickupLabel(api as any, "o", "r", "main")).rejects.toBe(boom);
     await expect(settings.loadRepoConventions(api as any, "o", "r", "main")).rejects.toBe(boom);
     expect(await settings.resolveRepoMode(api as any, "o", "r")).toBe("off");

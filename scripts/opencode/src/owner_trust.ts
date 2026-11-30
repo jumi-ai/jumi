@@ -11,13 +11,27 @@ import { errorMessage } from "./util/error.ts";
 
 type OwnerTrustFileApi = RepoSettingsFileApi;
 
+/** Marker matching `repo_settings_owner.ts`: tags a forge throw from the owner-file read. */
+const OWNER_UNREADABLE_MARKER = "__jumiOwnerUnreadable";
+
+function markOwnerUnreadable<T>(err: T): T {
+  try {
+    (err as unknown as Record<string, unknown>)[OWNER_UNREADABLE_MARKER] = true;
+  } catch {
+    // Non-extensible error objects keep identity; callers fall back to `isOwnerFileUnreadableError`.
+  }
+  return err;
+}
+
 /**
  * Load the owner-level `trusted_senders` list from
  * `<owner>/jumi-config` (`.jumi.yml` at the root of that repository's
- * default branch). A missing repository or file, an invalid file, an
- * unreadable file, a file without the key, or a file containing any
+ * default branch). A missing repository or file (including a 404), an invalid file,
+ * a file without the key, or a file containing any
  * owner-forbidden key (see `OWNER_DISALLOWED_KEYS`) all mean "no owner list"
- * (`undefined`): the owner file is optional and silent. Never throws.
+ * (`undefined`): the owner file is optional and silent. A forge error while
+ * resolving/reading `<owner>/jumi-config` (not a 404) throws a marked
+ * owner-unreadable error so callers fail closed instead of dropping owner narrowing.
  * An explicitly empty `trusted_senders: []` in either file is invalid,
  * so it also yields no owner list here. The owner parser (not the repository
  * parser) decides validity, so the trust decision agrees with the
@@ -39,9 +53,9 @@ export async function loadOwnerTrustedSenders(
       const info = await getRepo.call(api, trimmedOwner, OWNER_CONFIG_REPO);
       ownerRef = info?.default_branch?.trim() ? info.default_branch.trim() : "";
     } catch (err) {
-      if (!isNotFoundError(err))
-        log?.(`owner settings unreadable for ${trimmedOwner}/${OWNER_CONFIG_REPO}: ${errorMessage(err)}`);
-      return undefined;
+      if (isNotFoundError(err)) return undefined;
+      log?.(`owner settings unreadable for ${trimmedOwner}/${OWNER_CONFIG_REPO}: ${errorMessage(err)}`);
+      throw markOwnerUnreadable(err);
     }
     if (!ownerRef) return undefined;
     let file: { found: boolean; content?: string };
@@ -50,9 +64,9 @@ export async function loadOwnerTrustedSenders(
       if (typeof getFile !== "function") return undefined;
       file = await getFile.call(api, trimmedOwner, OWNER_CONFIG_REPO, OWNER_SETTINGS_PATH, ownerRef);
     } catch (err) {
-      if (!isNotFoundError(err))
-        log?.(`owner settings unreadable for ${trimmedOwner}/${OWNER_CONFIG_REPO}@${ownerRef}: ${errorMessage(err)}`);
-      return undefined;
+      if (isNotFoundError(err)) return undefined;
+      log?.(`owner settings unreadable for ${trimmedOwner}/${OWNER_CONFIG_REPO}@${ownerRef}: ${errorMessage(err)}`);
+      throw markOwnerUnreadable(err);
     }
     if (file.found !== true || typeof file.content !== "string") return undefined;
     const parsed = parseOwnerSettingsText(file.content);
@@ -65,6 +79,7 @@ export async function loadOwnerTrustedSenders(
     if (!Array.isArray(trusted)) return undefined;
     return [...(trusted as string[])];
   } catch (err) {
+    if (isOwnerFileUnreadableError(err)) throw err;
     log?.(`owner settings unreadable for ${owner}/${OWNER_CONFIG_REPO}: ${errorMessage(err)}`);
     return undefined;
   }
@@ -120,8 +135,13 @@ export async function resolveEffectiveTrustedSenderLogins(
     // The config repository's own file is both lists: avoid a second read.
     return effectiveTrustedSenderLogins(deployerLogins, repoSettings, { log });
   }
-  const ownerTrusted = await loadOwnerTrustedSenders(api, owner, log);
-  return effectiveTrustedSenderLoginsWithOwner(deployerLogins, repoSettings, ownerTrusted, log);
+  try {
+    const ownerTrusted = await loadOwnerTrustedSenders(api, owner, log);
+    return effectiveTrustedSenderLoginsWithOwner(deployerLogins, repoSettings, ownerTrusted, log);
+  } catch (err) {
+    if (isOwnerFileUnreadableError(err)) return [];
+    throw err;
+  }
 }
 
 /**
@@ -139,8 +159,13 @@ export async function loadEffectiveTrustedSenderLogins(
   log?: (message: string) => void
 ): Promise<readonly string[] | undefined> {
   if (!defaultBranch.trim()) {
-    const ownerTrusted = await loadOwnerTrustedSenders(api, owner, log);
-    return effectiveTrustedSenderLoginsWithOwner(deployerLogins, { state: "missing" }, ownerTrusted, log);
+    try {
+      const ownerTrusted = await loadOwnerTrustedSenders(api, owner, log);
+      return effectiveTrustedSenderLoginsWithOwner(deployerLogins, { state: "missing" }, ownerTrusted, log);
+    } catch (err) {
+      if (isOwnerFileUnreadableError(err)) return [];
+      throw err;
+    }
   }
   let settings: RepoSettingsLoad;
   try {
@@ -152,20 +177,35 @@ export async function loadEffectiveTrustedSenderLogins(
     // access by dropping owner narrowing. Other unreadable files fall back to
     // the deployer plus owner lists.
     if (isOwnerFileUnreadableError(err)) return [];
-    const ownerTrusted = await loadOwnerTrustedSenders(api, owner, log);
-    return effectiveTrustedSenderLoginsWithOwner(deployerLogins, { state: "missing" }, ownerTrusted);
+    try {
+      const ownerTrusted = await loadOwnerTrustedSenders(api, owner, log);
+      return effectiveTrustedSenderLoginsWithOwner(deployerLogins, { state: "missing" }, ownerTrusted);
+    } catch (ownerErr) {
+      if (isOwnerFileUnreadableError(ownerErr)) return [];
+      throw ownerErr;
+    }
   }
   if (settings.state === "invalid") {
     log?.(`trusted sender settings invalid for ${owner}/${repo}@${defaultBranch}: ${settings.error}`);
     // An invalid result that names the owner file (merged owner/repo collision
     // or owner error with no repository file) denies instead of falling back.
     if (settings.error.includes("owner file")) return [];
-    const ownerTrusted = await loadOwnerTrustedSenders(api, owner, log);
-    return effectiveTrustedSenderLoginsWithOwner(deployerLogins, { state: "missing" }, ownerTrusted, log);
+    try {
+      const ownerTrusted = await loadOwnerTrustedSenders(api, owner, log);
+      return effectiveTrustedSenderLoginsWithOwner(deployerLogins, { state: "missing" }, ownerTrusted, log);
+    } catch (err) {
+      if (isOwnerFileUnreadableError(err)) return [];
+      throw err;
+    }
   }
   if (settings.state === "valid" && settings.trustedSenders !== undefined) {
     return effectiveTrustedSenderLogins(deployerLogins, settings, { log });
   }
-  const ownerTrusted = await loadOwnerTrustedSenders(api, owner, log);
-  return effectiveTrustedSenderLoginsWithOwner(deployerLogins, settings, ownerTrusted, log);
+  try {
+    const ownerTrusted = await loadOwnerTrustedSenders(api, owner, log);
+    return effectiveTrustedSenderLoginsWithOwner(deployerLogins, settings, ownerTrusted, log);
+  } catch (err) {
+    if (isOwnerFileUnreadableError(err)) return [];
+    throw err;
+  }
 }

@@ -1086,7 +1086,7 @@ export async function implementConflict(opts: ImplementOptions): Promise<Conflic
       commitMessage: "Implement #{issue}: {title}",
       closingKeyword: "closes" as const,
     };
-  });;
+  });
   const pr = await resolveWorkerPullRequest(
     opts.api,
     owner,

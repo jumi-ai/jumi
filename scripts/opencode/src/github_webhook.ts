@@ -329,6 +329,7 @@ export async function effectiveGithubPolicyForRepo(
     // No repository read possible: the owner default still applies when set.
     try {
       const { loadOwnerTrustedSenders, effectiveTrustedSenderLoginsWithOwner } = await import("./owner_trust.ts");
+      const { isOwnerFileUnreadableError } = await import("./repo_settings.ts");
       const ownerTrusted = await loadOwnerTrustedSenders(api as never, owner, log);
       if (ownerTrusted === undefined) return fallback;
       const trustedSenderLogins = effectiveTrustedSenderLoginsWithOwner(
@@ -338,7 +339,9 @@ export async function effectiveGithubPolicyForRepo(
       );
       if (sameTrustedList(trustedSenderLogins, fallback.trustedSenderLogins)) return fallback;
       return { ...fallback, trustedSenderLogins };
-    } catch {
+    } catch (ownerErr) {
+      const { isOwnerFileUnreadableError: isOwnerErr } = await import("./repo_settings.ts");
+      if (isOwnerErr(ownerErr)) return { ...fallback, trustedSenderLogins: [] };
       return fallback;
     }
   }

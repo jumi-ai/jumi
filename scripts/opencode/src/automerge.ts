@@ -601,15 +601,18 @@ export async function scheduleAutomergeForNewPr(
     log(`automerge settings unreadable for ${input.owner}/${input.repo}#${input.prNumber}: ${errorMessage(err)}`);
     if (isOwnerFileUnreadableError(err)) {
       effectiveTrusted = [];
-    } else try {
-      const ownerTrusted = await loadOwnerTrustedSenders(api as never, input.owner, log);
-      effectiveTrusted = effectiveTrustedSenderLoginsWithOwner(
-        input.trustedSenderLogins,
-        { state: "missing" },
-        ownerTrusted
-      );
-    } catch {
-      // Keep the deployment-only placeholder.
+    } else {
+      try {
+        const ownerTrusted = await loadOwnerTrustedSenders(api as never, input.owner, log);
+        effectiveTrusted = effectiveTrustedSenderLoginsWithOwner(
+          input.trustedSenderLogins,
+          { state: "missing" },
+          ownerTrusted
+        );
+      } catch (innerErr) {
+        if (isOwnerFileUnreadableError(innerErr)) effectiveTrusted = [];
+        // Otherwise keep the deployment-only placeholder.
+      }
     }
   }
   let copiedTrusted: boolean | undefined;
@@ -807,8 +810,9 @@ async function maybeNoteDeploymentBlocked(opts: {
         { state: "missing" },
         ownerTrusted
       );
-    } catch {
-      // Keep the deployment-only fallback.
+    } catch (ownerErr) {
+      if (isOwnerFileUnreadableError(ownerErr)) effectiveTrusted = [];
+      // Otherwise keep the deployment-only fallback.
     }
   }
   const verdict = await isAutomergeLabelAdmitted({

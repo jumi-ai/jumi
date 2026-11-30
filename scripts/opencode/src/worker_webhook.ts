@@ -103,7 +103,9 @@ export async function effectiveWorkerPolicyForRepo(
       );
       if (sameTrustedList(trustedSenderLogins, fallback.trustedSenderLogins)) return fallback;
       return { ...fallback, trustedSenderLogins };
-    } catch {
+    } catch (ownerErr) {
+      const { isOwnerFileUnreadableError: isOwnerErr } = await import("./repo_settings.ts");
+      if (isOwnerErr(ownerErr)) return { ...fallback, trustedSenderLogins: [] };
       return fallback;
     }
   }

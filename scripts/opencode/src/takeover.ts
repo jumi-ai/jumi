@@ -134,7 +134,9 @@ async function loadTakeoverRepoPolicy(
   log: (message: string) => void,
   preloadedAuthors?: readonly string[]
 ): Promise<{ authors: readonly string[]; effectiveTrusted: readonly string[] | undefined; pickupLabel: string }> {
-  const ownerTrustedFallback = await loadOwnerTrustedSenders(api as never, owner, log).catch(() => undefined);
+  const ownerTrustedFallback = await loadOwnerTrustedSenders(api as never, owner, log).catch((fallbackErr: unknown) =>
+    isOwnerFileUnreadableError(fallbackErr) ? [] : undefined
+  );
   const normalizedFallback = effectiveTrustedSenderLoginsWithOwner(
     trustedSenderLogins,
     { state: "missing" },
