@@ -8,7 +8,7 @@ import {
   prBaseRefOf,
   resolveLabelNames,
 } from "./automerge_decision.ts";
-import { reviewLastAllowsAutomerge, reviewLastTurnCheck, reviewLastTurnNote } from "./automerge_review_last.ts";
+import { reviewLastAllowsAutomerge, reviewLastTurnBlocked, reviewLastTurnNote } from "./automerge_review_last.ts";
 import { branchRequiresReviewCheck, JUMI_REVIEW_CONTEXT } from "./ci.ts";
 import type { ClaimedLoop } from "./claimed_worktree.ts";
 import { pushClaimedBranch } from "./claimed_worktree.ts";
@@ -238,7 +238,15 @@ async function postAutomergeNote(
   }
 }
 
-export interface ScheduleAutomergeInput {
+function postReviewLastTurnNote(
+  api: AutomergeApi,
+  input: { owner: string; repo: string; prNumber: number; botUsername: string }
+): Promise<void> {
+  const note = reviewLastTurnNote(input.prNumber);
+  return postAutomergeNote(api, input.owner, input.repo, input.prNumber, input.botUsername, note);
+}
+
+export interface ScheduleAutomergeInput extends import("./automerge_review_last.ts").ReviewLastSlotCarrying {
   api: AutomergeApi;
   forgeKind: ForgeKind;
   owner: string;
@@ -272,21 +280,6 @@ export interface ScheduleAutomergeInput {
    */
   copiedAutomergeTrusted?: boolean;
   log?: (message: string) => void;
-  /**
-   * Review-last turn store (issue #1100). When supplied and `review_last`
-   * is on for a strict target, scheduling obeys the active turn: only the
-   * holder's reviewed current head may schedule. Absent preserves today's
-   * path (used by callers without a slot store).
-   */
-  strictRefreshSlots?: {
-    getSlot(
-      owner: string,
-      repo: string,
-      baseBranch: string
-    ): Promise<{ prNumber: number; headSha: string; generation?: number } | undefined>;
-  };
-  /** Pre-fetched PR head SHA (avoids an extra getPR when the caller has it). */
-  prHeadSha?: string;
 }
 
 function touchedSettingsNote(): string {
@@ -1096,32 +1089,22 @@ export async function scheduleAutomergeForPr(input: ScheduleAutomergeInput): Pro
     return { scheduled: false };
   }
 
-  // Review-last turn gate (issue #1100): on strict targets with
-  // `review_last: true`, only the active slot holder's current head may
-  // schedule (helper lives in `./automerge_review_last.ts` to keep the
-  // file-size ratchet under +50). Fail-open without a slot store.
-  if (isReviewLastEnabled(settings) && input.strictRefreshSlots) {
-    const turn = await reviewLastTurnCheck({
+  // Review-last turn gate (issue #1100): only the slot holder's current head may schedule.
+  // Fail-closed without a slot store (see automerge_review_last).
+  if (
+    isReviewLastEnabled(settings) &&
+    (await reviewLastTurnBlocked({
       api: api as never,
-      slots: input.strictRefreshSlots,
+      ...(input.strictRefreshSlots ? { strictRefreshSlots: input.strictRefreshSlots } : {}),
       owner: input.owner,
       repo: input.repo,
       gateBranch,
       prNumber: input.prNumber,
       ...(input.prHeadSha !== undefined ? { headSha: input.prHeadSha } : {}),
-    });
-    if (turn.applies && !turn.allowed) {
-      log(`automerge skipped for ${input.owner}/${input.repo}#${input.prNumber}: review-last turn not held`);
-      await postAutomergeNote(
-        api,
-        input.owner,
-        input.repo,
-        input.prNumber,
-        input.botUsername,
-        reviewLastTurnNote(input.prNumber)
-      );
-      return { scheduled: false };
-    }
+    }))
+  ) {
+    await postReviewLastTurnNote(api, input);
+    return { scheduled: false };
   }
 
   const gate = await checkAutomergeGates(
@@ -1327,7 +1310,7 @@ async function copyIssueAutomergeLabelsToPr(opts: {
   };
 }
 
-export interface RestoreAutomergeInput {
+export interface RestoreAutomergeInput extends import("./automerge_review_last.ts").ReviewLastSlotCarrying {
   api: AutomergeApi;
   forgeKind: ForgeKind;
   owner: string;
@@ -1350,7 +1333,7 @@ export interface RestoreAutomergeInput {
  * again. Any other sticky (or none) keeps today's behaviour, so a
  * person-cancelled schedule is still left alone.
  */
-export interface RetryRefusedAutomergeInput {
+export interface RetryRefusedAutomergeInput extends import("./automerge_review_last.ts").ReviewLastSlotCarrying {
   api: AutomergeApi;
   forgeKind: ForgeKind;
   owner: string;
@@ -1437,6 +1420,7 @@ export async function retryRefusedAutomergeSchedule(
       issueNumber: input.issueNumber,
       prLabels,
       log,
+      ...(input.strictRefreshSlots ? { strictRefreshSlots: input.strictRefreshSlots } : {}),
     });
     if (result.scheduled) {
       await postAutomergeNote(
@@ -1629,6 +1613,7 @@ export async function ensureAutomergeAfterPush(input: RestoreAutomergeInput): Pr
       prLabels,
       ...(prBaseBranch ? { prBaseBranch } : {}),
       log,
+      ...(input.strictRefreshSlots ? { strictRefreshSlots: input.strictRefreshSlots } : {}),
     });
     return;
   }
@@ -1808,6 +1793,21 @@ export async function ensureAutomergeAfterPush(input: RestoreAutomergeInput): Pr
       );
       return;
     }
+    // Review-last (issue #1100): restores obey the active turn like schedules; fail-closed.
+    if (
+      isReviewLastEnabled(settings) &&
+      (await reviewLastTurnBlocked({
+        api: noteApi as never,
+        ...(input.strictRefreshSlots ? { strictRefreshSlots: input.strictRefreshSlots } : {}),
+        owner: input.owner,
+        repo: input.repo,
+        gateBranch,
+        prNumber: input.prNumber,
+      }))
+    ) {
+      await postReviewLastTurnNote(noteApi, input);
+      return;
+    }
   }
   let mergeMethod: string;
   {
@@ -1862,7 +1862,7 @@ export async function readAutomergeScheduled(
   }
 }
 
-export interface PushWithAutomergeRestoreInput {
+export interface PushWithAutomergeRestoreInput extends import("./automerge_review_last.ts").ReviewLastSlotCarrying {
   api: AutomergeApi;
   forgeKind: ForgeKind;
   owner: string;
@@ -1937,6 +1937,7 @@ export async function pushClaimedBranchWithAutomergeRestore(
     trustedSenderLogins: input.trustedSenderLogins,
     issueNumber: input.issueNumber,
     log: input.log,
+    ...(input.strictRefreshSlots ? { strictRefreshSlots: input.strictRefreshSlots } : {}),
   });
 }
 
@@ -1973,7 +1974,7 @@ export async function handleAutomergeLabelChange(opts: {
    * this mode keep today's behavior.
    */
   deferCancel?: boolean;
-}): Promise<{
+} & import("./automerge_review_last.ts").ReviewLastSlotCarrying): Promise<{
   action:
     | "scheduled"
     | "cancelled"
@@ -2109,6 +2110,7 @@ export async function handleAutomergeLabelChange(opts: {
     issueNumber: opts.issueNumber,
     prLabels,
     log,
+    ...(opts.strictRefreshSlots ? { strictRefreshSlots: opts.strictRefreshSlots } : {}),
   });
   if (result.scheduled && hadRefused) {
     await postAutomergeNote(api, opts.owner, opts.repo, opts.prNumber, opts.botUsername, automergeScheduledNote());

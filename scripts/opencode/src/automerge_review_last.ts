@@ -33,6 +33,42 @@ export type ReviewLastSlotReader = {
   ): Promise<{ prNumber: number; headSha: string; generation?: number } | undefined>;
 };
 
+/** Slot store shape shared by every automerge schedule/restore input. */
+export type ReviewLastSlotStore = ReviewLastSlotReader;
+
+/** Optional turn-store carriage threaded through schedule/restore inputs. */
+export type ReviewLastSlotCarrying = {
+  strictRefreshSlots?: ReviewLastSlotStore;
+  prHeadSha?: string;
+};
+
+/** Turn gate as a boolean: true means the caller must not schedule/restore. Never throws. */
+export async function reviewLastTurnBlocked(opts: {
+  api: ReviewLastForgeApi;
+  slots: ReviewLastSlotReader | undefined;
+  owner: string;
+  repo: string;
+  gateBranch: string;
+  prNumber: number;
+  headSha?: string;
+  log?: (message: string) => void;
+}): Promise<boolean> {
+  const turn = await reviewLastTurnCheck({
+    api: opts.api,
+    slots: opts.slots,
+    owner: opts.owner,
+    repo: opts.repo,
+    gateBranch: opts.gateBranch,
+    prNumber: opts.prNumber,
+    ...(opts.headSha !== undefined ? { headSha: opts.headSha } : {}),
+  });
+  if (turn.applies && !turn.allowed) {
+    opts.log?.(`automerge review-last turn not held for ${opts.owner}/${opts.repo}#${opts.prNumber}`);
+    return true;
+  }
+  return false;
+}
+
 type ReviewLastForgeApi = {
   getBranch?: (owner: string, repo: string, branch: string) => Promise<{ strict?: unknown }>;
   getPR?: (owner: string, repo: string, prNumber: number) => Promise<{ head?: { sha?: string } }>;
@@ -40,9 +76,10 @@ type ReviewLastForgeApi = {
 
 /**
  * Decide whether the review-last turn gate applies and whether it passes.
- * Fail-open when no slot store is supplied (legacy callers); fail-closed
- * (no schedule) when the slot is missing, held by another PR, or names a
- * different head, or when strictness is unreadable. Never throws.
+ * Fail-closed on strict targets when no slot store is supplied (a missing
+ * store never proves the turn is held); fail-closed (no schedule) when the
+ * slot is missing, held by another PR, or names a different head, or when
+ * strictness is unreadable. Non-strict targets never apply. Never throws.
  */
 export async function reviewLastTurnCheck(opts: {
   api: ReviewLastForgeApi;
@@ -53,7 +90,7 @@ export async function reviewLastTurnCheck(opts: {
   prNumber: number;
   headSha?: string;
 }): Promise<{ applies: boolean; allowed: boolean }> {
-  if (!opts.slots) return { applies: false, allowed: true };
+  const hasSlots = !!opts.slots;
   let strict: boolean | undefined;
   try {
     const getBranch = opts.api?.getBranch;
@@ -92,9 +129,10 @@ export async function reviewLastTurnCheck(opts: {
       headSha = "";
     }
   }
+  if (!hasSlots) return { applies: true, allowed: false };
   let slot: { prNumber: number; headSha: string; generation?: number } | undefined;
   try {
-    slot = await opts.slots.getSlot(opts.owner, opts.repo, opts.gateBranch);
+    slot = await opts.slots!.getSlot(opts.owner, opts.repo, opts.gateBranch);
   } catch {
     slot = undefined;
   }

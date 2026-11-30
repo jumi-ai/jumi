@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { reviewLastAllowsAutomerge } from "../src/automerge.ts";
 import type { Check, Pull } from "../src/ports.ts";
 import { isReviewLastEnabled } from "../src/repo_settings.ts";
+import { reviewLastTurnBlocked, reviewLastTurnCheck } from "../src/automerge_review_last.ts";
 import {
   recheckStrictRefreshEligibility,
   shouldEnqueueStrictRefreshForPR,
@@ -492,5 +493,25 @@ describe("review-last turn fencing for automerge", () => {
     });
     expect(woken.job?.prNumber).toBe(120);
     expect(woken.deferred).toBe(false);
+  });
+});
+
+describe("review-last turn gate without a slot store", () => {
+  test("fail-closed on strict targets, open on non-strict", async () => {
+    const strictApi = { getBranch: async () => ({ strict: true }) } as never;
+    const gate = {
+      api: strictApi,
+      slots: undefined,
+      owner: "o",
+      repo: "r",
+      gateBranch: "main",
+      prNumber: 110,
+      headSha: "head-110",
+    };
+    expect(await reviewLastTurnCheck(gate)).toEqual({ applies: true, allowed: false });
+    expect(await reviewLastTurnBlocked(gate)).toBe(true);
+    const laxApi = { getBranch: async () => ({ strict: false }) } as never;
+    expect(await reviewLastTurnCheck({ ...gate, api: laxApi })).toEqual({ applies: false, allowed: true });
+    expect(await reviewLastTurnBlocked({ ...gate, api: laxApi })).toBe(false);
   });
 });
