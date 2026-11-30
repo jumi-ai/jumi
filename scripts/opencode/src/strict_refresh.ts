@@ -237,7 +237,7 @@ export type StrictRefreshPolicy = WebhookPolicy & {
 export type StrictRefreshApi = Pick<IssueApi, "listOpenPulls" | "getIssue"> &
   Partial<
     StrictBranchApi &
-      Pick<IssueApi, "getRepoFile" | "listPullCommits" | "getPR" | "listCommitStatuses" | "listCheckRuns">
+      Pick<IssueApi, "getRepo" | "getRepoFile" | "listPullCommits" | "getPR" | "listCommitStatuses" | "listCheckRuns">
   > &
   Partial<{
     listIssueTimeline: (
@@ -352,7 +352,9 @@ async function strictHolderPull(opts: {
 }
 
 async function strictIgnoreLabel(
-  api: Partial<Pick<IssueApi, "getRepoFile">>,
+  // `getRepo` stays optional here; a settings read without it throws inside
+  // `resolveRepoPolicy` and falls back to the deployment label below.
+  api: Partial<Pick<IssueApi, "getRepo" | "getRepoFile">>,
   owner: string,
   repo: string,
   defaultBranch: string,
@@ -363,15 +365,41 @@ async function strictIgnoreLabel(
   let label = normalizeIgnoreConflictsLabel(deploymentLabel);
   try {
     const { fallbackPolicyDeployment, resolveRepoPolicy } = await import("./repo_policy.ts");
+    const { isOwnerFileUnreadableError } = await import("./repo_settings.ts");
     if (typeof (api as { getRepoFile?: unknown }).getRepoFile === "function" && defaultBranch.trim()) {
       const repoPolicy = await resolveRepoPolicy(
-        { api, owner, repo, ref: defaultBranch },
+        // A read without `getRepo` throws inside and falls back to the
+        // deployment label via the catch below.
+        { api: api as never, owner, repo, ref: defaultBranch },
         fallbackPolicyDeployment({ ignoreConflictsLabel: deploymentLabel }),
         { onUnreadable: "fallback" }
-      ).catch(() => undefined);
-      if (repoPolicy !== undefined) label = repoPolicy.ignoreConflictsLabel;
+      ).catch((err: unknown) => {
+        // Owner-file lookup error (forge error resolving/reading
+        // `<owner>/jumi-config`, not a 404) fails closed: rethrow so the
+        // caller treats the PR as left to the author instead of proceeding
+        // with the deployment label that drops owner narrowing.
+        if (isOwnerFileUnreadableError(err)) throw err;
+        return undefined;
+      });
+      if (repoPolicy !== undefined) {
+        // A deny load (owner-named invalid, status unreadable) also fails
+        // closed: the deployment label would drop a custom owner label.
+        if (
+          repoPolicy.status === "unreadable" &&
+          repoPolicy.load.state === "invalid" &&
+          repoPolicy.load.error.includes("owner file")
+        ) {
+          const { ownerUnreadableError } = await import("./repo_settings.ts");
+          throw ownerUnreadableError(repoPolicy.load.error);
+        }
+        label = repoPolicy.ignoreConflictsLabel;
+      }
     }
-  } catch {
+  } catch (err) {
+    const { isOwnerFileUnreadableError } = await import("./repo_settings.ts");
+    // Owner-file lookup error fails closed upstream (left to author);
+    // any other read error fails open to the deployment value.
+    if (isOwnerFileUnreadableError(err)) throw err;
     // Fail-open to the deployment value.
   }
   return label;
@@ -384,7 +412,10 @@ async function strictIgnoreLabel(
  * shared-waiter paths. Settings-unreadable fails closed (treated as left).
  */
 export async function isStrictRefreshLeftToAuthor(
-  api: Partial<Pick<IssueApi, "listPullCommits" | "getRepoFile">> | undefined,
+  // `getRepo` stays optional here because refresh callers thread broad forge
+  // slices; a settings read without it still fails closed at runtime
+  // (`loadRepoSettings` throws, and a throw resolves to left-to-author).
+  api: Partial<Pick<IssueApi, "getRepo" | "listPullCommits" | "getRepoFile">> | undefined,
   owner: string,
   repo: string,
   pr: Pull,
@@ -399,7 +430,14 @@ export async function isStrictRefreshLeftToAuthor(
     () => undefined
   );
   if (authors === undefined) return true;
-  const label = await strictIgnoreLabel(api ?? {}, owner, repo, defaultBranch, opts.ignoreConflictsLabel, log);
+  let label: string;
+  try {
+    label = await strictIgnoreLabel(api ?? {}, owner, repo, defaultBranch, opts.ignoreConflictsLabel, log);
+  } catch {
+    // Owner-file lookup error fails closed (treated as left) so a 500/429
+    // on `<owner>/jumi-config` never refreshes past an owner-narrowed label.
+    return true;
+  }
   const labeled = hasIgnoreConflictsLabel(pr, label);
   const viaAuthor = !labeled && isIgnoreConflictsAuthor(pr.user?.login, authors);
   if (!labeled && !viaAuthor) return false;
@@ -489,7 +527,9 @@ async function collectReadyStrictCandidates(opts: {
   owner: string;
   repo: string;
   policy: StrictRefreshPolicy;
-  api: Partial<Pick<IssueApi, "getRepoFile" | "listPullCommits" | "getPR" | "listCommitStatuses" | "listCheckRuns">>;
+  api: Partial<
+    Pick<IssueApi, "getRepo" | "getRepoFile" | "listPullCommits" | "getPR" | "listCommitStatuses" | "listCheckRuns">
+  >;
   defaultBranch: string;
   baseBranch: string;
   requiredContexts?: string[];
@@ -889,7 +929,9 @@ async function releaseStaleStrictSlot(opts: {
   baseSha: string;
   pulls: Pull[];
   policy: StrictRefreshPolicy;
-  api: Partial<Pick<IssueApi, "getRepoFile" | "listPullCommits" | "getPR" | "listCommitStatuses" | "listCheckRuns">>;
+  api: Partial<
+    Pick<IssueApi, "getRepo" | "getRepoFile" | "listPullCommits" | "getPR" | "listCommitStatuses" | "listCheckRuns">
+  >;
   defaultBranch: string;
   requiredContexts?: string[];
   nowMs?: number;
@@ -962,7 +1004,9 @@ async function reconcileStrictSlotForCandidates(opts: {
   pulls: Pull[];
   ready: Pull[];
   policy: StrictRefreshPolicy;
-  api: Partial<Pick<IssueApi, "getRepoFile" | "listPullCommits" | "getPR" | "listCommitStatuses" | "listCheckRuns">>;
+  api: Partial<
+    Pick<IssueApi, "getRepo" | "getRepoFile" | "listPullCommits" | "getPR" | "listCommitStatuses" | "listCheckRuns">
+  >;
   defaultBranch: string;
   cloneUrl: string;
   requiredContexts?: string[];
@@ -1257,7 +1301,13 @@ export async function shouldEnqueueStrictRefreshForPR(opts: {
     StrictBranchApi &
       Pick<
         IssueApi,
-        "getRepoFile" | "listPullCommits" | "listOpenPulls" | "getPR" | "listCommitStatuses" | "listCheckRuns"
+        | "getRepo"
+        | "getRepoFile"
+        | "listPullCommits"
+        | "listOpenPulls"
+        | "getPR"
+        | "listCommitStatuses"
+        | "listCheckRuns"
       >
   > &
     Partial<{

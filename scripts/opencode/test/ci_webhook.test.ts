@@ -418,6 +418,7 @@ describe("createWorkerFetchHandler workflow_job", () => {
           listed++;
           return [];
         },
+        getRepo: async () => makeRepo(),
         getIssue: async () => makeIssue(),
       },
     });

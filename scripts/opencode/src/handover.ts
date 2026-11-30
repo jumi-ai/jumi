@@ -10,6 +10,7 @@ import {
   effectivePickupLabel,
   isHeadSettingsFailureReason,
   isMaintainerQuestionsHoldEnabled,
+  isOwnerFileUnreadableError,
   type RepoSettingsLoad,
   repoMode,
 } from "./repo_settings.ts";
@@ -360,7 +361,14 @@ export async function enqueueFollowUpFromReview(
     }
   } catch (err) {
     opts.logger?.(`repo settings unreadable for ${opts.row.owner}/${opts.row.repo}: ${errorMessage(err)}`);
-    repoSettings = { state: "missing" };
+    if (isOwnerFileUnreadableError(err)) {
+      repoSettings = {
+        state: "invalid",
+        error: `owner file ".jumi.yml" unreadable: ${errorMessage(err)}`,
+      };
+    } else {
+      repoSettings = { state: "missing" };
+    }
   }
   // GitHub pickup label from the same default-branch read: Gitea keeps using
   // assignment and ignores the key. Missing, invalid, or unreadable falls back
@@ -674,6 +682,12 @@ async function enqueueFollowUpFromHeadSettings(
     }
   } catch (err) {
     opts.logger?.(`repo settings unreadable for ${opts.row.owner}/${opts.row.repo}: ${errorMessage(err)}`);
+    if (isOwnerFileUnreadableError(err)) {
+      repoSettings = {
+        state: "invalid",
+        error: `owner file ".jumi.yml" unreadable: ${errorMessage(err)}`,
+      };
+    }
   }
   if (repoMode(repoSettings) !== "full") return logSkip("repository mode is restricted");
   const pr = await opts.api.getPR(opts.row.owner, opts.row.repo, opts.row.prNumber);

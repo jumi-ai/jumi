@@ -102,6 +102,7 @@ function githubApi(opts: { pulls: Pull[]; statuses?: Record<string, Check[]> | "
       return (statuses as Record<string, Check[]>)[sha] ?? [];
     },
     listCheckRuns: async () => [],
+    getRepo: async () => ({ default_branch: "main" }),
     getRepoFile: async () => ({ found: false }),
   } as never;
 }
@@ -122,6 +123,7 @@ function giteaApi(opts: { pulls: Pull[]; behind?: number; scheduled?: boolean })
     compareCommits: async () => ({ totalCommits: behind }),
     listCommitStatuses: async () => [],
     listCheckRuns: async () => [],
+    getRepo: async () => ({ default_branch: "main" }),
     getRepoFile: async () => ({ found: false }),
   } as never;
 }
@@ -133,7 +135,10 @@ describe("review-last setting", () => {
     expect(resolveReviewLastEnabled).toBeDefined();
     // Default branch file read: true opts in.
     const on = await resolveReviewLastEnabled({
-      api: { getRepoFile: async () => ({ found: true, content: "review_last: true\n" }) } as never,
+      api: {
+        getRepo: async () => ({ default_branch: "main" }),
+        getRepoFile: async () => ({ found: true, content: "review_last: true\n" }),
+      } as never,
       owner: "o",
       repo: "r",
       defaultBranch: "main",
@@ -142,7 +147,10 @@ describe("review-last setting", () => {
     // PR-head content is never consulted here: the caller passes the default
     // branch ref, and an unreadable file fails closed.
     const off = await resolveReviewLastEnabled({
-      api: { getRepoFile: async () => ({ found: false }) } as never,
+      api: {
+        getRepo: async () => ({ default_branch: "main" }),
+        getRepoFile: async () => ({ found: false }),
+      } as never,
       owner: "o",
       repo: "r",
       defaultBranch: "main",
@@ -150,6 +158,7 @@ describe("review-last setting", () => {
     expect(off).toBe(false);
     const unreadable = await resolveReviewLastEnabled({
       api: {
+        getRepo: async () => ({ default_branch: "main" }),
         getRepoFile: async () => {
           throw new Error("boom");
         },
@@ -540,7 +549,10 @@ describe("review-last generation fence and Pi gate", () => {
   test("Pi deployments resolve the opt-in to off in code", async () => {
     const pi = { JUMI_HARNESS_MODE: "pi" };
     const legacy = { JUMI_HARNESS_MODE: "" };
-    const file = { getRepoFile: async () => ({ found: true, content: "review_last: true\n" }) } as never;
+    const file = {
+      getRepo: async () => ({ default_branch: "main" }),
+      getRepoFile: async () => ({ found: true, content: "review_last: true\n" }),
+    } as never;
     expect(await resolveReviewLastEnabled({ api: file, owner: "o", repo: "r", defaultBranch: "main", env: pi })).toBe(
       false
     );

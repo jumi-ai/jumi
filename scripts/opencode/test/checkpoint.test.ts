@@ -462,6 +462,7 @@ describe("push webhook ignores checkpoints", () => {
   };
   const api = {
     listOpenPulls: async () => [],
+    getRepo: async () => makeRepo(),
     getIssue: async () => {
       throw new Error("should not be called");
     },

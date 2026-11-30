@@ -11,6 +11,8 @@ import {
   parseRepoSettingsText,
   partitionReviewExcludedFiles,
   prTouchesRepoSettings,
+  type RepoModeRepoApi,
+  type RepoSettingsFileApi,
   repoMode,
   resolveRepoMode,
 } from "../src/repo_settings.ts";
@@ -23,6 +25,14 @@ import {
 } from "../src/review.ts";
 import { makeReviewApi } from "./fakes/forge.ts";
 import { makeComment, makeFile, makePR, makeRepo } from "./fixtures.ts";
+
+/**
+ * Owner-repo lookup reporting no `<owner>/.jumi` repo (404): the owner file
+ * is missing, so these repository-file tests exercise repo-only behavior.
+ */
+function noOwnerRepo(): Promise<{ default_branch?: string }> {
+  throw new Error("Gitea API GET https://example.invalid/api/v1/repos/o/.jumi → 404: not found");
+}
 
 describe("parseRepoSettingsText", () => {
   test("automerge true parses on", () => {
@@ -806,19 +816,21 @@ describe("parseRepoSettingsText", () => {
 
 describe("loadRepoSettings", () => {
   test("missing file is missing", async () => {
-    expect(await loadRepoSettings({ getRepoFile: async () => ({ found: false }) }, "o", "r", "main")).toEqual({
+    expect(
+      await loadRepoSettings({ getRepo: noOwnerRepo, getRepoFile: async () => ({ found: false }) }, "o", "r", "main")
+    ).toEqual({
       state: "missing",
     });
   });
 
   test("no file API is missing", async () => {
-    expect(await loadRepoSettings({}, "o", "r", "main")).toEqual({ state: "missing" });
+    expect(await loadRepoSettings({} as RepoSettingsFileApi, "o", "r", "main")).toEqual({ state: "missing" });
   });
 
   test("valid file loads the setting", async () => {
     expect(
       await loadRepoSettings(
-        { getRepoFile: async () => ({ found: true, content: "automerge: true\n" }) },
+        { getRepo: noOwnerRepo, getRepoFile: async () => ({ found: true, content: "automerge: true\n" }) },
         "o",
         "r",
         "main"
@@ -851,7 +863,10 @@ describe("loadRepoSettings", () => {
   test("valid file loads review_exclude", async () => {
     expect(
       await loadRepoSettings(
-        { getRepoFile: async () => ({ found: true, content: 'review_exclude:\n  - "**/generated/**"\n' }) },
+        {
+          getRepo: noOwnerRepo,
+          getRepoFile: async () => ({ found: true, content: 'review_exclude:\n  - "**/generated/**"\n' }),
+        },
         "o",
         "r",
         "main"
@@ -883,7 +898,12 @@ describe("loadRepoSettings", () => {
 
   test("valid file loads the mode", async () => {
     expect(
-      await loadRepoSettings({ getRepoFile: async () => ({ found: true, content: "mode: off\n" }) }, "o", "r", "main")
+      await loadRepoSettings(
+        { getRepo: noOwnerRepo, getRepoFile: async () => ({ found: true, content: "mode: off\n" }) },
+        "o",
+        "r",
+        "main"
+      )
     ).toEqual({
       state: "valid",
       automerge: false,
@@ -913,6 +933,7 @@ describe("loadRepoSettings", () => {
     expect(
       await loadRepoSettings(
         {
+          getRepo: noOwnerRepo,
           getRepoFile: async () => ({
             found: true,
             content:
@@ -950,7 +971,12 @@ describe("loadRepoSettings", () => {
 
   test("invalid file carries the parser error", async () => {
     expect(
-      await loadRepoSettings({ getRepoFile: async () => ({ found: true, content: "nope: 1\n" }) }, "o", "r", "main")
+      await loadRepoSettings(
+        { getRepo: noOwnerRepo, getRepoFile: async () => ({ found: true, content: "nope: 1\n" }) },
+        "o",
+        "r",
+        "main"
+      )
     ).toEqual({ state: "invalid", error: 'unknown key "nope"' });
   });
 
@@ -958,6 +984,7 @@ describe("loadRepoSettings", () => {
     await expect(
       loadRepoSettings(
         {
+          getRepo: noOwnerRepo,
           getRepoFile: async () => {
             throw new Error("GitHub API → 500");
           },
@@ -1009,7 +1036,7 @@ describe("loadReviewExcludeMatchers", () => {
 
   test("missing file means no exclusions", async () => {
     const matchers = await loadReviewExcludeMatchers({
-      api: { getRepoFile: async () => ({ found: false }) },
+      api: { getRepo: noOwnerRepo, getRepoFile: async () => ({ found: false }) },
       owner: "o",
       repo: "r",
       defaultBranch: "main",
@@ -1022,6 +1049,7 @@ describe("loadReviewExcludeMatchers", () => {
     let ref = "";
     const matchers = await loadReviewExcludeMatchers({
       api: {
+        getRepo: noOwnerRepo,
         getRepoFile: async (_o: string, _r: string, _p: string, r: string) => {
           ref = r;
           return { found: true, content: 'review_exclude:\n  - "**/generated/**"\n' };
@@ -1038,7 +1066,7 @@ describe("loadReviewExcludeMatchers", () => {
 
   test("invalid file means no exclusions", async () => {
     const matchers = await loadReviewExcludeMatchers({
-      api: { getRepoFile: async () => ({ found: true, content: "review_exclude: 1\n" }) },
+      api: { getRepo: noOwnerRepo, getRepoFile: async () => ({ found: true, content: "review_exclude: 1\n" }) },
       owner: "o",
       repo: "r",
       defaultBranch: "main",
@@ -1050,6 +1078,7 @@ describe("loadReviewExcludeMatchers", () => {
   test("unreadable file is fail-open", async () => {
     const matchers = await loadReviewExcludeMatchers({
       api: {
+        getRepo: noOwnerRepo,
         getRepoFile: async () => {
           throw new Error("GitHub API → 500");
         },
@@ -1215,20 +1244,28 @@ describe("repoMode", () => {
 
 describe("loadRepoMode", () => {
   test("review-only and off load from the default branch", async () => {
-    const api = { getRepoFile: async () => ({ found: true, content: "mode: review-only\n" }) };
+    const api = { getRepo: noOwnerRepo, getRepoFile: async () => ({ found: true, content: "mode: review-only\n" }) };
     expect(await loadRepoMode(api, "o", "r", "main")).toBe("review-only");
-    const off = { getRepoFile: async () => ({ found: true, content: "mode: off\n" }) };
+    const off = { getRepo: noOwnerRepo, getRepoFile: async () => ({ found: true, content: "mode: off\n" }) };
     expect(await loadRepoMode(off, "o", "r", "main")).toBe("off");
   });
 
   test("missing, invalid, unreadable, or blank branches fall back to full", async () => {
-    expect(await loadRepoMode({ getRepoFile: async () => ({ found: false }) }, "o", "r", "main")).toBe("full");
     expect(
-      await loadRepoMode({ getRepoFile: async () => ({ found: true, content: "nope: 1\n" }) }, "o", "r", "main")
+      await loadRepoMode({ getRepo: noOwnerRepo, getRepoFile: async () => ({ found: false }) }, "o", "r", "main")
+    ).toBe("full");
+    expect(
+      await loadRepoMode(
+        { getRepo: noOwnerRepo, getRepoFile: async () => ({ found: true, content: "nope: 1\n" }) },
+        "o",
+        "r",
+        "main"
+      )
     ).toBe("full");
     expect(
       await loadRepoMode(
         {
+          getRepo: noOwnerRepo,
           getRepoFile: async () => {
             throw new Error("GitHub API → 500");
           },
@@ -1239,7 +1276,12 @@ describe("loadRepoMode", () => {
       )
     ).toBe("full");
     expect(
-      await loadRepoMode({ getRepoFile: async () => ({ found: true, content: "mode: off\n" }) }, "o", "r", "  ")
+      await loadRepoMode(
+        { getRepo: noOwnerRepo, getRepoFile: async () => ({ found: true, content: "mode: off\n" }) },
+        "o",
+        "r",
+        "  "
+      )
     ).toBe("full");
   });
 });
@@ -1254,7 +1296,7 @@ describe("resolveRepoMode", () => {
   });
 
   test("falls back to full without a branch or on errors", async () => {
-    expect(await resolveRepoMode({}, "o", "r")).toBe("full");
+    expect(await resolveRepoMode({} as RepoModeRepoApi, "o", "r")).toBe("full");
     expect(await resolveRepoMode({ getRepo: async () => ({ default_branch: "  " }) }, "o", "r")).toBe("full");
     expect(
       await resolveRepoMode(
@@ -1273,6 +1315,7 @@ describe("resolveRepoMode", () => {
 describe("loadEffectiveBlockingQuestionAuthors", () => {
   test("repo file adds authors the deployer did not list", async () => {
     const api = {
+      getRepo: noOwnerRepo,
       getRepoFile: async () => ({ found: true, content: "blocking_question_authors:\n  - repo-bot\n" }),
     };
     expect(await loadEffectiveBlockingQuestionAuthors(api, "o", "r", "main", [])).toEqual(["repo-bot"]);
@@ -1283,7 +1326,7 @@ describe("loadEffectiveBlockingQuestionAuthors", () => {
   });
 
   test("missing file falls back to the deployer list", async () => {
-    const api = { getRepoFile: async () => ({ found: false }) };
+    const api = { getRepo: noOwnerRepo, getRepoFile: async () => ({ found: false }) };
     expect(await loadEffectiveBlockingQuestionAuthors(api, "o", "r", "main", ["deployer-bot"])).toEqual([
       "deployer-bot",
     ]);
@@ -1578,6 +1621,7 @@ describe("invalidHeadSettingsFailure", () => {
     const failure = await invalidHeadSettingsFailure({
       api: {
         getPRFiles: async () => [settingsFile],
+        getRepo: noOwnerRepo,
         getRepoFile: async () => ({ found: true, content: "automerge: 1\n" }),
       },
       owner: "o",
@@ -1602,6 +1646,10 @@ describe("invalidHeadSettingsFailure", () => {
       if (this !== api) throw new Error("getRepoFile called without receiver");
       return { found: true, content: "mode: off\n" };
     };
+    api.getRepo = async function (this: unknown, _owner: string, _repo: string) {
+      if (this !== api) throw new Error("getRepo called without receiver");
+      throw new Error("Gitea API GET https://example.invalid/api/v1/repos/o/.jumi → 404: not found");
+    };
     api.getBranch = async function (this: unknown, _owner: string, _repo: string, _branch: string) {
       if (this !== api) throw new Error("getBranch called without receiver");
       return requiredBranch;
@@ -1624,6 +1672,7 @@ describe("invalidHeadSettingsFailure", () => {
     const failure = await invalidHeadSettingsFailure({
       api: {
         getPRFiles: async () => [otherFile],
+        getRepo: noOwnerRepo,
         getRepoFile: async () => {
           calls++;
           return { found: true, content: "nope: 1\n" };
@@ -1649,6 +1698,7 @@ describe("invalidHeadSettingsFailure", () => {
           fileCalls++;
           return [settingsFile];
         },
+        getRepo: noOwnerRepo,
         getRepoFile: async () => {
           headCalls++;
           return { found: true, content: "automerge: true\n" };
@@ -1669,7 +1719,7 @@ describe("invalidHeadSettingsFailure", () => {
 
   test("invalid review_exclude in the head file fails", async () => {
     const failure = await invalidHeadSettingsFailure({
-      api: { getRepoFile: async () => ({ found: true, content: "review_exclude: 1\n" }) },
+      api: { getRepo: noOwnerRepo, getRepoFile: async () => ({ found: true, content: "review_exclude: 1\n" }) },
       owner: "o",
       repo: "r",
       prNumber: 7,
@@ -1684,7 +1734,7 @@ describe("invalidHeadSettingsFailure", () => {
 
   test("valid head file passes", async () => {
     const failure = await invalidHeadSettingsFailure({
-      api: { getRepoFile: async () => ({ found: true, content: "automerge: true\n" }) },
+      api: { getRepo: noOwnerRepo, getRepoFile: async () => ({ found: true, content: "automerge: true\n" }) },
       owner: "o",
       repo: "r",
       prNumber: 7,
@@ -1699,6 +1749,7 @@ describe("invalidHeadSettingsFailure", () => {
   test("unreadable head file is fail-open", async () => {
     const failure = await invalidHeadSettingsFailure({
       api: {
+        getRepo: noOwnerRepo,
         getRepoFile: async () => {
           throw new Error("GitHub API → 500");
         },
@@ -1721,6 +1772,7 @@ describe("invalidHeadSettingsFailure", () => {
         getPRFiles: async () => {
           throw new Error("GitHub API → 500");
         },
+        getRepo: noOwnerRepo,
         getRepoFile: async () => {
           headCalls++;
           return { found: true, content: "nope: 1\n" };
@@ -1740,6 +1792,7 @@ describe("invalidHeadSettingsFailure", () => {
   test("head mode off fails where the base requires the review check", async () => {
     const failure = await invalidHeadSettingsFailure({
       api: {
+        getRepo: noOwnerRepo,
         getRepoFile: async () => ({ found: true, content: "mode: off\n" }),
         getBranch: async () => requiredBranch,
       },
@@ -1764,6 +1817,7 @@ describe("invalidHeadSettingsFailure", () => {
     ]) {
       const failure = await invalidHeadSettingsFailure({
         api: {
+          getRepo: noOwnerRepo,
           getRepoFile: async () => ({ found: true, content: "mode: off\n" }),
           getBranch: async () => branch,
         },
@@ -1782,6 +1836,7 @@ describe("invalidHeadSettingsFailure", () => {
   test("head mode off is fail-open when the branch is unreadable", async () => {
     const failure = await invalidHeadSettingsFailure({
       api: {
+        getRepo: noOwnerRepo,
         getRepoFile: async () => ({ found: true, content: "mode: off\n" }),
         getBranch: async () => {
           throw new Error("GitHub API → 500");
@@ -1801,6 +1856,7 @@ describe("invalidHeadSettingsFailure", () => {
   test("head mode review-only passes with the check required", async () => {
     const failure = await invalidHeadSettingsFailure({
       api: {
+        getRepo: noOwnerRepo,
         getRepoFile: async () => ({ found: true, content: "mode: review-only\n" }),
         getBranch: async () => requiredBranch,
       },
@@ -1822,6 +1878,9 @@ describe("publishReviewResult head settings file listing", () => {
       getPRFiles: async () => {
         calls.prFiles++;
         return [makeFile({ filename: "README.md" })];
+      },
+      getRepo: async () => {
+        throw new Error("Gitea API GET https://example.invalid/api/v1/repos/o/.jumi → 404: not found");
       },
       getRepoFile: async (_owner, _repo, _path, ref) => {
         calls.refs.push(ref);

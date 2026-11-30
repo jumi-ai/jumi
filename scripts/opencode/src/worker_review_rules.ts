@@ -1,6 +1,11 @@
 import type { PullFile } from "./ports.ts";
 import { REVIEW_RUBRIC } from "./prompt.ts";
-import { isWorkerReviewRulesEnabled, loadRepoSettings, type RepoSettingsLoad } from "./repo_settings.ts";
+import {
+  isOwnerFileUnreadableError,
+  isWorkerReviewRulesEnabled,
+  loadRepoSettings,
+  type RepoSettingsLoad,
+} from "./repo_settings.ts";
 import {
   DEFAULT_MAX_REVIEW_MD_BYTES,
   parseReviewMdSections,
@@ -154,6 +159,12 @@ export async function loadFollowupReviewRules(opts: {
 
 export interface WorkerReviewRulesFileApi {
   getRepoFile?(owner: string, repo: string, path: string, ref: string): Promise<{ found: boolean; content?: string }>;
+  /**
+   * Owner-file branch lookup: required for `<owner>/.jumi` inheritance in
+   * the settings read. Without it the settings read fails closed instead of
+   * silently skipping owner inheritance.
+   */
+  getRepo(owner: string, repo: string): Promise<{ default_branch?: string }>;
 }
 
 /**
@@ -218,7 +229,9 @@ export function withTaskBlocks(
  * Load the worker review-rules section for an implement job (repo-wide plus
  * all path sections, since the files are not known yet). Fail-open to
  * undefined: a repo with no REVIEW.md, the switch off, an invalid settings
- * file, or any read failure keeps today's task file byte-identical.
+ * file, or any read failure keeps today's task file byte-identical — except an
+ * owner-file lookup error (forge error resolving/reading `<owner>/jumi-config`,
+ * not a 404), which rethrows instead of dropping owner narrowing.
  */
 export async function loadImplementReviewRules(opts: {
   api: WorkerReviewRulesFileApi | undefined;
@@ -234,6 +247,10 @@ export async function loadImplementReviewRules(opts: {
     settings = await loadRepoSettings(opts.api as never, opts.owner, opts.repo, ref);
   } catch (err) {
     opts.log?.(`worker review rules unreadable for ${opts.owner}/${opts.repo}@${ref}: ${errorMessage(err)}`);
+    // Owner-file lookup error (forge error resolving/reading `<owner>/jumi-config`,
+    // not a 404) rethrows instead of falling back to deployment-only values
+    // so a 500/429 never widens access by dropping owner narrowing.
+    if (isOwnerFileUnreadableError(err)) throw err;
     settings = { state: "missing" };
   }
   if (settings.state === "invalid") return undefined;

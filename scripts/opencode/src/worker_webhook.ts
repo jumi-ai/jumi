@@ -30,6 +30,7 @@ import { normalizeBlankTrustedSenders, withIssueAuthorPermission } from "./permi
 import { parsePushPayload, shouldEnqueuePushConflicts } from "./push_webhook.ts";
 import type { EnqueueResult } from "./queue.ts";
 import { resolveRepoPolicy } from "./repo_policy.ts";
+import { isRepoUnreadableMergedLoad } from "./repo_settings.ts";
 import { enqueueCiWakeWithGate } from "./review_gate.ts";
 import { isQueueUnavailable, type ReviewJobStore } from "./review_jobs.ts";
 import { isKickableSitReason, normalizeSitReason, type RouterSitStore } from "./router_sits.ts";
@@ -73,6 +74,12 @@ export async function effectiveWorkerPolicyForRepo(
           path: string,
           ref: string
         ) => Promise<{ found: boolean; content?: string }>;
+        /**
+         * Owner-file branch lookup: required for `<owner>/.jumi` inheritance
+         * in the settings read. Without it the read fails closed instead of
+         * silently skipping owner inheritance.
+         */
+        getRepo(owner: string, repo: string): Promise<{ default_branch?: string }>;
       }
     | undefined,
   owner: string,
@@ -99,7 +106,9 @@ export async function effectiveWorkerPolicyForRepo(
       );
       if (sameTrustedList(trustedSenderLogins, fallback.trustedSenderLogins)) return fallback;
       return { ...fallback, trustedSenderLogins };
-    } catch {
+    } catch (ownerErr) {
+      const { isOwnerFileUnreadableError: isOwnerErr } = await import("./repo_settings.ts");
+      if (isOwnerErr(ownerErr)) return { ...fallback, trustedSenderLogins: [] };
       return fallback;
     }
   }
@@ -129,6 +138,11 @@ export async function effectiveWorkerPolicyForRepo(
     if (sameTrustedList(policy.trustedSenderLogins, fallback.trustedSenderLogins)) return fallback;
     return { ...fallback, trustedSenderLogins: policy.trustedSenderLogins };
   }
+  if (isRepoUnreadableMergedLoad(policy.load)) {
+    log?.(
+      `repo settings unreadable for ${owner}/${repo}@${branch}: repository file unreadable, owner defaults apply with safeguards`
+    );
+  }
   return {
     ...basePolicy,
     trustedSenderLogins: policy.trustedSenderLogins,
@@ -141,11 +155,10 @@ interface WorkerWebhookQueue {
   enqueue(job: IssueJob): EnqueueResult | Promise<EnqueueResult>;
 }
 
-type WorkerWebhookApi = Pick<IssueApi, "listOpenPulls" | "getIssue"> &
+type WorkerWebhookApi = Pick<IssueApi, "listOpenPulls" | "getIssue" | "getRepo"> &
   Partial<
     Pick<
       IssueApi,
-      | "getRepo"
       | "listIssueBlocks"
       | "listRepoIssues"
       | "getPR"
@@ -198,7 +211,7 @@ export interface HandleWorkerWebhookDeps {
   /** Full forge for router-side CI gating (pending -> waiting). */
   ciApi?: Pick<
     import("./review.ts").ReviewApi,
-    "listCommitStatuses" | "listCheckRuns" | "listActionJobs" | "getActionJobLogs"
+    "listCommitStatuses" | "listCheckRuns" | "listActionJobs" | "getActionJobLogs" | "getRepo"
   >;
   ciHome?: string;
   /**
@@ -448,9 +461,9 @@ async function wakeJobsFromPull(
 
 export async function cancelLedgerWorkerJobs(opts: {
   store: Pick<ReviewJobStore, "cancelQueuedForIssue" | "clearIssueSkipLatch" | "skipLatches">;
-  // biome-ignore lint/suspicious/noExplicitAny: fresh-evidence reads need the full forge; fakes vary.
   api: Pick<IssueApi, "findStickyIssueComment" | "createIssueComment" | "updateIssueComment"> &
     Partial<HoldStatusApi> &
+    // biome-ignore lint/suspicious/noExplicitAny: fresh-evidence reads need the full forge; fakes vary.
     Record<string, any>;
   owner: string;
   repo: string;
@@ -590,7 +603,9 @@ export async function handleWorkerWebhookEvent(
           return skipped("repository not allowed", logger);
         }
         const decision = await shouldEnqueueTakeoverForOpenedPull({
-          api: deps.api ?? {},
+          // No forge reads happen without `getRepoFile`; the empty fallback keeps
+          // the file-API-less path missing instead of failing the webhook.
+          api: deps.api ?? ({} as never),
           forgeKind: (policy as { forgeKind?: string }).forgeKind ?? "gitea",
           owner,
           repo,

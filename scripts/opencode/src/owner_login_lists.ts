@@ -1,7 +1,24 @@
 import { isNotFoundError } from "./forge_errors.ts";
 import { OWNER_CONFIG_REPO, type OwnerSnapshot } from "./owner_settings.ts";
-import { loadRepoSettings, type RepoSettingsFileApi, type RepoSettingsLoad } from "./repo_settings.ts";
+import {
+  isOwnerFileUnreadableError,
+  loadRepoSettings,
+  type RepoSettingsFileApi,
+  type RepoSettingsLoad,
+} from "./repo_settings.ts";
 import { errorMessage } from "./util/error.ts";
+
+/** Marker matching `repo_settings_owner.ts`: tags a forge throw from the owner-file read. */
+const OWNER_UNREADABLE_MARKER = "__jumiOwnerUnreadable";
+
+function markOwnerUnreadable<T>(err: T): T {
+  try {
+    (err as unknown as Record<string, unknown>)[OWNER_UNREADABLE_MARKER] = true;
+  } catch {
+    // Non-extensible error objects keep identity; callers fall back to `isOwnerFileUnreadableError`.
+  }
+  return err;
+}
 
 /**
  * Owner-level login baselines for the additive lists (`blocking_question_authors`,
@@ -40,10 +57,14 @@ function listsFromLoad(load: RepoSettingsLoad): OwnerLoginLists {
 }
 
 /**
- * Load the owner-file baseline lists for `<owner>/<repo>`. Missing, invalid, or
- * unreadable owner files (or no file-read capability, or an empty owner login) mean
+ * Load the owner-file baseline lists for `<owner>/<repo>`. Missing, invalid,
+ * or unreadable-for-content owner files (or no file-read capability, or an empty owner login) mean
  * "no owner list" (`{}`): the deployment and repository lists still apply. Invalid
- * and unreadable files are logged; a missing file is silent. Never throws.
+ * files are logged; a missing file is silent. A forge error while resolving
+ * `<owner>/jumi-config` or reading its file (not a 404) throws a marked
+ * owner-unreadable error so callers fail closed instead of silently dropping
+ * owner entries (lookup-error vs missing are not conflated). Never returns a
+ * fallback list on a lookup error.
  */
 export async function loadOwnerLoginLists(
   api: RepoSettingsFileApi | undefined | null,
@@ -61,20 +82,19 @@ export async function loadOwnerLoginLists(
       const info = await getRepo.call(api, trimmedOwner, OWNER_CONFIG_REPO);
       ownerRef = info?.default_branch?.trim() ? info.default_branch.trim() : "";
     } catch (err) {
-      if (!isNotFoundError(err)) {
-        log?.(`owner settings unreadable for ${trimmedOwner}/${OWNER_CONFIG_REPO}: ${errorMessage(err)}`);
-      }
-      return {};
+      if (isNotFoundError(err)) return {};
+      log?.(`owner settings unreadable for ${trimmedOwner}/${OWNER_CONFIG_REPO}: ${errorMessage(err)}`);
+      throw markOwnerUnreadable(err);
     }
     if (!ownerRef) return {};
     let load: RepoSettingsLoad;
     try {
       load = await loadRepoSettings(api, trimmedOwner, OWNER_CONFIG_REPO, ownerRef);
     } catch (err) {
-      if (!isNotFoundError(err)) {
-        log?.(`owner settings unreadable for ${trimmedOwner}/${OWNER_CONFIG_REPO}@${ownerRef}: ${errorMessage(err)}`);
-      }
-      return {};
+      if (isNotFoundError(err)) return {};
+      if (isOwnerFileUnreadableError(err)) throw err;
+      log?.(`owner settings unreadable for ${trimmedOwner}/${OWNER_CONFIG_REPO}@${ownerRef}: ${errorMessage(err)}`);
+      throw markOwnerUnreadable(err);
     }
     if (load.state === "invalid") {
       log?.(`owner settings invalid for ${trimmedOwner}/${OWNER_CONFIG_REPO}@${ownerRef}: ${load.error}`);
@@ -83,6 +103,7 @@ export async function loadOwnerLoginLists(
     if (load.state !== "valid") return {};
     return listsFromLoad(load);
   } catch (err) {
+    if (isOwnerFileUnreadableError(err)) throw err;
     log?.(`owner settings unreadable for ${owner}/${OWNER_CONFIG_REPO}: ${errorMessage(err)}`);
     return {};
   }

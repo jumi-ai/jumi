@@ -18,7 +18,7 @@ import {
   wrapJumiPrBody,
 } from "./implement.ts";
 import type { IssueApi, Pull } from "./ports.ts";
-import { loadRepoConventions } from "./repo_settings.ts";
+import { isOwnerFileUnreadableError, loadRepoConventions } from "./repo_settings.ts";
 import type { RunnerStamp } from "./runners.ts";
 import { errorMessage } from "./util/error.ts";
 
@@ -31,7 +31,8 @@ type PrBodyApi = IssueApi & {
  * `JUMI_PR.md` seed (an untouched file counts as no result at
  * `resolveWorkerPrBody` time), and load the repo closing keyword.
  * Fail-open: a forge failure logs and returns undefined guards, preserving
- * the old unguarded fallback. Never throws.
+ * the old unguarded fallback. An owner-file lookup error rethrows instead
+ * of dropping owner entries.
  */
 export async function preparePiWorkerPrSeed(opts: {
   api: IssueApi;
@@ -71,7 +72,8 @@ export async function preparePiWorkerPrSeed(opts: {
       opts.log
     );
     return { prSeed, closingKeyword: conventions.closingKeyword, pr };
-  } catch {
+  } catch (err) {
+    if (isOwnerFileUnreadableError(err)) throw err;
     return { prSeed, closingKeyword: undefined, pr };
   }
 }
@@ -97,7 +99,7 @@ export function buildPiFirstPrBody(opts: {
   );
 }
 
-/** Repo closing keyword for a Pi first-open (fail-open default Fixes, never throws). */
+/** Repo closing keyword for a Pi first-open (fail-open default Fixes; an owner-file lookup error rethrows). */
 export async function loadPiImplementClosingKeyword(opts: {
   api: IssueApi;
   owner: string;
@@ -114,7 +116,8 @@ export async function loadPiImplementClosingKeyword(opts: {
       opts.log
     );
     return conventions.closingKeyword;
-  } catch {
+  } catch (err) {
+    if (isOwnerFileUnreadableError(err)) throw err;
     return undefined;
   }
 }

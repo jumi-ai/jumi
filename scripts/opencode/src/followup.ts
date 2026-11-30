@@ -2193,6 +2193,8 @@ export async function implementFollowUp(
         path: string,
         ref: string
       ) => Promise<{ found: boolean; content?: string }>;
+      /** Owner-file branch lookup: required for `<owner>/jumi-config` inheritance in the settings read. */
+      getRepo?: (owner: string, repo: string) => Promise<{ default_branch?: string }>;
     };
     if (!ref || typeof fileApi.getRepoFile !== "function") {
       settingsSnapshot = { state: "no-branch" };

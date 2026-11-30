@@ -51,6 +51,7 @@ import {
   effectiveLeaseMs,
   effectiveReviewBudget,
   effectiveTimeoutMsForKind,
+  isOwnerFileUnreadableError,
   isReviewDraftsEnabled,
   loadDefaultBranchSettings,
   loadReviewDraftsEnabled,
@@ -147,7 +148,7 @@ export interface FetchHandlerDeps {
   getPR?: ReviewApi["getPR"];
   worker?: HandleWorkerWebhookDeps;
   /** Full forge for router-side CI gating (pending -> waiting, not dispatchable). */
-  ciApi?: Pick<ReviewApi, "listCommitStatuses" | "listCheckRuns" | "listActionJobs" | "getActionJobLogs">;
+  ciApi?: Pick<ReviewApi, "listCommitStatuses" | "listCheckRuns" | "listActionJobs" | "getActionJobLogs" | "getRepo">;
   /** HOME for CI latch reads (defaults to config.home). */
   ciHome?: string;
   /** Replay guard for delivery IDs. Defaults to a handler-local LRU. */
@@ -566,12 +567,21 @@ export function createFetchHandler(config: ServiceConfig, deps: FetchHandlerDeps
                     p: string,
                     ref: string
                   ) => Promise<{ found: boolean; content?: string }>;
+                  /**
+                   * Owner-file branch lookup: required for `<owner>/.jumi`
+                   * inheritance. Without it the read fails closed instead of
+                   * silently skipping owner inheritance.
+                   */
+                  getRepo(o: string, r: string): Promise<{ default_branch?: string }>;
                 }
               | undefined;
             if (draftOwner && draftRepo && draftsApi && typeof draftsApi.getRepoFile === "function") {
               reviewDrafts = await loadReviewDraftsEnabled(draftsApi, draftOwner, draftRepo, defaultBranch, logger);
             }
-          } catch {
+          } catch (err) {
+            // An owner-file lookup error fails closed instead of silently
+            // treating drafts as skippable with deployment-only values.
+            if (isOwnerFileUnreadableError(err)) throw err;
             reviewDrafts = false;
           }
           const validation = validateWebhookPayload(
@@ -820,6 +830,10 @@ export function createFetchHandler(config: ServiceConfig, deps: FetchHandlerDeps
           if (isQueueUnavailable(err)) {
             logger(`queue unavailable: ${err.message}`);
             return json(503, { error: "queue unavailable" });
+          }
+          if (isOwnerFileUnreadableError(err)) {
+            logger(`owner settings unreadable: ${errorMessage(err)}`);
+            return json(500, { error: "owner settings unreadable" });
           }
           logger(`invalid webhook payload: ${errorMessage(err)}`);
           return json(400, { error: "invalid webhook payload" });
@@ -1351,15 +1365,20 @@ export async function processEngineTick(
   // Repository mode is read when the job starts so a change on the default
   // branch applies to the next job without a restart; a running job finishes.
   // Off mode starts no job of any kind and posts no status: settle the row as
-  // skipped before any runner, CI look, or status call. The lookup never
-  // throws (fail-open to review); settle failures below propagate to the
-  // tick error handling instead of silently running the gated job.
+  // skipped before any runner, CI look, or status call. The lookup fails open
+  // to review, except an owner-file lookup error which denies (`off`); settle
+  // failures below propagate to the tick error handling instead of silently
+  // running the gated job.
   let mode: string = "full";
   try {
     mode = await resolveRepoMode(api, row.owner, row.repo, logger);
-  } catch {
-    // Fail-open: an unexpected mode-gate failure still reviews.
-    mode = "full";
+  } catch (modeErr) {
+    // Fail-open: an unexpected mode-gate failure still reviews — except an
+    // owner-file lookup error, which denies (`off`) so a 500/429 on
+    // `<owner>/jumi-config` never widens access by dropping owner narrowing.
+    const { isOwnerFileUnreadableError } = await import("./repo_settings.ts");
+    if (isOwnerFileUnreadableError(modeErr)) mode = "off";
+    else mode = "full";
   }
   if (mode === "off") {
     await store.markPublished(row.id, leasedBy, { state: "skipped", reason: REPO_MODE_OFF_REASON });

@@ -18,8 +18,16 @@ import {
   verifyTaskNote,
 } from "../src/repo_verify.ts";
 
+/**
+ * Owner-repo lookup reporting no `<owner>/.jumi` repo (404): the owner file
+ * is missing, so these settings tests exercise repo-only behavior.
+ */
+function noOwnerRepo(): Promise<{ default_branch?: string }> {
+  throw new Error("Gitea API GET https://example.invalid/api/v1/repos/owner/.jumi → 404: not found");
+}
+
 async function validLoad(content: string) {
-  const api = { getRepoFile: async () => ({ found: true, content }) };
+  const api = { getRepo: noOwnerRepo, getRepoFile: async () => ({ found: true, content }) };
   return loadRepoSettings(api, "owner", "repo", "main");
 }
 

@@ -10,6 +10,15 @@ import {
   type RepoSettingsLoad,
   resolveSetupTimeoutMaxMs,
 } from "../src/repo_settings.ts";
+
+/**
+ * Owner-repo lookup reporting no `<owner>/.jumi` repo (404): the owner file
+ * is missing, so these settings tests exercise repo-only behavior.
+ */
+function noOwnerRepo(): Promise<{ default_branch?: string }> {
+  throw new Error("Gitea API GET https://example.invalid/api/v1/repos/owner/.jumi → 404: not found");
+}
+
 import {
   type RepoSetupRunScript,
   runRepoSetupForJob,
@@ -38,7 +47,7 @@ afterEach(() => {
 });
 
 async function validLoad(content: string): Promise<RepoSettingsLoad> {
-  const api = { getRepoFile: async () => ({ found: true, content }) };
+  const api = { getRepo: noOwnerRepo, getRepoFile: async () => ({ found: true, content }) };
   return loadRepoSettings(api, "owner", "repo", "main");
 }
 
@@ -271,6 +280,7 @@ describe("runRepoSetupForJob clean-tree check", () => {
 
 describe("runRepoSetupForKind", () => {
   const api = (content: string) => ({
+    getRepo: noOwnerRepo,
     getRepoFile: async () => ({ found: true, content }),
   });
 
@@ -510,7 +520,7 @@ describe("review setup sandbox wrapping (unit)", () => {
 
   test("sandbox-unavailable follows onFailure: continue hides the reason, fail surfaces it", async () => {
     setReviewSandboxProbeForTests({ available: false, reason: "unit-test no Landlock" });
-    const api = (content: string) => ({ getRepoFile: async () => ({ found: true, content }) });
+    const api = (content: string) => ({ getRepo: noOwnerRepo, getRepoFile: async () => ({ found: true, content }) });
     const { git: cgit } = stubGit([""]);
     const continued = await runRepoSetupForKind({
       api: api("setup:\n  run: echo hi\n"),
@@ -898,7 +908,7 @@ describe("review setup read-only git proxy", () => {
     expect(refused.failureReason).toContain("missing git credential");
     expect(spawned).toBe(0);
 
-    const api = (content: string) => ({ getRepoFile: async () => ({ found: true, content }) });
+    const api = (content: string) => ({ getRepo: noOwnerRepo, getRepoFile: async () => ({ found: true, content }) });
     const { git: cgit } = stubGit([""]);
     const continued = await runRepoSetupForKind({
       api: api("setup:\n  run: echo hi\n"),
@@ -1163,6 +1173,7 @@ describe("review setup sandbox red-team (real wrapper)", () => {
         const gitEnv = { PATH: process.env.PATH };
         const run = `set +e\nsh ./evil.sh\nrc1=$?\nnpm install --package-lock=false --ignore-scripts=false --no-audit --no-fund\nrc2=$?\necho "script=$rc1 npm=$rc2"\nexit 1`;
         const api = (onFailure: string) => ({
+          getRepo: noOwnerRepo,
           getRepoFile: async () => ({
             found: true,
             content: `setup:\n  run: |\n    ${run.split("\n").join("\n    ")}\n  on_failure: ${onFailure}\n`,

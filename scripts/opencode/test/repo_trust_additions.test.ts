@@ -14,11 +14,16 @@ import { maybeTakeoverPr } from "../src/takeover.ts";
 
 function repoFileApi(content: string | undefined, opts?: { throw?: Error }) {
   return {
-    getRepoFile: async () => {
+    // Owner inheritance (merged `<owner>/.jumi` read) needs the branch
+    // lookup; the owner repository is absent here so only the repository
+    // file applies.
+    getRepoFile: async (_o: string, r: string) => {
+      if (r === "jumi-config" || r === ".jumi") return { found: false };
       if (opts?.throw) throw opts.throw;
       if (content === undefined) return { found: false };
       return { found: true, content };
     },
+    getRepo: async () => ({ default_branch: "main" }),
   };
 }
 
@@ -178,7 +183,11 @@ describe("additional_trusted_senders effective list", () => {
 describe("additional_trusted_senders at all four uses", () => {
   function fourUseApi(fileContent: string, permission: string) {
     return {
-      getRepoFile: async () => ({ found: true, content: fileContent }),
+      getRepoFile: async (_o: string, r: string) => {
+        if (r === "jumi-config" || r === ".jumi") return { found: false };
+        return { found: true, content: fileContent };
+      },
+      getRepo: async () => ({ default_branch: "main" }),
       getCollaboratorPermission: async () => ({ permission, role_name: permission }),
       getIssue: async () => ({ state: "open" }),
       addIssueLabel: async () => undefined,
@@ -292,7 +301,11 @@ describe("additional_trusted_senders at all four uses", () => {
   test("no base: takeover falls back to write access with one note", async () => {
     const notes: string[] = [];
     const readApi = {
-      getRepoFile: async () => ({ found: true, content: "additional_trusted_senders:\n  - repo-bot\n" }),
+      getRepoFile: async (_o: string, r: string) => {
+        if (r === "jumi-config" || r === ".jumi") return { found: false };
+        return { found: true, content: "additional_trusted_senders:\n  - repo-bot\n" };
+      },
+      getRepo: async () => ({ default_branch: "main" }),
       getCollaboratorPermission: async () => ({ permission: "read", role_name: "read" }),
       addIssueLabel: async () => undefined,
       findStickyIssueComment: async () => undefined,
@@ -305,10 +318,13 @@ describe("additional_trusted_senders at all four uses", () => {
     };
     const apiWithTakeover = {
       ...readApi,
-      getRepoFile: async () => ({
-        found: true,
-        content: "takeover_authors:\n  - repo-bot\nadditional_trusted_senders:\n  - repo-bot\n",
-      }),
+      getRepoFile: async (_o: string, r: string) => {
+        if (r === "jumi-config" || r === ".jumi") return { found: false };
+        return {
+          found: true,
+          content: "takeover_authors:\n  - repo-bot\nadditional_trusted_senders:\n  - repo-bot\n",
+        };
+      },
     };
     const refused = await maybeTakeoverPr({
       api: apiWithTakeover as never,

@@ -31,7 +31,7 @@ export type MaintainerHoldReleaseApi = Pick<
   Partial<Pick<PermissionApi, "getAppPermissions">> &
   Pick<
     import("./gitea_issues.ts").IssueApi,
-    "getPR" | "listIssueComments" | "listPullReviews" | "listPullReviewComments" | "getRepoFile"
+    "getRepo" | "getPR" | "listIssueComments" | "listPullReviews" | "listPullReviewComments" | "getRepoFile"
   >;
 
 export type MaintainerHoldReleaseOutcome =
