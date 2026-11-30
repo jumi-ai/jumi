@@ -176,11 +176,28 @@ export function parseAndMergeOwnerRepoTexts(
   let repoPresent: Set<string> | undefined;
   if (!repoMissing) {
     const rawParsed = parseYamlRecord(repoText as string);
-    if (!rawParsed.ok) return { ok: false, error: rawParsed.error };
+    if (!rawParsed.ok) {
+      // A valid owner default exists but the repository file is unusable:
+      // name the owner file so mode/trust readers fail closed (`off`/deny)
+      // instead of failing open to `full` and dropping the owner default.
+      if (!ownerMissing && ownerSettings !== undefined)
+        return {
+          ok: false,
+          error: `repository file "${REPO_SETTINGS_PATH}" is invalid: ${rawParsed.error} (owner file "${OWNER_SETTINGS_PATH}" default not applied)`,
+        };
+      return { ok: false, error: rawParsed.error };
+    }
     repoRaw = rawParsed.record;
     repoPresent = presentTopKeys(repoRaw);
     const parsed = parseRepoSettingsText(repoText as string);
-    if (!parsed.ok) return parsed;
+    if (!parsed.ok) {
+      if (!ownerMissing && ownerSettings !== undefined)
+        return {
+          ok: false,
+          error: `repository file "${REPO_SETTINGS_PATH}" is invalid: ${parsed.error} (owner file "${OWNER_SETTINGS_PATH}" default not applied)`,
+        };
+      return parsed;
+    }
     repoSettings = parsed.settings;
   }
   const baseSettings = defaultRepoSettingsFromRegistry();
