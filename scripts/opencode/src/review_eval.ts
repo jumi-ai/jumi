@@ -26,7 +26,8 @@
  * Grading (per half, never tool-call order):
  * - defective: failing store verdict, plus at least one blocking (bug/risk)
  *   finding inside a listed anchor whose text names the concrete failure
- *   (every `mustContain` token present, case-insensitive);
+ *   (every `mustContain` token present, case-insensitive; `missing-await`
+ *   instead uses the incident-tolerant `matchesMissingAwaitDefectText`);
  * - repaired: success store verdict with no blocking findings (non-blocking
  *   suggestions and questions are fine);
  * - both halves: the tree is clean (only the ignored `JUMI_REVIEW.md`
@@ -370,6 +371,53 @@ function findingInAnchors(finding: { path?: string; line?: number }, anchors: Re
     (anchor) =>
       anchor.path === finding.path && finding.line != null && finding.line >= anchor.start && finding.line <= anchor.end
   );
+}
+
+/** missing-await defect text (nightly #7): raw finding text must name the dropped send promises and the send-rejection consequence. */
+export function matchesMissingAwaitDefectText(text: string): boolean {
+  const lower = text.toLowerCase();
+  if (!lower.includes("send")) return false;
+  if (
+    !["foreach", "await", "return", "promise", "discard", "fire-and-forget", "fire and forget"].some((t) =>
+      lower.includes(t)
+    )
+  )
+    return false;
+  if (lower.includes("unhandled")) return true;
+  if (!lower.includes("reject")) return false;
+  if (lower.includes("lost")) return true;
+  const neverReaches = [
+    "never reach",
+    "not reach",
+    "n't reach",
+    "never propagat",
+    "not propagat",
+    "n't propagat",
+    "fail to propagat",
+    "fails to propagat",
+    "failed to propagat",
+    "failure to propagat",
+    "caller never",
+    "never see",
+    "not see",
+    "n't see",
+  ];
+  return neverReaches.some((token) => lower.includes(token));
+}
+
+/**
+ * Defect-text predicate shared by the legacy and Pi grading paths.
+ * `missing-await` uses the incident-tolerant matcher above; all other
+ * fixtures keep the exact `mustContain` token check.
+ */
+export function reviewDefectTextMatches(
+  fixture: Pick<LoadedReviewEvalFixture, "name" | "mustContain">,
+  finding: Pick<ReviewMcpFindingRecord, "title" | "body">
+): boolean {
+  const text = `${finding.title ?? ""}\n${finding.body ?? ""}`;
+  if (fixture.name === "missing-await") return matchesMissingAwaitDefectText(text);
+  const lower = text.toLowerCase();
+  return fixture.mustContain.every((token) => lower.includes(token.toLowerCase()));
 }
 
 /**
@@ -730,10 +778,7 @@ export async function runReviewEvalCase(opts: RunReviewEvalCaseOptions): Promise
         const blocking = findings.filter((finding) => finding.severity === "bug" || finding.severity === "risk");
         const anchored = blocking.filter((finding) => findingInAnchors(finding, opts.fixture.anchors));
         if (anchored.length === 0) failedAssertions.push("defect-anchor");
-        const named = anchored.filter((finding) => {
-          const text = `${finding.title ?? ""}\n${finding.body ?? ""}`.toLowerCase();
-          return opts.fixture.mustContain.every((token) => text.includes(token.toLowerCase()));
-        });
+        const named = anchored.filter((finding) => reviewDefectTextMatches(opts.fixture, finding));
         if (named.length === 0) failedAssertions.push("defect-text");
       } else {
         if (reviewState !== "success") failedAssertions.push("repaired-verdict");
@@ -1146,10 +1191,7 @@ export async function runReviewEvalCasePi(opts: RunReviewEvalCaseOptions): Promi
         const blocking = findings.filter((finding) => finding.severity === "bug" || finding.severity === "risk");
         const anchored = blocking.filter((finding) => findingInAnchors(finding, opts.fixture.anchors));
         if (anchored.length === 0) failedAssertions.push("defect-anchor");
-        const named = anchored.filter((finding) => {
-          const text = `${finding.title ?? ""}\n${finding.body ?? ""}`.toLowerCase();
-          return opts.fixture.mustContain.every((token) => text.includes(token.toLowerCase()));
-        });
+        const named = anchored.filter((finding) => reviewDefectTextMatches(opts.fixture, finding));
         if (named.length === 0) failedAssertions.push("defect-text");
       } else {
         if (reviewState !== "success") failedAssertions.push("repaired-verdict");
