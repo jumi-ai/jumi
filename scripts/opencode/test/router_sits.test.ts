@@ -163,12 +163,8 @@ describe("router sit list cap", () => {
     await pg.markPullClosed("Acme", "Demo", 892);
     await pg.isPullClosed("acme", "demo", 892);
     await pg.clearPullClosed("ACME", "DEMO", 892);
-    const sitQueries = queries.filter(
-      (q) => q.includes("FROM router_sits") && q.includes("number = $3")
-    );
-    const closedQueries = queries.filter(
-      (q) => q.includes("closed_pulls") && q.includes("number = $3")
-    );
+    const sitQueries = queries.filter((q) => q.includes("FROM router_sits") && q.includes("number = $3"));
+    const closedQueries = queries.filter((q) => q.includes("closed_pulls") && q.includes("number = $3"));
     expect(sitQueries.length).toBeGreaterThan(0);
     expect(closedQueries.length).toBeGreaterThan(0);
     for (const q of [...sitQueries, ...closedQueries]) {

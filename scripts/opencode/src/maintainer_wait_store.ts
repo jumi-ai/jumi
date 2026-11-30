@@ -299,12 +299,7 @@ export async function pgRememberSitRow(
 }
 
 /** Upsert one `closed_pulls` marker matched case-insensitively. */
-export async function pgMarkPullClosedRow(
-  sql: SqlClient,
-  owner: string,
-  repo: string,
-  number: number
-): Promise<void> {
+export async function pgMarkPullClosedRow(sql: SqlClient, owner: string, repo: string, number: number): Promise<void> {
   try {
     const existing = asRows<{ one: unknown }>(
       await sql.unsafe(

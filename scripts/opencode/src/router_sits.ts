@@ -439,9 +439,7 @@ export class PgRouterSitStore implements RouterSitStore {
       }
       // Legacy cross-case duplicates collapse to one folded entry, matching
       // the single entry Memory keeps for the same pair.
-      return capSitList(
-        MW.dedupeByKey(out, (row) => MW.foldedLedgerKey(row.owner, row.repo, row.number))
-      );
+      return capSitList(MW.dedupeByKey(out, (row) => MW.foldedLedgerKey(row.owner, row.repo, row.number)));
     } catch (err) {
       wrapSqlError(err);
     }
