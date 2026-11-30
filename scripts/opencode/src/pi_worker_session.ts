@@ -27,13 +27,6 @@ import {
 } from "./pi_profiles.ts";
 import { buildPiSessionEnv, createGuardedPiReadTool } from "./pi_review.ts";
 import {
-  allowUnsandboxedReviews,
-  ensureSandboxedShellHome,
-  findReviewEnvViolations,
-  resolveWorktreeGitDirsSync,
-  reviewSandboxWrapperPath,
-} from "./review_sandbox.ts";
-import {
   assertPiWorkerSandboxAvailable,
   buildPiWorkerScope,
   createGuardedPiWorkerBashTool,
@@ -42,12 +35,19 @@ import {
   createPiWorkerCustomTools,
   createPiWorkerSettings,
   createTrustedPiWorkerResourceLoader,
-  parentGitDiff,
   PI_WORKER_TOOLS_BY_INTENT,
-  piWorkerToolsForIntent,
   type PiWorkerAttemptOptions,
   type PiWorkerToolCallRecord,
+  parentGitDiff,
+  piWorkerToolsForIntent,
 } from "./pi_worker.ts";
+import {
+  allowUnsandboxedReviews,
+  ensureSandboxedShellHome,
+  findReviewEnvViolations,
+  resolveWorktreeGitDirsSync,
+  reviewSandboxWrapperPath,
+} from "./review_sandbox.ts";
 
 export interface PiWorkerSessionHandle {
   readonly toolCalls: PiWorkerToolCallRecord[];

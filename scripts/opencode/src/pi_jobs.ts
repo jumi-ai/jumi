@@ -115,7 +115,6 @@ import {
 } from "./pi_pr_body.ts";
 import { runPiReviewAttempt } from "./pi_review.ts";
 import { loadPiReviewBaseInstructions } from "./pi_review_instructions.ts";
-import type { PiWorkerIntent } from "./pi_worker.ts";
 import {
   appendPiVerifyNote,
   buildPiWorkerPromptWithVerify,
@@ -123,6 +122,7 @@ import {
   loadPiVerifyForJob,
   withPiVerifyDescription,
 } from "./pi_verify_job.ts";
+import type { PiWorkerIntent } from "./pi_worker.ts";
 import type { IssueApi, Pull, ReviewApi } from "./ports.ts";
 import { decideQuotaRetry, type QuotaWaitDecision, QuotaWaitError } from "./quota.ts";
 import type { CiGateWait } from "./repo_settings.ts";
@@ -1331,17 +1331,19 @@ export async function runPiWorkerJob(
   const taskFile = await stagePiWorkerTaskFile(workdir, opts.kind, opts, log);
   // Repository verify (jumi#1110): same trust/default-branch contract as legacy.
   const loadedVerify = await loadPiVerifyForJob({
-    api: opts.api, owner: opts.owner, repo: opts.repo, defaultBranch: opts.defaultBranch,
-    kind: opts.kind, verifyEnabled: opts.verifyEnabled, verifyTimeoutMaxMs: opts.verifyTimeoutMaxMs,
-    verifyAttemptsMax: opts.verifyAttemptsMax, seamWorkdir, log,
+    api: opts.api,
+    owner: opts.owner,
+    repo: opts.repo,
+    defaultBranch: opts.defaultBranch,
+    kind: opts.kind,
+    verifyEnabled: opts.verifyEnabled,
+    verifyTimeoutMaxMs: opts.verifyTimeoutMaxMs,
+    verifyAttemptsMax: opts.verifyAttemptsMax,
+    seamWorkdir,
+    log,
   });
   const workerPrompt = buildPiWorkerPromptWithVerify(
-    piWorkerPrompt(
-      opts.kind,
-      opts,
-      ...(opts.kind === "follow-up" ? [followUpFeedback] : [undefined]),
-      taskFile
-    ),
+    piWorkerPrompt(opts.kind, opts, ...(opts.kind === "follow-up" ? [followUpFeedback] : [undefined]), taskFile),
     loadedVerify
   );
   // Verify outcome captured inside the hop while the Pi session is alive.
@@ -1387,12 +1389,23 @@ export async function runPiWorkerJob(
       invoke: async (route, ctx) => {
         const deps = await depsForRoute(route, ctx.sessionId, opts.seams);
         const invoked = await invokePiWorkerWithVerify({
-          workdir, store, intent, kind: opts.kind, workerPrompt, deps, sandboxProbe: sandboxProbeOf(opts.seams),
+          workdir,
+          store,
+          intent,
+          kind: opts.kind,
+          workerPrompt,
+          deps,
+          sandboxProbe: sandboxProbeOf(opts.seams),
           ...(opts.abortSignal ? { abortSignal: opts.abortSignal } : {}),
           timeoutMs: opts.timeoutMs ?? opts.config.opencodeTimeoutMs ?? 60 * 60 * 1000,
-          logger: log, routeName: route.name, activeVerify: loadedVerify?.verify,
-          verifyTimeoutMs: loadedVerify?.timeoutMs ?? 0, verifyAttempts: loadedVerify?.attempts ?? 0,
-          seamWorkdir, verifyRunScript: opts.seams?.verifyRunScript, log,
+          logger: log,
+          routeName: route.name,
+          activeVerify: loadedVerify?.verify,
+          verifyTimeoutMs: loadedVerify?.timeoutMs ?? 0,
+          verifyAttempts: loadedVerify?.attempts ?? 0,
+          seamWorkdir,
+          verifyRunScript: opts.seams?.verifyRunScript,
+          log,
         });
         if (invoked.verifyNote !== undefined) piVerifyNote = invoked.verifyNote;
         if (invoked.quotaSkip !== undefined) piVerifyQuotaSkip = invoked.quotaSkip;

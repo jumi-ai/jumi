@@ -10,29 +10,24 @@
  */
 
 import { EngineFailedError } from "./engine.ts";
+import { piSessionToAdapterResult } from "./pi_jobs.ts";
+import { classifyPiProviderOutcome, type PiAdapterResult, type PiProviderOutcome } from "./pi_profiles.ts";
+import type { PiWorkerIntent } from "./pi_worker.ts";
 import { startPiWorkerSession } from "./pi_worker_session.ts";
-import {
-  classifyPiProviderOutcome,
-  type PiAdapterResult,
-  type PiProviderOutcome,
-  type PiResolvedRoute,
-} from "./pi_profiles.ts";
+import { loadDefaultBranchSettings } from "./repo_settings.ts";
 import {
   effectiveVerifyAttempts,
   effectiveVerifyTimeoutMs,
   isVerifyEnabled,
+  type RepoVerify,
+  type RepoVerifyRunScript,
   resolveVerifyAttemptsMax,
   resolveVerifyTimeoutMaxMs,
   runVerifyToPush,
   verifyForKind,
   verifyTaskNote,
-  type RepoVerify,
-  type RepoVerifyRunScript,
 } from "./repo_verify.ts";
-import { loadDefaultBranchSettings } from "./repo_settings.ts";
 import type { WorkerResultStore } from "./worker_mcp.ts";
-import type { PiWorkerIntent } from "./pi_worker.ts";
-import { piSessionToAdapterResult } from "./pi_jobs.ts";
 
 export interface PiVerifyLoad {
   verify: RepoVerify;
@@ -175,7 +170,8 @@ export async function invokePiWorkerWithVerify(opts: {
     );
   }
   const observed = await handle.observe();
-  const skipNow = opts.store.getSkipReason() ?? (opts.intent === "follow-up" ? opts.store.getNoChangesReason() : undefined);
+  const skipNow =
+    opts.store.getSkipReason() ?? (opts.intent === "follow-up" ? opts.store.getNoChangesReason() : undefined);
   const blockedNow = opts.store.getBlockedOn();
   let complete = false;
   if (opts.intent === "follow-up" && opts.store.getNoChangesReason() && !observed.dirty) complete = true;
@@ -221,8 +217,7 @@ export async function invokePiWorkerWithVerify(opts: {
         if (resumed.timedOut) throw new EngineFailedError("pi worker resume timed out", false);
         const classified = classifyPiProviderOutcome(resumed.provider, Date.now());
         if ((classified as { kind: string }).kind === "quota") {
-          const reason =
-            (classified as { message?: string }).message ?? resumed.provider.errorMessage ?? "quota";
+          const reason = (classified as { message?: string }).message ?? resumed.provider.errorMessage ?? "quota";
           return { status: "skipped" as const, reason: String(reason).slice(0, 500) };
         }
         if ((classified as { kind: string }).kind === "cancelled")
@@ -280,5 +275,3 @@ export function withPiVerifyDescription(
   if (raw) return `${raw}\n\n${note}\n`;
   return note;
 }
-
-export type { PiResolvedRoute };
