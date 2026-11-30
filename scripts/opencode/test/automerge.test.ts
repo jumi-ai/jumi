@@ -482,6 +482,7 @@ describe("automerge gate", () => {
       log: () => undefined,
     });
     expect(result).toEqual({ scheduled: true });
+    // Repository read plus the owner-default read (`<owner>/jumi-config`).
     expect(api.calls).toEqual([
       "getPRFiles",
       "getRepoFile",

@@ -422,6 +422,14 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
     await persistPi({ kind: "skip", reason: PR_AUTHOR_CANNOT_PUSH });
     return { status: "skipped", reason: PR_AUTHOR_CANNOT_PUSH };
   }
+  // Merge-conflict deferral (jumi#1099): a confirmed conflict skips the Pi
+  // session even when CI is green or the no-CI fallback would otherwise run.
+  if (pr.mergeable === false) {
+    const { MERGE_CONFLICT_WAIT_REASON } = await import("./review_conflict.ts");
+    log(`${opts.owner}/${opts.repo}#${opts.prNumber} skipped: ${MERGE_CONFLICT_WAIT_REASON}`);
+    await persistPi({ kind: "skip", reason: MERGE_CONFLICT_WAIT_REASON });
+    return { status: "skipped", reason: MERGE_CONFLICT_WAIT_REASON };
+  }
   // Route chain and data scope gate before any CI wait or session: private,
   // non-public, or unreadable visibility refuses with a clear reason and
   // zero requests sent to the provider, and no legacy runner spawns.

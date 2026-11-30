@@ -1,3 +1,8 @@
+import { logDiagnostic } from "./diagnostics.ts";
+import { isNotFoundError } from "./forge_errors.ts";
+import { parseRepoSettingsText, REPO_SETTINGS_PATH } from "./repo_settings.ts";
+import { errorMessage } from "./util/error.ts";
+
 /**
  * Owner-level settings: `<owner>/jumi-config` `.jumi.yml` on that
  * repository's default branch.
@@ -16,17 +21,15 @@
  * organization and a user account. Same format, parser, and key names as
  * the repository file.
  *
- * Owner-forbidden keys (describe one codebase): `setup`, `verify`,
- * `conflict_regenerate`, `review_exclude`. An owner file containing any of
- * them is invalid and the reason names the key.
+ * Owner-forbidden keys: `setup`, `verify`, `conflict_regenerate`,
+ * `review_exclude` (describe one codebase), and `additional_trusted_senders`
+ * (repository-only: the owner file sets the base list, never the additions).
+ * An owner file containing any of them is invalid and the reason names the key.
+ * The list itself lives in `repo_settings_trust.ts` (single source of truth)
+ * and is re-exported here.
  *
  * States: missing | valid | invalid | unreadable. See `OwnerSnapshot`.
  */
-
-import { logDiagnostic } from "./diagnostics.ts";
-import { isNotFoundError } from "./forge_errors.ts";
-import { parseRepoSettingsText, REPO_SETTINGS_PATH } from "./repo_settings.ts";
-import { errorMessage } from "./util/error.ts";
 
 /** Config repository name every owner carries its shared file in. */
 export const OWNER_CONFIG_REPO = "jumi-config";
@@ -37,8 +40,10 @@ export const OWNER_SETTINGS_PATH = REPO_SETTINGS_PATH;
 /** Deployment setting listing owners that must have a readable owner file. */
 export const OWNER_REQUIRED_ENV = "JUMI_CONFIG_REQUIRED_OWNERS";
 
-/** Keys the owner file may not set: they describe one codebase. */
-export const OWNER_DISALLOWED_KEYS = ["setup", "verify", "conflict_regenerate", "review_exclude"] as const;
+/** Keys the owner file may not set: they describe one codebase, plus the repository-only additions key. Single source of truth in `repo_settings_trust.ts`. */
+import { OWNER_DISALLOWED_KEYS } from "./repo_settings_trust.ts";
+
+export { OWNER_DISALLOWED_KEYS };
 
 /** Parsed owner settings: same shape as the repository settings when valid. */
 export type OwnerSnapshot =
@@ -54,10 +59,10 @@ export type OwnerParse = { ok: true; settings: Record<string, unknown> } | { ok:
 
 /**
  * Parse owner file text. Same parser as the repository file plus the
- * owner-file rules: `setup`, `verify`, `conflict_regenerate`, and
- * `review_exclude` are invalid and the reason names the key. Parse errors,
- * unknown keys, wrong types, and cross-field rule failures inside the file
- * are invalid with the repository parser's error.
+ * owner-file rules: every `OWNER_DISALLOWED_KEYS` entry is invalid and the
+ * reason names the key. Parse errors, unknown keys, wrong types, and
+ * cross-field rule failures inside the file are invalid with the repository
+ * parser's error.
  */
 export function parseOwnerSettingsText(text: string): OwnerParse {
   let raw: unknown;
