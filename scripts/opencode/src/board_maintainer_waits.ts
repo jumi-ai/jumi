@@ -4,8 +4,11 @@
  * Split from `board.ts` to keep the file-size ratchet green. All helpers
  * are forge-free and bounded: one ledger read per board row at most, no
  * polling, no per-render forge reads. Legacy rows without explicit PR
- * identity stay visible as unverified; never inferred.
+ * identity stay visible as unverified; never inferred. The legacy retire
+ * below is the one place that performs a bounded forge read (one getPR),
+ * gated on conclusive staleness before any ledger delete.
  */
+import { verifyLegacyMaintainerWait } from "./maintainer_wait_verify.ts";
 
 const UNVERIFIED_WAIT_MESSAGE = "Unverified wait: no explicit PR identity. Verify on the forge before retiring.";
 
@@ -164,9 +167,22 @@ export interface StaleRetireDeps {
 }
 
 export type StaleRetireResult = "not-retireable" | "blocked" | "unavailable" | { effect: string };
+
+/** Bounded forge surface for legacy retire verification: one getPR read. */
+export interface StaleRetireForge {
+  getPR?(owner: string, repo: string, number: number): Promise<{ state?: string; merged?: boolean } | undefined | null>;
+  listCommitStatuses?(
+    owner: string,
+    repo: string,
+    sha: string
+  ): Promise<Array<{ context?: string; state?: string; status?: string; description?: string }>>;
+}
 /**
  * Narrowly scoped retire for an already-stale legacy wait. Verified
- * PR-backed waits are never retireable here.
+ * PR-backed waits are never retireable here. A legacy row is cleared only
+ * after bounded forge verification reports conclusive staleness
+ * (closed/merged, or status-success); open, ambiguous, and unverified rows
+ * stay visible, and a missing forge read never clears a live wait.
  */
 export async function retireStaleBoardWait(
   sits: StaleRetireDeps,
@@ -174,7 +190,8 @@ export async function retireStaleBoardWait(
   repo: string,
   number: number,
   reason: string,
-  logger: (message: string) => void
+  logger: (message: string) => void,
+  forge?: StaleRetireForge
 ): Promise<StaleRetireResult> {
   if (reason !== "waiting-maintainer" && reason !== "shared-ci-wait") return "not-retireable";
   // Verified PR-backed waits are never retireable here, regardless of the
@@ -183,8 +200,20 @@ export async function retireStaleBoardWait(
   try {
     if (await sits.getMaintainerWait?.(owner, repo, number)) return "blocked";
   } catch {
-    // Missing table reads as legacy: allow the retire.
+    // Missing table reads as legacy, but the forge proof below is still required.
   }
+  // Require conclusive forge evidence before any ledger delete. A legacy
+  // row has no stored head SHA, so without a forge getPR (closed/merged)
+  // there is no stale proof and the live wait must stay visible.
+  let verdict: { stale: boolean; reason: string } | undefined;
+  try {
+    if (!forge || typeof forge.getPR !== "function") return "blocked";
+    verdict = await verifyLegacyMaintainerWait(forge, owner, repo, number);
+  } catch {
+    return "blocked";
+  }
+  if (verdict?.stale !== true) return "blocked";
+  const staleReason = verdict.reason;
   try {
     if (typeof sits.clear !== "function") return "unavailable";
     await sits.clear(owner, repo, number);
@@ -201,5 +230,5 @@ export async function retireStaleBoardWait(
       // Best-effort.
     }
   }
-  return { effect: "Remove this stale wait row only (verified out-of-band)" };
+  return { effect: `Remove this stale wait row only (verified ${staleReason})` };
 }

@@ -10,7 +10,6 @@ import {
 import {
   applyMaintainerWaitDecoration,
   loadMaintainerWaitIndex,
-  maintainerWaitSitHref,
   retireStaleBoardWait,
   shouldSuppressBoardSit,
 } from "./board_maintainer_waits.ts";
@@ -1496,7 +1495,9 @@ function forgeHref(item, data) {
   if (!base) return null;
   const forge = forgeOf(item, data);
   if (item.kind === "sit") {
-    return maintainerWaitSitHref({ reason: item.reason, unverified: item.unverified, isPull: item.isPull, forge, base, owner: item.owner, repo: item.repo, number: item.number });
+    if (item.reason !== "waiting-maintainer" || item.unverified === true || item.isPull !== true) return null;
+    const path = forge === "github" ? "pull" : "pulls";
+    return base + "/" + encodeURIComponent(item.owner) + "/" + encodeURIComponent(item.repo) + "/" + path + "/" + item.number;
   }
   const path = item.kind === "review" ? (forge === "github" ? "pull" : "pulls") : "issues";
   return base + "/" + encodeURIComponent(item.owner) + "/" + encodeURIComponent(item.repo) + "/" + path + "/" + item.number;
@@ -2670,7 +2671,7 @@ async function handleKickBody(
   // The implement kick carries kick=implement and requeues a no-changes
   // implement without opening a pull request.
   if (isSitClearPayload(body)) {
-    return handleSitClearBody(body, store, logger, sitActor);
+    return handleSitClearBody(body, store, logger, sitActor, forgeApi);
   }
   if (isReopenKickId(rawKickIdOf(body))) {
     return handleReopenKickBody(body, headerIdempotencyKey, store, logger, forgeApi, actor);
@@ -3682,7 +3683,8 @@ async function handleSitClearBody(
   body: unknown,
   store: ReviewJobStore,
   logger: (message: string) => void,
-  kickActor?: string
+  kickActor?: string,
+  forgeApi?: BoardPullForge
 ): Promise<Response> {
   const record = body as { owner?: unknown; repo?: unknown; number?: unknown };
   const owner = typeof record.owner === "string" ? record.owner.trim() : "";
@@ -3714,7 +3716,11 @@ async function handleSitClearBody(
   }
   const kick = kickForSit(sit.reason);
   if (!kick) {
-    const retired = await retireStaleBoardWait(store.sits, owner, repo, number, sit.reason, logger);
+    // Legacy maintainer/shared-CI waits clear only after bounded forge
+    // verification reports conclusive staleness (closed/merged). Open,
+    // ambiguous, and unverified rows stay visible with 409; a live wait is
+    // never hidden by a bare sit-clear POST.
+    const retired = await retireStaleBoardWait(store.sits, owner, repo, number, sit.reason, logger, forgeApi);
     if (retired === "not-retireable" || retired === "blocked") return json(409, { error: "no kick for this row" });
     if (retired === "unavailable") return json(503, { error: "queue unavailable" });
     if (kickActor) logger(`board kick ${owner}/${repo}#${number} ${sit.reason} by ${kickActor}`);
