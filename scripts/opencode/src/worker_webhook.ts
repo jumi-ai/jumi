@@ -718,7 +718,11 @@ export async function handleWorkerWebhookEvent(
                 return json(503, { error: "close deferred: forge unavailable" });
               }
             }
-          } catch {
+          } catch (settleErr) {
+            if (isQueueUnavailable(settleErr)) {
+              logger(`queue unavailable: ${errorMessage(settleErr)}`);
+              return json(503, { error: "queue unavailable" });
+            }
             // Best-effort marker only; the enqueue below owns the response.
           }
           return await enqueueJobList(jobs, deps.queue, delivery, logger, deps.sits);
@@ -736,7 +740,11 @@ export async function handleWorkerWebhookEvent(
                 return json(503, { error: "close deferred: forge unavailable" });
               }
             }
-          } catch {
+          } catch (settleErr) {
+            if (isQueueUnavailable(settleErr)) {
+              logger(`queue unavailable: ${errorMessage(settleErr)}`);
+              return json(503, { error: "queue unavailable" });
+            }
             // Best-effort settle only; the wake failure owns the response.
           }
           return wakeFailedResponse(err, logger);

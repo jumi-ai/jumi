@@ -6,7 +6,7 @@ import {
 import type { JobKind, ReviewJobRecord } from "./review_jobs.ts";
 import type { RouterSitStore } from "./router_sits.ts";
 import type { SqlClient } from "./sql_client.ts";
-import { pgTextArrayLiteral } from "./sql_client.ts";
+import { isQueueUnavailable, pgTextArrayLiteral } from "./sql_client.ts";
 import type { StrictRefreshSlotStore } from "./strict_refresh_queue.ts";
 import { errorMessage } from "./util/error.ts";
 
@@ -519,6 +519,9 @@ async function cancelWorkerJobsForPullClosedBestEffort(
     );
     if (cancelled > 0) logger(`cancelled ${cancelled} queued worker row(s) for closed ${owner}/${repo}#${prNumber}`);
   } catch (err) {
+    // Fail-closed on a transient ledger outage so the caller can answer 503
+    // and the forge retries; any other error stays best-effort.
+    if (isQueueUnavailable(err)) throw err;
     logger(`worker cancel for closed pull failed: ${errorMessage(err)}`);
   }
 }
@@ -588,7 +591,8 @@ export async function settleClosedPullWorkerReclaimRow(
   return true;
 }
 
-/** Best-effort closed/merged marker for the board requeue filter. Never fails the webhook. */
+/** Closed/merged marker for the board requeue filter. Best-effort except
+ * queue-unavailable, which is rethrown so the caller can answer 503. */
 export async function markPullClosedBestEffort(
   sits: RouterSitStore | undefined,
   owner: string,
@@ -600,11 +604,14 @@ export async function markPullClosedBestEffort(
   try {
     await sits.markPullClosed(owner, repo, number);
   } catch (err) {
+    if (isQueueUnavailable(err)) throw err;
     logger(`closed marker remember failed: ${errorMessage(err)}`);
   }
 }
 
-/** Best-effort settle for a closed pull's review rows (queued -> cancelled, leased -> cancel_requested). */
+/** Settle for a closed pull's review rows (queued -> cancelled, leased ->
+ * cancel_requested). Best-effort except queue-unavailable, which is rethrown
+ * so the caller can answer 503. */
 async function cancelReviewsForPullClosedBestEffort(
   review: unknown,
   owner: string,
@@ -619,13 +626,15 @@ async function cancelReviewsForPullClosedBestEffort(
     const cancelled = await fn.call(review, owner, repo, prNumber);
     if (cancelled > 0) logger(`cancelled ${cancelled} queued review row(s) for closed ${owner}/${repo}#${prNumber}`);
   } catch (err) {
+    if (isQueueUnavailable(err)) throw err;
     logger(`review cancel for closed pull failed: ${errorMessage(err)}`);
   }
 }
 
 /**
  * Shared closed-pull settle: board marker, review cancel, and worker cancel,
- * each best-effort and independent.
+ * each best-effort and independent except queue-unavailable, which is
+ * rethrown so the caller can answer 503 and the forge retries.
  *
  * Returns `{ deferred: true }` when the live PR probe is unreadable (lookup
  * error, missing row, or unexpected shape): nothing was marked or cancelled,
@@ -693,6 +702,7 @@ export async function settleReviewsForClosedPull(
     try {
       await store.markFindingsOpenAtMerge(owner, repo, prNumber);
     } catch (err) {
+      if (isQueueUnavailable(err)) throw err;
       logger(`finding merge settle failed: ${errorMessage(err)}`);
     }
   }

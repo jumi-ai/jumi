@@ -1114,7 +1114,11 @@ export async function handleGithubWebhookEvent(
             return json(503, { error: "close deferred: forge unavailable" });
           }
         }
-      } catch {
+      } catch (err) {
+        if (isQueueUnavailable(err)) {
+          logger(`queue unavailable: ${errorMessage(err)}`);
+          return json(503, { error: "queue unavailable" });
+        }
         // Best-effort marker only; the skip below owns the response.
       }
     }

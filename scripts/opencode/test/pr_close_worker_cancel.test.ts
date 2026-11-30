@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { makeForgeApi } from "../src/forge_fake.ts";
-import { MemoryReviewJobStore } from "../src/review_jobs.ts";
+import { MemoryReviewJobStore, QueueUnavailableError } from "../src/review_jobs.ts";
 import { reclaimExpiredJobs } from "../src/server.ts";
 import { MemoryStrictRefreshSlotStore } from "../src/strict_refresh_queue.ts";
 import { releaseStrictSlotForTerminalJob } from "../src/strict_refresh_terminal.ts";
@@ -170,6 +170,68 @@ describe("close stops queued and leased conflict/follow-up work by exact PR numb
     await settleReviewsForClosedPull(store.sits, throwingReview, "kirmanak", "demo", 7, (m) => logs.push(m));
     expect(store.rows.find((r) => r.delivery === "d-fu")?.state).toBe("cancelled");
     expect(logs.some((l) => l.includes("review cancel for closed pull failed"))).toBe(true);
+  });
+
+  test("queue-unavailable ledger writes fail closed instead of acking 202", async () => {
+    const store = new MemoryReviewJobStore();
+    await store.enqueueIssue(followUpJob("d-fu"));
+    const logs: string[] = [];
+    const failingSits = {
+      ...store.sits,
+      markPullClosed: async () => {
+        throw new QueueUnavailableError("ledger down");
+      },
+    };
+    await expect(
+      settleReviewsForClosedPull(failingSits as never, store, "kirmanak", "demo", 7, (m) => logs.push(m))
+    ).rejects.toBeInstanceOf(QueueUnavailableError);
+    const failingReview = {
+      cancelQueuedForPull: async () => {
+        throw new QueueUnavailableError("ledger down");
+      },
+      cancelWorkerJobsForPull: store.cancelWorkerJobsForPull.bind(store),
+    };
+    await expect(
+      settleReviewsForClosedPull(store.sits, failingReview, "kirmanak", "demo", 7, (m) => logs.push(m))
+    ).rejects.toBeInstanceOf(QueueUnavailableError);
+    const failingWorkerReview = {
+      cancelQueuedForPull: store.cancelQueuedForPull.bind(store),
+      cancelWorkerJobsForPull: async () => {
+        throw new QueueUnavailableError("ledger down");
+      },
+    };
+    await expect(
+      settleReviewsForClosedPull(store.sits, failingWorkerReview, "kirmanak", "demo", 7, (m) => logs.push(m))
+    ).rejects.toBeInstanceOf(QueueUnavailableError);
+  });
+
+  test("queue-unavailable close webhook returns 503 so the forge retries", async () => {
+    const store = new MemoryReviewJobStore();
+    await store.enqueueIssue(followUpJob("d-fu"));
+    const closedApi = makeForgeApi({
+      getPR: (async () => ({ ...makePR({ number: 7 }), state: "closed", merged: false })) as never,
+    });
+    const failingReview = {
+      cancelQueuedForPull: async () => {
+        throw new QueueUnavailableError("ledger down");
+      },
+      cancelWorkerJobsForPull: store.cancelWorkerJobsForPull.bind(store),
+    };
+    const res = await handleWorkerWebhookEvent(
+      new Uint8Array(closedPayload("closed")),
+      "pull_request",
+      "pull_request",
+      "d-close-queue-down",
+      POLICY,
+      {
+        queue: { enqueue: () => ({ key: "k", queued: false }) },
+        review: failingReview,
+        sits: store.sits,
+        api: closedApi,
+      } as never
+    );
+    expect(res.status).toBe(503);
+    expect(store.rows.find((r) => r.delivery === "d-fu")?.state).toBe("queued");
   });
 
   test("unreadable PR defers close (fail-open; no cancel, no marker)", async () => {
