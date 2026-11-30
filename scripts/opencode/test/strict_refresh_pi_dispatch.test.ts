@@ -298,6 +298,262 @@ describe("strict refresh pi dispatch", () => {
     expect((await slots.getSlot("o", "r", "main"))?.prNumber).toBe(100);
   });
 
+  test("two strict merge-only jobs drain in order without a model", async () => {
+    const home = await mkdtemp(join(tmpdir(), "jumi-pi-strict-two-home-"));
+    const work = await mkdtemp(join(tmpdir(), "jumi-pi-strict-two-work-"));
+    try {
+      const store = new MemoryReviewJobStore();
+      await store.enqueueIssue(
+        makeIssueJob({
+          mode: "follow-up",
+          prNumber: 100,
+          headSha: "head-100",
+          mergeOnly: true,
+          strictRefresh: true,
+          strictBaseSha: "base-2",
+          delivery: "strict-100",
+        })
+      );
+      await store.enqueueIssue(
+        makeIssueJob({
+          mode: "follow-up",
+          prNumber: 101,
+          headSha: "head-101",
+          mergeOnly: true,
+          strictRefresh: true,
+          strictBaseSha: "base-2",
+          delivery: "strict-101",
+        })
+      );
+      const api = makeIssueApi({
+        getRepo: async () => ({
+          name: "demo",
+          full_name: "kirmanak/demo",
+          html_url: "https://gitea.example/kirmanak/demo",
+          clone_url: "https://gitea.example/kirmanak/demo.git",
+          default_branch: "main",
+          owner: { login: "kirmanak" },
+          private: false,
+        }),
+      });
+      let legacyCalls = 0;
+      let piSessions = 0;
+      const extras = {
+        followUp: (async () => {
+          legacyCalls += 1;
+          return { status: "pushed", prNumber: 100 + legacyCalls - 1, htmlUrl: "https://example/pull/x" };
+        }) as never,
+        piDeployment: piDeployment() as never,
+        piSeams: {
+          sessionDepsFor: (async () => {
+            piSessions += 1;
+            throw new Error("pi session must not start for strict merge-only");
+          }) as never,
+        },
+      };
+      const config = makeWorkerConfig({ workdir: work, home, harnessMode: "pi" });
+      expect(await processWorkerTick(store, config, api as unknown as IssueApi, "worker-1", extras, () => undefined)).toBe(
+        "processed"
+      );
+      expect(await processWorkerTick(store, config, api as unknown as IssueApi, "worker-1", extras, () => undefined)).toBe(
+        "processed"
+      );
+      expect(legacyCalls).toBe(2);
+      expect(piSessions).toBe(0);
+      // Both strict refreshes publish as succeeded ledger rows; the second
+      // gets its turn without operator action.
+      expect(await store.listInflight(10)).toHaveLength(0);
+    } finally {
+      await rm(home, { recursive: true, force: true });
+      await rm(work, { recursive: true, force: true });
+    }
+  });
+
+  test("strict merge-only already-current and conflict handoff stay off pi", async () => {
+    const home = await mkdtemp(join(tmpdir(), "jumi-pi-strict-edge-home-"));
+    const work = await mkdtemp(join(tmpdir(), "jumi-pi-strict-edge-work-"));
+    try {
+      for (const result of [
+        { status: "no-changes" },
+        { status: "skipped", reason: "stuck: cannot resolve conflicts" },
+      ] as const) {
+        const store = new MemoryReviewJobStore();
+        await store.enqueueIssue(
+          makeIssueJob({ mode: "follow-up", prNumber: 42, headSha: "abc123", mergeOnly: true, strictRefresh: true })
+        );
+        const api = makeIssueApi({
+          getRepo: async () => ({
+            name: "demo",
+            full_name: "kirmanak/demo",
+            html_url: "https://gitea.example/kirmanak/demo",
+            clone_url: "https://gitea.example/kirmanak/demo.git",
+            default_branch: "main",
+            owner: { login: "kirmanak" },
+            private: false,
+          }),
+        });
+        let legacyCalls = 0;
+        let piSessions = 0;
+        const tick = await processWorkerTick(
+          store,
+          makeWorkerConfig({ workdir: work, home, harnessMode: "pi" }),
+          api as unknown as IssueApi,
+          "worker-1",
+          {
+            followUp: (async () => {
+              legacyCalls += 1;
+              return result;
+            }) as never,
+            piDeployment: piDeployment() as never,
+            piSeams: {
+              sessionDepsFor: (async () => {
+                piSessions += 1;
+                throw new Error("pi session must not start for strict merge-only edges");
+              }) as never,
+            },
+          },
+          () => undefined
+        );
+        expect(tick).toBe("processed");
+        expect(legacyCalls).toBe(1);
+        expect(piSessions).toBe(0);
+      }
+    } finally {
+      await rm(home, { recursive: true, force: true });
+      await rm(work, { recursive: true, force: true });
+    }
+  });
+
+  test("strict merge-only competing head via the tick releases the fenced slot", async () => {
+    const home = await mkdtemp(join(tmpdir(), "jumi-pi-strict-comp-home-"));
+    const work = await mkdtemp(join(tmpdir(), "jumi-pi-strict-comp-work-"));
+    try {
+      const store = new MemoryReviewJobStore();
+      await store.enqueueIssue(
+        makeIssueJob({
+          mode: "follow-up",
+          prNumber: 100,
+          headSha: "head-100",
+          mergeOnly: true,
+          strictRefresh: true,
+          strictBaseSha: "base-2",
+        })
+      );
+      await store.strictSlots.tryAdmit({
+        owner: "kirmanak",
+        repo: "demo",
+        baseBranch: "main",
+        prNumber: 100,
+        headSha: "head-100",
+        baseSha: "base-2",
+        admittedAtMs: 1000,
+        updatedAtMs: 1000,
+      });
+      const api = makeIssueApi({
+        getRepo: async () => ({
+          name: "demo",
+          full_name: "kirmanak/demo",
+          html_url: "https://gitea.example/kirmanak/demo",
+          clone_url: "https://gitea.example/kirmanak/demo.git",
+          default_branch: "main",
+          owner: { login: "kirmanak" },
+          private: false,
+        }),
+      });
+      let piSessions = 0;
+      const tick = await processWorkerTick(
+        store,
+        makeWorkerConfig({ workdir: work, home, harnessMode: "pi" }),
+        api as unknown as IssueApi,
+        "worker-1",
+        {
+          followUp: (async () => ({ status: "skipped", reason: "strict refresh: competing head update" })) as never,
+          piDeployment: piDeployment() as never,
+          piSeams: {
+            sessionDepsFor: (async () => {
+              piSessions += 1;
+              throw new Error("pi session must not start for a competing head");
+            }) as never,
+          },
+        },
+        () => undefined
+      );
+      expect(tick).toBe("processed");
+      expect(piSessions).toBe(0);
+      expect(await store.strictSlots.getSlot("kirmanak", "demo", "main")).toBeUndefined();
+    } finally {
+      await rm(home, { recursive: true, force: true });
+      await rm(work, { recursive: true, force: true });
+    }
+  });
+
+  test("strict merge-only failed publication stays off pi without stranding the slot", async () => {
+    const home = await mkdtemp(join(tmpdir(), "jumi-pi-strict-fail-home-"));
+    const work = await mkdtemp(join(tmpdir(), "jumi-pi-strict-fail-work-"));
+    try {
+      const store = new MemoryReviewJobStore();
+      await store.enqueueIssue(
+        makeIssueJob({
+          mode: "follow-up",
+          prNumber: 100,
+          headSha: "head-100",
+          mergeOnly: true,
+          strictRefresh: true,
+          strictBaseSha: "base-2",
+        })
+      );
+      await store.strictSlots.tryAdmit({
+        owner: "kirmanak",
+        repo: "demo",
+        baseBranch: "main",
+        prNumber: 100,
+        headSha: "head-100",
+        baseSha: "base-2",
+        admittedAtMs: 1000,
+        updatedAtMs: 1000,
+      });
+      const api = makeIssueApi({
+        getRepo: async () => ({
+          name: "demo",
+          full_name: "kirmanak/demo",
+          html_url: "https://gitea.example/kirmanak/demo",
+          clone_url: "https://gitea.example/kirmanak/demo.git",
+          default_branch: "main",
+          owner: { login: "kirmanak" },
+          private: false,
+        }),
+      });
+      let piSessions = 0;
+      const tick = await processWorkerTick(
+        store,
+        makeWorkerConfig({ workdir: work, home, harnessMode: "pi" }),
+        api as unknown as IssueApi,
+        "worker-1",
+        {
+          followUp: (async () => {
+            throw new Error("forge read-back failed for the published head");
+          }) as never,
+          piDeployment: piDeployment() as never,
+          piSeams: {
+            sessionDepsFor: (async () => {
+              piSessions += 1;
+              throw new Error("pi session must not start for a failed publication");
+            }) as never,
+          },
+        },
+        () => undefined
+      );
+      expect(tick).toBe("processed");
+      expect(piSessions).toBe(0);
+      // A thrown publication keeps the lease outcome retryable: the slot stays
+      // held for the next attempt instead of stranding or freeing early.
+      expect((await store.strictSlots.getSlot("kirmanak", "demo", "main"))?.prNumber).toBe(100);
+    } finally {
+      await rm(home, { recursive: true, force: true });
+      await rm(work, { recursive: true, force: true });
+    }
+  });
+
   test("denied strict outcomes do not push and keep the slot", async () => {
     const slots = new MemoryStrictRefreshSlotStore();
     await slots.tryAdmit({

@@ -245,8 +245,11 @@ export async function settleStrictSlotForWorkerRow(opts: {
   reason?: string;
   log?: (message: string) => void;
   nowMs?: number;
+  // Slot generation fence when the caller observed it at lease time. Never
+  // derived from `payload.generation`: that is the wake-cause generation, a
+  // different domain from the slot generation.
+  expectedGeneration?: number;
 }): Promise<boolean> {
-  const expectedGeneration = typeof opts.row.payload?.generation === "number" ? opts.row.payload.generation : undefined;
   return settleStrictSlotForWorkerOutcome({
     slots: opts.slots,
     job: {
@@ -262,7 +265,7 @@ export async function settleStrictSlotForWorkerRow(opts: {
     ...(opts.reason !== undefined ? { reason: opts.reason } : {}),
     ...(opts.log ? { log: opts.log } : {}),
     ...(opts.nowMs !== undefined ? { nowMs: opts.nowMs } : {}),
-    ...(expectedGeneration !== undefined ? { expectedGeneration } : {}),
+    ...(opts.expectedGeneration !== undefined ? { expectedGeneration: opts.expectedGeneration } : {}),
   });
 }
 

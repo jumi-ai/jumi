@@ -1102,6 +1102,28 @@ export async function processWorkerTick(
     if (strictMergeOnly) {
       logger(`strict refresh merge-only for ${issueJobKey(job)} runs guarded merge without a model`);
     }
+    // Fence settlement against stale jobs: remember the slot generation
+    // observed when this tick started. The ledger payload `generation` is
+    // the wake-cause generation (a different domain, often 0), never the
+    // slot generation, so it must not fence slot settlement.
+    let strictSlotGenerationAtStart: number | undefined;
+    if (strictMergeOnly) {
+      try {
+        const held = await store.strictSlots.listHeldSlots().catch(() => []);
+        const slot = held.find(
+          (s) =>
+            s.owner === job.owner &&
+            s.repo === job.repo &&
+            s.prNumber === job.prNumber &&
+            (s.headSha ?? "").toLowerCase() === (job.headSha ?? "").toLowerCase()
+        );
+        if (slot && typeof slot.generation === "number" && Number.isFinite(slot.generation)) {
+          strictSlotGenerationAtStart = Math.trunc(slot.generation);
+        }
+      } catch {
+        // Fail-open: settlement below still checks (PR, head).
+      }
+    }
     const result = strictMergeOnly
       ? await runFollowUp({
           ...shared,
@@ -1334,7 +1356,7 @@ export async function processWorkerTick(
         status: result.status,
         ...(reason !== undefined ? { reason } : {}),
         log: logger,
-        expectedGeneration: payloadGenerationOf(row.payload),
+        ...(strictSlotGenerationAtStart !== undefined ? { expectedGeneration: strictSlotGenerationAtStart } : {}),
       });
     }
     if (published.cancelled) {
@@ -1372,7 +1394,6 @@ export async function processWorkerTick(
               fallbackHeadSha: slot.headSha,
               fallbackBaseSha: slot.baseSha,
             });
-            const expectedGeneration = payloadGenerationOf(row.payload);
             if (successor) {
               await settleStrictSlotForCancelledJob({
                 slots: store.strictSlots,
@@ -1384,7 +1405,7 @@ export async function processWorkerTick(
                 hasSuccessor: true,
                 successor,
                 log: logger,
-                expectedGeneration,
+                ...(strictSlotGenerationAtStart !== undefined ? { expectedGeneration: strictSlotGenerationAtStart } : {}),
               });
             } else {
               await settleStrictSlotForCancelledJob({
@@ -1396,7 +1417,7 @@ export async function processWorkerTick(
                 headSha: slot.headSha,
                 hasSuccessor: false,
                 log: logger,
-                expectedGeneration,
+                ...(strictSlotGenerationAtStart !== undefined ? { expectedGeneration: strictSlotGenerationAtStart } : {}),
               });
             }
           }

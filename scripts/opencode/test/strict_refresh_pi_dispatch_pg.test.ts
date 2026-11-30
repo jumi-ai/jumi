@@ -1,10 +1,24 @@
 import { afterAll, beforeAll, beforeEach, expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { IssueApi } from "../src/ports.ts";
 import { PgReviewJobStore } from "../src/review_jobs.ts";
 import type { SqlClient } from "../src/sql_client.ts";
 import { MemoryStrictRefreshSlotStore } from "../src/strict_refresh_queue.ts";
 import { releaseStrictSlotForTerminalJob, settleStrictSlotForWorkerOutcome } from "../src/strict_refresh_terminal.ts";
-import { makeIssueJob } from "./fixtures.ts";
+import { processWorkerTick } from "../src/worker.ts";
+import { makeIssueApi } from "./fakes/forge.ts";
+import { makeIssueJob, makeWorkerConfig } from "./fixtures.ts";
 import { describePg, openTestSqlClient, pgDatabaseUrl } from "./pg.ts";
+
+function piDeployment() {
+  return {
+    mode: "pi" as const,
+    catalog: {},
+    allowlist: [],
+  };
+}
 
 describePg("strict refresh pi persisted queue and slot", () => {
   let sql!: SqlClient;
@@ -116,5 +130,101 @@ describePg("strict refresh pi persisted queue and slot", () => {
     expect(admitted).toBe(true);
     expect((await slots.getSlot("kirmanak", "demo", "main"))?.prNumber).toBe(101);
     void MemoryStrictRefreshSlotStore;
+  });
+
+  test("persisted strict merge-only wake runs the guarded merge without a model", async () => {
+    if (!pgDatabaseUrl) return;
+    const home = await mkdtemp(join(tmpdir(), "jumi-pi-strict-pg-home-"));
+    const work = await mkdtemp(join(tmpdir(), "jumi-pi-strict-pg-work-"));
+    try {
+      await store.enqueueIssue(
+        makeIssueJob({
+          mode: "follow-up",
+          prNumber: 100,
+          headSha: "head-100",
+          mergeOnly: true,
+          strictRefresh: true,
+          strictBaseSha: "base-2",
+        })
+      );
+      // A second green PR behind the same base waits its turn in the
+      // persisted queue while the first holds the slot.
+      await store.enqueueIssue(
+        makeIssueJob({
+          delivery: "strict-101",
+          mode: "follow-up",
+          prNumber: 101,
+          headSha: "head-101",
+          mergeOnly: true,
+          strictRefresh: true,
+          strictBaseSha: "base-2",
+        })
+      );
+      await store.strictSlots.tryAdmit({
+        owner: "kirmanak",
+        repo: "demo",
+        baseBranch: "main",
+        prNumber: 100,
+        headSha: "head-100",
+        baseSha: "base-2",
+        admittedAtMs: 1000,
+        updatedAtMs: 1000,
+      });
+      const api = makeIssueApi({
+        getRepo: async () => ({
+          name: "demo",
+          full_name: "kirmanak/demo",
+          html_url: "https://gitea.example/kirmanak/demo",
+          clone_url: "https://gitea.example/kirmanak/demo.git",
+          default_branch: "main",
+          owner: { login: "kirmanak" },
+          private: false,
+        }),
+      });
+      let legacyCalls = 0;
+      let piSessions = 0;
+      const tick = await processWorkerTick(
+        store,
+        makeWorkerConfig({ workdir: work, home, harnessMode: "pi" }),
+        api as unknown as IssueApi,
+        "worker-1",
+        {
+          followUp: (async () => {
+            legacyCalls += 1;
+            return { status: "skipped", reason: "strict refresh: competing head update" };
+          }) as never,
+          piDeployment: piDeployment() as never,
+          piSeams: {
+            sessionDepsFor: (async () => {
+              piSessions += 1;
+              throw new Error("pi session must not start for a strict merge-only wake");
+            }) as never,
+          },
+        },
+        () => undefined
+      );
+      expect(tick).toBe("processed");
+      expect(legacyCalls).toBe(1);
+      expect(piSessions).toBe(0);
+      // The fenced settlement released the first holder through the real
+      // worker dispatch against PostgreSQL; the waiter can now be admitted
+      // without operator action.
+      expect(await store.strictSlots.getSlot("kirmanak", "demo", "main")).toBeUndefined();
+      const admitted = await store.strictSlots.tryAdmit({
+        owner: "kirmanak",
+        repo: "demo",
+        baseBranch: "main",
+        prNumber: 101,
+        headSha: "head-101",
+        baseSha: "base-2",
+        admittedAtMs: 4000,
+        updatedAtMs: 4000,
+      });
+      expect(admitted).toBe(true);
+      expect((await store.strictSlots.getSlot("kirmanak", "demo", "main"))?.prNumber).toBe(101);
+    } finally {
+      await rm(home, { recursive: true, force: true });
+      await rm(work, { recursive: true, force: true });
+    }
   });
 });
