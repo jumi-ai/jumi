@@ -252,7 +252,12 @@ export async function loadOwnerSnapshot(
     }
     return { state: "unreadable", error: errorMessage(err) };
   }
-  if (file.found !== true || typeof file.content !== "string") {
+  if (file.found !== true) {
+    const snapshot = missingToSnapshot(cleanOwner, required);
+    if (snapshot.state === "missing") logMissingOnce(opts.log, cleanOwner, required);
+    return snapshot;
+  }
+  if (typeof file.content !== "string") {
     return {
       state: "unreadable",
       error: `owner file has no content for ${cleanOwner}/${OWNER_CONFIG_REPO}@${defaultBranch}`,
@@ -373,7 +378,12 @@ export async function loadSharedConfigRepoSnapshots(
     }
     return { ref: finalRef, repoText: undefined, owner: { state: "unreadable", error: errorMessage(err) } };
   }
-  if (file.found !== true || typeof file.content !== "string") {
+  if (file.found !== true) {
+    const snapshot = missingToSnapshot(owner, requiredSetFromOption(opts.requiredOwners));
+    if (snapshot.state === "missing") logMissingOnce(opts.log, owner, requiredSetFromOption(opts.requiredOwners));
+    return { ref: finalRef, repoText: undefined, owner: snapshot };
+  }
+  if (typeof file.content !== "string") {
     return {
       ref: finalRef,
       repoText: undefined,

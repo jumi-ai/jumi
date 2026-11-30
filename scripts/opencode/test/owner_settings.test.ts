@@ -206,9 +206,18 @@ describe("owner_settings states", () => {
     const { api } = makeOwnerFake({ defaultBranch: "main", fileContent: undefined });
     const snapshot = await loadOwnerSnapshot(api, "acme");
     expect(snapshot.state).toBe("unreadable");
-    const { api: api2 } = makeOwnerFake({ defaultBranch: "main", fileFound: false, fileContent: "x" });
-    const snapshot2 = await loadOwnerSnapshot(api2, "acme");
-    expect(snapshot2.state).toBe("unreadable");
+  });
+
+  test("clean file miss ({ found: false }) is missing", async () => {
+    const { api } = makeOwnerFake({ defaultBranch: "main", fileFound: false, fileContent: "x" });
+    const snapshot = await loadOwnerSnapshot(api, "acme");
+    expect(snapshot.state).toBe("missing");
+  });
+
+  test("clean file miss for required owner is unreadable", async () => {
+    const { api } = makeOwnerFake({ defaultBranch: "main", fileFound: false, fileContent: "x" });
+    const snapshot = await loadOwnerSnapshot(api, "Acme", { requiredOwners: ["acme"] });
+    expect(snapshot.state).toBe("unreadable");
   });
 
   test("unresolvable default branch is unreadable", async () => {
