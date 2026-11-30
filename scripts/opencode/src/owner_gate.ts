@@ -18,6 +18,7 @@ import {
   type OwnerFileApi,
   type OwnerPolicy,
   parseOwnerSettingsText,
+  withOwnerRetry,
 } from "./owner_settings.ts";
 import { upsertStickyComment } from "./sticky_comment.ts";
 import { errorMessage } from "./util/error.ts";
@@ -57,7 +58,7 @@ function ownerDisplayName(owner: string, ownerRepo: string): string {
  * Load the owner file for the #1028 gate. Tries `<owner>/.jumi` then
  * `<owner>/jumi-config` (`.jumi` wins); a clean file miss on the winner
  * falls through to the alias, matching the denial loader
- * (`loadOwnerSnapshot` in `owner_settings.ts`). A present-but-blank file or
+ * (`loadOwnerState` in `owner_denial.ts`). A present-but-blank file or
  * an invalid file denies immediately without consulting the alias. Missing
  * repos / missing files resolve to `{state:"missing"}`; reads that fail
  * for another reason resolve to `{state:"unreadable"}`. Never throws.
@@ -77,7 +78,14 @@ export async function loadOwnerSettings(
     for (const candidate of candidates) {
       let file: { found: boolean; content?: string };
       try {
-        file = await api.getRepoFile(owner, candidate, OWNER_SETTINGS_PATH, pinnedRef);
+        file = await withOwnerRetry(() =>
+          (api.getRepoFile as NonNullable<OwnerFileApi["getRepoFile"]>)(
+            owner,
+            candidate,
+            OWNER_SETTINGS_PATH,
+            pinnedRef
+          )
+        );
       } catch (err) {
         if (isNotFoundError(err)) continue;
         log(`owner settings unreadable for ${owner}: ${errorMessage(err)}`);
@@ -104,12 +112,16 @@ export async function loadOwnerSettings(
   if (typeof api.getRepo !== "function") return { state: "missing" };
   // Unpinned: resolve each candidate's default branch in preference order so
   // a winner repo without the file still falls through to the alias with the
-  // alias's own branch. Mirrors `loadOwnerSnapshot` (fail-closed).
+  // alias's own branch. Mirrors `loadOwnerState` in `owner_denial.ts`
+  // (fail-closed): a clean file miss falls through, blank/invalid denies
+  // without consulting the alias, and transient reads get one retry.
   let sawUnreadable: { error: string } | undefined;
   for (const candidate of candidates) {
     let branch: string | undefined;
     try {
-      const info = await api.getRepo(owner, candidate);
+      const info = await withOwnerRetry(() =>
+        (api.getRepo as NonNullable<OwnerFileApi["getRepo"]>)(owner, candidate)
+      );
       branch = info?.default_branch?.trim() ? (info.default_branch as string).trim() : undefined;
     } catch (err) {
       if (isNotFoundError(err)) continue;
@@ -125,7 +137,14 @@ export async function loadOwnerSettings(
     }
     let file: { found: boolean; content?: string };
     try {
-      file = await api.getRepoFile(owner, candidate, OWNER_SETTINGS_PATH, branch);
+      file = await withOwnerRetry(() =>
+        (api.getRepoFile as NonNullable<OwnerFileApi["getRepoFile"]>)(
+          owner,
+          candidate,
+          OWNER_SETTINGS_PATH,
+          branch as string
+        )
+      );
     } catch (err) {
       if (isNotFoundError(err)) continue;
       log(`owner settings unreadable for ${owner}: ${errorMessage(err)}`);
