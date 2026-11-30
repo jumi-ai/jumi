@@ -410,7 +410,7 @@ export interface ImplementOptions extends PickupPolicy {
   /** Opt-in logins whose open `❓` questions count as follow-up feedback. */
   blockingQuestionAuthors?: readonly string[];
   /** Owners that must have a readable `<owner>/jumi-config` `.jumi.yml`. Unset means none. */
-  configRequiredOwners?: readonly string[] | undefined | null;
+  configRequiredOwners?: readonly string[] | Set<string> | Record<string, string | undefined> | undefined | null;
   /**
    * Opt-in `owner/repo` narrowing list (also `owner` for a whole owner, `*`
    * for every repository) for forge-native auto-merge on pull requests Jumi
@@ -526,6 +526,8 @@ export interface ImplementOptions extends PickupPolicy {
     | "recordSharedFailures"
     | "recordFindingResponse"
   >;
+  /** Board sit ledger for hold-settlement clears. Unset keeps legacy no-clear behaviour in tests. */
+  sits?: import("./router_sits.ts").RouterSitStore;
 }
 
 function logDefault(message: string) {
@@ -1435,6 +1437,9 @@ async function implementExternalIssue(
           trustedSenderLogins: opts.trustedSenderLogins,
           botUsername: opts.botUsername,
           log,
+          strictRefreshSlots: (
+            opts as { strictRefreshSlots?: import("./automerge_review_last.ts").ReviewLastSlotStore }
+          ).strictRefreshSlots,
         });
         const publishedHead = (
           await loop.runConfiguredGit(["rev-parse", "HEAD"], { cwd: worktree, env: loop.env }).catch(() => "")
@@ -1488,6 +1493,33 @@ export async function implementIssue(
     return implementExternalIssue(opts);
   }
   const log = opts.logger ?? logDefault;
+  // Owner file denies before any runner starts, push, refresh, rerun, or
+  // hold release: invalid, unreadable, or missing for a required owner
+  // leaves one note where the job was started (upsert is idempotent, so a
+  // retry does not repeat it). A valid repository file never rescues a
+  // denied owner. Checked at job start so queued work re-reads the file.
+  {
+    const { isOwnerDenied, loadOwnerState, ownerDenialReason } = await import("./owner_denial.ts");
+    let denied: string | undefined;
+    try {
+      const ownerState = await loadOwnerState(opts.api, opts.job.owner, log, opts.configRequiredOwners);
+      if (isOwnerDenied(ownerState)) denied = ownerDenialReason(opts.job.owner, ownerState);
+    } catch (err) {
+      const { errorMessage } = await import("./util/error.ts");
+      denied = `${opts.job.owner}/jumi-config/.jumi.yml could not be read: ${errorMessage(err)}`;
+    }
+    if (denied) {
+      await upsertWorkerComment(
+        opts.api,
+        opts.job.owner,
+        opts.job.repo,
+        opts.job.issueNumber,
+        opts.botUsername,
+        denied
+      ).catch(() => undefined);
+      return { status: "skipped", reason: denied };
+    }
+  }
   // Repository runner allow-list (default branch only). Invalid or empty
   // fails closed before any runner starts: one comment where the job was
   // started, then a skipped result. Unreadable fails open with a log.
@@ -2302,6 +2334,9 @@ export async function implementIssue(
           issueNumber,
           botUsername: opts.botUsername,
           log,
+          strictRefreshSlots: (
+            opts as { strictRefreshSlots?: import("./automerge_review_last.ts").ReviewLastSlotStore }
+          ).strictRefreshSlots,
         });
         const publishedHead = (
           await loop.runConfiguredGit(["rev-parse", "HEAD"], { cwd: worktree, env: loop.env }).catch(() => "")

@@ -26,10 +26,11 @@ so use `mode: off` or `mode: review-only` instead; an empty `additional_trusted_
 
 For a repository `<owner>/<repo>`, the owner file is `.jumi.yml` at the root of the
 default branch of `<owner>/jumi-config`, read the same way as the repository file (same
-format, same parser, same key names; never from a pull request head). The file is
-optional: a missing repository or file, an unreadable file, or an invalid file means
-"no owner list", silent except that invalid and unreadable files are logged where the
-decision already logs. The owner file never removes anything: for
+format, same parser, same key names; never from a pull request head). A missing
+repository or file for a non-required owner means "no owner list", silent. An
+invalid file, an unreadable file, or a missing file for a required owner denies
+review and worker runs instead (no runner starts; see Owner settings below), and
+is logged where the decision already logs. The owner file never removes anything: for
 `blocking_question_authors` and `followup_ignore_logins` its list unions with the
 deployer and repository lists (whole logins, case-insensitive, duplicates folded); an
 empty owner list adds nothing.
@@ -76,6 +77,7 @@ file. "Deployer setting" is the environment / deployment value the key combines 
 | `review_carry` | boolean | `true` (carry on) | `false` turns off carrying a green review across a clean target-branch merge: every new head runs a full model review. Absent (or missing/invalid/unreadable) carries: a head that is a two-parent merge whose first parent already reviewed green, whose tree equals the automatic merge, and whose merge brings in no PR file publishes `jumi/opencode-review` without a model, naming the source SHA. At most one carry per head; a carried head only counts as previous for the next carry. Exactly one spelling: `review-carry` or `reviewCarry` is an unknown key rejected with the usual "did you mean" error. A non-boolean value makes the whole file invalid | No deployer setting. Read from the default branch only |
 | `review_drafts` | boolean | `false` (skip drafts, as today) | `true` reviews draft PRs and `WIP:`-titled PRs on every review-dispatch path, on both forges. Worker eligibility stays draft-excluded: no follow-up, takeover, or auto-merge on a draft. `PR title disables review` (`wip` / `[wip]` prefix) keeps working, and marking the PR ready still triggers a review, as today | No deployer setting. Missing, invalid, or unreadable files skip drafts, as today |
 | `review_exclude` | list of glob strings | `[]` (nothing is left out) | A changed file whose repository-relative path matches is left out of the review: its patch is withheld from the reviewer in first and later reviews. The file is still listed as changed and marked as left out, and the published review names the files (or the count, when the list is long) | No deployer setting. Uses the same gitignore-style glob dialect as `REVIEW.md` path sections (`**/generated/**`, `pnpm-lock.yaml`, `docs/`; a bare word is not a glob, so scope it like `**/Dockerfile`). The settings file itself can never be left out: a pattern matching it has no effect on it. Patterns come from the default branch only, so a pull that adds a pattern is still reviewed in full |
+| `review_last` | boolean | `false` (off) | Opt-in review-last for strict auto-merge PRs on up-to-date-head branches: `true` lets an otherwise eligible, Jumi-managed auto-merge PR take one durable strict-refresh turn per repository and target branch (including when already current) so the branch update runs before the final review instead of waiting for a green review first. Ordinary reviews, non-strict targets, and `no-automerge` PRs keep their existing path. Existing repo/PR auto-merge authorization and exclusions still decide whether Jumi may act; opting in grants no authority. A real conflict goes to normal conflict handling, not to merge-only or the final reviewer | No deployer setting. Read from the default branch only; never from a PR head. Pi-harness deployments (`JUMI_HARNESS_MODE=pi`) resolve the opt-in to off in code until the Pi branch-update fix is deployed (#1095), so do not enable it in any repository until then |
 | `setup` | mapping (see the four rows below) | absent (no setup) | Runs a repository's own preparation command in the job's worktree once per job, after the checkout is ready and before the first engine spawn. Read from the default branch only; a pull request cannot change its own setup. `run` is required; `timeout`, `on_failure`, and `kinds` are optional. Unknown sub-keys, a non-mapping `setup`, a missing or blank `run`, a non-integer or below-1 `timeout`, an unknown `on_failure`, or a blank or unknown `kinds` entry makes the whole file invalid. Exactly one spelling per key (`kinds` entries use the `timeouts` spelling, `followup`); dash and camel spellings are unknown keys rejected with "did you mean" | Timeout is a ceiling against `SETUP_TIMEOUT_MAX_MS` (below); the job's own timeout and queue lease are not extended |
 | `setup.kinds` | list of `"review"`, `"implement"`, `"followup"`, `"conflict"` | all four | Which job kinds run setup. Can only narrow; there is no way to run setup on another kind. A blank or unknown entry makes the whole file invalid | No deployer setting |
 | `setup.on_failure` | `"continue"` \| `"fail"` | `"continue"` | `continue` runs the job anyway (the agent prompt carries a `<repo_setup state="failed\|timeout\|dirty">` block with the output tail); `fail` starts no engine (a review posts a `failure` status naming the setup error, a worker job leaves one comment where it was started) | No deployer setting |
@@ -105,16 +107,17 @@ the default branch of the `<owner>/jumi-config` repository (no other name,
 location, or format). The parent reads it from that repository's default
 branch when a job needs it — never from a pull request head or a working
 tree — so a change takes effect when it reaches the default branch, with no
-restart and no deployment change. A missing owner file or repository is
-normal and silent.
+restart and no deployment change. A missing owner file or repository for a
+non-required owner is normal and silent; for a required owner it denies like any
+other unreadable file (see the table below).
 
 Location: `<owner>/jumi-config`, file `.jumi.yml` at the root of its default
 branch. The repository file is `<owner>/<repo>/.jumi.yml` at the root of
 that repository's default branch, as before.
 
-Required owners: `JUMI_CONFIG_REQUIRED_OWNERS` (optional, comma-separated owner logins, case-insensitive, unset by default) lists owners that must have a readable owner file. For a listed owner, `missing` counts as `unreadable`. In this release it only classifies; enforcement ships with the denial slices. A missing owner file or repository is otherwise normal and silent.
+Required owners: `JUMI_CONFIG_REQUIRED_OWNERS` (optional, comma-separated owner logins, case-insensitive, unset by default) lists owners that must have a readable owner file. For a listed owner, `missing` counts as `unreadable` and denies review and worker runs like any other unreadable file (see the table below). A missing owner file or repository for a non-required owner is otherwise normal and silent.
 
-Owner-forbidden keys (describe one codebase): `setup`, `verify`, `conflict_regenerate`, `review_exclude` (and `additional_trusted_senders`, which is repository-only). An owner file containing any of them is invalid and the reason names the key. Every read ends in exactly one state: `missing`, `valid`, `invalid`, or `unreadable` (each read ends in exactly one of these states). For jobs in `<owner>/jumi-config` itself, its `.jumi.yml` is the owner file: the same default-branch content serves the existing repository decision and the owner diagnostic.
+Owner-forbidden keys (describe one codebase): `setup`, `verify`, `conflict_regenerate`, `review_exclude` (and `additional_trusted_senders`, which is repository-only). An owner file containing any of them is invalid and the reason names the key. Every read ends in exactly one state: `missing`, `valid`, `invalid`, or `unreadable` (each read ends in exactly one of these states). For jobs in `<owner>/jumi-config` itself, its `.jumi.yml` is the owner file: the same default-branch content serves the existing repository decision and the owner denial check.
 
 Precedence for `trusted_senders` (whole-login, case-insensitive, as in
 Renovate — a repository list replaces the owner list):
@@ -237,6 +240,7 @@ verify: # fast checks run after the worker with commits and before the push
   kinds: [implement, followup] # default: both; reviews never run verify
 
 strict_branch_refresh: false # Gitea-only fallback when branch protection is unreadable (default false); GitHub ignores it
+review_last: false # opt in to reviewing last on strict auto-merge PRs (default off); Pi deployments resolve it to off in code until the Pi branch-update fix is deployed, so do not enable it anywhere until then
 review_carry: true # false turns off green-review carry across clean merges (default carries)
 worker_review_rules: true # false keeps implement/follow-up workers off the REVIEW.md rules (default shares them)
 retitle_adopted_prs: true # false never retitles an adopted PR (default retitles)
@@ -372,6 +376,7 @@ everywhere except auto-merge, which stays silent only for missing/`false`.
 | Suggestion cap (`max_suggestions`) | Parent ceiling (`5`) | Parent ceiling still applies — but like any other runner job, no runner job starts while the default-branch file is invalid (see Runners row) | Parent ceiling (fail-open, logged) |
 | Review budget (`review_budget`) | Deployment values (`MAX_FILES`, `MAX_PATCH_BYTES`) | Deployment values still apply — but like any other runner job, no runner job starts while the default-branch file is invalid (see Runners row) | Deployment values (fail-open, logged) |
 | CI gate (`ci_gate.wait`) | Wait for required checks (today's behaviour) | Whole file invalid, so the gate behaves as `required` (nothing ever falls back to `none`) | Wait for required checks (fail-open, logged); nothing ever falls back to `none` |
+| Review last (`review_last`) | Ordinary review path (green review may gate the refresh); Pi-harness deployments also take the ordinary path (the opt-in resolves to off in code) | Ordinary review path (the whole file is invalid, so no entry applies) | Ordinary review path (fail-open, logged); an unknown setting or unreadable protection never authorizes merge |
 | Strict branch refresh (`strict_branch_refresh`, Gitea only; GitHub ignores it) | No opt-in: unreadable protection means `unknown`, no refresh | No opt-in (the whole file is invalid, so no entry applies) | No opt-in (fail-open, logged); unreadable protection means `unknown`, no refresh |
 | Review carry (`review_carry`) | Carries (default on) | Carries (invalid never disables the carry by accident) | Carries (fail-open, logged) |
 | Retitle adopted PRs (`retitle_adopted_prs`) | Retitles (default on) | Never retitles (invalid never enables a write by accident) | Never retitles (fail-closed, logged) |
@@ -416,15 +421,16 @@ never applied.
   file never auto-merges through Jumi, and turning auto-merge on (or changing any
   later setting) only takes effect once a person has merged it to the default branch.
 
-## Owner settings (`<owner>/jumi-config`)
+## Owner file (`<owner>/jumi-config/.jumi.yml`)
 
-Slice 1 of an owner-level settings layer modelled on Renovate's inherited org
-config (`<org>/renovate-config`, ranked below repository config). For a repository
-`<owner>/<repo>`, the owner file is `.jumi.yml` on the default branch of
+For a repository `<owner>/<repo>`, the owner file is `.jumi.yml` on the default branch of
 `<owner>/jumi-config`: that is the config repository's own default branch, never the
 target repository's branch, a pull request head, a fork, or a worktree. It works the
 same for an organization and a user account. Same format, parser, and key names as
-the repository file.
+the repository file (same strict parsing: text that does not parse, an unknown key,
+or a value of the wrong type makes the whole owner file invalid). The parent reads it
+from that default branch when a job needs it - never from a pull request head - so a
+change takes effect when it reaches the default branch.
 
 The owner file may not set `setup`, `verify`, `conflict_regenerate`, or
 `review_exclude`: they describe one codebase. An owner file containing any of them
@@ -440,12 +446,42 @@ landing here).
 
 `JUMI_CONFIG_REQUIRED_OWNERS` (optional, comma-separated owner logins,
 case-insensitive, unset by default) lists owners that must have a readable owner
-file. For a listed owner, `missing` counts as `unreadable`. In this release it only
-classifies; enforcement ships with the denial slices. The existing owner and
-repository allowlists still decide which repositories the factory serves.
+file. For a listed owner, `missing` counts as `unreadable` and denies like any other
+unreadable file. The existing owner and repository allowlists still decide which
+repositories the factory serves.
 
 For jobs in `<owner>/jumi-config` itself, its `.jumi.yml` is the owner file: the same
 default-branch content serves the existing repository decision and the owner
-diagnostic. An owner-only validation error (for example a `setup` key) changes only
-the diagnostic. Jobs log the owner state next to the existing settings diagnostic
-and otherwise behave exactly as today.
+denial check. An owner-only validation error (for example a `setup` key) is valid
+as the repository file but invalid as the owner file, so it still denies review and
+worker runs for every repository under that owner, including `jumi-config` itself.
+Jobs log the owner state next to the existing settings diagnostic.
+
+Owner-file states and what each does:
+
+| Owner state | Review | Worker jobs (implement, follow-up, conflict) |
+|-------------|--------|-----------------------------------------------|
+| Valid | Runs normally under the repository settings | Runs normally |
+| Invalid (parser error, unknown key, or repository-only key) | No runner starts; the head gets a `failure` status naming `<owner>/jumi-config/.jumi.yml` and the parser error. No earlier green verdict is carried onto the head. A failed status publish is logged and still starts no runner | No runner starts; nothing is pushed, refreshed, re-run in CI, or released from a merge hold through a path that would use default settings. One note where the job was started names the owner file and the cause; retries do not repeat the note |
+| Unreadable (failed read) | Same denial as invalid, with `could not be read` as the cause | Same denial as invalid, with `could not be read` as the cause |
+| Missing for a required owner (no `jumi-config` repository or file) | Same denial as unreadable | Same denial as unreadable |
+| Missing for a non-required owner (no `jumi-config` repository or file) | Changes nothing; the review runs normally | Changes nothing; the job runs normally |
+
+Queued work checks the owner state again when it starts, so a job queued while the
+file was valid still stops once the file is invalid; a job that is already running
+keeps the decision it started with. A valid repository file never overrides an
+invalid or unreadable owner file. Once the owner file is fixed, the next event for
+that pull or issue works normally, with no remembered denial. The denial holds with
+an absent or empty runner chain, on green-verdict carry, and on hold settlement, and
+never falls into the continue-on-read-error path.
+
+Pull requests in `<owner>/jumi-config` that change `.jumi.yml` have their head
+validated as a candidate owner file. The head is never used as policy. A pull that
+adds a disallowed key (for example `setup`) gets a `failure` status naming the key.
+Deleting `.jumi.yml` in the head denies for a required owner with the same `missing
+file` denial as the default branch (no failure for other owners), and head content
+that is missing or blank (whitespace-only) denies as unreadable (`could not be read`).
+
+Repairing a broken owner file: its own repair pull cannot get a green Jumi check
+(because the broken default branch still denies it), so a person repairs it by
+merging past the status in the forge UI, or by editing the default branch directly.

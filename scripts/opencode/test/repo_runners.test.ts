@@ -46,6 +46,7 @@ describe("allowed_runners parsing", () => {
         reviewDrafts: false,
         reviewBudget: {},
         strictBranchRefresh: false,
+        reviewLast: false,
         reviewCarry: true,
         workerReviewRules: true,
         retitleAdoptedPrs: true,
@@ -74,6 +75,7 @@ describe("allowed_runners parsing", () => {
         reviewDrafts: false,
         reviewBudget: {},
         strictBranchRefresh: false,
+        reviewLast: false,
         reviewCarry: true,
         workerReviewRules: true,
         retitleAdoptedPrs: true,
@@ -153,7 +155,10 @@ describe("resolveRepoChain", () => {
 
   test("invalid file fails closed", async () => {
     const res = await resolveRepoChain({
-      api: { getRepoFile: async () => ({ found: true, content: "nope: 1\n" }) },
+      api: {
+        getRepoFile: async (_o: string, r: string) =>
+          r === "jumi-config" ? { found: true, content: "automerge: true\n" } : { found: true, content: "nope: 1\n" },
+      },
       owner: "o",
       repo: "r",
       defaultBranch: "main",
@@ -222,7 +227,8 @@ describe("review runner allow-list", () => {
     await withWorkspace(async (workspace) => {
       let ran = 0;
       const { api, statuses } = repoRunnersApi({
-        getRepoFile: async () => ({ found: true, content: "nope: 1\n" }),
+        getRepoFile: async (_o: string, r: string) =>
+          r === "jumi-config" ? { found: true, content: "automerge: true\n" } : { found: true, content: "nope: 1\n" },
       });
       const result = await reviewPullRequest({
         api: api as never,
@@ -542,7 +548,10 @@ describe("applyRepoChain fail-closed ordering", () => {
     let published = 0;
     await expect(
       applyRepoChain({
-        api: { getRepoFile: async () => ({ found: true, content: "nope: 1\n" }) },
+        api: {
+          getRepoFile: async (_o: string, r: string) =>
+            r === "jumi-config" ? { found: true, content: "automerge: true\n" } : { found: true, content: "nope: 1\n" },
+        },
         owner: "o",
         repo: "r",
         defaultBranch: "main",
@@ -561,7 +570,8 @@ describe("applyRepoChain fail-closed ordering", () => {
     await withWorkspace(async (workspace) => {
       let ran = 0;
       const { api } = repoRunnersApi({
-        getRepoFile: async () => ({ found: true, content: "nope: 1\n" }),
+        getRepoFile: async (_o: string, r: string) =>
+          r === "jumi-config" ? { found: true, content: "automerge: true\n" } : { found: true, content: "nope: 1\n" },
         createCommitStatus: async () => {
           throw new Error("status store unavailable");
         },

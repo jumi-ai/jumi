@@ -1015,6 +1015,31 @@ export function shouldResetConflictRound(result: MergeDefaultResult): boolean {
 
 export async function implementConflict(opts: ImplementOptions): Promise<ConflictResult> {
   const log = opts.logger ?? logDefault;
+  // Owner file denies before any runner starts, push, or hold release.
+  // One idempotent note where the job was started; retries do not repeat.
+  {
+    const { isOwnerDenied, loadOwnerState, ownerDenialReason } = await import("./owner_denial.ts");
+    const { upsertWorkerComment } = await import("./gitea_issues.ts");
+    let denied: string | undefined;
+    try {
+      const ownerState = await loadOwnerState(opts.api, opts.job.owner, log, opts.configRequiredOwners);
+      if (isOwnerDenied(ownerState)) denied = ownerDenialReason(opts.job.owner, ownerState);
+    } catch (err) {
+      const { errorMessage } = await import("./util/error.ts");
+      denied = `${opts.job.owner}/jumi-config/.jumi.yml could not be read: ${errorMessage(err)}`;
+    }
+    if (denied) {
+      await upsertWorkerComment(
+        opts.api,
+        opts.job.owner,
+        opts.job.repo,
+        opts.job.issueNumber,
+        opts.botUsername,
+        denied
+      ).catch(() => undefined);
+      return { status: "skipped", reason: denied };
+    }
+  }
   const timeoutMs = opts.timeoutMs ?? CONFLICT_TIMEOUT_MS;
   const claimed = await beginClaimedWorktree({
     ...opts,
@@ -1641,6 +1666,9 @@ export async function implementConflict(opts: ImplementOptions): Promise<Conflic
             botUsername: opts.botUsername,
             log,
             pushConfirm: pushConfirmForJobOpts(opts as never),
+            strictRefreshSlots: (
+              opts as { strictRefreshSlots?: import("./automerge_review_last.ts").ReviewLastSlotStore }
+            ).strictRefreshSlots,
           });
         } catch (err) {
           if (await inspectRemoteContainsDefault(loop, branch, opts.job.defaultBranch)) {

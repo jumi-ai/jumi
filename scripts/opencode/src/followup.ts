@@ -336,9 +336,11 @@ async function resolveHeldEarlyThroughGate(
     deploymentTrusted?: readonly string[];
     deploymentIgnore?: readonly string[];
     deploymentBlocking?: readonly string[];
+    configRequiredOwners?: ImplementOptions["configRequiredOwners"];
     trigger?: IssueJob["trigger"];
     log: (message: string) => void;
     reviewTrust?: ImplementOptions["reviewTrust"];
+    sits?: import("./router_sits.ts").RouterSitStore;
   },
   kind: "completed" | "skipped",
   reason?: string
@@ -378,6 +380,7 @@ async function resolveHeldEarlyThroughGate(
       owner: opts.owner,
       repo: opts.repo,
       prNumber,
+      ...(opts.sits ? { sits: opts.sits } : {}),
       latches,
       latchKey,
       intent: kind === "completed" ? { kind: "completed" } : { kind: "skipped", reason: reason ?? "follow-up skipped" },
@@ -395,6 +398,7 @@ async function resolveHeldEarlyThroughGate(
       deploymentTrusted: opts.deploymentTrusted,
       deploymentIgnore: opts.deploymentIgnore,
       deploymentBlocking: opts.deploymentBlocking,
+      configRequiredOwners: opts.configRequiredOwners,
       log: opts.log,
       ...(opts.reviewTrust
         ? {
@@ -1802,6 +1806,22 @@ async function runMergeOnlyFollowUp(
     return await runClaimedLoop(loop, (opts as { abortSignal?: AbortSignal }).abortSignal, async () => {
       if (isStrictRefresh) {
         const { recheckStrictRefreshEligibility } = await import("./strict_refresh.ts");
+        // Review-last opt-in (issue #1100): resolve the default-branch
+        // `.jumi.yml` so the pre-write recheck skips the green verdict in
+        // this mode (the final review runs after the refresh).
+        let strictReviewLast = false;
+        try {
+          const { resolveReviewLastEnabled } = await import("./strict_refresh_review_last.ts");
+          strictReviewLast = await resolveReviewLastEnabled({
+            api: opts.api as never,
+            owner,
+            repo,
+            defaultBranch: opts.job.defaultBranch,
+            log,
+          });
+        } catch {
+          strictReviewLast = false;
+        }
         const { skipReason } = await recheckStrictRefreshEligibility({
           api: opts.api as never,
           owner,
@@ -1812,6 +1832,7 @@ async function runMergeOnlyFollowUp(
           policy: opts as never,
           ignoreConflictsLabel: (opts as { ignoreConflictsLabel?: string }).ignoreConflictsLabel,
           defaultBranch: opts.job.defaultBranch,
+          reviewLast: strictReviewLast,
           log,
         });
         if (skipReason) {
@@ -1872,6 +1893,22 @@ async function runMergeOnlyFollowUp(
       }
       if (isStrictRefresh) {
         const { recheckStrictRefreshEligibility } = await import("./strict_refresh.ts");
+        // Review-last opt-in (issue #1100): same default-branch setting as
+        // the pre-write recheck above; the post-merge recheck must also
+        // skip the green gate in this mode.
+        let strictReviewLastPost = false;
+        try {
+          const { resolveReviewLastEnabled } = await import("./strict_refresh_review_last.ts");
+          strictReviewLastPost = await resolveReviewLastEnabled({
+            api: opts.api as never,
+            owner,
+            repo,
+            defaultBranch: opts.job.defaultBranch,
+            log,
+          });
+        } catch {
+          strictReviewLastPost = false;
+        }
         const { skipReason } = await recheckStrictRefreshEligibility({
           api: opts.api as never,
           owner,
@@ -1882,6 +1919,7 @@ async function runMergeOnlyFollowUp(
           policy: opts as never,
           ignoreConflictsLabel: (opts as { ignoreConflictsLabel?: string }).ignoreConflictsLabel,
           defaultBranch: opts.job.defaultBranch,
+          reviewLast: strictReviewLastPost,
           log,
         });
         if (skipReason) {
@@ -1905,6 +1943,9 @@ async function runMergeOnlyFollowUp(
           botUsername: opts.botUsername,
           log,
           pushConfirm: pushConfirmForJobOpts(opts as never),
+          strictRefreshSlots: (
+            opts as { strictRefreshSlots?: import("./automerge_review_last.ts").ReviewLastSlotStore }
+          ).strictRefreshSlots,
         });
       } catch (err) {
         const { errorMessage } = await import("./util/error.ts");
@@ -2113,6 +2154,32 @@ export async function implementFollowUp(
   opts: ImplementOptions & { sleep?: (ms: number) => Promise<void> }
 ): Promise<FollowUpResult> {
   const log = opts.logger ?? logDefault;
+  // Owner file denies before any runner starts, push, refresh, rerun, or
+  // hold release. One idempotent note where the job was started; retries
+  // do not repeat it. Checked at start so queued work re-reads the file.
+  {
+    const { isOwnerDenied, loadOwnerState, ownerDenialReason } = await import("./owner_denial.ts");
+    const { upsertWorkerComment } = await import("./gitea_issues.ts");
+    let denied: string | undefined;
+    try {
+      const ownerState = await loadOwnerState(opts.api, opts.job.owner, log, opts.configRequiredOwners);
+      if (isOwnerDenied(ownerState)) denied = ownerDenialReason(opts.job.owner, ownerState);
+    } catch (err) {
+      const { errorMessage } = await import("./util/error.ts");
+      denied = `${opts.job.owner}/jumi-config/.jumi.yml could not be read: ${errorMessage(err)}`;
+    }
+    if (denied) {
+      await upsertWorkerComment(
+        opts.api,
+        opts.job.owner,
+        opts.job.repo,
+        opts.job.issueNumber,
+        opts.botUsername,
+        denied
+      ).catch(() => undefined);
+      return { status: "skipped", reason: denied };
+    }
+  }
   // Single default-branch file read for the whole wake. Every consumer below
   // derives from `settingsSnapshot` via the existing pure `effective*`
   // helpers; fail-open to deployment caps and the deployer lists.
@@ -2233,9 +2300,13 @@ export async function implementFollowUp(
         deploymentTrusted: opts.trustedSenderLogins,
         deploymentIgnore: opts.followupIgnoreLogins,
         deploymentBlocking: opts.blockingQuestionAuthors,
+        configRequiredOwners: opts.configRequiredOwners,
         trigger: opts.job.trigger,
         log,
         ...(opts.reviewTrust ? { reviewTrust: opts.reviewTrust } : {}),
+        ...((opts as { sits?: import("./router_sits.ts").RouterSitStore }).sits
+          ? { sits: (opts as { sits?: import("./router_sits.ts").RouterSitStore }).sits }
+          : {}),
       },
       "skipped",
       assigned.status === "cancelled" ? (isStrictRefreshGate ? strictGateReason : "job cancelled") : assigned.reason
@@ -2271,9 +2342,13 @@ export async function implementFollowUp(
         deploymentTrusted: opts.trustedSenderLogins,
         deploymentIgnore: opts.followupIgnoreLogins,
         deploymentBlocking: opts.blockingQuestionAuthors,
+        configRequiredOwners: opts.configRequiredOwners,
         trigger: opts.job.trigger,
         log,
         ...(opts.reviewTrust ? { reviewTrust: opts.reviewTrust } : {}),
+        ...((opts as { sits?: import("./router_sits.ts").RouterSitStore }).sits
+          ? { sits: (opts as { sits?: import("./router_sits.ts").RouterSitStore }).sits }
+          : {}),
       },
       "skipped",
       "no open jumi closing PR"
@@ -2325,6 +2400,9 @@ export async function implementFollowUp(
       owner,
       repo,
       prNumber: pr.number,
+      ...((opts as { sits?: import("./router_sits.ts").RouterSitStore }).sits
+        ? { sits: (opts as { sits?: import("./router_sits.ts").RouterSitStore }).sits }
+        : {}),
       latches,
       latchKey,
       intent: kind === "completed" ? { kind: "completed" } : { kind: "skipped", reason: reason ?? "follow-up skipped" },
@@ -2334,6 +2412,7 @@ export async function implementFollowUp(
       deploymentTrusted: opts.trustedSenderLogins,
       deploymentIgnore: opts.followupIgnoreLogins,
       deploymentBlocking: opts.blockingQuestionAuthors,
+      configRequiredOwners: opts.configRequiredOwners,
       log,
       targetUrl: pr.html_url,
       ...(wakeTrust ? { trust: wakeTrust } : {}),
@@ -3892,6 +3971,9 @@ export async function implementFollowUp(
             botUsername: opts.botUsername,
             log,
             pushConfirm: pushConfirmForJobOpts(opts as never),
+            strictRefreshSlots: (
+              opts as { strictRefreshSlots?: import("./automerge_review_last.ts").ReviewLastSlotStore }
+            ).strictRefreshSlots,
           });
         } catch (err) {
           const remoteSha = await inspectMovedPrHead(loop, branch, attemptedHeadSha);
@@ -4043,6 +4125,9 @@ export async function implementFollowUp(
           issueNumber: opts.job.issueNumber,
           baseBranch: opts.job.defaultBranch,
           log,
+          strictRefreshSlots: (
+            opts as { strictRefreshSlots?: import("./automerge_review_last.ts").ReviewLastSlotStore }
+          ).strictRefreshSlots,
         });
       } catch {
         // Best-effort: never fail the follow-up on an automerge retry.

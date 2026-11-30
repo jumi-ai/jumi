@@ -2629,3 +2629,103 @@ describe("truthful automerge cancellation outcomes", () => {
     expect(policyApi.calls).not.toContain("cancelAutoMerge");
   });
 });
+
+describe("review-last turn fencing for automerge schedules (issue #1100)", () => {
+  function reviewLastApi() {
+    const api = automergeApi();
+    api.getRepoFile = async () => {
+      api.calls.push("getRepoFile");
+      return { found: true, content: "automerge: true\nreview_last: true\n" };
+    };
+    api.getBranch = async () => {
+      api.calls.push("getBranch");
+      return {
+        protected: true,
+        strict: true,
+        enableStatusCheck: true,
+        requiredContexts: [JUMI_REVIEW_CONTEXT],
+      };
+    };
+    return api;
+  }
+
+  test("schedule without a slot store never schedules on a strict target", async () => {
+    const api = reviewLastApi();
+    const result = await scheduleAutomergeForPr(scheduleInput(api));
+    expect(result).toEqual({ scheduled: false });
+    expect(api.calls).not.toContain("scheduleAutoMerge");
+    expect(api.notes).toHaveLength(1);
+    expect(api.notes[0]).toContain("review-last turn");
+  });
+
+  test("schedule with the holder slot for the current head schedules", async () => {
+    const api = reviewLastApi();
+    const result = await scheduleAutomergeForPr({
+      ...scheduleInput(api),
+      strictRefreshSlots: {
+        getSlot: async () => ({ prNumber: 3, headSha: "headsha" }),
+      },
+    });
+    expect(result).toEqual({ scheduled: true });
+    expect(api.calls).toContain("scheduleAutoMerge");
+  });
+
+  test("schedule with another holder's slot never schedules", async () => {
+    const api = reviewLastApi();
+    const result = await scheduleAutomergeForPr({
+      ...scheduleInput(api),
+      strictRefreshSlots: {
+        getSlot: async () => ({ prNumber: 4, headSha: "other-sha" }),
+      },
+    });
+    expect(result).toEqual({ scheduled: false });
+    expect(api.calls).not.toContain("scheduleAutoMerge");
+  });
+
+  test("restore without a slot store never restores on a strict target", async () => {
+    const api = reviewLastApi();
+    api.getRepo = async () => {
+      api.calls.push("getRepo");
+      return {
+        name: "demo",
+        full_name: "kirmanak/demo",
+        html_url: "https://github.com/kirmanak/demo",
+        clone_url: "https://github.com/kirmanak/demo.git",
+        default_branch: "main",
+        owner: { login: "kirmanak" },
+        allowAutoMerge: true,
+        allowSquashMerge: true,
+      };
+    };
+    await ensureAutomergeAfterPush({
+      api,
+      forgeKind: "github",
+      owner: "kirmanak",
+      repo: "demo",
+      prNumber: 3,
+      wasScheduled: true,
+      automergeRepos: ["kirmanak/demo"],
+      botUsername: "jumi",
+      log: () => undefined,
+    });
+    expect(api.calls).not.toContain("scheduleAutoMerge");
+  });
+
+  test("label change without a slot store never schedules on a strict target", async () => {
+    const { handleAutomergeLabelChange } = await import("../src/automerge.ts");
+    const api = reviewLastApi();
+    const result = await handleAutomergeLabelChange({
+      api,
+      forgeKind: "gitea",
+      owner: "kirmanak",
+      repo: "demo",
+      prNumber: 3,
+      baseBranch: "main",
+      automergeRepos: ["kirmanak/demo"],
+      botUsername: "jumi",
+      log: () => undefined,
+    });
+    expect(result.action).toBe("none");
+    expect(api.calls).not.toContain("scheduleAutoMerge");
+  });
+});

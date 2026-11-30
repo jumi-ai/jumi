@@ -566,27 +566,46 @@ export async function expireStrictRefreshSlotsOnTick(opts: {
         const { jobs } =
           keepReason || !repo || !freshTip
             ? { jobs: [] }
-            : await shouldEnqueueStrictRefreshOnPush(
-                {
-                  ref: `refs/heads/${target.baseBranch}`,
-                  before: freshTip,
-                  after: freshTip,
-                  repository: {
-                    full_name: repo.full_name,
-                    default_branch: repo.default_branch,
-                    clone_url: repo.clone_url,
-                    html_url: repo.html_url,
-                  },
-                  pusher: { login: "strict-refresh-admit-next" },
-                  sender: { login: "strict-refresh-admit-next" },
-                } as never,
-                opts.policy,
-                opts.api,
-                opts.log,
-                opts.slots,
-                now,
-                opts.hasPendingFollowUp
-              );
+            : await (async () => {
+                // Review-last opt-in (issue #1100): resolve the
+                // default-branch `.jumi.yml` so the admit-next drain keeps
+                // the no-green admission in this mode.
+                let tickReviewLast = false;
+                try {
+                  const { resolveReviewLastEnabled } = await import("./strict_refresh_review_last.ts");
+                  tickReviewLast = await resolveReviewLastEnabled({
+                    api: opts.api as never,
+                    owner: target.owner,
+                    repo: target.repo,
+                    defaultBranch: repo.default_branch,
+                    log: opts.log,
+                  });
+                } catch {
+                  tickReviewLast = false;
+                }
+                return shouldEnqueueStrictRefreshOnPush(
+                  {
+                    ref: `refs/heads/${target.baseBranch}`,
+                    before: freshTip,
+                    after: freshTip,
+                    repository: {
+                      full_name: repo.full_name,
+                      default_branch: repo.default_branch,
+                      clone_url: repo.clone_url,
+                      html_url: repo.html_url,
+                    },
+                    pusher: { login: "strict-refresh-admit-next" },
+                    sender: { login: "strict-refresh-admit-next" },
+                  } as never,
+                  opts.policy,
+                  opts.api,
+                  opts.log,
+                  opts.slots,
+                  now,
+                  opts.hasPendingFollowUp,
+                  tickReviewLast
+                );
+              })();
         for (const partial of jobs) {
           const job: IssueJob = {
             ...partial,
@@ -655,6 +674,21 @@ export async function expireStrictRefreshSlotsOnTick(opts: {
       // lost main-push event does not carry into reconciliation.
       const freshTip = await readFreshBranchTip(opts.api, slot.owner, slot.repo, slot.baseBranch, opts.log);
       const tip = freshTip ?? slot.baseSha;
+      // Review-last opt-in (issue #1100): same default-branch setting so
+      // the timeout drain preserves the no-green admission in this mode.
+      let timeoutReviewLast = false;
+      try {
+        const { resolveReviewLastEnabled } = await import("./strict_refresh_review_last.ts");
+        timeoutReviewLast = await resolveReviewLastEnabled({
+          api: opts.api as never,
+          owner: slot.owner,
+          repo: slot.repo,
+          defaultBranch: repo.default_branch,
+          log: opts.log,
+        });
+      } catch {
+        timeoutReviewLast = false;
+      }
       const { jobs } = await shouldEnqueueStrictRefreshOnPush(
         {
           ref: `refs/heads/${slot.baseBranch}`,
@@ -674,7 +708,8 @@ export async function expireStrictRefreshSlotsOnTick(opts: {
         opts.log,
         opts.slots,
         now,
-        opts.hasPendingFollowUp
+        opts.hasPendingFollowUp,
+        timeoutReviewLast
       );
       for (const partial of jobs) {
         const job: IssueJob = {

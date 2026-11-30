@@ -18,6 +18,8 @@ export interface SettleHeldCancelOpts {
   deploymentTrusted?: readonly string[];
   deploymentIgnore?: readonly string[];
   deploymentBlocking?: readonly string[];
+  /** Owners that must have a readable `<owner>/jumi-config` `.jumi.yml`. Unset means none. */
+  configRequiredOwners?: readonly string[] | Set<string> | Record<string, string | undefined> | undefined | null;
   log?: (message: string) => void;
   reason?: string;
   /** Signed-block verification coordinates for the settlement decision. */
@@ -97,6 +99,7 @@ export async function settleHeldCancelThroughGate(opts: SettleHeldCancelOpts): P
       deploymentTrusted: opts.deploymentTrusted,
       deploymentIgnore: opts.deploymentIgnore,
       deploymentBlocking: opts.deploymentBlocking,
+      configRequiredOwners: opts.configRequiredOwners,
       log,
       ...(opts.trust ? { trust: opts.trust } : {}),
     });

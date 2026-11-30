@@ -187,7 +187,8 @@ describe("kill switch deletes skip latches", () => {
         listOpenPulls: async () => [pr],
         getPR: async () => pr,
         getRepo: async () => makeRepo(),
-        getRepoFile: async () => ({ found: false }),
+        getRepoFile: async (_o: string, r: string) =>
+          r === "jumi-config" ? { found: true, content: "automerge: true\n" } : { found: false },
         getCollaboratorPermission: async () => ({ permission: "write" }),
         listPullReviews: async () => [
           {

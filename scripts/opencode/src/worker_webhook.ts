@@ -318,6 +318,9 @@ async function clearSitForEnqueue(
   if (!sits) return undefined;
   try {
     await sits.clear(owner, repo, number);
+    // A close/merge retires the PR-backed wait even when the answer never
+    // arrived. Best-effort: missing detail on old images is a no-op.
+    await sits.clearMaintainerWait?.(owner, repo, number);
   } catch (err) {
     if (isQueueUnavailable(err)) {
       logger(`queue unavailable: ${(err as Error).message}`);
@@ -513,6 +516,7 @@ export async function cancelLedgerWorkerJobs(opts: {
   deploymentTrusted?: readonly string[];
   deploymentIgnore?: readonly string[];
   deploymentBlocking?: readonly string[];
+  configRequiredOwners?: readonly string[] | Set<string> | Record<string, string | undefined> | undefined | null;
   reviewTrust?: HandleWorkerWebhookDeps["reviewTrust"];
 }): Promise<{ key: string; cancelled: true }> {
   const key = cancelKey(opts.owner, opts.repo, opts.issueNumber);
@@ -531,6 +535,7 @@ export async function cancelLedgerWorkerJobs(opts: {
     deploymentTrusted: opts.deploymentTrusted,
     deploymentIgnore: opts.deploymentIgnore,
     deploymentBlocking: opts.deploymentBlocking,
+    configRequiredOwners: opts.configRequiredOwners,
     log: (message) => opts.logger?.(message),
     reason: "unassigned",
     ...(opts.reviewTrust
@@ -590,6 +595,7 @@ export async function handleWorkerWebhookEvent(
           api: deps.api,
           log: logger,
           ...(admission ? { ...admission } : {}),
+          strictRefreshSlots: deps.strictSlots,
         });
         if (handled.handled) return json(202, { queued: false, reason: handled.reason });
       } catch (err) {
@@ -1015,6 +1021,23 @@ export async function handleWorkerWebhookEvent(
         const [pushOwner, pushRepo] = (payload.repository?.full_name ?? "").split("/");
         const strictPending =
           pushOwner && pushRepo ? strictPendingFollowUpChecker(pushOwner, pushRepo, deps.review) : undefined;
+        // Review-last opt-in (issue #1100): resolve the default-branch
+        // `.jumi.yml` here and thread it to admission.
+        let strictReviewLast = false;
+        try {
+          const { resolveReviewLastEnabled } = await import("./strict_refresh_review_last.ts");
+          if (pushOwner && pushRepo) {
+            strictReviewLast = await resolveReviewLastEnabled({
+              api: deps.api as never,
+              owner: pushOwner,
+              repo: pushRepo,
+              defaultBranch: payload.repository?.default_branch ?? "",
+              log: logger,
+            });
+          }
+        } catch {
+          strictReviewLast = false;
+        }
         const strict = await shouldEnqueueStrictRefreshOnPush(
           payload,
           policy as never,
@@ -1022,7 +1045,8 @@ export async function handleWorkerWebhookEvent(
           logger,
           strictSlots,
           undefined,
-          strictPending
+          strictPending,
+          strictReviewLast
         );
         for (const partial of strict.jobs) {
           const job: IssueJob = {
@@ -1181,6 +1205,11 @@ export async function handleWorkerWebhookEvent(
                   await deps.sits.clear(owner, repo, prNumber);
                 } catch (err) {
                   logger(`sit clear failed: ${errorMessage(err)}`);
+                }
+                try {
+                  await deps.sits.clearMaintainerWait?.(owner, repo, prNumber);
+                } catch (err) {
+                  logger(`maintainer wait clear failed: ${errorMessage(err)}`);
                 }
               }
               return json(202, { released: true, key: `${owner}/${repo}#${prNumber}` });
