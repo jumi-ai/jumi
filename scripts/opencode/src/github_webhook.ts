@@ -35,7 +35,7 @@ import { normalizeBlankTrustedSenders, withIssueAuthorPermission } from "./permi
 import { parsePushPayload, shouldEnqueuePushConflicts } from "./push_webhook.ts";
 import type { EnqueueResult } from "./queue.ts";
 import { resolveRepoPolicy } from "./repo_policy.ts";
-import { isRepoUnreadableMergedLoad, loadReviewDraftsEnabled } from "./repo_settings.ts";
+import { isOwnerFileUnreadableError, isRepoUnreadableMergedLoad, loadReviewDraftsEnabled } from "./repo_settings.ts";
 import { enqueueCiWakeWithGate, enqueueReviewWithCiGate } from "./review_gate.ts";
 import { isQueueUnavailable } from "./review_jobs.ts";
 import { normalizeSitReason, type RouterSitStore } from "./router_sits.ts";
@@ -721,7 +721,10 @@ export async function handleGithubWebhookEvent(
           if (draftOwner && draftRepo && draftsApi && typeof draftsApi.getRepoFile === "function") {
             reviewDrafts = await loadReviewDraftsEnabled(draftsApi, draftOwner, draftRepo, defaultBranch, logger);
           }
-        } catch {
+        } catch (err) {
+          // An owner-file lookup error fails closed instead of silently
+          // treating drafts as skippable with deployment-only values.
+          if (isOwnerFileUnreadableError(err)) throw err;
           reviewDrafts = false;
         }
         const validation = validateGithubReview(payload, policy, { reviewDrafts });
@@ -940,6 +943,10 @@ export async function handleGithubWebhookEvent(
           logger(`queue unavailable: ${err.message}`);
           return json(503, { error: "queue unavailable" });
         }
+        if (isOwnerFileUnreadableError(err)) {
+          logger(`owner settings unreadable: ${errorMessage(err)}`);
+          return json(500, { error: "owner settings unreadable" });
+        }
         logger(`invalid webhook payload: ${errorMessage(err)}`);
         return json(400, { error: "invalid webhook payload" });
       }
@@ -1099,6 +1106,10 @@ export async function handleGithubWebhookEvent(
         if (isQueueUnavailable(err)) {
           logger(`queue unavailable: ${err.message}`);
           return json(503, { error: "queue unavailable" });
+        }
+        if (isOwnerFileUnreadableError(err)) {
+          logger(`owner settings unreadable: ${errorMessage(err)}`);
+          return json(500, { error: "owner settings unreadable" });
         }
         logger(`invalid webhook payload: ${errorMessage(err)}`);
         return json(400, { error: "invalid webhook payload" });
@@ -1716,6 +1727,10 @@ export async function handleGithubWebhookEvent(
     if (isQueueUnavailable(err)) {
       logger(`queue unavailable: ${err.message}`);
       return json(503, { error: "queue unavailable" });
+    }
+    if (isOwnerFileUnreadableError(err)) {
+      logger(`owner settings unreadable: ${errorMessage(err)}`);
+      return json(500, { error: "owner settings unreadable" });
     }
     logger(`invalid webhook payload: ${errorMessage(err)}`);
     return json(400, { error: "invalid webhook payload" });

@@ -1,6 +1,11 @@
 import type { PullFile } from "./ports.ts";
 import { REVIEW_RUBRIC } from "./prompt.ts";
-import { isOwnerFileUnreadableError, isWorkerReviewRulesEnabled, loadRepoSettings, type RepoSettingsLoad } from "./repo_settings.ts";
+import {
+  isOwnerFileUnreadableError,
+  isWorkerReviewRulesEnabled,
+  loadRepoSettings,
+  type RepoSettingsLoad,
+} from "./repo_settings.ts";
 import {
   DEFAULT_MAX_REVIEW_MD_BYTES,
   parseReviewMdSections,

@@ -154,8 +154,7 @@ export async function resolveRepoPolicy(
     }
     const repoSetsTrusted = load.state === "valid" && load.trustedSenders !== undefined;
     if (repoSetsTrusted && explicit !== undefined) return { ...explicit, trustedSenders: undefined };
-    const hasFileApi =
-      !!api && typeof (api as unknown as { getRepoFile?: unknown }).getRepoFile === "function";
+    const hasFileApi = !!api && typeof (api as unknown as { getRepoFile?: unknown }).getRepoFile === "function";
     if (!hasFileApi) {
       if (explicit === undefined) return undefined;
       return { ...explicit, trustedSenders: undefined };
@@ -229,7 +228,6 @@ export async function resolveRepoPolicy(
           await ownerFor(load)
         );
       } catch (ownerErr) {
-        if (opts.onUnreadable === "throw") throw ownerErr;
         if (isOwnerFileUnreadableError(ownerErr)) {
           const message = errorMessage(ownerErr);
           const deny: RepoSettingsLoad = {

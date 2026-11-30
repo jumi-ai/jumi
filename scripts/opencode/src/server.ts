@@ -51,6 +51,7 @@ import {
   effectiveLeaseMs,
   effectiveReviewBudget,
   effectiveTimeoutMsForKind,
+  isOwnerFileUnreadableError,
   isReviewDraftsEnabled,
   loadDefaultBranchSettings,
   loadReviewDraftsEnabled,
@@ -555,7 +556,10 @@ export function createFetchHandler(config: ServiceConfig, deps: FetchHandlerDeps
             if (draftOwner && draftRepo && draftsApi && typeof draftsApi.getRepoFile === "function") {
               reviewDrafts = await loadReviewDraftsEnabled(draftsApi, draftOwner, draftRepo, defaultBranch, logger);
             }
-          } catch {
+          } catch (err) {
+            // An owner-file lookup error fails closed instead of silently
+            // treating drafts as skippable with deployment-only values.
+            if (isOwnerFileUnreadableError(err)) throw err;
             reviewDrafts = false;
           }
           const validation = validateWebhookPayload(
@@ -804,6 +808,10 @@ export function createFetchHandler(config: ServiceConfig, deps: FetchHandlerDeps
           if (isQueueUnavailable(err)) {
             logger(`queue unavailable: ${err.message}`);
             return json(503, { error: "queue unavailable" });
+          }
+          if (isOwnerFileUnreadableError(err)) {
+            logger(`owner settings unreadable: ${errorMessage(err)}`);
+            return json(500, { error: "owner settings unreadable" });
           }
           logger(`invalid webhook payload: ${errorMessage(err)}`);
           return json(400, { error: "invalid webhook payload" });

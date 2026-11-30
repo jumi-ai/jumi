@@ -320,6 +320,7 @@ describe("board maintainer waits (#1094)", () => {
         getPR: async () => ({ state: "open", merged: false }),
         closePullRequest: async () => ({}),
         reopenPullRequest: async () => ({}),
+        getRepo: async () => ({}),
       },
     });
     const openRes = await openHandler(kickRequest({ owner: "acme", repo: "demo", number: 892 }));
@@ -336,6 +337,7 @@ describe("board maintainer waits (#1094)", () => {
         getPR: async () => ({ state: "closed", merged: true }),
         closePullRequest: async () => ({}),
         reopenPullRequest: async () => ({}),
+        getRepo: async () => ({}),
       },
     });
     const mergedRes = await mergedHandler(kickRequest({ owner: "acme", repo: "demo", number: 892 }));

@@ -609,9 +609,9 @@ describe("owner inheritance registry", () => {
     // Worker review-rules and strict-refresh guards also fail closed instead
     // of dropping owner narrowing: rules rethrow, refresh stays left.
     const { loadImplementReviewRules } = await import("../src/worker_review_rules.ts");
-    await expect(loadImplementReviewRules({ api: api as any, owner: "o", repo: "r", defaultBranch: "main" })).rejects.toBe(
-      boom,
-    );
+    await expect(
+      loadImplementReviewRules({ api: api as any, owner: "o", repo: "r", defaultBranch: "main" })
+    ).rejects.toBe(boom);
     const { isStrictRefreshLeftToAuthor } = await import("../src/strict_refresh.ts");
     expect(
       await isStrictRefreshLeftToAuthor(
@@ -619,15 +619,23 @@ describe("owner inheritance registry", () => {
         "o",
         "r",
         { number: 7, state: "open", head: { sha: "abc", repo: { full_name: "o/r" } } } as any,
-        { botUsername: "jumi", defaultBranch: "main" },
-      ),
+        { botUsername: "jumi", defaultBranch: "main" }
+      )
     ).toBe(true);
     // Conflict pickup/push ignore-label paths also fail closed instead of
     // proceeding with the deployment label that drops an owner-narrowed label.
     const { conflictJobIfUnmergeable } = await import("../src/pickup.ts");
     const pickupApi = {
       ...api,
-      getPR: async () => ({ number: 7, merged: false, state: "open", mergeable: false, user: { login: "someone" }, head: { sha: "abc" }, labels: [] }),
+      getPR: async () => ({
+        number: 7,
+        merged: false,
+        state: "open",
+        mergeable: false,
+        user: { login: "someone" },
+        head: { sha: "abc" },
+        labels: [],
+      }),
     };
     expect(
       await conflictJobIfUnmergeable(
@@ -635,17 +643,27 @@ describe("owner inheritance registry", () => {
         { owner: "o", repo: "r", defaultBranch: "main" } as any,
         7,
         () => {},
-        { botUsername: "jumi" },
-      ),
+        { botUsername: "jumi" }
+      )
     ).toBe(undefined);
     const { shouldEnqueuePushConflicts, shouldEnqueueSharedWaiterMerges } = await import("../src/push_webhook.ts");
     const pushPayload = {
       ref: "refs/heads/main",
       after: "abc123",
-      repository: { full_name: "o/r", default_branch: "main", clone_url: "https://example.invalid/o/r.git", html_url: "https://example.invalid/o/r" },
+      repository: {
+        full_name: "o/r",
+        default_branch: "main",
+        clone_url: "https://example.invalid/o/r.git",
+        html_url: "https://example.invalid/o/r",
+      },
       pusher: { login: "someone" },
     } as any;
-    const pushPolicy = { botUsername: "jumi", allowedOrgs: ["o"], allowedRepos: [], giteaUrl: "https://example.invalid" } as any;
+    const pushPolicy = {
+      botUsername: "jumi",
+      allowedOrgs: ["o"],
+      allowedRepos: [],
+      giteaUrl: "https://example.invalid",
+    } as any;
     const pushApi = {
       ...api,
       listOpenPulls: async () => [],
@@ -653,7 +671,9 @@ describe("owner inheritance registry", () => {
     const pushDecision = await shouldEnqueuePushConflicts(pushPayload, pushPolicy, pushApi as any);
     expect(pushDecision.type).toBe("skip");
     if (pushDecision.type === "skip") expect(pushDecision.reason).toContain("unreadable");
-    expect(await shouldEnqueueSharedWaiterMerges(pushPayload, { botUsername: "jumi" } as any, pushApi as any, undefined)).toEqual([]);
+    expect(
+      await shouldEnqueueSharedWaiterMerges(pushPayload, { botUsername: "jumi" } as any, pushApi as any, undefined)
+    ).toEqual([]);
     // Head validation fails closed on an owner lookup error.
     const headFailure = await invalidHeadSettingsFailure({
       api: api as any,

@@ -90,7 +90,6 @@ export const DEFAULT_CI_GATE_WAIT: CiGateWait = "required";
 
 const TIMEOUT_LEASE_BUFFER_MS = 10 * 60 * 1000;
 
-
 /** Render a validated title/commit template for one forge issue. */
 export function renderIssueTemplate(template: string, title: string, issueNumber: number): string {
   return template.replaceAll("{title}", title).replaceAll("{issue}", String(issueNumber));

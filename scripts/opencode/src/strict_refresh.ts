@@ -372,7 +372,7 @@ async function strictIgnoreLabel(
         // deployment label via the catch below.
         { api: api as never, owner, repo, ref: defaultBranch },
         fallbackPolicyDeployment({ ignoreConflictsLabel: deploymentLabel }),
-        { onUnreadable: "fallback" },
+        { onUnreadable: "fallback" }
       ).catch((err: unknown) => {
         // Owner-file lookup error (forge error resolving/reading
         // `<owner>/jumi-config`, not a 404) fails closed: rethrow so the
