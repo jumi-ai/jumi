@@ -471,6 +471,9 @@ never falls into the continue-on-read-error path.
 Pull requests in `<owner>/jumi-config` that change `.jumi.yml` have their head
 validated as a candidate owner file. The head is never used as policy. A pull that
 adds a disallowed key (for example `setup`) gets a `failure` status naming the key.
+Deleting `.jumi.yml` in the head denies for a required owner with the same `missing
+file` denial as the default branch (no failure for other owners), and head content
+that is missing or blank (whitespace-only) denies as unreadable (`could not be read`).
 
 Repairing a broken owner file: its own repair pull cannot get a green Jumi check
 (because the broken default branch still denies it), so a person repairs it by
