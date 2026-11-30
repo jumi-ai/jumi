@@ -17,7 +17,7 @@ import type { ReviewResult } from "./review.ts";
 import { handoverWakesFromFacts, type ReviewTrustCtx, resolveReviewFacts } from "./review_facts.ts";
 import type { ReviewJobRecord, ReviewJobStore } from "./review_jobs.ts";
 import type { ReviewRecord } from "./review_verdict_store.ts";
-import { rememberSitBestEffort } from "./router_sits.ts";
+import { rememberMaintainerWaitBestEffort, rememberSitBestEffort } from "./router_sits.ts";
 import { upsertStuckText } from "./stuck.ts";
 import { postSuggestionHoldSuccess, readSuggestionHold, suggestionHoldSkippedDescription } from "./suggestion_hold.ts";
 import type { IssueJob } from "./types.ts";
@@ -289,6 +289,16 @@ export async function enqueueFollowUpFromReview(
       opts.row.repo,
       opts.row.prNumber,
       WAITING_ON_MAINTAINER_REASON,
+      opts.logger
+    );
+    // Explicit PR identity for the new wait: head SHA of the review that
+    // asked the question. Legacy rows without identity stay unverified.
+    await rememberMaintainerWaitBestEffort(
+      opts.store.sits,
+      opts.row.owner,
+      opts.row.repo,
+      opts.row.prNumber,
+      opts.row.headSha,
       opts.logger
     );
     return logSkip(WAITING_ON_MAINTAINER_REASON);

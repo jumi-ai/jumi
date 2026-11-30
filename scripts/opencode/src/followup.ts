@@ -340,6 +340,7 @@ async function resolveHeldEarlyThroughGate(
     trigger?: IssueJob["trigger"];
     log: (message: string) => void;
     reviewTrust?: ImplementOptions["reviewTrust"];
+    sits?: import("./router_sits.ts").RouterSitStore;
   },
   kind: "completed" | "skipped",
   reason?: string
@@ -379,6 +380,7 @@ async function resolveHeldEarlyThroughGate(
       owner: opts.owner,
       repo: opts.repo,
       prNumber,
+      ...(opts.sits ? { sits: opts.sits } : {}),
       latches,
       latchKey,
       intent: kind === "completed" ? { kind: "completed" } : { kind: "skipped", reason: reason ?? "follow-up skipped" },
@@ -2302,6 +2304,9 @@ export async function implementFollowUp(
         trigger: opts.job.trigger,
         log,
         ...(opts.reviewTrust ? { reviewTrust: opts.reviewTrust } : {}),
+        ...((opts as { sits?: import("./router_sits.ts").RouterSitStore }).sits
+          ? { sits: (opts as { sits?: import("./router_sits.ts").RouterSitStore }).sits }
+          : {}),
       },
       "skipped",
       assigned.status === "cancelled" ? (isStrictRefreshGate ? strictGateReason : "job cancelled") : assigned.reason
@@ -2341,6 +2346,9 @@ export async function implementFollowUp(
         trigger: opts.job.trigger,
         log,
         ...(opts.reviewTrust ? { reviewTrust: opts.reviewTrust } : {}),
+        ...((opts as { sits?: import("./router_sits.ts").RouterSitStore }).sits
+          ? { sits: (opts as { sits?: import("./router_sits.ts").RouterSitStore }).sits }
+          : {}),
       },
       "skipped",
       "no open jumi closing PR"
@@ -2392,6 +2400,9 @@ export async function implementFollowUp(
       owner,
       repo,
       prNumber: pr.number,
+      ...((opts as { sits?: import("./router_sits.ts").RouterSitStore }).sits
+        ? { sits: (opts as { sits?: import("./router_sits.ts").RouterSitStore }).sits }
+        : {}),
       latches,
       latchKey,
       intent: kind === "completed" ? { kind: "completed" } : { kind: "skipped", reason: reason ?? "follow-up skipped" },

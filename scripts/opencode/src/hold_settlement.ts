@@ -1,6 +1,7 @@
 import { JUMI_REVIEW_CONTEXT, latestStatuses } from "./ci.ts";
 import { isJumiWorkerBody } from "./followup_webhook.ts";
 import { resolveSettledHoldThreads } from "./hold_resolve.ts";
+import { snapshotMaintainerWaitVersionBestEffort } from "./maintainer_wait_store.ts";
 import { loadOwnerLoginLists } from "./owner_login_lists.ts";
 import { resolveEffectiveTrustedSenderLogins } from "./owner_trust.ts";
 import { senderCanSteer } from "./permissions.ts";
@@ -19,9 +20,11 @@ import {
   resolveReviewFacts,
 } from "./review_facts.ts";
 import { inlinesForReviewGroup, reviewGroupIds } from "./review_groups.ts";
+import type { RouterSitStore } from "./router_sits.ts";
+import { clearMaintainerWaitBestEffort, clearSettledMaintainerWaitBestEffort } from "./router_sits.ts";
 import type { SkipLatchKey, SkipLatchStore } from "./skip_latches.ts";
 import {
-  postSuggestionHoldSuccess,
+  postSuggestionHoldSuccessOrThrow,
   readSuggestionHold,
   suggestionHoldCompletedDescription,
   suggestionHoldSkippedDescription,
@@ -258,6 +261,7 @@ export interface SettleFollowUpHoldOpts {
   owner: string;
   repo: string;
   prNumber: number;
+  sits?: RouterSitStore;
   latches: SkipLatchStore;
   latchKey: SkipLatchKey;
   intent: HoldSettlementIntent;
@@ -359,6 +363,9 @@ export async function settleFollowUpHold(opts: SettleFollowUpHoldOpts): Promise<
       );
       return;
     }
+    // Snapshot the ledger version before the fresh forge reads so the
+    // guarded clear only clears the matching review (see snapshot helper).
+    const waitVersion = await snapshotMaintainerWaitVersionBestEffort(opts.sits, opts.owner, opts.repo, opts.prNumber);
 
     let holdEnabled = true;
     let blockingAuthors: readonly string[] | undefined;
@@ -598,14 +605,37 @@ export async function settleFollowUpHold(opts: SettleFollowUpHoldOpts): Promise<
     });
     if (decision.action === "post-success") {
       const sha = hold?.headSha ?? currentHeadSha;
-      await postSuggestionHoldSuccess(
-        opts.api,
-        opts.owner,
-        opts.repo,
-        sha,
-        decision.description,
-        liveTargetUrl ?? opts.targetUrl
-      );
+      // The status write is the release: a rejected write must not log
+      // release and must not clear the wait. Only the matching review's
+      // board state clears, guarded by the settled head plus the snapshot
+      // version so a delayed older completion on the same head cannot clear
+      // a newer wait that overwrote the single per-PR row.
+      try {
+        await postSuggestionHoldSuccessOrThrow(
+          opts.api,
+          opts.owner,
+          opts.repo,
+          sha,
+          decision.description,
+          liveTargetUrl ?? opts.targetUrl
+        );
+      } catch (err) {
+        log(
+          `hold settlement kept for ${opts.owner}/${opts.repo}#${opts.prNumber}: failed to post status (${errorMessage(err)})`
+        );
+        return;
+      }
+      if (opts.sits && (waitVersion.hadWait || waitVersion.snapshotFailed)) {
+        await clearSettledMaintainerWaitBestEffort(
+          opts.sits,
+          opts.owner,
+          opts.repo,
+          opts.prNumber,
+          sha,
+          log,
+          waitVersion.expectedDecidedAtMs
+        );
+      }
       if (holdEnabled && openMaintainers > 0) {
         log(`maintainer hold released for ${opts.owner}/${opts.repo}#${opts.prNumber}: ${openMaintainers} answered`);
       }
@@ -626,6 +656,22 @@ export async function settleFollowUpHold(opts: SettleFollowUpHoldOpts): Promise<
       return;
     }
     if (decision.reason === "not-pending") {
+      // Positive evidence this exact hold already settled (recorded success):
+      // stop showing the wait without re-posting. Other non-pending states
+      // keep the wait per the settlement policy.
+      const settledState = statusInput.kind === "known" ? (statusInput.state ?? "").toLowerCase() : "";
+      if (settledState === "success" && opts.sits && (waitVersion.hadWait || waitVersion.snapshotFailed)) {
+        const sha = hold?.headSha ?? currentHeadSha;
+        await clearSettledMaintainerWaitBestEffort(
+          opts.sits,
+          opts.owner,
+          opts.repo,
+          opts.prNumber,
+          sha,
+          log,
+          waitVersion.expectedDecidedAtMs
+        );
+      }
       // The release already posted on an earlier wake but a resolve failed
       // there: retry the still-open settled threads without re-posting.
       if (completeSuccess && openBugs === 0 && openRisks === 0 && openBlockingQuestions === 0) {

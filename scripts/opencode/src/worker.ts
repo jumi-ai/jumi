@@ -60,7 +60,7 @@ import {
   workerJobKey,
 } from "./review_jobs.ts";
 import { defaultForgeIdentity } from "./review_meta.ts";
-import { clearSitBestEffort, rememberSitBestEffort } from "./router_sits.ts";
+import { clearSitBestEffort, normalizeSitReason, rememberSitBestEffort } from "./router_sits.ts";
 import { setActiveRunUsageRecording } from "./run_usage.ts";
 import { runnerAuthFingerprints } from "./runner_cooldown.ts";
 import { orderedRunners, runnerNameForStamp } from "./runners.ts";
@@ -1053,6 +1053,7 @@ export async function processWorkerTick(
       }),
       ledger: store,
       handoffs: store.handoffs,
+      sits: store.sits,
       workdir: effectiveConfig.workdir,
       maxOutputBytes: effectiveConfig.maxOutputBytes,
       setupTimeoutMaxMs: effectiveConfig.setupTimeoutMaxMs,
@@ -1405,9 +1406,26 @@ export async function processWorkerTick(
       // `enqueueIssue` only clears on insert, and promotion inserts directly.
       await clearSitBestEffort(store.sits, job.owner, job.repo, job.issueNumber, logger);
     } else if (result.status === "no-changes" || (result.status === "skipped" && reason)) {
-      await rememberSitBestEffort(store.sits, job.owner, job.repo, job.issueNumber, reason, logger);
+      // Generic worker bookkeeping never creates a maintainer wait: the
+      // handover records it with explicit PR identity. A delayed outcome
+      // must not recreate a settled wait, even on the same head SHA.
+      const code = normalizeSitReason(reason ?? null);
+      if (code !== "waiting-maintainer") {
+        await rememberSitBestEffort(store.sits, job.owner, job.repo, job.issueNumber, reason, logger);
+      }
     } else if (result.status === "pr" || result.status === "pushed" || state === "succeeded") {
-      await clearSitBestEffort(store.sits, job.owner, job.repo, job.issueNumber, logger);
+      // Generic success never clears a maintainer wait: only the
+      // hold-settlement gate clears after a successful status write or
+      // positive evidence this exact hold settled. A delayed older
+      // completion must not clear a newer review's wait.
+      try {
+        const existing = await store.sits.get(job.owner, job.repo, job.issueNumber);
+        if (!existing || existing.reason !== "waiting-maintainer") {
+          await clearSitBestEffort(store.sits, job.owner, job.repo, job.issueNumber, logger);
+        }
+      } catch {
+        await clearSitBestEffort(store.sits, job.owner, job.repo, job.issueNumber, logger);
+      }
     }
     // A freshly latched object gets its board row now, not on some later run:
     // latchReason is already computed above, and still flows through normalizeSitReason.

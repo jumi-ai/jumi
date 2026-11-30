@@ -893,6 +893,7 @@ describe("enqueueFollowUpFromReview", () => {
     // after the review job settles.
     const boardStore = new MemoryReviewJobStore();
     await boardStore.sits.remember("kirmanak", "demo", 7, "waiting-maintainer");
+    await boardStore.sits.rememberMaintainerWait?.("kirmanak", "demo", 7, "abc123");
     const groups = await buildBoardGroups(boardStore);
     expect(groups.sitting.map((item) => item.reason)).toContain("waiting-maintainer");
     const waiting = groups.sitting.find((item) => item.reason === "waiting-maintainer");
