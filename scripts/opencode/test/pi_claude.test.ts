@@ -6,19 +6,23 @@ import {
   buildPiClaudeEnv,
   classifyPiClaudeError,
   hasPiClaudeUsage,
+  isPiClaudeCliVersion,
+  isPiClaudeCliVersionMatch,
   PI_CLAUDE_COMMAND,
   PI_CLAUDE_ENDPOINT,
   PI_CLAUDE_JOB_BLOCKED_REASON,
   PI_CLAUDE_MODEL,
   PI_CLAUDE_OPERATOR_CHECKS,
-  PI_CLAUDE_PINNED_CLI,
   PI_CLAUDE_PINNED_PI,
   PI_CLAUDE_PROFILE,
   PI_CLAUDE_PROVIDER,
   PI_CLAUDE_ROUTE_NAME,
+  parsePiClaudeCliVersionOutput,
   parsePiClaudeEffort,
+  parsePiClaudeExpectedCliVersionFile,
   piClaudeUsageFromPayload,
   refusePiClaudeJobMode,
+  resolvePiClaudeExpectedCliVersion,
 } from "../src/pi_claude.ts";
 import { KNOWN_PI_ENDPOINTS, piAllowedRoutesFromEnv, resolvePiProfile, selectPiRoute } from "../src/pi_profiles.ts";
 
@@ -114,9 +118,50 @@ describe("pi claude route", () => {
     expect(refusal.reason).toBe(PI_CLAUDE_JOB_BLOCKED_REASON);
   });
 
-  test("pins match the shipped CLI and Pi SDK", async () => {
+  test("expected CLI version resolves from the image build pin without a second literal", async () => {
     const toolVersions = await readFile(join(import.meta.dir, "..", "..", "..", ".gitea", "tool-versions.env"), "utf8");
-    expect(toolVersions).toContain(`CLAUDE_VERSION=${PI_CLAUDE_PINNED_CLI}`);
+    const fileRaw = toolVersions.match(/^CLAUDE_VERSION=(.+)$/m)?.[1]?.trim();
+    expect(fileRaw).toMatch(/^\d+\.\d+\.\d+$/);
+    expect(parsePiClaudeExpectedCliVersionFile(toolVersions)).toBe(fileRaw!);
+    expect(resolvePiClaudeExpectedCliVersion({ fileValue: fileRaw! })).toBe(fileRaw!);
+    expect(resolvePiClaudeExpectedCliVersion({ envValue: fileRaw!, fileValue: fileRaw! })).toBe(fileRaw!);
+    // A CLI-only bump must not need a second TypeScript edit: neither the
+    // route nor the probe carries its own version literal.
+    const routeSrc = await readFile(join(import.meta.dir, "..", "src", "pi_claude.ts"), "utf8");
+    expect(routeSrc).not.toContain("PI_CLAUDE_PINNED_CLI");
+    const probeSrc = await readFile(join(import.meta.dir, "..", "src", "pi_claude_probe.ts"), "utf8");
+    expect(probeSrc).not.toContain("PI_CLAUDE_PINNED_CLI");
+    expect(probeSrc).toContain("resolvePiClaudeExpectedCliVersion");
+    expect(probeSrc).toContain("isPiClaudeCliVersionMatch");
+    expect(probeSrc).not.toContain("version.includes");
+  });
+
+  test("CLI identity is exact and fails closed", () => {
+    expect(isPiClaudeCliVersion("1.2.3")).toBe(true);
+    expect(isPiClaudeCliVersion(" 1.2.3 ")).toBe(true);
+    expect(isPiClaudeCliVersion("")).toBe(false);
+    expect(isPiClaudeCliVersion(undefined)).toBe(false);
+    expect(isPiClaudeCliVersion("bogus")).toBe(false);
+    expect(isPiClaudeCliVersion("2.1")).toBe(false);
+    expect(() => resolvePiClaudeExpectedCliVersion({})).toThrow(/missing/);
+    expect(() => resolvePiClaudeExpectedCliVersion({ envValue: "" })).toThrow(/missing/);
+    expect(() => resolvePiClaudeExpectedCliVersion({ envValue: "bogus" })).toThrow(/invalid/);
+    expect(() => resolvePiClaudeExpectedCliVersion({ fileValue: "bogus" })).toThrow(/invalid/);
+    expect(() => resolvePiClaudeExpectedCliVersion({ envValue: "1.2.3", fileValue: "1.2.4" })).toThrow(/mismatch/);
+    expect(parsePiClaudeCliVersionOutput("1.2.3 (Claude Code)")).toBe("1.2.3");
+    expect(isPiClaudeCliVersionMatch("1.2.3 (Claude Code)", "1.2.3")).toBe(true);
+    expect(isPiClaudeCliVersionMatch("1.2.3", "1.2.3")).toBe(true);
+    // A substring must never accept a different release.
+    expect(isPiClaudeCliVersionMatch("1.2.4 (Claude Code)", "1.2.3")).toBe(false);
+    expect(isPiClaudeCliVersionMatch("11.2.3 (Claude Code)", "1.2.3")).toBe(false);
+    expect(isPiClaudeCliVersionMatch("1.2.30 (Claude Code)", "1.2.3")).toBe(false);
+    expect(isPiClaudeCliVersionMatch("", "1.2.3")).toBe(false);
+    expect(isPiClaudeCliVersionMatch("1.2.3 (Claude Code)", "bogus")).toBe(false);
+    expect(parsePiClaudeExpectedCliVersionFile("CLAUDE_VERSION=bogus\n")).toBeUndefined();
+    expect(parsePiClaudeExpectedCliVersionFile("OTHER=1\n")).toBeUndefined();
+  });
+
+  test("reviewed Pi SDK pin still matches package.json", async () => {
     const pkg = JSON.parse(await readFile(join(import.meta.dir, "..", "package.json"), "utf8")) as {
       dependencies?: Record<string, string>;
     };
