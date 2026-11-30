@@ -414,7 +414,7 @@ export interface OwnerSettingsFileApi {
 }
 
 /** Owner file path as named in statuses and notes: `<owner>/jumi-config/.jumi.yml`. */
-export function ownerFileDisplay(owner: string): string {
+function ownerFileDisplay(owner: string): string {
   return `${owner}/${OWNER_CONFIG_REPO}/${OWNER_SETTINGS_PATH}`;
 }
 
