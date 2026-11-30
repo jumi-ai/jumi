@@ -20,6 +20,11 @@ import {
   type RepoSettingsParse,
 } from "./repo_settings_registry.ts";
 import type { CiGateWait } from "./repo_settings_shared.ts";
+import {
+  firstOwnerDisallowedKey,
+  isOwnerDisallowedKey,
+  ownerDisallowedKeyError,
+} from "./repo_settings_trust.ts";
 
 /** Owner-level defaults repository: `<owner>/jumi-config` holds the owner `.jumi.yml`. */
 const OWNER_SETTINGS_REPO = "jumi-config";
@@ -28,16 +33,13 @@ const OWNER_SETTINGS_REPO = "jumi-config";
 const OWNER_SETTINGS_PATH = REPO_SETTINGS_PATH;
 
 /**
- * Repository-only keys: read only from the repository file. The owner file
- * must not set them (`#1026`); an owner file that does is invalid.
+ * Repository-only keys live in `OWNER_DISALLOWED_KEYS`
+ * (`repo_settings_trust.ts`, the documented single source of truth): read
+ * only from the repository file. The owner file must not set them (`#1026`);
+ * an owner file that does is invalid. Presence/rejection share the
+ * `firstOwnerDisallowedKey`/`ownerDisallowedKeyError` helpers with
+ * `owner_settings.ts` so snapshot validation and the merge never diverge.
  */
-const REPO_ONLY_KEYS: ReadonlySet<string> = new Set([
-  "setup",
-  "verify",
-  "conflict_regenerate",
-  "review_exclude",
-  "additional_trusted_senders",
-]);
 
 /** Marker set on an effective load built while the repository file was unreadable. */
 const REPO_UNREADABLE_MARKER = "__repoUnreadable";
@@ -69,17 +71,7 @@ function presentTopKeys(record: Record<string, unknown>): Set<string> {
   return out;
 }
 
-/** First repo-only key present in an owner record, in registry order. */
-function firstRepoOnlyKeyPresent(present: Set<string>): string | undefined {
-  for (const def of REPO_SETTINGS_REGISTRY) {
-    if (REPO_ONLY_KEYS.has(def.key) && present.has(def.key)) return def.key;
-  }
-  return undefined;
-}
 
-function ownerOnlyKeyError(key: string): string {
-  return `"${key}" cannot be set in the owner file (owner file "${OWNER_SETTINGS_PATH}")`;
-}
 
 function bothFilesCollisionError(value: string): string {
   return `"automerge_label" and "no_automerge_label" must be different (owner file "${OWNER_SETTINGS_PATH}" and repository file "${REPO_SETTINGS_PATH}" combine to "${value}")`;
@@ -144,8 +136,9 @@ export function parseAndMergeOwnerRepoTexts(
       return { ok: false, error: `owner file "${OWNER_SETTINGS_PATH}" is invalid: ${rawParsed.error}` };
     ownerRaw = rawParsed.record;
     ownerPresent = presentTopKeys(ownerRaw);
-    const bad = firstRepoOnlyKeyPresent(ownerPresent);
-    if (bad) return { ok: false, error: ownerOnlyKeyError(bad) };
+    const bad = firstOwnerDisallowedKey(ownerRaw);
+    if (bad !== undefined)
+      return { ok: false, error: `owner file "${OWNER_SETTINGS_PATH}" is invalid: ${ownerDisallowedKeyError(bad)}` };
     const parsed = parseRepoSettingsText(ownerText as string);
     if (!parsed.ok) return { ok: false, error: `owner file "${OWNER_SETTINGS_PATH}" is invalid: ${parsed.error}` };
     ownerSettings = parsed.settings;
@@ -171,7 +164,7 @@ export function parseAndMergeOwnerRepoTexts(
   const repoWait = repoSettings && repoRaw ? ciWaitFromRaw(repoRaw, repoSettings) : { present: false as const };
   for (const def of REPO_SETTINGS_REGISTRY) {
     const field = def.field;
-    if (REPO_ONLY_KEYS.has(def.key)) {
+    if (isOwnerDisallowedKey(def.key)) {
       const has = repoPresent?.has(def.key) ?? false;
       if (has || def.presence === "required" || def.presence === "always") {
         merged.set(field, cloneSettingValue(repoVals[field]));

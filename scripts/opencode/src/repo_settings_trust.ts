@@ -35,6 +35,24 @@ export function isOwnerDisallowedKey(key: string): boolean {
   return (OWNER_DISALLOWED_KEYS as readonly string[]).includes(key);
 }
 
+/**
+ * First owner-disallowed key present in a parsed YAML record, in
+ * `OWNER_DISALLOWED_KEYS` order. Presence is `value !== undefined`, the same
+ * rule the owner/repo merge uses, so snapshot validation and effective
+ * settings never fork on a repository-only key.
+ */
+export function firstOwnerDisallowedKey(record: Record<string, unknown>): string | undefined {
+  for (const key of OWNER_DISALLOWED_KEYS) {
+    if (record[key] !== undefined) return key;
+  }
+  return undefined;
+}
+
+/** Shared rejection reason for an owner file that sets a repository-only key. */
+export function ownerDisallowedKeyError(key: string): string {
+  return `"${key}" may not be set in the owner file`;
+}
+
 /** Options for {@link effectiveTrustedSenderLogins} beyond the two today. */
 export interface EffectiveTrustedSenderOptions {
   /** Owner-file base list (see #1029). Absent until the owner layer lands. */
