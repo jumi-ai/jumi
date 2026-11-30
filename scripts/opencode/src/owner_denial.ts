@@ -247,7 +247,15 @@ export async function resolveOwnerReviewDenial(
   requiredOwners?: OwnerRequiredOwners
 ): Promise<string | undefined> {
   try {
-    const head = await invalidHeadOwnerSettingsFailure({ api: api as never, owner, repo, prNumber, headSha, log, requiredOwners });
+    const head = await invalidHeadOwnerSettingsFailure({
+      api: api as never,
+      owner,
+      repo,
+      prNumber,
+      headSha,
+      log,
+      requiredOwners,
+    });
     if (head) return head;
   } catch (err) {
     log(`owner head settings unreadable: ${errorMessage(err)}`);

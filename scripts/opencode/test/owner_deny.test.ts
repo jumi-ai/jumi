@@ -219,6 +219,52 @@ describe("review owner denial", () => {
     expect(failure ?? "").toContain("o/jumi-config/.jumi.yml");
     expect(failure ?? "").toContain("setup");
   });
+  test("jumi-config head deleting the file denies for a required owner", async () => {
+    const failure = await invalidHeadOwnerSettingsFailure({
+      api: {
+        getRepoFile: async () => ({ found: false }),
+      },
+      owner: "o",
+      repo: "jumi-config",
+      prNumber: 7,
+      headSha: "headsha",
+      changedFiles: [{ filename: ".jumi.yml" }],
+      log: () => undefined,
+      requiredOwners: ["o"],
+    });
+    expect(failure ?? "").toContain("o/jumi-config/.jumi.yml");
+    expect(failure ?? "").toContain("could not be read");
+  });
+  test("jumi-config head deleting the file allows a non-required owner", async () => {
+    const failure = await invalidHeadOwnerSettingsFailure({
+      api: {
+        getRepoFile: async () => ({ found: false }),
+      },
+      owner: "o",
+      repo: "jumi-config",
+      prNumber: 7,
+      headSha: "headsha",
+      changedFiles: [{ filename: ".jumi.yml" }],
+      log: () => undefined,
+    });
+    expect(failure).toBeUndefined();
+  });
+  test("jumi-config head without text denies as unreadable", async () => {
+    const logs: string[] = [];
+    const failure = await invalidHeadOwnerSettingsFailure({
+      api: {
+        getRepoFile: async () => ({ found: true }),
+      },
+      owner: "o",
+      repo: "jumi-config",
+      prNumber: 7,
+      headSha: "headsha",
+      changedFiles: [{ filename: ".jumi.yml" }],
+      log: (message: string) => logs.push(message),
+    });
+    expect(failure ?? "").toContain("o/jumi-config/.jumi.yml");
+    expect(failure ?? "").toContain("could not be read");
+  });
   test("missing owner for non-required owner changes nothing", async () => {
     const load = await loadOwnerState(
       {
