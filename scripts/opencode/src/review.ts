@@ -39,6 +39,7 @@ import {
   resolveIndependentReviewers,
 } from "./independent_review.ts";
 import { isInfraFailure } from "./infra.ts";
+import { loadOwnerLoginLists } from "./owner_settings.ts";
 import { resolvePermissions } from "./permissions.ts";
 import type { PiAttemptStamp } from "./pi_attempt.ts";
 import type {
@@ -1674,13 +1675,14 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
     const repoInfo = await forgeApi.getRepo(opts.owner, opts.repo);
     const defaultBranch = repoInfo.default_branch?.trim() ? repoInfo.default_branch : "";
     if (defaultBranch) {
+      const ownerLists = await loadOwnerLoginLists(forgeApi, opts.owner, log);
       blockingQuestionAuthors = await loadEffectiveBlockingQuestionAuthors(
         forgeApi,
         opts.owner,
         opts.repo,
         defaultBranch,
         opts.blockingQuestionAuthors,
-        log
+        { ownerLogins: ownerLists.blockingQuestionAuthors, log }
       );
       try {
         const settingsLoad = (
@@ -2939,13 +2941,14 @@ export async function reviewPullRequest(opts: ReviewOptions): Promise<ReviewResu
       commits: recentHistory?.commits.length ?? 0,
     });
 
+    const ownerLists = await loadOwnerLoginLists(forgeApi, opts.owner, log);
     const effectiveBlockingAuthors = await loadEffectiveBlockingQuestionAuthors(
       forgeApi,
       opts.owner,
       opts.repo,
       repoInfo.default_branch?.trim() ? repoInfo.default_branch : "",
       opts.blockingQuestionAuthors,
-      log
+      { ownerLogins: ownerLists.blockingQuestionAuthors, log }
     );
 
     // Base-branch instructions and skills. The head never configures its

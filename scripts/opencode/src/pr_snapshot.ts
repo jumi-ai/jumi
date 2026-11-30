@@ -23,6 +23,7 @@ import {
   isLeftToAuthor,
   leaveConflictsAuthorReason,
 } from "./ignore_conflicts.ts";
+import { loadOwnerLoginLists } from "./owner_settings.ts";
 import type { Comment, Pull } from "./ports.ts";
 import type { CloserSnapshot, PrDecisionSnapshot } from "./pr_decision.ts";
 import {
@@ -240,6 +241,7 @@ export async function buildFollowUpSnapshot(opts: PrSnapshotOpts, deps: PrSnapsh
     }
   }
   const failOpen = failOpenLoadFromSnapshot(settings);
+  const ownerLists = await loadOwnerLoginLists(api, opts.owner, log);
   const policy: PrSnapshotPolicy = {
     maxFollowupRounds: effectiveFollowupRounds(opts.deployment.maxFollowupRounds, failOpen),
     maxConflictRounds: effectiveConflictRounds(opts.deployment.maxConflictRounds, failOpen),
@@ -247,8 +249,16 @@ export async function buildFollowUpSnapshot(opts: PrSnapshotOpts, deps: PrSnapsh
     followupOnRisks: isRiskFollowupEnabled(failOpen),
   };
   const lists: PrSnapshotLists = {
-    blockingAuthors: effectiveBlockingQuestionAuthors(opts.deployment.blockingQuestionAuthors, failOpen),
-    followupIgnore: effectiveFollowupIgnoreLogins(opts.deployment.followupIgnoreLogins, failOpen),
+    blockingAuthors: effectiveBlockingQuestionAuthors(
+      opts.deployment.blockingQuestionAuthors,
+      failOpen,
+      ownerLists.blockingQuestionAuthors
+    ),
+    followupIgnore: effectiveFollowupIgnoreLogins(
+      opts.deployment.followupIgnoreLogins,
+      failOpen,
+      ownerLists.followupIgnoreLogins
+    ),
     trusted: effectiveTrustedSenderLogins(opts.deployment.trustedSenderLogins, failOpen),
     ignoreLabel: effectiveIgnoreConflictsLabel(opts.deployment.ignoreConflictsLabel, failOpen),
     ignoreAuthors: ignoreConflictsAuthorsFromSnapshot(settings),
@@ -609,10 +619,19 @@ export async function buildCloserSnapshot(
     }
   }
   const failOpen = failOpenLoadFromSnapshot(settings);
+  const ownerLists = await loadOwnerLoginLists(api, opts.owner, log);
   const maxFollowupRounds = effectiveFollowupRounds(deploymentMaxFollowup, failOpen);
   const maxConflictRounds = effectiveConflictRounds(deploymentMaxConflict, failOpen);
-  const blockingAuthors = effectiveBlockingQuestionAuthors(opts.blockingQuestionAuthors, failOpen);
-  const followupIgnore = effectiveFollowupIgnoreLogins(opts.followupIgnoreLogins, failOpen);
+  const blockingAuthors = effectiveBlockingQuestionAuthors(
+    opts.blockingQuestionAuthors,
+    failOpen,
+    ownerLists.blockingQuestionAuthors
+  );
+  const followupIgnore = effectiveFollowupIgnoreLogins(
+    opts.followupIgnoreLogins,
+    failOpen,
+    ownerLists.followupIgnoreLogins
+  );
   const trusted = effectiveTrustedSenderLogins(opts.trustedSenderLogins, failOpen);
   const ignoreLabel = effectiveIgnoreConflictsLabel(opts.ignoreConflictsLabel, failOpen);
   const followupOnSuggestions = isSuggestionFollowupEnabled(failOpen);

@@ -133,7 +133,9 @@ describe("repo policy ref variants", () => {
     const api = makeIssueApi({
       getPR: async (_owner: string, _repo: string, index: number) =>
         makePR({ number: index, labels: ["no-automerge"] as never }),
-      getRepoFile: async (_owner: string, _repo: string, _path: string, ref: string) => {
+      getRepoFile: async (_owner: string, repo: string, _path: string, ref: string) => {
+        // The owner baseline read serves `<owner>/jumi-config`; only the repository read picks the base branch.
+        if (repo === "jumi-config") return { found: true, content: "automerge: true\n" };
         refs.push(ref);
         return { found: true, content: "automerge: true\n" };
       },
@@ -157,7 +159,8 @@ describe("repo policy ref variants", () => {
   test("takeover authors read the default branch", async () => {
     const refs: string[] = [];
     const api = makeIssueApi({
-      getRepoFile: async (_owner: string, _repo: string, _path: string, ref: string) => {
+      getRepoFile: async (_owner: string, repo: string, _path: string, ref: string) => {
+        if (repo === "jumi-config") return { found: false };
         refs.push(ref);
         return { found: true, content: "takeover_authors: [alice]\n" };
       },
@@ -170,7 +173,8 @@ describe("repo policy ref variants", () => {
     const refs: string[] = [];
     const headSha = "deadbeef".repeat(5).slice(0, 40);
     const api = makeIssueApi({
-      getRepoFile: async (_owner: string, _repo: string, _path: string, ref: string) => {
+      getRepoFile: async (_owner: string, repo: string, _path: string, ref: string) => {
+        if (repo === "jumi-config") return { found: false };
         refs.push(ref);
         return { found: true, content: "mode: full\n" };
       },

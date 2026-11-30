@@ -22,6 +22,18 @@ invalid instead of being dropped. An explicitly empty `allowed_runners` or `trus
 list is invalid (no runner could work on the repository, or no sender could start work,
 so use `mode: off` or `mode: review-only` instead). A missing file is normal and silent.
 
+## Owner file
+
+For a repository `<owner>/<repo>`, the owner file is `.jumi.yml` at the root of the
+default branch of `<owner>/jumi-config`, read the same way as the repository file (same
+format, same parser, same key names; never from a pull request head). The file is
+optional: a missing repository or file, an unreadable file, or an invalid file means
+"no owner list", silent except that invalid and unreadable files are logged where the
+decision already logs. The owner file never removes anything: for
+`blocking_question_authors` and `followup_ignore_logins` its list unions with the
+deployer and repository lists (whole logins, case-insensitive, duplicates folded); an
+empty owner list adds nothing.
+
 ## Key table
 
 Types are what the parser enforces; a value of any other type invalidates the whole
