@@ -232,16 +232,23 @@ export function piSessionToAdapterResult(
   message: string,
   provider?: PiProviderOutcome | null
 ): PiAdapterResult {
+  const telemetry: { usage?: PiProviderOutcome["usage"]; allowanceUsd?: number } = {};
+  if (provider?.usage !== undefined) telemetry.usage = provider.usage;
+  if (provider?.allowanceUsd !== undefined) telemetry.allowanceUsd = provider.allowanceUsd;
   if (status === "complete") {
     if (provider?.stopReason === "error" || provider?.stopReason === "aborted") {
       return classifyPiProviderOutcome(provider ?? null);
     }
-    return { kind: "ok", message };
+    return { kind: "ok", message, ...telemetry };
   }
   const classified = classifyPiProviderOutcome(provider ?? null);
   if (
     provider &&
-    (provider.stopReason !== undefined || provider.errorMessage !== undefined || provider.status !== undefined)
+    (provider.stopReason !== undefined ||
+      provider.errorMessage !== undefined ||
+      provider.status !== undefined ||
+      provider.usage !== undefined ||
+      provider.allowanceUsd !== undefined)
   ) {
     return classified;
   }
@@ -249,7 +256,7 @@ export function piSessionToAdapterResult(
   // destinations, timeout with no turn): keep the terminal failure.
   if (classified.kind === "cancelled") return classified;
   const text = (reason ?? message).slice(0, 500);
-  return { kind: "provider-failure", message: text, retryable: false };
+  return { kind: "provider-failure", message: text, retryable: false, ...telemetry };
 }
 
 /**
