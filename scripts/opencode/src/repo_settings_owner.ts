@@ -20,11 +20,7 @@ import {
   type RepoSettingsParse,
 } from "./repo_settings_registry.ts";
 import type { CiGateWait } from "./repo_settings_shared.ts";
-import {
-  firstOwnerDisallowedKey,
-  isOwnerDisallowedKey,
-  ownerDisallowedKeyError,
-} from "./repo_settings_trust.ts";
+import { firstOwnerDisallowedKey, isOwnerDisallowedKey, ownerDisallowedKeyError } from "./repo_settings_trust.ts";
 
 /** Owner-level defaults repository: `<owner>/jumi-config` holds the owner `.jumi.yml`. */
 const OWNER_SETTINGS_REPO = "jumi-config";
@@ -70,8 +66,6 @@ function presentTopKeys(record: Record<string, unknown>): Set<string> {
   }
   return out;
 }
-
-
 
 function bothFilesCollisionError(value: string): string {
   return `"automerge_label" and "no_automerge_label" must be different (owner file "${OWNER_SETTINGS_PATH}" and repository file "${REPO_SETTINGS_PATH}" combine to "${value}")`;
