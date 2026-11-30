@@ -898,13 +898,17 @@ describe("automerge repository settings file", () => {
     expect(api.notes).toEqual([]);
     expect(api.calls).toEqual([
       "getPRFiles",
-      "getRepo",
-      "getRepoFile",
-      "getRepoFile",
-      "getRepo",
-      "getRepoFile",
       // Owner gate (fail closed) loads the owner file even when the
-      // repository file is missing.
+      // repository file is missing (`.jumi` wins, `jumi-config` fallback).
+      "getRepo",
+      "getRepoFile",
+      "getRepo",
+      "getRepoFile",
+      "getRepoFile",
+      // `resolveRepoPolicy` re-reads the same owner candidates (alias
+      // fallback) for the trusted-sender baseline.
+      "getRepo",
+      "getRepoFile",
       "getRepo",
       "getRepoFile",
       "getPR",
