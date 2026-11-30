@@ -22,10 +22,7 @@ function repoFileApi(content: string | undefined, opts?: { throw?: Error }) {
   };
 }
 
-function validLoad(overrides?: {
-  trustedSenders?: string[];
-  additionalTrustedSenders?: string[];
-}): RepoSettingsLoad {
+function validLoad(overrides?: { trustedSenders?: string[]; additionalTrustedSenders?: string[] }): RepoSettingsLoad {
   return {
     state: "valid",
     automerge: false,
@@ -80,10 +77,7 @@ describe("additional_trusted_senders effective list", () => {
   });
 
   test("env-only base: an addition outside the env is not admitted", async () => {
-    const effective = effectiveTrustedSenderLogins(
-      ["alice"],
-      validLoad({ additionalTrustedSenders: ["mallory"] })
-    );
+    const effective = effectiveTrustedSenderLogins(["alice"], validLoad({ additionalTrustedSenders: ["mallory"] }));
     expect(effective).toEqual(["alice"]);
     expect(await senderCanSteer(undefined, "o", "r", "mallory", effective)).toBe(false);
     expect(await senderCanSteer(undefined, "o", "r", "alice", effective)).toBe(true);
@@ -112,9 +106,9 @@ describe("additional_trusted_senders effective list", () => {
 
   test("removal of the last base: additions alone do not admit", () => {
     expect(effectiveTrustedSenderLogins([], validLoad({ additionalTrustedSenders: ["alice"] }))).toBeUndefined();
-    expect(
-      effectiveTrustedSenderLogins(["deployer"], validLoad({ additionalTrustedSenders: ["alice"] }))
-    ).toEqual(["deployer"]);
+    expect(effectiveTrustedSenderLogins(["deployer"], validLoad({ additionalTrustedSenders: ["alice"] }))).toEqual([
+      "deployer",
+    ]);
   });
 
   test("no base: additions are ignored, the write-access lookup runs, and the ignore is logged", async () => {

@@ -1022,11 +1022,7 @@ export interface EffectiveTrustedSenderOptions {
 export function effectiveTrustedSenderLogins(
   deployerLogins: readonly string[] | undefined | null,
   settings: RepoSettingsLoad,
-  ownerOrOpts?:
-    | readonly string[]
-    | undefined
-    | null
-    | EffectiveTrustedSenderOptions,
+  ownerOrOpts?: readonly string[] | undefined | null | EffectiveTrustedSenderOptions,
   maybeLog?: (message: string) => void
 ): readonly string[] | undefined {
   let ownerLogins: readonly string[] | undefined | null;
@@ -1036,8 +1032,9 @@ export function effectiveTrustedSenderLogins(
   } else if (Array.isArray(ownerOrOpts)) {
     ownerLogins = ownerOrOpts;
   } else if (ownerOrOpts != null && typeof ownerOrOpts === "object") {
-    ownerLogins = ownerOrOpts.ownerLogins;
-    log = ownerOrOpts.log;
+    const opts = ownerOrOpts as EffectiveTrustedSenderOptions;
+    ownerLogins = opts.ownerLogins;
+    log = opts.log;
   }
   if (maybeLog !== undefined) log = maybeLog;
   const deployer = [...(deployerLogins ?? [])].filter((entry) => entry.trim() !== "");
@@ -1048,8 +1045,7 @@ export function effectiveTrustedSenderLogins(
   const repo = settings.trustedSenders;
   const additions = settings.additionalTrustedSenders;
   const hasAdditions = (additions ?? []).length > 0;
-  const owner =
-    ownerLogins == null ? undefined : [...ownerLogins].filter((entry) => entry.trim() !== "");
+  const owner = ownerLogins == null ? undefined : [...ownerLogins].filter((entry) => entry.trim() !== "");
   const hasOwner = (owner ?? []).length > 0;
   const hasRepo = repo !== undefined;
   let base: string[] | undefined;
@@ -1118,8 +1114,7 @@ export async function loadEffectiveTrustedSenderLogins(
   return effectiveTrustedSenderLogins(deployerLogins, settings, {
     ...(log !== undefined
       ? {
-          log: (message: string) =>
-            log(`trusted sender settings for ${owner}/${repo}@${defaultBranch}: ${message}`),
+          log: (message: string) => log(`trusted sender settings for ${owner}/${repo}@${defaultBranch}: ${message}`),
         }
       : {}),
   });
