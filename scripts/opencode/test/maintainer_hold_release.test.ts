@@ -601,6 +601,12 @@ describe("tryReleaseMaintainerHold with a two-review publish pair", () => {
 
   function pairApi(statuses: Array<{ state: string; description?: string; context?: string }>, inlines: unknown[]) {
     return {
+      // No `<owner>/jumi-config` repo (404): the owner file is missing, so
+      // these tests exercise repo-only settings (missing `getRepo` would
+      // fail closed as an owner lookup error).
+      getRepo: async () => {
+        throw new Error("Gitea API GET https://example.invalid/api/v1/repos/kirmanak/jumi-config → 404: not found");
+      },
       getPR: async () => nonJumiPr(),
       listPullReviews: async () => pairReviews(),
       listIssueComments: async () => [],
