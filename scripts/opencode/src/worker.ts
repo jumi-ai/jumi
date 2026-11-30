@@ -78,6 +78,11 @@ import {
   settleWorkerLatchFenceFailure,
   type WorkerLatchFenceFailure,
 } from "./worker_latch_fence.ts";
+import {
+  abandonWorkerProvenance,
+  rependWorkerProvenance,
+  settleWorkerProvenanceForResult,
+} from "./worker_provenance.ts";
 import { gitAuthResolverFor } from "./workspace.ts";
 
 export { issueJobKey };
@@ -611,6 +616,7 @@ export async function reclaimExpiredWorkerJobs(
           const { settleStrictSlotForWorkerRow } = await import("./strict_refresh_terminal.ts");
           await settleStrictSlotForWorkerRow({ slots: store.strictSlots, row, status: "failed", reason, log: logger });
         }
+        await abandonWorkerProvenance(store, row.id, "reclaim max attempts without push");
       } else {
         const published = await store.markPublished(row.id, row.leasedBy, {
           state: "failed",
@@ -622,6 +628,7 @@ export async function reclaimExpiredWorkerJobs(
           await settleStrictSlotForWorkerRow({ slots: store.strictSlots, row, status: "failed", log: logger });
           logger(`reclaim-published ${row.jobKey} failed${row.error ? `: ${row.error}` : ""}`);
         }
+        await abandonWorkerProvenance(store, row.id, "reclaim max attempts without push");
       }
     } catch (err) {
       logger(`reclaim-publish failed ${row.jobKey}: ${errorMessage(err)}`);
@@ -958,11 +965,13 @@ export async function processWorkerTick(
           logger(`cancel cleanup failed ${issueJobKey(job)}: ${errorMessage(err)}`);
         }
         logger(`${issueJobKey(job)} cancelled`);
+        await abandonWorkerProvenance(store, row.id, "skip latch cancelled without push");
         return "processed";
       }
       recordJobCompleted(row.kind, "skipped");
       logger(`${issueJobKey(job)} skipped: ${latch.skipReason}`);
       await rememberSitBestEffort(store.sits, job.owner, job.repo, job.issueNumber, latch.skipReason, logger);
+      await abandonWorkerProvenance(store, row.id, latch.skipReason ?? "skip latch without push");
       return "processed";
     }
     // Cancel that landed between the lease and the first heartbeat: settle
@@ -975,6 +984,7 @@ export async function processWorkerTick(
     if (cancelObserved) {
       stopHeartbeat();
       await settleObservedCancel(job.owner, job.repo, job.issueNumber, issueJobKey(job));
+      await abandonWorkerProvenance(store, row.id, "job cancelled before run without push");
       return "processed";
     }
     const shared = {
@@ -1124,6 +1134,7 @@ export async function processWorkerTick(
               maxConflictRounds: effectiveConfig.maxConflictRounds,
             });
     stopHeartbeat();
+    await settleWorkerProvenanceForResult(store, row.id, result as { status?: string; reason?: unknown });
     if (await settleObservedCancel(job.owner, job.repo, job.issueNumber, issueJobKey(job))) {
       if (job.mode === "follow-up") {
         await resolveWorkerHeld(
@@ -1156,6 +1167,7 @@ export async function processWorkerTick(
         );
       }
       logger(`${issueJobKey(job)} cancelled`);
+      await rependWorkerProvenance(store, row.id);
       return "processed";
     }
     if (result.status === "cancelled" && extras.abortSignal?.aborted) {
@@ -1173,6 +1185,7 @@ export async function processWorkerTick(
         );
       }
       await releaseLeaseOnShutdown(store, row.id, row.jobKey, leasedBy, logger, "worker expire failed");
+      await rependWorkerProvenance(store, row.id);
       return "processed";
     }
     // Cancel, lost-owner, and external-shutdown above win. A recorded fence
@@ -1367,6 +1380,7 @@ export async function processWorkerTick(
     return "processed";
   } catch (err) {
     stopHeartbeat();
+    // Terminal-aware provenance: requeues keep `pending` (fail-closed for retry); terminal exits abandon.
     if (await settleObservedCancel(row.owner, row.repo, row.issueNumber ?? 0, row.jobKey).catch(() => false)) {
       if (row.kind === "follow-up" && row.issueNumber != null) {
         await resolveWorkerHeld(
@@ -1381,14 +1395,16 @@ export async function processWorkerTick(
           row.prNumber
         );
       }
+      await abandonWorkerProvenance(store, row.id, "job cancelled");
       return "processed";
     }
     if (extras.abortSignal?.aborted) {
       logger(`worker job ${row.jobKey} interrupted`);
       await releaseLeaseOnShutdown(store, row.id, row.jobKey, leasedBy, logger, "worker expire failed");
+      await rependWorkerProvenance(store, row.id);
       return "processed";
     }
-    // A swallowed fence rejection settles before the per-job-aborted return.
+    // Fence settle publishes a terminal result, so the intent is abandoned with it.
     if (latchFenceFailure) {
       const fenced = await settleWorkerLatchFenceFailure({
         failure: latchFenceFailure,
@@ -1410,10 +1426,14 @@ export async function processWorkerTick(
         logger,
         recordModelReached,
       });
-      if (fenced) return fenced;
+      if (fenced) {
+        await abandonWorkerProvenance(store, row.id, "worker latch fence settled");
+        return fenced;
+      }
     }
     if (abort.signal.aborted) {
       logger(`${row.jobKey} cancelled`);
+      await rependWorkerProvenance(store, row.id);
       return "processed";
     }
     {
@@ -1460,6 +1480,7 @@ export async function processWorkerTick(
           budget_remaining_ms: err.budgetRemainingMs,
         });
         logger(`quota-wait ${row.jobKey} backoff=${err.backoffMs} n=${err.count}`);
+        await rependWorkerProvenance(store, row.id);
       } catch (quotaErr) {
         logger(`worker quota requeue failed ${row.jobKey}: ${errorMessage(quotaErr)}`);
         try {
@@ -1467,6 +1488,7 @@ export async function processWorkerTick(
         } catch (expireErr) {
           logger(`worker expire failed ${row.jobKey}: ${errorMessage(expireErr)}`);
         }
+        await rependWorkerProvenance(store, row.id);
       }
       return "processed";
     }
@@ -1476,6 +1498,7 @@ export async function processWorkerTick(
         await store.requeueInfra(row.id, leasedBy, err.backoffMs, err.marker, new Date(now), null);
         const resetSuffix = err.resetAtMs != null ? ` reset=${new Date(err.resetAtMs).toISOString()}` : "";
         logger(`github-rate-limit-wait ${row.jobKey} backoff=${err.backoffMs} n=${err.count}${resetSuffix}`);
+        await rependWorkerProvenance(store, row.id);
       } catch (rateErr) {
         logger(`worker rate-limit requeue failed ${row.jobKey}: ${errorMessage(rateErr)}`);
         try {
@@ -1483,6 +1506,7 @@ export async function processWorkerTick(
         } catch (expireErr) {
           logger(`worker expire failed ${row.jobKey}: ${errorMessage(expireErr)}`);
         }
+        await rependWorkerProvenance(store, row.id);
       }
       return "processed";
     }
@@ -1498,6 +1522,7 @@ export async function processWorkerTick(
           logger(
             `github-rate-limit-wait ${row.jobKey} backoff=${decision.backoffMs} n=${decision.count}${resetSuffix}`
           );
+          await rependWorkerProvenance(store, row.id);
         } catch (rateErr) {
           logger(`worker rate-limit requeue failed ${row.jobKey}: ${errorMessage(rateErr)}`);
           try {
@@ -1505,6 +1530,7 @@ export async function processWorkerTick(
           } catch (expireErr) {
             logger(`worker expire failed ${row.jobKey}: ${errorMessage(expireErr)}`);
           }
+          await rependWorkerProvenance(store, row.id);
         }
         return "processed";
       }
@@ -1513,6 +1539,7 @@ export async function processWorkerTick(
         await rememberSitBestEffort(store.sits, row.owner, row.repo, row.issueNumber ?? 0, decision.reason, logger);
         recordJobCompleted(row.kind, "skipped");
         logger(`github-rate-limit-exhausted ${row.jobKey}: ${decision.reason}`);
+        await abandonWorkerProvenance(store, row.id, "github rate-limit exhausted without push");
       } catch (exhaustErr) {
         logger(`worker rate-limit exhaust failed ${row.jobKey}: ${errorMessage(exhaustErr)}`);
         try {
@@ -1520,6 +1547,7 @@ export async function processWorkerTick(
         } catch (expireErr) {
           logger(`worker expire failed ${row.jobKey}: ${errorMessage(expireErr)}`);
         }
+        await rependWorkerProvenance(store, row.id);
       }
       return "processed";
     }
@@ -1585,6 +1613,7 @@ export async function processWorkerTick(
             recordJobCompleted(row.kind, "failed");
             logger(`infra-published ${row.jobKey} failed: ${decision.reason}`);
           }
+          await abandonWorkerProvenance(store, row.id, "infra retries exhausted without push");
         } else {
           // A Pi transient carries its attempt stamp through the requeue (the
           // tick path never calls `saveResult`, which would block the requeue).
@@ -1599,6 +1628,7 @@ export async function processWorkerTick(
             piAttempt ? { harnessMode: "pi", piAttempt } : undefined
           );
           logger(`infra-retry ${row.jobKey} backoff=${decision.backoffMs} n=${decision.count}`);
+          await rependWorkerProvenance(store, row.id);
         }
       } catch (infraErr) {
         logger(`worker infra requeue failed ${row.jobKey}: ${errorMessage(infraErr)}`);
@@ -1607,6 +1637,7 @@ export async function processWorkerTick(
         } catch (expireErr) {
           logger(`worker expire failed ${row.jobKey}: ${errorMessage(expireErr)}`);
         }
+        await rependWorkerProvenance(store, row.id);
       }
       return "processed";
     }
@@ -1617,6 +1648,9 @@ export async function processWorkerTick(
     } catch (expireErr) {
       logger(`worker expire failed ${row.jobKey}: ${errorMessage(expireErr)}`);
     }
+    // Lease released for reclaim/retry: the next attempt may still push, so
+    // the intent stays pending.
+    await rependWorkerProvenance(store, row.id);
     return "processed";
   } finally {
     setActiveRunUsageRecording(undefined);
