@@ -115,23 +115,3 @@ export function ownerLoginListsFromSnapshot(snapshot: OwnerSnapshot | undefined 
   }
   return out;
 }
-
-export async function resolvePolicyOwner(
-  api: RepoSettingsFileApi | undefined | null,
-  owner: string,
-  repo: string,
-  explicit: OwnerLoginLists | undefined,
-  load: RepoSettingsLoad
-): Promise<OwnerLoginLists | undefined> {
-  if (explicit !== undefined) return explicit;
-  if (repo.trim().toLowerCase() === OWNER_CONFIG_REPO) {
-    // The job is in the config repository itself: the already-read repository
-    // file is the owner file, so its lists serve both roles without a second read.
-    const self = listsFromLoad(load);
-    if (self.blockingQuestionAuthors === undefined && self.followupIgnoreLogins === undefined) return undefined;
-    return self;
-  }
-  const lists = await loadOwnerLoginLists(api, owner);
-  if (lists.blockingQuestionAuthors === undefined && lists.followupIgnoreLogins === undefined) return undefined;
-  return lists;
-}

@@ -15,13 +15,20 @@
 import type { RepoSettingsLoad } from "./repo_settings.ts";
 
 /**
- * Repository-file keys the owner file may not set (see #1026). The owner
- * layer itself lands with #1029; until then this list documents the
- * repository-only keys so the owner reader can reject them from day one.
+ * Keys the owner file may not set (see #1026, #1029). `setup`, `verify`,
+ * `conflict_regenerate`, and `review_exclude` describe one codebase, and
  * `additional_trusted_senders` is repository-only: the owner file sets the
- * base list (`trusted_senders`), never the additions.
+ * base list (`trusted_senders`), never the additions. An owner file
+ * containing any of them is invalid. Single source of truth: `owner_settings.ts`
+ * re-exports this list and `parseOwnerSettingsText` rejects every entry.
  */
-export const OWNER_DISALLOWED_KEYS: readonly string[] = ["additional_trusted_senders"];
+export const OWNER_DISALLOWED_KEYS: readonly string[] = [
+  "setup",
+  "verify",
+  "conflict_regenerate",
+  "review_exclude",
+  "additional_trusted_senders",
+];
 
 /** Whether a top-level `.jumi.yml` key is rejected in the owner file. */
 export function isOwnerDisallowedKey(key: string): boolean {
@@ -52,10 +59,14 @@ export interface EffectiveTrustedSenderOptions {
  * write access". Combining otherwise valid policies can yield an explicitly
  * empty effective list (`[]`, no eligible senders): the deployment ceiling
  * stays authoritative and the empty list denies everyone without a forge
- * lookup. Invalid, missing, or unreadable files fall back to the deployment
- * list, so an invalid file never widens access. Blank deployment entries are
- * ignored (blank-only counts as unset). Matching stays case-insensitive
- * whole-login at the check site.
+ * lookup. A repository file that is invalid, missing, or unreadable discards
+ * its entries: the valid owner list applies when there is one, then the
+ * non-blank deployment cap, so an invalid file never widens access. An
+ * invalid error that names the owner file (merged owner/repo collision, or
+ * owner error with no repository file) denies instead (`[]`, no eligible
+ * senders). Blank
+ * deployment entries are ignored (blank-only counts as unset). Matching stays
+ * case-insensitive whole-login at the check site.
  */
 export function effectiveTrustedSenderLogins(
   deployerLogins: readonly string[] | undefined | null,
@@ -77,12 +88,21 @@ export function effectiveTrustedSenderLogins(
   if (maybeLog !== undefined) log = maybeLog;
   const deployer = [...(deployerLogins ?? [])].filter((entry) => entry.trim() !== "");
   const hasDeployer = deployer.length > 0;
+  const ownerForInvalid = ownerLogins == null ? undefined : [...ownerLogins].filter((entry) => entry.trim() !== "");
   if (settings.state !== "valid") {
-    // Owner-related invalid files deny (empty list, no eligible senders) so
-    // one owner typo or owner/repo collision never widens a repository's own
-    // narrow list to the deployer ceiling. Other invalid files keep today's
-    // fallback to the deployment list.
+    // Owner-named invalid results fail closed (empty list, no eligible
+    // senders) so one owner typo or owner/repo collision never widens a
+    // repository's own narrow list to the deployer ceiling. Other
+    // invalid/missing/unreadable repository files discard their entries:
+    // the valid owner list applies when there is one, then the non-blank
+    // env cap. Additions from an unusable repository file are ignored with
+    // the file.
     if (settings.state === "invalid" && settings.error.includes("owner file")) return [];
+    if ((ownerForInvalid ?? []).length > 0) {
+      if (!hasDeployer) return [...(ownerForInvalid as string[])];
+      const deployerKeys = new Set(deployer.map((entry) => entry.trim().toLowerCase()));
+      return (ownerForInvalid as string[]).filter((entry) => deployerKeys.has(entry.trim().toLowerCase()));
+    }
     return hasDeployer ? deployer : undefined;
   }
   const repo = settings.trustedSenders;

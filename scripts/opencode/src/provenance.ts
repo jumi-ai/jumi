@@ -101,6 +101,7 @@ export interface ProvenanceLookup {
   publisher?: RunnerStamp | null;
   jobId?: number | null;
   jobKey?: string | null;
+  jobKind?: string | null;
 }
 
 export const PROVENANCE_SCHEMA_SQL = `
@@ -422,6 +423,7 @@ export class MemoryProvenanceStore implements ProvenanceStore {
         publisher: row.publisher,
         jobId: row.jobId,
         jobKey: row.jobKey,
+        jobKind: row.jobKind,
       };
     }
     return unknownLookup({ forge: norm, owner, repo, prNumber: 0, branch: "", headSha: head });
@@ -455,6 +457,7 @@ export class MemoryProvenanceStore implements ProvenanceStore {
         publisher: known.publisher,
         jobId: known.jobId,
         jobKey: known.jobKey,
+        jobKind: known.jobKind,
       };
     }
     const effectiveLookup = jobLookup ?? this.jobLookup;
@@ -939,6 +942,7 @@ export class PgProvenanceStore implements ProvenanceStore {
         publisher: row.publisher,
         jobId: row.jobId,
         jobKey: row.jobKey,
+        jobKind: row.jobKind,
       };
     }
     return unknownLookup({ forge: norm, owner, repo, prNumber: 0, branch: "", headSha: head });
@@ -972,6 +976,7 @@ export class PgProvenanceStore implements ProvenanceStore {
         publisher: known.publisher,
         jobId: known.jobId,
         jobKey: known.jobKey,
+        jobKind: known.jobKind,
       };
     }
     const intents = asRows<IntentRow>(
@@ -1012,15 +1017,19 @@ export class PgProvenanceStore implements ProvenanceStore {
 
   private async jobStateForReview(jobId: number): Promise<ProvenanceJobState | undefined> {
     try {
-      const rows = asRows<{ state: unknown; head_sha: unknown }>(
-        await this.sql.unsafe(`SELECT state, head_sha FROM review_jobs WHERE id = $1`, [jobId])
+      const rows = asRows<{ state: unknown; head_sha: unknown; result_reason: unknown }>(
+        await this.sql.unsafe(`SELECT state, head_sha, result_reason FROM review_jobs WHERE id = $1`, [jobId])
       );
       const row = rows[0];
       if (!row) return undefined;
       const state = str(row.state);
       if (!state) return undefined;
       const headSha = row.head_sha == null ? undefined : str(row.head_sha);
-      return headSha ? { state, headSha } : { state };
+      const reason = row.result_reason == null ? undefined : str(row.result_reason);
+      if (headSha && reason !== undefined) return { state, headSha, reason };
+      if (headSha) return { state, headSha };
+      if (reason !== undefined) return { state, reason };
+      return { state };
     } catch {
       // Fail closed: an unreadable ledger keeps the pending refusal.
       return { state: "leased" };

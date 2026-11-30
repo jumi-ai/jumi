@@ -57,6 +57,13 @@ import {
   type WorkerWebhookPolicy,
 } from "./worker_webhook.ts";
 
+function sameTrustedList(a: readonly string[] | undefined, b: readonly string[] | undefined): boolean {
+  if (a === b) return true;
+  if (a === undefined || b === undefined) return a === b;
+  if (a.length !== b.length) return false;
+  return a.every((v, i) => v === b[i]);
+}
+
 const JUMI_LABEL = "jumi";
 const GITHUB_ORIGIN = "https://github.com";
 const GITHUB_REVIEW_ACTIONS = new Set(["opened", "reopened", "synchronize", "ready_for_review"]);
@@ -323,7 +330,23 @@ export async function effectiveGithubPolicyForRepo(
     fallbackTrusted === basePolicy.trustedSenderLogins
       ? basePolicy
       : { ...basePolicy, trustedSenderLogins: fallbackTrusted };
-  if (!api || typeof api.getRepoFile !== "function" || !branch) return fallback;
+  if (!api || typeof api.getRepoFile !== "function" || !branch) {
+    // No repository read possible: the owner default still applies when set.
+    try {
+      const { loadOwnerTrustedSenders, effectiveTrustedSenderLoginsWithOwner } = await import("./owner_trust.ts");
+      const ownerTrusted = await loadOwnerTrustedSenders(api as never, owner, log);
+      if (ownerTrusted === undefined) return fallback;
+      const trustedSenderLogins = effectiveTrustedSenderLoginsWithOwner(
+        fallback.trustedSenderLogins,
+        { state: "missing" },
+        ownerTrusted
+      );
+      if (sameTrustedList(trustedSenderLogins, fallback.trustedSenderLogins)) return fallback;
+      return { ...fallback, trustedSenderLogins };
+    } catch {
+      return fallback;
+    }
+  }
   const policy = await resolveRepoPolicy(
     { api, owner, repo, ref: branch },
     {
@@ -338,11 +361,13 @@ export async function effectiveGithubPolicyForRepo(
   );
   if (policy.status === "invalid") {
     log?.(`repo settings invalid for ${owner}/${repo}@${branch}: ${policy.error}`);
-    return fallback;
+    if (sameTrustedList(policy.trustedSenderLogins, fallback.trustedSenderLogins)) return fallback;
+    return { ...fallback, trustedSenderLogins: policy.trustedSenderLogins };
   }
   if (policy.status === "unreadable") {
     log?.(`repo settings unreadable for ${owner}/${repo}@${branch}: ${policy.error}`);
-    return fallback;
+    if (sameTrustedList(policy.trustedSenderLogins, fallback.trustedSenderLogins)) return fallback;
+    return { ...fallback, trustedSenderLogins: policy.trustedSenderLogins };
   }
   // Missing still sets the pickup label (`jumi`) and `isPickedUp`, unlike
   // the worker webhook which returns `basePolicy` unchanged.

@@ -872,6 +872,7 @@
     "effects": [
       {
         "method": "markPublished",
+        "reason": "up-to-date",
         "seam": "ledger",
         "seq": 0,
         "state": "succeeded"
@@ -1788,6 +1789,7 @@
       },
       {
         "method": "markPublished",
+        "reason": "stuck",
         "seam": "ledger",
         "seq": 1,
         "state": "succeeded"
@@ -1886,6 +1888,7 @@
     "effects": [
       {
         "method": "markPublished",
+        "reason": "up-to-date",
         "seam": "ledger",
         "seq": 0,
         "state": "succeeded"

@@ -716,4 +716,45 @@ describe("MemoryProvenanceStore", () => {
     });
     expect(review.status).toBe("failed");
   });
+
+  test("healable intents do not suppress an adjacent real pending intent", async () => {
+    const store = new MemoryProvenanceStore();
+    // Two healable rows (stranded `skipped`, and `succeeded` with a no-push
+    // `stuck` reason) sit next to a real blockable row (`succeeded` from an
+    // older head whose confirm may have failed after a push). The lookup
+    // answers each job id distinctly, so a predicate that consults the wrong
+    // job, heals every pending when any terminal exists, or treats the
+    // no-push reason as matching pushes cannot pass: only the earliest
+    // healable rows are skipped and the review still pends on the real job.
+    const jobs: Record<number, { state: string; headSha?: string; reason?: string }> = {
+      87: { state: "skipped", headSha: "oldHead" },
+      88: { state: "succeeded", headSha: "oldHead", reason: "stuck" },
+      89: { state: "succeeded", headSha: "oldHead" },
+    };
+    store.setJobLookup(async (jobId) => jobs[jobId]);
+    for (const jobId of [87, 88, 89]) {
+      await store.ensureIntent({
+        forge: "gitea",
+        owner: "kirmanak",
+        repo: "demo",
+        issueNumber: 12,
+        prNumber: 7,
+        branch: "jumi/issue-12-a",
+        jobId,
+        jobKey: `follow-up:kirmanak/demo#7:old-${jobId}`,
+        jobKind: "follow-up",
+        delivery: `d${jobId}`,
+      });
+    }
+    const review = await store.lookupForReview({
+      forge: "gitea",
+      owner: "kirmanak",
+      repo: "demo",
+      prNumber: 7,
+      headSha: "newHead",
+      branch: "jumi/issue-12-a",
+    });
+    expect(review.status).toBe("pending");
+    expect(review.jobId).toBe(89);
+  });
 });

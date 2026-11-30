@@ -99,7 +99,13 @@ describe("owner_settings parse", () => {
     expect(OWNER_CONFIG_REPO).toBe("jumi-config");
     expect(OWNER_SETTINGS_PATH).toBe(".jumi.yml");
     expect(OWNER_REQUIRED_ENV).toBe("JUMI_CONFIG_REQUIRED_OWNERS");
-    expect([...OWNER_DISALLOWED_KEYS].sort()).toEqual(["conflict_regenerate", "review_exclude", "setup", "verify"]);
+    expect([...OWNER_DISALLOWED_KEYS].sort()).toEqual([
+      "additional_trusted_senders",
+      "conflict_regenerate",
+      "review_exclude",
+      "setup",
+      "verify",
+    ]);
     expect(isTransientOwnerError(new Error("boom → 503: transient"))).toBe(true);
     const logs: string[] = [];
     logOwnerSnapshot((line: string) => logs.push(line), "acme", { state: "missing" });
@@ -116,11 +122,17 @@ describe("owner_settings parse", () => {
     expect(parsed.ok).toBe(false);
   });
 
-  test.each([["setup"], ["verify"], ["conflict_regenerate"], ["review_exclude"]])(
+  test.each([["setup"], ["verify"], ["conflict_regenerate"], ["review_exclude"], ["additional_trusted_senders"]])(
     "disallowed key %s is invalid and names the key",
     (key) => {
       const text = `${key}:\n  run: make foo\n`;
-      const parsed = parseOwnerSettingsText(key === "review_exclude" ? `${key}:\n  - "**/a/**"\n` : text);
+      const parsed = parseOwnerSettingsText(
+        key === "review_exclude"
+          ? `${key}:\n  - "**/a/**"\n`
+          : key === "additional_trusted_senders"
+            ? `${key}:\n  - alice\n`
+            : text
+      );
       expect(parsed.ok).toBe(false);
       if (!parsed.ok) expect(parsed.error).toContain(key);
     }
@@ -185,10 +197,15 @@ describe("owner_settings states", () => {
     expect(snapshot.state).toBe("invalid");
   });
 
-  test.each([["setup"], ["verify"], ["conflict_regenerate"], ["review_exclude"]])(
+  test.each([["setup"], ["verify"], ["conflict_regenerate"], ["review_exclude"], ["additional_trusted_senders"]])(
     "disallowed key %s is invalid and names the key",
     async (key) => {
-      const content = key === "review_exclude" ? `${key}:\n  - "**/a/**"\n` : `${key}:\n  run: make foo\n`;
+      const content =
+        key === "review_exclude"
+          ? `${key}:\n  - "**/a/**"\n`
+          : key === "additional_trusted_senders"
+            ? `${key}:\n  - alice\n`
+            : `${key}:\n  run: make foo\n`;
       const { api } = makeOwnerFake({ defaultBranch: "main", fileContent: content });
       const snapshot = await loadOwnerSnapshot(api, "acme");
       expect(snapshot.state).toBe("invalid");
