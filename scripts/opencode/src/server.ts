@@ -1307,15 +1307,20 @@ export async function processEngineTick(
   // Repository mode is read when the job starts so a change on the default
   // branch applies to the next job without a restart; a running job finishes.
   // Off mode starts no job of any kind and posts no status: settle the row as
-  // skipped before any runner, CI look, or status call. The lookup never
-  // throws (fail-open to review); settle failures below propagate to the
-  // tick error handling instead of silently running the gated job.
+  // skipped before any runner, CI look, or status call. The lookup fails open
+  // to review, except an owner-file lookup error which denies (`off`); settle
+  // failures below propagate to the tick error handling instead of silently
+  // running the gated job.
   let mode: string = "full";
   try {
     mode = await resolveRepoMode(api, row.owner, row.repo, logger);
-  } catch {
-    // Fail-open: an unexpected mode-gate failure still reviews.
-    mode = "full";
+  } catch (modeErr) {
+    // Fail-open: an unexpected mode-gate failure still reviews — except an
+    // owner-file lookup error, which denies (`off`) so a 500/429 on
+    // `<owner>/jumi-config` never widens access by dropping owner narrowing.
+    const { isOwnerFileUnreadableError } = await import("./repo_settings.ts");
+    if (isOwnerFileUnreadableError(modeErr)) mode = "off";
+    else mode = "full";
   }
   if (mode === "off") {
     await store.markPublished(row.id, leasedBy, { state: "skipped", reason: REPO_MODE_OFF_REASON });
