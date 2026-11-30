@@ -265,38 +265,38 @@ describe("review owner denial", () => {
     expect(failure ?? "").toContain("o/jumi-config/.jumi.yml");
     expect(failure ?? "").toContain("could not be read");
   });
-  test.each([["empty", ""], ["whitespace-only", "  \n \t\n"]])(
-    "jumi-config head with %s content denies as unreadable",
-    async (_label, content) => {
-      const failure = await invalidHeadOwnerSettingsFailure({
-        api: {
-          getRepoFile: async () => ({ found: true, content }),
-        },
-        owner: "o",
-        repo: "jumi-config",
-        prNumber: 7,
-        headSha: "headsha",
-        changedFiles: [{ filename: ".jumi.yml" }],
-        log: () => undefined,
-      });
-      expect(failure ?? "").toContain("o/jumi-config/.jumi.yml");
-      expect(failure ?? "").toContain("could not be read");
-    }
-  );
-  test.each([["empty", ""], ["whitespace-only", "  \n \t\n"]])(
-    "owner file with %s content loads as unreadable",
-    async (_label, content) => {
-      const load = await loadOwnerState(
-        {
-          getRepo: async () => ({ default_branch: "main" }),
-          getRepoFile: async () => ({ found: true, content }),
-        } as never,
-        "o"
-      );
-      expect(load.state).toBe("unreadable");
-      expect(isOwnerDenied(load)).toBe(true);
-    }
-  );
+  test.each([
+    ["empty", ""],
+    ["whitespace-only", "  \n \t\n"],
+  ])("jumi-config head with %s content denies as unreadable", async (_label, content) => {
+    const failure = await invalidHeadOwnerSettingsFailure({
+      api: {
+        getRepoFile: async () => ({ found: true, content }),
+      },
+      owner: "o",
+      repo: "jumi-config",
+      prNumber: 7,
+      headSha: "headsha",
+      changedFiles: [{ filename: ".jumi.yml" }],
+      log: () => undefined,
+    });
+    expect(failure ?? "").toContain("o/jumi-config/.jumi.yml");
+    expect(failure ?? "").toContain("could not be read");
+  });
+  test.each([
+    ["empty", ""],
+    ["whitespace-only", "  \n \t\n"],
+  ])("owner file with %s content loads as unreadable", async (_label, content) => {
+    const load = await loadOwnerState(
+      {
+        getRepo: async () => ({ default_branch: "main" }),
+        getRepoFile: async () => ({ found: true, content }),
+      } as never,
+      "o"
+    );
+    expect(load.state).toBe("unreadable");
+    expect(isOwnerDenied(load)).toBe(true);
+  });
   test("missing owner for non-required owner changes nothing", async () => {
     const load = await loadOwnerState(
       {
