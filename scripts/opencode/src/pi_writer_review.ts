@@ -9,13 +9,10 @@
  * payer scope, or a second merge gate.
  */
 
+import { stripIndependentFallbackLine, withIndependentFallbackLine } from "./independent_review_fallback.ts";
+import { type PiProfileCatalog, type PiResolvedRoute, piFamilyOf } from "./pi_profiles.ts";
+import type { ProvenanceLookup, ProvenanceStore } from "./provenance.ts";
 import { chooseRandomStartIndex } from "./runners.ts";
-import { piFamilyOf, type PiProfileCatalog, type PiResolvedRoute } from "./pi_profiles.ts";
-import {
-  stripIndependentFallbackLine,
-  withIndependentFallbackLine,
-} from "./independent_review_fallback.ts";
-import type { ProvenanceLookup } from "./provenance.ts";
 
 /** Single deployment toggle. Default off: unset or any value but `1` is disabled. */
 export const PI_WRITER_REVIEW_ROUTING_ENV = "JUMI_PI_WRITER_REVIEW_ROUTING" as const;
@@ -239,7 +236,7 @@ export function resolvePiReviewRouteNames(input: {
 }
 
 /** Lookup helper: exact-head review provenance, never throws (unreadable => unknown). */
-export async function piLookupForReviewJob(input: {
+async function piLookupForReviewJob(input: {
   provenance?: import("./provenance.ts").ProvenanceStore | undefined;
   forge: string;
   owner: string;
@@ -290,7 +287,7 @@ export async function piLookupForReviewJob(input: {
 }
 
 /** Lookup helper: exact-head worker provenance for stickiness, never throws. */
-export async function piWriterFamiliesForHead(input: {
+async function piWriterFamiliesForHead(input: {
   provenance?: import("./provenance.ts").ProvenanceStore | undefined;
   forge: string;
   owner: string;
@@ -324,4 +321,99 @@ export function piIsSameFamilyReview(
 export function piApplyReviewDisclosure(markdown: string, sameFamily: boolean): string {
   if (!sameFamily) return stripIndependentFallbackLine(markdown);
   return withIndependentFallbackLine(stripIndependentFallbackLine(markdown));
+}
+
+/** Resolve review attempt order for one Pi review job (toggle-gated). */
+export async function resolvePiReviewRoutesForJob(input: {
+  enabled: boolean;
+  names: readonly string[];
+  catalog: PiProfileCatalog;
+  provenance?: ProvenanceStore | undefined;
+  forge: string;
+  owner: string;
+  repo: string;
+  prNumber: number;
+  headSha: string;
+  branch: string;
+  log: (message: string) => void;
+}): Promise<{ routes: string[]; writerFamilies: string[] }> {
+  if (!input.enabled || input.names.length === 0) return { routes: [...input.names], writerFamilies: [] };
+  const lookup = await piLookupForReviewJob({
+    provenance: input.provenance,
+    forge: input.forge,
+    owner: input.owner,
+    repo: input.repo,
+    prNumber: input.prNumber,
+    headSha: input.headSha,
+    branch: input.branch,
+  });
+  const routing = resolvePiReviewRouteNames({
+    names: input.names,
+    catalog: input.catalog,
+    provenance: lookup,
+    enabled: true,
+  });
+  if (routing.diagnostic) input.log(`pi reviewer routing: ${routing.diagnostic}`);
+  return { routes: routing.routes, writerFamilies: routing.writerFamilies };
+}
+
+/** Order worker attempt routes for one Pi worker job (toggle-gated, sticky writers). */
+export async function orderPiWorkerRoutesForJob(input: {
+  enabled: boolean;
+  names: readonly string[];
+  catalog: PiProfileCatalog;
+  kind: string;
+  random?: () => number;
+  prevError?: string | null | undefined;
+  stableKey: string;
+  provenance?: ProvenanceStore | undefined;
+  provenanceForge: string;
+  owner: string;
+  repo: string;
+  headSha: string;
+  log: (message: string) => void;
+}): Promise<string[]> {
+  if (!input.enabled || input.names.length === 0) return [...input.names];
+  const failedRouteName = piFailedRouteFromPrevError(input.prevError ?? null);
+  if (input.kind !== "implement") {
+    const stick = await piWriterFamiliesForHead({
+      provenance: input.provenance,
+      forge: input.provenanceForge,
+      owner: input.owner,
+      repo: input.repo,
+      headSha: input.headSha,
+    });
+    if (stick.families.length > 0) input.log(`pi writer routing: sticky writer family ${stick.families.join(",")}`);
+    return orderPiWorkerRouteNames({
+      names: input.names,
+      catalog: input.catalog,
+      enabled: true,
+      random: input.random,
+      failedRouteName,
+      writerFamilies: stick.families,
+      stableKey: input.stableKey,
+    });
+  }
+  return orderPiWorkerRouteNames({
+    names: input.names,
+    catalog: input.catalog,
+    enabled: true,
+    random: input.random,
+    failedRouteName,
+    stableKey: input.stableKey,
+  });
+}
+
+/** Apply same-family disclosure to a review verdict (toggle-gated). */
+export function disclosePiReviewVerdict(input: {
+  enabled: boolean;
+  markdown: string;
+  routeName: string;
+  catalog: PiProfileCatalog;
+  writerFamilies: readonly string[];
+  log: (message: string) => void;
+}): string {
+  const sameFamily = input.enabled && piIsSameFamilyReview(input.routeName, input.catalog, input.writerFamilies);
+  if (sameFamily) input.log(`pi reviewer routing: same-family review by ${input.routeName}; disclosure added`);
+  return piApplyReviewDisclosure(input.markdown, sameFamily);
 }

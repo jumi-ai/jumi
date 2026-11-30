@@ -5,11 +5,10 @@ import { join } from "node:path";
 import { createAssistantMessageEventStream, createProvider } from "@earendil-works/pi-ai";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { makeIssueApi, makeReviewApi } from "../src/forge_fake.ts";
-import { runPiReviewJob, type PiJobSeams } from "../src/pi_jobs.ts";
-import { runPiWorkerJob } from "../src/pi_jobs.ts";
+import { INDEPENDENT_REVIEW_FALLBACK_LINE } from "../src/independent_review_fallback.ts";
+import { type PiJobSeams, runPiReviewJob, runPiWorkerJob } from "../src/pi_jobs.ts";
 import type { PiProfileCatalog } from "../src/pi_profiles.ts";
 import { MemoryProvenanceStore } from "../src/provenance.ts";
-import { INDEPENDENT_REVIEW_FALLBACK_LINE } from "../src/independent_review_fallback.ts";
 import { makeFile } from "./fixtures.ts";
 import { withTempDirs } from "./harness/temp.ts";
 
@@ -56,7 +55,11 @@ async function makeLoopback(steps: ScriptStep[]) {
   const queue = [...steps];
   let sticky: { status?: number; errorMessage: string; headers?: Record<string, string> } | null = null;
   const api = {
-    streamSimple(model: never, _context: never, streamOptions?: { onResponse?: (r: unknown, m: unknown) => unknown; onErrorResponse?: (r: unknown) => unknown }) {
+    streamSimple(
+      model: never,
+      _context: never,
+      streamOptions?: { onResponse?: (r: unknown, m: unknown) => unknown; onErrorResponse?: (r: unknown) => unknown }
+    ) {
       const stream = createAssistantMessageEventStream();
       queueMicrotask(async () => {
         let next: ScriptStep | { text: string } = { text: "done" };
@@ -67,19 +70,32 @@ async function makeLoopback(steps: ScriptStep[]) {
         }
         next = queue.shift() ?? (sticky ? { providerError: sticky } : { text: "done" });
         if ("providerError" in next) {
-          const spec = (next as { providerError: { status?: number; errorMessage: string; headers?: Record<string, string> } }).providerError;
+          const spec = (
+            next as { providerError: { status?: number; errorMessage: string; headers?: Record<string, string> } }
+          ).providerError;
           sticky = spec;
           const status = spec.status ?? 429;
           const headers = new Headers(spec.headers ?? {});
-          try { await streamOptions?.onErrorResponse?.({ status, headers }); } catch {}
-          try { await streamOptions?.onResponse?.({ status, headers }, model); } catch {}
+          try {
+            await streamOptions?.onErrorResponse?.({ status, headers });
+          } catch {}
+          try {
+            await streamOptions?.onResponse?.({ status, headers }, model);
+          } catch {}
           const msg = {
             role: "assistant",
             content: [{ type: "text", text: spec.errorMessage }],
             api: (model as { api: string }).api,
             provider: (model as { provider: string }).provider,
             model: (model as { id: string }).id,
-            usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+            usage: {
+              input: 1,
+              output: 1,
+              cacheRead: 0,
+              cacheWrite: 0,
+              totalTokens: 2,
+              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+            },
             stopReason: "error",
             errorMessage: spec.errorMessage,
             timestamp: Date.now(),
@@ -96,7 +112,14 @@ async function makeLoopback(steps: ScriptStep[]) {
             api: (model as { api: string }).api,
             provider: (model as { provider: string }).provider,
             model: (model as { id: string }).id,
-            usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+            usage: {
+              input: 1,
+              output: 1,
+              cacheRead: 0,
+              cacheWrite: 0,
+              totalTokens: 2,
+              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+            },
             stopReason: "stop",
             timestamp: Date.now(),
           };
@@ -108,11 +131,20 @@ async function makeLoopback(steps: ScriptStep[]) {
         const typed = next as { tool: string; args: Record<string, unknown> };
         const msg = {
           role: "assistant",
-          content: [{ type: "toolCall", id: `call-${Date.now()}-${Math.random()}`, name: typed.tool, arguments: typed.args }],
+          content: [
+            { type: "toolCall", id: `call-${Date.now()}-${Math.random()}`, name: typed.tool, arguments: typed.args },
+          ],
           api: (model as { api: string }).api,
           provider: (model as { provider: string }).provider,
           model: (model as { id: string }).id,
-          usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+          usage: {
+            input: 1,
+            output: 1,
+            cacheRead: 0,
+            cacheWrite: 0,
+            totalTokens: 2,
+            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+          },
           stopReason: "toolUse",
           timestamp: Date.now(),
         };
@@ -270,9 +302,7 @@ describe("pi writer/reviewer routing production path", () => {
           workdirForReview: checkout,
           sessionDepsFor: async (route) => {
             seen.push(route.name);
-            const { runtime, model } = await makeLoopback([
-              { tool: "jumi_set_verdict", args: { state: "success" } },
-            ]);
+            const { runtime, model } = await makeLoopback([{ tool: "jumi_set_verdict", args: { state: "success" } }]);
             return { modelRuntime: runtime, model, allowedFetchHosts: ["127.0.0.1"] };
           },
         },
@@ -284,7 +314,10 @@ describe("pi writer/reviewer routing production path", () => {
 
   test("enabled review prefers non-writer family (both pairings)", async () => {
     allowUnsandboxed();
-    for (const [writer, expected] of [["alpha", "route-b"], ["beta", "route-a"]] as const) {
+    for (const [writer, expected] of [
+      ["alpha", "route-b"],
+      ["beta", "route-a"],
+    ] as const) {
       await withTempDirs(["jumi-pi-route-"], async (workdir) => {
         const checkout = join(workdir!, "checkout");
         const provenance = new MemoryProvenanceStore();
@@ -310,9 +343,7 @@ describe("pi writer/reviewer routing production path", () => {
             workdirForReview: checkout,
             sessionDepsFor: async (route) => {
               seen.push(route.name);
-              const { runtime, model } = await makeLoopback([
-                { tool: "jumi_set_verdict", args: { state: "success" } },
-              ]);
+              const { runtime, model } = await makeLoopback([{ tool: "jumi_set_verdict", args: { state: "success" } }]);
               return { modelRuntime: runtime, model, allowedFetchHosts: ["127.0.0.1"] };
             },
           },
@@ -329,19 +360,41 @@ describe("pi writer/reviewer routing production path", () => {
       const checkout = join(workdir!, "checkout");
       const provenance = new MemoryProvenanceStore();
       await provenance.ensureIntent({
-        forge: "gitea", owner: "o", repo: "r", issueNumber: 1, prNumber: 7, branch: "feature",
-        jobId: 101, jobKey: "k101", jobKind: "implement", delivery: "d",
+        forge: "gitea",
+        owner: "o",
+        repo: "r",
+        issueNumber: 1,
+        prNumber: 7,
+        branch: "feature",
+        jobId: 101,
+        jobKey: "k101",
+        jobKind: "implement",
+        delivery: "d",
       });
       await provenance.confirmPublication({
-        forge: "gitea", owner: "o", repo: "r", prNumber: 7, branch: "feature", headSha: "headsha",
-        contributors: [{ type: "alpha", model: "m1" }, { type: "beta", model: "m2" }],
-        jobId: 101, jobKey: "k101", delivery: "d", jobKind: "implement",
+        forge: "gitea",
+        owner: "o",
+        repo: "r",
+        prNumber: 7,
+        branch: "feature",
+        headSha: "headsha",
+        contributors: [
+          { type: "alpha", model: "m1" },
+          { type: "beta", model: "m2" },
+        ],
+        jobId: 101,
+        jobKey: "k101",
+        delivery: "d",
+        jobKind: "implement",
       });
       const seen: string[] = [];
       const api = reviewApi();
       const savedRows: { markdown: string }[] = [];
       await runPiReviewJob({
-        owner: "o", repo: "r", prNumber: 7, headSha: "headsha",
+        owner: "o",
+        repo: "r",
+        prNumber: 7,
+        headSha: "headsha",
         config: reviewConfig(workdir!),
         api: api as never,
         deployment: deployment(true),
@@ -373,14 +426,25 @@ describe("pi writer/reviewer routing production path", () => {
         const provenance = new MemoryProvenanceStore();
         if (mode === "pending") {
           await provenance.ensureIntent({
-            forge: "gitea", owner: "o", repo: "r", issueNumber: 1, prNumber: 7, branch: "feature",
-            jobId: 102, jobKey: "k102", jobKind: "implement", delivery: "d",
+            forge: "gitea",
+            owner: "o",
+            repo: "r",
+            issueNumber: 1,
+            prNumber: 7,
+            branch: "feature",
+            jobId: 102,
+            jobKey: "k102",
+            jobKind: "implement",
+            delivery: "d",
           });
         }
         const seen: string[] = [];
         const savedRows: { markdown: string }[] = [];
         const result = await runPiReviewJob({
-          owner: "o", repo: "r", prNumber: 7, headSha: "headsha",
+          owner: "o",
+          repo: "r",
+          prNumber: 7,
+          headSha: "headsha",
           config: reviewConfig(workdir!),
           api: reviewApi() as never,
           deployment: deployment(true),
@@ -417,7 +481,10 @@ describe("pi writer/reviewer routing production path", () => {
       const reviews = (reviewApi() as unknown as { callsTo: (m: string) => { args: unknown[] }[] }).callsTo;
       const api = reviewApi();
       const result = await runPiReviewJob({
-        owner: "o", repo: "r", prNumber: 7, headSha: "headsha",
+        owner: "o",
+        repo: "r",
+        prNumber: 7,
+        headSha: "headsha",
         config: reviewConfig(workdir!),
         api: api as never,
         deployment: deployment(true),
@@ -457,20 +524,36 @@ describe("pi writer/reviewer routing production path", () => {
       const seen: string[] = [];
       const api = makeIssueApi({
         getRepo: async () => ({
-          name: "r", full_name: "o/r", html_url: "https://example/o/r", clone_url: "https://example/o/r.git",
-          default_branch: "main", owner: { login: "o" }, private: false,
+          name: "r",
+          full_name: "o/r",
+          html_url: "https://example/o/r",
+          clone_url: "https://example/o/r.git",
+          default_branch: "main",
+          owner: { login: "o" },
+          private: false,
         }),
         getPR: async () => ({
-          number: 7, title: "t", body: "b", state: "open", html_url: "https://example/o/r/pulls/7",
+          number: 7,
+          title: "t",
+          body: "b",
+          state: "open",
+          html_url: "https://example/o/r/pulls/7",
           user: { login: "alice" },
           head: { ref: "feature", sha: "abc123", repo: { full_name: "o/r", clone_url: "https://example/o/r.git" } },
-          base: { ref: "main", sha: "basesha" }, merged: false, created_at: "", updated_at: "",
+          base: { ref: "main", sha: "basesha" },
+          merged: false,
+          created_at: "",
+          updated_at: "",
         }),
       });
       const work = join(workdir!, "work");
       await runPiWorkerJob({
         kind: "follow-up",
-        owner: "o", repo: "r", issueNumber: 1, prNumber: 7, headSha: "abc123",
+        owner: "o",
+        repo: "r",
+        issueNumber: 1,
+        prNumber: 7,
+        headSha: "abc123",
         config: { workdir: work, home: work, giteaUrl: "https://example", giteaToken: "t", botUsername: "jumi" },
         api: api as never,
         deployment: deployment(true, ["route-a", "route-b"]),
@@ -498,7 +581,11 @@ describe("pi writer/reviewer routing production path", () => {
       await seedKnown(provenance2, "abc123", "beta", "m2");
       await runPiWorkerJob({
         kind: "follow-up",
-        owner: "o", repo: "r", issueNumber: 1, prNumber: 7, headSha: "abc123",
+        owner: "o",
+        repo: "r",
+        issueNumber: 1,
+        prNumber: 7,
+        headSha: "abc123",
         config: { workdir: work, home: work, giteaUrl: "https://example", giteaToken: "t", botUsername: "jumi" },
         api: api as never,
         deployment: deployment(true, ["route-a", "route-b"]),
@@ -530,14 +617,23 @@ describe("pi writer/reviewer routing production path", () => {
       const workRetry = join(workdir2!, "work");
       const api = makeIssueApi({
         getRepo: async () => ({
-          name: "r", full_name: "o/r", html_url: "https://example/o/r", clone_url: "https://example/o/r.git",
-          default_branch: "main", owner: { login: "o" }, private: false,
+          name: "r",
+          full_name: "o/r",
+          html_url: "https://example/o/r",
+          clone_url: "https://example/o/r.git",
+          default_branch: "main",
+          owner: { login: "o" },
+          private: false,
         }),
       });
       const seenFirst: string[] = [];
       await runPiWorkerJob({
         kind: "implement",
-        owner: "o", repo: "r", issueNumber: 1, title: "t", body: "b",
+        owner: "o",
+        repo: "r",
+        issueNumber: 1,
+        title: "t",
+        body: "b",
         config: { workdir: work, home: work, giteaUrl: "https://example", giteaToken: "t", botUsername: "jumi" },
         api: api as never,
         deployment: deployment(true),
@@ -560,8 +656,18 @@ describe("pi writer/reviewer routing production path", () => {
       const seenRetry: string[] = [];
       await runPiWorkerJob({
         kind: "implement",
-        owner: "o", repo: "r", issueNumber: 1, title: "t", body: "b",
-        config: { workdir: workRetry, home: workRetry, giteaUrl: "https://example", giteaToken: "t", botUsername: "jumi" },
+        owner: "o",
+        repo: "r",
+        issueNumber: 1,
+        title: "t",
+        body: "b",
+        config: {
+          workdir: workRetry,
+          home: workRetry,
+          giteaUrl: "https://example",
+          giteaToken: "t",
+          botUsername: "jumi",
+        },
         api: api as never,
         deployment: deployment(true),
         prevError: "infra-retry: pi:route-b boom",

@@ -18,8 +18,8 @@ import {
   ensureProvenanceIntent,
   noteProvenanceRunners,
 } from "./implement.ts";
-import { normalizeForge, ProvenanceCollector, type ProvenanceStore } from "./provenance.ts";
 import type { PiResolvedRoute } from "./pi_profiles.ts";
+import { normalizeForge, ProvenanceCollector, type ProvenanceStore } from "./provenance.ts";
 import type { RunnerStamp } from "./runners.ts";
 import { gitConfigArgs, runGit } from "./workspace.ts";
 
@@ -63,7 +63,7 @@ function piRelevantPorcelainLines(status: string): string[] {
  * the worktree state cannot be proved (missing git, failed status).
  * Unknown stays conservative: the caller must count the attempt.
  */
-export async function piSnapshotWorktreeStatus(workdir: string): Promise<string | undefined> {
+async function piSnapshotWorktreeStatus(workdir: string): Promise<string | undefined> {
   if (!workdir) return undefined;
   try {
     const proc = Bun.spawn(["git", "status", "--porcelain"], {
@@ -88,7 +88,7 @@ export async function piSnapshotWorktreeStatus(workdir: string): Promise<string 
  * retained changes.
  */
 function piIncludedHopIndices(
-  snapshots: ReadonlyArray<{ before: string | undefined; after: string | undefined }>,
+  snapshots: ReadonlyArray<{ before: string | undefined; after: string | undefined }>
 ): number[] {
   const out: number[] = [];
   for (let i = 0; i < snapshots.length; i++) {
@@ -110,9 +110,22 @@ export interface PiProvenanceOpts {
 }
 
 /** Build provenance opts for a Pi worker job and ensure its intent (no-op when unset). */
-export async function preparePiWorkerProvenance(args: { provenance?: ProvenanceStore; provenanceJob?: PiProvenanceOpts["provenanceJob"]; owner: string; repo: string; prNumber: number; branch: string; logger: (message: string) => void }): Promise<PiProvenanceOpts | undefined> {
+export async function preparePiWorkerProvenance(args: {
+  provenance?: ProvenanceStore;
+  provenanceJob?: PiProvenanceOpts["provenanceJob"];
+  owner: string;
+  repo: string;
+  prNumber: number;
+  branch: string;
+  logger: (message: string) => void;
+}): Promise<PiProvenanceOpts | undefined> {
   if (!args.provenance || !args.provenanceJob) return undefined;
-  const opts: PiProvenanceOpts = { provenance: args.provenance, provenanceJob: args.provenanceJob, job: { owner: args.owner, repo: args.repo }, logger: args.logger };
+  const opts: PiProvenanceOpts = {
+    provenance: args.provenance,
+    provenanceJob: args.provenanceJob,
+    job: { owner: args.owner, repo: args.repo },
+    logger: args.logger,
+  };
   await ensurePiWorkerProvenanceIntent(opts, { prNumber: args.prNumber, branch: args.branch }, args.logger);
   return opts;
 }
@@ -121,13 +134,13 @@ export async function preparePiWorkerProvenance(args: { provenance?: ProvenanceS
 async function ensurePiWorkerProvenanceIntent(
   opts: PiProvenanceOpts,
   target: { prNumber: number; branch: string },
-  log: (message: string) => void,
+  log: (message: string) => void
 ): Promise<void> {
   type EnsureOpts = Parameters<typeof ensureProvenanceIntent>[0];
   await ensureProvenanceIntent(
     { provenance: opts.provenance, provenanceJob: opts.provenanceJob, job: opts.job as EnsureOpts["job"], logger: log },
     target,
-    log,
+    log
   );
 }
 
@@ -138,11 +151,11 @@ async function ensurePiWorkerProvenanceIntent(
  * excluded; ambiguous snapshots stay conservative. Notes the intent and
  * returns the collector, or undefined when nothing can be attributed.
  */
-export async function notePiWorkerContributors(
+async function notePiWorkerContributors(
   opts: PiProvenanceOpts,
   snapshots: ReadonlyArray<{ route: PiResolvedRoute; before: string | undefined; after: string | undefined }>,
   terminalRoute: PiResolvedRoute,
-  log: (message: string) => void,
+  log: (message: string) => void
 ): Promise<ProvenanceCollector | undefined> {
   try {
     const narrowed = snapshots.map((s) => ({ before: s.before, after: s.after }));
@@ -177,7 +190,7 @@ export async function notePiWorkerContributors(
     await noteProvenanceRunners(
       { provenance: opts.provenance, provenanceJob: opts.provenanceJob, logger: log } as NoteOpts,
       collector,
-      log,
+      log
     );
     return collector;
   } catch {
@@ -207,7 +220,7 @@ export async function confirmPiWorkerPublication(
     env: Record<string, string | undefined>;
     abortSignal?: AbortSignal;
   },
-  log: (message: string) => void,
+  log: (message: string) => void
 ): Promise<void> {
   try {
     type ConfirmOpts = Parameters<typeof confirmProvenancePublication>[0];
@@ -235,14 +248,14 @@ export async function confirmPiWorkerPublication(
             await confirmProvenancePublication(
               asConfirmOpts({}),
               { prNumber: input.prNumber, branch: input.branch, headSha: input.headSha, collector: preserved },
-              log,
+              log
             );
           } else {
             type AbandonOpts = Parameters<typeof abandonProvenanceIntent>[0];
             await abandonProvenanceIntent(
               { provenance: opts.provenance, provenanceJob: opts.provenanceJob, logger: log } as AbandonOpts,
               "parent-only merge with unknown authorship",
-              log,
+              log
             );
           }
         } catch {
@@ -254,10 +267,93 @@ export async function confirmPiWorkerPublication(
     await confirmProvenancePublication(
       asConfirmOpts({}),
       { prNumber: input.prNumber, branch: input.branch, headSha: input.headSha, collector: input.collector },
-      log,
+      log
     );
   } catch {
     // Best-effort: the push already landed; a failed settlement keeps the
     // pending intent for a later round rather than failing the job.
   }
+}
+
+/** One hop attempt's worktree evidence for writer attribution. */
+export interface PiHopSnapshot {
+  route: PiResolvedRoute;
+  before: string | undefined;
+  after: string | undefined;
+}
+
+/** Empty hop evidence list for one worker job. */
+export function createPiHopSnapshots(): PiHopSnapshot[] {
+  return [];
+}
+
+/** Best-effort worktree snapshot for hop narrowing (never in a seam workdir). */
+export async function takePiHopSnapshot(workdir: string, seamWorkdir: string | undefined): Promise<string | undefined> {
+  if (seamWorkdir !== undefined) return undefined;
+  return piSnapshotWorktreeStatus(workdir);
+}
+
+/** Record one attempt's evidence for the terminal attribution. */
+export function pushPiHopSnapshot(
+  snapshots: PiHopSnapshot[],
+  route: PiResolvedRoute,
+  before: string | undefined,
+  after: string | undefined
+): void {
+  snapshots.push({ route, before, after });
+}
+
+/**
+ * Settle writer provenance after the release: note actual contributors,
+ * then confirm only pushed heads. No-op/blocked/failed pushes keep the
+ * pending intent so a racing review never attests from guessed authorship.
+ */
+export async function settlePiWorkerProvenance(input: {
+  provenanceOpts: PiProvenanceOpts | undefined;
+  snapshots: ReadonlyArray<PiHopSnapshot>;
+  route: PiResolvedRoute | undefined;
+  resultStatus: string;
+  prNumber: number;
+  kind: string;
+  owner: string;
+  repo: string;
+  branch: string;
+  previousHeadSha?: string;
+  workdir: string;
+  env: Record<string, string | undefined>;
+  abortSignal?: AbortSignal;
+  log: (message: string) => void;
+}): Promise<void> {
+  const opts = input.provenanceOpts;
+  if (!opts || !input.route) return;
+  const collector = await notePiWorkerContributors(opts, input.snapshots, input.route, input.log);
+  if ((input.resultStatus !== "pr" && input.resultStatus !== "pushed") || !collector) return;
+  let headSha = "";
+  try {
+    const runHead = (args: string[]) =>
+      input.abortSignal
+        ? runGit([...gitConfigArgs(), ...args], { cwd: input.workdir, env: input.env, signal: input.abortSignal })
+        : runGit([...gitConfigArgs(), ...args], { cwd: input.workdir, env: input.env });
+    headSha = (await runHead(["rev-parse", "HEAD"])).trim();
+  } catch {
+    headSha = "";
+  }
+  if (!headSha) return;
+  await confirmPiWorkerPublication(
+    opts,
+    {
+      kind: input.kind,
+      owner: input.owner,
+      repo: input.repo,
+      branch: input.branch,
+      prNumber: input.prNumber,
+      headSha,
+      previousHeadSha: input.previousHeadSha,
+      collector,
+      workdir: input.workdir,
+      env: input.env,
+      ...(input.abortSignal ? { abortSignal: input.abortSignal } : {}),
+    },
+    input.log
+  );
 }

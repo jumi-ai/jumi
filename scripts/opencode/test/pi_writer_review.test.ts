@@ -1,8 +1,9 @@
 import { describe, expect, test } from "bun:test";
+import { INDEPENDENT_REVIEW_FALLBACK_LINE } from "../src/independent_review_fallback.ts";
 import type { PiProfileCatalog } from "../src/pi_profiles.ts";
-import type { ProvenanceLookup } from "../src/provenance.ts";
 import {
   orderPiWorkerRouteNames,
+  PI_WRITER_REVIEW_ROUTING_ENV,
   piApplyReviewDisclosure,
   piFailedRouteFromPrevError,
   piFamilyForRouteName,
@@ -10,10 +11,9 @@ import {
   piStableUnitInterval,
   piWriterFamiliesFromLookup,
   piWriterReviewRoutingEnabled,
-  PI_WRITER_REVIEW_ROUTING_ENV,
   resolvePiReviewRouteNames,
 } from "../src/pi_writer_review.ts";
-import { INDEPENDENT_REVIEW_FALLBACK_LINE } from "../src/independent_review_fallback.ts";
+import type { ProvenanceLookup } from "../src/provenance.ts";
 
 const ZEN = "https://opencode.ai/zen/v1";
 
@@ -196,14 +196,23 @@ describe("pi review routing", () => {
     const pending: ProvenanceLookup = { ...base, status: "pending", jobId: 7, jobKind: "implement" };
     const failed: ProvenanceLookup = { ...base, status: "failed" };
     for (const provenance of [unknown, pending, failed]) {
-      const out = resolvePiReviewRouteNames({ names: ["route-a", "route-b"], catalog: catalog(), provenance, enabled: true });
+      const out = resolvePiReviewRouteNames({
+        names: ["route-a", "route-b"],
+        catalog: catalog(),
+        provenance,
+        enabled: true,
+      });
       expect(out.routes).toEqual(["route-a", "route-b"]);
       expect(out.fallbackAtSelection).toBe(false);
       expect(out.diagnostic).toContain("ordinary reviewer chain applies with independence not attested");
     }
     expect(
-      resolvePiReviewRouteNames({ names: ["route-a", "route-b"], catalog: catalog(), provenance: unknown, enabled: true })
-        .diagnostic
+      resolvePiReviewRouteNames({
+        names: ["route-a", "route-b"],
+        catalog: catalog(),
+        provenance: unknown,
+        enabled: true,
+      }).diagnostic
     ).toContain("provenance-unknown/independence-not-established");
   });
 
@@ -227,7 +236,12 @@ describe("pi review routing", () => {
         { type: "beta", model: "m2" },
       ],
     };
-    const out = resolvePiReviewRouteNames({ names: ["route-a", "route-b"], catalog: catalog(), provenance: lookup, enabled: true });
+    const out = resolvePiReviewRouteNames({
+      names: ["route-a", "route-b"],
+      catalog: catalog(),
+      provenance: lookup,
+      enabled: true,
+    });
     expect(out.routes).toEqual(["route-a", "route-b"]);
     expect(out.fallbackAtSelection).toBe(true);
     expect(out.diagnostic).toContain("falling back to the whole reviewer chain");
