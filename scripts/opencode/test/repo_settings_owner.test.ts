@@ -326,6 +326,44 @@ describe("owner inheritance registry", () => {
     }
   });
 
+  test("owner repository-only key never widens the repository mode/trust", async () => {
+    const api = {
+      getRepo: async () => ({ default_branch: "main" }),
+      getRepoFile: async (_o: string, r: string) => {
+        if (r === "jumi-config") return { found: true, content: "setup:\n  run: make\n" };
+        return { found: true, content: "mode: off\ntrusted_senders:\n  - alice\n" };
+      },
+    };
+    // The pure merge still reports the owner error.
+    expect(parseAndMergeOwnerRepoTexts("setup:\n  run: make\n", "mode: off\n").ok).toBe(false);
+    const load = await loadRepoSettings(api as any, "o", "r", "main");
+    expect(load.state).toBe("valid");
+    if (load.state === "valid") {
+      const { repoMode, effectiveTrustedSenderLogins } = await import("../src/repo_settings.ts");
+      expect(repoMode(load)).toBe("off");
+      expect(effectiveTrustedSenderLogins(["alice", "bob"], load)).toEqual(["alice"]);
+    }
+  });
+
+  test("owner validation error never widens the repository mode/trust", async () => {
+    const api = {
+      getRepo: async () => ({ default_branch: "main" }),
+      getRepoFile: async (_o: string, r: string) => {
+        if (r === "jumi-config") return { found: true, content: "mode: bogus\n" };
+        return { found: true, content: "mode: off\ntrusted_senders:\n  - alice\n" };
+      },
+    };
+    // The pure merge still reports the owner error.
+    expect(parseAndMergeOwnerRepoTexts("mode: bogus\n", "mode: off\n").ok).toBe(false);
+    const load = await loadRepoSettings(api as any, "o", "r", "main");
+    expect(load.state).toBe("valid");
+    if (load.state === "valid") {
+      const { repoMode, effectiveTrustedSenderLogins } = await import("../src/repo_settings.ts");
+      expect(repoMode(load)).toBe("off");
+      expect(effectiveTrustedSenderLogins(["alice", "bob"], load)).toEqual(["alice"]);
+    }
+  });
+
   test("unreadable repository file keeps safeguards against contrary owner values", async () => {
     const api = {
       getRepo: async (_o: string, r: string) => ({ default_branch: "main" }),

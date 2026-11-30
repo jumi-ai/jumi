@@ -773,11 +773,11 @@ export class GiteaAPI {
       `/repos/${this.repoPath(owner, repo)}/issues/${index}/timeline`
     );
     return events.map((entry) => ({
-      type: typeof entry["type"] === "string" ? (entry["type"] as string) : undefined,
-      event: typeof entry["event"] === "string" ? (entry["event"] as string) : undefined,
-      label: (entry["label"] as IssueTimelineEvent["label"]) ?? undefined,
-      user: (entry["user"] as IssueTimelineEvent["user"]) ?? undefined,
-      actor: (entry["actor"] as IssueTimelineEvent["actor"]) ?? undefined,
+      type: typeof entry.type === "string" ? (entry.type as string) : undefined,
+      event: typeof entry.event === "string" ? (entry.event as string) : undefined,
+      label: (entry.label as IssueTimelineEvent["label"]) ?? undefined,
+      user: (entry.user as IssueTimelineEvent["user"]) ?? undefined,
+      actor: (entry.actor as IssueTimelineEvent["actor"]) ?? undefined,
     }));
   }
 

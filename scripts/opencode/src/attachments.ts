@@ -202,7 +202,7 @@ async function ensureAttachmentsIgnored(worktree: string): Promise<boolean> {
   return true;
 }
 
-function isAttachmentsPath(path: string): boolean {
+function _isAttachmentsPath(path: string): boolean {
   return path === ATTACHMENTS_DIR || path.startsWith(`${ATTACHMENTS_DIR}/`);
 }
 

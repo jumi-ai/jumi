@@ -117,6 +117,7 @@ describe("yq/uv build consumes one effective pin and fails closed", () => {
       expect(dockerfile).toMatch(new RegExp(`^ARG ${name}$`, "m"));
       expect(dockerfile).not.toMatch(new RegExp(`^ARG ${name}=`, "m"));
     }
+    // biome-ignore lint/suspicious/noTemplateCurlyInString: shell parameter expansion, not a JS template.
     expect(dockerfile).toContain(': "${YQ_VERSION:?YQ_VERSION build-arg is required}"');
     expect(dockerfile).toContain(': "${UV_VERSION:?UV_VERSION build-arg is required}"');
   });
