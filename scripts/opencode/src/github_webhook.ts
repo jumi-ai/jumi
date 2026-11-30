@@ -1069,7 +1069,17 @@ export async function handleGithubWebhookEvent(
         const [owner, repo] = payload.repository.full_name.split("/");
         const sits = reviewSitsFor(deps);
         if (owner && repo) {
-          await settleReviewsForClosedPull(sits, deps.review, owner, repo, payload.pull_request.number, logger);
+          const settled = await settleReviewsForClosedPull(
+            sits,
+            deps.review,
+            owner,
+            repo,
+            payload.pull_request.number,
+            logger
+          );
+          if (settled.deferred) {
+            return json(503, { error: "close deferred: forge unavailable" });
+          }
         }
       } catch {
         // Best-effort marker only; the skip below owns the response.

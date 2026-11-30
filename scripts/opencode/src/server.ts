@@ -524,9 +524,20 @@ export function createFetchHandler(config: ServiceConfig, deps: FetchHandlerDeps
               };
               const sits = queueStore?.sits;
               if (owner && repo) {
-                await settleReviewsForClosedPull(sits, queueStore, owner, repo, payload.pull_request.number, logger, {
-                  api: deps.worker?.api,
-                });
+                const settled = await settleReviewsForClosedPull(
+                  sits,
+                  queueStore,
+                  owner,
+                  repo,
+                  payload.pull_request.number,
+                  logger,
+                  {
+                    api: deps.worker?.api,
+                  }
+                );
+                if (settled.deferred) {
+                  return json(503, { error: "close deferred: forge unavailable" });
+                }
               }
             } catch {
               // Best-effort marker only; the skip below owns the response.

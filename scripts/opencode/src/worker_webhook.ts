@@ -702,9 +702,12 @@ export async function handleWorkerWebhookEvent(
             const [owner, repo] = payload.repository.full_name.split("/");
             const prNumber = payload.pull_request.number;
             if (owner && repo) {
-              await settleReviewsForClosedPull(deps.sits, deps.review, owner, repo, prNumber, logger, {
+              const settled = await settleReviewsForClosedPull(deps.sits, deps.review, owner, repo, prNumber, logger, {
                 api: deps.api,
               });
+              if (settled.deferred) {
+                return json(503, { error: "close deferred: forge unavailable" });
+              }
             }
           } catch {
             // Best-effort settle only; the wake failure owns the response.
