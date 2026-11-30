@@ -23,6 +23,7 @@ import {
   isLeftToAuthor,
   leaveConflictsAuthorReason,
 } from "./ignore_conflicts.ts";
+import { resolveEffectiveTrustedSenderLogins } from "./owner_settings.ts";
 import type { Comment, Pull } from "./ports.ts";
 import type { CloserSnapshot, PrDecisionSnapshot } from "./pr_decision.ts";
 import {
@@ -36,7 +37,6 @@ import {
   failOpenLoadFromSnapshot,
   isRiskFollowupEnabled,
   isSuggestionFollowupEnabled,
-  resolveEffectiveTrustedSenderLogins,
   type SettingsSnapshot,
 } from "./repo_settings.ts";
 import type { ReviewTrustCtx } from "./review_facts.ts";
@@ -249,7 +249,13 @@ export async function buildFollowUpSnapshot(opts: PrSnapshotOpts, deps: PrSnapsh
   const lists: PrSnapshotLists = {
     blockingAuthors: effectiveBlockingQuestionAuthors(opts.deployment.blockingQuestionAuthors, failOpen),
     followupIgnore: effectiveFollowupIgnoreLogins(opts.deployment.followupIgnoreLogins, failOpen),
-    trusted: await resolveEffectiveTrustedSenderLogins(api as never, opts.owner, opts.repo, opts.deployment.trustedSenderLogins, failOpen),
+    trusted: await resolveEffectiveTrustedSenderLogins(
+      api as never,
+      opts.owner,
+      opts.repo,
+      opts.deployment.trustedSenderLogins,
+      failOpen
+    ),
     ignoreLabel: effectiveIgnoreConflictsLabel(opts.deployment.ignoreConflictsLabel, failOpen),
     ignoreAuthors: ignoreConflictsAuthorsFromSnapshot(settings),
   };
@@ -613,7 +619,13 @@ export async function buildCloserSnapshot(
   const maxConflictRounds = effectiveConflictRounds(deploymentMaxConflict, failOpen);
   const blockingAuthors = effectiveBlockingQuestionAuthors(opts.blockingQuestionAuthors, failOpen);
   const followupIgnore = effectiveFollowupIgnoreLogins(opts.followupIgnoreLogins, failOpen);
-  const trusted = await resolveEffectiveTrustedSenderLogins(api as never, opts.owner, opts.repo, opts.trustedSenderLogins, failOpen);
+  const trusted = await resolveEffectiveTrustedSenderLogins(
+    api as never,
+    opts.owner,
+    opts.repo,
+    opts.trustedSenderLogins,
+    failOpen
+  );
   const ignoreLabel = effectiveIgnoreConflictsLabel(opts.ignoreConflictsLabel, failOpen);
   const followupOnSuggestions = isSuggestionFollowupEnabled(failOpen);
   const followupOnRisks = isRiskFollowupEnabled(failOpen);

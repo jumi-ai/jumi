@@ -13,6 +13,7 @@ import type { ClaimedLoop } from "./claimed_worktree.ts";
 import { pushClaimedBranch } from "./claimed_worktree.ts";
 import type { ForgeKind } from "./forge.ts";
 import { forgeCapabilities } from "./forge_capabilities.ts";
+import { effectiveTrustedSenderLoginsWithOwner, loadOwnerTrustedSenders } from "./owner_settings.ts";
 import { senderCanSteer } from "./permissions.ts";
 import type { Forge, IssueTimelineEvent } from "./ports.ts";
 import { discardPushObligationAfterFailedPush, recordPushObligationBeforePush } from "./push_confirm.ts";
@@ -22,8 +23,6 @@ import {
   DEFAULT_AUTOMERGE_LABEL,
   DEFAULT_NO_AUTOMERGE_LABEL,
   effectiveTrustedSenderLogins,
-  effectiveTrustedSenderLoginsWithOwner,
-  loadOwnerTrustedSenders,
   partitionReviewExcludedFiles,
   prTouchesRepoSettings,
   REPO_SETTINGS_PATH,
@@ -635,7 +634,11 @@ export async function scheduleAutomergeForNewPr(
     log(`automerge settings unreadable for ${input.owner}/${input.repo}#${input.prNumber}: ${errorMessage(err)}`);
     try {
       const ownerTrusted = await loadOwnerTrustedSenders(api as never, input.owner, log);
-      effectiveTrusted = effectiveTrustedSenderLoginsWithOwner(input.trustedSenderLogins, { state: "missing" }, ownerTrusted);
+      effectiveTrusted = effectiveTrustedSenderLoginsWithOwner(
+        input.trustedSenderLogins,
+        { state: "missing" },
+        ownerTrusted
+      );
     } catch {
       // Keep the deployment-only placeholder.
     }
@@ -830,7 +833,11 @@ async function maybeNoteDeploymentBlocked(opts: {
   if (policy === undefined) {
     try {
       const ownerTrusted = await loadOwnerTrustedSenders(api as never, owner, log);
-      effectiveTrusted = effectiveTrustedSenderLoginsWithOwner(opts.trustedSenderLogins, { state: "missing" }, ownerTrusted);
+      effectiveTrusted = effectiveTrustedSenderLoginsWithOwner(
+        opts.trustedSenderLogins,
+        { state: "missing" },
+        ownerTrusted
+      );
     } catch {
       // Keep the deployment-only fallback.
     }

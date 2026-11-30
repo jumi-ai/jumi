@@ -221,13 +221,16 @@ describe("owner trusted_senders at the four uses", () => {
         followupIgnoreLogins: [] as string[],
         ignoreConflictsLabel: "ignore-conflicts",
       };
-      const policy = await effectiveGithubPolicyForRepo(api as never, "o", "r", "main", base as never, (m) => logs.push(m));
-      const probed = scenario.name === "case-insensitive matching" ? ["alice", "ALICE", "Alice", "bob"] : [...CANDIDATES, "dave"];
+      const policy = await effectiveGithubPolicyForRepo(api as never, "o", "r", "main", base as never, (m) =>
+        logs.push(m)
+      );
+      const probed =
+        scenario.name === "case-insensitive matching" ? ["alice", "ALICE", "Alice", "bob"] : [...CANDIDATES, "dave"];
       const admitted: string[] = [];
       api.resetLookups();
       for (const login of probed) {
         const decision = await requireSenderPush(
-          { type: "enqueue", job: { owner: "o", repo: "r" } } as never,
+          { type: "enqueue" as const, job: { owner: "o", repo: "r" } },
           api as never,
           login,
           policy.trustedSenderLogins
@@ -240,7 +243,11 @@ describe("owner trusted_senders at the four uses", () => {
       }
       if (scenario.expectLookups === 0) expect(lookups).toBe(0);
       else expect(lookups).toBe(probed.length);
-      if (scenario.repoYaml !== undefined && typeof scenario.repoYaml === "string" && scenario.repoYaml.includes("nope")) {
+      if (
+        scenario.repoYaml !== undefined &&
+        typeof scenario.repoYaml === "string" &&
+        scenario.repoYaml.includes("nope")
+      ) {
         expect(logs.some((m) => m.includes("invalid"))).toBe(true);
       }
       if (scenario.repoYaml !== undefined && typeof scenario.repoYaml === "object") {
@@ -260,12 +267,13 @@ describe("owner trusted_senders at the four uses", () => {
         ignoreConflictsLabel: "ignore-conflicts",
       };
       const policy = await effectiveWorkerPolicyForRepo(api as never, "o", "r", "main", base as never);
-      const probed = scenario.name === "case-insensitive matching" ? ["alice", "ALICE", "Alice", "bob"] : [...CANDIDATES, "dave"];
+      const probed =
+        scenario.name === "case-insensitive matching" ? ["alice", "ALICE", "Alice", "bob"] : [...CANDIDATES, "dave"];
       const admitted: string[] = [];
       api.resetLookups();
       for (const login of probed) {
         const decision = await requireSenderPush(
-          { type: "enqueue", job: { owner: "o", repo: "r" } } as never,
+          { type: "enqueue" as const, job: { owner: "o", repo: "r" } },
           api as never,
           login,
           policy.trustedSenderLogins
@@ -285,7 +293,8 @@ describe("owner trusted_senders at the four uses", () => {
       // still exercises the trust fallback (its entries are discarded, the
       // valid owner list applies).
       const api = makeApi(scenario, { takeoverAuthors: [...CANDIDATES, "dave"] });
-      const probed = scenario.name === "case-insensitive matching" ? ["alice", "ALICE", "Alice", "bob"] : [...CANDIDATES, "dave"];
+      const probed =
+        scenario.name === "case-insensitive matching" ? ["alice", "ALICE", "Alice", "bob"] : [...CANDIDATES, "dave"];
       const admitted: string[] = [];
       api.resetLookups();
       // Resolve once per login to mirror per-delivery reads; lookups only
@@ -329,13 +338,15 @@ describe("owner trusted_senders at the four uses", () => {
         ignoreConflictsLabel: "ignore-conflicts",
       };
       const policy = await effectiveGithubPolicyForRepo(api as never, "o", "r", "main", base as never);
-      const probed = scenario.name === "case-insensitive matching" ? ["alice", "ALICE", "Alice", "bob"] : [...CANDIDATES, "dave"];
+      const probed =
+        scenario.name === "case-insensitive matching" ? ["alice", "ALICE", "Alice", "bob"] : [...CANDIDATES, "dave"];
       const admitted: string[] = [];
       api.resetLookups();
       for (const login of probed) {
         const timelineApi = {
           ...api,
-          listIssueTimeline: async () => [{ event: "labeled", label: { name: "automerge" }, actor: { login } }] as never,
+          listIssueTimeline: async () =>
+            [{ event: "labeled", label: { name: "automerge" }, actor: { login } }] as never,
         };
         const verdict = await isAutomergeLabelAdmitted({
           api: timelineApi as never,

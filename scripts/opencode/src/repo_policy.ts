@@ -1,3 +1,4 @@
+import { effectiveTrustedSenderLoginsWithOwner, loadOwnerTrustedSenders } from "./owner_settings.ts";
 import type { Forge } from "./ports.ts";
 import {
   type CiGateWait,
@@ -11,12 +12,10 @@ import {
   effectiveFollowupRounds,
   effectiveIgnoreConflictsLabel,
   effectivePickupLabel,
-  effectiveTrustedSenderLoginsWithOwner,
   isReviewDraftsEnabled,
   isRiskBlockingEnabled,
   isRiskFollowupEnabled,
   isSuggestionFollowupEnabled,
-  loadOwnerTrustedSenders,
   loadRepoSettings,
   type RepoMode,
   type RepoSettingsLoad,
@@ -25,7 +24,9 @@ import {
 import { errorMessage } from "./util/error.ts";
 
 /** Forge reads accepted by the resolver: the repository file plus the owner file's default branch. */
-type RepoPolicyFileApi = Pick<Forge, "getRepoFile"> & Partial<Pick<Forge, "getRepo">>;
+type RepoPolicyFileApi = Pick<Forge, "getRepoFile"> & {
+  getRepo?: (owner: string, repo: string) => Promise<{ default_branch?: string }>;
+};
 
 /** Who and where to read the default-branch `.jumi.yml` for. */
 export interface RepoPolicyContext {

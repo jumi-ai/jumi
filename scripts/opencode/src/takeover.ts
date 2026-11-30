@@ -1,12 +1,9 @@
 import { forgeCapabilities } from "./forge_capabilities.ts";
 import { isWipOrDraft } from "./gitea_issues.ts";
+import { effectiveTrustedSenderLoginsWithOwner, loadOwnerTrustedSenders } from "./owner_settings.ts";
 import { hasTrustedSenders, isListedLogin, senderCanSteer } from "./permissions.ts";
 import { fallbackPolicyDeployment, resolveRepoPolicy } from "./repo_policy.ts";
-import {
-  effectivePickupLabel,
-  effectiveTrustedSenderLoginsWithOwner,
-  loadOwnerTrustedSenders,
-} from "./repo_settings.ts";
+import { effectivePickupLabel } from "./repo_settings.ts";
 import { upsertStickyComment } from "./sticky_comment.ts";
 import { errorMessage } from "./util/error.ts";
 
@@ -132,7 +129,11 @@ async function loadTakeoverRepoPolicy(
   preloadedAuthors?: readonly string[]
 ): Promise<{ authors: readonly string[]; effectiveTrusted: readonly string[] | undefined; pickupLabel: string }> {
   const ownerTrustedFallback = await loadOwnerTrustedSenders(api as never, owner, log).catch(() => undefined);
-  const normalizedFallback = effectiveTrustedSenderLoginsWithOwner(trustedSenderLogins, { state: "missing" }, ownerTrustedFallback);
+  const normalizedFallback = effectiveTrustedSenderLoginsWithOwner(
+    trustedSenderLogins,
+    { state: "missing" },
+    ownerTrustedFallback
+  );
   const fallback = {
     authors: preloadedAuthors ?? ([] as readonly string[]),
     effectiveTrusted: normalizedFallback,
@@ -144,15 +145,21 @@ async function loadTakeoverRepoPolicy(
       if (preloadedAuthors === undefined) return { ...fallback, authors: [] as readonly string[] };
       return fallback;
     }
-    const policy = await resolveRepoPolicy({ api, owner, repo, ref: branch }, fallbackPolicyDeployment({ trustedSenderLogins }), {
-      onUnreadable: "throw",
-    });
+    const policy = await resolveRepoPolicy(
+      { api, owner, repo, ref: branch },
+      fallbackPolicyDeployment({ trustedSenderLogins }),
+      {
+        onUnreadable: "throw",
+      }
+    );
     const loaded = policy.load;
     if (loaded.state !== "valid") {
       // Repository invalid/unreadable discards its entries: the valid owner
       // list applies when there is one, then the env cap.
       const effectiveTrusted = policy.trustedSenderLogins;
-      return preloadedAuthors === undefined ? { authors: [], effectiveTrusted, pickupLabel: "jumi" } : { ...fallback, effectiveTrusted };
+      return preloadedAuthors === undefined
+        ? { authors: [], effectiveTrusted, pickupLabel: "jumi" }
+        : { ...fallback, effectiveTrusted };
     }
     return {
       authors: preloadedAuthors ?? [...(loaded.takeoverAuthors ?? [])],

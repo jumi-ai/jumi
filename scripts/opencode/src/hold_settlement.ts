@@ -1,6 +1,7 @@
 import { JUMI_REVIEW_CONTEXT, latestStatuses } from "./ci.ts";
 import { isJumiWorkerBody } from "./followup_webhook.ts";
 import { resolveSettledHoldThreads } from "./hold_resolve.ts";
+import { resolveEffectiveTrustedSenderLogins } from "./owner_settings.ts";
 import { senderCanSteer } from "./permissions.ts";
 import type { Comment, InlineComment, Pull, PullReview } from "./ports.ts";
 import {
@@ -9,7 +10,6 @@ import {
   failOpenLoadFromSnapshot,
   isMaintainerQuestionsHoldEnabled,
   loadSettingsSnapshot,
-  resolveEffectiveTrustedSenderLogins,
 } from "./repo_settings.ts";
 import {
   describeSuggestionsReason,
@@ -348,7 +348,14 @@ export async function settleFollowUpHold(opts: SettleFollowUpHoldOpts): Promise<
       const load = failOpenLoadFromSnapshot(snapshot);
       holdEnabled = isMaintainerQuestionsHoldEnabled(load);
       blockingAuthors = effectiveBlockingQuestionAuthors(opts.deploymentBlocking, load);
-      effectiveTrusted = await resolveEffectiveTrustedSenderLogins(opts.api as never, opts.owner, opts.repo, opts.deploymentTrusted, load, log);
+      effectiveTrusted = await resolveEffectiveTrustedSenderLogins(
+        opts.api as never,
+        opts.owner,
+        opts.repo,
+        opts.deploymentTrusted,
+        load,
+        log
+      );
       effectiveIgnore = effectiveFollowupIgnoreLogins(opts.deploymentIgnore, load);
     } catch (err) {
       log(
