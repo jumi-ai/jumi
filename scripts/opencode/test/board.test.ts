@@ -169,6 +169,7 @@ describe("operator board read API", () => {
     await store.sits.remember("kirmanak", "demo", 32, "draft-wip");
     await store.sits.remember("kirmanak", "demo", 33, "repo-mutex");
     await store.sits.remember("kirmanak", "demo", 34, "waiting-maintainer");
+    await store.sits.rememberMaintainerWait?.("kirmanak", "demo", 34, "abc123");
     const groups = await buildBoardGroups(store);
     expect(groups.needs_kick).toHaveLength(0);
     expect(groups.sitting.map((item) => item.reason).sort()).toEqual([

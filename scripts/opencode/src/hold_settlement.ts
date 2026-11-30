@@ -18,9 +18,11 @@ import {
   resolveReviewFacts,
 } from "./review_facts.ts";
 import { inlinesForReviewGroup, reviewGroupIds } from "./review_groups.ts";
+import type { RouterSitStore } from "./router_sits.ts";
+import { clearMaintainerWaitBestEffort, clearSettledMaintainerWaitBestEffort } from "./router_sits.ts";
 import type { SkipLatchKey, SkipLatchStore } from "./skip_latches.ts";
 import {
-  postSuggestionHoldSuccess,
+  postSuggestionHoldSuccessOrThrow,
   readSuggestionHold,
   suggestionHoldCompletedDescription,
   suggestionHoldSkippedDescription,
@@ -257,6 +259,7 @@ export interface SettleFollowUpHoldOpts {
   owner: string;
   repo: string;
   prNumber: number;
+  sits?: RouterSitStore;
   latches: SkipLatchStore;
   latchKey: SkipLatchKey;
   intent: HoldSettlementIntent;
@@ -565,14 +568,27 @@ export async function settleFollowUpHold(opts: SettleFollowUpHoldOpts): Promise<
     });
     if (decision.action === "post-success") {
       const sha = hold?.headSha ?? currentHeadSha;
-      await postSuggestionHoldSuccess(
-        opts.api,
-        opts.owner,
-        opts.repo,
-        sha,
-        decision.description,
-        liveTargetUrl ?? opts.targetUrl
-      );
+      // The status write is the release: a rejected write must not log
+      // release and must not clear the wait. Only the matching review's
+      // board state clears, guarded by the settled head.
+      try {
+        await postSuggestionHoldSuccessOrThrow(
+          opts.api,
+          opts.owner,
+          opts.repo,
+          sha,
+          decision.description,
+          liveTargetUrl ?? opts.targetUrl
+        );
+      } catch (err) {
+        log(
+          `hold settlement kept for ${opts.owner}/${opts.repo}#${opts.prNumber}: failed to post status (${errorMessage(err)})`
+        );
+        return;
+      }
+      if (opts.sits) {
+        await clearSettledMaintainerWaitBestEffort(opts.sits, opts.owner, opts.repo, opts.prNumber, sha, log);
+      }
       if (holdEnabled && openMaintainers > 0) {
         log(`maintainer hold released for ${opts.owner}/${opts.repo}#${opts.prNumber}: ${openMaintainers} answered`);
       }
@@ -593,6 +609,14 @@ export async function settleFollowUpHold(opts: SettleFollowUpHoldOpts): Promise<
       return;
     }
     if (decision.reason === "not-pending") {
+      // Positive evidence this exact hold already settled (recorded success):
+      // stop showing the wait without re-posting. Other non-pending states
+      // keep the wait per the settlement policy.
+      const settledState = statusInput.kind === "known" ? (statusInput.state ?? "").toLowerCase() : "";
+      if (settledState === "success" && opts.sits) {
+        const sha = hold?.headSha ?? currentHeadSha;
+        await clearSettledMaintainerWaitBestEffort(opts.sits, opts.owner, opts.repo, opts.prNumber, sha, log);
+      }
       // The release already posted on an earlier wake but a resolve failed
       // there: retry the still-open settled threads without re-posting.
       if (completeSuccess && openBugs === 0 && openRisks === 0 && openBlockingQuestions === 0) {

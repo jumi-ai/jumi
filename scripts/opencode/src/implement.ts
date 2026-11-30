@@ -526,6 +526,8 @@ export interface ImplementOptions extends PickupPolicy {
     | "recordSharedFailures"
     | "recordFindingResponse"
   >;
+  /** Board sit ledger for hold-settlement clears. Unset keeps legacy no-clear behaviour in tests. */
+  sits?: import("./router_sits.ts").RouterSitStore;
 }
 
 function logDefault(message: string) {

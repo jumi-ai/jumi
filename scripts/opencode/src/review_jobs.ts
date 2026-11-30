@@ -47,6 +47,7 @@ import type { ReviewSuggestionCounts, ReviewSuggestionTotalsRow } from "./review
 import type { ReviewRecord } from "./review_verdict_store.ts";
 import {
   CLOSED_PULLS_SCHEMA_SQL,
+  MAINTAINER_WAITS_SCHEMA_SQL,
   MemoryRouterSitStore,
   PgRouterSitStore,
   ROUTER_SITS_SCHEMA_SQL,
@@ -4751,6 +4752,7 @@ export class PgReviewJobStore implements ReviewJobStore {
         await tx.unsafe(ISSUE_SKIP_LATCHES_SCHEMA_SQL);
         await tx.unsafe(ROUTER_SITS_SCHEMA_SQL);
         await tx.unsafe(CLOSED_PULLS_SCHEMA_SQL);
+        await tx.unsafe(MAINTAINER_WAITS_SCHEMA_SQL);
         await tx.unsafe(REVIEW_KICKS_SCHEMA_SQL);
         await tx.unsafe(PROVENANCE_SCHEMA_SQL);
         // Widen the pr_publication_intents status CHECK for live databases

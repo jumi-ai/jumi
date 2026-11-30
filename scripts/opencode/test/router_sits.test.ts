@@ -44,4 +44,32 @@ describe("router sit list cap", () => {
       expect(query).toContain(`LIMIT ${ROUTER_SIT_LIST_LIMIT}`);
     }
   });
+
+  test("maintainer waits carry explicit PR identity with Memory/Postgres parity", async () => {
+    const memory = new MemoryRouterSitStore();
+    await memory.rememberMaintainerWait?.("acme", "demo", 892, "abc123");
+    expect(await memory.getMaintainerWait?.("acme", "demo", 892)).toMatchObject({
+      owner: "acme",
+      repo: "demo",
+      prNumber: 892,
+      headSha: "abc123",
+    });
+    expect((await memory.listMaintainerWaits?.())?.map((r) => r.prNumber)).toEqual([892]);
+    await memory.clearMaintainerWait?.("acme", "demo", 892);
+    expect(await memory.getMaintainerWait?.("acme", "demo", 892)).toBeUndefined();
+
+    const { sql, queries } = recordingSql({ throwOnBegin: true });
+    const pg = new PgRouterSitStore(sql);
+    await pg.rememberMaintainerWait?.("acme", "demo", 892, "abc123");
+    await pg.getMaintainerWait?.("acme", "demo", 892);
+    await pg.listMaintainerWaits?.();
+    await pg.clearMaintainerWait?.("acme", "demo", 892);
+    const joined = queries.join("\n");
+    expect(joined).toContain("maintainer_waits");
+    expect(joined).toContain("pr_number");
+    const listQuery = queries.find((q) => q.includes("FROM maintainer_waits") && q.includes("ORDER BY"));
+    expect(listQuery).toBeDefined();
+    expect(listQuery).toContain("ORDER BY owner ASC, repo ASC, pr_number ASC");
+    expect(listQuery).toContain(`LIMIT ${ROUTER_SIT_LIST_LIMIT}`);
+  });
 });

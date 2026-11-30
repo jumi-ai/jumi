@@ -291,6 +291,9 @@ async function clearSitForEnqueue(
   if (!sits) return undefined;
   try {
     await sits.clear(owner, repo, number);
+    // A close/merge retires the PR-backed wait even when the answer never
+    // arrived. Best-effort: missing detail on old images is a no-op.
+    await sits.clearMaintainerWait?.(owner, repo, number);
   } catch (err) {
     if (isQueueUnavailable(err)) {
       logger(`queue unavailable: ${(err as Error).message}`);
@@ -1123,6 +1126,11 @@ export async function handleWorkerWebhookEvent(
                   await deps.sits.clear(owner, repo, prNumber);
                 } catch (err) {
                   logger(`sit clear failed: ${errorMessage(err)}`);
+                }
+                try {
+                  await deps.sits.clearMaintainerWait?.(owner, repo, prNumber);
+                } catch (err) {
+                  logger(`maintainer wait clear failed: ${errorMessage(err)}`);
                 }
               }
               return json(202, { released: true, key: `${owner}/${repo}#${prNumber}` });
