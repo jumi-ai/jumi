@@ -541,9 +541,9 @@ describe("review-last generation fence and Pi gate", () => {
     const pi = { JUMI_HARNESS_MODE: "pi" };
     const legacy = { JUMI_HARNESS_MODE: "" };
     const file = { getRepoFile: async () => ({ found: true, content: "review_last: true\n" }) } as never;
-    expect(
-      await resolveReviewLastEnabled({ api: file, owner: "o", repo: "r", defaultBranch: "main", env: pi })
-    ).toBe(false);
+    expect(await resolveReviewLastEnabled({ api: file, owner: "o", repo: "r", defaultBranch: "main", env: pi })).toBe(
+      false
+    );
     expect(
       await resolveReviewLastEnabled({ api: file, owner: "o", repo: "r", defaultBranch: "main", env: legacy })
     ).toBe(true);
