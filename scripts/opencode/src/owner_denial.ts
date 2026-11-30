@@ -142,10 +142,7 @@ export async function invalidHeadOwnerSettingsFailure(opts: {
       return undefined;
     }
     touches = files.some((file) => {
-      const name = (file.filename ?? "")
-        .replaceAll("\\", "/")
-        .replace(/^\.\//, "")
-        .replace(/^\/\/+/, "");
+      const name = (file.filename ?? "").replaceAll("\\", "/").replace(/^\.\//, "").replace(/^\/+/, "");
       return name === OWNER_SETTINGS_PATH;
     });
   }
