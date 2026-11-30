@@ -10,7 +10,14 @@
  */
 
 import { isNotFoundError } from "./forge_errors.ts";
-import { OWNER_CONFIG_REPO, OWNER_SETTINGS_PATH, parseOwnerSettingsText } from "./owner_settings.ts";
+import {
+  OWNER_CONFIG_REPO,
+  OWNER_SETTINGS_PATH,
+  isOwnerRequired,
+  normalizeRequiredOwners,
+  parseOwnerSettingsText,
+  parseRequiredOwners,
+} from "./owner_settings.ts";
 import { errorMessage } from "./util/error.ts";
 
 export type OwnerSettingsLoad =
@@ -25,6 +32,21 @@ export interface OwnerSettingsFileApi {
   getRepo?(owner: string, repo: string): Promise<{ default_branch?: string }>;
 }
 
+/** Required-owner list shape accepted by the denial loader (mirrors owner_settings). */
+export type OwnerRequiredOwners =
+  | readonly string[]
+  | Set<string>
+  | Record<string, string | undefined>
+  | undefined
+  | null;
+
+function requiredSetFromDenialOpt(requiredOwners: OwnerRequiredOwners): Set<string> {
+  if (!requiredOwners) return new Set(parseRequiredOwners(process.env));
+  if (requiredOwners instanceof Set) return requiredOwners;
+  if (Array.isArray(requiredOwners)) return normalizeRequiredOwners(requiredOwners);
+  return new Set(parseRequiredOwners(requiredOwners as Record<string, string | undefined>));
+}
+
 /** Owner file path as named in statuses and notes: `<owner>/jumi-config/.jumi.yml`. */
 function ownerFileDisplay(owner: string): string {
   return `${owner}/${OWNER_CONFIG_REPO}/${OWNER_SETTINGS_PATH}`;
@@ -34,8 +56,9 @@ function ownerFileDisplay(owner: string): string {
  * Load the owner file `<owner>/jumi-config/.jumi.yml` from that
  * repository's default branch. Never throws: every failure maps to a state.
  *
- * - No file API, blank owner, or a missing `jumi-config` repository means
- *   `missing` (non-required owner: changes nothing).
+ * - No file API or blank owner means `missing` (changes nothing).
+ * - A missing `jumi-config` repository means `missing` for other owners
+ *   but `missing-required` (denies) for a listed required owner.
  * - A present repository whose file is absent, or whose default branch
  *   cannot be resolved to a name, means `missing-required` (denies).
  * - A failed read (non-404) means `unreadable` (denies).
@@ -45,7 +68,8 @@ function ownerFileDisplay(owner: string): string {
 export async function loadOwnerState(
   api: OwnerSettingsFileApi | undefined,
   owner: string,
-  log?: (message: string) => void
+  log?: (message: string) => void,
+  requiredOwners?: OwnerRequiredOwners
 ): Promise<OwnerSettingsLoad> {
   const trimmedOwner = (owner ?? "").trim();
   if (!trimmedOwner) return { state: "missing" };
@@ -57,7 +81,11 @@ export async function loadOwnerState(
     const info = await getRepo.call(api, trimmedOwner, OWNER_CONFIG_REPO);
     ownerRef = info?.default_branch?.trim() ? (info.default_branch as string).trim() : "";
   } catch (err) {
-    if (isNotFoundError(err)) return { state: "missing" };
+    if (isNotFoundError(err)) {
+      const required = requiredSetFromDenialOpt(requiredOwners);
+      if (isOwnerRequired(trimmedOwner, required)) return { state: "missing-required" };
+      return { state: "missing" };
+    }
     const msg = errorMessage(err);
     log?.(`owner settings unreadable for ${trimmedOwner}/${OWNER_CONFIG_REPO}: ${msg}`);
     return { state: "unreadable", error: msg };
@@ -169,7 +197,8 @@ export async function resolveOwnerReviewDenial(
   repo: string,
   prNumber: number,
   headSha: string,
-  log: (message: string) => void
+  log: (message: string) => void,
+  requiredOwners?: OwnerRequiredOwners
 ): Promise<string | undefined> {
   try {
     const head = await invalidHeadOwnerSettingsFailure({ api: api as never, owner, repo, prNumber, headSha, log });
@@ -178,7 +207,7 @@ export async function resolveOwnerReviewDenial(
     log(`owner head settings unreadable: ${errorMessage(err)}`);
   }
   try {
-    const state = await loadOwnerState(api, owner, log);
+    const state = await loadOwnerState(api, owner, log, requiredOwners);
     if (isOwnerDenied(state)) return ownerDenialReason(owner, state);
   } catch (err) {
     return `${ownerFileDisplay(owner)} could not be read: ${errorMessage(err)}`;

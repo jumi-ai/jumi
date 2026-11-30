@@ -2115,7 +2115,7 @@ export async function implementFollowUp(
     const { upsertWorkerComment } = await import("./gitea_issues.ts");
     let denied: string | undefined;
     try {
-      const ownerState = await loadOwnerState(opts.api, opts.job.owner, log);
+      const ownerState = await loadOwnerState(opts.api, opts.job.owner, log, opts.configRequiredOwners);
       if (isOwnerDenied(ownerState)) denied = ownerDenialReason(opts.job.owner, ownerState);
     } catch (err) {
       const { errorMessage } = await import("./util/error.ts");
@@ -2349,6 +2349,7 @@ export async function implementFollowUp(
       deploymentTrusted: opts.trustedSenderLogins,
       deploymentIgnore: opts.followupIgnoreLogins,
       deploymentBlocking: opts.blockingQuestionAuthors,
+      configRequiredOwners: opts.configRequiredOwners,
       log,
       targetUrl: pr.html_url,
       ...(wakeTrust ? { trust: wakeTrust } : {}),

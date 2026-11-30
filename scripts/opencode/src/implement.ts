@@ -1476,7 +1476,7 @@ export async function implementIssue(
     const { isOwnerDenied, loadOwnerState, ownerDenialReason } = await import("./owner_denial.ts");
     let denied: string | undefined;
     try {
-      const ownerState = await loadOwnerState(opts.api, opts.job.owner, log);
+      const ownerState = await loadOwnerState(opts.api, opts.job.owner, log, opts.configRequiredOwners);
       if (isOwnerDenied(ownerState)) denied = ownerDenialReason(opts.job.owner, ownerState);
     } catch (err) {
       const { errorMessage } = await import("./util/error.ts");

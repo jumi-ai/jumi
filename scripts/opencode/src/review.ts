@@ -288,6 +288,8 @@ export interface ReviewOptions {
   automergeEnabled?: boolean;
   /** Deployment trusted-sender list for the `automerge` label admission check. Unset falls back to write access. */
   trustedSenderLogins?: readonly string[];
+  /** Owners that must have a readable `<owner>/jumi-config` `.jumi.yml`. Unset means none. */
+  configRequiredOwners?: readonly string[] | Set<string> | Record<string, string | undefined> | undefined | null;
   gitAuthResolver?: GitAuthResolver;
   home?: string;
   /** Postgres ledger for review stuck state. When present (production always
@@ -2261,7 +2263,8 @@ export async function reviewPullRequest(opts: ReviewOptions): Promise<ReviewResu
       opts.repo,
       opts.prNumber,
       reviewedHeadSha,
-      log
+      log,
+      opts.configRequiredOwners
     );
     if (ownerDenied) {
       await opts.persistResult?.({ kind: "skip", reason: ownerDenied });
