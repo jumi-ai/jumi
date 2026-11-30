@@ -447,6 +447,23 @@ describe("owner inheritance registry", () => {
     }
   });
 
+  test("unreadable repository file with invalid owner denies with the owner error", async () => {
+    const api = {
+      getRepo: async () => ({ default_branch: "main" }),
+      getRepoFile: async (_o: string, r: string) => {
+        if (r === "jumi-config") return { found: true, content: "mode: bogus\n" };
+        throw new Error("forge boom");
+      },
+    };
+    const load = await loadRepoSettings(api as any, "o", "r", "main");
+    expect(load.state).toBe("invalid");
+    if (load.state === "invalid") {
+      expect(load.error).toContain("owner file");
+      const { repoMode } = await import("../src/repo_settings.ts");
+      expect(repoMode(load)).toBe("off");
+    }
+  });
+
   test("owner lookup error fails closed instead of dropping owner entries", async () => {
     const boom = new Error("Gitea API GET https://example.invalid/api/v1/repos/o/jumi-config → 500: boom");
     // Owner branch lookup throws: the read throws, it must not silently

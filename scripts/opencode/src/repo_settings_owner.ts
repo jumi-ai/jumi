@@ -392,10 +392,10 @@ export async function loadRepoSettings(
       const ownerFile = await loadOwnerFileText(api, owner);
       if (ownerFile.state === "missing") throw err;
       const ownerParsed = parseAndMergeOwnerRepoTexts(ownerFile.text, undefined);
-      // An invalid owner file is ignored (never widens the repository's own
-      // restrictions via the invalid fallback): without a usable owner file
-      // there is nothing to fall back to, so the unreadable read fails.
-      if (!ownerParsed.ok) throw err;
+      // An invalid owner file with no usable repository file denies: return
+      // the owner-named error so callers fail closed (mode off, empty trust)
+      // instead of throwing, which callers treat as unreadable (fail-open).
+      if (!ownerParsed.ok) return { state: "invalid", error: ownerParsed.error };
       const guarded = applyUnreadableRepoSafeguards(ownerParsed.settings);
       return { state: "valid", ...guarded };
     }
