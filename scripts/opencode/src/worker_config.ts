@@ -198,6 +198,7 @@ export function loadWorkerConfig(env: Env = process.env, opts: { requireWebhookS
   // Deployment-owned Pi profile catalog file (`src/pi_env.ts`); read here so
   // the contract gate sees the optional key. Never read in legacy mode.
   void optionalEnv(resolved, "JUMI_PI_PROFILES_FILE");
+  void optionalEnv(resolved, "JUMI_PI_WRITER_REVIEW_ROUTING");
   const opencodeTimeoutMs = intEnv(resolved, "OPENCODE_TIMEOUT_MS", 4 * 60 * 60 * 1000);
   const followupTimeoutMs = intEnv(resolved, "FOLLOWUP_TIMEOUT_MS", 60 * 60 * 1000);
   const conflictTimeoutMs = intEnv(resolved, "CONFLICT_TIMEOUT_MS", 60 * 60 * 1000);

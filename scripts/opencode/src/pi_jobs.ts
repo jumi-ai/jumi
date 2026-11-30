@@ -48,6 +48,14 @@ import {
   startPiConflictMerge,
 } from "./pi_conflict_merge.ts";
 import { runPiHop } from "./pi_hop.ts";
+import { orderPiWorkerRouteNames, piApplyReviewDisclosure, piFailedRouteFromPrevError, piIsSameFamilyReview, piLookupForReviewJob, piStableUnitInterval, piWriterFamiliesForHead, resolvePiReviewRouteNames } from "./pi_writer_review.ts";
+import {
+  confirmPiWorkerPublication,
+  notePiWorkerContributors,
+  piSnapshotWorktreeStatus,
+  preparePiWorkerProvenance,
+  type PiProvenanceOpts,
+} from "./pi_provenance.ts";
 import {
   fetchPrHeadWithCloseRecheck,
   guardAndPushPiWorkerBranch,
@@ -144,6 +152,7 @@ import {
 } from "./review.ts";
 import { checkReviewSandbox } from "./review_sandbox.ts";
 import { ReviewVerdictStore } from "./review_verdict_store.ts";
+import type { ProvenanceCollector, ProvenanceStore } from "./provenance.ts";
 import { appendRunnerStamp } from "./runners.ts";
 import { JUMI_SENTINEL_FILES } from "./sentinels.ts";
 import { skipLatchesFor } from "./skip_latches.ts";
@@ -181,6 +190,8 @@ export interface PiJobSeams {
   verifyRunScript?: import("./repo_verify.ts").RepoVerifyRunScript;
   /** Injectable clock. */
   nowMs?: () => number;
+  /** Injectable randomness for writer/reviewer routing (tests control the draw). */
+  random?: () => number;
 }
 
 /** Checked-out worktree a Pi worker session edits and the parent releases. */
@@ -394,6 +405,10 @@ export interface PiReviewJobOptions {
   ciRelistDelayMs?: number;
   /** Skip the CI gate and review with a no-CI note (the tick sets this after the absent retry budget). */
   assumeNoCi?: boolean;
+  /** Durable writer provenance for reviewer routing (unset keeps the ledger-free path). */
+  provenance?: ProvenanceStore;
+  /** Forge kind for provenance lookups (unset defaults to gitea). */
+  forgeKind?: ForgeKind;
 }
 
 function piReviewPrompt(pr: Pull, headSha: string, files: readonly { filename: string }[], noCiNote?: string): string {
@@ -481,12 +496,21 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
     await persistPi({ kind: "error", error: reason });
     return { status: "skipped", reason };
   }
+  let piReviewRoutes = names;
+  let piReviewWriters: string[] = [];
+  if (opts.deployment.writerReviewRouting === true && names.length > 0) {
+    const piLookup = await piLookupForReviewJob({ provenance: opts.provenance, forge: opts.forgeKind ?? "gitea", owner: opts.owner, repo: opts.repo, prNumber: opts.prNumber, headSha: opts.headSha, branch: pr.head.ref });
+    const piRouting = resolvePiReviewRouteNames({ names, catalog: opts.deployment.catalog, provenance: piLookup, enabled: true });
+    piReviewRoutes = piRouting.routes;
+    piReviewWriters = piRouting.writerFamilies;
+    if (piRouting.diagnostic) log(`pi reviewer routing: ${piRouting.diagnostic}`);
+  }
   const { scope, visibilityFailed } = await piScopeForRepo(
     (owner, repo) => opts.api.getRepo(owner, repo),
     opts.owner,
     opts.repo
   );
-  const firstRoute = checkPiHandoff(names[0]!, opts.deployment.catalog, opts.deployment.allowlist, {
+  const firstRoute = checkPiHandoff((piReviewRoutes[0] ?? names[0])!, opts.deployment.catalog, opts.deployment.allowlist, {
     ...(opts.repoAllowed !== undefined ? { repoAllowed: opts.repoAllowed } : {}),
   });
   if (scope === "private") {
@@ -648,7 +672,7 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
     };
     const role: PiAttemptRole = "review";
     const hop = await runPiHop({
-      routes: names.length === 1 ? [names[0]!] : [names[0]!, names[1]!],
+      routes: piReviewRoutes.length === 1 ? [piReviewRoutes[0]!] : [piReviewRoutes[0]!, piReviewRoutes[1]!],
       catalog: opts.deployment.catalog,
       deploymentAllowlist: opts.deployment.allowlist,
       ...(opts.repoAllowed !== undefined ? { repoAllowed: opts.repoAllowed } : {}),
@@ -686,6 +710,9 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
         throw new EngineFailedError(`pi review ${reason.toLowerCase()}`, false);
       }
       const record = store.toRecord();
+      const piSameFamily = opts.deployment.writerReviewRouting === true && piIsSameFamilyReview(hop.route.name, opts.deployment.catalog, piReviewWriters);
+      const piMarkdown = piApplyReviewDisclosure(store.toMarkdown(), piSameFamily);
+      if (piSameFamily) log(`pi reviewer routing: same-family review by ${hop.route.name}; disclosure added`);
       const published = await publishReviewResult({
         api: opts.api,
         owner: opts.owner,
@@ -698,7 +725,7 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
           : {}),
         ...(opts.config.automergeRepos ? { automergeRepos: opts.config.automergeRepos } : {}),
         ...(opts.config.trustedSenderLogins ? { trustedSenderLogins: opts.config.trustedSenderLogins } : {}),
-        resultMarkdown: store.toMarkdown(),
+        resultMarkdown: piMarkdown,
         resultRunner: `pi:${hop.route.name}`,
         ...(ciChecks ? { ciChecks, ciHeadSha: opts.headSha } : {}),
         ...(ciPendingOptional && ciPendingOptional.length > 0 ? { ciPendingOptional } : {}),
@@ -707,7 +734,7 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
       });
       await persistPi({
         kind: "markdown",
-        markdown: store.toMarkdown(),
+        markdown: piMarkdown,
         runner: `pi:${hop.route.name}`,
         record,
         piAttempt: hop.stamp,
@@ -815,6 +842,10 @@ export interface PiWorkerJobOptions {
   verifyTimeoutMaxMs?: number;
   /** Deployer ceiling for repository `verify.attempts`. Unset defaults to 2 resumes. */
   verifyAttemptsMax?: number;
+  /** Durable writer provenance (unset keeps the ledger-free path). */
+  provenance?: ProvenanceStore;
+  /** Ledger identity for the provenance intent; required when `provenance` is set. */
+  provenanceJob?: PiProvenanceOpts["provenanceJob"];
 }
 
 function piWorkerPrompt(
@@ -1201,12 +1232,24 @@ export async function runPiWorkerJob(
     await savePi({ kind: "error", error: reason });
     return { status: "skipped", reason };
   }
+  let piWorkerRoutes = names;
+  if (opts.deployment.writerReviewRouting === true && names.length > 0) {
+    const piFailed = piFailedRouteFromPrevError(opts.prevError ?? null);
+    const piStableKey = `${opts.owner}/${opts.repo}#${opts.issueNumber}:${opts.kind}`;
+    if (opts.kind === "implement") {
+      piWorkerRoutes = orderPiWorkerRouteNames({ names, catalog: opts.deployment.catalog, enabled: true, random: opts.seams?.random, failedRouteName: piFailed, stableKey: piStableKey });
+    } else {
+      const piStick = await piWriterFamiliesForHead({ provenance: opts.provenance, forge: opts.provenanceJob?.forge ?? opts.forgeKind ?? "gitea", owner: opts.owner, repo: opts.repo, headSha: opts.headSha ?? "" });
+      piWorkerRoutes = orderPiWorkerRouteNames({ names, catalog: opts.deployment.catalog, enabled: true, random: opts.seams?.random, failedRouteName: piFailed, writerFamilies: piStick.families, stableKey: piStableKey });
+      if (piStick.families.length > 0) log(`pi writer routing: sticky writer family ${piStick.families.join(",")}`);
+    }
+  }
   const { scope, visibilityFailed } = await piScopeForRepo(
     (owner, repo) => (opts.api as IssueApi).getRepo(owner, repo),
     opts.owner,
     opts.repo
   );
-  const firstRoute = checkPiHandoff(names[0]!, opts.deployment.catalog, opts.deployment.allowlist, {
+  const firstRoute = checkPiHandoff((piWorkerRoutes[0] ?? names[0])!, opts.deployment.catalog, opts.deployment.allowlist, {
     ...(opts.repoAllowed !== undefined ? { repoAllowed: opts.repoAllowed } : {}),
   });
   if (scope === "private") {
@@ -1376,8 +1419,10 @@ export async function runPiWorkerJob(
         return { status: "up-to-date" };
       }
     }
+    const piProvenanceOpts = await preparePiWorkerProvenance({ provenance: opts.provenance, provenanceJob: opts.provenanceJob, owner: opts.owner, repo: opts.repo, prNumber: opts.kind === "implement" ? 0 : (opts.prNumber ?? 0), branch: release?.branch ?? (opts.kind === "implement" ? piBranchName(opts.issueNumber, opts.title ?? "") : ""), logger: log });
+    const piHopSnapshots: Array<{ route: PiResolvedRoute; before: string | undefined; after: string | undefined }> = [];
     const hop = await runPiHop({
-      routes: names.length === 1 ? [names[0]!] : [names[0]!, names[1]!],
+      routes: piWorkerRoutes.length === 1 ? [piWorkerRoutes[0]!] : [piWorkerRoutes[0]!, piWorkerRoutes[1]!],
       catalog: opts.deployment.catalog,
       deploymentAllowlist: opts.deployment.allowlist,
       ...(opts.repoAllowed !== undefined ? { repoAllowed: opts.repoAllowed } : {}),
@@ -1385,6 +1430,9 @@ export async function runPiWorkerJob(
       role,
       lease,
       invoke: async (route, ctx) => {
+        const piBefore = seamWorkdir === undefined ? await piSnapshotWorktreeStatus(workdir) : undefined;
+        let piResult: PiAdapterResult;
+        try {
         const deps = await depsForRoute(route, ctx.sessionId, opts.seams);
         const invoked = await invokePiWorkerWithVerify({
           workdir,
@@ -1407,7 +1455,12 @@ export async function runPiWorkerJob(
         });
         if (invoked.verifyNote !== undefined) piVerifyNote = invoked.verifyNote;
         if (invoked.quotaSkip !== undefined) piVerifyQuotaSkip = invoked.quotaSkip;
-        return invoked.adapterResult;
+        piResult = invoked.adapterResult;
+        return piResult;
+        } finally {
+          const piAfter = seamWorkdir === undefined ? await piSnapshotWorktreeStatus(workdir) : undefined;
+          piHopSnapshots.push({ route, before: piBefore, after: piAfter });
+        }
       },
     });
 
@@ -1459,6 +1512,8 @@ export async function runPiWorkerJob(
     if (opts.abortSignal?.aborted || isAbortError(hop.result)) {
       throw new EngineFailedError("pi worker cancelled", false);
     }
+    // Pi writer provenance: actual contributors, not the first route or terminal alone.
+    const piCollector = piProvenanceOpts && hop.route ? await notePiWorkerContributors(piProvenanceOpts, piHopSnapshots, hop.route, log) : undefined;
     // Verify resume hit quota: same quota-skip path as legacy, no push and
     // no hop. A verify failure never counts as a runner failure.
     if (piVerifyQuotaSkip !== undefined) {
@@ -1590,6 +1645,27 @@ export async function runPiWorkerJob(
         release!,
         workdir
       );
+      // Pi durable exact-head writer record (see pi_provenance): only pushed
+      // heads confirm; no-op/blocked/failed pushes keep the pending intent
+      // for the outer terminal abandon so a racing review never attests
+      // from guessed authorship.
+      if ((result.status === "pr" || result.status === "pushed") && piProvenanceOpts && piCollector) {
+        const branch = release!.branch;
+        const prNumber = result.status === "pr" ? result.prNumber : (opts.prNumber ?? result.prNumber ?? 0);
+        let headSha = "";
+        try {
+          const runHead = (args: string[]) =>
+            opts.abortSignal
+              ? runGit([...gitConfigArgs(), ...args], { cwd: workdir, env: release!.env, signal: opts.abortSignal })
+              : runGit([...gitConfigArgs(), ...args], { cwd: workdir, env: release!.env });
+          headSha = (await runHead(["rev-parse", "HEAD"])).trim();
+        } catch {
+          headSha = "";
+        }
+        if (headSha) {
+          await confirmPiWorkerPublication(piProvenanceOpts, { kind: opts.kind, owner: opts.owner, repo: opts.repo, branch, prNumber, headSha, previousHeadSha: release!.headSha ?? opts.headSha, collector: piCollector, workdir, env: release!.env, ...(opts.abortSignal ? { abortSignal: opts.abortSignal } : {}) }, log);
+        }
+      }
       if (redForNoChanges !== undefined && result.status === "no-changes") {
         const publishSecrets = workerPublishSecrets(opts.config.giteaToken, []);
         const rawNoChangesReason = store.getNoChangesReason() ?? undefined;

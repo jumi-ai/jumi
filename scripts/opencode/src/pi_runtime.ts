@@ -33,6 +33,8 @@ export interface PiDeployment {
   mode: "legacy" | "pi";
   catalog: PiProfileCatalog;
   allowlist: string[];
+  /** Single opt-in toggle for writer/reviewer routing (default off). */
+  writerReviewRouting?: boolean;
 }
 
 /**
@@ -51,6 +53,7 @@ export function loadPiDeployment(
       mode: "pi",
       catalog: validated.catalog as unknown as PiProfileCatalog,
       allowlist: validated.allowlist,
+      ...(env.JUMI_PI_WRITER_REVIEW_ROUTING?.trim() === "1" ? { writerReviewRouting: true as const } : {}),
     };
   }
   return { mode: "legacy", catalog: {}, allowlist: [] };

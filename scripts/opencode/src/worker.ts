@@ -1180,6 +1180,15 @@ export async function processWorkerTick(
               prevError: row.error,
               save: (persisted) => store.saveResult(rowId, leasedBy, persisted),
               abortSignal: abort.signal,
+              provenance: store.provenance,
+              provenanceJob: {
+                jobId: row.id,
+                jobKey: row.jobKey,
+                delivery: row.delivery,
+                kind: row.kind,
+                forge: effectiveConfig.forge,
+                issueNumber: job.issueNumber,
+              },
               ...(extras.piSeams ? { seams: extras.piSeams } : {}),
             });
           })()

@@ -266,6 +266,7 @@ export function loadConfig(env: Env = process.env): ServiceConfig {
   // Deployment-owned Pi profile catalog file (`src/pi_env.ts`); read here so
   // the contract gate sees the optional key. Never read in legacy mode.
   void optionalEnv(resolved, "JUMI_PI_PROFILES_FILE");
+  void optionalEnv(resolved, "JUMI_PI_WRITER_REVIEW_ROUTING");
   const opencodeTimeoutMs = intEnv(resolved, "OPENCODE_TIMEOUT_MS", 15 * 60 * 1000);
   const opencodeTimeoutMaxMs = intEnv(resolved, "OPENCODE_TIMEOUT_MAX_MS", opencodeTimeoutMs);
   const setupTimeoutMaxMs = intEnv(resolved, "SETUP_TIMEOUT_MAX_MS", 10 * 60 * 1000);
