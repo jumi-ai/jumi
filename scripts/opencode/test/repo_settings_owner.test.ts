@@ -444,7 +444,8 @@ describe("owner inheritance registry", () => {
     const api = {
       getRepo: async () => ({ default_branch: "main" }),
       getRepoFile: async (_o: string, r: string) => {
-        if (r === "jumi-config" || r === ".jumi") return { found: true, content: "mode: off\ntrusted_senders:\n  - alice\n  - bob\n" };
+        if (r === "jumi-config" || r === ".jumi")
+          return { found: true, content: "mode: off\ntrusted_senders:\n  - alice\n  - bob\n" };
         return { found: true, content: "mode: bogus\n" };
       },
     };

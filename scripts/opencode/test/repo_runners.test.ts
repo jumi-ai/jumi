@@ -248,7 +248,6 @@ describe("review runner allow-list", () => {
           r === "jumi-config" || r === ".jumi"
             ? { found: true, content: "automerge: true\n" }
             : { found: true, content: "nope: 1\n" },
-
       });
       const result = await reviewPullRequest({
         api: api as never,
