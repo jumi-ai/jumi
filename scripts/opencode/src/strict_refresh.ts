@@ -363,17 +363,47 @@ async function strictIgnoreLabel(
   let label = normalizeIgnoreConflictsLabel(deploymentLabel);
   try {
     const { fallbackPolicyDeployment, resolveRepoPolicy } = await import("./repo_policy.ts");
+    const { isOwnerFileUnreadableError } = await import("./repo_settings.ts");
     if (typeof (api as { getRepoFile?: unknown }).getRepoFile === "function" && defaultBranch.trim()) {
       const repoPolicy = await resolveRepoPolicy(
         // A read without `getRepo` throws inside and falls back to the
         // deployment label via the catch below.
         { api: api as never, owner, repo, ref: defaultBranch },
         fallbackPolicyDeployment({ ignoreConflictsLabel: deploymentLabel }),
-        { onUnreadable: "fallback" }
-      ).catch(() => undefined);
-      if (repoPolicy !== undefined) label = repoPolicy.ignoreConflictsLabel;
+        { onUnreadable: "fallback" },
+      ).catch((err: unknown) => {
+        // Owner-file lookup error (forge error resolving/reading
+        // `<owner>/jumi-config`, not a 404) fails closed: rethrow so the
+        // caller treats the PR as left to the author instead of proceeding
+        // with the deployment label that drops owner narrowing.
+        if (isOwnerFileUnreadableError(err)) throw err;
+        return undefined;
+      });
+      if (repoPolicy !== undefined) {
+        // A deny load (owner-named invalid, status unreadable) also fails
+        // closed: the deployment label would drop a custom owner label.
+        if (
+          repoPolicy.status === "unreadable" &&
+          repoPolicy.load.state === "invalid" &&
+          repoPolicy.load.error.includes("owner file")
+        ) {
+          const marked = new Error(repoPolicy.load.error);
+          try {
+            (marked as unknown as Record<string, unknown>)["__jumiOwnerUnreadable"] = true;
+          } catch {
+            // Non-extensible error objects keep identity; the "owner file"
+            // prefix keeps the deny visible in logs.
+          }
+          throw marked;
+        }
+        label = repoPolicy.ignoreConflictsLabel;
+      }
     }
-  } catch {
+  } catch (err) {
+    const { isOwnerFileUnreadableError } = await import("./repo_settings.ts");
+    // Owner-file lookup error fails closed upstream (left to author);
+    // any other read error fails open to the deployment value.
+    if (isOwnerFileUnreadableError(err)) throw err;
     // Fail-open to the deployment value.
   }
   return label;
@@ -404,7 +434,14 @@ export async function isStrictRefreshLeftToAuthor(
     () => undefined
   );
   if (authors === undefined) return true;
-  const label = await strictIgnoreLabel(api ?? {}, owner, repo, defaultBranch, opts.ignoreConflictsLabel, log);
+  let label: string;
+  try {
+    label = await strictIgnoreLabel(api ?? {}, owner, repo, defaultBranch, opts.ignoreConflictsLabel, log);
+  } catch {
+    // Owner-file lookup error fails closed (treated as left) so a 500/429
+    // on `<owner>/jumi-config` never refreshes past an owner-narrowed label.
+    return true;
+  }
   const labeled = hasIgnoreConflictsLabel(pr, label);
   const viaAuthor = !labeled && isIgnoreConflictsAuthor(pr.user?.login, authors);
   if (!labeled && !viaAuthor) return false;

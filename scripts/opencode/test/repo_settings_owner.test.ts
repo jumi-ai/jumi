@@ -605,6 +605,22 @@ describe("owner inheritance registry", () => {
         publish: async () => {},
       })
     ).rejects.toBe(boom);
+    // Worker review-rules and strict-refresh guards also fail closed instead
+    // of dropping owner narrowing: rules rethrow, refresh stays left.
+    const { loadImplementReviewRules } = await import("../src/worker_review_rules.ts");
+    await expect(loadImplementReviewRules({ api: api as any, owner: "o", repo: "r", defaultBranch: "main" })).rejects.toBe(
+      boom,
+    );
+    const { isStrictRefreshLeftToAuthor } = await import("../src/strict_refresh.ts");
+    expect(
+      await isStrictRefreshLeftToAuthor(
+        api as any,
+        "o",
+        "r",
+        { number: 7, state: "open", head: { sha: "abc", repo: { full_name: "o/r" } } } as any,
+        { botUsername: "jumi", defaultBranch: "main" },
+      ),
+    ).toBe(true);
     // Head validation fails closed on an owner lookup error.
     const headFailure = await invalidHeadSettingsFailure({
       api: api as any,
