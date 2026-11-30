@@ -466,7 +466,7 @@ export async function parkPgObsoleteFollowUp(
  * deferring the cancel, so a duplicate/late close that hits a transient
  * forge error never cancels healthy reopened work.
  */
-export async function cancelWorkerJobsForPullClosedBestEffort(
+async function cancelWorkerJobsForPullClosedBestEffort(
   review: unknown,
   sits: Pick<RouterSitStore, "markPullClosed" | "clearPullClosed"> | undefined,
   api: unknown,
@@ -586,4 +586,103 @@ export async function settleClosedPullWorkerReclaimRow(
     // Best-effort slot settle only.
   }
   return true;
+}
+
+/** Best-effort closed/merged marker for the board requeue filter. Never fails the webhook. */
+export async function markPullClosedBestEffort(
+  sits: RouterSitStore | undefined,
+  owner: string,
+  repo: string,
+  number: number,
+  logger: (message: string) => void
+): Promise<void> {
+  if (!sits?.markPullClosed || !owner || !repo || !Number.isFinite(number)) return;
+  try {
+    await sits.markPullClosed(owner, repo, number);
+  } catch (err) {
+    logger(`closed marker remember failed: ${errorMessage(err)}`);
+  }
+}
+
+/** Best-effort settle for a closed pull's review rows (queued -> cancelled, leased -> cancel_requested). */
+async function cancelReviewsForPullClosedBestEffort(
+  review: unknown,
+  owner: string,
+  repo: string,
+  prNumber: number,
+  logger: (message: string) => void
+): Promise<void> {
+  const cancel = (review as { cancelQueuedForPull?: unknown } | undefined)?.cancelQueuedForPull;
+  if (typeof cancel !== "function" || !owner || !repo || !Number.isFinite(prNumber)) return;
+  try {
+    const fn = cancel as (o: string, r: string, n: number) => Promise<number>;
+    const cancelled = await fn.call(review, owner, repo, prNumber);
+    if (cancelled > 0) logger(`cancelled ${cancelled} queued review row(s) for closed ${owner}/${repo}#${prNumber}`);
+  } catch (err) {
+    logger(`review cancel for closed pull failed: ${errorMessage(err)}`);
+  }
+}
+
+/** Shared closed-pull settle: board marker, review cancel, and worker cancel, each best-effort and independent. */
+export async function settleReviewsForClosedPull(
+  sits: Pick<RouterSitStore, "markPullClosed" | "clearPullClosed"> | undefined,
+  review: unknown,
+  owner: string,
+  repo: string,
+  prNumber: number,
+  logger: (message: string) => void,
+  opts?: { api?: unknown }
+): Promise<void> {
+  const getPR = (opts?.api as { getPR?: unknown } | undefined)?.getPR;
+  let probeConfirmed = false;
+  if (typeof getPR === "function" && owner && repo && Number.isFinite(prNumber)) {
+    let pr: { state?: unknown; merged?: unknown } | undefined;
+    try {
+      pr = await (getPR as (o: string, r: string, n: number) => Promise<{ state?: unknown; merged?: unknown }>).call(
+        opts?.api,
+        owner,
+        repo,
+        prNumber
+      );
+    } catch {
+      pr = undefined;
+    }
+    if (!pr || typeof pr.state !== "string" || (pr.state !== "open" && pr.state !== "closed" && !pr.merged)) {
+      logger(`close deferred: pull ${owner}/${repo}#${prNumber} unreadable; keeping rows`);
+      return;
+    }
+    if (pr.state === "open" && !pr.merged) {
+      try {
+        await (
+          sits as { clearPullClosed?: (o: string, r: string, n: number) => Promise<void> } | undefined
+        )?.clearPullClosed?.(owner, repo, prNumber);
+      } catch {
+        // Best-effort clear only.
+      }
+      logger(`close skipped: pull ${owner}/${repo}#${prNumber} is open again`);
+      return;
+    }
+    probeConfirmed = true;
+  }
+  await markPullClosedBestEffort(sits as RouterSitStore | undefined, owner, repo, prNumber, logger);
+  await cancelReviewsForPullClosedBestEffort(review, owner, repo, prNumber, logger);
+  await cancelWorkerJobsForPullClosedBestEffort(
+    review,
+    sits,
+    probeConfirmed ? undefined : opts?.api,
+    owner,
+    repo,
+    prNumber,
+    logger
+  );
+  const store = review as
+    | { markFindingsOpenAtMerge?: (o: string, r: string, n: number) => Promise<number> }
+    | undefined;
+  if (store && typeof store.markFindingsOpenAtMerge === "function") {
+    try {
+      await store.markFindingsOpenAtMerge(owner, repo, prNumber);
+    } catch (err) {
+      logger(`finding merge settle failed: ${errorMessage(err)}`);
+    }
+  }
 }

@@ -37,7 +37,9 @@ import type { HoldStatusApi } from "./suggestion_hold.ts";
 import type { IssueJob, ReviewJob } from "./types.ts";
 import { errorMessage } from "./util/error.ts";
 import { assertRepositoryPolicy, parsePullRequestPayload, peekWebhookAction, type WebhookPolicy } from "./webhook.ts";
-import { cancelWorkerJobsForPullClosedBestEffort } from "./worker_pr_close.ts";
+import { markPullClosedBestEffort, settleReviewsForClosedPull } from "./worker_pr_close.ts";
+
+export { settleReviewsForClosedPull };
 
 export type WorkerWebhookPolicy = WebhookPolicy & {
   botUsername: string;
@@ -330,111 +332,6 @@ async function deleteCheckpointForCancelBestEffort(
 ): Promise<void> {
   if (!api?.deleteGitRef) return;
   await deleteCheckpointForIssueViaForge(api, owner, repo, issueNumber, { log: logger });
-}
-
-/** Best-effort closed/merged marker for the board requeue filter. Never fails the webhook. */
-async function markPullClosedBestEffort(
-  sits: RouterSitStore | undefined,
-  owner: string,
-  repo: string,
-  number: number,
-  logger: (message: string) => void
-): Promise<void> {
-  if (!sits?.markPullClosed || !owner || !repo || !Number.isFinite(number)) return;
-  try {
-    await sits.markPullClosed(owner, repo, number);
-  } catch (err) {
-    logger(`closed marker remember failed: ${errorMessage(err)}`);
-  }
-}
-
-/** Best-effort settle for a closed pull's review rows (queued -> cancelled, leased -> cancel_requested). */
-async function cancelReviewsForPullClosedBestEffort(
-  review: unknown,
-  owner: string,
-  repo: string,
-  prNumber: number,
-  logger: (message: string) => void
-): Promise<void> {
-  const cancel = (review as { cancelQueuedForPull?: unknown } | undefined)?.cancelQueuedForPull;
-  if (typeof cancel !== "function" || !owner || !repo || !Number.isFinite(prNumber)) return;
-  try {
-    const fn = cancel as (o: string, r: string, n: number) => Promise<number>;
-    const cancelled = await fn.call(review, owner, repo, prNumber);
-    if (cancelled > 0) logger(`cancelled ${cancelled} queued review row(s) for closed ${owner}/${repo}#${prNumber}`);
-  } catch (err) {
-    logger(`review cancel for closed pull failed: ${errorMessage(err)}`);
-  }
-}
-
-/** Shared closed-pull settle: board marker, review cancel, and worker cancel, each best-effort and independent. */
-export async function settleReviewsForClosedPull(
-  sits: Pick<RouterSitStore, "markPullClosed" | "clearPullClosed"> | undefined,
-  review: unknown,
-  owner: string,
-  repo: string,
-  prNumber: number,
-  logger: (message: string) => void,
-  opts?: { api?: unknown }
-): Promise<void> {
-  // Live forge state gates the closed marker: a duplicate/late close that
-  // sees an open pull clears the marker and cancels nothing, and an
-  // unreadable PR (transient forge error) fails open with no mark and no
-  // cancel, so healthy reopened work is never cancelled and closed_pulls is
-  // never poisoned. Without a probe the event itself is trusted.
-  const getPR = (opts?.api as { getPR?: unknown } | undefined)?.getPR;
-  let probeConfirmed = false;
-  if (typeof getPR === "function" && owner && repo && Number.isFinite(prNumber)) {
-    let pr: { state?: unknown; merged?: unknown } | undefined;
-    try {
-      pr = await (getPR as (o: string, r: string, n: number) => Promise<{ state?: unknown; merged?: unknown }>).call(
-        opts?.api,
-        owner,
-        repo,
-        prNumber
-      );
-    } catch {
-      pr = undefined;
-    }
-    if (!pr || typeof pr.state !== "string" || (pr.state !== "open" && pr.state !== "closed" && !pr.merged)) {
-      logger(`close deferred: pull ${owner}/${repo}#${prNumber} unreadable; keeping rows`);
-      return;
-    }
-    if (pr.state === "open" && !pr.merged) {
-      try {
-        await (
-          sits as { clearPullClosed?: (o: string, r: string, n: number) => Promise<void> } | undefined
-        )?.clearPullClosed?.(owner, repo, prNumber);
-      } catch {
-        // Best-effort clear only.
-      }
-      logger(`close skipped: pull ${owner}/${repo}#${prNumber} is open again`);
-      return;
-    }
-    probeConfirmed = true;
-  }
-  await markPullClosedBestEffort(sits as RouterSitStore | undefined, owner, repo, prNumber, logger);
-  await cancelReviewsForPullClosedBestEffort(review, owner, repo, prNumber, logger);
-  // Already gated above, so skip the second live probe and settle directly.
-  await cancelWorkerJobsForPullClosedBestEffort(
-    review,
-    sits,
-    probeConfirmed ? undefined : opts?.api,
-    owner,
-    repo,
-    prNumber,
-    logger
-  );
-  const store = review as
-    | { markFindingsOpenAtMerge?: (o: string, r: string, n: number) => Promise<number> }
-    | undefined;
-  if (store && typeof store.markFindingsOpenAtMerge === "function") {
-    try {
-      await store.markFindingsOpenAtMerge(owner, repo, prNumber);
-    } catch (err) {
-      logger(`finding merge settle failed: ${errorMessage(err)}`);
-    }
-  }
 }
 
 function wakeFailedResponse(err: unknown, logger: (message: string) => void): Response {
