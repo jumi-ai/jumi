@@ -503,8 +503,9 @@ async function cancelWorkerJobsForPullClosedBestEffort(
       }
       if (pr.state === "open" && !pr.merged) {
         try {
-          await (sits as { clearPullClosed?: (o: string, r: string, n: number) => Promise<void> } | undefined)
-            ?.clearPullClosed?.(owner, repo, prNumber);
+          await (
+            sits as { clearPullClosed?: (o: string, r: string, n: number) => Promise<void> } | undefined
+          )?.clearPullClosed?.(owner, repo, prNumber);
         } catch (clearErr) {
           // Fail-closed on a transient ledger outage so the caller can
           // answer 503 and the forge retries; the closed marker must not
