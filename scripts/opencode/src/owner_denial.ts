@@ -143,9 +143,13 @@ export function ownerDenialReason(owner: string, load: OwnerSettingsLoad): strin
 
 /**
  * Validate a `jumi-config` pull head as a candidate owner file. Returns the
- * failure reason when the head leaves the candidate invalid, else undefined.
- * Read failures are fail-open (no failure); only an invalid head fails.
- * The head is never used as policy: callers keep reading the default branch.
+ * failure reason when the head leaves the candidate invalid, missing for a
+ * required owner, or without readable content, else undefined.
+ * Read failures stay fail-open (no failure); a missing head file denies only
+ * for a required owner (same `missing file` denial as the default branch),
+ * and a head file without text denies as unreadable, matching the
+ * default-branch mapping. The head is never used as policy: callers keep
+ * reading the default branch.
  */
 export async function invalidHeadOwnerSettingsFailure(opts: {
   api: {
@@ -163,6 +167,7 @@ export async function invalidHeadOwnerSettingsFailure(opts: {
   headSha: string;
   changedFiles?: readonly { filename: string }[];
   log: (message: string) => void;
+  requiredOwners?: OwnerRequiredOwners;
 }): Promise<string | undefined> {
   if (opts.repo !== OWNER_CONFIG_REPO) return undefined;
   let touches: boolean;
@@ -198,7 +203,18 @@ export async function invalidHeadOwnerSettingsFailure(opts: {
     opts.log(`owner settings head unreadable for ${opts.owner}/${opts.repo}@${opts.headSha}: ${errorMessage(err)}`);
     return undefined;
   }
-  if (file.found !== true || typeof file.content !== "string") return undefined;
+  if (file.found !== true) {
+    const trimmedOwner = (opts.owner ?? "").trim();
+    const required = requiredSetFromDenialOpt(opts.requiredOwners);
+    if (isOwnerRequired(trimmedOwner, required)) return ownerDenialReason(trimmedOwner, { state: "missing-required" });
+    return undefined;
+  }
+  if (typeof file.content !== "string") {
+    const trimmedOwner = (opts.owner ?? "").trim() || opts.owner;
+    const msg = `owner file has no content for ${trimmedOwner}/${OWNER_CONFIG_REPO}@${opts.headSha}`;
+    opts.log(`owner settings head unreadable for ${opts.owner}/${opts.repo}@${opts.headSha}: ${msg}`);
+    return ownerDenialReason(trimmedOwner, { state: "unreadable", error: msg });
+  }
   const parsed = parseOwnerSettingsText(file.content);
   if (!parsed.ok) return `${ownerFileDisplay(opts.owner)} is invalid: ${parsed.error}`;
   return undefined;
@@ -231,7 +247,7 @@ export async function resolveOwnerReviewDenial(
   requiredOwners?: OwnerRequiredOwners
 ): Promise<string | undefined> {
   try {
-    const head = await invalidHeadOwnerSettingsFailure({ api: api as never, owner, repo, prNumber, headSha, log });
+    const head = await invalidHeadOwnerSettingsFailure({ api: api as never, owner, repo, prNumber, headSha, log, requiredOwners });
     if (head) return head;
   } catch (err) {
     log(`owner head settings unreadable: ${errorMessage(err)}`);
