@@ -1449,7 +1449,8 @@ export async function processEngineTick(
               automergeRepos: effectiveConfig.automergeRepos,
               trustedSenderLogins: effectiveConfig.trustedSenderLogins,
               opencodeTimeoutMs: effectiveConfig.opencodeTimeoutMs,
-              configRequiredOwners: (effectiveConfig as { configRequiredOwners?: readonly string[] }).configRequiredOwners,
+              configRequiredOwners: (effectiveConfig as { configRequiredOwners?: readonly string[] })
+                .configRequiredOwners,
             },
             api,
             logger,

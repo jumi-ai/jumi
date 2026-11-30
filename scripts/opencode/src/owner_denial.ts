@@ -11,10 +11,10 @@
 
 import { isNotFoundError } from "./forge_errors.ts";
 import {
-  OWNER_CONFIG_REPO,
-  OWNER_SETTINGS_PATH,
   isOwnerRequired,
   normalizeRequiredOwners,
+  OWNER_CONFIG_REPO,
+  OWNER_SETTINGS_PATH,
   parseOwnerSettingsText,
   parseRequiredOwners,
 } from "./owner_settings.ts";
