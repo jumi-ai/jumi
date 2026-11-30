@@ -368,7 +368,8 @@ async function loadOwnerFileText(
   if (!ownerRef) return { state: "missing" };
   // Never read the owner file from the repository ref (a head SHA is not a
   // ref in the owner repo): always the owner repo's own default branch.
-  if (ownerRef === OWNER_SETTINGS_REPO) return { state: "missing" };
+  // (The owner-repo self-read guard lives in `loadRepoSettings` via
+  // `isOwnerRepo`; the default *branch* name is never compared here.)
   try {
     const file = await getFile.call(api, owner, OWNER_SETTINGS_REPO, OWNER_SETTINGS_PATH, ownerRef);
     if (file.found !== true || typeof file.content !== "string") return { state: "missing" };
