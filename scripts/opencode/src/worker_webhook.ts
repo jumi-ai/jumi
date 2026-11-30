@@ -988,6 +988,23 @@ export async function handleWorkerWebhookEvent(
         const [pushOwner, pushRepo] = (payload.repository?.full_name ?? "").split("/");
         const strictPending =
           pushOwner && pushRepo ? strictPendingFollowUpChecker(pushOwner, pushRepo, deps.review) : undefined;
+        // Review-last opt-in (issue #1100): resolve the default-branch
+        // `.jumi.yml` here and thread it to admission.
+        let strictReviewLast = false;
+        try {
+          const { resolveReviewLastEnabled } = await import("./strict_refresh_review_last.ts");
+          if (pushOwner && pushRepo) {
+            strictReviewLast = await resolveReviewLastEnabled({
+              api: deps.api as never,
+              owner: pushOwner,
+              repo: pushRepo,
+              defaultBranch: payload.repository?.default_branch ?? "",
+              log: logger,
+            });
+          }
+        } catch {
+          strictReviewLast = false;
+        }
         const strict = await shouldEnqueueStrictRefreshOnPush(
           payload,
           policy as never,
@@ -995,7 +1012,8 @@ export async function handleWorkerWebhookEvent(
           logger,
           strictSlots,
           undefined,
-          strictPending
+          strictPending,
+          strictReviewLast
         );
         for (const partial of strict.jobs) {
           const job: IssueJob = {

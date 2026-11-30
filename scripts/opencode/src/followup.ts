@@ -1796,6 +1796,22 @@ async function runMergeOnlyFollowUp(
     return await runClaimedLoop(loop, (opts as { abortSignal?: AbortSignal }).abortSignal, async () => {
       if (isStrictRefresh) {
         const { recheckStrictRefreshEligibility } = await import("./strict_refresh.ts");
+        // Review-last opt-in (issue #1100): resolve the default-branch
+        // `.jumi.yml` so the pre-write recheck skips the green verdict in
+        // this mode (the final review runs after the refresh).
+        let strictReviewLast = false;
+        try {
+          const { resolveReviewLastEnabled } = await import("./strict_refresh_review_last.ts");
+          strictReviewLast = await resolveReviewLastEnabled({
+            api: opts.api as never,
+            owner,
+            repo,
+            defaultBranch: opts.job.defaultBranch,
+            log,
+          });
+        } catch {
+          strictReviewLast = false;
+        }
         const { skipReason } = await recheckStrictRefreshEligibility({
           api: opts.api as never,
           owner,
@@ -1806,6 +1822,7 @@ async function runMergeOnlyFollowUp(
           policy: opts as never,
           ignoreConflictsLabel: (opts as { ignoreConflictsLabel?: string }).ignoreConflictsLabel,
           defaultBranch: opts.job.defaultBranch,
+          reviewLast: strictReviewLast,
           log,
         });
         if (skipReason) {
@@ -1866,6 +1883,22 @@ async function runMergeOnlyFollowUp(
       }
       if (isStrictRefresh) {
         const { recheckStrictRefreshEligibility } = await import("./strict_refresh.ts");
+        // Review-last opt-in (issue #1100): same default-branch setting as
+        // the pre-write recheck above; the post-merge recheck must also
+        // skip the green gate in this mode.
+        let strictReviewLastPost = false;
+        try {
+          const { resolveReviewLastEnabled } = await import("./strict_refresh_review_last.ts");
+          strictReviewLastPost = await resolveReviewLastEnabled({
+            api: opts.api as never,
+            owner,
+            repo,
+            defaultBranch: opts.job.defaultBranch,
+            log,
+          });
+        } catch {
+          strictReviewLastPost = false;
+        }
         const { skipReason } = await recheckStrictRefreshEligibility({
           api: opts.api as never,
           owner,
@@ -1876,6 +1909,7 @@ async function runMergeOnlyFollowUp(
           policy: opts as never,
           ignoreConflictsLabel: (opts as { ignoreConflictsLabel?: string }).ignoreConflictsLabel,
           defaultBranch: opts.job.defaultBranch,
+          reviewLast: strictReviewLastPost,
           log,
         });
         if (skipReason) {
