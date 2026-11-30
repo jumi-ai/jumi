@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -9,6 +9,7 @@ import {
   chatGptChildViewLeaks,
   PI_CHATGPT_EFFORT,
 } from "../src/pi_chatgpt.ts";
+import { PI_ALLOWED_ROUTES_ENV, PI_PROFILES_FILE_ENV, validatePiStartupEnv } from "../src/pi_env.ts";
 import { PiRouteDeniedError, PiRouteNotAllowedError, PiRouteScopeRefusedError } from "../src/pi_profiles.ts";
 import {
   assertPiSolRequest,
@@ -75,7 +76,7 @@ describe("sol route shape", () => {
     );
   });
 
-  test("wrong model, effort, provider, payer, or pool is denied without substitution", () => {
+  test("wrong model, effort, provider, payer, pool, endpoint, or scopes is denied without substitution", () => {
     const base = piSolProfileDefinition();
     const cases: Array<[string, Record<string, unknown>]> = [
       ["model", { ...base, model: "gpt-6.1-sol" }],
@@ -83,6 +84,8 @@ describe("sol route shape", () => {
       ["provider", { ...base, provider: "opencode-go" }],
       ["payer", { ...base, payer: "go-subscription" }],
       ["pool", { ...base, fundingPool: "go-pool" }],
+      ["endpoint", { ...base, endpoint: "https://opencode.ai/zen/v1" }],
+      ["scopes-widened", { ...base, scopes: ["public", "private"] }],
     ];
     for (const [label, def] of cases) {
       expect(
@@ -103,6 +106,36 @@ describe("sol route shape", () => {
         }
       )
     ).toThrow(PiRouteDeniedError);
+  });
+
+  test("startup validation wires only the public-only Sol shape on the exact endpoint", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "jumi-pi-sol-startup-"));
+    try {
+      const writeCatalog = async (profile: Record<string, unknown>) => {
+        const path = join(dir, `profiles-${Math.random().toString(36).slice(2)}.json`);
+        await writeFile(path, JSON.stringify({ [PI_SOL_ROUTE_NAME]: profile }));
+        return path;
+      };
+      const base = piSolProfileDefinition();
+      const wiredPath = await writeCatalog(base);
+      expect(
+        validatePiStartupEnv({ [PI_PROFILES_FILE_ENV]: wiredPath, [PI_ALLOWED_ROUTES_ENV]: PI_SOL_ROUTE_NAME })
+          .allowlist
+      ).toEqual([PI_SOL_ROUTE_NAME]);
+      for (const [label, profile] of [
+        ["scopes-widened", { ...base, scopes: ["public", "private"] }],
+        ["scopes-private", { ...base, scopes: ["private"] }],
+        ["endpoint", { ...base, endpoint: "https://opencode.ai/zen/v1" }],
+      ] as Array<[string, Record<string, unknown>]>) {
+        const path = await writeCatalog(profile);
+        expect(
+          () => validatePiStartupEnv({ [PI_PROFILES_FILE_ENV]: path, [PI_ALLOWED_ROUTES_ENV]: PI_SOL_ROUTE_NAME }),
+          label
+        ).toThrow("route not wired");
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });
 
