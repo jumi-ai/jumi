@@ -101,7 +101,7 @@ async function checkPrBeforePiPublish(
   }
   const closedReason = piClosedPrReason(live);
   if (closedReason) return closedReason;
-  const expectedHead = (state.jobHeadSha ?? state.checkoutHeadSha ?? "").trim();
+  const expectedHead = (state.checkoutHeadSha ?? state.jobHeadSha ?? "").trim();
   const liveHead = (live.head.sha ?? "").trim();
   if (expectedHead && liveHead && liveHead !== expectedHead) {
     return "PR head changed from " + expectedHead + " to " + liveHead;

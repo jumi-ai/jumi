@@ -640,6 +640,36 @@ describe("pi publication close guards", () => {
     });
   });
 
+  test("stale enqueue head does not skip work that checked out the live head", async () => {
+    const liveHead = "newsha000000000000000000000000000000000001";
+    const staleHead = "oldsha000000000000000000000000000000000002";
+    const pushes: string[][] = [];
+    const result = await guardAndPushPiWorkerBranch({
+      getPR: async () => openPr(liveHead) as never,
+      owner: "o",
+      repo: "r",
+      prNumber: 19,
+      kind: "follow-up",
+      jobHeadSha: staleHead,
+      checkoutHeadSha: liveHead,
+      log: () => undefined,
+      run: async (args) => {
+        if (args[0] === "ls-remote") return `${liveHead}\trefs/heads/feature\n`;
+        if (args[0] === "merge-base") return "";
+        if (args[0] === "push") {
+          pushes.push(args);
+          return "";
+        }
+        return "";
+      },
+      workdir: "/tmp",
+      branch: "feature",
+      skipPush: false,
+    });
+    expect(result).toEqual({ status: "pushed" });
+    expect(pushes).toHaveLength(1);
+  });
+
   test("pre-push PR read failure never pushes: the read error propagates", async () => {
     const forgeErr = new Error("forge 500");
     let runs = 0;
