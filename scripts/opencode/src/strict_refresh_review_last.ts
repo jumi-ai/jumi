@@ -15,13 +15,6 @@ import { errorMessage } from "./util/error.ts";
  * refresh). Ordinary reviews, non-strict targets, and `no-automerge` PRs
  * keep their existing review path.
  */
-export type ReviewLastLoad = { state: string; reviewLast?: unknown };
-
-export function isReviewLastEnabledForLoad(load: ReviewLastLoad | undefined | null): boolean {
-  if (!load || load.state !== "valid") return false;
-  return load.reviewLast === true;
-}
-
 /** Resolve the review-last opt-in from the default-branch settings file. Never throws. */
 export async function resolveReviewLastEnabled(opts: {
   api: Partial<Pick<IssueApi, "getRepoFile">> | undefined;

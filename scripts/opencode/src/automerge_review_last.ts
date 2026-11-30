@@ -26,9 +26,11 @@ export function reviewLastTurnNote(prNumber: number): string {
 }
 
 export type ReviewLastSlotReader = {
-  getSlot(owner: string, repo: string, baseBranch: string): Promise<
-    { prNumber: number; headSha: string; generation?: number } | undefined
-  >;
+  getSlot(
+    owner: string,
+    repo: string,
+    baseBranch: string
+  ): Promise<{ prNumber: number; headSha: string; generation?: number } | undefined>;
 };
 
 type ReviewLastForgeApi = {

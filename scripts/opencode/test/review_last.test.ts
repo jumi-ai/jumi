@@ -3,11 +3,12 @@ import { reviewLastAllowsAutomerge } from "../src/automerge.ts";
 import type { Check, Pull } from "../src/ports.ts";
 import { isReviewLastEnabled } from "../src/repo_settings.ts";
 import {
+  recheckStrictRefreshEligibility,
   shouldEnqueueStrictRefreshForPR,
   shouldEnqueueStrictRefreshOnPush,
   shouldEnqueueStrictRefreshOnReviewGreen,
-  recheckStrictRefreshEligibility,
 } from "../src/strict_refresh.ts";
+import { MemoryStrictRefreshSlotStore } from "../src/strict_refresh_queue.ts";
 import {
   classifyReviewLastYield,
   isReviewLastTurnHolder,
@@ -15,7 +16,6 @@ import {
   resolveReviewLastEnabled,
   reviewLastWaitReason,
 } from "../src/strict_refresh_review_last.ts";
-import { MemoryStrictRefreshSlotStore } from "../src/strict_refresh_queue.ts";
 
 function reviewCheck(state: string): Check {
   return { context: "jumi/opencode-review", state: state as Check["state"], status: state as Check["state"] };
@@ -57,7 +57,12 @@ function pushPayload(after = "base-2") {
   } as never;
 }
 
-const githubPolicy = { giteaUrl: "https://github.com", allowedOrgs: ["o"], allowedRepos: [], botUsername: "jumi" } as never;
+const githubPolicy = {
+  giteaUrl: "https://github.com",
+  allowedOrgs: ["o"],
+  allowedRepos: [],
+  botUsername: "jumi",
+} as never;
 const giteaPolicy = {
   giteaUrl: "https://gitea.example.test",
   allowedOrgs: ["o"],
@@ -142,7 +147,11 @@ describe("review-last setting", () => {
     });
     expect(off).toBe(false);
     const unreadable = await resolveReviewLastEnabled({
-      api: { getRepoFile: async () => { throw new Error("boom"); } } as never,
+      api: {
+        getRepoFile: async () => {
+          throw new Error("boom");
+        },
+      } as never,
       owner: "o",
       repo: "r",
       defaultBranch: "main",
@@ -155,10 +164,28 @@ describe("review-last strict admission, github", () => {
   test("behind PR with no green old-head review is admitted only when review-last is on", async () => {
     const pulls = [basePull(100)];
     const api = githubApi({ pulls, statuses: {} });
-    const off = await shouldEnqueueStrictRefreshOnPush(pushPayload(), githubPolicy, api, undefined, new MemoryStrictRefreshSlotStore(), 1_000, undefined, false);
+    const off = await shouldEnqueueStrictRefreshOnPush(
+      pushPayload(),
+      githubPolicy,
+      api,
+      undefined,
+      new MemoryStrictRefreshSlotStore(),
+      1_000,
+      undefined,
+      false
+    );
     expect(off.jobs).toHaveLength(0);
     const slots = new MemoryStrictRefreshSlotStore();
-    const on = await shouldEnqueueStrictRefreshOnPush(pushPayload(), githubPolicy, api, undefined, slots, 1_000, undefined, true);
+    const on = await shouldEnqueueStrictRefreshOnPush(
+      pushPayload(),
+      githubPolicy,
+      api,
+      undefined,
+      slots,
+      1_000,
+      undefined,
+      true
+    );
     expect(on.jobs).toHaveLength(1);
     expect(on.jobs[0]?.prNumber).toBe(100);
     // Durable queue ownership: one active turn per repo+target, confirmed head.
@@ -171,7 +198,16 @@ describe("review-last strict admission, github", () => {
     const current = basePull(101, { mergeableState: "clean" });
     const api = githubApi({ pulls: [current], statuses: {} });
     const slots = new MemoryStrictRefreshSlotStore();
-    const { jobs } = await shouldEnqueueStrictRefreshOnPush(pushPayload(), githubPolicy, api, undefined, slots, 1_000, undefined, true);
+    const { jobs } = await shouldEnqueueStrictRefreshOnPush(
+      pushPayload(),
+      githubPolicy,
+      api,
+      undefined,
+      slots,
+      1_000,
+      undefined,
+      true
+    );
     expect(jobs).toHaveLength(1);
     // No behind/old-head merge: the job carries the current head/base evidence.
     expect(jobs[0]?.headSha).toBe("head-101");
@@ -191,15 +227,48 @@ describe("review-last strict admission, github", () => {
 
   test("ordinary path preserved when off: pending review is not refreshed", async () => {
     const api = githubApi({ pulls: [basePull(102)], statuses: { "head-102": [reviewCheck("pending")] } });
-    const { jobs } = await shouldEnqueueStrictRefreshOnPush(pushPayload(), githubPolicy, api, undefined, new MemoryStrictRefreshSlotStore(), 1_000);
+    const { jobs } = await shouldEnqueueStrictRefreshOnPush(
+      pushPayload(),
+      githubPolicy,
+      api,
+      undefined,
+      new MemoryStrictRefreshSlotStore(),
+      1_000
+    );
     expect(jobs).toHaveLength(0);
   });
 
   test("non-strict targets and no-automerge PRs keep the ordinary path", async () => {
     const offStrict = githubApi({ pulls: [basePull(103)], statuses: {}, strict: false });
-    expect((await shouldEnqueueStrictRefreshOnPush(pushPayload(), githubPolicy, offStrict, undefined, new MemoryStrictRefreshSlotStore(), 1_000, undefined, true)).jobs).toHaveLength(0);
+    expect(
+      (
+        await shouldEnqueueStrictRefreshOnPush(
+          pushPayload(),
+          githubPolicy,
+          offStrict,
+          undefined,
+          new MemoryStrictRefreshSlotStore(),
+          1_000,
+          undefined,
+          true
+        )
+      ).jobs
+    ).toHaveLength(0);
     const noAuto = githubApi({ pulls: [basePull(104, { autoMergeEnabled: false })], statuses: {} });
-    expect((await shouldEnqueueStrictRefreshOnPush(pushPayload(), githubPolicy, noAuto, undefined, new MemoryStrictRefreshSlotStore(), 1_000, undefined, true)).jobs).toHaveLength(0);
+    expect(
+      (
+        await shouldEnqueueStrictRefreshOnPush(
+          pushPayload(),
+          githubPolicy,
+          noAuto,
+          undefined,
+          new MemoryStrictRefreshSlotStore(),
+          1_000,
+          undefined,
+          true
+        )
+      ).jobs
+    ).toHaveLength(0);
   });
 
   test("two PRs: A holds the turn while B waits; release hands B the turn", async () => {
@@ -207,18 +276,47 @@ describe("review-last strict admission, github", () => {
     const b = basePull(111);
     const api = githubApi({ pulls: [a, b], statuses: {} });
     const slots = new MemoryStrictRefreshSlotStore();
-    const first = await shouldEnqueueStrictRefreshOnPush(pushPayload(), githubPolicy, api, undefined, slots, 1_000, undefined, true);
+    const first = await shouldEnqueueStrictRefreshOnPush(
+      pushPayload(),
+      githubPolicy,
+      api,
+      undefined,
+      slots,
+      1_000,
+      undefined,
+      true
+    );
     expect(first.jobs[0]?.prNumber).toBe(110);
     // B's own activity cannot steal the turn while A holds it.
     const steal = await shouldEnqueueStrictRefreshForPR({
-      pr: b, owner: "o", repo: "r", defaultBranch: "main", cloneUrl: "https://github.com/o/r.git",
-      policy: githubPolicy, api: api as never, slots, nowMs: 2_000, reviewLast: true,
+      pr: b,
+      owner: "o",
+      repo: "r",
+      defaultBranch: "main",
+      cloneUrl: "https://github.com/o/r.git",
+      policy: githubPolicy,
+      api: api as never,
+      slots,
+      nowMs: 2_000,
+      reviewLast: true,
     });
     expect(steal).toBeNull();
     expect((await slots.getSlot("o", "r", "main"))?.prNumber).toBe(110);
     // A yields on blocking feedback: release with terminal evidence, then B is admitted.
-    await slots.release("o", "r", "main", { terminal: { prNumber: 110, headSha: "head-110", baseSha: "base-2", reason: "blocked" }, nowMs: 3_000 });
-    const second = await shouldEnqueueStrictRefreshOnPush(pushPayload(), githubPolicy, api, undefined, slots, 4_000, undefined, true);
+    await slots.release("o", "r", "main", {
+      terminal: { prNumber: 110, headSha: "head-110", baseSha: "base-2", reason: "blocked" },
+      nowMs: 3_000,
+    });
+    const second = await shouldEnqueueStrictRefreshOnPush(
+      pushPayload(),
+      githubPolicy,
+      api,
+      undefined,
+      slots,
+      4_000,
+      undefined,
+      true
+    );
     // Terminal evidence is per head+base: same base with a new head for A would
     // still be blocked, so B (oldest non-terminal) is admitted.
     expect(second.jobs[0]?.prNumber).toBe(111);
@@ -228,7 +326,16 @@ describe("review-last strict admission, github", () => {
     // Unreadable protection: strict unknown fails closed, no slot, no job.
     const api = githubApi({ pulls: [basePull(112)], statuses: "throw", strict: "throw" });
     const slots = new MemoryStrictRefreshSlotStore();
-    const { jobs } = await shouldEnqueueStrictRefreshOnPush(pushPayload(), githubPolicy, api, undefined, slots, 1_000, undefined, true);
+    const { jobs } = await shouldEnqueueStrictRefreshOnPush(
+      pushPayload(),
+      githubPolicy,
+      api,
+      undefined,
+      slots,
+      1_000,
+      undefined,
+      true
+    );
     expect(jobs).toHaveLength(0);
     expect(await slots.getSlot("o", "r", "main")).toBeUndefined();
     expect(reviewLastWaitReason("protection unreadable", 112)).toContain("112");
@@ -242,10 +349,26 @@ describe("review-last strict admission, gitea", () => {
   test("behind PR with no green review is admitted on gitea when on", async () => {
     const pulls = [basePull(200)];
     const api = giteaApi({ pulls, behind: 2 });
-    const off = await shouldEnqueueStrictRefreshOnPush(giteaPushPayload(), giteaPolicy, api, undefined, new MemoryStrictRefreshSlotStore(), 1_000);
+    const off = await shouldEnqueueStrictRefreshOnPush(
+      giteaPushPayload(),
+      giteaPolicy,
+      api,
+      undefined,
+      new MemoryStrictRefreshSlotStore(),
+      1_000
+    );
     expect(off.jobs).toHaveLength(0);
     const slots = new MemoryStrictRefreshSlotStore();
-    const on = await shouldEnqueueStrictRefreshOnPush(giteaPushPayload(), giteaPolicy, api, undefined, slots, 1_000, undefined, true);
+    const on = await shouldEnqueueStrictRefreshOnPush(
+      giteaPushPayload(),
+      giteaPolicy,
+      api,
+      undefined,
+      slots,
+      1_000,
+      undefined,
+      true
+    );
     expect(on.jobs).toHaveLength(1);
     expect((await slots.getSlot("o", "r", "main"))?.prNumber).toBe(200);
   });
@@ -254,7 +377,16 @@ describe("review-last strict admission, gitea", () => {
     const pulls = [basePull(201)];
     const api = giteaApi({ pulls, behind: 0 });
     const slots = new MemoryStrictRefreshSlotStore();
-    const { jobs } = await shouldEnqueueStrictRefreshOnPush(giteaPushPayload(), giteaPolicy, api, undefined, slots, 1_000, undefined, true);
+    const { jobs } = await shouldEnqueueStrictRefreshOnPush(
+      giteaPushPayload(),
+      giteaPolicy,
+      api,
+      undefined,
+      slots,
+      1_000,
+      undefined,
+      true
+    );
     expect(jobs).toHaveLength(1);
     expect(jobs[0]?.prNumber).toBe(201);
   });
@@ -277,25 +409,52 @@ describe("review-last turn fencing for automerge", () => {
 
   test("delayed result for A authorizes neither merge nor release of B's turn", async () => {
     const slots = new MemoryStrictRefreshSlotStore();
-    await slots.tryAdmit({ owner: "o", repo: "r", baseBranch: "main", prNumber: 110, headSha: "head-110", baseSha: "base-2", admittedAtMs: 1_000, updatedAtMs: 1_000 }, null);
+    await slots.tryAdmit(
+      {
+        owner: "o",
+        repo: "r",
+        baseBranch: "main",
+        prNumber: 110,
+        headSha: "head-110",
+        baseSha: "base-2",
+        admittedAtMs: 1_000,
+        updatedAtMs: 1_000,
+      },
+      null
+    );
     const held = await slots.getSlot("o", "r", "main");
     // Handoff to B with the holder's generation fences A's late release.
     const moved = await slots.handoff("o", "r", "main", {
       expectedPrNumber: 110,
       expectedGeneration: held?.generation,
       expectedHeadSha: "head-110",
-      next: { owner: "o", repo: "r", baseBranch: "main", prNumber: 111, headSha: "head-111", baseSha: "base-2", admittedAtMs: 2_000, updatedAtMs: 2_000 },
+      next: {
+        owner: "o",
+        repo: "r",
+        baseBranch: "main",
+        prNumber: 111,
+        headSha: "head-111",
+        baseSha: "base-2",
+        admittedAtMs: 2_000,
+        updatedAtMs: 2_000,
+      },
       nowMs: 2_000,
     });
     expect(moved).toBe(true);
     // A's stale release (old generation) must not clear B's turn.
-    const stale = await slots.releaseIfHolder("o", "r", "main", 110, "head-110", { expectedGeneration: held?.generation });
+    const stale = await slots.releaseIfHolder("o", "r", "main", 110, "head-110", {
+      expectedGeneration: held?.generation,
+    });
     // releaseIfHolder with the old generation matches the stored generation
     // only when generations align; B holds a newer generation so this is false.
     expect(stale).toBe(false);
     expect((await slots.getSlot("o", "r", "main"))?.prNumber).toBe(111);
-    expect(reviewLastAllowsAutomerge({ slot: await slots.getSlot("o", "r", "main"), prNumber: 110, headSha: "head-110" })).toBe(false);
-    expect(reviewLastAllowsAutomerge({ slot: await slots.getSlot("o", "r", "main"), prNumber: 111, headSha: "head-111" })).toBe(true);
+    expect(
+      reviewLastAllowsAutomerge({ slot: await slots.getSlot("o", "r", "main"), prNumber: 110, headSha: "head-110" })
+    ).toBe(false);
+    expect(
+      reviewLastAllowsAutomerge({ slot: await slots.getSlot("o", "r", "main"), prNumber: 111, headSha: "head-111" })
+    ).toBe(true);
   });
 
   test("yield reasons never monopolize the branch", () => {
@@ -319,9 +478,17 @@ describe("review-last turn fencing for automerge", () => {
     } as never;
     const slots = new MemoryStrictRefreshSlotStore();
     const woken = await shouldEnqueueStrictRefreshOnReviewGreen({
-      owner: "o", repo: "r", prNumber: 120, headSha: "head-120",
-      defaultBranch: "main", cloneUrl: "https://github.com/o/r.git",
-      policy: githubPolicy, api: api as never, slots, nowMs: 1_000, reviewLast: true,
+      owner: "o",
+      repo: "r",
+      prNumber: 120,
+      headSha: "head-120",
+      defaultBranch: "main",
+      cloneUrl: "https://github.com/o/r.git",
+      policy: githubPolicy,
+      api: api as never,
+      slots,
+      nowMs: 1_000,
+      reviewLast: true,
     });
     expect(woken.job?.prNumber).toBe(120);
     expect(woken.deferred).toBe(false);

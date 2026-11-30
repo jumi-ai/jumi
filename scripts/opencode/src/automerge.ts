@@ -8,6 +8,7 @@ import {
   prBaseRefOf,
   resolveLabelNames,
 } from "./automerge_decision.ts";
+import { reviewLastAllowsAutomerge, reviewLastTurnCheck, reviewLastTurnNote } from "./automerge_review_last.ts";
 import { branchRequiresReviewCheck, JUMI_REVIEW_CONTEXT } from "./ci.ts";
 import type { ClaimedLoop } from "./claimed_worktree.ts";
 import { pushClaimedBranch } from "./claimed_worktree.ts";
@@ -22,20 +23,16 @@ import {
   DEFAULT_AUTOMERGE_LABEL,
   DEFAULT_NO_AUTOMERGE_LABEL,
   effectiveTrustedSenderLogins,
+  isReviewLastEnabled,
   partitionReviewExcludedFiles,
   prTouchesRepoSettings,
   REPO_SETTINGS_PATH,
   type RepoSettingsLoad,
-  isReviewLastEnabled,
   repoMode,
 } from "./repo_settings.ts";
-import {
-  reviewLastAllowsAutomerge,
-  reviewLastTurnCheck,
-  reviewLastTurnNote,
-} from "./automerge_review_last.ts";
 
-export { reviewLastAllowsAutomerge, reviewLastTurnNote } from "./automerge_review_last.ts";
+export { reviewLastAllowsAutomerge } from "./automerge_review_last.ts";
+
 import { upsertStickyComment } from "./sticky_comment.ts";
 import { errorMessage } from "./util/error.ts";
 
@@ -282,9 +279,11 @@ export interface ScheduleAutomergeInput {
    * path (used by callers without a slot store).
    */
   strictRefreshSlots?: {
-    getSlot(owner: string, repo: string, baseBranch: string): Promise<
-      { prNumber: number; headSha: string; generation?: number } | undefined
-    >;
+    getSlot(
+      owner: string,
+      repo: string,
+      baseBranch: string
+    ): Promise<{ prNumber: number; headSha: string; generation?: number } | undefined>;
   };
   /** Pre-fetched PR head SHA (avoids an extra getPR when the caller has it). */
   prHeadSha?: string;
@@ -447,8 +446,6 @@ async function readReviewGate(
 export function hasAutomergeLabel(labels: AutomergeLabelList | null | undefined, name: string): boolean {
   return hasLabelCaseInsensitive(labels, name);
 }
-
-
 
 export function resolveAutomergeLabelNames(settings: RepoSettingsLoad): {
   automergeLabel: string;
@@ -1115,7 +1112,14 @@ export async function scheduleAutomergeForPr(input: ScheduleAutomergeInput): Pro
     });
     if (turn.applies && !turn.allowed) {
       log(`automerge skipped for ${input.owner}/${input.repo}#${input.prNumber}: review-last turn not held`);
-      await postAutomergeNote(api, input.owner, input.repo, input.prNumber, input.botUsername, reviewLastTurnNote(input.prNumber));
+      await postAutomergeNote(
+        api,
+        input.owner,
+        input.repo,
+        input.prNumber,
+        input.botUsername,
+        reviewLastTurnNote(input.prNumber)
+      );
       return { scheduled: false };
     }
   }
