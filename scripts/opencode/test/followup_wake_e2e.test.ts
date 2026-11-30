@@ -93,7 +93,8 @@ function testForge(pr: ReturnType<typeof makePR>, comments: ReturnType<typeof ma
     listActionJobs: async () => [],
     getActionJobLogs: async () => "",
     getCollaboratorPermission: async () => ({ permission: "write", role_name: "write" }),
-    getRepoFile: async () => ({ found: false }),
+    getRepoFile: async (_o: string, r: string) =>
+      r === "jumi-config" ? { found: true, content: "automerge: true\n" } : { found: false },
   });
   (api as unknown as Record<string, unknown>).createCommitStatus = async (
     _owner: string,

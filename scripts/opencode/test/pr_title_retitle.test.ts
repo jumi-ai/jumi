@@ -126,14 +126,19 @@ async function runAdoptedFollowUp(opts: {
       (apiBase as Record<string, unknown>).listPullCommits = async () => opts.commits ?? [jumiCommit()];
     }
     if (opts.settingsMissing) {
-      (apiBase as Record<string, unknown>).getRepoFile = async () => ({ found: false });
+      (apiBase as Record<string, unknown>).getRepoFile = async (_o: string, r: string) =>
+        r === "jumi-config" ? { found: true, content: "automerge: true\n" } : { found: false };
     } else if (opts.settingsContent !== undefined && opts.settingsContent !== null) {
-      (apiBase as Record<string, unknown>).getRepoFile = async () => ({
-        found: true,
-        content: opts.settingsContent as string,
-      });
+      (apiBase as Record<string, unknown>).getRepoFile = async (_o: string, r: string) =>
+        r === "jumi-config"
+          ? { found: true, content: "automerge: true\n" }
+          : {
+              found: true,
+              content: opts.settingsContent as string,
+            };
     } else {
-      (apiBase as Record<string, unknown>).getRepoFile = async () => ({ found: false });
+      (apiBase as Record<string, unknown>).getRepoFile = async (_o: string, r: string) =>
+        r === "jumi-config" ? { found: true, content: "automerge: true\n" } : { found: false };
     }
     const api = makeIssueApi(apiBase as Partial<IssueApi>);
     result = await implementFollowUp({
@@ -216,7 +221,8 @@ describe("adopted PR retitle", () => {
           return makePR({ number: index, title });
         },
         listPullCommits: async () => [jumiCommit()],
-        getRepoFile: async () => ({ found: false }),
+        getRepoFile: async (_o: string, r: string) =>
+          r === "jumi-config" ? { found: true, content: "automerge: true\n" } : { found: false },
         ...emptyCiMethods(),
       });
       await implementFollowUp({

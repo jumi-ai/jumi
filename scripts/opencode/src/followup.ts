@@ -336,6 +336,7 @@ async function resolveHeldEarlyThroughGate(
     deploymentTrusted?: readonly string[];
     deploymentIgnore?: readonly string[];
     deploymentBlocking?: readonly string[];
+    configRequiredOwners?: ImplementOptions["configRequiredOwners"];
     trigger?: IssueJob["trigger"];
     log: (message: string) => void;
     reviewTrust?: ImplementOptions["reviewTrust"];
@@ -395,6 +396,7 @@ async function resolveHeldEarlyThroughGate(
       deploymentTrusted: opts.deploymentTrusted,
       deploymentIgnore: opts.deploymentIgnore,
       deploymentBlocking: opts.deploymentBlocking,
+      configRequiredOwners: opts.configRequiredOwners,
       log: opts.log,
       ...(opts.reviewTrust
         ? {
@@ -2113,6 +2115,32 @@ export async function implementFollowUp(
   opts: ImplementOptions & { sleep?: (ms: number) => Promise<void> }
 ): Promise<FollowUpResult> {
   const log = opts.logger ?? logDefault;
+  // Owner file denies before any runner starts, push, refresh, rerun, or
+  // hold release. One idempotent note where the job was started; retries
+  // do not repeat it. Checked at start so queued work re-reads the file.
+  {
+    const { isOwnerDenied, loadOwnerState, ownerDenialReason } = await import("./owner_denial.ts");
+    const { upsertWorkerComment } = await import("./gitea_issues.ts");
+    let denied: string | undefined;
+    try {
+      const ownerState = await loadOwnerState(opts.api, opts.job.owner, log, opts.configRequiredOwners);
+      if (isOwnerDenied(ownerState)) denied = ownerDenialReason(opts.job.owner, ownerState);
+    } catch (err) {
+      const { errorMessage } = await import("./util/error.ts");
+      denied = `${opts.job.owner}/jumi-config/.jumi.yml could not be read: ${errorMessage(err)}`;
+    }
+    if (denied) {
+      await upsertWorkerComment(
+        opts.api,
+        opts.job.owner,
+        opts.job.repo,
+        opts.job.issueNumber,
+        opts.botUsername,
+        denied
+      ).catch(() => undefined);
+      return { status: "skipped", reason: denied };
+    }
+  }
   // Single default-branch file read for the whole wake. Every consumer below
   // derives from `settingsSnapshot` via the existing pure `effective*`
   // helpers; fail-open to deployment caps and the deployer lists.
@@ -2233,6 +2261,7 @@ export async function implementFollowUp(
         deploymentTrusted: opts.trustedSenderLogins,
         deploymentIgnore: opts.followupIgnoreLogins,
         deploymentBlocking: opts.blockingQuestionAuthors,
+        configRequiredOwners: opts.configRequiredOwners,
         trigger: opts.job.trigger,
         log,
         ...(opts.reviewTrust ? { reviewTrust: opts.reviewTrust } : {}),
@@ -2271,6 +2300,7 @@ export async function implementFollowUp(
         deploymentTrusted: opts.trustedSenderLogins,
         deploymentIgnore: opts.followupIgnoreLogins,
         deploymentBlocking: opts.blockingQuestionAuthors,
+        configRequiredOwners: opts.configRequiredOwners,
         trigger: opts.job.trigger,
         log,
         ...(opts.reviewTrust ? { reviewTrust: opts.reviewTrust } : {}),
@@ -2334,6 +2364,7 @@ export async function implementFollowUp(
       deploymentTrusted: opts.trustedSenderLogins,
       deploymentIgnore: opts.followupIgnoreLogins,
       deploymentBlocking: opts.blockingQuestionAuthors,
+      configRequiredOwners: opts.configRequiredOwners,
       log,
       targetUrl: pr.html_url,
       ...(wakeTrust ? { trust: wakeTrust } : {}),

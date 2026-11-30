@@ -110,7 +110,7 @@ interface PrSnapshotDeployment {
   followupIgnoreLogins?: readonly string[] | undefined | null;
   trustedSenderLogins?: readonly string[] | undefined | null;
   ignoreConflictsLabel?: string | undefined | null;
-  configRequiredOwners?: readonly string[] | undefined | null;
+  configRequiredOwners?: readonly string[] | Set<string> | Record<string, string | undefined> | undefined | null;
 }
 
 export interface PrSnapshotOpts {

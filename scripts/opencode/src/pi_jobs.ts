@@ -363,6 +363,7 @@ export interface PiReviewJobOptions {
     automergeRepos?: readonly string[];
     trustedSenderLogins?: readonly string[];
     opencodeTimeoutMs?: number;
+    configRequiredOwners?: readonly string[] | Set<string> | Record<string, string | undefined> | undefined | null;
   };
   api: ReviewApi;
   logger?: (message: string) => void;
@@ -416,6 +417,36 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
     log(`${opts.owner}/${opts.repo}#${opts.prNumber} skipped: ${PR_AUTHOR_CANNOT_PUSH}`);
     await persistPi({ kind: "skip", reason: PR_AUTHOR_CANNOT_PUSH });
     return { status: "skipped", reason: PR_AUTHOR_CANNOT_PUSH };
+  }
+  // Owner file denies before any runner starts (absent/empty chain too).
+  // Head candidate first, then the default-branch state; never the head as
+  // policy. Failure status names the owner file, no runner runs, and no
+  // earlier green verdict is carried.
+  {
+    const { resolveOwnerReviewDenial } = await import("./owner_denial.ts");
+    const ownerDenied = await resolveOwnerReviewDenial(
+      opts.api,
+      opts.owner,
+      opts.repo,
+      opts.prNumber,
+      opts.headSha,
+      log,
+      opts.config.configRequiredOwners
+    );
+    if (ownerDenied) {
+      await persistPi({ kind: "skip", reason: ownerDenied });
+      try {
+        await opts.api.createCommitStatus(opts.owner, opts.repo, opts.headSha, {
+          state: "failure",
+          context: "jumi/opencode-review",
+          description: ownerDenied.slice(0, 140),
+          target_url: (pr as unknown as { html_url?: string }).html_url,
+        });
+      } catch (err) {
+        log(`owner status publish failed for ${opts.owner}/${opts.repo}#${opts.prNumber}: ${errorMessage(err)}`);
+      }
+      return { status: "skipped", reason: ownerDenied };
+    }
   }
   // Merge-conflict deferral (jumi#1099): a confirmed conflict skips the Pi
   // session even when CI is green or the no-CI fallback would otherwise run.
@@ -742,7 +773,7 @@ export interface PiWorkerJobOptions {
     botUsername: string;
     opencodeTimeoutMs?: number;
     /** Owners that must have a readable `<owner>/jumi-config` `.jumi.yml`. Unset means none. */
-    configRequiredOwners?: readonly string[] | undefined | null;
+    configRequiredOwners?: readonly string[] | Set<string> | Record<string, string | undefined> | undefined | null;
   };
   api: IssueApi;
   logger?: (message: string) => void;
@@ -1124,6 +1155,23 @@ export async function runPiWorkerJob(
   const intent: PiWorkerIntent =
     opts.kind === "implement" ? "implement" : opts.kind === "follow-up" ? "follow-up" : "conflict";
   const role: PiAttemptRole = intent;
+  // Owner denial precedes the route chain so an absent/empty chain still denies.
+  {
+    const { resolveOwnerWorkerDenial } = await import("./owner_denial.ts");
+    const denied = await resolveOwnerWorkerDenial(opts.api as never, opts.owner, log, opts.config.configRequiredOwners);
+    if (denied) {
+      await upsertWorkerComment(
+        opts.api,
+        opts.owner,
+        opts.repo,
+        opts.issueNumber,
+        opts.config.botUsername,
+        denied
+      ).catch(() => undefined);
+      await savePi({ kind: "skip", reason: denied });
+      return { status: "skipped", reason: denied };
+    }
+  }
 
   const names = piChainForJob(opts.deployment, opts.repoAllowed);
   if (names.length === 0) {

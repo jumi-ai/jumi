@@ -166,7 +166,12 @@ describe("issue #926: blocking-author publish posts a maintainer hold, not a fai
     return makeReviewApi({
       getPR: async () => makePR({ head: makeBranch({ sha: "headsha" }) }),
       getPRFiles: async () => [makeFile()],
-      getRepoFile: async () => (settings === undefined ? { found: false } : { found: true, content: settings }),
+      getRepoFile: async (_o: string, r: string) =>
+        r === "jumi-config"
+          ? { found: true, content: "automerge: true\n" }
+          : settings === undefined
+            ? { found: false }
+            : { found: true, content: settings },
       createPullReview: async () => ({ id: 1 }),
       createCommitStatus: async (_o: string, _r: string, _s: string, status: never) => {
         statuses.push(status as never);
@@ -181,7 +186,8 @@ describe("issue #926: blocking-author publish posts a maintainer hold, not a fai
     const api = makeReviewApi({
       getPR: async () => makePR({ head: makeBranch({ sha: "headsha" }) }),
       getPRFiles: async () => [makeFile()],
-      getRepoFile: async () => ({ found: false }),
+      getRepoFile: async (_o: string, r: string) =>
+        r === "jumi-config" ? { found: true, content: "automerge: true\n" } : { found: false },
       createPullReview: async (_o: string, _r: string, _i: number, review: unknown) => {
         const body = (review as { body?: unknown }).body;
         if (typeof body === "string") bodies.push(body);
@@ -344,7 +350,8 @@ describe("issue #926: settlement and exhausted holds read the newest status", ()
         posted.push(status as never);
         return status;
       },
-      getRepoFile: async () => ({ found: false }),
+      getRepoFile: async (_o: string, r: string) =>
+        r === "jumi-config" ? { found: true, content: "automerge: true\n" } : { found: false },
       getCollaboratorPermission: async () => ({ permission: "write" }),
       listCommitStatuses: async () => history,
     } as never);
