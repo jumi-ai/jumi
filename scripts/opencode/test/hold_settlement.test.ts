@@ -352,7 +352,8 @@ describe("settleFollowUpHold with mixed summary plus empty-body companion", () =
         statuses.push(status);
         return status as never;
       },
-      getRepoFile: async () => ({ found: false }),
+      getRepoFile: async (_o: string, r: string) =>
+        r === "jumi-config" ? { found: true, content: "automerge: true\n" } : { found: false },
       getCollaboratorPermission: async () => ({ permission: "write" }),
       listCommitStatuses: async () => [],
       ...overrides,
@@ -469,7 +470,8 @@ describe("settleFollowUpHold with mixed summary plus empty-body companion", () =
         statuses.push(status as never);
         return status;
       },
-      getRepoFile: async () => ({ found: false }),
+      getRepoFile: async (_o: string, r: string) =>
+        r === "jumi-config" ? { found: true, content: "automerge: true\n" } : { found: false },
       getCollaboratorPermission: async () => ({ permission: "read" }),
       listCommitStatuses: async () => [],
     } as never);
@@ -492,7 +494,10 @@ describe("settleFollowUpHold with mixed summary plus empty-body companion", () =
   test("hold-disabled mixed releases without authorized reply", async () => {
     const statuses: Array<{ state: string; description?: string }> = [];
     const api = baseApi(statuses, [suggestionInline(), maintainerInline()], {
-      getRepoFile: async () => ({ found: true, content: "maintainer_questions_hold_merge: false\n" }),
+      getRepoFile: async (_o: string, r: string) =>
+        r === "jumi-config"
+          ? { found: true, content: "automerge: true\n" }
+          : { found: true, content: "maintainer_questions_hold_merge: false\n" },
     });
     await settleFollowUpHold({
       api,
@@ -541,7 +546,8 @@ describe("settleFollowUpHold with mixed summary plus empty-body companion", () =
           statuses.push(status as never);
           return status;
         },
-        getRepoFile: async () => ({ found: false }),
+        getRepoFile: async (_o: string, r: string) =>
+          r === "jumi-config" ? { found: true, content: "automerge: true\n" } : { found: false },
         getCollaboratorPermission: async () => ({ permission: "write" }),
         listCommitStatuses: async () => [],
       } as never);
