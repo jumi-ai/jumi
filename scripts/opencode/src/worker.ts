@@ -1096,7 +1096,9 @@ export async function processWorkerTick(
     // Strict merge-only refresh never starts a Pi (or OpenCode) session for a
     // clean merge: reuse the guarded merge-only path. A real conflict still
     // flows through the normal conflict handling inside the follow-up.
-    const strictMergeOnly = isStrictMergeOnlyFollowUpJob(job as { mode?: string; mergeOnly?: boolean; strictRefresh?: boolean });
+    const strictMergeOnly = isStrictMergeOnlyFollowUpJob(
+      job as { mode?: string; mergeOnly?: boolean; strictRefresh?: boolean }
+    );
     if (strictMergeOnly) {
       logger(`strict refresh merge-only for ${issueJobKey(job)} runs guarded merge without a model`);
     }
@@ -1109,64 +1111,64 @@ export async function processWorkerTick(
           maxConflictRounds: effectiveConfig.maxConflictRounds,
         })
       : isPi
-      ? await (async () => {
-          // Pi path: the same lease, role policy, retries, quota holds, and
-          // publication as legacy; only the coding loop is Pi. The modules
-          // load dynamically so legacy never imports Pi.
-          const pi = await import("./pi_jobs.ts");
-          const piKind = row.kind === "conflict" ? "conflict" : row.kind === "follow-up" ? "follow-up" : "implement";
-          return pi.runPiWorkerJob({
-            kind: piKind,
-            owner: row.owner,
-            repo: row.repo,
-            issueNumber: job.issueNumber,
-            ...(job.prNumber !== undefined ? { prNumber: job.prNumber } : {}),
-            ...(job.headSha ? { headSha: job.headSha } : {}),
-            title: job.title,
-            body: job.body,
-            ...(job.defaultBranch ? { defaultBranch: job.defaultBranch } : {}),
-            ...(job.cloneUrl ? { cloneUrl: job.cloneUrl } : {}),
-            ...(job.trigger ? { trigger: job.trigger } : {}),
-            config: {
-              workdir: effectiveConfig.workdir,
-              home: effectiveConfig.home,
-              giteaUrl: effectiveConfig.giteaUrl,
-              giteaToken: effectiveConfig.giteaToken,
-              botUsername: effectiveConfig.botUsername,
-              opencodeTimeoutMs: effectiveConfig.opencodeTimeoutMs,
-              configRequiredOwners: effectiveConfig.configRequiredOwners,
-            },
-            api,
-            logger,
-            deployment: extras.piDeployment ?? pi.loadPiDeployment(),
-            prevError: row.error,
-            save: (persisted) => store.saveResult(rowId, leasedBy, persisted),
-            abortSignal: abort.signal,
-            ...(extras.piSeams ? { seams: extras.piSeams } : {}),
-          });
-        })()
-      : job.mode === "conflict"
-        ? await runConflict({
-            ...shared,
-            timeoutMs: effectiveConfig.conflictTimeoutMs,
-            maxConflictRounds: effectiveConfig.maxConflictRounds,
-          })
-        : job.mode === "follow-up"
-          ? await runFollowUp({
+        ? await (async () => {
+            // Pi path: the same lease, role policy, retries, quota holds, and
+            // publication as legacy; only the coding loop is Pi. The modules
+            // load dynamically so legacy never imports Pi.
+            const pi = await import("./pi_jobs.ts");
+            const piKind = row.kind === "conflict" ? "conflict" : row.kind === "follow-up" ? "follow-up" : "implement";
+            return pi.runPiWorkerJob({
+              kind: piKind,
+              owner: row.owner,
+              repo: row.repo,
+              issueNumber: job.issueNumber,
+              ...(job.prNumber !== undefined ? { prNumber: job.prNumber } : {}),
+              ...(job.headSha ? { headSha: job.headSha } : {}),
+              title: job.title,
+              body: job.body,
+              ...(job.defaultBranch ? { defaultBranch: job.defaultBranch } : {}),
+              ...(job.cloneUrl ? { cloneUrl: job.cloneUrl } : {}),
+              ...(job.trigger ? { trigger: job.trigger } : {}),
+              config: {
+                workdir: effectiveConfig.workdir,
+                home: effectiveConfig.home,
+                giteaUrl: effectiveConfig.giteaUrl,
+                giteaToken: effectiveConfig.giteaToken,
+                botUsername: effectiveConfig.botUsername,
+                opencodeTimeoutMs: effectiveConfig.opencodeTimeoutMs,
+                configRequiredOwners: effectiveConfig.configRequiredOwners,
+              },
+              api,
+              logger,
+              deployment: extras.piDeployment ?? pi.loadPiDeployment(),
+              prevError: row.error,
+              save: (persisted) => store.saveResult(rowId, leasedBy, persisted),
+              abortSignal: abort.signal,
+              ...(extras.piSeams ? { seams: extras.piSeams } : {}),
+            });
+          })()
+        : job.mode === "conflict"
+          ? await runConflict({
               ...shared,
-              timeoutMs: effectiveConfig.followupTimeoutMs,
-              conflictTimeoutMs: effectiveConfig.conflictTimeoutMs,
-              maxFollowupRounds: effectiveConfig.maxFollowupRounds,
+              timeoutMs: effectiveConfig.conflictTimeoutMs,
               maxConflictRounds: effectiveConfig.maxConflictRounds,
             })
-          : await runImplement({
-              ...shared,
-              timeoutMs: effectiveConfig.opencodeTimeoutMs,
-              followupTimeoutMs: effectiveConfig.followupTimeoutMs,
-              conflictTimeoutMs: effectiveConfig.conflictTimeoutMs,
-              maxFollowupRounds: effectiveConfig.maxFollowupRounds,
-              maxConflictRounds: effectiveConfig.maxConflictRounds,
-            });
+          : job.mode === "follow-up"
+            ? await runFollowUp({
+                ...shared,
+                timeoutMs: effectiveConfig.followupTimeoutMs,
+                conflictTimeoutMs: effectiveConfig.conflictTimeoutMs,
+                maxFollowupRounds: effectiveConfig.maxFollowupRounds,
+                maxConflictRounds: effectiveConfig.maxConflictRounds,
+              })
+            : await runImplement({
+                ...shared,
+                timeoutMs: effectiveConfig.opencodeTimeoutMs,
+                followupTimeoutMs: effectiveConfig.followupTimeoutMs,
+                conflictTimeoutMs: effectiveConfig.conflictTimeoutMs,
+                maxFollowupRounds: effectiveConfig.maxFollowupRounds,
+                maxConflictRounds: effectiveConfig.maxConflictRounds,
+              });
     stopHeartbeat();
     await settleWorkerProvenanceForResult(store, row.id, result as { status?: string; reason?: unknown });
     if (await settleObservedCancel(job.owner, job.repo, job.issueNumber, issueJobKey(job))) {

@@ -1,11 +1,8 @@
 import { afterAll, beforeAll, beforeEach, expect, test } from "bun:test";
-import { MemoryStrictRefreshSlotStore } from "../src/strict_refresh_queue.ts";
-import {
-  releaseStrictSlotForTerminalJob,
-  settleStrictSlotForWorkerOutcome,
-} from "../src/strict_refresh_terminal.ts";
 import { PgReviewJobStore } from "../src/review_jobs.ts";
 import type { SqlClient } from "../src/sql_client.ts";
+import { MemoryStrictRefreshSlotStore } from "../src/strict_refresh_queue.ts";
+import { releaseStrictSlotForTerminalJob, settleStrictSlotForWorkerOutcome } from "../src/strict_refresh_terminal.ts";
 import { makeIssueJob } from "./fixtures.ts";
 import { describePg, openTestSqlClient, pgDatabaseUrl } from "./pg.ts";
 
@@ -26,7 +23,9 @@ describePg("strict refresh pi persisted queue and slot", () => {
 
   beforeEach(async () => {
     if (!pgDatabaseUrl) return;
-    await sql.unsafe(`TRUNCATE review_jobs, follow_up_wake_causes, issue_skip_latches, jumi_run_usage RESTART IDENTITY`);
+    await sql.unsafe(
+      `TRUNCATE review_jobs, follow_up_wake_causes, issue_skip_latches, jumi_run_usage RESTART IDENTITY`
+    );
     await sql.unsafe(`TRUNCATE role_gates`);
     await sql.unsafe(`TRUNCATE strict_refresh_slots RESTART IDENTITY`);
   });
@@ -34,8 +33,26 @@ describePg("strict refresh pi persisted queue and slot", () => {
   test("two strict merge-only jobs persist and the first head fences the second", async () => {
     if (!pgDatabaseUrl) return;
     // Two green PRs behind the same base enqueue as strict merge-only work.
-    await store.enqueueIssue(makeIssueJob({ mode: "follow-up", prNumber: 100, headSha: "head-100", mergeOnly: true, strictRefresh: true, strictBaseSha: "base-2" }));
-    await store.enqueueIssue(makeIssueJob({ mode: "follow-up", prNumber: 101, headSha: "head-101", mergeOnly: true, strictRefresh: true, strictBaseSha: "base-2" }));
+    await store.enqueueIssue(
+      makeIssueJob({
+        mode: "follow-up",
+        prNumber: 100,
+        headSha: "head-100",
+        mergeOnly: true,
+        strictRefresh: true,
+        strictBaseSha: "base-2",
+      })
+    );
+    await store.enqueueIssue(
+      makeIssueJob({
+        mode: "follow-up",
+        prNumber: 101,
+        headSha: "head-101",
+        mergeOnly: true,
+        strictRefresh: true,
+        strictBaseSha: "base-2",
+      })
+    );
     const inflight = await store.listInflight(10);
     expect(inflight.filter((r) => r.kind === "follow-up")).toHaveLength(2);
 
@@ -57,7 +74,15 @@ describePg("strict refresh pi persisted queue and slot", () => {
     // A stale generation for the same head cannot release the newer admission.
     const stale = await settleStrictSlotForWorkerOutcome({
       slots,
-      job: { owner: "kirmanak", repo: "demo", prNumber: 100, headSha: "head-100", strictRefresh: true, mergeOnly: true, strictBaseSha: "base-2" },
+      job: {
+        owner: "kirmanak",
+        repo: "demo",
+        prNumber: 100,
+        headSha: "head-100",
+        strictRefresh: true,
+        mergeOnly: true,
+        strictBaseSha: "base-2",
+      },
       status: "skipped",
       reason: "strict refresh: competing head update",
       expectedGeneration: gen + 100,

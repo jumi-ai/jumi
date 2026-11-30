@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { isStrictMergeOnlyFollowUpJob, processWorkerTick } from "../src/worker.ts";
+import type { IssueApi } from "../src/ports.ts";
 import { MemoryReviewJobStore } from "../src/review_jobs.ts";
 import { MemoryStrictRefreshSlotStore } from "../src/strict_refresh_queue.ts";
 import {
@@ -10,7 +10,7 @@ import {
   settleStrictSlotForCancelledJob,
   settleStrictSlotForWorkerOutcome,
 } from "../src/strict_refresh_terminal.ts";
-import type { IssueApi } from "../src/ports.ts";
+import { isStrictMergeOnlyFollowUpJob, processWorkerTick } from "../src/worker.ts";
 import { makeIssueApi } from "./fakes/forge.ts";
 import { makeIssueJob, makeWorkerConfig } from "./fixtures.ts";
 
@@ -221,7 +221,15 @@ describe("strict refresh pi dispatch", () => {
     const gen = (await slots.getSlot("o", "r", "main"))?.generation ?? 1;
     const released = await settleStrictSlotForWorkerOutcome({
       slots,
-      job: { owner: "o", repo: "r", prNumber: 100, headSha: "head-100", strictRefresh: true, mergeOnly: true, strictBaseSha: "base-2" },
+      job: {
+        owner: "o",
+        repo: "r",
+        prNumber: 100,
+        headSha: "head-100",
+        strictRefresh: true,
+        mergeOnly: true,
+        strictBaseSha: "base-2",
+      },
       status: "skipped",
       reason: "strict refresh: competing head update",
       expectedGeneration: gen,
@@ -245,7 +253,15 @@ describe("strict refresh pi dispatch", () => {
     });
     const stale = await settleStrictSlotForWorkerOutcome({
       slots,
-      job: { owner: "o", repo: "r", prNumber: 100, headSha: "head-100", strictRefresh: true, mergeOnly: true, strictBaseSha: "base-2" },
+      job: {
+        owner: "o",
+        repo: "r",
+        prNumber: 100,
+        headSha: "head-100",
+        strictRefresh: true,
+        mergeOnly: true,
+        strictBaseSha: "base-2",
+      },
       status: "skipped",
       reason: "strict refresh: branch writer busy; retry after writer finishes (claimed)",
       expectedGeneration: 9999,
@@ -312,7 +328,15 @@ describe("strict refresh pi dispatch", () => {
     for (const status of ["pushed", "no-changes"] as const) {
       const released = await settleStrictSlotForWorkerOutcome({
         slots,
-        job: { owner: "o", repo: "r", prNumber: 100, headSha: "head-100", strictRefresh: true, mergeOnly: true, strictBaseSha: "base-2" },
+        job: {
+          owner: "o",
+          repo: "r",
+          prNumber: 100,
+          headSha: "head-100",
+          strictRefresh: true,
+          mergeOnly: true,
+          strictBaseSha: "base-2",
+        },
         status,
         nowMs: 2000,
       });

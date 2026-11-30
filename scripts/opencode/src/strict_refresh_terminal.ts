@@ -246,8 +246,7 @@ export async function settleStrictSlotForWorkerRow(opts: {
   log?: (message: string) => void;
   nowMs?: number;
 }): Promise<boolean> {
-  const expectedGeneration =
-    typeof opts.row.payload?.generation === "number" ? opts.row.payload.generation : undefined;
+  const expectedGeneration = typeof opts.row.payload?.generation === "number" ? opts.row.payload.generation : undefined;
   return settleStrictSlotForWorkerOutcome({
     slots: opts.slots,
     job: {
