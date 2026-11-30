@@ -74,6 +74,7 @@ import {
 export { loadPiDeployment } from "./pi_runtime.ts";
 export type { PiDeployment };
 
+import { scheduleAutomergeForNewPr } from "./automerge.ts";
 import {
   buildCiMarkdown,
   CI_ABSENT_NOTE,
@@ -95,6 +96,7 @@ import { attributableToPr, baseForMarkdown } from "./ci_base.ts";
 import { stripSentinels } from "./claimed_worktree.ts";
 import type { ConflictResult } from "./conflict.ts";
 import type { FollowUpResult } from "./followup.ts";
+import type { ForgeKind } from "./forge.ts";
 import { upsertWorkerComment } from "./gitea_issues.ts";
 import type { ImplementResult } from "./implement.ts";
 import { PR_DESCRIPTION_FILE, type RemainingItem, resolveWorkerPrBody, workerPublishSecrets } from "./implement.ts";
@@ -361,6 +363,7 @@ export interface PiReviewJobOptions {
     automergeRepos?: readonly string[];
     trustedSenderLogins?: readonly string[];
     opencodeTimeoutMs?: number;
+    configRequiredOwners?: readonly string[] | Set<string> | Record<string, string | undefined> | undefined | null;
   };
   api: ReviewApi;
   logger?: (message: string) => void;
@@ -414,6 +417,36 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
     log(`${opts.owner}/${opts.repo}#${opts.prNumber} skipped: ${PR_AUTHOR_CANNOT_PUSH}`);
     await persistPi({ kind: "skip", reason: PR_AUTHOR_CANNOT_PUSH });
     return { status: "skipped", reason: PR_AUTHOR_CANNOT_PUSH };
+  }
+  // Owner file denies before any runner starts (absent/empty chain too).
+  // Head candidate first, then the default-branch state; never the head as
+  // policy. Failure status names the owner file, no runner runs, and no
+  // earlier green verdict is carried.
+  {
+    const { resolveOwnerReviewDenial } = await import("./owner_denial.ts");
+    const ownerDenied = await resolveOwnerReviewDenial(
+      opts.api,
+      opts.owner,
+      opts.repo,
+      opts.prNumber,
+      opts.headSha,
+      log,
+      opts.config.configRequiredOwners
+    );
+    if (ownerDenied) {
+      await persistPi({ kind: "skip", reason: ownerDenied });
+      try {
+        await opts.api.createCommitStatus(opts.owner, opts.repo, opts.headSha, {
+          state: "failure",
+          context: "jumi/opencode-review",
+          description: ownerDenied.slice(0, 140),
+          target_url: (pr as unknown as { html_url?: string }).html_url,
+        });
+      } catch (err) {
+        log(`owner status publish failed for ${opts.owner}/${opts.repo}#${opts.prNumber}: ${errorMessage(err)}`);
+      }
+      return { status: "skipped", reason: ownerDenied };
+    }
   }
   // Merge-conflict deferral (jumi#1099): a confirmed conflict skips the Pi
   // session even when CI is green or the no-CI fallback would otherwise run.
@@ -740,7 +773,7 @@ export interface PiWorkerJobOptions {
     botUsername: string;
     opencodeTimeoutMs?: number;
     /** Owners that must have a readable `<owner>/jumi-config` `.jumi.yml`. Unset means none. */
-    configRequiredOwners?: readonly string[] | undefined | null;
+    configRequiredOwners?: readonly string[] | Set<string> | Record<string, string | undefined> | undefined | null;
   };
   api: IssueApi;
   logger?: (message: string) => void;
@@ -752,6 +785,14 @@ export interface PiWorkerJobOptions {
   prevError?: string | null;
   save?: PiSave;
   seams?: PiJobSeams;
+  /** Deployment allowlist for forge-native auto-merge (mirrors legacy implement). Unset allows every repo. */
+  automergeRepos?: readonly string[];
+  /** Global auto-merge kill switch (default on). Off never schedules. */
+  automergeEnabled?: boolean;
+  /** Deployment trusted senders for the per-PR `automerge` label verdict. */
+  trustedSenderLogins?: readonly string[];
+  /** Forge kind for auto-merge (Gitea merge style vs GitHub auto-merge). Unset defaults to `gitea`. */
+  forgeKind?: ForgeKind;
 }
 
 function piWorkerPrompt(
@@ -1114,6 +1155,23 @@ export async function runPiWorkerJob(
   const intent: PiWorkerIntent =
     opts.kind === "implement" ? "implement" : opts.kind === "follow-up" ? "follow-up" : "conflict";
   const role: PiAttemptRole = intent;
+  // Owner denial precedes the route chain so an absent/empty chain still denies.
+  {
+    const { resolveOwnerWorkerDenial } = await import("./owner_denial.ts");
+    const denied = await resolveOwnerWorkerDenial(opts.api as never, opts.owner, log, opts.config.configRequiredOwners);
+    if (denied) {
+      await upsertWorkerComment(
+        opts.api,
+        opts.owner,
+        opts.repo,
+        opts.issueNumber,
+        opts.config.botUsername,
+        denied
+      ).catch(() => undefined);
+      await savePi({ kind: "skip", reason: denied });
+      return { status: "skipped", reason: denied };
+    }
+  }
 
   const names = piChainForJob(opts.deployment, opts.repoAllowed);
   if (names.length === 0) {
@@ -1744,12 +1802,36 @@ async function publishPiWorkerRelease(
         })
       : opts.prBody;
   if (opts.kind === "implement") {
+    const base = firstDefaultBranch ?? (await (opts.api as IssueApi).getRepo(opts.owner, opts.repo)).default_branch;
     const pr = await (opts.api as IssueApi).createPullRequest(opts.owner, opts.repo, {
       title: opts.title?.trim() || `jumi pi implement #${opts.issueNumber}`,
       body,
       head: release.branch,
-      base: firstDefaultBranch ?? (await (opts.api as IssueApi).getRepo(opts.owner, opts.repo)).default_branch,
+      base,
     });
+    // Same new-PR auto-merge policy as the legacy implement path: ask the
+    // forge to arm eligible PRs. A refusal stays visible through the
+    // scheduler's own sticky note and never fails the published PR.
+    try {
+      await scheduleAutomergeForNewPr({
+        api: opts.api as unknown as Parameters<typeof scheduleAutomergeForNewPr>[0]["api"],
+        forgeKind: opts.forgeKind ?? "gitea",
+        owner: opts.owner,
+        repo: opts.repo,
+        prNumber: pr.number,
+        baseBranch: base,
+        automergeRepos: opts.automergeRepos,
+        botUsername: opts.config.botUsername,
+        ...(opts.automergeEnabled !== undefined ? { automergeEnabled: opts.automergeEnabled } : {}),
+        ...(opts.trustedSenderLogins !== undefined ? { trustedSenderLogins: opts.trustedSenderLogins } : {}),
+        issueNumber: opts.issueNumber,
+        log: opts.log,
+      });
+    } catch (err) {
+      opts.log(
+        `pi implement automerge scheduling failed for ${opts.owner}/${opts.repo}#${pr.number}: ${errorMessage(err)}`
+      );
+    }
     await opts.savePi({
       kind: "markdown",
       markdown: body,

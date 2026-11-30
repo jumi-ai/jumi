@@ -46,6 +46,7 @@ import { reviewBudgetSetting } from "./repo_settings_keys/review_budget.ts";
 import { reviewCarrySetting } from "./repo_settings_keys/review_carry.ts";
 import { reviewDraftsSetting } from "./repo_settings_keys/review_drafts.ts";
 import { reviewExcludeSetting } from "./repo_settings_keys/review_exclude.ts";
+import { reviewLastSetting } from "./repo_settings_keys/review_last.ts";
 import { setupSetting } from "./repo_settings_keys/setup.ts";
 import { strictBranchRefreshSetting } from "./repo_settings_keys/strict_branch_refresh.ts";
 import { suggestionsHoldMergeSetting } from "./repo_settings_keys/suggestions_hold_merge.ts";
@@ -114,6 +115,7 @@ export const REPO_SETTINGS_REGISTRY = [
   reviewCarrySetting,
   reviewDraftsSetting,
   reviewExcludeSetting,
+  reviewLastSetting,
   setupSetting,
   strictBranchRefreshSetting,
   suggestionsHoldMergeSetting,

@@ -166,6 +166,8 @@ describePg("pi job settlement against real postgres", () => {
     const api = makeForgeApi({
       getPRFiles: async () => [makeFile({ filename: "src/demo.ts" })],
       listCommitStatuses: async () => [{ id: 1, context: "build", status: "success" }],
+      getRepoFile: async (_o: string, r: string) =>
+        r === "jumi-config" ? { found: true, content: "automerge: true\n" } : { found: false },
     });
     await store.enqueue(makeJob({ delivery: "pi-review-ok", headSha: "headsha", prNumber: 7 }));
     const ids = (await sql.unsafe(`SELECT id FROM review_jobs ORDER BY id`)) as Array<{ id: unknown }>;
@@ -239,6 +241,8 @@ describePg("pi job settlement against real postgres", () => {
     const api = makeForgeApi({
       getPRFiles: async () => [makeFile({ filename: "src/demo.ts" })],
       listCommitStatuses: async () => [{ id: 1, context: "build", status: "success" }],
+      getRepoFile: async (_o: string, r: string) =>
+        r === "jumi-config" ? { found: true, content: "automerge: true\n" } : { found: false },
     });
     await store.enqueue(makeJob({ delivery: "pi-review-missing", headSha: "headsha", prNumber: 7 }));
     const ids = (await sql.unsafe(`SELECT id FROM review_jobs ORDER BY id`)) as Array<{ id: unknown }>;
@@ -293,6 +297,8 @@ describePg("pi job settlement against real postgres", () => {
     const api = makeForgeApi({
       getPRFiles: async () => [makeFile({ filename: "src/demo.ts" })],
       listCommitStatuses: async () => [{ id: 1, context: "build", status: "success" }],
+      getRepoFile: async (_o: string, r: string) =>
+        r === "jumi-config" ? { found: true, content: "automerge: true\n" } : { found: false },
     });
     await store.enqueue(makeJob({ delivery: "pi-review-stale", headSha: "headsha", prNumber: 7 }));
     const ids = (await sql.unsafe(`SELECT id FROM review_jobs ORDER BY id`)) as Array<{ id: unknown }>;
@@ -358,6 +364,8 @@ describePg("pi job settlement against real postgres", () => {
       const retryApi = makeForgeApi({
         getPRFiles: async () => [makeFile({ filename: "src/demo.ts" })],
         listCommitStatuses: async () => [{ id: 1, context: "build", status: "success" }],
+        getRepoFile: async (_o: string, r: string) =>
+          r === "jumi-config" ? { found: true, content: "automerge: true\n" } : { found: false },
       });
       await withWorkspace(async (fresh) => {
         const retry = await runOneShotJob({

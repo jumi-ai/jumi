@@ -356,6 +356,7 @@ export async function runReviewJob(
       automergeRepos: config.automergeRepos,
       automergeEnabled: config.automergeEnabled,
       trustedSenderLogins: config.trustedSenderLogins,
+      configRequiredOwners: config.configRequiredOwners,
       home: config.home,
       ...(extras.skipLatches ? { skipLatches: extras.skipLatches } : {}),
       sanitizeOpenCodeEnv: true,
@@ -652,6 +653,24 @@ export function createFetchHandler(config: ServiceConfig, deps: FetchHandlerDeps
                     log: logger,
                     ...(strictSlots ? { slots: strictSlots } : {}),
                     ...(strictPending ? { hasPendingFollowUp: strictPending } : {}),
+                    // Review-last opt-in (issue #1100): legacy omission
+                    // resolves inside `shouldEnqueueStrictRefreshForPR`
+                    // from the default-branch `.jumi.yml`; see
+                    // `resolveReviewLastEnabled`.
+                    reviewLast: await (async () => {
+                      try {
+                        const { resolveReviewLastEnabled } = await import("./strict_refresh_review_last.ts");
+                        return await resolveReviewLastEnabled({
+                          api: deps.worker?.api as never,
+                          owner: strictOwner,
+                          repo: strictRepo,
+                          defaultBranch: payload.repository.default_branch,
+                          log: logger,
+                        });
+                      } catch {
+                        return false;
+                      }
+                    })(),
                   });
                   if (strictJob) {
                     const receivedAt = new Date().toISOString();
@@ -1174,6 +1193,7 @@ async function settleCiAbsent(
         automergeRepos: config.automergeRepos,
         trustedSenderLogins: config.trustedSenderLogins,
         opencodeTimeoutMs: config.opencodeTimeoutMs,
+        configRequiredOwners: (config as { configRequiredOwners?: readonly string[] }).configRequiredOwners,
       },
       api,
       logger,
@@ -1458,6 +1478,8 @@ export async function processEngineTick(
               automergeRepos: effectiveConfig.automergeRepos,
               trustedSenderLogins: effectiveConfig.trustedSenderLogins,
               opencodeTimeoutMs: effectiveConfig.opencodeTimeoutMs,
+              configRequiredOwners: (effectiveConfig as { configRequiredOwners?: readonly string[] })
+                .configRequiredOwners,
             },
             api,
             logger,
@@ -1965,6 +1987,7 @@ export async function startReviewer(config: ServiceConfig, deps: StartReviewerDe
               deploymentTrusted: config.trustedSenderLogins,
               deploymentIgnore: config.followupIgnoreLogins,
               deploymentBlocking: config.blockingQuestionAuthors,
+              configRequiredOwners: (config as { configRequiredOwners?: readonly string[] }).configRequiredOwners,
               reviewTrust: {
                 ...(config.webhookSecret ? { webhookSecret: config.webhookSecret } : {}),
                 forgeIdentity: config.forgeIdentity ?? defaultForgeIdentity(config.giteaUrl, config.botUsername),

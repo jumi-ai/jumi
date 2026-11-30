@@ -638,7 +638,8 @@ describe("review facts switch: hold settlement from typed entries", () => {
       resolvePullComment: async (_o: string, _r: string, id: number) => {
         resolvedIds.push(id);
       },
-      getRepoFile: async () => ({ found: false }),
+      getRepoFile: async (_o: string, r: string) =>
+        r === "jumi-config" ? { found: true, content: "automerge: true\n" } : { found: false },
       getCollaboratorPermission: async () => ({ permission: "write" }),
       listCommitStatuses: async () => [],
     } as never);

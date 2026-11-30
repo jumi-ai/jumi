@@ -83,8 +83,12 @@ async function runCarry(preset: ForgePreset, fixture: CarryFixture) {
       listCommitStatuses: async () => [{ id: 1, context: "build", status: "success" }],
       listCheckRuns: async () => [],
       listActionJobs: async () => [],
-      getRepoFile: async () =>
-        fixture.settingsContent !== undefined ? { found: true, content: fixture.settingsContent } : { found: false },
+      getRepoFile: async (_o: string, r: string) =>
+        r === "jumi-config"
+          ? { found: true, content: "automerge: true\n" }
+          : fixture.settingsContent !== undefined
+            ? { found: true, content: fixture.settingsContent }
+            : { found: false },
       createCommitStatus: async (_o, _r, _s, status) => {
         statuses.push(status);
         return status;

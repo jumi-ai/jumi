@@ -68,6 +68,7 @@ const examples: Record<string, { yaml: string; check: (s: any) => boolean }> = {
   },
   review_carry: { yaml: "review_carry: false\n", check: (s) => s.reviewCarry === false },
   review_drafts: { yaml: "review_drafts: true\n", check: (s) => s.reviewDrafts === true },
+  review_last: { yaml: "review_last: true\n", check: (s) => s.reviewLast === true },
   strict_branch_refresh: {
     yaml: "strict_branch_refresh: true\n",
     check: (s) => s.strictBranchRefresh === true,

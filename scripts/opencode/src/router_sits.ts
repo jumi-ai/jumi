@@ -1,7 +1,15 @@
+import * as MW from "./maintainer_wait_store.ts";
 import { sitForOwnedReason } from "./pr_decision.ts";
 import { isHeadSettingsFailureReason } from "./repo_settings.ts";
 import { createBunSqlClient, type SqlClient, wrapSqlError } from "./sql_client.ts";
 import { errorMessage } from "./util/error.ts";
+
+export {
+  clearMaintainerWaitBestEffort,
+  clearSettledMaintainerWaitBestEffort,
+  MAINTAINER_WAITS_SCHEMA_SQL,
+  rememberMaintainerWaitBestEffort,
+} from "./maintainer_wait_store.ts";
 
 /**
  * Why Jumi is sitting still for one pull or issue.
@@ -33,6 +41,7 @@ const ROUTER_SIT_REASONS = [
   "not-labeled",
   "conflict-ignored",
   "waiting-maintainer",
+  "shared-ci-wait",
   "push-unregistered",
 ] as const;
 
@@ -181,9 +190,8 @@ export function normalizeSitReason(reason: string | null | undefined): RouterSit
   if (text === "no held maintainer review") return undefined;
   if (text.startsWith("maintainer hold skipped")) return undefined;
   if (text === "failed to load pull request") return undefined;
-  // Shared CI failure: this PR waits for another open PR's fix to land.
-  // Boards as waiting (never stuck) so waiters read as `waiting on #N`.
-  if (text.startsWith("waiting on #")) return "waiting-maintainer";
+  // Shared CI waiter: distinct waiting sit so waiters never read as a maintainer question.
+  if (text.startsWith("waiting on #")) return "shared-ci-wait";
 
   // Push-confirmation exhaustion: Jumi pushed but the forge never registered it.
   if (text.startsWith("forge did not register push ")) return "push-unregistered";
@@ -198,7 +206,7 @@ export function normalizeSitReason(reason: string | null | undefined): RouterSit
   return undefined;
 }
 
-export interface RouterSitStore {
+export interface RouterSitStore extends MW.MaintainerWaitMethods {
   migrate(): Promise<void>;
   remember(owner: string, repo: string, number: number, reason: RouterSitReason): Promise<void>;
   clear(owner: string, repo: string, number: number): Promise<void>;
@@ -244,9 +252,12 @@ CREATE TABLE IF NOT EXISTS closed_pulls (
 export class MemoryRouterSitStore implements RouterSitStore {
   private readonly rows = new Map<string, RouterSitRecord>();
   private readonly closed = new Map<string, ClosedPullRecord>();
+  private readonly maintainerWaits = new Map<string, MW.MaintainerWaitRecord>();
 
   private key(owner: string, repo: string, number: number): string {
-    return `${owner}/${repo}#${number}`;
+    // Forge logins are case-insensitive: `Acme/Demo#892` and `acme/demo#892`
+    // share one entry, matching `maintainerWaitKey`/`boardWaitKey`.
+    return `${owner.toLowerCase()}/${repo.toLowerCase()}#${number}`;
   }
 
   async migrate(): Promise<void> {}
@@ -288,6 +299,28 @@ export class MemoryRouterSitStore implements RouterSitStore {
   async listClosedPulls(): Promise<ClosedPullRecord[]> {
     return capSitList([...this.closed.values()].map((row) => ({ ...row })));
   }
+
+  async rememberMaintainerWait(
+    owner: string,
+    repo: string,
+    prNumber: number,
+    headSha?: string,
+    decidedAtMs?: number
+  ): Promise<void> {
+    MW.memoryRememberMaintainerWait(this.maintainerWaits, owner, repo, prNumber, headSha, decidedAtMs);
+  }
+
+  async clearMaintainerWait(owner: string, repo: string, prNumber: number): Promise<void> {
+    MW.memoryClearMaintainerWait(this.maintainerWaits, owner, repo, prNumber);
+  }
+
+  async getMaintainerWait(owner: string, repo: string, prNumber: number): Promise<MW.MaintainerWaitRecord | undefined> {
+    return MW.memoryGetMaintainerWait(this.maintainerWaits, owner, repo, prNumber);
+  }
+
+  async listMaintainerWaits(): Promise<MW.MaintainerWaitRecord[]> {
+    return MW.memoryListMaintainerWaits(this.maintainerWaits);
+  }
 }
 
 function num(value: unknown): number {
@@ -323,6 +356,7 @@ export class PgRouterSitStore implements RouterSitStore {
     try {
       await this.sql.unsafe(ROUTER_SITS_SCHEMA_SQL);
       await this.sql.unsafe(CLOSED_PULLS_SCHEMA_SQL);
+      await this.sql.unsafe(MW.MAINTAINER_WAITS_SCHEMA_SQL);
     } catch (err) {
       wrapSqlError(err);
     }
@@ -331,26 +365,15 @@ export class PgRouterSitStore implements RouterSitStore {
   async remember(owner: string, repo: string, number: number, reason: RouterSitReason): Promise<void> {
     if (!isKickableSitReason(reason)) return;
     if (!owner || !repo || !Number.isFinite(number)) return;
-    try {
-      await this.sql.unsafe(
-        `INSERT INTO router_sits (owner, repo, number, reason, decided_at, updated_at)
-         VALUES ($1, $2, $3, $4, NOW(), NOW())
-         ON CONFLICT (owner, repo, number)
-         DO UPDATE SET reason = EXCLUDED.reason, decided_at = NOW(), updated_at = NOW()`,
-        [owner, repo, number, reason]
-      );
-    } catch (err) {
-      wrapSqlError(err);
-    }
+    await MW.pgRememberSitRow(this.sql, owner, repo, number, reason);
   }
 
   async clear(owner: string, repo: string, number: number): Promise<void> {
     try {
-      await this.sql.unsafe(`DELETE FROM router_sits WHERE owner = $1 AND repo = $2 AND number = $3`, [
-        owner,
-        repo,
-        number,
-      ]);
+      await this.sql.unsafe(
+        `DELETE FROM router_sits WHERE LOWER(owner) = LOWER($1) AND LOWER(repo) = LOWER($2) AND number = $3`,
+        [owner, repo, number]
+      );
     } catch (err) {
       wrapSqlError(err);
     }
@@ -367,7 +390,7 @@ export class PgRouterSitStore implements RouterSitStore {
         updated_at: unknown;
       }>(
         await this.sql.unsafe(
-          `SELECT owner, repo, number, reason, decided_at, updated_at FROM router_sits WHERE owner = $1 AND repo = $2 AND number = $3`,
+          `SELECT owner, repo, number, reason, decided_at, updated_at FROM router_sits WHERE LOWER(owner) = LOWER($1) AND LOWER(repo) = LOWER($2) AND number = $3 LIMIT 1`,
           [owner, repo, number]
         )
       );
@@ -415,7 +438,9 @@ export class PgRouterSitStore implements RouterSitStore {
           updatedAt: epoch(row.updated_at),
         });
       }
-      return out;
+      // Legacy cross-case duplicates collapse to one folded entry, matching
+      // the single entry Memory keeps for the same pair.
+      return capSitList(MW.dedupeByKey(out, (row) => MW.foldedLedgerKey(row.owner, row.repo, row.number)));
     } catch (err) {
       wrapSqlError(err);
     }
@@ -423,26 +448,15 @@ export class PgRouterSitStore implements RouterSitStore {
 
   async markPullClosed(owner: string, repo: string, number: number): Promise<void> {
     if (!owner || !repo || !Number.isFinite(number)) return;
-    try {
-      await this.sql.unsafe(
-        `INSERT INTO closed_pulls (owner, repo, number, closed_at)
-         VALUES ($1, $2, $3, NOW())
-         ON CONFLICT (owner, repo, number)
-         DO UPDATE SET closed_at = NOW()`,
-        [owner, repo, number]
-      );
-    } catch (err) {
-      wrapSqlError(err);
-    }
+    await MW.pgMarkPullClosedRow(this.sql, owner, repo, number);
   }
 
   async clearPullClosed(owner: string, repo: string, number: number): Promise<void> {
     try {
-      await this.sql.unsafe(`DELETE FROM closed_pulls WHERE owner = $1 AND repo = $2 AND number = $3`, [
-        owner,
-        repo,
-        number,
-      ]);
+      await this.sql.unsafe(
+        `DELETE FROM closed_pulls WHERE LOWER(owner) = LOWER($1) AND LOWER(repo) = LOWER($2) AND number = $3`,
+        [owner, repo, number]
+      );
     } catch (err) {
       wrapSqlError(err);
     }
@@ -452,11 +466,10 @@ export class PgRouterSitStore implements RouterSitStore {
     if (!owner || !repo || !Number.isFinite(number)) return false;
     try {
       const rows = asRows<{ one: unknown }>(
-        await this.sql.unsafe(`SELECT 1 AS one FROM closed_pulls WHERE owner = $1 AND repo = $2 AND number = $3`, [
-          owner,
-          repo,
-          number,
-        ])
+        await this.sql.unsafe(
+          `SELECT 1 AS one FROM closed_pulls WHERE LOWER(owner) = LOWER($1) AND LOWER(repo) = LOWER($2) AND number = $3 LIMIT 1`,
+          [owner, repo, number]
+        )
       );
       return rows.length > 0;
     } catch (err) {
@@ -471,10 +484,39 @@ export class PgRouterSitStore implements RouterSitStore {
           `SELECT owner, repo, number FROM closed_pulls ORDER BY owner ASC, repo ASC, number ASC LIMIT ${ROUTER_SIT_LIST_LIMIT}`
         )
       );
-      return rows.map((row) => ({ owner: String(row.owner), repo: String(row.repo), number: num(row.number) }));
+      // Legacy cross-case duplicates collapse to one folded entry, matching
+      // the single entry Memory keeps for the same pair.
+      return capSitList(
+        MW.dedupeByKey(
+          rows.map((row) => ({ owner: String(row.owner), repo: String(row.repo), number: num(row.number) })),
+          (row) => MW.foldedLedgerKey(row.owner, row.repo, row.number)
+        )
+      );
     } catch (err) {
       wrapSqlError(err);
     }
+  }
+
+  async rememberMaintainerWait(
+    owner: string,
+    repo: string,
+    prNumber: number,
+    headSha?: string,
+    decidedAtMs?: number
+  ): Promise<void> {
+    await MW.pgRememberMaintainerWait(this.sql, owner, repo, prNumber, headSha, decidedAtMs);
+  }
+
+  async clearMaintainerWait(owner: string, repo: string, prNumber: number): Promise<void> {
+    await MW.pgClearMaintainerWait(this.sql, owner, repo, prNumber);
+  }
+
+  async getMaintainerWait(owner: string, repo: string, prNumber: number): Promise<MW.MaintainerWaitRecord | undefined> {
+    return MW.pgGetMaintainerWait(this.sql, owner, repo, prNumber);
+  }
+
+  async listMaintainerWaits(): Promise<MW.MaintainerWaitRecord[]> {
+    return MW.pgListMaintainerWaits(this.sql);
   }
 }
 

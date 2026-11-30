@@ -255,7 +255,8 @@ describe("settleFollowUpHold resolves held threads", () => {
         statuses.push(status as never);
         return status;
       },
-      getRepoFile: async () => ({ found: false }),
+      getRepoFile: async (_o: string, r: string) =>
+        r === "jumi-config" ? { found: true, content: "automerge: true\n" } : { found: false },
       getCollaboratorPermission: async () => ({ permission: "write" }),
       listCommitStatuses: async () => [],
       resolvePullComment: async (_o: string, _r: string, commentId: number) => {
@@ -342,7 +343,8 @@ describe("settleFollowUpHold resolves held threads", () => {
         statuses.push(status as never);
         return status;
       },
-      getRepoFile: async () => ({ found: false }),
+      getRepoFile: async (_o: string, r: string) =>
+        r === "jumi-config" ? { found: true, content: "automerge: true\n" } : { found: false },
       getCollaboratorPermission: async () => ({ permission: "write" }),
       listCommitStatuses: async () => [],
       resolvePullComment: async (_o: string, _r: string, commentId: number) => {
@@ -406,7 +408,8 @@ describe("settleFollowUpHold resolves held threads", () => {
         statuses.push(status as never);
         return status;
       },
-      getRepoFile: async () => ({ found: false }),
+      getRepoFile: async (_o: string, r: string) =>
+        r === "jumi-config" ? { found: true, content: "automerge: true\n" } : { found: false },
       getCollaboratorPermission: async () => ({ permission: "write" }),
       listCommitStatuses: async () => [],
       resolvePullComment: async (_o: string, _r: string, commentId: number) => {
@@ -450,7 +453,8 @@ describe("settleFollowUpHold resolves held threads", () => {
         statuses.push(status as never);
         return status;
       },
-      getRepoFile: async () => ({ found: false }),
+      getRepoFile: async (_o: string, r: string) =>
+        r === "jumi-config" ? { found: true, content: "automerge: true\n" } : { found: false },
       getCollaboratorPermission: async () => ({ permission: "write" }),
       listCommitStatuses: async () => [
         { context: "jumi/opencode-review", state: "success", description: "No blocking issues" } as never,
@@ -528,7 +532,8 @@ describe("tryReleaseMaintainerHold resolves held threads", () => {
         statuses.push(status as never);
         return status;
       },
-      getRepoFile: async () => ({ found: false }),
+      getRepoFile: async (_o: string, r: string) =>
+        r === "jumi-config" ? { found: true, content: "automerge: true\n" } : { found: false },
       getCollaboratorPermission: async () => ({ permission: "write" }),
       resolvePullComment: async (_o: string, _r: string, commentId: number) => {
         resolvedIds.push(commentId);

@@ -799,6 +799,22 @@ export async function handleGithubWebhookEvent(
                   deps.worker?.review,
                   deps.review
                 );
+                // Review-last opt-in (issue #1100): thread the
+                // default-branch `.jumi.yml` flag so admission skips the
+                // green verdict in this mode.
+                let strictReviewLast = false;
+                try {
+                  const { resolveReviewLastEnabled } = await import("./strict_refresh_review_last.ts");
+                  strictReviewLast = await resolveReviewLastEnabled({
+                    api: deps.worker.api as never,
+                    owner: strictOwner,
+                    repo: strictRepo,
+                    defaultBranch: payload.repository.default_branch,
+                    log: logger,
+                  });
+                } catch {
+                  strictReviewLast = false;
+                }
                 const strictJob = await shouldEnqueueStrictRefreshForPR({
                   pr: fullPr,
                   owner: strictOwner,
@@ -811,6 +827,7 @@ export async function handleGithubWebhookEvent(
                   log: logger,
                   ...(strictSlots ? { slots: strictSlots } : {}),
                   ...(strictPending ? { hasPendingFollowUp: strictPending } : {}),
+                  reviewLast: strictReviewLast,
                 });
                 if (strictJob) {
                   const receivedAt = new Date().toISOString();
@@ -975,6 +992,13 @@ export async function handleGithubWebhookEvent(
     }
     if (deps.worker && (action === "labeled" || action === "unlabeled")) {
       const admission = automergeAdmissionFor(deps.worker, rawBody, "github", delivery, opts);
+      let labelSlots: import("./strict_refresh_queue.ts").StrictRefreshSlotStore | undefined;
+      try {
+        const { strictSlotsFor } = await import("./strict_refresh_queue.ts");
+        labelSlots = strictSlotsFor(deps);
+      } catch {
+        labelSlots = undefined;
+      }
       try {
         const { tryHandleAutomergeLabelEvent } = await import("./automerge_webhook.ts");
         const automergeHandled = await tryHandleAutomergeLabelEvent({
@@ -988,6 +1012,7 @@ export async function handleGithubWebhookEvent(
           api: deps.worker.api,
           log: logger,
           ...(admission ? { ...admission } : {}),
+          strictRefreshSlots: labelSlots,
         });
         if (automergeHandled.handled) return json(202, { queued: false, reason: automergeHandled.reason });
       } catch (err) {
@@ -1314,6 +1339,24 @@ export async function handleGithubWebhookEvent(
           pushOwner && pushRepo
             ? strictPendingFollowUpChecker(pushOwner, pushRepo, deps.worker?.review, deps.review)
             : undefined;
+        // Review-last opt-in (issue #1100): resolve the default-branch
+        // `.jumi.yml` here and thread it to admission so an eligible behind
+        // PR without a green old-head review still earns its turn.
+        let strictReviewLast = false;
+        try {
+          const { resolveReviewLastEnabled } = await import("./strict_refresh_review_last.ts");
+          if (pushOwner && pushRepo) {
+            strictReviewLast = await resolveReviewLastEnabled({
+              api: deps.worker.api as never,
+              owner: pushOwner,
+              repo: pushRepo,
+              defaultBranch: payload.repository?.default_branch ?? "",
+              log: logger,
+            });
+          }
+        } catch {
+          strictReviewLast = false;
+        }
         const strict = await shouldEnqueueStrictRefreshOnPush(
           payload,
           policy,
@@ -1321,7 +1364,8 @@ export async function handleGithubWebhookEvent(
           logger,
           strictSlots,
           undefined,
-          strictPending
+          strictPending,
+          strictReviewLast
         );
         for (const partial of strict.jobs) {
           const job: IssueJob = {

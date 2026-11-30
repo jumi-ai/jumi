@@ -156,9 +156,9 @@ describe("review_exclude end to end", () => {
             makeFile({ filename: ".jumi.yml", patch: "added review_exclude" }),
             makeFile({ filename: "src/app.ts", patch: "APP_PATCH_BODY" }),
           ],
-          getRepoFile: async (_o, _r, _p, ref) => {
+          getRepoFile: async (_o: string, r: string, _p: string, ref: string) => {
             refs.push(ref);
-            return { found: false };
+            return r === "jumi-config" ? { found: true, content: "automerge: true\n" } : { found: false };
           },
         }),
         openCodeRunner: async () => {

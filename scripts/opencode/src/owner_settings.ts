@@ -10,9 +10,9 @@ import { errorMessage } from "./util/error.ts";
  * First slice of an owner-level settings layer modelled on Renovate's
  * inherited org config (`<org>/renovate-config`, ranked below repository
  * config). This slice reads and validates the owner file and records its
- * state. Later slices make jobs act on it: in this release jobs only log
- * the owner state next to the existing settings diagnostic and otherwise
- * behave exactly as today.
+ * state. Jobs log the owner state next to the existing settings diagnostic;
+ * the denial layer (`owner_denial.ts`) stops review and worker runs when the
+ * owner file is invalid, unreadable, or missing for a required owner.
  *
  * Location: for a repository `<owner>/<repo>`, the owner file is `.jumi.yml`
  * on the default branch of `<owner>/jumi-config`. That is the config
@@ -137,7 +137,7 @@ export function isTransientOwnerError(err: unknown): boolean {
   return false;
 }
 
-async function withOwnerRetry<T>(op: () => Promise<T>): Promise<T> {
+export async function withOwnerRetry<T>(op: () => Promise<T>): Promise<T> {
   try {
     return await op();
   } catch (err) {
@@ -319,9 +319,10 @@ export async function resolveOwnerSnapshot(
 /**
  * Single-read helper for jobs in `<owner>/jumi-config` itself: the same
  * default-branch content serves the existing repository decision and the
- * owner diagnostic. The repository load keeps allowing owner-forbidden keys
- * while the owner diagnostic rejects them, so an owner-only validation
- * error (for example a `setup` key) changes only the diagnostic.
+ * owner denial check. The repository load keeps allowing owner-forbidden keys
+ * while the owner load rejects them, so an owner-only validation
+ * error (for example a `setup` key) is valid as the repository file but
+ * invalid as the owner file and still denies review and worker runs.
  *
  * Returns the shared ref plus both loads derived from the same text. Never
  * throws: unreadable content maps to an unreadable owner and a missing
