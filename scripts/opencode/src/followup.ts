@@ -2345,6 +2345,7 @@ export async function implementFollowUp(
         followupIgnoreLogins: opts.followupIgnoreLogins,
         trustedSenderLogins: opts.trustedSenderLogins,
         ignoreConflictsLabel: opts.ignoreConflictsLabel,
+        configRequiredOwners: opts.configRequiredOwners,
       },
       settings: settingsSnapshot,
       skipLatches: latches,

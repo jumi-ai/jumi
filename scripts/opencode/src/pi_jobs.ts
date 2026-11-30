@@ -719,6 +719,8 @@ export interface PiWorkerJobOptions {
     giteaToken: string;
     botUsername: string;
     opencodeTimeoutMs?: number;
+    /** Owners that must have a readable `<owner>/jumi-config` `.jumi.yml`. Unset means none. */
+    configRequiredOwners?: readonly string[] | undefined | null;
   };
   api: IssueApi;
   logger?: (message: string) => void;
@@ -878,7 +880,11 @@ async function loadPiFollowUpFeedback(
         botUsername: opts.config.botUsername,
         home: opts.config.home,
         defaultBranch,
-        deployment: { maxFollowupRounds: 3, maxConflictRounds: 3 },
+        deployment: {
+          maxFollowupRounds: 3,
+          maxConflictRounds: 3,
+          configRequiredOwners: opts.config.configRequiredOwners,
+        },
         skipLatches,
       },
       { api: opts.api as unknown as never, log }

@@ -109,6 +109,7 @@ interface PrSnapshotDeployment {
   followupIgnoreLogins?: readonly string[] | undefined | null;
   trustedSenderLogins?: readonly string[] | undefined | null;
   ignoreConflictsLabel?: string | undefined | null;
+  configRequiredOwners?: readonly string[] | undefined | null;
 }
 
 export interface PrSnapshotOpts {
@@ -253,6 +254,7 @@ export async function buildFollowUpSnapshot(opts: PrSnapshotOpts, deps: PrSnapsh
     ownerSnapshot = await resolveOwnerSnapshot(api, opts.owner, {
       log,
       diagExtra: { decision: "follow-up", repo: opts.repo },
+      requiredOwners: opts.deployment.configRequiredOwners ?? [],
     });
   } catch (err) {
     ownerSnapshot = { state: "unreadable", error: errorMessage(err) };
