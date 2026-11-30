@@ -3,7 +3,7 @@ import { isWipOrDraft } from "./gitea_issues.ts";
 import { effectiveTrustedSenderLoginsWithOwner, loadOwnerTrustedSenders } from "./owner_trust.ts";
 import { hasTrustedSenders, isListedLogin, senderCanSteer } from "./permissions.ts";
 import { fallbackPolicyDeployment, resolveRepoPolicy } from "./repo_policy.ts";
-import { effectivePickupLabel } from "./repo_settings.ts";
+import { effectivePickupLabel, isOwnerFileUnreadableError } from "./repo_settings.ts";
 import { upsertStickyComment } from "./sticky_comment.ts";
 import { errorMessage } from "./util/error.ts";
 
@@ -174,6 +174,7 @@ async function loadTakeoverRepoPolicy(
     };
   } catch (err) {
     log(`takeover settings unreadable for ${owner}/${repo}: ${errorMessage(err)}`);
+    if (isOwnerFileUnreadableError(err)) return { authors: [], effectiveTrusted: [], pickupLabel: "jumi" };
     return fallback;
   }
 }

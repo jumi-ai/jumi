@@ -82,6 +82,7 @@ import {
   compileReviewExcludePatterns,
   effectiveReviewBudget,
   effectiveSuggestionCap,
+  isOwnerFileUnreadableError,
   isMaintainerQuestionsHoldEnabled,
   isReviewCarryEnabled,
   isReviewDraftsEnabled,
@@ -1612,6 +1613,8 @@ export async function invalidHeadSettingsFailure(opts: {
     ).load;
   } catch (err) {
     opts.log(`settings head unreadable for ${opts.owner}/${opts.repo}@${opts.headSha}: ${errorMessage(err)}`);
+    if (isOwnerFileUnreadableError(err))
+      return `${REPO_SETTINGS_PATH} is invalid: owner file ".jumi.yml" unreadable: ${errorMessage(err)}`;
     return undefined;
   }
   if (settings.state === "invalid") return `${REPO_SETTINGS_PATH} is invalid: ${settings.error}`;
@@ -1784,7 +1787,14 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
           );
           return result;
         }
-      } catch {
+      } catch (holdErr) {
+        if (isOwnerFileUnreadableError(holdErr)) {
+          holdTrusted = [];
+          settingsForHold = {
+            state: "invalid",
+            error: `owner file ".jumi.yml" unreadable: ${errorMessage(holdErr)}`,
+          };
+        }
         if (isWipOrDraft(pr)) {
           const result: ReviewResult = { status: "skipped", reason: "draft or WIP pull request" };
           const { state, description } = statusForResult(result);
@@ -1806,8 +1816,16 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
       await postReviewStatus(forgeApi, opts.owner, opts.repo, opts.expectedHeadSha, state, description, pr.html_url);
       return result;
     }
-  } catch {
-    // Fail-open: the deployer list still applies.
+  } catch (outerErr) {
+    // Fail-open: the deployer list still applies, except an owner-file lookup
+    // error which denies instead so a 500/429 never widens access.
+    if (isOwnerFileUnreadableError(outerErr)) {
+      holdTrusted = [];
+      settingsForHold = {
+        state: "invalid",
+        error: `owner file ".jumi.yml" unreadable: ${errorMessage(outerErr)}`,
+      };
+    }
     if (isWipOrDraft(pr)) {
       const result: ReviewResult = { status: "skipped", reason: "draft or WIP pull request" };
       const { state, description } = statusForResult(result);

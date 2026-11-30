@@ -23,6 +23,7 @@ import {
   DEFAULT_AUTOMERGE_LABEL,
   DEFAULT_NO_AUTOMERGE_LABEL,
   effectiveTrustedSenderLogins,
+  isOwnerFileUnreadableError,
   isRepoUnreadableMergedLoad,
   partitionReviewExcludedFiles,
   prTouchesRepoSettings,
@@ -633,7 +634,9 @@ export async function scheduleAutomergeForNewPr(
     effectiveTrusted = policy.trustedSenderLogins;
   } catch (err) {
     log(`automerge settings unreadable for ${input.owner}/${input.repo}#${input.prNumber}: ${errorMessage(err)}`);
-    try {
+    if (isOwnerFileUnreadableError(err)) {
+      effectiveTrusted = [];
+    } else try {
       const ownerTrusted = await loadOwnerTrustedSenders(api as never, input.owner, log);
       effectiveTrusted = effectiveTrustedSenderLoginsWithOwner(
         input.trustedSenderLogins,

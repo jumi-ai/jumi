@@ -553,6 +553,56 @@ describe("owner inheritance registry", () => {
     expect(await settings.loadEffectiveTrustedSenderLogins(repoApi as any, "o", "r", "main", ["alice"])).toEqual([
       "alice",
     ]);
+    // Deny details: snapshot and default-branch loads surface an owner-named
+    // invalid load (mode off, nobody trusted, CI required, no retitle, no
+    // strict refresh); the remaining effective readers rethrow instead of
+    // falling back to deployment-only values.
+    const denySnap = settings.failOpenLoadFromSnapshot({ state: "threw", error: boom });
+    expect(denySnap.state).toBe("invalid");
+    if (denySnap.state === "invalid") expect(denySnap.error).toContain("owner file");
+    expect(settings.repoMode(denySnap)).toBe("off");
+    expect(settings.effectiveCiGateWait(denySnap)).toBe("required");
+    expect(settings.isRetitleAdoptedPrsEnabled(denySnap)).toBe(false);
+    expect(settings.isStrictBranchRefreshEnabled(denySnap)).toBe(false);
+    const branchLoad = await settings.loadDefaultBranchSettings(api as any, "o", "r", "main");
+    expect(branchLoad.load.state).toBe("invalid");
+    if (branchLoad.load.state === "invalid") expect(branchLoad.load.error).toContain("owner file");
+    await expect(settings.loadReviewDraftsEnabled(api as any, "o", "r", "main")).rejects.toBe(boom);
+    await expect(
+      settings.loadEffectiveBlockingQuestionAuthors(api as any, "o", "r", "main", [])
+    ).rejects.toBe(boom);
+    await expect(
+      settings.loadEffectiveFollowupIgnoreLogins(api as any, "o", "r", "main", [])
+    ).rejects.toBe(boom);
+    await expect(
+      settings.loadEffectiveIgnoreConflictsLabel(api as any, "o", "r", "main", "lbl")
+    ).rejects.toBe(boom);
+    await expect(settings.loadEffectivePickupLabel(api as any, "o", "r", "main")).rejects.toBe(boom);
+    await expect(settings.loadRepoConventions(api as any, "o", "r", "main")).rejects.toBe(boom);
+    expect(await settings.resolveRepoMode(api as any, "o", "r")).toBe("off");
+    await expect(
+      settings.applyRepoChain({
+        api: api as any,
+        owner: "o",
+        repo: "r",
+        defaultBranch: "main",
+        chain: [{ name: "primary" }],
+        publish: async () => {},
+      })
+    ).rejects.toBe(boom);
+    // Head validation fails closed on an owner lookup error.
+    const headFailure = await invalidHeadSettingsFailure({
+      api: api as any,
+      owner: "o",
+      repo: "r",
+      prNumber: 7,
+      headSha: "main",
+      baseBranch: "main",
+      changedFiles: [{ filename: ".jumi.yml" }],
+      log: () => {},
+    } as any);
+    expect(headFailure).toContain(".jumi.yml is invalid:");
+    expect(headFailure).toContain("owner file");
   });
 
   test("missing getRepo fails closed instead of skipping owner inheritance", async () => {
