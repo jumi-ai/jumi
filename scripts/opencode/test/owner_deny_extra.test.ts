@@ -122,7 +122,7 @@ describe("owner queued then broken and recovery", () => {
         botUsername: "jumi",
         workspacePreparer: async () => undefined,
         logger: () => undefined,
-        chain: undefined as never,
+        chain: chain() as never,
         openCodeRunner: async () => ({ status: "ok" }),
       } as never);
       expect(result.reason ?? "").not.toContain("jumi-config/.jumi.yml");
