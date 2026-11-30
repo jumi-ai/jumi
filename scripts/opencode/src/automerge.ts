@@ -1023,9 +1023,10 @@ export async function scheduleAutomergeForPr(input: ScheduleAutomergeInput): Pro
   }
   let forcedByLabel = false;
   if (hasAutomerge) {
-    // Repository `trusted_senders` replaces the owner list (wider or
-    // narrower); the deployment list caps the file list. The same settings
-    // read that named the labels supplies the effective trust list.
+    // Repository `trusted_senders` replaces the owner list (wider or narrower);
+    // `additional_trusted_senders` adds to the base, then the deployment list
+    // caps the combination. The same settings read that named the labels
+    // supplies the effective trust list.
     const effectiveTrusted = policyTrusted;
     const verdict = await isAutomergeLabelAdmitted({
       api,

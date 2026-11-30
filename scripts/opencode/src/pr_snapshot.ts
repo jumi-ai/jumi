@@ -23,7 +23,11 @@ import {
   isLeftToAuthor,
   leaveConflictsAuthorReason,
 } from "./ignore_conflicts.ts";
-import { resolveEffectiveTrustedSenderLogins } from "./owner_settings.ts";
+import {
+  effectiveTrustedSenderLoginsWithOwner,
+  resolveEffectiveTrustedSenderLogins,
+} from "./owner_settings.ts";
+import type { OwnerSnapshot } from "./owner_settings.ts";
 import type { Comment, Pull } from "./ports.ts";
 import type { CloserSnapshot, PrDecisionSnapshot } from "./pr_decision.ts";
 import {
@@ -108,6 +112,7 @@ interface PrSnapshotDeployment {
   followupIgnoreLogins?: readonly string[] | undefined | null;
   trustedSenderLogins?: readonly string[] | undefined | null;
   ignoreConflictsLabel?: string | undefined | null;
+  configRequiredOwners?: readonly string[] | undefined | null;
 }
 
 export interface PrSnapshotOpts {
@@ -139,6 +144,8 @@ export interface PrSnapshot {
   pr: PrSnapshotPr;
   trigger: PrSnapshotTrigger | undefined;
   settings: SettingsSnapshot;
+  /** Owner-level snapshot for `<owner>/jumi-config` (slice 1: logged, not acted on). */
+  ownerSnapshot?: OwnerSnapshot | undefined;
   policy: PrSnapshotPolicy;
   lists: PrSnapshotLists;
   ciGateWait: CiGateWait;
@@ -239,6 +246,22 @@ export async function buildFollowUpSnapshot(opts: PrSnapshotOpts, deps: PrSnapsh
       );
     }
   }
+  // Owner-level snapshot for this decision (slice 1: logged next to the
+  // repository diagnostic, never acted on). Best-effort: never throws and
+  // never changes the decision. One branch lookup plus one content read on
+  // success; fakes without a file-read capability resolve to unreadable
+  // without extra reads so existing single-read tests keep passing.
+  let ownerSnapshot: OwnerSnapshot = { state: "unreadable", error: "no file-read capability" };
+  try {
+    const { resolveOwnerSnapshot } = await import("./owner_settings.ts");
+    ownerSnapshot = await resolveOwnerSnapshot(api, opts.owner, {
+      log,
+      diagExtra: { decision: "follow-up", repo: opts.repo },
+      requiredOwners: opts.deployment.configRequiredOwners ?? [],
+    });
+  } catch (err) {
+    ownerSnapshot = { state: "unreadable", error: errorMessage(err) };
+  }
   const failOpen = failOpenLoadFromSnapshot(settings);
   const policy: PrSnapshotPolicy = {
     maxFollowupRounds: effectiveFollowupRounds(opts.deployment.maxFollowupRounds, failOpen),
@@ -246,15 +269,21 @@ export async function buildFollowUpSnapshot(opts: PrSnapshotOpts, deps: PrSnapsh
     followupOnSuggestions: isSuggestionFollowupEnabled(failOpen),
     followupOnRisks: isRiskFollowupEnabled(failOpen),
   };
+  // Reuse the owner snapshot just loaded for the diagnostic: its valid list
+  // is the owner default, so the trusted list needs no second owner read.
+  const ownerTrustedForLists =
+    ownerSnapshot.state === "valid"
+      ? ((ownerSnapshot as unknown as Record<string, unknown>).trustedSenders as readonly string[] | undefined) ??
+        ((ownerSnapshot as unknown as Record<string, unknown>).trusted_senders as readonly string[] | undefined)
+      : undefined;
   const lists: PrSnapshotLists = {
     blockingAuthors: effectiveBlockingQuestionAuthors(opts.deployment.blockingQuestionAuthors, failOpen),
     followupIgnore: effectiveFollowupIgnoreLogins(opts.deployment.followupIgnoreLogins, failOpen),
-    trusted: await resolveEffectiveTrustedSenderLogins(
-      api as never,
-      opts.owner,
-      opts.repo,
+    trusted: effectiveTrustedSenderLoginsWithOwner(
       opts.deployment.trustedSenderLogins,
-      failOpen
+      failOpen,
+      ownerTrustedForLists,
+      log
     ),
     ignoreLabel: effectiveIgnoreConflictsLabel(opts.deployment.ignoreConflictsLabel, failOpen),
     ignoreAuthors: ignoreConflictsAuthorsFromSnapshot(settings),
@@ -520,6 +549,7 @@ export async function buildFollowUpSnapshot(opts: PrSnapshotOpts, deps: PrSnapsh
     pr: prToSnapshotPr(opts.pr),
     trigger: triggerToSnapshot(opts.job),
     settings,
+    ownerSnapshot,
     policy,
     lists,
     ciGateWait,

@@ -38,6 +38,8 @@ export interface WorkerConfig {
   ignoreConflictsLabel: string;
   blockingQuestionAuthors: string[];
   automergeRepos: string[];
+  /** Owners that must have a readable `<owner>/jumi-config` `.jumi.yml`. Unset means none. In this release it only classifies a missing file as unreadable; enforcement ships with the denial slices. */
+  configRequiredOwners: string[];
   /** Global auto-merge kill switch. Unset defaults to on; `false` disables every schedule. */
   automergeEnabled: boolean;
   model: string;
@@ -224,6 +226,7 @@ export function loadWorkerConfig(env: Env = process.env, opts: { requireWebhookS
     ignoreConflictsLabel: optionalEnv(resolved, "IGNORE_CONFLICTS_LABEL", "ignore-conflicts") ?? "ignore-conflicts",
     blockingQuestionAuthors: csvEnv(resolved, "REVIEW_BLOCKING_QUESTION_AUTHORS"),
     automergeRepos: csvEnv(resolved, "JUMI_AUTOMERGE_REPOS"),
+    configRequiredOwners: csvEnv(resolved, "JUMI_CONFIG_REQUIRED_OWNERS"),
     automergeEnabled: automergeBit(resolved.JUMI_AUTOMERGE_ENABLED, true),
     ...(runnersFile ? modelsFromCatalog(runnersCatalog) : fromEnv),
     runners: runnersCatalog.runners,

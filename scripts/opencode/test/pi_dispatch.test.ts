@@ -554,7 +554,11 @@ describe("pi review tick", () => {
       expect(row?.piOutcome).toBe("ok");
       expect(row?.piPayer).toBe("go-subscription");
       expect(row?.piFundingPool).toBe("go-pool");
-      expect(row?.piTokensInput).toBeUndefined();
+      // The loopback states input:1/output:1 on every assistant message and the
+      // session aggregates once per request, so the record carries the summed
+      // scripted usage (two tool turns plus the terminal text turn).
+      expect(row?.piTokensInput).toBe(3);
+      expect(row?.piTokensOutput).toBe(3);
       expect(row?.resultMarkdown).toContain("jumi-check:");
       expect(api.callsTo("createPullReview").length).toBeGreaterThan(0);
     });
@@ -890,7 +894,11 @@ describe("pi worker ticks", () => {
         expect(row?.harnessMode).toBe("pi");
         expect(row?.piProfile).toBe("pi-go-spark");
         expect(row?.piOutcome).toBe("ok");
-        expect(row?.piTokensInput).toBeUndefined();
+        // The loopback states input:1/output:1 on every assistant message and the
+        // session aggregates once per request, so the record carries the summed
+        // scripted usage (three tool turns plus the terminal text turn).
+        expect(row?.piTokensInput).toBe(4);
+        expect(row?.piTokensOutput).toBe(4);
         expect(api.callsTo("createPullRequest")).toHaveLength(1);
         const pushed = Bun.spawnSync(["git", "log", "--oneline", "jumi/issue-12-fix-the-thing"], {
           cwd: bare!,

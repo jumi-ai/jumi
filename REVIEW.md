@@ -105,6 +105,7 @@ Renovate PRs automerge behind the required checks, so this review is their only 
 - The contract change matches its semver rules, and each env heading matches what the loader does (#71).
 - Publish jobs keep the `github.repository` guard (#18).
 - A version the release flow skips is never published as an image tag (#19).
+- In `jumi-nightly-release.yml`, keep both tested `image@sha256:…` refs intact through `imagetools`; a failed versioned promotion of either image must prevent `publish-github`. Move `:latest` last.
 
 ## forge_webfetch.ts, child_git_proxy.ts, opencode-*.json, attachments.ts
 
@@ -112,3 +113,7 @@ Renovate PRs automerge behind the required checks, so this review is their only 
 - Checkouts are trusted for workers, so their hooks, plugins, skills, and config load on every worker runner. A repository still cannot lift the forge-host deny. Reviews are the exception: they load config and instructions from the base branch only, so the head never configures its reviewer.
 - The child environment holds no forge credential (#314).
 - Parent credentials go only to the configured forge origin, and count and byte caps hold at the exact limit (#315).
+
+## scripts/opencode/src/eval_fixtures/**, worker_eval.ts, review_eval.ts
+
+- When `eval_fixtures/` or discovery changes, exercise the default worker and review listings on a mixed tree: a review-only directory must not reach the worker loader, and a real worker fixture must still run. Explicit case lists can hide bad discovery (#1053).

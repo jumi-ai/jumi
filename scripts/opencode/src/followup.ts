@@ -97,6 +97,7 @@ import {
   workerPublishSecrets,
 } from "./implement.ts";
 import { gateShipAfterOpenCode, jobWithIssue, type ShipGate, snapshotFromJob } from "./issue_recheck.ts";
+import { confirmMergeOnlyProvenance } from "./merge_provenance.ts";
 import { resolveEffectiveTrustedSenderLogins } from "./owner_settings.ts";
 import { senderCanSteer, trustedPushLogins, withIssueAuthorPermission } from "./permissions.ts";
 import type { Comment, InlineComment, Pull, PullReview } from "./ports.ts";
@@ -1904,6 +1905,40 @@ async function runMergeOnlyFollowUp(
         }
         throw err instanceof Error ? err : new Error(message);
       }
+      // Merge-only push records provenance via the shared helper (previous
+      // head's known writers plus any runner that resolved conflicts). A
+      // pure git merge adds no model author; an unknown previous head stays
+      // unknown, never pending.
+      try {
+        const publishedHead = (
+          await loop.runConfiguredGit(["rev-parse", "HEAD"], { cwd: worktree, env: loop.env }).catch(() => "")
+        ).trim();
+        await confirmMergeOnlyProvenance(
+          {
+            ...(opts as unknown as import("./implement.ts").ImplementOptions),
+            // Same effective chain the conflict sibling passes: the claimed
+            // effective chain wins so runner expansion matches the merge.
+            chain:
+              (claimed as unknown as { effectiveChain?: import("./runners.ts").NamedRunner[] }).effectiveChain ??
+              (opts as unknown as { chain?: import("./runners.ts").NamedRunner[] }).chain,
+          },
+          {
+            prNumber: pr.number,
+            branch,
+            headSha: publishedHead || mergeResult.headSha,
+            previousHeadSha: pr.head.sha,
+            owner,
+            repo,
+            mergeContributors: mergeResult.contributors,
+            mergeRunner: mergeResult.runner,
+            mergeRunnerChainIndex: mergeResult.runnerChainIndex,
+          },
+          log
+        );
+      } catch {
+        // Best-effort: the push already landed; a failed settlement keeps the
+        // pending intent for a later round rather than failing the merge.
+      }
       await runtime.destroyRuntimeWorkspace(loop, { pushLanded: true, logger: log });
       return { status: "pushed", prNumber: pr.number, htmlUrl: pr.html_url };
     });
@@ -2109,7 +2144,8 @@ export async function implementFollowUp(
     opts.job.owner,
     opts.job.repo,
     opts.trustedSenderLogins,
-    failOpenUpFront
+    failOpenUpFront,
+    log
   );
   const timeoutMs = opts.timeoutMs ?? FOLLOWUP_TIMEOUT_MS;
   const conflictTimeoutMs = opts.conflictTimeoutMs ?? CONFLICT_TIMEOUT_MS;
@@ -2357,6 +2393,7 @@ export async function implementFollowUp(
         followupIgnoreLogins: opts.followupIgnoreLogins,
         trustedSenderLogins: opts.trustedSenderLogins,
         ignoreConflictsLabel: opts.ignoreConflictsLabel,
+        configRequiredOwners: opts.configRequiredOwners,
       },
       settings: settingsSnapshot,
       skipLatches: latches,

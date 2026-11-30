@@ -45,7 +45,7 @@ import {
 } from "./eval_harness.ts";
 import { makeIssueApi } from "./forge_fake.ts";
 import { closesIssuePattern, refsIssuePattern, visibleClosingText } from "./gitea_issues.ts";
-import { implementIssue, jumiPrBodyRegion } from "./implement.ts";
+import { buildPullRequestBody, implementIssue, jumiPrBodyRegion, wrapJumiPrBody } from "./implement.ts";
 import { buildPiAttemptStamp, normalizePiAttemptUsage } from "./pi_attempt.ts";
 import { runPiHop } from "./pi_hop.ts";
 import { piGoMissingKeyMessage, resolvePiGoApiKey } from "./pi_opencode_go.ts";
@@ -1081,7 +1081,10 @@ export async function runWorkerEvalCasePi(opts: RunWorkerEvalCaseOptions): Promi
           const reasonText = hop.result?.message ?? hop.reason ?? "provider failure";
           if (kind === "quota" || isQuotaText(reasonText)) {
             const normalized = normalizePiAttemptUsage(hop.result?.usage ?? null);
-            const quotaSpend = evalSpendForRun({ usage: hop.result?.usage ?? null });
+            const quotaSpend = evalSpendForRun({
+              usage: hop.result?.usage ?? null,
+              allowanceUsd: hop.result?.allowanceUsd ?? undefined,
+            });
             const stamp = buildPiAttemptStamp({
               route: resolved,
               role: "implement",
@@ -1118,7 +1121,7 @@ export async function runWorkerEvalCasePi(opts: RunWorkerEvalCaseOptions): Promi
         }
         const normalized = normalizePiAttemptUsage(hop.result.usage ?? null);
         piUsage = normalized ?? hop.result.usage ?? null;
-        piAllowance = evalAllowanceUsdFrom(hop.result.usage ?? null) ?? null;
+        piAllowance = hop.result.allowanceUsd ?? evalAllowanceUsdFrom(hop.result.usage ?? null) ?? null;
         piOutcome = hop.result.kind === "ok" ? "ok" : hop.result.kind;
       }
     } catch (err) {
@@ -1130,7 +1133,7 @@ export async function runWorkerEvalCasePi(opts: RunWorkerEvalCaseOptions): Promi
       return inconclusive(`harness crash: ${message}`.slice(0, 500), "provider-failure");
     }
 
-    const prBody = store.getPrBody() ?? "";
+    const rawPrBody = store.getPrBody() ?? "";
     const skipReason = store.getSkipReason?.() ?? null;
     if (skipReason && (isQuotaText(skipReason) || isInconclusiveText(skipReason))) {
       return inconclusive(skipReason.slice(0, 500), "quota", piUsage, piAllowance);
@@ -1146,7 +1149,7 @@ export async function runWorkerEvalCasePi(opts: RunWorkerEvalCaseOptions): Promi
         piAllowance
       );
     }
-    if (!statusText.trim() && !prBody.trim()) {
+    if (!statusText.trim() && !rawPrBody.trim()) {
       const noChangesSpend = evalSpendForRun({ usage: piUsage, allowanceUsd: piAllowance });
       return finish({
         ...baseRecord,
@@ -1202,6 +1205,10 @@ export async function runWorkerEvalCasePi(opts: RunWorkerEvalCaseOptions): Promi
       await opts.afterPr({ barePath, tmpDir: tmp });
     }
 
+    // Grade what production would post: the publisher decides Fixes/Refs from remaining.
+    const prBody = wrapJumiPrBody(
+      buildPullRequestBody(opts.fixture.issueNumber, rawPrBody, undefined, [], undefined, store.getPrRemaining())
+    );
     const closingKeyword = parseEvalClosingKeyword(prBody, opts.fixture.issueNumber);
     const remaining = parseEvalRemaining(prBody);
     let hiddenCheckStatus: "pass" | "fail" | "skip" = "skip";
