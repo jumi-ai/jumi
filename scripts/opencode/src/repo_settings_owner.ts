@@ -311,10 +311,13 @@ export interface RepoSettingsFileApi {
 
 /**
  * Owner file text for `owner`: `.jumi.yml` in `<owner>/.jumi` at that repo's
- * default branch. Missing when there is no file API, no `getRepo` to resolve
- * the owner default branch, no owner repo, or no file. An unreadable owner
- * file (forge error) counts as missing (fail-open); an invalid owner file is
- * reported by the caller via the merged error.
+ * default branch. Missing when there is no file API, no owner repo (including
+ * a 404 from the owner-repo lookup), no default branch, or no file. A forge
+ * error while resolving the owner branch or reading the owner file throws so
+ * the caller fails closed instead of silently dropping owner inheritance. An
+ * invalid owner file is reported by the caller via the merged error.
+ * Production callers must supply `getRepo`: without it the owner branch
+ * cannot be resolved and the owner file is skipped (missing).
  */
 async function loadOwnerFileText(
   api: RepoSettingsFileApi,
@@ -322,13 +325,15 @@ async function loadOwnerFileText(
 ): Promise<{ state: "missing" } | { state: "found"; text: string }> {
   const getFile = api.getRepoFile;
   const getRepo = api.getRepo;
-  if (typeof getFile !== "function" || typeof getRepo !== "function") return { state: "missing" };
+  if (typeof getFile !== "function") return { state: "missing" };
+  if (typeof getRepo !== "function") return { state: "missing" };
   let ownerRef: string | undefined;
   try {
     const info = await getRepo.call(api, owner, OWNER_SETTINGS_REPO);
     ownerRef = info?.default_branch?.trim() ? info.default_branch.trim() : undefined;
-  } catch {
-    return { state: "missing" };
+  } catch (err) {
+    if (isNotFoundError(err)) return { state: "missing" };
+    throw err;
   }
   if (!ownerRef) return { state: "missing" };
   // Never read the owner file from the repository ref (a head SHA is not a
@@ -340,7 +345,7 @@ async function loadOwnerFileText(
     return { state: "found", text: file.content };
   } catch (err) {
     if (isNotFoundError(err)) return { state: "missing" };
-    return { state: "missing" };
+    throw err;
   }
 }
 

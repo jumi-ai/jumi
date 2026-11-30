@@ -23,8 +23,12 @@ import {
 } from "./repo_settings.ts";
 import { errorMessage } from "./util/error.ts";
 
-/** Forge file read accepted by the resolver (the only forge surface it touches). */
-type RepoPolicyFileApi = Pick<Forge, "getRepoFile">;
+/**
+ * Forge reads accepted by the resolver: the settings file plus the owner-file
+ * branch lookup. Both stay optional for file-API-less callers, but production
+ * callers must supply `getRepo` or the `<owner>/.jumi` owner file is skipped.
+ */
+type RepoPolicyFileApi = Pick<Forge, "getRepoFile"> & Partial<Pick<Forge, "getRepo">>;
 
 /** Who and where to read the default-branch `.jumi.yml` for. */
 export interface RepoPolicyContext {

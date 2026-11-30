@@ -154,6 +154,8 @@ export async function loadFollowupReviewRules(opts: {
 
 export interface WorkerReviewRulesFileApi {
   getRepoFile?(owner: string, repo: string, path: string, ref: string): Promise<{ found: boolean; content?: string }>;
+  /** Owner-file branch lookup: required for `<owner>/.jumi` inheritance in the settings read. */
+  getRepo?(owner: string, repo: string): Promise<{ default_branch?: string }>;
 }
 
 /**

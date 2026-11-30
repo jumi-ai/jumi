@@ -328,4 +328,42 @@ describe("owner inheritance registry", () => {
       expect(isStrictBranchRefreshEnabled(load)).toBe(false);
     }
   });
+
+  test("owner lookup error fails closed instead of dropping owner entries", async () => {
+    const boom = new Error("Gitea API GET https://example.invalid/api/v1/repos/o/.jumi → 500: boom");
+    // Owner branch lookup throws: the read throws, it must not silently
+    // apply repo-only values (trusted_senders intersection / author unions).
+    const lookupApi = {
+      getRepo: async (_o: string, r: string) => {
+        if (r === ".jumi") throw boom;
+        return { default_branch: "main" };
+      },
+      getRepoFile: async () => ({ found: true, content: "automerge: true\n" }),
+    };
+    await expect(loadRepoSettings(lookupApi as any, "o", "r", "main")).rejects.toBe(boom);
+    // Owner file read throws (non-404): same fail-closed throw.
+    const readApi = {
+      getRepo: async () => ({ default_branch: "main" }),
+      getRepoFile: async (_o: string, r: string) => {
+        if (r === ".jumi") throw boom;
+        return { found: true, content: "automerge: true\n" };
+      },
+    };
+    await expect(loadRepoSettings(readApi as any, "o", "r", "main")).rejects.toBe(boom);
+    // A 404 owner lookup stays missing: repo-only values apply.
+    const notFound = new Error("Gitea API GET https://example.invalid/api/v1/repos/o/.jumi → 404: not found");
+    const missingApi = {
+      getRepo: async (_o: string, r: string) => {
+        if (r === ".jumi") throw notFound;
+        return { default_branch: "main" };
+      },
+      getRepoFile: async (_o: string, r: string) => {
+        if (r === ".jumi") throw new Error("must not read owner file");
+        return { found: true, content: "automerge: true\n" };
+      },
+    };
+    const load = await loadRepoSettings(missingApi as any, "o", "r", "main");
+    expect(load.state).toBe("valid");
+    if (load.state === "valid") expect(load.automerge).toBe(true);
+  });
 });
