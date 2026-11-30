@@ -8,7 +8,12 @@ import {
   prBaseRefOf,
   resolveLabelNames,
 } from "./automerge_decision.ts";
-import { reviewLastAllowsAutomerge, reviewLastTurnBlocked, reviewLastTurnNote } from "./automerge_review_last.ts";
+import {
+  reviewLastAllowsAutomerge,
+  reviewLastTurnBlocked,
+  reviewLastTurnNote,
+  type ReviewLastSlotCarrying,
+} from "./automerge_review_last.ts";
 import { branchRequiresReviewCheck, JUMI_REVIEW_CONTEXT } from "./ci.ts";
 import type { ClaimedLoop } from "./claimed_worktree.ts";
 import { pushClaimedBranch } from "./claimed_worktree.ts";
@@ -246,7 +251,7 @@ function postReviewLastTurnNote(
   return postAutomergeNote(api, input.owner, input.repo, input.prNumber, input.botUsername, note);
 }
 
-export interface ScheduleAutomergeInput extends import("./automerge_review_last.ts").ReviewLastSlotCarrying {
+export interface ScheduleAutomergeInput extends ReviewLastSlotCarrying {
   api: AutomergeApi;
   forgeKind: ForgeKind;
   owner: string;
@@ -1095,7 +1100,7 @@ export async function scheduleAutomergeForPr(input: ScheduleAutomergeInput): Pro
     isReviewLastEnabled(settings) &&
     (await reviewLastTurnBlocked({
       api: api as never,
-      ...(input.strictRefreshSlots ? { strictRefreshSlots: input.strictRefreshSlots } : {}),
+      slots: input.strictRefreshSlots,
       owner: input.owner,
       repo: input.repo,
       gateBranch,
@@ -1310,7 +1315,7 @@ async function copyIssueAutomergeLabelsToPr(opts: {
   };
 }
 
-export interface RestoreAutomergeInput extends import("./automerge_review_last.ts").ReviewLastSlotCarrying {
+export interface RestoreAutomergeInput extends ReviewLastSlotCarrying {
   api: AutomergeApi;
   forgeKind: ForgeKind;
   owner: string;
@@ -1333,7 +1338,7 @@ export interface RestoreAutomergeInput extends import("./automerge_review_last.t
  * again. Any other sticky (or none) keeps today's behaviour, so a
  * person-cancelled schedule is still left alone.
  */
-export interface RetryRefusedAutomergeInput extends import("./automerge_review_last.ts").ReviewLastSlotCarrying {
+export interface RetryRefusedAutomergeInput extends ReviewLastSlotCarrying {
   api: AutomergeApi;
   forgeKind: ForgeKind;
   owner: string;
@@ -1798,7 +1803,7 @@ export async function ensureAutomergeAfterPush(input: RestoreAutomergeInput): Pr
       isReviewLastEnabled(settings) &&
       (await reviewLastTurnBlocked({
         api: noteApi as never,
-        ...(input.strictRefreshSlots ? { strictRefreshSlots: input.strictRefreshSlots } : {}),
+        slots: input.strictRefreshSlots,
         owner: input.owner,
         repo: input.repo,
         gateBranch,
@@ -1862,7 +1867,7 @@ export async function readAutomergeScheduled(
   }
 }
 
-export interface PushWithAutomergeRestoreInput extends import("./automerge_review_last.ts").ReviewLastSlotCarrying {
+export interface PushWithAutomergeRestoreInput extends ReviewLastSlotCarrying {
   api: AutomergeApi;
   forgeKind: ForgeKind;
   owner: string;
@@ -1974,7 +1979,7 @@ export async function handleAutomergeLabelChange(opts: {
    * this mode keep today's behavior.
    */
   deferCancel?: boolean;
-} & import("./automerge_review_last.ts").ReviewLastSlotCarrying): Promise<{
+} & ReviewLastSlotCarrying): Promise<{
   action:
     | "scheduled"
     | "cancelled"

@@ -45,7 +45,8 @@ export type ReviewLastSlotCarrying = {
 /** Turn gate as a boolean: true means the caller must not schedule/restore. Never throws. */
 export async function reviewLastTurnBlocked(opts: {
   api: ReviewLastForgeApi;
-  slots: ReviewLastSlotReader | undefined;
+  slots?: ReviewLastSlotReader | undefined;
+  strictRefreshSlots?: ReviewLastSlotReader | undefined;
   owner: string;
   repo: string;
   gateBranch: string;
@@ -53,9 +54,10 @@ export async function reviewLastTurnBlocked(opts: {
   headSha?: string;
   log?: (message: string) => void;
 }): Promise<boolean> {
+  const store = opts.slots ?? opts.strictRefreshSlots;
   const turn = await reviewLastTurnCheck({
     api: opts.api,
-    slots: opts.slots,
+    slots: store,
     owner: opts.owner,
     repo: opts.repo,
     gateBranch: opts.gateBranch,
