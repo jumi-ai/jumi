@@ -1,7 +1,15 @@
+import * as MW from "./maintainer_wait_store.ts";
 import { sitForOwnedReason } from "./pr_decision.ts";
 import { isHeadSettingsFailureReason } from "./repo_settings.ts";
 import { createBunSqlClient, type SqlClient, wrapSqlError } from "./sql_client.ts";
 import { errorMessage } from "./util/error.ts";
+
+export {
+  clearMaintainerWaitBestEffort,
+  clearSettledMaintainerWaitBestEffort,
+  MAINTAINER_WAITS_SCHEMA_SQL,
+  rememberMaintainerWaitBestEffort,
+} from "./maintainer_wait_store.ts";
 
 /**
  * Why Jumi is sitting still for one pull or issue.
@@ -182,10 +190,7 @@ export function normalizeSitReason(reason: string | null | undefined): RouterSit
   if (text === "no held maintainer review") return undefined;
   if (text.startsWith("maintainer hold skipped")) return undefined;
   if (text === "failed to load pull request") return undefined;
-  // Shared CI failure: this PR waits for another open PR's fix to land.
-  // Boards as a distinct waiting sit so waiters never read as a maintainer
-  // question. The full `waiting on #N` text is preserved by the sticky, not
-  // the sit code.
+  // Shared CI waiter: distinct waiting sit so waiters never read as a maintainer question.
   if (text.startsWith("waiting on #")) return "shared-ci-wait";
 
   // Push-confirmation exhaustion: Jumi pushed but the forge never registered it.
@@ -199,17 +204,6 @@ export function normalizeSitReason(reason: string | null | undefined): RouterSit
   }
 
   return undefined;
-}
-
-export interface MaintainerWaitRecord {
-  owner: string;
-  repo: string;
-  /** Pull number carrying the maintainer question. Explicit PR identity for new waits. */
-  prNumber: number;
-  /** Head SHA the question was asked on. Empty when unknown. */
-  headSha: string;
-  /** Epoch ms when the wait was recorded. Guards delayed completions. */
-  decidedAt: number;
 }
 
 export interface RouterSitStore {
@@ -227,8 +221,8 @@ export interface RouterSitStore {
   /** Explicit PR identity for new maintainer waits. Absent on old images. */
   rememberMaintainerWait?(owner: string, repo: string, prNumber: number, headSha?: string): Promise<void>;
   clearMaintainerWait?(owner: string, repo: string, prNumber: number): Promise<void>;
-  getMaintainerWait?(owner: string, repo: string, prNumber: number): Promise<MaintainerWaitRecord | undefined>;
-  listMaintainerWaits?(): Promise<MaintainerWaitRecord[]>;
+  getMaintainerWait?(owner: string, repo: string, prNumber: number): Promise<MW.MaintainerWaitRecord | undefined>;
+  listMaintainerWaits?(): Promise<MW.MaintainerWaitRecord[]>;
 }
 
 export interface ClosedPullRecord {
@@ -260,21 +254,10 @@ CREATE TABLE IF NOT EXISTS closed_pulls (
 );
 `;
 
-export const MAINTAINER_WAITS_SCHEMA_SQL = `
-CREATE TABLE IF NOT EXISTS maintainer_waits (
-  owner TEXT NOT NULL,
-  repo TEXT NOT NULL,
-  pr_number INTEGER NOT NULL,
-  head_sha TEXT NOT NULL DEFAULT '',
-  decided_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  PRIMARY KEY (owner, repo, pr_number)
-);
-`;
-
 export class MemoryRouterSitStore implements RouterSitStore {
   private readonly rows = new Map<string, RouterSitRecord>();
   private readonly closed = new Map<string, ClosedPullRecord>();
-  private readonly maintainerWaits = new Map<string, MaintainerWaitRecord>();
+  private readonly maintainerWaits = new Map<string, MW.MaintainerWaitRecord>();
 
   private key(owner: string, repo: string, number: number): string {
     return `${owner}/${repo}#${number}`;
@@ -321,28 +304,19 @@ export class MemoryRouterSitStore implements RouterSitStore {
   }
 
   async rememberMaintainerWait(owner: string, repo: string, prNumber: number, headSha?: string): Promise<void> {
-    if (!owner || !repo || !Number.isFinite(prNumber)) return;
-    const sha = typeof headSha === "string" ? headSha.trim() : "";
-    this.maintainerWaits.set(this.key(owner, repo, prNumber), {
-      owner,
-      repo,
-      prNumber,
-      headSha: sha,
-      decidedAt: Date.now(),
-    });
+    MW.memoryRememberMaintainerWait(this.maintainerWaits, owner, repo, prNumber, headSha);
   }
 
   async clearMaintainerWait(owner: string, repo: string, prNumber: number): Promise<void> {
-    this.maintainerWaits.delete(this.key(owner, repo, prNumber));
+    MW.memoryClearMaintainerWait(this.maintainerWaits, owner, repo, prNumber);
   }
 
-  async getMaintainerWait(owner: string, repo: string, prNumber: number): Promise<MaintainerWaitRecord | undefined> {
-    const row = this.maintainerWaits.get(this.key(owner, repo, prNumber));
-    return row ? { ...row } : undefined;
+  async getMaintainerWait(owner: string, repo: string, prNumber: number): Promise<MW.MaintainerWaitRecord | undefined> {
+    return MW.memoryGetMaintainerWait(this.maintainerWaits, owner, repo, prNumber);
   }
 
-  async listMaintainerWaits(): Promise<MaintainerWaitRecord[]> {
-    return [...this.maintainerWaits.values()].map((row) => ({ ...row }));
+  async listMaintainerWaits(): Promise<MW.MaintainerWaitRecord[]> {
+    return MW.memoryListMaintainerWaits(this.maintainerWaits);
   }
 }
 
@@ -379,7 +353,7 @@ export class PgRouterSitStore implements RouterSitStore {
     try {
       await this.sql.unsafe(ROUTER_SITS_SCHEMA_SQL);
       await this.sql.unsafe(CLOSED_PULLS_SCHEMA_SQL);
-      await this.sql.unsafe(MAINTAINER_WAITS_SCHEMA_SQL);
+      await this.sql.unsafe(MW.MAINTAINER_WAITS_SCHEMA_SQL);
     } catch (err) {
       wrapSqlError(err);
     }
@@ -535,85 +509,19 @@ export class PgRouterSitStore implements RouterSitStore {
   }
 
   async rememberMaintainerWait(owner: string, repo: string, prNumber: number, headSha?: string): Promise<void> {
-    if (!owner || !repo || !Number.isFinite(prNumber)) return;
-    const sha = typeof headSha === "string" ? headSha.trim() : "";
-    try {
-      await this.sql.unsafe(
-        `INSERT INTO maintainer_waits (owner, repo, pr_number, head_sha, decided_at)
-         VALUES ($1, $2, $3, $4, NOW())
-         ON CONFLICT (owner, repo, pr_number)
-         DO UPDATE SET head_sha = EXCLUDED.head_sha, decided_at = NOW()`,
-        [owner, repo, prNumber, sha]
-      );
-    } catch (err) {
-      wrapSqlError(err);
-    }
+    await MW.pgRememberMaintainerWait(this.sql, owner, repo, prNumber, headSha);
   }
 
   async clearMaintainerWait(owner: string, repo: string, prNumber: number): Promise<void> {
-    try {
-      await this.sql.unsafe(`DELETE FROM maintainer_waits WHERE owner = $1 AND repo = $2 AND pr_number = $3`, [
-        owner,
-        repo,
-        prNumber,
-      ]);
-    } catch (err) {
-      wrapSqlError(err);
-    }
+    await MW.pgClearMaintainerWait(this.sql, owner, repo, prNumber);
   }
 
-  async getMaintainerWait(owner: string, repo: string, prNumber: number): Promise<MaintainerWaitRecord | undefined> {
-    if (!owner || !repo || !Number.isFinite(prNumber)) return undefined;
-    try {
-      const rows = asRows<{
-        owner: unknown;
-        repo: unknown;
-        pr_number: unknown;
-        head_sha: unknown;
-        decided_at: unknown;
-      }>(
-        await this.sql.unsafe(
-          `SELECT owner, repo, pr_number, head_sha, decided_at FROM maintainer_waits WHERE owner = $1 AND repo = $2 AND pr_number = $3`,
-          [owner, repo, prNumber]
-        )
-      );
-      const row = rows[0];
-      if (!row) return undefined;
-      return {
-        owner: String(row.owner),
-        repo: String(row.repo),
-        prNumber: num(row.pr_number),
-        headSha: typeof row.head_sha === "string" ? row.head_sha : "",
-        decidedAt: epoch(row.decided_at),
-      };
-    } catch (err) {
-      wrapSqlError(err);
-    }
+  async getMaintainerWait(owner: string, repo: string, prNumber: number): Promise<MW.MaintainerWaitRecord | undefined> {
+    return MW.pgGetMaintainerWait(this.sql, owner, repo, prNumber);
   }
 
-  async listMaintainerWaits(): Promise<MaintainerWaitRecord[]> {
-    try {
-      const rows = asRows<{
-        owner: unknown;
-        repo: unknown;
-        pr_number: unknown;
-        head_sha: unknown;
-        decided_at: unknown;
-      }>(
-        await this.sql.unsafe(
-          `SELECT owner, repo, pr_number, head_sha, decided_at FROM maintainer_waits ORDER BY owner ASC, repo ASC, pr_number ASC LIMIT ${ROUTER_SIT_LIST_LIMIT}`
-        )
-      );
-      return rows.map((row) => ({
-        owner: String(row.owner),
-        repo: String(row.repo),
-        prNumber: num(row.pr_number),
-        headSha: typeof row.head_sha === "string" ? row.head_sha : "",
-        decidedAt: epoch(row.decided_at),
-      }));
-    } catch (err) {
-      wrapSqlError(err);
-    }
+  async listMaintainerWaits(): Promise<MW.MaintainerWaitRecord[]> {
+    return MW.pgListMaintainerWaits(this.sql);
   }
 }
 
@@ -656,73 +564,4 @@ export async function clearSitBestEffort(
   } catch (err) {
     logger?.(`sit clear failed ${owner}/${repo}#${number}: ${errorMessage(err)}`);
   }
-}
-
-/** Best-effort explicit PR identity for a new maintainer wait. Never throws. */
-export async function rememberMaintainerWaitBestEffort(
-  sits: RouterSitStore | undefined,
-  owner: string,
-  repo: string,
-  prNumber: number,
-  headSha?: string,
-  logger?: (message: string) => void
-): Promise<void> {
-  if (!sits?.rememberMaintainerWait) return;
-  if (!owner || !repo || !Number.isFinite(prNumber)) return;
-  try {
-    await sits.rememberMaintainerWait(owner, repo, prNumber, headSha);
-  } catch (err) {
-    logger?.(`maintainer wait remember failed ${owner}/${repo}#${prNumber}: ${errorMessage(err)}`);
-  }
-}
-
-/** Best-effort clear of both the sit row and its explicit PR identity. Never throws. */
-export async function clearMaintainerWaitBestEffort(
-  sits: RouterSitStore | undefined,
-  owner: string,
-  repo: string,
-  prNumber: number,
-  logger?: (message: string) => void
-): Promise<void> {
-  if (!sits) return;
-  try {
-    await sits.clear(owner, repo, prNumber);
-  } catch (err) {
-    logger?.(`sit clear failed ${owner}/${repo}#${prNumber}: ${errorMessage(err)}`);
-  }
-  try {
-    await sits.clearMaintainerWait?.(owner, repo, prNumber);
-  } catch (err) {
-    logger?.(`maintainer wait clear failed ${owner}/${repo}#${prNumber}: ${errorMessage(err)}`);
-  }
-}
-
-/**
- * Guarded maintainer-wait clear: a delayed completion for an older review
- * must not clear a newer wait, even on the same head SHA. When explicit PR
- * identity exists, only clear when the settled head matches the current
- * wait's head (or the wait has no head). Without identity, never clear here:
- * the caller must have fresh positive evidence for this exact hold.
- */
-export async function clearSettledMaintainerWaitBestEffort(
-  sits: RouterSitStore | undefined,
-  owner: string,
-  repo: string,
-  prNumber: number,
-  settledHeadSha: string,
-  logger?: (message: string) => void
-): Promise<boolean> {
-  if (!sits) return false;
-  const want = (settledHeadSha ?? "").trim().toLowerCase();
-  try {
-    const detail = await sits.getMaintainerWait?.(owner, repo, prNumber);
-    if (detail) {
-      const have = (detail.headSha ?? "").trim().toLowerCase();
-      if (have && want && have !== want) return false;
-    }
-  } catch {
-    // Missing table on old images reads as no detail: fall through to clear.
-  }
-  await clearMaintainerWaitBestEffort(sits, owner, repo, prNumber, logger);
-  return true;
 }

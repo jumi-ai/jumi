@@ -7,6 +7,13 @@ import {
   handleDeviceLoginStart,
   handleDeviceLoginStatus,
 } from "./board_device_login.ts";
+import {
+  applyMaintainerWaitDecoration,
+  loadMaintainerWaitIndex,
+  maintainerWaitSitHref,
+  retireStaleBoardWait,
+  shouldSuppressBoardSit,
+} from "./board_maintainer_waits.ts";
 import { BOARD_MCP_KICK_ACTOR, BOARD_MCP_PATH, handleBoardMcp } from "./board_mcp.ts";
 import {
   BOARD_BULK_PATH,
@@ -498,22 +505,7 @@ function sitItem(
     decidedAt: sit.decidedAt,
   };
   if (forge) item.forge = forge;
-  if (sit.reason === "waiting-maintainer" && maintainerWait) {
-    const sha = (maintainerWait.headSha ?? "").trim();
-    if (sha) {
-      item.commit = sha;
-      item.headSha = sha;
-    }
-    item.isPull = true;
-  } else if (sit.reason === "waiting-maintainer" && hasMaintainerDetail === true) {
-    // Detail table exists but this legacy row has no identity: unverified.
-    item.unverified = true;
-    item.message = "Unverified wait: no explicit PR identity. Verify on the forge before retiring.";
-  } else if (sit.reason === "waiting-maintainer" && hasMaintainerDetail === false) {
-    // Old image without the detail table: every legacy row is unverified.
-    item.unverified = true;
-    item.message = "Unverified wait: no explicit PR identity. Verify on the forge before retiring.";
-  }
+  applyMaintainerWaitDecoration(item, sit.reason, maintainerWait, hasMaintainerDetail);
   const kick = kickForSit(sit.reason, stuckReason);
   if (kick) item.kick = kick;
   return { item, kickable: kick !== undefined };
@@ -761,54 +753,15 @@ export async function buildBoardGroups(store: BoardStore, forge?: string): Promi
       );
     })
   );
-  // Explicit PR identity for new maintainer waits, when the ledger tracks it.
-  // Legacy rows without identity stay visible as unverified; never inferred.
-  const maintainerByKey = new Map<string, { headSha: string }>();
-  let hasMaintainerTable = typeof store.sits.listMaintainerWaits === "function";
-  try {
-    if (hasMaintainerTable && typeof store.sits.listMaintainerWaits === "function") {
-      const details = await store.sits.listMaintainerWaits();
-      hasMaintainerTable = true;
-      for (const detail of details) {
-        maintainerByKey.set(`${detail.owner.toLowerCase()}/${detail.repo.toLowerCase()}#${detail.prNumber}`, {
-          headSha: detail.headSha ?? "",
-        });
-      }
-    }
-  } catch {
-    hasMaintainerTable = false;
-  }
-  const isClosedForBoardRow = async (owner: string, repo: string, number: number, key: string): Promise<boolean> => {
-    if (closedKeys.has(key)) return true;
-    // The capped closed-marker list can miss rows past the prefix: check the
-    // actual PR key in the local ledger instead of the capped list.
-    // Forge-free, bounded (one ledger read per board row), no polling.
-    try {
-      if (typeof store.sits.isPullClosed === "function") {
-        return await store.sits.isPullClosed(owner, repo, number);
-      }
-    } catch {
-      // Best-effort: a ledger failure never fails the board.
-    }
-    return false;
-  };
+  const { byKey: maintainerByKey, hasTable: hasMaintainerTable } = await loadMaintainerWaitIndex(store.sits);
+  const sitCtx = { sits: store.sits, closedKeys, byKey: maintainerByKey, hasTable: hasMaintainerTable };
   for (const sit of sits) {
     const key = `${sit.owner.toLowerCase()}/${sit.repo.toLowerCase()}#${sit.number}`;
     if (inflightKeys.has(key)) continue;
     // A requeueable terminal replaces its terminal-result sit: the row is
     // offered as a requeue kick above, never as "Sitting on purpose".
     if (sit.reason === "terminal-result" && requeueKeys.has(key)) continue;
-    // Close/merge suppresses the PR-backed wait even when the answer never
-    // arrived. Checked per PR key against the local ledger, not the capped
-    // prefix list. Unrelated issue rows and other sit/kick behavior intact.
-    if (sit.reason === "waiting-maintainer" || sit.reason === "shared-ci-wait") {
-      const detail = maintainerByKey.get(key);
-      const isPrBacked = sit.reason === "shared-ci-wait" || detail !== undefined || hasMaintainerTable !== true;
-      if (isPrBacked && (await isClosedForBoardRow(sit.owner, sit.repo, sit.number, key))) continue;
-    } else if (await isClosedForBoardRow(sit.owner, sit.repo, sit.number, key)) {
-      // Backstop for other sits on closed pulls (missed webhook).
-      continue;
-    }
+    if (await shouldSuppressBoardSit(sitCtx, sit, key)) continue;
     const detail = sit.reason === "waiting-maintainer" ? maintainerByKey.get(key) : undefined;
     const { item, kickable } = sitItem(
       sit,
@@ -1543,11 +1496,7 @@ function forgeHref(item, data) {
   if (!base) return null;
   const forge = forgeOf(item, data);
   if (item.kind === "sit") {
-    // Verified PR-backed maintainer waits link to that PR; legacy unverified
-    // rows and shared-CI waits never infer a link from the sit number.
-    if (item.reason !== "waiting-maintainer" || item.unverified === true || item.isPull !== true) return null;
-    const path = (forge === "github" ? "pull" : "pulls");
-    return base + "/" + encodeURIComponent(item.owner) + "/" + encodeURIComponent(item.repo) + "/" + path + "/" + item.number;
+    return maintainerWaitSitHref({ reason: item.reason, unverified: item.unverified, isPull: item.isPull, forge, base, owner: item.owner, repo: item.repo, number: item.number });
   }
   const path = item.kind === "review" ? (forge === "github" ? "pull" : "pulls") : "issues";
   return base + "/" + encodeURIComponent(item.owner) + "/" + encodeURIComponent(item.repo) + "/" + path + "/" + item.number;
@@ -3765,38 +3714,12 @@ async function handleSitClearBody(
   }
   const kick = kickForSit(sit.reason);
   if (!kick) {
-    // Narrowly scoped retire for already-stale legacy waits: a
-    // waiting-maintainer row without explicit PR identity (or a shared-CI
-    // wait) can be dismissed after out-of-band forge verification. Verified
-    // PR-backed maintainer waits stay without a button.
-    const retireable = sit.reason === "waiting-maintainer" || sit.reason === "shared-ci-wait";
-    if (!retireable) return json(409, { error: "no kick for this row" });
-    if (sit.reason === "waiting-maintainer") {
-      try {
-        const detail = await store.sits.getMaintainerWait?.(owner, repo, number);
-        // New waits carry explicit PR identity; only legacy rows without
-        // identity are retireable here. When the detail table is absent (old
-        // image) every legacy row reads as retireable.
-        if (detail) return json(409, { error: "no kick for this row" });
-      } catch {
-        // Missing table reads as legacy: allow the retire.
-      }
-    }
-    try {
-      await store.sits.clear(owner, repo, number);
-    } catch (err) {
-      logger(`board unavailable: ${errorMessage(err)}`);
-      return json(503, { error: "queue unavailable" });
-    }
-    try {
-      await store.sits.clearMaintainerWait?.(owner, repo, number);
-    } catch {
-      // Best-effort.
-    }
-    const effect = "Remove this stale wait row only (verified out-of-band)";
+    const retired = await retireStaleBoardWait(store.sits, owner, repo, number, sit.reason, logger);
+    if (retired === "not-retireable" || retired === "blocked") return json(409, { error: "no kick for this row" });
+    if (retired === "unavailable") return json(503, { error: "queue unavailable" });
     if (kickActor) logger(`board kick ${owner}/${repo}#${number} ${sit.reason} by ${kickActor}`);
     else logger(`board kick ${owner}/${repo}#${number} ${sit.reason}`);
-    return json(200, { ok: true, owner, repo, number, effect });
+    return json(200, { ok: true, owner, repo, number, effect: retired.effect });
   }
   try {
     await store.sits.clear(owner, repo, number);
