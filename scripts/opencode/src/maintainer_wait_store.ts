@@ -96,7 +96,14 @@ export function memoryGetMaintainerWait(
 }
 
 export function memoryListMaintainerWaits(rows: Map<string, MaintainerWaitRecord>): MaintainerWaitRecord[] {
-  return [...rows.values()].map((row) => ({ ...row }));
+  return [...rows.values()]
+    .map((row) => ({ ...row }))
+    .sort((a, b) => {
+      if (a.owner !== b.owner) return a.owner < b.owner ? -1 : 1;
+      if (a.repo !== b.repo) return a.repo < b.repo ? -1 : 1;
+      return a.prNumber - b.prNumber;
+    })
+    .slice(0, MAINTAINER_WAIT_LIST_LIMIT);
 }
 
 export async function pgRememberMaintainerWait(

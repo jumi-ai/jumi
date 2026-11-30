@@ -96,13 +96,15 @@ export async function shouldSuppressBoardSit(
 /** True when a wait row is PR-backed and closure should suppress it. */
 function isPrBackedBoardWait(
   reason: string,
-  detail: BoardMaintainerWaitDetail | undefined,
-  hasTable: boolean
+  _detail: BoardMaintainerWaitDetail | undefined,
+  _hasTable: boolean
 ): boolean {
   if (reason === "shared-ci-wait") return true;
   if (reason !== "waiting-maintainer") return false;
-  if (detail !== undefined) return true;
-  return hasTable !== true;
+  // The sit row already carries owner/repo/number, so close-suppression
+  // uses the per-key ledger check alone. Legacy rows without explicit PR
+  // identity must still be suppressed on close; never infer identity here.
+  return true;
 }
 
 export interface BoardWaitItem {
@@ -175,12 +177,13 @@ export async function retireStaleBoardWait(
   logger: (message: string) => void
 ): Promise<StaleRetireResult> {
   if (reason !== "waiting-maintainer" && reason !== "shared-ci-wait") return "not-retireable";
-  if (reason === "waiting-maintainer") {
-    try {
-      if (await sits.getMaintainerWait?.(owner, repo, number)) return "blocked";
-    } catch {
-      // Missing table reads as legacy: allow the retire.
-    }
+  // Verified PR-backed waits are never retireable here, regardless of the
+  // current sit reason: a shared-ci-wait sit on the same key must not
+  // unblock or delete an explicit maintainer-wait identity.
+  try {
+    if (await sits.getMaintainerWait?.(owner, repo, number)) return "blocked";
+  } catch {
+    // Missing table reads as legacy: allow the retire.
   }
   try {
     if (typeof sits.clear !== "function") return "unavailable";
@@ -189,10 +192,14 @@ export async function retireStaleBoardWait(
     logger(`board unavailable: ${err instanceof Error ? err.message : String(err)}`);
     return "unavailable";
   }
-  try {
-    await sits.clearMaintainerWait?.(owner, repo, number);
-  } catch {
-    // Best-effort.
+  // A shared-ci-wait retire only clears the sit row it names; it must not
+  // touch the maintainer_waits identity table.
+  if (reason === "waiting-maintainer") {
+    try {
+      await sits.clearMaintainerWait?.(owner, repo, number);
+    } catch {
+      // Best-effort.
+    }
   }
   return { effect: "Remove this stale wait row only (verified out-of-band)" };
 }
