@@ -675,9 +675,12 @@ bun run ci
 `bun run ci` needs no database: `test/review_jobs_pg.test.ts` skips itself unless `JUMI_TEST_DATABASE_URL` is set. `bun run ci` includes `lint:repo`, which fetches the pinned shellcheck, actionlint, zizmor, and ruff (see `.gitea/tool-versions.env`) and needs network to do it. That suite runs the real `PgReviewJobStore` — worker leases racing on one issue, reclaim at the attempt cap, in-flight enqueue dedupe, and migrate-then-migrate-again — against a real server, because those invariants are partial unique indexes and `FOR UPDATE SKIP LOCKED`, not TypeScript. CI runs it in the `postgres-queue` job; to run it locally:
 
 ```bash
+# The workflow is the source of truth for the queue-test image; read the exact
+# pinned `postgres-queue` service image out of it instead of copying a tag.
+PG_IMAGE=$(grep -Eo 'image: postgres:[^[:space:]#]+' .github/workflows/opencode-checks.yml | awk '{print $2}')
 docker run --rm -d --name jumi-queue-pg -p 5432:5432 \
   -e POSTGRES_USER=jumi -e POSTGRES_PASSWORD=jumi -e POSTGRES_DB=jumi_queue_test \
-  postgres:19-alpine
+  "$PG_IMAGE"
 JUMI_TEST_DATABASE_URL=postgres://jumi:jumi@127.0.0.1:5432/jumi_queue_test bun run test:pg
 ```
 
