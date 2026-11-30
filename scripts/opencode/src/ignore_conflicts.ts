@@ -199,7 +199,7 @@ export function ignoreConflictsAuthorsFromSnapshot(snapshot: SettingsSnapshot): 
 
 /**
  * Best-effort load of the `ignore_conflicts_authors` list from the
- * default-branch settings file (merged with the `<owner>/.jumi` owner file;
+ * default-branch settings file (merged with the `<owner>/jumi-config` owner file;
  * `api.getRepo` is required for that merge). Missing, invalid, or file-API-less resolves to
  * an empty list (no leave): an invalid file never leaves conflicts to anyone.
  * A read that fails for another reason (including an owner-file lookup error)

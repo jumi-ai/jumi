@@ -176,7 +176,7 @@ export interface MergeDefaultIntoWorktreeOpts {
   pr: Pull;
   /**
    * Parent forge client for attachment staging (parent credentials only).
-   * `getRepo` resolves the `<owner>/.jumi` owner file for the settings read.
+   * `getRepo` resolves the `<owner>/jumi-config` owner file for the settings read.
    */
   api?: import("./attachments.ts").AttachmentApi & {
     getRepoFile?: (
@@ -365,7 +365,7 @@ export async function needsConflict(opts: {
   defaultBranch?: string;
   /**
    * Forge reads for the settings file. `getRepoFile` absent keeps today's
-   * behavior; `getRepo` resolves the `<owner>/.jumi` owner file and must be
+   * behavior; `getRepo` resolves the `<owner>/jumi-config` owner file and must be
    * supplied alongside `getRepoFile`, otherwise the settings read throws
    * instead of silently skipping owner inheritance (fail-closed).
    */
@@ -379,7 +379,7 @@ export async function needsConflict(opts: {
   if (opts.defaultBranch && typeof opts.getRepoFile === "function") {
     if (typeof opts.getRepo !== "function") {
       throw new Error(
-        `needsConflict for ${opts.owner}/${opts.repo} requires getRepo to resolve the "<owner>/.jumi" owner file`
+        `needsConflict for ${opts.owner}/${opts.repo} requires getRepo to resolve the "<owner>/jumi-config" owner file`
       );
     }
     try {
@@ -642,10 +642,10 @@ async function resolveConflictRegenerateEntries(opts: {
   if (typeof getFile !== "function" || !opts.defaultBranch.trim()) return [];
   const getRepo = opts.api?.getRepo;
   // Fail closed instead of silently skipping owner inheritance: a settings
-  // read without the owner branch lookup would drop `<owner>/.jumi` entries.
+  // read without the owner branch lookup would drop `<owner>/jumi-config` entries.
   if (typeof getRepo !== "function") {
     throw new Error(
-      `conflict regenerate settings for ${opts.owner}/${opts.repo} require getRepo to resolve the "<owner>/.jumi" owner file`
+      `conflict regenerate settings for ${opts.owner}/${opts.repo} require getRepo to resolve the "<owner>/jumi-config" owner file`
     );
   }
   try {

@@ -96,8 +96,8 @@ describe("gitea automerge label fixtures", () => {
         if (method === "GET" && href.includes("/collaborators/sampo/permission")) {
           return Response.json({ permission: "write", role_name: "write" });
         }
-        if (method === "GET" && href.endsWith("/repos/personal/.jumi")) {
-          // No `<owner>/.jumi` owner repo: the settings read merges repo-only
+        if (method === "GET" && href.endsWith("/repos/personal/jumi-config")) {
+          // No `<owner>/jumi-config` owner repo: the settings read merges repo-only
           // values. A 404 here is "missing" (fail-closed throws only on
           // other forge errors).
           return new Response(JSON.stringify({ message: "not found" }), { status: 404 });
