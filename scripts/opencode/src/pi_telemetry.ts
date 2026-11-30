@@ -142,6 +142,21 @@ function telemetryCountsFromObject(obj: Record<string, unknown>): {
   return out;
 }
 
+function allowanceFromCandidateObject(obj: Record<string, unknown>): number | undefined {
+  const direct = allowanceFromTelemetryObject(obj);
+  if (direct !== undefined) return direct;
+  // Also look one level deeper for allowance wrapped as
+  // `{ opencode: { allowance } }` inside `tokens`/`usage` envelopes.
+  for (const key of ["tokens", "usage"] as const) {
+    const nested = obj[key];
+    if (nested && typeof nested === "object" && !(nested instanceof Map)) {
+      const v = allowanceFromTelemetryObject(nested as Record<string, unknown>);
+      if (v !== undefined) return v;
+    }
+  }
+  return undefined;
+}
+
 /**
  * Aggregate token usage and allowance across every assistant message in a Pi
  * session branch. Each message is counted exactly once (top-level cells win
@@ -173,28 +188,36 @@ export function collectPiSessionTelemetry(branch: readonly unknown[]): {
     const message = (record.message ?? null) as Record<string, unknown> | null;
     // One usage object per entry: providers may stage the same spend at
     // both the entry and message levels, so summing both would price one
-    // message twice. Prefer the entry level when present, else the
-    // message level, keeping the exactly-once-per-message contract.
-    const candidates: unknown[] = [];
+    // message twice. Merge both levels into a single per-entry view (entry
+    // cells win per field; the message level only fills gaps), keeping the
+    // exactly-once-per-message contract without dropping complementary
+    // cells when the levels carry different fields. A shared reference is
+    // naturally counted once.
     const entryUsage = record.usage;
     const messageUsage = message && typeof message === "object" ? message.usage : undefined;
-    if (
-      entryUsage !== undefined &&
-      entryUsage !== null &&
-      typeof entryUsage === "object" &&
-      !(entryUsage instanceof Map)
-    ) {
-      candidates.push(entryUsage);
-    } else if (messageUsage !== undefined) {
-      candidates.push(messageUsage);
-      // Some providers nest usage one level deeper; the per-message
-      // extractor already handles `opencode`/`tokens`/`usage` nesting, but
-      // a message that *is* a usage envelope is also honored.
-    }
-    for (const candidate of candidates) {
-      if (!candidate || typeof candidate !== "object" || candidate instanceof Map) continue;
-      const obj = candidate as Record<string, unknown>;
-      const cells = telemetryCountsFromObject(obj);
+    const entryObj =
+      entryUsage && typeof entryUsage === "object" && !(entryUsage instanceof Map)
+        ? (entryUsage as Record<string, unknown>)
+        : undefined;
+    const messageObj =
+      messageUsage && typeof messageUsage === "object" && !(messageUsage instanceof Map)
+        ? (messageUsage as Record<string, unknown>)
+        : undefined;
+    // Some providers nest usage one level deeper; the per-message
+    // extractor already handles `opencode`/`tokens`/`usage` nesting, but
+    // a message that *is* a usage envelope is also honored.
+    const primary = entryObj ?? messageObj;
+    const secondary = entryObj && messageObj && messageObj !== entryObj ? messageObj : undefined;
+    if (primary !== undefined) {
+      const primaryCells = telemetryCountsFromObject(primary);
+      const secondaryCells = secondary !== undefined ? telemetryCountsFromObject(secondary) : undefined;
+      const cells = {
+        input: primaryCells.input ?? secondaryCells?.input,
+        cached: primaryCells.cached ?? secondaryCells?.cached,
+        output: primaryCells.output ?? secondaryCells?.output,
+        cacheWrite: primaryCells.cacheWrite ?? secondaryCells?.cacheWrite,
+        reasoning: primaryCells.reasoning ?? secondaryCells?.reasoning,
+      };
       if (cells.input !== undefined) {
         seenInput = true;
         input += cells.input;
@@ -215,26 +238,9 @@ export function collectPiSessionTelemetry(branch: readonly unknown[]): {
         seenReasoning = true;
         reasoning += cells.reasoning;
       }
-      const allowanceHere =
-        allowanceFromTelemetryObject(obj) ??
-        (obj.opencode && typeof obj.opencode === "object"
-          ? allowanceFromTelemetryObject(obj as Record<string, unknown>)
-          : undefined);
-      // Also look one level deeper for allowance wrapped as
-      // `{ opencode: { allowance } }` inside `tokens`/`usage` envelopes.
-      let allowanceFound = allowanceHere;
-      if (allowanceFound === undefined) {
-        for (const key of ["tokens", "usage"] as const) {
-          const nested = obj[key];
-          if (nested && typeof nested === "object" && !(nested instanceof Map)) {
-            const v = allowanceFromTelemetryObject(nested as Record<string, unknown>);
-            if (v !== undefined) {
-              allowanceFound = v;
-              break;
-            }
-          }
-        }
-      }
+      const allowanceFound =
+        allowanceFromCandidateObject(primary) ??
+        (secondary !== undefined ? allowanceFromCandidateObject(secondary) : undefined);
       if (allowanceFound !== undefined) {
         seenAllowance = true;
         allowance += allowanceFound;
