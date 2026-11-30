@@ -340,7 +340,7 @@ describe("pi offline worker", () => {
     const dir = await tempWorkdir();
     try {
       const expectations: Record<PiWorkerIntent, string[]> = {
-        implement: ["jumi_skip", "jumi_blocked_on", "jumi_set_pr_body", "jumi_set_handoff"],
+        implement: ["jumi_skip", "jumi_no_changes", "jumi_blocked_on", "jumi_set_pr_body", "jumi_set_handoff"],
         "follow-up": ["jumi_no_changes", "jumi_set_pr_body", "jumi_set_handoff", "jumi_finding_response"],
         conflict: ["jumi_set_pr_body", "jumi_set_handoff"],
       };

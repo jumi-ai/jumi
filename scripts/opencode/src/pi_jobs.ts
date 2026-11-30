@@ -1508,7 +1508,8 @@ export async function runPiWorkerJob(
     // The PR-body refresh below is the single post-settlement call site for
     // both the no-changes path and the pushed path, so the two outcomes
     // cannot drift.
-    const skipReason = store.getSkipReason() ?? (intent === "follow-up" ? store.getNoChangesReason() : undefined);
+    // Tolerant implement no-op: jumi_no_changes is accepted as an alias for jumi_skip (see pi_worker). Only the clean-tree path reaches here as no-changes; dirty work still flows to publication below.
+    const skipReason = store.getSkipReason() ?? store.getNoChangesReason();
     const blocked = store.getBlockedOn();
     if (blocked) {
       const reason = `pi blocked on ${blocked.ref}: ${blocked.reason}`;
