@@ -382,12 +382,9 @@ export async function maybeTakeoverPr(input: TakeoverInput): Promise<TakeoverOut
   // owner) refuses the takeover with one note and no marker, and the
   // collaborator lookup is never used as a fallback.
   {
-    const {
-      decideOwnerAdmission,
-      loadOwnerSettings,
-      postOwnerDenialNoteOnce,
-      resolveOwnerGateRequired,
-    } = await import("./owner_gate.ts");
+    const { decideOwnerAdmission, loadOwnerSettings, postOwnerDenialNoteOnce, resolveOwnerGateRequired } = await import(
+      "./owner_gate.ts"
+    );
     const ownerLoad = input.ownerLoad ?? (await loadOwnerSettings(input.api, input.owner, { log }));
     const required = resolveOwnerGateRequired(input.owner, input.ownerRequired, input.ownerPolicy);
     if (decideOwnerAdmission(input.owner, ownerLoad, required).denied) {

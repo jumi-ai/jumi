@@ -729,9 +729,7 @@ describe("owner settings denial (#1028)", () => {
       expect(resolveOwnerGateRequired("acme", false, undefined)).toBe(false);
       expect(resolveOwnerGateRequired("other", true, undefined)).toBe(true);
       expect(resolveOwnerGateRequired("acme", undefined, { allowedOrgs: [], allowedRepos: [] })).toBe(false);
-      expect(resolveOwnerGateRequired("other", undefined, { allowedOrgs: ["other"], allowedRepos: [] })).toBe(
-        true
-      );
+      expect(resolveOwnerGateRequired("other", undefined, { allowedOrgs: ["other"], allowedRepos: [] })).toBe(true);
 
       // Normal webhook path: neither ownerRequired nor ownerPolicy is set.
       const fake = makeRecordingForge({ ownerMissing: true });
