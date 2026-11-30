@@ -196,8 +196,7 @@ const SCENARIOS: Scenario[] = [
   {
     name: "owner file with forbidden additions key is invalid (write access)",
     repoYaml: undefined,
-    ownerYaml:
-      yamlList("trusted_senders", ["alice", "bob"]) + yamlList("additional_trusted_senders", ["alice"]),
+    ownerYaml: yamlList("trusted_senders", ["alice", "bob"]) + yamlList("additional_trusted_senders", ["alice"]),
     env: undefined,
     expected: ["dave"],
     expectLookups: "per-candidate",
