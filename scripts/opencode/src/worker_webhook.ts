@@ -134,7 +134,9 @@ export async function effectiveWorkerPolicyForRepo(
     return { ...fallback, trustedSenderLogins: policy.trustedSenderLogins };
   }
   if (isRepoUnreadableMergedLoad(policy.load)) {
-    log?.(`repo settings unreadable for ${owner}/${repo}@${branch}: repository file unreadable, owner defaults apply with safeguards`);
+    log?.(
+      `repo settings unreadable for ${owner}/${repo}@${branch}: repository file unreadable, owner defaults apply with safeguards`
+    );
   }
   return {
     ...basePolicy,
