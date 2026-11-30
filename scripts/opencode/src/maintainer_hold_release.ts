@@ -9,7 +9,7 @@ import {
 } from "./followup.ts";
 import { loginInList } from "./followup_webhook.ts";
 import { resolveSettledHoldThreads } from "./hold_resolve.ts";
-import { loadOwnerLoginLists } from "./owner_settings.ts";
+import { loadOwnerLoginLists } from "./owner_login_lists.ts";
 import { hasTrustedSenders, type PermissionApi, senderCanSteer } from "./permissions.ts";
 import type { Comment, InlineComment, Pull, PullReview } from "./ports.ts";
 import {

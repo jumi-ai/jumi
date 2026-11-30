@@ -39,7 +39,7 @@ import {
   resolveIndependentReviewers,
 } from "./independent_review.ts";
 import { isInfraFailure } from "./infra.ts";
-import { loadOwnerLoginLists } from "./owner_settings.ts";
+import { loadOwnerLoginLists } from "./owner_login_lists.ts";
 import { resolvePermissions } from "./permissions.ts";
 import type { PiAttemptStamp } from "./pi_attempt.ts";
 import type {

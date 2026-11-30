@@ -1,4 +1,4 @@
-import { type OwnerLoginLists, resolvePolicyOwner } from "./owner_settings.ts";
+import { type OwnerLoginLists, resolvePolicyOwner } from "./owner_login_lists.ts";
 import type { Forge } from "./ports.ts";
 import {
   type CiGateWait,

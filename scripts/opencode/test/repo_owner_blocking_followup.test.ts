@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { shouldEnqueueIssueCommentFollowUp } from "../src/followup_webhook.ts";
 import { shouldHandoverFollowUp } from "../src/handover.ts";
-import { loadOwnerLoginLists, OWNER_CONFIG_REPO } from "../src/owner_settings.ts";
+import { loadOwnerLoginLists } from "../src/owner_login_lists.ts";
+import { OWNER_CONFIG_REPO } from "../src/owner_settings.ts";
 import { deriveRepoPolicy, resolveRepoPolicy } from "../src/repo_policy.ts";
 import {
   effectiveBlockingQuestionAuthors,

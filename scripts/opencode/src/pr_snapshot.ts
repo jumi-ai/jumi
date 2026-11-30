@@ -23,7 +23,8 @@ import {
   isLeftToAuthor,
   leaveConflictsAuthorReason,
 } from "./ignore_conflicts.ts";
-import { loadOwnerLoginLists, type OwnerSnapshot, ownerLoginListsFromSnapshot } from "./owner_settings.ts";
+import { loadOwnerLoginLists, ownerLoginListsFromSnapshot } from "./owner_login_lists.ts";
+import type { OwnerSnapshot } from "./owner_settings.ts";
 import type { Comment, Pull } from "./ports.ts";
 import type { CloserSnapshot, PrDecisionSnapshot } from "./pr_decision.ts";
 import {
