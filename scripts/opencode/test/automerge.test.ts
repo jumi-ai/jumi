@@ -188,9 +188,7 @@ describe("automerge opt-in", () => {
   });
 
   test("owner lookup error fails closed: no schedule, one note", async () => {
-    const boom = new Error(
-      "Gitea API GET https://example.invalid/api/v1/repos/kirmanak/jumi-config → 500: boom"
-    );
+    const boom = new Error("Gitea API GET https://example.invalid/api/v1/repos/kirmanak/jumi-config → 500: boom");
     const api = automergeApi({
       getRepo: async (_owner: string, repo: string) => {
         if (repo === "jumi-config") throw boom;
