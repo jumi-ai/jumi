@@ -478,9 +478,9 @@ async function wakeJobsFromPull(
 
 export async function cancelLedgerWorkerJobs(opts: {
   store: Pick<ReviewJobStore, "cancelQueuedForIssue" | "clearIssueSkipLatch" | "skipLatches">;
-  // biome-ignore lint/suspicious/noExplicitAny: fresh-evidence reads need the full forge; fakes vary.
   api: Pick<IssueApi, "findStickyIssueComment" | "createIssueComment" | "updateIssueComment"> &
     Partial<HoldStatusApi> &
+    // biome-ignore lint/suspicious/noExplicitAny: fresh-evidence reads need the full forge; fakes vary.
     Record<string, any>;
   owner: string;
   repo: string;

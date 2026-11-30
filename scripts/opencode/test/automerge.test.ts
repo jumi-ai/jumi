@@ -746,7 +746,16 @@ describe("automerge after push", () => {
       botUsername: "jumi",
       log: () => undefined,
     });
-    expect(api.calls).toEqual(["getPRFiles", "getPR", "getRepo", "getRepoFile", "getRepo", "getRepoFile", "getRepo", "getRepoFile"]);
+    expect(api.calls).toEqual([
+      "getPRFiles",
+      "getPR",
+      "getRepo",
+      "getRepoFile",
+      "getRepo",
+      "getRepoFile",
+      "getRepo",
+      "getRepoFile",
+    ]);
     expect(api.calls).not.toContain("scheduleAutoMerge");
     expect(api.calls).not.toContain("cancelAutoMerge");
     expect(api.notes).toEqual([]);
@@ -769,7 +778,16 @@ describe("automerge after push", () => {
       botUsername: "jumi",
       log: () => undefined,
     });
-    expect(api.calls).toEqual(["getPRFiles", "getPR", "getRepo", "getRepoFile", "getRepo", "getRepoFile", "getRepo", "getRepoFile"]);
+    expect(api.calls).toEqual([
+      "getPRFiles",
+      "getPR",
+      "getRepo",
+      "getRepoFile",
+      "getRepo",
+      "getRepoFile",
+      "getRepo",
+      "getRepoFile",
+    ]);
     expect(api.calls).not.toContain("scheduleAutoMerge");
     expect(api.calls).not.toContain("cancelAutoMerge");
     expect(api.notes).toEqual([]);
@@ -875,7 +893,15 @@ describe("automerge repository settings file", () => {
     const result = await scheduleAutomergeForPr(scheduleInput(api));
     expect(result).toEqual({ scheduled: false });
     expect(api.notes).toEqual([]);
-    expect(api.calls).toEqual(["getPRFiles", "getRepoFile", "getRepo", "getRepoFile", "getRepo", "getRepoFile", "getPR"]);
+    expect(api.calls).toEqual([
+      "getPRFiles",
+      "getRepoFile",
+      "getRepo",
+      "getRepoFile",
+      "getRepo",
+      "getRepoFile",
+      "getPR",
+    ]);
   });
 
   test("automerge off schedules nothing with no note", async () => {
