@@ -1809,6 +1809,15 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
     await postReviewStatus(forgeApi, opts.owner, opts.repo, opts.expectedHeadSha, state, description, pr.html_url);
     return result;
   }
+  // Merge-conflict deferral (jumi#1099): shared admission backstop. A
+  // confirmed conflict never reaches the model even when CI is green.
+  if (pr.mergeable === false) {
+    const { MERGE_CONFLICT_WAIT_REASON } = await import("./review_conflict.ts");
+    const result: ReviewResult = { status: "skipped", reason: MERGE_CONFLICT_WAIT_REASON };
+    const { state, description } = statusForResult(result);
+    await postReviewStatus(forgeApi, opts.owner, opts.repo, opts.expectedHeadSha, state, description, pr.html_url);
+    return result;
+  }
 
   // A pull that changes the repository settings file to an invalid file
   // fails the review check with the parser's error, and a valid head file
@@ -1839,6 +1848,15 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
     return { status: "skipped", reason: settingsFailure };
   }
 
+  {
+    const { isConflictLookupRetryMarker, isConflictWaitMarker } = await import("./review_conflict.ts");
+    // A stale conflict park must never become a forge status or block the
+    // reconciled review: the live `mergeable` check above already owns the
+    // verdict, so ignore the marker and run the reconciled head.
+    if (opts.error && (isConflictWaitMarker(opts.error) || isConflictLookupRetryMarker(opts.error))) {
+      opts.error = null;
+    }
+  }
   if (opts.error && !opts.resultMarkdown) {
     // Internal CI wait/retry markers must never become a forge status
     // description. A leaked `ci-wait-*` / `ci-lookup-retry:*` marker would

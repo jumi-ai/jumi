@@ -50,12 +50,7 @@ import {
   type WebhookPolicy,
 } from "./webhook.ts";
 import type { DeliveryDedupe } from "./webhook_delivery.ts";
-import {
-  type HandleWorkerWebhookDeps,
-  handleWorkerWebhookEvent,
-  settleReviewsForClosedPull,
-  type WorkerWebhookPolicy,
-} from "./worker_webhook.ts";
+import { type HandleWorkerWebhookDeps, handleWorkerWebhookEvent, type WorkerWebhookPolicy } from "./worker_webhook.ts";
 
 function sameTrustedList(a: readonly string[] | undefined, b: readonly string[] | undefined): boolean {
   if (a === b) return true;
@@ -637,13 +632,18 @@ export async function handleGithubWebhookEvent(
       if (decision.type === "skip") return skipped(decision.reason, logger);
       const receivedAt = new Date().toISOString();
       const reviewResults: EnqueueResult[] = [];
-      const ciApi = deps.ciApi ?? deps.worker?.ciApi;
+      const ciApi = (deps.ciApi ?? deps.worker?.ciApi) as never;
       const ciHome = deps.ciHome ?? deps.worker?.ciHome ?? "/data";
       for (const partial of decision.jobs) {
         const gated = await enqueueCiWakeWithGate(
           deps.review,
           { ...partial, delivery, receivedAt },
-          { ciApi, home: ciHome, logger }
+          {
+            ciApi,
+            conflictApi: (deps.worker?.api as never) ?? (deps.getPR ? ({ getPR: deps.getPR } as never) : undefined),
+            home: ciHome,
+            logger,
+          }
         );
         if ("waiting" in gated) {
           logger(`waiting ${gated.key} delivery=${delivery}`);
@@ -857,7 +857,8 @@ export async function handleGithubWebhookEvent(
           }
         }
         const result = await enqueueReviewWithCiGate(deps.review, job, {
-          ciApi: deps.ciApi ?? deps.worker?.ciApi,
+          ciApi: (deps.ciApi ?? deps.worker?.ciApi) as never,
+          conflictApi: (deps.worker?.api as never) ?? (deps.getPR ? ({ getPR: deps.getPR } as never) : undefined),
           home: deps.ciHome ?? deps.worker?.ciHome ?? "/data",
           logger,
           ...(typeof payload.pull_request.base?.ref === "string" && payload.pull_request.base.ref
@@ -1055,6 +1056,8 @@ export async function handleGithubWebhookEvent(
       }
     }
     if (deps.worker && (action === "closed" || action === "merged")) {
+      const { settleClosedFromBody } = await import("./review_conflict.ts");
+      await settleClosedFromBody(reviewSitsFor(deps), deps.review, rawBody, logger);
       return handleWorkerWebhookEvent(
         rawBody,
         event,
@@ -1069,19 +1072,20 @@ export async function handleGithubWebhookEvent(
       );
     }
     if ((action === "closed" || action === "merged") && event === "pull_request") {
-      // Review-only mode has no worker handler to record the close: mark it
-      // here so the board hides the requeue row, and settle the pull's
-      // review rows. Forge-free, best-effort.
-      try {
-        const payload = parsePullRequestPayload(rawBody);
-        const [owner, repo] = payload.repository.full_name.split("/");
-        const sits = reviewSitsFor(deps);
-        if (owner && repo) {
-          await settleReviewsForClosedPull(sits, deps.review, owner, repo, payload.pull_request.number, logger);
-        }
-      } catch {
-        // Best-effort marker only; the skip below owns the response.
-      }
+      const { settleClosedFromBody } = await import("./review_conflict.ts");
+      await settleClosedFromBody(reviewSitsFor(deps), deps.review, rawBody, logger);
+    }
+    if (action === "edited" && event === "pull_request" && deps.review && deps.worker?.api) {
+      const { editedWakeFromBody } = await import("./review_conflict.ts");
+      const w = await editedWakeFromBody({
+        api: deps.worker.api as never,
+        review: deps.review as never,
+        ciHome: deps.ciHome ?? deps.worker?.ciHome ?? "/data",
+        logger,
+        rawBody,
+        delivery: `conflict-edited-${delivery}`,
+      });
+      if (w) return json(202, w);
     }
     return skipped(action ? `unsupported action ${action}` : `unsupported event ${event ?? "pull_request"}`, logger);
   }
@@ -1167,13 +1171,18 @@ export async function handleGithubWebhookEvent(
       if (deps.review) {
         const reviewDecision = await shouldEnqueueWorkflowJobReview(payload, policy, deps.worker.api, logger);
         if (reviewDecision.type === "enqueue") {
-          const ciApi = deps.ciApi ?? deps.worker?.ciApi;
+          const ciApi = (deps.ciApi ?? deps.worker?.ciApi) as never;
           const ciHome = deps.ciHome ?? deps.worker?.ciHome ?? "/data";
           for (const partial of reviewDecision.jobs) {
             const gated = await enqueueCiWakeWithGate(
               deps.review,
               { ...partial, delivery, receivedAt },
-              { ciApi, home: ciHome, logger }
+              {
+                ciApi,
+                conflictApi: (deps.worker?.api as never) ?? (deps.getPR ? ({ getPR: deps.getPR } as never) : undefined),
+                home: ciHome,
+                logger,
+              }
             );
             if ("waiting" in gated) {
               logger(`waiting ${gated.key} delivery=${delivery}`);
@@ -1301,6 +1310,18 @@ export async function handleGithubWebhookEvent(
         }
       } catch (err) {
         logger(`strict refresh wake failed: ${errorMessage(err)}`);
+      }
+      if (deps.review && deps.worker?.api) {
+        const { pushWakeFromBody } = await import("./review_conflict.ts");
+        const rc = await pushWakeFromBody({
+          pushRef: payload.ref,
+          fullName: payload.repository?.full_name,
+          api: deps.worker.api as never,
+          review: deps.review as never,
+          ciHome: deps.ciHome ?? deps.worker?.ciHome ?? "/data",
+          logger,
+        });
+        if ((rc.woken > 0 || rc.kept > 0) && jobs.length === 0) return json(202, { queued: rc.woken > 0 });
       }
       if (jobs.length === 0) {
         if (decision.type === "skip") return skipped(decision.reason, logger);

@@ -844,7 +844,7 @@ export async function handleWorkerWebhookEvent(
         const gated = await enqueueCiWakeWithGate(
           deps.review,
           { ...partial, delivery, receivedAt },
-          { ciApi: deps.ciApi, home: ciHome, logger }
+          { ciApi: deps.ciApi as never, conflictApi: deps.api as never, home: ciHome, logger }
         );
         if ("waiting" in gated) {
           logger(`waiting ${gated.key} delivery=${delivery}`);
@@ -911,7 +911,7 @@ export async function handleWorkerWebhookEvent(
             const gated = await enqueueCiWakeWithGate(
               deps.review,
               { ...partial, delivery, receivedAt },
-              { ciApi: deps.ciApi, home: ciHome, logger }
+              { ciApi: deps.ciApi as never, conflictApi: deps.api as never, home: ciHome, logger }
             );
             if ("waiting" in gated) {
               logger(`waiting ${gated.key} delivery=${delivery}`);
@@ -1046,6 +1046,37 @@ export async function handleWorkerWebhookEvent(
         }
       } catch (err) {
         logger(`strict refresh wake failed: ${errorMessage(err)}`);
+      }
+      // Merge-conflict target-push reconcile (jumi#1099): a push to the PR's
+      // actual target (including a non-default target) can clear a real
+      // conflict without a new head SHA. Re-enqueue parked conflict waits
+      // through the ordinary CI gate; same-SHA dedupe promotes, not swallows.
+      // Production wake path for Gitea target pushes is this `push` handler
+      // (`handleWorkerWebhookEvent` via the worker router).
+      try {
+        if (deps.review && deps.api) {
+          const { wakeConflictWaitsForPush } = await import("./review_conflict.ts");
+          const [pushOwner, pushRepo] = (payload.repository?.full_name ?? "").split("/");
+          if (pushOwner && pushRepo) {
+            const reconciled = await wakeConflictWaitsForPush({
+              pushRef: payload.ref,
+              owner: pushOwner,
+              repo: pushRepo,
+              api: deps.api as never,
+              review: deps.review as never,
+              ciHome: deps.ciHome ?? "/data",
+              logger,
+            });
+            if (reconciled.woken > 0 || reconciled.kept > 0) {
+              logger(
+                `conflict push reconcile ${pushOwner}/${pushRepo}@${payload.ref} woken=${reconciled.woken} kept=${reconciled.kept}`
+              );
+              if (keys.length === 0) return json(202, { queued: reconciled.woken > 0 });
+            }
+          }
+        }
+      } catch (err) {
+        logger(`conflict push reconcile failed: ${errorMessage(err)}`);
       }
       if (keys.length > 0) return json(202, { queued: true, keys });
       if (decision.type === "skip") return skipped(decision.reason, logger);
