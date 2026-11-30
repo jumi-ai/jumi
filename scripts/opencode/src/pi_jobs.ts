@@ -763,7 +763,7 @@ export interface PiWorkerJobOptions {
     botUsername: string;
     opencodeTimeoutMs?: number;
     /** Owners that must have a readable `<owner>/jumi-config` `.jumi.yml`. Unset means none. */
-    configRequiredOwners?: readonly string[] | undefined | null;
+    configRequiredOwners?: readonly string[] | Set<string> | Record<string, string | undefined> | undefined | null;
   };
   api: IssueApi;
   logger?: (message: string) => void;

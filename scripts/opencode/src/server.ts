@@ -1924,6 +1924,7 @@ export async function startReviewer(config: ServiceConfig, deps: StartReviewerDe
               deploymentTrusted: config.trustedSenderLogins,
               deploymentIgnore: config.followupIgnoreLogins,
               deploymentBlocking: config.blockingQuestionAuthors,
+              configRequiredOwners: (config as { configRequiredOwners?: readonly string[] }).configRequiredOwners,
               reviewTrust: {
                 ...(config.webhookSecret ? { webhookSecret: config.webhookSecret } : {}),
                 forgeIdentity: config.forgeIdentity ?? defaultForgeIdentity(config.giteaUrl, config.botUsername),

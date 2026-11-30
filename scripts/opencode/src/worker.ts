@@ -459,6 +459,7 @@ export async function handleIssueCancel(
     deploymentTrusted: config.trustedSenderLogins,
     deploymentIgnore: config.followupIgnoreLogins,
     deploymentBlocking: config.blockingQuestionAuthors,
+    configRequiredOwners: (config as { configRequiredOwners?: readonly string[] }).configRequiredOwners,
     log: (message) => log(message),
     reason: "unassigned",
     trust: {

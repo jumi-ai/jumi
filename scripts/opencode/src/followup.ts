@@ -336,6 +336,7 @@ async function resolveHeldEarlyThroughGate(
     deploymentTrusted?: readonly string[];
     deploymentIgnore?: readonly string[];
     deploymentBlocking?: readonly string[];
+    configRequiredOwners?: ImplementOptions["configRequiredOwners"];
     trigger?: IssueJob["trigger"];
     log: (message: string) => void;
     reviewTrust?: ImplementOptions["reviewTrust"];
@@ -395,6 +396,7 @@ async function resolveHeldEarlyThroughGate(
       deploymentTrusted: opts.deploymentTrusted,
       deploymentIgnore: opts.deploymentIgnore,
       deploymentBlocking: opts.deploymentBlocking,
+      configRequiredOwners: opts.configRequiredOwners,
       log: opts.log,
       ...(opts.reviewTrust
         ? {
@@ -2248,6 +2250,7 @@ export async function implementFollowUp(
         deploymentTrusted: opts.trustedSenderLogins,
         deploymentIgnore: opts.followupIgnoreLogins,
         deploymentBlocking: opts.blockingQuestionAuthors,
+        configRequiredOwners: opts.configRequiredOwners,
         trigger: opts.job.trigger,
         log,
         ...(opts.reviewTrust ? { reviewTrust: opts.reviewTrust } : {}),
@@ -2286,6 +2289,7 @@ export async function implementFollowUp(
         deploymentTrusted: opts.trustedSenderLogins,
         deploymentIgnore: opts.followupIgnoreLogins,
         deploymentBlocking: opts.blockingQuestionAuthors,
+        configRequiredOwners: opts.configRequiredOwners,
         trigger: opts.job.trigger,
         log,
         ...(opts.reviewTrust ? { reviewTrust: opts.reviewTrust } : {}),

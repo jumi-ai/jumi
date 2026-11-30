@@ -486,6 +486,7 @@ export async function cancelLedgerWorkerJobs(opts: {
   deploymentTrusted?: readonly string[];
   deploymentIgnore?: readonly string[];
   deploymentBlocking?: readonly string[];
+  configRequiredOwners?: readonly string[] | Set<string> | Record<string, string | undefined> | undefined | null;
   reviewTrust?: HandleWorkerWebhookDeps["reviewTrust"];
 }): Promise<{ key: string; cancelled: true }> {
   const key = cancelKey(opts.owner, opts.repo, opts.issueNumber);
@@ -504,6 +505,7 @@ export async function cancelLedgerWorkerJobs(opts: {
     deploymentTrusted: opts.deploymentTrusted,
     deploymentIgnore: opts.deploymentIgnore,
     deploymentBlocking: opts.deploymentBlocking,
+    configRequiredOwners: opts.configRequiredOwners,
     log: (message) => opts.logger?.(message),
     reason: "unassigned",
     ...(opts.reviewTrust
