@@ -268,19 +268,9 @@ export interface ReviewOptions {
   provenance?: ProvenanceStore;
   /** Forge kind for the provenance lookup. Defaults to `gitea`; shared parent behavior for both forges. */
   forgeKind?: string;
-  /**
-   * Lookup-time healing for stranded pre-upgrade intents: return true only
-   * when the job is known to have ended without publishing. Unset keeps
-   * the Pg store's own `review_jobs` join (production) or fails closed
-   * (memory twin without a verdict).
-   */
+  /** Heal stranded intents: true when the job ended without publishing. Unset keeps the store join. */
   provenanceNoPublishTerminal?: (jobId: number) => boolean | Promise<boolean>;
-  /**
-   * Lookup-time fallback for pre-fix merge-only pushes that landed
-   * without confirming: return true only when the job is known to have
-   * ended with a push. Unset keeps the Pg store's own `review_jobs`
-   * join (production) or fails closed (memory twin without a verdict).
-   */
+  /** Fallback for pre-fix merge-only pushes: true when the job ended with a push. Unset keeps the store join. */
   provenanceSucceededPush?: (jobId: number) => boolean | Promise<boolean>;
   remainingLeaseMs?: () => number | Promise<number>;
   extendLease?: () => Promise<boolean>;
