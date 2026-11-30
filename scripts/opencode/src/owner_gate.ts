@@ -12,9 +12,9 @@
 import { isNotFoundError } from "./forge_errors.ts";
 import {
   OWNER_SETTINGS_PATH,
-  OWNER_SETTINGS_REPOS,
   OWNER_SETTINGS_REPO,
   OWNER_SETTINGS_REPO_ALIAS,
+  OWNER_SETTINGS_REPOS,
   type OwnerFileApi,
   type OwnerPolicy,
 } from "./owner_settings.ts";

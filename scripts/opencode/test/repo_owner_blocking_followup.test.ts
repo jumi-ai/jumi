@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { shouldEnqueueIssueCommentFollowUp } from "../src/followup_webhook.ts";
 import { shouldHandoverFollowUp } from "../src/handover.ts";
 import { loadOwnerLoginLists } from "../src/owner_login_lists.ts";
-import { OWNER_CONFIG_REPO } from "../src/owner_settings.ts";
+import { OWNER_CONFIG_REPO, OWNER_SETTINGS_REPO } from "../src/owner_settings.ts";
 import { deriveRepoPolicy, resolveRepoPolicy } from "../src/repo_policy.ts";
 import {
   effectiveBlockingQuestionAuthors,
@@ -399,7 +399,7 @@ describe("owner baselines reach production", () => {
     return makeReviewApi({
       getRepo: async () => ({ default_branch: "main" }) as unknown as import("../src/ports.ts").Repo,
       getRepoFile: async (_owner: string, repo: string) => {
-        if (repo === OWNER_CONFIG_REPO) {
+        if (repo === OWNER_SETTINGS_REPO || repo === OWNER_CONFIG_REPO) {
           if (ownerContent === undefined) return { found: false };
           return { found: true, content: ownerContent };
         }
@@ -462,14 +462,15 @@ describe("owner baselines reach production", () => {
     expect(policy.status).toBe("ok");
     expect(policy.blockingQuestionAuthors).toEqual([RENOVATE, "owner-bot", "repo-bot"]);
     expect(policy.followupIgnoreLogins).toEqual([TAPIO, "owner-ignore", "repo-ignore"]);
-    expect(api.callsTo("getRepoFile").some((call) => call.args[1] === OWNER_CONFIG_REPO)).toBe(true);
+    expect(api.callsTo("getRepoFile").some((call) => call.args[1] === OWNER_SETTINGS_REPO)).toBe(true);
   });
 
   test("resolveRepoPolicy: invalid repository file keeps deployer and owner lists", async () => {
     const api = makeReviewApi({
       getRepo: async () => ({ default_branch: "main" }) as unknown as import("../src/ports.ts").Repo,
       getRepoFile: async (_owner: string, repo: string) => {
-        if (repo === OWNER_CONFIG_REPO) return { found: true, content: OWNER_REPO_CONTENT };
+        if (repo === OWNER_SETTINGS_REPO || repo === OWNER_CONFIG_REPO)
+          return { found: true, content: OWNER_REPO_CONTENT };
         return { found: true, content: "blocking_question_authors: 1\n" };
       },
     });
@@ -543,7 +544,7 @@ describe("owner baselines reach production", () => {
       api: makeReviewApi({
         getRepo: async () => ({ default_branch: "main" }) as unknown as import("../src/ports.ts").Repo,
         getRepoFile: async (_owner: string, repo: string) => {
-          if (repo === OWNER_CONFIG_REPO) {
+          if (repo === OWNER_SETTINGS_REPO || repo === OWNER_CONFIG_REPO) {
             return { found: true, content: "blocking_question_authors:\n  - renovate-bot\n" };
           }
           return { found: false };

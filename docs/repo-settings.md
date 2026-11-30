@@ -35,7 +35,7 @@ When the owner state is invalid or unreadable -- including missing for a require
 - Recovery: once the owner file is fixed, the next pickup, comment, or event is handled normally.
 - A missing owner file for a non-required owner changes nothing.
 
-The owner file also supplies baselines for the additive login lists. For `blocking_question_authors` and `followup_ignore_logins` its list unions with the deployer and repository lists (whole logins, case-insensitive, duplicates folded); an empty owner list adds nothing. The baseline is read from `<owner>/jumi-config` (a job in `jumi-config` itself reuses its own repository file instead of a second read). A missing repository or file, an unreadable file, or an invalid file means "no owner list", silent except that invalid and unreadable files are logged where the decision already logs. The owner file never removes anything.
+The owner file also supplies baselines for the additive login lists. For `blocking_question_authors` and `followup_ignore_logins` its list unions with the deployer and repository lists (whole logins, case-insensitive, duplicates folded); an empty owner list adds nothing. The baseline is read from `<owner>/.jumi` (`<owner>/jumi-config` is accepted as an alias; `.jumi` wins when both exist) (a job in either settings repository itself reuses its own repository file instead of a second read). A missing repository or file, an unreadable file, or an invalid file means "no owner list", silent except that invalid and unreadable files are logged where the decision already logs. The owner file never removes anything.
 
 ## Key table
 

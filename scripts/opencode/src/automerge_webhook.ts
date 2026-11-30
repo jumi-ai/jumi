@@ -49,7 +49,7 @@ export function parseAutomergeLabelEvent(rawBody: Uint8Array): ParsedLabelEvent 
   }
   if (typeof parsed !== "object" || parsed === null) return undefined;
   const record = parsed as Record<string, unknown>;
-  const action = typeof record["action"] === "string" ? (record["action"] as string) : "";
+  const action = typeof record.action === "string" ? (record.action as string) : "";
   const isGithubAction = action === "labeled" || action === "unlabeled";
   const isGiteaAction = action === "label_updated" || action === "label_cleared";
   if (!isGithubAction && !isGiteaAction) return undefined;

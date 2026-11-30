@@ -831,4 +831,4 @@ export async function runAgy(opts: EngineRunOptions): Promise<EngineResult> {
   }
 }
 
-const agyEngine: Engine = runAgy;
+const _agyEngine: Engine = runAgy;

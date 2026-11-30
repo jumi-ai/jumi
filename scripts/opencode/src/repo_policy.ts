@@ -81,7 +81,7 @@ export interface ResolveRepoPolicyOptions {
   onUnreadable: "fallback" | "throw";
   /** Memoised policy: returned verbatim unless combined with new owner baselines. */
   reuse?: RepoPolicy | undefined;
-  /** Owner baselines; when absent the resolver reads `<owner>/jumi-config` itself. */
+  /** Owner baselines; when absent the resolver reads `<owner>/.jumi` itself (`<owner>/jumi-config` alias). */
   ownerBlockingQuestionAuthors?: readonly string[] | undefined | null;
   ownerFollowupIgnoreLogins?: readonly string[] | undefined | null;
 }
@@ -161,7 +161,8 @@ function deploymentOnlyPolicy(
 
 /**
  * Resolve the effective per-repository policy: one `.jumi.yml` read through
- * `loadRepoSettings` plus the owner baselines from `<owner>/jumi-config` when
+ * `loadRepoSettings` plus the owner baselines from `<owner>/.jumi` (`<owner>/jumi-config`
+ * alias fallback) when
  * the caller does not supply them (a missing, invalid, or unreadable owner
  * file contributes nothing). Callers keep their own log wording by reading
  * `status`/`error`. `onUnreadable: "fallback"` returns the deployment-only

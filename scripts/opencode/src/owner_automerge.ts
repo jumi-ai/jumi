@@ -16,7 +16,7 @@ import {
   ownerDenialLogCause,
   postOwnerDenialNoteOnce,
 } from "./owner_gate.ts";
-import { isOwnerRequired, parseRequiredOwners, type OwnerPolicy } from "./owner_settings.ts";
+import { isOwnerRequired, type OwnerPolicy, parseRequiredOwners } from "./owner_settings.ts";
 import { REPO_SETTINGS_PATH } from "./repo_settings.ts";
 
 type GateApi = {
@@ -374,16 +374,4 @@ export async function cancelForUnreadableFiles(
   log?: (message: string) => void
 ): Promise<void> {
   await cancelOwnedScheduleForBlockedPull(api, owner, repo, prNumber, log);
-}
-
-/** @deprecated Use {@link cancelForUnreadableFiles} (fail closed, no gate needed). */
-export async function cancelForUnreadableFilesWhenOptedIn(
-  api: GateApi,
-  owner: string,
-  repo: string,
-  prNumber: number,
-  _gate: GateInput,
-  log?: (message: string) => void
-): Promise<void> {
-  await cancelForUnreadableFiles(api, owner, repo, prNumber, log);
 }

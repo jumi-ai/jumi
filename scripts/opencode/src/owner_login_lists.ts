@@ -1,5 +1,5 @@
 import { isNotFoundError } from "./forge_errors.ts";
-import { OWNER_CONFIG_REPO, type OwnerSnapshot } from "./owner_settings.ts";
+import { OWNER_SETTINGS_REPOS, type OwnerSnapshot } from "./owner_settings.ts";
 import { loadRepoSettings, type RepoSettingsFileApi, type RepoSettingsLoad } from "./repo_settings.ts";
 import { errorMessage } from "./util/error.ts";
 
@@ -8,7 +8,8 @@ import { errorMessage } from "./util/error.ts";
  * `followup_ignore_logins`).
  *
  * For a repository `<owner>/<repo>`, the owner file is `.jumi.yml` on the default
- * branch of `<owner>/jumi-config` (the config repository's own default branch, never
+ * branch of `<owner>/.jumi` (`<owner>/jumi-config` is accepted as an alias;
+ * `.jumi` wins when both exist) (the settings repository's own default branch, never
  * the target repository's branch, a pull request head, a fork, or a worktree). Same
  * format, parser, and key names as the repository file. The owner file is optional
  * and silent: a missing repository or file, an invalid file, an unreadable file, or
@@ -55,35 +56,51 @@ export async function loadOwnerLoginLists(
     const trimmedOwner = owner.trim();
     if (!trimmedOwner) return {};
     let ownerRef = "";
+    let ownerRepo = "";
     try {
       const getRepo = api.getRepo;
       if (typeof getRepo !== "function") return {};
-      const info = await getRepo.call(api, trimmedOwner, OWNER_CONFIG_REPO);
-      ownerRef = info?.default_branch?.trim() ? info.default_branch.trim() : "";
-    } catch (err) {
-      if (!isNotFoundError(err)) {
-        log?.(`owner settings unreadable for ${trimmedOwner}/${OWNER_CONFIG_REPO}: ${errorMessage(err)}`);
+      for (const candidate of OWNER_SETTINGS_REPOS) {
+        try {
+          const info = await getRepo.call(api, trimmedOwner, candidate);
+          const branch = info?.default_branch?.trim() ? info.default_branch.trim() : "";
+          if (branch) {
+            ownerRef = branch;
+            ownerRepo = candidate;
+            break;
+          }
+          // Repo exists but names no branch: missing, stop without the alias.
+          return {};
+        } catch (err) {
+          if (!isNotFoundError(err)) {
+            log?.(`owner settings unreadable for ${trimmedOwner}/${candidate}: ${errorMessage(err)}`);
+            return {};
+          }
+          // Try the next candidate.
+        }
       }
+    } catch (err) {
+      log?.(`owner settings unreadable for ${owner}/${OWNER_SETTINGS_REPOS[0]}: ${errorMessage(err)}`);
       return {};
     }
-    if (!ownerRef) return {};
+    if (!ownerRef || !ownerRepo) return {};
     let load: RepoSettingsLoad;
     try {
-      load = await loadRepoSettings(api, trimmedOwner, OWNER_CONFIG_REPO, ownerRef);
+      load = await loadRepoSettings(api, trimmedOwner, ownerRepo, ownerRef);
     } catch (err) {
       if (!isNotFoundError(err)) {
-        log?.(`owner settings unreadable for ${trimmedOwner}/${OWNER_CONFIG_REPO}@${ownerRef}: ${errorMessage(err)}`);
+        log?.(`owner settings unreadable for ${trimmedOwner}/${ownerRepo}@${ownerRef}: ${errorMessage(err)}`);
       }
       return {};
     }
     if (load.state === "invalid") {
-      log?.(`owner settings invalid for ${trimmedOwner}/${OWNER_CONFIG_REPO}@${ownerRef}: ${load.error}`);
+      log?.(`owner settings invalid for ${trimmedOwner}/${ownerRepo}@${ownerRef}: ${load.error}`);
       return {};
     }
     if (load.state !== "valid") return {};
     return listsFromLoad(load);
   } catch (err) {
-    log?.(`owner settings unreadable for ${owner}/${OWNER_CONFIG_REPO}: ${errorMessage(err)}`);
+    log?.(`owner settings unreadable for ${owner}/${OWNER_SETTINGS_REPOS[0]}: ${errorMessage(err)}`);
     return {};
   }
 }
@@ -96,8 +113,10 @@ export async function loadOwnerLoginLists(
  * for the union without a second owner read.
  *
  * Owner baseline for one resolve: explicit caller lists win, otherwise the
- * config-repository shortcut applies when the job is in `jumi-config` itself,
- * otherwise `<owner>/jumi-config` is read (missing/invalid/unreadable means
+ * settings-repository shortcut applies when the job is in `<owner>/.jumi`
+ * or `<owner>/jumi-config` itself,
+ * otherwise `<owner>/.jumi` is read (`<owner>/jumi-config` is the alias fallback;
+ * missing/invalid/unreadable means
  * no owner list). Never throws.
  */
 export function ownerLoginListsFromSnapshot(snapshot: OwnerSnapshot | undefined | null): OwnerLoginLists {
@@ -124,8 +143,9 @@ export async function resolvePolicyOwner(
   load: RepoSettingsLoad
 ): Promise<OwnerLoginLists | undefined> {
   if (explicit !== undefined) return explicit;
-  if (repo.trim().toLowerCase() === OWNER_CONFIG_REPO) {
-    // The job is in the config repository itself: the already-read repository
+  const needle = repo.trim().toLowerCase();
+  if ((OWNER_SETTINGS_REPOS as readonly string[]).some((candidate) => candidate.toLowerCase() === needle)) {
+    // The job is in the owner settings repository itself: the already-read repository
     // file is the owner file, so its lists serve both roles without a second read.
     const self = listsFromLoad(load);
     if (self.blockingQuestionAuthors === undefined && self.followupIgnoreLogins === undefined) return undefined;

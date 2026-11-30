@@ -246,9 +246,7 @@ async function resolveOwnerLocation(
 ): Promise<OwnerLocation> {
   for (const candidate of repos) {
     try {
-      const info = await withOwnerRetry(() =>
-        (api.getRepo as NonNullable<OwnerFileApi["getRepo"]>)(owner, candidate)
-      );
+      const info = await withOwnerRetry(() => (api.getRepo as NonNullable<OwnerFileApi["getRepo"]>)(owner, candidate));
       const branch = info?.default_branch?.trim();
       if (branch) return { repo: candidate, ref: branch };
       return { unreadable: `default branch for ${owner}/${candidate} cannot be resolved` };
@@ -272,12 +270,7 @@ async function readOwnerFileAtRef(
   for (const candidate of repos) {
     try {
       const read = await withOwnerRetry(() =>
-        (api.getRepoFile as NonNullable<OwnerFileApi["getRepoFile"]>)(
-          owner,
-          candidate,
-          OWNER_SETTINGS_PATH,
-          ref
-        )
+        (api.getRepoFile as NonNullable<OwnerFileApi["getRepoFile"]>)(owner, candidate, OWNER_SETTINGS_PATH, ref)
       );
       if (read.found === true && typeof read.content === "string") return { content: read.content, repo: candidate };
       if (read.found === true) return { unreadable: `owner file has no content for ${owner}/${candidate}@${ref}` };
