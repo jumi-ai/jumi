@@ -164,9 +164,7 @@ export function resolveIndependentReviewers(input: {
   // intent's job id and kind so a provenance state is traceable from the board.
   if (provenance.status === "pending" || provenance.status === "failed") {
     const job =
-      provenance.jobId != null
-        ? ` (job ${provenance.jobId}${provenance.jobKind ? ` ${provenance.jobKind}` : ""})`
-        : "";
+      provenance.jobId != null ? ` (job ${provenance.jobId}${provenance.jobKind ? ` ${provenance.jobKind}` : ""})` : "";
     return unknownOutcome(
       head,
       provenance.status,

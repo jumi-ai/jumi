@@ -101,6 +101,7 @@ export interface ProvenanceLookup {
   publisher?: RunnerStamp | null;
   jobId?: number | null;
   jobKey?: string | null;
+  jobKind?: string | null;
 }
 
 export const PROVENANCE_SCHEMA_SQL = `
@@ -422,6 +423,7 @@ export class MemoryProvenanceStore implements ProvenanceStore {
         publisher: row.publisher,
         jobId: row.jobId,
         jobKey: row.jobKey,
+        jobKind: row.jobKind,
       };
     }
     return unknownLookup({ forge: norm, owner, repo, prNumber: 0, branch: "", headSha: head });
@@ -455,6 +457,7 @@ export class MemoryProvenanceStore implements ProvenanceStore {
         publisher: known.publisher,
         jobId: known.jobId,
         jobKey: known.jobKey,
+        jobKind: known.jobKind,
       };
     }
     const effectiveLookup = jobLookup ?? this.jobLookup;
@@ -939,6 +942,7 @@ export class PgProvenanceStore implements ProvenanceStore {
         publisher: row.publisher,
         jobId: row.jobId,
         jobKey: row.jobKey,
+        jobKind: row.jobKind,
       };
     }
     return unknownLookup({ forge: norm, owner, repo, prNumber: 0, branch: "", headSha: head });
@@ -972,6 +976,7 @@ export class PgProvenanceStore implements ProvenanceStore {
         publisher: known.publisher,
         jobId: known.jobId,
         jobKey: known.jobKey,
+        jobKind: known.jobKind,
       };
     }
     const intents = asRows<IntentRow>(

@@ -163,5 +163,6 @@ export function lookupFromIntent(
     publisher: intent.publisher,
     jobId: intent.jobId,
     jobKey: intent.jobKey,
+    jobKind: intent.jobKind,
   };
 }

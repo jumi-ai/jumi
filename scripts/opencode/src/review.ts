@@ -1263,6 +1263,31 @@ async function resolveProvenanceForReview(
     throw new Error(provenanceLookupFailureReason(headSha, "provenance store unavailable"));
   }
   const forge = forgeCapabilities(opts.forgeKind).kind;
+  const hasHealing = Boolean(opts.provenanceNoPublishTerminal || opts.provenanceSucceededPush);
+  const jobLookup = hasHealing
+    ? async (jobId: number) => {
+        try {
+          if (opts.provenanceNoPublishTerminal && (await opts.provenanceNoPublishTerminal(jobId))) {
+            return { state: "skipped" as const };
+          }
+        } catch {
+          // Fail closed: keep the pending intent when the verdict is unreadable.
+        }
+        try {
+          if (opts.provenanceSucceededPush && (await opts.provenanceSucceededPush(jobId))) {
+            // Merge-only pushes that landed without confirming published
+            // something, but the head carries no new model author. Marking
+            // the job as started on the reviewed head keeps the stale pending
+            // intent from explaining it, so the review falls through to the
+            // ordinary chain (unknown) instead of refusing as pending.
+            return { state: "succeeded" as const, headSha };
+          }
+        } catch {
+          // Fail closed.
+        }
+        return undefined;
+      }
+    : undefined;
   return opts.provenance.lookupForReview(
     {
       forge,
@@ -1272,12 +1297,7 @@ async function resolveProvenanceForReview(
       headSha,
       branch: pr.head.ref,
     },
-    opts.provenanceNoPublishTerminal || opts.provenanceSucceededPush
-      ? {
-          ...(opts.provenanceNoPublishTerminal ? { isNoPublishTerminal: opts.provenanceNoPublishTerminal } : {}),
-          ...(opts.provenanceSucceededPush ? { isSucceededPush: opts.provenanceSucceededPush } : {}),
-        }
-      : undefined
+    jobLookup
   );
 }
 
