@@ -49,6 +49,13 @@ export type WorkerWebhookPolicy = WebhookPolicy & {
   forgeKind?: string;
 };
 
+function sameTrustedList(a: readonly string[] | undefined, b: readonly string[] | undefined): boolean {
+  if (a === b) return true;
+  if (a === undefined || b === undefined) return a === b;
+  if (a.length !== b.length) return false;
+  return a.every((v, i) => v === b[i]);
+}
+
 /**
  * Resolve the effective per-repository worker policy from one
  * default-branch settings read. Missing, invalid, or unreadable files fall
@@ -77,7 +84,18 @@ export async function effectiveWorkerPolicyForRepo(
     fallbackTrusted === basePolicy.trustedSenderLogins
       ? basePolicy
       : { ...basePolicy, trustedSenderLogins: fallbackTrusted };
-  if (!api || typeof api.getRepoFile !== "function" || !branch) return fallback;
+  if (!api || typeof api.getRepoFile !== "function" || !branch) {
+    try {
+      const { loadOwnerTrustedSenders, effectiveTrustedSenderLoginsWithOwner } = await import("./repo_settings.ts");
+      const ownerTrusted = await loadOwnerTrustedSenders(api as never, owner, log);
+      if (ownerTrusted === undefined) return fallback;
+      const trustedSenderLogins = effectiveTrustedSenderLoginsWithOwner(fallback.trustedSenderLogins, { state: "missing" }, ownerTrusted);
+      if (sameTrustedList(trustedSenderLogins, fallback.trustedSenderLogins)) return fallback;
+      return { ...fallback, trustedSenderLogins };
+    } catch {
+      return fallback;
+    }
+  }
   const policy = await resolveRepoPolicy(
     { api, owner, repo, ref: branch },
     {
@@ -92,13 +110,18 @@ export async function effectiveWorkerPolicyForRepo(
   );
   if (policy.status === "invalid") {
     log?.(`repo settings invalid for ${owner}/${repo}@${branch}: ${policy.error}`);
-    return fallback;
+    if (sameTrustedList(policy.trustedSenderLogins, fallback.trustedSenderLogins)) return fallback;
+    return { ...fallback, trustedSenderLogins: policy.trustedSenderLogins };
   }
   if (policy.status === "unreadable") {
     log?.(`repo settings unreadable for ${owner}/${repo}@${branch}: ${policy.error}`);
-    return fallback;
+    if (sameTrustedList(policy.trustedSenderLogins, fallback.trustedSenderLogins)) return fallback;
+    return { ...fallback, trustedSenderLogins: policy.trustedSenderLogins };
   }
-  if (policy.status !== "ok") return fallback;
+  if (policy.status !== "ok") {
+    if (sameTrustedList(policy.trustedSenderLogins, fallback.trustedSenderLogins)) return fallback;
+    return { ...fallback, trustedSenderLogins: policy.trustedSenderLogins };
+  }
   return {
     ...basePolicy,
     trustedSenderLogins: policy.trustedSenderLogins,

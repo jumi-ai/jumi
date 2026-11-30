@@ -61,7 +61,8 @@ describe("resolveRepoPolicy load-state table", () => {
     expect(policy.pickupLabel).toBe("jumi");
     expect(policy.ciGateWait).toBe("required");
     expect(policy.mode).toBe("full");
-    expect(api.callsTo("getRepoFile")).toHaveLength(1);
+    // Repository read plus the owner-default read (`<owner>/jumi-config`).
+    expect(api.callsTo("getRepoFile")).toHaveLength(2);
   });
 
   test("invalid file keeps deployment caps with status invalid", async () => {
@@ -167,7 +168,8 @@ describe("resolveRepoPolicy load-state table", () => {
       onUnreadable: "fallback",
     });
     expect(empty.status).toBe("missing");
-    expect(api.callsTo("getRepoFile")).toHaveLength(0);
+    // The repository ref is empty so only the owner-default read happens.
+    expect(api.callsTo("getRepoFile")).toHaveLength(1);
   });
 
   test("reuse returns the memoised policy without reading", async () => {

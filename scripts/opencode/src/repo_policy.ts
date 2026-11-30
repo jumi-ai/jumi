@@ -11,11 +11,12 @@ import {
   effectiveFollowupRounds,
   effectiveIgnoreConflictsLabel,
   effectivePickupLabel,
-  effectiveTrustedSenderLogins,
+  effectiveTrustedSenderLoginsWithOwner,
   isReviewDraftsEnabled,
   isRiskBlockingEnabled,
   isRiskFollowupEnabled,
   isSuggestionFollowupEnabled,
+  loadOwnerTrustedSenders,
   loadRepoSettings,
   type RepoMode,
   type RepoSettingsLoad,
@@ -23,8 +24,8 @@ import {
 } from "./repo_settings.ts";
 import { errorMessage } from "./util/error.ts";
 
-/** Forge file read accepted by the resolver (the only forge surface it touches). */
-type RepoPolicyFileApi = Pick<Forge, "getRepoFile">;
+/** Forge reads accepted by the resolver: the repository file plus the owner file's default branch. */
+type RepoPolicyFileApi = Pick<Forge, "getRepoFile"> & Partial<Pick<Forge, "getRepo">>;
 
 /** Who and where to read the default-branch `.jumi.yml` for. */
 export interface RepoPolicyContext {
@@ -102,11 +103,12 @@ export function fallbackPolicyDeployment(overrides?: Partial<RepoPolicyDeploymen
 /** Pure derivation from an already-loaded settings file. Reuses the existing `effective*` helpers. */
 export function deriveRepoPolicy(
   load: RepoSettingsLoad,
-  deployment: RepoPolicyDeployment
+  deployment: RepoPolicyDeployment,
+  ownerTrusted?: readonly string[] | undefined | null
 ): Omit<RepoPolicy, "load" | "status" | "error"> {
   const valid = load.state === "valid";
   return {
-    trustedSenderLogins: effectiveTrustedSenderLogins(deployment.trustedSenderLogins, load),
+    trustedSenderLogins: effectiveTrustedSenderLoginsWithOwner(deployment.trustedSenderLogins, load, ownerTrusted),
     followupIgnoreLogins: effectiveFollowupIgnoreLogins(deployment.followupIgnoreLogins, load),
     ignoreConflictsLabel: effectiveIgnoreConflictsLabel(deployment.ignoreConflictsLabel, load),
     blockingQuestionAuthors: effectiveBlockingQuestionAuthors(deployment.blockingQuestionAuthors, load),
@@ -132,9 +134,10 @@ function deploymentOnlyPolicy(
   load: RepoSettingsLoad,
   status: RepoPolicyStatus,
   deployment: RepoPolicyDeployment,
-  error?: string
+  error?: string,
+  ownerTrusted?: readonly string[] | undefined | null
 ): RepoPolicy {
-  const derived = deriveRepoPolicy(load, deployment);
+  const derived = deriveRepoPolicy(load, deployment, ownerTrusted);
   return {
     load,
     status,
@@ -158,29 +161,46 @@ export async function resolveRepoPolicy(
 ): Promise<RepoPolicy> {
   if (opts.reuse) return opts.reuse;
   const ref = (ctx.ref ?? ctx.defaultBranch ?? "").trim();
+  // The owner default applies even without a repository ref or file API
+  // read: a missing repository file still inherits the owner list.
+  const loadOwner = async (): Promise<readonly string[] | undefined> => {
+    try {
+      const api = ctx.api as Parameters<typeof loadOwnerTrustedSenders>[0];
+      return await loadOwnerTrustedSenders(api, ctx.owner);
+    } catch {
+      return undefined;
+    }
+  };
   if (!ref) {
-    return deploymentOnlyPolicy({ state: "missing" }, "missing", deployment);
+    return deploymentOnlyPolicy({ state: "missing" }, "missing", deployment, undefined, await loadOwner());
   }
   const api = ctx.api;
   if (!api || typeof api.getRepoFile !== "function") {
-    return deploymentOnlyPolicy({ state: "missing" }, "missing", deployment);
+    return deploymentOnlyPolicy({ state: "missing" }, "missing", deployment, undefined, await loadOwner());
   }
   let load: RepoSettingsLoad;
   try {
     load = await loadRepoSettings(api, ctx.owner, ctx.repo, ref);
   } catch (err) {
     if (opts.onUnreadable === "throw") throw err;
-    return deploymentOnlyPolicy({ state: "missing" }, "unreadable", deployment, errorMessage(err));
+    return deploymentOnlyPolicy({ state: "missing" }, "unreadable", deployment, errorMessage(err), await loadOwner());
   }
   if (load.state === "missing") {
-    return deploymentOnlyPolicy(load, "missing", deployment);
+    return deploymentOnlyPolicy(load, "missing", deployment, undefined, await loadOwner());
   }
   if (load.state === "invalid") {
-    return deploymentOnlyPolicy(load, "invalid", deployment, load.error);
+    return deploymentOnlyPolicy(load, "invalid", deployment, load.error, await loadOwner());
+  }
+  if (load.state === "valid" && load.trustedSenders !== undefined) {
+    return {
+      load,
+      status: "ok",
+      ...deriveRepoPolicy(load, deployment),
+    };
   }
   return {
     load,
     status: "ok",
-    ...deriveRepoPolicy(load, deployment),
+    ...deriveRepoPolicy(load, deployment, await loadOwner()),
   };
 }

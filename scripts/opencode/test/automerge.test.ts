@@ -482,7 +482,8 @@ describe("automerge gate", () => {
       log: () => undefined,
     });
     expect(result).toEqual({ scheduled: true });
-    expect(api.calls).toEqual(["getPRFiles", "getRepoFile", "getPR", "getBranch", "getRepo", "scheduleAutoMerge"]);
+    // Repository read plus the owner-default read (`<owner>/jumi-config`).
+    expect(api.calls).toEqual(["getPRFiles", "getRepoFile", "getRepo", "getRepoFile", "getPR", "getBranch", "getRepo", "scheduleAutoMerge"]);
     expect(api.notes).toEqual([]);
     expect(api.scheduled).toEqual([{ mergeMethod: "merge" }]);
   });
@@ -505,7 +506,7 @@ describe("automerge gate", () => {
       log: () => undefined,
     });
     expect(result).toEqual({ scheduled: false });
-    expect(api.calls).toEqual(["getPRFiles", "getRepoFile", "getPR", "getBranch", "createIssueComment"]);
+    expect(api.calls).toEqual(["getPRFiles", "getRepoFile", "getRepo", "getRepoFile", "getPR", "getBranch", "createIssueComment"]);
     expect(api.notes).toHaveLength(1);
     expect(api.notes[0]).toContain(AUTOMERGE_NOTE_MARKER);
     expect(api.notes[0]).toContain(JUMI_REVIEW_CONTEXT);
@@ -626,7 +627,7 @@ describe("automerge gate", () => {
       log: () => undefined,
     });
     expect(result).toEqual({ scheduled: false });
-    expect(api.calls).toEqual(["getPRFiles", "getRepoFile", "getPR", "getBranch", "getRepo", "createIssueComment"]);
+    expect(api.calls).toEqual(["getPRFiles", "getRepoFile", "getRepo", "getRepoFile", "getPR", "getBranch", "getRepo", "createIssueComment"]);
     expect(api.notes[0]).toContain("disabled on this repository");
   });
 });
@@ -713,7 +714,7 @@ describe("automerge after push", () => {
       botUsername: "jumi",
       log: () => undefined,
     });
-    expect(api.calls).toEqual(["getPRFiles", "getPR", "getRepo", "getRepoFile"]);
+    expect(api.calls).toEqual(["getPRFiles", "getPR", "getRepo", "getRepoFile", "getRepo", "getRepoFile"]);
     expect(api.calls).not.toContain("scheduleAutoMerge");
     expect(api.calls).not.toContain("cancelAutoMerge");
     expect(api.notes).toEqual([]);
@@ -736,7 +737,7 @@ describe("automerge after push", () => {
       botUsername: "jumi",
       log: () => undefined,
     });
-    expect(api.calls).toEqual(["getPRFiles", "getPR", "getRepo", "getRepoFile"]);
+    expect(api.calls).toEqual(["getPRFiles", "getPR", "getRepo", "getRepoFile", "getRepo", "getRepoFile"]);
     expect(api.calls).not.toContain("scheduleAutoMerge");
     expect(api.calls).not.toContain("cancelAutoMerge");
     expect(api.notes).toEqual([]);
@@ -775,7 +776,7 @@ describe("automerge after push", () => {
       botUsername: "jumi",
       log: () => undefined,
     });
-    expect(api.calls).toEqual(["getPRFiles", "getPR", "getRepo", "getRepoFile", "getBranch", "scheduleAutoMerge"]);
+    expect(api.calls).toEqual(["getPRFiles", "getPR", "getRepo", "getRepoFile", "getRepo", "getRepoFile", "getBranch", "scheduleAutoMerge"]);
   });
 
   test("merged pull request ends quietly", async () => {
@@ -831,7 +832,7 @@ describe("automerge repository settings file", () => {
     const result = await scheduleAutomergeForPr(scheduleInput(api));
     expect(result).toEqual({ scheduled: false });
     expect(api.notes).toEqual([]);
-    expect(api.calls).toEqual(["getPRFiles", "getRepoFile", "getPR"]);
+    expect(api.calls).toEqual(["getPRFiles", "getRepoFile", "getRepo", "getRepoFile", "getPR"]);
   });
 
   test("automerge off schedules nothing with no note", async () => {
@@ -2035,7 +2036,7 @@ describe("PR base branch required checks diverge from default", () => {
     expect(closed).toEqual({ scheduled: false });
     expect(closedApi.calls).not.toContain("scheduleAutoMerge");
     expect(closedBranches).toEqual(["release-1"]);
-    expect(closedRefs).toEqual(["main"]);
+    expect(closedRefs).toEqual(["main", "main"]);
     expect(closedApi.notes).toHaveLength(1);
     expect(closedApi.notes[0]).toContain("`release-1`");
     expect(closedApi.notes[0]).toContain(JUMI_REVIEW_CONTEXT);
@@ -2062,7 +2063,7 @@ describe("PR base branch required checks diverge from default", () => {
     });
     expect(open).toEqual({ scheduled: true });
     expect(openBranches).toEqual(["main"]);
-    expect(openRefs).toEqual(["main"]);
+    expect(openRefs).toEqual(["main", "main"]);
   });
 
   test("schedule: PR into release-1 schedules while main stays closed", async () => {
@@ -2088,7 +2089,7 @@ describe("PR base branch required checks diverge from default", () => {
     });
     expect(open).toEqual({ scheduled: true });
     expect(openBranches).toEqual(["release-1"]);
-    expect(openRefs).toEqual(["main"]);
+    expect(openRefs).toEqual(["main", "main"]);
 
     const closedApi = automergeApi();
     const closedBranches: string[] = [];

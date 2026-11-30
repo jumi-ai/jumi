@@ -13,10 +13,10 @@ import { hasTrustedSenders, type PermissionApi, senderCanSteer } from "./permiss
 import type { Comment, InlineComment, Pull, PullReview } from "./ports.ts";
 import {
   effectiveBlockingQuestionAuthors,
-  effectiveTrustedSenderLogins,
   failOpenLoadFromSnapshot,
   isMaintainerQuestionsHoldEnabled,
   loadSettingsSnapshot,
+  resolveEffectiveTrustedSenderLogins,
 } from "./repo_settings.ts";
 import { inlinesForReviewGroup, reviewGroupIds } from "./review_groups.ts";
 import { type HoldStatusPort, postSuggestionHoldSuccessOrThrow } from "./suggestion_hold.ts";
@@ -89,7 +89,7 @@ export async function tryReleaseMaintainerHold(opts: {
     (): { state: "no-branch" } => ({ state: "no-branch" })
   );
   const trustLoad = failOpenLoadFromSnapshot(trustSnapshot);
-  const effectiveTrusted = effectiveTrustedSenderLogins(opts.trustedSenderLogins, trustLoad);
+  const effectiveTrusted = await resolveEffectiveTrustedSenderLogins(api as never, opts.owner, opts.repo, opts.trustedSenderLogins, trustLoad, log);
   const trusted = await senderCanSteer(api, opts.owner, opts.repo, opts.senderLogin, effectiveTrusted);
   if (!trusted) {
     return {

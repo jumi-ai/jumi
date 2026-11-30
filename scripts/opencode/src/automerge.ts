@@ -22,6 +22,8 @@ import {
   DEFAULT_AUTOMERGE_LABEL,
   DEFAULT_NO_AUTOMERGE_LABEL,
   effectiveTrustedSenderLogins,
+  effectiveTrustedSenderLoginsWithOwner,
+  loadOwnerTrustedSenders,
   partitionReviewExcludedFiles,
   prTouchesRepoSettings,
   REPO_SETTINGS_PATH,
@@ -631,6 +633,12 @@ export async function scheduleAutomergeForNewPr(
     effectiveTrusted = policy.trustedSenderLogins;
   } catch (err) {
     log(`automerge settings unreadable for ${input.owner}/${input.repo}#${input.prNumber}: ${errorMessage(err)}`);
+    try {
+      const ownerTrusted = await loadOwnerTrustedSenders(api as never, input.owner, log);
+      effectiveTrusted = effectiveTrustedSenderLoginsWithOwner(input.trustedSenderLogins, { state: "missing" }, ownerTrusted);
+    } catch {
+      // Keep the deployment-only placeholder.
+    }
   }
   let copiedTrusted: boolean | undefined;
   try {
@@ -815,10 +823,18 @@ async function maybeNoteDeploymentBlocked(opts: {
     return { posted: true };
   }
   if (!hasLabelCaseInsensitive(labels, names.automergeLabel)) return { posted: false };
-  const effectiveTrusted =
+  let effectiveTrusted: readonly string[] | undefined =
     policy !== undefined
       ? policy.trustedSenderLogins
       : effectiveTrustedSenderLogins(opts.trustedSenderLogins, { state: "missing" });
+  if (policy === undefined) {
+    try {
+      const ownerTrusted = await loadOwnerTrustedSenders(api as never, owner, log);
+      effectiveTrusted = effectiveTrustedSenderLoginsWithOwner(opts.trustedSenderLogins, { state: "missing" }, ownerTrusted);
+    } catch {
+      // Keep the deployment-only fallback.
+    }
+  }
   const verdict = await isAutomergeLabelAdmitted({
     api,
     owner,
@@ -910,14 +926,15 @@ export async function scheduleAutomergeForPr(input: ScheduleAutomergeInput): Pro
   }
 
   let settings: RepoSettingsLoad;
+  let policyTrusted: readonly string[] | undefined;
   try {
-    settings = (
-      await resolveRepoPolicy(
-        { api, owner: input.owner, repo: input.repo, ref: input.baseBranch },
-        fallbackPolicyDeployment({ trustedSenderLogins: input.trustedSenderLogins }),
-        { onUnreadable: "throw" }
-      )
-    ).load;
+    const policy = await resolveRepoPolicy(
+      { api, owner: input.owner, repo: input.repo, ref: input.baseBranch },
+      fallbackPolicyDeployment({ trustedSenderLogins: input.trustedSenderLogins }),
+      { onUnreadable: "throw" }
+    );
+    settings = policy.load;
+    policyTrusted = policy.trustedSenderLogins;
   } catch (err) {
     log(`automerge settings unreadable for ${input.owner}/${input.repo}#${input.prNumber}: ${errorMessage(err)}`);
     await postAutomergeNote(
@@ -999,10 +1016,10 @@ export async function scheduleAutomergeForPr(input: ScheduleAutomergeInput): Pro
   }
   let forcedByLabel = false;
   if (hasAutomerge) {
-    // Repository `trusted_senders` narrows the deployment list (intersection,
-    // never widening): the same settings read that named the labels supplies
-    // the effective trust list.
-    const effectiveTrusted = effectiveTrustedSenderLogins(input.trustedSenderLogins, settings);
+    // Repository `trusted_senders` replaces the owner list (wider or
+    // narrower); the deployment list caps the file list. The same settings
+    // read that named the labels supplies the effective trust list.
+    const effectiveTrusted = policyTrusted;
     const verdict = await isAutomergeLabelAdmitted({
       api,
       owner: input.owner,
@@ -1601,14 +1618,15 @@ export async function ensureAutomergeAfterPush(input: RestoreAutomergeInput): Pr
   const defaultBranch =
     typeof fetchedRepo.default_branch === "string" && fetchedRepo.default_branch ? fetchedRepo.default_branch : "main";
   let settings: RepoSettingsLoad;
+  let restoredTrusted: readonly string[] | undefined;
   try {
-    settings = (
-      await resolveRepoPolicy(
-        { api: noteApi, owner: input.owner, repo: input.repo, ref: defaultBranch },
-        fallbackPolicyDeployment({ trustedSenderLogins: input.trustedSenderLogins }),
-        { onUnreadable: "throw" }
-      )
-    ).load;
+    const restoredPolicy = await resolveRepoPolicy(
+      { api: noteApi, owner: input.owner, repo: input.repo, ref: defaultBranch },
+      fallbackPolicyDeployment({ trustedSenderLogins: input.trustedSenderLogins }),
+      { onUnreadable: "throw" }
+    );
+    settings = restoredPolicy.load;
+    restoredTrusted = restoredPolicy.trustedSenderLogins;
   } catch (err) {
     log(`automerge settings unreadable for ${input.owner}/${input.repo}#${input.prNumber}: ${errorMessage(err)}`);
     return;
@@ -1660,7 +1678,7 @@ export async function ensureAutomergeAfterPush(input: RestoreAutomergeInput): Pr
       issueNumber: input.issueNumber,
       automergeLabel: names.automergeLabel,
       botUsername: input.botUsername,
-      trustedSenderLogins: effectiveTrustedSenderLogins(input.trustedSenderLogins, settings),
+      trustedSenderLogins: restoredTrusted,
       log,
     });
     if (!verdict.admitted) {

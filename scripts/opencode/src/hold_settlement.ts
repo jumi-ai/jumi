@@ -6,10 +6,10 @@ import type { Comment, InlineComment, Pull, PullReview } from "./ports.ts";
 import {
   effectiveBlockingQuestionAuthors,
   effectiveFollowupIgnoreLogins,
-  effectiveTrustedSenderLogins,
   failOpenLoadFromSnapshot,
   isMaintainerQuestionsHoldEnabled,
   loadSettingsSnapshot,
+  resolveEffectiveTrustedSenderLogins,
 } from "./repo_settings.ts";
 import {
   describeSuggestionsReason,
@@ -348,7 +348,7 @@ export async function settleFollowUpHold(opts: SettleFollowUpHoldOpts): Promise<
       const load = failOpenLoadFromSnapshot(snapshot);
       holdEnabled = isMaintainerQuestionsHoldEnabled(load);
       blockingAuthors = effectiveBlockingQuestionAuthors(opts.deploymentBlocking, load);
-      effectiveTrusted = effectiveTrustedSenderLogins(opts.deploymentTrusted, load);
+      effectiveTrusted = await resolveEffectiveTrustedSenderLogins(opts.api as never, opts.owner, opts.repo, opts.deploymentTrusted, load, log);
       effectiveIgnore = effectiveFollowupIgnoreLogins(opts.deploymentIgnore, load);
     } catch (err) {
       log(

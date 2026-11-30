@@ -119,7 +119,6 @@ import {
   effectiveBlockingQuestionAuthors,
   effectiveFollowupIgnoreLogins,
   effectiveFollowupRounds,
-  effectiveTrustedSenderLogins,
   failOpenLoadFromSnapshot,
   headSettingsFollowUpFeedback,
   isAutoRerunFlakesEnabled,
@@ -127,6 +126,7 @@ import {
   isRiskFollowupEnabled,
   isSuggestionFollowupEnabled,
   loadRepoSettings,
+  resolveEffectiveTrustedSenderLogins,
   type SettingsSnapshot,
 } from "./repo_settings.ts";
 import { runRepoSetupForKind } from "./repo_setup.ts";
@@ -1377,7 +1377,7 @@ export async function needsFollowUp(opts: {
   const followupOnRisks = isRiskFollowupEnabled(failOpen);
   const effectiveBlocking = effectiveBlockingQuestionAuthors(opts.blockingQuestionAuthors, failOpen);
   const effectiveIgnore = effectiveFollowupIgnoreLogins(opts.followupIgnoreLogins, failOpen);
-  const effectiveTrusted = effectiveTrustedSenderLogins(opts.trustedSenderLogins, failOpen);
+  const effectiveTrusted = await resolveEffectiveTrustedSenderLogins(opts.api as never, opts.owner, opts.repo, opts.trustedSenderLogins, failOpen);
   if (state.round >= effectiveMax) return false;
   const items = await collectFollowUpItems(
     opts.api,
@@ -2098,7 +2098,7 @@ export async function implementFollowUp(
   }
   const failOpenUpFront = failOpenLoadFromSnapshot(settingsSnapshot);
   const effectiveFollowupIgnoreUpFront = effectiveFollowupIgnoreLogins(opts.followupIgnoreLogins, failOpenUpFront);
-  const effectiveTrustedUpFront = effectiveTrustedSenderLogins(opts.trustedSenderLogins, failOpenUpFront);
+  const effectiveTrustedUpFront = await resolveEffectiveTrustedSenderLogins(opts.api as never, opts.job.owner, opts.job.repo, opts.trustedSenderLogins, failOpenUpFront);
   const timeoutMs = opts.timeoutMs ?? FOLLOWUP_TIMEOUT_MS;
   const conflictTimeoutMs = opts.conflictTimeoutMs ?? CONFLICT_TIMEOUT_MS;
   const followupVerifyEnabled = (opts as { verifyEnabled?: boolean }).verifyEnabled ?? true;
