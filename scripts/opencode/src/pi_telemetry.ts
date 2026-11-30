@@ -171,14 +171,26 @@ export function collectPiSessionTelemetry(branch: readonly unknown[]): {
     if (!entry || typeof entry !== "object") continue;
     const record = entry as { type?: unknown; message?: unknown; usage?: unknown };
     const message = (record.message ?? null) as Record<string, unknown> | null;
+    // One usage object per entry: providers may stage the same spend at
+    // both the entry and message levels, so summing both would price one
+    // message twice. Prefer the entry level when present, else the
+    // message level, keeping the exactly-once-per-message contract.
     const candidates: unknown[] = [];
-    if (message && typeof message === "object") {
-      if (message.usage !== undefined) candidates.push(message.usage);
+    const entryUsage = record.usage;
+    const messageUsage = message && typeof message === "object" ? message.usage : undefined;
+    if (
+      entryUsage !== undefined &&
+      entryUsage !== null &&
+      typeof entryUsage === "object" &&
+      !(entryUsage instanceof Map)
+    ) {
+      candidates.push(entryUsage);
+    } else if (messageUsage !== undefined) {
+      candidates.push(messageUsage);
       // Some providers nest usage one level deeper; the per-message
       // extractor already handles `opencode`/`tokens`/`usage` nesting, but
       // a message that *is* a usage envelope is also honored.
     }
-    if (record.usage !== undefined) candidates.push(record.usage);
     for (const candidate of candidates) {
       if (!candidate || typeof candidate !== "object" || candidate instanceof Map) continue;
       const obj = candidate as Record<string, unknown>;
