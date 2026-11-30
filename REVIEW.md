@@ -105,6 +105,7 @@ Renovate PRs automerge behind the required checks, so this review is their only 
 - The contract change matches its semver rules, and each env heading matches what the loader does (#71).
 - Publish jobs keep the `github.repository` guard (#18).
 - A version the release flow skips is never published as an image tag (#19).
+- In `jumi-nightly-release.yml`, keep both tested `image@sha256:…` refs intact through `imagetools`; a failed versioned promotion of either image must prevent `publish-github`. Move `:latest` last.
 
 ## forge_webfetch.ts, child_git_proxy.ts, opencode-*.json, attachments.ts
 
