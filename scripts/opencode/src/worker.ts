@@ -88,6 +88,14 @@ import { gitAuthResolverFor } from "./workspace.ts";
 
 export { issueJobKey };
 
+export function isStrictMergeOnlyFollowUpJob(job: {
+  mode?: string;
+  mergeOnly?: boolean;
+  strictRefresh?: boolean;
+}): boolean {
+  return job.mode === "follow-up" && job.mergeOnly === true && job.strictRefresh === true;
+}
+
 export interface WorkerQueueLike {
   enqueue(job: IssueJob): { key: string; queued: boolean } | Promise<{ key: string; queued: boolean }>;
 }
@@ -1085,7 +1093,22 @@ export async function processWorkerTick(
     const runImplement = extras.implement ?? implementIssue;
     const runFollowUp = extras.followUp ?? implementFollowUp;
     const runConflict = extras.conflict ?? implementConflict;
-    const result = isPi
+    // Strict merge-only refresh never starts a Pi (or OpenCode) session for a
+    // clean merge: reuse the guarded merge-only path. A real conflict still
+    // flows through the normal conflict handling inside the follow-up.
+    const strictMergeOnly = isStrictMergeOnlyFollowUpJob(job as { mode?: string; mergeOnly?: boolean; strictRefresh?: boolean });
+    if (strictMergeOnly) {
+      logger(`strict refresh merge-only for ${issueJobKey(job)} runs guarded merge without a model`);
+    }
+    const result = strictMergeOnly
+      ? await runFollowUp({
+          ...shared,
+          timeoutMs: effectiveConfig.followupTimeoutMs,
+          conflictTimeoutMs: effectiveConfig.conflictTimeoutMs,
+          maxFollowupRounds: effectiveConfig.maxFollowupRounds,
+          maxConflictRounds: effectiveConfig.maxConflictRounds,
+        })
+      : isPi
       ? await (async () => {
           // Pi path: the same lease, role policy, retries, quota holds, and
           // publication as legacy; only the coding loop is Pi. The modules
@@ -1309,6 +1332,7 @@ export async function processWorkerTick(
         status: result.status,
         ...(reason !== undefined ? { reason } : {}),
         log: logger,
+        expectedGeneration: payloadGenerationOf(row.payload),
       });
     }
     if (published.cancelled) {
@@ -1346,6 +1370,7 @@ export async function processWorkerTick(
               fallbackHeadSha: slot.headSha,
               fallbackBaseSha: slot.baseSha,
             });
+            const expectedGeneration = payloadGenerationOf(row.payload);
             if (successor) {
               await settleStrictSlotForCancelledJob({
                 slots: store.strictSlots,
@@ -1357,6 +1382,7 @@ export async function processWorkerTick(
                 hasSuccessor: true,
                 successor,
                 log: logger,
+                expectedGeneration,
               });
             } else {
               await settleStrictSlotForCancelledJob({
@@ -1368,6 +1394,7 @@ export async function processWorkerTick(
                 headSha: slot.headSha,
                 hasSuccessor: false,
                 log: logger,
+                expectedGeneration,
               });
             }
           }

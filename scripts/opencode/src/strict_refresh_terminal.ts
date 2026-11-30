@@ -148,6 +148,7 @@ export async function settleStrictSlotForWorkerOutcome(opts: {
   reason?: string;
   log?: (message: string) => void;
   nowMs?: number;
+  expectedGeneration?: number;
 }): Promise<boolean> {
   if (!opts.slots) return false;
   if (typeof opts.job.prNumber !== "number") return false;
@@ -167,6 +168,7 @@ export async function settleStrictSlotForWorkerOutcome(opts: {
           (s.headSha ?? "").toLowerCase() === (opts.job.headSha ?? "").toLowerCase()
       );
       if (!slot) return false;
+      if (opts.expectedGeneration !== undefined && (slot.generation ?? 0) !== opts.expectedGeneration) return false;
       const generation = slot.generation ?? 1;
       const next = nextStrictRetry(slot.retryMarker, now);
       if (!next) {
@@ -221,6 +223,7 @@ export async function settleStrictSlotForWorkerOutcome(opts: {
       reason,
       ...(opts.log ? { log: opts.log } : {}),
       ...(opts.nowMs !== undefined ? { nowMs: opts.nowMs } : {}),
+      ...(opts.expectedGeneration !== undefined ? { expectedGeneration: opts.expectedGeneration } : {}),
     });
   } catch (err) {
     opts.log?.(`strict refresh slot release failed: ${errorMessage(err)}`);
@@ -236,13 +239,15 @@ export async function settleStrictSlotForWorkerRow(opts: {
     repo: string;
     prNumber: number;
     headSha: string;
-    payload?: { strictRefresh?: boolean; mergeOnly?: boolean; strictBaseSha?: string } | null;
+    payload?: { strictRefresh?: boolean; mergeOnly?: boolean; strictBaseSha?: string; generation?: number } | null;
   };
   status: string;
   reason?: string;
   log?: (message: string) => void;
   nowMs?: number;
 }): Promise<boolean> {
+  const expectedGeneration =
+    typeof opts.row.payload?.generation === "number" ? opts.row.payload.generation : undefined;
   return settleStrictSlotForWorkerOutcome({
     slots: opts.slots,
     job: {
@@ -258,6 +263,7 @@ export async function settleStrictSlotForWorkerRow(opts: {
     ...(opts.reason !== undefined ? { reason: opts.reason } : {}),
     ...(opts.log ? { log: opts.log } : {}),
     ...(opts.nowMs !== undefined ? { nowMs: opts.nowMs } : {}),
+    ...(expectedGeneration !== undefined ? { expectedGeneration } : {}),
   });
 }
 
@@ -367,6 +373,7 @@ export async function settleStrictSlotForCancelledJob(opts: {
   successor?: { headSha: string; baseSha: string; pendingJob?: StrictRefreshPendingJob | null };
   log?: (message: string) => void;
   nowMs?: number;
+  expectedGeneration?: number;
 }): Promise<"kept" | "transferred" | "admit-next" | "ignored"> {
   if (!opts.slots) return "ignored";
   const now = opts.nowMs ?? Date.now();
@@ -374,6 +381,7 @@ export async function settleStrictSlotForCancelledJob(opts: {
     const slot = await opts.slots.getSlot(opts.owner, opts.repo, opts.baseBranch);
     if (!slot || slot.prNumber !== opts.prNumber) return "ignored";
     if ((slot.headSha ?? "").toLowerCase() !== (opts.headSha ?? "").toLowerCase()) return "ignored";
+    if (opts.expectedGeneration !== undefined && (slot.generation ?? 0) !== opts.expectedGeneration) return "ignored";
     const generation = slot.generation ?? 1;
     if (opts.hasSuccessor && opts.successor) {
       const { transferStrictObligationToReplacement } = await import("./strict_refresh_obligation.ts");
