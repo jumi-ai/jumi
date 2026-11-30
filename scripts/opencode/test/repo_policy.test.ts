@@ -61,7 +61,7 @@ describe("resolveRepoPolicy load-state table", () => {
     expect(policy.pickupLabel).toBe("jumi");
     expect(policy.ciGateWait).toBe("required");
     expect(policy.mode).toBe("full");
-    expect(api.callsTo("getRepoFile")).toHaveLength(1);
+    expect(api.callsTo("getRepoFile")).toHaveLength(2);
   });
 
   test("invalid file keeps deployment caps with status invalid", async () => {

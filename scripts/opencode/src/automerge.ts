@@ -22,6 +22,7 @@ import {
   DEFAULT_AUTOMERGE_LABEL,
   DEFAULT_NO_AUTOMERGE_LABEL,
   effectiveTrustedSenderLogins,
+  isRepoUnreadableMergedLoad,
   partitionReviewExcludedFiles,
   prTouchesRepoSettings,
   REPO_SETTINGS_PATH,
@@ -939,6 +940,18 @@ export async function scheduleAutomergeForPr(input: ScheduleAutomergeInput): Pro
       input.prNumber,
       input.botUsername,
       invalidSettingsNote(settings.error)
+    );
+    return { scheduled: false };
+  }
+  if (isRepoUnreadableMergedLoad(settings)) {
+    log(`automerge settings unreadable for ${input.owner}/${input.repo}#${input.prNumber}: repository file unreadable`);
+    await postAutomergeNote(
+      api,
+      input.owner,
+      input.repo,
+      input.prNumber,
+      input.botUsername,
+      `Jumi did not schedule auto-merge on this pull request: the repository settings file could not be read. A person needs to merge once reviews and CI are green.`
     );
     return { scheduled: false };
   }
