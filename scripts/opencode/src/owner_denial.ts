@@ -60,7 +60,8 @@ function ownerFileDisplay(owner: string): string {
  * - A missing `jumi-config` repository or file means `missing` for other
  *   owners but `missing-required` (denies) for a listed required owner.
  * - A present repository whose default branch cannot be resolved, a read
- *   failure (non-404), or content without text means `unreadable` (denies).
+ *   failure (non-404), or missing/blank (whitespace-only) content means
+ *   `unreadable` (denies: an emptied file never falls back to defaults).
  * - A file that does not parse, names an unknown key, or sets a
  *   repository-only key means `invalid` (denies).
  */
@@ -112,7 +113,7 @@ export async function loadOwnerState(
     if (isOwnerRequired(trimmedOwner, required)) return { state: "missing-required" };
     return { state: "missing" };
   }
-  if (typeof file.content !== "string") {
+  if (typeof file.content !== "string" || file.content.trim() === "") {
     const msg = `owner file has no content for ${trimmedOwner}/${OWNER_CONFIG_REPO}@${ownerRef}`;
     log?.(`owner settings unreadable for ${trimmedOwner}/${OWNER_CONFIG_REPO}@${ownerRef}: ${msg}`);
     return { state: "unreadable", error: msg };
@@ -147,8 +148,8 @@ export function ownerDenialReason(owner: string, load: OwnerSettingsLoad): strin
  * required owner, or without readable content, else undefined.
  * Read failures stay fail-open (no failure); a missing head file denies only
  * for a required owner (same `missing file` denial as the default branch),
- * and a head file without text denies as unreadable, matching the
- * default-branch mapping. The head is never used as policy: callers keep
+ * and a head file with missing or blank (whitespace-only) text denies as
+ * unreadable, matching the default-branch mapping. The head is never used as policy: callers keep
  * reading the default branch.
  */
 export async function invalidHeadOwnerSettingsFailure(opts: {
@@ -209,7 +210,7 @@ export async function invalidHeadOwnerSettingsFailure(opts: {
     if (isOwnerRequired(trimmedOwner, required)) return ownerDenialReason(trimmedOwner, { state: "missing-required" });
     return undefined;
   }
-  if (typeof file.content !== "string") {
+  if (typeof file.content !== "string" || file.content.trim() === "") {
     const trimmedOwner = (opts.owner ?? "").trim() || opts.owner;
     const msg = `owner file has no content for ${trimmedOwner}/${OWNER_CONFIG_REPO}@${opts.headSha}`;
     opts.log(`owner settings head unreadable for ${opts.owner}/${opts.repo}@${opts.headSha}: ${msg}`);
