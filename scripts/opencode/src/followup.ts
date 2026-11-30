@@ -2062,6 +2062,32 @@ export async function implementFollowUp(
   opts: ImplementOptions & { sleep?: (ms: number) => Promise<void> }
 ): Promise<FollowUpResult> {
   const log = opts.logger ?? logDefault;
+  // Owner file denies before any runner starts, push, refresh, rerun, or
+  // hold release. One idempotent note where the job was started; retries
+  // do not repeat it. Checked at start so queued work re-reads the file.
+  {
+    const { isOwnerDenied, loadOwnerState, ownerDenialReason } = await import("./owner_settings.ts");
+    const { upsertWorkerComment } = await import("./gitea_issues.ts");
+    let denied: string | undefined;
+    try {
+      const ownerState = await loadOwnerState(opts.api, opts.job.owner, log);
+      if (isOwnerDenied(ownerState)) denied = ownerDenialReason(opts.job.owner, ownerState);
+    } catch (err) {
+      const { errorMessage } = await import("./util/error.ts");
+      denied = `${opts.job.owner}/jumi-config/.jumi.yml could not be read: ${errorMessage(err)}`;
+    }
+    if (denied) {
+      await upsertWorkerComment(
+        opts.api,
+        opts.job.owner,
+        opts.job.repo,
+        opts.job.issueNumber,
+        opts.botUsername,
+        denied
+      ).catch(() => undefined);
+      return { status: "skipped", reason: denied };
+    }
+  }
   // Single default-branch file read for the whole wake. Every consumer below
   // derives from `settingsSnapshot` via the existing pure `effective*`
   // helpers; fail-open to deployment caps and the deployer lists.

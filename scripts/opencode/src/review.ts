@@ -39,6 +39,7 @@ import {
   resolveIndependentReviewers,
 } from "./independent_review.ts";
 import { isInfraFailure } from "./infra.ts";
+import { resolveOwnerReviewDenial } from "./owner_settings.ts";
 import { resolvePermissions } from "./permissions.ts";
 import type { PiAttemptStamp } from "./pi_attempt.ts";
 import type {
@@ -2244,6 +2245,26 @@ export async function reviewPullRequest(opts: ReviewOptions): Promise<ReviewResu
     log(`runner settings repo unreadable for ${repoFullName}#${opts.prNumber}: ${errorMessage(err)}`);
   }
   const defaultBranch = earlyRepo?.default_branch ?? "";
+  // Owner file denies before any runner starts (absent/empty chain too).
+  {
+    const ownerDenied = await resolveOwnerReviewDenial(
+      forgeApi,
+      opts.owner,
+      opts.repo,
+      opts.prNumber,
+      reviewedHeadSha,
+      log
+    );
+    if (ownerDenied) {
+      await opts.persistResult?.({ kind: "skip", reason: ownerDenied });
+      try {
+        await postReviewStatus(forgeApi, opts.owner, opts.repo, reviewedHeadSha, "failure", ownerDenied, pr.html_url);
+      } catch (err) {
+        log(`owner status publish failed for ${repoFullName}#${opts.prNumber}: ${errorMessage(err)}`);
+      }
+      return { status: "skipped", reason: ownerDenied };
+    }
+  }
   // Draft / WIP: reviews run only when the repository opts in via
   // `.jumi.yml` `review_drafts: true`. Fail-open to today's skip so an
   // unreadable file never reviews a draft by accident. Worker eligibility

@@ -349,3 +349,40 @@ never applied.
 - Every change to `.jumi.yml` needs a person's merge: a pull request that touches the
   file never auto-merges through Jumi, and turning auto-merge on (or changing any
   later setting) only takes effect once a person has merged it to the default branch.
+
+## Owner file (`<owner>/jumi-config/.jumi.yml`)
+
+The owner file holds owner-level defaults in `.jumi.yml` at the root of the
+`<owner>/jumi-config` repository's default branch (same file name, same strict
+parsing: text that does not parse, an unknown key, or a value of the wrong type
+makes the whole owner file invalid). The parent reads it from that default branch
+when a job needs it - never from a pull request head - so a change takes effect when
+it reaches the default branch. `setup`, `verify`, `conflict_regenerate` and
+`review_exclude` are repository-only: an owner file that sets one is invalid and
+names the key.
+
+Owner-file states and what each does:
+
+| Owner state | Review | Worker jobs (implement, follow-up, conflict) |
+|-------------|--------|-----------------------------------------------|
+| Valid | Runs normally under the repository settings | Runs normally |
+| Invalid (parser error, unknown key, or repository-only key) | No runner starts; the head gets a `failure` status naming `<owner>/jumi-config/.jumi.yml` and the parser error. No earlier green verdict is carried onto the head. A failed status publish is logged and still starts no runner | No runner starts; nothing is pushed, refreshed, re-run in CI, or released from a merge hold through a path that would use default settings. One note where the job was started names the owner file and the cause; retries do not repeat the note |
+| Unreadable (failed read) | Same denial as invalid, with `could not be read` as the cause | Same denial as invalid, with `could not be read` as the cause |
+| Missing for a required owner (the `jumi-config` repository exists but the file is absent) | Same denial as unreadable | Same denial as unreadable |
+| Missing for a non-required owner (no `jumi-config` repository) | Changes nothing; the review runs normally | Changes nothing; the job runs normally |
+
+Queued work checks the owner state again when it starts, so a job queued while the
+file was valid still stops once the file is invalid; a job that is already running
+keeps the decision it started with. A valid repository file never overrides an
+invalid or unreadable owner file. Once the owner file is fixed, the next event for
+that pull or issue works normally, with no remembered denial. The denial holds with
+an absent or empty runner chain, on green-verdict carry, and on hold settlement, and
+never falls into the continue-on-read-error path.
+
+Pull requests in `<owner>/jumi-config` that change `.jumi.yml` have their head
+validated as a candidate owner file. The head is never used as policy. A pull that
+adds a disallowed key (for example `setup`) gets a `failure` status naming the key.
+
+Repairing a broken owner file: its own repair pull cannot get a green Jumi check
+(because the broken default branch still denies it), so a person repairs it by
+merging past the status in the forge UI, or by editing the default branch directly.

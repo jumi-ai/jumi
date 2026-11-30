@@ -282,7 +282,25 @@ export interface SettleFollowUpHoldOpts {
  */
 export async function settleFollowUpHold(opts: SettleFollowUpHoldOpts): Promise<void> {
   const log = opts.log ?? (() => undefined);
+  // Owner denial holds on settlement too: never release a hold through a
+  // path that would use default settings. Keep (do not post success) when
+  // the owner file is invalid, unreadable, or missing for a required owner.
   try {
+    const { isOwnerDenied, loadOwnerState, ownerDenialReason } = await import("./owner_settings.ts");
+    try {
+      const ownerState = await loadOwnerState(opts.api, opts.owner, log);
+      if (isOwnerDenied(ownerState)) {
+        log(
+          `hold settlement kept for ${opts.owner}/${opts.repo}#${opts.prNumber}: owner denied (${ownerDenialReason(opts.owner, ownerState)})`
+        );
+        return;
+      }
+    } catch (err) {
+      log(
+        `hold settlement kept for ${opts.owner}/${opts.repo}#${opts.prNumber}: owner denied (could not be read: ${errorMessage(err)})`
+      );
+      return;
+    }
     let hold: { consumed?: boolean; headSha?: string; count?: number } | undefined;
     try {
       hold = await readSuggestionHold(opts.latches, opts.latchKey);
