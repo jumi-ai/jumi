@@ -583,10 +583,7 @@ export async function handleWorkerWebhookEvent(
   // Handle only assigned/unassigned. Any other pull_request action skips 202, never 400.
   if (isPullAssignWebhookEvent(event, eventType)) {
     const action = peekWebhookAction(rawBody);
-    // A reopen/synchronize means the pull is open again: drop the closed
-    // marker so worker-only follow-ups enqueued after a close→reopen cycle
-    // are not mis-settled as closed. Best-effort; the skip below still owns
-    // the response for actions with no worker enqueue.
+    // Reopen means open again: drop the closed marker (worker-only deploys).
     if (
       action === "opened" ||
       action === "reopened" ||
@@ -597,19 +594,12 @@ export async function handleWorkerWebhookEvent(
       try {
         const payload = parsePullRequestPayload(rawBody);
         const [reopenOwner, reopenRepo] = payload.repository.full_name.split("/");
-        if (reopenOwner && reopenRepo) {
+        if (reopenOwner && reopenRepo)
           await deps.sits
             ?.clearPullClosed?.(reopenOwner, reopenRepo, payload.pull_request.number)
             .catch(() => undefined);
-        }
       } catch {
-        // Best-effort marker clear only.
-      }
-      if (action !== "opened") {
-        return skipped(
-          action ? `unsupported action ${action}` : `unsupported event ${event ?? eventType ?? "pull_request"}`,
-          logger
-        );
+        /* Best-effort marker clear only. */
       }
     }
     if (action === "opened") {
