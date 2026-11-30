@@ -1,26 +1,14 @@
 /**
- * Owner-level settings: `<owner>/jumi-config` `.jumi.yml` on that
- * repository's default branch.
+ * Owner-level settings: `<owner>/.jumi` `.jumi.yml` on that repository's
+ * default branch (`<owner>/jumi-config` is an accepted alias; `.jumi`
+ * wins). The denial slices act on the recorded state: invalid,
+ * unreadable, or missing-for-required owners deny admission and automerge.
  *
- * First slice of an owner-level settings layer modelled on Renovate's
- * inherited org config (`<org>/renovate-config`, ranked below repository
- * config). This slice reads and validates the owner file and records its
- * state. Later slices make jobs act on it: in this release jobs only log
- * the owner state next to the existing settings diagnostic and otherwise
- * behave exactly as today.
- *
- * Location: for a repository `<owner>/<repo>`, the owner file is `.jumi.yml`
- * on the default branch of `<owner>/jumi-config`. That is the config
- * repository's own default branch, never the target repository's branch, a
- * pull request head, a fork, or a worktree. It works the same for an
- * organization and a user account. Same format, parser, and key names as
- * the repository file.
- *
+ * Location is the settings repository's own default branch, never the
+ * target repository's branch, a pull request head, a fork, or a worktree.
  * Owner-forbidden keys (describe one codebase): `setup`, `verify`,
- * `conflict_regenerate`, `review_exclude`. An owner file containing any of
- * them is invalid and the reason names the key.
- *
- * States: missing | valid | invalid | unreadable. See `OwnerSnapshot`.
+ * `conflict_regenerate`, `review_exclude`; an owner file setting one is
+ * invalid. States: missing | valid | invalid | unreadable (`OwnerSnapshot`).
  */
 
 import { logDiagnostic } from "./diagnostics.ts";
@@ -28,8 +16,17 @@ import { isNotFoundError } from "./forge_errors.ts";
 import { parseRepoSettingsText, REPO_SETTINGS_PATH } from "./repo_settings.ts";
 import { errorMessage } from "./util/error.ts";
 
+/** Owner settings repository: `<owner>/.jumi` holds the owner `.jumi.yml`. */
+export const OWNER_SETTINGS_REPO = ".jumi";
+
+/** Alias some forges use for the owner settings repository. */
+export const OWNER_SETTINGS_REPO_ALIAS = "jumi-config";
+
 /** Config repository name every owner carries its shared file in. */
-export const OWNER_CONFIG_REPO = "jumi-config";
+export const OWNER_CONFIG_REPO = OWNER_SETTINGS_REPO_ALIAS;
+
+/** Settings repository candidates in preference order (first wins). */
+export const OWNER_SETTINGS_REPOS: readonly string[] = [OWNER_SETTINGS_REPO, OWNER_SETTINGS_REPO_ALIAS];
 
 /** Owner file path: same name as the repository file. */
 export const OWNER_SETTINGS_PATH = REPO_SETTINGS_PATH;
@@ -234,24 +231,78 @@ function logMissingOnce(log: ((message: string) => void) | undefined, owner: str
   const key = owner.trim().toLowerCase();
   if (loggedMissingOwners.has(key)) return;
   loggedMissingOwners.add(key);
-  log?.(`owner settings missing for ${owner}: no ${OWNER_CONFIG_REPO}/${OWNER_SETTINGS_PATH} on its default branch`);
+  log?.(
+    `owner settings missing for ${owner}: no ${OWNER_SETTINGS_REPO}/${OWNER_SETTINGS_PATH} (or ${OWNER_SETTINGS_REPO_ALIAS}/${OWNER_SETTINGS_PATH}) on its default branch`
+  );
 }
 
-/**
- * Load one owner snapshot. Never throws: every failure maps to a state.
- *
- * - Clean not-found for `jumi-config` or for the file on its default branch
- *   is `missing` (or `unreadable` for a required owner).
- * - Parse, unknown-key, wrong-type, disallowed-key, and cross-field failures
- *   are `invalid`.
- * - Anything else (other read errors, success without content, no file-read
- *   capability, unresolvable default branch) is `unreadable`. Transient
- *   errors get one bounded retry before landing here.
- *
- * A successful first attempt needs at most one branch lookup (`getRepo`)
- * and one content read (`getRepoFile`). Only the bounded retry repeats a
- * failed operation.
- */
+type OwnerLocation = { repo: string; ref: string } | { missing: true } | { unreadable: string };
+
+/** Owner settings repo + ref: `<owner>/.jumi` wins, `<owner>/jumi-config` is the fallback. */
+async function resolveOwnerLocation(
+  api: NonNullable<OwnerFileApi>,
+  owner: string,
+  repos: readonly string[]
+): Promise<OwnerLocation> {
+  for (const candidate of repos) {
+    try {
+      const info = await withOwnerRetry(() =>
+        (api.getRepo as NonNullable<OwnerFileApi["getRepo"]>)(owner, candidate)
+      );
+      const branch = info?.default_branch?.trim();
+      if (branch) return { repo: candidate, ref: branch };
+      return { unreadable: `default branch for ${owner}/${candidate} cannot be resolved` };
+    } catch (err) {
+      if (!isNotFoundError(err)) return { unreadable: errorMessage(err) };
+    }
+  }
+  return { missing: true };
+}
+
+type OwnerFileRead = { content: string; repo: string } | { missing: true } | { unreadable: string };
+
+/** Read the owner file at `ref`, trying `repos` in preference order. */
+async function readOwnerFileAtRef(
+  api: NonNullable<OwnerFileApi>,
+  owner: string,
+  repos: readonly string[],
+  ref: string
+): Promise<OwnerFileRead> {
+  let sawUnreadable: string | undefined;
+  for (const candidate of repos) {
+    try {
+      const read = await withOwnerRetry(() =>
+        (api.getRepoFile as NonNullable<OwnerFileApi["getRepoFile"]>)(
+          owner,
+          candidate,
+          OWNER_SETTINGS_PATH,
+          ref
+        )
+      );
+      if (read.found === true && typeof read.content === "string") return { content: read.content, repo: candidate };
+      if (read.found === true) return { unreadable: `owner file has no content for ${owner}/${candidate}@${ref}` };
+    } catch (err) {
+      if (!isNotFoundError(err) && sawUnreadable === undefined) sawUnreadable = errorMessage(err);
+    }
+  }
+  if (sawUnreadable !== undefined) return { unreadable: sawUnreadable };
+  return { missing: true };
+}
+
+/** Map a failed owner file read to `missing` (or `unreadable` for required owners). */
+function missingOrUnreadable(
+  owner: string,
+  required: Set<string>,
+  read: { missing: true } | { unreadable: string },
+  log: ((message: string) => void) | undefined
+): OwnerSnapshot {
+  if ("unreadable" in read) return { state: "unreadable", error: read.unreadable };
+  const snapshot = missingToSnapshot(owner, required);
+  if (snapshot.state === "missing") logMissingOnce(log, owner, required);
+  return snapshot;
+}
+
+/** Load one owner snapshot; never throws. `.jumi` wins, `jumi-config` is the fallback. */
 export async function loadOwnerSnapshot(
   api: OwnerFileApi | undefined | null,
   owner: string,
@@ -263,53 +314,20 @@ export async function loadOwnerSnapshot(
   if (!api || typeof api.getRepo !== "function" || typeof api.getRepoFile !== "function") {
     return { state: "unreadable", error: "no file-read capability" };
   }
-  let defaultBranch: string | undefined;
-  try {
-    const info = await withOwnerRetry(() =>
-      (api.getRepo as NonNullable<OwnerFileApi["getRepo"]>)(cleanOwner, OWNER_CONFIG_REPO)
-    );
-    defaultBranch = info?.default_branch?.trim() ? info.default_branch.trim() : undefined;
-  } catch (err) {
-    if (isNotFoundError(err)) {
-      const snapshot = missingToSnapshot(cleanOwner, required);
-      if (snapshot.state === "missing") logMissingOnce(opts.log, cleanOwner, required);
-      return snapshot;
-    }
-    return { state: "unreadable", error: errorMessage(err) };
-  }
-  if (!defaultBranch) {
-    return { state: "unreadable", error: `default branch for ${cleanOwner}/${OWNER_CONFIG_REPO} cannot be resolved` };
-  }
-  let file: { found: boolean; content?: string };
-  try {
-    file = await withOwnerRetry(() =>
-      (api.getRepoFile as NonNullable<OwnerFileApi["getRepoFile"]>)(
-        cleanOwner,
-        OWNER_CONFIG_REPO,
-        OWNER_SETTINGS_PATH,
-        defaultBranch as string
-      )
-    );
-  } catch (err) {
-    if (isNotFoundError(err)) {
-      const snapshot = missingToSnapshot(cleanOwner, required);
-      if (snapshot.state === "missing") logMissingOnce(opts.log, cleanOwner, required);
-      return snapshot;
-    }
-    return { state: "unreadable", error: errorMessage(err) };
-  }
-  if (file.found !== true) {
+  const fullApi = api as NonNullable<OwnerFileApi>;
+  const location = await resolveOwnerLocation(fullApi, cleanOwner, OWNER_SETTINGS_REPOS);
+  if ("unreadable" in location) return { state: "unreadable", error: location.unreadable };
+  if ("missing" in location) {
     const snapshot = missingToSnapshot(cleanOwner, required);
     if (snapshot.state === "missing") logMissingOnce(opts.log, cleanOwner, required);
     return snapshot;
   }
-  if (typeof file.content !== "string") {
-    return {
-      state: "unreadable",
-      error: `owner file has no content for ${cleanOwner}/${OWNER_CONFIG_REPO}@${defaultBranch}`,
-    };
+  // The winning repository supplies the file; no alias fallback on a miss.
+  const read = await readOwnerFileAtRef(fullApi, cleanOwner, [location.repo], location.ref);
+  if ("missing" in read || "unreadable" in read) {
+    return missingOrUnreadable(cleanOwner, required, read, opts.log);
   }
-  const parsed = parseOwnerSettingsText(file.content);
+  const parsed = parseOwnerSettingsText(read.content);
   if (!parsed.ok) return { state: "invalid", error: parsed.error };
   return { state: "valid", ...(parsed.settings as Record<string, unknown>) };
 }
@@ -358,17 +376,7 @@ export async function resolveOwnerSnapshot(
   return snapshot;
 }
 
-/**
- * Single-read helper for jobs in `<owner>/jumi-config` itself: the same
- * default-branch content serves the existing repository decision and the
- * owner diagnostic. The repository load keeps allowing owner-forbidden keys
- * while the owner diagnostic rejects them, so an owner-only validation
- * error (for example a `setup` key) changes only the diagnostic.
- *
- * Returns the shared ref plus both loads derived from the same text. Never
- * throws: unreadable content maps to an unreadable owner and a missing
- * repository load is impossible here (the file was read).
- */
+/** Single-read helper for jobs in an owner settings repository itself: one default-branch read serves the repository decision and the owner diagnostic. Never throws. */
 export async function loadSharedConfigRepoSnapshots(
   api: OwnerFileApi | undefined | null,
   owner: string,
@@ -376,71 +384,43 @@ export async function loadSharedConfigRepoSnapshots(
   opts: ResolveOwnerOptions = {}
 ): Promise<{ ref: string | undefined; repoText: string | undefined; owner: OwnerSnapshot }> {
   const required = requiredSetFromOption(opts.requiredOwners);
-  void required;
-  let ref = (defaultBranch ?? "").trim() ? (defaultBranch as string).trim() : undefined;
-  if (!ref) {
-    if (!api || typeof api.getRepo !== "function") {
-      return { ref: undefined, repoText: undefined, owner: { state: "unreadable", error: "no file-read capability" } };
-    }
-    try {
-      const info = await withOwnerRetry(() =>
-        (api.getRepo as NonNullable<OwnerFileApi["getRepo"]>)(owner, OWNER_CONFIG_REPO)
-      );
-      ref = info?.default_branch?.trim() ? info.default_branch.trim() : undefined;
-    } catch (err) {
-      if (isNotFoundError(err)) {
-        const snapshot = missingToSnapshot(owner, requiredSetFromOption(opts.requiredOwners));
-        return { ref: undefined, repoText: undefined, owner: snapshot };
-      }
-      return { ref: undefined, repoText: undefined, owner: { state: "unreadable", error: errorMessage(err) } };
-    }
-    if (!ref) {
-      return {
-        ref: undefined,
-        repoText: undefined,
-        owner: { state: "unreadable", error: `default branch for ${owner}/${OWNER_CONFIG_REPO} cannot be resolved` },
-      };
-    }
-  }
+  const ref = (defaultBranch ?? "").trim() ? (defaultBranch as string).trim() : undefined;
   if (!api || typeof api.getRepoFile !== "function") {
     return { ref, repoText: undefined, owner: { state: "unreadable", error: "no file-read capability" } };
   }
-  const finalRef = ref as string;
-  let file: { found: boolean; content?: string };
-  try {
-    file = await withOwnerRetry(() =>
-      (api.getRepoFile as NonNullable<OwnerFileApi["getRepoFile"]>)(
-        owner,
-        OWNER_CONFIG_REPO,
-        OWNER_SETTINGS_PATH,
-        finalRef
-      )
-    );
-  } catch (err) {
-    if (isNotFoundError(err)) {
-      const snapshot = missingToSnapshot(owner, requiredSetFromOption(opts.requiredOwners));
-      if (snapshot.state === "missing") logMissingOnce(opts.log, owner, requiredSetFromOption(opts.requiredOwners));
-      return { ref: finalRef, repoText: undefined, owner: snapshot };
-    }
-    return { ref: finalRef, repoText: undefined, owner: { state: "unreadable", error: errorMessage(err) } };
+  const fullApi = api as NonNullable<OwnerFileApi>;
+  // A pinned ref (the job's own branch) is tried on both candidates;
+  // otherwise the first existing repository supplies the ref.
+  if (ref) {
+    const read = await readOwnerFileAtRef(fullApi, owner, OWNER_SETTINGS_REPOS, ref);
+    return sharedFromRead(read, ref, required, opts.log, owner);
   }
-  if (file.found !== true) {
-    const snapshot = missingToSnapshot(owner, requiredSetFromOption(opts.requiredOwners));
-    if (snapshot.state === "missing") logMissingOnce(opts.log, owner, requiredSetFromOption(opts.requiredOwners));
-    return { ref: finalRef, repoText: undefined, owner: snapshot };
+  if (typeof api.getRepo !== "function") {
+    return { ref: undefined, repoText: undefined, owner: { state: "unreadable", error: "no file-read capability" } };
   }
-  if (typeof file.content !== "string") {
-    return {
-      ref: finalRef,
-      repoText: undefined,
-      owner: { state: "unreadable", error: `owner file has no content for ${owner}/${OWNER_CONFIG_REPO}@${finalRef}` },
-    };
+  const location = await resolveOwnerLocation(fullApi, owner, OWNER_SETTINGS_REPOS);
+  if ("unreadable" in location) {
+    return { ref: undefined, repoText: undefined, owner: { state: "unreadable", error: location.unreadable } };
   }
-  const parsed = parseOwnerSettingsText(file.content);
-  if (!parsed.ok) return { ref: finalRef, repoText: file.content, owner: { state: "invalid", error: parsed.error } };
-  return {
-    ref: finalRef,
-    repoText: file.content,
-    owner: { state: "valid", ...(parsed.settings as Record<string, unknown>) },
-  };
+  if ("missing" in location) {
+    return { ref: undefined, repoText: undefined, owner: missingToSnapshot(owner, required) };
+  }
+  const read = await readOwnerFileAtRef(fullApi, owner, [location.repo], location.ref);
+  return sharedFromRead(read, location.ref, required, opts.log, owner);
+}
+
+/** Shape a shared file read into the `{ref, repoText, owner}` triple. */
+function sharedFromRead(
+  read: OwnerFileRead,
+  ref: string,
+  required: Set<string>,
+  log: ((message: string) => void) | undefined,
+  owner: string
+): { ref: string | undefined; repoText: string | undefined; owner: OwnerSnapshot } {
+  if ("missing" in read || "unreadable" in read) {
+    return { ref, repoText: undefined, owner: missingOrUnreadable(owner, required, read, log) };
+  }
+  const parsed = parseOwnerSettingsText(read.content);
+  if (!parsed.ok) return { ref, repoText: read.content, owner: { state: "invalid", error: parsed.error } };
+  return { ref, repoText: read.content, owner: { state: "valid", ...(parsed.settings as Record<string, unknown>) } };
 }

@@ -17,7 +17,7 @@ import {
   applyLabelOwnerGate,
   applyRestoreFileGates,
   applyScheduleOwnerGate,
-  cancelForUnreadableFilesWhenOptedIn,
+  cancelForUnreadableFiles,
 } from "./owner_automerge.ts";
 import { type OwnerGateInput, ownerGateFields } from "./owner_gate.ts";
 import { senderCanSteer } from "./permissions.ts";
@@ -899,7 +899,7 @@ export async function scheduleAutomergeForPr(input: ScheduleAutomergeInput): Pro
 
   const files = await loadPrFiles(api, input.owner, input.repo, input.prNumber, log);
   if (files === undefined) {
-    await cancelForUnreadableFilesWhenOptedIn(api, input.owner, input.repo, input.prNumber, input, log);
+    await cancelForUnreadableFiles(api, input.owner, input.repo, input.prNumber, log);
     log(`automerge pull files unreadable for ${input.owner}/${input.repo}#${input.prNumber}: failing closed`);
     await postAutomergeNote(
       api,

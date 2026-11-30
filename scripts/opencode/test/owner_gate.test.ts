@@ -399,6 +399,56 @@ describe("owner settings denial (#1028)", () => {
     expect(scheduled).toEqual([]);
   });
 
+  test("schedule denies an invalid owner with no pre-resolved owner fields (fail closed)", async () => {
+    const fake = makeRecordingForge({ ownerContent: INVALID_OWNER, prFiles: [] });
+    const scheduled: string[] = [];
+    const scheduleApi = {
+      ...fake.api,
+      scheduleAutoMerge: async () => {
+        scheduled.push("schedule");
+      },
+      getRepo: async () => ({ default_branch: "main" }),
+      getRepoFile: async (owner: string, repo: string, path: string, _ref: string) => {
+        if (repo === ".jumi" || repo === "jumi-config") return { found: true, content: INVALID_OWNER };
+        return { found: true, content: "automerge: true\n" };
+      },
+      getPR: async (_o: string, _r: string, n: number) => ({
+        number: n,
+        labels: [{ name: "automerge" }],
+        base: { ref: "main" },
+      }),
+      listIssueTimeline: async () => [{ event: "labeled", label: "automerge", actor: { login: "alice" } }],
+    };
+    // No ownerLoad/ownerRequired/ownerPolicy: the gate loads the owner file itself.
+    const result = await scheduleAutomergeForPr({
+      api: scheduleApi,
+      forgeKind: "gitea",
+      owner: "acme",
+      repo: "demo",
+      prNumber: 33,
+      baseBranch: "main",
+      automergeRepos: ["acme/demo"],
+      botUsername: "jumi",
+    });
+    expect(result.scheduled).toBe(false);
+    expect(scheduled).toEqual([]);
+    expect(fake.notes.length).toBe(1);
+    expect(fake.notes[0]).toContain('owner settings file "acme/.jumi/.jumi.yml" is invalid');
+    expect(fake.cancelCalls.length).toBeGreaterThan(0);
+    // Restore path is fail closed without owner fields too.
+    await ensureAutomergeAfterPush({
+      api: scheduleApi,
+      forgeKind: "gitea",
+      owner: "acme",
+      repo: "demo",
+      prNumber: 33,
+      wasScheduled: true,
+      automergeRepos: ["acme/demo"],
+      botUsername: "jumi",
+    });
+    expect(scheduled).toEqual([]);
+  });
+
   test("existing Jumi-owned schedule is cancelled on next event; failed cancel retries", async () => {
     const fake = makeRecordingForge({ ownerContent: INVALID_OWNER, prFiles: [] });
     const load = await loadOwnerSettings(fake.api, "acme");

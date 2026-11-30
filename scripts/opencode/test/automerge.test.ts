@@ -86,8 +86,11 @@ function automergeApi(overrides: Partial<TestApi> = {}): TestApi & {
       }),
     getRepoFile:
       getRepoFileOverride ??
-      (async () => {
+      (async (_owner: string, repo: string) => {
         calls.push("getRepoFile");
+        // Owner-file reads resolve against the settings repositories; serve
+        // a valid owner file there so tests exercise the repository decision.
+        if (repo === ".jumi" || repo === "jumi-config") return { found: true, content: "automerge: false\n" };
         return { found: true, content: "automerge: true\n" };
       }),
     cancelAutoMerge:
@@ -482,7 +485,7 @@ describe("automerge gate", () => {
       log: () => undefined,
     });
     expect(result).toEqual({ scheduled: true });
-    expect(api.calls).toEqual(["getPRFiles", "getRepoFile", "getPR", "getBranch", "getRepo", "scheduleAutoMerge"]);
+    expect(api.calls).toEqual(["getPRFiles", "getRepo", "getRepoFile", "getRepoFile", "getPR", "getBranch", "getRepo", "scheduleAutoMerge"]);
     expect(api.notes).toEqual([]);
     expect(api.scheduled).toEqual([{ mergeMethod: "merge" }]);
   });
@@ -505,7 +508,7 @@ describe("automerge gate", () => {
       log: () => undefined,
     });
     expect(result).toEqual({ scheduled: false });
-    expect(api.calls).toEqual(["getPRFiles", "getRepoFile", "getPR", "getBranch", "createIssueComment"]);
+    expect(api.calls).toEqual(["getPRFiles", "getRepo", "getRepoFile", "getRepoFile", "getPR", "getBranch", "createIssueComment"]);
     expect(api.notes).toHaveLength(1);
     expect(api.notes[0]).toContain(AUTOMERGE_NOTE_MARKER);
     expect(api.notes[0]).toContain(JUMI_REVIEW_CONTEXT);
@@ -626,7 +629,7 @@ describe("automerge gate", () => {
       log: () => undefined,
     });
     expect(result).toEqual({ scheduled: false });
-    expect(api.calls).toEqual(["getPRFiles", "getRepoFile", "getPR", "getBranch", "getRepo", "createIssueComment"]);
+    expect(api.calls).toEqual(["getPRFiles", "getRepo", "getRepoFile", "getRepoFile", "getPR", "getBranch", "getRepo", "createIssueComment"]);
     expect(api.notes[0]).toContain("disabled on this repository");
   });
 });
@@ -713,7 +716,7 @@ describe("automerge after push", () => {
       botUsername: "jumi",
       log: () => undefined,
     });
-    expect(api.calls).toEqual(["getPRFiles", "getPR", "getRepo", "getRepoFile"]);
+    expect(api.calls).toEqual(["getPRFiles", "getRepo", "getRepoFile", "getPR", "getRepo", "getRepoFile"]);
     expect(api.calls).not.toContain("scheduleAutoMerge");
     expect(api.calls).not.toContain("cancelAutoMerge");
     expect(api.notes).toEqual([]);
@@ -736,7 +739,7 @@ describe("automerge after push", () => {
       botUsername: "jumi",
       log: () => undefined,
     });
-    expect(api.calls).toEqual(["getPRFiles", "getPR", "getRepo", "getRepoFile"]);
+    expect(api.calls).toEqual(["getPRFiles", "getRepo", "getRepoFile", "getPR", "getRepo", "getRepoFile"]);
     expect(api.calls).not.toContain("scheduleAutoMerge");
     expect(api.calls).not.toContain("cancelAutoMerge");
     expect(api.notes).toEqual([]);
@@ -775,7 +778,16 @@ describe("automerge after push", () => {
       botUsername: "jumi",
       log: () => undefined,
     });
-    expect(api.calls).toEqual(["getPRFiles", "getPR", "getRepo", "getRepoFile", "getBranch", "scheduleAutoMerge"]);
+    expect(api.calls).toEqual([
+      "getPRFiles",
+      "getRepo",
+      "getRepoFile",
+      "getPR",
+      "getRepo",
+      "getRepoFile",
+      "getBranch",
+      "scheduleAutoMerge",
+    ]);
   });
 
   test("merged pull request ends quietly", async () => {
@@ -795,7 +807,7 @@ describe("automerge after push", () => {
       botUsername: "jumi",
       log: () => undefined,
     });
-    expect(api.calls).toEqual(["getPRFiles", "getPR"]);
+    expect(api.calls).toEqual(["getPRFiles", "getRepo", "getRepoFile", "getPR"]);
   });
 
   test("readAutomergeScheduled is false off-list, on gitea, and without calls", async () => {
@@ -831,7 +843,7 @@ describe("automerge repository settings file", () => {
     const result = await scheduleAutomergeForPr(scheduleInput(api));
     expect(result).toEqual({ scheduled: false });
     expect(api.notes).toEqual([]);
-    expect(api.calls).toEqual(["getPRFiles", "getRepoFile", "getPR"]);
+    expect(api.calls).toEqual(["getPRFiles", "getRepo", "getRepoFile", "getRepoFile", "getPR"]);
   });
 
   test("automerge off schedules nothing with no note", async () => {
@@ -847,8 +859,9 @@ describe("automerge repository settings file", () => {
 
   test("invalid file schedules nothing and the note names the parser error", async () => {
     const api = automergeApi();
-    api.getRepoFile = async () => {
+    api.getRepoFile = async (_o: string, repo: string) => {
       api.calls.push("getRepoFile");
+      if (repo === ".jumi" || repo === "jumi-config") return { found: true, content: "automerge: false\n" };
       return { found: true, content: "automerge: yes-please\n" };
     };
     const result = await scheduleAutomergeForPr(scheduleInput(api));
@@ -861,8 +874,9 @@ describe("automerge repository settings file", () => {
 
   test("unreadable file fails closed with a note", async () => {
     const api = automergeApi();
-    api.getRepoFile = async () => {
+    api.getRepoFile = async (_o: string, repo: string) => {
       api.calls.push("getRepoFile");
+      if (repo === ".jumi" || repo === "jumi-config") return { found: true, content: "automerge: false\n" };
       throw new Error("GitHub API → 500");
     };
     const result = await scheduleAutomergeForPr(scheduleInput(api));
@@ -905,8 +919,9 @@ describe("automerge repository settings file", () => {
       api.calls.push("getPRFiles");
       return [{ filename: "generated/bundle.js", status: "modified", additions: 10, deletions: 2, changes: 12 }];
     };
-    api.getRepoFile = async () => {
+    api.getRepoFile = async (_o: string, repo: string) => {
       api.calls.push("getRepoFile");
+      if (repo === ".jumi" || repo === "jumi-config") return { found: true, content: "automerge: false\n" };
       return { found: true, content: 'automerge: true\nreview_exclude:\n  - "**/generated/**"\n' };
     };
     const result = await scheduleAutomergeForPr(scheduleInput(api));
@@ -924,8 +939,9 @@ describe("automerge repository settings file", () => {
       api.calls.push("getPRFiles");
       return [{ filename: "src/app.ts", status: "modified", additions: 10, deletions: 2, changes: 12 }];
     };
-    api.getRepoFile = async () => {
+    api.getRepoFile = async (_o: string, repo: string) => {
       api.calls.push("getRepoFile");
+      if (repo === ".jumi" || repo === "jumi-config") return { found: true, content: "automerge: false\n" };
       return { found: true, content: 'automerge: true\nreview_exclude:\n  - "**/generated/**"\n' };
     };
     api.scheduleAutoMerge = async (_o: string, _r: string, _n: number, opts?: { mergeMethod?: string }) => {
@@ -1025,8 +1041,9 @@ describe("automerge settings after push", () => {
         allowSquashMerge: true,
       };
     };
-    api.getRepoFile = async () => {
+    api.getRepoFile = async (_o: string, repo: string) => {
       api.calls.push("getRepoFile");
+      if (repo === ".jumi" || repo === "jumi-config") return { found: true, content: "automerge: false\n" };
       return { found: true, content: 'automerge: true\nreview_exclude:\n  - "pnpm-lock.yaml"\n' };
     };
     await ensureAutomergeAfterPush(restoreInput(api));
@@ -1061,8 +1078,9 @@ describe("automerge settings after push", () => {
         allowSquashMerge: true,
       };
     };
-    api.getRepoFile = async () => {
+    api.getRepoFile = async (_o: string, repo: string) => {
       api.calls.push("getRepoFile");
+      if (repo === ".jumi" || repo === "jumi-config") return { found: true, content: "automerge: false\n" };
       return { found: true, content: 'automerge: true\nreview_exclude:\n  - "**/generated/**"\n' };
     };
     api.scheduleAutoMerge = async () => {
@@ -1092,8 +1110,9 @@ describe("automerge settings after push", () => {
         defaultMergeStyle: "merge",
       };
     };
-    api.getRepoFile = async () => {
+    api.getRepoFile = async (_o: string, repo: string) => {
       api.calls.push("getRepoFile");
+      if (repo === ".jumi" || repo === "jumi-config") return { found: true, content: "automerge: false\n" };
       return { found: true, content: "automerge: 1\n" };
     };
     await ensureAutomergeAfterPush(restoreInput(api));
@@ -1117,15 +1136,14 @@ describe("automerge settings after push", () => {
     expect(api.notes).toEqual([]);
   });
 
-  test("unreadable pull files after a push neither cancel nor restore", async () => {
+  test("unreadable pull files after a push cancel the schedule without restoring", async () => {
     const api = automergeApi();
     api.getPRFiles = async () => {
       api.calls.push("getPRFiles");
       throw new Error("GitHub API → 500");
     };
     await ensureAutomergeAfterPush(restoreInput(api));
-    expect(api.calls).toEqual(["getPRFiles"]);
-    expect(api.calls).not.toContain("cancelAutoMerge");
+    expect(api.calls).toEqual(["getPRFiles", "getRepo", "getRepoFile", "cancelAutoMerge"]);
     expect(api.calls).not.toContain("scheduleAutoMerge");
     expect(api.notes).toEqual([]);
   });
@@ -1953,8 +1971,9 @@ describe("gitea refused schedule retry after push", () => {
   test("invalid file, refused note schedules nothing without throwing", async () => {
     const api = automergeApi();
     withRefusedSticky(api, refusedBody());
-    api.getRepoFile = async () => {
+    api.getRepoFile = async (_o: string, repo: string) => {
       api.calls.push("getRepoFile");
+      if (repo === ".jumi" || repo === "jumi-config") return { found: true, content: "automerge: false\n" };
       return { found: true, content: "automerge: yes-please\n" };
     };
     api.getPR = async (_o: string, _r: string, index: number) => {
@@ -2007,8 +2026,9 @@ describe("PR base branch required checks diverge from default", () => {
   }
 
   function captureSettingsRef(api: ReturnType<typeof automergeApi>, seenRefs: string[]) {
-    api.getRepoFile = async (_o: string, _r: string, _p: string, ref: string) => {
+    api.getRepoFile = async (_o: string, repo: string, _p: string, ref: string) => {
       api.calls.push("getRepoFile");
+      if (repo === ".jumi" || repo === "jumi-config") return { found: true, content: "automerge: false\n" };
       seenRefs.push(ref);
       return { found: true, content: "automerge: true\n" };
     };
@@ -2571,8 +2591,9 @@ describe("truthful automerge cancellation outcomes", () => {
     expect(reReadApi.calls).not.toContain("cancelAutoMerge");
 
     const policyApi = automergeApi();
-    policyApi.getRepoFile = async () => {
+    policyApi.getRepoFile = async (_o: string, repo: string) => {
       policyApi.calls.push("getRepoFile");
+      if (repo === ".jumi" || repo === "jumi-config") return { found: true, content: "automerge: false\n" };
       throw new Error("simulated forge outage");
     };
     const policy = await handleAutomergeLabelChange({

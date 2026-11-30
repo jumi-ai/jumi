@@ -16,7 +16,7 @@ import {
   ownerDenialLogCause,
   postOwnerDenialNoteOnce,
 } from "./owner_gate.ts";
-import { isOwnerRequired, type OwnerPolicy } from "./owner_settings.ts";
+import { isOwnerRequired, parseRequiredOwners, type OwnerPolicy } from "./owner_settings.ts";
 import { REPO_SETTINGS_PATH } from "./repo_settings.ts";
 
 type GateApi = {
@@ -73,7 +73,26 @@ function isRenameAway(
 }
 
 /**
- * Schedule-path gate for new cases only (owner + owner-config + rename).
+ * Whether a missing owner file blocks admission and automerge.
+ *
+ * Fail closed: an explicit `ownerRequired` wins; otherwise an explicit
+ * `ownerPolicy` (deployment allowlist) decides; otherwise the
+ * `JUMI_CONFIG_REQUIRED_OWNERS` deployment list decides. Missing for a
+ * non-required owner changes nothing either way.
+ */
+function resolveGateRequired(
+  owner: string,
+  ownerRequired: boolean | undefined,
+  ownerPolicy: OwnerPolicy | undefined
+): boolean {
+  if (ownerRequired !== undefined) return ownerRequired;
+  if (ownerPolicy) return isOwnerRequired(owner, ownerPolicy);
+  return isOwnerRequired(owner, parseRequiredOwners());
+}
+
+/**
+ * Schedule-path gate: the owner file is always loaded (fail closed), then
+ * owner denial wins over the owner-config/rename policy half.
  * Legacy unreadable / plain `.jumi.yml` stays in the caller untouched.
  * Returns denied with notes/cancel already handled except sticky posting.
  * Never throws.
@@ -89,30 +108,27 @@ async function checkScheduleOwnerGate(opts: {
   ownerPolicy?: OwnerPolicy;
   log?: (message: string) => void;
 }): Promise<ScheduleGateResult> {
-  const hasOptIn = opts.ownerLoad !== undefined || opts.ownerRequired !== undefined || opts.ownerPolicy !== undefined;
-  if (hasOptIn) {
-    const load: OwnerLoad = opts.ownerLoad ?? (await loadOwnerSettings(opts.api, opts.owner, { log: opts.log }));
-    const required = opts.ownerRequired ?? (opts.ownerPolicy ? isOwnerRequired(opts.owner, opts.ownerPolicy) : false);
-    const gate = decideOwnerAutomergeGate({
-      owner: opts.owner,
-      repo: opts.repo,
-      load,
-      required,
-      files: opts.files as Array<{ filename: string; previous_filename?: string }>,
-      filesUnreadable: false,
-    });
-    if (gate.denySchedule && gate.note) {
-      opts.log?.(
-        `automerge owner denied for ${opts.owner}/${opts.repo}#${opts.prNumber}: ${ownerDenialLogCause(opts.owner, load, required)}`
-      );
-      await cancelOwnedScheduleForBlockedPull(opts.api, opts.owner, opts.repo, opts.prNumber, opts.log);
-      return { denied: true, ownerNote: gate.note };
-    }
-    if (gate.denySchedule) {
-      await cancelOwnedScheduleForBlockedPull(opts.api, opts.owner, opts.repo, opts.prNumber, opts.log);
-      if (isOwnerConfigRepo(opts.owner, opts.repo)) return { denied: true, policyKind: "owner-config" };
-      return { denied: true, policyKind: "settings-touch" };
-    }
+  const load: OwnerLoad = opts.ownerLoad ?? (await loadOwnerSettings(opts.api, opts.owner, { log: opts.log }));
+  const required = resolveGateRequired(opts.owner, opts.ownerRequired, opts.ownerPolicy);
+  const gate = decideOwnerAutomergeGate({
+    owner: opts.owner,
+    repo: opts.repo,
+    load,
+    required,
+    files: opts.files as Array<{ filename: string; previous_filename?: string }>,
+    filesUnreadable: false,
+  });
+  if (gate.denySchedule && gate.note) {
+    opts.log?.(
+      `automerge owner denied for ${opts.owner}/${opts.repo}#${opts.prNumber}: ${ownerDenialLogCause(opts.owner, load, required)}`
+    );
+    await cancelOwnedScheduleForBlockedPull(opts.api, opts.owner, opts.repo, opts.prNumber, opts.log);
+    return { denied: true, ownerNote: gate.note };
+  }
+  if (gate.denySchedule) {
+    await cancelOwnedScheduleForBlockedPull(opts.api, opts.owner, opts.repo, opts.prNumber, opts.log);
+    if (isOwnerConfigRepo(opts.owner, opts.repo)) return { denied: true, policyKind: "owner-config" };
+    return { denied: true, policyKind: "settings-touch" };
   }
   if (isOwnerConfigRepo(opts.owner, opts.repo)) {
     await cancelOwnedScheduleForBlockedPull(opts.api, opts.owner, opts.repo, opts.prNumber, opts.log);
@@ -126,8 +142,9 @@ async function checkScheduleOwnerGate(opts: {
 }
 
 /**
- * Restore-path gate (owner only when opted in; policy rename/config always).
- * Cancels a Jumi-owned schedule when denied. Never throws.
+ * Restore-path gate: the owner file is always loaded (fail closed), then
+ * the owner-config/rename policy half. Cancels a Jumi-owned schedule when
+ * denied. Never throws.
  */
 async function checkRestoreOwnerGate(opts: {
   api: GateApi;
@@ -140,29 +157,28 @@ async function checkRestoreOwnerGate(opts: {
   ownerPolicy?: OwnerPolicy;
   log?: (message: string) => void;
 }): Promise<{ denied: boolean; ownerNote?: string; policyDenied: boolean }> {
-  const hasOptIn = opts.ownerLoad !== undefined || opts.ownerRequired !== undefined || opts.ownerPolicy !== undefined;
-  if (hasOptIn) {
-    const load: OwnerLoad = opts.ownerLoad ?? (await loadOwnerSettings(opts.api, opts.owner, { log: opts.log }));
-    const required = opts.ownerRequired ?? (opts.ownerPolicy ? isOwnerRequired(opts.owner, opts.ownerPolicy) : false);
-    const gate = decideOwnerAutomergeGate({
-      owner: opts.owner,
-      repo: opts.repo,
-      load,
-      required,
-      files: opts.files as Array<{ filename: string; previous_filename?: string }>,
-      filesUnreadable: false,
-    });
-    if (gate.denySchedule) {
-      await cancelOwnedScheduleForBlockedPull(opts.api, opts.owner, opts.repo, opts.prNumber, opts.log);
-      if (gate.note) {
-        opts.log?.(
-          `automerge owner denied for ${opts.owner}/${opts.repo}#${opts.prNumber}: ${ownerDenialLogCause(opts.owner, load, required)}`
-        );
-        return { denied: true, ownerNote: gate.note, policyDenied: false };
-      }
-      return { denied: true, policyDenied: true };
+  const load: OwnerLoad = opts.ownerLoad ?? (await loadOwnerSettings(opts.api, opts.owner, { log: opts.log }));
+  const required = resolveGateRequired(opts.owner, opts.ownerRequired, opts.ownerPolicy);
+  // Owner half only (`files: []` never triggers the policy half, so deny
+  // means owner-blocked): policy pulls stay with the caller, which posts
+  // its own settings-touch notes below.
+  const gate = decideOwnerAutomergeGate({
+    owner: opts.owner,
+    repo: opts.repo,
+    load,
+    required,
+    files: [],
+    filesUnreadable: false,
+  });
+  if (gate.denySchedule) {
+    await cancelOwnedScheduleForBlockedPull(opts.api, opts.owner, opts.repo, opts.prNumber, opts.log);
+    if (gate.note) {
+      opts.log?.(
+        `automerge owner denied for ${opts.owner}/${opts.repo}#${opts.prNumber}: ${ownerDenialLogCause(opts.owner, load, required)}`
+      );
+      return { denied: true, ownerNote: gate.note, policyDenied: false };
     }
-    return { denied: false, policyDenied: false };
+    return { denied: true, policyDenied: true };
   }
   if (isOwnerConfigRepo(opts.owner, opts.repo) || isRenameAway(opts.files)) {
     await cancelOwnedScheduleForBlockedPull(opts.api, opts.owner, opts.repo, opts.prNumber, opts.log);
@@ -172,7 +188,8 @@ async function checkRestoreOwnerGate(opts: {
 }
 
 /**
- * Label-path owner check (no file reads). Cancels (or defers) when blocked.
+ * Label-path owner check: the owner file is always loaded (fail closed;
+ * no pull file reads on this path). Cancels (or defers) when blocked.
  */
 async function checkLabelOwnerGate(opts: {
   api: GateApi;
@@ -184,10 +201,8 @@ async function checkLabelOwnerGate(opts: {
   ownerPolicy?: OwnerPolicy;
   log?: (message: string) => void;
 }): Promise<{ denied: boolean; ownerNote?: string; state?: string }> {
-  const hasOptIn = opts.ownerLoad !== undefined || opts.ownerRequired !== undefined || opts.ownerPolicy !== undefined;
-  if (!hasOptIn) return { denied: false };
   const load: OwnerLoad = opts.ownerLoad ?? (await loadOwnerSettings(opts.api, opts.owner, { log: opts.log }));
-  const required = opts.ownerRequired ?? (opts.ownerPolicy ? isOwnerRequired(opts.owner, opts.ownerPolicy) : false);
+  const required = resolveGateRequired(opts.owner, opts.ownerRequired, opts.ownerPolicy);
   const gate = decideOwnerAutomergeGate({
     owner: opts.owner,
     repo: opts.repo,
@@ -277,7 +292,7 @@ async function applyRestoreOwnerGate(opts: {
   return true;
 }
 
-/** Restore-path file gates (unreadable files plus the owner restore gate). With unreadable pull files Jumi restores nothing, but a blocked pull still cancels on the next event with the one owner-denial note, and any other opted-in pull still cancels so an unreadable file list keeps no schedule. The label gate runs first so a blocked pull cancels exactly once (inside the gate); otherwise the unreadable-files cancel applies. With readable files the owner restore gate applies. Returns true when the caller must return without restoring. Never throws. */
+/** Restore-path file gates (unreadable files plus the owner restore gate). With unreadable pull files Jumi restores nothing, but a blocked pull still cancels on the next event with the one owner-denial note, and any other pull still cancels so an unreadable file list keeps no schedule. The label gate runs first so a blocked pull cancels exactly once (inside the gate); otherwise the unreadable-files cancel applies. With readable files the owner restore gate applies. Returns true when the caller must return without restoring. Never throws. */
 export async function applyRestoreFileGates(opts: {
   api: GateApi;
   owner: string;
@@ -300,7 +315,7 @@ export async function applyRestoreFileGates(opts: {
       log: opts.log,
     });
     if (!labelGate) {
-      await cancelForUnreadableFilesWhenOptedIn(opts.api, opts.owner, opts.repo, opts.prNumber, opts.gate, opts.log);
+      await cancelForUnreadableFiles(opts.api, opts.owner, opts.repo, opts.prNumber, opts.log);
     }
     return true;
   }
@@ -345,15 +360,30 @@ export async function applyLabelOwnerGate(opts: {
   return { action: opts.deferCancel ? "cancel-deferred" : "none" };
 }
 
-/** Cancel for unreadable pull files when the owner gate is opted in. */
+/**
+ * Cancel for unreadable pull files, whatever the owner state: a pull whose
+ * changed-file list cannot be read keeps no Jumi-owned schedule. Fail
+ * closed (no opt-in): callers pass no owner fields on this path and the
+ * cancel must still happen. Never throws.
+ */
+export async function cancelForUnreadableFiles(
+  api: GateApi,
+  owner: string,
+  repo: string,
+  prNumber: number,
+  log?: (message: string) => void
+): Promise<void> {
+  await cancelOwnedScheduleForBlockedPull(api, owner, repo, prNumber, log);
+}
+
+/** @deprecated Use {@link cancelForUnreadableFiles} (fail closed, no gate needed). */
 export async function cancelForUnreadableFilesWhenOptedIn(
   api: GateApi,
   owner: string,
   repo: string,
   prNumber: number,
-  gate: GateInput,
+  _gate: GateInput,
   log?: (message: string) => void
 ): Promise<void> {
-  if (gate.ownerLoad === undefined && gate.ownerRequired === undefined && gate.ownerPolicy === undefined) return;
-  await cancelOwnedScheduleForBlockedPull(api, owner, repo, prNumber, log);
+  await cancelForUnreadableFiles(api, owner, repo, prNumber, log);
 }

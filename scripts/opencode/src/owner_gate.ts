@@ -10,16 +10,18 @@
  */
 
 import { isNotFoundError } from "./forge_errors.ts";
-import { OWNER_CONFIG_REPO, OWNER_SETTINGS_PATH, type OwnerFileApi, type OwnerPolicy } from "./owner_settings.ts";
+import {
+  OWNER_SETTINGS_PATH,
+  OWNER_SETTINGS_REPOS,
+  OWNER_SETTINGS_REPO,
+  OWNER_SETTINGS_REPO_ALIAS,
+  type OwnerFileApi,
+  type OwnerPolicy,
+} from "./owner_settings.ts";
 import { parseRepoSettingsText } from "./repo_settings.ts";
 import { upsertStickyComment } from "./sticky_comment.ts";
 import { errorMessage } from "./util/error.ts";
 
-/** Owner-level defaults repository: `<owner>/.jumi` holds the owner `.jumi.yml`. */
-const OWNER_SETTINGS_REPO = ".jumi";
-
-/** Alias some forges use for the owner config repository. */
-const OWNER_SETTINGS_REPO_ALIAS = "jumi-config";
 /** Sticky marker for the one owner-denial note per issue/pull. */
 export const OWNER_NOTE_MARKER = "<!-- jumi-owner-settings -->";
 /**
@@ -88,7 +90,7 @@ export async function loadOwnerSettings(
 ): Promise<OwnerLoad> {
   const log = opts?.log ?? (() => undefined);
   if (!api || typeof api.getRepoFile !== "function") return { state: "missing" };
-  const candidates = opts?.ownerRepo ? [opts.ownerRepo] : [OWNER_SETTINGS_REPO, OWNER_SETTINGS_REPO_ALIAS];
+  const candidates = opts?.ownerRepo ? [opts.ownerRepo] : [...OWNER_SETTINGS_REPOS];
   let resolvedRef = opts?.ref?.trim() ? opts.ref.trim() : undefined;
   let resolvedRepo: string | undefined;
   // Resolve the owner repo default branch when the caller did not pin a ref.
