@@ -13,13 +13,7 @@ import {
 import { limitText, readStreamLimited, scrubbedKey, stripAnsi } from "./claude.ts";
 import { observeEngineRun } from "./control_metrics.ts";
 import { logDiagnostic } from "./diagnostics.ts";
-import {
-  type Engine,
-  EngineFailedError,
-  type EngineResult,
-  type EngineRunOptions,
-  redactEngineText,
-} from "./engine.ts";
+import { EngineFailedError, type EngineResult, type EngineRunOptions, redactEngineText } from "./engine.ts";
 import {
   CHILD_SCRATCH_DIR,
   childScratchDir,
@@ -830,5 +824,3 @@ export async function runAgy(opts: EngineRunOptions): Promise<EngineResult> {
     if (ownsOutsideTemp) await rm(tempRoot, { recursive: true, force: true }).catch(() => undefined);
   }
 }
-
-const agyEngine: Engine = runAgy;

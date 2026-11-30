@@ -42,8 +42,6 @@ export type { AutomergeLabelList } from "./automerge_decision.ts";
 // suggestions) keep working after the read/decision split.
 export { cancelAutomergeScheduleOutcome, isAutomergeRepo } from "./automerge_decision.ts";
 
-const AUTOMERGE_REPOS_ENV = "JUMI_AUTOMERGE_REPOS";
-const AUTOMERGE_ENABLED_ENV = "JUMI_AUTOMERGE_ENABLED";
 export const AUTOMERGE_NOTE_MARKER = "<!-- jumi-automerge -->";
 /** Stable marker inside the automerge sticky body: the forge refused the schedule at open. */
 export const AUTOMERGE_REFUSED_MARKER = "<!-- jumi-automerge:refused -->";
