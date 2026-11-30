@@ -1405,7 +1405,9 @@ export async function processWorkerTick(
                 hasSuccessor: true,
                 successor,
                 log: logger,
-                ...(strictSlotGenerationAtStart !== undefined ? { expectedGeneration: strictSlotGenerationAtStart } : {}),
+                ...(strictSlotGenerationAtStart !== undefined
+                  ? { expectedGeneration: strictSlotGenerationAtStart }
+                  : {}),
               });
             } else {
               await settleStrictSlotForCancelledJob({
@@ -1417,7 +1419,9 @@ export async function processWorkerTick(
                 headSha: slot.headSha,
                 hasSuccessor: false,
                 log: logger,
-                ...(strictSlotGenerationAtStart !== undefined ? { expectedGeneration: strictSlotGenerationAtStart } : {}),
+                ...(strictSlotGenerationAtStart !== undefined
+                  ? { expectedGeneration: strictSlotGenerationAtStart }
+                  : {}),
               });
             }
           }

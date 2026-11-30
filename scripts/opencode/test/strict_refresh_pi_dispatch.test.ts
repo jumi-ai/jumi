@@ -352,12 +352,12 @@ describe("strict refresh pi dispatch", () => {
         },
       };
       const config = makeWorkerConfig({ workdir: work, home, harnessMode: "pi" });
-      expect(await processWorkerTick(store, config, api as unknown as IssueApi, "worker-1", extras, () => undefined)).toBe(
-        "processed"
-      );
-      expect(await processWorkerTick(store, config, api as unknown as IssueApi, "worker-1", extras, () => undefined)).toBe(
-        "processed"
-      );
+      expect(
+        await processWorkerTick(store, config, api as unknown as IssueApi, "worker-1", extras, () => undefined)
+      ).toBe("processed");
+      expect(
+        await processWorkerTick(store, config, api as unknown as IssueApi, "worker-1", extras, () => undefined)
+      ).toBe("processed");
       expect(legacyCalls).toBe(2);
       expect(piSessions).toBe(0);
       // Both strict refreshes publish as succeeded ledger rows; the second
