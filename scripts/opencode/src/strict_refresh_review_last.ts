@@ -15,6 +15,47 @@ import { errorMessage } from "./util/error.ts";
  * refresh). Ordinary reviews, non-strict targets, and `no-automerge` PRs
  * keep their existing review path.
  */
+/**
+ * Effective review-last flag (issue #1100). An explicit boolean wins (webhook/tick callers that already
+ * resolved the default-branch `.jumi.yml` do no second read); `undefined` resolves from the repository's
+ * default branch via `resolveReviewLastEnabled`. When the branch is unknown, a `getRepo` capable api is
+ * asked for it so status wakes without a branch still resolve. Never throws: unreadable/invalid behaves
+ * as `false` and preserves today's green-gated order.
+ */
+export async function effectiveReviewLast(
+  explicit: boolean | undefined,
+  api: unknown,
+  owner: string,
+  repo: string,
+  defaultBranch: string | undefined,
+  log?: (message: string) => void
+): Promise<boolean> {
+  if (explicit === true) return true;
+  if (explicit === false) return false;
+  let ref = (defaultBranch ?? "").trim();
+  if (!ref) {
+    try {
+      const getRepo = (api as { getRepo?: unknown })?.getRepo;
+      if (typeof getRepo === "function") {
+        const info = (await (getRepo as (o: string, r: string) => Promise<{ default_branch?: unknown }>).call(
+          api,
+          owner,
+          repo
+        )) as { default_branch?: unknown };
+        if (typeof info?.default_branch === "string") ref = info.default_branch.trim();
+      }
+    } catch {
+      return false;
+    }
+  }
+  try {
+    return await resolveReviewLastEnabled({ api: api as never, owner, repo, defaultBranch: ref });
+  } catch {
+    log?.(`review-last settings unreadable for ${owner}/${repo}@${ref}: Fallback to off`);
+    return false;
+  }
+}
+
 /** Resolve the review-last opt-in from the default-branch settings file. Never throws. */
 export async function resolveReviewLastEnabled(opts: {
   api: Partial<Pick<IssueApi, "getRepoFile">> | undefined;
