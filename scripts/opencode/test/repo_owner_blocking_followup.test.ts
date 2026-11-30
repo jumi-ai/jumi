@@ -1,10 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { shouldEnqueueIssueCommentFollowUp } from "../src/followup_webhook.ts";
 import { shouldHandoverFollowUp } from "../src/handover.ts";
-import {
-  deriveRepoPolicy,
-  resolveRepoPolicy,
-} from "../src/repo_policy.ts";
+import { deriveRepoPolicy, resolveRepoPolicy } from "../src/repo_policy.ts";
 import {
   effectiveBlockingQuestionAuthors,
   effectiveFollowupIgnoreLogins,
@@ -30,11 +27,11 @@ function repoApi(content: string | undefined, opts?: { throw?: Error }) {
       if (content === undefined) return { found: false };
       return { found: true, content };
     },
-    getRepo: async () => ({ default_branch: "main" }),
-    getPR: async () => makePR({ user: makeUser({ login: RENOVATE }) }),
+    getRepo: async () => ({ default_branch: "main" }) as unknown as import("../src/ports.ts").Repo,
+    getPR: async () => makePR({ user: makeUser({ login: RENOVATE }) }) as unknown as import("../src/ports.ts").Pull,
     getPRFiles: async () => [],
     listCommitStatuses: async () => [],
-    createCommitStatus: async (_o: string, _r: string, _s: string, s: { state: string; description?: string }) => s,
+    createCommitStatus: async (_o, _r, _s, s) => s,
     createPullReview: async () => ({ id: 1 }),
   });
 }
@@ -105,12 +102,12 @@ async function reviewStatusFor(author: string, blocking: readonly string[]) {
     blockingQuestionAuthors: [...blocking],
     resultMarkdown: QUESTIONS,
     api: makeReviewApi({
-      getRepo: async () => ({ default_branch: "main" }),
+      getRepo: async () => ({ default_branch: "main" }) as unknown as import("../src/ports.ts").Repo,
       getRepoFile: async () => ({ found: false }),
-      getPR: async () => makePR({ user: makeUser({ login: author }) }),
+      getPR: async () => makePR({ user: makeUser({ login: author }) }) as unknown as import("../src/ports.ts").Pull,
       getPRFiles: async () => [],
       listCommitStatuses: async () => [],
-      createCommitStatus: async (_o: string, _r: string, _s: string, s: { state: string; description?: string }) => {
+      createCommitStatus: async (_o, _r, _s, s) => {
         statuses.push(s);
         return s;
       },
@@ -232,10 +229,7 @@ describe("followup_ignore_logins owner baselines", () => {
   });
 
   test("all three union, duplicates fold case-insensitively", () => {
-    const effective = effectiveFollowupIgnoreLogins([TAPIO], validIgnoreLoad([DEPENDABOT]), [
-      GITEA_ACTIONS,
-      "TAPIO",
-    ]);
+    const effective = effectiveFollowupIgnoreLogins([TAPIO], validIgnoreLoad([DEPENDABOT]), [GITEA_ACTIONS, "TAPIO"]);
     expect(effective).toEqual([TAPIO, GITEA_ACTIONS, DEPENDABOT]);
     const folded = effectiveFollowupIgnoreLogins(["Tapio"], validIgnoreLoad(["TAPIO"]), ["tapio"]);
     expect(folded).toEqual(["Tapio"]);
@@ -281,13 +275,15 @@ describe("followup_ignore_logins owner baselines", () => {
       allowedOrgs: ["kirmanak"],
       allowedRepos: [],
       botUsername: BOT,
-      followupIgnoreLogins: effectiveFollowupIgnoreLogins([TAPIO], validIgnoreLoad([GITHUB_ACTIONS]), [
-        GITEA_ACTIONS,
-      ]),
+      followupIgnoreLogins: effectiveFollowupIgnoreLogins([TAPIO], validIgnoreLoad([GITHUB_ACTIONS]), [GITEA_ACTIONS]),
     };
     for (const login of [TAPIO, GITEA_ACTIONS, GITHUB_ACTIONS]) {
       expect(
-        shouldEnqueueIssueCommentFollowUp(makeIssueCommentPayload({ sender: makeUser({ login }) }), policy, "issue_comment")
+        shouldEnqueueIssueCommentFollowUp(
+          makeIssueCommentPayload({ sender: makeUser({ login }) }),
+          policy,
+          "issue_comment"
+        )
       ).toEqual({ type: "skip", reason: "sender ignored" });
     }
     expect(
@@ -313,7 +309,11 @@ describe("followup_ignore_logins owner baselines", () => {
       followupIgnoreLogins: empty,
     };
     expect(
-      shouldEnqueueIssueCommentFollowUp(makeIssueCommentPayload({ sender: makeUser({ login: BOT }) }), policy, "issue_comment")
+      shouldEnqueueIssueCommentFollowUp(
+        makeIssueCommentPayload({ sender: makeUser({ login: BOT }) }),
+        policy,
+        "issue_comment"
+      )
     ).toEqual({ type: "skip", reason: "sender is bot" });
   });
 });

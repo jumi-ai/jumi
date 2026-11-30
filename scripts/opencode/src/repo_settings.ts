@@ -938,11 +938,7 @@ function normalizeOwnerLogins(
 }
 
 /** Append trimmed, case-insensitive-deduped logins to `merged`/`seen`. */
-function appendUniqueLogins(
-  merged: string[],
-  seen: Set<string>,
-  entries: readonly string[] | undefined | null
-): void {
+function appendUniqueLogins(merged: string[], seen: Set<string>, entries: readonly string[] | undefined | null): void {
   for (const entry of entries ?? []) {
     const trimmed = entry.trim();
     const key = trimmed.toLowerCase();
