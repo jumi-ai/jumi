@@ -398,4 +398,3 @@ export async function loadSharedConfigRepoSnapshots(
     owner: { state: "valid", ...(parsed.settings as Record<string, unknown>) },
   };
 }
-
