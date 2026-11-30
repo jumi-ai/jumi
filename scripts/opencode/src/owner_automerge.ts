@@ -13,6 +13,7 @@ import {
   isOwnerConfigRepo,
   isOwnerRequired,
   loadOwnerSettings,
+  ownerDenialLogCause,
   type OwnerLoad,
   type OwnerPolicy,
   postOwnerDenialNoteOnce,
@@ -102,7 +103,7 @@ async function checkScheduleOwnerGate(opts: {
       filesUnreadable: false,
     });
     if (gate.denySchedule && gate.note) {
-      opts.log?.(`automerge owner denied for ${opts.owner}/${opts.repo}#${opts.prNumber}: ${load.state}`);
+      opts.log?.(`automerge owner denied for ${opts.owner}/${opts.repo}#${opts.prNumber}: ${ownerDenialLogCause(opts.owner, load, required)}`);
       await cancelOwnedScheduleForBlockedPull(opts.api, opts.owner, opts.repo, opts.prNumber, opts.log);
       return { denied: true, ownerNote: gate.note };
     }
@@ -153,7 +154,7 @@ async function checkRestoreOwnerGate(opts: {
     if (gate.denySchedule) {
       await cancelOwnedScheduleForBlockedPull(opts.api, opts.owner, opts.repo, opts.prNumber, opts.log);
       if (gate.note) {
-        opts.log?.(`automerge owner denied for ${opts.owner}/${opts.repo}#${opts.prNumber}: ${load.state}`);
+        opts.log?.(`automerge owner denied for ${opts.owner}/${opts.repo}#${opts.prNumber}: ${ownerDenialLogCause(opts.owner, load, required)}`);
         return { denied: true, ownerNote: gate.note, policyDenied: false };
       }
       return { denied: true, policyDenied: true };
@@ -194,7 +195,7 @@ async function checkLabelOwnerGate(opts: {
   });
   // `files: []` never triggers the policy half, so deny means owner-blocked.
   if (!gate.denySchedule || !gate.note) return { denied: false };
-  opts.log?.(`automerge owner denied for ${opts.owner}/${opts.repo}#${opts.prNumber}: ${load.state}`);
+  opts.log?.(`automerge owner denied for ${opts.owner}/${opts.repo}#${opts.prNumber}: ${ownerDenialLogCause(opts.owner, load, required)}`);
   await cancelOwnedScheduleForBlockedPull(opts.api, opts.owner, opts.repo, opts.prNumber, opts.log);
   return { denied: true, ownerNote: gate.note, state: load.state };
 }

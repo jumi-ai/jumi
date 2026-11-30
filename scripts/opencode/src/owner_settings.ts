@@ -203,19 +203,27 @@ export function isOwnerBlocked(load: OwnerLoad, required: boolean): boolean {
   return false;
 }
 
-/** Human cause for the denial note. Names the owner file. */
+/** Human cause for the denial note. Names only the owner file and state.
+ * Raw read/parse detail (`load.error`, which may carry forge request text
+ * including URLs) never goes to the forge; it stays in logs. */
 export function ownerDenialCause(owner: string, load: OwnerLoad, required: boolean): string {
   const display = ownerDisplayName(owner, load.ownerRepo ?? OWNER_SETTINGS_REPO);
   if (load.state === "invalid") {
-    return `owner settings file "${display}" is invalid${load.error ? `: ${load.error}` : ""}`;
+    return `owner settings file "${display}" is invalid`;
   }
   if (load.state === "unreadable") {
-    return `owner settings file "${display}" could not be read${load.error ? `: ${load.error}` : ""}`;
+    return `owner settings file "${display}" could not be read`;
   }
   if (load.state === "missing" && required) {
     return `owner settings file "${display}" is missing for required owner "${owner}"`;
   }
   return `owner settings file "${display}" is not usable`;
+}
+
+/** Log-only cause: generic denial cause plus raw detail (never posted to the forge). */
+export function ownerDenialLogCause(owner: string, load: OwnerLoad, required: boolean): string {
+  const cause = ownerDenialCause(owner, load, required);
+  return load.error ? `${cause}: ${load.error}` : cause;
 }
 
 /** Denial note body (without the sticky marker; the poster appends it). */
@@ -469,7 +477,7 @@ export async function admitWithOwnerGate(opts: {
     opts.log
   );
   opts.log?.(
-    `owner admission denied for ${opts.owner}/${opts.repo}#${opts.index}: ${ownerDenialCause(opts.owner, opts.load, opts.required)}`
+    `owner admission denied for ${opts.owner}/${opts.repo}#${opts.index}: ${ownerDenialLogCause(opts.owner, opts.load, opts.required)}`
   );
   return { admitted: false, deniedByOwner: true, notePosted: posted.posted };
 }
@@ -505,7 +513,7 @@ export async function admitAutomergeLabelWithOwnerGate(opts: {
     opts.log
   );
   opts.log?.(
-    `owner automerge denied for ${opts.owner}/${opts.repo}#${opts.prNumber}: ${ownerDenialCause(opts.owner, opts.load, opts.required)}`
+    `owner automerge denied for ${opts.owner}/${opts.repo}#${opts.prNumber}: ${ownerDenialLogCause(opts.owner, opts.load, opts.required)}`
   );
   return { admitted: false, deniedByOwner: true, notePosted: posted.posted };
 }
