@@ -1001,8 +1001,9 @@ export async function scheduleAutomergeForPr(input: ScheduleAutomergeInput): Pro
   if (hasAutomerge) {
     // Repository `trusted_senders` narrows the deployment list (intersection,
     // never widening): the same settings read that named the labels supplies
-    // the effective trust list.
-    const effectiveTrusted = effectiveTrustedSenderLogins(input.trustedSenderLogins, settings);
+    // the effective trust list (`additional_trusted_senders` adds to the base,
+    // then the deployment list caps the combination).
+    const effectiveTrusted = effectiveTrustedSenderLogins(input.trustedSenderLogins, settings, { log });
     const verdict = await isAutomergeLabelAdmitted({
       api,
       owner: input.owner,
@@ -1660,7 +1661,7 @@ export async function ensureAutomergeAfterPush(input: RestoreAutomergeInput): Pr
       issueNumber: input.issueNumber,
       automergeLabel: names.automergeLabel,
       botUsername: input.botUsername,
-      trustedSenderLogins: effectiveTrustedSenderLogins(input.trustedSenderLogins, settings),
+      trustedSenderLogins: effectiveTrustedSenderLogins(input.trustedSenderLogins, settings, { log }),
       log,
     });
     if (!verdict.admitted) {
