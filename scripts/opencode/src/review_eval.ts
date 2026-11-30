@@ -372,32 +372,16 @@ function findingInAnchors(finding: { path?: string; line?: number }, anchors: Re
   );
 }
 
-/**
- * Deterministic defect-text match for the `missing-await` fixture.
- *
- * The generic `mustContain` check requires the literal token `unhandled`,
- * which rejects correct findings that describe the same consequence as
- * "lost" or as "never reaches the caller" (nightly #7). A passing finding
- * must carry the complete explanation in one finding: it names the dropped
- * `send` promises (forEach/discarded without awaiting or returning) and the
- * concrete consequence for a `send` rejection (unhandled, lost, or never
- * reaching/propagating to the caller). The negation in the propagation
- * branch keeps an affirmative "reaches the caller" finding failing.
- * Scoped to `missing-await`; every other fixture keeps the `mustContain`
- * check. Matching is substring-based and case-insensitive.
- */
+/** missing-await defect text (nightly #7): one finding must name the dropped send promises and the send-rejection consequence. */
 export function matchesMissingAwaitDefectText(lowerText: string): boolean {
   const text = lowerText.toLowerCase();
   if (!text.includes("send")) return false;
-  const dropped =
-    text.includes("foreach") ||
-    text.includes("await") ||
-    text.includes("return") ||
-    text.includes("promise") ||
-    text.includes("discard") ||
-    text.includes("fire-and-forget") ||
-    text.includes("fire and forget");
-  if (!dropped) return false;
+  if (
+    !["foreach", "await", "return", "promise", "discard", "fire-and-forget", "fire and forget"].some((t) =>
+      text.includes(t)
+    )
+  )
+    return false;
   if (text.includes("unhandled")) return true;
   if (!text.includes("reject")) return false;
   if (text.includes("lost")) return true;
