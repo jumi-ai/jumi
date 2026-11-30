@@ -1089,11 +1089,8 @@ export async function scheduleAutomergeForPr(input: ScheduleAutomergeInput): Pro
     return { scheduled: false };
   }
 
-  // Review-last turn gate (issue #1100): only the slot holder's current head may schedule.
-  // Fail-closed without a slot store (see automerge_review_last).
-  if (
-    isReviewLastEnabled(settings) &&
-    (await reviewLastTurnBlocked({
+  // Review-last turn gate (issue #1100): only the slot holder's head may schedule (fail-closed).
+  if (isReviewLastEnabled(settings) && (await reviewLastTurnBlocked({
       api: api as never,
       slots: input.strictRefreshSlots,
       owner: input.owner,
@@ -1101,8 +1098,7 @@ export async function scheduleAutomergeForPr(input: ScheduleAutomergeInput): Pro
       gateBranch,
       prNumber: input.prNumber,
       ...(input.prHeadSha !== undefined ? { headSha: input.prHeadSha } : {}),
-    }))
-  ) {
+    }))) {
     await postReviewLastTurnNote(api, input);
     return { scheduled: false };
   }
@@ -1793,18 +1789,11 @@ export async function ensureAutomergeAfterPush(input: RestoreAutomergeInput): Pr
       );
       return;
     }
-    // Review-last (issue #1100): restores obey the active turn like schedules; fail-closed.
-    if (
-      isReviewLastEnabled(settings) &&
-      (await reviewLastTurnBlocked({
-        api: noteApi as never,
-        slots: input.strictRefreshSlots,
-        owner: input.owner,
-        repo: input.repo,
-        gateBranch,
-        prNumber: input.prNumber,
-      }))
-    ) {
+    // Review-last (issue #1100): restores obey the active turn like schedules (fail-closed).
+    if (isReviewLastEnabled(settings) && (await reviewLastTurnBlocked({
+      api: noteApi as never, slots: input.strictRefreshSlots, owner: input.owner, repo: input.repo,
+      gateBranch, prNumber: input.prNumber,
+    }))) {
       await postReviewLastTurnNote(noteApi, input);
       return;
     }
