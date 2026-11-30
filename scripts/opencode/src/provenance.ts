@@ -1017,15 +1017,19 @@ export class PgProvenanceStore implements ProvenanceStore {
 
   private async jobStateForReview(jobId: number): Promise<ProvenanceJobState | undefined> {
     try {
-      const rows = asRows<{ state: unknown; head_sha: unknown }>(
-        await this.sql.unsafe(`SELECT state, head_sha FROM review_jobs WHERE id = $1`, [jobId])
+      const rows = asRows<{ state: unknown; head_sha: unknown; result_reason: unknown }>(
+        await this.sql.unsafe(`SELECT state, head_sha, result_reason FROM review_jobs WHERE id = $1`, [jobId])
       );
       const row = rows[0];
       if (!row) return undefined;
       const state = str(row.state);
       if (!state) return undefined;
       const headSha = row.head_sha == null ? undefined : str(row.head_sha);
-      return headSha ? { state, headSha } : { state };
+      const reason = row.result_reason == null ? undefined : str(row.result_reason);
+      if (headSha && reason !== undefined) return { state, headSha, reason };
+      if (headSha) return { state, headSha };
+      if (reason !== undefined) return { state, reason };
+      return { state };
     } catch {
       // Fail closed: an unreadable ledger keeps the pending refusal.
       return { state: "leased" };

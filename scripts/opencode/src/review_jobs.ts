@@ -1562,7 +1562,7 @@ export class MemoryReviewJobStore implements ReviewJobStore {
     this.provenance.setJobLookup((jobId) => {
       const row = this.rows.find((candidate) => candidate.id === jobId);
       if (!row) return undefined;
-      return { state: row.state, headSha: row.headSha };
+      return { state: row.state, headSha: row.headSha, reason: row.resultReason };
     });
   }
 
