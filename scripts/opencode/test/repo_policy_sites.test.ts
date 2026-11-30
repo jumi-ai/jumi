@@ -151,7 +151,8 @@ describe("repo policy ref variants", () => {
       log: () => undefined,
     });
     expect(result).toEqual({ action: "cancelled" });
-    expect(refs).toEqual(["my-base"]);
+    // Repository read plus the owner-default read (`<owner>/jumi-config`).
+    expect(refs).toEqual(["my-base", "main"]);
   });
 
   test("takeover authors read the default branch", async () => {
@@ -163,7 +164,8 @@ describe("repo policy ref variants", () => {
       },
     });
     expect(await loadTakeoverAuthors(api, "o", "r", "main")).toEqual(["alice"]);
-    expect(refs).toEqual(["main"]);
+    // Repository read plus the owner-default read (`<owner>/jumi-config`).
+    expect(refs).toEqual(["main", "main"]);
   });
 
   test("head settings failure reads the head SHA", async () => {
@@ -186,6 +188,7 @@ describe("repo policy ref variants", () => {
       log: () => undefined,
     });
     expect(failure).toBeUndefined();
-    expect(refs).toEqual([headSha]);
+    // Head read plus the owner-default read (`<owner>/jumi-config`).
+    expect(refs).toEqual([headSha, "main"]);
   });
 });
