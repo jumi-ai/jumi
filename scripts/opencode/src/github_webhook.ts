@@ -683,10 +683,7 @@ export async function handleGithubWebhookEvent(
 
   if (event === "pull_request") {
     const action = peekWebhookAction(rawBody);
-    // A reopen/synchronize means the pull is open again: drop the closed
-    // marker for worker-only deploys where no review `enqueue` runs to
-    // clear it. Best-effort; the review enqueue below clears again when it
-    // runs, and the skip below still owns the response otherwise.
+    // Reopen clears the closed marker for worker-only deploys (best-effort).
     if (action && GITHUB_REVIEW_ACTIONS.has(action) && deps.worker?.sits?.clearPullClosed) {
       try {
         const payload = parsePullRequestPayload(rawBody);
@@ -1099,12 +1096,7 @@ export async function handleGithubWebhookEvent(
       );
     }
     if ((action === "closed" || action === "merged") && event === "pull_request") {
-      // Review-only mode has no worker handler to record the close: mark it
-      // here so the board hides the requeue row, and settle the pull's
-      // review rows. Forge-free, best-effort. Uses the shared 1098 close
-      // settle (deferred-aware) so review-only deploys match the worker
-      // path; the 1099 conflict wrapper is intentionally not used here
-      // because it drops the deferred signal.
+      // Review-only close: shared 1098 settle without the worker path (forge-free).
       try {
         const payload = parsePullRequestPayload(rawBody);
         const [owner, repo] = payload.repository.full_name.split("/");
