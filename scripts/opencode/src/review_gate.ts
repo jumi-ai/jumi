@@ -23,7 +23,10 @@ export type CiGateApi = Pick<
   "listCommitStatuses" | "listCheckRuns" | "listActionJobs" | "getActionJobLogs"
 > &
   Partial<RequiredCiResolver> &
-  Partial<Pick<CiGateResolverApi, "getRepoFile" | "getRepo">>;
+  Partial<Pick<CiGateResolverApi, "getRepoFile" | "getRepo">> &
+  Partial<Pick<ReviewApi, "getPR">>;
+
+export type ConflictGateApi = Pick<ReviewApi, "getPR">;
 
 function gatePrefix(wait: string): string {
   return wait === "required" ? "CI gate" : `CI gate (wait=${wait})`;
@@ -71,6 +74,7 @@ export async function enqueueReviewWithCiGate(
   job: ReviewJob,
   opts: {
     ciApi?: CiGateApi;
+    conflictApi?: ConflictGateApi;
     home: string;
     logger?: (message: string) => void;
     nowMs?: number;
@@ -80,6 +84,17 @@ export async function enqueueReviewWithCiGate(
 ): Promise<EnqueueResult> {
   const nowMs = opts.nowMs ?? Date.now();
   const api = opts.ciApi;
+  const conflictApi =
+    opts.conflictApi ??
+    ((api as { getPR?: unknown } | undefined)?.getPR ? (api as unknown as ConflictGateApi) : undefined);
+  const parked = await (await import("./review_conflict.ts")).parkIfConflicted(
+    queue as never,
+    job,
+    conflictApi?.getPR?.bind(conflictApi) as never,
+    opts.logger,
+    nowMs
+  );
+  if (parked) return parked as EnqueueResult;
   if (!api) return queue.enqueue(job);
   const gate = await resolveCiGate(api, {
     owner: job.owner,
@@ -143,6 +158,7 @@ export async function enqueueCiWakeWithGate(
   job: ReviewJob,
   opts: {
     ciApi?: CiGateApi;
+    conflictApi?: ConflictGateApi;
     home: string;
     logger?: (message: string) => void;
     nowMs?: number;
@@ -151,8 +167,21 @@ export async function enqueueCiWakeWithGate(
   }
 ): Promise<EnqueueResult | { key: string; queued: false; waiting: true }> {
   const api = opts.ciApi;
-  if (!api) return queue.enqueue(job);
+  const conflictApi =
+    opts.conflictApi ??
+    ((api as { getPR?: unknown } | undefined)?.getPR ? (api as unknown as ConflictGateApi) : undefined);
+  if (!api && !conflictApi) return queue.enqueue(job);
   const key = `${job.owner}/${job.repo}#${job.prNumber}:${job.headSha}`;
+  const held = await (await import("./review_conflict.ts")).holdIfConflicted(
+    queue as never,
+    job,
+    key,
+    conflictApi?.getPR?.bind(conflictApi) as never,
+    opts.logger,
+    opts.nowMs
+  );
+  if (held) return held;
+  if (!api) return queue.enqueue(job);
   const gate = await resolveCiGate(api, {
     owner: job.owner,
     repo: job.repo,

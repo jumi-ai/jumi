@@ -33,7 +33,7 @@ export const PI_CLAUDE_ENDPOINT = "process://claude-code" as const;
 /** Binary reused from the pinned image install (no third image). */
 export const PI_CLAUDE_COMMAND = "claude" as const;
 /** Reviewed Pi SDK (mirrors `package.json` @earendil-works/pi-coding-agent). */
-export const PI_CLAUDE_PINNED_PI = "1.6.1" as const;
+export const PI_CLAUDE_PINNED_PI = "1.7.0" as const;
 
 // Expected CLI pin lives in `pi_claude_cli_pin.ts` so a CLI-only bump needs
 // no hand edit here: re-export the helpers for the existing import paths.

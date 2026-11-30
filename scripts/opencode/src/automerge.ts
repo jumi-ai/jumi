@@ -8,6 +8,7 @@ import {
   prBaseRefOf,
   resolveLabelNames,
 } from "./automerge_decision.ts";
+import { postReviewLastTurnNote, type ReviewLastSlotCarrying, reviewLastTurnBlocked } from "./automerge_review_last.ts";
 import { branchRequiresReviewCheck, JUMI_REVIEW_CONTEXT } from "./ci.ts";
 import type { ClaimedLoop } from "./claimed_worktree.ts";
 import { pushClaimedBranch } from "./claimed_worktree.ts";
@@ -20,6 +21,7 @@ import {
   cancelForUnreadableFiles,
 } from "./owner_automerge.ts";
 import { type OwnerGateInput, ownerGateFields } from "./owner_gate.ts";
+import { effectiveTrustedSenderLoginsWithOwner, loadOwnerTrustedSenders } from "./owner_trust.ts";
 import { senderCanSteer } from "./permissions.ts";
 import type { Forge, IssueTimelineEvent } from "./ports.ts";
 import { discardPushObligationAfterFailedPush, recordPushObligationBeforePush } from "./push_confirm.ts";
@@ -29,12 +31,16 @@ import {
   DEFAULT_AUTOMERGE_LABEL,
   DEFAULT_NO_AUTOMERGE_LABEL,
   effectiveTrustedSenderLogins,
+  isReviewLastEnabled,
   partitionReviewExcludedFiles,
   prTouchesRepoSettings,
   REPO_SETTINGS_PATH,
   type RepoSettingsLoad,
   repoMode,
 } from "./repo_settings.ts";
+
+export { reviewLastAllowsAutomerge } from "./automerge_review_last.ts";
+
 import { upsertStickyComment } from "./sticky_comment.ts";
 import { errorMessage } from "./util/error.ts";
 
@@ -240,7 +246,7 @@ async function postAutomergeNote(
   }
 }
 
-export interface ScheduleAutomergeInput extends OwnerGateInput {
+export interface ScheduleAutomergeInput extends OwnerGateInput, ReviewLastSlotCarrying {
   api: AutomergeApi;
   forgeKind: ForgeKind;
   owner: string;
@@ -638,6 +644,16 @@ export async function scheduleAutomergeForNewPr(
     effectiveTrusted = policy.trustedSenderLogins;
   } catch (err) {
     log(`automerge settings unreadable for ${input.owner}/${input.repo}#${input.prNumber}: ${errorMessage(err)}`);
+    try {
+      const ownerTrusted = await loadOwnerTrustedSenders(api as never, input.owner, log);
+      effectiveTrusted = effectiveTrustedSenderLoginsWithOwner(
+        input.trustedSenderLogins,
+        { state: "missing" },
+        ownerTrusted
+      );
+    } catch {
+      // Keep the deployment-only placeholder.
+    }
   }
   let copiedTrusted: boolean | undefined;
   try {
@@ -822,10 +838,22 @@ async function maybeNoteDeploymentBlocked(opts: {
     return { posted: true };
   }
   if (!hasLabelCaseInsensitive(labels, names.automergeLabel)) return { posted: false };
-  const effectiveTrusted =
+  let effectiveTrusted: readonly string[] | undefined =
     policy !== undefined
       ? policy.trustedSenderLogins
       : effectiveTrustedSenderLogins(opts.trustedSenderLogins, { state: "missing" });
+  if (policy === undefined) {
+    try {
+      const ownerTrusted = await loadOwnerTrustedSenders(api as never, owner, log);
+      effectiveTrusted = effectiveTrustedSenderLoginsWithOwner(
+        opts.trustedSenderLogins,
+        { state: "missing" },
+        ownerTrusted
+      );
+    } catch {
+      // Keep the deployment-only fallback.
+    }
+  }
   const verdict = await isAutomergeLabelAdmitted({
     api,
     owner,
@@ -932,14 +960,15 @@ export async function scheduleAutomergeForPr(input: ScheduleAutomergeInput): Pro
     return { scheduled: false };
 
   let settings: RepoSettingsLoad;
+  let policyTrusted: readonly string[] | undefined;
   try {
-    settings = (
-      await resolveRepoPolicy(
-        { api, owner: input.owner, repo: input.repo, ref: input.baseBranch },
-        fallbackPolicyDeployment({ trustedSenderLogins: input.trustedSenderLogins }),
-        { onUnreadable: "throw" }
-      )
-    ).load;
+    const policy = await resolveRepoPolicy(
+      { api, owner: input.owner, repo: input.repo, ref: input.baseBranch },
+      fallbackPolicyDeployment({ trustedSenderLogins: input.trustedSenderLogins }),
+      { onUnreadable: "throw" }
+    );
+    settings = policy.load;
+    policyTrusted = policy.trustedSenderLogins;
   } catch (err) {
     log(`automerge settings unreadable for ${input.owner}/${input.repo}#${input.prNumber}: ${errorMessage(err)}`);
     await postAutomergeNote(
@@ -1021,11 +1050,11 @@ export async function scheduleAutomergeForPr(input: ScheduleAutomergeInput): Pro
   }
   let forcedByLabel = false;
   if (hasAutomerge) {
-    // Repository `trusted_senders` narrows the deployment list (intersection,
-    // never widening): the same settings read that named the labels supplies
-    // the effective trust list (`additional_trusted_senders` adds to the base,
-    // then the deployment list caps the combination).
-    const effectiveTrusted = effectiveTrustedSenderLogins(input.trustedSenderLogins, settings, { log });
+    // Repository `trusted_senders` replaces the owner list (wider or narrower);
+    // `additional_trusted_senders` adds to the base, then the deployment list
+    // caps the combination. The same settings read that named the labels
+    // supplies the effective trust list.
+    const effectiveTrusted = policyTrusted;
     const verdict = await isAutomergeLabelAdmitted({
       api,
       owner: input.owner,
@@ -1095,6 +1124,23 @@ export async function scheduleAutomergeForPr(input: ScheduleAutomergeInput): Pro
       input.botUsername,
       excludedFilesNote(excluded)
     );
+    return { scheduled: false };
+  }
+
+  // Review-last turn gate (issue #1100): only the slot holder's head may schedule (fail-closed).
+  if (
+    await reviewLastTurnBlocked({
+      enabled: isReviewLastEnabled(settings),
+      api: api as never,
+      slots: input.strictRefreshSlots,
+      owner: input.owner,
+      repo: input.repo,
+      gateBranch,
+      prNumber: input.prNumber,
+      ...(input.prHeadSha !== undefined ? { headSha: input.prHeadSha } : {}),
+    })
+  ) {
+    await postReviewLastTurnNote(api, AUTOMERGE_NOTE_MARKER, input);
     return { scheduled: false };
   }
 
@@ -1301,7 +1347,7 @@ async function copyIssueAutomergeLabelsToPr(opts: {
   };
 }
 
-export interface RestoreAutomergeInput extends OwnerGateInput {
+export interface RestoreAutomergeInput extends OwnerGateInput, ReviewLastSlotCarrying {
   api: AutomergeApi;
   forgeKind: ForgeKind;
   owner: string;
@@ -1324,7 +1370,7 @@ export interface RestoreAutomergeInput extends OwnerGateInput {
  * again. Any other sticky (or none) keeps today's behaviour, so a
  * person-cancelled schedule is still left alone.
  */
-export interface RetryRefusedAutomergeInput extends OwnerGateInput {
+export interface RetryRefusedAutomergeInput extends OwnerGateInput, ReviewLastSlotCarrying {
   api: AutomergeApi;
   forgeKind: ForgeKind;
   owner: string;
@@ -1412,6 +1458,7 @@ export async function retryRefusedAutomergeSchedule(
       prLabels,
       log,
       ...ownerGateFields(input),
+      strictRefreshSlots: input.strictRefreshSlots,
     });
     if (result.scheduled) {
       await postAutomergeNote(
@@ -1617,6 +1664,7 @@ export async function ensureAutomergeAfterPush(input: RestoreAutomergeInput): Pr
       prLabels,
       ...(prBaseBranch ? { prBaseBranch } : {}),
       log,
+      strictRefreshSlots: input.strictRefreshSlots,
     });
     return;
   }
@@ -1638,14 +1686,15 @@ export async function ensureAutomergeAfterPush(input: RestoreAutomergeInput): Pr
   const defaultBranch =
     typeof fetchedRepo.default_branch === "string" && fetchedRepo.default_branch ? fetchedRepo.default_branch : "main";
   let settings: RepoSettingsLoad;
+  let restoredTrusted: readonly string[] | undefined;
   try {
-    settings = (
-      await resolveRepoPolicy(
-        { api: noteApi, owner: input.owner, repo: input.repo, ref: defaultBranch },
-        fallbackPolicyDeployment({ trustedSenderLogins: input.trustedSenderLogins }),
-        { onUnreadable: "throw" }
-      )
-    ).load;
+    const restoredPolicy = await resolveRepoPolicy(
+      { api: noteApi, owner: input.owner, repo: input.repo, ref: defaultBranch },
+      fallbackPolicyDeployment({ trustedSenderLogins: input.trustedSenderLogins }),
+      { onUnreadable: "throw" }
+    );
+    settings = restoredPolicy.load;
+    restoredTrusted = restoredPolicy.trustedSenderLogins;
   } catch (err) {
     log(`automerge settings unreadable for ${input.owner}/${input.repo}#${input.prNumber}: ${errorMessage(err)}`);
     return;
@@ -1697,7 +1746,7 @@ export async function ensureAutomergeAfterPush(input: RestoreAutomergeInput): Pr
       issueNumber: input.issueNumber,
       automergeLabel: names.automergeLabel,
       botUsername: input.botUsername,
-      trustedSenderLogins: effectiveTrustedSenderLogins(input.trustedSenderLogins, settings, { log }),
+      trustedSenderLogins: restoredTrusted,
       log,
     });
     if (!verdict.admitted) {
@@ -1796,6 +1845,21 @@ export async function ensureAutomergeAfterPush(input: RestoreAutomergeInput): Pr
       );
       return;
     }
+    // Review-last (issue #1100): restores obey the active turn like schedules (fail-closed).
+    if (
+      await reviewLastTurnBlocked({
+        enabled: isReviewLastEnabled(settings),
+        api: noteApi as never,
+        slots: input.strictRefreshSlots,
+        owner: input.owner,
+        repo: input.repo,
+        gateBranch,
+        prNumber: input.prNumber,
+      })
+    ) {
+      await postReviewLastTurnNote(noteApi, AUTOMERGE_NOTE_MARKER, input);
+      return;
+    }
   }
   let mergeMethod: string;
   {
@@ -1850,7 +1914,7 @@ export async function readAutomergeScheduled(
   }
 }
 
-export interface PushWithAutomergeRestoreInput {
+export interface PushWithAutomergeRestoreInput extends ReviewLastSlotCarrying {
   api: AutomergeApi;
   forgeKind: ForgeKind;
   owner: string;
@@ -1925,6 +1989,7 @@ export async function pushClaimedBranchWithAutomergeRestore(
     trustedSenderLogins: input.trustedSenderLogins,
     issueNumber: input.issueNumber,
     log: input.log,
+    strictRefreshSlots: input.strictRefreshSlots,
   });
 }
 
@@ -1962,7 +2027,7 @@ export async function handleAutomergeLabelChange(
      * this mode keep today's behavior.
      */
     deferCancel?: boolean;
-  } & OwnerGateInput
+  } & OwnerGateInput & ReviewLastSlotCarrying
 ): Promise<{
   action:
     | "scheduled"
@@ -2111,6 +2176,7 @@ export async function handleAutomergeLabelChange(
     prLabels,
     log,
     ...ownerGateFields(opts),
+    strictRefreshSlots: opts.strictRefreshSlots,
   });
   if (result.scheduled && hadRefused) {
     await postAutomergeNote(api, opts.owner, opts.repo, opts.prNumber, opts.botUsername, automergeScheduledNote());

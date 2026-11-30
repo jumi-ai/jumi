@@ -133,7 +133,8 @@ function baseForge(
     listOpenPulls: async () => [pr],
     getPR: async () => pr,
     getRepo: async () => makeRepo(),
-    getRepoFile: async () => ({ found: false }),
+    getRepoFile: async (_o: string, r: string) =>
+      r === "jumi-config" ? { found: true, content: "automerge: true\n" } : { found: false },
     getCollaboratorPermission: async () => ({ permission: "write" }),
     listPullReviews: async () => (opts.reviews ?? [suggestionReview()]) as never,
     listIssueComments: async () => [],
@@ -156,7 +157,8 @@ function followupApi(
     listOpenPulls: async () => [jumiPr()],
     getPR: async () => jumiPr(),
     getRepo: async () => makeRepo(),
-    getRepoFile: async () => ({ found: false }),
+    getRepoFile: async (_o: string, r: string) =>
+      r === "jumi-config" ? { found: true, content: "automerge: true\n" } : { found: false },
     getCollaboratorPermission: async () => ({ permission: "write" }),
     listIssueComments: async () => [],
     listPullReviews: async () => [suggestionReview()],

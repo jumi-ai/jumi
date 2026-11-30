@@ -31,7 +31,7 @@ import { pickupPolicyForForge } from "./github_webhook.ts";
 import { type HandoffStore, handoffsFor } from "./handoff.ts";
 import { harnessModeMatches, normalizeHarnessMode } from "./harness_mode.ts";
 import { settleHeldCancelThroughGate } from "./hold_cancel.ts";
-import { cancelIssueWork, implementIssue, issueJobKey } from "./implement.ts";
+import { abandonProvenanceIntent, cancelIssueWork, implementIssue, issueJobKey } from "./implement.ts";
 import { decideInfraRetry, type InfraCircuitBreaker, isInfraFailure } from "./infra.ts";
 import { loadOwnerLoginLists } from "./owner_login_lists.ts";
 import type { PiInfraRetryError } from "./pi_jobs.ts";
@@ -60,7 +60,7 @@ import {
   workerJobKey,
 } from "./review_jobs.ts";
 import { defaultForgeIdentity } from "./review_meta.ts";
-import { clearSitBestEffort, rememberSitBestEffort } from "./router_sits.ts";
+import { clearSitBestEffort, normalizeSitReason, rememberSitBestEffort } from "./router_sits.ts";
 import { setActiveRunUsageRecording } from "./run_usage.ts";
 import { runnerAuthFingerprints } from "./runner_cooldown.ts";
 import { orderedRunners, runnerNameForStamp } from "./runners.ts";
@@ -459,6 +459,7 @@ export async function handleIssueCancel(
     deploymentTrusted: config.trustedSenderLogins,
     deploymentIgnore: config.followupIgnoreLogins,
     deploymentBlocking: config.blockingQuestionAuthors,
+    configRequiredOwners: (config as { configRequiredOwners?: readonly string[] }).configRequiredOwners,
     log: (message) => log(message),
     reason: "unassigned",
     trust: {
@@ -1052,6 +1053,7 @@ export async function processWorkerTick(
       }),
       ledger: store,
       handoffs: store.handoffs,
+      sits: store.sits,
       workdir: effectiveConfig.workdir,
       maxOutputBytes: effectiveConfig.maxOutputBytes,
       setupTimeoutMaxMs: effectiveConfig.setupTimeoutMaxMs,
@@ -1081,6 +1083,7 @@ export async function processWorkerTick(
         issueNumber: job.issueNumber,
       },
       reviewQueue: store,
+      strictRefreshSlots: store.strictSlots,
     };
     const runImplement = extras.implement ?? implementIssue;
     const runFollowUp = extras.followUp ?? implementFollowUp;
@@ -1115,6 +1118,10 @@ export async function processWorkerTick(
             },
             api,
             logger,
+            automergeRepos: effectiveConfig.automergeRepos,
+            automergeEnabled: effectiveConfig.automergeEnabled,
+            trustedSenderLogins: effectiveConfig.trustedSenderLogins,
+            forgeKind: effectiveConfig.forge,
             deployment: extras.piDeployment ?? pi.loadPiDeployment(),
             prevError: row.error,
             save: (persisted) => store.saveResult(rowId, leasedBy, persisted),
@@ -1224,8 +1231,19 @@ export async function processWorkerTick(
       });
       if (fenced) return fenced;
     }
+    // `up-to-date`/`stuck` settle the ledger as `succeeded` (the run itself
+    // succeeded) but published nothing: record the outcome as the ledger
+    // reason so stranded-pending healing can tell them apart from real
+    // pushes, which settle as `succeeded` with no reason. `no-changes`
+    // already settles as `skipped` with its own reason.
     const reason =
-      result.status === "no-changes" ? "no-changes" : result.status === "skipped" ? result.reason : undefined;
+      result.status === "no-changes"
+        ? "no-changes"
+        : result.status === "skipped"
+          ? result.reason
+          : result.status === "up-to-date" || result.status === "stuck"
+            ? result.status
+            : undefined;
     const latchReason = skipLatchReasonFromResult(result);
     if (latchReason) {
       await store.setIssueSkipReason(job.owner, job.repo, job.issueNumber, latchReason);
@@ -1251,6 +1269,33 @@ export async function processWorkerTick(
       }
     }
     const state = workerPublishedState(result.status);
+    // Terminal no-push outcomes settle their publication intent as
+    // `abandoned` so later reviews do not fail closed on a stale pending
+    // intent. Pushed (`pr`/`pushed`) and thrown failures keep their
+    // `confirmed`/`failed` path; only known no-publication terminals abandon.
+    if (
+      result.status === "no-changes" ||
+      result.status === "skipped" ||
+      result.status === "cancelled" ||
+      result.status === "up-to-date" ||
+      result.status === "stuck"
+    ) {
+      await abandonProvenanceIntent(
+        {
+          provenance: store.provenance,
+          provenanceJob: {
+            jobId: row.id,
+            jobKey: row.jobKey,
+            delivery: row.delivery,
+            kind: row.kind,
+            forge: effectiveConfig.forge,
+            issueNumber: job.issueNumber,
+          },
+        },
+        result.status === "skipped" && reason ? reason.slice(0, 2000) : result.status,
+        logger
+      );
+    }
     const published = await store.markPublished(
       row.id,
       leasedBy,
@@ -1361,9 +1406,26 @@ export async function processWorkerTick(
       // `enqueueIssue` only clears on insert, and promotion inserts directly.
       await clearSitBestEffort(store.sits, job.owner, job.repo, job.issueNumber, logger);
     } else if (result.status === "no-changes" || (result.status === "skipped" && reason)) {
-      await rememberSitBestEffort(store.sits, job.owner, job.repo, job.issueNumber, reason, logger);
+      // Generic worker bookkeeping never creates a maintainer wait: the
+      // handover records it with explicit PR identity. A delayed outcome
+      // must not recreate a settled wait, even on the same head SHA.
+      const code = normalizeSitReason(reason ?? null);
+      if (code !== "waiting-maintainer") {
+        await rememberSitBestEffort(store.sits, job.owner, job.repo, job.issueNumber, reason, logger);
+      }
     } else if (result.status === "pr" || result.status === "pushed" || state === "succeeded") {
-      await clearSitBestEffort(store.sits, job.owner, job.repo, job.issueNumber, logger);
+      // Generic success never clears a maintainer wait: only the
+      // hold-settlement gate clears after a successful status write or
+      // positive evidence this exact hold settled. A delayed older
+      // completion must not clear a newer review's wait.
+      try {
+        const existing = await store.sits.get(job.owner, job.repo, job.issueNumber);
+        if (!existing || existing.reason !== "waiting-maintainer") {
+          await clearSitBestEffort(store.sits, job.owner, job.repo, job.issueNumber, logger);
+        }
+      } catch {
+        await clearSitBestEffort(store.sits, job.owner, job.repo, job.issueNumber, logger);
+      }
     }
     // A freshly latched object gets its board row now, not on some later run:
     // latchReason is already computed above, and still flows through normalizeSitReason.

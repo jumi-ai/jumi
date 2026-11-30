@@ -158,6 +158,7 @@ export async function tryHandleAutomergeLabelEvent(opts: {
    * leased drainer, and only a decisive fresh non-cancel outcome settles.
    */
   automergeReconcile?: AutomergeReconcileStore;
+  strictRefreshSlots?: import("./automerge_review_last.ts").ReviewLastSlotStore;
   /** Stable cause identity (the original forge delivery header when known). */
   causeId?: string;
 }): Promise<{ handled: true; reason: string } | { handled: false }> {
@@ -289,6 +290,7 @@ export async function tryHandleAutomergeLabelEvent(opts: {
     botUsername: policy.botUsername,
     ...(issueNumber !== undefined ? { issueNumber } : {}),
     ...(admissionGeneration !== undefined ? { deferCancel: true } : {}),
+    strictRefreshSlots: opts.strictRefreshSlots,
     log,
   });
   if (admissionGeneration !== undefined && automergeReconcile) {

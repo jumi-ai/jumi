@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { shouldEnqueuePullLabel } from "../src/followup_webhook.ts";
 import { shouldEnqueueGithubIssue } from "../src/github_webhook.ts";
+import { loadEffectiveTrustedSenderLogins } from "../src/owner_trust.ts";
 import { hasTrustedSenders, senderCanSteer } from "../src/permissions.ts";
 import {
   effectiveFollowupIgnoreLogins,
@@ -10,7 +11,6 @@ import {
   loadEffectiveFollowupIgnoreLogins,
   loadEffectiveIgnoreConflictsLabel,
   loadEffectivePickupLabel,
-  loadEffectiveTrustedSenderLogins,
   parseRepoSettingsText,
 } from "../src/repo_settings.ts";
 import { maybeTakeoverPr } from "../src/takeover.ts";
@@ -126,6 +126,7 @@ describe("effectiveTrustedSenderLogins", () => {
       reviewDrafts: false,
       reviewBudget: {},
       strictBranchRefresh: false,
+      reviewLast: false,
       reviewCarry: true,
       workerReviewRules: true,
       retitleAdoptedPrs: true,
@@ -150,6 +151,7 @@ describe("effectiveTrustedSenderLogins", () => {
       reviewDrafts: false,
       reviewBudget: {},
       strictBranchRefresh: false,
+      reviewLast: false,
       reviewCarry: true,
       workerReviewRules: true,
       retitleAdoptedPrs: true,
@@ -177,6 +179,7 @@ describe("effectiveTrustedSenderLogins", () => {
       reviewDrafts: false,
       reviewBudget: {},
       strictBranchRefresh: false,
+      reviewLast: false,
       reviewCarry: true,
       workerReviewRules: true,
       retitleAdoptedPrs: true,
@@ -208,6 +211,7 @@ describe("effectiveTrustedSenderLogins", () => {
         reviewDrafts: false,
         reviewBudget: {},
         strictBranchRefresh: false,
+        reviewLast: false,
         reviewCarry: true,
         workerReviewRules: true,
         retitleAdoptedPrs: true,
@@ -250,6 +254,7 @@ describe("effectiveTrustedSenderLogins", () => {
         reviewDrafts: false,
         reviewBudget: {},
         strictBranchRefresh: false,
+        reviewLast: false,
         reviewCarry: true,
         workerReviewRules: true,
         retitleAdoptedPrs: true,
@@ -311,6 +316,7 @@ describe("effectiveTrustedSenderLogins", () => {
         reviewDrafts: false,
         reviewBudget: {},
         strictBranchRefresh: false,
+        reviewLast: false,
         reviewCarry: true,
         workerReviewRules: true,
         retitleAdoptedPrs: true,
@@ -354,6 +360,7 @@ describe("effectiveFollowupIgnoreLogins", () => {
       reviewDrafts: false,
       reviewBudget: {},
       strictBranchRefresh: false,
+      reviewLast: false,
       reviewCarry: true,
       workerReviewRules: true,
       retitleAdoptedPrs: true,
@@ -398,6 +405,7 @@ describe("effectiveIgnoreConflictsLabel", () => {
         reviewDrafts: false,
         reviewBudget: {},
         strictBranchRefresh: false,
+        reviewLast: false,
         reviewCarry: true,
         workerReviewRules: true,
         retitleAdoptedPrs: true,

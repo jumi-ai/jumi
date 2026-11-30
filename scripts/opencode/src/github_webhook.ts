@@ -50,12 +50,14 @@ import {
   type WebhookPolicy,
 } from "./webhook.ts";
 import type { DeliveryDedupe } from "./webhook_delivery.ts";
-import {
-  type HandleWorkerWebhookDeps,
-  handleWorkerWebhookEvent,
-  settleReviewsForClosedPull,
-  type WorkerWebhookPolicy,
-} from "./worker_webhook.ts";
+import { type HandleWorkerWebhookDeps, handleWorkerWebhookEvent, type WorkerWebhookPolicy } from "./worker_webhook.ts";
+
+function sameTrustedList(a: readonly string[] | undefined, b: readonly string[] | undefined): boolean {
+  if (a === b) return true;
+  if (a === undefined || b === undefined) return a === b;
+  if (a.length !== b.length) return false;
+  return a.every((v, i) => v === b[i]);
+}
 
 const JUMI_LABEL = "jumi";
 const GITHUB_ORIGIN = "https://github.com";
@@ -315,7 +317,23 @@ export async function effectiveGithubPolicyForRepo(
     fallbackTrusted === basePolicy.trustedSenderLogins
       ? basePolicy
       : { ...basePolicy, trustedSenderLogins: fallbackTrusted };
-  if (!api || typeof api.getRepoFile !== "function" || !branch) return fallback;
+  if (!api || typeof api.getRepoFile !== "function" || !branch) {
+    // No repository read possible: the owner default still applies when set.
+    try {
+      const { loadOwnerTrustedSenders, effectiveTrustedSenderLoginsWithOwner } = await import("./owner_trust.ts");
+      const ownerTrusted = await loadOwnerTrustedSenders(api as never, owner, log);
+      if (ownerTrusted === undefined) return fallback;
+      const trustedSenderLogins = effectiveTrustedSenderLoginsWithOwner(
+        fallback.trustedSenderLogins,
+        { state: "missing" },
+        ownerTrusted
+      );
+      if (sameTrustedList(trustedSenderLogins, fallback.trustedSenderLogins)) return fallback;
+      return { ...fallback, trustedSenderLogins };
+    } catch {
+      return fallback;
+    }
+  }
   const policy = await resolveRepoPolicy(
     { api, owner, repo, ref: branch },
     {
@@ -330,11 +348,13 @@ export async function effectiveGithubPolicyForRepo(
   );
   if (policy.status === "invalid") {
     log?.(`repo settings invalid for ${owner}/${repo}@${branch}: ${policy.error}`);
-    return fallback;
+    if (sameTrustedList(policy.trustedSenderLogins, fallback.trustedSenderLogins)) return fallback;
+    return { ...fallback, trustedSenderLogins: policy.trustedSenderLogins };
   }
   if (policy.status === "unreadable") {
     log?.(`repo settings unreadable for ${owner}/${repo}@${branch}: ${policy.error}`);
-    return fallback;
+    if (sameTrustedList(policy.trustedSenderLogins, fallback.trustedSenderLogins)) return fallback;
+    return { ...fallback, trustedSenderLogins: policy.trustedSenderLogins };
   }
   // Missing still sets the pickup label (`jumi`) and `isPickedUp`, unlike
   // the worker webhook which returns `basePolicy` unchanged.
@@ -612,13 +632,18 @@ export async function handleGithubWebhookEvent(
       if (decision.type === "skip") return skipped(decision.reason, logger);
       const receivedAt = new Date().toISOString();
       const reviewResults: EnqueueResult[] = [];
-      const ciApi = deps.ciApi ?? deps.worker?.ciApi;
+      const ciApi = (deps.ciApi ?? deps.worker?.ciApi) as never;
       const ciHome = deps.ciHome ?? deps.worker?.ciHome ?? "/data";
       for (const partial of decision.jobs) {
         const gated = await enqueueCiWakeWithGate(
           deps.review,
           { ...partial, delivery, receivedAt },
-          { ciApi, home: ciHome, logger }
+          {
+            ciApi,
+            conflictApi: (deps.worker?.api as never) ?? (deps.getPR ? ({ getPR: deps.getPR } as never) : undefined),
+            home: ciHome,
+            logger,
+          }
         );
         if ("waiting" in gated) {
           logger(`waiting ${gated.key} delivery=${delivery}`);
@@ -752,6 +777,22 @@ export async function handleGithubWebhookEvent(
                   deps.worker?.review,
                   deps.review
                 );
+                // Review-last opt-in (issue #1100): thread the
+                // default-branch `.jumi.yml` flag so admission skips the
+                // green verdict in this mode.
+                let strictReviewLast = false;
+                try {
+                  const { resolveReviewLastEnabled } = await import("./strict_refresh_review_last.ts");
+                  strictReviewLast = await resolveReviewLastEnabled({
+                    api: deps.worker.api as never,
+                    owner: strictOwner,
+                    repo: strictRepo,
+                    defaultBranch: payload.repository.default_branch,
+                    log: logger,
+                  });
+                } catch {
+                  strictReviewLast = false;
+                }
                 const strictJob = await shouldEnqueueStrictRefreshForPR({
                   pr: fullPr,
                   owner: strictOwner,
@@ -764,6 +805,7 @@ export async function handleGithubWebhookEvent(
                   log: logger,
                   ...(strictSlots ? { slots: strictSlots } : {}),
                   ...(strictPending ? { hasPendingFollowUp: strictPending } : {}),
+                  reviewLast: strictReviewLast,
                 });
                 if (strictJob) {
                   const receivedAt = new Date().toISOString();
@@ -832,7 +874,8 @@ export async function handleGithubWebhookEvent(
           }
         }
         const result = await enqueueReviewWithCiGate(deps.review, job, {
-          ciApi: deps.ciApi ?? deps.worker?.ciApi,
+          ciApi: (deps.ciApi ?? deps.worker?.ciApi) as never,
+          conflictApi: (deps.worker?.api as never) ?? (deps.getPR ? ({ getPR: deps.getPR } as never) : undefined),
           home: deps.ciHome ?? deps.worker?.ciHome ?? "/data",
           logger,
           ...(typeof payload.pull_request.base?.ref === "string" && payload.pull_request.base.ref
@@ -925,6 +968,13 @@ export async function handleGithubWebhookEvent(
     }
     if (deps.worker && (action === "labeled" || action === "unlabeled")) {
       const admission = automergeAdmissionFor(deps.worker, rawBody, "github", delivery, opts);
+      let labelSlots: import("./strict_refresh_queue.ts").StrictRefreshSlotStore | undefined;
+      try {
+        const { strictSlotsFor } = await import("./strict_refresh_queue.ts");
+        labelSlots = strictSlotsFor(deps);
+      } catch {
+        labelSlots = undefined;
+      }
       try {
         const { tryHandleAutomergeLabelEvent } = await import("./automerge_webhook.ts");
         const automergeHandled = await tryHandleAutomergeLabelEvent({
@@ -938,6 +988,7 @@ export async function handleGithubWebhookEvent(
           api: deps.worker.api,
           log: logger,
           ...(admission ? { ...admission } : {}),
+          strictRefreshSlots: labelSlots,
         });
         if (automergeHandled.handled) return json(202, { queued: false, reason: automergeHandled.reason });
       } catch (err) {
@@ -1030,6 +1081,8 @@ export async function handleGithubWebhookEvent(
       }
     }
     if (deps.worker && (action === "closed" || action === "merged")) {
+      const { settleClosedFromBody } = await import("./review_conflict.ts");
+      await settleClosedFromBody(reviewSitsFor(deps), deps.review, rawBody, logger);
       return handleWorkerWebhookEvent(
         rawBody,
         event,
@@ -1044,19 +1097,20 @@ export async function handleGithubWebhookEvent(
       );
     }
     if ((action === "closed" || action === "merged") && event === "pull_request") {
-      // Review-only mode has no worker handler to record the close: mark it
-      // here so the board hides the requeue row, and settle the pull's
-      // review rows. Forge-free, best-effort.
-      try {
-        const payload = parsePullRequestPayload(rawBody);
-        const [owner, repo] = payload.repository.full_name.split("/");
-        const sits = reviewSitsFor(deps);
-        if (owner && repo) {
-          await settleReviewsForClosedPull(sits, deps.review, owner, repo, payload.pull_request.number, logger);
-        }
-      } catch {
-        // Best-effort marker only; the skip below owns the response.
-      }
+      const { settleClosedFromBody } = await import("./review_conflict.ts");
+      await settleClosedFromBody(reviewSitsFor(deps), deps.review, rawBody, logger);
+    }
+    if (action === "edited" && event === "pull_request" && deps.review && deps.worker?.api) {
+      const { editedWakeFromBody } = await import("./review_conflict.ts");
+      const w = await editedWakeFromBody({
+        api: deps.worker.api as never,
+        review: deps.review as never,
+        ciHome: deps.ciHome ?? deps.worker?.ciHome ?? "/data",
+        logger,
+        rawBody,
+        delivery: `conflict-edited-${delivery}`,
+      });
+      if (w) return json(202, w);
     }
     return skipped(action ? `unsupported action ${action}` : `unsupported event ${event ?? "pull_request"}`, logger);
   }
@@ -1142,13 +1196,18 @@ export async function handleGithubWebhookEvent(
       if (deps.review) {
         const reviewDecision = await shouldEnqueueWorkflowJobReview(payload, policy, deps.worker.api, logger);
         if (reviewDecision.type === "enqueue") {
-          const ciApi = deps.ciApi ?? deps.worker?.ciApi;
+          const ciApi = (deps.ciApi ?? deps.worker?.ciApi) as never;
           const ciHome = deps.ciHome ?? deps.worker?.ciHome ?? "/data";
           for (const partial of reviewDecision.jobs) {
             const gated = await enqueueCiWakeWithGate(
               deps.review,
               { ...partial, delivery, receivedAt },
-              { ciApi, home: ciHome, logger }
+              {
+                ciApi,
+                conflictApi: (deps.worker?.api as never) ?? (deps.getPR ? ({ getPR: deps.getPR } as never) : undefined),
+                home: ciHome,
+                logger,
+              }
             );
             if ("waiting" in gated) {
               logger(`waiting ${gated.key} delivery=${delivery}`);
@@ -1256,6 +1315,24 @@ export async function handleGithubWebhookEvent(
           pushOwner && pushRepo
             ? strictPendingFollowUpChecker(pushOwner, pushRepo, deps.worker?.review, deps.review)
             : undefined;
+        // Review-last opt-in (issue #1100): resolve the default-branch
+        // `.jumi.yml` here and thread it to admission so an eligible behind
+        // PR without a green old-head review still earns its turn.
+        let strictReviewLast = false;
+        try {
+          const { resolveReviewLastEnabled } = await import("./strict_refresh_review_last.ts");
+          if (pushOwner && pushRepo) {
+            strictReviewLast = await resolveReviewLastEnabled({
+              api: deps.worker.api as never,
+              owner: pushOwner,
+              repo: pushRepo,
+              defaultBranch: payload.repository?.default_branch ?? "",
+              log: logger,
+            });
+          }
+        } catch {
+          strictReviewLast = false;
+        }
         const strict = await shouldEnqueueStrictRefreshOnPush(
           payload,
           policy,
@@ -1263,7 +1340,8 @@ export async function handleGithubWebhookEvent(
           logger,
           strictSlots,
           undefined,
-          strictPending
+          strictPending,
+          strictReviewLast
         );
         for (const partial of strict.jobs) {
           const job: IssueJob = {
@@ -1276,6 +1354,18 @@ export async function handleGithubWebhookEvent(
         }
       } catch (err) {
         logger(`strict refresh wake failed: ${errorMessage(err)}`);
+      }
+      if (deps.review && deps.worker?.api) {
+        const { pushWakeFromBody } = await import("./review_conflict.ts");
+        const rc = await pushWakeFromBody({
+          pushRef: payload.ref,
+          fullName: payload.repository?.full_name,
+          api: deps.worker.api as never,
+          review: deps.review as never,
+          ciHome: deps.ciHome ?? deps.worker?.ciHome ?? "/data",
+          logger,
+        });
+        if ((rc.woken > 0 || rc.kept > 0) && jobs.length === 0) return json(202, { queued: rc.woken > 0 });
       }
       if (jobs.length === 0) {
         if (decision.type === "skip") return skipped(decision.reason, logger);

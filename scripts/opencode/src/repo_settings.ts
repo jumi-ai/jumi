@@ -18,6 +18,7 @@
 
 import { logDiagnostic } from "./diagnostics.ts";
 import { isNotFoundError } from "./forge_errors.ts";
+import { isPiHarnessMode } from "./harness_mode.ts";
 import { additionalTrustedSendersSetting } from "./repo_settings_keys/additional_trusted_senders.ts";
 import { allowedRunnersSetting } from "./repo_settings_keys/allowed_runners.ts";
 import { autoRerunFlakesSetting } from "./repo_settings_keys/auto_rerun_flakes.ts";
@@ -49,6 +50,7 @@ import { reviewBudgetSetting } from "./repo_settings_keys/review_budget.ts";
 import { reviewCarrySetting } from "./repo_settings_keys/review_carry.ts";
 import { reviewDraftsSetting } from "./repo_settings_keys/review_drafts.ts";
 import { reviewExcludeSetting } from "./repo_settings_keys/review_exclude.ts";
+import { reviewLastSetting } from "./repo_settings_keys/review_last.ts";
 import { setupSetting } from "./repo_settings_keys/setup.ts";
 import { strictBranchRefreshSetting } from "./repo_settings_keys/strict_branch_refresh.ts";
 import { suggestionsHoldMergeSetting } from "./repo_settings_keys/suggestions_hold_merge.ts";
@@ -172,6 +174,7 @@ export const REPO_SETTINGS_REGISTRY = [
   reviewCarrySetting,
   reviewDraftsSetting,
   reviewExcludeSetting,
+  reviewLastSetting,
   setupSetting,
   strictBranchRefreshSetting,
   suggestionsHoldMergeSetting,
@@ -480,6 +483,25 @@ export function resolveSetupTimeoutMaxMs(
 export function isStrictBranchRefreshEnabled(load: RepoSettingsLoad): boolean {
   if (load.state !== "valid") return false;
   return (load as { strictBranchRefresh?: boolean }).strictBranchRefresh === true;
+}
+
+/**
+ * Whether strict auto-merge PRs review last (issue #1100). Off unless a
+ * valid default-branch file sets `review_last: true`. Missing, invalid, or
+ * unreadable files behave as `false`: an unknown setting or unreadable
+ * protection never authorizes merge. No deployer setting; read from the
+ * default branch only, never from a PR head. Pi-harness deployments resolve
+ * to off in code (#1095): Pi workers cannot run the guarded merge-only
+ * branch update yet, so the ordinary path applies there. Injectable `env`
+ * keeps tests hermetic; defaults to the process environment.
+ */
+export function isReviewLastEnabled(
+  load: RepoSettingsLoad,
+  env: Record<string, string | undefined> = process.env
+): boolean {
+  if (isPiHarnessMode(env)) return false;
+  if (load.state !== "valid") return false;
+  return (load as { reviewLast?: boolean }).reviewLast === true;
 }
 
 /**

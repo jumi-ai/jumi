@@ -10,11 +10,11 @@ import {
 import { loginInList } from "./followup_webhook.ts";
 import { resolveSettledHoldThreads } from "./hold_resolve.ts";
 import { loadOwnerLoginLists } from "./owner_login_lists.ts";
+import { resolveEffectiveTrustedSenderLogins } from "./owner_trust.ts";
 import { hasTrustedSenders, type PermissionApi, senderCanSteer } from "./permissions.ts";
 import type { Comment, InlineComment, Pull, PullReview } from "./ports.ts";
 import {
   effectiveBlockingQuestionAuthors,
-  effectiveTrustedSenderLogins,
   failOpenLoadFromSnapshot,
   isMaintainerQuestionsHoldEnabled,
   loadSettingsSnapshot,
@@ -90,7 +90,14 @@ export async function tryReleaseMaintainerHold(opts: {
     (): { state: "no-branch" } => ({ state: "no-branch" })
   );
   const trustLoad = failOpenLoadFromSnapshot(trustSnapshot);
-  const effectiveTrusted = effectiveTrustedSenderLogins(opts.trustedSenderLogins, trustLoad, { log });
+  const effectiveTrusted = await resolveEffectiveTrustedSenderLogins(
+    api as never,
+    opts.owner,
+    opts.repo,
+    opts.trustedSenderLogins,
+    trustLoad,
+    log
+  );
   const trusted = await senderCanSteer(api, opts.owner, opts.repo, opts.senderLogin, effectiveTrusted);
   if (!trusted) {
     return {

@@ -127,9 +127,10 @@ describe("shared-failure skip", () => {
     });
     // Deferred, not handled: no recordCiHandled so a later wake re-evaluates.
     expect(decision.effects.map((effect) => effect.kind)).toEqual(["sticky", "resolveHeld", "forgetClaim"]);
-    // Not stuck: no `stuck:` latch, no board stuck sit.
+    // Not stuck: no `stuck:` latch, no board stuck sit. Shared waits never
+    // masquerade as maintainer questions.
     expect(isSkipLatchReason(decision.reason)).toBe(false);
-    expect(normalizeSitReason(decision.reason)).toBe("waiting-maintainer");
+    expect(normalizeSitReason(decision.reason)).toBe("shared-ci-wait");
   });
 
   test("different check name runs instead of waiting", () => {

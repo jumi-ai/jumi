@@ -37,7 +37,7 @@ export interface ServiceConfig {
   ignoreConflictsLabel: string;
   blockingQuestionAuthors: string[];
   automergeRepos: string[];
-  /** Owners that must have a readable `<owner>/jumi-config` `.jumi.yml`. Unset means none. In this release it only classifies a missing file as unreadable; enforcement ships with the denial slices. */
+  /** Owners that must have a readable `<owner>/jumi-config` `.jumi.yml`. Unset means none. For a listed owner a missing file counts as unreadable and denies review and worker runs like any other unreadable file. */
   configRequiredOwners: string[];
   /** Optional override for the signed review-meta forge identity. Unset derives `host/bot` from the forge URL. */
   forgeIdentity?: string;

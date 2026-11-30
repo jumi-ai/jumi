@@ -55,50 +55,45 @@ export async function loadOwnerLoginLists(
     if (!api || typeof api.getRepoFile !== "function") return {};
     const trimmedOwner = owner.trim();
     if (!trimmedOwner) return {};
-    let ownerRef = "";
-    let ownerRepo = "";
-    try {
-      const getRepo = api.getRepo;
-      if (typeof getRepo !== "function") return {};
-      for (const candidate of OWNER_SETTINGS_REPOS) {
-        try {
-          const info = await getRepo.call(api, trimmedOwner, candidate);
-          const branch = info?.default_branch?.trim() ? info.default_branch.trim() : "";
-          if (branch) {
-            ownerRef = branch;
-            ownerRepo = candidate;
-            break;
-          }
+    const getRepo = api.getRepo;
+    if (typeof getRepo !== "function") return {};
+    // Try each settings repository in preference order (`.jumi` wins). A clean
+    // file miss on the winner falls through to the alias so single-repo
+    // forges with only `jumi-config` still resolve.
+    for (const candidate of OWNER_SETTINGS_REPOS) {
+      let ownerRef = "";
+      try {
+        const info = await getRepo.call(api, trimmedOwner, candidate);
+        const branch = info?.default_branch?.trim() ? info.default_branch.trim() : "";
+        if (!branch) {
           // Repo exists but names no branch: missing, stop without the alias.
           return {};
-        } catch (err) {
-          if (!isNotFoundError(err)) {
-            log?.(`owner settings unreadable for ${trimmedOwner}/${candidate}: ${errorMessage(err)}`);
-            return {};
-          }
-          // Try the next candidate.
         }
+        ownerRef = branch;
+      } catch (err) {
+        if (!isNotFoundError(err)) {
+          log?.(`owner settings unreadable for ${trimmedOwner}/${candidate}: ${errorMessage(err)}`);
+          return {};
+        }
+        continue;
       }
-    } catch (err) {
-      log?.(`owner settings unreadable for ${owner}/${OWNER_SETTINGS_REPOS[0]}: ${errorMessage(err)}`);
-      return {};
-    }
-    if (!ownerRef || !ownerRepo) return {};
-    let load: RepoSettingsLoad;
-    try {
-      load = await loadRepoSettings(api, trimmedOwner, ownerRepo, ownerRef);
-    } catch (err) {
-      if (!isNotFoundError(err)) {
-        log?.(`owner settings unreadable for ${trimmedOwner}/${ownerRepo}@${ownerRef}: ${errorMessage(err)}`);
+      let load: RepoSettingsLoad;
+      try {
+        load = await loadRepoSettings(api, trimmedOwner, candidate, ownerRef);
+      } catch (err) {
+        if (!isNotFoundError(err)) {
+          log?.(`owner settings unreadable for ${trimmedOwner}/${candidate}@${ownerRef}: ${errorMessage(err)}`);
+        }
+        return {};
       }
-      return {};
+      if (load.state === "invalid") {
+        log?.(`owner settings invalid for ${trimmedOwner}/${candidate}@${ownerRef}: ${load.error}`);
+        return {};
+      }
+      if (load.state !== "valid") continue;
+      return listsFromLoad(load);
     }
-    if (load.state === "invalid") {
-      log?.(`owner settings invalid for ${trimmedOwner}/${ownerRepo}@${ownerRef}: ${load.error}`);
-      return {};
-    }
-    if (load.state !== "valid") return {};
-    return listsFromLoad(load);
+    return {};
   } catch (err) {
     log?.(`owner settings unreadable for ${owner}/${OWNER_SETTINGS_REPOS[0]}: ${errorMessage(err)}`);
     return {};

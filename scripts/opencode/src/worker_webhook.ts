@@ -49,6 +49,13 @@ export type WorkerWebhookPolicy = WebhookPolicy & {
   forgeKind?: string;
 };
 
+function sameTrustedList(a: readonly string[] | undefined, b: readonly string[] | undefined): boolean {
+  if (a === b) return true;
+  if (a === undefined || b === undefined) return a === b;
+  if (a.length !== b.length) return false;
+  return a.every((v, i) => v === b[i]);
+}
+
 /**
  * Resolve the effective per-repository worker policy from one
  * default-branch settings read. Missing, invalid, or unreadable files fall
@@ -77,7 +84,22 @@ export async function effectiveWorkerPolicyForRepo(
     fallbackTrusted === basePolicy.trustedSenderLogins
       ? basePolicy
       : { ...basePolicy, trustedSenderLogins: fallbackTrusted };
-  if (!api || typeof api.getRepoFile !== "function" || !branch) return fallback;
+  if (!api || typeof api.getRepoFile !== "function" || !branch) {
+    try {
+      const { loadOwnerTrustedSenders, effectiveTrustedSenderLoginsWithOwner } = await import("./owner_trust.ts");
+      const ownerTrusted = await loadOwnerTrustedSenders(api as never, owner, log);
+      if (ownerTrusted === undefined) return fallback;
+      const trustedSenderLogins = effectiveTrustedSenderLoginsWithOwner(
+        fallback.trustedSenderLogins,
+        { state: "missing" },
+        ownerTrusted
+      );
+      if (sameTrustedList(trustedSenderLogins, fallback.trustedSenderLogins)) return fallback;
+      return { ...fallback, trustedSenderLogins };
+    } catch {
+      return fallback;
+    }
+  }
   const policy = await resolveRepoPolicy(
     { api, owner, repo, ref: branch },
     {
@@ -92,13 +114,18 @@ export async function effectiveWorkerPolicyForRepo(
   );
   if (policy.status === "invalid") {
     log?.(`repo settings invalid for ${owner}/${repo}@${branch}: ${policy.error}`);
-    return fallback;
+    if (sameTrustedList(policy.trustedSenderLogins, fallback.trustedSenderLogins)) return fallback;
+    return { ...fallback, trustedSenderLogins: policy.trustedSenderLogins };
   }
   if (policy.status === "unreadable") {
     log?.(`repo settings unreadable for ${owner}/${repo}@${branch}: ${policy.error}`);
-    return fallback;
+    if (sameTrustedList(policy.trustedSenderLogins, fallback.trustedSenderLogins)) return fallback;
+    return { ...fallback, trustedSenderLogins: policy.trustedSenderLogins };
   }
-  if (policy.status !== "ok") return fallback;
+  if (policy.status !== "ok") {
+    if (sameTrustedList(policy.trustedSenderLogins, fallback.trustedSenderLogins)) return fallback;
+    return { ...fallback, trustedSenderLogins: policy.trustedSenderLogins };
+  }
   return {
     ...basePolicy,
     trustedSenderLogins: policy.trustedSenderLogins,
@@ -291,6 +318,9 @@ async function clearSitForEnqueue(
   if (!sits) return undefined;
   try {
     await sits.clear(owner, repo, number);
+    // A close/merge retires the PR-backed wait even when the answer never
+    // arrived. Best-effort: missing detail on old images is a no-op.
+    await sits.clearMaintainerWait?.(owner, repo, number);
   } catch (err) {
     if (isQueueUnavailable(err)) {
       logger(`queue unavailable: ${(err as Error).message}`);
@@ -486,6 +516,7 @@ export async function cancelLedgerWorkerJobs(opts: {
   deploymentTrusted?: readonly string[];
   deploymentIgnore?: readonly string[];
   deploymentBlocking?: readonly string[];
+  configRequiredOwners?: readonly string[] | Set<string> | Record<string, string | undefined> | undefined | null;
   reviewTrust?: HandleWorkerWebhookDeps["reviewTrust"];
 }): Promise<{ key: string; cancelled: true }> {
   const key = cancelKey(opts.owner, opts.repo, opts.issueNumber);
@@ -504,6 +535,7 @@ export async function cancelLedgerWorkerJobs(opts: {
     deploymentTrusted: opts.deploymentTrusted,
     deploymentIgnore: opts.deploymentIgnore,
     deploymentBlocking: opts.deploymentBlocking,
+    configRequiredOwners: opts.configRequiredOwners,
     log: (message) => opts.logger?.(message),
     reason: "unassigned",
     ...(opts.reviewTrust
@@ -563,6 +595,7 @@ export async function handleWorkerWebhookEvent(
           api: deps.api,
           log: logger,
           ...(admission ? { ...admission } : {}),
+          strictRefreshSlots: deps.strictSlots,
         });
         if (handled.handled) return json(202, { queued: false, reason: handled.reason });
       } catch (err) {
@@ -817,7 +850,7 @@ export async function handleWorkerWebhookEvent(
         const gated = await enqueueCiWakeWithGate(
           deps.review,
           { ...partial, delivery, receivedAt },
-          { ciApi: deps.ciApi, home: ciHome, logger }
+          { ciApi: deps.ciApi as never, conflictApi: deps.api as never, home: ciHome, logger }
         );
         if ("waiting" in gated) {
           logger(`waiting ${gated.key} delivery=${delivery}`);
@@ -884,7 +917,7 @@ export async function handleWorkerWebhookEvent(
             const gated = await enqueueCiWakeWithGate(
               deps.review,
               { ...partial, delivery, receivedAt },
-              { ciApi: deps.ciApi, home: ciHome, logger }
+              { ciApi: deps.ciApi as never, conflictApi: deps.api as never, home: ciHome, logger }
             );
             if ("waiting" in gated) {
               logger(`waiting ${gated.key} delivery=${delivery}`);
@@ -988,6 +1021,23 @@ export async function handleWorkerWebhookEvent(
         const [pushOwner, pushRepo] = (payload.repository?.full_name ?? "").split("/");
         const strictPending =
           pushOwner && pushRepo ? strictPendingFollowUpChecker(pushOwner, pushRepo, deps.review) : undefined;
+        // Review-last opt-in (issue #1100): resolve the default-branch
+        // `.jumi.yml` here and thread it to admission.
+        let strictReviewLast = false;
+        try {
+          const { resolveReviewLastEnabled } = await import("./strict_refresh_review_last.ts");
+          if (pushOwner && pushRepo) {
+            strictReviewLast = await resolveReviewLastEnabled({
+              api: deps.api as never,
+              owner: pushOwner,
+              repo: pushRepo,
+              defaultBranch: payload.repository?.default_branch ?? "",
+              log: logger,
+            });
+          }
+        } catch {
+          strictReviewLast = false;
+        }
         const strict = await shouldEnqueueStrictRefreshOnPush(
           payload,
           policy as never,
@@ -995,7 +1045,8 @@ export async function handleWorkerWebhookEvent(
           logger,
           strictSlots,
           undefined,
-          strictPending
+          strictPending,
+          strictReviewLast
         );
         for (const partial of strict.jobs) {
           const job: IssueJob = {
@@ -1019,6 +1070,37 @@ export async function handleWorkerWebhookEvent(
         }
       } catch (err) {
         logger(`strict refresh wake failed: ${errorMessage(err)}`);
+      }
+      // Merge-conflict target-push reconcile (jumi#1099): a push to the PR's
+      // actual target (including a non-default target) can clear a real
+      // conflict without a new head SHA. Re-enqueue parked conflict waits
+      // through the ordinary CI gate; same-SHA dedupe promotes, not swallows.
+      // Production wake path for Gitea target pushes is this `push` handler
+      // (`handleWorkerWebhookEvent` via the worker router).
+      try {
+        if (deps.review && deps.api) {
+          const { wakeConflictWaitsForPush } = await import("./review_conflict.ts");
+          const [pushOwner, pushRepo] = (payload.repository?.full_name ?? "").split("/");
+          if (pushOwner && pushRepo) {
+            const reconciled = await wakeConflictWaitsForPush({
+              pushRef: payload.ref,
+              owner: pushOwner,
+              repo: pushRepo,
+              api: deps.api as never,
+              review: deps.review as never,
+              ciHome: deps.ciHome ?? "/data",
+              logger,
+            });
+            if (reconciled.woken > 0 || reconciled.kept > 0) {
+              logger(
+                `conflict push reconcile ${pushOwner}/${pushRepo}@${payload.ref} woken=${reconciled.woken} kept=${reconciled.kept}`
+              );
+              if (keys.length === 0) return json(202, { queued: reconciled.woken > 0 });
+            }
+          }
+        }
+      } catch (err) {
+        logger(`conflict push reconcile failed: ${errorMessage(err)}`);
       }
       if (keys.length > 0) return json(202, { queued: true, keys });
       if (decision.type === "skip") return skipped(decision.reason, logger);
@@ -1123,6 +1205,11 @@ export async function handleWorkerWebhookEvent(
                   await deps.sits.clear(owner, repo, prNumber);
                 } catch (err) {
                   logger(`sit clear failed: ${errorMessage(err)}`);
+                }
+                try {
+                  await deps.sits.clearMaintainerWait?.(owner, repo, prNumber);
+                } catch (err) {
+                  logger(`maintainer wait clear failed: ${errorMessage(err)}`);
                 }
               }
               return json(202, { released: true, key: `${owner}/${repo}#${prNumber}` });

@@ -1,20 +1,29 @@
-/**
- * Owner-level settings: `<owner>/.jumi` `.jumi.yml` on that repository's
- * default branch (`<owner>/jumi-config` is an accepted alias; `.jumi`
- * wins). The denial slices act on the recorded state: invalid,
- * unreadable, or missing-for-required owners deny admission and automerge.
- *
- * Location is the settings repository's own default branch, never the
- * target repository's branch, a pull request head, a fork, or a worktree.
- * Owner-forbidden keys (describe one codebase): `setup`, `verify`,
- * `conflict_regenerate`, `review_exclude`; an owner file setting one is
- * invalid. States: missing | valid | invalid | unreadable (`OwnerSnapshot`).
- */
-
 import { logDiagnostic } from "./diagnostics.ts";
 import { isNotFoundError } from "./forge_errors.ts";
 import { parseRepoSettingsText, REPO_SETTINGS_PATH } from "./repo_settings.ts";
 import { errorMessage } from "./util/error.ts";
+
+/**
+ * Owner-level settings: `<owner>/.jumi` `.jumi.yml` on that repository's
+ * default branch (`<owner>/jumi-config` is an accepted alias; `.jumi`
+ * wins). The denial slices act on the recorded state: invalid,
+ * unreadable, or missing-for-required owners deny admission and automerge
+ * (router) and deny review and worker runs (denial layer `owner_denial.ts`).
+ *
+ * Location is the settings repository's own default branch, never the
+ * target repository's branch, a pull request head, a fork, or a worktree.
+ * It works the same for an organization and a user account. Same format,
+ * parser, and key names as the repository file.
+ *
+ * Owner-forbidden keys: `setup`, `verify`, `conflict_regenerate`,
+ * `review_exclude` (describe one codebase), and `additional_trusted_senders`
+ * (repository-only: the owner file sets the base list, never the additions).
+ * An owner file containing any of them is invalid and the reason names the key.
+ * The list itself lives in `repo_settings_trust.ts` (single source of truth)
+ * and is re-exported here.
+ *
+ * States: missing | valid | invalid | unreadable (`OwnerSnapshot`).
+ */
 
 /** Owner settings repository: `<owner>/.jumi` holds the owner `.jumi.yml`. */
 export const OWNER_SETTINGS_REPO = ".jumi";
@@ -36,8 +45,10 @@ export const OWNER_SETTINGS_PATH = REPO_SETTINGS_PATH;
 /** Deployment setting listing owners that must have a readable owner file. */
 export const OWNER_REQUIRED_ENV = "JUMI_CONFIG_REQUIRED_OWNERS";
 
-/** Keys the owner file may not set: they describe one codebase. */
-export const OWNER_DISALLOWED_KEYS = ["setup", "verify", "conflict_regenerate", "review_exclude"] as const;
+/** Keys the owner file may not set: they describe one codebase, plus the repository-only additions key. Single source of truth in `repo_settings_trust.ts`. */
+import { OWNER_DISALLOWED_KEYS } from "./repo_settings_trust.ts";
+
+export { OWNER_DISALLOWED_KEYS };
 
 export interface OwnerPolicy {
   giteaUrl?: string;
@@ -59,10 +70,10 @@ export type OwnerParse = { ok: true; settings: Record<string, unknown> } | { ok:
 
 /**
  * Parse owner file text. Same parser as the repository file plus the
- * owner-file rules: `setup`, `verify`, `conflict_regenerate`, and
- * `review_exclude` are invalid and the reason names the key. Parse errors,
- * unknown keys, wrong types, and cross-field rule failures inside the file
- * are invalid with the repository parser's error.
+ * owner-file rules: every `OWNER_DISALLOWED_KEYS` entry is invalid and the
+ * reason names the key. Parse errors, unknown keys, wrong types, and
+ * cross-field rule failures inside the file are invalid with the repository
+ * parser's error.
  */
 export function parseOwnerSettingsText(text: string): OwnerParse {
   let raw: unknown;
@@ -178,7 +189,7 @@ export function isTransientOwnerError(err: unknown): boolean {
   return false;
 }
 
-async function withOwnerRetry<T>(op: () => Promise<T>): Promise<T> {
+export async function withOwnerRetry<T>(op: () => Promise<T>): Promise<T> {
   try {
     return await op();
   } catch (err) {
@@ -310,21 +321,41 @@ export async function loadOwnerSnapshot(
     return { state: "unreadable", error: "no file-read capability" };
   }
   const fullApi = api as NonNullable<OwnerFileApi>;
-  const location = await resolveOwnerLocation(fullApi, cleanOwner, OWNER_SETTINGS_REPOS);
-  if ("unreadable" in location) return { state: "unreadable", error: location.unreadable };
-  if ("missing" in location) {
-    const snapshot = missingToSnapshot(cleanOwner, required);
-    if (snapshot.state === "missing") logMissingOnce(opts.log, cleanOwner, required);
-    return snapshot;
+  // Try each settings repository in preference order (`.jumi` wins). A clean
+  // file miss on the winner falls through to the alias so single-repo mocks
+  // and real forges with only `jumi-config` still resolve; unreadable reads
+  // are remembered and reported when no candidate supplies the file.
+  let sawUnreadable: string | undefined;
+  for (const candidate of OWNER_SETTINGS_REPOS) {
+    let branch: string | undefined;
+    try {
+      const info = await withOwnerRetry(() =>
+        (fullApi.getRepo as NonNullable<OwnerFileApi["getRepo"]>)(cleanOwner, candidate)
+      );
+      branch = info?.default_branch?.trim() ? info.default_branch.trim() : undefined;
+      if (!branch) return { state: "unreadable", error: `default branch for ${cleanOwner}/${candidate} cannot be resolved` };
+    } catch (err) {
+      if (isNotFoundError(err)) continue;
+      return { state: "unreadable", error: errorMessage(err) };
+    }
+    let read: OwnerFileRead;
+    try {
+      read = await readOwnerFileAtRef(fullApi, cleanOwner, [candidate], branch);
+    } catch (err) {
+      if (isNotFoundError(err)) continue;
+      if (sawUnreadable === undefined) sawUnreadable = errorMessage(err);
+      continue;
+    }
+    if ("unreadable" in read) return { state: "unreadable", error: read.unreadable };
+    if ("missing" in read) continue;
+    const parsed = parseOwnerSettingsText(read.content);
+    if (!parsed.ok) return { state: "invalid", error: parsed.error };
+    return { state: "valid", ...(parsed.settings as Record<string, unknown>) };
   }
-  // The winning repository supplies the file; no alias fallback on a miss.
-  const read = await readOwnerFileAtRef(fullApi, cleanOwner, [location.repo], location.ref);
-  if ("missing" in read || "unreadable" in read) {
-    return missingOrUnreadable(cleanOwner, required, read, opts.log);
-  }
-  const parsed = parseOwnerSettingsText(read.content);
-  if (!parsed.ok) return { state: "invalid", error: parsed.error };
-  return { state: "valid", ...(parsed.settings as Record<string, unknown>) };
+  if (sawUnreadable !== undefined) return { state: "unreadable", error: sawUnreadable };
+  const snapshot = missingToSnapshot(cleanOwner, required);
+  if (snapshot.state === "missing") logMissingOnce(opts.log, cleanOwner, required);
+  return snapshot;
 }
 
 /** One-line structured log for the owner snapshot, next to `repo_settings`. */
@@ -371,7 +402,18 @@ export async function resolveOwnerSnapshot(
   return snapshot;
 }
 
-/** Single-read helper for jobs in an owner settings repository itself: one default-branch read serves the repository decision and the owner diagnostic. Never throws. */
+/**
+ * Single-read helper for jobs in an owner settings repository itself (`<owner>/.jumi`
+ * or `<owner>/jumi-config`): the same default-branch content serves the existing
+ * repository decision and the owner denial check. The repository load keeps allowing
+ * owner-forbidden keys while the owner load rejects them, so an owner-only validation
+ * error (for example a `setup` key) is valid as the repository file but
+ * invalid as the owner file and still denies review and worker runs.
+ *
+ * Returns the shared ref plus both loads derived from the same text. Never
+ * throws: unreadable content maps to an unreadable owner and a missing
+ * repository load is impossible here (the file was read).
+ */
 export async function loadSharedConfigRepoSnapshots(
   api: OwnerFileApi | undefined | null,
   owner: string,

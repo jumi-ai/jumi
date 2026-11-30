@@ -33,6 +33,7 @@ describe("scannable board grouping (#774)", () => {
     for (const reason of [
       "implement-latch",
       "waiting-maintainer",
+      "shared-ci-wait",
       "ci-not-completed",
       "draft-wip",
       "terminal-result",
@@ -140,10 +141,12 @@ describe("scannable board grouping (#774)", () => {
     if (!failed) throw new Error("expected a leased job");
     await store.saveResult(failed.id, "worker", { kind: "error", error: "boom" });
     await store.markPublished(failed.id, "worker", { state: "failed", reason: "boom" });
-    // Stuck recovery + dismissal + answer-needed sits.
+    // Stuck recovery + dismissal + answer-needed sits. The maintainer wait
+    // carries explicit PR identity, so the board links it as answer-needed.
     await store.sits.remember("kirmanak", "demo", 12, "implement-latch");
     await store.sits.remember("kirmanak", "demo", 21, "not-labeled");
     await store.sits.remember("kirmanak", "demo", 22, "waiting-maintainer");
+    await store.sits.rememberMaintainerWait?.("kirmanak", "demo", 22, HEAD_SHA);
     await store.sits.remember("kirmanak", "demo", 23, "draft-wip");
     const groups = await buildBoardGroups(store);
     const kinds = new Map(groups.needs_kick.map((row) => [row.number, boardAttentionKindOf(row)]));
