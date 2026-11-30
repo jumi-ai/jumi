@@ -90,14 +90,15 @@ export interface PiPublishPrState {
 async function checkPrBeforePiPublish(
   state: Omit<PiPublishPrState, "prNumber"> & { prNumber: number }
 ): Promise<string | undefined> {
-  let live: Pull | undefined;
+  let live: Pull;
   try {
     live = await state.getPR(state.owner, state.repo, state.prNumber);
   } catch (err) {
-    state.log("pi " + state.kind + " pre-push PR read failed: " + errorMessage(err) + "; proceeding to guarded push");
-    return undefined;
+    state.log(
+      "pi " + state.kind + " pre-push PR read failed: " + errorMessage(err) + "; not pushing without live PR state"
+    );
+    throw err;
   }
-  if (!live) return undefined;
   const closedReason = piClosedPrReason(live);
   if (closedReason) return closedReason;
   const expectedHead = (state.jobHeadSha ?? state.checkoutHeadSha ?? "").trim();

@@ -9,6 +9,7 @@ import { type PiJobSeams, runPiWorkerJob } from "../src/pi_jobs.ts";
 import { PI_GO_MODEL_ID, PI_GO_PROVIDER_ID } from "../src/pi_opencode_go.ts";
 import {
   fetchPrHeadWithCloseRecheck,
+  guardAndPushPiWorkerBranch,
   PiClosedPrSkip,
   piClosedPrReason,
   resolvePrHeadForPiCheckout,
@@ -637,6 +638,39 @@ describe("pi publication close guards", () => {
       expect(proc.exitCode).not.toBe(0);
       expect(refExists(bare!, "refs/heads/feature")).toBe(false);
     });
+  });
+
+  test("pre-push PR read failure never pushes: the read error propagates", async () => {
+    const forgeErr = new Error("forge 500");
+    let runs = 0;
+    const logged: string[] = [];
+    try {
+      await guardAndPushPiWorkerBranch({
+        getPR: async () => {
+          throw forgeErr;
+        },
+        owner: "o",
+        repo: "r",
+        prNumber: 19,
+        kind: "follow-up",
+        jobHeadSha: "abc123",
+        log: (message: string) => {
+          logged.push(message);
+        },
+        run: async () => {
+          runs++;
+          return "";
+        },
+        workdir: "/tmp",
+        branch: "feature",
+        skipPush: false,
+      });
+      expect(false).toBe(true);
+    } catch (err) {
+      expect(err).toBe(forgeErr);
+    }
+    expect(runs).toBe(0);
+    expect(logged.join("\n")).toContain("pre-push PR read failed");
   });
 
   test("initial implementation still opens its first PR", async () => {
