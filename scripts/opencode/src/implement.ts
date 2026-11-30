@@ -1435,6 +1435,9 @@ async function implementExternalIssue(
           trustedSenderLogins: opts.trustedSenderLogins,
           botUsername: opts.botUsername,
           log,
+          strictRefreshSlots: (
+            opts as { strictRefreshSlots?: import("./automerge_review_last.ts").ReviewLastSlotStore }
+          ).strictRefreshSlots,
         });
         const publishedHead = (
           await loop.runConfiguredGit(["rev-parse", "HEAD"], { cwd: worktree, env: loop.env }).catch(() => "")

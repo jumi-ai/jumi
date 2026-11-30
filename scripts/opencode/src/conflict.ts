@@ -1641,6 +1641,9 @@ export async function implementConflict(opts: ImplementOptions): Promise<Conflic
             botUsername: opts.botUsername,
             log,
             pushConfirm: pushConfirmForJobOpts(opts as never),
+            strictRefreshSlots: (
+              opts as { strictRefreshSlots?: import("./automerge_review_last.ts").ReviewLastSlotStore }
+            ).strictRefreshSlots,
           });
         } catch (err) {
           if (await inspectRemoteContainsDefault(loop, branch, opts.job.defaultBranch)) {

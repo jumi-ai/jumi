@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { reviewLastAllowsAutomerge } from "../src/automerge.ts";
+import { reviewLastTurnBlocked, reviewLastTurnCheck } from "../src/automerge_review_last.ts";
 import type { Check, Pull } from "../src/ports.ts";
 import { isReviewLastEnabled } from "../src/repo_settings.ts";
-import { reviewLastTurnBlocked, reviewLastTurnCheck } from "../src/automerge_review_last.ts";
 import {
   recheckStrictRefreshEligibility,
   shouldEnqueueStrictRefreshForPR,

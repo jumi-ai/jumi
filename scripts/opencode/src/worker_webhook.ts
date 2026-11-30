@@ -563,6 +563,7 @@ export async function handleWorkerWebhookEvent(
           api: deps.api,
           log: logger,
           ...(admission ? { ...admission } : {}),
+          strictRefreshSlots: deps.strictSlots,
         });
         if (handled.handled) return json(202, { queued: false, reason: handled.reason });
       } catch (err) {

@@ -8,12 +8,7 @@ import {
   prBaseRefOf,
   resolveLabelNames,
 } from "./automerge_decision.ts";
-import {
-  reviewLastAllowsAutomerge,
-  reviewLastTurnBlocked,
-  reviewLastTurnNote,
-  type ReviewLastSlotCarrying,
-} from "./automerge_review_last.ts";
+import { type ReviewLastSlotCarrying, reviewLastTurnBlocked, reviewLastTurnNote } from "./automerge_review_last.ts";
 import { branchRequiresReviewCheck, JUMI_REVIEW_CONTEXT } from "./ci.ts";
 import type { ClaimedLoop } from "./claimed_worktree.ts";
 import { pushClaimedBranch } from "./claimed_worktree.ts";
@@ -1425,7 +1420,7 @@ export async function retryRefusedAutomergeSchedule(
       issueNumber: input.issueNumber,
       prLabels,
       log,
-      ...(input.strictRefreshSlots ? { strictRefreshSlots: input.strictRefreshSlots } : {}),
+      strictRefreshSlots: input.strictRefreshSlots,
     });
     if (result.scheduled) {
       await postAutomergeNote(
@@ -1618,7 +1613,7 @@ export async function ensureAutomergeAfterPush(input: RestoreAutomergeInput): Pr
       prLabels,
       ...(prBaseBranch ? { prBaseBranch } : {}),
       log,
-      ...(input.strictRefreshSlots ? { strictRefreshSlots: input.strictRefreshSlots } : {}),
+      strictRefreshSlots: input.strictRefreshSlots,
     });
     return;
   }
@@ -1942,7 +1937,7 @@ export async function pushClaimedBranchWithAutomergeRestore(
     trustedSenderLogins: input.trustedSenderLogins,
     issueNumber: input.issueNumber,
     log: input.log,
-    ...(input.strictRefreshSlots ? { strictRefreshSlots: input.strictRefreshSlots } : {}),
+    strictRefreshSlots: input.strictRefreshSlots,
   });
 }
 
@@ -1952,34 +1947,36 @@ export async function pushClaimedBranchWithAutomergeRestore(
  * reach here; takeovers and handoffs are filtered by the caller. The bot's
  * own copy event is ignored by the caller. Never throws.
  */
-export async function handleAutomergeLabelChange(opts: {
-  api: Partial<AutomergeApi>;
-  forgeKind: ForgeKind;
-  owner: string;
-  repo: string;
-  prNumber: number;
-  /**
-   * Branch that sources Jumi settings (the repository default branch).
-   * Required-check validation uses the PR's actual base branch read from the
-   * PR, never this ref.
-   */
-  baseBranch: string;
-  /** Explicit PR base for required-check validation; read from the PR when absent. */
-  prBaseBranch?: string;
-  automergeRepos: readonly string[] | undefined;
-  automergeEnabled?: boolean;
-  trustedSenderLogins?: readonly string[];
-  botUsername: string;
-  issueNumber?: number;
-  log?: (message: string) => void;
-  /**
-   * Durable-admission mode (issue #839): cancel branches return
-   * `cancel-deferred` without calling the forge; the leased drainer owns
-   * the actual cancellation. Scheduling is unchanged, and callers without
-   * this mode keep today's behavior.
-   */
-  deferCancel?: boolean;
-} & ReviewLastSlotCarrying): Promise<{
+export async function handleAutomergeLabelChange(
+  opts: {
+    api: Partial<AutomergeApi>;
+    forgeKind: ForgeKind;
+    owner: string;
+    repo: string;
+    prNumber: number;
+    /**
+     * Branch that sources Jumi settings (the repository default branch).
+     * Required-check validation uses the PR's actual base branch read from the
+     * PR, never this ref.
+     */
+    baseBranch: string;
+    /** Explicit PR base for required-check validation; read from the PR when absent. */
+    prBaseBranch?: string;
+    automergeRepos: readonly string[] | undefined;
+    automergeEnabled?: boolean;
+    trustedSenderLogins?: readonly string[];
+    botUsername: string;
+    issueNumber?: number;
+    log?: (message: string) => void;
+    /**
+     * Durable-admission mode (issue #839): cancel branches return
+     * `cancel-deferred` without calling the forge; the leased drainer owns
+     * the actual cancellation. Scheduling is unchanged, and callers without
+     * this mode keep today's behavior.
+     */
+    deferCancel?: boolean;
+  } & ReviewLastSlotCarrying
+): Promise<{
   action:
     | "scheduled"
     | "cancelled"
@@ -2115,7 +2112,7 @@ export async function handleAutomergeLabelChange(opts: {
     issueNumber: opts.issueNumber,
     prLabels,
     log,
-    ...(opts.strictRefreshSlots ? { strictRefreshSlots: opts.strictRefreshSlots } : {}),
+    strictRefreshSlots: opts.strictRefreshSlots,
   });
   if (result.scheduled && hadRefused) {
     await postAutomergeNote(api, opts.owner, opts.repo, opts.prNumber, opts.botUsername, automergeScheduledNote());

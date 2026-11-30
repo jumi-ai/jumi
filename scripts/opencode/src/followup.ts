@@ -1933,6 +1933,9 @@ async function runMergeOnlyFollowUp(
           botUsername: opts.botUsername,
           log,
           pushConfirm: pushConfirmForJobOpts(opts as never),
+          strictRefreshSlots: (
+            opts as { strictRefreshSlots?: import("./automerge_review_last.ts").ReviewLastSlotStore }
+          ).strictRefreshSlots,
         });
       } catch (err) {
         const { errorMessage } = await import("./util/error.ts");
@@ -3915,6 +3918,9 @@ export async function implementFollowUp(
             botUsername: opts.botUsername,
             log,
             pushConfirm: pushConfirmForJobOpts(opts as never),
+            strictRefreshSlots: (
+              opts as { strictRefreshSlots?: import("./automerge_review_last.ts").ReviewLastSlotStore }
+            ).strictRefreshSlots,
           });
         } catch (err) {
           const remoteSha = await inspectMovedPrHead(loop, branch, attemptedHeadSha);

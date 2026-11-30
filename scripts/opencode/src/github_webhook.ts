@@ -942,6 +942,13 @@ export async function handleGithubWebhookEvent(
     }
     if (deps.worker && (action === "labeled" || action === "unlabeled")) {
       const admission = automergeAdmissionFor(deps.worker, rawBody, "github", delivery, opts);
+      let labelSlots: import("./strict_refresh_queue.ts").StrictRefreshSlotStore | undefined;
+      try {
+        const { strictSlotsFor } = await import("./strict_refresh_queue.ts");
+        labelSlots = strictSlotsFor(deps);
+      } catch {
+        labelSlots = undefined;
+      }
       try {
         const { tryHandleAutomergeLabelEvent } = await import("./automerge_webhook.ts");
         const automergeHandled = await tryHandleAutomergeLabelEvent({
@@ -955,6 +962,7 @@ export async function handleGithubWebhookEvent(
           api: deps.worker.api,
           log: logger,
           ...(admission ? { ...admission } : {}),
+          strictRefreshSlots: labelSlots,
         });
         if (automergeHandled.handled) return json(202, { queued: false, reason: automergeHandled.reason });
       } catch (err) {
