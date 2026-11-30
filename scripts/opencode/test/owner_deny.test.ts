@@ -7,7 +7,7 @@ import {
   isOwnerDenied,
   loadOwnerState,
   ownerDenialReason,
-} from "../src/owner_settings.ts";
+} from "../src/owner_denial.ts";
 import type { CheckPayload } from "../src/ports.ts";
 import { reviewPullRequest } from "../src/review.ts";
 import { makeReviewApi } from "./fakes/forge.ts";

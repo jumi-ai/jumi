@@ -1018,7 +1018,7 @@ export async function implementConflict(opts: ImplementOptions): Promise<Conflic
   // Owner file denies before any runner starts, push, or hold release.
   // One idempotent note where the job was started; retries do not repeat.
   {
-    const { isOwnerDenied, loadOwnerState, ownerDenialReason } = await import("./owner_settings.ts");
+    const { isOwnerDenied, loadOwnerState, ownerDenialReason } = await import("./owner_denial.ts");
     const { upsertWorkerComment } = await import("./gitea_issues.ts");
     let denied: string | undefined;
     try {

@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { settleFollowUpHold } from "../src/hold_settlement.ts";
 import { implementIssue } from "../src/implement.ts";
-import { isOwnerDenied, loadOwnerState } from "../src/owner_settings.ts";
+import { isOwnerDenied, loadOwnerState } from "../src/owner_denial.ts";
 import type { CheckPayload } from "../src/ports.ts";
 import { reviewPullRequest } from "../src/review.ts";
 import { makeReviewApi } from "./fakes/forge.ts";

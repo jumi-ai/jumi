@@ -287,7 +287,7 @@ export async function settleFollowUpHold(opts: SettleFollowUpHoldOpts): Promise<
   // path that would use default settings. Keep (do not post success) when
   // the owner file is invalid, unreadable, or missing for a required owner.
   try {
-    const { isOwnerDenied, loadOwnerState, ownerDenialReason } = await import("./owner_settings.ts");
+    const { isOwnerDenied, loadOwnerState, ownerDenialReason } = await import("./owner_denial.ts");
     try {
       const ownerState = await loadOwnerState(opts.api, opts.owner, log);
       if (isOwnerDenied(ownerState)) {
