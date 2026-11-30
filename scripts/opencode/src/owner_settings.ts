@@ -43,8 +43,9 @@ export const OWNER_SETTINGS_REPOS: readonly string[] = [OWNER_SETTINGS_REPO, OWN
 export const OWNER_SETTINGS_PATH = REPO_SETTINGS_PATH;
 
 import { isOwnerRequired, normalizeRequiredOwners, parseRequiredOwners } from "./owner_required.ts";
-export { isOwnerRequired, normalizeRequiredOwners, OWNER_REQUIRED_ENV, parseRequiredOwners } from "./owner_required.ts";
+
 export type { OwnerPolicy } from "./owner_required.ts";
+export { isOwnerRequired, normalizeRequiredOwners, OWNER_REQUIRED_ENV, parseRequiredOwners } from "./owner_required.ts";
 
 /** Keys the owner file may not set: they describe one codebase, plus the repository-only additions key. Single source of truth in `repo_settings_trust.ts`. */
 import { OWNER_DISALLOWED_KEYS } from "./repo_settings_trust.ts";
