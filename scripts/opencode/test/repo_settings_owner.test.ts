@@ -88,7 +88,13 @@ const examples: Record<string, { yaml: string; check: (s: any) => boolean }> = {
   worker_review_rules: { yaml: "worker_review_rules: false\n", check: (s) => s.workerReviewRules === false },
 };
 
-const repoOnlyKeys = new Set(["setup", "verify", "conflict_regenerate", "review_exclude", "additional_trusted_senders"]);
+const repoOnlyKeys = new Set([
+  "setup",
+  "verify",
+  "conflict_regenerate",
+  "review_exclude",
+  "additional_trusted_senders",
+]);
 
 describe("owner inheritance registry", () => {
   test("every registry key is covered", () => {
