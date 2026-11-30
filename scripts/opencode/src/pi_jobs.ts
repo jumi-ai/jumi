@@ -97,9 +97,14 @@ import type { ConflictResult } from "./conflict.ts";
 import type { FollowUpResult } from "./followup.ts";
 import { upsertWorkerComment } from "./gitea_issues.ts";
 import type { ImplementResult } from "./implement.ts";
-import { PR_DESCRIPTION_FILE, resolveWorkerPrBody, workerPublishSecrets, wrapJumiPrBody } from "./implement.ts";
+import { PR_DESCRIPTION_FILE, type RemainingItem, resolveWorkerPrBody, workerPublishSecrets } from "./implement.ts";
 import { pullAuthorCanPush } from "./permissions.ts";
-import { preparePiWorkerPrSeed, refreshPiWorkerPrBody } from "./pi_pr_body.ts";
+import {
+  buildPiFirstPrBody,
+  loadPiImplementClosingKeyword,
+  preparePiWorkerPrSeed,
+  refreshPiWorkerPrBody,
+} from "./pi_pr_body.ts";
 import { runPiReviewAttempt } from "./pi_review.ts";
 import { loadPiReviewBaseInstructions } from "./pi_review_instructions.ts";
 import { type PiWorkerIntent, runPiWorkerAttempt } from "./pi_worker.ts";
@@ -1447,7 +1452,7 @@ export async function runPiWorkerJob(
       // Production release from the same worktree the session edited.
       const prBody = store.getPrBody() ?? store.getHandoff() ?? `Pi ${opts.kind} for #${opts.issueNumber}.`;
       result = await publishPiWorkerRelease(
-        { ...opts, savePi, stamp, hopRoute: hop.route, log, prBody },
+        { ...opts, savePi, stamp, hopRoute: hop.route, log, prBody, prRemaining: store.getPrRemaining() },
         release!,
         workdir
       );
@@ -1579,6 +1584,8 @@ async function publishPiWorkerRelease(
     hopRoute: PiResolvedRoute;
     log: (message: string) => void;
     prBody: string;
+    prRemaining?: readonly RemainingItem[] | null | undefined;
+    closingKeyword?: string;
   },
   release: PiWorkerCheckout,
   workdir: string
@@ -1684,13 +1691,43 @@ async function publishPiWorkerRelease(
   if (!opts.seams?.skipPush) {
     await run(["push", "origin", release.branch], workdir);
   }
-  const body = wrapJumiPrBody(opts.prBody);
+  let firstClosingKeyword = opts.closingKeyword;
+  let firstDefaultBranch = opts.defaultBranch;
+  if (opts.kind === "implement") {
+    if (firstDefaultBranch === undefined) {
+      try {
+        firstDefaultBranch = (await (opts.api as IssueApi).getRepo(opts.owner, opts.repo)).default_branch;
+      } catch {
+        firstDefaultBranch = undefined;
+      }
+    }
+    if (firstClosingKeyword === undefined && firstDefaultBranch !== undefined) {
+      firstClosingKeyword = await loadPiImplementClosingKeyword({
+        api: opts.api,
+        owner: opts.owner,
+        repo: opts.repo,
+        defaultBranch: firstDefaultBranch,
+        log: opts.log,
+      });
+    }
+  }
+  const body =
+    opts.kind === "implement"
+      ? buildPiFirstPrBody({
+          issueNumber: opts.issueNumber,
+          description: opts.prBody,
+          remaining: opts.prRemaining,
+          runner: { type: "pi", model: opts.hopRoute.name },
+          secrets: workerPublishSecrets(opts.config.giteaToken, []),
+          ...(firstClosingKeyword !== undefined ? { closingKeyword: firstClosingKeyword } : {}),
+        })
+      : opts.prBody;
   if (opts.kind === "implement") {
     const pr = await (opts.api as IssueApi).createPullRequest(opts.owner, opts.repo, {
       title: opts.title?.trim() || `jumi pi implement #${opts.issueNumber}`,
       body,
       head: release.branch,
-      base: opts.defaultBranch ?? (await (opts.api as IssueApi).getRepo(opts.owner, opts.repo)).default_branch,
+      base: firstDefaultBranch ?? (await (opts.api as IssueApi).getRepo(opts.owner, opts.repo)).default_branch,
     });
     await opts.savePi({
       kind: "markdown",
