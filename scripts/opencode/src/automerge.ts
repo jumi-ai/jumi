@@ -1458,12 +1458,13 @@ export async function ensureAutomergeAfterPush(input: RestoreAutomergeInput): Pr
   // further forge calls.
   if (forgeCapabilities(input.forgeKind).readableAutoMergeSchedule && !input.wasScheduled) return;
   const files = await loadPrFiles(noteApi, input.owner, input.repo, input.prNumber, log);
-  // Unreadable pull files fail closed (no restore), but a blocked or
-  // policy-gated pull must still cancel on the next event: cancel when the
-  // owner gate is opted in, and leave the one owner-denial note when blocked.
+  // Unreadable pull files fail closed (no restore), but a blocked pull
+  // must still cancel on the next event with the one owner-denial note, and
+  // any other opted-in pull still cancels so an unreadable file list keeps
+  // no schedule. The label gate runs first so a blocked pull cancels exactly
+  // once (inside the gate); otherwise the unreadable-files cancel applies.
   if (files === undefined) {
-    await cancelForUnreadableFilesWhenOptedIn(noteApi, input.owner, input.repo, input.prNumber, input, log);
-    await applyLabelOwnerGate({
+    const labelGate = await applyLabelOwnerGate({
       api: noteApi,
       owner: input.owner,
       repo: input.repo,
@@ -1473,6 +1474,9 @@ export async function ensureAutomergeAfterPush(input: RestoreAutomergeInput): Pr
       deferCancel: true,
       log,
     });
+    if (!labelGate) {
+      await cancelForUnreadableFilesWhenOptedIn(noteApi, input.owner, input.repo, input.prNumber, input, log);
+    }
     return;
   }
   if (

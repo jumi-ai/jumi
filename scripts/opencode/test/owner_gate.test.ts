@@ -435,6 +435,63 @@ describe("owner settings denial (#1028)", () => {
     expect(fake.cancelCalls.length).toBeGreaterThan(before);
   });
 
+  test("restore path cancels a blocked pull even when PR files are unreadable", async () => {
+    const fake = makeRecordingForge({ ownerContent: INVALID_OWNER, prFilesThrows: true });
+    const load = await loadOwnerSettings(fake.api, "acme");
+    expect(load.state).toBe("invalid");
+    const scheduleApi = {
+      ...fake.api,
+      getRepo: async () => ({ default_branch: "main" }),
+      getRepoFile: async (_owner: string, repo: string, _p: string, _r: string) => {
+        if (repo === ".jumi" || repo === "jumi-config") return { found: true, content: INVALID_OWNER };
+        return { found: true, content: "automerge: true\n" };
+      },
+    };
+    const restoreInput = {
+      api: scheduleApi,
+      forgeKind: "gitea" as const,
+      owner: "acme",
+      repo: "demo",
+      prNumber: 81,
+      wasScheduled: true,
+      automergeRepos: ["acme/demo"],
+      botUsername: "jumi",
+      ownerLoad: load,
+      ownerRequired: false,
+    };
+    await ensureAutomergeAfterPush(restoreInput);
+    // Exactly one cancel; one generic note naming the file and state only.
+    expect(fake.cancelCalls).toEqual(["acme/demo#81"]);
+    expect(fake.notes.length).toBe(1);
+    expect(fake.notes[0]).toContain('owner settings file "acme/.jumi/.jumi.yml" is invalid');
+    expect(fake.notes[0]).toContain(OWNER_NOTE_MARKER);
+    expect(fake.notes[0]).not.toContain("unknown_key");
+    // The next event retries the cancel but adds no second note.
+    await ensureAutomergeAfterPush(restoreInput);
+    expect(fake.cancelCalls).toEqual(["acme/demo#81", "acme/demo#81"]);
+    expect(fake.notes.length).toBe(1);
+  });
+
+  test("restore path cancels for unreadable PR files with a valid owner and no owner note", async () => {
+    const fake = makeRecordingForge({ ownerContent: VALID_OWNER, prFilesThrows: true });
+    const load = await loadOwnerSettings(fake.api, "acme");
+    expect(load.state).toBe("valid");
+    await ensureAutomergeAfterPush({
+      api: fake.api,
+      forgeKind: "gitea",
+      owner: "acme",
+      repo: "demo",
+      prNumber: 82,
+      wasScheduled: true,
+      automergeRepos: ["acme/demo"],
+      botUsername: "jumi",
+      ownerLoad: load,
+      ownerRequired: false,
+    });
+    expect(fake.cancelCalls).toEqual(["acme/demo#82"]);
+    expect(fake.notes).toEqual([]);
+  });
+
   test("unrelated webhooks get no comment", async () => {
     const fake = makeRecordingForge({ ownerContent: INVALID_OWNER });
     // No admission call happens for unrelated events, so no note.

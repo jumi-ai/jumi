@@ -206,7 +206,7 @@ export function isOwnerBlocked(load: OwnerLoad, required: boolean): boolean {
 /** Human cause for the denial note. Names only the owner file and state.
  * Raw read/parse detail (`load.error`, which may carry forge request text
  * including URLs) never goes to the forge; it stays in logs. */
-export function ownerDenialCause(owner: string, load: OwnerLoad, required: boolean): string {
+function ownerDenialCause(owner: string, load: OwnerLoad, required: boolean): string {
   const display = ownerDisplayName(owner, load.ownerRepo ?? OWNER_SETTINGS_REPO);
   if (load.state === "invalid") {
     return `owner settings file "${display}" is invalid`;
