@@ -409,6 +409,8 @@ export interface ImplementOptions extends PickupPolicy {
   trustedSenderLogins?: readonly string[];
   /** Opt-in logins whose open `❓` questions count as follow-up feedback. */
   blockingQuestionAuthors?: readonly string[];
+  /** Owners that must have a readable `<owner>/jumi-config` `.jumi.yml`. Unset means none. */
+  configRequiredOwners?: readonly string[] | undefined | null;
   /**
    * Opt-in `owner/repo` narrowing list (also `owner` for a whole owner, `*`
    * for every repository) for forge-native auto-merge on pull requests Jumi
