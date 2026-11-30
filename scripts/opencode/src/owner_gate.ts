@@ -119,9 +119,7 @@ export async function loadOwnerSettings(
   for (const candidate of candidates) {
     let branch: string | undefined;
     try {
-      const info = await withOwnerRetry(() =>
-        (api.getRepo as NonNullable<OwnerFileApi["getRepo"]>)(owner, candidate)
-      );
+      const info = await withOwnerRetry(() => (api.getRepo as NonNullable<OwnerFileApi["getRepo"]>)(owner, candidate));
       branch = info?.default_branch?.trim() ? (info.default_branch as string).trim() : undefined;
     } catch (err) {
       if (isNotFoundError(err)) continue;
@@ -237,7 +235,6 @@ export async function postOwnerDenialNoteOnce(
   log?: (message: string) => void
 ): Promise<{ posted: boolean }> {
   if (!api) return { posted: false };
-  const full = `${body}\n${OWNER_NOTE_MARKER}`;
   try {
     if (typeof api.findStickyIssueComment === "function") {
       const existing = await api.findStickyIssueComment(owner, repo, index, botUsername, OWNER_NOTE_MARKER);
