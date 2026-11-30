@@ -153,7 +153,8 @@ export function parseAndMergeOwnerRepoTexts(
   let ownerPresent: Set<string> | undefined;
   if (!ownerMissing) {
     const rawParsed = parseYamlRecord(ownerText as string);
-    if (!rawParsed.ok) return { ok: false, error: `owner file "${OWNER_SETTINGS_PATH}" is invalid: ${rawParsed.error}` };
+    if (!rawParsed.ok)
+      return { ok: false, error: `owner file "${OWNER_SETTINGS_PATH}" is invalid: ${rawParsed.error}` };
     ownerRaw = rawParsed.record;
     ownerPresent = presentTopKeys(ownerRaw);
     const bad = firstRepoOnlyKeyPresent(ownerPresent);
@@ -434,18 +435,19 @@ export async function loadRepoSettings(
   if (repoMissing && ownerText === undefined) return { state: "missing" };
   const merged = parseAndMergeOwnerRepoTexts(ownerText, repoMissing ? undefined : (repoText as string));
   if (!merged.ok) {
-    // An invalid owner file is ignored (the repository file applies alone)
-    // so one owner typo never widens a repository's own restrictions via
-    // the permissive invalid fallbacks (`repoMode` full, deployer trust).
-    // A merged cross-field collision from two individually valid files
-    // stays invalid, per the spec. Only fall back while the repository file
-    // is present and valid on its own; with no repository file the owner
-    // error still surfaces as invalid.
+    // An invalid owner file is ignored entirely (the repository file
+    // applies alone, valid or invalid with its own error) so one owner
+    // typo never widens a repository's own restrictions via the permissive
+    // invalid fallbacks (`repoMode` full, deployer trust): the outcome
+    // matches having no owner file. A merged cross-field collision from
+    // two individually valid files stays invalid, per the spec. With no
+    // repository file the owner error still surfaces as invalid (deny).
     if (ownerText !== undefined && !repoMissing) {
       const ownerAlone = parseAndMergeOwnerRepoTexts(ownerText, undefined);
       if (!ownerAlone.ok) {
         const repoAlone = parseAndMergeOwnerRepoTexts(undefined, repoText as string);
         if (repoAlone.ok) return { state: "valid", ...repoAlone.settings };
+        return { state: "invalid", error: repoAlone.error };
       }
     }
     return { state: "invalid", error: merged.error };

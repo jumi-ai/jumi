@@ -489,7 +489,8 @@ describe("strict ignore-conflicts guard", () => {
       listPullCommits: async () => [foreignCommit],
       getRepo: async () => ({ default_branch: "main" }),
       getRepoFile: async (_o: string, r: string) => {
-        if (r === "jumi-config" || r === ".jumi") return { found: true, content: "ignore_conflicts_label: owner-paused\n" };
+        if (r === "jumi-config" || r === ".jumi")
+          return { found: true, content: "ignore_conflicts_label: owner-paused\n" };
         return { found: false };
       },
     } as never;

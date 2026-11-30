@@ -217,9 +217,15 @@ describe("owner inheritance registry", () => {
     expect(load.state).toBe("invalid");
     if (load.state === "invalid") {
       expect(load.error).toContain("owner file");
-      const { repoMode, effectiveTrustedSenderLogins } = await import("../src/repo_settings.ts");
+      const { loadEffectiveTrustedSenderLogins, loadRepoMode, repoMode, effectiveTrustedSenderLogins } = await import(
+        "../src/repo_settings.ts"
+      );
       expect(repoMode(load)).toBe("off");
       expect(effectiveTrustedSenderLogins(["alice", "bob"], load)).toEqual([]);
+      // Loader-level paths deny too: an owner collision must not re-enable
+      // the repository's `mode: off` or widen its narrow trust list.
+      expect(await loadRepoMode(api as any, "o", "r", "main")).toBe("off");
+      expect(await loadEffectiveTrustedSenderLogins(api as any, "o", "r", "main", ["alice", "bob"])).toEqual([]);
     }
   });
 
@@ -379,6 +385,36 @@ describe("owner inheritance registry", () => {
       const { repoMode, effectiveTrustedSenderLogins } = await import("../src/repo_settings.ts");
       expect(repoMode(load)).toBe("off");
       expect(effectiveTrustedSenderLogins(["alice", "bob"], load)).toEqual(["alice"]);
+    }
+  });
+
+  test("invalid owner and invalid repository surfaces the repository error", async () => {
+    const api = {
+      getRepo: async () => ({ default_branch: "main" }),
+      getRepoFile: async (_o: string, r: string) => {
+        if (r === "jumi-config") return { found: true, content: "mode: bogus\n" };
+        return { found: true, content: "trusted_senders: nope\n" };
+      },
+    };
+    // The pure merge still reports the owner error (validation is not skipped).
+    expect(parseAndMergeOwnerRepoTexts("mode: bogus\n", "trusted_senders: nope\n").ok).toBe(false);
+    // The runtime load ignores the invalid owner file: the repository
+    // file's own error surfaces, so loaders fail open exactly as if there
+    // were no owner file (no deny, no widening).
+    const load = await loadRepoSettings(api as any, "o", "r", "main");
+    expect(load.state).toBe("invalid");
+    if (load.state === "invalid") {
+      expect(load.error).not.toContain("owner file");
+      const { loadEffectiveTrustedSenderLogins, loadRepoMode, repoMode, effectiveTrustedSenderLogins } = await import(
+        "../src/repo_settings.ts"
+      );
+      expect(repoMode(load)).toBe("full");
+      expect(effectiveTrustedSenderLogins(["alice", "bob"], load)).toEqual(["alice", "bob"]);
+      expect(await loadRepoMode(api as any, "o", "r", "main")).toBe("full");
+      expect(await loadEffectiveTrustedSenderLogins(api as any, "o", "r", "main", ["alice", "bob"])).toEqual([
+        "alice",
+        "bob",
+      ]);
     }
   });
 

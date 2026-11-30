@@ -458,7 +458,9 @@ export function effectiveCiGateWait(load: RepoSettingsLoad): CiGateWait {
 /**
  * Load the mode at a default-branch ref. Missing, invalid, or unreadable
  * files fall back to `full` so one repository's file never changes another
- * repository. Never throws.
+ * repository. An invalid result that names the owner file denies instead
+ * (`off`), mirroring `repoMode`, so one owner typo or owner/repo label
+ * collision never re-enables work the repository turned off. Never throws.
  */
 export async function loadRepoMode(
   api: RepoSettingsFileApi,
@@ -477,6 +479,7 @@ export async function loadRepoMode(
   }
   if (settings.state === "invalid") {
     log?.(`mode settings invalid for ${owner}/${repo}@${defaultBranch}: ${settings.error}`);
+    if (settings.error.includes("owner file")) return "off";
     return "full";
   }
   return repoMode(settings);
@@ -486,7 +489,9 @@ export type RepoModeRepoApi = RepoSettingsFileApi;
 
 /**
  * Resolve the mode via the repository's default branch. Missing, invalid,
- * unreadable, or branchless repositories fall back to `full`. Never throws.
+ * unreadable, or branchless repositories fall back to `full`. An invalid
+ * result that names the owner file denies (`off`) via `loadRepoMode`.
+ * Never throws.
  */
 export async function resolveRepoMode(
   api: RepoModeRepoApi,
