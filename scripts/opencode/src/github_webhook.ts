@@ -301,6 +301,7 @@ export async function effectiveGithubPolicyForRepo(
           path: string,
           ref: string
         ) => Promise<{ found: boolean; content?: string }>;
+        getRepo?: (owner: string, repo: string) => Promise<{ default_branch?: string }>;
       }
     | undefined,
   owner: string,

@@ -644,7 +644,11 @@ async function resolveConflictRegenerateEntries(opts: {
         api: {
           getRepoFile: getFile.bind(opts.api),
           ...(typeof getRepo === "function" ? { getRepo: getRepo.bind(opts.api) } : {}),
-        }, owner: opts.owner, repo: opts.repo, ref: opts.defaultBranch },
+        },
+        owner: opts.owner,
+        repo: opts.repo,
+        ref: opts.defaultBranch,
+      },
       fallbackPolicyDeployment(),
       { onUnreadable: "throw" }
     );
