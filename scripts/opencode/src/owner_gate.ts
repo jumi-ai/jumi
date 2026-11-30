@@ -10,12 +10,7 @@
  */
 
 import { isNotFoundError } from "./forge_errors.ts";
-import {
-  OWNER_CONFIG_REPO,
-  OWNER_SETTINGS_PATH,
-  type OwnerFileApi,
-  type OwnerPolicy,
-} from "./owner_settings.ts";
+import { OWNER_CONFIG_REPO, OWNER_SETTINGS_PATH, type OwnerFileApi, type OwnerPolicy } from "./owner_settings.ts";
 import { parseRepoSettingsText } from "./repo_settings.ts";
 import { upsertStickyComment } from "./sticky_comment.ts";
 import { errorMessage } from "./util/error.ts";
@@ -497,4 +492,3 @@ export async function cancelOwnedScheduleForBlockedPull(
     return { cancelled: false, failed: true };
   }
 }
-
