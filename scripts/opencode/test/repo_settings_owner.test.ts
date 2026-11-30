@@ -299,11 +299,31 @@ describe("owner inheritance registry", () => {
       getRepo: async () => ({ default_branch: "main" }),
       getRepoFile: async () => ({ found: true, content: text }),
     };
-    const load = await loadRepoSettings(api as any, "o", "r", "main");
-    expect(load.state).toBe("invalid");
-    if (load.state === "invalid") expect(load.error).toContain("owner file");
+    // The pure merge still reports the owner error (validation is not skipped).
     const merged = parseAndMergeOwnerRepoTexts(text, text);
     expect(merged.ok).toBe(false);
+    // The runtime load ignores the invalid owner file so it never widens the
+    // repository's own restrictions: the repository file applies alone.
+    const load = await loadRepoSettings(api as any, "o", "r", "main");
+    expect(load.state).toBe("valid");
+    if (load.state === "valid") expect((load as any).setup?.run).toBe("make");
+  });
+
+  test("invalid owner file never widens the repository mode/trust", async () => {
+    const api = {
+      getRepo: async () => ({ default_branch: "main" }),
+      getRepoFile: async (_o: string, r: string) => {
+        if (r === "jumi-config") return { found: true, content: "not: [valid\n" };
+        return { found: true, content: "mode: off\ntrusted_senders:\n  - alice\n" };
+      },
+    };
+    const load = await loadRepoSettings(api as any, "o", "r", "main");
+    expect(load.state).toBe("valid");
+    if (load.state === "valid") {
+      const { repoMode, effectiveTrustedSenderLogins } = await import("../src/repo_settings.ts");
+      expect(repoMode(load)).toBe("off");
+      expect(effectiveTrustedSenderLogins(["alice", "bob"], load)).toEqual(["alice"]);
+    }
   });
 
   test("unreadable repository file keeps safeguards against contrary owner values", async () => {

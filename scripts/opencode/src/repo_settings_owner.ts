@@ -415,7 +415,10 @@ export async function loadRepoSettings(
       const ownerFile = await loadOwnerFileText(api, owner);
       if (ownerFile.state === "missing") throw err;
       const ownerParsed = parseAndMergeOwnerRepoTexts(ownerFile.text, undefined);
-      if (!ownerParsed.ok) return { state: "invalid", error: ownerParsed.error };
+      // An invalid owner file is ignored (never widens the repository's own
+      // restrictions via the invalid fallback): without a usable owner file
+      // there is nothing to fall back to, so the unreadable read fails.
+      if (!ownerParsed.ok) throw err;
       const guarded = applyUnreadableRepoSafeguards(ownerParsed.settings);
       return { state: "valid", ...guarded };
     }
@@ -430,6 +433,22 @@ export async function loadRepoSettings(
   const ownerText = ownerFile.state === "found" ? ownerFile.text : undefined;
   if (repoMissing && ownerText === undefined) return { state: "missing" };
   const merged = parseAndMergeOwnerRepoTexts(ownerText, repoMissing ? undefined : (repoText as string));
-  if (!merged.ok) return { state: "invalid", error: merged.error };
+  if (!merged.ok) {
+    // An invalid owner file is ignored (the repository file applies alone)
+    // so one owner typo never widens a repository's own restrictions via
+    // the permissive invalid fallbacks (`repoMode` full, deployer trust).
+    // A merged cross-field collision from two individually valid files
+    // stays invalid, per the spec. Only fall back while the repository file
+    // is present and valid on its own; with no repository file the owner
+    // error still surfaces as invalid.
+    if (ownerText !== undefined && !repoMissing) {
+      const ownerAlone = parseAndMergeOwnerRepoTexts(ownerText, undefined);
+      if (!ownerAlone.ok) {
+        const repoAlone = parseAndMergeOwnerRepoTexts(undefined, repoText as string);
+        if (repoAlone.ok) return { state: "valid", ...repoAlone.settings };
+      }
+    }
+    return { state: "invalid", error: merged.error };
+  }
   return { state: "valid", ...merged.settings };
 }
