@@ -653,6 +653,21 @@ export async function handleGithubWebhookEvent(
 
   if (event === "pull_request") {
     const action = peekWebhookAction(rawBody);
+    // A reopen/synchronize means the pull is open again: drop the closed
+    // marker for worker-only deploys where no review `enqueue` runs to
+    // clear it. Best-effort; the review enqueue below clears again when it
+    // runs, and the skip below still owns the response otherwise.
+    if (action && GITHUB_REVIEW_ACTIONS.has(action) && deps.worker?.sits?.clearPullClosed) {
+      try {
+        const payload = parsePullRequestPayload(rawBody);
+        const [reopenOwner, reopenRepo] = payload.repository.full_name.split("/");
+        if (reopenOwner && reopenRepo) {
+          await deps.worker.sits?.clearPullClosed?.(reopenOwner, reopenRepo, payload.pull_request.number).catch(() => undefined);
+        }
+      } catch {
+        // Best-effort marker clear only.
+      }
+    }
     if (action && GITHUB_REVIEW_ACTIONS.has(action) && deps.review) {
       try {
         const payload = parsePullRequestPayload(rawBody);

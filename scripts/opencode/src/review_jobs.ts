@@ -1785,6 +1785,13 @@ export class MemoryReviewJobStore implements ReviewJobStore {
   enqueueIssue(job: IssueJob): Promise<EnqueueResult> {
     return this.locked(async () => {
       assertValidIssueJobForEnqueue(job);
+      // A reopen means the pull is open again: drop the closed marker even
+      // when this enqueue dedupes (same SHA) or parks behind inflight work.
+      // Mirrors `enqueue` for review rows so worker-only follow-ups after a
+      // close→reopen cycle are not mis-settled as closed.
+      if (job.prNumber && isPullReopenAction(job.action)) {
+        await this.sits.clearPullClosed?.(job.owner, job.repo, job.prNumber);
+      }
       const key = workerJobKey(job);
       const kind = workerJobKind(job);
       const now = Date.now();
@@ -4906,6 +4913,17 @@ export class PgReviewJobStore implements ReviewJobStore {
     const kind = workerJobKind(job);
     let followUpSupersededCount = 0;
     const result = await this.sql.begin(async (tx) => {
+      // A reopen means the pull is open again: drop the closed marker even
+      // when this enqueue dedupes or parks behind inflight work. Mirrors
+      // the review `enqueue` reopen clear so worker-only follow-ups after a
+      // close→reopen cycle are not mis-settled as closed.
+      if (job.prNumber && isPullReopenAction(job.action)) {
+        await tx.unsafe(`DELETE FROM closed_pulls WHERE owner = $1 AND repo = $2 AND number = $3`, [
+          job.owner,
+          job.repo,
+          job.prNumber,
+        ]);
+      }
       if (isFollowUpKind(kind)) {
         if (job.prNumber) {
           const oldKeys = asRows<{ job_key: unknown }>(
