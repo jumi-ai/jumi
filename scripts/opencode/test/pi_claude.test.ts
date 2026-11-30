@@ -131,7 +131,7 @@ describe("pi claude route", () => {
     expect(routeSrc).not.toContain("PI_CLAUDE_PINNED_CLI");
     const probeSrc = await readFile(join(import.meta.dir, "..", "src", "pi_claude_probe.ts"), "utf8");
     expect(probeSrc).not.toContain("PI_CLAUDE_PINNED_CLI");
-    expect(probeSrc).toContain("resolvePiClaudeExpectedCliVersion");
+    expect(probeSrc).toContain("loadPiClaudeExpectedCliVersion");
     expect(probeSrc).toContain("isPiClaudeCliVersionMatch");
     expect(probeSrc).not.toContain("version.includes");
   });

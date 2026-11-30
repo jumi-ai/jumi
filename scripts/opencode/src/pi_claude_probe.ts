@@ -34,13 +34,12 @@ import {
   classifyPiClaudeError,
   hasPiClaudeUsage,
   isPiClaudeCliVersionMatch,
+  loadPiClaudeExpectedCliVersion,
   PI_CLAUDE_MODEL,
   PI_CLAUDE_PINNED_PI,
   PI_CLAUDE_ROUTE_NAME,
   PI_CLAUDE_VERSION_ENV_NAME,
-  parsePiClaudeExpectedCliVersionFile,
   piClaudeUsageFromPayload,
-  resolvePiClaudeExpectedCliVersion,
 } from "./pi_claude.ts";
 import { createGuardedPiBashTool, createGuardedPiReadTool, createPiReviewCustomTools } from "./pi_review.ts";
 import { ReviewVerdictStore } from "./review_verdict_store.ts";
@@ -508,46 +507,8 @@ async function main(): Promise<number> {
       let expected = "";
       let expectedError = "";
       try {
-        let fileValue: string | undefined;
-        const candidates = [
-          "/app/.gitea/tool-versions.env",
-          join(import.meta.dir, "..", "..", "..", ".gitea", "tool-versions.env"),
-        ];
-        for (const candidate of candidates) {
-          try {
-            const text = await readFile(candidate, "utf8");
-            const parsed = parsePiClaudeExpectedCliVersionFile(text);
-            if (parsed !== undefined) {
-              fileValue = parsed;
-              break;
-            }
-          } catch {
-            // Try the next candidate; a missing/unreadable copy is not the verdict.
-          }
-        }
-        // A file that exists but carries no valid pin still fails closed:
-        // fall back to checking the raw text so an invalid entry is not
-        // mistaken for a missing file.
-        if (fileValue === undefined) {
-          for (const candidate of candidates) {
-            try {
-              const text = await readFile(candidate, "utf8");
-              const direct = text
-                .split("\n")
-                .map((line) => line.trim())
-                .find((line) => !line.startsWith("#") && line.startsWith(`${PI_CLAUDE_VERSION_ENV_NAME}=`));
-              if (direct !== undefined) {
-                fileValue = direct.slice(direct.indexOf("=") + 1).trim();
-                break;
-              }
-            } catch {
-              // Already tried above; keep looking.
-            }
-          }
-        }
-        expected = resolvePiClaudeExpectedCliVersion({
+        expected = await loadPiClaudeExpectedCliVersion({
           envValue: process.env[PI_CLAUDE_VERSION_ENV_NAME],
-          fileValue,
         });
       } catch (err) {
         expectedError = errorMessage(err);

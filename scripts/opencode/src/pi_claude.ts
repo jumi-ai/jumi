@@ -32,87 +32,20 @@ export const PI_CLAUDE_PROVIDER = "claude-code" as const;
 export const PI_CLAUDE_ENDPOINT = "process://claude-code" as const;
 /** Binary reused from the pinned image install (no third image). */
 export const PI_CLAUDE_COMMAND = "claude" as const;
-/** Trusted build pin name: the canonical version lives in `.gitea/tool-versions.env`. */
-export const PI_CLAUDE_VERSION_ENV_NAME = "CLAUDE_VERSION" as const;
 /** Reviewed Pi SDK (mirrors `package.json` @earendil-works/pi-coding-agent). */
 export const PI_CLAUDE_PINNED_PI = "1.6.1" as const;
 
-const PI_CLAUDE_VERSION_RE = /^\d+\.\d+\.\d+$/;
-
-/** True when the value is a usable `CLAUDE_VERSION` pin (`X.Y.Z`). */
-export function isPiClaudeCliVersion(value: string | undefined | null): value is string {
-  return typeof value === "string" && PI_CLAUDE_VERSION_RE.test(value.trim());
-}
-
-/**
- * Extract the installed version from `claude --version` output.
- * Returns the full dotted version (for example `1.2.3` from
- * `1.2.3 (Claude Code)`); callers compare it for exact equality so a
- * different release never passes as a substring.
- */
-export function parsePiClaudeCliVersionOutput(output: string): string | undefined {
-  const match = output.match(/(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)/);
-  return match?.[1];
-}
-
-/**
- * Read `CLAUDE_VERSION` from `.gitea/tool-versions.env` text.
- * Returns undefined when the entry is missing or not a valid pin, so the
- * probe fails closed instead of comparing against a stale literal.
- */
-export function parsePiClaudeExpectedCliVersionFile(text: string): string | undefined {
-  for (const line of text.split("\n")) {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith("#")) continue;
-    const eq = trimmed.indexOf("=");
-    if (eq < 0) continue;
-    if (trimmed.slice(0, eq).trim() !== PI_CLAUDE_VERSION_ENV_NAME) continue;
-    const value = trimmed
-      .slice(eq + 1)
-      .trim()
-      .replace(/^["']|["']$/g, "");
-    return isPiClaudeCliVersion(value) ? value : undefined;
-  }
-  return undefined;
-}
-
-/**
- * Resolve the expected Claude CLI version from the trusted build/CI inputs.
- * Either side may be absent, but a present side must be a valid pin and both
- * present sides must agree; otherwise this throws so the probe fails closed.
- */
-export function resolvePiClaudeExpectedCliVersion(opts: {
-  envValue?: string | undefined;
-  fileValue?: string | undefined;
-}): string {
-  const envRaw = opts.envValue?.trim() ?? "";
-  const fileRaw = opts.fileValue?.trim() ?? "";
-  const envPresent = envRaw !== "";
-  const filePresent = fileRaw !== "";
-  if (envPresent && !isPiClaudeCliVersion(envRaw)) {
-    throw new Error(`pi-claude expected CLI version is invalid: ${JSON.stringify(opts.envValue)}`);
-  }
-  if (filePresent && !isPiClaudeCliVersion(fileRaw)) {
-    throw new Error(`pi-claude expected CLI version is invalid: ${JSON.stringify(opts.fileValue)}`);
-  }
-  if (envPresent && filePresent && envRaw !== fileRaw) {
-    throw new Error(
-      `pi-claude expected CLI version mismatch: env ${JSON.stringify(envRaw)} != file ${JSON.stringify(fileRaw)}`
-    );
-  }
-  const expected = envPresent ? envRaw : fileRaw;
-  if (!isPiClaudeCliVersion(expected)) {
-    throw new Error("pi-claude expected CLI version is missing (CLAUDE_VERSION in .gitea/tool-versions.env)");
-  }
-  return expected;
-}
-
-/** Exact identity check: the installed binary must report exactly the expected pin. */
-export function isPiClaudeCliVersionMatch(actualOutput: string, expected: string): boolean {
-  if (!isPiClaudeCliVersion(expected)) return false;
-  const actual = parsePiClaudeCliVersionOutput(actualOutput);
-  return actual === expected.trim();
-}
+// Expected CLI pin lives in `pi_claude_cli_pin.ts` so a CLI-only bump needs
+// no hand edit here: re-export the helpers for the existing import paths.
+export {
+  isPiClaudeCliVersion,
+  isPiClaudeCliVersionMatch,
+  loadPiClaudeExpectedCliVersion,
+  PI_CLAUDE_VERSION_ENV_NAME,
+  parsePiClaudeCliVersionOutput,
+  parsePiClaudeExpectedCliVersionFile,
+  resolvePiClaudeExpectedCliVersion,
+} from "./pi_claude_cli_pin.ts";
 
 /** Production profile: subscription payer, public scope only, no value. */
 export const PI_CLAUDE_PROFILE: PiProfileDefinition = {
