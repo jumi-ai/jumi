@@ -253,7 +253,7 @@ export async function applyScheduleOwnerGate(opts: {
 }
 
 /** Restore-path gate with the owner note handled; true means the caller returns. */
-export async function applyRestoreOwnerGate(opts: {
+async function applyRestoreOwnerGate(opts: {
   api: GateApi;
   owner: string;
   repo: string;
@@ -276,6 +276,45 @@ export async function applyRestoreOwnerGate(opts: {
       opts.log
     );
   return true;
+}
+
+/** Restore-path file gates (unreadable files plus the owner restore gate). With unreadable pull files Jumi restores nothing, but a blocked pull still cancels on the next event with the one owner-denial note, and any other opted-in pull still cancels so an unreadable file list keeps no schedule. The label gate runs first so a blocked pull cancels exactly once (inside the gate); otherwise the unreadable-files cancel applies. With readable files the owner restore gate applies. Returns true when the caller must return without restoring. Never throws. */
+export async function applyRestoreFileGates(opts: {
+  api: GateApi;
+  owner: string;
+  repo: string;
+  prNumber: number;
+  botUsername: string;
+  files: ReadonlyArray<{ filename: string; previous_filename?: string; status?: string }> | undefined;
+  gate: GateInput;
+  log?: (message: string) => void;
+}): Promise<boolean> {
+  if (opts.files === undefined) {
+    const labelGate = await applyLabelOwnerGate({
+      api: opts.api,
+      owner: opts.owner,
+      repo: opts.repo,
+      prNumber: opts.prNumber,
+      botUsername: opts.botUsername,
+      gate: opts.gate,
+      deferCancel: true,
+      log: opts.log,
+    });
+    if (!labelGate) {
+      await cancelForUnreadableFilesWhenOptedIn(opts.api, opts.owner, opts.repo, opts.prNumber, opts.gate, opts.log);
+    }
+    return true;
+  }
+  return applyRestoreOwnerGate({
+    api: opts.api,
+    owner: opts.owner,
+    repo: opts.repo,
+    prNumber: opts.prNumber,
+    botUsername: opts.botUsername,
+    files: opts.files,
+    gate: opts.gate,
+    log: opts.log,
+  });
 }
 
 /** Label-path gate with note + cancel handled; null means not denied. */

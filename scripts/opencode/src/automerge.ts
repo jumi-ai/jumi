@@ -15,7 +15,7 @@ import type { ForgeKind } from "./forge.ts";
 import { forgeCapabilities } from "./forge_capabilities.ts";
 import {
   applyLabelOwnerGate,
-  applyRestoreOwnerGate,
+  applyRestoreFileGates,
   applyScheduleOwnerGate,
   cancelForUnreadableFilesWhenOptedIn,
 } from "./owner_automerge.ts";
@@ -1458,41 +1458,22 @@ export async function ensureAutomergeAfterPush(input: RestoreAutomergeInput): Pr
   // further forge calls.
   if (forgeCapabilities(input.forgeKind).readableAutoMergeSchedule && !input.wasScheduled) return;
   const files = await loadPrFiles(noteApi, input.owner, input.repo, input.prNumber, log);
-  // Unreadable pull files fail closed (no restore), but a blocked pull
-  // must still cancel on the next event with the one owner-denial note, and
-  // any other opted-in pull still cancels so an unreadable file list keeps
-  // no schedule. The label gate runs first so a blocked pull cancels exactly
-  // once (inside the gate); otherwise the unreadable-files cancel applies.
-  if (files === undefined) {
-    const labelGate = await applyLabelOwnerGate({
-      api: noteApi,
-      owner: input.owner,
-      repo: input.repo,
-      prNumber: input.prNumber,
-      botUsername: input.botUsername,
-      gate: input,
-      deferCancel: true,
-      log,
-    });
-    if (!labelGate) {
-      await cancelForUnreadableFilesWhenOptedIn(noteApi, input.owner, input.repo, input.prNumber, input, log);
-    }
-    return;
-  }
   if (
-    await applyRestoreOwnerGate({
+    await applyRestoreFileGates({
       api: noteApi,
       owner: input.owner,
       repo: input.repo,
       prNumber: input.prNumber,
       botUsername: input.botUsername,
-      files: files as Array<{ filename: string; previous_filename?: string }>,
+      files: files as Array<{ filename: string; previous_filename?: string }> | undefined,
       gate: input,
       log,
     })
   )
     return;
-  if (prTouchesRepoSettings(files)) {
+  // `applyRestoreFileGates` above returns true for unreadable files, so
+  // `files` is defined from here on.
+  if (prTouchesRepoSettings(files as Array<{ filename: string; previous_filename?: string }>)) {
     if (forgeCapabilities(input.forgeKind).readableAutoMergeSchedule) {
       await cancelAutomergeSchedule(noteApi, input.forgeKind, input.owner, input.repo, input.prNumber, log);
       await postAutomergeNote(
@@ -1567,7 +1548,7 @@ export async function ensureAutomergeAfterPush(input: RestoreAutomergeInput): Pr
     }
     if (settings.state === "invalid") return;
     const names = resolveLabelNames(settings);
-    const excluded = excludedFilenames(files, settings);
+    const excluded = excludedFilenames(files as Array<{ filename: string; previous_filename?: string }>, settings);
     if (excluded.length > 0) {
       const cancelled = await cancelAutomergeSchedule(
         noteApi,
@@ -1748,7 +1729,7 @@ export async function ensureAutomergeAfterPush(input: RestoreAutomergeInput): Pr
   // fast path so a kept schedule is still cancelled; a later push that
   // removes those files sees `wasScheduled: false` and stays silent, so a
   // person merges.
-  const excluded = excludedFilenames(files, settings);
+  const excluded = excludedFilenames(files as Array<{ filename: string; previous_filename?: string }>, settings);
   if (excluded.length > 0) {
     log(
       `automerge cancelled for ${input.owner}/${input.repo}#${input.prNumber}: ${excluded.length} file(s) left out of review`

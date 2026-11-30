@@ -183,13 +183,18 @@ describe("owner settings denial (#1028)", () => {
       expect(fake.collaboratorCalls).toEqual([]);
       expect(fake.notes.length).toBe(1);
       expect(fake.notes[0]).toContain("acme/.jumi/.jumi.yml");
+      expect(fake.notes[0]).toContain("is invalid");
+      // Raw parser detail never reaches the forge; it stays in logs.
+      expect(fake.notes[0]).not.toContain("unknown_key");
+      expect(logs.join("\n")).toContain("unknown_key");
       void forge;
     });
 
     test(`[${forge}] unreadable owner refuses with one note`, async () => {
       const fake = makeRecordingForge({ ownerThrows: unreadableError() });
       const queue = fakeQueue();
-      const load = await loadOwnerSettings(fake.api, "acme");
+      const logs: string[] = [];
+      const load = await loadOwnerSettings(fake.api, "acme", { log: (m) => logs.push(m) });
       expect(load.state).toBe("unreadable");
       const first = await admitWithOwnerGate({
         api: fake.api,
@@ -224,6 +229,10 @@ describe("owner settings denial (#1028)", () => {
       expect(fake.collaboratorCalls).toEqual([]);
       expect(fake.notes.length).toBe(1);
       expect(fake.notes[0]).toContain("could not be read");
+      // Raw forge error text (URL, status, body) never reaches the forge.
+      expect(fake.notes[0]).not.toContain("example.test");
+      expect(fake.notes[0]).not.toContain("\u2192");
+      expect(logs.join("\n")).toContain("example.test");
       void forge;
     });
 
