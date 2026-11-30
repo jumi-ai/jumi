@@ -11,13 +11,12 @@ import {
   cancelOwnedScheduleForBlockedPull,
   decideOwnerAutomergeGate,
   isOwnerConfigRepo,
-  isOwnerRequired,
   loadOwnerSettings,
   type OwnerLoad,
-  type OwnerPolicy,
   ownerDenialLogCause,
   postOwnerDenialNoteOnce,
-} from "./owner_settings.ts";
+} from "./owner_gate.ts";
+import { isOwnerRequired, type OwnerPolicy } from "./owner_settings.ts";
 import { REPO_SETTINGS_PATH } from "./repo_settings.ts";
 
 type GateApi = {

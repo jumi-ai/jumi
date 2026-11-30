@@ -193,7 +193,7 @@ export interface TakeoverInput {
   hasTrustedSenders?: (logins: readonly string[] | undefined) => boolean;
   log?: (message: string) => void;
   /** Pre-resolved owner file state. When absent it is loaded (never throws). */
-  ownerLoad?: import("./owner_settings.ts").OwnerLoad;
+  ownerLoad?: import("./owner_gate.ts").OwnerLoad;
   /** Whether a missing owner file blocks. Defaults to false (missing changes nothing). */
   ownerRequired?: boolean;
   ownerPolicy?: import("./owner_settings.ts").OwnerPolicy;
@@ -348,14 +348,15 @@ export async function maybeTakeoverPr(input: TakeoverInput): Promise<TakeoverOut
   // owner) refuses the takeover with one note and no marker, and the
   // collaborator lookup is never used as a fallback.
   {
-    const { decideOwnerAdmission, isOwnerRequired, loadOwnerSettings, postOwnerDenialNoteOnce } = await import(
-      "./owner_settings.ts"
+    const { decideOwnerAdmission, loadOwnerSettings, postOwnerDenialNoteOnce } = await import(
+      "./owner_gate.ts"
     );
+    const { isOwnerRequired } = await import("./owner_settings.ts");
     const ownerLoad = input.ownerLoad ?? (await loadOwnerSettings(input.api, input.owner, { log }));
     const required =
       input.ownerRequired ?? (input.ownerPolicy ? isOwnerRequired(input.owner, input.ownerPolicy) : false);
     if (decideOwnerAdmission(input.owner, ownerLoad, required).denied) {
-      const { ownerDenialNoteBody, ownerDenialLogCause } = await import("./owner_settings.ts");
+      const { ownerDenialNoteBody, ownerDenialLogCause } = await import("./owner_gate.ts");
       const body = ownerDenialNoteBody(input.owner, ownerLoad, required);
       log(
         `takeover owner denied for ${input.owner}/${input.repo}#${input.prNumber}: ${ownerDenialLogCause(input.owner, ownerLoad, required)}`

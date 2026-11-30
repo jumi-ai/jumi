@@ -9,12 +9,12 @@ import {
   decidePolicyFilePull,
   isOwnerBlocked,
   isOwnerConfigRepo,
-  isOwnerRequired,
   loadOwnerSettings,
   OWNER_NOTE_MARKER,
   postOwnerDenialNoteOnce,
   pullTouchesOwnerPolicyFile,
-} from "../src/owner_settings.ts";
+} from "../src/owner_gate.ts";
+import { isOwnerRequired } from "../src/owner_settings.ts";
 import { maybeTakeoverPr } from "../src/takeover.ts";
 
 function notFoundError(): Error {

@@ -19,7 +19,7 @@ import {
   applyScheduleOwnerGate,
   cancelForUnreadableFilesWhenOptedIn,
 } from "./owner_automerge.ts";
-import { type OwnerGateInput, ownerGateFields } from "./owner_settings.ts";
+import { type OwnerGateInput, ownerGateFields } from "./owner_gate.ts";
 import { senderCanSteer } from "./permissions.ts";
 import type { Forge, IssueTimelineEvent } from "./ports.ts";
 import { discardPushObligationAfterFailedPush, recordPushObligationBeforePush } from "./push_confirm.ts";
