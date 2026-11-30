@@ -17,11 +17,7 @@
  */
 
 import { logDiagnostic } from "./diagnostics.ts";
-import {
-  isOwnerFileUnreadableError,
-  loadRepoSettings,
-  type RepoSettingsFileApi,
-} from "./repo_settings_owner.ts";
+import { isOwnerFileUnreadableError, loadRepoSettings, type RepoSettingsFileApi } from "./repo_settings_owner.ts";
 import { REPO_SETTINGS_PATH, type RepoSettingsLoad } from "./repo_settings_registry.ts";
 import {
   type CiGateWait,
@@ -128,9 +124,22 @@ export async function loadSettingsSnapshot(
   }
 }
 
-/** Fail-open load for `effective*` derivation: threw/no-branch behave as missing. */
+/**
+ * Fail-open load for `effective*` derivation: threw/no-branch behave as missing,
+ * except an owner-file lookup error (forge error resolving/reading
+ * `<owner>/jumi-config`, not a 404), which denies instead (an owner-named
+ * invalid load: `mode` reads as `off`, `trusted_senders` admits nobody) so a
+ * 500/429 never widens access by dropping owner narrowing.
+ */
 export function failOpenLoadFromSnapshot(snapshot: SettingsSnapshot): RepoSettingsLoad {
   if (snapshot.state === "loaded") return snapshot.load;
+  if (snapshot.state === "threw" && isOwnerFileUnreadableError(snapshot.error)) {
+    const message = errorMessage(snapshot.error);
+    return {
+      state: "invalid",
+      error: message.includes("owner file") ? message : `owner file ".jumi.yml" unreadable: ${message}`,
+    };
+  }
   return { state: "missing" };
 }
 
@@ -287,6 +296,7 @@ export async function loadReviewDraftsEnabled(
     return isReviewDraftsEnabled(settings);
   } catch (err) {
     log?.(`review drafts settings unreadable for ${owner}/${repo}@${defaultBranch}: ${errorMessage(err)}`);
+    if (isOwnerFileUnreadableError(err)) throw err;
     return false;
   }
 }
@@ -357,6 +367,7 @@ async function loadEffectiveReviewBudget(
     return effectiveReviewBudget(settings, deployment);
   } catch (err) {
     log?.(`review budget settings unreadable for ${owner}/${repo}@${defaultBranch}: ${errorMessage(err)}`);
+    if (isOwnerFileUnreadableError(err)) throw err;
     return fallback;
   }
 }
@@ -390,6 +401,7 @@ async function loadEffectiveSuggestionCap(
     return effectiveSuggestionCap(settings, ceiling);
   } catch (err) {
     log?.(`suggestion settings unreadable for ${owner}/${repo}@${defaultBranch}: ${errorMessage(err)}`);
+    if (isOwnerFileUnreadableError(err)) throw err;
     return ceiling;
   }
 }
@@ -397,7 +409,10 @@ async function loadEffectiveSuggestionCap(
 /**
  * Load the settings file once from the default branch. Never throws:
  * unreadable stays `{state:"missing"}` so the caller runs with deployment
- * defaults. Resolves the default branch via `getRepo` when no hint is
+ * defaults — except an owner-file lookup error (forge error resolving/reading
+ * `<owner>/jumi-config`, not a 404), which denies instead (an owner-named
+ * invalid load) so a 500/429 never widens access by dropping owner narrowing.
+ * Resolves the default branch via `getRepo` when no hint is
  * given (review jobs); worker jobs pass `job.defaultBranch` directly.
  */
 export async function loadDefaultBranchSettings(
@@ -428,6 +443,16 @@ export async function loadDefaultBranchSettings(
     return { load, ref };
   } catch (err) {
     log?.(`settings timeouts unreadable for ${owner}/${repo}@${ref}: ${errorMessage(err)}`);
+    if (isOwnerFileUnreadableError(err)) {
+      const message = errorMessage(err);
+      return {
+        load: {
+          state: "invalid",
+          error: message.includes("owner file") ? message : `owner file ".jumi.yml" unreadable: ${message}`,
+        },
+        ref,
+      };
+    }
     return { load: { state: "missing" }, ref };
   }
 }
@@ -517,6 +542,7 @@ export async function resolveRepoMode(
     return await loadRepoMode(api, owner, repo, defaultBranch, log);
   } catch (err) {
     log?.(`mode settings unreadable for ${owner}/${repo}: ${errorMessage(err)}`);
+    if (isOwnerFileUnreadableError(err)) throw err;
     return "full";
   }
 }
@@ -658,6 +684,7 @@ async function loadRepoFollowupPolicy(
     };
   } catch (err) {
     log?.(`follow-up settings unreadable for ${owner}/${repo}@${defaultBranch}: ${errorMessage(err)}`);
+    if (isOwnerFileUnreadableError(err)) throw err;
     return fallback;
   }
 }
@@ -737,6 +764,7 @@ export async function loadEffectiveBlockingQuestionAuthors(
     settings = await loadRepoSettings(api, owner, repo, defaultBranch);
   } catch (err) {
     log?.(`blocking settings unreadable for ${owner}/${repo}@${defaultBranch}: ${errorMessage(err)}`);
+    if (isOwnerFileUnreadableError(err)) throw err;
     return fallback;
   }
   if (settings.state === "invalid") {
@@ -846,6 +874,7 @@ export async function loadEffectiveFollowupIgnoreLogins(
     settings = await loadRepoSettings(api, owner, repo, defaultBranch);
   } catch (err) {
     log?.(`followup ignore settings unreadable for ${owner}/${repo}@${defaultBranch}: ${errorMessage(err)}`);
+    if (isOwnerFileUnreadableError(err)) throw err;
     return fallback;
   }
   if (settings.state === "invalid") {
@@ -894,6 +923,7 @@ export async function loadEffectiveIgnoreConflictsLabel(
     return effectiveIgnoreConflictsLabel(deployerLabel, settings);
   } catch (err) {
     log?.(`ignore-conflicts label settings unreadable for ${owner}/${repo}@${defaultBranch}: ${errorMessage(err)}`);
+    if (isOwnerFileUnreadableError(err)) throw err;
     return fallback;
   }
 }
@@ -929,6 +959,7 @@ export async function loadEffectivePickupLabel(
     return effectivePickupLabel(settings);
   } catch (err) {
     log?.(`pickup label settings unreadable for ${owner}/${repo}@${defaultBranch}: ${errorMessage(err)}`);
+    if (isOwnerFileUnreadableError(err)) throw err;
     return DEFAULT_PICKUP_LABEL;
   }
 }
@@ -1012,6 +1043,7 @@ export async function loadRepoConventions(
     return conventionsFromLoad(settings);
   } catch (err) {
     log?.(`pr convention settings unreadable for ${owner}/${repo}@${defaultBranch}: ${errorMessage(err)}`);
+    if (isOwnerFileUnreadableError(err)) throw err;
     return fallback;
   }
 }
@@ -1221,6 +1253,7 @@ export async function applyRepoChain<T extends { name: string }>(opts: {
   } catch (err) {
     const context = opts.unreadableContext ?? `${opts.owner}/${opts.repo}`;
     opts.log?.(`runner settings unreadable for ${context}: ${errorMessage(err)}`);
+    if (isOwnerFileUnreadableError(err)) throw err;
     return { failedClosed: false, chain: base, narrowed: false };
   }
   if (resolution.state === "invalid" || resolution.state === "empty") {

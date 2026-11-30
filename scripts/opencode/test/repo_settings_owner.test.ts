@@ -517,9 +517,7 @@ describe("owner inheritance registry", () => {
     expect(settings.isOwnerFileUnreadableError(boom)).toBe(true);
     // Fallback readers deny instead of widening access by dropping owner entries.
     expect(await settings.loadRepoMode(api as any, "o", "r", "main")).toBe("off");
-    expect(await settings.loadEffectiveTrustedSenderLogins(api as any, "o", "r", "main", ["alice"])).toEqual(
-      []
-    );
+    expect(await settings.loadEffectiveTrustedSenderLogins(api as any, "o", "r", "main", ["alice"])).toEqual([]);
     const { fallbackPolicyDeployment, resolveRepoPolicy } = await import("../src/repo_policy.ts");
     const policy = await resolveRepoPolicy(
       { api: api as any, owner: "o", repo: "r", ref: "main" },
@@ -544,9 +542,9 @@ describe("owner inheritance registry", () => {
     };
     expect(settings.isOwnerFileUnreadableError(repoBoom)).toBe(false);
     expect(await settings.loadRepoMode(repoApi as any, "o", "r", "main")).toBe("full");
-    expect(
-      await settings.loadEffectiveTrustedSenderLogins(repoApi as any, "o", "r", "main", ["alice"])
-    ).toEqual(["alice"]);
+    expect(await settings.loadEffectiveTrustedSenderLogins(repoApi as any, "o", "r", "main", ["alice"])).toEqual([
+      "alice",
+    ]);
   });
 
   test("missing getRepo fails closed instead of skipping owner inheritance", async () => {

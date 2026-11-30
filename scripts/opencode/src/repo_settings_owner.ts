@@ -39,11 +39,7 @@ const OWNER_UNREADABLE_MARKER = "__jumiOwnerUnreadable";
  * in place so `rejects.toBe` identity assertions keep holding.
  */
 export function isOwnerFileUnreadableError(err: unknown): boolean {
-  return (
-    typeof err === "object" &&
-    err !== null &&
-    (err as Record<string, unknown>)[OWNER_UNREADABLE_MARKER] === true
-  );
+  return typeof err === "object" && err !== null && (err as Record<string, unknown>)[OWNER_UNREADABLE_MARKER] === true;
 }
 
 function markOwnerUnreadable<T>(err: T): T {
