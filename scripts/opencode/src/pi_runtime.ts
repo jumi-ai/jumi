@@ -27,6 +27,7 @@ import {
   withPiGoTransport,
 } from "./pi_opencode_go.ts";
 import { narrowPiRoutesWithRepo, type PiDataScope, type PiProfileCatalog } from "./pi_profiles.ts";
+import { createPiSolSessionDeps, PI_SOL_MODEL, PI_SOL_PROVIDER } from "./pi_sol.ts";
 import type { Repo } from "./ports.ts";
 
 export interface PiDeployment {
@@ -152,4 +153,49 @@ export async function createPiGoSessionDeps(opts: {
     }
   }
   return { modelRuntime: runtime, model, sessionId, apiKey: resolved.key, allowedFetchHosts: [...hosts] };
+}
+
+/**
+ * Shared route-dispatch contract (jumi#1114): the first non-Go integration.
+ * Go routes build the Go session; Sol plan routes build the Sol session;
+ * anything else is denied without substitution. Production dispatch
+ * (`src/pi_jobs.ts`) and eval harnesses share this entrypoint so the
+ * payer, model, and effort never drift between call sites.
+ */
+export async function createPiSessionDepsForRoute(
+  route: { provider: string; model: string; endpoint: string },
+  sessionId: string,
+  opts: { env?: Record<string, string | undefined>; readFile?: (path: string) => string } = {}
+): Promise<{ modelRuntime: unknown; model: unknown; allowedFetchHosts: readonly string[] }> {
+  if (route.provider === PI_SOL_PROVIDER && route.model === PI_SOL_MODEL) {
+    const deps = await createPiSolSessionDeps({
+      ...(opts.env !== undefined ? { env: opts.env } : {}),
+      ...(opts.readFile !== undefined ? { readFile: opts.readFile } : {}),
+      sessionId,
+    });
+    const hosts = new Set<string>(deps.allowedFetchHosts);
+    try {
+      hosts.add(new URL(route.endpoint).hostname.toLowerCase());
+    } catch {
+      // Route endpoints are validated at resolve time; ignore a parse failure.
+    }
+    return { modelRuntime: deps.modelRuntime, model: deps.model, allowedFetchHosts: [...hosts] };
+  }
+  if (route.provider === PI_GO_PROVIDER_ID && route.model === PI_GO_MODEL_ID) {
+    const deps = await createPiGoSessionDeps({
+      ...(opts.env !== undefined ? { env: opts.env } : {}),
+      ...(opts.readFile !== undefined ? { readFile: opts.readFile } : {}),
+      sessionId,
+    });
+    const hosts = new Set<string>(deps.allowedFetchHosts);
+    try {
+      hosts.add(new URL(route.endpoint).hostname.toLowerCase());
+    } catch {
+      // Route endpoints are validated at resolve time; ignore a parse failure.
+    }
+    return { modelRuntime: deps.modelRuntime, model: deps.model, allowedFetchHosts: [...hosts] };
+  }
+  throw new Error(
+    `refusing Pi request: no wired session for provider ${JSON.stringify(route.provider)} model ${JSON.stringify(route.model)}`
+  );
 }

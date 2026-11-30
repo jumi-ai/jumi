@@ -552,6 +552,8 @@ export interface PiReviewAttemptOptions {
   timeoutMs?: number;
   /** Deployment route name behind this attempt, for the per-attempt diag line. */
   routeName?: string;
+  /** Explicit reasoning effort for this attempt (Sol requires `high`). */
+  thinkingLevel?: string;
 }
 
 export interface PiReviewAttemptResult {
@@ -662,6 +664,7 @@ export async function runPiReviewAttempt(opts: PiReviewAttemptOptions): Promise<
         cwd: opts.workdir,
         agentDir,
         model: opts.model as never,
+        ...(opts.thinkingLevel ? { thinkingLevel: opts.thinkingLevel as never } : {}),
         modelRuntime: attemptRuntime as never,
         resourceLoader,
         tools: ["read", "bash", PI_CODEMODE_TOOL_NAME, ...PI_REVIEW_TOOL_NAMES],
