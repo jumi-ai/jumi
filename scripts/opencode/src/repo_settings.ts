@@ -17,7 +17,11 @@
  */
 
 import { logDiagnostic } from "./diagnostics.ts";
-import { loadRepoSettings, type RepoSettingsFileApi } from "./repo_settings_owner.ts";
+import {
+  isOwnerFileUnreadableError,
+  loadRepoSettings,
+  type RepoSettingsFileApi,
+} from "./repo_settings_owner.ts";
 import { REPO_SETTINGS_PATH, type RepoSettingsLoad } from "./repo_settings_registry.ts";
 import {
   type CiGateWait,
@@ -39,6 +43,7 @@ import { globToRegExp } from "./review_md.ts";
 import { errorMessage } from "./util/error.ts";
 
 export {
+  isOwnerFileUnreadableError,
   isRepoUnreadableMergedLoad,
   loadRepoSettings,
   parseAndMergeOwnerRepoTexts,
@@ -460,7 +465,10 @@ export function effectiveCiGateWait(load: RepoSettingsLoad): CiGateWait {
  * files fall back to `full` so one repository's file never changes another
  * repository. An invalid result that names the owner file denies instead
  * (`off`), mirroring `repoMode`, so one owner typo or owner/repo label
- * collision never re-enables work the repository turned off. Never throws.
+ * collision never re-enables work the repository turned off. An owner-file
+ * lookup error (forge error resolving/reading `<owner>/jumi-config`, not a
+ * 404) also denies (`off`) instead of silently dropping the owner default.
+ * Never throws.
  */
 export async function loadRepoMode(
   api: RepoSettingsFileApi,
@@ -475,6 +483,7 @@ export async function loadRepoMode(
     settings = await loadRepoSettings(api, owner, repo, defaultBranch);
   } catch (err) {
     log?.(`mode settings unreadable for ${owner}/${repo}@${defaultBranch}: ${errorMessage(err)}`);
+    if (isOwnerFileUnreadableError(err)) return "off";
     return "full";
   }
   if (settings.state === "invalid") {
@@ -753,7 +762,10 @@ export {
  * plus `additional_trusted_senders` against the deployer list (base plus
  * additions, then the deployment cap). Missing, invalid, or unreadable
  * files fall back to the deployer list so one repository's file never widens
- * access. Logs when additions are ignored for lack of a base. Never throws.
+ * access. An owner-file lookup error (not a 404) denies instead (`[]`, no
+ * eligible senders) so a 500/429 on `<owner>/jumi-config` never widens
+ * access by dropping the owner narrowing. Logs when additions are ignored
+ * for lack of a base. Never throws.
  */
 export async function loadEffectiveTrustedSenderLogins(
   api: RepoSettingsFileApi,
@@ -770,6 +782,7 @@ export async function loadEffectiveTrustedSenderLogins(
     settings = await loadRepoSettings(api, owner, repo, defaultBranch);
   } catch (err) {
     log?.(`trusted sender settings unreadable for ${owner}/${repo}@${defaultBranch}: ${errorMessage(err)}`);
+    if (isOwnerFileUnreadableError(err)) return [];
     const deployer = [...(deployerLogins ?? [])].filter((entry) => entry.trim() !== "");
     return deployer.length > 0 ? deployer : undefined;
   }

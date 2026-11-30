@@ -5,6 +5,7 @@ import { deriveRepoPolicy, type RepoPolicyDeployment, type RepoPolicyOwner } fro
 import {
   type CiGateWait,
   type ConflictRegenerateEntry,
+  isOwnerFileUnreadableError,
   loadRepoSettings,
   type RepoMode,
   type RepoSettingsLoad,
@@ -95,9 +96,13 @@ function deploymentOnlyPolicy(
  * the caller does not supply them (a missing, invalid, or unreadable owner
  * file contributes nothing). Callers keep their own log wording by reading
  * `status`/`error`. `onUnreadable: "fallback"` returns the deployment-only
- * policy with `status: "unreadable"`; `"throw"` rethrows. A memoised `reuse`
- * policy already carries its derivation, so it is returned verbatim unless
- * combined with new owner baselines (re-derived from the memoised load).
+ * policy with `status: "unreadable"` — except an owner-file lookup error
+ * (forge error resolving/reading `<owner>/jumi-config`, not a 404), which
+ * denies instead (an owner-named invalid load: `mode: off`, trusted nobody)
+ * so a 500/429 never widens access by dropping owner narrowing; `"throw"`
+ * rethrows. A memoised `reuse` policy already carries its derivation, so it
+ * is returned verbatim unless combined with new owner baselines (re-derived
+ * from the memoised load).
  */
 export async function resolveRepoPolicy(
   ctx: RepoPolicyContext,
@@ -182,6 +187,14 @@ export async function resolveRepoPolicy(
       load = await loadRepoSettings(api, ctx.owner, ctx.repo, ref);
     } catch (err) {
       if (opts.onUnreadable === "throw") throw err;
+      if (isOwnerFileUnreadableError(err)) {
+        const message = errorMessage(err);
+        const deny: RepoSettingsLoad = {
+          state: "invalid",
+          error: message.includes("owner file") ? message : `owner file ".jumi.yml" unreadable: ${message}`,
+        };
+        return deploymentOnlyPolicy(deny, "unreadable", deployment, message, undefined);
+      }
       return deploymentOnlyPolicy(
         { state: "missing" },
         "unreadable",

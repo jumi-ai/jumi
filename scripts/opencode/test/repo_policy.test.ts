@@ -132,8 +132,10 @@ describe("resolveRepoPolicy load-state table", () => {
   });
 
   test("throwing read falls back with status unreadable, or rethrows", async () => {
+    // Repository-only throw (owner file missing): fail open to deployment-only.
     const throwing = makeForgeApi({
-      getRepoFile: async () => {
+      getRepoFile: async (_owner: string, repo: string) => {
+        if (repo === "jumi-config") return { found: false };
         throw new Error("boom");
       },
     });
@@ -282,7 +284,8 @@ describe("migrated sites keep the same output", () => {
     expect(invalidLogs.some((m) => m.includes("invalid"))).toBe(true);
 
     const throwingApi = makeForgeApi({
-      getRepoFile: async () => {
+      getRepoFile: async (_owner: string, repo: string) => {
+        if (repo === "jumi-config") return { found: false };
         throw new Error("boom");
       },
     });

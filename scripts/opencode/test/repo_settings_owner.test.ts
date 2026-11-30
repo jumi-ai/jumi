@@ -502,6 +502,53 @@ describe("owner inheritance registry", () => {
     if (load.state === "valid") expect(load.automerge).toBe(true);
   });
 
+  test("owner lookup error denies in fallback readers instead of failing open", async () => {
+    const boom = new Error("Gitea API GET https://example.invalid/api/v1/repos/o/jumi-config → 500: boom");
+    const api = {
+      getRepo: async (_o: string, r: string) => {
+        if (r === "jumi-config") throw boom;
+        return { default_branch: "main" };
+      },
+      getRepoFile: async () => ({ found: true, content: "automerge: true\n" }),
+    };
+    const settings = await import("../src/repo_settings.ts");
+    expect(settings.isOwnerFileUnreadableError(boom)).toBe(false);
+    await expect(loadRepoSettings(api as any, "o", "r", "main")).rejects.toBe(boom);
+    expect(settings.isOwnerFileUnreadableError(boom)).toBe(true);
+    // Fallback readers deny instead of widening access by dropping owner entries.
+    expect(await settings.loadRepoMode(api as any, "o", "r", "main")).toBe("off");
+    expect(await settings.loadEffectiveTrustedSenderLogins(api as any, "o", "r", "main", ["alice"])).toEqual(
+      []
+    );
+    const { fallbackPolicyDeployment, resolveRepoPolicy } = await import("../src/repo_policy.ts");
+    const policy = await resolveRepoPolicy(
+      { api: api as any, owner: "o", repo: "r", ref: "main" },
+      fallbackPolicyDeployment({ trustedSenderLogins: ["alice"] }),
+      { onUnreadable: "fallback" }
+    );
+    expect(policy.status).toBe("unreadable");
+    expect(policy.mode).toBe("off");
+    expect(policy.trustedSenderLogins).toEqual([]);
+    // A repository-file error with no owner file still fails open (not tagged).
+    const repoBoom = new Error("forge exploded");
+    const notFound = new Error("Gitea API GET https://example.invalid/api/v1/repos/o/jumi-config → 404: nope");
+    const repoApi = {
+      getRepo: async (_o: string, r: string) => {
+        if (r === "jumi-config") throw notFound;
+        return { default_branch: "main" };
+      },
+      getRepoFile: async (_o: string, r: string) => {
+        if (r === "jumi-config") throw new Error("must not read owner file");
+        throw repoBoom;
+      },
+    };
+    expect(settings.isOwnerFileUnreadableError(repoBoom)).toBe(false);
+    expect(await settings.loadRepoMode(repoApi as any, "o", "r", "main")).toBe("full");
+    expect(
+      await settings.loadEffectiveTrustedSenderLogins(repoApi as any, "o", "r", "main", ["alice"])
+    ).toEqual(["alice"]);
+  });
+
   test("missing getRepo fails closed instead of skipping owner inheritance", async () => {
     // A settings read without the owner branch lookup would silently drop
     // `<owner>/jumi-config` entries (widening `trusted_senders`, losing union

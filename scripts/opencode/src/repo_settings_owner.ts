@@ -28,6 +28,34 @@ const OWNER_SETTINGS_REPO = "jumi-config";
 /** Owner file name: same `.jumi.yml`, read from the owner repo's default branch. */
 const OWNER_SETTINGS_PATH = REPO_SETTINGS_PATH;
 
+/** Marker tagging a forge throw from the owner-file read (branch lookup or file read). */
+const OWNER_UNREADABLE_MARKER = "__jumiOwnerUnreadable";
+
+/**
+ * True when `err` is a forge throw from the owner-file read. Tagged in
+ * `loadOwnerFileText` so fallback readers can tell an owner lookup error
+ * (fail closed: deny) from a repository-file read error (fail open) or a
+ * missing owner repository (404: no owner file). Mutates the original error
+ * in place so `rejects.toBe` identity assertions keep holding.
+ */
+export function isOwnerFileUnreadableError(err: unknown): boolean {
+  return (
+    typeof err === "object" &&
+    err !== null &&
+    (err as Record<string, unknown>)[OWNER_UNREADABLE_MARKER] === true
+  );
+}
+
+function markOwnerUnreadable<T>(err: T): T {
+  try {
+    (err as unknown as Record<string, unknown>)[OWNER_UNREADABLE_MARKER] = true;
+  } catch {
+    // Non-extensible error objects keep their identity; callers fall back
+    // to message matching via `isOwnerFileUnreadableMessage` below.
+  }
+  return err;
+}
+
 /**
  * Repository-only keys live in `OWNER_DISALLOWED_KEYS`
  * (`repo_settings_trust.ts`, the documented single source of truth): read
@@ -317,8 +345,10 @@ async function loadOwnerFileText(
   if (typeof getFile !== "function") return { state: "missing" };
   const getRepo = api.getRepo;
   if (typeof getRepo !== "function") {
-    throw new Error(
-      `owner file "${OWNER_SETTINGS_PATH}" unreadable: RepoSettingsFileApi requires getRepo to resolve the "${owner}/${OWNER_SETTINGS_REPO}" default branch`
+    throw markOwnerUnreadable(
+      new Error(
+        `owner file "${OWNER_SETTINGS_PATH}" unreadable: RepoSettingsFileApi requires getRepo to resolve the "${owner}/${OWNER_SETTINGS_REPO}" default branch`
+      )
     );
   }
   let ownerRef: string | undefined;
@@ -327,7 +357,7 @@ async function loadOwnerFileText(
     ownerRef = info?.default_branch?.trim() ? info.default_branch.trim() : undefined;
   } catch (err) {
     if (isNotFoundError(err)) return { state: "missing" };
-    throw err;
+    throw markOwnerUnreadable(err);
   }
   if (!ownerRef) return { state: "missing" };
   // Never read the owner file from the repository ref (a head SHA is not a
@@ -339,7 +369,7 @@ async function loadOwnerFileText(
     return { state: "found", text: file.content };
   } catch (err) {
     if (isNotFoundError(err)) return { state: "missing" };
-    throw err;
+    throw markOwnerUnreadable(err);
   }
 }
 
