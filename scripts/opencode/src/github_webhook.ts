@@ -1079,7 +1079,12 @@ export async function handleGithubWebhookEvent(
     }
     if (deps.worker && (action === "closed" || action === "merged")) {
       const { settleClosedFromBody } = await import("./review_conflict.ts");
-      await settleClosedFromBody(reviewSitsFor(deps), deps.review, rawBody, logger);
+      // Thread the same forge api the authoritative worker-router settle
+      // uses below, so the live-PR probe (defer on unreadable, skip on
+      // open-again) guards this pre-settle too.
+      await settleClosedFromBody(reviewSitsFor(deps), deps.review, rawBody, logger, {
+        api: (deps.worker as { api?: unknown })?.api,
+      });
       return handleWorkerWebhookEvent(
         rawBody,
         event,

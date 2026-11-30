@@ -817,7 +817,12 @@ export function createFetchHandler(config: ServiceConfig, deps: FetchHandlerDeps
       }
       if (deps.worker && (reviewAction === "closed" || reviewAction === "merged")) {
         const { settleClosedFromBody } = await import("./review_conflict.ts");
-        await settleClosedFromBody((deps.queue as { sits?: unknown })?.sits, deps.queue, rawBody, logger);
+        // Thread the same forge api the authoritative worker-router settle
+        // uses below, so the live-PR probe (defer on unreadable, skip on
+        // open-again) guards this pre-settle too.
+        await settleClosedFromBody((deps.queue as { sits?: unknown })?.sits, deps.queue, rawBody, logger, {
+          api: (deps.worker as { api?: unknown })?.api,
+        });
       }
       if (deps.worker) {
         return markDurable(
