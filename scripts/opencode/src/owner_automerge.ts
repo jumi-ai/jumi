@@ -15,6 +15,7 @@ import {
   loadOwnerSettings,
   type OwnerLoad,
   type OwnerPolicy,
+  postOwnerDenialNoteOnce,
 } from "./owner_settings.ts";
 import { REPO_SETTINGS_PATH } from "./repo_settings.ts";
 
@@ -27,9 +28,23 @@ type GateApi = {
     ref: string
   ) => Promise<{ found: boolean; content?: string }>;
   cancelAutoMerge?: (owner: string, repo: string, index: number) => Promise<boolean>;
+  findStickyIssueComment?: (
+    owner: string,
+    repo: string,
+    index: number,
+    username: string,
+    marker: string
+  ) => Promise<{ id: number } | undefined>;
+  createIssueComment?: (owner: string, repo: string, index: number, body: string) => Promise<unknown>;
+  updateIssueComment?: (owner: string, repo: string, commentId: number, body: string) => Promise<unknown>;
+  listIssueComments?: (
+    owner: string,
+    repo: string,
+    index: number
+  ) => Promise<Array<{ id?: number; body?: string; user?: { login?: string } }>>;
 };
 
-export interface ScheduleGateResult {
+interface ScheduleGateResult {
   denied: boolean;
   /** Owner note body when blocked (caller posts it once). */
   ownerNote?: string;
@@ -63,7 +78,7 @@ function isRenameAway(
  * Returns denied with notes/cancel already handled except sticky posting.
  * Never throws.
  */
-export async function checkScheduleOwnerGate(opts: {
+async function checkScheduleOwnerGate(opts: {
   api: GateApi;
   owner: string;
   repo: string;
@@ -112,7 +127,7 @@ export async function checkScheduleOwnerGate(opts: {
  * Restore-path gate (owner only when opted in; policy rename/config always).
  * Cancels a Jumi-owned schedule when denied. Never throws.
  */
-export async function checkRestoreOwnerGate(opts: {
+async function checkRestoreOwnerGate(opts: {
   api: GateApi;
   owner: string;
   repo: string;
@@ -155,7 +170,7 @@ export async function checkRestoreOwnerGate(opts: {
 /**
  * Label-path owner check (no file reads). Cancels (or defers) when blocked.
  */
-export async function checkLabelOwnerGate(opts: {
+async function checkLabelOwnerGate(opts: {
   api: GateApi;
   owner: string;
   repo: string;
@@ -182,4 +197,118 @@ export async function checkLabelOwnerGate(opts: {
   opts.log?.(`automerge owner denied for ${opts.owner}/${opts.repo}#${opts.prNumber}: ${load.state}`);
   await cancelOwnedScheduleForBlockedPull(opts.api, opts.owner, opts.repo, opts.prNumber, opts.log);
   return { denied: true, ownerNote: gate.note, state: load.state };
+}
+
+/** Note bodies for policy-file pulls (shared so `automerge.ts` stays small). */
+function ownerConfigNoteBody(): string {
+  return (
+    `Jumi did not schedule auto-merge on this pull request because it is in the owner settings repository. ` +
+    `A person needs to merge once reviews and CI are green.`
+  );
+}
+
+function touchedSettingsNoteBody(): string {
+  return (
+    `Jumi did not schedule auto-merge on this pull request because it changes the repository settings file ` +
+    `\`${REPO_SETTINGS_PATH}\`. Turning auto-merge on, and every later settings change, takes a person's merge.`
+  );
+}
+
+type GateInput = { ownerLoad?: OwnerLoad; ownerRequired?: boolean; ownerPolicy?: OwnerPolicy };
+
+/** Schedule-path gate with notes handled; true means the caller returns unscheduled. */
+export async function applyScheduleOwnerGate(opts: {
+  api: GateApi;
+  owner: string;
+  repo: string;
+  prNumber: number;
+  botUsername: string;
+  files: ReadonlyArray<{ filename: string; previous_filename?: string; status?: string }>;
+  gate: GateInput;
+  log?: (message: string) => void;
+  postAutoNote: (body: string) => Promise<unknown>;
+}): Promise<boolean> {
+  const gate = await checkScheduleOwnerGate({ ...opts, ...opts.gate });
+  if (!gate.denied) return false;
+  if (gate.ownerNote)
+    await postOwnerDenialNoteOnce(
+      opts.api,
+      opts.owner,
+      opts.repo,
+      opts.prNumber,
+      opts.botUsername,
+      gate.ownerNote,
+      opts.log
+    );
+  else if (gate.policyKind === "owner-config") await opts.postAutoNote(ownerConfigNoteBody());
+  else await opts.postAutoNote(touchedSettingsNoteBody());
+  return true;
+}
+
+/** Restore-path gate with the owner note handled; true means the caller returns. */
+export async function applyRestoreOwnerGate(opts: {
+  api: GateApi;
+  owner: string;
+  repo: string;
+  prNumber: number;
+  botUsername: string;
+  files: ReadonlyArray<{ filename: string; previous_filename?: string; status?: string }>;
+  gate: GateInput;
+  log?: (message: string) => void;
+}): Promise<boolean> {
+  const gate = await checkRestoreOwnerGate({ ...opts, ...opts.gate });
+  if (!gate.denied) return false;
+  if (gate.ownerNote)
+    await postOwnerDenialNoteOnce(
+      opts.api,
+      opts.owner,
+      opts.repo,
+      opts.prNumber,
+      opts.botUsername,
+      gate.ownerNote,
+      opts.log
+    );
+  return true;
+}
+
+/** Label-path gate with note + cancel handled; null means not denied. */
+export async function applyLabelOwnerGate(opts: {
+  api: GateApi;
+  owner: string;
+  repo: string;
+  prNumber: number;
+  botUsername: string;
+  gate: GateInput;
+  deferCancel?: boolean;
+  log?: (message: string) => void;
+}): Promise<null | { action: "cancel-deferred" | "none" }> {
+  const gate = await checkLabelOwnerGate({ ...opts, ...opts.gate });
+  if (!gate.denied) return null;
+  if (gate.ownerNote)
+    await postOwnerDenialNoteOnce(
+      opts.api,
+      opts.owner,
+      opts.repo,
+      opts.prNumber,
+      opts.botUsername,
+      gate.ownerNote,
+      opts.log
+    );
+  if (!opts.deferCancel)
+    await cancelOwnedScheduleForBlockedPull(opts.api, opts.owner, opts.repo, opts.prNumber, opts.log);
+  else opts.log?.(`automerge label change deferred for ${opts.owner}/${opts.repo}#${opts.prNumber}: cancel-deferred`);
+  return { action: opts.deferCancel ? "cancel-deferred" : "none" };
+}
+
+/** Cancel for unreadable pull files when the owner gate is opted in. */
+export async function cancelForUnreadableFilesWhenOptedIn(
+  api: GateApi,
+  owner: string,
+  repo: string,
+  prNumber: number,
+  gate: GateInput,
+  log?: (message: string) => void
+): Promise<void> {
+  if (gate.ownerLoad === undefined && gate.ownerRequired === undefined && gate.ownerPolicy === undefined) return;
+  await cancelOwnedScheduleForBlockedPull(api, owner, repo, prNumber, log);
 }

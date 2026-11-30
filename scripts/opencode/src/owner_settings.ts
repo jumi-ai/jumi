@@ -58,6 +58,22 @@ export interface OwnerPolicy {
   allowedRepos: readonly string[];
 }
 
+/** Pre-resolved owner gate fields threaded through automerge inputs (#1028). */
+export interface OwnerGateInput {
+  ownerLoad?: OwnerLoad;
+  ownerRequired?: boolean;
+  ownerPolicy?: OwnerPolicy;
+}
+
+/** Pass-through for nested schedule calls: drops absent fields. */
+export function ownerGateFields(input: OwnerGateInput): OwnerGateInput {
+  const out: OwnerGateInput = {};
+  if (input.ownerLoad) out.ownerLoad = input.ownerLoad;
+  if (input.ownerRequired !== undefined) out.ownerRequired = input.ownerRequired;
+  if (input.ownerPolicy) out.ownerPolicy = input.ownerPolicy;
+  return out;
+}
+
 function ownerDisplayName(owner: string, ownerRepo: string): string {
   return `${owner}/${ownerRepo}/${OWNER_SETTINGS_PATH}`;
 }
