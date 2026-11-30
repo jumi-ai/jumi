@@ -636,9 +636,17 @@ export async function handleWorkerWebhookEvent(
               const [owner, repo] = payload.repository.full_name.split("/");
               const prNumber = payload.pull_request.number;
               if (owner && repo) {
-                const settled = await settleReviewsForClosedPull(deps.sits, deps.review, owner, repo, prNumber, logger, {
-                  api: deps.api,
-                });
+                const settled = await settleReviewsForClosedPull(
+                  deps.sits,
+                  deps.review,
+                  owner,
+                  repo,
+                  prNumber,
+                  logger,
+                  {
+                    api: deps.api,
+                  }
+                );
                 if (settled.deferred) {
                   return json(503, { error: "close deferred: forge unavailable" });
                 }
@@ -649,9 +657,17 @@ export async function handleWorkerWebhookEvent(
               const [owner, repo] = payload.repository.full_name.split("/");
               const prNumber = payload.pull_request.number;
               if (owner && repo) {
-                const settled = await settleReviewsForClosedPull(undefined, deps.review, owner, repo, prNumber, logger, {
-                  api: deps.api,
-                });
+                const settled = await settleReviewsForClosedPull(
+                  undefined,
+                  deps.review,
+                  owner,
+                  repo,
+                  prNumber,
+                  logger,
+                  {
+                    api: deps.api,
+                  }
+                );
                 if (settled.deferred) {
                   return json(503, { error: "close deferred: forge unavailable" });
                 }
@@ -661,13 +677,19 @@ export async function handleWorkerWebhookEvent(
           }
           // The pull itself is closed even when blocked issues wake: mark it
           // so the board hides its requeue row. The woken issue rows are separate.
+          // A deferred close settled nothing (transient forge read): return
+          // 503 so the forge retries instead of acking 202 and stranding
+          // the close. The woken jobs wait for the retry's durable settle.
           try {
             const [owner, repo] = payload.repository.full_name.split("/");
             const prNumber = payload.pull_request.number;
             if (owner && repo) {
-              await settleReviewsForClosedPull(deps.sits, deps.review, owner, repo, prNumber, logger, {
+              const settled = await settleReviewsForClosedPull(deps.sits, deps.review, owner, repo, prNumber, logger, {
                 api: deps.api,
               });
+              if (settled.deferred) {
+                return json(503, { error: "close deferred: forge unavailable" });
+              }
             }
           } catch {
             // Best-effort marker only; the enqueue below owns the response.

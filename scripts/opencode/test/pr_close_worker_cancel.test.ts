@@ -6,7 +6,7 @@ import { MemoryStrictRefreshSlotStore } from "../src/strict_refresh_queue.ts";
 import { releaseStrictSlotForTerminalJob } from "../src/strict_refresh_terminal.ts";
 import { PR_CLOSED_OBSOLETE_REASON } from "../src/worker_pr_close.ts";
 import { handleWorkerWebhookEvent, settleReviewsForClosedPull } from "../src/worker_webhook.ts";
-import { makeConfig, makeIssueJob, makePayload, makePR } from "./fixtures.ts";
+import { makeConfig, makeIssue, makeIssueJob, makeLinkedIssue, makePayload, makePR } from "./fixtures.ts";
 
 const POLICY = {
   giteaUrl: "https://gitea.kirmanak.stream",
@@ -181,7 +181,9 @@ describe("close stops queued and leased conflict/follow-up work by exact PR numb
       },
     };
     const logs: string[] = [];
-    const settled = await settleReviewsForClosedPull(store.sits, store, "kirmanak", "demo", 7, (m) => logs.push(m), { api: blindApi });
+    const settled = await settleReviewsForClosedPull(store.sits, store, "kirmanak", "demo", 7, (m) => logs.push(m), {
+      api: blindApi,
+    });
     expect(settled.deferred).toBe(true);
     expect(store.rows.find((r) => r.delivery === "d-fu")?.state).toBe("queued");
     expect(await store.sits.isPullClosed?.("kirmanak", "demo", 7)).toBe(false);
@@ -233,6 +235,44 @@ describe("close stops queued and leased conflict/follow-up work by exact PR numb
     expect(retried.status).toBe(202);
     expect(store.rows.find((r) => r.delivery === "d-fu")?.state).toBe("cancelled");
     expect(await store.sits.isPullClosed?.("kirmanak", "demo", 7)).toBe(true);
+  });
+
+  test("deferred close with woken issues returns 503 without enqueueing", async () => {
+    const store = new MemoryReviewJobStore();
+    await store.enqueueIssue(followUpJob("d-fu"));
+    const blindApi = makeForgeApi({
+      getPR: (async () => {
+        throw new Error("forge 500");
+      }) as never,
+    });
+    Object.assign(blindApi, {
+      listIssueBlocks: async () => [makeLinkedIssue({ number: 206 })],
+      getIssue: async (_owner: string, _repo: string, index: number) => makeIssue({ number: index }),
+    });
+    let enqueued = 0;
+    const res = await handleWorkerWebhookEvent(
+      new Uint8Array(closedPayload("closed")),
+      "pull_request",
+      "pull_request",
+      "d-close-blind-wake",
+      POLICY,
+      {
+        queue: {
+          enqueue: () => {
+            enqueued += 1;
+            return { key: "k", queued: true };
+          },
+        },
+        review: store,
+        sits: store.sits,
+        api: blindApi,
+      } as never
+    );
+    // The woken jobs wait for the retry's durable settle; never ack 202.
+    expect(res.status).toBe(503);
+    expect(enqueued).toBe(0);
+    expect(store.rows.find((r) => r.delivery === "d-fu")?.state).toBe("queued");
+    expect(await store.sits.isPullClosed?.("kirmanak", "demo", 7)).toBe(false);
   });
 });
 
