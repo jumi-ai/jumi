@@ -17,6 +17,7 @@ import {
   OWNER_SETTINGS_PATH,
   parseOwnerSettingsText,
   parseRequiredOwners,
+  withOwnerRetry,
 } from "./owner_settings.ts";
 import { errorMessage } from "./util/error.ts";
 
@@ -62,6 +63,8 @@ function ownerFileDisplay(owner: string): string {
  * - A present repository whose default branch cannot be resolved, a read
  *   failure (non-404), or missing/blank (whitespace-only) content means
  *   `unreadable` (denies: an emptied file never falls back to defaults).
+ *   Transient errors get one bounded retry (shared with the snapshot
+ *   loader) before landing here.
  * - A file that does not parse, names an unknown key, or sets a
  *   repository-only key means `invalid` (denies).
  */
@@ -78,7 +81,7 @@ export async function loadOwnerState(
   try {
     const getRepo = api.getRepo;
     if (typeof getRepo !== "function") return { state: "missing" };
-    const info = await getRepo.call(api, trimmedOwner, OWNER_CONFIG_REPO);
+    const info = await withOwnerRetry(() => getRepo.call(api, trimmedOwner, OWNER_CONFIG_REPO));
     ownerRef = info?.default_branch?.trim() ? (info.default_branch as string).trim() : "";
   } catch (err) {
     if (isNotFoundError(err)) {
@@ -97,7 +100,14 @@ export async function loadOwnerState(
   }
   let file: { found: boolean; content?: string };
   try {
-    file = await api.getRepoFile(trimmedOwner, OWNER_CONFIG_REPO, OWNER_SETTINGS_PATH, ownerRef);
+    file = await withOwnerRetry(() =>
+      (api.getRepoFile as NonNullable<OwnerSettingsFileApi["getRepoFile"]>)(
+        trimmedOwner,
+        OWNER_CONFIG_REPO,
+        OWNER_SETTINGS_PATH,
+        ownerRef
+      )
+    );
   } catch (err) {
     if (isNotFoundError(err)) {
       const required = requiredSetFromDenialOpt(requiredOwners);
