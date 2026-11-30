@@ -1,6 +1,7 @@
 import { JUMI_REVIEW_CONTEXT, latestStatuses } from "./ci.ts";
 import { isJumiWorkerBody } from "./followup_webhook.ts";
 import { resolveSettledHoldThreads } from "./hold_resolve.ts";
+import { loadOwnerLoginLists } from "./owner_login_lists.ts";
 import { senderCanSteer } from "./permissions.ts";
 import type { Comment, InlineComment, Pull, PullReview } from "./ports.ts";
 import {
@@ -365,9 +366,14 @@ export async function settleFollowUpHold(opts: SettleFollowUpHoldOpts): Promise<
       const snapshot = await loadSettingsSnapshot(opts.api, opts.owner, opts.repo, opts.defaultBranch ?? null);
       const load = failOpenLoadFromSnapshot(snapshot);
       holdEnabled = isMaintainerQuestionsHoldEnabled(load);
-      blockingAuthors = effectiveBlockingQuestionAuthors(opts.deploymentBlocking, load);
-      effectiveTrusted = effectiveTrustedSenderLogins(opts.deploymentTrusted, load);
-      effectiveIgnore = effectiveFollowupIgnoreLogins(opts.deploymentIgnore, load);
+      const ownerLists = await loadOwnerLoginLists(opts.api, opts.owner, log);
+      blockingAuthors = effectiveBlockingQuestionAuthors(
+        opts.deploymentBlocking,
+        load,
+        ownerLists.blockingQuestionAuthors
+      );
+      effectiveTrusted = effectiveTrustedSenderLogins(opts.deploymentTrusted, load, { log });
+      effectiveIgnore = effectiveFollowupIgnoreLogins(opts.deploymentIgnore, load, ownerLists.followupIgnoreLogins);
     } catch (err) {
       log(
         `hold settlement kept for ${opts.owner}/${opts.repo}#${opts.prNumber}: unknown (settings unreadable: ${errorMessage(err)})`

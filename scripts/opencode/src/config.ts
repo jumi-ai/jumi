@@ -37,6 +37,8 @@ export interface ServiceConfig {
   ignoreConflictsLabel: string;
   blockingQuestionAuthors: string[];
   automergeRepos: string[];
+  /** Owners that must have a readable `<owner>/jumi-config` `.jumi.yml`. Unset means none. In this release it only classifies a missing file as unreadable; enforcement ships with the denial slices. */
+  configRequiredOwners: string[];
   /** Optional override for the signed review-meta forge identity. Unset derives `host/bot` from the forge URL. */
   forgeIdentity?: string;
   /** Global auto-merge kill switch. Unset defaults to on; `false` disables every schedule. */
@@ -297,6 +299,7 @@ export function loadConfig(env: Env = process.env): ServiceConfig {
     ignoreConflictsLabel: optionalEnv(resolved, "IGNORE_CONFLICTS_LABEL", "ignore-conflicts") ?? "ignore-conflicts",
     blockingQuestionAuthors: csvEnv(resolved, "REVIEW_BLOCKING_QUESTION_AUTHORS"),
     automergeRepos: csvEnv(resolved, "JUMI_AUTOMERGE_REPOS"),
+    configRequiredOwners: csvEnv(resolved, "JUMI_CONFIG_REQUIRED_OWNERS"),
     automergeEnabled: parseAutomergeEnabled(optionalEnv(resolved, AUTOMERGE_ENABLED_ENV)),
     ...(runnersFile ? modelsFromCatalog(runnersCatalog) : fromEnv),
     runners: runnersCatalog.runners,

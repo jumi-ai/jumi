@@ -97,6 +97,8 @@ import {
   workerPublishSecrets,
 } from "./implement.ts";
 import { gateShipAfterOpenCode, jobWithIssue, type ShipGate, snapshotFromJob } from "./issue_recheck.ts";
+import { confirmMergeOnlyProvenance } from "./merge_provenance.ts";
+import { loadOwnerLoginLists } from "./owner_login_lists.ts";
 import { senderCanSteer, trustedPushLogins, withIssueAuthorPermission } from "./permissions.ts";
 import type { Comment, InlineComment, Pull, PullReview } from "./ports.ts";
 import { type PersistedPrClosing, parsePersistedPrClosing, type RemainingItem } from "./pr_closing.ts";
@@ -1375,8 +1377,17 @@ export async function needsFollowUp(opts: {
   const effectiveMax = effectiveFollowupRounds(opts.maxFollowupRounds ?? MAX_FOLLOWUP_ROUNDS, failOpen);
   const followupOnSuggestions = isSuggestionFollowupEnabled(failOpen);
   const followupOnRisks = isRiskFollowupEnabled(failOpen);
-  const effectiveBlocking = effectiveBlockingQuestionAuthors(opts.blockingQuestionAuthors, failOpen);
-  const effectiveIgnore = effectiveFollowupIgnoreLogins(opts.followupIgnoreLogins, failOpen);
+  const ownerLists = await loadOwnerLoginLists(opts.api, opts.owner);
+  const effectiveBlocking = effectiveBlockingQuestionAuthors(
+    opts.blockingQuestionAuthors,
+    failOpen,
+    ownerLists.blockingQuestionAuthors
+  );
+  const effectiveIgnore = effectiveFollowupIgnoreLogins(
+    opts.followupIgnoreLogins,
+    failOpen,
+    ownerLists.followupIgnoreLogins
+  );
   const effectiveTrusted = effectiveTrustedSenderLogins(opts.trustedSenderLogins, failOpen);
   if (state.round >= effectiveMax) return false;
   const items = await collectFollowUpItems(
@@ -1898,6 +1909,40 @@ async function runMergeOnlyFollowUp(
         }
         throw err instanceof Error ? err : new Error(message);
       }
+      // Merge-only push records provenance via the shared helper (previous
+      // head's known writers plus any runner that resolved conflicts). A
+      // pure git merge adds no model author; an unknown previous head stays
+      // unknown, never pending.
+      try {
+        const publishedHead = (
+          await loop.runConfiguredGit(["rev-parse", "HEAD"], { cwd: worktree, env: loop.env }).catch(() => "")
+        ).trim();
+        await confirmMergeOnlyProvenance(
+          {
+            ...(opts as unknown as import("./implement.ts").ImplementOptions),
+            // Same effective chain the conflict sibling passes: the claimed
+            // effective chain wins so runner expansion matches the merge.
+            chain:
+              (claimed as unknown as { effectiveChain?: import("./runners.ts").NamedRunner[] }).effectiveChain ??
+              (opts as unknown as { chain?: import("./runners.ts").NamedRunner[] }).chain,
+          },
+          {
+            prNumber: pr.number,
+            branch,
+            headSha: publishedHead || mergeResult.headSha,
+            previousHeadSha: pr.head.sha,
+            owner,
+            repo,
+            mergeContributors: mergeResult.contributors,
+            mergeRunner: mergeResult.runner,
+            mergeRunnerChainIndex: mergeResult.runnerChainIndex,
+          },
+          log
+        );
+      } catch {
+        // Best-effort: the push already landed; a failed settlement keeps the
+        // pending intent for a later round rather than failing the merge.
+      }
       await runtime.destroyRuntimeWorkspace(loop, { pushLanded: true, logger: log });
       return { status: "pushed", prNumber: pr.number, htmlUrl: pr.html_url };
     });
@@ -2123,8 +2168,15 @@ export async function implementFollowUp(
     }
   }
   const failOpenUpFront = failOpenLoadFromSnapshot(settingsSnapshot);
-  const effectiveFollowupIgnoreUpFront = effectiveFollowupIgnoreLogins(opts.followupIgnoreLogins, failOpenUpFront);
-  const effectiveTrustedUpFront = effectiveTrustedSenderLogins(opts.trustedSenderLogins, failOpenUpFront);
+  const ownerListsUpFront = await loadOwnerLoginLists(opts.api, opts.job.owner, log);
+  const effectiveFollowupIgnoreUpFront = effectiveFollowupIgnoreLogins(
+    opts.followupIgnoreLogins,
+    failOpenUpFront,
+    ownerListsUpFront.followupIgnoreLogins
+  );
+  const effectiveTrustedUpFront = effectiveTrustedSenderLogins(opts.trustedSenderLogins, failOpenUpFront, {
+    log,
+  });
   const timeoutMs = opts.timeoutMs ?? FOLLOWUP_TIMEOUT_MS;
   const conflictTimeoutMs = opts.conflictTimeoutMs ?? CONFLICT_TIMEOUT_MS;
   const followupVerifyEnabled = (opts as { verifyEnabled?: boolean }).verifyEnabled ?? true;
@@ -2371,6 +2423,7 @@ export async function implementFollowUp(
         followupIgnoreLogins: opts.followupIgnoreLogins,
         trustedSenderLogins: opts.trustedSenderLogins,
         ignoreConflictsLabel: opts.ignoreConflictsLabel,
+        configRequiredOwners: opts.configRequiredOwners,
       },
       settings: settingsSnapshot,
       skipLatches: latches,

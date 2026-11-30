@@ -436,7 +436,7 @@ describe("worker runner allow-list", () => {
     });
   });
 
-  test("writer-only allow-list refuses independent review like an empty eligible set", async () => {
+  test("writer-only allow-list falls back to the writer family with a fallback line", async () => {
     const { MemoryProvenanceStore } = await import("../src/provenance.ts");
     const store = new MemoryProvenanceStore();
     const writer = { type: "claude", model: "claude-opus-5" };
@@ -456,6 +456,7 @@ describe("worker runner allow-list", () => {
     });
     await withWorkspace(async (workspace) => {
       const statuses: Array<{ state: string; description?: string }> = [];
+      const persisted: Array<{ kind: string; markdown?: string }> = [];
       let ran = 0;
       const { api } = repoRunnersApi({
         getPR: async () => makePR({ head: makeBranch({ ref: "feature", sha: "head1" }) }),
@@ -495,16 +496,22 @@ describe("worker runner allow-list", () => {
         },
         provenance: store as never,
         forgeKind: "gitea",
-        openCodeRunner: async () => {
+        // File-artifact path: the stubbed runner never wires the structured adapter.
+        verdictContract: "legacy",
+        persistResult: async (value: { kind: string; markdown?: string }) => {
+          persisted.push(value);
+        },
+        engine: async (opts: { model: string; type?: string }) => {
           ran++;
-          return { status: "ok" };
+          await writeFile(join(workspace, "JUMI_REVIEW.md"), "Looks good\n<!-- jumi-check: success -->");
+          return { status: "ok", runner: { type: opts.type ?? "opencode", model: opts.model } };
         },
       } as never);
-      expect(ran).toBe(0);
-      expect(result.status).toBe("skipped");
-      expect(result.reason).toContain("Independent review unavailable");
-      expect(result.reason).toContain("no eligible reviewer");
-      expect(statuses.at(-1)?.state).toBe("failure");
+      expect(ran).toBe(1);
+      expect(result).toEqual({ status: "posted" });
+      const markdown = persisted.find((p) => p.kind === "markdown")?.markdown ?? "";
+      expect(markdown).toContain("Reviewer family also wrote this PR");
+      expect(statuses.at(-1)?.state).toBe("success");
     });
   });
 });

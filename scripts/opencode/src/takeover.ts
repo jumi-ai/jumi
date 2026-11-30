@@ -146,7 +146,7 @@ async function loadTakeoverRepoPolicy(
     }
     return {
       authors: preloadedAuthors ?? [...(loaded.takeoverAuthors ?? [])],
-      effectiveTrusted: effectiveTrustedSenderLogins(trustedSenderLogins, loaded),
+      effectiveTrusted: effectiveTrustedSenderLogins(trustedSenderLogins, loaded, { log }),
       pickupLabel: effectivePickupLabel(loaded),
     };
   } catch (err) {
