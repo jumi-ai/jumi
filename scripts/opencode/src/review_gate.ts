@@ -23,7 +23,10 @@ export type CiGateApi = Pick<
   "listCommitStatuses" | "listCheckRuns" | "listActionJobs" | "getActionJobLogs"
 > &
   Partial<RequiredCiResolver> &
-  Partial<Pick<CiGateResolverApi, "getRepoFile" | "getRepo">>;
+  Partial<Pick<CiGateResolverApi, "getRepoFile" | "getRepo">> &
+  Partial<Pick<ReviewApi, "getPR">>;
+
+export type ConflictGateApi = Pick<ReviewApi, "getPR">;
 
 function gatePrefix(wait: string): string {
   return wait === "required" ? "CI gate" : `CI gate (wait=${wait})`;
@@ -71,6 +74,7 @@ export async function enqueueReviewWithCiGate(
   job: ReviewJob,
   opts: {
     ciApi?: CiGateApi;
+    conflictApi?: ConflictGateApi;
     home: string;
     logger?: (message: string) => void;
     nowMs?: number;
@@ -80,6 +84,42 @@ export async function enqueueReviewWithCiGate(
 ): Promise<EnqueueResult> {
   const nowMs = opts.nowMs ?? Date.now();
   const api = opts.ciApi;
+  const conflictApi =
+    opts.conflictApi ??
+    ((api as { getPR?: unknown } | undefined)?.getPR ? (api as unknown as ConflictGateApi) : undefined);
+  // Confirmed merge conflicts park before any CI work: even a green head or
+  // the no-CI fallback must not run the model on a state that cannot merge.
+  // Unknown (still calculating, unreadable) fails open to the CI gate below;
+  // bounded unknown retries live in the dispatch backstop (`server.ts` tick
+  // plus `runReviewJob`/`runPiReviewJob`), never here.
+  if (conflictApi && typeof conflictApi.getPR === "function") {
+    try {
+      const { CONFLICT_WAIT_FALLBACK_MS, encodeConflictWait, MERGE_CONFLICT_WAIT_REASON } = await import(
+        "./review_conflict.ts"
+      );
+      const getPR = conflictApi.getPR.bind(conflictApi);
+      let pr: import("./ports.ts").Pull | undefined;
+      try {
+        pr = await getPR(job.owner, job.repo, job.prNumber);
+      } catch (err) {
+        opts.logger?.(
+          `conflict gate: PR read failed for ${job.owner}/${job.repo}#${job.prNumber}, failing open to CI gate: ${errorMessage(err)}`
+        );
+      }
+      if (pr && pr.state === "open" && !pr.merged && pr.mergeable === false) {
+        opts.logger?.(
+          `conflict gate: parking ${job.owner}/${job.repo}#${job.prNumber}@${job.headSha} (${MERGE_CONFLICT_WAIT_REASON})`
+        );
+        return queue.enqueue(job, {
+          waitUntilMs: nowMs + CONFLICT_WAIT_FALLBACK_MS,
+          waitMarker: encodeConflictWait(nowMs),
+          nowMs,
+        });
+      }
+    } catch (err) {
+      opts.logger?.(`conflict gate failed open for ${job.owner}/${job.repo}#${job.prNumber}: ${errorMessage(err)}`);
+    }
+  }
   if (!api) return queue.enqueue(job);
   const gate = await resolveCiGate(api, {
     owner: job.owner,
@@ -143,6 +183,7 @@ export async function enqueueCiWakeWithGate(
   job: ReviewJob,
   opts: {
     ciApi?: CiGateApi;
+    conflictApi?: ConflictGateApi;
     home: string;
     logger?: (message: string) => void;
     nowMs?: number;
@@ -151,8 +192,40 @@ export async function enqueueCiWakeWithGate(
   }
 ): Promise<EnqueueResult | { key: string; queued: false; waiting: true }> {
   const api = opts.ciApi;
-  if (!api) return queue.enqueue(job);
+  const conflictApi =
+    opts.conflictApi ??
+    ((api as { getPR?: unknown } | undefined)?.getPR ? (api as unknown as ConflictGateApi) : undefined);
+  if (!api && !conflictApi) return queue.enqueue(job);
   const key = `${job.owner}/${job.repo}#${job.prNumber}:${job.headSha}`;
+  // A CI-completion wake must not promote a still-conflicted head. Re-check
+  // the live merge state first; a confirmed conflict keeps (or refreshes)
+  // the conflict park instead of dispatching.
+  if (conflictApi && typeof conflictApi.getPR === "function") {
+    try {
+      const { CONFLICT_WAIT_FALLBACK_MS, encodeConflictWait } = await import("./review_conflict.ts");
+      const getPR = conflictApi.getPR.bind(conflictApi);
+      try {
+        const pr = await getPR(job.owner, job.repo, job.prNumber);
+        if (pr && pr.state === "open" && !pr.merged && pr.mergeable === false) {
+          const nowMs = opts.nowMs ?? Date.now();
+          opts.logger?.(
+            `CI wake: still conflicted ${job.owner}/${job.repo}#${job.prNumber}@${job.headSha}, keeping conflict wait`
+          );
+          await queue.enqueue(job, {
+            waitUntilMs: nowMs + CONFLICT_WAIT_FALLBACK_MS,
+            waitMarker: encodeConflictWait(nowMs),
+            nowMs,
+          });
+          return { key, queued: false, waiting: true };
+        }
+      } catch (err) {
+        opts.logger?.(`CI wake conflict recheck failed open for ${key}: ${errorMessage(err)}`);
+      }
+    } catch (err) {
+      opts.logger?.(`CI wake conflict gate failed open for ${key}: ${errorMessage(err)}`);
+    }
+  }
+  if (!api) return queue.enqueue(job);
   const gate = await resolveCiGate(api, {
     owner: job.owner,
     repo: job.repo,

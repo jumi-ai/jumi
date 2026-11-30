@@ -612,13 +612,18 @@ export async function handleGithubWebhookEvent(
       if (decision.type === "skip") return skipped(decision.reason, logger);
       const receivedAt = new Date().toISOString();
       const reviewResults: EnqueueResult[] = [];
-      const ciApi = deps.ciApi ?? deps.worker?.ciApi;
+      const ciApi = (deps.ciApi ?? deps.worker?.ciApi) as never;
       const ciHome = deps.ciHome ?? deps.worker?.ciHome ?? "/data";
       for (const partial of decision.jobs) {
         const gated = await enqueueCiWakeWithGate(
           deps.review,
           { ...partial, delivery, receivedAt },
-          { ciApi, home: ciHome, logger }
+          {
+            ciApi,
+            conflictApi: (deps.worker?.api as never) ?? (deps.getPR ? ({ getPR: deps.getPR } as never) : undefined),
+            home: ciHome,
+            logger,
+          }
         );
         if ("waiting" in gated) {
           logger(`waiting ${gated.key} delivery=${delivery}`);
@@ -832,7 +837,8 @@ export async function handleGithubWebhookEvent(
           }
         }
         const result = await enqueueReviewWithCiGate(deps.review, job, {
-          ciApi: deps.ciApi ?? deps.worker?.ciApi,
+          ciApi: (deps.ciApi ?? deps.worker?.ciApi) as never,
+          conflictApi: (deps.worker?.api as never) ?? (deps.getPR ? ({ getPR: deps.getPR } as never) : undefined),
           home: deps.ciHome ?? deps.worker?.ciHome ?? "/data",
           logger,
           ...(typeof payload.pull_request.base?.ref === "string" && payload.pull_request.base.ref
@@ -1030,6 +1036,25 @@ export async function handleGithubWebhookEvent(
       }
     }
     if (deps.worker && (action === "closed" || action === "merged")) {
+      // Parked conflict waits live in the review ledger (`deps.review`),
+      // not the worker ledger: settle them before delegating so a close
+      // while parked cancels without a review on either forge path.
+      try {
+        const payload = parsePullRequestPayload(rawBody);
+        const [owner, repo] = payload.repository.full_name.split("/");
+        if (owner && repo) {
+          await settleReviewsForClosedPull(
+            reviewSitsFor(deps),
+            deps.review,
+            owner,
+            repo,
+            payload.pull_request.number,
+            logger
+          );
+        }
+      } catch {
+        // Best-effort; the worker handler owns the response.
+      }
       return handleWorkerWebhookEvent(
         rawBody,
         event,
@@ -1056,6 +1081,40 @@ export async function handleGithubWebhookEvent(
         }
       } catch {
         // Best-effort marker only; the skip below owns the response.
+      }
+    }
+    // Merge-conflict retarget reconcile (jumi#1099): `edited` (e.g. base
+    // change) re-evaluates a parked conflict wait. Only parked PRs wake;
+    // all other edits stay skipped. Production wake path for GitHub
+    // retargets is this `pull_request edited` handler.
+    if (action === "edited" && event === "pull_request" && deps.review && deps.worker?.api) {
+      try {
+        const payload = parsePullRequestPayload(rawBody);
+        const [owner, repo] = payload.repository.full_name.split("/");
+        if (owner && repo) {
+          const { wakeConflictWaitForPull } = await import("./review_conflict.ts");
+          const woken = await wakeConflictWaitForPull({
+            owner,
+            repo,
+            prNumber: payload.pull_request.number,
+            headSha: payload.pull_request.head?.sha ?? "",
+            ...(payload.pull_request.updated_at ? { prUpdatedAt: payload.pull_request.updated_at } : {}),
+            ...(typeof payload.pull_request.base?.ref === "string" && payload.pull_request.base.ref
+              ? { baseBranch: payload.pull_request.base.ref }
+              : {}),
+            api: deps.worker.api as never,
+            review: deps.review as never,
+            ciHome: deps.ciHome ?? deps.worker?.ciHome ?? "/data",
+            logger,
+            delivery: `conflict-edited-${delivery}`,
+          });
+          if (woken) {
+            logger(`${woken.queued ? "woke" : "kept"} ${woken.key} via retarget edited`);
+            return json(202, woken);
+          }
+        }
+      } catch (err) {
+        logger(`conflict retarget reconcile failed: ${errorMessage(err)}`);
       }
     }
     return skipped(action ? `unsupported action ${action}` : `unsupported event ${event ?? "pull_request"}`, logger);
@@ -1142,13 +1201,18 @@ export async function handleGithubWebhookEvent(
       if (deps.review) {
         const reviewDecision = await shouldEnqueueWorkflowJobReview(payload, policy, deps.worker.api, logger);
         if (reviewDecision.type === "enqueue") {
-          const ciApi = deps.ciApi ?? deps.worker?.ciApi;
+          const ciApi = (deps.ciApi ?? deps.worker?.ciApi) as never;
           const ciHome = deps.ciHome ?? deps.worker?.ciHome ?? "/data";
           for (const partial of reviewDecision.jobs) {
             const gated = await enqueueCiWakeWithGate(
               deps.review,
               { ...partial, delivery, receivedAt },
-              { ciApi, home: ciHome, logger }
+              {
+                ciApi,
+                conflictApi: (deps.worker?.api as never) ?? (deps.getPR ? ({ getPR: deps.getPR } as never) : undefined),
+                home: ciHome,
+                logger,
+              }
             );
             if ("waiting" in gated) {
               logger(`waiting ${gated.key} delivery=${delivery}`);
@@ -1276,6 +1340,36 @@ export async function handleGithubWebhookEvent(
         }
       } catch (err) {
         logger(`strict refresh wake failed: ${errorMessage(err)}`);
+      }
+      // Merge-conflict target-push reconcile (jumi#1099): a push to the PR's
+      // actual target (including a non-default target) can clear a real
+      // conflict without a new head SHA. Re-enqueue parked conflict waits
+      // through the ordinary CI gate; same-SHA dedupe promotes, not swallows.
+      // Production wake path for GitHub target pushes is this `push` handler.
+      try {
+        if (deps.review && deps.worker?.api) {
+          const { wakeConflictWaitsForPush } = await import("./review_conflict.ts");
+          const [pushOwner, pushRepo] = (payload.repository?.full_name ?? "").split("/");
+          if (pushOwner && pushRepo) {
+            const reconciled = await wakeConflictWaitsForPush({
+              pushRef: payload.ref,
+              owner: pushOwner,
+              repo: pushRepo,
+              api: deps.worker.api as never,
+              review: deps.review as never,
+              ciHome: deps.ciHome ?? deps.worker?.ciHome ?? "/data",
+              logger,
+            });
+            if (reconciled.woken > 0 || reconciled.kept > 0) {
+              logger(
+                `conflict push reconcile ${pushOwner}/${pushRepo}@${payload.ref} woken=${reconciled.woken} kept=${reconciled.kept}`
+              );
+              if (jobs.length === 0) return json(202, { queued: reconciled.woken > 0 });
+            }
+          }
+        }
+      } catch (err) {
+        logger(`conflict push reconcile failed: ${errorMessage(err)}`);
       }
       if (jobs.length === 0) {
         if (decision.type === "skip") return skipped(decision.reason, logger);
