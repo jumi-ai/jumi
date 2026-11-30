@@ -325,7 +325,7 @@ export async function effectiveGithubPolicyForRepo(
   if (!api || typeof api.getRepoFile !== "function" || !branch) {
     // No repository read possible: the owner default still applies when set.
     try {
-      const { loadOwnerTrustedSenders, effectiveTrustedSenderLoginsWithOwner } = await import("./owner_settings.ts");
+      const { loadOwnerTrustedSenders, effectiveTrustedSenderLoginsWithOwner } = await import("./owner_trust.ts");
       const ownerTrusted = await loadOwnerTrustedSenders(api as never, owner, log);
       if (ownerTrusted === undefined) return fallback;
       const trustedSenderLogins = effectiveTrustedSenderLoginsWithOwner(

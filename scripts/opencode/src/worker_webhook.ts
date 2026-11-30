@@ -86,7 +86,7 @@ export async function effectiveWorkerPolicyForRepo(
       : { ...basePolicy, trustedSenderLogins: fallbackTrusted };
   if (!api || typeof api.getRepoFile !== "function" || !branch) {
     try {
-      const { loadOwnerTrustedSenders, effectiveTrustedSenderLoginsWithOwner } = await import("./owner_settings.ts");
+      const { loadOwnerTrustedSenders, effectiveTrustedSenderLoginsWithOwner } = await import("./owner_trust.ts");
       const ownerTrusted = await loadOwnerTrustedSenders(api as never, owner, log);
       if (ownerTrusted === undefined) return fallback;
       const trustedSenderLogins = effectiveTrustedSenderLoginsWithOwner(

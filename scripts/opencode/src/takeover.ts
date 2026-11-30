@@ -1,6 +1,6 @@
 import { forgeCapabilities } from "./forge_capabilities.ts";
 import { isWipOrDraft } from "./gitea_issues.ts";
-import { effectiveTrustedSenderLoginsWithOwner, loadOwnerTrustedSenders } from "./owner_settings.ts";
+import { effectiveTrustedSenderLoginsWithOwner, loadOwnerTrustedSenders } from "./owner_trust.ts";
 import { hasTrustedSenders, isListedLogin, senderCanSteer } from "./permissions.ts";
 import { fallbackPolicyDeployment, resolveRepoPolicy } from "./repo_policy.ts";
 import { effectivePickupLabel } from "./repo_settings.ts";

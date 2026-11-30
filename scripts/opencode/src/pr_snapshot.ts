@@ -24,7 +24,7 @@ import {
   leaveConflictsAuthorReason,
 } from "./ignore_conflicts.ts";
 import type { OwnerSnapshot } from "./owner_settings.ts";
-import { effectiveTrustedSenderLoginsWithOwner, resolveEffectiveTrustedSenderLogins } from "./owner_settings.ts";
+import { effectiveTrustedSenderLoginsWithOwner, resolveEffectiveTrustedSenderLogins } from "./owner_trust.ts";
 import type { Comment, Pull } from "./ports.ts";
 import type { CloserSnapshot, PrDecisionSnapshot } from "./pr_decision.ts";
 import {

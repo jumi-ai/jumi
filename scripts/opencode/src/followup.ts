@@ -98,7 +98,7 @@ import {
 } from "./implement.ts";
 import { gateShipAfterOpenCode, jobWithIssue, type ShipGate, snapshotFromJob } from "./issue_recheck.ts";
 import { confirmMergeOnlyProvenance } from "./merge_provenance.ts";
-import { resolveEffectiveTrustedSenderLogins } from "./owner_settings.ts";
+import { resolveEffectiveTrustedSenderLogins } from "./owner_trust.ts";
 import { senderCanSteer, trustedPushLogins, withIssueAuthorPermission } from "./permissions.ts";
 import type { Comment, InlineComment, Pull, PullReview } from "./ports.ts";
 import { type PersistedPrClosing, parsePersistedPrClosing, type RemainingItem } from "./pr_closing.ts";

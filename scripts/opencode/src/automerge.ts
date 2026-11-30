@@ -13,7 +13,7 @@ import type { ClaimedLoop } from "./claimed_worktree.ts";
 import { pushClaimedBranch } from "./claimed_worktree.ts";
 import type { ForgeKind } from "./forge.ts";
 import { forgeCapabilities } from "./forge_capabilities.ts";
-import { effectiveTrustedSenderLoginsWithOwner, loadOwnerTrustedSenders } from "./owner_settings.ts";
+import { effectiveTrustedSenderLoginsWithOwner, loadOwnerTrustedSenders } from "./owner_trust.ts";
 import { senderCanSteer } from "./permissions.ts";
 import type { Forge, IssueTimelineEvent } from "./ports.ts";
 import { discardPushObligationAfterFailedPush, recordPushObligationBeforePush } from "./push_confirm.ts";

@@ -1,4 +1,4 @@
-import { effectiveTrustedSenderLoginsWithOwner, loadOwnerTrustedSenders } from "./owner_settings.ts";
+import { effectiveTrustedSenderLoginsWithOwner, loadOwnerTrustedSenders } from "./owner_trust.ts";
 import type { Forge } from "./ports.ts";
 import {
   type CiGateWait,

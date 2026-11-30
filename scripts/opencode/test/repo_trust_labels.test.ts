@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { shouldEnqueuePullLabel } from "../src/followup_webhook.ts";
 import { shouldEnqueueGithubIssue } from "../src/github_webhook.ts";
-import { loadEffectiveTrustedSenderLogins } from "../src/owner_settings.ts";
+import { loadEffectiveTrustedSenderLogins } from "../src/owner_trust.ts";
 import { hasTrustedSenders, senderCanSteer } from "../src/permissions.ts";
 import {
   effectiveFollowupIgnoreLogins,

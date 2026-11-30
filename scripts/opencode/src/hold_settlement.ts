@@ -1,7 +1,7 @@
 import { JUMI_REVIEW_CONTEXT, latestStatuses } from "./ci.ts";
 import { isJumiWorkerBody } from "./followup_webhook.ts";
 import { resolveSettledHoldThreads } from "./hold_resolve.ts";
-import { resolveEffectiveTrustedSenderLogins } from "./owner_settings.ts";
+import { resolveEffectiveTrustedSenderLogins } from "./owner_trust.ts";
 import { senderCanSteer } from "./permissions.ts";
 import type { Comment, InlineComment, Pull, PullReview } from "./ports.ts";
 import {
