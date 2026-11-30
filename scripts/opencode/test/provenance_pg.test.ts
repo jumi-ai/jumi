@@ -517,4 +517,39 @@ describePg("PgProvenanceStore against real postgres", () => {
     expect(lookup.status).toBe("known");
     expect(lookup.contributors).toEqual([{ type: "claude", model: "claude-opus-5", effort: "high" }]);
   });
+
+  test("healable intents do not suppress an adjacent real pending intent", async () => {
+    await reset();
+    for (const jobId of [706, 707, 708]) {
+      await store.ensureIntent({
+        forge: "gitea",
+        owner: "kirmanak",
+        repo: "demo",
+        issueNumber: 12,
+        prNumber: 7,
+        branch: "jumi/issue-12-a",
+        jobId,
+        jobKey: `follow-up:kirmanak/demo#7:old-${jobId}`,
+        jobKind: "follow-up",
+        delivery: `d${jobId}`,
+      });
+    }
+    const scoped = reopen();
+    scoped.setJobLookup(async (jobId) => {
+      if (jobId === 706) return { state: "skipped", headSha: "oldHead" };
+      if (jobId === 707) return { state: "succeeded", headSha: "oldHead", reason: "stuck" };
+      if (jobId === 708) return { state: "succeeded", headSha: "oldHead" };
+      return undefined;
+    });
+    const review = await scoped.lookupForReview({
+      forge: "gitea",
+      owner: "kirmanak",
+      repo: "demo",
+      prNumber: 7,
+      headSha: "newHead",
+      branch: "jumi/issue-12-a",
+    });
+    expect(review.status).toBe("pending");
+    expect(review.jobId).toBe(708);
+  });
 });
