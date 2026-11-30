@@ -1499,8 +1499,9 @@ export async function implementIssue(
   // retry does not repeat it). A valid repository file never rescues a
   // denied owner. Checked at job start so queued work re-reads the file.
   {
-    const { isOwnerDenied, loadOwnerState, ownerDenialLogReason, ownerDenialReason } =
-      await import("./owner_denial.ts");
+    const { isOwnerDenied, loadOwnerState, ownerDenialLogReason, ownerDenialReason } = await import(
+      "./owner_denial.ts"
+    );
     let denied: string | undefined;
     try {
       const ownerState = await loadOwnerState(opts.api, opts.job.owner, log, opts.configRequiredOwners);

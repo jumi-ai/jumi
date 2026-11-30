@@ -2158,7 +2158,9 @@ export async function implementFollowUp(
   // hold release. One idempotent note where the job was started; retries
   // do not repeat it. Checked at start so queued work re-reads the file.
   {
-    const { isOwnerDenied, loadOwnerState, ownerDenialLogReason, ownerDenialReason } = await import("./owner_denial.ts");
+    const { isOwnerDenied, loadOwnerState, ownerDenialLogReason, ownerDenialReason } = await import(
+      "./owner_denial.ts"
+    );
     const { upsertWorkerComment } = await import("./gitea_issues.ts");
     let denied: string | undefined;
     try {
