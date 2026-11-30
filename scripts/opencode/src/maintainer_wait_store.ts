@@ -97,11 +97,17 @@ export function memoryRememberMaintainerWait(
   owner: string,
   repo: string,
   prNumber: number,
-  headSha?: string
+  headSha?: string,
+  decidedAtMs?: number
 ): void {
   if (!owner || !repo || !Number.isFinite(prNumber)) return;
   const sha = typeof headSha === "string" ? headSha.trim() : "";
-  rows.set(maintainerWaitKey(owner, repo, prNumber), { owner, repo, prNumber, headSha: sha, decidedAt: Date.now() });
+  let decidedAt = Number.isFinite(decidedAtMs) ? Number(decidedAtMs) : Date.now();
+  // Monotonic version: an overwrite within the same millisecond must still
+  // change the version so the guarded clear can tell newer from older.
+  const prev = rows.get(maintainerWaitKey(owner, repo, prNumber))?.decidedAt;
+  if (Number.isFinite(prev) && Number(prev) >= decidedAt) decidedAt = Number(prev) + 1;
+  rows.set(maintainerWaitKey(owner, repo, prNumber), { owner, repo, prNumber, headSha: sha, decidedAt });
 }
 
 export function memoryClearMaintainerWait(
@@ -139,10 +145,15 @@ export async function pgRememberMaintainerWait(
   owner: string,
   repo: string,
   prNumber: number,
-  headSha?: string
+  headSha?: string,
+  decidedAtMs?: number
 ): Promise<void> {
   if (!owner || !repo || !Number.isFinite(prNumber)) return;
   const sha = typeof headSha === "string" ? headSha.trim() : "";
+  // Optional explicit timestamp for tests. Production callers omit it and
+  // keep NOW() so rolling old/new images share the column without a schema
+  // change. `to_timestamp` keeps Postgres parity with Memory's epoch ms.
+  const explicit = Number.isFinite(decidedAtMs) ? Number(decidedAtMs) : undefined;
   try {
     // Case-insensitive upsert without a schema change (rolling-compatible):
     // a legacy row stored as `Acme/Demo` must match a lookup for `acme/demo`.
@@ -155,9 +166,26 @@ export async function pgRememberMaintainerWait(
       )
     );
     if (existing.length > 0) {
+      if (explicit !== undefined) {
+        await sql.unsafe(
+          `UPDATE maintainer_waits SET head_sha = $4, decided_at = to_timestamp($5 / 1000.0) WHERE LOWER(owner) = LOWER($1) AND LOWER(repo) = LOWER($2) AND pr_number = $3`,
+          [owner, repo, prNumber, sha, explicit]
+        );
+        return;
+      }
       await sql.unsafe(
         `UPDATE maintainer_waits SET head_sha = $4, decided_at = NOW() WHERE LOWER(owner) = LOWER($1) AND LOWER(repo) = LOWER($2) AND pr_number = $3`,
         [owner, repo, prNumber, sha]
+      );
+      return;
+    }
+    if (explicit !== undefined) {
+      await sql.unsafe(
+        `INSERT INTO maintainer_waits (owner, repo, pr_number, head_sha, decided_at)
+       VALUES ($1, $2, $3, $4, to_timestamp($5 / 1000.0))
+       ON CONFLICT (owner, repo, pr_number)
+       DO UPDATE SET head_sha = EXCLUDED.head_sha, decided_at = EXCLUDED.decided_at`,
+        [owner, repo, prNumber, sha, explicit]
       );
       return;
     }
@@ -329,7 +357,7 @@ export async function pgMarkPullClosedRow(sql: SqlClient, owner: string, repo: s
 /** Minimal structural surface for the best-effort helpers. No import cycle with the sit store. */
 export interface MaintainerWaitSink {
   clear(owner: string, repo: string, number: number): Promise<void>;
-  rememberMaintainerWait?(owner: string, repo: string, prNumber: number, headSha?: string): Promise<void>;
+  rememberMaintainerWait?(owner: string, repo: string, prNumber: number, headSha?: string, decidedAtMs?: number): Promise<void>;
   clearMaintainerWait?(owner: string, repo: string, prNumber: number): Promise<void>;
   getMaintainerWait?(owner: string, repo: string, prNumber: number): Promise<MaintainerWaitRecord | undefined>;
 }
@@ -341,12 +369,13 @@ export async function rememberMaintainerWaitBestEffort(
   repo: string,
   prNumber: number,
   headSha?: string,
-  logger?: (message: string) => void
+  logger?: (message: string) => void,
+  decidedAtMs?: number
 ): Promise<void> {
   if (!sits?.rememberMaintainerWait) return;
   if (!owner || !repo || !Number.isFinite(prNumber)) return;
   try {
-    await sits.rememberMaintainerWait(owner, repo, prNumber, headSha);
+    await sits.rememberMaintainerWait(owner, repo, prNumber, headSha, decidedAtMs);
   } catch (err) {
     logger?.(`maintainer wait remember failed ${owner}/${repo}#${prNumber}: ${errorMessage(err)}`);
   }
@@ -375,10 +404,16 @@ export async function clearMaintainerWaitBestEffort(
 
 /**
  * Guarded maintainer-wait clear: a delayed completion for an older review
- * must not clear a newer wait, even on the same head SHA. When explicit PR
- * identity exists, only clear when the settled head matches the current
- * wait's head (or the wait has no head). Without identity, never clear here:
- * the caller must have fresh positive evidence for this exact hold.
+ * must not clear a newer wait, even on the same head SHA. The single per-PR
+ * row is overwritten by each new question, so the caller snapshots
+ * `decidedAt` (the ledger version) before its fresh forge reads and passes
+ * it as `expectedDecidedAtMs`: the clear only proceeds when the stored row
+ * still carries that version. A newer wait that overwrote the row mid-settle
+ * (or a fresh wait that appeared after an absent snapshot) keeps the board
+ * state. When explicit PR identity exists, the settled head must also match
+ * the current wait's head (or the wait has no head). Without identity, never
+ * clear here. When `expectedDecidedAtMs` is omitted the head-only guard
+ * applies so older callers keep working.
  */
 export async function clearSettledMaintainerWaitBestEffort(
   sits: MaintainerWaitSink | undefined,
@@ -386,15 +421,23 @@ export async function clearSettledMaintainerWaitBestEffort(
   repo: string,
   prNumber: number,
   settledHeadSha: string,
-  logger?: (message: string) => void
+  logger?: (message: string) => void,
+  expectedDecidedAtMs?: number
 ): Promise<boolean> {
   if (!sits) return false;
   const want = (settledHeadSha ?? "").trim().toLowerCase();
+  const settled = Number(expectedDecidedAtMs);
+  const haveExpected = Number.isFinite(settled) ? settled : undefined;
   try {
     const detail = await sits.getMaintainerWait?.(owner, repo, prNumber);
     if (detail) {
       const have = (detail.headSha ?? "").trim().toLowerCase();
       if (have && want && have !== want) return false;
+      // Same-head delayed completion: only the matching review's board state
+      // clears. Equal versions clear (no overwrite since the snapshot).
+      if (haveExpected !== undefined && detail.decidedAt !== haveExpected) {
+        return false;
+      }
     }
   } catch {
     // Missing table on old images reads as no detail: fall through to clear.

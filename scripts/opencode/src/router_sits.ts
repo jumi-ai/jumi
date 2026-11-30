@@ -219,7 +219,7 @@ export interface RouterSitStore {
   isPullClosed?(owner: string, repo: string, number: number): Promise<boolean>;
   listClosedPulls?(): Promise<ClosedPullRecord[]>;
   /** Explicit PR identity for new maintainer waits. Absent on old images. */
-  rememberMaintainerWait?(owner: string, repo: string, prNumber: number, headSha?: string): Promise<void>;
+  rememberMaintainerWait?(owner: string, repo: string, prNumber: number, headSha?: string, decidedAtMs?: number): Promise<void>;
   clearMaintainerWait?(owner: string, repo: string, prNumber: number): Promise<void>;
   getMaintainerWait?(owner: string, repo: string, prNumber: number): Promise<MW.MaintainerWaitRecord | undefined>;
   listMaintainerWaits?(): Promise<MW.MaintainerWaitRecord[]>;
@@ -305,8 +305,8 @@ export class MemoryRouterSitStore implements RouterSitStore {
     return capSitList([...this.closed.values()].map((row) => ({ ...row })));
   }
 
-  async rememberMaintainerWait(owner: string, repo: string, prNumber: number, headSha?: string): Promise<void> {
-    MW.memoryRememberMaintainerWait(this.maintainerWaits, owner, repo, prNumber, headSha);
+  async rememberMaintainerWait(owner: string, repo: string, prNumber: number, headSha?: string, decidedAtMs?: number): Promise<void> {
+    MW.memoryRememberMaintainerWait(this.maintainerWaits, owner, repo, prNumber, headSha, decidedAtMs);
   }
 
   async clearMaintainerWait(owner: string, repo: string, prNumber: number): Promise<void> {
@@ -496,8 +496,8 @@ export class PgRouterSitStore implements RouterSitStore {
     }
   }
 
-  async rememberMaintainerWait(owner: string, repo: string, prNumber: number, headSha?: string): Promise<void> {
-    await MW.pgRememberMaintainerWait(this.sql, owner, repo, prNumber, headSha);
+  async rememberMaintainerWait(owner: string, repo: string, prNumber: number, headSha?: string, decidedAtMs?: number): Promise<void> {
+    await MW.pgRememberMaintainerWait(this.sql, owner, repo, prNumber, headSha, decidedAtMs);
   }
 
   async clearMaintainerWait(owner: string, repo: string, prNumber: number): Promise<void> {

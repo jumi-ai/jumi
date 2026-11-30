@@ -193,13 +193,28 @@ describe("board maintainer waits (#1094)", () => {
   test("delayed older completion does not clear a newer same-head wait", async () => {
     const sits = new MemoryRouterSitStore();
     await sits.remember("acme", "demo", 127, "waiting-maintainer");
-    // Newer wait on the same head.
-    await sits.rememberMaintainerWait?.("acme", "demo", 127, HEAD);
+    const olderAt = Date.parse("2026-11-19T00:00:00Z");
+    const newerAt = Date.parse("2026-11-20T00:00:00Z");
+    // Older wait on the same head; the delayed completion snapshots it.
+    await sits.rememberMaintainerWait?.("acme", "demo", 127, HEAD, olderAt);
     const { clearSettledMaintainerWaitBestEffort } = await import("../src/router_sits.ts");
+    const expected = (await sits.getMaintainerWait?.("acme", "demo", 127))?.decidedAt;
     // Older completion for a different head must not clear.
-    const kept = await clearSettledMaintainerWaitBestEffort(sits, "acme", "demo", 127, HEAD2);
-    expect(kept).toBe(false);
+    const keptHead = await clearSettledMaintainerWaitBestEffort(sits, "acme", "demo", 127, HEAD2, undefined, expected);
+    expect(keptHead).toBe(false);
     expect((await sits.get("acme", "demo", 127))?.reason).toBe("waiting-maintainer");
+    // A newer question overwrites the single per-PR row on the same head.
+    await sits.rememberMaintainerWait?.("acme", "demo", 127, HEAD, newerAt);
+    // The delayed older completion (stale snapshot version) must not clear it.
+    const keptSameHead = await clearSettledMaintainerWaitBestEffort(sits, "acme", "demo", 127, HEAD, undefined, expected);
+    expect(keptSameHead).toBe(false);
+    expect((await sits.get("acme", "demo", 127))?.reason).toBe("waiting-maintainer");
+    expect((await sits.getMaintainerWait?.("acme", "demo", 127))?.headSha).toBe(HEAD);
+    // The matching (current-version) completion clears.
+    const current = (await sits.getMaintainerWait?.("acme", "demo", 127))?.decidedAt;
+    const cleared = await clearSettledMaintainerWaitBestEffort(sits, "acme", "demo", 127, HEAD, undefined, current);
+    expect(cleared).toBe(true);
+    expect(await sits.get("acme", "demo", 127)).toBeUndefined();
   });
 
   test("legacy stale versus ambiguous verification", async () => {
