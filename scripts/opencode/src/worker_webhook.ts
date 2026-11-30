@@ -37,6 +37,9 @@ import type { HoldStatusApi } from "./suggestion_hold.ts";
 import type { IssueJob, ReviewJob } from "./types.ts";
 import { errorMessage } from "./util/error.ts";
 import { assertRepositoryPolicy, parsePullRequestPayload, peekWebhookAction, type WebhookPolicy } from "./webhook.ts";
+import { markPullClosedBestEffort, settleReviewsForClosedPull } from "./worker_pr_close.ts";
+
+export { settleReviewsForClosedPull };
 
 export type WorkerWebhookPolicy = WebhookPolicy & {
   botUsername: string;
@@ -361,64 +364,6 @@ async function deleteCheckpointForCancelBestEffort(
   await deleteCheckpointForIssueViaForge(api, owner, repo, issueNumber, { log: logger });
 }
 
-/** Best-effort closed/merged marker for the board requeue filter. Never fails the webhook. */
-async function markPullClosedBestEffort(
-  sits: RouterSitStore | undefined,
-  owner: string,
-  repo: string,
-  number: number,
-  logger: (message: string) => void
-): Promise<void> {
-  if (!sits?.markPullClosed || !owner || !repo || !Number.isFinite(number)) return;
-  try {
-    await sits.markPullClosed(owner, repo, number);
-  } catch (err) {
-    logger(`closed marker remember failed: ${errorMessage(err)}`);
-  }
-}
-
-/** Best-effort settle for a closed pull's review rows (queued -> cancelled, leased -> cancel_requested). */
-async function cancelReviewsForPullClosedBestEffort(
-  review: unknown,
-  owner: string,
-  repo: string,
-  prNumber: number,
-  logger: (message: string) => void
-): Promise<void> {
-  const cancel = (review as { cancelQueuedForPull?: unknown } | undefined)?.cancelQueuedForPull;
-  if (typeof cancel !== "function" || !owner || !repo || !Number.isFinite(prNumber)) return;
-  try {
-    const fn = cancel as (o: string, r: string, n: number) => Promise<number>;
-    const cancelled = await fn.call(review, owner, repo, prNumber);
-    if (cancelled > 0) logger(`cancelled ${cancelled} queued review row(s) for closed ${owner}/${repo}#${prNumber}`);
-  } catch (err) {
-    logger(`review cancel for closed pull failed: ${errorMessage(err)}`);
-  }
-}
-
-/** Shared closed-pull settle: board marker + review cancel, each best-effort and independent. */
-export async function settleReviewsForClosedPull(
-  sits: Pick<RouterSitStore, "markPullClosed"> | undefined,
-  review: unknown,
-  owner: string,
-  repo: string,
-  prNumber: number,
-  logger: (message: string) => void
-): Promise<void> {
-  await markPullClosedBestEffort(sits as RouterSitStore | undefined, owner, repo, prNumber, logger);
-  await cancelReviewsForPullClosedBestEffort(review, owner, repo, prNumber, logger);
-  const store = review as
-    | { markFindingsOpenAtMerge?: (o: string, r: string, n: number) => Promise<number> }
-    | undefined;
-  if (store && typeof store.markFindingsOpenAtMerge === "function") {
-    try {
-      await store.markFindingsOpenAtMerge(owner, repo, prNumber);
-    } catch (err) {
-      logger(`finding merge settle failed: ${errorMessage(err)}`);
-    }
-  }
-}
-
 function wakeFailedResponse(err: unknown, logger: (message: string) => void): Response {
   if (isQueueUnavailable(err)) {
     logger(`queue unavailable: ${err.message}`);
@@ -613,6 +558,25 @@ export async function handleWorkerWebhookEvent(
   // Handle only assigned/unassigned. Any other pull_request action skips 202, never 400.
   if (isPullAssignWebhookEvent(event, eventType)) {
     const action = peekWebhookAction(rawBody);
+    // Reopen means open again: drop the closed marker (worker-only deploys).
+    if (
+      action === "opened" ||
+      action === "reopened" ||
+      action === "ready_for_review" ||
+      action === "synchronize" ||
+      action === "synchronized"
+    ) {
+      try {
+        const payload = parsePullRequestPayload(rawBody);
+        const [reopenOwner, reopenRepo] = payload.repository.full_name.split("/");
+        if (reopenOwner && reopenRepo)
+          await deps.sits
+            ?.clearPullClosed?.(reopenOwner, reopenRepo, payload.pull_request.number)
+            .catch(() => undefined);
+      } catch {
+        /* Best-effort marker clear only. */
+      }
+    }
     if (action === "opened") {
       try {
         const payload = parsePullRequestPayload(rawBody);
@@ -697,12 +661,28 @@ export async function handleWorkerWebhookEvent(
         try {
           const jobs = await wakeJobsFromPull(payload, delivery, policy, deps, logger);
           if (jobs.length === 0) {
-            // Close or merge that needs no kick removes the record.
+            // Close or merge that needs no kick removes the record. A
+            // deferred close settled nothing (transient forge read): return
+            // 503 so the forge retries instead of acking 202 and stranding
+            // the close. The sit clear waits for the retry's durable settle.
             if (deps.sits) {
               const [owner, repo] = payload.repository.full_name.split("/");
               const prNumber = payload.pull_request.number;
               if (owner && repo) {
-                await settleReviewsForClosedPull(deps.sits, deps.review, owner, repo, prNumber, logger);
+                const settled = await settleReviewsForClosedPull(
+                  deps.sits,
+                  deps.review,
+                  owner,
+                  repo,
+                  prNumber,
+                  logger,
+                  {
+                    api: deps.api,
+                  }
+                );
+                if (settled.deferred) {
+                  return json(503, { error: "close deferred: forge unavailable" });
+                }
                 const cleared = await clearSitForEnqueue(deps.sits, owner, repo, prNumber, logger);
                 if (cleared) return cleared;
               }
@@ -710,24 +690,69 @@ export async function handleWorkerWebhookEvent(
               const [owner, repo] = payload.repository.full_name.split("/");
               const prNumber = payload.pull_request.number;
               if (owner && repo) {
-                await settleReviewsForClosedPull(undefined, deps.review, owner, repo, prNumber, logger);
+                const settled = await settleReviewsForClosedPull(
+                  undefined,
+                  deps.review,
+                  owner,
+                  repo,
+                  prNumber,
+                  logger,
+                  {
+                    api: deps.api,
+                  }
+                );
+                if (settled.deferred) {
+                  return json(503, { error: "close deferred: forge unavailable" });
+                }
               }
             }
             return skipped(action ? `unsupported action ${action}` : "no waiting issues to wake", logger);
           }
           // The pull itself is closed even when blocked issues wake: mark it
           // so the board hides its requeue row. The woken issue rows are separate.
+          // A deferred close settled nothing (transient forge read): return
+          // 503 so the forge retries instead of acking 202 and stranding
+          // the close. The woken jobs wait for the retry's durable settle.
           try {
             const [owner, repo] = payload.repository.full_name.split("/");
             const prNumber = payload.pull_request.number;
             if (owner && repo) {
-              await settleReviewsForClosedPull(deps.sits, deps.review, owner, repo, prNumber, logger);
+              const settled = await settleReviewsForClosedPull(deps.sits, deps.review, owner, repo, prNumber, logger, {
+                api: deps.api,
+              });
+              if (settled.deferred) {
+                return json(503, { error: "close deferred: forge unavailable" });
+              }
             }
-          } catch {
+          } catch (settleErr) {
+            if (isQueueUnavailable(settleErr)) {
+              logger(`queue unavailable: ${errorMessage(settleErr)}`);
+              return json(503, { error: "queue unavailable" });
+            }
             // Best-effort marker only; the enqueue below owns the response.
           }
           return await enqueueJobList(jobs, deps.queue, delivery, logger, deps.sits);
         } catch (err) {
+          // Dependency-wake lookup failures must not skip the close settle:
+          // the pull is still closed, so cancel review/worker rows first.
+          try {
+            const [owner, repo] = payload.repository.full_name.split("/");
+            const prNumber = payload.pull_request.number;
+            if (owner && repo) {
+              const settled = await settleReviewsForClosedPull(deps.sits, deps.review, owner, repo, prNumber, logger, {
+                api: deps.api,
+              });
+              if (settled.deferred) {
+                return json(503, { error: "close deferred: forge unavailable" });
+              }
+            }
+          } catch (settleErr) {
+            if (isQueueUnavailable(settleErr)) {
+              logger(`queue unavailable: ${errorMessage(settleErr)}`);
+              return json(503, { error: "queue unavailable" });
+            }
+            // Best-effort settle only; the wake failure owns the response.
+          }
           return wakeFailedResponse(err, logger);
         }
       }

@@ -83,6 +83,28 @@ import { deleteReviewStuckLatch } from "./stuck.ts";
 import { isExternalIssueJob } from "./tracker.ts";
 import type { IssueJob, IssueJobTrigger, ReviewJob } from "./types.ts";
 import { assertValidIssueJobForEnqueue } from "./worker_intent.ts";
+import {
+  asRows,
+  cancelMemoryWorkerJobsForPull,
+  isClosedPrObsoleteReason,
+  isFollowUpKind,
+  num,
+  parkMemoryObsoleteFollowUp,
+  parkPgObsoleteFollowUp,
+  payloadGeneration,
+  pgCancelWorkerJobsForPull,
+  pgLatchGenerationTx,
+  pgLockWakeKeys,
+  pgPayloadGeneration,
+  pgPromoteOldestPendingTx,
+  settleMemoryCancelledFollowUp,
+  settlePgCancelledFollowUp,
+  str,
+  WAKE_PARK_CANCELLED,
+  WAKE_PARK_DROPPED,
+  WAKE_PARK_GENERATION_RESET,
+  WAKE_PARK_OBSOLETE_HEAD,
+} from "./worker_pr_close.ts";
 
 export { isQueueUnavailable, QueueUnavailableError } from "./sql_client.ts";
 
@@ -513,6 +535,15 @@ export interface ReviewJobStore {
    */
   cancelQueuedForIssue(owner: string, repo: string, issueNumber: number): Promise<number>;
   cancelQueuedForPull(owner: string, repo: string, prNumber: number): Promise<number>; // queued->cancelled, leased->cancel_requested
+  /**
+   * Close/merge settle for worker rows: queued conflict/follow-up rows for the exact
+   * repository and PR number become `cancelled`; leased rows stay `leased` but are
+   * flagged `cancel_requested` so the running job settles itself via `markCancelled`.
+   * Follow-up wake causes park generation-scoped (`settlingGen + 1`) with no promotion:
+   * stale pending triggers never promote and a newer reopen wake stays pending.
+   * Implement rows, other PRs, and other repos are untouched. Returns queued rows cancelled.
+   */
+  cancelWorkerJobsForPull(owner: string, repo: string, prNumber: number): Promise<number>;
   /** True when the router has marked a leased row cancel-requested. Polled on every heartbeat. */
   isCancelRequested(id: number): Promise<boolean>;
   /**
@@ -1264,25 +1295,7 @@ function memoryHandoverPendings(
   return holder.__reviewHandoverPending;
 }
 
-/** Follow-up wake-cause park reasons (issue #838). */
-const WAKE_PARK_CANCELLED = "cancelled";
-const WAKE_PARK_DROPPED = "dropped";
-const WAKE_PARK_OBSOLETE_HEAD = "obsolete-head";
-const WAKE_PARK_GENERATION_RESET = "generation-reset";
-
 /** Single shared payload-generation helper lives in followup_wake_causes.ts. */
-
-function isFollowUpKind(kind: JobKind | string | null | undefined): boolean {
-  return kind === "follow-up";
-}
-
-/** Per-key advisory serialization for follow-up wake handling (Postgres). */
-async function pgLockWakeKeys(tx: SqlClient, keys: readonly string[]): Promise<void> {
-  const sorted = [...new Set(keys)].sort();
-  for (const key of sorted) {
-    await tx.unsafe(`SELECT pg_advisory_xact_lock(hashtext($1)::bigint)`, [key]);
-  }
-}
 
 function jobPrUpdatedAtMs(job: ReviewJob): number | null {
   if (!job.prUpdatedAt) return null;
@@ -1357,10 +1370,6 @@ function issueJobPayload(job: IssueJob): IssueJobPayload {
     ...(job.strictRefresh ? { strictRefresh: true as const } : {}),
     ...(typeof job.strictBaseSha === "string" && job.strictBaseSha ? { strictBaseSha: job.strictBaseSha } : {}),
   };
-}
-
-function payloadGeneration(payload: IssueJobPayload | null | undefined): number {
-  return payloadGenerationOf(payload);
 }
 
 function issueJobPayloadAt(job: IssueJob, generation: number): IssueJobPayload {
@@ -1788,6 +1797,16 @@ export class MemoryReviewJobStore implements ReviewJobStore {
   enqueueIssue(job: IssueJob): Promise<EnqueueResult> {
     return this.locked(async () => {
       assertValidIssueJobForEnqueue(job);
+      // A reopen/synchronize means the pull is open again: drop the closed
+      // marker even when this enqueue dedupes (same SHA) or parks behind
+      // inflight work. Mirrors `enqueue` for review rows so worker-only
+      // follow-ups after a close→reopen cycle are not mis-settled as closed.
+      if (
+        job.prNumber &&
+        (isPullReopenAction(job.action) || job.action === "synchronize" || job.action === "synchronized")
+      ) {
+        await this.sits.clearPullClosed?.(job.owner, job.repo, job.prNumber);
+      }
       const key = workerJobKey(job);
       const kind = workerJobKind(job);
       const now = Date.now();
@@ -2319,23 +2338,32 @@ export class MemoryReviewJobStore implements ReviewJobStore {
         return { cancelled: settled.cancelled, promoted: 0, parked: 0 };
       }
       if (settled.cancelled) {
-        let parked = 0;
-        const latchGen = this.latchGenerationFor(owner, repo, issueNumber);
-        if (latchGen > 0) {
-          parked += await this.wakeCauses.parkPendingForKey(key, WAKE_PARK_GENERATION_RESET, {
-            generation: latchGen,
-          });
-        }
-        parked += await this.wakeCauses.parkPendingForKey(key, WAKE_PARK_CANCELLED, {
-          generation: settlingGen + 1,
-        });
-        const promoted = await this.promoteOldestPendingForKeyLocked(key);
-        return { cancelled: true, promoted, parked };
+        const tail = await settleMemoryCancelledFollowUp(
+          {
+            wakeCauses: this.wakeCauses,
+            sits: this.sits,
+            latchGenerationFor: (o, r, i) => this.latchGenerationFor(o, r, i),
+            promote: (promoteKey) => this.promoteOldestPendingForKeyLocked(promoteKey),
+          },
+          { jobKey: key, settlingGen, owner, repo, issueNumber, prNumber: row.prNumber },
+          isClosedPrObsoleteReason(outcome.reason)
+        );
+        return { cancelled: true, ...tail };
       }
       const parkAll = outcome.parkWakesReason?.trim();
       if (parkAll) {
         const parked = await this.wakeCauses.parkPendingForKey(key, parkAll);
         return { cancelled: false, promoted: 0, parked };
+      }
+      if (isClosedPrObsoleteReason(outcome.reason)) {
+        const tail = await parkMemoryObsoleteFollowUp(
+          {
+            wakeCauses: this.wakeCauses,
+            latchGenerationFor: (o, r, i) => this.latchGenerationFor(o, r, i),
+          },
+          { jobKey: key, settlingGen, owner, repo, issueNumber }
+        );
+        return { cancelled: false, ...tail };
       }
       const wake = await this.settleFollowUpPendingLocked(key, owner, repo, issueNumber);
       return { cancelled: false, promoted: wake.promoted, parked: wake.parked };
@@ -2362,18 +2390,17 @@ export class MemoryReviewJobStore implements ReviewJobStore {
       if (settled.cancelled) {
         pendings.delete(id);
         if (!isFollowUpKind(kind)) return { cancelled: true, promoted: 0, parked: 0 };
-        let parked = 0;
-        const latchGen = this.latchGenerationFor(owner, repo, issueNumber);
-        if (latchGen > 0) {
-          parked += await this.wakeCauses.parkPendingForKey(key, WAKE_PARK_GENERATION_RESET, {
-            generation: latchGen,
-          });
-        }
-        parked += await this.wakeCauses.parkPendingForKey(key, WAKE_PARK_CANCELLED, {
-          generation: settlingGen + 1,
-        });
-        const promoted = await this.promoteOldestPendingForKeyLocked(key);
-        return { cancelled: true, promoted, parked };
+        const tail = await settleMemoryCancelledFollowUp(
+          {
+            wakeCauses: this.wakeCauses,
+            sits: this.sits,
+            latchGenerationFor: (o, r, i) => this.latchGenerationFor(o, r, i),
+            promote: (promoteKey) => this.promoteOldestPendingForKeyLocked(promoteKey),
+          },
+          { jobKey: key, settlingGen, owner, repo, issueNumber, prNumber: row.prNumber },
+          isClosedPrObsoleteReason(outcome.reason)
+        );
+        return { cancelled: true, ...tail };
       }
       if (settled.requeued) return { cancelled: false, promoted: 0, parked: 0 };
       if (isHandoverPendingStatus(publishedStatus) && !pendings.has(id)) {
@@ -2384,6 +2411,16 @@ export class MemoryReviewJobStore implements ReviewJobStore {
       if (parkAll) {
         const parked = await this.wakeCauses.parkPendingForKey(key, parkAll);
         return { cancelled: false, promoted: 0, parked };
+      }
+      if (isClosedPrObsoleteReason(outcome.reason)) {
+        const tail = await parkMemoryObsoleteFollowUp(
+          {
+            wakeCauses: this.wakeCauses,
+            latchGenerationFor: (o, r, i) => this.latchGenerationFor(o, r, i),
+          },
+          { jobKey: key, settlingGen, owner, repo, issueNumber }
+        );
+        return { cancelled: false, ...tail };
       }
       const wake = await this.settleFollowUpPendingLocked(key, owner, repo, issueNumber);
       return { cancelled: false, promoted: wake.promoted, parked: wake.parked };
@@ -2420,16 +2457,16 @@ export class MemoryReviewJobStore implements ReviewJobStore {
           row.cancelRequested = false;
           row.updatedAt = ts;
           if (isFollowUpKind(kind)) {
-            const latchGen = this.latchGenerationFor(owner, repo, issueNumber);
-            if (latchGen > 0) {
-              await this.wakeCauses.parkPendingForKey(key, WAKE_PARK_GENERATION_RESET, {
-                generation: latchGen,
-              });
-            }
-            await this.wakeCauses.parkPendingForKey(key, WAKE_PARK_CANCELLED, {
-              generation: settlingGen + 1,
-            });
-            await this.promoteOldestPendingForKeyLocked(key);
+            await settleMemoryCancelledFollowUp(
+              {
+                wakeCauses: this.wakeCauses,
+                sits: this.sits,
+                latchGenerationFor: (o, r, i) => this.latchGenerationFor(o, r, i),
+                promote: (promoteKey) => this.promoteOldestPendingForKeyLocked(promoteKey),
+              },
+              { jobKey: key, settlingGen, owner, repo, issueNumber, prNumber: row.prNumber },
+              false
+            );
           }
           continue;
         }
@@ -3656,6 +3693,22 @@ export class MemoryReviewJobStore implements ReviewJobStore {
     });
   }
 
+  cancelWorkerJobsForPull(owner: string, repo: string, prNumber: number): Promise<number> {
+    return cancelMemoryWorkerJobsForPull(
+      {
+        rows: this.rows,
+        wakeCauses: this.wakeCauses,
+        sits: this.sits,
+        latchGenerationFor: (o, r, i) => this.latchGenerationFor(o, r, i),
+        promote: (key) => this.promoteOldestPendingForKeyLocked(key),
+        runExclusive: (fn) => this.locked(fn),
+      },
+      owner,
+      repo,
+      prNumber
+    );
+  }
+
   isCancelRequested(id: number): Promise<boolean> {
     return this.locked(() => {
       const row = this.rows.find((item) => item.id === id);
@@ -3673,6 +3726,7 @@ export class MemoryReviewJobStore implements ReviewJobStore {
       const owner = row.owner;
       const repo = row.repo;
       const issueNumber = row.issueNumber;
+      const prNumber = row.prNumber;
       row.state = "cancelled";
       row.leasedBy = null;
       row.leasedUntil = null;
@@ -3680,12 +3734,16 @@ export class MemoryReviewJobStore implements ReviewJobStore {
       row.cancelRequested = false;
       row.updatedAt = Date.now();
       if (!isFollowUpKind(kind)) return;
-      const latchGen = this.latchGenerationFor(owner, repo, issueNumber);
-      if (latchGen > 0) {
-        await this.wakeCauses.parkPendingForKey(key, WAKE_PARK_GENERATION_RESET, { generation: latchGen });
-      }
-      await this.wakeCauses.parkPendingForKey(key, WAKE_PARK_CANCELLED, { generation: settlingGen + 1 });
-      await this.promoteOldestPendingForKeyLocked(key);
+      await settleMemoryCancelledFollowUp(
+        {
+          wakeCauses: this.wakeCauses,
+          sits: this.sits,
+          latchGenerationFor: (o, r, i) => this.latchGenerationFor(o, r, i),
+          promote: (promoteKey) => this.promoteOldestPendingForKeyLocked(promoteKey),
+        },
+        { jobKey: key, settlingGen, owner, repo, issueNumber, prNumber },
+        false
+      );
     });
   }
 
@@ -4271,27 +4329,6 @@ export function isUniqueViolation(err: unknown): boolean {
   return false;
 }
 
-function asRows<T>(result: unknown): T[] {
-  if (Array.isArray(result)) return result as T[];
-  if (result && typeof result === "object" && Array.isArray((result as { rows?: unknown }).rows)) {
-    return (result as { rows: T[] }).rows;
-  }
-  return [];
-}
-
-function num(value: unknown): number {
-  if (typeof value === "bigint") return Number(value);
-  if (typeof value === "number") return value;
-  if (typeof value === "string" && value !== "") return Number(value);
-  throw new Error(`expected number, got ${typeof value}`);
-}
-
-function str(value: unknown): string {
-  if (typeof value === "string") return value;
-  if (value == null) return "";
-  return String(value);
-}
-
 function strOrNull(value: unknown): string | null {
   if (value == null) return null;
   return String(value);
@@ -4601,6 +4638,7 @@ async function pgMarkPublishedUpdate(
   owner: string;
   repo: string;
   issueNumber: number | null;
+  prNumber: number;
   payload: unknown;
 }> {
   // Cancel wins atomically like the rewake branch: a mark that lands after
@@ -4612,6 +4650,7 @@ async function pgMarkPublishedUpdate(
     owner: unknown;
     repo: unknown;
     issue_number: unknown;
+    pr_number: unknown;
     payload: unknown;
   }>(
     await sql.unsafe(
@@ -4626,7 +4665,7 @@ async function pgMarkPublishedUpdate(
            leased_started_at = NULL,
            updated_at = NOW()
        WHERE id = $1 AND leased_by = $2 AND state = 'leased'
-       RETURNING state, job_key, kind, owner, repo, issue_number, payload`,
+       RETURNING state, job_key, kind, owner, repo, issue_number, pr_number, payload`,
       [id, leasedBy, outcome.state, outcome.reason ?? null, isCiRewakeOutcome(outcome)]
     )
   );
@@ -4639,100 +4678,9 @@ async function pgMarkPublishedUpdate(
     owner: str(row.owner),
     repo: str(row.repo),
     issueNumber: row.issue_number == null || row.issue_number === "" ? null : num(row.issue_number),
+    prNumber: row.pr_number == null || row.pr_number === "" ? 0 : num(row.pr_number),
     payload: row.payload,
   };
-}
-
-function pgPayloadGeneration(payload: unknown): number {
-  let parsed: unknown = payload;
-  if (typeof payload === "string") {
-    try {
-      parsed = JSON.parse(payload);
-    } catch {
-      return 0;
-    }
-  }
-  return payloadGenerationOf(parsed);
-}
-
-async function pgLatchGenerationTx(
-  tx: SqlClient,
-  owner: string,
-  repo: string,
-  issueNumber: number | null
-): Promise<number> {
-  if (issueNumber == null) return 0;
-  const rows = asRows<{ generation: unknown }>(
-    await tx.unsafe(`SELECT generation FROM issue_skip_latches WHERE owner = $1 AND repo = $2 AND issue_number = $3`, [
-      owner,
-      repo,
-      issueNumber,
-    ])
-  );
-  return rows[0] ? num(rows[0].generation) : 0;
-}
-
-/**
- * Promote the oldest still-valid pending cause for `key` into an ordinary
- * queued follow-up row. Must run inside the caller's transaction while the
- * caller holds `pg_advisory_xact_lock(hashtext(key))`, so a racing admission
- * (lock, recheck active row, then record pending or insert ordinary) cannot
- * slip between the settle and the promotion. Returns 1 when a row was
- * promoted, 0 otherwise. An in-flight insert conflict leaves the cause
- * pending only behind an actual queued/leased successor.
- */
-async function pgPromoteOldestPendingTx(
-  tx: SqlClient,
-  wakeCauses: PgFollowUpWakeCauseStore,
-  key: string
-): Promise<number> {
-  const pending = await wakeCauses.peekOldestPending(key, tx);
-  if (!pending) return 0;
-  const inflight = asRows<{ one: unknown }>(
-    await tx.unsafe(`SELECT 1 AS one FROM review_jobs WHERE job_key = $1 AND state IN ('queued', 'leased') LIMIT 1`, [
-      key,
-    ])
-  );
-  if (inflight.length > 0) return 0;
-  const inserted = asRows<{ id: unknown }>(
-    await tx.unsafe(
-      `INSERT INTO review_jobs (
-         job_key, kind, owner, repo, pr_number, head_sha, issue_number, payload, delivery, state, attempt
-       ) VALUES ($1, 'follow-up', $2, $3, $4, $5, $6, $7::jsonb, $8, 'queued', 0)
-       ON CONFLICT (job_key) WHERE state IN ('queued', 'leased')
-       DO NOTHING
-       RETURNING id`,
-      [
-        pending.jobKey,
-        pending.owner,
-        pending.repo,
-        pending.prNumber,
-        pending.headSha,
-        pending.issueNumber,
-        JSON.stringify(pending.payload),
-        pending.delivery,
-      ]
-    )
-  );
-  if (inserted.length === 0) {
-    const recheck = asRows<{ one: unknown }>(
-      await tx.unsafe(`SELECT 1 AS one FROM review_jobs WHERE job_key = $1 AND state IN ('queued', 'leased') LIMIT 1`, [
-        key,
-      ])
-    );
-    // Conflict behind a real successor: leave pending for the next settle.
-    // No successor means the conflict came from nowhere; leave pending rather
-    // than strand with a silent drop (the next settle re-attempts).
-    void recheck;
-    return 0;
-  }
-  const newId = num(inserted[0].id);
-  const ok = await wakeCauses.markPromoted(pending.id, newId, tx);
-  if (!ok) {
-    await tx.unsafe(`DELETE FROM review_jobs WHERE id = $1`, [newId]);
-    return 0;
-  }
-  return 1;
 }
 
 export class PgReviewJobStore implements ReviewJobStore {
@@ -4981,6 +4929,20 @@ export class PgReviewJobStore implements ReviewJobStore {
     const kind = workerJobKind(job);
     let followUpSupersededCount = 0;
     const result = await this.sql.begin(async (tx) => {
+      // A reopen/synchronize means the pull is open again: drop the closed
+      // marker even when this enqueue dedupes or parks behind inflight work.
+      // Mirrors the review `enqueue` reopen clear so worker-only follow-ups
+      // after a close→reopen cycle are not mis-settled as closed.
+      if (
+        job.prNumber &&
+        (isPullReopenAction(job.action) || job.action === "synchronize" || job.action === "synchronized")
+      ) {
+        await tx.unsafe(`DELETE FROM closed_pulls WHERE owner = $1 AND repo = $2 AND number = $3`, [
+          job.owner,
+          job.repo,
+          job.prNumber,
+        ]);
+      }
       if (isFollowUpKind(kind)) {
         if (job.prNumber) {
           const oldKeys = asRows<{ job_key: unknown }>(
@@ -5822,25 +5784,28 @@ export class PgReviewJobStore implements ReviewJobStore {
         return { cancelled: settled.state === "cancelled", promoted: 0, parked: 0 };
       }
       if (settled.state === "cancelled") {
-        let parked = 0;
-        const latchGen = await pgLatchGenerationTx(tx, settled.owner, settled.repo, settled.issueNumber);
-        if (latchGen > 0) {
-          parked += await this.wakeCauses.parkPendingForKey(settled.jobKey, WAKE_PARK_GENERATION_RESET, {
-            generation: latchGen,
-            tx,
-          });
-        }
-        parked += await this.wakeCauses.parkPendingForKey(settled.jobKey, WAKE_PARK_CANCELLED, {
-          generation: pgPayloadGeneration(settled.payload) + 1,
+        const tail = await settlePgCancelledFollowUp(
           tx,
-        });
-        const promoted = await pgPromoteOldestPendingTx(tx, this.wakeCauses, settled.jobKey);
-        return { cancelled: true, promoted, parked };
+          this.wakeCauses,
+          settled,
+          isClosedPrObsoleteReason(outcome.reason)
+        );
+        return { cancelled: true, ...tail };
       }
       const parkAll = outcome.parkWakesReason?.trim();
       if (parkAll) {
         const parked = await this.wakeCauses.parkPendingForKey(settled.jobKey, parkAll, { tx });
         return { cancelled: false, promoted: 0, parked };
+      }
+      if (isClosedPrObsoleteReason(outcome.reason)) {
+        const tail = await parkPgObsoleteFollowUp(tx, this.wakeCauses, {
+          jobKey: settled.jobKey,
+          owner: settled.owner,
+          repo: settled.repo,
+          issueNumber: settled.issueNumber,
+          payload: settled.payload,
+        });
+        return { cancelled: false, ...tail };
       }
       let parked = 0;
       const latchGen = await pgLatchGenerationTx(tx, settled.owner, settled.repo, settled.issueNumber);
@@ -5874,20 +5839,13 @@ export class PgReviewJobStore implements ReviewJobStore {
       if (settled.state === "cancelled") {
         await tx.unsafe(`DELETE FROM review_handover_pending WHERE review_job_id = $1`, [id]);
         if (!isFollowUpKind(settled.kind)) return { cancelled: true, promoted: 0, parked: 0 };
-        let parked = 0;
-        const latchGen = await pgLatchGenerationTx(tx, settled.owner, settled.repo, settled.issueNumber);
-        if (latchGen > 0) {
-          parked += await this.wakeCauses.parkPendingForKey(settled.jobKey, WAKE_PARK_GENERATION_RESET, {
-            generation: latchGen,
-            tx,
-          });
-        }
-        parked += await this.wakeCauses.parkPendingForKey(settled.jobKey, WAKE_PARK_CANCELLED, {
-          generation: pgPayloadGeneration(settled.payload) + 1,
+        const tail = await settlePgCancelledFollowUp(
           tx,
-        });
-        const promoted = await pgPromoteOldestPendingTx(tx, this.wakeCauses, settled.jobKey);
-        return { cancelled: true, promoted, parked };
+          this.wakeCauses,
+          settled,
+          isClosedPrObsoleteReason(outcome.reason)
+        );
+        return { cancelled: true, ...tail };
       }
       if (settled.state === "queued") return { cancelled: false, promoted: 0, parked: 0 };
       if (isHandoverPendingStatus(publishedStatus)) {
@@ -5903,6 +5861,16 @@ export class PgReviewJobStore implements ReviewJobStore {
       if (parkAll) {
         const parked = await this.wakeCauses.parkPendingForKey(settled.jobKey, parkAll, { tx });
         return { cancelled: false, promoted: 0, parked };
+      }
+      if (isClosedPrObsoleteReason(outcome.reason)) {
+        const tail = await parkPgObsoleteFollowUp(tx, this.wakeCauses, {
+          jobKey: settled.jobKey,
+          owner: settled.owner,
+          repo: settled.repo,
+          issueNumber: settled.issueNumber,
+          payload: settled.payload,
+        });
+        return { cancelled: false, ...tail };
       }
       let parked = 0;
       const latchGen = await pgLatchGenerationTx(tx, settled.owner, settled.repo, settled.issueNumber);
@@ -5971,18 +5939,20 @@ export class PgReviewJobStore implements ReviewJobStore {
             [row.id]
           );
           if (isFollowUpKind(rowKind(row))) {
-            const latchGen = await pgLatchGenerationTx(tx, row.owner, row.repo, row.issueNumber);
-            if (latchGen > 0) {
-              await this.wakeCauses.parkPendingForKey(row.jobKey, WAKE_PARK_GENERATION_RESET, {
-                generation: latchGen,
-                tx,
-              });
-            }
-            await this.wakeCauses.parkPendingForKey(row.jobKey, WAKE_PARK_CANCELLED, {
-              generation: payloadGeneration(row.payload) + 1,
+            await settlePgCancelledFollowUp(
               tx,
-            });
-            await pgPromoteOldestPendingTx(tx, this.wakeCauses, row.jobKey);
+              this.wakeCauses,
+              {
+                jobKey: row.jobKey,
+                kind: rowKind(row),
+                owner: row.owner,
+                repo: row.repo,
+                issueNumber: row.issueNumber,
+                prNumber: row.prNumber,
+                payload: row.payload,
+              },
+              false
+            );
           }
           continue;
         }
@@ -6247,6 +6217,10 @@ export class PgReviewJobStore implements ReviewJobStore {
     return cancelled.filter((row) => str(row.state) === "cancelled").length;
   }
 
+  async cancelWorkerJobsForPull(owner: string, repo: string, prNumber: number): Promise<number> {
+    return pgCancelWorkerJobsForPull(this.sql, this.wakeCauses, owner, repo, prNumber);
+  }
+
   async isCancelRequested(id: number): Promise<boolean> {
     const rows = asRows<{ cancel_requested: unknown }>(
       await this.sql.unsafe(`SELECT cancel_requested FROM review_jobs WHERE id = $1`, [id])
@@ -6272,32 +6246,34 @@ export class PgReviewJobStore implements ReviewJobStore {
         owner: unknown;
         repo: unknown;
         issue_number: unknown;
+        pr_number: unknown;
         payload: unknown;
       }>(
         await tx.unsafe(
           `UPDATE review_jobs SET state = 'cancelled', leased_by = NULL, leased_until = NULL, leased_started_at = NULL,
              cancel_requested = FALSE, updated_at = NOW()
            WHERE id = $1 AND leased_by = $2 AND state = 'leased'
-           RETURNING id, job_key, kind, owner, repo, issue_number, payload`,
+           RETURNING id, job_key, kind, owner, repo, issue_number, pr_number, payload`,
           [id, leasedBy]
         )
       );
       if (rows.length === 0) throw new Error(`cannot mark cancelled for job ${id}`);
       const row = rows[0];
       if (!isFollowUpKind(str(row.kind))) return;
-      const key = str(row.job_key);
-      const owner = str(row.owner);
-      const repo = str(row.repo);
-      const issueNumber = row.issue_number == null || row.issue_number === "" ? null : num(row.issue_number);
-      const latchGen = await pgLatchGenerationTx(tx, owner, repo, issueNumber);
-      if (latchGen > 0) {
-        await this.wakeCauses.parkPendingForKey(key, WAKE_PARK_GENERATION_RESET, { generation: latchGen, tx });
-      }
-      await this.wakeCauses.parkPendingForKey(key, WAKE_PARK_CANCELLED, {
-        generation: pgPayloadGeneration(row.payload) + 1,
+      await settlePgCancelledFollowUp(
         tx,
-      });
-      await pgPromoteOldestPendingTx(tx, this.wakeCauses, key);
+        this.wakeCauses,
+        {
+          jobKey: str(row.job_key),
+          kind: str(row.kind),
+          owner: str(row.owner),
+          repo: str(row.repo),
+          issueNumber: row.issue_number == null || row.issue_number === "" ? null : num(row.issue_number),
+          prNumber: row.pr_number == null || row.pr_number === "" ? 0 : num(row.pr_number),
+          payload: row.payload,
+        },
+        false
+      );
     });
   }
 

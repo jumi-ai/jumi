@@ -97,7 +97,7 @@ describe("closed PR settles ci-wait review rows (#811)", () => {
     expect(await store.isCancelRequested(leased!.id)).toBe(true);
   });
 
-  test("follow-up rows are untouched by the pull close", async () => {
+  test("follow-up rows for the closed pull are cancelled by the pull close", async () => {
     const store = new MemoryReviewJobStore();
     await seedCiWait(store, "d-with-followup");
     await store.enqueueIssue({
@@ -130,7 +130,7 @@ describe("closed PR settles ci-wait review rows (#811)", () => {
       } as never
     );
     expect(store.rows.find((r) => r.kind === "review")?.state).toBe("cancelled");
-    expect(store.rows.find((r) => r.kind === "follow-up")?.state).toBe("queued");
+    expect(store.rows.find((r) => r.kind === "follow-up")?.state).toBe("cancelled");
   });
 
   test("board in_progress hides a queued review for a closed pull", async () => {
