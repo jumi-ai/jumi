@@ -2,6 +2,7 @@ import { buildPiAttemptStamp, type PiAttemptRole, type PiAttemptStamp } from "./
 import type { PiResolvedRoute } from "./pi_profiles.ts";
 import type { Pull } from "./ports.ts";
 import { errorMessage } from "./util/error.ts";
+import { PR_CLOSED_OBSOLETE_REASON, PR_MERGED_OBSOLETE_REASON } from "./worker_pr_close.ts";
 
 /**
  * Skip signal for a confirmed closed/merged pull at worker checkout or
@@ -20,8 +21,8 @@ export class PiClosedPrSkip extends Error {
 
 /** Live forge state is authoritative: a non-open or merged pull is obsolete work. */
 export function piClosedPrReason(pr: Pull): string | undefined {
-  if (pr.merged) return "PR is already merged";
-  if (pr.state !== "open") return "PR is " + pr.state;
+  if (pr.merged) return PR_MERGED_OBSOLETE_REASON;
+  if (pr.state !== "open") return PR_CLOSED_OBSOLETE_REASON;
   return undefined;
 }
 

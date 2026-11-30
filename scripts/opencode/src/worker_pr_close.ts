@@ -162,9 +162,12 @@ export async function pgPromoteOldestPendingTx(
 /** Ledger/log reason for worker rows settled obsolete because their pull closed or merged. No sticky write. */
 export const PR_CLOSED_OBSOLETE_REASON = "PR is closed";
 
+/** Ledger/log reason variant for merged pulls; equally obsolete, never promoted. */
+export const PR_MERGED_OBSOLETE_REASON = "PR is already merged";
+
 /** True when a settle reason marks a worker row obsolete because its pull closed or merged. */
 export function isClosedPrObsoleteReason(reason: string | null | undefined): boolean {
-  return reason === PR_CLOSED_OBSOLETE_REASON;
+  return reason === PR_CLOSED_OBSOLETE_REASON || reason === PR_MERGED_OBSOLETE_REASON;
 }
 
 /** Explicit callbacks into the memory store's locked internals. */
