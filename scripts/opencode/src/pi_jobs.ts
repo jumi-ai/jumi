@@ -115,7 +115,14 @@ import {
 } from "./pi_pr_body.ts";
 import { runPiReviewAttempt } from "./pi_review.ts";
 import { loadPiReviewBaseInstructions } from "./pi_review_instructions.ts";
-import { type PiWorkerIntent, runPiWorkerAttempt } from "./pi_worker.ts";
+import type { PiWorkerIntent } from "./pi_worker.ts";
+import {
+  appendPiVerifyNote,
+  buildPiWorkerPromptWithVerify,
+  invokePiWorkerWithVerify,
+  loadPiVerifyForJob,
+  withPiVerifyDescription,
+} from "./pi_verify_job.ts";
 import type { IssueApi, Pull, ReviewApi } from "./ports.ts";
 import { decideQuotaRetry, type QuotaWaitDecision, QuotaWaitError } from "./quota.ts";
 import type { CiGateWait } from "./repo_settings.ts";
@@ -170,6 +177,8 @@ export interface PiJobSeams {
   prepareCheckout?: (workdir: string) => Promise<PiWorkerCheckout>;
   /** Skip the real git push (tests assert the commit without a remote). */
   skipPush?: boolean;
+  /** Injectable verify script runner (tests stub the shell). */
+  verifyRunScript?: import("./repo_verify.ts").RepoVerifyRunScript;
   /** Injectable clock. */
   nowMs?: () => number;
 }
@@ -800,6 +809,12 @@ export interface PiWorkerJobOptions {
   trustedSenderLogins?: readonly string[];
   /** Forge kind for auto-merge (Gitea merge style vs GitHub auto-merge). Unset defaults to `gitea`. */
   forgeKind?: ForgeKind;
+  /** Global verify kill switch (mirrors legacy implement/follow-up). Unset defaults on. */
+  verifyEnabled?: boolean;
+  /** Deployer maximum for repository `verify` runs. Unset defaults to 10 minutes. */
+  verifyTimeoutMaxMs?: number;
+  /** Deployer ceiling for repository `verify.attempts`. Unset defaults to 2 resumes. */
+  verifyAttemptsMax?: number;
 }
 
 function piWorkerPrompt(
@@ -1314,12 +1329,24 @@ export async function runPiWorkerJob(
   // the file before the prompt; a staging failure throws an
   // input-delivery failure instead of running on a silent prefix.
   const taskFile = await stagePiWorkerTaskFile(workdir, opts.kind, opts, log);
-  const workerPrompt = piWorkerPrompt(
-    opts.kind,
-    opts,
-    ...(opts.kind === "follow-up" ? [followUpFeedback] : [undefined]),
-    taskFile
+  // Repository verify (jumi#1110): same trust/default-branch contract as legacy.
+  const loadedVerify = await loadPiVerifyForJob({
+    api: opts.api, owner: opts.owner, repo: opts.repo, defaultBranch: opts.defaultBranch,
+    kind: opts.kind, verifyEnabled: opts.verifyEnabled, verifyTimeoutMaxMs: opts.verifyTimeoutMaxMs,
+    verifyAttemptsMax: opts.verifyAttemptsMax, seamWorkdir, log,
+  });
+  const workerPrompt = buildPiWorkerPromptWithVerify(
+    piWorkerPrompt(
+      opts.kind,
+      opts,
+      ...(opts.kind === "follow-up" ? [followUpFeedback] : [undefined]),
+      taskFile
+    ),
+    loadedVerify
   );
+  // Verify outcome captured inside the hop while the Pi session is alive.
+  let piVerifyNote: string | undefined;
+  let piVerifyQuotaSkip: { status: "skipped"; reason: string } | undefined;
   try {
     opts.seams?.onWorkerPrompt?.(workerPrompt);
   } catch {
@@ -1359,28 +1386,17 @@ export async function runPiWorkerJob(
       lease,
       invoke: async (route, ctx) => {
         const deps = await depsForRoute(route, ctx.sessionId, opts.seams);
-        // The session owns one conversation over the worktree; the parent
-        // observes the diff afterwards and alone decides what to push. The
-        // attempt carries the provider outcome (last assistant stop/error
-        // plus the final captured model response); no process-wide fetch
-        // sniffing. The attempt's own destinations spy stays in force
-        // inside for the ambient-destination check.
-        const result = await runPiWorkerAttempt({
-          workdir,
-          ...(opts.baseInstructions ? { baseInstructions: opts.baseInstructions } : {}),
-          intent,
-          prompt: workerPrompt,
-          store,
-          modelRuntime: deps.modelRuntime,
-          model: deps.model,
-          allowedFetchHosts: deps.allowedFetchHosts,
-          sandboxProbe: sandboxProbeOf(opts.seams),
+        const invoked = await invokePiWorkerWithVerify({
+          workdir, store, intent, kind: opts.kind, workerPrompt, deps, sandboxProbe: sandboxProbeOf(opts.seams),
           ...(opts.abortSignal ? { abortSignal: opts.abortSignal } : {}),
           timeoutMs: opts.timeoutMs ?? opts.config.opencodeTimeoutMs ?? 60 * 60 * 1000,
-          logger: log,
-          routeName: route.name,
+          logger: log, routeName: route.name, activeVerify: loadedVerify?.verify,
+          verifyTimeoutMs: loadedVerify?.timeoutMs ?? 0, verifyAttempts: loadedVerify?.attempts ?? 0,
+          seamWorkdir, verifyRunScript: opts.seams?.verifyRunScript, log,
         });
-        return piSessionToAdapterResult(result.status, result.reason, "pi worker session finished", result.provider);
+        if (invoked.verifyNote !== undefined) piVerifyNote = invoked.verifyNote;
+        if (invoked.quotaSkip !== undefined) piVerifyQuotaSkip = invoked.quotaSkip;
+        return invoked.adapterResult;
       },
     });
 
@@ -1431,6 +1447,12 @@ export async function runPiWorkerJob(
 
     if (opts.abortSignal?.aborted || isAbortError(hop.result)) {
       throw new EngineFailedError("pi worker cancelled", false);
+    }
+    // Verify resume hit quota: same quota-skip path as legacy, no push and
+    // no hop. A verify failure never counts as a runner failure.
+    if (piVerifyQuotaSkip !== undefined) {
+      await savePi({ kind: "skip", reason: piVerifyQuotaSkip.reason, piAttempt: stamp });
+      return piVerifyQuotaSkip;
     }
 
     // Parent-owned release: the session never commits, pushes, or opens a
@@ -1542,9 +1564,20 @@ export async function runPiWorkerJob(
       }
     } else {
       // Production release from the same worktree the session edited.
+      // The pre-push verify already ran inside the hop on this same
+      // worktree; `piVerifyNote` carries the trusted outcome for the PR.
       const prBody = store.getPrBody() ?? store.getHandoff() ?? `Pi ${opts.kind} for #${opts.issueNumber}.`;
       result = await publishPiWorkerRelease(
-        { ...opts, savePi, stamp, hopRoute: hop.route, log, prBody, prRemaining: store.getPrRemaining() },
+        {
+          ...opts,
+          savePi,
+          stamp,
+          hopRoute: hop.route,
+          log,
+          prBody,
+          prRemaining: store.getPrRemaining(),
+          ...(piVerifyNote !== undefined ? { verifyNote: piVerifyNote } : {}),
+        },
         release!,
         workdir
       );
@@ -1578,7 +1611,8 @@ export async function runPiWorkerJob(
       }
     }
     if ((opts.kind === "follow-up" || opts.kind === "conflict") && opts.prNumber !== undefined) {
-      const description = await resolveWorkerPrBody(store, workdir, log, prSeed);
+      const rawDescription = await resolveWorkerPrBody(store, workdir, log, prSeed);
+      const description = withPiVerifyDescription(rawDescription, piVerifyNote);
       await refreshPiWorkerPrBody({
         api: opts.api,
         owner: opts.owner,
@@ -1690,6 +1724,7 @@ async function publishPiWorkerRelease(
     prBody: string;
     prRemaining?: readonly RemainingItem[] | null | undefined;
     closingKeyword?: string;
+    verifyNote?: string;
   },
   release: PiWorkerCheckout,
   workdir: string
@@ -1836,7 +1871,7 @@ async function publishPiWorkerRelease(
       });
     }
   }
-  const body =
+  const baseBody =
     opts.kind === "implement"
       ? buildPiFirstPrBody({
           issueNumber: opts.issueNumber,
@@ -1847,6 +1882,10 @@ async function publishPiWorkerRelease(
           ...(firstClosingKeyword !== undefined ? { closingKeyword: firstClosingKeyword } : {}),
         })
       : opts.prBody;
+  // Verify outcome is trusted parent text (jumi#904/#1110): the review prompt
+  // already includes the PR body as `<body>`, so this line is the review
+  // context too.
+  const body = appendPiVerifyNote(baseBody, opts.verifyNote);
   if (opts.kind === "implement") {
     const base = firstDefaultBranch ?? (await (opts.api as IssueApi).getRepo(opts.owner, opts.repo)).default_branch;
     const pr = await (opts.api as IssueApi).createPullRequest(opts.owner, opts.repo, {
