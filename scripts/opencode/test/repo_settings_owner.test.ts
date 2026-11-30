@@ -466,20 +466,13 @@ describe("owner inheritance registry", () => {
         loadEffectiveTrustedSenderLogins: loadOwnerAwareTrustedSenders,
         resolveEffectiveTrustedSenderLogins,
       } = await import("../src/owner_trust.ts");
-      expect(await loadOwnerAwareTrustedSenders(api as any, "o", "r", "main", undefined)).toEqual([
-        "alice",
-        "bob",
-      ]);
-      expect(await loadOwnerAwareTrustedSenders(api as any, "o", "r", "main", ["alice", "carol"])).toEqual([
-        "alice",
-      ]);
+      expect(await loadOwnerAwareTrustedSenders(api as any, "o", "r", "main", undefined)).toEqual(["alice", "bob"]);
+      expect(await loadOwnerAwareTrustedSenders(api as any, "o", "r", "main", ["alice", "carol"])).toEqual(["alice"]);
       expect(await resolveEffectiveTrustedSenderLogins(api as any, "o", "r", undefined, load)).toEqual([
         "alice",
         "bob",
       ]);
-      expect(effectiveTrustedSenderLoginsWithOwner(["alice", "carol"], load, ["alice", "bob"])).toEqual([
-        "alice",
-      ]);
+      expect(effectiveTrustedSenderLoginsWithOwner(["alice", "carol"], load, ["alice", "bob"])).toEqual(["alice"]);
     }
   });
 
