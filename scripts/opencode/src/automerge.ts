@@ -49,8 +49,6 @@ export type { AutomergeLabelList } from "./automerge_decision.ts";
 // suggestions) keep working after the read/decision split.
 export { cancelAutomergeScheduleOutcome, isAutomergeRepo } from "./automerge_decision.ts";
 
-const AUTOMERGE_REPOS_ENV = "JUMI_AUTOMERGE_REPOS";
-const AUTOMERGE_ENABLED_ENV = "JUMI_AUTOMERGE_ENABLED";
 export const AUTOMERGE_NOTE_MARKER = "<!-- jumi-automerge -->";
 /** Stable marker inside the automerge sticky body: the forge refused the schedule at open. */
 export const AUTOMERGE_REFUSED_MARKER = "<!-- jumi-automerge:refused -->";
@@ -194,41 +192,6 @@ function unrestoredMethodNotAllowedNote(method: string): string {
     `Jumi did not restore auto-merge on this pull request: the repository does not allow \`${method}\` merges. ` +
     `A person needs to merge once reviews and CI are green.`
   );
-}
-
-/**
- * Configured GitHub merge method. A `false` allow flag refuses the method
- * (no fallback); an unknown flag (older forge, fakes) trusts the setting.
- * A Gitea-only value resolves `undefined` (never scheduled on GitHub).
- */
-function githubMergeMethodForConfiguredRepo(
-  repo: { allowMergeCommit?: boolean; allowSquashMerge?: boolean; allowRebaseMerge?: boolean },
-  method: string
-): "MERGE" | "SQUASH" | "REBASE" | undefined {
-  // Compatibility wrapper; the table policy holds the implementation.
-  return forgeCapabilities("github").mergePolicy.methodForConfiguredRepo(repo, method) as
-    | "MERGE"
-    | "SQUASH"
-    | "REBASE"
-    | undefined;
-}
-
-/**
- * Configured Gitea merge style. A `false` allow flag refuses the method
- * (no fallback); an unknown flag (older forge, fakes) trusts the setting.
- */
-function giteaMergeMethodForConfiguredRepo(
-  repo: {
-    allowMergeCommits?: boolean;
-    allowSquashMerge?: boolean;
-    allowRebase?: boolean;
-    allowRebaseExplicit?: boolean;
-    allowFastForwardOnlyMerge?: boolean;
-  },
-  method: string
-): string | undefined {
-  // Compatibility wrapper; the table policy holds the implementation.
-  return forgeCapabilities("gitea").mergePolicy.methodForConfiguredRepo(repo, method);
 }
 
 async function postAutomergeNote(

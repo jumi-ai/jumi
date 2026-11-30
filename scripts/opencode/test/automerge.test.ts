@@ -903,6 +903,10 @@ describe("automerge repository settings file", () => {
       "getRepoFile",
       "getRepo",
       "getRepoFile",
+      // Owner gate (fail closed) loads the owner file even when the
+      // repository file is missing.
+      "getRepo",
+      "getRepoFile",
       "getPR",
     ]);
   });
