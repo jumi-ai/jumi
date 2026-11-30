@@ -628,14 +628,20 @@ export async function handleWorkerWebhookEvent(
         try {
           const jobs = await wakeJobsFromPull(payload, delivery, policy, deps, logger);
           if (jobs.length === 0) {
-            // Close or merge that needs no kick removes the record.
+            // Close or merge that needs no kick removes the record. A
+            // deferred close settled nothing (transient forge read): return
+            // 503 so the forge retries instead of acking 202 and stranding
+            // the close. The sit clear waits for the retry's durable settle.
             if (deps.sits) {
               const [owner, repo] = payload.repository.full_name.split("/");
               const prNumber = payload.pull_request.number;
               if (owner && repo) {
-                await settleReviewsForClosedPull(deps.sits, deps.review, owner, repo, prNumber, logger, {
+                const settled = await settleReviewsForClosedPull(deps.sits, deps.review, owner, repo, prNumber, logger, {
                   api: deps.api,
                 });
+                if (settled.deferred) {
+                  return json(503, { error: "close deferred: forge unavailable" });
+                }
                 const cleared = await clearSitForEnqueue(deps.sits, owner, repo, prNumber, logger);
                 if (cleared) return cleared;
               }
@@ -643,9 +649,12 @@ export async function handleWorkerWebhookEvent(
               const [owner, repo] = payload.repository.full_name.split("/");
               const prNumber = payload.pull_request.number;
               if (owner && repo) {
-                await settleReviewsForClosedPull(undefined, deps.review, owner, repo, prNumber, logger, {
+                const settled = await settleReviewsForClosedPull(undefined, deps.review, owner, repo, prNumber, logger, {
                   api: deps.api,
                 });
+                if (settled.deferred) {
+                  return json(503, { error: "close deferred: forge unavailable" });
+                }
               }
             }
             return skipped(action ? `unsupported action ${action}` : "no waiting issues to wake", logger);

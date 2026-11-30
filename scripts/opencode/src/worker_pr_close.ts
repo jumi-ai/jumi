@@ -623,7 +623,18 @@ async function cancelReviewsForPullClosedBestEffort(
   }
 }
 
-/** Shared closed-pull settle: board marker, review cancel, and worker cancel, each best-effort and independent. */
+/**
+ * Shared closed-pull settle: board marker, review cancel, and worker cancel,
+ * each best-effort and independent.
+ *
+ * Returns `{ deferred: true }` when the live PR probe is unreadable (lookup
+ * error, missing row, or unexpected shape): nothing was marked or cancelled,
+ * so the caller must not ack 202 for the close. A 503 lets the forge retry
+ * the genuine close later; acking 202 would permanently strand queued
+ * conflict/follow-up plus review rows behind a transient forge error. All
+ * other outcomes return `{ deferred: false }` (settled, or deliberately
+ * skipped because the pull is open again).
+ */
 export async function settleReviewsForClosedPull(
   sits: Pick<RouterSitStore, "markPullClosed" | "clearPullClosed"> | undefined,
   review: unknown,
@@ -632,7 +643,7 @@ export async function settleReviewsForClosedPull(
   prNumber: number,
   logger: (message: string) => void,
   opts?: { api?: unknown }
-): Promise<void> {
+): Promise<{ deferred: boolean }> {
   const getPR = (opts?.api as { getPR?: unknown } | undefined)?.getPR;
   let probeConfirmed = false;
   if (typeof getPR === "function" && owner && repo && Number.isFinite(prNumber)) {
@@ -649,7 +660,7 @@ export async function settleReviewsForClosedPull(
     }
     if (!pr || typeof pr.state !== "string" || (pr.state !== "open" && pr.state !== "closed" && !pr.merged)) {
       logger(`close deferred: pull ${owner}/${repo}#${prNumber} unreadable; keeping rows`);
-      return;
+      return { deferred: true };
     }
     if (pr.state === "open" && !pr.merged) {
       try {
@@ -660,7 +671,7 @@ export async function settleReviewsForClosedPull(
         // Best-effort clear only.
       }
       logger(`close skipped: pull ${owner}/${repo}#${prNumber} is open again`);
-      return;
+      return { deferred: false };
     }
     probeConfirmed = true;
   }
@@ -685,4 +696,5 @@ export async function settleReviewsForClosedPull(
       logger(`finding merge settle failed: ${errorMessage(err)}`);
     }
   }
+  return { deferred: false };
 }

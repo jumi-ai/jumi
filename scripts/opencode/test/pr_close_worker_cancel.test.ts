@@ -181,10 +181,58 @@ describe("close stops queued and leased conflict/follow-up work by exact PR numb
       },
     };
     const logs: string[] = [];
-    await settleReviewsForClosedPull(store.sits, store, "kirmanak", "demo", 7, (m) => logs.push(m), { api: blindApi });
+    const settled = await settleReviewsForClosedPull(store.sits, store, "kirmanak", "demo", 7, (m) => logs.push(m), { api: blindApi });
+    expect(settled.deferred).toBe(true);
     expect(store.rows.find((r) => r.delivery === "d-fu")?.state).toBe("queued");
     expect(await store.sits.isPullClosed?.("kirmanak", "demo", 7)).toBe(false);
     expect(logs.some((l) => l.includes("close deferred"))).toBe(true);
+  });
+
+  test("deferred close returns 503 so the forge retries; retry settles durably", async () => {
+    const store = new MemoryReviewJobStore();
+    await store.enqueueIssue(followUpJob("d-fu"));
+    const blindApi = makeForgeApi({
+      getPR: (async () => {
+        throw new Error("forge 500");
+      }) as never,
+    });
+    const deferred = await handleWorkerWebhookEvent(
+      new Uint8Array(closedPayload("closed")),
+      "pull_request",
+      "pull_request",
+      "d-close-blind",
+      POLICY,
+      {
+        queue: { enqueue: () => ({ key: "k", queued: false }) },
+        review: store,
+        sits: store.sits,
+        api: blindApi,
+      } as never
+    );
+    // Never ack 202 for a non-durable close: the forge must retry.
+    expect(deferred.status).toBe(503);
+    expect(store.rows.find((r) => r.delivery === "d-fu")?.state).toBe("queued");
+    expect(await store.sits.isPullClosed?.("kirmanak", "demo", 7)).toBe(false);
+    // The retry with a readable forge settles durably.
+    const closedApi = makeForgeApi({
+      getPR: (async () => ({ ...makePR({ number: 7 }), state: "closed", merged: false })) as never,
+    });
+    const retried = await handleWorkerWebhookEvent(
+      new Uint8Array(closedPayload("closed")),
+      "pull_request",
+      "pull_request",
+      "d-close-retry",
+      POLICY,
+      {
+        queue: { enqueue: () => ({ key: "k", queued: false }) },
+        review: store,
+        sits: store.sits,
+        api: closedApi,
+      } as never
+    );
+    expect(retried.status).toBe(202);
+    expect(store.rows.find((r) => r.delivery === "d-fu")?.state).toBe("cancelled");
+    expect(await store.sits.isPullClosed?.("kirmanak", "demo", 7)).toBe(true);
   });
 });
 
