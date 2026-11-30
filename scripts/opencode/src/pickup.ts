@@ -148,14 +148,38 @@ export async function conflictJobIfUnmergeable(
   try {
     if (job.defaultBranch?.trim() && typeof (api as { getRepoFile?: unknown }).getRepoFile === "function") {
       const { fallbackPolicyDeployment, resolveRepoPolicy } = await import("./repo_policy.ts");
+      const { isOwnerFileUnreadableError } = await import("./repo_settings.ts");
       const policy = await resolveRepoPolicy(
         { api, owner: job.owner, repo: job.repo, ref: job.defaultBranch.trim() },
         fallbackPolicyDeployment({ ignoreConflictsLabel: opts?.ignoreConflictsLabel }),
         { onUnreadable: "fallback" }
-      ).catch(() => undefined);
-      if (policy !== undefined) effectiveIgnoreLabel = policy.ignoreConflictsLabel;
+      ).catch((err: unknown) => {
+        // Owner-file lookup error (forge error resolving/reading
+        // `<owner>/jumi-config`, not a 404) fails closed: no conflict job
+        // starts instead of proceeding with a deployment label that drops
+        // an owner-narrowed label.
+        if (isOwnerFileUnreadableError(err)) throw err;
+        return undefined;
+      });
+      if (policy !== undefined) {
+        // A deny load (owner-named invalid, status unreadable) also fails
+        // closed: the deployment label would drop a custom owner label.
+        if (
+          policy.status === "unreadable" &&
+          policy.load.state === "invalid" &&
+          policy.load.error.includes("owner file")
+        ) {
+          logger?.(`ignore-conflicts label unreadable for ${job.owner}/${job.repo}: ${policy.error}`);
+          return undefined;
+        }
+        effectiveIgnoreLabel = policy.ignoreConflictsLabel;
+      }
     }
-  } catch {
+  } catch (err) {
+    const { isOwnerFileUnreadableError } = await import("./repo_settings.ts");
+    // Owner-file lookup error fails closed (no conflict job); any other
+    // read error fails open to the deployment value.
+    if (isOwnerFileUnreadableError(err)) return undefined;
     // Fail-open to the deployment value.
   }
   const labeled = opts?.botUsername ? hasIgnoreConflictsLabel(pr, effectiveIgnoreLabel) : false;

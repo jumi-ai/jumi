@@ -88,18 +88,41 @@ export async function shouldEnqueuePushConflicts(
   if (ignoreAuthors === undefined) return { type: "skip", reason: IGNORE_CONFLICTS_SETTINGS_UNREADABLE };
   // Repository `ignore_conflicts_label` overrides the deployment value.
   // Missing, invalid, or unreadable falls back to the deployment value.
+  // An owner-file lookup error (forge error resolving/reading
+  // `<owner>/jumi-config`, not a 404) fails closed: no conflict job is
+  // enqueued instead of proceeding with a deployment label that drops an
+  // owner-narrowed label.
   let ignoreLabel = normalizeIgnoreConflictsLabel(policy.ignoreConflictsLabel);
   try {
     const { fallbackPolicyDeployment, resolveRepoPolicy } = await import("./repo_policy.ts");
+    const { isOwnerFileUnreadableError } = await import("./repo_settings.ts");
     if (typeof (api as { getRepoFile?: unknown }).getRepoFile === "function") {
       const repoPolicy = await resolveRepoPolicy(
         { api, owner, repo, ref: payload.repository.default_branch },
         fallbackPolicyDeployment({ ignoreConflictsLabel: policy.ignoreConflictsLabel }),
         { onUnreadable: "fallback" }
-      ).catch(() => undefined);
-      if (repoPolicy !== undefined) ignoreLabel = repoPolicy.ignoreConflictsLabel;
+      ).catch((err: unknown) => {
+        if (isOwnerFileUnreadableError(err)) throw err;
+        return undefined;
+      });
+      if (repoPolicy !== undefined) {
+        if (
+          repoPolicy.status === "unreadable" &&
+          repoPolicy.load.state === "invalid" &&
+          repoPolicy.load.error.includes("owner file")
+        ) {
+          logger?.(`ignore-conflicts label unreadable for ${owner}/${repo}: ${repoPolicy.error}`);
+          return { type: "skip", reason: IGNORE_CONFLICTS_SETTINGS_UNREADABLE };
+        }
+        ignoreLabel = repoPolicy.ignoreConflictsLabel;
+      }
     }
-  } catch {
+  } catch (err) {
+    const { isOwnerFileUnreadableError } = await import("./repo_settings.ts");
+    if (isOwnerFileUnreadableError(err)) {
+      logger?.(`ignore-conflicts label unreadable for ${owner}/${repo}: ${errorMessage(err)}`);
+      return { type: "skip", reason: IGNORE_CONFLICTS_SETTINGS_UNREADABLE };
+    }
     // Fail-open to the deployment value.
   }
   let ignoredByLabel = 0;
@@ -271,18 +294,38 @@ export async function shouldEnqueueSharedWaiterMerges(
   // `ignore-conflicts` waiters get no default-branch merge from any path until
   // Jumi has committed: mirror the conflict path's `leftToAuthor` guard here.
   const ignoreAuthors = await loadIgnoreConflictsAuthors(api, owner, repo, payload.repository.default_branch, logger);
+  if (ignoreAuthors === undefined) return [];
   let ignoreLabel = normalizeIgnoreConflictsLabel(policy.ignoreConflictsLabel);
   try {
     const { fallbackPolicyDeployment, resolveRepoPolicy } = await import("./repo_policy.ts");
+    const { isOwnerFileUnreadableError } = await import("./repo_settings.ts");
     if (typeof (api as { getRepoFile?: unknown }).getRepoFile === "function") {
       const repoPolicy = await resolveRepoPolicy(
         { api, owner, repo, ref: payload.repository.default_branch },
         fallbackPolicyDeployment({ ignoreConflictsLabel: policy.ignoreConflictsLabel }),
         { onUnreadable: "fallback" }
-      ).catch(() => undefined);
-      if (repoPolicy !== undefined) ignoreLabel = repoPolicy.ignoreConflictsLabel;
+      ).catch((err: unknown) => {
+        if (isOwnerFileUnreadableError(err)) throw err;
+        return undefined;
+      });
+      if (repoPolicy !== undefined) {
+        if (
+          repoPolicy.status === "unreadable" &&
+          repoPolicy.load.state === "invalid" &&
+          repoPolicy.load.error.includes("owner file")
+        ) {
+          logger?.(`ignore-conflicts label unreadable for ${owner}/${repo}: ${repoPolicy.error}`);
+          return [];
+        }
+        ignoreLabel = repoPolicy.ignoreConflictsLabel;
+      }
     }
-  } catch {
+  } catch (err) {
+    const { isOwnerFileUnreadableError } = await import("./repo_settings.ts");
+    if (isOwnerFileUnreadableError(err)) {
+      logger?.(`ignore-conflicts label unreadable for ${owner}/${repo}: ${errorMessage(err)}`);
+      return [];
+    }
     // Fail-open to the deployment value.
   }
   async function waiterLeftToAuthor(pr: Pull): Promise<boolean> {

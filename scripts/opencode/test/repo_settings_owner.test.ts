@@ -621,6 +621,38 @@ describe("owner inheritance registry", () => {
         { botUsername: "jumi", defaultBranch: "main" },
       ),
     ).toBe(true);
+    // Conflict pickup/push ignore-label paths also fail closed instead of
+    // proceeding with the deployment label that drops an owner-narrowed label.
+    const { conflictJobIfUnmergeable } = await import("../src/pickup.ts");
+    const pickupApi = {
+      ...api,
+      getPR: async () => ({ number: 7, merged: false, state: "open", mergeable: false, user: { login: "someone" }, head: { sha: "abc" }, labels: [] }),
+    };
+    expect(
+      await conflictJobIfUnmergeable(
+        pickupApi as any,
+        { owner: "o", repo: "r", defaultBranch: "main" } as any,
+        7,
+        () => {},
+        { botUsername: "jumi" },
+      ),
+    ).toBe(undefined);
+    const { shouldEnqueuePushConflicts, shouldEnqueueSharedWaiterMerges } = await import("../src/push_webhook.ts");
+    const pushPayload = {
+      ref: "refs/heads/main",
+      after: "abc123",
+      repository: { full_name: "o/r", default_branch: "main", clone_url: "https://example.invalid/o/r.git", html_url: "https://example.invalid/o/r" },
+      pusher: { login: "someone" },
+    } as any;
+    const pushPolicy = { botUsername: "jumi", allowedOrgs: ["o"], allowedRepos: [], giteaUrl: "https://example.invalid" } as any;
+    const pushApi = {
+      ...api,
+      listOpenPulls: async () => [],
+    };
+    const pushDecision = await shouldEnqueuePushConflicts(pushPayload, pushPolicy, pushApi as any);
+    expect(pushDecision.type).toBe("skip");
+    if (pushDecision.type === "skip") expect(pushDecision.reason).toContain("unreadable");
+    expect(await shouldEnqueueSharedWaiterMerges(pushPayload, { botUsername: "jumi" } as any, pushApi as any, undefined)).toEqual([]);
     // Head validation fails closed on an owner lookup error.
     const headFailure = await invalidHeadSettingsFailure({
       api: api as any,
