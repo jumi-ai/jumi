@@ -486,39 +486,49 @@ export async function settleClosed(
   owner: string,
   repo: string,
   n: number,
-  logger?: (m: string) => void
-): Promise<void> {
+  logger?: (m: string) => void,
+  opts?: { api?: unknown }
+): Promise<{ deferred: boolean }> {
   try {
     const { settleReviewsForClosedPull } = await import("./worker_webhook.ts");
-    await (
-      settleReviewsForClosedPull as (
+    // Deferred-aware pre-settle: thread the forge `api` through so the live-PR
+    // probe runs before any mark/cancel. An unreadable forge defers (keeps
+    // rows) and an open-again PR skips/clears, matching the authoritative
+    // worker-router settle that runs next on the same ledger. Ignoring the
+    // return stays safe because no cancel happened in those cases.
+    return await (
+      settleReviewsForClosedPull as unknown as (
         s: unknown,
         q: unknown,
         o: string,
         r: string,
         x: number,
-        l?: (m: string) => void
-      ) => Promise<void>
-    )(sits, queue, owner, repo, n, logger);
+        l?: (m: string) => void,
+        o2?: { api?: unknown }
+      ) => Promise<{ deferred: boolean }>
+    )(sits, queue, owner, repo, n, logger, opts?.api !== undefined ? { api: opts.api } : undefined);
   } catch {
     /* best-effort */
   }
+  return { deferred: false };
 }
 
 export async function settleClosedFromBody(
   sits: unknown,
   queue: unknown,
   rawBody: Uint8Array,
-  logger?: (m: string) => void
-): Promise<void> {
+  logger?: (m: string) => void,
+  opts?: { api?: unknown }
+): Promise<{ deferred: boolean }> {
   try {
     const { parsePullRequestPayload } = await import("./webhook.ts");
     const q = parsePullRequestPayload(rawBody);
     const [o, r] = q.repository.full_name.split("/");
-    if (o && r) await settleClosed(sits, queue, o, r, q.pull_request.number, logger);
+    if (o && r) return await settleClosed(sits, queue, o, r, q.pull_request.number, logger, opts);
   } catch {
     /* best-effort */
   }
+  return { deferred: false };
 }
 
 export async function editedWakeFromBody(input: {

@@ -117,26 +117,26 @@ describe("yq/uv build consumes one effective pin and fails closed", () => {
       expect(dockerfile).toMatch(new RegExp(`^ARG ${name}$`, "m"));
       expect(dockerfile).not.toMatch(new RegExp(`^ARG ${name}=`, "m"));
     }
-    // biome-ignore lint/suspicious/noTemplateCurlyInString: shell parameter expansion, not a JS template.
+    // biome-ignore lint/suspicious/noTemplateCurlyInString: shell placeholder in plain string (not a template)
     expect(dockerfile).toContain(': "${YQ_VERSION:?YQ_VERSION build-arg is required}"');
-    // biome-ignore lint/suspicious/noTemplateCurlyInString: shell parameter expansion, not a JS template.
+    // biome-ignore lint/suspicious/noTemplateCurlyInString: shell placeholder in plain string (not a template)
     expect(dockerfile).toContain(': "${UV_VERSION:?UV_VERSION build-arg is required}"');
   });
 
   test("Dockerfile installs the runtime CLI set and a pre-seeded CPython 3.13", () => {
     expect(dockerfile).toMatch(/curl.*procps.*python-is-python3.*python3-yaml.*shellcheck.*unzip/s);
-    // biome-ignore lint/suspicious/noTemplateCurlyInString: shell parameter expansion, not a JS template.
+    // biome-ignore lint/suspicious/noTemplateCurlyInString: shell placeholder in plain string (not a template)
     expect(dockerfile).toContain("https://github.com/mikefarah/yq/releases/download/v${YQ_VERSION}/${yq_bin}");
     expect(dockerfile).toContain(
-      // biome-ignore lint/suspicious/noTemplateCurlyInString: shell parameter expansion, not a JS template.
+      // biome-ignore lint/suspicious/noTemplateCurlyInString: shell placeholder in plain string (not a template)
       "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-${uv_target}.tar.gz"
     );
-    // biome-ignore lint/suspicious/noTemplateCurlyInString: shell parameter expansion, not a JS template.
+    // biome-ignore lint/suspicious/noTemplateCurlyInString: shell placeholder in plain string (not a template)
     expect(dockerfile).toContain('echo "${yq_sha256}  ${tmp_dir}/yq" | sha256sum -c -');
-    // biome-ignore lint/suspicious/noTemplateCurlyInString: shell parameter expansion, not a JS template.
+    // biome-ignore lint/suspicious/noTemplateCurlyInString: shell placeholder in plain string (not a template)
     expect(dockerfile).toContain('echo "${uv_sha256}  ${tmp_dir}/uv.tar.gz" | sha256sum -c -');
     expect(dockerfile).toContain("uv python install 3.13 --install-dir /opt/cpython --no-bin");
-    // biome-ignore lint/suspicious/noTemplateCurlyInString: shell parameter expansion, not a JS template.
+    // biome-ignore lint/suspicious/noTemplateCurlyInString: shell placeholder in plain string (not a template)
     expect(dockerfile).toContain('ln -sfn "${py_bin}" /usr/local/bin/python3.13');
     expect(dockerfile).toContain("ln -sfn /usr/local/bin/python3.13 /usr/local/bin/python3");
     expect(dockerfile).toContain("ln -sfn /usr/local/bin/python3.13 /usr/local/bin/python");
@@ -177,9 +177,9 @@ describe("yq/uv build consumes one effective pin and fails closed", () => {
       ".github/workflows/opencode-checks.yml",
     ]) {
       const text = readFileSync(join(repoRoot, path), "utf8");
-      // biome-ignore lint/suspicious/noTemplateCurlyInString: GitHub expression, not a JS template.
+      // biome-ignore lint/suspicious/noTemplateCurlyInString: GHA expression in plain string (not a template)
       expect(text).toContain("YQ_VERSION=${{ env.YQ_VERSION }}");
-      // biome-ignore lint/suspicious/noTemplateCurlyInString: GitHub expression, not a JS template.
+      // biome-ignore lint/suspicious/noTemplateCurlyInString: GHA expression in plain string (not a template)
       expect(text).toContain("UV_VERSION=${{ env.UV_VERSION }}");
       expect(text).toContain("grep -v '^#' .gitea/tool-versions.env >> \"$GITHUB_ENV\"");
     }

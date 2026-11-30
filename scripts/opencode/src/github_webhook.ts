@@ -50,7 +50,12 @@ import {
   type WebhookPolicy,
 } from "./webhook.ts";
 import type { DeliveryDedupe } from "./webhook_delivery.ts";
-import { type HandleWorkerWebhookDeps, handleWorkerWebhookEvent, type WorkerWebhookPolicy } from "./worker_webhook.ts";
+import {
+  type HandleWorkerWebhookDeps,
+  handleWorkerWebhookEvent,
+  settleReviewsForClosedPull,
+  type WorkerWebhookPolicy,
+} from "./worker_webhook.ts";
 
 function sameTrustedList(a: readonly string[] | undefined, b: readonly string[] | undefined): boolean {
   if (a === b) return true;
@@ -694,6 +699,20 @@ export async function handleGithubWebhookEvent(
 
   if (event === "pull_request") {
     const action = peekWebhookAction(rawBody);
+    // Reopen clears the closed marker for worker-only deploys (best-effort).
+    if (action && GITHUB_REVIEW_ACTIONS.has(action) && deps.worker?.sits?.clearPullClosed) {
+      try {
+        const payload = parsePullRequestPayload(rawBody);
+        const [reopenOwner, reopenRepo] = payload.repository.full_name.split("/");
+        if (reopenOwner && reopenRepo) {
+          await deps.worker.sits
+            ?.clearPullClosed?.(reopenOwner, reopenRepo, payload.pull_request.number)
+            .catch(() => undefined);
+        }
+      } catch {
+        // Best-effort marker clear only.
+      }
+    }
     if (action && GITHUB_REVIEW_ACTIONS.has(action) && deps.review) {
       try {
         const payload = parsePullRequestPayload(rawBody);
@@ -1117,7 +1136,12 @@ export async function handleGithubWebhookEvent(
     }
     if (deps.worker && (action === "closed" || action === "merged")) {
       const { settleClosedFromBody } = await import("./review_conflict.ts");
-      await settleClosedFromBody(reviewSitsFor(deps), deps.review, rawBody, logger);
+      // Thread the same forge api the authoritative worker-router settle
+      // uses below, so the live-PR probe (defer on unreadable, skip on
+      // open-again) guards this pre-settle too.
+      await settleClosedFromBody(reviewSitsFor(deps), deps.review, rawBody, logger, {
+        api: (deps.worker as { api?: unknown })?.api,
+      });
       return handleWorkerWebhookEvent(
         rawBody,
         event,
@@ -1132,8 +1156,31 @@ export async function handleGithubWebhookEvent(
       );
     }
     if ((action === "closed" || action === "merged") && event === "pull_request") {
-      const { settleClosedFromBody } = await import("./review_conflict.ts");
-      await settleClosedFromBody(reviewSitsFor(deps), deps.review, rawBody, logger);
+      // Review-only close: shared 1098 settle without the worker path (forge-free).
+      try {
+        const payload = parsePullRequestPayload(rawBody);
+        const [owner, repo] = payload.repository.full_name.split("/");
+        const sits = reviewSitsFor(deps);
+        if (owner && repo) {
+          const settled = await settleReviewsForClosedPull(
+            sits,
+            deps.review,
+            owner,
+            repo,
+            payload.pull_request.number,
+            logger
+          );
+          if (settled.deferred) {
+            return json(503, { error: "close deferred: forge unavailable" });
+          }
+        }
+      } catch (err) {
+        if (isQueueUnavailable(err)) {
+          logger(`queue unavailable: ${errorMessage(err)}`);
+          return json(503, { error: "queue unavailable" });
+        }
+        // Best-effort marker only; the skip below owns the response.
+      }
     }
     if (action === "edited" && event === "pull_request" && deps.review && deps.worker?.api) {
       const { editedWakeFromBody } = await import("./review_conflict.ts");

@@ -202,10 +202,6 @@ async function ensureAttachmentsIgnored(worktree: string): Promise<boolean> {
   return true;
 }
 
-function _isAttachmentsPath(path: string): boolean {
-  return path === ATTACHMENTS_DIR || path.startsWith(`${ATTACHMENTS_DIR}/`);
-}
-
 export interface StageAttachmentsOptions {
   api: AttachmentApi;
   owner: string;

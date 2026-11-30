@@ -634,7 +634,10 @@ describe("merge-conflict retarget and close via production paths", () => {
     );
     expect(replay.status).toBe(202);
     expect(store.rows.filter((r) => r.headSha === "headsha")).toHaveLength(1);
-    // Close settles without a review.
+    // Close settles without a review. The live forge now reports the pull
+    // as closed, so the deferred-aware pre-settle and the authoritative
+    // router settle both cancel it (a stale open read must not cancel).
+    (live as { state: string }).state = "closed";
     const closed = makePayload({
       action: "closed",
       repository: githubRepo,
@@ -653,6 +656,115 @@ describe("merge-conflict retarget and close via production paths", () => {
     );
     expect(closedRes.status).toBe(202);
     expect(store.rows.find((r) => r.headSha === "headsha")?.state).toBe("cancelled");
+  });
+
+  test("GitHub duplicate/late close with an open live PR cancels nothing", async () => {
+    const githubRepo = makeRepo({
+      html_url: "https://github.com/kirmanak/demo",
+      clone_url: "https://github.com/kirmanak/demo.git",
+    });
+    const store = new MemoryReviewJobStore();
+    await enqueueReviewWithCiGate(store, makeJob({ headSha: "headsha", delivery: "d-park" }), {
+      ciApi: reviewApiWith({ mergeable: true, ci: "success" }) as never,
+      home: "/tmp",
+      nowMs: 1_000,
+    });
+    expect(store.rows.find((r) => r.headSha === "headsha")?.state).toBe("queued");
+    // Live forge still reports the pull as open (duplicate/late close after
+    // a reopen): both the pre-settle and the authoritative router settle
+    // must skip the cancel.
+    const live = {
+      number: 7,
+      state: "open",
+      merged: false,
+    };
+    const api = {
+      ...(reviewApiWith({ mergeable: true, ci: "success" }) as object),
+      getPR: async () => live,
+    };
+    const policy = githubWebhookPolicy({
+      webhookSecret: "webhook-secret",
+      maxWebhookBytes: 1_048_576,
+      allowedOrgs: ["kirmanak"],
+      allowedRepos: [],
+      botUsername: "kirmanak-jumi[bot]",
+    });
+    const deps = {
+      review: store,
+      worker: { queue: { enqueue: (job: never) => store.enqueueIssue(job) }, api, ciApi: api },
+      logger: () => {},
+    };
+    const closed = makePayload({
+      action: "closed",
+      repository: githubRepo,
+      pull_request: makePR({
+        state: "closed" as never,
+        html_url: "https://github.com/kirmanak/demo/pulls/7",
+        head: { label: "kirmanak:feature", ref: "feature", sha: "headsha", repo: githubRepo, repo_id: githubRepo.id },
+      }),
+    });
+    const closedRes = await handleGithubWebhookEvent(
+      encodeJson(closed),
+      "pull_request",
+      "closed-late-1",
+      policy as never,
+      deps as never
+    );
+    expect([202, 503]).toContain(closedRes.status);
+    expect(store.rows.find((r) => r.headSha === "headsha")?.state).toBe("queued");
+  });
+
+  test("GitHub close with an unreadable forge defers and keeps rows", async () => {
+    const githubRepo = makeRepo({
+      html_url: "https://github.com/kirmanak/demo",
+      clone_url: "https://github.com/kirmanak/demo.git",
+    });
+    const store = new MemoryReviewJobStore();
+    await enqueueReviewWithCiGate(store, makeJob({ headSha: "headsha", delivery: "d-park" }), {
+      ciApi: reviewApiWith({ mergeable: true, ci: "success" }) as never,
+      home: "/tmp",
+      nowMs: 1_000,
+    });
+    const api = {
+      ...(reviewApiWith({ mergeable: true, ci: "success" }) as object),
+      getPR: async () => {
+        throw new Error("forge 500");
+      },
+    };
+    const policy = githubWebhookPolicy({
+      webhookSecret: "webhook-secret",
+      maxWebhookBytes: 1_048_576,
+      allowedOrgs: ["kirmanak"],
+      allowedRepos: [],
+      botUsername: "kirmanak-jumi[bot]",
+    });
+    const deps = {
+      review: store,
+      worker: { queue: { enqueue: (job: never) => store.enqueueIssue(job) }, api, ciApi: api },
+      logger: () => {},
+    };
+    const closed = makePayload({
+      action: "closed",
+      repository: githubRepo,
+      pull_request: makePR({
+        state: "closed" as never,
+        html_url: "https://github.com/kirmanak/demo/pulls/7",
+        head: { label: "kirmanak:feature", ref: "feature", sha: "headsha", repo: githubRepo, repo_id: githubRepo.id },
+      }),
+    });
+    const { settleClosedFromBody } = await import("../src/review_conflict.ts");
+    const pre = await settleClosedFromBody(store, store, encodeJson(closed), () => {}, { api: api as never });
+    expect(pre.deferred).toBe(true);
+    expect(store.rows.find((r) => r.headSha === "headsha")?.state).toBe("queued");
+    const closedRes = await handleGithubWebhookEvent(
+      encodeJson(closed),
+      "pull_request",
+      "closed-500-1",
+      policy as never,
+      deps as never
+    );
+    expect(closedRes.status).toBe(503);
+    expect(store.rows.find((r) => r.headSha === "headsha")?.state).toBe("queued");
   });
 
   test("Gitea head push via the server router reviews the newest eligible head once", async () => {
