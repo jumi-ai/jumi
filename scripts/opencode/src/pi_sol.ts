@@ -27,6 +27,7 @@
  * or metered spillover exist here; each is refused without substitution.
  */
 
+import { readFileSync } from "node:fs";
 import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import {
@@ -155,6 +156,21 @@ function effortOf(value: unknown): string | undefined {
 }
 
 /**
+ * True when a `reasoning` option already carries an effort, either as the
+ * string shorthand (`"high"`) or as the Responses shape
+ * (`{ effort: "high" }`). Only a missing/empty value needs the `high`
+ * backfill; a present object must be preserved, never overwritten with a
+ * string.
+ */
+function reasoningHasEffort(value: unknown): boolean {
+  if (typeof value === "string") return value.trim() !== "";
+  if (value !== null && typeof value === "object") {
+    return effortOf((value as Record<string, unknown>)["effort"]) !== undefined;
+  }
+  return false;
+}
+
+/**
  * Fail closed when a single outbound request drifts off the Sol contract.
  * Checks the model identity plus every effort-shaped field Pi may carry
  * (`reasoningEffort`, `reasoning`, `thinkingLevel`, `effort`); a present
@@ -177,12 +193,25 @@ export function assertPiSolRequest(
   }
   const opts = options ?? {};
   for (const key of ["reasoningEffort", "reasoning", "thinkingLevel", "effort"] as const) {
-    const effort = effortOf((opts as Record<string, unknown>)[key]);
+    const raw = (opts as Record<string, unknown>)[key];
+    const effort = effortOf(raw);
     if (effort !== undefined && effort.toLowerCase() !== PI_SOL_EFFORT) {
       throw new PiRouteDeniedError(
         "Pi/Sol-6.2-high",
         `Sol transport needs reasoning effort ${PI_SOL_EFFORT}, got ${key}=${effort}`
       );
+    }
+    // `reasoning` may also ride as the Responses object shape
+    // (`{ effort: "high" }`); a present object effort other than `high`
+    // must throw here, since `effortOf` only reads the string shorthand.
+    if (raw !== null && typeof raw === "object") {
+      const inner = effortOf((raw as Record<string, unknown>)["effort"]);
+      if (inner !== undefined && inner.toLowerCase() !== PI_SOL_EFFORT) {
+        throw new PiRouteDeniedError(
+          "Pi/Sol-6.2-high",
+          `Sol transport needs reasoning effort ${PI_SOL_EFFORT}, got ${key}.effort=${inner}`
+        );
+      }
     }
   }
   if (payload !== undefined) {
@@ -226,8 +255,9 @@ export function withPiSolTransport<TStreams>(streams: TStreams): TStreams {
       assertPiSolRequest(model, options);
       const current: Record<string, unknown> = { ...(options ?? {}) };
       if (effortOf(current["reasoningEffort"]) === undefined) current["reasoningEffort"] = PI_SOL_EFFORT;
-      if (effortOf(current["reasoning"]) === undefined) current["reasoning"] = PI_SOL_EFFORT;
+      if (!reasoningHasEffort(current["reasoning"])) current["reasoning"] = PI_SOL_EFFORT;
       if (effortOf(current["thinkingLevel"]) === undefined) current["thinkingLevel"] = PI_SOL_EFFORT;
+      if (effortOf(current["effort"]) === undefined) current["effort"] = PI_SOL_EFFORT;
       const prevOnPayload = current["onPayload"] as
         | ((params: Record<string, unknown>, model: unknown) => unknown)
         | undefined;
@@ -256,14 +286,14 @@ export interface PiSolBearer {
 /** Resolve the per-request inference bearer. `*_FILE` re-read wins over env. */
 export function resolvePiSolBearer(
   env: Record<string, string | undefined> = process.env,
-  readFile?: (path: string) => string
+  readFile: (path: string) => string = (path) => readFileSync(path, "utf8")
 ): PiSolBearer {
   const filePath = env[PI_SOL_KEY_FILE_ENV]?.trim() ? env[PI_SOL_KEY_FILE_ENV]!.trim() : undefined;
   let fileBearer: string | undefined;
   let fileError: string | undefined;
   if (filePath) {
     try {
-      const text = readFile ? readFile(filePath) : "";
+      const text = readFile(filePath);
       fileBearer = text.trim() ? text.trim().split(/\s+/)[0] : undefined;
       if (!fileBearer) fileError = "empty";
     } catch (err) {
