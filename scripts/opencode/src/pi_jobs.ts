@@ -74,6 +74,7 @@ import {
 export { loadPiDeployment } from "./pi_runtime.ts";
 export type { PiDeployment };
 
+import { scheduleAutomergeForNewPr } from "./automerge.ts";
 import {
   buildCiMarkdown,
   CI_ABSENT_NOTE,
@@ -95,6 +96,7 @@ import { attributableToPr, baseForMarkdown } from "./ci_base.ts";
 import { stripSentinels } from "./claimed_worktree.ts";
 import type { ConflictResult } from "./conflict.ts";
 import type { FollowUpResult } from "./followup.ts";
+import type { ForgeKind } from "./forge.ts";
 import { upsertWorkerComment } from "./gitea_issues.ts";
 import type { ImplementResult } from "./implement.ts";
 import { PR_DESCRIPTION_FILE, type RemainingItem, resolveWorkerPrBody, workerPublishSecrets } from "./implement.ts";
@@ -752,6 +754,14 @@ export interface PiWorkerJobOptions {
   prevError?: string | null;
   save?: PiSave;
   seams?: PiJobSeams;
+  /** Deployment allowlist for forge-native auto-merge (mirrors legacy implement). Unset allows every repo. */
+  automergeRepos?: readonly string[];
+  /** Global auto-merge kill switch (default on). Off never schedules. */
+  automergeEnabled?: boolean;
+  /** Deployment trusted senders for the per-PR `automerge` label verdict. */
+  trustedSenderLogins?: readonly string[];
+  /** Forge kind for auto-merge (Gitea merge style vs GitHub auto-merge). Unset defaults to `gitea`. */
+  forgeKind?: ForgeKind;
 }
 
 function piWorkerPrompt(
@@ -1744,12 +1754,36 @@ async function publishPiWorkerRelease(
         })
       : opts.prBody;
   if (opts.kind === "implement") {
+    const base = firstDefaultBranch ?? (await (opts.api as IssueApi).getRepo(opts.owner, opts.repo)).default_branch;
     const pr = await (opts.api as IssueApi).createPullRequest(opts.owner, opts.repo, {
       title: opts.title?.trim() || `jumi pi implement #${opts.issueNumber}`,
       body,
       head: release.branch,
-      base: firstDefaultBranch ?? (await (opts.api as IssueApi).getRepo(opts.owner, opts.repo)).default_branch,
+      base,
     });
+    // Same new-PR auto-merge policy as the legacy implement path: ask the
+    // forge to arm eligible PRs. A refusal stays visible through the
+    // scheduler's own sticky note and never fails the published PR.
+    try {
+      await scheduleAutomergeForNewPr({
+        api: opts.api as unknown as Parameters<typeof scheduleAutomergeForNewPr>[0]["api"],
+        forgeKind: opts.forgeKind ?? "gitea",
+        owner: opts.owner,
+        repo: opts.repo,
+        prNumber: pr.number,
+        baseBranch: base,
+        automergeRepos: opts.automergeRepos,
+        botUsername: opts.config.botUsername,
+        ...(opts.automergeEnabled !== undefined ? { automergeEnabled: opts.automergeEnabled } : {}),
+        ...(opts.trustedSenderLogins !== undefined ? { trustedSenderLogins: opts.trustedSenderLogins } : {}),
+        issueNumber: opts.issueNumber,
+        log: opts.log,
+      });
+    } catch (err) {
+      opts.log(
+        `pi implement automerge scheduling failed for ${opts.owner}/${opts.repo}#${pr.number}: ${errorMessage(err)}`
+      );
+    }
     await opts.savePi({
       kind: "markdown",
       markdown: body,
