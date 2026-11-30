@@ -35,6 +35,7 @@
  * in and never asserts billing; every bearer here is a dummy.
  */
 
+import { readFileSync } from "node:fs";
 import { xaiProvider } from "@earendil-works/pi-ai/providers/xai";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import {
@@ -293,14 +294,14 @@ export interface PiGrokBearer {
 /** Resolve the per-request inference bearer. `*_FILE` re-read wins over env. */
 export function resolvePiGrokBearer(
   env: Record<string, string | undefined> = process.env,
-  readFile?: (path: string) => string
+  readFile: (path: string) => string = (path) => readFileSync(path, "utf8")
 ): PiGrokBearer {
   const filePath = env[PI_GROK_KEY_FILE_ENV]?.trim() ? env[PI_GROK_KEY_FILE_ENV]!.trim() : undefined;
   let fileBearer: string | undefined;
   let fileError: string | undefined;
   if (filePath) {
     try {
-      const text = readFile ? readFile(filePath) : "";
+      const text = readFile(filePath);
       fileBearer = text.trim() ? text.trim().split(/\s+/)[0] : undefined;
       if (!fileBearer) fileError = "empty";
     } catch (err) {
