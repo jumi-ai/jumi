@@ -1,4 +1,4 @@
-import { describe, expect, test, beforeEach } from "bun:test";
+import { beforeEach, describe, expect, test } from "bun:test";
 import type { OwnerFileApi, OwnerParse, OwnerSnapshot, ResolveOwnerOptions } from "../src/owner_settings.ts";
 import {
   isOwnerRequired,
@@ -16,13 +16,18 @@ import {
   resetOwnerMissingLogForTests,
   resolveOwnerSnapshot,
 } from "../src/owner_settings.ts";
-import { parseRepoSettingsText } from "../src/repo_settings.ts";
 import { buildFollowUpSnapshot } from "../src/pr_snapshot.ts";
+import { parseRepoSettingsText } from "../src/repo_settings.ts";
 import { MemorySkipLatchStore } from "../src/skip_latches.ts";
 import { makeIssueJob, makePR } from "./fixtures.ts";
 
 function notFoundError(): Error {
-  const _types: { api?: OwnerFileApi; opts?: ResolveOwnerOptions; parse?: OwnerParse; snapshot?: OwnerSnapshot } | null = null;
+  const _types: {
+    api?: OwnerFileApi;
+    opts?: ResolveOwnerOptions;
+    parse?: OwnerParse;
+    snapshot?: OwnerSnapshot;
+  } | null = null;
   void _types;
   return new Error("Gitea API GET https://example.test/api/v1/repos/o/jumi-config → 404: not found");
 }
@@ -38,7 +43,12 @@ function transientError(): Error {
 interface OwnerFake {
   api: {
     getRepo: (owner: string, repo: string) => Promise<{ default_branch?: string }>;
-    getRepoFile: (owner: string, repo: string, path: string, ref: string) => Promise<{ found: boolean; content?: string }>;
+    getRepoFile: (
+      owner: string,
+      repo: string,
+      path: string,
+      ref: string
+    ) => Promise<{ found: boolean; content?: string }>;
   };
   calls: { getRepo: unknown[][]; getRepoFile: unknown[][] };
 }
@@ -89,9 +99,7 @@ describe("owner_settings parse", () => {
     expect(OWNER_CONFIG_REPO).toBe("jumi-config");
     expect(OWNER_SETTINGS_PATH).toBe(".jumi.yml");
     expect(OWNER_REQUIRED_ENV).toBe("JUMI_CONFIG_REQUIRED_OWNERS");
-    expect([...OWNER_DISALLOWED_KEYS].sort()).toEqual(
-      ["conflict_regenerate", "review_exclude", "setup", "verify"].sort()
-    );
+    expect([...OWNER_DISALLOWED_KEYS].sort()).toEqual(["conflict_regenerate", "review_exclude", "setup", "verify"]);
     expect(isTransientOwnerError(new Error("boom → 503: transient"))).toBe(true);
     const logs: string[] = [];
     logOwnerSnapshot((line: string) => logs.push(line), "acme", { state: "missing" });
@@ -112,7 +120,7 @@ describe("owner_settings parse", () => {
     "disallowed key %s is invalid and names the key",
     (key) => {
       const text = `${key}:\n  run: make foo\n`;
-      const parsed = parseOwnerSettingsText(key === "review_exclude" ? `${key}:\n  - \"**/a/**\"\n` : text);
+      const parsed = parseOwnerSettingsText(key === "review_exclude" ? `${key}:\n  - "**/a/**"\n` : text);
       expect(parsed.ok).toBe(false);
       if (!parsed.ok) expect(parsed.error).toContain(key);
     }
@@ -180,7 +188,7 @@ describe("owner_settings states", () => {
   test.each([["setup"], ["verify"], ["conflict_regenerate"], ["review_exclude"]])(
     "disallowed key %s is invalid and names the key",
     async (key) => {
-      const content = key === "review_exclude" ? `${key}:\n  - \"**/a/**\"\n` : `${key}:\n  run: make foo\n`;
+      const content = key === "review_exclude" ? `${key}:\n  - "**/a/**"\n` : `${key}:\n  run: make foo\n`;
       const { api } = makeOwnerFake({ defaultBranch: "main", fileContent: content });
       const snapshot = await loadOwnerSnapshot(api, "acme");
       expect(snapshot.state).toBe("invalid");

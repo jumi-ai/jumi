@@ -23,6 +23,7 @@ import {
   isLeftToAuthor,
   leaveConflictsAuthorReason,
 } from "./ignore_conflicts.ts";
+import type { OwnerSnapshot } from "./owner_settings.ts";
 import type { Comment, Pull } from "./ports.ts";
 import type { CloserSnapshot, PrDecisionSnapshot } from "./pr_decision.ts";
 import {
@@ -40,7 +41,6 @@ import {
   type SettingsSnapshot,
 } from "./repo_settings.ts";
 import type { ReviewTrustCtx } from "./review_facts.ts";
-import type { OwnerSnapshot } from "./owner_settings.ts";
 import type { SkipLatchKey, SkipLatchStore } from "./skip_latches.ts";
 import {
   evaluateStuck,

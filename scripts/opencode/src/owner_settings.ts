@@ -44,9 +44,9 @@ export const OWNER_DISALLOWED_KEYS = ["setup", "verify", "conflict_regenerate", 
 export type OwnerSnapshot =
   | { state: "missing" }
   | ({ state: "valid" } & Record<string, unknown> & {
-      automerge?: unknown;
-      mode?: unknown;
-    })
+        automerge?: unknown;
+        mode?: unknown;
+      })
   | { state: "invalid"; error: string }
   | { state: "unreadable"; error: string };
 
@@ -123,7 +123,11 @@ export function isTransientOwnerError(err: unknown): boolean {
   const message = errorMessage(err);
   if (/→\s*(429|5\d\d)\b/.test(message)) return true;
   if (/transient/i.test(message)) return true;
-  if (/(temporar|try again|rate.?limit|econn|etimedout|eai_again|fetch failed|network|socket|timeout|503|502|504|429)/i.test(message)) {
+  if (
+    /(temporar|try again|rate.?limit|econn|etimedout|eai_again|fetch failed|network|socket|timeout|503|502|504|429)/i.test(
+      message
+    )
+  ) {
     return true;
   }
   return false;
@@ -157,13 +161,11 @@ export interface ResolveOwnerOptions {
   log?: ((message: string) => void) | undefined;
 }
 
-function requiredSetFromOption(
-  requiredOwners: ResolveOwnerOptions["requiredOwners"]
-): Set<string> {
+function requiredSetFromOption(requiredOwners: ResolveOwnerOptions["requiredOwners"]): Set<string> {
   if (!requiredOwners) return parseRequiredOwnersAsSet(process.env);
   if (requiredOwners instanceof Set) return requiredOwners;
   if (Array.isArray(requiredOwners)) return normalizeRequiredOwners(requiredOwners);
-  return parseRequiredOwnersAsSet(requiredOwners);
+  return parseRequiredOwnersAsSet(requiredOwners as Record<string, string | undefined>);
 }
 
 function parseRequiredOwnersAsSet(env: Record<string, string | undefined>): Set<string> {
@@ -213,7 +215,9 @@ export async function loadOwnerSnapshot(
   }
   let defaultBranch: string | undefined;
   try {
-    const info = await withOwnerRetry(() => (api.getRepo as NonNullable<OwnerFileApi["getRepo"]>)(cleanOwner, OWNER_CONFIG_REPO));
+    const info = await withOwnerRetry(() =>
+      (api.getRepo as NonNullable<OwnerFileApi["getRepo"]>)(cleanOwner, OWNER_CONFIG_REPO)
+    );
     defaultBranch = info?.default_branch?.trim() ? info.default_branch.trim() : undefined;
   } catch (err) {
     if (isNotFoundError(err)) {
@@ -229,7 +233,12 @@ export async function loadOwnerSnapshot(
   let file: { found: boolean; content?: string };
   try {
     file = await withOwnerRetry(() =>
-      (api.getRepoFile as NonNullable<OwnerFileApi["getRepoFile"]>)(cleanOwner, OWNER_CONFIG_REPO, OWNER_SETTINGS_PATH, defaultBranch as string)
+      (api.getRepoFile as NonNullable<OwnerFileApi["getRepoFile"]>)(
+        cleanOwner,
+        OWNER_CONFIG_REPO,
+        OWNER_SETTINGS_PATH,
+        defaultBranch as string
+      )
     );
   } catch (err) {
     if (isNotFoundError(err)) {
@@ -240,7 +249,10 @@ export async function loadOwnerSnapshot(
     return { state: "unreadable", error: errorMessage(err) };
   }
   if (file.found !== true || typeof file.content !== "string") {
-    return { state: "unreadable", error: `owner file has no content for ${cleanOwner}/${OWNER_CONFIG_REPO}@${defaultBranch}` };
+    return {
+      state: "unreadable",
+      error: `owner file has no content for ${cleanOwner}/${OWNER_CONFIG_REPO}@${defaultBranch}`,
+    };
   }
   const parsed = parseOwnerSettingsText(file.content);
   if (!parsed.ok) return { state: "invalid", error: parsed.error };
@@ -338,7 +350,12 @@ export async function loadSharedConfigRepoSnapshots(
   let file: { found: boolean; content?: string };
   try {
     file = await withOwnerRetry(() =>
-      (api.getRepoFile as NonNullable<OwnerFileApi["getRepoFile"]>)(owner, OWNER_CONFIG_REPO, OWNER_SETTINGS_PATH, finalRef)
+      (api.getRepoFile as NonNullable<OwnerFileApi["getRepoFile"]>)(
+        owner,
+        OWNER_CONFIG_REPO,
+        OWNER_SETTINGS_PATH,
+        finalRef
+      )
     );
   } catch (err) {
     if (isNotFoundError(err)) {
@@ -357,5 +374,9 @@ export async function loadSharedConfigRepoSnapshots(
   }
   const parsed = parseOwnerSettingsText(file.content);
   if (!parsed.ok) return { ref: finalRef, repoText: file.content, owner: { state: "invalid", error: parsed.error } };
-  return { ref: finalRef, repoText: file.content, owner: { state: "valid", ...(parsed.settings as Record<string, unknown>) } };
+  return {
+    ref: finalRef,
+    repoText: file.content,
+    owner: { state: "valid", ...(parsed.settings as Record<string, unknown>) },
+  };
 }
