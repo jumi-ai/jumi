@@ -344,8 +344,11 @@ export async function settleMemoryCancelledFollowUp(
       if (row.prNumber > 0 && (await ledger.sits.isPullClosed?.(row.owner, row.repo, row.prNumber))) {
         return { promoted: 0, parked };
       }
-    } catch {
-      // Fail-open to promotion when the closed marker is unreadable.
+    } catch (lookupErr) {
+      // Fail-closed on a transient ledger outage so the caller retries
+      // instead of promoting stale work for a possibly-closed pull.
+      if (isQueueUnavailable(lookupErr)) throw lookupErr;
+      // Fail-open to promotion when the closed marker is otherwise unreadable.
     }
   } else {
     return { promoted: 0, parked };
@@ -421,8 +424,11 @@ export async function settlePgCancelledFollowUp(
         );
         if (closed.length > 0) return { promoted: 0, parked };
       }
-    } catch {
-      // Fail-open to promotion when the closed marker is unreadable.
+    } catch (lookupErr) {
+      // Fail-closed on a transient ledger outage so the caller retries
+      // instead of promoting stale work for a possibly-closed pull.
+      if (isQueueUnavailable(lookupErr)) throw lookupErr;
+      // Fail-open to promotion when the closed marker is otherwise unreadable.
     }
   } else {
     return { promoted: 0, parked };
@@ -496,9 +502,15 @@ async function cancelWorkerJobsForPullClosedBestEffort(
         return;
       }
       if (pr.state === "open" && !pr.merged) {
-        await (sits as { clearPullClosed?: (o: string, r: string, n: number) => Promise<void> } | undefined)
-          ?.clearPullClosed?.(owner, repo, prNumber)
-          .catch(() => undefined);
+        try {
+          await (sits as { clearPullClosed?: (o: string, r: string, n: number) => Promise<void> } | undefined)
+            ?.clearPullClosed?.(owner, repo, prNumber);
+        } catch (clearErr) {
+          // Fail-closed on a transient ledger outage so the caller can
+          // answer 503 and the forge retries; the closed marker must not
+          // stay set behind a reopened pull.
+          if (isQueueUnavailable(clearErr)) throw clearErr;
+        }
         logger(`close skipped: pull ${owner}/${repo}#${prNumber} is open again`);
         return;
       }
@@ -507,7 +519,10 @@ async function cancelWorkerJobsForPullClosedBestEffort(
         return;
       }
     }
-  } catch {
+  } catch (probeErr) {
+    // Fail-closed on a transient ledger outage so the caller can answer 503;
+    // any other probe error stays best-effort.
+    if (isQueueUnavailable(probeErr)) throw probeErr;
     // Never fail the close settle on the live-state probe.
   }
   try {
@@ -558,7 +573,11 @@ export async function settleClosedPullWorkerReclaimRow(
   let closed = false;
   try {
     closed = (await store.sits?.isPullClosed?.(row.owner, row.repo, row.prNumber)) === true;
-  } catch {
+  } catch (lookupErr) {
+    // Fail-closed on a transient ledger outage so the caller defers (lease
+    // expiry/retry) instead of treating an unreadable marker as "not
+    // closed" and writing a stale failure sticky for a closed pull.
+    if (isQueueUnavailable(lookupErr)) throw lookupErr;
     closed = false;
   }
   if (!closed) return false;
@@ -676,8 +695,11 @@ export async function settleReviewsForClosedPull(
         await (
           sits as { clearPullClosed?: (o: string, r: string, n: number) => Promise<void> } | undefined
         )?.clearPullClosed?.(owner, repo, prNumber);
-      } catch {
-        // Best-effort clear only.
+      } catch (clearErr) {
+        // Fail-closed on a transient ledger outage so the caller answers 503
+        // and the forge retries; acking 202 here would strand reopened work
+        // behind a stale closed marker.
+        if (isQueueUnavailable(clearErr)) throw clearErr;
       }
       logger(`close skipped: pull ${owner}/${repo}#${prNumber} is open again`);
       return { deferred: false };
