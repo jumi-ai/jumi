@@ -192,7 +192,7 @@ list:
 
 - `scripts/opencode/src/repo_settings_keys/<key>.ts` — the `RepoSettingDef`
   (parse, doc, default, presence). The file name is the YAML key.
-- `scripts/opencode/src/repo_settings.ts` — one import and one
+- `scripts/opencode/src/repo_settings_registry.ts` — one import and one
   `REPO_SETTINGS_REGISTRY` line at the alphabetical position (the registry
   order test fails otherwise).
 - `scripts/opencode/test/repo_settings_keys/<key>.test.ts` — at least the

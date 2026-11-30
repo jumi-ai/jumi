@@ -129,12 +129,12 @@ describe("repo policy fail-closed sites on unreadable settings", () => {
 
 describe("repo policy ref variants", () => {
   test("automerge label change reads the base branch", async () => {
-    const refs: string[] = [];
+    const reads: string[] = [];
     const api = makeIssueApi({
       getPR: async (_owner: string, _repo: string, index: number) =>
         makePR({ number: index, labels: ["no-automerge"] as never }),
-      getRepoFile: async (_owner: string, _repo: string, _path: string, ref: string) => {
-        refs.push(ref);
+      getRepoFile: async (_owner: string, repo: string, _path: string, ref: string) => {
+        reads.push(`${repo}@${ref}`);
         return { found: true, content: "automerge: true\n" };
       },
       cancelAutoMerge: async () => true,
@@ -151,27 +151,31 @@ describe("repo policy ref variants", () => {
       log: () => undefined,
     });
     expect(result).toEqual({ action: "cancelled" });
-    expect(refs).toEqual(["my-base"]);
+    // Repository file at the base branch, then the owner `<o>/.jumi` file at
+    // the owner default branch.
+    expect(reads).toEqual(["r@my-base", ".jumi@main"]);
   });
 
   test("takeover authors read the default branch", async () => {
-    const refs: string[] = [];
+    const reads: string[] = [];
     const api = makeIssueApi({
-      getRepoFile: async (_owner: string, _repo: string, _path: string, ref: string) => {
-        refs.push(ref);
+      getRepoFile: async (_owner: string, repo: string, _path: string, ref: string) => {
+        reads.push(`${repo}@${ref}`);
         return { found: true, content: "takeover_authors: [alice]\n" };
       },
     });
     expect(await loadTakeoverAuthors(api, "o", "r", "main")).toEqual(["alice"]);
-    expect(refs).toEqual(["main"]);
+    // Repository file at the default branch, then the owner `<o>/.jumi` file
+    // at the owner default branch.
+    expect(reads).toEqual(["r@main", ".jumi@main"]);
   });
 
   test("head settings failure reads the head SHA", async () => {
-    const refs: string[] = [];
+    const reads: string[] = [];
     const headSha = "deadbeef".repeat(5).slice(0, 40);
     const api = makeIssueApi({
-      getRepoFile: async (_owner: string, _repo: string, _path: string, ref: string) => {
-        refs.push(ref);
+      getRepoFile: async (_owner: string, repo: string, _path: string, ref: string) => {
+        reads.push(`${repo}@${ref}`);
         return { found: true, content: "mode: full\n" };
       },
     });
@@ -186,6 +190,8 @@ describe("repo policy ref variants", () => {
       log: () => undefined,
     });
     expect(failure).toBeUndefined();
-    expect(refs).toEqual([headSha]);
+    // Repository file at the head SHA (never the owner default branch), then
+    // the owner `<o>/.jumi` file at the owner default branch.
+    expect(reads).toEqual([`r@${headSha}`, ".jumi@main"]);
   });
 });
