@@ -182,6 +182,11 @@ COPY scripts/opencode/tsconfig.json ./
 COPY scripts/opencode/src ./src
 COPY .gitea/opencode-review.json /app/.gitea/opencode-review.json
 COPY .gitea/opencode-implement.json /app/.gitea/opencode-implement.json
+# Trusted build pin the Pi Claude probe reads at runtime: the image build pin
+# (`CLAUDE_VERSION`) must be available inside the image so the probe compares
+# the installed binary against what this image was built from, not a second
+# TypeScript literal.
+COPY .gitea/tool-versions.env /app/.gitea/tool-versions.env
 
 FROM docker.io/library/debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime
 

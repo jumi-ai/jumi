@@ -25,8 +25,13 @@ import {
 } from "./kick.ts";
 import { type PiAttemptStamp, piAttemptStampFromRecord, piAttemptStampToRecord } from "./pi_attempt.ts";
 import { parseSkipWhy } from "./pr_decision.ts";
-import { MemoryProvenanceStore, PgProvenanceStore, PROVENANCE_SCHEMA_SQL, type ProvenanceStore } from "./provenance.ts";
-import { HEAL_STRANDED_NO_PUSH_SQL } from "./provenance_intents.ts";
+import {
+  MemoryProvenanceStore,
+  PgProvenanceStore,
+  PROVENANCE_SCHEMA_SQL,
+  type ProvenanceStore,
+  widenPublicationIntentsStatusCheck,
+} from "./provenance.ts";
 import {
   MemoryPushConfirmStore,
   PgPushConfirmStore,
@@ -1552,6 +1557,14 @@ export class MemoryReviewJobStore implements ReviewJobStore {
   readonly reviewSuggestions: Array<ReviewSuggestionCounts & { id: number }> = [];
   private nextFindingId = 1;
   readonly reviewFindings: Array<NewReviewFindingRow & { id: number }> = [];
+
+  constructor() {
+    this.provenance.setJobLookup((jobId) => {
+      const row = this.rows.find((candidate) => candidate.id === jobId);
+      if (!row) return undefined;
+      return { state: row.state, headSha: row.headSha };
+    });
+  }
 
   private locked<T>(fn: () => T | Promise<T>): Promise<T> {
     const run = this.chain.then(fn, fn);
@@ -4740,22 +4753,9 @@ export class PgReviewJobStore implements ReviewJobStore {
         await tx.unsafe(CLOSED_PULLS_SCHEMA_SQL);
         await tx.unsafe(REVIEW_KICKS_SCHEMA_SQL);
         await tx.unsafe(PROVENANCE_SCHEMA_SQL);
-        // Pre-`abandoned` deployments reject the new status: allow it, then
-        // heal stranded no-push pendings so one board kick after deploy
-        // produces a real review. Idempotent inside the migration lock.
-        await tx.unsafe(
-          `ALTER TABLE pr_publication_intents DROP CONSTRAINT IF EXISTS pr_publication_intents_status_check`
-        );
-        await tx.unsafe(
-          `ALTER TABLE pr_publication_intents ADD CONSTRAINT pr_publication_intents_status_check CHECK (status IN ('pending', 'confirmed', 'failed', 'abandoned'))`
-        );
-        // Heal stranded no-push pendings so one board kick after deploy
-        // produces a real review. Idempotent inside the migration lock.
-        // See HEAL_STRANDED_NO_PUSH_SQL: `succeeded` rows heal only with a
-        // recorded no-push reason (or legacy reason-less rows where the
-        // intent recorded no runners and the PR has no known writer), so a
-        // transient confirm failure after a real push stays `pending`.
-        await tx.unsafe(HEAL_STRANDED_NO_PUSH_SQL);
+        // Widen the pr_publication_intents status CHECK for live databases
+        // where CREATE TABLE IF NOT EXISTS is a no-op (see provenance.ts).
+        await widenPublicationIntentsStatusCheck(tx);
         await tx.unsafe(RUN_USAGE_SCHEMA_SQL);
         await tx.unsafe(REVIEW_SUGGESTIONS_SCHEMA_SQL);
         await tx.unsafe(REVIEW_FINDINGS_SCHEMA_SQL);

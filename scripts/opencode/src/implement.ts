@@ -409,6 +409,8 @@ export interface ImplementOptions extends PickupPolicy {
   trustedSenderLogins?: readonly string[];
   /** Opt-in logins whose open `❓` questions count as follow-up feedback. */
   blockingQuestionAuthors?: readonly string[];
+  /** Owners that must have a readable `<owner>/jumi-config` `.jumi.yml`. Unset means none. */
+  configRequiredOwners?: readonly string[] | undefined | null;
   /**
    * Opt-in `owner/repo` narrowing list (also `owner` for a whole owner, `*`
    * for every repository) for forge-native auto-merge on pull requests Jumi
@@ -657,7 +659,7 @@ export async function abandonProvenanceIntent(
 ): Promise<void> {
   if (!opts.provenance || !opts.provenanceJob) return;
   try {
-    await opts.provenance.markIntentAbandoned(opts.provenanceJob.jobId, detail);
+    await opts.provenance.abandonIntent(opts.provenanceJob.jobId, detail);
   } catch (err) {
     log(`provenance abandon unavailable: ${errorMessage(err)}`);
   }

@@ -32,10 +32,20 @@ export const PI_CLAUDE_PROVIDER = "claude-code" as const;
 export const PI_CLAUDE_ENDPOINT = "process://claude-code" as const;
 /** Binary reused from the pinned image install (no third image). */
 export const PI_CLAUDE_COMMAND = "claude" as const;
-/** Pinned Claude CLI (mirrors `.gitea/tool-versions.env` CLAUDE_VERSION). */
-export const PI_CLAUDE_PINNED_CLI = "2.1.332" as const;
 /** Reviewed Pi SDK (mirrors `package.json` @earendil-works/pi-coding-agent). */
 export const PI_CLAUDE_PINNED_PI = "1.6.1" as const;
+
+// Expected CLI pin lives in `pi_claude_cli_pin.ts` so a CLI-only bump needs
+// no hand edit here: re-export the helpers for the existing import paths.
+export {
+  isPiClaudeCliVersion,
+  isPiClaudeCliVersionMatch,
+  loadPiClaudeExpectedCliVersion,
+  PI_CLAUDE_VERSION_ENV_NAME,
+  parsePiClaudeCliVersionOutput,
+  parsePiClaudeExpectedCliVersionFile,
+  resolvePiClaudeExpectedCliVersion,
+} from "./pi_claude_cli_pin.ts";
 
 /** Production profile: subscription payer, public scope only, no value. */
 export const PI_CLAUDE_PROFILE: PiProfileDefinition = {

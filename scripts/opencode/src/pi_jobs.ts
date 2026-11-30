@@ -97,9 +97,14 @@ import type { ConflictResult } from "./conflict.ts";
 import type { FollowUpResult } from "./followup.ts";
 import { upsertWorkerComment } from "./gitea_issues.ts";
 import type { ImplementResult } from "./implement.ts";
-import { PR_DESCRIPTION_FILE, resolveWorkerPrBody, workerPublishSecrets, wrapJumiPrBody } from "./implement.ts";
+import { PR_DESCRIPTION_FILE, type RemainingItem, resolveWorkerPrBody, workerPublishSecrets } from "./implement.ts";
 import { pullAuthorCanPush } from "./permissions.ts";
-import { preparePiWorkerPrSeed, refreshPiWorkerPrBody } from "./pi_pr_body.ts";
+import {
+  buildPiFirstPrBody,
+  loadPiImplementClosingKeyword,
+  preparePiWorkerPrSeed,
+  refreshPiWorkerPrBody,
+} from "./pi_pr_body.ts";
 import { runPiReviewAttempt } from "./pi_review.ts";
 import { loadPiReviewBaseInstructions } from "./pi_review_instructions.ts";
 import { type PiWorkerIntent, runPiWorkerAttempt } from "./pi_worker.ts";
@@ -232,16 +237,23 @@ export function piSessionToAdapterResult(
   message: string,
   provider?: PiProviderOutcome | null
 ): PiAdapterResult {
+  const telemetry: { usage?: PiProviderOutcome["usage"]; allowanceUsd?: number } = {};
+  if (provider?.usage !== undefined) telemetry.usage = provider.usage;
+  if (provider?.allowanceUsd !== undefined) telemetry.allowanceUsd = provider.allowanceUsd;
   if (status === "complete") {
     if (provider?.stopReason === "error" || provider?.stopReason === "aborted") {
       return classifyPiProviderOutcome(provider ?? null);
     }
-    return { kind: "ok", message };
+    return { kind: "ok", message, ...telemetry };
   }
   const classified = classifyPiProviderOutcome(provider ?? null);
   if (
     provider &&
-    (provider.stopReason !== undefined || provider.errorMessage !== undefined || provider.status !== undefined)
+    (provider.stopReason !== undefined ||
+      provider.errorMessage !== undefined ||
+      provider.status !== undefined ||
+      provider.usage !== undefined ||
+      provider.allowanceUsd !== undefined)
   ) {
     return classified;
   }
@@ -249,7 +261,7 @@ export function piSessionToAdapterResult(
   // destinations, timeout with no turn): keep the terminal failure.
   if (classified.kind === "cancelled") return classified;
   const text = (reason ?? message).slice(0, 500);
-  return { kind: "provider-failure", message: text, retryable: false };
+  return { kind: "provider-failure", message: text, retryable: false, ...telemetry };
 }
 
 /**
@@ -719,6 +731,8 @@ export interface PiWorkerJobOptions {
     giteaToken: string;
     botUsername: string;
     opencodeTimeoutMs?: number;
+    /** Owners that must have a readable `<owner>/jumi-config` `.jumi.yml`. Unset means none. */
+    configRequiredOwners?: readonly string[] | undefined | null;
   };
   api: IssueApi;
   logger?: (message: string) => void;
@@ -878,7 +892,11 @@ async function loadPiFollowUpFeedback(
         botUsername: opts.config.botUsername,
         home: opts.config.home,
         defaultBranch,
-        deployment: { maxFollowupRounds: 3, maxConflictRounds: 3 },
+        deployment: {
+          maxFollowupRounds: 3,
+          maxConflictRounds: 3,
+          configRequiredOwners: opts.config.configRequiredOwners,
+        },
         skipLatches,
       },
       { api: opts.api as unknown as never, log }
@@ -1447,7 +1465,7 @@ export async function runPiWorkerJob(
       // Production release from the same worktree the session edited.
       const prBody = store.getPrBody() ?? store.getHandoff() ?? `Pi ${opts.kind} for #${opts.issueNumber}.`;
       result = await publishPiWorkerRelease(
-        { ...opts, savePi, stamp, hopRoute: hop.route, log, prBody },
+        { ...opts, savePi, stamp, hopRoute: hop.route, log, prBody, prRemaining: store.getPrRemaining() },
         release!,
         workdir
       );
@@ -1579,6 +1597,8 @@ async function publishPiWorkerRelease(
     hopRoute: PiResolvedRoute;
     log: (message: string) => void;
     prBody: string;
+    prRemaining?: readonly RemainingItem[] | null | undefined;
+    closingKeyword?: string;
   },
   release: PiWorkerCheckout,
   workdir: string
@@ -1684,13 +1704,43 @@ async function publishPiWorkerRelease(
   if (!opts.seams?.skipPush) {
     await run(["push", "origin", release.branch], workdir);
   }
-  const body = wrapJumiPrBody(opts.prBody);
+  let firstClosingKeyword = opts.closingKeyword;
+  let firstDefaultBranch = opts.defaultBranch;
+  if (opts.kind === "implement") {
+    if (firstDefaultBranch === undefined) {
+      try {
+        firstDefaultBranch = (await (opts.api as IssueApi).getRepo(opts.owner, opts.repo)).default_branch;
+      } catch {
+        firstDefaultBranch = undefined;
+      }
+    }
+    if (firstClosingKeyword === undefined && firstDefaultBranch !== undefined) {
+      firstClosingKeyword = await loadPiImplementClosingKeyword({
+        api: opts.api,
+        owner: opts.owner,
+        repo: opts.repo,
+        defaultBranch: firstDefaultBranch,
+        log: opts.log,
+      });
+    }
+  }
+  const body =
+    opts.kind === "implement"
+      ? buildPiFirstPrBody({
+          issueNumber: opts.issueNumber,
+          description: opts.prBody,
+          remaining: opts.prRemaining,
+          runner: { type: "pi", model: opts.hopRoute.name },
+          secrets: workerPublishSecrets(opts.config.giteaToken, []),
+          ...(firstClosingKeyword !== undefined ? { closingKeyword: firstClosingKeyword } : {}),
+        })
+      : opts.prBody;
   if (opts.kind === "implement") {
     const pr = await (opts.api as IssueApi).createPullRequest(opts.owner, opts.repo, {
       title: opts.title?.trim() || `jumi pi implement #${opts.issueNumber}`,
       body,
       head: release.branch,
-      base: opts.defaultBranch ?? (await (opts.api as IssueApi).getRepo(opts.owner, opts.repo)).default_branch,
+      base: firstDefaultBranch ?? (await (opts.api as IssueApi).getRepo(opts.owner, opts.repo)).default_branch,
     });
     await opts.savePi({
       kind: "markdown",

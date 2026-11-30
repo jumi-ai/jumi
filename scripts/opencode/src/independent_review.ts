@@ -1,69 +1,36 @@
+import {
+  INDEPENDENT_REVIEW_FALLBACK_LINE,
+  stripIndependentFallbackLine,
+  withIndependentFallbackLine,
+} from "./independent_review_fallback.ts";
+import {
+  buildFamilyMap,
+  describeIdentity,
+  familyOfRunner,
+  familyOfStamp,
+  identityKeyOfStamp,
+} from "./independent_review_family.ts";
 import type { ProvenanceLookup } from "./provenance.ts";
 import type { IndependentReviewConfig, NamedRunner, RunnerStamp } from "./runners.ts";
 import { errorMessage } from "./util/error.ts";
 
-/** Parent-owned fail-closed reason prefix. Maps to a failure status, never success. */
+export { INDEPENDENT_REVIEW_FALLBACK_LINE, stripIndependentFallbackLine, withIndependentFallbackLine };
+
+/**
+ * Prefix for historical fail-closed refusals. New code never produces it:
+ * independent review is a preference with automatic fallback, never a
+ * refusal. Kept so rows skipped before the preference change stay
+ * recognizable (terminal + kickable) and a board kick on the same commit
+ * runs a real review.
+ */
 export const INDEPENDENT_REVIEW_UNAVAILABLE_PREFIX = "Independent review unavailable:";
 export const PROVENANCE_UNKNOWN_DIAGNOSTIC = "provenance-unknown/independence-not-established";
+
+export { isWriterFamilyRunner } from "./independent_review_family.ts";
 
 export function isIndependentReviewRefusal(reason: string | null | undefined): boolean {
   if (!reason) return false;
   return reason.startsWith(INDEPENDENT_REVIEW_UNAVAILABLE_PREFIX);
-}
-
-/** Family identity ignores effort/variant AND credential: a subscription Claude
- * and an API-key Claude on the same model are the same writer. Same family
- * across levels or billing stays one family. Nothing is guessed from harness,
- * provider prefix, or fuzzy model-name matching. */
-function independenceIdentityKey(type: string, model: string): string {
-  return `${type.trim().toLowerCase()}|${model.trim()}`;
-}
-
-function identityKeyOfStamp(stamp: RunnerStamp): string | undefined {
-  const type = (stamp.type ?? "").trim();
-  const model = (stamp.model ?? "").trim();
-  if (!type || !model) return undefined;
-  return independenceIdentityKey(type, model);
-}
-
-function identityKeyOfRunner(runner: { type?: string; model: string }): string | undefined {
-  const type = (runner.type ?? "opencode").trim();
-  const model = (runner.model ?? "").trim();
-  if (!type || !model) return undefined;
-  return independenceIdentityKey(type, model);
-}
-
-function describeIdentity(type: string, model: string): string {
-  return `${type.trim()}:${model.trim()}`;
-}
-
-function buildFamilyMap(policy: IndependentReviewConfig): Map<string, string> {
-  const map = new Map<string, string>();
-  for (const [family, members] of Object.entries(policy.groups)) {
-    for (const member of members) {
-      const key = independenceIdentityKey(member.type, member.model);
-      const owner = map.get(key);
-      if (owner && owner !== family) {
-        throw new Error(
-          `Invalid JUMI_RUNNERS_FILE: independence identity ${member.type}:${member.model} in contradictory groups ${owner} and ${family}`
-        );
-      }
-      map.set(key, family);
-    }
-  }
-  return map;
-}
-
-function familyOfStamp(stamp: RunnerStamp, familyMap: Map<string, string>): string | undefined {
-  const key = identityKeyOfStamp(stamp);
-  if (!key) return undefined;
-  return familyMap.get(key);
-}
-
-function familyOfRunner(runner: { type?: string; model: string }, familyMap: Map<string, string>): string | undefined {
-  const key = identityKeyOfRunner(runner);
-  if (!key) return undefined;
-  return familyMap.get(key);
 }
 
 interface IndependentReviewDiagnostics {
@@ -76,6 +43,9 @@ interface IndependentReviewDiagnostics {
   eligible: string[];
   chosen?: string;
   reason?: string;
+  /** True when the review ran without independence (writers covered the chain or hop landed on a writer). */
+  fallback?: boolean;
+  fallbackReason?: string;
   untrackedNote: string;
 }
 
@@ -87,9 +57,13 @@ export type IndependentReviewOutcome =
       eligible: NamedRunner[];
       chosen: NamedRunner;
       excludedFamilies: string[];
+      /** Full active chain in order (preferred first only in review.ts assembly, not here). */
+      fullChain: NamedRunner[];
+      writerFamilies: string[];
+      fallback: boolean;
+      fallbackReason?: string;
       diagnostics: IndependentReviewDiagnostics;
-    }
-  | { kind: "refused"; reason: string; diagnostics: IndependentReviewDiagnostics };
+    };
 
 function runnerLabel(runner: NamedRunner): string {
   return runner.name;
@@ -117,16 +91,24 @@ function baseDiagnostics(
   };
 }
 
-function refusal(
+function unknownOutcome(
   head: string,
   provenanceStatus: string,
-  reason: string,
-  extra?: Partial<IndependentReviewDiagnostics>
-): { kind: "refused"; reason: string; diagnostics: IndependentReviewDiagnostics } {
+  chain: NamedRunner[],
+  reason: string
+): { kind: "unknown"; eligible: NamedRunner[]; diagnostics: IndependentReviewDiagnostics } {
   return {
-    kind: "refused",
-    reason,
-    diagnostics: { ...baseDiagnostics(head, "enabled", provenanceStatus), reason, ...extra },
+    kind: "unknown",
+    eligible: [...chain],
+    diagnostics: {
+      ...baseDiagnostics(head, "enabled", provenanceStatus),
+      eligible: chain.map(runnerLabel),
+      reason,
+      untrackedNote:
+        provenanceStatus === "unknown"
+          ? "genuinely unknown external/legacy/untracked authorship; ordinary reviewer chain applies"
+          : "writer provenance not established; ordinary reviewer chain applies with independence not attested",
+    },
   };
 }
 
@@ -152,18 +134,15 @@ export function resolveIndependentReviewers(input: {
     };
   }
 
-  let familyMap: Map<string, string>;
-  try {
-    familyMap = buildFamilyMap(policy);
-  } catch (err) {
-    const reason = `${INDEPENDENT_REVIEW_UNAVAILABLE_PREFIX} contradictory independence groups for ${head} (${errorMessage(err)})`;
-    return refusal(head, provenance.status, reason);
-  }
+  // Contradictory identities fail process start (parseRunnersCatalog already
+  // rejects them at load). Let the throw propagate instead of refusing.
+  const familyMap = buildFamilyMap(policy);
   if (familyMap.size === 0) {
-    return refusal(
+    return unknownOutcome(
       head,
       provenance.status,
-      `${INDEPENDENT_REVIEW_UNAVAILABLE_PREFIX} independence groups missing for ${head}`
+      chain,
+      "independence groups missing; ordinary reviewer chain applies with independence not attested"
     );
   }
 
@@ -180,27 +159,25 @@ export function resolveIndependentReviewers(input: {
     };
   }
 
-  if (provenance.status === "pending") {
+  // Pending/failed provenance means the writers are not known yet: review on
+  // the ordinary chain with a diagnostic, never refuse. Name the consulted
+  // intent's job id and kind so a provenance state is traceable from the board.
+  if (provenance.status === "pending" || provenance.status === "failed") {
     const job =
-      provenance.jobId != null ? ` (job ${provenance.jobId}${provenance.jobKind ? ` ${provenance.jobKind}` : ""})` : "";
-    return refusal(
+      provenance.jobId != null
+        ? ` (job ${provenance.jobId}${provenance.jobKind ? ` ${provenance.jobKind}` : ""})`
+        : "";
+    return unknownOutcome(
       head,
       provenance.status,
-      `${INDEPENDENT_REVIEW_UNAVAILABLE_PREFIX} writer provenance pending for ${head}${job}; deferring rather than bypassing the independence rule`
+      chain,
+      `writer provenance ${provenance.status} for ${head}${job}; ordinary reviewer chain applies with independence not attested`
     );
   }
 
-  if (provenance.status === "failed") {
-    const job =
-      provenance.jobId != null ? ` (job ${provenance.jobId}${provenance.jobKind ? ` ${provenance.jobKind}` : ""})` : "";
-    return refusal(
-      head,
-      provenance.status,
-      `${INDEPENDENT_REVIEW_UNAVAILABLE_PREFIX} writer provenance failed for ${head}${job}; deferring rather than bypassing the independence rule`
-    );
-  }
-
-  // Known Jumi authorship: exclude every contributing writer family.
+  // Known Jumi authorship: prefer every non-writer family. Writers that cannot
+  // be resolved or mapped mean the writer set is not known, so the ordinary
+  // chain applies with a diagnostic rather than a refusal.
   const seen = new Map<string, RunnerStamp>();
   for (const contributor of [
     ...(provenance.contributors ?? []),
@@ -214,11 +191,11 @@ export function resolveIndependentReviewers(input: {
   const writerLabels = writers.map(stampLabel);
 
   if (writers.length === 0) {
-    return refusal(
+    return unknownOutcome(
       head,
       provenance.status,
-      `${INDEPENDENT_REVIEW_UNAVAILABLE_PREFIX} known provenance for ${head} names no resolvable writer`,
-      { writers: writerLabels }
+      chain,
+      `known provenance for ${head} names no resolvable writer; ordinary reviewer chain applies with independence not attested`
     );
   }
 
@@ -233,48 +210,74 @@ export function resolveIndependentReviewers(input: {
     if (!writerGroups.includes(family)) writerGroups.push(family);
   }
   if (unmappedWriters.length > 0) {
-    return refusal(
+    return unknownOutcome(
       head,
       provenance.status,
-      `${INDEPENDENT_REVIEW_UNAVAILABLE_PREFIX} writer lacks independence group for ${head} (unmapped: ${unmappedWriters.join(", ")})`,
-      { writers: writerLabels, writerGroups }
+      chain,
+      `writer lacks independence group for ${head} (unmapped: ${unmappedWriters.join(", ")}); ordinary reviewer chain applies with independence not attested`
     );
   }
 
+  // Unmapped chain candidates likewise mean independence cannot be
+  // established: review on the ordinary chain with a diagnostic.
   const unmappedCandidates: string[] = [];
   for (const runner of chain) {
     if (!familyOfRunner(runner, familyMap)) unmappedCandidates.push(runnerLabel(runner));
   }
   if (unmappedCandidates.length > 0) {
-    return refusal(
+    return unknownOutcome(
       head,
       provenance.status,
-      `${INDEPENDENT_REVIEW_UNAVAILABLE_PREFIX} reviewer lacks independence group for ${head} (unmapped: ${unmappedCandidates.join(", ")})`,
-      { writers: writerLabels, writerGroups, excludedFamilies: [...writerGroups] }
+      chain,
+      `reviewer lacks independence group for ${head} (unmapped: ${unmappedCandidates.join(", ")}); ordinary reviewer chain applies with independence not attested`
     );
   }
 
   const excluded = [...writerGroups].sort();
-  const eligible = chain.filter((runner) => {
+  const preferred = chain.filter((runner) => {
     const family = familyOfRunner(runner, familyMap);
     return family != null && !excluded.includes(family);
   });
 
-  if (eligible.length === 0) {
-    return refusal(
-      head,
-      provenance.status,
-      `${INDEPENDENT_REVIEW_UNAVAILABLE_PREFIX} no eligible reviewer for ${head} (writers: ${writerLabels.join(", ")}; excluded families: ${excluded.join(", ")})`,
-      { writers: writerLabels, writerGroups, excludedFamilies: excluded, eligible: [] }
-    );
+  if (preferred.length > 0) {
+    const chosen = preferred[0]!;
+    return {
+      kind: "selected",
+      eligible: preferred,
+      chosen,
+      excludedFamilies: excluded,
+      fullChain: [...chain],
+      writerFamilies: [...writerGroups],
+      fallback: false,
+      diagnostics: {
+        head,
+        policy: "enabled",
+        provenanceStatus: provenance.status,
+        writers: writerLabels,
+        writerGroups,
+        excludedFamilies: excluded,
+        eligible: preferred.map(runnerLabel),
+        chosen: runnerLabel(chosen),
+        fallback: false,
+        untrackedNote:
+          "independence established for recorded Jumi writers only; untracked external contributions not attested",
+      },
+    };
   }
 
-  const chosen = eligible[0]!;
+  // Every chain family already wrote the head: fall back to the whole active
+  // chain under the normal selection mode instead of refusing.
+  const fallbackReason = `no eligible reviewer for ${head} (writers: ${writerLabels.join(", ")}; excluded families: ${excluded.join(", ")}); falling back to the whole reviewer chain`;
+  const chosen = chain[0];
   return {
     kind: "selected",
-    eligible,
-    chosen,
+    eligible: [...chain],
+    chosen: chosen!,
     excludedFamilies: excluded,
+    fullChain: [...chain],
+    writerFamilies: [...writerGroups],
+    fallback: true,
+    fallbackReason,
     diagnostics: {
       head,
       policy: "enabled",
@@ -282,16 +285,25 @@ export function resolveIndependentReviewers(input: {
       writers: writerLabels,
       writerGroups,
       excludedFamilies: excluded,
-      eligible: eligible.map(runnerLabel),
-      chosen: runnerLabel(chosen),
+      eligible: chain.map(runnerLabel),
+      ...(chosen ? { chosen: runnerLabel(chosen) } : {}),
+      reason: fallbackReason,
+      fallback: true,
+      fallbackReason,
       untrackedNote:
         "independence established for recorded Jumi writers only; untracked external contributions not attested",
     },
   };
 }
 
+/**
+ * Historical fail-closed reason for a provenance-store lookup failure. New
+ * code never refuses on it: a lookup error means the writers are not known,
+ * so the review runs on the ordinary chain with a diagnostic. Kept for
+ * callers that still format the message.
+ */
 export function provenanceLookupFailureReason(headSha: string, message: string): string {
-  return `${INDEPENDENT_REVIEW_UNAVAILABLE_PREFIX} provenance lookup failed for ${headSha} (${message})`;
+  return `provenance lookup failed for ${headSha} (${message}); ordinary reviewer chain applies with independence not attested`;
 }
 
 export interface StickyWorkerResolution {

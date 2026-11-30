@@ -1,4 +1,5 @@
 import type { BumpKind } from "./release.ts";
+import { allocateReleaseVersion, strongestBump } from "./release_allocation.ts";
 
 export interface BindingStep {
   sha: string;
@@ -16,34 +17,40 @@ export interface ShaAllocation {
 }
 
 /**
- * One version binding per commit SHA.
+ * One release version per releasable target, assigned at release time.
  *
  * Pure so tests can drive it with mocked tags/refs: every caller that sees
  * the same inputs computes the same version (overlapping runs and retries
  * agree), and the patch-until-free loop means a version is never handed to
- * two SHAs. Workflow-touching steps mint nothing (the release backfills
- * instead), so they consume no version. A SHA that already owns a tag
- * reuses it; existing tags are never moved.
+ * two SHAs. Only the target allocates: commits between the base and the
+ * target consume no version. The bump is the strongest change of any commit
+ * in `base..target` (including workflow-touching commits, whose code ships
+ * with the next releasable target). Workflow-touching targets bind null
+ * (the release backfills instead). A SHA that already owns a tag reuses it;
+ * existing tags are never moved.
  */
 export function allocateShaVersion(allocation: ShaAllocation): string | null {
   if (allocation.reuseVersion) return allocation.reuseVersion;
-  const taken = new Set(allocation.taken);
-  let current = allocation.baseVersion;
-  let answer: string | null = null;
-  for (const step of allocation.steps) {
-    if (step.touchesWorkflows) {
-      if (step.sha === allocation.targetSha && answer === null) return null;
-      continue;
-    }
-    let candidate = allocation.nextVersion(current, step.bump);
-    while (taken.has(candidate)) {
-      candidate = allocation.nextVersion(candidate, "patch");
-    }
-    taken.add(candidate);
-    current = candidate;
-    if (step.sha === allocation.targetSha) answer = candidate;
+  const targetIndex = allocation.steps.findIndex((step) => step.sha === allocation.targetSha);
+  if (targetIndex < 0) return null;
+  if (allocation.steps[targetIndex]?.touchesWorkflows) return null;
+  const bumps = allocation.steps.slice(0, targetIndex + 1).map((step) => step.bump);
+  // No ancestor tag: the first release is v1.0.0 (plus patch-until-free).
+  if (allocation.baseVersion === null) {
+    return allocateReleaseVersion({
+      baseVersion: null,
+      bump: "initial",
+      taken: allocation.taken,
+      nextVersion: allocation.nextVersion,
+    });
   }
-  return answer;
+  const strongest = strongestBump(bumps) ?? "patch";
+  return allocateReleaseVersion({
+    baseVersion: allocation.baseVersion,
+    bump: strongest,
+    taken: allocation.taken,
+    nextVersion: allocation.nextVersion,
+  });
 }
 
 /** Fail when a version is bound to more than one SHA (pairs, since a Map cannot hold the collision). */
@@ -74,32 +81,40 @@ export interface ShaBinding {
   version: string | null;
   reuse: string | null;
   base: string | null;
+  bump: BumpKind | null;
 }
 
 /**
  * Git-backed binding behind injected queries so the walk stays testable:
- * the newest ancestor tag is the base, every commit from after the base
- * through the target allocates in history order, and the target reuses its
- * own tag when it already has one.
+ * the newest ancestor tag is the base, and the target binds one release
+ * version from the strongest bump in `base..target` (reusing its own tag
+ * when it already has one).
  */
 export function describeShaBinding(fullSha: string, deps: ShaBindingDeps): ShaBinding {
   const tags = deps.listTags();
   const reuse = tags.filter((tag) => deps.peeledCommit(tag) === fullSha).at(-1) ?? null;
-  if (reuse) return { version: reuse, reuse, base: null };
+  if (reuse) return { version: reuse, reuse, base: null, bump: null };
   let base: string | null = null;
   for (const tag of tags) {
     const commit = deps.peeledCommit(tag);
     if (!commit || !deps.isAncestor(commit, fullSha)) continue;
     if (!base || deps.compareMax(tag, base) > 0) base = tag;
   }
+  // Per-commit before/after diffs: prev advances through every commit
+  // (including workflow-touching ones) so a BREAKING line added and removed
+  // inside one night still surfaces as the strongest bump of the range.
   let prev: string | null = base ? (deps.contractAt(base) ?? "") : null;
-  const steps: BindingStep[] = deps.commitsInRange(base, fullSha).map((commit) => {
+  const commits = deps.commitsInRange(base, fullSha);
+  const steps: BindingStep[] = commits.map((commit) => {
     const contract = deps.contractAt(commit) ?? "";
     const touches = deps.touchesWorkflows(commit);
     const step: BindingStep = { sha: commit, bump: deps.classify(prev, contract), touchesWorkflows: touches };
-    if (!touches) prev = contract;
+    prev = contract;
     return step;
   });
+  if (commits.length === 0) return { version: null, reuse: null, base, bump: null };
+  if (deps.touchesWorkflows(fullSha)) return { version: null, reuse: null, base, bump: null };
+  const bump = base === null ? ("initial" as BumpKind) : (strongestBump(steps.map((step) => step.bump)) ?? "patch");
   const version = allocateShaVersion({
     reuseVersion: null,
     baseVersion: base,
@@ -108,5 +123,5 @@ export function describeShaBinding(fullSha: string, deps: ShaBindingDeps): ShaBi
     targetSha: fullSha,
     nextVersion: deps.nextVersion,
   });
-  return { version, reuse: null, base };
+  return { version, reuse: null, base, bump: version ? bump : null };
 }
