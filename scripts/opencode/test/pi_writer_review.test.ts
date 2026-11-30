@@ -163,6 +163,23 @@ describe("pi writer/reviewer toggle", () => {
     expect(piFailedRouteFromPrevError(null)).toBeUndefined();
     expect(piFailedRouteFromPrevError("pi worker failed: boom")).toBeUndefined();
     expect(piFailedRouteFromPrevError("quota pi:route-b backoff")).toBe("route-b");
+    expect(piFailedRouteFromPrevError("pi:route-b failed")).toBe("route-b");
+  });
+
+  test("failed route marker ignores pi: inside other words", () => {
+    expect(piFailedRouteFromPrevError("api: route-a")).toBeUndefined();
+    expect(piFailedRouteFromPrevError("api:route-a")).toBeUndefined();
+    expect(piFailedRouteFromPrevError("copy: route-a failed")).toBeUndefined();
+    expect(piFailedRouteFromPrevError("happy:route-a broke")).toBeUndefined();
+    expect(
+      orderPiWorkerRouteNames({
+        names: ["route-a", "route-b"],
+        catalog: catalog(),
+        enabled: true,
+        random: () => 0,
+        failedRouteName: piFailedRouteFromPrevError("api: route-a"),
+      })
+    ).toEqual(["route-a", "route-b"]);
   });
 
   test("writer families dedupe contributors plus publisher", () => {

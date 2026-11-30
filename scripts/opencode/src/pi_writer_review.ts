@@ -79,10 +79,13 @@ export function piStableUnitInterval(key: string): number {
   return (unsigned % 1000000) / 1000000;
 }
 
-/** Best-effort failed-route extraction from a previous error (`pi:<name>` marker). */
+/** Best-effort failed-route extraction from a previous error (`pi:<name>` marker).
+ * The `pi:` marker must start the string or follow a non-word character so
+ * embedded occurrences inside other tokens (notably `api:`, `copy:`) never
+ * mis-rotate the route chain. */
 export function piFailedRouteFromPrevError(prevError: string | null | undefined): string | undefined {
   if (!prevError) return undefined;
-  const match = /pi:([A-Za-z0-9._-]+)/.exec(prevError);
+  const match = /(?:^|[^A-Za-z0-9_])pi:([A-Za-z0-9._-]+)/.exec(prevError);
   return match?.[1]?.trim() || undefined;
 }
 
