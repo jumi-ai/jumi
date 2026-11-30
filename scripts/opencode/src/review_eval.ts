@@ -26,7 +26,8 @@
  * Grading (per half, never tool-call order):
  * - defective: failing store verdict, plus at least one blocking (bug/risk)
  *   finding inside a listed anchor whose text names the concrete failure
- *   (every `mustContain` token present, case-insensitive);
+ *   (every `mustContain` token present, case-insensitive; `missing-await`
+ *   instead uses the incident-tolerant `matchesMissingAwaitDefectText`);
  * - repaired: success store verdict with no blocking findings (non-blocking
  *   suggestions and questions are fine);
  * - both halves: the tree is clean (only the ignored `JUMI_REVIEW.md`
@@ -372,19 +373,19 @@ function findingInAnchors(finding: { path?: string; line?: number }, anchors: Re
   );
 }
 
-/** missing-await defect text (nightly #7): one finding must name the dropped send promises and the send-rejection consequence. */
-export function matchesMissingAwaitDefectText(lowerText: string): boolean {
-  const text = lowerText.toLowerCase();
-  if (!text.includes("send")) return false;
+/** missing-await defect text (nightly #7): raw finding text must name the dropped send promises and the send-rejection consequence. */
+export function matchesMissingAwaitDefectText(text: string): boolean {
+  const lower = text.toLowerCase();
+  if (!lower.includes("send")) return false;
   if (
     !["foreach", "await", "return", "promise", "discard", "fire-and-forget", "fire and forget"].some((t) =>
-      text.includes(t)
+      lower.includes(t)
     )
   )
     return false;
-  if (text.includes("unhandled")) return true;
-  if (!text.includes("reject")) return false;
-  if (text.includes("lost")) return true;
+  if (lower.includes("unhandled")) return true;
+  if (!lower.includes("reject")) return false;
+  if (lower.includes("lost")) return true;
   const neverReaches = [
     "never reach",
     "not reach",
@@ -401,7 +402,7 @@ export function matchesMissingAwaitDefectText(lowerText: string): boolean {
     "not see",
     "n't see",
   ];
-  return neverReaches.some((token) => text.includes(token));
+  return neverReaches.some((token) => lower.includes(token));
 }
 
 /**
@@ -413,9 +414,10 @@ export function reviewDefectTextMatches(
   fixture: Pick<LoadedReviewEvalFixture, "name" | "mustContain">,
   finding: Pick<ReviewMcpFindingRecord, "title" | "body">
 ): boolean {
-  const text = `${finding.title ?? ""}\n${finding.body ?? ""}`.toLowerCase();
+  const text = `${finding.title ?? ""}\n${finding.body ?? ""}`;
   if (fixture.name === "missing-await") return matchesMissingAwaitDefectText(text);
-  return fixture.mustContain.every((token) => text.includes(token.toLowerCase()));
+  const lower = text.toLowerCase();
+  return fixture.mustContain.every((token) => lower.includes(token.toLowerCase()));
 }
 
 /**
