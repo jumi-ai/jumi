@@ -3,7 +3,7 @@ import { isWipOrDraft } from "./gitea_issues.ts";
 import { effectiveTrustedSenderLoginsWithOwner, loadOwnerTrustedSenders } from "./owner_trust.ts";
 import { hasTrustedSenders, isListedLogin, senderCanSteer } from "./permissions.ts";
 import { fallbackPolicyDeployment, resolveRepoPolicy } from "./repo_policy.ts";
-import { effectivePickupLabel } from "./repo_settings.ts";
+import { effectivePickupLabel, isOwnerFileUnreadableError } from "./repo_settings.ts";
 import { upsertStickyComment } from "./sticky_comment.ts";
 import { errorMessage } from "./util/error.ts";
 
@@ -60,6 +60,12 @@ export type TakeoverFileApi = {
     path: string,
     ref: string
   ) => Promise<{ found: boolean; content?: string }>;
+  /**
+   * Owner-file branch lookup: required for `<owner>/jumi-config` inheritance in
+   * the settings read. Without it the read fails closed instead of silently
+   * skipping owner inheritance.
+   */
+  getRepo(owner: string, repo: string): Promise<{ default_branch?: string }>;
 };
 
 type TakeoverTrustApi = {
@@ -128,7 +134,9 @@ async function loadTakeoverRepoPolicy(
   log: (message: string) => void,
   preloadedAuthors?: readonly string[]
 ): Promise<{ authors: readonly string[]; effectiveTrusted: readonly string[] | undefined; pickupLabel: string }> {
-  const ownerTrustedFallback = await loadOwnerTrustedSenders(api as never, owner, log).catch(() => undefined);
+  const ownerTrustedFallback = await loadOwnerTrustedSenders(api as never, owner, log).catch((fallbackErr: unknown) =>
+    isOwnerFileUnreadableError(fallbackErr) ? [] : undefined
+  );
   const normalizedFallback = effectiveTrustedSenderLoginsWithOwner(
     trustedSenderLogins,
     { state: "missing" },
@@ -168,6 +176,7 @@ async function loadTakeoverRepoPolicy(
     };
   } catch (err) {
     log(`takeover settings unreadable for ${owner}/${repo}: ${errorMessage(err)}`);
+    if (isOwnerFileUnreadableError(err)) return { authors: [], effectiveTrusted: [], pickupLabel: "jumi" };
     return fallback;
   }
 }

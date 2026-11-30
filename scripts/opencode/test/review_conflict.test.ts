@@ -531,6 +531,7 @@ describe("merge-conflict dispatch and backstops", () => {
       getIssue: async () => (await import("./fixtures.ts")).makeIssue(),
       listPullCommits: async () => [{ sha: "abc" }],
       getRepoFile: async () => ({ found: false }),
+      getRepo: async () => ({ default_branch: "main" }),
     };
     const managed = await shouldEnqueuePushConflicts(makePushPayload(), policy, managedApi as never, () => {});
     expect(managed.type).toBe("enqueue");
@@ -548,6 +549,7 @@ describe("merge-conflict dispatch and backstops", () => {
       getIssue: async () => (await import("./fixtures.ts")).makeIssue({ number: 13 }),
       listPullCommits: async () => [],
       getRepoFile: async () => ({ found: false }),
+      getRepo: async () => ({ default_branch: "main" }),
     };
     const author = await shouldEnqueuePushConflicts(makePushPayload(), policy, authorApi as never, () => {});
     // The author-owned PR is not taken for managed resolution; the parked

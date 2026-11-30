@@ -48,7 +48,7 @@ export type { OwnerPolicy } from "./owner_required.ts";
 export { isOwnerRequired, normalizeRequiredOwners, OWNER_REQUIRED_ENV, parseRequiredOwners } from "./owner_required.ts";
 
 /** Keys the owner file may not set: they describe one codebase, plus the repository-only additions key. Single source of truth in `repo_settings_trust.ts`. */
-import { OWNER_DISALLOWED_KEYS } from "./repo_settings_trust.ts";
+import { firstOwnerDisallowedKey, OWNER_DISALLOWED_KEYS, ownerDisallowedKeyError } from "./repo_settings_trust.ts";
 
 export { OWNER_DISALLOWED_KEYS };
 
@@ -89,10 +89,9 @@ export function parseOwnerSettingsText(text: string): OwnerParse {
     return { ok: false, error: "top-level value must be a mapping" };
   }
   const record = raw as Record<string, unknown>;
-  for (const key of OWNER_DISALLOWED_KEYS) {
-    if (key in record) {
-      return { ok: false, error: `"${key}" may not be set in the owner file` };
-    }
+  const disallowed = firstOwnerDisallowedKey(record);
+  if (disallowed !== undefined) {
+    return { ok: false, error: ownerDisallowedKeyError(disallowed) };
   }
   const parsed = parseRepoSettingsText(text);
   if (!parsed.ok) return parsed;

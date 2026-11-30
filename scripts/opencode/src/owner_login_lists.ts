@@ -1,7 +1,24 @@
 import { isNotFoundError } from "./forge_errors.ts";
 import { OWNER_SETTINGS_REPOS, type OwnerSnapshot } from "./owner_settings.ts";
-import { loadRepoSettings, type RepoSettingsFileApi, type RepoSettingsLoad } from "./repo_settings.ts";
+import {
+  isOwnerFileUnreadableError,
+  loadRepoSettings,
+  type RepoSettingsFileApi,
+  type RepoSettingsLoad,
+} from "./repo_settings.ts";
 import { errorMessage } from "./util/error.ts";
+
+/** Marker matching `repo_settings_owner.ts`: tags a forge throw from the owner-file read. */
+const OWNER_UNREADABLE_MARKER = "__jumiOwnerUnreadable";
+
+function markOwnerUnreadable<T>(err: T): T {
+  try {
+    (err as unknown as Record<string, unknown>)[OWNER_UNREADABLE_MARKER] = true;
+  } catch {
+    // Non-extensible error objects keep identity; callers fall back to `isOwnerFileUnreadableError`.
+  }
+  return err;
+}
 
 /**
  * Owner-level login baselines for the additive lists (`blocking_question_authors`,
@@ -41,10 +58,14 @@ function listsFromLoad(load: RepoSettingsLoad): OwnerLoginLists {
 }
 
 /**
- * Load the owner-file baseline lists for `<owner>/<repo>`. Missing, invalid, or
- * unreadable owner files (or no file-read capability, or an empty owner login) mean
+ * Load the owner-file baseline lists for `<owner>/<repo>`. Missing, invalid,
+ * or unreadable-for-content owner files (or no file-read capability, or an empty owner login) mean
  * "no owner list" (`{}`): the deployment and repository lists still apply. Invalid
- * and unreadable files are logged; a missing file is silent. Never throws.
+ * files are logged; a missing file is silent. A forge error while resolving
+ * `<owner>/.jumi` (`<owner>/jumi-config` alias) or reading its file (not a 404) throws a marked
+ * owner-unreadable error so callers fail closed instead of silently dropping
+ * owner entries (lookup-error vs missing are not conflated). Never returns a
+ * fallback list on a lookup error.
  */
 export async function loadOwnerLoginLists(
   api: RepoSettingsFileApi | undefined | null,
@@ -59,7 +80,8 @@ export async function loadOwnerLoginLists(
     if (typeof getRepo !== "function") return {};
     // Try each settings repository in preference order (`.jumi` wins). A clean
     // file miss on the winner falls through to the alias so single-repo
-    // forges with only `jumi-config` still resolve.
+    // forges with only `jumi-config` still resolve. A forge error (not a 404)
+    // throws a marked owner-unreadable error so callers fail closed.
     for (const candidate of OWNER_SETTINGS_REPOS) {
       let ownerRef = "";
       try {
@@ -71,20 +93,18 @@ export async function loadOwnerLoginLists(
         }
         ownerRef = branch;
       } catch (err) {
-        if (!isNotFoundError(err)) {
-          log?.(`owner settings unreadable for ${trimmedOwner}/${candidate}: ${errorMessage(err)}`);
-          return {};
-        }
-        continue;
+        if (isNotFoundError(err)) continue;
+        log?.(`owner settings unreadable for ${trimmedOwner}/${candidate}: ${errorMessage(err)}`);
+        throw markOwnerUnreadable(err);
       }
       let load: RepoSettingsLoad;
       try {
         load = await loadRepoSettings(api, trimmedOwner, candidate, ownerRef);
       } catch (err) {
-        if (!isNotFoundError(err)) {
-          log?.(`owner settings unreadable for ${trimmedOwner}/${candidate}@${ownerRef}: ${errorMessage(err)}`);
-        }
-        return {};
+        if (isNotFoundError(err)) continue;
+        if (isOwnerFileUnreadableError(err)) throw err;
+        log?.(`owner settings unreadable for ${trimmedOwner}/${candidate}@${ownerRef}: ${errorMessage(err)}`);
+        throw markOwnerUnreadable(err);
       }
       if (load.state === "invalid") {
         log?.(`owner settings invalid for ${trimmedOwner}/${candidate}@${ownerRef}: ${load.error}`);
@@ -95,6 +115,7 @@ export async function loadOwnerLoginLists(
     }
     return {};
   } catch (err) {
+    if (isOwnerFileUnreadableError(err)) throw err;
     log?.(`owner settings unreadable for ${owner}/${OWNER_SETTINGS_REPOS[0]}: ${errorMessage(err)}`);
     return {};
   }

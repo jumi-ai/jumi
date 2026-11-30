@@ -91,6 +91,7 @@ function automergeApi(overrides: Partial<TestApi> = {}): TestApi & {
         // Owner-file reads resolve against the settings repositories; serve
         // a valid owner file there so tests exercise the repository decision.
         if (repo === ".jumi" || repo === "jumi-config") return { found: true, content: "automerge: false\n" };
+
         return { found: true, content: "automerge: true\n" };
       }),
     cancelAutoMerge:
@@ -187,6 +188,43 @@ describe("automerge opt-in", () => {
     });
     expect(result).toEqual({ scheduled: false });
     expect(api.notes).toEqual([]);
+  });
+
+  test("owner lookup error fails closed: no schedule, one note", async () => {
+    const boom = new Error("Gitea API GET https://example.invalid/api/v1/repos/kirmanak/jumi-config → 500: boom");
+    const api = automergeApi({
+      getRepo: async (_owner: string, repo: string) => {
+        if (repo === "jumi-config") throw boom;
+        return {
+          name: "demo",
+          full_name: "kirmanak/demo",
+          html_url: "https://gitea.example.test/kirmanak/demo",
+          clone_url: "https://gitea.example.test/kirmanak/demo.git",
+          default_branch: "main",
+          owner: { login: "kirmanak" },
+          defaultMergeStyle: "merge",
+        };
+      },
+    });
+    const logs: string[] = [];
+    const result = await scheduleAutomergeForPr({
+      api,
+      forgeKind: "gitea",
+      owner: "kirmanak",
+      repo: "demo",
+      prNumber: 3,
+      baseBranch: "main",
+      prBaseBranch: "main",
+      automergeRepos: ["kirmanak/demo"],
+      automergeEnabled: true,
+      botUsername: "jumi",
+      log: (m) => logs.push(m),
+    });
+    expect(result).toEqual({ scheduled: false });
+    expect(api.scheduled).toEqual([]);
+    expect(api.notes).toHaveLength(1);
+    expect(api.notes[0]).toContain("could not be read");
+    expect(logs.some((m) => m.includes("unreadable"))).toBe(true);
   });
 
   test("matching is case-insensitive", () => {
@@ -493,6 +531,8 @@ describe("automerge gate", () => {
       "getRepoFile",
       "getRepo",
       "getRepoFile",
+      "getRepo",
+      "getRepoFile",
       "getPR",
       "getBranch",
       "getRepo",
@@ -524,6 +564,8 @@ describe("automerge gate", () => {
       "getPRFiles",
       "getRepo",
       "getRepoFile",
+      "getRepoFile",
+      "getRepo",
       "getRepoFile",
       "getRepo",
       "getRepoFile",
@@ -658,6 +700,8 @@ describe("automerge gate", () => {
       "getRepoFile",
       "getRepo",
       "getRepoFile",
+      "getRepo",
+      "getRepoFile",
       "getPR",
       "getBranch",
       "getRepo",
@@ -753,7 +797,10 @@ describe("automerge after push", () => {
       "getPRFiles",
       "getRepo",
       "getRepoFile",
+
       "getPR",
+      "getRepo",
+      "getRepoFile",
       "getRepo",
       "getRepoFile",
       "getRepo",
@@ -785,7 +832,10 @@ describe("automerge after push", () => {
       "getPRFiles",
       "getRepo",
       "getRepoFile",
+
       "getPR",
+      "getRepo",
+      "getRepoFile",
       "getRepo",
       "getRepoFile",
       "getRepo",
@@ -834,6 +884,8 @@ describe("automerge after push", () => {
       "getRepo",
       "getRepoFile",
       "getPR",
+      "getRepo",
+      "getRepoFile",
       "getRepo",
       "getRepoFile",
       "getRepo",
@@ -907,6 +959,9 @@ describe("automerge repository settings file", () => {
       "getRepoFile",
       // `resolveRepoPolicy` re-reads the same owner candidates (alias
       // fallback) for the trusted-sender baseline.
+      "getRepo",
+      "getRepoFile",
+
       "getRepo",
       "getRepoFile",
       "getRepo",
@@ -991,6 +1046,7 @@ describe("automerge repository settings file", () => {
     api.getRepoFile = async (_o: string, repo: string) => {
       api.calls.push("getRepoFile");
       if (repo === ".jumi" || repo === "jumi-config") return { found: true, content: "automerge: false\n" };
+
       return { found: true, content: 'automerge: true\nreview_exclude:\n  - "**/generated/**"\n' };
     };
     const result = await scheduleAutomergeForPr(scheduleInput(api));
@@ -1011,6 +1067,7 @@ describe("automerge repository settings file", () => {
     api.getRepoFile = async (_o: string, repo: string) => {
       api.calls.push("getRepoFile");
       if (repo === ".jumi" || repo === "jumi-config") return { found: true, content: "automerge: false\n" };
+
       return { found: true, content: 'automerge: true\nreview_exclude:\n  - "**/generated/**"\n' };
     };
     api.scheduleAutoMerge = async (_o: string, _r: string, _n: number, opts?: { mergeMethod?: string }) => {
@@ -1113,6 +1170,7 @@ describe("automerge settings after push", () => {
     api.getRepoFile = async (_o: string, repo: string) => {
       api.calls.push("getRepoFile");
       if (repo === ".jumi" || repo === "jumi-config") return { found: true, content: "automerge: false\n" };
+
       return { found: true, content: 'automerge: true\nreview_exclude:\n  - "pnpm-lock.yaml"\n' };
     };
     await ensureAutomergeAfterPush(restoreInput(api));
@@ -1150,6 +1208,7 @@ describe("automerge settings after push", () => {
     api.getRepoFile = async (_o: string, repo: string) => {
       api.calls.push("getRepoFile");
       if (repo === ".jumi" || repo === "jumi-config") return { found: true, content: "automerge: false\n" };
+
       return { found: true, content: 'automerge: true\nreview_exclude:\n  - "**/generated/**"\n' };
     };
     api.scheduleAutoMerge = async () => {
@@ -2665,7 +2724,7 @@ describe("truthful automerge cancellation outcomes", () => {
     const policyApi = automergeApi();
     policyApi.getRepoFile = async (_o: string, repo: string) => {
       policyApi.calls.push("getRepoFile");
-      if (repo === ".jumi" || repo === "jumi-config") return { found: true, content: "automerge: false\n" };
+      if (repo === ".jumi" || repo === "jumi-config") return { found: false };
       throw new Error("simulated forge outage");
     };
     const policy = await handleAutomergeLabelChange({

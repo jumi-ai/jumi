@@ -31,6 +31,8 @@ import {
   DEFAULT_AUTOMERGE_LABEL,
   DEFAULT_NO_AUTOMERGE_LABEL,
   effectiveTrustedSenderLogins,
+  isOwnerFileUnreadableError,
+  isRepoUnreadableMergedLoad,
   isReviewLastEnabled,
   partitionReviewExcludedFiles,
   prTouchesRepoSettings,
@@ -331,7 +333,7 @@ function automergeConflictNote(automergeLabel: string, noAutomergeLabel: string)
 }
 
 function automergeUntrustedNote(automergeLabel: string, adder: string | undefined): string {
-  const who = adder && adder.trim() ? `@${adder.trim()}` : "its labeller";
+  const who = adder?.trim() ? `@${adder.trim()}` : "its labeller";
   return (
     `Jumi did not schedule auto-merge on this pull request: the \`${automergeLabel}\` label was added by ` +
     `${who}, who may not turn auto-merge on. A person with write access needs to add the label, or a person needs to merge once reviews and CI are green.`
@@ -607,15 +609,20 @@ export async function scheduleAutomergeForNewPr(
     effectiveTrusted = policy.trustedSenderLogins;
   } catch (err) {
     log(`automerge settings unreadable for ${input.owner}/${input.repo}#${input.prNumber}: ${errorMessage(err)}`);
-    try {
-      const ownerTrusted = await loadOwnerTrustedSenders(api as never, input.owner, log);
-      effectiveTrusted = effectiveTrustedSenderLoginsWithOwner(
-        input.trustedSenderLogins,
-        { state: "missing" },
-        ownerTrusted
-      );
-    } catch {
-      // Keep the deployment-only placeholder.
+    if (isOwnerFileUnreadableError(err)) {
+      effectiveTrusted = [];
+    } else {
+      try {
+        const ownerTrusted = await loadOwnerTrustedSenders(api as never, input.owner, log);
+        effectiveTrusted = effectiveTrustedSenderLoginsWithOwner(
+          input.trustedSenderLogins,
+          { state: "missing" },
+          ownerTrusted
+        );
+      } catch (innerErr) {
+        if (isOwnerFileUnreadableError(innerErr)) effectiveTrusted = [];
+        // Otherwise keep the deployment-only placeholder.
+      }
     }
   }
   let copiedTrusted: boolean | undefined;
@@ -813,8 +820,9 @@ async function maybeNoteDeploymentBlocked(opts: {
         { state: "missing" },
         ownerTrusted
       );
-    } catch {
-      // Keep the deployment-only fallback.
+    } catch (ownerErr) {
+      if (isOwnerFileUnreadableError(ownerErr)) effectiveTrusted = [];
+      // Otherwise keep the deployment-only fallback.
     }
   }
   const verdict = await isAutomergeLabelAdmitted({
@@ -953,6 +961,18 @@ export async function scheduleAutomergeForPr(input: ScheduleAutomergeInput): Pro
       input.prNumber,
       input.botUsername,
       invalidSettingsNote(settings.error)
+    );
+    return { scheduled: false };
+  }
+  if (isRepoUnreadableMergedLoad(settings)) {
+    log(`automerge settings unreadable for ${input.owner}/${input.repo}#${input.prNumber}: repository file unreadable`);
+    await postAutomergeNote(
+      api,
+      input.owner,
+      input.repo,
+      input.prNumber,
+      input.botUsername,
+      `Jumi did not schedule auto-merge on this pull request: the repository settings file could not be read. A person needs to merge once reviews and CI are green.`
     );
     return { scheduled: false };
   }

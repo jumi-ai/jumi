@@ -150,6 +150,7 @@ describe("createWorkerFetchHandler", () => {
       queue,
       api: {
         listOpenPulls: async () => [],
+        getRepo: async () => makeRepo(),
         getIssue: async (_owner, _repo, index) => {
           loaded.push(index);
           return makeIssue();
@@ -200,6 +201,7 @@ describe("createWorkerFetchHandler", () => {
       sits,
       api: {
         listOpenPulls: async () => [],
+        getRepo: async () => makeRepo(),
         getIssue: async () => makeIssue(),
       },
     });
@@ -241,6 +243,7 @@ describe("createWorkerFetchHandler", () => {
       queue,
       api: {
         listOpenPulls: async () => [],
+        getRepo: async () => makeRepo(),
         getIssue: async () => {
           throw new Error("gitea 502");
         },
@@ -943,6 +946,7 @@ describe("createWorkerFetchHandler", () => {
       logger: (message) => logs.push(message),
       api: {
         listOpenPulls: async () => [],
+        getRepo: async () => makeRepo(),
         getIssue: async () => makeIssue({ number: 4386 }),
       },
     });
@@ -964,6 +968,7 @@ describe("createWorkerFetchHandler", () => {
       logger: (message) => logs.push(message),
       api: {
         listOpenPulls: async () => [],
+        getRepo: async () => makeRepo(),
         getIssue: async () => makeIssue({ number: 4386 }),
       },
     });

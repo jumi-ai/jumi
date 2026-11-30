@@ -799,6 +799,9 @@ describe("worker recheck review gate (#900)", () => {
       getBranchHeadSha: async () => "base-2",
       listCommitStatuses: async () => [reviewCheck("success")],
       listCheckRuns: async () => [],
+      getRepo: async () => {
+        throw new Error("Gitea API GET https://example.invalid/api/v1/repos/o/.jumi → 404: not found");
+      },
       getRepoFile: async () => ({ found: false }),
     } as never;
     const green = await recheckStrictRefreshEligibility({
@@ -818,6 +821,9 @@ describe("worker recheck review gate (#900)", () => {
       getBranchHeadSha: async () => "base-2",
       listCommitStatuses: async () => [reviewCheck("failure")],
       listCheckRuns: async () => [],
+      getRepo: async () => {
+        throw new Error("Gitea API GET https://example.invalid/api/v1/repos/o/.jumi → 404: not found");
+      },
       getRepoFile: async () => ({ found: false }),
     } as never;
     const red = await recheckStrictRefreshEligibility({
@@ -839,6 +845,9 @@ describe("worker recheck review gate (#900)", () => {
         throw new Error("GitHub GET /repos/o/r/commits/head-100/status → 503: boom");
       },
       listCheckRuns: async () => [],
+      getRepo: async () => {
+        throw new Error("Gitea API GET https://example.invalid/api/v1/repos/o/.jumi → 404: not found");
+      },
       getRepoFile: async () => ({ found: false }),
     } as never;
     const throwing = await recheckStrictRefreshEligibility({
@@ -863,6 +872,9 @@ describe("worker recheck review gate (#900)", () => {
       compareCommits: async () => ({ totalCommits: 2 }),
       listCommitStatuses: async () => [reviewCheck("success")],
       listCheckRuns: async () => [],
+      getRepo: async () => {
+        throw new Error("Gitea API GET https://example.invalid/api/v1/repos/o/.jumi → 404: not found");
+      },
       getRepoFile: async () => ({ found: false }),
     } as never;
     const ok = await recheckStrictRefreshEligibility({

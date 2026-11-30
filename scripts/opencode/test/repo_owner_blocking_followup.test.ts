@@ -24,7 +24,11 @@ const DEPENDABOT = "dependabot[bot]";
 
 function repoApi(content: string | undefined, opts?: { throw?: Error }) {
   return makeReviewApi({
-    getRepoFile: async () => {
+    getRepoFile: async (_owner: string, repo: string) => {
+      // A repository-only throw: the owner file (`jumi-config`) is missing so the
+      // read fails open to deployer plus owner lists instead of surfacing an
+      // owner lookup error (which denies/rethrows).
+      if (repo === OWNER_CONFIG_REPO) return { found: false };
       if (opts?.throw) throw opts.throw;
       if (content === undefined) return { found: false };
       return { found: true, content };
@@ -438,7 +442,7 @@ describe("owner baselines reach production", () => {
     expect(logs.some((m) => m.includes("invalid"))).toBe(true);
   });
 
-  test("loadOwnerLoginLists: unreadable owner file contributes nothing and is logged", async () => {
+  test("loadOwnerLoginLists: unreadable owner file throws a marked owner error (fail closed)", async () => {
     const api = makeReviewApi({
       getRepo: async () => {
         throw new Error("boom");
@@ -446,8 +450,13 @@ describe("owner baselines reach production", () => {
       getRepoFile: async () => ({ found: false }),
     });
     const logs: string[] = [];
-    const lists = await loadOwnerLoginLists(api, "o", (m) => logs.push(m));
-    expect(lists).toEqual({});
+    const err = await loadOwnerLoginLists(api, "o", (m) => logs.push(m)).then(
+      () => null,
+      (e: unknown) => e as Error
+    );
+    expect(err).not.toBeNull();
+    const { isOwnerFileUnreadableError } = await import("../src/repo_settings.ts");
+    expect(isOwnerFileUnreadableError(err)).toBe(true);
     expect(logs.some((m) => m.includes("unreadable"))).toBe(true);
   });
 
@@ -527,9 +536,9 @@ describe("owner baselines reach production", () => {
     expect(reread.status).toBe(first.status);
     expect(reread.blockingQuestionAuthors).toEqual([RENOVATE, "owner-bot", "repo-bot"]);
     expect(reread.followupIgnoreLogins).toEqual(first.followupIgnoreLogins);
-    // One repository read plus one owner-file read for the first resolve; the
+    // One repository read plus owner-file reads (merged settings plus baselines) for the first resolve; the
     // reuse re-derivation reads nothing.
-    expect(api.callsTo("getRepoFile")).toHaveLength(2);
+    expect(api.callsTo("getRepoFile")).toHaveLength(3);
   });
 
   test("questions-only review by an owner-listed author fails without any repository list", async () => {

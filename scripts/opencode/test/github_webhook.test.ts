@@ -513,6 +513,7 @@ describe("POST /webhooks/github", () => {
       worker: {
         queue: { enqueue: (job) => store.enqueueIssue(job) },
         api: {
+          getRepo: async () => githubRepo,
           listOpenPulls: async () => [],
           getIssue: async () => githubIssue(),
           listIssueBlocks: async () => {
@@ -564,6 +565,7 @@ describe("POST /webhooks/github", () => {
       worker: {
         queue: { enqueue: (job) => store.enqueueIssue(job) },
         api: {
+          getRepo: async () => githubRepo,
           listOpenPulls: async () => [],
           getIssue: async () =>
             githubIssue({
@@ -598,6 +600,7 @@ describe("POST /webhooks/github", () => {
       worker: {
         queue: { enqueue: (job) => store.enqueueIssue(job) },
         api: {
+          getRepo: async () => githubRepo,
           listOpenPulls: async () => [],
           listRepoIssues: async (_owner, _repo, opts) => {
             if (opts?.assignedBy) throw new Error("GitHub pickup is the jumi label, not assignee");
@@ -609,7 +612,6 @@ describe("POST /webhooks/github", () => {
               title: "Slice",
               html_url: "https://github.com/kirmanak/demo/issues/12",
             }),
-          getRepo: async () => githubRepo,
         },
       },
     });
@@ -661,6 +663,7 @@ describe("POST /webhooks/github", () => {
       worker: {
         queue: { enqueue: (job) => store.enqueueIssue(job) },
         api: {
+          getRepo: async () => githubRepo,
           listOpenPulls: async () => [],
           getIssue: async () => githubIssue(),
         },
@@ -777,6 +780,7 @@ describe("POST /webhooks/github", () => {
             },
           },
           api: {
+            getRepo: async () => githubRepo,
             getPR: async () => fullPr,
             getBranch: async () => ({ protected: true, strict: true }),
             listCommitStatuses: async () => [{ context: "jumi/opencode-review", state: "success" }],
@@ -895,6 +899,7 @@ describe("POST /webhooks/github", () => {
       worker: {
         queue: { enqueue: (job) => store.enqueueIssue(job) },
         api: {
+          getRepo: async () => githubRepo,
           listOpenPulls: async () => [],
           getIssue: async () => githubIssue(),
           getPR: async () => fetched,
@@ -958,6 +963,7 @@ describe("POST /webhooks/github", () => {
         worker: {
           queue: { enqueue: (job) => store.enqueueIssue(job) },
           api: {
+            getRepo: async () => githubRepo,
             listOpenPulls: async () => [],
             getIssue: async () => githubIssue(),
             getPR: async () => fetched,
@@ -1093,6 +1099,7 @@ describe("POST /webhooks/github", () => {
         worker: {
           queue: { enqueue: (job) => store.enqueueIssue(job) },
           api: {
+            getRepo: async () => githubRepo,
             listOpenPulls: async () => [],
             getIssue: async () => githubIssue(),
             getPR: async () => fetched,
@@ -1133,6 +1140,7 @@ describe("POST /webhooks/github", () => {
       worker: {
         queue: { enqueue: async () => ({ key: "x", queued: true }) },
         api: {
+          getRepo: async () => githubRepo,
           listOpenPulls: async () => [],
           getIssue: async () => githubIssue(),
           getCollaboratorPermission: async () => ({ permission: "write", role_name: "write" }),
@@ -1264,6 +1272,7 @@ describe("POST /webhooks/github", () => {
       worker: {
         queue: { enqueue: (job) => store.enqueueIssue(job) },
         api: {
+          getRepo: async () => githubRepo,
           listOpenPulls: async () => [human],
           getIssue: async () => githubIssue(),
         },
@@ -1337,6 +1346,7 @@ describe("POST /webhooks/github", () => {
       worker: {
         queue: { enqueue: (job) => store.enqueueIssue(job) },
         api: {
+          getRepo: async () => githubRepo,
           listOpenPulls: async () => [closer],
           getIssue: async () => githubIssue({ number: 81 }),
         },
@@ -1390,9 +1400,9 @@ describe("POST /webhooks/github", () => {
           },
         },
         api: {
+          getRepo: async () => githubRepo,
           listOpenPulls: async () => [],
           getIssue: async () => githubIssue({ number: 55, assignee: null, assignees: [] }),
-          getRepo: async () => githubRepo,
           getCollaboratorPermission: async () => ({ permission: "write" }),
         },
       },
@@ -1521,6 +1531,7 @@ describe("POST /webhooks/github", () => {
       worker: {
         queue: { enqueue: (job) => store.enqueueIssue(job) },
         api: {
+          getRepo: async () => githubRepo,
           listOpenPulls: async () => [human],
           getIssue: async () => githubIssue(),
         },

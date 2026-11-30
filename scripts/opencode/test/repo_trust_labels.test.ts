@@ -18,6 +18,11 @@ import { makeIssue, makeIssuePayload, makePR, makeRepo, makeUser } from "./fixtu
 
 function repoFileApi(content: string | undefined, opts?: { throw?: Error }) {
   return {
+    // No `<owner>/.jumi` repo (404): the owner file is missing, so these
+    // tests exercise repo-only behavior.
+    getRepo: async () => {
+      throw new Error("Gitea API GET https://example.invalid/api/v1/repos/o/.jumi → 404: not found");
+    },
     getRepoFile: async () => {
       if (opts?.throw) throw opts.throw;
       if (content === undefined) return { found: false };
@@ -517,6 +522,10 @@ describe("takeover with repo trusted_senders", () => {
   test("narrows the deployer list and never widens it", async () => {
     const added: string[] = [];
     const baseApi = {
+      // No `<owner>/.jumi` repo (404): the owner file is missing.
+      getRepo: async () => {
+        throw new Error("Gitea API GET https://example.invalid/api/v1/repos/o/.jumi → 404: not found");
+      },
       getRepoFile: async () => ({
         found: true,
         content: "takeover_authors:\n  - alice\n  - bob\ntrusted_senders:\n  - alice\n",
@@ -558,6 +567,10 @@ describe("takeover with repo trusted_senders", () => {
 
   test("repo list alone admits when the env is unset", async () => {
     const api = {
+      // No `<owner>/.jumi` repo (404): the owner file is missing.
+      getRepo: async () => {
+        throw new Error("Gitea API GET https://example.invalid/api/v1/repos/o/.jumi → 404: not found");
+      },
       getRepoFile: async () => ({
         found: true,
         content: "takeover_authors:\n  - carol\ntrusted_senders:\n  - carol\n",

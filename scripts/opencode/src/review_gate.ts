@@ -23,7 +23,8 @@ export type CiGateApi = Pick<
   "listCommitStatuses" | "listCheckRuns" | "listActionJobs" | "getActionJobLogs"
 > &
   Partial<RequiredCiResolver> &
-  Partial<Pick<CiGateResolverApi, "getRepoFile" | "getRepo">> &
+  Pick<CiGateResolverApi, "getRepo"> &
+  Partial<Pick<CiGateResolverApi, "getRepoFile">> &
   Partial<Pick<ReviewApi, "getPR">>;
 
 export type ConflictGateApi = Pick<ReviewApi, "getPR">;

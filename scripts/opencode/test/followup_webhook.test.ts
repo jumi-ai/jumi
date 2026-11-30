@@ -33,12 +33,14 @@ const policy = {
 
 const writeApi = {
   listOpenPulls: async () => [],
+  getRepo: async () => makeRepo(),
   getIssue: async () => makeIssue(),
   getCollaboratorPermission: async () => ({ permission: "write", role_name: "write" }),
 };
 
 const readApi = {
   listOpenPulls: async () => [],
+  getRepo: async () => makeRepo(),
   getIssue: async () => makeIssue(),
   getCollaboratorPermission: async () => ({ permission: "read", role_name: "read" }),
 };

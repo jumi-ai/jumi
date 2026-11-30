@@ -35,7 +35,7 @@ import { normalizeBlankTrustedSenders, withIssueAuthorPermission } from "./permi
 import { parsePushPayload, shouldEnqueuePushConflicts } from "./push_webhook.ts";
 import type { EnqueueResult } from "./queue.ts";
 import { resolveRepoPolicy } from "./repo_policy.ts";
-import { loadReviewDraftsEnabled } from "./repo_settings.ts";
+import { isOwnerFileUnreadableError, isRepoUnreadableMergedLoad, loadReviewDraftsEnabled } from "./repo_settings.ts";
 import { enqueueCiWakeWithGate, enqueueReviewWithCiGate } from "./review_gate.ts";
 import { isQueueUnavailable } from "./review_jobs.ts";
 import { normalizeSitReason, type RouterSitStore } from "./router_sits.ts";
@@ -198,7 +198,9 @@ async function enqueueGithubTakeoverForOpened(opts: {
   const [o, r] = opts.payload.repository.full_name.split("/");
   if (!o || !r || !opts.deps.worker) return;
   const outcome = await enqueueTakeoverForOpenedPull({
-    api: opts.deps.worker.api ?? {},
+    // No forge reads happen without `getRepoFile`; the empty fallback keeps
+    // the file-API-less path missing instead of failing the webhook.
+    api: opts.deps.worker.api ?? ({} as never),
     forgeKind: "github",
     owner: o,
     repo: r,
@@ -308,6 +310,12 @@ export async function effectiveGithubPolicyForRepo(
           path: string,
           ref: string
         ) => Promise<{ found: boolean; content?: string }>;
+        /**
+         * Owner-file branch lookup: required for `<owner>/jumi-config` inheritance
+         * in the settings read. Without it the read fails closed instead of
+         * silently skipping owner inheritance.
+         */
+        getRepo(owner: string, repo: string): Promise<{ default_branch?: string }>;
       }
     | undefined,
   owner: string,
@@ -326,6 +334,7 @@ export async function effectiveGithubPolicyForRepo(
     // No repository read possible: the owner default still applies when set.
     try {
       const { loadOwnerTrustedSenders, effectiveTrustedSenderLoginsWithOwner } = await import("./owner_trust.ts");
+      const { isOwnerFileUnreadableError } = await import("./repo_settings.ts");
       const ownerTrusted = await loadOwnerTrustedSenders(api as never, owner, log);
       if (ownerTrusted === undefined) return fallback;
       const trustedSenderLogins = effectiveTrustedSenderLoginsWithOwner(
@@ -335,7 +344,9 @@ export async function effectiveGithubPolicyForRepo(
       );
       if (sameTrustedList(trustedSenderLogins, fallback.trustedSenderLogins)) return fallback;
       return { ...fallback, trustedSenderLogins };
-    } catch {
+    } catch (ownerErr) {
+      const { isOwnerFileUnreadableError: isOwnerErr } = await import("./repo_settings.ts");
+      if (isOwnerErr(ownerErr)) return { ...fallback, trustedSenderLogins: [] };
       return fallback;
     }
   }
@@ -360,6 +371,11 @@ export async function effectiveGithubPolicyForRepo(
     log?.(`repo settings unreadable for ${owner}/${repo}@${branch}: ${policy.error}`);
     if (sameTrustedList(policy.trustedSenderLogins, fallback.trustedSenderLogins)) return fallback;
     return { ...fallback, trustedSenderLogins: policy.trustedSenderLogins };
+  }
+  if (isRepoUnreadableMergedLoad(policy.load)) {
+    log?.(
+      `repo settings unreadable for ${owner}/${repo}@${branch}: repository file unreadable, owner defaults apply with safeguards`
+    );
   }
   // Missing still sets the pickup label (`jumi`) and `isPickedUp`, unlike
   // the worker webhook which returns `basePolicy` unchanged.
@@ -713,12 +729,21 @@ export async function handleGithubWebhookEvent(
                   p: string,
                   ref: string
                 ) => Promise<{ found: boolean; content?: string }>;
+                /**
+                 * Owner-file branch lookup: required for `<owner>/jumi-config`
+                 * inheritance. Without it the read fails closed instead of
+                 * silently skipping owner inheritance.
+                 */
+                getRepo(o: string, r: string): Promise<{ default_branch?: string }>;
               }
             | undefined;
           if (draftOwner && draftRepo && draftsApi && typeof draftsApi.getRepoFile === "function") {
             reviewDrafts = await loadReviewDraftsEnabled(draftsApi, draftOwner, draftRepo, defaultBranch, logger);
           }
-        } catch {
+        } catch (err) {
+          // An owner-file lookup error fails closed instead of silently
+          // treating drafts as skippable with deployment-only values.
+          if (isOwnerFileUnreadableError(err)) throw err;
           reviewDrafts = false;
         }
         const validation = validateGithubReview(payload, policy, { reviewDrafts });
@@ -937,6 +962,10 @@ export async function handleGithubWebhookEvent(
           logger(`queue unavailable: ${err.message}`);
           return json(503, { error: "queue unavailable" });
         }
+        if (isOwnerFileUnreadableError(err)) {
+          logger(`owner settings unreadable: ${errorMessage(err)}`);
+          return json(500, { error: "owner settings unreadable" });
+        }
         logger(`invalid webhook payload: ${errorMessage(err)}`);
         return json(400, { error: "invalid webhook payload" });
       }
@@ -948,7 +977,9 @@ export async function handleGithubWebhookEvent(
         const [takeoverOwner, takeoverRepo] = payload.repository.full_name.split("/");
         if (!takeoverOwner || !takeoverRepo) return skipped("invalid webhook payload", logger);
         const decision = await shouldEnqueueTakeoverForOpenedPull({
-          api: deps.worker.api ?? {},
+          // No forge reads happen without `getRepoFile`; the empty fallback keeps
+          // the file-API-less path missing instead of failing the webhook.
+          api: deps.worker.api ?? ({} as never),
           forgeKind: "github",
           owner: takeoverOwner,
           repo: takeoverRepo,
@@ -1094,6 +1125,10 @@ export async function handleGithubWebhookEvent(
         if (isQueueUnavailable(err)) {
           logger(`queue unavailable: ${err.message}`);
           return json(503, { error: "queue unavailable" });
+        }
+        if (isOwnerFileUnreadableError(err)) {
+          logger(`owner settings unreadable: ${errorMessage(err)}`);
+          return json(500, { error: "owner settings unreadable" });
         }
         logger(`invalid webhook payload: ${errorMessage(err)}`);
         return json(400, { error: "invalid webhook payload" });
@@ -1739,6 +1774,10 @@ export async function handleGithubWebhookEvent(
     if (isQueueUnavailable(err)) {
       logger(`queue unavailable: ${err.message}`);
       return json(503, { error: "queue unavailable" });
+    }
+    if (isOwnerFileUnreadableError(err)) {
+      logger(`owner settings unreadable: ${errorMessage(err)}`);
+      return json(500, { error: "owner settings unreadable" });
     }
     logger(`invalid webhook payload: ${errorMessage(err)}`);
     return json(400, { error: "invalid webhook payload" });

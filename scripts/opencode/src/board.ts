@@ -1225,7 +1225,12 @@ export interface BoardPullForge {
    * adds the pickup label so the forge matches; it never opens a pull.
    */
   addIssueLabel?(owner: string, repo: string, index: number, label: string): Promise<unknown>;
-  getRepo?(owner: string, repo: string): Promise<{ default_branch?: string; full_name?: string }>;
+  /**
+   * Owner-file branch lookup for `<owner>/jumi-config`. Required whenever the
+   * settings file can be read: without it the read fails closed instead of
+   * silently skipping owner inheritance.
+   */
+  getRepo(owner: string, repo: string): Promise<{ default_branch?: string; full_name?: string }>;
   getRepoFile?(owner: string, repo: string, path: string, ref: string): Promise<{ found: boolean; content?: string }>;
   /** Dependency re-check surface for a blocked implement kick. Optional; absent means no re-check. */
   listIssueDependencies?(owner: string, repo: string, index: number): Promise<import("./ports.ts").LinkedIssue[]>;

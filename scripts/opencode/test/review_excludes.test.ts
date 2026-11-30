@@ -54,6 +54,7 @@ describe("review_exclude end to end", () => {
             r === "jumi-config" || r === ".jumi"
               ? { found: true, content: "automerge: true\n" }
               : { found: true, content: 'review_exclude:\n  - "**/generated/**"\n' },
+
           createPullReview: async (_o, _r, _n, review) => {
             bodies.push(review);
             return { id: bodies.length };
@@ -94,6 +95,7 @@ describe("review_exclude end to end", () => {
             r === "jumi-config" || r === ".jumi"
               ? { found: true, content: "automerge: true\n" }
               : { found: true, content: 'review_exclude:\n  - "**"\n' },
+
         }),
         openCodeRunner: async () => {
           task = await readFile(join(workspace, "JUMI_TASK.md"), "utf8");
@@ -120,6 +122,7 @@ describe("review_exclude end to end", () => {
             r === "jumi-config" || r === ".jumi"
               ? { found: true, content: "automerge: true\n" }
               : { found: true, content: 'review_exclude:\n  - "pnpm-lock.yaml"\n' },
+
           createPullReview: async (_o, _r, _n, review) => {
             bodies.push(review);
             return { id: bodies.length };

@@ -35,6 +35,11 @@ function openedPayload(authorLogin: string, target: ReturnType<typeof makeRepo> 
 
 function takeoverApi(marker: { labeled: number; assigned: number }) {
   return {
+    // No `<owner>/.jumi` repo (404): the owner file is missing, so the
+    // takeover list comes from the repository file only.
+    getRepo: async () => {
+      throw new Error("Gitea API GET https://example.invalid/api/v1/repos/kirmanak/.jumi → 404: not found");
+    },
     getRepoFile: async () => ({ found: true, content: "takeover_authors: [renovate]\n" }),
     getCollaboratorPermission: async () => ({ permission: "write", role_name: "write" }),
     addIssueAssignees: async () => {
