@@ -4,7 +4,7 @@ import { MemoryReviewJobStore, QueueUnavailableError } from "../src/review_jobs.
 import { reclaimExpiredJobs } from "../src/server.ts";
 import { MemoryStrictRefreshSlotStore } from "../src/strict_refresh_queue.ts";
 import { releaseStrictSlotForTerminalJob } from "../src/strict_refresh_terminal.ts";
-import { PR_CLOSED_OBSOLETE_REASON } from "../src/worker_pr_close.ts";
+import { PR_CLOSED_OBSOLETE_REASON, PR_MERGED_OBSOLETE_REASON } from "../src/worker_pr_close.ts";
 import { handleWorkerWebhookEvent, settleReviewsForClosedPull } from "../src/worker_webhook.ts";
 import { makeConfig, makeIssue, makeIssueJob, makeLinkedIssue, makePayload, makePR } from "./fixtures.ts";
 
@@ -363,6 +363,81 @@ describe("reclaim settles obsolete closed-PR work without a sticky write", () =>
     // The healthy row still fails with its sticky; the obsolete row wrote none.
     const healthy = store.rows.find((r) => r.delivery === "d-healthy");
     expect(healthy?.state).toBe("failed");
+  });
+
+  test("merged-obsolete settle parks with no promotion while a healthy sibling promotes", async () => {
+    const store = new MemoryReviewJobStore();
+    // Suppressed key: merged PR 7 keeps a distinct pending wake behind the leased row.
+    const mergedFirst = await store.enqueueIssue(
+      followUpJob("d-merged-a", {
+        headSha: "merged-sha",
+        body: "merged first",
+        trigger: { event: "issue_comment", sender: "alice", commentId: 11 },
+      })
+    );
+    const mergedDeferred = await store.enqueueIssue(
+      followUpJob("d-merged-b", {
+        headSha: "merged-sha",
+        body: "merged second",
+        trigger: { event: "issue_comment", sender: "bob", commentId: 12 },
+      })
+    );
+    expect(mergedFirst.queued).toBe(true);
+    expect(mergedDeferred.queued).toBe(false);
+    const mergedKey = mergedFirst.key;
+    // Healthy sibling key: another PR with its own distinct pending wake.
+    const healthyFirst = await store.enqueueIssue(
+      followUpJob("d-healthy-a", {
+        issueNumber: 13,
+        prNumber: 8,
+        headSha: "healthy-sha",
+        htmlUrl: "https://example/issues/13",
+        body: "healthy first",
+        trigger: { event: "issue_comment", sender: "alice", commentId: 21 },
+      })
+    );
+    const healthyDeferred = await store.enqueueIssue(
+      followUpJob("d-healthy-b", {
+        issueNumber: 13,
+        prNumber: 8,
+        headSha: "healthy-sha",
+        htmlUrl: "https://example/issues/13",
+        body: "healthy second",
+        trigger: { event: "issue_comment", sender: "carol", commentId: 22 },
+      })
+    );
+    expect(healthyFirst.queued).toBe(true);
+    expect(healthyDeferred.queued).toBe(false);
+    const healthyKey = healthyFirst.key;
+    expect(healthyKey).not.toBe(mergedKey);
+    const mergedLeased = await leaseOne(store, "worker-merged");
+    expect(mergedLeased.delivery).toBe("d-merged-a");
+    const healthyLeased = await leaseOne(store, "worker-healthy");
+    expect(healthyLeased.delivery).toBe("d-healthy-a");
+    // Suppressed: the merged reason parks the stale wake with no promotion.
+    const mergedOutcome = await store.markPublished(mergedLeased.id, mergedLeased.leasedBy!, {
+      state: "skipped",
+      reason: PR_MERGED_OBSOLETE_REASON,
+    });
+    expect(mergedOutcome).toMatchObject({ cancelled: false, promoted: 0 });
+    expect(mergedOutcome.parked).toBeGreaterThanOrEqual(1);
+    expect(await store.wakeCauses.peekOldestPending(mergedKey)).toBeUndefined();
+    expect(store.rows.filter((r) => r.jobKey === mergedKey && r.state === "queued")).toHaveLength(0);
+    const mergedRow = await store.get(mergedLeased.id);
+    expect(mergedRow?.state).toBe("skipped");
+    expect(mergedRow?.resultReason).toBe(PR_MERGED_OBSOLETE_REASON);
+    // Sibling still goes through: the healthy settle promotes its distinct pending wake.
+    const healthyOutcome = await store.markPublished(healthyLeased.id, healthyLeased.leasedBy!, {
+      state: "succeeded",
+    });
+    expect(healthyOutcome).toMatchObject({ cancelled: false, promoted: 1 });
+    const successor = store.rows.find((r) => r.jobKey === healthyKey && r.state === "queued");
+    expect(successor).not.toBeUndefined();
+    expect(successor?.delivery).toBe("d-healthy-b");
+    expect(successor?.payload).toMatchObject({
+      body: "healthy second",
+      trigger: { event: "issue_comment", sender: "carol", commentId: 22 },
+    });
   });
 
   test("strict slot release is fenced: a newer holder is never released", async () => {
