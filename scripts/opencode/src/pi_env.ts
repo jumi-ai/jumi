@@ -24,10 +24,16 @@ export const PI_ALLOWED_ROUTES_ENV = "JUMI_PI_ALLOWED_ROUTES" as const;
 const WIRED_GO_PROVIDER = "opencode-go";
 const WIRED_GO_MODEL = "muse-spark-1.3-contributor";
 const WIRED_GO_SKU = "contributor";
+const WIRED_GROK_PROVIDER = "xai";
+const WIRED_GROK_MODEL = "grok-4.7";
+const WIRED_GROK_EFFORT = "high";
+const WIRED_GROK_PAYER = "supergrok-subscription";
+const WIRED_GROK_POOL = "supergrok-pool";
 
 export interface PiStartupProfile {
   provider: string;
   model: string;
+  effort?: string;
   endpoint: string;
   fundingPool: string;
   payer: string;
@@ -63,6 +69,7 @@ export function parsePiProfilesText(text: string, source: string): PiStartupCata
     const record = def as Record<string, unknown>;
     const scopes = Array.isArray(record?.scopes) ? record.scopes : [];
     const sku = record?.sku;
+    const effort = record?.effort;
     if (
       !record ||
       typeof record !== "object" ||
@@ -83,6 +90,7 @@ export function parsePiProfilesText(text: string, source: string): PiStartupCata
     catalog[name] = {
       provider: (record.provider as string).trim(),
       model: (record.model as string).trim(),
+      ...(typeof effort === "string" && effort.trim() ? { effort: effort.trim() } : {}),
       endpoint: (record.endpoint as string).trim(),
       fundingPool: (record.fundingPool as string).trim(),
       payer: (record.payer as string).trim(),
@@ -120,7 +128,8 @@ export interface PiStartupDeployment {
  * Fail process start in pi mode naming the cause: unset profiles file,
  * unreadable or misshapen catalog, empty allowlist, unknown profile, or an
  * allowlisted route whose transport is not wired yet (only the OpenCode Go
- * route is wired; ChatGPT, Claude, and SuperGrok fail here, never skipped).
+ * and the Grok SuperGrok routes are wired; ChatGPT, Claude, and other
+ * SuperGrok shapes fail here, never skipped).
  */
 export function validatePiStartupEnv(
   env: Record<string, string | undefined>,
@@ -151,14 +160,20 @@ export function validatePiStartupEnv(
     if (!profile) {
       throw new Error(`${source} has no profile ${JSON.stringify(name)} named by ${PI_ALLOWED_ROUTES_ENV}`);
     }
-    const wired =
+    const isGo =
       profile.provider === WIRED_GO_PROVIDER &&
       profile.model === WIRED_GO_MODEL &&
       (profile.sku ?? "").toLowerCase() === WIRED_GO_SKU;
-    if (!wired) {
+    const isGrok =
+      profile.provider === WIRED_GROK_PROVIDER &&
+      profile.model === WIRED_GROK_MODEL &&
+      (profile.effort ?? "").toLowerCase() === WIRED_GROK_EFFORT &&
+      profile.payer === WIRED_GROK_PAYER &&
+      profile.fundingPool === WIRED_GROK_POOL;
+    if (!isGo && !isGrok) {
       throw new Error(
         `route not wired: ${JSON.stringify(name)} (provider ${JSON.stringify(profile.provider)}, ` +
-          `model ${JSON.stringify(profile.model)}): only the OpenCode Go route is wired in pi mode`
+          `model ${JSON.stringify(profile.model)}): only the OpenCode Go and Grok SuperGrok routes are wired in pi mode`
       );
     }
   }

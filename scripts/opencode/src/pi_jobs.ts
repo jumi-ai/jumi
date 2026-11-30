@@ -62,7 +62,7 @@ import {
   type PiResolvedRoute,
 } from "./pi_profiles.ts";
 import type { PiDeployment } from "./pi_runtime.ts";
-import { createPiGoSessionDeps, piChainForJob, piScopeForRepo } from "./pi_runtime.ts";
+import { createPiSessionDepsForRoute, piChainForJob, piScopeForRepo } from "./pi_runtime.ts";
 import { buildPiWorkerTaskBlock, stagePiWorkerTaskFile } from "./pi_task_brief.ts";
 import {
   checkoutPullRequestWorkspace,
@@ -226,14 +226,7 @@ async function depsForRoute(
   seams?: PiJobSeams
 ): Promise<{ modelRuntime: unknown; model: unknown; allowedFetchHosts: readonly string[] }> {
   if (seams?.sessionDepsFor) return seams.sessionDepsFor(route, sessionId);
-  const deps = await createPiGoSessionDeps({ sessionId });
-  const hosts = new Set<string>(deps.allowedFetchHosts);
-  try {
-    hosts.add(new URL(route.endpoint).hostname.toLowerCase());
-  } catch {
-    // Route endpoints are validated at resolve time; ignore a parse failure.
-  }
-  return { modelRuntime: deps.modelRuntime, model: deps.model, allowedFetchHosts: [...hosts] };
+  return createPiSessionDepsForRoute(route, sessionId);
 }
 
 /**
@@ -674,6 +667,7 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
           timeoutMs: opts.timeoutMs ?? opts.config.opencodeTimeoutMs ?? 15 * 60 * 1000,
           logger: log,
           routeName: route.name,
+          ...(route.effort ? { thinkingLevel: route.effort } : {}),
         });
         return piSessionToAdapterResult(result.status, result.reason, "pi review session finished", result.provider);
       },
@@ -1398,6 +1392,7 @@ export async function runPiWorkerJob(
           timeoutMs: opts.timeoutMs ?? opts.config.opencodeTimeoutMs ?? 60 * 60 * 1000,
           logger: log,
           routeName: route.name,
+          ...(route.effort ? { thinkingLevel: route.effort } : {}),
           activeVerify: loadedVerify?.verify,
           verifyTimeoutMs: loadedVerify?.timeoutMs ?? 0,
           verifyAttempts: loadedVerify?.attempts ?? 0,

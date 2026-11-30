@@ -175,6 +175,7 @@ export async function startPiWorkerSession(opts: PiWorkerAttemptOptions): Promis
         cwd: opts.workdir,
         agentDir,
         model: opts.model as never,
+        ...(opts.thinkingLevel ? { thinkingLevel: opts.thinkingLevel as never } : {}),
         modelRuntime: attemptRuntime as never,
         resourceLoader,
         tools: ["read", "bash", "edit", "write", PI_CODEMODE_TOOL_NAME, ...roleTools],
