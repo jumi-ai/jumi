@@ -1239,6 +1239,10 @@ describe("ci gate wait resolution", () => {
   test("default branch file decides the mode", async () => {
     const api = {
       ...emptyCiMethods(),
+      // No `<owner>/.jumi` repo (404): the owner file is missing.
+      getRepo: async () => {
+        throw new Error("Gitea API GET https://example.invalid/api/v1/repos/o/.jumi → 404: not found");
+      },
       getRepoFile: async (_o: string, _r: string, _p: string, ref: string) => ({
         found: true,
         content: `ci_gate:\n  wait: none\n# ref ${ref}\n`,

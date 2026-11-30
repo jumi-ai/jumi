@@ -87,6 +87,11 @@ function giteaApi(
     },
     listCommitStatuses: async () => [{ context: "jumi/opencode-review", state: "success" }],
     listCheckRuns: async () => [],
+    // No `<owner>/.jumi` repo (404): the owner file is missing, so the
+    // opt-in read uses repo-only settings.
+    getRepo: async () => {
+      throw new Error("Gitea API GET https://example.invalid/api/v1/repos/o/.jumi → 404: not found");
+    },
     getRepoFile: async () => {
       if (!optIn) return { found: false };
       return { found: true, content: "strict_branch_refresh: true\n" };

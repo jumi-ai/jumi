@@ -35,6 +35,24 @@ export function isOwnerDisallowedKey(key: string): boolean {
   return (OWNER_DISALLOWED_KEYS as readonly string[]).includes(key);
 }
 
+/**
+ * First owner-disallowed key present in a parsed YAML record, in
+ * `OWNER_DISALLOWED_KEYS` order. Presence is `value !== undefined`, the same
+ * rule the owner/repo merge uses, so snapshot validation and effective
+ * settings never fork on a repository-only key.
+ */
+export function firstOwnerDisallowedKey(record: Record<string, unknown>): string | undefined {
+  for (const key of OWNER_DISALLOWED_KEYS) {
+    if (record[key] !== undefined) return key;
+  }
+  return undefined;
+}
+
+/** Shared rejection reason for an owner file that sets a repository-only key. */
+export function ownerDisallowedKeyError(key: string): string {
+  return `"${key}" may not be set in the owner file`;
+}
+
 /** Options for {@link effectiveTrustedSenderLogins} beyond the two today. */
 export interface EffectiveTrustedSenderOptions {
   /** Owner-file base list (see #1029). Absent until the owner layer lands. */
@@ -61,7 +79,10 @@ export interface EffectiveTrustedSenderOptions {
  * stays authoritative and the empty list denies everyone without a forge
  * lookup. A repository file that is invalid, missing, or unreadable discards
  * its entries: the valid owner list applies when there is one, then the
- * non-blank deployment cap, so an invalid file never widens access. Blank
+ * non-blank deployment cap, so an invalid file never widens access. An
+ * invalid error that names the owner file (merged owner/repo collision, or
+ * owner error with no repository file) denies instead (`[]`, no eligible
+ * senders). Blank
  * deployment entries are ignored (blank-only counts as unset). Matching stays
  * case-insensitive whole-login at the check site.
  */
@@ -87,9 +108,22 @@ export function effectiveTrustedSenderLogins(
   const hasDeployer = deployer.length > 0;
   const ownerForInvalid = ownerLogins == null ? undefined : [...ownerLogins].filter((entry) => entry.trim() !== "");
   if (settings.state !== "valid") {
-    // Repository invalid/missing/unreadable discards its entries: the valid
-    // owner list applies when there is one, then the non-blank env cap.
-    // Additions from an unusable repository file are ignored with the file.
+    // Owner-named invalid results fail closed (empty list, no eligible
+    // senders) so one owner typo or owner/repo collision never widens a
+    // repository's own narrow list to the deployer ceiling. Other
+    // invalid/missing/unreadable repository files discard their entries:
+    // the valid owner list applies when there is one, then the non-blank
+    // env cap. A repository error with a valid owner default names the
+    // owner file (so `mode` still fails closed to `off`) but keeps the
+    // trust fallback here: the `"default not applied"` marker is not a
+    // deny. Additions from an unusable repository file are ignored with
+    // the file.
+    if (
+      settings.state === "invalid" &&
+      settings.error.includes("owner file") &&
+      !settings.error.includes("default not applied")
+    )
+      return [];
     if ((ownerForInvalid ?? []).length > 0) {
       if (!hasDeployer) return [...(ownerForInvalid as string[])];
       const deployerKeys = new Set(deployer.map((entry) => entry.trim().toLowerCase()));

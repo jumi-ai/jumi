@@ -1484,6 +1484,38 @@ describe("implementConflict", () => {
     });
   });
 
+  test("needsConflict fails closed on an owner lookup error instead of proceeding with defaults", async () => {
+    await withDirs(async (home) => {
+      await writeConflictState(conflictStatePath(home, "kirmanak", "demo", 12), {
+        prNumber: 127,
+        round: 0,
+        lastHeadSha: "oldhead",
+        lastBaseSha: "oldbase",
+        updatedAt: "2026-05-23T00:00:00Z",
+        mergeThrow: { headSha: "headsha", baseSha: "basesha", errorHash: "abc" },
+      });
+      const pr = { ...jumiPr(), mergeable: false as const };
+      const enqueues = await needsConflict({
+        pr,
+        owner: "kirmanak",
+        repo: "demo",
+        issueNumber: 12,
+        botUsername: "jumi",
+        home,
+        defaultBranch: "main",
+        getRepoFile: async () => ({ found: false }),
+        getRepo: async (_owner: string, repo: string) => {
+          if (repo === "jumi-config") throw new Error("Gitea API GET https://example.invalid/repos → 500: boom");
+          return { default_branch: "main" };
+        },
+      });
+      // Same latch state returns true with a missing file; an owner-file
+      // lookup error (not a 404) must not proceed with deployment-only
+      // defaults that drop owner narrowing.
+      expect(enqueues).toBe(false);
+    });
+  });
+
   test("nextConflictStateAfterMergeThrow retries once then records attempt", () => {
     const base = { prNumber: 127, round: 0, lastHeadSha: "", lastBaseSha: "", updatedAt: "" };
     const first = nextConflictStateAfterMergeThrow(base, {

@@ -1,7 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import { hasLabel } from "../src/assignee.ts";
 import { effectiveGithubPolicyForRepo } from "../src/github_webhook.ts";
-import { deriveRepoPolicy, type RepoPolicyDeployment, resolveRepoPolicy } from "../src/repo_policy.ts";
+import {
+  deriveRepoPolicy,
+  type RepoPolicyDeployment,
+  type RepoPolicyFileApi,
+  resolveRepoPolicy,
+} from "../src/repo_policy.ts";
 import {
   effectiveBlockingQuestionAuthors,
   effectiveCiGateWait,
@@ -61,9 +66,9 @@ describe("resolveRepoPolicy load-state table", () => {
     expect(policy.pickupLabel).toBe("jumi");
     expect(policy.ciGateWait).toBe("required");
     expect(policy.mode).toBe("full");
-    // One repository read plus one owner-file read: both files are missing,
-    // so the deployer lists apply unchanged.
-    expect(api.callsTo("getRepoFile")).toHaveLength(2);
+    // One repository read plus owner-file reads (merged settings plus owner baselines):
+    // both files are missing, so the deployer lists apply unchanged.
+    expect(api.callsTo("getRepoFile")).toHaveLength(3);
   });
 
   test("invalid file keeps deployment caps with status invalid", async () => {
@@ -127,8 +132,10 @@ describe("resolveRepoPolicy load-state table", () => {
   });
 
   test("throwing read falls back with status unreadable, or rethrows", async () => {
+    // Repository-only throw (owner file missing): fail open to deployment-only.
     const throwing = makeForgeApi({
-      getRepoFile: async () => {
+      getRepoFile: async (_owner: string, repo: string) => {
+        if (repo === "jumi-config") return { found: false };
         throw new Error("boom");
       },
     });
@@ -159,9 +166,13 @@ describe("resolveRepoPolicy load-state table", () => {
     expect(noApi.status).toBe("missing");
     expect(noApi.load).toEqual({ state: "missing" });
 
-    const noMethod = await resolveRepoPolicy({ api: {}, owner: "o", repo: "r", ref: "main" }, deployment, {
-      onUnreadable: "fallback",
-    });
+    const noMethod = await resolveRepoPolicy(
+      { api: {} as RepoPolicyFileApi, owner: "o", repo: "r", ref: "main" },
+      deployment,
+      {
+        onUnreadable: "fallback",
+      }
+    );
     expect(noMethod.status).toBe("missing");
 
     const api = makeForgeApi({ getRepoFile: async () => ({ found: true, content: validYaml() }) });
@@ -174,6 +185,44 @@ describe("resolveRepoPolicy load-state table", () => {
     expect(api.callsTo("getRepoFile")).toHaveLength(1);
     expect(empty.blockingQuestionAuthors).toEqual(["reviewer", "repo-reviewer"]);
     expect(empty.followupIgnoreLogins).toEqual(["deploy-bot", "repo-bot"]);
+  });
+
+  test("flaky second owner read still denies instead of dropping owner entries", async () => {
+    // `loadRepoSettings` succeeds (first owner read ok) but the resolver's
+    // second owner read flakes (500): fallback must deny (mode off, nobody
+    // trusted) instead of applying the repository file alone, and throw mode
+    // must rethrow the marked owner error. Lookup-error vs missing stay distinct.
+    const boom = new Error("Gitea API GET https://example.invalid/api/v1/repos/o/jumi-config → 500: boom");
+    let ownerGetRepoCalls = 0;
+    const flaky = {
+      getRepo: async (owner: string, repo: string) => {
+        if (repo === "jumi-config") {
+          ownerGetRepoCalls += 1;
+          if (ownerGetRepoCalls > 1) throw boom;
+          return { default_branch: "main" };
+        }
+        return { default_branch: "main" };
+      },
+      getRepoFile: async (owner: string, repo: string) => {
+        if (repo === "jumi-config") return { found: true, content: "trusted_senders: [owner]\n" };
+        return { found: true, content: validYaml() };
+      },
+    };
+    const { isOwnerFileUnreadableError } = await import("../src/repo_settings.ts");
+    const denied = await resolveRepoPolicy({ api: flaky as never, owner: "o", repo: "r", ref: "main" }, deployment, {
+      onUnreadable: "fallback",
+    });
+    expect(denied.status).toBe("unreadable");
+    expect(denied.mode).toBe("off");
+    expect(denied.trustedSenderLogins).toEqual([]);
+    if (denied.load.state === "invalid") expect(denied.load.error).toContain("owner file");
+    else throw new Error("expected deny invalid load");
+    await expect(
+      resolveRepoPolicy({ api: flaky as never, owner: "o2", repo: "r", ref: "main" }, deployment, {
+        onUnreadable: "throw",
+      })
+    ).rejects.toBeDefined();
+    expect(isOwnerFileUnreadableError(boom)).toBe(true);
   });
 
   test("reuse returns the memoised policy without reading", async () => {
@@ -273,7 +322,8 @@ describe("migrated sites keep the same output", () => {
     expect(invalidLogs.some((m) => m.includes("invalid"))).toBe(true);
 
     const throwingApi = makeForgeApi({
-      getRepoFile: async () => {
+      getRepoFile: async (_owner: string, repo: string) => {
+        if (repo === "jumi-config") return { found: false };
         throw new Error("boom");
       },
     });

@@ -508,6 +508,7 @@ describe("tryReleaseMaintainerHold resolves held threads", () => {
     const statuses: Array<{ state: string }> = [];
     const resolvedIds: number[] = [];
     const api = {
+      getRepo: async () => ({ default_branch: "main" }),
       getPR: async () => nonJumiPr(),
       listPullReviews: async () => [],
       listIssueComments: async () => [

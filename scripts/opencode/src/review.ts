@@ -84,6 +84,7 @@ import {
   effectiveReviewBudget,
   effectiveSuggestionCap,
   isMaintainerQuestionsHoldEnabled,
+  isOwnerFileUnreadableError,
   isReviewCarryEnabled,
   isReviewDraftsEnabled,
   isRiskBlockingEnabled,
@@ -1562,6 +1563,12 @@ async function resolveThreadPermissions(
 export async function invalidHeadSettingsFailure(opts: {
   api: {
     getRepoFile?: ReviewApi["getRepoFile"];
+    /**
+     * Owner-file branch lookup: required for `<owner>/.jumi` inheritance in
+     * the settings read. Without it the read fails closed instead of silently
+     * skipping owner inheritance.
+     */
+    getRepo(owner: string, repo: string): Promise<{ default_branch?: string }>;
     getPRFiles?: ReviewApi["getPRFiles"];
     getBranch?: (
       owner: string,
@@ -1609,6 +1616,8 @@ export async function invalidHeadSettingsFailure(opts: {
     ).load;
   } catch (err) {
     opts.log(`settings head unreadable for ${opts.owner}/${opts.repo}@${opts.headSha}: ${errorMessage(err)}`);
+    if (isOwnerFileUnreadableError(err))
+      return `${REPO_SETTINGS_PATH} is invalid: owner file ".jumi.yml" unreadable: ${errorMessage(err)}`;
     return undefined;
   }
   if (settings.state === "invalid") return `${REPO_SETTINGS_PATH} is invalid: ${settings.error}`;
@@ -1679,7 +1688,14 @@ export function formatReviewExcludedNote(excludedFiles: readonly string[], opts?
  * a pull that adds patterns is still reviewed in full.
  */
 export async function loadReviewExcludeMatchers(opts: {
-  api: Pick<ReviewApi, "getRepoFile">;
+  api: Pick<ReviewApi, "getRepoFile"> & {
+    /**
+     * Owner-file branch lookup: required for `<owner>/.jumi` inheritance in
+     * the settings read. Without it the read fails closed instead of silently
+     * skipping owner inheritance.
+     */
+    getRepo(owner: string, repo: string): Promise<{ default_branch?: string }>;
+  };
   owner: string;
   repo: string;
   defaultBranch: string | undefined | null;
@@ -1774,7 +1790,14 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
           );
           return result;
         }
-      } catch {
+      } catch (holdErr) {
+        if (isOwnerFileUnreadableError(holdErr)) {
+          holdTrusted = [];
+          settingsForHold = {
+            state: "invalid",
+            error: `owner file ".jumi.yml" unreadable: ${errorMessage(holdErr)}`,
+          };
+        }
         if (isWipOrDraft(pr)) {
           const result: ReviewResult = { status: "skipped", reason: "draft or WIP pull request" };
           const { state, description } = statusForResult(result);
@@ -1796,8 +1819,16 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
       await postReviewStatus(forgeApi, opts.owner, opts.repo, opts.expectedHeadSha, state, description, pr.html_url);
       return result;
     }
-  } catch {
-    // Fail-open: the deployer list still applies.
+  } catch (outerErr) {
+    // Fail-open: the deployer list still applies, except an owner-file lookup
+    // error which denies instead so a 500/429 never widens access.
+    if (isOwnerFileUnreadableError(outerErr)) {
+      holdTrusted = [];
+      settingsForHold = {
+        state: "invalid",
+        error: `owner file ".jumi.yml" unreadable: ${errorMessage(outerErr)}`,
+      };
+    }
     if (isWipOrDraft(pr)) {
       const result: ReviewResult = { status: "skipped", reason: "draft or WIP pull request" };
       const { state, description } = statusForResult(result);

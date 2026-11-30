@@ -262,6 +262,7 @@ describe("board reopen kick contract (#163)", () => {
   function reopenForge(pr: { state: string; merged: boolean; sha?: string }, calls: string[]) {
     return {
       getPR: async () => ({ state: pr.state, merged: pr.merged, head: { sha: pr.sha ?? "deadbeef" } }),
+      getRepo: async () => ({ default_branch: "main" }),
       closePullRequest: async () => {
         calls.push("close");
         return {};
@@ -517,6 +518,7 @@ describe("board reopen kick contract (#163)", () => {
         getPR: async () => {
           throw new Error("GET pulls → 404 not found");
         },
+        getRepo: async () => ({ default_branch: "main" }),
         closePullRequest: async () => {
           calls.push("close");
           return {};
@@ -551,6 +553,7 @@ describe("board implement kick contract (#164)", () => {
   function implementForge(labelCalls: string[]) {
     return {
       getPR: async () => ({ state: "closed", merged: false, head: { sha: "deadbeef" } }),
+      getRepo: async () => ({ default_branch: "main" }),
       closePullRequest: async () => ({}),
       reopenPullRequest: async () => ({}),
       addIssueLabel: async (_owner: string, _repo: string, _index: number, label: string) => {

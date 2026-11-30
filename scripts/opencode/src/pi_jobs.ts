@@ -49,6 +49,15 @@ import {
 } from "./pi_conflict_merge.ts";
 import { runPiHop } from "./pi_hop.ts";
 import {
+  abandonPiWorkerNoPushIntent,
+  abandonPiWorkerTerminalProvenance,
+  collectPiWorkerProvenance,
+  confirmPiWorkerHeadProvenance,
+  type PiProvenanceOpts,
+  snapshotPiHopWorktree,
+  startPiWorkerProvenanceSession,
+} from "./pi_jobs_provenance.ts";
+import {
   fetchPrHeadWithCloseRecheck,
   guardAndPushPiWorkerBranch,
   resolvePrHeadForPiCheckout,
@@ -61,14 +70,6 @@ import {
   type PiProviderOutcome,
   type PiResolvedRoute,
 } from "./pi_profiles.ts";
-import {
-  abandonPiWorkerNoPushIntent,
-  confirmPiWorkerPublication,
-  notePiWorkerContributors,
-  type PiProvenanceOpts,
-  piSnapshotWorktreeStatus,
-  preparePiWorkerProvenance,
-} from "./pi_provenance.ts";
 import type { PiDeployment } from "./pi_runtime.ts";
 import { createPiGoSessionDeps, piChainForJob, piScopeForRepo } from "./pi_runtime.ts";
 import { buildPiWorkerTaskBlock, stagePiWorkerTaskFile } from "./pi_task_brief.ts";
@@ -132,7 +133,7 @@ import {
 } from "./pi_verify_job.ts";
 import type { PiWorkerIntent } from "./pi_worker.ts";
 import type { IssueApi, Pull, ReviewApi } from "./ports.ts";
-import type { ProvenanceCollector, ProvenanceStore } from "./provenance.ts";
+import type { ProvenanceStore } from "./provenance.ts";
 import { decideQuotaRetry, type QuotaWaitDecision, QuotaWaitError } from "./quota.ts";
 import type { CiGateWait } from "./repo_settings.ts";
 import {
@@ -1389,16 +1390,9 @@ export async function runPiWorkerJob(
         return { status: "up-to-date" };
       }
     }
-    const piProvenanceOpts = await preparePiWorkerProvenance({
-      provenance: opts.provenance,
-      provenanceJob: opts.provenanceJob,
-      owner: opts.owner,
-      repo: opts.repo,
-      prNumber: opts.kind === "implement" ? 0 : (opts.prNumber ?? 0),
-      branch: release?.branch ?? (opts.kind === "implement" ? piBranchName(opts.issueNumber, opts.title ?? "") : ""),
-      logger: log,
-    });
-    const piHopSnapshots: Array<{ route: PiResolvedRoute; before: string | undefined; after: string | undefined }> = [];
+    const piProvenance = await startPiWorkerProvenanceSession(opts, release, log);
+    const piProvenanceOpts = piProvenance.opts;
+    const piHopSnapshots = piProvenance.snapshots;
     const hop = await runPiHop({
       routes: names.length === 1 ? [names[0]!] : [names[0]!, names[1]!],
       catalog: opts.deployment.catalog,
@@ -1408,7 +1402,7 @@ export async function runPiWorkerJob(
       role,
       lease,
       invoke: async (route, ctx) => {
-        const piBefore = seamWorkdir === undefined ? await piSnapshotWorktreeStatus(workdir) : undefined;
+        const piBefore = await snapshotPiHopWorktree(workdir, seamWorkdir);
         let piResult: PiAdapterResult;
         try {
           const deps = await depsForRoute(route, ctx.sessionId, opts.seams);
@@ -1436,7 +1430,7 @@ export async function runPiWorkerJob(
           piResult = invoked.adapterResult;
           return piResult;
         } finally {
-          const piAfter = seamWorkdir === undefined ? await piSnapshotWorktreeStatus(workdir) : undefined;
+          const piAfter = await snapshotPiHopWorktree(workdir, seamWorkdir);
           piHopSnapshots.push({ route, before: piBefore, after: piAfter });
         }
       },
@@ -1490,11 +1484,7 @@ export async function runPiWorkerJob(
     if (opts.abortSignal?.aborted || isAbortError(hop.result)) {
       throw new EngineFailedError("pi worker cancelled", false);
     }
-    // Pi writer provenance: actual contributors, not the first route or terminal alone.
-    const piCollector =
-      piProvenanceOpts && hop.route
-        ? await notePiWorkerContributors(piProvenanceOpts, piHopSnapshots, hop.route, log)
-        : undefined;
+    const piCollector = hop.route ? await collectPiWorkerProvenance(piProvenance, hop.route, log) : undefined;
     // Verify resume hit quota: same quota-skip path as legacy, no push and
     // no hop. A verify failure never counts as a runner failure.
     if (piVerifyQuotaSkip !== undefined) {
@@ -1639,43 +1629,7 @@ export async function runPiWorkerJob(
         release!,
         workdir
       );
-      // Pi durable exact-head writer record (see pi_provenance): only pushed
-      // heads confirm; no-op/blocked/failed pushes keep the pending intent
-      // for the outer terminal abandon so a racing review never attests
-      // from guessed authorship.
-      if ((result.status === "pr" || result.status === "pushed") && piProvenanceOpts && piCollector) {
-        const branch = release!.branch;
-        const prNumber = result.status === "pr" ? result.prNumber : (opts.prNumber ?? result.prNumber ?? 0);
-        let headSha = "";
-        try {
-          const runHead = (args: string[]) =>
-            opts.abortSignal
-              ? runGit([...gitConfigArgs(), ...args], { cwd: workdir, env: release!.env, signal: opts.abortSignal })
-              : runGit([...gitConfigArgs(), ...args], { cwd: workdir, env: release!.env });
-          headSha = (await runHead(["rev-parse", "HEAD"])).trim();
-        } catch {
-          headSha = "";
-        }
-        if (headSha) {
-          await confirmPiWorkerPublication(
-            piProvenanceOpts,
-            {
-              kind: opts.kind,
-              owner: opts.owner,
-              repo: opts.repo,
-              branch,
-              prNumber,
-              headSha,
-              previousHeadSha: release!.headSha ?? opts.headSha,
-              collector: piCollector,
-              workdir,
-              env: release!.env,
-              ...(opts.abortSignal ? { abortSignal: opts.abortSignal } : {}),
-            },
-            log
-          );
-        }
-      }
+      await confirmPiWorkerHeadProvenance(piProvenanceOpts, piCollector, release!, workdir, opts, result, log);
       if (redForNoChanges !== undefined && result.status === "no-changes") {
         const publishSecrets = workerPublishSecrets(opts.config.giteaToken, []);
         const rawNoChangesReason = store.getNoChangesReason() ?? undefined;
@@ -1705,23 +1659,7 @@ export async function runPiWorkerJob(
         result = redResult;
       }
     }
-    // Terminal no-push exits abandon the publication intent here as well as
-    // in the outer worker settlement, so a Pi no-op/blocked/failed push
-    // never strands a `pending` intent that could block a later review.
-    if (
-      piProvenanceOpts &&
-      (result.status === "no-changes" ||
-        result.status === "skipped" ||
-        result.status === "cancelled" ||
-        result.status === "up-to-date" ||
-        result.status === "stuck")
-    ) {
-      const detail =
-        result.status === "skipped" && "reason" in result && typeof result.reason === "string"
-          ? result.reason
-          : result.status;
-      await abandonPiWorkerNoPushIntent(piProvenanceOpts, detail, log);
-    }
+    await abandonPiWorkerTerminalProvenance(piProvenanceOpts, result, log);
     if ((opts.kind === "follow-up" || opts.kind === "conflict") && opts.prNumber !== undefined) {
       const rawDescription = await resolveWorkerPrBody(store, workdir, log, prSeed);
       const description = withPiVerifyDescription(rawDescription, piVerifyNote);

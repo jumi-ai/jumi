@@ -198,15 +198,20 @@ describe("ignore-conflicts label helpers", () => {
 
   test("isLeftToAuthor needs the label and no Jumi commit", async () => {
     const pr = makePR({ number: 50, labels: [{ name: "ignore-conflicts" }] });
-    const api = { listPullCommits: async () => [renovateCommit()] };
+    const api = { listPullCommits: async () => [renovateCommit()], getRepo: async () => makeRepo() };
     expect(await isLeftToAuthor(api, "o", "r", pr, { botUsername: "jumi" })).toBe(true);
-    const withJumi = { listPullCommits: async () => [renovateCommit(), jumiCommit()] };
+    const withJumi = { listPullCommits: async () => [renovateCommit(), jumiCommit()], getRepo: async () => makeRepo() };
     expect(await isLeftToAuthor(withJumi, "o", "r", pr, { botUsername: "jumi" })).toBe(false);
     expect(await isLeftToAuthor(api, "o", "r", makePR({ number: 50 }), { botUsername: "jumi" })).toBe(false);
   });
 
   test("unreadable settings fail closed: deny the merge", async () => {
     const failingFileApi = {
+      // No `<owner>/.jumi` repo (404): the owner file is missing, so the
+      // repository 500 below propagates like a repo-only read.
+      getRepo: async () => {
+        throw new Error("Gitea API GET https://example.invalid/api/v1/repos/o/.jumi → 404: not found");
+      },
       getRepoFile: async () => {
         throw new Error("gitea GET /repos/o/r/contents/.jumi.yml → 500");
       },
@@ -265,6 +270,7 @@ for (const forge of ["gitea", "github"] as const) {
           : repo;
       const api = {
         listOpenPulls: async () => [pr],
+        getRepo: async () => makeRepo(),
         getIssue: async () => makeIssue(),
         listPullCommits: async () => [renovateCommit()],
       };
@@ -286,6 +292,7 @@ for (const forge of ["gitea", "github"] as const) {
           : repo;
       const api = {
         listOpenPulls: async () => [pr],
+        getRepo: async () => makeRepo(),
         getIssue: async () => makeIssue(),
         listPullCommits: async () => [renovateCommit(), jumiCommit()],
       };
@@ -309,6 +316,7 @@ for (const forge of ["gitea", "github"] as const) {
           : repo;
       const api = {
         listOpenPulls: async () => [pr],
+        getRepo: async () => makeRepo(),
         getIssue: async () => makeIssue(),
         listPullCommits: async () => [renovateCommit()],
       };
@@ -336,6 +344,7 @@ for (const forge of ["gitea", "github"] as const) {
         ).toBe(false);
         const job = makeIssueJob({ owner: "kirmanak", repo: "demo", issueNumber: pr.number });
         const api = {
+          getRepo: async () => makeRepo(),
           getPR: async () => pr,
           listPullCommits: async () => [renovateCommit()],
         };
@@ -368,6 +377,7 @@ for (const forge of ["gitea", "github"] as const) {
         ).toBe(true);
         const job = makeIssueJob({ owner: "kirmanak", repo: "demo", issueNumber: pr.number });
         const api = {
+          getRepo: async () => makeRepo(),
           getPR: async () => pr,
           listPullCommits: async () => [jumiCommit()],
         };
@@ -458,9 +468,13 @@ for (const forge of ["gitea", "github"] as const) {
         // The default-merge skip in follow-up must not depend on mergeable:
         // a labelled, still-mergeable (behind default) PR stays left to author.
         expect(
-          await isLeftToAuthor({ listPullCommits: async () => [renovateCommit()] }, "o", "r", closer, {
-            botUsername: "jumi",
-          })
+          await isLeftToAuthor(
+            { listPullCommits: async () => [renovateCommit()], getRepo: async () => makeRepo() },
+            "o",
+            "r",
+            closer,
+            { botUsername: "jumi" }
+          )
         ).toBe(true);
         const api: IssueApi = {
           getRepo: async () => repo,

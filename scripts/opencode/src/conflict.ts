@@ -174,7 +174,10 @@ export interface MergeDefaultIntoWorktreeOpts {
   headRef: string;
   job: IssueJob;
   pr: Pull;
-  /** Parent forge client for attachment staging (parent credentials only). */
+  /**
+   * Parent forge client for attachment staging (parent credentials only).
+   * `getRepo` resolves the `<owner>/jumi-config` owner file for the settings read.
+   */
   api?: import("./attachments.ts").AttachmentApi & {
     getRepoFile?: (
       owner: string,
@@ -182,6 +185,7 @@ export interface MergeDefaultIntoWorktreeOpts {
       path: string,
       ref: string
     ) => Promise<{ found: boolean; content?: string }>;
+    getRepo?: (owner: string, repo: string) => Promise<{ default_branch?: string }>;
   };
   model: string;
   variant?: string;
@@ -359,17 +363,37 @@ export async function needsConflict(opts: {
    * when unset, today's behavior is preserved with no extra forge calls.
    */
   defaultBranch?: string;
-  /** Forge file read for the settings file. Absent keeps today's behavior. */
+  /**
+   * Forge reads for the settings file. `getRepoFile` absent keeps today's
+   * behavior; `getRepo` resolves the `<owner>/jumi-config` owner file and must be
+   * supplied alongside `getRepoFile`, otherwise the settings read throws
+   * instead of silently skipping owner inheritance (fail-closed).
+   */
   getRepoFile?(owner: string, repo: string, path: string, ref: string): Promise<{ found: boolean; content?: string }>;
+  getRepo?(owner: string, repo: string): Promise<{ default_branch?: string }>;
 }): Promise<boolean> {
-  const { effectiveConflictRounds, effectiveIgnoreConflictsLabel, loadRepoSettings } = await import(
-    "./repo_settings.ts"
-  );
+  const { effectiveConflictRounds, effectiveIgnoreConflictsLabel, isOwnerFileUnreadableError, loadRepoSettings } =
+    await import("./repo_settings.ts");
   let load: import("./repo_settings.ts").RepoSettingsLoad = { state: "missing" };
   if (opts.defaultBranch && typeof opts.getRepoFile === "function") {
+    if (typeof opts.getRepo !== "function") {
+      throw new Error(
+        `needsConflict for ${opts.owner}/${opts.repo} requires getRepo to resolve the "<owner>/jumi-config" owner file`
+      );
+    }
     try {
-      load = await loadRepoSettings({ getRepoFile: opts.getRepoFile }, opts.owner, opts.repo, opts.defaultBranch);
-    } catch {
+      load = await loadRepoSettings(
+        { getRepoFile: opts.getRepoFile, getRepo: opts.getRepo },
+        opts.owner,
+        opts.repo,
+        opts.defaultBranch
+      );
+    } catch (err) {
+      // An owner-file lookup error (forge error resolving/reading
+      // `<owner>/jumi-config`, not a 404) fails closed: no conflict work
+      // starts instead of proceeding with deployment-only defaults that
+      // drop owner narrowing.
+      if (isOwnerFileUnreadableError(err)) return false;
       load = { state: "missing" };
     }
   }
@@ -609,6 +633,7 @@ async function resolveConflictRegenerateEntries(opts: {
       path: string,
       ref: string
     ) => Promise<{ found: boolean; content?: string }>;
+    getRepo?: (owner: string, repo: string) => Promise<{ default_branch?: string }>;
   };
   owner: string;
   repo: string;
@@ -619,9 +644,22 @@ async function resolveConflictRegenerateEntries(opts: {
   if (opts.explicit !== undefined) return opts.explicit;
   const getFile = opts.api?.getRepoFile;
   if (typeof getFile !== "function" || !opts.defaultBranch.trim()) return [];
+  const getRepo = opts.api?.getRepo;
+  // Fail closed instead of silently skipping owner inheritance: a settings
+  // read without the owner branch lookup would drop `<owner>/jumi-config` entries.
+  if (typeof getRepo !== "function") {
+    throw new Error(
+      `conflict regenerate settings for ${opts.owner}/${opts.repo} require getRepo to resolve the "<owner>/jumi-config" owner file`
+    );
+  }
   try {
     const policy = await resolveRepoPolicy(
-      { api: { getRepoFile: getFile.bind(opts.api) }, owner: opts.owner, repo: opts.repo, ref: opts.defaultBranch },
+      {
+        api: { getRepoFile: getFile.bind(opts.api), getRepo: getRepo.bind(opts.api) },
+        owner: opts.owner,
+        repo: opts.repo,
+        ref: opts.defaultBranch,
+      },
       fallbackPolicyDeployment(),
       { onUnreadable: "throw" }
     );
@@ -1064,13 +1102,16 @@ export async function implementConflict(opts: ImplementOptions): Promise<Conflic
   const assigned = await recheckAssignedAndOpen(claimed, opts);
   if (assigned) return assigned;
 
-  const { loadRepoConventions } = await import("./repo_settings.ts");
-  const conventions = await loadRepoConventions(opts.api, owner, repo, opts.job.defaultBranch, log).catch(() => ({
-    branchPrefix: "jumi",
-    prTitle: "{title}",
-    commitMessage: "Implement #{issue}: {title}",
-    closingKeyword: "closes" as const,
-  }));
+  const { isOwnerFileUnreadableError, loadRepoConventions } = await import("./repo_settings.ts");
+  const conventions = await loadRepoConventions(opts.api, owner, repo, opts.job.defaultBranch, log).catch((err) => {
+    if (isOwnerFileUnreadableError(err)) throw err;
+    return {
+      branchPrefix: "jumi",
+      prTitle: "{title}",
+      commitMessage: "Implement #{issue}: {title}",
+      closingKeyword: "closes" as const,
+    };
+  });
   const pr = await resolveWorkerPullRequest(
     opts.api,
     owner,

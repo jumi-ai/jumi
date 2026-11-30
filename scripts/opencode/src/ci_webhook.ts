@@ -158,7 +158,7 @@ export type CiReviewWebhookDecision =
   | { type: "enqueue"; jobs: Omit<ReviewJob, "delivery" | "receivedAt">[] }
   | { type: "skip"; reason: string };
 
-type ReviewDraftsApi = Pick<IssueApi, "listOpenPulls"> & Partial<Pick<IssueApi, "getRepo" | "getRepoFile">>;
+type ReviewDraftsApi = Pick<IssueApi, "listOpenPulls" | "getRepo"> & Partial<Pick<IssueApi, "getRepoFile">>;
 
 async function resolveReviewDrafts(
   api: ReviewDraftsApi | undefined,
@@ -196,7 +196,7 @@ async function resolveReviewDrafts(
 export async function shouldEnqueueWorkflowJobReview(
   payload: GiteaWorkflowJobPayload,
   policy: WebhookPolicy,
-  api: Pick<IssueApi, "listOpenPulls">,
+  api: Pick<IssueApi, "listOpenPulls" | "getRepo">,
   logger?: (message: string) => void,
   opts?: { reviewDrafts?: boolean }
 ): Promise<CiReviewWebhookDecision> {
@@ -314,7 +314,7 @@ export async function shouldEnqueueSiblingCheckReview(
   rawBody: Uint8Array,
   event: string,
   policy: WebhookPolicy,
-  api: Pick<IssueApi, "listOpenPulls">,
+  api: Pick<IssueApi, "listOpenPulls" | "getRepo">,
   logger?: (message: string) => void,
   opts?: { reviewDrafts?: boolean }
 ): Promise<CiReviewWebhookDecision> {

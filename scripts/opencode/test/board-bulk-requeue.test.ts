@@ -76,6 +76,7 @@ function openForge(heads: Map<number, string>, opts: { closed?: Set<number>; mis
     },
     closePullRequest: async () => undefined,
     reopenPullRequest: async () => undefined,
+    getRepo: async () => ({ default_branch: "main" }),
   };
 }
 
@@ -276,6 +277,7 @@ describe("bulk requeue board", () => {
         if (index === 31) throw new Error("boom");
         return { state: "open", merged: false, head: { sha: headFor(32) } };
       },
+      getRepo: async () => ({ default_branch: "main" }),
       closePullRequest: async () => undefined,
       reopenPullRequest: async () => undefined,
     };
