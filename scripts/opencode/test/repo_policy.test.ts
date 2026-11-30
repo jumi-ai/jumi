@@ -187,6 +187,44 @@ describe("resolveRepoPolicy load-state table", () => {
     expect(empty.followupIgnoreLogins).toEqual(["deploy-bot", "repo-bot"]);
   });
 
+  test("flaky second owner read still denies instead of dropping owner entries", async () => {
+    // `loadRepoSettings` succeeds (first owner read ok) but the resolver's
+    // second owner read flakes (500): fallback must deny (mode off, nobody
+    // trusted) instead of applying the repository file alone, and throw mode
+    // must rethrow the marked owner error. Lookup-error vs missing stay distinct.
+    const boom = new Error("Gitea API GET https://example.invalid/api/v1/repos/o/jumi-config → 500: boom");
+    let ownerGetRepoCalls = 0;
+    const flaky = {
+      getRepo: async (owner: string, repo: string) => {
+        if (repo === "jumi-config") {
+          ownerGetRepoCalls += 1;
+          if (ownerGetRepoCalls > 1) throw boom;
+          return { default_branch: "main" };
+        }
+        return { default_branch: "main" };
+      },
+      getRepoFile: async (owner: string, repo: string) => {
+        if (repo === "jumi-config") return { found: true, content: "trusted_senders: [owner]\n" };
+        return { found: true, content: validYaml() };
+      },
+    };
+    const { isOwnerFileUnreadableError } = await import("../src/repo_settings.ts");
+    const denied = await resolveRepoPolicy({ api: flaky as never, owner: "o", repo: "r", ref: "main" }, deployment, {
+      onUnreadable: "fallback",
+    });
+    expect(denied.status).toBe("unreadable");
+    expect(denied.mode).toBe("off");
+    expect(denied.trustedSenderLogins).toEqual([]);
+    if (denied.load.state === "invalid") expect(denied.load.error).toContain("owner file");
+    else throw new Error("expected deny invalid load");
+    await expect(
+      resolveRepoPolicy({ api: flaky as never, owner: "o2", repo: "r", ref: "main" }, deployment, {
+        onUnreadable: "throw",
+      })
+    ).rejects.toBeDefined();
+    expect(isOwnerFileUnreadableError(boom)).toBe(true);
+  });
+
   test("reuse returns the memoised policy without reading", async () => {
     const api = makeForgeApi({
       getRepoFile: async () => {

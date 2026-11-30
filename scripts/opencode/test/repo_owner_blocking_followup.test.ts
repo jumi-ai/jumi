@@ -440,7 +440,7 @@ describe("owner baselines reach production", () => {
     expect(logs.some((m) => m.includes("invalid"))).toBe(true);
   });
 
-  test("loadOwnerLoginLists: unreadable owner file contributes nothing and is logged", async () => {
+  test("loadOwnerLoginLists: unreadable owner file throws a marked owner error (fail closed)", async () => {
     const api = makeReviewApi({
       getRepo: async () => {
         throw new Error("boom");
@@ -448,8 +448,13 @@ describe("owner baselines reach production", () => {
       getRepoFile: async () => ({ found: false }),
     });
     const logs: string[] = [];
-    const lists = await loadOwnerLoginLists(api, "o", (m) => logs.push(m));
-    expect(lists).toEqual({});
+    const err = await loadOwnerLoginLists(api, "o", (m) => logs.push(m)).then(
+      () => null,
+      (e: unknown) => e as Error
+    );
+    expect(err).not.toBeNull();
+    const { isOwnerFileUnreadableError } = await import("../src/repo_settings.ts");
+    expect(isOwnerFileUnreadableError(err)).toBe(true);
     expect(logs.some((m) => m.includes("unreadable"))).toBe(true);
   });
 

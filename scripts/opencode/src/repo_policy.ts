@@ -93,8 +93,8 @@ function deploymentOnlyPolicy(
 /**
  * Resolve the effective per-repository policy: one `.jumi.yml` read through
  * `loadRepoSettings` plus the owner baselines from `<owner>/jumi-config` when
- * the caller does not supply them (a missing, invalid, or unreadable owner
- * file contributes nothing). Callers keep their own log wording by reading
+ * the caller does not supply them (a missing or invalid owner file contributes
+ * nothing; an unreadable owner file denies, see below). Callers keep their own log wording by reading
  * `status`/`error`. `onUnreadable: "fallback"` returns the deployment-only
  * policy with `status: "unreadable"` — except an owner-file lookup error
  * (forge error resolving/reading `<owner>/jumi-config`, not a 404), which
@@ -131,6 +131,11 @@ export async function resolveRepoPolicy(
   // Single owner-file read serving both the trusted-sender default (HEAD)
   // and the additive baselines (MAIN). Explicit caller lists win for the
   // additive keys; the repository list replaces the owner trusted list.
+  // An unreadable owner snapshot (forge error resolving/reading
+  // `<owner>/jumi-config`, not a 404) throws a marked owner-unreadable error
+  // so the resolver fails closed instead of silently dropping owner entries
+  // (lookup-error vs missing are not conflated): `loadRepoSettings` already
+  // throws for the same failure, and this second read must agree with it.
   const ownerFor = async (load: RepoSettingsLoad): Promise<RepoPolicyOwner | undefined> => {
     const isSelf = ctx.repo.trim().toLowerCase() === "jumi-config";
     if (isSelf) {
@@ -149,11 +154,31 @@ export async function resolveRepoPolicy(
     }
     const repoSetsTrusted = load.state === "valid" && load.trustedSenders !== undefined;
     if (repoSetsTrusted && explicit !== undefined) return { ...explicit, trustedSenders: undefined };
+    const hasFileApi =
+      !!api && typeof (api as unknown as { getRepoFile?: unknown }).getRepoFile === "function";
+    if (!hasFileApi) {
+      if (explicit === undefined) return undefined;
+      return { ...explicit, trustedSenders: undefined };
+    }
     let snapshot: OwnerSnapshot | undefined;
     try {
       snapshot = await resolveOwnerSnapshot(api as never, ctx.owner);
-    } catch {
+    } catch (err) {
+      if (isOwnerFileUnreadableError(err)) throw err;
       snapshot = undefined;
+    }
+    if (snapshot && snapshot.state === "unreadable") {
+      const message = snapshot.error ?? `owner file ".jumi.yml" unreadable for ${ctx.owner}/jumi-config`;
+      const marked = new Error(
+        message.includes("owner file") ? message : `owner file ".jumi.yml" unreadable: ${message}`
+      );
+      try {
+        (marked as unknown as Record<string, unknown>)["__jumiOwnerUnreadable"] = true;
+      } catch {
+        // Non-extensible error objects keep identity; `isOwnerFileUnreadableError`
+        // falls back to message matching via the "owner file" prefix.
+      }
+      throw marked;
     }
     if (!snapshot || snapshot.state !== "valid") {
       if (explicit === undefined) return undefined;
@@ -195,13 +220,26 @@ export async function resolveRepoPolicy(
         };
         return deploymentOnlyPolicy(deny, "unreadable", deployment, message, undefined);
       }
-      return deploymentOnlyPolicy(
-        { state: "missing" },
-        "unreadable",
-        deployment,
-        errorMessage(err),
-        await ownerFor(load)
-      );
+      try {
+        return deploymentOnlyPolicy(
+          { state: "missing" },
+          "unreadable",
+          deployment,
+          errorMessage(err),
+          await ownerFor(load)
+        );
+      } catch (ownerErr) {
+        if (opts.onUnreadable === "throw") throw ownerErr;
+        if (isOwnerFileUnreadableError(ownerErr)) {
+          const message = errorMessage(ownerErr);
+          const deny: RepoSettingsLoad = {
+            state: "invalid",
+            error: message.includes("owner file") ? message : `owner file ".jumi.yml" unreadable: ${message}`,
+          };
+          return deploymentOnlyPolicy(deny, "unreadable", deployment, message, undefined);
+        }
+        throw ownerErr;
+      }
     }
     if (load.state === "invalid") {
       status = "invalid";
@@ -210,7 +248,21 @@ export async function resolveRepoPolicy(
       status = "ok";
     }
   }
-  const owner = await ownerFor(load);
+  let owner: RepoPolicyOwner | undefined;
+  try {
+    owner = await ownerFor(load);
+  } catch (ownerErr) {
+    if (opts.onUnreadable === "throw") throw ownerErr;
+    if (isOwnerFileUnreadableError(ownerErr)) {
+      const message = errorMessage(ownerErr);
+      const deny: RepoSettingsLoad = {
+        state: "invalid",
+        error: message.includes("owner file") ? message : `owner file ".jumi.yml" unreadable: ${message}`,
+      };
+      return deploymentOnlyPolicy(deny, "unreadable", deployment, message, undefined);
+    }
+    throw ownerErr;
+  }
   if (status === "ok") return { load, status, ...deriveRepoPolicy(load, deployment, owner) };
   return deploymentOnlyPolicy(load, status, deployment, error, owner);
 }
