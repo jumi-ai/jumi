@@ -1,5 +1,5 @@
 import { isNotFoundError } from "./forge_errors.ts";
-import { OWNER_CONFIG_REPO } from "./owner_settings.ts";
+import { OWNER_CONFIG_REPO, OWNER_SETTINGS_PATH, parseOwnerSettingsText } from "./owner_settings.ts";
 import {
   effectiveTrustedSenderLogins,
   loadRepoSettings,
@@ -14,10 +14,13 @@ type OwnerTrustFileApi = RepoSettingsFileApi;
  * Load the owner-level `trusted_senders` list from
  * `<owner>/jumi-config` (`.jumi.yml` at the root of that repository's
  * default branch). A missing repository or file, an invalid file, an
- * unreadable file, or a file without the key all mean "no owner list"
+ * unreadable file, a file without the key, or a file containing any
+ * owner-forbidden key (see `OWNER_DISALLOWED_KEYS`) all mean "no owner list"
  * (`undefined`): the owner file is optional and silent. Never throws.
  * An explicitly empty `trusted_senders: []` in either file is invalid,
- * so it also yields no owner list here.
+ * so it also yields no owner list here. The owner parser (not the repository
+ * parser) decides validity, so the trust decision agrees with the
+ * `owner_settings` diagnostic.
  */
 export async function loadOwnerTrustedSenders(
   api: OwnerTrustFileApi | undefined,
@@ -40,21 +43,26 @@ export async function loadOwnerTrustedSenders(
       return undefined;
     }
     if (!ownerRef) return undefined;
-    let load: RepoSettingsLoad;
+    let file: { found: boolean; content?: string };
     try {
-      load = await loadRepoSettings(api, trimmedOwner, OWNER_CONFIG_REPO, ownerRef);
+      const getFile = api.getRepoFile;
+      if (typeof getFile !== "function") return undefined;
+      file = await getFile.call(api, trimmedOwner, OWNER_CONFIG_REPO, OWNER_SETTINGS_PATH, ownerRef);
     } catch (err) {
       if (!isNotFoundError(err))
         log?.(`owner settings unreadable for ${trimmedOwner}/${OWNER_CONFIG_REPO}@${ownerRef}: ${errorMessage(err)}`);
       return undefined;
     }
-    if (load.state !== "valid") {
-      if (load.state === "invalid")
-        log?.(`owner settings invalid for ${trimmedOwner}/${OWNER_CONFIG_REPO}@${ownerRef}: ${load.error}`);
+    if (file.found !== true || typeof file.content !== "string") return undefined;
+    const parsed = parseOwnerSettingsText(file.content);
+    if (!parsed.ok) {
+      log?.(`owner settings invalid for ${trimmedOwner}/${OWNER_CONFIG_REPO}@${ownerRef}: ${parsed.error}`);
       return undefined;
     }
-    if (load.trustedSenders === undefined) return undefined;
-    return [...load.trustedSenders];
+    const trusted = (parsed.settings as { trustedSenders?: unknown }).trustedSenders;
+    if (trusted === undefined) return undefined;
+    if (!Array.isArray(trusted)) return undefined;
+    return [...(trusted as string[])];
   } catch (err) {
     log?.(`owner settings unreadable for ${owner}/${OWNER_CONFIG_REPO}: ${errorMessage(err)}`);
     return undefined;

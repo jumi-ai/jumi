@@ -15,13 +15,20 @@
 import type { RepoSettingsLoad } from "./repo_settings.ts";
 
 /**
- * Repository-file keys the owner file may not set (see #1026). The owner
- * layer itself lands with #1029; until then this list documents the
- * repository-only keys so the owner reader can reject them from day one.
+ * Keys the owner file may not set (see #1026, #1029). `setup`, `verify`,
+ * `conflict_regenerate`, and `review_exclude` describe one codebase, and
  * `additional_trusted_senders` is repository-only: the owner file sets the
- * base list (`trusted_senders`), never the additions.
+ * base list (`trusted_senders`), never the additions. An owner file
+ * containing any of them is invalid. Single source of truth: `owner_settings.ts`
+ * re-exports this list and `parseOwnerSettingsText` rejects every entry.
  */
-export const OWNER_DISALLOWED_KEYS: readonly string[] = ["additional_trusted_senders"];
+export const OWNER_DISALLOWED_KEYS: readonly string[] = [
+  "setup",
+  "verify",
+  "conflict_regenerate",
+  "review_exclude",
+  "additional_trusted_senders",
+];
 
 /** Whether a top-level `.jumi.yml` key is rejected in the owner file. */
 export function isOwnerDisallowedKey(key: string): boolean {

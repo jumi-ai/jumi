@@ -194,6 +194,23 @@ const SCENARIOS: Scenario[] = [
     expectLookups: 0,
   },
   {
+    name: "owner file with forbidden additions key is invalid (write access)",
+    repoYaml: undefined,
+    ownerYaml:
+      yamlList("trusted_senders", ["alice", "bob"]) + yamlList("additional_trusted_senders", ["alice"]),
+    env: undefined,
+    expected: ["dave"],
+    expectLookups: "per-candidate",
+  },
+  {
+    name: "owner file with forbidden setup key is invalid (write access)",
+    repoYaml: undefined,
+    ownerYaml: yamlList("trusted_senders", ["alice"]) + "setup:\n  run: make foo\n",
+    env: undefined,
+    expected: ["dave"],
+    expectLookups: "per-candidate",
+  },
+  {
     name: "case-insensitive matching",
     repoYaml: undefined,
     ownerYaml: yamlList("trusted_senders", ["Alice"]),
