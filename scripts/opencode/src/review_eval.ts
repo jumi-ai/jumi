@@ -1053,7 +1053,10 @@ export async function runReviewEvalCasePi(opts: RunReviewEvalCaseOptions): Promi
             const reasonText = hop.result?.message ?? hop.reason ?? "provider failure";
             const normalized = normalizePiAttemptUsage(hop.result?.usage ?? null);
             if (kind === "quota" || isQuotaText(reasonText)) {
-              const quotaSpend = evalSpendForRun({ usage: hop.result?.usage ?? null });
+              const quotaSpend = evalSpendForRun({
+                usage: hop.result?.usage ?? null,
+                allowanceUsd: hop.result?.allowanceUsd ?? undefined,
+              });
               const stamp = buildPiAttemptStamp({
                 route: resolved,
                 role: "review",
@@ -1085,12 +1088,12 @@ export async function runReviewEvalCasePi(opts: RunReviewEvalCaseOptions): Promi
               kind === "auth-expired" ? "auth-expired" : "provider-failure",
               normalized ?? null,
               "skip",
-              evalAllowanceUsdFrom(hop.result?.usage ?? null)
+              hop.result?.allowanceUsd ?? evalAllowanceUsdFrom(hop.result?.usage ?? null)
             );
           }
           const normalized = normalizePiAttemptUsage(hop.result.usage ?? null);
           piUsage = normalized ?? hop.result.usage ?? null;
-          piAllowance = evalAllowanceUsdFrom(hop.result.usage ?? null) ?? null;
+          piAllowance = hop.result.allowanceUsd ?? evalAllowanceUsdFrom(hop.result.usage ?? null) ?? null;
           piOutcome = hop.result.kind === "ok" ? "ok" : hop.result.kind;
         }
       } catch (err) {

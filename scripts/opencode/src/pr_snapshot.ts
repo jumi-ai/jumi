@@ -23,7 +23,7 @@ import {
   isLeftToAuthor,
   leaveConflictsAuthorReason,
 } from "./ignore_conflicts.ts";
-import { loadOwnerLoginLists } from "./owner_settings.ts";
+import { loadOwnerLoginLists, ownerLoginListsFromSnapshot, type OwnerSnapshot } from "./owner_settings.ts";
 import type { Comment, Pull } from "./ports.ts";
 import type { CloserSnapshot, PrDecisionSnapshot } from "./pr_decision.ts";
 import {
@@ -109,6 +109,7 @@ interface PrSnapshotDeployment {
   followupIgnoreLogins?: readonly string[] | undefined | null;
   trustedSenderLogins?: readonly string[] | undefined | null;
   ignoreConflictsLabel?: string | undefined | null;
+  configRequiredOwners?: readonly string[] | undefined | null;
 }
 
 export interface PrSnapshotOpts {
@@ -140,6 +141,8 @@ export interface PrSnapshot {
   pr: PrSnapshotPr;
   trigger: PrSnapshotTrigger | undefined;
   settings: SettingsSnapshot;
+  /** Owner-level snapshot for `<owner>/jumi-config` (slice 1: logged, not acted on). */
+  ownerSnapshot?: OwnerSnapshot | undefined;
   policy: PrSnapshotPolicy;
   lists: PrSnapshotLists;
   ciGateWait: CiGateWait;
@@ -240,8 +243,24 @@ export async function buildFollowUpSnapshot(opts: PrSnapshotOpts, deps: PrSnapsh
       );
     }
   }
+  // Owner-level snapshot for this decision (slice 1: logged next to the
+  // repository diagnostic, never acted on). Best-effort: never throws and
+  // never changes the decision. One branch lookup plus one content read on
+  // success; fakes without a file-read capability resolve to unreadable
+  // without extra reads so existing single-read tests keep passing.
+  let ownerSnapshot: OwnerSnapshot = { state: "unreadable", error: "no file-read capability" };
+  try {
+    const { resolveOwnerSnapshot } = await import("./owner_settings.ts");
+    ownerSnapshot = await resolveOwnerSnapshot(api, opts.owner, {
+      log,
+      diagExtra: { decision: "follow-up", repo: opts.repo },
+      requiredOwners: opts.deployment.configRequiredOwners ?? [],
+    });
+  } catch (err) {
+    ownerSnapshot = { state: "unreadable", error: errorMessage(err) };
+  }
   const failOpen = failOpenLoadFromSnapshot(settings);
-  const ownerLists = await loadOwnerLoginLists(api, opts.owner, log);
+  const ownerLists = ownerLoginListsFromSnapshot(ownerSnapshot);
   const policy: PrSnapshotPolicy = {
     maxFollowupRounds: effectiveFollowupRounds(opts.deployment.maxFollowupRounds, failOpen),
     maxConflictRounds: effectiveConflictRounds(opts.deployment.maxConflictRounds, failOpen),
@@ -524,6 +543,7 @@ export async function buildFollowUpSnapshot(opts: PrSnapshotOpts, deps: PrSnapsh
     pr: prToSnapshotPr(opts.pr),
     trigger: triggerToSnapshot(opts.job),
     settings,
+    ownerSnapshot,
     policy,
     lists,
     ciGateWait,

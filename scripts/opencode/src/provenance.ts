@@ -1,12 +1,23 @@
 import { RUNNER_AUTH_API_KEY } from "./claude_credentials.ts";
-import type { EngineResult } from "./engine.ts";
-import { thrownChainIndex, thrownRunner } from "./engine.ts";
 import type { ForgeKind } from "./forge.ts";
-import { type NamedRunner, type RunnerStamp, runnerStamp } from "./runners.ts";
+import { mergeContributors, normalizeRunnerStamp, provenanceRunnerKey } from "./provenance_contributors.ts";
+import type { ProvenanceJobLookup, ProvenanceJobState } from "./provenance_review_gate.ts";
+import {
+  chooseIntentForReview,
+  choosePendingIntentForReview,
+  lookupFromIntent,
+  unknownLookup,
+} from "./provenance_review_gate.ts";
+import type { RunnerStamp } from "./runners.ts";
 import type { SqlClient } from "./sql_client.ts";
 
+export { ProvenanceCollector } from "./provenance_collector.ts";
+export { mergeContributors, provenanceRunnerKey } from "./provenance_contributors.ts";
+
+export type { ProvenanceJobLookup, ProvenanceJobState } from "./provenance_review_gate.ts";
+
 type ProvenanceStatus = "known" | "unknown" | "pending" | "failed";
-type IntentStatus = "pending" | "confirmed" | "failed";
+type IntentStatus = "pending" | "confirmed" | "failed" | "abandoned";
 
 interface ProvenanceContributors {
   contributors: RunnerStamp[];
@@ -130,7 +141,7 @@ CREATE TABLE IF NOT EXISTS pr_publication_intents (
   job_key TEXT NOT NULL,
   job_kind TEXT NOT NULL,
   delivery TEXT NOT NULL,
-  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'confirmed', 'failed')),
+  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'confirmed', 'failed', 'abandoned')),
   contributors JSONB NOT NULL DEFAULT '[]',
   publisher JSONB,
   head_sha TEXT NOT NULL DEFAULT '',
@@ -149,175 +160,6 @@ CREATE INDEX IF NOT EXISTS pr_publication_intents_branch_idx
   ON pr_publication_intents (owner, repo, branch);
 `;
 
-export function provenanceRunnerKey(runner: RunnerStamp): string {
-  const level = runner.effort ?? runner.variant ?? "";
-  // The credential is part of the identity: two catalog entries may share
-  // type, model and effort and differ only in billing (subscription token vs
-  // API key), and both must be recorded. The public stamp and the
-  // independence family ignore it (see `independenceIdentityKey`).
-  return `${runner.type}|${runner.model}|${level}|${runner.auth ?? ""}`;
-}
-
-function normalizeRunnerStamp(runner: RunnerStamp): RunnerStamp | undefined {
-  const type = (runner.type ?? "").trim();
-  const model = (runner.model ?? "").trim();
-  if (!type || !model) return undefined;
-  const effort = typeof runner.effort === "string" && runner.effort ? runner.effort : undefined;
-  const variant = typeof runner.variant === "string" && runner.variant ? runner.variant : undefined;
-  const auth = runner.auth === RUNNER_AUTH_API_KEY ? RUNNER_AUTH_API_KEY : undefined;
-  if (effort) return auth ? { type, model, effort, auth } : { type, model, effort };
-  if (variant) return auth ? { type, model, variant, auth } : { type, model, variant };
-  return auth ? { type, model, auth } : { type, model };
-}
-
-export function mergeContributors(existing: RunnerStamp[], incoming: RunnerStamp[]): RunnerStamp[] {
-  const seen = new Set<string>();
-  const out: RunnerStamp[] = [];
-  for (const runner of [...existing, ...incoming]) {
-    const normalized = normalizeRunnerStamp(runner);
-    if (!normalized) continue;
-    const key = provenanceRunnerKey(normalized);
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push(normalized);
-  }
-  return out;
-}
-
-function sameContributor(left: RunnerStamp, right: RunnerStamp): boolean {
-  return (
-    provenanceRunnerKey(normalizeRunnerStamp(left) ?? left) ===
-    provenanceRunnerKey(normalizeRunnerStamp(right) ?? right)
-  );
-}
-
-function runnerStampsFromChain(chain: readonly NamedRunner[], uptoIndex?: number): RunnerStamp[] {
-  const end = uptoIndex == null ? chain.length - 1 : Math.min(uptoIndex, chain.length - 1);
-  const out: RunnerStamp[] = [];
-  for (let i = 0; i <= end; i++) {
-    const entry = chain[i];
-    if (!entry) continue;
-    out.push(runnerStamp(entry));
-  }
-  return out;
-}
-
-function chainIndexForRunner(chain: readonly NamedRunner[], runner: RunnerStamp): number | undefined {
-  const normalized = normalizeRunnerStamp(runner);
-  if (!normalized) return undefined;
-  const want = provenanceRunnerKey(normalized);
-  for (let i = 0; i < chain.length; i++) {
-    const entry = chain[i];
-    if (!entry) continue;
-    if (provenanceRunnerKey(runnerStamp(entry)) === want) return i;
-  }
-  return undefined;
-}
-
-/** Conservative per-job collector: every code-writing runner that ran, plus the actual publisher. */
-export class ProvenanceCollector {
-  private contributors: RunnerStamp[] = [];
-  private publisher: RunnerStamp | undefined;
-
-  constructor(private readonly chain?: readonly NamedRunner[]) {}
-
-  noteRunner(runner: RunnerStamp | undefined, chainIndex?: number): void {
-    if (!runner) return;
-    const normalized = normalizeRunnerStamp(runner);
-    if (!normalized) return;
-    let toAdd: RunnerStamp[];
-    if (this.chain && this.chain.length > 0) {
-      let idx = chainIndex;
-      if (idx == null) idx = chainIndexForRunner(this.chain, normalized);
-      if (idx != null && idx >= 0) {
-        toAdd = runnerStampsFromChain(this.chain, idx);
-      } else {
-        toAdd = [normalized];
-      }
-    } else {
-      toAdd = [normalized];
-    }
-    this.contributors = mergeContributors(this.contributors, toAdd);
-    this.publisher = normalized;
-  }
-
-  /**
-   * Merge an explicit narrowed writer set (clean quota/auth hops excluded).
-   * Used when the engine chain could verify the worktree state; otherwise the
-   * conservative `noteRunner` expansion applies and ambiguity fails closed.
-   */
-  noteContributors(contributors: readonly RunnerStamp[], publisher?: RunnerStamp | null): void {
-    if (contributors.length > 0) {
-      this.contributors = mergeContributors(this.contributors, [...contributors]);
-    }
-    if (publisher) {
-      const normalized = normalizeRunnerStamp(publisher);
-      if (normalized) this.publisher = normalized;
-    } else if (contributors.length > 0) {
-      const last = normalizeRunnerStamp(contributors[contributors.length - 1]!);
-      if (last) this.publisher = last;
-    }
-  }
-
-  noteResult(
-    result: EngineResult,
-    fallback?: { type?: string; model: string; variant?: string; effort?: string }
-  ): void {
-    if (result.contributors && result.contributors.length > 0) {
-      const publisher = result.runner ?? (fallback ? runnerStamp(fallback) : undefined);
-      this.noteContributors(result.contributors, publisher ?? null);
-      // The narrowed list already names the publisher; keep the stamp exact.
-      if (result.runner) {
-        const normalized = normalizeRunnerStamp(result.runner);
-        if (normalized) this.publisher = normalized;
-      } else if (fallback) {
-        const normalized = normalizeRunnerStamp(runnerStamp(fallback));
-        if (normalized) this.publisher = normalized;
-      }
-      return;
-    }
-    const runner = result.runner ?? (fallback ? runnerStamp(fallback) : undefined);
-    this.noteRunner(runner, result.chainIndex);
-  }
-
-  noteError(err: unknown): void {
-    const narrowed = (err as { contributors?: unknown } | null | undefined)?.contributors;
-    if (Array.isArray(narrowed) && narrowed.length > 0) {
-      const stamps: RunnerStamp[] = [];
-      for (const entry of narrowed) {
-        if (!entry || typeof entry !== "object") continue;
-        const rec = entry as { type?: unknown; model?: unknown; variant?: unknown; effort?: unknown; auth?: unknown };
-        if (typeof rec.type !== "string" || typeof rec.model !== "string") continue;
-        const normalized = normalizeRunnerStamp({
-          type: rec.type,
-          model: rec.model,
-          ...(typeof rec.variant === "string" ? { variant: rec.variant } : {}),
-          ...(typeof rec.effort === "string" ? { effort: rec.effort } : {}),
-          ...(rec.auth === RUNNER_AUTH_API_KEY ? { auth: rec.auth } : {}),
-        });
-        if (normalized) stamps.push(normalized);
-      }
-      if (stamps.length > 0) {
-        this.noteContributors(stamps, thrownRunner(err) ?? null);
-        return;
-      }
-    }
-    this.noteRunner(thrownRunner(err), thrownChainIndex(err));
-  }
-
-  getContributors(): RunnerStamp[] {
-    return [...this.contributors];
-  }
-
-  getPublisher(): RunnerStamp | undefined {
-    return this.publisher ? { ...this.publisher } : undefined;
-  }
-
-  isEmpty(): boolean {
-    return this.contributors.length === 0;
-  }
-}
-
 export function normalizeForge(value: string | ForgeKind | undefined): string {
   if (value === "github") return "github";
   return "gitea";
@@ -327,46 +169,31 @@ function normalizeHead(value: string | undefined): string {
   return (value ?? "").trim().toLowerCase();
 }
 
-function unknownLookup(input: {
-  forge: string;
-  owner: string;
-  repo: string;
-  prNumber: number;
-  branch: string;
-  headSha: string;
-}): ProvenanceLookup {
-  return {
-    status: "unknown",
-    forge: input.forge,
-    owner: input.owner,
-    repo: input.repo,
-    prNumber: input.prNumber,
-    branch: input.branch,
-    headSha: input.headSha,
-    contributors: [],
-    publisher: null,
-  };
-}
-
 export interface ProvenanceStore {
   migrate(): Promise<void>;
   ensureIntent(input: EnsureIntentInput): Promise<IntentRecord>;
   setIntentTarget(jobId: number, target: { prNumber?: number; branch?: string }): Promise<void>;
   noteIntentRunners(jobId: number, contributors: RunnerStamp[], publisher?: RunnerStamp | null): Promise<void>;
   markIntentFailed(jobId: number, error: string, headSha?: string): Promise<void>;
+  abandonIntent(jobId: number, reason?: string): Promise<void>;
+  /** Restore an `abandoned` intent to `pending` when its job is requeued for another attempt. No-op otherwise. */
+  rependIntentForRetry(jobId: number): Promise<void>;
   confirmPublication(input: ConfirmPublicationInput): Promise<ProvenanceRecord>;
   getIntent(jobId: number): Promise<IntentRecord | undefined>;
   getByHead(forge: string, owner: string, repo: string, headSha: string): Promise<ProvenanceRecord | undefined>;
   listByPr(forge: string, owner: string, repo: string, prNumber: number): Promise<ProvenanceRecord[]>;
   lookupByHead(forge: string, owner: string, repo: string, headSha: string): Promise<ProvenanceLookup>;
-  lookupForReview(input: {
-    forge: string;
-    owner: string;
-    repo: string;
-    prNumber: number;
-    headSha: string;
-    branch?: string;
-  }): Promise<ProvenanceLookup>;
+  lookupForReview(
+    input: {
+      forge: string;
+      owner: string;
+      repo: string;
+      prNumber: number;
+      headSha: string;
+      branch?: string;
+    },
+    jobLookup?: ProvenanceJobLookup
+  ): Promise<ProvenanceLookup>;
 }
 
 function parseRunnerArray(value: unknown): RunnerStamp[] {
@@ -404,70 +231,16 @@ function parseRunnerObject(value: unknown): RunnerStamp | null {
   );
 }
 
-function intentTargetsReview(
-  intent: IntentRecord,
-  owner: string,
-  repo: string,
-  prNumber: number,
-  branch: string
-): boolean {
-  if (intent.owner !== owner || intent.repo !== repo) return false;
-  if (intent.prNumber !== 0 && intent.prNumber === prNumber) return true;
-  if (intent.branch && branch && intent.branch === branch) return true;
-  return false;
-}
-
-// Earliest pending intent wins; otherwise the earliest failed intent.
-// The choice is the lowest intent id, independent of scan order, with no row
-// cap. Capping before the PR or branch match turns a real failure into unknown.
-function chooseIntentForReview(
-  intents: Iterable<IntentRecord>,
-  owner: string,
-  repo: string,
-  prNumber: number,
-  branch: string
-): IntentRecord | undefined {
-  let pending: IntentRecord | undefined;
-  let failed: IntentRecord | undefined;
-  for (const intent of intents) {
-    if (intent.status !== "pending" && intent.status !== "failed") continue;
-    if (!intentTargetsReview(intent, owner, repo, prNumber, branch)) continue;
-    if (intent.status === "pending") {
-      if (!pending || intent.id < pending.id) pending = intent;
-    } else if (!failed || intent.id < failed.id) {
-      failed = intent;
-    }
-  }
-  return pending ?? failed;
-}
-
-function lookupFromIntent(
-  intent: IntentRecord,
-  status: "pending" | "failed",
-  headSha: string,
-  prNumber: number,
-  branch: string
-): ProvenanceLookup {
-  return {
-    status,
-    forge: intent.forge,
-    owner: intent.owner,
-    repo: intent.repo,
-    prNumber: intent.prNumber || prNumber,
-    branch: intent.branch || branch,
-    headSha,
-    contributors: [...intent.contributors],
-    publisher: intent.publisher,
-    jobId: intent.jobId,
-    jobKey: intent.jobKey,
-  };
-}
-
 export class MemoryProvenanceStore implements ProvenanceStore {
   private nextProvenanceId = 1;
   private nextIntentId = 1;
   private readonly provenance = new Map<string, ProvenanceRecord>();
   private readonly intents = new Map<number, IntentRecord>();
+  private jobLookup?: ProvenanceJobLookup;
+
+  setJobLookup(lookup: ProvenanceJobLookup | undefined): void {
+    this.jobLookup = lookup;
+  }
 
   async migrate(): Promise<void> {}
 
@@ -522,10 +295,27 @@ export class MemoryProvenanceStore implements ProvenanceStore {
   async markIntentFailed(jobId: number, error: string, headSha?: string): Promise<void> {
     const intent = this.intents.get(jobId);
     if (!intent) return;
-    if (intent.status === "confirmed") return;
+    if (intent.status === "confirmed" || intent.status === "abandoned") return;
     intent.status = "failed";
     intent.error = error.slice(0, 2000);
     if (headSha) intent.headSha = normalizeHead(headSha);
+    intent.updatedAt = Date.now();
+  }
+
+  async abandonIntent(jobId: number, reason?: string): Promise<void> {
+    const intent = this.intents.get(jobId);
+    if (!intent) return;
+    if (intent.status !== "pending") return;
+    intent.status = "abandoned";
+    if (reason) intent.error = reason.slice(0, 2000);
+    intent.updatedAt = Date.now();
+  }
+
+  async rependIntentForRetry(jobId: number): Promise<void> {
+    const intent = this.intents.get(jobId);
+    if (!intent) return;
+    if (intent.status !== "abandoned") return;
+    intent.status = "pending";
     intent.updatedAt = Date.now();
   }
 
@@ -637,14 +427,17 @@ export class MemoryProvenanceStore implements ProvenanceStore {
     return unknownLookup({ forge: norm, owner, repo, prNumber: 0, branch: "", headSha: head });
   }
 
-  async lookupForReview(input: {
-    forge: string;
-    owner: string;
-    repo: string;
-    prNumber: number;
-    headSha: string;
-    branch?: string;
-  }): Promise<ProvenanceLookup> {
+  async lookupForReview(
+    input: {
+      forge: string;
+      owner: string;
+      repo: string;
+      prNumber: number;
+      headSha: string;
+      branch?: string;
+    },
+    jobLookup?: ProvenanceJobLookup
+  ): Promise<ProvenanceLookup> {
     const norm = normalizeForge(input.forge);
     const head = normalizeHead(input.headSha);
     const branch = input.branch ?? "";
@@ -664,8 +457,21 @@ export class MemoryProvenanceStore implements ProvenanceStore {
         jobKey: known.jobKey,
       };
     }
+    const effectiveLookup = jobLookup ?? this.jobLookup;
+    const pending = await choosePendingIntentForReview(
+      [...this.intents.values()],
+      input.owner,
+      input.repo,
+      input.prNumber,
+      branch,
+      head,
+      effectiveLookup
+    );
+    if (pending) {
+      return lookupFromIntent(pending, "pending", head, input.prNumber, branch);
+    }
     const chosen = chooseIntentForReview(this.intents.values(), input.owner, input.repo, input.prNumber, branch);
-    if (chosen && (chosen.status === "pending" || chosen.status === "failed")) {
+    if (chosen && chosen.status === "failed") {
       return lookupFromIntent(chosen, chosen.status, head, input.prNumber, branch);
     }
     return unknownLookup({
@@ -796,6 +602,8 @@ function mapProvenanceRow(row: ProvenanceRow): ProvenanceRecord {
 
 function mapIntentRow(row: IntentRow): IntentRecord {
   const status = str(row.status);
+  const mapped: IntentStatus =
+    status === "confirmed" || status === "failed" || status === "abandoned" ? status : "pending";
   return {
     id: num(row.id),
     forge: str(row.forge) || "gitea",
@@ -808,7 +616,7 @@ function mapIntentRow(row: IntentRow): IntentRecord {
     jobKey: str(row.job_key),
     jobKind: str(row.job_kind),
     delivery: str(row.delivery),
-    status: status === "confirmed" || status === "failed" ? status : "pending",
+    status: mapped,
     contributors: parseContributorsJson(row.contributors),
     publisher: parsePublisherJson(row.publisher),
     headSha: str(row.head_sha),
@@ -818,11 +626,43 @@ function mapIntentRow(row: IntentRow): IntentRecord {
   };
 }
 
+/**
+ * Idempotent widening for live databases: existing pr_publication_intents
+ * tables keep the old CHECK without `abandoned` because CREATE TABLE IF NOT
+ * EXISTS is a no-op. Dropping by the deterministic auto-name and re-adding
+ * is safe to rerun; fresh tables just recreate the same check. Shared by
+ * PgProvenanceStore.migrate() (tests) and PgReviewJobStore.migrate() (the
+ * production ledger migration) so both paths widen the constraint.
+ */
+export async function widenPublicationIntentsStatusCheck(sql: Pick<SqlClient, "unsafe">): Promise<void> {
+  try {
+    await sql.unsafe(
+      `ALTER TABLE pr_publication_intents DROP CONSTRAINT IF EXISTS pr_publication_intents_status_check`
+    );
+  } catch {
+    // Best-effort: an old server without IF EXISTS still gets the add below.
+  }
+  try {
+    await sql.unsafe(
+      `ALTER TABLE pr_publication_intents ADD CONSTRAINT pr_publication_intents_status_check CHECK (status IN ('pending', 'confirmed', 'failed', 'abandoned'))`
+    );
+  } catch {
+    // Concurrent migrates or an already-widened table: the CHECK is present.
+  }
+}
+
 export class PgProvenanceStore implements ProvenanceStore {
+  private jobLookup?: ProvenanceJobLookup;
+
   constructor(private readonly sql: SqlClient) {}
+
+  setJobLookup(lookup: ProvenanceJobLookup | undefined): void {
+    this.jobLookup = lookup;
+  }
 
   async migrate(): Promise<void> {
     await this.sql.unsafe(PROVENANCE_SCHEMA_SQL);
+    await widenPublicationIntentsStatusCheck(this.sql);
   }
 
   async ensureIntent(input: EnsureIntentInput): Promise<IntentRecord> {
@@ -897,6 +737,24 @@ export class PgProvenanceStore implements ProvenanceStore {
         [jobId, error.slice(0, 2000)]
       );
     }
+  }
+
+  async abandonIntent(jobId: number, reason?: string): Promise<void> {
+    await this.sql.unsafe(
+      `UPDATE pr_publication_intents
+       SET status = 'abandoned', error = COALESCE($2, error), updated_at = NOW()
+       WHERE job_id = $1 AND status = 'pending'`,
+      [jobId, reason ? reason.slice(0, 2000) : null]
+    );
+  }
+
+  async rependIntentForRetry(jobId: number): Promise<void> {
+    await this.sql.unsafe(
+      `UPDATE pr_publication_intents
+       SET status = 'pending', updated_at = NOW()
+       WHERE job_id = $1 AND status = 'abandoned'`,
+      [jobId]
+    );
   }
 
   async confirmPublication(input: ConfirmPublicationInput): Promise<ProvenanceRecord> {
@@ -1086,14 +944,17 @@ export class PgProvenanceStore implements ProvenanceStore {
     return unknownLookup({ forge: norm, owner, repo, prNumber: 0, branch: "", headSha: head });
   }
 
-  async lookupForReview(input: {
-    forge: string;
-    owner: string;
-    repo: string;
-    prNumber: number;
-    headSha: string;
-    branch?: string;
-  }): Promise<ProvenanceLookup> {
+  async lookupForReview(
+    input: {
+      forge: string;
+      owner: string;
+      repo: string;
+      prNumber: number;
+      headSha: string;
+      branch?: string;
+    },
+    jobLookup?: ProvenanceJobLookup
+  ): Promise<ProvenanceLookup> {
     const norm = normalizeForge(input.forge);
     const head = normalizeHead(input.headSha);
     const branch = input.branch ?? "";
@@ -1121,8 +982,22 @@ export class PgProvenanceStore implements ProvenanceStore {
         [input.owner, input.repo]
       )
     );
-    const chosen = chooseIntentForReview(intents.map(mapIntentRow), input.owner, input.repo, input.prNumber, branch);
-    if (chosen && (chosen.status === "pending" || chosen.status === "failed")) {
+    const mapped = intents.map(mapIntentRow);
+    const effectiveLookup = jobLookup ?? this.jobLookup ?? (async (jobId: number) => this.jobStateForReview(jobId));
+    const pending = await choosePendingIntentForReview(
+      mapped,
+      input.owner,
+      input.repo,
+      input.prNumber,
+      branch,
+      head,
+      effectiveLookup
+    );
+    if (pending) {
+      return lookupFromIntent(pending, "pending", head, input.prNumber, branch);
+    }
+    const chosen = chooseIntentForReview(mapped, input.owner, input.repo, input.prNumber, branch);
+    if (chosen && chosen.status === "failed") {
       return lookupFromIntent(chosen, chosen.status, head, input.prNumber, branch);
     }
     return unknownLookup({
@@ -1133,5 +1008,22 @@ export class PgProvenanceStore implements ProvenanceStore {
       branch,
       headSha: head,
     });
+  }
+
+  private async jobStateForReview(jobId: number): Promise<ProvenanceJobState | undefined> {
+    try {
+      const rows = asRows<{ state: unknown; head_sha: unknown }>(
+        await this.sql.unsafe(`SELECT state, head_sha FROM review_jobs WHERE id = $1`, [jobId])
+      );
+      const row = rows[0];
+      if (!row) return undefined;
+      const state = str(row.state);
+      if (!state) return undefined;
+      const headSha = row.head_sha == null ? undefined : str(row.head_sha);
+      return headSha ? { state, headSha } : { state };
+    } catch {
+      // Fail closed: an unreadable ledger keeps the pending refusal.
+      return { state: "leased" };
+    }
   }
 }

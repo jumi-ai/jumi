@@ -354,7 +354,7 @@ export async function settleFollowUpHold(opts: SettleFollowUpHoldOpts): Promise<
         load,
         ownerLists.blockingQuestionAuthors
       );
-      effectiveTrusted = effectiveTrustedSenderLogins(opts.deploymentTrusted, load);
+      effectiveTrusted = effectiveTrustedSenderLogins(opts.deploymentTrusted, load, { log });
       effectiveIgnore = effectiveFollowupIgnoreLogins(opts.deploymentIgnore, load, ownerLists.followupIgnoreLogins);
     } catch (err) {
       log(

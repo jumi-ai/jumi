@@ -90,7 +90,7 @@ export async function tryReleaseMaintainerHold(opts: {
     (): { state: "no-branch" } => ({ state: "no-branch" })
   );
   const trustLoad = failOpenLoadFromSnapshot(trustSnapshot);
-  const effectiveTrusted = effectiveTrustedSenderLogins(opts.trustedSenderLogins, trustLoad);
+  const effectiveTrusted = effectiveTrustedSenderLogins(opts.trustedSenderLogins, trustLoad, { log });
   const trusted = await senderCanSteer(api, opts.owner, opts.repo, opts.senderLogin, effectiveTrusted);
   if (!trusted) {
     return {
