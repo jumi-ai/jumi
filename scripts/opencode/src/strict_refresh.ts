@@ -389,14 +389,8 @@ async function strictIgnoreLabel(
           repoPolicy.load.state === "invalid" &&
           repoPolicy.load.error.includes("owner file")
         ) {
-          const marked = new Error(repoPolicy.load.error);
-          try {
-            (marked as unknown as Record<string, unknown>)["__jumiOwnerUnreadable"] = true;
-          } catch {
-            // Non-extensible error objects keep identity; the "owner file"
-            // prefix keeps the deny visible in logs.
-          }
-          throw marked;
+          const { ownerUnreadableError } = await import("./repo_settings.ts");
+          throw ownerUnreadableError(repoPolicy.load.error);
         }
         label = repoPolicy.ignoreConflictsLabel;
       }

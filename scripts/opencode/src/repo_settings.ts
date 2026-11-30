@@ -18,7 +18,13 @@
 
 import { logDiagnostic } from "./diagnostics.ts";
 import { isPiHarnessMode } from "./harness_mode.ts";
-import { isOwnerFileUnreadableError, loadRepoSettings, type RepoSettingsFileApi } from "./repo_settings_owner.ts";
+import {
+  isOwnerFileUnreadableError,
+  loadRepoSettings,
+  markOwnerFileUnreadable,
+  ownerUnreadableError,
+  type RepoSettingsFileApi,
+} from "./repo_settings_owner.ts";
 import { REPO_SETTINGS_PATH, type RepoSettingsLoad } from "./repo_settings_registry.ts";
 import {
   type CiGateWait,
@@ -43,6 +49,8 @@ export {
   isOwnerFileUnreadableError,
   isRepoUnreadableMergedLoad,
   loadRepoSettings,
+  markOwnerFileUnreadable,
+  ownerUnreadableError,
   parseAndMergeOwnerRepoTexts,
   type RepoSettingsFileApi,
 } from "./repo_settings_owner.ts";

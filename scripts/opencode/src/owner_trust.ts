@@ -4,24 +4,13 @@ import {
   effectiveTrustedSenderLogins,
   isOwnerFileUnreadableError,
   loadRepoSettings,
+  markOwnerFileUnreadable,
   type RepoSettingsFileApi,
   type RepoSettingsLoad,
 } from "./repo_settings.ts";
 import { errorMessage } from "./util/error.ts";
 
 type OwnerTrustFileApi = RepoSettingsFileApi;
-
-/** Marker matching `repo_settings_owner.ts`: tags a forge throw from the owner-file read. */
-const OWNER_UNREADABLE_MARKER = "__jumiOwnerUnreadable";
-
-function markOwnerUnreadable<T>(err: T): T {
-  try {
-    (err as unknown as Record<string, unknown>)[OWNER_UNREADABLE_MARKER] = true;
-  } catch {
-    // Non-extensible error objects keep identity; callers fall back to `isOwnerFileUnreadableError`.
-  }
-  return err;
-}
 
 /**
  * Load the owner-level `trusted_senders` list from
@@ -55,7 +44,7 @@ export async function loadOwnerTrustedSenders(
     } catch (err) {
       if (isNotFoundError(err)) return undefined;
       log?.(`owner settings unreadable for ${trimmedOwner}/${OWNER_CONFIG_REPO}: ${errorMessage(err)}`);
-      throw markOwnerUnreadable(err);
+      throw markOwnerFileUnreadable(err);
     }
     if (!ownerRef) return undefined;
     let file: { found: boolean; content?: string };
@@ -66,7 +55,7 @@ export async function loadOwnerTrustedSenders(
     } catch (err) {
       if (isNotFoundError(err)) return undefined;
       log?.(`owner settings unreadable for ${trimmedOwner}/${OWNER_CONFIG_REPO}@${ownerRef}: ${errorMessage(err)}`);
-      throw markOwnerUnreadable(err);
+      throw markOwnerFileUnreadable(err);
     }
     if (file.found !== true || typeof file.content !== "string") return undefined;
     const parsed = parseOwnerSettingsText(file.content);

@@ -52,6 +52,16 @@ function markOwnerUnreadable<T>(err: T): T {
   return err;
 }
 
+/** Shared fail-closed marker for owner-file lookup errors (see `isOwnerFileUnreadableError`). */
+export function markOwnerFileUnreadable<T>(err: T): T {
+  return markOwnerUnreadable(err);
+}
+
+/** Wrap an owner-named message as a marked owner-unreadable error for fail-closed readers. */
+export function ownerUnreadableError(message: string): Error {
+  return markOwnerUnreadable(new Error(message));
+}
+
 /**
  * Repository-only keys live in `OWNER_DISALLOWED_KEYS`
  * (`repo_settings_trust.ts`, the documented single source of truth): read
