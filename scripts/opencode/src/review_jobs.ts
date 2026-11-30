@@ -42,6 +42,7 @@ import type { EnqueueResult } from "./queue.ts";
 import { isQuotaWaitMarker } from "./quota.ts";
 import { canonicalKickCoords, type RequeueForgeSnapshot, requeueForgeRefusal } from "./requeue_gate.ts";
 import { BODY_ONLY_REVIEW_ACTION, isTerminalSkipReason, type PersistReviewResult, reviewJobKey } from "./review.ts";
+import { isConflictLookupRetryMarker, isConflictWaitMarker } from "./review_conflict.ts";
 import type { NewReviewFindingRow, ReviewFindingTotalsRow } from "./review_findings.ts";
 import type { ReviewSuggestionCounts, ReviewSuggestionTotalsRow } from "./review_suggestions.ts";
 import type { ReviewRecord } from "./review_verdict_store.ts";
@@ -1162,7 +1163,7 @@ function roleGateStatusFromMs(input: {
   };
 }
 
-const BACKOFF_ERROR_PREDICATE = `(error IS NULL OR error LIKE 'infra-retry:%' OR error LIKE 'quota-wait:%' OR error LIKE '${GITHUB_RATE_LIMIT_WAIT_PREFIX}%' OR error LIKE 'ci-lookup-retry:%' OR error LIKE 'ci-wait-pending:%' OR error LIKE 'ci-wait-absent:%' OR error LIKE 'strict-refresh-wait:%')`;
+const BACKOFF_ERROR_PREDICATE = `(error IS NULL OR error LIKE 'infra-retry:%' OR error LIKE 'quota-wait:%' OR error LIKE '${GITHUB_RATE_LIMIT_WAIT_PREFIX}%' OR error LIKE 'ci-lookup-retry:%' OR error LIKE 'ci-wait-pending:%' OR error LIKE 'ci-wait-absent:%' OR error LIKE 'strict-refresh-wait:%' OR error LIKE 'conflict-wait:%' OR error LIKE 'conflict-lookup-retry:%')`;
 
 function isBackoffMarker(error: string | null | undefined): boolean {
   return (
@@ -1171,7 +1172,9 @@ function isBackoffMarker(error: string | null | undefined): boolean {
     isGithubRateLimitWaitMarker(error) ||
     isCiLookupRetryMarker(error) ||
     isCiWaitMarker(error) ||
-    isStrictRefreshWaitMarker(error)
+    isStrictRefreshWaitMarker(error) ||
+    isConflictWaitMarker(error) ||
+    isConflictLookupRetryMarker(error)
   );
 }
 
@@ -1563,7 +1566,7 @@ export class MemoryReviewJobStore implements ReviewJobStore {
     this.provenance.setJobLookup((jobId) => {
       const row = this.rows.find((candidate) => candidate.id === jobId);
       if (!row) return undefined;
-      return { state: row.state, headSha: row.headSha };
+      return { state: row.state, headSha: row.headSha, reason: row.resultReason };
     });
   }
 
@@ -1682,18 +1685,26 @@ export class MemoryReviewJobStore implements ReviewJobStore {
         for (const row of sameKey) {
           if (row.state === "leased") row.rewakeRequested = true;
           if (row.state !== "queued") continue;
-          if (isCiWaitMarker(row.error) || isStrictRefreshWaitMarker(row.error)) {
+          if (
+            isCiWaitMarker(row.error) ||
+            isStrictRefreshWaitMarker(row.error) ||
+            isConflictWaitMarker(row.error) ||
+            isConflictLookupRetryMarker(row.error)
+          ) {
             if (wantsWait) {
-              // Still waiting (e.g. duplicate PR webhook while CI pending or a
-              // strict refresh still queued): refresh the wait instead of
-              // promoting.
+              // Still waiting (e.g. duplicate PR webhook while CI pending, a
+              // strict refresh still queued, or a conflict still present):
+              // refresh the wait instead of promoting. A conflict-to-CI
+              // transition replaces the marker so the CI gate owns the head.
               row.leasedUntil = waitUntil;
               row.error = waitMarker;
               row.updatedAt = now;
             } else {
               // Wake for the same head: make it dispatchable. A strict-refresh
               // failure/cancel promotes the parked head so the review does not
-              // stay stuck waiting for an update that will not land.
+              // stay stuck waiting for an update that will not land. A
+              // target-only push that clears a conflict promotes the same way
+              // even though the head SHA is unchanged.
               row.leasedUntil = null;
               row.error = null;
               row.updatedAt = now;
@@ -4888,20 +4899,20 @@ export class PgReviewJobStore implements ReviewJobStore {
              SET rewake_requested = CASE WHEN state = 'leased' THEN TRUE ELSE rewake_requested END,
                  leased_until = CASE
                    WHEN state = 'queued' AND leased_until > NOW()
-                     AND (error LIKE 'ci-lookup-retry:%' OR error LIKE 'ci-wait-pending:%' OR error LIKE 'ci-wait-absent:%' OR error LIKE 'strict-refresh-wait:%')
+                     AND (error LIKE 'ci-lookup-retry:%' OR error LIKE 'ci-wait-pending:%' OR error LIKE 'ci-wait-absent:%' OR error LIKE 'strict-refresh-wait:%' OR error LIKE 'conflict-wait:%' OR error LIKE 'conflict-lookup-retry:%')
                    THEN NULL
                    ELSE leased_until
                  END,
                  error = CASE
                    WHEN state = 'queued' AND leased_until > NOW()
-                     AND (error LIKE 'ci-wait-pending:%' OR error LIKE 'ci-wait-absent:%' OR error LIKE 'strict-refresh-wait:%')
+                     AND (error LIKE 'ci-wait-pending:%' OR error LIKE 'ci-wait-absent:%' OR error LIKE 'strict-refresh-wait:%' OR error LIKE 'conflict-wait:%' OR error LIKE 'conflict-lookup-retry:%')
                    THEN NULL
                    ELSE error
                  END,
                  updated_at = NOW()
              WHERE job_key = $1
                AND (state = 'leased' OR (state = 'queued' AND leased_until > NOW()
-                 AND (error LIKE 'ci-lookup-retry:%' OR error LIKE 'ci-wait-pending:%' OR error LIKE 'ci-wait-absent:%' OR error LIKE 'strict-refresh-wait:%')))`,
+                 AND (error LIKE 'ci-lookup-retry:%' OR error LIKE 'ci-wait-pending:%' OR error LIKE 'ci-wait-absent:%' OR error LIKE 'strict-refresh-wait:%' OR error LIKE 'conflict-wait:%' OR error LIKE 'conflict-lookup-retry:%')))`,
             [key]
           );
         }

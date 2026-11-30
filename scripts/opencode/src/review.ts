@@ -39,6 +39,7 @@ import {
   resolveIndependentReviewers,
 } from "./independent_review.ts";
 import { isInfraFailure } from "./infra.ts";
+import { loadOwnerLoginLists } from "./owner_login_lists.ts";
 import { resolvePermissions } from "./permissions.ts";
 import type { PiAttemptStamp } from "./pi_attempt.ts";
 import type {
@@ -81,7 +82,6 @@ import {
   compileReviewExcludePatterns,
   effectiveReviewBudget,
   effectiveSuggestionCap,
-  effectiveTrustedSenderLogins,
   isMaintainerQuestionsHoldEnabled,
   isReviewCarryEnabled,
   isReviewDraftsEnabled,
@@ -268,6 +268,10 @@ export interface ReviewOptions {
   provenance?: ProvenanceStore;
   /** Forge kind for the provenance lookup. Defaults to `gitea`; shared parent behavior for both forges. */
   forgeKind?: string;
+  /** Heal stranded intents: true when the job ended without publishing. Unset keeps the store join. */
+  provenanceNoPublishTerminal?: (jobId: number) => boolean | Promise<boolean>;
+  /** Fallback for pre-fix merge-only pushes: true when the job ended with a push. Unset keeps the store join. */
+  provenanceSucceededPush?: (jobId: number) => boolean | Promise<boolean>;
   remainingLeaseMs?: () => number | Promise<number>;
   extendLease?: () => Promise<boolean>;
   workspace: string;
@@ -1232,7 +1236,16 @@ function activeReviewChain(
 }
 
 async function resolveProvenanceForReview(
-  opts: Pick<ReviewOptions, "provenance" | "forgeKind" | "owner" | "repo" | "prNumber">,
+  opts: Pick<
+    ReviewOptions,
+    | "provenance"
+    | "forgeKind"
+    | "owner"
+    | "repo"
+    | "prNumber"
+    | "provenanceNoPublishTerminal"
+    | "provenanceSucceededPush"
+  >,
   pr: Pull,
   headSha: string
 ): Promise<ProvenanceLookup> {
@@ -1240,14 +1253,42 @@ async function resolveProvenanceForReview(
     throw new Error(provenanceLookupFailureReason(headSha, "provenance store unavailable"));
   }
   const forge = forgeCapabilities(opts.forgeKind).kind;
-  return opts.provenance.lookupForReview({
-    forge,
-    owner: opts.owner,
-    repo: opts.repo,
-    prNumber: opts.prNumber,
-    headSha,
-    branch: pr.head.ref,
-  });
+  const hasHealing = Boolean(opts.provenanceNoPublishTerminal || opts.provenanceSucceededPush);
+  const jobLookup = hasHealing
+    ? async (jobId: number) => {
+        try {
+          if (opts.provenanceNoPublishTerminal && (await opts.provenanceNoPublishTerminal(jobId))) {
+            return { state: "skipped" as const };
+          }
+        } catch {
+          // Fail closed: keep the pending intent when the verdict is unreadable.
+        }
+        try {
+          if (opts.provenanceSucceededPush && (await opts.provenanceSucceededPush(jobId))) {
+            // Merge-only pushes that landed without confirming published
+            // something, but the head carries no new model author. Marking
+            // the job as started on the reviewed head keeps the stale pending
+            // intent from explaining it, so the review falls through to the
+            // ordinary chain (unknown) instead of refusing as pending.
+            return { state: "succeeded" as const, headSha };
+          }
+        } catch {
+          // Fail closed.
+        }
+        return undefined;
+      }
+    : undefined;
+  return opts.provenance.lookupForReview(
+    {
+      forge,
+      owner: opts.owner,
+      repo: opts.repo,
+      prNumber: opts.prNumber,
+      headSha,
+      branch: pr.head.ref,
+    },
+    jobLookup
+  );
 }
 
 function prepareFiles(
@@ -1676,26 +1717,28 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
   let blockingQuestionAuthors = opts.blockingQuestionAuthors;
   let suggestionCap = MAX_SUGGESTION_FINDINGS;
   let settingsForHold: RepoSettingsLoad | undefined;
+  let holdTrusted: readonly string[] | undefined;
   try {
     const repoInfo = await forgeApi.getRepo(opts.owner, opts.repo);
     const defaultBranch = repoInfo.default_branch?.trim() ? repoInfo.default_branch : "";
     if (defaultBranch) {
+      const ownerLists = await loadOwnerLoginLists(forgeApi, opts.owner, log);
       blockingQuestionAuthors = await loadEffectiveBlockingQuestionAuthors(
         forgeApi,
         opts.owner,
         opts.repo,
         defaultBranch,
         opts.blockingQuestionAuthors,
-        log
+        { ownerLogins: ownerLists.blockingQuestionAuthors, log }
       );
       try {
-        const settingsLoad = (
-          await resolveRepoPolicy(
-            { api: forgeApi, owner: opts.owner, repo: opts.repo, ref: defaultBranch },
-            fallbackPolicyDeployment(),
-            { onUnreadable: "throw" }
-          )
-        ).load;
+        const holdPolicy = await resolveRepoPolicy(
+          { api: forgeApi, owner: opts.owner, repo: opts.repo, ref: defaultBranch },
+          fallbackPolicyDeployment({ trustedSenderLogins: opts.trustedSenderLogins }),
+          { onUnreadable: "throw" }
+        );
+        const settingsLoad = holdPolicy.load;
+        holdTrusted = holdPolicy.trustedSenderLogins;
         settingsForHold = settingsLoad;
         if (settingsLoad.state === "valid") {
           suggestionCap = effectiveSuggestionCap(settingsLoad, MAX_SUGGESTION_FINDINGS);
@@ -1766,6 +1809,15 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
     await postReviewStatus(forgeApi, opts.owner, opts.repo, opts.expectedHeadSha, state, description, pr.html_url);
     return result;
   }
+  // Merge-conflict deferral (jumi#1099): shared admission backstop. A
+  // confirmed conflict never reaches the model even when CI is green.
+  if (pr.mergeable === false) {
+    const { MERGE_CONFLICT_WAIT_REASON } = await import("./review_conflict.ts");
+    const result: ReviewResult = { status: "skipped", reason: MERGE_CONFLICT_WAIT_REASON };
+    const { state, description } = statusForResult(result);
+    await postReviewStatus(forgeApi, opts.owner, opts.repo, opts.expectedHeadSha, state, description, pr.html_url);
+    return result;
+  }
 
   // A pull that changes the repository settings file to an invalid file
   // fails the review check with the parser's error, and a valid head file
@@ -1796,6 +1848,15 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
     return { status: "skipped", reason: settingsFailure };
   }
 
+  {
+    const { isConflictLookupRetryMarker, isConflictWaitMarker } = await import("./review_conflict.ts");
+    // A stale conflict park must never become a forge status or block the
+    // reconciled review: the live `mergeable` check above already owns the
+    // verdict, so ignore the marker and run the reconciled head.
+    if (opts.error && (isConflictWaitMarker(opts.error) || isConflictLookupRetryMarker(opts.error))) {
+      opts.error = null;
+    }
+  }
   if (opts.error && !opts.resultMarkdown) {
     // Internal CI wait/retry markers must never become a forge status
     // description. A leaked `ci-wait-*` / `ci-lookup-retry:*` marker would
@@ -2122,7 +2183,7 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
       const hasAuto = hasAutomergeLabel(prLabels, names.automergeLabel);
       if (!hasNo) {
         if (hasAuto) {
-          const effectiveTrusted = effectiveTrustedSenderLogins(opts.trustedSenderLogins, settingsForHold);
+          const effectiveTrusted = holdTrusted;
           const closerForLabel = extractWorkingIssueNumber(pr) ?? pr.number;
           const verdict = await isAutomergeLabelAdmitted({
             api: forgeApi,
@@ -2973,13 +3034,14 @@ export async function reviewPullRequest(opts: ReviewOptions): Promise<ReviewResu
       commits: recentHistory?.commits.length ?? 0,
     });
 
+    const ownerLists = await loadOwnerLoginLists(forgeApi, opts.owner, log);
     const effectiveBlockingAuthors = await loadEffectiveBlockingQuestionAuthors(
       forgeApi,
       opts.owner,
       opts.repo,
       repoInfo.default_branch?.trim() ? repoInfo.default_branch : "",
       opts.blockingQuestionAuthors,
-      log
+      { ownerLogins: ownerLists.blockingQuestionAuthors, log }
     );
 
     // Base-branch instructions and skills. The head never configures its

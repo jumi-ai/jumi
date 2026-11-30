@@ -22,6 +22,18 @@ invalid instead of being dropped. An explicitly empty `allowed_runners`, `truste
 list is invalid (no runner could work on the repository, or no sender could start work,
 so use `mode: off` or `mode: review-only` instead; an empty `additional_trusted_senders` adds nothing, so omit the key). A missing file is normal and silent.
 
+## Owner file
+
+For a repository `<owner>/<repo>`, the owner file is `.jumi.yml` at the root of the
+default branch of `<owner>/jumi-config`, read the same way as the repository file (same
+format, same parser, same key names; never from a pull request head). The file is
+optional: a missing repository or file, an unreadable file, or an invalid file means
+"no owner list", silent except that invalid and unreadable files are logged where the
+decision already logs. The owner file never removes anything: for
+`blocking_question_authors` and `followup_ignore_logins` its list unions with the
+deployer and repository lists (whole logins, case-insensitive, duplicates folded); an
+empty owner list adds nothing.
+
 ## Key table
 
 Types are what the parser enforces; a value of any other type invalidates the whole
@@ -35,7 +47,7 @@ file. "Deployer setting" is the environment / deployment value the key combines 
 | `automerge` | boolean | `false` (off) | `true` lets Jumi schedule the forge's native auto-merge on pull requests it opens, once every other gate passes | Both switches: the deployment (`JUMI_AUTOMERGE_ENABLED` on, and deprecated `JUMI_AUTOMERGE_REPOS` when set must allow the repository) **and** this key must be `true` — unless a per-PR override label decides (see below). Either one alone schedules nothing |
 | `automerge_label` | non-blank string | `automerge` | Name of the per-PR label that opts one Jumi PR into auto-merge, even when `automerge` is `false` or absent. Matches case-insensitively. A blank, non-string, or identical (case-insensitive) pair with `no_automerge_label` makes the whole file invalid; hyphen/camel spellings are unknown keys rejected with the usual "did you mean" error | The label only counts when the person who added it passes the same sender check a handover needs (`TRUSTED_SENDER_LOGINS` when set, write access otherwise). Jumi copies the label from the worked issue onto the PR at open time, then the PR's labels decide; label history that cannot be read fails closed |
 | `automerge_method` | one of `"merge"`, `"squash"`, `"rebase"`, `"rebase-merge"`, `"fast-forward-only"` | today's method (first allowed on GitHub, default style on Gitea) | Merge method Jumi schedules with, on the first schedule and the restore/re-arm path. `merge`, `squash`, `rebase` work on both forges; `rebase-merge` and `fast-forward-only` are Gitea-only. A non-string or unknown value makes the whole file invalid; `automerge-method` / `automergeMethod` are unknown keys rejected with the usual "did you mean" error. The method must be one the repository allows (GitHub: `allow_merge_commit` / `allow_squash_merge` / `allow_rebase_merge`; Gitea: `allow_merge_commits` / `allow_squash_merge` / `allow_rebase` / `allow_rebase_explicit` / `allow_fast_forward_only_merge`): when the repository does not allow it, or a Gitea-only value is set on GitHub, Jumi schedules nothing and leaves one note saying the repository does not allow `<method>` merges. An unknown allow flag (older forge, fakes) trusts the setting | No deployer setting |
-| `blocking_question_authors` | list of logins | `[]` (none) | Names PR authors whose open `❓` questions block the review status: a review whose only findings are `❓` posts `failure` with `N open questions` instead of `success`, so required-check auto-merge waits. Logins match whole, case-insensitive; a blank or non-string entry makes the whole file invalid (`"blocking_question_authors" must not contain blank entries`) | Union: the effective list is the deployer list (`REVIEW_BLOCKING_QUESTION_AUTHORS`) plus this list. The file cannot remove a login the deployer listed |
+| `blocking_question_authors` | list of logins | `[]` (none) | Names PR authors whose open `❓` questions block the review status: a review whose only findings are `❓` posts `failure` with `N open questions` instead of `success`, so required-check auto-merge waits. Logins match whole, case-insensitive; a blank or non-string entry makes the whole file invalid (`"blocking_question_authors" must not contain blank entries`) | Union: the effective list is the deployer list (`REVIEW_BLOCKING_QUESTION_AUTHORS`) plus the owner file's list plus this list. Neither file can remove a login the deployer listed, and the repository list unions on top of the owner list |
 | `blocking_risks` | boolean | `true` (block, as today) | `false` leaves every 🟡 advisory: still published and still a follow-up candidate, but the status stays `success` with an `N non-blocking risk(s)` note instead of `failure`. 🔴 always blocks. Missing, invalid, or unreadable files block, as today | No deployer setting |
 | `branch_prefix` | non-blank string | `jumi` | Branch prefix for issue branches: `<prefix>/issue-<N>-<slug>`. One or more path segments of `[a-z0-9._-]`; no leading or trailing slash, no `..`. The full branch must pass `git check-ref-format`, and prefixes colliding with Jumi's internal refs (`jumi/target`, `jumi/pr-*`, `refs/jumi/wip/`) are invalid. Branch recognition accepts the configured prefix and keeps accepting `jumi/issue-<N>-`, so PRs opened before a prefix change keep working. A branch name alone never makes a PR count as Jumi's: the existing author and identity checks still apply. Exactly one spelling: `branch-prefix` or `branchPrefix` is an unknown key rejected with the usual "did you mean" error. A blank or non-string value makes the whole file invalid | No deployer setting. Read from the default branch only; forge issues only (external-tracker branches keep today's format) |
 | `ci_gate` | mapping (may be empty) | `{}` (waits for required checks) | Chooses which CI checks gate reviews (see the `ci_gate.wait` row). Read from the default branch like every other key; a non-mapping value makes the whole file invalid | No deployer setting |
@@ -44,7 +56,7 @@ file. "Deployer setting" is the environment / deployment value the key combines 
 | `closing_keyword` | `"closes"` \| `"refs"` | `"closes"` | `closes` keeps today's `Fixes #N` fallback body; `refs` uses a non-closing `Refs #N` fallback and asks the worker for a non-closing reference. When set to `refs`, a model body that uses a closing keyword for the worked issue is rewritten to `Refs #N`, and the issue stays open after merge. A blocker issue then stays unresolved until someone closes it. Exactly one spelling: `closing-keyword` or `closingKeyword` is an unknown key rejected with the usual "did you mean" error. A blank, non-string, or other value makes the whole file invalid | No deployer setting. Read from the default branch only |
 | `commit_message` | non-blank string template | `Implement #{issue}: {title}` | Commit message template for the commit Jumi's parent creates. The only placeholders are `{title}` and `{issue}`; any other `{...}` or stray brace makes the whole file invalid. When set, the worker prompt also names the template as the repository's commit message convention. Exactly one spelling: `commit-message` or `commitMessage` is an unknown key rejected with the usual "did you mean" error | No deployer setting. Read from the default branch only; forge issues only |
 | `conflict_regenerate` | list of `{file, run}` mappings | no repository entries (only the built-in helm locks regenerate) | Names lockfiles the conflict job rebuilds with a shell command instead of handing to the model: `file` is a lock basename (no slash, matched the same way as `Chart.lock`/`requirements.lock`), `run` is the shell command run in the directory that contains the conflicted file. The entry comes from the default branch only, never the pull request head, so a pull cannot add a command. The command runs in the worker sandbox with the same sanitized child environment the conflict model run gets (no forge token, same network policy), bounded by 10 minutes; when it fails, times out, or leaves the file conflicted or missing, the file is logged and handed to the model. Each mapping has exactly the keys `file` and `run`, both non-blank strings; a duplicate basename or a basename the built-ins own (`Chart.lock`, `requirements.lock`) makes the whole file invalid | No deployer setting |
-| `followup_ignore_logins` | list of logins | `[]` (none) | Repository version of `FOLLOWUP_IGNORE_LOGINS`, for a repo's own bots (preview deployers, coverage bots). Logins match whole, case-insensitive; a blank or non-string entry makes the whole file invalid | Union: the effective list is the deployer list (`FOLLOWUP_IGNORE_LOGINS`) plus this list. The repository cannot remove a login the deployer listed, the same rule as `blocking_question_authors` |
+| `followup_ignore_logins` | list of logins | `[]` (none) | Repository version of `FOLLOWUP_IGNORE_LOGINS`, for a repo's own bots (preview deployers, coverage bots). Logins match whole, case-insensitive; a blank or non-string entry makes the whole file invalid | Union: the effective list is the deployer list (`FOLLOWUP_IGNORE_LOGINS`) plus the owner file's list plus this list. Neither file can remove a login the deployer listed, the same rule as `blocking_question_authors` |
 | `followup_on_risks` | boolean | `true` (follow up, as today) | `false` turns off follow-up on a `success` review whose only findings are non-blocking 🟡 risks. Failing reviews, blocking questions, red CI, and conflicts still run as today, and a comment or review from someone allowed to steer follow-up still starts it whatever this setting says | No deployer setting |
 | `followup_on_suggestions` | boolean | `true` (follow up, as today) | `false` turns off follow-up on a `success` review that only has suggestions. Failing reviews, blocking questions, red CI, and conflicts still run as today, and a comment or review from someone allowed to steer follow-up still starts it whatever this setting says | No deployer setting |
 | `ignore_conflicts_authors` | list of logins | `[]` (off) | A pull request whose author is listed gets what the `ignore-conflicts` label gives, without the label: while Jumi has not committed to the branch, no `conflict` job runs and follow-up never merges the default branch, for taken-over and handed-over pulls alike. Exactly one spelling: `ignore-conflicts-authors` or `ignoreConflictsAuthors` is an unknown key rejected as `unknown key "..." (did you mean "ignore_conflicts_authors"?)`. A blank or non-string entry makes the whole file invalid. Logins match whole, case-insensitive | Works alongside the `ignore-conflicts` label (`IGNORE_CONFLICTS_LABEL`): either one suppresses the same behavior |
@@ -77,13 +89,64 @@ file. "Deployer setting" is the environment / deployment value the key combines 
 | `timeouts.followup` | integer minutes, at least 1 | `FOLLOWUP_TIMEOUT_MS`. Does not inherit `OPENCODE_TIMEOUT_MS` | How long follow-up rounds (`follow-up` jobs) may run | Ceiling: `FOLLOWUP_TIMEOUT_MAX_MS` (unset defaults to the deployment timeout for this kind) |
 | `timeouts.implement` | integer minutes, at least 1 | `OPENCODE_TIMEOUT_MS` (worker default is 4h) | How long first implementations may run | Ceiling: `OPENCODE_TIMEOUT_MAX_MS`, same rule as `review`. Each kind has its own deployer maximum |
 | `timeouts.review` | integer minutes, at least 1 | `OPENCODE_TIMEOUT_MS` | How long reviews may run | Ceiling: `OPENCODE_TIMEOUT_MAX_MS` (unset defaults to the deployment timeout, so a repository can only shorten out of the box); a value above the maximum runs with the maximum |
-| `trusted_senders` | list of logins | deployment list (`TRUSTED_SENDER_LOGINS`) or write access | Repository version of `TRUSTED_SENDER_LOGINS` (see also `additional_trusted_senders`, which adds logins on top of this list). Applies everywhere that check applies: starting implement (assign / pickup label), steering follow-up, the `takeover_authors` admission check, and admitting the auto-merge label. When the deployment sets `TRUSTED_SENDER_LOGINS`, the effective list is the intersection: a repository can narrow it, never widen it. When the deployment leaves it unset, the repository list is the list (listing is the admit, same as the env list today, no forge permission lookup). Neither set keeps the write-access fallback. Combining two otherwise valid policies can leave no eligible senders: that explicitly empty effective list (`[]`, distinct from an absent policy) denies everyone without a forge lookup; only a truly unconfigured policy (or only blank deployment entries) keeps the write-access fallback. Logins match whole, case-insensitive; a blank or non-string entry makes the whole file invalid. An explicitly empty list is invalid (use `mode: off` or `mode: review-only` to stop work), the same reasoning as `allowed_runners`. An unreadable settings file falls back to the deployment behaviour, but an invalid file never widens access | Intersection (ceiling): when `TRUSTED_SENDER_LOGINS` is set, the effective list is the intersection; when unset, the repository list alone admits |
+| `trusted_senders` | list of logins | owner list (`<owner>/jumi-config`), deployment list (`TRUSTED_SENDER_LOGINS`), or write access | Repository version of `TRUSTED_SENDER_LOGINS`, with the owner file as its default (see Owner settings below; see also `additional_trusted_senders`, which adds logins on top of this base list). Applies everywhere that check applies: starting implement (assign / pickup label), steering follow-up, the `takeover_authors` admission check, and admitting the auto-merge label. The repository file's list replaces the owner list when it sets one (wider or narrower, as in Renovate); otherwise the owner list applies; otherwise none. When the deployment sets `TRUSTED_SENDER_LOGINS`, it caps the file list (base plus `additional_trusted_senders`, case-insensitive intersection): a repository or owner list can narrow it, never widen it, and it is the list when neither file sets one. When the deployment leaves it unset (or only blank entries), the file list is the list (listing is the admit, same as the env list today, no forge permission lookup). Neither file nor deployment set keeps the write-access fallback. Combining two otherwise valid policies can leave no eligible senders: that explicitly empty effective list (`[]`, distinct from an absent policy) denies everyone without a forge lookup; only a truly unconfigured policy (or only blank deployment entries) keeps the write-access fallback. Logins match whole, case-insensitive; a blank or non-string entry makes the whole file invalid. An explicitly empty list is invalid in either file (use `mode: off` or `mode: review-only` to stop work), the same reasoning as `allowed_runners`. A repository file that is invalid or unreadable discards its entries: the valid owner list applies when there is one, then the non-blank env cap (logged fallback). An invalid owner file never widens access | File default plus intersection (ceiling): the repository replaces the owner; when `TRUSTED_SENDER_LOGINS` is set (non-blank), the effective list is the file list intersected with it; when unset, the file list alone admits |
 | `verify` | mapping (see the four rows below) | absent (no verify) | Runs the repository's fast checks after the worker exits with commits and before the push, for `implement` and `follow-up` jobs only. Reviews never run verify; they read its `Verify:` line in the PR body. Read from the default branch only; a pull request cannot change its own verify. `run` is required; `timeout`, `attempts`, and `kinds` are optional. A code failure resumes the same runner session with the exact command and the redacted output tail; timeouts and infrastructure errors (missing command, spawn failure) never resume. Attempts are bounded; the job pushes anyway after the last one. Unknown sub-keys, a non-mapping `verify`, a missing or blank `run`, a non-integer or below-1 `timeout`, a negative or non-integer `attempts`, or a blank or unknown `kinds` entry makes the whole file invalid. Exactly one spelling per key; dash and camel spellings are unknown keys rejected with "did you mean" | Kill switch `JUMI_VERIFY_ENABLED` (unset defaults to on; `false` runs no verify); ceilings `JUMI_VERIFY_TIMEOUT_MAX_MS` and `JUMI_VERIFY_ATTEMPTS_MAX` (below) |
 | `verify.run` | non-blank string | — (required when `verify` is present) | Shell script run from the worktree root with `sh -e`, after commits and before the push. Runs in the same credential-free sandbox as `setup`: no forge or provider credentials. The worker prompt names this command so the worker can run the same thing first | No deployer setting |
 | `verify.timeout` | integer minutes, at least 1 | `10` | How long the verify command may run. A timeout never resumes the session; the job pushes with `Verify: not run (timeout ...)` in the PR body | Ceiling: `JUMI_VERIFY_TIMEOUT_MAX_MS` (unset defaults to 10 minutes, so a repository can only shorten out of the box); a value above the maximum applies as the maximum |
 | `verify.attempts` | non-negative integer (`0` is valid and means no resume) | `2` | How many times a code failure resumes the same runner session. A verify failure never counts as a runner failure and never uses the hop budget | Ceiling: `JUMI_VERIFY_ATTEMPTS_MAX` (unset defaults to 2; a higher file value applies as the maximum); `0` disables resumes |
 | `verify.kinds` | list of `"implement"`, `"followup"` | both | Which worker kinds run verify. Can only narrow; reviews never run verify. A blank or unknown entry makes the whole file invalid | No deployer setting |
 | `worker_review_rules` | boolean | `true` (on) | Shares the base-branch `REVIEW.md` rules with implement and follow-up workers: the severity bar and pre-write questions plus the sections that apply (implement gets repo-wide plus all path sections, follow-up gets the sections matching the PR's changed files; the reviewer-only `Not a finding` section is left out). `false` keeps workers on today's prompts. Exactly one spelling: `worker-review-rules` or `workerReviewRules` is an unknown key rejected with the usual "did you mean" error. A non-boolean value makes the whole file invalid | No deployer setting. Read from the default branch only |
+
+## Owner settings (`<owner>/jumi-config`)
+
+An owner lists its shared senders once, and each repository inherits them
+unless it sets its own list. The owner file is `.jumi.yml` at the root of
+the default branch of the `<owner>/jumi-config` repository (no other name,
+location, or format). The parent reads it from that repository's default
+branch when a job needs it — never from a pull request head or a working
+tree — so a change takes effect when it reaches the default branch, with no
+restart and no deployment change. A missing owner file or repository is
+normal and silent.
+
+Location: `<owner>/jumi-config`, file `.jumi.yml` at the root of its default
+branch. The repository file is `<owner>/<repo>/.jumi.yml` at the root of
+that repository's default branch, as before.
+
+Required owners: `JUMI_CONFIG_REQUIRED_OWNERS` (optional, comma-separated owner logins, case-insensitive, unset by default) lists owners that must have a readable owner file. For a listed owner, `missing` counts as `unreadable`. In this release it only classifies; enforcement ships with the denial slices. A missing owner file or repository is otherwise normal and silent.
+
+Owner-forbidden keys (describe one codebase): `setup`, `verify`, `conflict_regenerate`, `review_exclude` (and `additional_trusted_senders`, which is repository-only). An owner file containing any of them is invalid and the reason names the key. Every read ends in exactly one state: `missing`, `valid`, `invalid`, or `unreadable` (each read ends in exactly one of these states). For jobs in `<owner>/jumi-config` itself, its `.jumi.yml` is the owner file: the same default-branch content serves the existing repository decision and the owner diagnostic.
+
+Precedence for `trusted_senders` (whole-login, case-insensitive, as in
+Renovate — a repository list replaces the owner list):
+
+1. The repository file's `trusted_senders` when it sets one (replacing the
+   owner list, wider or narrower).
+2. Otherwise the owner file's `trusted_senders` when it sets one.
+3. Otherwise none.
+
+The deployment setting stays an operator limit: `TRUSTED_SENDER_LOGINS` is
+still supported and not deprecated. When it is set (non-blank), it caps the
+file list (case-insensitive intersection), and it is the list when neither
+file sets one. A computed empty intersection admits nobody and never falls
+back to the write-access lookup. Blank deployment entries count as unset.
+Neither file sets a list and the env is unset: today's write-access lookup
+applies. In either file an explicitly empty `trusted_senders: []` is invalid
+(use `mode: off` or `mode: review-only` instead).
+
+A repository file that is invalid or unreadable discards its entries. The
+valid owner list applies when there is one, then the non-blank env cap. With
+no usable file list, the env list alone decides, or the collaborator check
+when the env is unset. The fallback is logged. A previously valid, narrower
+repository list may therefore admit a login it once excluded; that is
+accepted.
+
+Setup: create the `<owner>/jumi-config` repository, add `.jumi.yml` with the
+owner's `trusted_senders` on its default branch, and on GitHub install the
+factory App on it (the owner file is read through the same installation as
+repository files, so the App needs access to `jumi-config` too). Include the
+release bot (`jumi-ai-releases[bot]`) in the selected file list (owner or
+repository) when one is configured, and in any deployment cap that applies
+(see the README release-setup paragraph).
 
 ## Complete example
 
@@ -122,14 +185,14 @@ takeover_authors: # take over pulls opened by these logins, like a manual handov
 ignore_conflicts_authors: # same effect as the ignore-conflicts label, without the label
   - renovate
 
-blocking_question_authors: # union with REVIEW_BLOCKING_QUESTION_AUTHORS; cannot remove deployer logins
+blocking_question_authors: # union with REVIEW_BLOCKING_QUESTION_AUTHORS and the owner list; cannot remove deployer or owner logins
   - alice
 
 trusted_senders: # intersection with TRUSTED_SENDER_LOGINS when set; alone admits when unset
   - alice
 additional_trusted_senders: # added to trusted_senders (or the owner/env base), then capped by TRUSTED_SENDER_LOGINS
   - repo-bot
-followup_ignore_logins: # union with FOLLOWUP_IGNORE_LOGINS; cannot remove deployer logins
+followup_ignore_logins: # union with FOLLOWUP_IGNORE_LOGINS and the owner list; cannot remove deployer or owner logins
   - preview-bot
 ignore_conflicts_label: ignore-conflicts # override for IGNORE_CONFLICTS_LABEL
 pickup_label: jumi # override for the GitHub pickup label; Gitea ignores it
@@ -298,8 +361,8 @@ everywhere except auto-merge, which stays silent only for missing/`false`.
 | Flake reruns (`auto_rerun_flakes`) | Rerun once per head and check after `no_changes`, then the no-changes sit | Reruns once (invalid never disables the rerun by accident); the pull still carries the parser-error note via auto-merge/head validation | Reruns once (fail-open, logged) |
 | Suggestion hold (`suggestions_hold_merge`) | Holds when an admitted `automerge` label opts the PR in (same trust check and label names as auto-merge; `no-automerge`, conflicting labels, untrusted/unreadable labellers, and `suggestions_hold_merge: false` never hold); otherwise today's `success` | No hold; the pull still carries the parser-error note via auto-merge/head validation, and `success` reviews follow up as today when `followup_on_suggestions` allows | No hold (fail-open, logged); deployment caps and suggestions on still apply |
 | Maintainer hold (`maintainer_questions_hold_merge`) | Holds (`pending` with `waiting on maintainer: N question(s)`) | Holds (safe direction: the merge still waits while the file is invalid); the pull still carries the parser-error note via auto-merge/head validation | Holds (fail-open, logged) |
-| Trusted senders (`trusted_senders`) | Deployment list, or write access when the deployment leaves `TRUSTED_SENDER_LOGINS` unset | Invalid never widens: the deployment list (or write access) still decides, so no new sender is admitted | Deployment list, or write access when unset (fail-open, logged) |
-| Follow-up ignores (`followup_ignore_logins`) | Deployer list (`FOLLOWUP_IGNORE_LOGINS`) | Deployer list still applies; the repository list contributes nothing | Deployer list (fail-open, logged) |
+| Trusted senders (`trusted_senders`) | Owner list when set, else deployment list, else write access when the deployment leaves `TRUSTED_SENDER_LOGINS` unset | Invalid repository file discards its entries: the valid owner list applies when there is one, then the env cap; invalid never widens, so no new sender is admitted | Deployment list capped by the valid owner list when there is one, else deployment list, else write access when unset (fail-open, logged) |
+| Follow-up ignores (`followup_ignore_logins`) | Deployer list (`FOLLOWUP_IGNORE_LOGINS`) | Deployer and owner lists still apply; the repository list contributes nothing | Deployer and owner lists (fail-open, logged) |
 | Ignore-conflicts label (`ignore_conflicts_label`) | Deployment value (`IGNORE_CONFLICTS_LABEL`) | Deployment value still applies | Deployment value (fail-open, logged) |
 | Pickup label (`pickup_label`, GitHub only; Gitea ignores it) | `jumi` | `jumi`: a custom label in an invalid file changes nothing, and `jumi` no longer starts work in a repo whose valid file names another label | `jumi` (fail-open, logged) |
 | `conflict_regenerate` | No repository entries: only the built-in helm locks regenerate | No repository entries (the whole file is invalid, so no entry applies) | No repository entries (fail-open, logged) |

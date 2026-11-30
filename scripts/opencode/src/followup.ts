@@ -98,6 +98,8 @@ import {
 } from "./implement.ts";
 import { gateShipAfterOpenCode, jobWithIssue, type ShipGate, snapshotFromJob } from "./issue_recheck.ts";
 import { confirmMergeOnlyProvenance } from "./merge_provenance.ts";
+import { loadOwnerLoginLists } from "./owner_login_lists.ts";
+import { resolveEffectiveTrustedSenderLogins } from "./owner_trust.ts";
 import { senderCanSteer, trustedPushLogins, withIssueAuthorPermission } from "./permissions.ts";
 import type { Comment, InlineComment, Pull, PullReview } from "./ports.ts";
 import { type PersistedPrClosing, parsePersistedPrClosing, type RemainingItem } from "./pr_closing.ts";
@@ -120,7 +122,6 @@ import {
   effectiveBlockingQuestionAuthors,
   effectiveFollowupIgnoreLogins,
   effectiveFollowupRounds,
-  effectiveTrustedSenderLogins,
   failOpenLoadFromSnapshot,
   headSettingsFollowUpFeedback,
   isAutoRerunFlakesEnabled,
@@ -1378,9 +1379,24 @@ export async function needsFollowUp(opts: {
   const effectiveMax = effectiveFollowupRounds(opts.maxFollowupRounds ?? MAX_FOLLOWUP_ROUNDS, failOpen);
   const followupOnSuggestions = isSuggestionFollowupEnabled(failOpen);
   const followupOnRisks = isRiskFollowupEnabled(failOpen);
-  const effectiveBlocking = effectiveBlockingQuestionAuthors(opts.blockingQuestionAuthors, failOpen);
-  const effectiveIgnore = effectiveFollowupIgnoreLogins(opts.followupIgnoreLogins, failOpen);
-  const effectiveTrusted = effectiveTrustedSenderLogins(opts.trustedSenderLogins, failOpen);
+  const ownerLists = await loadOwnerLoginLists(opts.api, opts.owner);
+  const effectiveBlocking = effectiveBlockingQuestionAuthors(
+    opts.blockingQuestionAuthors,
+    failOpen,
+    ownerLists.blockingQuestionAuthors
+  );
+  const effectiveIgnore = effectiveFollowupIgnoreLogins(
+    opts.followupIgnoreLogins,
+    failOpen,
+    ownerLists.followupIgnoreLogins
+  );
+  const effectiveTrusted = await resolveEffectiveTrustedSenderLogins(
+    opts.api as never,
+    opts.owner,
+    opts.repo,
+    opts.trustedSenderLogins,
+    failOpen
+  );
   if (state.round >= effectiveMax) return false;
   const items = await collectFollowUpItems(
     opts.api,
@@ -2134,10 +2150,20 @@ export async function implementFollowUp(
     }
   }
   const failOpenUpFront = failOpenLoadFromSnapshot(settingsSnapshot);
-  const effectiveFollowupIgnoreUpFront = effectiveFollowupIgnoreLogins(opts.followupIgnoreLogins, failOpenUpFront);
-  const effectiveTrustedUpFront = effectiveTrustedSenderLogins(opts.trustedSenderLogins, failOpenUpFront, {
-    log,
-  });
+  const ownerListsUpFront = await loadOwnerLoginLists(opts.api, opts.job.owner, log);
+  const effectiveFollowupIgnoreUpFront = effectiveFollowupIgnoreLogins(
+    opts.followupIgnoreLogins,
+    failOpenUpFront,
+    ownerListsUpFront.followupIgnoreLogins
+  );
+  const effectiveTrustedUpFront = await resolveEffectiveTrustedSenderLogins(
+    opts.api as never,
+    opts.job.owner,
+    opts.job.repo,
+    opts.trustedSenderLogins,
+    failOpenUpFront,
+    log
+  );
   const timeoutMs = opts.timeoutMs ?? FOLLOWUP_TIMEOUT_MS;
   const conflictTimeoutMs = opts.conflictTimeoutMs ?? CONFLICT_TIMEOUT_MS;
   const followupVerifyEnabled = (opts as { verifyEnabled?: boolean }).verifyEnabled ?? true;

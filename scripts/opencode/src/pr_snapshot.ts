@@ -23,7 +23,9 @@ import {
   isLeftToAuthor,
   leaveConflictsAuthorReason,
 } from "./ignore_conflicts.ts";
+import { loadOwnerLoginLists, ownerLoginListsFromSnapshot } from "./owner_login_lists.ts";
 import type { OwnerSnapshot } from "./owner_settings.ts";
+import { effectiveTrustedSenderLoginsWithOwner, resolveEffectiveTrustedSenderLogins } from "./owner_trust.ts";
 import type { Comment, Pull } from "./ports.ts";
 import type { CloserSnapshot, PrDecisionSnapshot } from "./pr_decision.ts";
 import {
@@ -34,7 +36,6 @@ import {
   effectiveFollowupIgnoreLogins,
   effectiveFollowupRounds,
   effectiveIgnoreConflictsLabel,
-  effectiveTrustedSenderLogins,
   failOpenLoadFromSnapshot,
   isRiskFollowupEnabled,
   isSuggestionFollowupEnabled,
@@ -260,16 +261,37 @@ export async function buildFollowUpSnapshot(opts: PrSnapshotOpts, deps: PrSnapsh
     ownerSnapshot = { state: "unreadable", error: errorMessage(err) };
   }
   const failOpen = failOpenLoadFromSnapshot(settings);
+  const ownerLists = ownerLoginListsFromSnapshot(ownerSnapshot);
   const policy: PrSnapshotPolicy = {
     maxFollowupRounds: effectiveFollowupRounds(opts.deployment.maxFollowupRounds, failOpen),
     maxConflictRounds: effectiveConflictRounds(opts.deployment.maxConflictRounds, failOpen),
     followupOnSuggestions: isSuggestionFollowupEnabled(failOpen),
     followupOnRisks: isRiskFollowupEnabled(failOpen),
   };
+  // Reuse the owner snapshot just loaded for the diagnostic: its valid list
+  // is the owner default, so the trusted list needs no second owner read.
+  const ownerTrustedForLists =
+    ownerSnapshot.state === "valid"
+      ? (((ownerSnapshot as unknown as Record<string, unknown>).trustedSenders as readonly string[] | undefined) ??
+        ((ownerSnapshot as unknown as Record<string, unknown>).trusted_senders as readonly string[] | undefined))
+      : undefined;
   const lists: PrSnapshotLists = {
-    blockingAuthors: effectiveBlockingQuestionAuthors(opts.deployment.blockingQuestionAuthors, failOpen),
-    followupIgnore: effectiveFollowupIgnoreLogins(opts.deployment.followupIgnoreLogins, failOpen),
-    trusted: effectiveTrustedSenderLogins(opts.deployment.trustedSenderLogins, failOpen),
+    blockingAuthors: effectiveBlockingQuestionAuthors(
+      opts.deployment.blockingQuestionAuthors,
+      failOpen,
+      ownerLists.blockingQuestionAuthors
+    ),
+    followupIgnore: effectiveFollowupIgnoreLogins(
+      opts.deployment.followupIgnoreLogins,
+      failOpen,
+      ownerLists.followupIgnoreLogins
+    ),
+    trusted: effectiveTrustedSenderLoginsWithOwner(
+      opts.deployment.trustedSenderLogins,
+      failOpen,
+      ownerTrustedForLists,
+      log
+    ),
     ignoreLabel: effectiveIgnoreConflictsLabel(opts.deployment.ignoreConflictsLabel, failOpen),
     ignoreAuthors: ignoreConflictsAuthorsFromSnapshot(settings),
   };
@@ -630,11 +652,26 @@ export async function buildCloserSnapshot(
     }
   }
   const failOpen = failOpenLoadFromSnapshot(settings);
+  const ownerLists = await loadOwnerLoginLists(api, opts.owner, log);
   const maxFollowupRounds = effectiveFollowupRounds(deploymentMaxFollowup, failOpen);
   const maxConflictRounds = effectiveConflictRounds(deploymentMaxConflict, failOpen);
-  const blockingAuthors = effectiveBlockingQuestionAuthors(opts.blockingQuestionAuthors, failOpen);
-  const followupIgnore = effectiveFollowupIgnoreLogins(opts.followupIgnoreLogins, failOpen);
-  const trusted = effectiveTrustedSenderLogins(opts.trustedSenderLogins, failOpen);
+  const blockingAuthors = effectiveBlockingQuestionAuthors(
+    opts.blockingQuestionAuthors,
+    failOpen,
+    ownerLists.blockingQuestionAuthors
+  );
+  const followupIgnore = effectiveFollowupIgnoreLogins(
+    opts.followupIgnoreLogins,
+    failOpen,
+    ownerLists.followupIgnoreLogins
+  );
+  const trusted = await resolveEffectiveTrustedSenderLogins(
+    api as never,
+    opts.owner,
+    opts.repo,
+    opts.trustedSenderLogins,
+    failOpen
+  );
   const ignoreLabel = effectiveIgnoreConflictsLabel(opts.ignoreConflictsLabel, failOpen);
   const followupOnSuggestions = isSuggestionFollowupEnabled(failOpen);
   const followupOnRisks = isRiskFollowupEnabled(failOpen);
