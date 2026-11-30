@@ -1512,6 +1512,8 @@ async function resolveThreadPermissions(
 export async function invalidHeadSettingsFailure(opts: {
   api: {
     getRepoFile?: ReviewApi["getRepoFile"];
+    /** Owner-file branch lookup: required for `<owner>/.jumi` inheritance in the settings read. */
+    getRepo?: (owner: string, repo: string) => Promise<{ default_branch?: string }>;
     getPRFiles?: ReviewApi["getPRFiles"];
     getBranch?: (
       owner: string,
@@ -1629,7 +1631,10 @@ export function formatReviewExcludedNote(excludedFiles: readonly string[], opts?
  * a pull that adds patterns is still reviewed in full.
  */
 export async function loadReviewExcludeMatchers(opts: {
-  api: Pick<ReviewApi, "getRepoFile">;
+  api: Pick<ReviewApi, "getRepoFile"> & {
+    /** Owner-file branch lookup: required for `<owner>/.jumi` inheritance in the settings read. */
+    getRepo?: (owner: string, repo: string) => Promise<{ default_branch?: string }>;
+  };
   owner: string;
   repo: string;
   defaultBranch: string | undefined | null;

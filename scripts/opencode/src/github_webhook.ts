@@ -670,6 +670,8 @@ export async function handleGithubWebhookEvent(
                   p: string,
                   ref: string
                 ) => Promise<{ found: boolean; content?: string }>;
+                /** Owner-file branch lookup: required for `<owner>/.jumi` inheritance. */
+                getRepo?: (o: string, r: string) => Promise<{ default_branch?: string }>;
               }
             | undefined;
           if (draftOwner && draftRepo && draftsApi && typeof draftsApi.getRepoFile === "function") {
