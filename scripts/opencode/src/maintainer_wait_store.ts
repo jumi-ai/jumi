@@ -63,7 +63,33 @@ function asRows<T>(result: unknown): T[] {
 function maintainerWaitKey(owner: string, repo: string, prNumber: number): string {
   // Forge logins are case-insensitive: fold so `Acme/Demo#892` and
   // `acme/demo#892` share one entry, matching `boardWaitKey`.
-  return `${owner.toLowerCase()}/${repo.toLowerCase()}#${prNumber}`;
+  return foldedLedgerKey(owner, repo, prNumber);
+}
+
+/**
+ * Folded identity shared by sits, closed markers, and maintainer waits.
+ * Forge logins are case-insensitive, so `Acme/Demo#892` and
+ * `acme/demo#892` are one entry everywhere, matching `boardWaitKey`.
+ */
+export function foldedLedgerKey(owner: string, repo: string, number: number): string {
+  return `${owner.toLowerCase()}/${repo.toLowerCase()}#${number}`;
+}
+
+/**
+ * Collapse legacy cross-case duplicates (`Acme/Demo#892` vs `acme/demo#892`)
+ * so Postgres lists match the single folded entry Memory keeps. Keeps the
+ * first row per folded key; callers re-apply their sort/cap afterwards.
+ */
+export function dedupeByKey<T>(rows: T[], key: (row: T) => string): T[] {
+  const seen = new Set<string>();
+  const out: T[] = [];
+  for (const row of rows) {
+    const k = key(row);
+    if (seen.has(k)) continue;
+    seen.add(k);
+    out.push(row);
+  }
+  return out;
 }
 
 export function memoryRememberMaintainerWait(
@@ -210,13 +236,18 @@ export async function pgListMaintainerWaits(sql: SqlClient): Promise<MaintainerW
         `SELECT owner, repo, pr_number, head_sha, decided_at FROM maintainer_waits ORDER BY owner ASC, repo ASC, pr_number ASC LIMIT ${MAINTAINER_WAIT_LIST_LIMIT}`
       )
     );
-    return rows.map((row) => ({
-      owner: String(row.owner),
-      repo: String(row.repo),
-      prNumber: num(row.pr_number),
-      headSha: typeof row.head_sha === "string" ? row.head_sha : "",
-      decidedAt: epoch(row.decided_at),
-    }));
+    // Legacy cross-case duplicates collapse to one folded entry, matching
+    // the single entry Memory keeps for the same pair.
+    return dedupeByKey(
+      rows.map((row) => ({
+        owner: String(row.owner),
+        repo: String(row.repo),
+        prNumber: num(row.pr_number),
+        headSha: typeof row.head_sha === "string" ? row.head_sha : "",
+        decidedAt: epoch(row.decided_at),
+      })),
+      (row) => foldedLedgerKey(row.owner, row.repo, row.prNumber)
+    );
   } catch (err) {
     wrapSqlError(err);
   }

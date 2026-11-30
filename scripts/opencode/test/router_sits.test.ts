@@ -129,6 +129,10 @@ describe("router sit list cap", () => {
     // A mixed-case rewrite updates in place instead of duplicating the row.
     await pgStore.rememberMaintainerWait?.("acme", "demo", 892, "def456");
     expect((await pgStore.listMaintainerWaits?.())?.length).toBe(1);
+    // A legacy cross-case duplicate row collapses to one folded entry,
+    // matching the single entry Memory keeps for the same pair.
+    rows.push({ owner: "ACME", repo: "DEMO", pr_number: 892, head_sha: "stale", decided_at: new Date() });
+    expect((await pgStore.listMaintainerWaits?.())?.length).toBe(1);
     expect((await pgStore.getMaintainerWait?.("ACME", "DEMO", 892))?.headSha).toBe("def456");
     await pgStore.clearMaintainerWait?.("ACME", "demo", 892);
     expect(await pgStore.getMaintainerWait?.("acme", "demo", 892)).toBeUndefined();
@@ -222,6 +226,11 @@ describe("router sit list cap", () => {
     await pgStore.markPullClosed("acme", "demo", 892);
     expect(await pgStore.isPullClosed("ACME", "DEMO", 892)).toBe(true);
     await pgStore.markPullClosed("ACME", "DEMO", 892);
+    expect(await pgStore.listClosedPulls?.()).toHaveLength(1);
+    // Legacy cross-case duplicates collapse in lists, matching Memory.
+    sits.push({ owner: "ACME", repo: "DEMO", number: 892, reason: "waiting-maintainer" });
+    closed.push({ owner: "ACME", repo: "DEMO", number: 892 });
+    expect(await pgStore.list()).toHaveLength(1);
     expect(await pgStore.listClosedPulls?.()).toHaveLength(1);
     await pgStore.clearPullClosed("ACME", "demo", 892);
     expect(await pgStore.isPullClosed("acme", "demo", 892)).toBe(false);

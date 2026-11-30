@@ -437,7 +437,11 @@ export class PgRouterSitStore implements RouterSitStore {
           updatedAt: epoch(row.updated_at),
         });
       }
-      return out;
+      // Legacy cross-case duplicates collapse to one folded entry, matching
+      // the single entry Memory keeps for the same pair.
+      return capSitList(
+        MW.dedupeByKey(out, (row) => MW.foldedLedgerKey(row.owner, row.repo, row.number))
+      );
     } catch (err) {
       wrapSqlError(err);
     }
@@ -481,7 +485,14 @@ export class PgRouterSitStore implements RouterSitStore {
           `SELECT owner, repo, number FROM closed_pulls ORDER BY owner ASC, repo ASC, number ASC LIMIT ${ROUTER_SIT_LIST_LIMIT}`
         )
       );
-      return rows.map((row) => ({ owner: String(row.owner), repo: String(row.repo), number: num(row.number) }));
+      // Legacy cross-case duplicates collapse to one folded entry, matching
+      // the single entry Memory keeps for the same pair.
+      return capSitList(
+        MW.dedupeByKey(
+          rows.map((row) => ({ owner: String(row.owner), repo: String(row.repo), number: num(row.number) })),
+          (row) => MW.foldedLedgerKey(row.owner, row.repo, row.number)
+        )
+      );
     } catch (err) {
       wrapSqlError(err);
     }
