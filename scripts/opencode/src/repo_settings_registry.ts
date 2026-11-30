@@ -15,6 +15,7 @@
  * it with a per-key test under `test/repo_settings_keys/`.
  */
 
+import { additionalTrustedSendersSetting } from "./repo_settings_keys/additional_trusted_senders.ts";
 import { allowedRunnersSetting } from "./repo_settings_keys/allowed_runners.ts";
 import { autoRerunFlakesSetting } from "./repo_settings_keys/auto_rerun_flakes.ts";
 import { automergeSetting } from "./repo_settings_keys/automerge.ts";
@@ -82,6 +83,7 @@ export type RepoSettingsParse = { ok: true; settings: RepoSettings } | { ok: fal
  * strings.
  */
 export const REPO_SETTINGS_REGISTRY = [
+  additionalTrustedSendersSetting,
   allowedRunnersSetting,
   autoRerunFlakesSetting,
   automergeSetting,

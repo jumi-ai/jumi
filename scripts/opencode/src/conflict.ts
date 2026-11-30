@@ -52,7 +52,6 @@ import { type HandoffKey, type HandoffStore, handoffKeyForJob, handoffsFor, inje
 import { hasIgnoreConflictsLabel, isIgnoreConflictsAuthor } from "./ignore_conflicts.ts";
 import {
   buildTaskMarkdown,
-  confirmProvenancePublication,
   ensureProvenanceIntent,
   failProvenanceIntent,
   type HelmRunner,
@@ -64,6 +63,7 @@ import {
   workerPublishSecrets,
 } from "./implement.ts";
 import { gateShipAfterOpenCode, jobWithIssue, type ShipGate, snapshotFromJob } from "./issue_recheck.ts";
+import { confirmMergeOnlyProvenance } from "./merge_provenance.ts";
 import { withIssueAuthorPermission } from "./permissions.ts";
 import type { Pull } from "./ports.ts";
 import { ProvenanceCollector } from "./provenance.ts";
@@ -1692,13 +1692,24 @@ export async function implementConflict(opts: ImplementOptions): Promise<Conflic
         const publishedHead = (
           await loop.runConfiguredGit(["rev-parse", "HEAD"], { cwd: worktree, env: loop.env }).catch(() => "")
         ).trim();
-        await confirmProvenancePublication(
-          opts,
+        // Shared with followup.ts merge-only push: the merged head inherits
+        // the previous head's known writers plus any runner that resolved
+        // conflicts. A pure git merge on a PR with no prior provenance
+        // abandons the intent and leaves the head `unknown` instead of
+        // recording a `known` head with zero contributors.
+        await confirmMergeOnlyProvenance(
+          { ...opts, chain: jobChain },
           {
             prNumber: pr.number,
             branch,
             headSha: publishedHead || mergeResult.headSha,
-            collector: provenanceCollector,
+            previousHeadSha: pr.head.sha,
+            owner,
+            repo,
+            mergeContributors: mergeResult.contributors,
+            mergeRunner: mergeResult.runner,
+            mergeRunnerChainIndex: mergeResult.runnerChainIndex,
+            extraCollector: provenanceCollector,
           },
           log
         );

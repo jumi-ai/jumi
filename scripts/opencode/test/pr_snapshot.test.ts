@@ -19,7 +19,10 @@ function makeCountingApi(overrides: Record<string, unknown> = {}) {
       return { default_branch: "main" };
     },
     getRepoFile: async (..._args: unknown[]) => {
-      count("getRepoFile");
+      // The jumi-config owner slice (merged from main) reads alongside the
+      // repository file: budget the target read separately from owner reads.
+      if (_args[1] === "jumi-config") count("getRepoFileOwner");
+      else count("getRepoFile");
       return (overrides.getRepoFile as (() => unknown) | undefined)?.() ?? { found: false };
     },
     listIssueComments: async () => {
@@ -125,6 +128,7 @@ describe("pr_snapshot", () => {
     await snapshot.getLeftToAuthor();
     await snapshot.getSameFinding();
     expect(counts["getRepoFile"]).toBe(1);
+    expect(counts["getRepoFileOwner"] ?? 0).toBeLessThanOrEqual(1);
   });
 
   test("failure modes match the old inline fail-open/fail-closed rules", async () => {
@@ -194,6 +198,7 @@ describe("pr_snapshot", () => {
       expect(snapshot.policy.maxFollowupRounds).toBe(3);
       expect(snapshot.lists.ignoreAuthors).toBeUndefined();
       expect(counts["getRepoFile"]).toBe(1);
+      expect(counts["getRepoFileOwner"] ?? 0).toBeLessThanOrEqual(2);
     }
     // Missing file: fail open, ignore authors [].
     {

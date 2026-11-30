@@ -182,6 +182,7 @@ await run([
   "scripts/opencode/entrypoint.sh",
   ".gitea/scripts/build-reviewer-image.sh",
   ".gitea/scripts/build-worker-image.sh",
+  ".gitea/scripts/update-kubectl-pins.sh",
   ...hookFiles,
 ]);
 

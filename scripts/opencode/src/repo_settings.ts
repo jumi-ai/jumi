@@ -34,6 +34,7 @@ import {
   type RepoSetupKind,
   TIMEOUT_KEYS,
 } from "./repo_settings_shared.ts";
+import { effectiveTrustedSenderLogins } from "./repo_settings_trust.ts";
 import { globToRegExp } from "./review_md.ts";
 import { errorMessage } from "./util/error.ts";
 
@@ -694,39 +695,22 @@ export async function loadEffectiveBlockingQuestionAuthors(
 }
 
 /**
- * Effective trusted senders for a repository. When the deployment list is
- * set, the effective list is the intersection: a repository can narrow it,
- * never widen it. When the deployment leaves it unset, the repository list
- * is the list (listing is the admit, same as the env list today). Neither
- * set means no list (`undefined`, write-access fallback). Combining two
- * otherwise valid policies can yield an explicitly empty effective list
- * (`[]`, no eligible senders): the deployment ceiling stays authoritative
- * and the empty list denies everyone without a forge lookup. Invalid,
- * missing, or unreadable files fall back to the deployment list, so an
- * invalid file never widens access. Blank deployment entries are ignored
- * (blank-only counts as unset). Matching stays case-insensitive whole-login
- * at the check site.
+ * Trusted-sender trust resolution lives in `repo_settings_trust.ts` (split
+ * under the file-size ratchet); re-exported here so existing importers keep
+ * importing from `repo_settings.ts`.
  */
-export function effectiveTrustedSenderLogins(
-  deployerLogins: readonly string[] | undefined | null,
-  settings: RepoSettingsLoad
-): readonly string[] | undefined {
-  const deployer = [...(deployerLogins ?? [])].filter((entry) => entry.trim() !== "");
-  const hasDeployer = deployer.some((entry) => entry.trim() !== "");
-  if (settings.state !== "valid" || settings.trustedSenders === undefined) {
-    return hasDeployer ? deployer : undefined;
-  }
-  const repo = settings.trustedSenders;
-  if (!hasDeployer) return [...repo];
-  const deployerKeys = new Set(deployer.map((entry) => entry.trim().toLowerCase()));
-  return repo.filter((entry) => deployerKeys.has(entry.trim().toLowerCase()));
-}
+export {
+  effectiveTrustedSenderLogins,
+  isOwnerDisallowedKey,
+  OWNER_DISALLOWED_KEYS,
+} from "./repo_settings_trust.ts";
 
 /**
- * Load the default-branch settings file and intersect its `trusted_senders`
- * with the deployer list. Missing, invalid, or unreadable files fall back to
- * the deployer list so one repository's file never widens access. Never
- * throws.
+ * Load the default-branch settings file and resolve its `trusted_senders`
+ * plus `additional_trusted_senders` against the deployer list (base plus
+ * additions, then the deployment cap). Missing, invalid, or unreadable
+ * files fall back to the deployer list so one repository's file never widens
+ * access. Logs when additions are ignored for lack of a base. Never throws.
  */
 export async function loadEffectiveTrustedSenderLogins(
   api: RepoSettingsFileApi,
@@ -751,7 +735,13 @@ export async function loadEffectiveTrustedSenderLogins(
     const deployer = [...(deployerLogins ?? [])].filter((entry) => entry.trim() !== "");
     return deployer.length > 0 ? deployer : undefined;
   }
-  return effectiveTrustedSenderLogins(deployerLogins, settings);
+  return effectiveTrustedSenderLogins(deployerLogins, settings, {
+    ...(log !== undefined
+      ? {
+          log: (message: string) => log(`trusted sender settings for ${owner}/${repo}@${defaultBranch}: ${message}`),
+        }
+      : {}),
+  });
 }
 
 /**

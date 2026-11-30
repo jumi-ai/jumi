@@ -31,7 +31,13 @@ const OWNER_SETTINGS_PATH = REPO_SETTINGS_PATH;
  * Repository-only keys: read only from the repository file. The owner file
  * must not set them (`#1026`); an owner file that does is invalid.
  */
-const REPO_ONLY_KEYS: ReadonlySet<string> = new Set(["setup", "verify", "conflict_regenerate", "review_exclude"]);
+const REPO_ONLY_KEYS: ReadonlySet<string> = new Set([
+  "setup",
+  "verify",
+  "conflict_regenerate",
+  "review_exclude",
+  "additional_trusted_senders",
+]);
 
 /** Marker set on an effective load built while the repository file was unreadable. */
 const REPO_UNREADABLE_MARKER = "__repoUnreadable";
