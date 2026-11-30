@@ -367,8 +367,6 @@ describePg("Pi writer provenance against real postgres", () => {
 
   test("parent-only merge preserves prior provenance without a new author", async () => {
     if (!pgDatabaseUrl) return;
-    await store.provenance.ensureIntent({ forge: "gitea", owner: "kirmanak", repo: "demo", issueNumber: 12, prNumber: 7, branch: "feature", jobId: 9001, jobKey: "follow-up:kirmanak/demo#7:9001", jobKind: "follow-up", delivery: "d9001" });
-    await store.provenance.confirmPublication({ forge: "gitea", owner: "kirmanak", repo: "demo", prNumber: 7, branch: "feature", headSha: "prev-tree-head", contributors: [{ type: "opencode", model: "prova-model-a" }], publisher: { type: "opencode", model: "prova-model-a" }, jobId: 9000, jobKey: "implement:kirmanak/demo#12", delivery: "d9000", jobKind: "implement", issueNumber: 12 });
     const work = await mkdtemp(join(tmpdir(), "jumi-pi-prov-parent-"));
     try {
       git(process.cwd(), ["init", "-q", work]);
@@ -378,6 +376,8 @@ describePg("Pi writer provenance against real postgres", () => {
       git(work, ["add", "-A"]);
       git(work, ["commit", "-qm", "base"]);
       const prev = gitOut(work, ["rev-parse", "HEAD"]);
+      await store.provenance.ensureIntent({ forge: "gitea", owner: "kirmanak", repo: "demo", issueNumber: 12, prNumber: 7, branch: "feature", jobId: 9001, jobKey: "follow-up:kirmanak/demo#7:9001", jobKind: "follow-up", delivery: "d9001" });
+      await store.provenance.confirmPublication({ forge: "gitea", owner: "kirmanak", repo: "demo", prNumber: 7, branch: "feature", headSha: prev, contributors: [{ type: "opencode", model: "prova-model-a" }], publisher: { type: "opencode", model: "prova-model-a" }, jobId: 9000, jobKey: "implement:kirmanak/demo#12", delivery: "d9000", jobKind: "implement", issueNumber: 12 });
       git(work, ["commit", "-q", "--allow-empty", "-m", "parent-only"]);
       const next = gitOut(work, ["rev-parse", "HEAD"]);
       expect(next).not.toBe(prev);
@@ -412,7 +412,7 @@ describePg("Pi writer provenance against real postgres", () => {
       await processWorkerTick(store, makeWorkerConfig({ workdir: work, home, harnessMode: "pi" }), api as unknown as IssueApi, "worker-1", {
         piDeployment: { mode: "pi", catalog: provenanceCatalog(), allowlist: ["pi-prova-a"] },
         piSeams: {
-          ...seamsFor({ "pi-prova-a": [{ tool: "jumi_set_pr_body", args: { markdown: "nothing" } }, { tool: "jumi_set_handoff", args: { notes: "noop" } }, { tool: "jumi_no_changes", args: { reason: "already fixed" } }] }),
+          ...seamsFor({ "pi-prova-a": [{ tool: "jumi_set_pr_body", args: { markdown: "nothing" } }, { tool: "jumi_set_handoff", args: { notes: "noop" } }, { tool: "jumi_skip", args: { reason: "already fixed" } }] }),
           prepareCheckout: async (dir) => {
             await rm(dir, { recursive: true, force: true });
             git(process.cwd(), ["clone", "-q", bare, dir]);
