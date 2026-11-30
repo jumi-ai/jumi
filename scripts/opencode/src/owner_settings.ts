@@ -13,13 +13,13 @@ import { upsertStickyComment } from "./sticky_comment.ts";
 import { errorMessage } from "./util/error.ts";
 
 /** Owner-level defaults repository: `<owner>/.jumi` holds the owner `.jumi.yml`. */
-export const OWNER_SETTINGS_REPO = ".jumi";
+const OWNER_SETTINGS_REPO = ".jumi";
 
 /** Alias some forges use for the owner config repository. */
-export const OWNER_SETTINGS_REPO_ALIAS = "jumi-config";
+const OWNER_SETTINGS_REPO_ALIAS = "jumi-config";
 
 /** Owner file name: same `.jumi.yml`, read from the owner repo's default branch. */
-export const OWNER_SETTINGS_PATH = REPO_SETTINGS_PATH;
+const OWNER_SETTINGS_PATH = REPO_SETTINGS_PATH;
 
 /** Sticky marker for the one owner-denial note per issue/pull. */
 export const OWNER_NOTE_MARKER = "<!-- jumi-owner-settings -->";
@@ -28,14 +28,9 @@ export const OWNER_NOTE_MARKER = "<!-- jumi-owner-settings -->";
  * Repository-only keys: read only from the repository file. The owner file
  * must not set them; an owner file that does is invalid.
  */
-export const OWNER_FORBIDDEN_KEYS: ReadonlySet<string> = new Set([
-  "setup",
-  "verify",
-  "conflict_regenerate",
-  "review_exclude",
-]);
+const OWNER_FORBIDDEN_KEYS: ReadonlySet<string> = new Set(["setup", "verify", "conflict_regenerate", "review_exclude"]);
 
-export type OwnerState = "valid" | "invalid" | "unreadable" | "missing";
+type OwnerState = "valid" | "invalid" | "unreadable" | "missing";
 
 export interface OwnerLoad {
   state: OwnerState;
@@ -321,7 +316,11 @@ export type PolicyFileEntry = {
  */
 export function pullTouchesOwnerPolicyFile(files: readonly PolicyFileEntry[]): boolean {
   for (const file of files ?? []) {
-    const names = [normalizePolicyPath(file.filename), normalizePolicyPath(file.previous_filename), normalizePolicyPath(file.previousFilename)];
+    const names = [
+      normalizePolicyPath(file.filename),
+      normalizePolicyPath(file.previous_filename),
+      normalizePolicyPath(file.previousFilename),
+    ];
     if (names.some((name) => name === OWNER_SETTINGS_PATH)) return true;
   }
   return false;
@@ -375,7 +374,12 @@ export interface OwnerAutomergeGateInput {
  * missing owner file for a non-required owner changes nothing.
  */
 export function decideOwnerAutomergeGate(opts: OwnerAutomergeGateInput): OwnerAutomergeGate {
-  const policy = decidePolicyFilePull({ owner: opts.owner, repo: opts.repo, files: opts.files, filesUnreadable: opts.filesUnreadable });
+  const policy = decidePolicyFilePull({
+    owner: opts.owner,
+    repo: opts.repo,
+    files: opts.files,
+    filesUnreadable: opts.filesUnreadable,
+  });
   if (isOwnerBlocked(opts.load, opts.required)) {
     return {
       denySchedule: true,
@@ -414,11 +418,7 @@ export function decideOwnerAdmission(owner: string, load: OwnerLoad, required: b
 
 export type OwnerAdmissionApi = OwnerFileApi &
   OwnerNoteApi & {
-    getCollaboratorPermission?: (
-      owner: string,
-      repo: string,
-      username: string
-    ) => Promise<{ permission?: string }>;
+    getCollaboratorPermission?: (owner: string, repo: string, username: string) => Promise<{ permission?: string }>;
   };
 
 /**
@@ -456,48 +456,6 @@ export async function admitWithOwnerGate(opts: {
     `owner admission denied for ${opts.owner}/${opts.repo}#${opts.index}: ${ownerDenialCause(opts.owner, opts.load, opts.required)}`
   );
   return { admitted: false, deniedByOwner: true, notePosted: posted.posted };
-}
-
-/**
- * Load the owner state and admit one request. Convenience for router call
- * sites with a fake forge in tests and the real forge in production.
- * `required` may be a boolean or derived via `isOwnerRequired`.
- */
-export async function loadAndAdmitWithOwnerGate(opts: {
-  api: OwnerAdmissionApi | undefined;
-  owner: string;
-  repo: string;
-  index: number;
-  botUsername: string;
-  required: boolean;
-  ownerLoad?: OwnerLoad;
-  admit: () => Promise<{ admitted: boolean }> | { admitted: boolean };
-  log?: (message: string) => void;
-}): Promise<{ admitted: boolean; deniedByOwner: boolean; notePosted: boolean; load: OwnerLoad }> {
-  const load = opts.ownerLoad ?? (await loadOwnerSettings(opts.api, opts.owner, { log: opts.log }));
-  const result = await admitWithOwnerGate({ ...opts, load });
-  return { ...result, load };
-}
-
-/**
- * Steering gate for comment/review follow-ups: when the owner blocks, post
- * the denial note once and refuse without calling `admit` (so the
- * collaborator write-access lookup never runs). When open, runs `admit`.
- * Unrelated webhooks get no comment because callers only invoke this for
- * refused pickup/takeover/steering/schedule requests.
- */
-export async function steerWithOwnerGate(opts: {
-  api: OwnerAdmissionApi | undefined;
-  owner: string;
-  repo: string;
-  index: number;
-  botUsername: string;
-  load: OwnerLoad;
-  required: boolean;
-  admit: () => Promise<{ admitted: boolean }> | { admitted: boolean };
-  log?: (message: string) => void;
-}): Promise<{ admitted: boolean; deniedByOwner: boolean; notePosted: boolean }> {
-  return admitWithOwnerGate(opts);
 }
 
 /**

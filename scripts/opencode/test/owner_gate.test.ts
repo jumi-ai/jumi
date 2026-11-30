@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { ensureAutomergeAfterPush, scheduleAutomergeForPr } from "../src/automerge.ts";
 import {
   admitAutomergeLabelWithOwnerGate,
   admitWithOwnerGate,
@@ -14,7 +15,6 @@ import {
   postOwnerDenialNoteOnce,
   pullTouchesOwnerPolicyFile,
 } from "../src/owner_settings.ts";
-import { scheduleAutomergeForPr, ensureAutomergeAfterPush } from "../src/automerge.ts";
 import { maybeTakeoverPr } from "../src/takeover.ts";
 
 function notFoundError(): Error {
@@ -27,13 +27,15 @@ function unreadableError(): Error {
 
 type StickyStore = Map<string, { id: number; body: string }>;
 
-function makeRecordingForge(opts: {
-  ownerContent?: string | undefined;
-  ownerThrows?: Error | undefined;
-  ownerMissing?: boolean;
-  prFiles?: Array<{ filename: string; previous_filename?: string; status?: string }> | undefined;
-  prFilesThrows?: boolean;
-} = {}) {
+function makeRecordingForge(
+  opts: {
+    ownerContent?: string | undefined;
+    ownerThrows?: Error | undefined;
+    ownerMissing?: boolean;
+    prFiles?: Array<{ filename: string; previous_filename?: string; status?: string }> | undefined;
+    prFilesThrows?: boolean;
+  } = {}
+) {
   const collaboratorCalls: string[] = [];
   const cancelCalls: string[] = [];
   const notes: string[] = [];
@@ -456,11 +458,18 @@ describe("owner settings denial (#1028)", () => {
     expect(
       pullTouchesOwnerPolicyFile([{ filename: "renamed.yml", previous_filename: ".jumi.yml", status: "renamed" }])
     ).toBe(true);
-    expect(decidePolicyFilePull({ owner: "acme", repo: "demo", files: [{ filename: ".jumi.yml" }], filesUnreadable: false }).denySchedule).toBe(true);
+    expect(
+      decidePolicyFilePull({ owner: "acme", repo: "demo", files: [{ filename: ".jumi.yml" }], filesUnreadable: false })
+        .denySchedule
+    ).toBe(true);
     expect(isOwnerConfigRepo("acme", ".jumi")).toBe(true);
     expect(isOwnerConfigRepo("acme", "jumi-config")).toBe(true);
-    expect(decidePolicyFilePull({ owner: "acme", repo: ".jumi", files: [], filesUnreadable: false }).denySchedule).toBe(true);
-    expect(decidePolicyFilePull({ owner: "acme", repo: "demo", files: undefined, filesUnreadable: true }).denySchedule).toBe(true);
+    expect(decidePolicyFilePull({ owner: "acme", repo: ".jumi", files: [], filesUnreadable: false }).denySchedule).toBe(
+      true
+    );
+    expect(
+      decidePolicyFilePull({ owner: "acme", repo: "demo", files: undefined, filesUnreadable: true }).denySchedule
+    ).toBe(true);
     const gateRename = decideOwnerAutomergeGate({
       owner: "acme",
       repo: "demo",

@@ -13,11 +13,16 @@ import type { ClaimedLoop } from "./claimed_worktree.ts";
 import { pushClaimedBranch } from "./claimed_worktree.ts";
 import type { ForgeKind } from "./forge.ts";
 import { forgeCapabilities } from "./forge_capabilities.ts";
+import { checkLabelOwnerGate, checkRestoreOwnerGate, checkScheduleOwnerGate } from "./owner_automerge.ts";
+import {
+  cancelOwnedScheduleForBlockedPull,
+  type OwnerLoad,
+  type OwnerPolicy,
+  postOwnerDenialNoteOnce,
+} from "./owner_settings.ts";
 import { senderCanSteer } from "./permissions.ts";
 import type { Forge, IssueTimelineEvent } from "./ports.ts";
 import { discardPushObligationAfterFailedPush, recordPushObligationBeforePush } from "./push_confirm.ts";
-import { cancelOwnedScheduleForBlockedPull, postOwnerDenialNoteOnce, type OwnerLoad, type OwnerPolicy } from "./owner_settings.ts";
-import { checkLabelOwnerGate, checkRestoreOwnerGate, checkScheduleOwnerGate } from "./owner_automerge.ts";
 import { fallbackPolicyDeployment, resolveRepoPolicy } from "./repo_policy.ts";
 import {
   compileReviewExcludePatterns,
@@ -897,7 +902,8 @@ export async function scheduleAutomergeForPr(input: ScheduleAutomergeInput): Pro
 
   const files = await loadPrFiles(api, input.owner, input.repo, input.prNumber, log);
   if (files === undefined) {
-    if (input.ownerLoad !== undefined || input.ownerRequired !== undefined || input.ownerPolicy !== undefined) await cancelOwnedScheduleForBlockedPull(api, input.owner, input.repo, input.prNumber, log);
+    if (input.ownerLoad !== undefined || input.ownerRequired !== undefined || input.ownerPolicy !== undefined)
+      await cancelOwnedScheduleForBlockedPull(api, input.owner, input.repo, input.prNumber, log);
     log(`automerge pull files unreadable for ${input.owner}/${input.repo}#${input.prNumber}: failing closed`);
     await postAutomergeNote(
       api,
@@ -915,11 +921,39 @@ export async function scheduleAutomergeForPr(input: ScheduleAutomergeInput): Pro
     return { scheduled: false };
   }
   {
-    const gate = await checkScheduleOwnerGate({ api, owner: input.owner, repo: input.repo, prNumber: input.prNumber, files: files as Array<{ filename: string; previous_filename?: string }>, ownerLoad: input.ownerLoad, ownerRequired: input.ownerRequired, ownerPolicy: input.ownerPolicy, log });
+    const gate = await checkScheduleOwnerGate({
+      api,
+      owner: input.owner,
+      repo: input.repo,
+      prNumber: input.prNumber,
+      files: files as Array<{ filename: string; previous_filename?: string }>,
+      ownerLoad: input.ownerLoad,
+      ownerRequired: input.ownerRequired,
+      ownerPolicy: input.ownerPolicy,
+      log,
+    });
     if (gate.denied) {
-      if (gate.ownerNote) await postOwnerDenialNoteOnce(api, input.owner, input.repo, input.prNumber, input.botUsername, gate.ownerNote, log);
-      else if (gate.policyKind === "owner-config") await postAutomergeNote(api, input.owner, input.repo, input.prNumber, input.botUsername, `Jumi did not schedule auto-merge on this pull request because it is in the owner settings repository. A person needs to merge once reviews and CI are green.`);
-      else await postAutomergeNote(api, input.owner, input.repo, input.prNumber, input.botUsername, touchedSettingsNote());
+      if (gate.ownerNote)
+        await postOwnerDenialNoteOnce(
+          api,
+          input.owner,
+          input.repo,
+          input.prNumber,
+          input.botUsername,
+          gate.ownerNote,
+          log
+        );
+      else if (gate.policyKind === "owner-config")
+        await postAutomergeNote(
+          api,
+          input.owner,
+          input.repo,
+          input.prNumber,
+          input.botUsername,
+          `Jumi did not schedule auto-merge on this pull request because it is in the owner settings repository. A person needs to merge once reviews and CI are green.`
+        );
+      else
+        await postAutomergeNote(api, input.owner, input.repo, input.prNumber, input.botUsername, touchedSettingsNote());
       return { scheduled: false };
     }
   }
@@ -1462,9 +1496,28 @@ export async function ensureAutomergeAfterPush(input: RestoreAutomergeInput): Pr
   // Unreadable pull files fail closed: neither cancel nor restore.
   if (files === undefined) return;
   {
-    const gate = await checkRestoreOwnerGate({ api: noteApi, owner: input.owner, repo: input.repo, prNumber: input.prNumber, files: files as Array<{ filename: string; previous_filename?: string }>, ownerLoad: input.ownerLoad, ownerRequired: input.ownerRequired, ownerPolicy: input.ownerPolicy, log });
+    const gate = await checkRestoreOwnerGate({
+      api: noteApi,
+      owner: input.owner,
+      repo: input.repo,
+      prNumber: input.prNumber,
+      files: files as Array<{ filename: string; previous_filename?: string }>,
+      ownerLoad: input.ownerLoad,
+      ownerRequired: input.ownerRequired,
+      ownerPolicy: input.ownerPolicy,
+      log,
+    });
     if (gate.denied) {
-      if (gate.ownerNote) await postOwnerDenialNoteOnce(noteApi, input.owner, input.repo, input.prNumber, input.botUsername, gate.ownerNote, log);
+      if (gate.ownerNote)
+        await postOwnerDenialNoteOnce(
+          noteApi,
+          input.owner,
+          input.repo,
+          input.prNumber,
+          input.botUsername,
+          gate.ownerNote,
+          log
+        );
       return;
     }
   }
@@ -1981,10 +2034,29 @@ export async function handleAutomergeLabelChange(opts: {
     return { action: "none" };
   }
   {
-    const gate = await checkLabelOwnerGate({ api: api as never, owner: opts.owner, repo: opts.repo, prNumber: opts.prNumber, ownerLoad: opts.ownerLoad, ownerRequired: opts.ownerRequired, ownerPolicy: opts.ownerPolicy, log });
+    const gate = await checkLabelOwnerGate({
+      api: api as never,
+      owner: opts.owner,
+      repo: opts.repo,
+      prNumber: opts.prNumber,
+      ownerLoad: opts.ownerLoad,
+      ownerRequired: opts.ownerRequired,
+      ownerPolicy: opts.ownerPolicy,
+      log,
+    });
     if (gate.denied) {
-      if (gate.ownerNote) await postOwnerDenialNoteOnce(api as never, opts.owner, opts.repo, opts.prNumber, opts.botUsername, gate.ownerNote, log);
-      if (!opts.deferCancel) await cancelOwnedScheduleForBlockedPull(api as never, opts.owner, opts.repo, opts.prNumber, log);
+      if (gate.ownerNote)
+        await postOwnerDenialNoteOnce(
+          api as never,
+          opts.owner,
+          opts.repo,
+          opts.prNumber,
+          opts.botUsername,
+          gate.ownerNote,
+          log
+        );
+      if (!opts.deferCancel)
+        await cancelOwnedScheduleForBlockedPull(api as never, opts.owner, opts.repo, opts.prNumber, log);
       else log(`automerge label change deferred for ${opts.owner}/${opts.repo}#${opts.prNumber}: cancel-deferred`);
       return { action: opts.deferCancel ? "cancel-deferred" : "none" };
     }

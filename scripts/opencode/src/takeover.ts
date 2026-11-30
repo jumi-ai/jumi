@@ -348,16 +348,18 @@ export async function maybeTakeoverPr(input: TakeoverInput): Promise<TakeoverOut
   // owner) refuses the takeover with one note and no marker, and the
   // collaborator lookup is never used as a fallback.
   {
-    const { decideOwnerAdmission, isOwnerRequired, loadOwnerSettings, postOwnerDenialNoteOnce } =
-      await import("./owner_settings.ts");
-    const ownerLoad =
-      input.ownerLoad ?? (await loadOwnerSettings(input.api, input.owner, { log }));
+    const { decideOwnerAdmission, isOwnerRequired, loadOwnerSettings, postOwnerDenialNoteOnce } = await import(
+      "./owner_settings.ts"
+    );
+    const ownerLoad = input.ownerLoad ?? (await loadOwnerSettings(input.api, input.owner, { log }));
     const required =
       input.ownerRequired ?? (input.ownerPolicy ? isOwnerRequired(input.owner, input.ownerPolicy) : false);
     if (decideOwnerAdmission(input.owner, ownerLoad, required).denied) {
       const { ownerDenialNoteBody, ownerDenialCause } = await import("./owner_settings.ts");
       const body = ownerDenialNoteBody(input.owner, ownerLoad, required);
-      log(`takeover owner denied for ${input.owner}/${input.repo}#${input.prNumber}: ${ownerDenialCause(input.owner, ownerLoad, required)}`);
+      log(
+        `takeover owner denied for ${input.owner}/${input.repo}#${input.prNumber}: ${ownerDenialCause(input.owner, ownerLoad, required)}`
+      );
       await postOwnerDenialNoteOnce(input.api, input.owner, input.repo, input.prNumber, input.botUsername, body, log);
       return { takeover: false, refused: true };
     }

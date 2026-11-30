@@ -37,7 +37,9 @@ export interface ScheduleGateResult {
   policyKind?: "owner-config" | "settings-touch";
 }
 
-function isRenameAway(files: ReadonlyArray<{ filename?: unknown; previous_filename?: unknown; previousFilename?: unknown }>): boolean {
+function isRenameAway(
+  files: ReadonlyArray<{ filename?: unknown; previous_filename?: unknown; previousFilename?: unknown }>
+): boolean {
   for (const file of files) {
     const prev =
       typeof file.previous_filename === "string"
@@ -45,7 +47,10 @@ function isRenameAway(files: ReadonlyArray<{ filename?: unknown; previous_filena
         : typeof file.previousFilename === "string"
           ? file.previousFilename
           : undefined;
-    if (typeof prev === "string" && prev.trim().replace(/\\/g, "/").replace(/^\.\//, "").replace(/^\//, "") === REPO_SETTINGS_PATH) {
+    if (
+      typeof prev === "string" &&
+      prev.trim().replace(/\\/g, "/").replace(/^\.\//, "").replace(/^\//, "") === REPO_SETTINGS_PATH
+    ) {
       return true;
     }
   }
@@ -71,10 +76,8 @@ export async function checkScheduleOwnerGate(opts: {
 }): Promise<ScheduleGateResult> {
   const hasOptIn = opts.ownerLoad !== undefined || opts.ownerRequired !== undefined || opts.ownerPolicy !== undefined;
   if (hasOptIn) {
-    const load: OwnerLoad =
-      opts.ownerLoad ?? (await loadOwnerSettings(opts.api, opts.owner, { log: opts.log }));
-    const required =
-      opts.ownerRequired ?? (opts.ownerPolicy ? isOwnerRequired(opts.owner, opts.ownerPolicy) : false);
+    const load: OwnerLoad = opts.ownerLoad ?? (await loadOwnerSettings(opts.api, opts.owner, { log: opts.log }));
+    const required = opts.ownerRequired ?? (opts.ownerPolicy ? isOwnerRequired(opts.owner, opts.ownerPolicy) : false);
     const gate = decideOwnerAutomergeGate({
       owner: opts.owner,
       repo: opts.repo,
@@ -122,10 +125,8 @@ export async function checkRestoreOwnerGate(opts: {
 }): Promise<{ denied: boolean; ownerNote?: string; policyDenied: boolean }> {
   const hasOptIn = opts.ownerLoad !== undefined || opts.ownerRequired !== undefined || opts.ownerPolicy !== undefined;
   if (hasOptIn) {
-    const load: OwnerLoad =
-      opts.ownerLoad ?? (await loadOwnerSettings(opts.api, opts.owner, { log: opts.log }));
-    const required =
-      opts.ownerRequired ?? (opts.ownerPolicy ? isOwnerRequired(opts.owner, opts.ownerPolicy) : false);
+    const load: OwnerLoad = opts.ownerLoad ?? (await loadOwnerSettings(opts.api, opts.owner, { log: opts.log }));
+    const required = opts.ownerRequired ?? (opts.ownerPolicy ? isOwnerRequired(opts.owner, opts.ownerPolicy) : false);
     const gate = decideOwnerAutomergeGate({
       owner: opts.owner,
       repo: opts.repo,
