@@ -360,36 +360,3 @@ never applied.
   file never auto-merges through Jumi, and turning auto-merge on (or changing any
   later setting) only takes effect once a person has merged it to the default branch.
 
-## Owner settings (`<owner>/jumi-config`)
-
-Slice 1 of an owner-level settings layer modelled on Renovate's inherited org
-config (`<org>/renovate-config`, ranked below repository config). For a repository
-`<owner>/<repo>`, the owner file is `.jumi.yml` on the default branch of
-`<owner>/jumi-config`: that is the config repository's own default branch, never the
-target repository's branch, a pull request head, a fork, or a worktree. It works the
-same for an organization and a user account. Same format, parser, and key names as
-the repository file.
-
-The owner file may not set `setup`, `verify`, `conflict_regenerate`, or
-`review_exclude`: they describe one codebase. An owner file containing any of them
-is invalid and the reason names the key.
-
-Every read ends in exactly one state: `missing` (clean not-found for the
-`jumi-config` repository or for the file on its default branch), `valid` (parses and
-passes the owner-file rules), `invalid` (parse error, unknown key, wrong type, a
-disallowed key, or a broken cross-field rule), or `unreadable` (any other read
-error, a success response without file content, no file-read capability, or an
-unresolvable default branch; transient errors get a short bounded retry before
-landing here).
-
-`JUMI_CONFIG_REQUIRED_OWNERS` (optional, comma-separated owner logins,
-case-insensitive, unset by default) lists owners that must have a readable owner
-file. For a listed owner, `missing` counts as `unreadable`. In this release it only
-classifies; enforcement ships with the denial slices. The existing owner and
-repository allowlists still decide which repositories the factory serves.
-
-For jobs in `<owner>/jumi-config` itself, its `.jumi.yml` is the owner file: the same
-default-branch content serves the existing repository decision and the owner
-diagnostic. An owner-only validation error (for example a `setup` key) changes only
-the diagnostic. Jobs log the owner state next to the existing settings diagnostic
-and otherwise behave exactly as today.
