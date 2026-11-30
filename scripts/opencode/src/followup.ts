@@ -4072,6 +4072,9 @@ export async function implementFollowUp(
           issueNumber: opts.job.issueNumber,
           baseBranch: opts.job.defaultBranch,
           log,
+          strictRefreshSlots: (
+            opts as { strictRefreshSlots?: import("./automerge_review_last.ts").ReviewLastSlotStore }
+          ).strictRefreshSlots,
         });
       } catch {
         // Best-effort: never fail the follow-up on an automerge retry.

@@ -1081,6 +1081,7 @@ export async function processWorkerTick(
         issueNumber: job.issueNumber,
       },
       reviewQueue: store,
+      strictRefreshSlots: store.strictSlots,
     };
     const runImplement = extras.implement ?? implementIssue;
     const runFollowUp = extras.followUp ?? implementFollowUp;
