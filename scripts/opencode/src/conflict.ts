@@ -1018,15 +1018,20 @@ export async function implementConflict(opts: ImplementOptions): Promise<Conflic
   // Owner file denies before any runner starts, push, or hold release.
   // One idempotent note where the job was started; retries do not repeat.
   {
-    const { isOwnerDenied, loadOwnerState, ownerDenialReason } = await import("./owner_denial.ts");
+    const { isOwnerDenied, loadOwnerState, ownerDenialLogReason, ownerDenialReason } = await import("./owner_denial.ts");
     const { upsertWorkerComment } = await import("./gitea_issues.ts");
     let denied: string | undefined;
     try {
       const ownerState = await loadOwnerState(opts.api, opts.job.owner, log, opts.configRequiredOwners);
-      if (isOwnerDenied(ownerState)) denied = ownerDenialReason(opts.job.owner, ownerState);
+      if (isOwnerDenied(ownerState)) {
+        log(`owner settings denied for ${opts.job.owner}: ${ownerDenialLogReason(opts.job.owner, ownerState)}`);
+        denied = ownerDenialReason(opts.job.owner, ownerState);
+      }
     } catch (err) {
       const { errorMessage } = await import("./util/error.ts");
-      denied = `${opts.job.owner}/jumi-config/.jumi.yml could not be read: ${errorMessage(err)}`;
+      const detail = errorMessage(err);
+      log(`owner settings unreadable for ${opts.job.owner}: ${detail}`);
+      denied = ownerDenialReason(opts.job.owner, { state: "unreadable", error: detail });
     }
     if (denied) {
       await upsertWorkerComment(

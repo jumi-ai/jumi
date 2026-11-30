@@ -146,15 +146,25 @@ export function isOwnerDenied(load: OwnerSettingsLoad): boolean {
   return load.state === "invalid" || load.state === "unreadable" || load.state === "missing-required";
 }
 
-/** Failure/note text naming the owner file and the cause. */
+/**
+ * Failure/note text naming only the owner file and the state. Raw
+ * parser/forge detail (`load.error`, which may carry forge request text
+ * including URLs) never goes to the forge; it stays in logs via
+ * `ownerDenialLogReason` and the loader's `log` calls. Matches the
+ * documented contract and the `owner_gate.ts` note pattern.
+ */
 export function ownerDenialReason(owner: string, load: OwnerSettingsLoad): string {
   const display = ownerFileDisplay((owner ?? "").trim() || owner);
-  if (load.state === "invalid") return `${display} is invalid: ${load.error}`;
-  if (load.state === "unreadable") {
-    const detail = (load.error ?? "").trim();
-    return detail ? `${display} could not be read: ${detail}` : `${display} could not be read`;
-  }
+  if (load.state === "invalid") return `${display} is invalid`;
+  if (load.state === "unreadable") return `${display} could not be read`;
   return `${display} could not be read: missing file`;
+}
+
+/** Log-only cause: generic denial reason plus raw detail (never posted to the forge). */
+export function ownerDenialLogReason(owner: string, load: OwnerSettingsLoad): string {
+  const cause = ownerDenialReason(owner, load);
+  const detail = load.state === "invalid" || load.state === "unreadable" ? (load.error ?? "").trim() : "";
+  return detail ? `${cause}: ${detail}` : cause;
 }
 
 /**
@@ -234,7 +244,10 @@ export async function invalidHeadOwnerSettingsFailure(opts: {
     return ownerDenialReason(trimmedOwner, { state: "unreadable", error: msg });
   }
   const parsed = parseOwnerSettingsText(file.content);
-  if (!parsed.ok) return `${ownerFileDisplay(opts.owner)} is invalid: ${parsed.error}`;
+  if (!parsed.ok) {
+    opts.log(`owner settings head invalid for ${opts.owner}/${opts.repo}@${opts.headSha}: ${parsed.error}`);
+    return ownerDenialReason(opts.owner, { state: "invalid", error: parsed.error });
+  }
   return undefined;
 }
 
@@ -247,9 +260,14 @@ export async function resolveOwnerWorkerDenial(
 ): Promise<string | undefined> {
   try {
     const state = await loadOwnerState(api, owner, log, requiredOwners);
-    if (isOwnerDenied(state)) return ownerDenialReason(owner, state);
+    if (isOwnerDenied(state)) {
+      log(`owner settings denied for ${ownerFileDisplay(owner)}: ${ownerDenialLogReason(owner, state)}`);
+      return ownerDenialReason(owner, state);
+    }
   } catch (err) {
-    return `${ownerFileDisplay(owner)} could not be read: ${errorMessage(err)}`;
+    const detail = errorMessage(err);
+    log(`owner settings unreadable for ${ownerFileDisplay(owner)}: ${detail}`);
+    return ownerDenialReason(owner, { state: "unreadable", error: detail });
   }
   return undefined;
 }
@@ -280,9 +298,14 @@ export async function resolveOwnerReviewDenial(
   }
   try {
     const state = await loadOwnerState(api, owner, log, requiredOwners);
-    if (isOwnerDenied(state)) return ownerDenialReason(owner, state);
+    if (isOwnerDenied(state)) {
+      log(`owner settings denied for ${ownerFileDisplay(owner)}: ${ownerDenialLogReason(owner, state)}`);
+      return ownerDenialReason(owner, state);
+    }
   } catch (err) {
-    return `${ownerFileDisplay(owner)} could not be read: ${errorMessage(err)}`;
+    const detail = errorMessage(err);
+    log(`owner settings unreadable for ${ownerFileDisplay(owner)}: ${detail}`);
+    return ownerDenialReason(owner, { state: "unreadable", error: detail });
   }
   return undefined;
 }

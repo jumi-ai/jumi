@@ -336,7 +336,7 @@ describe("owner trusted_senders at the four uses", () => {
       // (forbidden keys), without the collaborator fallback: no one is admitted
       // and no lookup runs. Other uses test the trust list directly (no gate),
       // so they still fall back to write access.
-      const ownerDenied = scenario.name.includes("forbidden setup");
+      const ownerDenied = scenario.name.includes("forbidden");
       // Invalid repository files discard the authors read: skip the authors
       // assertion there and only check the trust outcome via the preloaded list.
       // (Our preloaded list keeps authors, so the check below still applies.)

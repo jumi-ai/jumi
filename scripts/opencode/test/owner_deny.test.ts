@@ -6,6 +6,7 @@ import {
   invalidHeadOwnerSettingsFailure,
   isOwnerDenied,
   loadOwnerState,
+  ownerDenialLogReason,
   ownerDenialReason,
 } from "../src/owner_denial.ts";
 import type { CheckPayload } from "../src/ports.ts";
@@ -98,8 +99,11 @@ describe("owner states", () => {
     expect(isOwnerDenied(await loadOwnerState(api("missing"), "o"))).toBe(false);
     expect(isOwnerDenied(await loadOwnerState(api("valid"), "o"))).toBe(false);
     expect(ownerDenialReason("o", { state: "invalid", error: "boom" })).toContain("o/.jumi/.jumi.yml");
-    expect(ownerDenialReason("o", { state: "invalid", error: "boom" })).toContain("boom");
+    expect(ownerDenialReason("o", { state: "invalid", error: "boom" })).not.toContain("boom");
+    expect(ownerDenialLogReason("o", { state: "invalid", error: "boom" })).toContain("boom");
     expect(ownerDenialReason("o", { state: "unreadable", error: "x" })).toContain("could not be read");
+    expect(ownerDenialReason("o", { state: "unreadable", error: "x" })).not.toContain(": x");
+    expect(ownerDenialLogReason("o", { state: "unreadable", error: "x" })).toContain("x");
     expect(ownerDenialReason("o", { state: "missing-required" })).toContain("could not be read");
   });
   test("repo-only key in owner file is invalid and names the key", async () => {
@@ -145,7 +149,7 @@ describe("review owner denial", () => {
         expect(ran).toBe(0);
         expect(result.status).toBe("skipped");
         expect(result.reason ?? "").toContain("o/.jumi/.jumi.yml");
-        if (mode === "invalid") expect(result.reason ?? "").toContain("bad-key");
+        if (mode === "invalid") expect(result.reason ?? "").not.toContain("bad-key");
         else expect(result.reason ?? "").toContain("could not be read");
         const last = statuses.at(-1);
         expect(last?.state).toBe("failure");
@@ -209,6 +213,7 @@ describe("review owner denial", () => {
     }
   });
   test("jumi-config head adding setup fails and head is not policy", async () => {
+    const logs: string[] = [];
     const failure = await invalidHeadOwnerSettingsFailure({
       api: {
         getPRFiles: async () => [{ filename: ".jumi.yml" }],
@@ -218,10 +223,11 @@ describe("review owner denial", () => {
       repo: "jumi-config",
       prNumber: 7,
       headSha: "headsha",
-      log: () => undefined,
+      log: (message: string) => logs.push(message),
     });
     expect(failure ?? "").toContain("o/.jumi/.jumi.yml");
-    expect(failure ?? "").toContain("setup");
+    expect(failure ?? "").not.toContain("setup");
+    expect(logs.join("\n")).toContain("setup");
   });
   test("jumi-config head deleting the file denies for a required owner", async () => {
     const failure = await invalidHeadOwnerSettingsFailure({

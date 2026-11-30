@@ -17,18 +17,13 @@ import {
   OWNER_SETTINGS_REPOS,
   type OwnerFileApi,
   type OwnerPolicy,
+  parseOwnerSettingsText,
 } from "./owner_settings.ts";
-import { parseRepoSettingsText } from "./repo_settings.ts";
 import { upsertStickyComment } from "./sticky_comment.ts";
 import { errorMessage } from "./util/error.ts";
 
 /** Sticky marker for the one owner-denial note per issue/pull. */
 export const OWNER_NOTE_MARKER = "<!-- jumi-owner-settings -->";
-/**
- * Repository-only keys: read only from the repository file. The owner file
- * must not set them; an owner file that does is invalid.
- */
-const OWNER_FORBIDDEN_KEYS: ReadonlySet<string> = new Set(["setup", "verify", "conflict_regenerate", "review_exclude"]);
 
 type OwnerState = "valid" | "invalid" | "unreadable" | "missing";
 export interface OwnerLoad {
@@ -56,25 +51,6 @@ export function ownerGateFields(input: OwnerGateInput): OwnerGateInput {
 }
 function ownerDisplayName(owner: string, ownerRepo: string): string {
   return `${owner}/${ownerRepo}/${OWNER_SETTINGS_PATH}`;
-}
-
-function ownerOnlyKeyError(key: string): string {
-  return `"${key}" cannot be set in the owner file (owner file "${OWNER_SETTINGS_PATH}")`;
-}
-
-function parseOwnerTextForForbiddenKeys(text: string): string | undefined {
-  let parsed: unknown;
-  try {
-    parsed = Bun.YAML.parse(text);
-  } catch {
-    return undefined;
-  }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
-  const record = parsed as Record<string, unknown>;
-  for (const key of OWNER_FORBIDDEN_KEYS) {
-    if (key in record && record[key] !== undefined) return ownerOnlyKeyError(key);
-  }
-  return undefined;
 }
 
 /**
@@ -136,12 +112,13 @@ export async function loadOwnerSettings(
       sawUnreadable = { error: errorMessage(err) };
       continue;
     }
-    if (file.found !== true || typeof file.content !== "string") continue;
-    const forbidden = parseOwnerTextForForbiddenKeys(file.content);
-    if (forbidden) {
-      return { state: "invalid", error: forbidden, ownerRepo: candidate, ref: resolvedRef };
+    if (file.found !== true) continue;
+    if (typeof file.content !== "string" || file.content.trim() === "") {
+      const msg = `owner file has no content for ${owner}/${candidate}@${resolvedRef}`;
+      log(`owner settings unreadable for ${owner}: ${msg}`);
+      return { state: "unreadable", error: msg, ownerRepo: candidate, ref: resolvedRef };
     }
-    const parsed = parseRepoSettingsText(file.content);
+    const parsed = parseOwnerSettingsText(file.content);
     if (!parsed.ok) {
       return { state: "invalid", error: parsed.error, ownerRepo: candidate, ref: resolvedRef };
     }
