@@ -1394,36 +1394,18 @@ export async function processWorkerTick(
               fallbackHeadSha: slot.headSha,
               fallbackBaseSha: slot.baseSha,
             });
-            if (successor) {
-              await settleStrictSlotForCancelledJob({
-                slots: store.strictSlots,
-                owner: slot.owner,
-                repo: slot.repo,
-                baseBranch: slot.baseBranch,
-                prNumber: slot.prNumber,
-                headSha: slot.headSha,
-                hasSuccessor: true,
-                successor,
-                log: logger,
-                ...(strictSlotGenerationAtStart !== undefined
-                  ? { expectedGeneration: strictSlotGenerationAtStart }
-                  : {}),
-              });
-            } else {
-              await settleStrictSlotForCancelledJob({
-                slots: store.strictSlots,
-                owner: slot.owner,
-                repo: slot.repo,
-                baseBranch: slot.baseBranch,
-                prNumber: slot.prNumber,
-                headSha: slot.headSha,
-                hasSuccessor: false,
-                log: logger,
-                ...(strictSlotGenerationAtStart !== undefined
-                  ? { expectedGeneration: strictSlotGenerationAtStart }
-                  : {}),
-              });
-            }
+            await settleStrictSlotForCancelledJob({
+              slots: store.strictSlots,
+              owner: slot.owner,
+              repo: slot.repo,
+              baseBranch: slot.baseBranch,
+              prNumber: slot.prNumber,
+              headSha: slot.headSha,
+              hasSuccessor: successor !== undefined,
+              ...(successor ? { successor } : {}),
+              log: logger,
+              ...(strictSlotGenerationAtStart !== undefined ? { expectedGeneration: strictSlotGenerationAtStart } : {}),
+            });
           }
         } catch {
           // Best-effort.
