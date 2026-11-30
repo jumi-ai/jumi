@@ -1073,13 +1073,16 @@ export async function implementConflict(opts: ImplementOptions): Promise<Conflic
   const assigned = await recheckAssignedAndOpen(claimed, opts);
   if (assigned) return assigned;
 
-  const { loadRepoConventions } = await import("./repo_settings.ts");
-  const conventions = await loadRepoConventions(opts.api, owner, repo, opts.job.defaultBranch, log).catch(() => ({
-    branchPrefix: "jumi",
-    prTitle: "{title}",
-    commitMessage: "Implement #{issue}: {title}",
-    closingKeyword: "closes" as const,
-  }));
+  const { isOwnerFileUnreadableError, loadRepoConventions } = await import("./repo_settings.ts");
+  const conventions = await loadRepoConventions(opts.api, owner, repo, opts.job.defaultBranch, log).catch((err) => {
+    if (isOwnerFileUnreadableError(err)) throw err;
+    return {
+      branchPrefix: "jumi",
+      prTitle: "{title}",
+      commitMessage: "Implement #{issue}: {title}",
+      closingKeyword: "closes" as const,
+    };
+  });;
   const pr = await resolveWorkerPullRequest(
     opts.api,
     owner,
