@@ -357,7 +357,13 @@ export async function pgMarkPullClosedRow(sql: SqlClient, owner: string, repo: s
 /** Minimal structural surface for the best-effort helpers. No import cycle with the sit store. */
 export interface MaintainerWaitSink {
   clear(owner: string, repo: string, number: number): Promise<void>;
-  rememberMaintainerWait?(owner: string, repo: string, prNumber: number, headSha?: string, decidedAtMs?: number): Promise<void>;
+  rememberMaintainerWait?(
+    owner: string,
+    repo: string,
+    prNumber: number,
+    headSha?: string,
+    decidedAtMs?: number
+  ): Promise<void>;
   clearMaintainerWait?(owner: string, repo: string, prNumber: number): Promise<void>;
   getMaintainerWait?(owner: string, repo: string, prNumber: number): Promise<MaintainerWaitRecord | undefined>;
 }

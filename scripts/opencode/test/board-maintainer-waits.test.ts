@@ -206,7 +206,15 @@ describe("board maintainer waits (#1094)", () => {
     // A newer question overwrites the single per-PR row on the same head.
     await sits.rememberMaintainerWait?.("acme", "demo", 127, HEAD, newerAt);
     // The delayed older completion (stale snapshot version) must not clear it.
-    const keptSameHead = await clearSettledMaintainerWaitBestEffort(sits, "acme", "demo", 127, HEAD, undefined, expected);
+    const keptSameHead = await clearSettledMaintainerWaitBestEffort(
+      sits,
+      "acme",
+      "demo",
+      127,
+      HEAD,
+      undefined,
+      expected
+    );
     expect(keptSameHead).toBe(false);
     expect((await sits.get("acme", "demo", 127))?.reason).toBe("waiting-maintainer");
     expect((await sits.getMaintainerWait?.("acme", "demo", 127))?.headSha).toBe(HEAD);

@@ -611,7 +611,15 @@ export async function settleFollowUpHold(opts: SettleFollowUpHoldOpts): Promise<
         return;
       }
       if (opts.sits && (hadMaintainerWaitAtSnapshot || maintainerWaitSnapshotFailed)) {
-        await clearSettledMaintainerWaitBestEffort(opts.sits, opts.owner, opts.repo, opts.prNumber, sha, log, expectedMaintainerWaitDecidedAt);
+        await clearSettledMaintainerWaitBestEffort(
+          opts.sits,
+          opts.owner,
+          opts.repo,
+          opts.prNumber,
+          sha,
+          log,
+          expectedMaintainerWaitDecidedAt
+        );
       }
       if (holdEnabled && openMaintainers > 0) {
         log(`maintainer hold released for ${opts.owner}/${opts.repo}#${opts.prNumber}: ${openMaintainers} answered`);
@@ -639,7 +647,15 @@ export async function settleFollowUpHold(opts: SettleFollowUpHoldOpts): Promise<
       const settledState = statusInput.kind === "known" ? (statusInput.state ?? "").toLowerCase() : "";
       if (settledState === "success" && opts.sits && (hadMaintainerWaitAtSnapshot || maintainerWaitSnapshotFailed)) {
         const sha = hold?.headSha ?? currentHeadSha;
-        await clearSettledMaintainerWaitBestEffort(opts.sits, opts.owner, opts.repo, opts.prNumber, sha, log, expectedMaintainerWaitDecidedAt);
+        await clearSettledMaintainerWaitBestEffort(
+          opts.sits,
+          opts.owner,
+          opts.repo,
+          opts.prNumber,
+          sha,
+          log,
+          expectedMaintainerWaitDecidedAt
+        );
       }
       // The release already posted on an earlier wake but a resolve failed
       // there: retry the still-open settled threads without re-posting.
