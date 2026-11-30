@@ -1,6 +1,6 @@
 import { type OwnerLoginLists, ownerLoginListsFromSnapshot } from "./owner_login_lists.ts";
-import { effectiveTrustedSenderLoginsWithOwner } from "./owner_trust.ts";
 import { type OwnerSnapshot, resolveOwnerSnapshot } from "./owner_settings.ts";
+import { effectiveTrustedSenderLoginsWithOwner } from "./owner_trust.ts";
 import type { Forge } from "./ports.ts";
 import {
   type CiGateWait,
@@ -118,7 +118,12 @@ export function deriveRepoPolicy(
   owner?: RepoPolicyOwner | readonly string[] | undefined | null
 ): Omit<RepoPolicy, "load" | "status" | "error"> {
   const valid = load.state === "valid";
-  const norm: RepoPolicyOwner | undefined = Array.isArray(owner) ? { trustedSenders: owner } : (owner ?? undefined);
+  const norm: RepoPolicyOwner | undefined =
+    owner == null
+      ? undefined
+      : Array.isArray(owner)
+        ? { trustedSenders: owner as readonly string[] }
+        : (owner as RepoPolicyOwner);
   return {
     trustedSenderLogins: effectiveTrustedSenderLoginsWithOwner(
       deployment.trustedSenderLogins,
@@ -237,7 +242,8 @@ export async function resolveRepoPolicy(
     }
     const additive = ownerLoginListsFromSnapshot(snapshot);
     const rec = snapshot as unknown as Record<string, unknown>;
-    const rawTrusted = (rec["trustedSenders"] as readonly string[] | undefined) ??
+    const rawTrusted =
+      (rec["trustedSenders"] as readonly string[] | undefined) ??
       (rec["trusted_senders"] as readonly string[] | undefined);
     const ownerTrusted = Array.isArray(rawTrusted) ? [...rawTrusted] : undefined;
     const result: RepoPolicyOwner = {
