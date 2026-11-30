@@ -49,6 +49,12 @@ import {
 } from "./pi_conflict_merge.ts";
 import { runPiHop } from "./pi_hop.ts";
 import {
+  fetchPrHeadWithCloseRecheck,
+  guardAndPushPiWorkerBranch,
+  resolvePrHeadForPiCheckout,
+  settlePiClosedPrCheckoutSkip,
+} from "./pi_pr_close.ts";
+import {
   checkPiHandoff,
   classifyPiProviderOutcome,
   type PiAdapterResult,
@@ -171,6 +177,7 @@ interface PiWorkerCheckout {
   branch: string;
   env: Record<string, string | undefined>;
   cleanup: () => Promise<void>;
+  headSha?: string;
 }
 
 type PiPersist = (result: PersistReviewResult) => Promise<void>;
@@ -1146,9 +1153,15 @@ export async function runPiWorkerJob(
   const workdir = seamWorkdir ?? join(opts.config.workdir, `jumi-pi-${opts.owner}-${opts.repo}-${opts.issueNumber}`);
   let release: PiWorkerCheckout | undefined;
   if (seamWorkdir === undefined) {
-    release = opts.seams?.prepareCheckout
-      ? await opts.seams.prepareCheckout(workdir)
-      : await preparePiWorkerCheckout(opts, workdir, log);
+    try {
+      release = opts.seams?.prepareCheckout
+        ? await opts.seams.prepareCheckout(workdir)
+        : await preparePiWorkerCheckout(opts, workdir, log);
+    } catch (err) {
+      const skipped = await settlePiClosedPrCheckoutSkip({ err, saveSkip: savePi, route: firstRoute, role });
+      if (skipped) return skipped;
+      throw err;
+    }
   }
   // Follow-up carries the same snapshot/feedback markdown the legacy path
   // stages: the parent builds it here, writes JUMI_FEEDBACK.md into the Pi
@@ -1559,26 +1572,32 @@ async function preparePiWorkerCheckout(
     if (opts.prNumber === undefined) {
       throw new EngineFailedError(`pi ${opts.kind} needs a pull request number`, false);
     }
-    const pr = await (opts.api as unknown as { getPR: (o: string, r: string, n: number) => Promise<Pull> }).getPR(
-      opts.owner,
-      opts.repo,
-      opts.prNumber
+    const getPR = (opts.api as unknown as { getPR: (o: string, r: string, n: number) => Promise<Pull> }).getPR.bind(
+      opts.api
     );
-    const headRef = pr.head.ref;
-    const headClone = pr.head.repo?.clone_url ?? cloneUrl;
+    const resolved = await resolvePrHeadForPiCheckout(getPR, opts.owner, opts.repo, opts.prNumber);
+    const headRef = resolved.headRef;
+    const headClone = resolved.headCloneUrl ?? cloneUrl;
+    const fetchHead = (args: string[]): Promise<void> =>
+      fetchPrHeadWithCloseRecheck({
+        run,
+        getPR,
+        owner: opts.owner,
+        repo: opts.repo,
+        prNumber: opts.prNumber as number,
+        workdir,
+        args,
+      });
     if (headClone !== cloneUrl) {
-      await run(
-        [
-          "fetch",
-          gitRemoteUrl(validateCloneUrl(headClone, opts.config.giteaUrl), auth),
-          `+refs/heads/${headRef}:refs/remotes/head/${headRef}`,
-        ],
-        workdir
-      );
-      await run(["checkout", "-B", headRef, `refs/remotes/head/${headRef}`], workdir);
+      await fetchHead([
+        "fetch",
+        gitRemoteUrl(validateCloneUrl(headClone, opts.config.giteaUrl), auth),
+        "+refs/heads/" + headRef + ":refs/remotes/head/" + headRef,
+      ]);
+      await run(["checkout", "-B", headRef, "refs/remotes/head/" + headRef], workdir);
     } else {
-      await run(["fetch", "origin", `+refs/heads/${headRef}:refs/remotes/origin/${headRef}`], workdir);
-      await run(["checkout", "-B", headRef, `refs/remotes/origin/${headRef}`], workdir);
+      await fetchHead(["fetch", "origin", "+refs/heads/" + headRef + ":refs/remotes/origin/" + headRef]);
+      await run(["checkout", "-B", headRef, "refs/remotes/origin/" + headRef], workdir);
     }
     branch = headRef;
   }
@@ -1587,7 +1606,13 @@ async function preparePiWorkerCheckout(
   // out of `git status` noise the same way legacy checkouts do, so the
   // release commit below cannot stage provider auth or transcripts.
   await ensureEngineScratchIgnored(workdir);
-  return { branch, env, cleanup: async () => rm(workdir, { recursive: true, force: true }).catch(() => undefined) };
+  const headSha = (await run(["rev-parse", "HEAD"], workdir)).trim();
+  return {
+    branch,
+    env,
+    headSha,
+    cleanup: async () => rm(workdir, { recursive: true, force: true }).catch(() => undefined),
+  };
 }
 
 async function publishPiWorkerRelease(
@@ -1701,7 +1726,28 @@ async function publishPiWorkerRelease(
     await opts.savePi({ kind: "skip", reason, piAttempt: opts.stamp });
     return { status: "skipped", reason };
   }
-  if (!opts.seams?.skipPush) {
+  if (opts.kind !== "implement") {
+    const published = await guardAndPushPiWorkerBranch({
+      getPR: (
+        opts.api as unknown as { getPR: (o: string, r: string, n: number) => Promise<import("./ports.ts").Pull> }
+      ).getPR.bind(opts.api),
+      owner: opts.owner,
+      repo: opts.repo,
+      ...(opts.prNumber !== undefined ? { prNumber: opts.prNumber } : {}),
+      kind: opts.kind,
+      ...(opts.headSha !== undefined ? { jobHeadSha: opts.headSha } : {}),
+      ...(release.headSha !== undefined ? { checkoutHeadSha: release.headSha } : {}),
+      log: opts.log,
+      run,
+      workdir,
+      branch: release.branch,
+      skipPush: opts.seams?.skipPush === true,
+    });
+    if (published.status === "skipped") {
+      await opts.savePi({ kind: "skip", reason: published.reason, piAttempt: opts.stamp });
+      return { status: "skipped", reason: published.reason };
+    }
+  } else if (!opts.seams?.skipPush) {
     await run(["push", "origin", release.branch], workdir);
   }
   let firstClosingKeyword = opts.closingKeyword;

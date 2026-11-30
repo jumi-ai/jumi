@@ -101,6 +101,7 @@ import {
   verifyGiteaSignature,
 } from "./webhook.ts";
 import { createDeliveryDedupe, type DeliveryDedupe } from "./webhook_delivery.ts";
+import { settleClosedPullWorkerReclaimRow } from "./worker_pr_close.ts";
 import {
   cancelLedgerWorkerJobs,
   type HandleWorkerWebhookDeps,
@@ -514,12 +515,18 @@ export function createFetchHandler(config: ServiceConfig, deps: FetchHandlerDeps
             try {
               const [owner, repo] = payload.repository.full_name.split("/");
               const queueStore = deps.queue as unknown as {
-                sits?: { markPullClosed?: (o: string, r: string, n: number) => Promise<void> };
+                sits?: {
+                  markPullClosed?: (o: string, r: string, n: number) => Promise<void>;
+                  clearPullClosed?: (o: string, r: string, n: number) => Promise<void>;
+                };
                 cancelQueuedForPull?: (o: string, r: string, n: number) => Promise<number>;
+                cancelWorkerJobsForPull?: (o: string, r: string, n: number) => Promise<number>;
               };
               const sits = queueStore?.sits;
               if (owner && repo) {
-                await settleReviewsForClosedPull(sits, queueStore, owner, repo, payload.pull_request.number, logger);
+                await settleReviewsForClosedPull(sits, queueStore, owner, repo, payload.pull_request.number, logger, {
+                  api: deps.worker?.api,
+                });
               }
             } catch {
               // Best-effort marker only; the skip below owns the response.
@@ -962,6 +969,9 @@ async function publishWorkerReclaimRow(
 ): Promise<void> {
   if (row.leasedBy == null) throw new Error(`cannot mark published for job ${row.id}`);
   const token = row.leasedBy;
+  // Obsolete work for a closed/merged pull settles with a clear ledger reason
+  // and no issue-sticky write; see settleClosedPullWorkerReclaimRow.
+  if (await settleClosedPullWorkerReclaimRow(store, row, logger)) return;
   const reason = row.error ?? row.resultReason ?? "Jumi failed: max attempts exceeded";
   if (row.issueNumber != null) {
     await upsertWorkerComment(api, row.owner, row.repo, row.issueNumber, config.botUsername, reason);

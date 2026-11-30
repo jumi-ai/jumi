@@ -37,6 +37,7 @@ import type { HoldStatusApi } from "./suggestion_hold.ts";
 import type { IssueJob, ReviewJob } from "./types.ts";
 import { errorMessage } from "./util/error.ts";
 import { assertRepositoryPolicy, parsePullRequestPayload, peekWebhookAction, type WebhookPolicy } from "./webhook.ts";
+import { cancelWorkerJobsForPullClosedBestEffort } from "./worker_pr_close.ts";
 
 export type WorkerWebhookPolicy = WebhookPolicy & {
   botUsername: string;
@@ -366,17 +367,19 @@ async function cancelReviewsForPullClosedBestEffort(
   }
 }
 
-/** Shared closed-pull settle: board marker + review cancel, each best-effort and independent. */
+/** Shared closed-pull settle: board marker, review cancel, and worker cancel, each best-effort and independent. */
 export async function settleReviewsForClosedPull(
-  sits: Pick<RouterSitStore, "markPullClosed"> | undefined,
+  sits: Pick<RouterSitStore, "markPullClosed" | "clearPullClosed"> | undefined,
   review: unknown,
   owner: string,
   repo: string,
   prNumber: number,
-  logger: (message: string) => void
+  logger: (message: string) => void,
+  opts?: { api?: unknown }
 ): Promise<void> {
   await markPullClosedBestEffort(sits as RouterSitStore | undefined, owner, repo, prNumber, logger);
   await cancelReviewsForPullClosedBestEffort(review, owner, repo, prNumber, logger);
+  await cancelWorkerJobsForPullClosedBestEffort(review, sits, opts?.api, owner, repo, prNumber, logger);
   const store = review as
     | { markFindingsOpenAtMerge?: (o: string, r: string, n: number) => Promise<number> }
     | undefined;
@@ -669,7 +672,9 @@ export async function handleWorkerWebhookEvent(
               const [owner, repo] = payload.repository.full_name.split("/");
               const prNumber = payload.pull_request.number;
               if (owner && repo) {
-                await settleReviewsForClosedPull(deps.sits, deps.review, owner, repo, prNumber, logger);
+                await settleReviewsForClosedPull(deps.sits, deps.review, owner, repo, prNumber, logger, {
+                  api: deps.api,
+                });
                 const cleared = await clearSitForEnqueue(deps.sits, owner, repo, prNumber, logger);
                 if (cleared) return cleared;
               }
@@ -677,7 +682,9 @@ export async function handleWorkerWebhookEvent(
               const [owner, repo] = payload.repository.full_name.split("/");
               const prNumber = payload.pull_request.number;
               if (owner && repo) {
-                await settleReviewsForClosedPull(undefined, deps.review, owner, repo, prNumber, logger);
+                await settleReviewsForClosedPull(undefined, deps.review, owner, repo, prNumber, logger, {
+                  api: deps.api,
+                });
               }
             }
             return skipped(action ? `unsupported action ${action}` : "no waiting issues to wake", logger);
@@ -688,13 +695,28 @@ export async function handleWorkerWebhookEvent(
             const [owner, repo] = payload.repository.full_name.split("/");
             const prNumber = payload.pull_request.number;
             if (owner && repo) {
-              await settleReviewsForClosedPull(deps.sits, deps.review, owner, repo, prNumber, logger);
+              await settleReviewsForClosedPull(deps.sits, deps.review, owner, repo, prNumber, logger, {
+                api: deps.api,
+              });
             }
           } catch {
             // Best-effort marker only; the enqueue below owns the response.
           }
           return await enqueueJobList(jobs, deps.queue, delivery, logger, deps.sits);
         } catch (err) {
+          // Dependency-wake lookup failures must not skip the close settle:
+          // the pull is still closed, so cancel review/worker rows first.
+          try {
+            const [owner, repo] = payload.repository.full_name.split("/");
+            const prNumber = payload.pull_request.number;
+            if (owner && repo) {
+              await settleReviewsForClosedPull(deps.sits, deps.review, owner, repo, prNumber, logger, {
+                api: deps.api,
+              });
+            }
+          } catch {
+            // Best-effort settle only; the wake failure owns the response.
+          }
           return wakeFailedResponse(err, logger);
         }
       }
