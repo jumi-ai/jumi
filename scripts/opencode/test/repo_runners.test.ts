@@ -157,7 +157,9 @@ describe("resolveRepoChain", () => {
     const res = await resolveRepoChain({
       api: {
         getRepoFile: async (_o: string, r: string) =>
-          r === "jumi-config" ? { found: true, content: "automerge: true\n" } : { found: true, content: "nope: 1\n" },
+          r === "jumi-config" || r === ".jumi"
+            ? { found: true, content: "automerge: true\n" }
+            : { found: true, content: "nope: 1\n" },
       },
       owner: "o",
       repo: "r",
@@ -228,7 +230,9 @@ describe("review runner allow-list", () => {
       let ran = 0;
       const { api, statuses } = repoRunnersApi({
         getRepoFile: async (_o: string, r: string) =>
-          r === "jumi-config" ? { found: true, content: "automerge: true\n" } : { found: true, content: "nope: 1\n" },
+          r === "jumi-config" || r === ".jumi"
+            ? { found: true, content: "automerge: true\n" }
+            : { found: true, content: "nope: 1\n" },
       });
       const result = await reviewPullRequest({
         api: api as never,
@@ -550,7 +554,9 @@ describe("applyRepoChain fail-closed ordering", () => {
       applyRepoChain({
         api: {
           getRepoFile: async (_o: string, r: string) =>
-            r === "jumi-config" ? { found: true, content: "automerge: true\n" } : { found: true, content: "nope: 1\n" },
+            r === "jumi-config" || r === ".jumi"
+              ? { found: true, content: "automerge: true\n" }
+              : { found: true, content: "nope: 1\n" },
         },
         owner: "o",
         repo: "r",
@@ -571,7 +577,9 @@ describe("applyRepoChain fail-closed ordering", () => {
       let ran = 0;
       const { api } = repoRunnersApi({
         getRepoFile: async (_o: string, r: string) =>
-          r === "jumi-config" ? { found: true, content: "automerge: true\n" } : { found: true, content: "nope: 1\n" },
+          r === "jumi-config" || r === ".jumi"
+            ? { found: true, content: "automerge: true\n" }
+            : { found: true, content: "nope: 1\n" },
         createCommitStatus: async () => {
           throw new Error("status store unavailable");
         },

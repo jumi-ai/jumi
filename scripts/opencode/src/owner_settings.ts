@@ -42,19 +42,14 @@ export const OWNER_SETTINGS_REPOS: readonly string[] = [OWNER_SETTINGS_REPO, OWN
 /** Owner file path: same name as the repository file. */
 export const OWNER_SETTINGS_PATH = REPO_SETTINGS_PATH;
 
-/** Deployment setting listing owners that must have a readable owner file. */
-export const OWNER_REQUIRED_ENV = "JUMI_CONFIG_REQUIRED_OWNERS";
+import { isOwnerRequired, normalizeRequiredOwners, parseRequiredOwners } from "./owner_required.ts";
+export { isOwnerRequired, normalizeRequiredOwners, OWNER_REQUIRED_ENV, parseRequiredOwners } from "./owner_required.ts";
+export type { OwnerPolicy } from "./owner_required.ts";
 
 /** Keys the owner file may not set: they describe one codebase, plus the repository-only additions key. Single source of truth in `repo_settings_trust.ts`. */
 import { OWNER_DISALLOWED_KEYS } from "./repo_settings_trust.ts";
 
 export { OWNER_DISALLOWED_KEYS };
-
-export interface OwnerPolicy {
-  giteaUrl?: string;
-  allowedOrgs: readonly string[];
-  allowedRepos: readonly string[];
-}
 
 /** Parsed owner settings: same shape as the repository settings when valid. */
 export type OwnerSnapshot =
@@ -101,76 +96,6 @@ export function parseOwnerSettingsText(text: string): OwnerParse {
   const parsed = parseRepoSettingsText(text);
   if (!parsed.ok) return parsed;
   return { ok: true, settings: parsed.settings as unknown as Record<string, unknown> };
-}
-
-/** Parse `JUMI_CONFIG_REQUIRED_OWNERS` into lowercase owner logins. */
-export function parseRequiredOwners(env: Record<string, string | undefined> = process.env): string[] {
-  const raw = env[OWNER_REQUIRED_ENV];
-  if (!raw) return [];
-  const seen = new Set<string>();
-  for (const part of raw.split(",")) {
-    const login = part.trim().toLowerCase();
-    if (!login || seen.has(login)) continue;
-    seen.add(login);
-  }
-  return [...seen];
-}
-
-/** Parse required owners from an already-split list (tests and callers). */
-export function normalizeRequiredOwners(list: readonly string[] | undefined | null): Set<string> {
-  const out = new Set<string>();
-  for (const entry of list ?? []) {
-    const login = entry.trim().toLowerCase();
-    if (login) out.add(login);
-  }
-  return out;
-}
-
-/**
- * Whether `owner` is a required owner.
- *
- * Two call shapes share this name (one function, union parameter):
- * - required-owner set/list (`Set<string> | readonly string[]`), used by the
- *   `#1026` snapshot loaders (`JUMI_CONFIG_REQUIRED_OWNERS` semantics). A
- *   missing owner file for a required owner blocks like invalid/unreadable;
- *   missing for anyone else changes nothing.
- * - allowlist policy (`OwnerPolicy` with `allowedOrgs` / `allowedRepos`),
- *   used by the `#1028` admission/automerge gate: Jumi is configured to
- *   serve the owner when it is allowlisted directly or via a repo entry.
- */
-export function isOwnerRequired(
-  owner: string,
-  required: Set<string> | readonly string[] | OwnerPolicy | undefined | null
-): boolean {
-  if (!required) return false;
-  if (required instanceof Set) {
-    return required.has(owner.trim().toLowerCase());
-  }
-  if (Array.isArray(required)) {
-    const needle = owner.trim().toLowerCase();
-    return required.some((entry) => entry.trim().toLowerCase() === needle);
-  }
-  const policy = required as OwnerPolicy;
-  if (!Array.isArray((policy as OwnerPolicy).allowedOrgs) && !Array.isArray((policy as OwnerPolicy).allowedRepos)) {
-    return false;
-  }
-  const needle = owner.toLowerCase();
-  if ((policy.allowedOrgs ?? []).some((entry) => entry.trim().toLowerCase() === needle || entry.trim() === "*")) {
-    return true;
-  }
-  for (const entry of policy.allowedRepos ?? []) {
-    const trimmed = entry.trim();
-    if (!trimmed) continue;
-    if (trimmed === "*" || trimmed === "*/*") return true;
-    const slash = trimmed.indexOf("/");
-    if (slash < 0) {
-      if (trimmed.toLowerCase() === needle) return true;
-      continue;
-    }
-    const entryOwner = trimmed.slice(0, slash).toLowerCase();
-    if (entryOwner === needle || entryOwner === "*") return true;
-  }
-  return false;
 }
 
 /** Whether a read failure is worth one bounded retry (5xx, 429, network). */

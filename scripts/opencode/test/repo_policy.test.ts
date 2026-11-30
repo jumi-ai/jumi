@@ -61,9 +61,10 @@ describe("resolveRepoPolicy load-state table", () => {
     expect(policy.pickupLabel).toBe("jumi");
     expect(policy.ciGateWait).toBe("required");
     expect(policy.mode).toBe("full");
-    // One repository read plus one owner-file read: both files are missing,
-    // so the deployer lists apply unchanged.
-    expect(api.callsTo("getRepoFile")).toHaveLength(2);
+    // One repository read plus two owner-file reads (`.jumi` then the
+    // `jumi-config` alias): both files are missing, so the deployer lists
+    // apply unchanged.
+    expect(api.callsTo("getRepoFile")).toHaveLength(3);
   });
 
   test("invalid file keeps deployment caps with status invalid", async () => {
