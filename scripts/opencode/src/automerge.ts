@@ -186,41 +186,6 @@ function unrestoredMethodNotAllowedNote(method: string): string {
   );
 }
 
-/**
- * Configured GitHub merge method. A `false` allow flag refuses the method
- * (no fallback); an unknown flag (older forge, fakes) trusts the setting.
- * A Gitea-only value resolves `undefined` (never scheduled on GitHub).
- */
-function githubMergeMethodForConfiguredRepo(
-  repo: { allowMergeCommit?: boolean; allowSquashMerge?: boolean; allowRebaseMerge?: boolean },
-  method: string
-): "MERGE" | "SQUASH" | "REBASE" | undefined {
-  // Compatibility wrapper; the table policy holds the implementation.
-  return forgeCapabilities("github").mergePolicy.methodForConfiguredRepo(repo, method) as
-    | "MERGE"
-    | "SQUASH"
-    | "REBASE"
-    | undefined;
-}
-
-/**
- * Configured Gitea merge style. A `false` allow flag refuses the method
- * (no fallback); an unknown flag (older forge, fakes) trusts the setting.
- */
-function giteaMergeMethodForConfiguredRepo(
-  repo: {
-    allowMergeCommits?: boolean;
-    allowSquashMerge?: boolean;
-    allowRebase?: boolean;
-    allowRebaseExplicit?: boolean;
-    allowFastForwardOnlyMerge?: boolean;
-  },
-  method: string
-): string | undefined {
-  // Compatibility wrapper; the table policy holds the implementation.
-  return forgeCapabilities("gitea").mergePolicy.methodForConfiguredRepo(repo, method);
-}
-
 async function postAutomergeNote(
   api: AutomergeApi,
   owner: string,
@@ -358,7 +323,7 @@ function automergeConflictNote(automergeLabel: string, noAutomergeLabel: string)
 }
 
 function automergeUntrustedNote(automergeLabel: string, adder: string | undefined): string {
-  const who = adder && adder.trim() ? `@${adder.trim()}` : "its labeller";
+  const who = adder?.trim() ? `@${adder.trim()}` : "its labeller";
   return (
     `Jumi did not schedule auto-merge on this pull request: the \`${automergeLabel}\` label was added by ` +
     `${who}, who may not turn auto-merge on. A person with write access needs to add the label, or a person needs to merge once reviews and CI are green.`

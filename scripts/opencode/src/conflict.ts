@@ -372,9 +372,8 @@ export async function needsConflict(opts: {
   getRepoFile?(owner: string, repo: string, path: string, ref: string): Promise<{ found: boolean; content?: string }>;
   getRepo?(owner: string, repo: string): Promise<{ default_branch?: string }>;
 }): Promise<boolean> {
-  const { effectiveConflictRounds, effectiveIgnoreConflictsLabel, loadRepoSettings } = await import(
-    "./repo_settings.ts"
-  );
+  const { effectiveConflictRounds, effectiveIgnoreConflictsLabel, isOwnerFileUnreadableError, loadRepoSettings } =
+    await import("./repo_settings.ts");
   let load: import("./repo_settings.ts").RepoSettingsLoad = { state: "missing" };
   if (opts.defaultBranch && typeof opts.getRepoFile === "function") {
     if (typeof opts.getRepo !== "function") {
@@ -389,7 +388,12 @@ export async function needsConflict(opts: {
         opts.repo,
         opts.defaultBranch
       );
-    } catch {
+    } catch (err) {
+      // An owner-file lookup error (forge error resolving/reading
+      // `<owner>/jumi-config`, not a 404) fails closed: no conflict work
+      // starts instead of proceeding with deployment-only defaults that
+      // drop owner narrowing.
+      if (isOwnerFileUnreadableError(err)) return false;
       load = { state: "missing" };
     }
   }

@@ -50,17 +50,17 @@ export function parseAutomergeLabelEvent(rawBody: Uint8Array): ParsedLabelEvent 
   }
   if (typeof parsed !== "object" || parsed === null) return undefined;
   const record = parsed as Record<string, unknown>;
-  const action = typeof record["action"] === "string" ? (record["action"] as string) : "";
+  const action = typeof record.action === "string" ? (record.action as string) : "";
   const isGithubAction = action === "labeled" || action === "unlabeled";
   const isGiteaAction = action === "label_updated" || action === "label_cleared";
   if (!isGithubAction && !isGiteaAction) return undefined;
-  const repository = record["repository"] as
+  const repository = record.repository as
     | { full_name?: string; default_branch?: string; html_url?: string; clone_url?: string }
     | undefined;
   const fullName = typeof repository?.full_name === "string" ? repository.full_name : "";
   const [owner, repo] = fullName.split("/");
   if (!owner || !repo) return undefined;
-  const sender = record["sender"] as { login?: string } | undefined;
+  const sender = record.sender as { login?: string } | undefined;
   const htmlUrl = typeof repository?.html_url === "string" ? repository.html_url : undefined;
   const cloneUrl = typeof repository?.clone_url === "string" ? repository.clone_url : undefined;
   const baseBranch = typeof repository?.default_branch === "string" ? repository.default_branch : undefined;
@@ -71,7 +71,7 @@ export function parseAutomergeLabelEvent(rawBody: Uint8Array): ParsedLabelEvent 
   // Gitea `pull_request_label` / `issue_label`: full label list in the
   // payload, no single `label`. Re-read the PR's current labels downstream.
   if (isGiteaAction) {
-    const pr = record["pull_request"] as { number?: number } | undefined;
+    const pr = record.pull_request as { number?: number } | undefined;
     if (typeof pr?.number === "number") {
       return {
         owner,
@@ -85,7 +85,7 @@ export function parseAutomergeLabelEvent(rawBody: Uint8Array): ParsedLabelEvent 
         giteaResync: true,
       };
     }
-    const issue = record["issue"] as { number?: number; pull_request?: unknown; is_pull?: boolean } | undefined;
+    const issue = record.issue as { number?: number; pull_request?: unknown; is_pull?: boolean } | undefined;
     if (typeof issue?.number === "number") {
       const isPr = issue.pull_request != null || issue.is_pull === true;
       if (!isPr) return undefined;
@@ -103,11 +103,11 @@ export function parseAutomergeLabelEvent(rawBody: Uint8Array): ParsedLabelEvent 
     }
     return undefined;
   }
-  const label = record["label"] as { name?: string } | string | undefined;
+  const label = record.label as { name?: string } | string | undefined;
   const labelName = typeof label === "string" ? label : (label?.name ?? "");
   if (!labelName.trim()) return undefined;
   // PR number: prefer pull_request.number, else issue.number when it is a PR.
-  const pr = record["pull_request"] as { number?: number } | undefined;
+  const pr = record.pull_request as { number?: number } | undefined;
   if (typeof pr?.number === "number") {
     return {
       owner,
@@ -120,7 +120,7 @@ export function parseAutomergeLabelEvent(rawBody: Uint8Array): ParsedLabelEvent 
       ...extras,
     };
   }
-  const issue = record["issue"] as { number?: number; pull_request?: unknown; is_pull?: boolean } | undefined;
+  const issue = record.issue as { number?: number; pull_request?: unknown; is_pull?: boolean } | undefined;
   if (typeof issue?.number === "number") {
     const isPr = issue.pull_request != null || issue.is_pull === true;
     if (!isPr) return undefined;
