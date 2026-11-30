@@ -348,7 +348,7 @@ export async function settleFollowUpHold(opts: SettleFollowUpHoldOpts): Promise<
       const load = failOpenLoadFromSnapshot(snapshot);
       holdEnabled = isMaintainerQuestionsHoldEnabled(load);
       blockingAuthors = effectiveBlockingQuestionAuthors(opts.deploymentBlocking, load);
-      effectiveTrusted = effectiveTrustedSenderLogins(opts.deploymentTrusted, load);
+      effectiveTrusted = effectiveTrustedSenderLogins(opts.deploymentTrusted, load, { log });
       effectiveIgnore = effectiveFollowupIgnoreLogins(opts.deploymentIgnore, load);
     } catch (err) {
       log(

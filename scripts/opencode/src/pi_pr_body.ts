@@ -1,18 +1,21 @@
 /**
- * Pi follow-up/conflict PR-body helpers (split from `pi_jobs.ts` for the
- * file-size ratchet): the pre-session `JUMI_PR.md` seed plus the shared
- * legacy refresh builder live here so `pi_jobs.ts` keeps a single
- * post-settlement call site that cannot drift.
+ * Pi first-open plus follow-up/conflict PR-body helpers (split from `pi_jobs.ts`
+ * for the file-size ratchet): the pre-session `JUMI_PR.md` seed, the
+ * first-open closing-policy formatter, plus the shared legacy refresh
+ * builder live here so `pi_jobs.ts` keeps a single post-settlement call
+ * site that cannot drift.
  */
 
 import { rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
+  buildPullRequestBody,
   buildRefreshedWorkerPrBody,
   jumiPrBodyRegion,
   PR_DESCRIPTION_FILE,
   type RemainingItem,
   seedPullRequestDescription,
+  wrapJumiPrBody,
 } from "./implement.ts";
 import type { IssueApi, Pull } from "./ports.ts";
 import { loadRepoConventions } from "./repo_settings.ts";
@@ -70,6 +73,49 @@ export async function preparePiWorkerPrSeed(opts: {
     return { prSeed, closingKeyword: conventions.closingKeyword, pr };
   } catch {
     return { prSeed, closingKeyword: undefined, pr };
+  }
+}
+
+/** First-open body for Pi implements: publisher decides Fixes/Refs via the shared rule table. */
+export function buildPiFirstPrBody(opts: {
+  issueNumber: number;
+  description: string;
+  remaining?: readonly RemainingItem[] | null | undefined;
+  runner: RunnerStamp;
+  secrets?: readonly (string | undefined)[];
+  closingKeyword?: string;
+}): string {
+  return wrapJumiPrBody(
+    buildPullRequestBody(
+      opts.issueNumber,
+      opts.description,
+      opts.runner,
+      opts.secrets ?? [],
+      opts.closingKeyword,
+      opts.remaining
+    )
+  );
+}
+
+/** Repo closing keyword for a Pi first-open (fail-open default Fixes, never throws). */
+export async function loadPiImplementClosingKeyword(opts: {
+  api: IssueApi;
+  owner: string;
+  repo: string;
+  defaultBranch: string;
+  log: (message: string) => void;
+}): Promise<string | undefined> {
+  try {
+    const conventions = await loadRepoConventions(
+      opts.api as unknown as Parameters<typeof loadRepoConventions>[0],
+      opts.owner,
+      opts.repo,
+      opts.defaultBranch,
+      opts.log
+    );
+    return conventions.closingKeyword;
+  } catch {
+    return undefined;
   }
 }
 

@@ -18,9 +18,9 @@ type makes the whole file invalid, and invalid is never treated as "no file". Ea
 has exactly one spelling (snake_case): a hyphen or camelCase variant is an unknown key,
 rejected as `unknown key "..." (did you mean "..."?)` when it normalizes to a known key.
 Every list key rejects blank or non-string entries: one blank entry makes the whole file
-invalid instead of being dropped. An explicitly empty `allowed_runners` or `trusted_senders`
+invalid instead of being dropped. An explicitly empty `allowed_runners`, `trusted_senders`, or `additional_trusted_senders`
 list is invalid (no runner could work on the repository, or no sender could start work,
-so use `mode: off` or `mode: review-only` instead). A missing file is normal and silent.
+so use `mode: off` or `mode: review-only` instead; an empty `additional_trusted_senders` adds nothing, so omit the key). A missing file is normal and silent.
 
 ## Key table
 
@@ -29,6 +29,7 @@ file. "Deployer setting" is the environment / deployment value the key combines 
 
 | Key | Type | Default when absent | Effect | Combines with deployer setting |
 |-----|------|---------------------|--------|-------------------------------|
+| `additional_trusted_senders` | list of logins | `[]` (none) | Logins added to the base trusted-sender list: the repository's `trusted_senders` when set, otherwise the owner file's, otherwise the deployment `TRUSTED_SENDER_LOGINS`. The combination is the base plus these additions (case-insensitive duplicates dropped, base order then additions order), then capped by the deployment list when `TRUSTED_SENDER_LOGINS` is set — so the key never gets around the deployment limit, and with only the env list as the base it adds nothing new. With no base anywhere the additions are ignored and admission behaves as if the key were absent (today's write-access lookup); the ignore is logged and a refused listed login still gets one note. The key never mixes "listed" with "anyone with write access". Applies everywhere the trusted-sender check applies: starting implement (assign / pickup label), steering follow-up, the `takeover_authors` admission check, and admitting the auto-merge label. Logins match whole, case-insensitive; a blank or non-string entry makes the whole file invalid. An explicitly empty list is invalid (omit the key instead). The owner file may not set this key. Set it in repository files only once every running reader supports it | Ceiling: when `TRUSTED_SENDER_LOGINS` is set, the effective list is the capped combination (a repository can add only within the ceiling, never widen it); when unset, the combination alone admits |
 | `allowed_runners` | list of runner names | no restriction (the full active chain) | Narrows every job for the repository — review, implement, follow-up, conflict — to the chain entries whose name is on the list, keeping chain order | Narrowing only: names outside the active chain grant nothing and are only logged. An explicitly empty list is invalid (the whole file is invalid — use `mode: off` or `mode: review-only` instead); a non-empty list that matches nothing fails closed with no runner job starting (see Runners row below). Without `JUMI_RUNNERS_FILE` the chain is synthesized and its entries are stably named `primary` (and `fallback` when a fallback model is set) |
 | `auto_rerun_flakes` | boolean | `true` (rerun once, as today) | `false` turns off the automatic rerun after a worker `no_changes` on red CI: no forge rerun call ever happens and the round keeps today's no-changes sit. Absent (or a missing/invalid/unreadable file) reruns each still-failed check once per head SHA and check name, then falls back to the no-changes sit once the budget is spent. Exactly one spelling: `auto-rerun-flakes` or `autoRerunFlakes` is an unknown key rejected with the usual "did you mean" error | No deployer setting |
 | `automerge` | boolean | `false` (off) | `true` lets Jumi schedule the forge's native auto-merge on pull requests it opens, once every other gate passes | Both switches: the deployment (`JUMI_AUTOMERGE_ENABLED` on, and deprecated `JUMI_AUTOMERGE_REPOS` when set must allow the repository) **and** this key must be `true` — unless a per-PR override label decides (see below). Either one alone schedules nothing |
@@ -76,7 +77,7 @@ file. "Deployer setting" is the environment / deployment value the key combines 
 | `timeouts.followup` | integer minutes, at least 1 | `FOLLOWUP_TIMEOUT_MS`. Does not inherit `OPENCODE_TIMEOUT_MS` | How long follow-up rounds (`follow-up` jobs) may run | Ceiling: `FOLLOWUP_TIMEOUT_MAX_MS` (unset defaults to the deployment timeout for this kind) |
 | `timeouts.implement` | integer minutes, at least 1 | `OPENCODE_TIMEOUT_MS` (worker default is 4h) | How long first implementations may run | Ceiling: `OPENCODE_TIMEOUT_MAX_MS`, same rule as `review`. Each kind has its own deployer maximum |
 | `timeouts.review` | integer minutes, at least 1 | `OPENCODE_TIMEOUT_MS` | How long reviews may run | Ceiling: `OPENCODE_TIMEOUT_MAX_MS` (unset defaults to the deployment timeout, so a repository can only shorten out of the box); a value above the maximum runs with the maximum |
-| `trusted_senders` | list of logins | deployment list (`TRUSTED_SENDER_LOGINS`) or write access | Repository version of `TRUSTED_SENDER_LOGINS`. Applies everywhere that check applies: starting implement (assign / pickup label), steering follow-up, the `takeover_authors` admission check, and admitting the auto-merge label. When the deployment sets `TRUSTED_SENDER_LOGINS`, the effective list is the intersection: a repository can narrow it, never widen it. When the deployment leaves it unset, the repository list is the list (listing is the admit, same as the env list today, no forge permission lookup). Neither set keeps the write-access fallback. Combining two otherwise valid policies can leave no eligible senders: that explicitly empty effective list (`[]`, distinct from an absent policy) denies everyone without a forge lookup; only a truly unconfigured policy (or only blank deployment entries) keeps the write-access fallback. Logins match whole, case-insensitive; a blank or non-string entry makes the whole file invalid. An explicitly empty list is invalid (use `mode: off` or `mode: review-only` to stop work), the same reasoning as `allowed_runners`. An unreadable settings file falls back to the deployment behaviour, but an invalid file never widens access | Intersection (ceiling): when `TRUSTED_SENDER_LOGINS` is set, the effective list is the intersection; when unset, the repository list alone admits |
+| `trusted_senders` | list of logins | deployment list (`TRUSTED_SENDER_LOGINS`) or write access | Repository version of `TRUSTED_SENDER_LOGINS` (see also `additional_trusted_senders`, which adds logins on top of this list). Applies everywhere that check applies: starting implement (assign / pickup label), steering follow-up, the `takeover_authors` admission check, and admitting the auto-merge label. When the deployment sets `TRUSTED_SENDER_LOGINS`, the effective list is the intersection: a repository can narrow it, never widen it. When the deployment leaves it unset, the repository list is the list (listing is the admit, same as the env list today, no forge permission lookup). Neither set keeps the write-access fallback. Combining two otherwise valid policies can leave no eligible senders: that explicitly empty effective list (`[]`, distinct from an absent policy) denies everyone without a forge lookup; only a truly unconfigured policy (or only blank deployment entries) keeps the write-access fallback. Logins match whole, case-insensitive; a blank or non-string entry makes the whole file invalid. An explicitly empty list is invalid (use `mode: off` or `mode: review-only` to stop work), the same reasoning as `allowed_runners`. An unreadable settings file falls back to the deployment behaviour, but an invalid file never widens access | Intersection (ceiling): when `TRUSTED_SENDER_LOGINS` is set, the effective list is the intersection; when unset, the repository list alone admits |
 | `verify` | mapping (see the four rows below) | absent (no verify) | Runs the repository's fast checks after the worker exits with commits and before the push, for `implement` and `follow-up` jobs only. Reviews never run verify; they read its `Verify:` line in the PR body. Read from the default branch only; a pull request cannot change its own verify. `run` is required; `timeout`, `attempts`, and `kinds` are optional. A code failure resumes the same runner session with the exact command and the redacted output tail; timeouts and infrastructure errors (missing command, spawn failure) never resume. Attempts are bounded; the job pushes anyway after the last one. Unknown sub-keys, a non-mapping `verify`, a missing or blank `run`, a non-integer or below-1 `timeout`, a negative or non-integer `attempts`, or a blank or unknown `kinds` entry makes the whole file invalid. Exactly one spelling per key; dash and camel spellings are unknown keys rejected with "did you mean" | Kill switch `JUMI_VERIFY_ENABLED` (unset defaults to on; `false` runs no verify); ceilings `JUMI_VERIFY_TIMEOUT_MAX_MS` and `JUMI_VERIFY_ATTEMPTS_MAX` (below) |
 | `verify.run` | non-blank string | — (required when `verify` is present) | Shell script run from the worktree root with `sh -e`, after commits and before the push. Runs in the same credential-free sandbox as `setup`: no forge or provider credentials. The worker prompt names this command so the worker can run the same thing first | No deployer setting |
 | `verify.timeout` | integer minutes, at least 1 | `10` | How long the verify command may run. A timeout never resumes the session; the job pushes with `Verify: not run (timeout ...)` in the PR body | Ceiling: `JUMI_VERIFY_TIMEOUT_MAX_MS` (unset defaults to 10 minutes, so a repository can only shorten out of the box); a value above the maximum applies as the maximum |
@@ -126,6 +127,8 @@ blocking_question_authors: # union with REVIEW_BLOCKING_QUESTION_AUTHORS; cannot
 
 trusted_senders: # intersection with TRUSTED_SENDER_LOGINS when set; alone admits when unset
   - alice
+additional_trusted_senders: # added to trusted_senders (or the owner/env base), then capped by TRUSTED_SENDER_LOGINS
+  - repo-bot
 followup_ignore_logins: # union with FOLLOWUP_IGNORE_LOGINS; cannot remove deployer logins
   - preview-bot
 ignore_conflicts_label: ignore-conflicts # override for IGNORE_CONFLICTS_LABEL
@@ -349,3 +352,37 @@ never applied.
 - Every change to `.jumi.yml` needs a person's merge: a pull request that touches the
   file never auto-merges through Jumi, and turning auto-merge on (or changing any
   later setting) only takes effect once a person has merged it to the default branch.
+
+## Owner settings (`<owner>/jumi-config`)
+
+Slice 1 of an owner-level settings layer modelled on Renovate's inherited org
+config (`<org>/renovate-config`, ranked below repository config). For a repository
+`<owner>/<repo>`, the owner file is `.jumi.yml` on the default branch of
+`<owner>/jumi-config`: that is the config repository's own default branch, never the
+target repository's branch, a pull request head, a fork, or a worktree. It works the
+same for an organization and a user account. Same format, parser, and key names as
+the repository file.
+
+The owner file may not set `setup`, `verify`, `conflict_regenerate`, or
+`review_exclude`: they describe one codebase. An owner file containing any of them
+is invalid and the reason names the key.
+
+Every read ends in exactly one state: `missing` (clean not-found for the
+`jumi-config` repository or for the file on its default branch), `valid` (parses and
+passes the owner-file rules), `invalid` (parse error, unknown key, wrong type, a
+disallowed key, or a broken cross-field rule), or `unreadable` (any other read
+error, a success response without file content, no file-read capability, or an
+unresolvable default branch; transient errors get a short bounded retry before
+landing here).
+
+`JUMI_CONFIG_REQUIRED_OWNERS` (optional, comma-separated owner logins,
+case-insensitive, unset by default) lists owners that must have a readable owner
+file. For a listed owner, `missing` counts as `unreadable`. In this release it only
+classifies; enforcement ships with the denial slices. The existing owner and
+repository allowlists still decide which repositories the factory serves.
+
+For jobs in `<owner>/jumi-config` itself, its `.jumi.yml` is the owner file: the same
+default-branch content serves the existing repository decision and the owner
+diagnostic. An owner-only validation error (for example a `setup` key) changes only
+the diagnostic. Jobs log the owner state next to the existing settings diagnostic
+and otherwise behave exactly as today.

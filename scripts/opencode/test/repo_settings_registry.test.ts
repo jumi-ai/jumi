@@ -38,6 +38,8 @@ blocking_question_authors:
   - alice
 trusted_senders:
   - alice
+additional_trusted_senders:
+  - repo-bot
 followup_ignore_logins:
   - preview-bot
 ignore_conflicts_label: ignore-conflicts
@@ -78,6 +80,7 @@ const expectedNoneKeys = [
   "automerge",
   "automergeLabel",
   "noAutomergeLabel",
+  "additionalTrustedSenders",
   "allowedRunners",
   "autoRerunFlakes",
   "blockingQuestionAuthors",
@@ -105,6 +108,7 @@ const expectedFullKeys = [
   "automerge",
   "automergeLabel",
   "noAutomergeLabel",
+  "additionalTrustedSenders",
   "allowedRunners",
   "autoRerunFlakes",
   "automergeMethod",
@@ -145,6 +149,11 @@ const expectedFullKeys = [
 // One invalid value per key, with the pre-refactor error string.
 const invalidPerKey: Array<[string, string, string]> = [
   ["automerge", 'automerge: "yes"\n', '"automerge" must be a boolean'],
+  [
+    "additional_trusted_senders",
+    "additional_trusted_senders: []\n",
+    '"additional_trusted_senders" is empty, so it adds no sender; omit the key instead',
+  ],
   ["timeouts", "timeouts:\n  review: 0\n", '"timeouts.review" must be an integer number of minutes >= 1'],
   [
     "allowed_runners",
@@ -211,7 +220,7 @@ describe("repo_settings registry", () => {
   });
 
   test("every registry key is known and documented", () => {
-    expect(REPO_SETTINGS_REGISTRY).toHaveLength(38);
+    expect(REPO_SETTINGS_REGISTRY).toHaveLength(39);
     const table = keyTableSection(page);
     for (const def of REPO_SETTINGS_REGISTRY) {
       expect(KNOWN_KEYS.has(def.key)).toBe(true);

@@ -84,6 +84,43 @@ function effectiveAllowedVersions(depName: string, packageName: string): string 
   return effective;
 }
 
+// The `postgres-queue` job's `postgres` service image is the source of truth
+// for the queue-test database. Read it out of the workflow instead of
+// repeating its tag here, so a tag+digest bump only touches the workflow.
+// Returns null when the job, its services block, the postgres service, or its
+// image is missing (so the wiring check fails instead of passing silently).
+export function extractPostgresQueueImage(workflow: string): string | null {
+  const jobKey = "postgres-queue:";
+  const jobStart = workflow.indexOf(jobKey);
+  if (jobStart < 0) return null;
+  const tail = workflow.slice(jobStart);
+  const nextJob = /\n {2}[A-Za-z0-9_-]+:\s*\n/.exec(tail.slice(jobKey.length));
+  const jobBlock = nextJob ? tail.slice(0, jobKey.length + nextJob.index + 1) : tail;
+  const servicesAt = jobBlock.indexOf("services:");
+  if (servicesAt < 0) return null;
+  const postgresAt = jobBlock.indexOf("postgres:", servicesAt);
+  if (postgresAt < 0) return null;
+  const afterPostgres = jobBlock.slice(postgresAt + "postgres:".length);
+  const imageMatch = /image:\s*(?<image>\S+)/.exec(afterPostgres);
+  if (!imageMatch?.groups?.image) return null;
+  // A sibling key at the service indent (or shallower) between `postgres:`
+  // and `image:` means the image belongs to another block, not the postgres
+  // service (e.g. the service lost its own image line).
+  const between = afterPostgres.slice(0, imageMatch.index);
+  for (const line of between.split("\n").slice(1)) {
+    if (/^ {0,6}[A-Za-z0-9_-]+:\s*$/.test(line)) return null;
+  }
+  return imageMatch.groups.image;
+}
+
+// Independent contract for the queue-test database: the right service uses a
+// fixed Postgres tag plus a digest pin. Generic over the tag so a major bump
+// does not touch this assertion; still rejects an unpinned tag, a non-postgres
+// image, or a malformed digest.
+export function isPinnedPostgresImage(image: string): boolean {
+  return /^postgres:[^\s@]+@sha256:[0-9a-f]{64}$/.test(image);
+}
+
 describe("renovate tool-versions config", () => {
   test("keeps digest pinning enabled via preset and digest group", () => {
     expect(renovate.extends).toContain("config:best-practices");
@@ -429,12 +466,60 @@ describe("worker image consumes the full pinned reference", () => {
 
   test("postgres service pinning and Dockerfile digest defaults remain enabled", () => {
     const checksWorkflow = readFileSync(join(repoRoot, ".github/workflows/opencode-checks.yml"), "utf8");
-    expect(checksWorkflow).toContain("image: postgres:19-alpine");
+    // The workflow is the source of truth for the tag: assert the wiring
+    // (right job/service, fixed tag plus digest) without repeating the major.
+    const queueImage = extractPostgresQueueImage(checksWorkflow);
+    expect(queueImage).not.toBeNull();
+    expect(isPinnedPostgresImage(queueImage ?? "")).toBe(true);
     expect(dockerfile).toMatch(/FROM docker\.io\/library\/debian:bookworm-slim@sha256:[0-9a-f]+ AS tools/);
     expect(dockerfile).toMatch(/FROM docker\.io\/library\/debian:bookworm-slim@sha256:[0-9a-f]+ AS runtime/);
     expect(toolVersions).toMatch(/^TEMURIN_TAG=21\./m);
     expect(toolVersions).toMatch(/^TEMURIN_25_TAG=25\./m);
     expect(toolVersions).toContain("# renovate: datasource=docker depName=eclipse-temurin-25\nTEMURIN_25_TAG=");
+  });
+});
+
+describe("postgres queue image wiring", () => {
+  const goodDigest = `sha256:${"c".repeat(64)}`;
+  const pinned = (tag: string) => `postgres:${tag}@${goodDigest}`;
+  const jobWith = (servicesBody: string) =>
+    [
+      "jobs:",
+      "  postgres-queue:",
+      "    runs-on: ubuntu-latest",
+      "    services:",
+      ...servicesBody.split("\n"),
+      "    steps:",
+      "      - run: bun run test:pg",
+      "  image-build:",
+      "    runs-on: ubuntu-latest",
+      "",
+    ].join("\n");
+  const pinnedJob = (tag: string) => jobWith(`      postgres:\n        image: ${pinned(tag)}`);
+
+  test("accepts any coherent tag+digest without a hardcoded major", () => {
+    for (const tag of ["99-alpine", "100-alpine3.22"]) {
+      const image = extractPostgresQueueImage(pinnedJob(tag));
+      expect(image).toBe(pinned(tag));
+      expect(isPinnedPostgresImage(image ?? "")).toBe(true);
+    }
+  });
+
+  test("rejects an unpinned tag, a wrong image, and a malformed digest", () => {
+    expect(isPinnedPostgresImage("postgres:99-alpine")).toBe(false);
+    expect(isPinnedPostgresImage(`mysql:99@${goodDigest}`)).toBe(false);
+    expect(isPinnedPostgresImage("postgres:99-alpine@sha256:short")).toBe(false);
+    expect(isPinnedPostgresImage(pinned("99-alpine").toUpperCase())).toBe(false);
+    const unpinnedJob = jobWith("      postgres:\n        image: postgres:99-alpine");
+    expect(isPinnedPostgresImage(extractPostgresQueueImage(unpinnedJob) ?? "")).toBe(false);
+    const wrongJob = jobWith(`      postgres:\n        image: mysql:99@${goodDigest}`);
+    expect(isPinnedPostgresImage(extractPostgresQueueImage(wrongJob) ?? "")).toBe(false);
+  });
+
+  test("returns null when the job, service, or image is missing", () => {
+    expect(extractPostgresQueueImage("jobs:\n  checks:\n    runs-on: ubuntu-latest\n")).toBeNull();
+    expect(extractPostgresQueueImage(jobWith("      redis:\n        image: redis:99-alpine"))).toBeNull();
+    expect(extractPostgresQueueImage(jobWith("      postgres:\n        env:\n          FOO: bar"))).toBeNull();
   });
 });
 
