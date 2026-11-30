@@ -78,6 +78,9 @@ export interface ResolveRepoPolicyOptions {
   onUnreadable: "fallback" | "throw";
   /** Memoised policy: when present no forge read happens. */
   reuse?: RepoPolicy | undefined;
+  /** Owner-file baseline lists unioned with the deployer and repository lists. */
+  ownerBlockingQuestionAuthors?: readonly string[] | undefined | null;
+  ownerFollowupIgnoreLogins?: readonly string[] | undefined | null;
 }
 
 /**
@@ -99,17 +102,32 @@ export function fallbackPolicyDeployment(overrides?: Partial<RepoPolicyDeploymen
   };
 }
 
+/** Owner-file baseline lists unioned with the deployer and repository lists. */
+export interface RepoPolicyOwnerLists {
+  blockingQuestionAuthors?: readonly string[] | undefined | null;
+  followupIgnoreLogins?: readonly string[] | undefined | null;
+}
+
 /** Pure derivation from an already-loaded settings file. Reuses the existing `effective*` helpers. */
 export function deriveRepoPolicy(
   load: RepoSettingsLoad,
-  deployment: RepoPolicyDeployment
+  deployment: RepoPolicyDeployment,
+  owner?: RepoPolicyOwnerLists | undefined | null
 ): Omit<RepoPolicy, "load" | "status" | "error"> {
   const valid = load.state === "valid";
   return {
     trustedSenderLogins: effectiveTrustedSenderLogins(deployment.trustedSenderLogins, load),
-    followupIgnoreLogins: effectiveFollowupIgnoreLogins(deployment.followupIgnoreLogins, load),
+    followupIgnoreLogins: effectiveFollowupIgnoreLogins(
+      deployment.followupIgnoreLogins,
+      load,
+      owner?.followupIgnoreLogins
+    ),
     ignoreConflictsLabel: effectiveIgnoreConflictsLabel(deployment.ignoreConflictsLabel, load),
-    blockingQuestionAuthors: effectiveBlockingQuestionAuthors(deployment.blockingQuestionAuthors, load),
+    blockingQuestionAuthors: effectiveBlockingQuestionAuthors(
+      deployment.blockingQuestionAuthors,
+      load,
+      owner?.blockingQuestionAuthors
+    ),
     maxFollowupRounds: effectiveFollowupRounds(deployment.maxFollowupRounds, load),
     maxConflictRounds: effectiveConflictRounds(deployment.maxConflictRounds, load),
     followupOnSuggestions: isSuggestionFollowupEnabled(load),
@@ -132,9 +150,10 @@ function deploymentOnlyPolicy(
   load: RepoSettingsLoad,
   status: RepoPolicyStatus,
   deployment: RepoPolicyDeployment,
-  error?: string
+  error?: string,
+  owner?: RepoPolicyOwnerLists | undefined | null
 ): RepoPolicy {
-  const derived = deriveRepoPolicy(load, deployment);
+  const derived = deriveRepoPolicy(load, deployment, owner);
   return {
     load,
     status,
@@ -156,31 +175,38 @@ export async function resolveRepoPolicy(
   deployment: RepoPolicyDeployment,
   opts: ResolveRepoPolicyOptions
 ): Promise<RepoPolicy> {
+  const owner: RepoPolicyOwnerLists | undefined =
+    opts.ownerBlockingQuestionAuthors !== undefined || opts.ownerFollowupIgnoreLogins !== undefined
+      ? {
+          blockingQuestionAuthors: opts.ownerBlockingQuestionAuthors,
+          followupIgnoreLogins: opts.ownerFollowupIgnoreLogins,
+        }
+      : undefined;
   if (opts.reuse) return opts.reuse;
   const ref = (ctx.ref ?? ctx.defaultBranch ?? "").trim();
   if (!ref) {
-    return deploymentOnlyPolicy({ state: "missing" }, "missing", deployment);
+    return deploymentOnlyPolicy({ state: "missing" }, "missing", deployment, undefined, owner);
   }
   const api = ctx.api;
   if (!api || typeof api.getRepoFile !== "function") {
-    return deploymentOnlyPolicy({ state: "missing" }, "missing", deployment);
+    return deploymentOnlyPolicy({ state: "missing" }, "missing", deployment, undefined, owner);
   }
   let load: RepoSettingsLoad;
   try {
     load = await loadRepoSettings(api, ctx.owner, ctx.repo, ref);
   } catch (err) {
     if (opts.onUnreadable === "throw") throw err;
-    return deploymentOnlyPolicy({ state: "missing" }, "unreadable", deployment, errorMessage(err));
+    return deploymentOnlyPolicy({ state: "missing" }, "unreadable", deployment, errorMessage(err), owner);
   }
   if (load.state === "missing") {
-    return deploymentOnlyPolicy(load, "missing", deployment);
+    return deploymentOnlyPolicy(load, "missing", deployment, undefined, owner);
   }
   if (load.state === "invalid") {
-    return deploymentOnlyPolicy(load, "invalid", deployment, load.error);
+    return deploymentOnlyPolicy(load, "invalid", deployment, load.error, owner);
   }
   return {
     load,
     status: "ok",
-    ...deriveRepoPolicy(load, deployment),
+    ...deriveRepoPolicy(load, deployment, owner),
   };
 }

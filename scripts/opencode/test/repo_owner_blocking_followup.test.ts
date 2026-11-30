@@ -1,0 +1,390 @@
+import { describe, expect, test } from "bun:test";
+import { shouldEnqueueIssueCommentFollowUp } from "../src/followup_webhook.ts";
+import { shouldHandoverFollowUp } from "../src/handover.ts";
+import {
+  deriveRepoPolicy,
+  resolveRepoPolicy,
+} from "../src/repo_policy.ts";
+import {
+  effectiveBlockingQuestionAuthors,
+  effectiveFollowupIgnoreLogins,
+  loadEffectiveBlockingQuestionAuthors,
+  loadEffectiveFollowupIgnoreLogins,
+  type RepoSettingsLoad,
+} from "../src/repo_settings.ts";
+import { publishReviewResult } from "../src/review.ts";
+import { makeReviewApi } from "./fakes/forge.ts";
+import { makeIssueCommentPayload, makePR, makeUser } from "./fixtures.ts";
+
+const BOT = "jumi";
+const RENOVATE = "renovate-bot";
+const TAPIO = "tapio";
+const GITEA_ACTIONS = "gitea-actions";
+const GITHUB_ACTIONS = "github-actions[bot]";
+const DEPENDABOT = "dependabot[bot]";
+
+function repoApi(content: string | undefined, opts?: { throw?: Error }) {
+  return makeReviewApi({
+    getRepoFile: async () => {
+      if (opts?.throw) throw opts.throw;
+      if (content === undefined) return { found: false };
+      return { found: true, content };
+    },
+    getRepo: async () => ({ default_branch: "main" }),
+    getPR: async () => makePR({ user: makeUser({ login: RENOVATE }) }),
+    getPRFiles: async () => [],
+    listCommitStatuses: async () => [],
+    createCommitStatus: async (_o: string, _r: string, _s: string, s: { state: string; description?: string }) => s,
+    createPullReview: async () => ({ id: 1 }),
+  });
+}
+
+function validBlockingLoad(authors: string[]): RepoSettingsLoad {
+  return {
+    state: "valid",
+    automerge: false,
+    automergeLabel: "automerge",
+    noAutomergeLabel: "no-automerge",
+    timeouts: {},
+    reviewExclude: [],
+    followupOnSuggestions: true,
+    blockingRisks: true,
+    followupOnRisks: true,
+    autoRerunFlakes: true,
+    takeoverAuthors: [],
+    ignoreConflictsAuthors: [],
+    blockingQuestionAuthors: authors,
+    followupIgnoreLogins: [],
+    mode: "full",
+    reviewDrafts: false,
+    reviewBudget: {},
+    strictBranchRefresh: false,
+    reviewCarry: true,
+    workerReviewRules: true,
+    retitleAdoptedPrs: true,
+  } as unknown as RepoSettingsLoad;
+}
+
+function validIgnoreLoad(logins: string[]): RepoSettingsLoad {
+  return {
+    state: "valid",
+    automerge: false,
+    automergeLabel: "automerge",
+    noAutomergeLabel: "no-automerge",
+    timeouts: {},
+    reviewExclude: [],
+    followupOnSuggestions: true,
+    blockingRisks: true,
+    followupOnRisks: true,
+    autoRerunFlakes: true,
+    takeoverAuthors: [],
+    ignoreConflictsAuthors: [],
+    blockingQuestionAuthors: [],
+    followupIgnoreLogins: logins,
+    mode: "full",
+    reviewDrafts: false,
+    reviewBudget: {},
+    strictBranchRefresh: false,
+    reviewCarry: true,
+    workerReviewRules: true,
+    retitleAdoptedPrs: true,
+  } as unknown as RepoSettingsLoad;
+}
+
+const QUESTIONS = "src/foo.ts:12: \u2753 q: is the timeout intentional?\n<!-- jumi-check: success -->";
+
+async function reviewStatusFor(author: string, blocking: readonly string[]) {
+  const statuses: Array<{ state: string; description?: string }> = [];
+  await publishReviewResult({
+    owner: "o",
+    repo: "r",
+    prNumber: 7,
+    expectedHeadSha: "headsha",
+    botUsername: BOT,
+    logger: () => undefined,
+    blockingQuestionAuthors: [...blocking],
+    resultMarkdown: QUESTIONS,
+    api: makeReviewApi({
+      getRepo: async () => ({ default_branch: "main" }),
+      getRepoFile: async () => ({ found: false }),
+      getPR: async () => makePR({ user: makeUser({ login: author }) }),
+      getPRFiles: async () => [],
+      listCommitStatuses: async () => [],
+      createCommitStatus: async (_o: string, _r: string, _s: string, s: { state: string; description?: string }) => {
+        statuses.push(s);
+        return s;
+      },
+      createPullReview: async () => ({ id: 1 }),
+    }),
+  });
+  return statuses.at(-1);
+}
+
+describe("blocking_question_authors owner baselines", () => {
+  test("env only", () => {
+    expect(effectiveBlockingQuestionAuthors([RENOVATE], { state: "missing" })).toEqual([RENOVATE]);
+  });
+
+  test("owner only", () => {
+    expect(effectiveBlockingQuestionAuthors([], { state: "missing" }, [RENOVATE])).toEqual([RENOVATE]);
+  });
+
+  test("repository only", () => {
+    expect(effectiveBlockingQuestionAuthors([], validBlockingLoad([RENOVATE]))).toEqual([RENOVATE]);
+  });
+
+  test("all three union, duplicates fold case-insensitively", () => {
+    const effective = effectiveBlockingQuestionAuthors(["Renovate-Bot"], validBlockingLoad(["RENOVATE-bot"]), [
+      "renovate-bot",
+      "owner-helper",
+    ]);
+    expect(effective.map((s) => s.toLowerCase()).sort()).toEqual(["owner-helper", "renovate-bot"]);
+    const distinct = effectiveBlockingQuestionAuthors([RENOVATE], validBlockingLoad(["repo-bot"]), ["owner-bot"]);
+    expect(distinct).toEqual([RENOVATE, "owner-bot", "repo-bot"]);
+  });
+
+  test("env unset with owner and repo distinct entries all apply", () => {
+    const effective = effectiveBlockingQuestionAuthors(undefined, validBlockingLoad(["repo-bot"]), ["owner-bot"]);
+    expect(effective).toEqual(["owner-bot", "repo-bot"]);
+  });
+
+  test("empty repository list adds nothing", () => {
+    expect(effectiveBlockingQuestionAuthors([RENOVATE], validBlockingLoad([]), ["owner-bot"])).toEqual([
+      RENOVATE,
+      "owner-bot",
+    ]);
+  });
+
+  test("invalid repository file contributes nothing, deployer and owner still apply", async () => {
+    const api = repoApi("blocking_question_authors: 1\n");
+    const logs: string[] = [];
+    const effective = await loadEffectiveBlockingQuestionAuthors(api, "o", "r", "main", [RENOVATE], {
+      ownerLogins: ["owner-bot"],
+      log: (m) => logs.push(m),
+    });
+    expect(effective).toEqual([RENOVATE, "owner-bot"]);
+    expect(logs.some((m) => m.includes("invalid"))).toBe(true);
+  });
+
+  test("unreadable repository file contributes nothing and fallback is logged", async () => {
+    const api = repoApi(undefined, { throw: new Error("boom") });
+    const logs: string[] = [];
+    const effective = await loadEffectiveBlockingQuestionAuthors(api, "o", "r", "main", [RENOVATE], {
+      ownerLogins: ["owner-bot"],
+      log: (m) => logs.push(m),
+    });
+    expect(effective).toEqual([RENOVATE, "owner-bot"]);
+    expect(logs.some((m) => m.includes("unreadable"))).toBe(true);
+  });
+
+  test("questions-only review by listed author fails and queues answer follow-up", async () => {
+    for (const list of [[RENOVATE], [RENOVATE]]) {
+      const status = await reviewStatusFor(RENOVATE, list);
+      expect(status).toMatchObject({ state: "failure", description: "1 open question" });
+      expect(
+        shouldHandoverFollowUp({
+          published: { status: "posted" },
+          markdown: QUESTIONS,
+          prAuthor: RENOVATE,
+          blockingQuestionAuthors: list,
+        })
+      ).toBe(true);
+    }
+    const ownerEffective = effectiveBlockingQuestionAuthors([], { state: "missing" }, [RENOVATE]);
+    const ownerStatus = await reviewStatusFor(RENOVATE, ownerEffective);
+    expect(ownerStatus).toMatchObject({ state: "failure" });
+    expect(
+      shouldHandoverFollowUp({
+        published: { status: "posted" },
+        markdown: QUESTIONS,
+        prAuthor: RENOVATE,
+        blockingQuestionAuthors: ownerEffective,
+      })
+    ).toBe(true);
+    const repoEffective = effectiveBlockingQuestionAuthors([], validBlockingLoad([RENOVATE]));
+    const repoStatus = await reviewStatusFor(RENOVATE, repoEffective);
+    expect(repoStatus).toMatchObject({ state: "failure" });
+    const allEffective = effectiveBlockingQuestionAuthors([RENOVATE], validBlockingLoad(["repo-bot"]), ["owner-bot"]);
+    const allStatus = await reviewStatusFor(RENOVATE, allEffective);
+    expect(allStatus).toMatchObject({ state: "failure" });
+    expect(
+      shouldHandoverFollowUp({
+        published: { status: "posted" },
+        markdown: QUESTIONS,
+        prAuthor: "alice",
+        blockingQuestionAuthors: allEffective,
+      })
+    ).toBe(false);
+  });
+});
+
+describe("followup_ignore_logins owner baselines", () => {
+  test("env only", () => {
+    expect(effectiveFollowupIgnoreLogins([TAPIO], { state: "missing" })).toEqual([TAPIO]);
+  });
+
+  test("owner only", () => {
+    expect(effectiveFollowupIgnoreLogins([], { state: "missing" }, [GITEA_ACTIONS])).toEqual([GITEA_ACTIONS]);
+  });
+
+  test("repository only", () => {
+    expect(effectiveFollowupIgnoreLogins([], validIgnoreLoad([GITHUB_ACTIONS]))).toEqual([GITHUB_ACTIONS]);
+  });
+
+  test("all three union, duplicates fold case-insensitively", () => {
+    const effective = effectiveFollowupIgnoreLogins([TAPIO], validIgnoreLoad([DEPENDABOT]), [
+      GITEA_ACTIONS,
+      "TAPIO",
+    ]);
+    expect(effective).toEqual([TAPIO, GITEA_ACTIONS, DEPENDABOT]);
+    const folded = effectiveFollowupIgnoreLogins(["Tapio"], validIgnoreLoad(["TAPIO"]), ["tapio"]);
+    expect(folded).toEqual(["Tapio"]);
+  });
+
+  test("env unset with owner and repo distinct entries all apply", () => {
+    const effective = effectiveFollowupIgnoreLogins(undefined, validIgnoreLoad([GITHUB_ACTIONS]), [GITEA_ACTIONS]);
+    expect(effective).toEqual([GITEA_ACTIONS, GITHUB_ACTIONS]);
+  });
+
+  test("empty repository list adds nothing", () => {
+    expect(effectiveFollowupIgnoreLogins([TAPIO], validIgnoreLoad([]), [GITEA_ACTIONS])).toEqual([
+      TAPIO,
+      GITEA_ACTIONS,
+    ]);
+  });
+
+  test("invalid repository file contributes nothing, deployer and owner still apply", async () => {
+    const api = repoApi("followup_ignore_logins: 1\n");
+    const logs: string[] = [];
+    const effective = await loadEffectiveFollowupIgnoreLogins(api, "o", "r", "main", [TAPIO], {
+      ownerLogins: [GITEA_ACTIONS],
+      log: (m) => logs.push(m),
+    });
+    expect(effective).toEqual([TAPIO, GITEA_ACTIONS]);
+    expect(logs.some((m) => m.includes("invalid"))).toBe(true);
+  });
+
+  test("unreadable repository file contributes nothing and fallback is logged", async () => {
+    const api = repoApi(undefined, { throw: new Error("boom") });
+    const logs: string[] = [];
+    const effective = await loadEffectiveFollowupIgnoreLogins(api, "o", "r", "main", [TAPIO], {
+      ownerLogins: [GITEA_ACTIONS],
+      log: (m) => logs.push(m),
+    });
+    expect(effective).toEqual([TAPIO, GITEA_ACTIONS]);
+    expect(logs.some((m) => m.includes("unreadable"))).toBe(true);
+  });
+
+  test("ignored author's comment starts no follow-up", () => {
+    const policy = {
+      giteaUrl: "https://gitea.kirmanak.stream",
+      allowedOrgs: ["kirmanak"],
+      allowedRepos: [],
+      botUsername: BOT,
+      followupIgnoreLogins: effectiveFollowupIgnoreLogins([TAPIO], validIgnoreLoad([GITHUB_ACTIONS]), [
+        GITEA_ACTIONS,
+      ]),
+    };
+    for (const login of [TAPIO, GITEA_ACTIONS, GITHUB_ACTIONS]) {
+      expect(
+        shouldEnqueueIssueCommentFollowUp(makeIssueCommentPayload({ sender: makeUser({ login }) }), policy, "issue_comment")
+      ).toEqual({ type: "skip", reason: "sender ignored" });
+    }
+    expect(
+      shouldEnqueueIssueCommentFollowUp(
+        makeIssueCommentPayload({ sender: makeUser({ login: DEPENDABOT }) }),
+        {
+          ...policy,
+          followupIgnoreLogins: effectiveFollowupIgnoreLogins([DEPENDABOT], { state: "missing" }),
+        },
+        "issue_comment"
+      )
+    ).toEqual({ type: "skip", reason: "sender ignored" });
+  });
+
+  test("BOT_USERNAME still ignored with every list empty", () => {
+    const empty = effectiveFollowupIgnoreLogins([], { state: "missing" }, []);
+    expect(empty).toEqual([]);
+    const policy = {
+      giteaUrl: "https://gitea.kirmanak.stream",
+      allowedOrgs: ["kirmanak"],
+      allowedRepos: [],
+      botUsername: BOT,
+      followupIgnoreLogins: empty,
+    };
+    expect(
+      shouldEnqueueIssueCommentFollowUp(makeIssueCommentPayload({ sender: makeUser({ login: BOT }) }), policy, "issue_comment")
+    ).toEqual({ type: "skip", reason: "sender is bot" });
+  });
+});
+
+describe("owner baselines through resolveRepoPolicy", () => {
+  test("valid file unions deployer, owner, and repository lists", async () => {
+    const api = makeReviewApi({
+      getRepoFile: async () => ({
+        found: true,
+        content: "blocking_question_authors:\n  - repo-bot\nfollowup_ignore_logins:\n  - repo-ignore\n",
+      }),
+    });
+    const policy = await resolveRepoPolicy(
+      { api, owner: "o", repo: "r", ref: "main" },
+      {
+        trustedSenderLogins: undefined,
+        followupIgnoreLogins: [TAPIO],
+        ignoreConflictsLabel: undefined,
+        blockingQuestionAuthors: [RENOVATE],
+        maxFollowupRounds: 3,
+        maxConflictRounds: 3,
+      },
+      {
+        onUnreadable: "fallback",
+        ownerBlockingQuestionAuthors: ["owner-bot"],
+        ownerFollowupIgnoreLogins: [GITEA_ACTIONS],
+      }
+    );
+    expect(policy.status).toBe("ok");
+    expect(policy.blockingQuestionAuthors).toEqual([RENOVATE, "owner-bot", "repo-bot"]);
+    expect(policy.followupIgnoreLogins).toEqual([TAPIO, GITEA_ACTIONS, "repo-ignore"]);
+  });
+
+  test("invalid file keeps deployer and owner lists", async () => {
+    const api = makeReviewApi({
+      getRepoFile: async () => ({ found: true, content: "blocking_question_authors: 1\n" }),
+    });
+    const policy = await resolveRepoPolicy(
+      { api, owner: "o", repo: "r", ref: "main" },
+      {
+        trustedSenderLogins: undefined,
+        followupIgnoreLogins: [TAPIO],
+        ignoreConflictsLabel: undefined,
+        blockingQuestionAuthors: [RENOVATE],
+        maxFollowupRounds: 3,
+        maxConflictRounds: 3,
+      },
+      {
+        onUnreadable: "fallback",
+        ownerBlockingQuestionAuthors: ["owner-bot"],
+        ownerFollowupIgnoreLogins: [GITEA_ACTIONS],
+      }
+    );
+    expect(policy.status).toBe("invalid");
+    expect(policy.blockingQuestionAuthors).toEqual([RENOVATE, "owner-bot"]);
+    expect(policy.followupIgnoreLogins).toEqual([TAPIO, GITEA_ACTIONS]);
+  });
+
+  test("deriveRepoPolicy unions owner without reading", () => {
+    const derived = deriveRepoPolicy(
+      validBlockingLoad(["repo-bot"]),
+      {
+        trustedSenderLogins: undefined,
+        followupIgnoreLogins: [TAPIO],
+        ignoreConflictsLabel: undefined,
+        blockingQuestionAuthors: [RENOVATE],
+        maxFollowupRounds: 3,
+        maxConflictRounds: 3,
+      },
+      { blockingQuestionAuthors: ["owner-bot"], followupIgnoreLogins: [GITEA_ACTIONS] }
+    );
+    expect(derived.blockingQuestionAuthors).toEqual([RENOVATE, "owner-bot", "repo-bot"]);
+  });
+});
