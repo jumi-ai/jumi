@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { ensureAutomergeAfterPush, scheduleAutomergeForPr } from "../src/automerge.ts";
+import { ensureAutomergeAfterPush, handleAutomergeLabelChange, scheduleAutomergeForPr } from "../src/automerge.ts";
 import {
   admitAutomergeLabelWithOwnerGate,
   admitWithOwnerGate,
@@ -446,6 +446,19 @@ describe("owner settings denial (#1028)", () => {
       automergeRepos: ["acme/demo"],
       botUsername: "jumi",
     });
+    expect(scheduled).toEqual([]);
+    // Label path is fail closed without owner fields too.
+    const labelResult = await handleAutomergeLabelChange({
+      api: scheduleApi,
+      forgeKind: "gitea",
+      owner: "acme",
+      repo: "demo",
+      prNumber: 33,
+      baseBranch: "main",
+      automergeRepos: ["acme/demo"],
+      botUsername: "jumi",
+    });
+    expect(labelResult.action).toBe("none");
     expect(scheduled).toEqual([]);
   });
 

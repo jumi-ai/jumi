@@ -22,7 +22,9 @@ export const OWNER_SETTINGS_REPO = ".jumi";
 /** Alias some forges use for the owner settings repository. */
 export const OWNER_SETTINGS_REPO_ALIAS = "jumi-config";
 
-/** Config repository name every owner carries its shared file in. */
+/** Legacy alias for the owner settings repository (`OWNER_SETTINGS_REPO_ALIAS`).
+ * Kept for callers/tests that name the alias directly; every loader reads
+ * `OWNER_SETTINGS_REPOS` in preference order (`.jumi` wins). */
 export const OWNER_CONFIG_REPO = OWNER_SETTINGS_REPO_ALIAS;
 
 /** Settings repository candidates in preference order (first wins). */

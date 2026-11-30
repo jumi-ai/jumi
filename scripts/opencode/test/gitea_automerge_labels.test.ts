@@ -106,6 +106,9 @@ describe("gitea automerge label fixtures", () => {
             owner: { login: "personal" },
           });
         }
+        if (method === "GET" && (href.endsWith("/repos/personal/.jumi") || href.endsWith("/repos/personal/jumi-config"))) {
+          return new Response(JSON.stringify({ message: "not found" }), { status: 404 });
+        }
         if (method === "GET" && href.includes("/branches/main")) {
           return Response.json({
             name: "main",
