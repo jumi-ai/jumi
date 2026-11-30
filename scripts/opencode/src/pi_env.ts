@@ -29,6 +29,7 @@ const WIRED_SOL_MODEL = "gpt-6.2-sol";
 const WIRED_SOL_EFFORT = "high";
 const WIRED_SOL_PAYER = "chatgpt-plan";
 const WIRED_SOL_POOL = "chatgpt-plan-pool";
+const WIRED_SOL_ENDPOINT = "https://api.openai.com/v1";
 
 export interface PiStartupProfile {
   provider: string;
@@ -168,7 +169,10 @@ export function validatePiStartupEnv(
       profile.model === WIRED_SOL_MODEL &&
       (profile.effort ?? "").toLowerCase() === WIRED_SOL_EFFORT &&
       profile.payer === WIRED_SOL_PAYER &&
-      profile.fundingPool === WIRED_SOL_POOL;
+      profile.fundingPool === WIRED_SOL_POOL &&
+      profile.endpoint.replace(/\/+$/, "") === WIRED_SOL_ENDPOINT.replace(/\/+$/, "") &&
+      profile.scopes.length === 1 &&
+      profile.scopes[0] === "public";
     if (!isGo && !isSol) {
       throw new Error(
         `route not wired: ${JSON.stringify(name)} (provider ${JSON.stringify(profile.provider)}, ` +

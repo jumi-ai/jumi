@@ -146,6 +146,12 @@ export function selectPiSolRoute(
   if (route.endpoint.replace(/\/+$/, "") !== PI_SOL_ENDPOINT.replace(/\/+$/, "")) {
     throw new PiRouteDeniedError(route.name, `Sol transport serves only ${PI_SOL_ENDPOINT}, got ${route.endpoint}`);
   }
+  if (route.scopes.length !== 1 || route.scopes[0] !== "public") {
+    throw new PiRouteDeniedError(
+      route.name,
+      `Sol transport serves public scope only, got scopes ${JSON.stringify(route.scopes)}`
+    );
+  }
   return route;
 }
 
