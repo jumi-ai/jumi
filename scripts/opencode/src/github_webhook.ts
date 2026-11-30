@@ -662,7 +662,9 @@ export async function handleGithubWebhookEvent(
         const payload = parsePullRequestPayload(rawBody);
         const [reopenOwner, reopenRepo] = payload.repository.full_name.split("/");
         if (reopenOwner && reopenRepo) {
-          await deps.worker.sits?.clearPullClosed?.(reopenOwner, reopenRepo, payload.pull_request.number).catch(() => undefined);
+          await deps.worker.sits
+            ?.clearPullClosed?.(reopenOwner, reopenRepo, payload.pull_request.number)
+            .catch(() => undefined);
         }
       } catch {
         // Best-effort marker clear only.

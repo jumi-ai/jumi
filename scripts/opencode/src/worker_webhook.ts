@@ -598,7 +598,9 @@ export async function handleWorkerWebhookEvent(
         const payload = parsePullRequestPayload(rawBody);
         const [reopenOwner, reopenRepo] = payload.repository.full_name.split("/");
         if (reopenOwner && reopenRepo) {
-          await deps.sits?.clearPullClosed?.(reopenOwner, reopenRepo, payload.pull_request.number).catch(() => undefined);
+          await deps.sits
+            ?.clearPullClosed?.(reopenOwner, reopenRepo, payload.pull_request.number)
+            .catch(() => undefined);
         }
       } catch {
         // Best-effort marker clear only.
