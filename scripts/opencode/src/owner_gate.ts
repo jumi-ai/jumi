@@ -11,6 +11,7 @@
 
 import { isNotFoundError } from "./forge_errors.ts";
 import {
+  isOwnerRequired,
   OWNER_SETTINGS_PATH,
   OWNER_SETTINGS_REPO,
   OWNER_SETTINGS_REPO_ALIAS,
@@ -18,6 +19,7 @@ import {
   type OwnerFileApi,
   type OwnerPolicy,
   parseOwnerSettingsText,
+  parseRequiredOwners,
   withOwnerRetry,
 } from "./owner_settings.ts";
 import { upsertStickyComment } from "./sticky_comment.ts";
@@ -163,6 +165,24 @@ export async function loadOwnerSettings(
   }
   if (sawUnreadable) return { state: "unreadable", error: sawUnreadable.error };
   return { state: "missing" };
+}
+
+/**
+ * Shared required-owner resolution for every #1028 gate (fail closed).
+ *
+ * An explicit `ownerRequired` wins; otherwise an explicit `ownerPolicy`
+ * (deployment allowlist) decides; otherwise the
+ * `JUMI_CONFIG_REQUIRED_OWNERS` deployment list decides. Missing for a
+ * non-required owner changes nothing either way.
+ */
+export function resolveOwnerGateRequired(
+  owner: string,
+  ownerRequired: boolean | undefined,
+  ownerPolicy: OwnerPolicy | undefined
+): boolean {
+  if (ownerRequired !== undefined) return ownerRequired;
+  if (ownerPolicy) return isOwnerRequired(owner, ownerPolicy);
+  return isOwnerRequired(owner, parseRequiredOwners());
 }
 
 /** Whether the owner state blocks admission and automerge. */

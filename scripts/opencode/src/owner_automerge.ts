@@ -15,8 +15,9 @@ import {
   type OwnerLoad,
   ownerDenialLogCause,
   postOwnerDenialNoteOnce,
+  resolveOwnerGateRequired as resolveGateRequired,
 } from "./owner_gate.ts";
-import { isOwnerRequired, type OwnerPolicy, parseRequiredOwners } from "./owner_settings.ts";
+import type { OwnerPolicy } from "./owner_settings.ts";
 import { REPO_SETTINGS_PATH } from "./repo_settings.ts";
 
 type GateApi = {
@@ -70,24 +71,6 @@ function isRenameAway(
     }
   }
   return false;
-}
-
-/**
- * Whether a missing owner file blocks admission and automerge.
- *
- * Fail closed: an explicit `ownerRequired` wins; otherwise an explicit
- * `ownerPolicy` (deployment allowlist) decides; otherwise the
- * `JUMI_CONFIG_REQUIRED_OWNERS` deployment list decides. Missing for a
- * non-required owner changes nothing either way.
- */
-function resolveGateRequired(
-  owner: string,
-  ownerRequired: boolean | undefined,
-  ownerPolicy: OwnerPolicy | undefined
-): boolean {
-  if (ownerRequired !== undefined) return ownerRequired;
-  if (ownerPolicy) return isOwnerRequired(owner, ownerPolicy);
-  return isOwnerRequired(owner, parseRequiredOwners());
 }
 
 /**

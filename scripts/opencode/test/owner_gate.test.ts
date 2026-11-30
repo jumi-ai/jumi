@@ -13,6 +13,7 @@ import {
   OWNER_NOTE_MARKER,
   postOwnerDenialNoteOnce,
   pullTouchesOwnerPolicyFile,
+  resolveOwnerGateRequired,
 } from "../src/owner_gate.ts";
 import { isOwnerRequired } from "../src/owner_settings.ts";
 import { maybeTakeoverPr } from "../src/takeover.ts";
@@ -715,5 +716,86 @@ describe("owner settings denial (#1028)", () => {
     expect(queue.jobs.length).toBe(1);
     expect(fake.notes).toEqual([]);
     expect(decideOwnerAdmission("acme", load, true).denied).toBe(false);
+  });
+
+  test("takeover falls back to JUMI_CONFIG_REQUIRED_OWNERS when neither flag nor policy is set", async () => {
+    const prev = process.env.JUMI_CONFIG_REQUIRED_OWNERS;
+    try {
+      process.env.JUMI_CONFIG_REQUIRED_OWNERS = "acme";
+      // One shared helper decides everywhere: explicit flag wins, then the
+      // deployment allowlist policy, then the required-owners env list.
+      expect(resolveOwnerGateRequired("acme", undefined, undefined)).toBe(true);
+      expect(resolveOwnerGateRequired("other", undefined, undefined)).toBe(false);
+      expect(resolveOwnerGateRequired("acme", false, undefined)).toBe(false);
+      expect(resolveOwnerGateRequired("other", true, undefined)).toBe(true);
+      expect(resolveOwnerGateRequired("acme", undefined, { allowedOrgs: [], allowedRepos: [] })).toBe(false);
+      expect(resolveOwnerGateRequired("other", undefined, { allowedOrgs: ["other"], allowedRepos: [] })).toBe(
+        true
+      );
+
+      // Normal webhook path: neither ownerRequired nor ownerPolicy is set.
+      const fake = makeRecordingForge({ ownerMissing: true });
+      const markerCalls: string[] = [];
+      const takeoverApi = {
+        ...fake.api,
+        addIssueLabel: async (..._args: unknown[]) => {
+          markerCalls.push("label");
+          return undefined;
+        },
+        addIssueAssignees: async (..._args: unknown[]) => {
+          markerCalls.push("assignees");
+          return undefined;
+        },
+      };
+      const refused = await maybeTakeoverPr({
+        api: takeoverApi,
+        forgeKind: "gitea",
+        owner: "acme",
+        repo: "demo",
+        prNumber: 91,
+        prAuthorLogin: "renovate",
+        defaultBranch: "main",
+        botUsername: "jumi",
+        takeoverAuthors: ["renovate"],
+      });
+      expect(refused).toEqual({ takeover: false, refused: true });
+      expect(markerCalls).toEqual([]);
+      expect(fake.collaboratorCalls).toEqual([]);
+      expect(fake.notes.length).toBe(1);
+      expect(fake.notes[0]).toContain("acme/.jumi/.jumi.yml");
+      expect(fake.notes[0]).toContain("missing for required owner");
+
+      // Missing file for a non-required owner changes nothing: takeover proceeds.
+      const fake2 = makeRecordingForge({ ownerMissing: true });
+      const markerCalls2: string[] = [];
+      const takeoverApi2 = {
+        ...fake2.api,
+        addIssueLabel: async (..._args: unknown[]) => {
+          markerCalls2.push("label");
+          return undefined;
+        },
+        addIssueAssignees: async (..._args: unknown[]) => {
+          markerCalls2.push("assignees");
+          return undefined;
+        },
+      };
+      const admitted = await maybeTakeoverPr({
+        api: takeoverApi2,
+        forgeKind: "gitea",
+        owner: "other",
+        repo: "demo",
+        prNumber: 92,
+        prAuthorLogin: "renovate",
+        defaultBranch: "main",
+        botUsername: "jumi",
+        takeoverAuthors: ["renovate"],
+      });
+      expect(admitted).toEqual({ takeover: true, refused: false });
+      expect(markerCalls2).toEqual(["assignees"]);
+      expect(fake2.notes).toEqual([]);
+    } finally {
+      if (prev === undefined) delete process.env.JUMI_CONFIG_REQUIRED_OWNERS;
+      else process.env.JUMI_CONFIG_REQUIRED_OWNERS = prev;
+    }
   });
 });

@@ -220,7 +220,7 @@ export interface TakeoverInput {
   log?: (message: string) => void;
   /** Pre-resolved owner file state. When absent it is loaded (never throws). */
   ownerLoad?: import("./owner_gate.ts").OwnerLoad;
-  /** Whether a missing owner file blocks. Defaults to false (missing changes nothing). */
+  /** Whether a missing owner file blocks. Falls back to the deployment allowlist, then `JUMI_CONFIG_REQUIRED_OWNERS`. */
   ownerRequired?: boolean;
   ownerPolicy?: import("./owner_settings.ts").OwnerPolicy;
 }
@@ -253,6 +253,11 @@ export interface TakeoverOpenedInput {
   trustedSenderLogins?: readonly string[];
   takeoverAuthors?: readonly string[] | undefined;
   log?: (message: string) => void;
+  /** Pre-resolved owner file state. When absent it is loaded (never throws). */
+  ownerLoad?: import("./owner_gate.ts").OwnerLoad;
+  /** Whether a missing owner file blocks. Falls back to the deployment allowlist, then `JUMI_CONFIG_REQUIRED_OWNERS`. */
+  ownerRequired?: boolean;
+  ownerPolicy?: import("./owner_settings.ts").OwnerPolicy;
 }
 
 export type TakeoverOpenedDecision =
@@ -332,6 +337,9 @@ export async function shouldEnqueueTakeoverForOpenedPull(
     trustedSenderLogins: input.trustedSenderLogins,
     takeoverAuthors: input.takeoverAuthors,
     log: input.log,
+    ...(input.ownerLoad ? { ownerLoad: input.ownerLoad } : {}),
+    ...(input.ownerRequired !== undefined ? { ownerRequired: input.ownerRequired } : {}),
+    ...(input.ownerPolicy ? { ownerPolicy: input.ownerPolicy } : {}),
   });
   if (outcome.refused) return { type: "skip", reason: TAKEOVER_REFUSED_REASON };
   if (!outcome.takeover) return { type: "skip", reason: "author not listed for takeover" };
@@ -374,11 +382,14 @@ export async function maybeTakeoverPr(input: TakeoverInput): Promise<TakeoverOut
   // owner) refuses the takeover with one note and no marker, and the
   // collaborator lookup is never used as a fallback.
   {
-    const { decideOwnerAdmission, loadOwnerSettings, postOwnerDenialNoteOnce } = await import("./owner_gate.ts");
-    const { isOwnerRequired } = await import("./owner_settings.ts");
+    const {
+      decideOwnerAdmission,
+      loadOwnerSettings,
+      postOwnerDenialNoteOnce,
+      resolveOwnerGateRequired,
+    } = await import("./owner_gate.ts");
     const ownerLoad = input.ownerLoad ?? (await loadOwnerSettings(input.api, input.owner, { log }));
-    const required =
-      input.ownerRequired ?? (input.ownerPolicy ? isOwnerRequired(input.owner, input.ownerPolicy) : false);
+    const required = resolveOwnerGateRequired(input.owner, input.ownerRequired, input.ownerPolicy);
     if (decideOwnerAdmission(input.owner, ownerLoad, required).denied) {
       const { ownerDenialNoteBody, ownerDenialLogCause } = await import("./owner_gate.ts");
       const body = ownerDenialNoteBody(input.owner, ownerLoad, required);
