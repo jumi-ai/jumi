@@ -72,4 +72,65 @@ describe("router sit list cap", () => {
     expect(listQuery).toContain("ORDER BY owner ASC, repo ASC, pr_number ASC");
     expect(listQuery).toContain(`LIMIT ${ROUTER_SIT_LIST_LIMIT}`);
   });
+
+  test("maintainer waits match case-insensitively in Memory and Postgres", async () => {
+    const memory = new MemoryRouterSitStore();
+    await memory.rememberMaintainerWait?.("Acme", "Demo", 892, "abc123");
+    expect((await memory.getMaintainerWait?.("acme", "demo", 892))?.headSha).toBe("abc123");
+    expect((await memory.listMaintainerWaits?.())?.length).toBe(1);
+
+    // Postgres shapes: point lookups fold case so a legacy `Acme/Demo` row
+    // matches an `acme/demo` lookup without a schema change.
+    const { sql, queries } = recordingSql({ throwOnBegin: true });
+    const pg = new PgRouterSitStore(sql);
+    await pg.rememberMaintainerWait?.("Acme", "Demo", 892, "abc123");
+    await pg.getMaintainerWait?.("acme", "demo", 892);
+    await pg.clearMaintainerWait?.("ACME", "DEMO", 892);
+    const pointQueries = queries.filter((q) => q.includes("maintainer_waits") && q.includes("pr_number = $3"));
+    expect(pointQueries.length).toBeGreaterThan(0);
+    for (const q of pointQueries) {
+      expect(q).toContain("LOWER(owner) = LOWER($1)");
+      expect(q).toContain("LOWER(repo) = LOWER($2)");
+    }
+
+    // Functional parity through a minimal in-memory SQL double.
+    const rows: { owner: string; repo: string; pr_number: number; head_sha: string; decided_at: Date }[] = [];
+    const fake: SqlClient = {
+      async unsafe(query: string, params?: unknown[]) {
+        const [owner, repo, prNumber, sha] = (params ?? []) as [string, string, number, string];
+        const same = (r: (typeof rows)[number]) =>
+          r.owner.toLowerCase() === String(owner).toLowerCase() &&
+          r.repo.toLowerCase() === String(repo).toLowerCase() &&
+          r.pr_number === prNumber;
+        if (query.startsWith("SELECT 1 AS one")) return rows.some(same) ? [{ one: 1 }] : [];
+        if (query.startsWith("UPDATE maintainer_waits")) {
+          for (const r of rows) if (same(r)) r.head_sha = String(sha ?? "");
+          return [];
+        }
+        if (query.startsWith("INSERT INTO maintainer_waits")) {
+          rows.push({ owner, repo, pr_number: prNumber, head_sha: String(sha ?? ""), decided_at: new Date() });
+          return [];
+        }
+        if (query.includes("ORDER BY")) return [...rows];
+        if (query.startsWith("SELECT owner, repo, pr_number")) return rows.filter(same);
+        if (query.startsWith("DELETE FROM maintainer_waits")) {
+          for (let i = rows.length - 1; i >= 0; i--) if (same(rows[i])) rows.splice(i, 1);
+          return [];
+        }
+        throw new Error(`unexpected query: ${query}`);
+      },
+      async begin<T>(fn: (tx: SqlClient) => Promise<T>): Promise<T> {
+        return fn(fake);
+      },
+    };
+    const pgStore = new PgRouterSitStore(fake);
+    await pgStore.rememberMaintainerWait?.("Acme", "Demo", 892, "abc123");
+    expect((await pgStore.getMaintainerWait?.("acme", "demo", 892))?.headSha).toBe("abc123");
+    // A mixed-case rewrite updates in place instead of duplicating the row.
+    await pgStore.rememberMaintainerWait?.("acme", "demo", 892, "def456");
+    expect((await pgStore.listMaintainerWaits?.())?.length).toBe(1);
+    expect((await pgStore.getMaintainerWait?.("ACME", "DEMO", 892))?.headSha).toBe("def456");
+    await pgStore.clearMaintainerWait?.("ACME", "demo", 892);
+    expect(await pgStore.getMaintainerWait?.("acme", "demo", 892)).toBeUndefined();
+  });
 });

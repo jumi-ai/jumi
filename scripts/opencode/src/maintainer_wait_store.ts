@@ -61,7 +61,9 @@ function asRows<T>(result: unknown): T[] {
 }
 
 function maintainerWaitKey(owner: string, repo: string, prNumber: number): string {
-  return `${owner}/${repo}#${prNumber}`;
+  // Forge logins are case-insensitive: fold so `Acme/Demo#892` and
+  // `acme/demo#892` share one entry, matching `boardWaitKey`.
+  return `${owner.toLowerCase()}/${repo.toLowerCase()}#${prNumber}`;
 }
 
 export function memoryRememberMaintainerWait(
@@ -116,6 +118,23 @@ export async function pgRememberMaintainerWait(
   if (!owner || !repo || !Number.isFinite(prNumber)) return;
   const sha = typeof headSha === "string" ? headSha.trim() : "";
   try {
+    // Case-insensitive upsert without a schema change (rolling-compatible):
+    // a legacy row stored as `Acme/Demo` must match a lookup for `acme/demo`.
+    // Storage keeps the caller's verbatim case so old-image verbatim reads
+    // keep working; matching below is case-insensitive either way.
+    const existing = asRows<{ one: unknown }>(
+      await sql.unsafe(
+        `SELECT 1 AS one FROM maintainer_waits WHERE LOWER(owner) = LOWER($1) AND LOWER(repo) = LOWER($2) AND pr_number = $3 LIMIT 1`,
+        [owner, repo, prNumber]
+      )
+    );
+    if (existing.length > 0) {
+      await sql.unsafe(
+        `UPDATE maintainer_waits SET head_sha = $4, decided_at = NOW() WHERE LOWER(owner) = LOWER($1) AND LOWER(repo) = LOWER($2) AND pr_number = $3`,
+        [owner, repo, prNumber, sha]
+      );
+      return;
+    }
     await sql.unsafe(
       `INSERT INTO maintainer_waits (owner, repo, pr_number, head_sha, decided_at)
        VALUES ($1, $2, $3, $4, NOW())
@@ -135,11 +154,10 @@ export async function pgClearMaintainerWait(
   prNumber: number
 ): Promise<void> {
   try {
-    await sql.unsafe(`DELETE FROM maintainer_waits WHERE owner = $1 AND repo = $2 AND pr_number = $3`, [
-      owner,
-      repo,
-      prNumber,
-    ]);
+    await sql.unsafe(
+      `DELETE FROM maintainer_waits WHERE LOWER(owner) = LOWER($1) AND LOWER(repo) = LOWER($2) AND pr_number = $3`,
+      [owner, repo, prNumber]
+    );
   } catch (err) {
     wrapSqlError(err);
   }
@@ -161,7 +179,7 @@ export async function pgGetMaintainerWait(
       decided_at: unknown;
     }>(
       await sql.unsafe(
-        `SELECT owner, repo, pr_number, head_sha, decided_at FROM maintainer_waits WHERE owner = $1 AND repo = $2 AND pr_number = $3`,
+        `SELECT owner, repo, pr_number, head_sha, decided_at FROM maintainer_waits WHERE LOWER(owner) = LOWER($1) AND LOWER(repo) = LOWER($2) AND pr_number = $3 LIMIT 1`,
         [owner, repo, prNumber]
       )
     );

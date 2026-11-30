@@ -41,6 +41,24 @@ describe("board maintainer waits (#1094)", () => {
     expect(legacy?.message?.toLowerCase()).toContain("unverified");
   });
 
+  test("mixed-case owner/repo still links the verified wait", async () => {
+    const store = new MemoryReviewJobStore();
+    await store.sits.remember("Acme", "Demo", 892, "waiting-maintainer");
+    await store.sits.rememberMaintainerWait?.("ACME", "DEMO", 892, HEAD);
+    // Cross-case reads share one entry.
+    expect((await store.sits.getMaintainerWait?.("acme", "demo", 892))?.headSha).toBe(HEAD);
+    expect((await store.sits.listMaintainerWaits?.())?.length).toBe(1);
+    const groups = await buildBoardGroups(store, "gitea");
+    const verified = groups.sitting.find((i) => i.number === 892);
+    expect(verified?.isPull).toBe(true);
+    expect(verified?.headSha).toBe(HEAD);
+    expect(verified?.unverified).toBeUndefined();
+    expect(boardAttentionKindOf(verified!)).toBe("answer-needed");
+    // Cross-case clear removes the same entry.
+    await store.sits.clearMaintainerWait?.("acme", "demo", 892);
+    expect(await store.sits.getMaintainerWait?.("Acme", "Demo", 892)).toBeUndefined();
+  });
+
   test("peer rows keep their forge for PR links", async () => {
     const store = new MemoryReviewJobStore();
     await store.sits.remember("acme", "demo", 892, "waiting-maintainer");
