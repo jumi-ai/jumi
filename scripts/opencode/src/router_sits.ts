@@ -260,7 +260,9 @@ export class MemoryRouterSitStore implements RouterSitStore {
   private readonly maintainerWaits = new Map<string, MW.MaintainerWaitRecord>();
 
   private key(owner: string, repo: string, number: number): string {
-    return `${owner}/${repo}#${number}`;
+    // Forge logins are case-insensitive: `Acme/Demo#892` and `acme/demo#892`
+    // share one entry, matching `maintainerWaitKey`/`boardWaitKey`.
+    return `${owner.toLowerCase()}/${repo.toLowerCase()}#${number}`;
   }
 
   async migrate(): Promise<void> {}
@@ -362,26 +364,15 @@ export class PgRouterSitStore implements RouterSitStore {
   async remember(owner: string, repo: string, number: number, reason: RouterSitReason): Promise<void> {
     if (!isKickableSitReason(reason)) return;
     if (!owner || !repo || !Number.isFinite(number)) return;
-    try {
-      await this.sql.unsafe(
-        `INSERT INTO router_sits (owner, repo, number, reason, decided_at, updated_at)
-         VALUES ($1, $2, $3, $4, NOW(), NOW())
-         ON CONFLICT (owner, repo, number)
-         DO UPDATE SET reason = EXCLUDED.reason, decided_at = NOW(), updated_at = NOW()`,
-        [owner, repo, number, reason]
-      );
-    } catch (err) {
-      wrapSqlError(err);
-    }
+    await MW.pgRememberSitRow(this.sql, owner, repo, number, reason);
   }
 
   async clear(owner: string, repo: string, number: number): Promise<void> {
     try {
-      await this.sql.unsafe(`DELETE FROM router_sits WHERE owner = $1 AND repo = $2 AND number = $3`, [
-        owner,
-        repo,
-        number,
-      ]);
+      await this.sql.unsafe(
+        `DELETE FROM router_sits WHERE LOWER(owner) = LOWER($1) AND LOWER(repo) = LOWER($2) AND number = $3`,
+        [owner, repo, number]
+      );
     } catch (err) {
       wrapSqlError(err);
     }
@@ -398,7 +389,7 @@ export class PgRouterSitStore implements RouterSitStore {
         updated_at: unknown;
       }>(
         await this.sql.unsafe(
-          `SELECT owner, repo, number, reason, decided_at, updated_at FROM router_sits WHERE owner = $1 AND repo = $2 AND number = $3`,
+          `SELECT owner, repo, number, reason, decided_at, updated_at FROM router_sits WHERE LOWER(owner) = LOWER($1) AND LOWER(repo) = LOWER($2) AND number = $3 LIMIT 1`,
           [owner, repo, number]
         )
       );
@@ -454,26 +445,15 @@ export class PgRouterSitStore implements RouterSitStore {
 
   async markPullClosed(owner: string, repo: string, number: number): Promise<void> {
     if (!owner || !repo || !Number.isFinite(number)) return;
-    try {
-      await this.sql.unsafe(
-        `INSERT INTO closed_pulls (owner, repo, number, closed_at)
-         VALUES ($1, $2, $3, NOW())
-         ON CONFLICT (owner, repo, number)
-         DO UPDATE SET closed_at = NOW()`,
-        [owner, repo, number]
-      );
-    } catch (err) {
-      wrapSqlError(err);
-    }
+    await MW.pgMarkPullClosedRow(this.sql, owner, repo, number);
   }
 
   async clearPullClosed(owner: string, repo: string, number: number): Promise<void> {
     try {
-      await this.sql.unsafe(`DELETE FROM closed_pulls WHERE owner = $1 AND repo = $2 AND number = $3`, [
-        owner,
-        repo,
-        number,
-      ]);
+      await this.sql.unsafe(
+        `DELETE FROM closed_pulls WHERE LOWER(owner) = LOWER($1) AND LOWER(repo) = LOWER($2) AND number = $3`,
+        [owner, repo, number]
+      );
     } catch (err) {
       wrapSqlError(err);
     }
@@ -483,11 +463,10 @@ export class PgRouterSitStore implements RouterSitStore {
     if (!owner || !repo || !Number.isFinite(number)) return false;
     try {
       const rows = asRows<{ one: unknown }>(
-        await this.sql.unsafe(`SELECT 1 AS one FROM closed_pulls WHERE owner = $1 AND repo = $2 AND number = $3`, [
-          owner,
-          repo,
-          number,
-        ])
+        await this.sql.unsafe(
+          `SELECT 1 AS one FROM closed_pulls WHERE LOWER(owner) = LOWER($1) AND LOWER(repo) = LOWER($2) AND number = $3 LIMIT 1`,
+          [owner, repo, number]
+        )
       );
       return rows.length > 0;
     } catch (err) {

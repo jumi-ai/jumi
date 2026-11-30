@@ -222,6 +222,84 @@ export async function pgListMaintainerWaits(sql: SqlClient): Promise<MaintainerW
   }
 }
 
+/**
+ * Case-insensitive ledger writes shared with `router_sits`.
+ *
+ * Lives here so `router_sits.ts` stays within the file-size ratchet: the
+ * router sit store delegates its two upserts, keeping one folded identity
+ * (`Acme/Demo` vs `acme/demo`) for sits, closed markers, and maintainer
+ * waits without a schema change (rolling-compatible). Storage keeps the
+ * caller's verbatim case; matching folds via `LOWER()`, so old-image
+ * verbatim reads keep working. No periodic scans, no forge reads.
+ */
+
+/** Upsert one `router_sits` row matched case-insensitively. Caller validates `reason`. */
+export async function pgRememberSitRow(
+  sql: SqlClient,
+  owner: string,
+  repo: string,
+  number: number,
+  reason: string
+): Promise<void> {
+  try {
+    const existing = asRows<{ one: unknown }>(
+      await sql.unsafe(
+        `SELECT 1 AS one FROM router_sits WHERE LOWER(owner) = LOWER($1) AND LOWER(repo) = LOWER($2) AND number = $3 LIMIT 1`,
+        [owner, repo, number]
+      )
+    );
+    if (existing.length > 0) {
+      await sql.unsafe(
+        `UPDATE router_sits SET reason = $4, decided_at = NOW(), updated_at = NOW() WHERE LOWER(owner) = LOWER($1) AND LOWER(repo) = LOWER($2) AND number = $3`,
+        [owner, repo, number, reason]
+      );
+      return;
+    }
+    await sql.unsafe(
+      `INSERT INTO router_sits (owner, repo, number, reason, decided_at, updated_at)
+       VALUES ($1, $2, $3, $4, NOW(), NOW())
+       ON CONFLICT (owner, repo, number)
+       DO UPDATE SET reason = EXCLUDED.reason, decided_at = NOW(), updated_at = NOW()`,
+      [owner, repo, number, reason]
+    );
+  } catch (err) {
+    wrapSqlError(err);
+  }
+}
+
+/** Upsert one `closed_pulls` marker matched case-insensitively. */
+export async function pgMarkPullClosedRow(
+  sql: SqlClient,
+  owner: string,
+  repo: string,
+  number: number
+): Promise<void> {
+  try {
+    const existing = asRows<{ one: unknown }>(
+      await sql.unsafe(
+        `SELECT 1 AS one FROM closed_pulls WHERE LOWER(owner) = LOWER($1) AND LOWER(repo) = LOWER($2) AND number = $3 LIMIT 1`,
+        [owner, repo, number]
+      )
+    );
+    if (existing.length > 0) {
+      await sql.unsafe(
+        `UPDATE closed_pulls SET closed_at = NOW() WHERE LOWER(owner) = LOWER($1) AND LOWER(repo) = LOWER($2) AND number = $3`,
+        [owner, repo, number]
+      );
+      return;
+    }
+    await sql.unsafe(
+      `INSERT INTO closed_pulls (owner, repo, number, closed_at)
+       VALUES ($1, $2, $3, NOW())
+       ON CONFLICT (owner, repo, number)
+       DO UPDATE SET closed_at = NOW()`,
+      [owner, repo, number]
+    );
+  } catch (err) {
+    wrapSqlError(err);
+  }
+}
+
 /** Minimal structural surface for the best-effort helpers. No import cycle with the sit store. */
 export interface MaintainerWaitSink {
   clear(owner: string, repo: string, number: number): Promise<void>;

@@ -133,4 +133,99 @@ describe("router sit list cap", () => {
     await pgStore.clearMaintainerWait?.("ACME", "demo", 892);
     expect(await pgStore.getMaintainerWait?.("acme", "demo", 892)).toBeUndefined();
   });
+
+  test("sits and closed markers match case-insensitively in Memory and Postgres", async () => {
+    const memory = new MemoryRouterSitStore();
+    await memory.remember("Acme", "Demo", 892, "waiting-maintainer");
+    expect((await memory.get("acme", "demo", 892))?.reason).toBe("waiting-maintainer");
+    // Cross-case close marker suppresses the cross-case sit.
+    await memory.markPullClosed("acme", "demo", 892);
+    expect(await memory.isPullClosed("ACME", "DEMO", 892)).toBe(true);
+    // Cross-case clear removes the same sit entry.
+    await memory.clear("ACME", "demo", 892);
+    expect(await memory.get("Acme", "Demo", 892)).toBeUndefined();
+    // The closed marker survives the sit clear; cross-case reopen clears it.
+    expect(await memory.isPullClosed("acme", "demo", 892)).toBe(true);
+    await memory.clearPullClosed("ACME", "DEMO", 892);
+    expect(await memory.isPullClosed("acme", "demo", 892)).toBe(false);
+
+    // Postgres shapes: point lookups and deletes fold case so a legacy
+    // `Acme/Demo` row matches an `acme/demo` lookup without a schema change.
+    const { sql, queries } = recordingSql({ throwOnBegin: true });
+    const pg = new PgRouterSitStore(sql);
+    await pg.remember("Acme", "Demo", 892, "waiting-maintainer");
+    await pg.get("acme", "demo", 892);
+    await pg.clear("ACME", "DEMO", 892);
+    await pg.markPullClosed("Acme", "Demo", 892);
+    await pg.isPullClosed("acme", "demo", 892);
+    await pg.clearPullClosed("ACME", "DEMO", 892);
+    const sitQueries = queries.filter(
+      (q) => q.includes("FROM router_sits") && q.includes("number = $3")
+    );
+    const closedQueries = queries.filter(
+      (q) => q.includes("closed_pulls") && q.includes("number = $3")
+    );
+    expect(sitQueries.length).toBeGreaterThan(0);
+    expect(closedQueries.length).toBeGreaterThan(0);
+    for (const q of [...sitQueries, ...closedQueries]) {
+      expect(q).toContain("LOWER(owner) = LOWER($1)");
+      expect(q).toContain("LOWER(repo) = LOWER($2)");
+    }
+
+    // Functional parity through a minimal in-memory SQL double.
+    const sits: { owner: string; repo: string; number: number; reason: string }[] = [];
+    const closed: { owner: string; repo: string; number: number }[] = [];
+    const fake: SqlClient = {
+      async unsafe(query: string, params?: unknown[]) {
+        const [owner, repo, number, reason] = (params ?? []) as [string, string, number, string];
+        const same = (r: { owner: string; repo: string; number: number }) =>
+          r.owner.toLowerCase() === String(owner).toLowerCase() &&
+          r.repo.toLowerCase() === String(repo).toLowerCase() &&
+          r.number === number;
+        const target = query.includes("closed_pulls") ? closed : sits;
+        if (query.startsWith("SELECT 1 AS one")) return target.some(same) ? [{ one: 1 }] : [];
+        if (query.startsWith("UPDATE router_sits")) {
+          for (const r of sits) if (same(r)) r.reason = String(reason ?? r.reason);
+          return [];
+        }
+        if (query.startsWith("UPDATE closed_pulls")) return [];
+        if (query.startsWith("INSERT INTO router_sits")) {
+          sits.push({ owner, repo, number, reason });
+          return [];
+        }
+        if (query.startsWith("INSERT INTO closed_pulls")) {
+          closed.push({ owner, repo, number });
+          return [];
+        }
+        if (query.includes("ORDER BY")) {
+          if (query.includes("FROM router_sits")) return sits.map((r) => ({ ...r }));
+          if (query.includes("FROM closed_pulls")) return closed.map((r) => ({ ...r }));
+        }
+        if (query.startsWith("SELECT owner, repo, number, reason")) return sits.filter(same);
+        if (query.startsWith("DELETE FROM")) {
+          for (let i = target.length - 1; i >= 0; i--) if (same(target[i])) target.splice(i, 1);
+          return [];
+        }
+        throw new Error(`unexpected query: ${query}`);
+      },
+      async begin<T>(fn: (tx: SqlClient) => Promise<T>): Promise<T> {
+        return fn(fake);
+      },
+    };
+    const pgStore = new PgRouterSitStore(fake);
+    await pgStore.remember("Acme", "Demo", 892, "waiting-maintainer");
+    expect((await pgStore.get("acme", "demo", 892))?.reason).toBe("waiting-maintainer");
+    // A mixed-case rewrite updates in place instead of duplicating the row.
+    await pgStore.remember("acme", "demo", 892, "shared-ci-wait");
+    expect(await pgStore.list()).toHaveLength(1);
+    expect((await pgStore.get("ACME", "DEMO", 892))?.reason).toBe("shared-ci-wait");
+    await pgStore.markPullClosed("acme", "demo", 892);
+    expect(await pgStore.isPullClosed("ACME", "DEMO", 892)).toBe(true);
+    await pgStore.markPullClosed("ACME", "DEMO", 892);
+    expect(await pgStore.listClosedPulls?.()).toHaveLength(1);
+    await pgStore.clearPullClosed("ACME", "demo", 892);
+    expect(await pgStore.isPullClosed("acme", "demo", 892)).toBe(false);
+    await pgStore.clear("ACME", "DEMO", 892);
+    expect(await pgStore.get("acme", "demo", 892)).toBeUndefined();
+  });
 });

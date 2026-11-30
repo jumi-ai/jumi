@@ -59,6 +59,16 @@ describe("board maintainer waits (#1094)", () => {
     expect(await store.sits.getMaintainerWait?.("Acme", "Demo", 892)).toBeUndefined();
   });
 
+  test("mixed-case close marker still suppresses the PR wait", async () => {
+    const store = new MemoryReviewJobStore();
+    await store.sits.remember("Acme", "Demo", 892, "waiting-maintainer");
+    await store.sits.rememberMaintainerWait?.("acme", "demo", 892, HEAD);
+    await store.sits.markPullClosed?.("ACME", "demo", 892);
+    const groups = await buildBoardGroups(store);
+    expect(groups.sitting.some((i) => i.number === 892)).toBe(false);
+    expect(groups.needs_kick.some((i) => i.number === 892)).toBe(false);
+  });
+
   test("peer rows keep their forge for PR links", async () => {
     const store = new MemoryReviewJobStore();
     await store.sits.remember("acme", "demo", 892, "waiting-maintainer");
