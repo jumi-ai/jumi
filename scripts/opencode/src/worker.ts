@@ -33,6 +33,7 @@ import { harnessModeMatches, normalizeHarnessMode } from "./harness_mode.ts";
 import { settleHeldCancelThroughGate } from "./hold_cancel.ts";
 import { cancelIssueWork, implementIssue, issueJobKey } from "./implement.ts";
 import { decideInfraRetry, type InfraCircuitBreaker, isInfraFailure } from "./infra.ts";
+import { loadOwnerLoginLists } from "./owner_login_lists.ts";
 import type { PiInfraRetryError } from "./pi_jobs.ts";
 import { conflictJobIfUnmergeable, pushedPrNumber } from "./pickup.ts";
 import { parseSkipWhy } from "./pr_decision.ts";
@@ -279,14 +280,19 @@ export function createIssueQueue(
           followupMs: localFollowupMs,
           conflictMs: localConflictMs,
         } = await resolveWorkerTimeouts(api, config, job.owner, job.repo, job.defaultBranch, logger);
-        const localPolicy = deriveRepoPolicy(localSettingsLoad, {
-          trustedSenderLogins: config.trustedSenderLogins,
-          followupIgnoreLogins: config.followupIgnoreLogins,
-          ignoreConflictsLabel: config.ignoreConflictsLabel,
-          blockingQuestionAuthors: config.blockingQuestionAuthors,
-          maxFollowupRounds: config.maxFollowupRounds,
-          maxConflictRounds: config.maxConflictRounds,
-        });
+        const localOwnerLists = await loadOwnerLoginLists(api, job.owner, logger);
+        const localPolicy = deriveRepoPolicy(
+          localSettingsLoad,
+          {
+            trustedSenderLogins: config.trustedSenderLogins,
+            followupIgnoreLogins: config.followupIgnoreLogins,
+            ignoreConflictsLabel: config.ignoreConflictsLabel,
+            blockingQuestionAuthors: config.blockingQuestionAuthors,
+            maxFollowupRounds: config.maxFollowupRounds,
+            maxConflictRounds: config.maxConflictRounds,
+          },
+          localOwnerLists
+        );
         const shared = {
           api,
           tracker: api,
@@ -779,14 +785,19 @@ export async function processWorkerTick(
   // `pickup_label` (GitHub only) all come from the same default-branch read
   // that supplied the timeouts. Missing, invalid, or unreadable falls back to
   // the deployment values.
-  const tickPolicy = deriveRepoPolicy(tickSettingsLoad, {
-    trustedSenderLogins: config.trustedSenderLogins,
-    followupIgnoreLogins: config.followupIgnoreLogins,
-    ignoreConflictsLabel: config.ignoreConflictsLabel,
-    blockingQuestionAuthors: config.blockingQuestionAuthors,
-    maxFollowupRounds: config.maxFollowupRounds,
-    maxConflictRounds: config.maxConflictRounds,
-  });
+  const tickOwnerLists = await loadOwnerLoginLists(api, row.owner, logger);
+  const tickPolicy = deriveRepoPolicy(
+    tickSettingsLoad,
+    {
+      trustedSenderLogins: config.trustedSenderLogins,
+      followupIgnoreLogins: config.followupIgnoreLogins,
+      ignoreConflictsLabel: config.ignoreConflictsLabel,
+      blockingQuestionAuthors: config.blockingQuestionAuthors,
+      maxFollowupRounds: config.maxFollowupRounds,
+      maxConflictRounds: config.maxConflictRounds,
+    },
+    tickOwnerLists
+  );
   const repoTrusted = tickPolicy.trustedSenderLogins;
   const repoFollowupIgnore = tickPolicy.followupIgnoreLogins;
   const repoIgnoreLabel = tickPolicy.ignoreConflictsLabel;
