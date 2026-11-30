@@ -113,9 +113,17 @@ export function effectiveTrustedSenderLogins(
     // repository's own narrow list to the deployer ceiling. Other
     // invalid/missing/unreadable repository files discard their entries:
     // the valid owner list applies when there is one, then the non-blank
-    // env cap. Additions from an unusable repository file are ignored with
+    // env cap. A repository error with a valid owner default names the
+    // owner file (so `mode` still fails closed to `off`) but keeps the
+    // trust fallback here: the `"default not applied"` marker is not a
+    // deny. Additions from an unusable repository file are ignored with
     // the file.
-    if (settings.state === "invalid" && settings.error.includes("owner file")) return [];
+    if (
+      settings.state === "invalid" &&
+      settings.error.includes("owner file") &&
+      !settings.error.includes("default not applied")
+    )
+      return [];
     if ((ownerForInvalid ?? []).length > 0) {
       if (!hasDeployer) return [...(ownerForInvalid as string[])];
       const deployerKeys = new Set(deployer.map((entry) => entry.trim().toLowerCase()));

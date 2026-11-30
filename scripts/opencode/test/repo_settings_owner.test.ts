@@ -419,6 +419,70 @@ describe("owner inheritance registry", () => {
     }
   });
 
+  test("invalid repository with valid owner fails closed instead of failing open to full", async () => {
+    // Schema validation error in the repository file with a valid owner
+    // default: the merge stays invalid and names the owner file so mode
+    // and trust readers deny (`off`/nobody) instead of failing open to
+    // `full` and dropping the owner default.
+    const schemaBad = parseAndMergeOwnerRepoTexts("mode: off\n", "mode: bogus\n");
+    expect(schemaBad.ok).toBe(false);
+    if (!schemaBad.ok) {
+      expect(schemaBad.error).toContain("repository file");
+      expect(schemaBad.error).toContain("owner file");
+    }
+    // YAML syntax error in the repository file behaves the same way.
+    const syntaxBad = parseAndMergeOwnerRepoTexts("mode: off\n", "not: [valid\n");
+    expect(syntaxBad.ok).toBe(false);
+    if (!syntaxBad.ok) {
+      expect(syntaxBad.error).toContain("repository file");
+      expect(syntaxBad.error).toContain("owner file");
+    }
+    // Without an owner file the same repository error stays fail-open (no owner default to keep).
+    const alone = parseAndMergeOwnerRepoTexts(undefined, "mode: bogus\n");
+    expect(alone.ok).toBe(false);
+    if (!alone.ok) expect(alone.error).not.toContain("owner file");
+    const api = {
+      getRepo: async () => ({ default_branch: "main" }),
+      getRepoFile: async (_o: string, r: string) => {
+        if (r === "jumi-config") return { found: true, content: "mode: off\ntrusted_senders:\n  - alice\n  - bob\n" };
+        return { found: true, content: "mode: bogus\n" };
+      },
+    };
+    const load = await loadRepoSettings(api as any, "o", "r", "main");
+    expect(load.state).toBe("invalid");
+    if (load.state === "invalid") {
+      expect(load.error).toContain("owner file");
+      const { loadEffectiveTrustedSenderLogins, loadRepoMode, repoMode, effectiveTrustedSenderLogins } = await import(
+        "../src/repo_settings.ts"
+      );
+      // Mode fails closed (`off`), keeping the valid owner default instead
+      // of failing open to `full`.
+      expect(repoMode(load)).toBe("off");
+      expect(await loadRepoMode(api as any, "o", "r", "main")).toBe("off");
+      // Trust still falls back to the valid owner list (capped by the
+      // deployment list), matching the documented invalid-file fallback.
+      const {
+        effectiveTrustedSenderLoginsWithOwner,
+        loadEffectiveTrustedSenderLogins: loadOwnerAwareTrustedSenders,
+        resolveEffectiveTrustedSenderLogins,
+      } = await import("../src/owner_trust.ts");
+      expect(await loadOwnerAwareTrustedSenders(api as any, "o", "r", "main", undefined)).toEqual([
+        "alice",
+        "bob",
+      ]);
+      expect(await loadOwnerAwareTrustedSenders(api as any, "o", "r", "main", ["alice", "carol"])).toEqual([
+        "alice",
+      ]);
+      expect(await resolveEffectiveTrustedSenderLogins(api as any, "o", "r", undefined, load)).toEqual([
+        "alice",
+        "bob",
+      ]);
+      expect(effectiveTrustedSenderLoginsWithOwner(["alice", "carol"], load, ["alice", "bob"])).toEqual([
+        "alice",
+      ]);
+    }
+  });
+
   test("unreadable repository file keeps safeguards against contrary owner values", async () => {
     const api = {
       getRepo: async (_o: string, r: string) => ({ default_branch: "main" }),

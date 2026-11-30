@@ -844,7 +844,10 @@ export async function loadEffectiveTrustedSenderLogins(
   }
   if (settings.state === "invalid") {
     log?.(`trusted sender settings invalid for ${owner}/${repo}@${defaultBranch}: ${settings.error}`);
-    if (settings.error.includes("owner file")) return [];
+    // A repository error with a valid owner default names the owner file
+    // (so `mode` fails closed) but keeps the trust fallback to the owner
+    // list here; only other owner-named results deny.
+    if (settings.error.includes("owner file") && !settings.error.includes("default not applied")) return [];
     const deployer = [...(deployerLogins ?? [])].filter((entry) => entry.trim() !== "");
     return deployer.length > 0 ? deployer : undefined;
   }

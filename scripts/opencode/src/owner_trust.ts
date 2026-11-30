@@ -113,8 +113,15 @@ export async function resolveEffectiveTrustedSenderLogins(
   log?: (message: string) => void
 ): Promise<readonly string[] | undefined> {
   // An invalid result that names the owner file denies (`[]`, no eligible senders)
-  // so one owner typo or owner/repo collision never widens access.
-  if (repoSettings.state === "invalid" && repoSettings.error.includes("owner file")) return [];
+  // so one owner typo or owner/repo collision never widens access. A repository
+  // error with a valid owner default also names the owner file (so `mode` fails
+  // closed) but keeps the trust fallback to the owner list here.
+  if (
+    repoSettings.state === "invalid" &&
+    repoSettings.error.includes("owner file") &&
+    !repoSettings.error.includes("default not applied")
+  )
+    return [];
   if (repoSettings.state === "valid" && repoSettings.trustedSenders !== undefined) {
     return effectiveTrustedSenderLogins(deployerLogins, repoSettings, { log });
   }
@@ -178,7 +185,9 @@ export async function loadEffectiveTrustedSenderLogins(
     log?.(`trusted sender settings invalid for ${owner}/${repo}@${defaultBranch}: ${settings.error}`);
     // An invalid result that names the owner file (merged owner/repo collision
     // or owner error with no repository file) denies instead of falling back.
-    if (settings.error.includes("owner file")) return [];
+    // A repository error with a valid owner default also names the owner file
+    // (so `mode` fails closed) but keeps the trust fallback to the owner list.
+    if (settings.error.includes("owner file") && !settings.error.includes("default not applied")) return [];
     try {
       const ownerTrusted = await loadOwnerTrustedSenders(api, owner, log);
       return effectiveTrustedSenderLoginsWithOwner(deployerLogins, { state: "missing" }, ownerTrusted, log);
