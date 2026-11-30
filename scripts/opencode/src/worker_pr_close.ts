@@ -461,7 +461,10 @@ export async function parkPgObsoleteFollowUp(
  * queued conflict/follow-up rows become `cancelled`, leased rows are flagged
  * so the running job settles itself. A live-open read means the pull reopened:
  * clear the marker and cancel nothing, so duplicate/late closes never cancel
- * new eligible work. Unreadable PRs fall through to the cancel.
+ * new eligible work. An unreadable PR (lookup error, missing row, or
+ * unexpected shape) is distinct from a confirmed close: fail open by
+ * deferring the cancel, so a duplicate/late close that hits a transient
+ * forge error never cancels healthy reopened work.
  */
 export async function cancelWorkerJobsForPullClosedBestEffort(
   review: unknown,
@@ -477,14 +480,30 @@ export async function cancelWorkerJobsForPullClosedBestEffort(
   try {
     const getPR = (api as { getPR?: unknown } | undefined)?.getPR;
     if (typeof getPR === "function") {
-      const pr = await (getPR as (o: string, r: string, n: number) => Promise<{ state?: unknown; merged?: unknown }>)
-        .call(api, owner, repo, prNumber)
-        .catch(() => undefined);
-      if (pr && pr.state === "open" && !pr.merged) {
+      let pr: { state?: unknown; merged?: unknown } | undefined;
+      try {
+        pr = await (getPR as (o: string, r: string, n: number) => Promise<{ state?: unknown; merged?: unknown }>).call(
+          api,
+          owner,
+          repo,
+          prNumber
+        );
+      } catch {
+        pr = undefined;
+      }
+      if (!pr || typeof pr.state !== "string") {
+        logger(`close deferred: pull ${owner}/${repo}#${prNumber} unreadable; keeping worker rows`);
+        return;
+      }
+      if (pr.state === "open" && !pr.merged) {
         await (sits as { clearPullClosed?: (o: string, r: string, n: number) => Promise<void> } | undefined)
           ?.clearPullClosed?.(owner, repo, prNumber)
           .catch(() => undefined);
         logger(`close skipped: pull ${owner}/${repo}#${prNumber} is open again`);
+        return;
+      }
+      if (pr.state !== "closed" && !pr.merged) {
+        logger(`close deferred: pull ${owner}/${repo}#${prNumber} unreadable; keeping worker rows`);
         return;
       }
     }

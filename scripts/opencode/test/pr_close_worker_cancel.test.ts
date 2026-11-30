@@ -172,7 +172,7 @@ describe("close stops queued and leased conflict/follow-up work by exact PR numb
     expect(logs.some((l) => l.includes("review cancel for closed pull failed"))).toBe(true);
   });
 
-  test("unreadable PR still cancels (fail-closed for a genuine close)", async () => {
+  test("unreadable PR defers close (fail-open; no cancel, no marker)", async () => {
     const store = new MemoryReviewJobStore();
     await store.enqueueIssue(followUpJob("d-fu"));
     const blindApi = {
@@ -182,7 +182,9 @@ describe("close stops queued and leased conflict/follow-up work by exact PR numb
     };
     const logs: string[] = [];
     await settleReviewsForClosedPull(store.sits, store, "kirmanak", "demo", 7, (m) => logs.push(m), { api: blindApi });
-    expect(store.rows.find((r) => r.delivery === "d-fu")?.state).toBe("cancelled");
+    expect(store.rows.find((r) => r.delivery === "d-fu")?.state).toBe("queued");
+    expect(await store.sits.isPullClosed?.("kirmanak", "demo", 7)).toBe(false);
+    expect(logs.some((l) => l.includes("close deferred"))).toBe(true);
   });
 });
 

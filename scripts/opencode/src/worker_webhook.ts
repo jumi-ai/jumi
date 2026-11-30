@@ -377,9 +377,54 @@ export async function settleReviewsForClosedPull(
   logger: (message: string) => void,
   opts?: { api?: unknown }
 ): Promise<void> {
+  // Live forge state gates the closed marker: a duplicate/late close that
+  // sees an open pull clears the marker and cancels nothing, and an
+  // unreadable PR (transient forge error) fails open with no mark and no
+  // cancel, so healthy reopened work is never cancelled and closed_pulls is
+  // never poisoned. Without a probe the event itself is trusted.
+  const getPR = (opts?.api as { getPR?: unknown } | undefined)?.getPR;
+  let probeConfirmed = false;
+  if (typeof getPR === "function" && owner && repo && Number.isFinite(prNumber)) {
+    let pr: { state?: unknown; merged?: unknown } | undefined;
+    try {
+      pr = await (getPR as (o: string, r: string, n: number) => Promise<{ state?: unknown; merged?: unknown }>).call(
+        opts?.api,
+        owner,
+        repo,
+        prNumber
+      );
+    } catch {
+      pr = undefined;
+    }
+    if (!pr || typeof pr.state !== "string" || (pr.state !== "open" && pr.state !== "closed" && !pr.merged)) {
+      logger(`close deferred: pull ${owner}/${repo}#${prNumber} unreadable; keeping rows`);
+      return;
+    }
+    if (pr.state === "open" && !pr.merged) {
+      try {
+        await (
+          sits as { clearPullClosed?: (o: string, r: string, n: number) => Promise<void> } | undefined
+        )?.clearPullClosed?.(owner, repo, prNumber);
+      } catch {
+        // Best-effort clear only.
+      }
+      logger(`close skipped: pull ${owner}/${repo}#${prNumber} is open again`);
+      return;
+    }
+    probeConfirmed = true;
+  }
   await markPullClosedBestEffort(sits as RouterSitStore | undefined, owner, repo, prNumber, logger);
   await cancelReviewsForPullClosedBestEffort(review, owner, repo, prNumber, logger);
-  await cancelWorkerJobsForPullClosedBestEffort(review, sits, opts?.api, owner, repo, prNumber, logger);
+  // Already gated above, so skip the second live probe and settle directly.
+  await cancelWorkerJobsForPullClosedBestEffort(
+    review,
+    sits,
+    probeConfirmed ? undefined : opts?.api,
+    owner,
+    repo,
+    prNumber,
+    logger
+  );
   const store = review as
     | { markFindingsOpenAtMerge?: (o: string, r: string, n: number) => Promise<number> }
     | undefined;
