@@ -86,19 +86,18 @@ export async function loadOwnerLoginLists(
       let ownerRef = "";
       try {
         const info = await getRepo.call(api, trimmedOwner, candidate);
-        const branch = info?.default_branch?.trim() ? info.default_branch.trim() : "";
-        if (!branch) {
-          // Repo exists but names no branch: unreadable, fail closed like a
-          // forge error (matches `loadOwnerState`/`loadOwnerSettings`).
-          const msg = `default branch for ${trimmedOwner}/${candidate} cannot be resolved`;
-          log?.(`owner settings unreadable for ${trimmedOwner}/${candidate}: ${msg}`);
-          throw markOwnerUnreadable(new Error(msg));
-        }
-        ownerRef = branch;
+        ownerRef = info?.default_branch?.trim() ? info.default_branch.trim() : "";
       } catch (err) {
         if (isNotFoundError(err)) continue;
         log?.(`owner settings unreadable for ${trimmedOwner}/${candidate}: ${errorMessage(err)}`);
         throw markOwnerUnreadable(err);
+      }
+      if (!ownerRef) {
+        // Repo exists but names no branch: unreadable, fail closed like a
+        // forge error (matches `loadOwnerState`/`loadOwnerSettings`).
+        const msg = `default branch for ${trimmedOwner}/${candidate} cannot be resolved`;
+        log?.(`owner settings unreadable for ${trimmedOwner}/${candidate}: ${msg}`);
+        throw markOwnerUnreadable(new Error(msg));
       }
       let load: RepoSettingsLoad;
       try {
