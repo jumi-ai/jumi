@@ -49,13 +49,6 @@ import {
 } from "./pi_conflict_merge.ts";
 import { runPiHop } from "./pi_hop.ts";
 import {
-  confirmPiWorkerPublication,
-  notePiWorkerContributors,
-  piSnapshotWorktreeStatus,
-  preparePiWorkerProvenance,
-  type PiProvenanceOpts,
-} from "./pi_provenance.ts";
-import {
   fetchPrHeadWithCloseRecheck,
   guardAndPushPiWorkerBranch,
   resolvePrHeadForPiCheckout,
@@ -68,6 +61,14 @@ import {
   type PiProviderOutcome,
   type PiResolvedRoute,
 } from "./pi_profiles.ts";
+import {
+  abandonPiWorkerNoPushIntent,
+  confirmPiWorkerPublication,
+  notePiWorkerContributors,
+  type PiProvenanceOpts,
+  piSnapshotWorktreeStatus,
+  preparePiWorkerProvenance,
+} from "./pi_provenance.ts";
 import type { PiDeployment } from "./pi_runtime.ts";
 import { createPiGoSessionDeps, piChainForJob, piScopeForRepo } from "./pi_runtime.ts";
 import { buildPiWorkerTaskBlock, stagePiWorkerTaskFile } from "./pi_task_brief.ts";
@@ -131,6 +132,7 @@ import {
 } from "./pi_verify_job.ts";
 import type { PiWorkerIntent } from "./pi_worker.ts";
 import type { IssueApi, Pull, ReviewApi } from "./ports.ts";
+import type { ProvenanceCollector, ProvenanceStore } from "./provenance.ts";
 import { decideQuotaRetry, type QuotaWaitDecision, QuotaWaitError } from "./quota.ts";
 import type { CiGateWait } from "./repo_settings.ts";
 import {
@@ -151,7 +153,6 @@ import {
 } from "./review.ts";
 import { checkReviewSandbox } from "./review_sandbox.ts";
 import { ReviewVerdictStore } from "./review_verdict_store.ts";
-import type { ProvenanceCollector, ProvenanceStore } from "./provenance.ts";
 import { appendRunnerStamp } from "./runners.ts";
 import { JUMI_SENTINEL_FILES } from "./sentinels.ts";
 import { skipLatchesFor } from "./skip_latches.ts";
@@ -1388,7 +1389,15 @@ export async function runPiWorkerJob(
         return { status: "up-to-date" };
       }
     }
-    const piProvenanceOpts = await preparePiWorkerProvenance({ provenance: opts.provenance, provenanceJob: opts.provenanceJob, owner: opts.owner, repo: opts.repo, prNumber: opts.kind === "implement" ? 0 : (opts.prNumber ?? 0), branch: release?.branch ?? (opts.kind === "implement" ? piBranchName(opts.issueNumber, opts.title ?? "") : ""), logger: log });
+    const piProvenanceOpts = await preparePiWorkerProvenance({
+      provenance: opts.provenance,
+      provenanceJob: opts.provenanceJob,
+      owner: opts.owner,
+      repo: opts.repo,
+      prNumber: opts.kind === "implement" ? 0 : (opts.prNumber ?? 0),
+      branch: release?.branch ?? (opts.kind === "implement" ? piBranchName(opts.issueNumber, opts.title ?? "") : ""),
+      logger: log,
+    });
     const piHopSnapshots: Array<{ route: PiResolvedRoute; before: string | undefined; after: string | undefined }> = [];
     const hop = await runPiHop({
       routes: names.length === 1 ? [names[0]!] : [names[0]!, names[1]!],
@@ -1402,30 +1411,30 @@ export async function runPiWorkerJob(
         const piBefore = seamWorkdir === undefined ? await piSnapshotWorktreeStatus(workdir) : undefined;
         let piResult: PiAdapterResult;
         try {
-        const deps = await depsForRoute(route, ctx.sessionId, opts.seams);
-        const invoked = await invokePiWorkerWithVerify({
-          workdir,
-          store,
-          intent,
-          kind: opts.kind,
-          workerPrompt,
-          deps,
-          sandboxProbe: sandboxProbeOf(opts.seams),
-          ...(opts.abortSignal ? { abortSignal: opts.abortSignal } : {}),
-          timeoutMs: opts.timeoutMs ?? opts.config.opencodeTimeoutMs ?? 60 * 60 * 1000,
-          logger: log,
-          routeName: route.name,
-          activeVerify: loadedVerify?.verify,
-          verifyTimeoutMs: loadedVerify?.timeoutMs ?? 0,
-          verifyAttempts: loadedVerify?.attempts ?? 0,
-          seamWorkdir,
-          verifyRunScript: opts.seams?.verifyRunScript,
-          log,
-        });
-        if (invoked.verifyNote !== undefined) piVerifyNote = invoked.verifyNote;
-        if (invoked.quotaSkip !== undefined) piVerifyQuotaSkip = invoked.quotaSkip;
-        piResult = invoked.adapterResult;
-        return piResult;
+          const deps = await depsForRoute(route, ctx.sessionId, opts.seams);
+          const invoked = await invokePiWorkerWithVerify({
+            workdir,
+            store,
+            intent,
+            kind: opts.kind,
+            workerPrompt,
+            deps,
+            sandboxProbe: sandboxProbeOf(opts.seams),
+            ...(opts.abortSignal ? { abortSignal: opts.abortSignal } : {}),
+            timeoutMs: opts.timeoutMs ?? opts.config.opencodeTimeoutMs ?? 60 * 60 * 1000,
+            logger: log,
+            routeName: route.name,
+            activeVerify: loadedVerify?.verify,
+            verifyTimeoutMs: loadedVerify?.timeoutMs ?? 0,
+            verifyAttempts: loadedVerify?.attempts ?? 0,
+            seamWorkdir,
+            verifyRunScript: opts.seams?.verifyRunScript,
+            log,
+          });
+          if (invoked.verifyNote !== undefined) piVerifyNote = invoked.verifyNote;
+          if (invoked.quotaSkip !== undefined) piVerifyQuotaSkip = invoked.quotaSkip;
+          piResult = invoked.adapterResult;
+          return piResult;
         } finally {
           const piAfter = seamWorkdir === undefined ? await piSnapshotWorktreeStatus(workdir) : undefined;
           piHopSnapshots.push({ route, before: piBefore, after: piAfter });
@@ -1482,11 +1491,15 @@ export async function runPiWorkerJob(
       throw new EngineFailedError("pi worker cancelled", false);
     }
     // Pi writer provenance: actual contributors, not the first route or terminal alone.
-    const piCollector = piProvenanceOpts && hop.route ? await notePiWorkerContributors(piProvenanceOpts, piHopSnapshots, hop.route, log) : undefined;
+    const piCollector =
+      piProvenanceOpts && hop.route
+        ? await notePiWorkerContributors(piProvenanceOpts, piHopSnapshots, hop.route, log)
+        : undefined;
     // Verify resume hit quota: same quota-skip path as legacy, no push and
     // no hop. A verify failure never counts as a runner failure.
     if (piVerifyQuotaSkip !== undefined) {
       await savePi({ kind: "skip", reason: piVerifyQuotaSkip.reason, piAttempt: stamp });
+      await abandonPiWorkerNoPushIntent(piProvenanceOpts, piVerifyQuotaSkip.reason ?? "verify quota skip", log);
       return piVerifyQuotaSkip;
     }
 
@@ -1500,6 +1513,7 @@ export async function runPiWorkerJob(
     if (blocked) {
       const reason = `pi blocked on ${blocked.ref}: ${blocked.reason}`;
       await savePi({ kind: "skip", reason, piAttempt: stamp });
+      await abandonPiWorkerNoPushIntent(piProvenanceOpts, reason, log);
       return { status: "skipped", reason };
     }
 
@@ -1533,9 +1547,11 @@ export async function runPiWorkerJob(
         });
         const saveReason = redResult.status === "skipped" ? redResult.reason : redactedSkipReason;
         await savePi({ kind: "skip", reason: saveReason, piAttempt: stamp });
+        await abandonPiWorkerNoPushIntent(piProvenanceOpts, saveReason ?? redactedSkipReason, log);
         return redResult;
       }
       await savePi({ kind: "skip", reason: skipReason, piAttempt: stamp });
+      await abandonPiWorkerNoPushIntent(piProvenanceOpts, skipReason, log);
       if (opts.kind === "implement") return { status: "no-changes" };
       if (opts.kind === "follow-up") return { status: "no-changes" };
       return { status: "skipped", reason: skipReason };
@@ -1552,13 +1568,21 @@ export async function runPiWorkerJob(
         piAttempt: stamp,
       });
       if (opts.kind === "implement") {
-        return prBody
-          ? { status: "skipped", reason: `pi implement draft: ${prBody.slice(0, 160)}` }
-          : { status: "no-changes" };
+        const draft = prBody
+          ? ({ status: "skipped", reason: `pi implement draft: ${prBody.slice(0, 160)}` } as const)
+          : ({ status: "no-changes" } as const);
+        await abandonPiWorkerNoPushIntent(
+          piProvenanceOpts,
+          draft.status === "skipped" ? draft.reason : "pi worker: no changes",
+          log
+        );
+        return draft;
       }
       if (opts.kind === "follow-up") {
+        await abandonPiWorkerNoPushIntent(piProvenanceOpts, "pi worker: no changes", log);
         return { status: "no-changes" };
       }
+      await abandonPiWorkerNoPushIntent(piProvenanceOpts, "pi worker: up-to-date", log);
       return { status: "up-to-date" };
     }
 
@@ -1632,7 +1656,23 @@ export async function runPiWorkerJob(
           headSha = "";
         }
         if (headSha) {
-          await confirmPiWorkerPublication(piProvenanceOpts, { kind: opts.kind, owner: opts.owner, repo: opts.repo, branch, prNumber, headSha, previousHeadSha: release!.headSha ?? opts.headSha, collector: piCollector, workdir, env: release!.env, ...(opts.abortSignal ? { abortSignal: opts.abortSignal } : {}) }, log);
+          await confirmPiWorkerPublication(
+            piProvenanceOpts,
+            {
+              kind: opts.kind,
+              owner: opts.owner,
+              repo: opts.repo,
+              branch,
+              prNumber,
+              headSha,
+              previousHeadSha: release!.headSha ?? opts.headSha,
+              collector: piCollector,
+              workdir,
+              env: release!.env,
+              ...(opts.abortSignal ? { abortSignal: opts.abortSignal } : {}),
+            },
+            log
+          );
         }
       }
       if (redForNoChanges !== undefined && result.status === "no-changes") {
@@ -1663,6 +1703,23 @@ export async function runPiWorkerJob(
         await savePi({ kind: "skip", reason: saveReason, piAttempt: stamp });
         result = redResult;
       }
+    }
+    // Terminal no-push exits abandon the publication intent here as well as
+    // in the outer worker settlement, so a Pi no-op/blocked/failed push
+    // never strands a `pending` intent that could block a later review.
+    if (
+      piProvenanceOpts &&
+      (result.status === "no-changes" ||
+        result.status === "skipped" ||
+        result.status === "cancelled" ||
+        result.status === "up-to-date" ||
+        result.status === "stuck")
+    ) {
+      const detail =
+        result.status === "skipped" && "reason" in result && typeof result.reason === "string"
+          ? result.reason
+          : result.status;
+      await abandonPiWorkerNoPushIntent(piProvenanceOpts, detail, log);
     }
     if ((opts.kind === "follow-up" || opts.kind === "conflict") && opts.prNumber !== undefined) {
       const rawDescription = await resolveWorkerPrBody(store, workdir, log, prSeed);

@@ -18,8 +18,8 @@ import {
   ensureProvenanceIntent,
   noteProvenanceRunners,
 } from "./implement.ts";
-import { normalizeForge, ProvenanceCollector, type ProvenanceStore } from "./provenance.ts";
 import type { PiResolvedRoute } from "./pi_profiles.ts";
+import { normalizeForge, ProvenanceCollector, type ProvenanceStore } from "./provenance.ts";
 import type { RunnerStamp } from "./runners.ts";
 import { gitConfigArgs, runGit } from "./workspace.ts";
 
@@ -88,7 +88,7 @@ export async function piSnapshotWorktreeStatus(workdir: string): Promise<string 
  * retained changes.
  */
 function piIncludedHopIndices(
-  snapshots: ReadonlyArray<{ before: string | undefined; after: string | undefined }>,
+  snapshots: ReadonlyArray<{ before: string | undefined; after: string | undefined }>
 ): number[] {
   const out: number[] = [];
   for (let i = 0; i < snapshots.length; i++) {
@@ -110,9 +110,22 @@ export interface PiProvenanceOpts {
 }
 
 /** Build provenance opts for a Pi worker job and ensure its intent (no-op when unset). */
-export async function preparePiWorkerProvenance(args: { provenance?: ProvenanceStore; provenanceJob?: PiProvenanceOpts["provenanceJob"]; owner: string; repo: string; prNumber: number; branch: string; logger: (message: string) => void }): Promise<PiProvenanceOpts | undefined> {
+export async function preparePiWorkerProvenance(args: {
+  provenance?: ProvenanceStore;
+  provenanceJob?: PiProvenanceOpts["provenanceJob"];
+  owner: string;
+  repo: string;
+  prNumber: number;
+  branch: string;
+  logger: (message: string) => void;
+}): Promise<PiProvenanceOpts | undefined> {
   if (!args.provenance || !args.provenanceJob) return undefined;
-  const opts: PiProvenanceOpts = { provenance: args.provenance, provenanceJob: args.provenanceJob, job: { owner: args.owner, repo: args.repo }, logger: args.logger };
+  const opts: PiProvenanceOpts = {
+    provenance: args.provenance,
+    provenanceJob: args.provenanceJob,
+    job: { owner: args.owner, repo: args.repo },
+    logger: args.logger,
+  };
   await ensurePiWorkerProvenanceIntent(opts, { prNumber: args.prNumber, branch: args.branch }, args.logger);
   return opts;
 }
@@ -121,14 +134,41 @@ export async function preparePiWorkerProvenance(args: { provenance?: ProvenanceS
 async function ensurePiWorkerProvenanceIntent(
   opts: PiProvenanceOpts,
   target: { prNumber: number; branch: string },
-  log: (message: string) => void,
+  log: (message: string) => void
 ): Promise<void> {
   type EnsureOpts = Parameters<typeof ensureProvenanceIntent>[0];
   await ensureProvenanceIntent(
     { provenance: opts.provenance, provenanceJob: opts.provenanceJob, job: opts.job as EnsureOpts["job"], logger: log },
     target,
-    log,
+    log
   );
+}
+
+/**
+ * Abandon a Pi publication intent for a terminal exit that did not publish
+ * (no-op, blocked, or failed push). Best-effort and idempotent: pushed
+ * (`confirmed`) and real-failure (`failed`) intents are kept, so a racing
+ * review never attests from guessed authorship and stranded `pending`
+ * intents never block later reviews. Mirrors the outer worker terminal
+ * abandon; Pi calls it directly so ledger settlement never depends on which
+ * layer runs last.
+ */
+export async function abandonPiWorkerNoPushIntent(
+  opts: PiProvenanceOpts | undefined,
+  detail: string,
+  log: (message: string) => void
+): Promise<void> {
+  if (!opts) return;
+  try {
+    type AbandonOpts = Parameters<typeof abandonProvenanceIntent>[0];
+    await abandonProvenanceIntent(
+      { provenance: opts.provenance, provenanceJob: opts.provenanceJob, logger: log } as AbandonOpts,
+      detail,
+      log
+    );
+  } catch {
+    // Never fail the job on provenance settlement.
+  }
 }
 
 /**
@@ -142,7 +182,7 @@ export async function notePiWorkerContributors(
   opts: PiProvenanceOpts,
   snapshots: ReadonlyArray<{ route: PiResolvedRoute; before: string | undefined; after: string | undefined }>,
   terminalRoute: PiResolvedRoute,
-  log: (message: string) => void,
+  log: (message: string) => void
 ): Promise<ProvenanceCollector | undefined> {
   try {
     const narrowed = snapshots.map((s) => ({ before: s.before, after: s.after }));
@@ -177,7 +217,7 @@ export async function notePiWorkerContributors(
     await noteProvenanceRunners(
       { provenance: opts.provenance, provenanceJob: opts.provenanceJob, logger: log } as NoteOpts,
       collector,
-      log,
+      log
     );
     return collector;
   } catch {
@@ -207,11 +247,11 @@ export async function confirmPiWorkerPublication(
     env: Record<string, string | undefined>;
     abortSignal?: AbortSignal;
   },
-  log: (message: string) => void,
+  log: (message: string) => void
 ): Promise<void> {
   try {
     type ConfirmOpts = Parameters<typeof confirmProvenancePublication>[0];
-    const asConfirmOpts = (extra: Record<string, never>): ConfirmOpts =>
+    const asConfirmOpts = (): ConfirmOpts =>
       ({ provenance: opts.provenance, provenanceJob: opts.provenanceJob, job: opts.job, logger: log }) as ConfirmOpts;
     if (input.kind !== "implement" && input.previousHeadSha) {
       let treeSame = false;
@@ -233,17 +273,42 @@ export async function confirmPiWorkerPublication(
             const preserved = new ProvenanceCollector();
             preserved.noteContributors(previous.contributors, previous.publisher ?? null);
             await confirmProvenancePublication(
-              asConfirmOpts({}),
+              asConfirmOpts(),
               { prNumber: input.prNumber, branch: input.branch, headSha: input.headSha, collector: preserved },
-              log,
+              log
             );
           } else {
-            type AbandonOpts = Parameters<typeof abandonProvenanceIntent>[0];
-            await abandonProvenanceIntent(
-              { provenance: opts.provenance, provenanceJob: opts.provenanceJob, logger: log } as AbandonOpts,
-              "parent-only merge with unknown authorship",
-              log,
-            );
+            // Exact previous head has no record (for example the stored head
+            // string differs), but the same PR may still carry known prior
+            // provenance. Preserve the PR-level prior when known instead of
+            // stranding the new head as unknown.
+            let preservedByPr: ProvenanceCollector | undefined;
+            try {
+              const byPr = await opts.provenance.listByPr(forge, input.owner, input.repo, input.prNumber);
+              if (byPr.length > 0) {
+                const merged = new ProvenanceCollector();
+                for (const row of byPr) {
+                  merged.noteContributors(row.contributors, row.publisher ?? null);
+                }
+                if (!merged.isEmpty()) preservedByPr = merged;
+              }
+            } catch {
+              preservedByPr = undefined;
+            }
+            if (preservedByPr) {
+              await confirmProvenancePublication(
+                asConfirmOpts(),
+                { prNumber: input.prNumber, branch: input.branch, headSha: input.headSha, collector: preservedByPr },
+                log
+              );
+            } else {
+              type AbandonOpts = Parameters<typeof abandonProvenanceIntent>[0];
+              await abandonProvenanceIntent(
+                { provenance: opts.provenance, provenanceJob: opts.provenanceJob, logger: log } as AbandonOpts,
+                "parent-only merge with unknown authorship",
+                log
+              );
+            }
           }
         } catch {
           // Best-effort: the push already landed.
@@ -252,9 +317,9 @@ export async function confirmPiWorkerPublication(
       }
     }
     await confirmProvenancePublication(
-      asConfirmOpts({}),
+      asConfirmOpts(),
       { prNumber: input.prNumber, branch: input.branch, headSha: input.headSha, collector: input.collector },
-      log,
+      log
     );
   } catch {
     // Best-effort: the push already landed; a failed settlement keeps the

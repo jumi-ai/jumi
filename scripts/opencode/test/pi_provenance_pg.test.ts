@@ -16,8 +16,8 @@ import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import type { PiJobSeams } from "../src/pi_jobs.ts";
 import type { PiProfileCatalog } from "../src/pi_profiles.ts";
 import { confirmPiWorkerPublication, preparePiWorkerProvenance } from "../src/pi_provenance.ts";
-import { ProvenanceCollector } from "../src/provenance.ts";
 import type { IssueApi } from "../src/ports.ts";
+import { ProvenanceCollector } from "../src/provenance.ts";
 import { PgReviewJobStore } from "../src/review_jobs.ts";
 import type { SqlClient } from "../src/sql_client.ts";
 import { processWorkerTick } from "../src/worker.ts";
@@ -62,12 +62,21 @@ async function makeLoopback(steps: ScriptStep[]) {
   const queue = [...steps];
   let stickyProviderError: { status?: number; errorMessage: string; headers?: Record<string, string> } | null = null;
   const api = {
-    streamSimple(model: never, _context: never, streamOptions?: { onResponse?: (response: unknown, responseModel: unknown) => unknown; onErrorResponse?: (response: unknown) => unknown }) {
+    streamSimple(
+      model: never,
+      _context: never,
+      streamOptions?: {
+        onResponse?: (response: unknown, responseModel: unknown) => unknown;
+        onErrorResponse?: (response: unknown) => unknown;
+      }
+    ) {
       const stream = createAssistantMessageEventStream();
       queueMicrotask(async () => {
         const next = queue.shift() ?? (stickyProviderError ? { providerError: stickyProviderError } : { text: "done" });
         if ("providerError" in next) {
-          const spec = (next as { providerError: { status?: number; errorMessage: string; headers?: Record<string, string> } }).providerError;
+          const spec = (
+            next as { providerError: { status?: number; errorMessage: string; headers?: Record<string, string> } }
+          ).providerError;
           stickyProviderError = spec;
           const status = spec.status ?? 429;
           const headers = new Headers(spec.headers ?? {});
@@ -83,7 +92,14 @@ async function makeLoopback(steps: ScriptStep[]) {
             api: (model as { api: string }).api,
             provider: (model as { provider: string }).provider,
             model: (model as { id: string }).id,
-            usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+            usage: {
+              input: 1,
+              output: 1,
+              cacheRead: 0,
+              cacheWrite: 0,
+              totalTokens: 2,
+              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+            },
             stopReason: "error",
             errorMessage: spec.errorMessage,
             timestamp: Date.now(),
@@ -100,7 +116,14 @@ async function makeLoopback(steps: ScriptStep[]) {
             api: (model as { api: string }).api,
             provider: (model as { provider: string }).provider,
             model: (model as { id: string }).id,
-            usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+            usage: {
+              input: 1,
+              output: 1,
+              cacheRead: 0,
+              cacheWrite: 0,
+              totalTokens: 2,
+              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+            },
             stopReason: "stop",
             timestamp: Date.now(),
           };
@@ -112,31 +135,66 @@ async function makeLoopback(steps: ScriptStep[]) {
         const typed = next as { tool: string; args: Record<string, unknown> };
         const msg = {
           role: "assistant",
-          content: [{ type: "toolCall", id: `call-${Date.now()}-${Math.random()}`, name: typed.tool, arguments: typed.args }],
+          content: [
+            { type: "toolCall", id: `call-${Date.now()}-${Math.random()}`, name: typed.tool, arguments: typed.args },
+          ],
           api: (model as { api: string }).api,
           provider: (model as { provider: string }).provider,
           model: (model as { id: string }).id,
-          usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+          usage: {
+            input: 1,
+            output: 1,
+            cacheRead: 0,
+            cacheWrite: 0,
+            totalTokens: 2,
+            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+          },
           stopReason: "toolUse",
           timestamp: Date.now(),
         };
         stream.push({ type: "start", partial: msg } as never);
         stream.push({ type: "toolcall_start", contentIndex: 0, partial: msg } as never);
-        stream.push({ type: "toolcall_end", contentIndex: 0, toolCall: (msg.content as Array<never>)[0], partial: msg } as never);
+        stream.push({
+          type: "toolcall_end",
+          contentIndex: 0,
+          toolCall: (msg.content as Array<never>)[0],
+          partial: msg,
+        } as never);
         stream.push({ type: "done", reason: "toolUse", message: msg } as never);
         stream.end(msg as never);
       });
       return stream;
     },
     stream(model: never, context: never) {
-      return (this as unknown as { streamSimple: (model: never, context: never) => never }).streamSimple(model, context);
+      return (this as unknown as { streamSimple: (model: never, context: never) => never }).streamSimple(
+        model,
+        context
+      );
     },
   };
   const provider = createProvider({
     id: "jumi-pi-prov-loopback",
     name: "loopback",
-    models: [{ id: "loopback-1", name: "loopback", api: "openai-completions", provider: "jumi-pi-prov-loopback", baseUrl: "http://127.0.0.1/loopback", input: [], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, reasoning: false, contextWindow: 16_000, maxTokens: 1_000 }],
-    auth: { apiKey: { name: "loopback", resolve: async () => ({ auth: { type: "apiKey", key: "loopback-key" }, source: "test" }) } },
+    models: [
+      {
+        id: "loopback-1",
+        name: "loopback",
+        api: "openai-completions",
+        provider: "jumi-pi-prov-loopback",
+        baseUrl: "http://127.0.0.1/loopback",
+        input: [],
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        reasoning: false,
+        contextWindow: 16_000,
+        maxTokens: 1_000,
+      },
+    ],
+    auth: {
+      apiKey: {
+        name: "loopback",
+        resolve: async () => ({ auth: { type: "apiKey", key: "loopback-key" }, source: "test" }),
+      },
+    },
     api: api as never,
   } as never);
   const runtime = await ModelRuntime.create({ modelsPath: null, refreshOnCreate: false } as never);
@@ -196,7 +254,9 @@ describePg("Pi writer provenance against real postgres", () => {
 
   beforeEach(async () => {
     if (!pgDatabaseUrl) return;
-    await sql.unsafe(`TRUNCATE review_jobs, follow_up_wake_causes, issue_skip_latches, jumi_run_usage RESTART IDENTITY`);
+    await sql.unsafe(
+      `TRUNCATE review_jobs, follow_up_wake_causes, issue_skip_latches, jumi_run_usage RESTART IDENTITY`
+    );
     await sql.unsafe(`TRUNCATE role_gates`);
     await sql.unsafe(`TRUNCATE pr_writer_provenance, pr_publication_intents RESTART IDENTITY`);
     await sql.unsafe(`DROP TABLE IF EXISTS pr_writer_provenance_tmp`);
@@ -215,7 +275,15 @@ describePg("Pi writer provenance against real postgres", () => {
       await seedBare(bare, seed);
       await store.enqueueIssue(makeIssueJob());
       const api = makeIssueApi({
-        getRepo: async () => ({ name: "demo", full_name: "kirmanak/demo", html_url: "https://gitea.example/kirmanak/demo", clone_url: "https://gitea.example/kirmanak/demo.git", default_branch: "main", owner: { login: "kirmanak" }, private: false }),
+        getRepo: async () => ({
+          name: "demo",
+          full_name: "kirmanak/demo",
+          html_url: "https://gitea.example/kirmanak/demo",
+          clone_url: "https://gitea.example/kirmanak/demo.git",
+          default_branch: "main",
+          owner: { login: "kirmanak" },
+          private: false,
+        }),
       });
       const tick = await processWorkerTick(
         store,
@@ -225,21 +293,38 @@ describePg("Pi writer provenance against real postgres", () => {
         {
           piDeployment: { mode: "pi", catalog: provenanceCatalog(), allowlist: ["pi-prova-a"] },
           piSeams: {
-            ...seamsFor({ "pi-prova-a": [{ tool: "edit", args: { path: "app.txt", edits: [{ oldText: "broken", newText: "fixed" }] } }, { tool: "jumi_set_pr_body", args: { markdown: "fix the app" } }, { tool: "jumi_set_handoff", args: { notes: "edited" } }] }),
+            ...seamsFor({
+              "pi-prova-a": [
+                { tool: "edit", args: { path: "app.txt", edits: [{ oldText: "broken", newText: "fixed" }] } },
+                { tool: "jumi_set_pr_body", args: { markdown: "fix the app" } },
+                { tool: "jumi_set_handoff", args: { notes: "edited" } },
+              ],
+            }),
             prepareCheckout: async (dir) => {
               await rm(dir, { recursive: true, force: true });
               git(process.cwd(), ["clone", "-q", bare, dir]);
               git(dir, ["checkout", "-qB", "jumi/issue-12-fix-the-thing", "origin/main"]);
-              return { branch: "jumi/issue-12-fix-the-thing", env: { ...process.env, GIT_ALLOW_PROTOCOL: "file" }, cleanup: async () => undefined };
+              return {
+                branch: "jumi/issue-12-fix-the-thing",
+                env: { ...process.env, GIT_ALLOW_PROTOCOL: "file" },
+                cleanup: async () => undefined,
+              };
             },
           },
         },
-        () => undefined,
+        () => undefined
       );
       expect(tick).toBe("processed");
       const branch = "jumi/issue-12-fix-the-thing";
       const headSha = gitOut(bare, ["rev-parse", branch]);
-      const review = await store.provenance.lookupForReview({ forge: "gitea", owner: "kirmanak", repo: "demo", prNumber: 3, headSha, branch });
+      const review = await store.provenance.lookupForReview({
+        forge: "gitea",
+        owner: "kirmanak",
+        repo: "demo",
+        prNumber: 3,
+        headSha,
+        branch,
+      });
       expect(review.status).toBe("known");
       expect(review.contributors).toEqual([{ type: "opencode", model: "prova-model-a" }]);
       expect(review.publisher).toEqual({ type: "opencode", model: "prova-model-a" });
@@ -264,44 +349,114 @@ describePg("Pi writer provenance against real postgres", () => {
       await seedBare(bare, seed);
       await store.enqueueIssue(makeIssueJob());
       const baseApi = makeIssueApi({
-        getRepo: async () => ({ name: "demo", full_name: "kirmanak/demo", html_url: "https://gitea.example/kirmanak/demo", clone_url: "https://gitea.example/kirmanak/demo.git", default_branch: "main", owner: { login: "kirmanak" }, private: false }),
+        getRepo: async () => ({
+          name: "demo",
+          full_name: "kirmanak/demo",
+          html_url: "https://gitea.example/kirmanak/demo",
+          clone_url: "https://gitea.example/kirmanak/demo.git",
+          default_branch: "main",
+          owner: { login: "kirmanak" },
+          private: false,
+        }),
       });
-      await processWorkerTick(store, makeWorkerConfig({ workdir: work, home, harnessMode: "pi" }), baseApi as unknown as IssueApi, "worker-1", {
-        piDeployment: { mode: "pi", catalog: provenanceCatalog(), allowlist: ["pi-prova-a"] },
-        piSeams: {
-          ...seamsFor({ "pi-prova-a": [{ tool: "edit", args: { path: "app.txt", edits: [{ oldText: "broken", newText: "fixed" }] } }, { tool: "jumi_set_pr_body", args: { markdown: "fix" } }, { tool: "jumi_set_handoff", args: { notes: "edited" } }] }),
-          prepareCheckout: async (dir) => {
-            await rm(dir, { recursive: true, force: true });
-            git(process.cwd(), ["clone", "-q", bare, dir]);
-            git(dir, ["checkout", "-qB", "jumi/issue-12-fix-the-thing", "origin/main"]);
-            return { branch: "jumi/issue-12-fix-the-thing", env: { ...process.env, GIT_ALLOW_PROTOCOL: "file" }, cleanup: async () => undefined };
+      await processWorkerTick(
+        store,
+        makeWorkerConfig({ workdir: work, home, harnessMode: "pi" }),
+        baseApi as unknown as IssueApi,
+        "worker-1",
+        {
+          piDeployment: { mode: "pi", catalog: provenanceCatalog(), allowlist: ["pi-prova-a"] },
+          piSeams: {
+            ...seamsFor({
+              "pi-prova-a": [
+                { tool: "edit", args: { path: "app.txt", edits: [{ oldText: "broken", newText: "fixed" }] } },
+                { tool: "jumi_set_pr_body", args: { markdown: "fix" } },
+                { tool: "jumi_set_handoff", args: { notes: "edited" } },
+              ],
+            }),
+            prepareCheckout: async (dir) => {
+              await rm(dir, { recursive: true, force: true });
+              git(process.cwd(), ["clone", "-q", bare, dir]);
+              git(dir, ["checkout", "-qB", "jumi/issue-12-fix-the-thing", "origin/main"]);
+              return {
+                branch: "jumi/issue-12-fix-the-thing",
+                env: { ...process.env, GIT_ALLOW_PROTOCOL: "file" },
+                cleanup: async () => undefined,
+              };
+            },
           },
         },
-      }, () => undefined);
+        () => undefined
+      );
       const branch = "jumi/issue-12-fix-the-thing";
       const firstHead = gitOut(bare, ["rev-parse", branch]);
-      await store.enqueueIssue(makeIssueJob({ delivery: "delivery-2", mode: "follow-up", prNumber: 3, headSha: firstHead }));
+      await store.enqueueIssue(
+        makeIssueJob({ delivery: "delivery-2", mode: "follow-up", prNumber: 3, headSha: firstHead })
+      );
       const followApi = makeIssueApi({
-        getRepo: async () => ({ name: "demo", full_name: "kirmanak/demo", html_url: "https://gitea.example/kirmanak/demo", clone_url: "https://gitea.example/kirmanak/demo.git", default_branch: "main", owner: { login: "kirmanak" }, private: false }),
-        getPR: async () => ({ number: 3, title: "t", body: "b", state: "open" as const, html_url: "https://gitea.example/kirmanak/demo/pulls/3", user: { login: "alice" }, head: { ref: branch, sha: firstHead, repo: { full_name: "kirmanak/demo", clone_url: "x" } }, base: { ref: "main", sha: "basesha" }, merged: false, created_at: "", updated_at: "" }),
+        getRepo: async () => ({
+          name: "demo",
+          full_name: "kirmanak/demo",
+          html_url: "https://gitea.example/kirmanak/demo",
+          clone_url: "https://gitea.example/kirmanak/demo.git",
+          default_branch: "main",
+          owner: { login: "kirmanak" },
+          private: false,
+        }),
+        getPR: async () => ({
+          number: 3,
+          title: "t",
+          body: "b",
+          state: "open" as const,
+          html_url: "https://gitea.example/kirmanak/demo/pulls/3",
+          user: { login: "alice" },
+          head: { ref: branch, sha: firstHead, repo: { full_name: "kirmanak/demo", clone_url: "x" } },
+          base: { ref: "main", sha: "basesha" },
+          merged: false,
+          created_at: "",
+          updated_at: "",
+        }),
       });
-      await processWorkerTick(store, makeWorkerConfig({ workdir: work, home, harnessMode: "pi" }), followApi as unknown as IssueApi, "worker-1", {
-        piDeployment: { mode: "pi", catalog: provenanceCatalog(), allowlist: ["pi-prova-b"] },
-        piSeams: {
-          ...seamsFor({ "pi-prova-b": [{ tool: "write", args: { path: "second.txt", content: "more\n" } }, { tool: "jumi_set_pr_body", args: { markdown: "follow-up" } }, { tool: "jumi_set_handoff", args: { notes: "second" } }] }),
-          prepareCheckout: async (dir) => {
-            await rm(dir, { recursive: true, force: true });
-            git(process.cwd(), ["clone", "-q", bare, dir]);
-            git(dir, ["checkout", "-qB", branch, `origin/${branch}`]);
-            return { branch, env: { ...process.env, GIT_ALLOW_PROTOCOL: "file" }, cleanup: async () => undefined };
+      await processWorkerTick(
+        store,
+        makeWorkerConfig({ workdir: work, home, harnessMode: "pi" }),
+        followApi as unknown as IssueApi,
+        "worker-1",
+        {
+          piDeployment: { mode: "pi", catalog: provenanceCatalog(), allowlist: ["pi-prova-b"] },
+          piSeams: {
+            ...seamsFor({
+              "pi-prova-b": [
+                { tool: "write", args: { path: "second.txt", content: "more\n" } },
+                { tool: "jumi_set_pr_body", args: { markdown: "follow-up" } },
+                { tool: "jumi_set_handoff", args: { notes: "second" } },
+              ],
+            }),
+            prepareCheckout: async (dir) => {
+              await rm(dir, { recursive: true, force: true });
+              git(process.cwd(), ["clone", "-q", bare, dir]);
+              git(dir, ["checkout", "-qB", branch, `origin/${branch}`]);
+              return { branch, env: { ...process.env, GIT_ALLOW_PROTOCOL: "file" }, cleanup: async () => undefined };
+            },
           },
         },
-      }, () => undefined);
+        () => undefined
+      );
       const secondHead = gitOut(bare, ["rev-parse", branch]);
       expect(secondHead).not.toBe(firstHead);
-      const review = await store.provenance.lookupForReview({ forge: "gitea", owner: "kirmanak", repo: "demo", prNumber: 3, headSha: secondHead, branch });
+      const review = await store.provenance.lookupForReview({
+        forge: "gitea",
+        owner: "kirmanak",
+        repo: "demo",
+        prNumber: 3,
+        headSha: secondHead,
+        branch,
+      });
       expect(review.status).toBe("known");
-      expect(review.contributors).toEqual([{ type: "opencode", model: "prova-model-a" }, { type: "opencode-go", model: "prova-model-b" }]);
+      expect(review.contributors).toEqual([
+        { type: "opencode", model: "prova-model-a" },
+        { type: "opencode-go", model: "prova-model-b" },
+      ]);
     } finally {
       delete process.env.JUMI_ALLOW_UNSANDBOXED_REVIEWS;
       await rm(home, { recursive: true, force: true });
@@ -335,25 +490,72 @@ describePg("Pi writer provenance against real postgres", () => {
       const featureHead = gitOut(bare, ["rev-parse", "feature"]);
       await store.enqueueIssue(makeIssueJob({ mode: "conflict", prNumber: 19, headSha: featureHead }));
       const api = makeIssueApi({
-        getRepo: async () => ({ name: "demo", full_name: "kirmanak/demo", html_url: "https://gitea.example/kirmanak/demo", clone_url: "https://gitea.example/kirmanak/demo.git", default_branch: "main", owner: { login: "kirmanak" }, private: false }),
-        getPR: async () => ({ number: 19, title: "t", body: "b", state: "open" as const, html_url: "https://gitea.example/kirmanak/demo/pulls/19", user: { login: "alice" }, head: { ref: "feature", sha: featureHead, repo: { full_name: "kirmanak/demo", clone_url: "x" } }, base: { ref: "main", sha: "basesha" }, merged: false, created_at: "", updated_at: "" }),
+        getRepo: async () => ({
+          name: "demo",
+          full_name: "kirmanak/demo",
+          html_url: "https://gitea.example/kirmanak/demo",
+          clone_url: "https://gitea.example/kirmanak/demo.git",
+          default_branch: "main",
+          owner: { login: "kirmanak" },
+          private: false,
+        }),
+        getPR: async () => ({
+          number: 19,
+          title: "t",
+          body: "b",
+          state: "open" as const,
+          html_url: "https://gitea.example/kirmanak/demo/pulls/19",
+          user: { login: "alice" },
+          head: { ref: "feature", sha: featureHead, repo: { full_name: "kirmanak/demo", clone_url: "x" } },
+          base: { ref: "main", sha: "basesha" },
+          merged: false,
+          created_at: "",
+          updated_at: "",
+        }),
       });
-      const env = { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: process.env.HOME ?? "/tmp", GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0", GIT_ALLOW_PROTOCOL: "file" };
-      await processWorkerTick(store, makeWorkerConfig({ workdir: work, home, harnessMode: "pi" }), api as unknown as IssueApi, "worker-1", {
-        piDeployment: { mode: "pi", catalog: provenanceCatalog(), allowlist: ["pi-prova-b"] },
-        piSeams: {
-          ...seamsFor({ "pi-prova-b": [{ tool: "write", args: { path: "app.txt", content: "resolved\n" } }, { tool: "jumi_set_pr_body", args: { markdown: "resolved" } }, { tool: "jumi_set_handoff", args: { notes: "resolved" } }] }),
-          prepareCheckout: async (dir) => {
-            await rm(dir, { recursive: true, force: true });
-            git(process.cwd(), ["clone", "-q", bare, dir], env);
-            git(dir, ["checkout", "-qB", "feature", "origin/feature"], env);
-            return { branch: "feature", env, cleanup: async () => undefined };
+      const env = {
+        PATH: process.env.PATH ?? "/usr/bin:/bin",
+        HOME: process.env.HOME ?? "/tmp",
+        GIT_CONFIG_GLOBAL: "/dev/null",
+        GIT_CONFIG_NOSYSTEM: "1",
+        GIT_TERMINAL_PROMPT: "0",
+        GIT_ALLOW_PROTOCOL: "file",
+      };
+      await processWorkerTick(
+        store,
+        makeWorkerConfig({ workdir: work, home, harnessMode: "pi" }),
+        api as unknown as IssueApi,
+        "worker-1",
+        {
+          piDeployment: { mode: "pi", catalog: provenanceCatalog(), allowlist: ["pi-prova-b"] },
+          piSeams: {
+            ...seamsFor({
+              "pi-prova-b": [
+                { tool: "write", args: { path: "app.txt", content: "resolved\n" } },
+                { tool: "jumi_set_pr_body", args: { markdown: "resolved" } },
+                { tool: "jumi_set_handoff", args: { notes: "resolved" } },
+              ],
+            }),
+            prepareCheckout: async (dir) => {
+              await rm(dir, { recursive: true, force: true });
+              git(process.cwd(), ["clone", "-q", bare, dir], env);
+              git(dir, ["checkout", "-qB", "feature", "origin/feature"], env);
+              return { branch: "feature", env, cleanup: async () => undefined };
+            },
           },
         },
-      }, () => undefined);
+        () => undefined
+      );
       const pushed = gitOut(bare, ["rev-parse", "feature"], env);
       expect(pushed).not.toBe(featureHead);
-      const review = await store.provenance.lookupForReview({ forge: "gitea", owner: "kirmanak", repo: "demo", prNumber: 19, headSha: pushed, branch: "feature" });
+      const review = await store.provenance.lookupForReview({
+        forge: "gitea",
+        owner: "kirmanak",
+        repo: "demo",
+        prNumber: 19,
+        headSha: pushed,
+        branch: "feature",
+      });
       expect(review.status).toBe("known");
       expect(review.contributors).toEqual([{ type: "opencode-go", model: "prova-model-b" }]);
     } finally {
@@ -367,8 +569,33 @@ describePg("Pi writer provenance against real postgres", () => {
 
   test("parent-only merge preserves prior provenance without a new author", async () => {
     if (!pgDatabaseUrl) return;
-    await store.provenance.ensureIntent({ forge: "gitea", owner: "kirmanak", repo: "demo", issueNumber: 12, prNumber: 7, branch: "feature", jobId: 9001, jobKey: "follow-up:kirmanak/demo#7:9001", jobKind: "follow-up", delivery: "d9001" });
-    await store.provenance.confirmPublication({ forge: "gitea", owner: "kirmanak", repo: "demo", prNumber: 7, branch: "feature", headSha: "prev-tree-head", contributors: [{ type: "opencode", model: "prova-model-a" }], publisher: { type: "opencode", model: "prova-model-a" }, jobId: 9000, jobKey: "implement:kirmanak/demo#12", delivery: "d9000", jobKind: "implement", issueNumber: 12 });
+    await store.provenance.ensureIntent({
+      forge: "gitea",
+      owner: "kirmanak",
+      repo: "demo",
+      issueNumber: 12,
+      prNumber: 7,
+      branch: "feature",
+      jobId: 9001,
+      jobKey: "follow-up:kirmanak/demo#7:9001",
+      jobKind: "follow-up",
+      delivery: "d9001",
+    });
+    await store.provenance.confirmPublication({
+      forge: "gitea",
+      owner: "kirmanak",
+      repo: "demo",
+      prNumber: 7,
+      branch: "feature",
+      headSha: "prev-tree-head",
+      contributors: [{ type: "opencode", model: "prova-model-a" }],
+      publisher: { type: "opencode", model: "prova-model-a" },
+      jobId: 9000,
+      jobKey: "implement:kirmanak/demo#12",
+      delivery: "d9000",
+      jobKind: "implement",
+      issueNumber: 12,
+    });
     const work = await mkdtemp(join(tmpdir(), "jumi-pi-prov-parent-"));
     try {
       git(process.cwd(), ["init", "-q", work]);
@@ -381,15 +608,81 @@ describePg("Pi writer provenance against real postgres", () => {
       git(work, ["commit", "-q", "--allow-empty", "-m", "parent-only"]);
       const next = gitOut(work, ["rev-parse", "HEAD"]);
       expect(next).not.toBe(prev);
-      const opts = await preparePiWorkerProvenance({ provenance: store.provenance, provenanceJob: { jobId: 9001, jobKey: "follow-up:kirmanak/demo#7:9001", delivery: "d9001", kind: "follow-up", forge: "gitea", issueNumber: 12 }, owner: "kirmanak", repo: "demo", prNumber: 7, branch: "feature", logger: () => undefined });
+      const opts = await preparePiWorkerProvenance({
+        provenance: store.provenance,
+        provenanceJob: {
+          jobId: 9001,
+          jobKey: "follow-up:kirmanak/demo#7:9001",
+          delivery: "d9001",
+          kind: "follow-up",
+          forge: "gitea",
+          issueNumber: 12,
+        },
+        owner: "kirmanak",
+        repo: "demo",
+        prNumber: 7,
+        branch: "feature",
+        logger: () => undefined,
+      });
       const collector = new ProvenanceCollector();
-      collector.noteContributors([{ type: "opencode-go", model: "prova-model-b" }], { type: "opencode-go", model: "prova-model-b" });
-      await store.provenance.ensureIntent({ forge: "gitea", owner: "kirmanak", repo: "demo", issueNumber: 12, prNumber: 7, branch: "feature", jobId: 9002, jobKey: "follow-up:kirmanak/demo#7:9002", jobKind: "follow-up", delivery: "d9002" });
-      const opts2 = await preparePiWorkerProvenance({ provenance: store.provenance, provenanceJob: { jobId: 9002, jobKey: "follow-up:kirmanak/demo#7:9002", delivery: "d9002", kind: "follow-up", forge: "gitea", issueNumber: 12 }, owner: "kirmanak", repo: "demo", prNumber: 7, branch: "feature", logger: () => undefined });
+      collector.noteContributors([{ type: "opencode-go", model: "prova-model-b" }], {
+        type: "opencode-go",
+        model: "prova-model-b",
+      });
+      await store.provenance.ensureIntent({
+        forge: "gitea",
+        owner: "kirmanak",
+        repo: "demo",
+        issueNumber: 12,
+        prNumber: 7,
+        branch: "feature",
+        jobId: 9002,
+        jobKey: "follow-up:kirmanak/demo#7:9002",
+        jobKind: "follow-up",
+        delivery: "d9002",
+      });
+      const opts2 = await preparePiWorkerProvenance({
+        provenance: store.provenance,
+        provenanceJob: {
+          jobId: 9002,
+          jobKey: "follow-up:kirmanak/demo#7:9002",
+          delivery: "d9002",
+          kind: "follow-up",
+          forge: "gitea",
+          issueNumber: 12,
+        },
+        owner: "kirmanak",
+        repo: "demo",
+        prNumber: 7,
+        branch: "feature",
+        logger: () => undefined,
+      });
       expect(opts2).toBeDefined();
       expect(opts).toBeDefined();
-      await confirmPiWorkerPublication(opts2!, { kind: "follow-up", owner: "kirmanak", repo: "demo", branch: "feature", prNumber: 7, headSha: next, previousHeadSha: prev, collector, workdir: work, env: process.env as Record<string, string | undefined> }, () => undefined);
-      const review = await store.provenance.lookupForReview({ forge: "gitea", owner: "kirmanak", repo: "demo", prNumber: 7, headSha: next, branch: "feature" });
+      await confirmPiWorkerPublication(
+        opts2!,
+        {
+          kind: "follow-up",
+          owner: "kirmanak",
+          repo: "demo",
+          branch: "feature",
+          prNumber: 7,
+          headSha: next,
+          previousHeadSha: prev,
+          collector,
+          workdir: work,
+          env: process.env as Record<string, string | undefined>,
+        },
+        () => undefined
+      );
+      const review = await store.provenance.lookupForReview({
+        forge: "gitea",
+        owner: "kirmanak",
+        repo: "demo",
+        prNumber: 7,
+        headSha: next,
+        branch: "feature",
+      });
       expect(review.status).toBe("known");
       expect(review.contributors).toEqual([{ type: "opencode", model: "prova-model-a" }]);
     } finally {
@@ -407,23 +700,55 @@ describePg("Pi writer provenance against real postgres", () => {
       await seedBare(bare, seed);
       await store.enqueueIssue(makeIssueJob());
       const api = makeIssueApi({
-        getRepo: async () => ({ name: "demo", full_name: "kirmanak/demo", html_url: "https://gitea.example/kirmanak/demo", clone_url: "https://gitea.example/kirmanak/demo.git", default_branch: "main", owner: { login: "kirmanak" }, private: false }),
+        getRepo: async () => ({
+          name: "demo",
+          full_name: "kirmanak/demo",
+          html_url: "https://gitea.example/kirmanak/demo",
+          clone_url: "https://gitea.example/kirmanak/demo.git",
+          default_branch: "main",
+          owner: { login: "kirmanak" },
+          private: false,
+        }),
       });
-      await processWorkerTick(store, makeWorkerConfig({ workdir: work, home, harnessMode: "pi" }), api as unknown as IssueApi, "worker-1", {
-        piDeployment: { mode: "pi", catalog: provenanceCatalog(), allowlist: ["pi-prova-a"] },
-        piSeams: {
-          ...seamsFor({ "pi-prova-a": [{ tool: "jumi_set_pr_body", args: { markdown: "nothing" } }, { tool: "jumi_set_handoff", args: { notes: "noop" } }, { tool: "jumi_no_changes", args: { reason: "already fixed" } }] }),
-          prepareCheckout: async (dir) => {
-            await rm(dir, { recursive: true, force: true });
-            git(process.cwd(), ["clone", "-q", bare, dir]);
-            git(dir, ["checkout", "-qB", "jumi/issue-12-fix-the-thing", "origin/main"]);
-            return { branch: "jumi/issue-12-fix-the-thing", env: { ...process.env, GIT_ALLOW_PROTOCOL: "file" }, cleanup: async () => undefined };
+      await processWorkerTick(
+        store,
+        makeWorkerConfig({ workdir: work, home, harnessMode: "pi" }),
+        api as unknown as IssueApi,
+        "worker-1",
+        {
+          piDeployment: { mode: "pi", catalog: provenanceCatalog(), allowlist: ["pi-prova-a"] },
+          piSeams: {
+            ...seamsFor({
+              "pi-prova-a": [
+                { tool: "jumi_set_pr_body", args: { markdown: "nothing" } },
+                { tool: "jumi_set_handoff", args: { notes: "noop" } },
+                { tool: "jumi_no_changes", args: { reason: "already fixed" } },
+              ],
+            }),
+            prepareCheckout: async (dir) => {
+              await rm(dir, { recursive: true, force: true });
+              git(process.cwd(), ["clone", "-q", bare, dir]);
+              git(dir, ["checkout", "-qB", "jumi/issue-12-fix-the-thing", "origin/main"]);
+              return {
+                branch: "jumi/issue-12-fix-the-thing",
+                env: { ...process.env, GIT_ALLOW_PROTOCOL: "file" },
+                cleanup: async () => undefined,
+              };
+            },
           },
         },
-      }, () => undefined);
+        () => undefined
+      );
       const intent = await store.provenance.getIntent(1);
       expect(intent?.status).toBe("abandoned");
-      const review = await store.provenance.lookupForReview({ forge: "gitea", owner: "kirmanak", repo: "demo", prNumber: 3, headSha: "deadbeef", branch: "jumi/issue-12-fix-the-thing" });
+      const review = await store.provenance.lookupForReview({
+        forge: "gitea",
+        owner: "kirmanak",
+        repo: "demo",
+        prNumber: 3,
+        headSha: "deadbeef",
+        branch: "jumi/issue-12-fix-the-thing",
+      });
       expect(review.status).toBe("unknown");
     } finally {
       delete process.env.JUMI_ALLOW_UNSANDBOXED_REVIEWS;
@@ -444,26 +769,64 @@ describePg("Pi writer provenance against real postgres", () => {
       await seedBare(bare, seed);
       await store.enqueueIssue(makeIssueJob());
       const api = makeIssueApi({
-        getRepo: async () => ({ name: "demo", full_name: "kirmanak/demo", html_url: "https://gitea.example/kirmanak/demo", clone_url: "https://gitea.example/kirmanak/demo.git", default_branch: "main", owner: { login: "kirmanak" }, private: false }),
+        getRepo: async () => ({
+          name: "demo",
+          full_name: "kirmanak/demo",
+          html_url: "https://gitea.example/kirmanak/demo",
+          clone_url: "https://gitea.example/kirmanak/demo.git",
+          default_branch: "main",
+          owner: { login: "kirmanak" },
+          private: false,
+        }),
       });
-      await processWorkerTick(store, makeWorkerConfig({ workdir: work, home, harnessMode: "pi" }), api as unknown as IssueApi, "worker-1", {
-        piDeployment: { mode: "pi", catalog: provenanceCatalog(), allowlist: ["pi-prova-a", "pi-prova-b"] },
-        piSeams: {
-          ...seamsFor({
-            "pi-prova-a": [{ providerError: { status: 429, errorMessage: "FreeUsageLimitError: quota exceeded", headers: { "retry-after": "1" } } }],
-            "pi-prova-b": [{ tool: "edit", args: { path: "app.txt", edits: [{ oldText: "broken", newText: "fixed" }] } }, { tool: "jumi_set_pr_body", args: { markdown: "fix" } }, { tool: "jumi_set_handoff", args: { notes: "fixed" } }],
-          }),
-          prepareCheckout: async (dir) => {
-            await rm(dir, { recursive: true, force: true });
-            git(process.cwd(), ["clone", "-q", bare, dir]);
-            git(dir, ["checkout", "-qB", "jumi/issue-12-fix-the-thing", "origin/main"]);
-            return { branch: "jumi/issue-12-fix-the-thing", env: { ...process.env, GIT_ALLOW_PROTOCOL: "file" }, cleanup: async () => undefined };
+      await processWorkerTick(
+        store,
+        makeWorkerConfig({ workdir: work, home, harnessMode: "pi" }),
+        api as unknown as IssueApi,
+        "worker-1",
+        {
+          piDeployment: { mode: "pi", catalog: provenanceCatalog(), allowlist: ["pi-prova-a", "pi-prova-b"] },
+          piSeams: {
+            ...seamsFor({
+              "pi-prova-a": [
+                {
+                  providerError: {
+                    status: 429,
+                    errorMessage: "FreeUsageLimitError: quota exceeded",
+                    headers: { "retry-after": "1" },
+                  },
+                },
+              ],
+              "pi-prova-b": [
+                { tool: "edit", args: { path: "app.txt", edits: [{ oldText: "broken", newText: "fixed" }] } },
+                { tool: "jumi_set_pr_body", args: { markdown: "fix" } },
+                { tool: "jumi_set_handoff", args: { notes: "fixed" } },
+              ],
+            }),
+            prepareCheckout: async (dir) => {
+              await rm(dir, { recursive: true, force: true });
+              git(process.cwd(), ["clone", "-q", bare, dir]);
+              git(dir, ["checkout", "-qB", "jumi/issue-12-fix-the-thing", "origin/main"]);
+              return {
+                branch: "jumi/issue-12-fix-the-thing",
+                env: { ...process.env, GIT_ALLOW_PROTOCOL: "file" },
+                cleanup: async () => undefined,
+              };
+            },
           },
         },
-      }, () => undefined);
+        () => undefined
+      );
       const branch = "jumi/issue-12-fix-the-thing";
       const headSha = gitOut(bare, ["rev-parse", branch]);
-      const review = await store.provenance.lookupForReview({ forge: "gitea", owner: "kirmanak", repo: "demo", prNumber: 3, headSha, branch });
+      const review = await store.provenance.lookupForReview({
+        forge: "gitea",
+        owner: "kirmanak",
+        repo: "demo",
+        prNumber: 3,
+        headSha,
+        branch,
+      });
       expect(review.status).toBe("known");
       expect(review.contributors).toEqual([{ type: "opencode-go", model: "prova-model-b" }]);
     } finally {
@@ -485,28 +848,70 @@ describePg("Pi writer provenance against real postgres", () => {
       await seedBare(bare, seed);
       await store.enqueueIssue(makeIssueJob());
       const api = makeIssueApi({
-        getRepo: async () => ({ name: "demo", full_name: "kirmanak/demo", html_url: "https://gitea.example/kirmanak/demo", clone_url: "https://gitea.example/kirmanak/demo.git", default_branch: "main", owner: { login: "kirmanak" }, private: false }),
+        getRepo: async () => ({
+          name: "demo",
+          full_name: "kirmanak/demo",
+          html_url: "https://gitea.example/kirmanak/demo",
+          clone_url: "https://gitea.example/kirmanak/demo.git",
+          default_branch: "main",
+          owner: { login: "kirmanak" },
+          private: false,
+        }),
       });
-      await processWorkerTick(store, makeWorkerConfig({ workdir: work, home, harnessMode: "pi" }), api as unknown as IssueApi, "worker-1", {
-        piDeployment: { mode: "pi", catalog: provenanceCatalog(), allowlist: ["pi-prova-a", "pi-prova-b"] },
-        piSeams: {
-          ...seamsFor({
-            "pi-prova-a": [{ tool: "edit", args: { path: "app.txt", edits: [{ oldText: "broken", newText: "partial" }] } }, { providerError: { status: 429, errorMessage: "FreeUsageLimitError: quota exceeded", headers: { "retry-after": "1" } } }],
-            "pi-prova-b": [{ tool: "edit", args: { path: "app.txt", edits: [{ oldText: "partial", newText: "fixed" }] } }, { tool: "jumi_set_pr_body", args: { markdown: "fix" } }, { tool: "jumi_set_handoff", args: { notes: "fixed" } }],
-          }),
-          prepareCheckout: async (dir) => {
-            await rm(dir, { recursive: true, force: true });
-            git(process.cwd(), ["clone", "-q", bare, dir]);
-            git(dir, ["checkout", "-qB", "jumi/issue-12-fix-the-thing", "origin/main"]);
-            return { branch: "jumi/issue-12-fix-the-thing", env: { ...process.env, GIT_ALLOW_PROTOCOL: "file" }, cleanup: async () => undefined };
+      await processWorkerTick(
+        store,
+        makeWorkerConfig({ workdir: work, home, harnessMode: "pi" }),
+        api as unknown as IssueApi,
+        "worker-1",
+        {
+          piDeployment: { mode: "pi", catalog: provenanceCatalog(), allowlist: ["pi-prova-a", "pi-prova-b"] },
+          piSeams: {
+            ...seamsFor({
+              "pi-prova-a": [
+                { tool: "edit", args: { path: "app.txt", edits: [{ oldText: "broken", newText: "partial" }] } },
+                {
+                  providerError: {
+                    status: 429,
+                    errorMessage: "FreeUsageLimitError: quota exceeded",
+                    headers: { "retry-after": "1" },
+                  },
+                },
+              ],
+              "pi-prova-b": [
+                { tool: "edit", args: { path: "app.txt", edits: [{ oldText: "partial", newText: "fixed" }] } },
+                { tool: "jumi_set_pr_body", args: { markdown: "fix" } },
+                { tool: "jumi_set_handoff", args: { notes: "fixed" } },
+              ],
+            }),
+            prepareCheckout: async (dir) => {
+              await rm(dir, { recursive: true, force: true });
+              git(process.cwd(), ["clone", "-q", bare, dir]);
+              git(dir, ["checkout", "-qB", "jumi/issue-12-fix-the-thing", "origin/main"]);
+              return {
+                branch: "jumi/issue-12-fix-the-thing",
+                env: { ...process.env, GIT_ALLOW_PROTOCOL: "file" },
+                cleanup: async () => undefined,
+              };
+            },
           },
         },
-      }, () => undefined);
+        () => undefined
+      );
       const branch = "jumi/issue-12-fix-the-thing";
       const headSha = gitOut(bare, ["rev-parse", branch]);
-      const review = await store.provenance.lookupForReview({ forge: "gitea", owner: "kirmanak", repo: "demo", prNumber: 3, headSha, branch });
+      const review = await store.provenance.lookupForReview({
+        forge: "gitea",
+        owner: "kirmanak",
+        repo: "demo",
+        prNumber: 3,
+        headSha,
+        branch,
+      });
       expect(review.status).toBe("known");
-      expect(review.contributors).toEqual([{ type: "opencode", model: "prova-model-a" }, { type: "opencode-go", model: "prova-model-b" }]);
+      expect(review.contributors).toEqual([
+        { type: "opencode", model: "prova-model-a" },
+        { type: "opencode-go", model: "prova-model-b" },
+      ]);
     } finally {
       delete process.env.JUMI_ALLOW_UNSANDBOXED_REVIEWS;
       await rm(home, { recursive: true, force: true });
