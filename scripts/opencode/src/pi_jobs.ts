@@ -49,6 +49,13 @@ import {
 } from "./pi_conflict_merge.ts";
 import { runPiHop } from "./pi_hop.ts";
 import {
+  confirmPiWorkerPublication,
+  notePiWorkerContributors,
+  piSnapshotWorktreeStatus,
+  preparePiWorkerProvenance,
+  type PiProvenanceOpts,
+} from "./pi_provenance.ts";
+import {
   fetchPrHeadWithCloseRecheck,
   guardAndPushPiWorkerBranch,
   resolvePrHeadForPiCheckout,
@@ -144,6 +151,7 @@ import {
 } from "./review.ts";
 import { checkReviewSandbox } from "./review_sandbox.ts";
 import { ReviewVerdictStore } from "./review_verdict_store.ts";
+import type { ProvenanceCollector, ProvenanceStore } from "./provenance.ts";
 import { appendRunnerStamp } from "./runners.ts";
 import { JUMI_SENTINEL_FILES } from "./sentinels.ts";
 import { skipLatchesFor } from "./skip_latches.ts";
@@ -815,6 +823,10 @@ export interface PiWorkerJobOptions {
   verifyTimeoutMaxMs?: number;
   /** Deployer ceiling for repository `verify.attempts`. Unset defaults to 2 resumes. */
   verifyAttemptsMax?: number;
+  /** Durable writer provenance (unset keeps the ledger-free path). */
+  provenance?: ProvenanceStore;
+  /** Ledger identity for the provenance intent; required when `provenance` is set. */
+  provenanceJob?: PiProvenanceOpts["provenanceJob"];
 }
 
 function piWorkerPrompt(
@@ -1376,6 +1388,8 @@ export async function runPiWorkerJob(
         return { status: "up-to-date" };
       }
     }
+    const piProvenanceOpts = await preparePiWorkerProvenance({ provenance: opts.provenance, provenanceJob: opts.provenanceJob, owner: opts.owner, repo: opts.repo, prNumber: opts.kind === "implement" ? 0 : (opts.prNumber ?? 0), branch: release?.branch ?? (opts.kind === "implement" ? piBranchName(opts.issueNumber, opts.title ?? "") : ""), logger: log });
+    const piHopSnapshots: Array<{ route: PiResolvedRoute; before: string | undefined; after: string | undefined }> = [];
     const hop = await runPiHop({
       routes: names.length === 1 ? [names[0]!] : [names[0]!, names[1]!],
       catalog: opts.deployment.catalog,
@@ -1385,6 +1399,9 @@ export async function runPiWorkerJob(
       role,
       lease,
       invoke: async (route, ctx) => {
+        const piBefore = seamWorkdir === undefined ? await piSnapshotWorktreeStatus(workdir) : undefined;
+        let piResult: PiAdapterResult;
+        try {
         const deps = await depsForRoute(route, ctx.sessionId, opts.seams);
         const invoked = await invokePiWorkerWithVerify({
           workdir,
@@ -1407,7 +1424,12 @@ export async function runPiWorkerJob(
         });
         if (invoked.verifyNote !== undefined) piVerifyNote = invoked.verifyNote;
         if (invoked.quotaSkip !== undefined) piVerifyQuotaSkip = invoked.quotaSkip;
-        return invoked.adapterResult;
+        piResult = invoked.adapterResult;
+        return piResult;
+        } finally {
+          const piAfter = seamWorkdir === undefined ? await piSnapshotWorktreeStatus(workdir) : undefined;
+          piHopSnapshots.push({ route, before: piBefore, after: piAfter });
+        }
       },
     });
 
@@ -1459,6 +1481,8 @@ export async function runPiWorkerJob(
     if (opts.abortSignal?.aborted || isAbortError(hop.result)) {
       throw new EngineFailedError("pi worker cancelled", false);
     }
+    // Pi writer provenance: actual contributors, not the first route or terminal alone.
+    const piCollector = piProvenanceOpts && hop.route ? await notePiWorkerContributors(piProvenanceOpts, piHopSnapshots, hop.route, log) : undefined;
     // Verify resume hit quota: same quota-skip path as legacy, no push and
     // no hop. A verify failure never counts as a runner failure.
     if (piVerifyQuotaSkip !== undefined) {
@@ -1590,6 +1614,27 @@ export async function runPiWorkerJob(
         release!,
         workdir
       );
+      // Pi durable exact-head writer record (see pi_provenance): only pushed
+      // heads confirm; no-op/blocked/failed pushes keep the pending intent
+      // for the outer terminal abandon so a racing review never attests
+      // from guessed authorship.
+      if ((result.status === "pr" || result.status === "pushed") && piProvenanceOpts && piCollector) {
+        const branch = release!.branch;
+        const prNumber = result.status === "pr" ? result.prNumber : (opts.prNumber ?? result.prNumber ?? 0);
+        let headSha = "";
+        try {
+          const runHead = (args: string[]) =>
+            opts.abortSignal
+              ? runGit([...gitConfigArgs(), ...args], { cwd: workdir, env: release!.env, signal: opts.abortSignal })
+              : runGit([...gitConfigArgs(), ...args], { cwd: workdir, env: release!.env });
+          headSha = (await runHead(["rev-parse", "HEAD"])).trim();
+        } catch {
+          headSha = "";
+        }
+        if (headSha) {
+          await confirmPiWorkerPublication(piProvenanceOpts, { kind: opts.kind, owner: opts.owner, repo: opts.repo, branch, prNumber, headSha, previousHeadSha: release!.headSha ?? opts.headSha, collector: piCollector, workdir, env: release!.env, ...(opts.abortSignal ? { abortSignal: opts.abortSignal } : {}) }, log);
+        }
+      }
       if (redForNoChanges !== undefined && result.status === "no-changes") {
         const publishSecrets = workerPublishSecrets(opts.config.giteaToken, []);
         const rawNoChangesReason = store.getNoChangesReason() ?? undefined;
