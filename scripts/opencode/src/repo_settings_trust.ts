@@ -78,8 +78,7 @@ export function effectiveTrustedSenderLogins(
   if (maybeLog !== undefined) log = maybeLog;
   const deployer = [...(deployerLogins ?? [])].filter((entry) => entry.trim() !== "");
   const hasDeployer = deployer.length > 0;
-  const ownerForInvalid =
-    ownerLogins == null ? undefined : [...ownerLogins].filter((entry) => entry.trim() !== "");
+  const ownerForInvalid = ownerLogins == null ? undefined : [...ownerLogins].filter((entry) => entry.trim() !== "");
   if (settings.state !== "valid") {
     // Repository invalid/missing/unreadable discards its entries: the valid
     // owner list applies when there is one, then the non-blank env cap.
@@ -87,9 +86,7 @@ export function effectiveTrustedSenderLogins(
     if ((ownerForInvalid ?? []).length > 0) {
       if (!hasDeployer) return [...(ownerForInvalid as string[])];
       const deployerKeys = new Set(deployer.map((entry) => entry.trim().toLowerCase()));
-      return (ownerForInvalid as string[]).filter((entry) =>
-        deployerKeys.has(entry.trim().toLowerCase())
-      );
+      return (ownerForInvalid as string[]).filter((entry) => deployerKeys.has(entry.trim().toLowerCase()));
     }
     return hasDeployer ? deployer : undefined;
   }

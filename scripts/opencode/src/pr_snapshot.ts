@@ -23,11 +23,8 @@ import {
   isLeftToAuthor,
   leaveConflictsAuthorReason,
 } from "./ignore_conflicts.ts";
-import {
-  effectiveTrustedSenderLoginsWithOwner,
-  resolveEffectiveTrustedSenderLogins,
-} from "./owner_settings.ts";
 import type { OwnerSnapshot } from "./owner_settings.ts";
+import { effectiveTrustedSenderLoginsWithOwner, resolveEffectiveTrustedSenderLogins } from "./owner_settings.ts";
 import type { Comment, Pull } from "./ports.ts";
 import type { CloserSnapshot, PrDecisionSnapshot } from "./pr_decision.ts";
 import {
@@ -273,8 +270,8 @@ export async function buildFollowUpSnapshot(opts: PrSnapshotOpts, deps: PrSnapsh
   // is the owner default, so the trusted list needs no second owner read.
   const ownerTrustedForLists =
     ownerSnapshot.state === "valid"
-      ? ((ownerSnapshot as unknown as Record<string, unknown>).trustedSenders as readonly string[] | undefined) ??
-        ((ownerSnapshot as unknown as Record<string, unknown>).trusted_senders as readonly string[] | undefined)
+      ? (((ownerSnapshot as unknown as Record<string, unknown>).trustedSenders as readonly string[] | undefined) ??
+        ((ownerSnapshot as unknown as Record<string, unknown>).trusted_senders as readonly string[] | undefined))
       : undefined;
   const lists: PrSnapshotLists = {
     blockingAuthors: effectiveBlockingQuestionAuthors(opts.deployment.blockingQuestionAuthors, failOpen),
