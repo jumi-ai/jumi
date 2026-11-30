@@ -5,6 +5,14 @@ import { KNOWN_KEYS, loadRepoSettings, parseRepoSettingsText, REPO_SETTINGS_REGI
 
 const page = readFileSync(join(process.cwd(), "..", "..", "docs", "repo-settings.md"), "utf8");
 
+/**
+ * Owner-repo lookup reporting no `<owner>/.jumi` repo (404): the owner file
+ * is missing, so these settings tests exercise repo-only behavior.
+ */
+function noOwnerRepo(): Promise<{ default_branch?: string }> {
+  throw new Error("Gitea API GET https://example.invalid/api/v1/repos/o/.jumi → 404: not found");
+}
+
 function keyTableSection(text: string): string {
   const start = text.indexOf("## Key table");
   const end = text.indexOf("## Complete example");
@@ -251,7 +259,7 @@ describe("repo_settings registry", () => {
 
   test("empty fixture keeps the load key set", async () => {
     const load = await loadRepoSettings(
-      { getRepoFile: async () => ({ found: true, content: "{}\n" }) },
+      { getRepo: noOwnerRepo, getRepoFile: async () => ({ found: true, content: "{}\n" }) },
       "o",
       "r",
       "main"
@@ -263,7 +271,7 @@ describe("repo_settings registry", () => {
 
   test("full fixture keeps the load key set", async () => {
     const load = await loadRepoSettings(
-      { getRepoFile: async () => ({ found: true, content: fullFixture }) },
+      { getRepo: noOwnerRepo, getRepoFile: async () => ({ found: true, content: fullFixture }) },
       "o",
       "r",
       "main"

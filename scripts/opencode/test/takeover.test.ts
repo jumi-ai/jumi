@@ -16,6 +16,14 @@ import {
 } from "../src/takeover.ts";
 import { makePR, makeRepo, makeUser } from "./fixtures.ts";
 
+/**
+ * Owner-repo lookup reporting no `<owner>/.jumi` repo (404): the owner file
+ * is missing, so these settings tests exercise repo-only behavior.
+ */
+function noOwnerRepo(): Promise<{ default_branch?: string }> {
+  throw new Error("Gitea API GET https://example.invalid/api/v1/repos/o/.jumi → 404: not found");
+}
+
 function giteaPr(authorLogin: string, overrides: Record<string, unknown> = {}) {
   const repo = makeRepo();
   return makePR({
@@ -70,19 +78,26 @@ describe("isTakeoverEligiblePull", () => {
 
 describe("loadTakeoverAuthors", () => {
   test("missing file means no takeover", async () => {
-    expect(await loadTakeoverAuthors({ getRepoFile: async () => ({ found: false }) }, "o", "r", "main")).toEqual([]);
+    expect(
+      await loadTakeoverAuthors({ getRepo: noOwnerRepo, getRepoFile: async () => ({ found: false }) }, "o", "r", "main")
+    ).toEqual([]);
   });
 
   test("invalid file means no takeover", async () => {
     expect(
-      await loadTakeoverAuthors({ getRepoFile: async () => ({ found: true, content: "nope: 1\n" }) }, "o", "r", "main")
+      await loadTakeoverAuthors(
+        { getRepo: noOwnerRepo, getRepoFile: async () => ({ found: true, content: "nope: 1\n" }) },
+        "o",
+        "r",
+        "main"
+      )
     ).toEqual([]);
   });
 
   test("valid file loads the list", async () => {
     expect(
       await loadTakeoverAuthors(
-        { getRepoFile: async () => ({ found: true, content: "takeover_authors: [Renovate]\n" }) },
+        { getRepo: noOwnerRepo, getRepoFile: async () => ({ found: true, content: "takeover_authors: [Renovate]\n" }) },
         "o",
         "r",
         "main"
@@ -96,6 +111,7 @@ describe("maybeTakeoverPr", () => {
     const assigned: string[][] = [];
     const outcome = await maybeTakeoverPr({
       api: {
+        getRepo: noOwnerRepo,
         getRepoFile: async () => ({ found: true, content: "takeover_authors: [renovate]\n" }),
         getCollaboratorPermission: async () => ({ permission: "write" }),
         addIssueAssignees: async (_o: string, _r: string, _i: number, assignees: string[]) => {
@@ -120,6 +136,7 @@ describe("maybeTakeoverPr", () => {
     const labeled: Array<{ index: number; label: string }> = [];
     const outcome = await maybeTakeoverPr({
       api: {
+        getRepo: noOwnerRepo,
         getRepoFile: async () => ({ found: true, content: 'takeover_authors: ["renovate[bot]"]\n' }),
         getCollaboratorPermission: async () => ({ permission: "write" }),
         addIssueLabel: async (_o: string, _r: string, index: number, label: string) => {
@@ -145,6 +162,7 @@ describe("maybeTakeoverPr", () => {
     let notes = 0;
     const outcome = await maybeTakeoverPr({
       api: {
+        getRepo: noOwnerRepo,
         getRepoFile: async () => ({ found: true, content: "takeover_authors: [renovate]\n" }),
         getCollaboratorPermission: async () => ({ permission: "write" }),
         addIssueAssignees: async () => {
@@ -179,6 +197,7 @@ describe("maybeTakeoverPr", () => {
     let markers = 0;
     const bodies: string[] = [];
     const api = {
+      getRepo: noOwnerRepo,
       getRepoFile: async () => ({ found: true, content: "takeover_authors: [renovate]\n" }),
       getCollaboratorPermission: async () => ({ permission: "read" }),
       addIssueAssignees: async () => {
@@ -219,6 +238,7 @@ describe("shouldEnqueueTakeoverForOpenedPull", () => {
     const repo = makeRepo();
     return {
       api: {
+        getRepo: noOwnerRepo,
         getRepoFile: async () => ({ found: true, content: "takeover_authors: [renovate]\n" }),
         getCollaboratorPermission: async () => ({ permission: "write" }),
         addIssueAssignees: async () => undefined,
@@ -284,7 +304,7 @@ describe("ignore-conflicts authors", () => {
   test("invalid file leaves to nobody", async () => {
     expect(
       await loadIgnoreConflictsAuthors(
-        { getRepoFile: async () => ({ found: true, content: "nope: 1\n" }) },
+        { getRepo: noOwnerRepo, getRepoFile: async () => ({ found: true, content: "nope: 1\n" }) },
         "o",
         "r",
         "main"
@@ -294,11 +314,17 @@ describe("ignore-conflicts authors", () => {
 
   test("listed author without a Jumi commit is left to the author", async () => {
     const pr = giteaPr("renovate", { mergeable: false, labels: [] });
-    const left = await isLeftToAuthor({ listPullCommits: async () => [] }, "kirmanak", "demo", pr, {
-      botUsername: "jumi",
-      ignoreConflictsAuthors: ["RENOVATE"],
-      prAuthor: "renovate",
-    });
+    const left = await isLeftToAuthor(
+      { listPullCommits: async () => [], getRepo: noOwnerRepo },
+      "kirmanak",
+      "demo",
+      pr,
+      {
+        botUsername: "jumi",
+        ignoreConflictsAuthors: ["RENOVATE"],
+        prAuthor: "renovate",
+      }
+    );
     expect(left).toBe(true);
     expect(leaveConflictsAuthorReason("renovate")).toContain("conflicted, left to author");
   });
@@ -331,6 +357,12 @@ describe("ignore-conflicts authors", () => {
           throw new Error("not used");
         },
         listPullCommits: async () => [],
+        getRepo: async (_o: string, r: string) => {
+          if (r === ".jumi") {
+            throw new Error("Gitea API GET https://example.invalid/api/v1/repos/kirmanak/.jumi → 404: not found");
+          }
+          return makeRepo();
+        },
         getRepoFile: async () => ({ found: true, content: "ignore_conflicts_authors: [renovate]\n" }),
       }
     );

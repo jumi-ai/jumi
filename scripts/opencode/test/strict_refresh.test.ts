@@ -498,7 +498,7 @@ describe("strict ignore-conflicts guard", () => {
       await isStrictRefreshLeftToAuthor(api, "o", "r", ownerLabeled, { botUsername: "jumi", defaultBranch: "main" })
     ).toBe(true);
   });
-  test("owner file is skipped without getRepo (repository file only)", async () => {
+  test("missing getRepo fails closed (left to author) instead of skipping the owner file", async () => {
     const api = {
       listPullCommits: async () => [foreignCommit],
       getRepoFile: async () => ({ found: false }),
@@ -506,7 +506,7 @@ describe("strict ignore-conflicts guard", () => {
     const ownerLabeled = jumiPull({ labels: [{ name: "owner-paused" }] });
     expect(
       await isStrictRefreshLeftToAuthor(api, "o", "r", ownerLabeled, { botUsername: "jumi", defaultBranch: "main" })
-    ).toBe(false);
+    ).toBe(true);
   });
   test("push enqueue skips left-to-author PRs", async () => {
     const api = {

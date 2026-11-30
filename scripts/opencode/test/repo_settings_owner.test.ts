@@ -366,4 +366,14 @@ describe("owner inheritance registry", () => {
     expect(load.state).toBe("valid");
     if (load.state === "valid") expect(load.automerge).toBe(true);
   });
+
+  test("missing getRepo fails closed instead of skipping owner inheritance", async () => {
+    // A settings read without the owner branch lookup would silently drop
+    // `<owner>/.jumi` entries (widening `trusted_senders`, losing union
+    // authors), so it throws instead of returning repo-only values.
+    const api = {
+      getRepoFile: async () => ({ found: true, content: "automerge: true\n" }),
+    };
+    await expect(loadRepoSettings(api as any, "o", "r", "main")).rejects.toThrow("requires getRepo");
+  });
 });

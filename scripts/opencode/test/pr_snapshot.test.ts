@@ -9,6 +9,15 @@ function makeCountingApi(overrides: Record<string, unknown> = {}) {
     counts[method] = (counts[method] ?? 0) + 1;
   };
   const api: Record<string, unknown> = {
+    // No `<owner>/.jumi` repo (404): the owner file is missing, so the
+    // snapshot uses repo-only settings with a single repository file read.
+    getRepo: async (...args: unknown[]) => {
+      count("getRepo");
+      if (args[1] === ".jumi") {
+        throw new Error("Gitea API GET https://example.invalid/api/v1/repos/kirmanak/.jumi → 404: not found");
+      }
+      return { default_branch: "main" };
+    },
     getRepoFile: async (..._args: unknown[]) => {
       count("getRepoFile");
       return (overrides.getRepoFile as (() => unknown) | undefined)?.() ?? { found: false };

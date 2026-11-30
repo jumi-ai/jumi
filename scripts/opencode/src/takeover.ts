@@ -59,8 +59,12 @@ export type TakeoverFileApi = {
     path: string,
     ref: string
   ) => Promise<{ found: boolean; content?: string }>;
-  /** Owner-file branch lookup: required for `<owner>/.jumi` inheritance in the settings read. */
-  getRepo?: (owner: string, repo: string) => Promise<{ default_branch?: string }>;
+  /**
+   * Owner-file branch lookup: required for `<owner>/.jumi` inheritance in
+   * the settings read. Without it the read fails closed instead of silently
+   * skipping owner inheritance.
+   */
+  getRepo(owner: string, repo: string): Promise<{ default_branch?: string }>;
 };
 
 type TakeoverTrustApi = {

@@ -118,7 +118,7 @@ export async function runCloserWork(
 }
 
 export async function conflictJobIfUnmergeable(
-  api: Pick<Forge, "getPR"> & Partial<Pick<Forge, "listPullCommits" | "getRepoFile" | "getRepo">>,
+  api: Pick<Forge, "getPR" | "getRepo"> & Partial<Pick<Forge, "listPullCommits" | "getRepoFile">>,
   job: IssueJob,
   prNumber: number,
   logger?: (message: string) => void,

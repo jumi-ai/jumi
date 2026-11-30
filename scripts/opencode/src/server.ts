@@ -146,7 +146,7 @@ export interface FetchHandlerDeps {
   getPR?: ReviewApi["getPR"];
   worker?: HandleWorkerWebhookDeps;
   /** Full forge for router-side CI gating (pending -> waiting, not dispatchable). */
-  ciApi?: Pick<ReviewApi, "listCommitStatuses" | "listCheckRuns" | "listActionJobs" | "getActionJobLogs">;
+  ciApi?: Pick<ReviewApi, "listCommitStatuses" | "listCheckRuns" | "listActionJobs" | "getActionJobLogs" | "getRepo">;
   /** HOME for CI latch reads (defaults to config.home). */
   ciHome?: string;
   /** Replay guard for delivery IDs. Defaults to a handler-local LRU. */
@@ -538,8 +538,12 @@ export function createFetchHandler(config: ServiceConfig, deps: FetchHandlerDeps
                     p: string,
                     ref: string
                   ) => Promise<{ found: boolean; content?: string }>;
-                  /** Owner-file branch lookup: required for `<owner>/.jumi` inheritance. */
-                  getRepo?: (o: string, r: string) => Promise<{ default_branch?: string }>;
+                  /**
+                   * Owner-file branch lookup: required for `<owner>/.jumi`
+                   * inheritance. Without it the read fails closed instead of
+                   * silently skipping owner inheritance.
+                   */
+                  getRepo(o: string, r: string): Promise<{ default_branch?: string }>;
                 }
               | undefined;
             if (draftOwner && draftRepo && draftsApi && typeof draftsApi.getRepoFile === "function") {

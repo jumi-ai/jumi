@@ -22,8 +22,8 @@ export type PushWebhookPolicy = WebhookPolicy &
     ignoreConflictsLabel?: string;
   };
 
-export type PushConflictApi = Pick<IssueApi, "listOpenPulls" | "getIssue"> &
-  Partial<Pick<IssueApi, "getRepo" | "listPullCommits" | "getRepoFile">>;
+export type PushConflictApi = Pick<IssueApi, "listOpenPulls" | "getIssue" | "getRepo"> &
+  Partial<Pick<IssueApi, "listPullCommits" | "getRepoFile">>;
 
 export type PushWebhookDecision =
   | { type: "enqueue"; jobs: Omit<IssueJob, "delivery" | "receivedAt">[] }
@@ -201,8 +201,8 @@ export type SharedWaiterMergeLedger = Pick<
   "listSharedFailures" | "listWaitersForFirst"
 >;
 
-type SharedWaiterMergeApi = Pick<IssueApi, "listOpenPulls" | "getIssue"> &
-  Partial<Pick<IssueApi, "getRepo" | "getPR" | "listPullCommits" | "getRepoFile">>;
+type SharedWaiterMergeApi = Pick<IssueApi, "listOpenPulls" | "getIssue" | "getRepo"> &
+  Partial<Pick<IssueApi, "getPR" | "listPullCommits" | "getRepoFile">>;
 
 /**
  * Merge-only wakes for shared-failure waiters whose first just merged.

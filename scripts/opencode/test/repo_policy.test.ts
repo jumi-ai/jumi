@@ -1,7 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import { hasLabel } from "../src/assignee.ts";
 import { effectiveGithubPolicyForRepo } from "../src/github_webhook.ts";
-import { deriveRepoPolicy, type RepoPolicyDeployment, resolveRepoPolicy } from "../src/repo_policy.ts";
+import {
+  deriveRepoPolicy,
+  type RepoPolicyDeployment,
+  type RepoPolicyFileApi,
+  resolveRepoPolicy,
+} from "../src/repo_policy.ts";
 import {
   effectiveBlockingQuestionAuthors,
   effectiveCiGateWait,
@@ -157,9 +162,13 @@ describe("resolveRepoPolicy load-state table", () => {
     expect(noApi.status).toBe("missing");
     expect(noApi.load).toEqual({ state: "missing" });
 
-    const noMethod = await resolveRepoPolicy({ api: {}, owner: "o", repo: "r", ref: "main" }, deployment, {
-      onUnreadable: "fallback",
-    });
+    const noMethod = await resolveRepoPolicy(
+      { api: {} as RepoPolicyFileApi, owner: "o", repo: "r", ref: "main" },
+      deployment,
+      {
+        onUnreadable: "fallback",
+      }
+    );
     expect(noMethod.status).toBe("missing");
 
     const api = makeForgeApi({ getRepoFile: async () => ({ found: true, content: validYaml() }) });

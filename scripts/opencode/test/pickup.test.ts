@@ -206,7 +206,10 @@ describe("conflictJobIfUnmergeable", () => {
   test("enqueues when mergeable is false", async () => {
     const job = makeIssueJob();
     const next = await conflictJobIfUnmergeable(
-      { getPR: async () => makePR({ number: 3, mergeable: false, head: { ...makePR().head, sha: "newsha" } }) },
+      {
+        getRepo: async () => makeRepo(),
+        getPR: async () => makePR({ number: 3, mergeable: false, head: { ...makePR().head, sha: "newsha" } }),
+      },
       job,
       3
     );
@@ -219,10 +222,18 @@ describe("conflictJobIfUnmergeable", () => {
   test("does not enqueue when mergeable is null or true", async () => {
     const job = makeIssueJob();
     expect(
-      await conflictJobIfUnmergeable({ getPR: async () => makePR({ number: 3, mergeable: null }) }, job, 3)
+      await conflictJobIfUnmergeable(
+        { getRepo: async () => makeRepo(), getPR: async () => makePR({ number: 3, mergeable: null }) },
+        job,
+        3
+      )
     ).toBeUndefined();
     expect(
-      await conflictJobIfUnmergeable({ getPR: async () => makePR({ number: 3, mergeable: true }) }, job, 3)
+      await conflictJobIfUnmergeable(
+        { getRepo: async () => makeRepo(), getPR: async () => makePR({ number: 3, mergeable: true }) },
+        job,
+        3
+      )
     ).toBeUndefined();
   });
 });

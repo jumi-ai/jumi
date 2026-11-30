@@ -41,6 +41,7 @@ function blockedForge(opts: { depsFor12: Array<{ number: number; state: "open" |
   const labelCalls = opts.labelCalls ?? [];
   return {
     getPR: async () => ({ state: "closed", merged: false, head: { sha: "deadbeef" } }),
+    getRepo: async () => ({ default_branch: "main" }),
     closePullRequest: async () => ({}),
     reopenPullRequest: async () => ({}),
     addIssueLabel: async (_o: string, _r: string, _n: number, label: string) => {
@@ -201,6 +202,7 @@ describe("board blocked implement kick (#668)", () => {
     await seedBlocked(store, "blocked on #196");
     const forge = {
       getPR: async () => ({ state: "closed", merged: false, head: { sha: "deadbeef" } }),
+      getRepo: async () => ({ default_branch: "main" }),
       closePullRequest: async () => ({}),
       reopenPullRequest: async () => ({}),
       addIssueLabel: async () => ({}),

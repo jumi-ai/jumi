@@ -25,14 +25,15 @@ import { errorMessage } from "./util/error.ts";
 
 /**
  * Forge reads accepted by the resolver: the settings file plus the owner-file
- * branch lookup. Both stay optional for file-API-less callers, but production
- * callers must supply `getRepo` or the `<owner>/.jumi` owner file is skipped.
- * `getRepo` is intentionally the narrow `default_branch` read (not the full
- * `Forge["getRepo"]`): every production caller only needs the owner repo's
- * default branch, and the narrow test doubles supply just that.
+ * branch lookup. The file read stays optional for file-API-less callers, but
+ * `getRepo` is required whenever the file can be read: without the owner
+ * branch lookup the `<owner>/.jumi` owner file would be silently skipped
+ * (fail-open). `getRepo` is intentionally the narrow `default_branch` read
+ * (not the full `Forge["getRepo"]`): every production caller only needs the
+ * owner repo's default branch, and the narrow test doubles supply just that.
  */
-type RepoPolicyFileApi = Pick<Forge, "getRepoFile"> & {
-  getRepo?: (owner: string, repo: string) => Promise<{ default_branch?: string }>;
+export type RepoPolicyFileApi = Pick<Forge, "getRepoFile"> & {
+  getRepo: (owner: string, repo: string) => Promise<{ default_branch?: string }>;
 };
 
 /** Who and where to read the default-branch `.jumi.yml` for. */

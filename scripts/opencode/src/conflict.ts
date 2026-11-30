@@ -366,7 +366,8 @@ export async function needsConflict(opts: {
   /**
    * Forge reads for the settings file. `getRepoFile` absent keeps today's
    * behavior; `getRepo` resolves the `<owner>/.jumi` owner file and must be
-   * supplied alongside `getRepoFile` or owner inheritance is skipped.
+   * supplied alongside `getRepoFile`, otherwise the settings read throws
+   * instead of silently skipping owner inheritance (fail-closed).
    */
   getRepoFile?(owner: string, repo: string, path: string, ref: string): Promise<{ found: boolean; content?: string }>;
   getRepo?(owner: string, repo: string): Promise<{ default_branch?: string }>;
@@ -376,12 +377,14 @@ export async function needsConflict(opts: {
   );
   let load: import("./repo_settings.ts").RepoSettingsLoad = { state: "missing" };
   if (opts.defaultBranch && typeof opts.getRepoFile === "function") {
+    if (typeof opts.getRepo !== "function") {
+      throw new Error(
+        `needsConflict for ${opts.owner}/${opts.repo} requires getRepo to resolve the "<owner>/.jumi" owner file`
+      );
+    }
     try {
       load = await loadRepoSettings(
-        {
-          getRepoFile: opts.getRepoFile,
-          ...(typeof opts.getRepo === "function" ? { getRepo: opts.getRepo } : {}),
-        },
+        { getRepoFile: opts.getRepoFile, getRepo: opts.getRepo },
         opts.owner,
         opts.repo,
         opts.defaultBranch
@@ -638,13 +641,17 @@ async function resolveConflictRegenerateEntries(opts: {
   const getFile = opts.api?.getRepoFile;
   if (typeof getFile !== "function" || !opts.defaultBranch.trim()) return [];
   const getRepo = opts.api?.getRepo;
+  // Fail closed instead of silently skipping owner inheritance: a settings
+  // read without the owner branch lookup would drop `<owner>/.jumi` entries.
+  if (typeof getRepo !== "function") {
+    throw new Error(
+      `conflict regenerate settings for ${opts.owner}/${opts.repo} require getRepo to resolve the "<owner>/.jumi" owner file`
+    );
+  }
   try {
     const policy = await resolveRepoPolicy(
       {
-        api: {
-          getRepoFile: getFile.bind(opts.api),
-          ...(typeof getRepo === "function" ? { getRepo: getRepo.bind(opts.api) } : {}),
-        },
+        api: { getRepoFile: getFile.bind(opts.api), getRepo: getRepo.bind(opts.api) },
         owner: opts.owner,
         repo: opts.repo,
         ref: opts.defaultBranch,

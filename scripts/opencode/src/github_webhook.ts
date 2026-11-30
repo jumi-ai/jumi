@@ -191,7 +191,9 @@ async function enqueueGithubTakeoverForOpened(opts: {
   const [o, r] = opts.payload.repository.full_name.split("/");
   if (!o || !r || !opts.deps.worker) return;
   const outcome = await enqueueTakeoverForOpenedPull({
-    api: opts.deps.worker.api ?? {},
+    // No forge reads happen without `getRepoFile`; the empty fallback keeps
+    // the file-API-less path missing instead of failing the webhook.
+    api: opts.deps.worker.api ?? ({} as never),
     forgeKind: "github",
     owner: o,
     repo: r,
@@ -301,7 +303,12 @@ export async function effectiveGithubPolicyForRepo(
           path: string,
           ref: string
         ) => Promise<{ found: boolean; content?: string }>;
-        getRepo?: (owner: string, repo: string) => Promise<{ default_branch?: string }>;
+        /**
+         * Owner-file branch lookup: required for `<owner>/.jumi` inheritance
+         * in the settings read. Without it the read fails closed instead of
+         * silently skipping owner inheritance.
+         */
+        getRepo(owner: string, repo: string): Promise<{ default_branch?: string }>;
       }
     | undefined,
   owner: string,
@@ -670,8 +677,12 @@ export async function handleGithubWebhookEvent(
                   p: string,
                   ref: string
                 ) => Promise<{ found: boolean; content?: string }>;
-                /** Owner-file branch lookup: required for `<owner>/.jumi` inheritance. */
-                getRepo?: (o: string, r: string) => Promise<{ default_branch?: string }>;
+                /**
+                 * Owner-file branch lookup: required for `<owner>/.jumi`
+                 * inheritance. Without it the read fails closed instead of
+                 * silently skipping owner inheritance.
+                 */
+                getRepo(o: string, r: string): Promise<{ default_branch?: string }>;
               }
             | undefined;
           if (draftOwner && draftRepo && draftsApi && typeof draftsApi.getRepoFile === "function") {
@@ -889,7 +900,9 @@ export async function handleGithubWebhookEvent(
         const [takeoverOwner, takeoverRepo] = payload.repository.full_name.split("/");
         if (!takeoverOwner || !takeoverRepo) return skipped("invalid webhook payload", logger);
         const decision = await shouldEnqueueTakeoverForOpenedPull({
-          api: deps.worker.api ?? {},
+          // No forge reads happen without `getRepoFile`; the empty fallback keeps
+          // the file-API-less path missing instead of failing the webhook.
+          api: deps.worker.api ?? ({} as never),
           forgeKind: "github",
           owner: takeoverOwner,
           repo: takeoverRepo,

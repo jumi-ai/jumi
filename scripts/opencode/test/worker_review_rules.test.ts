@@ -85,7 +85,7 @@ describe("loadWorkerReviewRules", () => {
 
   test("a repo with no REVIEW.md gets nothing", async () => {
     const section = await loadWorkerReviewRules({
-      api: { getRepoFile: async () => ({ found: false }) },
+      api: { getRepo: async () => makeRepo(), getRepoFile: async () => ({ found: false }) },
       owner: "o",
       repo: "r",
       ref: "main",
@@ -97,7 +97,7 @@ describe("loadWorkerReviewRules", () => {
 
   test("the switch off gets nothing even when REVIEW.md exists", async () => {
     const section = await loadWorkerReviewRules({
-      api: { getRepoFile: async () => ({ found: true, content: REVIEW }) },
+      api: { getRepo: async () => makeRepo(), getRepoFile: async () => ({ found: true, content: REVIEW }) },
       owner: "o",
       repo: "r",
       ref: "main",
@@ -109,7 +109,7 @@ describe("loadWorkerReviewRules", () => {
 
   test("switch on shares the rules with the rubric", async () => {
     const section = await loadWorkerReviewRules({
-      api: { getRepoFile: async () => ({ found: true, content: REVIEW }) },
+      api: { getRepo: async () => makeRepo(), getRepoFile: async () => ({ found: true, content: REVIEW }) },
       owner: "o",
       repo: "r",
       ref: "main",

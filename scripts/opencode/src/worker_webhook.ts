@@ -63,8 +63,12 @@ export async function effectiveWorkerPolicyForRepo(
           path: string,
           ref: string
         ) => Promise<{ found: boolean; content?: string }>;
-        /** Owner-file branch lookup: required for `<owner>/.jumi` inheritance in the settings read. */
-        getRepo?: (owner: string, repo: string) => Promise<{ default_branch?: string }>;
+        /**
+         * Owner-file branch lookup: required for `<owner>/.jumi` inheritance
+         * in the settings read. Without it the read fails closed instead of
+         * silently skipping owner inheritance.
+         */
+        getRepo(owner: string, repo: string): Promise<{ default_branch?: string }>;
       }
     | undefined,
   owner: string,
@@ -113,11 +117,10 @@ interface WorkerWebhookQueue {
   enqueue(job: IssueJob): EnqueueResult | Promise<EnqueueResult>;
 }
 
-type WorkerWebhookApi = Pick<IssueApi, "listOpenPulls" | "getIssue"> &
+type WorkerWebhookApi = Pick<IssueApi, "listOpenPulls" | "getIssue" | "getRepo"> &
   Partial<
     Pick<
       IssueApi,
-      | "getRepo"
       | "listIssueBlocks"
       | "listRepoIssues"
       | "getPR"
@@ -170,7 +173,7 @@ export interface HandleWorkerWebhookDeps {
   /** Full forge for router-side CI gating (pending -> waiting). */
   ciApi?: Pick<
     import("./review.ts").ReviewApi,
-    "listCommitStatuses" | "listCheckRuns" | "listActionJobs" | "getActionJobLogs"
+    "listCommitStatuses" | "listCheckRuns" | "listActionJobs" | "getActionJobLogs" | "getRepo"
   >;
   ciHome?: string;
   /**
@@ -595,7 +598,9 @@ export async function handleWorkerWebhookEvent(
           return skipped("repository not allowed", logger);
         }
         const decision = await shouldEnqueueTakeoverForOpenedPull({
-          api: deps.api ?? {},
+          // No forge reads happen without `getRepoFile`; the empty fallback keeps
+          // the file-API-less path missing instead of failing the webhook.
+          api: deps.api ?? ({} as never),
           forgeKind: (policy as { forgeKind?: string }).forgeKind ?? "gitea",
           owner,
           repo,

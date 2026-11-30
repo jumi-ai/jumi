@@ -24,6 +24,18 @@ function chain() {
   ];
 }
 
+/**
+ * Owner-repo lookup reporting no `<owner>/.jumi` repo (404) while still
+ * serving repository info: the owner file is missing, so these tests
+ * exercise repo-only behavior without breaking repo-info reads.
+ */
+async function noOwnerRepo(_owner: string, repo: string) {
+  if (repo === ".jumi") {
+    throw new Error("Gitea API GET https://example.invalid/api/v1/repos/o/.jumi → 404: not found");
+  }
+  return makeRepo();
+}
+
 describe("allowed_runners parsing", () => {
   test("absent means unrestricted", () => {
     expect(parseRepoSettingsText("automerge: true\n")).toEqual({
@@ -141,7 +153,7 @@ describe("narrowChainForRepo", () => {
 describe("resolveRepoChain", () => {
   test("missing file is unrestricted", async () => {
     const res = await resolveRepoChain({
-      api: { getRepoFile: async () => ({ found: false }) },
+      api: { getRepo: noOwnerRepo, getRepoFile: async () => ({ found: false }) },
       owner: "o",
       repo: "r",
       defaultBranch: "main",
@@ -153,7 +165,7 @@ describe("resolveRepoChain", () => {
 
   test("invalid file fails closed", async () => {
     const res = await resolveRepoChain({
-      api: { getRepoFile: async () => ({ found: true, content: "nope: 1\n" }) },
+      api: { getRepo: noOwnerRepo, getRepoFile: async () => ({ found: true, content: "nope: 1\n" }) },
       owner: "o",
       repo: "r",
       defaultBranch: "main",
@@ -166,7 +178,7 @@ describe("resolveRepoChain", () => {
 
   test("empty match fails closed with the settings reason", async () => {
     const res = await resolveRepoChain({
-      api: { getRepoFile: async () => ({ found: true, content: "allowed_runners: [nope]\n" }) },
+      api: { getRepo: noOwnerRepo, getRepoFile: async () => ({ found: true, content: "allowed_runners: [nope]\n" }) },
       owner: "o",
       repo: "r",
       defaultBranch: "main",
@@ -184,6 +196,7 @@ describe("resolveRepoChain", () => {
     await expect(
       resolveRepoChain({
         api: {
+          getRepo: noOwnerRepo,
           getRepoFile: async () => {
             throw new Error("GitHub API → 500");
           },
@@ -222,6 +235,7 @@ describe("review runner allow-list", () => {
     await withWorkspace(async (workspace) => {
       let ran = 0;
       const { api, statuses } = repoRunnersApi({
+        getRepo: noOwnerRepo,
         getRepoFile: async () => ({ found: true, content: "nope: 1\n" }),
       });
       const result = await reviewPullRequest({
@@ -254,6 +268,7 @@ describe("review runner allow-list", () => {
     await withWorkspace(async (workspace) => {
       let ran = 0;
       const { api, statuses } = repoRunnersApi({
+        getRepo: noOwnerRepo,
         getRepoFile: async () => ({ found: true, content: "allowed_runners: [nope]\n" }),
       });
       const result = await reviewPullRequest({
@@ -284,6 +299,7 @@ describe("review runner allow-list", () => {
     await withWorkspace(async (workspace) => {
       const seen: string[] = [];
       const { api } = repoRunnersApi({
+        getRepo: noOwnerRepo,
         getRepoFile: async () => ({ found: true, content: "allowed_runners: [opus]\n" }),
       });
       const result = await reviewPullRequest({
@@ -455,6 +471,7 @@ describe("worker runner allow-list", () => {
       let ran = 0;
       const { api } = repoRunnersApi({
         getPR: async () => makePR({ head: makeBranch({ ref: "feature", sha: "head1" }) }),
+        getRepo: noOwnerRepo,
         getRepoFile: async () => ({ found: true, content: "allowed_runners: [opus]\n" }),
         createCommitStatus: async (_o: string, _r: string, _s: string, status: CheckPayload) => {
           statuses.push(status);
@@ -510,6 +527,7 @@ describe("applyRepoChain fail-closed ordering", () => {
     let published = 0;
     const applied = await applyRepoChain({
       api: {
+        getRepo: noOwnerRepo,
         getRepoFile: async () => {
           throw new Error("GitHub API → 500");
         },
@@ -535,7 +553,7 @@ describe("applyRepoChain fail-closed ordering", () => {
     let published = 0;
     await expect(
       applyRepoChain({
-        api: { getRepoFile: async () => ({ found: true, content: "nope: 1\n" }) },
+        api: { getRepo: noOwnerRepo, getRepoFile: async () => ({ found: true, content: "nope: 1\n" }) },
         owner: "o",
         repo: "r",
         defaultBranch: "main",
@@ -554,6 +572,7 @@ describe("applyRepoChain fail-closed ordering", () => {
     await withWorkspace(async (workspace) => {
       let ran = 0;
       const { api } = repoRunnersApi({
+        getRepo: noOwnerRepo,
         getRepoFile: async () => ({ found: true, content: "nope: 1\n" }),
         createCommitStatus: async () => {
           throw new Error("status store unavailable");

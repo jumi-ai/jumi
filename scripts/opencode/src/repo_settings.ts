@@ -475,9 +475,7 @@ export async function loadRepoMode(
   return repoMode(settings);
 }
 
-export interface RepoModeRepoApi extends RepoSettingsFileApi {
-  getRepo?(owner: string, repo: string): Promise<{ default_branch: string }>;
-}
+export type RepoModeRepoApi = RepoSettingsFileApi;
 
 /**
  * Resolve the mode via the repository's default branch. Missing, invalid,

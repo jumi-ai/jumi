@@ -1138,7 +1138,12 @@ export async function inspectCi(opts: {
 export type CiGateResolverApi = CiApi &
   Partial<RequiredCiResolver> & {
     getRepoFile?(owner: string, repo: string, path: string, ref: string): Promise<{ found: boolean; content?: string }>;
-    getRepo?(owner: string, repo: string): Promise<{ default_branch?: string }>;
+    /**
+     * Owner-file branch lookup for `<owner>/.jumi`. Required whenever the
+     * settings file can be read: without it the read fails closed instead
+     * of silently skipping owner inheritance.
+     */
+    getRepo(owner: string, repo: string): Promise<{ default_branch?: string }>;
   };
 
 export interface CiGateResolution {

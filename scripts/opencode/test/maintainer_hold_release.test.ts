@@ -90,6 +90,11 @@ function releaseApi(opts: {
       : undefined;
   const bugSticky = body === undefined ? [] : [makeComment({ id: 38023, body, user: makeUser({ login: "jumi" }) })];
   return {
+    // No `<owner>/.jumi` repo (404): the owner file is missing, so these
+    // tests exercise repo-only settings.
+    getRepo: async () => {
+      throw new Error("Gitea API GET https://example.invalid/api/v1/repos/kirmanak/.jumi → 404: not found");
+    },
     getPR: async () => pr,
     listPullReviews: async () => [],
     listIssueComments: async () => (body === undefined ? sticky : bugSticky),

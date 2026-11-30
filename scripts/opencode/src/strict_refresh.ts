@@ -350,6 +350,8 @@ async function strictHolderPull(opts: {
 }
 
 async function strictIgnoreLabel(
+  // `getRepo` stays optional here; a settings read without it throws inside
+  // `resolveRepoPolicy` and falls back to the deployment label below.
   api: Partial<Pick<IssueApi, "getRepo" | "getRepoFile">>,
   owner: string,
   repo: string,
@@ -363,7 +365,9 @@ async function strictIgnoreLabel(
     const { fallbackPolicyDeployment, resolveRepoPolicy } = await import("./repo_policy.ts");
     if (typeof (api as { getRepoFile?: unknown }).getRepoFile === "function" && defaultBranch.trim()) {
       const repoPolicy = await resolveRepoPolicy(
-        { api, owner, repo, ref: defaultBranch },
+        // A read without `getRepo` throws inside and falls back to the
+        // deployment label via the catch below.
+        { api: api as never, owner, repo, ref: defaultBranch },
         fallbackPolicyDeployment({ ignoreConflictsLabel: deploymentLabel }),
         { onUnreadable: "fallback" }
       ).catch(() => undefined);
@@ -382,6 +386,9 @@ async function strictIgnoreLabel(
  * shared-waiter paths. Settings-unreadable fails closed (treated as left).
  */
 export async function isStrictRefreshLeftToAuthor(
+  // `getRepo` stays optional here because refresh callers thread broad forge
+  // slices; a settings read without it still fails closed at runtime
+  // (`loadRepoSettings` throws, and a throw resolves to left-to-author).
   api: Partial<Pick<IssueApi, "getRepo" | "listPullCommits" | "getRepoFile">> | undefined,
   owner: string,
   repo: string,
@@ -487,7 +494,9 @@ async function collectReadyStrictCandidates(opts: {
   owner: string;
   repo: string;
   policy: StrictRefreshPolicy;
-  api: Partial<Pick<IssueApi, "getRepo" | "getRepoFile" | "listPullCommits" | "getPR" | "listCommitStatuses" | "listCheckRuns">>;
+  api: Partial<
+    Pick<IssueApi, "getRepo" | "getRepoFile" | "listPullCommits" | "getPR" | "listCommitStatuses" | "listCheckRuns">
+  >;
   defaultBranch: string;
   baseBranch: string;
   requiredContexts?: string[];
@@ -876,7 +885,9 @@ async function releaseStaleStrictSlot(opts: {
   baseSha: string;
   pulls: Pull[];
   policy: StrictRefreshPolicy;
-  api: Partial<Pick<IssueApi, "getRepo" | "getRepoFile" | "listPullCommits" | "getPR" | "listCommitStatuses" | "listCheckRuns">>;
+  api: Partial<
+    Pick<IssueApi, "getRepo" | "getRepoFile" | "listPullCommits" | "getPR" | "listCommitStatuses" | "listCheckRuns">
+  >;
   defaultBranch: string;
   requiredContexts?: string[];
   nowMs?: number;
@@ -949,7 +960,9 @@ async function reconcileStrictSlotForCandidates(opts: {
   pulls: Pull[];
   ready: Pull[];
   policy: StrictRefreshPolicy;
-  api: Partial<Pick<IssueApi, "getRepo" | "getRepoFile" | "listPullCommits" | "getPR" | "listCommitStatuses" | "listCheckRuns">>;
+  api: Partial<
+    Pick<IssueApi, "getRepo" | "getRepoFile" | "listPullCommits" | "getPR" | "listCommitStatuses" | "listCheckRuns">
+  >;
   defaultBranch: string;
   cloneUrl: string;
   requiredContexts?: string[];
@@ -1240,7 +1253,13 @@ export async function shouldEnqueueStrictRefreshForPR(opts: {
     StrictBranchApi &
       Pick<
         IssueApi,
-        "getRepo" | "getRepoFile" | "listPullCommits" | "listOpenPulls" | "getPR" | "listCommitStatuses" | "listCheckRuns"
+        | "getRepo"
+        | "getRepoFile"
+        | "listPullCommits"
+        | "listOpenPulls"
+        | "getPR"
+        | "listCommitStatuses"
+        | "listCheckRuns"
       >
   > &
     Partial<{

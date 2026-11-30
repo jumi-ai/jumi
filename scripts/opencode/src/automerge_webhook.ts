@@ -1,5 +1,6 @@
 import { handleAutomergeLabelChange } from "./automerge.ts";
 import { automergeCauseId, requestAutomergeAdmission, settleAutomergeAdmission } from "./automerge_admission.ts";
+import type { AutomergeApi } from "./automerge_decision.ts";
 import type { AutomergeReconcileStore } from "./automerge_reconcile.ts";
 import { isJumiPrIdentity } from "./gitea_issues.ts";
 import { fallbackPolicyDeployment, resolveRepoPolicy } from "./repo_policy.ts";
@@ -15,7 +16,7 @@ export type AutomergeWebhookPolicy = WebhookPolicy & {
   forgeKind?: string;
 };
 
-type AutomergeWebhookApi = Partial<Parameters<typeof handleAutomergeLabelChange>[0]["api"]>;
+type AutomergeWebhookApi = Pick<AutomergeApi, "getRepo"> & Partial<Omit<AutomergeApi, "getRepo">>;
 
 interface ParsedLabelEvent {
   owner: string;

@@ -12,6 +12,18 @@ import { makeComment, makeIssue, makeIssueJob, makeJob, makePR, makeRepo, makeUs
 
 const UNKNOWN_KEY_FAILURE = '.jumi.yml is invalid: unknown key "bogus_key"';
 
+/**
+ * Owner-repo lookup reporting no `<owner>/.jumi` repo (404) while still
+ * serving repository info: the owner file is missing, so these tests
+ * exercise head-only behavior without breaking repo-info reads.
+ */
+async function repoInfoWithMissingOwnerRepo(_owner: string, repo: string) {
+  if (repo === ".jumi") {
+    throw new Error("Gitea API GET https://example.invalid/api/v1/repos/kirmanak/.jumi → 404: not found");
+  }
+  return makeRepo();
+}
+
 function reviewLeaseApi(overrides: Parameters<typeof makeReviewApi>[0] = {}) {
   const comments: string[] = [];
   const fake = makeReviewApi({
@@ -46,6 +58,7 @@ describe("invalid head .jumi.yml routes to follow-up (#915)", () => {
     // The strict check is unchanged: the head failure names the parser error.
     const failure = await invalidHeadSettingsFailure({
       api: {
+        getRepo: repoInfoWithMissingOwnerRepo,
         getRepoFile: async () => ({ found: true, content: "bogus_key: true\n" }),
       },
       owner: "kirmanak",
@@ -95,6 +108,7 @@ describe("invalid head .jumi.yml routes to follow-up (#915)", () => {
         getPRFiles: async () => [
           { filename: "src/app.ts", status: "modified" as const, additions: 1, deletions: 0, changes: 1 },
         ],
+        getRepo: repoInfoWithMissingOwnerRepo,
         getRepoFile: async () => {
           headReads++;
           return { found: true, content: "bogus_key: true\n" };
@@ -113,6 +127,7 @@ describe("invalid head .jumi.yml routes to follow-up (#915)", () => {
     // A head that still touches the file but parses cleanly also passes.
     const fixed = await invalidHeadSettingsFailure({
       api: {
+        getRepo: repoInfoWithMissingOwnerRepo,
         getRepoFile: async () => ({ found: true, content: "automerge: true\n" }),
       },
       owner: "kirmanak",
@@ -183,6 +198,9 @@ describe("invalid head .jumi.yml routes to follow-up (#915)", () => {
       base: { ...makePR().base, ref: "main" },
     } as unknown as Parameters<typeof buildFollowUpSnapshot>[0]["pr"];
     const api = {
+      // No `<owner>/.jumi` repo (404): the owner file is missing, so the
+      // snapshot checks the head file against repo-only settings.
+      getRepo: repoInfoWithMissingOwnerRepo,
       getRepoFile: async (_owner: string, _repo: string, _path: string, ref: string) => {
         if (ref === "headsha") return { found: true, content: "bogus_key: true\n" };
         return { found: false };

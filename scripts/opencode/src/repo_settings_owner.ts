@@ -306,7 +306,13 @@ export function isRepoUnreadableMergedLoad(load: RepoSettingsLoad): boolean {
 
 export interface RepoSettingsFileApi {
   getRepoFile?(owner: string, repo: string, path: string, ref: string): Promise<{ found: boolean; content?: string }>;
-  getRepo?(owner: string, repo: string): Promise<{ default_branch?: string }>;
+  /**
+   * Owner-file branch lookup for `<owner>/.jumi`. Required whenever the
+   * settings file can be read: without it the owner branch cannot be
+   * resolved, so the read fails closed instead of silently skipping owner
+   * inheritance (which would widen `trusted_senders` and drop union entries).
+   */
+  getRepo(owner: string, repo: string): Promise<{ default_branch?: string }>;
 }
 
 /**
@@ -315,18 +321,23 @@ export interface RepoSettingsFileApi {
  * a 404 from the owner-repo lookup), no default branch, or no file. A forge
  * error while resolving the owner branch or reading the owner file throws so
  * the caller fails closed instead of silently dropping owner inheritance. An
- * invalid owner file is reported by the caller via the merged error.
- * Production callers must supply `getRepo`: without it the owner branch
- * cannot be resolved and the owner file is skipped (missing).
+ * invalid owner file is reported by the caller via the merged error. A
+ * missing `getRepo` also throws: resolving the repository file without the
+ * owner branch lookup would silently disable owner inheritance (fail-open).
+ * Callers with no file API at all pass no `getRepoFile` and stay missing.
  */
 async function loadOwnerFileText(
   api: RepoSettingsFileApi,
   owner: string
 ): Promise<{ state: "missing" } | { state: "found"; text: string }> {
   const getFile = api.getRepoFile;
-  const getRepo = api.getRepo;
   if (typeof getFile !== "function") return { state: "missing" };
-  if (typeof getRepo !== "function") return { state: "missing" };
+  const getRepo = api.getRepo;
+  if (typeof getRepo !== "function") {
+    throw new Error(
+      `owner file "${OWNER_SETTINGS_PATH}" unreadable: RepoSettingsFileApi requires getRepo to resolve the "${owner}/${OWNER_SETTINGS_REPO}" default branch`
+    );
+  }
   let ownerRef: string | undefined;
   try {
     const info = await getRepo.call(api, owner, OWNER_SETTINGS_REPO);

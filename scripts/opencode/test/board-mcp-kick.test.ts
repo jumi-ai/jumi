@@ -90,6 +90,7 @@ async function seedBlockedImplement(store: MemoryReviewJobStore, reason = "block
 function blockedForge(labelCalls: string[]) {
   return {
     getPR: async () => ({ state: "closed", merged: false, head: { sha: "deadbeef" } }),
+    getRepo: async () => ({ default_branch: "main" }),
     closePullRequest: async () => ({}),
     reopenPullRequest: async () => ({}),
     addIssueLabel: async (_o: string, _r: string, _n: number, label: string) => {
@@ -105,6 +106,7 @@ function blockedForge(labelCalls: string[]) {
 function reopenForge(calls: string[]) {
   return {
     getPR: async () => ({ state: "closed", merged: false, head: { sha: "deadbeef" } }),
+    getRepo: async () => ({ default_branch: "main" }),
     closePullRequest: async () => {
       calls.push("close");
       return {};
@@ -517,6 +519,7 @@ describe("board MCP kick tool (#669)", () => {
         forwarded += 1;
         return { state: "closed", merged: false, head: { sha: "deadbeef" } };
       },
+      getRepo: async () => ({ default_branch: "main" }),
       closePullRequest: async () => {
         forwarded += 1;
         return {};

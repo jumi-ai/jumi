@@ -23,7 +23,8 @@ export type CiGateApi = Pick<
   "listCommitStatuses" | "listCheckRuns" | "listActionJobs" | "getActionJobLogs"
 > &
   Partial<RequiredCiResolver> &
-  Partial<Pick<CiGateResolverApi, "getRepoFile" | "getRepo">>;
+  Pick<CiGateResolverApi, "getRepo"> &
+  Partial<Pick<CiGateResolverApi, "getRepoFile">>;
 
 function gatePrefix(wait: string): string {
   return wait === "required" ? "CI gate" : `CI gate (wait=${wait})`;
