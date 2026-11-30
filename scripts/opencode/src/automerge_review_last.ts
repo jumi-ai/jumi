@@ -1,0 +1,95 @@
+import { isReviewLastTurnHolder } from "./strict_refresh_review_last.ts";
+
+/**
+ * Review-last turn gate for Jumi-owned forge auto-merge (issue #1100).
+ * Pure: `true` only when the durable slot names this PR's current head, so
+ * an earlier Jumi-owned schedule (parked or fallback review) can never let
+ * a waiting or stale head authorize merge. Fences late jobs and webhook
+ * deliveries: a later head or base change fails on old evidence. Forge
+ * protection, required CI, and approvals are preserved by the caller.
+ */
+export function reviewLastAllowsAutomerge(opts: {
+  slot: { prNumber: number; headSha: string; generation?: number } | undefined | null;
+  prNumber: number;
+  headSha: string;
+  expectedGeneration?: number;
+}): boolean {
+  if (!opts.headSha) return false;
+  return isReviewLastTurnHolder(opts.slot, opts.prNumber, opts.headSha, opts.expectedGeneration);
+}
+
+export function reviewLastTurnNote(prNumber: number): string {
+  return (
+    `Jumi did not schedule auto-merge on this pull request: it is waiting for its review-last turn ` +
+    `(#${prNumber} holds no active strict-refresh slot for this head). A person needs to merge once reviews and CI are green.`
+  );
+}
+
+export type ReviewLastSlotReader = {
+  getSlot(owner: string, repo: string, baseBranch: string): Promise<
+    { prNumber: number; headSha: string; generation?: number } | undefined
+  >;
+};
+
+type ReviewLastForgeApi = {
+  getBranch?: (owner: string, repo: string, branch: string) => Promise<{ strict?: unknown }>;
+  getPR?: (owner: string, repo: string, prNumber: number) => Promise<{ head?: { sha?: string } }>;
+};
+
+/**
+ * Decide whether the review-last turn gate applies and whether it passes.
+ * Fail-open when no slot store is supplied (legacy callers); fail-closed
+ * (no schedule) when the slot is missing, held by another PR, or names a
+ * different head, or when strictness is unreadable. Never throws.
+ */
+export async function reviewLastTurnCheck(opts: {
+  api: ReviewLastForgeApi;
+  slots: ReviewLastSlotReader | undefined;
+  owner: string;
+  repo: string;
+  gateBranch: string;
+  prNumber: number;
+  headSha?: string;
+}): Promise<{ applies: boolean; allowed: boolean }> {
+  if (!opts.slots) return { applies: false, allowed: true };
+  let strict = false;
+  try {
+    const getBranch = opts.api?.getBranch;
+    if (typeof getBranch === "function") {
+      const fetched = await (getBranch as (o: string, r: string, b: string) => Promise<{ strict?: unknown }>).call(
+        opts.api,
+        opts.owner,
+        opts.repo,
+        opts.gateBranch
+      );
+      strict = (fetched as { strict?: unknown })?.strict === true;
+    }
+  } catch {
+    strict = false;
+  }
+  if (!strict) return { applies: false, allowed: true };
+  let headSha = (opts.headSha ?? "").trim();
+  if (!headSha) {
+    try {
+      const getPR = opts.api?.getPR;
+      if (typeof getPR === "function") {
+        const pr = await (getPR as (o: string, r: string, n: number) => Promise<{ head?: { sha?: string } }>).call(
+          opts.api,
+          opts.owner,
+          opts.repo,
+          opts.prNumber
+        );
+        headSha = (pr?.head?.sha ?? "").trim();
+      }
+    } catch {
+      headSha = "";
+    }
+  }
+  let slot: { prNumber: number; headSha: string; generation?: number } | undefined;
+  try {
+    slot = await opts.slots.getSlot(opts.owner, opts.repo, opts.gateBranch);
+  } catch {
+    slot = undefined;
+  }
+  return { applies: true, allowed: reviewLastAllowsAutomerge({ slot, prNumber: opts.prNumber, headSha }) };
+}

@@ -179,6 +179,7 @@ export async function isReviewReadyForStrictRefresh(opts: {
   }
   return true;
 }
+
 export async function resolveStrictPolicy(
   api: Partial<StrictBranchApi> | undefined,
   owner: string,
@@ -494,6 +495,8 @@ async function collectReadyStrictCandidates(opts: {
   terminal?: { prNumber: number; headSha: string; baseSha: string };
   baseSha?: string;
   hasPendingFollowUp?: StrictPendingFollowUp;
+  /** Review-last mode (issue #1100): admit without Jumi's green verdict. Off preserves today's order. */
+  reviewLast?: boolean;
   log?: (message: string) => void;
 }): Promise<Pull[]> {
   const { pulls, owner, repo, policy, api, defaultBranch, baseBranch, requiredContexts, terminal, baseSha, log } = opts;
@@ -529,6 +532,7 @@ async function collectReadyStrictCandidates(opts: {
         continue;
       }
       if (
+        !opts.reviewLast &&
         !(await isReviewReadyForStrictRefresh({
           api,
           owner,
@@ -562,6 +566,7 @@ async function collectReadyStrictCandidates(opts: {
         continue;
       }
       if (
+        !opts.reviewLast &&
         !(await isReviewReadyForStrictRefresh({
           api,
           owner,
@@ -581,6 +586,7 @@ async function collectReadyStrictCandidates(opts: {
       continue;
     }
     if (
+      !opts.reviewLast &&
       !(await isReviewReadyForStrictRefresh({
         api,
         owner,
@@ -700,7 +706,8 @@ export async function shouldEnqueueStrictRefreshOnPush(
   log?: (message: string) => void,
   slots?: StrictRefreshSlotStore,
   nowMs?: number,
-  hasPendingFollowUp?: StrictPendingFollowUp
+  hasPendingFollowUp?: StrictPendingFollowUp,
+  reviewLast?: boolean
 ): Promise<{
   jobs: Array<Omit<IssueJob, "delivery" | "receivedAt"> & { mergeOnly: true; strictRefresh: true }>;
   reason?: string;
@@ -779,9 +786,12 @@ export async function shouldEnqueueStrictRefreshOnPush(
     terminal,
     baseSha: pushedBase,
     ...(hasPendingFollowUp ? { hasPendingFollowUp } : {}),
+    ...(reviewLast ? { reviewLast: true as const } : {}),
     log,
   });
-  const ready = gitea ? await keepGiteaBehind(api, readyRaw, owner, repo, log) : readyRaw;
+  // Review-last admits already-current heads too (no write when current),
+  // so the Gitea behind filter is skipped in that mode.
+  const ready = gitea && !reviewLast ? await keepGiteaBehind(api, readyRaw, owner, repo, log) : readyRaw;
   if (ready.length === 0) {
     // A holder that is now blocked or ineligible still needs releasing even
     // when no ready candidate remains: otherwise the queue stays stuck.
@@ -839,6 +849,7 @@ export async function shouldEnqueueStrictRefreshOnPush(
       cloneUrl: payload.repository.clone_url,
       requiredContexts,
       ...(hasPendingFollowUp ? { hasPendingFollowUp } : {}),
+      ...(reviewLast ? { reviewLast: true as const } : {}),
       nowMs: now,
       log,
     });
@@ -954,6 +965,7 @@ async function reconcileStrictSlotForCandidates(opts: {
   cloneUrl: string;
   requiredContexts?: string[];
   hasPendingFollowUp?: StrictPendingFollowUp;
+  reviewLast?: boolean;
   nowMs: number;
   log?: (message: string) => void;
 }): Promise<Pull | undefined> {
@@ -996,9 +1008,10 @@ async function reconcileStrictSlotForCandidates(opts: {
       terminal,
       baseSha,
       ...(opts.hasPendingFollowUp ? { hasPendingFollowUp: opts.hasPendingFollowUp } : {}),
+      ...(opts.reviewLast ? { reviewLast: true as const } : {}),
       log,
     });
-    const kept = gitea ? await keepGiteaBehind(api, rec, owner, repo, log) : rec;
+    const kept = gitea && !opts.reviewLast ? await keepGiteaBehind(api, rec, owner, repo, log) : rec;
     return kept.filter((pr) => !isStrictRefreshTerminalEvidence(pr.number, pr.head.sha, baseSha, terminal));
   };
   const admitFresh = async (selected: Pull): Promise<Pull | undefined> => {
@@ -1171,6 +1184,7 @@ async function reconcileStrictSlotForCandidates(opts: {
     );
   }
   if (
+    !opts.reviewLast &&
     !(await isReviewReadyForStrictRefresh({
       api,
       owner,
@@ -1183,6 +1197,8 @@ async function reconcileStrictSlotForCandidates(opts: {
     // The holder's head is not refreshable right now (review not green or
     // the fix loop still owns it). Keep the slot: a later review-green wake
     // or push re-reconciles instead of handing the slot to a newer PR.
+    // Review-last mode skips this gate: the review runs after the refresh,
+    // so admission must not wait for Jumi's own green verdict.
     return undefined;
   }
   const nb = baseSha || held.baseSha;
@@ -1256,6 +1272,7 @@ export async function shouldEnqueueStrictRefreshForPR(opts: {
   slots?: StrictRefreshSlotStore;
   nowMs?: number;
   hasPendingFollowUp?: StrictPendingFollowUp;
+  reviewLast?: boolean;
 }): Promise<(Omit<IssueJob, "delivery" | "receivedAt"> & { mergeOnly: true; strictRefresh: true }) | null> {
   const { owner, repo, policy, api } = opts;
   const gitea = isGiteaStrictForge(api, policy as { forgeKind?: string });
@@ -1305,8 +1322,12 @@ export async function shouldEnqueueStrictRefreshForPR(opts: {
       opts.log?.(`strict refresh #${pr.number} blocked (conflict or failing checks); skipping`);
       return null;
     }
-    const behind = await readGiteaBehindForPull(api, owner, repo, pr, opts.log);
-    if (!behind) return null;
+    // Review-last admits already-current heads (the worker skips the write
+    // when current and proceeds to required CI and the final review).
+    if (!opts.reviewLast) {
+      const behind = await readGiteaBehindForPull(api, owner, repo, pr, opts.log);
+      if (!behind) return null;
+    }
   }
   if (!isStrictRefreshCandidate(pr, owner, repo, policy.botUsername, policy)) return null;
   const baseBranch = pr.base?.ref?.trim() ? pr.base.ref.trim() : "";
@@ -1362,7 +1383,9 @@ export async function shouldEnqueueStrictRefreshForPR(opts: {
   if (!slots || typeof listOpenPulls !== "function") {
     // Legacy single-call path: the same review gate applies, so a caller
     // without a slot store cannot refresh a red or busy head either.
+    // Review-last mode skips the green verdict: the review runs last.
     if (
+      !opts.reviewLast &&
       !(await isReviewReadyForStrictRefresh({
         api,
         owner,
@@ -1444,9 +1467,10 @@ export async function shouldEnqueueStrictRefreshForPR(opts: {
     terminal,
     baseSha: effBase,
     ...(opts.hasPendingFollowUp ? { hasPendingFollowUp: opts.hasPendingFollowUp } : {}),
+    ...(opts.reviewLast ? { reviewLast: true as const } : {}),
     log: opts.log,
   });
-  const ready = gitea ? await keepGiteaBehind(api, readyRaw, owner, repo, opts.log) : readyRaw;
+  const ready = gitea && !opts.reviewLast ? await keepGiteaBehind(api, readyRaw, owner, repo, opts.log) : readyRaw;
   if (ready.length === 0) {
     try {
       await releaseStaleStrictSlot({
@@ -1489,6 +1513,7 @@ export async function shouldEnqueueStrictRefreshForPR(opts: {
         cloneUrl: opts.cloneUrl,
         requiredContexts,
         ...(opts.hasPendingFollowUp ? { hasPendingFollowUp: opts.hasPendingFollowUp } : {}),
+        ...(opts.reviewLast ? { reviewLast: true as const } : {}),
         nowMs: now,
         log: opts.log,
       });
@@ -1532,6 +1557,7 @@ export async function shouldEnqueueStrictRefreshForPR(opts: {
       cloneUrl: opts.cloneUrl,
       requiredContexts,
       ...(opts.hasPendingFollowUp ? { hasPendingFollowUp: opts.hasPendingFollowUp } : {}),
+      ...(opts.reviewLast ? { reviewLast: true as const } : {}),
       nowMs: now,
       log: opts.log,
     });
@@ -1586,6 +1612,8 @@ export async function shouldEnqueueStrictRefreshOnReviewGreen(opts: {
   slots?: StrictRefreshSlotStore;
   nowMs?: number;
   hasPendingFollowUp?: StrictPendingFollowUp;
+  /** Review-last mode (issue #1100): admit without behind/green preconditions. */
+  reviewLast?: boolean;
   /**
    * Caller-observed base branch for the defer path: when the fresh PR read
    * itself fails, the branch is otherwise unknown and no obligation can be
@@ -1646,7 +1674,9 @@ export async function shouldEnqueueStrictRefreshOnReviewGreen(opts: {
   }
   // Behind-ness is established, never guessed: GitHub's mergeable_state, or
   // Gitea's compare. Unknown or up-to-date means no wake.
-  if (gitea) {
+  // Review-last mode skips the behind precondition: an already-current
+  // eligible PR still earns its turn (no write when current).
+  if (!opts.reviewLast && gitea) {
     let behind = false;
     try {
       behind = await readGiteaBehindForPull(api, owner, repo, fresh, log);
@@ -1655,7 +1685,7 @@ export async function shouldEnqueueStrictRefreshOnReviewGreen(opts: {
       return defer(baseBranch);
     }
     if (!behind) return { job: null, deferred: false };
-  } else if (!isStrictRefreshBehind(fresh)) {
+  } else if (!opts.reviewLast && !isStrictRefreshBehind(fresh)) {
     return { job: null, deferred: false };
   }
   const { strict: strictness, requiredContexts } = await strictPolicyForBranch(
@@ -1694,15 +1724,20 @@ export async function shouldEnqueueStrictRefreshOnReviewGreen(opts: {
     log?.(`strict refresh #${fresh.number} blocked (conflict or failing checks); skipping review-green wake`);
     return { job: null, deferred: false };
   }
-  let green: StrictReviewGreen;
-  try {
-    green = await readStrictReviewGreen({ api, owner, repo, headSha: fresh.head.sha, ...(log ? { log } : {}) });
-  } catch (err) {
-    log?.(`strict refresh review-green verdict lookup failed: ${errorMessage(err)}`);
-    return defer(baseBranch);
+  // Review-last mode never waits for Jumi's own verdict before refresh:
+  // the final review runs after the update and its required CI. Preserve
+  // today's order when the option is off.
+  if (!opts.reviewLast) {
+    let green: StrictReviewGreen;
+    try {
+      green = await readStrictReviewGreen({ api, owner, repo, headSha: fresh.head.sha, ...(log ? { log } : {}) });
+    } catch (err) {
+      log?.(`strict refresh review-green verdict lookup failed: ${errorMessage(err)}`);
+      return defer(baseBranch);
+    }
+    if (green === "unknown") return defer(baseBranch);
+    if (green !== "green") return { job: null, deferred: false };
   }
-  if (green === "unknown") return defer(baseBranch);
-  if (green !== "green") return { job: null, deferred: false };
   if (opts.hasPendingFollowUp) {
     let pending = false;
     try {
@@ -1731,6 +1766,7 @@ export async function shouldEnqueueStrictRefreshOnReviewGreen(opts: {
       ...(opts.slots ? { slots: opts.slots } : {}),
       nowMs: now,
       ...(opts.hasPendingFollowUp ? { hasPendingFollowUp: opts.hasPendingFollowUp } : {}),
+      ...(opts.reviewLast ? { reviewLast: true as const } : {}),
     });
   } catch (err) {
     log?.(`strict refresh review-green reconcile failed: ${errorMessage(err)}`);
@@ -1781,6 +1817,7 @@ export async function enqueueStrictRefreshForGreenReview(opts: {
   sender?: string;
   defaultBranch?: string;
   cloneUrl?: string;
+  reviewLast?: boolean;
   log?: (message: string) => void;
   nowMs?: number;
   enqueue: (job: IssueJob) => Promise<{ queued: boolean; key: string }> | { queued: boolean; key: string };
@@ -1878,6 +1915,7 @@ export async function enqueueStrictRefreshForGreenReview(opts: {
       ...(opts.slots ? { slots: opts.slots } : {}),
       nowMs: now,
       ...(hasPendingFollowUp ? { hasPendingFollowUp } : {}),
+      ...(opts.reviewLast ? { reviewLast: true as const } : {}),
     });
     if (woken.job) {
       const receivedAt = new Date(now).toISOString();
@@ -1943,6 +1981,8 @@ export async function recheckStrictRefreshEligibility(opts: {
   policy?: { botUsername: string; isPickedUp?: (issue: { assignee?: unknown; assignees?: unknown }) => boolean };
   ignoreConflictsLabel?: string;
   defaultBranch?: string;
+  /** Review-last mode (issue #1100): skip behind/green preconditions; the worker skips the write when current. */
+  reviewLast?: boolean;
   log?: (message: string) => void;
 }): Promise<{ fresh?: Pull; skipReason: string | null }> {
   let fresh: Pull | undefined;
@@ -1994,10 +2034,15 @@ export async function recheckStrictRefreshEligibility(opts: {
     ) {
       return { fresh: enriched, skipReason: "strict refresh: left to author (ignore-conflicts)" };
     }
-    const behind = await readGiteaBehindForPull(opts.api, opts.owner, opts.repo, enriched, opts.log);
-    if (!behind) {
-      return { fresh: enriched, skipReason: "strict refresh: not behind" };
+    // Review-last admits already-current heads: the worker skips the write
+    // when current and proceeds to required CI and the final review.
+    if (!opts.reviewLast) {
+      const behind = await readGiteaBehindForPull(opts.api, opts.owner, opts.repo, enriched, opts.log);
+      if (!behind) {
+        return { fresh: enriched, skipReason: "strict refresh: not behind" };
+      }
     }
+    if (opts.reviewLast) return { fresh: enriched, skipReason: null };
     const green = await readStrictReviewGreen({
       api: opts.api,
       owner: opts.owner,
@@ -2046,6 +2091,9 @@ export async function recheckStrictRefreshEligibility(opts: {
   ) {
     return { fresh, skipReason: "strict refresh: left to author (ignore-conflicts)" };
   }
+  // Review-last defers the green verdict until after the refresh: the final
+  // review runs last, so the pre-write recheck must not gate on it.
+  if (opts.reviewLast) return { fresh, skipReason: null };
   const green = await readStrictReviewGreen({
     api: opts.api,
     owner: opts.owner,

@@ -45,6 +45,7 @@ function validLoad(overrides?: { trustedSenders?: string[]; additionalTrustedSen
     reviewDrafts: false,
     reviewBudget: {},
     strictBranchRefresh: false,
+        reviewLast: false,
     reviewCarry: true,
     workerReviewRules: true,
     retitleAdoptedPrs: true,
