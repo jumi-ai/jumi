@@ -941,8 +941,9 @@ describe("automerge repository settings file", () => {
       api.calls.push("getPRFiles");
       return [{ filename: "generated/bundle.js", status: "modified", additions: 10, deletions: 2, changes: 12 }];
     };
-    api.getRepoFile = async () => {
+    api.getRepoFile = async (_o: string, r: string) => {
       api.calls.push("getRepoFile");
+      if (r === ".jumi") return { found: false };
       return { found: true, content: 'automerge: true\nreview_exclude:\n  - "**/generated/**"\n' };
     };
     const result = await scheduleAutomergeForPr(scheduleInput(api));
@@ -960,8 +961,9 @@ describe("automerge repository settings file", () => {
       api.calls.push("getPRFiles");
       return [{ filename: "src/app.ts", status: "modified", additions: 10, deletions: 2, changes: 12 }];
     };
-    api.getRepoFile = async () => {
+    api.getRepoFile = async (_o: string, r: string) => {
       api.calls.push("getRepoFile");
+      if (r === ".jumi") return { found: false };
       return { found: true, content: 'automerge: true\nreview_exclude:\n  - "**/generated/**"\n' };
     };
     api.scheduleAutoMerge = async (_o: string, _r: string, _n: number, opts?: { mergeMethod?: string }) => {
@@ -1061,8 +1063,9 @@ describe("automerge settings after push", () => {
         allowSquashMerge: true,
       };
     };
-    api.getRepoFile = async () => {
+    api.getRepoFile = async (_o: string, r: string) => {
       api.calls.push("getRepoFile");
+      if (r === ".jumi") return { found: false };
       return { found: true, content: 'automerge: true\nreview_exclude:\n  - "pnpm-lock.yaml"\n' };
     };
     await ensureAutomergeAfterPush(restoreInput(api));
@@ -1097,8 +1100,9 @@ describe("automerge settings after push", () => {
         allowSquashMerge: true,
       };
     };
-    api.getRepoFile = async () => {
+    api.getRepoFile = async (_o: string, r: string) => {
       api.calls.push("getRepoFile");
+      if (r === ".jumi") return { found: false };
       return { found: true, content: 'automerge: true\nreview_exclude:\n  - "**/generated/**"\n' };
     };
     api.scheduleAutoMerge = async () => {

@@ -260,6 +260,46 @@ describe("owner inheritance registry", () => {
     expect(failure).toContain("repository file");
   });
 
+  test("identical owner and repository texts still merge as (owner, repo)", async () => {
+    const distinctApi = {
+      getRepo: async () => ({ default_branch: "main" }),
+      getRepoFile: async (_o: string, r: string) => {
+        if (r === ".jumi") return { found: true, content: "automerge: true\n" };
+        return { found: true, content: "branch_prefix: repox\n" };
+      },
+    };
+    const distinct = await loadRepoSettings(distinctApi as any, "o", "r", "main");
+    expect(distinct.state).toBe("valid");
+    if (distinct.state === "valid") {
+      expect(distinct.automerge).toBe(true);
+      expect(distinct.branchPrefix).toBe("repox");
+    }
+    const same = "automerge: true\nbranch_prefix: repox\n";
+    const identicalApi = {
+      getRepo: async () => ({ default_branch: "main" }),
+      getRepoFile: async () => ({ found: true, content: same }),
+    };
+    const identical = await loadRepoSettings(identicalApi as any, "o", "r", "main");
+    expect(identical.state).toBe("valid");
+    if (identical.state === "valid") {
+      expect(identical.automerge).toBe(true);
+      expect(identical.branchPrefix).toBe("repox");
+    }
+  });
+
+  test("identical owner and repository texts do not skip owner repo-only validation", async () => {
+    const text = "setup:\n  run: make\n";
+    const api = {
+      getRepo: async () => ({ default_branch: "main" }),
+      getRepoFile: async () => ({ found: true, content: text }),
+    };
+    const load = await loadRepoSettings(api as any, "o", "r", "main");
+    expect(load.state).toBe("invalid");
+    if (load.state === "invalid") expect(load.error).toContain("owner file");
+    const merged = parseAndMergeOwnerRepoTexts(text, text);
+    expect(merged.ok).toBe(false);
+  });
+
   test("unreadable repository file keeps safeguards against contrary owner values", async () => {
     const api = {
       getRepo: async (_o: string, r: string) => ({ default_branch: "main" }),

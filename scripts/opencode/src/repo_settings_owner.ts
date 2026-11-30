@@ -402,11 +402,10 @@ export async function loadRepoSettings(
   // repository file, so there is no separate owner file to merge.
   const isOwnerRepo = repo === OWNER_SETTINGS_REPO;
   const ownerFile = isOwnerRepo ? { state: "missing" as const } : await loadOwnerFileText(api, owner);
-  let ownerText = ownerFile.state === "found" ? ownerFile.text : undefined;
-  // Identical owner and repository texts merge to the repository result, so
-  // skip the owner read result when they match (also keeps test fakes that
-  // return the same content for every repo on their previous behaviour).
-  if (ownerText !== undefined && !repoMissing && ownerText === repoText) ownerText = undefined;
+  // Identical owner and repository texts still merge as (owner, repo): the
+  // owner file must be validated even when its text matches the repository
+  // file (a repo-only key is forbidden in the owner file either way).
+  const ownerText = ownerFile.state === "found" ? ownerFile.text : undefined;
   if (repoMissing && ownerText === undefined) return { state: "missing" };
   const merged = parseAndMergeOwnerRepoTexts(ownerText, repoMissing ? undefined : (repoText as string));
   if (!merged.ok) return { state: "invalid", error: merged.error };
