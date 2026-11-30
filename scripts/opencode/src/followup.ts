@@ -99,6 +99,7 @@ import {
 import { gateShipAfterOpenCode, jobWithIssue, type ShipGate, snapshotFromJob } from "./issue_recheck.ts";
 import { confirmMergeOnlyProvenance } from "./merge_provenance.ts";
 import { loadOwnerLoginLists } from "./owner_login_lists.ts";
+import { resolveEffectiveTrustedSenderLogins } from "./owner_trust.ts";
 import { senderCanSteer, trustedPushLogins, withIssueAuthorPermission } from "./permissions.ts";
 import type { Comment, InlineComment, Pull, PullReview } from "./ports.ts";
 import { type PersistedPrClosing, parsePersistedPrClosing, type RemainingItem } from "./pr_closing.ts";
@@ -121,7 +122,6 @@ import {
   effectiveBlockingQuestionAuthors,
   effectiveFollowupIgnoreLogins,
   effectiveFollowupRounds,
-  effectiveTrustedSenderLogins,
   failOpenLoadFromSnapshot,
   headSettingsFollowUpFeedback,
   isAutoRerunFlakesEnabled,
@@ -1388,7 +1388,13 @@ export async function needsFollowUp(opts: {
     failOpen,
     ownerLists.followupIgnoreLogins
   );
-  const effectiveTrusted = effectiveTrustedSenderLogins(opts.trustedSenderLogins, failOpen);
+  const effectiveTrusted = await resolveEffectiveTrustedSenderLogins(
+    opts.api as never,
+    opts.owner,
+    opts.repo,
+    opts.trustedSenderLogins,
+    failOpen
+  );
   if (state.round >= effectiveMax) return false;
   const items = await collectFollowUpItems(
     opts.api,
@@ -2148,9 +2154,14 @@ export async function implementFollowUp(
     failOpenUpFront,
     ownerListsUpFront.followupIgnoreLogins
   );
-  const effectiveTrustedUpFront = effectiveTrustedSenderLogins(opts.trustedSenderLogins, failOpenUpFront, {
-    log,
-  });
+  const effectiveTrustedUpFront = await resolveEffectiveTrustedSenderLogins(
+    opts.api as never,
+    opts.job.owner,
+    opts.job.repo,
+    opts.trustedSenderLogins,
+    failOpenUpFront,
+    log
+  );
   const timeoutMs = opts.timeoutMs ?? FOLLOWUP_TIMEOUT_MS;
   const conflictTimeoutMs = opts.conflictTimeoutMs ?? CONFLICT_TIMEOUT_MS;
   const followupVerifyEnabled = (opts as { verifyEnabled?: boolean }).verifyEnabled ?? true;

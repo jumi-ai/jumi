@@ -82,7 +82,6 @@ import {
   compileReviewExcludePatterns,
   effectiveReviewBudget,
   effectiveSuggestionCap,
-  effectiveTrustedSenderLogins,
   isMaintainerQuestionsHoldEnabled,
   isReviewCarryEnabled,
   isReviewDraftsEnabled,
@@ -1718,6 +1717,7 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
   let blockingQuestionAuthors = opts.blockingQuestionAuthors;
   let suggestionCap = MAX_SUGGESTION_FINDINGS;
   let settingsForHold: RepoSettingsLoad | undefined;
+  let holdTrusted: readonly string[] | undefined;
   try {
     const repoInfo = await forgeApi.getRepo(opts.owner, opts.repo);
     const defaultBranch = repoInfo.default_branch?.trim() ? repoInfo.default_branch : "";
@@ -1732,13 +1732,13 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
         { ownerLogins: ownerLists.blockingQuestionAuthors, log }
       );
       try {
-        const settingsLoad = (
-          await resolveRepoPolicy(
-            { api: forgeApi, owner: opts.owner, repo: opts.repo, ref: defaultBranch },
-            fallbackPolicyDeployment(),
-            { onUnreadable: "throw" }
-          )
-        ).load;
+        const holdPolicy = await resolveRepoPolicy(
+          { api: forgeApi, owner: opts.owner, repo: opts.repo, ref: defaultBranch },
+          fallbackPolicyDeployment({ trustedSenderLogins: opts.trustedSenderLogins }),
+          { onUnreadable: "throw" }
+        );
+        const settingsLoad = holdPolicy.load;
+        holdTrusted = holdPolicy.trustedSenderLogins;
         settingsForHold = settingsLoad;
         if (settingsLoad.state === "valid") {
           suggestionCap = effectiveSuggestionCap(settingsLoad, MAX_SUGGESTION_FINDINGS);
@@ -2165,7 +2165,7 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
       const hasAuto = hasAutomergeLabel(prLabels, names.automergeLabel);
       if (!hasNo) {
         if (hasAuto) {
-          const effectiveTrusted = effectiveTrustedSenderLogins(opts.trustedSenderLogins, settingsForHold);
+          const effectiveTrusted = holdTrusted;
           const closerForLabel = extractWorkingIssueNumber(pr) ?? pr.number;
           const verdict = await isAutomergeLabelAdmitted({
             api: forgeApi,
