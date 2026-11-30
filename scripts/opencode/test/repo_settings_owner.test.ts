@@ -518,6 +518,14 @@ describe("owner inheritance registry", () => {
     // Fallback readers deny instead of widening access by dropping owner entries.
     expect(await settings.loadRepoMode(api as any, "o", "r", "main")).toBe("off");
     expect(await settings.loadEffectiveTrustedSenderLogins(api as any, "o", "r", "main", ["alice"])).toEqual([]);
+    const trust = await import("../src/owner_trust.ts");
+    expect(await trust.loadEffectiveTrustedSenderLogins(api as any, "o", "r", "main", ["alice"])).toEqual([]);
+    expect(
+      await trust.resolveEffectiveTrustedSenderLogins(api as any, "o", "r", ["alice"], {
+        state: "invalid",
+        error: 'owner file ".jumi.yml" is invalid: boom',
+      } as any)
+    ).toEqual([]);
     const { fallbackPolicyDeployment, resolveRepoPolicy } = await import("../src/repo_policy.ts");
     const policy = await resolveRepoPolicy(
       { api: api as any, owner: "o", repo: "r", ref: "main" },

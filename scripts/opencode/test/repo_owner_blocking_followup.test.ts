@@ -24,7 +24,11 @@ const DEPENDABOT = "dependabot[bot]";
 
 function repoApi(content: string | undefined, opts?: { throw?: Error }) {
   return makeReviewApi({
-    getRepoFile: async () => {
+    getRepoFile: async (_owner: string, repo: string) => {
+      // A repository-only throw: the owner file (`jumi-config`) is missing so the
+      // read fails open to deployer plus owner lists instead of surfacing an
+      // owner lookup error (which denies/rethrows).
+      if (repo === OWNER_CONFIG_REPO) return { found: false };
       if (opts?.throw) throw opts.throw;
       if (content === undefined) return { found: false };
       return { found: true, content };

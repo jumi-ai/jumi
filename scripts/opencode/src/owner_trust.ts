@@ -2,6 +2,7 @@ import { isNotFoundError } from "./forge_errors.ts";
 import { OWNER_CONFIG_REPO, OWNER_SETTINGS_PATH, parseOwnerSettingsText } from "./owner_settings.ts";
 import {
   effectiveTrustedSenderLogins,
+  isOwnerFileUnreadableError,
   loadRepoSettings,
   type RepoSettingsFileApi,
   type RepoSettingsLoad,
@@ -107,6 +108,9 @@ export async function resolveEffectiveTrustedSenderLogins(
   repoSettings: RepoSettingsLoad,
   log?: (message: string) => void
 ): Promise<readonly string[] | undefined> {
+  // An invalid result that names the owner file denies (`[]`, no eligible senders)
+  // so one owner typo or owner/repo collision never widens access.
+  if (repoSettings.state === "invalid" && repoSettings.error.includes("owner file")) return [];
   if (repoSettings.state === "valid" && repoSettings.trustedSenders !== undefined) {
     return effectiveTrustedSenderLogins(deployerLogins, repoSettings, { log });
   }
@@ -143,11 +147,19 @@ export async function loadEffectiveTrustedSenderLogins(
     settings = await loadRepoSettings(api, owner, repo, defaultBranch);
   } catch (err) {
     log?.(`trusted sender settings unreadable for ${owner}/${repo}@${defaultBranch}: ${errorMessage(err)}`);
+    // Owner-file lookup error (forge error resolving/reading `<owner>/jumi-config`,
+    // not a 404) denies (`[]`, no eligible senders) so a 500/429 never widens
+    // access by dropping owner narrowing. Other unreadable files fall back to
+    // the deployer plus owner lists.
+    if (isOwnerFileUnreadableError(err)) return [];
     const ownerTrusted = await loadOwnerTrustedSenders(api, owner, log);
     return effectiveTrustedSenderLoginsWithOwner(deployerLogins, { state: "missing" }, ownerTrusted);
   }
   if (settings.state === "invalid") {
     log?.(`trusted sender settings invalid for ${owner}/${repo}@${defaultBranch}: ${settings.error}`);
+    // An invalid result that names the owner file (merged owner/repo collision
+    // or owner error with no repository file) denies instead of falling back.
+    if (settings.error.includes("owner file")) return [];
     const ownerTrusted = await loadOwnerTrustedSenders(api, owner, log);
     return effectiveTrustedSenderLoginsWithOwner(deployerLogins, { state: "missing" }, ownerTrusted, log);
   }
