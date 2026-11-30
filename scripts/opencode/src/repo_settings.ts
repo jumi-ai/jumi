@@ -18,6 +18,7 @@
 
 import { logDiagnostic } from "./diagnostics.ts";
 import { isNotFoundError } from "./forge_errors.ts";
+import { isPiHarnessMode } from "./harness_mode.ts";
 import { additionalTrustedSendersSetting } from "./repo_settings_keys/additional_trusted_senders.ts";
 import { allowedRunnersSetting } from "./repo_settings_keys/allowed_runners.ts";
 import { autoRerunFlakesSetting } from "./repo_settings_keys/auto_rerun_flakes.ts";
@@ -489,9 +490,16 @@ export function isStrictBranchRefreshEnabled(load: RepoSettingsLoad): boolean {
  * valid default-branch file sets `review_last: true`. Missing, invalid, or
  * unreadable files behave as `false`: an unknown setting or unreadable
  * protection never authorizes merge. No deployer setting; read from the
- * default branch only, never from a PR head.
+ * default branch only, never from a PR head. Pi-harness deployments resolve
+ * to off in code (#1095): Pi workers cannot run the guarded merge-only
+ * branch update yet, so the ordinary path applies there. Injectable `env`
+ * keeps tests hermetic; defaults to the process environment.
  */
-export function isReviewLastEnabled(load: RepoSettingsLoad): boolean {
+export function isReviewLastEnabled(
+  load: RepoSettingsLoad,
+  env: Record<string, string | undefined> = process.env
+): boolean {
+  if (isPiHarnessMode(env)) return false;
   if (load.state !== "valid") return false;
   return (load as { reviewLast?: boolean }).reviewLast === true;
 }

@@ -1,4 +1,5 @@
 import type { IssueApi } from "./gitea_issues.ts";
+import { isPiHarnessMode } from "./harness_mode.ts";
 import { errorMessage } from "./util/error.ts";
 
 /**
@@ -28,8 +29,13 @@ export async function effectiveReviewLast(
   owner: string,
   repo: string,
   defaultBranch: string | undefined,
-  log?: (message: string) => void
+  log?: (message: string) => void,
+  env?: Record<string, string | undefined>
 ): Promise<boolean> {
+  // Pi fence (issue #1100): Pi workers cannot run the guarded merge-only
+  // branch update yet (#1095), so the opt-in resolves to off in code on Pi
+  // even when a caller already resolved `true`. Ordinary path preserved.
+  if (isPiHarnessMode(env)) return false;
   if (explicit === true) return true;
   if (explicit === false) return false;
   let ref = (defaultBranch ?? "").trim();
@@ -63,7 +69,10 @@ export async function resolveReviewLastEnabled(opts: {
   repo: string;
   defaultBranch: string;
   log?: (message: string) => void;
+  env?: Record<string, string | undefined>;
 }): Promise<boolean> {
+  // Pi fence (issue #1100): enforced in code, not just docs. See above.
+  if (isPiHarnessMode(opts.env)) return false;
   const ref = (opts.defaultBranch ?? "").trim();
   const getRepoFile = opts.api?.getRepoFile;
   if (!ref || typeof getRepoFile !== "function") return false;
@@ -88,8 +97,10 @@ export function isReviewLastTurnHolder(
   if (!slot) return false;
   if (slot.prNumber !== prNumber) return false;
   if ((slot.headSha ?? "").toLowerCase() !== (headSha ?? "").toLowerCase()) return false;
-  if (expectedGeneration !== undefined && slot.generation !== undefined && slot.generation !== expectedGeneration)
-    return false;
+  // Fail closed like every other turn fence (`releaseStrictSlotForTerminalJob`,
+  // `releaseIfHolder`, queue `release`/`releaseIfHolder`): an unknown stored
+  // generation never proves the expected turn is held.
+  if (expectedGeneration !== undefined && (slot.generation ?? 0) !== expectedGeneration) return false;
   return true;
 }
 

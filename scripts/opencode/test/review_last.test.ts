@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { reviewLastAllowsAutomerge } from "../src/automerge.ts";
 import { reviewLastTurnBlocked, reviewLastTurnCheck } from "../src/automerge_review_last.ts";
 import type { Check, Pull } from "../src/ports.ts";
-import { isReviewLastEnabled } from "../src/repo_settings.ts";
+import { isReviewLastEnabled, parseRepoSettingsText } from "../src/repo_settings.ts";
 import {
   recheckStrictRefreshEligibility,
   shouldEnqueueStrictRefreshForPR,
@@ -12,6 +12,7 @@ import {
 import { MemoryStrictRefreshSlotStore } from "../src/strict_refresh_queue.ts";
 import {
   classifyReviewLastYield,
+  effectiveReviewLast,
   isReviewLastTurnHolder,
   isReviewLastYieldTerminal,
   resolveReviewLastEnabled,
@@ -522,5 +523,61 @@ describe("review-last turn gate without a slot store", () => {
     } as never;
     expect(await reviewLastTurnBlocked({ ...gate, api: countingApi, enabled: false })).toBe(false);
     expect(reads).toBe(0);
+  });
+});
+
+describe("review-last generation fence and Pi gate", () => {
+  test("a generation-less slot never proves an expected generation", () => {
+    const slot = { prNumber: 100, headSha: "HEAD-100" };
+    // Fail closed: unknown stored generation cannot authorize the turn.
+    expect(isReviewLastTurnHolder(slot, 100, "head-100", 1)).toBe(false);
+    expect(isReviewLastTurnHolder({ ...slot, generation: 1 }, 100, "head-100", 1)).toBe(true);
+    expect(isReviewLastTurnHolder({ ...slot, generation: 2 }, 100, "head-100", 1)).toBe(false);
+    // Without an expected generation the holder check still names PR+head.
+    expect(isReviewLastTurnHolder(slot, 100, "head-100")).toBe(true);
+  });
+
+  test("Pi deployments resolve the opt-in to off in code", async () => {
+    const pi = { JUMI_HARNESS_MODE: "pi" };
+    const legacy = { JUMI_HARNESS_MODE: "" };
+    const file = { getRepoFile: async () => ({ found: true, content: "review_last: true\n" }) } as never;
+    expect(
+      await resolveReviewLastEnabled({ api: file, owner: "o", repo: "r", defaultBranch: "main", env: pi })
+    ).toBe(false);
+    expect(
+      await resolveReviewLastEnabled({ api: file, owner: "o", repo: "r", defaultBranch: "main", env: legacy })
+    ).toBe(true);
+    expect(await effectiveReviewLast(true, file, "o", "r", "main", undefined, pi)).toBe(false);
+    expect(await effectiveReviewLast(true, file, "o", "r", "main", undefined, legacy)).toBe(true);
+    const parsed = parseRepoSettingsText("review_last: true\n");
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(isReviewLastEnabled({ state: "valid", ...parsed.settings }, pi)).toBe(false);
+    expect(isReviewLastEnabled({ state: "valid", ...parsed.settings }, legacy)).toBe(true);
+  });
+
+  test("Pi admission keeps the ordinary path even when review-last is requested", async () => {
+    const previous = process.env.JUMI_HARNESS_MODE;
+    process.env.JUMI_HARNESS_MODE = "pi";
+    try {
+      const pulls = [basePull(110)];
+      const api = githubApi({ pulls, statuses: {} });
+      const slots = new MemoryStrictRefreshSlotStore();
+      const { jobs } = await shouldEnqueueStrictRefreshOnPush(
+        pushPayload(),
+        githubPolicy,
+        api,
+        undefined,
+        slots,
+        1_000,
+        undefined,
+        true
+      );
+      expect(jobs).toHaveLength(0);
+      expect(await slots.getSlot("o", "r", "main")).toBeUndefined();
+    } finally {
+      if (previous === undefined) delete process.env.JUMI_HARNESS_MODE;
+      else process.env.JUMI_HARNESS_MODE = previous;
+    }
   });
 });
