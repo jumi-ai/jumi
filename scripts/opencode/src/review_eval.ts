@@ -373,6 +373,68 @@ function findingInAnchors(finding: { path?: string; line?: number }, anchors: Re
 }
 
 /**
+ * Deterministic defect-text match for the `missing-await` fixture.
+ *
+ * The generic `mustContain` check requires the literal token `unhandled`,
+ * which rejects correct findings that describe the same consequence as
+ * "lost" or as "never reaches the caller" (nightly #7). A passing finding
+ * must carry the complete explanation in one finding: it names the dropped
+ * `send` promises (forEach/discarded without awaiting or returning) and the
+ * concrete consequence for a `send` rejection (unhandled, lost, or never
+ * reaching/propagating to the caller). The negation in the propagation
+ * branch keeps an affirmative "reaches the caller" finding failing.
+ * Scoped to `missing-await`; every other fixture keeps the `mustContain`
+ * check. Matching is substring-based and case-insensitive.
+ */
+export function matchesMissingAwaitDefectText(lowerText: string): boolean {
+  const text = lowerText.toLowerCase();
+  if (!text.includes("send")) return false;
+  const dropped =
+    text.includes("foreach") ||
+    text.includes("await") ||
+    text.includes("return") ||
+    text.includes("promise") ||
+    text.includes("discard") ||
+    text.includes("fire-and-forget") ||
+    text.includes("fire and forget");
+  if (!dropped) return false;
+  if (text.includes("unhandled")) return true;
+  if (!text.includes("reject")) return false;
+  if (text.includes("lost")) return true;
+  const neverReaches = [
+    "never reach",
+    "not reach",
+    "n't reach",
+    "never propagat",
+    "not propagat",
+    "n't propagat",
+    "fail to propagat",
+    "fails to propagat",
+    "failed to propagat",
+    "failure to propagat",
+    "caller never",
+    "never see",
+    "not see",
+    "n't see",
+  ];
+  return neverReaches.some((token) => text.includes(token));
+}
+
+/**
+ * Defect-text predicate shared by the legacy and Pi grading paths.
+ * `missing-await` uses the incident-tolerant matcher above; all other
+ * fixtures keep the exact `mustContain` token check.
+ */
+export function reviewDefectTextMatches(
+  fixture: Pick<LoadedReviewEvalFixture, "name" | "mustContain">,
+  finding: Pick<ReviewMcpFindingRecord, "title" | "body">
+): boolean {
+  const text = `${finding.title ?? ""}\n${finding.body ?? ""}`.toLowerCase();
+  if (fixture.name === "missing-await") return matchesMissingAwaitDefectText(text);
+  return fixture.mustContain.every((token) => text.includes(token.toLowerCase()));
+}
+
+/**
  * Every question that mentions a maintainer must publish as a maintainer
  * hold: the store counts it as `maintainerQuestion`. Checked against the
  * store with the same predicate production publishes from, so a non-question
@@ -730,10 +792,7 @@ export async function runReviewEvalCase(opts: RunReviewEvalCaseOptions): Promise
         const blocking = findings.filter((finding) => finding.severity === "bug" || finding.severity === "risk");
         const anchored = blocking.filter((finding) => findingInAnchors(finding, opts.fixture.anchors));
         if (anchored.length === 0) failedAssertions.push("defect-anchor");
-        const named = anchored.filter((finding) => {
-          const text = `${finding.title ?? ""}\n${finding.body ?? ""}`.toLowerCase();
-          return opts.fixture.mustContain.every((token) => text.includes(token.toLowerCase()));
-        });
+        const named = anchored.filter((finding) => reviewDefectTextMatches(opts.fixture, finding));
         if (named.length === 0) failedAssertions.push("defect-text");
       } else {
         if (reviewState !== "success") failedAssertions.push("repaired-verdict");
@@ -1146,10 +1205,7 @@ export async function runReviewEvalCasePi(opts: RunReviewEvalCaseOptions): Promi
         const blocking = findings.filter((finding) => finding.severity === "bug" || finding.severity === "risk");
         const anchored = blocking.filter((finding) => findingInAnchors(finding, opts.fixture.anchors));
         if (anchored.length === 0) failedAssertions.push("defect-anchor");
-        const named = anchored.filter((finding) => {
-          const text = `${finding.title ?? ""}\n${finding.body ?? ""}`.toLowerCase();
-          return opts.fixture.mustContain.every((token) => text.includes(token.toLowerCase()));
-        });
+        const named = anchored.filter((finding) => reviewDefectTextMatches(opts.fixture, finding));
         if (named.length === 0) failedAssertions.push("defect-text");
       } else {
         if (reviewState !== "success") failedAssertions.push("repaired-verdict");
