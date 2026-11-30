@@ -1329,7 +1329,6 @@ export async function runPiWorkerJob(
   // the file before the prompt; a staging failure throws an
   // input-delivery failure instead of running on a silent prefix.
   const taskFile = await stagePiWorkerTaskFile(workdir, opts.kind, opts, log);
-  // Repository verify (jumi#1110): same trust/default-branch contract as legacy.
   const loadedVerify = await loadPiVerifyForJob({
     api: opts.api,
     owner: opts.owner,
@@ -1346,7 +1345,6 @@ export async function runPiWorkerJob(
     piWorkerPrompt(opts.kind, opts, ...(opts.kind === "follow-up" ? [followUpFeedback] : [undefined]), taskFile),
     loadedVerify
   );
-  // Verify outcome captured inside the hop while the Pi session is alive.
   let piVerifyNote: string | undefined;
   let piVerifyQuotaSkip: { status: "skipped"; reason: string } | undefined;
   try {
@@ -1576,9 +1574,7 @@ export async function runPiWorkerJob(
             : { status: "skipped", reason: skipReason };
       }
     } else {
-      // Production release from the same worktree the session edited.
-      // The pre-push verify already ran inside the hop on this same
-      // worktree; `piVerifyNote` carries the trusted outcome for the PR.
+      // Production release from the same worktree; pre-push verify already ran in-hop.
       const prBody = store.getPrBody() ?? store.getHandoff() ?? `Pi ${opts.kind} for #${opts.issueNumber}.`;
       result = await publishPiWorkerRelease(
         {
