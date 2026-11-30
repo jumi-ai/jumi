@@ -513,5 +513,14 @@ describe("review-last turn gate without a slot store", () => {
     const laxApi = { getBranch: async () => ({ strict: false }) } as never;
     expect(await reviewLastTurnCheck({ ...gate, api: laxApi })).toEqual({ applies: false, allowed: true });
     expect(await reviewLastTurnBlocked({ ...gate, api: laxApi })).toBe(false);
+    let reads = 0;
+    const countingApi = {
+      getBranch: async () => {
+        reads += 1;
+        return { strict: true };
+      },
+    } as never;
+    expect(await reviewLastTurnBlocked({ ...gate, api: countingApi, enabled: false })).toBe(false);
+    expect(reads).toBe(0);
   });
 });

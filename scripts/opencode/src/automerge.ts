@@ -8,7 +8,7 @@ import {
   prBaseRefOf,
   resolveLabelNames,
 } from "./automerge_decision.ts";
-import { type ReviewLastSlotCarrying, reviewLastTurnBlocked, reviewLastTurnNote } from "./automerge_review_last.ts";
+import { postReviewLastTurnNote, type ReviewLastSlotCarrying, reviewLastTurnBlocked } from "./automerge_review_last.ts";
 import { branchRequiresReviewCheck, JUMI_REVIEW_CONTEXT } from "./ci.ts";
 import type { ClaimedLoop } from "./claimed_worktree.ts";
 import { pushClaimedBranch } from "./claimed_worktree.ts";
@@ -236,14 +236,6 @@ async function postAutomergeNote(
   } catch {
     // A failed schedule must not fail the job, and neither may its note.
   }
-}
-
-function postReviewLastTurnNote(
-  api: AutomergeApi,
-  input: { owner: string; repo: string; prNumber: number; botUsername: string }
-): Promise<void> {
-  const note = reviewLastTurnNote(input.prNumber);
-  return postAutomergeNote(api, input.owner, input.repo, input.prNumber, input.botUsername, note);
 }
 
 export interface ScheduleAutomergeInput extends ReviewLastSlotCarrying {
@@ -1091,8 +1083,8 @@ export async function scheduleAutomergeForPr(input: ScheduleAutomergeInput): Pro
 
   // Review-last turn gate (issue #1100): only the slot holder's head may schedule (fail-closed).
   if (
-    isReviewLastEnabled(settings) &&
-    (await reviewLastTurnBlocked({
+    await reviewLastTurnBlocked({
+      enabled: isReviewLastEnabled(settings),
       api: api as never,
       slots: input.strictRefreshSlots,
       owner: input.owner,
@@ -1100,9 +1092,9 @@ export async function scheduleAutomergeForPr(input: ScheduleAutomergeInput): Pro
       gateBranch,
       prNumber: input.prNumber,
       ...(input.prHeadSha !== undefined ? { headSha: input.prHeadSha } : {}),
-    }))
+    })
   ) {
-    await postReviewLastTurnNote(api, input);
+    await postReviewLastTurnNote(api, AUTOMERGE_NOTE_MARKER, input);
     return { scheduled: false };
   }
 
@@ -1794,17 +1786,17 @@ export async function ensureAutomergeAfterPush(input: RestoreAutomergeInput): Pr
     }
     // Review-last (issue #1100): restores obey the active turn like schedules (fail-closed).
     if (
-      isReviewLastEnabled(settings) &&
-      (await reviewLastTurnBlocked({
+      await reviewLastTurnBlocked({
+        enabled: isReviewLastEnabled(settings),
         api: noteApi as never,
         slots: input.strictRefreshSlots,
         owner: input.owner,
         repo: input.repo,
         gateBranch,
         prNumber: input.prNumber,
-      }))
+      })
     ) {
-      await postReviewLastTurnNote(noteApi, input);
+      await postReviewLastTurnNote(noteApi, AUTOMERGE_NOTE_MARKER, input);
       return;
     }
   }

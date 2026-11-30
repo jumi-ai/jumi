@@ -1,3 +1,4 @@
+import { type StickyCommentApi, upsertStickyComment } from "./sticky_comment.ts";
 import { isReviewLastTurnHolder } from "./strict_refresh_review_last.ts";
 
 /**
@@ -18,11 +19,37 @@ export function reviewLastAllowsAutomerge(opts: {
   return isReviewLastTurnHolder(opts.slot, opts.prNumber, opts.headSha, opts.expectedGeneration);
 }
 
-export function reviewLastTurnNote(prNumber: number): string {
+function reviewLastTurnNote(prNumber: number): string {
   return (
     `Jumi did not schedule auto-merge on this pull request: it is waiting for its review-last turn ` +
     `(#${prNumber} holds no active strict-refresh slot for this head). A person needs to merge once reviews and CI are green.`
   );
+}
+
+/**
+ * Post the review-last turn note through the caller's sticky writer.
+ * The sticky marker stays owned by `automerge.ts` (passed in) to avoid a
+ * module cycle; a failed note never fails the job. Lives here instead of
+ * `automerge.ts` for the file-size ratchet (issue #1100).
+ */
+export async function postReviewLastTurnNote(
+  api: StickyCommentApi,
+  marker: string,
+  input: { owner: string; repo: string; prNumber: number; botUsername: string }
+): Promise<void> {
+  try {
+    await upsertStickyComment(
+      api,
+      input.owner,
+      input.repo,
+      input.prNumber,
+      input.botUsername,
+      marker,
+      reviewLastTurnNote(input.prNumber)
+    );
+  } catch {
+    // A failed schedule must not fail the job, and neither may its note.
+  }
 }
 
 export type ReviewLastSlotReader = {
@@ -42,8 +69,11 @@ export type ReviewLastSlotCarrying = {
   prHeadSha?: string;
 };
 
-/** Turn gate as a boolean: true means the caller must not schedule/restore. Never throws. */
+/** Turn gate as a boolean: true means the caller must not schedule/restore. Never throws.
+ * Pass `enabled: false` when review-last is off to skip the gate (and its
+ * forge reads) entirely; absent/true preserves the fail-closed strict check. */
 export async function reviewLastTurnBlocked(opts: {
+  enabled?: boolean;
   api: ReviewLastForgeApi;
   slots?: ReviewLastSlotReader | undefined;
   strictRefreshSlots?: ReviewLastSlotReader | undefined;
@@ -54,6 +84,7 @@ export async function reviewLastTurnBlocked(opts: {
   headSha?: string;
   log?: (message: string) => void;
 }): Promise<boolean> {
+  if (opts.enabled === false) return false;
   const store = opts.slots ?? opts.strictRefreshSlots;
   const turn = await reviewLastTurnCheck({
     api: opts.api,
