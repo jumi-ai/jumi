@@ -112,3 +112,7 @@ Renovate PRs automerge behind the required checks, so this review is their only 
 - Checkouts are trusted for workers, so their hooks, plugins, skills, and config load on every worker runner. A repository still cannot lift the forge-host deny. Reviews are the exception: they load config and instructions from the base branch only, so the head never configures its reviewer.
 - The child environment holds no forge credential (#314).
 - Parent credentials go only to the configured forge origin, and count and byte caps hold at the exact limit (#315).
+
+## strict_refresh_terminal.ts, ports.ts, api.ts, github_api.ts
+
+- For strict-refresh admit-next, follow the SHA through `getBranchHeadSha` on both forges. The `getBranch` fake must return protection only; test that an unreadable tip defers the obligation rather than hammering the next tick.
