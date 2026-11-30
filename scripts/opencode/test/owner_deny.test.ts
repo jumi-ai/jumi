@@ -47,6 +47,7 @@ function reviewApiForOwner(
     },
     listCommitStatuses: async () => [{ id: 1, context: "build", status: "success" as const }],
     getRepo: async (o: string, r: string) => {
+      if (r === ".jumi") throw notFoundError();
       if (r === "jumi-config") {
         if (mode === "missing") throw notFoundError();
         return { ...makeRepo(), name: "jumi-config", full_name: `${o}/jumi-config`, default_branch: "main" };
@@ -54,6 +55,7 @@ function reviewApiForOwner(
       return { ...makeRepo(), default_branch: "main" };
     },
     getRepoFile: async (o: string, r: string) => {
+      if (r === ".jumi") throw notFoundError();
       if (r === "jumi-config") {
         if (mode === "missing") throw notFoundError();
         const res = ownerFileFor(mode, opts?.ownerText);
@@ -72,6 +74,7 @@ describe("owner states", () => {
     const api = (mode: OwnerMode) =>
       ({
         getRepo: async (_o: string, r: string) => {
+          if (r === ".jumi") throw notFoundError();
           if (r === "jumi-config") {
             if (mode === "missing") throw notFoundError();
             return { default_branch: "main" };
@@ -79,6 +82,7 @@ describe("owner states", () => {
           return { default_branch: "main" };
         },
         getRepoFile: async (_o: string, r: string) => {
+          if (r === ".jumi") throw notFoundError();
           if (r === "jumi-config") {
             const res = ownerFileFor(mode);
             if ("throw" in res) throw res.throw;
@@ -93,7 +97,7 @@ describe("owner states", () => {
     expect(isOwnerDenied(await loadOwnerState(api("missing-required"), "o"))).toBe(false);
     expect(isOwnerDenied(await loadOwnerState(api("missing"), "o"))).toBe(false);
     expect(isOwnerDenied(await loadOwnerState(api("valid"), "o"))).toBe(false);
-    expect(ownerDenialReason("o", { state: "invalid", error: "boom" })).toContain("o/jumi-config/.jumi.yml");
+    expect(ownerDenialReason("o", { state: "invalid", error: "boom" })).toContain("o/.jumi/.jumi.yml");
     expect(ownerDenialReason("o", { state: "invalid", error: "boom" })).toContain("boom");
     expect(ownerDenialReason("o", { state: "unreadable", error: "x" })).toContain("could not be read");
     expect(ownerDenialReason("o", { state: "missing-required" })).toContain("could not be read");
@@ -140,12 +144,12 @@ describe("review owner denial", () => {
         } as never);
         expect(ran).toBe(0);
         expect(result.status).toBe("skipped");
-        expect(result.reason ?? "").toContain("o/jumi-config/.jumi.yml");
+        expect(result.reason ?? "").toContain("o/.jumi/.jumi.yml");
         if (mode === "invalid") expect(result.reason ?? "").toContain("bad-key");
         else expect(result.reason ?? "").toContain("could not be read");
         const last = statuses.at(-1);
         expect(last?.state).toBe("failure");
-        expect(last?.description ?? "").toContain("o/jumi-config/.jumi.yml");
+        expect(last?.description ?? "").toContain("o/.jumi/.jumi.yml");
       });
     });
   }
@@ -173,7 +177,7 @@ describe("review owner denial", () => {
         },
       } as never);
       expect(ran).toBe(0);
-      expect(result.reason ?? "").toContain("o/jumi-config/.jumi.yml");
+      expect(result.reason ?? "").toContain("o/.jumi/.jumi.yml");
     });
   });
   test("denial holds with absent and empty chain", async () => {
@@ -200,7 +204,7 @@ describe("review owner denial", () => {
           },
         } as never);
         expect(ran).toBe(0);
-        expect(result.reason ?? "").toContain("o/jumi-config/.jumi.yml");
+        expect(result.reason ?? "").toContain("o/.jumi/.jumi.yml");
       });
     }
   });
@@ -216,7 +220,7 @@ describe("review owner denial", () => {
       headSha: "headsha",
       log: () => undefined,
     });
-    expect(failure ?? "").toContain("o/jumi-config/.jumi.yml");
+    expect(failure ?? "").toContain("o/.jumi/.jumi.yml");
     expect(failure ?? "").toContain("setup");
   });
   test("jumi-config head deleting the file denies for a required owner", async () => {
@@ -232,7 +236,7 @@ describe("review owner denial", () => {
       log: () => undefined,
       requiredOwners: ["o"],
     });
-    expect(failure ?? "").toContain("o/jumi-config/.jumi.yml");
+    expect(failure ?? "").toContain("o/.jumi/.jumi.yml");
     expect(failure ?? "").toContain("could not be read");
   });
   test("jumi-config head deleting the file allows a non-required owner", async () => {
@@ -262,7 +266,7 @@ describe("review owner denial", () => {
       changedFiles: [{ filename: ".jumi.yml" }],
       log: (message: string) => logs.push(message),
     });
-    expect(failure ?? "").toContain("o/jumi-config/.jumi.yml");
+    expect(failure ?? "").toContain("o/.jumi/.jumi.yml");
     expect(failure ?? "").toContain("could not be read");
   });
   test.each([
@@ -280,7 +284,7 @@ describe("review owner denial", () => {
       changedFiles: [{ filename: ".jumi.yml" }],
       log: () => undefined,
     });
-    expect(failure ?? "").toContain("o/jumi-config/.jumi.yml");
+    expect(failure ?? "").toContain("o/.jumi/.jumi.yml");
     expect(failure ?? "").toContain("could not be read");
   });
   test.each([
@@ -317,6 +321,7 @@ function workerApiForOwner(mode: OwnerMode, opts?: { ownerText?: string }) {
   let nextId = 1;
   const api = {
     getRepo: async (_o: string, r: string) => {
+      if (r === ".jumi") throw notFoundError();
       if (r === "jumi-config") {
         if (mode === "missing") throw notFoundError();
         return makeRepo({ name: "jumi-config", default_branch: "main" });
@@ -324,6 +329,7 @@ function workerApiForOwner(mode: OwnerMode, opts?: { ownerText?: string }) {
       return makeRepo();
     },
     getRepoFile: async (_o: string, r: string) => {
+      if (r === ".jumi") throw notFoundError();
       if (r === "jumi-config") {
         const res = ownerFileFor(mode, opts?.ownerText);
         if ("throw" in res) throw res.throw;
@@ -386,12 +392,12 @@ describe("worker owner denial", () => {
         } as never;
         const first = await implementIssue(runOpts);
         expect(ran).toBe(0);
-        expect((first as { reason?: string }).reason ?? "").toContain("o/jumi-config/.jumi.yml");
+        expect((first as { reason?: string }).reason ?? "").toContain("o/.jumi/.jumi.yml");
         const second = await implementIssue(runOpts);
         expect(ran).toBe(0);
-        expect((second as { reason?: string }).reason ?? "").toContain("o/jumi-config/.jumi.yml");
+        expect((second as { reason?: string }).reason ?? "").toContain("o/.jumi/.jumi.yml");
         expect([...sticky.values()].length).toBe(1);
-        expect([...sticky.values()][0]?.body ?? "").toContain("o/jumi-config/.jumi.yml");
+        expect([...sticky.values()][0]?.body ?? "").toContain("o/.jumi/.jumi.yml");
       });
     });
     test(`follow-up denies on ${mode}`, async () => {
@@ -416,7 +422,7 @@ describe("worker owner denial", () => {
           },
         } as never);
         expect(ran).toBe(0);
-        expect((result as { reason?: string }).reason ?? "").toContain("o/jumi-config/.jumi.yml");
+        expect((result as { reason?: string }).reason ?? "").toContain("o/.jumi/.jumi.yml");
       });
     });
     test(`conflict denies on ${mode}`, async () => {
@@ -441,7 +447,7 @@ describe("worker owner denial", () => {
           },
         } as never);
         expect(ran).toBe(0);
-        expect((result as { reason?: string }).reason ?? "").toContain("o/jumi-config/.jumi.yml");
+        expect((result as { reason?: string }).reason ?? "").toContain("o/.jumi/.jumi.yml");
       });
     });
   }

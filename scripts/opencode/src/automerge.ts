@@ -1990,7 +1990,8 @@ export async function handleAutomergeLabelChange(
      * this mode keep today's behavior.
      */
     deferCancel?: boolean;
-  } & OwnerGateInput & ReviewLastSlotCarrying
+  } & OwnerGateInput &
+    ReviewLastSlotCarrying
 ): Promise<{
   action:
     | "scheduled"

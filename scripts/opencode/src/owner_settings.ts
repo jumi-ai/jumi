@@ -333,7 +333,8 @@ export async function loadOwnerSnapshot(
         (fullApi.getRepo as NonNullable<OwnerFileApi["getRepo"]>)(cleanOwner, candidate)
       );
       branch = info?.default_branch?.trim() ? info.default_branch.trim() : undefined;
-      if (!branch) return { state: "unreadable", error: `default branch for ${cleanOwner}/${candidate} cannot be resolved` };
+      if (!branch)
+        return { state: "unreadable", error: `default branch for ${cleanOwner}/${candidate} cannot be resolved` };
     } catch (err) {
       if (isNotFoundError(err)) continue;
       return { state: "unreadable", error: errorMessage(err) };

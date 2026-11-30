@@ -1,11 +1,11 @@
 /**
  * Owner denial layer (issue #1027 slice): deny review and worker runs when
- * the owner file `<owner>/jumi-config/.jumi.yml` is invalid, unreadable, or
- * missing for a required owner.
+ * the owner file `<owner>/.jumi/.jumi.yml` (alias `<owner>/jumi-config/.jumi.yml`,
+ * `.jumi` wins) is invalid, unreadable, or missing for a required owner.
  *
  * Split from `owner_settings.ts` for the file-size ratchet: the owner
  * snapshot reader stays there, the denial states and head-candidate
- * validation live here. The head of a `jumi-config` pull is never used as
+ * validation live here. The head of a settings-repository pull is never used as
  * policy; callers keep reading the default branch.
  */
 
@@ -13,8 +13,10 @@ import { isNotFoundError } from "./forge_errors.ts";
 import {
   isOwnerRequired,
   normalizeRequiredOwners,
-  OWNER_CONFIG_REPO,
   OWNER_SETTINGS_PATH,
+  OWNER_SETTINGS_REPO,
+  OWNER_SETTINGS_REPO_ALIAS,
+  OWNER_SETTINGS_REPOS,
   parseOwnerSettingsText,
   parseRequiredOwners,
   withOwnerRetry,
@@ -48,14 +50,14 @@ function requiredSetFromDenialOpt(requiredOwners: OwnerRequiredOwners): Set<stri
   return new Set(parseRequiredOwners(requiredOwners as Record<string, string | undefined>));
 }
 
-/** Owner file path as named in statuses and notes: `<owner>/jumi-config/.jumi.yml`. */
+/** Owner file path as named in statuses and notes: `<owner>/.jumi/.jumi.yml`. */
 function ownerFileDisplay(owner: string): string {
-  return `${owner}/${OWNER_CONFIG_REPO}/${OWNER_SETTINGS_PATH}`;
+  return `${owner}/${OWNER_SETTINGS_REPO}/${OWNER_SETTINGS_PATH}`;
 }
 
 /**
- * Load the owner file `<owner>/jumi-config/.jumi.yml` from that
- * repository's default branch. Never throws: every failure maps to a state.
+ * Load the owner file `<owner>/.jumi/.jumi.yml` (alias `<owner>/jumi-config/.jumi.yml`,
+ * `.jumi` wins) from that repository's default branch. Never throws: every failure maps to a state.
  *
  * - No file API or blank owner means `missing` (changes nothing).
  * - A missing `jumi-config` repository or file means `missing` for other
@@ -77,63 +79,66 @@ export async function loadOwnerState(
   const trimmedOwner = (owner ?? "").trim();
   if (!trimmedOwner) return { state: "missing" };
   if (!api || typeof api.getRepoFile !== "function") return { state: "missing" };
-  let ownerRef = "";
-  try {
-    const getRepo = api.getRepo;
-    if (typeof getRepo !== "function") return { state: "missing" };
-    const info = await withOwnerRetry(() => getRepo.call(api, trimmedOwner, OWNER_CONFIG_REPO));
-    ownerRef = info?.default_branch?.trim() ? (info.default_branch as string).trim() : "";
-  } catch (err) {
-    if (isNotFoundError(err)) {
-      const required = requiredSetFromDenialOpt(requiredOwners);
-      if (isOwnerRequired(trimmedOwner, required)) return { state: "missing-required" };
-      return { state: "missing" };
+  const getRepo = api.getRepo;
+  if (typeof getRepo !== "function") return { state: "missing" };
+  // Try each settings repository in preference order (`.jumi` wins). A clean
+  // file miss on the winner falls through to the alias so single-repo forges
+  // with only `jumi-config` still resolve; unreadable reads are remembered and
+  // reported when no candidate supplies the file.
+  let sawUnreadable: string | undefined;
+  for (const candidate of OWNER_SETTINGS_REPOS) {
+    let ownerRef = "";
+    try {
+      const info = await withOwnerRetry(() => getRepo.call(api, trimmedOwner, candidate));
+      ownerRef = info?.default_branch?.trim() ? (info.default_branch as string).trim() : "";
+    } catch (err) {
+      if (isNotFoundError(err)) continue;
+      const msg = errorMessage(err);
+      log?.(`owner settings unreadable for ${trimmedOwner}/${candidate}: ${msg}`);
+      return { state: "unreadable", error: msg };
     }
-    const msg = errorMessage(err);
-    log?.(`owner settings unreadable for ${trimmedOwner}/${OWNER_CONFIG_REPO}: ${msg}`);
-    return { state: "unreadable", error: msg };
-  }
-  if (!ownerRef) {
-    const msg = `default branch for ${trimmedOwner}/${OWNER_CONFIG_REPO} cannot be resolved`;
-    log?.(`owner settings unreadable for ${trimmedOwner}/${OWNER_CONFIG_REPO}: ${msg}`);
-    return { state: "unreadable", error: msg };
-  }
-  let file: { found: boolean; content?: string };
-  try {
-    file = await withOwnerRetry(() =>
-      (api.getRepoFile as NonNullable<OwnerSettingsFileApi["getRepoFile"]>)(
-        trimmedOwner,
-        OWNER_CONFIG_REPO,
-        OWNER_SETTINGS_PATH,
-        ownerRef
-      )
-    );
-  } catch (err) {
-    if (isNotFoundError(err)) {
-      const required = requiredSetFromDenialOpt(requiredOwners);
-      if (isOwnerRequired(trimmedOwner, required)) return { state: "missing-required" };
-      return { state: "missing" };
+    if (!ownerRef) {
+      const msg = `default branch for ${trimmedOwner}/${candidate} cannot be resolved`;
+      log?.(`owner settings unreadable for ${trimmedOwner}/${candidate}: ${msg}`);
+      return { state: "unreadable", error: msg };
     }
-    const msg = errorMessage(err);
-    log?.(`owner settings unreadable for ${trimmedOwner}/${OWNER_CONFIG_REPO}@${ownerRef}: ${msg}`);
-    return { state: "unreadable", error: msg };
+    let file: { found: boolean; content?: string };
+    try {
+      file = await withOwnerRetry(() =>
+        (api.getRepoFile as NonNullable<OwnerSettingsFileApi["getRepoFile"]>)(
+          trimmedOwner,
+          candidate,
+          OWNER_SETTINGS_PATH,
+          ownerRef
+        )
+      );
+    } catch (err) {
+      if (!isNotFoundError(err)) {
+        const msg = errorMessage(err);
+        if (sawUnreadable === undefined) sawUnreadable = msg;
+        log?.(`owner settings unreadable for ${trimmedOwner}/${candidate}@${ownerRef}: ${msg}`);
+        // Remember the failure and try the alias before denying.
+        continue;
+      }
+      continue;
+    }
+    if (file.found !== true) continue;
+    if (typeof file.content !== "string" || file.content.trim() === "") {
+      const msg = `owner file has no content for ${trimmedOwner}/${candidate}@${ownerRef}`;
+      log?.(`owner settings unreadable for ${trimmedOwner}/${candidate}@${ownerRef}: ${msg}`);
+      return { state: "unreadable", error: msg };
+    }
+    const parsed = parseOwnerSettingsText(file.content);
+    if (!parsed.ok) {
+      log?.(`owner settings invalid for ${trimmedOwner}/${candidate}@${ownerRef}: ${parsed.error}`);
+      return { state: "invalid", error: parsed.error };
+    }
+    return { state: "valid", settings: parsed.settings };
   }
-  if (file.found !== true) {
-    const required = requiredSetFromDenialOpt(requiredOwners);
-    if (isOwnerRequired(trimmedOwner, required)) return { state: "missing-required" };
-    return { state: "missing" };
-  }
-  if (typeof file.content !== "string" || file.content.trim() === "") {
-    const msg = `owner file has no content for ${trimmedOwner}/${OWNER_CONFIG_REPO}@${ownerRef}`;
-    log?.(`owner settings unreadable for ${trimmedOwner}/${OWNER_CONFIG_REPO}@${ownerRef}: ${msg}`);
-    return { state: "unreadable", error: msg };
-  }
-  const parsed = parseOwnerSettingsText(file.content);
-  if (!parsed.ok) {
-    log?.(`owner settings invalid for ${trimmedOwner}/${OWNER_CONFIG_REPO}@${ownerRef}: ${parsed.error}`);
-    return { state: "invalid", error: parsed.error };
-  }
-  return { state: "valid", settings: parsed.settings };
+  if (sawUnreadable !== undefined) return { state: "unreadable", error: sawUnreadable };
+  const required = requiredSetFromDenialOpt(requiredOwners);
+  if (isOwnerRequired(trimmedOwner, required)) return { state: "missing-required" };
+  return { state: "missing" };
 }
 
 /** True when the owner state must stop work: invalid, unreadable, or missing for a required owner. */
@@ -153,7 +158,7 @@ export function ownerDenialReason(owner: string, load: OwnerSettingsLoad): strin
 }
 
 /**
- * Validate a `jumi-config` pull head as a candidate owner file. Returns the
+ * Validate a settings-repository (`<owner>/.jumi` or `<owner>/jumi-config`) pull head as a candidate owner file. Returns the
  * failure reason when the head leaves the candidate invalid, missing for a
  * required owner, or without readable content, else undefined.
  * Read failures stay fail-open (no failure); a missing head file denies only
@@ -180,7 +185,9 @@ export async function invalidHeadOwnerSettingsFailure(opts: {
   log: (message: string) => void;
   requiredOwners?: OwnerRequiredOwners;
 }): Promise<string | undefined> {
-  if (opts.repo !== OWNER_CONFIG_REPO) return undefined;
+  const needle = (opts.repo ?? "").trim().toLowerCase();
+  if (needle !== OWNER_SETTINGS_REPO.toLowerCase() && needle !== OWNER_SETTINGS_REPO_ALIAS.toLowerCase())
+    return undefined;
   let touches: boolean;
   if (opts.changedFiles !== undefined) {
     touches = opts.changedFiles.some((file) => {
@@ -222,7 +229,7 @@ export async function invalidHeadOwnerSettingsFailure(opts: {
   }
   if (typeof file.content !== "string" || file.content.trim() === "") {
     const trimmedOwner = (opts.owner ?? "").trim() || opts.owner;
-    const msg = `owner file has no content for ${trimmedOwner}/${OWNER_CONFIG_REPO}@${opts.headSha}`;
+    const msg = `owner file has no content for ${trimmedOwner}/${opts.repo}@${opts.headSha}`;
     opts.log(`owner settings head unreadable for ${opts.owner}/${opts.repo}@${opts.headSha}: ${msg}`);
     return ownerDenialReason(trimmedOwner, { state: "unreadable", error: msg });
   }

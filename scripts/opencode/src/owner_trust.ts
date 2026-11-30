@@ -1,5 +1,5 @@
 import { isNotFoundError } from "./forge_errors.ts";
-import { OWNER_SETTINGS_REPOS, OWNER_SETTINGS_PATH, parseOwnerSettingsText } from "./owner_settings.ts";
+import { OWNER_SETTINGS_PATH, OWNER_SETTINGS_REPOS, parseOwnerSettingsText } from "./owner_settings.ts";
 import {
   effectiveTrustedSenderLogins,
   loadRepoSettings,
@@ -39,8 +39,7 @@ export async function loadOwnerTrustedSenders(
         const info = await getRepo.call(api, trimmedOwner, repo);
         ownerRef = info?.default_branch?.trim() ? info.default_branch.trim() : "";
       } catch (err) {
-        if (!isNotFoundError(err))
-          log?.(`owner settings unreadable for ${trimmedOwner}/${repo}: ${errorMessage(err)}`);
+        if (!isNotFoundError(err)) log?.(`owner settings unreadable for ${trimmedOwner}/${repo}: ${errorMessage(err)}`);
         if (!isNotFoundError(err)) return undefined;
         continue;
       }
