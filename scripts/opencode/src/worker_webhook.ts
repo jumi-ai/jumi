@@ -30,6 +30,7 @@ import { normalizeBlankTrustedSenders, withIssueAuthorPermission } from "./permi
 import { parsePushPayload, shouldEnqueuePushConflicts } from "./push_webhook.ts";
 import type { EnqueueResult } from "./queue.ts";
 import { resolveRepoPolicy } from "./repo_policy.ts";
+import { isRepoUnreadableMergedLoad } from "./repo_settings.ts";
 import { enqueueCiWakeWithGate } from "./review_gate.ts";
 import { isQueueUnavailable, type ReviewJobStore } from "./review_jobs.ts";
 import { isKickableSitReason, normalizeSitReason, type RouterSitStore } from "./router_sits.ts";
@@ -131,6 +132,9 @@ export async function effectiveWorkerPolicyForRepo(
   if (policy.status !== "ok") {
     if (sameTrustedList(policy.trustedSenderLogins, fallback.trustedSenderLogins)) return fallback;
     return { ...fallback, trustedSenderLogins: policy.trustedSenderLogins };
+  }
+  if (isRepoUnreadableMergedLoad(policy.load)) {
+    log?.(`repo settings unreadable for ${owner}/${repo}@${branch}: repository file unreadable, owner defaults apply with safeguards`);
   }
   return {
     ...basePolicy,

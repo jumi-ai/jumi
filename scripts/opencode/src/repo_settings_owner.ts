@@ -97,20 +97,6 @@ function unionLogins(first: readonly string[], second: readonly string[]): strin
   return out;
 }
 
-function intersectLogins(ownerList: readonly string[], repoList: readonly string[]): string[] {
-  const ownerKeys = new Set(ownerList.map((entry) => entry.trim().toLowerCase()));
-  const out: string[] = [];
-  const seen = new Set<string>();
-  for (const entry of repoList) {
-    const key = entry.trim().toLowerCase();
-    if (!key || seen.has(key)) continue;
-    if (!ownerKeys.has(key)) continue;
-    seen.add(key);
-    out.push(entry.trim());
-  }
-  return out;
-}
-
 /** Effective `ci_gate.wait` presence from a raw record plus its parsed settings. */
 function ciWaitFromRaw(
   raw: Record<string, unknown> | undefined,
@@ -133,9 +119,10 @@ function ciWaitFromRaw(
  * repository file. Presence comes from the YAML source, so explicit
  * `false`/`0`/`[]` override while an omitted key inherits. `ci_gate`,
  * `timeouts` and `review_budget` merge sub-key by sub-key; every other
- * inheritable key replaces whole (except the protective `trusted_senders`,
- * `blocking_question_authors` and `followup_ignore_logins` rules, which
- * stay union/intersection). Repository-only keys come only from the
+ * inheritable key replaces whole (except the protective
+ * `blocking_question_authors` and `followup_ignore_logins` unions, which
+ * stay as shipped; `trusted_senders` also stays as shipped with the
+ * repository list replacing the owner list). Repository-only keys come only from the
  * repository file. Cross-field label equality is checked on the effective
  * result. Texts that are `undefined`/`null` count as missing files.
  */
@@ -196,16 +183,18 @@ export function parseAndMergeOwnerRepoTexts(
       continue;
     }
     if (def.key === "trusted_senders") {
-      const ownerHas = ownerPresent?.has(def.key) ?? false;
+      // Shipped rule stays: the repository list replaces the owner list
+      // (wider or narrower), otherwise the owner list applies. Presence
+      // decides, so an explicit repository `[]` clears the owner default.
       const repoHas = repoPresent?.has(def.key) ?? false;
-      const ownerList = ownerHas ? ((ownerVals[field] as string[] | undefined) ?? []) : undefined;
-      const repoList = repoHas ? ((repoVals[field] as string[] | undefined) ?? []) : undefined;
-      let value: string[] | undefined;
-      if (ownerList !== undefined && repoList !== undefined) value = intersectLogins(ownerList, repoList);
-      else if (ownerList !== undefined) value = [...ownerList];
-      else if (repoList !== undefined) value = [...repoList];
-      else value = undefined;
-      merged.set(field, value);
+      const ownerHas = ownerPresent?.has(def.key) ?? false;
+      if (repoHas) {
+        merged.set(field, [...(((repoVals[field] as string[] | undefined) ?? []) as string[])]);
+      } else if (ownerHas) {
+        merged.set(field, [...(((ownerVals[field] as string[] | undefined) ?? []) as string[])]);
+      } else {
+        merged.set(field, undefined);
+      }
       present.add(field);
       continue;
     }

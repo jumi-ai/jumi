@@ -124,7 +124,7 @@ describe("owner inheritance registry", () => {
       if (neither.ok) expect(ex.check((neither as any).settings)).toBe(false);
 
       // Both: repo wins when both set the same key (replace semantics).
-      // For union keys both contribute; for trusted intersection keeps overlap.
+      // For union keys both contribute; for trusted the repository replaces the owner.
       const both = parseAndMergeOwnerRepoTexts(ex.yaml, ex.yaml);
       expect(both.ok).toBe(true);
       if (both.ok) expect(ex.check((both as any).settings)).toBe(true);

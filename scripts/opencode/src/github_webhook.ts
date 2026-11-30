@@ -35,7 +35,7 @@ import { normalizeBlankTrustedSenders, withIssueAuthorPermission } from "./permi
 import { parsePushPayload, shouldEnqueuePushConflicts } from "./push_webhook.ts";
 import type { EnqueueResult } from "./queue.ts";
 import { resolveRepoPolicy } from "./repo_policy.ts";
-import { loadReviewDraftsEnabled } from "./repo_settings.ts";
+import { isRepoUnreadableMergedLoad, loadReviewDraftsEnabled } from "./repo_settings.ts";
 import { enqueueCiWakeWithGate, enqueueReviewWithCiGate } from "./review_gate.ts";
 import { isQueueUnavailable } from "./review_jobs.ts";
 import { normalizeSitReason, type RouterSitStore } from "./router_sits.ts";
@@ -363,6 +363,9 @@ export async function effectiveGithubPolicyForRepo(
     log?.(`repo settings unreadable for ${owner}/${repo}@${branch}: ${policy.error}`);
     if (sameTrustedList(policy.trustedSenderLogins, fallback.trustedSenderLogins)) return fallback;
     return { ...fallback, trustedSenderLogins: policy.trustedSenderLogins };
+  }
+  if (isRepoUnreadableMergedLoad(policy.load)) {
+    log?.(`repo settings unreadable for ${owner}/${repo}@${branch}: repository file unreadable, owner defaults apply with safeguards`);
   }
   // Missing still sets the pickup label (`jumi`) and `isPickedUp`, unlike
   // the worker webhook which returns `basePolicy` unchanged.
