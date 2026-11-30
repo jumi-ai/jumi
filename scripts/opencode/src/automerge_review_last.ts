@@ -54,22 +54,27 @@ export async function reviewLastTurnCheck(opts: {
   headSha?: string;
 }): Promise<{ applies: boolean; allowed: boolean }> {
   if (!opts.slots) return { applies: false, allowed: true };
-  let strict = false;
+  let strict: boolean | undefined;
   try {
     const getBranch = opts.api?.getBranch;
-    if (typeof getBranch === "function") {
+    if (typeof getBranch !== "function" || !(opts.gateBranch ?? "").trim()) {
+      strict = undefined;
+    } else {
       const fetched = await (getBranch as (o: string, r: string, b: string) => Promise<{ strict?: unknown }>).call(
         opts.api,
         opts.owner,
         opts.repo,
         opts.gateBranch
       );
-      strict = (fetched as { strict?: unknown })?.strict === true;
+      if ((fetched as { strict?: unknown })?.strict === true) strict = true;
+      else if ((fetched as { strict?: unknown })?.strict === false) strict = false;
+      else strict = undefined;
     }
   } catch {
-    strict = false;
+    strict = undefined;
   }
-  if (!strict) return { applies: false, allowed: true };
+  if (strict === false) return { applies: false, allowed: true };
+  if (strict === undefined) return { applies: true, allowed: false };
   let headSha = (opts.headSha ?? "").trim();
   if (!headSha) {
     try {
