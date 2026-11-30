@@ -8,6 +8,7 @@ import {
   prBaseRefOf,
   resolveLabelNames,
 } from "./automerge_decision.ts";
+import { postReviewLastTurnNote, type ReviewLastSlotCarrying, reviewLastTurnBlocked } from "./automerge_review_last.ts";
 import { branchRequiresReviewCheck, JUMI_REVIEW_CONTEXT } from "./ci.ts";
 import type { ClaimedLoop } from "./claimed_worktree.ts";
 import { pushClaimedBranch } from "./claimed_worktree.ts";
@@ -23,12 +24,16 @@ import {
   DEFAULT_AUTOMERGE_LABEL,
   DEFAULT_NO_AUTOMERGE_LABEL,
   effectiveTrustedSenderLogins,
+  isReviewLastEnabled,
   partitionReviewExcludedFiles,
   prTouchesRepoSettings,
   REPO_SETTINGS_PATH,
   type RepoSettingsLoad,
   repoMode,
 } from "./repo_settings.ts";
+
+export { reviewLastAllowsAutomerge } from "./automerge_review_last.ts";
+
 import { upsertStickyComment } from "./sticky_comment.ts";
 import { errorMessage } from "./util/error.ts";
 
@@ -234,7 +239,7 @@ async function postAutomergeNote(
   }
 }
 
-export interface ScheduleAutomergeInput {
+export interface ScheduleAutomergeInput extends ReviewLastSlotCarrying {
   api: AutomergeApi;
   forgeKind: ForgeKind;
   owner: string;
@@ -1100,6 +1105,23 @@ export async function scheduleAutomergeForPr(input: ScheduleAutomergeInput): Pro
     return { scheduled: false };
   }
 
+  // Review-last turn gate (issue #1100): only the slot holder's head may schedule (fail-closed).
+  if (
+    await reviewLastTurnBlocked({
+      enabled: isReviewLastEnabled(settings),
+      api: api as never,
+      slots: input.strictRefreshSlots,
+      owner: input.owner,
+      repo: input.repo,
+      gateBranch,
+      prNumber: input.prNumber,
+      ...(input.prHeadSha !== undefined ? { headSha: input.prHeadSha } : {}),
+    })
+  ) {
+    await postReviewLastTurnNote(api, AUTOMERGE_NOTE_MARKER, input);
+    return { scheduled: false };
+  }
+
   const gate = await checkAutomergeGates(
     api,
     forge,
@@ -1303,7 +1325,7 @@ async function copyIssueAutomergeLabelsToPr(opts: {
   };
 }
 
-export interface RestoreAutomergeInput {
+export interface RestoreAutomergeInput extends ReviewLastSlotCarrying {
   api: AutomergeApi;
   forgeKind: ForgeKind;
   owner: string;
@@ -1326,7 +1348,7 @@ export interface RestoreAutomergeInput {
  * again. Any other sticky (or none) keeps today's behaviour, so a
  * person-cancelled schedule is still left alone.
  */
-export interface RetryRefusedAutomergeInput {
+export interface RetryRefusedAutomergeInput extends ReviewLastSlotCarrying {
   api: AutomergeApi;
   forgeKind: ForgeKind;
   owner: string;
@@ -1413,6 +1435,7 @@ export async function retryRefusedAutomergeSchedule(
       issueNumber: input.issueNumber,
       prLabels,
       log,
+      strictRefreshSlots: input.strictRefreshSlots,
     });
     if (result.scheduled) {
       await postAutomergeNote(
@@ -1605,6 +1628,7 @@ export async function ensureAutomergeAfterPush(input: RestoreAutomergeInput): Pr
       prLabels,
       ...(prBaseBranch ? { prBaseBranch } : {}),
       log,
+      strictRefreshSlots: input.strictRefreshSlots,
     });
     return;
   }
@@ -1785,6 +1809,21 @@ export async function ensureAutomergeAfterPush(input: RestoreAutomergeInput): Pr
       );
       return;
     }
+    // Review-last (issue #1100): restores obey the active turn like schedules (fail-closed).
+    if (
+      await reviewLastTurnBlocked({
+        enabled: isReviewLastEnabled(settings),
+        api: noteApi as never,
+        slots: input.strictRefreshSlots,
+        owner: input.owner,
+        repo: input.repo,
+        gateBranch,
+        prNumber: input.prNumber,
+      })
+    ) {
+      await postReviewLastTurnNote(noteApi, AUTOMERGE_NOTE_MARKER, input);
+      return;
+    }
   }
   let mergeMethod: string;
   {
@@ -1839,7 +1878,7 @@ export async function readAutomergeScheduled(
   }
 }
 
-export interface PushWithAutomergeRestoreInput {
+export interface PushWithAutomergeRestoreInput extends ReviewLastSlotCarrying {
   api: AutomergeApi;
   forgeKind: ForgeKind;
   owner: string;
@@ -1914,6 +1953,7 @@ export async function pushClaimedBranchWithAutomergeRestore(
     trustedSenderLogins: input.trustedSenderLogins,
     issueNumber: input.issueNumber,
     log: input.log,
+    strictRefreshSlots: input.strictRefreshSlots,
   });
 }
 
@@ -1923,34 +1963,36 @@ export async function pushClaimedBranchWithAutomergeRestore(
  * reach here; takeovers and handoffs are filtered by the caller. The bot's
  * own copy event is ignored by the caller. Never throws.
  */
-export async function handleAutomergeLabelChange(opts: {
-  api: Partial<AutomergeApi>;
-  forgeKind: ForgeKind;
-  owner: string;
-  repo: string;
-  prNumber: number;
-  /**
-   * Branch that sources Jumi settings (the repository default branch).
-   * Required-check validation uses the PR's actual base branch read from the
-   * PR, never this ref.
-   */
-  baseBranch: string;
-  /** Explicit PR base for required-check validation; read from the PR when absent. */
-  prBaseBranch?: string;
-  automergeRepos: readonly string[] | undefined;
-  automergeEnabled?: boolean;
-  trustedSenderLogins?: readonly string[];
-  botUsername: string;
-  issueNumber?: number;
-  log?: (message: string) => void;
-  /**
-   * Durable-admission mode (issue #839): cancel branches return
-   * `cancel-deferred` without calling the forge; the leased drainer owns
-   * the actual cancellation. Scheduling is unchanged, and callers without
-   * this mode keep today's behavior.
-   */
-  deferCancel?: boolean;
-}): Promise<{
+export async function handleAutomergeLabelChange(
+  opts: {
+    api: Partial<AutomergeApi>;
+    forgeKind: ForgeKind;
+    owner: string;
+    repo: string;
+    prNumber: number;
+    /**
+     * Branch that sources Jumi settings (the repository default branch).
+     * Required-check validation uses the PR's actual base branch read from the
+     * PR, never this ref.
+     */
+    baseBranch: string;
+    /** Explicit PR base for required-check validation; read from the PR when absent. */
+    prBaseBranch?: string;
+    automergeRepos: readonly string[] | undefined;
+    automergeEnabled?: boolean;
+    trustedSenderLogins?: readonly string[];
+    botUsername: string;
+    issueNumber?: number;
+    log?: (message: string) => void;
+    /**
+     * Durable-admission mode (issue #839): cancel branches return
+     * `cancel-deferred` without calling the forge; the leased drainer owns
+     * the actual cancellation. Scheduling is unchanged, and callers without
+     * this mode keep today's behavior.
+     */
+    deferCancel?: boolean;
+  } & ReviewLastSlotCarrying
+): Promise<{
   action:
     | "scheduled"
     | "cancelled"
@@ -2086,6 +2128,7 @@ export async function handleAutomergeLabelChange(opts: {
     issueNumber: opts.issueNumber,
     prLabels,
     log,
+    strictRefreshSlots: opts.strictRefreshSlots,
   });
   if (result.scheduled && hadRefused) {
     await postAutomergeNote(api, opts.owner, opts.repo, opts.prNumber, opts.botUsername, automergeScheduledNote());

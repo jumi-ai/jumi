@@ -47,3 +47,14 @@ export function throwIfPiHarness(mode: HarnessMode): void {
 export function harnessModeMatches(recorded: unknown, current: HarnessMode): boolean {
   return normalizeHarnessMode(recorded) === current;
 }
+
+/**
+ * Code gate for Pi-gated rollouts (issue #1100): `true` when this process
+ * runs the Pi harness (`JUMI_HARNESS_MODE=pi`, trimmed). `review_last`
+ * resolves to off while Pi, because Pi workers cannot run the guarded
+ * merge-only branch update yet (#1095). Injectable `env` keeps tests
+ * hermetic; defaults to the process environment.
+ */
+export function isPiHarnessMode(env: Record<string, string | undefined> = process.env): boolean {
+  return (env?.JUMI_HARNESS_MODE ?? "").trim() === PI_HARNESS_MODE;
+}
