@@ -1085,7 +1085,7 @@ export interface PiWorkerAttemptResult {
   provider: PiProviderOutcome;
 }
 
-async function parentGitDiff(workdir: string): Promise<{ diff: string; dirty: boolean }> {
+export async function parentGitDiff(workdir: string): Promise<{ diff: string; dirty: boolean }> {
   try {
     const status = Bun.spawnSync(["git", "status", "--porcelain"], { cwd: workdir });
     const rawLines = String(status.stdout ?? "")
