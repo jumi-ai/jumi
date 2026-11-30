@@ -2098,7 +2098,9 @@ export async function implementFollowUp(
   }
   const failOpenUpFront = failOpenLoadFromSnapshot(settingsSnapshot);
   const effectiveFollowupIgnoreUpFront = effectiveFollowupIgnoreLogins(opts.followupIgnoreLogins, failOpenUpFront);
-  const effectiveTrustedUpFront = effectiveTrustedSenderLogins(opts.trustedSenderLogins, failOpenUpFront);
+  const effectiveTrustedUpFront = effectiveTrustedSenderLogins(opts.trustedSenderLogins, failOpenUpFront, {
+    log,
+  });
   const timeoutMs = opts.timeoutMs ?? FOLLOWUP_TIMEOUT_MS;
   const conflictTimeoutMs = opts.conflictTimeoutMs ?? CONFLICT_TIMEOUT_MS;
   const followupVerifyEnabled = (opts as { verifyEnabled?: boolean }).verifyEnabled ?? true;
