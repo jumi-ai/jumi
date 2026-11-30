@@ -33,10 +33,12 @@ import {
   buildPiClaudeEnv,
   classifyPiClaudeError,
   hasPiClaudeUsage,
+  isPiClaudeCliVersionMatch,
+  loadPiClaudeExpectedCliVersion,
   PI_CLAUDE_MODEL,
-  PI_CLAUDE_PINNED_CLI,
   PI_CLAUDE_PINNED_PI,
   PI_CLAUDE_ROUTE_NAME,
+  PI_CLAUDE_VERSION_ENV_NAME,
   piClaudeUsageFromPayload,
 } from "./pi_claude.ts";
 import { createGuardedPiBashTool, createGuardedPiReadTool, createPiReviewCustomTools } from "./pi_review.ts";
@@ -484,20 +486,45 @@ async function main(): Promise<number> {
       observed: JSON.stringify(usage ?? null),
     });
 
-    // Pins: the probe ran the pinned CLI and the reviewed Pi SDK.
+    // Pins: the probe ran the image build pin and the reviewed Pi SDK.
+    // The expected CLI version comes from the trusted build/CI inputs
+    // (`CLAUDE_VERSION` in `.gitea/tool-versions.env`, baked into the image
+    // at `/app/.gitea/tool-versions.env`, plus the `CLAUDE_VERSION` env when
+    // CI provides it); both present sides must agree. The installed binary
+    // must report exactly that pin -- a substring or a value read back from
+    // the binary itself never passes.
     try {
       const spawned = Bun.spawnSync([argv[0]!, "--version"], {
         env: { HOME: home, PATH: process.env.PATH ?? "/usr/bin:/bin" },
+        stdout: "pipe",
+        stderr: "pipe",
       });
       const version = Buffer.from(spawned.stdout).toString("utf8");
       const pkg = JSON.parse(await readFile(join(import.meta.dir, "..", "package.json"), "utf8")) as {
         dependencies?: Record<string, string>;
       };
       const piPinned = pkg.dependencies?.["@earendil-works/pi-coding-agent"];
+      let expected = "";
+      let expectedError = "";
+      try {
+        expected = await loadPiClaudeExpectedCliVersion({
+          envValue: process.env[PI_CLAUDE_VERSION_ENV_NAME],
+        });
+      } catch (err) {
+        expectedError = errorMessage(err);
+      }
+      const ok =
+        expectedError === "" &&
+        spawned.exitCode === 0 &&
+        isPiClaudeCliVersionMatch(version, expected) &&
+        piPinned === PI_CLAUDE_PINNED_PI;
       results.push({
         name: `route ${PI_CLAUDE_ROUTE_NAME} reuses the pinned CLI and the reviewed Pi SDK`,
-        ok: version.includes(PI_CLAUDE_PINNED_CLI) && piPinned === PI_CLAUDE_PINNED_PI,
-        observed: `claude=${version.trim()} pi-coding-agent=${piPinned}`,
+        ok,
+        observed:
+          expectedError !== ""
+            ? `expected pin invalid: ${expectedError}`
+            : `claude=${version.trim()} expected=${expected} pi-coding-agent=${piPinned}`,
       });
     } catch (err) {
       results.push({ name: "route pin check", ok: false, observed: errorMessage(err) });

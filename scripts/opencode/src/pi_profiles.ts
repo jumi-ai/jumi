@@ -32,6 +32,7 @@
  * Pi selection never creates an `independentReview` policy.
  */
 
+import { collectPiSessionTelemetry, piTelemetryFieldsForOutcome } from "./pi_telemetry.ts";
 import { chooseRandomStartIndex } from "./runners.ts";
 
 /** Deployment-owned allowlist env: CSV of allowed Pi route (profile) names. Default off. */
@@ -296,6 +297,8 @@ export interface PiAdapterResult {
   kind: PiAdapterKind;
   /** Absent means the provider reported no usage (missing), never zero. */
   usage?: PiUsage;
+  /** Stated allowance spend in USD, when the provider reported one (missing is unknown, never zero). */
+  allowanceUsd?: number;
   /** True only for auth-expiry results. */
   authExpired?: boolean;
   /** Quota class plus the reset the provider actually stated (never guessed). */
@@ -429,6 +432,10 @@ export interface PiProviderOutcome {
   headers?: Record<string, string>;
   /** True when Jumi's own cancel/timeout aborted the turn (never a provider error). */
   abortedByCaller?: boolean;
+  /** Aggregated token usage stated across the session branch (absent is unknown, never zero). */
+  usage?: PiUsage;
+  /** Aggregated allowance spend in USD stated across the session branch (absent is unknown). */
+  allowanceUsd?: number;
 }
 
 /** Normalize response headers to a lowercase-name record. */
@@ -513,9 +520,10 @@ export function classifyPiProviderOutcome(
   const errorMessage = outcome?.errorMessage ?? "";
   const stopReason = outcome?.stopReason;
   const status = outcome?.status;
-  if (outcome?.abortedByCaller) return piAdapterCancelled(errorMessage || "aborted");
-  if (PI_DENIED_RE.test(errorMessage)) return piAdapterDenied(errorMessage.slice(0, 500));
-  if (PI_AUTH_RE.test(errorMessage)) return piAdapterAuthExpired(errorMessage.slice(0, 500));
+  const telemetry = piTelemetryFieldsForOutcome(outcome);
+  if (outcome?.abortedByCaller) return { ...piAdapterCancelled(errorMessage || "aborted"), ...telemetry };
+  if (PI_DENIED_RE.test(errorMessage)) return { ...piAdapterDenied(errorMessage.slice(0, 500)), ...telemetry };
+  if (PI_AUTH_RE.test(errorMessage)) return { ...piAdapterAuthExpired(errorMessage.slice(0, 500)), ...telemetry };
   if (PI_QUOTA_RE.test(errorMessage)) {
     const delaySeconds = piQuotaDelaySeconds(errorMessage);
     const headerRetryAfterMs = parsePiProviderRetryAfterMs(outcome?.headers, nowMs);
@@ -526,6 +534,7 @@ export function classifyPiProviderOutcome(
         ...(retryAfterMs !== undefined ? { retryAfterMs, resetAtMs: nowMs + retryAfterMs } : {}),
       }),
       ...(status !== undefined ? { providerStatus: status } : {}),
+      ...telemetry,
     };
   }
   const delaySeconds = piQuotaDelaySeconds(errorMessage);
@@ -539,6 +548,7 @@ export function classifyPiProviderOutcome(
           resetAtMs: nowMs + retryAfterMs,
         }),
         ...(status !== undefined ? { providerStatus: status } : {}),
+        ...telemetry,
       };
     }
     // Sub-quota-scale retry delay: a per-request rate limit for the infra
@@ -547,9 +557,11 @@ export function classifyPiProviderOutcome(
       ...piAdapterProviderFailure(errorMessage.slice(0, 500), true),
       retryAfterMs: Math.min(retryAfterMs, PI_PROVIDER_RETRY_AFTER_MAX_MS),
       ...(status !== undefined ? { providerStatus: status } : {}),
+      ...telemetry,
     };
   }
-  if (status === 401) return piAdapterAuthExpired((errorMessage || "401 Unauthorized").slice(0, 500));
+  if (status === 401)
+    return { ...piAdapterAuthExpired((errorMessage || "401 Unauthorized").slice(0, 500)), ...telemetry };
   if (status !== undefined) {
     const retryAfterMs = parsePiProviderRetryAfterMs(outcome?.headers, nowMs);
     if (isPiRetryableProviderStatus(status)) {
@@ -557,6 +569,7 @@ export function classifyPiProviderOutcome(
         ...piAdapterProviderFailure((errorMessage || `provider HTTP ${status}`).slice(0, 500), true),
         ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
         providerStatus: status,
+        ...telemetry,
       };
     }
     return {
@@ -566,21 +579,25 @@ export function classifyPiProviderOutcome(
       ),
       ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
       providerStatus: status,
+      ...telemetry,
     };
   }
   const providerSided = stopReason === "error" || stopReason === "aborted";
   if (providerSided) {
     const headerRetryAfterMs = parsePiProviderRetryAfterMs(outcome?.headers, nowMs);
-    return piAdapterProviderFailure(
-      (errorMessage || "provider failure").slice(0, 500),
-      true,
-      headerRetryAfterMs !== undefined ? { retryAfterMs: headerRetryAfterMs } : undefined
-    );
+    return {
+      ...piAdapterProviderFailure(
+        (errorMessage || "provider failure").slice(0, 500),
+        true,
+        headerRetryAfterMs !== undefined ? { retryAfterMs: headerRetryAfterMs } : undefined
+      ),
+      ...telemetry,
+    };
   }
-  return piAdapterProviderFailure(
-    (errorMessage || "provider failure").slice(0, 500),
-    PI_TRANSIENT_RE.test(errorMessage)
-  );
+  return {
+    ...piAdapterProviderFailure((errorMessage || "provider failure").slice(0, 500), PI_TRANSIENT_RE.test(errorMessage)),
+    ...telemetry,
+  };
 }
 
 /** Last model-response captured from the wrapped runtime (model calls only). */
@@ -684,6 +701,12 @@ export function buildPiProviderOutcome(
   if (lastResponse.status !== undefined) outcome.status = lastResponse.status;
   if (lastResponse.headers !== undefined) outcome.headers = lastResponse.headers;
   if (abortedByCaller) outcome.abortedByCaller = true;
+  // Aggregate real usage/allowance stated across every model request in
+  // the trial (once per assistant message). Missing stays unknown, never
+  // zero, and a trial that did work but did not pass still carries spend.
+  const telemetry = collectPiSessionTelemetry(branch);
+  if (telemetry.usage !== undefined) outcome.usage = telemetry.usage;
+  if (telemetry.allowanceUsd !== undefined) outcome.allowanceUsd = telemetry.allowanceUsd;
   return outcome;
 }
 

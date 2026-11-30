@@ -433,7 +433,7 @@ describe("independent review plus selection", () => {
     expect(ordered.map((r) => r.name)).toEqual(["opus-review"]);
   });
 
-  test("no eligible reviewer stays fail-closed", () => {
+  test("no eligible reviewer falls back to the whole chain", () => {
     const chain: NamedRunner[] = [{ name: "grok-review", type: "opencode", model: "xai/grok-4.6" }];
     const outcome = resolveIndependentReviewers({
       chain,
@@ -451,7 +451,10 @@ describe("independent review plus selection", () => {
       policy,
       headSha: "h",
     });
-    expect(outcome.kind).toBe("refused");
+    expect(outcome.kind).toBe("selected");
+    if (outcome.kind !== "selected") throw new Error("expected selected");
+    expect(outcome.fallback).toBe(true);
+    expect(outcome.eligible.map((r) => r.name)).toEqual(["grok-review"]);
   });
 });
 
