@@ -16,7 +16,7 @@
     "ci": "bun run lint && bun run typecheck && bun run lint:repo && bun run knip && bun test"
   },
   "dependencies": {
-    "@earendil-works/pi-ai": "1.6.1",
+    "@earendil-works/pi-ai": "1.7.0",
     "@earendil-works/pi-coding-agent": "1.7.0",
     "@modelcontextprotocol/sdk": "1.32.2",
     "typebox": "1.4.7",
