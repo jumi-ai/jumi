@@ -255,14 +255,10 @@ export async function runReviewJob(
     logger(`${job.owner}/${job.repo}#${job.prNumber} skipped: ${PR_AUTHOR_CANNOT_PUSH}`);
     return { status: "skipped", reason: PR_AUTHOR_CANNOT_PUSH };
   }
-  // Merge-conflict deferral (jumi#1099): a confirmed conflict parks review
-  // even when CI is green or the no-CI fallback would otherwise run. Unknown
-  // (still calculating, unreadable) fails open to the CI gate below; bounded
-  // unknown retries live in the dispatch tick, never here.
-  if (pr.mergeable === false) {
-    const { MERGE_CONFLICT_WAIT_REASON } = await import("./review_conflict.ts");
-    logger(`${job.owner}/${job.repo}#${job.prNumber} skipped: ${MERGE_CONFLICT_WAIT_REASON}`);
-    return { status: "skipped", reason: MERGE_CONFLICT_WAIT_REASON };
+  const conflict = (await import("./review_conflict.ts")).conflictReason(pr);
+  if (conflict) {
+    logger(`${job.owner}/${job.repo}#${job.prNumber} skipped: ${conflict}`);
+    return { status: "skipped", reason: conflict };
   }
   let noCiNote: string | undefined;
   let ciChecks: CiCheckSummary[] | undefined;
@@ -789,63 +785,21 @@ export function createFetchHandler(config: ServiceConfig, deps: FetchHandlerDeps
         }
       }
 
-      // Merge-conflict retarget reconcile (jumi#1099): `edited` (e.g. base
-      // change) re-evaluates a parked conflict wait. Only parked PRs wake;
-      // all other edits fall through to the worker router and stay skipped.
-      // Production wake path for Gitea retargets is this `pull_request
-      // edited` handler in the server router.
-      if (event === "pull_request" && reviewAction === "edited") {
-        try {
-          const payload = parsePullRequestPayload(rawBody);
-          const [owner, repo] = payload.repository.full_name.split("/");
-          if (owner && repo && deps.worker?.api) {
-            const { wakeConflictWaitForPull } = await import("./review_conflict.ts");
-            const woken = await wakeConflictWaitForPull({
-              owner,
-              repo,
-              prNumber: payload.pull_request.number,
-              headSha: payload.pull_request.head?.sha ?? "",
-              ...(payload.pull_request.updated_at ? { prUpdatedAt: payload.pull_request.updated_at } : {}),
-              ...(typeof payload.pull_request.base?.ref === "string" && payload.pull_request.base.ref
-                ? { baseBranch: payload.pull_request.base.ref }
-                : {}),
-              api: deps.worker.api as never,
-              review: deps.queue as never,
-              ciHome: deps.ciHome ?? config.home,
-              logger,
-              delivery: `conflict-edited-${delivery}`,
-            });
-            if (woken) {
-              logger(`${woken.queued ? "woke" : "kept"} ${woken.key} via retarget edited`);
-              return markDurable(json(202, woken));
-            }
-          }
-        } catch (err) {
-          logger(`conflict retarget reconcile failed: ${(err as Error)?.message ?? String(err)}`);
-        }
+      if (event === "pull_request" && reviewAction === "edited" && deps.worker?.api) {
+        const { editedWakeFromBody } = await import("./review_conflict.ts");
+        const w = await editedWakeFromBody({
+          api: deps.worker.api as never,
+          review: deps.queue as never,
+          ciHome: deps.ciHome ?? config.home,
+          logger,
+          rawBody,
+          delivery: `conflict-edited-${delivery}`,
+        });
+        if (w) return markDurable(json(202, w));
       }
-      // Close while parked settles the review ledger before the worker
-      // router owns the response, so a parked conflict wait never reviews.
       if (deps.worker && (reviewAction === "closed" || reviewAction === "merged")) {
-        try {
-          const payload = parsePullRequestPayload(rawBody);
-          const [owner, repo] = payload.repository.full_name.split("/");
-          const queueStore = deps.queue as unknown as {
-            sits?: { markPullClosed?: (o: string, r: string, n: number) => Promise<void> };
-          };
-          if (owner && repo) {
-            await settleReviewsForClosedPull(
-              queueStore?.sits,
-              deps.queue,
-              owner,
-              repo,
-              payload.pull_request.number,
-              logger
-            );
-          }
-        } catch {
-          // Best-effort; the worker handler owns the response.
-        }
+        const { settleClosedFromBody } = await import("./review_conflict.ts");
+        await settleClosedFromBody((deps.queue as { sits?: unknown })?.sits, deps.queue, rawBody, logger);
       }
       if (deps.worker) {
         return markDurable(
@@ -1333,34 +1287,17 @@ export async function processEngineTick(
   } catch {
     // Fail-open to the forge-authoritative check below.
   }
-  // Merge-conflict deferral (jumi#1099): re-evaluate the live merge state
-  // before dispatch. A confirmed conflict requeues as a waiting row (no
-  // model, no verdict) so a resolving head push, a push to the PR's actual
-  // target (including non-default), or a retarget wakes it. Unknown (still
-  // calculating, transient read failure, generic `blocked`, missing CI)
-  // fails open to the ordinary eligibility and CI rules, whose existing
-  // lookup budget and due-work provide the bounded retries.
-  try {
-    const { CONFLICT_WAIT_FALLBACK_MS, encodeConflictWait, MERGE_CONFLICT_WAIT_REASON, resolveMergeConflictState } =
-      await import("./review_conflict.ts");
-    const conflict = await resolveMergeConflictState(api, row.owner, row.repo, row.prNumber, logger);
-    if (conflict.state === "conflict") {
-      const nowMs = extras.now?.() ?? Date.now();
-      const ok = await store.requeueInfra(
-        row.id,
-        leasedBy,
-        CONFLICT_WAIT_FALLBACK_MS,
-        encodeConflictWait(nowMs),
-        new Date(nowMs),
-        null
-      );
-      if (ok) logger(`${row.jobKey} conflict wait: ${MERGE_CONFLICT_WAIT_REASON}`);
-      else logger(`${row.jobKey} conflict wait requeue failed`);
-      return "processed";
-    }
-  } catch (err) {
-    logger(`${row.jobKey} conflict recheck failed open: ${(err as Error)?.message ?? String(err)}`);
-  }
+  if (
+    await (await import("./review_conflict.ts")).requeueIfConflicted(
+      store as never,
+      api as never,
+      row as never,
+      leasedBy,
+      extras.now?.() ?? Date.now(),
+      logger
+    )
+  )
+    return "processed";
   // Repository mode is read when the job starts so a change on the default
   // branch applies to the next job without a restart; a running job finishes.
   // Off mode starts no job of any kind and posts no status: settle the row as

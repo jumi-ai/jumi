@@ -341,3 +341,232 @@ export async function wakeConflictWaitForPull(opts: {
   });
   return result;
 }
+
+export function conflictReason(pr: Pick<Pull, "mergeable">): string | undefined {
+  return pr.mergeable === false ? MERGE_CONFLICT_WAIT_REASON : undefined;
+}
+
+export type ConflictGetPR = { getPR: (o: string, r: string, n: number) => Promise<Pull> };
+
+export async function parkIfConflicted(
+  queue: {
+    enqueue: (job: import("./types.ts").ReviewJob, opts?: import("./review_jobs.ts").EnqueueReviewOpts) => unknown;
+  },
+  job: import("./types.ts").ReviewJob,
+  getPR: ConflictGetPR["getPR"] | undefined,
+  logger?: (m: string) => void,
+  nowMs?: number
+): Promise<unknown | undefined> {
+  if (typeof getPR !== "function") return undefined;
+  let pr: Pull | undefined;
+  try {
+    pr = await getPR(job.owner, job.repo, job.prNumber);
+  } catch (err) {
+    logger?.(`conflict gate: PR read failed for ${job.owner}/${job.repo}#${job.prNumber}: ${errorMessage(err)}`);
+    return undefined;
+  }
+  if (pr?.state === "open" && !pr.merged && pr.mergeable === false) {
+    const at = nowMs ?? Date.now();
+    logger?.(`conflict gate: parking ${job.owner}/${job.repo}#${job.prNumber}@${job.headSha}`);
+    return queue.enqueue(job, {
+      waitUntilMs: at + CONFLICT_WAIT_FALLBACK_MS,
+      waitMarker: encodeConflictWait(at),
+      nowMs: at,
+    });
+  }
+  return undefined;
+}
+
+export async function holdIfConflicted(
+  queue: {
+    enqueue: (job: import("./types.ts").ReviewJob, opts?: import("./review_jobs.ts").EnqueueReviewOpts) => unknown;
+  },
+  job: import("./types.ts").ReviewJob,
+  key: string,
+  getPR: ConflictGetPR["getPR"] | undefined,
+  logger?: (m: string) => void,
+  nowMs?: number
+): Promise<{ key: string; queued: false; waiting: true } | undefined> {
+  if (typeof getPR !== "function") return undefined;
+  try {
+    const pr = await getPR(job.owner, job.repo, job.prNumber);
+    if (pr?.state === "open" && !pr.merged && pr.mergeable === false) {
+      const at = nowMs ?? Date.now();
+      logger?.(`CI wake: still conflicted ${key}, keeping conflict wait`);
+      await queue.enqueue(job, {
+        waitUntilMs: at + CONFLICT_WAIT_FALLBACK_MS,
+        waitMarker: encodeConflictWait(at),
+        nowMs: at,
+      });
+      return { key, queued: false, waiting: true };
+    }
+  } catch (err) {
+    logger?.(`CI wake conflict recheck failed open for ${key}: ${errorMessage(err)}`);
+  }
+  return undefined;
+}
+
+export async function requeueIfConflicted(
+  store: { requeueInfra: (id: number, by: string, ms: number, m: string, at: Date, x: null) => Promise<boolean> },
+  api: ConflictGetPR,
+  row: { id: number; owner: string; repo: string; prNumber: number; jobKey: string },
+  leasedBy: string,
+  nowMs: number,
+  logger?: (m: string) => void
+): Promise<boolean> {
+  try {
+    const c = await resolveMergeConflictState(api, row.owner, row.repo, row.prNumber, logger);
+    if (c.state !== "conflict") return false;
+    const ok = await store.requeueInfra(
+      row.id,
+      leasedBy,
+      CONFLICT_WAIT_FALLBACK_MS,
+      encodeConflictWait(nowMs),
+      new Date(nowMs),
+      null
+    );
+    logger?.(
+      ok ? `${row.jobKey} conflict wait: ${MERGE_CONFLICT_WAIT_REASON}` : `${row.jobKey} conflict wait requeue failed`
+    );
+    return true;
+  } catch (err) {
+    logger?.(`${row.jobKey} conflict recheck failed open: ${errorMessage(err)}`);
+    return false;
+  }
+}
+
+export async function editedWake(input: {
+  api: never;
+  review: never;
+  ciHome: string;
+  logger?: (m: string) => void;
+  owner: string;
+  repo: string;
+  prNumber: number;
+  headSha: string;
+  prUpdatedAt?: string;
+  baseBranch?: string;
+  delivery: string;
+}): Promise<{ queued: boolean; key: string } | undefined> {
+  try {
+    const w = await wakeConflictWaitForPull({ ...input, api: input.api as never, review: input.review as never });
+    if (w) input.logger?.(`${w.queued ? "woke" : "kept"} ${w.key} via retarget edited`);
+    return w;
+  } catch (err) {
+    input.logger?.(`conflict retarget reconcile failed: ${errorMessage(err)}`);
+    return undefined;
+  }
+}
+
+export async function pushWake(input: {
+  pushRef: string | undefined;
+  owner: string;
+  repo: string;
+  api: never;
+  review: never;
+  ciHome: string;
+  logger?: (m: string) => void;
+}): Promise<{ woken: number; kept: number }> {
+  try {
+    const r = await wakeConflictWaitsForPush({ ...input, api: input.api as never, review: input.review as never });
+    if (r.woken > 0 || r.kept > 0)
+      input.logger?.(
+        `conflict push reconcile ${input.owner}/${input.repo}@${input.pushRef} woken=${r.woken} kept=${r.kept}`
+      );
+    return r;
+  } catch (err) {
+    input.logger?.(`conflict push reconcile failed: ${errorMessage(err)}`);
+    return { woken: 0, kept: 0 };
+  }
+}
+
+export async function settleClosed(
+  sits: unknown,
+  queue: unknown,
+  owner: string,
+  repo: string,
+  n: number,
+  logger?: (m: string) => void
+): Promise<void> {
+  try {
+    const { settleReviewsForClosedPull } = await import("./worker_webhook.ts");
+    await (
+      settleReviewsForClosedPull as (
+        s: unknown,
+        q: unknown,
+        o: string,
+        r: string,
+        x: number,
+        l?: (m: string) => void
+      ) => Promise<void>
+    )(sits, queue, owner, repo, n, logger);
+  } catch {
+    /* best-effort */
+  }
+}
+
+export async function settleClosedFromBody(
+  sits: unknown,
+  queue: unknown,
+  rawBody: Uint8Array,
+  logger?: (m: string) => void
+): Promise<void> {
+  try {
+    const { parsePullRequestPayload } = await import("./webhook.ts");
+    const q = parsePullRequestPayload(rawBody);
+    const [o, r] = q.repository.full_name.split("/");
+    if (o && r) await settleClosed(sits, queue, o, r, q.pull_request.number, logger);
+  } catch {
+    /* best-effort */
+  }
+}
+
+export async function editedWakeFromBody(input: {
+  api: never;
+  review: never;
+  ciHome: string;
+  logger?: (m: string) => void;
+  rawBody: Uint8Array;
+  delivery: string;
+}): Promise<{ queued: boolean; key: string } | undefined> {
+  const { parsePullRequestPayload } = await import("./webhook.ts");
+  const q = parsePullRequestPayload(input.rawBody);
+  const [o, r] = q.repository.full_name.split("/");
+  if (!o || !r) return undefined;
+  return editedWake({
+    api: input.api,
+    review: input.review,
+    ciHome: input.ciHome,
+    logger: input.logger,
+    owner: o,
+    repo: r,
+    prNumber: q.pull_request.number,
+    headSha: q.pull_request.head?.sha ?? "",
+    ...(q.pull_request.updated_at ? { prUpdatedAt: q.pull_request.updated_at } : {}),
+    ...(typeof q.pull_request.base?.ref === "string" && q.pull_request.base.ref
+      ? { baseBranch: q.pull_request.base.ref }
+      : {}),
+    delivery: input.delivery,
+  });
+}
+
+export async function pushWakeFromBody(input: {
+  pushRef: string | undefined;
+  fullName: string | undefined;
+  api: never;
+  review: never;
+  ciHome: string;
+  logger?: (m: string) => void;
+}): Promise<{ woken: number; kept: number }> {
+  const [o, r] = (input.fullName ?? "").split("/");
+  if (!o || !r) return { woken: 0, kept: 0 };
+  return pushWake({
+    pushRef: input.pushRef,
+    owner: o,
+    repo: r,
+    api: input.api,
+    review: input.review,
+    ciHome: input.ciHome,
+    logger: input.logger,
+  });
+}
