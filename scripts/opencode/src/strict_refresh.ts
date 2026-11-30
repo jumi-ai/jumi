@@ -235,7 +235,7 @@ export type StrictRefreshPolicy = WebhookPolicy & {
 export type StrictRefreshApi = Pick<IssueApi, "listOpenPulls" | "getIssue"> &
   Partial<
     StrictBranchApi &
-      Pick<IssueApi, "getRepoFile" | "listPullCommits" | "getPR" | "listCommitStatuses" | "listCheckRuns">
+      Pick<IssueApi, "getRepo" | "getRepoFile" | "listPullCommits" | "getPR" | "listCommitStatuses" | "listCheckRuns">
   > &
   Partial<{
     listIssueTimeline: (
@@ -350,7 +350,7 @@ async function strictHolderPull(opts: {
 }
 
 async function strictIgnoreLabel(
-  api: Partial<Pick<IssueApi, "getRepoFile">>,
+  api: Partial<Pick<IssueApi, "getRepo" | "getRepoFile">>,
   owner: string,
   repo: string,
   defaultBranch: string,
@@ -382,7 +382,7 @@ async function strictIgnoreLabel(
  * shared-waiter paths. Settings-unreadable fails closed (treated as left).
  */
 export async function isStrictRefreshLeftToAuthor(
-  api: Partial<Pick<IssueApi, "listPullCommits" | "getRepoFile">> | undefined,
+  api: Partial<Pick<IssueApi, "getRepo" | "listPullCommits" | "getRepoFile">> | undefined,
   owner: string,
   repo: string,
   pr: Pull,
@@ -487,7 +487,7 @@ async function collectReadyStrictCandidates(opts: {
   owner: string;
   repo: string;
   policy: StrictRefreshPolicy;
-  api: Partial<Pick<IssueApi, "getRepoFile" | "listPullCommits" | "getPR" | "listCommitStatuses" | "listCheckRuns">>;
+  api: Partial<Pick<IssueApi, "getRepo" | "getRepoFile" | "listPullCommits" | "getPR" | "listCommitStatuses" | "listCheckRuns">>;
   defaultBranch: string;
   baseBranch: string;
   requiredContexts?: string[];
@@ -876,7 +876,7 @@ async function releaseStaleStrictSlot(opts: {
   baseSha: string;
   pulls: Pull[];
   policy: StrictRefreshPolicy;
-  api: Partial<Pick<IssueApi, "getRepoFile" | "listPullCommits" | "getPR" | "listCommitStatuses" | "listCheckRuns">>;
+  api: Partial<Pick<IssueApi, "getRepo" | "getRepoFile" | "listPullCommits" | "getPR" | "listCommitStatuses" | "listCheckRuns">>;
   defaultBranch: string;
   requiredContexts?: string[];
   nowMs?: number;
@@ -949,7 +949,7 @@ async function reconcileStrictSlotForCandidates(opts: {
   pulls: Pull[];
   ready: Pull[];
   policy: StrictRefreshPolicy;
-  api: Partial<Pick<IssueApi, "getRepoFile" | "listPullCommits" | "getPR" | "listCommitStatuses" | "listCheckRuns">>;
+  api: Partial<Pick<IssueApi, "getRepo" | "getRepoFile" | "listPullCommits" | "getPR" | "listCommitStatuses" | "listCheckRuns">>;
   defaultBranch: string;
   cloneUrl: string;
   requiredContexts?: string[];
@@ -1240,7 +1240,7 @@ export async function shouldEnqueueStrictRefreshForPR(opts: {
     StrictBranchApi &
       Pick<
         IssueApi,
-        "getRepoFile" | "listPullCommits" | "listOpenPulls" | "getPR" | "listCommitStatuses" | "listCheckRuns"
+        "getRepo" | "getRepoFile" | "listPullCommits" | "listOpenPulls" | "getPR" | "listCommitStatuses" | "listCheckRuns"
       >
   > &
     Partial<{
