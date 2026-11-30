@@ -88,8 +88,11 @@ export async function loadOwnerLoginLists(
         const info = await getRepo.call(api, trimmedOwner, candidate);
         const branch = info?.default_branch?.trim() ? info.default_branch.trim() : "";
         if (!branch) {
-          // Repo exists but names no branch: missing, stop without the alias.
-          return {};
+          // Repo exists but names no branch: unreadable, fail closed like a
+          // forge error (matches `loadOwnerState`/`loadOwnerSettings`).
+          const msg = `default branch for ${trimmedOwner}/${candidate} cannot be resolved`;
+          log?.(`owner settings unreadable for ${trimmedOwner}/${candidate}: ${msg}`);
+          throw markOwnerUnreadable(new Error(msg));
         }
         ownerRef = branch;
       } catch (err) {

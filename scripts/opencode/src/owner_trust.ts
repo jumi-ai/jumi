@@ -50,7 +50,13 @@ export async function loadOwnerTrustedSenders(
         log?.(`owner settings unreadable for ${trimmedOwner}/${repo}: ${errorMessage(err)}`);
         throw markOwnerFileUnreadable(err);
       }
-      if (!ownerRef) return undefined;
+      if (!ownerRef) {
+        // Repo exists but names no branch: unreadable, fail closed like a
+        // forge error (matches `loadOwnerState`/`loadOwnerSettings`).
+        const msg = `default branch for ${trimmedOwner}/${repo} cannot be resolved`;
+        log?.(`owner settings unreadable for ${trimmedOwner}/${repo}: ${msg}`);
+        throw markOwnerFileUnreadable(new Error(msg));
+      }
       let file: { found: boolean; content?: string };
       try {
         const getFile = api.getRepoFile;
