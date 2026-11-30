@@ -206,7 +206,7 @@ export function normalizeSitReason(reason: string | null | undefined): RouterSit
   return undefined;
 }
 
-export interface RouterSitStore {
+export interface RouterSitStore extends MW.MaintainerWaitMethods {
   migrate(): Promise<void>;
   remember(owner: string, repo: string, number: number, reason: RouterSitReason): Promise<void>;
   clear(owner: string, repo: string, number: number): Promise<void>;
@@ -218,17 +218,6 @@ export interface RouterSitStore {
   /** Forge-free closed check for the engine backstop. Absent means unknown (not closed). */
   isPullClosed?(owner: string, repo: string, number: number): Promise<boolean>;
   listClosedPulls?(): Promise<ClosedPullRecord[]>;
-  /** Explicit PR identity for new maintainer waits. Absent on old images. */
-  rememberMaintainerWait?(
-    owner: string,
-    repo: string,
-    prNumber: number,
-    headSha?: string,
-    decidedAtMs?: number
-  ): Promise<void>;
-  clearMaintainerWait?(owner: string, repo: string, prNumber: number): Promise<void>;
-  getMaintainerWait?(owner: string, repo: string, prNumber: number): Promise<MW.MaintainerWaitRecord | undefined>;
-  listMaintainerWaits?(): Promise<MW.MaintainerWaitRecord[]>;
 }
 
 export interface ClosedPullRecord {

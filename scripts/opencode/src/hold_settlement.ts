@@ -1,6 +1,7 @@
 import { JUMI_REVIEW_CONTEXT, latestStatuses } from "./ci.ts";
 import { isJumiWorkerBody } from "./followup_webhook.ts";
 import { resolveSettledHoldThreads } from "./hold_resolve.ts";
+import { snapshotMaintainerWaitVersionBestEffort } from "./maintainer_wait_store.ts";
 import { senderCanSteer } from "./permissions.ts";
 import type { Comment, InlineComment, Pull, PullReview } from "./ports.ts";
 import {
@@ -341,28 +342,9 @@ export async function settleFollowUpHold(opts: SettleFollowUpHoldOpts): Promise<
       );
       return;
     }
-    // Snapshot the ledger version before the fresh forge reads: the single
-    // per-PR maintainer-wait row is overwritten by each new question, so the
-    // guarded clear at the end only clears when the row still carries this
-    // version. A newer wait that appears mid-settle keeps the board state,
-    // even on the same head SHA. Best-effort: an unreadable snapshot clears
-    // nothing by itself (the guarded clear falls back to the head check).
-    let expectedMaintainerWaitDecidedAt: number | undefined;
-    let hadMaintainerWaitAtSnapshot = false;
-    let maintainerWaitSnapshotFailed = false;
-    try {
-      const snap = await opts.sits?.getMaintainerWait?.(opts.owner, opts.repo, opts.prNumber);
-      if (snap && Number.isFinite(snap.decidedAt)) {
-        expectedMaintainerWaitDecidedAt = snap.decidedAt;
-        hadMaintainerWaitAtSnapshot = true;
-      } else if (snap) {
-        hadMaintainerWaitAtSnapshot = true;
-      }
-    } catch {
-      expectedMaintainerWaitDecidedAt = undefined;
-      hadMaintainerWaitAtSnapshot = false;
-      maintainerWaitSnapshotFailed = true;
-    }
+    // Snapshot the ledger version before the fresh forge reads so the
+    // guarded clear only clears the matching review (see snapshot helper).
+    const waitVersion = await snapshotMaintainerWaitVersionBestEffort(opts.sits, opts.owner, opts.repo, opts.prNumber);
 
     let holdEnabled = true;
     let blockingAuthors: readonly string[] | undefined;
@@ -610,7 +592,7 @@ export async function settleFollowUpHold(opts: SettleFollowUpHoldOpts): Promise<
         );
         return;
       }
-      if (opts.sits && (hadMaintainerWaitAtSnapshot || maintainerWaitSnapshotFailed)) {
+      if (opts.sits && (waitVersion.hadWait || waitVersion.snapshotFailed)) {
         await clearSettledMaintainerWaitBestEffort(
           opts.sits,
           opts.owner,
@@ -618,7 +600,7 @@ export async function settleFollowUpHold(opts: SettleFollowUpHoldOpts): Promise<
           opts.prNumber,
           sha,
           log,
-          expectedMaintainerWaitDecidedAt
+          waitVersion.expectedDecidedAtMs
         );
       }
       if (holdEnabled && openMaintainers > 0) {
@@ -645,7 +627,7 @@ export async function settleFollowUpHold(opts: SettleFollowUpHoldOpts): Promise<
       // stop showing the wait without re-posting. Other non-pending states
       // keep the wait per the settlement policy.
       const settledState = statusInput.kind === "known" ? (statusInput.state ?? "").toLowerCase() : "";
-      if (settledState === "success" && opts.sits && (hadMaintainerWaitAtSnapshot || maintainerWaitSnapshotFailed)) {
+      if (settledState === "success" && opts.sits && (waitVersion.hadWait || waitVersion.snapshotFailed)) {
         const sha = hold?.headSha ?? currentHeadSha;
         await clearSettledMaintainerWaitBestEffort(
           opts.sits,
@@ -654,7 +636,7 @@ export async function settleFollowUpHold(opts: SettleFollowUpHoldOpts): Promise<
           opts.prNumber,
           sha,
           log,
-          expectedMaintainerWaitDecidedAt
+          waitVersion.expectedDecidedAtMs
         );
       }
       // The release already posted on an earlier wake but a resolve failed

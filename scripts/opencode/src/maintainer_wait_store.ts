@@ -354,9 +354,8 @@ export async function pgMarkPullClosedRow(sql: SqlClient, owner: string, repo: s
   }
 }
 
-/** Minimal structural surface for the best-effort helpers. No import cycle with the sit store. */
-export interface MaintainerWaitSink {
-  clear(owner: string, repo: string, number: number): Promise<void>;
+/** Explicit PR identity methods shared by the sit store. No import cycle with the sit store. */
+export interface MaintainerWaitMethods {
   rememberMaintainerWait?(
     owner: string,
     repo: string,
@@ -366,6 +365,12 @@ export interface MaintainerWaitSink {
   ): Promise<void>;
   clearMaintainerWait?(owner: string, repo: string, prNumber: number): Promise<void>;
   getMaintainerWait?(owner: string, repo: string, prNumber: number): Promise<MaintainerWaitRecord | undefined>;
+  listMaintainerWaits?(): Promise<MaintainerWaitRecord[]>;
+}
+
+/** Minimal structural surface for the best-effort helpers. No import cycle with the sit store. */
+export interface MaintainerWaitSink extends MaintainerWaitMethods {
+  clear(owner: string, repo: string, number: number): Promise<void>;
 }
 
 /** Best-effort explicit PR identity for a new maintainer wait. Never throws. */
@@ -450,4 +455,36 @@ export async function clearSettledMaintainerWaitBestEffort(
   }
   await clearMaintainerWaitBestEffort(sits, owner, repo, prNumber, logger);
   return true;
+}
+
+/** Ledger version snapshot for the guarded clear. Lives here so `hold_settlement.ts` stays small. */
+export interface MaintainerWaitVersionSnapshot {
+  expectedDecidedAtMs?: number;
+  hadWait: boolean;
+  snapshotFailed: boolean;
+}
+
+/**
+ * Snapshot the ledger version before the fresh forge reads. The single
+ * per-PR row is overwritten by each new question, so the guarded clear only
+ * clears when the row still carries this version. Best-effort: an
+ * unreadable snapshot clears nothing by itself (the guarded clear falls
+ * back to the head check).
+ */
+export async function snapshotMaintainerWaitVersionBestEffort(
+  sits: MaintainerWaitSink | undefined,
+  owner: string,
+  repo: string,
+  prNumber: number
+): Promise<MaintainerWaitVersionSnapshot> {
+  try {
+    const snap = await sits?.getMaintainerWait?.(owner, repo, prNumber);
+    if (snap && Number.isFinite(snap.decidedAt)) {
+      return { expectedDecidedAtMs: snap.decidedAt, hadWait: true, snapshotFailed: false };
+    }
+    if (snap) return { hadWait: true, snapshotFailed: false };
+  } catch {
+    return { expectedDecidedAtMs: undefined, hadWait: false, snapshotFailed: true };
+  }
+  return { expectedDecidedAtMs: undefined, hadWait: false, snapshotFailed: false };
 }
