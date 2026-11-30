@@ -74,6 +74,7 @@ import {
   TIMEOUT_KEYS,
   unknownKeyError,
 } from "./repo_settings_shared.ts";
+import { effectiveTrustedSenderLogins } from "./repo_settings_trust.ts";
 import { globToRegExp } from "./review_md.ts";
 import { errorMessage } from "./util/error.ts";
 
@@ -977,109 +978,15 @@ export async function loadEffectiveBlockingQuestionAuthors(
 }
 
 /**
- * Repository-file keys the owner file may not set (see #1026). The owner
- * layer itself lands with #1029; until then this list documents the
- * repository-only keys so the owner reader can reject them from day one.
- * `additional_trusted_senders` is repository-only: the owner file sets the
- * base list (`trusted_senders`), never the additions.
+ * Trusted-sender trust resolution lives in `repo_settings_trust.ts` (split
+ * under the file-size ratchet); re-exported here so existing importers keep
+ * importing from `repo_settings.ts`.
  */
-export const OWNER_DISALLOWED_KEYS: readonly string[] = ["additional_trusted_senders"];
-
-/** Whether a top-level `.jumi.yml` key is rejected in the owner file. */
-export function isOwnerDisallowedKey(key: string): boolean {
-  return (OWNER_DISALLOWED_KEYS as readonly string[]).includes(key);
-}
-
-/** Options for {@link effectiveTrustedSenderLogins} beyond the two today. */
-export interface EffectiveTrustedSenderOptions {
-  /** Owner-file base list (see #1029). Absent until the owner layer lands. */
-  ownerLogins?: readonly string[] | undefined | null;
-  /** Called when `additional_trusted_senders` is ignored (no base anywhere). */
-  log?: ((message: string) => void) | undefined;
-}
-
-/**
- * Effective trusted senders for a repository. The base list is the
- * repository's `trusted_senders` when set, otherwise the owner file's
- * (see #1029), otherwise the deployment list (`TRUSTED_SENDER_LOGINS`).
- * `additional_trusted_senders` appends to that base (case-insensitive
- * duplicates dropped, base order then additions order); the deployment list,
- * when set, then caps the combination (intersection), so the key never
- * widens the deployment ceiling — with only the env list as the base it
- * adds nothing new. When the deployment leaves it unset, the combination is
- * the list (listing is the admit, same as the env list today, no forge
- * permission lookup). No base anywhere (no repository, owner, or deployment
- * list) ignores the additions and returns no list (`undefined`,
- * write-access fallback): the key never mixes "listed" with "anyone with
- * write access". Combining otherwise valid policies can yield an explicitly
- * empty effective list (`[]`, no eligible senders): the deployment ceiling
- * stays authoritative and the empty list denies everyone without a forge
- * lookup. Invalid, missing, or unreadable files fall back to the deployment
- * list, so an invalid file never widens access. Blank deployment entries are
- * ignored (blank-only counts as unset). Matching stays case-insensitive
- * whole-login at the check site.
- */
-export function effectiveTrustedSenderLogins(
-  deployerLogins: readonly string[] | undefined | null,
-  settings: RepoSettingsLoad,
-  ownerOrOpts?: readonly string[] | undefined | null | EffectiveTrustedSenderOptions,
-  maybeLog?: (message: string) => void
-): readonly string[] | undefined {
-  let ownerLogins: readonly string[] | undefined | null;
-  let log: ((message: string) => void) | undefined;
-  if (typeof ownerOrOpts === "function") {
-    log = ownerOrOpts as (message: string) => void;
-  } else if (Array.isArray(ownerOrOpts)) {
-    ownerLogins = ownerOrOpts;
-  } else if (ownerOrOpts != null && typeof ownerOrOpts === "object") {
-    const opts = ownerOrOpts as EffectiveTrustedSenderOptions;
-    ownerLogins = opts.ownerLogins;
-    log = opts.log;
-  }
-  if (maybeLog !== undefined) log = maybeLog;
-  const deployer = [...(deployerLogins ?? [])].filter((entry) => entry.trim() !== "");
-  const hasDeployer = deployer.length > 0;
-  if (settings.state !== "valid") {
-    return hasDeployer ? deployer : undefined;
-  }
-  const repo = settings.trustedSenders;
-  const additions = settings.additionalTrustedSenders;
-  const hasAdditions = (additions ?? []).length > 0;
-  const owner = ownerLogins == null ? undefined : [...ownerLogins].filter((entry) => entry.trim() !== "");
-  const hasOwner = (owner ?? []).length > 0;
-  const hasRepo = repo !== undefined;
-  let base: string[] | undefined;
-  if (hasRepo) base = [...(repo as string[])];
-  else if (hasOwner) base = [...(owner as string[])];
-  else if (hasDeployer) base = [...deployer];
-  else base = undefined;
-  if (base === undefined) {
-    if (hasAdditions) {
-      log?.(
-        `additional_trusted_senders ignored: no base trusted-sender list ` +
-          `(no repository, owner, or deployment list), falling back to write access`
-      );
-    }
-    return hasDeployer ? deployer : undefined;
-  }
-  const seen = new Set<string>();
-  const combined: string[] = [];
-  for (const entry of base) {
-    const key = entry.trim().toLowerCase();
-    if (!key || seen.has(key)) continue;
-    seen.add(key);
-    combined.push(entry.trim());
-  }
-  for (const entry of additions ?? []) {
-    const key = entry.trim().toLowerCase();
-    if (!key || seen.has(key)) continue;
-    seen.add(key);
-    combined.push(entry.trim());
-  }
-  if (!hasDeployer) return combined;
-  const deployerKeys = new Set(deployer.map((entry) => entry.trim().toLowerCase()));
-  return combined.filter((entry) => deployerKeys.has(entry.trim().toLowerCase()));
-}
+export {
+  effectiveTrustedSenderLogins,
+  isOwnerDisallowedKey,
+  OWNER_DISALLOWED_KEYS,
+} from "./repo_settings_trust.ts";
 
 /**
  * Load the default-branch settings file and resolve its `trusted_senders`
