@@ -284,6 +284,33 @@ describe("owner settings denial (#1028)", () => {
     });
   }
 
+  test("winner repo without the file falls through to the alias (deny)", async () => {
+    // `<owner>/.jumi` exists but has no `.jumi.yml`; `<owner>/jumi-config`
+    // holds an invalid file. The gate must report invalid (deny) like the
+    // denial loader instead of missing (fail-open).
+    const invalidApi: any = {
+      getRepo: async () => ({ default_branch: "main" }),
+      getRepoFile: async (_o: string, r: string) =>
+        r === ".jumi" ? { found: false } : { found: true, content: INVALID_OWNER },
+    };
+    const invalidLoad = await loadOwnerSettings(invalidApi, "acme");
+    expect(invalidLoad.state).toBe("invalid");
+    expect(isOwnerBlocked(invalidLoad, false)).toBe(true);
+    // Alias fallback also applies when the winner repo itself is missing.
+    const missingRepoApi: any = {
+      getRepo: async (_o: string, r: string) => {
+        if (r === ".jumi") throw notFoundError();
+        return { default_branch: "main" };
+      },
+      getRepoFile: async (_o: string, r: string) => {
+        if (r === ".jumi") throw notFoundError();
+        return { found: true, content: INVALID_OWNER };
+      },
+    };
+    const missingRepoLoad = await loadOwnerSettings(missingRepoApi, "acme");
+    expect(missingRepoLoad.state).toBe("invalid");
+  });
+
   test("takeover and follow-up steering are refused with one shared note and no marker", async () => {
     const fake = makeRecordingForge({ ownerContent: INVALID_OWNER });
     const load = await loadOwnerSettings(fake.api, "acme");

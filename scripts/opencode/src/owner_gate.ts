@@ -55,9 +55,12 @@ function ownerDisplayName(owner: string, ownerRepo: string): string {
 
 /**
  * Load the owner file for the #1028 gate. Tries `<owner>/.jumi` then
- * `<owner>/jumi-config`; the first repo that exists wins. Missing repos /
- * missing files resolve to `{state:"missing"}`; reads that fail for another
- * reason resolve to `{state:"unreadable"}`. Never throws.
+ * `<owner>/jumi-config` (`.jumi` wins); a clean file miss on the winner
+ * falls through to the alias, matching the denial loader
+ * (`loadOwnerSnapshot` in `owner_settings.ts`). A present-but-blank file or
+ * an invalid file denies immediately without consulting the alias. Missing
+ * repos / missing files resolve to `{state:"missing"}`; reads that fail
+ * for another reason resolve to `{state:"unreadable"}`. Never throws.
  */
 export async function loadOwnerSettings(
   api: OwnerFileApi | undefined,
@@ -67,62 +70,79 @@ export async function loadOwnerSettings(
   const log = opts?.log ?? (() => undefined);
   if (!api || typeof api.getRepoFile !== "function") return { state: "missing" };
   const candidates = opts?.ownerRepo ? [opts.ownerRepo] : [...OWNER_SETTINGS_REPOS];
-  let resolvedRef = opts?.ref?.trim() ? opts.ref.trim() : undefined;
-  let resolvedRepo: string | undefined;
-  // Resolve the owner repo default branch when the caller did not pin a ref.
-  if (!resolvedRef && typeof api.getRepo === "function") {
+  const pinnedRef = opts?.ref?.trim() ? (opts.ref as string).trim() : undefined;
+  // A pinned ref is tried on every candidate (`.jumi` wins, alias fallback).
+  if (pinnedRef) {
+    let sawUnreadable: { error: string } | undefined;
     for (const candidate of candidates) {
+      let file: { found: boolean; content?: string };
       try {
-        const info = await api.getRepo(owner, candidate);
-        const branch = info?.default_branch?.trim();
-        if (branch) {
-          resolvedRef = branch;
-          resolvedRepo = candidate;
-          break;
-        }
-        // Repo exists but names no branch: treat as missing and stop.
-        resolvedRepo = candidate;
-        break;
+        file = await api.getRepoFile(owner, candidate, OWNER_SETTINGS_PATH, pinnedRef);
       } catch (err) {
-        if (!isNotFoundError(err)) {
-          log(`owner settings unreadable for ${owner}: ${errorMessage(err)}`);
-          return { state: "unreadable", error: errorMessage(err) };
-        }
-        // Try the next candidate.
+        if (isNotFoundError(err)) continue;
+        log(`owner settings unreadable for ${owner}: ${errorMessage(err)}`);
+        // A 404-like read for one candidate may still resolve via the alias.
+        // Any other failure is unreadable. Remember it in case the alias misses.
+        sawUnreadable = { error: errorMessage(err) };
+        continue;
       }
+      if (file.found !== true) continue;
+      if (typeof file.content !== "string" || file.content.trim() === "") {
+        const msg = `owner file has no content for ${owner}/${candidate}@${pinnedRef}`;
+        log(`owner settings unreadable for ${owner}: ${msg}`);
+        return { state: "unreadable", error: msg, ownerRepo: candidate, ref: pinnedRef };
+      }
+      const parsed = parseOwnerSettingsText(file.content);
+      if (!parsed.ok) {
+        return { state: "invalid", error: parsed.error, ownerRepo: candidate, ref: pinnedRef };
+      }
+      return { state: "valid", ownerRepo: candidate, ref: pinnedRef };
     }
-    if (!resolvedRef) {
-      // No candidate repo exists (or none names a branch): missing.
-      return { state: "missing" };
-    }
-  } else if (!resolvedRef) {
+    if (sawUnreadable) return { state: "unreadable", error: sawUnreadable.error };
     return { state: "missing" };
   }
-  const reposToTry = resolvedRepo ? [resolvedRepo] : candidates;
+  if (typeof api.getRepo !== "function") return { state: "missing" };
+  // Unpinned: resolve each candidate's default branch in preference order so
+  // a winner repo without the file still falls through to the alias with the
+  // alias's own branch. Mirrors `loadOwnerSnapshot` (fail-closed).
   let sawUnreadable: { error: string } | undefined;
-  for (const candidate of reposToTry) {
-    let file: { found: boolean; content?: string };
+  for (const candidate of candidates) {
+    let branch: string | undefined;
     try {
-      file = await api.getRepoFile(owner, candidate, OWNER_SETTINGS_PATH, resolvedRef);
+      const info = await api.getRepo(owner, candidate);
+      branch = info?.default_branch?.trim() ? (info.default_branch as string).trim() : undefined;
     } catch (err) {
       if (isNotFoundError(err)) continue;
       log(`owner settings unreadable for ${owner}: ${errorMessage(err)}`);
-      // A 404-like read for one candidate may still resolve via the alias.
-      // Any other failure is unreadable. Remember it in case the alias misses.
+      return { state: "unreadable", error: errorMessage(err) };
+    }
+    if (!branch) {
+      // Repo exists but names no branch: deny like the denial loader
+      // instead of failing open as missing.
+      const msg = `default branch for ${owner}/${candidate} cannot be resolved`;
+      log(`owner settings unreadable for ${owner}: ${msg}`);
+      return { state: "unreadable", error: msg };
+    }
+    let file: { found: boolean; content?: string };
+    try {
+      file = await api.getRepoFile(owner, candidate, OWNER_SETTINGS_PATH, branch);
+    } catch (err) {
+      if (isNotFoundError(err)) continue;
+      log(`owner settings unreadable for ${owner}: ${errorMessage(err)}`);
       sawUnreadable = { error: errorMessage(err) };
       continue;
     }
     if (file.found !== true) continue;
     if (typeof file.content !== "string" || file.content.trim() === "") {
-      const msg = `owner file has no content for ${owner}/${candidate}@${resolvedRef}`;
+      const msg = `owner file has no content for ${owner}/${candidate}@${branch}`;
       log(`owner settings unreadable for ${owner}: ${msg}`);
-      return { state: "unreadable", error: msg, ownerRepo: candidate, ref: resolvedRef };
+      return { state: "unreadable", error: msg, ownerRepo: candidate, ref: branch };
     }
     const parsed = parseOwnerSettingsText(file.content);
     if (!parsed.ok) {
-      return { state: "invalid", error: parsed.error, ownerRepo: candidate, ref: resolvedRef };
+      return { state: "invalid", error: parsed.error, ownerRepo: candidate, ref: branch };
     }
-    return { state: "valid", ownerRepo: candidate, ref: resolvedRef };
+    return { state: "valid", ownerRepo: candidate, ref: branch };
   }
   if (sawUnreadable) return { state: "unreadable", error: sawUnreadable.error };
   return { state: "missing" };
