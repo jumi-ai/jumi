@@ -51,7 +51,7 @@ describe("review_exclude end to end", () => {
             makeFile({ filename: "src/generated/foo.ts", patch: "GENERATED_PATCH_BODY" }),
           ],
           getRepoFile: async (_o: string, r: string) => {
-            if (r === ".jumi") return { found: false };
+            if (r === "jumi-config" || r === ".jumi") return { found: false };
             return { found: true, content: 'review_exclude:\n  - "**/generated/**"\n' };
           },
           createPullReview: async (_o, _r, _n, review) => {
@@ -91,7 +91,7 @@ describe("review_exclude end to end", () => {
             makeFile({ filename: "src/app.ts", patch: "APP_PATCH_BODY" }),
           ],
           getRepoFile: async (_o: string, r: string) => {
-            if (r === ".jumi") return { found: false };
+            if (r === "jumi-config" || r === ".jumi") return { found: false };
             return { found: true, content: 'review_exclude:\n  - "**"\n' };
           },
         }),
@@ -117,7 +117,7 @@ describe("review_exclude end to end", () => {
         api: excludesApi({
           getPRFiles: async () => [makeFile({ filename: "pnpm-lock.yaml", patch: "LOCK_PATCH" })],
           getRepoFile: async (_o: string, r: string) => {
-            if (r === ".jumi") return { found: false };
+            if (r === "jumi-config" || r === ".jumi") return { found: false };
             return { found: true, content: 'review_exclude:\n  - "pnpm-lock.yaml"\n' };
           },
           createPullReview: async (_o, _r, _n, review) => {

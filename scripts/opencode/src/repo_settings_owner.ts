@@ -153,7 +153,7 @@ export function parseAndMergeOwnerRepoTexts(
   let ownerPresent: Set<string> | undefined;
   if (!ownerMissing) {
     const rawParsed = parseYamlRecord(ownerText as string);
-    if (!rawParsed.ok) return { ok: false, error: rawParsed.error };
+    if (!rawParsed.ok) return { ok: false, error: `owner file "${OWNER_SETTINGS_PATH}" is invalid: ${rawParsed.error}` };
     ownerRaw = rawParsed.record;
     ownerPresent = presentTopKeys(ownerRaw);
     const bad = firstRepoOnlyKeyPresent(ownerPresent);

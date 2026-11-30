@@ -78,6 +78,11 @@ export function effectiveTrustedSenderLogins(
   const deployer = [...(deployerLogins ?? [])].filter((entry) => entry.trim() !== "");
   const hasDeployer = deployer.length > 0;
   if (settings.state !== "valid") {
+    // Owner-related invalid files deny (empty list, no eligible senders) so
+    // one owner typo or owner/repo collision never widens a repository's own
+    // narrow list to the deployer ceiling. Other invalid files keep today's
+    // fallback to the deployment list.
+    if (settings.state === "invalid" && settings.error.includes("owner file")) return [];
     return hasDeployer ? deployer : undefined;
   }
   const repo = settings.trustedSenders;

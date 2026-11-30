@@ -30,7 +30,7 @@ function chain() {
  * exercise repo-only behavior without breaking repo-info reads.
  */
 async function noOwnerRepo(_owner: string, repo: string) {
-  if (repo === ".jumi") {
+  if (repo === "jumi-config" || repo === ".jumi") {
     throw new Error("Gitea API GET https://example.invalid/api/v1/repos/o/.jumi → 404: not found");
   }
   return makeRepo();

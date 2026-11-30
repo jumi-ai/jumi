@@ -358,7 +358,7 @@ describe("ignore-conflicts authors", () => {
         },
         listPullCommits: async () => [],
         getRepo: async (_o: string, r: string) => {
-          if (r === ".jumi") {
+          if (r === "jumi-config" || r === ".jumi") {
             throw new Error("Gitea API GET https://example.invalid/api/v1/repos/kirmanak/.jumi → 404: not found");
           }
           return makeRepo();

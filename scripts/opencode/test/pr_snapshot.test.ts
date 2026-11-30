@@ -13,7 +13,7 @@ function makeCountingApi(overrides: Record<string, unknown> = {}) {
     // snapshot uses repo-only settings with a single repository file read.
     getRepo: async (...args: unknown[]) => {
       count("getRepo");
-      if (args[1] === ".jumi") {
+      if (args[1] === "jumi-config" || args[1] === ".jumi") {
         throw new Error("Gitea API GET https://example.invalid/api/v1/repos/kirmanak/.jumi → 404: not found");
       }
       return { default_branch: "main" };

@@ -205,6 +205,24 @@ describe("owner inheritance registry", () => {
     expect(other.ok).toBe(true);
   });
 
+  test("owner/repo label collision never widens repository mode/trust", async () => {
+    const api = {
+      getRepo: async () => ({ default_branch: "main" }),
+      getRepoFile: async (_o: string, r: string) => {
+        if (r === "jumi-config") return { found: true, content: "automerge_label: same\n" };
+        return { found: true, content: "mode: off\ntrusted_senders:\n  - alice\nno_automerge_label: same\n" };
+      },
+    };
+    const load = await loadRepoSettings(api as any, "o", "r", "main");
+    expect(load.state).toBe("invalid");
+    if (load.state === "invalid") {
+      expect(load.error).toContain("owner file");
+      const { repoMode, effectiveTrustedSenderLogins } = await import("../src/repo_settings.ts");
+      expect(repoMode(load)).toBe("off");
+      expect(effectiveTrustedSenderLogins(["alice", "bob"], load)).toEqual([]);
+    }
+  });
+
   test("repository-only keys come only from the repository file", () => {
     for (const key of ["setup", "verify", "conflict_regenerate", "review_exclude"]) {
       const yaml =

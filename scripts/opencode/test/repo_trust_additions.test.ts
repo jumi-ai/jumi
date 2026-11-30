@@ -18,7 +18,7 @@ function repoFileApi(content: string | undefined, opts?: { throw?: Error }) {
     // lookup; the owner repository is absent here so only the repository
     // file applies.
     getRepoFile: async (_o: string, r: string) => {
-      if (r === ".jumi") return { found: false };
+      if (r === "jumi-config" || r === ".jumi") return { found: false };
       if (opts?.throw) throw opts.throw;
       if (content === undefined) return { found: false };
       return { found: true, content };
@@ -183,7 +183,7 @@ describe("additional_trusted_senders at all four uses", () => {
   function fourUseApi(fileContent: string, permission: string) {
     return {
       getRepoFile: async (_o: string, r: string) => {
-        if (r === ".jumi") return { found: false };
+        if (r === "jumi-config" || r === ".jumi") return { found: false };
         return { found: true, content: fileContent };
       },
       getRepo: async () => ({ default_branch: "main" }),
@@ -301,7 +301,7 @@ describe("additional_trusted_senders at all four uses", () => {
     const notes: string[] = [];
     const readApi = {
       getRepoFile: async (_o: string, r: string) => {
-        if (r === ".jumi") return { found: false };
+        if (r === "jumi-config" || r === ".jumi") return { found: false };
         return { found: true, content: "additional_trusted_senders:\n  - repo-bot\n" };
       },
       getRepo: async () => ({ default_branch: "main" }),
@@ -318,7 +318,7 @@ describe("additional_trusted_senders at all four uses", () => {
     const apiWithTakeover = {
       ...readApi,
       getRepoFile: async (_o: string, r: string) => {
-        if (r === ".jumi") return { found: false };
+        if (r === "jumi-config" || r === ".jumi") return { found: false };
         return {
           found: true,
           content: "takeover_authors:\n  - repo-bot\nadditional_trusted_senders:\n  - repo-bot\n",

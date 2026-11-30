@@ -431,9 +431,15 @@ export async function loadDefaultBranchSettings(
  * Repository mode from a loaded settings file. Missing or invalid files are
  * today's behavior (`full`): this setting adds no new invalid-file rule, and
  * an unreadable file also falls back to `full` via the loaders below.
+ * Owner-related invalid files (the error names the owner file) deny instead
+ * (`off`) so one owner typo or owner/repo label collision never re-enables
+ * work the repository turned off.
  */
 export function repoMode(settings: RepoSettingsLoad): RepoMode {
-  if (settings.state !== "valid") return "full";
+  if (settings.state !== "valid") {
+    if (settings.state === "invalid" && settings.error.includes("owner file")) return "off";
+    return "full";
+  }
   return settings.mode;
 }
 
@@ -764,6 +770,7 @@ export async function loadEffectiveTrustedSenderLogins(
   }
   if (settings.state === "invalid") {
     log?.(`trusted sender settings invalid for ${owner}/${repo}@${defaultBranch}: ${settings.error}`);
+    if (settings.error.includes("owner file")) return [];
     const deployer = [...(deployerLogins ?? [])].filter((entry) => entry.trim() !== "");
     return deployer.length > 0 ? deployer : undefined;
   }
