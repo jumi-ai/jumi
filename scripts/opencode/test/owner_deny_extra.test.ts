@@ -5,7 +5,7 @@ import { isOwnerDenied, loadOwnerState } from "../src/owner_settings.ts";
 import type { CheckPayload } from "../src/ports.ts";
 import { reviewPullRequest } from "../src/review.ts";
 import { makeReviewApi } from "./fakes/forge.ts";
-import { emptyCiMethods, makeComment, makeFile, makeIssueJob, makePR, makeRepo } from "./fixtures.ts";
+import { emptyCiMethods, makeBranch, makeComment, makeFile, makeIssueJob, makePR, makeRepo } from "./fixtures.ts";
 import { withDirs, withWorkspace } from "./harness/temp.ts";
 
 function chain() {
@@ -170,6 +170,90 @@ describe("owner failed publish, carry and hold", () => {
       } as never);
       expect(ran).toBe(0);
       expect(result.reason ?? "").toContain("o/jumi-config/.jumi.yml");
+    });
+  });
+
+  test("green-verdict carry is denied when the owner file is invalid", async () => {
+    await withWorkspace(async (workspace) => {
+      const MERGE = "c".repeat(40);
+      const P1 = "a".repeat(40);
+      const P2 = "b".repeat(40);
+      const TREE = "e".repeat(40);
+      const marker = "<!-- jumi-review:o/r#7 -->";
+      const greenBody = `${marker}\n### Jumi review\n\nReviewed commit: \`${P1}\`\n\nAll good.\n\n<!-- jumi-check: success -->`;
+      let ran = 0;
+      const statuses: Array<{ state: string; description?: string }> = [];
+      const api = makeReviewApi({
+        getPR: async () => makePR({ head: makeBranch({ sha: MERGE }) }),
+        getRepo: async (_o: string, r: string) => {
+          if (r === "jumi-config") return { ...makeRepo(), name: "jumi-config", default_branch: "main" };
+          return { ...makeRepo(), default_branch: "main" };
+        },
+        getPRFiles: async () => [makeFile({ filename: "src/pr.ts" })],
+        listIssueComments: async () => [makeComment({ id: 50, body: greenBody })],
+        listPullReviews: async () => [],
+        listPullReviewComments: async () => [],
+        listCommitStatuses: async () => [{ id: 1, context: "build", status: "success" as const }],
+        listCheckRuns: async () => [],
+        listActionJobs: async () => [],
+        getRepoFile: async (_o: string, r: string) => {
+          if (r === "jumi-config") return { found: true, content: "bad-key: 1\n" };
+          return { found: true, content: "automerge: true\n" };
+        },
+        createCommitStatus: async (_o: string, _r: string, _s: string, status: never) => {
+          statuses.push(status as { state: string; description?: string });
+          return status;
+        },
+      });
+      const gitRunner = (async (args: string[]) => {
+        if (args[0] === "rev-list") return `${MERGE} ${P1} ${P2}`;
+        if (args[0] === "rev-parse") {
+          if (args.includes("HEAD^{tree}")) return TREE;
+          return MERGE;
+        }
+        if (args[0] === "merge-tree") return TREE;
+        if (args[0] === "diff" && args.includes("--name-only")) return "src/target.ts";
+        if (args[0] === "merge-base") return "";
+        if (args[0] === "log") return "";
+        if (args[0] === "diff") return "";
+        if (args[0] === "status") return "?? JUMI_REVIEW.md";
+        if (args[0] === "ls-files" || args[0] === "checkout") return "";
+        if (args[0] === "ls-tree") return "";
+        if (args[0] === "show") throw new Error("no base file");
+        throw new Error(`unexpected git ${args.join(" ")}`);
+      }) as never;
+      const result = await reviewPullRequest({
+        api: api as never,
+        owner: "o",
+        repo: "r",
+        prNumber: 7,
+        model: "openai/gpt-5.5",
+        workspace,
+        giteaUrl: "https://gitea.example",
+        giteaToken: "t",
+        botUsername: "jumi",
+        workspacePreparer: async () => undefined,
+        logger: () => undefined,
+        verdictContract: "legacy" as never,
+        gitRunner,
+        chain: chain() as never,
+        openCodeRunner: async () => {
+          ran++;
+          return { status: "ok" };
+        },
+      } as never);
+      expect(ran).toBe(0);
+      expect(result.status).toBe("skipped");
+      expect(result.reason ?? "").toContain("o/jumi-config/.jumi.yml");
+      expect(statuses.at(-1)?.state).toBe("failure");
+      expect(statuses.at(-1)?.description ?? "").toContain("o/jumi-config/.jumi.yml");
+      // No earlier green verdict is carried onto the head.
+      expect(
+        statuses
+          .map((s) => s.description ?? "")
+          .join("\n")
+          .toLowerCase()
+      ).not.toContain("carried");
     });
   });
 
