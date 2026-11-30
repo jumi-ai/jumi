@@ -1,29 +1,17 @@
 import { type OwnerLoginLists, ownerLoginListsFromSnapshot } from "./owner_login_lists.ts";
 import { type OwnerSnapshot, resolveOwnerSnapshot } from "./owner_settings.ts";
-import { effectiveTrustedSenderLoginsWithOwner } from "./owner_trust.ts";
 import type { Forge } from "./ports.ts";
+import { deriveRepoPolicy, type RepoPolicyDeployment, type RepoPolicyOwner } from "./repo_policy_derive.ts";
 import {
   type CiGateWait,
   type ConflictRegenerateEntry,
-  DEFAULT_AUTOMERGE_LABEL,
-  DEFAULT_NO_AUTOMERGE_LABEL,
-  effectiveBlockingQuestionAuthors,
-  effectiveCiGateWait,
-  effectiveConflictRounds,
-  effectiveFollowupIgnoreLogins,
-  effectiveFollowupRounds,
-  effectiveIgnoreConflictsLabel,
-  effectivePickupLabel,
-  isReviewDraftsEnabled,
-  isRiskBlockingEnabled,
-  isRiskFollowupEnabled,
-  isSuggestionFollowupEnabled,
   loadRepoSettings,
   type RepoMode,
   type RepoSettingsLoad,
-  repoMode,
 } from "./repo_settings.ts";
 import { errorMessage } from "./util/error.ts";
+
+export { deriveRepoPolicy, fallbackPolicyDeployment, type RepoPolicyDeployment } from "./repo_policy_derive.ts";
 
 /** Forge reads accepted by the resolver: the repository file plus the owner file's default branch. */
 type RepoPolicyFileApi = Pick<Forge, "getRepoFile"> & {
@@ -38,16 +26,6 @@ export interface RepoPolicyContext {
   /** Preferred ref; falls back to `defaultBranch` when absent. */
   ref?: string | undefined | null;
   defaultBranch?: string | undefined | null;
-}
-
-/** Deployment values a repository file can narrow or extend. */
-export interface RepoPolicyDeployment {
-  trustedSenderLogins?: readonly string[] | undefined | null;
-  followupIgnoreLogins?: readonly string[] | undefined | null;
-  ignoreConflictsLabel?: string | undefined | null;
-  blockingQuestionAuthors?: readonly string[] | undefined | null;
-  maxFollowupRounds: number;
-  maxConflictRounds: number;
 }
 
 type RepoPolicyStatus = "ok" | "missing" | "invalid" | "unreadable";
@@ -85,78 +63,6 @@ export interface ResolveRepoPolicyOptions {
   /** Owner baselines; when absent the resolver reads `<owner>/jumi-config` itself. */
   ownerBlockingQuestionAuthors?: readonly string[] | undefined | null;
   ownerFollowupIgnoreLogins?: readonly string[] | undefined | null;
-}
-
-/**
- * Deployment baseline for call sites that only read repository-authored
- * fields (labels, globs, author lists): every deployer list unset and both
- * caps zero. Callers that need a real deployer value spread it on top, so a
- * new `loadRepoSettings` reader becomes one `resolveRepoPolicy` call plus the
- * fields it actually consumes.
- */
-export function fallbackPolicyDeployment(overrides?: Partial<RepoPolicyDeployment>): RepoPolicyDeployment {
-  return {
-    trustedSenderLogins: undefined,
-    followupIgnoreLogins: undefined,
-    ignoreConflictsLabel: undefined,
-    blockingQuestionAuthors: undefined,
-    maxFollowupRounds: 0,
-    maxConflictRounds: 0,
-    ...overrides,
-  };
-}
-
-/** Owner baselines combined for one derivation: additive lists plus the trusted-sender default. */
-export type RepoPolicyOwner = OwnerLoginLists & {
-  trustedSenders?: readonly string[] | undefined | null;
-};
-
-/** Pure derivation from an already-loaded settings file. Reuses the existing `effective*` helpers. */
-export function deriveRepoPolicy(
-  load: RepoSettingsLoad,
-  deployment: RepoPolicyDeployment,
-  owner?: RepoPolicyOwner | readonly string[] | undefined | null
-): Omit<RepoPolicy, "load" | "status" | "error"> {
-  const valid = load.state === "valid";
-  const norm: RepoPolicyOwner | undefined =
-    owner == null
-      ? undefined
-      : Array.isArray(owner)
-        ? { trustedSenders: owner as readonly string[] }
-        : (owner as RepoPolicyOwner);
-  return {
-    trustedSenderLogins: effectiveTrustedSenderLoginsWithOwner(
-      deployment.trustedSenderLogins,
-      load,
-      norm?.trustedSenders
-    ),
-    followupIgnoreLogins: effectiveFollowupIgnoreLogins(
-      deployment.followupIgnoreLogins,
-      load,
-      norm?.followupIgnoreLogins
-    ),
-    ignoreConflictsLabel: effectiveIgnoreConflictsLabel(deployment.ignoreConflictsLabel, load),
-    blockingQuestionAuthors: effectiveBlockingQuestionAuthors(
-      deployment.blockingQuestionAuthors,
-      load,
-      norm?.blockingQuestionAuthors
-    ),
-    maxFollowupRounds: effectiveFollowupRounds(deployment.maxFollowupRounds, load),
-    maxConflictRounds: effectiveConflictRounds(deployment.maxConflictRounds, load),
-    followupOnSuggestions: isSuggestionFollowupEnabled(load),
-    followupOnRisks: isRiskFollowupEnabled(load),
-    blockingRisks: isRiskBlockingEnabled(load),
-    pickupLabel: effectivePickupLabel(load),
-    ciGateWait: effectiveCiGateWait(load),
-    mode: repoMode(load),
-    automergeLabel: valid ? load.automergeLabel : DEFAULT_AUTOMERGE_LABEL,
-    noAutomergeLabel: valid ? load.noAutomergeLabel : DEFAULT_NO_AUTOMERGE_LABEL,
-    reviewExclude: valid ? [...load.reviewExclude] : [],
-    reviewDrafts: isReviewDraftsEnabled(load),
-    takeoverAuthors: valid ? [...(load.takeoverAuthors ?? [])] : [],
-    ignoreConflictsAuthors: valid ? [...(load.ignoreConflictsAuthors ?? [])] : [],
-    conflictRegenerate: valid ? [...(load.conflictRegenerate ?? [])] : [],
-  };
 }
 
 function deploymentOnlyPolicy(
