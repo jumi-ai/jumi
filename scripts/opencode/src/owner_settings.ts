@@ -142,12 +142,16 @@ async function withOwnerRetry<T>(op: () => Promise<T>): Promise<T> {
   }
 }
 
-/** Owners whose missing file already logged once this process. */
+/** Owners whose plain missing line already logged once this process. */
 const loggedMissingOwners = new Set<string>();
 
-/** Clear the once-per-process missing log (tests only). */
+/** Owners whose structured `owner_settings` missing diagnostic already logged once this process. */
+const loggedMissingOwnerDiagnostics = new Set<string>();
+
+/** Clear the once-per-process missing logs (tests only). */
 export function resetOwnerMissingLogForTests(): void {
   loggedMissingOwners.clear();
+  loggedMissingOwnerDiagnostics.clear();
 }
 
 export interface OwnerFileApi {
@@ -269,8 +273,8 @@ export function logOwnerSnapshot(
   if (!log) return;
   if (snapshot.state === "missing") {
     const key = owner.trim().toLowerCase();
-    if (loggedMissingOwners.has(key)) return;
-    loggedMissingOwners.add(key);
+    if (loggedMissingOwnerDiagnostics.has(key)) return;
+    loggedMissingOwnerDiagnostics.add(key);
   }
   const fields: Record<string, string | number | boolean | null | undefined> = {
     ...(extra ?? {}),
@@ -294,7 +298,11 @@ export async function resolveOwnerSnapshot(
   owner: string,
   opts: ResolveOwnerOptions & { diagExtra?: Record<string, string | number | boolean | null | undefined> } = {}
 ): Promise<OwnerSnapshot> {
-  const snapshot = await loadOwnerSnapshot(api, owner, opts);
+  // Load without the plain missing logger: this path always emits the
+  // structured `owner_settings` diagnostic below, which has its own
+  // once-per-process dedup set. Forwarding `log` would let the plain
+  // `logMissingOnce` claim the shared flow and suppress the diagnostic.
+  const snapshot = await loadOwnerSnapshot(api, owner, { ...opts, log: undefined });
   logOwnerSnapshot(opts.log, owner, snapshot, opts.diagExtra);
   return snapshot;
 }
