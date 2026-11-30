@@ -645,8 +645,7 @@ describe("pi writer/reviewer routing production path", () => {
           sessionDepsFor: async (route) => {
             seenFirst.push(route.name);
             const { runtime, model } = await makeLoopback([
-              { tool: "jumi_set_pr_body", args: { markdown: "draft" } },
-              { tool: "jumi_set_handoff", args: { notes: "done" } },
+              { tool: "jumi_skip", args: { reason: "nothing to change in this round" } },
             ]);
             return { modelRuntime: runtime, model, allowedFetchHosts: ["127.0.0.1"] };
           },
@@ -679,8 +678,7 @@ describe("pi writer/reviewer routing production path", () => {
           sessionDepsFor: async (route) => {
             seenRetry.push(route.name);
             const { runtime, model } = await makeLoopback([
-              { tool: "jumi_set_pr_body", args: { markdown: "draft" } },
-              { tool: "jumi_set_handoff", args: { notes: "done" } },
+              { tool: "jumi_skip", args: { reason: "nothing to change in this round" } },
             ]);
             return { modelRuntime: runtime, model, allowedFetchHosts: ["127.0.0.1"] };
           },
