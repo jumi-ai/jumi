@@ -7,8 +7,9 @@
  * produced H). Terminal `skipped`/`cancelled` jobs definitively pushed
  * nothing and never block. Terminal `succeeded` may follow a landed push
  * whose ledger confirm failed, so it keeps blocking unless the job started
- * on the reviewed head. Failed intents and unknown job states keep their
- * fail-closed meaning.
+ * on the reviewed head or the ledger `result_reason` proves a no-push
+ * exit (`up-to-date`/`stuck`). Failed intents and unknown job states keep
+ * their fail-closed meaning.
  */
 import type { IntentRecord, ProvenanceLookup } from "./provenance.ts";
 
@@ -16,6 +17,7 @@ import type { IntentRecord, ProvenanceLookup } from "./provenance.ts";
 export interface ProvenanceJobState {
   state: string;
   headSha?: string;
+  reason?: string | null;
 }
 
 export type ProvenanceJobLookup = (
@@ -84,6 +86,12 @@ function isInFlightJobState(state: string | undefined): boolean {
   return state === "queued" || state === "leased";
 }
 
+/** Ledger `succeeded` reasons that prove the job published nothing. */
+function isNoPushSucceededReason(reason: string | null | undefined): boolean {
+  const normalized = (reason ?? "").trim().toLowerCase();
+  return normalized === "up-to-date" || normalized === "stuck";
+}
+
 async function pendingIntentExplainsHead(
   intent: IntentRecord,
   reviewedHead: string,
@@ -115,9 +123,13 @@ async function pendingIntentExplainsHead(
     // `succeeded` covers both landed pushes (`pushed`/`pr`) and no-push
     // exits (`up-to-date`/`stuck`): every push path leaves the intent
     // `pending` when the ledger confirm write fails, and the worker then
-    // publishes `succeeded`. Only a job that started on the reviewed head
-    // provably produced nothing new; any other `succeeded` row may have
-    // landed the reviewed head without confirming, so it keeps blocking.
+    // publishes `succeeded`. A `succeeded` row carrying a no-push reason
+    // (`up-to-date`/`stuck`, recorded as the ledger `result_reason`) proves
+    // the job published nothing, so it never explains any head. Only a
+    // job that started on the reviewed head provably produced nothing new;
+    // any other `succeeded` row may have landed the reviewed head without
+    // confirming, so it keeps blocking.
+    if (isNoPushSucceededReason(job.reason)) return false;
     if (startedOnReviewedHead) return false;
     return true;
   }
@@ -163,5 +175,6 @@ export function lookupFromIntent(
     publisher: intent.publisher,
     jobId: intent.jobId,
     jobKey: intent.jobKey,
+    jobKind: intent.jobKind,
   };
 }

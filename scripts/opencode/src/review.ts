@@ -269,6 +269,10 @@ export interface ReviewOptions {
   provenance?: ProvenanceStore;
   /** Forge kind for the provenance lookup. Defaults to `gitea`; shared parent behavior for both forges. */
   forgeKind?: string;
+  /** Heal stranded intents: true when the job ended without publishing. Unset keeps the store join. */
+  provenanceNoPublishTerminal?: (jobId: number) => boolean | Promise<boolean>;
+  /** Fallback for pre-fix merge-only pushes: true when the job ended with a push. Unset keeps the store join. */
+  provenanceSucceededPush?: (jobId: number) => boolean | Promise<boolean>;
   remainingLeaseMs?: () => number | Promise<number>;
   extendLease?: () => Promise<boolean>;
   workspace: string;
@@ -1233,7 +1237,16 @@ function activeReviewChain(
 }
 
 async function resolveProvenanceForReview(
-  opts: Pick<ReviewOptions, "provenance" | "forgeKind" | "owner" | "repo" | "prNumber">,
+  opts: Pick<
+    ReviewOptions,
+    | "provenance"
+    | "forgeKind"
+    | "owner"
+    | "repo"
+    | "prNumber"
+    | "provenanceNoPublishTerminal"
+    | "provenanceSucceededPush"
+  >,
   pr: Pull,
   headSha: string
 ): Promise<ProvenanceLookup> {
@@ -1241,14 +1254,42 @@ async function resolveProvenanceForReview(
     throw new Error(provenanceLookupFailureReason(headSha, "provenance store unavailable"));
   }
   const forge = forgeCapabilities(opts.forgeKind).kind;
-  return opts.provenance.lookupForReview({
-    forge,
-    owner: opts.owner,
-    repo: opts.repo,
-    prNumber: opts.prNumber,
-    headSha,
-    branch: pr.head.ref,
-  });
+  const hasHealing = Boolean(opts.provenanceNoPublishTerminal || opts.provenanceSucceededPush);
+  const jobLookup = hasHealing
+    ? async (jobId: number) => {
+        try {
+          if (opts.provenanceNoPublishTerminal && (await opts.provenanceNoPublishTerminal(jobId))) {
+            return { state: "skipped" as const };
+          }
+        } catch {
+          // Fail closed: keep the pending intent when the verdict is unreadable.
+        }
+        try {
+          if (opts.provenanceSucceededPush && (await opts.provenanceSucceededPush(jobId))) {
+            // Merge-only pushes that landed without confirming published
+            // something, but the head carries no new model author. Marking
+            // the job as started on the reviewed head keeps the stale pending
+            // intent from explaining it, so the review falls through to the
+            // ordinary chain (unknown) instead of refusing as pending.
+            return { state: "succeeded" as const, headSha };
+          }
+        } catch {
+          // Fail closed.
+        }
+        return undefined;
+      }
+    : undefined;
+  return opts.provenance.lookupForReview(
+    {
+      forge,
+      owner: opts.owner,
+      repo: opts.repo,
+      prNumber: opts.prNumber,
+      headSha,
+      branch: pr.head.ref,
+    },
+    jobLookup
+  );
 }
 
 function prepareFiles(
