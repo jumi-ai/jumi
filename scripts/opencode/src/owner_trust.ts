@@ -1,5 +1,5 @@
 import { isNotFoundError } from "./forge_errors.ts";
-import { OWNER_CONFIG_REPO, OWNER_SETTINGS_PATH, parseOwnerSettingsText } from "./owner_settings.ts";
+import { OWNER_SETTINGS_PATH, OWNER_SETTINGS_REPOS, parseOwnerSettingsText } from "./owner_settings.ts";
 import {
   effectiveTrustedSenderLogins,
   isOwnerFileUnreadableError,
@@ -14,12 +14,12 @@ type OwnerTrustFileApi = RepoSettingsFileApi;
 
 /**
  * Load the owner-level `trusted_senders` list from
- * `<owner>/jumi-config` (`.jumi.yml` at the root of that repository's
+ * `<owner>/.jumi` (alias `<owner>/jumi-config`; `.jumi` wins) (`.jumi.yml` at the root of that repository's
  * default branch). A missing repository or file (including a 404), an invalid file,
  * a file without the key, or a file containing any
  * owner-forbidden key (see `OWNER_DISALLOWED_KEYS`) all mean "no owner list"
  * (`undefined`): the owner file is optional and silent. A forge error while
- * resolving/reading `<owner>/jumi-config` (not a 404) throws a marked
+ * resolving/reading `<owner>/.jumi` (`<owner>/jumi-config` alias, not a 404) throws a marked
  * owner-unreadable error so callers fail closed instead of dropping owner narrowing.
  * An explicitly empty `trusted_senders: []` in either file is invalid,
  * so it also yields no owner list here. The owner parser (not the repository
@@ -35,41 +35,53 @@ export async function loadOwnerTrustedSenders(
     if (!api || typeof api.getRepoFile !== "function") return undefined;
     const trimmedOwner = owner.trim();
     if (!trimmedOwner) return undefined;
-    let ownerRef = "";
-    try {
-      const getRepo = api.getRepo;
-      if (typeof getRepo !== "function") return undefined;
-      const info = await getRepo.call(api, trimmedOwner, OWNER_CONFIG_REPO);
-      ownerRef = info?.default_branch?.trim() ? info.default_branch.trim() : "";
-    } catch (err) {
-      if (isNotFoundError(err)) return undefined;
-      log?.(`owner settings unreadable for ${trimmedOwner}/${OWNER_CONFIG_REPO}: ${errorMessage(err)}`);
-      throw markOwnerFileUnreadable(err);
+    const getRepo = api.getRepo;
+    if (typeof getRepo !== "function") return undefined;
+    // Try each settings repository in preference order (`.jumi` wins). A clean
+    // miss falls through to the alias; a forge error (not a 404) throws a
+    // marked owner-unreadable error so callers fail closed.
+    for (const repo of OWNER_SETTINGS_REPOS) {
+      let ownerRef = "";
+      try {
+        const info = await getRepo.call(api, trimmedOwner, repo);
+        ownerRef = info?.default_branch?.trim() ? info.default_branch.trim() : "";
+      } catch (err) {
+        if (isNotFoundError(err)) continue;
+        log?.(`owner settings unreadable for ${trimmedOwner}/${repo}: ${errorMessage(err)}`);
+        throw markOwnerFileUnreadable(err);
+      }
+      if (!ownerRef) {
+        // Repo exists but names no branch: unreadable, fail closed like a
+        // forge error (matches `loadOwnerState`/`loadOwnerSettings`).
+        const msg = `default branch for ${trimmedOwner}/${repo} cannot be resolved`;
+        log?.(`owner settings unreadable for ${trimmedOwner}/${repo}: ${msg}`);
+        throw markOwnerFileUnreadable(new Error(msg));
+      }
+      let file: { found: boolean; content?: string };
+      try {
+        const getFile = api.getRepoFile;
+        if (typeof getFile !== "function") return undefined;
+        file = await getFile.call(api, trimmedOwner, repo, OWNER_SETTINGS_PATH, ownerRef);
+      } catch (err) {
+        if (isNotFoundError(err)) continue;
+        log?.(`owner settings unreadable for ${trimmedOwner}/${repo}@${ownerRef}: ${errorMessage(err)}`);
+        throw markOwnerFileUnreadable(err);
+      }
+      if (file.found !== true || typeof file.content !== "string") continue;
+      const parsed = parseOwnerSettingsText(file.content);
+      if (!parsed.ok) {
+        log?.(`owner settings invalid for ${trimmedOwner}/${repo}@${ownerRef}: ${parsed.error}`);
+        return undefined;
+      }
+      const trusted = (parsed.settings as { trustedSenders?: unknown }).trustedSenders;
+      if (trusted === undefined) return undefined;
+      if (!Array.isArray(trusted)) return undefined;
+      return [...(trusted as string[])];
     }
-    if (!ownerRef) return undefined;
-    let file: { found: boolean; content?: string };
-    try {
-      const getFile = api.getRepoFile;
-      if (typeof getFile !== "function") return undefined;
-      file = await getFile.call(api, trimmedOwner, OWNER_CONFIG_REPO, OWNER_SETTINGS_PATH, ownerRef);
-    } catch (err) {
-      if (isNotFoundError(err)) return undefined;
-      log?.(`owner settings unreadable for ${trimmedOwner}/${OWNER_CONFIG_REPO}@${ownerRef}: ${errorMessage(err)}`);
-      throw markOwnerFileUnreadable(err);
-    }
-    if (file.found !== true || typeof file.content !== "string") return undefined;
-    const parsed = parseOwnerSettingsText(file.content);
-    if (!parsed.ok) {
-      log?.(`owner settings invalid for ${trimmedOwner}/${OWNER_CONFIG_REPO}@${ownerRef}: ${parsed.error}`);
-      return undefined;
-    }
-    const trusted = (parsed.settings as { trustedSenders?: unknown }).trustedSenders;
-    if (trusted === undefined) return undefined;
-    if (!Array.isArray(trusted)) return undefined;
-    return [...(trusted as string[])];
+    return undefined;
   } catch (err) {
     if (isOwnerFileUnreadableError(err)) throw err;
-    log?.(`owner settings unreadable for ${owner}/${OWNER_CONFIG_REPO}: ${errorMessage(err)}`);
+    log?.(`owner settings unreadable for ${owner}: ${errorMessage(err)}`);
     return undefined;
   }
 }
@@ -127,7 +139,8 @@ export async function resolveEffectiveTrustedSenderLogins(
   }
   // The repository sets no list (missing, invalid, unreadable, or valid
   // without the key): the owner default applies when there is one.
-  if (repo.trim() === OWNER_CONFIG_REPO) {
+  const repoLower = repo.trim().toLowerCase();
+  if (repoLower === "jumi-config" || repoLower === ".jumi") {
     // The config repository's own file is both lists: avoid a second read.
     return effectiveTrustedSenderLogins(deployerLogins, repoSettings, { log });
   }

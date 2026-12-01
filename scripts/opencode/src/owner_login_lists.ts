@@ -1,5 +1,5 @@
 import { isNotFoundError } from "./forge_errors.ts";
-import { OWNER_CONFIG_REPO, type OwnerSnapshot } from "./owner_settings.ts";
+import { OWNER_SETTINGS_REPOS, type OwnerSnapshot } from "./owner_settings.ts";
 import {
   isOwnerFileUnreadableError,
   loadRepoSettings,
@@ -25,7 +25,8 @@ function markOwnerUnreadable<T>(err: T): T {
  * `followup_ignore_logins`).
  *
  * For a repository `<owner>/<repo>`, the owner file is `.jumi.yml` on the default
- * branch of `<owner>/jumi-config` (the config repository's own default branch, never
+ * branch of `<owner>/.jumi` (`<owner>/jumi-config` is accepted as an alias;
+ * `.jumi` wins when both exist) (the settings repository's own default branch, never
  * the target repository's branch, a pull request head, a fork, or a worktree). Same
  * format, parser, and key names as the repository file. The owner file is optional
  * and silent: a missing repository or file, an invalid file, an unreadable file, or
@@ -61,7 +62,7 @@ function listsFromLoad(load: RepoSettingsLoad): OwnerLoginLists {
  * or unreadable-for-content owner files (or no file-read capability, or an empty owner login) mean
  * "no owner list" (`{}`): the deployment and repository lists still apply. Invalid
  * files are logged; a missing file is silent. A forge error while resolving
- * `<owner>/jumi-config` or reading its file (not a 404) throws a marked
+ * `<owner>/.jumi` (`<owner>/jumi-config` alias) or reading its file (not a 404) throws a marked
  * owner-unreadable error so callers fail closed instead of silently dropping
  * owner entries (lookup-error vs missing are not conflated). Never returns a
  * fallback list on a lookup error.
@@ -75,36 +76,49 @@ export async function loadOwnerLoginLists(
     if (!api || typeof api.getRepoFile !== "function") return {};
     const trimmedOwner = owner.trim();
     if (!trimmedOwner) return {};
-    let ownerRef = "";
-    try {
-      const getRepo = api.getRepo;
-      if (typeof getRepo !== "function") return {};
-      const info = await getRepo.call(api, trimmedOwner, OWNER_CONFIG_REPO);
-      ownerRef = info?.default_branch?.trim() ? info.default_branch.trim() : "";
-    } catch (err) {
-      if (isNotFoundError(err)) return {};
-      log?.(`owner settings unreadable for ${trimmedOwner}/${OWNER_CONFIG_REPO}: ${errorMessage(err)}`);
-      throw markOwnerUnreadable(err);
+    const getRepo = api.getRepo;
+    if (typeof getRepo !== "function") return {};
+    // Try each settings repository in preference order (`.jumi` wins). A clean
+    // file miss on the winner falls through to the alias so single-repo
+    // forges with only `jumi-config` still resolve. A forge error (not a 404)
+    // throws a marked owner-unreadable error so callers fail closed.
+    for (const candidate of OWNER_SETTINGS_REPOS) {
+      let ownerRef = "";
+      try {
+        const info = await getRepo.call(api, trimmedOwner, candidate);
+        ownerRef = info?.default_branch?.trim() ? info.default_branch.trim() : "";
+      } catch (err) {
+        if (isNotFoundError(err)) continue;
+        log?.(`owner settings unreadable for ${trimmedOwner}/${candidate}: ${errorMessage(err)}`);
+        throw markOwnerUnreadable(err);
+      }
+      if (!ownerRef) {
+        // Repo exists but names no branch: unreadable, fail closed like a
+        // forge error (matches `loadOwnerState`/`loadOwnerSettings`).
+        const msg = `default branch for ${trimmedOwner}/${candidate} cannot be resolved`;
+        log?.(`owner settings unreadable for ${trimmedOwner}/${candidate}: ${msg}`);
+        throw markOwnerUnreadable(new Error(msg));
+      }
+      let load: RepoSettingsLoad;
+      try {
+        load = await loadRepoSettings(api, trimmedOwner, candidate, ownerRef);
+      } catch (err) {
+        if (isNotFoundError(err)) continue;
+        if (isOwnerFileUnreadableError(err)) throw err;
+        log?.(`owner settings unreadable for ${trimmedOwner}/${candidate}@${ownerRef}: ${errorMessage(err)}`);
+        throw markOwnerUnreadable(err);
+      }
+      if (load.state === "invalid") {
+        log?.(`owner settings invalid for ${trimmedOwner}/${candidate}@${ownerRef}: ${load.error}`);
+        return {};
+      }
+      if (load.state !== "valid") continue;
+      return listsFromLoad(load);
     }
-    if (!ownerRef) return {};
-    let load: RepoSettingsLoad;
-    try {
-      load = await loadRepoSettings(api, trimmedOwner, OWNER_CONFIG_REPO, ownerRef);
-    } catch (err) {
-      if (isNotFoundError(err)) return {};
-      if (isOwnerFileUnreadableError(err)) throw err;
-      log?.(`owner settings unreadable for ${trimmedOwner}/${OWNER_CONFIG_REPO}@${ownerRef}: ${errorMessage(err)}`);
-      throw markOwnerUnreadable(err);
-    }
-    if (load.state === "invalid") {
-      log?.(`owner settings invalid for ${trimmedOwner}/${OWNER_CONFIG_REPO}@${ownerRef}: ${load.error}`);
-      return {};
-    }
-    if (load.state !== "valid") return {};
-    return listsFromLoad(load);
+    return {};
   } catch (err) {
     if (isOwnerFileUnreadableError(err)) throw err;
-    log?.(`owner settings unreadable for ${owner}/${OWNER_CONFIG_REPO}: ${errorMessage(err)}`);
+    log?.(`owner settings unreadable for ${owner}/${OWNER_SETTINGS_REPOS[0]}: ${errorMessage(err)}`);
     return {};
   }
 }
@@ -117,8 +131,10 @@ export async function loadOwnerLoginLists(
  * for the union without a second owner read.
  *
  * Owner baseline for one resolve: explicit caller lists win, otherwise the
- * config-repository shortcut applies when the job is in `jumi-config` itself,
- * otherwise `<owner>/jumi-config` is read (missing/invalid/unreadable means
+ * settings-repository shortcut applies when the job is in `<owner>/.jumi`
+ * or `<owner>/jumi-config` itself,
+ * otherwise `<owner>/.jumi` is read (`<owner>/jumi-config` is the alias fallback;
+ * missing/invalid/unreadable means
  * no owner list). Never throws.
  */
 export function ownerLoginListsFromSnapshot(snapshot: OwnerSnapshot | undefined | null): OwnerLoginLists {

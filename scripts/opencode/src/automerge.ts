@@ -14,6 +14,13 @@ import type { ClaimedLoop } from "./claimed_worktree.ts";
 import { pushClaimedBranch } from "./claimed_worktree.ts";
 import type { ForgeKind } from "./forge.ts";
 import { forgeCapabilities } from "./forge_capabilities.ts";
+import {
+  applyLabelOwnerGate,
+  applyRestoreFileGates,
+  applyScheduleOwnerGate,
+  cancelForUnreadableFiles,
+} from "./owner_automerge.ts";
+import { type OwnerGateInput, ownerGateFields } from "./owner_gate.ts";
 import { effectiveTrustedSenderLoginsWithOwner, loadOwnerTrustedSenders } from "./owner_trust.ts";
 import { senderCanSteer } from "./permissions.ts";
 import type { Forge, IssueTimelineEvent } from "./ports.ts";
@@ -204,7 +211,7 @@ async function postAutomergeNote(
   }
 }
 
-export interface ScheduleAutomergeInput extends ReviewLastSlotCarrying {
+export interface ScheduleAutomergeInput extends OwnerGateInput, ReviewLastSlotCarrying {
   api: AutomergeApi;
   forgeKind: ForgeKind;
   owner: string;
@@ -891,6 +898,7 @@ export async function scheduleAutomergeForPr(input: ScheduleAutomergeInput): Pro
 
   const files = await loadPrFiles(api, input.owner, input.repo, input.prNumber, log);
   if (files === undefined) {
+    await cancelForUnreadableFiles(api, input.owner, input.repo, input.prNumber, log);
     log(`automerge pull files unreadable for ${input.owner}/${input.repo}#${input.prNumber}: failing closed`);
     await postAutomergeNote(
       api,
@@ -907,6 +915,20 @@ export async function scheduleAutomergeForPr(input: ScheduleAutomergeInput): Pro
     await postAutomergeNote(api, input.owner, input.repo, input.prNumber, input.botUsername, touchedSettingsNote());
     return { scheduled: false };
   }
+  if (
+    await applyScheduleOwnerGate({
+      api,
+      owner: input.owner,
+      repo: input.repo,
+      prNumber: input.prNumber,
+      botUsername: input.botUsername,
+      files: files as Array<{ filename: string; previous_filename?: string }>,
+      gate: input,
+      log,
+      postAutoNote: (b) => postAutomergeNote(api, input.owner, input.repo, input.prNumber, input.botUsername, b),
+    })
+  )
+    return { scheduled: false };
 
   let settings: RepoSettingsLoad;
   let policyTrusted: readonly string[] | undefined;
@@ -1308,7 +1330,7 @@ async function copyIssueAutomergeLabelsToPr(opts: {
   };
 }
 
-export interface RestoreAutomergeInput extends ReviewLastSlotCarrying {
+export interface RestoreAutomergeInput extends OwnerGateInput, ReviewLastSlotCarrying {
   api: AutomergeApi;
   forgeKind: ForgeKind;
   owner: string;
@@ -1331,7 +1353,7 @@ export interface RestoreAutomergeInput extends ReviewLastSlotCarrying {
  * again. Any other sticky (or none) keeps today's behaviour, so a
  * person-cancelled schedule is still left alone.
  */
-export interface RetryRefusedAutomergeInput extends ReviewLastSlotCarrying {
+export interface RetryRefusedAutomergeInput extends OwnerGateInput, ReviewLastSlotCarrying {
   api: AutomergeApi;
   forgeKind: ForgeKind;
   owner: string;
@@ -1418,6 +1440,7 @@ export async function retryRefusedAutomergeSchedule(
       issueNumber: input.issueNumber,
       prLabels,
       log,
+      ...ownerGateFields(input),
       strictRefreshSlots: input.strictRefreshSlots,
     });
     if (result.scheduled) {
@@ -1466,9 +1489,22 @@ export async function ensureAutomergeAfterPush(input: RestoreAutomergeInput): Pr
   // further forge calls.
   if (forgeCapabilities(input.forgeKind).readableAutoMergeSchedule && !input.wasScheduled) return;
   const files = await loadPrFiles(noteApi, input.owner, input.repo, input.prNumber, log);
-  // Unreadable pull files fail closed: neither cancel nor restore.
-  if (files === undefined) return;
-  if (prTouchesRepoSettings(files)) {
+  if (
+    await applyRestoreFileGates({
+      api: noteApi,
+      owner: input.owner,
+      repo: input.repo,
+      prNumber: input.prNumber,
+      botUsername: input.botUsername,
+      files: files as Array<{ filename: string; previous_filename?: string }> | undefined,
+      gate: input,
+      log,
+    })
+  )
+    return;
+  // `applyRestoreFileGates` above returns true for unreadable files, so
+  // `files` is defined from here on.
+  if (prTouchesRepoSettings(files as Array<{ filename: string; previous_filename?: string }>)) {
     if (forgeCapabilities(input.forgeKind).readableAutoMergeSchedule) {
       await cancelAutomergeSchedule(noteApi, input.forgeKind, input.owner, input.repo, input.prNumber, log);
       await postAutomergeNote(
@@ -1543,7 +1579,7 @@ export async function ensureAutomergeAfterPush(input: RestoreAutomergeInput): Pr
     }
     if (settings.state === "invalid") return;
     const names = resolveLabelNames(settings);
-    const excluded = excludedFilenames(files, settings);
+    const excluded = excludedFilenames(files as Array<{ filename: string; previous_filename?: string }>, settings);
     if (excluded.length > 0) {
       const cancelled = await cancelAutomergeSchedule(
         noteApi,
@@ -1726,7 +1762,7 @@ export async function ensureAutomergeAfterPush(input: RestoreAutomergeInput): Pr
   // fast path so a kept schedule is still cancelled; a later push that
   // removes those files sees `wasScheduled: false` and stays silent, so a
   // person merges.
-  const excluded = excludedFilenames(files, settings);
+  const excluded = excludedFilenames(files as Array<{ filename: string; previous_filename?: string }>, settings);
   if (excluded.length > 0) {
     log(
       `automerge cancelled for ${input.owner}/${input.repo}#${input.prNumber}: ${excluded.length} file(s) left out of review`
@@ -1974,7 +2010,8 @@ export async function handleAutomergeLabelChange(
      * this mode keep today's behavior.
      */
     deferCancel?: boolean;
-  } & ReviewLastSlotCarrying
+  } & OwnerGateInput &
+    ReviewLastSlotCarrying
 ): Promise<{
   action:
     | "scheduled"
@@ -1997,6 +2034,17 @@ export async function handleAutomergeLabelChange(
     );
     return { action: "none" };
   }
+  const labelGate = await applyLabelOwnerGate({
+    api: api as never,
+    owner: opts.owner,
+    repo: opts.repo,
+    prNumber: opts.prNumber,
+    botUsername: opts.botUsername,
+    gate: opts,
+    deferCancel: opts.deferCancel,
+    log,
+  });
+  if (labelGate) return labelGate;
   const evaluation = await evaluateAutomergeLabelState({
     api,
     owner: opts.owner,
@@ -2111,6 +2159,7 @@ export async function handleAutomergeLabelChange(
     issueNumber: opts.issueNumber,
     prLabels,
     log,
+    ...ownerGateFields(opts),
     strictRefreshSlots: opts.strictRefreshSlots,
   });
   if (result.scheduled && hadRefused) {

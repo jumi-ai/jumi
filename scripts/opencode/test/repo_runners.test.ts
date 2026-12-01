@@ -167,7 +167,14 @@ describe("resolveRepoChain", () => {
 
   test("invalid file fails closed", async () => {
     const res = await resolveRepoChain({
-      api: { getRepo: noOwnerRepo, getRepoFile: async () => ({ found: true, content: "nope: 1\n" }) },
+      api: {
+        getRepo: noOwnerRepo,
+        getRepoFile: async (_o: string, r: string) =>
+          r === "jumi-config" || r === ".jumi"
+            ? { found: true, content: "automerge: true\n" }
+            : { found: true, content: "nope: 1\n" },
+      },
+
       owner: "o",
       repo: "r",
       defaultBranch: "main",
@@ -237,8 +244,10 @@ describe("review runner allow-list", () => {
     await withWorkspace(async (workspace) => {
       let ran = 0;
       const { api, statuses } = repoRunnersApi({
-        getRepo: noOwnerRepo,
-        getRepoFile: async () => ({ found: true, content: "nope: 1\n" }),
+        getRepoFile: async (_o: string, r: string) =>
+          r === "jumi-config" || r === ".jumi"
+            ? { found: true, content: "automerge: true\n" }
+            : { found: true, content: "nope: 1\n" },
       });
       const result = await reviewPullRequest({
         api: api as never,
@@ -562,7 +571,14 @@ describe("applyRepoChain fail-closed ordering", () => {
     let published = 0;
     await expect(
       applyRepoChain({
-        api: { getRepo: noOwnerRepo, getRepoFile: async () => ({ found: true, content: "nope: 1\n" }) },
+        api: {
+          getRepo: noOwnerRepo,
+          getRepoFile: async (_o: string, r: string) =>
+            r === "jumi-config" || r === ".jumi"
+              ? { found: true, content: "automerge: true\n" }
+              : { found: true, content: "nope: 1\n" },
+        },
+
         owner: "o",
         repo: "r",
         defaultBranch: "main",
@@ -581,8 +597,11 @@ describe("applyRepoChain fail-closed ordering", () => {
     await withWorkspace(async (workspace) => {
       let ran = 0;
       const { api } = repoRunnersApi({
-        getRepo: noOwnerRepo,
-        getRepoFile: async () => ({ found: true, content: "nope: 1\n" }),
+        getRepoFile: async (_o: string, r: string) =>
+          r === "jumi-config" || r === ".jumi"
+            ? { found: true, content: "automerge: true\n" }
+            : { found: true, content: "nope: 1\n" },
+
         createCommitStatus: async () => {
           throw new Error("status store unavailable");
         },

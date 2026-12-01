@@ -104,6 +104,7 @@ export async function invokePiWorkerWithVerify(opts: {
   timeoutMs: number;
   logger: (message: string) => void;
   routeName: string;
+  thinkingLevel?: string;
   activeVerify?: RepoVerify;
   verifyTimeoutMs: number;
   verifyAttempts: number;
@@ -125,6 +126,7 @@ export async function invokePiWorkerWithVerify(opts: {
     timeoutMs: opts.timeoutMs,
     logger: log,
     routeName: opts.routeName,
+    ...(opts.thinkingLevel ? { thinkingLevel: opts.thinkingLevel } : {}),
   });
   const finishIncomplete = async (reason: string | undefined, provider: PiProviderOutcome) => {
     await handle.dispose().catch(() => undefined);

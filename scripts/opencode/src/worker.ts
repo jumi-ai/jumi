@@ -34,6 +34,7 @@ import { settleHeldCancelThroughGate } from "./hold_cancel.ts";
 import { abandonProvenanceIntent, cancelIssueWork, implementIssue, issueJobKey } from "./implement.ts";
 import { decideInfraRetry, type InfraCircuitBreaker, isInfraFailure } from "./infra.ts";
 import { loadOwnerLoginLists } from "./owner_login_lists.ts";
+import { ownerPolicyField } from "./owner_required_gate.ts";
 import type { PiInfraRetryError } from "./pi_jobs.ts";
 import { conflictJobIfUnmergeable, pushedPrNumber } from "./pickup.ts";
 import { parseSkipWhy } from "./pr_decision.ts";
@@ -240,8 +241,12 @@ async function checkWorkerMode(
   let mode: RepoMode = "full";
   try {
     mode = await resolveRepoMode(api, owner, repo, logger);
-  } catch {
-    mode = "full";
+  } catch (modeErr) {
+    const { isOwnerFileUnreadableError } = await import("./repo_settings.ts");
+    // Fail-open to `full` on lookup failure — except an owner-file lookup
+    // error, which denies (`off`) so a 500/429 on `<owner>/jumi-config`
+    // never widens access by dropping owner narrowing.
+    mode = isOwnerFileUnreadableError(modeErr) ? "off" : "full";
   }
   if (mode === "review-only" && issueNumber != null) {
     try {
@@ -323,6 +328,7 @@ export function createIssueQueue(
           trustedSenderLogins: localPolicy.trustedSenderLogins,
           blockingQuestionAuthors: config.blockingQuestionAuthors,
           configRequiredOwners: config.configRequiredOwners,
+          ...ownerPolicyField(config),
           ignoreConflictsLabel: localPolicy.ignoreConflictsLabel,
           automergeRepos: config.automergeRepos,
           automergeEnabled: config.automergeEnabled,
@@ -468,6 +474,7 @@ export async function handleIssueCancel(
     deploymentIgnore: config.followupIgnoreLogins,
     deploymentBlocking: config.blockingQuestionAuthors,
     configRequiredOwners: (config as { configRequiredOwners?: readonly string[] }).configRequiredOwners,
+    ...ownerPolicyField(config),
     log: (message) => log(message),
     reason: "unassigned",
     trust: {
@@ -1021,6 +1028,7 @@ export async function processWorkerTick(
       trustedSenderLogins: effectiveConfig.trustedSenderLogins,
       blockingQuestionAuthors: effectiveConfig.blockingQuestionAuthors,
       configRequiredOwners: effectiveConfig.configRequiredOwners,
+      ...ownerPolicyField(effectiveConfig),
       ignoreConflictsLabel: effectiveConfig.ignoreConflictsLabel,
       automergeRepos: effectiveConfig.automergeRepos,
       automergeEnabled: effectiveConfig.automergeEnabled,
@@ -1162,6 +1170,7 @@ export async function processWorkerTick(
                 botUsername: effectiveConfig.botUsername,
                 opencodeTimeoutMs: effectiveConfig.opencodeTimeoutMs,
                 configRequiredOwners: effectiveConfig.configRequiredOwners,
+                ...ownerPolicyField(effectiveConfig),
               },
               api,
               logger,

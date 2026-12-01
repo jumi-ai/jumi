@@ -1074,6 +1074,8 @@ export interface PiWorkerAttemptOptions {
   toolTimeoutMs?: number;
   /** Deployment route name behind this attempt, for the per-attempt diag line. */
   routeName?: string;
+  /** Explicit reasoning effort for this attempt (Sol requires `high`). */
+  thinkingLevel?: string;
 }
 
 export interface PiWorkerAttemptResult {
@@ -1257,6 +1259,7 @@ export async function runPiWorkerAttempt(opts: PiWorkerAttemptOptions): Promise<
         cwd: opts.workdir,
         agentDir,
         model: opts.model as never,
+        ...(opts.thinkingLevel ? { thinkingLevel: opts.thinkingLevel as never } : {}),
         modelRuntime: attemptRuntime as never,
         resourceLoader,
         tools: ["read", "bash", "edit", "write", PI_CODEMODE_TOOL_NAME, ...roleTools],

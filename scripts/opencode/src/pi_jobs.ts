@@ -71,7 +71,7 @@ import {
   type PiResolvedRoute,
 } from "./pi_profiles.ts";
 import type { PiDeployment } from "./pi_runtime.ts";
-import { createPiGoSessionDeps, piChainForJob, piScopeForRepo } from "./pi_runtime.ts";
+import { createPiSessionDepsForRoute, piChainForJob, piScopeForRepo } from "./pi_runtime.ts";
 import { buildPiWorkerTaskBlock, stagePiWorkerTaskFile } from "./pi_task_brief.ts";
 import {
   checkoutPullRequestWorkspace,
@@ -236,14 +236,7 @@ async function depsForRoute(
   seams?: PiJobSeams
 ): Promise<{ modelRuntime: unknown; model: unknown; allowedFetchHosts: readonly string[] }> {
   if (seams?.sessionDepsFor) return seams.sessionDepsFor(route, sessionId);
-  const deps = await createPiGoSessionDeps({ sessionId });
-  const hosts = new Set<string>(deps.allowedFetchHosts);
-  try {
-    hosts.add(new URL(route.endpoint).hostname.toLowerCase());
-  } catch {
-    // Route endpoints are validated at resolve time; ignore a parse failure.
-  }
-  return { modelRuntime: deps.modelRuntime, model: deps.model, allowedFetchHosts: [...hosts] };
+  return createPiSessionDepsForRoute(route, sessionId);
 }
 
 /**
@@ -390,6 +383,10 @@ export interface PiReviewJobOptions {
     trustedSenderLogins?: readonly string[];
     opencodeTimeoutMs?: number;
     configRequiredOwners?: readonly string[] | Set<string> | Record<string, string | undefined> | undefined | null;
+    /** Explicit required-owner flag for the owner denial; wins over `ownerPolicy` and `configRequiredOwners`. */
+    ownerRequired?: boolean;
+    /** Deployment allowlist for the owner denial; wins over `configRequiredOwners`. */
+    ownerPolicy?: import("./owner_settings.ts").OwnerPolicy;
   };
   api: ReviewApi;
   logger?: (message: string) => void;
@@ -457,7 +454,8 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
       opts.prNumber,
       opts.headSha,
       log,
-      opts.config.configRequiredOwners
+      opts.config.configRequiredOwners,
+      opts.config
     );
     if (ownerDenied) {
       await persistPi({ kind: "skip", reason: ownerDenied });
@@ -684,6 +682,7 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
           timeoutMs: opts.timeoutMs ?? opts.config.opencodeTimeoutMs ?? 15 * 60 * 1000,
           logger: log,
           routeName: route.name,
+          ...(route.effort ? { thinkingLevel: route.effort } : {}),
         });
         return piSessionToAdapterResult(result.status, result.reason, "pi review session finished", result.provider);
       },
@@ -800,6 +799,10 @@ export interface PiWorkerJobOptions {
     opencodeTimeoutMs?: number;
     /** Owners that must have a readable `<owner>/jumi-config` `.jumi.yml`. Unset means none. */
     configRequiredOwners?: readonly string[] | Set<string> | Record<string, string | undefined> | undefined | null;
+    /** Explicit required-owner flag for the owner denial; wins over `ownerPolicy` and `configRequiredOwners`. */
+    ownerRequired?: boolean;
+    /** Deployment allowlist for the owner denial; wins over `configRequiredOwners`. */
+    ownerPolicy?: import("./owner_settings.ts").OwnerPolicy;
   };
   api: IssueApi;
   logger?: (message: string) => void;
@@ -1194,7 +1197,13 @@ export async function runPiWorkerJob(
   // Owner denial precedes the route chain so an absent/empty chain still denies.
   {
     const { resolveOwnerWorkerDenial } = await import("./owner_denial.ts");
-    const denied = await resolveOwnerWorkerDenial(opts.api as never, opts.owner, log, opts.config.configRequiredOwners);
+    const denied = await resolveOwnerWorkerDenial(
+      opts.api as never,
+      opts.owner,
+      log,
+      opts.config.configRequiredOwners,
+      opts.config
+    );
     if (denied) {
       await upsertWorkerComment(
         opts.api,
@@ -1418,6 +1427,7 @@ export async function runPiWorkerJob(
             timeoutMs: opts.timeoutMs ?? opts.config.opencodeTimeoutMs ?? 60 * 60 * 1000,
             logger: log,
             routeName: route.name,
+            ...(route.effort ? { thinkingLevel: route.effort } : {}),
             activeVerify: loadedVerify?.verify,
             verifyTimeoutMs: loadedVerify?.timeoutMs ?? 0,
             verifyAttempts: loadedVerify?.attempts ?? 0,

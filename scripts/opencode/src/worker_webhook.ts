@@ -475,6 +475,10 @@ export async function cancelLedgerWorkerJobs(opts: {
   deploymentIgnore?: readonly string[];
   deploymentBlocking?: readonly string[];
   configRequiredOwners?: readonly string[] | Set<string> | Record<string, string | undefined> | undefined | null;
+  /** Explicit required-owner flag for the owner denial; wins over `ownerPolicy` and `configRequiredOwners`. */
+  ownerRequired?: boolean;
+  /** Deployment allowlist for the owner denial; wins over `configRequiredOwners`. */
+  ownerPolicy?: import("./owner_settings.ts").OwnerPolicy;
   reviewTrust?: HandleWorkerWebhookDeps["reviewTrust"];
 }): Promise<{ key: string; cancelled: true }> {
   const key = cancelKey(opts.owner, opts.repo, opts.issueNumber);
@@ -494,6 +498,8 @@ export async function cancelLedgerWorkerJobs(opts: {
     deploymentIgnore: opts.deploymentIgnore,
     deploymentBlocking: opts.deploymentBlocking,
     configRequiredOwners: opts.configRequiredOwners,
+    ...(opts.ownerRequired !== undefined ? { ownerRequired: opts.ownerRequired } : {}),
+    ...(opts.ownerPolicy ? { ownerPolicy: opts.ownerPolicy } : {}),
     log: (message) => opts.logger?.(message),
     reason: "unassigned",
     ...(opts.reviewTrust

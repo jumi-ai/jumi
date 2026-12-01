@@ -20,7 +20,8 @@ export function createPolicyOwnerResolver(
 ): (load: RepoSettingsLoad) => Promise<RepoPolicyOwner | undefined> {
   const api = ctx.api;
   return async (load: RepoSettingsLoad): Promise<RepoPolicyOwner | undefined> => {
-    const isSelf = ctx.repo.trim().toLowerCase() === "jumi-config";
+    const repoLower = ctx.repo.trim().toLowerCase();
+    const isSelf = repoLower === "jumi-config" || repoLower === ".jumi";
     if (isSelf) {
       if (load.state !== "valid") {
         if (explicit === undefined) return undefined;

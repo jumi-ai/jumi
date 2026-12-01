@@ -125,6 +125,15 @@ export const PI_CHATGPT_UNSUPPORTED_RESPONSE_FIELDS: readonly string[] = [
   "previous_response_id",
 ];
 
+/** Explicit reasoning effort on every Sol inference request. Never silently lowered. */
+export const PI_CHATGPT_EFFORT = "high" as const;
+
+/** Who is billed on this route. Never the Go subscription. */
+export const PI_CHATGPT_PAYER = "chatgpt-plan" as const;
+
+/** Shared funding pool on this route. Never the Go pool. */
+export const PI_CHATGPT_POOL = "chatgpt-plan-pool" as const;
+
 export class ChatGptCredentialError extends Error {
   constructor(message: string) {
     super(message);
@@ -252,10 +261,17 @@ export function buildChatGptResponsesRequest(opts: {
   model: string;
   input: unknown[];
   instructions?: string;
+  effort?: string;
 }): ChatGptResponsesRequest {
   const model = opts.model.trim();
   if (!model) throw new ChatGptModelUnavailableError(opts.model);
   if (model !== PI_CHATGPT_ELIGIBLE_MODEL) throw new ChatGptModelUnavailableError(model);
+  const effort = (opts.effort ?? PI_CHATGPT_EFFORT).trim().toLowerCase();
+  if (effort !== PI_CHATGPT_EFFORT) {
+    throw new ChatGptDeniedError(
+      `ChatGPT plan route needs reasoning effort ${PI_CHATGPT_EFFORT}, got ${opts.effort ?? "(none)"}`
+    );
+  }
   if (!opts.accessToken.trim()) throw new ChatGptCredentialError("ChatGPT inference needs an access token");
   if (isPlatformKeyCredential(opts.accessToken)) {
     throw new ChatGptDeniedError("ChatGPT plan route refuses a platform API key; use the OAuth access token");
@@ -268,6 +284,7 @@ export function buildChatGptResponsesRequest(opts: {
     input: opts.input,
     store: false,
     stream: true,
+    reasoning: { effort: PI_CHATGPT_EFFORT },
   };
   if (opts.instructions?.trim()) body.instructions = opts.instructions.trim();
   for (const field of PI_CHATGPT_UNSUPPORTED_RESPONSE_FIELDS) {
