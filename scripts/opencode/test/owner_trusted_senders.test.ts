@@ -36,7 +36,7 @@ function makeApi(scenario: Scenario, opts?: { takeoverAuthors?: string[] }) {
   const takeoverAuthors = opts?.takeoverAuthors;
   const api = {
     getRepo: async (owner: string, repo: string) => {
-      if (repo === "jumi-config") {
+      if (repo === "jumi-config" || repo === ".jumi") {
         if (ownerEntry === "missing-repo") {
           throw new Error("GitHub API GET https://example.test/repos/o/jumi-config → 404: not found");
         }
@@ -44,7 +44,7 @@ function makeApi(scenario: Scenario, opts?: { takeoverAuthors?: string[] }) {
       return { default_branch: "main" } as never;
     },
     getRepoFile: async (owner: string, repo: string, _path: string, _ref: string) => {
-      if (repo === "jumi-config") {
+      if (repo === "jumi-config" || repo === ".jumi") {
         if (ownerEntry === undefined || ownerEntry === "missing-repo") return { found: false } as never;
         if (typeof ownerEntry === "object" && "throw" in ownerEntry) throw (ownerEntry as { throw: Error }).throw;
         return { found: true, content: ownerEntry as string } as never;
@@ -332,13 +332,19 @@ describe("owner trusted_senders at the four uses", () => {
         if (outcome.takeover) admitted.push(login);
       }
       const lookups = api.getLookups();
+      // #1028 owner gate denies takeover when the owner file itself is invalid
+      // (forbidden keys), without the collaborator fallback: no one is admitted
+      // and no lookup runs. Other uses test the trust list directly (no gate),
+      // so they still fall back to write access.
+      const ownerDenied = scenario.name.includes("forbidden");
       // Invalid repository files discard the authors read: skip the authors
       // assertion there and only check the trust outcome via the preloaded list.
       // (Our preloaded list keeps authors, so the check below still applies.)
       for (const login of probed) {
-        expect(admitted.includes(login)).toBe(admittedOf(scenario.expected, login));
+        const want = ownerDenied ? false : admittedOf(scenario.expected, login);
+        expect(admitted.includes(login)).toBe(want);
       }
-      if (scenario.expectLookups === 0) expect(lookups).toBe(0);
+      if (ownerDenied || scenario.expectLookups === 0) expect(lookups).toBe(0);
       else expect(lookups).toBe(probed.length);
     });
 

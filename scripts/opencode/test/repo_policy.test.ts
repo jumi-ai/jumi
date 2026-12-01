@@ -66,9 +66,11 @@ describe("resolveRepoPolicy load-state table", () => {
     expect(policy.pickupLabel).toBe("jumi");
     expect(policy.ciGateWait).toBe("required");
     expect(policy.mode).toBe("full");
-    // One repository read plus owner-file reads (merged settings plus owner baselines):
-    // both files are missing, so the deployer lists apply unchanged.
-    expect(api.callsTo("getRepoFile")).toHaveLength(3);
+    // One repository read plus two owner-file reads (`.jumi` then the
+    // `jumi-config` alias): both files are missing, so the deployer lists
+    // apply unchanged.
+
+    expect(api.callsTo("getRepoFile")).toHaveLength(4);
   });
 
   test("invalid file keeps deployment caps with status invalid", async () => {
@@ -135,7 +137,7 @@ describe("resolveRepoPolicy load-state table", () => {
     // Repository-only throw (owner file missing): fail open to deployment-only.
     const throwing = makeForgeApi({
       getRepoFile: async (_owner: string, repo: string) => {
-        if (repo === "jumi-config") return { found: false };
+        if (repo === "jumi-config" || repo === ".jumi") return { found: false };
         throw new Error("boom");
       },
     });
@@ -196,7 +198,7 @@ describe("resolveRepoPolicy load-state table", () => {
     let ownerGetRepoCalls = 0;
     const flaky = {
       getRepo: async (owner: string, repo: string) => {
-        if (repo === "jumi-config") {
+        if (repo === "jumi-config" || repo === ".jumi") {
           ownerGetRepoCalls += 1;
           if (ownerGetRepoCalls > 1) throw boom;
           return { default_branch: "main" };
@@ -323,7 +325,7 @@ describe("migrated sites keep the same output", () => {
 
     const throwingApi = makeForgeApi({
       getRepoFile: async (_owner: string, repo: string) => {
-        if (repo === "jumi-config") return { found: false };
+        if (repo === "jumi-config" || repo === ".jumi") return { found: false };
         throw new Error("boom");
       },
     });

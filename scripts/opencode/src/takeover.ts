@@ -218,6 +218,11 @@ export interface TakeoverInput {
   takeoverAuthors?: readonly string[] | undefined;
   hasTrustedSenders?: (logins: readonly string[] | undefined) => boolean;
   log?: (message: string) => void;
+  /** Pre-resolved owner file state. When absent it is loaded (never throws). */
+  ownerLoad?: import("./owner_gate.ts").OwnerLoad;
+  /** Whether a missing owner file blocks. Falls back to the deployment allowlist, then `JUMI_CONFIG_REQUIRED_OWNERS`. */
+  ownerRequired?: boolean;
+  ownerPolicy?: import("./owner_settings.ts").OwnerPolicy;
 }
 
 export type TakeoverOutcome =
@@ -248,6 +253,11 @@ export interface TakeoverOpenedInput {
   trustedSenderLogins?: readonly string[];
   takeoverAuthors?: readonly string[] | undefined;
   log?: (message: string) => void;
+  /** Pre-resolved owner file state. When absent it is loaded (never throws). */
+  ownerLoad?: import("./owner_gate.ts").OwnerLoad;
+  /** Whether a missing owner file blocks. Falls back to the deployment allowlist, then `JUMI_CONFIG_REQUIRED_OWNERS`. */
+  ownerRequired?: boolean;
+  ownerPolicy?: import("./owner_settings.ts").OwnerPolicy;
 }
 
 export type TakeoverOpenedDecision =
@@ -327,6 +337,9 @@ export async function shouldEnqueueTakeoverForOpenedPull(
     trustedSenderLogins: input.trustedSenderLogins,
     takeoverAuthors: input.takeoverAuthors,
     log: input.log,
+    ...(input.ownerLoad ? { ownerLoad: input.ownerLoad } : {}),
+    ...(input.ownerRequired !== undefined ? { ownerRequired: input.ownerRequired } : {}),
+    ...(input.ownerPolicy ? { ownerPolicy: input.ownerPolicy } : {}),
   });
   if (outcome.refused) return { type: "skip", reason: TAKEOVER_REFUSED_REASON };
   if (!outcome.takeover) return { type: "skip", reason: "author not listed for takeover" };
@@ -365,6 +378,25 @@ export async function maybeTakeoverPr(input: TakeoverInput): Promise<TakeoverOut
   const log = input.log ?? (() => undefined);
   const author = typeof input.prAuthorLogin === "string" ? input.prAuthorLogin.trim() : "";
   if (!author) return { takeover: false, refused: false };
+  // Owner gate (#1028): invalid/unreadable (or missing for a required
+  // owner) refuses the takeover with one note and no marker, and the
+  // collaborator lookup is never used as a fallback.
+  {
+    const { decideOwnerAdmission, loadOwnerSettings, postOwnerDenialNoteOnce, resolveOwnerGateRequired } = await import(
+      "./owner_gate.ts"
+    );
+    const ownerLoad = input.ownerLoad ?? (await loadOwnerSettings(input.api, input.owner, { log }));
+    const required = resolveOwnerGateRequired(input.owner, input.ownerRequired, input.ownerPolicy);
+    if (decideOwnerAdmission(input.owner, ownerLoad, required).denied) {
+      const { ownerDenialNoteBody, ownerDenialLogCause } = await import("./owner_gate.ts");
+      const body = ownerDenialNoteBody(input.owner, ownerLoad, required);
+      log(
+        `takeover owner denied for ${input.owner}/${input.repo}#${input.prNumber}: ${ownerDenialLogCause(input.owner, ownerLoad, required)}`
+      );
+      await postOwnerDenialNoteOnce(input.api, input.owner, input.repo, input.prNumber, input.botUsername, body, log);
+      return { takeover: false, refused: true };
+    }
+  }
   const policy = await loadTakeoverRepoPolicy(
     input.api,
     input.owner,

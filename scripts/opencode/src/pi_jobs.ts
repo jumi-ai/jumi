@@ -380,6 +380,10 @@ export interface PiReviewJobOptions {
     trustedSenderLogins?: readonly string[];
     opencodeTimeoutMs?: number;
     configRequiredOwners?: readonly string[] | Set<string> | Record<string, string | undefined> | undefined | null;
+    /** Explicit required-owner flag for the owner denial; wins over `ownerPolicy` and `configRequiredOwners`. */
+    ownerRequired?: boolean;
+    /** Deployment allowlist for the owner denial; wins over `configRequiredOwners`. */
+    ownerPolicy?: import("./owner_settings.ts").OwnerPolicy;
   };
   api: ReviewApi;
   logger?: (message: string) => void;
@@ -447,7 +451,8 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
       opts.prNumber,
       opts.headSha,
       log,
-      opts.config.configRequiredOwners
+      opts.config.configRequiredOwners,
+      opts.config
     );
     if (ownerDenied) {
       await persistPi({ kind: "skip", reason: ownerDenied });
@@ -790,6 +795,10 @@ export interface PiWorkerJobOptions {
     opencodeTimeoutMs?: number;
     /** Owners that must have a readable `<owner>/jumi-config` `.jumi.yml`. Unset means none. */
     configRequiredOwners?: readonly string[] | Set<string> | Record<string, string | undefined> | undefined | null;
+    /** Explicit required-owner flag for the owner denial; wins over `ownerPolicy` and `configRequiredOwners`. */
+    ownerRequired?: boolean;
+    /** Deployment allowlist for the owner denial; wins over `configRequiredOwners`. */
+    ownerPolicy?: import("./owner_settings.ts").OwnerPolicy;
   };
   api: IssueApi;
   logger?: (message: string) => void;
@@ -1180,7 +1189,13 @@ export async function runPiWorkerJob(
   // Owner denial precedes the route chain so an absent/empty chain still denies.
   {
     const { resolveOwnerWorkerDenial } = await import("./owner_denial.ts");
-    const denied = await resolveOwnerWorkerDenial(opts.api as never, opts.owner, log, opts.config.configRequiredOwners);
+    const denied = await resolveOwnerWorkerDenial(
+      opts.api as never,
+      opts.owner,
+      log,
+      opts.config.configRequiredOwners,
+      opts.config
+    );
     if (denied) {
       await upsertWorkerComment(
         opts.api,

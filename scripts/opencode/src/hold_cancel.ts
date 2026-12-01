@@ -20,6 +20,10 @@ export interface SettleHeldCancelOpts {
   deploymentBlocking?: readonly string[];
   /** Owners that must have a readable `<owner>/jumi-config` `.jumi.yml`. Unset means none. */
   configRequiredOwners?: readonly string[] | Set<string> | Record<string, string | undefined> | undefined | null;
+  /** Explicit required-owner flag for the owner denial; wins over `ownerPolicy` and `configRequiredOwners`. */
+  ownerRequired?: boolean;
+  /** Deployment allowlist for the owner denial; wins over `configRequiredOwners`. */
+  ownerPolicy?: import("./owner_settings.ts").OwnerPolicy;
   log?: (message: string) => void;
   reason?: string;
   /** Signed-block verification coordinates for the settlement decision. */
@@ -100,6 +104,8 @@ export async function settleHeldCancelThroughGate(opts: SettleHeldCancelOpts): P
       deploymentIgnore: opts.deploymentIgnore,
       deploymentBlocking: opts.deploymentBlocking,
       configRequiredOwners: opts.configRequiredOwners,
+      ...(opts.ownerRequired !== undefined ? { ownerRequired: opts.ownerRequired } : {}),
+      ...(opts.ownerPolicy ? { ownerPolicy: opts.ownerPolicy } : {}),
       log,
       ...(opts.trust ? { trust: opts.trust } : {}),
     });

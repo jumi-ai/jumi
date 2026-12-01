@@ -262,9 +262,11 @@ function verifyApi(verifyYml: string | undefined, extra: Record<string, unknown>
       private: false,
     }),
     getRepoFile: async (_owner: string, _repo: string, _path: string, _ref: string) => {
-      // Owner file (`<owner>/jumi-config`) must stay missing: `verify` is
-      // forbidden there and would deny the job before the Pi session runs.
-      if (_repo === "jumi-config") return { found: false };
+      // Owner file (`<owner>/.jumi`, alias `<owner>/jumi-config`) serves an
+      // empty mapping: `verify` is forbidden there and would deny the job
+      // before the Pi session runs, while a missing file denies an
+      // allowlisted owner outright (owner denial).
+      if (_repo === "jumi-config" || _repo === ".jumi") return { found: true as const, content: "{}\n" };
       if (verifyYml === undefined) return { found: false };
       return { found: true as const, content: verifyYml };
     },
@@ -740,8 +742,8 @@ describe("pi verify before push", () => {
             private: false,
           }),
           getRepoFile: async (_owner: string, _repo: string) =>
-            _repo === "jumi-config"
-              ? { found: false }
+            _repo === "jumi-config" || _repo === ".jumi"
+              ? { found: true as const, content: "{}\n" }
               : { found: true as const, content: "verify:\n  run: sh check.sh\n" },
           getPR: async () => ({
             number: 19,
