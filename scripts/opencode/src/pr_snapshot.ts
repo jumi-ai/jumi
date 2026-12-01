@@ -244,9 +244,10 @@ export async function buildFollowUpSnapshot(opts: PrSnapshotOpts, deps: PrSnapsh
       );
     }
   }
-  // Owner-level snapshot for this decision (slice 1: logged next to the
-  // repository diagnostic, never acted on). Best-effort: never throws and
-  // never changes the decision. One branch lookup plus one content read on
+  // Owner-level snapshot for this decision: logged next to the repository
+  // diagnostic, and invalid/unreadable (or missing-for-required) owners deny
+  // follow-up steering downstream. Best-effort: never throws and never
+  // changes the decision. One branch lookup plus one content read on
   // success; fakes without a file-read capability resolve to unreadable
   // without extra reads so existing single-read tests keep passing.
   let ownerSnapshot: OwnerSnapshot = { state: "unreadable", error: "no file-read capability" };

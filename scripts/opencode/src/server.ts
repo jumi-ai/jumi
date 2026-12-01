@@ -42,6 +42,7 @@ import { harnessModeMatches, normalizeHarnessMode, throwIfPiHarness } from "./ha
 import { decideInfraRetry, type InfraCircuitBreaker, isInfraFailure } from "./infra.ts";
 import { ensureOpenCodeWellKnownAuth } from "./opencode_auth.ts";
 import { adoptOpenCodeDbCredentials } from "./opencode_credentials.ts";
+import { ownerPolicyField } from "./owner_required_gate.ts";
 import { pullAuthorCanPush } from "./permissions.ts";
 import type { PiInfraRetryError } from "./pi_jobs.ts";
 import type { EnqueueResult } from "./queue.ts";
@@ -359,6 +360,7 @@ export async function runReviewJob(
       automergeEnabled: config.automergeEnabled,
       trustedSenderLogins: config.trustedSenderLogins,
       configRequiredOwners: config.configRequiredOwners,
+      ...ownerPolicyField(config),
       home: config.home,
       ...(extras.skipLatches ? { skipLatches: extras.skipLatches } : {}),
       sanitizeOpenCodeEnv: true,
@@ -1232,6 +1234,7 @@ async function settleCiAbsent(
         trustedSenderLogins: config.trustedSenderLogins,
         opencodeTimeoutMs: config.opencodeTimeoutMs,
         configRequiredOwners: (config as { configRequiredOwners?: readonly string[] }).configRequiredOwners,
+        ...ownerPolicyField(config),
       },
       api,
       logger,
@@ -1520,6 +1523,7 @@ export async function processEngineTick(
               opencodeTimeoutMs: effectiveConfig.opencodeTimeoutMs,
               configRequiredOwners: (effectiveConfig as { configRequiredOwners?: readonly string[] })
                 .configRequiredOwners,
+              ...ownerPolicyField(effectiveConfig),
             },
             api,
             logger,
@@ -2030,6 +2034,7 @@ export async function startReviewer(config: ServiceConfig, deps: StartReviewerDe
               deploymentIgnore: config.followupIgnoreLogins,
               deploymentBlocking: config.blockingQuestionAuthors,
               configRequiredOwners: (config as { configRequiredOwners?: readonly string[] }).configRequiredOwners,
+              ...ownerPolicyField(config),
               reviewTrust: {
                 ...(config.webhookSecret ? { webhookSecret: config.webhookSecret } : {}),
                 forgeIdentity: config.forgeIdentity ?? defaultForgeIdentity(config.giteaUrl, config.botUsername),

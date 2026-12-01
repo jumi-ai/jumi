@@ -21,10 +21,12 @@ describe("owner queued then broken and recovery", () => {
     let mode: "valid" | "invalid" = "valid";
     const api = {
       getRepo: async (_o: string, r: string) => {
+        if (r === ".jumi") throw notFound();
         if (r === "jumi-config") return makeRepo({ name: "jumi-config", default_branch: "main" });
         return makeRepo();
       },
       getRepoFile: async (_o: string, r: string) => {
+        if (r === ".jumi") throw notFound();
         if (r === "jumi-config") {
           if (mode === "valid") return { found: true, content: "automerge: true\n" };
           return { found: true, content: "bad-key: 1\n" };
@@ -77,7 +79,7 @@ describe("owner queued then broken and recovery", () => {
         },
       } as never);
       expect(ran).toBe(0);
-      expect((result as { reason?: string }).reason ?? "").toContain("o/jumi-config/.jumi.yml");
+      expect((result as { reason?: string }).reason ?? "").toContain("o/.jumi/.jumi.yml");
     });
   });
 
@@ -105,10 +107,12 @@ describe("owner queued then broken and recovery", () => {
         listCheckRuns: async () => [],
         listActionJobs: async () => [],
         getRepo: async (o: string, r: string) => {
+          if (r === ".jumi") throw notFound();
           if (r === "jumi-config") return { ...makeRepo(), name: "jumi-config", default_branch: "main" };
           return { ...makeRepo(), default_branch: "main" };
         },
         getRepoFile: async (_o: string, r: string) => {
+          if (r === ".jumi") throw notFound();
           if (r === "jumi-config") return { found: true, content: "automerge: true\n" };
           return { found: true, content: "automerge: true\n" };
         },
@@ -145,8 +149,8 @@ describe("owner queued then broken and recovery", () => {
       } as never);
       // Recovery means the runner starts again instead of an owner denial.
       expect(ran).toBeGreaterThan(0);
-      expect(result.reason ?? "").not.toContain("jumi-config/.jumi.yml");
-      expect(statuses.map((s) => s.description ?? "").join("\n")).not.toContain("jumi-config/.jumi.yml");
+      expect(result.reason ?? "").not.toContain(".jumi/.jumi.yml");
+      expect(statuses.map((s) => s.description ?? "").join("\n")).not.toContain(".jumi/.jumi.yml");
     });
   });
 });
@@ -162,10 +166,12 @@ describe("owner failed publish, carry and hold", () => {
         },
         listCommitStatuses: async () => [],
         getRepo: async (o: string, r: string) => {
+          if (r === ".jumi") throw notFound();
           if (r === "jumi-config") return { ...makeRepo(), name: "jumi-config", default_branch: "main" };
           return { ...makeRepo(), default_branch: "main" };
         },
         getRepoFile: async (_o: string, r: string) => {
+          if (r === ".jumi") throw notFound();
           if (r === "jumi-config") return { found: true, content: "bad-key: 1\n" };
           return { found: true, content: "automerge: true\n" };
         },
@@ -189,7 +195,7 @@ describe("owner failed publish, carry and hold", () => {
         },
       } as never);
       expect(ran).toBe(0);
-      expect(result.reason ?? "").toContain("o/jumi-config/.jumi.yml");
+      expect(result.reason ?? "").toContain("o/.jumi/.jumi.yml");
     });
   });
 
@@ -206,6 +212,7 @@ describe("owner failed publish, carry and hold", () => {
       const api = makeReviewApi({
         getPR: async () => makePR({ head: makeBranch({ sha: MERGE }) }),
         getRepo: async (_o: string, r: string) => {
+          if (r === ".jumi") throw notFound();
           if (r === "jumi-config") return { ...makeRepo(), name: "jumi-config", default_branch: "main" };
           return { ...makeRepo(), default_branch: "main" };
         },
@@ -217,6 +224,7 @@ describe("owner failed publish, carry and hold", () => {
         listCheckRuns: async () => [],
         listActionJobs: async () => [],
         getRepoFile: async (_o: string, r: string) => {
+          if (r === ".jumi") throw notFound();
           if (r === "jumi-config") return { found: true, content: "bad-key: 1\n" };
           return { found: true, content: "automerge: true\n" };
         },
@@ -264,9 +272,9 @@ describe("owner failed publish, carry and hold", () => {
       } as never);
       expect(ran).toBe(0);
       expect(result.status).toBe("skipped");
-      expect(result.reason ?? "").toContain("o/jumi-config/.jumi.yml");
+      expect(result.reason ?? "").toContain("o/.jumi/.jumi.yml");
       expect(statuses.at(-1)?.state).toBe("failure");
-      expect(statuses.at(-1)?.description ?? "").toContain("o/jumi-config/.jumi.yml");
+      expect(statuses.at(-1)?.description ?? "").toContain("o/.jumi/.jumi.yml");
       // No earlier green verdict is carried onto the head.
       expect(
         statuses
@@ -282,6 +290,7 @@ describe("owner failed publish, carry and hold", () => {
     const api = {
       getRepo: async () => ({ default_branch: "main" }),
       getRepoFile: async (_o: string, r: string) => {
+        if (r === ".jumi") throw notFound();
         if (r === "jumi-config") return { found: true, content: "bad-key: 1\n" };
         return { found: false };
       },
@@ -301,6 +310,6 @@ describe("owner failed publish, carry and hold", () => {
       defaultBranch: "main",
       log: (m: string) => logs.push(m),
     });
-    expect(logs.join("\n")).toContain("o/jumi-config/.jumi.yml");
+    expect(logs.join("\n")).toContain("o/.jumi/.jumi.yml");
   });
 });

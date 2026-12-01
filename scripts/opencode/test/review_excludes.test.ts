@@ -50,10 +50,11 @@ describe("review_exclude end to end", () => {
             makeFile({ filename: "src/app.ts", patch: "@@ -1 +1 @@\n-old\n+new-app" }),
             makeFile({ filename: "src/generated/foo.ts", patch: "GENERATED_PATCH_BODY" }),
           ],
-          getRepoFile: async (_o: string, r: string) => {
-            if (r === "jumi-config" || r === ".jumi") return { found: false };
-            return { found: true, content: 'review_exclude:\n  - "**/generated/**"\n' };
-          },
+          getRepoFile: async (_o: string, r: string) =>
+            r === "jumi-config" || r === ".jumi"
+              ? { found: true, content: "automerge: true\n" }
+              : { found: true, content: 'review_exclude:\n  - "**/generated/**"\n' },
+
           createPullReview: async (_o, _r, _n, review) => {
             bodies.push(review);
             return { id: bodies.length };
@@ -90,10 +91,10 @@ describe("review_exclude end to end", () => {
             makeFile({ filename: ".jumi.yml", patch: "SETTINGS_PATCH_BODY" }),
             makeFile({ filename: "src/app.ts", patch: "APP_PATCH_BODY" }),
           ],
-          getRepoFile: async (_o: string, r: string) => {
-            if (r === "jumi-config" || r === ".jumi") return { found: false };
-            return { found: true, content: 'review_exclude:\n  - "**"\n' };
-          },
+          getRepoFile: async (_o: string, r: string) =>
+            r === "jumi-config" || r === ".jumi"
+              ? { found: true, content: "automerge: true\n" }
+              : { found: true, content: 'review_exclude:\n  - "**"\n' },
         }),
         openCodeRunner: async () => {
           task = await readFile(join(workspace, "JUMI_TASK.md"), "utf8");
@@ -116,10 +117,11 @@ describe("review_exclude end to end", () => {
         gitRunner: frozenGit(),
         api: excludesApi({
           getPRFiles: async () => [makeFile({ filename: "pnpm-lock.yaml", patch: "LOCK_PATCH" })],
-          getRepoFile: async (_o: string, r: string) => {
-            if (r === "jumi-config" || r === ".jumi") return { found: false };
-            return { found: true, content: 'review_exclude:\n  - "pnpm-lock.yaml"\n' };
-          },
+          getRepoFile: async (_o: string, r: string) =>
+            r === "jumi-config" || r === ".jumi"
+              ? { found: true, content: "automerge: true\n" }
+              : { found: true, content: 'review_exclude:\n  - "pnpm-lock.yaml"\n' },
+
           createPullReview: async (_o, _r, _n, review) => {
             bodies.push(review);
             return { id: bodies.length };
@@ -158,7 +160,9 @@ describe("review_exclude end to end", () => {
           ],
           getRepoFile: async (_o: string, r: string, _p: string, ref: string) => {
             refs.push(ref);
-            return r === "jumi-config" ? { found: true, content: "automerge: true\n" } : { found: false };
+            return r === "jumi-config" || r === ".jumi"
+              ? { found: true, content: "automerge: true\n" }
+              : { found: false };
           },
         }),
         openCodeRunner: async () => {
