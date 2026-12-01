@@ -273,6 +273,10 @@ export interface SettleFollowUpHoldOpts {
   deploymentBlocking?: readonly string[];
   /** Owners that must have a readable `<owner>/jumi-config` `.jumi.yml`. Unset means none. */
   configRequiredOwners?: readonly string[] | Set<string> | Record<string, string | undefined> | undefined | null;
+  /** Explicit required-owner flag for the owner denial; wins over `ownerPolicy` and `configRequiredOwners`. */
+  ownerRequired?: boolean;
+  /** Deployment allowlist for the owner denial; wins over `configRequiredOwners`. */
+  ownerPolicy?: import("./owner_settings.ts").OwnerPolicy;
   log?: (message: string) => void;
   targetUrl?: string;
   /** Signed-block verification coordinates for this settlement decision. */
@@ -295,7 +299,7 @@ export async function settleFollowUpHold(opts: SettleFollowUpHoldOpts): Promise<
   try {
     const { isOwnerDenied, loadOwnerState, ownerDenialLogReason } = await import("./owner_denial.ts");
     try {
-      const ownerState = await loadOwnerState(opts.api, opts.owner, log, opts.configRequiredOwners);
+      const ownerState = await loadOwnerState(opts.api, opts.owner, log, opts.configRequiredOwners, opts);
       if (isOwnerDenied(ownerState)) {
         log(
           `hold settlement kept for ${opts.owner}/${opts.repo}#${opts.prNumber}: owner denied (${ownerDenialLogReason(opts.owner, ownerState)})`

@@ -41,6 +41,7 @@ import {
 import { isInfraFailure } from "./infra.ts";
 import { resolveOwnerReviewDenial } from "./owner_denial.ts";
 import { loadOwnerLoginLists } from "./owner_login_lists.ts";
+import type { OwnerPolicy } from "./owner_settings.ts";
 import { resolvePermissions } from "./permissions.ts";
 import type { PiAttemptStamp } from "./pi_attempt.ts";
 import type {
@@ -294,6 +295,10 @@ export interface ReviewOptions {
   trustedSenderLogins?: readonly string[];
   /** Owners that must have a readable `<owner>/jumi-config` `.jumi.yml`. Unset means none. */
   configRequiredOwners?: readonly string[] | Set<string> | Record<string, string | undefined> | undefined | null;
+  /** Explicit required-owner flag for the owner denial; wins over `ownerPolicy` and `configRequiredOwners`. */
+  ownerRequired?: boolean;
+  /** Deployment allowlist for the owner denial; wins over `configRequiredOwners`. */
+  ownerPolicy?: OwnerPolicy;
   gitAuthResolver?: GitAuthResolver;
   home?: string;
   /** Postgres ledger for review stuck state. When present (production always
@@ -2354,7 +2359,8 @@ export async function reviewPullRequest(opts: ReviewOptions): Promise<ReviewResu
       opts.prNumber,
       reviewedHeadSha,
       log,
-      opts.configRequiredOwners
+      opts.configRequiredOwners,
+      opts
     );
     if (ownerDenied) {
       await opts.persistResult?.({ kind: "skip", reason: ownerDenied });
@@ -2569,7 +2575,7 @@ export async function reviewPullRequest(opts: ReviewOptions): Promise<ReviewResu
         eligible: outcome.diagnostics.eligible.join(",") || null,
         chosen: outcome.diagnostics.chosen ?? null,
         reason: outcome.diagnostics.reason ?? outcome.diagnostics.fallbackReason ?? null,
-        fallback: outcome.kind === "selected" ? (outcome.fallback ? true : false) : false,
+        fallback: outcome.kind === "selected" ? !!outcome.fallback : false,
         ...(outcome.kind === "selected" && outcome.fallbackReason ? { fallback_reason: outcome.fallbackReason } : {}),
       });
       // Ordinary chain when unknown, whole chain on fallback, else preferred set first.
@@ -2905,7 +2911,7 @@ export async function reviewPullRequest(opts: ReviewOptions): Promise<ReviewResu
         },
         reviewLabel,
         persist: (markdown) => persistOutcome({ kind: "markdown", markdown }),
-        publish: (markdown, previousSha, findings) =>
+        publish: (markdown, _previousSha, findings) =>
           publishReviewResult({
             api: forgeApi,
             forge: forgeApi,

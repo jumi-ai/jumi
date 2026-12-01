@@ -1062,7 +1062,7 @@ export async function implementConflict(opts: ImplementOptions): Promise<Conflic
     const { upsertWorkerComment } = await import("./gitea_issues.ts");
     let denied: string | undefined;
     try {
-      const ownerState = await loadOwnerState(opts.api, opts.job.owner, log, opts.configRequiredOwners);
+      const ownerState = await loadOwnerState(opts.api, opts.job.owner, log, opts.configRequiredOwners, opts);
       if (isOwnerDenied(ownerState)) {
         log(`owner settings denied for ${opts.job.owner}: ${ownerDenialLogReason(opts.job.owner, ownerState)}`);
         denied = ownerDenialReason(opts.job.owner, ownerState);

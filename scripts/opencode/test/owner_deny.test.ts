@@ -9,6 +9,7 @@ import {
   ownerDenialLogReason,
   ownerDenialReason,
 } from "../src/owner_denial.ts";
+import { isMissingRequiredOwner, ownerPolicyFromConfig, ownerPolicyFromEnv } from "../src/owner_required_gate.ts";
 import type { CheckPayload } from "../src/ports.ts";
 import { reviewPullRequest } from "../src/review.ts";
 import { makeReviewApi } from "./fakes/forge.ts";
@@ -457,4 +458,182 @@ describe("worker owner denial", () => {
       });
     });
   }
+});
+
+describe("allowlisted owner without an owner file", () => {
+  const missingApi = () =>
+    ({
+      getRepo: async () => {
+        throw notFoundError();
+      },
+      getRepoFile: async () => ({ found: false }),
+    }) as never;
+  const allowlist = { allowedOrgs: ["o"], allowedRepos: [] as string[] };
+  const otherAllowlist = { allowedOrgs: ["other"], allowedRepos: [] as string[] };
+
+  test("missing file denies exactly like missing-required when the allowlist serves the owner", async () => {
+    const load = await loadOwnerState(missingApi(), "o", undefined, [], { ownerPolicy: allowlist });
+    expect(load.state).toBe("missing-required");
+    expect(isOwnerDenied(load)).toBe(true);
+    expect(isMissingRequiredOwner("o", [], { ownerPolicy: allowlist })).toBe(true);
+  });
+  test("missing file changes nothing when the allowlist does not serve the owner", async () => {
+    const load = await loadOwnerState(missingApi(), "o", undefined, [], { ownerPolicy: otherAllowlist });
+    expect(load.state).toBe("missing");
+    expect(isOwnerDenied(load)).toBe(false);
+    expect(isMissingRequiredOwner("o", [], { ownerPolicy: otherAllowlist })).toBe(false);
+  });
+  test("explicit ownerRequired wins over the allowlist either way", async () => {
+    expect(isMissingRequiredOwner("o", [], { ownerRequired: true, ownerPolicy: otherAllowlist })).toBe(true);
+    expect(isMissingRequiredOwner("o", ["o"], { ownerRequired: false, ownerPolicy: allowlist })).toBe(false);
+    const denied = await loadOwnerState(missingApi(), "o", undefined, ["o"], { ownerRequired: false });
+    expect(denied.state).toBe("missing");
+    const required = await loadOwnerState(missingApi(), "o", undefined, [], { ownerRequired: true });
+    expect(required.state).toBe("missing-required");
+  });
+  test("explicit allowlist wins over the required-owners list, mirroring the router gate", async () => {
+    // Router precedence (`resolveOwnerGateRequired`): a passed policy decides
+    // even when the env list names the owner.
+    expect(isMissingRequiredOwner("o", ["o"], { ownerPolicy: otherAllowlist })).toBe(false);
+    expect(isMissingRequiredOwner("o", [], { ownerPolicy: allowlist })).toBe(true);
+  });
+  test("deployment allowlist from the environment denies queued work without an explicit policy", async () => {
+    const savedGithubOrgs = process.env.GITHUB_ALLOWED_ORGS;
+    const savedGiteaOrgs = process.env.GITEA_ALLOWED_ORGS;
+    const savedGithubRepos = process.env.GITHUB_ALLOWED_REPOS;
+    const savedGiteaRepos = process.env.GITEA_ALLOWED_REPOS;
+    try {
+      delete process.env.GITHUB_ALLOWED_ORGS;
+      delete process.env.GITEA_ALLOWED_ORGS;
+      delete process.env.GITHUB_ALLOWED_REPOS;
+      delete process.env.GITEA_ALLOWED_REPOS;
+      expect(ownerPolicyFromEnv()).toBeUndefined();
+      const allowed = await loadOwnerState(missingApi(), "o", undefined, []);
+      expect(allowed.state).toBe("missing");
+      process.env.GITEA_ALLOWED_ORGS = "o";
+      expect(ownerPolicyFromEnv()).toEqual({ allowedOrgs: ["o"], allowedRepos: [] });
+      const denied = await loadOwnerState(missingApi(), "o", undefined, []);
+      expect(denied.state).toBe("missing-required");
+      expect(isOwnerDenied(denied)).toBe(true);
+      const other = await loadOwnerState(missingApi(), "someone-else", undefined, []);
+      expect(other.state).toBe("missing");
+      process.env.GITHUB_ALLOWED_REPOS = "o/r";
+      const viaRepo = await loadOwnerState(missingApi(), "o", undefined, []);
+      expect(viaRepo.state).toBe("missing-required");
+    } finally {
+      if (savedGithubOrgs === undefined) delete process.env.GITHUB_ALLOWED_ORGS;
+      else process.env.GITHUB_ALLOWED_ORGS = savedGithubOrgs;
+      if (savedGiteaOrgs === undefined) delete process.env.GITEA_ALLOWED_ORGS;
+      else process.env.GITEA_ALLOWED_ORGS = savedGiteaOrgs;
+      if (savedGithubRepos === undefined) delete process.env.GITHUB_ALLOWED_REPOS;
+      else process.env.GITHUB_ALLOWED_REPOS = savedGithubRepos;
+      if (savedGiteaRepos === undefined) delete process.env.GITEA_ALLOWED_REPOS;
+      else process.env.GITEA_ALLOWED_REPOS = savedGiteaRepos;
+    }
+  });
+  test("ownerPolicyFromConfig mirrors the deployment allowlist and stays empty without one", () => {
+    expect(ownerPolicyFromConfig({ allowedOrgs: ["o"], allowedRepos: [] })).toEqual({
+      allowedOrgs: ["o"],
+      allowedRepos: [],
+    });
+    expect(ownerPolicyFromConfig({ allowedOrgs: [], allowedRepos: [] })).toBeUndefined();
+    expect(ownerPolicyFromConfig(undefined)).toBeUndefined();
+  });
+  test("implement denies a missing file for an allowlisted owner: no runner, one note", async () => {
+    await withDirs(async (home, workdir) => {
+      const { api, sticky } = workerApiForOwner("missing");
+      let ran = 0;
+      const runOpts = {
+        api,
+        job: makeIssueJob({ owner: "o", repo: "r" }),
+        giteaUrl: "https://gitea.example",
+        giteaToken: "t",
+        botUsername: "jumi",
+        model: "openai/gpt-5.5",
+        home,
+        workdir,
+        logger: () => undefined,
+        chain: chain() as never,
+        ownerPolicy: allowlist,
+        openCodeRunner: async () => {
+          ran++;
+          throw new Error("runner should not run");
+        },
+      } as never;
+      const first = await implementIssue(runOpts);
+      expect(ran).toBe(0);
+      expect((first as { reason?: string }).reason ?? "").toContain("o/.jumi/.jumi.yml");
+      const second = await implementIssue(runOpts);
+      expect(ran).toBe(0);
+      expect((second as { reason?: string }).reason ?? "").toContain("o/.jumi/.jumi.yml");
+      expect([...sticky.values()].length).toBe(1);
+    });
+  });
+  test("implement allows a missing file for an owner the allowlist does not serve", async () => {
+    const { resolveOwnerWorkerDenial } = await import("../src/owner_denial.ts");
+    const denied = await resolveOwnerWorkerDenial(missingApi(), "o", () => undefined, [], {
+      ownerPolicy: otherAllowlist,
+    });
+    expect(denied).toBeUndefined();
+  });
+  test("review denies a missing file for an allowlisted owner", async () => {
+    await withWorkspace(async (workspace) => {
+      let ran = 0;
+      const statuses: Array<{ state: string; description?: string }> = [];
+      const { api } = reviewApiForOwner("missing", { statuses });
+      const result = await reviewPullRequest({
+        api: api as never,
+        owner: "o",
+        repo: "r",
+        prNumber: 7,
+        model: "openai/gpt-5.5",
+        workspace,
+        giteaUrl: "https://gitea.example",
+        giteaToken: "t",
+        botUsername: "jumi",
+        workspacePreparer: async () => undefined,
+        logger: () => undefined,
+        chain: chain() as never,
+        ownerPolicy: allowlist,
+        openCodeRunner: async () => {
+          ran++;
+          return { status: "ok" };
+        },
+      } as never);
+      expect(ran).toBe(0);
+      expect(result.status).toBe("skipped");
+      expect(result.reason ?? "").toContain("o/.jumi/.jumi.yml");
+    });
+  });
+  test("settings-repo head deleting the file denies an allowlisted owner", async () => {
+    const logs: string[] = [];
+    const failure = await invalidHeadOwnerSettingsFailure({
+      api: {
+        getPRFiles: async () => [{ filename: ".jumi.yml" }],
+        getRepoFile: async () => ({ found: false }),
+      },
+      owner: "o",
+      repo: "jumi-config",
+      prNumber: 7,
+      headSha: "headsha",
+      log: (message: string) => logs.push(message),
+      requiredOwners: [],
+      ownerPolicy: allowlist,
+    });
+    expect(failure ?? "").toContain("o/.jumi/.jumi.yml");
+    const allowed = await invalidHeadOwnerSettingsFailure({
+      api: {
+        getPRFiles: async () => [{ filename: ".jumi.yml" }],
+        getRepoFile: async () => ({ found: false }),
+      },
+      owner: "o",
+      repo: "jumi-config",
+      prNumber: 7,
+      headSha: "headsha",
+      log: () => undefined,
+      requiredOwners: [],
+      ownerPolicy: otherAllowlist,
+    });
+    expect(allowed).toBeUndefined();
+  });
 });

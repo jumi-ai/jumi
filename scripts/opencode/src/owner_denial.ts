@@ -10,18 +10,19 @@
  */
 
 import { isNotFoundError } from "./forge_errors.ts";
+import { isMissingRequiredOwner, type OwnerDenialGate, type OwnerRequiredOwners } from "./owner_required_gate.ts";
 import {
-  isOwnerRequired,
-  normalizeRequiredOwners,
   OWNER_SETTINGS_PATH,
   OWNER_SETTINGS_REPO,
   OWNER_SETTINGS_REPO_ALIAS,
   OWNER_SETTINGS_REPOS,
+  type OwnerPolicy,
   parseOwnerSettingsText,
-  parseRequiredOwners,
   withOwnerRetry,
 } from "./owner_settings.ts";
 import { errorMessage } from "./util/error.ts";
+
+export type { OwnerDenialGate, OwnerPolicy, OwnerRequiredOwners };
 
 export type OwnerSettingsLoad =
   | { state: "valid"; settings: Record<string, unknown> }
@@ -35,21 +36,6 @@ export interface OwnerSettingsFileApi {
   getRepo?(owner: string, repo: string): Promise<{ default_branch?: string }>;
 }
 
-/** Required-owner list shape accepted by the denial loader (mirrors owner_settings). */
-export type OwnerRequiredOwners =
-  | readonly string[]
-  | Set<string>
-  | Record<string, string | undefined>
-  | undefined
-  | null;
-
-function requiredSetFromDenialOpt(requiredOwners: OwnerRequiredOwners): Set<string> {
-  if (!requiredOwners) return new Set(parseRequiredOwners(process.env));
-  if (requiredOwners instanceof Set) return requiredOwners;
-  if (Array.isArray(requiredOwners)) return normalizeRequiredOwners(requiredOwners);
-  return new Set(parseRequiredOwners(requiredOwners as Record<string, string | undefined>));
-}
-
 /** Owner file path as named in statuses and notes: `<owner>/.jumi/.jumi.yml`. */
 function ownerFileDisplay(owner: string): string {
   return `${owner}/${OWNER_SETTINGS_REPO}/${OWNER_SETTINGS_PATH}`;
@@ -61,7 +47,9 @@ function ownerFileDisplay(owner: string): string {
  *
  * - No file API or blank owner means `missing` (changes nothing).
  * - A missing `jumi-config` repository or file means `missing` for other
- *   owners but `missing-required` (denies) for a listed required owner.
+ *   owners but `missing-required` (denies) for a required owner: an owner
+ *   listed in `JUMI_CONFIG_REQUIRED_OWNERS` or served via the deployment
+ *   allowlist (explicit `gate.ownerPolicy`, else the `*_ALLOWED_*` env).
  * - A present repository whose default branch cannot be resolved, a read
  *   failure (non-404), or missing/blank (whitespace-only) content means
  *   `unreadable` (denies: an emptied file never falls back to defaults).
@@ -74,7 +62,8 @@ export async function loadOwnerState(
   api: OwnerSettingsFileApi | undefined,
   owner: string,
   log?: (message: string) => void,
-  requiredOwners?: OwnerRequiredOwners
+  requiredOwners?: OwnerRequiredOwners,
+  gate?: OwnerDenialGate | undefined | null
 ): Promise<OwnerSettingsLoad> {
   const trimmedOwner = (owner ?? "").trim();
   if (!trimmedOwner) return { state: "missing" };
@@ -136,8 +125,7 @@ export async function loadOwnerState(
     return { state: "valid", settings: parsed.settings };
   }
   if (sawUnreadable !== undefined) return { state: "unreadable", error: sawUnreadable };
-  const required = requiredSetFromDenialOpt(requiredOwners);
-  if (isOwnerRequired(trimmedOwner, required)) return { state: "missing-required" };
+  if (isMissingRequiredOwner(trimmedOwner, requiredOwners, gate)) return { state: "missing-required" };
   return { state: "missing" };
 }
 
@@ -194,6 +182,10 @@ export async function invalidHeadOwnerSettingsFailure(opts: {
   changedFiles?: readonly { filename: string }[];
   log: (message: string) => void;
   requiredOwners?: OwnerRequiredOwners;
+  /** Explicit required flag; wins over every list (mirrors `resolveOwnerGateRequired`). */
+  ownerRequired?: boolean;
+  /** Deployment allowlist; wins over `JUMI_CONFIG_REQUIRED_OWNERS` (mirrors `resolveOwnerGateRequired`). */
+  ownerPolicy?: OwnerPolicy;
 }): Promise<string | undefined> {
   const needle = (opts.repo ?? "").trim().toLowerCase();
   if (needle !== OWNER_SETTINGS_REPO.toLowerCase() && needle !== OWNER_SETTINGS_REPO_ALIAS.toLowerCase())
@@ -233,8 +225,9 @@ export async function invalidHeadOwnerSettingsFailure(opts: {
   }
   if (file.found !== true) {
     const trimmedOwner = (opts.owner ?? "").trim();
-    const required = requiredSetFromDenialOpt(opts.requiredOwners);
-    if (isOwnerRequired(trimmedOwner, required)) return ownerDenialReason(trimmedOwner, { state: "missing-required" });
+    if (isMissingRequiredOwner(trimmedOwner, opts.requiredOwners, opts)) {
+      return ownerDenialReason(trimmedOwner, { state: "missing-required" });
+    }
     return undefined;
   }
   if (typeof file.content !== "string" || file.content.trim() === "") {
@@ -256,10 +249,11 @@ export async function resolveOwnerWorkerDenial(
   api: OwnerSettingsFileApi | undefined,
   owner: string,
   log: (message: string) => void,
-  requiredOwners?: OwnerRequiredOwners
+  requiredOwners?: OwnerRequiredOwners,
+  gate?: OwnerDenialGate | undefined | null
 ): Promise<string | undefined> {
   try {
-    const state = await loadOwnerState(api, owner, log, requiredOwners);
+    const state = await loadOwnerState(api, owner, log, requiredOwners, gate);
     if (isOwnerDenied(state)) {
       log(`owner settings denied for ${ownerFileDisplay(owner)}: ${ownerDenialLogReason(owner, state)}`);
       return ownerDenialReason(owner, state);
@@ -280,7 +274,8 @@ export async function resolveOwnerReviewDenial(
   prNumber: number,
   headSha: string,
   log: (message: string) => void,
-  requiredOwners?: OwnerRequiredOwners
+  requiredOwners?: OwnerRequiredOwners,
+  gate?: OwnerDenialGate | undefined | null
 ): Promise<string | undefined> {
   try {
     const head = await invalidHeadOwnerSettingsFailure({
@@ -291,13 +286,15 @@ export async function resolveOwnerReviewDenial(
       headSha,
       log,
       requiredOwners,
+      ...(gate?.ownerRequired !== undefined ? { ownerRequired: gate.ownerRequired } : {}),
+      ...(gate?.ownerPolicy ? { ownerPolicy: gate.ownerPolicy } : {}),
     });
     if (head) return head;
   } catch (err) {
     log(`owner head settings unreadable: ${errorMessage(err)}`);
   }
   try {
-    const state = await loadOwnerState(api, owner, log, requiredOwners);
+    const state = await loadOwnerState(api, owner, log, requiredOwners, gate);
     if (isOwnerDenied(state)) {
       log(`owner settings denied for ${ownerFileDisplay(owner)}: ${ownerDenialLogReason(owner, state)}`);
       return ownerDenialReason(owner, state);
