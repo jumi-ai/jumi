@@ -94,7 +94,20 @@ export async function confirmPiWorkerHeadProvenance(
   result: { status: string; prNumber?: number },
   log: (message: string) => void
 ): Promise<void> {
-  if ((result.status !== "pr" && result.status !== "pushed") || !provenanceOpts || !collector) return;
+  if (result.status !== "pr" && result.status !== "pushed") return;
+  if (!provenanceOpts) return;
+  if (!collector) {
+    // The push landed but no Pi writer could be attributed (for example the
+    // route carried no provider/model). Never strand the intent as pending
+    // for the exact published head and never guess authorship: abandon so
+    // the reviewer lookup resolves unknown instead of blocking.
+    await abandonPiWorkerNoPushIntent(
+      provenanceOpts,
+      `published ${result.status} without attributable Pi writers`,
+      log
+    );
+    return;
+  }
   let headSha = "";
   try {
     const runHead = (gitArgs: string[]) =>
@@ -105,7 +118,12 @@ export async function confirmPiWorkerHeadProvenance(
   } catch {
     headSha = "";
   }
-  if (!headSha) return;
+  if (!headSha) {
+    // The push landed but the exact head cannot be proved. Abandon rather
+    // than confirm a guessed head or strand the intent as pending.
+    await abandonPiWorkerNoPushIntent(provenanceOpts, `published ${result.status} without resolvable head`, log);
+    return;
+  }
   const resolvedPrNumber =
     result.status === "pr" ? (result.prNumber ?? job.prNumber ?? 0) : (job.prNumber ?? result.prNumber ?? 0);
   await confirmPiWorkerPublication(
@@ -132,16 +150,13 @@ export async function abandonPiWorkerTerminalProvenance(
   result: { status: string; reason?: unknown },
   log: (message: string) => void
 ): Promise<void> {
-  if (
-    !provenanceOpts ||
-    (result.status !== "no-changes" &&
-      result.status !== "skipped" &&
-      result.status !== "cancelled" &&
-      result.status !== "up-to-date" &&
-      result.status !== "stuck")
-  ) {
-    return;
-  }
+  // Every non-publish return settles here, not just the currently known
+  // no-push statuses: pushed (`pr`/`pushed`) already confirmed, and any
+  // other terminal (including future blocked/failed/error returns) must not
+  // strand a pending intent. Abandon is a no-op for confirmed/failed
+  // intents, matching the outer worker settlement for the same Pi intent.
+  if (!provenanceOpts) return;
+  if (result.status === "pr" || result.status === "pushed") return;
   const detail = result.status === "skipped" && typeof result.reason === "string" ? result.reason : result.status;
   await abandonPiWorkerNoPushIntent(provenanceOpts, detail, log);
 }
