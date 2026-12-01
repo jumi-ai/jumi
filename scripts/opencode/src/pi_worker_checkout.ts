@@ -23,7 +23,7 @@ export interface PiWorkerCheckout {
   headSha?: string;
 }
 
-export function piBranchName(issueNumber: number, title: string): string {
+function piBranchName(issueNumber: number, title: string): string {
   const slug =
     (title ?? "")
       .toLowerCase()
