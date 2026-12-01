@@ -1071,7 +1071,7 @@ export interface PiWorkerAttemptOptions {
   toolTimeoutMs?: number;
   /** Deployment route name behind this attempt, for the per-attempt diag line. */
   routeName?: string;
-  /** Explicit reasoning effort for this attempt (Sol requires `high`). */
+  /** Explicit reasoning effort for this attempt (Grok and Sol require `high`). */
   thinkingLevel?: string;
 }
 

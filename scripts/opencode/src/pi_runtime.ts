@@ -1,5 +1,5 @@
 /**
- * Pi production runtime for the OpenCode Go route (jumi#981).
+ * Pi production runtime for the OpenCode Go, Grok SuperGrok, and Sol plan routes (jumi#981, jumi#1114, jumi#1118).
  *
  * Glues the deployment-owned Pi configuration (profile catalog file plus
  * route allowlist) to the existing Pi building blocks: the route chain is
@@ -16,6 +16,7 @@
 import { opencodeGoProvider } from "@earendil-works/pi-ai/providers/opencode-go";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { validatePiStartupEnv } from "./pi_env.ts";
+import { createPiGrokSessionDeps, PI_GROK_MODEL, PI_GROK_PROVIDER } from "./pi_grok.ts";
 import { PI_HOP_MAX_ROUTES } from "./pi_hop.ts";
 import {
   createPiGoSessionId,
@@ -156,17 +157,32 @@ export async function createPiGoSessionDeps(opts: {
 }
 
 /**
- * Shared route-dispatch contract (jumi#1114): the first non-Go integration.
- * Go routes build the Go session; Sol plan routes build the Sol session;
- * anything else is denied without substitution. Production dispatch
- * (`src/pi_jobs.ts`) and eval harnesses share this entrypoint so the
- * payer, model, and effort never drift between call sites.
+ * Shared route-dispatch contract (jumi#1114, extended by jumi#1118 for Grok).
+ * Go routes build the Go session; Grok SuperGrok routes build the Grok
+ * session; Sol plan routes build the Sol session; anything else is denied
+ * without substitution. Production dispatch
+ * (`src/pi_jobs.ts`) and eval harnesses share this entrypoint so the payer,
+ * model, and effort never drift between call sites.
  */
 export async function createPiSessionDepsForRoute(
   route: { provider: string; model: string; endpoint: string },
   sessionId: string,
   opts: { env?: Record<string, string | undefined>; readFile?: (path: string) => string } = {}
 ): Promise<{ modelRuntime: unknown; model: unknown; allowedFetchHosts: readonly string[] }> {
+  if (route.provider === PI_GROK_PROVIDER && route.model === PI_GROK_MODEL) {
+    const deps = await createPiGrokSessionDeps({
+      ...(opts.env !== undefined ? { env: opts.env } : {}),
+      ...(opts.readFile !== undefined ? { readFile: opts.readFile } : {}),
+      sessionId,
+    });
+    const hosts = new Set<string>(deps.allowedFetchHosts);
+    try {
+      hosts.add(new URL(route.endpoint).hostname.toLowerCase());
+    } catch {
+      // Route endpoints are validated at resolve time; ignore a parse failure.
+    }
+    return { modelRuntime: deps.modelRuntime, model: deps.model, allowedFetchHosts: [...hosts] };
+  }
   if (route.provider === PI_SOL_PROVIDER && route.model === PI_SOL_MODEL) {
     const deps = await createPiSolSessionDeps({
       ...(opts.env !== undefined ? { env: opts.env } : {}),
