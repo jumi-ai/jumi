@@ -605,6 +605,56 @@ describe("allowlisted owner without an owner file", () => {
       expect(result.reason ?? "").toContain("o/.jumi/.jumi.yml");
     });
   });
+  test("follow-up denies a missing file for an allowlisted owner: no runner", async () => {
+    await withDirs(async (home, workdir) => {
+      const { api } = workerApiForOwner("missing");
+      let ran = 0;
+      const result = await implementFollowUp({
+        api,
+        job: makeIssueJob({ owner: "o", repo: "r" }),
+        giteaUrl: "https://gitea.example",
+        giteaToken: "t",
+        botUsername: "jumi",
+        model: "openai/gpt-5.5",
+        home,
+        workdir,
+        logger: () => undefined,
+        chain: chain() as never,
+        ownerPolicy: allowlist,
+        openCodeRunner: async () => {
+          ran++;
+          throw new Error("runner should not run");
+        },
+      } as never);
+      expect(ran).toBe(0);
+      expect((result as { reason?: string }).reason ?? "").toContain("o/.jumi/.jumi.yml");
+    });
+  });
+  test("conflict denies a missing file for an allowlisted owner: no runner", async () => {
+    await withDirs(async (home, workdir) => {
+      const { api } = workerApiForOwner("missing");
+      let ran = 0;
+      const result = await implementConflict({
+        api,
+        job: makeIssueJob({ owner: "o", repo: "r" }),
+        giteaUrl: "https://gitea.example",
+        giteaToken: "t",
+        botUsername: "jumi",
+        model: "openai/gpt-5.5",
+        home,
+        workdir,
+        logger: () => undefined,
+        chain: chain() as never,
+        ownerPolicy: allowlist,
+        openCodeRunner: async () => {
+          ran++;
+          throw new Error("runner should not run");
+        },
+      } as never);
+      expect(ran).toBe(0);
+      expect((result as { reason?: string }).reason ?? "").toContain("o/.jumi/.jumi.yml");
+    });
+  });
   test("settings-repo head deleting the file denies an allowlisted owner", async () => {
     const logs: string[] = [];
     const failure = await invalidHeadOwnerSettingsFailure({
