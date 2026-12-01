@@ -56,9 +56,21 @@ function splitAllowlistEnv(value: string | undefined): string[] {
  * queued worker/review jobs resolve the allowlist half of "required" even
  * when their options carry no explicit policy. Returns undefined when no
  * allowlist variable names anything (then the required-owners list decides).
+ *
+ * Mirrors `loadForgeBind` defaults: a non-GitHub deployment (Gitea is the
+ * default when `FORGE` is unset, matching `parseForge`) serves `kirmanak`
+ * when `GITEA_ALLOWED_ORGS` is unset or empty. The union across both forges
+ * keeps the fallback fail-closed; the router's forge-specific policy is
+ * always a subset, so every router-denied owner is denied here too.
  */
 export function ownerPolicyFromEnv(env: Record<string, string | undefined> = process.env): OwnerPolicy | undefined {
-  const allowedOrgs = [...splitAllowlistEnv(env.GITHUB_ALLOWED_ORGS), ...splitAllowlistEnv(env.GITEA_ALLOWED_ORGS)];
+  const forge = (env.FORGE ?? "").trim().toLowerCase();
+  const giteaDefaultOrgs = forge === "github" || env.GITEA_ALLOWED_ORGS ? [] : ["kirmanak"];
+  const allowedOrgs = [
+    ...splitAllowlistEnv(env.GITHUB_ALLOWED_ORGS),
+    ...splitAllowlistEnv(env.GITEA_ALLOWED_ORGS),
+    ...giteaDefaultOrgs,
+  ];
   const allowedRepos = [...splitAllowlistEnv(env.GITHUB_ALLOWED_REPOS), ...splitAllowlistEnv(env.GITEA_ALLOWED_REPOS)];
   if (allowedOrgs.length === 0 && allowedRepos.length === 0) return undefined;
   return { allowedOrgs, allowedRepos };
@@ -91,14 +103,23 @@ export function ownerPolicyField(
   return policy ? { ownerPolicy: policy } : {};
 }
 
-/** Whether a missing owner file denies: router-identical precedence (explicit flag, allowlist, env list). */
+/**
+ * Whether a missing owner file denies: router-identical precedence (explicit
+ * flag wins, then an explicitly threaded allowlist, mirroring
+ * `resolveOwnerGateRequired`). Without an explicit gate the fallback is
+ * fail-closed either way: the environment allowlist (including the Gitea
+ * default) *or* the required-owners list names the owner, so queued
+ * worker/review jobs without a threaded policy still stop for every
+ * router-denied owner and for every explicitly listed one.
+ */
 export function isMissingRequiredOwner(
   owner: string,
   requiredOwners: OwnerRequiredOwners,
   gate?: OwnerDenialGate | undefined | null
 ): boolean {
   if (gate?.ownerRequired !== undefined) return gate.ownerRequired;
-  const policy = gate?.ownerPolicy ?? ownerPolicyFromEnv();
-  if (policy) return isOwnerRequired(owner, policy);
+  if (gate?.ownerPolicy) return isOwnerRequired(owner, gate.ownerPolicy);
+  const envPolicy = ownerPolicyFromEnv();
+  if (envPolicy && isOwnerRequired(owner, envPolicy)) return true;
   return isOwnerRequired(owner, requiredSetFromGateOpt(requiredOwners));
 }

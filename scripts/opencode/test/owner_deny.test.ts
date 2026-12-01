@@ -502,14 +502,28 @@ describe("allowlisted owner without an owner file", () => {
     const savedGiteaOrgs = process.env.GITEA_ALLOWED_ORGS;
     const savedGithubRepos = process.env.GITHUB_ALLOWED_REPOS;
     const savedGiteaRepos = process.env.GITEA_ALLOWED_REPOS;
+    const savedForge = process.env.FORGE;
     try {
       delete process.env.GITHUB_ALLOWED_ORGS;
       delete process.env.GITEA_ALLOWED_ORGS;
       delete process.env.GITHUB_ALLOWED_REPOS;
       delete process.env.GITEA_ALLOWED_REPOS;
+      // GitHub has no default allowlist: nothing names the owner, so the
+      // required-owners list decides and a missing file changes nothing.
+      process.env.FORGE = "github";
       expect(ownerPolicyFromEnv()).toBeUndefined();
       const allowed = await loadOwnerState(missingApi(), "o", undefined, []);
       expect(allowed.state).toBe("missing");
+      // Gitea (the default when FORGE is unset) serves kirmanak out of the
+      // box, mirroring loadForgeBind: a missing file denies exactly as it
+      // does on the admission/automerge router, with no explicit policy.
+      delete process.env.FORGE;
+      expect(ownerPolicyFromEnv()).toEqual({ allowedOrgs: ["kirmanak"], allowedRepos: [] });
+      const defaultDenied = await loadOwnerState(missingApi(), "kirmanak", undefined, []);
+      expect(defaultDenied.state).toBe("missing-required");
+      expect(isOwnerDenied(defaultDenied)).toBe(true);
+      const defaultOther = await loadOwnerState(missingApi(), "someone-else", undefined, []);
+      expect(defaultOther.state).toBe("missing");
       process.env.GITEA_ALLOWED_ORGS = "o";
       expect(ownerPolicyFromEnv()).toEqual({ allowedOrgs: ["o"], allowedRepos: [] });
       const denied = await loadOwnerState(missingApi(), "o", undefined, []);
@@ -529,6 +543,8 @@ describe("allowlisted owner without an owner file", () => {
       else process.env.GITHUB_ALLOWED_REPOS = savedGithubRepos;
       if (savedGiteaRepos === undefined) delete process.env.GITEA_ALLOWED_REPOS;
       else process.env.GITEA_ALLOWED_REPOS = savedGiteaRepos;
+      if (savedForge === undefined) delete process.env.FORGE;
+      else process.env.FORGE = savedForge;
     }
   });
   test("ownerPolicyFromConfig mirrors the deployment allowlist and stays empty without one", () => {
@@ -575,6 +591,59 @@ describe("allowlisted owner without an owner file", () => {
       ownerPolicy: otherAllowlist,
     });
     expect(denied).toBeUndefined();
+  });
+  test("implement denies a default-allowlisted owner with no explicit policy: no runner", async () => {
+    // Gitea deployments serve kirmanak out of the box (loadForgeBind
+    // default); a queued worker without an explicit ownerPolicy must deny a
+    // missing file exactly as the admission/automerge router does.
+    const saved = {
+      githubOrgs: process.env.GITHUB_ALLOWED_ORGS,
+      giteaOrgs: process.env.GITEA_ALLOWED_ORGS,
+      githubRepos: process.env.GITHUB_ALLOWED_REPOS,
+      giteaRepos: process.env.GITEA_ALLOWED_REPOS,
+      forge: process.env.FORGE,
+    };
+    try {
+      delete process.env.GITHUB_ALLOWED_ORGS;
+      delete process.env.GITEA_ALLOWED_ORGS;
+      delete process.env.GITHUB_ALLOWED_REPOS;
+      delete process.env.GITEA_ALLOWED_REPOS;
+      delete process.env.FORGE;
+      await withDirs(async (home, workdir) => {
+        const { api, sticky } = workerApiForOwner("missing");
+        let ran = 0;
+        const result = await implementIssue({
+          api,
+          job: makeIssueJob({ owner: "kirmanak", repo: "r" }),
+          giteaUrl: "https://gitea.example",
+          giteaToken: "t",
+          botUsername: "jumi",
+          model: "openai/gpt-5.5",
+          home,
+          workdir,
+          logger: () => undefined,
+          chain: chain() as never,
+          openCodeRunner: async () => {
+            ran++;
+            throw new Error("runner should not run");
+          },
+        } as never);
+        expect(ran).toBe(0);
+        expect((result as { reason?: string }).reason ?? "").toContain("kirmanak/.jumi/.jumi.yml");
+        expect([...sticky.values()].length).toBe(1);
+      });
+    } finally {
+      if (saved.githubOrgs === undefined) delete process.env.GITHUB_ALLOWED_ORGS;
+      else process.env.GITHUB_ALLOWED_ORGS = saved.githubOrgs;
+      if (saved.giteaOrgs === undefined) delete process.env.GITEA_ALLOWED_ORGS;
+      else process.env.GITEA_ALLOWED_ORGS = saved.giteaOrgs;
+      if (saved.githubRepos === undefined) delete process.env.GITHUB_ALLOWED_REPOS;
+      else process.env.GITHUB_ALLOWED_REPOS = saved.githubRepos;
+      if (saved.giteaRepos === undefined) delete process.env.GITEA_ALLOWED_REPOS;
+      else process.env.GITEA_ALLOWED_REPOS = saved.giteaRepos;
+      if (saved.forge === undefined) delete process.env.FORGE;
+      else process.env.FORGE = saved.forge;
+    }
   });
   test("review denies a missing file for an allowlisted owner", async () => {
     await withWorkspace(async (workspace) => {
