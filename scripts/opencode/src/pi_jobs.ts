@@ -451,7 +451,8 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
       opts.prNumber,
       opts.headSha,
       log,
-      opts.config.configRequiredOwners
+      opts.config.configRequiredOwners,
+      opts.config
     );
     if (ownerDenied) {
       await persistPi({ kind: "skip", reason: ownerDenied });

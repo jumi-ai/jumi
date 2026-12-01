@@ -498,6 +498,8 @@ export async function cancelLedgerWorkerJobs(opts: {
     deploymentIgnore: opts.deploymentIgnore,
     deploymentBlocking: opts.deploymentBlocking,
     configRequiredOwners: opts.configRequiredOwners,
+    ...(opts.ownerRequired !== undefined ? { ownerRequired: opts.ownerRequired } : {}),
+    ...(opts.ownerPolicy ? { ownerPolicy: opts.ownerPolicy } : {}),
     log: (message) => opts.logger?.(message),
     reason: "unassigned",
     ...(opts.reviewTrust
