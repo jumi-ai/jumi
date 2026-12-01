@@ -1,0 +1,140 @@
+/**
+ * Pi worker checkout (split from pi_jobs for the file-size ratchet).
+ *
+ * Clone plus branch checkout for one Pi worker attempt: implement starts a
+ * new `jumi/issue-<n>-<slug>` branch off the default branch; follow-up and
+ * conflict resume the pull's head branch (same repo or fork).
+ */
+
+import { mkdir, rm } from "node:fs/promises";
+import { join } from "node:path";
+import { EngineFailedError } from "./engine.ts";
+import { ensureEngineScratchIgnored } from "./engine_scratch.ts";
+import type { PiWorkerJobOptions } from "./pi_jobs.ts";
+import { fetchPrHeadWithCloseRecheck, resolvePrHeadForPiCheckout } from "./pi_pr_close.ts";
+import type { IssueApi, Pull } from "./ports.ts";
+import { gitAuthResolverFor, gitConfigArgs, gitEnv, gitRemoteUrl, runGit, validateCloneUrl } from "./workspace.ts";
+
+/** Checked-out worktree a Pi worker session edits and the parent releases. */
+export interface PiWorkerCheckout {
+  branch: string;
+  env: Record<string, string | undefined>;
+  cleanup: () => Promise<void>;
+  headSha?: string;
+}
+
+function piBranchName(issueNumber: number, title: string): string {
+  const slug =
+    (title ?? "")
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 40) || "task";
+  return `jumi/issue-${issueNumber}-${slug}`;
+}
+
+async function piCloneRepo(opts: {
+  workdir: string;
+  cloneUrl: string;
+  giteaUrl: string;
+  username: string;
+  token: string;
+  logger: (message: string) => void;
+  abortSignal?: AbortSignal;
+}): Promise<Record<string, string | undefined>> {
+  const configArgs = gitConfigArgs();
+  const auth = { giteaUrl: opts.giteaUrl, username: opts.username, token: opts.token };
+  const env = gitEnv(auth) as Record<string, string | undefined>;
+  const run = (args: string[], cwd: string) =>
+    opts.abortSignal
+      ? runGit([...configArgs, ...args], { cwd, env, signal: opts.abortSignal })
+      : runGit([...configArgs, ...args], { cwd, env });
+  await mkdir(join(opts.workdir, ".."), { recursive: true }).catch(() => undefined);
+  await rm(opts.workdir, { recursive: true, force: true });
+  opts.logger(`Cloning for pi worker`);
+  const remote = gitRemoteUrl(validateCloneUrl(opts.cloneUrl, opts.giteaUrl), auth);
+  await run(["clone", remote, opts.workdir], process.cwd());
+  return env;
+}
+
+/**
+ * Check out the job branch for a Pi worker attempt: implement starts a new
+ * `jumi/issue-<n>-<slug>` branch off the default branch; follow-up and
+ * conflict resume the pull's head branch (same repo or fork).
+ */
+export async function preparePiWorkerCheckout(
+  opts: PiWorkerJobOptions,
+  workdir: string,
+  log: (message: string) => void
+): Promise<PiWorkerCheckout> {
+  const auth = await gitAuthResolverFor(
+    { giteaUrl: opts.config.giteaUrl, giteaToken: opts.config.giteaToken, botUsername: opts.config.botUsername },
+    opts.api,
+    { owner: opts.owner, repo: opts.repo }
+  )();
+  const repoInfo = await (opts.api as IssueApi).getRepo(opts.owner, opts.repo);
+  const cloneUrl = opts.cloneUrl ?? repoInfo.clone_url;
+  const defaultBranch = opts.defaultBranch ?? repoInfo.default_branch;
+  const env = await piCloneRepo({
+    workdir,
+    cloneUrl,
+    giteaUrl: opts.config.giteaUrl,
+    username: auth.username,
+    token: auth.token,
+    logger: log,
+    ...(opts.abortSignal ? { abortSignal: opts.abortSignal } : {}),
+  });
+  const run = (args: string[], cwd: string) =>
+    opts.abortSignal
+      ? runGit([...gitConfigArgs(), ...args], { cwd, env, signal: opts.abortSignal })
+      : runGit([...gitConfigArgs(), ...args], { cwd, env });
+  let branch: string;
+  if (opts.kind === "implement") {
+    branch = piBranchName(opts.issueNumber, opts.title ?? "");
+    await run(["checkout", "-B", branch, `origin/${defaultBranch}`], workdir);
+  } else {
+    if (opts.prNumber === undefined) {
+      throw new EngineFailedError(`pi ${opts.kind} needs a pull request number`, false);
+    }
+    const getPR = (opts.api as unknown as { getPR: (o: string, r: string, n: number) => Promise<Pull> }).getPR.bind(
+      opts.api
+    );
+    const resolved = await resolvePrHeadForPiCheckout(getPR, opts.owner, opts.repo, opts.prNumber);
+    const headRef = resolved.headRef;
+    const headClone = resolved.headCloneUrl ?? cloneUrl;
+    const fetchHead = (args: string[]): Promise<void> =>
+      fetchPrHeadWithCloseRecheck({
+        run,
+        getPR,
+        owner: opts.owner,
+        repo: opts.repo,
+        prNumber: opts.prNumber as number,
+        workdir,
+        args,
+      });
+    if (headClone !== cloneUrl) {
+      await fetchHead([
+        "fetch",
+        gitRemoteUrl(validateCloneUrl(headClone, opts.config.giteaUrl), auth),
+        "+refs/heads/" + headRef + ":refs/remotes/head/" + headRef,
+      ]);
+      await run(["checkout", "-B", headRef, "refs/remotes/head/" + headRef], workdir);
+    } else {
+      await fetchHead(["fetch", "origin", "+refs/heads/" + headRef + ":refs/remotes/origin/" + headRef]);
+      await run(["checkout", "-B", headRef, "refs/remotes/origin/" + headRef], workdir);
+    }
+    branch = headRef;
+  }
+  // Parent-owned harness scratch lives inside this worktree
+  // (`.jumi-tmp/scratch`, `.jumi-tmp/pi-shell-home`): keep it untracked and
+  // out of `git status` noise the same way legacy checkouts do, so the
+  // release commit below cannot stage provider auth or transcripts.
+  await ensureEngineScratchIgnored(workdir);
+  const headSha = (await run(["rev-parse", "HEAD"], workdir)).trim();
+  return {
+    branch,
+    env,
+    headSha,
+    cleanup: async () => rm(workdir, { recursive: true, force: true }).catch(() => undefined),
+  };
+}

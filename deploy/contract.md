@@ -16,6 +16,8 @@ Notes (not keys): `JUMI_ROLE` is required (`router`, `engine`, or `control`; uns
 
 `JUMI_PI_PROFILES_FILE` is the deployment-owned Pi profile catalog file (JSON object of named profiles) for reviewer, worker, and one-shot Jobs. Unset with `JUMI_HARNESS_MODE=pi` fails process start naming the key. It is never read in legacy mode. Only the OpenCode Go, Grok SuperGrok, and Sol plan (`Pi/Sol-6.2-high`: `openai` / `gpt-6.2-sol` at effort `high`, payer `chatgpt-plan`, public scope only) routes are wired: an allowlisted route whose transport is not wired yet fails process start as "route not wired". Data scope comes from the forge's repository visibility read at job time: private, non-public, or unreadable means private, and private work is refused with a clear reason before any request reaches the Contributor route. Every Pi attempt writes its attempt stamp (`harness_mode` plus the named profile, role, model, funding pool, payer, outcome, and stated usage); unknown usage stays NULL.
 
+`JUMI_PI_WRITER_REVIEW_ROUTING` is the single opt-in deployment toggle for Pi writer/reviewer routing (reviewer, worker, and one-shot Jobs). Unset or any value but `1` is disabled (default off). When `1`, fresh implement jobs pick a random start once across the approved candidate routes and keep it across retries, follow-up and conflict jobs prefer the recorded writer family when still eligible, and reviews try approved non-writer families first with same-family fallback disclosed in the published result. Repo narrowing and the deployment allowlist, credentials, and quotas stay ceilings; there is no per-repo switch and no second merge gate.
+
 ### reviewer
 
 #### required env
@@ -91,6 +93,7 @@ Notes (not keys): `JUMI_ROLE` is required (`router`, `engine`, or `control`; uns
 - `JUMI_HARNESS_MODE`
 - `JUMI_PI_ALLOWED_ROUTES`
 - `JUMI_PI_PROFILES_FILE`
+- `JUMI_PI_WRITER_REVIEW_ROUTING`
 
 #### required constraints
 - `Antigravity refused unless FORGE=github`
@@ -195,6 +198,7 @@ Notes (not keys): `JUMI_ROLE` is required (`router`, `engine`, or `control`; uns
 - `JUMI_HARNESS_MODE`
 - `JUMI_PI_ALLOWED_ROUTES`
 - `JUMI_PI_PROFILES_FILE`
+- `JUMI_PI_WRITER_REVIEW_ROUTING`
 
 #### required constraints
 - `Antigravity refused unless FORGE=github`
@@ -363,6 +367,7 @@ One-shot Job per ledger row (`#359` creates the Jobs, `#361` replaces the unassi
 - `JUMI_HARNESS_MODE`
 - `JUMI_PI_ALLOWED_ROUTES`
 - `JUMI_PI_PROFILES_FILE`
+- `JUMI_PI_WRITER_REVIEW_ROUTING`
 
 #### required constraints
 - `Antigravity refused unless FORGE=github`

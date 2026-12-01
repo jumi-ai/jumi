@@ -1240,6 +1240,8 @@ async function settleCiAbsent(
       logger,
       deployment: extras.piDeployment ?? pi.loadPiDeployment(),
       prevError: row.error ?? extras.previousError ?? null,
+      provenance: extras.provenance ?? store.provenance,
+      forgeKind: config.forge,
       ...(extras.persistResult ? { persist: extras.persistResult } : {}),
       ...(extras.abortSignal ? { abortSignal: extras.abortSignal } : {}),
       ...(extras.ciRelistDelayMs !== undefined ? { ciRelistDelayMs: extras.ciRelistDelayMs } : {}),
@@ -1529,6 +1531,8 @@ export async function processEngineTick(
             prevError: row.error ?? extras.previousError ?? null,
             persist: runExtras.persistResult,
             abortSignal: abort.signal,
+            provenance: runExtras.provenance,
+            forgeKind: effectiveConfig.forge,
             ...(extras.ciRelistDelayMs !== undefined ? { ciRelistDelayMs: extras.ciRelistDelayMs } : {}),
             ...(extras.piSeams ? { seams: extras.piSeams } : {}),
           });

@@ -27,13 +27,12 @@
  *   including at infra-ladder exhaustion.
  */
 
-import { mkdir, rm, writeFile } from "node:fs/promises";
+import { rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { EngineFailedError } from "./engine.ts";
 import {
   attachmentsTrackedReason,
   engineScratchTrackedReason,
-  ensureEngineScratchIgnored,
   tipTracksAttachments,
   tipTracksEngineScratch,
 } from "./engine_scratch.ts";
@@ -73,17 +72,16 @@ import {
 import type { PiDeployment } from "./pi_runtime.ts";
 import { createPiSessionDepsForRoute, piChainForJob, piScopeForRepo } from "./pi_runtime.ts";
 import { buildPiWorkerTaskBlock, stagePiWorkerTaskFile } from "./pi_task_brief.ts";
+import { type PiWorkerCheckout, preparePiWorkerCheckout } from "./pi_worker_checkout.ts";
+import { disclosePiReviewVerdict, orderPiWorkerRoutesForJob, resolvePiReviewRoutesForJob } from "./pi_writer_review.ts";
 import {
   checkoutPullRequestWorkspace,
   createReviewWorkspace,
   gitAuthResolverFor,
   gitConfigArgs,
-  gitEnv,
-  gitRemoteUrl,
   redactGitSecrets,
   removeReviewWorkspace,
   runGit,
-  validateCloneUrl,
 } from "./workspace.ts";
 
 export { loadPiDeployment } from "./pi_runtime.ts";
@@ -191,14 +189,8 @@ export interface PiJobSeams {
   verifyRunScript?: import("./repo_verify.ts").RepoVerifyRunScript;
   /** Injectable clock. */
   nowMs?: () => number;
-}
-
-/** Checked-out worktree a Pi worker session edits and the parent releases. */
-interface PiWorkerCheckout {
-  branch: string;
-  env: Record<string, string | undefined>;
-  cleanup: () => Promise<void>;
-  headSha?: string;
+  /** Injectable randomness for writer/reviewer routing (tests control the draw). */
+  random?: () => number;
 }
 
 type PiPersist = (result: PersistReviewResult) => Promise<void>;
@@ -401,6 +393,10 @@ export interface PiReviewJobOptions {
   ciRelistDelayMs?: number;
   /** Skip the CI gate and review with a no-CI note (the tick sets this after the absent retry budget). */
   assumeNoCi?: boolean;
+  /** Durable writer provenance for reviewer routing (unset keeps the ledger-free path). */
+  provenance?: ProvenanceStore;
+  /** Forge kind for provenance lookups (unset defaults to gitea). */
+  forgeKind?: ForgeKind;
 }
 
 function piReviewPrompt(pr: Pull, headSha: string, files: readonly { filename: string }[], noCiNote?: string): string {
@@ -489,14 +485,34 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
     await persistPi({ kind: "error", error: reason });
     return { status: "skipped", reason };
   }
+  const piReviewSelection = await resolvePiReviewRoutesForJob({
+    enabled: opts.deployment.writerReviewRouting === true,
+    names,
+    catalog: opts.deployment.catalog,
+    provenance: opts.provenance,
+    forge: opts.forgeKind ?? "gitea",
+    owner: opts.owner,
+    repo: opts.repo,
+    prNumber: opts.prNumber,
+    headSha: opts.headSha,
+    branch: pr.head.ref,
+    log,
+  });
+  const piReviewRoutes = piReviewSelection.routes;
+  const piReviewWriters = piReviewSelection.writerFamilies;
   const { scope, visibilityFailed } = await piScopeForRepo(
     (owner, repo) => opts.api.getRepo(owner, repo),
     opts.owner,
     opts.repo
   );
-  const firstRoute = checkPiHandoff(names[0]!, opts.deployment.catalog, opts.deployment.allowlist, {
-    ...(opts.repoAllowed !== undefined ? { repoAllowed: opts.repoAllowed } : {}),
-  });
+  const firstRoute = checkPiHandoff(
+    (piReviewRoutes[0] ?? names[0])!,
+    opts.deployment.catalog,
+    opts.deployment.allowlist,
+    {
+      ...(opts.repoAllowed !== undefined ? { repoAllowed: opts.repoAllowed } : {}),
+    }
+  );
   if (scope === "private") {
     const reason = piScopeRefusalReason(opts.owner, opts.repo, visibilityFailed);
     log(reason);
@@ -656,7 +672,7 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
     };
     const role: PiAttemptRole = "review";
     const hop = await runPiHop({
-      routes: names.length === 1 ? [names[0]!] : [names[0]!, names[1]!],
+      routes: piReviewRoutes.length === 1 ? [piReviewRoutes[0]!] : [piReviewRoutes[0]!, piReviewRoutes[1]!],
       catalog: opts.deployment.catalog,
       deploymentAllowlist: opts.deployment.allowlist,
       ...(opts.repoAllowed !== undefined ? { repoAllowed: opts.repoAllowed } : {}),
@@ -695,6 +711,14 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
         throw new EngineFailedError(`pi review ${reason.toLowerCase()}`, false);
       }
       const record = store.toRecord();
+      const piMarkdown = disclosePiReviewVerdict({
+        enabled: opts.deployment.writerReviewRouting === true,
+        markdown: store.toMarkdown(),
+        routeName: hop.route.name,
+        catalog: opts.deployment.catalog,
+        writerFamilies: piReviewWriters,
+        log,
+      });
       const published = await publishReviewResult({
         api: opts.api,
         owner: opts.owner,
@@ -707,7 +731,7 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
           : {}),
         ...(opts.config.automergeRepos ? { automergeRepos: opts.config.automergeRepos } : {}),
         ...(opts.config.trustedSenderLogins ? { trustedSenderLogins: opts.config.trustedSenderLogins } : {}),
-        resultMarkdown: store.toMarkdown(),
+        resultMarkdown: piMarkdown,
         resultRunner: `pi:${hop.route.name}`,
         ...(ciChecks ? { ciChecks, ciHeadSha: opts.headSha } : {}),
         ...(ciPendingOptional && ciPendingOptional.length > 0 ? { ciPendingOptional } : {}),
@@ -716,7 +740,7 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
       });
       await persistPi({
         kind: "markdown",
-        markdown: store.toMarkdown(),
+        markdown: piMarkdown,
         runner: `pi:${hop.route.name}`,
         record,
         piAttempt: hop.stamp,
@@ -869,40 +893,6 @@ function piWorkerPrompt(
     `${header}${pr} Resolve the merge conflict in the worktree. ` +
     `Do not commit, push, or open pulls; the parent owns releases.\n${task}`
   );
-}
-
-function piBranchName(issueNumber: number, title: string): string {
-  const slug =
-    (title ?? "")
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, "-")
-      .replace(/^-+|-+$/g, "")
-      .slice(0, 40) || "task";
-  return `jumi/issue-${issueNumber}-${slug}`;
-}
-
-async function piCloneRepo(opts: {
-  workdir: string;
-  cloneUrl: string;
-  giteaUrl: string;
-  username: string;
-  token: string;
-  logger: (message: string) => void;
-  abortSignal?: AbortSignal;
-}): Promise<Record<string, string | undefined>> {
-  const configArgs = gitConfigArgs();
-  const auth = { giteaUrl: opts.giteaUrl, username: opts.username, token: opts.token };
-  const env = gitEnv(auth) as Record<string, string | undefined>;
-  const run = (args: string[], cwd: string) =>
-    opts.abortSignal
-      ? runGit([...configArgs, ...args], { cwd, env, signal: opts.abortSignal })
-      : runGit([...configArgs, ...args], { cwd, env });
-  await mkdir(join(opts.workdir, ".."), { recursive: true }).catch(() => undefined);
-  await rm(opts.workdir, { recursive: true, force: true });
-  opts.logger(`Cloning for pi worker`);
-  const remote = gitRemoteUrl(validateCloneUrl(opts.cloneUrl, opts.giteaUrl), auth);
-  await run(["clone", remote, opts.workdir], process.cwd());
-  return env;
 }
 
 /** Pi follow-up feedback with the legacy CI evidence attached. */
@@ -1224,14 +1214,34 @@ export async function runPiWorkerJob(
     await savePi({ kind: "error", error: reason });
     return { status: "skipped", reason };
   }
+  const piWorkerRoutes = await orderPiWorkerRoutesForJob({
+    enabled: opts.deployment.writerReviewRouting === true,
+    names,
+    catalog: opts.deployment.catalog,
+    kind: opts.kind,
+    random: opts.seams?.random,
+    prevError: opts.prevError,
+    stableKey: `${opts.owner}/${opts.repo}#${opts.issueNumber}:${opts.kind}`,
+    provenance: opts.provenance,
+    provenanceForge: opts.provenanceJob?.forge ?? opts.forgeKind ?? "gitea",
+    owner: opts.owner,
+    repo: opts.repo,
+    headSha: opts.headSha ?? "",
+    log,
+  });
   const { scope, visibilityFailed } = await piScopeForRepo(
     (owner, repo) => (opts.api as IssueApi).getRepo(owner, repo),
     opts.owner,
     opts.repo
   );
-  const firstRoute = checkPiHandoff(names[0]!, opts.deployment.catalog, opts.deployment.allowlist, {
-    ...(opts.repoAllowed !== undefined ? { repoAllowed: opts.repoAllowed } : {}),
-  });
+  const firstRoute = checkPiHandoff(
+    (piWorkerRoutes[0] ?? names[0])!,
+    opts.deployment.catalog,
+    opts.deployment.allowlist,
+    {
+      ...(opts.repoAllowed !== undefined ? { repoAllowed: opts.repoAllowed } : {}),
+    }
+  );
   if (scope === "private") {
     const reason = piScopeRefusalReason(opts.owner, opts.repo, visibilityFailed);
     log(reason);
@@ -1403,7 +1413,7 @@ export async function runPiWorkerJob(
     const piProvenanceOpts = piProvenance.opts;
     const piHopSnapshots = piProvenance.snapshots;
     const hop = await runPiHop({
-      routes: names.length === 1 ? [names[0]!] : [names[0]!, names[1]!],
+      routes: piWorkerRoutes.length === 1 ? [piWorkerRoutes[0]!] : [piWorkerRoutes[0]!, piWorkerRoutes[1]!],
       catalog: opts.deployment.catalog,
       deploymentAllowlist: opts.deployment.allowlist,
       ...(opts.repoAllowed !== undefined ? { repoAllowed: opts.repoAllowed } : {}),
@@ -1691,88 +1701,6 @@ export async function runPiWorkerJob(
   } finally {
     await release?.cleanup().catch(() => undefined);
   }
-}
-
-/**
- * Check out the job branch for a Pi worker attempt: implement starts a new
- * `jumi/issue-<n>-<slug>` branch off the default branch; follow-up and
- * conflict resume the pull's head branch (same repo or fork).
- */
-async function preparePiWorkerCheckout(
-  opts: PiWorkerJobOptions,
-  workdir: string,
-  log: (message: string) => void
-): Promise<PiWorkerCheckout> {
-  const auth = await gitAuthResolverFor(
-    { giteaUrl: opts.config.giteaUrl, giteaToken: opts.config.giteaToken, botUsername: opts.config.botUsername },
-    opts.api,
-    { owner: opts.owner, repo: opts.repo }
-  )();
-  const repoInfo = await (opts.api as IssueApi).getRepo(opts.owner, opts.repo);
-  const cloneUrl = opts.cloneUrl ?? repoInfo.clone_url;
-  const defaultBranch = opts.defaultBranch ?? repoInfo.default_branch;
-  const env = await piCloneRepo({
-    workdir,
-    cloneUrl,
-    giteaUrl: opts.config.giteaUrl,
-    username: auth.username,
-    token: auth.token,
-    logger: log,
-    ...(opts.abortSignal ? { abortSignal: opts.abortSignal } : {}),
-  });
-  const run = (args: string[], cwd: string) =>
-    opts.abortSignal
-      ? runGit([...gitConfigArgs(), ...args], { cwd, env, signal: opts.abortSignal })
-      : runGit([...gitConfigArgs(), ...args], { cwd, env });
-  let branch: string;
-  if (opts.kind === "implement") {
-    branch = piBranchName(opts.issueNumber, opts.title ?? "");
-    await run(["checkout", "-B", branch, `origin/${defaultBranch}`], workdir);
-  } else {
-    if (opts.prNumber === undefined) {
-      throw new EngineFailedError(`pi ${opts.kind} needs a pull request number`, false);
-    }
-    const getPR = (opts.api as unknown as { getPR: (o: string, r: string, n: number) => Promise<Pull> }).getPR.bind(
-      opts.api
-    );
-    const resolved = await resolvePrHeadForPiCheckout(getPR, opts.owner, opts.repo, opts.prNumber);
-    const headRef = resolved.headRef;
-    const headClone = resolved.headCloneUrl ?? cloneUrl;
-    const fetchHead = (args: string[]): Promise<void> =>
-      fetchPrHeadWithCloseRecheck({
-        run,
-        getPR,
-        owner: opts.owner,
-        repo: opts.repo,
-        prNumber: opts.prNumber as number,
-        workdir,
-        args,
-      });
-    if (headClone !== cloneUrl) {
-      await fetchHead([
-        "fetch",
-        gitRemoteUrl(validateCloneUrl(headClone, opts.config.giteaUrl), auth),
-        "+refs/heads/" + headRef + ":refs/remotes/head/" + headRef,
-      ]);
-      await run(["checkout", "-B", headRef, "refs/remotes/head/" + headRef], workdir);
-    } else {
-      await fetchHead(["fetch", "origin", "+refs/heads/" + headRef + ":refs/remotes/origin/" + headRef]);
-      await run(["checkout", "-B", headRef, "refs/remotes/origin/" + headRef], workdir);
-    }
-    branch = headRef;
-  }
-  // Parent-owned harness scratch lives inside this worktree
-  // (`.jumi-tmp/scratch`, `.jumi-tmp/pi-shell-home`): keep it untracked and
-  // out of `git status` noise the same way legacy checkouts do, so the
-  // release commit below cannot stage provider auth or transcripts.
-  await ensureEngineScratchIgnored(workdir);
-  const headSha = (await run(["rev-parse", "HEAD"], workdir)).trim();
-  return {
-    branch,
-    env,
-    headSha,
-    cleanup: async () => rm(workdir, { recursive: true, force: true }).catch(() => undefined),
-  };
 }
 
 async function publishPiWorkerRelease(
