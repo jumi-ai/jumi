@@ -19,7 +19,7 @@ export { deriveRepoPolicy, fallbackPolicyDeployment, type RepoPolicyDeployment }
  * Forge reads accepted by the resolver: the settings file plus the owner-file
  * branch lookup. The file read stays optional for file-API-less callers, but
  * `getRepo` is required whenever the file can be read: without the owner
- * branch lookup the `<owner>/jumi-config` owner file would be silently skipped
+ * branch lookup the `<owner>/.jumi` (`<owner>/jumi-config` alias) owner file would be silently skipped
  * (fail-open). `getRepo` is intentionally the narrow `default_branch` read
  * (not the full `Forge["getRepo"]`): every production caller only needs the
  * owner repo's default branch, and the narrow test doubles supply just that.
@@ -70,7 +70,7 @@ export interface ResolveRepoPolicyOptions {
   onUnreadable: "fallback" | "throw";
   /** Memoised policy: returned verbatim unless combined with new owner baselines. */
   reuse?: RepoPolicy | undefined;
-  /** Owner baselines; when absent the resolver reads `<owner>/jumi-config` itself. */
+  /** Owner baselines; when absent the resolver reads `<owner>/.jumi` itself (`<owner>/jumi-config` alias). */
   ownerBlockingQuestionAuthors?: readonly string[] | undefined | null;
   ownerFollowupIgnoreLogins?: readonly string[] | undefined | null;
 }
@@ -88,7 +88,8 @@ function deploymentOnlyPolicy(
 
 /**
  * Resolve the effective per-repository policy: one `.jumi.yml` read through
- * `loadRepoSettings` plus the owner baselines from `<owner>/jumi-config` when
+ * `loadRepoSettings` plus the owner baselines from `<owner>/.jumi` (`<owner>/jumi-config`
+ * alias fallback) when
  * the caller does not supply them (a missing or invalid owner file contributes
  * nothing; an unreadable owner file denies, see below). Callers keep their own log wording by reading
  * `status`/`error`. `onUnreadable: "fallback"` returns the deployment-only

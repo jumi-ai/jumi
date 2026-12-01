@@ -188,6 +188,7 @@ export async function startPiWorkerSession(opts: PiWorkerAttemptOptions): Promis
         ] as never[],
         sessionManager,
         settingsManager,
+        ...(opts.thinkingLevel ? { thinkingLevel: opts.thinkingLevel as never } : {}),
       })
     );
     session = created.session;

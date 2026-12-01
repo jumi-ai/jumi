@@ -159,7 +159,11 @@ describe("owner_settings states", () => {
     const { api, calls } = makeOwnerFake({ repoError: notFoundError() });
     const snapshot = await loadOwnerSnapshot(api, "acme");
     expect(snapshot.state).toBe("missing");
-    expect(calls.getRepo).toHaveLength(1);
+    // Both candidates are probed in preference order before giving up.
+    expect(calls.getRepo).toEqual([
+      ["acme", ".jumi"],
+      ["acme", OWNER_CONFIG_REPO],
+    ]);
     expect(calls.getRepoFile).toHaveLength(0);
   });
 
@@ -175,8 +179,8 @@ describe("owner_settings states", () => {
     expect(snapshot.state).toBe("valid");
     expect(calls.getRepo).toHaveLength(1);
     expect(calls.getRepoFile).toHaveLength(1);
-    expect(calls.getRepo[0]).toEqual(["acme", OWNER_CONFIG_REPO]);
-    expect(calls.getRepoFile[0]).toEqual(["acme", OWNER_CONFIG_REPO, OWNER_SETTINGS_PATH, "main"]);
+    expect(calls.getRepo[0]).toEqual(["acme", ".jumi"]);
+    expect(calls.getRepoFile[0]).toEqual(["acme", ".jumi", OWNER_SETTINGS_PATH, "main"]);
   });
 
   test("parse error is invalid", async () => {
@@ -318,13 +322,35 @@ describe("required owners", () => {
 });
 
 describe("owner read placement", () => {
-  test("owner file is read from jumi-config default branch even for a PR head decision", async () => {
+  test("owner file is read from .jumi default branch even for a PR head decision", async () => {
     const { api, calls } = makeOwnerFake({ defaultBranch: "trunk", fileContent: "automerge: true\n" });
     const snapshot = await resolveOwnerSnapshot(api, "myorg", { log: () => undefined });
     expect(snapshot.state).toBe("valid");
-    // Never the target repository's branch or PR head: always jumi-config + its default branch.
-    expect(calls.getRepo).toEqual([["myorg", "jumi-config"]]);
-    expect(calls.getRepoFile).toEqual([["myorg", "jumi-config", ".jumi.yml", "trunk"]]);
+    // Never the target repository's branch or PR head: always .jumi + its default branch.
+    expect(calls.getRepo).toEqual([["myorg", ".jumi"]]);
+    expect(calls.getRepoFile).toEqual([["myorg", ".jumi", ".jumi.yml", "trunk"]]);
+  });
+
+  test("jumi-config alias is used when the .jumi repository does not exist", async () => {
+    const calls: OwnerFake["calls"] = { getRepo: [], getRepoFile: [] };
+    const api = {
+      getRepo: async (owner: string, repo: string) => {
+        calls.getRepo.push([owner, repo]);
+        if (repo === ".jumi") throw notFoundError();
+        return { default_branch: "main" };
+      },
+      getRepoFile: async (owner: string, repo: string, path: string, ref: string) => {
+        calls.getRepoFile.push([owner, repo, path, ref]);
+        return { found: true, content: "automerge: true\n" };
+      },
+    };
+    const snapshot = await loadOwnerSnapshot(api, "myorg");
+    expect(snapshot.state).toBe("valid");
+    expect(calls.getRepo).toEqual([
+      ["myorg", ".jumi"],
+      ["myorg", "jumi-config"],
+    ]);
+    expect(calls.getRepoFile).toEqual([["myorg", "jumi-config", ".jumi.yml", "main"]]);
   });
 
   test("one decision does at most one owner read", async () => {
@@ -342,7 +368,7 @@ describe("owner read placement", () => {
     const { api, calls } = makeOwnerFake({ defaultBranch: "main", fileContent: "mode: full\n" });
     const snapshot = await loadOwnerSnapshot(api, "octocat");
     expect(snapshot.state).toBe("valid");
-    expect(calls.getRepo[0]).toEqual(["octocat", "jumi-config"]);
+    expect(calls.getRepo[0]).toEqual(["octocat", ".jumi"]);
   });
 
   test("jobs in jumi-config itself share one default-branch content", async () => {
@@ -376,15 +402,14 @@ describe("owner read placement", () => {
     const api = {
       getRepo: async (owner: string, repo: string) => {
         counts.getRepo += 1;
-        // Two owner systems read here: the jumi-config slice plus the
-        // merged `<owner>/jumi-config` inheritance.
-        expect(repo).toBe("jumi-config");
+        expect(repo === ".jumi" || repo === "jumi-config").toBe(true);
+
         return { default_branch: "main" };
       },
       getRepoFile: async (owner: string, repo: string, path: string, ref: string) => {
-        if (repo === "jumi-config") counts.getRepoFileOwner += 1;
+        if (repo === ".jumi" || repo === "jumi-config") counts.getRepoFileOwner += 1;
         else counts.getRepoFileTarget += 1;
-        if (repo === "jumi-config") return { found: true, content: "mode: full\n" };
+        if (repo === ".jumi" || repo === "jumi-config") return { found: true, content: "mode: full\n" };
         return { found: false };
       },
       listIssueComments: async () => [],

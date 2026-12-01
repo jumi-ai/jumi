@@ -122,6 +122,8 @@ export interface BranchProtection {
 
 export interface PullFile {
   filename: string;
+  /** Previous path for renames (GitHub `previous_filename`, Gitea future field). */
+  previous_filename?: string;
   status: "added" | "modified" | "changed" | "deleted" | "renamed";
   additions: number;
   deletions: number;

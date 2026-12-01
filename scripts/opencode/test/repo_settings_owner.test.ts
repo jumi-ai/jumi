@@ -444,7 +444,8 @@ describe("owner inheritance registry", () => {
     const api = {
       getRepo: async () => ({ default_branch: "main" }),
       getRepoFile: async (_o: string, r: string) => {
-        if (r === "jumi-config") return { found: true, content: "mode: off\ntrusted_senders:\n  - alice\n  - bob\n" };
+        if (r === "jumi-config" || r === ".jumi")
+          return { found: true, content: "mode: off\ntrusted_senders:\n  - alice\n  - bob\n" };
         return { found: true, content: "mode: bogus\n" };
       },
     };
@@ -528,7 +529,7 @@ describe("owner inheritance registry", () => {
     // apply repo-only values (trusted_senders intersection / author unions).
     const lookupApi = {
       getRepo: async (_o: string, r: string) => {
-        if (r === "jumi-config") throw boom;
+        if (r === "jumi-config" || r === ".jumi") throw boom;
         return { default_branch: "main" };
       },
       getRepoFile: async () => ({ found: true, content: "automerge: true\n" }),
@@ -538,7 +539,7 @@ describe("owner inheritance registry", () => {
     const readApi = {
       getRepo: async () => ({ default_branch: "main" }),
       getRepoFile: async (_o: string, r: string) => {
-        if (r === "jumi-config") throw boom;
+        if (r === "jumi-config" || r === ".jumi") throw boom;
         return { found: true, content: "automerge: true\n" };
       },
     };
@@ -564,7 +565,7 @@ describe("owner inheritance registry", () => {
     const boom = new Error("Gitea API GET https://example.invalid/api/v1/repos/o/jumi-config → 500: boom");
     const api = {
       getRepo: async (_o: string, r: string) => {
-        if (r === "jumi-config") throw boom;
+        if (r === "jumi-config" || r === ".jumi") throw boom;
         return { default_branch: "main" };
       },
       getRepoFile: async () => ({ found: true, content: "automerge: true\n" }),

@@ -337,6 +337,8 @@ async function resolveHeldEarlyThroughGate(
     deploymentIgnore?: readonly string[];
     deploymentBlocking?: readonly string[];
     configRequiredOwners?: ImplementOptions["configRequiredOwners"];
+    ownerRequired?: ImplementOptions["ownerRequired"];
+    ownerPolicy?: ImplementOptions["ownerPolicy"];
     trigger?: IssueJob["trigger"];
     log: (message: string) => void;
     reviewTrust?: ImplementOptions["reviewTrust"];
@@ -399,6 +401,8 @@ async function resolveHeldEarlyThroughGate(
       deploymentIgnore: opts.deploymentIgnore,
       deploymentBlocking: opts.deploymentBlocking,
       configRequiredOwners: opts.configRequiredOwners,
+      ...(opts.ownerRequired !== undefined ? { ownerRequired: opts.ownerRequired } : {}),
+      ...(opts.ownerPolicy ? { ownerPolicy: opts.ownerPolicy } : {}),
       log: opts.log,
       ...(opts.reviewTrust
         ? {
@@ -2158,15 +2162,22 @@ export async function implementFollowUp(
   // hold release. One idempotent note where the job was started; retries
   // do not repeat it. Checked at start so queued work re-reads the file.
   {
-    const { isOwnerDenied, loadOwnerState, ownerDenialReason } = await import("./owner_denial.ts");
+    const { isOwnerDenied, loadOwnerState, ownerDenialLogReason, ownerDenialReason } = await import(
+      "./owner_denial.ts"
+    );
     const { upsertWorkerComment } = await import("./gitea_issues.ts");
     let denied: string | undefined;
     try {
-      const ownerState = await loadOwnerState(opts.api, opts.job.owner, log, opts.configRequiredOwners);
-      if (isOwnerDenied(ownerState)) denied = ownerDenialReason(opts.job.owner, ownerState);
+      const ownerState = await loadOwnerState(opts.api, opts.job.owner, log, opts.configRequiredOwners, opts);
+      if (isOwnerDenied(ownerState)) {
+        log(`owner settings denied for ${opts.job.owner}: ${ownerDenialLogReason(opts.job.owner, ownerState)}`);
+        denied = ownerDenialReason(opts.job.owner, ownerState);
+      }
     } catch (err) {
       const { errorMessage } = await import("./util/error.ts");
-      denied = `${opts.job.owner}/jumi-config/.jumi.yml could not be read: ${errorMessage(err)}`;
+      const detail = errorMessage(err);
+      log(`owner settings unreadable for ${opts.job.owner}: ${detail}`);
+      denied = ownerDenialReason(opts.job.owner, { state: "unreadable", error: detail });
     }
     if (denied) {
       await upsertWorkerComment(
@@ -2303,6 +2314,8 @@ export async function implementFollowUp(
         deploymentIgnore: opts.followupIgnoreLogins,
         deploymentBlocking: opts.blockingQuestionAuthors,
         configRequiredOwners: opts.configRequiredOwners,
+        ...(opts.ownerRequired !== undefined ? { ownerRequired: opts.ownerRequired } : {}),
+        ...(opts.ownerPolicy ? { ownerPolicy: opts.ownerPolicy } : {}),
         trigger: opts.job.trigger,
         log,
         ...(opts.reviewTrust ? { reviewTrust: opts.reviewTrust } : {}),
@@ -2345,6 +2358,8 @@ export async function implementFollowUp(
         deploymentIgnore: opts.followupIgnoreLogins,
         deploymentBlocking: opts.blockingQuestionAuthors,
         configRequiredOwners: opts.configRequiredOwners,
+        ...(opts.ownerRequired !== undefined ? { ownerRequired: opts.ownerRequired } : {}),
+        ...(opts.ownerPolicy ? { ownerPolicy: opts.ownerPolicy } : {}),
         trigger: opts.job.trigger,
         log,
         ...(opts.reviewTrust ? { reviewTrust: opts.reviewTrust } : {}),
@@ -2415,6 +2430,8 @@ export async function implementFollowUp(
       deploymentIgnore: opts.followupIgnoreLogins,
       deploymentBlocking: opts.blockingQuestionAuthors,
       configRequiredOwners: opts.configRequiredOwners,
+      ...(opts.ownerRequired !== undefined ? { ownerRequired: opts.ownerRequired } : {}),
+      ...(opts.ownerPolicy ? { ownerPolicy: opts.ownerPolicy } : {}),
       log,
       targetUrl: pr.html_url,
       ...(wakeTrust ? { trust: wakeTrust } : {}),

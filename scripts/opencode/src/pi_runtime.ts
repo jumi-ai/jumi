@@ -1,5 +1,5 @@
 /**
- * Pi production runtime for the OpenCode Go and Grok SuperGrok routes (jumi#981, jumi#1118).
+ * Pi production runtime for the OpenCode Go, Grok SuperGrok, and Sol plan routes (jumi#981, jumi#1114, jumi#1118).
  *
  * Glues the deployment-owned Pi configuration (profile catalog file plus
  * route allowlist) to the existing Pi building blocks: the route chain is
@@ -28,6 +28,7 @@ import {
   withPiGoTransport,
 } from "./pi_opencode_go.ts";
 import { narrowPiRoutesWithRepo, type PiDataScope, type PiProfileCatalog } from "./pi_profiles.ts";
+import { createPiSolSessionDeps, PI_SOL_MODEL, PI_SOL_PROVIDER } from "./pi_sol.ts";
 import type { Repo } from "./ports.ts";
 
 export interface PiDeployment {
@@ -158,7 +159,8 @@ export async function createPiGoSessionDeps(opts: {
 /**
  * Shared route-dispatch contract (jumi#1114, extended by jumi#1118 for Grok).
  * Go routes build the Go session; Grok SuperGrok routes build the Grok
- * session; anything else is denied without substitution. Production dispatch
+ * session; Sol plan routes build the Sol session; anything else is denied
+ * without substitution. Production dispatch
  * (`src/pi_jobs.ts`) and eval harnesses share this entrypoint so the payer,
  * model, and effort never drift between call sites.
  */
@@ -169,6 +171,20 @@ export async function createPiSessionDepsForRoute(
 ): Promise<{ modelRuntime: unknown; model: unknown; allowedFetchHosts: readonly string[] }> {
   if (route.provider === PI_GROK_PROVIDER && route.model === PI_GROK_MODEL) {
     const deps = await createPiGrokSessionDeps({
+      ...(opts.env !== undefined ? { env: opts.env } : {}),
+      ...(opts.readFile !== undefined ? { readFile: opts.readFile } : {}),
+      sessionId,
+    });
+    const hosts = new Set<string>(deps.allowedFetchHosts);
+    try {
+      hosts.add(new URL(route.endpoint).hostname.toLowerCase());
+    } catch {
+      // Route endpoints are validated at resolve time; ignore a parse failure.
+    }
+    return { modelRuntime: deps.modelRuntime, model: deps.model, allowedFetchHosts: [...hosts] };
+  }
+  if (route.provider === PI_SOL_PROVIDER && route.model === PI_SOL_MODEL) {
+    const deps = await createPiSolSessionDeps({
       ...(opts.env !== undefined ? { env: opts.env } : {}),
       ...(opts.readFile !== undefined ? { readFile: opts.readFile } : {}),
       sessionId,

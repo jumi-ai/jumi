@@ -29,6 +29,12 @@ const WIRED_GROK_MODEL = "grok-4.7";
 const WIRED_GROK_EFFORT = "high";
 const WIRED_GROK_PAYER = "supergrok-subscription";
 const WIRED_GROK_POOL = "supergrok-pool";
+const WIRED_SOL_PROVIDER = "openai";
+const WIRED_SOL_MODEL = "gpt-6.2-sol";
+const WIRED_SOL_EFFORT = "high";
+const WIRED_SOL_PAYER = "chatgpt-plan";
+const WIRED_SOL_POOL = "chatgpt-plan-pool";
+const WIRED_SOL_ENDPOINT = "https://api.openai.com/v1";
 
 export interface PiStartupProfile {
   provider: string;
@@ -127,9 +133,9 @@ export interface PiStartupDeployment {
 /**
  * Fail process start in pi mode naming the cause: unset profiles file,
  * unreadable or misshapen catalog, empty allowlist, unknown profile, or an
- * allowlisted route whose transport is not wired yet (only the OpenCode Go
- * and the Grok SuperGrok routes are wired; ChatGPT, Claude, and other
- * SuperGrok shapes fail here, never skipped).
+ * allowlisted route whose transport is not wired yet (only the OpenCode Go,
+ * Grok SuperGrok, and Sol plan routes are wired; other shapes fail here,
+ * never skipped).
  */
 export function validatePiStartupEnv(
   env: Record<string, string | undefined>,
@@ -170,10 +176,19 @@ export function validatePiStartupEnv(
       (profile.effort ?? "").toLowerCase() === WIRED_GROK_EFFORT &&
       profile.payer === WIRED_GROK_PAYER &&
       profile.fundingPool === WIRED_GROK_POOL;
-    if (!isGo && !isGrok) {
+    const isSol =
+      profile.provider === WIRED_SOL_PROVIDER &&
+      profile.model === WIRED_SOL_MODEL &&
+      (profile.effort ?? "").toLowerCase() === WIRED_SOL_EFFORT &&
+      profile.payer === WIRED_SOL_PAYER &&
+      profile.fundingPool === WIRED_SOL_POOL &&
+      profile.endpoint.replace(/\/+$/, "") === WIRED_SOL_ENDPOINT.replace(/\/+$/, "") &&
+      profile.scopes.length === 1 &&
+      profile.scopes[0] === "public";
+    if (!isGo && !isGrok && !isSol) {
       throw new Error(
         `route not wired: ${JSON.stringify(name)} (provider ${JSON.stringify(profile.provider)}, ` +
-          `model ${JSON.stringify(profile.model)}): only the OpenCode Go and Grok SuperGrok routes are wired in pi mode`
+          `model ${JSON.stringify(profile.model)}): only the OpenCode Go, Grok SuperGrok, and Sol plan routes are wired in pi mode`
       );
     }
   }

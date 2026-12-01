@@ -12,7 +12,11 @@ function throwingFileApi(overrides: Partial<IssueApi> = {}) {
   const refs: string[] = [];
   const notes: string[] = [];
   const api = makeIssueApi({
-    getRepoFile: async (_owner: string, _repo: string, _path: string, ref: string) => {
+    getRepoFile: async (_owner: string, repo: string, _path: string, ref: string) => {
+      // Owner settings repos stay readable (missing for a non-required
+      // owner) so these tests exercise the repository-file failure, not
+      // the #1028 owner gate. The gate reads `<owner>/.jumi` first.
+      if (repo === ".jumi" || repo === "jumi-config") return { found: false };
       refs.push(ref);
       throw new Error("boom");
     },
@@ -134,8 +138,9 @@ describe("repo policy ref variants", () => {
       getPR: async (_owner: string, _repo: string, index: number) =>
         makePR({ number: index, labels: ["no-automerge"] as never }),
       getRepoFile: async (_owner: string, repo: string, _path: string, ref: string) => {
-        // The owner baseline read serves `<owner>/jumi-config`; only the repository read picks the base branch.
-        if (repo === "jumi-config") return { found: true, content: "automerge: true\n" };
+        // The owner baseline reads serve `<owner>/.jumi` (then the
+        // `jumi-config` alias); only the repository read picks the base branch.
+        if (repo === ".jumi" || repo === "jumi-config") return { found: true, content: "automerge: true\n" };
         refs.push(ref);
         return { found: true, content: "automerge: true\n" };
       },
@@ -160,7 +165,7 @@ describe("repo policy ref variants", () => {
     const refs: string[] = [];
     const api = makeIssueApi({
       getRepoFile: async (_owner: string, repo: string, _path: string, ref: string) => {
-        if (repo === "jumi-config") return { found: false };
+        if (repo === ".jumi" || repo === "jumi-config") return { found: false };
         refs.push(ref);
         return { found: true, content: "takeover_authors: [alice]\n" };
       },
@@ -174,7 +179,7 @@ describe("repo policy ref variants", () => {
     const headSha = "deadbeef".repeat(5).slice(0, 40);
     const api = makeIssueApi({
       getRepoFile: async (_owner: string, repo: string, _path: string, ref: string) => {
-        if (repo === "jumi-config") return { found: false };
+        if (repo === ".jumi" || repo === "jumi-config") return { found: false };
         refs.push(ref);
         return { found: true, content: "mode: full\n" };
       },

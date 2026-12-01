@@ -71,6 +71,7 @@ import {
   writeHandoffToWorktree,
 } from "./handoff.ts";
 import { gateShipAfterOpenCode, jobWithIssue, type ShipGate, snapshotFromJob } from "./issue_recheck.ts";
+import type { OwnerPolicy } from "./owner_settings.ts";
 import { withIssueAuthorPermission } from "./permissions.ts";
 import { isJumiCloserForIssue, runCloserWork } from "./pickup.ts";
 import type { Forge, IssueApi, Pull, Tracker } from "./ports.ts";
@@ -411,6 +412,19 @@ export interface ImplementOptions extends PickupPolicy {
   blockingQuestionAuthors?: readonly string[];
   /** Owners that must have a readable `<owner>/jumi-config` `.jumi.yml`. Unset means none. */
   configRequiredOwners?: readonly string[] | Set<string> | Record<string, string | undefined> | undefined | null;
+  /**
+   * Explicit required-owner flag for the owner denial (missing file denies
+   * when true). Wins over `ownerPolicy` and `configRequiredOwners`, mirroring
+   * the admission/automerge gate (`resolveOwnerGateRequired`).
+   */
+  ownerRequired?: boolean;
+  /**
+   * Deployment allowlist for the owner denial: a missing owner file denies
+   * when the owner is served via the allowlist, even when it is not listed in
+   * `configRequiredOwners`. Wins over `configRequiredOwners` and mirrors the
+   * admission/automerge gate (`resolveOwnerGateRequired`).
+   */
+  ownerPolicy?: OwnerPolicy;
   /**
    * Opt-in `owner/repo` narrowing list (also `owner` for a whole owner, `*`
    * for every repository) for forge-native auto-merge on pull requests Jumi
@@ -1499,14 +1513,21 @@ export async function implementIssue(
   // retry does not repeat it). A valid repository file never rescues a
   // denied owner. Checked at job start so queued work re-reads the file.
   {
-    const { isOwnerDenied, loadOwnerState, ownerDenialReason } = await import("./owner_denial.ts");
+    const { isOwnerDenied, loadOwnerState, ownerDenialLogReason, ownerDenialReason } = await import(
+      "./owner_denial.ts"
+    );
     let denied: string | undefined;
     try {
-      const ownerState = await loadOwnerState(opts.api, opts.job.owner, log, opts.configRequiredOwners);
-      if (isOwnerDenied(ownerState)) denied = ownerDenialReason(opts.job.owner, ownerState);
+      const ownerState = await loadOwnerState(opts.api, opts.job.owner, log, opts.configRequiredOwners, opts);
+      if (isOwnerDenied(ownerState)) {
+        log(`owner settings denied for ${opts.job.owner}: ${ownerDenialLogReason(opts.job.owner, ownerState)}`);
+        denied = ownerDenialReason(opts.job.owner, ownerState);
+      }
     } catch (err) {
       const { errorMessage } = await import("./util/error.ts");
-      denied = `${opts.job.owner}/jumi-config/.jumi.yml could not be read: ${errorMessage(err)}`;
+      const detail = errorMessage(err);
+      log(`owner settings unreadable for ${opts.job.owner}: ${detail}`);
+      denied = ownerDenialReason(opts.job.owner, { state: "unreadable", error: detail });
     }
     if (denied) {
       await upsertWorkerComment(
