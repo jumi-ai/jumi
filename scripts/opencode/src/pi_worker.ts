@@ -102,7 +102,7 @@ const PI_WORKER_INTENT_PREAMBLE: Record<PiWorkerIntent, string> = {
 };
 
 export const PI_WORKER_TOOLS_BY_INTENT: Record<PiWorkerIntent, readonly string[]> = {
-  implement: ["jumi_skip", "jumi_blocked_on", "jumi_set_pr_body", "jumi_set_handoff"],
+  implement: ["jumi_skip", "jumi_no_changes", "jumi_blocked_on", "jumi_set_pr_body", "jumi_set_handoff"],
   "follow-up": ["jumi_no_changes", "jumi_set_pr_body", "jumi_set_handoff", "jumi_finding_response"],
   conflict: ["jumi_set_pr_body", "jumi_set_handoff"],
 };
@@ -924,11 +924,14 @@ export function createPiWorkerCustomTools(
   const push = (tool: Record<string, unknown>) => {
     tools.push(tool);
   };
-  if (intent === "follow-up") {
+  if (intent === "follow-up" || intent === "implement") {
     push({
       name: "jumi_no_changes",
       label: "No changes",
-      description: "Record why this follow-up round leaves the tree unchanged (1-3 sentences).",
+      description:
+        intent === "implement"
+          ? "Record why this implement round leaves the tree unchanged (1-3 sentences). Tolerant alias for jumi_skip."
+          : "Record why this follow-up round leaves the tree unchanged (1-3 sentences).",
       parameters: Type.Object({ reason: Type.String() }),
       execute: async (_id: string, params: Record<string, unknown>) => {
         const result = store.setNoChanges({ reason: params.reason });
@@ -1433,6 +1436,13 @@ export async function runPiWorkerAttempt(opts: PiWorkerAttemptOptions): Promise<
       return { status: "complete", destinations, toolCalls, diff: observed.diff, dirty: observed.dirty, provider };
     }
     if (opts.intent === "implement" && (opts.store.getSkipReason() || opts.store.getBlockedOn())) {
+      log(formatPiAttemptDiag({ role: `worker:${opts.intent}`, route: opts.routeName, status: "complete", provider }));
+      return { status: "complete", destinations, toolCalls, diff: observed.diff, dirty: observed.dirty, provider };
+    }
+    // Tolerant no-op: an implement round may report jumi_no_changes (alias
+    // for jumi_skip) instead of jumi_skip. Only complete when the tree is
+    // verifiably clean so retained edits are never discarded as no-changes.
+    if (opts.intent === "implement" && opts.store.getNoChangesReason() && !observed.dirty) {
       log(formatPiAttemptDiag({ role: `worker:${opts.intent}`, route: opts.routeName, status: "complete", provider }));
       return { status: "complete", destinations, toolCalls, diff: observed.diff, dirty: observed.dirty, provider };
     }
