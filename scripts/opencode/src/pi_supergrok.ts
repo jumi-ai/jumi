@@ -98,6 +98,12 @@ export const PI_SUPERGROK_PAYER = "supergrok-subscription" as const;
 /** Shared funding pool on this route. Never the Go pool. */
 export const PI_SUPERGROK_POOL = "supergrok-pool" as const;
 
+/** Exact model this subscription route serves. No latest alias, no substitution. */
+export const PI_SUPERGROK_ELIGIBLE_MODEL = "grok-4.7" as const;
+
+/** Explicit reasoning effort on every Grok inference request. Never silently lowered. */
+export const PI_SUPERGROK_EFFORT = "high" as const;
+
 /** Go payer/pool, named only to refuse them here. */
 export const PI_SUPERGROK_GO_PAYER = "go-subscription" as const;
 export const PI_SUPERGROK_GO_POOL = "go-pool" as const;

@@ -172,12 +172,14 @@ export async function invokePiWorkerWithVerify(opts: {
     );
   }
   const observed = await handle.observe();
-  const skipNow =
-    opts.store.getSkipReason() ?? (opts.intent === "follow-up" ? opts.store.getNoChangesReason() : undefined);
+  const skipNow = opts.store.getSkipReason() ?? opts.store.getNoChangesReason();
   const blockedNow = opts.store.getBlockedOn();
   let complete = false;
   if (opts.intent === "follow-up" && opts.store.getNoChangesReason() && !observed.dirty) complete = true;
   else if (opts.intent === "implement" && (opts.store.getSkipReason() || opts.store.getBlockedOn())) complete = true;
+  // Tolerant implement no-op: jumi_no_changes is accepted as an alias for
+  // jumi_skip, but only when the tree is verifiably clean.
+  else if (opts.intent === "implement" && opts.store.getNoChangesReason() && !observed.dirty) complete = true;
   else if (observed.dirty) complete = true;
   if (!complete) {
     return finishIncomplete("Incomplete worker: no changes and no skip/no-changes", first.provider);
