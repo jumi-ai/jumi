@@ -29,6 +29,7 @@ const WIRED_GROK_MODEL = "grok-4.7";
 const WIRED_GROK_EFFORT = "high";
 const WIRED_GROK_PAYER = "supergrok-subscription";
 const WIRED_GROK_POOL = "supergrok-pool";
+const WIRED_GROK_ENDPOINT = "https://api.x.ai/v1";
 const WIRED_SOL_PROVIDER = "openai";
 const WIRED_SOL_MODEL = "gpt-6.2-sol";
 const WIRED_SOL_EFFORT = "high";
@@ -175,7 +176,10 @@ export function validatePiStartupEnv(
       profile.model === WIRED_GROK_MODEL &&
       (profile.effort ?? "").toLowerCase() === WIRED_GROK_EFFORT &&
       profile.payer === WIRED_GROK_PAYER &&
-      profile.fundingPool === WIRED_GROK_POOL;
+      profile.fundingPool === WIRED_GROK_POOL &&
+      profile.endpoint.replace(/\/+$/, "") === WIRED_GROK_ENDPOINT.replace(/\/+$/, "") &&
+      profile.scopes.length === 1 &&
+      profile.scopes[0] === "public";
     const isSol =
       profile.provider === WIRED_SOL_PROVIDER &&
       profile.model === WIRED_SOL_MODEL &&
