@@ -144,7 +144,7 @@ const PI_CONFLICT_CATCHUP_MAX_REFRESHES = 3;
 
 type PiConflictCatchUpOutcome =
   | { status: "ok" }
-  | { status: "base-moved"; latestBaseSha: string; pinnedBaseSha?: string; readFailed?: boolean };
+  | { status: "base-moved"; latestBaseSha?: string; pinnedBaseSha?: string; readFailed?: boolean };
 
 /**
  * Publish-time catch-up for a pinned-validated resolution. Never pushes
@@ -174,7 +174,7 @@ async function catchUpPiConflictToLatestBase(opts: {
     if (!latest.baseSha || !latest.fetchOk) {
       return {
         status: "base-moved",
-        latestBaseSha: latest.baseSha?.trim() || pinned || "unknown",
+        latestBaseSha: undefined,
         ...(pinned ? { pinnedBaseSha: pinned } : {}),
         readFailed: true,
       };
@@ -228,9 +228,20 @@ async function catchUpPiConflictToLatestBase(opts: {
     defaultBranch,
     ...(abortSignal ? { abortSignal } : {}),
   });
+  if (!latest.baseSha || !latest.fetchOk) {
+    return {
+      status: "base-moved",
+      latestBaseSha: undefined,
+      ...(pinned ? { pinnedBaseSha: pinned } : {}),
+      readFailed: true,
+    };
+  }
+  if (pinned && latest.baseSha.trim() === pinned) {
+    return { status: "ok" };
+  }
   return {
     status: "base-moved",
-    latestBaseSha: latest.baseSha?.trim() || pinned || "unknown",
+    latestBaseSha: latest.baseSha.trim(),
     ...(pinned ? { pinnedBaseSha: pinned } : {}),
   };
 }
@@ -258,31 +269,38 @@ async function settlePiConflictBaseMoved(
     readFailed?: boolean;
   }
 ): Promise<{ status: "skipped"; reason: string } | undefined> {
-  const newest = opts.latestBaseSha?.trim() || opts.pinnedBaseSha.trim();
-  const message =
-    opts.readFailed === true && !opts.latestBaseSha
-      ? `pi conflict base moved: base ${opts.defaultBranch} could not be read after the validated resolution (pinned ${opts.pinnedBaseSha.slice(0, 12)}); nothing partial was pushed`
-      : piConflictBaseMovedMessage({
-          defaultBranch: opts.defaultBranch,
-          pinnedBaseSha: opts.pinnedBaseSha,
-          latestBaseSha: newest,
-        });
-  const decision = decidePiConflictBaseMovedRetry(settlement.prevError ?? null, settlement.nowMs(), newest);
+  const readFailed = opts.readFailed === true;
+  const observed = opts.latestBaseSha?.trim() || undefined;
+  const newest = observed || opts.pinnedBaseSha.trim();
+  const message = readFailed
+    ? `pi conflict base moved: base ${opts.defaultBranch} could not be read after the validated resolution (pinned ${opts.pinnedBaseSha.slice(0, 12)}); nothing partial was pushed`
+    : piConflictBaseMovedMessage({
+        defaultBranch: opts.defaultBranch,
+        pinnedBaseSha: opts.pinnedBaseSha,
+        latestBaseSha: newest,
+      });
+  const decision = decidePiConflictBaseMovedRetry(
+    settlement.prevError ?? null,
+    settlement.nowMs(),
+    readFailed ? observed : newest
+  );
   if (decision.action === "requeue") {
     settlement.log(
       `${message}; retry ${decision.count}/${PI_CONFLICT_BASE_MOVED_MAX_ATTEMPTS} in ${decision.backoffMs}ms`
     );
     throw new PiConflictBaseMovedError(message, decision, {
-      latestBaseSha: newest,
+      ...(readFailed ? (observed ? { latestBaseSha: observed } : {}) : { latestBaseSha: newest }),
       pinnedBaseSha: opts.pinnedBaseSha.trim(),
       piAttempt: settlement.stamp,
     });
   }
-  const exhausted = piConflictBaseMovedExhaustedReason({
-    defaultBranch: opts.defaultBranch,
-    attempts: PI_CONFLICT_BASE_MOVED_MAX_ATTEMPTS,
-    ...(newest ? { latestBaseSha: newest } : {}),
-  });
+  const exhausted = readFailed
+    ? `pi conflict base moved: base ${opts.defaultBranch} could not be read after the validated resolution (pinned ${opts.pinnedBaseSha.slice(0, 12)}) beyond the retry budget (${PI_CONFLICT_BASE_MOVED_MAX_ATTEMPTS} attempts); run a stuck kick or requeue from the board to retry`
+    : piConflictBaseMovedExhaustedReason({
+        defaultBranch: opts.defaultBranch,
+        attempts: PI_CONFLICT_BASE_MOVED_MAX_ATTEMPTS,
+        ...(newest ? { latestBaseSha: newest } : {}),
+      });
   await settlement.savePi({ kind: "error", error: exhausted, piAttempt: settlement.stamp });
   return { status: "skipped", reason: exhausted };
 }
@@ -376,7 +394,8 @@ export async function checkAndCatchUpPiConflict(
   if (caughtUp.status !== "base-moved") return undefined;
   return settlePiConflictBaseMoved(settlement, {
     defaultBranch,
-    pinnedBaseSha: (pinnedBaseSha ?? caughtUp.pinnedBaseSha ?? "").trim() || caughtUp.latestBaseSha,
+    pinnedBaseSha:
+      (pinnedBaseSha ?? caughtUp.pinnedBaseSha ?? caughtUp.latestBaseSha ?? "").trim() || "unknown",
     latestBaseSha: caughtUp.latestBaseSha,
     readFailed: caughtUp.readFailed === true,
   });
