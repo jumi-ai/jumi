@@ -603,27 +603,13 @@ function isBlockedImplementRow(row: ReviewJobRecord): boolean {
   return isBlockedOnReason((row.resultReason ?? "").trim());
 }
 
-/**
- * Repository scope for the operator board (read-only display filter).
- *
- * Mirrors the allowlist half of the webhook admission policy
- * (`assertRepositoryPolicy` in `webhook.ts`): an owner allowlist with a
- * `"*"` wildcard plus an optional `owner/repo` allowlist. No origin
- * checks and no forge lookups: the board sees only stored owner/repo
- * strings. `undefined` scope keeps the existing view (no filtering).
- */
+/** Serving-factory owner/repo allowlist for the read-only board filter (mirrors webhook policy; undefined keeps the view). */
 export interface BoardRepoScope {
   allowedOrgs?: readonly string[];
   allowedRepos?: readonly string[];
 }
 
-/**
- * True when `owner/repo` is served by this factory under `scope`.
- * `undefined` scope allows everything (back-compat for callers without
- * policy wiring). Otherwise the owner must be listed (or `"*"`) and,
- * when a repo list is configured, the exact `owner/repo` must be listed.
- * Case-sensitive, like the webhook admission check.
- */
+/** True when `owner/repo` is served under `scope` (undefined allows all; case-sensitive, no forge lookups). */
 export function isBoardRepoInScope(owner: string, repo: string, scope?: BoardRepoScope | null): boolean {
   if (!scope) return true;
   const orgs = scope.allowedOrgs ?? [];
@@ -688,12 +674,7 @@ export async function buildBoardGroups(
       .filter((row) => typeof row.prNumber === "number" && Number.isFinite(row.prNumber) && row.prNumber > 0)
       .map((row) => `${row.owner.toLowerCase()}/${row.repo.toLowerCase()}#${row.prNumber}`)
   );
-  // Latest terminal review per pull only: older commits are history, not the current head.
-  // Read-only scope filter: terminal review cards outside this factory's
-  // owner/repo allowlists belong in history, not the actionable board.
-  // Queued/leased work stays visible under the existing rules even when
-  // out of scope. Applied here, before counts and caps, so excluded cards
-  // never consume the page. No ledger writes, no forge lookups.
+  // Latest terminal review per pull; out-of-scope cards stay in history (read-only, before counts/caps).
   const latestByPull = new Map<string, ReviewJobRecord>();
   for (const row of terminals) {
     if (row.kind !== "review") continue;
@@ -797,10 +778,7 @@ export async function buildBoardGroups(
   for (const sit of sits) {
     const key = `${sit.owner.toLowerCase()}/${sit.repo.toLowerCase()}#${sit.number}`;
     if (inflightKeys.has(key)) continue;
-    // An out-of-scope terminal-result sit never stands in for a hidden
-    // terminal card: without this, hiding only the review would let the
-    // duplicate sit reappear as "Sitting on purpose". Other sit reasons
-    // keep their existing visibility rules.
+    // An out-of-scope terminal-result sit never stands in for a hidden card.
     if (sit.reason === "terminal-result" && !isBoardRepoInScope(sit.owner, sit.repo, scope)) continue;
     // A requeueable terminal replaces its terminal-result sit: the row is
     // offered as a requeue kick above, never as "Sitting on purpose".
@@ -1254,12 +1232,7 @@ export interface BoardHandlerDeps {
    * is subscribed or when the forge is not GitHub.
    */
   githubAppWarnings?: readonly string[];
-  /**
-   * Serving-factory repository scope for the read-only board filter.
-   * Terminal review cards (and their duplicate terminal-result sits) outside
-   * this scope stay in history, never on the actionable board. Unset keeps
-   * the existing view. Queued/leased work is never filtered by scope.
-   */
+  /** Serving-factory scope for the read-only board filter (unset keeps the view; queued/leased never filtered). */
   scope?: BoardRepoScope;
 }
 
