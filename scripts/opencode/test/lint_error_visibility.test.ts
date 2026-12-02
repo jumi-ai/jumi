@@ -84,16 +84,18 @@ describe("lint error visibility", () => {
     const errorFile = join(fixtureDir, "zz-format-error.ts");
     await mkdir(fixtureDir, { recursive: true });
     try {
+      // noExplicitAny stays a warning (unused-code rules are errors since
+      // #1128), so `any` gives warning-only diagnostics that never fail the gate.
       for (const file of warningFiles) {
         const n = file.replace(/^.*warn-/, "").replace(/\.ts$/, "");
-        await writeFile(file, `const unusedWarn${n} = 1;\nexport const usedWarn${n} = 2;\n`);
+        await writeFile(file, `export function warn${n}(value: any): any {\n  return value;\n}\n`);
       }
       await writeFile(errorFile, "export const   broken=1\n");
 
       // Warnings alone still pass: the gate does not change.
       const warningsOnly = checkBiome(["check", ...flags, ...warningFiles]);
       expect(warningsOnly.exitCode).toBe(0);
-      expect(warningsOnly.output).not.toContain("noUnusedVariables");
+      expect(warningsOnly.output).not.toContain("noExplicitAny");
 
       // The error is printed in full even though the fixture holds more
       // diagnostics than the default cap, and nothing is hidden by the cap.
@@ -103,7 +105,7 @@ describe("lint error visibility", () => {
       expect(withError.output).toContain("Formatter would have printed the following content");
       expect(withError.output).toContain("Found 1 error.");
       expect(withError.output).not.toContain("Diagnostics not shown");
-      expect(withError.output).not.toContain("noUnusedVariables");
+      expect(withError.output).not.toContain("noExplicitAny");
       expect(withError.output).not.toMatch(/Found \d+ warning/);
     } finally {
       await rm(fixtureDir, { recursive: true, force: true });
