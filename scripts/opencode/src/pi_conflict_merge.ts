@@ -77,9 +77,14 @@ async function piGitOrThrow(
   abortSignal?: AbortSignal
 ): Promise<string> {
   const configArgs = gitConfigArgs();
+  // Test-only escape hatch for real-git fixtures over `file://`: production
+  // never sets it, so the `protocol.file.allow=never` hardening stays in
+  // force outside tests. The trailing `-c` wins over the earlier `never`.
+  const extra =
+    process.env.JUMI_TEST_ALLOW_FILE_PROTOCOL === "1" ? ["-c", "protocol.file.allow=always"] : [];
   return abortSignal
-    ? runGit([...configArgs, ...args], { cwd: workdir, env, signal: abortSignal })
-    : runGit([...configArgs, ...args], { cwd: workdir, env });
+    ? runGit([...configArgs, ...extra, ...args], { cwd: workdir, env, signal: abortSignal })
+    : runGit([...configArgs, ...extra, ...args], { cwd: workdir, env });
 }
 
 async function piIsAncestor(
@@ -241,20 +246,31 @@ export async function checkPiConflictPreCommit(opts: {
 }
 
 /**
- * Verify the committed (or clean) tree before any push: the base must be
- * an ancestor of HEAD and no markers may remain. A clean tree whose base
- * is still unmerged (for example after a session-side `merge --abort`)
- * fails here instead of settling `up-to-date`.
+ * Verify the committed (or clean) tree before any push.
+ *
+ * When `pinnedBaseSha` is set the resolution is validated against the
+ * base pinned at attempt start: the pinned base must be an ancestor of
+ * HEAD plus no markers may remain. A target advance after the pin does not
+ * invalidate a genuine resolution; the caller catches up to the newest base
+ * through the guarded path instead. Without a pin the live tracking ref is
+ * used (legacy behavior for callers that never pinned). A clean tree whose
+ * pinned base is still unmerged (for example after a session-side
+ * `merge --abort`) fails here instead of settling `up-to-date`.
  */
 export async function checkPiConflictCommitted(opts: {
   workdir: string;
   env: Record<string, string | undefined>;
   defaultBranch: string;
+  pinnedBaseSha?: string;
   abortSignal?: AbortSignal;
 }): Promise<{ ok: true } | { ok: false; reason: string }> {
-  const { workdir, env, defaultBranch, abortSignal } = opts;
+  const { workdir, env, defaultBranch, pinnedBaseSha, abortSignal } = opts;
   const originDefault = `origin/${defaultBranch}`;
-  if (!(await piIsAncestor(workdir, env, originDefault, "HEAD", abortSignal))) {
+  const ancestorRef = pinnedBaseSha?.trim() ? pinnedBaseSha.trim() : originDefault;
+  if (!(await piIsAncestor(workdir, env, ancestorRef, "HEAD", abortSignal))) {
+    if (pinnedBaseSha?.trim()) {
+      return { ok: false, reason: `pi conflict unresolved: pinned base ${defaultBranch} is not an ancestor of HEAD` };
+    }
     return { ok: false, reason: `pi conflict unresolved: base ${defaultBranch} is not an ancestor of HEAD` };
   }
   const markers = await piMarkerPaths(workdir, env, abortSignal);
@@ -263,6 +279,10 @@ export async function checkPiConflictCommitted(opts: {
       ok: false,
       reason: `pi conflict unresolved: conflict markers remain in: ${markers.slice(0, 10).join(", ")}`,
     };
+  }
+  const unmerged = await piUnmergedPaths(workdir, env, abortSignal);
+  if (unmerged.length > 0) {
+    return { ok: false, reason: `pi conflict unresolved: unmerged paths remain: ${unmerged.slice(0, 10).join(", ")}` };
   }
   return { ok: true };
 }
