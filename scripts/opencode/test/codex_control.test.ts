@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -15,7 +15,6 @@ import {
   getCodexControlSnapshot,
   isPublishableCodexAuth,
   postCodexRefresh,
-  publishTokenOnlyAuth,
   readCodexAuthFile,
   renderCodexControlMetrics,
   resetCodexControlMetricsForTests,
@@ -286,7 +285,7 @@ describe("codex publish retry and login death", () => {
       const state = newControlRuntimeState();
       const rotatedAccess = probeAccessToken(nowSec + 3600, "tick-retry");
       let writes = 0;
-      const k8sFetch: (input: string, init?: RequestInit) => Promise<Response> = async (input, init) => {
+      const k8sFetch: (input: string, init?: RequestInit) => Promise<Response> = async (_input, init) => {
         if ((init?.method ?? "GET") === "GET") return new Response("not found", { status: 404 });
         writes += 1;
         if (writes === 1) return new Response("boom", { status: 500 });

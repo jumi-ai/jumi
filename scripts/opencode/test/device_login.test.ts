@@ -1,6 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { hasCodexChatGptCredential, isCodexChatGptPresent } from "../src/codex_auth.ts";
 import {
@@ -173,32 +172,6 @@ describe("codex credential presence", () => {
     });
   });
 });
-
-function deferredSpawn(script: Array<"url" | "exit">, code: number | null = 0) {
-  const calls: string[][] = [];
-  const kills: string[] = [];
-  let handlers: { onStdout: (c: string) => void; onExit: (c: number | null, s: string | null) => void } | undefined;
-  const spawnLogin = (opts: {
-    cmd: readonly string[];
-    home: string;
-    onStdout: (c: string) => void;
-    onStderr: (c: string) => void;
-    onExit: (c: number | null, s: string | null) => void;
-  }) => {
-    calls.push([...opts.cmd]);
-    handlers = { onStdout: opts.onStdout, onExit: opts.onExit };
-    for (const step of script) {
-      if (step === "url") {
-        queueMicrotask(() => handlers?.onStdout("Go to: https://auth.x.ai/activate\nEnter code: CODE-1\n"));
-      }
-    }
-    if (code !== null || script.includes("exit")) {
-      queueMicrotask(() => handlers?.onExit(code, null));
-    }
-    return { kill: (_signal?: NodeJS.Signals) => void kills.push("killed") };
-  };
-  return { calls, kills, spawnLogin };
-}
 
 describe("device login manager", () => {
   test("second start while waiting returns same code without a second flow", async () => {

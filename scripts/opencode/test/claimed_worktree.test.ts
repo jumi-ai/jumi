@@ -1,6 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { access, chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { access, chmod, mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { claimFilePath, readClaim, writeClaim } from "../src/claim.ts";
 import {

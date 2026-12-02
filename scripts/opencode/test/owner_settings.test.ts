@@ -400,13 +400,13 @@ describe("owner read placement", () => {
     const logs: string[] = [];
     const counts = { getRepo: 0, getRepoFileTarget: 0, getRepoFileOwner: 0 };
     const api = {
-      getRepo: async (owner: string, repo: string) => {
+      getRepo: async (_owner: string, repo: string) => {
         counts.getRepo += 1;
         expect(repo === ".jumi" || repo === "jumi-config").toBe(true);
 
         return { default_branch: "main" };
       },
-      getRepoFile: async (owner: string, repo: string, path: string, ref: string) => {
+      getRepoFile: async (_owner: string, repo: string, _path: string, _ref: string) => {
         if (repo === ".jumi" || repo === "jumi-config") counts.getRepoFileOwner += 1;
         else counts.getRepoFileTarget += 1;
         if (repo === ".jumi" || repo === "jumi-config") return { found: true, content: "mode: full\n" };

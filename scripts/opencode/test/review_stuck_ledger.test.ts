@@ -1,6 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { access, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { access, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createBoardFetchHandler } from "../src/board.ts";
 import { reviewStuckStatePath } from "../src/claim.ts";
@@ -26,7 +25,7 @@ import {
 } from "../src/stuck.ts";
 import { handleIssueCancel } from "../src/worker.ts";
 import { makeReviewApi } from "./fakes/forge.ts";
-import { makeComment, makeFile, makeIssue, makeJob, makePR, makeRepo, makeWorkerConfig } from "./fixtures.ts";
+import { makeFile, makeJob, makeWorkerConfig } from "./fixtures.ts";
 import { withEnv } from "./harness/env.ts";
 import { frozenGit } from "./harness/git.ts";
 import { withTempDirs, withWorkspace } from "./harness/temp.ts";

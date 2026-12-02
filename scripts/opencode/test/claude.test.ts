@@ -1,5 +1,4 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { hostname } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { AUTH_DEATH_REASON, looksLikeProviderAuthDeath } from "../src/auth.ts";
@@ -21,7 +20,7 @@ import { setClaudeTracingPluginDirForTests } from "../src/claude_tracing.ts";
 import { renderRunMetrics, resetControlMetricsForTests } from "../src/control_metrics.ts";
 import { runRegisteredEngine } from "../src/engine_dispatch.ts";
 import { withEngineChain } from "../src/fallback.ts";
-import { claudeDisallowedTools, forgeDenyHost, forgeHostFromUrl } from "../src/forge_webfetch.ts";
+import { claudeDisallowedTools } from "../src/forge_webfetch.ts";
 import { QUOTA_MESSAGE } from "../src/quota.ts";
 import { REVIEW_MCP_SERVER_NAME, REVIEW_MCP_TOOL_NAMES } from "../src/review_mcp.ts";
 import { SEARXNG_CLAUDE_TOOL, SEARXNG_SERVER_NAME } from "../src/searxng.ts";

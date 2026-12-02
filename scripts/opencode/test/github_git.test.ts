@@ -1,6 +1,4 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { IssueApi } from "../src/gitea_issues.ts";
 import { GithubAPI } from "../src/github_api.ts";

@@ -103,7 +103,6 @@ export const SECRET_ENV_KEYS = [
 ] as const;
 export const SECRETS_FILE_ENV = "JUMI_SECRETS_FILE";
 export const SECRETS_DIR_ENV = "JUMI_SECRETS_DIR";
-const ENV_SCRUBBED_FLAG = "JUMI_ENV_SCRUBBED";
 
 /** Drop forge secrets from the libc environment. Does not rewrite /proc/pid/environ. */
 export function scrubSecretEnv(env: Env = process.env): void {

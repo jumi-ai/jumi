@@ -14,7 +14,6 @@ import {
 import { CHILD_FORBIDDEN_KEYS, CHILD_FORBIDDEN_PREFIXES } from "./child_env.ts";
 import { isChildStrippedKey } from "./child_git_proxy.ts";
 import { buildCiMarkdown, CI_LOG_FILE, inspectCi } from "./ci.ts";
-import { conflictStatePath } from "./claim.ts";
 import {
   beginClaimedWorktree,
   type ClaimedLoop,

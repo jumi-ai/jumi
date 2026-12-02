@@ -94,20 +94,6 @@ export interface GiteaPullReview {
   created_at?: string;
 }
 
-interface GiteaCreatePullReviewComment {
-  body: string;
-  path: string;
-  new_position?: number;
-  old_position?: number;
-}
-
-interface GiteaCreatePullReviewOptions {
-  body?: string;
-  commit_id: string;
-  comments?: GiteaCreatePullReviewComment[];
-  event?: string;
-}
-
 export interface GiteaPullReviewComment extends GiteaComment {
   path?: string;
   commit_id?: string;
@@ -118,11 +104,6 @@ export interface GiteaPullReviewComment extends GiteaComment {
   html_url?: string;
   resolved?: boolean;
   resolver?: GiteaUser | null;
-}
-
-interface GiteaDismissPullReviewOptions {
-  message?: string;
-  priors?: boolean;
 }
 
 interface GiteaPRReviewRef {

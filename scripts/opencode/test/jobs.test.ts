@@ -8,17 +8,7 @@ import { MemoryReviewJobStore, REVIEW_KIND, WORKER_JOB_KINDS, workerJobKey } fro
 import { processEngineTick } from "../src/server.ts";
 import { processWorkerTick } from "../src/worker.ts";
 import { makeIssueApi, makeReviewApi as makeSharedReviewApi } from "./fakes/forge.ts";
-import {
-  makeComment,
-  makeConfig,
-  makeIssue,
-  makeIssueJob,
-  makeJob,
-  makePR,
-  makeRepo,
-  makeUser,
-  makeWorkerConfig,
-} from "./fixtures.ts";
+import { makeComment, makeConfig, makeIssueJob, makeJob, makePR, makeUser, makeWorkerConfig } from "./fixtures.ts";
 
 function jobsReviewApi(overrides: Partial<ReviewApi> = {}): ReviewApi & { comments: string[] } {
   const comments: string[] = [];

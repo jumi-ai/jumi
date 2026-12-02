@@ -1,6 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
   INDEPENDENT_REVIEW_FALLBACK_LINE,
@@ -14,7 +13,7 @@ import { MemoryProvenanceStore } from "../src/provenance.ts";
 import { isTerminalSkipReason, type ReviewApi, reviewPullRequest } from "../src/review.ts";
 import { parseRunnersCatalog } from "../src/runners.ts";
 import { makeReviewApi } from "./fakes/forge.ts";
-import { makeBranch, makeComment, makeFile, makeIssue, makePR, makeRepo } from "./fixtures.ts";
+import { makeBranch, makeFile, makePR } from "./fixtures.ts";
 import { frozenGit } from "./harness/git.ts";
 import { withWorkspace } from "./harness/temp.ts";
 

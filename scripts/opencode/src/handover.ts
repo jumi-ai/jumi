@@ -658,7 +658,6 @@ async function enqueueFollowUpFromHeadSettings(
   const repo = await opts.api.getRepo(opts.row.owner, opts.row.repo);
   let repoSettings: RepoSettingsLoad = { state: "missing" };
   let maxFollowupRounds = opts.maxFollowupRounds ?? MAX_FOLLOWUP_ROUNDS;
-  let maxConflictRounds = opts.maxConflictRounds ?? MAX_CONFLICT_ROUNDS;
   try {
     const defaultBranch = repo.default_branch?.trim() ? repo.default_branch : "";
     if (defaultBranch) {
@@ -677,7 +676,6 @@ async function enqueueFollowUpFromHeadSettings(
       repoSettings = repoPolicy.load;
       if (repoPolicy.status !== "invalid") {
         maxFollowupRounds = repoPolicy.maxFollowupRounds;
-        maxConflictRounds = repoPolicy.maxConflictRounds;
       }
     }
   } catch (err) {

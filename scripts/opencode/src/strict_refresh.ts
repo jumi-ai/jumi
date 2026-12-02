@@ -359,7 +359,7 @@ async function strictIgnoreLabel(
   repo: string,
   defaultBranch: string,
   deploymentLabel: string | undefined,
-  log?: (message: string) => void
+  _log?: (message: string) => void
 ): Promise<string> {
   const { normalizeIgnoreConflictsLabel } = await import("./ignore_conflicts.ts");
   let label = normalizeIgnoreConflictsLabel(deploymentLabel);

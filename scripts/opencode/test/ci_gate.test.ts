@@ -21,7 +21,7 @@ import { enqueueCiWakeWithGate, enqueueReviewWithCiGate } from "../src/review_ga
 import { MemoryReviewJobStore, REVIEW_KIND, renderQueueMetrics } from "../src/review_jobs.ts";
 import { processEngineTick } from "../src/server.ts";
 import { makeReviewApi } from "./fakes/forge.ts";
-import { makeComment, makeConfig, makeFile, makeIssue, makeJob, makePR, makeRepo } from "./fixtures.ts";
+import { makeConfig, makeFile, makeJob, makePR } from "./fixtures.ts";
 import { createFakeK8s } from "./harness/k8s.ts";
 import { withWorkspace } from "./harness/temp.ts";
 

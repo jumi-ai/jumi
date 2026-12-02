@@ -99,10 +99,3 @@ export function auditChildEnv(env: Record<string, string>, opts?: ChildEnvAuditO
   });
   return { forbidden, unlistedCredentials, provider };
 }
-
-/** Values the parent redacts from child output and published prose (git token only). */
-function gitSecretsFromEnv(env: Record<string, string | undefined>): string[] {
-  const out: string[] = [];
-  if (env.GIT_AUTH_TOKEN) out.push(env.GIT_AUTH_TOKEN);
-  return out;
-}

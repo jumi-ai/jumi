@@ -25,7 +25,6 @@ const WEBHOOK_EVENTS = [
   "workflow_job",
   "workflow_run",
 ] as const;
-type WebhookEvent = (typeof WEBHOOK_EVENTS)[number];
 
 const WEBHOOK_EVENT_SET = new Set<string>(WEBHOOK_EVENTS);
 

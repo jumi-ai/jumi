@@ -10,7 +10,7 @@ import { reviewPullRequest } from "../src/review.ts";
 import { findPreviousReview, loadReviewDelta } from "../src/review_delta.ts";
 import { type GitRunner, runGit } from "../src/workspace.ts";
 import { makeReviewApi } from "./fakes/forge.ts";
-import { makeBranch, makeComment, makeFile, makeIssue, makePR, makeRepo, makeUser } from "./fixtures.ts";
+import { makeBranch, makeComment, makeFile, makePR, makeRepo, makeUser } from "./fixtures.ts";
 
 const MARKER = "<!-- jumi-review:kirmanak/demo#7 -->";
 

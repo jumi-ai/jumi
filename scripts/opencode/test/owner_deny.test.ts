@@ -59,7 +59,7 @@ function reviewApiForOwner(
       }
       return { ...makeRepo(), default_branch: "main" };
     },
-    getRepoFile: async (o: string, r: string) => {
+    getRepoFile: async (_o: string, r: string) => {
       if (r === ".jumi") throw notFoundError();
       if (r === "jumi-config") {
         if (mode === "missing") throw notFoundError();

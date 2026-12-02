@@ -24,7 +24,7 @@ import {
   type ReviewApi,
 } from "../src/review.ts";
 import { makeReviewApi } from "./fakes/forge.ts";
-import { makeComment, makeFile, makePR, makeRepo } from "./fixtures.ts";
+import { makeFile } from "./fixtures.ts";
 
 /**
  * Owner-repo lookup reporting no `<owner>/.jumi` repo (404): the owner file

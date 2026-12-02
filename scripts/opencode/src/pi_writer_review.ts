@@ -10,7 +10,7 @@
  */
 
 import { stripIndependentFallbackLine, withIndependentFallbackLine } from "./independent_review_fallback.ts";
-import { type PiProfileCatalog, type PiResolvedRoute, piFamilyOf } from "./pi_profiles.ts";
+import { type PiProfileCatalog, piFamilyOf } from "./pi_profiles.ts";
 import type { ProvenanceLookup, ProvenanceStore } from "./provenance.ts";
 import { chooseRandomStartIndex } from "./runners.ts";
 
@@ -24,11 +24,6 @@ export function piWriterReviewRoutingEnabled(env: Record<string, string | undefi
 
 /** Diagnostic used when writers are not established; ordinary chain applies, never a refusal. */
 const PI_WRITER_REVIEW_UNKNOWN_DIAGNOSTIC = "provenance-unknown/independence-not-established";
-
-/** Model-family identity for one route. Ignores effort, payer, pool, and credential. */
-function piRouteFamily(route: Pick<PiResolvedRoute, "provider" | "model">): string {
-  return piFamilyOf(route.provider, route.model);
-}
 
 /** Family for a catalog entry (same rule as a resolved route). */
 function piCatalogFamily(def: Pick<PiProfileCatalog[string], "provider" | "model">): string {

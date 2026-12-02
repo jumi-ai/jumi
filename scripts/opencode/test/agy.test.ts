@@ -1,6 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
   AGY_MCP_CONFIG_DIR,
@@ -25,7 +24,7 @@ import { classifyRunnerOutcome, resetControlMetricsForTests } from "../src/contr
 import { EngineFailedError } from "../src/engine.ts";
 import { registeredEngine, runRegisteredEngine } from "../src/engine_dispatch.ts";
 import { agyConversationPath, isProviderUnavailableResult, withEngineChain } from "../src/fallback.ts";
-import { agyReadUrlDeny, forgeDenyHost, forgeHostFromUrl } from "../src/forge_webfetch.ts";
+import { agyReadUrlDeny } from "../src/forge_webfetch.ts";
 import { formatRunnerStamp, type NamedRunner, runnerStamp } from "../src/runners.ts";
 import { SEARXNG_SERVER_NAME } from "../src/searxng.ts";
 import { renderTokenMetrics, resetTokenMetricsForTests } from "../src/token_metrics.ts";

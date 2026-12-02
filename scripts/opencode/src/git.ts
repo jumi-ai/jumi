@@ -431,18 +431,6 @@ export function applyOpenCodeInlineConfig(env: Record<string, string>, opts: Ope
   env.OPENCODE_CONFIG_CONTENT = JSON.stringify(next);
 }
 
-/**
- * This spawn's SearXNG endpoint, or undefined when not configured. Exported
- * for the prompt builders.
- */
-function openCodeSearxngForSpawn(
-  opts: Pick<OpenCodeRunOptions, "extraEnv">
-): { baseUrl: string; forgeHost: string } | undefined {
-  const baseUrl = searxngUrlFromEnv();
-  if (baseUrl === undefined) return undefined;
-  return { baseUrl, forgeHost: searxngForgeHost(opts.extraEnv) };
-}
-
 function openCodeXdgDataHome(tempRoot: string): string {
   return join(tempRoot, "xdg-data");
 }

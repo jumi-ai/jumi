@@ -108,7 +108,7 @@ describe("owner inheritance registry", () => {
   });
 
   test("owner only, repo only, both, neither", () => {
-    for (const [key, ex] of Object.entries(examples)) {
+    for (const [, ex] of Object.entries(examples)) {
       // Owner only: owner value applies.
       const ownerOnly = parseAndMergeOwnerRepoTexts(ex.yaml, undefined);
       expect(ownerOnly.ok).toBe(true);
@@ -453,9 +453,7 @@ describe("owner inheritance registry", () => {
     expect(load.state).toBe("invalid");
     if (load.state === "invalid") {
       expect(load.error).toContain("owner file");
-      const { loadEffectiveTrustedSenderLogins, loadRepoMode, repoMode, effectiveTrustedSenderLogins } = await import(
-        "../src/repo_settings.ts"
-      );
+      const { loadRepoMode, repoMode } = await import("../src/repo_settings.ts");
       // Mode fails closed (`off`), keeping the valid owner default instead
       // of failing open to `full`.
       expect(repoMode(load)).toBe("off");
@@ -479,7 +477,7 @@ describe("owner inheritance registry", () => {
 
   test("unreadable repository file keeps safeguards against contrary owner values", async () => {
     const api = {
-      getRepo: async (_o: string, r: string) => ({ default_branch: "main" }),
+      getRepo: async (_o: string, _r: string) => ({ default_branch: "main" }),
       getRepoFile: async (_o: string, r: string) => {
         if (r === "jumi-config") {
           return {

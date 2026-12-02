@@ -1,6 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { implementFollowUp, isLastJumiReviewFailedOnHead, shouldQueueReviewAfterBodyChange } from "../src/followup.ts";
 import { buildFollowupPrompt, buildImplementPrompt, buildImplementYieldPrompt } from "../src/git.ts";

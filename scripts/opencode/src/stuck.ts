@@ -1,12 +1,12 @@
 import { createHash } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
-import { deleteClaim, reviewStuckStatePath, stuckStatePath } from "./claim.ts";
+import { deleteClaim, reviewStuckStatePath } from "./claim.ts";
 import { parseSkipWhy } from "./pr_decision.ts";
 import { buildReviewFacts, type ReviewTrustCtx, resolveReviewFacts } from "./review_facts.ts";
 import { type MetaFindingEntry, type MetaPayload, sha256Hex } from "./review_meta.ts";
 import { type SkipLatchKey, type SkipLatchStore, skipLatchStoreFromPath } from "./skip_latches.ts";
-import { SAME_FINDING_STUCK_TEXT, TOO_MANY_FOLLOWUP_ROUNDS_REASON } from "./skip_why_texts.ts";
+import { SAME_FINDING_STUCK_TEXT } from "./skip_why_texts.ts";
 import { upsertStickyComment } from "./sticky_comment.ts";
 
 const SAME_ACTION_LIMIT = 4;
@@ -54,9 +54,6 @@ export function isSkipLatchReason(reason: string | null | undefined): boolean {
  * publishing skipped from this latch. Every other `stuck:` latch still
  * refuses every kind.
  */
-function isTooManyFollowupRoundsReason(reason: string | null | undefined): boolean {
-  return parseSkipWhy(reason).why === "round-cap";
-}
 
 export function stuckMarker(owner: string, repo: string, index: number): string {
   return `<!-- jumi-stuck:${owner}/${repo}#${index} -->`;
@@ -433,13 +430,6 @@ export function sameFindingDisplayFromParts(
     .sameFindingDisplay;
 }
 
-function sameFindingLatchReason(markdown: string | null | undefined, trust?: ReviewTrustCtx): string {
-  const display = resolveReviewFacts({ body: markdown, ...(trust ? { trust } : {}) }).facts.sameFindingDisplay;
-  if (!display) return SAME_FINDING_STUCK;
-  const reason = `${SAME_FINDING_STUCK} (${display})`;
-  return reason.length > 300 ? `${reason.slice(0, 300).trimEnd()}…)` : reason;
-}
-
 export function sameFindingLatchReasonFromParts(
   reviewBody: string | null | undefined,
   inlines?: readonly FindingInlineInput[] | null | undefined,
@@ -619,11 +609,6 @@ export function isReviewQuotaStuck(state: StuckState | undefined | null, nowMs: 
   return nowMs - updatedMs < REVIEW_QUOTA_TTL_MS;
 }
 
-function quotaStuckReason(state: StuckState | undefined | null): string | undefined {
-  const reason = state?.quota?.reason?.trim();
-  return reason ? reason : undefined;
-}
-
 export async function markQuotaStuckLatch(
   store: SkipLatchStore,
   key: SkipLatchKey,
@@ -674,16 +659,6 @@ export async function readReviewStuckLatch(
   prNumber: number
 ): Promise<StuckState> {
   return parseStuckState((await store.get(reviewLatchKey(owner, repo, prNumber))).reviewStuck);
-}
-
-async function writeReviewStuckLatch(
-  store: SkipLatchStore,
-  owner: string,
-  repo: string,
-  prNumber: number,
-  state: StuckState
-): Promise<void> {
-  await store.put(reviewLatchKey(owner, repo, prNumber), { reviewStuck: state });
 }
 
 export async function appendReviewStuckLatch(

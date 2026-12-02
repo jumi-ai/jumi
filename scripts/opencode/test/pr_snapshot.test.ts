@@ -363,7 +363,7 @@ describe("pr_snapshot", () => {
       });
       const latches = new MemorySkipLatchStore();
       const { opts, deps } = snapshotArgs(api as never, latches);
-      const snapshot = await buildFollowUpSnapshot(opts, deps as never);
+      await buildFollowUpSnapshot(opts, deps as never);
       expect(counts["listPullCommits"] ?? 0).toBe(0);
     }
   });
