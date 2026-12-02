@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test";
+import { writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { implementConflict } from "../src/conflict.ts";
 import { implementFollowUp } from "../src/followup.ts";
 import { implementIssue } from "../src/implement.ts";
@@ -14,6 +16,7 @@ import type { CheckPayload } from "../src/ports.ts";
 import { reviewPullRequest } from "../src/review.ts";
 import { makeReviewApi } from "./fakes/forge.ts";
 import { emptyCiMethods, makeComment, makeFile, makeIssue, makeIssueJob, makePR, makeRepo } from "./fixtures.ts";
+import { frozenGit } from "./harness/git.ts";
 import { withDirs, withWorkspace } from "./harness/temp.ts";
 
 function chain() {
@@ -682,9 +685,15 @@ describe("allowlisted owner without an owner file", () => {
     // from `JUMI_CONFIG_REQUIRED_OWNERS` mutations in other test files
     // running in the same process (bun shares process.env across files).
     // No process.env touch here so this test never perturbs parallel files.
+    // Frozen git: the bare temp workspace is not a checkout, so real git
+    // calls resolve via a parent repo locally but throw outside one (CI
+    // TMPDIR); the frozen runner keeps the post-run HEAD check
+    // deterministic everywhere (same as the owner_deny_extra "after fix"
+    // review test).
     await withWorkspace(async (workspace) => {
       let ran = 0;
-      const { api } = reviewApiForOwner("missing", {});
+      const statuses: Array<{ state: string; description?: string }> = [];
+      const { api } = reviewApiForOwner("missing", { statuses });
       const result = await reviewPullRequest({
         api: api as never,
         owner: "o",
@@ -700,11 +709,22 @@ describe("allowlisted owner without an owner file", () => {
         chain: chain() as never,
         configRequiredOwners: [],
         ownerPolicy: allowlist,
+        // File-artifact path with a stubbed runner pins the legacy contract
+        // (same as the review.test.ts harnesses).
+        verdictContract: "legacy",
+        gitRunner: frozenGit(),
         openCodeRunner: async () => {
           ran++;
+          await writeFile(join(workspace, "JUMI_REVIEW.md"), "Looks good\n<!-- jumi-check: success -->");
           return { status: "ok" };
         },
       } as never);
+      // Recovery means the review runs normally: the runner starts, the
+      // review posts, and nothing carries the owner file text.
+      expect(ran).toBe(1);
+      expect(result.status).toBe("posted");
+      expect(statuses.map((s) => s.state)).not.toContain("failure");
+      expect(statuses.map((s) => s.description ?? "").join("\n")).not.toContain("o/.jumi/.jumi.yml");
       expect(result.reason ?? "").not.toContain("o/.jumi/.jumi.yml");
     });
   });
