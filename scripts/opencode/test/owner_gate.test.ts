@@ -51,7 +51,7 @@ function makeRecordingForge(
       }
       return { default_branch: "main", name: repo, full_name: `${owner}/${repo}` };
     },
-    getRepoFile: async (owner: string, repo: string, path: string, _ref: string) => {
+    getRepoFile: async (_owner: string, repo: string, _path: string, _ref: string) => {
       if (repo === ".jumi" || repo === "jumi-config") {
         if (opts.ownerThrows) throw opts.ownerThrows;
         if (opts.ownerMissing) return { found: false };
@@ -242,8 +242,8 @@ describe("owner settings denial (#1028)", () => {
       const queue = fakeQueue();
       const load = await loadOwnerSettings(fake.api, "acme");
       expect(load.state).toBe("missing");
-      expect(isOwnerRequired("acme", { allowedOrgs: ["acme"], allowedRepos: [] })).toBe(true);
-      expect(isOwnerRequired("other", { allowedOrgs: ["acme"], allowedRepos: [] })).toBe(false);
+      expect(isOwnerRequired("acme", new Set(["acme"]))).toBe(true);
+      expect(isOwnerRequired("other", new Set(["acme"]))).toBe(false);
       const denied = await admitWithOwnerGate({
         api: fake.api,
         owner: "acme",
@@ -318,11 +318,11 @@ describe("owner settings denial (#1028)", () => {
     const markerCalls: string[] = [];
     const takeoverApi = {
       ...fake.api,
-      addIssueLabel: async (...args: unknown[]) => {
+      addIssueLabel: async (..._args: unknown[]) => {
         markerCalls.push("label");
         return undefined;
       },
-      addIssueAssignees: async (...args: unknown[]) => {
+      addIssueAssignees: async (..._args: unknown[]) => {
         markerCalls.push("assignees");
         return undefined;
       },
@@ -386,7 +386,7 @@ describe("owner settings denial (#1028)", () => {
         scheduled.push("schedule");
       },
       getRepo: async () => ({ default_branch: "main" }),
-      getRepoFile: async (owner: string, repo: string, path: string, _ref: string) => {
+      getRepoFile: async (_owner: string, repo: string, _path: string, _ref: string) => {
         if (repo === ".jumi" || repo === "jumi-config") return { found: true, content: INVALID_OWNER };
         return { found: true, content: "automerge: true\n" };
       },
@@ -436,7 +436,7 @@ describe("owner settings denial (#1028)", () => {
         scheduled.push("schedule");
       },
       getRepo: async () => ({ default_branch: "main" }),
-      getRepoFile: async (owner: string, repo: string, path: string, _ref: string) => {
+      getRepoFile: async (_owner: string, repo: string, _path: string, _ref: string) => {
         if (repo === ".jumi" || repo === "jumi-config") return { found: true, content: INVALID_OWNER };
         return { found: true, content: "automerge: true\n" };
       },
@@ -508,7 +508,7 @@ describe("owner settings denial (#1028)", () => {
     const scheduleApi = {
       ...fake.api,
       getRepo: async () => ({ default_branch: "main" }),
-      getRepoFile: async (owner: string, repo: string, _p: string, _r: string) => {
+      getRepoFile: async (_owner: string, repo: string, _p: string, _r: string) => {
         if (repo === ".jumi" || repo === "jumi-config") return { found: true, content: INVALID_OWNER };
         return { found: true, content: "automerge: true\n" };
       },
@@ -600,7 +600,6 @@ describe("owner settings denial (#1028)", () => {
   });
 
   test("unlabelling still cancels while blocked", async () => {
-    const fake = makeRecordingForge({ ownerContent: INVALID_OWNER });
     const queue = fakeQueue();
     queue.enqueue({ owner: "acme", repo: "demo", index: 61, kind: "pickup" });
     // Cancel paths bypass the owner gate by design.
@@ -645,7 +644,7 @@ describe("owner settings denial (#1028)", () => {
     const scheduleApi = {
       ...fake.api,
       getRepo: async () => ({ default_branch: "main" }),
-      getRepoFile: async (owner: string, repo: string, _p: string, _r: string) => {
+      getRepoFile: async (_owner: string, repo: string, _p: string, _r: string) => {
         if (repo === ".jumi" || repo === "jumi-config") return { found: true, content: VALID_OWNER };
         return { found: true, content: "automerge: true\n" };
       },
@@ -671,7 +670,7 @@ describe("owner settings denial (#1028)", () => {
     const scheduleApi2 = {
       ...fakeUnread.api,
       getRepo: async () => ({ default_branch: "main" }),
-      getRepoFile: async (owner: string, repo: string, _p: string, _r: string) => {
+      getRepoFile: async (_owner: string, repo: string, _p: string, _r: string) => {
         if (repo === ".jumi" || repo === "jumi-config") return { found: true, content: VALID_OWNER };
         return { found: true, content: "automerge: true\n" };
       },
@@ -722,14 +721,15 @@ describe("owner settings denial (#1028)", () => {
     const prev = process.env.JUMI_CONFIG_REQUIRED_OWNERS;
     try {
       process.env.JUMI_CONFIG_REQUIRED_OWNERS = "acme";
-      // One shared helper decides everywhere: explicit flag wins, then the
-      // deployment allowlist policy, then the required-owners env list.
+      // One shared helper decides everywhere: explicit flag wins, otherwise
+      // the required-owners env list decides. The deployment allowlist never
+      // decides (kept in the signature as a legacy ignored parameter).
       expect(resolveOwnerGateRequired("acme", undefined, undefined)).toBe(true);
       expect(resolveOwnerGateRequired("other", undefined, undefined)).toBe(false);
       expect(resolveOwnerGateRequired("acme", false, undefined)).toBe(false);
       expect(resolveOwnerGateRequired("other", true, undefined)).toBe(true);
-      expect(resolveOwnerGateRequired("acme", undefined, { allowedOrgs: [], allowedRepos: [] })).toBe(false);
-      expect(resolveOwnerGateRequired("other", undefined, { allowedOrgs: ["other"], allowedRepos: [] })).toBe(true);
+      expect(resolveOwnerGateRequired("acme", undefined, { allowedOrgs: [], allowedRepos: [] })).toBe(true);
+      expect(resolveOwnerGateRequired("other", undefined, { allowedOrgs: ["other"], allowedRepos: [] })).toBe(false);
 
       // Normal webhook path: neither ownerRequired nor ownerPolicy is set.
       const fake = makeRecordingForge({ ownerMissing: true });
@@ -791,6 +791,76 @@ describe("owner settings denial (#1028)", () => {
       expect(admitted).toEqual({ takeover: true, refused: false });
       expect(markerCalls2).toEqual(["assignees"]);
       expect(fake2.notes).toEqual([]);
+    } finally {
+      if (prev === undefined) delete process.env.JUMI_CONFIG_REQUIRED_OWNERS;
+      else process.env.JUMI_CONFIG_REQUIRED_OWNERS = prev;
+    }
+  });
+
+  test("allowlisted-but-not-env-listed owner admits and schedules (missing changes nothing)", async () => {
+    const prev = process.env.JUMI_CONFIG_REQUIRED_OWNERS;
+    try {
+      delete process.env.JUMI_CONFIG_REQUIRED_OWNERS;
+      // Counterexample (#1123): Gitea allowlist serves the owner (including
+      // `*`), no settings repo, no env listing. Required resolves false even
+      // with an explicit allowlist policy; admission and automerge behave as
+      // if owner files did not exist.
+      expect(resolveOwnerGateRequired("o", undefined, { allowedOrgs: ["*", "o"], allowedRepos: [] })).toBe(false);
+      expect(resolveOwnerGateRequired("o", undefined, undefined)).toBe(false);
+      const fake = makeRecordingForge({ ownerMissing: true });
+      const load = await loadOwnerSettings(fake.api, "o");
+      expect(load.state).toBe("missing");
+      const queue = fakeQueue();
+      const admitted = await admitWithOwnerGate({
+        api: fake.api,
+        owner: "o",
+        repo: "demo",
+        index: 101,
+        botUsername: "jumi",
+        load,
+        required: resolveOwnerGateRequired("o", undefined, { allowedOrgs: ["*", "o"], allowedRepos: [] }),
+        admit: async () => {
+          queue.enqueue({ owner: "o", repo: "demo", index: 101, kind: "assignment" });
+          return { admitted: true };
+        },
+      });
+      expect(admitted.admitted).toBe(true);
+      expect(queue.jobs.length).toBe(1);
+      expect(fake.notes).toEqual([]);
+      // Automerge behaves the same way: missing for a non-required owner
+      // never blocks a schedule.
+      expect(
+        decideOwnerAutomergeGate({ owner: "o", repo: "demo", load, required: false, files: [], filesUnreadable: false })
+          .denySchedule
+      ).toBe(false);
+      expect(decideOwnerAdmission("o", load, false).denied).toBe(false);
+      // Same setup with the owner env-listed still denies.
+      process.env.JUMI_CONFIG_REQUIRED_OWNERS = "o";
+      expect(resolveOwnerGateRequired("o", undefined, { allowedOrgs: ["*", "o"], allowedRepos: [] })).toBe(true);
+      const fake2 = makeRecordingForge({ ownerMissing: true });
+      const denied = await admitWithOwnerGate({
+        api: fake2.api,
+        owner: "o",
+        repo: "demo",
+        index: 102,
+        botUsername: "jumi",
+        load: await loadOwnerSettings(fake2.api, "o"),
+        required: resolveOwnerGateRequired("o", undefined, { allowedOrgs: ["*", "o"], allowedRepos: [] }),
+        admit: async () => ({ admitted: true }),
+      });
+      expect(denied.admitted).toBe(false);
+      expect(denied.deniedByOwner).toBe(true);
+      const deniedLoad = await loadOwnerSettings(fake2.api, "o");
+      expect(
+        decideOwnerAutomergeGate({
+          owner: "o",
+          repo: "demo",
+          load: deniedLoad,
+          required: true,
+          files: [],
+          filesUnreadable: false,
+        }).denySchedule
+      ).toBe(true);
     } finally {
       if (prev === undefined) delete process.env.JUMI_CONFIG_REQUIRED_OWNERS;
       else process.env.JUMI_CONFIG_REQUIRED_OWNERS = prev;

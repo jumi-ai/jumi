@@ -42,7 +42,6 @@ import { errorMessage } from "./util/error.ts";
 export const REVIEW_SANDBOX_MIN_ABI = 6;
 export const REVIEW_SANDBOX_WRAPPER_ENV = "JUMI_REVIEW_SANDBOX_WRAPPER";
 export const ALLOW_UNSANDBOXED_REVIEWS_ENV = "JUMI_ALLOW_UNSANDBOXED_REVIEWS";
-const SANDBOX_UNAVAILABLE_EXIT = 100;
 
 const WRAPPER_FILE = "review_sandbox.py";
 

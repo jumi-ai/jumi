@@ -197,7 +197,7 @@ describe("resolveRepoPolicy load-state table", () => {
     const boom = new Error("Gitea API GET https://example.invalid/api/v1/repos/o/jumi-config → 500: boom");
     let ownerGetRepoCalls = 0;
     const flaky = {
-      getRepo: async (owner: string, repo: string) => {
+      getRepo: async (_owner: string, repo: string) => {
         if (repo === "jumi-config" || repo === ".jumi") {
           ownerGetRepoCalls += 1;
           if (ownerGetRepoCalls > 1) throw boom;
@@ -205,7 +205,7 @@ describe("resolveRepoPolicy load-state table", () => {
         }
         return { default_branch: "main" };
       },
-      getRepoFile: async (owner: string, repo: string) => {
+      getRepoFile: async (_owner: string, repo: string) => {
         if (repo === "jumi-config") return { found: true, content: "trusted_senders: [owner]\n" };
         return { found: true, content: validYaml() };
       },

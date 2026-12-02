@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test";
+import { writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { implementConflict } from "../src/conflict.ts";
 import { implementFollowUp } from "../src/followup.ts";
 import { implementIssue } from "../src/implement.ts";
@@ -14,6 +16,7 @@ import type { CheckPayload } from "../src/ports.ts";
 import { reviewPullRequest } from "../src/review.ts";
 import { makeReviewApi } from "./fakes/forge.ts";
 import { emptyCiMethods, makeComment, makeFile, makeIssue, makeIssueJob, makePR, makeRepo } from "./fixtures.ts";
+import { frozenGit } from "./harness/git.ts";
 import { withDirs, withWorkspace } from "./harness/temp.ts";
 
 function chain() {
@@ -56,7 +59,7 @@ function reviewApiForOwner(
       }
       return { ...makeRepo(), default_branch: "main" };
     },
-    getRepoFile: async (o: string, r: string) => {
+    getRepoFile: async (_o: string, r: string) => {
       if (r === ".jumi") throw notFoundError();
       if (r === "jumi-config") {
         if (mode === "missing") throw notFoundError();
@@ -471,19 +474,48 @@ describe("allowlisted owner without an owner file", () => {
   const allowlist = { allowedOrgs: ["o"], allowedRepos: [] as string[] };
   const otherAllowlist = { allowedOrgs: ["other"], allowedRepos: [] as string[] };
 
-  test("missing file denies exactly like missing-required when the allowlist serves the owner", async () => {
+  test("missing file changes nothing for an allowlisted-but-not-env-listed owner", async () => {
+    // Counterexample (#1123): allowlisted (including `*`) without an env
+    // listing is not required, so a missing file changes nothing.
     const load = await loadOwnerState(missingApi(), "o", undefined, [], { ownerPolicy: allowlist });
-    expect(load.state).toBe("missing-required");
-    expect(isOwnerDenied(load)).toBe(true);
-    expect(isMissingRequiredOwner("o", [], { ownerPolicy: allowlist })).toBe(true);
-  });
-  test("missing file changes nothing when the allowlist does not serve the owner", async () => {
-    const load = await loadOwnerState(missingApi(), "o", undefined, [], { ownerPolicy: otherAllowlist });
     expect(load.state).toBe("missing");
     expect(isOwnerDenied(load)).toBe(false);
-    expect(isMissingRequiredOwner("o", [], { ownerPolicy: otherAllowlist })).toBe(false);
+    expect(isMissingRequiredOwner("o", [], { ownerPolicy: allowlist })).toBe(false);
+    const star = await loadOwnerState(missingApi(), "o", undefined, [], {
+      ownerPolicy: { allowedOrgs: ["*"], allowedRepos: [] as string[] },
+    });
+    expect(star.state).toBe("missing");
+    expect(isOwnerDenied(star)).toBe(false);
+    // Fail-closed as shipped: invalid or unreadable still denies for the
+    // same non-listed owner, allowlist or not.
+    const invalidApi = () =>
+      ({
+        getRepo: async () => ({ default_branch: "main" }),
+        getRepoFile: async () => ({ found: true, content: "bad-key: 1\n" }),
+      }) as never;
+    const invalid = await loadOwnerState(invalidApi(), "o", undefined, [], { ownerPolicy: allowlist });
+    expect(invalid.state).toBe("invalid");
+    expect(isOwnerDenied(invalid)).toBe(true);
+    const unreadableApi = () =>
+      ({
+        getRepo: async () => ({ default_branch: "main" }),
+        getRepoFile: async () => {
+          throw new Error("Gitea API GET https://example/api \u2192 500: boom");
+        },
+      }) as never;
+    const unreadable = await loadOwnerState(unreadableApi(), "o", undefined, [], { ownerPolicy: allowlist });
+    expect(unreadable.state).toBe("unreadable");
+    expect(isOwnerDenied(unreadable)).toBe(true);
   });
-  test("explicit ownerRequired wins over the allowlist either way", async () => {
+  test("missing file denies when the env list names the owner, allowlist or not", async () => {
+    const load = await loadOwnerState(missingApi(), "o", undefined, ["o"], { ownerPolicy: allowlist });
+    expect(load.state).toBe("missing-required");
+    expect(isOwnerDenied(load)).toBe(true);
+    expect(isMissingRequiredOwner("o", ["o"], { ownerPolicy: otherAllowlist })).toBe(true);
+    const other = await loadOwnerState(missingApi(), "o", undefined, ["o"], { ownerPolicy: otherAllowlist });
+    expect(other.state).toBe("missing-required");
+  });
+  test("explicit ownerRequired wins over the required-owners list", async () => {
     expect(isMissingRequiredOwner("o", [], { ownerRequired: true, ownerPolicy: otherAllowlist })).toBe(true);
     expect(isMissingRequiredOwner("o", ["o"], { ownerRequired: false, ownerPolicy: allowlist })).toBe(false);
     const denied = await loadOwnerState(missingApi(), "o", undefined, ["o"], { ownerRequired: false });
@@ -491,13 +523,13 @@ describe("allowlisted owner without an owner file", () => {
     const required = await loadOwnerState(missingApi(), "o", undefined, [], { ownerRequired: true });
     expect(required.state).toBe("missing-required");
   });
-  test("explicit allowlist wins over the required-owners list, mirroring the router gate", async () => {
-    // Router precedence (`resolveOwnerGateRequired`): a passed policy decides
-    // even when the env list names the owner.
-    expect(isMissingRequiredOwner("o", ["o"], { ownerPolicy: otherAllowlist })).toBe(false);
-    expect(isMissingRequiredOwner("o", [], { ownerPolicy: allowlist })).toBe(true);
+  test("allowlist never wins over the required-owners list, mirroring the router gate", async () => {
+    // Router precedence (`resolveOwnerGateRequired`): the env list decides;
+    // a passed policy is ignored.
+    expect(isMissingRequiredOwner("o", ["o"], { ownerPolicy: otherAllowlist })).toBe(true);
+    expect(isMissingRequiredOwner("o", [], { ownerPolicy: allowlist })).toBe(false);
   });
-  test("deployment allowlist from the environment denies queued work without an explicit policy", async () => {
+  test("deployment allowlist from the environment never makes an owner required", async () => {
     const savedGithubOrgs = process.env.GITHUB_ALLOWED_ORGS;
     const savedGiteaOrgs = process.env.GITEA_ALLOWED_ORGS;
     const savedGithubRepos = process.env.GITHUB_ALLOWED_REPOS;
@@ -515,25 +547,29 @@ describe("allowlisted owner without an owner file", () => {
       const allowed = await loadOwnerState(missingApi(), "o", undefined, []);
       expect(allowed.state).toBe("missing");
       // Gitea (the default when FORGE is unset) serves kirmanak out of the
-      // box, mirroring loadForgeBind: a missing file denies exactly as it
-      // does on the admission/automerge router, with no explicit policy.
+      // box, but serving never makes an owner required: without an env
+      // listing a missing file changes nothing (#1123).
       delete process.env.FORGE;
       expect(ownerPolicyFromEnv()).toEqual({ allowedOrgs: ["kirmanak"], allowedRepos: [] });
       const defaultDenied = await loadOwnerState(missingApi(), "kirmanak", undefined, []);
-      expect(defaultDenied.state).toBe("missing-required");
-      expect(isOwnerDenied(defaultDenied)).toBe(true);
+      expect(defaultDenied.state).toBe("missing");
+      expect(isOwnerDenied(defaultDenied)).toBe(false);
       const defaultOther = await loadOwnerState(missingApi(), "someone-else", undefined, []);
       expect(defaultOther.state).toBe("missing");
       process.env.GITEA_ALLOWED_ORGS = "o";
       expect(ownerPolicyFromEnv()).toEqual({ allowedOrgs: ["o"], allowedRepos: [] });
       const denied = await loadOwnerState(missingApi(), "o", undefined, []);
-      expect(denied.state).toBe("missing-required");
-      expect(isOwnerDenied(denied)).toBe(true);
+      expect(denied.state).toBe("missing");
+      expect(isOwnerDenied(denied)).toBe(false);
       const other = await loadOwnerState(missingApi(), "someone-else", undefined, []);
       expect(other.state).toBe("missing");
       process.env.GITHUB_ALLOWED_REPOS = "o/r";
       const viaRepo = await loadOwnerState(missingApi(), "o", undefined, []);
-      expect(viaRepo.state).toBe("missing-required");
+      expect(viaRepo.state).toBe("missing");
+      // The same setup with the owner in the env list still denies.
+      const envDenied = await loadOwnerState(missingApi(), "o", undefined, ["o"]);
+      expect(envDenied.state).toBe("missing-required");
+      expect(isOwnerDenied(envDenied)).toBe(true);
     } finally {
       if (savedGithubOrgs === undefined) delete process.env.GITHUB_ALLOWED_ORGS;
       else process.env.GITHUB_ALLOWED_ORGS = savedGithubOrgs;
@@ -555,7 +591,7 @@ describe("allowlisted owner without an owner file", () => {
     expect(ownerPolicyFromConfig({ allowedOrgs: [], allowedRepos: [] })).toBeUndefined();
     expect(ownerPolicyFromConfig(undefined)).toBeUndefined();
   });
-  test("implement denies a missing file for an allowlisted owner: no runner, one note", async () => {
+  test("implement denies a missing file for an env-listed owner: no runner, one note", async () => {
     await withDirs(async (home, workdir) => {
       const { api, sticky } = workerApiForOwner("missing");
       let ran = 0;
@@ -570,7 +606,7 @@ describe("allowlisted owner without an owner file", () => {
         workdir,
         logger: () => undefined,
         chain: chain() as never,
-        ownerPolicy: allowlist,
+        configRequiredOwners: ["o"],
         openCodeRunner: async () => {
           ran++;
           throw new Error("runner should not run");
@@ -585,17 +621,38 @@ describe("allowlisted owner without an owner file", () => {
       expect([...sticky.values()].length).toBe(1);
     });
   });
-  test("implement allows a missing file for an owner the allowlist does not serve", async () => {
+  test("implement allows a missing file for an allowlisted-but-not-env-listed owner", async () => {
     const { resolveOwnerWorkerDenial } = await import("../src/owner_denial.ts");
     const denied = await resolveOwnerWorkerDenial(missingApi(), "o", () => undefined, [], {
-      ownerPolicy: otherAllowlist,
+      ownerPolicy: allowlist,
     });
     expect(denied).toBeUndefined();
+    const deniedOther = await resolveOwnerWorkerDenial(missingApi(), "o", () => undefined, [], {
+      ownerPolicy: otherAllowlist,
+    });
+    expect(deniedOther).toBeUndefined();
   });
-  test("implement denies a default-allowlisted owner with no explicit policy: no runner", async () => {
+  test("follow-up and conflict allow a missing file for an allowlisted-but-not-env-listed owner", async () => {
+    // Same shared worker denial backs implement, follow-up and conflict:
+    // allowlisted-but-not-env-listed means missing changes nothing on every
+    // worker path, while the env listing still denies (#1123 counterexample).
+    const { resolveOwnerWorkerDenial } = await import("../src/owner_denial.ts");
+    for (const policy of [allowlist, otherAllowlist]) {
+      expect(
+        await resolveOwnerWorkerDenial(missingApi(), "o", () => undefined, [], { ownerPolicy: policy })
+      ).toBeUndefined();
+      expect(
+        await resolveOwnerWorkerDenial(missingApi(), "o", () => undefined, [], { ownerPolicy: policy })
+      ).toBeUndefined();
+    }
+    expect(
+      await resolveOwnerWorkerDenial(missingApi(), "o", () => undefined, ["o"], { ownerPolicy: allowlist })
+    ).toContain("o/.jumi/.jumi.yml");
+  });
+  test("implement allows a default-allowlisted owner with no env listing: no denial", async () => {
     // Gitea deployments serve kirmanak out of the box (loadForgeBind
-    // default); a queued worker without an explicit ownerPolicy must deny a
-    // missing file exactly as the admission/automerge router does.
+    // default), but serving never makes an owner required: a queued worker
+    // with no env listing must run as if owner files did not exist (#1123).
     const saved = {
       githubOrgs: process.env.GITHUB_ALLOWED_ORGS,
       giteaOrgs: process.env.GITEA_ALLOWED_ORGS,
@@ -609,29 +666,15 @@ describe("allowlisted owner without an owner file", () => {
       delete process.env.GITHUB_ALLOWED_REPOS;
       delete process.env.GITEA_ALLOWED_REPOS;
       delete process.env.FORGE;
-      await withDirs(async (home, workdir) => {
-        const { api, sticky } = workerApiForOwner("missing");
-        let ran = 0;
-        const result = await implementIssue({
-          api,
-          job: makeIssueJob({ owner: "kirmanak", repo: "r" }),
-          giteaUrl: "https://gitea.example",
-          giteaToken: "t",
-          botUsername: "jumi",
-          model: "openai/gpt-5.5",
-          home,
-          workdir,
-          logger: () => undefined,
-          chain: chain() as never,
-          openCodeRunner: async () => {
-            ran++;
-            throw new Error("runner should not run");
-          },
-        } as never);
-        expect(ran).toBe(0);
-        expect((result as { reason?: string }).reason ?? "").toContain("kirmanak/.jumi/.jumi.yml");
-        expect([...sticky.values()].length).toBe(1);
-      });
+      const { resolveOwnerWorkerDenial } = await import("../src/owner_denial.ts");
+      // Default Gitea allowlist (kirmanak) never requires: missing changes nothing.
+      expect(await resolveOwnerWorkerDenial(missingApi(), "kirmanak", () => undefined, [])).toBeUndefined();
+      expect((await loadOwnerState(missingApi(), "kirmanak", undefined, [])).state).toBe("missing");
+      // Same for an explicitly allowlisted owner.
+      process.env.GITEA_ALLOWED_ORGS = "o";
+      expect(await resolveOwnerWorkerDenial(missingApi(), "o", () => undefined, [])).toBeUndefined();
+      // With the env listing, the same missing file denies.
+      expect(await resolveOwnerWorkerDenial(missingApi(), "o", () => undefined, ["o"])).toContain("o/.jumi/.jumi.yml");
     } finally {
       if (saved.githubOrgs === undefined) delete process.env.GITHUB_ALLOWED_ORGS;
       else process.env.GITHUB_ALLOWED_ORGS = saved.githubOrgs;
@@ -645,7 +688,7 @@ describe("allowlisted owner without an owner file", () => {
       else process.env.FORGE = saved.forge;
     }
   });
-  test("review denies a missing file for an allowlisted owner", async () => {
+  test("review denies a missing file for an env-listed owner", async () => {
     await withWorkspace(async (workspace) => {
       let ran = 0;
       const statuses: Array<{ state: string; description?: string }> = [];
@@ -663,7 +706,7 @@ describe("allowlisted owner without an owner file", () => {
         workspacePreparer: async () => undefined,
         logger: () => undefined,
         chain: chain() as never,
-        ownerPolicy: allowlist,
+        configRequiredOwners: ["o"],
         openCodeRunner: async () => {
           ran++;
           return { status: "ok" };
@@ -674,7 +717,55 @@ describe("allowlisted owner without an owner file", () => {
       expect(result.reason ?? "").toContain("o/.jumi/.jumi.yml");
     });
   });
-  test("follow-up denies a missing file for an allowlisted owner: no runner", async () => {
+  test("review allows a missing file for an allowlisted-but-not-env-listed owner", async () => {
+    // Hermetic: an explicit empty required-owners list isolates this test
+    // from `JUMI_CONFIG_REQUIRED_OWNERS` mutations in other test files
+    // running in the same process (bun shares process.env across files).
+    // No process.env touch here so this test never perturbs parallel files.
+    // Frozen git: the bare temp workspace is not a checkout, so real git
+    // calls resolve via a parent repo locally but throw outside one (CI
+    // TMPDIR); the frozen runner keeps the post-run HEAD check
+    // deterministic everywhere (same as the owner_deny_extra "after fix"
+    // review test).
+    await withWorkspace(async (workspace) => {
+      let ran = 0;
+      const statuses: Array<{ state: string; description?: string }> = [];
+      const { api } = reviewApiForOwner("missing", { statuses });
+      const result = await reviewPullRequest({
+        api: api as never,
+        owner: "o",
+        repo: "r",
+        prNumber: 7,
+        model: "openai/gpt-5.5",
+        workspace,
+        giteaUrl: "https://gitea.example",
+        giteaToken: "t",
+        botUsername: "jumi",
+        workspacePreparer: async () => undefined,
+        logger: () => undefined,
+        chain: chain() as never,
+        configRequiredOwners: [],
+        ownerPolicy: allowlist,
+        // File-artifact path with a stubbed runner pins the legacy contract
+        // (same as the review.test.ts harnesses).
+        verdictContract: "legacy",
+        gitRunner: frozenGit(),
+        openCodeRunner: async () => {
+          ran++;
+          await writeFile(join(workspace, "JUMI_REVIEW.md"), "Looks good\n<!-- jumi-check: success -->");
+          return { status: "ok" };
+        },
+      } as never);
+      // Recovery means the review runs normally: the runner starts, the
+      // review posts, and nothing carries the owner file text.
+      expect(ran).toBe(1);
+      expect(result.status).toBe("posted");
+      expect(statuses.map((s) => s.state)).not.toContain("failure");
+      expect(statuses.map((s) => s.description ?? "").join("\n")).not.toContain("o/.jumi/.jumi.yml");
+      expect(result.reason ?? "").not.toContain("o/.jumi/.jumi.yml");
+    });
+  });
+  test("follow-up denies a missing file for an env-listed owner: no runner", async () => {
     await withDirs(async (home, workdir) => {
       const { api } = workerApiForOwner("missing");
       let ran = 0;
@@ -689,7 +780,7 @@ describe("allowlisted owner without an owner file", () => {
         workdir,
         logger: () => undefined,
         chain: chain() as never,
-        ownerPolicy: allowlist,
+        configRequiredOwners: ["o"],
         openCodeRunner: async () => {
           ran++;
           throw new Error("runner should not run");
@@ -699,7 +790,7 @@ describe("allowlisted owner without an owner file", () => {
       expect((result as { reason?: string }).reason ?? "").toContain("o/.jumi/.jumi.yml");
     });
   });
-  test("conflict denies a missing file for an allowlisted owner: no runner", async () => {
+  test("conflict denies a missing file for an env-listed owner: no runner", async () => {
     await withDirs(async (home, workdir) => {
       const { api } = workerApiForOwner("missing");
       let ran = 0;
@@ -714,7 +805,7 @@ describe("allowlisted owner without an owner file", () => {
         workdir,
         logger: () => undefined,
         chain: chain() as never,
-        ownerPolicy: allowlist,
+        configRequiredOwners: ["o"],
         openCodeRunner: async () => {
           ran++;
           throw new Error("runner should not run");
@@ -724,7 +815,7 @@ describe("allowlisted owner without an owner file", () => {
       expect((result as { reason?: string }).reason ?? "").toContain("o/.jumi/.jumi.yml");
     });
   });
-  test("settings-repo head deleting the file denies an allowlisted owner", async () => {
+  test("settings-repo head deleting the file denies an env-listed owner only", async () => {
     const logs: string[] = [];
     const failure = await invalidHeadOwnerSettingsFailure({
       api: {
@@ -736,10 +827,24 @@ describe("allowlisted owner without an owner file", () => {
       prNumber: 7,
       headSha: "headsha",
       log: (message: string) => logs.push(message),
-      requiredOwners: [],
+      requiredOwners: ["o"],
       ownerPolicy: allowlist,
     });
     expect(failure ?? "").toContain("o/.jumi/.jumi.yml");
+    const allowedAllowlisted = await invalidHeadOwnerSettingsFailure({
+      api: {
+        getPRFiles: async () => [{ filename: ".jumi.yml" }],
+        getRepoFile: async () => ({ found: false }),
+      },
+      owner: "o",
+      repo: "jumi-config",
+      prNumber: 7,
+      headSha: "headsha",
+      log: () => undefined,
+      requiredOwners: [],
+      ownerPolicy: allowlist,
+    });
+    expect(allowedAllowlisted).toBeUndefined();
     const allowed = await invalidHeadOwnerSettingsFailure({
       api: {
         getPRFiles: async () => [{ filename: ".jumi.yml" }],

@@ -777,12 +777,6 @@ function parseHandled(value: unknown): CiHandledCheck[] {
   return out;
 }
 
-async function writeCiState(path: string, state: CiFollowUpState): Promise<void> {
-  const latch = skipLatchStoreFromPath(path);
-  if (!latch) return;
-  await writeCiLatch(latch.store, latch.key, state);
-}
-
 function handledKey(sha: string, checkName: string): string {
   return `${sha.toLowerCase()}:${checkName}`;
 }

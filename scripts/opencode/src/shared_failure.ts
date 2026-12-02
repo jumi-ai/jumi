@@ -1,7 +1,5 @@
 /** Shared CI failure coordination (issue #628). */
 
-import { sharedFailureReasonFor, sharedFailureStickyFor } from "./pr_decision.ts";
-
 /** Window in which another PR's recorded fingerprint counts as shared. */
 export const SHARED_FAILURE_WINDOW_MS = 24 * 60 * 60 * 1000;
 /** A first PR with no new push for this long can be taken over. */
@@ -19,18 +17,6 @@ export interface SharedFailureLedgerEntry {
 
 export function sharedFailureLockKey(owner: string, repo: string, fingerprint: string): string {
   return `shared-failure:${owner}/${repo}#${fingerprint}`;
-}
-
-function sharedFailureSticky(firstPr: number, check: string, defaultBranch: string): string {
-  return sharedFailureStickyFor(firstPr, check, defaultBranch);
-}
-
-function sharedFailureReason(firstPr: number, check: string): string {
-  return sharedFailureReasonFor(firstPr, check);
-}
-
-function isSharedFailureReason(reason: string | null | undefined): boolean {
-  return typeof reason === "string" && reason.startsWith("waiting on #");
 }
 
 function ultimateFirst(entry: SharedFailureLedgerEntry): number {

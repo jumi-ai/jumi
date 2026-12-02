@@ -692,24 +692,6 @@ export function isBlockingQuestionInline(inline: InlineComment, botUsername?: st
   return classifyInlineText(inline.path, inline.body).ordinaryQuestion;
 }
 
-/** Whether an open Jumi inline carries an actionable `🔴` bug finding. */
-function isBugInline(inline: InlineComment, botUsername?: string): boolean {
-  if (!isOpenJumiInline(inline, botUsername)) return false;
-  return classifyInlineText(inline.path, inline.body).bugLike;
-}
-
-/** Whether an open Jumi inline carries an actionable `🟡` risk finding. */
-function isRiskInline(inline: InlineComment, botUsername?: string): boolean {
-  if (!isOpenJumiInline(inline, botUsername)) return false;
-  return classifyInlineText(inline.path, inline.body).riskLike;
-}
-
-/** Whether an open Jumi inline carries a `❓ maintainer:` question. */
-function isMaintainerInline(inline: InlineComment, botUsername?: string): boolean {
-  if (!isOpenJumiInline(inline, botUsername)) return false;
-  return classifyInlineText(inline.path, inline.body).maintainerQuestion;
-}
-
 /**
  * Open `❓` questions on one published review: the body's count plus one
  * per open Jumi question inline belonging to that review. The trailer must
@@ -963,33 +945,6 @@ export function assessMaintainerHoldRelease(opts: {
     holdEnabled: opts.holdEnabled,
     description,
   };
-}
-
-function isBlockingQuestionFinding(
-  body: string,
-  opts: ReviewFindingMatchOpts = {},
-  inlines: readonly InlineComment[] = [],
-  botUsername?: string
-): boolean {
-  return factsForReviewMatch(body, inlines, botUsername, opts).openBlockingQuestions > 0;
-}
-
-/**
- * Whether a `success` review body should not wake a follow-up worker under
- * the repository switches: no open blocking questions, and every wake
- * category it carries (💡 suggestions, non-blocking 🟡 risks) is switched
- * off. A success carrying suggestions wakes when `followup_on_suggestions`
- * is on; a success carrying non-blocking risks wakes when `followup_on_risks`
- * is on. Failures never count here.
- */
-function isIgnoredSuccessBody(
-  body: string,
-  opts: ReviewFindingMatchOpts = {},
-  inlines: readonly InlineComment[] = [],
-  botUsername?: string
-): boolean {
-  const facts = factsForReviewMatch(body, inlines, botUsername, opts);
-  return isIgnoredSuccessFromFacts(facts, opts);
 }
 
 /** Inlines belonging to one pull review: an exact `pull_request_review_id`

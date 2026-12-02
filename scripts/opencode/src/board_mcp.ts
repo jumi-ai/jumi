@@ -55,10 +55,6 @@ export const BOARD_MCP_PATH = "/mcp";
 
 const BOARD_MCP_SERVER_NAME = "jumi-board";
 
-const BOARD_MCP_TOOL_NAMES = ["board", "issue_history", "runners"] as const;
-
-type BoardMcpToolName = (typeof BOARD_MCP_TOOL_NAMES)[number];
-
 /** Ledger strings longer than this are cut per field; the marker shows the cut. */
 export const BOARD_MCP_TEXT_MAX_BYTES = 2 * 1024;
 

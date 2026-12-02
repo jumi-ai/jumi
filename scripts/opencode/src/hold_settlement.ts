@@ -21,7 +21,7 @@ import {
 } from "./review_facts.ts";
 import { inlinesForReviewGroup, reviewGroupIds } from "./review_groups.ts";
 import type { RouterSitStore } from "./router_sits.ts";
-import { clearMaintainerWaitBestEffort, clearSettledMaintainerWaitBestEffort } from "./router_sits.ts";
+import { clearSettledMaintainerWaitBestEffort } from "./router_sits.ts";
 import type { SkipLatchKey, SkipLatchStore } from "./skip_latches.ts";
 import {
   postSuggestionHoldSuccessOrThrow,
@@ -273,9 +273,9 @@ export interface SettleFollowUpHoldOpts {
   deploymentBlocking?: readonly string[];
   /** Owners that must have a readable `<owner>/jumi-config` `.jumi.yml`. Unset means none. */
   configRequiredOwners?: readonly string[] | Set<string> | Record<string, string | undefined> | undefined | null;
-  /** Explicit required-owner flag for the owner denial; wins over `ownerPolicy` and `configRequiredOwners`. */
+  /** Explicit required-owner flag for the owner denial; wins over `configRequiredOwners` (allowlist never decides). */
   ownerRequired?: boolean;
-  /** Deployment allowlist for the owner denial; wins over `configRequiredOwners`. */
+  /** Legacy deployment allowlist field; ignored for the required-owner decision. */
   ownerPolicy?: import("./owner_settings.ts").OwnerPolicy;
   log?: (message: string) => void;
   targetUrl?: string;

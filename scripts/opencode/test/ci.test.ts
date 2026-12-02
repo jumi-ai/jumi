@@ -48,7 +48,7 @@ import { followUpStatePath } from "../src/claim.ts";
 import { writeFollowUpState } from "../src/followup.ts";
 import type { IssueApi } from "../src/gitea_issues.ts";
 import { makeIssueApi } from "./fakes/forge.ts";
-import { emptyCiMethods, makeComment, makeIssue, makePR, makeRepo } from "./fixtures.ts";
+import { emptyCiMethods } from "./fixtures.ts";
 import { withWorkspace } from "./harness/temp.ts";
 
 function ciApi(overrides: Partial<IssueApi> = {}): IssueApi {

@@ -227,7 +227,6 @@ async function logParentDiag(
 
 export type { ReviewApi } from "./ports.ts";
 
-type OpenCodeRunner = Engine;
 export type WorkspacePreparer = (opts: {
   workdir: string;
   repo: Repo;
@@ -295,9 +294,9 @@ export interface ReviewOptions {
   trustedSenderLogins?: readonly string[];
   /** Owners that must have a readable `<owner>/jumi-config` `.jumi.yml`. Unset means none. */
   configRequiredOwners?: readonly string[] | Set<string> | Record<string, string | undefined> | undefined | null;
-  /** Explicit required-owner flag for the owner denial; wins over `ownerPolicy` and `configRequiredOwners`. */
+  /** Explicit required-owner flag for the owner denial; wins over `configRequiredOwners` (allowlist never decides). */
   ownerRequired?: boolean;
-  /** Deployment allowlist for the owner denial; wins over `configRequiredOwners`. */
+  /** Legacy deployment allowlist field; ignored for the required-owner decision. */
   ownerPolicy?: OwnerPolicy;
   gitAuthResolver?: GitAuthResolver;
   home?: string;
@@ -1112,49 +1111,6 @@ export async function inspectOtherChecks(
     ci = await inspectCi(inspectOpts);
   }
   return ci;
-}
-
-async function skipReasonForOtherChecks(
-  opts: Pick<ReviewOptions, "api" | "owner" | "repo" | "prNumber" | "home" | "abortSignal" | "ciRelistDelayMs"> & {
-    relist?: boolean;
-    baseBranch?: string;
-    defaultBranch?: string;
-    requiredContexts?: readonly string[];
-    wait?: CiGateWait;
-  },
-  sha: string,
-  log: (message: string) => void
-): Promise<string | undefined> {
-  try {
-    let wait = opts.wait;
-    let requiredContexts = opts.requiredContexts;
-    if (wait === undefined) {
-      try {
-        const gate = await resolveCiGate(opts.api, {
-          owner: opts.owner,
-          repo: opts.repo,
-          prNumber: opts.prNumber,
-          ...(opts.baseBranch ? { baseBranch: opts.baseBranch } : {}),
-          ...(opts.defaultBranch ? { defaultBranch: opts.defaultBranch } : {}),
-          log,
-        });
-        wait = gate.wait;
-        if (requiredContexts === undefined) requiredContexts = gate.requiredContexts;
-      } catch {
-        wait = "required";
-      }
-    }
-    const ci = await inspectOtherChecks(
-      { ...opts, ...(wait ? { wait } : {}), ...(requiredContexts ? { requiredContexts } : {}) },
-      sha,
-      log
-    );
-    return reviewSkipReasonForCi(ci, wait);
-  } catch (err) {
-    if (isAbortError(err) || opts.abortSignal?.aborted) throw err;
-    log(`CI inspect failed for ${opts.owner}/${opts.repo}#${opts.prNumber}: ${errorMessage(err)}`);
-    return CI_LOOKUP_FAILED_REASON;
-  }
 }
 
 function delay(ms: number, signal?: AbortSignal): Promise<void> {

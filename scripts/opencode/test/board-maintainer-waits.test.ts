@@ -7,7 +7,7 @@ import { MemoryRouterSitStore, normalizeSitReason } from "../src/router_sits.ts"
 import { MemorySkipLatchStore } from "../src/skip_latches.ts";
 import { markSuggestionHoldConsumed } from "../src/suggestion_hold.ts";
 import { makeIssueApi } from "./fakes/forge.ts";
-import { makeComment, makePR, makeUser } from "./fixtures.ts";
+import { makePR, makeUser } from "./fixtures.ts";
 
 const HEAD = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const HEAD2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";

@@ -1,4 +1,4 @@
-import { createBunSqlClient, type SqlClient, wrapSqlError } from "./sql_client.ts";
+import { type SqlClient, wrapSqlError } from "./sql_client.ts";
 
 export interface SkipLatchKey {
   owner: string;
@@ -82,10 +82,6 @@ ALTER TABLE issue_skip_latches ADD COLUMN IF NOT EXISTS review_stuck JSONB NOT N
 `;
 
 const memoryByHome = new Map<string, MemorySkipLatchStore>();
-
-function skipLatchKey(owner: string, repo: string, issueNumber: number): SkipLatchKey {
-  return { owner, repo, issueNumber };
-}
 
 function latchMapKey(key: SkipLatchKey): string {
   return `${key.owner}/${key.repo}#${key.issueNumber}`;
@@ -370,10 +366,4 @@ export class PgSkipLatchStore implements SkipLatchStore {
       key.issueNumber,
     ]);
   }
-}
-
-async function createPgSkipLatchStore(databaseUrl: string, sql?: SqlClient): Promise<PgSkipLatchStore> {
-  const store = new PgSkipLatchStore(sql ?? createBunSqlClient(databaseUrl));
-  await store.migrate();
-  return store;
 }

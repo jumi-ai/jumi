@@ -1,11 +1,9 @@
 import { afterAll, beforeAll, beforeEach, expect, test } from "bun:test";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { type ControlConfig, loadControlConfig } from "../src/control_config.ts";
 import {
   type K8sJobObject,
-  type K8sPodObject,
   parseDispatchJobName,
   renderDispatchMetrics,
   resetDispatchMetricsForTests,

@@ -152,26 +152,6 @@ export function githubRateLimitInfoFromParts(input: {
   };
 }
 
-/** Milliseconds to wait for this hit: `retry-after` wins, then the reset header. */
-function githubRateLimitWaitMs(info: Pick<GithubRateLimitInfo, "resetAtMs" | "retryAfterMs">): number | undefined {
-  if (info.retryAfterMs != null && Number.isFinite(info.retryAfterMs) && info.retryAfterMs > 0) {
-    return info.retryAfterMs;
-  }
-  return undefined;
-}
-
-function githubResetWaitMs(
-  info: Pick<GithubRateLimitInfo, "resetAtMs" | "retryAfterMs">,
-  nowMs: number
-): number | undefined {
-  const retry = githubRateLimitWaitMs(info);
-  if (retry != null) return retry;
-  if (info.resetAtMs != null && Number.isFinite(info.resetAtMs)) {
-    return Math.max(0, info.resetAtMs - nowMs);
-  }
-  return undefined;
-}
-
 type RateLimitErrorShape = {
   githubRateLimit?: Partial<GithubRateLimitInfo> | undefined;
   githubRateStatus?: unknown;
@@ -243,14 +223,6 @@ export function githubRateLimitRetryAfterMs(err: unknown, nowMs = Date.now()): n
   const reset = githubRateLimitResetAtMs(err);
   if (reset != null) return Math.max(0, reset - nowMs);
   return undefined;
-}
-
-/** Absolute reset time (ms) to display: retry-after resolved, else the reset header. */
-function githubRateLimitDisplayResetAtMs(err: unknown, nowMs = Date.now()): number | undefined {
-  const shaped = err as RateLimitErrorShape;
-  const retry = shaped.githubRateLimit?.retryAfterMs;
-  if (typeof retry === "number" && Number.isFinite(retry) && retry > 0) return nowMs + retry;
-  return githubRateLimitResetAtMs(err);
 }
 
 export function isGithubRateLimitWaitMarker(error: string | null | undefined): boolean {

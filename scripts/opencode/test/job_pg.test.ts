@@ -16,7 +16,6 @@ import {
   makeIssue,
   makeIssueJob,
   makeJob,
-  makePR,
   makeRepo,
   makeWorkerConfig,
 } from "./fixtures.ts";

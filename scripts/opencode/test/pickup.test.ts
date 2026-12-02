@@ -13,7 +13,7 @@ import { traced } from "./golden/trace.ts";
 const classifyCloserWork = traced("classifyCloserWork", realClassifyCloserWork);
 
 import { makeIssueApi } from "./fakes/forge.ts";
-import { makeComment, makeIssue, makeIssueJob, makePR, makeRepo, makeUser } from "./fixtures.ts";
+import { makeComment, makeIssueJob, makePR, makeRepo, makeUser } from "./fixtures.ts";
 
 const repo = makeRepo();
 

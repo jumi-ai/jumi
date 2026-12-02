@@ -22,11 +22,7 @@ function ciRefreshKey(baseSha: string, checkName: string): string {
   return `${baseSha.toLowerCase()}:${checkName}`;
 }
 
-export function isCiRefreshSpent(
-  state: { ciRefreshes?: CiRefreshRecord[] },
-  baseSha: string,
-  checkName: string
-): boolean {
+function isCiRefreshSpent(state: { ciRefreshes?: CiRefreshRecord[] }, baseSha: string, checkName: string): boolean {
   return (state.ciRefreshes ?? []).some(
     (entry) => entry.baseSha === baseSha.toLowerCase() && entry.checkName === checkName
   );

@@ -77,7 +77,6 @@ describe("withLedgerRunUsage", () => {
   });
 
   test("a run with no usage still records exit class and duration", async () => {
-    const store = new MemoryReviewJobStore();
     const recorded: NewRunUsageRow[] = [];
     setActiveRunUsageRecording({
       context: { jobId: 7, jobKey: "implement:o/r#1", kind: "implement" },

@@ -31,10 +31,6 @@ async function validLoad(content: string) {
   return loadRepoSettings(api, "owner", "repo", "main");
 }
 
-function okScript(output = "ok"): RepoVerifyRunScript {
-  return async () => ({ status: "ok", exitCode: 0, output, durationMs: 1 });
-}
-
 describe("verify settings", () => {
   test("absent verify means today's behaviour", async () => {
     const load = await validLoad("automerge: true\n");

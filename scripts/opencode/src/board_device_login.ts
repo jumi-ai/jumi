@@ -27,7 +27,6 @@ import { errorMessage } from "./util/error.ts";
  */
 
 const DEVICE_LOGIN_ORDINAL_PORT = 3010;
-const DEVICE_LOGIN_PROVIDER = "xai";
 const DEVICE_LOGIN_PROVIDER_XAI = "xai";
 const DEVICE_LOGIN_PROVIDER_CODEX = "codex";
 type DeviceLoginProviderName = typeof DEVICE_LOGIN_PROVIDER_XAI | typeof DEVICE_LOGIN_PROVIDER_CODEX;
@@ -200,20 +199,6 @@ export function sanitizeDeviceLoginStatus(
     if (reason) status.loginDeadReason = reason;
   }
   return status;
-}
-
-function deviceLoginOrdinalUnavailable(ordinal: string, role: "engine" | "worker" | "control"): DeviceLoginBoardStatus {
-  return {
-    ordinal,
-    role,
-    hasXaiRunner: false,
-    hasCodexRunner: false,
-    authPresent: false,
-    codexAuthPresent: false,
-    leased: false,
-    state: "error",
-    available: false,
-  };
 }
 
 function forwardedHeaders(request: Request): Record<string, string> {

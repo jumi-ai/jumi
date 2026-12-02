@@ -42,7 +42,6 @@ export const ORDINAL_DEVICE_LOGIN_PORT = 3010;
 const XAI_PROVIDER = "xai";
 const CODEX_PROVIDER = "codex";
 export type DeviceLoginProvider = typeof XAI_PROVIDER | typeof CODEX_PROVIDER;
-const DEVICE_LOGIN_PROVIDERS: readonly DeviceLoginProvider[] = [XAI_PROVIDER, CODEX_PROVIDER];
 export const SUPERGROK_SUBSCRIPTION_METHOD = "SuperGrok Subscription";
 export const OPENCODE_DEVICE_LOGIN_CMD = [
   "opencode",

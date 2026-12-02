@@ -25,13 +25,7 @@ import {
 import { claudeTracingEnv, claudeTracingPluginDir } from "./claude_tracing.ts";
 import { ClaudeStreamParser } from "./claude_usage.ts";
 import { observeEngineRun } from "./control_metrics.ts";
-import {
-  type Engine,
-  EngineFailedError,
-  type EngineResult,
-  type EngineRunOptions,
-  redactEngineText,
-} from "./engine.ts";
+import { EngineFailedError, type EngineResult, type EngineRunOptions, redactEngineText } from "./engine.ts";
 import {
   CHILD_SCRATCH_DIR,
   childScratchDir,
@@ -828,5 +822,3 @@ export async function runClaude(opts: EngineRunOptions): Promise<EngineResult> {
     if (ownsOutsideTemp) await rm(tempRoot, { recursive: true, force: true }).catch(() => undefined);
   }
 }
-
-const claudeEngine: Engine = runClaude;

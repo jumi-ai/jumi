@@ -393,7 +393,7 @@ export async function rememberMaintainerWaitBestEffort(
 }
 
 /** Best-effort clear of both the sit row and its explicit PR identity. Never throws. */
-export async function clearMaintainerWaitBestEffort(
+async function clearMaintainerWaitBestEffort(
   sits: MaintainerWaitSink | undefined,
   owner: string,
   repo: string,

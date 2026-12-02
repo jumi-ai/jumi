@@ -18,13 +18,7 @@
 
 import { logDiagnostic } from "./diagnostics.ts";
 import { isPiHarnessMode } from "./harness_mode.ts";
-import {
-  isOwnerFileUnreadableError,
-  loadRepoSettings,
-  markOwnerFileUnreadable,
-  ownerUnreadableError,
-  type RepoSettingsFileApi,
-} from "./repo_settings_owner.ts";
+import { isOwnerFileUnreadableError, loadRepoSettings, type RepoSettingsFileApi } from "./repo_settings_owner.ts";
 import { REPO_SETTINGS_PATH, type RepoSettingsLoad } from "./repo_settings_registry.ts";
 import {
   type CiGateWait,
@@ -207,11 +201,6 @@ export function setupForKind(load: RepoSettingsLoad, kind: string): RepoSetup | 
   return load.setup;
 }
 
-/** Whether this job kind runs the repository setup. */
-function setupAppliesToKind(load: RepoSettingsLoad, kind: string): boolean {
-  return setupForKind(load, kind) !== undefined;
-}
-
 /**
  * Effective setup timeout for one setup. Missing setup runs nothing; the
  * caller checks `setupForKind` first. A value above the deployer maximum
@@ -375,32 +364,6 @@ export function effectiveReviewBudget(
 }
 
 /**
- * Load the default-branch settings file and resolve the effective review
- * budget. Missing, invalid, or unreadable files fall back to the deployment
- * values. Never throws.
- */
-async function loadEffectiveReviewBudget(
-  api: RepoSettingsFileApi,
-  owner: string,
-  repo: string,
-  defaultBranch: string,
-  deployment: { maxFiles: number; maxFilesMax: number; maxPatchBytes: number; maxPatchBytesMax: number },
-  log?: (message: string) => void
-): Promise<EffectiveReviewBudget> {
-  const fallback: EffectiveReviewBudget = { maxFiles: deployment.maxFiles, maxPatchBytes: deployment.maxPatchBytes };
-  if (!defaultBranch.trim()) return fallback;
-  try {
-    const settings = await loadRepoSettings(api, owner, repo, defaultBranch);
-    if (settings.state !== "valid") return fallback;
-    return effectiveReviewBudget(settings, deployment);
-  } catch (err) {
-    log?.(`review budget settings unreadable for ${owner}/${repo}@${defaultBranch}: ${errorMessage(err)}`);
-    if (isOwnerFileUnreadableError(err)) throw err;
-    return fallback;
-  }
-}
-
-/**
  * Effective 💡 suggestion cap for a repository. `MAX_SUGGESTION_FINDINGS` in
  * `verdict.ts` stays the ceiling: a higher file value applies as the ceiling.
  * Missing or invalid files run with the ceiling.
@@ -408,30 +371,6 @@ async function loadEffectiveReviewBudget(
 export function effectiveSuggestionCap(load: RepoSettingsLoad, ceiling: number): number {
   if (load.state !== "valid" || load.maxSuggestions === undefined) return ceiling;
   return Math.min(load.maxSuggestions, ceiling);
-}
-
-/**
- * Load the default-branch settings file and resolve the effective 💡 cap.
- * Missing, invalid, or unreadable files fall back to the ceiling. Never throws.
- */
-async function loadEffectiveSuggestionCap(
-  api: RepoSettingsFileApi,
-  owner: string,
-  repo: string,
-  defaultBranch: string,
-  ceiling: number,
-  log?: (message: string) => void
-): Promise<number> {
-  if (!defaultBranch.trim()) return ceiling;
-  try {
-    const settings = await loadRepoSettings(api, owner, repo, defaultBranch);
-    if (settings.state !== "valid") return ceiling;
-    return effectiveSuggestionCap(settings, ceiling);
-  } catch (err) {
-    log?.(`suggestion settings unreadable for ${owner}/${repo}@${defaultBranch}: ${errorMessage(err)}`);
-    if (isOwnerFileUnreadableError(err)) throw err;
-    return ceiling;
-  }
 }
 
 /**
@@ -673,48 +612,6 @@ export function isMaintainerQuestionsHoldEnabled(load: RepoSettingsLoad | undefi
   if (!load) return true;
   if (load.state !== "valid") return true;
   return load.maintainerQuestionsHoldMerge !== false;
-}
-
-interface RepoFollowupPolicy {
-  followupOnSuggestions: boolean;
-  followupOnRisks: boolean;
-  maxFollowupRounds: number;
-  maxConflictRounds: number;
-}
-
-/**
- * Load the follow-up policy from the default branch. Fail-open: missing,
- * invalid, unreadable, or no file API behaves as today (deployment caps,
- * suggestions on) and never throws. Callers that need fail-closed (auto-
- * merge) keep using `loadRepoSettings` directly.
- */
-async function loadRepoFollowupPolicy(
-  api: RepoSettingsFileApi,
-  owner: string,
-  repo: string,
-  defaultBranch: string,
-  deployment: { maxFollowupRounds: number; maxConflictRounds: number },
-  log?: (message: string) => void
-): Promise<RepoFollowupPolicy> {
-  const fallback: RepoFollowupPolicy = {
-    followupOnSuggestions: true,
-    followupOnRisks: true,
-    maxFollowupRounds: deployment.maxFollowupRounds,
-    maxConflictRounds: deployment.maxConflictRounds,
-  };
-  try {
-    const load = await loadRepoSettings(api, owner, repo, defaultBranch);
-    return {
-      followupOnSuggestions: isSuggestionFollowupEnabled(load),
-      followupOnRisks: isRiskFollowupEnabled(load),
-      maxFollowupRounds: effectiveFollowupRounds(deployment.maxFollowupRounds, load),
-      maxConflictRounds: effectiveConflictRounds(deployment.maxConflictRounds, load),
-    };
-  } catch (err) {
-    log?.(`follow-up settings unreadable for ${owner}/${repo}@${defaultBranch}: ${errorMessage(err)}`);
-    if (isOwnerFileUnreadableError(err)) throw err;
-    return fallback;
-  }
 }
 
 /**

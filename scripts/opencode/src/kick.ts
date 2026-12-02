@@ -56,7 +56,6 @@ export function isImplementKickId(kick: string | null | undefined): boolean {
  * is the wake. Distinct from the implement retry, which only retries a
  * no-changes implement and refuses a succeeded implement.
  */
-const STUCK_KICK_ID = "stuck";
 
 /** Accepted aliases for the stuck-latch kick. The board sends STUCK_KICK_ID. */
 export const STUCK_KICK_ALIASES: ReadonlySet<string> = new Set(["stuck", "follow-up", "followup", "stuck-latch"]);
@@ -84,19 +83,6 @@ export interface KickRequest extends KickItem {
   kick: string;
   /** Idempotency key from header or body. Empty means no dedupe. */
   idempotencyKey: string;
-}
-
-type KickRejectCode = "bad-request" | "not-found" | "stale-kick" | "conflict" | "not-kickable";
-
-interface KickNotKickable {
-  kickable: false;
-  code: KickRejectCode;
-  /** Why there is no kick. A new commit would fail the same way for auth/forge. */
-  why: string;
-}
-
-interface Kickable {
-  kickable: true;
 }
 
 const STATUS_DESCRIPTION_RE =

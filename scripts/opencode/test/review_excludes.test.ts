@@ -1,11 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { buildPROpenedPrompt } from "../src/prompt.ts";
 import { publishReviewResult, type ReviewApi, reviewPullRequest } from "../src/review.ts";
 import { makeReviewApi } from "./fakes/forge.ts";
-import { makeComment, makeFile, makePR, makeRepo } from "./fixtures.ts";
+import { makeFile, makePR, makeRepo } from "./fixtures.ts";
 import { frozenGit } from "./harness/git.ts";
 import { withWorkspace } from "./harness/temp.ts";
 

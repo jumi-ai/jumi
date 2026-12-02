@@ -1,15 +1,14 @@
 /**
- * Router-identical required-owner resolution for worker/review denial (#1028).
+ * Router-identical required-owner resolution for worker/review denial (#1028, #1123).
  *
  * Split from `owner_denial.ts` for the file-size ratchet: a required owner
- * is an owner listed in `JUMI_CONFIG_REQUIRED_OWNERS` **or** served via the
- * deployment allowlist. The admission/automerge gate
- * (`resolveOwnerGateRequired` in `owner_gate.ts`) resolves it as: an explicit
- * `ownerRequired` wins, otherwise an explicit `ownerPolicy` (deployment
- * allowlist) decides, otherwise the `JUMI_CONFIG_REQUIRED_OWNERS` list
- * decides. Worker/review denial resolves the same way so a missing owner
- * file for an allowlisted-but-not-env-listed owner denies worker and review
- * runs exactly as it denies admission and automerge.
+ * is an owner listed in `JUMI_CONFIG_REQUIRED_OWNERS` only. Being served
+ * via the deployment allowlist never makes an owner required on its own.
+ * The admission/automerge gate (`resolveOwnerGateRequired` in
+ * `owner_gate.ts`) resolves it as: an explicit `ownerRequired` wins,
+ * otherwise the `JUMI_CONFIG_REQUIRED_OWNERS` list decides. Worker/review
+ * denial resolves the same way so a missing owner file for a
+ * non-env-listed owner changes nothing everywhere.
  */
 
 import { isOwnerRequired, normalizeRequiredOwners, type OwnerPolicy, parseRequiredOwners } from "./owner_required.ts";
@@ -24,13 +23,19 @@ export type OwnerRequiredOwners =
 
 /**
  * Router-identical required context for worker/review denial.
- * An explicit `ownerRequired` wins; otherwise `ownerPolicy` (deployment
- * allowlist) wins; otherwise the required-owners list decides.
+ * An explicit `ownerRequired` wins; otherwise the required-owners list
+ * (`JUMI_CONFIG_REQUIRED_OWNERS`) decides. The deployment allowlist never
+ * decides: `ownerPolicy` is a legacy threaded field and is ignored for the
+ * required-owner decision.
  */
 export interface OwnerDenialGate {
-  /** Explicit required flag; wins over every list (mirrors `resolveOwnerGateRequired`). */
+  /** Explicit required flag; wins over the required-owners list (mirrors `resolveOwnerGateRequired`). */
   ownerRequired?: boolean;
-  /** Deployment allowlist; wins over `JUMI_CONFIG_REQUIRED_OWNERS` (mirrors `resolveOwnerGateRequired`). */
+  /**
+   * Legacy deployment allowlist field. Ignored for the required-owner
+   * decision (required is `JUMI_CONFIG_REQUIRED_OWNERS` only). Kept so
+   * existing callers keep compiling; new code should not set it.
+   */
   ownerPolicy?: OwnerPolicy;
 }
 
@@ -50,18 +55,12 @@ function splitAllowlistEnv(value: string | undefined): string[] {
 }
 
 /**
- * Deployment allowlist policy derived from the environment: the same
- * `*_ALLOWED_ORGS` / `*_ALLOWED_REPOS` variables the deployment config
- * (`loadForgeBind` in `config.ts`) builds its `OwnerPolicy` from. Lets
- * queued worker/review jobs resolve the allowlist half of "required" even
- * when their options carry no explicit policy. Returns undefined when no
- * allowlist variable names anything (then the required-owners list decides).
+ * Legacy deployment allowlist policy derived from the environment.
  *
- * Mirrors `loadForgeBind` defaults: a non-GitHub deployment (Gitea is the
- * default when `FORGE` is unset, matching `parseForge`) serves `kirmanak`
- * when `GITEA_ALLOWED_ORGS` is unset or empty. The union across both forges
- * keeps the fallback fail-closed; the router's forge-specific policy is
- * always a subset, so every router-denied owner is denied here too.
+ * Kept for compatibility only: the allowlist never makes an owner required
+ * (required is `JUMI_CONFIG_REQUIRED_OWNERS` only), so this helper is no
+ * longer consulted by the required-owner decision. New code should not call
+ * it for gating.
  */
 export function ownerPolicyFromEnv(env: Record<string, string | undefined> = process.env): OwnerPolicy | undefined {
   const forge = (env.FORGE ?? "").trim().toLowerCase();
@@ -77,9 +76,9 @@ export function ownerPolicyFromEnv(env: Record<string, string | undefined> = pro
 }
 
 /**
- * Build the denial gate policy from a deployment config object (worker and
- * server wiring). Returns undefined when the deployment names no allowlist
- * (then the required-owners list decides, as before).
+ * Legacy helper: build a deployment allowlist policy from a deployment
+ * config object. Kept for compatibility; ignored by the required-owner
+ * decision.
  */
 export function ownerPolicyFromConfig(
   config: { allowedOrgs?: readonly string[]; allowedRepos?: readonly string[] } | undefined | null
@@ -92,9 +91,10 @@ export function ownerPolicyFromConfig(
 }
 
 /**
- * Spreadable owner-policy field for worker/server wiring (`...ownerPolicyField(config)`).
- * Emits `{ ownerPolicy }` from the deployment allowlist, or nothing when the
- * deployment names no allowlist (then the required-owners list decides).
+ * Legacy spreadable owner-policy field for worker/server wiring.
+ * Still emits `{ ownerPolicy }` from the deployment allowlist so existing
+ * callers keep threading it, but the value is ignored by the
+ * required-owner decision (required is `JUMI_CONFIG_REQUIRED_OWNERS` only).
  */
 export function ownerPolicyField(
   config: { allowedOrgs?: readonly string[]; allowedRepos?: readonly string[] } | undefined | null
@@ -104,13 +104,11 @@ export function ownerPolicyField(
 }
 
 /**
- * Whether a missing owner file denies: router-identical precedence (explicit
- * flag wins, then an explicitly threaded allowlist, mirroring
- * `resolveOwnerGateRequired`). Without an explicit gate the fallback is
- * fail-closed either way: the environment allowlist (including the Gitea
- * default) *or* the required-owners list names the owner, so queued
- * worker/review jobs without a threaded policy still stop for every
- * router-denied owner and for every explicitly listed one.
+ * Whether a missing owner file denies: an explicit `ownerRequired` flag
+ * wins where the caller supplies one, otherwise the
+ * `JUMI_CONFIG_REQUIRED_OWNERS` list decides. The deployment allowlist
+ * (explicit `gate.ownerPolicy` or the `*_ALLOWED_*` environment) never
+ * decides: allowlisted-but-not-env-listed owners are not required.
  */
 export function isMissingRequiredOwner(
   owner: string,
@@ -118,8 +116,8 @@ export function isMissingRequiredOwner(
   gate?: OwnerDenialGate | undefined | null
 ): boolean {
   if (gate?.ownerRequired !== undefined) return gate.ownerRequired;
-  if (gate?.ownerPolicy) return isOwnerRequired(owner, gate.ownerPolicy);
-  const envPolicy = ownerPolicyFromEnv();
-  if (envPolicy && isOwnerRequired(owner, envPolicy)) return true;
+  // Legacy `ownerPolicy` (explicit or environment-derived) is deliberately
+  // ignored: allowlists only decide which repositories the factory serves.
+  void gate?.ownerPolicy;
   return isOwnerRequired(owner, requiredSetFromGateOpt(requiredOwners));
 }

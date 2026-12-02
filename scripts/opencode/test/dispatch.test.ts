@@ -1,6 +1,5 @@
 import { beforeEach, describe, expect, test } from "bun:test";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { ControlConfig } from "../src/control_config.ts";
 import { loadControlConfig } from "../src/control_config.ts";
@@ -8,7 +7,6 @@ import {
   buildJobManifest,
   dispatchJobName,
   type K8sJobObject,
-  type K8sPodObject,
   k8sCreateJob,
   k8sDeleteJob,
   k8sListJobs,

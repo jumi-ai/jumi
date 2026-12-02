@@ -1,11 +1,10 @@
 import * as MW from "./maintainer_wait_store.ts";
 import { sitForOwnedReason } from "./pr_decision.ts";
 import { isHeadSettingsFailureReason } from "./repo_settings.ts";
-import { createBunSqlClient, type SqlClient, wrapSqlError } from "./sql_client.ts";
+import { type SqlClient, wrapSqlError } from "./sql_client.ts";
 import { errorMessage } from "./util/error.ts";
 
 export {
-  clearMaintainerWaitBestEffort,
   clearSettledMaintainerWaitBestEffort,
   MAINTAINER_WAITS_SCHEMA_SQL,
   rememberMaintainerWaitBestEffort,
@@ -518,12 +517,6 @@ export class PgRouterSitStore implements RouterSitStore {
   async listMaintainerWaits(): Promise<MW.MaintainerWaitRecord[]> {
     return MW.pgListMaintainerWaits(this.sql);
   }
-}
-
-async function createPgRouterSitStore(databaseUrl: string, sql?: SqlClient): Promise<PgRouterSitStore> {
-  const store = new PgRouterSitStore(sql ?? createBunSqlClient(databaseUrl));
-  await store.migrate();
-  return store;
 }
 
 /** Best-effort sit remember for background paths (engine/worker/handover). Webhook paths fail closed instead. */
