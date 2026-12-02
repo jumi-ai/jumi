@@ -486,6 +486,26 @@ describe("allowlisted owner without an owner file", () => {
     });
     expect(star.state).toBe("missing");
     expect(isOwnerDenied(star)).toBe(false);
+    // Fail-closed as shipped: invalid or unreadable still denies for the
+    // same non-listed owner, allowlist or not.
+    const invalidApi = () =>
+      ({
+        getRepo: async () => ({ default_branch: "main" }),
+        getRepoFile: async () => ({ found: true, content: "bad-key: 1\n" }),
+      }) as never;
+    const invalid = await loadOwnerState(invalidApi(), "o", undefined, [], { ownerPolicy: allowlist });
+    expect(invalid.state).toBe("invalid");
+    expect(isOwnerDenied(invalid)).toBe(true);
+    const unreadableApi = () =>
+      ({
+        getRepo: async () => ({ default_branch: "main" }),
+        getRepoFile: async () => {
+          throw new Error("Gitea API GET https://example/api \u2192 500: boom");
+        },
+      }) as never;
+    const unreadable = await loadOwnerState(unreadableApi(), "o", undefined, [], { ownerPolicy: allowlist });
+    expect(unreadable.state).toBe("unreadable");
+    expect(isOwnerDenied(unreadable)).toBe(true);
   });
   test("missing file denies when the env list names the owner, allowlist or not", async () => {
     const load = await loadOwnerState(missingApi(), "o", undefined, ["o"], { ownerPolicy: allowlist });
@@ -611,6 +631,19 @@ describe("allowlisted owner without an owner file", () => {
       ownerPolicy: otherAllowlist,
     });
     expect(deniedOther).toBeUndefined();
+  });
+  test("follow-up and conflict allow a missing file for an allowlisted-but-not-env-listed owner", async () => {
+    // Same shared worker denial backs implement, follow-up and conflict:
+    // allowlisted-but-not-env-listed means missing changes nothing on every
+    // worker path, while the env listing still denies (#1123 counterexample).
+    const { resolveOwnerWorkerDenial } = await import("../src/owner_denial.ts");
+    for (const policy of [allowlist, otherAllowlist]) {
+      expect(await resolveOwnerWorkerDenial(missingApi(), "o", () => undefined, [], { ownerPolicy: policy })).toBeUndefined();
+      expect(await resolveOwnerWorkerDenial(missingApi(), "o", () => undefined, [], { ownerPolicy: policy })).toBeUndefined();
+    }
+    expect(await resolveOwnerWorkerDenial(missingApi(), "o", () => undefined, ["o"], { ownerPolicy: allowlist })).toContain(
+      "o/.jumi/.jumi.yml"
+    );
   });
   test("implement allows a default-allowlisted owner with no env listing: no denial", async () => {
     // Gitea deployments serve kirmanak out of the box (loadForgeBind

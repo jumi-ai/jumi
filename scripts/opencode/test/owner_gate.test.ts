@@ -828,6 +828,12 @@ describe("owner settings denial (#1028)", () => {
       expect(admitted.admitted).toBe(true);
       expect(queue.jobs.length).toBe(1);
       expect(fake.notes).toEqual([]);
+      // Automerge behaves the same way: missing for a non-required owner
+      // never blocks a schedule.
+      expect(
+        decideOwnerAutomergeGate({ owner: "o", repo: "demo", load, required: false, files: [] }).denySchedule
+      ).toBe(false);
+      expect(decideOwnerAdmission("o", load, false).denied).toBe(false);
       // Same setup with the owner env-listed still denies.
       process.env.JUMI_CONFIG_REQUIRED_OWNERS = "o";
       expect(resolveOwnerGateRequired("o", undefined, { allowedOrgs: ["*", "o"], allowedRepos: [] })).toBe(true);
@@ -844,6 +850,10 @@ describe("owner settings denial (#1028)", () => {
       });
       expect(denied.admitted).toBe(false);
       expect(denied.deniedByOwner).toBe(true);
+      const deniedLoad = await loadOwnerSettings(fake2.api, "o");
+      expect(
+        decideOwnerAutomergeGate({ owner: "o", repo: "demo", load: deniedLoad, required: true, files: [] }).denySchedule
+      ).toBe(true);
     } finally {
       if (prev === undefined) delete process.env.JUMI_CONFIG_REQUIRED_OWNERS;
       else process.env.JUMI_CONFIG_REQUIRED_OWNERS = prev;
