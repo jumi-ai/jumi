@@ -678,6 +678,10 @@ describe("allowlisted owner without an owner file", () => {
     });
   });
   test("review allows a missing file for an allowlisted-but-not-env-listed owner", async () => {
+    // Hermetic: an explicit empty required-owners list isolates this test
+    // from `JUMI_CONFIG_REQUIRED_OWNERS` mutations in other test files
+    // running in the same process (bun shares process.env across files).
+    // No process.env touch here so this test never perturbs parallel files.
     await withWorkspace(async (workspace) => {
       let ran = 0;
       const { api } = reviewApiForOwner("missing", {});
@@ -694,6 +698,7 @@ describe("allowlisted owner without an owner file", () => {
         workspacePreparer: async () => undefined,
         logger: () => undefined,
         chain: chain() as never,
+        configRequiredOwners: [],
         ownerPolicy: allowlist,
         openCodeRunner: async () => {
           ran++;
