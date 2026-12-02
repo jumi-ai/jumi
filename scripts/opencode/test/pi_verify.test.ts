@@ -11,6 +11,7 @@ import type { IssueApi } from "../src/ports.ts";
 import { MemoryReviewJobStore } from "../src/review_jobs.ts";
 import { processWorkerTick } from "../src/worker.ts";
 import { makeIssueJob, makeWorkerConfig } from "./fixtures.ts";
+import { withEnv } from "./harness/env.ts";
 import { withTempDirs } from "./harness/temp.ts";
 
 const GO_ENDPOINT = "https://opencode.ai/zen/go/v1";
@@ -211,14 +212,10 @@ function loopbackSeams(steps: ScriptStep[], onDeps?: () => void): PiJobSeams {
   };
 }
 
-const UNSANDBOXED_ENV = "JUMI_ALLOW_UNSANDBOXED_REVIEWS";
-const ORIGINAL_UNSANDBOXED = process.env[UNSANDBOXED_ENV];
-function allowUnsandboxed(): void {
-  process.env[UNSANDBOXED_ENV] = "1";
-}
+let restoreUnsandboxed: (() => void) | undefined;
 afterEach(() => {
-  if (ORIGINAL_UNSANDBOXED === undefined) delete process.env[UNSANDBOXED_ENV];
-  else process.env[UNSANDBOXED_ENV] = ORIGINAL_UNSANDBOXED;
+  restoreUnsandboxed?.();
+  restoreUnsandboxed = undefined;
 });
 
 function git(cwd: string, args: string[]): void {
@@ -276,7 +273,7 @@ function verifyApi(verifyYml: string | undefined, extra: Record<string, unknown>
 
 describe("pi verify before push", () => {
   test("implement fail-then-pass resumes the same session and pushes the verified fix", async () => {
-    allowUnsandboxed();
+    restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
     await withTempDirs(
       ["jumi-pi-vhome-", "jumi-pi-vwork-", "jumi-pi-vbare-", "jumi-pi-vseed-"],
       async (home, work, bare, seed) => {
@@ -341,7 +338,7 @@ describe("pi verify before push", () => {
   });
 
   test("implement passing check does not resume and deployment attempts cap is respected", async () => {
-    allowUnsandboxed();
+    restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
     await withTempDirs(
       ["jumi-pi-vhome-", "jumi-pi-vwork-", "jumi-pi-vbare-", "jumi-pi-vseed-"],
       async (home, work, bare, seed) => {
@@ -398,7 +395,7 @@ describe("pi verify before push", () => {
   });
 
   test("implement exhausted failures publish once with the failure reported", async () => {
-    allowUnsandboxed();
+    restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
     await withTempDirs(
       ["jumi-pi-vhome-", "jumi-pi-vwork-", "jumi-pi-vbare-", "jumi-pi-vseed-"],
       async (home, work, bare, seed) => {
@@ -454,7 +451,7 @@ describe("pi verify before push", () => {
       { status: "timeout" as const, exitCode: null, output: "hung", durationMs: 5 },
       { status: "failed" as const, exitCode: 127, output: "sh: command not found", durationMs: 1 },
     ]) {
-      allowUnsandboxed();
+      restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
       await withTempDirs(
         ["jumi-pi-vhome-", "jumi-pi-vwork-", "jumi-pi-vbare-", "jumi-pi-vseed-"],
         async (home, work, bare, seed) => {
@@ -512,7 +509,7 @@ describe("pi verify before push", () => {
   });
 
   test("verify process cannot see forge or model credentials", async () => {
-    allowUnsandboxed();
+    restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
     await withTempDirs(
       ["jumi-pi-vhome-", "jumi-pi-vwork-", "jumi-pi-vbare-", "jumi-pi-vseed-"],
       async (home, work, bare, seed) => {
@@ -575,7 +572,7 @@ describe("pi verify before push", () => {
 
   test("absent or disabled verify leaves publication unchanged", async () => {
     for (const mode of ["absent", "disabled"] as const) {
-      allowUnsandboxed();
+      restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
       await withTempDirs(
         ["jumi-pi-vhome-", "jumi-pi-vwork-", "jumi-pi-vbare-", "jumi-pi-vseed-"],
         async (home, work, bare, seed) => {
@@ -633,7 +630,7 @@ describe("pi verify before push", () => {
   });
 
   test("no-changes path does not run verify and kinds narrow the run", async () => {
-    allowUnsandboxed();
+    restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
     // No-changes with a configured check: verify never runs.
     await withTempDirs(
       ["jumi-pi-vhome-", "jumi-pi-vwork-", "jumi-pi-vbare-", "jumi-pi-vseed-"],
@@ -724,7 +721,7 @@ describe("pi verify before push", () => {
   });
 
   test("model-driven follow-up runs verify before push and reports the fix", async () => {
-    allowUnsandboxed();
+    restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
     await withTempDirs(
       ["jumi-pi-vhome-", "jumi-pi-vwork-", "jumi-pi-vbare-", "jumi-pi-vseed-"],
       async (home, work, bare, seed) => {

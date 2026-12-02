@@ -8,6 +8,7 @@ import { type PiJobSeams, runPiReviewJob, runPiWorkerJob } from "../src/pi_jobs.
 import type { PiProfileCatalog } from "../src/pi_profiles.ts";
 import { MemoryProvenanceStore } from "../src/provenance.ts";
 import { makeFile } from "./fixtures.ts";
+import { withEnv } from "./harness/env.ts";
 import { withTempDirs } from "./harness/temp.ts";
 
 const ZEN = "https://opencode.ai/zen/v1";
@@ -195,16 +196,10 @@ async function makeLoopback(steps: ScriptStep[]) {
   return { runtime, model };
 }
 
-const UNSANDBOXED = "JUMI_ALLOW_UNSANDBOXED_REVIEWS";
-let saved: string | undefined;
-function allowUnsandboxed() {
-  saved = process.env[UNSANDBOXED];
-  process.env[UNSANDBOXED] = "1";
-}
+let restoreUnsandboxed: (() => void) | undefined;
 afterEach(() => {
-  if (saved === undefined) delete process.env[UNSANDBOXED];
-  else process.env[UNSANDBOXED] = saved;
-  saved = undefined;
+  restoreUnsandboxed?.();
+  restoreUnsandboxed = undefined;
 });
 
 function reviewApi(headSha = "headsha") {
@@ -277,7 +272,7 @@ async function seedKnown(provenance: MemoryProvenanceStore, headSha: string, typ
 
 describe("pi writer/reviewer routing production path", () => {
   test("disabled mode keeps allowlist order and legacy behavior", async () => {
-    allowUnsandboxed();
+    restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
     await withTempDirs(["jumi-pi-route-"], async (workdir) => {
       const checkout = join(workdir!, "checkout");
       const provenance = new MemoryProvenanceStore();
@@ -311,7 +306,7 @@ describe("pi writer/reviewer routing production path", () => {
   });
 
   test("enabled review prefers non-writer family (both pairings)", async () => {
-    allowUnsandboxed();
+    restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
     for (const [writer, expected] of [
       ["alpha", "route-b"],
       ["beta", "route-a"],
@@ -353,7 +348,7 @@ describe("pi writer/reviewer routing production path", () => {
   });
 
   test("mixed writers fall back within the approved chain with disclosure", async () => {
-    allowUnsandboxed();
+    restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
     await withTempDirs(["jumi-pi-route-"], async (workdir) => {
       const checkout = join(workdir!, "checkout");
       const provenance = new MemoryProvenanceStore();
@@ -417,7 +412,7 @@ describe("pi writer/reviewer routing production path", () => {
   });
 
   test("unknown and pending provenance use ordinary chain without refusal or disclosure", async () => {
-    allowUnsandboxed();
+    restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
     for (const mode of ["unknown", "pending"] as const) {
       await withTempDirs(["jumi-pi-route-"], async (workdir) => {
         const checkout = join(workdir!, "checkout");
@@ -469,7 +464,7 @@ describe("pi writer/reviewer routing production path", () => {
   });
 
   test("preferred reviewer quota falls back to writer with correct disclosure on the verdict", async () => {
-    allowUnsandboxed();
+    restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
     await withTempDirs(["jumi-pi-route-"], async (workdir) => {
       const checkout = join(workdir!, "checkout");
       const provenance = new MemoryProvenanceStore();
@@ -515,7 +510,7 @@ describe("pi writer/reviewer routing production path", () => {
   });
 
   test("repo narrowing is a ceiling and worker stickiness prefers the writer", async () => {
-    allowUnsandboxed();
+    restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
     await withTempDirs(["jumi-pi-work-"], async (workdir) => {
       const provenance = new MemoryProvenanceStore();
       await seedKnown(provenance, "abc123", "beta", "m2");
@@ -609,7 +604,7 @@ describe("pi writer/reviewer routing production path", () => {
   });
 
   test("implement random start is controlled and stable across retries", async () => {
-    allowUnsandboxed();
+    restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
     await withTempDirs(["jumi-pi-work-", "jumi-pi-work2-"], async (workdir, workdir2) => {
       const work = join(workdir!, "work");
       const workRetry = join(workdir2!, "work");

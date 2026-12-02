@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { realpathSync } from "node:fs";
 import { chmod, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
@@ -49,6 +49,7 @@ import {
   writeCodexReviewShellHooks,
   writeOpenCodeReviewShellPlugin,
 } from "../src/review_sandbox.ts";
+import { withEnv } from "./harness/env.ts";
 import { withTempDirs, withWorkspace } from "./harness/temp.ts";
 
 const originalWrapper = process.env[REVIEW_SANDBOX_WRAPPER_ENV];
@@ -302,13 +303,15 @@ describe("resolveReviewSpawnSandbox", () => {
     expect(logs.some((line) => line.includes("UNSANDBOXED"))).toBe(true);
   });
 
-  test("a missing wrapper fails the review spawn closed with the remediation", () => {
-    setReviewSandboxProbeForTests(undefined);
-    expect(() =>
-      resolveReviewSpawnSandbox(reviewOpts("/w"), ["agy", "-p"], { PATH: "x" }, () => undefined, {
-        [REVIEW_SANDBOX_WRAPPER_ENV]: "/nonexistent/review_sandbox.py",
-      })
-    ).toThrow(/review spawn refused: Landlock sandbox unavailable.*JUMI_ALLOW_UNSANDBOXED_REVIEWS/s);
+  test("a missing wrapper fails the review spawn closed with the remediation", async () => {
+    await withEnv({ [ALLOW_UNSANDBOXED_REVIEWS_ENV]: undefined }, async () => {
+      setReviewSandboxProbeForTests(undefined);
+      expect(() =>
+        resolveReviewSpawnSandbox(reviewOpts("/w"), ["agy", "-p"], { PATH: "x" }, () => undefined, {
+          [REVIEW_SANDBOX_WRAPPER_ENV]: "/nonexistent/review_sandbox.py",
+        })
+      ).toThrow(/review spawn refused: Landlock sandbox unavailable.*JUMI_ALLOW_UNSANDBOXED_REVIEWS/s);
+    });
   });
 
   test("an available sandbox leaves the agent unsandboxed: shells are wrapped via hooks", () => {
@@ -796,6 +799,14 @@ describe("review plugin first-init guard (jumi#831)", () => {
 });
 
 describe("review sandbox red-team (real wrapper)", () => {
+  let restoreSandboxEnv: (() => void) | undefined;
+  beforeEach(() => {
+    restoreSandboxEnv = withEnv({ [ALLOW_UNSANDBOXED_REVIEWS_ENV]: undefined });
+  });
+  afterEach(() => {
+    restoreSandboxEnv?.();
+    restoreSandboxEnv = undefined;
+  });
   test("pull code cannot reach the harness or secrets, but tests still run", async () => {
     const live = checkReviewSandbox();
     if (!live.available) {
@@ -893,6 +904,14 @@ describe("review sandbox red-team (real wrapper)", () => {
 });
 
 describe("review engine sandbox wiring", () => {
+  let restoreSandboxEnv: (() => void) | undefined;
+  beforeEach(() => {
+    restoreSandboxEnv = withEnv({ [ALLOW_UNSANDBOXED_REVIEWS_ENV]: undefined });
+  });
+  afterEach(() => {
+    restoreSandboxEnv?.();
+    restoreSandboxEnv = undefined;
+  });
   test("every engine refuses a review spawn when Landlock is unavailable", async () => {
     await withTempDirs(["jumi-tmp-", "jumi-tmp-"], async (workdir, home) => {
       const refuse = { available: false as const, reason: "unit-test probe says no Landlock" };
@@ -1002,6 +1021,49 @@ exec "$@"
       await rm(workdir, { recursive: true, force: true });
       await rm(home, { recursive: true, force: true });
     }
+  });
+});
+
+describe("fail-closed order independence (leak simulation)", () => {
+  let leakRestore: (() => void) | undefined;
+  beforeEach(() => {
+    leakRestore = withEnv({ [ALLOW_UNSANDBOXED_REVIEWS_ENV]: "1" });
+  });
+  afterEach(() => {
+    leakRestore?.();
+    leakRestore = undefined;
+  });
+  test("wiring still refuses the spawn when the switch leaked from an earlier file", async () => {
+    await withEnv({ [ALLOW_UNSANDBOXED_REVIEWS_ENV]: undefined }, async () => {
+      await withTempDirs(["jumi-tmp-", "jumi-tmp-"], async (workdir, home) => {
+        const refuse = { available: false as const, reason: "unit-test probe says no Landlock" };
+        setReviewSandboxProbeForTests(refuse);
+        const opts = {
+          prompt: "p",
+          model: "m",
+          workdir,
+          home,
+          sanitizeEnv: true as const,
+          extraEnv: { GIT_AUTH_HOST: "forge.example" },
+        };
+        const review = { kind: "review" as const, owner: "o", repo: "r" };
+        for (const run of [
+          () => runOpenCode({ ...opts, trace: review }),
+          () => runClaude({ ...opts, trace: review }),
+          () => runCodex({ ...opts, trace: review }),
+          () => runAgy({ ...opts, trace: review }),
+        ]) {
+          let caught: unknown;
+          try {
+            await run();
+          } catch (err) {
+            caught = err;
+          }
+          expect(caught).toBeInstanceOf(EngineFailedError);
+          expect((caught as EngineFailedError).message).toContain("review spawn refused");
+        }
+      });
+    });
   });
 });
 

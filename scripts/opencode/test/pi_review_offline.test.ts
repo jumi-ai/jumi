@@ -24,6 +24,7 @@ import {
 import { findReviewEnvViolations } from "../src/review_sandbox.ts";
 import { resolveReviewVerdictContract } from "../src/review_verdict_contract.ts";
 import { ReviewVerdictStore } from "../src/review_verdict_store.ts";
+import { withEnv } from "./harness/env.ts";
 
 type ScriptStep = { tool: string; args: Record<string, unknown> } | { text: string } | { fetch: string };
 
@@ -396,24 +397,28 @@ describe("pi offline structured review", () => {
   });
 
   test("missing shell sandbox fails closed", async () => {
-    expect(() => assertPiSandboxAvailable({ available: false, reason: "no landlock" }, {})).toThrow(EngineFailedError);
-    const workdir = await tempWorkdir();
-    try {
-      const { runtime, model } = await makeLoopback({ steps: [{ text: "done" }] });
-      await expect(
-        runPiReviewAttempt({
-          workdir,
-          prompt: "x",
-          store: changedStore(),
-          modelRuntime: runtime,
-          model,
-          sandboxProbe: { available: false, reason: "no landlock" },
-          timeoutMs: 15_000,
-        })
-      ).rejects.toBeInstanceOf(EngineFailedError);
-    } finally {
-      await rm(workdir, { recursive: true, force: true });
-    }
+    await withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: undefined }, async () => {
+      expect(() => assertPiSandboxAvailable({ available: false, reason: "no landlock" }, {})).toThrow(
+        EngineFailedError
+      );
+      const workdir = await tempWorkdir();
+      try {
+        const { runtime, model } = await makeLoopback({ steps: [{ text: "done" }] });
+        await expect(
+          runPiReviewAttempt({
+            workdir,
+            prompt: "x",
+            store: changedStore(),
+            modelRuntime: runtime,
+            model,
+            sandboxProbe: { available: false, reason: "no landlock" },
+            timeoutMs: 15_000,
+          })
+        ).rejects.toBeInstanceOf(EngineFailedError);
+      } finally {
+        await rm(workdir, { recursive: true, force: true });
+      }
+    });
   });
 
   test("missing verdict fails even when JUMI_REVIEW.md claims success", async () => {

@@ -8,6 +8,7 @@ import { makeReviewApi } from "../src/forge_fake.ts";
 import { type PiJobSeams, runPiReviewJob } from "../src/pi_jobs.ts";
 import type { ReviewApi } from "../src/ports.ts";
 import { selectReviewMdSections } from "../src/review_md.ts";
+import { withEnv } from "./harness/env.ts";
 
 const GO_ENDPOINT = "https://opencode.ai/zen/go/v1";
 
@@ -33,16 +34,10 @@ function piDeployment() {
 
 type ScriptStep = { tool: string; args: Record<string, unknown> } | { text: string };
 
-const UNSANDBOXED_ENV = "JUMI_ALLOW_UNSANDBOXED_REVIEWS";
-let savedUnsandboxed: string | undefined;
-function allowUnsandboxed(): void {
-  savedUnsandboxed = process.env[UNSANDBOXED_ENV];
-  process.env[UNSANDBOXED_ENV] = "1";
-}
+let restoreUnsandboxed: (() => void) | undefined;
 afterEach(() => {
-  if (savedUnsandboxed === undefined) delete process.env[UNSANDBOXED_ENV];
-  else process.env[UNSANDBOXED_ENV] = savedUnsandboxed;
-  savedUnsandboxed = undefined;
+  restoreUnsandboxed?.();
+  restoreUnsandboxed = undefined;
 });
 
 function git(cwd: string, args: string[]): void {
@@ -221,7 +216,7 @@ function buildBaseReviewMd(
 
 describe("pi review base-commit instructions", () => {
   test("exact base reaches the model past 8k of unrelated rules; tip/default/head do not; head edits change nothing", async () => {
-    allowUnsandboxed();
+    restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
     const globalBase = "GLOBAL-BASE-9f31ac";
     const matchingBase = "MATCHING-BASE-44d2e1";
     const fillerMarker = "FILLER-UNRELATED";
@@ -400,7 +395,7 @@ describe("pi review base-commit instructions", () => {
   });
 
   test("missing base rules review normally with no repo rules even when the head adds the file", async () => {
-    allowUnsandboxed();
+    restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
     const headAddedMarker = "HEAD-ADDED-RULE-ee55";
     const seed = await mkdtemp(join(tmpdir(), "jumi-pi-base-missing-"));
     try {
@@ -493,7 +488,7 @@ describe("pi review base-commit instructions", () => {
   });
 
   test("forge fallback at the same base SHA when the checkout has no git objects", async () => {
-    allowUnsandboxed();
+    restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
     const globalBase = "GLOBAL-BASE-fb001";
     const matchingBase = "MATCHING-BASE-fb002";
     const seed = await mkdtemp(join(tmpdir(), "jumi-pi-base-forge-"));

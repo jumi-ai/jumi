@@ -32,6 +32,7 @@ import { MemoryReviewJobStore } from "../src/review_jobs.ts";
 import { processEngineTick } from "../src/server.ts";
 import { processWorkerTick } from "../src/worker.ts";
 import { makeConfig, makeFile, makeIssueJob, makeJob, makeWorkerConfig } from "./fixtures.ts";
+import { withEnv } from "./harness/env.ts";
 import { withTempDirs } from "./harness/temp.ts";
 
 const GO_ENDPOINT = "https://opencode.ai/zen/go/v1";
@@ -232,16 +233,10 @@ function loopbackSeams(steps: ScriptStep[]): PiJobSeams {
   };
 }
 
-const UNSANDBOXED_ENV = "JUMI_ALLOW_UNSANDBOXED_REVIEWS";
-let savedUnsandboxed: string | undefined;
-function allowUnsandboxed(): void {
-  savedUnsandboxed = process.env[UNSANDBOXED_ENV];
-  process.env[UNSANDBOXED_ENV] = "1";
-}
+let restoreUnsandboxed: (() => void) | undefined;
 afterEach(() => {
-  if (savedUnsandboxed === undefined) delete process.env[UNSANDBOXED_ENV];
-  else process.env[UNSANDBOXED_ENV] = savedUnsandboxed;
-  savedUnsandboxed = undefined;
+  restoreUnsandboxed?.();
+  restoreUnsandboxed = undefined;
 });
 
 function git(cwd: string, args: string[], env?: Record<string, string>): void {
@@ -495,7 +490,7 @@ describe("pi scope and chain", () => {
 
 describe("pi review tick", () => {
   test("public repo runs the Pi session, publishes, stamps, and spawns no legacy runner", async () => {
-    allowUnsandboxed();
+    restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
     await withTempDirs(["jumi-pi-work-"], async (workdir) => {
       const checkout = join(workdir!, "checkout");
       await Bun.write(join(checkout, "src", "demo.ts"), "old\n");
@@ -564,7 +559,7 @@ describe("pi review tick", () => {
   });
 
   test("private repo is refused with a stamp, zero session calls, and no legacy spawn", async () => {
-    allowUnsandboxed();
+    restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
     await withTempDirs(["jumi-pi-work-"], async (workdir) => {
       const store = new MemoryReviewJobStore();
       await store.enqueue(makeJob());
@@ -618,7 +613,7 @@ describe("pi review tick", () => {
   });
 
   test("unreadable visibility fails closed into a private refusal", async () => {
-    allowUnsandboxed();
+    restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
     await withTempDirs(["jumi-pi-work-"], async (workdir) => {
       const store = new MemoryReviewJobStore();
       await store.enqueue(makeJob());
@@ -657,7 +652,7 @@ describe("pi review tick", () => {
   });
 
   test("loopback quota requeues with a quota stamp and no legacy fallback", async () => {
-    allowUnsandboxed();
+    restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
     await withTempDirs(["jumi-pi-work-"], async (workdir) => {
       const checkout = join(workdir!, "checkout");
       await Bun.write(join(checkout, "src", "demo.ts"), "old\n");
@@ -714,7 +709,7 @@ describe("pi review tick", () => {
   });
 
   test("loopback auth failure records an auth stamp and never falls back", async () => {
-    allowUnsandboxed();
+    restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
     await withTempDirs(["jumi-pi-work-"], async (workdir) => {
       const checkout = join(workdir!, "checkout");
       await Bun.write(join(checkout, "src", "demo.ts"), "old\n");
@@ -767,7 +762,7 @@ describe("pi review tick", () => {
   });
 
   test("loopback bare 429 retries on the infra ladder, never a quota hold", async () => {
-    allowUnsandboxed();
+    restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
     await withTempDirs(["jumi-pi-work-"], async (workdir) => {
       const checkout = join(workdir!, "checkout");
       await Bun.write(join(checkout, "src", "demo.ts"), "old\n");
@@ -828,7 +823,7 @@ describe("pi review tick", () => {
 
 describe("pi worker ticks", () => {
   test("implement completes on loopback with the parent pushing to the bare remote", async () => {
-    allowUnsandboxed();
+    restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
     await withTempDirs(
       ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
       async (home, work, bare, seed) => {
@@ -909,7 +904,7 @@ describe("pi worker ticks", () => {
   });
 
   test("follow-up records a stamp with no changes", async () => {
-    allowUnsandboxed();
+    restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
     await withTempDirs(
       ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
       async (home, work, bare, seed) => {
@@ -979,7 +974,7 @@ describe("pi worker ticks", () => {
   });
 
   test("pi conflict resolves a real divergent merge and pushes a merge commit", async () => {
-    allowUnsandboxed();
+    restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
     await withTempDirs(
       ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
       async (home, work, bare, seed) => {
@@ -1060,7 +1055,7 @@ describe("pi worker ticks", () => {
   });
 
   test("pi conflict with leftover markers pushes nothing and settles skipped", async () => {
-    allowUnsandboxed();
+    restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
     await withTempDirs(
       ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
       async (home, work, bare, seed) => {
@@ -1133,7 +1128,7 @@ describe("pi worker ticks", () => {
   });
 
   test("pi conflict on a clean fast-forwardable head settles up-to-date without a push or session", async () => {
-    allowUnsandboxed();
+    restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
     await withTempDirs(
       ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
       async (home, work, bare, seed) => {
@@ -1208,7 +1203,7 @@ describe("pi worker ticks", () => {
   });
 
   test("follow-up push applies set_pr_body to the pull request body", async () => {
-    allowUnsandboxed();
+    restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
     await withTempDirs(
       ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
       async (home, work, bare, seed) => {
@@ -1281,7 +1276,7 @@ describe("pi worker ticks", () => {
   });
 
   test("follow-up no-changes still applies set_pr_body without a push", async () => {
-    allowUnsandboxed();
+    restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
     await withTempDirs(
       ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
       async (home, work, bare, seed) => {
@@ -1353,7 +1348,7 @@ describe("pi worker ticks", () => {
   });
 
   test("conflict push applies set_pr_body to the pull request body", async () => {
-    allowUnsandboxed();
+    restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
     await withTempDirs(
       ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
       async (home, work, bare, seed) => {
@@ -1429,7 +1424,7 @@ describe("pi worker ticks", () => {
   });
 
   test("pi follow-up prompt carries the PR comment and inline bodies", async () => {
-    allowUnsandboxed();
+    restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
     await withTempDirs(
       ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
       async (home, work, bare, seed) => {
@@ -1531,7 +1526,7 @@ describe("pi worker ticks", () => {
   });
 
   test("pi follow-up prompt carries failing CI checks and the log tail", async () => {
-    allowUnsandboxed();
+    restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
     await withTempDirs(
       ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
       async (home, work, bare, seed) => {
@@ -1620,7 +1615,7 @@ describe("pi worker ticks", () => {
   });
 
   test("pi follow-up red CI reruns once and then reports stuck, never silent no-changes", async () => {
-    allowUnsandboxed();
+    restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
     await withTempDirs(
       ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
       async (home, work, bare, seed) => {
@@ -1723,7 +1718,7 @@ describe("pi worker ticks", () => {
   });
 
   test("pi follow-up snapshot failure on a red head never sits as silent no-changes", async () => {
-    allowUnsandboxed();
+    restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
     await withTempDirs(
       ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
       async (home, work, bare, seed) => {
@@ -1826,7 +1821,7 @@ describe("pi worker ticks", () => {
   });
 
   test("pi follow-up edit made in response to the comment is pushed", async () => {
-    allowUnsandboxed();
+    restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
     await withTempDirs(
       ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
       async (home, work, bare, seed) => {
@@ -1930,7 +1925,7 @@ describe("pi worker ticks", () => {
   });
 
   test("pi follow-up never commits the parent-written JUMI_FEEDBACK.md", async () => {
-    allowUnsandboxed();
+    restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
     await withTempDirs(
       ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
       async (home, work, bare, seed) => {
@@ -2102,7 +2097,7 @@ describe("pi worker ticks", () => {
   });
 
   test("private repo refuses without a session call and without legacy spawn", async () => {
-    allowUnsandboxed();
+    restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
     await withTempDirs(["jumi-pi-home-", "jumi-pi-work-"], async (home, work) => {
       const store = new MemoryReviewJobStore();
       await store.enqueueIssue(makeIssueJob());
@@ -2157,7 +2152,7 @@ describe("pi worker ticks", () => {
 
 describe("pi harness fence", () => {
   test("a never-attempted row is leased and run in pi mode for review and worker rows", async () => {
-    allowUnsandboxed();
+    restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
     await withTempDirs(["jumi-pi-home-", "jumi-pi-work-"], async (home, work) => {
       const checkout = join(work!, "checkout");
       await Bun.write(join(checkout, "src", "demo.ts"), "old\n");
@@ -2268,7 +2263,7 @@ describe("pi harness fence", () => {
 
 describe("pi one-shot job", () => {
   test("bun run src/job.ts runs a review row end to end in pi mode", async () => {
-    allowUnsandboxed();
+    restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
     await withTempDirs(["jumi-pi-home-", "jumi-pi-work-"], async (home, work) => {
       const checkout = join(work!, "checkout");
       await Bun.write(join(checkout, "src", "demo.ts"), "old\n");
@@ -2476,7 +2471,7 @@ describe("pi worker engine-scratch guard", () => {
 
   for (const kind of ["implement", "follow-up"] as const) {
     test(`${kind} with scratch writes pushes the edit without any .jumi-tmp path`, async () => {
-      allowUnsandboxed();
+      restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
       await withTempDirs(
         ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
         async (home, work, bare, seed) => {
@@ -2564,7 +2559,7 @@ describe("pi worker engine-scratch guard", () => {
   }
 
   test("scratch-only session settles no-changes with no push", async () => {
-    allowUnsandboxed();
+    restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
     await withTempDirs(
       ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
       async (home, work, bare, seed) => {
@@ -2620,7 +2615,7 @@ describe("pi worker engine-scratch guard", () => {
   });
 
   test("a head that already tracks .jumi-tmp refuses to push", async () => {
-    allowUnsandboxed();
+    restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
     await withTempDirs(
       ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
       async (home, work, bare, seed) => {

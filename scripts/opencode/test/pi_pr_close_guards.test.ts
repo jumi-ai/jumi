@@ -161,7 +161,7 @@ function loopbackSeams(steps: ScriptStep[]): PiJobSeams {
   };
 }
 
-const UNSANDBOXED_ENV = "JUMI_ALLOW_UNSANDBOXED_REVIEWS";
+import { withEnv } from "./harness/env.ts";
 
 function git(cwd: string, args: string[], env?: Record<string, string>): void {
   const proc = Bun.spawnSync(["git", ...args], {
@@ -389,8 +389,7 @@ describe("pi checkout close guards", () => {
 
 describe("pi publication close guards", () => {
   test("healthy open work still publishes to the bare remote", async () => {
-    process.env[UNSANDBOXED_ENV] = "1";
-    try {
+    await withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" }, async () => {
       await withTempDirs(
         ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
         async (home, work, bare, seed) => {
@@ -438,14 +437,11 @@ describe("pi publication close guards", () => {
           expect(row?.state).toBe("succeeded");
         }
       );
-    } finally {
-      delete process.env[UNSANDBOXED_ENV];
-    }
+    });
   });
 
   test("close between checkout and publication skips without pushing", async () => {
-    process.env[UNSANDBOXED_ENV] = "1";
-    try {
+    await withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" }, async () => {
       await withTempDirs(
         ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
         async (home, work, bare, seed) => {
@@ -497,14 +493,11 @@ describe("pi publication close guards", () => {
           expect(gitOut(bare!, ["rev-parse", "feature"])).toBe(before);
         }
       );
-    } finally {
-      delete process.env[UNSANDBOXED_ENV];
-    }
+    });
   });
 
   test("competing head between checkout and publication skips without overwriting", async () => {
-    process.env[UNSANDBOXED_ENV] = "1";
-    try {
+    await withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" }, async () => {
       await withTempDirs(
         ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
         async (home, work, bare, seed) => {
@@ -556,14 +549,11 @@ describe("pi publication close guards", () => {
           expect(gitOut(bare!, ["rev-parse", "feature"])).toBe(before);
         }
       );
-    } finally {
-      delete process.env[UNSANDBOXED_ENV];
-    }
+    });
   });
 
   test("branch deleted after checkout is not recreated", async () => {
-    process.env[UNSANDBOXED_ENV] = "1";
-    try {
+    await withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" }, async () => {
       await withTempDirs(
         ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
         async (home, work, bare, seed) => {
@@ -616,9 +606,7 @@ describe("pi publication close guards", () => {
           expect(refExists(bare!, "refs/heads/feature")).toBe(false);
         }
       );
-    } finally {
-      delete process.env[UNSANDBOXED_ENV];
-    }
+    });
   });
 
   test("a lease-guarded push fails instead of recreating a branch deleted in the gap", async () => {
@@ -704,8 +692,7 @@ describe("pi publication close guards", () => {
   });
 
   test("initial implementation still opens its first PR", async () => {
-    process.env[UNSANDBOXED_ENV] = "1";
-    try {
+    await withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" }, async () => {
       await withTempDirs(
         ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
         async (home, work, bare, seed) => {
@@ -751,8 +738,6 @@ describe("pi publication close guards", () => {
           expect(row?.state).toBe("succeeded");
         }
       );
-    } finally {
-      delete process.env[UNSANDBOXED_ENV];
-    }
+    });
   });
 });
