@@ -394,8 +394,7 @@ export async function checkAndCatchUpPiConflict(
   if (caughtUp.status !== "base-moved") return undefined;
   return settlePiConflictBaseMoved(settlement, {
     defaultBranch,
-    pinnedBaseSha:
-      (pinnedBaseSha ?? caughtUp.pinnedBaseSha ?? caughtUp.latestBaseSha ?? "").trim() || "unknown",
+    pinnedBaseSha: (pinnedBaseSha ?? caughtUp.pinnedBaseSha ?? caughtUp.latestBaseSha ?? "").trim() || "unknown",
     latestBaseSha: caughtUp.latestBaseSha,
     readFailed: caughtUp.readFailed === true,
   });
