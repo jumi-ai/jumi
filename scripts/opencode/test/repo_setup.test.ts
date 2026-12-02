@@ -39,12 +39,8 @@ const AUTH: GitAuth = { giteaUrl: "https://forge.example.test", username: "jumi"
 const NO_TOKEN_AUTH: GitAuth = { ...AUTH, token: "" };
 const GIT_ENV: Record<string, string | undefined> = { PATH: "/usr/bin" };
 
-const originalAllowSetup = process.env[ALLOW_UNSANDBOXED_REVIEWS_ENV];
-
 afterEach(() => {
   setReviewSandboxProbeForTests(undefined);
-  if (originalAllowSetup === undefined) delete process.env[ALLOW_UNSANDBOXED_REVIEWS_ENV];
-  else process.env[ALLOW_UNSANDBOXED_REVIEWS_ENV] = originalAllowSetup;
 });
 
 async function validLoad(content: string): Promise<RepoSettingsLoad> {

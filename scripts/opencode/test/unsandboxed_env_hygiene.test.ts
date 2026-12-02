@@ -12,6 +12,9 @@ const TARGET = "JUMI_ALLOW_UNSANDBOXED_REVIEWS";
  * - `process.env["JUMI_ALLOW_UNSANDBOXED_REVIEWS"] = ...` (either quote)
  * - `process.env[ALIAS] = ...` where `ALIAS` is a local
  *   `const|let|var ALIAS = "JUMI_ALLOW_UNSANDBOXED_REVIEWS"` in the same file.
+ * - `process.env[ALLOW_UNSANDBOXED_REVIEWS_ENV] = ...` (or any bracket
+ *   expression mentioning `ALLOW_UNSANDBOXED_REVIEWS` / `JUMI_ALLOW...` ,
+ *   e.g. an imported constant alias).
  * `withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" })` is not a direct
  * assignment and is never flagged. `delete process.env...` is not an
  * assignment and is never flagged.
@@ -29,6 +32,14 @@ export function findDirectUnsandboxedAssignments(source: string): string[] {
 
   const dotAssign = /process\.env\.JUMI_ALLOW_UNSANDBOXED_REVIEWS\s*=(?![=>])/;
   const literalBracketAssign = /process\.env\[\s*["']JUMI_ALLOW_UNSANDBOXED_REVIEWS["']\s*\]\s*=(?![=>])/;
+  // Imported (or otherwise out-of-file) constant alias, e.g.
+  // `process.env[ALLOW_UNSANDBOXED_REVIEWS_ENV] = ...`. The bracket expression
+  // mentions the switch name but is not a local string-literal declaration,
+  // so the local-alias pass above misses it. Generic `process.env[key]`
+  // helpers do not mention the name and stay unflagged; `delete` lines have
+  // no trailing `=` and stay unflagged.
+  const importedAliasAssign =
+    /process\.env\[\s*[^\]]*(?:JUMI_ALLOW_UNSANDBOXED_REVIEWS|ALLOW_UNSANDBOXED_REVIEWS)[^\]]*\]\s*=(?![=>])/;
   const aliasAssigns = [...aliasNames].map((name) => ({
     name,
     re: new RegExp(`process\\.env\\[\\s*${name}\\s*\\]\\s*=(?![=>])`),
@@ -36,7 +47,9 @@ export function findDirectUnsandboxedAssignments(source: string): string[] {
 
   lines.forEach((line, idx) => {
     if (dotAssign.test(line)) hits.push(`${idx + 1}: direct process.env.${TARGET} assignment`);
-    if (literalBracketAssign.test(line)) hits.push(`${idx + 1}: direct process.env["${TARGET}"] assignment`);
+    else if (literalBracketAssign.test(line)) hits.push(`${idx + 1}: direct process.env["${TARGET}"] assignment`);
+    else if (importedAliasAssign.test(line))
+      hits.push(`${idx + 1}: direct process.env[...] assignment mentioning ${TARGET}`);
     for (const { name, re } of aliasAssigns) {
       if (re.test(line)) hits.push(`${idx + 1}: direct process.env[${name}] assignment (alias for ${TARGET})`);
     }
@@ -64,6 +77,9 @@ describe("unsandboxed env hygiene", () => {
 
     const bracketLeak = `process.env["JUMI_ALLOW_UNSANDBOXED_REVIEWS"] = "1";\n`;
     expect(findDirectUnsandboxedAssignments(bracketLeak).length).toBeGreaterThan(0);
+
+    const importedAliasLeak = `process.env[ALLOW_UNSANDBOXED_REVIEWS_ENV] = "1";\n`;
+    expect(findDirectUnsandboxedAssignments(importedAliasLeak).length).toBeGreaterThan(0);
 
     const clean = `await withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" }, async () => {\n  await run();\n});\n`;
     expect(findDirectUnsandboxedAssignments(clean)).toEqual([]);

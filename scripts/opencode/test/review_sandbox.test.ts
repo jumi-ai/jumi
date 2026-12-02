@@ -53,7 +53,6 @@ import { withEnv } from "./harness/env.ts";
 import { withTempDirs, withWorkspace } from "./harness/temp.ts";
 
 const originalWrapper = process.env[REVIEW_SANDBOX_WRAPPER_ENV];
-const originalAllow = process.env[ALLOW_UNSANDBOXED_REVIEWS_ENV];
 const originalEndpoint = process.env.PHOENIX_OTLP_ENDPOINT;
 const originalAgent = process.env.AGENT_INSTANCE;
 
@@ -62,8 +61,6 @@ afterEach(() => {
   setClaudeTracingPluginDirForTests(undefined);
   if (originalWrapper === undefined) delete process.env[REVIEW_SANDBOX_WRAPPER_ENV];
   else process.env[REVIEW_SANDBOX_WRAPPER_ENV] = originalWrapper;
-  if (originalAllow === undefined) delete process.env[ALLOW_UNSANDBOXED_REVIEWS_ENV];
-  else process.env[ALLOW_UNSANDBOXED_REVIEWS_ENV] = originalAllow;
   if (originalEndpoint === undefined) delete process.env.PHOENIX_OTLP_ENDPOINT;
   else process.env.PHOENIX_OTLP_ENDPOINT = originalEndpoint;
   if (originalAgent === undefined) delete process.env.AGENT_INSTANCE;
