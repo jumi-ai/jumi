@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createAssistantMessageEventStream, createProvider } from "@earendil-works/pi-ai";
@@ -17,12 +17,16 @@ import { MemoryReviewJobStore } from "../src/review_jobs.ts";
 import { processEngineTick } from "../src/server.ts";
 import { processWorkerTick } from "../src/worker.ts";
 import { makeConfig, makeFile, makeIssueJob, makeJob, makeWorkerConfig } from "./fixtures.ts";
+import { withEnv } from "./harness/env.ts";
 import { withTempDirs } from "./harness/temp.ts";
 
-const UNSANDBOXED_ENV = "JUMI_ALLOW_UNSANDBOXED_REVIEWS";
-function allowUnsandboxed(): void {
-  process.env[UNSANDBOXED_ENV] = "1";
-}
+let restoreUnsandboxed: () => void;
+beforeEach(() => {
+  restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
+});
+afterEach(() => {
+  restoreUnsandboxed();
+});
 
 function grokCatalog(): PiProfileCatalog {
   return { [PI_GROK_ROUTE_NAME]: piGrokProfileDefinition() as never };
@@ -240,7 +244,7 @@ async function seedBare(bare: string, seed: string): Promise<void> {
 
 describe("grok production dispatch", () => {
   test("reviewer produces a structured verdict over a tool round trip at exact model and effort", async () => {
-    allowUnsandboxed();
+    // JUMI_ALLOW_UNSANDBOXED_REVIEWS=1 is set for every test via beforeEach/withEnv.
     const record: Array<{ modelId: string; effort: string | undefined }> = [];
     await withTempDirs(["jumi-grok-review-"], async (dir) => {
       const checkout = join(dir!, "checkout");
@@ -309,7 +313,7 @@ describe("grok production dispatch", () => {
   });
 
   test("worker produces a tested patch over a tool round trip at exact model and effort", async () => {
-    allowUnsandboxed();
+    // JUMI_ALLOW_UNSANDBOXED_REVIEWS=1 is set for every test via beforeEach/withEnv.
     const record: Array<{ modelId: string; effort: string | undefined }> = [];
     await withTempDirs(
       ["jumi-grok-home-", "jumi-grok-work-", "jumi-grok-bare-", "jumi-grok-seed-"],
@@ -385,7 +389,7 @@ describe("grok production dispatch", () => {
   });
 
   test("private scope is refused with zero session calls", async () => {
-    allowUnsandboxed();
+    // JUMI_ALLOW_UNSANDBOXED_REVIEWS=1 is set for every test via beforeEach/withEnv.
     let sessions = 0;
     await withTempDirs(["jumi-grok-scope-"], async (dir) => {
       const store = new MemoryReviewJobStore();
@@ -481,7 +485,7 @@ describe("grok production dispatch", () => {
   });
 
   test("quota is attributed to the supergrok pool with the stated reset and no failover", async () => {
-    allowUnsandboxed();
+    // JUMI_ALLOW_UNSANDBOXED_REVIEWS=1 is set for every test via beforeEach/withEnv.
     const record: Array<{ modelId: string; effort: string | undefined }> = [];
     await withTempDirs(["jumi-grok-quota-"], async (dir) => {
       const checkout = join(dir!, "checkout");
@@ -545,7 +549,7 @@ describe("grok production dispatch", () => {
   });
 
   test("loopback auth error and termination without completion are not ok", async () => {
-    allowUnsandboxed();
+    // JUMI_ALLOW_UNSANDBOXED_REVIEWS=1 is set for every test via beforeEach/withEnv.
     await withTempDirs(["jumi-grok-neg-"], async (dir) => {
       const checkout = join(dir!, "checkout");
       const { mkdir } = await import("node:fs/promises");

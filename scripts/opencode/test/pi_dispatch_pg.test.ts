@@ -14,6 +14,7 @@ import type { SqlClient } from "../src/sql_client.ts";
 import { processWorkerTick } from "../src/worker.ts";
 import { makeIssueApi, makeReviewApi } from "./fakes/forge.ts";
 import { makeConfig, makeFile, makeIssueJob, makeJob, makeWorkerConfig } from "./fixtures.ts";
+import { withEnv } from "./harness/env.ts";
 import { describePg, openTestSqlClient, pgDatabaseUrl } from "./pg.ts";
 
 const GO_ENDPOINT = "https://opencode.ai/zen/go/v1";
@@ -182,131 +183,131 @@ describePg("pi dispatch against real postgres", () => {
   });
 
   test("a never-attempted review row is leased and run by a pi-mode process", async () => {
-    process.env.JUMI_ALLOW_UNSANDBOXED_REVIEWS = "1";
-    const workdir = await mkdtemp(join(tmpdir(), "jumi-pi-pg-work-"));
-    try {
-      const checkout = join(workdir, "checkout");
-      await Bun.write(join(checkout, "src", "demo.ts"), "old\n");
-      await store.enqueue(makeJob());
-      const api = makeReviewApi({
-        getRepo: async () => ({
-          name: "demo",
-          full_name: "kirmanak/demo",
-          html_url: "https://gitea.example/kirmanak/demo",
-          clone_url: "https://gitea.example/kirmanak/demo.git",
-          default_branch: "main",
-          owner: { login: "kirmanak" },
-          private: false,
-        }),
-        getPRFiles: async () => [makeFile()],
-        listCommitStatuses: async () => [{ id: 1, context: "build", status: "success" }],
-      });
-      const tick = await processEngineTick(
-        store,
-        makeConfig({ workdir, home: workdir, harnessMode: "pi" }),
-        api as unknown as ReviewApi,
-        "engine-1",
-        {
-          piDeployment: { mode: "pi", catalog: goCatalog(), allowlist: ["pi-go-spark"] },
-          piSeams: {
-            ...loopbackSeams([
-              {
-                tool: "jumi_add_finding",
-                args: { path: "src/demo.ts", line: 1, severity: "suggestion", title: "t", body: "b" },
-              },
-              { tool: "jumi_set_verdict", args: { state: "success" } },
-            ]),
-            workdirForReview: checkout,
+    await withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" }, async () => {
+      const workdir = await mkdtemp(join(tmpdir(), "jumi-pi-pg-work-"));
+      try {
+        const checkout = join(workdir, "checkout");
+        await Bun.write(join(checkout, "src", "demo.ts"), "old\n");
+        await store.enqueue(makeJob());
+        const api = makeReviewApi({
+          getRepo: async () => ({
+            name: "demo",
+            full_name: "kirmanak/demo",
+            html_url: "https://gitea.example/kirmanak/demo",
+            clone_url: "https://gitea.example/kirmanak/demo.git",
+            default_branch: "main",
+            owner: { login: "kirmanak" },
+            private: false,
+          }),
+          getPRFiles: async () => [makeFile()],
+          listCommitStatuses: async () => [{ id: 1, context: "build", status: "success" }],
+        });
+        const tick = await processEngineTick(
+          store,
+          makeConfig({ workdir, home: workdir, harnessMode: "pi" }),
+          api as unknown as ReviewApi,
+          "engine-1",
+          {
+            piDeployment: { mode: "pi", catalog: goCatalog(), allowlist: ["pi-go-spark"] },
+            piSeams: {
+              ...loopbackSeams([
+                {
+                  tool: "jumi_add_finding",
+                  args: { path: "src/demo.ts", line: 1, severity: "suggestion", title: "t", body: "b" },
+                },
+                { tool: "jumi_set_verdict", args: { state: "success" } },
+              ]),
+              workdirForReview: checkout,
+            },
           },
-        },
-        () => undefined
-      );
-      expect(tick).toBe("processed");
-      const row = await store.get(1);
-      expect(row?.state).toBe("succeeded");
-      expect(row?.harnessMode).toBe("pi");
-      expect(row?.piProfile).toBe("pi-go-spark");
-      expect(row?.piOutcome).toBe("ok");
-    } finally {
-      delete process.env.JUMI_ALLOW_UNSANDBOXED_REVIEWS;
-      await rm(workdir, { recursive: true, force: true });
-    }
+          () => undefined
+        );
+        expect(tick).toBe("processed");
+        const row = await store.get(1);
+        expect(row?.state).toBe("succeeded");
+        expect(row?.harnessMode).toBe("pi");
+        expect(row?.piProfile).toBe("pi-go-spark");
+        expect(row?.piOutcome).toBe("ok");
+      } finally {
+        await rm(workdir, { recursive: true, force: true });
+      }
+    });
   });
 
   test("a never-attempted worker row is leased and run by a pi-mode process", async () => {
-    process.env.JUMI_ALLOW_UNSANDBOXED_REVIEWS = "1";
-    const home = await mkdtemp(join(tmpdir(), "jumi-pi-pg-home-"));
-    const work = await mkdtemp(join(tmpdir(), "jumi-pi-pg-work-"));
-    const bare = await mkdtemp(join(tmpdir(), "jumi-pi-pg-bare-"));
-    const seed = await mkdtemp(join(tmpdir(), "jumi-pi-pg-seed-"));
-    const clean = async () => {
-      delete process.env.JUMI_ALLOW_UNSANDBOXED_REVIEWS;
-      await rm(home, { recursive: true, force: true });
-      await rm(work, { recursive: true, force: true });
-      await rm(bare, { recursive: true, force: true });
-      await rm(seed, { recursive: true, force: true });
-    };
-    try {
-      git(process.cwd(), ["init", "-q", seed]);
-      git(seed, ["config", "user.email", "test@example.com"]);
-      git(seed, ["config", "user.name", "test"]);
-      await Bun.write(join(seed, "app.txt"), "broken\n");
-      git(seed, ["add", "-A"]);
-      git(seed, ["commit", "-qm", "init"]);
-      git(seed, ["branch", "-M", "main"]);
-      git(process.cwd(), ["clone", "-q", "--bare", seed, bare]);
-      await store.enqueueIssue(makeIssueJob());
-      const api = makeIssueApi({
-        getRepo: async () => ({
-          name: "demo",
-          full_name: "kirmanak/demo",
-          html_url: "https://gitea.example/kirmanak/demo",
-          clone_url: "https://gitea.example/kirmanak/demo.git",
-          default_branch: "main",
-          owner: { login: "kirmanak" },
-          private: false,
-        }),
-      });
-      const tick = await processWorkerTick(
-        store,
-        makeWorkerConfig({ workdir: work, home, harnessMode: "pi" }),
-        api as unknown as IssueApi,
-        "worker-1",
-        {
-          piDeployment: { mode: "pi", catalog: goCatalog(), allowlist: ["pi-go-spark"] },
-          piSeams: {
-            ...loopbackSeams([
-              { tool: "edit", args: { path: "app.txt", edits: [{ oldText: "broken", newText: "fixed" }] } },
-              { tool: "jumi_set_pr_body", args: { markdown: "fix the app" } },
-              { tool: "jumi_set_handoff", args: { notes: "edited app.txt" } },
-            ]),
-            prepareCheckout: async (dir) => {
-              await rm(dir, { recursive: true, force: true });
-              git(process.cwd(), ["clone", "-q", bare, dir]);
-              git(dir, ["checkout", "-qB", "jumi/issue-12-fix-the-thing", "origin/main"]);
-              return {
-                branch: "jumi/issue-12-fix-the-thing",
-                env: { ...process.env, GIT_ALLOW_PROTOCOL: "file" },
-                cleanup: async () => undefined,
-              };
+    await withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" }, async () => {
+      const home = await mkdtemp(join(tmpdir(), "jumi-pi-pg-home-"));
+      const work = await mkdtemp(join(tmpdir(), "jumi-pi-pg-work-"));
+      const bare = await mkdtemp(join(tmpdir(), "jumi-pi-pg-bare-"));
+      const seed = await mkdtemp(join(tmpdir(), "jumi-pi-pg-seed-"));
+      const clean = async () => {
+        await rm(home, { recursive: true, force: true });
+        await rm(work, { recursive: true, force: true });
+        await rm(bare, { recursive: true, force: true });
+        await rm(seed, { recursive: true, force: true });
+      };
+      try {
+        git(process.cwd(), ["init", "-q", seed]);
+        git(seed, ["config", "user.email", "test@example.com"]);
+        git(seed, ["config", "user.name", "test"]);
+        await Bun.write(join(seed, "app.txt"), "broken\n");
+        git(seed, ["add", "-A"]);
+        git(seed, ["commit", "-qm", "init"]);
+        git(seed, ["branch", "-M", "main"]);
+        git(process.cwd(), ["clone", "-q", "--bare", seed, bare]);
+        await store.enqueueIssue(makeIssueJob());
+        const api = makeIssueApi({
+          getRepo: async () => ({
+            name: "demo",
+            full_name: "kirmanak/demo",
+            html_url: "https://gitea.example/kirmanak/demo",
+            clone_url: "https://gitea.example/kirmanak/demo.git",
+            default_branch: "main",
+            owner: { login: "kirmanak" },
+            private: false,
+          }),
+        });
+        const tick = await processWorkerTick(
+          store,
+          makeWorkerConfig({ workdir: work, home, harnessMode: "pi" }),
+          api as unknown as IssueApi,
+          "worker-1",
+          {
+            piDeployment: { mode: "pi", catalog: goCatalog(), allowlist: ["pi-go-spark"] },
+            piSeams: {
+              ...loopbackSeams([
+                { tool: "edit", args: { path: "app.txt", edits: [{ oldText: "broken", newText: "fixed" }] } },
+                { tool: "jumi_set_pr_body", args: { markdown: "fix the app" } },
+                { tool: "jumi_set_handoff", args: { notes: "edited app.txt" } },
+              ]),
+              prepareCheckout: async (dir) => {
+                await rm(dir, { recursive: true, force: true });
+                git(process.cwd(), ["clone", "-q", bare, dir]);
+                git(dir, ["checkout", "-qB", "jumi/issue-12-fix-the-thing", "origin/main"]);
+                return {
+                  branch: "jumi/issue-12-fix-the-thing",
+                  env: { ...process.env, GIT_ALLOW_PROTOCOL: "file" },
+                  cleanup: async () => undefined,
+                };
+              },
             },
           },
-        },
-        () => undefined
-      );
-      expect(tick).toBe("processed");
-      const row = await store.get(1);
-      expect(row?.state).toBe("succeeded");
-      expect(row?.harnessMode).toBe("pi");
-      expect(row?.piProfile).toBe("pi-go-spark");
-      expect(row?.piOutcome).toBe("ok");
-      const pushed = Bun.spawnSync(["git", "log", "--oneline", "jumi/issue-12-fix-the-thing"], {
-        cwd: bare,
-        stdout: "pipe",
-      });
-      expect(String(pushed.stdout)).toContain("Fix the thing");
-    } finally {
-      await clean();
-    }
+          () => undefined
+        );
+        expect(tick).toBe("processed");
+        const row = await store.get(1);
+        expect(row?.state).toBe("succeeded");
+        expect(row?.harnessMode).toBe("pi");
+        expect(row?.piProfile).toBe("pi-go-spark");
+        expect(row?.piOutcome).toBe("ok");
+        const pushed = Bun.spawnSync(["git", "log", "--oneline", "jumi/issue-12-fix-the-thing"], {
+          cwd: bare,
+          stdout: "pipe",
+        });
+        expect(String(pushed.stdout)).toContain("Fix the thing");
+      } finally {
+        await clean();
+      }
+    });
   });
 });

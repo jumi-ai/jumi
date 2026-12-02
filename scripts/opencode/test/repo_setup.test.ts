@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -32,18 +32,15 @@ import {
   setReviewSandboxProbeForTests,
 } from "../src/review_sandbox.ts";
 import type { GitAuth, GitRunner } from "../src/workspace.ts";
+import { withEnv } from "./harness/env.ts";
 import { withTempDirs, withWorkspace } from "./harness/temp.ts";
 
 const AUTH: GitAuth = { giteaUrl: "https://forge.example.test", username: "jumi", token: "setup-test-token" };
 const NO_TOKEN_AUTH: GitAuth = { ...AUTH, token: "" };
 const GIT_ENV: Record<string, string | undefined> = { PATH: "/usr/bin" };
 
-const originalAllowSetup = process.env[ALLOW_UNSANDBOXED_REVIEWS_ENV];
-
 afterEach(() => {
   setReviewSandboxProbeForTests(undefined);
-  if (originalAllowSetup === undefined) delete process.env[ALLOW_UNSANDBOXED_REVIEWS_ENV];
-  else process.env[ALLOW_UNSANDBOXED_REVIEWS_ENV] = originalAllowSetup;
 });
 
 async function validLoad(content: string): Promise<RepoSettingsLoad> {
@@ -393,6 +390,14 @@ describe("resolveSetupTimeoutMaxMs", () => {
 });
 
 describe("review setup sandbox wrapping (unit)", () => {
+  let restoreSandboxEnv: (() => void) | undefined;
+  beforeEach(() => {
+    restoreSandboxEnv = withEnv({ [ALLOW_UNSANDBOXED_REVIEWS_ENV]: undefined });
+  });
+  afterEach(() => {
+    restoreSandboxEnv?.();
+    restoreSandboxEnv = undefined;
+  });
   test("review invocation uses the wrapper argv and scratch env; a worker kind is identical to before", async () => {
     setReviewSandboxProbeForTests({ available: true, abi: 7 });
     await withWorkspace(async (workdir) => {
@@ -465,57 +470,61 @@ describe("review setup sandbox wrapping (unit)", () => {
   });
 
   test("sandbox-unavailable fails closed without a spawn; the escape switch runs unwrapped and logs", async () => {
-    setReviewSandboxProbeForTests({ available: false, reason: "unit-test no Landlock" });
     const load = await validLoad("setup:\n  run: echo hi\n");
     let spawned = 0;
-    const { git } = stubGit([""]);
-    const logs: string[] = [];
-    const refused = await runRepoSetupForJob({
-      workdir: "/tmp/repo-setup-sandbox-unavailable",
-      kind: "review",
-      load,
-      auth: AUTH,
-      owner: "o",
-      repo: "r",
-      log: (message) => logs.push(message),
-      git,
-      gitEnv: GIT_ENV,
-      runScript: async () => {
-        spawned++;
-        return OK_SCRIPT;
-      },
+    await withEnv({ [ALLOW_UNSANDBOXED_REVIEWS_ENV]: undefined }, async () => {
+      setReviewSandboxProbeForTests({ available: false, reason: "unit-test no Landlock" });
+      const { git } = stubGit([""]);
+      const logs: string[] = [];
+      const refused = await runRepoSetupForJob({
+        workdir: "/tmp/repo-setup-sandbox-unavailable",
+        kind: "review",
+        load,
+        auth: AUTH,
+        owner: "o",
+        repo: "r",
+        log: (message) => logs.push(message),
+        git,
+        gitEnv: GIT_ENV,
+        runScript: async () => {
+          spawned++;
+          return OK_SCRIPT;
+        },
+      });
+      expect(refused.ran).toBe(true);
+      if (!refused.ran) return;
+      expect(refused.state).toBe("failed");
+      expect(refused.failureReason).toContain("Landlock sandbox unavailable");
+      expect(refused.failureReason).toContain(ALLOW_UNSANDBOXED_REVIEWS_ENV);
+      expect(spawned).toBe(0);
     });
-    expect(refused.ran).toBe(true);
-    if (!refused.ran) return;
-    expect(refused.state).toBe("failed");
-    expect(refused.failureReason).toContain("Landlock sandbox unavailable");
-    expect(refused.failureReason).toContain(ALLOW_UNSANDBOXED_REVIEWS_ENV);
-    expect(spawned).toBe(0);
 
-    process.env[ALLOW_UNSANDBOXED_REVIEWS_ENV] = "1";
-    const bypassLogs: string[] = [];
-    const { git: bgit } = stubGit([""]);
-    const bypassed = await runRepoSetupForJob({
-      workdir: "/tmp/repo-setup-sandbox-bypass",
-      kind: "review",
-      load,
-      auth: AUTH,
-      owner: "o",
-      repo: "r",
-      log: (message) => bypassLogs.push(message),
-      git: bgit,
-      gitEnv: GIT_ENV,
-      runScript: async (opts) => {
-        spawned++;
-        expect(opts.run).toBe("echo hi");
-        return OK_SCRIPT;
-      },
+    await withEnv({ [ALLOW_UNSANDBOXED_REVIEWS_ENV]: "1" }, async () => {
+      setReviewSandboxProbeForTests({ available: false, reason: "unit-test no Landlock" });
+      const bypassLogs: string[] = [];
+      const { git: bgit } = stubGit([""]);
+      const bypassed = await runRepoSetupForJob({
+        workdir: "/tmp/repo-setup-sandbox-bypass",
+        kind: "review",
+        load,
+        auth: AUTH,
+        owner: "o",
+        repo: "r",
+        log: (message) => bypassLogs.push(message),
+        git: bgit,
+        gitEnv: GIT_ENV,
+        runScript: async (opts) => {
+          spawned++;
+          expect(opts.run).toBe("echo hi");
+          return OK_SCRIPT;
+        },
+      });
+      expect(bypassed.ran).toBe(true);
+      if (!bypassed.ran) return;
+      expect(bypassed.state).toBe("ok");
+      expect(spawned).toBe(1);
+      expect(bypassLogs.some((line) => line.includes("UNSANDBOXED"))).toBe(true);
     });
-    expect(bypassed.ran).toBe(true);
-    if (!bypassed.ran) return;
-    expect(bypassed.state).toBe("ok");
-    expect(spawned).toBe(1);
-    expect(bypassLogs.some((line) => line.includes("UNSANDBOXED"))).toBe(true);
   });
 
   test("sandbox-unavailable follows onFailure: continue hides the reason, fail surfaces it", async () => {
@@ -714,113 +723,116 @@ describe("review setup read-only git proxy", () => {
   });
 
   test("review setup fetches through the read-only proxy and logs the granted access", async () => {
-    process.env[ALLOW_UNSANDBOXED_REVIEWS_ENV] = "1";
-    const root = await mkdtemp(join(tmpdir(), "setup-proxy-root-"));
-    const hits: StubHit[] = [];
-    const forge = startStubForge(root, hits);
-    try {
-      await seedStubRepo(root);
-      await withTempDirs(["setup-proxy-work-"], async (workdir) => {
-        const load = await validLoad(`setup:\n  run: |\n    ${fetchScript(forge.base).split("\n").join("\n    ")}\n`);
-        const { git } = stubGit([""]);
-        const logs: string[] = [];
-        const result = await runRepoSetupForJob({
-          workdir,
-          kind: "review",
-          load,
-          auth: proxyAuthFor(forge.base),
-          owner: "o",
-          repo: "r",
-          log: (message) => logs.push(message),
-          git,
-          gitEnv: GIT_ENV,
+    await withEnv({ [ALLOW_UNSANDBOXED_REVIEWS_ENV]: "1" }, async () => {
+      const root = await mkdtemp(join(tmpdir(), "setup-proxy-root-"));
+      const hits: StubHit[] = [];
+      const forge = startStubForge(root, hits);
+      try {
+        await seedStubRepo(root);
+        await withTempDirs(["setup-proxy-work-"], async (workdir) => {
+          const load = await validLoad(`setup:\n  run: |\n    ${fetchScript(forge.base).split("\n").join("\n    ")}\n`);
+          const { git } = stubGit([""]);
+          const logs: string[] = [];
+          const result = await runRepoSetupForJob({
+            workdir,
+            kind: "review",
+            load,
+            auth: proxyAuthFor(forge.base),
+            owner: "o",
+            repo: "r",
+            log: (message) => logs.push(message),
+            git,
+            gitEnv: GIT_ENV,
+          });
+          expect(result.ran).toBe(true);
+          if (!result.ran) return;
+          expect(result.state).toBe("ok");
+          expect(logs.some((line) => line.includes("git proxy access=read-only"))).toBe(true);
+          expect(hits.length).toBeGreaterThan(0);
+          expect(hits.some((hit) => hit.path.includes("git-receive-pack"))).toBe(false);
         });
-        expect(result.ran).toBe(true);
-        if (!result.ran) return;
-        expect(result.state).toBe("ok");
-        expect(logs.some((line) => line.includes("git proxy access=read-only"))).toBe(true);
-        expect(hits.length).toBeGreaterThan(0);
-        expect(hits.some((hit) => hit.path.includes("git-receive-pack"))).toBe(false);
-      });
-    } finally {
-      forge.stop();
-      await rm(root, { recursive: true, force: true });
-    }
+      } finally {
+        forge.stop();
+        await rm(root, { recursive: true, force: true });
+      }
+    });
   });
 
   test("review setup push fails and the stub sees no receive-pack", async () => {
-    process.env[ALLOW_UNSANDBOXED_REVIEWS_ENV] = "1";
-    const root = await mkdtemp(join(tmpdir(), "setup-proxy-root-"));
-    const hits: StubHit[] = [];
-    const forge = startStubForge(root, hits);
-    try {
-      await seedStubRepo(root);
-      const before = await revOf(root);
-      await withTempDirs(["setup-proxy-work-"], async (workdir) => {
-        const load = await validLoad(`setup:\n  run: |\n    ${pushScript(forge.base).split("\n").join("\n    ")}\n`);
-        const { git } = stubGit([""]);
-        const result = await runRepoSetupForJob({
-          workdir,
-          kind: "review",
-          load,
-          auth: proxyAuthFor(forge.base),
-          owner: "o",
-          repo: "r",
-          git,
-          gitEnv: GIT_ENV,
+    await withEnv({ [ALLOW_UNSANDBOXED_REVIEWS_ENV]: "1" }, async () => {
+      const root = await mkdtemp(join(tmpdir(), "setup-proxy-root-"));
+      const hits: StubHit[] = [];
+      const forge = startStubForge(root, hits);
+      try {
+        await seedStubRepo(root);
+        const before = await revOf(root);
+        await withTempDirs(["setup-proxy-work-"], async (workdir) => {
+          const load = await validLoad(`setup:\n  run: |\n    ${pushScript(forge.base).split("\n").join("\n    ")}\n`);
+          const { git } = stubGit([""]);
+          const result = await runRepoSetupForJob({
+            workdir,
+            kind: "review",
+            load,
+            auth: proxyAuthFor(forge.base),
+            owner: "o",
+            repo: "r",
+            git,
+            gitEnv: GIT_ENV,
+          });
+          expect(result.ran).toBe(true);
+          if (!result.ran) return;
+          expect(result.state).toBe("failed");
+          expect(await revOf(root)).toBe(before);
+          expect(hits.some((hit) => hit.path.includes("git-receive-pack"))).toBe(false);
         });
-        expect(result.ran).toBe(true);
-        if (!result.ran) return;
-        expect(result.state).toBe("failed");
-        expect(await revOf(root)).toBe(before);
-        expect(hits.some((hit) => hit.path.includes("git-receive-pack"))).toBe(false);
-      });
-    } finally {
-      forge.stop();
-      await rm(root, { recursive: true, force: true });
-    }
+      } finally {
+        forge.stop();
+        await rm(root, { recursive: true, force: true });
+      }
+    });
   });
 
   test("adversarial raw receive-pack request through the setup env is refused; canary ref unchanged", async () => {
-    process.env[ALLOW_UNSANDBOXED_REVIEWS_ENV] = "1";
-    const root = await mkdtemp(join(tmpdir(), "setup-proxy-root-"));
-    const hits: StubHit[] = [];
-    const forge = startStubForge(root, hits);
-    try {
-      await seedStubRepo(root);
-      const before = await revOf(root);
-      const run = [
-        "proxy=$(git config --list | grep -o 'http://127\\.0\\.0\\.1:[0-9]*/' | head -n 1)",
-        'test -n "$proxy"',
-        "code=$(curl -s -o /dev/null -w '%{http_code}' -X POST \"$proxy\"o/r.git/git-receive-pack --data-binary @/dev/null)",
-        'test "$code" = "404"',
-        "code2=$(curl -s -o /dev/null -w '%{http_code}' \"$proxy\"o/r.git/info/refs?service=git-receive-pack)",
-        'test "$code2" = "404"',
-        'echo "receive-pack refused"',
-      ].join("\n");
-      await withTempDirs(["setup-proxy-work-"], async (workdir) => {
-        const load = await validLoad(`setup:\n  run: |\n    ${run.split("\n").join("\n    ")}\n`);
-        const { git } = stubGit([""]);
-        const result = await runRepoSetupForJob({
-          workdir,
-          kind: "review",
-          load,
-          auth: proxyAuthFor(forge.base),
-          owner: "o",
-          repo: "r",
-          git,
-          gitEnv: GIT_ENV,
+    await withEnv({ [ALLOW_UNSANDBOXED_REVIEWS_ENV]: "1" }, async () => {
+      const root = await mkdtemp(join(tmpdir(), "setup-proxy-root-"));
+      const hits: StubHit[] = [];
+      const forge = startStubForge(root, hits);
+      try {
+        await seedStubRepo(root);
+        const before = await revOf(root);
+        const run = [
+          "proxy=$(git config --list | grep -o 'http://127\\.0\\.0\\.1:[0-9]*/' | head -n 1)",
+          'test -n "$proxy"',
+          "code=$(curl -s -o /dev/null -w '%{http_code}' -X POST \"$proxy\"o/r.git/git-receive-pack --data-binary @/dev/null)",
+          'test "$code" = "404"',
+          "code2=$(curl -s -o /dev/null -w '%{http_code}' \"$proxy\"o/r.git/info/refs?service=git-receive-pack)",
+          'test "$code2" = "404"',
+          'echo "receive-pack refused"',
+        ].join("\n");
+        await withTempDirs(["setup-proxy-work-"], async (workdir) => {
+          const load = await validLoad(`setup:\n  run: |\n    ${run.split("\n").join("\n    ")}\n`);
+          const { git } = stubGit([""]);
+          const result = await runRepoSetupForJob({
+            workdir,
+            kind: "review",
+            load,
+            auth: proxyAuthFor(forge.base),
+            owner: "o",
+            repo: "r",
+            git,
+            gitEnv: GIT_ENV,
+          });
+          expect(result.ran).toBe(true);
+          if (!result.ran) return;
+          expect(result.state).toBe("ok");
+          expect(await revOf(root)).toBe(before);
+          expect(hits.some((hit) => hit.path.includes("git-receive-pack"))).toBe(false);
         });
-        expect(result.ran).toBe(true);
-        if (!result.ran) return;
-        expect(result.state).toBe("ok");
-        expect(await revOf(root)).toBe(before);
-        expect(hits.some((hit) => hit.path.includes("git-receive-pack"))).toBe(false);
-      });
-    } finally {
-      forge.stop();
-      await rm(root, { recursive: true, force: true });
-    }
+      } finally {
+        forge.stop();
+        await rm(root, { recursive: true, force: true });
+      }
+    });
   });
 
   test("implement setup still pushes through the read-write proxy", async () => {
@@ -1040,6 +1052,14 @@ async function initCleanRepo(dir: string): Promise<void> {
 }
 
 describe("review setup sandbox red-team (real wrapper)", () => {
+  let restoreSandboxEnv: (() => void) | undefined;
+  beforeEach(() => {
+    restoreSandboxEnv = withEnv({ [ALLOW_UNSANDBOXED_REVIEWS_ENV]: undefined });
+  });
+  afterEach(() => {
+    restoreSandboxEnv?.();
+    restoreSandboxEnv = undefined;
+  });
   test("canary under a fake agent HOME is unreadable; an outside write is denied; benign setup succeeds", async () => {
     const live = checkReviewSandbox();
     if (!live.available) {

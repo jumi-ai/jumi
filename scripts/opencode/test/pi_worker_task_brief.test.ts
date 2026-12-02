@@ -15,6 +15,7 @@ import {
 } from "../src/pi_task_brief.ts";
 import { runPiWorkerAttempt } from "../src/pi_worker.ts";
 import { WorkerResultStore } from "../src/worker_mcp.ts";
+import { withEnv } from "./harness/env.ts";
 
 type ScriptStep = { tool: string; args: Record<string, unknown> } | { text: string };
 
@@ -135,61 +136,59 @@ function longBody(): string {
 
 describe("pi worker complete task brief", () => {
   test("staged file holds the complete snapshot and session copies it via available tools", async () => {
-    const prev = process.env.JUMI_ALLOW_UNSANDBOXED_REVIEWS;
-    process.env.JUMI_ALLOW_UNSANDBOXED_REVIEWS = "1";
-    const dir = await mkdtemp(join(tmpdir(), "jumi-task-brief-"));
-    try {
-      gitSync(["init"], dir);
-      gitSync(["config", "user.email", "t@example.com"], dir);
-      gitSync(["config", "user.name", "t"], dir);
-      await writeFile(join(dir, "app.txt"), "broken\n");
-      gitSync(["add", "-A"], dir);
-      gitSync(["commit", "-m", "init"], dir);
-      const title = `Title ${BEGIN} with unicode`;
-      const body = longBody();
-      expect(body.length).toBeGreaterThan(9000);
-      expect(body.indexOf(FINAL)).toBeGreaterThan(PI_WORKER_TASK_PREVIEW_BODY_CHARS);
-      const opts = { owner: "o", repo: "r", issueNumber: 1, title, body };
-      expect(piWorkerHasTaskText(opts)).toBe(true);
-      expect(PI_WORKER_TASK_PREVIEW_TITLE_CHARS).toBe(500);
-      expect(PI_WORKER_TASK_PREVIEW_BODY_CHARS).toBe(6000);
-      const block = buildPiWorkerTaskBlock("implement", opts, PI_WORKER_TASK_FILE);
-      expect(block).toContain(PI_WORKER_TASK_FILE);
-      expect(block).toContain(String(PI_WORKER_TASK_PREVIEW_BODY_CHARS));
-      const content = buildPiWorkerTaskFileContent("implement", opts);
-      expect(content).toContain(BEGIN);
-      expect(content).toContain(MIDDLE);
-      expect(content).toContain(FINAL);
-      const rel = await stagePiWorkerTaskFile(dir, "implement", opts);
-      expect(rel).toBe(PI_WORKER_TASK_FILE);
-      const staged = await readFile(join(dir, rel!), "utf8");
-      expect(staged).toBe(content);
-      const { runtime, model } = await makeLoopback([
-        { tool: "bash", args: { command: `cat ${PI_WORKER_TASK_FILE} > observed-task.md` } },
-        { tool: "edit", args: { path: "app.txt", edits: [{ oldText: "broken", newText: "fixed" }] } },
-        { tool: "jumi_set_pr_body", args: { markdown: "fix" } },
-        { tool: "jumi_set_handoff", args: { notes: "did it" } },
-      ]);
-      const store = new WorkerResultStore();
-      const prompt = `preview:\n${title.slice(0, PI_WORKER_TASK_PREVIEW_TITLE_CHARS)}\n${body.slice(0, PI_WORKER_TASK_PREVIEW_BODY_CHARS)}\nRead ${PI_WORKER_TASK_FILE} with read/bash.`;
-      const result = await runPiWorkerAttempt({
-        workdir: dir,
-        intent: "implement",
-        prompt,
-        store,
-        modelRuntime: runtime,
-        model,
-        timeoutMs: 30000,
-      });
-      expect(result.status).toBe("complete");
-      const observed = await readFile(join(dir, "observed-task.md"), "utf8");
-      expect(observed).toBe(content);
-      expect(observed).toContain(FINAL);
-    } finally {
-      await rm(dir, { recursive: true, force: true });
-      if (prev === undefined) delete process.env.JUMI_ALLOW_UNSANDBOXED_REVIEWS;
-      else process.env.JUMI_ALLOW_UNSANDBOXED_REVIEWS = prev;
-    }
+    await withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" }, async () => {
+      const dir = await mkdtemp(join(tmpdir(), "jumi-task-brief-"));
+      try {
+        gitSync(["init"], dir);
+        gitSync(["config", "user.email", "t@example.com"], dir);
+        gitSync(["config", "user.name", "t"], dir);
+        await writeFile(join(dir, "app.txt"), "broken\n");
+        gitSync(["add", "-A"], dir);
+        gitSync(["commit", "-m", "init"], dir);
+        const title = `Title ${BEGIN} with unicode`;
+        const body = longBody();
+        expect(body.length).toBeGreaterThan(9000);
+        expect(body.indexOf(FINAL)).toBeGreaterThan(PI_WORKER_TASK_PREVIEW_BODY_CHARS);
+        const opts = { owner: "o", repo: "r", issueNumber: 1, title, body };
+        expect(piWorkerHasTaskText(opts)).toBe(true);
+        expect(PI_WORKER_TASK_PREVIEW_TITLE_CHARS).toBe(500);
+        expect(PI_WORKER_TASK_PREVIEW_BODY_CHARS).toBe(6000);
+        const block = buildPiWorkerTaskBlock("implement", opts, PI_WORKER_TASK_FILE);
+        expect(block).toContain(PI_WORKER_TASK_FILE);
+        expect(block).toContain(String(PI_WORKER_TASK_PREVIEW_BODY_CHARS));
+        const content = buildPiWorkerTaskFileContent("implement", opts);
+        expect(content).toContain(BEGIN);
+        expect(content).toContain(MIDDLE);
+        expect(content).toContain(FINAL);
+        const rel = await stagePiWorkerTaskFile(dir, "implement", opts);
+        expect(rel).toBe(PI_WORKER_TASK_FILE);
+        const staged = await readFile(join(dir, rel!), "utf8");
+        expect(staged).toBe(content);
+        const { runtime, model } = await makeLoopback([
+          { tool: "bash", args: { command: `cat ${PI_WORKER_TASK_FILE} > observed-task.md` } },
+          { tool: "edit", args: { path: "app.txt", edits: [{ oldText: "broken", newText: "fixed" }] } },
+          { tool: "jumi_set_pr_body", args: { markdown: "fix" } },
+          { tool: "jumi_set_handoff", args: { notes: "did it" } },
+        ]);
+        const store = new WorkerResultStore();
+        const prompt = `preview:\n${title.slice(0, PI_WORKER_TASK_PREVIEW_TITLE_CHARS)}\n${body.slice(0, PI_WORKER_TASK_PREVIEW_BODY_CHARS)}\nRead ${PI_WORKER_TASK_FILE} with read/bash.`;
+        const result = await runPiWorkerAttempt({
+          workdir: dir,
+          intent: "implement",
+          prompt,
+          store,
+          modelRuntime: runtime,
+          model,
+          timeoutMs: 30000,
+        });
+        expect(result.status).toBe("complete");
+        const observed = await readFile(join(dir, "observed-task.md"), "utf8");
+        expect(observed).toBe(content);
+        expect(observed).toContain(FINAL);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
   });
 
   test("empty task text stages nothing and overwriting repo-owned content fails closed", async () => {

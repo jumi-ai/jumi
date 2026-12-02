@@ -14,6 +14,7 @@ import { MemoryReviewJobStore } from "../src/review_jobs.ts";
 import { shouldEnqueueStrictRefreshForPR } from "../src/strict_refresh.ts";
 import { processWorkerTick } from "../src/worker.ts";
 import { makeIssueJob, makeWorkerConfig } from "./fixtures.ts";
+import { withEnv } from "./harness/env.ts";
 import { withTempDirs } from "./harness/temp.ts";
 
 const GO_ENDPOINT = "https://opencode.ai/zen/go/v1";
@@ -156,16 +157,10 @@ function loopbackSeams(steps: ScriptStep[]): PiJobSeams {
   };
 }
 
-const UNSANDBOXED_ENV = "JUMI_ALLOW_UNSANDBOXED_REVIEWS";
-let savedUnsandboxed: string | undefined;
-function allowUnsandboxed(): void {
-  savedUnsandboxed = process.env[UNSANDBOXED_ENV];
-  process.env[UNSANDBOXED_ENV] = "1";
-}
+let restoreUnsandboxed: (() => void) | undefined;
 afterEach(() => {
-  if (savedUnsandboxed === undefined) delete process.env[UNSANDBOXED_ENV];
-  else process.env[UNSANDBOXED_ENV] = savedUnsandboxed;
-  savedUnsandboxed = undefined;
+  restoreUnsandboxed?.();
+  restoreUnsandboxed = undefined;
 });
 
 function git(cwd: string, args: string[], env?: Record<string, string>): void {
@@ -416,7 +411,7 @@ async function runImplementPublication(input: {
 describe("pi implement arms auto-merge", () => {
   for (const preset of ["gitea", "github"] as const) {
     test(`eligible ${preset} PR schedules on the opened PR`, async () => {
-      allowUnsandboxed();
+      restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
       await withTempDirs(
         ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
         async (home, work, bare, seed) => {
@@ -444,7 +439,7 @@ describe("pi implement arms auto-merge", () => {
   }
 
   test("deployment opt-out still publishes but does not arm", async () => {
-    allowUnsandboxed();
+    restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
     await withTempDirs(
       ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
       async (home, work, bare, seed) => {
@@ -467,7 +462,7 @@ describe("pi implement arms auto-merge", () => {
   });
 
   test("inherited no-automerge still publishes but does not arm", async () => {
-    allowUnsandboxed();
+    restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
     await withTempDirs(
       ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
       async (home, work, bare, seed) => {
@@ -490,7 +485,7 @@ describe("pi implement arms auto-merge", () => {
   });
 
   test("PR touching .jumi.yml still publishes but does not arm", async () => {
-    allowUnsandboxed();
+    restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
     await withTempDirs(
       ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
       async (home, work, bare, seed) => {
@@ -513,7 +508,7 @@ describe("pi implement arms auto-merge", () => {
   });
 
   test("ineligible target branch still publishes but does not arm", async () => {
-    allowUnsandboxed();
+    restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
     await withTempDirs(
       ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
       async (home, work, bare, seed) => {
@@ -538,7 +533,7 @@ describe("pi implement arms auto-merge", () => {
   });
 
   test("forge refusal preserves the PR and leaves the refused note", async () => {
-    allowUnsandboxed();
+    restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
     await withTempDirs(
       ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
       async (home, work, bare, seed) => {
@@ -565,7 +560,7 @@ describe("pi implement arms auto-merge", () => {
   });
 
   test("strict github handoff: armed PR stays refreshable after the base advances", async () => {
-    allowUnsandboxed();
+    restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
     await withTempDirs(
       ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
       async (home, work, bare, seed) => {

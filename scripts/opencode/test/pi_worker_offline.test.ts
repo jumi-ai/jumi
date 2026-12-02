@@ -33,6 +33,7 @@ import {
 } from "../src/pi_worker.ts";
 import { findReviewEnvViolations } from "../src/review_sandbox.ts";
 import { WorkerResultStore } from "../src/worker_mcp.ts";
+import { withEnv } from "./harness/env.ts";
 
 type ScriptStep = { tool: string; args: Record<string, unknown> } | { text: string } | { fetch: string };
 
@@ -636,35 +637,37 @@ describe("pi offline worker", () => {
   });
 
   test("missing sandbox enforcement fails closed and never weakens legacy", async () => {
-    expect(PI_WORKER_SYSTEM_PREAMBLE).toContain("parent owns releases");
-    expect(PI_WORKER_TOOL_TIMEOUT_MS).toBeGreaterThan(0);
-    expect(PI_WORKER_TOOL_TIMEOUT_MAX_MS).toBeGreaterThanOrEqual(PI_WORKER_TOOL_TIMEOUT_MS);
-    expect(PI_WORKER_MAX_OUTPUT_CHARS).toBe(8000);
-    const probe: PiWorkerSandboxProbe = { available: false, reason: "no landlock" };
-    expect(() => assertPiWorkerSandboxAvailable(probe, {})).toThrow(EngineFailedError);
-    expect(() => assertPiWorkerSandboxAvailable({ available: true }, {})).not.toThrow();
-    const dir = await tempWorkdir();
-    try {
-      const { runtime, model } = await makeLoopback({ steps: [{ text: "done" }] });
-      await expect(
-        runPiWorkerAttempt({
-          workdir: dir,
-          intent: "implement",
-          prompt: "x",
-          store: new WorkerResultStore(),
-          modelRuntime: runtime,
-          model,
-          sandboxProbe: { available: false, reason: "no landlock" },
-          timeoutMs: 5_000,
-        })
-      ).rejects.toBeInstanceOf(EngineFailedError);
-      // Unset harness mode still selects the existing legacy worker.
-      expect(parseHarnessMode(undefined)).toBe("legacy");
-      expect(parseHarnessMode("")).toBe("legacy");
-      expect(parseHarnessMode("pi")).toBe("pi");
-    } finally {
-      await rm(dir, { recursive: true, force: true });
-    }
+    await withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: undefined }, async () => {
+      expect(PI_WORKER_SYSTEM_PREAMBLE).toContain("parent owns releases");
+      expect(PI_WORKER_TOOL_TIMEOUT_MS).toBeGreaterThan(0);
+      expect(PI_WORKER_TOOL_TIMEOUT_MAX_MS).toBeGreaterThanOrEqual(PI_WORKER_TOOL_TIMEOUT_MS);
+      expect(PI_WORKER_MAX_OUTPUT_CHARS).toBe(8000);
+      const probe: PiWorkerSandboxProbe = { available: false, reason: "no landlock" };
+      expect(() => assertPiWorkerSandboxAvailable(probe, {})).toThrow(EngineFailedError);
+      expect(() => assertPiWorkerSandboxAvailable({ available: true }, {})).not.toThrow();
+      const dir = await tempWorkdir();
+      try {
+        const { runtime, model } = await makeLoopback({ steps: [{ text: "done" }] });
+        await expect(
+          runPiWorkerAttempt({
+            workdir: dir,
+            intent: "implement",
+            prompt: "x",
+            store: new WorkerResultStore(),
+            modelRuntime: runtime,
+            model,
+            sandboxProbe: { available: false, reason: "no landlock" },
+            timeoutMs: 5_000,
+          })
+        ).rejects.toBeInstanceOf(EngineFailedError);
+        // Unset harness mode still selects the existing legacy worker.
+        expect(parseHarnessMode(undefined)).toBe("legacy");
+        expect(parseHarnessMode("")).toBe("legacy");
+        expect(parseHarnessMode("pi")).toBe("pi");
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
   });
 
   test("cancellation during a tool call cleans the owned group and rejects late results", async () => {
