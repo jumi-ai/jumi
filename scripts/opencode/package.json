@@ -6,7 +6,8 @@
   "scripts": {
     "start": "bun run src/server.ts",
     "server": "bun run src/server.ts",
-    "lint": "biome check src test package.json tsconfig.json knip.json ../../.gitea/opencode-review.json ../../.gitea/opencode-implement.json",
+    "lint": "biome check --diagnostic-level=error --max-diagnostics=none src test package.json tsconfig.json knip.json ../../.gitea/opencode-review.json ../../.gitea/opencode-implement.json",
+    "lint:all": "biome check src test package.json tsconfig.json knip.json ../../.gitea/opencode-review.json ../../.gitea/opencode-implement.json",
     "lint:repo": "bun run src/repo_lint.ts",
     "knip": "knip --include files,dependencies,exports,types",
     "test": "bun test",
