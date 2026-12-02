@@ -603,7 +603,41 @@ function isBlockedImplementRow(row: ReviewJobRecord): boolean {
   return isBlockedOnReason((row.resultReason ?? "").trim());
 }
 
-export async function buildBoardGroups(store: BoardStore, forge?: string): Promise<BoardGroups> {
+/**
+ * Repository scope for the operator board (read-only display filter).
+ *
+ * Mirrors the allowlist half of the webhook admission policy
+ * (`assertRepositoryPolicy` in `webhook.ts`): an owner allowlist with a
+ * `"*"` wildcard plus an optional `owner/repo` allowlist. No origin
+ * checks and no forge lookups: the board sees only stored owner/repo
+ * strings. `undefined` scope keeps the existing view (no filtering).
+ */
+export interface BoardRepoScope {
+  allowedOrgs?: readonly string[];
+  allowedRepos?: readonly string[];
+}
+
+/**
+ * True when `owner/repo` is served by this factory under `scope`.
+ * `undefined` scope allows everything (back-compat for callers without
+ * policy wiring). Otherwise the owner must be listed (or `"*"`) and,
+ * when a repo list is configured, the exact `owner/repo` must be listed.
+ * Case-sensitive, like the webhook admission check.
+ */
+export function isBoardRepoInScope(owner: string, repo: string, scope?: BoardRepoScope | null): boolean {
+  if (!scope) return true;
+  const orgs = scope.allowedOrgs ?? [];
+  const repos = scope.allowedRepos ?? [];
+  if (!orgs.includes("*") && !orgs.includes(owner)) return false;
+  if (repos.length > 0 && !repos.includes(`${owner}/${repo}`)) return false;
+  return true;
+}
+
+export async function buildBoardGroups(
+  store: BoardStore,
+  forge?: string,
+  scope?: BoardRepoScope | null
+): Promise<BoardGroups> {
   const [inflight, sits, terminals, terminalImplements, closedPulls] = await Promise.all([
     // Fetch up to the ledger cap (500) so a long queue reports an exact
     // overflow count instead of describing a capped view as exhaustive.
@@ -655,9 +689,15 @@ export async function buildBoardGroups(store: BoardStore, forge?: string): Promi
       .map((row) => `${row.owner.toLowerCase()}/${row.repo.toLowerCase()}#${row.prNumber}`)
   );
   // Latest terminal review per pull only: older commits are history, not the current head.
+  // Read-only scope filter: terminal review cards outside this factory's
+  // owner/repo allowlists belong in history, not the actionable board.
+  // Queued/leased work stays visible under the existing rules even when
+  // out of scope. Applied here, before counts and caps, so excluded cards
+  // never consume the page. No ledger writes, no forge lookups.
   const latestByPull = new Map<string, ReviewJobRecord>();
   for (const row of terminals) {
     if (row.kind !== "review") continue;
+    if (!isBoardRepoInScope(row.owner, row.repo, scope)) continue;
     const key = `${row.owner.toLowerCase()}/${row.repo.toLowerCase()}#${row.prNumber}`;
     const existing = latestByPull.get(key);
     if (!existing || row.id > existing.id) latestByPull.set(key, row);
@@ -757,6 +797,11 @@ export async function buildBoardGroups(store: BoardStore, forge?: string): Promi
   for (const sit of sits) {
     const key = `${sit.owner.toLowerCase()}/${sit.repo.toLowerCase()}#${sit.number}`;
     if (inflightKeys.has(key)) continue;
+    // An out-of-scope terminal-result sit never stands in for a hidden
+    // terminal card: without this, hiding only the review would let the
+    // duplicate sit reappear as "Sitting on purpose". Other sit reasons
+    // keep their existing visibility rules.
+    if (sit.reason === "terminal-result" && !isBoardRepoInScope(sit.owner, sit.repo, scope)) continue;
     // A requeueable terminal replaces its terminal-result sit: the row is
     // offered as a requeue kick above, never as "Sitting on purpose".
     if (sit.reason === "terminal-result" && requeueKeys.has(key)) continue;
@@ -1209,6 +1254,13 @@ export interface BoardHandlerDeps {
    * is subscribed or when the forge is not GitHub.
    */
   githubAppWarnings?: readonly string[];
+  /**
+   * Serving-factory repository scope for the read-only board filter.
+   * Terminal review cards (and their duplicate terminal-result sits) outside
+   * this scope stay in history, never on the actionable board. Unset keeps
+   * the existing view. Queued/leased work is never filtered by scope.
+   */
+  scope?: BoardRepoScope;
 }
 
 export interface BoardPullForge {
@@ -2360,6 +2412,7 @@ export function createBoardFetchHandler(deps: BoardHandlerDeps) {
       return handleBoardMcp(request, {
         store: deps.store,
         forge: localForge,
+        scope: deps.scope,
         secrets: deps.mcpSecrets ?? [],
         logger,
         canKick,
@@ -2461,7 +2514,7 @@ export function createBoardFetchHandler(deps: BoardHandlerDeps) {
         if (!hasBearerAuth(request, peerToken)) return json(401, { error: "missing bearer" });
         let groups: BoardGroups;
         try {
-          groups = withForgeGroups(await buildBoardGroups(deps.store, localForge), localForge);
+          groups = withForgeGroups(await buildBoardGroups(deps.store, localForge, deps.scope), localForge);
         } catch (err) {
           logger(`board unavailable: ${errorMessage(err)}`);
           return json(503, { error: "queue unavailable" });
@@ -2495,7 +2548,7 @@ export function createBoardFetchHandler(deps: BoardHandlerDeps) {
       if (!username) return json(401, { error: "missing edge identity" });
       let groups: BoardGroups;
       try {
-        groups = withForgeGroups(await buildBoardGroups(deps.store, localForge), localForge);
+        groups = withForgeGroups(await buildBoardGroups(deps.store, localForge, deps.scope), localForge);
       } catch (err) {
         logger(`board unavailable: ${errorMessage(err)}`);
         return json(503, { error: "queue unavailable" });
@@ -2549,7 +2602,7 @@ export function createBoardFetchHandler(deps: BoardHandlerDeps) {
         if (!hasBearerAuth(request, peerToken)) return json(401, { error: "missing bearer" });
         let groups: BoardGroups;
         try {
-          groups = withForgeGroups(await buildBoardGroups(deps.store, localForge), localForge);
+          groups = withForgeGroups(await buildBoardGroups(deps.store, localForge, deps.scope), localForge);
         } catch (err) {
           logger(`board unavailable: ${errorMessage(err)}`);
           return json(503, { error: "queue unavailable" });
