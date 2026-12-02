@@ -414,15 +414,16 @@ export interface ImplementOptions extends PickupPolicy {
   configRequiredOwners?: readonly string[] | Set<string> | Record<string, string | undefined> | undefined | null;
   /**
    * Explicit required-owner flag for the owner denial (missing file denies
-   * when true). Wins over `ownerPolicy` and `configRequiredOwners`, mirroring
-   * the admission/automerge gate (`resolveOwnerGateRequired`).
+   * when true). Wins over `configRequiredOwners`, mirroring the
+   * admission/automerge gate (`resolveOwnerGateRequired`). The deployment
+   * allowlist never decides.
    */
   ownerRequired?: boolean;
   /**
-   * Deployment allowlist for the owner denial: a missing owner file denies
-   * when the owner is served via the allowlist, even when it is not listed in
-   * `configRequiredOwners`. Wins over `configRequiredOwners` and mirrors the
-   * admission/automerge gate (`resolveOwnerGateRequired`).
+   * Legacy deployment allowlist field; ignored for the required-owner
+   * decision (required is `configRequiredOwners` /
+   * `JUMI_CONFIG_REQUIRED_OWNERS` only). Kept so existing callers keep
+   * compiling.
    */
   ownerPolicy?: OwnerPolicy;
   /**

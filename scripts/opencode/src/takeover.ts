@@ -220,8 +220,9 @@ export interface TakeoverInput {
   log?: (message: string) => void;
   /** Pre-resolved owner file state. When absent it is loaded (never throws). */
   ownerLoad?: import("./owner_gate.ts").OwnerLoad;
-  /** Whether a missing owner file blocks. Falls back to the deployment allowlist, then `JUMI_CONFIG_REQUIRED_OWNERS`. */
+  /** Whether a missing owner file blocks. `JUMI_CONFIG_REQUIRED_OWNERS` only; the deployment allowlist never decides. */
   ownerRequired?: boolean;
+  /** Legacy deployment allowlist field; ignored for the required-owner decision. */
   ownerPolicy?: import("./owner_settings.ts").OwnerPolicy;
 }
 
@@ -255,8 +256,9 @@ export interface TakeoverOpenedInput {
   log?: (message: string) => void;
   /** Pre-resolved owner file state. When absent it is loaded (never throws). */
   ownerLoad?: import("./owner_gate.ts").OwnerLoad;
-  /** Whether a missing owner file blocks. Falls back to the deployment allowlist, then `JUMI_CONFIG_REQUIRED_OWNERS`. */
+  /** Whether a missing owner file blocks. `JUMI_CONFIG_REQUIRED_OWNERS` only; the deployment allowlist never decides. */
   ownerRequired?: boolean;
+  /** Legacy deployment allowlist field; ignored for the required-owner decision. */
   ownerPolicy?: import("./owner_settings.ts").OwnerPolicy;
 }
 

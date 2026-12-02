@@ -41,16 +41,17 @@ export function normalizeRequiredOwners(list: readonly string[] | undefined | nu
 }
 
 /**
- * Whether `owner` is a required owner.
+ * Whether `owner` is a required owner (#1123: `JUMI_CONFIG_REQUIRED_OWNERS` only).
  *
  * Two call shapes share this name (one function, union parameter):
- * - required-owner set/list (`Set<string> | readonly string[]`), used by the
- *   `#1026` snapshot loaders (`JUMI_CONFIG_REQUIRED_OWNERS` semantics). A
- *   missing owner file for a required owner blocks like invalid/unreadable;
- *   missing for anyone else changes nothing.
- * - allowlist policy (`OwnerPolicy` with `allowedOrgs` / `allowedRepos`),
- *   used by the `#1028` admission/automerge gate: Jumi is configured to
- *   serve the owner when it is allowlisted directly or via a repo entry.
+ * - required-owner set/list (`Set<string> | readonly string[]`): the only
+ *   shape gates consult. An owner is required only when the deployment
+ *   names it in `JUMI_CONFIG_REQUIRED_OWNERS`. A missing owner file for a
+ *   required owner blocks like invalid/unreadable; missing for anyone else
+ *   changes nothing.
+ * - allowlist policy (`OwnerPolicy` with `allowedOrgs` / `allowedRepos`):
+ *   legacy shape kept for compatibility. Gates no longer consult it; being
+ *   served via the deployment allowlist never makes an owner required.
  */
 export function isOwnerRequired(
   owner: string,

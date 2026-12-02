@@ -475,9 +475,9 @@ export async function cancelLedgerWorkerJobs(opts: {
   deploymentIgnore?: readonly string[];
   deploymentBlocking?: readonly string[];
   configRequiredOwners?: readonly string[] | Set<string> | Record<string, string | undefined> | undefined | null;
-  /** Explicit required-owner flag for the owner denial; wins over `ownerPolicy` and `configRequiredOwners`. */
+  /** Explicit required-owner flag for the owner denial; wins over `configRequiredOwners` (allowlist never decides). */
   ownerRequired?: boolean;
-  /** Deployment allowlist for the owner denial; wins over `configRequiredOwners`. */
+  /** Legacy deployment allowlist field; ignored for the required-owner decision. */
   ownerPolicy?: import("./owner_settings.ts").OwnerPolicy;
   reviewTrust?: HandleWorkerWebhookDeps["reviewTrust"];
 }): Promise<{ key: string; cancelled: true }> {
