@@ -1,1 +1,5 @@
 automerge: true
+
+verify:
+  run: cd scripts/opencode && bun install --frozen-lockfile && bun run lint && bun run typecheck
+  timeout: 5
