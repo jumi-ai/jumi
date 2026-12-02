@@ -38,10 +38,12 @@ export interface OwnerLoad {
   /** Ref the file was read at. */
   ref?: string;
 }
-/** Pre-resolved owner gate fields threaded through automerge inputs (#1028). */
+/** Pre-resolved owner gate fields threaded through automerge inputs (#1028; #1123 env-only). */
 export interface OwnerGateInput {
   ownerLoad?: OwnerLoad;
+  /** Explicit required flag; wins over `JUMI_CONFIG_REQUIRED_OWNERS` (allowlist never decides). */
   ownerRequired?: boolean;
+  /** Legacy allowlist field; ignored for the required-owner decision. */
   ownerPolicy?: OwnerPolicy;
 }
 /** Pass-through for nested schedule calls: drops absent fields. */
@@ -168,12 +170,13 @@ export async function loadOwnerSettings(
 }
 
 /**
- * Shared required-owner resolution for every #1028 gate (fail closed).
+ * Shared required-owner resolution for every #1028 gate (#1123: env list only).
  *
- * An explicit `ownerRequired` wins; otherwise an explicit `ownerPolicy`
- * (deployment allowlist) decides; otherwise the
- * `JUMI_CONFIG_REQUIRED_OWNERS` deployment list decides. Missing for a
- * non-required owner changes nothing either way.
+ * An explicit `ownerRequired` wins where the caller supplies one;
+ * otherwise the `JUMI_CONFIG_REQUIRED_OWNERS` deployment list decides.
+ * The deployment allowlist (`ownerPolicy`) never decides: it only decides
+ * which repositories the factory serves. Missing for a non-required owner
+ * changes nothing either way.
  */
 export function resolveOwnerGateRequired(
   owner: string,
@@ -181,7 +184,10 @@ export function resolveOwnerGateRequired(
   ownerPolicy: OwnerPolicy | undefined
 ): boolean {
   if (ownerRequired !== undefined) return ownerRequired;
-  if (ownerPolicy) return isOwnerRequired(owner, ownerPolicy);
+  // Legacy allowlist parameter: ignored so allowlisted owners are not
+  // required unless the env list names them. Kept in the signature so
+  // existing callers keep compiling.
+  void ownerPolicy;
   return isOwnerRequired(owner, parseRequiredOwners());
 }
 

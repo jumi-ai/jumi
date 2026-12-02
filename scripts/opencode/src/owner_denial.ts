@@ -48,8 +48,8 @@ function ownerFileDisplay(owner: string): string {
  * - No file API or blank owner means `missing` (changes nothing).
  * - A missing `jumi-config` repository or file means `missing` for other
  *   owners but `missing-required` (denies) for a required owner: an owner
- *   listed in `JUMI_CONFIG_REQUIRED_OWNERS` or served via the deployment
- *   allowlist (explicit `gate.ownerPolicy`, else the `*_ALLOWED_*` env).
+ *   listed in `JUMI_CONFIG_REQUIRED_OWNERS` only. Being served via the
+ *   deployment allowlist never makes an owner required.
  * - A present repository whose default branch cannot be resolved, a read
  *   failure (non-404), or missing/blank (whitespace-only) content means
  *   `unreadable` (denies: an emptied file never falls back to defaults).
@@ -182,9 +182,9 @@ export async function invalidHeadOwnerSettingsFailure(opts: {
   changedFiles?: readonly { filename: string }[];
   log: (message: string) => void;
   requiredOwners?: OwnerRequiredOwners;
-  /** Explicit required flag; wins over every list (mirrors `resolveOwnerGateRequired`). */
+  /** Explicit required flag; wins over the required-owners list (mirrors `resolveOwnerGateRequired`). */
   ownerRequired?: boolean;
-  /** Deployment allowlist; wins over `JUMI_CONFIG_REQUIRED_OWNERS` (mirrors `resolveOwnerGateRequired`). */
+  /** Legacy deployment allowlist field; ignored for the required-owner decision. */
   ownerPolicy?: OwnerPolicy;
 }): Promise<string | undefined> {
   const needle = (opts.repo ?? "").trim().toLowerCase();
