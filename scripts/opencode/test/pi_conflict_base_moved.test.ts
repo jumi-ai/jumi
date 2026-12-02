@@ -7,7 +7,12 @@ import { join } from "node:path";
 // Production keeps `protocol.file.allow=never` (see pi_conflict_merge).
 process.env.JUMI_TEST_ALLOW_FILE_PROTOCOL = "1";
 
-import { attemptPiConflictCatchUp, readPiConflictLatestBase } from "../src/pi_conflict_catchup.ts";
+import { buildPiAttemptStamp } from "../src/pi_attempt.ts";
+import {
+  attemptPiConflictCatchUp,
+  checkAndCatchUpPiConflict,
+  readPiConflictLatestBase,
+} from "../src/pi_conflict_catchup.ts";
 import {
   checkPiConflictCommitted,
   checkPiConflictPreCommit,
@@ -22,6 +27,7 @@ import {
   PiConflictBaseMovedError,
   piConflictBaseMovedExhaustedReason,
 } from "../src/pi_conflict_retry.ts";
+import { guardAndPushPiWorkerBranch } from "../src/pi_pr_close.ts";
 import { MemoryReviewJobStore, PgReviewJobStore } from "../src/review_jobs.ts";
 import type { SqlClient } from "../src/sql_client.ts";
 import { describePg, openTestSqlClient, pgDatabaseUrl } from "./pg.ts";
@@ -226,6 +232,152 @@ describe("pi conflict base-moved real-git interleaving (no sleeps)", () => {
     }
   });
 
+  test("publish path: independent base advance merges through the guarded path", async () => {
+    const { origin, cleanup: cleanupOrigin } = await initOrigin();
+    try {
+      const { workdir, cleanup, pinned } = await makeConflictedWorkdir(origin);
+      try {
+        await writeFile(join(workdir, "feature.txt"), "resolved-head-plus-base\n");
+        // Controlled interleaving: unrelated B lands while the attempt holds A.
+        await writeFile(join(origin, "other.txt"), "other-new\n");
+        gitSync(["add", "-A"], origin, { ...ENV });
+        gitSync(["commit", "-m", "base B unrelated"], origin, { ...ENV });
+        const newBase = gitSync(["rev-parse", "HEAD"], origin);
+        gitSync(["add", "-A"], workdir, { ...ENV });
+        gitSync(
+          ["-c", "user.name=jumi", "-c", "user.email=jumi@localhost", "commit", "-m", "resolve conflict"],
+          workdir,
+          { ...ENV }
+        );
+        const stamp = buildPiAttemptStamp({
+          route: {
+            name: "pi-zen-main",
+            provider: "opencode",
+            model: "example-code-large",
+            endpoint: "https://opencode.ai/zen/v1",
+            fundingPool: "workspace-balance-pool",
+            payer: "workspace-balance",
+          } as never,
+          role: "conflict",
+          outcome: "ok",
+        });
+        let saved: string | undefined;
+        const skipped = await checkAndCatchUpPiConflict(
+          {
+            workdir,
+            env: { ...ENV },
+            defaultBranch: "main",
+            pinnedBaseSha: pinned.baseSha,
+            settlement: {
+              savePi: (async () => undefined) as (result: {
+                kind: "error";
+                error: string;
+                piAttempt: typeof stamp;
+              }) => Promise<void>,
+              stamp,
+              log: () => undefined,
+              prevError: null,
+              nowMs: () => 1_000_000,
+            },
+            commitMessage: "resolve conflict",
+            author: { name: "jumi", email: "jumi@localhost" },
+          },
+          async (reason) => {
+            saved = reason;
+          }
+        );
+        expect(saved).toBeUndefined();
+        expect(skipped).toBeUndefined();
+        const finalHead = gitSync(["rev-parse", "HEAD"], workdir);
+        expect(gitNoThrow(["merge-base", "--is-ancestor", pinned.baseSha, finalHead], workdir).code).toBe(0);
+        expect(gitNoThrow(["merge-base", "--is-ancestor", newBase, finalHead], workdir).code).toBe(0);
+        expect(await readFile(join(workdir, "feature.txt"), "utf8")).toContain("resolved-head-plus-base");
+        expect(await readFile(join(workdir, "other.txt"), "utf8")).toContain("other-new");
+      } finally {
+        await cleanup();
+      }
+    } finally {
+      await cleanupOrigin();
+    }
+  });
+
+  test("publish path: overlapping base advance never pushes and leaves a durable retry", async () => {
+    const { origin, cleanup: cleanupOrigin } = await initOrigin();
+    try {
+      const { workdir, cleanup, pinned } = await makeConflictedWorkdir(origin);
+      try {
+        await writeFile(join(workdir, "feature.txt"), "resolved-head-plus-base\n");
+        await writeFile(join(origin, "feature.txt"), "base-conflicting-change\n");
+        gitSync(["add", "-A"], origin, { ...ENV });
+        gitSync(["commit", "-m", "base B overlapping"], origin, { ...ENV });
+        const newBase = gitSync(["rev-parse", "HEAD"], origin);
+        gitSync(["add", "-A"], workdir, { ...ENV });
+        gitSync(
+          ["-c", "user.name=jumi", "-c", "user.email=jumi@localhost", "commit", "-m", "resolve conflict"],
+          workdir,
+          { ...ENV }
+        );
+        const beforeHead = gitSync(["rev-parse", "HEAD"], workdir);
+        const stamp = buildPiAttemptStamp({
+          route: {
+            name: "pi-zen-main",
+            provider: "opencode",
+            model: "example-code-large",
+            endpoint: "https://opencode.ai/zen/v1",
+            fundingPool: "workspace-balance-pool",
+            payer: "workspace-balance",
+          } as never,
+          role: "conflict",
+          outcome: "ok",
+        });
+        let saved: string | undefined;
+        let thrown: unknown;
+        try {
+          await checkAndCatchUpPiConflict(
+            {
+              workdir,
+              env: { ...ENV },
+              defaultBranch: "main",
+              pinnedBaseSha: pinned.baseSha,
+              settlement: {
+                savePi: (async () => undefined) as (result: {
+                  kind: "error";
+                  error: string;
+                  piAttempt: typeof stamp;
+                }) => Promise<void>,
+                stamp,
+                log: () => undefined,
+                prevError: null,
+                nowMs: () => 1_000_000,
+              },
+              commitMessage: "resolve conflict",
+              author: { name: "jumi", email: "jumi@localhost" },
+            },
+            async (reason) => {
+              saved = reason;
+            }
+          );
+        } catch (err) {
+          thrown = err;
+        }
+        expect(saved).toBeUndefined();
+        expect(isPiConflictBaseMovedError(thrown)).toBe(true);
+        if (!isPiConflictBaseMovedError(thrown)) throw new Error("expected PiConflictBaseMovedError");
+        expect(isPiConflictBaseMovedMarker(thrown.marker)).toBe(true);
+        expect(thrown.marker).toContain(newBase.slice(0, 12));
+        expect(thrown.latestBaseSha).toBe(newBase);
+        // Nothing partial was pushed or committed: HEAD unchanged, no merge state.
+        expect(gitSync(["rev-parse", "HEAD"], workdir)).toBe(beforeHead);
+        expect(gitNoThrow(["merge-base", "--is-ancestor", newBase, beforeHead], workdir).code).not.toBe(0);
+        expect(gitNoThrow(["rev-parse", "-q", "--verify", "MERGE_HEAD"], workdir).code).not.toBe(0);
+      } finally {
+        await cleanup();
+      }
+    } finally {
+      await cleanupOrigin();
+    }
+  });
+
   test("aborted merge and conflict markers are still rejected against the pin", async () => {
     const { origin, cleanup: cleanupOrigin } = await initOrigin();
     try {
@@ -309,7 +461,35 @@ describe("pi conflict base-moved real-git interleaving (no sleeps)", () => {
         expect(gitNoThrow(["merge-base", "--is-ancestor", competing, head], workdir).code).not.toBe(0);
         // The stale head is equally not an ancestor of the competitor.
         expect(gitNoThrow(["merge-base", "--is-ancestor", head, competing], workdir).code).toBe(0);
-        void pinned;
+        // The guarded publish path refuses to overwrite the competitor: the
+        // live head moved past the stale checkout head, so publication
+        // skips without running a push.
+        let pushes = 0;
+        const guarded = await guardAndPushPiWorkerBranch({
+          getPR: (async () =>
+            ({
+              number: 1,
+              state: "open",
+              merged: false,
+              head: { sha: competing, ref: "feature" },
+            }) as never) as (owner: string, repo: string, prNumber: number) => Promise<never>,
+          owner: "o",
+          repo: "r",
+          prNumber: 1,
+          kind: "conflict",
+          jobHeadSha: pinned.headSha,
+          checkoutHeadSha: head,
+          log: () => undefined,
+          run: (async () => {
+            pushes += 1;
+            return "";
+          }) as (args: string[], cwd: string) => Promise<string>,
+          workdir,
+          branch: "feature",
+          skipPush: false,
+        });
+        expect(guarded.status).toBe("skipped");
+        expect(pushes).toBe(0);
       } finally {
         await cleanup();
       }
