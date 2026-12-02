@@ -638,12 +638,16 @@ describe("allowlisted owner without an owner file", () => {
     // worker path, while the env listing still denies (#1123 counterexample).
     const { resolveOwnerWorkerDenial } = await import("../src/owner_denial.ts");
     for (const policy of [allowlist, otherAllowlist]) {
-      expect(await resolveOwnerWorkerDenial(missingApi(), "o", () => undefined, [], { ownerPolicy: policy })).toBeUndefined();
-      expect(await resolveOwnerWorkerDenial(missingApi(), "o", () => undefined, [], { ownerPolicy: policy })).toBeUndefined();
+      expect(
+        await resolveOwnerWorkerDenial(missingApi(), "o", () => undefined, [], { ownerPolicy: policy })
+      ).toBeUndefined();
+      expect(
+        await resolveOwnerWorkerDenial(missingApi(), "o", () => undefined, [], { ownerPolicy: policy })
+      ).toBeUndefined();
     }
-    expect(await resolveOwnerWorkerDenial(missingApi(), "o", () => undefined, ["o"], { ownerPolicy: allowlist })).toContain(
-      "o/.jumi/.jumi.yml"
-    );
+    expect(
+      await resolveOwnerWorkerDenial(missingApi(), "o", () => undefined, ["o"], { ownerPolicy: allowlist })
+    ).toContain("o/.jumi/.jumi.yml");
   });
   test("implement allows a default-allowlisted owner with no env listing: no denial", async () => {
     // Gitea deployments serve kirmanak out of the box (loadForgeBind
