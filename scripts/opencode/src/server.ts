@@ -2086,6 +2086,7 @@ export async function startReviewer(config: ServiceConfig, deps: StartReviewerDe
             forgeApi: boardForge,
             home: config.home,
             githubAppWarnings,
+            scope: { allowedOrgs: config.allowedOrgs, allowedRepos: config.allowedRepos },
           }),
         });
       } catch (err) {
