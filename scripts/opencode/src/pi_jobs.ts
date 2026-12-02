@@ -38,8 +38,8 @@ import {
 } from "./engine_scratch.ts";
 import { decideInfraRetry } from "./infra.ts";
 import { buildPiAttemptStamp, type PiAttemptRole, type PiAttemptStamp } from "./pi_attempt.ts";
+import { checkAndCatchUpPiConflict, checkPiConflictNoChanges } from "./pi_conflict_catchup.ts";
 import {
-  checkPiConflictCommitted,
   checkPiConflictPreCommit,
   piAbortMerge,
   piCommitAll,
@@ -1261,6 +1261,11 @@ export async function runPiWorkerJob(
   const seamWorkdir = opts.seams?.workdirForWorker;
   const workdir = seamWorkdir ?? join(opts.config.workdir, `jumi-pi-${opts.owner}-${opts.repo}-${opts.issueNumber}`);
   let release: PiWorkerCheckout | undefined;
+  // Pinned attempt pair for conflict jobs (jumi#1096): the PR head and
+  // target/base SHA observed when the parent started the merge. The
+  // resolution is validated against this pin, not against a refetched
+  // tracking ref, so a base advance alone never invalidates it.
+  let conflictPinned: { headSha: string; baseSha: string } | undefined;
   if (seamWorkdir === undefined) {
     try {
       release = opts.seams?.prepareCheckout
@@ -1403,6 +1408,7 @@ export async function runPiWorkerJob(
         });
         return { status: "up-to-date" };
       }
+      conflictPinned = { headSha: started.headSha, baseSha: started.baseSha };
     }
     const piProvenance = await startPiWorkerProvenanceSession(opts, release, log);
     const piProvenanceOpts = piProvenance.opts;
@@ -1640,6 +1646,7 @@ export async function runPiWorkerJob(
           prBody,
           prRemaining: store.getPrRemaining(),
           ...(piVerifyNote !== undefined ? { verifyNote: piVerifyNote } : {}),
+          ...(conflictPinned !== undefined ? { conflictPinned } : {}),
         },
         release!,
         workdir
@@ -1708,6 +1715,7 @@ async function publishPiWorkerRelease(
     prRemaining?: readonly RemainingItem[] | null | undefined;
     closingKeyword?: string;
     verifyNote?: string;
+    conflictPinned?: { headSha: string; baseSha: string };
   },
   release: PiWorkerCheckout,
   workdir: string
@@ -1754,17 +1762,26 @@ async function publishPiWorkerRelease(
         repo: opts.repo,
         api: opts.api,
       });
-      const checked = await checkPiConflictCommitted({
-        workdir,
-        env: release.env,
-        defaultBranch,
-        ...(opts.abortSignal ? { abortSignal: opts.abortSignal } : {}),
-      });
-      if (!checked.ok) {
-        await piAbortMerge(workdir, release.env, opts.abortSignal);
-        await opts.savePi({ kind: "error", error: checked.reason, piAttempt: opts.stamp });
-        return { status: "skipped", reason: checked.reason };
-      }
+      const noChanges = await checkPiConflictNoChanges(
+        {
+          workdir,
+          env: release.env,
+          defaultBranch,
+          ...(opts.conflictPinned?.baseSha ? { pinnedBaseSha: opts.conflictPinned.baseSha } : {}),
+          ...(opts.abortSignal ? { abortSignal: opts.abortSignal } : {}),
+          settlement: {
+            savePi: opts.savePi,
+            stamp: opts.stamp,
+            log: opts.log,
+            prevError: opts.prevError ?? null,
+            nowMs: () => nowMsOf(opts.seams),
+          },
+        },
+        async (reason) => {
+          await opts.savePi({ kind: "error", error: reason, piAttempt: opts.stamp });
+        }
+      );
+      if (noChanges) return noChanges;
     }
     await opts.savePi({ kind: "skip", reason: "pi worker: no changes", piAttempt: opts.stamp });
     if (opts.kind === "conflict") return { status: "up-to-date" };
@@ -1777,16 +1794,28 @@ async function publishPiWorkerRelease(
       repo: opts.repo,
       api: opts.api,
     });
-    const checked = await checkPiConflictCommitted({
-      workdir,
-      env: release.env,
-      defaultBranch,
-      ...(opts.abortSignal ? { abortSignal: opts.abortSignal } : {}),
-    });
-    if (!checked.ok) {
-      await opts.savePi({ kind: "error", error: checked.reason, piAttempt: opts.stamp });
-      return { status: "skipped", reason: checked.reason };
-    }
+    const caughtUp = await checkAndCatchUpPiConflict(
+      {
+        workdir,
+        env: release.env,
+        defaultBranch,
+        ...(opts.conflictPinned?.baseSha ? { pinnedBaseSha: opts.conflictPinned.baseSha } : {}),
+        ...(opts.abortSignal ? { abortSignal: opts.abortSignal } : {}),
+        settlement: {
+          savePi: opts.savePi,
+          stamp: opts.stamp,
+          log: opts.log,
+          prevError: opts.prevError ?? null,
+          nowMs: () => nowMsOf(opts.seams),
+        },
+        commitMessage: opts.title?.trim() ?? `jumi pi ${opts.kind} ${opts.owner}/${opts.repo}#${opts.issueNumber}`,
+        author: { name: gitName, email: gitEmail },
+      },
+      async (reason) => {
+        await opts.savePi({ kind: "error", error: reason, piAttempt: opts.stamp });
+      }
+    );
+    if (caughtUp) return caughtUp;
   }
   const run = (args: string[], cwd: string) =>
     opts.abortSignal

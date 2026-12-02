@@ -35,6 +35,7 @@ import { abandonProvenanceIntent, cancelIssueWork, implementIssue, issueJobKey }
 import { decideInfraRetry, type InfraCircuitBreaker, isInfraFailure } from "./infra.ts";
 import { loadOwnerLoginLists } from "./owner_login_lists.ts";
 import { ownerPolicyField } from "./owner_required_gate.ts";
+import { isPiConflictBaseMovedError } from "./pi_conflict_retry.ts";
 import type { PiInfraRetryError } from "./pi_jobs.ts";
 import { conflictJobIfUnmergeable, pushedPrNumber } from "./pickup.ts";
 import { parseSkipWhy } from "./pr_decision.ts";
@@ -1672,6 +1673,36 @@ export async function processWorkerTick(
         await abandonWorkerProvenance(store, row.id, "github rate-limit exhausted without push");
       } catch (exhaustErr) {
         logger(`worker rate-limit exhaust failed ${row.jobKey}: ${errorMessage(exhaustErr)}`);
+        try {
+          await store.expireLease(row.id, leasedBy, new Date(), failedRunnerNameForWorkerRetry(config, err));
+        } catch (expireErr) {
+          logger(`worker expire failed ${row.jobKey}: ${errorMessage(expireErr)}`);
+        }
+        await rependWorkerProvenance(store, row.id);
+      }
+      return "processed";
+    }
+    if (isPiConflictBaseMovedError(err)) {
+      // Validated Pi conflict resolution whose target moved (jumi#1096):
+      // durable bounded retry on the same row (survives restarts, coalesces
+      // wakes). No `saveResult` before the requeue so the retry is never
+      // blocked; exhaustion is settled terminally in `pi_jobs` with the
+      // distinct reason and operator action for the board.
+      try {
+        const failedRunner = failedRunnerNameForWorkerRetry(config, err);
+        await store.requeueInfra(
+          row.id,
+          leasedBy,
+          err.backoffMs,
+          err.marker,
+          undefined,
+          failedRunner,
+          err.piAttempt ? { harnessMode: "pi", piAttempt: err.piAttempt } : undefined
+        );
+        logger(`pi-conflict-base-moved ${row.jobKey} backoff=${err.backoffMs} n=${err.count}`);
+        await rependWorkerProvenance(store, row.id);
+      } catch (baseMovedErr) {
+        logger(`worker base-moved requeue failed ${row.jobKey}: ${errorMessage(baseMovedErr)}`);
         try {
           await store.expireLease(row.id, leasedBy, new Date(), failedRunnerNameForWorkerRetry(config, err));
         } catch (expireErr) {
