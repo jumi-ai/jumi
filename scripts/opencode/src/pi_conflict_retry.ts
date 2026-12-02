@@ -20,7 +20,7 @@ export const PI_CONFLICT_BASE_MOVED_PREFIX = "pi-conflict-base-moved:";
 
 /** Bounded ladder: a handful of fast retries, well inside a single shift. */
 export const PI_CONFLICT_BASE_MOVED_MAX_ATTEMPTS = 5;
-export const PI_CONFLICT_BASE_MOVED_BUDGET_MS = 30 * 60 * 1000;
+const PI_CONFLICT_BASE_MOVED_BUDGET_MS = 30 * 60 * 1000;
 const PI_CONFLICT_BASE_MOVED_BACKOFF_MS = [5_000, 15_000, 30_000, 60_000, 120_000] as const;
 
 function baseMovedBackoffMs(count: number): number {
@@ -32,7 +32,7 @@ export function isPiConflictBaseMovedMarker(error: string | null | undefined): b
   return typeof error === "string" && error.startsWith(PI_CONFLICT_BASE_MOVED_PREFIX);
 }
 
-export interface PiConflictBaseMovedMarker {
+interface PiConflictBaseMovedMarker {
   count: number;
   firstHitAt: number;
   latestBaseSha?: string;
@@ -49,11 +49,7 @@ function parsePiConflictBaseMovedMarker(error: string | null | undefined): PiCon
   return latestBaseSha ? { count, firstHitAt, latestBaseSha } : { count, firstHitAt };
 }
 
-function encodePiConflictBaseMovedMarker(
-  count: number,
-  firstHitAt: number,
-  latestBaseSha?: string
-): string {
+function encodePiConflictBaseMovedMarker(count: number, firstHitAt: number, latestBaseSha?: string): string {
   const base = `${PI_CONFLICT_BASE_MOVED_PREFIX}${count}:${firstHitAt}`;
   const suffix = latestBaseSha?.trim() ? `:${latestBaseSha.trim().slice(0, 40)}` : "";
   return `${base}${suffix}`;

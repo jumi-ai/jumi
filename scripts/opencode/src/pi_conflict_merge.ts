@@ -80,8 +80,7 @@ async function piGitOrThrow(
   // Test-only escape hatch for real-git fixtures over `file://`: production
   // never sets it, so the `protocol.file.allow=never` hardening stays in
   // force outside tests. The trailing `-c` wins over the earlier `never`.
-  const extra =
-    process.env.JUMI_TEST_ALLOW_FILE_PROTOCOL === "1" ? ["-c", "protocol.file.allow=always"] : [];
+  const extra = process.env.JUMI_TEST_ALLOW_FILE_PROTOCOL === "1" ? ["-c", "protocol.file.allow=always"] : [];
   return abortSignal
     ? runGit([...configArgs, ...extra, ...args], { cwd: workdir, env, signal: abortSignal })
     : runGit([...configArgs, ...extra, ...args], { cwd: workdir, env });

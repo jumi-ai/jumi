@@ -2,9 +2,12 @@ import { describe, expect, test } from "bun:test";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+
 // Real-git fixtures clone/fetch over `file://`; allow it for this suite only.
 // Production keeps `protocol.file.allow=never` (see pi_conflict_merge).
 process.env.JUMI_TEST_ALLOW_FILE_PROTOCOL = "1";
+
+import { attemptPiConflictCatchUp, readPiConflictLatestBase } from "../src/pi_conflict_catchup.ts";
 import {
   checkPiConflictCommitted,
   checkPiConflictPreCommit,
@@ -12,21 +15,16 @@ import {
   startPiConflictMerge,
 } from "../src/pi_conflict_merge.ts";
 import {
-  attemptPiConflictCatchUp,
-  readPiConflictLatestBase,
-} from "../src/pi_conflict_catchup.ts";
-import {
   decidePiConflictBaseMovedRetry,
   isPiConflictBaseMovedError,
   isPiConflictBaseMovedMarker,
   PI_CONFLICT_BASE_MOVED_MAX_ATTEMPTS,
-  piConflictBaseMovedExhaustedReason,
   PiConflictBaseMovedError,
+  piConflictBaseMovedExhaustedReason,
 } from "../src/pi_conflict_retry.ts";
-import { MemoryReviewJobStore } from "../src/review_jobs.ts";
-import { describePg, openTestSqlClient, pgDatabaseUrl } from "./pg.ts";
+import { MemoryReviewJobStore, PgReviewJobStore } from "../src/review_jobs.ts";
 import type { SqlClient } from "../src/sql_client.ts";
-import { PgReviewJobStore } from "../src/review_jobs.ts";
+import { describePg, openTestSqlClient, pgDatabaseUrl } from "./pg.ts";
 
 function gitSync(args: string[], cwd: string, env?: Record<string, string | undefined>): string {
   const proc = Bun.spawnSync(["git", ...args], {
@@ -53,12 +51,18 @@ function gitNoThrow(args: string[], cwd: string): { code: number; out: string; e
   return { code: proc.exitCode ?? 1, out: String(proc.stdout), err: String(proc.stderr) };
 }
 
-const ENV = { GIT_AUTHOR_NAME: "jumi", GIT_AUTHOR_EMAIL: "jumi@localhost", GIT_COMMITTER_NAME: "jumi", GIT_COMMITTER_EMAIL: "jumi@localhost" } as const;
+const ENV = {
+  GIT_AUTHOR_NAME: "jumi",
+  GIT_AUTHOR_EMAIL: "jumi@localhost",
+  GIT_COMMITTER_NAME: "jumi",
+  GIT_COMMITTER_EMAIL: "jumi@localhost",
+} as const;
 
 async function initOrigin(): Promise<{ origin: string; cleanup: () => Promise<void> }> {
   const root = await mkdtemp(join(tmpdir(), "pi-base-moved-origin-"));
   const origin = join(root, "origin");
-  await Bun.spawnSync(["git", "init", "-b", "main", origin]).exited;
+  const initProc = Bun.spawnSync(["git", "init", "-b", "main", origin]);
+  if (initProc.exitCode !== 0) throw new Error(`git init failed: ${String(initProc.stderr).slice(0, 2000)}`);
   gitSync(["config", "user.name", "jumi"], origin);
   gitSync(["config", "user.email", "jumi@localhost"], origin);
   await writeFile(join(origin, "feature.txt"), "base\n");
@@ -78,7 +82,12 @@ async function cloneWorkdir(origin: string): Promise<{ root: string; workdir: st
   return { root, workdir, cleanup: () => rm(root, { recursive: true, force: true }) };
 }
 
-async function makeConflictedWorkdir(origin: string): Promise<{ root: string; workdir: string; cleanup: () => Promise<void>; pinned: { headSha: string; baseSha: string } }> {
+async function makeConflictedWorkdir(origin: string): Promise<{
+  root: string;
+  workdir: string;
+  cleanup: () => Promise<void>;
+  pinned: { headSha: string; baseSha: string };
+}> {
   const { root, workdir, cleanup } = await cloneWorkdir(origin);
   // PR head: conflicting edit on feature.txt off base A.
   gitSync(["checkout", "-b", "feature"], workdir);
@@ -119,27 +128,42 @@ describe("pi conflict base-moved real-git interleaving (no sleeps)", () => {
         const pre = await checkPiConflictPreCommit({ workdir, env: { ...ENV }, defaultBranch: "main" });
         expect(pre.ok).toBe(true);
         gitSync(["add", "-A"], workdir, { ...ENV });
-        gitSync(["-c", "user.name=jumi", "-c", "user.email=jumi@localhost", "commit", "-m", "resolve conflict"], workdir, { ...ENV });
-        const pinnedCheck = await checkPiConflictCommitted({ workdir, env: { ...ENV }, defaultBranch: "main", pinnedBaseSha: pinnedBase });
+        gitSync(
+          ["-c", "user.name=jumi", "-c", "user.email=jumi@localhost", "commit", "-m", "resolve conflict"],
+          workdir,
+          { ...ENV }
+        );
+        const pinnedCheck = await checkPiConflictCommitted({
+          workdir,
+          env: { ...ENV },
+          defaultBranch: "main",
+          pinnedBaseSha: pinnedBase,
+        });
         expect(pinnedCheck.ok).toBe(true);
         // Fresh tracking ref is B, which the pinned commit does not contain yet.
-        const liveCheck = await checkPiConflictCommitted({ workdir, env: { ...ENV }, defaultBranch: "main" });
-        // The live check may still pass only when the fetch has not yet
-        // observed B; force the fetch path through the latest-base reader.
+        // Force the fetch path through the latest-base reader (the live check
+        // may still pass only when the fetch has not yet observed B).
         const latest = await readPiConflictLatestBase({ workdir, env: { ...ENV }, defaultBranch: "main" });
         expect(latest.fetchOk).toBe(true);
         expect(latest.baseSha).toBe(newBase);
         const attempt = await attemptPiConflictCatchUp({ workdir, env: { ...ENV }, latestBaseSha: latest.baseSha! });
         expect(attempt.status).toBe("needs-commit");
         gitSync(["add", "-A"], workdir, { ...ENV });
-        gitSync(["-c", "user.name=jumi", "-c", "user.email=jumi@localhost", "commit", "-m", "catch up to B"], workdir, { ...ENV });
+        gitSync(["-c", "user.name=jumi", "-c", "user.email=jumi@localhost", "commit", "-m", "catch up to B"], workdir, {
+          ...ENV,
+        });
         const finalHead = gitSync(["rev-parse", "HEAD"], workdir);
         // Assert the resulting head and ancestry, not just job status.
         expect(gitNoThrow(["merge-base", "--is-ancestor", pinnedBase, finalHead], workdir).code).toBe(0);
         expect(gitNoThrow(["merge-base", "--is-ancestor", newBase, finalHead], workdir).code).toBe(0);
         expect(await readFile(join(workdir, "feature.txt"), "utf8")).toContain("resolved-head-plus-base");
         expect(await readFile(join(workdir, "other.txt"), "utf8")).toContain("other-new");
-        const committed = await checkPiConflictCommitted({ workdir, env: { ...ENV }, defaultBranch: "main", pinnedBaseSha: newBase });
+        const committed = await checkPiConflictCommitted({
+          workdir,
+          env: { ...ENV },
+          defaultBranch: "main",
+          pinnedBaseSha: newBase,
+        });
         expect(committed.ok).toBe(true);
       } finally {
         await cleanup();
@@ -162,8 +186,17 @@ describe("pi conflict base-moved real-git interleaving (no sleeps)", () => {
         gitSync(["commit", "-m", "base B overlapping"], origin, { ...ENV });
         const newBase = gitSync(["rev-parse", "HEAD"], origin);
         gitSync(["add", "-A"], workdir, { ...ENV });
-        gitSync(["-c", "user.name=jumi", "-c", "user.email=jumi@localhost", "commit", "-m", "resolve conflict"], workdir, { ...ENV });
-        const pinnedCheck = await checkPiConflictCommitted({ workdir, env: { ...ENV }, defaultBranch: "main", pinnedBaseSha: pinned.baseSha });
+        gitSync(
+          ["-c", "user.name=jumi", "-c", "user.email=jumi@localhost", "commit", "-m", "resolve conflict"],
+          workdir,
+          { ...ENV }
+        );
+        const pinnedCheck = await checkPiConflictCommitted({
+          workdir,
+          env: { ...ENV },
+          defaultBranch: "main",
+          pinnedBaseSha: pinned.baseSha,
+        });
         expect(pinnedCheck.ok).toBe(true);
         const latest = await readPiConflictLatestBase({ workdir, env: { ...ENV }, defaultBranch: "main" });
         expect(latest.baseSha).toBe(newBase);
@@ -179,7 +212,10 @@ describe("pi conflict base-moved real-git interleaving (no sleeps)", () => {
         expect(decision.action).toBe("requeue");
         if (decision.action === "requeue") {
           expect(isPiConflictBaseMovedMarker(decision.marker)).toBe(true);
-          const err = new PiConflictBaseMovedError("pi conflict base moved: test", decision, { latestBaseSha: newBase, pinnedBaseSha: pinned.baseSha });
+          const err = new PiConflictBaseMovedError("pi conflict base moved: test", decision, {
+            latestBaseSha: newBase,
+            pinnedBaseSha: pinned.baseSha,
+          });
           expect(isPiConflictBaseMovedError(err)).toBe(true);
         }
       } finally {
@@ -199,7 +235,12 @@ describe("pi conflict base-moved real-git interleaving (no sleeps)", () => {
         // Session aborts instead of resolving.
         await piAbortMerge(workdir, { ...ENV });
         gitSync(["add", "-A"], workdir, { ...ENV });
-        const aborted = await checkPiConflictCommitted({ workdir, env: { ...ENV }, defaultBranch: "main", pinnedBaseSha: pinned.baseSha });
+        const aborted = await checkPiConflictCommitted({
+          workdir,
+          env: { ...ENV },
+          defaultBranch: "main",
+          pinnedBaseSha: pinned.baseSha,
+        });
         expect(aborted.ok).toBe(false);
         expect(!aborted.ok && aborted.reason).toContain("pinned base");
         // Markers left behind are rejected even when ancestry would pass.
@@ -222,8 +263,15 @@ describe("pi conflict base-moved real-git interleaving (no sleeps)", () => {
       try {
         await writeFile(join(workdir, "feature.txt"), "resolved\n");
         gitSync(["add", "-A"], workdir, { ...ENV });
-        gitSync(["-c", "user.name=jumi", "-c", "user.email=jumi@localhost", "commit", "-m", "resolve"], workdir, { ...ENV });
-        const checked = await checkPiConflictCommitted({ workdir, env: { ...ENV }, defaultBranch: "main", pinnedBaseSha: pinned.baseSha });
+        gitSync(["-c", "user.name=jumi", "-c", "user.email=jumi@localhost", "commit", "-m", "resolve"], workdir, {
+          ...ENV,
+        });
+        const checked = await checkPiConflictCommitted({
+          workdir,
+          env: { ...ENV },
+          defaultBranch: "main",
+          pinnedBaseSha: pinned.baseSha,
+        });
         expect(checked.ok).toBe(true);
         const latest = await readPiConflictLatestBase({ workdir, env: { ...ENV }, defaultBranch: "main" });
         expect(latest.baseSha).toBe(pinned.baseSha);
@@ -245,14 +293,18 @@ describe("pi conflict base-moved real-git interleaving (no sleeps)", () => {
       try {
         await writeFile(join(workdir, "feature.txt"), "resolved\n");
         gitSync(["add", "-A"], workdir, { ...ENV });
-        gitSync(["-c", "user.name=jumi", "-c", "user.email=jumi@localhost", "commit", "-m", "resolve"], workdir, { ...ENV });
+        gitSync(["-c", "user.name=jumi", "-c", "user.email=jumi@localhost", "commit", "-m", "resolve"], workdir, {
+          ...ENV,
+        });
         const head = gitSync(["rev-parse", "HEAD"], workdir);
         // A competing head update C is not an ancestor of the stale attempt:
         // the guarded push must refuse instead of overwriting it.
         gitSync(["checkout", "-b", "competing"], workdir);
         await writeFile(join(workdir, "feature.txt"), "competitor\n");
         gitSync(["add", "-A"], workdir, { ...ENV });
-        gitSync(["-c", "user.name=jumi", "-c", "user.email=jumi@localhost", "commit", "-m", "competitor"], workdir, { ...ENV });
+        gitSync(["-c", "user.name=jumi", "-c", "user.email=jumi@localhost", "commit", "-m", "competitor"], workdir, {
+          ...ENV,
+        });
         const competing = gitSync(["rev-parse", "HEAD"], workdir);
         expect(gitNoThrow(["merge-base", "--is-ancestor", competing, head], workdir).code).not.toBe(0);
         // The stale head is equally not an ancestor of the competitor.
@@ -274,8 +326,15 @@ describe("pi conflict base-moved real-git interleaving (no sleeps)", () => {
       try {
         await writeFile(join(workdir, "feature.txt"), "resolved\n");
         gitSync(["add", "-A"], workdir, { ...ENV });
-        gitSync(["-c", "user.name=jumi", "-c", "user.email=jumi@localhost", "commit", "-m", "resolve"], workdir, { ...ENV });
-        const checked = await checkPiConflictCommitted({ workdir, env: { ...ENV }, defaultBranch: "main", pinnedBaseSha: pinned.baseSha });
+        gitSync(["-c", "user.name=jumi", "-c", "user.email=jumi@localhost", "commit", "-m", "resolve"], workdir, {
+          ...ENV,
+        });
+        const checked = await checkPiConflictCommitted({
+          workdir,
+          env: { ...ENV },
+          defaultBranch: "main",
+          pinnedBaseSha: pinned.baseSha,
+        });
         expect(checked.ok).toBe(true);
         gitSync(["remote", "remove", "origin"], workdir);
         const latest = await readPiConflictLatestBase({ workdir, env: { ...ENV }, defaultBranch: "main" });
@@ -329,13 +388,25 @@ describe("pi conflict base-moved retry ladder", () => {
     const row = leasedRow!;
     const decision = decidePiConflictBaseMovedRetry(null, 2_000, "baseB");
     if (decision.action !== "requeue") throw new Error("expected requeue");
-    const ok = await store.requeueInfra(row.id, "worker", decision.backoffMs, decision.marker, new Date(2_000), null, undefined);
+    const ok = await store.requeueInfra(
+      row.id,
+      "worker",
+      decision.backoffMs,
+      decision.marker,
+      new Date(2_000),
+      null,
+      undefined
+    );
     expect(ok).toBe(true);
     const again = await store.get(row.id);
     expect(again?.error).toBe(decision.marker);
     expect(isPiConflictBaseMovedMarker(again?.error)).toBe(true);
     // A second wake coalesces on the same row: newest pair wins.
-    const leased = await store.lease("worker", 60_000, new Date(2_000 + decision.backoffMs + 1), ["implement", "follow-up", "conflict"]);
+    const leased = await store.lease("worker", 60_000, new Date(2_000 + decision.backoffMs + 1), [
+      "implement",
+      "follow-up",
+      "conflict",
+    ]);
     expect(leased).toBeDefined();
     const second = decidePiConflictBaseMovedRetry(leased!.error ?? null, 3_000, "baseC");
     if (second.action !== "requeue") throw new Error("expected requeue");
@@ -344,7 +415,11 @@ describe("pi conflict base-moved retry ladder", () => {
   });
 
   test("exhaustion reason names the operator action", () => {
-    const reason = piConflictBaseMovedExhaustedReason({ defaultBranch: "main", attempts: PI_CONFLICT_BASE_MOVED_MAX_ATTEMPTS, latestBaseSha: "abc123" });
+    const reason = piConflictBaseMovedExhaustedReason({
+      defaultBranch: "main",
+      attempts: PI_CONFLICT_BASE_MOVED_MAX_ATTEMPTS,
+      latestBaseSha: "abc123",
+    });
     expect(reason).toContain("pi conflict base moved");
     expect(reason).toContain("board");
   });
@@ -360,7 +435,9 @@ describePg("pi conflict base-moved postgres queue", () => {
     store = new PgReviewJobStore(sql);
     await store.migrate();
     try {
-      await sql.unsafe(`TRUNCATE review_jobs, follow_up_wake_causes, issue_skip_latches, jumi_run_usage RESTART IDENTITY`);
+      await sql.unsafe(
+        `TRUNCATE review_jobs, follow_up_wake_causes, issue_skip_latches, jumi_run_usage RESTART IDENTITY`
+      );
       const { makeIssueJob: makePgJob } = await import("./fixtures.ts");
       const enqueued = await store.enqueueIssue(makePgJob({ delivery: "pi-base-moved-pg-1", headSha: "h1" }));
       expect(enqueued.queued).toBe(true);
@@ -372,7 +449,9 @@ describePg("pi conflict base-moved postgres queue", () => {
       const row = claimed!;
       const first = decidePiConflictBaseMovedRetry(null, 2_000, "baseB");
       if (first.action !== "requeue") throw new Error("expected requeue");
-      expect(await store.requeueInfra(row.id, "worker", first.backoffMs, first.marker, new Date(2_000), null, undefined)).toBe(true);
+      expect(
+        await store.requeueInfra(row.id, "worker", first.backoffMs, first.marker, new Date(2_000), null, undefined)
+      ).toBe(true);
       // Simulate a worker restart: reopen the client and confirm the
       // obligation survived with the distinct marker.
       await sql.close?.();
@@ -380,11 +459,25 @@ describePg("pi conflict base-moved postgres queue", () => {
       store = new PgReviewJobStore(sql);
       const reread = await store.get(row.id);
       expect(reread?.error).toBe(first.marker);
-      const claimed2 = await store.lease("worker", 60_000, new Date(2_000 + first.backoffMs + 1), ["implement", "follow-up", "conflict"]);
+      const claimed2 = await store.lease("worker", 60_000, new Date(2_000 + first.backoffMs + 1), [
+        "implement",
+        "follow-up",
+        "conflict",
+      ]);
       expect(claimed2).toBeDefined();
       const second = decidePiConflictBaseMovedRetry(claimed2!.error ?? null, 3_000, "baseC");
       if (second.action !== "requeue") throw new Error("expected requeue");
-      expect(await store.requeueInfra(claimed2!.id, "worker", second.backoffMs, second.marker, new Date(3_000), null, undefined)).toBe(true);
+      expect(
+        await store.requeueInfra(
+          claimed2!.id,
+          "worker",
+          second.backoffMs,
+          second.marker,
+          new Date(3_000),
+          null,
+          undefined
+        )
+      ).toBe(true);
       expect((await store.get(row.id))?.error).toContain("baseC");
       // Drive to exhaustion: the terminal reason stays visible on the row.
       let prev: string | null = (await store.get(row.id))?.error ?? null;

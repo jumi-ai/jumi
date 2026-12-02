@@ -23,6 +23,7 @@ import {
   STUCK_KICK_ALIASES,
 } from "./kick.ts";
 import { type PiAttemptStamp, piAttemptStampFromRecord, piAttemptStampToRecord } from "./pi_attempt.ts";
+import { PI_CONFLICT_BASE_MOVED_PREFIX } from "./pi_conflict_retry.ts";
 import { parseSkipWhy } from "./pr_decision.ts";
 import {
   MemoryProvenanceStore,
@@ -39,7 +40,6 @@ import {
 } from "./push_confirm.ts";
 import type { EnqueueResult } from "./queue.ts";
 import { isQuotaWaitMarker } from "./quota.ts";
-import { PI_CONFLICT_BASE_MOVED_PREFIX } from "./pi_conflict_retry.ts";
 import { canonicalKickCoords, type RequeueForgeSnapshot, requeueForgeRefusal } from "./requeue_gate.ts";
 import { BODY_ONLY_REVIEW_ACTION, isTerminalSkipReason, type PersistReviewResult, reviewJobKey } from "./review.ts";
 import { isConflictLookupRetryMarker, isConflictWaitMarker } from "./review_conflict.ts";

@@ -35,8 +35,8 @@ import { abandonProvenanceIntent, cancelIssueWork, implementIssue, issueJobKey }
 import { decideInfraRetry, type InfraCircuitBreaker, isInfraFailure } from "./infra.ts";
 import { loadOwnerLoginLists } from "./owner_login_lists.ts";
 import { ownerPolicyField } from "./owner_required_gate.ts";
-import type { PiInfraRetryError } from "./pi_jobs.ts";
 import { isPiConflictBaseMovedError } from "./pi_conflict_retry.ts";
+import type { PiInfraRetryError } from "./pi_jobs.ts";
 import { conflictJobIfUnmergeable, pushedPrNumber } from "./pickup.ts";
 import { parseSkipWhy } from "./pr_decision.ts";
 import { ReviewQueue } from "./queue.ts";

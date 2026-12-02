@@ -38,18 +38,14 @@ import {
 } from "./engine_scratch.ts";
 import { decideInfraRetry } from "./infra.ts";
 import { buildPiAttemptStamp, type PiAttemptRole, type PiAttemptStamp } from "./pi_attempt.ts";
+import { checkAndCatchUpPiConflict, checkPiConflictNoChanges } from "./pi_conflict_catchup.ts";
 import {
-  checkPiConflictCommitted,
   checkPiConflictPreCommit,
   piAbortMerge,
   piCommitAll,
   piResolveConflictDefaultBranch,
   startPiConflictMerge,
 } from "./pi_conflict_merge.ts";
-import {
-  checkAndCatchUpPiConflict,
-  checkPiConflictNoChanges,
-} from "./pi_conflict_catchup.ts";
 import { runPiHop } from "./pi_hop.ts";
 import {
   abandonPiWorkerNoPushIntent,
@@ -1812,8 +1808,7 @@ async function publishPiWorkerRelease(
           prevError: opts.prevError ?? null,
           nowMs: () => nowMsOf(opts.seams),
         },
-        commitMessage:
-          opts.title?.trim() ?? `jumi pi ${opts.kind} ${opts.owner}/${opts.repo}#${opts.issueNumber}`,
+        commitMessage: opts.title?.trim() ?? `jumi pi ${opts.kind} ${opts.owner}/${opts.repo}#${opts.issueNumber}`,
         author: { name: gitName, email: gitEmail },
       },
       async (reason) => {

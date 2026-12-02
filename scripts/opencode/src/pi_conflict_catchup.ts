@@ -9,19 +9,15 @@
  * on the newest observed pair.
  */
 
-import {
-  checkPiConflictCommitted,
-  piAbortMerge,
-  piCommitAll,
-} from "./pi_conflict_merge.ts";
+import type { PiAttemptStamp } from "./pi_attempt.ts";
+import { checkPiConflictCommitted, piAbortMerge, piCommitAll } from "./pi_conflict_merge.ts";
 import {
   decidePiConflictBaseMovedRetry,
   PI_CONFLICT_BASE_MOVED_MAX_ATTEMPTS,
+  PiConflictBaseMovedError,
   piConflictBaseMovedExhaustedReason,
   piConflictBaseMovedMessage,
-  PiConflictBaseMovedError,
 } from "./pi_conflict_retry.ts";
-import type { PiAttemptStamp } from "./pi_attempt.ts";
 import { gitConfigArgs, runGit } from "./workspace.ts";
 
 function piLines(text: string): string[] {
@@ -38,8 +34,7 @@ async function piGit(
   abortSignal?: AbortSignal
 ): Promise<string> {
   const configArgs = gitConfigArgs();
-  const extra =
-    process.env.JUMI_TEST_ALLOW_FILE_PROTOCOL === "1" ? ["-c", "protocol.file.allow=always"] : [];
+  const extra = process.env.JUMI_TEST_ALLOW_FILE_PROTOCOL === "1" ? ["-c", "protocol.file.allow=always"] : [];
   return abortSignal
     ? runGit([...configArgs, ...extra, ...args], { cwd: workdir, env, signal: abortSignal })
     : runGit([...configArgs, ...extra, ...args], { cwd: workdir, env });
@@ -240,7 +235,7 @@ async function catchUpPiConflictToLatestBase(opts: {
   };
 }
 
-export interface PiConflictBaseMovedSettlement {
+interface PiConflictBaseMovedSettlement {
   savePi: (result: { kind: "error"; error: string; piAttempt: PiAttemptStamp }) => Promise<void>;
   stamp: PiAttemptStamp;
   log: (message: string) => void;
@@ -379,13 +374,10 @@ export async function checkAndCatchUpPiConflict(
     ...(abortSignal ? { abortSignal } : {}),
   });
   if (caughtUp.status !== "base-moved") return undefined;
-  return settlePiConflictBaseMoved(
-    settlement,
-    {
-      defaultBranch,
-      pinnedBaseSha: (pinnedBaseSha ?? caughtUp.pinnedBaseSha ?? "").trim() || caughtUp.latestBaseSha,
-      latestBaseSha: caughtUp.latestBaseSha,
-      readFailed: caughtUp.readFailed === true,
-    }
-  );
+  return settlePiConflictBaseMoved(settlement, {
+    defaultBranch,
+    pinnedBaseSha: (pinnedBaseSha ?? caughtUp.pinnedBaseSha ?? "").trim() || caughtUp.latestBaseSha,
+    latestBaseSha: caughtUp.latestBaseSha,
+    readFailed: caughtUp.readFailed === true,
+  });
 }
