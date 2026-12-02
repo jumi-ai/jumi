@@ -1,5 +1,4 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { join } from "node:path";
 import { AUTH_DEATH_REASON, providerAuthDeathForRun } from "../src/auth.ts";
 import { auditChildEnv } from "../src/child_env.ts";
 import {

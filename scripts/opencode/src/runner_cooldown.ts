@@ -27,16 +27,6 @@ export const DEFAULT_RUNNER_COOLDOWN_CONFIG: RunnerCooldownConfig = {
   authMs: RUNNER_AUTH_COOLDOWN_DEFAULT_MS,
 };
 
-function resolveRunnerCooldown(input?: Partial<RunnerCooldownConfig> | null): RunnerCooldownConfig {
-  if (!input) return { ...DEFAULT_RUNNER_COOLDOWN_CONFIG };
-  return {
-    quotaMs: input.quotaMs ?? DEFAULT_RUNNER_COOLDOWN_CONFIG.quotaMs,
-    quotaMaxMs: input.quotaMaxMs ?? DEFAULT_RUNNER_COOLDOWN_CONFIG.quotaMaxMs,
-    creditMs: input.creditMs ?? DEFAULT_RUNNER_COOLDOWN_CONFIG.creditMs,
-    authMs: input.authMs ?? DEFAULT_RUNNER_COOLDOWN_CONFIG.authMs,
-  };
-}
-
 function fail(message: string): never {
   throw new Error(message);
 }
@@ -234,9 +224,6 @@ export class RunnerCooldownStore {
   }
 }
 
-const engineRunnerCooldowns = new RunnerCooldownStore();
-const workerRunnerCooldowns = new RunnerCooldownStore();
-
 function isCreditFailureResult(result: EngineResult): boolean {
   return result.status === "stuck" && isCreditBalanceText(result.message ?? "");
 }
@@ -299,16 +286,6 @@ export function recordRunnerCooldownForFailure(
   return store.recordQuota(runnerName, { retryAfterMs, quotaResetAtMs, nowMs: input.nowMs, config: input.config });
 }
 
-function healthyRunnerNames(
-  chain: readonly { name: string }[],
-  store: RunnerCooldownStore | undefined,
-  nowMs: number,
-  fingerprints?: Record<string, string | undefined>
-): string[] {
-  if (!store) return chain.map((r) => r.name);
-  return chain.filter((r) => !store.isCooled(r.name, nowMs, fingerprints?.[r.name])).map((r) => r.name);
-}
-
 export function allRunnersCooled(
   chain: readonly { name: string }[],
   store: RunnerCooldownStore | undefined,
@@ -344,17 +321,6 @@ export function logRunnerCooldown(
     reason: input.reason,
     until: new Date(input.untilMs).toISOString(),
     source: input.source,
-  });
-}
-
-function logRunnerSkippedCooldown(
-  log: (message: string) => void,
-  input: { runner: string; untilMs: number; reason: RunnerCooldownReason }
-): void {
-  logDiagnostic(log, "runner_skipped_cooldown", {
-    runner: input.runner,
-    until: new Date(input.untilMs).toISOString(),
-    reason: input.reason,
   });
 }
 

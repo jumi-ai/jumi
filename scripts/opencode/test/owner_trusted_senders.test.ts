@@ -35,7 +35,7 @@ function makeApi(scenario: Scenario, opts?: { takeoverAuthors?: string[] }) {
   const ownerEntry = scenario.ownerYaml;
   const takeoverAuthors = opts?.takeoverAuthors;
   const api = {
-    getRepo: async (owner: string, repo: string) => {
+    getRepo: async (_owner: string, repo: string) => {
       if (repo === "jumi-config" || repo === ".jumi") {
         if (ownerEntry === "missing-repo") {
           throw new Error("GitHub API GET https://example.test/repos/o/jumi-config → 404: not found");
@@ -43,7 +43,7 @@ function makeApi(scenario: Scenario, opts?: { takeoverAuthors?: string[] }) {
       }
       return { default_branch: "main" } as never;
     },
-    getRepoFile: async (owner: string, repo: string, _path: string, _ref: string) => {
+    getRepoFile: async (_owner: string, repo: string, _path: string, _ref: string) => {
       if (repo === "jumi-config" || repo === ".jumi") {
         if (ownerEntry === undefined || ownerEntry === "missing-repo") return { found: false } as never;
         if (typeof ownerEntry === "object" && "throw" in ownerEntry) throw (ownerEntry as { throw: Error }).throw;

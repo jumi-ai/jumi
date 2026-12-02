@@ -39,7 +39,6 @@ import {
   sha256Hex,
   signMetaPayload,
   storeFindingForMeta,
-  stripReviewMeta,
   textSeverityOfFinding,
   verifyReviewMeta,
 } from "../src/review_meta.ts";

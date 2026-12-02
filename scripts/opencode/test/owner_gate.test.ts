@@ -51,7 +51,7 @@ function makeRecordingForge(
       }
       return { default_branch: "main", name: repo, full_name: `${owner}/${repo}` };
     },
-    getRepoFile: async (owner: string, repo: string, path: string, _ref: string) => {
+    getRepoFile: async (_owner: string, repo: string, _path: string, _ref: string) => {
       if (repo === ".jumi" || repo === "jumi-config") {
         if (opts.ownerThrows) throw opts.ownerThrows;
         if (opts.ownerMissing) return { found: false };
@@ -318,11 +318,11 @@ describe("owner settings denial (#1028)", () => {
     const markerCalls: string[] = [];
     const takeoverApi = {
       ...fake.api,
-      addIssueLabel: async (...args: unknown[]) => {
+      addIssueLabel: async (..._args: unknown[]) => {
         markerCalls.push("label");
         return undefined;
       },
-      addIssueAssignees: async (...args: unknown[]) => {
+      addIssueAssignees: async (..._args: unknown[]) => {
         markerCalls.push("assignees");
         return undefined;
       },
@@ -386,7 +386,7 @@ describe("owner settings denial (#1028)", () => {
         scheduled.push("schedule");
       },
       getRepo: async () => ({ default_branch: "main" }),
-      getRepoFile: async (owner: string, repo: string, path: string, _ref: string) => {
+      getRepoFile: async (_owner: string, repo: string, _path: string, _ref: string) => {
         if (repo === ".jumi" || repo === "jumi-config") return { found: true, content: INVALID_OWNER };
         return { found: true, content: "automerge: true\n" };
       },
@@ -436,7 +436,7 @@ describe("owner settings denial (#1028)", () => {
         scheduled.push("schedule");
       },
       getRepo: async () => ({ default_branch: "main" }),
-      getRepoFile: async (owner: string, repo: string, path: string, _ref: string) => {
+      getRepoFile: async (_owner: string, repo: string, _path: string, _ref: string) => {
         if (repo === ".jumi" || repo === "jumi-config") return { found: true, content: INVALID_OWNER };
         return { found: true, content: "automerge: true\n" };
       },
@@ -508,7 +508,7 @@ describe("owner settings denial (#1028)", () => {
     const scheduleApi = {
       ...fake.api,
       getRepo: async () => ({ default_branch: "main" }),
-      getRepoFile: async (owner: string, repo: string, _p: string, _r: string) => {
+      getRepoFile: async (_owner: string, repo: string, _p: string, _r: string) => {
         if (repo === ".jumi" || repo === "jumi-config") return { found: true, content: INVALID_OWNER };
         return { found: true, content: "automerge: true\n" };
       },
@@ -600,7 +600,6 @@ describe("owner settings denial (#1028)", () => {
   });
 
   test("unlabelling still cancels while blocked", async () => {
-    const fake = makeRecordingForge({ ownerContent: INVALID_OWNER });
     const queue = fakeQueue();
     queue.enqueue({ owner: "acme", repo: "demo", index: 61, kind: "pickup" });
     // Cancel paths bypass the owner gate by design.
@@ -645,7 +644,7 @@ describe("owner settings denial (#1028)", () => {
     const scheduleApi = {
       ...fake.api,
       getRepo: async () => ({ default_branch: "main" }),
-      getRepoFile: async (owner: string, repo: string, _p: string, _r: string) => {
+      getRepoFile: async (_owner: string, repo: string, _p: string, _r: string) => {
         if (repo === ".jumi" || repo === "jumi-config") return { found: true, content: VALID_OWNER };
         return { found: true, content: "automerge: true\n" };
       },
@@ -671,7 +670,7 @@ describe("owner settings denial (#1028)", () => {
     const scheduleApi2 = {
       ...fakeUnread.api,
       getRepo: async () => ({ default_branch: "main" }),
-      getRepoFile: async (owner: string, repo: string, _p: string, _r: string) => {
+      getRepoFile: async (_owner: string, repo: string, _p: string, _r: string) => {
         if (repo === ".jumi" || repo === "jumi-config") return { found: true, content: VALID_OWNER };
         return { found: true, content: "automerge: true\n" };
       },

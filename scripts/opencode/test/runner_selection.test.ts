@@ -25,7 +25,7 @@ import {
 } from "../src/runners.ts";
 import { loadWorkerConfig } from "../src/worker_config.ts";
 import { makeReviewApi } from "./fakes/forge.ts";
-import { makeComment, makeFile, makeIssue, makePR, makeRepo } from "./fixtures.ts";
+import { makeFile } from "./fixtures.ts";
 
 const spark: NamedRunner = { name: "spark", type: "opencode", model: "provider-a/spark", variant: "xhigh" };
 const grok: NamedRunner = { name: "grok", type: "opencode", model: "provider-b/grok", variant: "high" };

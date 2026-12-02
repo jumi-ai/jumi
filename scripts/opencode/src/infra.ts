@@ -152,6 +152,3 @@ export class InfraCircuitBreaker {
     this.mode = "closed";
   }
 }
-
-const engineInfraBreaker = new InfraCircuitBreaker();
-const workerInfraBreaker = new InfraCircuitBreaker();

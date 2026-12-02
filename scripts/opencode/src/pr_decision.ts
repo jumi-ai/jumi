@@ -198,11 +198,11 @@ function conflictCapStickyFor(round: number, max: number): string {
   return `${conflictCapReasonFor(round, max)} — run a stuck kick to retry`;
 }
 
-export function sharedFailureReasonFor(firstPr: number, check: string): string {
+function sharedFailureReasonFor(firstPr: number, check: string): string {
   return `waiting on #${firstPr} (check ${check})`;
 }
 
-export function sharedFailureStickyFor(firstPr: number, check: string, defaultBranch: string): string {
+function sharedFailureStickyFor(firstPr: number, check: string, defaultBranch: string): string {
   return `Same failure as #${firstPr} (check ${check}); waiting for that fix to reach \`${defaultBranch}\`.`;
 }
 

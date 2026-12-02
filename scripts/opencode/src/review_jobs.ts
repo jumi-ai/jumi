@@ -10,7 +10,6 @@ import {
   type FollowUpWakeCauseStore,
   MemoryFollowUpWakeCauseStore,
   PgFollowUpWakeCauseStore,
-  payloadGenerationOf,
   resolveFollowUpWakeCauseId,
 } from "./followup_wake_causes.ts";
 import { GITHUB_RATE_LIMIT_WAIT_PREFIX, isGithubRateLimitWaitMarker } from "./github_rate_limit.ts";
@@ -888,9 +887,6 @@ export function stuckIdempotencyMismatch(
  * `follow-up`; the live `mergeable === false` check in `stuckKickJobKind`
  * remains the forge-state override.
  */
-function isConflictStuckReason(reason: string | null | undefined): boolean {
-  return parseSkipWhy(reason).kickKind === "conflict";
-}
 
 /**
  * Which worker job a stuck kick queues. Conflict resolution runs first: a

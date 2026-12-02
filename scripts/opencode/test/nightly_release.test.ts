@@ -338,7 +338,7 @@ describe("rolling release-blocked issue", () => {
   });
 
   test("find lists the open rolling issue; latest tag and statuses read through fakes", async () => {
-    const fetchImpl = async (input: string, init?: RequestInit) => {
+    const fetchImpl = async (input: string, _init?: RequestInit) => {
       const url = String(input);
       if (url.includes("/issues?state=open")) {
         return new Response(JSON.stringify([{ number: 9, state: "open" }]), { status: 200 });

@@ -72,7 +72,6 @@ function readCodexPin(content: string) {
 
 // Synthetic fixtures only: the representative-update simulation is about the
 // regex managers and autoReplace templates, not about any real release.
-const SYN_OLD_VERSION = "0.0.1";
 const SYN_NEW_VERSION = "0.0.2";
 const SYN_OLD_TAG = "rust-v0.0.1";
 const SYN_NEW_TAG = "rust-v0.0.2";

@@ -17,13 +17,7 @@ import {
 } from "../src/review_meta.ts";
 import { buildKeyedPriors } from "../src/review_prior.ts";
 import { type KeyedPriorInfo, ReviewVerdictStore } from "../src/review_verdict_store.ts";
-import {
-  findingFingerprint,
-  parseReviewFindings,
-  parseReviewOutput,
-  publishedFindingBlocks,
-  reviewFindingLines,
-} from "../src/verdict.ts";
+import { findingFingerprint, parseReviewFindings, parseReviewOutput, publishedFindingBlocks } from "../src/verdict.ts";
 import type { GitRunner } from "../src/workspace.ts";
 import { makeComment } from "./fixtures.ts";
 
@@ -39,7 +33,6 @@ const HEAD = "abc1234def5678abc1234def5678abc1234def56";
 const OTHER_HEAD = "feedfacefeedfacefeedfacefeedfacefeedface";
 const MARKER = "<!-- jumi-review:o/r#7 -->";
 const BOT = "jumi";
-const SUCCESS_TRAILER = "<!-- jumi-check: success -->";
 const FAIL_TRAILER = "<!-- jumi-check: failure; 1 blocking -->";
 
 function keyedPrior(overrides: Partial<KeyedPriorInfo> & { key: string }): KeyedPriorInfo {

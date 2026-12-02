@@ -501,6 +501,3 @@ export class QuotaCooldown {
     this.loggedUntil = 0;
   }
 }
-
-const workerQuotaCooldown = new QuotaCooldown();
-const engineQuotaCooldown = new QuotaCooldown();

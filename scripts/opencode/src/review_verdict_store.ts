@@ -31,8 +31,6 @@ import { buildCheckTrailer, parseReviewFindings } from "./verdict.ts";
 
 export type ReviewMcpSeverity = "bug" | "risk" | "question" | "suggestion";
 
-const REVIEW_MCP_SEVERITIES: readonly ReviewMcpSeverity[] = ["bug", "risk", "question", "suggestion"];
-
 function isReviewMcpSeverity(value: unknown): value is ReviewMcpSeverity {
   return value === "bug" || value === "risk" || value === "question" || value === "suggestion";
 }

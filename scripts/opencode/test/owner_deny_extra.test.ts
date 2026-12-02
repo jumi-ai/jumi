@@ -106,7 +106,7 @@ describe("owner queued then broken and recovery", () => {
         listCommitStatuses: async () => [{ id: 1, context: "build", status: "success" as const }],
         listCheckRuns: async () => [],
         listActionJobs: async () => [],
-        getRepo: async (o: string, r: string) => {
+        getRepo: async (_o: string, r: string) => {
           if (r === ".jumi") throw notFound();
           if (r === "jumi-config") return { ...makeRepo(), name: "jumi-config", default_branch: "main" };
           return { ...makeRepo(), default_branch: "main" };
@@ -165,7 +165,7 @@ describe("owner failed publish, carry and hold", () => {
           throw new Error("down");
         },
         listCommitStatuses: async () => [],
-        getRepo: async (o: string, r: string) => {
+        getRepo: async (_o: string, r: string) => {
           if (r === ".jumi") throw notFound();
           if (r === "jumi-config") return { ...makeRepo(), name: "jumi-config", default_branch: "main" };
           return { ...makeRepo(), default_branch: "main" };

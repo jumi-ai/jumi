@@ -1,6 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { providerAuthDeathMessage } from "../src/auth.ts";
 import {
@@ -32,17 +31,7 @@ import {
 import { processEngineTick, reclaimExpiredJobs, startReviewer } from "../src/server.ts";
 import { isQuotaStuck, readStuckState, stuckMarker } from "../src/stuck.ts";
 import { makeReviewApi } from "./fakes/forge.ts";
-import {
-  makeBranch,
-  makeComment,
-  makeConfig,
-  makeFile,
-  makeIssue,
-  makeJob,
-  makePR,
-  makeRepo,
-  makeUser,
-} from "./fixtures.ts";
+import { makeBranch, makeComment, makeConfig, makeFile, makeJob, makePR, makeRepo, makeUser } from "./fixtures.ts";
 import { frozenGit } from "./harness/git.ts";
 import { withWorkspace } from "./harness/temp.ts";
 

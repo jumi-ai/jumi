@@ -120,7 +120,6 @@ export async function tryReleaseMaintainerHold(opts: {
     return { outcome: "skip", reason: "fork pull request" };
   }
 
-  const snapshot = trustSnapshot;
   const load = trustLoad;
   const holdEnabled = isMaintainerQuestionsHoldEnabled(load);
   if (!holdEnabled) {

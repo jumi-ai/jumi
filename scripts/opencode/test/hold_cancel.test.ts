@@ -166,7 +166,7 @@ function followupApi(
     listCommitStatuses: async () => [],
     createPullRequest: async (_o: string, _r: string, pull: { title: string; body: string }) =>
       makePR({ number: 3, title: pull.title, body: pull.body }),
-    createIssueComment: async (_o: string, _r: string, index: number, body: string) => {
+    createIssueComment: async (_o: string, _r: string, _index: number, body: string) => {
       comments.push(body);
       return makeComment({ body });
     },

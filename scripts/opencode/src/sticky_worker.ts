@@ -1,7 +1,7 @@
 import type { ClaimedLoop } from "./claimed_worktree.ts";
 import { worktreePorcelain } from "./claimed_worktree.ts";
 import { logDiagnostic } from "./diagnostics.ts";
-import { type Engine, resolveEngine } from "./engine.ts";
+import { type Engine } from "./engine.ts";
 import { withEngineChain } from "./fallback.ts";
 import { resolveStickyWorkerStart } from "./independent_review.ts";
 import { normalizeForge, ProvenanceCollector, type ProvenanceStore } from "./provenance.ts";
@@ -9,7 +9,6 @@ import {
   describeAttemptOrder,
   type IndependentReviewConfig,
   type NamedRunner,
-  orderChainForJob,
   resolveRunnerSelection,
   rotateChainForStart,
 } from "./runners.ts";
@@ -228,7 +227,4 @@ export async function buildActiveWorkerEngine(input: {
   return { chain: activeChain, engine, collector, resolution };
 }
 
-function baseWorkerEngine(opts: { engine?: Engine; openCodeRunner?: Engine }, fallback: Engine): Engine {
-  return resolveEngine(opts, fallback);
-}
 // Re-export for callers that already order chains themselves.

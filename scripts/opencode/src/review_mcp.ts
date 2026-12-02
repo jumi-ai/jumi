@@ -34,8 +34,6 @@ export const REVIEW_MCP_TOOL_NAMES = [
   "set_disposition",
 ] as const;
 
-type ReviewMcpToolName = (typeof REVIEW_MCP_TOOL_NAMES)[number];
-
 export function randomReviewMcpToken(): string {
   return randomBytes(32).toString("hex");
 }

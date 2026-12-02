@@ -21,7 +21,7 @@ import {
 } from "./review_facts.ts";
 import { inlinesForReviewGroup, reviewGroupIds } from "./review_groups.ts";
 import type { RouterSitStore } from "./router_sits.ts";
-import { clearMaintainerWaitBestEffort, clearSettledMaintainerWaitBestEffort } from "./router_sits.ts";
+import { clearSettledMaintainerWaitBestEffort } from "./router_sits.ts";
 import type { SkipLatchKey, SkipLatchStore } from "./skip_latches.ts";
 import {
   postSuggestionHoldSuccessOrThrow,

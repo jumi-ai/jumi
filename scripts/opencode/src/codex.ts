@@ -21,13 +21,7 @@ import {
 import { exportCodexTrace, shouldCollectCodexTrace } from "./codex_tracing.ts";
 import { CodexStreamParser, type CodexTokens, codexTokensFrom } from "./codex_usage.ts";
 import { observeEngineRun } from "./control_metrics.ts";
-import {
-  type Engine,
-  EngineFailedError,
-  type EngineResult,
-  type EngineRunOptions,
-  redactEngineText,
-} from "./engine.ts";
+import { EngineFailedError, type EngineResult, type EngineRunOptions, redactEngineText } from "./engine.ts";
 import {
   CHILD_SCRATCH_DIR,
   childScratchDir,
@@ -721,5 +715,3 @@ export async function runCodex(opts: EngineRunOptions): Promise<EngineResult> {
     if (ownsOutsideTemp) await rm(tempRoot, { recursive: true, force: true }).catch(() => undefined);
   }
 }
-
-const codexEngine: Engine = runCodex;

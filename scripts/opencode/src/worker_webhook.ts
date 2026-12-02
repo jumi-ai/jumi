@@ -414,7 +414,7 @@ function enqueueLogLine(result: EnqueueResult, key: string, delivery: string): s
 async function enqueueJobList(
   jobs: IssueJob[],
   queue: WorkerWebhookQueue,
-  delivery: string,
+  _delivery: string,
   logger: (message: string) => void,
   sits?: RouterSitStore
 ): Promise<Response> {

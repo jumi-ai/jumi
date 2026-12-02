@@ -1,7 +1,4 @@
-import { describe, expect, test } from "bun:test";
-import { readCiLatch } from "../src/ci.ts";
-import { isCiRefreshSpent, splitCiRefreshBudget } from "../src/ci_refresh.ts";
-import { ciStatePath } from "../src/claim.ts";
+import { expect } from "bun:test";
 import { implementFollowUp } from "../src/followup.ts";
 import type { CheckState } from "../src/ports.ts";
 import { forEachForge, makeIssueApi } from "./fakes/forge.ts";

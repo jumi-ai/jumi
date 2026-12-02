@@ -9,17 +9,7 @@ import { processEngineTick } from "../src/server.ts";
 import { installProcessShutdown } from "../src/shutdown.ts";
 import { processWorkerTick } from "../src/worker.ts";
 import { makeReviewApi } from "./fakes/forge.ts";
-import {
-  makeComment,
-  makeConfig,
-  makeFile,
-  makeIssue,
-  makeIssueJob,
-  makeJob,
-  makePR,
-  makeRepo,
-  makeWorkerConfig,
-} from "./fixtures.ts";
+import { makeComment, makeConfig, makeFile, makeIssueJob, makeJob, makeWorkerConfig } from "./fixtures.ts";
 import { frozenGit } from "./harness/git.ts";
 
 const role = process.argv[2];
@@ -77,7 +67,7 @@ const originalExpire = store.expireLease.bind(store);
 const workerApi = { comments: [], statuses: [] } as unknown as IssueApi & ProbeApi;
 const reviewApi = shutdownReviewApi();
 const api: ProbeApi = role === "worker" ? workerApi : reviewApi;
-async function reportFreed(id: number, leasedBy: string, how: string) {
+async function reportFreed(id: number, _leasedBy: string, how: string) {
   if (reported) return;
   reported = true;
   const row = store.rows.find((item) => item.id === id);

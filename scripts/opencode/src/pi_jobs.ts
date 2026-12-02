@@ -56,12 +56,7 @@ import {
   snapshotPiHopWorktree,
   startPiWorkerProvenanceSession,
 } from "./pi_jobs_provenance.ts";
-import {
-  fetchPrHeadWithCloseRecheck,
-  guardAndPushPiWorkerBranch,
-  resolvePrHeadForPiCheckout,
-  settlePiClosedPrCheckoutSkip,
-} from "./pi_pr_close.ts";
+import { guardAndPushPiWorkerBranch, settlePiClosedPrCheckoutSkip } from "./pi_pr_close.ts";
 import {
   checkPiHandoff,
   classifyPiProviderOutcome,

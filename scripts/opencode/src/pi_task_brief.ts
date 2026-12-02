@@ -134,7 +134,7 @@ export async function stagePiWorkerTaskFile(
  * tools it actually has (`read`, plus `bash` paging past per-call bounds).
  */
 export function buildPiWorkerTaskBlock(
-  kind: PiTaskBriefKind,
+  _kind: PiTaskBriefKind,
   opts: Pick<PiTaskBriefOpts, "title" | "body">,
   taskFile: string | null
 ): string {

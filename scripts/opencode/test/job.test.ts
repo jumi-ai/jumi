@@ -261,7 +261,7 @@ describe("one-shot xAI OAuth refusal", () => {
       // past the gate (here to a skip, exit 0).
       process.env.OPENCODE_API_KEY_FILE = configPath;
       try {
-        await withWorkspace(async (workspace) => {
+        await withWorkspace(async (_workspace) => {
           const withKey = await runOneShotJob({
             store,
             jobId: row.id,
@@ -392,7 +392,7 @@ describe("one-shot Antigravity refusal", () => {
     await store.enqueue(makeJob());
     const row = (await store.lease("probe", 60_000))!;
     await store.releaseLease(row.id, "probe");
-    await withWorkspace(async (workspace) => {
+    await withWorkspace(async (_workspace) => {
       const result = await runOneShotJob({
         store,
         jobId: row.id,

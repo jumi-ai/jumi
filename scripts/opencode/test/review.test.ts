@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { access, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
-import { hostname, tmpdir } from "node:os";
+import { access, mkdir, readFile, symlink, writeFile } from "node:fs/promises";
+import { hostname } from "node:os";
 import { join } from "node:path";
 import { AUTH_DEATH_REASON, providerAuthDeathMessage } from "../src/auth.ts";
 import {

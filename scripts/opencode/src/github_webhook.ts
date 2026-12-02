@@ -278,11 +278,6 @@ function pickupLabelForPolicy(policy: { pickupLabel?: string } | undefined): str
   return typeof raw === "string" && raw.trim() ? raw.trim() : JUMI_LABEL;
 }
 
-function hasPickupLabel(issue: IssueAssignees, pickupLabel?: string): boolean {
-  const label = (pickupLabel ?? "").trim() ? (pickupLabel as string).trim() : JUMI_LABEL;
-  return hasLabel(issue, label);
-}
-
 function isJumiLabel(label: { name?: string } | string | null | undefined, pickupLabel?: string): boolean {
   const name = typeof label === "string" ? label : (label?.name ?? "");
   const needle = (pickupLabel ?? "").trim() ? (pickupLabel as string).trim() : JUMI_LABEL;
@@ -334,7 +329,6 @@ export async function effectiveGithubPolicyForRepo(
     // No repository read possible: the owner default still applies when set.
     try {
       const { loadOwnerTrustedSenders, effectiveTrustedSenderLoginsWithOwner } = await import("./owner_trust.ts");
-      const { isOwnerFileUnreadableError } = await import("./repo_settings.ts");
       const ownerTrusted = await loadOwnerTrustedSenders(api as never, owner, log);
       if (ownerTrusted === undefined) return fallback;
       const trustedSenderLogins = effectiveTrustedSenderLoginsWithOwner(
@@ -583,7 +577,7 @@ function stableFollowUpDelivery(
 async function enqueueJobs(
   jobs: IssueJob[],
   queue: HandleWorkerWebhookDeps["queue"],
-  delivery: string,
+  _delivery: string,
   logger: (message: string) => void,
   sits?: RouterSitStore
 ): Promise<Response> {

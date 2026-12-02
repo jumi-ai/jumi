@@ -207,7 +207,7 @@ describe("strict refresh swallowed by the same-push conflict job (#784)", () => 
         workdir,
         heartbeatIntervalMs: 0,
         useClaim: false,
-        gitRunner: cleanMergeableGit(async (args, opts) => {
+        gitRunner: cleanMergeableGit(async (args, _opts) => {
           const gitArgs = stripGitConfigArgs(args);
           conflictCalls.push(gitArgs);
           return "";
@@ -233,7 +233,7 @@ describe("strict refresh swallowed by the same-push conflict job (#784)", () => 
         heartbeatIntervalMs: 0,
         useClaim: false,
         runtime: mergeOnlyRuntime(),
-        gitRunner: cleanMergeableGit(async (args, opts) => {
+        gitRunner: cleanMergeableGit(async (args, _opts) => {
           const gitArgs = stripGitConfigArgs(args);
           pushCalls.push(gitArgs);
           if (gitArgs[0] === "push") return "";
@@ -271,7 +271,7 @@ describe("strict refresh swallowed by the same-push conflict job (#784)", () => 
         heartbeatIntervalMs: 0,
         useClaim: false,
         runtime: mergeOnlyRuntime(),
-        gitRunner: cleanMergeableGit(async (args, opts) => {
+        gitRunner: cleanMergeableGit(async (args, _opts) => {
           const gitArgs = stripGitConfigArgs(args);
           pushCalls.push(gitArgs);
           if (gitArgs[0] === "push") return "";
@@ -450,7 +450,7 @@ describe("strict refresh pickup gate on Jumi closers (#814)", () => {
         heartbeatIntervalMs: 0,
         useClaim: false,
         runtime: mergeOnlyRuntime(),
-        gitRunner: cleanMergeableGit(async (args, opts) => {
+        gitRunner: cleanMergeableGit(async (args, _opts) => {
           const gitArgs = stripGitConfigArgs(args);
           pushCalls.push(gitArgs);
           if (gitArgs[0] === "push") return "";
@@ -529,7 +529,7 @@ describe("strict refresh pickup gate on Jumi closers (#814)", () => {
         heartbeatIntervalMs: 0,
         useClaim: false,
         runtime: mergeOnlyRuntime(),
-        gitRunner: cleanMergeableGit(async (args, opts) => {
+        gitRunner: cleanMergeableGit(async (args, _opts) => {
           const gitArgs = stripGitConfigArgs(args);
           pushCalls.push(gitArgs);
           if (gitArgs[0] === "push") return "";

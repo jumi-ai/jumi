@@ -703,18 +703,6 @@ function blockingLineParts(first: string): { hasLocation: boolean; body: string 
   return { hasLocation, body: rest.trim() };
 }
 
-/**
- * Whether a finding first line is an actionable blocking finding: a `🔴` /
- * `bug:` (or `🟡` / `risk:`) line that publishes with a location or a body
- * of its own. Marker-only lines with neither never fail the check.
- */
-function isActionableBlockingFirstLine(original: string): boolean {
-  const stripped = stripFindingPrefix(original);
-  if (!BLOCKING_MARKER_RE.test(stripped)) return false;
-  const { hasLocation, body } = blockingLineParts(original);
-  return hasLocation || body !== "";
-}
-
 function countKindBlockingFindings(text: string, kind: "bug" | "risk", opts?: { singleFilePath?: string }): number {
   const markerRe = kind === "bug" ? BUG_MARKER_RE : RISK_MARKER_RE;
   const { blocks } = collectFindingBlocks(text, { ...opts, includeBareL: true });
@@ -930,14 +918,6 @@ export function countMaintainerQuestionFindings(text: string, opts?: { singleFil
 /** One body line naming how many maintainer questions hold the merge. Never parses as a finding. */
 export function maintainerHoldPendingDescription(count: number): string {
   return `waiting on maintainer: ${count} question${count === 1 ? "" : "s"}`;
-}
-
-/** Open maintainer `❓` count for a published body (text path for the hold). */
-function openMaintainerQuestionCount(markdown: string | null | undefined, opts?: { singleFilePath?: string }): number {
-  if (!markdown) return 0;
-  const parsed = parseReviewOutput(markdown);
-  if (parsed.verdict.incomplete || parsed.verdict.state !== "success") return 0;
-  return countMaintainerQuestionFindings(parsed.comment, opts);
 }
 
 /**
