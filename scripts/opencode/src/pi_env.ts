@@ -36,6 +36,12 @@ const WIRED_SOL_EFFORT = "high";
 const WIRED_SOL_PAYER = "chatgpt-plan";
 const WIRED_SOL_POOL = "chatgpt-plan-pool";
 const WIRED_SOL_ENDPOINT = "https://api.openai.com/v1";
+const WIRED_CLAUDE_PROVIDER = "claude-code";
+const WIRED_CLAUDE_MODEL = "claude-opus-5-5";
+const WIRED_CLAUDE_EFFORT = "high";
+const WIRED_CLAUDE_PAYER = "claude-subscription";
+const WIRED_CLAUDE_POOL = "claude-subscription-pool";
+const WIRED_CLAUDE_ENDPOINT = "process://claude-code";
 
 export interface PiStartupProfile {
   provider: string;
@@ -93,6 +99,15 @@ export function parsePiProfilesText(text: string, source: string): PiStartupCata
         `${source} profile ${JSON.stringify(name)} must name provider, model, endpoint, ` +
           `fundingPool, payer, credentialRef, and a non-empty scopes list`
       );
+    }
+    const trimmedScopes = (scopes as string[]).map((scope) => scope.trim());
+    for (const scope of trimmedScopes) {
+      if (scope !== "public" && scope !== "private") {
+        throw new Error(
+          `${source} profile ${JSON.stringify(name)} has unknown scope ${JSON.stringify(scope)}: ` +
+            `expected "public" or "private"`
+        );
+      }
     }
     catalog[name] = {
       provider: (record.provider as string).trim(),
@@ -189,10 +204,28 @@ export function validatePiStartupEnv(
       profile.endpoint.replace(/\/+$/, "") === WIRED_SOL_ENDPOINT.replace(/\/+$/, "") &&
       profile.scopes.length === 1 &&
       profile.scopes[0] === "public";
-    if (!isGo && !isGrok && !isSol) {
+    const claudeScopes = [...profile.scopes].sort();
+    const isClaudeScopes =
+      (claudeScopes.length === 1 && claudeScopes[0] === "public") ||
+      (claudeScopes.length === 2 && claudeScopes[0] === "private" && claudeScopes[1] === "public");
+    const isClaude =
+      profile.provider === WIRED_CLAUDE_PROVIDER &&
+      profile.model === WIRED_CLAUDE_MODEL &&
+      (profile.effort ?? "").toLowerCase() === WIRED_CLAUDE_EFFORT &&
+      profile.payer === WIRED_CLAUDE_PAYER &&
+      profile.fundingPool === WIRED_CLAUDE_POOL &&
+      profile.endpoint.replace(/\/+$/, "") === WIRED_CLAUDE_ENDPOINT.replace(/\/+$/, "") &&
+      isClaudeScopes;
+    if (!isGo && !isGrok && !isSol && !isClaude) {
       throw new Error(
         `route not wired: ${JSON.stringify(name)} (provider ${JSON.stringify(profile.provider)}, ` +
-          `model ${JSON.stringify(profile.model)}): only the OpenCode Go, Grok SuperGrok, and Sol plan routes are wired in pi mode`
+          `model ${JSON.stringify(profile.model)}): only the OpenCode Go, Grok SuperGrok, Sol plan, and Claude subscription routes are wired in pi mode`
+      );
+    }
+    if (isClaude && (env["JUMI_ALLOW_UNSANDBOXED_REVIEWS"] ?? "").trim() === "1") {
+      throw new Error(
+        `refusing Claude subscription route ${JSON.stringify(name)} with JUMI_ALLOW_UNSANDBOXED_REVIEWS=1: ` +
+          `the token's isolation from model tools depends on the Landlock shell domain`
       );
     }
   }
