@@ -27,6 +27,7 @@ import {
   PiConflictBaseMovedError,
   piConflictBaseMovedExhaustedReason,
 } from "../src/pi_conflict_retry.ts";
+import { PI_PARENT_GIT_EXPECTED_ORIGIN_ENV } from "../src/pi_parent_git.ts";
 import { guardAndPushPiWorkerBranch } from "../src/pi_pr_close.ts";
 import { MemoryReviewJobStore, PgReviewJobStore } from "../src/review_jobs.ts";
 import type { SqlClient } from "../src/sql_client.ts";
@@ -63,6 +64,10 @@ const ENV = {
   GIT_COMMITTER_NAME: "jumi",
   GIT_COMMITTER_EMAIL: "jumi@localhost",
 } as const;
+
+function envWithOrigin(origin: string): Record<string, string | undefined> {
+  return { ...ENV, [PI_PARENT_GIT_EXPECTED_ORIGIN_ENV]: origin };
+}
 
 async function initOrigin(): Promise<{ origin: string; cleanup: () => Promise<void> }> {
   const root = await mkdtemp(join(tmpdir(), "pi-base-moved-origin-"));
@@ -107,7 +112,7 @@ async function makeConflictedWorkdir(origin: string): Promise<{
   gitSync(["commit", "-m", "base A2 conflicting"], origin, { ...ENV });
   const started = await startPiConflictMerge({
     workdir,
-    env: { ...ENV },
+    env: envWithOrigin(origin),
     defaultBranch: "main",
     log: () => undefined,
   });
@@ -131,7 +136,7 @@ describe("pi conflict base-moved real-git interleaving (no sleeps)", () => {
         gitSync(["commit", "-m", "base B unrelated"], origin, { ...ENV });
         const newBase = gitSync(["rev-parse", "HEAD"], origin);
         // Old behavior fetched B and failed ancestry; the pin still validates.
-        const pre = await checkPiConflictPreCommit({ workdir, env: { ...ENV }, defaultBranch: "main" });
+        const pre = await checkPiConflictPreCommit({ workdir, env: envWithOrigin(origin), defaultBranch: "main" });
         expect(pre.ok).toBe(true);
         gitSync(["add", "-A"], workdir, { ...ENV });
         gitSync(
@@ -141,7 +146,7 @@ describe("pi conflict base-moved real-git interleaving (no sleeps)", () => {
         );
         const pinnedCheck = await checkPiConflictCommitted({
           workdir,
-          env: { ...ENV },
+          env: envWithOrigin(origin),
           defaultBranch: "main",
           pinnedBaseSha: pinnedBase,
         });
@@ -149,10 +154,14 @@ describe("pi conflict base-moved real-git interleaving (no sleeps)", () => {
         // Fresh tracking ref is B, which the pinned commit does not contain yet.
         // Force the fetch path through the latest-base reader (the live check
         // may still pass only when the fetch has not yet observed B).
-        const latest = await readPiConflictLatestBase({ workdir, env: { ...ENV }, defaultBranch: "main" });
+        const latest = await readPiConflictLatestBase({ workdir, env: envWithOrigin(origin), defaultBranch: "main" });
         expect(latest.fetchOk).toBe(true);
         expect(latest.baseSha).toBe(newBase);
-        const attempt = await attemptPiConflictCatchUp({ workdir, env: { ...ENV }, latestBaseSha: latest.baseSha! });
+        const attempt = await attemptPiConflictCatchUp({
+          workdir,
+          env: envWithOrigin(origin),
+          latestBaseSha: latest.baseSha!,
+        });
         expect(attempt.status).toBe("needs-commit");
         gitSync(["add", "-A"], workdir, { ...ENV });
         gitSync(["-c", "user.name=jumi", "-c", "user.email=jumi@localhost", "commit", "-m", "catch up to B"], workdir, {
@@ -166,7 +175,7 @@ describe("pi conflict base-moved real-git interleaving (no sleeps)", () => {
         expect(await readFile(join(workdir, "other.txt"), "utf8")).toContain("other-new");
         const committed = await checkPiConflictCommitted({
           workdir,
-          env: { ...ENV },
+          env: envWithOrigin(origin),
           defaultBranch: "main",
           pinnedBaseSha: newBase,
         });
@@ -199,15 +208,15 @@ describe("pi conflict base-moved real-git interleaving (no sleeps)", () => {
         );
         const pinnedCheck = await checkPiConflictCommitted({
           workdir,
-          env: { ...ENV },
+          env: envWithOrigin(origin),
           defaultBranch: "main",
           pinnedBaseSha: pinned.baseSha,
         });
         expect(pinnedCheck.ok).toBe(true);
-        const latest = await readPiConflictLatestBase({ workdir, env: { ...ENV }, defaultBranch: "main" });
+        const latest = await readPiConflictLatestBase({ workdir, env: envWithOrigin(origin), defaultBranch: "main" });
         expect(latest.baseSha).toBe(newBase);
         const beforeHead = gitSync(["rev-parse", "HEAD"], workdir);
-        const attempt = await attemptPiConflictCatchUp({ workdir, env: { ...ENV }, latestBaseSha: newBase });
+        const attempt = await attemptPiConflictCatchUp({ workdir, env: envWithOrigin(origin), latestBaseSha: newBase });
         expect(attempt.status).toBe("conflicted");
         // The helper aborts the catch-up merge: no partial commit, HEAD unchanged.
         expect(gitSync(["rev-parse", "HEAD"], workdir)).toBe(beforeHead);
@@ -265,7 +274,7 @@ describe("pi conflict base-moved real-git interleaving (no sleeps)", () => {
         const skipped = await checkAndCatchUpPiConflict(
           {
             workdir,
-            env: { ...ENV },
+            env: envWithOrigin(origin),
             defaultBranch: "main",
             pinnedBaseSha: pinned.baseSha,
             settlement: {
@@ -336,7 +345,7 @@ describe("pi conflict base-moved real-git interleaving (no sleeps)", () => {
           await checkAndCatchUpPiConflict(
             {
               workdir,
-              env: { ...ENV },
+              env: envWithOrigin(origin),
               defaultBranch: "main",
               pinnedBaseSha: pinned.baseSha,
               settlement: {
@@ -389,7 +398,7 @@ describe("pi conflict base-moved real-git interleaving (no sleeps)", () => {
         gitSync(["add", "-A"], workdir, { ...ENV });
         const aborted = await checkPiConflictCommitted({
           workdir,
-          env: { ...ENV },
+          env: envWithOrigin(origin),
           defaultBranch: "main",
           pinnedBaseSha: pinned.baseSha,
         });
@@ -397,7 +406,7 @@ describe("pi conflict base-moved real-git interleaving (no sleeps)", () => {
         expect(!aborted.ok && aborted.reason).toContain("pinned base");
         // Markers left behind are rejected even when ancestry would pass.
         await writeFile(join(workdir, "feature.txt"), "<<<<<<< HEAD\nhead\n=======\nbase\n>>>>>>> main\n");
-        const markers = await checkPiConflictPreCommit({ workdir, env: { ...ENV }, defaultBranch: "main" });
+        const markers = await checkPiConflictPreCommit({ workdir, env: envWithOrigin(origin), defaultBranch: "main" });
         expect(markers.ok).toBe(false);
       } finally {
         await cleanup();
@@ -420,14 +429,18 @@ describe("pi conflict base-moved real-git interleaving (no sleeps)", () => {
         });
         const checked = await checkPiConflictCommitted({
           workdir,
-          env: { ...ENV },
+          env: envWithOrigin(origin),
           defaultBranch: "main",
           pinnedBaseSha: pinned.baseSha,
         });
         expect(checked.ok).toBe(true);
-        const latest = await readPiConflictLatestBase({ workdir, env: { ...ENV }, defaultBranch: "main" });
+        const latest = await readPiConflictLatestBase({ workdir, env: envWithOrigin(origin), defaultBranch: "main" });
         expect(latest.baseSha).toBe(pinned.baseSha);
-        const attempt = await attemptPiConflictCatchUp({ workdir, env: { ...ENV }, latestBaseSha: latest.baseSha! });
+        const attempt = await attemptPiConflictCatchUp({
+          workdir,
+          env: envWithOrigin(origin),
+          latestBaseSha: latest.baseSha!,
+        });
         expect(attempt.status).toBe("already-current");
       } finally {
         await cleanup();

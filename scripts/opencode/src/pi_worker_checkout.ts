@@ -11,6 +11,7 @@ import { join } from "node:path";
 import { EngineFailedError } from "./engine.ts";
 import { ensureEngineScratchIgnored } from "./engine_scratch.ts";
 import type { PiWorkerJobOptions } from "./pi_jobs.ts";
+import { PI_PARENT_GIT_EXPECTED_ORIGIN_ENV } from "./pi_parent_git.ts";
 import { fetchPrHeadWithCloseRecheck, resolvePrHeadForPiCheckout } from "./pi_pr_close.ts";
 import type { IssueApi, Pull } from "./ports.ts";
 import { gitAuthResolverFor, gitConfigArgs, gitEnv, gitRemoteUrl, runGit, validateCloneUrl } from "./workspace.ts";
@@ -75,6 +76,11 @@ export async function preparePiWorkerCheckout(
   const repoInfo = await (opts.api as IssueApi).getRepo(opts.owner, opts.repo);
   const cloneUrl = opts.cloneUrl ?? repoInfo.clone_url;
   const defaultBranch = opts.defaultBranch ?? repoInfo.default_branch;
+  // Parent-owned transport pin (jumi#1143): the validated clone URL without
+  // credentials. It lives in parent memory (`release.env`), never in the
+  // agent-writable `.git/config`, so `runPiParentGit` can rewrite `origin`
+  // transports to this explicit URL and refuse when it is missing.
+  const expectedOrigin = validateCloneUrl(cloneUrl, opts.config.giteaUrl);
   const env = await piCloneRepo({
     workdir,
     cloneUrl,
@@ -131,6 +137,7 @@ export async function preparePiWorkerCheckout(
   // release commit below cannot stage provider auth or transcripts.
   await ensureEngineScratchIgnored(workdir);
   const headSha = (await run(["rev-parse", "HEAD"], workdir)).trim();
+  env[PI_PARENT_GIT_EXPECTED_ORIGIN_ENV] = expectedOrigin;
   return {
     branch,
     env,

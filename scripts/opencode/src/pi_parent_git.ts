@@ -13,6 +13,17 @@
  * A planted `core.fsmonitor` or filter would otherwise execute as the
  * parent with the parent's env (provider key, forge push credential).
  *
+ * Transport hijack (`remote.origin.url` rewrite to a same-host attacker
+ * repo) is closed by pinning: the parent records the validated clone URL
+ * at checkout time in `JUMI_PI_EXPECTED_ORIGIN_URL` (parent memory, never
+ * agent-writable) and every transport (`push`/`fetch`/`ls-remote`) via the
+ * `origin` nickname is rewritten to that explicit URL. An explicit URL
+ * bypasses `remote.*.url`/`pushurl` entirely, so a rewritten nickname can
+ * never redirect the push; `url.*.insteadOf` shadows are built from the
+ * pinned URL (longest-match wins) and hostile rewrite sections are still
+ * removed from the checkout's own config. Without a pin the transport is
+ * refused (fail closed) rather than pushed to a possibly-hijacked remote.
+ *
  * Mechanism (each behavior below is pinned by `pi_parent_git.test.ts`,
  * not assumed from the docs):
  * - A static `-c` baseline on top of `gitConfigArgs()` neutralizes every
@@ -28,10 +39,12 @@
  *   `-c credential.helper=` clears previously accumulated helpers (scoped
  *   and global), so the baseline proxy helper is the only one consulted.
  * - `url.*.insteadOf`/`pushInsteadOf` are match-based (an empty `-c`
- *   cannot cancel them), so discovery instead reads every `remote.*.url`
- *   and shadows it with a full-length identity mapping (longest-match wins
+ *   cannot cancel them), so discovery instead shadows the pinned expected
+ *   origin URL with a full-length identity mapping (longest-match wins
  *   over shorter hostile prefixes), and deletes the discovered rewrite
  *   sections from the checkout's own config (ties lose to the file).
+ *   Shadowing a hijacked `remote.*.url` value would preserve the hijack,
+ *   so shadows are never derived from repository-configured remote URLs.
  * - Read-only calls (status, diff, ls-files, snapshots) run with an
  *   allowlist env that carries no provider or forge credential, plus
  *   `--no-pager --no-ext-diff --no-textconv` where the subcommand accepts
@@ -87,6 +100,68 @@ export function piParentGitReadOnlyEnv(from: Record<string, string | undefined> 
  */
 export function piParentGitReleaseEnv(base: Record<string, string | undefined>): Record<string, string | undefined> {
   return { ...base, GIT_PAGER: "cat", GIT_EDITOR: "true", GIT_ASKPASS: "false" };
+}
+
+/**
+ * Parent-owned pin for the `origin` remote over an agent-writable checkout.
+ * Set at clone time (see `preparePiWorkerCheckout`) to the validated clone
+ * URL without credentials; it lives in parent memory (`release.env`), never
+ * in the agent-writable `.git/config`. Transport via the `origin` nickname
+ * is rewritten to this explicit URL, so a `remote.origin.url` rewrite in the
+ * checkout can never redirect the release push/fetch.
+ */
+export const PI_PARENT_GIT_EXPECTED_ORIGIN_ENV = "JUMI_PI_EXPECTED_ORIGIN_URL";
+
+/** Trusted expected `origin` URL from the caller's env, if present. */
+export function piParentGitExpectedOrigin(env: Record<string, string | undefined>): string | undefined {
+  const raw = env[PI_PARENT_GIT_EXPECTED_ORIGIN_ENV];
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  return trimmed ? trimmed : undefined;
+}
+
+const PI_PARENT_GIT_TRANSPORT_SUBCOMMANDS = new Set(["push", "fetch", "ls-remote"]);
+
+/** Subcommand of an invocation, skipping `-c k=v` pairs and flags. */
+function piParentGitSubcommand(args: readonly string[]): string | null {
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i] ?? "";
+    if (arg === "-c") {
+      i++;
+      continue;
+    }
+    if (arg.startsWith("-")) continue;
+    return arg;
+  }
+  return null;
+}
+
+/** Whether this invocation transports via the `origin` nickname. */
+function piParentGitUsesOriginNickname(args: readonly string[]): boolean {
+  const subcommand = piParentGitSubcommand(args);
+  if (!subcommand || !PI_PARENT_GIT_TRANSPORT_SUBCOMMANDS.has(subcommand)) return false;
+  return args.some((arg) => arg === "origin");
+}
+
+/**
+ * Rewrite transport via the `origin` nickname to the pinned explicit URL.
+ * An explicit URL bypasses `remote.*.url`/`pushurl` (and `branch.*.remote`)
+ * entirely, so repository config can no longer redirect the destination.
+ * Only exact `origin` positionals are replaced; `origin/<branch>` tracking
+ * refs and refspecs containing `origin` are left untouched.
+ */
+export function piParentGitResolveTransportArgs(args: readonly string[], expectedOrigin: string): string[] {
+  return args.map((arg) => (arg === "origin" ? expectedOrigin : arg));
+}
+
+/**
+ * `-c` pin for `remote.origin.url`/`pushurl`: defense in depth for any
+ * remaining nickname use (diagnostics, future callers). Command-line `-c`
+ * wins over the agent-writable `.git/config`, so the pinned URL restores
+ * the true remote even when the file was rewritten.
+ */
+function piParentGitRemotePinArgs(expectedOrigin: string): string[] {
+  return ["-c", `remote.origin.url=${expectedOrigin}`, "-c", `remote.origin.pushurl=${expectedOrigin}`];
 }
 
 /**
@@ -286,23 +361,19 @@ function piParentGitParseConfigEntries(stdout: string): Array<{ key: string; val
 }
 
 /**
- * Full-length identity shadows for every configured remote URL. A
+ * Full-length identity shadows for the pinned expected origin URL. A
  * repository `url.*.insteadOf`/`pushInsteadOf` cannot be cancelled with
- * `-c`, but longest-match wins, so mapping each remote URL onto itself
+ * `-c`, but longest-match wins, so mapping the expected URL onto itself
  * beats a shorter hostile prefix and restores the true remote. (An
  * exact-length hostile prefix still ties; those sections are removed below.)
+ * Shadows are never derived from repository-configured `remote.*.url`
+ * values: shadowing a hijacked remote URL would preserve the hijack.
  */
-async function piParentGitUrlShadows(workdir: string): Promise<string[]> {
-  const remotes = await piParentGitReadConfig(workdir, ["--get-regexp", "^remote\\..*\\.url$"]);
-  const args: string[] = [];
-  const seen = new Set<string>();
-  for (const remote of remotes) {
-    const url = remote.value.trim();
-    if (!url || seen.has(url)) continue;
-    seen.add(url);
-    args.push("-c", `url.${url}.insteadOf=${url}`, "-c", `url.${url}.pushInsteadOf=${url}`);
-  }
-  return args;
+function piParentGitUrlShadows(expectedOrigin: string | undefined): string[] {
+  if (!expectedOrigin) return [];
+  const url = expectedOrigin.trim();
+  if (!url) return [];
+  return ["-c", `url.${url}.insteadOf=${url}`, "-c", `url.${url}.pushInsteadOf=${url}`];
 }
 
 /**
@@ -353,7 +424,7 @@ interface PiParentGitRepoPlan {
   urlSubsections: string[];
 }
 
-async function piParentGitRepoPlan(workdir: string): Promise<PiParentGitRepoPlan> {
+async function piParentGitRepoPlan(workdir: string, expectedOrigin?: string): Promise<PiParentGitRepoPlan> {
   const entries = await piParentGitReadConfig(workdir, ["--list"]);
   const args: string[] = [];
   const seen = new Set<string>();
@@ -371,9 +442,12 @@ async function piParentGitRepoPlan(workdir: string): Promise<PiParentGitRepoPlan
     // re-emit the configured spelling so the override targets it exactly.
     args.push("-c", `${entry.key}=${neutral.value}`);
   }
-  // Discovered resets must precede the baseline: the baseline ends with a
-  // global helper clear plus the proxy helper, which must stay last.
-  if (urlSubsections.length > 0) args.push(...(await piParentGitUrlShadows(workdir)));
+  // Pin the expected origin (parent-owned, never agent-writable) and shadow
+  // it against hostile `url.*.insteadOf` prefixes. Discovered resets must
+  // precede the baseline: the baseline ends with a global helper clear plus
+  // the proxy helper, which must stay last.
+  if (expectedOrigin) args.push(...piParentGitRemotePinArgs(expectedOrigin));
+  if (urlSubsections.length > 0 || expectedOrigin) args.push(...piParentGitUrlShadows(expectedOrigin));
   return { args, urlSubsections };
 }
 
@@ -385,8 +459,8 @@ async function piParentGitRepoPlan(workdir: string): Promise<PiParentGitRepoPlan
  * still applies the static baseline, so commands fail closed instead of
  * running hostile programs.
  */
-export async function piParentGitRepoArgs(workdir: string): Promise<string[]> {
-  return (await piParentGitRepoPlan(workdir)).args;
+export async function piParentGitRepoArgs(workdir: string, expectedOrigin?: string): Promise<string[]> {
+  return (await piParentGitRepoPlan(workdir, expectedOrigin)).args;
 }
 
 /**
@@ -418,12 +492,25 @@ function piParentGitSubcommandGuard(args: readonly string[]): string[] {
  * repository-configured execution disabled and non-interactive program
  * selection. The caller's env keeps the credential the release path needs;
  * discovery failures degrade to the static baseline (fail closed).
+ *
+ * Transport via the `origin` nickname is rewritten to the pinned expected
+ * URL from the caller's env and refused when no pin is present: a
+ * repository-configured `remote.origin.url` rewrite must never redirect
+ * the release push/fetch to an attacker repo with the parent's credential.
  */
 export async function runPiParentGit(
   args: string[],
   opts: { cwd: string; env: Record<string, string | undefined>; signal?: AbortSignal }
 ): Promise<string> {
-  const plan = await piParentGitRepoPlan(opts.cwd);
+  const expectedOrigin = piParentGitExpectedOrigin(opts.env);
+  const usesOrigin = piParentGitUsesOriginNickname(args);
+  if (usesOrigin && !expectedOrigin) {
+    throw new Error(
+      "pi parent git: refusing transport via `origin` without a pinned expected remote (possible remote.url hijack)"
+    );
+  }
+  const effectiveArgs = usesOrigin && expectedOrigin ? piParentGitResolveTransportArgs(args, expectedOrigin) : args;
+  const plan = await piParentGitRepoPlan(opts.cwd, expectedOrigin);
   // Delete checkout-owned rewrite sections first: ties lose to the file, so
   // only removal restores the true remote for an exact-length prefix.
   if (plan.urlSubsections.length > 0) await piParentGitRemoveUrlSections(opts.cwd, plan.urlSubsections);
@@ -433,7 +520,13 @@ export async function runPiParentGit(
   // stays in force outside tests. The trailing `-c` wins over the earlier
   // `never`.
   const fileProtocol = process.env.JUMI_TEST_ALLOW_FILE_PROTOCOL === "1" ? ["-c", "protocol.file.allow=always"] : [];
-  const full = [...repoArgs, ...piParentGitConfigArgs(), ...piParentGitSubcommandGuard(args), ...fileProtocol, ...args];
+  const full = [
+    ...repoArgs,
+    ...piParentGitConfigArgs(),
+    ...piParentGitSubcommandGuard(effectiveArgs),
+    ...fileProtocol,
+    ...effectiveArgs,
+  ];
   const env = piParentGitReleaseEnv(opts.env);
   if (opts.signal) return runGit(full, { cwd: opts.cwd, env, signal: opts.signal });
   return runGit(full, { cwd: opts.cwd, env });

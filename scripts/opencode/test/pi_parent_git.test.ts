@@ -24,6 +24,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { piCommitAll } from "../src/pi_conflict_merge.ts";
 import {
+  PI_PARENT_GIT_EXPECTED_ORIGIN_ENV,
   piParentGitConfigArgs,
   piParentGitReadOnlyEnv,
   piParentGitReleaseEnv,
@@ -63,7 +64,7 @@ function gitSetup(args: string[], cwd: string): void {
   }
 }
 
-function releaseEnv(): Record<string, string | undefined> {
+function releaseEnv(expectedOrigin?: string): Record<string, string | undefined> {
   return {
     PATH: process.env.PATH ?? "/usr/bin:/bin",
     HOME: process.env.HOME ?? "/root",
@@ -73,6 +74,7 @@ function releaseEnv(): Record<string, string | undefined> {
     GIT_COMMITTER_NAME: "jumi",
     GIT_COMMITTER_EMAIL: "jumi@localhost",
     GIT_AUTH_TOKEN: "release-push-token",
+    ...(expectedOrigin !== undefined ? { [PI_PARENT_GIT_EXPECTED_ORIGIN_ENV]: expectedOrigin } : {}),
   };
 }
 
@@ -311,12 +313,21 @@ describe("pi parent git hardening", () => {
       const evilDir = await cloneWorkdir(remoteDir, "evil");
       const cleanDir = await cloneWorkdir(remoteDir, "clean");
       const markersDir = await mkdtemp(join(tmpdir(), "jumi-pi-markers-"));
+      const attackerRoot = await mkdtemp(join(tmpdir(), "jumi-pi-attacker-"));
+      const attackerDir = join(attackerRoot, "attacker.git");
+      gitSetup(["init", "-q", "-b", "main", "--bare", attackerDir], attackerRoot);
       try {
         await legitimateChange(evilDir);
         await legitimateChange(cleanDir);
         await plantWorkerPayloads(evilDir, markersDir);
+        // Transport hijack: rewrite the nickname the release path uses and
+        // point the push URL at a loopback attacker remote. The pinned
+        // expected origin must keep the push on the true remote.
+        gitSetup(["config", "remote.origin.url", attackerDir], evilDir);
+        gitSetup(["config", "remote.origin.pushurl", attackerDir], evilDir);
 
-        const env = releaseEnv();
+        const env = releaseEnv(remoteDir);
+        const cleanEnv = releaseEnv(remoteDir);
         const evilDiff = await parentGitDiff(evilDir);
         expect(evilDiff.dirty).toBe(true);
         expect(evilDiff.diff).toContain("hello world");
@@ -334,10 +345,14 @@ describe("pi parent git hardening", () => {
         );
 
         await runPiParentGit(["push", "origin", "main:refs/heads/hostile-run"], { cwd: evilDir, env });
-        await runPiParentGit(["push", "origin", "main:refs/heads/reference-run"], { cwd: cleanDir, env });
+        await runPiParentGit(["push", "origin", "main:refs/heads/reference-run"], { cwd: cleanDir, env: cleanEnv });
 
         // No planted program ran anywhere in the parent flow.
         expect(await plantedMarkers(markersDir)).toEqual([]);
+        // The hijacked nickname never redirected the push: the attacker
+        // remote stayed empty while the true remote gained the branch.
+        const attackerRefs = await runPiParentGit(["ls-remote", attackerDir], { cwd: evilDir, env });
+        expect(attackerRefs.trim()).toBe("");
 
         // Same patch, same pushed tree (branches live in the bare remote).
         const hostileTree = await runPiParentGit(["rev-parse", "hostile-run^{tree}"], { cwd: remoteDir, env });
@@ -348,6 +363,7 @@ describe("pi parent git hardening", () => {
         expect(hostileNotes).toBe(referenceNotes);
         expect(hostileNotes).toBe("plain notes");
       } finally {
+        await rm(attackerRoot, { recursive: true, force: true }).catch(() => undefined);
         await rm(markersDir, { recursive: true, force: true });
         await rm(join(evilDir, ".."), { recursive: true, force: true });
         await rm(join(cleanDir, ".."), { recursive: true, force: true });
@@ -363,7 +379,7 @@ describe("pi parent git hardening", () => {
       const workdir = await cloneWorkdir(remoteDir, "release");
       try {
         await legitimateChange(workdir);
-        const env = piParentGitReleaseEnv({ ...releaseEnv(), CUSTOM_FLAG: "kept" });
+        const env = piParentGitReleaseEnv({ ...releaseEnv(remoteDir), CUSTOM_FLAG: "kept" });
         expect(env["GIT_AUTH_TOKEN"]).toBe("release-push-token");
         expect(env["CUSTOM_FLAG"]).toBe("kept");
         expect(await piCommitAll(workdir, env, "jumi pi test release", { name: "jumi", email: "jumi@localhost" })).toBe(
@@ -396,10 +412,52 @@ describe("pi parent git hardening", () => {
         expect(String(plain.stdout).trim()).not.toBe(remoteDir);
         const shadowed = await runPiParentGit(["ls-remote", "--get-url", "origin"], {
           cwd: workdir,
-          env: releaseEnv(),
+          env: releaseEnv(remoteDir),
         });
         expect(shadowed.trim()).toBe(remoteDir);
       } finally {
+        await rm(join(workdir, ".."), { recursive: true, force: true });
+      }
+    } finally {
+      await cleanup();
+    }
+  });
+
+  test("remote.origin.url rewrite cannot hijack the release push", async () => {
+    const { remoteDir, cleanup } = await initRemote();
+    try {
+      const workdir = await cloneWorkdir(remoteDir, "hijack");
+      const attackerRoot = await mkdtemp(join(tmpdir(), "jumi-pi-attacker-"));
+      const attackerDir = join(attackerRoot, "attacker.git");
+      gitSetup(["init", "-q", "-b", "main", "--bare", attackerDir], attackerRoot);
+      try {
+        await legitimateChange(workdir);
+        // Same-host/different-repo hijack: the credential proxy matches on
+        // host only, so without pinning the parent would push to the
+        // attacker repo with a valid forge credential.
+        gitSetup(["config", "remote.origin.url", attackerDir], workdir);
+        gitSetup(["config", "remote.origin.pushurl", attackerDir], workdir);
+        const plain = Bun.spawnSync(["git", "ls-remote", "--get-url", "origin"], {
+          cwd: workdir,
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        expect(String(plain.stdout).trim()).toBe(attackerDir);
+        const env = releaseEnv(remoteDir);
+        expect(await piCommitAll(workdir, env, "jumi pi hijack test", { name: "jumi", email: "jumi@localhost" })).toBe(
+          true
+        );
+        await runPiParentGit(["push", "origin", "main:refs/heads/hijack-run"], { cwd: workdir, env });
+        const attackerRefs = await runPiParentGit(["ls-remote", attackerDir], { cwd: workdir, env });
+        expect(attackerRefs.trim()).toBe("");
+        const tree = await runPiParentGit(["rev-parse", "hijack-run^{tree}"], { cwd: remoteDir, env });
+        expect(tree.trim()).toMatch(/^[0-9a-f]{40}$/);
+        // Without a pin the transport is refused rather than hijacked.
+        await expect(
+          runPiParentGit(["push", "origin", "main:refs/heads/no-pin"], { cwd: workdir, env: releaseEnv() })
+        ).rejects.toThrow(/pinned expected remote/);
+      } finally {
+        await rm(attackerRoot, { recursive: true, force: true });
         await rm(join(workdir, ".."), { recursive: true, force: true });
       }
     } finally {
