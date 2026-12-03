@@ -60,6 +60,7 @@ import {
   snapshotPiHopWorktree,
   startPiWorkerProvenanceSession,
 } from "./pi_jobs_provenance.ts";
+import { PI_PARENT_GIT_EXPECTED_ORIGIN_ENV, piParentGitEnsureOriginPin, runPiParentGit } from "./pi_parent_git.ts";
 import { guardAndPushPiWorkerBranch, settlePiClosedPrCheckoutSkip } from "./pi_pr_close.ts";
 import {
   checkPiHandoff,
@@ -77,10 +78,8 @@ import {
   checkoutPullRequestWorkspace,
   createReviewWorkspace,
   gitAuthResolverFor,
-  gitConfigArgs,
   redactGitSecrets,
   removeReviewWorkspace,
-  runGit,
 } from "./workspace.ts";
 
 export { loadPiDeployment } from "./pi_runtime.ts";
@@ -1310,6 +1309,12 @@ export async function runPiWorkerJob(
       release = opts.seams?.prepareCheckout
         ? await opts.seams.prepareCheckout(workdir)
         : await preparePiWorkerCheckout(opts, workdir, log);
+      // Custom test seams clone a loopback remote without the parent-owned
+      // pin: capture the pristine `origin` URL before the session can
+      // rewrite it, so `origin` transports stay pinned (jumi#1143).
+      if (release && !release.env[PI_PARENT_GIT_EXPECTED_ORIGIN_ENV]) {
+        await piParentGitEnsureOriginPin(workdir, release.env);
+      }
     } catch (err) {
       const skipped = await settlePiClosedPrCheckoutSkip({ err, saveSkip: savePi, route: firstRoute, role });
       if (skipped) return skipped;
@@ -1856,10 +1861,13 @@ async function publishPiWorkerRelease(
     );
     if (caughtUp) return caughtUp;
   }
+  // Release over the session-written checkout: the release env keeps the
+  // push credential, and the shared wrapper disables repository-configured
+  // command execution (jumi#1143).
   const run = (args: string[], cwd: string) =>
     opts.abortSignal
-      ? runGit([...gitConfigArgs(), ...args], { cwd, env: release.env, signal: opts.abortSignal })
-      : runGit([...gitConfigArgs(), ...args], { cwd, env: release.env });
+      ? runPiParentGit(args, { cwd, env: release.env, signal: opts.abortSignal })
+      : runPiParentGit(args, { cwd, env: release.env });
   // Legacy refuses to push when the tip tracks scratch or staged inputs
   // (fixes for #333 and #421): the same refusal applies here so a tracked
   // `.jumi-tmp` or `.jumi-attachments` path can never be published, even when

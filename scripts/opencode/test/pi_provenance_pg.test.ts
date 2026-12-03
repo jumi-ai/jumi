@@ -14,6 +14,7 @@ import { join } from "node:path";
 import { createAssistantMessageEventStream, createProvider } from "@earendil-works/pi-ai";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import type { PiJobSeams } from "../src/pi_jobs.ts";
+import { PI_PARENT_GIT_EXPECTED_ORIGIN_ENV } from "../src/pi_parent_git.ts";
 import type { PiProfileCatalog } from "../src/pi_profiles.ts";
 import { confirmPiWorkerPublication, preparePiWorkerProvenance } from "../src/pi_provenance.ts";
 import type { IssueApi } from "../src/ports.ts";
@@ -307,7 +308,7 @@ describePg("Pi writer provenance against real postgres", () => {
                 git(dir, ["checkout", "-qB", "jumi/issue-12-fix-the-thing", "origin/main"]);
                 return {
                   branch: "jumi/issue-12-fix-the-thing",
-                  env: { ...process.env, GIT_ALLOW_PROTOCOL: "file" },
+                  env: { ...process.env, GIT_ALLOW_PROTOCOL: "file", [PI_PARENT_GIT_EXPECTED_ORIGIN_ENV]: bare },
                   cleanup: async () => undefined,
                 };
               },
@@ -381,7 +382,7 @@ describePg("Pi writer provenance against real postgres", () => {
                 git(dir, ["checkout", "-qB", "jumi/issue-12-fix-the-thing", "origin/main"]);
                 return {
                   branch: "jumi/issue-12-fix-the-thing",
-                  env: { ...process.env, GIT_ALLOW_PROTOCOL: "file" },
+                  env: { ...process.env, GIT_ALLOW_PROTOCOL: "file", [PI_PARENT_GIT_EXPECTED_ORIGIN_ENV]: bare },
                   cleanup: async () => undefined,
                 };
               },
@@ -437,7 +438,11 @@ describePg("Pi writer provenance against real postgres", () => {
                 await rm(dir, { recursive: true, force: true });
                 git(process.cwd(), ["clone", "-q", bare, dir]);
                 git(dir, ["checkout", "-qB", branch, `origin/${branch}`]);
-                return { branch, env: { ...process.env, GIT_ALLOW_PROTOCOL: "file" }, cleanup: async () => undefined };
+                return {
+                  branch,
+                  env: { ...process.env, GIT_ALLOW_PROTOCOL: "file", [PI_PARENT_GIT_EXPECTED_ORIGIN_ENV]: bare },
+                  cleanup: async () => undefined,
+                };
               },
             },
           },
@@ -521,6 +526,7 @@ describePg("Pi writer provenance against real postgres", () => {
           GIT_CONFIG_NOSYSTEM: "1",
           GIT_TERMINAL_PROMPT: "0",
           GIT_ALLOW_PROTOCOL: "file",
+          [PI_PARENT_GIT_EXPECTED_ORIGIN_ENV]: bare,
         };
         await processWorkerTick(
           store,
@@ -732,7 +738,7 @@ describePg("Pi writer provenance against real postgres", () => {
                 git(dir, ["checkout", "-qB", "jumi/issue-12-fix-the-thing", "origin/main"]);
                 return {
                   branch: "jumi/issue-12-fix-the-thing",
-                  env: { ...process.env, GIT_ALLOW_PROTOCOL: "file" },
+                  env: { ...process.env, GIT_ALLOW_PROTOCOL: "file", [PI_PARENT_GIT_EXPECTED_ORIGIN_ENV]: bare },
                   cleanup: async () => undefined,
                 };
               },
@@ -810,7 +816,7 @@ describePg("Pi writer provenance against real postgres", () => {
                 git(dir, ["checkout", "-qB", "jumi/issue-12-fix-the-thing", "origin/main"]);
                 return {
                   branch: "jumi/issue-12-fix-the-thing",
-                  env: { ...process.env, GIT_ALLOW_PROTOCOL: "file" },
+                  env: { ...process.env, GIT_ALLOW_PROTOCOL: "file", [PI_PARENT_GIT_EXPECTED_ORIGIN_ENV]: bare },
                   cleanup: async () => undefined,
                 };
               },
@@ -890,7 +896,7 @@ describePg("Pi writer provenance against real postgres", () => {
                 git(dir, ["checkout", "-qB", "jumi/issue-12-fix-the-thing", "origin/main"]);
                 return {
                   branch: "jumi/issue-12-fix-the-thing",
-                  env: { ...process.env, GIT_ALLOW_PROTOCOL: "file" },
+                  env: { ...process.env, GIT_ALLOW_PROTOCOL: "file", [PI_PARENT_GIT_EXPECTED_ORIGIN_ENV]: bare },
                   cleanup: async () => undefined,
                 };
               },

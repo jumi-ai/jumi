@@ -12,8 +12,8 @@
 import { EngineFailedError } from "./engine.ts";
 import { ATTACHMENTS_DIR, ENGINE_TEMP_DIR } from "./engine_scratch.ts";
 import { forgeCommitterEmail, forgeCommitterName } from "./forge.ts";
+import { runPiParentGit } from "./pi_parent_git.ts";
 import type { IssueApi } from "./ports.ts";
-import { gitConfigArgs, runGit } from "./workspace.ts";
 
 export async function piCommitAll(
   workdir: string,
@@ -22,11 +22,10 @@ export async function piCommitAll(
   author: { name: string; email: string },
   abortSignal?: AbortSignal
 ): Promise<boolean> {
-  const configArgs = gitConfigArgs();
   const run = (args: string[]) =>
     abortSignal
-      ? runGit([...configArgs, ...args], { cwd: workdir, env, signal: abortSignal })
-      : runGit([...configArgs, ...args], { cwd: workdir, env });
+      ? runPiParentGit(args, { cwd: workdir, env, signal: abortSignal })
+      : runPiParentGit(args, { cwd: workdir, env });
   const withoutScratch = (status: string): string =>
     status
       .split(/\r?\n/)
@@ -76,14 +75,11 @@ async function piGitOrThrow(
   args: string[],
   abortSignal?: AbortSignal
 ): Promise<string> {
-  const configArgs = gitConfigArgs();
-  // Test-only escape hatch for real-git fixtures over `file://`: production
-  // never sets it, so the `protocol.file.allow=never` hardening stays in
-  // force outside tests. The trailing `-c` wins over the earlier `never`.
-  const extra = process.env.JUMI_TEST_ALLOW_FILE_PROTOCOL === "1" ? ["-c", "protocol.file.allow=always"] : [];
+  // The `file://` test hatch lives in the shared wrapper now; the trailing
+  // `-c` there still wins over the earlier `never` (jumi#1143).
   return abortSignal
-    ? runGit([...configArgs, ...extra, ...args], { cwd: workdir, env, signal: abortSignal })
-    : runGit([...configArgs, ...extra, ...args], { cwd: workdir, env });
+    ? runPiParentGit(args, { cwd: workdir, env, signal: abortSignal })
+    : runPiParentGit(args, { cwd: workdir, env });
 }
 
 async function piIsAncestor(
@@ -107,7 +103,14 @@ async function piUnmergedPaths(
   abortSignal?: AbortSignal
 ): Promise<string[]> {
   try {
-    return piGitLines(await piGitOrThrow(workdir, env, ["diff", "--name-only", "--diff-filter=U"], abortSignal));
+    return piGitLines(
+      await piGitOrThrow(
+        workdir,
+        env,
+        ["diff", "--no-ext-diff", "--no-textconv", "--name-only", "--diff-filter=U"],
+        abortSignal
+      )
+    );
   } catch {
     return [];
   }

@@ -58,6 +58,7 @@ import {
   PI_CODEMODE_TOOL_NAME,
   withPiCodemodeScratch,
 } from "./pi_codemode.ts";
+import { piParentGitConfigArgs, piParentGitReadOnlyEnv, piParentGitRepoArgs } from "./pi_parent_git.ts";
 import {
   buildPiProviderOutcome,
   formatPiAttemptDiag,
@@ -1092,7 +1093,22 @@ export interface PiWorkerAttemptResult {
 
 export async function parentGitDiff(workdir: string): Promise<{ diff: string; dirty: boolean }> {
   try {
-    const status = Bun.spawnSync(["git", "status", "--porcelain"], { cwd: workdir });
+    // Parent-observed reads over an agent-writable checkout: no inherited
+    // parent env (provider/forge credentials never reach the child), no
+    // pager, no repository-configured drivers or filters (jumi#1143).
+    const env = piParentGitReadOnlyEnv();
+    const repoArgs = await piParentGitRepoArgs(workdir);
+    const base = (subcommand: string[]): string[] => [
+      "git",
+      "--no-pager",
+      ...repoArgs,
+      ...piParentGitConfigArgs(),
+      ...subcommand,
+    ];
+    const diffFlags = ["--no-ext-diff", "--no-textconv"];
+    const run = (subcommand: string[]) =>
+      Bun.spawnSync(base(subcommand), { cwd: workdir, stdout: "pipe", stderr: "pipe", env });
+    const status = run(["status", "--porcelain"]);
     const rawLines = String(status.stdout ?? "")
       .split("\n")
       .map((line) => line.replace(/\r$/, ""))
@@ -1107,21 +1123,19 @@ export async function parentGitDiff(workdir: string): Promise<{ diff: string; di
     if (lines.length === 0) return { diff: "", dirty: false };
     // Diff against HEAD so staged content is visible: `git add` is allowed in
     // the tool shell and `git diff -- .` only shows unstaged changes.
-    const proc = Bun.spawnSync(["git", "diff", "HEAD", "--", ".", ":!.jumi-tmp"], { cwd: workdir });
+    const proc = run(["diff", ...diffFlags, "HEAD", "--", ".", ":!.jumi-tmp"]);
     const parts: string[] = [];
     const tracked = String(proc.stdout ?? "");
     if (tracked) parts.push(tracked);
     // Untracked files are invisible to every `git diff` variant: enumerate
     // them read-only and append a per-file `/dev/null` diff. No `git add -N`,
     // which would mutate the parent-observed index.
-    const ls = Bun.spawnSync(["git", "ls-files", "--others", "--exclude-standard", "-z", "--", ".", ":!.jumi-tmp"], {
-      cwd: workdir,
-    });
+    const ls = run(["ls-files", "--others", "--exclude-standard", "-z", "--", ".", ":!.jumi-tmp"]);
     for (const rel of String(ls.stdout ?? "")
       .split("\0")
       .map((entry) => entry.trim())
       .filter(Boolean)) {
-      const untracked = Bun.spawnSync(["git", "diff", "--no-index", "--", "/dev/null", rel], { cwd: workdir });
+      const untracked = run(["diff", ...diffFlags, "--no-index", "--", "/dev/null", rel]);
       const body = String(untracked.stdout ?? "");
       if (body) parts.push(body);
     }
