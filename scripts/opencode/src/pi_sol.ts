@@ -282,7 +282,9 @@ function resolvePiSolBearerForCall(opts: PiSolTransportAuth = {}): string | unde
     throw new Error(`${piSolMissingKeyMessage(resolved.filePath, resolved.fileError)} (ProviderAuthError: no bearer)`);
   }
   if (resolved.bearer.startsWith("sk-")) {
-    throw new Error(`Sol route refuses a platform API key; use the plan OAuth bearer`);
+    throw new Error(
+      `Sol route refuses a platform API key; use the plan OAuth bearer (provider auth failure: ProviderAuthError: platform key refused)`
+    );
   }
   if (resolved.expiresAtMs !== undefined && resolved.expiresAtMs <= nowMs) {
     throw new Error(
@@ -376,13 +378,17 @@ export async function createPiSolSessionDeps(opts: {
   const env = opts.env ?? process.env;
   const resolved = resolvePiSolBearer(env, opts.readFile);
   if (!resolved.bearer) {
-    throw new Error(piSolMissingKeyMessage(resolved.filePath, resolved.fileError));
+    throw new Error(`${piSolMissingKeyMessage(resolved.filePath, resolved.fileError)} (ProviderAuthError: no bearer)`);
   }
   if (resolved.expiresAtMs !== undefined && resolved.expiresAtMs <= (opts.nowMs?.() ?? Date.now())) {
-    throw new Error(`Sol bearer is expired: refusing the Sol request (provider auth failure)`);
+    throw new Error(
+      `Sol bearer is expired: refusing the Sol request (provider auth failure: ProviderAuthError: token expired)`
+    );
   }
   if (resolved.bearer.startsWith("sk-")) {
-    throw new Error(`Sol route refuses a platform API key; use the plan OAuth bearer`);
+    throw new Error(
+      `Sol route refuses a platform API key; use the plan OAuth bearer (provider auth failure: ProviderAuthError: platform key refused)`
+    );
   }
   const sessionId =
     opts.sessionId ?? `sol-${Date.now().toString(36)}-${Math.floor(Math.random() * 2 ** 32).toString(36)}`;
