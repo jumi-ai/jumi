@@ -432,6 +432,89 @@ describe("sol production dispatch", () => {
     });
   });
 
+  test("private-capable Sol serves a private repo at exact model and effort", async () => {
+    // JUMI_ALLOW_UNSANDBOXED_REVIEWS=1 is set for every test via beforeEach/withEnv.
+    const record: Array<{ modelId: string; effort: string | undefined }> = [];
+    await withTempDirs(["jumi-sol-private-"], async (dir) => {
+      const checkout = join(dir!, "checkout");
+      const { mkdir } = await import("node:fs/promises");
+      await mkdir(checkout, { recursive: true });
+      const store = new MemoryReviewJobStore();
+      await store.enqueue(makeJob());
+      const api = makeReviewApi({
+        getRepo: async () => ({
+          name: "demo",
+          full_name: "o/r",
+          html_url: "https://gitea.example/o/r",
+          clone_url: "https://gitea.example/o/r.git",
+          default_branch: "main",
+          owner: { login: "o" },
+          private: true,
+        }),
+        getPRFiles: async () => [makeFile()],
+        listCommitStatuses: async () => [{ id: 1, context: "build", status: "success" }],
+      });
+      const config = makeConfig({ workdir: dir!, home: dir!, harnessMode: "pi" });
+      const deployment = {
+        mode: "pi" as const,
+        catalog: {
+          [PI_SOL_ROUTE_NAME]: { ...piSolProfileDefinition(), scopes: ["public", "private"] },
+        } as never,
+        allowlist: [PI_SOL_ROUTE_NAME],
+      };
+      const tick = await processEngineTick(
+        store,
+        config,
+        api as unknown as ReviewApi,
+        "engine-1",
+        {
+          engine: async () => {
+            throw new Error("must not spawn legacy");
+          },
+          openCodeRunner: async () => {
+            throw new Error("must not spawn legacy");
+          },
+          piDeployment: deployment,
+          piSeams: {
+            ...(await solSeams(
+              [
+                {
+                  tool: "jumi_add_finding",
+                  args: { path: "src/demo.ts", line: 1, severity: "suggestion", title: "t", body: "b" },
+                },
+                { tool: "jumi_set_verdict", args: { state: "success" } },
+              ],
+              record
+            )),
+            workdirForReview: checkout,
+          },
+        },
+        () => undefined
+      );
+      expect(tick).toBe("processed");
+      const row = await store.get(1);
+      expect(row?.state).toBe("succeeded");
+      expect(row?.piProfile).toBe(PI_SOL_ROUTE_NAME);
+      expect(row?.piOutcome).toBe("ok");
+      expect(record.length).toBeGreaterThanOrEqual(2);
+      for (const call of record) {
+        expect(call.modelId).toBe(PI_SOL_MODEL);
+        expect(call.effort?.toLowerCase()).toBe(PI_SOL_EFFORT);
+      }
+    });
+  });
+
+  test("Sol admits private scope only with the opt-in", async () => {
+    const { selectPiSolRoute } = await import("../src/pi_sol.ts");
+    const optedIn = { [PI_SOL_ROUTE_NAME]: { ...piSolProfileDefinition(), scopes: ["public", "private"] } };
+    const route = selectPiSolRoute(PI_SOL_ROUTE_NAME, optedIn as never, [PI_SOL_ROUTE_NAME], { scope: "private" });
+    expect(route.name).toBe(PI_SOL_ROUTE_NAME);
+    const publicOnly = { [PI_SOL_ROUTE_NAME]: piSolProfileDefinition() };
+    expect(() =>
+      selectPiSolRoute(PI_SOL_ROUTE_NAME, publicOnly as never, [PI_SOL_ROUTE_NAME], { scope: "private" })
+    ).toThrow();
+  });
+
   test("wrong model or effort never reaches the session", async () => {
     const badModelCatalog = { [PI_SOL_ROUTE_NAME]: { ...piSolProfileDefinition(), model: "gpt-6.1-sol" } };
     const badEffortCatalog = { [PI_SOL_ROUTE_NAME]: { ...piSolProfileDefinition(), effort: "medium" } };

@@ -147,7 +147,7 @@ function parseAutomergeEnabled(value: string | undefined): boolean {
 }
 
 export function automergeDeprecationWarning(env: Env = process.env): string | undefined {
-  const raw = env["JUMI_AUTOMERGE_REPOS"];
+  const raw = env.JUMI_AUTOMERGE_REPOS;
   if (raw !== undefined && raw.trim() !== "") {
     return (
       `JUMI_AUTOMERGE_REPOS is deprecated and will be removed in a later release: ` +
@@ -266,6 +266,10 @@ export function loadConfig(env: Env = process.env): ServiceConfig {
   // the contract gate sees the optional key. Never read in legacy mode.
   void optionalEnv(resolved, "JUMI_PI_PROFILES_FILE");
   void optionalEnv(resolved, "JUMI_PI_WRITER_REVIEW_ROUTING");
+  // Mounted Sol bearer file (`src/pi_sol.ts`): the published Secret must mount
+  // outside the Pi shell sandbox readable roots. Read here so the contract
+  // gate sees the optional key; the sandbox check runs at Pi session startup.
+  void optionalEnv(resolved, "CHATGPT_OSS_ACCESS_FILE");
   const opencodeTimeoutMs = intEnv(resolved, "OPENCODE_TIMEOUT_MS", 15 * 60 * 1000);
   const opencodeTimeoutMaxMs = intEnv(resolved, "OPENCODE_TIMEOUT_MAX_MS", opencodeTimeoutMs);
   const setupTimeoutMaxMs = intEnv(resolved, "SETUP_TIMEOUT_MAX_MS", 10 * 60 * 1000);
