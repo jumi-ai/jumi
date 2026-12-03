@@ -14,8 +14,12 @@
  *   never add to it.
  * - Data scope comes from the forge's repository visibility read at job time:
  *   `private: true`, any visibility other than `public`, or a failed read
- *   means `private`. Private work is refused with a clear reason before any
- *   request is sent to the provider, and no legacy runner spawns.
+ *   means `private`. A private job proceeds only when at least one route in
+ *   the chain the hop receives admits the private scope through the existing
+ *   handoff check; otherwise it is refused with a clear reason before any
+ *   request is sent to the provider, and no legacy runner spawns. Inside the
+ *   hop the scope is passed to every handoff check, so a Contributor route
+ *   is skipped without a request and the next private-capable route runs.
  * - The Go key arrives fresh via `resolvePiGoApiKey`; the model never holds
  *   the forge token. Session env scrubbing, write scopes, and
  *   `allowedFetchHosts` stay in force.
@@ -204,6 +208,33 @@ function sandboxProbeOf(seams?: PiJobSeams): { available: boolean; reason?: stri
   if (seams?.sandboxAvailable !== undefined) return { available: seams.sandboxAvailable };
   const probe = checkReviewSandbox();
   return { available: probe.available, ...(probe.reason ? { reason: probe.reason } : {}) };
+}
+
+/**
+ * True when at least one route in the chain the hop actually receives admits
+ * the private scope through the existing handoff check (`scope: "private"`).
+ * No second rule: admission is exactly `checkPiHandoff` passing, so a
+ * Contributor route is skipped without a request and a private-capable Sol
+ * (or Claude, once wired) route runs (jumi#1140).
+ */
+export function piChainAdmitsPrivateScope(
+  routeNames: readonly string[],
+  catalog: Parameters<typeof checkPiHandoff>[1],
+  deploymentAllowlist: readonly string[],
+  repoAllowed?: readonly string[]
+): boolean {
+  for (const name of routeNames) {
+    try {
+      checkPiHandoff(name, catalog, deploymentAllowlist, {
+        ...(repoAllowed !== undefined ? { repoAllowed } : {}),
+        scope: "private",
+      });
+      return true;
+    } catch {
+      continue;
+    }
+  }
+  return false;
 }
 
 /**
@@ -471,8 +502,10 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
     await persistPi({ kind: "skip", reason: MERGE_CONFLICT_WAIT_REASON });
     return { status: "skipped", reason: MERGE_CONFLICT_WAIT_REASON };
   }
-  // Route chain and data scope gate before any CI wait or session: private,
-  // non-public, or unreadable visibility refuses with a clear reason and
+  // Route chain and data scope gate before any CI wait or session: a private,
+  // non-public, or unreadable visibility proceeds only when at least one route
+  // in the chain the hop actually receives admits the private scope through
+  // the existing handoff check; otherwise it refuses with a clear reason and
   // zero requests sent to the provider, and no legacy runner spawns.
   const names = piChainForJob(opts.deployment, opts.repoAllowed);
   if (names.length === 0) {
@@ -508,7 +541,10 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
       ...(opts.repoAllowed !== undefined ? { repoAllowed: opts.repoAllowed } : {}),
     }
   );
-  if (scope === "private") {
+  if (
+    scope === "private" &&
+    !piChainAdmitsPrivateScope(piReviewRoutes, opts.deployment.catalog, opts.deployment.allowlist, opts.repoAllowed)
+  ) {
     const reason = piScopeRefusalReason(opts.owner, opts.repo, visibilityFailed);
     log(reason);
     await persistPi({
@@ -1237,7 +1273,10 @@ export async function runPiWorkerJob(
       ...(opts.repoAllowed !== undefined ? { repoAllowed: opts.repoAllowed } : {}),
     }
   );
-  if (scope === "private") {
+  if (
+    scope === "private" &&
+    !piChainAdmitsPrivateScope(piWorkerRoutes, opts.deployment.catalog, opts.deployment.allowlist, opts.repoAllowed)
+  ) {
     const reason = piScopeRefusalReason(opts.owner, opts.repo, visibilityFailed);
     log(reason);
     await savePi({

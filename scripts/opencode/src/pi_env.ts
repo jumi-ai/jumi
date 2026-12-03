@@ -42,6 +42,8 @@ const WIRED_CLAUDE_EFFORT = "high";
 const WIRED_CLAUDE_PAYER = "claude-subscription";
 const WIRED_CLAUDE_POOL = "claude-subscription-pool";
 const WIRED_CLAUDE_ENDPOINT = "process://claude-code";
+/** Payers whose plan funding may serve private repositories when the profile opts in (jumi#1140). */
+export const PI_PRIVATE_ELIGIBLE_PAYERS: readonly string[] = ["chatgpt-plan", "claude-subscription"] as const;
 
 export interface PiStartupProfile {
   provider: string;
@@ -147,11 +149,33 @@ export interface PiStartupDeployment {
 }
 
 /**
+ * True for plan-funded payers that may opt into the private scope
+ * (jumi#1140): the Sol `chatgpt-plan` route and the Claude
+ * `claude-subscription` route. Contributor SKUs and the Grok SuperGrok
+ * route stay public-only.
+ */
+export function isPiPrivateEligiblePayer(payer: string): boolean {
+  const normalized = payer.trim();
+  return (PI_PRIVATE_ELIGIBLE_PAYERS as readonly string[]).includes(normalized);
+}
+
+function isPublicOnlyScopes(scopes: readonly string[]): boolean {
+  return scopes.length === 1 && scopes[0] === "public";
+}
+
+function isPublicAndPrivateScopes(scopes: readonly string[]): boolean {
+  return scopes.length === 2 && scopes.includes("public") && scopes.includes("private");
+}
+
+/**
  * Fail process start in pi mode naming the cause: unset profiles file,
- * unreadable or misshapen catalog, empty allowlist, unknown profile, or an
- * allowlisted route whose transport is not wired yet (only the OpenCode Go,
- * Grok SuperGrok, and Sol plan routes are wired; other shapes fail here,
- * never skipped).
+ * unreadable or misshapen catalog, empty allowlist, unknown profile, an
+ * unknown scope value, private scope on a Contributor SKU or on the Grok
+ * SuperGrok route, or an allowlisted route whose transport is not wired yet
+ * (only the OpenCode Go, Grok SuperGrok, Sol plan, and Claude subscription routes are wired;
+ * other shapes fail here, never skipped). A Sol plan or Claude subscription profile may declare
+ * `scopes` `public` (default) or `public` plus `private` (opt-in); every
+ * other wired route stays public-only.
  */
 export function validatePiStartupEnv(
   env: Record<string, string | undefined>,
@@ -182,40 +206,56 @@ export function validatePiStartupEnv(
     if (!profile) {
       throw new Error(`${source} has no profile ${JSON.stringify(name)} named by ${PI_ALLOWED_ROUTES_ENV}`);
     }
+    for (const scope of profile.scopes) {
+      if (scope !== "public" && scope !== "private") {
+        throw new Error(
+          `${source} profile ${JSON.stringify(name)} has unknown scope ${JSON.stringify(scope)}: ` +
+            `expected "public" or "private"`
+        );
+      }
+    }
+    if ((profile.sku ?? "").trim().toLowerCase() === WIRED_GO_SKU && profile.scopes.includes("private")) {
+      throw new Error(
+        `${source} profile ${JSON.stringify(name)} declares private scope on a Contributor SKU: ` +
+          `Contributor routes serve public scope only`
+      );
+    }
+    if (profile.payer === WIRED_GROK_PAYER && profile.scopes.includes("private")) {
+      throw new Error(
+        `${source} profile ${JSON.stringify(name)} declares private scope on the Grok SuperGrok route: ` +
+          `that route serves public scope only`
+      );
+    }
     const isGo =
       profile.provider === WIRED_GO_PROVIDER &&
       profile.model === WIRED_GO_MODEL &&
-      (profile.sku ?? "").toLowerCase() === WIRED_GO_SKU;
+      (profile.sku ?? "").trim().toLowerCase() === WIRED_GO_SKU;
     const isGrok =
       profile.provider === WIRED_GROK_PROVIDER &&
       profile.model === WIRED_GROK_MODEL &&
-      (profile.effort ?? "").toLowerCase() === WIRED_GROK_EFFORT &&
+      (profile.effort ?? "").trim().toLowerCase() === WIRED_GROK_EFFORT &&
       profile.payer === WIRED_GROK_PAYER &&
       profile.fundingPool === WIRED_GROK_POOL &&
       profile.endpoint.replace(/\/+$/, "") === WIRED_GROK_ENDPOINT.replace(/\/+$/, "") &&
-      profile.scopes.length === 1 &&
-      profile.scopes[0] === "public";
+      isPublicOnlyScopes(profile.scopes);
     const isSol =
       profile.provider === WIRED_SOL_PROVIDER &&
       profile.model === WIRED_SOL_MODEL &&
-      (profile.effort ?? "").toLowerCase() === WIRED_SOL_EFFORT &&
+      (profile.effort ?? "").trim().toLowerCase() === WIRED_SOL_EFFORT &&
       profile.payer === WIRED_SOL_PAYER &&
       profile.fundingPool === WIRED_SOL_POOL &&
       profile.endpoint.replace(/\/+$/, "") === WIRED_SOL_ENDPOINT.replace(/\/+$/, "") &&
-      profile.scopes.length === 1 &&
-      profile.scopes[0] === "public";
-    const claudeScopes = [...profile.scopes].sort();
-    const isClaudeScopes =
-      (claudeScopes.length === 1 && claudeScopes[0] === "public") ||
-      (claudeScopes.length === 2 && claudeScopes[0] === "private" && claudeScopes[1] === "public");
+      (isPublicOnlyScopes(profile.scopes) ||
+        (isPublicAndPrivateScopes(profile.scopes) && isPiPrivateEligiblePayer(profile.payer)));
     const isClaude =
       profile.provider === WIRED_CLAUDE_PROVIDER &&
       profile.model === WIRED_CLAUDE_MODEL &&
-      (profile.effort ?? "").toLowerCase() === WIRED_CLAUDE_EFFORT &&
+      (profile.effort ?? "").trim().toLowerCase() === WIRED_CLAUDE_EFFORT &&
       profile.payer === WIRED_CLAUDE_PAYER &&
       profile.fundingPool === WIRED_CLAUDE_POOL &&
       profile.endpoint.replace(/\/+$/, "") === WIRED_CLAUDE_ENDPOINT.replace(/\/+$/, "") &&
-      isClaudeScopes;
+      (isPublicOnlyScopes(profile.scopes) ||
+        (isPublicAndPrivateScopes(profile.scopes) && isPiPrivateEligiblePayer(profile.payer)));
     if (!isGo && !isGrok && !isSol && !isClaude) {
       throw new Error(
         `route not wired: ${JSON.stringify(name)} (provider ${JSON.stringify(profile.provider)}, ` +
