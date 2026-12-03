@@ -115,8 +115,9 @@ export function piSolProfileDefinition(): {
  * enforcement. Only `openai` / `gpt-6.2-sol` at effort `high` on the plan
  * payer/pool passes; anything else (Go payer, wrong model, lowered effort)
  * is denied without substitution or paid fallback. `scope` is required so a
- * caller cannot drift private data into this route by omission; the only
- * approved scope here is `public`.
+ * caller cannot drift private data into this route by omission; the route
+ * serves `public`, and `private` only when the profile opts in with
+ * `scopes` `public` plus `private` (jumi#1140, default stays public-only).
  */
 export function selectPiSolRoute(
   name: string,
@@ -146,10 +147,13 @@ export function selectPiSolRoute(
   if (route.endpoint.replace(/\/+$/, "") !== PI_SOL_ENDPOINT.replace(/\/+$/, "")) {
     throw new PiRouteDeniedError(route.name, `Sol transport serves only ${PI_SOL_ENDPOINT}, got ${route.endpoint}`);
   }
-  if (route.scopes.length !== 1 || route.scopes[0] !== "public") {
+  const solScopesOk =
+    (route.scopes.length === 1 && route.scopes[0] === "public") ||
+    (route.scopes.length === 2 && route.scopes.includes("public") && route.scopes.includes("private"));
+  if (!solScopesOk) {
     throw new PiRouteDeniedError(
       route.name,
-      `Sol transport serves public scope only, got scopes ${JSON.stringify(route.scopes)}`
+      `Sol transport serves public scope, with private only when the profile opts in, got scopes ${JSON.stringify(route.scopes)}`
     );
   }
   return route;
