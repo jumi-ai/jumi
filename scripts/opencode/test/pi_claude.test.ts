@@ -2,27 +2,40 @@ import { describe, expect, test } from "bun:test";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
+  assertPiClaudeRequest,
   buildPiClaudeArgv,
   buildPiClaudeEnv,
   classifyPiClaudeError,
+  createPiClaudeSessionDeps,
   hasPiClaudeUsage,
   isPiClaudeCliVersion,
   isPiClaudeCliVersionMatch,
+  PI_CLAUDE_ALLOWED_ENV_NAMES,
   PI_CLAUDE_COMMAND,
+  PI_CLAUDE_CREDENTIAL_REF,
+  PI_CLAUDE_EFFORT,
   PI_CLAUDE_ENDPOINT,
-  PI_CLAUDE_JOB_BLOCKED_REASON,
   PI_CLAUDE_MODEL,
   PI_CLAUDE_OPERATOR_CHECKS,
+  PI_CLAUDE_PAYER,
   PI_CLAUDE_PINNED_PI,
+  PI_CLAUDE_POOL,
   PI_CLAUDE_PROFILE,
   PI_CLAUDE_PROVIDER,
   PI_CLAUDE_ROUTE_NAME,
+  PI_CLAUDE_TOKEN_ENV,
+  PI_CLAUDE_TOKEN_REDACTED,
   parsePiClaudeCliVersionOutput,
   parsePiClaudeEffort,
   parsePiClaudeExpectedCliVersionFile,
+  piClaudeMissingTokenMessage,
+  piClaudeProfileDefinition,
   piClaudeUsageFromPayload,
-  refusePiClaudeJobMode,
+  redactPiClaudeText,
   resolvePiClaudeExpectedCliVersion,
+  resolvePiClaudeToken,
+  selectPiClaudeRoute,
+  withPiClaudeTransport,
 } from "../src/pi_claude.ts";
 import { KNOWN_PI_ENDPOINTS, piAllowedRoutesFromEnv, resolvePiProfile, selectPiRoute } from "../src/pi_profiles.ts";
 
@@ -39,16 +52,24 @@ describe("pi claude route", () => {
     expect(route.model).toBe(PI_CLAUDE_MODEL);
   });
 
-  test("local helper endpoint is known; profile trains on nothing private", () => {
+  test("local helper endpoint is known; profile carries effort high and the token credential", () => {
     expect(KNOWN_PI_ENDPOINTS).toContain(PI_CLAUDE_ENDPOINT);
     const route = resolvePiProfile(PI_CLAUDE_ROUTE_NAME, claudeCatalog());
     expect(route.endpoint).toBe("process://claude-code");
     expect(route.scopes).toEqual(["public"]);
     expect(route.payer).toBe("claude-subscription");
-    expect(route.credentialRef).not.toMatch(/sk-ant-|token=.+/i);
+    expect(route.effort).toBe("high");
+    expect(route.credentialRef).toBe(PI_CLAUDE_CREDENTIAL_REF);
+    expect(route.payer).toBe(PI_CLAUDE_PAYER);
+    expect(PI_CLAUDE_ALLOWED_ENV_NAMES).toContain("HOME");
+    expect(PI_CLAUDE_ALLOWED_ENV_NAMES).toContain("CLAUDE_CONFIG_DIR");
+    expect(PI_CLAUDE_ALLOWED_ENV_NAMES).not.toContain("ANTHROPIC_API_KEY");
+    expect(route.credentialRef).toContain(PI_CLAUDE_TOKEN_ENV);
+    expect(route.credentialRef).not.toMatch(/sk-ant-/i);
+    expect(piClaudeProfileDefinition().effort).toBe("high");
   });
 
-  test("production argv keeps Pi owning tools (no helper tools, no MCP, no skills)", () => {
+  test("production argv keeps Pi owning tools and always carries model plus effort high", () => {
     const argv = buildPiClaudeArgv({ model: PI_CLAUDE_MODEL });
     expect(argv[0]).toBe(PI_CLAUDE_COMMAND);
     expect(parsePiClaudeEffort(undefined)).toBeUndefined();
@@ -63,32 +84,135 @@ describe("pi claude route", () => {
     expect(argv).not.toContain("--mcp-config");
     const toolsAt = argv.indexOf("--tools");
     expect(argv[toolsAt + 1]).toBe("");
+    const effortAt = argv.indexOf("--effort");
+    expect(effortAt).toBeGreaterThan(-1);
+    expect(argv[effortAt + 1]).toBe(PI_CLAUDE_EFFORT);
+    const modelAt = argv.indexOf("--model");
+    expect(argv[modelAt + 1]).toBe(PI_CLAUDE_MODEL);
+    expect(() => buildPiClaudeArgv({ model: PI_CLAUDE_MODEL, effort: "medium" })).toThrow(/high/);
   });
 
-  test("helper env never forwards tokens and refuses reroutes", () => {
-    const env = buildPiClaudeEnv("/tmp/probe-home", { PATH: "/usr/bin:/bin", TMPDIR: "/tmp" });
+  test("helper env forwards only the token on the allowlist and drops everything else", () => {
+    const token = "dummy-setup-token-abc123";
+    const env = buildPiClaudeEnv("/tmp/probe-home", {
+      PATH: "/usr/bin:/bin",
+      TMPDIR: "/tmp",
+      [PI_CLAUDE_TOKEN_ENV]: token,
+      ANTHROPIC_API_KEY: "sk-ant-secret",
+      ANTHROPIC_AUTH_TOKEN: "x",
+      ANTHROPIC_BASE_URL: "https://example.invalid",
+      CLAUDE_CODE_USE_BEDROCK: "1",
+      HTTPS_PROXY: "http://proxy.invalid",
+      https_proxy: "http://proxy.invalid",
+      GITEA_BOT_TOKEN: "x",
+      OPENCODE_API_KEY: "x",
+      XAI_API_KEY: "x",
+    });
+    expect(env[PI_CLAUDE_TOKEN_ENV]).toBe(token);
+    expect(env.HOME).toBe("/tmp/probe-home");
+    expect(env.CLAUDE_CONFIG_DIR).toBe("/tmp/probe-home");
     expect(env.ANTHROPIC_API_KEY).toBeUndefined();
     expect(env.ANTHROPIC_AUTH_TOKEN).toBeUndefined();
-    expect(env.CLAUDE_CODE_OAUTH_TOKEN).toBeUndefined();
     expect(env.ANTHROPIC_BASE_URL).toBeUndefined();
-    expect(() => buildPiClaudeEnv("/tmp/h", { PATH: "/usr/bin:/bin", CLAUDE_CODE_OAUTH_TOKEN: "x" })).toThrow(
-      /CLAUDE_CODE_OAUTH_TOKEN/
+    expect(env.CLAUDE_CODE_USE_BEDROCK).toBeUndefined();
+    expect(env.HTTPS_PROXY).toBeUndefined();
+    expect(env.GITEA_BOT_TOKEN).toBeUndefined();
+    expect(env.OPENCODE_API_KEY).toBeUndefined();
+    expect(env.XAI_API_KEY).toBeUndefined();
+    const names = new Set(Object.keys(env));
+    expect(names.has(PI_CLAUDE_TOKEN_ENV)).toBe(true);
+    for (const leaked of ["ANTHROPIC_API_KEY", "GITEA_BOT_TOKEN", "HTTPS_PROXY", "OPENCODE_API_KEY"]) {
+      expect(names.has(leaked)).toBe(false);
+    }
+    const bare = buildPiClaudeEnv("/tmp/empty-home", { PATH: "/usr/bin:/bin" });
+    expect(bare[PI_CLAUDE_TOKEN_ENV]).toBeUndefined();
+    expect(bare.HOME).toBe("/tmp/empty-home");
+    const stubbed = buildPiClaudeEnv("/tmp/h", { PATH: "/usr/bin:/bin" }, { anthropicBaseUrl: "http://127.0.0.1/9" });
+    expect(stubbed.ANTHROPIC_BASE_URL).toBe("http://127.0.0.1/9");
+  });
+
+  test("token helpers resolve, report missing, and redact", () => {
+    expect(resolvePiClaudeToken({ [PI_CLAUDE_TOKEN_ENV]: "  tok  " })).toBe("tok");
+    expect(resolvePiClaudeToken({})).toBeUndefined();
+    expect(resolvePiClaudeToken({ [PI_CLAUDE_TOKEN_ENV]: "  " })).toBeUndefined();
+    expect(piClaudeMissingTokenMessage()).toContain(PI_CLAUDE_TOKEN_ENV);
+    expect(piClaudeMissingTokenMessage()).not.toContain("tok");
+    const secret = "secret-token-xyz";
+    expect(redactPiClaudeText(`out ${secret} err`, secret)).toBe(`out ${PI_CLAUDE_TOKEN_REDACTED} err`);
+    expect(redactPiClaudeText("clean", secret)).toBe("clean");
+    expect(redactPiClaudeText(`has ${secret}`, undefined)).toBe(`has ${secret}`);
+  });
+
+  test("route selection enforces the subscription shape and the private opt-in", () => {
+    const route = selectPiClaudeRoute(PI_CLAUDE_ROUTE_NAME, claudeCatalog(), [PI_CLAUDE_ROUTE_NAME], {
+      scope: "public",
+    });
+    expect(route.model).toBe("claude-opus-5-5");
+    expect(route.effort).toBe("high");
+    expect(route.payer).toBe("claude-subscription");
+    expect(route.fundingPool).toBe(PI_CLAUDE_POOL);
+    const both = selectPiClaudeRoute(
+      PI_CLAUDE_ROUTE_NAME,
+      { [PI_CLAUDE_ROUTE_NAME]: { ...PI_CLAUDE_PROFILE, scopes: ["public", "private"] } },
+      [PI_CLAUDE_ROUTE_NAME],
+      { scope: "private" }
     );
-    expect(() => buildPiClaudeEnv("/tmp/h", { PATH: "/usr/bin:/bin", ANTHROPIC_AUTH_TOKEN: "x" })).toThrow(
-      /ANTHROPIC_AUTH_TOKEN/
-    );
-    expect(() => buildPiClaudeEnv("/tmp/h", { PATH: "/usr/bin:/bin", CLAUDE_CODE_USE_BEDROCK: "1" })).toThrow(
-      /BEDROCK/
-    );
-    expect(() => buildPiClaudeEnv("/tmp/h", { PATH: "/usr/bin:/bin", GITEA_BOT_TOKEN: "x" })).toThrow(
-      /GITEA_BOT_TOKEN/
-    );
+    expect(both.scopes).toEqual(["public", "private"]);
+    expect(() =>
+      selectPiClaudeRoute(PI_CLAUDE_ROUTE_NAME, claudeCatalog(), [PI_CLAUDE_ROUTE_NAME], { scope: "private" })
+    ).toThrow();
+    expect(() =>
+      selectPiClaudeRoute(
+        PI_CLAUDE_ROUTE_NAME,
+        { [PI_CLAUDE_ROUTE_NAME]: { ...PI_CLAUDE_PROFILE, effort: "medium" } },
+        [PI_CLAUDE_ROUTE_NAME],
+        { scope: "public" }
+      )
+    ).toThrow();
+    expect(() =>
+      selectPiClaudeRoute(
+        PI_CLAUDE_ROUTE_NAME,
+        { [PI_CLAUDE_ROUTE_NAME]: { ...PI_CLAUDE_PROFILE, model: "claude-opus-4-6" } },
+        [PI_CLAUDE_ROUTE_NAME],
+        { scope: "public" }
+      )
+    ).toThrow();
+  });
+
+  test("every request asserts model and effort high", async () => {
+    expect(() => assertPiClaudeRequest({ id: "other" }, {})).toThrow();
+    expect(() => assertPiClaudeRequest({ id: PI_CLAUDE_MODEL }, { effort: "medium" })).toThrow(/high/);
+    assertPiClaudeRequest({ id: PI_CLAUDE_MODEL }, {});
+    const seen: Array<{ modelId: string; effort: string | undefined }> = [];
+    const api = {
+      streamSimple: async (model: never, _context: never, options?: Record<string, unknown>) => {
+        const effort =
+          (options?.["reasoningEffort"] as string | undefined) ??
+          (options?.["effort"] as string | undefined) ??
+          (options?.["reasoning"] as string | undefined);
+        seen.push({ modelId: (model as { id: string }).id, effort });
+        return "ok";
+      },
+    };
+    const wrapped = withPiClaudeTransport(api);
+    await wrapped.streamSimple({ id: PI_CLAUDE_MODEL } as never, {} as never, {});
+    expect(seen[0]?.modelId).toBe(PI_CLAUDE_MODEL);
+    expect(seen[0]?.effort).toBe("high");
+    await expect(wrapped.streamSimple({ id: "other" } as never, {} as never, {})).rejects.toThrow();
+  });
+
+  test("missing token and sandbox bypass fail closed without leaking the value", async () => {
+    await expect(createPiClaudeSessionDeps({ env: {} })).rejects.toThrow(PI_CLAUDE_TOKEN_ENV);
+    await expect(
+      createPiClaudeSessionDeps({ env: { [PI_CLAUDE_TOKEN_ENV]: "tok", JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" } })
+    ).rejects.toThrow(/Landlock/);
   });
 
   test("expiry stays distinct from quota and cancellation", () => {
     expect(classifyPiClaudeError("Not logged in · Please run /login")).toBe("auth-expired");
     expect(classifyPiClaudeError("authentication_failed")).toBe("auth-expired");
     expect(classifyPiClaudeError("Login expired")).toBe("auth-expired");
+    expect(classifyPiClaudeError(piClaudeMissingTokenMessage())).toBe("auth-expired");
     expect(classifyPiClaudeError("Usage limit reached")).toBe("quota");
     expect(classifyPiClaudeError("AbortError: The operation was aborted")).toBe("cancelled");
     expect(classifyPiClaudeError("weird boom")).toBe("provider-failure");
@@ -109,13 +233,6 @@ describe("pi claude route", () => {
     })!;
     expect(cached.cacheReadTokens).toBe(5);
     expect(cached.cacheWriteTokens).toBe(2);
-  });
-
-  test("job mode stays blocked when the route is allowlisted", () => {
-    expect(refusePiClaudeJobMode([]).refused).toBe(false);
-    const refusal = refusePiClaudeJobMode([PI_CLAUDE_ROUTE_NAME]);
-    expect(refusal.refused).toBe(true);
-    expect(refusal.reason).toBe(PI_CLAUDE_JOB_BLOCKED_REASON);
   });
 
   test("expected CLI version resolves from the image build pin without a second literal", async () => {
