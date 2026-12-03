@@ -8,7 +8,7 @@
  * commit, push), so every such invocation must run with
  * repository-configured command execution disabled: hooks,
  * `core.fsmonitor`, external diff and textconv drivers, clean/smudge/process
- * filters, merge drivers, the pager, `core.sshCommand`, `core.askpass`, gpg
+ * filters, merge drivers, aliases, HTTP proxies, the pager, `core.sshCommand`, `core.askpass`, gpg
  * signing, submodule recursion, and credential-helper/`insteadOf` hijacks.
  * A planted `core.fsmonitor` or filter would otherwise execute as the
  * parent with the parent's env (provider key, forge push credential).
@@ -106,6 +106,49 @@ export function piParentGitConfigArgs(): string[] {
     "-c",
     "core.gitProxy=false",
     "-c",
+    "http.proxy=",
+    // Fail-closed alias guards for every subcommand the parent invokes
+    // over an agent-writable checkout. Command-line `-c` wins over
+    // repository config, and an empty alias falls back to the builtin, so
+    // a planted `alias.status = !...` (likewise `diff`, `add`, `push`,
+    // `fetch`, `rev-parse`, `ls-files`, `config`, ...) never shadows the
+    // builtin even when per-repo discovery cannot run. Any other alias
+    // name the parent never invokes is neutralized via discovery below.
+    "-c",
+    "alias.config=",
+    "-c",
+    "alias.status=",
+    "-c",
+    "alias.diff=",
+    "-c",
+    "alias.ls-files=",
+    "-c",
+    "alias.add=",
+    "-c",
+    "alias.reset=",
+    "-c",
+    "alias.commit=",
+    "-c",
+    "alias.push=",
+    "-c",
+    "alias.fetch=",
+    "-c",
+    "alias.rev-parse=",
+    "-c",
+    "alias.show=",
+    "-c",
+    "alias.ls-remote=",
+    "-c",
+    "alias.merge-base=",
+    "-c",
+    "alias.merge=",
+    "-c",
+    "alias.log=",
+    "-c",
+    "core.sshCommand=false",
+    "-c",
+    "core.gitProxy=false",
+    "-c",
     "core.pager=cat",
     "-c",
     "core.editor=true",
@@ -174,6 +217,23 @@ function piParentGitNeutralizeKey(lowerKey: string): PiParentGitDiscovered | nul
   // Empty clears previously accumulated helpers (global and URL-scoped),
   // so only the baseline proxy helper remains.
   if (match) return { kind: "override", key: match[0], value: "" };
+  // Any alias shadows the builtin of the same name and executes as the
+  // parent (`alias.status = !touch marker`). An empty `-c` override wins
+  // over repository config and falls back to the builtin, so the
+  // legitimate subcommand still runs while the planted program never does.
+  // Discovery enumerates every planted name; the static baseline above
+  // already guards the subcommands the parent invokes when discovery
+  // itself cannot run.
+  match = /^alias\.(.+)$/.exec(lowerKey);
+  if (match) return { kind: "override", key: match[0], value: "" };
+  // A planted proxy receives the forge `Authorization` header on the
+  // release push/fetch path. The bare key is also in the static baseline;
+  // scoped `http.<url>.proxy` entries need per-repo discovery like the
+  // filter/diff drivers above. Empty disables the proxy.
+  match = /^http\.proxy$/.exec(lowerKey);
+  if (match) return { kind: "override", key: match[0], value: "" };
+  match = /^http\.(.+)\.proxy$/.exec(lowerKey);
+  if (match) return { kind: "override", key: match[0], value: "" };
   match = /^url\.(.+)\.(insteadof|pushinsteadof)$/.exec(lowerKey);
   // The subsection carries the rewrite base; the -c override below cannot
   // cancel an exact-length hostile prefix (ties lose to the file), so the
@@ -185,8 +245,11 @@ function piParentGitNeutralizeKey(lowerKey: string): PiParentGitDiscovered | nul
 async function piParentGitReadConfig(workdir: string, args: string[]): Promise<Array<{ key: string; value: string }>> {
   // Unspawnable (missing directory, no git) or unreadable config: no
   // overrides, the caller still applies the static baseline (fail closed).
+  // The discovery read itself runs subcommand `config`, so it carries an
+  // inline `alias.config=` guard: a planted `alias.config = !...` must not
+  // shadow the listing that enumerates it.
   try {
-    const proc = Bun.spawn(["git", "--no-pager", "config", "-z", ...args], {
+    const proc = Bun.spawn(["git", "--no-pager", "-c", "alias.config=", "config", "-z", ...args], {
       cwd: workdir,
       stdout: "pipe",
       stderr: "pipe",
@@ -257,12 +320,17 @@ async function piParentGitRemoveUrlSections(workdir: string, subsections: readon
     if (!subsection || seen.has(subsection)) continue;
     seen.add(subsection);
     try {
-      const proc = Bun.spawn(["git", "--no-pager", "config", "--local", "--remove-section", `url.${subsection}`], {
-        cwd: workdir,
-        stdout: "pipe",
-        stderr: "pipe",
-        env: piParentGitReadOnlyEnv(),
-      });
+      // Same alias guard as the discovery read: this `config` invocation
+      // must not expand a planted `alias.config`.
+      const proc = Bun.spawn(
+        ["git", "--no-pager", "-c", "alias.config=", "config", "--local", "--remove-section", `url.${subsection}`],
+        {
+          cwd: workdir,
+          stdout: "pipe",
+          stderr: "pipe",
+          env: piParentGitReadOnlyEnv(),
+        }
+      );
       await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
     } catch {
       // Best-effort: the -c shadows still cover shorter hostile prefixes.
@@ -322,6 +390,30 @@ export async function piParentGitRepoArgs(workdir: string): Promise<string[]> {
 }
 
 /**
+ * Inline `-c` guard for the subcommand actually being invoked. Discovery
+ * already neutralizes every planted `alias.*`, and the static baseline
+ * guards the subcommands the parent is known to run; this covers any
+ * other subcommand a generic `runPiParentGit` caller passes when discovery
+ * cannot run (fail closed). Skips `-c key=value` pairs and flags to find
+ * the real subcommand (`commit` in `["-c", "user.name=x", "commit", ...]`).
+ */
+function piParentGitSubcommandGuard(args: readonly string[]): string[] {
+  let subcommand: string | null = null;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i] ?? "";
+    if (arg === "-c") {
+      i++;
+      continue;
+    }
+    if (arg.startsWith("-")) continue;
+    subcommand = arg;
+    break;
+  }
+  if (!subcommand) return [];
+  return ["-c", `alias.${subcommand}=`];
+}
+
+/**
  * Run one parent git command over an agent-writable checkout with
  * repository-configured execution disabled and non-interactive program
  * selection. The caller's env keeps the credential the release path needs;
@@ -341,7 +433,7 @@ export async function runPiParentGit(
   // stays in force outside tests. The trailing `-c` wins over the earlier
   // `never`.
   const fileProtocol = process.env.JUMI_TEST_ALLOW_FILE_PROTOCOL === "1" ? ["-c", "protocol.file.allow=always"] : [];
-  const full = [...repoArgs, ...piParentGitConfigArgs(), ...fileProtocol, ...args];
+  const full = [...repoArgs, ...piParentGitConfigArgs(), ...piParentGitSubcommandGuard(args), ...fileProtocol, ...args];
   const env = piParentGitReleaseEnv(opts.env);
   if (opts.signal) return runGit(full, { cwd: opts.cwd, env, signal: opts.signal });
   return runGit(full, { cwd: opts.cwd, env });

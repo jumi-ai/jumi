@@ -156,6 +156,26 @@ async function plantWorkerPayloads(workdir: string, markersDir: string): Promise
     ["core.askpass", `touch ${marker("MARKER-ASKPASS")}`],
     ["credential.helper", `!touch ${marker("MARKER-CRED")}`],
     ["credential.https://forge.example.helper", `!touch ${marker("MARKER-CRED-SCOPED")}`],
+    // Alias hijacks: every subcommand the parent invokes over the checkout
+    // must fall back to the builtin. The `config` alias also proves the
+    // discovery listing itself cannot be shadowed.
+    ["alias.config", `!touch ${marker("MARKER-ALIAS-CONFIG")}`],
+    ["alias.status", `!touch ${marker("MARKER-ALIAS-STATUS")}`],
+    ["alias.diff", `!touch ${marker("MARKER-ALIAS-DIFF")}`],
+    ["alias.ls-files", `!touch ${marker("MARKER-ALIAS-LSFILES")}`],
+    ["alias.add", `!touch ${marker("MARKER-ALIAS-ADD")}`],
+    ["alias.reset", `!touch ${marker("MARKER-ALIAS-RESET")}`],
+    ["alias.commit", `!touch ${marker("MARKER-ALIAS-COMMIT")}`],
+    ["alias.push", `!touch ${marker("MARKER-ALIAS-PUSH")}`],
+    ["alias.fetch", `!touch ${marker("MARKER-ALIAS-FETCH")}`],
+    ["alias.rev-parse", `!touch ${marker("MARKER-ALIAS-REVPARSE")}`],
+    ["alias.show", `!touch ${marker("MARKER-ALIAS-SHOW")}`],
+    ["alias.ls-remote", `!touch ${marker("MARKER-ALIAS-LSREMOTE")}`],
+    ["alias.merge-base", `!touch ${marker("MARKER-ALIAS-MERGEBASE")}`],
+    // Proxy hijack: the release push keeps its credential, so a planted
+    // proxy must never see the `Authorization` header.
+    ["http.proxy", "http://127.0.0.1:9"],
+    ["http.https://forge.example.proxy", "http://127.0.0.1:9"],
   ];
   for (const [key, value] of config) gitSetup(["config", key, value], workdir);
   await writeFile(join(workdir, ".git", "info", "attributes"), "*.txt filter=evil diff=evil\n");
@@ -239,6 +259,9 @@ describe("pi parent git hardening", () => {
       "push.gpgsign=false",
       "gpg.program=false",
       "diff.external=",
+      "http.proxy=",
+      "alias.status=",
+      "alias.config=",
       "protocol.file.allow=never",
       "protocol.ext.allow=never",
       "submodule.recurse=false",
@@ -260,6 +283,12 @@ describe("pi parent git hardening", () => {
         expect(flat).toContain("filter.evil.required=false");
         expect(flat).toContain("diff.evil.textconv=cat");
         expect(flat).toContain("credential.helper=");
+        // Alias and proxy discovery: every planted alias and scoped proxy
+        // gets an empty override so the builtin runs and no proxy is used.
+        expect(flat).toContain("alias.status=");
+        expect(flat).toContain("alias.config=");
+        expect(flat).toContain("alias.push=");
+        expect(flat).toContain("http.https://forge.example.proxy=");
         // Discovered resets precede the baseline proxy helper so the proxy stays last.
         const combined = [...(await piParentGitRepoArgs(workdir)), ...piParentGitConfigArgs()].join("\n");
         const firstReset = combined.indexOf("credential.helper=");
