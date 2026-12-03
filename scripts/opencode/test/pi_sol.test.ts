@@ -269,6 +269,54 @@ describe("sol bearer delivery", () => {
     expect(deps.bearer).toBe("dummy-sol-bearer-1");
     expect(deps.allowedFetchHosts).toContain("api.openai.com");
   });
+
+  test("cleared bearer mid-session fails closed instead of reusing the stale runtime key", async () => {
+    const seen: Array<Record<string, unknown>> = [];
+    const inner = {
+      stream: async (_model: unknown, _ctx: unknown, options?: Record<string, unknown>) => {
+        seen.push({ ...(options ?? {}) });
+        return "ok";
+      },
+    };
+    const env: Record<string, string | undefined> = { CHATGPT_OSS_ACCESS: "initial-bearer" };
+    const wrapped = withPiSolTransport(inner, {
+      env,
+      readFile: () => {
+        throw new Error("must not read");
+      },
+      requireBearer: true,
+    });
+    const model = { id: "gpt-6.2-sol" };
+    type SolStream = (model: unknown, ctx: unknown, options?: Record<string, unknown>) => Promise<unknown>;
+    await (wrapped.stream as unknown as SolStream)(model, {}, {});
+    expect(seen).toHaveLength(1);
+    expect(seen[0]?.["apiKey"]).toBe("initial-bearer");
+    delete env["CHATGPT_OSS_ACCESS"];
+    const failure = await (wrapped.stream as unknown as SolStream)(model, {}, {}).then(
+      () => {
+        throw new Error("expected provider auth failure");
+      },
+      (err: unknown) => err
+    );
+    const message = failure instanceof Error ? failure.message : String(failure);
+    expect(message).toMatch(/ProviderAuthError/);
+    expect(message).toMatch(/provider auth failure/);
+    expect(message).not.toContain("initial-bearer");
+    // The stale runtime key is never reused: the inner provider sees no second call.
+    expect(seen).toHaveLength(1);
+    // Loopback doubles without `requireBearer` keep working with no bearer configured.
+    const loopSeen: Array<Record<string, unknown>> = [];
+    const loopInner = {
+      stream: async (_model: unknown, _ctx: unknown, options?: Record<string, unknown>) => {
+        loopSeen.push({ ...(options ?? {}) });
+        return "ok";
+      },
+    };
+    const loopWrapped = withPiSolTransport(loopInner, { env: {} });
+    await (loopWrapped.stream as unknown as SolStream)(model, {}, {});
+    expect(loopSeen).toHaveLength(1);
+    expect(loopSeen[0]?.["apiKey"]).toBeUndefined();
+  });
 });
 
 describe("sol fresh-job dummy boundary", () => {

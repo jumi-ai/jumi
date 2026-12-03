@@ -5,11 +5,17 @@
  * plan-funded adapter shapes live in `src/pi_chatgpt.ts` (exact
  * `gpt-6.2-sol`, public Responses API, SIWC scopes, fixture store); this
  * module owns the production dispatch contract: exact model plus explicit
- * reasoning effort `high` on every outbound inference request, plan-payer
- * preservation, public-scope-only admission, and fresh-job isolation (the
- * parent owns renewal and durable refresh state; the job holds only a
- * short-lived inference bearer, never a refresh grant or reusable login
- * state).
+ * reasoning effort `high` on every outbound inference request, per-call
+ * bearer resolution (the file is re-read on every model call so a rotated
+ * token reaches a running session; a request already in flight keeps the
+ * token it started with), plan-payer preservation, public-scope-only
+ * admission, and fresh-job isolation (the parent owns renewal and durable
+ * refresh state; the job holds only a short-lived inference bearer, never
+ * a refresh grant or reusable login state). When the bearer comes from the
+ * file its expiry comes from the access token's own `exp` claim (read as
+ * opaque apart from that one claim, signature never verified);
+ * `CHATGPT_OSS_EXPIRES_AT_MS` remains the expiry override for an
+ * env-only bearer.
  *
  * Disabled by default: resolving or selecting the profile never enables it.
  * Production still requires `JUMI_PI_ALLOWED_ROUTES` to name the route and
@@ -47,6 +53,13 @@ import {
   PiRouteDeniedError,
   selectPiRoute,
 } from "./pi_profiles.ts";
+import {
+  PI_SOL_KEY_ENV,
+  PI_SOL_KEY_FILE_ENV,
+  type PiSolBearer,
+  piSolMissingKeyMessage,
+  resolvePiSolBearer,
+} from "./pi_sol_bearer.ts";
 
 /** Deployment allowlist name for the production Sol route. Default off. */
 export const PI_SOL_ROUTE_NAME = "Pi/Sol-6.2-high" as const;
@@ -78,14 +91,7 @@ export const PI_SOL_SKU: string | undefined = undefined;
 /** Canonical doc for the deployment-facing contract. */
 export const PI_SOL_DOC = "https://developers.openai.com/siwc/token-sharing-open-source" as const;
 
-/** Bearer env for one inference request (parent-delivered dummy in tests). */
-export const PI_SOL_KEY_ENV = "CHATGPT_OSS_ACCESS" as const;
-
-/** Bearer file for one inference request (`*_FILE` re-read wins over env). */
-export const PI_SOL_KEY_FILE_ENV = "CHATGPT_OSS_ACCESS_FILE" as const;
-
-/** Optional expiry (ms since epoch) the parent sets beside the bearer. */
-export const PI_SOL_EXPIRES_AT_ENV = "CHATGPT_OSS_EXPIRES_AT_MS" as const;
+export { PI_SOL_EXPIRES_AT_ENV, PI_SOL_KEY_ENV, PI_SOL_KEY_FILE_ENV } from "./pi_sol_bearer.ts";
 
 /** Pi profile for this route. The allowlist still gates selection. */
 export function piSolProfileDefinition(): {
@@ -175,7 +181,7 @@ function effortOf(value: unknown): string | undefined {
 function reasoningHasEffort(value: unknown): boolean {
   if (typeof value === "string") return value.trim() !== "";
   if (value !== null && typeof value === "object") {
-    return effortOf((value as Record<string, unknown>)["effort"]) !== undefined;
+    return effortOf((value as Record<string, unknown>).effort) !== undefined;
   }
   return false;
 }
@@ -215,7 +221,7 @@ export function assertPiSolRequest(
     // (`{ effort: "high" }`); a present object effort other than `high`
     // must throw here, since `effortOf` only reads the string shorthand.
     if (raw !== null && typeof raw === "object") {
-      const inner = effortOf((raw as Record<string, unknown>)["effort"]);
+      const inner = effortOf((raw as Record<string, unknown>).effort);
       if (inner !== undefined && inner.toLowerCase() !== PI_SOL_EFFORT) {
         throw new PiRouteDeniedError(
           "Pi/Sol-6.2-high",
@@ -225,13 +231,13 @@ export function assertPiSolRequest(
     }
   }
   if (payload !== undefined) {
-    const payloadModel = (payload as Record<string, unknown>)["model"];
+    const payloadModel = (payload as Record<string, unknown>).model;
     if (typeof payloadModel === "string" && payloadModel !== PI_SOL_MODEL) {
       throw new PiRouteDeniedError("Pi/Sol-6.2-high", `Sol payload model must be ${PI_SOL_MODEL}, got ${payloadModel}`);
     }
-    const reasoning = (payload as Record<string, unknown>)["reasoning"];
+    const reasoning = (payload as Record<string, unknown>).reasoning;
     if (reasoning !== undefined && reasoning !== null && typeof reasoning === "object") {
-      const effort = effortOf((reasoning as Record<string, unknown>)["effort"]);
+      const effort = effortOf((reasoning as Record<string, unknown>).effort);
       if (effort !== undefined && effort.toLowerCase() !== PI_SOL_EFFORT) {
         throw new PiRouteDeniedError(
           "Pi/Sol-6.2-high",
@@ -245,16 +251,88 @@ export function assertPiSolRequest(
 type PiSolStreamFn = (model: unknown, context: unknown, options?: Record<string, unknown>) => unknown;
 
 /**
+ * Per-call Sol auth source. Defaults to the live process env, the real
+ * filesystem, and `Date.now`; tests inject a scratch env, file reader, and
+ * clock. The bearer is re-resolved on every model call (including calls
+ * after a tool result) so a rotated file reaches the next call; a request
+ * already in flight keeps the token it started with because the fresh
+ * bearer is captured per call and never mutates shared credential state.
+ */
+export interface PiSolTransportAuth {
+  env?: Record<string, string | undefined>;
+  readFile?: (path: string) => string;
+  nowMs?: () => number;
+  /**
+   * Fail closed when no bearer is configured at all. Real Sol sessions
+   * set this so a cleared bearer after session build throws provider
+   * auth failure instead of reusing the stale runtime key; loopback
+   * doubles leave it unset so they keep working without Sol auth.
+   */
+  requireBearer?: boolean;
+}
+
+/**
+ * Resolve the bearer for one model call and fail closed as provider auth
+ * failure without ever exposing the bearer value. Returns `undefined` when
+ * no Sol bearer is configured at all (no file path and no env bearer) so
+ * loopback doubles without Sol auth keep working, unless `requireBearer`
+ * is set: then the unconfigured case also throws provider auth failure
+ * so a real Sol session never falls back to the stale runtime key. Any
+ * configured bearer that is missing, unreadable, expired, or a platform
+ * key throws. The thrown message carries a `ProviderAuthError` marker (so
+ * Pi classifies it as auth expiry) plus the generic `provider auth
+ * failure` text, never the bearer value. Nothing here refreshes a token
+ * or holds a refresh grant.
+ */
+function resolvePiSolBearerForCall(opts: PiSolTransportAuth = {}): string | undefined {
+  const env = opts.env ?? process.env;
+  const readFile = opts.readFile ?? ((path: string) => readFileSync(path, "utf8"));
+  const nowMs = opts.nowMs?.() ?? Date.now();
+  const filePath = env[PI_SOL_KEY_FILE_ENV]?.trim() ? env[PI_SOL_KEY_FILE_ENV]!.trim() : undefined;
+  const envBearer = env[PI_SOL_KEY_ENV]?.trim() ? env[PI_SOL_KEY_ENV]!.trim() : undefined;
+  if (!filePath && !envBearer) {
+    if (opts.requireBearer) {
+      throw new Error(`${piSolMissingKeyMessage(undefined, undefined)} (ProviderAuthError: no bearer)`);
+    }
+    return undefined;
+  }
+  const resolved: PiSolBearer = resolvePiSolBearer(env, readFile);
+  if (!resolved.bearer) {
+    throw new Error(`${piSolMissingKeyMessage(resolved.filePath, resolved.fileError)} (ProviderAuthError: no bearer)`);
+  }
+  if (resolved.bearer.startsWith("sk-")) {
+    throw new Error(
+      `Sol route refuses a platform API key; use the plan OAuth bearer (provider auth failure: ProviderAuthError: platform key refused)`
+    );
+  }
+  if (resolved.expiresAtMs !== undefined && resolved.expiresAtMs <= nowMs) {
+    throw new Error(
+      `Sol bearer is expired: refusing the Sol request (provider auth failure: ProviderAuthError: token expired)`
+    );
+  }
+  return resolved.bearer;
+}
+
+/**
  * Wrap a provider API surface so every request carries the Sol contract:
  * the exact model plus explicit effort `high`, stable for the whole
- * conversation. The wrapper asserts the incoming model/effort (initial and
- * subsequent requests alike), fills missing effort fields with `high`, and
- * chains any caller `onPayload` hook to assert the final Responses payload
- * before it reaches the wire. A drift throws `PiRouteDeniedError` before
- * any fetch; nothing is silently lowered, aliased, or switched to another
- * payer.
+ * conversation, plus the per-call Sol bearer. The wrapper asserts the
+ * incoming model/effort (initial and subsequent requests alike), fills
+ * missing effort fields with `high`, re-resolves the bearer for this call
+ * (file re-read wins over env; file bearers expire via the token's `exp`
+ * claim), and injects it as the per-request `apiKey` so a rotation reaches
+ * the next call while an in-flight request keeps its own token. A drift
+ * throws `PiRouteDeniedError` before any fetch; a missing, unreadable,
+ * expired, or cleared bearer throws provider auth failure (`ProviderAuthError`) before
+ * any fetch so the chain hops or the attempt stops with no refresh attempt
+ * and no token-endpoint request. Nothing is silently lowered, aliased, or
+ * switched to another payer, and the bearer value never appears in the
+ * error text. Without `requireBearer` an unconfigured bearer leaves
+ * `apiKey` unset so loopback doubles without Sol auth keep working; real
+ * Sol sessions pass `requireBearer` so that case also throws and never
+ * reuses the stale runtime key.
  */
-export function withPiSolTransport<TStreams>(streams: TStreams): TStreams {
+export function withPiSolTransport<TStreams>(streams: TStreams, auth?: PiSolTransportAuth): TStreams {
   const source = streams as {
     stream?: PiSolStreamFn;
     streamSimple?: PiSolStreamFn;
@@ -263,15 +341,17 @@ export function withPiSolTransport<TStreams>(streams: TStreams): TStreams {
     if (!fn) return fn;
     return async (model: unknown, context: unknown, options?: Record<string, unknown>) => {
       assertPiSolRequest(model, options);
+      const bearer = resolvePiSolBearerForCall(auth);
       const current: Record<string, unknown> = { ...(options ?? {}) };
-      if (effortOf(current["reasoningEffort"]) === undefined) current["reasoningEffort"] = PI_SOL_EFFORT;
-      if (!reasoningHasEffort(current["reasoning"])) current["reasoning"] = PI_SOL_EFFORT;
-      if (effortOf(current["thinkingLevel"]) === undefined) current["thinkingLevel"] = PI_SOL_EFFORT;
-      if (effortOf(current["effort"]) === undefined) current["effort"] = PI_SOL_EFFORT;
-      const prevOnPayload = current["onPayload"] as
+      if (bearer !== undefined) current.apiKey = bearer;
+      if (effortOf(current.reasoningEffort) === undefined) current.reasoningEffort = PI_SOL_EFFORT;
+      if (!reasoningHasEffort(current.reasoning)) current.reasoning = PI_SOL_EFFORT;
+      if (effortOf(current.thinkingLevel) === undefined) current.thinkingLevel = PI_SOL_EFFORT;
+      if (effortOf(current.effort) === undefined) current.effort = PI_SOL_EFFORT;
+      const prevOnPayload = current.onPayload as
         | ((params: Record<string, unknown>, model: unknown) => unknown)
         | undefined;
-      current["onPayload"] = (params: Record<string, unknown>, payloadModel: unknown) => {
+      current.onPayload = (params: Record<string, unknown>, payloadModel: unknown) => {
         assertPiSolRequest(payloadModel ?? model, current, params);
         if (prevOnPayload) return prevOnPayload(params, payloadModel);
         return undefined;
@@ -286,56 +366,7 @@ export function withPiSolTransport<TStreams>(streams: TStreams): TStreams {
   } as TStreams;
 }
 
-export interface PiSolBearer {
-  bearer: string | undefined;
-  filePath: string | undefined;
-  fileError: string | undefined;
-  expiresAtMs: number | undefined;
-}
-
-/** Resolve the per-request inference bearer. `*_FILE` re-read wins over env. */
-export function resolvePiSolBearer(
-  env: Record<string, string | undefined> = process.env,
-  readFile: (path: string) => string = (path) => readFileSync(path, "utf8")
-): PiSolBearer {
-  const filePath = env[PI_SOL_KEY_FILE_ENV]?.trim() ? env[PI_SOL_KEY_FILE_ENV]!.trim() : undefined;
-  let fileBearer: string | undefined;
-  let fileError: string | undefined;
-  if (filePath) {
-    try {
-      const text = readFile(filePath);
-      fileBearer = text.trim() ? text.trim().split(/\s+/)[0] : undefined;
-      if (!fileBearer) fileError = "empty";
-    } catch (err) {
-      fileError = (err instanceof Error ? err.message : String(err)).slice(0, 120);
-    }
-    if (fileBearer) {
-      return { bearer: fileBearer, filePath, fileError: undefined, expiresAtMs: readSolExpiry(env) };
-    }
-    if (fileError === undefined) fileError = "empty";
-  }
-  const envBearer = env[PI_SOL_KEY_ENV]?.trim() ? env[PI_SOL_KEY_ENV]!.trim() : undefined;
-  return { bearer: envBearer, filePath, fileError, expiresAtMs: readSolExpiry(env) };
-}
-
-function readSolExpiry(env: Record<string, string | undefined>): number | undefined {
-  const raw = env[PI_SOL_EXPIRES_AT_ENV]?.trim();
-  if (!raw) return undefined;
-  const parsed = Number.parseFloat(raw);
-  return Number.isFinite(parsed) ? parsed : undefined;
-}
-
-/** Missing-bearer message. Never includes the bearer value. */
-export function piSolMissingKeyMessage(filePath?: string, fileError?: string): string {
-  if (filePath) {
-    return (
-      `${PI_SOL_KEY_FILE_ENV} is missing, unreadable, or empty (${filePath}` +
-      `${fileError ? `: ${fileError.slice(0, 120)}` : ""}) and ${PI_SOL_KEY_ENV} is not set: ` +
-      `refusing the Sol request (provider auth failure)`
-    );
-  }
-  return `${PI_SOL_KEY_ENV} is not set: refusing the Sol request (provider auth failure)`;
-}
+export { piSolMissingKeyMessage, resolvePiSolBearer } from "./pi_sol_bearer.ts";
 
 export interface PiSolSessionDeps {
   modelRuntime: unknown;
@@ -346,14 +377,19 @@ export interface PiSolSessionDeps {
 }
 
 /**
- * Build one Sol inference session: fresh per-request bearer (file re-read
- * wins over env), opaque conversation id, and a `ModelRuntime` with the
- * official `openai` provider wrapped so every request carries the exact
- * Sol model plus explicit effort `high`. Missing bearer or an expired
- * bearer fails closed as provider auth death before any fetch; the bearer
- * never appears in the error text. Refresh authority and durable grant
- * state stay in the parent: the job holds only this bearer, and the bearer
- * is never written into the workdir or `HOME`.
+ * Build one Sol inference session: initial bearer (file re-read wins over
+ * env; file bearer expiry from the token's `exp` claim, env-only bearer
+ * expiry from `CHATGPT_OSS_EXPIRES_AT_MS`), opaque conversation id, and a
+ * `ModelRuntime` with the official `openai` provider wrapped so every
+ * request carries the exact Sol model plus explicit effort `high` and
+ * re-resolves the bearer for that call. A rotation reaches the next model
+ * call (including calls after a tool result); a request already in flight
+ * keeps the token it started with. Missing bearer or an expired bearer
+ * fails closed as provider auth failure before any fetch, at session build
+ * and again on every call; the bearer never appears in the error text.
+ * Refresh authority and durable grant state stay in the parent: the job
+ * holds only short-lived inference bearers, never a refresh grant, and a
+ * bearer is never written into the workdir or `HOME`.
  */
 export async function createPiSolSessionDeps(opts: {
   env?: Record<string, string | undefined>;
@@ -364,18 +400,32 @@ export async function createPiSolSessionDeps(opts: {
   const env = opts.env ?? process.env;
   const resolved = resolvePiSolBearer(env, opts.readFile);
   if (!resolved.bearer) {
-    throw new Error(piSolMissingKeyMessage(resolved.filePath, resolved.fileError));
+    throw new Error(`${piSolMissingKeyMessage(resolved.filePath, resolved.fileError)} (ProviderAuthError: no bearer)`);
   }
   if (resolved.expiresAtMs !== undefined && resolved.expiresAtMs <= (opts.nowMs?.() ?? Date.now())) {
-    throw new Error(`Sol bearer is expired: refusing the Sol request (provider auth failure)`);
+    throw new Error(
+      `Sol bearer is expired: refusing the Sol request (provider auth failure: ProviderAuthError: token expired)`
+    );
   }
   if (resolved.bearer.startsWith("sk-")) {
-    throw new Error(`Sol route refuses a platform API key; use the plan OAuth bearer`);
+    throw new Error(
+      `Sol route refuses a platform API key; use the plan OAuth bearer (provider auth failure: ProviderAuthError: platform key refused)`
+    );
   }
   const sessionId =
     opts.sessionId ?? `sol-${Date.now().toString(36)}-${Math.floor(Math.random() * 2 ** 32).toString(36)}`;
   const runtime = await ModelRuntime.create({ modelsPath: null, refreshOnCreate: false } as never);
-  const provider = withPiSolTransport(openaiProvider());
+  const readFile = opts.readFile ?? ((path: string) => readFileSync(path, "utf8"));
+  const provider = withPiSolTransport(openaiProvider(), {
+    env,
+    readFile,
+    ...(opts.nowMs !== undefined ? { nowMs: opts.nowMs } : {}),
+    // Fail closed when the bearer is cleared mid-session: the runtime
+    // already holds the initial bearer via `setRuntimeApiKey`, so an
+    // unconfigured per-call resolution must throw instead of silently
+    // reusing that stale key.
+    requireBearer: true,
+  });
   (runtime as unknown as { registerNativeProvider: (provider: unknown) => void }).registerNativeProvider(provider);
   const model = (runtime as unknown as { getModel: (provider: string, model: string) => unknown }).getModel(
     PI_SOL_PROVIDER,
