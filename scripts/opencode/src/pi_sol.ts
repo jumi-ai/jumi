@@ -258,17 +258,27 @@ export interface PiSolTransportAuth {
   env?: Record<string, string | undefined>;
   readFile?: (path: string) => string;
   nowMs?: () => number;
+  /**
+   * Fail closed when no bearer is configured at all. Real Sol sessions
+   * set this so a cleared bearer after session build throws provider
+   * auth failure instead of reusing the stale runtime key; loopback
+   * doubles leave it unset so they keep working without Sol auth.
+   */
+  requireBearer?: boolean;
 }
 
 /**
  * Resolve the bearer for one model call and fail closed as provider auth
  * failure without ever exposing the bearer value. Returns `undefined` when
  * no Sol bearer is configured at all (no file path and no env bearer) so
- * loopback doubles without Sol auth keep working; any configured bearer
- * that is missing, unreadable, expired, or a platform key throws. The
- * thrown message carries a `ProviderAuthError` marker (so Pi classifies it
- * as auth expiry) plus the generic `provider auth failure` text, never the
- * bearer value. Nothing here refreshes a token or holds a refresh grant.
+ * loopback doubles without Sol auth keep working, unless `requireBearer`
+ * is set: then the unconfigured case also throws provider auth failure
+ * so a real Sol session never falls back to the stale runtime key. Any
+ * configured bearer that is missing, unreadable, expired, or a platform
+ * key throws. The thrown message carries a `ProviderAuthError` marker (so
+ * Pi classifies it as auth expiry) plus the generic `provider auth
+ * failure` text, never the bearer value. Nothing here refreshes a token
+ * or holds a refresh grant.
  */
 function resolvePiSolBearerForCall(opts: PiSolTransportAuth = {}): string | undefined {
   const env = opts.env ?? process.env;
@@ -276,7 +286,12 @@ function resolvePiSolBearerForCall(opts: PiSolTransportAuth = {}): string | unde
   const nowMs = opts.nowMs?.() ?? Date.now();
   const filePath = env[PI_SOL_KEY_FILE_ENV]?.trim() ? env[PI_SOL_KEY_FILE_ENV]!.trim() : undefined;
   const envBearer = env[PI_SOL_KEY_ENV]?.trim() ? env[PI_SOL_KEY_ENV]!.trim() : undefined;
-  if (!filePath && !envBearer) return undefined;
+  if (!filePath && !envBearer) {
+    if (opts.requireBearer) {
+      throw new Error(`${piSolMissingKeyMessage(undefined, undefined)} (ProviderAuthError: no bearer)`);
+    }
+    return undefined;
+  }
   const resolved: PiSolBearer = resolvePiSolBearer(env, readFile);
   if (!resolved.bearer) {
     throw new Error(`${piSolMissingKeyMessage(resolved.filePath, resolved.fileError)} (ProviderAuthError: no bearer)`);
@@ -303,12 +318,15 @@ function resolvePiSolBearerForCall(opts: PiSolTransportAuth = {}): string | unde
  * (file re-read wins over env; file bearers expire via the token's `exp`
  * claim), and injects it as the per-request `apiKey` so a rotation reaches
  * the next call while an in-flight request keeps its own token. A drift
- * throws `PiRouteDeniedError` before any fetch; a missing, unreadable, or
- * expired bearer throws provider auth failure (`ProviderAuthError`) before
+ * throws `PiRouteDeniedError` before any fetch; a missing, unreadable,
+ * expired, or cleared bearer throws provider auth failure (`ProviderAuthError`) before
  * any fetch so the chain hops or the attempt stops with no refresh attempt
  * and no token-endpoint request. Nothing is silently lowered, aliased, or
  * switched to another payer, and the bearer value never appears in the
- * error text.
+ * error text. Without `requireBearer` an unconfigured bearer leaves
+ * `apiKey` unset so loopback doubles without Sol auth keep working; real
+ * Sol sessions pass `requireBearer` so that case also throws and never
+ * reuses the stale runtime key.
  */
 export function withPiSolTransport<TStreams>(streams: TStreams, auth?: PiSolTransportAuth): TStreams {
   const source = streams as {
@@ -398,6 +416,11 @@ export async function createPiSolSessionDeps(opts: {
     env,
     readFile,
     ...(opts.nowMs !== undefined ? { nowMs: opts.nowMs } : {}),
+    // Fail closed when the bearer is cleared mid-session: the runtime
+    // already holds the initial bearer via `setRuntimeApiKey`, so an
+    // unconfigured per-call resolution must throw instead of silently
+    // reusing that stale key.
+    requireBearer: true,
   });
   (runtime as unknown as { registerNativeProvider: (provider: unknown) => void }).registerNativeProvider(provider);
   const model = (runtime as unknown as { getModel: (provider: string, model: string) => unknown }).getModel(
