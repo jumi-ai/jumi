@@ -8,6 +8,7 @@
  * head confirmation, terminal abandon) behind a small session object.
  */
 
+import { runPiParentGit } from "./pi_parent_git.ts";
 import type { PiResolvedRoute } from "./pi_profiles.ts";
 import {
   abandonPiWorkerNoPushIntent,
@@ -18,7 +19,6 @@ import {
   preparePiWorkerProvenance,
 } from "./pi_provenance.ts";
 import type { ProvenanceCollector, ProvenanceStore } from "./provenance.ts";
-import { gitConfigArgs, runGit } from "./workspace.ts";
 
 export type { PiProvenanceOpts };
 export { abandonPiWorkerNoPushIntent };
@@ -112,8 +112,8 @@ export async function confirmPiWorkerHeadProvenance(
   try {
     const runHead = (gitArgs: string[]) =>
       job.abortSignal
-        ? runGit([...gitConfigArgs(), ...gitArgs], { cwd: workdir, env: release.env, signal: job.abortSignal })
-        : runGit([...gitConfigArgs(), ...gitArgs], { cwd: workdir, env: release.env });
+        ? runPiParentGit(gitArgs, { cwd: workdir, env: release.env, signal: job.abortSignal })
+        : runPiParentGit(gitArgs, { cwd: workdir, env: release.env });
     headSha = (await runHead(["rev-parse", "HEAD"])).trim();
   } catch {
     headSha = "";

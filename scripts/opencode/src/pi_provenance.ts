@@ -18,10 +18,10 @@ import {
   ensureProvenanceIntent,
   noteProvenanceRunners,
 } from "./implement.ts";
+import { piParentGitConfigArgs, piParentGitReadOnlyEnv, piParentGitRepoArgs, runPiParentGit } from "./pi_parent_git.ts";
 import type { PiResolvedRoute } from "./pi_profiles.ts";
 import { normalizeForge, ProvenanceCollector, type ProvenanceStore } from "./provenance.ts";
 import type { RunnerStamp } from "./runners.ts";
-import { gitConfigArgs, runGit } from "./workspace.ts";
 
 /**
  * Writer stamp for one Pi route. Only provider and model survive: effort,
@@ -66,12 +66,21 @@ function piRelevantPorcelainLines(status: string): string[] {
 export async function piSnapshotWorktreeStatus(workdir: string): Promise<string | undefined> {
   if (!workdir) return undefined;
   try {
-    const proc = Bun.spawn(["git", "status", "--porcelain"], {
+    // Parent-observed snapshot over an agent-writable checkout: minimal env
+    // with no provider/forge credential, no repository-configured command
+    // execution (jumi#1143). Best-effort like before: unreadable stays unknown.
+    const repoArgs = await piParentGitRepoArgs(workdir);
+    const proc = Bun.spawn(["git", "--no-pager", ...repoArgs, ...piParentGitConfigArgs(), "status", "--porcelain"], {
       cwd: workdir,
       stdout: "pipe",
       stderr: "pipe",
+      env: piParentGitReadOnlyEnv(),
     });
-    const [stdout, exitCode] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
+    const [stdout, , exitCode] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
     if (exitCode !== 0) return undefined;
     return piRelevantPorcelainLines(stdout).join("\n");
   } catch {
@@ -258,9 +267,17 @@ export async function confirmPiWorkerPublication(
       try {
         const runDiff = (args: string[]) =>
           input.abortSignal
-            ? runGit([...gitConfigArgs(), ...args], { cwd: input.workdir, env: input.env, signal: input.abortSignal })
-            : runGit([...gitConfigArgs(), ...args], { cwd: input.workdir, env: input.env });
-        await runDiff(["diff", "--quiet", input.previousHeadSha, input.headSha, "--"]);
+            ? runPiParentGit(args, { cwd: input.workdir, env: input.env, signal: input.abortSignal })
+            : runPiParentGit(args, { cwd: input.workdir, env: input.env });
+        await runDiff([
+          "diff",
+          "--no-ext-diff",
+          "--no-textconv",
+          "--quiet",
+          input.previousHeadSha,
+          input.headSha,
+          "--",
+        ]);
         treeSame = true;
       } catch {
         treeSame = false;

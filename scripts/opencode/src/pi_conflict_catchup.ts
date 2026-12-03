@@ -18,7 +18,7 @@ import {
   piConflictBaseMovedExhaustedReason,
   piConflictBaseMovedMessage,
 } from "./pi_conflict_retry.ts";
-import { gitConfigArgs, runGit } from "./workspace.ts";
+import { runPiParentGit } from "./pi_parent_git.ts";
 
 function piLines(text: string): string[] {
   return text
@@ -33,11 +33,10 @@ async function piGit(
   args: string[],
   abortSignal?: AbortSignal
 ): Promise<string> {
-  const configArgs = gitConfigArgs();
-  const extra = process.env.JUMI_TEST_ALLOW_FILE_PROTOCOL === "1" ? ["-c", "protocol.file.allow=always"] : [];
+  // The `file://` test hatch lives in the shared wrapper now (jumi#1143).
   return abortSignal
-    ? runGit([...configArgs, ...extra, ...args], { cwd: workdir, env, signal: abortSignal })
-    : runGit([...configArgs, ...extra, ...args], { cwd: workdir, env });
+    ? runPiParentGit(args, { cwd: workdir, env, signal: abortSignal })
+    : runPiParentGit(args, { cwd: workdir, env });
 }
 
 async function piIsAncestor(
@@ -61,7 +60,14 @@ async function piUnmerged(
   abortSignal?: AbortSignal
 ): Promise<string[]> {
   try {
-    return piLines(await piGit(workdir, env, ["diff", "--name-only", "--diff-filter=U"], abortSignal));
+    return piLines(
+      await piGit(
+        workdir,
+        env,
+        ["diff", "--no-ext-diff", "--no-textconv", "--name-only", "--diff-filter=U"],
+        abortSignal
+      )
+    );
   } catch {
     return [];
   }
