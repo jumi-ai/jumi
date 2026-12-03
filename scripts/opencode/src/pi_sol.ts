@@ -47,6 +47,7 @@ import {
   PiRouteDeniedError,
   selectPiRoute,
 } from "./pi_profiles.ts";
+import { assertSolBearerPathOutsideSandbox } from "./pi_sol_bearer_guard.ts";
 
 /** Deployment allowlist name for the production Sol route. Default off. */
 export const PI_SOL_ROUTE_NAME = "Pi/Sol-6.2-high" as const;
@@ -90,14 +91,11 @@ export const PI_SOL_EXPIRES_AT_ENV = "CHATGPT_OSS_EXPIRES_AT_MS" as const;
 /**
  * Pi-mode startup guard for the mounted Sol bearer file.
  *
- * Jobs mount the published Secret at a path the Pi shell sandbox cannot
- * read. The env value is `realpath`ed first (Kubernetes Secret mounts are
- * symlinks), then refused when it falls under any root the shell sandbox
- * policy grants read access. The root set is derived from the policy
- * itself (`reviewShellSandboxRules`), never a second hand-kept list.
- *
- * Returns the resolved path, or undefined when no file is configured.
- * Throws naming the variable when the path is sandbox-readable.
+ * Thin wrapper over `assertSolBearerPathOutsideSandbox` (which owns the
+ * path check so the file-size ratchet stays green): reads
+ * `PI_SOL_KEY_FILE_ENV`, returns undefined when unset, otherwise refuses
+ * a sandbox-readable mount. Throws naming the variable when the path is
+ * sandbox-readable.
  */
 export async function assertSolBearerFileOutsideSandbox(
   env: Record<string, string | undefined> = process.env,
@@ -110,41 +108,7 @@ export async function assertSolBearerFileOutsideSandbox(
 ): Promise<string | undefined> {
   const raw = env[PI_SOL_KEY_FILE_ENV]?.trim();
   if (!raw) return undefined;
-  const { reviewShellSandboxRules } = await import("./review_sandbox.ts");
-  const { childScratchDir } = await import("./engine_scratch.ts");
-  const workdir = opts.workdir ?? env.WORKDIR?.trim() ?? "/work";
-  const scratchDir = opts.scratchDir ?? childScratchDir(workdir);
-  const rules = reviewShellSandboxRules({ workdir, scratchDir, gitDirs: [...(opts.gitDirs ?? [])] });
-  const roots = [...rules.readWrite, ...rules.readOnly, ...rules.devices];
-  const realpathFn =
-    opts.realpath ??
-    (async (p: string) => {
-      const { realpath } = await import("node:fs/promises");
-      return realpath(p);
-    });
-  let resolved: string;
-  try {
-    resolved = await realpathFn(raw);
-  } catch {
-    // Missing file: resolve the nearest existing parent so a not-yet-mounted
-    // path is still checked against the sandbox roots lexically.
-    try {
-      const { dirname, join } = await import("node:path");
-      const parentReal = await realpathFn(dirname(raw));
-      const base = raw.split("/").pop() ?? "";
-      resolved = base ? join(parentReal, base) : parentReal;
-    } catch {
-      resolved = raw;
-    }
-  }
-  const under = (root: string): boolean => resolved === root || resolved.startsWith(`${root}/`);
-  if (roots.some(under)) {
-    throw new Error(
-      `${PI_SOL_KEY_FILE_ENV} must mount outside the Pi shell sandbox readable roots (${resolved}); ` +
-        `move the Secret mount outside the checkout, scratch, and system read paths`
-    );
-  }
-  return resolved;
+  return assertSolBearerPathOutsideSandbox(raw, opts, PI_SOL_KEY_FILE_ENV, env.WORKDIR);
 }
 
 /** Pi profile for this route. The allowlist still gates selection. */
