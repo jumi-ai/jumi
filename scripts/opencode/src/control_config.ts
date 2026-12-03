@@ -16,6 +16,9 @@ export interface ControlConfig {
   role: "control";
   secretName: string;
   secretNamespace: string;
+  solGrantFile?: string;
+  solSecretName?: string;
+  solSecretNamespace?: string;
   k8sApiUrl: string;
   k8sTokenFile: string;
   k8sCaFile: string;
@@ -130,6 +133,17 @@ export function loadControlConfig(env: Env = process.env): ControlConfig {
   const k8sTokenFile =
     optionalEnv(resolved, "CONTROL_K8S_TOKEN_FILE", "/var/run/secrets/kubernetes.io/serviceaccount/token") ??
     "/var/run/secrets/kubernetes.io/serviceaccount/token";
+  // Sol grant: owned by `control` next to the Codex grant, disabled unless
+  // the deployment configures it. Read unconditionally with literals so the
+  // contract scanner sees the optional keys. Unset grant file falls back to
+  // the retained default under HOME; unset Secret name keeps Sol disabled.
+  const solGrantFile = optionalEnv(resolved, "CONTROL_SOL_GRANT_FILE");
+  const solSecretName = optionalEnv(resolved, "CONTROL_SOL_SECRET_NAME");
+  const solSecretNamespace = optionalEnv(resolved, "CONTROL_SOL_SECRET_NAMESPACE", secretNamespace) ?? secretNamespace;
+  // Test override for the Sol token endpoint (loopback in keyless CI).
+  // Read here so the contract gate sees the optional key; runtime reads it
+  // via `solRefreshTokenUrl` in `src/sol_control.ts`.
+  void optionalEnv(resolved, "CHATGPT_OSS_TOKEN_URL_OVERRIDE");
   return {
     host: optionalEnv(resolved, "HOST", "0.0.0.0") ?? "0.0.0.0",
     port: intEnv(resolved, "PORT", 3000),
@@ -137,6 +151,9 @@ export function loadControlConfig(env: Env = process.env): ControlConfig {
     role: "control",
     secretName: optionalEnv(resolved, "CONTROL_SECRET_NAME", "codex-token") ?? "codex-token",
     secretNamespace,
+    ...(solGrantFile ? { solGrantFile } : {}),
+    ...(solSecretName?.trim() ? { solSecretName: solSecretName.trim() } : {}),
+    ...(solSecretNamespace ? { solSecretNamespace } : {}),
     k8sApiUrl: defaultK8sApiUrl(resolved),
     k8sTokenFile,
     k8sCaFile:

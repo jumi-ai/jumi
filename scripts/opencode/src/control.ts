@@ -27,6 +27,15 @@ import { renderDispatchMetrics, runDispatchTick } from "./dispatch.ts";
 import { readK8sCa, withK8sCa } from "./k8s_ca.ts";
 import { openPgReviewJobStoreForJob, type ReviewJobStore } from "./review_jobs.ts";
 import { CONTROL_SHUTDOWN_GRACE_MS, installProcessShutdown, stopServersWithinBound } from "./shutdown.ts";
+import {
+  getSolControlSnapshot,
+  newSolControlRuntimeState,
+  publishCurrentSolBearer,
+  renderSolControlMetrics,
+  resetSolControlMetricsForTests,
+  runSolControlTick,
+  solRefreshTokenUrl,
+} from "./sol_control.ts";
 import { errorMessage } from "./util/error.ts";
 
 function log(message: string) {
@@ -331,7 +340,7 @@ export function createControlFetchHandler(opts: {
     if (url.pathname === "/healthz") return json(200, { ok: true });
     if (url.pathname === "/metrics") {
       if (request.method !== "GET" && request.method !== "HEAD") return json(405, { error: "method not allowed" });
-      return new Response(`${renderCodexControlMetrics()}${renderDispatchMetrics()}`, {
+      return new Response(`${renderCodexControlMetrics()}${renderSolControlMetrics()}${renderDispatchMetrics()}`, {
         status: 200,
         headers: { "Content-Type": "text/plain; version=0.0.4; charset=utf-8" },
       });
@@ -339,8 +348,9 @@ export function createControlFetchHandler(opts: {
     if (url.pathname === "/api/control/status") {
       if (request.method !== "GET") return json(405, { error: "method not allowed" });
       const snap = getCodexControlSnapshot();
+      const sol = getSolControlSnapshot();
       const extra = opts.getStatus ? await opts.getStatus().catch(() => ({})) : {};
-      return json(200, { ok: true, role: "control", ...snap, ...extra });
+      return json(200, { ok: true, role: "control", ...snap, sol, ...extra });
     }
     return json(404, { error: "not found" });
   };
@@ -385,6 +395,8 @@ export async function startControl(
   const logger = deps.logger ?? log;
   const state = newControlRuntimeState();
   resetCodexControlMetricsForTests();
+  const solState = newSolControlRuntimeState();
+  resetSolControlMetricsForTests();
 
   const startupToken = await readK8sToken(config.k8sTokenFile);
   if (!startupToken) {
@@ -415,6 +427,31 @@ export async function startControl(
   } catch (err) {
     // A failed publish is retried on the loop; startup still continues.
     logger(`control: startup publish failed (will retry): ${errorMessage(err)}`);
+  }
+
+  // Sol grant: independent of Codex, disabled unless the deployment names
+  // the Secret. A failure here never affects Codex and vice versa.
+  const solTickDeps = () => ({
+    home: config.home,
+    grantFile: config.solGrantFile,
+    solSecretName: config.solSecretName,
+    solSecretNamespace: config.solSecretNamespace ?? config.secretNamespace,
+    now: deps.now,
+    fetchImpl: deps.fetchImpl,
+    tokenUrl: solRefreshTokenUrl(),
+    k8sApiUrl: config.k8sApiUrl,
+    k8sNamespace: config.solSecretNamespace ?? config.secretNamespace,
+    k8sSecretName: config.solSecretName,
+    k8sTokenFile: config.k8sTokenFile,
+    k8sCaFile: config.k8sCaFile,
+    k8sFetchImpl: deps.fetchImpl,
+    logger,
+  });
+  try {
+    const published = await publishCurrentSolBearer(solTickDeps(), solState);
+    if (published) logger("control: published the token-only Sol bearer Secret at startup");
+  } catch (err) {
+    logger(`control: Sol startup publish failed (will retry): ${errorMessage(err)}`);
   }
 
   let server: ReturnType<typeof Bun.serve> | undefined;
@@ -486,6 +523,13 @@ export async function startControl(
         // Login death is already recorded; transport/refresh/publish errors
         // retry on the next poll. Never log tokens.
         logger(`control tick failed: ${errorMessage(err)}`);
+      }
+      // Sol grant ticks independently: a failure here never affects Codex.
+      try {
+        await runSolControlTick(solState, solTickDeps());
+      } catch (err) {
+        if (shutdown.signal.aborted || deps.signal?.aborted) return;
+        logger(`control Sol tick failed: ${errorMessage(err)}`);
       }
       await sleep(config.pollMs, shutdown.signal).catch(() => undefined);
       if (deps.signal?.aborted) return;

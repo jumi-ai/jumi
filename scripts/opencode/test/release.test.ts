@@ -399,6 +399,7 @@ describe("deploy/contract.md", () => {
       "JUMI_PI_ALLOWED_ROUTES",
       "JUMI_PI_PROFILES_FILE",
       "JUMI_PI_WRITER_REVIEW_ROUTING",
+      "CHATGPT_OSS_ACCESS_FILE",
     ]);
     expect(parsed.worker.requiredEnv).toEqual(["GITEA_URL", "GITEA_BOT_TOKEN", "GITEA_WEBHOOK_SECRET"]);
     expect(parsed.worker.gitOpsEnv).toEqual([
@@ -472,6 +473,7 @@ describe("deploy/contract.md", () => {
       "JUMI_PI_ALLOWED_ROUTES",
       "JUMI_PI_PROFILES_FILE",
       "JUMI_PI_WRITER_REVIEW_ROUTING",
+      "CHATGPT_OSS_ACCESS_FILE",
     ]);
     expect(parsed.reviewer.ports).toEqual(["3000", "3001", "3010"]);
     expect(parsed.worker.ports).toEqual(["3000", "3010"]);
@@ -514,8 +516,10 @@ describe("deploy/contract.md", () => {
     const workerSrc = await readFile(join(repoRoot, "scripts/opencode/src/worker_config.ts"), "utf8");
     const controlConfigSrc = await readFile(join(repoRoot, "scripts/opencode/src/control_config.ts"), "utf8");
     const codexControlSrc = await readFile(join(repoRoot, "scripts/opencode/src/codex_control.ts"), "utf8");
+    const solControlSrc = await readFile(join(repoRoot, "scripts/opencode/src/sol_control.ts"), "utf8");
     const controlSrc = `${controlConfigSrc}
-${codexControlSrc}`;
+${codexControlSrc}
+${solControlSrc}`;
     const reviewer = gitOpsLoaderEnv(reviewerSrc);
     const worker = gitOpsLoaderEnv(workerSrc, reviewerSrc);
     const control = gitOpsLoaderEnv(controlSrc, reviewerSrc);
@@ -549,8 +553,10 @@ ${codexControlSrc}`;
     const workerSrc = await readFile(join(repoRoot, "scripts/opencode/src/worker_config.ts"), "utf8");
     const controlConfigSrc = await readFile(join(repoRoot, "scripts/opencode/src/control_config.ts"), "utf8");
     const codexControlSrc = await readFile(join(repoRoot, "scripts/opencode/src/codex_control.ts"), "utf8");
+    const solControlSrc = await readFile(join(repoRoot, "scripts/opencode/src/sol_control.ts"), "utf8");
     const controlSrc = `${controlConfigSrc}
-${codexControlSrc}`;
+${codexControlSrc}
+${solControlSrc}`;
     const githubKeys = ["GITHUB_APP_ID", "GITHUB_APP_PRIVATE_KEY", "FORGE_URL", "GITHUB_ALLOWED_ORGS"];
     const reviewer = gitOpsLoaderEnv(reviewerSrc);
     const worker = gitOpsLoaderEnv(workerSrc, reviewerSrc);

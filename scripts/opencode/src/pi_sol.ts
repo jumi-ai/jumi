@@ -60,6 +60,7 @@ import {
   piSolMissingKeyMessage,
   resolvePiSolBearer,
 } from "./pi_sol_bearer.ts";
+import { assertSolBearerPathOutsideSandbox } from "./pi_sol_bearer_guard.ts";
 
 /** Deployment allowlist name for the production Sol route. Default off. */
 export const PI_SOL_ROUTE_NAME = "Pi/Sol-6.2-high" as const;
@@ -92,6 +93,29 @@ export const PI_SOL_SKU: string | undefined = undefined;
 export const PI_SOL_DOC = "https://developers.openai.com/siwc/token-sharing-open-source" as const;
 
 export { PI_SOL_EXPIRES_AT_ENV, PI_SOL_KEY_ENV, PI_SOL_KEY_FILE_ENV } from "./pi_sol_bearer.ts";
+
+/**
+ * Pi-mode startup guard for the mounted Sol bearer file.
+ *
+ * Thin wrapper over `assertSolBearerPathOutsideSandbox` (which owns the
+ * path check so the file-size ratchet stays green): reads
+ * `PI_SOL_KEY_FILE_ENV`, returns undefined when unset, otherwise refuses
+ * a sandbox-readable mount. Throws naming the variable when the path is
+ * sandbox-readable.
+ */
+export async function assertSolBearerFileOutsideSandbox(
+  env: Record<string, string | undefined> = process.env,
+  opts: {
+    workdir?: string;
+    scratchDir?: string;
+    gitDirs?: readonly string[];
+    realpath?: (path: string) => Promise<string>;
+  } = {}
+): Promise<string | undefined> {
+  const raw = env[PI_SOL_KEY_FILE_ENV]?.trim();
+  if (!raw) return undefined;
+  return assertSolBearerPathOutsideSandbox(raw, opts, PI_SOL_KEY_FILE_ENV, env.WORKDIR);
+}
 
 /** Pi profile for this route. The allowlist still gates selection. */
 export function piSolProfileDefinition(): {
@@ -396,8 +420,21 @@ export async function createPiSolSessionDeps(opts: {
   readFile?: (path: string) => string;
   sessionId?: string;
   nowMs?: () => number;
+  workdir?: string;
+  scratchDir?: string;
+  gitDirs?: readonly string[];
+  realpath?: (path: string) => Promise<string>;
 }): Promise<PiSolSessionDeps> {
   const env = opts.env ?? process.env;
+  // Fail closed when the mounted bearer file is sandbox-readable: the Pi
+  // shell sandbox must not reach the Secret mount. Realpaths the env path
+  // (Secret mounts are symlinks) against the shell policy roots.
+  await assertSolBearerFileOutsideSandbox(env, {
+    ...(opts.workdir ? { workdir: opts.workdir } : {}),
+    ...(opts.scratchDir ? { scratchDir: opts.scratchDir } : {}),
+    ...(opts.gitDirs ? { gitDirs: opts.gitDirs } : {}),
+    ...(opts.realpath ? { realpath: opts.realpath } : {}),
+  });
   const resolved = resolvePiSolBearer(env, opts.readFile);
   if (!resolved.bearer) {
     throw new Error(`${piSolMissingKeyMessage(resolved.filePath, resolved.fileError)} (ProviderAuthError: no bearer)`);
