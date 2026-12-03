@@ -7,7 +7,9 @@ import { loadConfig } from "../src/config.ts";
 import { makeIssueApi, makeReviewApi } from "../src/forge_fake.ts";
 import { runOneShotJob } from "../src/job.ts";
 import {
+  isPiPrivateEligiblePayer,
   PI_ALLOWED_ROUTES_ENV,
+  PI_PRIVATE_ELIGIBLE_PAYERS,
   PI_PROFILES_FILE_ENV,
   type PiStartupCatalog,
   type PiStartupProfile,
@@ -19,6 +21,7 @@ import type { PiJobSeams } from "../src/pi_jobs.ts";
 import {
   decidePiTransientRetry,
   PiInfraRetryError,
+  piChainAdmitsPrivateScope,
   piQuotaDecision,
   piScopeRefusalReason,
   piSessionToAdapterResult,
@@ -27,6 +30,7 @@ import {
 import { PI_GO_MODEL_ID, PI_GO_PROVIDER_ID, postPiGoChatCompletion } from "../src/pi_opencode_go.ts";
 import type { PiProfileCatalog } from "../src/pi_profiles.ts";
 import { loadPiDeployment, piChainForJob, piScopeForRepo, resolvePiDataScope } from "../src/pi_runtime.ts";
+import { PI_SOL_EFFORT, PI_SOL_MODEL, PI_SOL_PROVIDER } from "../src/pi_sol.ts";
 import type { IssueApi, ReviewApi } from "../src/ports.ts";
 import { MemoryReviewJobStore } from "../src/review_jobs.ts";
 import { processEngineTick } from "../src/server.ts";
@@ -377,6 +381,134 @@ describe("pi startup validation", () => {
         validatePiStartupEnv({ [PI_PROFILES_FILE_ENV]: path, [PI_ALLOWED_ROUTES_ENV]: "pi-chatgpt-oss" })
       ).toThrow("route not wired");
     });
+  });
+
+  test("Sol with public+private scopes is accepted as a private opt-in", async () => {
+    await withTempDirs(["jumi-pi-catalog-"], async (dir) => {
+      const path = join(dir!, "profiles.json");
+      await writeFile(
+        path,
+        JSON.stringify({
+          "pi-sol": {
+            provider: "openai",
+            model: "gpt-6.2-sol",
+            effort: "high",
+            endpoint: "https://api.openai.com/v1",
+            fundingPool: "chatgpt-plan-pool",
+            payer: "chatgpt-plan",
+            credentialRef: "env:EXAMPLE_CHATGPT_OSS_CREDENTIAL",
+            scopes: ["public", "private"],
+          },
+        })
+      );
+      const out = validatePiStartupEnv({ [PI_PROFILES_FILE_ENV]: path, [PI_ALLOWED_ROUTES_ENV]: "pi-sol" });
+      expect(out.allowlist).toEqual(["pi-sol"]);
+      expect(out.catalog["pi-sol"]?.scopes).toEqual(["public", "private"]);
+    });
+  });
+
+  test("Sol with public scope only is unchanged", async () => {
+    await withTempDirs(["jumi-pi-catalog-"], async (dir) => {
+      const path = join(dir!, "profiles.json");
+      await writeFile(
+        path,
+        JSON.stringify({
+          "pi-sol": {
+            provider: "openai",
+            model: "gpt-6.2-sol",
+            effort: "high",
+            endpoint: "https://api.openai.com/v1",
+            fundingPool: "chatgpt-plan-pool",
+            payer: "chatgpt-plan",
+            credentialRef: "env:EXAMPLE_CHATGPT_OSS_CREDENTIAL",
+            scopes: ["public"],
+          },
+        })
+      );
+      const out = validatePiStartupEnv({ [PI_PROFILES_FILE_ENV]: path, [PI_ALLOWED_ROUTES_ENV]: "pi-sol" });
+      expect(out.allowlist).toEqual(["pi-sol"]);
+      expect(out.catalog["pi-sol"]?.scopes).toEqual(["public"]);
+    });
+  });
+
+  test("Contributor with private scope fails naming the profile", async () => {
+    await withTempDirs(["jumi-pi-catalog-"], async (dir) => {
+      const path = join(dir!, "profiles.json");
+      await writeFile(
+        path,
+        JSON.stringify({
+          "pi-go-spark": {
+            provider: "opencode-go",
+            model: "muse-spark-1.3-contributor",
+            endpoint: "https://opencode.ai/zen/go/v1",
+            fundingPool: "go-pool",
+            payer: "go-subscription",
+            credentialRef: "env:EXAMPLE_GO_KEY",
+            scopes: ["public", "private"],
+            sku: "contributor",
+          },
+        })
+      );
+      expect(() =>
+        validatePiStartupEnv({ [PI_PROFILES_FILE_ENV]: path, [PI_ALLOWED_ROUTES_ENV]: "pi-go-spark" })
+      ).toThrow("pi-go-spark");
+    });
+  });
+
+  test("Grok with private scope fails naming the profile", async () => {
+    await withTempDirs(["jumi-pi-catalog-"], async (dir) => {
+      const path = join(dir!, "profiles.json");
+      await writeFile(
+        path,
+        JSON.stringify({
+          "pi-grok": {
+            provider: "xai",
+            model: "grok-4.7",
+            effort: "high",
+            endpoint: "https://api.x.ai/v1",
+            fundingPool: "supergrok-pool",
+            payer: "supergrok-subscription",
+            credentialRef: "env:EXAMPLE_SUPERGROK_OAUTH_CREDENTIAL",
+            scopes: ["public", "private"],
+          },
+        })
+      );
+      expect(() => validatePiStartupEnv({ [PI_PROFILES_FILE_ENV]: path, [PI_ALLOWED_ROUTES_ENV]: "pi-grok" })).toThrow(
+        "pi-grok"
+      );
+    });
+  });
+
+  test("an unknown scope value fails naming the expected values", async () => {
+    await withTempDirs(["jumi-pi-catalog-"], async (dir) => {
+      const path = join(dir!, "profiles.json");
+      await writeFile(
+        path,
+        JSON.stringify({
+          "pi-sol": {
+            provider: "openai",
+            model: "gpt-6.2-sol",
+            effort: "high",
+            endpoint: "https://api.openai.com/v1",
+            fundingPool: "chatgpt-plan-pool",
+            payer: "chatgpt-plan",
+            credentialRef: "env:EXAMPLE_CHATGPT_OSS_CREDENTIAL",
+            scopes: ["public", "teleport"],
+          },
+        })
+      );
+      expect(() => validatePiStartupEnv({ [PI_PROFILES_FILE_ENV]: path, [PI_ALLOWED_ROUTES_ENV]: "pi-sol" })).toThrow(
+        "unknown scope"
+      );
+    });
+  });
+
+  test("private-eligible payers are the plan payers only", () => {
+    expect([...PI_PRIVATE_ELIGIBLE_PAYERS]).toEqual(["chatgpt-plan", "claude-subscription"]);
+    expect(isPiPrivateEligiblePayer("chatgpt-plan")).toBe(true);
+    expect(isPiPrivateEligiblePayer("claude-subscription")).toBe(true);
+    expect(isPiPrivateEligiblePayer("supergrok-subscription")).toBe(false);
+    expect(isPiPrivateEligiblePayer("go-subscription")).toBe(false);
   });
 
   test("legacy mode never reads the profiles file", () => {
@@ -2146,6 +2278,415 @@ describe("pi worker ticks", () => {
       expect(row?.harnessMode).toBe("pi");
       expect(row?.piOutcome).toBe("denied");
       expect(api.callsTo("createPullRequest")).toHaveLength(0);
+    });
+  });
+});
+
+describe("pi private opt-in routing", () => {
+  function mixedCatalog(): PiProfileCatalog {
+    return {
+      ...goCatalog(),
+      "pi-sol-private": {
+        provider: PI_SOL_PROVIDER,
+        model: PI_SOL_MODEL,
+        effort: PI_SOL_EFFORT,
+        endpoint: "https://api.openai.com/v1",
+        fundingPool: "chatgpt-plan-pool",
+        payer: "chatgpt-plan",
+        credentialRef: "env:EXAMPLE_CHATGPT_OSS_CREDENTIAL",
+        scopes: ["public", "private"],
+      },
+    };
+  }
+
+  function mixedDeployment() {
+    return { mode: "pi" as const, catalog: mixedCatalog(), allowlist: ["pi-go-spark", "pi-sol-private"] };
+  }
+
+  test("private admission follows the handoff check per route", () => {
+    const catalog = mixedCatalog();
+    const allowlist = ["pi-go-spark", "pi-sol-private"];
+    expect(piChainAdmitsPrivateScope(["pi-go-spark"], catalog, allowlist)).toBe(false);
+    expect(piChainAdmitsPrivateScope(["pi-sol-private"], catalog, allowlist)).toBe(true);
+    expect(piChainAdmitsPrivateScope(["pi-go-spark", "pi-sol-private"], catalog, allowlist)).toBe(true);
+    expect(piChainAdmitsPrivateScope([], catalog, allowlist)).toBe(false);
+  });
+
+  test("review on a private repo skips the Contributor route and runs on Sol", async () => {
+    restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
+    await withTempDirs(["jumi-pi-work-"], async (workdir) => {
+      const checkout = join(workdir!, "checkout");
+      await Bun.write(join(checkout, "src", "demo.ts"), "old\n");
+      const store = new MemoryReviewJobStore();
+      await store.enqueue(makeJob());
+      const called: string[] = [];
+      const api = makeReviewApi({
+        getRepo: async () => ({
+          name: "demo",
+          full_name: "kirmanak/demo",
+          html_url: "https://gitea.example/kirmanak/demo",
+          clone_url: "https://gitea.example/kirmanak/demo.git",
+          default_branch: "main",
+          owner: { login: "kirmanak" },
+          private: true,
+        }),
+        getPRFiles: async () => [makeFile()],
+        listCommitStatuses: async () => [{ id: 1, context: "build", status: "success" }],
+      });
+      const config = makeConfig({ workdir: workdir!, home: workdir!, harnessMode: "pi" });
+      const tick = await processEngineTick(
+        store,
+        config,
+        api as unknown as ReviewApi,
+        "engine-1",
+        {
+          engine: async () => {
+            throw new Error("must not spawn legacy on pi");
+          },
+          openCodeRunner: async () => {
+            throw new Error("must not spawn legacy on pi");
+          },
+          piDeployment: mixedDeployment(),
+          piSeams: {
+            sandboxAvailable: true,
+            sessionDepsFor: async (route) => {
+              called.push(route.name);
+              const { runtime, model } = await makeLoopback([
+                {
+                  tool: "jumi_add_finding",
+                  args: { path: "src/demo.ts", line: 1, severity: "suggestion", title: "t", body: "b" },
+                },
+                { tool: "jumi_set_verdict", args: { state: "success" } },
+              ]);
+              return { modelRuntime: runtime, model, allowedFetchHosts: ["127.0.0.1"] };
+            },
+            workdirForReview: checkout,
+          },
+        },
+        () => undefined
+      );
+      expect(tick).toBe("processed");
+      expect(called).toEqual(["pi-sol-private"]);
+      const row = await store.get(1);
+      expect(row?.state).toBe("succeeded");
+      expect(row?.harnessMode).toBe("pi");
+      expect(row?.piProfile).toBe("pi-sol-private");
+      expect(row?.piOutcome).toBe("ok");
+      expect(api.callsTo("createPullReview").length).toBeGreaterThan(0);
+    });
+  });
+
+  test("review on a public repo still runs on the first route", async () => {
+    restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
+    await withTempDirs(["jumi-pi-work-"], async (workdir) => {
+      const checkout = join(workdir!, "checkout");
+      await Bun.write(join(checkout, "src", "demo.ts"), "old\n");
+      const store = new MemoryReviewJobStore();
+      await store.enqueue(makeJob());
+      const called: string[] = [];
+      const api = makeReviewApi({
+        getRepo: async () => ({
+          name: "demo",
+          full_name: "kirmanak/demo",
+          html_url: "https://gitea.example/kirmanak/demo",
+          clone_url: "https://gitea.example/kirmanak/demo.git",
+          default_branch: "main",
+          owner: { login: "kirmanak" },
+          private: false,
+        }),
+        getPRFiles: async () => [makeFile()],
+        listCommitStatuses: async () => [{ id: 1, context: "build", status: "success" }],
+      });
+      const config = makeConfig({ workdir: workdir!, home: workdir!, harnessMode: "pi" });
+      const tick = await processEngineTick(
+        store,
+        config,
+        api as unknown as ReviewApi,
+        "engine-1",
+        {
+          engine: async () => {
+            throw new Error("must not spawn legacy on pi");
+          },
+          openCodeRunner: async () => {
+            throw new Error("must not spawn legacy on pi");
+          },
+          piDeployment: mixedDeployment(),
+          piSeams: {
+            sandboxAvailable: true,
+            sessionDepsFor: async (route) => {
+              called.push(route.name);
+              const { runtime, model } = await makeLoopback([
+                {
+                  tool: "jumi_add_finding",
+                  args: { path: "src/demo.ts", line: 1, severity: "suggestion", title: "t", body: "b" },
+                },
+                { tool: "jumi_set_verdict", args: { state: "success" } },
+              ]);
+              return { modelRuntime: runtime, model, allowedFetchHosts: ["127.0.0.1"] };
+            },
+            workdirForReview: checkout,
+          },
+        },
+        () => undefined
+      );
+      expect(tick).toBe("processed");
+      expect(called).toEqual(["pi-go-spark"]);
+      const row = await store.get(1);
+      expect(row?.state).toBe("succeeded");
+      expect(row?.piProfile).toBe("pi-go-spark");
+      expect(row?.piOutcome).toBe("ok");
+    });
+  });
+
+  test("review with unreadable visibility counts as private and runs on Sol", async () => {
+    restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
+    await withTempDirs(["jumi-pi-work-"], async (workdir) => {
+      const checkout = join(workdir!, "checkout");
+      await Bun.write(join(checkout, "src", "demo.ts"), "old\n");
+      const store = new MemoryReviewJobStore();
+      await store.enqueue(makeJob());
+      const called: string[] = [];
+      const api = makeReviewApi({
+        getRepo: async () => {
+          throw new Error("forge down");
+        },
+        getPRFiles: async () => [makeFile()],
+        listCommitStatuses: async () => [{ id: 1, context: "build", status: "success" }],
+      });
+      const config = makeConfig({ workdir: workdir!, home: workdir!, harnessMode: "pi" });
+      const tick = await processEngineTick(
+        store,
+        config,
+        api as unknown as ReviewApi,
+        "engine-1",
+        {
+          engine: async () => {
+            throw new Error("must not spawn legacy on pi");
+          },
+          openCodeRunner: async () => {
+            throw new Error("must not spawn legacy on pi");
+          },
+          piDeployment: mixedDeployment(),
+          piSeams: {
+            sandboxAvailable: true,
+            sessionDepsFor: async (route) => {
+              called.push(route.name);
+              const { runtime, model } = await makeLoopback([
+                {
+                  tool: "jumi_add_finding",
+                  args: { path: "src/demo.ts", line: 1, severity: "suggestion", title: "t", body: "b" },
+                },
+                { tool: "jumi_set_verdict", args: { state: "success" } },
+              ]);
+              return { modelRuntime: runtime, model, allowedFetchHosts: ["127.0.0.1"] };
+            },
+            workdirForReview: checkout,
+          },
+        },
+        () => undefined
+      );
+      expect(tick).toBe("processed");
+      expect(called).toEqual(["pi-sol-private"]);
+      const row = await store.get(1);
+      expect(row?.state).toBe("succeeded");
+      expect(row?.piProfile).toBe("pi-sol-private");
+      expect(row?.piOutcome).toBe("ok");
+    });
+  });
+
+  test("worker on a private repo skips the Contributor route and runs on Sol", async () => {
+    restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
+    await withTempDirs(
+      ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
+      async (home, work, bare, seed) => {
+        await seedBare(bare!, seed!);
+        const store = new MemoryReviewJobStore();
+        await store.enqueueIssue(makeIssueJob());
+        const called: string[] = [];
+        let legacyRan = 0;
+        const legacyStub = async (): Promise<never> => {
+          legacyRan++;
+          throw new Error("must not spawn legacy on pi");
+        };
+        const api = makeIssueApi({
+          getRepo: async () => ({
+            name: "demo",
+            full_name: "kirmanak/demo",
+            html_url: "https://gitea.example/kirmanak/demo",
+            clone_url: "https://gitea.example/kirmanak/demo.git",
+            default_branch: "main",
+            owner: { login: "kirmanak" },
+            private: true,
+          }),
+        });
+        const config = makeWorkerConfig({ workdir: work!, home: home!, harnessMode: "pi" });
+        const tick = await processWorkerTick(
+          store,
+          config,
+          api as unknown as IssueApi,
+          "worker-1",
+          {
+            implement: legacyStub as never,
+            followUp: legacyStub as never,
+            conflict: legacyStub as never,
+            piDeployment: mixedDeployment(),
+            piSeams: {
+              sandboxAvailable: true,
+              sessionDepsFor: async (route) => {
+                called.push(route.name);
+                const { runtime, model } = await makeLoopback([
+                  { tool: "edit", args: { path: "app.txt", edits: [{ oldText: "broken", newText: "fixed" }] } },
+                  { tool: "jumi_set_pr_body", args: { markdown: "fix the app" } },
+                  { tool: "jumi_set_handoff", args: { notes: "edited app.txt" } },
+                ]);
+                return { modelRuntime: runtime, model, allowedFetchHosts: ["127.0.0.1"] };
+              },
+              prepareCheckout: async (workdir) => {
+                await rm(workdir, { recursive: true, force: true });
+                git(process.cwd(), ["clone", "-q", bare!, workdir]);
+                const branch = "jumi/issue-12-fix-the-thing";
+                git(workdir, ["checkout", "-qb", branch, "origin/main"]);
+                return {
+                  branch,
+                  env: { ...process.env, GIT_ALLOW_PROTOCOL: "file" },
+                  cleanup: async () => undefined,
+                };
+              },
+            },
+          },
+          () => undefined
+        );
+        expect(tick).toBe("processed");
+        expect(called).toEqual(["pi-sol-private"]);
+        expect(legacyRan).toBe(0);
+        const row = await store.get(1);
+        expect(row?.state).toBe("succeeded");
+        expect(row?.harnessMode).toBe("pi");
+        expect(row?.piProfile).toBe("pi-sol-private");
+        expect(row?.piOutcome).toBe("ok");
+        expect(api.callsTo("createPullRequest")).toHaveLength(1);
+      }
+    );
+  });
+
+  test("worker on a public repo still runs on the first route", async () => {
+    restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
+    await withTempDirs(
+      ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
+      async (home, work, bare, seed) => {
+        await seedBare(bare!, seed!);
+        const store = new MemoryReviewJobStore();
+        await store.enqueueIssue(makeIssueJob());
+        const called: string[] = [];
+        let legacyRan = 0;
+        const legacyStub = async (): Promise<never> => {
+          legacyRan++;
+          throw new Error("must not spawn legacy on pi");
+        };
+        const api = makeIssueApi({
+          getRepo: async () => ({
+            name: "demo",
+            full_name: "kirmanak/demo",
+            html_url: "https://gitea.example/kirmanak/demo",
+            clone_url: "https://gitea.example/kirmanak/demo.git",
+            default_branch: "main",
+            owner: { login: "kirmanak" },
+            private: false,
+          }),
+        });
+        const config = makeWorkerConfig({ workdir: work!, home: home!, harnessMode: "pi" });
+        const tick = await processWorkerTick(
+          store,
+          config,
+          api as unknown as IssueApi,
+          "worker-1",
+          {
+            implement: legacyStub as never,
+            followUp: legacyStub as never,
+            conflict: legacyStub as never,
+            piDeployment: mixedDeployment(),
+            piSeams: {
+              sandboxAvailable: true,
+              sessionDepsFor: async (route) => {
+                called.push(route.name);
+                const { runtime, model } = await makeLoopback([
+                  { tool: "edit", args: { path: "app.txt", edits: [{ oldText: "broken", newText: "fixed" }] } },
+                  { tool: "jumi_set_pr_body", args: { markdown: "fix the app" } },
+                  { tool: "jumi_set_handoff", args: { notes: "edited app.txt" } },
+                ]);
+                return { modelRuntime: runtime, model, allowedFetchHosts: ["127.0.0.1"] };
+              },
+              prepareCheckout: async (workdir) => {
+                await rm(workdir, { recursive: true, force: true });
+                git(process.cwd(), ["clone", "-q", bare!, workdir]);
+                const branch = "jumi/issue-12-fix-the-thing";
+                git(workdir, ["checkout", "-qb", branch, "origin/main"]);
+                return {
+                  branch,
+                  env: { ...process.env, GIT_ALLOW_PROTOCOL: "file" },
+                  cleanup: async () => undefined,
+                };
+              },
+            },
+          },
+          () => undefined
+        );
+        expect(tick).toBe("processed");
+        expect(called).toEqual(["pi-go-spark"]);
+        expect(legacyRan).toBe(0);
+        const row = await store.get(1);
+        expect(row?.state).toBe("succeeded");
+        expect(row?.piProfile).toBe("pi-go-spark");
+        expect(row?.piOutcome).toBe("ok");
+      }
+    );
+  });
+
+  test("worker with unreadable visibility and no private-capable route is refused", async () => {
+    restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
+    await withTempDirs(["jumi-pi-home-", "jumi-pi-work-"], async (home, work) => {
+      const store = new MemoryReviewJobStore();
+      await store.enqueueIssue(makeIssueJob());
+      let sessions = 0;
+      let legacyRan = 0;
+      const legacyStub = async (): Promise<never> => {
+        legacyRan++;
+        throw new Error("must not spawn legacy on pi");
+      };
+      const api = makeIssueApi({
+        getRepo: async () => {
+          throw new Error("forge down");
+        },
+      });
+      const config = makeWorkerConfig({ workdir: work!, home: home!, harnessMode: "pi" });
+      const tick = await processWorkerTick(
+        store,
+        config,
+        api as unknown as IssueApi,
+        "worker-1",
+        {
+          implement: legacyStub as never,
+          piDeployment: piDeployment(),
+          piSeams: {
+            sandboxAvailable: true,
+            sessionDepsFor: async () => {
+              sessions++;
+              const { runtime, model } = await makeLoopback([]);
+              return { modelRuntime: runtime, model, allowedFetchHosts: ["127.0.0.1"] };
+            },
+          },
+        },
+        () => undefined
+      );
+      expect(tick).toBe("processed");
+      expect(sessions).toBe(0);
+      expect(legacyRan).toBe(0);
+      const row = await store.get(1);
+      expect(row?.state).toBe("skipped");
+      expect(row?.harnessMode).toBe("pi");
+      expect(row?.piProfile).toBe("pi-go-spark");
+      expect(row?.piOutcome).toBe("denied");
+      expect(row?.error).toContain("unreadable");
     });
   });
 });

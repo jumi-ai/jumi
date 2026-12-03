@@ -85,7 +85,6 @@ describe("sol route shape", () => {
       ["payer", { ...base, payer: "go-subscription" }],
       ["pool", { ...base, fundingPool: "go-pool" }],
       ["endpoint", { ...base, endpoint: "https://opencode.ai/zen/v1" }],
-      ["scopes-widened", { ...base, scopes: ["public", "private"] }],
     ];
     for (const [label, def] of cases) {
       expect(
@@ -95,6 +94,26 @@ describe("sol route shape", () => {
           }),
         label
       ).toThrow(PiRouteDeniedError);
+    }
+    // A private-only shape never serves the public scope either.
+    expect(() =>
+      selectPiSolRoute(
+        PI_SOL_ROUTE_NAME,
+        { [PI_SOL_ROUTE_NAME]: { ...base, scopes: ["private"] } as never },
+        [PI_SOL_ROUTE_NAME],
+        { scope: "public" }
+      )
+    ).toThrow(PiRouteScopeRefusedError);
+    // The private opt-in keeps the public shape and admits both scopes.
+    const optedIn = { ...base, scopes: ["public", "private"] };
+    for (const scope of ["public", "private"] as const) {
+      const route = selectPiSolRoute(
+        PI_SOL_ROUTE_NAME,
+        { [PI_SOL_ROUTE_NAME]: optedIn as never },
+        [PI_SOL_ROUTE_NAME],
+        { scope }
+      );
+      expect(route.scopes).toEqual(["public", "private"]);
     }
     expect(() =>
       selectPiSolRoute(
@@ -108,7 +127,7 @@ describe("sol route shape", () => {
     ).toThrow(PiRouteDeniedError);
   });
 
-  test("startup validation wires only the public-only Sol shape on the exact endpoint", async () => {
+  test("startup validation wires the public Sol shape and the public+private opt-in on the exact endpoint", async () => {
     const dir = await mkdtemp(join(tmpdir(), "jumi-pi-sol-startup-"));
     try {
       const writeCatalog = async (profile: Record<string, unknown>) => {
@@ -122,8 +141,12 @@ describe("sol route shape", () => {
         validatePiStartupEnv({ [PI_PROFILES_FILE_ENV]: wiredPath, [PI_ALLOWED_ROUTES_ENV]: PI_SOL_ROUTE_NAME })
           .allowlist
       ).toEqual([PI_SOL_ROUTE_NAME]);
+      const optedInPath = await writeCatalog({ ...base, scopes: ["public", "private"] });
+      expect(
+        validatePiStartupEnv({ [PI_PROFILES_FILE_ENV]: optedInPath, [PI_ALLOWED_ROUTES_ENV]: PI_SOL_ROUTE_NAME })
+          .allowlist
+      ).toEqual([PI_SOL_ROUTE_NAME]);
       for (const [label, profile] of [
-        ["scopes-widened", { ...base, scopes: ["public", "private"] }],
         ["scopes-private", { ...base, scopes: ["private"] }],
         ["endpoint", { ...base, endpoint: "https://opencode.ai/zen/v1" }],
       ] as Array<[string, Record<string, unknown>]>) {
