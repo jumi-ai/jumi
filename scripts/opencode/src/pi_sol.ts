@@ -53,6 +53,13 @@ import {
   PiRouteDeniedError,
   selectPiRoute,
 } from "./pi_profiles.ts";
+import {
+  PI_SOL_KEY_ENV,
+  PI_SOL_KEY_FILE_ENV,
+  type PiSolBearer,
+  piSolMissingKeyMessage,
+  resolvePiSolBearer,
+} from "./pi_sol_bearer.ts";
 
 /** Deployment allowlist name for the production Sol route. Default off. */
 export const PI_SOL_ROUTE_NAME = "Pi/Sol-6.2-high" as const;
@@ -84,14 +91,7 @@ export const PI_SOL_SKU: string | undefined = undefined;
 /** Canonical doc for the deployment-facing contract. */
 export const PI_SOL_DOC = "https://developers.openai.com/siwc/token-sharing-open-source" as const;
 
-/** Bearer env for one inference request (parent-delivered dummy in tests). */
-export const PI_SOL_KEY_ENV = "CHATGPT_OSS_ACCESS" as const;
-
-/** Bearer file for one inference request (`*_FILE` re-read wins over env). */
-export const PI_SOL_KEY_FILE_ENV = "CHATGPT_OSS_ACCESS_FILE" as const;
-
-/** Optional expiry (ms since epoch) the parent sets beside the bearer. */
-export const PI_SOL_EXPIRES_AT_ENV = "CHATGPT_OSS_EXPIRES_AT_MS" as const;
+export { PI_SOL_EXPIRES_AT_ENV, PI_SOL_KEY_ENV, PI_SOL_KEY_FILE_ENV } from "./pi_sol_bearer.ts";
 
 /** Pi profile for this route. The allowlist still gates selection. */
 export function piSolProfileDefinition(): {
@@ -177,7 +177,7 @@ function effortOf(value: unknown): string | undefined {
 function reasoningHasEffort(value: unknown): boolean {
   if (typeof value === "string") return value.trim() !== "";
   if (value !== null && typeof value === "object") {
-    return effortOf((value as Record<string, unknown>)["effort"]) !== undefined;
+    return effortOf((value as Record<string, unknown>).effort) !== undefined;
   }
   return false;
 }
@@ -217,7 +217,7 @@ export function assertPiSolRequest(
     // (`{ effort: "high" }`); a present object effort other than `high`
     // must throw here, since `effortOf` only reads the string shorthand.
     if (raw !== null && typeof raw === "object") {
-      const inner = effortOf((raw as Record<string, unknown>)["effort"]);
+      const inner = effortOf((raw as Record<string, unknown>).effort);
       if (inner !== undefined && inner.toLowerCase() !== PI_SOL_EFFORT) {
         throw new PiRouteDeniedError(
           "Pi/Sol-6.2-high",
@@ -227,13 +227,13 @@ export function assertPiSolRequest(
     }
   }
   if (payload !== undefined) {
-    const payloadModel = (payload as Record<string, unknown>)["model"];
+    const payloadModel = (payload as Record<string, unknown>).model;
     if (typeof payloadModel === "string" && payloadModel !== PI_SOL_MODEL) {
       throw new PiRouteDeniedError("Pi/Sol-6.2-high", `Sol payload model must be ${PI_SOL_MODEL}, got ${payloadModel}`);
     }
-    const reasoning = (payload as Record<string, unknown>)["reasoning"];
+    const reasoning = (payload as Record<string, unknown>).reasoning;
     if (reasoning !== undefined && reasoning !== null && typeof reasoning === "object") {
-      const effort = effortOf((reasoning as Record<string, unknown>)["effort"]);
+      const effort = effortOf((reasoning as Record<string, unknown>).effort);
       if (effort !== undefined && effort.toLowerCase() !== PI_SOL_EFFORT) {
         throw new PiRouteDeniedError(
           "Pi/Sol-6.2-high",
@@ -277,7 +277,7 @@ function resolvePiSolBearerForCall(opts: PiSolTransportAuth = {}): string | unde
   const filePath = env[PI_SOL_KEY_FILE_ENV]?.trim() ? env[PI_SOL_KEY_FILE_ENV]!.trim() : undefined;
   const envBearer = env[PI_SOL_KEY_ENV]?.trim() ? env[PI_SOL_KEY_ENV]!.trim() : undefined;
   if (!filePath && !envBearer) return undefined;
-  const resolved = resolvePiSolBearer(env, readFile);
+  const resolved: PiSolBearer = resolvePiSolBearer(env, readFile);
   if (!resolved.bearer) {
     throw new Error(`${piSolMissingKeyMessage(resolved.filePath, resolved.fileError)} (ProviderAuthError: no bearer)`);
   }
@@ -319,15 +319,15 @@ export function withPiSolTransport<TStreams>(streams: TStreams, auth?: PiSolTran
       assertPiSolRequest(model, options);
       const bearer = resolvePiSolBearerForCall(auth);
       const current: Record<string, unknown> = { ...(options ?? {}) };
-      if (bearer !== undefined) current["apiKey"] = bearer;
-      if (effortOf(current["reasoningEffort"]) === undefined) current["reasoningEffort"] = PI_SOL_EFFORT;
-      if (!reasoningHasEffort(current["reasoning"])) current["reasoning"] = PI_SOL_EFFORT;
-      if (effortOf(current["thinkingLevel"]) === undefined) current["thinkingLevel"] = PI_SOL_EFFORT;
-      if (effortOf(current["effort"]) === undefined) current["effort"] = PI_SOL_EFFORT;
-      const prevOnPayload = current["onPayload"] as
+      if (bearer !== undefined) current.apiKey = bearer;
+      if (effortOf(current.reasoningEffort) === undefined) current.reasoningEffort = PI_SOL_EFFORT;
+      if (!reasoningHasEffort(current.reasoning)) current.reasoning = PI_SOL_EFFORT;
+      if (effortOf(current.thinkingLevel) === undefined) current.thinkingLevel = PI_SOL_EFFORT;
+      if (effortOf(current.effort) === undefined) current.effort = PI_SOL_EFFORT;
+      const prevOnPayload = current.onPayload as
         | ((params: Record<string, unknown>, model: unknown) => unknown)
         | undefined;
-      current["onPayload"] = (params: Record<string, unknown>, payloadModel: unknown) => {
+      current.onPayload = (params: Record<string, unknown>, payloadModel: unknown) => {
         assertPiSolRequest(payloadModel ?? model, current, params);
         if (prevOnPayload) return prevOnPayload(params, payloadModel);
         return undefined;
@@ -342,82 +342,7 @@ export function withPiSolTransport<TStreams>(streams: TStreams, auth?: PiSolTran
   } as TStreams;
 }
 
-export interface PiSolBearer {
-  bearer: string | undefined;
-  filePath: string | undefined;
-  fileError: string | undefined;
-  expiresAtMs: number | undefined;
-}
-
-/**
- * Read the `exp` (seconds since epoch) from an access token without
- * verifying its signature. The token is treated as opaque apart from this
- * one claim: malformed tokens, missing parts, bad base64url, bad JSON, or
- * a non-numeric `exp` all yield `undefined` (no expiry) rather than
- * throwing, so dummy fixture bearers keep working. Never logs the token.
- */
-function solBearerExpiresAtMs(bearer: string): number | undefined {
-  const parts = bearer.trim().split(".");
-  if (parts.length < 2 || !parts[1]) return undefined;
-  try {
-    const payload = Buffer.from(parts[1], "base64url").toString("utf8");
-    const data = JSON.parse(payload) as { exp?: unknown };
-    if (typeof data.exp !== "number" || !Number.isFinite(data.exp)) return undefined;
-    return data.exp * 1000;
-  } catch {
-    return undefined;
-  }
-}
-
-/**
- * Resolve the inference bearer. `*_FILE` (first whitespace-separated token)
- * wins over env when it yields a token. A file bearer expires via the
- * token's own `exp` claim; `CHATGPT_OSS_EXPIRES_AT_MS` is only the expiry
- * override for an env-only bearer. Re-read on every model call so a
- * rotated file reaches the next call.
- */
-export function resolvePiSolBearer(
-  env: Record<string, string | undefined> = process.env,
-  readFile: (path: string) => string = (path) => readFileSync(path, "utf8")
-): PiSolBearer {
-  const filePath = env[PI_SOL_KEY_FILE_ENV]?.trim() ? env[PI_SOL_KEY_FILE_ENV]!.trim() : undefined;
-  let fileBearer: string | undefined;
-  let fileError: string | undefined;
-  if (filePath) {
-    try {
-      const text = readFile(filePath);
-      fileBearer = text.trim() ? text.trim().split(/\s+/)[0] : undefined;
-      if (!fileBearer) fileError = "empty";
-    } catch (err) {
-      fileError = (err instanceof Error ? err.message : String(err)).slice(0, 120);
-    }
-    if (fileBearer) {
-      return { bearer: fileBearer, filePath, fileError: undefined, expiresAtMs: solBearerExpiresAtMs(fileBearer) };
-    }
-    if (fileError === undefined) fileError = "empty";
-  }
-  const envBearer = env[PI_SOL_KEY_ENV]?.trim() ? env[PI_SOL_KEY_ENV]!.trim() : undefined;
-  return { bearer: envBearer, filePath, fileError, expiresAtMs: readSolExpiry(env) };
-}
-
-function readSolExpiry(env: Record<string, string | undefined>): number | undefined {
-  const raw = env[PI_SOL_EXPIRES_AT_ENV]?.trim();
-  if (!raw) return undefined;
-  const parsed = Number.parseFloat(raw);
-  return Number.isFinite(parsed) ? parsed : undefined;
-}
-
-/** Missing-bearer message. Never includes the bearer value. */
-export function piSolMissingKeyMessage(filePath?: string, fileError?: string): string {
-  if (filePath) {
-    return (
-      `${PI_SOL_KEY_FILE_ENV} is missing, unreadable, or empty (${filePath}` +
-      `${fileError ? `: ${fileError.slice(0, 120)}` : ""}) and ${PI_SOL_KEY_ENV} is not set: ` +
-      `refusing the Sol request (provider auth failure)`
-    );
-  }
-  return `${PI_SOL_KEY_ENV} is not set: refusing the Sol request (provider auth failure)`;
-}
+export { piSolMissingKeyMessage, resolvePiSolBearer } from "./pi_sol_bearer.ts";
 
 export interface PiSolSessionDeps {
   modelRuntime: unknown;
