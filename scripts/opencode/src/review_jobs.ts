@@ -23,6 +23,7 @@ import {
   STUCK_KICK_ALIASES,
 } from "./kick.ts";
 import { type PiAttemptStamp, piAttemptStampFromRecord, piAttemptStampToRecord } from "./pi_attempt.ts";
+import { PI_CONFLICT_BASE_MOVED_PREFIX } from "./pi_conflict_retry.ts";
 import { parseSkipWhy } from "./pr_decision.ts";
 import {
   MemoryProvenanceStore,
@@ -1190,7 +1191,11 @@ function roleGateStatusFromMs(input: {
   };
 }
 
-const BACKOFF_ERROR_PREDICATE = `(error IS NULL OR error LIKE 'infra-retry:%' OR error LIKE 'quota-wait:%' OR error LIKE '${GITHUB_RATE_LIMIT_WAIT_PREFIX}%' OR error LIKE 'ci-lookup-retry:%' OR error LIKE 'ci-wait-pending:%' OR error LIKE 'ci-wait-absent:%' OR error LIKE 'strict-refresh-wait:%' OR error LIKE 'conflict-wait:%' OR error LIKE 'conflict-lookup-retry:%')`;
+const BACKOFF_ERROR_PREDICATE = `(error IS NULL OR error LIKE 'infra-retry:%' OR error LIKE 'quota-wait:%' OR error LIKE '${GITHUB_RATE_LIMIT_WAIT_PREFIX}%' OR error LIKE 'ci-lookup-retry:%' OR error LIKE 'ci-wait-pending:%' OR error LIKE 'ci-wait-absent:%' OR error LIKE 'strict-refresh-wait:%' OR error LIKE 'conflict-wait:%' OR error LIKE 'conflict-lookup-retry:%' OR error LIKE '${PI_CONFLICT_BASE_MOVED_PREFIX}%')`;
+
+function isPiConflictBaseMovedBackoffMarker(error: string | null | undefined): boolean {
+  return typeof error === "string" && error.startsWith(PI_CONFLICT_BASE_MOVED_PREFIX);
+}
 
 function isBackoffMarker(error: string | null | undefined): boolean {
   return (
@@ -1201,7 +1206,8 @@ function isBackoffMarker(error: string | null | undefined): boolean {
     isCiWaitMarker(error) ||
     isStrictRefreshWaitMarker(error) ||
     isConflictWaitMarker(error) ||
-    isConflictLookupRetryMarker(error)
+    isConflictLookupRetryMarker(error) ||
+    isPiConflictBaseMovedBackoffMarker(error)
   );
 }
 

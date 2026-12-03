@@ -603,7 +603,27 @@ function isBlockedImplementRow(row: ReviewJobRecord): boolean {
   return isBlockedOnReason((row.resultReason ?? "").trim());
 }
 
-export async function buildBoardGroups(store: BoardStore, forge?: string): Promise<BoardGroups> {
+/** Serving-factory owner/repo allowlist for the read-only board filter (mirrors webhook policy; undefined keeps the view). */
+export interface BoardRepoScope {
+  allowedOrgs?: readonly string[];
+  allowedRepos?: readonly string[];
+}
+
+/** True when `owner/repo` is served under `scope` (undefined allows all; case-sensitive, no forge lookups). */
+export function isBoardRepoInScope(owner: string, repo: string, scope?: BoardRepoScope | null): boolean {
+  if (!scope) return true;
+  const orgs = scope.allowedOrgs ?? [];
+  const repos = scope.allowedRepos ?? [];
+  if (!orgs.includes("*") && !orgs.includes(owner)) return false;
+  if (repos.length > 0 && !repos.includes(`${owner}/${repo}`)) return false;
+  return true;
+}
+
+export async function buildBoardGroups(
+  store: BoardStore,
+  forge?: string,
+  scope?: BoardRepoScope | null
+): Promise<BoardGroups> {
   const [inflight, sits, terminals, terminalImplements, closedPulls] = await Promise.all([
     // Fetch up to the ledger cap (500) so a long queue reports an exact
     // overflow count instead of describing a capped view as exhaustive.
@@ -654,10 +674,11 @@ export async function buildBoardGroups(store: BoardStore, forge?: string): Promi
       .filter((row) => typeof row.prNumber === "number" && Number.isFinite(row.prNumber) && row.prNumber > 0)
       .map((row) => `${row.owner.toLowerCase()}/${row.repo.toLowerCase()}#${row.prNumber}`)
   );
-  // Latest terminal review per pull only: older commits are history, not the current head.
+  // Latest terminal review per pull; out-of-scope cards stay in history (read-only, before counts/caps).
   const latestByPull = new Map<string, ReviewJobRecord>();
   for (const row of terminals) {
     if (row.kind !== "review") continue;
+    if (!isBoardRepoInScope(row.owner, row.repo, scope)) continue;
     const key = `${row.owner.toLowerCase()}/${row.repo.toLowerCase()}#${row.prNumber}`;
     const existing = latestByPull.get(key);
     if (!existing || row.id > existing.id) latestByPull.set(key, row);
@@ -757,6 +778,8 @@ export async function buildBoardGroups(store: BoardStore, forge?: string): Promi
   for (const sit of sits) {
     const key = `${sit.owner.toLowerCase()}/${sit.repo.toLowerCase()}#${sit.number}`;
     if (inflightKeys.has(key)) continue;
+    // An out-of-scope terminal-result sit never stands in for a hidden card.
+    if (sit.reason === "terminal-result" && !isBoardRepoInScope(sit.owner, sit.repo, scope)) continue;
     // A requeueable terminal replaces its terminal-result sit: the row is
     // offered as a requeue kick above, never as "Sitting on purpose".
     if (sit.reason === "terminal-result" && requeueKeys.has(key)) continue;
@@ -1209,6 +1232,8 @@ export interface BoardHandlerDeps {
    * is subscribed or when the forge is not GitHub.
    */
   githubAppWarnings?: readonly string[];
+  /** Serving-factory scope for the read-only board filter (unset keeps the view; queued/leased never filtered). */
+  scope?: BoardRepoScope;
 }
 
 export interface BoardPullForge {
@@ -2360,6 +2385,7 @@ export function createBoardFetchHandler(deps: BoardHandlerDeps) {
       return handleBoardMcp(request, {
         store: deps.store,
         forge: localForge,
+        scope: deps.scope,
         secrets: deps.mcpSecrets ?? [],
         logger,
         canKick,
@@ -2461,7 +2487,7 @@ export function createBoardFetchHandler(deps: BoardHandlerDeps) {
         if (!hasBearerAuth(request, peerToken)) return json(401, { error: "missing bearer" });
         let groups: BoardGroups;
         try {
-          groups = withForgeGroups(await buildBoardGroups(deps.store, localForge), localForge);
+          groups = withForgeGroups(await buildBoardGroups(deps.store, localForge, deps.scope), localForge);
         } catch (err) {
           logger(`board unavailable: ${errorMessage(err)}`);
           return json(503, { error: "queue unavailable" });
@@ -2495,7 +2521,7 @@ export function createBoardFetchHandler(deps: BoardHandlerDeps) {
       if (!username) return json(401, { error: "missing edge identity" });
       let groups: BoardGroups;
       try {
-        groups = withForgeGroups(await buildBoardGroups(deps.store, localForge), localForge);
+        groups = withForgeGroups(await buildBoardGroups(deps.store, localForge, deps.scope), localForge);
       } catch (err) {
         logger(`board unavailable: ${errorMessage(err)}`);
         return json(503, { error: "queue unavailable" });
@@ -2549,7 +2575,7 @@ export function createBoardFetchHandler(deps: BoardHandlerDeps) {
         if (!hasBearerAuth(request, peerToken)) return json(401, { error: "missing bearer" });
         let groups: BoardGroups;
         try {
-          groups = withForgeGroups(await buildBoardGroups(deps.store, localForge), localForge);
+          groups = withForgeGroups(await buildBoardGroups(deps.store, localForge, deps.scope), localForge);
         } catch (err) {
           logger(`board unavailable: ${errorMessage(err)}`);
           return json(503, { error: "queue unavailable" });

@@ -67,6 +67,8 @@ export interface BoardMcpDeps {
   store: ReviewJobStore;
   /** Local factory name for board groups. Defaults to homelab gitea. */
   forge?: string;
+  /** Serving-factory repository scope for the read-only board filter. Unset keeps the existing view. */
+  scope?: import("./board.ts").BoardRepoScope;
   /** Router secrets redacted from every returned string (bot token, webhook secrets, peer/MCP tokens). */
   secrets?: Array<string | undefined>;
   logger?: (message: string) => void;
@@ -215,7 +217,7 @@ function createBoardMcpServer(deps: BoardMcpDeps): McpServer {
       try {
         const owner = (args.owner ?? "").trim();
         const repo = (args.repo ?? "").trim();
-        const groups = await buildBoardGroups(store, forge);
+        const groups = await buildBoardGroups(store, forge, deps.scope);
         const keep = (item: BoardItem): boolean =>
           (owner === "" || item.owner === owner) && (repo === "" || item.repo === repo);
         const in_progress = groups.in_progress.filter(keep).map((item) => redactBoardItem(item, secrets));

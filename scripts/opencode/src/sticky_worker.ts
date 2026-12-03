@@ -1,7 +1,7 @@
 import type { ClaimedLoop } from "./claimed_worktree.ts";
 import { worktreePorcelain } from "./claimed_worktree.ts";
 import { logDiagnostic } from "./diagnostics.ts";
-import { type Engine } from "./engine.ts";
+import type { Engine } from "./engine.ts";
 import { withEngineChain } from "./fallback.ts";
 import { resolveStickyWorkerStart } from "./independent_review.ts";
 import { normalizeForge, ProvenanceCollector, type ProvenanceStore } from "./provenance.ts";
