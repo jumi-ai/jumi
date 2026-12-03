@@ -215,11 +215,11 @@ export function validatePiStartupEnv(
     const isGo =
       profile.provider === WIRED_GO_PROVIDER &&
       profile.model === WIRED_GO_MODEL &&
-      (profile.sku ?? "").toLowerCase() === WIRED_GO_SKU;
+      (profile.sku ?? "").trim().toLowerCase() === WIRED_GO_SKU;
     const isGrok =
       profile.provider === WIRED_GROK_PROVIDER &&
       profile.model === WIRED_GROK_MODEL &&
-      (profile.effort ?? "").toLowerCase() === WIRED_GROK_EFFORT &&
+      (profile.effort ?? "").trim().toLowerCase() === WIRED_GROK_EFFORT &&
       profile.payer === WIRED_GROK_PAYER &&
       profile.fundingPool === WIRED_GROK_POOL &&
       profile.endpoint.replace(/\/+$/, "") === WIRED_GROK_ENDPOINT.replace(/\/+$/, "") &&
@@ -227,11 +227,12 @@ export function validatePiStartupEnv(
     const isSol =
       profile.provider === WIRED_SOL_PROVIDER &&
       profile.model === WIRED_SOL_MODEL &&
-      (profile.effort ?? "").toLowerCase() === WIRED_SOL_EFFORT &&
+      (profile.effort ?? "").trim().toLowerCase() === WIRED_SOL_EFFORT &&
       profile.payer === WIRED_SOL_PAYER &&
       profile.fundingPool === WIRED_SOL_POOL &&
       profile.endpoint.replace(/\/+$/, "") === WIRED_SOL_ENDPOINT.replace(/\/+$/, "") &&
-      (isPublicOnlyScopes(profile.scopes) || isPublicAndPrivateScopes(profile.scopes));
+      (isPublicOnlyScopes(profile.scopes) ||
+        (isPublicAndPrivateScopes(profile.scopes) && isPiPrivateEligiblePayer(profile.payer)));
     if (!isGo && !isGrok && !isSol) {
       throw new Error(
         `route not wired: ${JSON.stringify(name)} (provider ${JSON.stringify(profile.provider)}, ` +
