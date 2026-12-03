@@ -56,7 +56,7 @@ import {
   snapshotPiHopWorktree,
   startPiWorkerProvenanceSession,
 } from "./pi_jobs_provenance.ts";
-import { runPiParentGit } from "./pi_parent_git.ts";
+import { PI_PARENT_GIT_EXPECTED_ORIGIN_ENV, piParentGitEnsureOriginPin, runPiParentGit } from "./pi_parent_git.ts";
 import { guardAndPushPiWorkerBranch, settlePiClosedPrCheckoutSkip } from "./pi_pr_close.ts";
 import {
   checkPiHandoff,
@@ -1270,6 +1270,12 @@ export async function runPiWorkerJob(
       release = opts.seams?.prepareCheckout
         ? await opts.seams.prepareCheckout(workdir)
         : await preparePiWorkerCheckout(opts, workdir, log);
+      // Custom test seams clone a loopback remote without the parent-owned
+      // pin: capture the pristine `origin` URL before the session can
+      // rewrite it, so `origin` transports stay pinned (jumi#1143).
+      if (release && !release.env[PI_PARENT_GIT_EXPECTED_ORIGIN_ENV]) {
+        await piParentGitEnsureOriginPin(workdir, release.env);
+      }
     } catch (err) {
       const skipped = await settlePiClosedPrCheckoutSkip({ err, saveSkip: savePi, route: firstRoute, role });
       if (skipped) return skipped;

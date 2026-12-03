@@ -6,6 +6,7 @@ import { createAssistantMessageEventStream, createProvider } from "@earendil-wor
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import type { PiJobSeams } from "../src/pi_jobs.ts";
 import { PI_GO_MODEL_ID, PI_GO_PROVIDER_ID } from "../src/pi_opencode_go.ts";
+import { PI_PARENT_GIT_EXPECTED_ORIGIN_ENV } from "../src/pi_parent_git.ts";
 import type { PiProfileCatalog } from "../src/pi_profiles.ts";
 import type { IssueApi, ReviewApi } from "../src/ports.ts";
 import { PgReviewJobStore } from "../src/review_jobs.ts";
@@ -286,7 +287,11 @@ describePg("pi dispatch against real postgres", () => {
                 git(dir, ["checkout", "-qB", "jumi/issue-12-fix-the-thing", "origin/main"]);
                 return {
                   branch: "jumi/issue-12-fix-the-thing",
-                  env: { ...process.env, GIT_ALLOW_PROTOCOL: "file" },
+                  env: {
+                    ...process.env,
+                    GIT_ALLOW_PROTOCOL: "file",
+                    [PI_PARENT_GIT_EXPECTED_ORIGIN_ENV]: bare,
+                  },
                   cleanup: async () => undefined,
                 };
               },

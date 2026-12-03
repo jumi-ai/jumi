@@ -112,8 +112,42 @@ export function piParentGitReleaseEnv(base: Record<string, string | undefined>):
  */
 export const PI_PARENT_GIT_EXPECTED_ORIGIN_ENV = "JUMI_PI_EXPECTED_ORIGIN_URL";
 
+/**
+ * Capture the pristine `origin` URL into parent memory before the session runs.
+ * `preparePiWorkerCheckout` already pins the validated clone URL; custom test
+ * seams clone a loopback `bare` remote without a pin, so the parent records
+ * the checkout's current `remote.origin.url` here (before any agent write can
+ * hijack it) and later rewrites `origin` transports to that explicit URL.
+ * The read itself is `git config --get` with an alias guard: it never executes
+ * repository-configured programs.
+ */
+export async function piParentGitEnsureOriginPin(
+  workdir: string,
+  env: Record<string, string | undefined>
+): Promise<void> {
+  if (env[PI_PARENT_GIT_EXPECTED_ORIGIN_ENV]) return;
+  try {
+    const proc = Bun.spawn(["git", "--no-pager", "-c", "alias.config=", "config", "--get", "remote.origin.url"], {
+      cwd: workdir,
+      stdout: "pipe",
+      stderr: "pipe",
+      env: piParentGitReadOnlyEnv(),
+    });
+    const [stdout, , exitCode] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+    if (exitCode !== 0) return;
+    const url = stdout.trim();
+    if (url) env[PI_PARENT_GIT_EXPECTED_ORIGIN_ENV] = url;
+  } catch {
+    // Best-effort: without a pin the transport is refused (fail closed).
+  }
+}
+
 /** Trusted expected `origin` URL from the caller's env, if present. */
-export function piParentGitExpectedOrigin(env: Record<string, string | undefined>): string | undefined {
+function piParentGitExpectedOrigin(env: Record<string, string | undefined>): string | undefined {
   const raw = env[PI_PARENT_GIT_EXPECTED_ORIGIN_ENV];
   if (typeof raw !== "string") return undefined;
   const trimmed = raw.trim();
@@ -150,7 +184,7 @@ function piParentGitUsesOriginNickname(args: readonly string[]): boolean {
  * Only exact `origin` positionals are replaced; `origin/<branch>` tracking
  * refs and refspecs containing `origin` are left untouched.
  */
-export function piParentGitResolveTransportArgs(args: readonly string[], expectedOrigin: string): string[] {
+function piParentGitResolveTransportArgs(args: readonly string[], expectedOrigin: string): string[] {
   return args.map((arg) => (arg === "origin" ? expectedOrigin : arg));
 }
 
