@@ -39,6 +39,13 @@ export async function assertSolBearerPathOutsideSandbox(
       const { realpath } = await import("node:fs/promises");
       return realpath(p);
     });
+  const { isAbsolute } = await import("node:path");
+  if (!isAbsolute(raw)) {
+    throw new Error(
+      `${envKey} must be an absolute mount path (got ${JSON.stringify(raw)}); ` +
+        `relative paths resolve against the job cwd inside the Pi shell sandbox readable roots`
+    );
+  }
   let resolved: string;
   try {
     resolved = await realpathFn(raw);
@@ -51,6 +58,8 @@ export async function assertSolBearerPathOutsideSandbox(
       const base = raw.split("/").pop() ?? "";
       resolved = base ? join(parentReal, base) : parentReal;
     } catch {
+      // Fail closed: only absolute paths reach here (relative rejected
+      // above), so the lexical prefix check below still applies.
       resolved = raw;
     }
   }
