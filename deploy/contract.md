@@ -94,6 +94,7 @@ Notes (not keys): `JUMI_ROLE` is required (`router`, `engine`, or `control`; uns
 - `JUMI_PI_ALLOWED_ROUTES`
 - `JUMI_PI_PROFILES_FILE`
 - `JUMI_PI_WRITER_REVIEW_ROUTING`
+- `CHATGPT_OSS_ACCESS_FILE`
 
 #### required constraints
 - `Antigravity refused unless FORGE=github`
@@ -199,6 +200,7 @@ Notes (not keys): `JUMI_ROLE` is required (`router`, `engine`, or `control`; uns
 - `JUMI_PI_ALLOWED_ROUTES`
 - `JUMI_PI_PROFILES_FILE`
 - `JUMI_PI_WRITER_REVIEW_ROUTING`
+- `CHATGPT_OSS_ACCESS_FILE`
 
 #### required constraints
 - `Antigravity refused unless FORGE=github`
@@ -259,6 +261,10 @@ Notes (not keys): `JUMI_ROLE` is required (`router`, `engine`, or `control`; uns
 - `CONTROL_JOB_NAMESPACE`
 - `CONTROL_JOB_STARTUP_TIMEOUT_MS`
 - `CONTROL_DISPATCH_POLL_MS`
+- `CONTROL_SOL_GRANT_FILE`
+- `CONTROL_SOL_SECRET_NAME`
+- `CONTROL_SOL_SECRET_NAMESPACE`
+- `CHATGPT_OSS_TOKEN_URL_OVERRIDE`
 - `KUBERNETES_SERVICE_HOST`
 - `KUBERNETES_SERVICE_PORT`
 
@@ -284,6 +290,15 @@ Notes (not keys): `JUMI_ROLE` is required (`router`, `engine`, or `control`; uns
 - `/data`
 
 The Job template files (`CONTROL_ENGINE_JOB_TEMPLATE_FILE`, `CONTROL_WORKER_JOB_TEMPLATE_FILE`) are GitOps-mounted files (for example a ConfigMap at `/etc/jumi/job-engine.json`); the paths above stay configurable via env, so no extra fixed volume is listed.
+
+#### sol grant (Sign in with ChatGPT plan, Pi Sol)
+
+`control` owns the Sign in with ChatGPT (OSS) plan grant for the Sol route next to the Codex grant and independent of it. A failure in either grant never affects the other; the Codex grant's behavior and Secret are unchanged.
+
+- Control-side keys: `CONTROL_SOL_GRANT_FILE` (durable JSON credential record: issued `client_id`, tokens, `ext_agent_host_id`; defaults to `$HOME/.chatgpt-oss/grant.json` on the retained `/data` volume), `CONTROL_SOL_SECRET_NAME` (deployment-named Secret holding the published bearer; unset keeps Sol disabled), `CONTROL_SOL_SECRET_NAMESPACE` (defaults to `CONTROL_SECRET_NAMESPACE`), and `CHATGPT_OSS_TOKEN_URL_OVERRIDE` (keyless-CI loopback only; production uses `https://auth.openai.com/api/accounts/oauth/token`). A deployment without the Sol grant (missing file or unset Secret name) starts and behaves exactly as today: every Sol tick returns disabled and never POSTs.
+- Operator import step (after a release, no real login or spend in CI): complete OAuth locally in a browser, transfer the credential record (issued `client_id`, validated identity, tokens, `ext_agent_host_id`, granted scopes including `chatgpt.tokens.use.direct`) onto the retained volume at `CONTROL_SOL_GRANT_FILE` (`0600`, one grant per ordinal, never a shared token store), and set `CONTROL_SOL_SECRET_NAME` plus RBAC for that Secret. `control` owns later refreshes; the record, endpoint, and error classes follow `src/pi_chatgpt.ts`, and refreshes present the issued `client_id`, never `dynamic_agent_client`.
+- Refresh, persist, publish: `control` refreshes at half the observed access-token lifetime (1h access, 30d rotating refresh per the token reference), persists the rotated pair atomically and durably (sibling + fsync + rename + re-read) before publishing, and publishes the access token as plain text (`access_token` data key plus trailing newline, the format `resolvePiSolBearer` consumes: trim plus first whitespace-delimited token, `*_FILE` re-read wins over env). Publishing refuses any document carrying a refresh token or client registration data. At most one refresh is in flight; a refused or revoked grant latches, is never re-POSTed, and leaves the last published token to expire so jobs fail as auth failure and hop.
+- Job mount requirement: Jobs mount the published Secret at `CHATGPT_OSS_ACCESS_FILE`. The mount path must sit outside every root the Pi shell sandbox policy grants read access (checkout, scratch, and system read paths from `reviewShellSandboxRules` in `src/review_sandbox.ts`, never a second hand-kept list). Pi-mode startup `realpath`s the env path (Secret mounts are symlinks) and refuses a sandbox-readable path; Jobs hold only this bearer file, never the refresh token, grant record, or token-endpoint capability.
 
 #### dispatch (one-shot Jobs, `#359`)
 
@@ -368,6 +383,7 @@ One-shot Job per ledger row (`#359` creates the Jobs, `#361` replaces the unassi
 - `JUMI_PI_ALLOWED_ROUTES`
 - `JUMI_PI_PROFILES_FILE`
 - `JUMI_PI_WRITER_REVIEW_ROUTING`
+- `CHATGPT_OSS_ACCESS_FILE`
 
 #### required constraints
 - `Antigravity refused unless FORGE=github`
@@ -394,14 +410,14 @@ One-shot Job per ledger row (`#359` creates the Jobs, `#361` replaces the unassi
 - `/gradle-seed`
 - `/cache`
 
-`HOME` is an emptyDir (empty `HOME`, no xAI or Antigravity grant adoption). Each Job clones full history into its own emptyDir. `/data` is not mounted. `/gradle-seed` is the read-only Gradle seed mounted only when `GRADLE_SEED_HOME` is set; without it the job runs cold. `/cache` is the optional shared tool-cache root mounted only when `JUMI_CACHE_DIR` is set (for example `JUMI_CACHE_DIR=/cache`); without it the job keeps per-pod caches under `$WORKDIR`. Worker children get an effective `HOME` that is writable (`$HOME` probed, `$WORKDIR/.home` fallback) and `-Duser.home` on it, with per-repository caches under `<JUMI_CACHE_DIR>/<owner>/<repo>/` when set.
+`HOME` is an emptyDir (empty `HOME`, no xAI or Antigravity grant adoption). Each Job clones full history into its own emptyDir. `/data` is not mounted. When the Sol plan route is enabled, GitOps mounts the `CONTROL_SOL_SECRET_NAME` Secret (plain-text `access_token`) at `CHATGPT_OSS_ACCESS_FILE`, outside the Pi shell sandbox readable roots (see the control Sol grant section); Jobs hold only that bearer file, never the refresh token, grant record, or token endpoint. `/gradle-seed` is the read-only Gradle seed mounted only when `GRADLE_SEED_HOME` is set; without it the job runs cold. `/cache` is the optional shared tool-cache root mounted only when `JUMI_CACHE_DIR` is set (for example `JUMI_CACHE_DIR=/cache`); without it the job keeps per-pod caches under `$WORKDIR`. Worker children get an effective `HOME` that is writable (`$HOME` probed, `$WORKDIR/.home` fallback) and `-Duser.home` on it, with per-repository caches under `<JUMI_CACHE_DIR>/<owner>/<repo>/` when set.
 
 ## Metrics
 
 No new env, ports, or volumes. `GET /metrics` sources:
 
 - Router: `jumi_review_jobs*`, `jumi_webhooks_total`, plus ledger-backed `ai_tokens_total`, `ai_tokens`, `ai_sessions`, `jumi_jobs_completed_total`, `jumi_jobs_reclaimed_total{kind,reason}`, `jumi_jobs_reclaimed_leased_seconds_total{kind,reason}`, `jumi_job_duration_seconds_*`, `jumi_opencode_exits_total`, `jumi_opencode_runner_exits_total{kind,runner,outcome}`, and `jumi_opencode_runner_quota_reset_seconds{runner}` (from `jumi_run_usage` per-run rows, terminal `review_jobs` rows, and `jumi_job_reclaims` reclaim rows). Scrape the router for these names.
-- Control: `codex_access_token_seconds_remaining`, `codex_access_token_lifetime_seconds`, `codex_last_refresh_timestamp_seconds`, `codex_login_dead`, `codex_publish_failures_total`, `codex_last_publish_timestamp_seconds`, plus dispatch `jumi_dispatch_jobs_created_total`, `jumi_dispatch_active_jobs{role}`, `jumi_dispatch_never_started_total{role}`, and `jumi_dispatch_errors_total{role,op}`, so a stopped dispatcher is told apart from an idle queue. Alerts use the remaining fraction, not fixed days.
+- Control: `codex_access_token_seconds_remaining`, `codex_access_token_lifetime_seconds`, `codex_last_refresh_timestamp_seconds`, `codex_login_dead`, `codex_publish_failures_total`, `codex_last_publish_timestamp_seconds`, `sol_access_token_seconds_remaining`, `sol_access_token_lifetime_seconds`, `sol_last_refresh_timestamp_seconds`, `sol_login_dead`, `sol_publish_failures_total`, `sol_last_publish_timestamp_seconds`, plus dispatch `jumi_dispatch_jobs_created_total`, `jumi_dispatch_active_jobs{role}`, `jumi_dispatch_never_started_total{role}`, and `jumi_dispatch_errors_total{role,op}`, so a stopped dispatcher is told apart from an idle queue. Alerts use the remaining fraction, not fixed days.
 - Engine/worker: exporter-health gauges only (`ai_token_exporter_*`, `ai_trace_exporter_errors`, `ai_quota_db_schema_errors`). They must not export the same counter names or totals double.
 
 ## BREAKING

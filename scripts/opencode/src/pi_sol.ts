@@ -87,6 +87,66 @@ export const PI_SOL_KEY_FILE_ENV = "CHATGPT_OSS_ACCESS_FILE" as const;
 /** Optional expiry (ms since epoch) the parent sets beside the bearer. */
 export const PI_SOL_EXPIRES_AT_ENV = "CHATGPT_OSS_EXPIRES_AT_MS" as const;
 
+/**
+ * Pi-mode startup guard for the mounted Sol bearer file.
+ *
+ * Jobs mount the published Secret at a path the Pi shell sandbox cannot
+ * read. The env value is `realpath`ed first (Kubernetes Secret mounts are
+ * symlinks), then refused when it falls under any root the shell sandbox
+ * policy grants read access. The root set is derived from the policy
+ * itself (`reviewShellSandboxRules`), never a second hand-kept list.
+ *
+ * Returns the resolved path, or undefined when no file is configured.
+ * Throws naming the variable when the path is sandbox-readable.
+ */
+export async function assertSolBearerFileOutsideSandbox(
+  env: Record<string, string | undefined> = process.env,
+  opts: {
+    workdir?: string;
+    scratchDir?: string;
+    gitDirs?: readonly string[];
+    realpath?: (path: string) => Promise<string>;
+  } = {}
+): Promise<string | undefined> {
+  const raw = env[PI_SOL_KEY_FILE_ENV]?.trim();
+  if (!raw) return undefined;
+  const { reviewShellSandboxRules } = await import("./review_sandbox.ts");
+  const { childScratchDir } = await import("./engine_scratch.ts");
+  const workdir = opts.workdir ?? env.WORKDIR?.trim() ?? "/work";
+  const scratchDir = opts.scratchDir ?? childScratchDir(workdir);
+  const rules = reviewShellSandboxRules({ workdir, scratchDir, gitDirs: [...(opts.gitDirs ?? [])] });
+  const roots = [...rules.readWrite, ...rules.readOnly, ...rules.devices];
+  const realpathFn =
+    opts.realpath ??
+    (async (p: string) => {
+      const { realpath } = await import("node:fs/promises");
+      return realpath(p);
+    });
+  let resolved: string;
+  try {
+    resolved = await realpathFn(raw);
+  } catch {
+    // Missing file: resolve the nearest existing parent so a not-yet-mounted
+    // path is still checked against the sandbox roots lexically.
+    try {
+      const { dirname, join } = await import("node:path");
+      const parentReal = await realpathFn(dirname(raw));
+      const base = raw.split("/").pop() ?? "";
+      resolved = base ? join(parentReal, base) : parentReal;
+    } catch {
+      resolved = raw;
+    }
+  }
+  const under = (root: string): boolean => resolved === root || resolved.startsWith(`${root}/`);
+  if (roots.some(under)) {
+    throw new Error(
+      `${PI_SOL_KEY_FILE_ENV} must mount outside the Pi shell sandbox readable roots (${resolved}); ` +
+        `move the Secret mount outside the checkout, scratch, and system read paths`
+    );
+  }
+  return resolved;
+}
+
 /** Pi profile for this route. The allowlist still gates selection. */
 export function piSolProfileDefinition(): {
   provider: string;
@@ -171,7 +231,7 @@ function effortOf(value: unknown): string | undefined {
 function reasoningHasEffort(value: unknown): boolean {
   if (typeof value === "string") return value.trim() !== "";
   if (value !== null && typeof value === "object") {
-    return effortOf((value as Record<string, unknown>)["effort"]) !== undefined;
+    return effortOf((value as Record<string, unknown>).effort) !== undefined;
   }
   return false;
 }
@@ -211,7 +271,7 @@ export function assertPiSolRequest(
     // (`{ effort: "high" }`); a present object effort other than `high`
     // must throw here, since `effortOf` only reads the string shorthand.
     if (raw !== null && typeof raw === "object") {
-      const inner = effortOf((raw as Record<string, unknown>)["effort"]);
+      const inner = effortOf((raw as Record<string, unknown>).effort);
       if (inner !== undefined && inner.toLowerCase() !== PI_SOL_EFFORT) {
         throw new PiRouteDeniedError(
           "Pi/Sol-6.2-high",
@@ -221,13 +281,13 @@ export function assertPiSolRequest(
     }
   }
   if (payload !== undefined) {
-    const payloadModel = (payload as Record<string, unknown>)["model"];
+    const payloadModel = (payload as Record<string, unknown>).model;
     if (typeof payloadModel === "string" && payloadModel !== PI_SOL_MODEL) {
       throw new PiRouteDeniedError("Pi/Sol-6.2-high", `Sol payload model must be ${PI_SOL_MODEL}, got ${payloadModel}`);
     }
-    const reasoning = (payload as Record<string, unknown>)["reasoning"];
+    const reasoning = (payload as Record<string, unknown>).reasoning;
     if (reasoning !== undefined && reasoning !== null && typeof reasoning === "object") {
-      const effort = effortOf((reasoning as Record<string, unknown>)["effort"]);
+      const effort = effortOf((reasoning as Record<string, unknown>).effort);
       if (effort !== undefined && effort.toLowerCase() !== PI_SOL_EFFORT) {
         throw new PiRouteDeniedError(
           "Pi/Sol-6.2-high",
@@ -260,14 +320,14 @@ export function withPiSolTransport<TStreams>(streams: TStreams): TStreams {
     return async (model: unknown, context: unknown, options?: Record<string, unknown>) => {
       assertPiSolRequest(model, options);
       const current: Record<string, unknown> = { ...(options ?? {}) };
-      if (effortOf(current["reasoningEffort"]) === undefined) current["reasoningEffort"] = PI_SOL_EFFORT;
-      if (!reasoningHasEffort(current["reasoning"])) current["reasoning"] = PI_SOL_EFFORT;
-      if (effortOf(current["thinkingLevel"]) === undefined) current["thinkingLevel"] = PI_SOL_EFFORT;
-      if (effortOf(current["effort"]) === undefined) current["effort"] = PI_SOL_EFFORT;
-      const prevOnPayload = current["onPayload"] as
+      if (effortOf(current.reasoningEffort) === undefined) current.reasoningEffort = PI_SOL_EFFORT;
+      if (!reasoningHasEffort(current.reasoning)) current.reasoning = PI_SOL_EFFORT;
+      if (effortOf(current.thinkingLevel) === undefined) current.thinkingLevel = PI_SOL_EFFORT;
+      if (effortOf(current.effort) === undefined) current.effort = PI_SOL_EFFORT;
+      const prevOnPayload = current.onPayload as
         | ((params: Record<string, unknown>, model: unknown) => unknown)
         | undefined;
-      current["onPayload"] = (params: Record<string, unknown>, payloadModel: unknown) => {
+      current.onPayload = (params: Record<string, unknown>, payloadModel: unknown) => {
         assertPiSolRequest(payloadModel ?? model, current, params);
         if (prevOnPayload) return prevOnPayload(params, payloadModel);
         return undefined;
@@ -356,8 +416,21 @@ export async function createPiSolSessionDeps(opts: {
   readFile?: (path: string) => string;
   sessionId?: string;
   nowMs?: () => number;
+  workdir?: string;
+  scratchDir?: string;
+  gitDirs?: readonly string[];
+  realpath?: (path: string) => Promise<string>;
 }): Promise<PiSolSessionDeps> {
   const env = opts.env ?? process.env;
+  // Fail closed when the mounted bearer file is sandbox-readable: the Pi
+  // shell sandbox must not reach the Secret mount. Realpaths the env path
+  // (Secret mounts are symlinks) against the shell policy roots.
+  await assertSolBearerFileOutsideSandbox(env, {
+    ...(opts.workdir ? { workdir: opts.workdir } : {}),
+    ...(opts.scratchDir ? { scratchDir: opts.scratchDir } : {}),
+    ...(opts.gitDirs ? { gitDirs: opts.gitDirs } : {}),
+    ...(opts.realpath ? { realpath: opts.realpath } : {}),
+  });
   const resolved = resolvePiSolBearer(env, opts.readFile);
   if (!resolved.bearer) {
     throw new Error(piSolMissingKeyMessage(resolved.filePath, resolved.fileError));
