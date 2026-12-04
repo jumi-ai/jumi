@@ -50,9 +50,11 @@ import {
   piAdapterAuthExpired,
   piAdapterCancelled,
   piAdapterDenied,
+  piAdapterPolicy,
   piAdapterProviderFailure,
   piAdapterQuota,
 } from "./pi_profiles.ts";
+import { isPolicyRefusalText } from "./policy_refusal.ts";
 
 /** Canonical doc for this route. */
 export const PI_CHATGPT_DOC = "https://developers.openai.com/siwc/token-sharing-open-source" as const;
@@ -354,6 +356,7 @@ export function classifyChatGptError(message: string | null | undefined): PiAdap
   if (CHATGPT_AUTH_RE.test(text)) return "auth-expired";
   if (CHATGPT_DENIED_RE.test(text)) return "denied";
   if (CHATGPT_QUOTA_RE.test(text)) return "quota";
+  if (isPolicyRefusalText(text)) return "policy";
   return "provider-failure";
 }
 
@@ -372,6 +375,8 @@ export function chatGptResultFromError(message: string, opts: { requestId?: stri
       const resetting = /subscription_sharing_usage_unavailable|subscription_sharing_user_unavailable/i.test(message);
       return piAdapterQuota(suffixed, { resetting });
     }
+    case "policy":
+      return piAdapterPolicy(suffixed);
     default: {
       const retryable = CHATGPT_TRANSIENT_RE.test(message);
       return piAdapterProviderFailure(suffixed, retryable);

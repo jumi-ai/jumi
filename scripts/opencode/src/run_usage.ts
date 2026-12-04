@@ -88,9 +88,9 @@ CREATE INDEX IF NOT EXISTS jumi_run_usage_attempt
 
 -- Pre-upgrade rows were written before runner_outcome existed and defaulted to
 -- 'incomplete'. Backfill from the exit class they already carry, which holds
--- exactly the outcome set minus provider_down (both writers use
--- classifyOpenCodeExit / classifyThrown). Provider outages stay 'incomplete':
--- they are unknowable for history and match the legacy series.
+-- exactly the outcome set minus provider_down/policy (both writers use
+-- classifyOpenCodeExit / classifyThrown). Provider outages and policy refusals
+-- stay 'incomplete': they are unknowable for history and match the legacy series.
 UPDATE jumi_run_usage
   SET runner_outcome = exit_class
   WHERE runner_outcome = 'incomplete'
@@ -119,7 +119,7 @@ export interface NewRunUsageRow {
   tokensReasoning: number;
   sessions: number;
   exitClass: OpenCodeExitClass;
-  /** Per-runner outcome: the exit class, with provider outages split out as `provider_down`. */
+  /** Per-runner outcome: the exit class, with provider outages split out as `provider_down` and policy refusals as `policy`. */
   runnerOutcome: RunnerExitOutcome;
   /** Last quota reset the provider stated for this run, if any. */
   quotaResetAt: Date | null;

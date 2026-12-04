@@ -117,9 +117,11 @@ export function resolvePiHopResetAtMs(result: PiAdapterResult, nowMs: number = D
 }
 
 function isAllowedOutcomeForHop(kind: PiAdapterKind, retryable: boolean | undefined): boolean {
-  // Hop only on capacity/transport problems that a different pool could fix.
+  // Hop on capacity/transport problems a different pool could fix, and on
+  // provider safety/policy refusals (about this prompt, not the pool).
   // Auth, denial, cancellation, and terminal stamps never hop.
   if (kind === "quota") return true;
+  if (kind === "policy") return true;
   if (kind === "provider-failure") return retryable === true;
   return false;
 }
@@ -299,6 +301,22 @@ export async function runPiHop(request: PiHopRequest): Promise<PiHopResult> {
         attempts,
         exhaustedPools: [...exhaustedPools],
         reason: "refused:denied",
+      };
+    }
+    if (kind === "policy") {
+      // Provider safety/content-policy refusal is about this prompt, not the
+      // pool: hop from scratch to the next route. Unlike quota the pool is
+      // not exhausted and no reset is recorded; unlike denial the terminal
+      // failure fails (does not skip) with the provider's refusal wording.
+      if (index + 1 < names.length) continue;
+      return {
+        status: "failed",
+        route,
+        result,
+        stamp,
+        attempts,
+        exhaustedPools: [...exhaustedPools],
+        reason: "failed:policy",
       };
     }
     // provider-failure: hop only when retryable (transient 5xx/529); a

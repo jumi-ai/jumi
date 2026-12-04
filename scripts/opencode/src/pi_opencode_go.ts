@@ -64,10 +64,12 @@ import {
   piAdapterAuthExpired,
   piAdapterCancelled,
   piAdapterDenied,
+  piAdapterPolicy,
   piAdapterProviderFailure,
   piAdapterQuota,
   selectPiRoute,
 } from "./pi_profiles.ts";
+import { isPolicyRefusalText } from "./policy_refusal.ts";
 
 /** Pi provider id for Go. Covered models bill the Go subscription pool. */
 export const PI_GO_PROVIDER_ID = "opencode-go" as const;
@@ -387,6 +389,8 @@ export function toPiGoAdapterResult(
       return { ...piAdapterCancelled(message), ...withUsage };
     case "denied":
       return { ...piAdapterDenied(message), ...withUsage };
+    case "policy":
+      return { ...piAdapterPolicy(message), ...withUsage };
     default:
       return { ...piAdapterProviderFailure(message), ...withUsage };
   }
@@ -449,6 +453,7 @@ export async function postPiGoChatCompletion(input: PiGoChatCompletionInput): Pr
   const message = `Go request failed (${response.status}): ${text || response.statusText}`.slice(0, 2000);
   if (response.status === 401) return toPiGoAdapterResult(`API Error: 401 Unauthorized: ${text}`);
   if (response.status === 403 && PI_GO_ENTITLEMENT_RE.test(text)) return toPiGoAdapterResult(text);
+  if (isPolicyRefusalText(text)) return piAdapterPolicy(message);
   if (response.status === 429 || /rate-limited|rate limited|Go limit reached|usage limit/i.test(text)) {
     // Single-shot HTTP inference keeps its explicit status contract: an
     // HTTP 429 here is a quota refusal with the stated `Retry-After` (the

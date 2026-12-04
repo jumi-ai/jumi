@@ -1,6 +1,7 @@
 import type { EngineResult } from "./engine.ts";
 import { resolveQuotaResetAtMs } from "./engine.ts";
 import { looksLikeProviderUnavailable } from "./infra.ts";
+import { isPolicyRefusalText } from "./policy_refusal.ts";
 import type { JobKind } from "./review_jobs.ts";
 import { renderTokenExporterHealth, renderTokenMetrics } from "./token_metrics.ts";
 
@@ -37,10 +38,11 @@ export type OpenCodeExitClass = (typeof OPENCODE_EXIT_CLASSES)[number];
 /**
  * Per-runner outcome values: the `OpenCodeExitClass` set plus
  * `provider_down` for runs that died on a provider outage (5xx, overloaded,
- * unknown model). The legacy `jumi_opencode_exits_total` keeps counting those
- * as `incomplete`; only the per-runner series splits them out.
+ * unknown model) and `policy` for provider safety/content-policy refusals.
+ * The legacy `jumi_opencode_exits_total` keeps counting those as
+ * `incomplete`; only the per-runner series splits them out.
  */
-export const RUNNER_EXIT_OUTCOMES = [...OPENCODE_EXIT_CLASSES, "provider_down"] as const;
+export const RUNNER_EXIT_OUTCOMES = [...OPENCODE_EXIT_CLASSES, "provider_down", "policy"] as const;
 export type RunnerExitOutcome = (typeof RUNNER_EXIT_OUTCOMES)[number];
 
 export const RUN_KINDS: readonly JobKind[] = ["review", "implement", "follow-up", "conflict"];
@@ -155,6 +157,7 @@ export function classifyRunnerOutcome(result: {
   if (result.auth === true && result.quota == null) return "auth";
   if (result.quota != null) return "quota";
   if (result.status === "ok") return "ok";
+  if (result.status === "exit" && isPolicyRefusalText(result.message ?? "")) return "policy";
   if (result.status === "exit" && looksLikeProviderUnavailable(result.message ?? "")) return "provider_down";
   return "incomplete";
 }
@@ -166,6 +169,7 @@ export function classifyThrownRunnerOutcome(err: unknown): RunnerExitOutcome {
     if (failure.quota === "resetting" || failure.quota === "hard") return "quota";
     if (failure.auth === true) return "auth";
     if (failure.infra === true) return "infra";
+    if (typeof failure.message === "string" && isPolicyRefusalText(failure.message)) return "policy";
     if (typeof failure.message === "string" && looksLikeProviderUnavailable(failure.message)) return "provider_down";
   }
   return "incomplete";

@@ -30,6 +30,7 @@ const PI_ATTEMPT_OUTCOMES: readonly PiAttemptOutcome[] = [
   "cancelled",
   "provider-failure",
   "denied",
+  "policy",
 ];
 
 /**
