@@ -13,7 +13,15 @@ import {
   resolveQuotaResetAtMs,
 } from "./engine.ts";
 import { looksLikeProviderUnavailable } from "./infra.ts";
-import { isPolicyRefusalText } from "./policy_refusal.ts";
+import {
+  isPolicyOnlyHopError,
+  isPolicyOnlyHopResult,
+  isPolicyRefusalError,
+  isPolicyRefusalResult,
+  isPolicyRefusalText,
+  markPolicyRefusalError,
+  markPolicyRefusalResult,
+} from "./policy_refusal.ts";
 import { isCreditBalanceText, isQuotaError, isQuotaText } from "./quota.ts";
 import { withLedgerRunUsage } from "./run_usage.ts";
 import {
@@ -139,49 +147,6 @@ export function isProviderUnavailableResult(result: EngineResult): boolean {
   if (result.auth === true) return false;
   if (result.exitCode === 143) return false;
   return looksLikeProviderUnavailable(result.message ?? "");
-}
-
-/** Provider safety/content-policy refusal in an exit result. Same guards as
- * provider-unavailable: only a non-infra, non-auth, non-143 exit counts, and
- * only the provider's refusal wording in `message` (never agent `stdout`). */
-function isPolicyRefusalResult(result: EngineResult): boolean {
-  if (result.status !== "exit") return false;
-  if (result.infra === true) return false;
-  if (result.auth === true) return false;
-  if (result.exitCode === 143) return false;
-  if (result.quota != null) return false;
-  return isPolicyRefusalText(result.message ?? "");
-}
-
-/** Provider safety/content-policy refusal in a thrown runner failure. */
-function isPolicyRefusalError(err: unknown): boolean {
-  if (!(err instanceof EngineFailedError)) return false;
-  if (err.infra) return false;
-  if (err.auth) return false;
-  if (err.quota != null) return false;
-  return isPolicyRefusalText(err.message ?? "");
-}
-
-/** Prefix naming the cause for a terminal policy refusal, preserving detail. */
-function withPolicyRefusalPrefix(message: string): string {
-  if (/provider policy refusal/i.test(message)) return message;
-  return `provider policy refusal: ${message}`;
-}
-
-function markPolicyRefusalResult(result: EngineResult): EngineResult {
-  return { ...result, message: withPolicyRefusalPrefix(result.message ?? "engine exit") };
-}
-
-function markPolicyRefusalError(err: unknown): unknown {
-  if (err instanceof EngineFailedError) {
-    err.message = withPolicyRefusalPrefix(err.message);
-    return err;
-  }
-  if (err instanceof Error) {
-    err.message = withPolicyRefusalPrefix(err.message);
-    return err;
-  }
-  return err;
 }
 
 export function openCodeSessionDbPath(workdir: string): string {
@@ -697,16 +662,10 @@ export function withEngineChain(engine: Engine, hop: EngineChainOptions): Engine
         attachRunner(err, runnerStamp(current), index);
         noteCooldown(hop, current, { err });
         if (!next || !shouldHopQuotaError(err, opts, current, next)) {
-          if (
-            isPolicyRefusalError(err) &&
-            next &&
-            !opts.continueSession &&
-            !opts.abortSignal?.aborted &&
-            !isAbortError(err)
-          ) {
+          if (isPolicyOnlyHopError(err, opts, next !== undefined)) {
             if (await leaseAllowsHop(hop, opts.timeoutMs)) {
               await maybeExcludeCleanHop(index, runners, opts.workdir, logForHop);
-              await beginHop(hop, opts, current, next, "policy", null);
+              await beginHop(hop, opts, current, next!, "policy", null);
               index++;
             } else {
               markPolicyRefusalError(err);
@@ -732,8 +691,7 @@ export function withEngineChain(engine: Engine, hop: EngineChainOptions): Engine
       if (result) {
         if (result.status === "ok") clearCooldown(hop, current);
         else noteCooldown(hop, current, { result });
-        const policyHop = isPolicyRefusalResult(result) && next && !opts.continueSession && !opts.abortSignal?.aborted;
-        if (policyHop) {
+        if (isPolicyOnlyHopResult(result, opts, next !== undefined)) {
           if (!(await leaseAllowsHop(hop, opts.timeoutMs))) {
             settleQuotaSigterm(opts, result, false, current.name);
             return attachNarrowed(refuseQuotaHop(markPolicyRefusalResult(result), current, next), index, runners);
