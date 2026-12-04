@@ -18,6 +18,7 @@ import {
   withModelHop,
 } from "../src/fallback.ts";
 import { QUOTA_MESSAGE } from "../src/quota.ts";
+import { RunnerCooldownStore } from "../src/runner_cooldown.ts";
 import { resetXaiAuthStateForTests } from "../src/xai_auth.ts";
 
 // `runOpenCode` now owns the provider auth file under HOME before it spawns.
@@ -1544,5 +1545,102 @@ describe("opencode_hop cause fields", () => {
     } finally {
       resetControlMetricsForTests();
     }
+  });
+});
+
+describe("provider policy refusal hop (jumi#1150)", () => {
+  const codex = { name: "codex", type: "codex" as const, model: "gpt-6.2-sol", effort: "high" as const };
+  const claude = { name: "claude", type: "claude" as const, model: "claude-opus-5-5", effort: "high" as const };
+  const refusal =
+    "codex exited with code 1:\nThis content was flagged for possible cybersecurity risk. " +
+    "If this seems wrong, try rephrasing your request. If you're doing authorized security work " +
+    "that requires more cyber permissive safeguards, apply for Daybreak access.";
+
+  test("thrown refusal hops to the next runner, keeps both contributors, and cools nothing", async () => {
+    const logs: string[] = [];
+    const cooldowns = new RunnerCooldownStore();
+    const calls: string[] = [];
+    const engine: Engine = async (opts) => {
+      calls.push(`${opts.type}:${opts.model}`);
+      if (opts.type === "codex") throw new EngineFailedError(refusal, false);
+      return { status: "ok", exitCode: 0, stdout: "done" };
+    };
+    const result = await withEngineChain(engine, {
+      chain: [codex, claude],
+      logger: (message) => logs.push(message),
+      runnerCooldowns: cooldowns,
+    })({ model: codex.model, workdir: "/tmp" });
+    expect(result.status).toBe("ok");
+    expect(calls).toEqual([`codex:${codex.model}`, `claude:${claude.model}`]);
+    expect(result.runner).toEqual({ type: "claude", model: claude.model, effort: "high" });
+    expect(result.contributors?.map((entry) => entry.type)).toEqual(["codex", "claude"]);
+    const hop = logs.find((entry) => entry.includes("event=opencode_hop"));
+    expect(hop).toBeDefined();
+    expect(hop).toContain("class=policy");
+    expect(hop).toContain("from_runner=codex");
+    expect(hop).toContain("to_runner=claude");
+    expect(hop).toContain("reset_at=null");
+    expect(cooldowns.size()).toBe(0);
+    expect(cooldowns.isCooled("codex", Date.now())).toBe(false);
+  });
+
+  test("exit-result refusal hops to the next runner with class=policy and no cooldown", async () => {
+    const logs: string[] = [];
+    const cooldowns = new RunnerCooldownStore();
+    const models: string[] = [];
+    const engine: Engine = async (opts) => {
+      models.push(opts.model);
+      if (opts.model === codex.model) return { status: "exit", exitCode: 1, message: refusal };
+      return { status: "ok", exitCode: 0, stdout: "done" };
+    };
+    const result = await withEngineChain(engine, {
+      chain: [codex, claude],
+      logger: (message) => logs.push(message),
+      runnerCooldowns: cooldowns,
+    })({ model: codex.model, workdir: "/tmp" });
+    expect(result.status).toBe("ok");
+    expect(models).toEqual([codex.model, claude.model]);
+    expect(result.contributors?.map((entry) => entry.type)).toEqual(["codex", "claude"]);
+    const hop = logs.find((entry) => entry.includes("event=opencode_hop"));
+    expect(hop).toContain("class=policy");
+    expect(cooldowns.size()).toBe(0);
+  });
+
+  test("unrelated exit text never hops", async () => {
+    const logs: string[] = [];
+    const cooldowns = new RunnerCooldownStore();
+    const models: string[] = [];
+    const failure: EngineResult = { status: "exit", exitCode: 1, message: "codex exited with code 1:\nboom" };
+    const engine: Engine = async (opts) => {
+      models.push(opts.model);
+      return failure;
+    };
+    const result = await withEngineChain(engine, {
+      chain: [codex, claude],
+      logger: (message) => logs.push(message),
+      runnerCooldowns: cooldowns,
+    })({ model: codex.model, workdir: "/tmp" });
+    expect(result).toMatchObject(failure);
+    expect(models).toEqual([codex.model]);
+    expect(logs.some((entry) => entry.includes("event=opencode_hop"))).toBe(false);
+  });
+
+  test("refusal on the last runner fails closed with the cause named and no cooldown", async () => {
+    const cooldowns = new RunnerCooldownStore();
+    const models: string[] = [];
+    const engine: Engine = async (opts) => {
+      models.push(opts.model);
+      return { status: "exit", exitCode: 1, message: refusal };
+    };
+    const result = await withEngineChain(engine, { chain: [codex], runnerCooldowns: cooldowns })({
+      model: codex.model,
+      workdir: "/tmp",
+    });
+    expect(models).toEqual([codex.model]);
+    expect(result.status).toBe("exit");
+    expect(result.message).toContain("provider policy refusal:");
+    expect(result.message).toContain("cybersecurity risk");
+    expect(cooldowns.size()).toBe(0);
+    expect(cooldowns.isCooled("codex", Date.now())).toBe(false);
   });
 });
