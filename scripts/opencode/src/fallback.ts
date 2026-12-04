@@ -144,7 +144,7 @@ export function isProviderUnavailableResult(result: EngineResult): boolean {
 /** Provider safety/content-policy refusal in an exit result. Same guards as
  * provider-unavailable: only a non-infra, non-auth, non-143 exit counts, and
  * only the provider's refusal wording in `message` (never agent `stdout`). */
-export function isPolicyRefusalResult(result: EngineResult): boolean {
+function isPolicyRefusalResult(result: EngineResult): boolean {
   if (result.status !== "exit") return false;
   if (result.infra === true) return false;
   if (result.auth === true) return false;
@@ -154,7 +154,7 @@ export function isPolicyRefusalResult(result: EngineResult): boolean {
 }
 
 /** Provider safety/content-policy refusal in a thrown runner failure. */
-export function isPolicyRefusalError(err: unknown): boolean {
+function isPolicyRefusalError(err: unknown): boolean {
   if (!(err instanceof EngineFailedError)) return false;
   if (err.infra) return false;
   if (err.auth) return false;
@@ -163,16 +163,16 @@ export function isPolicyRefusalError(err: unknown): boolean {
 }
 
 /** Prefix naming the cause for a terminal policy refusal, preserving detail. */
-export function withPolicyRefusalPrefix(message: string): string {
+function withPolicyRefusalPrefix(message: string): string {
   if (/provider policy refusal/i.test(message)) return message;
   return `provider policy refusal: ${message}`;
 }
 
-export function markPolicyRefusalResult(result: EngineResult): EngineResult {
+function markPolicyRefusalResult(result: EngineResult): EngineResult {
   return { ...result, message: withPolicyRefusalPrefix(result.message ?? "engine exit") };
 }
 
-export function markPolicyRefusalError(err: unknown): unknown {
+function markPolicyRefusalError(err: unknown): unknown {
   if (err instanceof EngineFailedError) {
     err.message = withPolicyRefusalPrefix(err.message);
     return err;
