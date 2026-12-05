@@ -2,23 +2,35 @@ import { afterAll, beforeAll, beforeEach, expect, test } from "bun:test";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { CI_LOOKUP_BACKOFF_MS, CI_LOOKUP_BUDGET_MS, CI_LOOKUP_FAILED_REASON, encodeCiLookupMarker } from "../src/ci.ts";
+import {
+  CI_LOOKUP_BACKOFF_MS,
+  CI_LOOKUP_BUDGET_MS,
+  CI_LOOKUP_FAILED_REASON,
+  encodeCiAbsentWait,
+  encodeCiLookupMarker,
+  encodeCiPendingWait,
+} from "../src/ci.ts";
 import { EngineFailedError } from "../src/engine.ts";
-import { decideQuotaRetry, QUOTA_MESSAGE, QuotaWaitError } from "../src/quota.ts";
+import { encodeInfraMarker } from "../src/infra.ts";
+import { decideQuotaRetry, encodeQuotaWaitMarker, QUOTA_MESSAGE, QuotaWaitError } from "../src/quota.ts";
 import type { ReviewApi } from "../src/review.ts";
+import { encodeConflictWait } from "../src/review_conflict.ts";
 import {
   assertLedgerSchema,
   isReclaimOwner,
+  isRouterWaitMarker,
   isUniqueViolation,
   MAX_ATTEMPTS_REASON,
   openPgReviewJobStoreForJob,
   PgReviewJobStore,
   QueueUnavailableError,
+  renderQueueMetrics,
   WORKER_JOB_KINDS,
   WORKER_MAX_ATTEMPTS_REASON,
 } from "../src/review_jobs.ts";
 import { processEngineTick, reclaimExpiredJobs } from "../src/server.ts";
 import type { SqlClient } from "../src/sql_client.ts";
+import { encodeStrictRefreshWait } from "../src/strict_refresh.ts";
 import type { IssueJob } from "../src/types.ts";
 import { processWorkerTick } from "../src/worker.ts";
 import { decodeWorkerJobIntent, InvalidJobIntentError, type WorkerJobIntentKind } from "../src/worker_intent.ts";
@@ -1608,6 +1620,63 @@ describePg("PgReviewJobStore against real postgres", () => {
     expect(await store.wakeCauses.countPending(wakeKey)).toBe(0);
     expect(await store.enqueueIssue(jobB)).toEqual({ key: wakeKey, queued: false, deferred: true });
     expect(await store.wakeCauses.countPending(wakeKey)).toBe(1);
+  });
+
+  test("countCiWaiting counts router waits (CI, conflict, strict refresh) on postgres", async () => {
+    const now = Date.now();
+    const nowDate = new Date(now);
+    expect(await store.countCiWaiting(nowDate)).toBe(0);
+    const markers = [
+      encodeCiPendingWait(now),
+      encodeCiAbsentWait(now),
+      encodeConflictWait(now),
+      encodeStrictRefreshWait(now),
+    ];
+    for (const [i, marker] of markers.entries()) {
+      await store.enqueue(makeJob({ prNumber: 900 + i, headSha: `pg-wait-sha-${i}`, delivery: `pg-wait-d${i}` }), {
+        waitUntilMs: now + 60_000,
+        waitMarker: marker,
+        nowMs: now,
+      });
+      expect(isRouterWaitMarker(marker)).toBe(true);
+    }
+    expect(await store.countCiWaiting(nowDate)).toBe(4);
+
+    // Expired waits are dispatchable again and not counted.
+    for (const [i, marker] of markers.entries()) {
+      await store.enqueue(
+        makeJob({ prNumber: 910 + i, headSha: `pg-expired-sha-${i}`, delivery: `pg-expired-d${i}` }),
+        {
+          waitUntilMs: now - 60_000,
+          waitMarker: marker,
+          nowMs: now - 120_000,
+        }
+      );
+    }
+    expect(await store.countCiWaiting(nowDate)).toBe(4);
+
+    // Backoff/retry markers stay parked but must not count toward the gauge.
+    const excluded = [
+      encodeQuotaWaitMarker(1, now),
+      encodeInfraMarker(1, now),
+      encodeCiLookupMarker(1, now),
+      `conflict-lookup-retry:1:${now}`,
+    ];
+    for (const [i, marker] of excluded.entries()) {
+      await store.enqueue(makeJob({ prNumber: 920 + i, headSha: `pg-retry-sha-${i}`, delivery: `pg-retry-d${i}` }), {
+        waitUntilMs: now + 60_000,
+        waitMarker: marker,
+        nowMs: now,
+      });
+      expect(isRouterWaitMarker(marker)).toBe(false);
+    }
+    expect(await store.countCiWaiting(nowDate)).toBe(4);
+
+    const text = await renderQueueMetrics(store, nowDate);
+    expect(text).toContain(
+      "# HELP jumi_review_ci_waiting_queued Reviews parked at a router wait (CI, merge conflict, strict refresh), not dispatchable"
+    );
+    expect(text).toContain("jumi_review_ci_waiting_queued 4");
   });
 
   test("job-mode schema check covers the review handover pending table", async () => {

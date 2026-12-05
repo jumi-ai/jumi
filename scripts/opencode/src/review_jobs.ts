@@ -1216,6 +1216,21 @@ function isStrictRefreshWaitMarker(error: string | null | undefined): boolean {
   return typeof error === "string" && error.startsWith("strict-refresh-wait:");
 }
 
+/**
+ * Every queued review parked at a router wait that control will not dispatch.
+ * Single source of truth for the `jumi_review_ci_waiting_queued` gauge: both
+ * store implementations of `countCiWaiting` must use this predicate (or its
+ * SQL twin below). Backoff/retry markers (`quota-wait`, `infra-retry`,
+ * `ci-lookup-retry`, `conflict-lookup-retry`, rate-limit waits) are
+ * intentionally excluded so a quota hold keeps paging.
+ */
+export function isRouterWaitMarker(error: string | null | undefined): boolean {
+  return isCiWaitMarker(error) || isConflictWaitMarker(error) || isStrictRefreshWaitMarker(error);
+}
+
+/** SQL twin of {@link isRouterWaitMarker} for the Postgres store. */
+export const ROUTER_WAIT_ERROR_SQL = `(error LIKE 'ci-wait-pending:%' OR error LIKE 'ci-wait-absent:%' OR error LIKE 'conflict-wait:%' OR error LIKE 'strict-refresh-wait:%')`;
+
 export function hasPersistedResult(row: ReviewJobRecord): boolean {
   if (row.resultMarkdown || row.resultReason) return true;
   return Boolean(row.error && !isBackoffMarker(row.error));
@@ -2826,7 +2841,8 @@ export class MemoryReviewJobStore implements ReviewJobStore {
     return this.locked(() => {
       const ts = now.getTime();
       return this.rows.filter(
-        (row) => row.state === "queued" && row.leasedUntil != null && row.leasedUntil > ts && isCiWaitMarker(row.error)
+        (row) =>
+          row.state === "queued" && row.leasedUntil != null && row.leasedUntil > ts && isRouterWaitMarker(row.error)
       ).length;
     });
   }
@@ -6091,7 +6107,7 @@ export class PgReviewJobStore implements ReviewJobStore {
       await this.sql.unsafe(
         `SELECT COUNT(*)::bigint AS n FROM review_jobs
          WHERE state = 'queued' AND leased_until > $1::timestamptz
-           AND (error LIKE 'ci-wait-pending:%' OR error LIKE 'ci-wait-absent:%')`,
+           AND ${ROUTER_WAIT_ERROR_SQL}`,
         [now.toISOString()]
       )
     );
@@ -8234,7 +8250,9 @@ export async function renderQueueMetrics(store: ReviewJobStore, now = new Date()
   lines.push("# HELP jumi_review_ci_pending_skips_total Skip-only review Jobs that exited `skipped: CI still pending`");
   lines.push("# TYPE jumi_review_ci_pending_skips_total counter");
   lines.push(`jumi_review_ci_pending_skips_total ${pendingSkips}`);
-  lines.push("# HELP jumi_review_ci_waiting_queued Reviews waiting for CI, not dispatchable");
+  lines.push(
+    "# HELP jumi_review_ci_waiting_queued Reviews parked at a router wait (CI, merge conflict, strict refresh), not dispatchable"
+  );
   lines.push("# TYPE jumi_review_ci_waiting_queued gauge");
   lines.push(`jumi_review_ci_waiting_queued ${waiting}`);
   return `${lines.join("\n")}\n`;
