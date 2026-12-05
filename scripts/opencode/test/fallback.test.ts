@@ -17,6 +17,7 @@ import {
   withEngineChain,
   withModelHop,
 } from "../src/fallback.ts";
+import { isPolicyRefusalText } from "../src/policy_refusal.ts";
 import { QUOTA_MESSAGE } from "../src/quota.ts";
 import { RunnerCooldownStore } from "../src/runner_cooldown.ts";
 import { resetXaiAuthStateForTests } from "../src/xai_auth.ts";
@@ -1623,6 +1624,43 @@ describe("provider policy refusal hop (jumi#1150)", () => {
     expect(result).toMatchObject(failure);
     expect(models).toEqual([codex.model]);
     expect(logs.some((entry) => entry.includes("event=opencode_hop"))).toBe(false);
+  });
+
+  test("generic policy chatter never hops (narrow match, jumi#1150 review)", async () => {
+    // The detector is deliberately narrow: only the evidenced OpenAI
+    // cyber-safety wording hops. Generic phrases must stay terminal so a
+    // non-refusal non-zero exit never burns the next runner.
+    const generic = [
+      "codex exited with code 1:\nviolates content policy",
+      "codex exited with code 1:\npolicy violation detected",
+      "codex exited with code 1:\nplease see our usage policies",
+      "codex exited with code 1:\ncontent filter triggered",
+      "codex exited with code 1:\nsafety system engaged",
+      "codex exited with code 1:\nmoderation flagged this run",
+      "codex exited with code 1:\nharm_category: harassment",
+      "codex exited with code 1:\nfinish reason safety",
+    ];
+    for (const message of generic) {
+      expect(isPolicyRefusalText(message)).toBe(false);
+      const logs: string[] = [];
+      const models: string[] = [];
+      const engine: Engine = async (opts) => {
+        models.push(opts.model);
+        return { status: "exit", exitCode: 1, message };
+      };
+      const result = await withEngineChain(engine, {
+        chain: [codex, claude],
+        logger: (entry) => logs.push(entry),
+        runnerCooldowns: new RunnerCooldownStore(),
+      })({ model: codex.model, workdir: "/tmp" });
+      expect(result.status).toBe("exit");
+      expect(result.message).not.toContain("provider policy refusal:");
+      expect(models).toEqual([codex.model]);
+      expect(logs.some((entry) => entry.includes("event=opencode_hop"))).toBe(false);
+    }
+    // Each evidenced alternative matches on its own exact live wording.
+    expect(isPolicyRefusalText("This content was flagged for possible cybersecurity risk.")).toBe(true);
+    expect(isPolicyRefusalText("apply for Daybreak access")).toBe(true);
   });
 
   test("refusal on the last runner fails closed with the cause named and no cooldown", async () => {

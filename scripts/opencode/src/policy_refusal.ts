@@ -11,8 +11,17 @@
 import { EngineFailedError, type EngineResult, type EngineRunOptions } from "./engine.ts";
 import { isAbortError } from "./util/error.ts";
 
-const POLICY_REFUSAL_RE =
-  /flagged\s+for\s+(possible\s+)?cybersecurity\s+risk|daybreak\s+access|safety\s+system|content\s*filter|responsibleaipolicyviolation|content\s+was\s+filtered|blocked\s+due\s+to\s+safety|blocked\s+by\s+.{0,80}?(safety|content\s*filter|moderation|content\s+policy)|rejected\s+as\s+a\s+result\s+of\s+.{0,80}?safety|violates\s+.{0,80}?(usage|content|safety).{0,40}?polic|content\s+policy|usage\s+policies|policy\s+violation|moderation\s+flagged|harm_category|finish\s*reason.{0,40}?safety|safety.{0,40}?finish\s*reason/i;
+// Deliberately narrow: only the OpenAI cyber-safety refusal wording observed
+// live on the Gitea factory on 2026-12-04 (jumi#1150: ledger rows 37822 and
+// 37817 on homelab infra PRs 7255/7260, chain ["codex", "claude"]):
+// "This content was flagged for possible cybersecurity risk. ... apply for
+// Daybreak access ...". Generic phrases such as "content policy", "policy
+// violation", "usage policies", "content filter", or "safety system" are
+// intentionally NOT matched: they appear in non-refusal chatter and would
+// cause false-positive hops (burning the next runner and misclassifying the
+// outcome as `policy`). Add a new alternative only with an exact live-string
+// capture plus a per-alternative test pinning that exact wording.
+const POLICY_REFUSAL_RE = /flagged\s+for\s+(possible\s+)?cybersecurity\s+risk|daybreak\s+access/i;
 
 export function isPolicyRefusalText(text: string | null | undefined): boolean {
   if (!text) return false;
