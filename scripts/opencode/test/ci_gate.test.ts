@@ -6,6 +6,7 @@ import {
   CI_LOOKUP_BUDGET_MS,
   CI_PENDING_REASON,
   encodeCiAbsentWait,
+  encodeCiLookupMarker,
   encodeCiPendingWait,
   isCiWaitMarker,
 } from "../src/ci.ts";
@@ -16,10 +17,20 @@ import {
   resetDispatchMetricsForTests,
   runDispatchTick,
 } from "../src/dispatch.ts";
+import { encodeInfraMarker } from "../src/infra.ts";
+import { encodeQuotaWaitMarker } from "../src/quota.ts";
 import type { ReviewApi } from "../src/review.ts";
+import { encodeConflictWait } from "../src/review_conflict.ts";
 import { enqueueCiWakeWithGate, enqueueReviewWithCiGate } from "../src/review_gate.ts";
-import { MemoryReviewJobStore, REVIEW_KIND, renderQueueMetrics } from "../src/review_jobs.ts";
+import {
+  isRouterWaitMarker,
+  MemoryReviewJobStore,
+  REVIEW_KIND,
+  ROUTER_WAIT_ERROR_SQL,
+  renderQueueMetrics,
+} from "../src/review_jobs.ts";
 import { processEngineTick } from "../src/server.ts";
+import { encodeStrictRefreshWait } from "../src/strict_refresh.ts";
 import { makeReviewApi } from "./fakes/forge.ts";
 import { makeConfig, makeFile, makeJob, makePR } from "./fixtures.ts";
 import { createFakeK8s } from "./harness/k8s.ts";
@@ -448,5 +459,111 @@ describe("CI gate: skip-only metric", () => {
       expect(lines.some((l) => l.includes("ci_pending_skip"))).toBe(true);
       expect(await store.countCiPendingSkips()).toBe(1);
     });
+  });
+});
+
+describe("countCiWaiting router waits", () => {
+  test("counts CI, conflict and strict-refresh waits parked in the future", async () => {
+    const store = new MemoryReviewJobStore();
+    const now = Date.now();
+    const markers = [
+      encodeCiPendingWait(now),
+      encodeCiAbsentWait(now),
+      encodeConflictWait(now),
+      encodeStrictRefreshWait(now),
+    ];
+    for (const [i, marker] of markers.entries()) {
+      await store.enqueue(makeJob({ prNumber: 100 + i, headSha: `wait-sha-${i}`, delivery: `wait-d${i}` }), {
+        waitUntilMs: now + 60_000,
+        waitMarker: marker,
+        nowMs: now,
+      });
+    }
+    expect(await store.countCiWaiting(new Date(now))).toBe(4);
+    for (const marker of markers) {
+      expect(isRouterWaitMarker(marker)).toBe(true);
+    }
+    expect(ROUTER_WAIT_ERROR_SQL).toContain("ci-wait-pending:%");
+    expect(ROUTER_WAIT_ERROR_SQL).toContain("ci-wait-absent:%");
+    expect(ROUTER_WAIT_ERROR_SQL).toContain("conflict-wait:%");
+    expect(ROUTER_WAIT_ERROR_SQL).toContain("strict-refresh-wait:%");
+  });
+
+  test("expired waits are dispatchable again and not counted", async () => {
+    const store = new MemoryReviewJobStore();
+    const now = Date.now();
+    const markers = [
+      encodeCiPendingWait(now - 120_000),
+      encodeCiAbsentWait(now - 120_000),
+      encodeConflictWait(now - 120_000),
+      encodeStrictRefreshWait(now - 120_000),
+    ];
+    for (const [i, marker] of markers.entries()) {
+      await store.enqueue(makeJob({ prNumber: 200 + i, headSha: `expired-sha-${i}`, delivery: `expired-d${i}` }), {
+        waitUntilMs: now - 60_000,
+        waitMarker: marker,
+        nowMs: now - 120_000,
+      });
+    }
+    expect(await store.countCiWaiting(new Date(now))).toBe(0);
+  });
+
+  test("backoff/retry markers and leased rows are not counted", async () => {
+    const store = new MemoryReviewJobStore();
+    const now = Date.now();
+    const excluded = [
+      encodeQuotaWaitMarker(1, now),
+      encodeInfraMarker(1, now),
+      encodeCiLookupMarker(1, now),
+      `conflict-lookup-retry:1:${now}`,
+    ];
+    for (const [i, marker] of excluded.entries()) {
+      await store.enqueue(makeJob({ prNumber: 300 + i, headSha: `retry-sha-${i}`, delivery: `retry-d${i}` }), {
+        waitUntilMs: now + 60_000,
+        waitMarker: marker,
+        nowMs: now,
+      });
+      expect(isRouterWaitMarker(marker)).toBe(false);
+    }
+    expect(await store.countCiWaiting(new Date(now))).toBe(0);
+
+    await store.enqueue(makeJob({ prNumber: 400, headSha: "leased-sha", delivery: "leased-d" }), {
+      waitUntilMs: now + 60_000,
+      waitMarker: encodeCiPendingWait(now),
+      nowMs: now,
+    });
+    expect(await store.countCiWaiting(new Date(now))).toBe(1);
+    const waitingRow = store.rows.find((row) => row.headSha === "leased-sha");
+    if (waitingRow) {
+      waitingRow.state = "leased";
+      waitingRow.leasedBy = "engine-1";
+    }
+    expect(await store.countCiWaiting(new Date(now))).toBe(0);
+  });
+
+  test("renderQueueMetrics exposes the widened help text and count", async () => {
+    const store = new MemoryReviewJobStore();
+    const now = Date.now();
+    await store.enqueue(makeJob({ prNumber: 501, headSha: "ci-sha", delivery: "m1" }), {
+      waitUntilMs: now + 60_000,
+      waitMarker: encodeCiPendingWait(now),
+      nowMs: now,
+    });
+    await store.enqueue(makeJob({ prNumber: 502, headSha: "conflict-sha", delivery: "m2" }), {
+      waitUntilMs: now + 60_000,
+      waitMarker: encodeConflictWait(now),
+      nowMs: now,
+    });
+    await store.enqueue(makeJob({ prNumber: 503, headSha: "refresh-sha", delivery: "m3" }), {
+      waitUntilMs: now + 60_000,
+      waitMarker: encodeStrictRefreshWait(now),
+      nowMs: now,
+    });
+    const text = await renderQueueMetrics(store, new Date(now));
+    expect(text).toContain(
+      "# HELP jumi_review_ci_waiting_queued Reviews parked at a router wait (CI, merge conflict, strict refresh), not dispatchable"
+    );
+    expect(text).toContain("jumi_review_ci_waiting_queued 3");
+    expect(await store.countCiWaiting(new Date(now))).toBe(3);
   });
 });
