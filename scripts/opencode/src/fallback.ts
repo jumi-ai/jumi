@@ -13,6 +13,15 @@ import {
   resolveQuotaResetAtMs,
 } from "./engine.ts";
 import { looksLikeProviderUnavailable } from "./infra.ts";
+import {
+  isPolicyOnlyHopError,
+  isPolicyOnlyHopResult,
+  isPolicyRefusalError,
+  isPolicyRefusalResult,
+  isPolicyRefusalText,
+  markPolicyRefusalError,
+  markPolicyRefusalResult,
+} from "./policy_refusal.ts";
 import { isCreditBalanceText, isQuotaError, isQuotaText } from "./quota.ts";
 import { withLedgerRunUsage } from "./run_usage.ts";
 import {
@@ -274,6 +283,7 @@ function shouldHopFromResult(
   if (opts.continueSession || opts.abortSignal?.aborted) return false;
   if (result.auth === true) return true;
   if (isCreditStuckResult(result)) return shouldHopForCreditExhaustion(current, next);
+  if (isPolicyRefusalResult(result)) return true;
   if (isProviderUnavailableResult(result)) return true;
   return isQuotaStuckResult(result) && shouldHopInsteadOfQuotaStuck(current.model, next.model);
 }
@@ -284,6 +294,7 @@ function shouldHopFromError(err: unknown, opts: EngineRunOptions, current: Named
   if (err.auth) return true;
   if (isCreditQuotaError(err)) return shouldHopForCreditExhaustion(current, next);
   if (isQuotaError(err)) return shouldHopInsteadOfQuotaStuck(current.model, next.model);
+  if (isPolicyRefusalError(err)) return true;
   return looksLikeProviderUnavailable(err.message);
 }
 
@@ -333,11 +344,12 @@ function settleQuotaSigterm(opts: EngineRunOptions, result: EngineResult, hopped
 }
 
 /** Why a hop happened, for the `opencode_hop` line and alerts. */
-type HopCause = "quota" | "auth" | "provider-down" | "incomplete";
+type HopCause = "quota" | "auth" | "provider-down" | "policy" | "incomplete";
 
 function hopCauseFromResult(result: EngineResult): HopCause {
   if (result.auth === true) return "auth";
   if (isCreditStuckResult(result) || isQuotaStuckResult(result)) return "quota";
+  if (isPolicyRefusalResult(result)) return "policy";
   if (isProviderUnavailableResult(result)) return "provider-down";
   return "incomplete";
 }
@@ -346,6 +358,9 @@ function hopCauseFromError(err: unknown): HopCause {
   if (err instanceof EngineFailedError) {
     if (err.auth) return "auth";
     if (isCreditQuotaError(err) || isQuotaError(err)) return "quota";
+    if (isPolicyRefusalError(err)) return "policy";
+  } else if (isPolicyRefusalText(err instanceof Error ? err.message : String(err ?? ""))) {
+    return "policy";
   }
   return "provider-down";
 }
@@ -647,39 +662,67 @@ export function withEngineChain(engine: Engine, hop: EngineChainOptions): Engine
         attachRunner(err, runnerStamp(current), index);
         noteCooldown(hop, current, { err });
         if (!next || !shouldHopQuotaError(err, opts, current, next)) {
-          if (next) refuseQuotaHopError(err, current, next);
-          attachNarrowedError(err, index, runners);
-          throw err;
-        }
-        if (!(await leaseAllowsHop(hop, opts.timeoutMs))) {
+          if (isPolicyOnlyHopError(err, opts, next !== undefined)) {
+            if (await leaseAllowsHop(hop, opts.timeoutMs)) {
+              await maybeExcludeCleanHop(index, runners, opts.workdir, logForHop);
+              await beginHop(hop, opts, current, next!, "policy", null);
+              index++;
+            } else {
+              markPolicyRefusalError(err);
+              attachNarrowedError(err, index, runners);
+              throw err;
+            }
+          } else {
+            if (isPolicyRefusalError(err)) markPolicyRefusalError(err);
+            if (next) refuseQuotaHopError(err, current, next);
+            attachNarrowedError(err, index, runners);
+            throw err;
+          }
+        } else if (!(await leaseAllowsHop(hop, opts.timeoutMs))) {
           refuseQuotaHopError(err, current, next);
           attachNarrowedError(err, index, runners);
           throw err;
+        } else {
+          await maybeExcludeCleanHop(index, runners, opts.workdir, logForHop);
+          await beginHop(hop, opts, current, next, "quota", hopResetFromError(err));
+          index++;
         }
-        await maybeExcludeCleanHop(index, runners, opts.workdir, logForHop);
-        await beginHop(hop, opts, current, next, "quota", hopResetFromError(err));
-        index++;
       }
       if (result) {
         if (result.status === "ok") clearCooldown(hop, current);
         else noteCooldown(hop, current, { result });
-        if (!next || !shouldHopQuotaResult(result, opts, current, next)) {
+        if (isPolicyOnlyHopResult(result, opts, next !== undefined)) {
+          if (!(await leaseAllowsHop(hop, opts.timeoutMs))) {
+            settleQuotaSigterm(opts, result, false, current.name);
+            return attachNarrowed(refuseQuotaHop(markPolicyRefusalResult(result), current, next), index, runners);
+          }
+          try {
+            await maybeExcludeCleanHop(index, runners, opts.workdir, logForHop);
+            await beginHop(hop, opts, current, next!, "policy", null);
+          } catch (err) {
+            settleQuotaSigterm(opts, result, false, current.name);
+            throw err;
+          }
+          settleQuotaSigterm(opts, result, true, current.name);
+          index++;
+        } else if (!next || !shouldHopQuotaResult(result, opts, current, next)) {
+          const terminal = isPolicyRefusalResult(result) ? markPolicyRefusalResult(result) : result;
+          settleQuotaSigterm(opts, terminal, false, current.name);
+          return attachNarrowed(refuseQuotaHop(terminal, current, next), index, runners);
+        } else if (!(await leaseAllowsHop(hop, opts.timeoutMs))) {
           settleQuotaSigterm(opts, result, false, current.name);
           return attachNarrowed(refuseQuotaHop(result, current, next), index, runners);
+        } else {
+          try {
+            await maybeExcludeCleanHop(index, runners, opts.workdir, logForHop);
+            await beginHop(hop, opts, current, next!, "quota", hopResetFromResult(result));
+          } catch (err) {
+            settleQuotaSigterm(opts, result, false, current.name);
+            throw err;
+          }
+          settleQuotaSigterm(opts, result, true, current.name);
+          index++;
         }
-        if (!(await leaseAllowsHop(hop, opts.timeoutMs))) {
-          settleQuotaSigterm(opts, result, false, current.name);
-          return attachNarrowed(refuseQuotaHop(result, current, next), index, runners);
-        }
-        try {
-          await maybeExcludeCleanHop(index, runners, opts.workdir, logForHop);
-          await beginHop(hop, opts, current, next, "quota", hopResetFromResult(result));
-        } catch (err) {
-          settleQuotaSigterm(opts, result, false, current.name);
-          throw err;
-        }
-        settleQuotaSigterm(opts, result, true, current.name);
-        index++;
       }
     }
 
@@ -704,11 +747,13 @@ export function withEngineChain(engine: Engine, hop: EngineChainOptions): Engine
         noteCooldown(hop, runner, { err });
         const next = runners[index + 1];
         if (!next || !shouldHopFromError(err, opts, runner, next)) {
+          if (isPolicyRefusalError(err)) markPolicyRefusalError(err);
           if (next) refuseQuotaHopError(err, runner, next);
           attachNarrowedError(err, index, runners);
           throw err;
         }
         if (!(await leaseAllowsHop(hop, opts.timeoutMs))) {
+          if (isPolicyRefusalError(err)) markPolicyRefusalError(err);
           refuseQuotaHopError(err, runner, next);
           attachNarrowedError(err, index, runners);
           throw err;
@@ -723,12 +768,14 @@ export function withEngineChain(engine: Engine, hop: EngineChainOptions): Engine
       else noteCooldown(hop, runner, { result });
       const next = runners[index + 1];
       if (!next || !shouldHopFromResult(result, opts, runner, next)) {
-        settleQuotaSigterm(opts, result, false, runner.name);
-        return attachNarrowed(refuseQuotaHop(result, runner, next), index, runners);
+        const terminal = isPolicyRefusalResult(result) ? markPolicyRefusalResult(result) : result;
+        settleQuotaSigterm(opts, terminal, false, runner.name);
+        return attachNarrowed(refuseQuotaHop(terminal, runner, next), index, runners);
       }
       if (!(await leaseAllowsHop(hop, opts.timeoutMs))) {
-        settleQuotaSigterm(opts, result, false, runner.name);
-        return attachNarrowed(refuseQuotaHop(result, runner, next), index, runners);
+        const terminal = isPolicyRefusalResult(result) ? markPolicyRefusalResult(result) : result;
+        settleQuotaSigterm(opts, terminal, false, runner.name);
+        return attachNarrowed(refuseQuotaHop(terminal, runner, next), index, runners);
       }
       try {
         await maybeExcludeCleanHop(index, runners, opts.workdir, logForHop);

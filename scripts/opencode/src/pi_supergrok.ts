@@ -69,6 +69,7 @@ import {
   piAdapterAuthExpired,
   piAdapterCancelled,
   piAdapterDenied,
+  piAdapterPolicy,
   piAdapterProviderFailure,
   piAdapterQuota,
   selectPiRoute,
@@ -405,7 +406,7 @@ export function classifySupergrokPiError(message: string | null | undefined): Pi
   if (SUPERGROK_ENTITLEMENT_RE.test(text)) return "denied";
   if (SUPERGROK_TIER_403_RE.test(text) && /supergrok|subscription|entitle|premium|plan/i.test(text)) return "denied";
   const shared = classifyPiAdapterError(text);
-  if (shared === "cancelled" || shared === "auth-expired") return shared;
+  if (shared === "cancelled" || shared === "auth-expired" || shared === "policy") return shared;
   if (SUPERGROK_QUOTA_RE.test(text)) return "quota";
   return shared;
 }
@@ -435,6 +436,8 @@ export function toSupergrokPiAdapterResult(
       return { ...piAdapterCancelled(message), ...withUsage };
     case "denied":
       return { ...piAdapterDenied(message), ...withUsage };
+    case "policy":
+      return { ...piAdapterPolicy(message), ...withUsage };
     default:
       return { ...piAdapterProviderFailure(message), ...withUsage };
   }

@@ -33,6 +33,7 @@
  */
 
 import { collectPiSessionTelemetry, piTelemetryFieldsForOutcome } from "./pi_telemetry.ts";
+import { isPolicyRefusalText } from "./policy_refusal.ts";
 import { chooseRandomStartIndex } from "./runners.ts";
 
 /** Deployment-owned allowlist env: CSV of allowed Pi route (profile) names. Default off. */
@@ -291,7 +292,7 @@ export interface PiUsage {
   reasoningTokens?: number;
 }
 
-export type PiAdapterKind = "ok" | "auth-expired" | "quota" | "cancelled" | "provider-failure" | "denied";
+export type PiAdapterKind = "ok" | "auth-expired" | "quota" | "cancelled" | "provider-failure" | "denied" | "policy";
 
 export interface PiAdapterResult {
   kind: PiAdapterKind;
@@ -373,6 +374,7 @@ export function classifyPiAdapterError(message: string | null | undefined): PiAd
   if (PI_CANCEL_RE.test(text)) return "cancelled";
   if (PI_AUTH_RE.test(text)) return "auth-expired";
   if (PI_QUOTA_RE.test(text)) return "quota";
+  if (isPolicyRefusalText(text)) return "policy";
   return "provider-failure";
 }
 
@@ -398,6 +400,10 @@ export function piAdapterQuota(
 
 export function piAdapterCancelled(message: string): PiAdapterResult {
   return { kind: "cancelled", message, retryable: false };
+}
+
+export function piAdapterPolicy(message: string): PiAdapterResult {
+  return { kind: "policy", message, retryable: false };
 }
 
 export function piAdapterProviderFailure(
@@ -524,6 +530,7 @@ export function classifyPiProviderOutcome(
   if (outcome?.abortedByCaller) return { ...piAdapterCancelled(errorMessage || "aborted"), ...telemetry };
   if (PI_DENIED_RE.test(errorMessage)) return { ...piAdapterDenied(errorMessage.slice(0, 500)), ...telemetry };
   if (PI_AUTH_RE.test(errorMessage)) return { ...piAdapterAuthExpired(errorMessage.slice(0, 500)), ...telemetry };
+  if (isPolicyRefusalText(errorMessage)) return { ...piAdapterPolicy(errorMessage.slice(0, 500)), ...telemetry };
   if (PI_QUOTA_RE.test(errorMessage)) {
     const delaySeconds = piQuotaDelaySeconds(errorMessage);
     const headerRetryAfterMs = parsePiProviderRetryAfterMs(outcome?.headers, nowMs);
