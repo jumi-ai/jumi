@@ -289,6 +289,20 @@ export function selectEffectiveVerdictWithEscalationBypass(input: {
   if (input.verdictState === "failure") {
     if (input.hasBlockingContent)
       return { rejectedBypass, state: "failure", description: input.publishedFailureDescription, incomplete: false };
+    // A failure trailer with no blocking content upgrades to success below.
+    // Enforce the bypass in code on the upgrade path too so it can never
+    // launder a bypassed red-CI check when no open maintainer question exists.
+    const explicit = input.escalationBypassCheck?.trim();
+    const upgradeBypassCheck = explicit
+      ? explicit
+      : escalationBypassCheckFromMarkdown(input.resultMarkdown ?? undefined);
+    if (upgradeBypassCheck !== undefined && !input.verdictIncomplete && input.openMaintainerQuestions <= 0)
+      return {
+        rejectedBypass: upgradeBypassCheck,
+        state: "failure",
+        description: escalationBypassRejectionReason(upgradeBypassCheck),
+        incomplete: false,
+      };
     return { rejectedBypass, state: "success", description: input.publishedSuccessDescription, incomplete: false };
   }
   return { rejectedBypass, state: "success", description: input.publishedSuccessDescription, incomplete: false };

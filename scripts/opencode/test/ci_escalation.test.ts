@@ -9,6 +9,7 @@ import {
   escalationsForHead,
   queueEscalationReview,
   rejectedEscalationBypassCheck,
+  selectEffectiveVerdictWithEscalationBypass,
   shouldBypassCiFailedForReview,
   withEscalationNote,
 } from "../src/ci_escalation.ts";
@@ -413,5 +414,27 @@ describe("escalated red-CI bypass enforcement is code, not prompt", () => {
     const once = withEscalationNote("body", note);
     expect(withEscalationNote(once, note)).toBe(once);
     expect(withEscalationNote("body", undefined)).toBe("body");
+  });
+
+  test("failure without blocking content cannot upgrade to success on a bypassed head", () => {
+    const base = {
+      escalationBypassCheck: "build",
+      resultMarkdown: escalationReviewNote({ check: "build", reason: "upstream" }),
+      verdictIncomplete: false,
+      verdictState: "failure" as const,
+      verdictDescription: "1 blocking",
+      blockingQuestions: 0,
+      blockingQuestionDescription: "blocking",
+      publishedFailureDescription: "1 blocking",
+      publishedSuccessDescription: "No blocking issues",
+      hasBlockingContent: false,
+    };
+    const rejected = selectEffectiveVerdictWithEscalationBypass({ ...base, openMaintainerQuestions: 0 });
+    expect(rejected.state).toBe("failure");
+    expect(rejected.rejectedBypass).toBe("build");
+    expect(rejected.description).toContain("maintainer:");
+    const allowed = selectEffectiveVerdictWithEscalationBypass({ ...base, openMaintainerQuestions: 1 });
+    expect(allowed.state).toBe("success");
+    expect(allowed.rejectedBypass).toBeUndefined();
   });
 });
