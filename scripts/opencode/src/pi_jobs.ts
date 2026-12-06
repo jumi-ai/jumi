@@ -154,7 +154,7 @@ import { appendRunnerStamp } from "./runners.ts";
 import { JUMI_SENTINEL_FILES } from "./sentinels.ts";
 import { skipLatchesFor } from "./skip_latches.ts";
 import { errorMessage, isAbortError } from "./util/error.ts";
-import { buildNoChangesSticky, WorkerResultStore } from "./worker_mcp.ts";
+import { buildNoChangesSticky, buildStuckSticky, WorkerResultStore } from "./worker_mcp.ts";
 
 /** Injectable seams. Production passes none; tests inject loopback doubles. */
 export interface PiJobSeams {
@@ -1173,7 +1173,7 @@ async function handlePiRedCiNoChanges(opts: {
           `(${baseRef}@${baseSha}): the failure is attributable to ` +
           `this PR, not pre-existing. Fix the failure instead of reporting no changes.`;
         opts.log(`blocked no-changes: ${listed} green on base`);
-        await sticky(`${reason}\n\n${rerunExhaustedComment(budget.exhausted)}`);
+        await sticky(`${buildStuckSticky(reason, redactedReason)}\n\n${rerunExhaustedComment(budget.exhausted)}`);
         return { status: "skipped", reason };
       }
       await sticky(`${noChangesSticky}\n\n${rerunExhaustedComment(budget.exhausted)}`);
@@ -1190,7 +1190,7 @@ async function handlePiRedCiNoChanges(opts: {
       `(${baseRef}@${baseSha}): the failure is attributable to ` +
       `this PR, not pre-existing. Fix the failure instead of reporting no changes.`;
     opts.log(`blocked no-changes: ${listed} green on base`);
-    await sticky(reason);
+    await sticky(buildStuckSticky(reason, redactedReason));
     return { status: "skipped", reason };
   }
   await sticky(noChangesSticky);
