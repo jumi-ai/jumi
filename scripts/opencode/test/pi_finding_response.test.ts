@@ -201,6 +201,14 @@ describe("pi follow-up finding responses", () => {
                 args: { finding: "src/a.ts:10: fp note", status: "fixed", reason: "fixed it" },
               },
               { tool: "jumi_set_pr_body", args: { markdown: "follow-up notes" } },
+              // A clean-tree report keeps the scripted session complete even
+              // when the temp dir sits outside any git checkout (where the
+              // parent-observed diff is clean and the session would otherwise
+              // end incomplete before the ledger write runs).
+              {
+                tool: "jumi_no_changes",
+                args: { reason: "No tree changes were needed. The findings are answered above." },
+              },
             ]);
             return { modelRuntime: runtime, model, allowedFetchHosts: ["127.0.0.1"] };
           },
