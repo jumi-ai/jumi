@@ -917,6 +917,8 @@ export interface PiWorkerJobOptions {
   provenance?: ProvenanceStore;
   /** Ledger identity for the provenance intent; required when `provenance` is set. */
   provenanceJob?: PiProvenanceOpts["provenanceJob"];
+  /** Finding-response ledger for follow-up pushback (unset keeps the ledger-free path). */
+  ledger?: Pick<import("./review_jobs.ts").ReviewJobStore, "recordFindingResponse">;
   /** Queue for the same-head followup-body review after an escalation. */
   reviewQueue?: { enqueue: (job: import("./types.ts").ReviewJob) => Promise<unknown> };
 }
@@ -1438,6 +1440,19 @@ export async function runPiWorkerJob(
 
     if (opts.abortSignal?.aborted || isAbortError(hop.result)) {
       throw new EngineFailedError("pi worker cancelled", false);
+    }
+    // Structured finding answers leave the spawn-local store here: without
+    // this the worker is told its pushback was recorded while the ledger
+    // never sees it. Fail-open per answer, like the legacy follow-up path.
+    if (opts.kind === "follow-up" && opts.prNumber !== undefined) {
+      const { persistFindingResponses } = await import("./review_findings.ts");
+      const recordedResponses = await persistFindingResponses(
+        store.getFindingResponses(),
+        { owner: opts.owner, repo: opts.repo, prNumber: opts.prNumber },
+        opts.ledger,
+        log
+      ).catch(() => 0);
+      if (recordedResponses > 0) log(`worker result: ${recordedResponses} finding_response(s) recorded`);
     }
     const piCollector = hop.route ? await collectPiWorkerProvenance(piProvenance, hop.route, log) : undefined;
     // Verify resume hit quota: same quota-skip path as legacy, no push and
