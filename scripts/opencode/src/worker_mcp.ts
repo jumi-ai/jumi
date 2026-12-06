@@ -822,3 +822,15 @@ export function buildNoChangesSticky(reason: string | undefined | null): string 
   if (!trimmed) return "no follow-up changes (no reason given)";
   return `no follow-up changes: ${sanitizeCheckReason(trimmed)}`;
 }
+
+/**
+ * Sticky body for a green-on-base `stuck:` outcome. The guard text stays
+ * first so `parseSkipWhy` and the board keep their prefix; the worker's
+ * `no_changes` reason follows so the diagnosis is not lost. Fail-open:
+ * no recorded reason posts `(no reason given)`.
+ */
+export function buildStuckSticky(guardReason: string, workerReason: string | undefined | null): string {
+  const trimmed = (workerReason ?? "").trim();
+  if (!trimmed) return `${guardReason}\n\n(no reason given)`;
+  return `${guardReason}\n\n${sanitizeCheckReason(trimmed)}`;
+}
