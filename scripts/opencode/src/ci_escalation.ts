@@ -3,11 +3,12 @@
 // (check plus reason citing evidence and maintainer options) routes through
 // the existing maintainer hold via one same-head followup-body review.
 
-import { CI_FAILED_REASON } from "./ci.ts";
+import { CI_FAILED_REASON, type CiFollowUpState, parseCiState } from "./ci.ts";
 import { BODY_ONLY_REVIEW_ACTION } from "./review.ts";
 import type { SkipLatchKey, SkipLatchStore } from "./skip_latches.ts";
 import { skipLatchesFor } from "./skip_latches.ts";
 import type { ReviewJob } from "./types.ts";
+import { errorMessage } from "./util/error.ts";
 
 const MAX_ESCALATION_CHECK_CHARS = 200;
 const MAX_ESCALATION_REASON_CHARS = 2000;
@@ -396,4 +397,101 @@ export function buildEscalationSticky(check: string, reason: string): string {
     `Escalated failing check \`${check}\` as not fixable in this repository without narrowing the PR. ` +
     `No rerun; queuing a followup-body review for a maintainer decision.\n\n${reason}`
   );
+}
+
+/**
+ * Revoke a rejected escalation: the escalated review published failure (a
+ * normal failing review, or the enforced bypass rejection for a success
+ * trailer with no open maintainer question), so the claim does not hold.
+ * Removes the stored escalation and the handled mark for the named check
+ * on this head, from both the working-issue and PR latch keys, so the next
+ * round returns the check to today's rerun/stuck handling instead of
+ * sitting suppressed forever. Keeping the escalation would filter the
+ * check out of `unhandled` (snapshot) and out of the red-CI gate (review
+ * bypass) with no maintainer question and no follow-up wake. Idempotent:
+ * re-revoking a missing entry writes nothing.
+ */
+export async function revokeEscalationForRejectedReview(opts: {
+  store: SkipLatchStore;
+  owner: string;
+  repo: string;
+  issueNumber: number;
+  prNumber: number;
+  sha: string;
+  check: string;
+  log?: (message: string) => void;
+}): Promise<void> {
+  const keys: SkipLatchKey[] = [{ owner: opts.owner, repo: opts.repo, issueNumber: opts.issueNumber }];
+  if (opts.prNumber !== opts.issueNumber) keys.push({ owner: opts.owner, repo: opts.repo, issueNumber: opts.prNumber });
+  const loweredSha = opts.sha.toLowerCase();
+  const normalizedCheck = normalizeEscalationCheckName(opts.check);
+  for (const key of keys) {
+    const state: CiFollowUpState = parseCiState((await opts.store.get(key)).ci);
+    const existing = state.escalations ?? [];
+    const next = existing.filter(
+      (entry) => !(entry.sha === loweredSha && normalizeEscalationCheckName(entry.check) === normalizedCheck)
+    );
+    const handled = state.handled ?? [];
+    const nextHandled = handled.filter(
+      (entry) => !(entry.sha === loweredSha && entry.checkName.trim() === normalizedCheck)
+    );
+    if (next.length === existing.length && nextHandled.length === handled.length) continue;
+    await opts.store.put(key, {
+      ci: { ...state, escalations: next, handled: nextHandled, updatedAt: new Date().toISOString() },
+    });
+  }
+  opts.log?.(
+    `revoked rejected escalation for \`${opts.check}\` on ${opts.owner}/${opts.repo}#${opts.prNumber}@${opts.sha}`
+  );
+}
+
+/**
+ * Tail hook for `publishReviewResult`: revoke a rejected escalation once
+ * the review has published. A bypassed review that publishes failure — a
+ * normal failing review or the enforced bypass rejection — voids the
+ * worker's "not fixable here" claim, so the stored escalation and the
+ * handled mark for the named check must go: otherwise the check stays
+ * filtered out of `unhandled` (snapshot) and out of the red-CI gate
+ * (review bypass) forever, with no maintainer question and no follow-up
+ * wake. An accepted claim holds via the maintainer count and keeps the
+ * suppression, so a held review never revokes. Best-effort and fail-open:
+ * the failing review already published, and the next round retries.
+ */
+export async function maybeRevokeRejectedEscalation(
+  publish: {
+    skipLatches?: SkipLatchStore;
+    escalationRevokeLatches?: SkipLatchStore;
+    owner: string;
+    repo: string;
+    prNumber: number;
+    expectedHeadSha: string;
+    escalationBypassCheck?: string | null;
+    resultMarkdown?: string | null;
+  },
+  closerIssueNumber: number,
+  holdMaintainerCount: number,
+  log: (message: string) => void
+): Promise<void> {
+  const explicit = publish.escalationBypassCheck?.trim();
+  const check = explicit ? explicit : escalationBypassCheckFromMarkdown(publish.resultMarkdown ?? undefined);
+  if (check === undefined || holdMaintainerCount > 0) return;
+  const store = publish.skipLatches ?? publish.escalationRevokeLatches;
+  if (!store) {
+    log("escalation revoke skipped: no skip latch store");
+    return;
+  }
+  try {
+    await revokeEscalationForRejectedReview({
+      store,
+      owner: publish.owner,
+      repo: publish.repo,
+      issueNumber: closerIssueNumber,
+      prNumber: publish.prNumber,
+      sha: publish.expectedHeadSha,
+      check,
+      log,
+    });
+  } catch (err) {
+    log(`escalation revoke failed: ${errorMessage(err)}`);
+  }
 }

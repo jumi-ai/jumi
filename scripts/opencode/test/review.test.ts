@@ -10,8 +10,10 @@ import {
   CI_PENDING_REASON,
   encodeCiAbsentWait,
   encodeCiLookupMarker,
+  readCiLatch,
+  recordCiHandled,
 } from "../src/ci.ts";
-import { escalationReviewNote } from "../src/ci_escalation.ts";
+import { escalationReviewNote, escalationsForHead, recordEscalation } from "../src/ci_escalation.ts";
 import { reviewStuckStatePath } from "../src/claim.ts";
 import { isJumiReviewFinding, lastCheckTrailer } from "../src/followup.ts";
 import { FORGE_CAPABILITIES } from "../src/forge_capabilities.ts";
@@ -5046,5 +5048,135 @@ describe("escalated red-CI bypass enforcement", () => {
     expect(trailer?.state).toBe("failure");
     expect(trailer?.reason ?? "").toContain("blocking");
     expect(trailer?.reason ?? "").not.toContain("Escalated red-CI claim");
+  });
+
+  async function seedRejectedEscalation(store: MemorySkipLatchStore) {
+    await recordEscalation({
+      home: "revoke-test",
+      owner: "kirmanak",
+      repo: "demo",
+      issueNumber: 7,
+      prNumber: 7,
+      sha: "headsha",
+      check: "build",
+      reason: "upstream Koin crash; hold or pin",
+      skipLatches: store,
+    });
+    await recordCiHandled({
+      home: "revoke-test",
+      owner: "kirmanak",
+      repo: "demo",
+      issueNumber: 7,
+      prNumber: 7,
+      sha: "headsha",
+      checks: [
+        {
+          name: "build",
+          state: "failure",
+          description: "build failed",
+          jobId: 9,
+          capped: "build log",
+          logHash: "hash-build",
+        },
+      ],
+      skipLatches: store,
+    });
+  }
+
+  const revokeLatch = { owner: "kirmanak", repo: "demo", issueNumber: 7 };
+
+  test("a rejected escalation is revoked so the check returns to rerun/stuck", async () => {
+    const store = new MemorySkipLatchStore();
+    await seedRejectedEscalation(store);
+    const statuses: Array<{ state: string; description?: string }> = [];
+    const bodies: string[] = [];
+    const result = await publishReviewResult({
+      ...bypassOpts,
+      skipLatches: store,
+      escalationBypassCheck: "build",
+      resultMarkdown:
+        "src/foo.ts:12: \ud83d\udd34 bug: null deref. Guard it.\n<!-- jumi-check: failure; 1 blocking -->",
+      api: bypassApi(statuses, bodies),
+    });
+    expect(result).toEqual({ status: "posted" });
+    expect(statuses.at(-1)?.state).toBe("failure");
+    expect(await escalationsForHead(store, revokeLatch, "headsha")).toHaveLength(0);
+    expect((await readCiLatch(store, revokeLatch)).handled).toHaveLength(0);
+  });
+
+  test("an enforced bypass rejection revokes the escalation too", async () => {
+    const store = new MemorySkipLatchStore();
+    await seedRejectedEscalation(store);
+    const statuses: Array<{ state: string; description?: string }> = [];
+    const bodies: string[] = [];
+    const result = await publishReviewResult({
+      ...bypassOpts,
+      skipLatches: store,
+      escalationBypassCheck: "build",
+      resultMarkdown: "Looks good\n<!-- jumi-check: success -->",
+      api: bypassApi(statuses, bodies),
+    });
+    expect(result).toEqual({ status: "posted" });
+    expect(lastCheckTrailer(bodies.join("\n"))?.state).toBe("failure");
+    expect(await escalationsForHead(store, revokeLatch, "headsha")).toHaveLength(0);
+    expect((await readCiLatch(store, revokeLatch)).handled).toHaveLength(0);
+  });
+
+  test("a persisted escalation note revokes on failure without the explicit flag", async () => {
+    const store = new MemorySkipLatchStore();
+    await seedRejectedEscalation(store);
+    const statuses: Array<{ state: string; description?: string }> = [];
+    const bodies: string[] = [];
+    const note = escalationReviewNote({ check: "build", reason: "upstream Koin crash; hold or pin" });
+    const result = await publishReviewResult({
+      ...bypassOpts,
+      skipLatches: store,
+      resultMarkdown: `${note}\n\nsrc/foo.ts:12: \ud83d\udd34 bug: null deref. Guard it.\n<!-- jumi-check: failure; 1 blocking -->`,
+      api: bypassApi(statuses, bodies),
+    });
+    expect(result).toEqual({ status: "posted" });
+    expect(statuses.at(-1)?.state).toBe("failure");
+    expect(await escalationsForHead(store, revokeLatch, "headsha")).toHaveLength(0);
+    expect((await readCiLatch(store, revokeLatch)).handled).toHaveLength(0);
+  });
+
+  test("an accepted claim keeps the escalation and the handled mark", async () => {
+    const store = new MemorySkipLatchStore();
+    await seedRejectedEscalation(store);
+    const statuses: Array<{ state: string; description?: string }> = [];
+    const bodies: string[] = [];
+    const result = await publishReviewResult({
+      ...bypassOpts,
+      skipLatches: store,
+      escalationBypassCheck: "build",
+      resultMarkdown: "src/foo.ts:12: \u2753 maintainer: hold for a Koin release?\n<!-- jumi-check: success -->",
+      api: bypassApi(statuses, bodies),
+    });
+    expect(result).toEqual({ status: "posted" });
+    expect(statuses.at(-1)).toMatchObject({
+      state: "pending",
+      description: "waiting on maintainer: 1 question",
+    });
+    expect(await escalationsForHead(store, revokeLatch, "headsha")).toHaveLength(1);
+    expect((await readCiLatch(store, revokeLatch)).handled).toHaveLength(1);
+  });
+
+  test("the Pi revoke-only store revokes without other latch writes", async () => {
+    const store = new MemorySkipLatchStore();
+    await seedRejectedEscalation(store);
+    const statuses: Array<{ state: string; description?: string }> = [];
+    const bodies: string[] = [];
+    const result = await publishReviewResult({
+      ...bypassOpts,
+      escalationRevokeLatches: store,
+      escalationBypassCheck: "build",
+      resultMarkdown:
+        "src/foo.ts:12: \ud83d\udd34 bug: null deref. Guard it.\n<!-- jumi-check: failure; 1 blocking -->",
+      api: bypassApi(statuses, bodies),
+    });
+    expect(result).toEqual({ status: "posted" });
+    expect(statuses.at(-1)?.state).toBe("failure");
+    expect(await escalationsForHead(store, revokeLatch, "headsha")).toHaveLength(0);
+    expect((await readCiLatch(store, revokeLatch)).handled).toHaveLength(0);
   });
 });

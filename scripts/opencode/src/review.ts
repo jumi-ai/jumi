@@ -23,6 +23,7 @@ import {
 } from "./ci.ts";
 import {
   bypassCiFailedForReviewIfEscalated,
+  maybeRevokeRejectedEscalation,
   selectEffectiveVerdictWithEscalationBypass,
   withEscalationNote,
 } from "./ci_escalation.ts";
@@ -438,6 +439,8 @@ export interface PublishReviewOptions {
   resultRunner?: string | null;
   /** Escalated check the red-CI gate was bypassed for (falls back to the note in `resultMarkdown`). */
   escalationBypassCheck?: string;
+  // Latch store used only to revoke a rejected escalation (Pi passes its HOME store; other latch writes stay off).
+  escalationRevokeLatches?: SkipLatchStore;
   error?: string | null;
   logger?: (message: string) => void;
   /** Forge kind for the `forge` suggestion-metric label. Defaults to `gitea`. */
@@ -2287,6 +2290,9 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
       questions: holdMaintainerCount,
     });
   }
+  // A bypassed review that published failure voids the claim: revoke the stored escalation and handled mark.
+  // A held (accepted) claim keeps them via the maintainer count above.
+  await maybeRevokeRejectedEscalation(opts, extractWorkingIssueNumber(pr) ?? opts.prNumber, holdMaintainerCount, log);
   // Carried reviews name their source SHA in the status too, not just the
   // sticky, so the gate itself shows where the verdict came from.
   if (state === "success") {

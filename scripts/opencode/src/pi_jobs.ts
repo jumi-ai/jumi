@@ -796,6 +796,7 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
         ...(ciChecks ? { ciChecks, ciHeadSha: opts.headSha } : {}),
         ...(ciPendingOptional && ciPendingOptional.length > 0 ? { ciPendingOptional } : {}),
         ...(escalationBypassCheck ? { escalationBypassCheck } : {}),
+        escalationRevokeLatches: skipLatchesFor({ home: opts.config.home }),
         logger: log,
       });
       await persistPi({

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { CI_FAILED_REASON, type FailedCheck, readCiLatch } from "../src/ci.ts";
+import { CI_FAILED_REASON, type FailedCheck, readCiLatch, recordCiHandled } from "../src/ci.ts";
 import {
   ESCALATION_NOTE_PREFIX,
   escalationBypassCheckFromMarkdown,
@@ -8,7 +8,9 @@ import {
   escalationReviewNote,
   escalationsForHead,
   queueEscalationReview,
+  recordEscalation,
   rejectedEscalationBypassCheck,
+  revokeEscalationForRejectedReview,
   selectEffectiveVerdictWithEscalationBypass,
   shouldBypassCiFailedForReview,
   withEscalationNote,
@@ -469,5 +471,83 @@ describe("escalated red-CI bypass enforcement is code, not prompt", () => {
     expect(rejected.rejectedBypass).toBe("build");
     expect(rejected.description).toContain("maintainer:");
     expect(rejected.incomplete).toBe(false);
+  });
+});
+
+describe("rejected escalation revocation", () => {
+  test("revoke clears the escalation and the handled mark from both latch keys", async () => {
+    await withDirs(async (home) => {
+      const store = skipLatchesFor({ home });
+      const latch12 = { owner: "o", repo: "r", issueNumber: 12 };
+      const latch127 = { owner: "o", repo: "r", issueNumber: 127 };
+      await recordEscalation({
+        home,
+        owner: "o",
+        repo: "r",
+        issueNumber: 12,
+        prNumber: 127,
+        sha: "headsha",
+        check: "build",
+        reason: "upstream Koin crash; hold or pin",
+        skipLatches: store,
+      });
+      await recordCiHandled({
+        home,
+        owner: "o",
+        repo: "r",
+        issueNumber: 12,
+        prNumber: 127,
+        sha: "headsha",
+        checks: [failedCheck("build", 9)],
+        skipLatches: store,
+      });
+      // An unrelated escalation on another check must survive the revoke.
+      await recordEscalation({
+        home,
+        owner: "o",
+        repo: "r",
+        issueNumber: 12,
+        prNumber: 127,
+        sha: "headsha",
+        check: "docs",
+        reason: "unrelated",
+        skipLatches: store,
+      });
+      expect(await escalationsForHead(store, latch12, "headsha")).toHaveLength(2);
+      expect(await escalationsForHead(store, latch127, "headsha")).toHaveLength(2);
+      expect((await readCiLatch(store, latch12)).handled.map((entry) => entry.checkName)).toEqual(["build"]);
+
+      await revokeEscalationForRejectedReview({
+        store,
+        owner: "o",
+        repo: "r",
+        issueNumber: 12,
+        prNumber: 127,
+        sha: "headsha",
+        check: "build",
+        log: () => undefined,
+      });
+
+      expect((await escalationsForHead(store, latch12, "headsha")).map((entry) => entry.check)).toEqual(["docs"]);
+      expect((await escalationsForHead(store, latch127, "headsha")).map((entry) => entry.check)).toEqual(["docs"]);
+      expect((await readCiLatch(store, latch12)).handled).toHaveLength(0);
+    });
+  });
+
+  test("revoke is idempotent when nothing is stored", async () => {
+    await withDirs(async (home) => {
+      const store = skipLatchesFor({ home });
+      await revokeEscalationForRejectedReview({
+        store,
+        owner: "o",
+        repo: "r",
+        issueNumber: 12,
+        prNumber: 12,
+        sha: "headsha",
+        check: "build",
+        log: () => undefined,
+      });
+      expect(await escalationsForHead(store, { owner: "o", repo: "r", issueNumber: 12 }, "headsha")).toHaveLength(0);
+    });
   });
 });
