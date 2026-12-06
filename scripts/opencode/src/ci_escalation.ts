@@ -114,9 +114,7 @@ export async function removeEscalation(opts: {
     const raw = (await store.get(key)).ci;
     const state = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
     const existing = escalationsFromCi(state);
-    const next = existing.filter(
-      (entry) => !(entry.sha === opts.sha.toLowerCase() && entry.check === opts.check)
-    );
+    const next = existing.filter((entry) => !(entry.sha === opts.sha.toLowerCase() && entry.check === opts.check));
     if (next.length === existing.length) continue;
     await store.put(key, { ci: { ...state, escalations: next } });
   }
