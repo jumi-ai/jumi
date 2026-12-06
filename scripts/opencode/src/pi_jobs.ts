@@ -42,6 +42,7 @@ import {
 } from "./engine_scratch.ts";
 import { decideInfraRetry } from "./infra.ts";
 import { buildPiAttemptStamp, type PiAttemptRole, type PiAttemptStamp } from "./pi_attempt.ts";
+import { maybeQueuePiBodyOnlyReview } from "./pi_body_only_review.ts";
 import { checkAndCatchUpPiConflict, checkPiConflictNoChanges } from "./pi_conflict_catchup.ts";
 import {
   checkPiConflictPreCommit,
@@ -129,7 +130,6 @@ import {
 } from "./pi_verify_job.ts";
 import type { PiWorkerIntent } from "./pi_worker.ts";
 import type { IssueApi, Pull, ReviewApi } from "./ports.ts";
-import type { ReviewJob } from "./types.ts";
 import type { ProvenanceStore } from "./provenance.ts";
 import { decideQuotaRetry, type QuotaWaitDecision, QuotaWaitError } from "./quota.ts";
 import type { CiGateWait } from "./repo_settings.ts";
@@ -154,6 +154,7 @@ import { ReviewVerdictStore } from "./review_verdict_store.ts";
 import { appendRunnerStamp } from "./runners.ts";
 import { JUMI_SENTINEL_FILES } from "./sentinels.ts";
 import { skipLatchesFor } from "./skip_latches.ts";
+import type { ReviewJob } from "./types.ts";
 import { errorMessage, isAbortError } from "./util/error.ts";
 import { buildNoChangesSticky, WorkerResultStore } from "./worker_mcp.ts";
 
@@ -1203,67 +1204,6 @@ async function handlePiRedCiNoChanges(opts: {
   }
   await sticky(noChangesSticky);
   return { status: "no-changes" };
-}
-
-/**
- * Queue exactly one same-head `followup-body` review after a Pi follow-up
- * that pushed nothing on a no-changes outcome, mirroring legacy
- * `maybeQueueBodyOnlyReview`: the Jumi body region changed and the latest
- * Jumi review on the live head failed. Only no-changes outcomes queue, so a
- * `stuck:` skip never re-queues even though Pi refreshes the body there
- * too. Fail-open: a forge read or enqueue failure only logs.
- */
-async function maybeQueuePiBodyOnlyReview(opts: {
-  api: IssueApi;
-  owner: string;
-  repo: string;
-  prNumber: number;
-  result: ImplementResult | FollowUpResult | ConflictResult;
-  kind: PiWorkerJobKind;
-  refreshed: { changed: boolean; headSha: string; prUpdatedAt?: string };
-  fallbackHeadSha?: string;
-  botUsername: string;
-  reviewQueue?: PiWorkerJobOptions["reviewQueue"];
-  log: (message: string) => void;
-}): Promise<void> {
-  if (opts.kind !== "follow-up") return;
-  if (opts.result.status !== "no-changes") return;
-  if (!opts.reviewQueue) return;
-  const headSha = opts.refreshed.headSha || opts.fallbackHeadSha || "";
-  if (!headSha) return;
-  if (!opts.refreshed.changed) return;
-  let lastReviewFailed = false;
-  try {
-    const { isLastJumiReviewFailedOnHead, shouldQueueReviewAfterBodyChange } = await import("./followup.ts");
-    const { BODY_ONLY_REVIEW_ACTION } = await import("./review.ts");
-    const [comments, reviews] = await Promise.all([
-      opts.api.listIssueComments(opts.owner, opts.repo, opts.prNumber),
-      opts.api.listPullReviews(opts.owner, opts.repo, opts.prNumber),
-    ]);
-    lastReviewFailed = isLastJumiReviewFailedOnHead(
-      { jumiReviews: reviews, jumiStickies: comments },
-      headSha,
-      opts.botUsername
-    );
-    if (!shouldQueueReviewAfterBodyChange(opts.refreshed.changed, lastReviewFailed)) return;
-    const job: ReviewJob = {
-      delivery: `followup-body-${opts.prNumber}-${headSha}`,
-      owner: opts.owner,
-      repo: opts.repo,
-      prNumber: opts.prNumber,
-      action: BODY_ONLY_REVIEW_ACTION,
-      headSha,
-      receivedAt: new Date().toISOString(),
-      ...(opts.refreshed.prUpdatedAt ? { prUpdatedAt: opts.refreshed.prUpdatedAt } : {}),
-    };
-    try {
-      await opts.reviewQueue.enqueue(job);
-    } catch (err) {
-      opts.log(`body-only review requeue failed for ${opts.owner}/${opts.repo}#${opts.prNumber}: ${errorMessage(err)}`);
-    }
-  } catch (err) {
-    opts.log(`body-only review requeue skipped for ${opts.owner}/${opts.repo}#${opts.prNumber}: ${errorMessage(err)}`);
-  }
 }
 
 /**

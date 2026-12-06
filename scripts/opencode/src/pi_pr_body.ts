@@ -155,8 +155,7 @@ export async function refreshPiWorkerPrBody(opts: {
   try {
     const live = await (opts.api as PrBodyApi).getPR(opts.owner, opts.repo, opts.prNumber);
     const liveHeadSha = live.head?.sha ?? fallback;
-    const liveUpdatedAt =
-      typeof live.updated_at === "string" && live.updated_at ? live.updated_at : undefined;
+    const liveUpdatedAt = typeof live.updated_at === "string" && live.updated_at ? live.updated_at : undefined;
     const seen = {
       headSha: liveHeadSha,
       ...(liveUpdatedAt ? { prUpdatedAt: liveUpdatedAt } : {}),
