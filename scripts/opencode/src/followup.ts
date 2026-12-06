@@ -3758,9 +3758,7 @@ export async function implementFollowUp(
             // below instead of being dropped by the no-changes teardown.
             porcelain = await worktreePorcelain(loop);
             aheadOfOrigin = await commitsAheadOf(loop, `origin/${branch}`);
-            finalSha = (
-              await loop.runConfiguredGit(["rev-parse", "HEAD"], { cwd: worktree, env: loop.env })
-            ).trim();
+            finalSha = (await loop.runConfiguredGit(["rev-parse", "HEAD"], { cwd: worktree, env: loop.env })).trim();
             isCleanBaseMergeOnly = isCleanBaseMergeOnlyResult(
               mergeResult,
               porcelain,
