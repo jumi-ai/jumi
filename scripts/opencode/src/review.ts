@@ -22,12 +22,10 @@ import {
   reviewSkipReasonForCi,
 } from "./ci.ts";
 import {
-  escalationBypassCheckFromMarkdown,
   escalationBypassRejectionReason,
-  escalationMatchingChecks,
   escalationReviewNote,
-  escalationsForHead,
-  rejectedEscalationBypassCheck,
+  loadEscalationForCiSkip,
+  resolveRejectedEscalationBypass,
   shouldBypassCiFailedForReview,
 } from "./ci_escalation.ts";
 import { isEngineTempPath, porcelainPaths } from "./claimed_worktree.ts";
@@ -369,12 +367,7 @@ export interface ReviewOptions {
   inspectOtherChecks?: boolean;
   /** Review action: followup-body reviews run despite red CI. */
   reviewAction?: string;
-  /**
-   * Escalated failing check the red-CI gate was bypassed for. Set by the
-   * dispatcher that matched a stored escalation (or detected it on the
-   * legacy path); a bypassed review that succeeds with no open maintainer
-   * question is forced to failure at publish time.
-   */
+  /** Escalated check the red-CI gate was bypassed for (forced to failure without a maintainer question). */
   escalationBypassCheck?: string;
   /** Inspected non-Jumi checks on the head, forwarded when the caller already ran the CI inspection. */
   ciChecks?: CiCheckSummary[];
@@ -445,13 +438,7 @@ export interface PublishReviewOptions {
   resultReason?: string | null;
   /** Formatted stamp for the runner that produced `resultMarkdown`. */
   resultRunner?: string | null;
-  /**
-   * Escalated failing check the red-CI gate was bypassed for. A bypassed
-   * review that succeeds with no open maintainer question is forced to
-   * failure so prompt-ignoring output can never clear the red-CI gate.
-   * Falls back to the parent-prepended escalation note in `resultMarkdown`
-   * so reclaimed reviews stay enforced without a schema change.
-   */
+  /** Escalated check the red-CI gate was bypassed for (falls back to the note in `resultMarkdown`). */
   escalationBypassCheck?: string;
   error?: string | null;
   logger?: (message: string) => void;
@@ -2041,18 +2028,10 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
     nonBlockingRisks > 0
       ? describeSuccessWithNonBlockingRisks(publishedSuggestions, nonBlockingRisks, countedMaintainers)
       : describeSuccessReason(publishedSuggestions, countedMaintainers);
-  // Escalated red-CI bypass enforcement lives in code, not in the prompt:
-  // a review that ran despite `CI failed` may only succeed with at least one
-  // open maintainer question. A success trailer with none is forced to
-  // failure so a reviewer that ignores the escalation note can never clear
-  // the red-CI gate. The bypass travels as an explicit flag on live paths
-  // and as the parent-prepended escalation note in persisted markdown.
-  const explicitBypass = opts.escalationBypassCheck?.trim();
-  const escalationBypassCheck = explicitBypass
-    ? explicitBypass
-    : escalationBypassCheckFromMarkdown(opts.resultMarkdown ?? undefined);
-  const rejectedBypass = rejectedEscalationBypassCheck({
-    bypassCheck: escalationBypassCheck,
+  // Code enforcement for the escalated red-CI bypass (not prompt-only).
+  const rejectedBypass = resolveRejectedEscalationBypass({
+    escalationBypassCheck: opts.escalationBypassCheck,
+    resultMarkdown: opts.resultMarkdown,
     verdictIncomplete: parsed.verdict.incomplete,
     verdictState: parsed.verdict.state,
     openMaintainerQuestions: publishedMaintainers,
@@ -2501,25 +2480,14 @@ export async function reviewPullRequest(opts: ReviewOptions): Promise<ReviewResu
     }
     const ciSkip = reviewSkipReasonForCi(ci, ciWait);
     if (ciSkip) {
-      // Fail closed: the body-only re-review runs despite red CI only when
-      // a stored escalation for this head names a currently failing check.
-      // No escalation (or a latch blip) stays skipped.
-      if (!opts.home) return { status: "skipped", reason: ciSkip };
-      let esc: import("./ci_escalation.ts").CiEscalation | undefined;
-      try {
-        const { skipLatchesFor } = await import("./skip_latches.ts");
-        const stored = await escalationsForHead(
-          skipLatchesFor({ home: opts.home }),
-          { owner: opts.owner, repo: opts.repo, issueNumber: opts.prNumber },
-          reviewedHeadSha
-        );
-        esc = escalationMatchingChecks(
-          stored,
-          ci.failed.map((check) => check.name)
-        );
-      } catch {
-        return { status: "skipped", reason: ciSkip };
-      }
+      const esc = await loadEscalationForCiSkip({
+        home: opts.home,
+        owner: opts.owner,
+        repo: opts.repo,
+        prNumber: opts.prNumber,
+        headSha: reviewedHeadSha,
+        failedNames: ci.failed.map((check) => check.name),
+      });
       if (esc !== undefined && shouldBypassCiFailedForReview(opts.reviewAction, ciSkip, esc)) {
         opts.noCiNote = escalationReviewNote(esc);
         if (opts.escalationBypassCheck === undefined) opts.escalationBypassCheck = esc.check;

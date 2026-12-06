@@ -201,6 +201,48 @@ export function rejectedEscalationBypassCheck(input: {
   return input.bypassCheck;
 }
 
+/** Resolve the bypassed check (explicit flag, else persisted note) and enforce it. */
+export function resolveRejectedEscalationBypass(input: {
+  escalationBypassCheck?: string | null;
+  resultMarkdown?: string | null;
+  verdictIncomplete: boolean;
+  verdictState: "success" | "failure";
+  openMaintainerQuestions: number;
+}): string | undefined {
+  const explicit = input.escalationBypassCheck?.trim();
+  const bypassCheck = explicit ? explicit : escalationBypassCheckFromMarkdown(input.resultMarkdown ?? undefined);
+  return rejectedEscalationBypassCheck({
+    bypassCheck,
+    verdictIncomplete: input.verdictIncomplete,
+    verdictState: input.verdictState,
+    openMaintainerQuestions: input.openMaintainerQuestions,
+  });
+}
+
+/** Stored escalation for this head naming a currently failing check, if any. Fails closed. */
+export async function loadEscalationForCiSkip(input: {
+  home?: string;
+  owner: string;
+  repo: string;
+  prNumber: number;
+  headSha: string;
+  failedNames: readonly string[];
+  skipLatches?: SkipLatchStore;
+}): Promise<CiEscalation | undefined> {
+  if (!input.home) return undefined;
+  try {
+    const store = skipLatchesFor({ home: input.home, ...(input.skipLatches ? { skipLatches: input.skipLatches } : {}) });
+    const stored = await escalationsForHead(
+      store,
+      { owner: input.owner, repo: input.repo, issueNumber: input.prNumber },
+      input.headSha
+    );
+    return escalationMatchingChecks(stored, input.failedNames);
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Whether a red-CI skip must not apply. The body-only re-review runs
  * despite CI failed only when a stored escalation for this head names a
