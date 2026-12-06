@@ -21,7 +21,11 @@ import {
   resolveRequiredCiContexts,
   reviewSkipReasonForCi,
 } from "./ci.ts";
-import { bypassCiFailedForReviewIfEscalated, selectEffectiveVerdictWithEscalationBypass } from "./ci_escalation.ts";
+import {
+  bypassCiFailedForReviewIfEscalated,
+  selectEffectiveVerdictWithEscalationBypass,
+  withEscalationNote,
+} from "./ci_escalation.ts";
 import { isEngineTempPath, porcelainPaths } from "./claimed_worktree.ts";
 import { claudeApiKeySecrets } from "./claude_credentials.ts";
 import { cleanupJobHarnessTemp } from "./codex_home.ts";
@@ -2898,7 +2902,12 @@ export async function reviewPullRequest(opts: ReviewOptions): Promise<ReviewResu
           prNumber: pr.number,
         },
         reviewLabel,
-        persist: (markdown) => persistOutcome({ kind: "markdown", markdown }),
+        // The escalation note is parent-prepended here like every other
+        // persist/publish path, so a reclaimed carry stays under the same
+        // red-CI bypass enforcement via the markdown fallback when the
+        // explicit flag is gone (reclaim publishes persisted markdown).
+        persist: (markdown) =>
+          persistOutcome({ kind: "markdown", markdown: withEscalationNote(markdown, opts.noCiNote) }),
         publish: (markdown, _previousSha, findings) =>
           publishReviewResult({
             api: forgeApi,
@@ -2913,7 +2922,7 @@ export async function reviewPullRequest(opts: ReviewOptions): Promise<ReviewResu
             ...(opts.skipLatches ? { skipLatches: opts.skipLatches } : {}),
             ...(opts.automergeEnabled !== undefined ? { automergeEnabled: opts.automergeEnabled } : {}),
             ...(opts.trustedSenderLogins !== undefined ? { trustedSenderLogins: opts.trustedSenderLogins } : {}),
-            resultMarkdown: markdown,
+            resultMarkdown: withEscalationNote(markdown, opts.noCiNote),
             ...(opts.escalationBypassCheck ? { escalationBypassCheck: opts.escalationBypassCheck } : {}),
             logger: log,
             forgeKind: opts.forgeKind,

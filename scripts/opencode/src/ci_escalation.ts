@@ -150,6 +150,17 @@ export function escalationMatchingChecks(
  */
 export const ESCALATION_NOTE_PREFIX = "The head is red and the follow-up worker escalated failing check `";
 
+/**
+ * Prepend the parent escalation note once. Every persist/publish path on an
+ * escalated head must carry the note so a reclaimed review (published from
+ * persisted markdown without the explicit flag) stays under the same bypass
+ * enforcement via the markdown fallback.
+ */
+export function withEscalationNote(markdown: string, note: string | undefined): string {
+  if (!note || markdown.includes(note)) return markdown;
+  return `${note}\n\n${markdown}`;
+}
+
 /** Review prompt note for an escalated red head. */
 export function escalationReviewNote(escalation: { check: string; reason: string }): string {
   return (

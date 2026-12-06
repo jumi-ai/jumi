@@ -10,6 +10,7 @@ import {
   queueEscalationReview,
   rejectedEscalationBypassCheck,
   shouldBypassCiFailedForReview,
+  withEscalationNote,
 } from "../src/ci_escalation.ts";
 import { tryHandleEscalatedRedCi } from "../src/followup_escalation.ts";
 import { handlePiRedCiNoChanges } from "../src/pi_red_ci.ts";
@@ -389,5 +390,28 @@ describe("escalated red-CI bypass enforcement is code, not prompt", () => {
     const reason = escalationBypassRejectionReason("build");
     expect(reason).toContain("build");
     expect(reason).toContain("maintainer:");
+  });
+
+  test("every persist path prepends the note once so reclaims stay enforced", () => {
+    const note = escalationReviewNote({ check: "build", reason: "upstream Koin crash; hold or pin" });
+    const carried = "Carried forward from `abc123`: no new model review ran.\n\n<!-- jumi-check: success -->";
+    const persisted = withEscalationNote(carried, note);
+    expect(persisted.startsWith(note)).toBe(true);
+    expect(escalationBypassCheckFromMarkdown(persisted)).toBe("build");
+    expect(
+      rejectedEscalationBypassCheck({
+        bypassCheck: escalationBypassCheckFromMarkdown(persisted),
+        verdictIncomplete: false,
+        verdictState: "success",
+        openMaintainerQuestions: 0,
+      })
+    ).toBe("build");
+  });
+
+  test("note prepend is idempotent and absent without a note", () => {
+    const note = escalationReviewNote({ check: "build", reason: "upstream Koin crash; hold or pin" });
+    const once = withEscalationNote("body", note);
+    expect(withEscalationNote(once, note)).toBe(once);
+    expect(withEscalationNote("body", undefined)).toBe("body");
   });
 });
