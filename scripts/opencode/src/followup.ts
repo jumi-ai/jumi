@@ -3802,42 +3802,49 @@ export async function implementFollowUp(
           // budget and falls back to today's sit with an error note.
           const redChecks = ci.unhandled;
           const escalation = workerStore.getEscalation();
-          if (
-            await tryHandleEscalatedRedCi({
-              redChecks,
-              escalation,
-              isCleanBaseMergeOnly,
-              home: opts.home,
-              owner,
-              repo,
-              issueNumber,
-              prNumber: pr.number,
-              headSha: pr.head.sha,
-              sha: sha || pr.head.sha,
-              reviewQueue: opts.reviewQueue,
-              latches,
-              redact: (value) => redactGitSecrets(value, workerPublishSecrets(loop.auth.token, jobChain)),
-              log,
-              sticky,
-              recordAttempt,
-              destroyWorkspace: () => runtime.destroyRuntimeWorkspace(loop, { pushLanded: false, logger: log }),
-              refreshBody: () =>
-                refreshPullRequestBody(prFileContents, prRemaining, sha || pr.head.sha).then((r) => r.prUpdatedAt),
-              refreshTitle: () =>
-                refreshPullRequestTitle(workerStore.getPrTitle(), sha || pr.head.sha).then(() => undefined),
-            })
-          ) {
+          const escalationOutcome = await tryHandleEscalatedRedCi({
+            redChecks,
+            escalation,
+            isCleanBaseMergeOnly,
+            home: opts.home,
+            owner,
+            repo,
+            issueNumber,
+            prNumber: pr.number,
+            headSha: pr.head.sha,
+            sha: sha || pr.head.sha,
+            reviewQueue: opts.reviewQueue,
+            latches,
+            redact: (value) => redactGitSecrets(value, workerPublishSecrets(loop.auth.token, jobChain)),
+            log,
+            sticky,
+            recordAttempt,
+            destroyWorkspace: () => runtime.destroyRuntimeWorkspace(loop, { pushLanded: false, logger: log }),
+            refreshBody: () =>
+              refreshPullRequestBody(prFileContents, prRemaining, sha || pr.head.sha).then((r) => r.prUpdatedAt),
+            refreshTitle: () =>
+              refreshPullRequestTitle(workerStore.getPrTitle(), sha || pr.head.sha).then(() => undefined),
+          });
+          if (escalationOutcome.escalated && escalationOutcome.remaining.length === 0) {
             return { status: "no-changes" };
           }
+          // An escalation covers only its named check; any other unhandled
+          // red check still goes through today's rerun/stuck handling.
+          const effectiveRedChecks = escalationOutcome.escalated ? escalationOutcome.remaining : redChecks;
+          const escalationStickyPart = escalationOutcome.escalated
+            ? escalationOutcome.escalationSticky
+            : undefined;
+          const withEscalationNote = (body: string): string =>
+            escalationStickyPart ? `${escalationStickyPart}\n\n${body}` : body;
           const rerunEnabled =
-            redChecks.length > 0 &&
+            effectiveRedChecks.length > 0 &&
             !isCleanBaseMergeOnly &&
             isAutoRerunFlakesEnabled(failOpenLoadFromSnapshot(settingsSnapshot));
           if (rerunEnabled) {
-            let budget: { toRerun: typeof redChecks; exhausted: typeof redChecks } | undefined;
+            let budget: { toRerun: typeof effectiveRedChecks; exhausted: typeof effectiveRedChecks } | undefined;
             try {
               const ciState = await readCiLatch(latches, latchKey);
-              budget = splitRerunBudget(ciState, pr.head.sha, redChecks);
+              budget = splitRerunBudget(ciState, pr.head.sha, effectiveRedChecks);
             } catch {
               budget = undefined;
             }
@@ -3896,7 +3903,7 @@ export async function implementFollowUp(
               const refreshed = await refreshPullRequestBody(prFileContents, prRemaining, sha || pr.head.sha);
               await refreshPullRequestTitle(workerStore.getPrTitle(), sha || pr.head.sha);
               await maybeQueueBodyOnlyReview(refreshed, sha || pr.head.sha);
-              await sticky(parts.join("\n\n"), pr.number);
+              await sticky(withEscalationNote(parts.join("\n\n")), pr.number);
               await recordAttempt(sha || pr.head.sha);
               await runtime.destroyRuntimeWorkspace(loop, { pushLanded: false, logger: log });
               return { status: "no-changes" };
@@ -3905,7 +3912,7 @@ export async function implementFollowUp(
               // Budget spent: today's behaviour applies (green on base latches
               // stuck, otherwise the no-changes sit), with a note that the
               // automatic rerun already happened.
-              const prAttributed = attributableToPr(ci.unhandled, baseForMarkdown(ci));
+              const prAttributed = attributableToPr(effectiveRedChecks, baseForMarkdown(ci));
               if (prAttributed.length > 0) {
                 const baseRef = pr.base.ref || opts.job.defaultBranch;
                 const listed = prAttributed.map((name) => `\`${name}\``).join(", ");
@@ -3917,7 +3924,9 @@ export async function implementFollowUp(
                 await refreshPullRequestBody(prFileContents, prRemaining, sha || pr.head.sha);
                 await refreshPullRequestTitle(workerStore.getPrTitle(), sha || pr.head.sha);
                 await sticky(
-                  `${buildStuckSticky(reason, redactedReason)}\n\n${rerunExhaustedComment(budget.exhausted)}`,
+                  withEscalationNote(
+                    `${buildStuckSticky(reason, redactedReason)}\n\n${rerunExhaustedComment(budget.exhausted)}`
+                  ),
                   pr.number
                 );
                 await runtime.destroyRuntimeWorkspace(loop, { pushLanded: false, logger: log });
@@ -3926,7 +3935,10 @@ export async function implementFollowUp(
               const refreshed = await refreshPullRequestBody(prFileContents, prRemaining, sha || pr.head.sha);
               await refreshPullRequestTitle(workerStore.getPrTitle(), sha || pr.head.sha);
               await maybeQueueBodyOnlyReview(refreshed, sha || pr.head.sha);
-              await sticky(`${noChangesSticky}\n\n${rerunExhaustedComment(budget.exhausted)}`, pr.number);
+              await sticky(
+                withEscalationNote(`${noChangesSticky}\n\n${rerunExhaustedComment(budget.exhausted)}`),
+                pr.number
+              );
               await recordAttempt(sha || pr.head.sha);
               await runtime.destroyRuntimeWorkspace(loop, { pushLanded: false, logger: log });
               return { status: "no-changes" };
@@ -3938,7 +3950,7 @@ export async function implementFollowUp(
           // no-changes disposition and its CI-handled record so the PR stays
           // actionable (`stuck:` latches and boards as needs_kick) instead of
           // sitting silently. Red-on-base keeps today's handling.
-          const prAttributed = attributableToPr(ci.unhandled, baseForMarkdown(ci));
+          const prAttributed = attributableToPr(effectiveRedChecks, baseForMarkdown(ci));
           if (prAttributed.length > 0) {
             const baseRef = pr.base.ref || opts.job.defaultBranch;
             const listed = prAttributed.map((name) => `\`${name}\``).join(", ");
@@ -3949,14 +3961,14 @@ export async function implementFollowUp(
             log(`blocked no-changes: ${listed} green on base`);
             await refreshPullRequestBody(prFileContents, prRemaining, sha || pr.head.sha);
             await refreshPullRequestTitle(workerStore.getPrTitle(), sha || pr.head.sha);
-            await sticky(buildStuckSticky(reason, redactedReason), pr.number);
+            await sticky(withEscalationNote(buildStuckSticky(reason, redactedReason)), pr.number);
             await runtime.destroyRuntimeWorkspace(loop, { pushLanded: false, logger: log });
             return { status: "skipped", reason };
           }
           const refreshed = await refreshPullRequestBody(prFileContents, prRemaining, sha || pr.head.sha);
           await refreshPullRequestTitle(workerStore.getPrTitle(), sha || pr.head.sha);
           await maybeQueueBodyOnlyReview(refreshed, sha || pr.head.sha);
-          await sticky(noChangesSticky, pr.number);
+          await sticky(withEscalationNote(noChangesSticky), pr.number);
           await recordAttempt(sha || pr.head.sha);
           await runtime.destroyRuntimeWorkspace(loop, { pushLanded: false, logger: log });
           return { status: "no-changes" };

@@ -90,6 +90,10 @@ export async function handlePiRedCiNoChanges(opts: {
             normalizeEscalationCheckName(check.name) === normalizeEscalationCheckName(opts.escalation?.check ?? "")
         )
       : [];
+  // An escalation covers only its named check; any other unhandled red check
+  // still goes through today's rerun/stuck handling in the same round.
+  let escalationStickyPart: string | undefined;
+  let effectiveRedChecks = redChecks;
   if (opts.escalation && escalatedRedChecks.length > 0) {
     const redactedEsc = redactGitSecrets(opts.escalation.reason, opts.publishSecrets);
     opts.log(`worker result: escalate from tool for ${opts.escalation.check}`);
@@ -123,9 +127,19 @@ export async function handlePiRedCiNoChanges(opts: {
     } catch {
       /* Fail open: escalation still queues the review. */
     }
-    await sticky(buildEscalationSticky(opts.escalation.check, redactedEsc));
-    return { status: "no-changes" };
+    escalationStickyPart = buildEscalationSticky(opts.escalation.check, redactedEsc);
+    effectiveRedChecks = redChecks.filter((check) => !escalatedRedChecks.includes(check));
+    if (effectiveRedChecks.length === 0) {
+      await sticky(escalationStickyPart);
+      return { status: "no-changes" };
+    }
+    const rest = effectiveRedChecks.map((check) => `\`${check.name}\``).join(", ");
+    opts.log(
+      `escalation covers \`${opts.escalation.check}\`; ${effectiveRedChecks.length} other red check(s) (${rest}) still need rerun/stuck handling`
+    );
   }
+  const withEscalationNote = (body: string): string =>
+    escalationStickyPart ? `${escalationStickyPart}\n\n${body}` : body;
   if (opts.escalation && redChecks.length > 0 && escalatedRedChecks.length === 0) {
     opts.log(
       `escalation check \`${opts.escalation.check}\` names no unhandled failure on this head; ignoring the escalation`
@@ -134,11 +148,11 @@ export async function handlePiRedCiNoChanges(opts: {
   // Post-`no_changes` automatic rerun: the first `no_changes` reruns even
   // when the check is green on the base; once the budget is spent today's
   // green-on-base guard applies. A failed rerun API call spends no budget.
-  if (opts.autoRerunEnabled && redChecks.length > 0) {
-    let budget: { toRerun: typeof redChecks; exhausted: typeof redChecks } | undefined;
+  if (opts.autoRerunEnabled && effectiveRedChecks.length > 0) {
+    let budget: { toRerun: typeof effectiveRedChecks; exhausted: typeof effectiveRedChecks } | undefined;
     try {
       const ciState = await readCiLatch(latches, latchKey);
-      budget = splitRerunBudget(ciState, opts.headSha, redChecks);
+      budget = splitRerunBudget(ciState, opts.headSha, effectiveRedChecks);
     } catch {
       budget = undefined;
     }
@@ -193,11 +207,11 @@ export async function handlePiRedCiNoChanges(opts: {
       if (successes.length > 0) parts.push(rerunsCommentFor(successes));
       if (budget.exhausted.length > 0) parts.push(rerunExhaustedComment(budget.exhausted));
       for (const failure of failures) parts.push(rerunFailedComment([failure.check], failure.error));
-      await sticky(parts.join("\n\n"));
+      await sticky(withEscalationNote(parts.join("\n\n")));
       return { status: "no-changes" };
     }
     if (budget && budget.toRerun.length === 0 && budget.exhausted.length > 0) {
-      const prAttributed = attributableToPr(opts.ci.unhandled, baseForMarkdown(opts.ci));
+      const prAttributed = attributableToPr(effectiveRedChecks, baseForMarkdown(opts.ci));
       if (prAttributed.length > 0) {
         const baseRef = opts.baseRef ?? "base";
         const baseSha = (opts.ci.baseSha ?? opts.baseShaFallback ?? "").slice(0, 12);
@@ -207,14 +221,16 @@ export async function handlePiRedCiNoChanges(opts: {
           `(${baseRef}@${baseSha}): the failure is attributable to ` +
           `this PR, not pre-existing. Fix the failure instead of reporting no changes.`;
         opts.log(`blocked no-changes: ${listed} green on base`);
-        await sticky(`${buildStuckSticky(reason, redactedReason)}\n\n${rerunExhaustedComment(budget.exhausted)}`);
+        await sticky(
+          withEscalationNote(`${buildStuckSticky(reason, redactedReason)}\n\n${rerunExhaustedComment(budget.exhausted)}`)
+        );
         return { status: "skipped", reason };
       }
-      await sticky(`${noChangesSticky}\n\n${rerunExhaustedComment(budget.exhausted)}`);
+      await sticky(withEscalationNote(`${noChangesSticky}\n\n${rerunExhaustedComment(budget.exhausted)}`));
       return { status: "no-changes" };
     }
   }
-  const prAttributed = attributableToPr(opts.ci.unhandled, baseForMarkdown(opts.ci));
+  const prAttributed = attributableToPr(effectiveRedChecks, baseForMarkdown(opts.ci));
   if (prAttributed.length > 0) {
     const baseRef = opts.baseRef ?? "base";
     const baseSha = (opts.ci.baseSha ?? opts.baseShaFallback ?? "").slice(0, 12);
@@ -224,9 +240,9 @@ export async function handlePiRedCiNoChanges(opts: {
       `(${baseRef}@${baseSha}): the failure is attributable to ` +
       `this PR, not pre-existing. Fix the failure instead of reporting no changes.`;
     opts.log(`blocked no-changes: ${listed} green on base`);
-    await sticky(buildStuckSticky(reason, redactedReason));
+    await sticky(withEscalationNote(buildStuckSticky(reason, redactedReason)));
     return { status: "skipped", reason };
   }
-  await sticky(noChangesSticky);
+  await sticky(withEscalationNote(noChangesSticky));
   return { status: "no-changes" };
 }

@@ -1,7 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import { CI_FAILED_REASON } from "../src/ci.ts";
+import { CI_FAILED_REASON, type FailedCheck } from "../src/ci.ts";
 import { escalationMatchingChecks, shouldBypassCiFailedForReview } from "../src/ci_escalation.ts";
+import { tryHandleEscalatedRedCi } from "../src/followup_escalation.ts";
+import { handlePiRedCiNoChanges } from "../src/pi_red_ci.ts";
 import { BODY_ONLY_REVIEW_ACTION } from "../src/review.ts";
+import { skipLatchesFor } from "../src/skip_latches.ts";
+import { withDirs } from "./harness/temp.ts";
 
 describe("red-CI body-only bypass needs a stored escalation", () => {
   const stored = [{ sha: "abc", check: "build", reason: "upstream" }];
@@ -24,5 +28,132 @@ describe("red-CI body-only bypass needs a stored escalation", () => {
   test("other actions and other skip reasons never bypass", () => {
     expect(shouldBypassCiFailedForReview("review", CI_FAILED_REASON, matched)).toBe(false);
     expect(shouldBypassCiFailedForReview(BODY_ONLY_REVIEW_ACTION, "CI pending", matched)).toBe(false);
+  });
+});
+
+function failedCheck(name: string, jobId: number): FailedCheck {
+  return { name, state: "failure", description: `${name} failed`, jobId, capped: `${name} log`, logHash: `hash-${name}` };
+}
+
+describe("single-check escalation leaves other red checks on the rerun/stuck path", () => {
+  test("legacy: matched check is recorded while the other check stays remaining", async () => {
+    await withDirs(async (home) => {
+      const redChecks = [failedCheck("build", 9), failedCheck("lint", 10)];
+      const queued: unknown[] = [];
+      const stickies: string[] = [];
+      let attempts = 0;
+      let destroyed = false;
+      const outcome = await tryHandleEscalatedRedCi({
+        redChecks,
+        escalation: { check: "build", reason: "upstream Koin crash; hold or pin 2.4.21" },
+        isCleanBaseMergeOnly: false,
+        home,
+        owner: "o",
+        repo: "r",
+        issueNumber: 12,
+        prNumber: 127,
+        headSha: "headsha",
+        sha: "headsha",
+        reviewQueue: { enqueue: async (job: unknown) => void queued.push(job) },
+        latches: skipLatchesFor({ home }),
+        redact: (value) => value,
+        log: () => undefined,
+        sticky: async (body) => void stickies.push(body),
+        recordAttempt: async () => void attempts++,
+        destroyWorkspace: async () => void (destroyed = true),
+        refreshBody: async () => undefined,
+        refreshTitle: async () => undefined,
+      });
+      // The escalation is recorded and the review queued, but the round is
+      // not finished: the non-escalated check still needs rerun/stuck.
+      expect(outcome.escalated).toBe(true);
+      expect(outcome.remaining.map((check) => check.name)).toEqual(["lint"]);
+      expect(outcome.escalationSticky).toContain("build");
+      expect(queued).toHaveLength(1);
+      expect(stickies).toHaveLength(0);
+      expect(attempts).toBe(0);
+      expect(destroyed).toBe(false);
+    });
+  });
+
+  test("legacy: escalation covering every red check finishes the round", async () => {
+    await withDirs(async (home) => {
+      const queued: unknown[] = [];
+      const stickies: string[] = [];
+      const outcome = await tryHandleEscalatedRedCi({
+        redChecks: [failedCheck("build", 9)],
+        escalation: { check: "build", reason: "upstream Koin crash; hold or pin 2.4.21" },
+        isCleanBaseMergeOnly: false,
+        home,
+        owner: "o",
+        repo: "r",
+        issueNumber: 12,
+        prNumber: 127,
+        headSha: "headsha",
+        sha: "headsha",
+        reviewQueue: { enqueue: async (job: unknown) => void queued.push(job) },
+        latches: skipLatchesFor({ home }),
+        redact: (value) => value,
+        log: () => undefined,
+        sticky: async (body) => void stickies.push(body),
+        recordAttempt: async () => undefined,
+        destroyWorkspace: async () => undefined,
+        refreshBody: async () => undefined,
+        refreshTitle: async () => undefined,
+      });
+      expect(outcome.escalated).toBe(true);
+      expect(outcome.remaining).toHaveLength(0);
+      expect(queued).toHaveLength(1);
+      expect(stickies).toHaveLength(1);
+      expect(stickies[0]).toContain("build");
+    });
+  });
+
+  test("pi: non-escalated check still gets its automatic rerun in the same round", async () => {
+    await withDirs(async (home) => {
+      const rerunCalls: number[] = [];
+      const stickies: string[] = [];
+      const queued: unknown[] = [];
+      const api = {
+        findStickyIssueComment: async () => undefined,
+        createIssueComment: async (_o: string, _r: string, _i: number, body: string) => void stickies.push(body),
+        updateIssueComment: async (_o: string, _r: string, _id: number, body: string) => void stickies.push(body),
+        rerunActionJob: async (_o: string, _r: string, jobId: number) => void rerunCalls.push(jobId),
+      };
+      const result = await handlePiRedCiNoChanges({
+        api: api as never,
+        owner: "o",
+        repo: "r",
+        issueNumber: 12,
+        prNumber: 127,
+        headSha: "headsha",
+        home,
+        botUsername: "jumi",
+        ci: {
+          sha: "headsha",
+          pending: false,
+          failed: [failedCheck("build", 9), failedCheck("lint", 10)],
+          unhandled: [failedCheck("build", 9), failedCheck("lint", 10)],
+          empty: false,
+          checks: [],
+          pendingOptional: [],
+        },
+        autoRerunEnabled: true,
+        noChangesReason: "nothing to fix",
+        escalation: { check: "build", reason: "upstream Koin crash; hold or pin 2.4.21" },
+        reviewQueue: { enqueue: async (job: unknown) => void queued.push(job) },
+        runnerLabel: undefined,
+        publishSecrets: [],
+        log: () => undefined,
+      });
+      expect(result).toEqual({ status: "no-changes" });
+      // Only the non-escalated check reruns; the escalated one is exempt.
+      expect(rerunCalls).toEqual([10]);
+      expect(queued).toHaveLength(1);
+      // The single sticky mentions both the escalation and the rerun.
+      expect(stickies).toHaveLength(1);
+      expect(stickies[0]).toContain("build");
+      expect(stickies[0]).toContain("lint");
+    });
   });
 });
