@@ -1,9 +1,14 @@
 import { describe, expect, test } from "bun:test";
 import { CI_FAILED_REASON, type FailedCheck, readCiLatch } from "../src/ci.ts";
 import {
+  ESCALATION_NOTE_PREFIX,
+  escalationBypassCheckFromMarkdown,
+  escalationBypassRejectionReason,
   escalationMatchingChecks,
+  escalationReviewNote,
   escalationsForHead,
   queueEscalationReview,
+  rejectedEscalationBypassCheck,
   shouldBypassCiFailedForReview,
 } from "../src/ci_escalation.ts";
 import { tryHandleEscalatedRedCi } from "../src/followup_escalation.ts";
@@ -312,5 +317,77 @@ describe("escalation review enqueue is fail-closed", () => {
       );
       expect(stored).toHaveLength(0);
     });
+  });
+});
+
+describe("escalated red-CI bypass enforcement is code, not prompt", () => {
+  test("the parent-prepended note round-trips the escalated check", () => {
+    const note = escalationReviewNote({ check: "build", reason: "upstream Koin crash; hold or pin" });
+    expect(note.startsWith(ESCALATION_NOTE_PREFIX)).toBe(true);
+    expect(escalationBypassCheckFromMarkdown(note)).toBe("build");
+  });
+
+  test("markdown without the note names no bypass", () => {
+    expect(escalationBypassCheckFromMarkdown("Looks good\n<!-- jumi-check: success -->")).toBeUndefined();
+    expect(escalationBypassCheckFromMarkdown(undefined)).toBeUndefined();
+    expect(escalationBypassCheckFromMarkdown(`${ESCALATION_NOTE_PREFIX.slice(0, 10)} truncated`)).toBeUndefined();
+  });
+
+  test("bypassed success with no open maintainer question is rejected", () => {
+    expect(
+      rejectedEscalationBypassCheck({
+        bypassCheck: "build",
+        verdictIncomplete: false,
+        verdictState: "success",
+        openMaintainerQuestions: 0,
+      })
+    ).toBe("build");
+  });
+
+  test("bypassed success with an open maintainer question passes through", () => {
+    expect(
+      rejectedEscalationBypassCheck({
+        bypassCheck: "build",
+        verdictIncomplete: false,
+        verdictState: "success",
+        openMaintainerQuestions: 1,
+      })
+    ).toBeUndefined();
+  });
+
+  test("bypassed failure and incomplete reviews are not rejection targets", () => {
+    expect(
+      rejectedEscalationBypassCheck({
+        bypassCheck: "build",
+        verdictIncomplete: false,
+        verdictState: "failure",
+        openMaintainerQuestions: 0,
+      })
+    ).toBeUndefined();
+    expect(
+      rejectedEscalationBypassCheck({
+        bypassCheck: "build",
+        verdictIncomplete: true,
+        verdictState: "success",
+        openMaintainerQuestions: 0,
+      })
+    ).toBeUndefined();
+  });
+
+  test("no bypass flag means no rejection", () => {
+    expect(
+      rejectedEscalationBypassCheck({
+        bypassCheck: undefined,
+        verdictIncomplete: false,
+        verdictState: "success",
+        openMaintainerQuestions: 0,
+      })
+    ).toBeUndefined();
+  });
+
+  test("rejection reason names the check and the required maintainer question", () => {
+    const reason = escalationBypassRejectionReason("build");
+    expect(reason).toContain("build");
+    expect(reason).toContain("maintainer:");
   });
 });

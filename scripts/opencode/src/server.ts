@@ -270,6 +270,7 @@ export async function runReviewJob(
     return { status: "skipped", reason: conflict };
   }
   let noCiNote: string | undefined;
+  let escalationBypassCheck: string | undefined;
   let ciChecks: CiCheckSummary[] | undefined;
   let ciPendingOptional: readonly string[] | undefined;
   let headFailedCheckNames: string[] = [];
@@ -338,6 +339,7 @@ export async function runReviewJob(
       }
       if (esc !== undefined && shouldBypassCiFailedForReview(job.action, ciSkip, esc)) {
         noCiNote = escalationReviewNote(esc);
+        escalationBypassCheck = esc.check;
         logger(`${job.owner}/${job.repo}#${job.prNumber} body-only review runs despite: ${ciSkip}`);
       } else {
         logger(`${job.owner}/${job.repo}#${job.prNumber} skipped: ${ciSkip}`);
@@ -418,6 +420,7 @@ export async function runReviewJob(
       ...(ciChecks ? { ciChecks, ciHeadSha: job.headSha } : {}),
       ...(ciPendingOptional && ciPendingOptional.length > 0 ? { ciPendingOptional } : {}),
       noCiNote,
+      ...(escalationBypassCheck ? { escalationBypassCheck } : {}),
       previousError: extras.previousError,
       failedRunner: extras.failedRunner,
       ...(extras.verdictContract ? { verdictContract: extras.verdictContract } : {}),

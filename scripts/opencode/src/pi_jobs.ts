@@ -574,6 +574,7 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
   // before any session runs. The lookup-failed and absent markers flow back
   // to the tick, whose settle paths never spawn a legacy runner.
   let noCiNote: string | undefined;
+  let escalationBypassCheck: string | undefined;
   let ciChecks: CiCheckSummary[] | undefined;
   let ciPendingOptional: readonly string[] | undefined;
   let headFailedCheckNames: string[] = [];
@@ -645,6 +646,7 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
         }
         if (esc !== undefined && shouldBypassCiFailedForReview(opts.action, ciSkip, esc)) {
           noCiNote = escalationReviewNote(esc);
+          escalationBypassCheck = esc.check;
           log(`${opts.owner}/${opts.repo}#${opts.prNumber} body-only review runs despite: ${ciSkip}`);
         } else {
           if (ciSkip !== CI_ABSENT_REASON && ciSkip !== CI_LOOKUP_FAILED_REASON) {
@@ -788,6 +790,7 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
         ...(ciChecks ? { ciChecks, ciHeadSha: opts.headSha } : {}),
         ...(ciPendingOptional && ciPendingOptional.length > 0 ? { ciPendingOptional } : {}),
         ...(noCiNote ? { noCiNote } : {}),
+        ...(escalationBypassCheck ? { escalationBypassCheck } : {}),
         logger: log,
       });
       await persistPi({

@@ -143,14 +143,63 @@ export function escalationMatchingChecks(
   return escalations.find((entry) => normalized.has(normalizeEscalationCheckName(entry.check)));
 }
 
+/**
+ * Stable prefix of the parent-prepended escalation note. `publishReviewResult`
+ * also recognizes this prefix inside persisted markdown so reclaimed reviews
+ * stay under the same bypass enforcement as live ones.
+ */
+export const ESCALATION_NOTE_PREFIX =
+  "The head is red and the follow-up worker escalated failing check `";
+
 /** Review prompt note for an escalated red head. */
 export function escalationReviewNote(escalation: { check: string; reason: string }): string {
   return (
-    `The head is red and the follow-up worker escalated failing check \`${escalation.check}\` as not fixable ` +
+    `${ESCALATION_NOTE_PREFIX}${escalation.check}\` as not fixable ` +
     `in this repository without narrowing the PR. Verify the claim against the escalation reason and the ` +
     `failing logs: ${escalation.reason} If the claim holds, publish a success trailer with only ` +
     `\u2753 maintainer: items carrying the options. If it does not hold, publish a normal failing review.`
   );
+}
+
+/**
+ * Escalated check named by a parent-prepended escalation note in review
+ * markdown, if any. The note is injected parent-side, so a reviewer model
+ * can neither plant it (planting only fails its own review) nor strip it.
+ */
+export function escalationBypassCheckFromMarkdown(markdown: string | undefined): string | undefined {
+  if (!markdown) return undefined;
+  const at = markdown.indexOf(ESCALATION_NOTE_PREFIX);
+  if (at === -1) return undefined;
+  const rest = markdown.slice(at + ESCALATION_NOTE_PREFIX.length);
+  const end = rest.indexOf("`");
+  if (end <= 0) return undefined;
+  const check = rest.slice(0, end).trim();
+  return check ? check : undefined;
+}
+
+/** Failure reason published when a bypassed review claims success with no open maintainer question. */
+export function escalationBypassRejectionReason(check: string): string {
+  return `Escalated red-CI claim for \`${check}\` needs an open \u2753 maintainer: question`;
+}
+
+/**
+ * Code enforcement for the escalated red-CI bypass: a review that ran despite
+ * `CI failed` may only succeed with at least one open maintainer question. A
+ * success trailer with none is rejected (the caller forces failure) so a
+ * reviewer that ignores the escalation note can never clear the red-CI gate
+ * and launder the named check.
+ */
+export function rejectedEscalationBypassCheck(input: {
+  bypassCheck: string | undefined;
+  verdictIncomplete: boolean;
+  verdictState: "success" | "failure";
+  openMaintainerQuestions: number;
+}): string | undefined {
+  if (input.bypassCheck === undefined) return undefined;
+  if (input.verdictIncomplete) return undefined;
+  if (input.verdictState !== "success") return undefined;
+  if (input.openMaintainerQuestions > 0) return undefined;
+  return input.bypassCheck;
 }
 
 /**

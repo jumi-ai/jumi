@@ -22,9 +22,12 @@ import {
   reviewSkipReasonForCi,
 } from "./ci.ts";
 import {
+  escalationBypassCheckFromMarkdown,
+  escalationBypassRejectionReason,
   escalationMatchingChecks,
   escalationReviewNote,
   escalationsForHead,
+  rejectedEscalationBypassCheck,
   shouldBypassCiFailedForReview,
 } from "./ci_escalation.ts";
 import { isEngineTempPath, porcelainPaths } from "./claimed_worktree.ts";
@@ -366,6 +369,13 @@ export interface ReviewOptions {
   inspectOtherChecks?: boolean;
   /** Review action: followup-body reviews run despite red CI. */
   reviewAction?: string;
+  /**
+   * Escalated failing check the red-CI gate was bypassed for. Set by the
+   * dispatcher that matched a stored escalation (or detected it on the
+   * legacy path); a bypassed review that succeeds with no open maintainer
+   * question is forced to failure at publish time.
+   */
+  escalationBypassCheck?: string;
   /** Inspected non-Jumi checks on the head, forwarded when the caller already ran the CI inspection. */
   ciChecks?: CiCheckSummary[];
   /** Head the forwarded `ciChecks` were inspected on. Defaults to the reviewed head. */
@@ -435,6 +445,14 @@ export interface PublishReviewOptions {
   resultReason?: string | null;
   /** Formatted stamp for the runner that produced `resultMarkdown`. */
   resultRunner?: string | null;
+  /**
+   * Escalated failing check the red-CI gate was bypassed for. A bypassed
+   * review that succeeds with no open maintainer question is forced to
+   * failure so prompt-ignoring output can never clear the red-CI gate.
+   * Falls back to the parent-prepended escalation note in `resultMarkdown`
+   * so reclaimed reviews stay enforced without a schema change.
+   */
+  escalationBypassCheck?: string;
   error?: string | null;
   logger?: (message: string) => void;
   /** Forge kind for the `forge` suggestion-metric label. Defaults to `gitea`. */
@@ -2023,10 +2041,39 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
     nonBlockingRisks > 0
       ? describeSuccessWithNonBlockingRisks(publishedSuggestions, nonBlockingRisks, countedMaintainers)
       : describeSuccessReason(publishedSuggestions, countedMaintainers);
+  // Escalated red-CI bypass enforcement lives in code, not in the prompt:
+  // a review that ran despite `CI failed` may only succeed with at least one
+  // open maintainer question. A success trailer with none is forced to
+  // failure so a reviewer that ignores the escalation note can never clear
+  // the red-CI gate. The bypass travels as an explicit flag on live paths
+  // and as the parent-prepended escalation note in persisted markdown.
+  const explicitBypass = opts.escalationBypassCheck?.trim();
+  const escalationBypassCheck = explicitBypass
+    ? explicitBypass
+    : escalationBypassCheckFromMarkdown(opts.resultMarkdown ?? undefined);
+  const rejectedBypass = rejectedEscalationBypassCheck({
+    bypassCheck: escalationBypassCheck,
+    verdictIncomplete: parsed.verdict.incomplete,
+    verdictState: parsed.verdict.state,
+    openMaintainerQuestions: publishedMaintainers,
+  });
+  if (rejectedBypass !== undefined) {
+    logDiagnostic(log, "escalation_bypass_rejected", {
+      review: reviewLabel,
+      check: rejectedBypass,
+      maintainers: publishedMaintainers,
+    });
+  }
   const effectiveVerdict =
     blockingQuestions > 0
       ? { state: "failure" as const, description: openQuestionDescription(blockingQuestions), incomplete: false }
-      : parsed.verdict.incomplete
+      : rejectedBypass !== undefined
+        ? {
+            state: "failure" as const,
+            description: escalationBypassRejectionReason(rejectedBypass),
+            incomplete: false as const,
+          }
+        : parsed.verdict.incomplete
         ? parsed.verdict
         : parsed.verdict.state === "failure"
           ? publishedBugs > 0 || blockingRisks > 0
@@ -2475,6 +2522,7 @@ export async function reviewPullRequest(opts: ReviewOptions): Promise<ReviewResu
       }
       if (esc !== undefined && shouldBypassCiFailedForReview(opts.reviewAction, ciSkip, esc)) {
         opts.noCiNote = escalationReviewNote(esc);
+        if (opts.escalationBypassCheck === undefined) opts.escalationBypassCheck = esc.check;
         log(`${opts.owner}/${opts.repo}#${opts.prNumber} body-only review runs despite: ${ciSkip}`);
       } else return { status: "skipped", reason: ciSkip };
     }
@@ -2914,6 +2962,7 @@ export async function reviewPullRequest(opts: ReviewOptions): Promise<ReviewResu
             ...(opts.automergeEnabled !== undefined ? { automergeEnabled: opts.automergeEnabled } : {}),
             ...(opts.trustedSenderLogins !== undefined ? { trustedSenderLogins: opts.trustedSenderLogins } : {}),
             resultMarkdown: markdown,
+            ...(opts.escalationBypassCheck ? { escalationBypassCheck: opts.escalationBypassCheck } : {}),
             logger: log,
             forgeKind: opts.forgeKind,
             previousFindings: findings,
@@ -3445,6 +3494,7 @@ export async function reviewPullRequest(opts: ReviewOptions): Promise<ReviewResu
         ...(opts.trustedSenderLogins !== undefined ? { trustedSenderLogins: opts.trustedSenderLogins } : {}),
         resultMarkdown: withFallback,
         resultRunner: runner,
+        ...(opts.escalationBypassCheck ? { escalationBypassCheck: opts.escalationBypassCheck } : {}),
         logger: log,
         forgeKind: opts.forgeKind,
         previousFindings: previousReview?.findings,
