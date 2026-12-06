@@ -1,5 +1,5 @@
 import { isQuotaError, isQuotaWaitError, quotaStuckReasonForText } from "./quota.ts";
-import { errorMessage } from "./util/error.ts";
+import { errorMessage, isAbortError } from "./util/error.ts";
 import { WorkerResultStore } from "./worker_mcp.ts";
 
 type NoChangesContinuationEngine = (
@@ -34,6 +34,37 @@ export async function runNoChangesContinuation(deps: {
   const firstBlocked = first.getBlockedOn();
   const firstHandoff = first.getHandoff();
   const firstResponses = first.getFindingResponses();
+  const mergeFirstTurn = (continuedReason: string | undefined): WorkerResultStore => {
+    const merged = new WorkerResultStore();
+    const restore = (result: { ok: boolean }, label: string) => {
+      if (!result.ok) deps.log(`worker result: no_changes continuation restore failed for ${label}`);
+    };
+    if (firstBody != null) {
+      restore(merged.setPrBody({ markdown: firstBody, remaining: firstRemaining ?? undefined }), "pr_body");
+    }
+    if (firstTitle != null) {
+      restore(merged.setPrTitle({ title: firstTitle, reason: firstTitleReason ?? undefined }), "pr_title");
+    }
+    if (firstSkip != null) {
+      restore(merged.setSkip({ reason: firstSkip }), "skip");
+    }
+    if (firstBlocked != null) {
+      restore(merged.setBlockedOn({ ref: firstBlocked.ref, reason: firstBlocked.reason }), "blocked_on");
+    }
+    if (firstHandoff != null) {
+      restore(merged.setHandoff({ notes: firstHandoff }), "handoff");
+    }
+    for (const entry of firstResponses) {
+      restore(
+        merged.setFindingResponse({ finding: entry.finding, status: entry.status, reason: entry.reason }),
+        "finding_response"
+      );
+    }
+    if (continuedReason != null) {
+      restore(merged.setNoChanges({ reason: continuedReason }), "no_changes");
+    }
+    return merged;
+  };
   let continuationSkipped: { status: "skipped"; reason: string } | undefined;
   try {
     continuationSkipped = await deps.runEngine(
@@ -50,37 +81,15 @@ export async function runNoChangesContinuation(deps: {
       await deps.destroyWorkspace().catch(() => undefined);
       return { skipped: { status: "skipped", reason } };
     }
-    throw err;
+    // Like the verify-resume path, an abort still settles the round.
+    if (isAbortError(err)) throw err;
+    // Best-effort continuation: a transient provider/runner throw must not
+    // discard the first turn's diagnosis. Fail open with the first turn's
+    // results and no reason, like the missing-call case.
+    deps.log(`no_changes continuation failed, failing open: ${errorMessage(err)}`);
+    return { store: mergeFirstTurn(undefined) };
   }
   if (continuationSkipped) return { skipped: continuationSkipped };
   const continuedReason = deps.getStore().getNoChangesReason();
-  const merged = new WorkerResultStore();
-  const restore = (result: { ok: boolean }, label: string) => {
-    if (!result.ok) deps.log(`worker result: no_changes continuation restore failed for ${label}`);
-  };
-  if (firstBody != null) {
-    restore(merged.setPrBody({ markdown: firstBody, remaining: firstRemaining ?? undefined }), "pr_body");
-  }
-  if (firstTitle != null) {
-    restore(merged.setPrTitle({ title: firstTitle, reason: firstTitleReason ?? undefined }), "pr_title");
-  }
-  if (firstSkip != null) {
-    restore(merged.setSkip({ reason: firstSkip }), "skip");
-  }
-  if (firstBlocked != null) {
-    restore(merged.setBlockedOn({ ref: firstBlocked.ref, reason: firstBlocked.reason }), "blocked_on");
-  }
-  if (firstHandoff != null) {
-    restore(merged.setHandoff({ notes: firstHandoff }), "handoff");
-  }
-  for (const entry of firstResponses) {
-    restore(
-      merged.setFindingResponse({ finding: entry.finding, status: entry.status, reason: entry.reason }),
-      "finding_response"
-    );
-  }
-  if (continuedReason != null) {
-    restore(merged.setNoChanges({ reason: continuedReason }), "no_changes");
-  }
-  return { store: merged };
+  return { store: mergeFirstTurn(continuedReason) };
 }
