@@ -14,6 +14,7 @@ import {
   escalationMatchingChecks,
   escalationReviewNote,
   escalationsForHead,
+  maybeRevokeRejectedEscalation,
   queueEscalationReview,
   recordEscalation,
   rejectedEscalationBypassCheck,
@@ -605,6 +606,78 @@ describe("rejected escalation revocation", () => {
         log: () => undefined,
       });
       expect(await escalationsForHead(store, { owner: "o", repo: "r", issueNumber: 12 }, "headsha")).toHaveLength(0);
+    });
+  });
+
+  test("the HOME fallback revokes when no latch store is wired", async () => {
+    await withDirs(async (home) => {
+      await recordEscalation({
+        home,
+        owner: "o",
+        repo: "r",
+        issueNumber: 12,
+        prNumber: 12,
+        sha: "headsha",
+        check: "build",
+        reason: "upstream Koin crash; hold or pin",
+      });
+      await recordCiHandled({
+        home,
+        owner: "o",
+        repo: "r",
+        issueNumber: 12,
+        prNumber: 12,
+        sha: "headsha",
+        checks: [failedCheck("build", 9)],
+      });
+      const latch = { owner: "o", repo: "r", issueNumber: 12 };
+      expect(await escalationsForHead(skipLatchesFor({ home }), latch, "headsha")).toHaveLength(1);
+      await maybeRevokeRejectedEscalation(
+        {
+          home,
+          owner: "o",
+          repo: "r",
+          prNumber: 12,
+          expectedHeadSha: "headsha",
+          escalationBypassCheck: "build",
+        },
+        12,
+        0,
+        () => undefined
+      );
+      expect(await escalationsForHead(skipLatchesFor({ home }), latch, "headsha")).toHaveLength(0);
+      expect((await readCiLatch(skipLatchesFor({ home }), latch)).handled).toHaveLength(0);
+    });
+  });
+
+  test("a held review keeps the escalation even through the HOME fallback", async () => {
+    await withDirs(async (home) => {
+      await recordEscalation({
+        home,
+        owner: "o",
+        repo: "r",
+        issueNumber: 12,
+        prNumber: 12,
+        sha: "headsha",
+        check: "build",
+        reason: "upstream Koin crash; hold or pin",
+      });
+      await maybeRevokeRejectedEscalation(
+        {
+          home,
+          owner: "o",
+          repo: "r",
+          prNumber: 12,
+          expectedHeadSha: "headsha",
+          escalationBypassCheck: "build",
+        },
+        12,
+        1,
+        () => undefined
+      );
+      expect(
+        await escalationsForHead(skipLatchesFor({ home }), { owner: "o", repo: "r", issueNumber: 12 }, "headsha")
+      ).toHaveLength(1);
     });
   });
 });

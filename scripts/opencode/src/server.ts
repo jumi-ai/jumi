@@ -962,6 +962,7 @@ export async function publishPersistedJob(
     blockingQuestionAuthors: config.blockingQuestionAuthors,
     automergeRepos: config.automergeRepos,
     ...(store ? { skipLatches: store.skipLatches } : {}),
+    home: config.home,
     automergeEnabled: config.automergeEnabled,
     trustedSenderLogins: config.trustedSenderLogins,
     resultMarkdown: row.resultMarkdown,

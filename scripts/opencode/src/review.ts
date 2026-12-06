@@ -441,6 +441,8 @@ export interface PublishReviewOptions {
   escalationBypassCheck?: string;
   // Latch store used only to revoke a rejected escalation (Pi passes its HOME store; other latch writes stay off).
   escalationRevokeLatches?: SkipLatchStore;
+  /** HOME fallback for revoking a rejected escalation when no latch store is wired. */
+  home?: string;
   error?: string | null;
   logger?: (message: string) => void;
   /** Forge kind for the `forge` suggestion-metric label. Defaults to `gitea`. */
@@ -2029,9 +2031,8 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
     nonBlockingRisks > 0
       ? describeSuccessWithNonBlockingRisks(publishedSuggestions, nonBlockingRisks, countedMaintainers)
       : describeSuccessReason(publishedSuggestions, countedMaintainers);
-  // Bypass enforcement lives in code, not prompt text: only a hold-effective
-  // maintainer question satisfies a red-CI bypass.
-  const selected = selectEffectiveVerdictWithEscalationBypass({
+  // Bypass enforcement lives in code: only a hold-effective maintainer question satisfies a red-CI bypass.
+  const { rejectedBypass, ...effectiveVerdict } = selectEffectiveVerdictWithEscalationBypass({
     escalationBypassCheck: opts.escalationBypassCheck,
     resultMarkdown: opts.resultMarkdown,
     verdictIncomplete: parsed.verdict.incomplete,
@@ -2044,12 +2045,6 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
     publishedSuccessDescription: publishedSuccessReason || "No blocking issues",
     hasBlockingContent: publishedBugs > 0 || blockingRisks > 0,
   });
-  const rejectedBypass = selected.rejectedBypass;
-  const effectiveVerdict = {
-    state: selected.state,
-    description: selected.description,
-    incomplete: selected.incomplete,
-  };
   if (rejectedBypass !== undefined)
     logDiagnostic(log, "escalation_bypass_rejected", {
       review: reviewLabel,
@@ -2291,15 +2286,10 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
       questions: holdMaintainerCount,
     });
   }
-  // A bypassed review that published failure voids the claim: revoke the stored escalation and handled mark.
-  // An accepted claim keeps them only when the maintainer hold actually engaged; a success review with
-  // maintainer questions but no hold (hold disabled) must not suppress the check forever either.
-  await maybeRevokeRejectedEscalation(
-    opts,
-    extractWorkingIssueNumber(pr) ?? opts.prNumber,
-    maintainerHeld ? holdMaintainerCount : 0,
-    log
-  );
+  // A bypassed review that published failure voids the claim: revoke the escalation and handled mark.
+  // An accepted claim keeps them only while the maintainer hold actually engaged.
+  const heldCount = maintainerHeld ? holdMaintainerCount : 0;
+  await maybeRevokeRejectedEscalation(opts, extractWorkingIssueNumber(pr) ?? opts.prNumber, heldCount, log);
   // Carried reviews name their source SHA in the status too, not just the
   // sticky, so the gate itself shows where the verdict came from.
   if (state === "success") {
@@ -2916,10 +2906,8 @@ export async function reviewPullRequest(opts: ReviewOptions): Promise<ReviewResu
           prNumber: pr.number,
         },
         reviewLabel,
-        // The escalation note is parent-prepended here like every other
-        // persist/publish path, so a reclaimed carry stays under the same
-        // red-CI bypass enforcement via the markdown fallback when the
-        // explicit flag is gone (reclaim publishes persisted markdown).
+        // The escalation note is parent-prepended on every persist/publish path so a
+        // reclaimed carry stays under bypass enforcement via the markdown fallback.
         persist: (markdown) =>
           persistOutcome({ kind: "markdown", markdown: withEscalationNote(markdown, opts.noCiNote) }),
         publish: (markdown, _previousSha, findings) =>
@@ -2938,6 +2926,7 @@ export async function reviewPullRequest(opts: ReviewOptions): Promise<ReviewResu
             ...(opts.trustedSenderLogins !== undefined ? { trustedSenderLogins: opts.trustedSenderLogins } : {}),
             resultMarkdown: withEscalationNote(markdown, opts.noCiNote),
             ...(opts.escalationBypassCheck ? { escalationBypassCheck: opts.escalationBypassCheck } : {}),
+            ...(opts.home ? { home: opts.home } : {}),
             logger: log,
             forgeKind: opts.forgeKind,
             previousFindings: findings,
@@ -3470,6 +3459,7 @@ export async function reviewPullRequest(opts: ReviewOptions): Promise<ReviewResu
         resultMarkdown: withFallback,
         resultRunner: runner,
         ...(opts.escalationBypassCheck ? { escalationBypassCheck: opts.escalationBypassCheck } : {}),
+        ...(opts.home ? { home: opts.home } : {}),
         logger: log,
         forgeKind: opts.forgeKind,
         previousFindings: previousReview?.findings,

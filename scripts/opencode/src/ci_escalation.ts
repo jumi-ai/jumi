@@ -459,6 +459,7 @@ export async function revokeEscalationForRejectedReview(opts: {
  */
 export async function maybeRevokeRejectedEscalation(
   publish: {
+    home?: string;
     skipLatches?: SkipLatchStore;
     escalationRevokeLatches?: SkipLatchStore;
     owner: string;
@@ -475,7 +476,10 @@ export async function maybeRevokeRejectedEscalation(
   const explicit = publish.escalationBypassCheck?.trim();
   const check = explicit ? explicit : escalationBypassCheckFromMarkdown(publish.resultMarkdown ?? undefined);
   if (check === undefined || holdMaintainerCount > 0) return;
-  const store = publish.skipLatches ?? publish.escalationRevokeLatches;
+  const store =
+    publish.skipLatches ??
+    publish.escalationRevokeLatches ??
+    (publish.home ? skipLatchesFor({ home: publish.home }) : undefined);
   if (!store) {
     log("escalation revoke skipped: no skip latch store");
     return;
