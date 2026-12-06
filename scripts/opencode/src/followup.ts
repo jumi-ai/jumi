@@ -3720,12 +3720,12 @@ export async function implementFollowUp(
         );
         if (recordedResponses > 0) log(`worker result: ${recordedResponses} finding_response(s) recorded`);
         await stripSentinels(worktree, [...JUMI_SENTINEL_FILES]);
-        const porcelain = await worktreePorcelain(loop);
+        let porcelain = await worktreePorcelain(loop);
         // A clean base merge is not a fix: no tree change with only the
         // prefix merge ahead means no push; the #771 guard may turn it stuck.
-        const aheadOfOrigin = await commitsAheadOf(loop, `origin/${branch}`);
-        const finalSha = (await loop.runConfiguredGit(["rev-parse", "HEAD"], { cwd: worktree, env: loop.env })).trim();
-        const isCleanBaseMergeOnly = isCleanBaseMergeOnlyResult(
+        let aheadOfOrigin = await commitsAheadOf(loop, `origin/${branch}`);
+        let finalSha = (await loop.runConfiguredGit(["rev-parse", "HEAD"], { cwd: worktree, env: loop.env })).trim();
+        let isCleanBaseMergeOnly = isCleanBaseMergeOnlyResult(
           mergeResult,
           porcelain,
           aheadOfOrigin,
@@ -3752,7 +3752,31 @@ export async function implementFollowUp(
             workerStore.close();
             workerServer.setStore(outcome.store);
             workerStore = outcome.store;
+            // The continuation is asked only for `no_changes` and must not
+            // edit files, but the prompt alone cannot enforce it. Re-check
+            // the tree: a dirty continuation routes through the push path
+            // below instead of being dropped by the no-changes teardown.
+            porcelain = await worktreePorcelain(loop);
+            aheadOfOrigin = await commitsAheadOf(loop, `origin/${branch}`);
+            finalSha = (
+              await loop.runConfiguredGit(["rev-parse", "HEAD"], { cwd: worktree, env: loop.env })
+            ).trim();
+            isCleanBaseMergeOnly = isCleanBaseMergeOnlyResult(
+              mergeResult,
+              porcelain,
+              aheadOfOrigin,
+              postMergeSha,
+              finalSha
+            );
+            if ((porcelain || aheadOfOrigin > 0) && !isCleanBaseMergeOnly) {
+              log("no_changes continuation left changes, routing to push path");
+            }
           }
+        }
+        // Re-evaluated after the continuation: a tree the continuation
+        // dirtied skips the no-changes path and falls through to the push
+        // path below instead of being dropped by the no-changes teardown.
+        if ((!porcelain && aheadOfOrigin <= 0) || isCleanBaseMergeOnly) {
           const sha = finalSha;
           if (isCleanBaseMergeOnly) {
             log(CLEAN_BASE_MERGE_ONLY_REASON);

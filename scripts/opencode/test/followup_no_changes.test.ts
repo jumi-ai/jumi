@@ -454,6 +454,51 @@ describe("no_changes continuation after a clean tree without a call", () => {
       expect(logs.some((line) => line.includes("no_changes missing"))).toBe(true);
     });
   });
+
+  test("continuation that dirties the tree routes to the push path", async () => {
+    await withDirs(async (home, workdir) => {
+      const api = followupApi();
+      const logs: string[] = [];
+      let openCode = 0;
+      let dirty = false;
+      const gitRunner = async (args: string[]) => {
+        const gitArgs = stripGitConfigArgs(args);
+        if (gitArgs[0] === "rev-parse") return "abc123";
+        if (gitArgs[0] === "status") return dirty ? " M src/demo.ts" : "";
+        if (gitArgs[0] === "rev-list") return "0";
+        return "";
+      };
+      const result = await implementFollowUp({
+        api,
+        job: followUpJob(),
+        giteaUrl: "https://gitea.kirmanak.stream",
+        giteaToken: "bot-token",
+        botUsername: "jumi",
+        model: "openai/gpt-5.5",
+        home,
+        workdir,
+        heartbeatIntervalMs: 0,
+        gitRunner: gitRunner as never,
+        openCodeRunner: async (opts) => {
+          openCode++;
+          if (isContinuation(opts)) {
+            await recordTool(opts, "no_changes", { reason: "X" });
+            dirty = true;
+            return { status: "ok" };
+          }
+          await recordTool(opts, "set_pr_body", { markdown: "B" });
+          return { status: "ok" };
+        },
+        logger: (message: string) => {
+          logs.push(message);
+        },
+      });
+      expect(result.status).toBe("pushed");
+      expect(openCode).toBe(2);
+      expect(logs.some((line) => line.includes("no_changes continuation left changes"))).toBe(true);
+      expect(api.comments.some((body) => body.includes("no follow-up changes"))).toBe(false);
+    });
+  });
 });
 
 describe("maintainer hold release", () => {
