@@ -441,6 +441,30 @@ export async function buildFollowUpSnapshot(opts: PrSnapshotOpts, deps: PrSnapsh
       log?.(`base CI inspect failed for ${opts.owner}/${opts.repo}#${opts.issueNumber}: ${errorMessage(err)}`);
     }
   }
+  try {
+    const { escalationsForHead, normalizeEscalationCheckName } = await import("./ci_escalation.ts");
+    if (!ci.pending && ci.unhandled.length > 0) {
+      const stored = await escalationsForHead(
+        opts.skipLatches,
+        { owner: opts.owner, repo: opts.repo, issueNumber: opts.issueNumber },
+        opts.pr.head.sha
+      );
+      // Scope the clear to the escalated check name: only unhandled checks
+      // named by a stored escalation for this head are treated as handled.
+      // An escalation naming a green/absent check changes nothing.
+      const names = new Set(
+        stored.map((entry) => normalizeEscalationCheckName(entry.check)).filter((name) => name.length > 0)
+      );
+      if ([...names].some((name) => ci.unhandled.some((check) => normalizeEscalationCheckName(check.name) === name))) {
+        ci = {
+          ...ci,
+          unhandled: ci.unhandled.filter((check) => !names.has(normalizeEscalationCheckName(check.name))),
+        };
+      }
+    }
+  } catch {
+    /* fail-open: escalation never blocks the snapshot */
+  }
   const ciWake = !ci.pending && ci.unhandled.length > 0;
 
   const conflictLatch = await readConflictLatch(opts.skipLatches, latchKey);

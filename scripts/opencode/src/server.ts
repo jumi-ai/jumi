@@ -11,6 +11,12 @@ import {
   resolveCiGate,
   reviewSkipReasonForCi,
 } from "./ci.ts";
+import {
+  escalationMatchingChecks,
+  escalationReviewNote,
+  escalationsForHead,
+  shouldBypassCiFailedForReview,
+} from "./ci_escalation.ts";
 import type { ServiceConfig } from "./config.ts";
 import { loadConfig, scrubSecretEnv } from "./config.ts";
 import { meterWebhook, recordJobCompleted, renderEphemeralMetrics, renderWebhookMetrics } from "./control_metrics.ts";
@@ -264,8 +270,10 @@ export async function runReviewJob(
     return { status: "skipped", reason: conflict };
   }
   let noCiNote: string | undefined;
+  let escalationBypassCheck: string | undefined;
   let ciChecks: CiCheckSummary[] | undefined;
   let ciPendingOptional: readonly string[] | undefined;
+  let headFailedCheckNames: string[] = [];
   let ciGateWait: import("./repo_settings.ts").CiGateWait = "required";
   let ciGateRequiredContexts: readonly string[] | undefined;
   try {
@@ -302,6 +310,7 @@ export async function runReviewJob(
       );
       if (ci.checks.length > 0) ciChecks = ci.checks;
       if (ci.pendingOptional.length > 0) ciPendingOptional = ci.pendingOptional;
+      headFailedCheckNames = ci.failed.map((check) => check.name);
       return reviewSkipReasonForCi(ci, ciGateWait);
     } catch (err) {
       if (isAbortError(err) || extras.abortSignal?.aborted) throw err;
@@ -312,8 +321,33 @@ export async function runReviewJob(
   if (!extras.assumeNoCi) {
     const ciSkip = await inspectHeadCi();
     if (ciSkip) {
-      logger(`${job.owner}/${job.repo}#${job.prNumber} skipped: ${ciSkip}`);
-      return { status: "skipped", reason: ciSkip };
+      // Fail closed: bypass only when a stored escalation for this head
+      // names a currently failing check. No escalation (or a latch blip)
+      // stays skipped.
+      let esc: import("./ci_escalation.ts").CiEscalation | undefined;
+      try {
+        const { skipLatchesFor } = await import("./skip_latches.ts");
+        const stored = await escalationsForHead(
+          skipLatchesFor({
+            home: config.home,
+            ...(extras.skipLatches ? { skipLatches: extras.skipLatches } : {}),
+          }),
+          { owner: job.owner, repo: job.repo, issueNumber: job.prNumber },
+          job.headSha
+        );
+        esc = escalationMatchingChecks(stored, headFailedCheckNames);
+      } catch {
+        logger(`${job.owner}/${job.repo}#${job.prNumber} skipped: ${ciSkip}`);
+        return { status: "skipped", reason: ciSkip };
+      }
+      if (esc !== undefined && shouldBypassCiFailedForReview(job.action, ciSkip, esc)) {
+        noCiNote = escalationReviewNote(esc);
+        escalationBypassCheck = esc.check;
+        logger(`${job.owner}/${job.repo}#${job.prNumber} body-only review runs despite: ${ciSkip}`);
+      } else {
+        logger(`${job.owner}/${job.repo}#${job.prNumber} skipped: ${ciSkip}`);
+        return { status: "skipped", reason: ciSkip };
+      }
     }
   } else {
     const ciSkip = await inspectHeadCi(false);
@@ -385,9 +419,11 @@ export async function runReviewJob(
       jobId: extras.jobId ?? job.delivery,
       ciRelistDelayMs: extras.ciRelistDelayMs,
       inspectOtherChecks: false,
+      reviewAction: job.action,
       ...(ciChecks ? { ciChecks, ciHeadSha: job.headSha } : {}),
       ...(ciPendingOptional && ciPendingOptional.length > 0 ? { ciPendingOptional } : {}),
       noCiNote,
+      ...(escalationBypassCheck ? { escalationBypassCheck } : {}),
       previousError: extras.previousError,
       failedRunner: extras.failedRunner,
       ...(extras.verdictContract ? { verdictContract: extras.verdictContract } : {}),
@@ -926,6 +962,7 @@ export async function publishPersistedJob(
     blockingQuestionAuthors: config.blockingQuestionAuthors,
     automergeRepos: config.automergeRepos,
     ...(store ? { skipLatches: store.skipLatches } : {}),
+    home: config.home,
     automergeEnabled: config.automergeEnabled,
     trustedSenderLogins: config.trustedSenderLogins,
     resultMarkdown: row.resultMarkdown,
@@ -1445,12 +1482,14 @@ export async function processEngineTick(
   };
 
   try {
+    const { BODY_ONLY_REVIEW_ACTION } = await import("./review.ts");
+    const isBodyOnlyRow = typeof row.delivery === "string" && row.delivery.startsWith(`followup-body-`);
     const job: ReviewJob = {
       delivery: row.delivery,
       owner: row.owner,
       repo: row.repo,
       prNumber: row.prNumber,
-      action: "synchronize",
+      action: isBodyOnlyRow ? BODY_ONLY_REVIEW_ACTION : "synchronize",
       headSha: row.headSha,
       receivedAt: new Date(row.createdAt).toISOString(),
     };
@@ -1511,6 +1550,7 @@ export async function processEngineTick(
             repo: row.repo,
             prNumber: row.prNumber,
             headSha: row.headSha,
+            ...(isBodyOnlyRow ? { action: BODY_ONLY_REVIEW_ACTION } : {}),
             config: {
               workdir: effectiveConfig.workdir,
               home: effectiveConfig.home,
