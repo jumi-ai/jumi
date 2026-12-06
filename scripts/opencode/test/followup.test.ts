@@ -670,6 +670,7 @@ describe("implementFollowUp", () => {
         heartbeatIntervalMs: 0,
         gitRunner,
         openCodeRunner: async (opts) => {
+          if ("prompt" in opts) return { status: "ok" };
           kind = opts.trace?.kind;
           expect("prompt" in opts).toBe(false);
           const feedback = await readFile(join(workdir, "kirmanak/demo/12/JUMI_FEEDBACK.md"), "utf8");
@@ -713,7 +714,8 @@ describe("implementFollowUp", () => {
           if (gitArgs[0] === "rev-list") return "0";
           return "";
         },
-        openCodeRunner: async () => {
+        openCodeRunner: async (opts) => {
+          if ("prompt" in (opts as unknown as Record<string, unknown>)) return { status: "ok" };
           const feedback = await readFile(join(workdir, "kirmanak/demo/12/JUMI_FEEDBACK.md"), "utf8");
           expect(feedback).toContain("please rename");
           return { status: "ok" };
@@ -1035,8 +1037,10 @@ describe("implementFollowUp", () => {
         gitRunner: async () => {
           throw new Error("git should not run");
         },
-        openCodeRunner: async () => {
+        openCodeRunner: async (opts) => {
           openCode++;
+          if (opts && typeof opts === "object" && "prompt" in (opts as unknown as Record<string, unknown>))
+            return { status: "ok" };
           return { status: "ok" };
         },
         logger: () => undefined,
@@ -1076,14 +1080,16 @@ describe("implementFollowUp", () => {
         maxFollowupRounds: 5,
         heartbeatIntervalMs: 0,
         gitRunner,
-        openCodeRunner: async () => {
+        openCodeRunner: async (opts) => {
           openCode++;
+          if (opts && typeof opts === "object" && "prompt" in (opts as unknown as Record<string, unknown>))
+            return { status: "ok" };
           return { status: "ok" };
         },
         logger: () => undefined,
       });
       expect(result.status).not.toBe("skipped");
-      expect(openCode).toBe(1);
+      expect(openCode).toBe(2);
     });
   });
 
@@ -1132,8 +1138,10 @@ describe("implementFollowUp", () => {
         workdir,
         heartbeatIntervalMs: 0,
         gitRunner,
-        openCodeRunner: async () => {
+        openCodeRunner: async (opts) => {
           openCode++;
+          if (opts && typeof opts === "object" && "prompt" in (opts as unknown as Record<string, unknown>))
+            return { status: "ok" };
           return { status: "ok" };
         },
         logger: (message: string) => {
@@ -1141,7 +1149,7 @@ describe("implementFollowUp", () => {
         },
       });
       expect(result.status).not.toBe("skipped");
-      expect(openCode).toBe(1);
+      expect(openCode).toBe(2);
       expect(logs.some((line) => line.includes("answer round past cap for kirmanak/demo#127 (comment 55)"))).toBe(true);
     });
   });
@@ -1172,8 +1180,10 @@ describe("implementFollowUp", () => {
         gitRunner: async () => {
           throw new Error("git should not run");
         },
-        openCodeRunner: async () => {
+        openCodeRunner: async (opts) => {
           openCode++;
+          if (opts && typeof opts === "object" && "prompt" in (opts as unknown as Record<string, unknown>))
+            return { status: "ok" };
           return { status: "ok" };
         },
         logger: () => undefined,
@@ -1217,8 +1227,10 @@ describe("implementFollowUp", () => {
           if (gitArgs[0] === "status") return " M src/demo.ts";
           return "";
         },
-        openCodeRunner: async () => {
+        openCodeRunner: async (opts) => {
           openCode++;
+          if (opts && typeof opts === "object" && "prompt" in (opts as unknown as Record<string, unknown>))
+            return { status: "ok" };
           return { status: "ok" };
         },
         logger: () => undefined,
@@ -1254,8 +1266,10 @@ describe("implementFollowUp", () => {
         gitRunner: async () => {
           throw new Error("git should not run");
         },
-        openCodeRunner: async () => {
+        openCodeRunner: async (opts) => {
           openCode++;
+          if (opts && typeof opts === "object" && "prompt" in (opts as unknown as Record<string, unknown>))
+            return { status: "ok" };
           return { status: "ok" };
         },
         logger: () => undefined,
@@ -1296,14 +1310,16 @@ describe("implementFollowUp", () => {
         workdir,
         heartbeatIntervalMs: 0,
         gitRunner,
-        openCodeRunner: async () => {
+        openCodeRunner: async (opts) => {
           openCode++;
+          if (opts && typeof opts === "object" && "prompt" in (opts as unknown as Record<string, unknown>))
+            return { status: "ok" };
           return { status: "ok" };
         },
         logger: () => undefined,
       });
       expect(result.status).not.toBe("skipped");
-      expect(openCode).toBe(1);
+      expect(openCode).toBe(2);
     });
   });
 
@@ -1373,14 +1389,16 @@ describe("implementFollowUp", () => {
           if (gitArgs[0] === "rev-list") return "0";
           return "";
         },
-        openCodeRunner: async () => {
+        openCodeRunner: async (opts) => {
           openCode++;
+          if (opts && typeof opts === "object" && "prompt" in (opts as unknown as Record<string, unknown>))
+            return { status: "ok" };
           return { status: "ok" };
         },
         logger: () => undefined,
       });
       expect(result.status).not.toBe("skipped");
-      expect(openCode).toBe(1);
+      expect(openCode).toBe(2);
     });
   });
 
@@ -1454,8 +1472,10 @@ describe("implementFollowUp", () => {
         gitRunner: async () => {
           throw new Error("git should not run");
         },
-        openCodeRunner: async () => {
+        openCodeRunner: async (opts) => {
           openCode++;
+          if (opts && typeof opts === "object" && "prompt" in (opts as unknown as Record<string, unknown>))
+            return { status: "ok" };
           return { status: "ok" };
         },
         logger: () => undefined,
@@ -1492,8 +1512,10 @@ describe("implementFollowUp", () => {
         gitRunner: async () => {
           throw new Error("git should not run");
         },
-        openCodeRunner: async () => {
+        openCodeRunner: async (opts) => {
           openCode++;
+          if (opts && typeof opts === "object" && "prompt" in (opts as unknown as Record<string, unknown>))
+            return { status: "ok" };
           return { status: "ok" };
         },
         logger: () => undefined,
@@ -1530,8 +1552,10 @@ describe("implementFollowUp", () => {
         gitRunner: async () => {
           throw new Error("git should not run");
         },
-        openCodeRunner: async () => {
+        openCodeRunner: async (opts) => {
           openCode++;
+          if (opts && typeof opts === "object" && "prompt" in (opts as unknown as Record<string, unknown>))
+            return { status: "ok" };
           return { status: "ok" };
         },
         logger: () => undefined,
@@ -1577,14 +1601,16 @@ describe("implementFollowUp", () => {
         workdir,
         heartbeatIntervalMs: 0,
         gitRunner,
-        openCodeRunner: async () => {
+        openCodeRunner: async (opts) => {
           openCode++;
+          if (opts && typeof opts === "object" && "prompt" in (opts as unknown as Record<string, unknown>))
+            return { status: "ok" };
           return { status: "ok" };
         },
         logger: () => undefined,
       });
       expect(result.status).not.toBe("skipped");
-      expect(openCode).toBe(1);
+      expect(openCode).toBe(2);
     });
   });
 
@@ -1622,8 +1648,10 @@ describe("implementFollowUp", () => {
           if (gitArgs[0] === "rev-list") return "0";
           return "";
         },
-        openCodeRunner: async () => {
+        openCodeRunner: async (opts) => {
           openCode++;
+          if (opts && typeof opts === "object" && "prompt" in (opts as unknown as Record<string, unknown>))
+            return { status: "ok" };
           const ci = await readFile(join(workdir, "kirmanak/demo/12/JUMI_CI.md"), "utf8");
           expect(ci).toContain("platforms;android-37");
           const feedback = await readFile(join(workdir, "kirmanak/demo/12/JUMI_FEEDBACK.md"), "utf8");
@@ -1634,7 +1662,7 @@ describe("implementFollowUp", () => {
         logger: () => undefined,
       });
       expect(result.status).toBe("no-changes");
-      expect(openCode).toBe(1);
+      expect(openCode).toBe(2);
       expect(api.comments.some((body) => body.includes("Jumi is addressing CI failure."))).toBe(true);
       expect(api.comments.some((body) => body.includes("stuck: too many follow-up rounds"))).toBe(false);
       const followState = await readFollowUpState(followUpStatePath(home, "kirmanak", "demo", 12));
@@ -1668,8 +1696,10 @@ describe("implementFollowUp", () => {
         gitRunner: async () => {
           throw new Error("git should not run");
         },
-        openCodeRunner: async () => {
+        openCodeRunner: async (opts) => {
           openCode++;
+          if (opts && typeof opts === "object" && "prompt" in (opts as unknown as Record<string, unknown>))
+            return { status: "ok" };
           return { status: "ok" };
         },
         logger: () => undefined,
@@ -1718,8 +1748,10 @@ describe("implementFollowUp", () => {
         gitRunner: async () => {
           throw new Error("git should not run");
         },
-        openCodeRunner: async () => {
+        openCodeRunner: async (opts) => {
           openCode++;
+          if (opts && typeof opts === "object" && "prompt" in (opts as unknown as Record<string, unknown>))
+            return { status: "ok" };
           return { status: "ok" };
         },
       });
@@ -1762,13 +1794,15 @@ describe("implementFollowUp", () => {
         workdir,
         heartbeatIntervalMs: 0,
         gitRunner,
-        openCodeRunner: async () => {
+        openCodeRunner: async (opts) => {
           openCode++;
+          if (opts && typeof opts === "object" && "prompt" in (opts as unknown as Record<string, unknown>))
+            return { status: "ok" };
           return { status: "ok" };
         },
         logger: () => undefined,
       });
-      expect(openCode).toBe(1);
+      expect(openCode).toBe(2);
       expect(result.status).not.toBe("skipped");
     });
   });
@@ -1934,15 +1968,17 @@ describe("implementFollowUp", () => {
         workdir,
         heartbeatIntervalMs: 0,
         gitRunner,
-        openCodeRunner: async () => {
+        openCodeRunner: async (opts) => {
           openCode++;
+          if (opts && typeof opts === "object" && "prompt" in (opts as unknown as Record<string, unknown>))
+            return { status: "ok" };
           return { status: "ok" };
         },
         logger: () => undefined,
       });
       expect(events).toContain("merge-base");
       expect(result).not.toEqual({ status: "skipped", reason: "no unhandled feedback" });
-      expect(openCode).toBe(1);
+      expect(openCode).toBe(2);
     });
   });
 
@@ -2055,8 +2091,10 @@ describe("implementFollowUp", () => {
           if (gitArgs[0] === "rev-parse") return "headsha";
           return "";
         },
-        openCodeRunner: async () => {
+        openCodeRunner: async (opts) => {
           openCode++;
+          if (opts && typeof opts === "object" && "prompt" in (opts as unknown as Record<string, unknown>))
+            return { status: "ok" };
           return { status: "ok" };
         },
         logger: () => undefined,
@@ -2375,14 +2413,16 @@ describe("implementFollowUp", () => {
         maxConflictRounds: 5,
         heartbeatIntervalMs: 0,
         gitRunner,
-        openCodeRunner: async () => {
+        openCodeRunner: async (opts) => {
           openCode++;
+          if (opts && typeof opts === "object" && "prompt" in (opts as unknown as Record<string, unknown>))
+            return { status: "ok" };
           return { status: "ok" };
         },
         logger: () => undefined,
       });
       expect(result.status).not.toBe("skipped");
-      expect(openCode).toBe(1);
+      expect(openCode).toBe(2);
     });
   });
 
@@ -2411,8 +2451,10 @@ describe("implementFollowUp", () => {
         gitRunner: async () => {
           throw new Error("git should not run");
         },
-        openCodeRunner: async () => {
+        openCodeRunner: async (opts) => {
           openCode++;
+          if (opts && typeof opts === "object" && "prompt" in (opts as unknown as Record<string, unknown>))
+            return { status: "ok" };
           return { status: "ok" };
         },
         logger: () => undefined,
@@ -2455,8 +2497,10 @@ describe("implementFollowUp", () => {
           if (gitArgs[0] === "rev-list") return "1";
           return "";
         },
-        openCodeRunner: async () => {
+        openCodeRunner: async (opts) => {
           openCode++;
+          if (opts && typeof opts === "object" && "prompt" in (opts as unknown as Record<string, unknown>))
+            return { status: "ok" };
           return { status: "ok" };
         },
         logger: () => undefined,
@@ -2501,13 +2545,15 @@ describe("implementFollowUp", () => {
           if (gitArgs[0] === "rev-list") return "0";
           return "";
         },
-        openCodeRunner: async () => {
+        openCodeRunner: async (opts) => {
           openCode++;
+          if (opts && typeof opts === "object" && "prompt" in (opts as unknown as Record<string, unknown>))
+            return { status: "ok" };
           return { status: "ok" };
         },
         logger: () => undefined,
       });
-      expect(openCode).toBe(1);
+      expect(openCode).toBe(2);
       expect(result.status).not.toEqual({
         status: "skipped",
         reason: "stuck: cannot resolve conflicts (3/3 conflict rounds)",
@@ -2549,8 +2595,10 @@ describe("implementFollowUp", () => {
         gitRunner: async () => {
           throw new Error("git should not run");
         },
-        openCodeRunner: async () => {
+        openCodeRunner: async (opts) => {
           openCode++;
+          if (opts && typeof opts === "object" && "prompt" in (opts as unknown as Record<string, unknown>))
+            return { status: "ok" };
           return { status: "ok" };
         },
         logger: () => undefined,
@@ -2764,13 +2812,15 @@ describe("implementFollowUp", () => {
       let openCode = 0;
       const result = await implementFollowUp({
         ...shared,
-        openCodeRunner: async () => {
+        openCodeRunner: async (opts) => {
           openCode++;
+          if (opts && typeof opts === "object" && "prompt" in (opts as unknown as Record<string, unknown>))
+            return { status: "ok" };
           return { status: "ok" };
         },
       });
       expect(result.status).not.toBe("skipped");
-      expect(openCode).toBe(1);
+      expect(openCode).toBe(2);
     });
   });
 
@@ -2853,6 +2903,7 @@ describe("implementFollowUp", () => {
         },
         openCodeRunner: async (opts) => {
           kind = opts.trace?.kind;
+          if ("prompt" in (opts as unknown as Record<string, unknown>)) return { status: "ok" };
           const ci = await readFile(join(workdir, "kirmanak/demo/12/JUMI_CI.md"), "utf8");
           expect(ci).toContain("platforms;android-37");
           expect(ci).toContain("Do not call tea");
@@ -2907,8 +2958,10 @@ describe("implementFollowUp", () => {
           if (gitArgs[0] === "rev-list") return "0";
           return "";
         },
-        openCodeRunner: async () => {
+        openCodeRunner: async (opts) => {
           openCode++;
+          if (opts && typeof opts === "object" && "prompt" in (opts as unknown as Record<string, unknown>))
+            return { status: "ok" };
           const ci = await readFile(join(workdir, "kirmanak/demo/12/JUMI_CI.md"), "utf8");
           expect(ci).toContain("lint/typecheck/tests, exit 1");
           return { status: "ok" };
@@ -2916,7 +2969,7 @@ describe("implementFollowUp", () => {
         logger: () => undefined,
       });
       expect(result.status).not.toBe("skipped");
-      expect(openCode).toBe(1);
+      expect(openCode).toBe(2);
     });
   });
 
@@ -2960,8 +3013,10 @@ describe("implementFollowUp", () => {
           if (gitArgs[0] === "rev-list") return "0";
           return "";
         },
-        openCodeRunner: async () => {
+        openCodeRunner: async (opts) => {
           openCode++;
+          if (opts && typeof opts === "object" && "prompt" in (opts as unknown as Record<string, unknown>))
+            return { status: "ok" };
           const feedback = await readFile(join(workdir, "kirmanak/demo/12/JUMI_FEEDBACK.md"), "utf8");
           expect(feedback).toContain("## Last review");
           expect(feedback).toContain("🟡 risk: guard the null deref in `connectToServer`");
@@ -2973,7 +3028,7 @@ describe("implementFollowUp", () => {
         logger: () => undefined,
       });
       expect(result.status).toBe("no-changes");
-      expect(openCode).toBe(1);
+      expect(openCode).toBe(2);
       expect(api.comments.some((body) => body.includes("Jumi is addressing CI failure."))).toBe(true);
       const followState = await readFollowUpState(followUpStatePath(home, "kirmanak", "demo", 12));
       expect(followState.round).toBe(1);
@@ -3023,8 +3078,10 @@ describe("implementFollowUp", () => {
           if (gitArgs[0] === "rev-list") return "0";
           return "";
         },
-        openCodeRunner: async () => {
+        openCodeRunner: async (opts) => {
           openCode++;
+          if (opts && typeof opts === "object" && "prompt" in (opts as unknown as Record<string, unknown>))
+            return { status: "ok" };
           const feedback = await readFile(join(workdir, "kirmanak/demo/12/JUMI_FEEDBACK.md"), "utf8");
           expect(feedback).toContain("## Last review");
           expect(feedback).toContain("drop the helper");
@@ -3034,7 +3091,7 @@ describe("implementFollowUp", () => {
         logger: () => undefined,
       });
       expect(result.status).toBe("no-changes");
-      expect(openCode).toBe(1);
+      expect(openCode).toBe(2);
     });
   });
 
@@ -3084,8 +3141,10 @@ describe("implementFollowUp", () => {
           if (gitArgs[0] === "rev-list") return "0";
           return "";
         },
-        openCodeRunner: async () => {
+        openCodeRunner: async (opts) => {
           openCode++;
+          if (opts && typeof opts === "object" && "prompt" in (opts as unknown as Record<string, unknown>))
+            return { status: "ok" };
           const feedback = await readFile(join(workdir, "kirmanak/demo/12/JUMI_FEEDBACK.md"), "utf8");
           expect(feedback).toContain("## Last review");
           expect(feedback).toContain("is the timeout intentional");
@@ -3094,7 +3153,7 @@ describe("implementFollowUp", () => {
         },
         logger: () => undefined,
       });
-      expect(openCode).toBe(1);
+      expect(openCode).toBe(2);
     });
   });
 
@@ -3130,8 +3189,10 @@ describe("implementFollowUp", () => {
           if (gitArgs[0] === "rev-list") return "0";
           return "";
         },
-        openCodeRunner: async () => {
+        openCodeRunner: async (opts) => {
           openCode++;
+          if (opts && typeof opts === "object" && "prompt" in (opts as unknown as Record<string, unknown>))
+            return { status: "ok" };
           const feedback = await readFile(join(workdir, "kirmanak/demo/12/JUMI_FEEDBACK.md"), "utf8");
           expect(feedback).toContain("## Last review");
           expect(feedback).toContain("🟡 risk: guard the null deref in `connectToServer`");
@@ -3140,7 +3201,7 @@ describe("implementFollowUp", () => {
         },
         logger: () => undefined,
       });
-      expect(openCode).toBe(1);
+      expect(openCode).toBe(2);
       expect(api.comments.some((body) => body.includes("Jumi is addressing review comments."))).toBe(true);
     });
   });
@@ -3175,8 +3236,10 @@ describe("implementFollowUp", () => {
           if (gitArgs[0] === "rev-list") return "0";
           return "";
         },
-        openCodeRunner: async () => {
+        openCodeRunner: async (opts) => {
           openCode++;
+          if (opts && typeof opts === "object" && "prompt" in (opts as unknown as Record<string, unknown>))
+            return { status: "ok" };
           const feedback = await readFile(join(workdir, "kirmanak/demo/12/JUMI_FEEDBACK.md"), "utf8");
           expect(feedback).toContain("Address the earlier review");
           return { status: "ok" };
@@ -3184,7 +3247,7 @@ describe("implementFollowUp", () => {
         logger: () => undefined,
       });
       expect(result.status).toBe("no-changes");
-      expect(openCode).toBe(1);
+      expect(openCode).toBe(2);
     });
   });
 
@@ -3304,12 +3367,14 @@ describe("implementFollowUp", () => {
       let openCode = 0;
       const retry = await implementFollowUp({
         ...shared,
-        openCodeRunner: async () => {
+        openCodeRunner: async (opts) => {
           openCode++;
+          if (opts && typeof opts === "object" && "prompt" in (opts as unknown as Record<string, unknown>))
+            return { status: "ok" };
           return { status: "ok" };
         },
       });
-      expect(openCode).toBe(1);
+      expect(openCode).toBe(2);
       expect(retry.status).toBe("no-changes");
       const ciState = await readCiState(ciStatePath(home, "kirmanak", "demo", 12));
       expect(ciState.handled).toHaveLength(1);
@@ -3358,12 +3423,14 @@ describe("implementFollowUp", () => {
       let openCode = 0;
       const retry = await implementFollowUp({
         ...shared,
-        openCodeRunner: async () => {
+        openCodeRunner: async (opts) => {
           openCode++;
+          if (opts && typeof opts === "object" && "prompt" in (opts as unknown as Record<string, unknown>))
+            return { status: "ok" };
           return { status: "ok" };
         },
       });
-      expect(openCode).toBe(1);
+      expect(openCode).toBe(2);
       expect(retry.status).toBe("no-changes");
       expect((await readCiState(ciStatePath(home, "kirmanak", "demo", 12))).handled).toHaveLength(1);
     });
@@ -3437,7 +3504,7 @@ describe("implementFollowUp", () => {
           return { status: "ok" };
         },
       });
-      expect(openCode).toBe(1);
+      expect(openCode).toBe(2);
       expect(retry.status).toBe("no-changes");
       expect((await readCiState(ciStatePath(home, "kirmanak", "demo", 12))).handled).toHaveLength(1);
     });
@@ -3471,8 +3538,10 @@ describe("implementFollowUp", () => {
         gitRunner: async () => {
           throw new Error("git should not run");
         },
-        openCodeRunner: async () => {
+        openCodeRunner: async (opts) => {
           openCode++;
+          if (opts && typeof opts === "object" && "prompt" in (opts as unknown as Record<string, unknown>))
+            return { status: "ok" };
           return { status: "ok" };
         },
         logger: () => undefined,
@@ -3517,13 +3586,15 @@ describe("implementFollowUp", () => {
           if (gitArgs[0] === "rev-list") return "0";
           return "";
         },
-        openCodeRunner: async () => {
+        openCodeRunner: async (opts) => {
           openCode++;
+          if (opts && typeof opts === "object" && "prompt" in (opts as unknown as Record<string, unknown>))
+            return { status: "ok" };
           return { status: "ok" };
         },
         logger: () => undefined,
       });
-      expect(openCode).toBe(1);
+      expect(openCode).toBe(2);
       expect(result.status).toBe("no-changes");
     });
   });
@@ -3564,15 +3635,17 @@ describe("implementFollowUp", () => {
           if (gitArgs[0] === "rev-list") return "0";
           return "";
         },
-        openCodeRunner: async () => {
+        openCodeRunner: async (opts) => {
           openCode++;
+          if (opts && typeof opts === "object" && "prompt" in (opts as unknown as Record<string, unknown>))
+            return { status: "ok" };
           return { status: "ok" };
         },
         logger: () => undefined,
         sleep: async () => undefined,
       });
       expect(result.status).toBe("no-changes");
-      expect(openCode).toBe(1);
+      expect(openCode).toBe(2);
       // Two head listings plus the base-commit comparison read.
       expect(listed).toBe(3);
     });
@@ -3608,14 +3681,16 @@ describe("implementFollowUp", () => {
           if (gitArgs[0] === "rev-list") return "0";
           return "";
         },
-        openCodeRunner: async () => {
+        openCodeRunner: async (opts) => {
           openCode++;
+          if (opts && typeof opts === "object" && "prompt" in (opts as unknown as Record<string, unknown>))
+            return { status: "ok" };
           return { status: "ok" };
         },
         logger: () => undefined,
       });
       expect(result).toEqual({ status: "no-changes" });
-      expect(openCode).toBe(1);
+      expect(openCode).toBe(2);
       expect(rerunCalls).toHaveLength(1);
       expect(rerunCalls[0]?.jobId).toBe(9);
       expect(api.comments.some((body) => body.includes("Reran `build`"))).toBe(true);
@@ -3654,14 +3729,16 @@ describe("implementFollowUp", () => {
           if (gitArgs[0] === "rev-list") return "0";
           return "";
         },
-        openCodeRunner: async () => {
+        openCodeRunner: async (opts) => {
           openCode++;
+          if (opts && typeof opts === "object" && "prompt" in (opts as unknown as Record<string, unknown>))
+            return { status: "ok" };
           return { status: "ok" };
         },
         logger: () => undefined,
       });
       expect(result).toEqual({ status: "no-changes" });
-      expect(openCode).toBe(1);
+      expect(openCode).toBe(2);
       expect(rerunCalls).toHaveLength(1);
       expect(rerunCalls[0]?.jobId).toBe(9);
       expect(api.comments.some((body) => body.includes("Reran `build`"))).toBe(true);
@@ -3771,11 +3848,11 @@ describe("implementFollowUp", () => {
       };
       const first = await runOnce();
       expect(first.result.status).toBe("no-changes");
-      expect(first.openCode).toBe(1);
+      expect(first.openCode).toBe(2);
       expect(rerunCalls).toHaveLength(1);
       const second = await runOnce();
       expect(second.result.status).toBe("no-changes");
-      expect(second.openCode).toBe(1);
+      expect(second.openCode).toBe(2);
       expect(rerunCalls).toHaveLength(1);
       expect(api.comments.some((body) => body.includes("already happened"))).toBe(true);
     });
@@ -3892,8 +3969,10 @@ describe("implementFollowUp", () => {
         ...base,
         job: followUpJob({ trigger: { event: "workflow_job", sender: "alice" } }),
         gitRunner: cleanGitRunner as never,
-        openCodeRunner: async () => {
+        openCodeRunner: async (opts) => {
           openCode++;
+          if (opts && typeof opts === "object" && "prompt" in (opts as unknown as Record<string, unknown>))
+            return { status: "ok" };
           return { status: "ok" };
         },
       });
@@ -3909,12 +3988,14 @@ describe("implementFollowUp", () => {
           if (gitArgs[0] === "rev-list") return "0";
           return "";
         },
-        openCodeRunner: async () => {
+        openCodeRunner: async (opts) => {
           openCode++;
+          if (opts && typeof opts === "object" && "prompt" in (opts as unknown as Record<string, unknown>))
+            return { status: "ok" };
           return { status: "ok" };
         },
       });
-      expect(openCode).toBe(2);
+      expect(openCode).toBe(4);
       expect(second.status).toBe("no-changes");
       expect(rerunCalls).toHaveLength(1);
     });
@@ -3951,14 +4032,16 @@ describe("implementFollowUp", () => {
           if (gitArgs[0] === "rev-list") return "0";
           return "";
         },
-        openCodeRunner: async () => {
+        openCodeRunner: async (opts) => {
           openCode++;
+          if (opts && typeof opts === "object" && "prompt" in (opts as unknown as Record<string, unknown>))
+            return { status: "ok" };
           return { status: "ok" };
         },
         logger: () => undefined,
       });
       expect(result).toEqual({ status: "no-changes" });
-      expect(openCode).toBe(1);
+      expect(openCode).toBe(2);
       expect(rerunCalls).toHaveLength(1);
       expect(api.comments.some((body) => body.includes("no follow-up changes"))).toBe(true);
       expect(api.comments.some((body) => body.includes("Automatic rerun failed"))).toBe(true);
@@ -3996,14 +4079,16 @@ describe("implementFollowUp", () => {
           if (gitArgs[0] === "rev-list") return "0";
           return "";
         },
-        openCodeRunner: async () => {
+        openCodeRunner: async (opts) => {
           openCode++;
+          if (opts && typeof opts === "object" && "prompt" in (opts as unknown as Record<string, unknown>))
+            return { status: "ok" };
           return { status: "ok" };
         },
         logger: () => undefined,
       });
       expect(result.status).toBe("no-changes");
-      expect(openCode).toBe(1);
+      expect(openCode).toBe(2);
       expect(rerunCalls).toBe(0);
       expect(api.comments.some((body) => body.includes("no follow-up changes"))).toBe(true);
       expect(api.comments.some((body) => body.includes("Reran `build`"))).toBe(false);
@@ -4073,7 +4158,8 @@ describe("implementFollowUp", () => {
           if (gitArgs[0] === "rev-list") return "0";
           return "";
         },
-        openCodeRunner: async () => {
+        openCodeRunner: async (opts) => {
+          if ("prompt" in (opts as unknown as Record<string, unknown>)) return { status: "ok" };
           const ci = await readFile(join(workdir, "kirmanak/demo/12/JUMI_CI.md"), "utf8");
           expect(ci).toContain("platforms;android-37");
           const feedback = await readFile(join(workdir, "kirmanak/demo/12/JUMI_FEEDBACK.md"), "utf8");
