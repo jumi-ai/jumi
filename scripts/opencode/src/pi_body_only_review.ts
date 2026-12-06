@@ -28,7 +28,7 @@ export interface PiBodyOnlyReviewOptions {
   fallbackHeadSha?: string;
   botUsername: string;
   reviewQueue?: {
-    enqueue(job: ReviewJob): Promise<{ key: string; queued: boolean }> | { key: string; queued: boolean };
+    enqueue(job: ReviewJob): Promise<unknown> | unknown;
   };
   log: (message: string) => void;
 }

@@ -1,0 +1,683 @@
+import { describe, expect, test } from "bun:test";
+import {
+  CI_FAILED_REASON,
+  type FailedCheck,
+  isCheckHandled,
+  isRerunSpent,
+  readCiLatch,
+  recordCiHandled,
+} from "../src/ci.ts";
+import {
+  ESCALATION_NOTE_PREFIX,
+  escalationBypassCheckFromMarkdown,
+  escalationBypassRejectionReason,
+  escalationMatchingChecks,
+  escalationReviewNote,
+  escalationsForHead,
+  maybeRevokeRejectedEscalation,
+  queueEscalationReview,
+  recordEscalation,
+  rejectedEscalationBypassCheck,
+  revokeEscalationForRejectedReview,
+  selectEffectiveVerdictWithEscalationBypass,
+  shouldBypassCiFailedForReview,
+  withEscalationNote,
+} from "../src/ci_escalation.ts";
+import { tryHandleEscalatedRedCi } from "../src/followup_escalation.ts";
+import { handlePiRedCiNoChanges } from "../src/pi_red_ci.ts";
+import { BODY_ONLY_REVIEW_ACTION } from "../src/review.ts";
+import { skipLatchesFor } from "../src/skip_latches.ts";
+import { withDirs } from "./harness/temp.ts";
+
+describe("red-CI body-only bypass needs a stored escalation", () => {
+  const stored = [{ sha: "abc", check: "build", reason: "upstream" }];
+  const matched = escalationMatchingChecks(stored, ["build"]);
+
+  test("body-only on red CI bypasses only with a matching escalation", () => {
+    expect(shouldBypassCiFailedForReview(BODY_ONLY_REVIEW_ACTION, CI_FAILED_REASON, matched)).toBe(true);
+  });
+
+  test("no stored escalation stays skipped", () => {
+    expect(shouldBypassCiFailedForReview(BODY_ONLY_REVIEW_ACTION, CI_FAILED_REASON, undefined)).toBe(false);
+  });
+
+  test("an escalation naming another check does not bypass", () => {
+    const other = escalationMatchingChecks(stored, ["lint"]);
+    expect(other).toBeUndefined();
+    expect(shouldBypassCiFailedForReview(BODY_ONLY_REVIEW_ACTION, CI_FAILED_REASON, other)).toBe(false);
+  });
+
+  test("other actions and other skip reasons never bypass", () => {
+    expect(shouldBypassCiFailedForReview("review", CI_FAILED_REASON, matched)).toBe(false);
+    expect(shouldBypassCiFailedForReview(BODY_ONLY_REVIEW_ACTION, "CI pending", matched)).toBe(false);
+  });
+});
+
+function failedCheck(name: string, jobId: number): FailedCheck {
+  return {
+    name,
+    state: "failure",
+    description: `${name} failed`,
+    jobId,
+    capped: `${name} log`,
+    logHash: `hash-${name}`,
+  };
+}
+
+describe("single-check escalation leaves other red checks on the rerun/stuck path", () => {
+  test("legacy: matched check is recorded while the other check stays remaining", async () => {
+    await withDirs(async (home) => {
+      const redChecks = [failedCheck("build", 9), failedCheck("lint", 10)];
+      const queued: unknown[] = [];
+      const stickies: string[] = [];
+      let attempts = 0;
+      let destroyed = false;
+      const outcome = await tryHandleEscalatedRedCi({
+        redChecks,
+        escalation: { check: "build", reason: "upstream Koin crash; hold or pin 2.4.21" },
+        isCleanBaseMergeOnly: false,
+        home,
+        owner: "o",
+        repo: "r",
+        issueNumber: 12,
+        prNumber: 127,
+        headSha: "headsha",
+        sha: "headsha",
+        reviewQueue: { enqueue: async (job: unknown) => void queued.push(job) },
+        latches: skipLatchesFor({ home }),
+        redact: (value) => value,
+        log: () => undefined,
+        sticky: async (body) => void stickies.push(body),
+        recordAttempt: async () => void attempts++,
+        destroyWorkspace: async () => {
+          destroyed = true;
+        },
+        refreshBody: async () => undefined,
+        refreshTitle: async () => undefined,
+      });
+      // The escalation is recorded and the review queued, but the round is
+      // not finished: the non-escalated check still needs rerun/stuck.
+      expect(outcome.escalated).toBe(true);
+      expect(outcome.remaining.map((check) => check.name)).toEqual(["lint"]);
+      expect(outcome.escalationSticky).toContain("build");
+      expect(queued).toHaveLength(1);
+      expect(stickies).toHaveLength(0);
+      expect(attempts).toBe(0);
+      expect(destroyed).toBe(false);
+    });
+  });
+
+  test("legacy: escalation covering every red check finishes the round", async () => {
+    await withDirs(async (home) => {
+      const queued: unknown[] = [];
+      const stickies: string[] = [];
+      const outcome = await tryHandleEscalatedRedCi({
+        redChecks: [failedCheck("build", 9)],
+        escalation: { check: "build", reason: "upstream Koin crash; hold or pin 2.4.21" },
+        isCleanBaseMergeOnly: false,
+        home,
+        owner: "o",
+        repo: "r",
+        issueNumber: 12,
+        prNumber: 127,
+        headSha: "headsha",
+        sha: "headsha",
+        reviewQueue: { enqueue: async (job: unknown) => void queued.push(job) },
+        latches: skipLatchesFor({ home }),
+        redact: (value) => value,
+        log: () => undefined,
+        sticky: async (body) => void stickies.push(body),
+        recordAttempt: async () => undefined,
+        destroyWorkspace: async () => undefined,
+        refreshBody: async () => undefined,
+        refreshTitle: async () => undefined,
+      });
+      expect(outcome.escalated).toBe(true);
+      expect(outcome.remaining).toHaveLength(0);
+      expect(queued).toHaveLength(1);
+      expect(stickies).toHaveLength(1);
+      expect(stickies[0]).toContain("build");
+    });
+  });
+
+  test("pi: non-escalated check still gets its automatic rerun in the same round", async () => {
+    await withDirs(async (home) => {
+      const rerunCalls: number[] = [];
+      const stickies: string[] = [];
+      const queued: unknown[] = [];
+      const api = {
+        findStickyIssueComment: async () => undefined,
+        createIssueComment: async (_o: string, _r: string, _i: number, body: string) => void stickies.push(body),
+        updateIssueComment: async (_o: string, _r: string, _id: number, body: string) => void stickies.push(body),
+        rerunActionJob: async (_o: string, _r: string, jobId: number) => void rerunCalls.push(jobId),
+      };
+      const result = await handlePiRedCiNoChanges({
+        api: api as never,
+        owner: "o",
+        repo: "r",
+        issueNumber: 12,
+        prNumber: 127,
+        headSha: "headsha",
+        home,
+        botUsername: "jumi",
+        ci: {
+          sha: "headsha",
+          pending: false,
+          failed: [failedCheck("build", 9), failedCheck("lint", 10)],
+          unhandled: [failedCheck("build", 9), failedCheck("lint", 10)],
+          empty: false,
+          checks: [],
+          pendingOptional: [],
+        },
+        autoRerunEnabled: true,
+        noChangesReason: "nothing to fix",
+        escalation: { check: "build", reason: "upstream Koin crash; hold or pin 2.4.21" },
+        reviewQueue: { enqueue: async (job: unknown) => void queued.push(job) },
+        runnerLabel: undefined,
+        publishSecrets: [],
+        log: () => undefined,
+      });
+      expect(result).toEqual({ status: "no-changes" });
+      // Only the non-escalated check reruns; the escalated one is exempt.
+      expect(rerunCalls).toEqual([10]);
+      expect(queued).toHaveLength(1);
+      // The single sticky mentions both the escalation and the rerun.
+      expect(stickies).toHaveLength(1);
+      expect(stickies[0]).toContain("build");
+      expect(stickies[0]).toContain("lint");
+    });
+  });
+});
+
+describe("escalation review enqueue is fail-closed", () => {
+  test("queueEscalationReview throws when the queue is unavailable", async () => {
+    let logged = "";
+    let threw: unknown;
+    try {
+      await queueEscalationReview(
+        undefined,
+        { owner: "o", repo: "r", prNumber: 127, headSha: "headsha" },
+        (message) => {
+          logged = message;
+        }
+      );
+    } catch (err) {
+      threw = err;
+    }
+    expect(threw).toBeInstanceOf(Error);
+    expect(logged).toContain("queue unavailable");
+  });
+
+  test("queueEscalationReview throws when enqueue fails", async () => {
+    let logged = "";
+    let threw: unknown;
+    try {
+      await queueEscalationReview(
+        {
+          enqueue: async () => {
+            throw new Error("db down");
+          },
+        },
+        { owner: "o", repo: "r", prNumber: 127, headSha: "headsha" },
+        (message) => {
+          logged = message;
+        }
+      );
+    } catch (err) {
+      threw = err;
+    }
+    expect(threw).toBeInstanceOf(Error);
+    expect(logged).toContain("db down");
+  });
+
+  test("legacy: enqueue failure throws and leaves the check unhandled", async () => {
+    await withDirs(async (home) => {
+      const latches = skipLatchesFor({ home });
+      const stickies: string[] = [];
+      let threw: unknown;
+      try {
+        await tryHandleEscalatedRedCi({
+          redChecks: [failedCheck("build", 9)],
+          escalation: { check: "build", reason: "upstream Koin crash; hold or pin 2.4.21" },
+          isCleanBaseMergeOnly: false,
+          home,
+          owner: "o",
+          repo: "r",
+          issueNumber: 12,
+          prNumber: 127,
+          headSha: "headsha",
+          sha: "headsha",
+          reviewQueue: {
+            enqueue: async () => {
+              throw new Error("db down");
+            },
+          },
+          latches,
+          redact: (value) => value,
+          log: () => undefined,
+          sticky: async (body) => void stickies.push(body),
+          recordAttempt: async () => undefined,
+          destroyWorkspace: async () => undefined,
+          refreshBody: async () => undefined,
+          refreshTitle: async () => undefined,
+        });
+      } catch (err) {
+        threw = err;
+      }
+      // Fail closed: no success outcome, no sticky, and neither the
+      // handled mark nor the stored escalation survives, so the next round
+      // retries instead of sitting (the snapshot filters unhandled by
+      // stored escalations alone).
+      expect(threw).toBeInstanceOf(Error);
+      expect(stickies).toHaveLength(0);
+      const state = await readCiLatch(latches, { owner: "o", repo: "r", issueNumber: 12 });
+      expect(state.handled.filter((entry) => entry.checkName === "build")).toHaveLength(0);
+      const stored = await escalationsForHead(latches, { owner: "o", repo: "r", issueNumber: 12 }, "headsha");
+      expect(stored).toHaveLength(0);
+    });
+  });
+
+  test("pi: enqueue failure throws instead of a silent no-changes sit", async () => {
+    await withDirs(async (home) => {
+      const api = {
+        findStickyIssueComment: async () => undefined,
+        createIssueComment: async () => undefined,
+        updateIssueComment: async () => undefined,
+      };
+      let threw: unknown;
+      try {
+        await handlePiRedCiNoChanges({
+          api: api as never,
+          owner: "o",
+          repo: "r",
+          issueNumber: 12,
+          prNumber: 127,
+          headSha: "headsha",
+          home,
+          botUsername: "jumi",
+          ci: {
+            sha: "headsha",
+            pending: false,
+            failed: [failedCheck("build", 9)],
+            unhandled: [failedCheck("build", 9)],
+            empty: false,
+            checks: [],
+            pendingOptional: [],
+          },
+          autoRerunEnabled: true,
+          noChangesReason: "nothing to fix",
+          escalation: { check: "build", reason: "upstream Koin crash; hold or pin 2.4.21" },
+          reviewQueue: {
+            enqueue: async () => {
+              throw new Error("db down");
+            },
+          },
+          runnerLabel: undefined,
+          publishSecrets: [],
+          log: () => undefined,
+        });
+      } catch (err) {
+        threw = err;
+      }
+      expect(threw).toBeInstanceOf(Error);
+      // The orphan escalation must not survive: it alone would filter the
+      // check out of unhandled in the next snapshot and sit silently.
+      const stored = await escalationsForHead(
+        skipLatchesFor({ home }),
+        { owner: "o", repo: "r", issueNumber: 12 },
+        "headsha"
+      );
+      expect(stored).toHaveLength(0);
+    });
+  });
+});
+
+describe("escalated red-CI bypass enforcement is code, not prompt", () => {
+  test("the parent-prepended note round-trips the escalated check", () => {
+    const note = escalationReviewNote({ check: "build", reason: "upstream Koin crash; hold or pin" });
+    expect(note.startsWith(ESCALATION_NOTE_PREFIX)).toBe(true);
+    expect(escalationBypassCheckFromMarkdown(note)).toBe("build");
+  });
+
+  test("markdown without the note names no bypass", () => {
+    expect(escalationBypassCheckFromMarkdown("Looks good\n<!-- jumi-check: success -->")).toBeUndefined();
+    expect(escalationBypassCheckFromMarkdown(undefined)).toBeUndefined();
+    expect(escalationBypassCheckFromMarkdown(`${ESCALATION_NOTE_PREFIX.slice(0, 10)} truncated`)).toBeUndefined();
+  });
+
+  test("bypassed success with no open maintainer question is rejected", () => {
+    expect(
+      rejectedEscalationBypassCheck({
+        bypassCheck: "build",
+        verdictIncomplete: false,
+        verdictState: "success",
+        openMaintainerQuestions: 0,
+      })
+    ).toBe("build");
+  });
+
+  test("bypassed success with an open maintainer question passes through", () => {
+    expect(
+      rejectedEscalationBypassCheck({
+        bypassCheck: "build",
+        verdictIncomplete: false,
+        verdictState: "success",
+        openMaintainerQuestions: 1,
+      })
+    ).toBeUndefined();
+  });
+
+  test("bypassed failure is not a rejection target (it already fails)", () => {
+    expect(
+      rejectedEscalationBypassCheck({
+        bypassCheck: "build",
+        verdictIncomplete: false,
+        verdictState: "failure",
+        openMaintainerQuestions: 0,
+      })
+    ).toBeUndefined();
+  });
+
+  test("bypassed incomplete success is rejected: no trailer proves no question", () => {
+    expect(
+      rejectedEscalationBypassCheck({
+        bypassCheck: "build",
+        verdictIncomplete: true,
+        verdictState: "success",
+        openMaintainerQuestions: 0,
+      })
+    ).toBe("build");
+    // Even with counted maintainer findings, an unparsable trailer cannot
+    // carry the success hold, so the bypass still fails closed.
+    expect(
+      rejectedEscalationBypassCheck({
+        bypassCheck: "build",
+        verdictIncomplete: true,
+        verdictState: "success",
+        openMaintainerQuestions: 2,
+      })
+    ).toBe("build");
+  });
+
+  test("no bypass flag means no rejection", () => {
+    expect(
+      rejectedEscalationBypassCheck({
+        bypassCheck: undefined,
+        verdictIncomplete: false,
+        verdictState: "success",
+        openMaintainerQuestions: 0,
+      })
+    ).toBeUndefined();
+  });
+
+  test("rejection reason names the check and the required maintainer question", () => {
+    const reason = escalationBypassRejectionReason("build");
+    expect(reason).toContain("build");
+    expect(reason).toContain("maintainer:");
+  });
+
+  test("every persist path prepends the note once so reclaims stay enforced", () => {
+    const note = escalationReviewNote({ check: "build", reason: "upstream Koin crash; hold or pin" });
+    const carried = "Carried forward from `abc123`: no new model review ran.\n\n<!-- jumi-check: success -->";
+    const persisted = withEscalationNote(carried, note);
+    expect(persisted.startsWith(note)).toBe(true);
+    expect(escalationBypassCheckFromMarkdown(persisted)).toBe("build");
+    expect(
+      rejectedEscalationBypassCheck({
+        bypassCheck: escalationBypassCheckFromMarkdown(persisted),
+        verdictIncomplete: false,
+        verdictState: "success",
+        openMaintainerQuestions: 0,
+      })
+    ).toBe("build");
+  });
+
+  test("note prepend is idempotent and absent without a note", () => {
+    const note = escalationReviewNote({ check: "build", reason: "upstream Koin crash; hold or pin" });
+    const once = withEscalationNote("body", note);
+    expect(withEscalationNote(once, note)).toBe(once);
+    expect(withEscalationNote("body", undefined)).toBe("body");
+  });
+
+  test("failure without blocking content cannot upgrade to success on a bypassed head", () => {
+    const base = {
+      escalationBypassCheck: "build",
+      resultMarkdown: escalationReviewNote({ check: "build", reason: "upstream" }),
+      verdictIncomplete: false,
+      verdictState: "failure" as const,
+      verdictDescription: "1 blocking",
+      blockingQuestions: 0,
+      blockingQuestionDescription: "blocking",
+      publishedFailureDescription: "1 blocking",
+      publishedSuccessDescription: "No blocking issues",
+      hasBlockingContent: false,
+    };
+    const rejected = selectEffectiveVerdictWithEscalationBypass({ ...base, openMaintainerQuestions: 0 });
+    expect(rejected.state).toBe("failure");
+    expect(rejected.rejectedBypass).toBe("build");
+    expect(rejected.description).toContain("maintainer:");
+    const allowed = selectEffectiveVerdictWithEscalationBypass({ ...base, openMaintainerQuestions: 1 });
+    expect(allowed.state).toBe("success");
+    expect(allowed.rejectedBypass).toBeUndefined();
+  });
+
+  test("incomplete success cannot slip through the bypass as success", () => {
+    const incompleteBase = {
+      escalationBypassCheck: "build",
+      resultMarkdown: escalationReviewNote({ check: "build", reason: "upstream" }),
+      verdictIncomplete: true,
+      verdictState: "success" as const,
+      verdictDescription: "No blocking issues",
+      blockingQuestions: 0,
+      blockingQuestionDescription: "blocking",
+      publishedFailureDescription: "1 blocking",
+      publishedSuccessDescription: "No blocking issues",
+      hasBlockingContent: false,
+    };
+    const rejected = selectEffectiveVerdictWithEscalationBypass({ ...incompleteBase, openMaintainerQuestions: 0 });
+    expect(rejected.state).toBe("failure");
+    expect(rejected.rejectedBypass).toBe("build");
+    expect(rejected.description).toContain("maintainer:");
+    expect(rejected.incomplete).toBe(false);
+  });
+});
+
+describe("rejected escalation revocation", () => {
+  test("revoke clears the escalation and the handled mark from both latch keys", async () => {
+    await withDirs(async (home) => {
+      const store = skipLatchesFor({ home });
+      const latch12 = { owner: "o", repo: "r", issueNumber: 12 };
+      const latch127 = { owner: "o", repo: "r", issueNumber: 127 };
+      await recordEscalation({
+        home,
+        owner: "o",
+        repo: "r",
+        issueNumber: 12,
+        prNumber: 127,
+        sha: "headsha",
+        check: "build",
+        reason: "upstream Koin crash; hold or pin",
+        skipLatches: store,
+      });
+      await recordCiHandled({
+        home,
+        owner: "o",
+        repo: "r",
+        issueNumber: 12,
+        prNumber: 127,
+        sha: "headsha",
+        checks: [failedCheck("build", 9)],
+        skipLatches: store,
+      });
+      // An unrelated escalation on another check must survive the revoke.
+      await recordEscalation({
+        home,
+        owner: "o",
+        repo: "r",
+        issueNumber: 12,
+        prNumber: 127,
+        sha: "headsha",
+        check: "docs",
+        reason: "unrelated",
+        skipLatches: store,
+      });
+      expect(await escalationsForHead(store, latch12, "headsha")).toHaveLength(2);
+      expect(await escalationsForHead(store, latch127, "headsha")).toHaveLength(2);
+      expect((await readCiLatch(store, latch12)).handled.map((entry) => entry.checkName)).toEqual(["build"]);
+
+      await revokeEscalationForRejectedReview({
+        store,
+        owner: "o",
+        repo: "r",
+        issueNumber: 12,
+        prNumber: 127,
+        sha: "headsha",
+        check: "build",
+        log: () => undefined,
+      });
+
+      expect((await escalationsForHead(store, latch12, "headsha")).map((entry) => entry.check)).toEqual(["docs"]);
+      expect((await escalationsForHead(store, latch127, "headsha")).map((entry) => entry.check)).toEqual(["docs"]);
+      expect((await readCiLatch(store, latch12)).handled).toHaveLength(0);
+    });
+  });
+
+  test("after revoke the rejected check returns to the rerun/stuck path", async () => {
+    await withDirs(async (home) => {
+      const store = skipLatchesFor({ home });
+      const latch = { owner: "o", repo: "r", issueNumber: 12 };
+      await recordEscalation({
+        home,
+        owner: "o",
+        repo: "r",
+        issueNumber: 12,
+        prNumber: 12,
+        sha: "headsha",
+        check: "build",
+        reason: "upstream Koin crash; hold or pin",
+        skipLatches: store,
+      });
+      await recordCiHandled({
+        home,
+        owner: "o",
+        repo: "r",
+        issueNumber: 12,
+        prNumber: 12,
+        sha: "headsha",
+        checks: [failedCheck("build", 9)],
+        skipLatches: store,
+      });
+      // While escalated the named check bypasses the red-CI gate.
+      expect(escalationMatchingChecks(await escalationsForHead(store, latch, "headsha"), ["build"])).toBeDefined();
+
+      await revokeEscalationForRejectedReview({
+        store,
+        owner: "o",
+        repo: "r",
+        issueNumber: 12,
+        prNumber: 12,
+        sha: "headsha",
+        check: "build",
+        log: () => undefined,
+      });
+
+      // After the reviewer rejects the claim the gate closes again and the
+      // check is unhandled with a fresh rerun budget: the next round reruns
+      // once, then latches stuck as today instead of sitting suppressed.
+      expect(escalationMatchingChecks(await escalationsForHead(store, latch, "headsha"), ["build"])).toBeUndefined();
+      const state = await readCiLatch(store, latch);
+      expect(state.handled).toHaveLength(0);
+      expect(isCheckHandled(state, "headsha", "build", "hash-build")).toBe(false);
+      expect(isRerunSpent(state, "headsha", "build")).toBe(false);
+    });
+  });
+
+  test("revoke is idempotent when nothing is stored", async () => {
+    await withDirs(async (home) => {
+      const store = skipLatchesFor({ home });
+      await revokeEscalationForRejectedReview({
+        store,
+        owner: "o",
+        repo: "r",
+        issueNumber: 12,
+        prNumber: 12,
+        sha: "headsha",
+        check: "build",
+        log: () => undefined,
+      });
+      expect(await escalationsForHead(store, { owner: "o", repo: "r", issueNumber: 12 }, "headsha")).toHaveLength(0);
+    });
+  });
+
+  test("the HOME fallback revokes when no latch store is wired", async () => {
+    await withDirs(async (home) => {
+      await recordEscalation({
+        home,
+        owner: "o",
+        repo: "r",
+        issueNumber: 12,
+        prNumber: 12,
+        sha: "headsha",
+        check: "build",
+        reason: "upstream Koin crash; hold or pin",
+      });
+      await recordCiHandled({
+        home,
+        owner: "o",
+        repo: "r",
+        issueNumber: 12,
+        prNumber: 12,
+        sha: "headsha",
+        checks: [failedCheck("build", 9)],
+      });
+      const latch = { owner: "o", repo: "r", issueNumber: 12 };
+      expect(await escalationsForHead(skipLatchesFor({ home }), latch, "headsha")).toHaveLength(1);
+      await maybeRevokeRejectedEscalation(
+        {
+          home,
+          owner: "o",
+          repo: "r",
+          prNumber: 12,
+          expectedHeadSha: "headsha",
+          escalationBypassCheck: "build",
+        },
+        12,
+        0,
+        () => undefined
+      );
+      expect(await escalationsForHead(skipLatchesFor({ home }), latch, "headsha")).toHaveLength(0);
+      expect((await readCiLatch(skipLatchesFor({ home }), latch)).handled).toHaveLength(0);
+    });
+  });
+
+  test("a held review keeps the escalation even through the HOME fallback", async () => {
+    await withDirs(async (home) => {
+      await recordEscalation({
+        home,
+        owner: "o",
+        repo: "r",
+        issueNumber: 12,
+        prNumber: 12,
+        sha: "headsha",
+        check: "build",
+        reason: "upstream Koin crash; hold or pin",
+      });
+      await maybeRevokeRejectedEscalation(
+        {
+          home,
+          owner: "o",
+          repo: "r",
+          prNumber: 12,
+          expectedHeadSha: "headsha",
+          escalationBypassCheck: "build",
+        },
+        12,
+        1,
+        () => undefined
+      );
+      expect(
+        await escalationsForHead(skipLatchesFor({ home }), { owner: "o", repo: "r", issueNumber: 12 }, "headsha")
+      ).toHaveLength(1);
+    });
+  });
+});
