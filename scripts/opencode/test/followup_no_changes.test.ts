@@ -418,6 +418,42 @@ describe("no_changes continuation after a clean tree without a call", () => {
       expect(openCode).toBe(1);
     });
   });
+
+  test("transient throw by the continuation fails open with the first turn body", async () => {
+    await withDirs(async (home, workdir) => {
+      const bodies: string[] = [];
+      const api = bodyCaptureApi(bodies);
+      const logs: string[] = [];
+      let openCode = 0;
+      const result = await implementFollowUp({
+        api,
+        job: followUpJob(),
+        giteaUrl: "https://gitea.kirmanak.stream",
+        giteaToken: "bot-token",
+        botUsername: "jumi",
+        model: "openai/gpt-5.5",
+        home,
+        workdir,
+        heartbeatIntervalMs: 0,
+        gitRunner: cleanGitRunner(),
+        openCodeRunner: async (opts) => {
+          openCode++;
+          if (isContinuation(opts)) throw new Error("boom: provider hiccup");
+          await recordTool(opts, "set_pr_body", { markdown: "B" });
+          return { status: "ok" };
+        },
+        logger: (message: string) => {
+          logs.push(message);
+        },
+      });
+      expect(result).toEqual({ status: "no-changes" });
+      expect(openCode).toBe(2);
+      expect(api.comments.at(-1)).toContain("no follow-up changes (no reason given)");
+      expect(bodies.at(-1)).toContain("B");
+      expect(logs.some((line) => line.includes("no_changes continuation failed, failing open"))).toBe(true);
+      expect(logs.some((line) => line.includes("no_changes missing"))).toBe(true);
+    });
+  });
 });
 
 describe("maintainer hold release", () => {
