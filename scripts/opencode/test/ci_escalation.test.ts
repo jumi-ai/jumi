@@ -1,5 +1,12 @@
 import { describe, expect, test } from "bun:test";
-import { CI_FAILED_REASON, type FailedCheck, readCiLatch, recordCiHandled } from "../src/ci.ts";
+import {
+  CI_FAILED_REASON,
+  type FailedCheck,
+  isCheckHandled,
+  isRerunSpent,
+  readCiLatch,
+  recordCiHandled,
+} from "../src/ci.ts";
 import {
   ESCALATION_NOTE_PREFIX,
   escalationBypassCheckFromMarkdown,
@@ -531,6 +538,60 @@ describe("rejected escalation revocation", () => {
       expect((await escalationsForHead(store, latch12, "headsha")).map((entry) => entry.check)).toEqual(["docs"]);
       expect((await escalationsForHead(store, latch127, "headsha")).map((entry) => entry.check)).toEqual(["docs"]);
       expect((await readCiLatch(store, latch12)).handled).toHaveLength(0);
+    });
+  });
+
+  test("after revoke the rejected check returns to the rerun/stuck path", async () => {
+    await withDirs(async (home) => {
+      const store = skipLatchesFor({ home });
+      const latch = { owner: "o", repo: "r", issueNumber: 12 };
+      await recordEscalation({
+        home,
+        owner: "o",
+        repo: "r",
+        issueNumber: 12,
+        prNumber: 12,
+        sha: "headsha",
+        check: "build",
+        reason: "upstream Koin crash; hold or pin",
+        skipLatches: store,
+      });
+      await recordCiHandled({
+        home,
+        owner: "o",
+        repo: "r",
+        issueNumber: 12,
+        prNumber: 12,
+        sha: "headsha",
+        checks: [failedCheck("build", 9)],
+        skipLatches: store,
+      });
+      // While escalated the named check bypasses the red-CI gate.
+      expect(
+        escalationMatchingChecks(await escalationsForHead(store, latch, "headsha"), ["build"])
+      ).toBeDefined();
+
+      await revokeEscalationForRejectedReview({
+        store,
+        owner: "o",
+        repo: "r",
+        issueNumber: 12,
+        prNumber: 12,
+        sha: "headsha",
+        check: "build",
+        log: () => undefined,
+      });
+
+      // After the reviewer rejects the claim the gate closes again and the
+      // check is unhandled with a fresh rerun budget: the next round reruns
+      // once, then latches stuck as today instead of sitting suppressed.
+      expect(
+        escalationMatchingChecks(await escalationsForHead(store, latch, "headsha"), ["build"])
+      ).toBeUndefined();
+      const state = await readCiLatch(store, latch);
+      expect(state.handled).toHaveLength(0);
+      expect(isCheckHandled(state, "headsha", "build", "hash-build")).toBe(false);
+      expect(isRerunSpent(state, "headsha", "build")).toBe(false);
     });
   });
 

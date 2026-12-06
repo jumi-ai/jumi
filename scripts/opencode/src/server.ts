@@ -328,7 +328,10 @@ export async function runReviewJob(
       try {
         const { skipLatchesFor } = await import("./skip_latches.ts");
         const stored = await escalationsForHead(
-          skipLatchesFor({ home: config.home }),
+          skipLatchesFor({
+            home: config.home,
+            ...(extras.skipLatches ? { skipLatches: extras.skipLatches } : {}),
+          }),
           { owner: job.owner, repo: job.repo, issueNumber: job.prNumber },
           job.headSha
         );

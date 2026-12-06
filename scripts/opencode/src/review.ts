@@ -2281,7 +2281,8 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
     !parsed.verdict.incomplete && effectiveVerdict.state === "success" && blockingQuestions === 0
       ? countMaintainerQuestionFindings(comment, { singleFilePath })
       : 0;
-  if (holdMaintainerCount > 0 && isMaintainerQuestionsHoldEnabled(settingsForHold)) {
+  const maintainerHeld = holdMaintainerCount > 0 && isMaintainerQuestionsHoldEnabled(settingsForHold);
+  if (maintainerHeld) {
     state = "pending";
     description = maintainerHoldPendingDescription(holdMaintainerCount);
     logDiagnostic(log, "review_maintainer_hold", {
@@ -2291,8 +2292,14 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
     });
   }
   // A bypassed review that published failure voids the claim: revoke the stored escalation and handled mark.
-  // A held (accepted) claim keeps them via the maintainer count above.
-  await maybeRevokeRejectedEscalation(opts, extractWorkingIssueNumber(pr) ?? opts.prNumber, holdMaintainerCount, log);
+  // An accepted claim keeps them only when the maintainer hold actually engaged; a success review with
+  // maintainer questions but no hold (hold disabled) must not suppress the check forever either.
+  await maybeRevokeRejectedEscalation(
+    opts,
+    extractWorkingIssueNumber(pr) ?? opts.prNumber,
+    maintainerHeld ? holdMaintainerCount : 0,
+    log
+  );
   // Carried reviews name their source SHA in the status too, not just the
   // sticky, so the gate itself shows where the verdict came from.
   if (state === "success") {
@@ -2474,6 +2481,7 @@ export async function reviewPullRequest(opts: ReviewOptions): Promise<ReviewResu
     if (ciSkip) {
       const bypass = await bypassCiFailedForReviewIfEscalated({
         home: opts.home,
+        ...(opts.skipLatches ? { skipLatches: opts.skipLatches } : {}),
         owner: opts.owner,
         repo: opts.repo,
         prNumber: opts.prNumber,
