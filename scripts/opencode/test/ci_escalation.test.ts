@@ -1,6 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { CI_FAILED_REASON, type FailedCheck } from "../src/ci.ts";
-import { escalationMatchingChecks, shouldBypassCiFailedForReview } from "../src/ci_escalation.ts";
+import { CI_FAILED_REASON, type FailedCheck, readCiLatch } from "../src/ci.ts";
+import {
+  escalationMatchingChecks,
+  queueEscalationReview,
+  shouldBypassCiFailedForReview,
+} from "../src/ci_escalation.ts";
 import { tryHandleEscalatedRedCi } from "../src/followup_escalation.ts";
 import { handlePiRedCiNoChanges } from "../src/pi_red_ci.ts";
 import { BODY_ONLY_REVIEW_ACTION } from "../src/review.ts";
@@ -163,6 +167,137 @@ describe("single-check escalation leaves other red checks on the rerun/stuck pat
       expect(stickies).toHaveLength(1);
       expect(stickies[0]).toContain("build");
       expect(stickies[0]).toContain("lint");
+    });
+  });
+});
+
+describe("escalation review enqueue is fail-closed", () => {
+  test("queueEscalationReview throws when the queue is unavailable", async () => {
+    let logged = "";
+    let threw: unknown;
+    try {
+      await queueEscalationReview(
+        undefined,
+        { owner: "o", repo: "r", prNumber: 127, headSha: "headsha" },
+        (message) => {
+          logged = message;
+        }
+      );
+    } catch (err) {
+      threw = err;
+    }
+    expect(threw).toBeInstanceOf(Error);
+    expect(logged).toContain("queue unavailable");
+  });
+
+  test("queueEscalationReview throws when enqueue fails", async () => {
+    let logged = "";
+    let threw: unknown;
+    try {
+      await queueEscalationReview(
+        {
+          enqueue: async () => {
+            throw new Error("db down");
+          },
+        },
+        { owner: "o", repo: "r", prNumber: 127, headSha: "headsha" },
+        (message) => {
+          logged = message;
+        }
+      );
+    } catch (err) {
+      threw = err;
+    }
+    expect(threw).toBeInstanceOf(Error);
+    expect(logged).toContain("db down");
+  });
+
+  test("legacy: enqueue failure throws and leaves the check unhandled", async () => {
+    await withDirs(async (home) => {
+      const latches = skipLatchesFor({ home });
+      const stickies: string[] = [];
+      let threw: unknown;
+      try {
+        await tryHandleEscalatedRedCi({
+          redChecks: [failedCheck("build", 9)],
+          escalation: { check: "build", reason: "upstream Koin crash; hold or pin 2.4.21" },
+          isCleanBaseMergeOnly: false,
+          home,
+          owner: "o",
+          repo: "r",
+          issueNumber: 12,
+          prNumber: 127,
+          headSha: "headsha",
+          sha: "headsha",
+          reviewQueue: {
+            enqueue: async () => {
+              throw new Error("db down");
+            },
+          },
+          latches,
+          redact: (value) => value,
+          log: () => undefined,
+          sticky: async (body) => void stickies.push(body),
+          recordAttempt: async () => undefined,
+          destroyWorkspace: async () => undefined,
+          refreshBody: async () => undefined,
+          refreshTitle: async () => undefined,
+        });
+      } catch (err) {
+        threw = err;
+      }
+      // Fail closed: no success outcome, no sticky, and the check is not
+      // marked handled so the next round retries instead of sitting.
+      expect(threw).toBeInstanceOf(Error);
+      expect(stickies).toHaveLength(0);
+      const state = await readCiLatch(latches, { owner: "o", repo: "r", issueNumber: 12 });
+      expect(state.handled.filter((entry) => entry.checkName === "build")).toHaveLength(0);
+    });
+  });
+
+  test("pi: enqueue failure throws instead of a silent no-changes sit", async () => {
+    await withDirs(async (home) => {
+      const api = {
+        findStickyIssueComment: async () => undefined,
+        createIssueComment: async () => undefined,
+        updateIssueComment: async () => undefined,
+      };
+      let threw: unknown;
+      try {
+        await handlePiRedCiNoChanges({
+          api: api as never,
+          owner: "o",
+          repo: "r",
+          issueNumber: 12,
+          prNumber: 127,
+          headSha: "headsha",
+          home,
+          botUsername: "jumi",
+          ci: {
+            sha: "headsha",
+            pending: false,
+            failed: [failedCheck("build", 9)],
+            unhandled: [failedCheck("build", 9)],
+            empty: false,
+            checks: [],
+            pendingOptional: [],
+          },
+          autoRerunEnabled: true,
+          noChangesReason: "nothing to fix",
+          escalation: { check: "build", reason: "upstream Koin crash; hold or pin 2.4.21" },
+          reviewQueue: {
+            enqueue: async () => {
+              throw new Error("db down");
+            },
+          },
+          runnerLabel: undefined,
+          publishSecrets: [],
+          log: () => undefined,
+        });
+      } catch (err) {
+        threw = err;
+      }
+      expect(threw).toBeInstanceOf(Error);
     });
   });
 });

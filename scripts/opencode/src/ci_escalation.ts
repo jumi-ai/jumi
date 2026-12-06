@@ -149,13 +149,21 @@ export interface EscalationReviewQueue {
   enqueue(job: ReviewJob): Promise<unknown> | unknown;
 }
 
-/** Queue one same-head followup-body review even when no Jumi review exists yet. */
+/**
+ * Queue one same-head followup-body review even when no Jumi review exists yet.
+ * Fail-closed: a missing queue or an enqueue failure throws so callers never
+ * record the check handled or report success with no review queued.
+ */
 export async function queueEscalationReview(
   reviewQueue: EscalationReviewQueue | undefined,
   opts: { owner: string; repo: string; prNumber: number; headSha: string; prUpdatedAt?: string },
   log: (message: string) => void
 ): Promise<void> {
-  if (!reviewQueue) return;
+  if (!reviewQueue) {
+    const message = `escalation review queue unavailable for ${opts.owner}/${opts.repo}#${opts.prNumber}`;
+    log(message);
+    throw new Error(message);
+  }
   const job: ReviewJob = {
     delivery: `followup-body-${opts.prNumber}-${opts.headSha}`,
     owner: opts.owner,
@@ -169,9 +177,10 @@ export async function queueEscalationReview(
   try {
     await reviewQueue.enqueue(job);
   } catch (err) {
-    log(
-      `escalation review requeue failed for ${opts.owner}/${opts.repo}#${opts.prNumber}: ${(err as Error)?.message ?? String(err)}`
-    );
+    const detail = (err as Error)?.message ?? String(err);
+    const message = `escalation review enqueue failed for ${opts.owner}/${opts.repo}#${opts.prNumber}: ${detail}`;
+    log(message);
+    throw err instanceof Error ? err : new Error(message);
   }
 }
 
