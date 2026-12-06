@@ -2074,20 +2074,20 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
             incomplete: false as const,
           }
         : parsed.verdict.incomplete
-        ? parsed.verdict
-        : parsed.verdict.state === "failure"
-          ? publishedBugs > 0 || blockingRisks > 0
-            ? { state: "failure" as const, description: publishedFailureReason, incomplete: false }
+          ? parsed.verdict
+          : parsed.verdict.state === "failure"
+            ? publishedBugs > 0 || blockingRisks > 0
+              ? { state: "failure" as const, description: publishedFailureReason, incomplete: false }
+              : {
+                  state: "success" as const,
+                  description: publishedSuccessReason || "No blocking issues",
+                  incomplete: false as const,
+                }
             : {
                 state: "success" as const,
                 description: publishedSuccessReason || "No blocking issues",
                 incomplete: false as const,
-              }
-          : {
-              state: "success" as const,
-              description: publishedSuccessReason || "No blocking issues",
-              incomplete: false as const,
-            };
+              };
   if (!parsed.verdict.incomplete && parsed.verdict.description !== effectiveVerdict.description) {
     logDiagnostic(log, "review_trailer_counts", {
       review: reviewLabel,

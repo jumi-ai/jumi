@@ -148,8 +148,7 @@ export function escalationMatchingChecks(
  * also recognizes this prefix inside persisted markdown so reclaimed reviews
  * stay under the same bypass enforcement as live ones.
  */
-export const ESCALATION_NOTE_PREFIX =
-  "The head is red and the follow-up worker escalated failing check `";
+export const ESCALATION_NOTE_PREFIX = "The head is red and the follow-up worker escalated failing check `";
 
 /** Review prompt note for an escalated red head. */
 export function escalationReviewNote(escalation: { check: string; reason: string }): string {
