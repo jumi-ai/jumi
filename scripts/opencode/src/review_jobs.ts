@@ -6636,8 +6636,8 @@ export class PgReviewJobStore implements ReviewJobStore {
            WHERE id = (
              SELECT id FROM jumi_review_findings
              WHERE owner = $1 AND repo = $2 AND pr_number = $3
-               AND (($6 IS NOT NULL AND fingerprint = $6)
-                 OR ($7 IS NOT NULL AND path = $7 AND ($8 IS NULL OR line = $8)))
+               AND (($6::text IS NOT NULL AND fingerprint = $6)
+                 OR ($7::text IS NOT NULL AND path = $7 AND ($8::integer IS NULL OR line = $8)))
              ORDER BY id DESC LIMIT 1
            )
            RETURNING id`,
