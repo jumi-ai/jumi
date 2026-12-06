@@ -114,7 +114,7 @@ import {
 import { buildFollowUpSnapshot } from "./pr_snapshot.ts";
 import { ProvenanceCollector } from "./provenance.ts";
 import { pushConfirmForJobOpts } from "./push_confirm.ts";
-import { isQuotaError, isQuotaText, quotaStuckReasonForText } from "./quota.ts";
+import { isQuotaError, isQuotaText, isQuotaWaitError, quotaStuckReasonForText } from "./quota.ts";
 import { hasHealthyRunnerForQuota, throwIfQuotaWait } from "./quota_wait.ts";
 import {
   applyRepoChain,
@@ -3732,6 +3732,74 @@ export async function implementFollowUp(
           finalSha
         );
         if ((!porcelain && aheadOfOrigin <= 0) || isCleanBaseMergeOnly) {
+          // One same-session continuation when the first turn left a clean
+          // tree without `no_changes`: ask only for the reason, keeping
+          // everything the first turn recorded (body, title, remaining,
+          // finding responses, handoff). A naive rotation would drop that
+          // diagnosis, so the merge below only adds the `no_changes` reason.
+          if (!isCleanBaseMergeOnly && !workerStore.hasNoChanges()) {
+            const firstBody = workerStore.getPrBody();
+            const firstRemaining = workerStore.getPrRemaining();
+            const firstTitle = workerStore.getPrTitle();
+            const firstTitleReason = workerStore.getPrTitleReason();
+            const firstSkip = workerStore.getSkipReason();
+            const firstBlocked = workerStore.getBlockedOn();
+            const firstHandoff = workerStore.getHandoff();
+            const firstResponses = workerStore.getFindingResponses();
+            let continuationSkipped: { status: "skipped"; reason: string } | undefined;
+            try {
+              continuationSkipped = await runEngine(
+                `Re-running OpenCode to record no_changes for ${owner}/${repo}#${issueNumber} PR ${pr.number}`,
+                "The working tree is unchanged but you did not call the `no_changes` tool. " +
+                  "Call `no_changes` now with the reason (1-3 sentences): what triggered this round and why nothing changed. " +
+                  "Do not call any other tool and do not edit files.",
+                { continueSession: true }
+              );
+            } catch (err) {
+              if (isQuotaError(err) || isQuotaWaitError(err)) {
+                const reason = quotaStuckReasonForText(errorMessage(err));
+                log(`no_changes continuation hit quota, skipping without hopping: ${reason}`);
+                await (opts.runtime ?? standingPodRuntime)
+                  .destroyRuntimeWorkspace(loop, { pushLanded: false, logger: log })
+                  .catch(() => undefined);
+                return { status: "skipped", reason };
+              }
+              throw err;
+            }
+            if (continuationSkipped) return continuationSkipped;
+            const continuedReason = workerStore.getNoChangesReason();
+            const merged = new WorkerResultStore();
+            const restore = (result: { ok: boolean }, label: string) => {
+              if (!result.ok) log(`worker result: no_changes continuation restore failed for ${label}`);
+            };
+            if (firstBody != null) {
+              restore(merged.setPrBody({ markdown: firstBody, remaining: firstRemaining ?? undefined }), "pr_body");
+            }
+            if (firstTitle != null) {
+              restore(merged.setPrTitle({ title: firstTitle, reason: firstTitleReason ?? undefined }), "pr_title");
+            }
+            if (firstSkip != null) {
+              restore(merged.setSkip({ reason: firstSkip }), "skip");
+            }
+            if (firstBlocked != null) {
+              restore(merged.setBlockedOn({ ref: firstBlocked.ref, reason: firstBlocked.reason }), "blocked_on");
+            }
+            if (firstHandoff != null) {
+              restore(merged.setHandoff({ notes: firstHandoff }), "handoff");
+            }
+            for (const entry of firstResponses) {
+              restore(
+                merged.setFindingResponse({ finding: entry.finding, status: entry.status, reason: entry.reason }),
+                "finding_response"
+              );
+            }
+            if (continuedReason != null) {
+              restore(merged.setNoChanges({ reason: continuedReason }), "no_changes");
+            }
+            workerStore.close();
+            workerServer.setStore(merged);
+            workerStore = merged;
+          }
           const sha = finalSha;
           if (isCleanBaseMergeOnly) {
             log(CLEAN_BASE_MERGE_ONLY_REASON);
