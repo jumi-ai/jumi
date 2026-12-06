@@ -104,7 +104,7 @@ if [ -z "${current_version}" ]; then
 fi
 
 version="${version_arg:-${current_version}}"
-if ! printf '%s' "${version}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+if ! [[ "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
   echo "update-kubectl-pins: version '${version}' is not stable X.Y.Z" >&2
   exit 2
 fi
@@ -128,7 +128,7 @@ fetch_sha() {
   # first whitespace-separated field and require 64 lowercase hex chars.
   local sha
   sha="$(printf '%s' "${body}" | awk '{print $1}')"
-  if ! printf '%s' "${sha}" | grep -Eq '^[0-9a-f]{64}$'; then
+  if ! [[ "${sha}" =~ ^[0-9a-f]{64}$ ]]; then
     echo "update-kubectl-pins: malformed ${arch} checksum from ${url}: '${sha}'" >&2
     return 1
   fi
