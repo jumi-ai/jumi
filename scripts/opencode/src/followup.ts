@@ -68,6 +68,7 @@ import {
   isCleanBaseMergeOnlyResult,
   maybeRunCiRefreshBeforeWorker,
 } from "./followup_ci_refresh.ts";
+import { runNoChangesContinuation } from "./followup_no_changes.ts";
 import { isJumiInternalBody, isJumiWorkerBody, loginInList } from "./followup_webhook.ts";
 import type { IssueApi } from "./gitea_issues.ts";
 import { isEligibleWorkerPR, isJumiPrIdentity, resolveWorkerPullRequest, upsertWorkerComment } from "./gitea_issues.ts";
@@ -115,7 +116,6 @@ import { buildFollowUpSnapshot } from "./pr_snapshot.ts";
 import { ProvenanceCollector } from "./provenance.ts";
 import { pushConfirmForJobOpts } from "./push_confirm.ts";
 import { isQuotaError, isQuotaText, quotaStuckReasonForText } from "./quota.ts";
-import { runNoChangesContinuation } from "./followup_no_changes.ts";
 import { hasHealthyRunnerForQuota, throwIfQuotaWait } from "./quota_wait.ts";
 import {
   applyRepoChain,

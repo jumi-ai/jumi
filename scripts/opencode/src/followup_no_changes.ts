@@ -5,7 +5,7 @@ import { WorkerResultStore } from "./worker_mcp.ts";
 type NoChangesContinuationEngine = (
   label: string,
   prompt?: string,
-  extra?: { continueSession?: boolean },
+  extra?: { continueSession?: boolean }
 ) => Promise<{ status: "skipped"; reason: string } | undefined>;
 
 /**
@@ -41,7 +41,7 @@ export async function runNoChangesContinuation(deps: {
       "The working tree is unchanged but you did not call the `no_changes` tool. " +
         "Call `no_changes` now with the reason (1-3 sentences): what triggered this round and why nothing changed. " +
         "Do not call any other tool and do not edit files.",
-      { continueSession: true },
+      { continueSession: true }
     );
   } catch (err) {
     if (isQuotaError(err) || isQuotaWaitError(err)) {
@@ -76,7 +76,7 @@ export async function runNoChangesContinuation(deps: {
   for (const entry of firstResponses) {
     restore(
       merged.setFindingResponse({ finding: entry.finding, status: entry.status, reason: entry.reason }),
-      "finding_response",
+      "finding_response"
     );
   }
   if (continuedReason != null) {
