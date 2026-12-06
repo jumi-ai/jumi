@@ -231,7 +231,10 @@ export async function loadEscalationForCiSkip(input: {
 }): Promise<CiEscalation | undefined> {
   if (!input.home) return undefined;
   try {
-    const store = skipLatchesFor({ home: input.home, ...(input.skipLatches ? { skipLatches: input.skipLatches } : {}) });
+    const store = skipLatchesFor({
+      home: input.home,
+      ...(input.skipLatches ? { skipLatches: input.skipLatches } : {}),
+    });
     const stored = await escalationsForHead(
       store,
       { owner: input.owner, repo: input.repo, issueNumber: input.prNumber },
