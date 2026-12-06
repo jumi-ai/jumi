@@ -197,7 +197,10 @@ export function escalationBypassRejectionReason(check: string): string {
  * `CI failed` may only succeed with at least one open maintainer question. A
  * success trailer with none is rejected (the caller forces failure) so a
  * reviewer that ignores the escalation note can never clear the red-CI gate
- * and launder the named check.
+ * and launder the named check. An incomplete (unparsable/missing) trailer
+ * cannot prove the maintainer question, so incomplete success is rejected
+ * too: the bypass fails closed and the review posts failure instead of
+ * success. Incomplete failure already fails on its own verdict.
  */
 export function rejectedEscalationBypassCheck(input: {
   bypassCheck: string | undefined;
@@ -206,9 +209,8 @@ export function rejectedEscalationBypassCheck(input: {
   openMaintainerQuestions: number;
 }): string | undefined {
   if (input.bypassCheck === undefined) return undefined;
-  if (input.verdictIncomplete) return undefined;
   if (input.verdictState !== "success") return undefined;
-  if (input.openMaintainerQuestions > 0) return undefined;
+  if (!input.verdictIncomplete && input.openMaintainerQuestions > 0) return undefined;
   return input.bypassCheck;
 }
 

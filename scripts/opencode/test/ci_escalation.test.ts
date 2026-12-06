@@ -357,7 +357,7 @@ describe("escalated red-CI bypass enforcement is code, not prompt", () => {
     ).toBeUndefined();
   });
 
-  test("bypassed failure and incomplete reviews are not rejection targets", () => {
+  test("bypassed failure is not a rejection target (it already fails)", () => {
     expect(
       rejectedEscalationBypassCheck({
         bypassCheck: "build",
@@ -366,6 +366,9 @@ describe("escalated red-CI bypass enforcement is code, not prompt", () => {
         openMaintainerQuestions: 0,
       })
     ).toBeUndefined();
+  });
+
+  test("bypassed incomplete success is rejected: no trailer proves no question", () => {
     expect(
       rejectedEscalationBypassCheck({
         bypassCheck: "build",
@@ -373,7 +376,17 @@ describe("escalated red-CI bypass enforcement is code, not prompt", () => {
         verdictState: "success",
         openMaintainerQuestions: 0,
       })
-    ).toBeUndefined();
+    ).toBe("build");
+    // Even with counted maintainer findings, an unparsable trailer cannot
+    // carry the success hold, so the bypass still fails closed.
+    expect(
+      rejectedEscalationBypassCheck({
+        bypassCheck: "build",
+        verdictIncomplete: true,
+        verdictState: "success",
+        openMaintainerQuestions: 2,
+      })
+    ).toBe("build");
   });
 
   test("no bypass flag means no rejection", () => {
@@ -436,5 +449,25 @@ describe("escalated red-CI bypass enforcement is code, not prompt", () => {
     const allowed = selectEffectiveVerdictWithEscalationBypass({ ...base, openMaintainerQuestions: 1 });
     expect(allowed.state).toBe("success");
     expect(allowed.rejectedBypass).toBeUndefined();
+  });
+
+  test("incomplete success cannot slip through the bypass as success", () => {
+    const incompleteBase = {
+      escalationBypassCheck: "build",
+      resultMarkdown: escalationReviewNote({ check: "build", reason: "upstream" }),
+      verdictIncomplete: true,
+      verdictState: "success" as const,
+      verdictDescription: "No blocking issues",
+      blockingQuestions: 0,
+      blockingQuestionDescription: "blocking",
+      publishedFailureDescription: "1 blocking",
+      publishedSuccessDescription: "No blocking issues",
+      hasBlockingContent: false,
+    };
+    const rejected = selectEffectiveVerdictWithEscalationBypass({ ...incompleteBase, openMaintainerQuestions: 0 });
+    expect(rejected.state).toBe("failure");
+    expect(rejected.rejectedBypass).toBe("build");
+    expect(rejected.description).toContain("maintainer:");
+    expect(rejected.incomplete).toBe(false);
   });
 });
