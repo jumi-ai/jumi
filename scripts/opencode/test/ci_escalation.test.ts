@@ -32,7 +32,14 @@ describe("red-CI body-only bypass needs a stored escalation", () => {
 });
 
 function failedCheck(name: string, jobId: number): FailedCheck {
-  return { name, state: "failure", description: `${name} failed`, jobId, capped: `${name} log`, logHash: `hash-${name}` };
+  return {
+    name,
+    state: "failure",
+    description: `${name} failed`,
+    jobId,
+    capped: `${name} log`,
+    logHash: `hash-${name}`,
+  };
 }
 
 describe("single-check escalation leaves other red checks on the rerun/stuck path", () => {
@@ -60,7 +67,9 @@ describe("single-check escalation leaves other red checks on the rerun/stuck pat
         log: () => undefined,
         sticky: async (body) => void stickies.push(body),
         recordAttempt: async () => void attempts++,
-        destroyWorkspace: async () => void (destroyed = true),
+        destroyWorkspace: async () => {
+          destroyed = true;
+        },
         refreshBody: async () => undefined,
         refreshTitle: async () => undefined,
       });

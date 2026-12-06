@@ -3831,9 +3831,7 @@ export async function implementFollowUp(
           // An escalation covers only its named check; any other unhandled
           // red check still goes through today's rerun/stuck handling.
           const effectiveRedChecks = escalationOutcome.escalated ? escalationOutcome.remaining : redChecks;
-          const escalationStickyPart = escalationOutcome.escalated
-            ? escalationOutcome.escalationSticky
-            : undefined;
+          const escalationStickyPart = escalationOutcome.escalated ? escalationOutcome.escalationSticky : undefined;
           const withEscalationNote = (body: string): string =>
             escalationStickyPart ? `${escalationStickyPart}\n\n${body}` : body;
           const rerunEnabled =

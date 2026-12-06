@@ -65,9 +65,7 @@ export interface EscalatedRedCiOutcome {
  * continues with rerun/stuck handling for `remaining` and prepends
  * `escalationSticky` to its own sticky.
  */
-export async function tryHandleEscalatedRedCi(
-  input: FollowupEscalationInput
-): Promise<EscalatedRedCiOutcome> {
+export async function tryHandleEscalatedRedCi(input: FollowupEscalationInput): Promise<EscalatedRedCiOutcome> {
   const { redChecks, escalation, isCleanBaseMergeOnly } = input;
   if (!escalation || redChecks.length === 0 || isCleanBaseMergeOnly)
     return { escalated: false, remaining: [...redChecks] };
@@ -123,7 +121,9 @@ export async function tryHandleEscalatedRedCi(
   const remaining = redChecks.filter((check) => !matched.includes(check));
   if (remaining.length > 0) {
     const rest = remaining.map((check) => `\`${check.name}\``).join(", ");
-    input.log(`escalation covers \`${escalation.check}\`; ${remaining.length} other red check(s) (${rest}) still need rerun/stuck handling`);
+    input.log(
+      `escalation covers \`${escalation.check}\`; ${remaining.length} other red check(s) (${rest}) still need rerun/stuck handling`
+    );
     return { escalated: true, remaining, escalationSticky };
   }
   await input.sticky(escalationSticky, input.prNumber);

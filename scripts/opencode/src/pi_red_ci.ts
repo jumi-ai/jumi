@@ -222,7 +222,9 @@ export async function handlePiRedCiNoChanges(opts: {
           `this PR, not pre-existing. Fix the failure instead of reporting no changes.`;
         opts.log(`blocked no-changes: ${listed} green on base`);
         await sticky(
-          withEscalationNote(`${buildStuckSticky(reason, redactedReason)}\n\n${rerunExhaustedComment(budget.exhausted)}`)
+          withEscalationNote(
+            `${buildStuckSticky(reason, redactedReason)}\n\n${rerunExhaustedComment(budget.exhausted)}`
+          )
         );
         return { status: "skipped", reason };
       }
