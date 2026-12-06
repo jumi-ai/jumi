@@ -97,6 +97,31 @@ export async function recordEscalation(opts: {
   void opts.now;
 }
 
+export async function removeEscalation(opts: {
+  home: string;
+  owner: string;
+  repo: string;
+  issueNumber: number;
+  prNumber: number;
+  sha: string;
+  check: string;
+  skipLatches?: SkipLatchStore;
+}): Promise<void> {
+  const store = skipLatchesFor({ home: opts.home, ...(opts.skipLatches ? { skipLatches: opts.skipLatches } : {}) });
+  const keys: SkipLatchKey[] = [{ owner: opts.owner, repo: opts.repo, issueNumber: opts.issueNumber }];
+  if (opts.prNumber !== opts.issueNumber) keys.push({ owner: opts.owner, repo: opts.repo, issueNumber: opts.prNumber });
+  for (const key of keys) {
+    const raw = (await store.get(key)).ci;
+    const state = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+    const existing = escalationsFromCi(state);
+    const next = existing.filter(
+      (entry) => !(entry.sha === opts.sha.toLowerCase() && entry.check === opts.check)
+    );
+    if (next.length === existing.length) continue;
+    await store.put(key, { ci: { ...state, escalations: next } });
+  }
+}
+
 export function normalizeEscalationCheckName(name: string): string {
   return name.trim();
 }

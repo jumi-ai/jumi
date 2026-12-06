@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { CI_FAILED_REASON, type FailedCheck, readCiLatch } from "../src/ci.ts";
 import {
   escalationMatchingChecks,
+  escalationsForHead,
   queueEscalationReview,
   shouldBypassCiFailedForReview,
 } from "../src/ci_escalation.ts";
@@ -246,12 +247,16 @@ describe("escalation review enqueue is fail-closed", () => {
       } catch (err) {
         threw = err;
       }
-      // Fail closed: no success outcome, no sticky, and the check is not
-      // marked handled so the next round retries instead of sitting.
+      // Fail closed: no success outcome, no sticky, and neither the
+      // handled mark nor the stored escalation survives, so the next round
+      // retries instead of sitting (the snapshot filters unhandled by
+      // stored escalations alone).
       expect(threw).toBeInstanceOf(Error);
       expect(stickies).toHaveLength(0);
       const state = await readCiLatch(latches, { owner: "o", repo: "r", issueNumber: 12 });
       expect(state.handled.filter((entry) => entry.checkName === "build")).toHaveLength(0);
+      const stored = await escalationsForHead(latches, { owner: "o", repo: "r", issueNumber: 12 }, "headsha");
+      expect(stored).toHaveLength(0);
     });
   });
 
@@ -298,6 +303,14 @@ describe("escalation review enqueue is fail-closed", () => {
         threw = err;
       }
       expect(threw).toBeInstanceOf(Error);
+      // The orphan escalation must not survive: it alone would filter the
+      // check out of unhandled in the next snapshot and sit silently.
+      const stored = await escalationsForHead(
+        skipLatchesFor({ home }),
+        { owner: "o", repo: "r", issueNumber: 12 },
+        "headsha"
+      );
+      expect(stored).toHaveLength(0);
     });
   });
 });

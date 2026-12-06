@@ -15,6 +15,7 @@ import {
   normalizeEscalationCheckName,
   queueEscalationReview,
   recordEscalation,
+  removeEscalation,
 } from "./ci_escalation.ts";
 import type { SkipLatchStore } from "./skip_latches.ts";
 
@@ -92,17 +93,39 @@ export async function tryHandleEscalatedRedCi(input: FollowupEscalationInput): P
     reason: redactedEscalation,
     skipLatches: input.latches,
   });
-  await queueEscalationReview(
-    input.reviewQueue,
-    {
-      owner: input.owner,
-      repo: input.repo,
-      prNumber: input.prNumber,
-      headSha: input.headSha,
-      ...(prUpdatedAt ? { prUpdatedAt } : {}),
-    },
-    input.log
-  );
+  // Fail closed: the stored escalation alone suppresses future CI wakes
+  // for this check (snapshot filters unhandled by stored escalations), so
+  // a lost queue write must not leave it behind. Remove it best-effort
+  // before surfacing the enqueue failure so the next round retries.
+  try {
+    await queueEscalationReview(
+      input.reviewQueue,
+      {
+        owner: input.owner,
+        repo: input.repo,
+        prNumber: input.prNumber,
+        headSha: input.headSha,
+        ...(prUpdatedAt ? { prUpdatedAt } : {}),
+      },
+      input.log
+    );
+  } catch (err) {
+    try {
+      await removeEscalation({
+        home: input.home,
+        owner: input.owner,
+        repo: input.repo,
+        issueNumber: input.issueNumber,
+        prNumber: input.prNumber,
+        sha: input.headSha,
+        check: escalation.check,
+        skipLatches: input.latches,
+      });
+    } catch {
+      /* Best effort: the enqueue error below is what the caller sees. */
+    }
+    throw err;
+  }
   try {
     await recordCiHandled({
       home: input.home,

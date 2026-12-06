@@ -28,6 +28,7 @@ import {
   normalizeEscalationCheckName,
   queueEscalationReview,
   recordEscalation,
+  removeEscalation,
 } from "./ci_escalation.ts";
 import type { FollowUpResult } from "./followup.ts";
 import { upsertWorkerComment } from "./gitea_issues.ts";
@@ -108,11 +109,33 @@ export async function handlePiRedCiNoChanges(opts: {
       reason: redactedEsc,
       skipLatches: latches,
     });
-    await queueEscalationReview(
-      opts.reviewQueue,
-      { owner: opts.owner, repo: opts.repo, prNumber: opts.prNumber, headSha: opts.headSha },
-      opts.log
-    );
+    // Fail closed: the stored escalation alone suppresses future CI wakes
+    // for this check (snapshot filters unhandled by stored escalations), so
+    // a lost queue write must not leave it behind. Remove it best-effort
+    // before surfacing the enqueue failure so the next round retries.
+    try {
+      await queueEscalationReview(
+        opts.reviewQueue,
+        { owner: opts.owner, repo: opts.repo, prNumber: opts.prNumber, headSha: opts.headSha },
+        opts.log
+      );
+    } catch (err) {
+      try {
+        await removeEscalation({
+          home: opts.home,
+          owner: opts.owner,
+          repo: opts.repo,
+          issueNumber: opts.issueNumber,
+          prNumber: opts.prNumber,
+          sha: opts.headSha,
+          check: opts.escalation.check,
+          skipLatches: latches,
+        });
+      } catch {
+        /* Best effort: the enqueue error below is what the caller sees. */
+      }
+      throw err;
+    }
     try {
       await recordCiHandled({
         home: opts.home,
