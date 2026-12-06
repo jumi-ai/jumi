@@ -9,13 +9,8 @@ import type { SkipLatchKey, SkipLatchStore } from "./skip_latches.ts";
 import { skipLatchesFor } from "./skip_latches.ts";
 import type { ReviewJob } from "./types.ts";
 
-export const MAX_ESCALATION_CHECK_CHARS = 200;
-export const MAX_ESCALATION_REASON_CHARS = 2000;
-
-export interface WorkerEscalation {
-  check: string;
-  reason: string;
-}
+const MAX_ESCALATION_CHECK_CHARS = 200;
+const MAX_ESCALATION_REASON_CHARS = 2000;
 
 export interface CiEscalation {
   sha: string;
@@ -23,7 +18,7 @@ export interface CiEscalation {
   reason: string;
 }
 
-export function validateEscalationCheck(check: unknown): { ok: true; check: string } | { ok: false; error: string } {
+function validateEscalationCheck(check: unknown): { ok: true; check: string } | { ok: false; error: string } {
   if (typeof check !== "string") return { ok: false, error: "check is required" };
   const trimmed = check.replaceAll("\0", "").trim();
   if (!trimmed) return { ok: false, error: "check is required" };
@@ -33,7 +28,7 @@ export function validateEscalationCheck(check: unknown): { ok: true; check: stri
   return { ok: true, check: trimmed };
 }
 
-export function validateEscalationReason(reason: unknown): { ok: true; reason: string } | { ok: false; error: string } {
+function validateEscalationReason(reason: unknown): { ok: true; reason: string } | { ok: false; error: string } {
   if (typeof reason !== "string") return { ok: false, error: "reason is required" };
   const trimmed = reason.replaceAll("\0", "").trim();
   if (!trimmed) return { ok: false, error: "reason is required" };
