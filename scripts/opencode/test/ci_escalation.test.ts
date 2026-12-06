@@ -567,9 +567,7 @@ describe("rejected escalation revocation", () => {
         skipLatches: store,
       });
       // While escalated the named check bypasses the red-CI gate.
-      expect(
-        escalationMatchingChecks(await escalationsForHead(store, latch, "headsha"), ["build"])
-      ).toBeDefined();
+      expect(escalationMatchingChecks(await escalationsForHead(store, latch, "headsha"), ["build"])).toBeDefined();
 
       await revokeEscalationForRejectedReview({
         store,
@@ -585,9 +583,7 @@ describe("rejected escalation revocation", () => {
       // After the reviewer rejects the claim the gate closes again and the
       // check is unhandled with a fresh rerun budget: the next round reruns
       // once, then latches stuck as today instead of sitting suppressed.
-      expect(
-        escalationMatchingChecks(await escalationsForHead(store, latch, "headsha"), ["build"])
-      ).toBeUndefined();
+      expect(escalationMatchingChecks(await escalationsForHead(store, latch, "headsha"), ["build"])).toBeUndefined();
       const state = await readCiLatch(store, latch);
       expect(state.handled).toHaveLength(0);
       expect(isCheckHandled(state, "headsha", "build", "hash-build")).toBe(false);
