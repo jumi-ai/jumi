@@ -23,7 +23,12 @@ import {
   splitRerunBudget,
 } from "./ci.ts";
 import { attributableToPr, baseForMarkdown } from "./ci_base.ts";
-import { buildEscalationSticky, queueEscalationReview, recordEscalation } from "./ci_escalation.ts";
+import {
+  buildEscalationSticky,
+  normalizeEscalationCheckName,
+  queueEscalationReview,
+  recordEscalation,
+} from "./ci_escalation.ts";
 import type { FollowUpResult } from "./followup.ts";
 import { upsertWorkerComment } from "./gitea_issues.ts";
 import type { IssueApi } from "./ports.ts";
@@ -78,7 +83,14 @@ export async function handlePiRedCiNoChanges(opts: {
   const redChecks = opts.ci.unhandled;
   const latchKey = { owner: opts.owner, repo: opts.repo, issueNumber: opts.issueNumber };
   const latches = skipLatchesFor({ home: opts.home });
-  if (opts.escalation && redChecks.length > 0) {
+  const escalatedRedChecks =
+    opts.escalation && redChecks.length > 0
+      ? redChecks.filter(
+          (check) =>
+            normalizeEscalationCheckName(check.name) === normalizeEscalationCheckName(opts.escalation?.check ?? "")
+        )
+      : [];
+  if (opts.escalation && escalatedRedChecks.length > 0) {
     const redactedEsc = redactGitSecrets(opts.escalation.reason, opts.publishSecrets);
     opts.log(`worker result: escalate from tool for ${opts.escalation.check}`);
     await recordEscalation({
@@ -105,7 +117,7 @@ export async function handlePiRedCiNoChanges(opts: {
         issueNumber: opts.issueNumber,
         prNumber: opts.prNumber,
         sha: opts.headSha,
-        checks: opts.ci.failed,
+        checks: escalatedRedChecks,
         skipLatches: latches,
       });
     } catch {
@@ -113,6 +125,11 @@ export async function handlePiRedCiNoChanges(opts: {
     }
     await sticky(buildEscalationSticky(opts.escalation.check, redactedEsc));
     return { status: "no-changes" };
+  }
+  if (opts.escalation && redChecks.length > 0 && escalatedRedChecks.length === 0) {
+    opts.log(
+      `escalation check \`${opts.escalation.check}\` names no unhandled failure on this head; ignoring the escalation`
+    );
   }
   // Post-`no_changes` automatic rerun: the first `no_changes` reruns even
   // when the check is green on the base; once the budget is spent today's

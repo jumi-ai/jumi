@@ -21,7 +21,12 @@ import {
   resolveRequiredCiContexts,
   reviewSkipReasonForCi,
 } from "./ci.ts";
-import { escalationForHead, escalationReviewNote, shouldBypassCiFailedForReview } from "./ci_escalation.ts";
+import {
+  escalationMatchingChecks,
+  escalationReviewNote,
+  escalationsForHead,
+  shouldBypassCiFailedForReview,
+} from "./ci_escalation.ts";
 import { isEngineTempPath, porcelainPaths } from "./claimed_worktree.ts";
 import { claudeApiKeySecrets } from "./claude_credentials.ts";
 import { cleanupJobHarnessTemp } from "./codex_home.ts";
@@ -2450,21 +2455,27 @@ export async function reviewPullRequest(opts: ReviewOptions): Promise<ReviewResu
     const ciSkip = reviewSkipReasonForCi(ci, ciWait);
     if (ciSkip) {
       if (shouldBypassCiFailedForReview(opts.reviewAction, ciSkip)) {
+        // Fail closed: the body-only re-review runs despite red CI only when
+        // a stored escalation for this head names a currently failing check.
+        // No escalation (or a latch blip) stays skipped.
+        if (!opts.home) return { status: "skipped", reason: ciSkip };
+        let esc: import("./ci_escalation.ts").CiEscalation | undefined;
         try {
           const { skipLatchesFor } = await import("./skip_latches.ts");
-          const esc = opts.home
-            ? await escalationForHead(
-                skipLatchesFor({ home: opts.home }),
-                { owner: opts.owner, repo: opts.repo, issueNumber: opts.prNumber },
-                reviewedHeadSha
-              )
-            : undefined;
-          opts.noCiNote = esc
-            ? escalationReviewNote(esc)
-            : "The head is red; the follow-up worker escalated a failing check as not fixable in this repo. Verify the claim against the failing logs and the PR body.";
+          const stored = await escalationsForHead(
+            skipLatchesFor({ home: opts.home }),
+            { owner: opts.owner, repo: opts.repo, issueNumber: opts.prNumber },
+            reviewedHeadSha
+          );
+          esc = escalationMatchingChecks(
+            stored,
+            ci.failed.map((check) => check.name)
+          );
         } catch {
-          /* generic note below covers a latch blip */
+          return { status: "skipped", reason: ciSkip };
         }
+        if (!esc) return { status: "skipped", reason: ciSkip };
+        opts.noCiNote = escalationReviewNote(esc);
         log(`${opts.owner}/${opts.repo}#${opts.prNumber} body-only review runs despite: ${ciSkip}`);
       } else return { status: "skipped", reason: ciSkip };
     }

@@ -97,31 +97,27 @@ export async function recordEscalation(opts: {
   void opts.now;
 }
 
-export async function escalationForHead(
+export function normalizeEscalationCheckName(name: string): string {
+  return name.trim();
+}
+
+export async function escalationsForHead(
   store: SkipLatchStore,
   key: SkipLatchKey,
   sha: string
-): Promise<CiEscalation | undefined> {
+): Promise<CiEscalation[]> {
   const escalations = escalationsFromCi((await store.get(key)).ci);
   const lowered = sha.toLowerCase();
-  return escalations.find((entry) => entry.sha === lowered);
+  return escalations.filter((entry) => entry.sha === lowered);
 }
 
-export async function isHeadEscalated(opts: {
-  home: string;
-  owner: string;
-  repo: string;
-  issueNumber: number;
-  sha: string;
-  skipLatches?: SkipLatchStore;
-}): Promise<boolean> {
-  const store = skipLatchesFor({ home: opts.home, ...(opts.skipLatches ? { skipLatches: opts.skipLatches } : {}) });
-  const found = await escalationForHead(
-    store,
-    { owner: opts.owner, repo: opts.repo, issueNumber: opts.issueNumber },
-    opts.sha
-  );
-  return found !== undefined;
+/** First stored escalation for this head whose check names one of `checkNames`. */
+export function escalationMatchingChecks(
+  escalations: readonly CiEscalation[],
+  checkNames: readonly string[]
+): CiEscalation | undefined {
+  const normalized = new Set(checkNames.map((name) => normalizeEscalationCheckName(name)));
+  return escalations.find((entry) => normalized.has(normalizeEscalationCheckName(entry.check)));
 }
 
 /** Review prompt note for an escalated red head. */

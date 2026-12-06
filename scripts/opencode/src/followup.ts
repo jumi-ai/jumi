@@ -23,7 +23,12 @@ import {
   splitRerunBudget,
 } from "./ci.ts";
 import { attributableToPr, baseForMarkdown } from "./ci_base.ts";
-import { buildEscalationSticky, queueEscalationReview, recordEscalation } from "./ci_escalation.ts";
+import {
+  buildEscalationSticky,
+  normalizeEscalationCheckName,
+  queueEscalationReview,
+  recordEscalation,
+} from "./ci_escalation.ts";
 import {
   beginClaimedWorktree,
   commitIfDirty,
@@ -3759,7 +3764,18 @@ export async function implementFollowUp(
           // budget and falls back to today's sit with an error note.
           const redChecks = ci.unhandled;
           const escalation = workerStore.getEscalation();
-          if (escalation && redChecks.length > 0 && !isCleanBaseMergeOnly) {
+          const escalatedRedChecks =
+            escalation && redChecks.length > 0 && !isCleanBaseMergeOnly
+              ? redChecks.filter(
+                  (check) => normalizeEscalationCheckName(check.name) === normalizeEscalationCheckName(escalation.check)
+                )
+              : [];
+          if (escalation && redChecks.length > 0 && !isCleanBaseMergeOnly && escalatedRedChecks.length === 0) {
+            log(
+              `escalation check \`${escalation.check}\` names no unhandled failure on this head; ignoring the escalation`
+            );
+          }
+          if (escalation && escalatedRedChecks.length > 0 && !isCleanBaseMergeOnly) {
             log(`worker result: escalate from tool for ${escalation.check}`);
             const redactedEscalation = redactGitSecrets(
               escalation.reason,
@@ -3789,6 +3805,20 @@ export async function implementFollowUp(
               },
               log
             );
+            try {
+              await recordCiHandled({
+                home: opts.home,
+                owner,
+                repo,
+                issueNumber,
+                prNumber: pr.number,
+                sha: pr.head.sha,
+                checks: escalatedRedChecks,
+                skipLatches: latches,
+              });
+            } catch {
+              /* Fail open: escalation still queues the review. */
+            }
             await sticky(buildEscalationSticky(escalation.check, redactedEscalation), pr.number);
             await recordAttempt(sha || pr.head.sha);
             await runtime.destroyRuntimeWorkspace(loop, { pushLanded: false, logger: log });

@@ -11,7 +11,12 @@ import {
   resolveCiGate,
   reviewSkipReasonForCi,
 } from "./ci.ts";
-import { escalationForHead, escalationReviewNote, shouldBypassCiFailedForReview } from "./ci_escalation.ts";
+import {
+  escalationMatchingChecks,
+  escalationReviewNote,
+  escalationsForHead,
+  shouldBypassCiFailedForReview,
+} from "./ci_escalation.ts";
 import type { ServiceConfig } from "./config.ts";
 import { loadConfig, scrubSecretEnv } from "./config.ts";
 import { meterWebhook, recordJobCompleted, renderEphemeralMetrics, renderWebhookMetrics } from "./control_metrics.ts";
@@ -267,6 +272,7 @@ export async function runReviewJob(
   let noCiNote: string | undefined;
   let ciChecks: CiCheckSummary[] | undefined;
   let ciPendingOptional: readonly string[] | undefined;
+  let headFailedCheckNames: string[] = [];
   let ciGateWait: import("./repo_settings.ts").CiGateWait = "required";
   let ciGateRequiredContexts: readonly string[] | undefined;
   try {
@@ -303,6 +309,7 @@ export async function runReviewJob(
       );
       if (ci.checks.length > 0) ciChecks = ci.checks;
       if (ci.pendingOptional.length > 0) ciPendingOptional = ci.pendingOptional;
+      headFailedCheckNames = ci.failed.map((check) => check.name);
       return reviewSkipReasonForCi(ci, ciGateWait);
     } catch (err) {
       if (isAbortError(err) || extras.abortSignal?.aborted) throw err;
@@ -314,20 +321,27 @@ export async function runReviewJob(
     const ciSkip = await inspectHeadCi();
     if (ciSkip) {
       if (shouldBypassCiFailedForReview(job.action, ciSkip)) {
+        // Fail closed: bypass only when a stored escalation for this head
+        // names a currently failing check. No escalation (or a latch blip)
+        // stays skipped.
+        let esc: import("./ci_escalation.ts").CiEscalation | undefined;
         try {
           const { skipLatchesFor } = await import("./skip_latches.ts");
-          const esc = await escalationForHead(
+          const stored = await escalationsForHead(
             skipLatchesFor({ home: config.home }),
             { owner: job.owner, repo: job.repo, issueNumber: job.prNumber },
             job.headSha
           );
-          noCiNote = esc
-            ? escalationReviewNote(esc)
-            : "The head is red; the follow-up worker escalated a failing check as not fixable in this repo. Verify the claim against the failing logs and the PR body.";
+          esc = escalationMatchingChecks(stored, headFailedCheckNames);
         } catch {
-          noCiNote =
-            "The head is red; the follow-up worker escalated a failing check as not fixable in this repo. Verify the claim against the failing logs and the PR body.";
+          logger(`${job.owner}/${job.repo}#${job.prNumber} skipped: ${ciSkip}`);
+          return { status: "skipped", reason: ciSkip };
         }
+        if (!esc) {
+          logger(`${job.owner}/${job.repo}#${job.prNumber} skipped: ${ciSkip}`);
+          return { status: "skipped", reason: ciSkip };
+        }
+        noCiNote = escalationReviewNote(esc);
         logger(`${job.owner}/${job.repo}#${job.prNumber} body-only review runs despite: ${ciSkip}`);
       } else {
         logger(`${job.owner}/${job.repo}#${job.prNumber} skipped: ${ciSkip}`);
