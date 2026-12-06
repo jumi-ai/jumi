@@ -625,32 +625,25 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
     if (!opts.assumeNoCi) {
       const ciSkip = await inspectHeadCi();
       if (ciSkip) {
-        if (shouldBypassCiFailedForReview(opts.action, ciSkip)) {
-          // Fail closed: bypass only when a stored escalation for this head
-          // names a currently failing check. No escalation (or a latch blip)
-          // stays skipped.
-          let esc: import("./ci_escalation.ts").CiEscalation | undefined;
-          try {
-            const stored = await escalationsForHead(
-              skipLatchesFor({ home: opts.config.home }),
-              { owner: opts.owner, repo: opts.repo, issueNumber: opts.prNumber },
-              opts.headSha
-            );
-            esc = escalationMatchingChecks(stored, headFailedCheckNames);
-          } catch {
-            if (ciSkip !== CI_ABSENT_REASON && ciSkip !== CI_LOOKUP_FAILED_REASON) {
-              log(`${opts.owner}/${opts.repo}#${opts.prNumber} skipped: ${ciSkip}`);
-              await persistPi({ kind: "skip", reason: ciSkip });
-            }
-            return { status: "skipped", reason: ciSkip };
+        // Fail closed: the bypass needs a stored escalation for this head
+        // naming a currently failing check. No escalation (or a latch blip)
+        // stays skipped.
+        let esc: import("./ci_escalation.ts").CiEscalation | undefined;
+        try {
+          const stored = await escalationsForHead(
+            skipLatchesFor({ home: opts.config.home }),
+            { owner: opts.owner, repo: opts.repo, issueNumber: opts.prNumber },
+            opts.headSha
+          );
+          esc = escalationMatchingChecks(stored, headFailedCheckNames);
+        } catch {
+          if (ciSkip !== CI_ABSENT_REASON && ciSkip !== CI_LOOKUP_FAILED_REASON) {
+            log(`${opts.owner}/${opts.repo}#${opts.prNumber} skipped: ${ciSkip}`);
+            await persistPi({ kind: "skip", reason: ciSkip });
           }
-          if (!esc) {
-            if (ciSkip !== CI_ABSENT_REASON && ciSkip !== CI_LOOKUP_FAILED_REASON) {
-              log(`${opts.owner}/${opts.repo}#${opts.prNumber} skipped: ${ciSkip}`);
-              await persistPi({ kind: "skip", reason: ciSkip });
-            }
-            return { status: "skipped", reason: ciSkip };
-          }
+          return { status: "skipped", reason: ciSkip };
+        }
+        if (esc !== undefined && shouldBypassCiFailedForReview(opts.action, ciSkip, esc)) {
           noCiNote = escalationReviewNote(esc);
           log(`${opts.owner}/${opts.repo}#${opts.prNumber} body-only review runs despite: ${ciSkip}`);
         } else {

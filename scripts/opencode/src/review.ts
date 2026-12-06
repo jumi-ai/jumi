@@ -2454,27 +2454,26 @@ export async function reviewPullRequest(opts: ReviewOptions): Promise<ReviewResu
     }
     const ciSkip = reviewSkipReasonForCi(ci, ciWait);
     if (ciSkip) {
-      if (shouldBypassCiFailedForReview(opts.reviewAction, ciSkip)) {
-        // Fail closed: the body-only re-review runs despite red CI only when
-        // a stored escalation for this head names a currently failing check.
-        // No escalation (or a latch blip) stays skipped.
-        if (!opts.home) return { status: "skipped", reason: ciSkip };
-        let esc: import("./ci_escalation.ts").CiEscalation | undefined;
-        try {
-          const { skipLatchesFor } = await import("./skip_latches.ts");
-          const stored = await escalationsForHead(
-            skipLatchesFor({ home: opts.home }),
-            { owner: opts.owner, repo: opts.repo, issueNumber: opts.prNumber },
-            reviewedHeadSha
-          );
-          esc = escalationMatchingChecks(
-            stored,
-            ci.failed.map((check) => check.name)
-          );
-        } catch {
-          return { status: "skipped", reason: ciSkip };
-        }
-        if (!esc) return { status: "skipped", reason: ciSkip };
+      // Fail closed: the body-only re-review runs despite red CI only when
+      // a stored escalation for this head names a currently failing check.
+      // No escalation (or a latch blip) stays skipped.
+      if (!opts.home) return { status: "skipped", reason: ciSkip };
+      let esc: import("./ci_escalation.ts").CiEscalation | undefined;
+      try {
+        const { skipLatchesFor } = await import("./skip_latches.ts");
+        const stored = await escalationsForHead(
+          skipLatchesFor({ home: opts.home }),
+          { owner: opts.owner, repo: opts.repo, issueNumber: opts.prNumber },
+          reviewedHeadSha
+        );
+        esc = escalationMatchingChecks(
+          stored,
+          ci.failed.map((check) => check.name)
+        );
+      } catch {
+        return { status: "skipped", reason: ciSkip };
+      }
+      if (esc !== undefined && shouldBypassCiFailedForReview(opts.reviewAction, ciSkip, esc)) {
         opts.noCiNote = escalationReviewNote(esc);
         log(`${opts.owner}/${opts.repo}#${opts.prNumber} body-only review runs despite: ${ciSkip}`);
       } else return { status: "skipped", reason: ciSkip };

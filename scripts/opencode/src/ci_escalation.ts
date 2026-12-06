@@ -130,9 +130,19 @@ export function escalationReviewNote(escalation: { check: string; reason: string
   );
 }
 
-/** Whether a red-CI skip must not apply: only the body-only re-review runs despite CI failed. */
-export function shouldBypassCiFailedForReview(action: string | undefined, skipReason: string | undefined): boolean {
-  return action === BODY_ONLY_REVIEW_ACTION && skipReason === CI_FAILED_REASON;
+/**
+ * Whether a red-CI skip must not apply. The body-only re-review runs
+ * despite CI failed only when a stored escalation for this head names a
+ * currently failing check. The escalation lookup (and its failure) stays at
+ * the call site so a latch blip fails closed; this predicate requires the
+ * matched escalation so a bare body-only action never bypasses the gate.
+ */
+export function shouldBypassCiFailedForReview(
+  action: string | undefined,
+  skipReason: string | undefined,
+  escalation: { check: string } | undefined
+): boolean {
+  return action === BODY_ONLY_REVIEW_ACTION && skipReason === CI_FAILED_REASON && escalation !== undefined;
 }
 
 export interface EscalationReviewQueue {

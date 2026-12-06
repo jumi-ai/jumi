@@ -320,27 +320,23 @@ export async function runReviewJob(
   if (!extras.assumeNoCi) {
     const ciSkip = await inspectHeadCi();
     if (ciSkip) {
-      if (shouldBypassCiFailedForReview(job.action, ciSkip)) {
-        // Fail closed: bypass only when a stored escalation for this head
-        // names a currently failing check. No escalation (or a latch blip)
-        // stays skipped.
-        let esc: import("./ci_escalation.ts").CiEscalation | undefined;
-        try {
-          const { skipLatchesFor } = await import("./skip_latches.ts");
-          const stored = await escalationsForHead(
-            skipLatchesFor({ home: config.home }),
-            { owner: job.owner, repo: job.repo, issueNumber: job.prNumber },
-            job.headSha
-          );
-          esc = escalationMatchingChecks(stored, headFailedCheckNames);
-        } catch {
-          logger(`${job.owner}/${job.repo}#${job.prNumber} skipped: ${ciSkip}`);
-          return { status: "skipped", reason: ciSkip };
-        }
-        if (!esc) {
-          logger(`${job.owner}/${job.repo}#${job.prNumber} skipped: ${ciSkip}`);
-          return { status: "skipped", reason: ciSkip };
-        }
+      // Fail closed: bypass only when a stored escalation for this head
+      // names a currently failing check. No escalation (or a latch blip)
+      // stays skipped.
+      let esc: import("./ci_escalation.ts").CiEscalation | undefined;
+      try {
+        const { skipLatchesFor } = await import("./skip_latches.ts");
+        const stored = await escalationsForHead(
+          skipLatchesFor({ home: config.home }),
+          { owner: job.owner, repo: job.repo, issueNumber: job.prNumber },
+          job.headSha
+        );
+        esc = escalationMatchingChecks(stored, headFailedCheckNames);
+      } catch {
+        logger(`${job.owner}/${job.repo}#${job.prNumber} skipped: ${ciSkip}`);
+        return { status: "skipped", reason: ciSkip };
+      }
+      if (esc !== undefined && shouldBypassCiFailedForReview(job.action, ciSkip, esc)) {
         noCiNote = escalationReviewNote(esc);
         logger(`${job.owner}/${job.repo}#${job.prNumber} body-only review runs despite: ${ciSkip}`);
       } else {
