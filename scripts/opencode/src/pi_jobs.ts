@@ -42,6 +42,7 @@ import {
 } from "./engine_scratch.ts";
 import { decideInfraRetry } from "./infra.ts";
 import { buildPiAttemptStamp, type PiAttemptRole, type PiAttemptStamp } from "./pi_attempt.ts";
+import { maybeQueuePiBodyOnlyReview } from "./pi_body_only_review.ts";
 import { checkAndCatchUpPiConflict, checkPiConflictNoChanges } from "./pi_conflict_catchup.ts";
 import {
   checkPiConflictPreCommit,
@@ -153,6 +154,7 @@ import { ReviewVerdictStore } from "./review_verdict_store.ts";
 import { appendRunnerStamp } from "./runners.ts";
 import { JUMI_SENTINEL_FILES } from "./sentinels.ts";
 import { skipLatchesFor } from "./skip_latches.ts";
+import type { ReviewJob } from "./types.ts";
 import { errorMessage, isAbortError } from "./util/error.ts";
 import { buildNoChangesSticky, buildStuckSticky, WorkerResultStore } from "./worker_mcp.ts";
 
@@ -886,6 +888,13 @@ export interface PiWorkerJobOptions {
   provenance?: ProvenanceStore;
   /** Ledger identity for the provenance intent; required when `provenance` is set. */
   provenanceJob?: PiProvenanceOpts["provenanceJob"];
+  /**
+   * Enqueue a fresh review of the same head after a body-only PR update.
+   * Unset keeps the no-op path (tests, local/dev without a ledger).
+   */
+  reviewQueue?: {
+    enqueue(job: ReviewJob): Promise<{ key: string; queued: boolean }> | { key: string; queued: boolean };
+  };
 }
 
 function piWorkerPrompt(
@@ -1729,7 +1738,7 @@ export async function runPiWorkerJob(
     if ((opts.kind === "follow-up" || opts.kind === "conflict") && opts.prNumber !== undefined) {
       const rawDescription = await resolveWorkerPrBody(store, workdir, log, prSeed);
       const description = withPiVerifyDescription(rawDescription, piVerifyNote);
-      await refreshPiWorkerPrBody({
+      const refreshed = await refreshPiWorkerPrBody({
         api: opts.api,
         owner: opts.owner,
         repo: opts.repo,
@@ -1740,6 +1749,20 @@ export async function runPiWorkerJob(
         runner: { type: "pi", model: hop.route.name },
         secrets: workerPublishSecrets(opts.config.giteaToken, []),
         ...(piClosingKeyword !== undefined ? { closingKeyword: piClosingKeyword } : {}),
+        ...(opts.headSha ? { fallbackHeadSha: opts.headSha } : {}),
+        log,
+      });
+      await maybeQueuePiBodyOnlyReview({
+        api: opts.api,
+        owner: opts.owner,
+        repo: opts.repo,
+        prNumber: opts.prNumber,
+        result,
+        kind: opts.kind,
+        refreshed,
+        fallbackHeadSha: opts.headSha,
+        botUsername: opts.config.botUsername,
+        reviewQueue: opts.reviewQueue,
         log,
       });
     }

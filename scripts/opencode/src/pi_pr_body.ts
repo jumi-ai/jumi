@@ -144,14 +144,22 @@ export async function refreshPiWorkerPrBody(opts: {
   runner: RunnerStamp;
   secrets?: readonly (string | undefined)[];
   closingKeyword?: string;
+  fallbackHeadSha?: string;
   log: (message: string) => void;
-}): Promise<void> {
+}): Promise<{ changed: boolean; headSha: string; prUpdatedAt?: string }> {
+  const fallback = opts.fallbackHeadSha ?? "";
   if (opts.description == null || !opts.description.replaceAll("\0", "").trim()) {
     opts.log("PR body not refreshed: empty description");
-    return;
+    return { changed: false, headSha: fallback };
   }
   try {
     const live = await (opts.api as PrBodyApi).getPR(opts.owner, opts.repo, opts.prNumber);
+    const liveHeadSha = live.head?.sha ?? fallback;
+    const liveUpdatedAt = typeof live.updated_at === "string" && live.updated_at ? live.updated_at : undefined;
+    const seen = {
+      headSha: liveHeadSha,
+      ...(liveUpdatedAt ? { prUpdatedAt: liveUpdatedAt } : {}),
+    };
     const { body } = buildRefreshedWorkerPrBody({
       issueNumber: opts.issueNumber,
       description: opts.description,
@@ -164,12 +172,14 @@ export async function refreshPiWorkerPrBody(opts: {
     });
     if (body === live.body) {
       opts.log("PR body not refreshed: identical text");
-      return;
+      return { changed: false, ...seen };
     }
     await opts.api.updatePullRequestBody(opts.owner, opts.repo, opts.prNumber, body);
+    return { changed: true, ...seen };
   } catch (err) {
     opts.log(
       `PR body not refreshed: forge error for ${opts.owner}/${opts.repo}#${opts.prNumber}: ${errorMessage(err)}`
     );
+    return { changed: false, headSha: fallback };
   }
 }
