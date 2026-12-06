@@ -20,7 +20,7 @@ export const PI_CLAUDE_ENDPOINT = "process://claude-code" as const;
 /** Binary reused from the pinned image install (no third image). */
 export const PI_CLAUDE_COMMAND = "claude" as const;
 /** Reviewed Pi SDK (mirrors `package.json` @earendil-works/pi-coding-agent). */
-export const PI_CLAUDE_PINNED_PI = "1.7.0" as const;
+export const PI_CLAUDE_PINNED_PI = "1.8.0" as const;
 /** Explicit reasoning effort on every helper invocation. Never lowered silently. */
 export const PI_CLAUDE_EFFORT = "high" as const;
 /** Who is billed on this route. Never API credit, never the Go pool. */
