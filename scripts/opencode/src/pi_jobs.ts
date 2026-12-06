@@ -104,6 +104,14 @@ import {
   splitRerunBudget,
 } from "./ci.ts";
 import { attributableToPr, baseForMarkdown } from "./ci_base.ts";
+import {
+  buildEscalationSticky,
+  escalationForHead,
+  escalationReviewNote,
+  queueEscalationReview,
+  recordEscalation,
+  shouldBypassCiFailedForReview,
+} from "./ci_escalation.ts";
 import { stripSentinels } from "./claimed_worktree.ts";
 import type { ConflictResult } from "./conflict.ts";
 import type { FollowUpResult } from "./followup.ts";
@@ -229,9 +237,7 @@ export function piChainAdmitsPrivateScope(
         scope: "private",
       });
       return true;
-    } catch {
-      continue;
-    }
+    } catch {}
   }
   return false;
 }
@@ -389,6 +395,8 @@ export interface PiReviewJobOptions {
   repo: string;
   prNumber: number;
   headSha: string;
+  /** Review action: followup-body reviews run despite red CI. */
+  action?: string;
   config: {
     workdir: string;
     home: string;
@@ -623,14 +631,28 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
     if (!opts.assumeNoCi) {
       const ciSkip = await inspectHeadCi();
       if (ciSkip) {
-        // The lookup-failed and absent markers flow back to the tick, whose
-        // settle paths requeue the row: persisting here would block the
-        // requeue, so only terminal CI skips are persisted.
-        if (ciSkip !== CI_ABSENT_REASON && ciSkip !== CI_LOOKUP_FAILED_REASON) {
-          log(`${opts.owner}/${opts.repo}#${opts.prNumber} skipped: ${ciSkip}`);
-          await persistPi({ kind: "skip", reason: ciSkip });
+        if (shouldBypassCiFailedForReview(opts.action, ciSkip)) {
+          try {
+            const esc = await escalationForHead(
+              skipLatchesFor({ home: opts.config.home }),
+              { owner: opts.owner, repo: opts.repo, issueNumber: opts.prNumber },
+              opts.headSha
+            );
+            noCiNote = esc
+              ? escalationReviewNote(esc)
+              : "The head is red; the follow-up worker escalated a failing check as not fixable in this repo. Verify the claim against the failing logs and the PR body.";
+          } catch {
+            noCiNote =
+              "The head is red; the follow-up worker escalated a failing check as not fixable in this repo. Verify the claim against the failing logs and the PR body.";
+          }
+          log(`${opts.owner}/${opts.repo}#${opts.prNumber} body-only review runs despite: ${ciSkip}`);
+        } else {
+          if (ciSkip !== CI_ABSENT_REASON && ciSkip !== CI_LOOKUP_FAILED_REASON) {
+            log(`${opts.owner}/${opts.repo}#${opts.prNumber} skipped: ${ciSkip}`);
+            await persistPi({ kind: "skip", reason: ciSkip });
+          }
+          return { status: "skipped", reason: ciSkip };
         }
-        return { status: "skipped", reason: ciSkip };
       }
     } else {
       const ciSkip = await inspectHeadCi(false);
@@ -886,6 +908,8 @@ export interface PiWorkerJobOptions {
   provenance?: ProvenanceStore;
   /** Ledger identity for the provenance intent; required when `provenance` is set. */
   provenanceJob?: PiProvenanceOpts["provenanceJob"];
+  /** Queue for the same-head followup-body review after an escalation. */
+  reviewQueue?: { enqueue: (job: import("./types.ts").ReviewJob) => Promise<unknown> };
 }
 
 function piWorkerPrompt(
@@ -914,7 +938,7 @@ function piWorkerPrompt(
     return (
       `${header}${pr} Address the follow-up feedback below in the worktree. ` +
       `Do not commit, push, or open pulls; the parent owns releases. ` +
-      `Use jumi_no_changes when the tree stays clean.\n${task}${feedback}` +
+      `Use jumi_no_changes when the tree stays clean. When a failing check cannot be fixed in this repo without narrowing the PR, leave the tree unchanged and call jumi_escalate with the check and a reason citing evidence and maintainer options, plus jumi_set_pr_body.\n${task}${feedback}` +
       `JUMI_FEEDBACK.md in the worktree holds the same feedback when present; JUMI_CI.md holds the same failing-check log tail when CI is red; read them before editing.`
     );
   }
@@ -1074,6 +1098,8 @@ async function handlePiRedCiNoChanges(opts: {
   ci: CiInspection;
   autoRerunEnabled: boolean;
   noChangesReason: string | undefined;
+  escalation?: { check: string; reason: string } | undefined;
+  reviewQueue?: { enqueue: (job: import("./types.ts").ReviewJob) => Promise<unknown> } | undefined;
   runnerLabel: string | undefined;
   /** Values withheld from the child-written reason (forge token, etc.), exactly like legacy. */
   publishSecrets: readonly (string | undefined)[];
@@ -1097,6 +1123,42 @@ async function handlePiRedCiNoChanges(opts: {
   const redChecks = opts.ci.unhandled;
   const latchKey = { owner: opts.owner, repo: opts.repo, issueNumber: opts.issueNumber };
   const latches = skipLatchesFor({ home: opts.home });
+  if (opts.escalation && redChecks.length > 0) {
+    const redactedEsc = redactGitSecrets(opts.escalation.reason, opts.publishSecrets);
+    opts.log(`worker result: escalate from tool for ${opts.escalation.check}`);
+    await recordEscalation({
+      home: opts.home,
+      owner: opts.owner,
+      repo: opts.repo,
+      issueNumber: opts.issueNumber,
+      prNumber: opts.prNumber,
+      sha: opts.headSha,
+      check: opts.escalation.check,
+      reason: redactedEsc,
+      skipLatches: latches,
+    });
+    await queueEscalationReview(
+      opts.reviewQueue,
+      { owner: opts.owner, repo: opts.repo, prNumber: opts.prNumber, headSha: opts.headSha },
+      opts.log
+    );
+    try {
+      await (await import("./ci.ts")).recordCiHandled({
+        home: opts.home,
+        owner: opts.owner,
+        repo: opts.repo,
+        issueNumber: opts.issueNumber,
+        prNumber: opts.prNumber,
+        sha: opts.headSha,
+        checks: opts.ci.failed,
+        skipLatches: latches,
+      });
+    } catch {
+      /* Fail open: escalation still queues the review. */
+    }
+    await sticky(buildEscalationSticky(opts.escalation.check, redactedEsc));
+    return { status: "no-changes" };
+  }
   // Post-`no_changes` automatic rerun: the first `no_changes` reruns even
   // when the check is green on the base; once the budget is spent today's
   // green-on-base guard applies. A failed rerun API call spends no budget.
@@ -1565,6 +1627,7 @@ export async function runPiWorkerJob(
     // cannot drift.
     // Tolerant implement no-op: jumi_no_changes is accepted as an alias for jumi_skip (see pi_worker). Only the clean-tree path reaches here as no-changes; dirty work still flows to publication below.
     const skipReason = store.getSkipReason() ?? store.getNoChangesReason();
+    const escalation = store.getEscalation();
     const blocked = store.getBlockedOn();
     if (blocked) {
       const reason = `pi blocked on ${blocked.ref}: ${blocked.reason}`;
@@ -1577,12 +1640,12 @@ export async function runPiWorkerJob(
       opts.kind === "follow-up" && followUpCi && !followUpCi.pending && followUpCi.unhandled.length > 0
         ? followUpCi
         : undefined;
-    if (seamWorkdir !== undefined && skipReason) {
+    if (seamWorkdir !== undefined && (skipReason || escalation)) {
       // Test seam with no work to release: record the stamp and report the
       // session outcome without touching git or the forge.
       if (redCi !== undefined && opts.kind === "follow-up" && opts.prNumber !== undefined) {
         const publishSecrets = workerPublishSecrets(opts.config.giteaToken, []);
-        const redactedSkipReason = redactGitSecrets(skipReason, publishSecrets);
+        const redactedSkipReason = skipReason ? redactGitSecrets(skipReason, publishSecrets) : undefined;
         const redResult = await handlePiRedCiNoChanges({
           api: opts.api as unknown as IssueApi,
           owner: opts.owner,
@@ -1595,22 +1658,29 @@ export async function runPiWorkerJob(
           ci: redCi,
           autoRerunEnabled: followUpAutoRerun,
           noChangesReason: redactedSkipReason,
+          ...(escalation ? { escalation } : {}),
+          ...(opts.reviewQueue ? { reviewQueue: opts.reviewQueue } : {}),
           runnerLabel: hop.route.name,
           publishSecrets,
           ...(followUpBaseRef !== undefined ? { baseRef: followUpBaseRef } : {}),
           ...(followUpBaseSha !== undefined ? { baseShaFallback: followUpBaseSha } : {}),
           log,
         });
-        const saveReason = redResult.status === "skipped" ? redResult.reason : redactedSkipReason;
+        const fallbackSave =
+          redactedSkipReason ??
+          (escalation ? `escalated ${escalation.check}: ${escalation.reason}` : "pi worker: no changes");
+        const saveReason = redResult.status === "skipped" ? redResult.reason : fallbackSave;
         await savePi({ kind: "skip", reason: saveReason, piAttempt: stamp });
-        await abandonPiWorkerNoPushIntent(piProvenanceOpts, saveReason ?? redactedSkipReason, log);
+        await abandonPiWorkerNoPushIntent(piProvenanceOpts, saveReason, log);
         return redResult;
       }
-      await savePi({ kind: "skip", reason: skipReason, piAttempt: stamp });
-      await abandonPiWorkerNoPushIntent(piProvenanceOpts, skipReason, log);
+      const seamSkipReason =
+        skipReason ?? (escalation ? `escalated ${escalation.check}: ${escalation.reason}` : "pi worker: no changes");
+      await savePi({ kind: "skip", reason: seamSkipReason, piAttempt: stamp });
+      await abandonPiWorkerNoPushIntent(piProvenanceOpts, seamSkipReason, log);
       if (opts.kind === "implement") return { status: "no-changes" };
       if (opts.kind === "follow-up") return { status: "no-changes" };
-      return { status: "skipped", reason: skipReason };
+      return { status: "skipped", reason: seamSkipReason };
     }
 
     if (seamWorkdir !== undefined) {
@@ -1645,10 +1715,10 @@ export async function runPiWorkerJob(
     let result: ImplementResult | FollowUpResult | ConflictResult;
     const redForNoChanges =
       redCi !== undefined && opts.kind === "follow-up" && opts.prNumber !== undefined ? redCi : undefined;
-    if (skipReason) {
+    if (skipReason || escalation) {
       if (redForNoChanges !== undefined) {
         const publishSecrets = workerPublishSecrets(opts.config.giteaToken, []);
-        const redactedSkipReason = redactGitSecrets(skipReason, publishSecrets);
+        const redactedSkipReason = skipReason ? redactGitSecrets(skipReason, publishSecrets) : undefined;
         const redResult = await handlePiRedCiNoChanges({
           api: opts.api as unknown as IssueApi,
           owner: opts.owner,
@@ -1661,21 +1731,28 @@ export async function runPiWorkerJob(
           ci: redForNoChanges,
           autoRerunEnabled: followUpAutoRerun,
           noChangesReason: redactedSkipReason,
+          ...(escalation ? { escalation } : {}),
+          ...(opts.reviewQueue ? { reviewQueue: opts.reviewQueue } : {}),
           runnerLabel: hop.route.name,
           publishSecrets,
           ...(followUpBaseRef !== undefined ? { baseRef: followUpBaseRef } : {}),
           ...(followUpBaseSha !== undefined ? { baseShaFallback: followUpBaseSha } : {}),
           log,
         });
-        const saveReason = redResult.status === "skipped" ? redResult.reason : redactedSkipReason;
+        const fallbackSave =
+          redactedSkipReason ??
+          (escalation ? `escalated ${escalation.check}: ${escalation.reason}` : "pi worker: no changes");
+        const saveReason = redResult.status === "skipped" ? redResult.reason : fallbackSave;
         await savePi({ kind: "skip", reason: saveReason, piAttempt: stamp });
         result = redResult;
       } else {
-        await savePi({ kind: "skip", reason: skipReason, piAttempt: stamp });
+        const fallbackSkip =
+          skipReason ?? (escalation ? `escalated ${escalation.check}: ${escalation.reason}` : "pi worker: no changes");
+        await savePi({ kind: "skip", reason: fallbackSkip, piAttempt: stamp });
         result =
           intent === "follow-up" || opts.kind === "implement"
             ? { status: "no-changes" }
-            : { status: "skipped", reason: skipReason };
+            : { status: "skipped", reason: fallbackSkip };
       }
     } else {
       // Production release from the same worktree; pre-push verify already ran in-hop.
@@ -1713,6 +1790,8 @@ export async function runPiWorkerJob(
           ci: redForNoChanges,
           autoRerunEnabled: followUpAutoRerun,
           noChangesReason: redactedNoChangesReason,
+          ...(escalation ? { escalation } : {}),
+          ...(opts.reviewQueue ? { reviewQueue: opts.reviewQueue } : {}),
           runnerLabel: hop.route.name,
           publishSecrets,
           ...(followUpBaseRef !== undefined ? { baseRef: followUpBaseRef } : {}),

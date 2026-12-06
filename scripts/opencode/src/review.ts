@@ -21,6 +21,7 @@ import {
   resolveRequiredCiContexts,
   reviewSkipReasonForCi,
 } from "./ci.ts";
+import { escalationForHead, escalationReviewNote, shouldBypassCiFailedForReview } from "./ci_escalation.ts";
 import { isEngineTempPath, porcelainPaths } from "./claimed_worktree.ts";
 import { claudeApiKeySecrets } from "./claude_credentials.ts";
 import { cleanupJobHarnessTemp } from "./codex_home.ts";
@@ -358,6 +359,8 @@ export interface ReviewOptions {
   ciRelistDelayMs?: number;
   /** When false, the caller already applied `skipReasonForOtherChecks`. */
   inspectOtherChecks?: boolean;
+  /** Review action: followup-body reviews run despite red CI. */
+  reviewAction?: string;
   /** Inspected non-Jumi checks on the head, forwarded when the caller already ran the CI inspection. */
   ciChecks?: CiCheckSummary[];
   /** Head the forwarded `ciChecks` were inspected on. Defaults to the reviewed head. */
@@ -2445,7 +2448,26 @@ export async function reviewPullRequest(opts: ReviewOptions): Promise<ReviewResu
       return { status: "skipped", reason: CI_LOOKUP_FAILED_REASON };
     }
     const ciSkip = reviewSkipReasonForCi(ci, ciWait);
-    if (ciSkip) return { status: "skipped", reason: ciSkip };
+    if (ciSkip) {
+      if (shouldBypassCiFailedForReview(opts.reviewAction, ciSkip)) {
+        try {
+          const { skipLatchesFor } = await import("./skip_latches.ts");
+          const esc = opts.home
+            ? await escalationForHead(
+                skipLatchesFor({ home: opts.home }),
+                { owner: opts.owner, repo: opts.repo, issueNumber: opts.prNumber },
+                reviewedHeadSha
+              )
+            : undefined;
+          opts.noCiNote = esc
+            ? escalationReviewNote(esc)
+            : "The head is red; the follow-up worker escalated a failing check as not fixable in this repo. Verify the claim against the failing logs and the PR body.";
+        } catch {
+          /* generic note below covers a latch blip */
+        }
+        log(`${opts.owner}/${opts.repo}#${opts.prNumber} body-only review runs despite: ${ciSkip}`);
+      } else return { status: "skipped", reason: ciSkip };
+    }
     if (ci.checks.length > 0)
       ciResults = {
         headSha: reviewedHeadSha,

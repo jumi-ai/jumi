@@ -23,6 +23,7 @@ import {
   splitRerunBudget,
 } from "./ci.ts";
 import { attributableToPr, baseForMarkdown } from "./ci_base.ts";
+import { buildEscalationSticky, queueEscalationReview, recordEscalation } from "./ci_escalation.ts";
 import {
   beginClaimedWorktree,
   commitIfDirty,
@@ -3757,6 +3758,42 @@ export async function implementFollowUp(
           // green-on-base guard applies. A failed rerun API call spends no
           // budget and falls back to today's sit with an error note.
           const redChecks = ci.unhandled;
+          const escalation = workerStore.getEscalation();
+          if (escalation && redChecks.length > 0 && !isCleanBaseMergeOnly) {
+            log(`worker result: escalate from tool for ${escalation.check}`);
+            const redactedEscalation = redactGitSecrets(
+              escalation.reason,
+              workerPublishSecrets(loop.auth.token, jobChain)
+            );
+            const refreshedEsc = await refreshPullRequestBody(prFileContents, prRemaining, sha || pr.head.sha);
+            await refreshPullRequestTitle(workerStore.getPrTitle(), sha || pr.head.sha);
+            await recordEscalation({
+              home: opts.home,
+              owner,
+              repo,
+              issueNumber,
+              prNumber: pr.number,
+              sha: pr.head.sha,
+              check: escalation.check,
+              reason: redactedEscalation,
+              skipLatches: latches,
+            });
+            await queueEscalationReview(
+              opts.reviewQueue,
+              {
+                owner,
+                repo,
+                prNumber: pr.number,
+                headSha: pr.head.sha,
+                ...(refreshedEsc.prUpdatedAt ? { prUpdatedAt: refreshedEsc.prUpdatedAt } : {}),
+              },
+              log
+            );
+            await sticky(buildEscalationSticky(escalation.check, redactedEscalation), pr.number);
+            await recordAttempt(sha || pr.head.sha);
+            await runtime.destroyRuntimeWorkspace(loop, { pushLanded: false, logger: log });
+            return { status: "no-changes" };
+          }
           const rerunEnabled =
             redChecks.length > 0 &&
             !isCleanBaseMergeOnly &&

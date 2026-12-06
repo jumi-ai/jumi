@@ -441,6 +441,25 @@ export async function buildFollowUpSnapshot(opts: PrSnapshotOpts, deps: PrSnapsh
       log?.(`base CI inspect failed for ${opts.owner}/${opts.repo}#${opts.issueNumber}: ${errorMessage(err)}`);
     }
   }
+  try {
+    const { isHeadEscalated } = await import("./ci_escalation.ts");
+    if (
+      !ci.pending &&
+      ci.unhandled.length > 0 &&
+      (await isHeadEscalated({
+        home: opts.home,
+        owner: opts.owner,
+        repo: opts.repo,
+        issueNumber: opts.issueNumber,
+        sha: opts.pr.head.sha,
+        skipLatches: opts.skipLatches,
+      }))
+    ) {
+      ci = { ...ci, unhandled: [] };
+    }
+  } catch {
+    /* fail-open: escalation never blocks the snapshot */
+  }
   const ciWake = !ci.pending && ci.unhandled.length > 0;
 
   const conflictLatch = await readConflictLatch(opts.skipLatches, latchKey);

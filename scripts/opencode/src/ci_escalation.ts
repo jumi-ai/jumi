@@ -1,0 +1,182 @@
+// CI escalation: a follow-up worker can record that a named failing check
+// cannot be fixed in this repository without narrowing the PR. The claim
+// (check plus reason citing evidence and maintainer options) routes through
+// the existing maintainer hold via one same-head followup-body review.
+
+import { CI_FAILED_REASON } from "./ci.ts";
+import { BODY_ONLY_REVIEW_ACTION } from "./review.ts";
+import type { SkipLatchKey, SkipLatchStore } from "./skip_latches.ts";
+import { skipLatchesFor } from "./skip_latches.ts";
+import type { ReviewJob } from "./types.ts";
+
+export const MAX_ESCALATION_CHECK_CHARS = 200;
+export const MAX_ESCALATION_REASON_CHARS = 2000;
+
+export interface WorkerEscalation {
+  check: string;
+  reason: string;
+}
+
+export interface CiEscalation {
+  sha: string;
+  check: string;
+  reason: string;
+}
+
+export function validateEscalationCheck(check: unknown): { ok: true; check: string } | { ok: false; error: string } {
+  if (typeof check !== "string") return { ok: false, error: "check is required" };
+  const trimmed = check.replaceAll("\0", "").trim();
+  if (!trimmed) return { ok: false, error: "check is required" };
+  if (trimmed.length > MAX_ESCALATION_CHECK_CHARS) {
+    return { ok: false, error: `check is too long (max ${MAX_ESCALATION_CHECK_CHARS} chars)` };
+  }
+  return { ok: true, check: trimmed };
+}
+
+export function validateEscalationReason(reason: unknown): { ok: true; reason: string } | { ok: false; error: string } {
+  if (typeof reason !== "string") return { ok: false, error: "reason is required" };
+  const trimmed = reason.replaceAll("\0", "").trim();
+  if (!trimmed) return { ok: false, error: "reason is required" };
+  if (trimmed.length > MAX_ESCALATION_REASON_CHARS) {
+    return { ok: false, error: `reason is too long (max ${MAX_ESCALATION_REASON_CHARS} chars)` };
+  }
+  return { ok: true, reason: trimmed };
+}
+
+export function validateEscalation(input: {
+  check?: unknown;
+  reason?: unknown;
+}): { ok: true; check: string; reason: string } | { ok: false; error: string } {
+  const checked = validateEscalationCheck(input.check);
+  if (!checked.ok) return checked;
+  const reasoned = validateEscalationReason(input.reason);
+  if (!reasoned.ok) return reasoned;
+  return { ok: true, check: checked.check, reason: reasoned.reason };
+}
+
+function parseEscalations(value: unknown): CiEscalation[] {
+  if (!Array.isArray(value)) return [];
+  const out: CiEscalation[] = [];
+  for (const entry of value) {
+    if (!entry || typeof entry !== "object") continue;
+    const rec = entry as { sha?: unknown; check?: unknown; reason?: unknown };
+    if (typeof rec.sha !== "string" || !rec.sha) continue;
+    if (typeof rec.check !== "string" || !rec.check.trim()) continue;
+    out.push({
+      sha: rec.sha.toLowerCase(),
+      check: rec.check.trim(),
+      reason: typeof rec.reason === "string" ? rec.reason : "",
+    });
+  }
+  return out;
+}
+
+function escalationsFromCi(ci: unknown): CiEscalation[] {
+  if (!ci || typeof ci !== "object") return [];
+  return parseEscalations((ci as { escalations?: unknown }).escalations);
+}
+
+export async function recordEscalation(opts: {
+  home: string;
+  owner: string;
+  repo: string;
+  issueNumber: number;
+  prNumber: number;
+  sha: string;
+  check: string;
+  reason: string;
+  now?: () => Date;
+  skipLatches?: SkipLatchStore;
+}): Promise<void> {
+  const store = skipLatchesFor({ home: opts.home, ...(opts.skipLatches ? { skipLatches: opts.skipLatches } : {}) });
+  const keys: SkipLatchKey[] = [{ owner: opts.owner, repo: opts.repo, issueNumber: opts.issueNumber }];
+  if (opts.prNumber !== opts.issueNumber) keys.push({ owner: opts.owner, repo: opts.repo, issueNumber: opts.prNumber });
+  for (const key of keys) {
+    const raw = (await store.get(key)).ci;
+    const state = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+    const existing = escalationsFromCi(state);
+    const next = existing.filter((entry) => !(entry.sha === opts.sha.toLowerCase() && entry.check === opts.check));
+    next.push({ sha: opts.sha.toLowerCase(), check: opts.check, reason: opts.reason });
+    await store.put(key, { ci: { ...state, escalations: next } });
+  }
+  void opts.now;
+}
+
+export async function escalationForHead(
+  store: SkipLatchStore,
+  key: SkipLatchKey,
+  sha: string
+): Promise<CiEscalation | undefined> {
+  const escalations = escalationsFromCi((await store.get(key)).ci);
+  const lowered = sha.toLowerCase();
+  return escalations.find((entry) => entry.sha === lowered);
+}
+
+export async function isHeadEscalated(opts: {
+  home: string;
+  owner: string;
+  repo: string;
+  issueNumber: number;
+  sha: string;
+  skipLatches?: SkipLatchStore;
+}): Promise<boolean> {
+  const store = skipLatchesFor({ home: opts.home, ...(opts.skipLatches ? { skipLatches: opts.skipLatches } : {}) });
+  const found = await escalationForHead(
+    store,
+    { owner: opts.owner, repo: opts.repo, issueNumber: opts.issueNumber },
+    opts.sha
+  );
+  return found !== undefined;
+}
+
+/** Review prompt note for an escalated red head. */
+export function escalationReviewNote(escalation: { check: string; reason: string }): string {
+  return (
+    `The head is red and the follow-up worker escalated failing check \`${escalation.check}\` as not fixable ` +
+    `in this repository without narrowing the PR. Verify the claim against the escalation reason and the ` +
+    `failing logs: ${escalation.reason} If the claim holds, publish a success trailer with only ` +
+    `\u2753 maintainer: items carrying the options. If it does not hold, publish a normal failing review.`
+  );
+}
+
+/** Whether a red-CI skip must not apply: only the body-only re-review runs despite CI failed. */
+export function shouldBypassCiFailedForReview(action: string | undefined, skipReason: string | undefined): boolean {
+  return action === BODY_ONLY_REVIEW_ACTION && skipReason === CI_FAILED_REASON;
+}
+
+export interface EscalationReviewQueue {
+  enqueue(job: ReviewJob): Promise<unknown> | unknown;
+}
+
+/** Queue one same-head followup-body review even when no Jumi review exists yet. */
+export async function queueEscalationReview(
+  reviewQueue: EscalationReviewQueue | undefined,
+  opts: { owner: string; repo: string; prNumber: number; headSha: string; prUpdatedAt?: string },
+  log: (message: string) => void
+): Promise<void> {
+  if (!reviewQueue) return;
+  const job: ReviewJob = {
+    delivery: `followup-body-${opts.prNumber}-${opts.headSha}`,
+    owner: opts.owner,
+    repo: opts.repo,
+    prNumber: opts.prNumber,
+    action: BODY_ONLY_REVIEW_ACTION,
+    headSha: opts.headSha,
+    receivedAt: new Date().toISOString(),
+    ...(opts.prUpdatedAt ? { prUpdatedAt: opts.prUpdatedAt } : {}),
+  };
+  try {
+    await reviewQueue.enqueue(job);
+  } catch (err) {
+    log(
+      `escalation review requeue failed for ${opts.owner}/${opts.repo}#${opts.prNumber}: ${(err as Error)?.message ?? String(err)}`
+    );
+  }
+}
+
+export function buildEscalationSticky(check: string, reason: string): string {
+  return (
+    `Escalated failing check \`${check}\` as not fixable in this repository without narrowing the PR. ` +
+    `No rerun; queuing a followup-body review for a maintainer decision.\n\n${reason}`
+  );
+}

@@ -11,6 +11,7 @@ import {
   resolveCiGate,
   reviewSkipReasonForCi,
 } from "./ci.ts";
+import { escalationForHead, escalationReviewNote, shouldBypassCiFailedForReview } from "./ci_escalation.ts";
 import type { ServiceConfig } from "./config.ts";
 import { loadConfig, scrubSecretEnv } from "./config.ts";
 import { meterWebhook, recordJobCompleted, renderEphemeralMetrics, renderWebhookMetrics } from "./control_metrics.ts";
@@ -312,8 +313,26 @@ export async function runReviewJob(
   if (!extras.assumeNoCi) {
     const ciSkip = await inspectHeadCi();
     if (ciSkip) {
-      logger(`${job.owner}/${job.repo}#${job.prNumber} skipped: ${ciSkip}`);
-      return { status: "skipped", reason: ciSkip };
+      if (shouldBypassCiFailedForReview(job.action, ciSkip)) {
+        try {
+          const { skipLatchesFor } = await import("./skip_latches.ts");
+          const esc = await escalationForHead(
+            skipLatchesFor({ home: config.home }),
+            { owner: job.owner, repo: job.repo, issueNumber: job.prNumber },
+            job.headSha
+          );
+          noCiNote = esc
+            ? escalationReviewNote(esc)
+            : "The head is red; the follow-up worker escalated a failing check as not fixable in this repo. Verify the claim against the failing logs and the PR body.";
+        } catch {
+          noCiNote =
+            "The head is red; the follow-up worker escalated a failing check as not fixable in this repo. Verify the claim against the failing logs and the PR body.";
+        }
+        logger(`${job.owner}/${job.repo}#${job.prNumber} body-only review runs despite: ${ciSkip}`);
+      } else {
+        logger(`${job.owner}/${job.repo}#${job.prNumber} skipped: ${ciSkip}`);
+        return { status: "skipped", reason: ciSkip };
+      }
     }
   } else {
     const ciSkip = await inspectHeadCi(false);
@@ -385,6 +404,7 @@ export async function runReviewJob(
       jobId: extras.jobId ?? job.delivery,
       ciRelistDelayMs: extras.ciRelistDelayMs,
       inspectOtherChecks: false,
+      reviewAction: job.action,
       ...(ciChecks ? { ciChecks, ciHeadSha: job.headSha } : {}),
       ...(ciPendingOptional && ciPendingOptional.length > 0 ? { ciPendingOptional } : {}),
       noCiNote,
@@ -1445,12 +1465,14 @@ export async function processEngineTick(
   };
 
   try {
+    const { BODY_ONLY_REVIEW_ACTION } = await import("./review.ts");
+    const isBodyOnlyRow = typeof row.delivery === "string" && row.delivery.startsWith(`followup-body-`);
     const job: ReviewJob = {
       delivery: row.delivery,
       owner: row.owner,
       repo: row.repo,
       prNumber: row.prNumber,
-      action: "synchronize",
+      action: isBodyOnlyRow ? BODY_ONLY_REVIEW_ACTION : "synchronize",
       headSha: row.headSha,
       receivedAt: new Date(row.createdAt).toISOString(),
     };
@@ -1511,6 +1533,7 @@ export async function processEngineTick(
             repo: row.repo,
             prNumber: row.prNumber,
             headSha: row.headSha,
+            ...(isBodyOnlyRow ? { action: BODY_ONLY_REVIEW_ACTION } : {}),
             config: {
               workdir: effectiveConfig.workdir,
               home: effectiveConfig.home,

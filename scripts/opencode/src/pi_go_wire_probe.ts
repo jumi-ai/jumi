@@ -86,7 +86,7 @@ export const REVIEW_EXPECTED_JUMI_TOOLS = [
  */
 export const WORKER_EXPECTED_JUMI_TOOLS: Record<string, readonly string[]> = {
   implement: ["jumi_skip", "jumi_no_changes", "jumi_blocked_on", "jumi_set_pr_body", "jumi_set_handoff"],
-  "follow-up": ["jumi_no_changes", "jumi_set_pr_body", "jumi_set_handoff", "jumi_finding_response"],
+  "follow-up": ["jumi_no_changes", "jumi_set_pr_body", "jumi_set_handoff", "jumi_finding_response", "jumi_escalate"],
   conflict: ["jumi_set_pr_body", "jumi_set_handoff"],
 };
 
@@ -119,6 +119,7 @@ export const WIRE_TOOL_CONTRACTS: Record<string, WireToolContract> = {
   jumi_set_handoff: { required: ["notes"], propTypes: { notes: "string" } },
   jumi_no_changes: { required: ["reason"], propTypes: { reason: "string" } },
   jumi_finding_response: { required: ["finding", "status"], propTypes: { finding: "string", status: "string" } },
+  jumi_escalate: { required: ["check", "reason"], propTypes: { check: "string", reason: "string" } },
 };
 
 /**

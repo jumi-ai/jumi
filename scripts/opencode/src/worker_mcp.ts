@@ -24,6 +24,7 @@
  */
 
 import { randomBytes } from "node:crypto";
+import { validateEscalation } from "./ci_escalation.ts";
 import { type RemainingItem, validateRemainingItems } from "./pr_closing.ts";
 import { validateFindingResponse } from "./review_findings.ts";
 import { agyMcpServerEntry, claudeMcpConfigFor, codexMcpTomlEntry, openCodeMcpEntry } from "./review_mcp.ts";
@@ -39,6 +40,7 @@ export const WORKER_MCP_TOOL_NAMES = [
   "blocked_on",
   "set_handoff",
   "finding_response",
+  "escalate",
 ] as const;
 
 export type WorkerMcpToolName = (typeof WORKER_MCP_TOOL_NAMES)[number];
@@ -260,6 +262,11 @@ export interface WorkerFindingResponse {
   reason: string;
 }
 
+export interface WorkerEscalation {
+  check: string;
+  reason: string;
+}
+
 /**
  * Small result store the parent reads after the run. One store lives for one
  * spawn and dies with it. Last call per tool wins.
@@ -274,6 +281,7 @@ export class WorkerResultStore {
   private blockedOn?: WorkerBlockedOn;
   private handoff?: string;
   private findingResponses: WorkerFindingResponse[] = [];
+  private escalation?: WorkerEscalation;
   private closed = false;
 
   get isClosed(): boolean {
@@ -436,6 +444,22 @@ export class WorkerResultStore {
     return this.findingResponses.length > 0;
   }
 
+  setEscalation(input: { check?: unknown; reason?: unknown }): { ok: true } | { ok: false; error: string } {
+    if (this.closed) return { ok: false, error: "worker spawn ended: result store is closed" };
+    const validated = validateEscalation(input);
+    if (!validated.ok) return validated;
+    this.escalation = { check: validated.check, reason: validated.reason };
+    return { ok: true };
+  }
+
+  getEscalation(): WorkerEscalation | undefined {
+    return this.escalation ? { ...this.escalation } : undefined;
+  }
+
+  hasEscalation(): boolean {
+    return this.escalation !== undefined;
+  }
+
   hasAnything(): boolean {
     return (
       this.reason !== undefined ||
@@ -444,7 +468,8 @@ export class WorkerResultStore {
       this.skipReason !== undefined ||
       this.blockedOn !== undefined ||
       this.handoff !== undefined ||
-      this.findingResponses.length > 0
+      this.findingResponses.length > 0 ||
+      this.escalation !== undefined
     );
   }
 }
@@ -573,6 +598,16 @@ function toolSchemas(opts?: {
         },
         required: ["finding", "status"],
       },
+    },
+    {
+      name: "escalate",
+      description:
+        "Record that a named failing check cannot be fixed in this repository without narrowing the PR. Reason must cite the evidence (repro command, upstream issue or release, version constraint) and the maintainer options; also describe the options with set_pr_body.",
+      inputSchema: {
+        type: "object",
+        properties: { check: { type: "string" }, reason: { type: "string" } },
+        required: ["check", "reason"],
+      },
     }
   );
   return tools;
@@ -621,6 +656,10 @@ function callTool(
   }
   if (name === "finding_response") {
     const result = store.setFindingResponse({ finding: args.finding, status: args.status, reason: args.reason });
+    return result.ok ? { ok: true, text: JSON.stringify({ recorded: true }) } : { ok: false, text: result.error };
+  }
+  if (name === "escalate") {
+    const result = store.setEscalation({ check: args.check, reason: args.reason });
     return result.ok ? { ok: true, text: JSON.stringify({ recorded: true }) } : { ok: false, text: result.error };
   }
   return { ok: false, text: `unknown tool: ${name}` };
