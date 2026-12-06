@@ -94,24 +94,11 @@ import {
   CI_LOOKUP_FAILED_REASON,
   type CiCheckSummary,
   type CiInspection,
-  readCiLatch,
-  recordReruns,
-  rerunExhaustedComment,
-  rerunFailedComment,
-  rerunsCommentFor,
   resolveCiGate,
   reviewSkipReasonForCi,
-  splitRerunBudget,
 } from "./ci.ts";
-import { attributableToPr, baseForMarkdown } from "./ci_base.ts";
-import {
-  buildEscalationSticky,
-  escalationForHead,
-  escalationReviewNote,
-  queueEscalationReview,
-  recordEscalation,
-  shouldBypassCiFailedForReview,
-} from "./ci_escalation.ts";
+import { baseForMarkdown } from "./ci_base.ts";
+import { escalationForHead, escalationReviewNote, shouldBypassCiFailedForReview } from "./ci_escalation.ts";
 import { stripSentinels } from "./claimed_worktree.ts";
 import type { ConflictResult } from "./conflict.ts";
 import type { FollowUpResult } from "./followup.ts";
@@ -126,6 +113,7 @@ import {
   preparePiWorkerPrSeed,
   refreshPiWorkerPrBody,
 } from "./pi_pr_body.ts";
+import { handlePiRedCiNoChanges } from "./pi_red_ci.ts";
 import { runPiReviewAttempt } from "./pi_review.ts";
 import { loadPiReviewBaseInstructions } from "./pi_review_instructions.ts";
 import {
@@ -158,11 +146,10 @@ import {
 } from "./review.ts";
 import { checkReviewSandbox } from "./review_sandbox.ts";
 import { ReviewVerdictStore } from "./review_verdict_store.ts";
-import { appendRunnerStamp } from "./runners.ts";
 import { JUMI_SENTINEL_FILES } from "./sentinels.ts";
 import { skipLatchesFor } from "./skip_latches.ts";
 import { errorMessage, isAbortError } from "./util/error.ts";
-import { buildNoChangesSticky, buildStuckSticky, WorkerResultStore } from "./worker_mcp.ts";
+import { WorkerResultStore } from "./worker_mcp.ts";
 
 /** Injectable seams. Production passes none; tests inject loopback doubles. */
 export interface PiJobSeams {
@@ -1076,187 +1063,6 @@ async function loadPiFollowUpFeedback(
     );
     throw err;
   }
-}
-
-/**
- * Legacy red-CI no-changes outcomes for a Pi follow-up that produced no
- * push. Reuses the legacy helpers: one automatic rerun per (head SHA,
- * check name) after a `no_changes`, then the visible `stuck:` when the
- * same check is green on the base and the worker still reports nothing.
- * Red on base (or an unreadable base) keeps today's no-changes handling.
- * A red-CI Pi follow-up never ends as a silent `no-changes` sit.
- */
-async function handlePiRedCiNoChanges(opts: {
-  api: IssueApi;
-  owner: string;
-  repo: string;
-  issueNumber: number;
-  prNumber: number;
-  headSha: string;
-  home: string;
-  botUsername: string;
-  ci: CiInspection;
-  autoRerunEnabled: boolean;
-  noChangesReason: string | undefined;
-  escalation?: { check: string; reason: string } | undefined;
-  reviewQueue?: { enqueue: (job: import("./types.ts").ReviewJob) => Promise<unknown> } | undefined;
-  runnerLabel: string | undefined;
-  /** Values withheld from the child-written reason (forge token, etc.), exactly like legacy. */
-  publishSecrets: readonly (string | undefined)[];
-  baseRef?: string | undefined;
-  baseShaFallback?: string | undefined;
-  log: (message: string) => void;
-}): Promise<FollowUpResult> {
-  const sticky = (body: string) =>
-    upsertWorkerComment(
-      opts.api,
-      opts.owner,
-      opts.repo,
-      opts.issueNumber,
-      opts.botUsername,
-      opts.runnerLabel ? appendRunnerStamp(body, `_Jumi \u00b7 pi \u00b7 ${opts.runnerLabel}_`) : body,
-      { index: opts.prNumber }
-    );
-  const redactedReason =
-    opts.noChangesReason !== undefined ? redactGitSecrets(opts.noChangesReason, opts.publishSecrets) : undefined;
-  const noChangesSticky = buildNoChangesSticky(redactedReason);
-  const redChecks = opts.ci.unhandled;
-  const latchKey = { owner: opts.owner, repo: opts.repo, issueNumber: opts.issueNumber };
-  const latches = skipLatchesFor({ home: opts.home });
-  if (opts.escalation && redChecks.length > 0) {
-    const redactedEsc = redactGitSecrets(opts.escalation.reason, opts.publishSecrets);
-    opts.log(`worker result: escalate from tool for ${opts.escalation.check}`);
-    await recordEscalation({
-      home: opts.home,
-      owner: opts.owner,
-      repo: opts.repo,
-      issueNumber: opts.issueNumber,
-      prNumber: opts.prNumber,
-      sha: opts.headSha,
-      check: opts.escalation.check,
-      reason: redactedEsc,
-      skipLatches: latches,
-    });
-    await queueEscalationReview(
-      opts.reviewQueue,
-      { owner: opts.owner, repo: opts.repo, prNumber: opts.prNumber, headSha: opts.headSha },
-      opts.log
-    );
-    try {
-      await (await import("./ci.ts")).recordCiHandled({
-        home: opts.home,
-        owner: opts.owner,
-        repo: opts.repo,
-        issueNumber: opts.issueNumber,
-        prNumber: opts.prNumber,
-        sha: opts.headSha,
-        checks: opts.ci.failed,
-        skipLatches: latches,
-      });
-    } catch {
-      /* Fail open: escalation still queues the review. */
-    }
-    await sticky(buildEscalationSticky(opts.escalation.check, redactedEsc));
-    return { status: "no-changes" };
-  }
-  // Post-`no_changes` automatic rerun: the first `no_changes` reruns even
-  // when the check is green on the base; once the budget is spent today's
-  // green-on-base guard applies. A failed rerun API call spends no budget.
-  if (opts.autoRerunEnabled && redChecks.length > 0) {
-    let budget: { toRerun: typeof redChecks; exhausted: typeof redChecks } | undefined;
-    try {
-      const ciState = await readCiLatch(latches, latchKey);
-      budget = splitRerunBudget(ciState, opts.headSha, redChecks);
-    } catch {
-      budget = undefined;
-    }
-    if (budget && budget.toRerun.length > 0) {
-      const rerunFn = (
-        opts.api as unknown as {
-          rerunActionJob?: (owner: string, repo: string, jobId: number, runId?: number) => Promise<void>;
-        }
-      ).rerunActionJob;
-      const successes: typeof budget.toRerun = [];
-      const failures: Array<{ check: (typeof budget.toRerun)[number]; error: string }> = [];
-      for (const check of budget.toRerun) {
-        if (typeof rerunFn !== "function") {
-          const why = "rerun not supported by forge client";
-          failures.push({ check, error: why });
-          opts.log(`rerun skipped for ${check.name}: ${why}`);
-          continue;
-        }
-        if (check.jobId === undefined) {
-          const why = `missing job id for \`${check.name}\``;
-          failures.push({ check, error: why });
-          opts.log(`rerun skipped for ${check.name}: ${why}`);
-          continue;
-        }
-        try {
-          await rerunFn.call(opts.api, opts.owner, opts.repo, check.jobId, check.runId);
-          successes.push(check);
-          opts.log(`rerun started for ${check.name} job ${check.jobId}`);
-        } catch (err) {
-          const message = errorMessage(err);
-          failures.push({ check, error: message });
-          opts.log(`rerun failed for ${check.name}: ${message}`);
-        }
-      }
-      if (successes.length > 0) {
-        try {
-          await recordReruns({
-            home: opts.home,
-            owner: opts.owner,
-            repo: opts.repo,
-            issueNumber: opts.issueNumber,
-            prNumber: opts.prNumber,
-            sha: opts.headSha,
-            checkNames: successes.map((check) => check.name),
-            skipLatches: latches,
-          });
-        } catch {
-          // Fail open: a latch-write error never fails the round.
-        }
-      }
-      const parts: string[] = [noChangesSticky];
-      if (successes.length > 0) parts.push(rerunsCommentFor(successes));
-      if (budget.exhausted.length > 0) parts.push(rerunExhaustedComment(budget.exhausted));
-      for (const failure of failures) parts.push(rerunFailedComment([failure.check], failure.error));
-      await sticky(parts.join("\n\n"));
-      return { status: "no-changes" };
-    }
-    if (budget && budget.toRerun.length === 0 && budget.exhausted.length > 0) {
-      const prAttributed = attributableToPr(opts.ci.unhandled, baseForMarkdown(opts.ci));
-      if (prAttributed.length > 0) {
-        const baseRef = opts.baseRef ?? "base";
-        const baseSha = (opts.ci.baseSha ?? opts.baseShaFallback ?? "").slice(0, 12);
-        const listed = prAttributed.map((name) => `\`${name}\``).join(", ");
-        const reason =
-          `stuck: CI ${listed} failed on this head but passed on the base ` +
-          `(${baseRef}@${baseSha}): the failure is attributable to ` +
-          `this PR, not pre-existing. Fix the failure instead of reporting no changes.`;
-        opts.log(`blocked no-changes: ${listed} green on base`);
-        await sticky(`${buildStuckSticky(reason, redactedReason)}\n\n${rerunExhaustedComment(budget.exhausted)}`);
-        return { status: "skipped", reason };
-      }
-      await sticky(`${noChangesSticky}\n\n${rerunExhaustedComment(budget.exhausted)}`);
-      return { status: "no-changes" };
-    }
-  }
-  const prAttributed = attributableToPr(opts.ci.unhandled, baseForMarkdown(opts.ci));
-  if (prAttributed.length > 0) {
-    const baseRef = opts.baseRef ?? "base";
-    const baseSha = (opts.ci.baseSha ?? opts.baseShaFallback ?? "").slice(0, 12);
-    const listed = prAttributed.map((name) => `\`${name}\``).join(", ");
-    const reason =
-      `stuck: CI ${listed} failed on this head but passed on the base ` +
-      `(${baseRef}@${baseSha}): the failure is attributable to ` +
-      `this PR, not pre-existing. Fix the failure instead of reporting no changes.`;
-    opts.log(`blocked no-changes: ${listed} green on base`);
-    await sticky(buildStuckSticky(reason, redactedReason));
-    return { status: "skipped", reason };
-  }
-  await sticky(noChangesSticky);
-  return { status: "no-changes" };
 }
 
 /**

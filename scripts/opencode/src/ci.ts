@@ -26,7 +26,7 @@ interface RerunRecord {
   checkName: string;
 }
 
-export interface CiEscalationRecord {
+interface CiEscalationRecord {
   sha: string;
   check: string;
   reason: string;
