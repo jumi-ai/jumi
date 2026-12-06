@@ -24,12 +24,6 @@ import {
 } from "./ci.ts";
 import { attributableToPr, baseForMarkdown } from "./ci_base.ts";
 import {
-  buildEscalationSticky,
-  normalizeEscalationCheckName,
-  queueEscalationReview,
-  recordEscalation,
-} from "./ci_escalation.ts";
-import {
   beginClaimedWorktree,
   commitIfDirty,
   commitsAheadOf,
@@ -74,6 +68,7 @@ import {
   isCleanBaseMergeOnlyResult,
   maybeRunCiRefreshBeforeWorker,
 } from "./followup_ci_refresh.ts";
+import { tryHandleEscalatedRedCi } from "./followup_escalation.ts";
 import { isJumiInternalBody, isJumiWorkerBody, loginInList } from "./followup_webhook.ts";
 import type { IssueApi } from "./gitea_issues.ts";
 import { isEligibleWorkerPR, isJumiPrIdentity, resolveWorkerPullRequest, upsertWorkerComment } from "./gitea_issues.ts";
@@ -3764,64 +3759,31 @@ export async function implementFollowUp(
           // budget and falls back to today's sit with an error note.
           const redChecks = ci.unhandled;
           const escalation = workerStore.getEscalation();
-          const escalatedRedChecks =
-            escalation && redChecks.length > 0 && !isCleanBaseMergeOnly
-              ? redChecks.filter(
-                  (check) => normalizeEscalationCheckName(check.name) === normalizeEscalationCheckName(escalation.check)
-                )
-              : [];
-          if (escalation && redChecks.length > 0 && !isCleanBaseMergeOnly && escalatedRedChecks.length === 0) {
-            log(
-              `escalation check \`${escalation.check}\` names no unhandled failure on this head; ignoring the escalation`
-            );
-          }
-          if (escalation && escalatedRedChecks.length > 0 && !isCleanBaseMergeOnly) {
-            log(`worker result: escalate from tool for ${escalation.check}`);
-            const redactedEscalation = redactGitSecrets(
-              escalation.reason,
-              workerPublishSecrets(loop.auth.token, jobChain)
-            );
-            const refreshedEsc = await refreshPullRequestBody(prFileContents, prRemaining, sha || pr.head.sha);
-            await refreshPullRequestTitle(workerStore.getPrTitle(), sha || pr.head.sha);
-            await recordEscalation({
+          if (
+            await tryHandleEscalatedRedCi({
+              redChecks,
+              escalation,
+              isCleanBaseMergeOnly,
               home: opts.home,
               owner,
               repo,
               issueNumber,
               prNumber: pr.number,
-              sha: pr.head.sha,
-              check: escalation.check,
-              reason: redactedEscalation,
-              skipLatches: latches,
-            });
-            await queueEscalationReview(
-              opts.reviewQueue,
-              {
-                owner,
-                repo,
-                prNumber: pr.number,
-                headSha: pr.head.sha,
-                ...(refreshedEsc.prUpdatedAt ? { prUpdatedAt: refreshedEsc.prUpdatedAt } : {}),
-              },
-              log
-            );
-            try {
-              await recordCiHandled({
-                home: opts.home,
-                owner,
-                repo,
-                issueNumber,
-                prNumber: pr.number,
-                sha: pr.head.sha,
-                checks: escalatedRedChecks,
-                skipLatches: latches,
-              });
-            } catch {
-              /* Fail open: escalation still queues the review. */
-            }
-            await sticky(buildEscalationSticky(escalation.check, redactedEscalation), pr.number);
-            await recordAttempt(sha || pr.head.sha);
-            await runtime.destroyRuntimeWorkspace(loop, { pushLanded: false, logger: log });
+              headSha: pr.head.sha,
+              sha: sha || pr.head.sha,
+              reviewQueue: opts.reviewQueue,
+              latches,
+              redact: (value) => redactGitSecrets(value, workerPublishSecrets(loop.auth.token, jobChain)),
+              log,
+              sticky,
+              recordAttempt,
+              destroyWorkspace: () => runtime.destroyRuntimeWorkspace(loop, { pushLanded: false, logger: log }),
+              refreshBody: () =>
+                refreshPullRequestBody(prFileContents, prRemaining, sha || pr.head.sha).then((r) => r.prUpdatedAt),
+              refreshTitle: () =>
+                refreshPullRequestTitle(workerStore.getPrTitle(), sha || pr.head.sha).then(() => undefined),
+            })
+          ) {
             return { status: "no-changes" };
           }
           const rerunEnabled =
