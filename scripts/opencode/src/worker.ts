@@ -1195,6 +1195,7 @@ export async function processWorkerTick(
                 forge: effectiveConfig.forge,
                 issueNumber: job.issueNumber,
               },
+              ledger: store,
               ...(extras.piSeams ? { seams: extras.piSeams } : {}),
               reviewQueue: store,
             });
