@@ -1679,6 +1679,119 @@ describePg("PgReviewJobStore against real postgres", () => {
     expect(text).toContain("jumi_review_ci_waiting_queued 4");
   });
 
+  test("finding responses update the newest matching row on postgres", async () => {
+    if (!pgDatabaseUrl) return;
+    await sql.unsafe(`TRUNCATE jumi_review_findings RESTART IDENTITY`);
+    const owner = "kirmanak";
+    const repo = "demo";
+    const base = {
+      forge: "gitea",
+      owner,
+      repo,
+      severity: "bug" as const,
+      reviewerRunner: "opencode",
+      writerRunner: "",
+      reviewRound: 1,
+      outcome: "repeated" as const,
+    };
+    // By fingerprint: two rows share the fingerprint, the newest wins.
+    await store.recordReviewFindings([
+      { ...base, prNumber: 201, fingerprint: "fp-target", path: "src/a.ts", line: 10 },
+      { ...base, prNumber: 201, fingerprint: "fp-target", path: "src/a.ts", line: 10 },
+    ]);
+    expect(
+      await store.recordFindingResponse({
+        owner,
+        repo,
+        prNumber: 201,
+        fingerprint: "fp-target",
+        status: "fixed",
+        reason: "fixed it",
+      })
+    ).toBe(true);
+    {
+      const rows = asRows<{ id: unknown; worker_status: unknown; worker_reason: unknown }>(
+        await sql.unsafe(
+          `SELECT id, worker_status, worker_reason FROM jumi_review_findings WHERE owner = $1 AND repo = $2 AND pr_number = $3 ORDER BY id`,
+          [owner, repo, 201]
+        )
+      );
+      expect(rows).toHaveLength(2);
+      expect(String(rows[0]?.worker_status ?? "")).toBe("");
+      expect(String(rows[1]?.worker_status ?? "")).toBe("fixed");
+      expect(String(rows[1]?.worker_reason ?? "")).toBe("fixed it");
+    }
+    // By path and line: newest row with the same path+line wins.
+    await store.recordReviewFindings([
+      { ...base, prNumber: 202, fingerprint: "fp-b1", path: "src/b.ts", line: 20 },
+      { ...base, prNumber: 202, fingerprint: "fp-b2", path: "src/b.ts", line: 20 },
+    ]);
+    expect(
+      await store.recordFindingResponse({
+        owner,
+        repo,
+        prNumber: 202,
+        fingerprint: "does-not-match",
+        path: "src/b.ts",
+        line: 20,
+        status: "unchanged",
+        reason: "guarded",
+      })
+    ).toBe(true);
+    {
+      const rows = asRows<{ id: unknown; worker_status: unknown; worker_reason: unknown }>(
+        await sql.unsafe(
+          `SELECT id, worker_status, worker_reason FROM jumi_review_findings WHERE owner = $1 AND repo = $2 AND pr_number = $3 ORDER BY id`,
+          [owner, repo, 202]
+        )
+      );
+      expect(rows).toHaveLength(2);
+      expect(String(rows[0]?.worker_status ?? "")).toBe("");
+      expect(String(rows[1]?.worker_status ?? "")).toBe("unchanged");
+      expect(String(rows[1]?.worker_reason ?? "")).toBe("guarded");
+    }
+    // By path with no line: matches the newest row with that path (line-less rows store 0).
+    await store.recordReviewFindings([
+      { ...base, prNumber: 203, fingerprint: "fp-c1", path: "src/c.ts", line: 5 },
+      { ...base, prNumber: 203, fingerprint: "fp-c2", path: "src/c.ts", line: 0 },
+    ]);
+    expect(
+      await store.recordFindingResponse({
+        owner,
+        repo,
+        prNumber: 203,
+        path: "src/c.ts",
+        status: "needs_maintainer",
+        reason: "needs help",
+      })
+    ).toBe(true);
+    {
+      const rows = asRows<{ id: unknown; worker_status: unknown; worker_reason: unknown; line: unknown }>(
+        await sql.unsafe(
+          `SELECT id, worker_status, worker_reason, line FROM jumi_review_findings WHERE owner = $1 AND repo = $2 AND pr_number = $3 ORDER BY id`,
+          [owner, repo, 203]
+        )
+      );
+      expect(rows).toHaveLength(2);
+      expect(String(rows[1]?.worker_status ?? "")).toBe("needs_maintainer");
+      expect(String(rows[1]?.worker_reason ?? "")).toBe("needs help");
+      expect(Number(rows[1]?.line ?? -1)).toBe(0);
+    }
+    // A non-matching selector returns false without throwing.
+    await expect(
+      store.recordFindingResponse({
+        owner,
+        repo,
+        prNumber: 203,
+        fingerprint: "missing",
+        path: "src/nowhere.ts",
+        line: 1,
+        status: "fixed",
+        reason: "x",
+      })
+    ).resolves.toBe(false);
+  });
+
   test("job-mode schema check covers the review handover pending table", async () => {
     if (!pgDatabaseUrl) return;
     await sql.unsafe(`DROP TABLE IF EXISTS review_handover_pending`);
