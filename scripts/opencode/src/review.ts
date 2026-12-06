@@ -21,13 +21,7 @@ import {
   resolveRequiredCiContexts,
   reviewSkipReasonForCi,
 } from "./ci.ts";
-import {
-  escalationBypassRejectionReason,
-  escalationReviewNote,
-  loadEscalationForCiSkip,
-  resolveRejectedEscalationBypass,
-  shouldBypassCiFailedForReview,
-} from "./ci_escalation.ts";
+import { bypassCiFailedForReviewIfEscalated, selectEffectiveVerdictWithEscalationBypass } from "./ci_escalation.ts";
 import { isEngineTempPath, porcelainPaths } from "./claimed_worktree.ts";
 import { claudeApiKeySecrets } from "./claude_credentials.ts";
 import { cleanupJobHarnessTemp } from "./codex_home.ts";
@@ -2028,48 +2022,33 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
     nonBlockingRisks > 0
       ? describeSuccessWithNonBlockingRisks(publishedSuggestions, nonBlockingRisks, countedMaintainers)
       : describeSuccessReason(publishedSuggestions, countedMaintainers);
-  // Code enforcement for the escalated red-CI bypass (not prompt-only).
-  // The bypass routes to the maintainer hold, so only a hold-effective
-  // maintainer question satisfies it: with the hold opted out the same
-  // text publishes but never holds, and the bypass must still fail.
-  const rejectedBypass = resolveRejectedEscalationBypass({
+  // Bypass enforcement lives in code, not prompt text: only a hold-effective
+  // maintainer question satisfies a red-CI bypass.
+  const selected = selectEffectiveVerdictWithEscalationBypass({
     escalationBypassCheck: opts.escalationBypassCheck,
     resultMarkdown: opts.resultMarkdown,
     verdictIncomplete: parsed.verdict.incomplete,
     verdictState: parsed.verdict.state,
+    verdictDescription: parsed.verdict.description,
     openMaintainerQuestions: countedMaintainers,
+    blockingQuestions,
+    blockingQuestionDescription: openQuestionDescription(blockingQuestions),
+    publishedFailureDescription: publishedFailureReason,
+    publishedSuccessDescription: publishedSuccessReason || "No blocking issues",
+    hasBlockingContent: publishedBugs > 0 || blockingRisks > 0,
   });
-  if (rejectedBypass !== undefined) {
+  const rejectedBypass = selected.rejectedBypass;
+  const effectiveVerdict = {
+    state: selected.state,
+    description: selected.description,
+    incomplete: selected.incomplete,
+  };
+  if (rejectedBypass !== undefined)
     logDiagnostic(log, "escalation_bypass_rejected", {
       review: reviewLabel,
       check: rejectedBypass,
       maintainers: countedMaintainers,
     });
-  }
-  const effectiveVerdict =
-    blockingQuestions > 0
-      ? { state: "failure" as const, description: openQuestionDescription(blockingQuestions), incomplete: false }
-      : rejectedBypass !== undefined
-        ? {
-            state: "failure" as const,
-            description: escalationBypassRejectionReason(rejectedBypass),
-            incomplete: false as const,
-          }
-        : parsed.verdict.incomplete
-          ? parsed.verdict
-          : parsed.verdict.state === "failure"
-            ? publishedBugs > 0 || blockingRisks > 0
-              ? { state: "failure" as const, description: publishedFailureReason, incomplete: false }
-              : {
-                  state: "success" as const,
-                  description: publishedSuccessReason || "No blocking issues",
-                  incomplete: false as const,
-                }
-            : {
-                state: "success" as const,
-                description: publishedSuccessReason || "No blocking issues",
-                incomplete: false as const,
-              };
   if (!parsed.verdict.incomplete && parsed.verdict.description !== effectiveVerdict.description) {
     logDiagnostic(log, "review_trailer_counts", {
       review: reviewLabel,
@@ -2483,17 +2462,19 @@ export async function reviewPullRequest(opts: ReviewOptions): Promise<ReviewResu
     }
     const ciSkip = reviewSkipReasonForCi(ci, ciWait);
     if (ciSkip) {
-      const esc = await loadEscalationForCiSkip({
+      const bypass = await bypassCiFailedForReviewIfEscalated({
         home: opts.home,
         owner: opts.owner,
         repo: opts.repo,
         prNumber: opts.prNumber,
         headSha: reviewedHeadSha,
         failedNames: ci.failed.map((check) => check.name),
+        action: opts.reviewAction,
+        skipReason: ciSkip,
       });
-      if (esc !== undefined && shouldBypassCiFailedForReview(opts.reviewAction, ciSkip, esc)) {
-        opts.noCiNote = escalationReviewNote(esc);
-        if (opts.escalationBypassCheck === undefined) opts.escalationBypassCheck = esc.check;
+      if (bypass) {
+        opts.noCiNote = bypass.note;
+        opts.escalationBypassCheck ??= bypass.check;
         log(`${opts.owner}/${opts.repo}#${opts.prNumber} body-only review runs despite: ${ciSkip}`);
       } else return { status: "skipped", reason: ciSkip };
     }

@@ -202,7 +202,7 @@ export function rejectedEscalationBypassCheck(input: {
 }
 
 /** Resolve the bypassed check (explicit flag, else persisted note) and enforce it. */
-export function resolveRejectedEscalationBypass(input: {
+function resolveRejectedEscalationBypass(input: {
   escalationBypassCheck?: string | null;
   resultMarkdown?: string | null;
   verdictIncomplete: boolean;
@@ -219,8 +219,72 @@ export function resolveRejectedEscalationBypass(input: {
   });
 }
 
+/** Red-CI bypass decision for one `CI failed` skip. Returns the parent note
+ * and check to record when a stored escalation for this head names a
+ * currently failing check, else undefined. Short-circuits before any latch
+ * read unless the action and reason are already the bypass shape, so a bare
+ * body-only action never bypasses the gate. */
+export async function bypassCiFailedForReviewIfEscalated(input: {
+  home?: string;
+  owner: string;
+  repo: string;
+  prNumber: number;
+  headSha: string;
+  failedNames: readonly string[];
+  action: string | undefined;
+  skipReason: string | undefined;
+  skipLatches?: SkipLatchStore;
+}): Promise<{ note: string; check: string } | undefined> {
+  if (input.action !== BODY_ONLY_REVIEW_ACTION || input.skipReason !== CI_FAILED_REASON) return undefined;
+  const esc = await loadEscalationForCiSkip(input);
+  if (esc === undefined || !shouldBypassCiFailedForReview(input.action, input.skipReason, esc)) return undefined;
+  return { note: escalationReviewNote(esc), check: esc.check };
+}
+
+/** Effective verdict with the escalated red-CI bypass folded in. Keeps the
+ * `publishReviewResult` precedence (blocking questions, then bypass
+ * rejection, then the parsed trailer) in one place so callers stay small. */
+export function selectEffectiveVerdictWithEscalationBypass(input: {
+  escalationBypassCheck?: string | null;
+  resultMarkdown?: string | null;
+  verdictIncomplete: boolean;
+  verdictState: "success" | "failure";
+  verdictDescription: string;
+  openMaintainerQuestions: number;
+  blockingQuestions: number;
+  blockingQuestionDescription: string;
+  publishedFailureDescription: string;
+  publishedSuccessDescription: string;
+  hasBlockingContent: boolean;
+}): { rejectedBypass: string | undefined; state: "success" | "failure"; description: string; incomplete: boolean } {
+  const rejectedBypass = resolveRejectedEscalationBypass({
+    escalationBypassCheck: input.escalationBypassCheck,
+    resultMarkdown: input.resultMarkdown,
+    verdictIncomplete: input.verdictIncomplete,
+    verdictState: input.verdictState,
+    openMaintainerQuestions: input.openMaintainerQuestions,
+  });
+  if (input.blockingQuestions > 0)
+    return { rejectedBypass, state: "failure", description: input.blockingQuestionDescription, incomplete: false };
+  if (rejectedBypass !== undefined)
+    return {
+      rejectedBypass,
+      state: "failure",
+      description: escalationBypassRejectionReason(rejectedBypass),
+      incomplete: false,
+    };
+  if (input.verdictIncomplete)
+    return { rejectedBypass, state: input.verdictState, description: input.verdictDescription, incomplete: true };
+  if (input.verdictState === "failure") {
+    if (input.hasBlockingContent)
+      return { rejectedBypass, state: "failure", description: input.publishedFailureDescription, incomplete: false };
+    return { rejectedBypass, state: "success", description: input.publishedSuccessDescription, incomplete: false };
+  }
+  return { rejectedBypass, state: "success", description: input.publishedSuccessDescription, incomplete: false };
+}
+
 /** Stored escalation for this head naming a currently failing check, if any. Fails closed. */
-export async function loadEscalationForCiSkip(input: {
+async function loadEscalationForCiSkip(input: {
   home?: string;
   owner: string;
   repo: string;
