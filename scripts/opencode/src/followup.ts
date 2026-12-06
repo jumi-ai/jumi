@@ -173,7 +173,13 @@ import type { HoldStatusPort } from "./suggestion_hold.ts";
 import type { IssueJob, ReviewJob } from "./types.ts";
 import { errorMessage } from "./util/error.ts";
 import { loginEquals } from "./util/login.ts";
-import { buildNoChangesSticky, rotateResultScope, startWorkerMcpServer, WorkerResultStore } from "./worker_mcp.ts";
+import {
+  buildNoChangesSticky,
+  buildStuckSticky,
+  rotateResultScope,
+  startWorkerMcpServer,
+  WorkerResultStore,
+} from "./worker_mcp.ts";
 import { loadFollowupReviewRules, withTaskBlocks } from "./worker_review_rules.ts";
 import { redactGitSecrets, workerOpenCodeChildEnvWithGradleSeed } from "./workspace.ts";
 
@@ -3836,7 +3842,12 @@ export async function implementFollowUp(
                   `(${baseRef}@${(ci.baseSha ?? pr.base.sha).slice(0, 12)}): the failure is attributable to ` +
                   `this PR, not pre-existing. Fix the failure instead of reporting no changes.`;
                 log(`blocked no-changes: ${listed} green on base`);
-                await sticky(`${reason}\n\n${rerunExhaustedComment(budget.exhausted)}`, pr.number);
+                await refreshPullRequestBody(prFileContents, prRemaining, sha || pr.head.sha);
+                await refreshPullRequestTitle(workerStore.getPrTitle(), sha || pr.head.sha);
+                await sticky(
+                  `${buildStuckSticky(reason, redactedReason)}\n\n${rerunExhaustedComment(budget.exhausted)}`,
+                  pr.number
+                );
                 await runtime.destroyRuntimeWorkspace(loop, { pushLanded: false, logger: log });
                 return { status: "skipped", reason };
               }
@@ -3864,7 +3875,9 @@ export async function implementFollowUp(
               `(${baseRef}@${(ci.baseSha ?? pr.base.sha).slice(0, 12)}): the failure is attributable to ` +
               `this PR, not pre-existing. Fix the failure instead of reporting no changes.`;
             log(`blocked no-changes: ${listed} green on base`);
-            await sticky(reason, pr.number);
+            await refreshPullRequestBody(prFileContents, prRemaining, sha || pr.head.sha);
+            await refreshPullRequestTitle(workerStore.getPrTitle(), sha || pr.head.sha);
+            await sticky(buildStuckSticky(reason, redactedReason), pr.number);
             await runtime.destroyRuntimeWorkspace(loop, { pushLanded: false, logger: log });
             return { status: "skipped", reason };
           }
