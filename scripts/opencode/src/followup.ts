@@ -68,6 +68,8 @@ import {
   isCleanBaseMergeOnlyResult,
   maybeRunCiRefreshBeforeWorker,
 } from "./followup_ci_refresh.ts";
+import { tryHandleEscalatedRedCi } from "./followup_escalation.ts";
+import { runNoChangesContinuation } from "./followup_no_changes.ts";
 import { isJumiInternalBody, isJumiWorkerBody, loginInList } from "./followup_webhook.ts";
 import type { IssueApi } from "./gitea_issues.ts";
 import { isEligibleWorkerPR, isJumiPrIdentity, resolveWorkerPullRequest, upsertWorkerComment } from "./gitea_issues.ts";
@@ -173,7 +175,13 @@ import type { HoldStatusPort } from "./suggestion_hold.ts";
 import type { IssueJob, ReviewJob } from "./types.ts";
 import { errorMessage } from "./util/error.ts";
 import { loginEquals } from "./util/login.ts";
-import { buildNoChangesSticky, rotateResultScope, startWorkerMcpServer, WorkerResultStore } from "./worker_mcp.ts";
+import {
+  buildNoChangesSticky,
+  buildStuckSticky,
+  rotateResultScope,
+  startWorkerMcpServer,
+  WorkerResultStore,
+} from "./worker_mcp.ts";
 import { loadFollowupReviewRules, withTaskBlocks } from "./worker_review_rules.ts";
 import { redactGitSecrets, workerOpenCodeChildEnvWithGradleSeed } from "./workspace.ts";
 
@@ -3719,18 +3727,60 @@ export async function implementFollowUp(
         );
         if (recordedResponses > 0) log(`worker result: ${recordedResponses} finding_response(s) recorded`);
         await stripSentinels(worktree, [...JUMI_SENTINEL_FILES]);
-        const porcelain = await worktreePorcelain(loop);
+        let porcelain = await worktreePorcelain(loop);
         // A clean base merge is not a fix: no tree change with only the
         // prefix merge ahead means no push; the #771 guard may turn it stuck.
-        const aheadOfOrigin = await commitsAheadOf(loop, `origin/${branch}`);
-        const finalSha = (await loop.runConfiguredGit(["rev-parse", "HEAD"], { cwd: worktree, env: loop.env })).trim();
-        const isCleanBaseMergeOnly = isCleanBaseMergeOnlyResult(
+        let aheadOfOrigin = await commitsAheadOf(loop, `origin/${branch}`);
+        let finalSha = (await loop.runConfiguredGit(["rev-parse", "HEAD"], { cwd: worktree, env: loop.env })).trim();
+        let isCleanBaseMergeOnly = isCleanBaseMergeOnlyResult(
           mergeResult,
           porcelain,
           aheadOfOrigin,
           postMergeSha,
           finalSha
         );
+        if ((!porcelain && aheadOfOrigin <= 0) || isCleanBaseMergeOnly) {
+          if (!isCleanBaseMergeOnly && !workerStore.hasNoChanges()) {
+            const outcome = await runNoChangesContinuation({
+              log,
+              runEngine,
+              getStore: () => workerStore,
+              destroyWorkspace: () =>
+                (opts.runtime ?? standingPodRuntime).destroyRuntimeWorkspace(loop, {
+                  pushLanded: false,
+                  logger: log,
+                }),
+              owner,
+              repo,
+              issueNumber,
+              prNumber: pr.number,
+            });
+            if ("skipped" in outcome) return outcome.skipped;
+            workerStore.close();
+            workerServer.setStore(outcome.store);
+            workerStore = outcome.store;
+            // The continuation is asked only for `no_changes` and must not
+            // edit files, but the prompt alone cannot enforce it. Re-check
+            // the tree: a dirty continuation routes through the push path
+            // below instead of being dropped by the no-changes teardown.
+            porcelain = await worktreePorcelain(loop);
+            aheadOfOrigin = await commitsAheadOf(loop, `origin/${branch}`);
+            finalSha = (await loop.runConfiguredGit(["rev-parse", "HEAD"], { cwd: worktree, env: loop.env })).trim();
+            isCleanBaseMergeOnly = isCleanBaseMergeOnlyResult(
+              mergeResult,
+              porcelain,
+              aheadOfOrigin,
+              postMergeSha,
+              finalSha
+            );
+            if ((porcelain || aheadOfOrigin > 0) && !isCleanBaseMergeOnly) {
+              log("no_changes continuation left changes, routing to push path");
+            }
+          }
+        }
+        // Re-evaluated after the continuation: a tree the continuation
+        // dirtied skips the no-changes path and falls through to the push
+        // path below instead of being dropped by the no-changes teardown.
         if ((!porcelain && aheadOfOrigin <= 0) || isCleanBaseMergeOnly) {
           const sha = finalSha;
           if (isCleanBaseMergeOnly) {
@@ -3751,15 +3801,48 @@ export async function implementFollowUp(
           // green-on-base guard applies. A failed rerun API call spends no
           // budget and falls back to today's sit with an error note.
           const redChecks = ci.unhandled;
+          const escalation = workerStore.getEscalation();
+          const escalationOutcome = await tryHandleEscalatedRedCi({
+            redChecks,
+            escalation,
+            isCleanBaseMergeOnly,
+            home: opts.home,
+            owner,
+            repo,
+            issueNumber,
+            prNumber: pr.number,
+            headSha: pr.head.sha,
+            sha: sha || pr.head.sha,
+            reviewQueue: opts.reviewQueue,
+            latches,
+            redact: (value) => redactGitSecrets(value, workerPublishSecrets(loop.auth.token, jobChain)),
+            log,
+            sticky,
+            recordAttempt,
+            destroyWorkspace: () => runtime.destroyRuntimeWorkspace(loop, { pushLanded: false, logger: log }),
+            refreshBody: () =>
+              refreshPullRequestBody(prFileContents, prRemaining, sha || pr.head.sha).then((r) => r.prUpdatedAt),
+            refreshTitle: () =>
+              refreshPullRequestTitle(workerStore.getPrTitle(), sha || pr.head.sha).then(() => undefined),
+          });
+          if (escalationOutcome.escalated && escalationOutcome.remaining.length === 0) {
+            return { status: "no-changes" };
+          }
+          // An escalation covers only its named check; any other unhandled
+          // red check still goes through today's rerun/stuck handling.
+          const effectiveRedChecks = escalationOutcome.escalated ? escalationOutcome.remaining : redChecks;
+          const escalationStickyPart = escalationOutcome.escalated ? escalationOutcome.escalationSticky : undefined;
+          const withEscalationNote = (body: string): string =>
+            escalationStickyPart ? `${escalationStickyPart}\n\n${body}` : body;
           const rerunEnabled =
-            redChecks.length > 0 &&
+            effectiveRedChecks.length > 0 &&
             !isCleanBaseMergeOnly &&
             isAutoRerunFlakesEnabled(failOpenLoadFromSnapshot(settingsSnapshot));
           if (rerunEnabled) {
-            let budget: { toRerun: typeof redChecks; exhausted: typeof redChecks } | undefined;
+            let budget: { toRerun: typeof effectiveRedChecks; exhausted: typeof effectiveRedChecks } | undefined;
             try {
               const ciState = await readCiLatch(latches, latchKey);
-              budget = splitRerunBudget(ciState, pr.head.sha, redChecks);
+              budget = splitRerunBudget(ciState, pr.head.sha, effectiveRedChecks);
             } catch {
               budget = undefined;
             }
@@ -3818,7 +3901,7 @@ export async function implementFollowUp(
               const refreshed = await refreshPullRequestBody(prFileContents, prRemaining, sha || pr.head.sha);
               await refreshPullRequestTitle(workerStore.getPrTitle(), sha || pr.head.sha);
               await maybeQueueBodyOnlyReview(refreshed, sha || pr.head.sha);
-              await sticky(parts.join("\n\n"), pr.number);
+              await sticky(withEscalationNote(parts.join("\n\n")), pr.number);
               await recordAttempt(sha || pr.head.sha);
               await runtime.destroyRuntimeWorkspace(loop, { pushLanded: false, logger: log });
               return { status: "no-changes" };
@@ -3827,7 +3910,7 @@ export async function implementFollowUp(
               // Budget spent: today's behaviour applies (green on base latches
               // stuck, otherwise the no-changes sit), with a note that the
               // automatic rerun already happened.
-              const prAttributed = attributableToPr(ci.unhandled, baseForMarkdown(ci));
+              const prAttributed = attributableToPr(effectiveRedChecks, baseForMarkdown(ci));
               if (prAttributed.length > 0) {
                 const baseRef = pr.base.ref || opts.job.defaultBranch;
                 const listed = prAttributed.map((name) => `\`${name}\``).join(", ");
@@ -3836,14 +3919,24 @@ export async function implementFollowUp(
                   `(${baseRef}@${(ci.baseSha ?? pr.base.sha).slice(0, 12)}): the failure is attributable to ` +
                   `this PR, not pre-existing. Fix the failure instead of reporting no changes.`;
                 log(`blocked no-changes: ${listed} green on base`);
-                await sticky(`${reason}\n\n${rerunExhaustedComment(budget.exhausted)}`, pr.number);
+                await refreshPullRequestBody(prFileContents, prRemaining, sha || pr.head.sha);
+                await refreshPullRequestTitle(workerStore.getPrTitle(), sha || pr.head.sha);
+                await sticky(
+                  withEscalationNote(
+                    `${buildStuckSticky(reason, redactedReason)}\n\n${rerunExhaustedComment(budget.exhausted)}`
+                  ),
+                  pr.number
+                );
                 await runtime.destroyRuntimeWorkspace(loop, { pushLanded: false, logger: log });
                 return { status: "skipped", reason };
               }
               const refreshed = await refreshPullRequestBody(prFileContents, prRemaining, sha || pr.head.sha);
               await refreshPullRequestTitle(workerStore.getPrTitle(), sha || pr.head.sha);
               await maybeQueueBodyOnlyReview(refreshed, sha || pr.head.sha);
-              await sticky(`${noChangesSticky}\n\n${rerunExhaustedComment(budget.exhausted)}`, pr.number);
+              await sticky(
+                withEscalationNote(`${noChangesSticky}\n\n${rerunExhaustedComment(budget.exhausted)}`),
+                pr.number
+              );
               await recordAttempt(sha || pr.head.sha);
               await runtime.destroyRuntimeWorkspace(loop, { pushLanded: false, logger: log });
               return { status: "no-changes" };
@@ -3855,7 +3948,7 @@ export async function implementFollowUp(
           // no-changes disposition and its CI-handled record so the PR stays
           // actionable (`stuck:` latches and boards as needs_kick) instead of
           // sitting silently. Red-on-base keeps today's handling.
-          const prAttributed = attributableToPr(ci.unhandled, baseForMarkdown(ci));
+          const prAttributed = attributableToPr(effectiveRedChecks, baseForMarkdown(ci));
           if (prAttributed.length > 0) {
             const baseRef = pr.base.ref || opts.job.defaultBranch;
             const listed = prAttributed.map((name) => `\`${name}\``).join(", ");
@@ -3864,14 +3957,16 @@ export async function implementFollowUp(
               `(${baseRef}@${(ci.baseSha ?? pr.base.sha).slice(0, 12)}): the failure is attributable to ` +
               `this PR, not pre-existing. Fix the failure instead of reporting no changes.`;
             log(`blocked no-changes: ${listed} green on base`);
-            await sticky(reason, pr.number);
+            await refreshPullRequestBody(prFileContents, prRemaining, sha || pr.head.sha);
+            await refreshPullRequestTitle(workerStore.getPrTitle(), sha || pr.head.sha);
+            await sticky(withEscalationNote(buildStuckSticky(reason, redactedReason)), pr.number);
             await runtime.destroyRuntimeWorkspace(loop, { pushLanded: false, logger: log });
             return { status: "skipped", reason };
           }
           const refreshed = await refreshPullRequestBody(prFileContents, prRemaining, sha || pr.head.sha);
           await refreshPullRequestTitle(workerStore.getPrTitle(), sha || pr.head.sha);
           await maybeQueueBodyOnlyReview(refreshed, sha || pr.head.sha);
-          await sticky(noChangesSticky, pr.number);
+          await sticky(withEscalationNote(noChangesSticky), pr.number);
           await recordAttempt(sha || pr.head.sha);
           await runtime.destroyRuntimeWorkspace(loop, { pushLanded: false, logger: log });
           return { status: "no-changes" };

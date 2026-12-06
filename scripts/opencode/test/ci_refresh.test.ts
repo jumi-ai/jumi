@@ -127,15 +127,18 @@ forEachForge("red CI behind base on a foreign PR refreshes mechanically, then ru
       workdir,
       heartbeatIntervalMs: 0,
       gitRunner: gitRunner as never,
-      openCodeRunner: async () => {
+      openCodeRunner: async (opts: unknown) => {
         openCode++;
+        // A clean tree without `no_changes` gets one same-session
+        // continuation asking only for the reason.
+        if (opts && typeof opts === "object" && "prompt" in (opts as Record<string, unknown>)) return { status: "ok" };
         return { status: "ok" };
       },
       logger: (message: string) => {
         secondLogs.push(message);
       },
     });
-    expect(openCode).toBe(1);
+    expect(openCode).toBe(2);
     expect(second.status).not.toBe("pushed");
     expect(pushCalls).toBe(1);
   });
@@ -221,6 +224,7 @@ forEachForge("a worker-only clean base merge pushes nothing and records no-chang
       skipLatches: store,
     });
     const logs: string[] = [];
+    let openCode = 0;
     const result = await implementFollowUp({
       api: api as never,
       job: makeIssueJob({
@@ -236,12 +240,17 @@ forEachForge("a worker-only clean base merge pushes nothing and records no-chang
       workdir,
       heartbeatIntervalMs: 0,
       gitRunner: cleanMergeGitRunner() as never,
-      openCodeRunner: async () => ({ status: "ok" }),
+      openCodeRunner: async () => {
+        openCode++;
+        return { status: "ok" };
+      },
       logger: (message: string) => {
         logs.push(message);
       },
     });
     expect(result).toEqual({ status: "no-changes" });
+    // The clean-base-merge-only path is unchanged: no `no_changes` continuation.
+    expect(openCode).toBe(1);
     expect(logs.some((line) => line.includes("worker result was a clean base merge only; not pushed"))).toBe(true);
     expect(comments.some((body) => body.includes("worker result was a clean base merge only; not pushed"))).toBe(true);
   });

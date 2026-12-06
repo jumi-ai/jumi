@@ -97,14 +97,14 @@ const PI_WORKER_INTENT_PREAMBLE: Record<PiWorkerIntent, string> = {
   implement:
     "Intent: implement. Use jumi_skip when there is nothing to change, jumi_blocked_on when blocked, jumi_set_pr_body for the PR description, jumi_set_handoff for next-round notes.",
   "follow-up":
-    "Intent: follow-up. Use jumi_no_changes when the tree stays clean, jumi_set_pr_body for the PR description, jumi_set_handoff for next-round notes, jumi_finding_response to answer blocking findings.",
+    "Intent: follow-up. Use jumi_no_changes when the tree stays clean, jumi_set_pr_body for the PR description, jumi_set_handoff for next-round notes, jumi_finding_response to answer blocking findings, jumi_escalate when a failing check cannot be fixed in this repo.",
   conflict:
     "Intent: conflict. Resolve the merge conflict in the worktree and record jumi_set_pr_body plus jumi_set_handoff.",
 };
 
 export const PI_WORKER_TOOLS_BY_INTENT: Record<PiWorkerIntent, readonly string[]> = {
   implement: ["jumi_skip", "jumi_no_changes", "jumi_blocked_on", "jumi_set_pr_body", "jumi_set_handoff"],
-  "follow-up": ["jumi_no_changes", "jumi_set_pr_body", "jumi_set_handoff", "jumi_finding_response"],
+  "follow-up": ["jumi_no_changes", "jumi_set_pr_body", "jumi_set_handoff", "jumi_finding_response", "jumi_escalate"],
   conflict: ["jumi_set_pr_body", "jumi_set_handoff"],
 };
 
@@ -1008,6 +1008,19 @@ export function createPiWorkerCustomTools(
     },
   });
   if (intent === "follow-up") {
+    push({
+      name: "jumi_escalate",
+      label: "Escalate",
+      description:
+        "Record that a named failing check cannot be fixed in this repository without narrowing the PR. Reason must cite the evidence (repro command, upstream issue or release, version constraint) and the maintainer options; also describe the options with jumi_set_pr_body.",
+      parameters: Type.Object({ check: Type.String(), reason: Type.String() }),
+      execute: async (_id: string, params: Record<string, unknown>) => {
+        const result = store.setEscalation({ check: params.check, reason: params.reason });
+        const text = result.ok ? JSON.stringify({ recorded: true }) : result.error;
+        onCall?.({ name: "jumi_escalate", args: params, ok: result.ok, text });
+        return result.ok ? workerToolOk(text) : workerToolError(text);
+      },
+    });
     push({
       name: "jumi_finding_response",
       label: "Finding response",

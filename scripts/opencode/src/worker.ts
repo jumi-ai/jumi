@@ -1197,6 +1197,7 @@ export async function processWorkerTick(
               },
               ledger: store,
               ...(extras.piSeams ? { seams: extras.piSeams } : {}),
+              reviewQueue: store,
             });
           })()
         : job.mode === "conflict"

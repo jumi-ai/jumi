@@ -342,7 +342,13 @@ describe("pi offline worker", () => {
     try {
       const expectations: Record<PiWorkerIntent, string[]> = {
         implement: ["jumi_skip", "jumi_no_changes", "jumi_blocked_on", "jumi_set_pr_body", "jumi_set_handoff"],
-        "follow-up": ["jumi_no_changes", "jumi_set_pr_body", "jumi_set_handoff", "jumi_finding_response"],
+        "follow-up": [
+          "jumi_no_changes",
+          "jumi_set_pr_body",
+          "jumi_set_handoff",
+          "jumi_finding_response",
+          "jumi_escalate",
+        ],
         conflict: ["jumi_set_pr_body", "jumi_set_handoff"],
       };
       for (const intent of Object.keys(expectations) as PiWorkerIntent[]) {
