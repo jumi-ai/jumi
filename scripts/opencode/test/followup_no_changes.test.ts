@@ -4,6 +4,7 @@ import { JUMI_REVIEW_CONTEXT } from "../src/ci.ts";
 import { implementFollowUp } from "../src/followup.ts";
 import { FORGE_CAPABILITIES } from "../src/forge_capabilities.ts";
 import type { IssueApi } from "../src/gitea_issues.ts";
+import { QUOTA_MESSAGE, QUOTA_STUCK_TEXT } from "../src/quota.ts";
 import { probeWorkerMcpServer } from "../src/worker_mcp.ts";
 import type { GitRunner } from "../src/workspace.ts";
 import { makeIssueApi } from "./fakes/forge.ts";
@@ -198,6 +199,223 @@ describe("follow-up no_changes reason", () => {
       expect(last).toContain("no follow-up changes:");
       expect(last).not.toContain("bot-token");
       expect(last).toContain("***");
+    });
+  });
+});
+
+describe("no_changes continuation after a clean tree without a call", () => {
+  const isContinuation = (opts: unknown): boolean =>
+    !!opts && typeof opts === "object" && "prompt" in (opts as Record<string, unknown>);
+
+  async function recordTool(opts: unknown, tool: string, args: Record<string, unknown>): Promise<void> {
+    const mcp = (opts as { workerMcp?: { url: string; token: string } }).workerMcp;
+    expect(mcp).toBeDefined();
+    const out = await probeWorkerMcpServer(mcp!.url, mcp!.token, tool, args);
+    expect(out.ok).toBe(true);
+  }
+
+  function bodyCaptureApi(bodies: string[]) {
+    return followupApi({
+      updatePullRequestBody: async (_o: string, _r: string, n: number, body: string) => {
+        bodies.push(body);
+        return makePR({ number: n, body });
+      },
+    });
+  }
+
+  test("first turn records a body, continuation records the reason", async () => {
+    await withDirs(async (home, workdir) => {
+      const bodies: string[] = [];
+      const api = bodyCaptureApi(bodies);
+      const logs: string[] = [];
+      let openCode = 0;
+      const result = await implementFollowUp({
+        api,
+        job: followUpJob(),
+        giteaUrl: "https://gitea.kirmanak.stream",
+        giteaToken: "bot-token",
+        botUsername: "jumi",
+        model: "openai/gpt-5.5",
+        home,
+        workdir,
+        heartbeatIntervalMs: 0,
+        gitRunner: cleanGitRunner(),
+        openCodeRunner: async (opts) => {
+          openCode++;
+          if (isContinuation(opts)) {
+            await recordTool(opts, "no_changes", { reason: "X" });
+            return { status: "ok" };
+          }
+          await recordTool(opts, "set_pr_body", { markdown: "B" });
+          return { status: "ok" };
+        },
+        logger: (message: string) => {
+          logs.push(message);
+        },
+      });
+      expect(result).toEqual({ status: "no-changes" });
+      expect(openCode).toBe(2);
+      const last = api.comments.at(-1) ?? "";
+      expect(last).toContain("no follow-up changes:");
+      expect(last).toContain("X");
+      expect(bodies.at(-1)).toContain("B");
+      expect(logs.some((line) => line.includes("no_changes missing"))).toBe(false);
+      expect(logs.some((line) => line.includes("worker result: no_changes from tool"))).toBe(true);
+    });
+  });
+
+  test("continuation that also skips keeps the body and fails open without another run", async () => {
+    await withDirs(async (home, workdir) => {
+      const bodies: string[] = [];
+      const api = bodyCaptureApi(bodies);
+      const logs: string[] = [];
+      let openCode = 0;
+      const result = await implementFollowUp({
+        api,
+        job: followUpJob(),
+        giteaUrl: "https://gitea.kirmanak.stream",
+        giteaToken: "bot-token",
+        botUsername: "jumi",
+        model: "openai/gpt-5.5",
+        home,
+        workdir,
+        heartbeatIntervalMs: 0,
+        gitRunner: cleanGitRunner(),
+        openCodeRunner: async (opts) => {
+          openCode++;
+          if (!isContinuation(opts)) await recordTool(opts, "set_pr_body", { markdown: "B" });
+          return { status: "ok" };
+        },
+        logger: (message: string) => {
+          logs.push(message);
+        },
+      });
+      expect(result).toEqual({ status: "no-changes" });
+      expect(openCode).toBe(2);
+      expect(api.comments.at(-1)).toContain("no follow-up changes (no reason given)");
+      expect(bodies.at(-1)).toContain("B");
+      expect(logs.some((line) => line.includes("no_changes missing"))).toBe(true);
+    });
+  });
+
+  test("no_changes on the first turn gets no continuation", async () => {
+    await withDirs(async (home, workdir) => {
+      const api = followupApi();
+      let openCode = 0;
+      const result = await implementFollowUp({
+        api,
+        job: followUpJob(),
+        giteaUrl: "https://gitea.kirmanak.stream",
+        giteaToken: "bot-token",
+        botUsername: "jumi",
+        model: "openai/gpt-5.5",
+        home,
+        workdir,
+        heartbeatIntervalMs: 0,
+        gitRunner: cleanGitRunner(),
+        openCodeRunner: async (opts) => {
+          openCode++;
+          expect(isContinuation(opts)).toBe(false);
+          await recordTool(opts, "no_changes", { reason: "Already handled." });
+          return { status: "ok" };
+        },
+        logger: () => undefined,
+      });
+      expect(result).toEqual({ status: "no-changes" });
+      expect(openCode).toBe(1);
+      expect(api.comments.at(-1)).toContain("no follow-up changes:");
+    });
+  });
+
+  test("a push gets no continuation", async () => {
+    await withDirs(async (home, workdir) => {
+      const api = followupApi();
+      let openCode = 0;
+      const gitRunner = async (args: string[]) => {
+        const gitArgs = stripGitConfigArgs(args);
+        if (gitArgs[0] === "rev-parse") return "abc123";
+        if (gitArgs[0] === "status") return " M src/demo.ts";
+        return "";
+      };
+      const result = await implementFollowUp({
+        api,
+        job: followUpJob(),
+        giteaUrl: "https://gitea.kirmanak.stream",
+        giteaToken: "bot-token",
+        botUsername: "jumi",
+        model: "openai/gpt-5.5",
+        home,
+        workdir,
+        heartbeatIntervalMs: 0,
+        gitRunner: gitRunner as never,
+        openCodeRunner: async (opts) => {
+          openCode++;
+          expect(isContinuation(opts)).toBe(false);
+          return { status: "ok" };
+        },
+        logger: () => undefined,
+      });
+      expect(result.status).toBe("pushed");
+      expect(openCode).toBe(1);
+    });
+  });
+
+  test("quota thrown by the continuation settles as skipped", async () => {
+    await withDirs(async (home, workdir) => {
+      const api = followupApi();
+      let openCode = 0;
+      const result = await implementFollowUp({
+        api,
+        job: followUpJob(),
+        giteaUrl: "https://gitea.kirmanak.stream",
+        giteaToken: "bot-token",
+        botUsername: "jumi",
+        model: "openai/gpt-5.5",
+        home,
+        workdir,
+        heartbeatIntervalMs: 0,
+        gitRunner: cleanGitRunner(),
+        openCodeRunner: async (opts) => {
+          openCode++;
+          if (isContinuation(opts)) throw new Error(QUOTA_MESSAGE);
+          await recordTool(opts, "set_pr_body", { markdown: "B" });
+          return { status: "ok" };
+        },
+        logger: () => undefined,
+      });
+      expect(result).toEqual({ status: "skipped", reason: QUOTA_STUCK_TEXT });
+      expect(openCode).toBe(2);
+    });
+  });
+
+  test("abort during the continuation settles like the verify-resume path", async () => {
+    await withDirs(async (home, workdir) => {
+      const api = followupApi();
+      const abort = new AbortController();
+      let openCode = 0;
+      const result = await implementFollowUp({
+        api,
+        job: followUpJob(),
+        giteaUrl: "https://gitea.kirmanak.stream",
+        giteaToken: "bot-token",
+        botUsername: "jumi",
+        model: "openai/gpt-5.5",
+        home,
+        workdir,
+        heartbeatIntervalMs: 0,
+        abortSignal: abort.signal,
+        gitRunner: cleanGitRunner(),
+        openCodeRunner: async (opts) => {
+          openCode++;
+          expect(isContinuation(opts)).toBe(false);
+          await recordTool(opts, "set_pr_body", { markdown: "B" });
+          abort.abort();
+          return { status: "ok" };
+        },
+        logger: () => undefined,
+      });
+      expect(result).toEqual({ status: "cancelled" });
+      expect(openCode).toBe(1);
     });
   });
 });

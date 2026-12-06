@@ -458,9 +458,13 @@ describe("shared-failure deferral (full follow-up path)", () => {
         if (gitArgs[0] === "rev-list") return "0";
         return "";
       },
-      openCodeRunner: async () => {
+      openCodeRunner: async (runOpts: unknown) => {
         if (!opts.shouldRun) throw new Error("opencode should not run while waiting");
         openCode++;
+        // A clean tree without `no_changes` gets one same-session
+        // continuation asking only for the reason.
+        if (runOpts && typeof runOpts === "object" && "prompt" in (runOpts as Record<string, unknown>))
+          return { status: "ok" };
         return { status: "ok" };
       },
       logger: () => undefined,
@@ -528,7 +532,7 @@ describe("shared-failure deferral (full follow-up path)", () => {
         delivery: "delivery-first",
         shouldRun: true,
       });
-      expect(first.openCode).toBe(1);
+      expect(first.openCode).toBe(2);
       expect(first.status).not.toBe("skipped");
 
       // Waiter defers: no engine work, no round-cap cost, CI stays unhandled.
@@ -562,7 +566,7 @@ describe("shared-failure deferral (full follow-up path)", () => {
         delivery: "delivery-waiter-2",
         shouldRun: true,
       });
-      expect(takeover.openCode).toBe(1);
+      expect(takeover.openCode).toBe(2);
       expect(takeover.status).not.toBe("skipped");
       const after = await readCiState(ciStatePath(home, "kirmanak", "demo", 12));
       expect(after.handled).toHaveLength(1);
@@ -592,7 +596,7 @@ describe("shared-failure deferral (full follow-up path)", () => {
         delivery: "delivery-first",
         shouldRun: true,
       });
-      expect(first.openCode).toBe(1);
+      expect(first.openCode).toBe(2);
 
       const w2 = await runWake({
         api,
@@ -632,7 +636,7 @@ describe("shared-failure deferral (full follow-up path)", () => {
         delivery: "delivery-w2-2",
         shouldRun: true,
       });
-      expect(take2.openCode).toBe(1);
+      expect(take2.openCode).toBe(2);
       expect(take2.status).not.toBe("skipped");
 
       const stillWaiting = await runWake({
@@ -675,7 +679,7 @@ describe("shared-failure deferral (full follow-up path)", () => {
       const handled = await readCiState(ciStatePath(home, "kirmanak", "demo", 12));
       expect(handled.handled).toHaveLength(1);
 
-      expect(first.openCode).toBe(1);
+      expect(first.openCode).toBe(2);
     });
   });
 });

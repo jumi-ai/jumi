@@ -259,7 +259,11 @@ describe("red-CI follow-up with a green base", () => {
           workdir,
           heartbeatIntervalMs: 0,
           gitRunner: cleanGitRunner as never,
-          openCodeRunner: async () => {
+          openCodeRunner: async (opts: unknown) => {
+            // JUMI_CI.md is staged for the first turn only; the `no_changes`
+            // continuation is asked to call a single tool without reading files.
+            if (opts && typeof opts === "object" && "prompt" in (opts as Record<string, unknown>))
+              return { status: "ok" };
             ciMarkdown = await readFile(join(workdir, "kirmanak/demo/12/JUMI_CI.md"), "utf8");
             return { status: "ok" };
           },
