@@ -26,6 +26,12 @@ interface RerunRecord {
   checkName: string;
 }
 
+interface CiEscalationRecord {
+  sha: string;
+  check: string;
+  reason: string;
+}
+
 export interface CiFollowUpState {
   prNumber: number;
   handled: CiHandledCheck[];
@@ -37,6 +43,8 @@ export interface CiFollowUpState {
   flakeReruns?: RerunRecord[];
   /** One mechanical base refresh per (base SHA, check name). Never includes logHash. */
   ciRefreshes?: CiRefreshRecord[];
+  /** Escalated red heads: no rerun or follow-up runs again on that head. */
+  escalations?: CiEscalationRecord[];
   updatedAt: string;
 }
 
@@ -720,11 +728,13 @@ function jobIdFromTargetUrl(targetUrl: string | undefined): number | undefined {
 export function parseCiState(parsed: unknown): CiFollowUpState {
   if (!parsed || typeof parsed !== "object") return emptyCiState();
   const state = parsed as CiFollowUpState;
+  const parsedEscalations = parseEscalations((state as { escalations?: unknown }).escalations);
   return {
     prNumber: typeof state.prNumber === "number" ? state.prNumber : 0,
     handled: parseHandled(state.handled),
     flakeReruns: parseReruns((state as { flakeReruns?: unknown }).flakeReruns),
     ciRefreshes: parseCiRefreshes((state as { ciRefreshes?: unknown }).ciRefreshes),
+    ...(parsedEscalations.length > 0 ? { escalations: parsedEscalations } : {}),
     updatedAt: typeof state.updatedAt === "string" ? state.updatedAt : "",
   };
 }
@@ -777,6 +787,23 @@ function parseHandled(value: unknown): CiHandledCheck[] {
   return out;
 }
 
+function parseEscalations(value: unknown): CiEscalationRecord[] {
+  if (!Array.isArray(value)) return [];
+  const out: CiEscalationRecord[] = [];
+  for (const entry of value) {
+    if (!entry || typeof entry !== "object") continue;
+    const rec = entry as { sha?: unknown; check?: unknown; reason?: unknown };
+    if (typeof rec.sha !== "string" || !rec.sha) continue;
+    if (typeof rec.check !== "string" || !rec.check.trim()) continue;
+    out.push({
+      sha: rec.sha.toLowerCase(),
+      check: rec.check.trim(),
+      reason: typeof rec.reason === "string" ? rec.reason : "",
+    });
+  }
+  return out;
+}
+
 function handledKey(sha: string, checkName: string): string {
   return `${sha.toLowerCase()}:${checkName}`;
 }
@@ -815,6 +842,7 @@ export async function recordCiHandled(opts: {
     handled: [...byKey.values()],
     flakeReruns: state.flakeReruns ?? [],
     ciRefreshes: state.ciRefreshes ?? [],
+    ...(state.escalations && state.escalations.length > 0 ? { escalations: state.escalations } : {}),
     updatedAt: (opts.now?.() ?? new Date()).toISOString(),
   });
 }
@@ -871,6 +899,7 @@ export async function recordReruns(opts: {
     handled: state.handled,
     flakeReruns: next,
     ciRefreshes: state.ciRefreshes ?? [],
+    ...(state.escalations && state.escalations.length > 0 ? { escalations: state.escalations } : {}),
     updatedAt: (opts.now?.() ?? new Date()).toISOString(),
   });
 }

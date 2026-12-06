@@ -10,7 +10,10 @@ import {
   CI_PENDING_REASON,
   encodeCiAbsentWait,
   encodeCiLookupMarker,
+  readCiLatch,
+  recordCiHandled,
 } from "../src/ci.ts";
+import { escalationReviewNote, escalationsForHead, recordEscalation } from "../src/ci_escalation.ts";
 import { reviewStuckStatePath } from "../src/claim.ts";
 import { isJumiReviewFinding, lastCheckTrailer } from "../src/followup.ts";
 import { FORGE_CAPABILITIES } from "../src/forge_capabilities.ts";
@@ -4915,5 +4918,265 @@ describe("maintainer hold", () => {
     const trailer = lastCheckTrailer(bodies.join("\n"));
     expect(trailer?.state).toBe("success");
     expect(trailer?.reason).toBe("1 suggestion, 1 maintainer question");
+  });
+});
+
+describe("escalated red-CI bypass enforcement", () => {
+  const bypassOpts = {
+    owner: "kirmanak",
+    repo: "demo",
+    prNumber: 7,
+    expectedHeadSha: "headsha",
+    botUsername: "jumi",
+    logger: () => undefined,
+  };
+
+  function bypassApi(statuses: Array<{ state: string; description?: string }>, bodies: string[]) {
+    return makeReviewApi({
+      getPR: async () => makePR({ head: makeBranch({ sha: "headsha" }) }),
+      getPRFiles: async () => [makeFile()],
+      getRepoFile: async () => ({ found: false }),
+      createPullReview: async (_owner, _repo, _index, review) => {
+        const body = (review as { body?: unknown }).body;
+        if (typeof body === "string") bodies.push(body);
+        return { id: 1 };
+      },
+      createIssueComment: async (_owner, _repo, _index, body) => {
+        bodies.push(body);
+        return makeComment({ id: 1, body });
+      },
+      createCommitStatus: async (_owner, _repo, _sha, status) => {
+        statuses.push(status);
+        return status;
+      },
+    });
+  }
+
+  test("bypassed success with no open maintainer question publishes failure", async () => {
+    const statuses: Array<{ state: string; description?: string }> = [];
+    const bodies: string[] = [];
+    const result = await publishReviewResult({
+      ...bypassOpts,
+      escalationBypassCheck: "build",
+      resultMarkdown: "Looks good\n<!-- jumi-check: success -->",
+      api: bypassApi(statuses, bodies),
+    });
+    expect(result).toEqual({ status: "posted" });
+    const trailer = lastCheckTrailer(bodies.join("\n"));
+    expect(trailer?.state).toBe("failure");
+    expect(trailer?.reason ?? "").toContain("build");
+    expect(trailer?.reason ?? "").toContain("maintainer:");
+    expect(statuses.at(-1)?.state).toBe("failure");
+  });
+
+  test("bypassed success with an open maintainer question keeps the hold", async () => {
+    const statuses: Array<{ state: string; description?: string }> = [];
+    const bodies: string[] = [];
+    const result = await publishReviewResult({
+      ...bypassOpts,
+      escalationBypassCheck: "build",
+      resultMarkdown: "src/foo.ts:12: \u2753 maintainer: hold for a Koin release?\n<!-- jumi-check: success -->",
+      api: bypassApi(statuses, bodies),
+    });
+    expect(result).toEqual({ status: "posted" });
+    expect(lastCheckTrailer(bodies.join("\n"))?.state).toBe("success");
+    expect(statuses.at(-1)).toMatchObject({
+      state: "pending",
+      description: "waiting on maintainer: 1 question",
+    });
+  });
+
+  test("bypassed success with a maintainer question but the hold opted out still fails", async () => {
+    const statuses: Array<{ state: string; description?: string }> = [];
+    const bodies: string[] = [];
+    const result = await publishReviewResult({
+      ...bypassOpts,
+      escalationBypassCheck: "build",
+      resultMarkdown: "src/foo.ts:12: \u2753 maintainer: hold for a Koin release?\n<!-- jumi-check: success -->",
+      api: makeReviewApi({
+        getPR: async () => makePR({ head: makeBranch({ sha: "headsha" }) }),
+        getPRFiles: async () => [makeFile()],
+        getRepoFile: async () => ({ found: true, content: "maintainer_questions_hold_merge: false\n" }),
+        createPullReview: async (_owner, _repo, _index, review) => {
+          const body = (review as { body?: unknown }).body;
+          if (typeof body === "string") bodies.push(body);
+          return { id: 1 };
+        },
+        createIssueComment: async (_owner, _repo, _index, body) => {
+          bodies.push(body);
+          return makeComment({ id: 1, body });
+        },
+        createCommitStatus: async (_owner, _repo, _sha, status) => {
+          statuses.push(status);
+          return status;
+        },
+      }),
+    });
+    expect(result).toEqual({ status: "posted" });
+    const trailer = lastCheckTrailer(bodies.join("\n"));
+    expect(trailer?.state).toBe("failure");
+    expect(trailer?.reason ?? "").toContain("Escalated red-CI claim");
+    expect(statuses.at(-1)?.state).toBe("failure");
+  });
+
+  test("persisted escalation note enforces without the explicit flag", async () => {
+    const statuses: Array<{ state: string; description?: string }> = [];
+    const bodies: string[] = [];
+    const note = escalationReviewNote({ check: "build", reason: "upstream Koin crash; hold or pin" });
+    const result = await publishReviewResult({
+      ...bypassOpts,
+      resultMarkdown: `${note}\n\nLooks good\n<!-- jumi-check: success -->`,
+      api: bypassApi(statuses, bodies),
+    });
+    expect(result).toEqual({ status: "posted" });
+    expect(lastCheckTrailer(bodies.join("\n"))?.state).toBe("failure");
+    expect(statuses.at(-1)?.state).toBe("failure");
+  });
+
+  test("bypassed failure with blocking findings keeps its own reason", async () => {
+    const statuses: Array<{ state: string; description?: string }> = [];
+    const bodies: string[] = [];
+    const result = await publishReviewResult({
+      ...bypassOpts,
+      escalationBypassCheck: "build",
+      resultMarkdown:
+        "src/foo.ts:12: \ud83d\udd34 bug: null deref. Guard it.\n<!-- jumi-check: failure; 1 blocking -->",
+      api: bypassApi(statuses, bodies),
+    });
+    expect(result).toEqual({ status: "posted" });
+    const trailer = lastCheckTrailer(bodies.join("\n"));
+    expect(trailer?.state).toBe("failure");
+    expect(trailer?.reason ?? "").toContain("blocking");
+    expect(trailer?.reason ?? "").not.toContain("Escalated red-CI claim");
+  });
+
+  async function seedRejectedEscalation(store: MemorySkipLatchStore) {
+    await recordEscalation({
+      home: "revoke-test",
+      owner: "kirmanak",
+      repo: "demo",
+      issueNumber: 7,
+      prNumber: 7,
+      sha: "headsha",
+      check: "build",
+      reason: "upstream Koin crash; hold or pin",
+      skipLatches: store,
+    });
+    await recordCiHandled({
+      home: "revoke-test",
+      owner: "kirmanak",
+      repo: "demo",
+      issueNumber: 7,
+      prNumber: 7,
+      sha: "headsha",
+      checks: [
+        {
+          name: "build",
+          state: "failure",
+          description: "build failed",
+          jobId: 9,
+          capped: "build log",
+          logHash: "hash-build",
+        },
+      ],
+      skipLatches: store,
+    });
+  }
+
+  const revokeLatch = { owner: "kirmanak", repo: "demo", issueNumber: 7 };
+
+  test("a rejected escalation is revoked so the check returns to rerun/stuck", async () => {
+    const store = new MemorySkipLatchStore();
+    await seedRejectedEscalation(store);
+    const statuses: Array<{ state: string; description?: string }> = [];
+    const bodies: string[] = [];
+    const result = await publishReviewResult({
+      ...bypassOpts,
+      skipLatches: store,
+      escalationBypassCheck: "build",
+      resultMarkdown:
+        "src/foo.ts:12: \ud83d\udd34 bug: null deref. Guard it.\n<!-- jumi-check: failure; 1 blocking -->",
+      api: bypassApi(statuses, bodies),
+    });
+    expect(result).toEqual({ status: "posted" });
+    expect(statuses.at(-1)?.state).toBe("failure");
+    expect(await escalationsForHead(store, revokeLatch, "headsha")).toHaveLength(0);
+    expect((await readCiLatch(store, revokeLatch)).handled).toHaveLength(0);
+  });
+
+  test("an enforced bypass rejection revokes the escalation too", async () => {
+    const store = new MemorySkipLatchStore();
+    await seedRejectedEscalation(store);
+    const statuses: Array<{ state: string; description?: string }> = [];
+    const bodies: string[] = [];
+    const result = await publishReviewResult({
+      ...bypassOpts,
+      skipLatches: store,
+      escalationBypassCheck: "build",
+      resultMarkdown: "Looks good\n<!-- jumi-check: success -->",
+      api: bypassApi(statuses, bodies),
+    });
+    expect(result).toEqual({ status: "posted" });
+    expect(lastCheckTrailer(bodies.join("\n"))?.state).toBe("failure");
+    expect(await escalationsForHead(store, revokeLatch, "headsha")).toHaveLength(0);
+    expect((await readCiLatch(store, revokeLatch)).handled).toHaveLength(0);
+  });
+
+  test("a persisted escalation note revokes on failure without the explicit flag", async () => {
+    const store = new MemorySkipLatchStore();
+    await seedRejectedEscalation(store);
+    const statuses: Array<{ state: string; description?: string }> = [];
+    const bodies: string[] = [];
+    const note = escalationReviewNote({ check: "build", reason: "upstream Koin crash; hold or pin" });
+    const result = await publishReviewResult({
+      ...bypassOpts,
+      skipLatches: store,
+      resultMarkdown: `${note}\n\nsrc/foo.ts:12: \ud83d\udd34 bug: null deref. Guard it.\n<!-- jumi-check: failure; 1 blocking -->`,
+      api: bypassApi(statuses, bodies),
+    });
+    expect(result).toEqual({ status: "posted" });
+    expect(statuses.at(-1)?.state).toBe("failure");
+    expect(await escalationsForHead(store, revokeLatch, "headsha")).toHaveLength(0);
+    expect((await readCiLatch(store, revokeLatch)).handled).toHaveLength(0);
+  });
+
+  test("an accepted claim keeps the escalation and the handled mark", async () => {
+    const store = new MemorySkipLatchStore();
+    await seedRejectedEscalation(store);
+    const statuses: Array<{ state: string; description?: string }> = [];
+    const bodies: string[] = [];
+    const result = await publishReviewResult({
+      ...bypassOpts,
+      skipLatches: store,
+      escalationBypassCheck: "build",
+      resultMarkdown: "src/foo.ts:12: \u2753 maintainer: hold for a Koin release?\n<!-- jumi-check: success -->",
+      api: bypassApi(statuses, bodies),
+    });
+    expect(result).toEqual({ status: "posted" });
+    expect(statuses.at(-1)).toMatchObject({
+      state: "pending",
+      description: "waiting on maintainer: 1 question",
+    });
+    expect(await escalationsForHead(store, revokeLatch, "headsha")).toHaveLength(1);
+    expect((await readCiLatch(store, revokeLatch)).handled).toHaveLength(1);
+  });
+
+  test("the Pi revoke-only store revokes without other latch writes", async () => {
+    const store = new MemorySkipLatchStore();
+    await seedRejectedEscalation(store);
+    const statuses: Array<{ state: string; description?: string }> = [];
+    const bodies: string[] = [];
+    const result = await publishReviewResult({
+      ...bypassOpts,
+      escalationRevokeLatches: store,
+      escalationBypassCheck: "build",
+      resultMarkdown:
+        "src/foo.ts:12: \ud83d\udd34 bug: null deref. Guard it.\n<!-- jumi-check: failure; 1 blocking -->",
+      api: bypassApi(statuses, bodies),
+    });
+    expect(result).toEqual({ status: "posted" });
+    expect(statuses.at(-1)?.state).toBe("failure");
+    expect(await escalationsForHead(store, revokeLatch, "headsha")).toHaveLength(0);
+    expect((await readCiLatch(store, revokeLatch)).handled).toHaveLength(0);
   });
 });
