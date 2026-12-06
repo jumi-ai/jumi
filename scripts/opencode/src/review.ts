@@ -2029,18 +2029,21 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
       ? describeSuccessWithNonBlockingRisks(publishedSuggestions, nonBlockingRisks, countedMaintainers)
       : describeSuccessReason(publishedSuggestions, countedMaintainers);
   // Code enforcement for the escalated red-CI bypass (not prompt-only).
+  // The bypass routes to the maintainer hold, so only a hold-effective
+  // maintainer question satisfies it: with the hold opted out the same
+  // text publishes but never holds, and the bypass must still fail.
   const rejectedBypass = resolveRejectedEscalationBypass({
     escalationBypassCheck: opts.escalationBypassCheck,
     resultMarkdown: opts.resultMarkdown,
     verdictIncomplete: parsed.verdict.incomplete,
     verdictState: parsed.verdict.state,
-    openMaintainerQuestions: publishedMaintainers,
+    openMaintainerQuestions: countedMaintainers,
   });
   if (rejectedBypass !== undefined) {
     logDiagnostic(log, "escalation_bypass_rejected", {
       review: reviewLabel,
       check: rejectedBypass,
-      maintainers: publishedMaintainers,
+      maintainers: countedMaintainers,
     });
   }
   const effectiveVerdict =

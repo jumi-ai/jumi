@@ -4984,6 +4984,39 @@ describe("escalated red-CI bypass enforcement", () => {
     });
   });
 
+  test("bypassed success with a maintainer question but the hold opted out still fails", async () => {
+    const statuses: Array<{ state: string; description?: string }> = [];
+    const bodies: string[] = [];
+    const result = await publishReviewResult({
+      ...bypassOpts,
+      escalationBypassCheck: "build",
+      resultMarkdown: "src/foo.ts:12: \u2753 maintainer: hold for a Koin release?\n<!-- jumi-check: success -->",
+      api: makeReviewApi({
+        getPR: async () => makePR({ head: makeBranch({ sha: "headsha" }) }),
+        getPRFiles: async () => [makeFile()],
+        getRepoFile: async () => ({ found: true, content: "maintainer_questions_hold_merge: false\n" }),
+        createPullReview: async (_owner, _repo, _index, review) => {
+          const body = (review as { body?: unknown }).body;
+          if (typeof body === "string") bodies.push(body);
+          return { id: 1 };
+        },
+        createIssueComment: async (_owner, _repo, _index, body) => {
+          bodies.push(body);
+          return makeComment({ id: 1, body });
+        },
+        createCommitStatus: async (_owner, _repo, _sha, status) => {
+          statuses.push(status);
+          return status;
+        },
+      }),
+    });
+    expect(result).toEqual({ status: "posted" });
+    const trailer = lastCheckTrailer(bodies.join("\n"));
+    expect(trailer?.state).toBe("failure");
+    expect(trailer?.reason ?? "").toContain("Escalated red-CI claim");
+    expect(statuses.at(-1)?.state).toBe("failure");
+  });
+
   test("persisted escalation note enforces without the explicit flag", async () => {
     const statuses: Array<{ state: string; description?: string }> = [];
     const bodies: string[] = [];

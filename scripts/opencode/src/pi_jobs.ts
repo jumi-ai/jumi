@@ -773,6 +773,12 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
         writerFamilies: piReviewWriters,
         log,
       });
+      // The parent-prepended escalation note travels inside the published
+      // and persisted markdown (like the legacy `gated` markdown) so a
+      // reclaimed Pi review stays under the same bypass enforcement via
+      // the markdown fallback when the explicit flag is gone.
+      const piMarkdownWithNote =
+        noCiNote && !piMarkdown.includes(noCiNote) ? `${noCiNote}\n\n${piMarkdown}` : piMarkdown;
       const published = await publishReviewResult({
         api: opts.api,
         owner: opts.owner,
@@ -785,17 +791,16 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
           : {}),
         ...(opts.config.automergeRepos ? { automergeRepos: opts.config.automergeRepos } : {}),
         ...(opts.config.trustedSenderLogins ? { trustedSenderLogins: opts.config.trustedSenderLogins } : {}),
-        resultMarkdown: piMarkdown,
+        resultMarkdown: piMarkdownWithNote,
         resultRunner: `pi:${hop.route.name}`,
         ...(ciChecks ? { ciChecks, ciHeadSha: opts.headSha } : {}),
         ...(ciPendingOptional && ciPendingOptional.length > 0 ? { ciPendingOptional } : {}),
-        ...(noCiNote ? { noCiNote } : {}),
         ...(escalationBypassCheck ? { escalationBypassCheck } : {}),
         logger: log,
       });
       await persistPi({
         kind: "markdown",
-        markdown: piMarkdown,
+        markdown: piMarkdownWithNote,
         runner: `pi:${hop.route.name}`,
         record,
         piAttempt: hop.stamp,
