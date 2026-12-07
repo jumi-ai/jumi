@@ -121,3 +121,7 @@ Renovate PRs automerge behind the required checks, so this review is their only 
 ## strict_refresh_terminal.ts, ports.ts, api.ts, github_api.ts
 
 - For strict-refresh admit-next, follow the SHA through `getBranchHeadSha` on both forges. The `getBranch` fake must return protection only; test that an unreadable tip defers the obligation rather than hammering the next tick.
+
+## scripts/opencode/test/**
+
+- A test that changes `process.env` sets and restores it with `withEnv` from `test/harness/env.ts`. `bun test` runs every file in one process, so a bare assignment, or a save taken at module load, leaks into later files and makes fail-closed tests pass or fail by file order (#1129).
