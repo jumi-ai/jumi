@@ -350,7 +350,7 @@ describe("this repository's REVIEW.md", () => {
     "## Not a finding",
     "## One root cause, one finding",
   ];
-  const PATH_SECTIONS = 11;
+  const PATH_SECTIONS = 12;
   const REPO_WIDE_MAX_BYTES = 4_000;
 
   const load = async () => {
