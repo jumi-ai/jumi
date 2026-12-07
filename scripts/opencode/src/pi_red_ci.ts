@@ -60,7 +60,7 @@ export async function handlePiRedCiNoChanges(opts: {
   autoRerunEnabled: boolean;
   noChangesReason: string | undefined;
   escalation?: { check: string; reason: string } | undefined;
-  reviewQueue?: { enqueue: (job: import("./types.ts").ReviewJob) => Promise<unknown> } | undefined;
+  reviewQueue?: { enqueue: (job: import("./types.ts").ReviewJob) => Promise<unknown> | unknown } | undefined;
   runnerLabel: string | undefined;
   /** Values withheld from the child-written reason (forge token, etc.), exactly like legacy. */
   publishSecrets: readonly (string | undefined)[];

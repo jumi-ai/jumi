@@ -42,6 +42,7 @@ import {
 } from "./engine_scratch.ts";
 import { decideInfraRetry } from "./infra.ts";
 import { buildPiAttemptStamp, type PiAttemptRole, type PiAttemptStamp } from "./pi_attempt.ts";
+import { maybeQueuePiBodyOnlyReview } from "./pi_body_only_review.ts";
 import { checkAndCatchUpPiConflict, checkPiConflictNoChanges } from "./pi_conflict_catchup.ts";
 import {
   checkPiConflictPreCommit,
@@ -154,6 +155,7 @@ import { checkReviewSandbox } from "./review_sandbox.ts";
 import { ReviewVerdictStore } from "./review_verdict_store.ts";
 import { JUMI_SENTINEL_FILES } from "./sentinels.ts";
 import { skipLatchesFor } from "./skip_latches.ts";
+import type { ReviewJob } from "./types.ts";
 import { errorMessage, isAbortError } from "./util/error.ts";
 import { WorkerResultStore } from "./worker_mcp.ts";
 
@@ -926,8 +928,14 @@ export interface PiWorkerJobOptions {
   provenanceJob?: PiProvenanceOpts["provenanceJob"];
   /** Finding-response ledger for follow-up pushback (unset keeps the ledger-free path). */
   ledger?: Pick<import("./review_jobs.ts").ReviewJobStore, "recordFindingResponse">;
-  /** Queue for the same-head followup-body review after an escalation. */
-  reviewQueue?: { enqueue: (job: import("./types.ts").ReviewJob) => Promise<unknown> };
+  /**
+   * Queue for the same-head followup-body review (escalation plus body-only re-review).
+   * Unset keeps the no-op path (tests, local/dev without a ledger). Accepts
+   * sync or async enqueue doubles; the return value is ignored.
+   */
+  reviewQueue?: {
+    enqueue(job: ReviewJob): Promise<unknown> | unknown;
+  };
 }
 
 function piWorkerPrompt(
@@ -1658,7 +1666,7 @@ export async function runPiWorkerJob(
     if ((opts.kind === "follow-up" || opts.kind === "conflict") && opts.prNumber !== undefined) {
       const rawDescription = await resolveWorkerPrBody(store, workdir, log, prSeed);
       const description = withPiVerifyDescription(rawDescription, piVerifyNote);
-      await refreshPiWorkerPrBody({
+      const refreshed = await refreshPiWorkerPrBody({
         api: opts.api,
         owner: opts.owner,
         repo: opts.repo,
@@ -1669,6 +1677,20 @@ export async function runPiWorkerJob(
         runner: { type: "pi", model: hop.route.name },
         secrets: workerPublishSecrets(opts.config.giteaToken, []),
         ...(piClosingKeyword !== undefined ? { closingKeyword: piClosingKeyword } : {}),
+        ...(opts.headSha ? { fallbackHeadSha: opts.headSha } : {}),
+        log,
+      });
+      await maybeQueuePiBodyOnlyReview({
+        api: opts.api,
+        owner: opts.owner,
+        repo: opts.repo,
+        prNumber: opts.prNumber,
+        result,
+        kind: opts.kind,
+        refreshed,
+        fallbackHeadSha: opts.headSha,
+        botUsername: opts.config.botUsername,
+        reviewQueue: opts.reviewQueue,
         log,
       });
     }
