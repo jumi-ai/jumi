@@ -43,7 +43,7 @@ export const MERGE_CONFLICT_WAIT_REASON = "merge conflict with target branch";
 /** Router waiting marker for a confirmed conflict. Shares the CI-wait slot. */
 const CONFLICT_WAIT_PREFIX = "conflict-wait:";
 /** Long fallback so a missed wake does not hide a parked row forever. */
-export const CONFLICT_WAIT_FALLBACK_MS = 24 * 60 * 60 * 1000;
+const CONFLICT_WAIT_FALLBACK_MS = 24 * 60 * 60 * 1000;
 
 /** Bounded unknown-state retries before failing open to ordinary rules. */
 const CONFLICT_LOOKUP_RETRY_PREFIX = "conflict-lookup-retry:";
@@ -282,7 +282,7 @@ export async function wakeConflictWaitsForPush(opts: {
  * conflict wait is parked; otherwise stays a skip (human edits never wake
  * the reviewer through this path).
  */
-export async function wakeConflictWaitForPull(opts: {
+async function wakeConflictWaitForPull(opts: {
   owner: string;
   repo: string;
   prNumber: number;
@@ -435,7 +435,7 @@ export async function requeueIfConflicted(
   }
 }
 
-export async function editedWake(input: {
+async function editedWake(input: {
   api: never;
   review: never;
   ciHome: string;
@@ -458,7 +458,7 @@ export async function editedWake(input: {
   }
 }
 
-export async function pushWake(input: {
+async function pushWake(input: {
   pushRef: string | undefined;
   owner: string;
   repo: string;
@@ -480,7 +480,7 @@ export async function pushWake(input: {
   }
 }
 
-export async function settleClosed(
+async function settleClosed(
   sits: unknown,
   queue: unknown,
   owner: string,

@@ -43,8 +43,6 @@ export const WORKER_MCP_TOOL_NAMES = [
   "escalate",
 ] as const;
 
-export type WorkerMcpToolName = (typeof WORKER_MCP_TOOL_NAMES)[number];
-
 /** Longest accepted `no_changes` reason (chars, after trim). */
 export const MAX_WORKER_NO_CHANGES_REASON_CHARS = 500;
 
@@ -64,7 +62,7 @@ export const MAX_WORKER_SKIP_REASON_CHARS = 8000;
 export const MAX_WORKER_PR_TITLE_CHARS = 255;
 
 /** Longest accepted `set_pr_title` reason (chars, after trim). */
-export const MAX_WORKER_PR_TITLE_REASON_CHARS = 2000;
+const MAX_WORKER_PR_TITLE_REASON_CHARS = 2000;
 
 /** Longest accepted `blocked_on` reason (chars, after trim). */
 export const MAX_WORKER_BLOCKED_REASON_CHARS = 2000;
@@ -72,11 +70,11 @@ export const MAX_WORKER_BLOCKED_REASON_CHARS = 2000;
 /** Handoff cap lives in `handoff.ts` (16 KiB); the tool stores the capped head. */
 export const WORKER_HANDOFF_MAX_BYTES = 16 * 1024;
 
-export function randomWorkerMcpToken(): string {
+function randomWorkerMcpToken(): string {
   return randomBytes(32).toString("hex");
 }
 
-export function workerMcpAuthHeaders(token: string): Record<string, string> {
+function workerMcpAuthHeaders(token: string): Record<string, string> {
   return { Authorization: `Bearer ${token}` };
 }
 
@@ -146,7 +144,7 @@ export function validatePrTitle(title: unknown): { ok: true; title: string } | {
   return { ok: true, title: trimmed };
 }
 
-export function validatePrTitleReason(
+function validatePrTitleReason(
   reason: unknown
 ): { ok: true; reason: string | undefined } | { ok: false; error: string } {
   if (reason === undefined || reason === null) return { ok: true, reason: undefined };
