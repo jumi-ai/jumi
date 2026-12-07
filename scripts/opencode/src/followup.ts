@@ -1820,6 +1820,24 @@ async function runMergeOnlyFollowUp(
         log,
       });
       if (isClaimedEarlyResult(attached)) return attached;
+      // Re-resolve left-to-author at run time: the label or commits can
+      // change between enqueue and run. A labelled or author-listed PR
+      // whose commit lookup cannot be resolved merges clean-only and never
+      // falls back to a full conflict merge.
+      const { cleanOnlyConflictSkipReason, resolveMergeOnlyCleanOnly } = await import("./followup_clean_only.ts");
+      const cleanOnly = await resolveMergeOnlyCleanOnly({
+        api: opts.api as never,
+        owner,
+        repo,
+        pr,
+        botUsername: opts.botUsername,
+        ignoreConflictsLabel: (opts as { ignoreConflictsLabel?: string }).ignoreConflictsLabel,
+        defaultBranch: opts.job.defaultBranch,
+        flaggedCleanOnly: Boolean(
+          (ctx as { cleanOnly?: boolean }).cleanOnly || (opts.job as { cleanOnly?: boolean }).cleanOnly
+        ),
+        log,
+      });
       const { mergeDefaultIntoWorktree } = await import("./conflict.ts");
       const { resolveEngine } = await import("./engine.ts");
       const { registeredEngine } = await import("./engine_dispatch.ts");
@@ -1845,7 +1863,21 @@ async function runMergeOnlyFollowUp(
         logger: log,
         abortSignal: (opts as { abortSignal?: AbortSignal }).abortSignal,
         jobId: (opts as { jobId?: string }).jobId ?? opts.job.delivery,
+        ...(cleanOnly ? { cleanOnly: true as const } : {}),
       });
+      if (mergeResult.status === "conflicted") {
+        const leftReason = await cleanOnlyConflictSkipReason({
+          api: opts.api as never,
+          owner,
+          repo,
+          pr,
+          ignoreConflictsLabel: (opts as { ignoreConflictsLabel?: string }).ignoreConflictsLabel,
+          defaultBranch: opts.job.defaultBranch,
+          log,
+        });
+        await runtime.destroyRuntimeWorkspace(loop, { pushLanded: false, logger: log });
+        return { status: "skipped", reason: leftReason };
+      }
       if (mergeResult.status === "stuck") {
         await runtime.destroyRuntimeWorkspace(loop, { pushLanded: false, logger: log });
         return { status: "skipped", reason: "stuck: cannot resolve conflicts" };

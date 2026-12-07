@@ -142,7 +142,7 @@ export interface ConflictState {
   mergeThrow?: MergeThrowRecord;
 }
 
-type MergeDefaultStatus = "up-to-date" | "merged" | "stuck";
+type MergeDefaultStatus = "up-to-date" | "merged" | "stuck" | "conflicted";
 
 export interface MergeDefaultResult {
   status: MergeDefaultStatus;
@@ -210,6 +210,14 @@ export interface MergeDefaultIntoWorktreeOpts {
   ciMarkdown?: string;
   jobId?: string;
   skipCleanMerge?: boolean;
+  /**
+   * Clean-only merge: merge the default branch only when it applies
+   * cleanly. Any conflict (including generated locks and
+   * `conflict_regenerate` entries) aborts the merge and returns
+   * `{ status: "conflicted" }` without lock regeneration, repo commands,
+   * or the engine. A clean merge behaves exactly as today.
+   */
+  cleanOnly?: boolean;
   /** Stored previous-round note; saved from the worktree before sentinels are stripped. */
   handoffStore?: HandoffStore;
   handoffKey?: HandoffKey;
@@ -852,6 +860,26 @@ export async function mergeDefaultIntoWorktree(opts: MergeDefaultIntoWorktreeOpt
   }
 
   throwIfAborted(opts.abortSignal);
+  if (opts.cleanOnly) {
+    try {
+      await git(["merge", "--no-ff", "--no-commit", originDefault], { cwd: worktree, env });
+    } catch (err) {
+      const unmerged = await unmergedPaths(git, worktree, env);
+      if (unmerged.length === 0) throw err;
+      await git(["merge", "--abort"], { cwd: worktree, env }).catch(() => undefined);
+      return { status: "conflicted", headSha, baseSha, openCodeRan: false, conflicted: true };
+    }
+    const remaining = [
+      ...new Set([...(await unmergedPaths(git, worktree, env)), ...(await markerPaths(git, worktree, env))]),
+    ];
+    if (remaining.length > 0) {
+      await git(["merge", "--abort"], { cwd: worktree, env }).catch(() => undefined);
+      return { status: "conflicted", headSha, baseSha, openCodeRan: false, conflicted: true };
+    }
+    throwIfAborted(opts.abortSignal);
+    await commitMergeIfNeeded(git, env, worktree, defaultBranch, headRef);
+    return { status: "merged", headSha, baseSha, openCodeRan: false, conflicted: false };
+  }
   let conflicted = false;
   const regenEntries = await resolveConflictRegenerateEntries({
     api: opts.api,
