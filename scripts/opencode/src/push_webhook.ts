@@ -8,6 +8,7 @@ import {
   isLeftToAuthor,
   leaveConflictsAuthorReason,
   loadIgnoreConflictsAuthors,
+  needsCleanOnlyMerge,
   normalizeIgnoreConflictsLabel,
 } from "./ignore_conflicts.ts";
 import type { Pull } from "./ports.ts";
@@ -291,8 +292,9 @@ export async function shouldEnqueueSharedWaiterMerges(
   }
   if (mergedFirsts.size === 0) return [];
   const sender = pushSender(payload);
-  // `ignore-conflicts` waiters get no default-branch merge from any path until
-  // Jumi has committed: mirror the conflict path's `leftToAuthor` guard here.
+  // `ignore-conflicts` waiters merge the default branch clean-only until Jumi
+  // has committed: a clean merge pushes, a conflicting merge pushes nothing
+  // and records the left-to-author skip at run time.
   const ignoreAuthors = await loadIgnoreConflictsAuthors(api, owner, repo, payload.repository.default_branch, logger);
   if (ignoreAuthors === undefined) return [];
   let ignoreLabel = normalizeIgnoreConflictsLabel(policy.ignoreConflictsLabel);
@@ -328,12 +330,15 @@ export async function shouldEnqueueSharedWaiterMerges(
     }
     // Fail-open to the deployment value.
   }
-  async function waiterLeftToAuthor(pr: Pull): Promise<boolean> {
+  async function waiterNeedsCleanOnly(pr: Pull): Promise<boolean> {
     if (ignoreAuthors === undefined) return true;
     const labeled = hasIgnoreConflictsLabel(pr, ignoreLabel);
     const viaAuthor = !labeled && isIgnoreConflictsAuthor(pr.user?.login, ignoreAuthors);
     if (!labeled && !viaAuthor) return false;
-    return isLeftToAuthor(
+    // Fail closed: a labelled or author-listed waiter whose commit lookup
+    // cannot be resolved (missing API or a thrown error) merges clean-only
+    // and never falls back to a full conflict merge.
+    return needsCleanOnlyMerge(
       api,
       owner,
       repo,
@@ -370,9 +375,9 @@ export async function shouldEnqueueSharedWaiterMerges(
     // Reuse the conflict path's scope checks without duplicating issue fetches:
     // foreign PRs use the PR itself, Jumi PRs need their closing issue.
     for (const pr of targets) {
-      if (await waiterLeftToAuthor(pr)) {
-        logger?.(`shared waiter #${pr.number} left to author; skipping merge-only wake`);
-        continue;
+      const cleanOnly = await waiterNeedsCleanOnly(pr);
+      if (cleanOnly) {
+        logger?.(`shared waiter #${pr.number} left to author; queueing clean-only merge`);
       }
       if (isAssignedForeignPR(pr, owner, repo, policy.botUsername, policy)) {
         const waiter = waiterTargets.find((item) => item.prNumber === pr.number);
@@ -385,6 +390,7 @@ export async function shouldEnqueueSharedWaiterMerges(
             cloneUrl: payload.repository.clone_url,
             waiters: [waiter],
             sender,
+            ...(cleanOnly ? { cleanOnly: true as const } : {}),
           })
         );
         continue;
@@ -411,6 +417,7 @@ export async function shouldEnqueueSharedWaiterMerges(
           headSha: pr.head.sha,
           trigger: { event: "push", sender },
           mergeOnly: true,
+          ...(cleanOnly ? { cleanOnly: true as const } : {}),
         });
       } catch (err) {
         if (err instanceof Error && /→ 404\b/.test(err.message)) continue;

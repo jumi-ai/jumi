@@ -1,6 +1,7 @@
 import { readCiLatch } from "./ci.ts";
 import { recordCiRefreshes, splitCiRefreshBudget } from "./ci_refresh.ts";
 import type { FollowUpResult } from "./followup.ts";
+import { isIgnoreConflictsSkipReason } from "./ignore_conflicts.ts";
 import type { Pull } from "./ports.ts";
 import type { SkipLatchKey, SkipLatchStore } from "./skip_latches.ts";
 import { errorMessage } from "./util/error.ts";
@@ -65,7 +66,13 @@ export async function maybeRunCiRefreshBeforeWorker(deps: {
   const refreshBaseSha = (deps.pr.base.sha ?? "").trim();
   const refreshChecks = deps.ci.unhandled;
   if (!refreshBaseSha || refreshChecks.length === 0) return undefined;
-  if (deps.leftToAuthor || deps.snapshotMergeable === false) return undefined;
+  if (deps.snapshotMergeable === false) return undefined;
+  // A PR left to its author still refreshes, but clean-only: a clean
+  // default-branch merge pushes with the same budget, sticky and log line;
+  // a conflicting merge pushes nothing and falls through to today's
+  // behavior. The merge-only run re-resolves left-to-author fail-closed,
+  // so an unresolvable commit lookup stays clean-only there too.
+  const cleanOnly = deps.leftToAuthor;
   try {
     const ciLatchState = await readCiLatch(deps.latches, deps.latchKey);
     const { toRefresh } = splitCiRefreshBudget(ciLatchState, refreshBaseSha, refreshChecks);
@@ -80,9 +87,17 @@ export async function maybeRunCiRefreshBeforeWorker(deps: {
         now: deps.now,
         forgetClaim: deps.forgetClaim,
         effectiveTrustedUpFront: deps.effectiveTrustedUpFront,
+        ...(cleanOnly ? { cleanOnly: true as const } : {}),
       },
       deps.claimed
     );
+    if (
+      cleanOnly &&
+      mergeOnlyResult.status === "skipped" &&
+      isIgnoreConflictsSkipReason((mergeOnlyResult as { reason?: string }).reason)
+    ) {
+      return undefined;
+    }
     if (mergeOnlyResult.status === "pushed") {
       await recordCiRefreshes({
         home: deps.home,
