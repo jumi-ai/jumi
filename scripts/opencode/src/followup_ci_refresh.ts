@@ -91,8 +91,12 @@ export async function maybeRunCiRefreshBeforeWorker(deps: {
       },
       deps.claimed
     );
+    // A clean-only conflict records the left-to-author skip and falls
+    // through to today's behavior. Checked unconditionally (not just when
+    // flagged clean-only): the merge-only run re-resolves left-to-author
+    // fail-closed, so it can upgrade to clean-only even when the enqueue
+    // lookup said otherwise. Only the clean-only path produces this reason.
     if (
-      cleanOnly &&
       mergeOnlyResult.status === "skipped" &&
       isIgnoreConflictsSkipReason((mergeOnlyResult as { reason?: string }).reason)
     ) {
