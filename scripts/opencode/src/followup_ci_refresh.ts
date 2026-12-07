@@ -69,8 +69,10 @@ export async function maybeRunCiRefreshBeforeWorker(deps: {
   if (deps.snapshotMergeable === false) return undefined;
   // A PR left to its author still refreshes, but clean-only: a clean
   // default-branch merge pushes with the same budget, sticky and log line;
-  // a conflicting merge pushes nothing and falls through to today's
-  // behavior. The merge-only run re-resolves left-to-author fail-closed,
+  // a conflicting merge pushes nothing and stays skipped with the
+  // left-to-author reason (a CI wake bypasses the pre-run left-to-author
+  // skip, so falling through would start a full worker run with the engine).
+  // The merge-only run re-resolves left-to-author fail-closed,
   // so an unresolvable commit lookup stays clean-only there too.
   const cleanOnly = deps.leftToAuthor;
   try {
@@ -91,16 +93,18 @@ export async function maybeRunCiRefreshBeforeWorker(deps: {
       },
       deps.claimed
     );
-    // A clean-only conflict records the left-to-author skip and falls
-    // through to today's behavior. Checked unconditionally (not just when
-    // flagged clean-only): the merge-only run re-resolves left-to-author
-    // fail-closed, so it can upgrade to clean-only even when the enqueue
-    // lookup said otherwise. Only the clean-only path produces this reason.
+    // A clean-only conflict stays skipped with the left-to-author reason.
+    // Checked unconditionally (not just when flagged clean-only): the
+    // merge-only run re-resolves left-to-author fail-closed, so it can
+    // upgrade to clean-only even when the enqueue lookup said otherwise.
+    // Only the clean-only path produces this reason. Returning the skip
+    // (instead of falling through) keeps the CI wake from starting a full
+    // worker run, which bypasses the left-to-author skip for ciWake.
     if (
       mergeOnlyResult.status === "skipped" &&
       isIgnoreConflictsSkipReason((mergeOnlyResult as { reason?: string }).reason)
     ) {
-      return undefined;
+      return mergeOnlyResult;
     }
     if (mergeOnlyResult.status === "pushed") {
       await recordCiRefreshes({

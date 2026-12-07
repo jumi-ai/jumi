@@ -259,6 +259,44 @@ describe("needsCleanOnlyMerge fail-closed guard", () => {
     });
     expect(needs).toBe(false);
   });
+
+  test("unlabelled PR with an unreadable authors list needs no clean-only", async () => {
+    const repo = makeRepo();
+    const pr = makePR({
+      number: 50,
+      user: makeUser({ login: "renovate" }),
+      labels: [],
+      head: { label: "kirmanak:renovate/all", ref: "renovate/all", sha: "headsha", repo, repo_id: repo.id },
+      base: { label: "kirmanak:main", ref: "main", sha: "basesha", repo, repo_id: repo.id },
+    });
+    const api = makeIssueApi({
+      listPullCommits: async () => [],
+      getRepoFile: async () => {
+        throw new Error("settings boom");
+      },
+      getRepo: async () => ({ default_branch: "main" }),
+    });
+    const needs = await needsCleanOnlyMerge(api as never, "kirmanak", "demo", pr as never, {
+      botUsername: "jumi",
+      defaultBranch: "main",
+    });
+    expect(needs).toBe(false);
+  });
+
+  test("labelled PR with an unreadable authors list stays clean-only", async () => {
+    const api = makeIssueApi({
+      listPullCommits: async () => [],
+      getRepoFile: async () => {
+        throw new Error("settings boom");
+      },
+      getRepo: async () => ({ default_branch: "main" }),
+    });
+    const needs = await needsCleanOnlyMerge(api as never, "kirmanak", "demo", labelledPr() as never, {
+      botUsername: "jumi",
+      defaultBranch: "main",
+    });
+    expect(needs).toBe(true);
+  });
 });
 
 describe("CI refresh with left-to-author PRs", () => {
@@ -351,7 +389,7 @@ describe("CI refresh with left-to-author PRs", () => {
     });
   });
 
-  test("labelled conflicting merge pushes nothing and falls through (real refresh fn)", async () => {
+  test("labelled conflicting merge pushes nothing and stays skipped (real refresh fn)", async () => {
     await withDirs(async (home) => {
       const store = memorySkipLatchesFor(home);
       let engineCalls = 0;
@@ -384,7 +422,10 @@ describe("CI refresh with left-to-author PRs", () => {
         return { status: "skipped", reason: "conflicted, left to author (label `ignore-conflicts`)" };
       });
       const result = await maybeRunCiRefreshBeforeWorker(deps);
-      expect(result).toBeUndefined();
+      expect(result?.status).toBe("skipped");
+      expect(String((result as { reason?: unknown } | undefined)?.reason ?? "")).toContain(
+        "conflicted, left to author"
+      );
       expect(engineCalls).toBe(0);
       expect(regenCalls).toBe(0);
     });

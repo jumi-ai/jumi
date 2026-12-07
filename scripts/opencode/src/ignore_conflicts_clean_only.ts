@@ -11,9 +11,10 @@ import type { PullCommit } from "./ports.ts";
  * (CI refresh and shared-waiter wake). Returns true when the PR is labelled
  * with `ignore-conflicts` or listed in `ignore_conflicts_authors` and Jumi
  * has not committed to it. Unlike `isLeftToAuthor`, an unresolvable commit
- * lookup (missing API or a thrown error) and an unreadable authors list both
- * resolve to true, so a labelled PR never falls back to a full conflict
- * merge. Unlabelled, unlisted PRs return false.
+ * lookup (missing API or a thrown error) resolves to true, so a labelled PR
+ * never falls back to a full conflict merge. An unreadable authors list only
+ * forces clean-only for labelled PRs (via the fail-closed commit check
+ * below); unlabelled, unlisted PRs return false.
  *
  * Split out of `ignore_conflicts.ts` to keep the file-size ratchet green;
  * the logic is unchanged.
@@ -53,7 +54,10 @@ export async function needsCleanOnlyMerge(
   let authors = opts.ignoreConflictsAuthors;
   if (authors === undefined && typeof opts.defaultBranch === "string" && opts.defaultBranch.trim()) {
     authors = await loadIgnoreConflictsAuthors(api, owner, repo, opts.defaultBranch, logger);
-    if (authors === undefined) return true;
+    // An unreadable authors list cannot prove an unlabelled PR is listed:
+    // fail open to full behavior. A labelled PR still falls through to the
+    // fail-closed commit check below, so it never gets a full conflict merge.
+    if (authors === undefined && !labeled) return false;
   }
   const authorLogin = opts.prAuthor ?? pr.user?.login;
   const authorListed = isIgnoreConflictsAuthor(authorLogin, authors);
