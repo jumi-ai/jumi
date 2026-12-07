@@ -1824,33 +1824,20 @@ async function runMergeOnlyFollowUp(
       // change between enqueue and run. A labelled or author-listed PR
       // whose commit lookup cannot be resolved merges clean-only and never
       // falls back to a full conflict merge.
-      let cleanOnly = Boolean(
-        (ctx as { cleanOnly?: boolean }).cleanOnly || (opts.job as { cleanOnly?: boolean }).cleanOnly
-      );
-      try {
-        const { needsCleanOnlyMerge } = await import("./ignore_conflicts.ts");
-        cleanOnly = await needsCleanOnlyMerge(
-          opts.api as never,
-          owner,
-          repo,
-          pr,
-          {
-            botUsername: opts.botUsername,
-            ignoreConflictsLabel: (opts as { ignoreConflictsLabel?: string }).ignoreConflictsLabel,
-            defaultBranch: opts.job.defaultBranch,
-          },
-          log
-        );
-      } catch {
-        try {
-          const { hasIgnoreConflictsLabel } = await import("./ignore_conflicts.ts");
-          if (hasIgnoreConflictsLabel(pr, (opts as { ignoreConflictsLabel?: string }).ignoreConflictsLabel)) {
-            cleanOnly = true;
-          }
-        } catch {
-          cleanOnly = true;
-        }
-      }
+      const { cleanOnlyConflictSkipReason, resolveMergeOnlyCleanOnly } = await import("./followup_clean_only.ts");
+      const cleanOnly = await resolveMergeOnlyCleanOnly({
+        api: opts.api as never,
+        owner,
+        repo,
+        pr,
+        botUsername: opts.botUsername,
+        ignoreConflictsLabel: (opts as { ignoreConflictsLabel?: string }).ignoreConflictsLabel,
+        defaultBranch: opts.job.defaultBranch,
+        flaggedCleanOnly: Boolean(
+          (ctx as { cleanOnly?: boolean }).cleanOnly || (opts.job as { cleanOnly?: boolean }).cleanOnly
+        ),
+        log,
+      });
       const { mergeDefaultIntoWorktree } = await import("./conflict.ts");
       const { resolveEngine } = await import("./engine.ts");
       const { registeredEngine } = await import("./engine_dispatch.ts");
@@ -1879,26 +1866,15 @@ async function runMergeOnlyFollowUp(
         ...(cleanOnly ? { cleanOnly: true as const } : {}),
       });
       if (mergeResult.status === "conflicted") {
-        const {
-          normalizeIgnoreConflictsLabel,
-          hasIgnoreConflictsLabel: hasLabelForReason,
-          isIgnoreConflictsAuthor: isAuthorForReason,
-          ignoreConflictsReason: reasonForLabel,
-          leaveConflictsAuthorReason: reasonForAuthor,
-          loadIgnoreConflictsAuthors: loadAuthorsForReason,
-        } = await import("./ignore_conflicts.ts");
-        const reasonLabel = normalizeIgnoreConflictsLabel(
-          (opts as { ignoreConflictsLabel?: string }).ignoreConflictsLabel
-        );
-        let leftReason = reasonForLabel(reasonLabel);
-        try {
-          const authors = await loadAuthorsForReason(opts.api as never, owner, repo, opts.job.defaultBranch, log);
-          if (!hasLabelForReason(pr, reasonLabel) && isAuthorForReason(pr.user?.login, authors)) {
-            leftReason = reasonForAuthor(pr.user?.login);
-          }
-        } catch {
-          // Fail-open to the label reason; the prefix still records the skip.
-        }
+        const leftReason = await cleanOnlyConflictSkipReason({
+          api: opts.api as never,
+          owner,
+          repo,
+          pr,
+          ignoreConflictsLabel: (opts as { ignoreConflictsLabel?: string }).ignoreConflictsLabel,
+          defaultBranch: opts.job.defaultBranch,
+          log,
+        });
         await runtime.destroyRuntimeWorkspace(loop, { pushLanded: false, logger: log });
         return { status: "skipped", reason: leftReason };
       }

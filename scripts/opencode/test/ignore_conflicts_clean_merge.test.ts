@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { mergeDefaultIntoWorktree } from "../src/conflict.ts";
 import { maybeRunCiRefreshBeforeWorker } from "../src/followup_ci_refresh.ts";
-import { hasIgnoreConflictsLabel, needsCleanOnlyMerge } from "../src/ignore_conflicts.ts";
+import { hasIgnoreConflictsLabel } from "../src/ignore_conflicts.ts";
+import { needsCleanOnlyMerge } from "../src/ignore_conflicts_clean_only.ts";
 import { shouldEnqueueSharedWaiterMerges } from "../src/push_webhook.ts";
 import { standingPodRuntime } from "../src/runtime.ts";
 import { memorySkipLatchesFor } from "../src/skip_latches.ts";

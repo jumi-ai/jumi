@@ -8,9 +8,9 @@ import {
   isLeftToAuthor,
   leaveConflictsAuthorReason,
   loadIgnoreConflictsAuthors,
-  needsCleanOnlyMerge,
   normalizeIgnoreConflictsLabel,
 } from "./ignore_conflicts.ts";
+import { needsCleanOnlyMerge } from "./ignore_conflicts_clean_only.ts";
 import type { Pull } from "./ports.ts";
 import type { GiteaPushPayload, IssueJob } from "./types.ts";
 import { errorMessage } from "./util/error.ts";
