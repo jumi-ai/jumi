@@ -274,7 +274,14 @@ describe("needsCleanOnlyMerge fail-closed guard", () => {
       getRepoFile: async () => {
         throw new Error("settings boom");
       },
-      getRepo: async () => ({ default_branch: "main" }),
+      getRepo: async () => ({
+        name: "demo",
+        full_name: "kirmanak/demo",
+        html_url: "https://gitea.kirmanak.stream/kirmanak/demo",
+        clone_url: "https://gitea.kirmanak.stream/kirmanak/demo.git",
+        default_branch: "main",
+        owner: { login: "kirmanak" },
+      }),
     });
     const needs = await needsCleanOnlyMerge(api as never, "kirmanak", "demo", pr as never, {
       botUsername: "jumi",
@@ -289,7 +296,14 @@ describe("needsCleanOnlyMerge fail-closed guard", () => {
       getRepoFile: async () => {
         throw new Error("settings boom");
       },
-      getRepo: async () => ({ default_branch: "main" }),
+      getRepo: async () => ({
+        name: "demo",
+        full_name: "kirmanak/demo",
+        html_url: "https://gitea.kirmanak.stream/kirmanak/demo",
+        clone_url: "https://gitea.kirmanak.stream/kirmanak/demo.git",
+        default_branch: "main",
+        owner: { login: "kirmanak" },
+      }),
     });
     const needs = await needsCleanOnlyMerge(api as never, "kirmanak", "demo", labelledPr() as never, {
       botUsername: "jumi",
