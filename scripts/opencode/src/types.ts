@@ -230,6 +230,13 @@ export interface IssueJob {
   strictRefresh?: boolean;
   /** Base tip seen when a strict-refresh job was enqueued (dedupe/debug). */
   strictBaseSha?: string;
+  /**
+   * Clean-only merge: merge the default branch only when it applies
+   * cleanly (CI refresh and shared-waiter wake for `ignore-conflicts` PRs
+   * Jumi has not committed to). A conflicting merge pushes nothing and
+   * records the left-to-author skip instead of running the engine.
+   */
+  cleanOnly?: boolean;
   /** Login that authored the issue text, when the forge payload carried it. */
   issueAuthor?: string;
   /** Raw forge permission of the issue author at pickup time, lowercased. */

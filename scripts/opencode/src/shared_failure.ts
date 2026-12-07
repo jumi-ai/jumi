@@ -100,6 +100,7 @@ export function buildWaiterMergeJobs(opts: {
   cloneUrl: string;
   waiters: SharedWaiterMergeTarget[];
   sender: string;
+  cleanOnly?: boolean;
 }): Array<Omit<import("./types.ts").IssueJob, "delivery" | "receivedAt"> & { mergeOnly: true; mode: "follow-up" }> {
   return opts.waiters.map((waiter) => ({
     owner: opts.owner,
@@ -117,5 +118,6 @@ export function buildWaiterMergeJobs(opts: {
     headSha: waiter.headSha,
     trigger: { event: "push", sender: opts.sender },
     mergeOnly: true as const,
+    ...(opts.cleanOnly ? { cleanOnly: true as const } : {}),
   }));
 }

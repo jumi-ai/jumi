@@ -75,6 +75,7 @@ import { createPiSessionDepsForRoute, piChainForJob, piScopeForRepo } from "./pi
 import { buildPiWorkerTaskBlock, stagePiWorkerTaskFile } from "./pi_task_brief.ts";
 import { type PiWorkerCheckout, preparePiWorkerCheckout } from "./pi_worker_checkout.ts";
 import { disclosePiReviewVerdict, orderPiWorkerRoutesForJob, resolvePiReviewRoutesForJob } from "./pi_writer_review.ts";
+import { REVIEW_RUBRIC } from "./prompt.ts";
 import {
   checkoutPullRequestWorkspace,
   createReviewWorkspace,
@@ -426,7 +427,12 @@ export interface PiReviewJobOptions {
   forgeKind?: ForgeKind;
 }
 
-function piReviewPrompt(pr: Pull, headSha: string, files: readonly { filename: string }[], noCiNote?: string): string {
+export function piReviewPrompt(
+  pr: Pull,
+  headSha: string,
+  files: readonly { filename: string }[],
+  noCiNote?: string
+): string {
   const names = files.map((file) => file.filename).slice(0, 200);
   return (
     `Review pull request #${pr.number} "${pr.title}" at head ${headSha}.\n` +
@@ -435,7 +441,8 @@ function piReviewPrompt(pr: Pull, headSha: string, files: readonly { filename: s
     `Changed files (${names.length}):\n${names.join("\n")}\n` +
     (noCiNote ? `${noCiNote}\n` : "") +
     `Record one finding per issue through jumi_add_finding (path must be a changed file, line in the diff hunks) ` +
-    `and exactly one verdict through jumi_set_verdict. Do not write files to record the verdict.`
+    `and exactly one verdict through jumi_set_verdict. Do not write files to record the verdict.\n` +
+    `<review-rubric>\n${REVIEW_RUBRIC}\n</review-rubric>`
   );
 }
 
