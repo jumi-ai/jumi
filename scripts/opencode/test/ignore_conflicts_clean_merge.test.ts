@@ -260,7 +260,7 @@ describe("needsCleanOnlyMerge fail-closed guard", () => {
     expect(needs).toBe(false);
   });
 
-  test("unlabelled PR with an unreadable authors list needs no clean-only", async () => {
+  test("unlabelled PR with an unreadable authors list stays clean-only (fail closed)", async () => {
     const repo = makeRepo();
     const pr = makePR({
       number: 50,
@@ -287,7 +287,7 @@ describe("needsCleanOnlyMerge fail-closed guard", () => {
       botUsername: "jumi",
       defaultBranch: "main",
     });
-    expect(needs).toBe(false);
+    expect(needs).toBe(true);
   });
 
   test("labelled PR with an unreadable authors list stays clean-only", async () => {

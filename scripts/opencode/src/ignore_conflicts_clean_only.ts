@@ -12,9 +12,10 @@ import type { PullCommit } from "./ports.ts";
  * with `ignore-conflicts` or listed in `ignore_conflicts_authors` and Jumi
  * has not committed to it. Unlike `isLeftToAuthor`, an unresolvable commit
  * lookup (missing API or a thrown error) resolves to true, so a labelled PR
- * never falls back to a full conflict merge. An unreadable authors list only
- * forces clean-only for labelled PRs (via the fail-closed commit check
- * below); unlabelled, unlisted PRs return false.
+ * never falls back to a full conflict merge. An unreadable authors list
+ * forces clean-only (matching `isLeftToAuthor` and the waiter enqueue
+ * path): a lookup error stays distinct from an empty list, so an
+ * author-listed waiter never downgrades to a full conflict merge.
  *
  * Split out of `ignore_conflicts.ts` to keep the file-size ratchet green;
  * the logic is unchanged.
@@ -54,10 +55,10 @@ export async function needsCleanOnlyMerge(
   let authors = opts.ignoreConflictsAuthors;
   if (authors === undefined && typeof opts.defaultBranch === "string" && opts.defaultBranch.trim()) {
     authors = await loadIgnoreConflictsAuthors(api, owner, repo, opts.defaultBranch, logger);
-    // An unreadable authors list cannot prove an unlabelled PR is listed:
-    // fail open to full behavior. A labelled PR still falls through to the
-    // fail-closed commit check below, so it never gets a full conflict merge.
-    if (authors === undefined && !labeled) return false;
+    // An unreadable authors list cannot prove an unlabelled PR is unlisted:
+    // fail closed to clean-only, matching `isLeftToAuthor` and the waiter
+    // enqueue path. A lookup error stays distinct from an empty list.
+    if (authors === undefined) return true;
   }
   const authorLogin = opts.prAuthor ?? pr.user?.login;
   const authorListed = isIgnoreConflictsAuthor(authorLogin, authors);
