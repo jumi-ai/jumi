@@ -1615,9 +1615,7 @@ export async function implementIssue(
     }
     const enriched = enrichDependencyReadError(err, { owner, repo, operation: "listOpenPulls" });
     const reason = dependencyReadFailureReason(owner, repo, issueNumber, enriched);
-    await upsertWorkerComment(opts.api, owner, repo, issueNumber, opts.botUsername, reason).catch(
-      () => undefined
-    );
+    await upsertWorkerComment(opts.api, owner, repo, issueNumber, opts.botUsername, reason).catch(() => undefined);
     await forgetClaim();
     await deleteCheckpointForIssueViaForge(opts.api, owner, repo, issueNumber, { log });
     return { status: "skipped", reason };
