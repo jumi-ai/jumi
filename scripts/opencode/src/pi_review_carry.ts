@@ -60,6 +60,8 @@ export async function evaluatePiCarry(opts: {
   ci: PiCarryCi;
   botUsername: string;
   giteaUrl: string;
+  webhookSecret?: string;
+  forgeIdentity?: string;
   git?: GitRunner;
   log?: (message: string) => void;
 }): Promise<PiCarryEvaluation | undefined> {
@@ -116,7 +118,8 @@ export async function evaluatePiCarry(opts: {
   }
   const marker = `<!-- jumi-review:${opts.owner}/${opts.repo}#${opts.prNumber} -->`;
   const trust: ReviewTrustCtx = {
-    forgeIdentity: defaultForgeIdentity(opts.giteaUrl, opts.botUsername),
+    ...(opts.webhookSecret ? { webhookSecret: opts.webhookSecret } : {}),
+    forgeIdentity: opts.forgeIdentity ?? defaultForgeIdentity(opts.giteaUrl, opts.botUsername),
     owner: opts.owner,
     repo: opts.repo,
     prNumber: opts.prNumber,

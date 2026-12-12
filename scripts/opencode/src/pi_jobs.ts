@@ -726,6 +726,8 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
       },
       botUsername: opts.config.botUsername,
       giteaUrl: opts.config.giteaUrl,
+      ...(opts.webhookSecret ? { webhookSecret: opts.webhookSecret } : {}),
+      ...(opts.forgeIdentity ? { forgeIdentity: opts.forgeIdentity } : {}),
       log,
     }).catch((err) => {
       log(`pi carry unavailable: ${errorMessage(err)}`);
