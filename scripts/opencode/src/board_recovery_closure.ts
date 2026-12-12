@@ -840,3 +840,45 @@ export async function handleRecoveryReopen(sits: unknown, owner: string, repo: s
     // Best-effort.
   }
 }
+
+/** Open-state-gated pull reopen: `synchronize` clears only when the payload says open. */
+export function isRecoveryPullReopen(action: string | undefined, state: string | undefined): boolean {
+  if (action === "opened" || action === "reopened" || action === "ready_for_review") return true;
+  return (action === "synchronize" || action === "synchronized") && state === "open";
+}
+
+/** Best-effort webhook reopen: split `owner/repo` and lift suppression. Never throws. */
+export async function clearRecoveryReopenBestEffort(sits: unknown, fullName: string, number: number): Promise<void> {
+  try {
+    const [owner, repo] = String(fullName ?? "").split("/");
+    if (!owner || !repo) return;
+    await handleRecoveryReopen(sits, owner, repo, number);
+  } catch {
+    // Best-effort marker clear only.
+  }
+}
+
+/** Best-effort webhook close: split `owner/repo` and record closure. Never throws. */
+export async function markRecoveryIssueClosedBestEffort(
+  sits: unknown,
+  api:
+    | {
+        getIssue?: (
+          owner: string,
+          repo: string,
+          number: number
+        ) => Promise<{ number?: unknown; state?: unknown } | null | undefined>;
+      }
+    | undefined,
+  fullName: string,
+  number: number,
+  logger?: (message: string) => void
+): Promise<void> {
+  try {
+    const [owner, repo] = String(fullName ?? "").split("/");
+    if (!owner || !repo) return;
+    await maybeMarkIssueClosed(sits, api, owner, repo, number, logger).catch(() => undefined);
+  } catch {
+    // Best-effort marker only.
+  }
+}
