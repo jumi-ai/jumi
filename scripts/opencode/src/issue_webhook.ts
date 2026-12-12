@@ -6,7 +6,7 @@ import type { GiteaIssuePayload, GiteaPRPayload, IssueJob } from "./types.ts";
 import { errorMessage } from "./util/error.ts";
 import { isObjectLike } from "./util/object.ts";
 import type { WebhookPolicy } from "./webhook.ts";
-import { assertRepositoryPolicy } from "./webhook.ts";
+import { assertRepositoryPolicy, canonicalRepoFullName, isDeniedRepoFullName } from "./webhook.ts";
 
 const ENQUEUE_ACTIONS = new Set(["assigned", "opened", "reopened"]);
 
@@ -138,6 +138,17 @@ export async function enqueueEligibleBlockedIssue(
   row: Pick<LinkedIssue, "owner" | "repo" | "number">,
   opts: BlockEligibilityContext
 ): Promise<Omit<IssueJob, "delivery" | "receivedAt"> | undefined> {
+  // Same-scope gate before touching the discovered target: denied or
+  // malformed dependency identities never cost a forge read.
+  {
+    const fullName = `${row.owner}/${row.repo}`;
+    if (!canonicalRepoFullName(fullName)) return undefined;
+    const deniedList =
+      (opts.policy as { deniedRepos?: readonly string[] }).deniedRepos ??
+      (opts.policy as { giteaDeniedRepos?: readonly string[] }).giteaDeniedRepos ??
+      [];
+    if (isDeniedRepoFullName(fullName, deniedList)) return undefined;
+  }
   let issue: Task;
   try {
     issue = await opts.api.getIssue(row.owner, row.repo, row.number);
