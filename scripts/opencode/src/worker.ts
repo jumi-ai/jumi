@@ -1202,6 +1202,7 @@ export async function processWorkerTick(
               verifyEnabled: effectiveConfig.verifyEnabled,
               verifyTimeoutMaxMs: effectiveConfig.verifyTimeoutMaxMs,
               verifyAttemptsMax: effectiveConfig.verifyAttemptsMax,
+              setupTimeoutMaxMs: effectiveConfig.setupTimeoutMaxMs,
               deployment: extras.piDeployment ?? pi.loadPiDeployment(),
               prevError: row.error,
               save: (persisted) => store.saveResult(rowId, leasedBy, persisted),
