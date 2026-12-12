@@ -13,7 +13,7 @@ import { errorMessage } from "./util/error.ts";
 import { loginEquals } from "./util/login.ts";
 import { isObjectLike } from "./util/object.ts";
 import type { WebhookPolicy } from "./webhook.ts";
-import { assertRepositoryPolicy } from "./webhook.ts";
+import { assertRepositoryPolicy, isSameRepoHead, isSameRepoOnlyPolicy } from "./webhook.ts";
 
 export type FollowUpWebhookPolicy = WebhookPolicy &
   PickupPolicy & {
@@ -173,6 +173,15 @@ export function followUpSkipReason(
       ? ((policy ?? { botUsername }) as PickupPolicy)
       : { botUsername, isPickedUp: (target) => hasLabel(target, rawPickupLabel) };
   const pickupLabel = rawPickupLabel;
+  // Opt-in same-repo-only: missing, foreign, or conflicting heads cannot authorize work.
+  // Ordinary issue implementation (no PR head) is unaffected; PR paths resolve via
+  // the authoritative PR before calling here when available.
+  {
+    const sameOnly =
+      (policy as unknown as WebhookPolicy | undefined) !== undefined &&
+      isSameRepoOnlyPolicy(policy as unknown as WebhookPolicy);
+    if (sameOnly && !isSameRepoHead(pr.head?.repo?.full_name, owner, repo)) return "fork pull request";
+  }
   if (pr.state !== "open" || pr.merged) return "pull request not open";
   if (isWipOrDraft(pr)) return "draft or WIP pull request";
   if (pr.head?.repo && pr.head.repo.full_name !== `${owner}/${repo}`) return "fork pull request";

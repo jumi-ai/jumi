@@ -12,19 +12,31 @@ import {
 } from "./ignore_conflicts.ts";
 import { needsCleanOnlyMerge } from "./ignore_conflicts_clean_only.ts";
 import type { Pull } from "./ports.ts";
+import {
+  isPiCleanSkipEnabled,
+  type PushCleanSkipJob,
+  resolvePushCleanSkipReader,
+  shouldSkipCleanPushConflict,
+} from "./push_conflict_clean_skip.ts";
 import type { GiteaPushPayload, IssueJob } from "./types.ts";
 import { errorMessage } from "./util/error.ts";
 import { isObjectLike } from "./util/object.ts";
 import type { WebhookPolicy } from "./webhook.ts";
-import { assertRepositoryPolicy } from "./webhook.ts";
+import { assertRepositoryPolicy, isSameRepoHead, isSameRepoOnlyPolicy } from "./webhook.ts";
 
 export type PushWebhookPolicy = WebhookPolicy &
   PickupPolicy & {
     ignoreConflictsLabel?: string;
+    harnessMode?: string;
   };
 
 export type PushConflictApi = Pick<IssueApi, "listOpenPulls" | "getIssue" | "getRepo"> &
-  Partial<Pick<IssueApi, "listPullCommits" | "getRepoFile">>;
+  Partial<Pick<IssueApi, "getPR" | "listPullCommits" | "getRepoFile">>;
+
+export type PushConflictFilterOpts = {
+  delivery?: string;
+  harnessMode?: string;
+};
 
 export type PushWebhookDecision =
   | { type: "enqueue"; jobs: Omit<IssueJob, "delivery" | "receivedAt">[] }
@@ -60,7 +72,8 @@ export async function shouldEnqueuePushConflicts(
   payload: GiteaPushPayload,
   policy: PushWebhookPolicy,
   api: PushConflictApi,
-  logger?: (message: string) => void
+  logger?: (message: string) => void,
+  filterOpts?: PushConflictFilterOpts
 ): Promise<PushWebhookDecision> {
   const defaultRef = `refs/heads/${payload.repository.default_branch}`;
   if (!payload.ref.startsWith("refs/heads/")) {
@@ -150,7 +163,32 @@ export async function shouldEnqueuePushConflicts(
     return { left, viaAuthor: left && viaAuthor };
   }
 
+  // Pi clean-skip (issue #1213): one fresh PR detail read per candidate;
+  // helpers live in `push_conflict_clean_skip.ts` for the file-size ratchet.
+  const candidateDelivery = filterOpts?.delivery;
+  const piEnabled = isPiCleanSkipEnabled(policy.harnessMode, filterOpts?.harnessMode);
+  const cleanSkipReader = resolvePushCleanSkipReader(api as { getPR?: unknown });
+
+  function shouldSkipClean(pr: Pull, job: PushCleanSkipJob): Promise<boolean> {
+    // Off-target PRs cost zero detail reads: the skip requires the pushed
+    // default branch as target, so admission applies without a lookup.
+    if (pr.base?.ref !== payload.repository.default_branch) return Promise.resolve(false);
+    return shouldSkipCleanPushConflict({
+      reader: cleanSkipReader,
+      piEnabled,
+      owner,
+      repo,
+      pr,
+      job,
+      defaultBranch: payload.repository.default_branch,
+      pushTip: payload.after,
+      delivery: candidateDelivery,
+      logger,
+    });
+  }
+
   for (const pr of pulls) {
+    if (isSameRepoOnlyPolicy(policy) && !isSameRepoHead(pr.head?.repo?.full_name, owner, repo)) continue;
     if (isAssignedForeignPR(pr, owner, repo, policy.botUsername, policy)) {
       const { left, viaAuthor } = await leftToAuthor(pr);
       if (left) {
@@ -158,7 +196,7 @@ export async function shouldEnqueuePushConflicts(
         if (viaAuthor) ignoredAuthor = pr.user?.login;
         continue;
       }
-      jobs.push({
+      const job: Omit<IssueJob, "delivery" | "receivedAt"> & { headSha: string } = {
         owner,
         repo,
         issueNumber: pr.number,
@@ -173,7 +211,9 @@ export async function shouldEnqueuePushConflicts(
         prNumber: pr.number,
         headSha: pr.head.sha,
         trigger: { event: "push", sender },
-      });
+      };
+      if (await shouldSkipClean(pr, job)) continue;
+      jobs.push(job);
       continue;
     }
     if (!isInScopeJumiPR(pr, owner, repo, policy.botUsername)) continue;
@@ -188,7 +228,7 @@ export async function shouldEnqueuePushConflicts(
         if (viaAuthor) ignoredAuthor = pr.user?.login;
         continue;
       }
-      jobs.push({
+      const jumiJob: Omit<IssueJob, "delivery" | "receivedAt"> & { headSha: string } = {
         owner,
         repo,
         issueNumber,
@@ -203,7 +243,9 @@ export async function shouldEnqueuePushConflicts(
         prNumber: pr.number,
         headSha: pr.head.sha,
         trigger: { event: "push", sender },
-      });
+      };
+      if (await shouldSkipClean(pr, jumiJob)) continue;
+      jobs.push(jumiJob);
     } catch (err) {
       if (err instanceof Error && /→ 404\b/.test(err.message)) continue;
       throw err;

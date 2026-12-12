@@ -16,6 +16,12 @@ import {
   shouldEnqueuePullAssign,
   shouldEnqueuePullRejectedFollowUpWithTrust,
 } from "./followup_webhook.ts";
+import {
+  decideEventRepoAdmission,
+  decideSameRepoOnlyForEvent,
+  deniedReposFor,
+  isSameRepoOnlyPolicy,
+} from "./gitea_admission.ts";
 import { extractClosingIssueNumbers, type IssueApi, upsertWorkerComment } from "./gitea_issues.ts";
 import { settleHeldCancelThroughGate } from "./hold_cancel.ts";
 import {
@@ -52,6 +58,7 @@ export type WorkerWebhookPolicy = WebhookPolicy & {
   automergeRepos?: readonly string[];
   automergeEnabled?: boolean;
   forgeKind?: string;
+  harnessMode?: string;
 };
 
 function sameTrustedList(a: readonly string[] | undefined, b: readonly string[] | undefined): boolean {
@@ -542,6 +549,34 @@ export async function handleWorkerWebhookEvent(
   const logger = deps.logger ?? ((message: string) => console.log(message));
   const followupDelivery = stableFollowUpDelivery(delivery, rawBody, event ?? eventType ?? "webhook", opts);
   if (event === "ping" || eventType === "ping") return json(200, { ok: true });
+  // Gitea admission before any event-specific forge read, ledger op, or follow-up.
+  {
+    const admission = decideEventRepoAdmission(rawBody, deniedReposFor(policy));
+    if (admission.kind === "invalid") {
+      logger(`invalid webhook payload: missing ${admission.field}`);
+      return json(400, { error: "invalid webhook payload" });
+    }
+    if (admission.kind === "denied") {
+      logger(`repository not allowed: ${admission.fullName}`);
+      return skipped("repository not allowed", logger);
+    }
+  }
+  try {
+    const sameRepo = await decideSameRepoOnlyForEvent(rawBody, isSameRepoOnlyPolicy(policy), deps.api, {
+      includeIssueFallback: true,
+    });
+    if (sameRepo.kind === "skip") {
+      logger("skipped fork pull request");
+      return skipped("fork pull request", logger);
+    }
+  } catch (err) {
+    if (isQueueUnavailable(err)) {
+      logger(`queue unavailable: ${errorMessage(err)}`);
+      return json(503, { error: "queue unavailable" });
+    }
+    logger(`skipped fork pull request`);
+    return skipped("fork pull request", logger);
+  }
   // Per-PR auto-merge override labels on a Jumi PR schedule or cancel without
   // enqueueing worker work. GitHub sends labeled/unlabeled; Gitea sends
   // pull_request_label/issue_label with label_updated/label_cleared. The bot's
@@ -1025,7 +1060,7 @@ export async function handleWorkerWebhookEvent(
       return skipped("malformed push payload", logger);
     }
     try {
-      const decision = await shouldEnqueuePushConflicts(payload, policy, deps.api, logger);
+      const decision = await shouldEnqueuePushConflicts(payload, policy, deps.api, logger, { delivery });
       const receivedAt = new Date().toISOString();
       const keys: string[] = [];
       if (decision.type === "enqueue") {

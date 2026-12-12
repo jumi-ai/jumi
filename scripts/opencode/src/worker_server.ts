@@ -146,6 +146,8 @@ export function createWorkerFetchHandler(config: WorkerConfig, deps: WorkerFetch
           giteaUrl: config.giteaUrl,
           allowedOrgs: config.allowedOrgs,
           allowedRepos: config.allowedRepos,
+          deniedRepos: config.deniedRepos ?? [],
+          sameRepoOnly: (config as unknown as { sameRepoOnly?: boolean }).sameRepoOnly ?? false,
           botUsername: config.botUsername,
           followupIgnoreLogins: config.followupIgnoreLogins,
           trustedSenderLogins: config.trustedSenderLogins,

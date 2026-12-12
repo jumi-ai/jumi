@@ -1,10 +1,27 @@
+import {
+  canonicalRepoFullName,
+  deniedReposFor,
+  isDeniedRepoFullName,
+  isSameRepoHead,
+  isSameRepoOnlyPolicy,
+} from "./gitea_admission.ts";
 import type { GiteaPRPayload, ReviewJob } from "./types.ts";
 import { isObjectLike } from "./util/object.ts";
+
+export { canonicalRepoFullName, isDeniedRepoFullName, isSameRepoHead, isSameRepoOnlyPolicy };
 
 export interface WebhookPolicy {
   giteaUrl: string;
   allowedOrgs: readonly string[];
   allowedRepos: readonly string[];
+  /** Optional deployment-owned exact owner/repo deny list (`GITEA_DENIED_REPOS`). Empty is the default. */
+  deniedRepos?: readonly string[];
+  /** Opt-in same-repo-only PR policy: heads must belong to the admitted base repository. */
+  sameRepoOnly?: boolean;
+}
+
+function isDeniedRepoPolicy(fullName: string, policy: WebhookPolicy): boolean {
+  return isDeniedRepoFullName(fullName, deniedReposFor(policy));
 }
 
 const REVIEW_ACTIONS = new Set(["opened", "reopened", "synchronized", "synchronize"]);
@@ -110,16 +127,24 @@ export function assertRepositoryPolicy(
   repository: { full_name: string; html_url?: string; clone_url?: string },
   policy: WebhookPolicy
 ): { owner: string; repo: string } {
-  const [owner, repo] = repository.full_name.split("/");
-  if (!owner || !repo) throw new Error(`Invalid repository full_name: ${repository.full_name}`);
-  if (!ownerIsAllowed(owner, policy.allowedOrgs)) throw new Error(`Repository owner ${owner} is not allowed`);
+  const canonical = canonicalRepoFullName(repository.full_name);
+  if (!canonical) throw new Error(`Invalid repository full_name: ${repository.full_name}`);
+  const [owner, repo] = repository.full_name.trim().split("/") as [string, string];
+  const trimmedOwner = (owner ?? "").trim();
+  const trimmedRepo = (repo ?? "").trim();
+  if (!trimmedOwner || !trimmedRepo) throw new Error(`Invalid repository full_name: ${repository.full_name}`);
+  if (isDeniedRepoPolicy(repository.full_name, policy)) {
+    throw new Error(`Repository ${repository.full_name} is not allowed`);
+  }
+  if (!ownerIsAllowed(trimmedOwner, policy.allowedOrgs))
+    throw new Error(`Repository owner ${trimmedOwner} is not allowed`);
   if (policy.allowedRepos.length > 0 && !policy.allowedRepos.includes(repository.full_name)) {
     throw new Error(`Repository ${repository.full_name} is not allowed`);
   }
   if (!originMatches(repository.html_url, policy.giteaUrl) && !originMatches(repository.clone_url, policy.giteaUrl)) {
     throw new Error(`Repository ${repository.full_name} does not match configured Gitea origin`);
   }
-  return { owner, repo };
+  return { owner: trimmedOwner, repo: trimmedRepo };
 }
 
 export function validateWebhookPayload(

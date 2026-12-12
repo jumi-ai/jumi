@@ -887,6 +887,18 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
         opts.headSha,
         pr.head.ref
       ).catch(() => null);
+      const piRunner = `pi:${hop.route.name}`;
+      // Durable accepted outcome under current ownership before any verdict
+      // write: recovery reuses this exact markdown/runner/record instead of
+      // re-running inference. The persist must precede publication so an
+      // interrupted POST still leaves a recoverable row.
+      await persistPi({
+        kind: "markdown",
+        markdown: piMarkdownWithNote,
+        runner: piRunner,
+        ...(piExactRecord ? { record: piExactRecord } : { record }),
+        piAttempt: hop.stamp,
+      });
       const published = await publishReviewResult({
         api: opts.api,
         owner: opts.owner,
@@ -900,7 +912,7 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
         ...(opts.config.automergeRepos ? { automergeRepos: opts.config.automergeRepos } : {}),
         ...(opts.config.trustedSenderLogins ? { trustedSenderLogins: opts.config.trustedSenderLogins } : {}),
         resultMarkdown: piMarkdownWithNote,
-        resultRunner: `pi:${hop.route.name}`,
+        resultRunner: piRunner,
         previousFindings: priorContext.previousFindings,
         reviewRound: piReviewRound,
         ...(opts.recordFindings ? { recordFindings: opts.recordFindings } : {}),
@@ -921,14 +933,10 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
         ...(ciPendingOptional && ciPendingOptional.length > 0 ? { ciPendingOptional } : {}),
         ...(escalationBypassCheck ? { escalationBypassCheck } : {}),
         escalationRevokeLatches: skipLatchesFor({ home: opts.config.home }),
+        // Pi Gitea idempotency: an ambiguous review POST must not fall back
+        // to a sticky comment; recovery finishes only missing effects.
+        strictReviewFallback: true,
         logger: log,
-      });
-      await persistPi({
-        kind: "markdown",
-        markdown: piMarkdownWithNote,
-        runner: `pi:${hop.route.name}`,
-        record,
-        piAttempt: hop.stamp,
       });
       return published;
     }
@@ -1051,6 +1059,13 @@ export interface PiWorkerJobOptions {
   reviewQueue?: {
     enqueue(job: ReviewJob): Promise<unknown> | unknown;
   };
+  /**
+   * Durable latch store for the ordinary GitHub follow-up gate and its
+   * handled-marker writes. The worker passes its fenced ledger wrapper so
+   * reads see shared Postgres state and writes honor the lease/generation
+   * fence. Unset keeps the per-HOME memory fallback (tests, local/dev).
+   */
+  skipLatches?: import("./skip_latches.ts").SkipLatchStore;
 }
 
 /** Pi follow-up feedback with the legacy CI evidence attached. */
@@ -1119,7 +1134,7 @@ async function loadPiFollowUpFeedback(
       ...(trigger ? { trigger } : {}),
     };
     const { skipLatchesFor } = await import("./skip_latches.ts");
-    const skipLatches = skipLatchesFor({ home: opts.config.home });
+    const skipLatches = opts.skipLatches ?? skipLatchesFor({ home: opts.config.home });
     const { buildFollowUpSnapshot } = await import("./pr_snapshot.ts");
     const snapshot = await buildFollowUpSnapshot(
       {
@@ -1402,6 +1417,7 @@ export async function runPiWorkerJob(
       feedbackReviewIds: loaded.feedbackReviewIds,
       hasFeedbackWork: gate.hasFeedbackWork,
       liveHeadSha: prepared.pr.head.sha,
+      ...(opts.skipLatches ? { skipLatches: opts.skipLatches } : {}),
     };
     if (gate.skip) {
       log(gate.reason);
@@ -1793,8 +1809,8 @@ export async function runPiWorkerJob(
         result = redResult;
       }
     }
-    await (await import("./pi_followup_gate.ts"))
-      .recordPiFollowUpGateStateIfNeeded(
+    try {
+      await (await import("./pi_followup_gate.ts")).recordPiFollowUpGateStateIfNeeded(
         {
           home: opts.config.home,
           owner: opts.owner,
@@ -1804,10 +1820,15 @@ export async function runPiWorkerJob(
           kind: opts.kind,
           forgeKind: opts.forgeKind,
           status: result.status,
+          ...(opts.skipLatches ? { skipLatches: opts.skipLatches } : {}),
         },
         followUpGateState
-      )
-      .catch(() => undefined);
+      );
+    } catch (err) {
+      const { LatchFenceRejected, LatchFenceUnsupported } = await import("./skip_latches.ts");
+      if (err instanceof LatchFenceRejected || err instanceof LatchFenceUnsupported) throw err;
+      // Fail-open: handled markers are best-effort.
+    }
     await abandonPiWorkerTerminalProvenance(piProvenanceOpts, result, log);
     if ((opts.kind === "follow-up" || opts.kind === "conflict") && opts.prNumber !== undefined) {
       const rawDescription = await resolveWorkerPrBody(store, workdir, log, prSeed);
