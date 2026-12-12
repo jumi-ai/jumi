@@ -102,7 +102,11 @@ import { describeTriedRunnersSuffix } from "./sticky_failure.ts";
 import type { ReviewJob } from "./types.ts";
 import { errorMessage, isAbortError } from "./util/error.ts";
 import {
+  canonicalRepoFullName,
+  isDeniedRepoFullName,
   isReviewWebhookAction,
+  isSameRepoHead,
+  isSameRepoOnlyPolicy,
   parsePullRequestPayload,
   peekWebhookAction,
   validateWebhookPayload,
@@ -548,10 +552,163 @@ export function createFetchHandler(config: ServiceConfig, deps: FetchHandlerDeps
         }
         return response;
       };
+      // Gitea admission before any event-specific forge read, ledger op, or follow-up.
+      // Denied event repositories skip before close/edit reconciliation or the worker router.
+      {
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(new TextDecoder().decode(rawBody));
+        } catch {
+          parsed = undefined;
+        }
+        if (parsed !== undefined && typeof parsed === "object" && parsed !== null) {
+          const repository = (parsed as { repository?: unknown }).repository;
+          if (repository !== undefined) {
+            if (typeof repository !== "object" || repository === null) {
+              logger(`invalid webhook payload: missing repository`);
+              return json(400, { error: "invalid webhook payload" });
+            }
+            const fullName = (repository as { full_name?: unknown }).full_name;
+            if (typeof fullName === "string" && fullName) {
+              if (!canonicalRepoFullName(fullName)) {
+                logger(`invalid webhook payload: missing repository.full_name`);
+                return json(400, { error: "invalid webhook payload" });
+              }
+              if (isDeniedRepoFullName(fullName, config.deniedRepos ?? [])) {
+                logger(`skipped repository not allowed`);
+                return markDurable(json(202, { skipped: "repository not allowed" }));
+              }
+              // Opt-in same-repo-only for direct PR payloads before edit/close reconciliation.
+              if (isSameRepoOnlyPolicy(config as unknown as import("./webhook.ts").WebhookPolicy)) {
+                const pull = (parsed as { pull_request?: unknown }).pull_request;
+                if (pull !== undefined && pull !== null && typeof pull === "object") {
+                  const head = (pull as { head?: unknown }).head;
+                  const headFullName =
+                    head !== null && typeof head === "object" && head !== undefined
+                      ? ((head as { repo?: { full_name?: unknown } | null }).repo?.full_name as unknown)
+                      : undefined;
+                  const [baseOwner, baseRepo] = fullName.trim().split("/");
+                  if (typeof headFullName === "string" && headFullName) {
+                    if (!isSameRepoHead(headFullName, baseOwner?.trim() ?? "", baseRepo?.trim() ?? "")) {
+                      logger(`skipped fork pull request`);
+                      return markDurable(json(202, { skipped: "fork pull request" }));
+                    }
+                  } else {
+                    const prNumber = (pull as { number?: unknown }).number;
+                    if (typeof prNumber === "number" && Number.isFinite(prNumber) && baseOwner && baseRepo) {
+                      const getPR = (
+                        deps.worker?.api as
+                          | { getPR?: (o: string, r: string, n: number) => Promise<unknown> }
+                          | undefined
+                      )?.getPR;
+                      if (typeof getPR === "function") {
+                        try {
+                          const authoritative = (await (
+                            getPR as (
+                              o: string,
+                              r: string,
+                              n: number
+                            ) => Promise<{
+                              head?: { repo?: { full_name?: unknown } | null } | null;
+                            }>
+                          ).call(deps.worker?.api, baseOwner.trim(), baseRepo.trim(), prNumber)) as {
+                            head?: { repo?: { full_name?: unknown } | null } | null;
+                          };
+                          const resolved = authoritative?.head?.repo?.full_name;
+                          if (
+                            typeof resolved !== "string" ||
+                            !isSameRepoHead(resolved, baseOwner.trim(), baseRepo.trim())
+                          ) {
+                            logger(`skipped fork pull request`);
+                            return markDurable(json(202, { skipped: "fork pull request" }));
+                          }
+                        } catch (err) {
+                          if (isQueueUnavailable(err)) {
+                            logger(`queue unavailable: ${errorMessage(err)}`);
+                            return json(503, { error: "queue unavailable" });
+                          }
+                          logger(`skipped fork pull request`);
+                          return markDurable(json(202, { skipped: "fork pull request" }));
+                        }
+                      } else {
+                        logger(`skipped fork pull request`);
+                        return markDurable(json(202, { skipped: "fork pull request" }));
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
       const reviewAction = event === "pull_request" ? peekWebhookAction(rawBody) : undefined;
       if (event === "pull_request" && (!deps.worker || isReviewWebhookAction(reviewAction))) {
         try {
           const payload = parsePullRequestPayload(rawBody);
+          // Gitea admission before any forge read, ledger op, or follow-up.
+          {
+            const fullName = payload.repository.full_name;
+            if (!canonicalRepoFullName(fullName)) {
+              logger(`invalid webhook payload: missing repository.full_name`);
+              return json(400, { error: "invalid webhook payload" });
+            }
+            if (isDeniedRepoFullName(fullName, config.deniedRepos ?? [])) {
+              logger(`skipped repository not allowed`);
+              return markDurable(json(202, { skipped: "repository not allowed" }));
+            }
+            if (isSameRepoOnlyPolicy(config as unknown as import("./webhook.ts").WebhookPolicy)) {
+              const headFullName = payload.pull_request.head?.repo?.full_name;
+              if (typeof headFullName === "string" && headFullName) {
+                if (
+                  !isSameRepoHead(
+                    headFullName,
+                    ...(() => {
+                      const [o, r] = fullName.trim().split("/");
+                      return [o?.trim() ?? "", r?.trim() ?? ""] as const;
+                    })()
+                  )
+                ) {
+                  logger(`skipped fork pull request`);
+                  return markDurable(json(202, { skipped: "fork pull request" }));
+                }
+              } else {
+                // Missing head identity: resolve from the authoritative PR when available.
+                const [o, r] = fullName.trim().split("/");
+                const getPR = (
+                  deps.worker?.api as { getPR?: (o: string, r: string, n: number) => Promise<unknown> } | undefined
+                )?.getPR;
+                if (typeof getPR === "function" && o && r) {
+                  try {
+                    const authoritative = (await (
+                      getPR as (
+                        o: string,
+                        r: string,
+                        n: number
+                      ) => Promise<{ head?: { repo?: { full_name?: unknown } | null } | null }>
+                    ).call(deps.worker?.api, o.trim(), r.trim(), payload.pull_request.number)) as {
+                      head?: { repo?: { full_name?: unknown } | null } | null;
+                    };
+                    const resolved = authoritative?.head?.repo?.full_name;
+                    if (typeof resolved !== "string" || !isSameRepoHead(resolved, o.trim(), r.trim())) {
+                      logger(`skipped fork pull request`);
+                      return markDurable(json(202, { skipped: "fork pull request" }));
+                    }
+                  } catch (err) {
+                    if (isQueueUnavailable(err)) {
+                      logger(`queue unavailable: ${errorMessage(err)}`);
+                      return json(503, { error: "queue unavailable" });
+                    }
+                    logger(`skipped fork pull request`);
+                    return markDurable(json(202, { skipped: "fork pull request" }));
+                  }
+                } else {
+                  logger(`skipped fork pull request`);
+                  return markDurable(json(202, { skipped: "fork pull request" }));
+                }
+              }
+            }
+          }
           if (payload.action === "closed" || payload.action === "merged") {
             // Review-only mode has no worker handler to record the close:
             // mark it here so the board hides the requeue row, and settle
@@ -628,6 +785,8 @@ export function createFetchHandler(config: ServiceConfig, deps: FetchHandlerDeps
               giteaUrl: config.giteaUrl,
               allowedOrgs: config.allowedOrgs,
               allowedRepos: config.allowedRepos,
+              deniedRepos: config.deniedRepos ?? [],
+              sameRepoOnly: (config as unknown as { sameRepoOnly?: boolean }).sameRepoOnly ?? false,
             },
             { reviewDrafts }
           );
@@ -708,6 +867,8 @@ export function createFetchHandler(config: ServiceConfig, deps: FetchHandlerDeps
                       giteaUrl: config.giteaUrl,
                       allowedOrgs: config.allowedOrgs,
                       allowedRepos: config.allowedRepos,
+                      deniedRepos: config.deniedRepos ?? [],
+                      sameRepoOnly: (config as unknown as { sameRepoOnly?: boolean }).sameRepoOnly ?? false,
                       botUsername: config.botUsername,
                       ignoreConflictsLabel: config.ignoreConflictsLabel,
                       forgeKind: config.forge,
@@ -910,6 +1071,8 @@ export function createFetchHandler(config: ServiceConfig, deps: FetchHandlerDeps
               giteaUrl: config.giteaUrl,
               allowedOrgs: config.allowedOrgs,
               allowedRepos: config.allowedRepos,
+              deniedRepos: config.deniedRepos ?? [],
+              sameRepoOnly: (config as unknown as { sameRepoOnly?: boolean }).sameRepoOnly ?? false,
               botUsername: config.botUsername,
               followupIgnoreLogins: config.followupIgnoreLogins,
               trustedSenderLogins: config.trustedSenderLogins,
@@ -1047,6 +1210,8 @@ export async function reclaimExpiredJobs(
         giteaUrl: config.giteaUrl,
         allowedOrgs: config.allowedOrgs,
         allowedRepos: config.allowedRepos,
+        deniedRepos: config.deniedRepos ?? [],
+        sameRepoOnly: (config as unknown as { sameRepoOnly?: boolean }).sameRepoOnly ?? false,
         botUsername: config.botUsername,
         ignoreConflictsLabel: config.ignoreConflictsLabel,
         forgeKind: config.forge,

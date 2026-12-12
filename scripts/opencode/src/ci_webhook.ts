@@ -12,7 +12,7 @@ import type { GiteaWorkflowJobPayload, IssueJob, IssueJobTrigger, ReviewJob } fr
 import { errorMessage } from "./util/error.ts";
 import { isObjectLike } from "./util/object.ts";
 import type { WebhookPolicy } from "./webhook.ts";
-import { assertRepositoryPolicy } from "./webhook.ts";
+import { assertRepositoryPolicy, isSameRepoHead, isSameRepoOnlyPolicy } from "./webhook.ts";
 
 export type CiWebhookPolicy = WebhookPolicy & PickupPolicy;
 
@@ -103,6 +103,7 @@ export async function shouldEnqueueWorkflowJobFollowUp(
 
   for (const pr of pulls) {
     if (!jobHeadMatches(pr.head.sha, pr.head.ref, job)) continue;
+    if (isSameRepoOnlyPolicy(policy) && !isSameRepoHead(pr.head?.repo?.full_name, owner, repo)) continue;
     if (isAssignedForeignPR(pr, owner, repo, policy.botUsername, policy)) {
       jobs.push({
         owner,
@@ -223,6 +224,7 @@ export async function shouldEnqueueWorkflowJobReview(
   const jobs: Omit<ReviewJob, "delivery" | "receivedAt">[] = [];
   for (const pr of pulls) {
     if (!jobHeadMatches(pr.head.sha, pr.head.ref, job)) continue;
+    if (isSameRepoOnlyPolicy(policy) && !isSameRepoHead(pr.head?.repo?.full_name, owner, repo)) continue;
     if (pr.state !== "open" || pr.merged) continue;
     if (!reviewDrafts && isWipOrDraft(pr)) continue;
     if (!pr.head?.sha) continue;
@@ -347,6 +349,7 @@ export async function shouldEnqueueSiblingCheckReview(
   const jobs: Omit<ReviewJob, "delivery" | "receivedAt">[] = [];
   for (const pr of pulls) {
     if (!jobHeadMatches(pr.head.sha, pr.head.ref, { head_sha: finish.sha, head_branch: finish.branch })) continue;
+    if (isSameRepoOnlyPolicy(policy) && !isSameRepoHead(pr.head?.repo?.full_name, owner, repo)) continue;
     if (pr.state !== "open" || pr.merged) continue;
     if (!reviewDrafts && isWipOrDraft(pr)) continue;
     if (!pr.head?.sha) continue;
