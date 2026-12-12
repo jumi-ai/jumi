@@ -123,7 +123,7 @@ import {
 } from "./pi_pr_body.ts";
 import { handlePiRedCiNoChanges } from "./pi_red_ci.ts";
 import { runPiReviewAttempt } from "./pi_review.ts";
-import { evaluatePiCarry } from "./pi_review_carry.ts";
+import { tryPublishPiCarry } from "./pi_review_carry.ts";
 import { loadPiReviewBaseInstructions } from "./pi_review_instructions.ts";
 import {
   appendPiVerifyNote,
@@ -708,7 +708,7 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
       });
     }
     const files = await opts.api.getPRFiles(opts.owner, opts.repo, opts.prNumber);
-    const carry = await evaluatePiCarry({
+    const publishedCarry = await tryPublishPiCarry({
       api: opts.api,
       owner: opts.owner,
       repo: opts.repo,
@@ -728,37 +728,17 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
       giteaUrl: opts.config.giteaUrl,
       ...(opts.webhookSecret ? { webhookSecret: opts.webhookSecret } : {}),
       ...(opts.forgeIdentity ? { forgeIdentity: opts.forgeIdentity } : {}),
+      ...(opts.config.blockingQuestionAuthors ? { blockingQuestionAuthors: opts.config.blockingQuestionAuthors } : {}),
+      ...(opts.config.automergeRepos ? { automergeRepos: opts.config.automergeRepos } : {}),
+      ...(opts.config.trustedSenderLogins ? { trustedSenderLogins: opts.config.trustedSenderLogins } : {}),
+      ...(ciChecks ? { ciChecks } : {}),
+      ...(ciPendingOptional && ciPendingOptional.length > 0 ? { ciPendingOptional } : {}),
+      ...(opts.forgeKind ? { forgeKind: opts.forgeKind } : {}),
+      home: opts.config.home,
+      persistMarkdown: (markdown) => persistPi({ kind: "markdown", markdown }),
       log,
-    }).catch((err) => {
-      log(`pi carry unavailable: ${errorMessage(err)}`);
-      return undefined;
     });
-    if (carry) {
-      await persistPi({ kind: "markdown", markdown: carry.markdown });
-      const published = await publishReviewResult({
-        api: opts.api,
-        owner: opts.owner,
-        repo: opts.repo,
-        prNumber: opts.prNumber,
-        expectedHeadSha: opts.headSha,
-        botUsername: opts.config.botUsername,
-        ...(opts.config.blockingQuestionAuthors
-          ? { blockingQuestionAuthors: opts.config.blockingQuestionAuthors }
-          : {}),
-        ...(opts.config.automergeRepos ? { automergeRepos: opts.config.automergeRepos } : {}),
-        ...(opts.config.trustedSenderLogins ? { trustedSenderLogins: opts.config.trustedSenderLogins } : {}),
-        resultMarkdown: carry.markdown,
-        ...(ciChecks ? { ciChecks, ciHeadSha: opts.headSha } : {}),
-        ...(ciPendingOptional && ciPendingOptional.length > 0 ? { ciPendingOptional } : {}),
-        previousFindings: carry.findings,
-        changedFiles: files,
-        skipLatches: skipLatchesFor({ home: opts.config.home }),
-        home: opts.config.home,
-        logger: log,
-        ...(opts.forgeKind ? { forgeKind: opts.forgeKind } : {}),
-      });
-      return published;
-    }
+    if (publishedCarry) return publishedCarry;
     const { runGit } = await import("./workspace.ts");
     const piGitEnv: Record<string, string | undefined> = {
       PATH: process.env.PATH,

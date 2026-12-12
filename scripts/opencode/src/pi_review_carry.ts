@@ -8,9 +8,11 @@
  * handling (returns undefined, never throws for the carry gate itself).
  */
 
-import type { Comment, InlineComment, PullFile, PullReview } from "./ports.ts";
+import type { CiCheckSummary } from "./ci.ts";
+import type { Comment, InlineComment, PullFile, PullReview, ReviewApi } from "./ports.ts";
 import { fallbackPolicyDeployment, resolveRepoPolicy } from "./repo_policy.ts";
 import { isReviewCarryEnabled } from "./repo_settings.ts";
+import type { ReviewResult } from "./review.ts";
 import { evaluateCarry } from "./review_carry.ts";
 import type { ReviewTrustCtx } from "./review_facts.ts";
 import { defaultForgeIdentity } from "./review_meta.ts";
@@ -24,7 +26,7 @@ export interface PiCarryCi {
   hasEscalationBypass: boolean;
 }
 
-export interface PiCarryEvaluation {
+interface PiCarryEvaluation {
   markdown: string;
   previousSha: string;
   findings: string[];
@@ -36,7 +38,7 @@ export interface PiCarryEvaluation {
  * throws for the carry gate itself: incomplete history or uncertain git
  * evidence declines to ordinary Pi handling.
  */
-export async function evaluatePiCarry(opts: {
+async function evaluatePiCarry(opts: {
   api: {
     getRepo(owner: string, repo: string): Promise<{ default_branch?: string }>;
     getRepoFile?(owner: string, repo: string, path: string, ref: string): Promise<{ found: boolean; content?: string }>;
@@ -174,4 +176,85 @@ export async function evaluatePiCarry(opts: {
     previousSha: evaluated.previousSha,
     findings: evaluated.findings,
   };
+}
+
+/**
+ * Evaluate the Pi carry and publish the carried verdict when the head
+ * qualifies. Returns the published `ReviewResult`, else undefined for
+ * ordinary Pi handling. Lives here (not in `pi_jobs.ts`) so the review
+ * job stays within the file-size ratchet. Never throws for the carry
+ * gate itself: incomplete proof declines to ordinary Pi handling.
+ */
+export async function tryPublishPiCarry(opts: {
+  api: ReviewApi;
+  owner: string;
+  repo: string;
+  prNumber: number;
+  headSha: string;
+  targetBranch: string;
+  targetTipSha: string;
+  pullFiles: readonly PullFile[];
+  workspace: string;
+  ci: PiCarryCi;
+  botUsername: string;
+  giteaUrl: string;
+  webhookSecret?: string;
+  forgeIdentity?: string;
+  blockingQuestionAuthors?: readonly string[];
+  automergeRepos?: readonly string[];
+  trustedSenderLogins?: readonly string[];
+  ciChecks?: CiCheckSummary[];
+  ciPendingOptional?: readonly string[];
+  forgeKind?: string;
+  home: string;
+  persistMarkdown: (markdown: string) => Promise<void>;
+  log?: (message: string) => void;
+}): Promise<ReviewResult | undefined> {
+  const log = opts.log ?? (() => undefined);
+  const carry = await evaluatePiCarry({
+    api: opts.api,
+    owner: opts.owner,
+    repo: opts.repo,
+    prNumber: opts.prNumber,
+    headSha: opts.headSha,
+    targetBranch: opts.targetBranch,
+    targetTipSha: opts.targetTipSha,
+    pullFiles: opts.pullFiles,
+    workspace: opts.workspace,
+    ci: opts.ci,
+    botUsername: opts.botUsername,
+    giteaUrl: opts.giteaUrl,
+    ...(opts.webhookSecret ? { webhookSecret: opts.webhookSecret } : {}),
+    ...(opts.forgeIdentity ? { forgeIdentity: opts.forgeIdentity } : {}),
+    log,
+  }).catch((err) => {
+    log(`pi carry unavailable: ${errorMessage(err)}`);
+    return undefined;
+  });
+  if (!carry) return undefined;
+  await opts.persistMarkdown(carry.markdown);
+  const { publishReviewResult } = await import("./review.ts");
+  const { skipLatchesFor } = await import("./skip_latches.ts");
+  return publishReviewResult({
+    api: opts.api,
+    owner: opts.owner,
+    repo: opts.repo,
+    prNumber: opts.prNumber,
+    expectedHeadSha: opts.headSha,
+    botUsername: opts.botUsername,
+    ...(opts.blockingQuestionAuthors ? { blockingQuestionAuthors: opts.blockingQuestionAuthors } : {}),
+    ...(opts.automergeRepos ? { automergeRepos: opts.automergeRepos } : {}),
+    ...(opts.trustedSenderLogins ? { trustedSenderLogins: opts.trustedSenderLogins } : {}),
+    resultMarkdown: carry.markdown,
+    ...(opts.ciChecks ? { ciChecks: opts.ciChecks, ciHeadSha: opts.headSha } : {}),
+    ...(opts.ciPendingOptional && opts.ciPendingOptional.length > 0
+      ? { ciPendingOptional: opts.ciPendingOptional }
+      : {}),
+    previousFindings: carry.findings,
+    changedFiles: opts.pullFiles,
+    skipLatches: skipLatchesFor({ home: opts.home }),
+    home: opts.home,
+    logger: log,
+    ...(opts.forgeKind ? { forgeKind: opts.forgeKind } : {}),
+  });
 }
