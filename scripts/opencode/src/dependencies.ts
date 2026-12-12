@@ -2,6 +2,7 @@ import { isAssignedToBot, isPullRequestIssue } from "./assignee.ts";
 import { pullRequestWorkingOnIssue } from "./gitea_issues.ts";
 import type { LinkedIssue, Pull } from "./ports.ts";
 import { BLOCKED_BY_REJECTED_STUCK, DEPENDENCY_CYCLE_REASON } from "./skip_why_texts.ts";
+import { errorMessage } from "./util/error.ts";
 
 export { BLOCKED_BY_REJECTED_STUCK, DEPENDENCY_CYCLE_REASON };
 
@@ -11,6 +12,74 @@ export type BlockerCheck =
   | { status: "ready" }
   | { status: "blocked"; blockers: LinkedIssue[] }
   | { status: "stuck"; reason: string };
+
+/** Where a native dependency read failed. Attached to the thrown error. */
+export type DependencyReadContext = {
+  owner: string;
+  repo: string;
+  /** Issue number for `listIssueDependencies`, undefined for repo-wide `listOpenPulls`. */
+  number?: number;
+  operation: "listIssueDependencies" | "listOpenPulls";
+};
+
+const DEPENDENCY_READ_CONTEXT = Symbol.for("jumi.dependencyReadContext");
+
+export function enrichDependencyReadError(
+  err: unknown,
+  context: DependencyReadContext
+): Error {
+  const base = err instanceof Error ? err : new Error(errorMessage(err));
+  try {
+    Object.defineProperty(base, DEPENDENCY_READ_CONTEXT, { value: context, enumerable: false });
+  } catch {
+    // Never fail the read path on property definition.
+  }
+  return base;
+}
+
+export function dependencyReadContextOf(err: unknown): DependencyReadContext | undefined {
+  if (typeof err !== "object" || err === null) return undefined;
+  const context = (err as Record<symbol, unknown>)[DEPENDENCY_READ_CONTEXT];
+  if (!context || typeof context !== "object") return undefined;
+  const row = context as Partial<DependencyReadContext>;
+  if (typeof row.owner !== "string" || typeof row.repo !== "string") return undefined;
+  if (row.operation !== "listIssueDependencies" && row.operation !== "listOpenPulls") return undefined;
+  if (row.number !== undefined && (!Number.isFinite(row.number) || (row.number as number) <= 0)) return undefined;
+  return row as DependencyReadContext;
+}
+
+/** Status code from a forge request error message (`→ 403:`), when present. */
+export function dependencyReadStatusOf(err: unknown): number | undefined {
+  const text = errorMessage(err);
+  const match = text.match(/→\s*(\d{3})\b/);
+  if (!match) return undefined;
+  const status = Number(match[1]);
+  return Number.isFinite(status) ? status : undefined;
+}
+
+/**
+ * Retryable first-run skip reason for a failed native dependency read.
+ * Names the root issue the worker was picked up for, the failed operation
+ * with the affected issue or repo, and the available status. Never starts
+ * with `blocked on ` so unknown stays distinct from a confirmed blocker.
+ */
+export function dependencyReadFailureReason(
+  rootOwner: string,
+  rootRepo: string,
+  rootNumber: number,
+  err: unknown
+): string {
+  const context = dependencyReadContextOf(err);
+  const status = dependencyReadStatusOf(err);
+  const affected = context
+    ? context.number !== undefined
+      ? `${context.owner}/${context.repo}#${context.number}`
+      : `${context.owner}/${context.repo}`
+    : `${rootOwner}/${rootRepo}#${rootNumber}`;
+  const operation = context?.operation ?? "listIssueDependencies";
+  const statusText = status !== undefined ? ` → ${status}` : "";
+  return `failed to load dependencies for ${rootOwner}/${rootRepo}#${rootNumber} (${operation} ${affected}${statusText}): ${errorMessage(err)}`;
+}
 
 function issueKey(owner: string, repo: string, number: number): string {
   return `${owner}/${repo}#${number}`;
@@ -55,9 +124,13 @@ async function cachedOpenPulls(
   const key = `${owner}/${repo}`;
   const hit = cache.get(key);
   if (hit) return hit;
-  const pulls = await api.listOpenPulls(owner, repo);
-  cache.set(key, pulls);
-  return pulls;
+  try {
+    const pulls = await api.listOpenPulls(owner, repo);
+    cache.set(key, pulls);
+    return pulls;
+  } catch (err) {
+    throw enrichDependencyReadError(err, { owner, repo, operation: "listOpenPulls" });
+  }
 }
 
 export async function isBlockerUnresolved(
@@ -97,14 +170,38 @@ export async function checkIssueBlockers(
     if (seen.size >= DEPENDENCY_GRAPH_CAP) return "cap";
     seen.add(key);
     stack.add(key);
-    const deps = await api.listIssueDependencies(curOwner, curRepo, number);
+    let deps: LinkedIssue[];
+    try {
+      deps = await api.listIssueDependencies(curOwner, curRepo, number);
+    } catch (err) {
+      stack.delete(key);
+      throw enrichDependencyReadError(err, {
+        owner: curOwner,
+        repo: curRepo,
+        number,
+        operation: "listIssueDependencies",
+      });
+    }
     for (const dep of deps) {
-      const child = await walk(dep.owner, dep.repo, dep.number);
+      let child: "ok" | "cycle" | "cap";
+      try {
+        child = await walk(dep.owner, dep.repo, dep.number);
+      } catch (err) {
+        stack.delete(key);
+        throw err;
+      }
       if (child !== "ok") {
         stack.delete(key);
         return child;
       }
-      if (await isBlockerUnresolved(dep, api, pullsCache, { branchPrefix: opts?.branchPrefix })) {
+      let unresolvedDep = false;
+      try {
+        unresolvedDep = await isBlockerUnresolved(dep, api, pullsCache, { branchPrefix: opts?.branchPrefix });
+      } catch (err) {
+        stack.delete(key);
+        throw err;
+      }
+      if (unresolvedDep) {
         unresolved.set(issueKey(dep.owner, dep.repo, dep.number), dep);
       }
     }

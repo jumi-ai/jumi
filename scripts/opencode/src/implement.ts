@@ -37,6 +37,7 @@ import {
   blockedOnComment,
   checkIssueBlockers,
   collectCandidateQueue,
+  dependencyReadFailureReason,
   formatQueueMarkdown,
   parseBlockedByArtifact,
   QUEUE_FILE,
@@ -1647,7 +1648,7 @@ export async function implementIssue(
     await forgetClaim();
     return {
       status: "skipped",
-      reason: `failed to load dependencies: ${errorMessage(err)}`,
+      reason: dependencyReadFailureReason(owner, repo, issueNumber, err),
     };
   }
 

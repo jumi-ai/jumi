@@ -1168,6 +1168,84 @@ export async function runPiWorkerJob(
     }
   }
 
+  // First-run native blocker gate (jumi#1206): before any checkout or model
+  // work, read the issue's native blockers through the factory's normal
+  // forge access with the existing direct/transitive rules (open, or closed
+  // with an open closer, cross-repo edges in the forge-named repo). A
+  // confirmed blocker skips retryable with `blocked on ...`, one sticky
+  // comment, no branch or PR. A failed GitHub dependency read (403/404 on a
+  // required page or linked issue, including partway through the graph)
+  // skips as unknown with the affected issue, operation and status, staying
+  // eligible for a fresh check; `blocked on ...` stays reserved for
+  // confirmed blockers and an empty graph allows normal pickup.
+  if (opts.kind === "implement") {
+    let branchPrefix: string | undefined;
+    try {
+      if (opts.defaultBranch && opts.defaultBranch.trim()) {
+        const { loadRepoConventions } = await import("./repo_settings.ts");
+        const conventions = await loadRepoConventions(
+          opts.api as never,
+          opts.owner,
+          opts.repo,
+          opts.defaultBranch,
+          log
+        );
+        branchPrefix = conventions.branchPrefix;
+      }
+    } catch (err) {
+      const { isOwnerFileUnreadableError } = await import("./repo_settings.ts");
+      if (isOwnerFileUnreadableError(err)) throw err;
+      branchPrefix = undefined;
+    }
+    try {
+      const { blockedOnComment, checkIssueBlockers } = await import("./dependencies.ts");
+      const blockers = await checkIssueBlockers(
+        {
+          listIssueDependencies: (owner, repo, index) =>
+            (opts.api as IssueApi).listIssueDependencies(owner, repo, index),
+          listOpenPulls: (owner, repo) => (opts.api as IssueApi).listOpenPulls(owner, repo),
+        },
+        opts.owner,
+        opts.repo,
+        opts.issueNumber,
+        ...(branchPrefix !== undefined ? { branchPrefix } : {})
+      );
+      if (blockers.status === "stuck") {
+        await upsertWorkerComment(
+          opts.api,
+          opts.owner,
+          opts.repo,
+          opts.issueNumber,
+          opts.config.botUsername,
+          blockers.reason
+        ).catch(() => undefined);
+        await savePi({ kind: "skip", reason: blockers.reason });
+        return { status: "skipped", reason: blockers.reason };
+      }
+      if (blockers.status === "blocked") {
+        const reason = blockedOnComment(blockers.blockers, opts.owner, opts.repo);
+        await upsertWorkerComment(
+          opts.api,
+          opts.owner,
+          opts.repo,
+          opts.issueNumber,
+          opts.config.botUsername,
+          reason
+        ).catch(() => undefined);
+        await savePi({ kind: "skip", reason });
+        return { status: "skipped", reason };
+      }
+    } catch (err) {
+      const { isOwnerFileUnreadableError } = await import("./repo_settings.ts");
+      if (isOwnerFileUnreadableError(err)) throw err;
+      const { dependencyReadFailureReason } = await import("./dependencies.ts");
+      const reason = dependencyReadFailureReason(opts.owner, opts.repo, opts.issueNumber, err);
+      log(reason);
+      await savePi({ kind: "skip", reason });
+      return { status: "skipped", reason };
+    }
+  }
+
   const names = piChainForJob(opts.deployment, opts.repoAllowed);
   if (names.length === 0) {
     const reason = "pi refused: no Pi route is allowlisted for this job";
