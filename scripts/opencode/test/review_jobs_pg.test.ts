@@ -1721,7 +1721,7 @@ describePg("PgReviewJobStore against real postgres", () => {
       expect(String(rows[1]?.worker_status ?? "")).toBe("fixed");
       expect(String(rows[1]?.worker_reason ?? "")).toBe("fixed it");
     }
-    // By path and line: newest row with the same path+line wins.
+    // By path and line: a location shared by two findings is ambiguous and writes nothing.
     await store.recordReviewFindings([
       { ...base, prNumber: 202, fingerprint: "fp-b1", path: "src/b.ts", line: 20 },
       { ...base, prNumber: 202, fingerprint: "fp-b2", path: "src/b.ts", line: 20 },
@@ -1737,7 +1737,7 @@ describePg("PgReviewJobStore against real postgres", () => {
         status: "unchanged",
         reason: "guarded",
       })
-    ).toBe(true);
+    ).toBe(false);
     {
       const rows = asRows<{ id: unknown; worker_status: unknown; worker_reason: unknown }>(
         await sql.unsafe(
@@ -1747,10 +1747,34 @@ describePg("PgReviewJobStore against real postgres", () => {
       );
       expect(rows).toHaveLength(2);
       expect(String(rows[0]?.worker_status ?? "")).toBe("");
-      expect(String(rows[1]?.worker_status ?? "")).toBe("unchanged");
-      expect(String(rows[1]?.worker_reason ?? "")).toBe("guarded");
+      expect(String(rows[1]?.worker_status ?? "")).toBe("");
     }
-    // By path with no line: matches the newest row with that path (line-less rows store 0).
+    // An unambiguous location still lands when the fingerprint misses.
+    await store.recordReviewFindings([{ ...base, prNumber: 204, fingerprint: "fp-d1", path: "src/d.ts", line: 7 }]);
+    expect(
+      await store.recordFindingResponse({
+        owner,
+        repo,
+        prNumber: 204,
+        fingerprint: "does-not-match",
+        path: "src/d.ts",
+        line: 7,
+        status: "unchanged",
+        reason: "guarded",
+      })
+    ).toBe(true);
+    {
+      const rows = asRows<{ id: unknown; worker_status: unknown; worker_reason: unknown }>(
+        await sql.unsafe(
+          `SELECT id, worker_status, worker_reason FROM jumi_review_findings WHERE owner = $1 AND repo = $2 AND pr_number = $3 ORDER BY id`,
+          [owner, repo, 204]
+        )
+      );
+      expect(rows).toHaveLength(1);
+      expect(String(rows[0]?.worker_status ?? "")).toBe("unchanged");
+      expect(String(rows[0]?.worker_reason ?? "")).toBe("guarded");
+    }
+    // By path with no line: an ambiguous path writes nothing.
     await store.recordReviewFindings([
       { ...base, prNumber: 203, fingerprint: "fp-c1", path: "src/c.ts", line: 5 },
       { ...base, prNumber: 203, fingerprint: "fp-c2", path: "src/c.ts", line: 0 },
@@ -1764,7 +1788,7 @@ describePg("PgReviewJobStore against real postgres", () => {
         status: "needs_maintainer",
         reason: "needs help",
       })
-    ).toBe(true);
+    ).toBe(false);
     {
       const rows = asRows<{ id: unknown; worker_status: unknown; worker_reason: unknown; line: unknown }>(
         await sql.unsafe(
@@ -1773,10 +1797,21 @@ describePg("PgReviewJobStore against real postgres", () => {
         )
       );
       expect(rows).toHaveLength(2);
-      expect(String(rows[1]?.worker_status ?? "")).toBe("needs_maintainer");
-      expect(String(rows[1]?.worker_reason ?? "")).toBe("needs help");
-      expect(Number(rows[1]?.line ?? -1)).toBe(0);
+      expect(String(rows[0]?.worker_status ?? "")).toBe("");
+      expect(String(rows[1]?.worker_status ?? "")).toBe("");
     }
+    // An unambiguous path-only write still lands on the single row.
+    await store.recordReviewFindings([{ ...base, prNumber: 205, fingerprint: "fp-e1", path: "src/e.ts", line: 0 }]);
+    expect(
+      await store.recordFindingResponse({
+        owner,
+        repo,
+        prNumber: 205,
+        path: "src/e.ts",
+        status: "needs_maintainer",
+        reason: "needs help",
+      })
+    ).toBe(true);
     // A non-matching selector returns false without throwing.
     await expect(
       store.recordFindingResponse({

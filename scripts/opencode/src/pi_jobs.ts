@@ -72,10 +72,9 @@ import {
 } from "./pi_profiles.ts";
 import type { PiDeployment } from "./pi_runtime.ts";
 import { createPiSessionDepsForRoute, piChainForJob, piScopeForRepo } from "./pi_runtime.ts";
-import { buildPiWorkerTaskBlock, stagePiWorkerTaskFile } from "./pi_task_brief.ts";
+import { stagePiWorkerTaskFile } from "./pi_task_brief.ts";
 import { type PiWorkerCheckout, preparePiWorkerCheckout } from "./pi_worker_checkout.ts";
 import { disclosePiReviewVerdict, orderPiWorkerRoutesForJob, resolvePiReviewRoutesForJob } from "./pi_writer_review.ts";
-import { REVIEW_RUBRIC } from "./prompt.ts";
 import {
   checkoutPullRequestWorkspace,
   createReviewWorkspace,
@@ -114,6 +113,8 @@ import { upsertWorkerComment } from "./gitea_issues.ts";
 import type { ImplementResult } from "./implement.ts";
 import { PR_DESCRIPTION_FILE, type RemainingItem, resolveWorkerPrBody, workerPublishSecrets } from "./implement.ts";
 import { pullAuthorCanPush } from "./permissions.ts";
+import { loadPiReviewPriorContext } from "./pi_jobs_prior.ts";
+import { piReviewPrompt, piWorkerPrompt } from "./pi_jobs_prompts.ts";
 import {
   buildPiFirstPrBody,
   loadPiImplementClosingKeyword,
@@ -153,6 +154,9 @@ import {
   skipReasonForPR,
 } from "./review.ts";
 import { checkReviewSandbox } from "./review_sandbox.ts";
+
+export { piReviewPrompt };
+
 import { ReviewVerdictStore } from "./review_verdict_store.ts";
 import { JUMI_SENTINEL_FILES } from "./sentinels.ts";
 import { skipLatchesFor } from "./skip_latches.ts";
@@ -426,25 +430,18 @@ export interface PiReviewJobOptions {
   provenance?: ProvenanceStore;
   /** Forge kind for provenance lookups (unset defaults to gitea). */
   forgeKind?: ForgeKind;
-}
-
-export function piReviewPrompt(
-  pr: Pull,
-  headSha: string,
-  files: readonly { filename: string }[],
-  noCiNote?: string
-): string {
-  const names = files.map((file) => file.filename).slice(0, 200);
-  return (
-    `Review pull request #${pr.number} "${pr.title}" at head ${headSha}.\n` +
-    `Base: ${pr.base.ref}, head branch: ${pr.head.ref}.\n` +
-    `PR body:\n${(pr.body ?? "").slice(0, 4000)}\n` +
-    `Changed files (${names.length}):\n${names.join("\n")}\n` +
-    (noCiNote ? `${noCiNote}\n` : "") +
-    `Record one finding per issue through jumi_add_finding (path must be a changed file, line in the diff hunks) ` +
-    `and exactly one verdict through jumi_set_verdict. Do not write files to record the verdict.\n` +
-    `<review-rubric>\n${REVIEW_RUBRIC}\n</review-rubric>`
-  );
+  /** Fail-open recorder for per-finding outcomes (wired to the ledger by the tick). */
+  recordFindings?: (rows: import("./review_findings.ts").NewReviewFindingRow[]) => Promise<void>;
+  /** Durable finding ledger for response attribution (read) and outcome rows (write). */
+  findingLedger?: Pick<import("./review_jobs.ts").ReviewJobStore, "listReviewFindings">;
+  /** Webhook secret for verifying the previous signed block (absent keeps the text fallback). */
+  webhookSecret?: string;
+  /** Expected forge identity for the signed block (defaults from giteaUrl/botUsername). */
+  forgeIdentity?: string;
+  /** Explicit review round override (ticks omit it; Pi counts distinct model publications). */
+  reviewRound?: number;
+  /** Job id for the signed block (defaults to the head SHA row). */
+  jobId?: string;
 }
 
 /**
@@ -760,8 +757,37 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
       });
       return published;
     }
+    const { runGit } = await import("./workspace.ts");
+    const piGitEnv: Record<string, string | undefined> = {
+      PATH: process.env.PATH,
+      HOME: process.env.HOME,
+      LANG: process.env.LANG,
+      LC_ALL: process.env.LC_ALL,
+      GIT_TERMINAL_PROMPT: "0",
+    };
+    const priorContext = await loadPiReviewPriorContext({
+      api: opts.api,
+      owner: opts.owner,
+      repo: opts.repo,
+      prNumber: opts.prNumber,
+      botUsername: opts.config.botUsername,
+      currentHeadSha: opts.headSha,
+      prFilenames: files.map((file) => file.filename),
+      git: runGit,
+      cwd: workspace,
+      env: piGitEnv,
+      ...(opts.webhookSecret ? { webhookSecret: opts.webhookSecret } : {}),
+      ...(opts.forgeIdentity ? { forgeIdentity: opts.forgeIdentity } : {}),
+      giteaUrl: opts.config.giteaUrl,
+      ...(opts.findingLedger ? { findingLedger: opts.findingLedger } : {}),
+      forgeKind: opts.forgeKind ?? "gitea",
+      log,
+    });
+    const piReviewRound = opts.reviewRound ?? priorContext.reviewRound;
     const store = new ReviewVerdictStore({
       changedFiles: files.map((file) => ({ filename: file.filename, ...(file.patch ? { patch: file.patch } : {}) })),
+      ...(priorContext.previousFindings.length > 0 ? { previousFindings: priorContext.previousFindings } : {}),
+      ...(priorContext.keyedPriors.length > 0 ? { keyedPriors: priorContext.keyedPriors } : {}),
     });
     let baseInstructions = opts.baseInstructions;
     if (baseInstructions === undefined) {
@@ -838,6 +864,24 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
       // the markdown fallback when the explicit flag is gone.
       const piMarkdownWithNote =
         noCiNote && !piMarkdown.includes(noCiNote) ? `${noCiNote}\n\n${piMarkdown}` : piMarkdown;
+      const { resolvePublishMeta } = await import("./review_meta.ts");
+      const { resolveFindingWriterRunner } = await import("./review_findings_publish.ts");
+      // Exact-text record only when the published markdown is byte-identical
+      // to the store output (same rule as legacy): any parent note or
+      // disclosure suppresses the signed typed block rather than signing
+      // text the store did not produce.
+      const piExactRecord = piMarkdownWithNote === store.toMarkdown() ? record : undefined;
+      const piWriterRunner = await resolveFindingWriterRunner(
+        {
+          provenance: opts.provenance,
+          forgeKind: opts.forgeKind ?? "gitea",
+          owner: opts.owner,
+          repo: opts.repo,
+          prNumber: opts.prNumber,
+        },
+        opts.headSha,
+        pr.head.ref
+      ).catch(() => null);
       const published = await publishReviewResult({
         api: opts.api,
         owner: opts.owner,
@@ -852,6 +896,22 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
         ...(opts.config.trustedSenderLogins ? { trustedSenderLogins: opts.config.trustedSenderLogins } : {}),
         resultMarkdown: piMarkdownWithNote,
         resultRunner: `pi:${hop.route.name}`,
+        previousFindings: priorContext.previousFindings,
+        reviewRound: piReviewRound,
+        ...(opts.recordFindings ? { recordFindings: opts.recordFindings } : {}),
+        changedFiles: files.map((file) => ({ filename: file.filename })),
+        touchedFiles: files.map((file) => ({ filename: file.filename, ...(file.patch ? { patch: file.patch } : {}) })),
+        ...(piWriterRunner ? { writerRunner: piWriterRunner } : {}),
+        meta: resolvePublishMeta({
+          meta: {
+            ...(opts.webhookSecret ? { webhookSecret: opts.webhookSecret } : {}),
+            giteaUrl: opts.config.giteaUrl,
+            ...(opts.forgeIdentity ? { forgeIdentity: opts.forgeIdentity } : {}),
+            jobId: opts.jobId ?? `pi-${opts.owner}/${opts.repo}#${opts.prNumber}-${opts.headSha.slice(0, 8)}`,
+          },
+          ...(opts.config.giteaUrl ? { giteaUrl: opts.config.giteaUrl } : {}),
+          ...(piExactRecord ? { record: piExactRecord, exactText: true as const } : { exactText: false as const }),
+        }),
         ...(ciChecks ? { ciChecks, ciHeadSha: opts.headSha } : {}),
         ...(ciPendingOptional && ciPendingOptional.length > 0 ? { ciPendingOptional } : {}),
         ...(escalationBypassCheck ? { escalationBypassCheck } : {}),
@@ -986,43 +1046,6 @@ export interface PiWorkerJobOptions {
   reviewQueue?: {
     enqueue(job: ReviewJob): Promise<unknown> | unknown;
   };
-}
-
-function piWorkerPrompt(
-  kind: PiWorkerJobKind,
-  opts: PiWorkerJobOptions,
-  feedbackMarkdown?: string,
-  taskFile?: string | null
-): string {
-  const header = `Repository ${opts.owner}/${opts.repo}, issue #${opts.issueNumber}.`;
-  const task = buildPiWorkerTaskBlock(kind, opts, taskFile ?? null);
-  if (kind === "implement") {
-    return (
-      `${header} Implement the change described below in the worktree. ` +
-      `Make the code change with the edit/write tools and verify it by running the repo's tests through bash. ` +
-      `Do not commit, push, or open pulls; the parent owns releases. ` +
-      `Record results only through the jumi_* tools.\n${task}`
-    );
-  }
-  if (kind === "follow-up") {
-    const pr =
-      opts.prNumber !== undefined ? ` Pull request #${opts.prNumber} at head ${opts.headSha ?? "unknown"}.` : "";
-    const feedback =
-      feedbackMarkdown && feedbackMarkdown.trim()
-        ? `\nFeedback (same snapshot the legacy path stages in JUMI_FEEDBACK.md and JUMI_CI.md, already bounded):\n${feedbackMarkdown.slice(0, 24000)}\n`
-        : `\nNo review comments staged (JUMI_FEEDBACK.md holds the full snapshot when present).\n`;
-    return (
-      `${header}${pr} Address the follow-up feedback below in the worktree. ` +
-      `Do not commit, push, or open pulls; the parent owns releases. ` +
-      `Use jumi_no_changes when the tree stays clean. When a failing check cannot be fixed in this repo without narrowing the PR, leave the tree unchanged and call jumi_escalate with the check and a reason citing evidence and maintainer options, plus jumi_set_pr_body.\n${task}${feedback}` +
-      `JUMI_FEEDBACK.md in the worktree holds the same feedback when present; JUMI_CI.md holds the same failing-check log tail when CI is red; read them before editing.`
-    );
-  }
-  const pr = opts.prNumber !== undefined ? ` Pull request #${opts.prNumber}.` : "";
-  return (
-    `${header}${pr} Resolve the merge conflict in the worktree. ` +
-    `Do not commit, push, or open pulls; the parent owns releases.\n${task}`
-  );
 }
 
 /** Pi follow-up feedback with the legacy CI evidence attached. */
@@ -1513,7 +1536,7 @@ export async function runPiWorkerJob(
       const { persistFindingResponses } = await import("./review_findings.ts");
       const recordedResponses = await persistFindingResponses(
         store.getFindingResponses(),
-        { owner: opts.owner, repo: opts.repo, prNumber: opts.prNumber },
+        { forge: opts.forgeKind ?? "gitea", owner: opts.owner, repo: opts.repo, prNumber: opts.prNumber },
         opts.ledger,
         log
       ).catch(() => 0);
