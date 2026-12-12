@@ -616,7 +616,7 @@ export async function settleClosedPullWorkerReclaimRow(
 
 /** Closed/merged marker for the board requeue filter. Best-effort except
  * queue-unavailable, which is rethrown so the caller can answer 503. */
-export async function markPullClosedBestEffort(
+async function markPullClosedBestEffort(
   sits: RouterSitStore | undefined,
   owner: string,
   repo: string,

@@ -19,20 +19,20 @@
  * Repair affects board visibility only.
  */
 
-export interface RecoveryForgePR {
+interface RecoveryForgePR {
   number?: unknown;
   state?: unknown;
   merged?: unknown;
 }
 
-export interface RecoveryForgeIssue {
+interface RecoveryForgeIssue {
   number?: unknown;
   state?: unknown;
   pull_request?: unknown;
   is_pull?: unknown;
 }
 
-export interface RecoveryForge {
+interface RecoveryForge {
   getPR?: (owner: string, repo: string, number: number) => Promise<RecoveryForgePR | null | undefined>;
   getIssue?: (owner: string, repo: string, number: number) => Promise<RecoveryForgeIssue | null | undefined>;
 }
@@ -104,7 +104,7 @@ function epochOf(value: unknown): number {
   return NaN;
 }
 
-export const RECOVERY_SUPPRESSIONS_SCHEMA_SQL = `
+const RECOVERY_SUPPRESSIONS_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS recovery_suppressions (
   owner TEXT NOT NULL,
   repo TEXT NOT NULL,
@@ -114,7 +114,7 @@ CREATE TABLE IF NOT EXISTS recovery_suppressions (
 );
 `;
 
-export const RECOVERY_REOPENS_SCHEMA_SQL = `
+const RECOVERY_REOPENS_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS recovery_reopens (
   owner TEXT NOT NULL,
   repo TEXT NOT NULL,
@@ -140,7 +140,7 @@ async function ensureRecoveryTables(sql: {
 }
 
 /** Record a reopen for one object and drop its repair suppression. Never throws for memory. */
-export async function recordRecoveryReopen(
+async function recordRecoveryReopen(
   sits: unknown,
   owner: string,
   repo: string,
@@ -187,36 +187,6 @@ export async function recordRecoveryReopen(
   } catch {
     // Best-effort: board treats unreadable ledger as not suppressed.
   }
-  try {
-    await sql.unsafe(
-      `DELETE FROM recovery_suppressions WHERE LOWER(owner) = LOWER($1) AND LOWER(repo) = LOWER($2) AND number = $3`,
-      [owner, repo, n]
-    );
-  } catch {
-    // Best-effort.
-  }
-}
-
-/** Drop one repair suppression without recording a reopen. */
-export async function clearRecoverySuppression(
-  sits: unknown,
-  owner: string,
-  repo: string,
-  number: number
-): Promise<void> {
-  const n = validCoords(owner, repo, number);
-  if (n === undefined) return;
-  const key = foldedKey(owner, repo, n);
-  if (sits && typeof sits === "object") {
-    try {
-      memorySuppressions(sits as object).delete(key);
-    } catch {
-      // Best-effort.
-    }
-  }
-  const sql = sqlOf(sits);
-  if (!sql) return;
-  await ensureRecoveryTables(sql);
   try {
     await sql.unsafe(
       `DELETE FROM recovery_suppressions WHERE LOWER(owner) = LOWER($1) AND LOWER(repo) = LOWER($2) AND number = $3`,
@@ -287,12 +257,7 @@ async function readSuppression(
 }
 
 /** True when a repair suppression hides this object (observed after the last reopen). Never throws. */
-export async function isRecoverySuppressed(
-  sits: unknown,
-  owner: string,
-  repo: string,
-  number: number
-): Promise<boolean> {
+async function isRecoverySuppressed(sits: unknown, owner: string, repo: string, number: number): Promise<boolean> {
   const n = validCoords(owner, repo, number);
   if (n === undefined) return false;
   try {
@@ -313,7 +278,7 @@ export async function isRecoverySuppressed(
  * obtained before a reopen processed for that object. Returns true when the
  * object is now suppressed. Never queues work and never touches job history.
  */
-export async function suppressRecoveryClosed(
+async function suppressRecoveryClosed(
   sits: unknown,
   owner: string,
   repo: string,
@@ -525,7 +490,7 @@ async function confirmedClosedIssue(
   return false;
 }
 
-export interface RecoveryBoardItem {
+interface RecoveryBoardItem {
   owner?: unknown;
   repo?: unknown;
   number?: unknown;
@@ -536,7 +501,7 @@ export interface RecoveryBoardItem {
   forge?: unknown;
 }
 
-export interface RepairRecoverySnapshotInput {
+interface RepairRecoverySnapshotInput {
   needs_kick?: unknown;
   needsKick?: unknown;
   sitting?: unknown;
@@ -672,7 +637,7 @@ function repairKindFor(item: RecoveryBoardItem): RepairCandidateKind {
   return "skip";
 }
 
-export interface RepairRecoveryResult {
+interface RepairRecoveryResult {
   suppressed: number;
   checked: number;
   skipped: number;
@@ -743,13 +708,6 @@ export async function repairRecoveryBoardSnapshot(...args: unknown[]): Promise<R
   }
   return { suppressed, checked, skipped: items.length - checked };
 }
-
-/** Alias kept for operator tooling that names the repair by its board groups. */
-export const repairBoardRecoverySuppressions = repairRecoveryBoardSnapshot;
-export const repairClosedRecoveryCards = repairRecoveryBoardSnapshot;
-export const repairDisplayedBoardCards = repairRecoveryBoardSnapshot;
-export const repairRecoverySuppressions = repairRecoveryBoardSnapshot;
-export const repairBoardClosedCards = repairRecoveryBoardSnapshot;
 
 /**
  * Event-path settle for a closed issue: probe the live issue when the forge

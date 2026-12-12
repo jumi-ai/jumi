@@ -23,22 +23,6 @@ import {
 } from "./bulk_requeue.ts";
 import { describeGithubRateLimitWait, isGithubRateLimitWaitMarker } from "./github_rate_limit.ts";
 
-export {
-  clearRecoverySuppression,
-  handleRecoveryReopen,
-  isBoardCandidateClosed,
-  isRecoverySuppressed,
-  maybeMarkIssueClosed,
-  recordRecoveryReopen,
-  repairBoardClosedCards,
-  repairBoardRecoverySuppressions,
-  repairClosedRecoveryCards,
-  repairDisplayedBoardCards,
-  repairRecoveryBoardSnapshot,
-  repairRecoverySuppressions,
-  suppressRecoveryClosed,
-} from "./board_recovery_closure.ts";
-
 import {
   disabledKickWhy,
   isFailingVerdictRow,
