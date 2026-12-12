@@ -50,6 +50,7 @@ export async function loadPiReviewPriorContext(opts: {
   verified: boolean;
   reviewRound: number;
   previousReviewBody?: string;
+  prComments: import("./ports.ts").Comment[];
 }> {
   const log = opts.log ?? (() => undefined);
   const marker = piMarkerFor(opts.owner, opts.repo, opts.prNumber);
@@ -85,7 +86,7 @@ export async function loadPiReviewPriorContext(opts: {
   const candidates: ModelPublicationCandidate[] = [];
   const seenBodies = new Set<string>();
   const pushCandidate = (body: string, sha?: string) => {
-    if (!body || !body.includes(marker)) return;
+    if (!body?.includes(marker)) return;
     const resolvedSha = sha ?? /Reviewed commit:\s*`([0-9a-fA-F]{7,40})`/.exec(body)?.[1] ?? "";
     if (!resolvedSha) return;
     candidates.push({ body, sha: resolvedSha });
@@ -182,5 +183,6 @@ export async function loadPiReviewPriorContext(opts: {
     ...(previousSha ? { previousSha } : {}),
     verified,
     reviewRound,
+    prComments: comments,
   };
 }
