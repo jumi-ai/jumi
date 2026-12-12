@@ -6,5 +6,5 @@ setup:
   kinds: [implement, followup]
 
 verify:
-  run: cd scripts/opencode && bun run lint && bun run typecheck
+  run: cd scripts/opencode && bun run lint && bun run typecheck && bun run knip && bun run verify:ratchet
   timeout: 5

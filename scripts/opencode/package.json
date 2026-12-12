@@ -10,6 +10,7 @@
     "lint:all": "biome check src test package.json tsconfig.json knip.json ../../.gitea/opencode-review.json ../../.gitea/opencode-implement.json",
     "lint:repo": "bun run src/repo_lint.ts",
     "knip": "knip --include files,dependencies,exports,types",
+    "verify:ratchet": "bun run src/verify_ratchet.ts",
     "test": "bun test",
     "test:pg": "bun test ./test/*_pg.test.ts",
     "test:coverage": "bun test --coverage",

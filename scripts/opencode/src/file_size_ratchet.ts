@@ -172,16 +172,22 @@ export type RatchetResult =
   | { kind: "skipped"; reason: string; notice: string }
   | { kind: "error"; reason: string; notice: string };
 
-/** Compare the working tree under `srcDir` against the base commit. */
+/** Compare the working tree under `srcDir` against the base commit.
+ *
+ * `opts.requireBase` turns an unresolvable base into an `error` instead of
+ * a local `skipped` pass. Pre-push verify passes it so a missing
+ * remote-tracking default branch fails the push; the ordinary local check
+ * (including `bun test`) keeps the skip behavior by omitting it. */
 export function runFileSizeRatchet(
   repoRoot: string,
   srcDir: string,
   srcPrefix: string,
-  env: Record<string, string | undefined> = process.env
+  env: Record<string, string | undefined> = process.env,
+  opts: { requireBase?: boolean } = {}
 ): RatchetResult {
   const base = resolveBaseCommit(repoRoot, env);
   if (base.kind === "skipped") {
-    if (env.GITHUB_ACTIONS === "true") {
+    if (env.GITHUB_ACTIONS === "true" || opts.requireBase) {
       return { kind: "error", reason: base.reason, notice: `file-size ratchet error: ${base.reason}` };
     }
     return { kind: "skipped", reason: base.reason, notice: `file-size ratchet skipped: ${base.reason}` };
