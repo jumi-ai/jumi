@@ -700,7 +700,7 @@ export async function handleGithubWebhookEvent(
     const action = peekWebhookAction(rawBody);
     // Reopen clears the closed marker for worker-only deploys. A ledger
     // outage answers 503 so the forge retries; other failures stay best-effort.
-    if (action && GITHUB_REVIEW_ACTIONS.has(action) && deps.worker?.sits?.clearPullClosed) {
+    if (action && GITHUB_REVIEW_ACTIONS.has(action) && deps.worker?.sits) {
       try {
         const payload = parsePullRequestPayload(rawBody);
         if (isRecoveryPullReopen(payload.action, payload.pull_request.state))
