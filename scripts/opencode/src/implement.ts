@@ -1636,7 +1636,9 @@ export async function implementIssue(
       branchPrefix: conventions.branchPrefix,
     });
     if (decision.status === "skip") {
-      await upsertWorkerComment(opts.api, owner, repo, issueNumber, opts.botUsername, decision.reason);
+      await upsertWorkerComment(opts.api, owner, repo, issueNumber, opts.botUsername, decision.reason).catch(
+        () => undefined
+      );
       await forgetClaim();
       await deleteCheckpointForIssueViaForge(opts.api, owner, repo, issueNumber, { log });
       return { status: "skipped", reason: decision.reason };
@@ -1647,7 +1649,7 @@ export async function implementIssue(
       throw err;
     }
     const reason = dependencyReadFailureReason(owner, repo, issueNumber, err);
-    await upsertWorkerComment(opts.api, owner, repo, issueNumber, opts.botUsername, reason);
+    await upsertWorkerComment(opts.api, owner, repo, issueNumber, opts.botUsername, reason).catch(() => undefined);
     await forgetClaim();
     await deleteCheckpointForIssueViaForge(opts.api, owner, repo, issueNumber, { log });
     return {
