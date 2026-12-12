@@ -847,15 +847,18 @@ export function isRecoveryPullReopen(action: string | undefined, state: string |
   return (action === "synchronize" || action === "synchronized") && state === "open";
 }
 
-/** Webhook reopen: split `owner/repo` and lift suppression through the shared helper. Malformed coordinates are ignored; every clear failure propagates as queue-unavailable so ingress answers 503 and the forge retries. */
-export async function clearRecoveryReopenBestEffort(sits: unknown, fullName: string, number: number): Promise<void> {
+/** Webhook reopen: split `owner/repo` and lift suppression through the shared helper. Malformed coordinates are ignored; every clear failure propagates as queue-unavailable so ingress answers 503 and the forge retries (never a swallowed best-effort catch before a 202). */
+export async function clearRecoveryReopen(sits: unknown, fullName: string, number: number): Promise<void> {
   const [owner, repo] = String(fullName ?? "").split("/");
   if (!owner || !repo) return;
   await handleRecoveryReopen(sits, owner, repo, number);
 }
 
+/** Back-compat alias: the reopen clear is durable, not best-effort. */
+export const clearRecoveryReopenBestEffort = clearRecoveryReopen;
+
 /** Webhook close: split `owner/repo` and record closure. A live-open probe lifts suppression through the shared reopen helper, so a queue-unavailable ledger failure propagates and ingress answers 503 with a forge retry; every other failure stays best-effort. */
-export async function markRecoveryIssueClosedBestEffort(
+export async function markRecoveryIssueClosed(
   sits: unknown,
   api:
     | {
@@ -884,3 +887,6 @@ export async function markRecoveryIssueClosedBestEffort(
     // Best-effort marker only.
   }
 }
+
+/** Back-compat alias: queue-unavailable failures still propagate to a 503. */
+export const markRecoveryIssueClosedBestEffort = markRecoveryIssueClosed;

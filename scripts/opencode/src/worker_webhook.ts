@@ -1,5 +1,5 @@
 import { automergeAdmissionFor, isAutomergeAdmissionError } from "./automerge_admission.ts";
-import { clearRecoveryReopenBestEffort, isRecoveryPullReopen, maybeMarkIssueClosed } from "./board_recovery_closure.ts";
+import { clearRecoveryReopen, isRecoveryPullReopen, maybeMarkIssueClosed } from "./board_recovery_closure.ts";
 import { deleteCheckpointForIssueViaForge } from "./checkpoint.ts";
 import {
   parseWorkflowJobPayload,
@@ -599,7 +599,7 @@ export async function handleWorkerWebhookEvent(
       }
       if (payload && isRecoveryPullReopen(payload.action, payload.pull_request.state)) {
         try {
-          await clearRecoveryReopenBestEffort(deps.sits, payload.repository.full_name, payload.pull_request.number);
+          await clearRecoveryReopen(deps.sits, payload.repository.full_name, payload.pull_request.number);
         } catch (err) {
           logger(`queue unavailable: ${(err as Error).message}`);
           return json(503, { error: "queue unavailable" });
@@ -1304,7 +1304,7 @@ export async function handleWorkerWebhookEvent(
       // A failed clear answers 503 so the forge retries instead of acking
       // 202 behind a stale suppression.
       try {
-        await clearRecoveryReopenBestEffort(deps.sits, payload.repository.full_name, payload.issue.number);
+        await clearRecoveryReopen(deps.sits, payload.repository.full_name, payload.issue.number);
       } catch (err) {
         logger(`queue unavailable: ${(err as Error).message}`);
         return json(503, { error: "queue unavailable" });

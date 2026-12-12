@@ -1,9 +1,9 @@
 import { hasLabel, type IssueAssignees, type PickupPolicy } from "./assignee.ts";
 import { automergeAdmissionFor, isAutomergeAdmissionError } from "./automerge_admission.ts";
 import {
-  clearRecoveryReopenBestEffort,
+  clearRecoveryReopen,
   isRecoveryPullReopen,
-  markRecoveryIssueClosedBestEffort,
+  markRecoveryIssueClosed,
 } from "./board_recovery_closure.ts";
 import { deleteCheckpointForIssueViaForge } from "./checkpoint.ts";
 import {
@@ -711,7 +711,7 @@ export async function handleGithubWebhookEvent(
       }
       if (payload && isRecoveryPullReopen(payload.action, payload.pull_request.state)) {
         try {
-          await clearRecoveryReopenBestEffort(
+          await clearRecoveryReopen(
             deps.worker.sits,
             payload.repository.full_name,
             payload.pull_request.number
@@ -1647,7 +1647,7 @@ export async function handleGithubWebhookEvent(
     // propagates to the outer catch below so ingress answers 503 and the
     // forge retries instead of acking 202 behind a stale closed marker.
     if (payload.action === "reopened")
-      await clearRecoveryReopenBestEffort(deps.worker.sits, payload.repository.full_name, payload.issue.number);
+      await clearRecoveryReopen(deps.worker.sits, payload.repository.full_name, payload.issue.number);
     if (payload.action === "closed" || payload.action === "merged") {
       try {
         const owner = payload.repository.full_name.split("/")[0] ?? "";
@@ -1756,7 +1756,7 @@ export async function handleGithubWebhookEvent(
           } catch {
             // Best-effort handoff/checkpoint cleanup only.
           }
-          await markRecoveryIssueClosedBestEffort(
+          await markRecoveryIssueClosed(
             deps.worker.sits,
             deps.worker.api,
             payload.repository.full_name,
@@ -1791,7 +1791,7 @@ export async function handleGithubWebhookEvent(
     }
 
     if (payload.action === "closed" || payload.action === "merged")
-      await markRecoveryIssueClosedBestEffort(
+      await markRecoveryIssueClosed(
         deps.worker.sits,
         deps.worker.api,
         payload.repository.full_name,
