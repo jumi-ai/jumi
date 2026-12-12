@@ -1,5 +1,14 @@
+import {
+  canonicalRepoFullName,
+  deniedReposFor,
+  isDeniedRepoFullName,
+  isSameRepoHead,
+  isSameRepoOnlyPolicy,
+} from "./gitea_admission.ts";
 import type { GiteaPRPayload, ReviewJob } from "./types.ts";
 import { isObjectLike } from "./util/object.ts";
+
+export { canonicalRepoFullName, isDeniedRepoFullName, isSameRepoHead, isSameRepoOnlyPolicy };
 
 export interface WebhookPolicy {
   giteaUrl: string;
@@ -11,78 +20,8 @@ export interface WebhookPolicy {
   sameRepoOnly?: boolean;
 }
 
-/** Canonical `owner/repo` (lowercased) or undefined when the identity is malformed/ambiguous. */
-export function canonicalRepoFullName(fullName: unknown): string | undefined {
-  if (typeof fullName !== "string") return undefined;
-  const trimmed = fullName.trim();
-  if (!trimmed) return undefined;
-  const parts = trimmed.split("/");
-  if (parts.length !== 2) return undefined;
-  const owner = (parts[0] ?? "").trim();
-  const repo = (parts[1] ?? "").trim();
-  if (!owner || !repo) return undefined;
-  if (/\s/.test(owner) || /\s/.test(repo)) return undefined;
-  return `${owner.toLowerCase()}/${repo.toLowerCase()}`;
-}
-
-function deniedListFor(policy: WebhookPolicy): readonly string[] {
-  const raw =
-    (policy as { deniedRepos?: readonly string[] }).deniedRepos ??
-    (policy as { giteaDeniedRepos?: readonly string[] }).giteaDeniedRepos ??
-    (policy as { denied?: readonly string[] }).denied ??
-    [];
-  return raw;
-}
-
-/** Deny takes precedence over owner wildcards and repo allow entries. Case-insensitive exact match. */
-export function isDeniedRepoFullName(fullName: string, deniedRepos: readonly string[] | undefined | null): boolean {
-  const canonical = canonicalRepoFullName(fullName);
-  if (!canonical) return false;
-  for (const entry of deniedRepos ?? []) {
-    const entryCanonical = canonicalRepoFullName(entry);
-    if (entryCanonical && entryCanonical === canonical) return true;
-  }
-  return false;
-}
-
 function isDeniedRepoPolicy(fullName: string, policy: WebhookPolicy): boolean {
-  return isDeniedRepoFullName(fullName, deniedListFor(policy));
-}
-
-function truthyFlag(value: string | undefined | null): boolean {
-  if (value === undefined || value === null) return false;
-  const normalized = value.trim().toLowerCase();
-  return ["1", "true", "yes", "y", "on"].includes(normalized);
-}
-
-/** Whether the policy opts into same-repo-only PR heads. */
-export function isSameRepoOnlyPolicy(policy: WebhookPolicy): boolean {
-  const anyPolicy = policy as WebhookPolicy & {
-    sameRepoOnly?: unknown;
-    requireSameRepo?: unknown;
-    requireSameRepoOnly?: unknown;
-    sameRepoOnlyPRs?: unknown;
-    giteaSameRepoOnly?: unknown;
-  };
-  for (const value of [
-    anyPolicy.sameRepoOnly,
-    anyPolicy.requireSameRepo,
-    anyPolicy.requireSameRepoOnly,
-    anyPolicy.sameRepoOnlyPRs,
-    anyPolicy.giteaSameRepoOnly,
-  ]) {
-    if (value === true) return true;
-    if (typeof value === "string" && truthyFlag(value)) return true;
-  }
-  return false;
-}
-
-/** Case-insensitive same-repo head check. Missing/ambiguous identity is not same-repo. */
-export function isSameRepoHead(headFullName: unknown, owner: string, repo: string): boolean {
-  const canonicalHead = canonicalRepoFullName(headFullName);
-  const canonicalBase = canonicalRepoFullName(`${owner}/${repo}`);
-  if (!canonicalHead || !canonicalBase) return false;
-  return canonicalHead === canonicalBase;
+  return isDeniedRepoFullName(fullName, deniedReposFor(policy));
 }
 
 const REVIEW_ACTIONS = new Set(["opened", "reopened", "synchronized", "synchronize"]);

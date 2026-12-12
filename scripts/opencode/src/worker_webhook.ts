@@ -16,6 +16,12 @@ import {
   shouldEnqueuePullAssign,
   shouldEnqueuePullRejectedFollowUpWithTrust,
 } from "./followup_webhook.ts";
+import {
+  decideEventRepoAdmission,
+  decideSameRepoOnlyForEvent,
+  deniedReposFor,
+  isSameRepoOnlyPolicy,
+} from "./gitea_admission.ts";
 import { extractClosingIssueNumbers, type IssueApi, upsertWorkerComment } from "./gitea_issues.ts";
 import { settleHeldCancelThroughGate } from "./hold_cancel.ts";
 import {
@@ -38,153 +44,10 @@ import { isKickableSitReason, normalizeSitReason, type RouterSitStore } from "./
 import type { HoldStatusApi } from "./suggestion_hold.ts";
 import type { IssueJob, ReviewJob } from "./types.ts";
 import { errorMessage } from "./util/error.ts";
-import { isObjectLike } from "./util/object.ts";
-import {
-  assertRepositoryPolicy,
-  canonicalRepoFullName,
-  isDeniedRepoFullName,
-  isSameRepoHead,
-  isSameRepoOnlyPolicy,
-  parsePullRequestPayload,
-  peekWebhookAction,
-  type WebhookPolicy,
-} from "./webhook.ts";
+import { assertRepositoryPolicy, parsePullRequestPayload, peekWebhookAction, type WebhookPolicy } from "./webhook.ts";
 import { settleReviewsForClosedPull } from "./worker_pr_close.ts";
 
 export { settleReviewsForClosedPull };
-
-function deniedReposFor(policy: WebhookPolicy): readonly string[] {
-  const anyPolicy = policy as WebhookPolicy & {
-    deniedRepos?: readonly string[];
-    giteaDeniedRepos?: readonly string[];
-    denied?: readonly string[];
-  };
-  return anyPolicy.deniedRepos ?? anyPolicy.giteaDeniedRepos ?? anyPolicy.denied ?? [];
-}
-
-/** Gitea admission before any event-specific forge read, ledger op, or follow-up.
- * Denied or malformed event repository never touches forge/store. Valid
- * out-of-scope is a successful skip; malformed identity is a 400. */
-function giteaAdmissionResponse(
-  rawBody: Uint8Array,
-  policy: WebhookPolicy,
-  logger: (message: string) => void
-): Response | undefined {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(new TextDecoder().decode(rawBody));
-  } catch {
-    return undefined;
-  }
-  if (!isObjectLike(parsed)) return undefined;
-  const repository = (parsed as { repository?: unknown }).repository;
-  if (repository === undefined) return undefined;
-  if (!isObjectLike(repository)) {
-    logger("invalid webhook payload: missing repository");
-    return json(400, { error: "invalid webhook payload" });
-  }
-  const fullName = (repository as { full_name?: unknown }).full_name;
-  if (typeof fullName !== "string" || !fullName) return undefined;
-  if (!canonicalRepoFullName(fullName)) {
-    logger(`invalid webhook payload: missing repository.full_name`);
-    return json(400, { error: "invalid webhook payload" });
-  }
-  if (isDeniedRepoFullName(fullName, deniedReposFor(policy))) {
-    logger(`repository not allowed: ${fullName}`);
-    return skipped("repository not allowed", logger);
-  }
-  return undefined;
-}
-
-/** Resolve the authoritative head identity when the payload omits it (opt-in policy).
- * Returns the head full_name when known, undefined when still missing, and throws
- * the forge error so callers map retryable failures to 503. */
-async function resolveAuthoritativeHeadFullName(
-  api: unknown,
-  owner: string,
-  repo: string,
-  prNumber: number | undefined
-): Promise<string | undefined> {
-  if (prNumber === undefined || !Number.isFinite(prNumber)) return undefined;
-  const getPR = (api as { getPR?: (o: string, r: string, n: number) => Promise<unknown> } | undefined)?.getPR;
-  if (typeof getPR !== "function") return undefined;
-  const pr = (await (getPR as (o: string, r: string, n: number) => Promise<unknown>).call(
-    api,
-    owner,
-    repo,
-    prNumber
-  )) as
-    | {
-        head?: { repo?: { full_name?: unknown } | null } | null;
-      }
-    | null
-    | undefined;
-  const fullName = pr?.head?.repo?.full_name;
-  return typeof fullName === "string" && fullName ? fullName : undefined;
-}
-
-/** Opt-in same-repo-only gate for the direct event repository PR (before work/checkout).
- * Foreign heads skip; missing heads resolve via the authoritative PR when available. */
-async function sameRepoOnlyDirectResponse(
-  rawBody: Uint8Array,
-  policy: WebhookPolicy,
-  api: unknown,
-  logger: (message: string) => void
-): Promise<Response | undefined> {
-  if (!isSameRepoOnlyPolicy(policy)) return undefined;
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(new TextDecoder().decode(rawBody));
-  } catch {
-    return undefined;
-  }
-  if (!isObjectLike(parsed)) return undefined;
-  const record = parsed as Record<string, unknown>;
-  const repository = record.repository;
-  const pull = (record.pull_request ?? record.issue) as
-    | { number?: unknown; head?: { repo?: { full_name?: unknown } | null } | null }
-    | undefined;
-  if (!isObjectLike(repository) || pull === undefined || pull === null || !isObjectLike(pull)) return undefined;
-  const baseFullName = (repository as { full_name?: unknown }).full_name;
-  if (typeof baseFullName !== "string" || !canonicalRepoFullName(baseFullName)) return undefined;
-  const [owner, repo] = baseFullName.trim().split("/");
-  if (!owner || !repo) return undefined;
-  const head = (pull as { head?: unknown }).head;
-  const headFullName =
-    head !== null && typeof head === "object" && head !== undefined
-      ? ((head as { repo?: { full_name?: unknown } | null }).repo?.full_name as unknown)
-      : undefined;
-  if (typeof headFullName === "string" && headFullName) {
-    if (!isSameRepoHead(headFullName, owner.trim(), repo.trim())) {
-      logger("skipped fork pull request");
-      return skipped("fork pull request", logger);
-    }
-    return undefined;
-  }
-  // Missing head identity: resolve from the authoritative PR when available.
-  const prNumber =
-    typeof (pull as { number?: unknown }).number === "number"
-      ? ((pull as { number: number }).number as number)
-      : undefined;
-  // Ordinary issue implementation begins from the admitted repo default branch: no head needed.
-  if (prNumber === undefined) return undefined;
-  try {
-    const resolved = await resolveAuthoritativeHeadFullName(api, owner.trim(), repo.trim(), prNumber);
-    if (resolved === undefined) {
-      logger("skipped fork pull request");
-      return skipped("fork pull request", logger);
-    }
-    if (!isSameRepoHead(resolved, owner.trim(), repo.trim())) {
-      logger("skipped fork pull request");
-      return skipped("fork pull request", logger);
-    }
-  } catch (err) {
-    if (isQueueUnavailable(err)) throw err;
-    logger("skipped fork pull request");
-    return skipped("fork pull request", logger);
-  }
-  return undefined;
-}
 
 export type WorkerWebhookPolicy = WebhookPolicy & {
   botUsername: string;
@@ -687,12 +550,24 @@ export async function handleWorkerWebhookEvent(
   if (event === "ping" || eventType === "ping") return json(200, { ok: true });
   // Gitea admission before any event-specific forge read, ledger op, or follow-up.
   {
-    const admission = giteaAdmissionResponse(rawBody, policy, logger);
-    if (admission) return admission;
+    const admission = decideEventRepoAdmission(rawBody, deniedReposFor(policy));
+    if (admission.kind === "invalid") {
+      logger(`invalid webhook payload: missing ${admission.field}`);
+      return json(400, { error: "invalid webhook payload" });
+    }
+    if (admission.kind === "denied") {
+      logger(`repository not allowed: ${admission.fullName}`);
+      return skipped("repository not allowed", logger);
+    }
   }
   try {
-    const sameRepo = await sameRepoOnlyDirectResponse(rawBody, policy, deps.api, logger);
-    if (sameRepo) return sameRepo;
+    const sameRepo = await decideSameRepoOnlyForEvent(rawBody, isSameRepoOnlyPolicy(policy), deps.api, {
+      includeIssueFallback: true,
+    });
+    if (sameRepo.kind === "skip") {
+      logger("skipped fork pull request");
+      return skipped("fork pull request", logger);
+    }
   } catch (err) {
     if (isQueueUnavailable(err)) {
       logger(`queue unavailable: ${errorMessage(err)}`);
