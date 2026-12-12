@@ -1,8 +1,8 @@
 /**
- * Pi repository `setup` for implement and follow-up (jumi#1235).
+ * Pi repository `setup` for implement, follow-up and conflict (jumi#1235).
  *
  * Shared GitHub/Gitea Pi worker path runs the repository's own `setup`
- * once per admitted implement or ordinary follow-up, after the existing
+ * once per admitted implement, ordinary follow-up or conflict, after the existing
  * skip gates and before the first Pi session, independently of `verify`.
  * Same default-branch selection, kind filtering, timeout/cap, worktree
  * cleanup, prompt block and failure policy as legacy (`runRepoSetupForKind`).
@@ -32,7 +32,7 @@ export interface PiRepoSetupOptions {
   api: { getRepoFile?: unknown; getRepo?: unknown };
   owner: string;
   repo: string;
-  kind: "implement" | "follow-up";
+  kind: "implement" | "follow-up" | "conflict";
   workdir: string;
   defaultBranch?: string;
   giteaUrl: string;
@@ -77,7 +77,7 @@ async function restoreParentStaged(stashed: Array<{ path: string; content: strin
 }
 
 /**
- * Run the repository setup once for a Pi implement/follow-up job. Never
+ * Run the repository setup once for a Pi implement/follow-up/conflict job. Never
  * throws for a setup outcome (the failure policy decides); throws only for
  * input-delivery failures (scratch/sandbox) like the session would.
  */
