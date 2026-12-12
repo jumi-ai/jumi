@@ -1,5 +1,6 @@
 import { hasLabel, type IssueAssignees, type PickupPolicy } from "./assignee.ts";
 import { automergeAdmissionFor, isAutomergeAdmissionError } from "./automerge_admission.ts";
+import { handleRecoveryReopen, maybeMarkIssueClosed } from "./board_recovery_closure.ts";
 import { deleteCheckpointForIssueViaForge } from "./checkpoint.ts";
 import {
   parseWorkflowJobPayload,
@@ -702,6 +703,9 @@ export async function handleGithubWebhookEvent(
           await deps.worker.sits
             ?.clearPullClosed?.(reopenOwner, reopenRepo, payload.pull_request.number)
             .catch(() => undefined);
+          await handleRecoveryReopen(deps.worker.sits, reopenOwner, reopenRepo, payload.pull_request.number).catch(
+            () => undefined
+          );
         }
       } catch {
         // Best-effort marker clear only.
@@ -1628,6 +1632,17 @@ export async function handleGithubWebhookEvent(
     if (event !== "issues") return skipped(`unsupported event ${event ?? "unknown"}`, logger);
 
     const payload = parseIssuesPayload(rawBody);
+    if (payload.action === "reopened" || payload.action === "opened") {
+      try {
+        const [reOwner, reRepo] = payload.repository.full_name.split("/");
+        if (reOwner && reRepo) {
+          await deps.worker.sits?.clearPullClosed?.(reOwner, reRepo, payload.issue.number).catch(() => undefined);
+          await handleRecoveryReopen(deps.worker.sits, reOwner, reRepo, payload.issue.number).catch(() => undefined);
+        }
+      } catch {
+        /* Best-effort reopen clear only. */
+      }
+    }
     if (payload.action === "closed" || payload.action === "merged") {
       try {
         const owner = payload.repository.full_name.split("/")[0] ?? "";
@@ -1736,6 +1751,21 @@ export async function handleGithubWebhookEvent(
           } catch {
             // Best-effort handoff/checkpoint cleanup only.
           }
+          try {
+            const [mOwner, mRepo] = payload.repository.full_name.split("/");
+            if (mOwner && mRepo) {
+              await maybeMarkIssueClosed(
+                deps.worker.sits,
+                deps.worker.api,
+                mOwner,
+                mRepo,
+                payload.issue.number,
+                logger
+              ).catch(() => undefined);
+            }
+          } catch {
+            // Best-effort marker only.
+          }
           const cleared = await clearGithubSit(
             deps.worker.sits,
             payload.repository.full_name.split("/")[0] ?? "",
@@ -1761,6 +1791,24 @@ export async function handleGithubWebhookEvent(
         return skipped(decision.reason, logger);
       }
       return skipped("no blocked issues to wake", logger);
+    }
+
+    if (payload.action === "closed" || payload.action === "merged") {
+      try {
+        const [cOwner, cRepo] = payload.repository.full_name.split("/");
+        if (cOwner && cRepo) {
+          await maybeMarkIssueClosed(
+            deps.worker.sits,
+            deps.worker.api,
+            cOwner,
+            cRepo,
+            payload.issue.number,
+            logger
+          ).catch(() => undefined);
+        }
+      } catch {
+        // Best-effort marker only; the enqueue below owns the response.
+      }
     }
 
     return await enqueueJobs(jobs, deps.worker.queue, delivery, logger, deps.worker.sits);

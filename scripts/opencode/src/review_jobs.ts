@@ -4,6 +4,7 @@ import {
   MemoryAutomergeReconcileStore,
   PgAutomergeReconcileStore,
 } from "./automerge_reconcile.ts";
+import { handleRecoveryReopen as handleRecoveryReopenForJobs } from "./board_recovery_closure.ts";
 import { CI_PENDING_REASON, isCiLookupRetryMarker, isCiWaitMarker, isCiWaitSkipReason } from "./ci.ts";
 import {
   FOLLOW_UP_WAKE_CAUSES_SCHEMA_SQL,
@@ -1695,7 +1696,7 @@ export class MemoryReviewJobStore implements ReviewJobStore {
       // A reopen means the pull is open again: drop the closed marker even
       // when this enqueue dedupes against the terminal row (same SHA).
       if (isPullReopenAction(job.action)) {
-        await this.sits.clearPullClosed?.(job.owner, job.repo, job.prNumber);
+        await handleRecoveryReopenForJobs(this.sits, job.owner, job.repo, job.prNumber).catch(() => undefined);
       }
       const sameKey = this.rows.filter((row) => row.jobKey === key);
       // A follow-up body-only refresh re-queues the same head after a failed
@@ -1807,6 +1808,7 @@ export class MemoryReviewJobStore implements ReviewJobStore {
       });
       await this.sits.clear(job.owner, job.repo, job.prNumber);
       await this.sits.clearPullClosed?.(job.owner, job.repo, job.prNumber);
+      await handleRecoveryReopenForJobs(this.sits, job.owner, job.repo, job.prNumber).catch(() => undefined);
       return { key, queued: true };
     });
   }
@@ -1823,6 +1825,17 @@ export class MemoryReviewJobStore implements ReviewJobStore {
         (isPullReopenAction(job.action) || job.action === "synchronize" || job.action === "synchronized")
       ) {
         await this.sits.clearPullClosed?.(job.owner, job.repo, job.prNumber);
+        await handleRecoveryReopenForJobs(this.sits, job.owner, job.repo, job.prNumber).catch(() => undefined);
+      }
+      if (
+        (job.action === "reopened" || job.action === "opened") &&
+        Number.isFinite(job.issueNumber) &&
+        (job.issueNumber as number) > 0
+      ) {
+        await this.sits.clearPullClosed?.(job.owner, job.repo, job.issueNumber as number);
+        await handleRecoveryReopenForJobs(this.sits, job.owner, job.repo, job.issueNumber as number).catch(
+          () => undefined
+        );
       }
       const key = workerJobKey(job);
       const kind = workerJobKind(job);
@@ -4809,6 +4822,9 @@ export class PgReviewJobStore implements ReviewJobStore {
       opts?.waitUntilMs != null && opts?.waitMarker != null ? new Date(opts.waitUntilMs).toISOString() : null;
     const waitMarker = opts?.waitUntilMs != null && opts?.waitMarker != null ? opts.waitMarker : null;
     const wantsWait = waitUntilIso != null && waitMarker != null;
+    if (reopened) {
+      await handleRecoveryReopenForJobs(this.sits, job.owner, job.repo, job.prNumber).catch(() => undefined);
+    }
     return this.sql.begin(async (tx) => {
       if (reopened) {
         await tx.unsafe(`DELETE FROM closed_pulls WHERE owner = $1 AND repo = $2 AND number = $3`, [
@@ -4946,6 +4962,17 @@ export class PgReviewJobStore implements ReviewJobStore {
     const key = workerJobKey(job);
     const kind = workerJobKind(job);
     let followUpSupersededCount = 0;
+    if (
+      job.prNumber &&
+      (isPullReopenAction(job.action) || job.action === "synchronize" || job.action === "synchronized")
+    ) {
+      await handleRecoveryReopenForJobs(this.sits, job.owner, job.repo, job.prNumber).catch(() => undefined);
+    }
+    if ((job.action === "reopened" || job.action === "opened") && Number.isFinite(job.issueNumber)) {
+      await handleRecoveryReopenForJobs(this.sits, job.owner, job.repo, job.issueNumber as number).catch(
+        () => undefined
+      );
+    }
     const result = await this.sql.begin(async (tx) => {
       // A reopen/synchronize means the pull is open again: drop the closed
       // marker even when this enqueue dedupes or parks behind inflight work.
@@ -4960,6 +4987,29 @@ export class PgReviewJobStore implements ReviewJobStore {
           job.repo,
           job.prNumber,
         ]);
+        await tx
+          .unsafe(`DELETE FROM recovery_suppressions WHERE owner = $1 AND repo = $2 AND number = $3`, [
+            job.owner,
+            job.repo,
+            job.prNumber,
+          ])
+          .catch(() => undefined);
+      }
+      if ((job.action === "reopened" || job.action === "opened") && Number.isFinite(job.issueNumber)) {
+        await tx
+          .unsafe(`DELETE FROM closed_pulls WHERE owner = $1 AND repo = $2 AND number = $3`, [
+            job.owner,
+            job.repo,
+            job.issueNumber,
+          ])
+          .catch(() => undefined);
+        await tx
+          .unsafe(`DELETE FROM recovery_suppressions WHERE owner = $1 AND repo = $2 AND number = $3`, [
+            job.owner,
+            job.repo,
+            job.issueNumber,
+          ])
+          .catch(() => undefined);
       }
       if (isFollowUpKind(kind)) {
         if (job.prNumber) {

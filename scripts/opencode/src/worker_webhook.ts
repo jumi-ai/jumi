@@ -1,4 +1,5 @@
 import { automergeAdmissionFor, isAutomergeAdmissionError } from "./automerge_admission.ts";
+import { handleRecoveryReopen, maybeMarkIssueClosed } from "./board_recovery_closure.ts";
 import { deleteCheckpointForIssueViaForge } from "./checkpoint.ts";
 import {
   parseWorkflowJobPayload,
@@ -38,7 +39,7 @@ import type { HoldStatusApi } from "./suggestion_hold.ts";
 import type { IssueJob, ReviewJob } from "./types.ts";
 import { errorMessage } from "./util/error.ts";
 import { assertRepositoryPolicy, parsePullRequestPayload, peekWebhookAction, type WebhookPolicy } from "./webhook.ts";
-import { markPullClosedBestEffort, settleReviewsForClosedPull } from "./worker_pr_close.ts";
+import { settleReviewsForClosedPull } from "./worker_pr_close.ts";
 
 export { settleReviewsForClosedPull };
 
@@ -588,10 +589,14 @@ export async function handleWorkerWebhookEvent(
       try {
         const payload = parsePullRequestPayload(rawBody);
         const [reopenOwner, reopenRepo] = payload.repository.full_name.split("/");
-        if (reopenOwner && reopenRepo)
+        if (reopenOwner && reopenRepo) {
           await deps.sits
             ?.clearPullClosed?.(reopenOwner, reopenRepo, payload.pull_request.number)
             .catch(() => undefined);
+          await handleRecoveryReopen(deps.sits, reopenOwner, reopenRepo, payload.pull_request.number).catch(
+            () => undefined
+          );
+        }
       } catch {
         /* Best-effort marker clear only. */
       }
@@ -1290,6 +1295,17 @@ export async function handleWorkerWebhookEvent(
     }
 
     const payload = parseIssuesPayload(rawBody);
+    if (payload.action === "reopened" || payload.action === "opened") {
+      try {
+        const [reOwner, reRepo] = payload.repository.full_name.split("/");
+        if (reOwner && reRepo) {
+          await deps.sits?.clearPullClosed?.(reOwner, reRepo, payload.issue.number).catch(() => undefined);
+          await handleRecoveryReopen(deps.sits, reOwner, reRepo, payload.issue.number).catch(() => undefined);
+        }
+      } catch {
+        /* Best-effort reopen clear only. */
+      }
+    }
     if (payload.action === "closed" || payload.action === "merged") {
       try {
         const owner = payload.repository.full_name.split("/")[0] ?? "";
@@ -1376,7 +1392,9 @@ export async function handleWorkerWebhookEvent(
               repo: payload.repository.full_name.split("/")[1] ?? "",
             };
             if (owner && repo && deps.sits) {
-              await markPullClosedBestEffort(deps.sits, owner, repo, payload.issue.number, logger);
+              await maybeMarkIssueClosed(deps.sits, deps.api, owner, repo, payload.issue.number, logger).catch(
+                () => undefined
+              );
               const cleared = await clearSitForEnqueue(deps.sits, owner, repo, payload.issue.number, logger);
               if (cleared) return cleared;
             }
@@ -1419,6 +1437,21 @@ export async function handleWorkerWebhookEvent(
         return skipped(decision.reason, logger);
       }
       return skipped("no blocked issues to wake", logger);
+    }
+
+    // The closed issue itself leaves the recovery board whether or not a
+    // dependent wakes; the woken dependent continues under wake rules.
+    if (payload.action === "closed" || payload.action === "merged") {
+      try {
+        const [cOwner, cRepo] = payload.repository.full_name.split("/");
+        if (cOwner && cRepo) {
+          await maybeMarkIssueClosed(deps.sits, deps.api, cOwner, cRepo, payload.issue.number, logger).catch(
+            () => undefined
+          );
+        }
+      } catch {
+        // Best-effort marker only; the enqueue below owns the response.
+      }
     }
 
     if (jobs.length === 1) {
