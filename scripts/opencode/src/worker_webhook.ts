@@ -1,5 +1,5 @@
 import { automergeAdmissionFor, isAutomergeAdmissionError } from "./automerge_admission.ts";
-import { handleRecoveryReopen, isRecoveryPullReopen, maybeMarkIssueClosed } from "./board_recovery_closure.ts";
+import { clearRecoveryReopenBestEffort, isRecoveryPullReopen, maybeMarkIssueClosed } from "./board_recovery_closure.ts";
 import { deleteCheckpointForIssueViaForge } from "./checkpoint.ts";
 import {
   parseWorkflowJobPayload,
@@ -591,27 +591,13 @@ export async function handleWorkerWebhookEvent(
     ) {
       try {
         const payload = parsePullRequestPayload(rawBody);
-        // One reopen rule for both forges: `synchronize` clears only when
-        // the payload says open; nothing else lifts suppression.
-        const isReopenClear = isRecoveryPullReopen(payload.action, payload.pull_request.state);
-        if (isReopenClear) {
-          const [reopenOwner, reopenRepo] = payload.repository.full_name.split("/");
-          if (reopenOwner && reopenRepo) {
-            // One shared helper clears both the legacy closed marker and the
-            // repair suppression; a ledger outage throws so ingress answers 503.
-            await handleRecoveryReopen(deps.sits, reopenOwner, reopenRepo, payload.pull_request.number).catch(
-              (err: unknown) => {
-                if (isQueueUnavailable(err)) throw err;
-              }
-            );
-          }
-        }
+        if (isRecoveryPullReopen(payload.action, payload.pull_request.state))
+          await clearRecoveryReopenBestEffort(deps.sits, payload.repository.full_name, payload.pull_request.number);
       } catch (err) {
         if (isQueueUnavailable(err)) {
           logger(`queue unavailable: ${(err as Error).message}`);
           return json(503, { error: "queue unavailable" });
         }
-        /* Best-effort marker clear only. */
       }
     }
     if (action === "opened") {
@@ -1308,22 +1294,14 @@ export async function handleWorkerWebhookEvent(
     }
 
     const payload = parseIssuesPayload(rawBody);
-    // Reopen evidence for issues is `reopened` only; one shared helper
-    // clears both the legacy closed marker and the repair suppression.
     if (payload.action === "reopened") {
       try {
-        const [reOwner, reRepo] = payload.repository.full_name.split("/");
-        if (reOwner && reRepo) {
-          await handleRecoveryReopen(deps.sits, reOwner, reRepo, payload.issue.number).catch((err: unknown) => {
-            if (isQueueUnavailable(err)) throw err;
-          });
-        }
+        await clearRecoveryReopenBestEffort(deps.sits, payload.repository.full_name, payload.issue.number);
       } catch (err) {
         if (isQueueUnavailable(err)) {
           logger(`queue unavailable: ${(err as Error).message}`);
           return json(503, { error: "queue unavailable" });
         }
-        /* Best-effort reopen clear only. */
       }
     }
     if (payload.action === "closed" || payload.action === "merged") {
