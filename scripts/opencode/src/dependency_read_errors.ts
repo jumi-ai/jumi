@@ -22,10 +22,10 @@ const DEPENDENCY_READ_CONTEXT = Symbol.for("jumi.dependencyReadContext");
  * bounded: raw forge bodies (403/429 pages, rate-limit text) never reach
  * issue comments or logs unbounded.
  */
-export const DEPENDENCY_READ_ERROR_DETAIL_MAX_CHARS = 1000;
+const DEPENDENCY_READ_ERROR_DETAIL_MAX_CHARS = 1000;
 
 /** Bound for a full worker-visible dependency-read skip reason. */
-export const DEPENDENCY_READ_REASON_MAX_CHARS = 2000;
+const DEPENDENCY_READ_REASON_MAX_CHARS = 2000;
 
 function dependencyReadDetailOf(err: unknown): string {
   const detail = errorMessage(err);
