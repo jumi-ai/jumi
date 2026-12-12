@@ -65,9 +65,6 @@ function localBranchNumber(ref: string | undefined, branchPrefix?: string): numb
   return Number(match[1]);
 }
 
-const PRIORITY_HEADING_RE =
-  /^(#{1,6}\s+.*?(requirements?|required behavior|done when|acceptance|\btests?\b|scope|exclusions?).*?)$/gim;
-
 function splitSections(body: string): Array<{ heading: string; text: string; priority: boolean }> {
   const lines = body.split("\n");
   const sections: Array<{ heading: string; lines: string[] }> = [];
@@ -349,6 +346,7 @@ export async function loadPiReviewScope(input: PiScopeInput): Promise<PiScopeRes
   });
   let selectedNewest: Comment[] = [];
   let examined = 0;
+  let truncatedTrusted = false;
   if (effectiveTrusted !== undefined) {
     const authorizedAll: Comment[] = [];
     for (const c of byNewest) {
@@ -357,6 +355,7 @@ export async function loadPiReviewScope(input: PiScopeInput): Promise<PiScopeRes
     }
     examined = byNewest.length;
     selectedNewest = authorizedAll.slice(0, 2);
+    truncatedTrusted = authorizedAll.length > selectedNewest.length;
   } else {
     const selected: Comment[] = [];
     const distinctChecked = new Set<string>();
@@ -411,7 +410,7 @@ export async function loadPiReviewScope(input: PiScopeInput): Promise<PiScopeRes
     void issueKey;
   }
   const totalEligible = eligible.length;
-  const incompleteSelection = examined < totalEligible;
+  const incompleteSelection = examined < totalEligible || truncatedTrusted;
   const selectedOldest = [...selectedNewest].sort((a, b) => {
     const da = String(a.created_at ?? "");
     const db = String(b.created_at ?? "");
@@ -539,7 +538,5 @@ export async function loadPiReviewScope(input: PiScopeInput): Promise<PiScopeRes
   if (byteLength(addition) > PI_SCOPE_MAX_BYTES) {
     return { addition: unavailableNote("scope exceeds budget"), workingIssue: candidate };
   }
-  // Void unused regex to keep linter calm about the shared heading pattern.
-  void PRIORITY_HEADING_RE;
   return { addition, workingIssue: candidate };
 }
