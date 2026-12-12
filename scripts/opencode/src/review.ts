@@ -484,6 +484,12 @@ export interface PublishReviewOptions {
   writerRunner?: string | null;
   /** Signed summary block inputs (secret, identity, store record). Absent writes no block. */
   meta?: ReviewMetaPublishOpts;
+  /** Recovery: skip the top-level verdict POST when it is already present (Pi Gitea idempotent recovery). */
+  skipTopVerdict?: boolean;
+  /** Recovery: skip the verdict status POST when it is already present. */
+  skipStatus?: boolean;
+  /** Pi Gitea: an ambiguous review POST failure must throw instead of falling back to a sticky comment. */
+  strictReviewFallback?: boolean;
 }
 
 const encoder = new TextEncoder();
@@ -913,7 +919,7 @@ function leftoverAttemptedFingerprints(
   );
 }
 
-const CHECK_CONTEXT = "jumi/opencode-review";
+export const CHECK_CONTEXT = "jumi/opencode-review";
 const REVIEW_ARTIFACT = "JUMI_REVIEW.md";
 const DEFAULT_MAX_OUTPUT_BYTES = 80_000;
 export const MAX_INCOMPLETE_RETRIES = 2;
@@ -2106,7 +2112,12 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
   );
 
   let result: ReviewResult | undefined;
-  if (!parsed.verdict.incomplete) {
+  if (opts.skipTopVerdict) {
+    // Idempotent Pi recovery: the attributable top-level verdict is already
+    // on the forge, so no review or fallback POST is made for this effect.
+    result = { status: "posted" };
+  } else if (!parsed.verdict.incomplete) {
+    let reviewFailed: unknown = undefined;
     try {
       const landed = await postPullReview({
         api: forgeApi,
@@ -2126,8 +2137,18 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
         meta: metaBase,
       });
       if (landed) result = { status: "posted" };
+      else reviewFailed = new Error("pull review not posted");
     } catch (err) {
+      reviewFailed = err;
       log(`pull review not posted: ${errorMessage(err)}`);
+    }
+    if (!result && reviewFailed !== undefined && opts.strictReviewFallback) {
+      // An unknown review POST outcome never authorizes a fallback comment
+      // or another POST: recovery must first read the forge and finish only
+      // the effects known to be missing. A confirmed self-review rejection
+      // already landed via the COMMENT review above, so reaching here means
+      // the effect is ambiguous.
+      throw reviewFailed instanceof Error ? reviewFailed : new Error(String(reviewFailed));
     }
   }
 
@@ -2295,6 +2316,12 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
   if (state === "success") {
     const carriedFrom = /Carried forward from\s+`([0-9a-f]{7,40})`/i.exec(comment)?.[1];
     if (carriedFrom) description = `Carried from ${carriedFrom.slice(0, 12)}`;
+  }
+  if (opts.skipStatus) {
+    // Idempotent Pi recovery: the attributable verdict status is already on
+    // the forge, so no status POST is made for this effect.
+    await logParentDiag(log, "post_review_done", { review: reviewLabel, status: result.status });
+    return result;
   }
   await postReviewStatus(forgeApi, opts.owner, opts.repo, opts.expectedHeadSha, state, description, pr.html_url);
   await logParentDiag(log, "post_review_done", { review: reviewLabel, status: result.status });
