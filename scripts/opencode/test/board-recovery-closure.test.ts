@@ -1,10 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import {
+  clearRecoveryReopenBestEffort,
   handleRecoveryReopen,
   isBoardCandidateClosed,
   isRecoveryReopenAction,
   repairRecoveryBoardSnapshot,
 } from "../src/board_recovery_closure.ts";
+import { QueueUnavailableError } from "../src/sql_client.ts";
 
 describe("recovery closure repair snapshot", () => {
   test("only confirmed closures suppress with one lookup per candidate", async () => {
@@ -96,5 +98,52 @@ describe("recovery closure repair snapshot", () => {
       receivedAt: new Date().toISOString(),
     });
     expect(await isBoardCandidateClosed(store.sits, undefined, "o", "r", 5)).toBe(false);
+  });
+
+  test("reopen clear propagates a ledger outage so ingress answers 503", async () => {
+    // A ledger outage while clearing must reject with QueueUnavailableError
+    // (callers map it to 503 so the forge retries) instead of resolving
+    // into a 202 that strands the open object behind a stale suppression.
+    const outage = {
+      clearPullClosed: async () => {
+        throw new QueueUnavailableError("ledger down");
+      },
+    };
+    await expect(handleRecoveryReopen(outage, "o", "r", 5)).rejects.toBeInstanceOf(QueueUnavailableError);
+    await expect(clearRecoveryReopenBestEffort(outage, "o/r", 5)).rejects.toBeInstanceOf(QueueUnavailableError);
+  });
+
+  test("reopen clear propagates a ledger outage on the suppression ledger", async () => {
+    // The repair-suppression delete shares the ledger: when it is down the
+    // reopen must still reject instead of acking.
+    const outage = {
+      clearPullClosed: async () => undefined,
+      sql: {
+        unsafe: async () => {
+          throw new QueueUnavailableError("ledger down");
+        },
+      },
+    };
+    await expect(handleRecoveryReopen(outage, "o", "r", 6)).rejects.toBeInstanceOf(QueueUnavailableError);
+  });
+
+  test("reopen clear stays best-effort for non-ledger failures", async () => {
+    // A programming error (not a ledger outage) still lifts the visible
+    // suppression through the reopen timestamp instead of failing ingress.
+    const sits = {
+      clearPullClosed: async () => {
+        throw new Error("boom");
+      },
+    };
+    const forge = {
+      getPR: async () => ({ state: "closed", merged: false }),
+      getIssue: async () => ({ state: "open" }),
+    };
+    const snapshot = [{ owner: "o", repo: "r", number: 31, kind: "review" }];
+    const result = await repairRecoveryBoardSnapshot({ sits, forge, snapshot });
+    expect(result.suppressed).toBe(1);
+    expect(await isBoardCandidateClosed(sits, new Set(), "o", "r", 31)).toBe(true);
+    await handleRecoveryReopen(sits, "o", "r", 31);
+    expect(await isBoardCandidateClosed(sits, new Set(), "o", "r", 31)).toBe(false);
   });
 });
