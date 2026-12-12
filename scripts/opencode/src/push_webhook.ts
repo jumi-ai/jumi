@@ -14,6 +14,7 @@ import { needsCleanOnlyMerge } from "./ignore_conflicts_clean_only.ts";
 import type { Pull } from "./ports.ts";
 import {
   isPiCleanSkipEnabled,
+  type PushCleanSkipJob,
   resolvePushCleanSkipReader,
   shouldSkipCleanPushConflict,
 } from "./push_conflict_clean_skip.ts";
@@ -168,10 +169,7 @@ export async function shouldEnqueuePushConflicts(
   const piEnabled = isPiCleanSkipEnabled(policy.harnessMode, filterOpts?.harnessMode);
   const cleanSkipReader = resolvePushCleanSkipReader(api as { getPR?: unknown });
 
-  function shouldSkipClean(
-    pr: Pull,
-    job: Omit<IssueJob, "delivery" | "receivedAt"> & { headSha: string }
-  ): Promise<boolean> {
+  function shouldSkipClean(pr: Pull, job: PushCleanSkipJob): Promise<boolean> {
     return shouldSkipCleanPushConflict({
       reader: cleanSkipReader,
       piEnabled,
