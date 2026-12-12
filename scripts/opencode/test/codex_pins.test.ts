@@ -130,11 +130,18 @@ describe("codex renovate monitoring", () => {
     const numericRule = rules?.find((r) => r.matchDatasources?.includes("github-releases"));
     const tagRule = rules?.find((r) => r.matchDatasources?.includes("github-release-attachments"));
     expect(numericRule?.extractVersion).toBe("^rust-v(?<version>.+)$");
-    expect(numericRule?.allowedVersions).toBe("/^[0-9]+\\.[0-9]+\\.[0-9]+$/");
+    // NOTE(codex): temporarily pinned to the 0.174 line. Upstream 0.175.0
+    // deprecates/restricts -c/--config to legacy keys while
+    // scripts/opencode/src/codex.ts still hardens sandbox/approval via -c.
+    // Lift the cap and this expectation together only after the spawn
+    // migrates off -c and a pinned-binary probe proves each hardening key.
+    expect(numericRule?.allowedVersions).toBe("/^0\\.174\\.[0-9]+$/");
     expect(numericRule?.groupName).toBe("codex");
     expect(numericRule?.groupSlug).toBe("codex");
     expect(tagRule?.extractVersion).toBeUndefined();
-    expect(tagRule?.allowedVersions).toBe("/^rust-v[0-9]+\\.[0-9]+\\.[0-9]+$/");
+    // Same temporary 0.174 hold for the tag-form archive checksums; lift
+    // with the numeric codex rule (see NOTE(codex) in tool-versions.env).
+    expect(tagRule?.allowedVersions).toBe("/^rust-v0\\.174\\.[0-9]+$/");
     expect(tagRule?.groupName).toBe("codex");
     expect(tagRule?.groupSlug).toBe("codex");
     for (const r of rules ?? []) {
@@ -149,15 +156,21 @@ describe("codex renovate monitoring", () => {
     const extract = numericRule?.extractVersion ?? "^rust-v(?<version>.+)$";
     const tagVersion = new RegExp(extract).exec(pin.amdTag)?.groups?.version;
     expect(tagVersion).toBe(pin.version);
-    const allowed = allowedVersionsToRegExp(numericRule?.allowedVersions ?? "/^[0-9]+\\.[0-9]+\\.[0-9]+$/");
+    const allowed = allowedVersionsToRegExp(numericRule?.allowedVersions ?? "/^0\\.174\\.[0-9]+$/");
     expect(allowed.test(pin.version)).toBe(true);
+    expect(allowed.test("0.174.9")).toBe(true);
     expect(allowed.test("0.0.1-alpha.1")).toBe(false);
     expect(allowed.test("0.0.1-beta.1")).toBe(false);
-    expect(allowed.test(SYN_NEW_VERSION)).toBe(true);
-    const tagAllowed = allowedVersionsToRegExp(tagRule?.allowedVersions ?? "/^rust-v[0-9]+\\.[0-9]+\\.[0-9]+$/");
+    // NOTE(codex): 0.174 hold blocks newer stables until the spawn migrates
+    // off -c; the synthetic generic stable stays out while the hold lasts.
+    expect(allowed.test("0.175.0")).toBe(false);
+    expect(allowed.test(SYN_NEW_VERSION)).toBe(false);
+    const tagAllowed = allowedVersionsToRegExp(tagRule?.allowedVersions ?? "/^rust-v0\\.174\\.[0-9]+$/");
     expect(tagAllowed.test(pin.amdTag)).toBe(true);
+    expect(tagAllowed.test("rust-v0.174.9")).toBe(true);
     expect(tagAllowed.test("rust-v0.0.1-alpha.1")).toBe(false);
-    expect(tagAllowed.test(SYN_NEW_TAG)).toBe(true);
+    expect(tagAllowed.test("rust-v0.175.0")).toBe(false);
+    expect(tagAllowed.test(SYN_NEW_TAG)).toBe(false);
     expect(tagAllowed.test(SYN_NEW_VERSION)).toBe(false);
   });
 

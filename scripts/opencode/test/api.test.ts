@@ -394,11 +394,11 @@ describe("GiteaAPI", () => {
     expect(urls[1]).toContain("/issues/196/blocks?limit=50&page=1");
   });
 
-  test("treats 404 on issue dependencies and blocks as an empty list", async () => {
+  test("surfaces 404 on issue dependencies and blocks as unknown instead of empty", async () => {
     globalThis.fetch = (async () => new Response("not found", { status: 404 })) as unknown as typeof fetch;
     const api = new GiteaAPI("https://gitea.example.test", "token-1");
-    await expect(api.listIssueDependencies("owner", "repo", 206)).resolves.toEqual([]);
-    await expect(api.listIssueBlocks("owner", "repo", 196)).resolves.toEqual([]);
+    await expect(api.listIssueDependencies("owner", "repo", 206)).rejects.toThrow("404");
+    await expect(api.listIssueBlocks("owner", "repo", 196)).rejects.toThrow("404");
   });
 
   test("lists one page of repo issues with assigned_by", async () => {

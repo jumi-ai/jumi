@@ -35,7 +35,6 @@ import {
   BLOCKED_BY_FILE,
   BLOCKED_BY_REJECTED_STUCK,
   blockedOnComment,
-  checkIssueBlockers,
   collectCandidateQueue,
   formatQueueMarkdown,
   parseBlockedByArtifact,
@@ -43,6 +42,11 @@ import {
   type QueueCandidate,
   validateYield,
 } from "./dependencies.ts";
+import {
+  dependencyReadFailureReason,
+  enrichDependencyReadError,
+  sanitizeDependencyReadReason,
+} from "./dependency_read_errors.ts";
 import { type Engine, type EngineResult, type EngineRunOptions, throwIfEngineFailed, thrownRunner } from "./engine.ts";
 import { registeredEngine } from "./engine_dispatch.ts";
 import {
@@ -51,6 +55,7 @@ import {
   tipTracksAttachments,
   tipTracksEngineScratch,
 } from "./engine_scratch.ts";
+import { decideFirstRunBlockerSkip } from "./first_run_blockers.ts";
 import type { FollowUpResult } from "./followup.ts";
 import type { ForgeKind } from "./forge.ts";
 import { buildBlockedByRejectedPrompt, buildImplementPrompt, buildImplementYieldPrompt } from "./git.ts";
@@ -97,6 +102,7 @@ import {
   DEFAULT_COMMIT_MESSAGE_TEMPLATE,
   DEFAULT_PR_TITLE_TEMPLATE,
   defaultRepoConventions,
+  isOwnerFileUnreadableError,
   loadDefaultBranchSettings,
   loadRepoConventions,
   type RepoConventions,
@@ -1603,7 +1609,25 @@ export async function implementIssue(
   if (isClaimedEarlyResult(claimed)) return claimed;
   const { owner, repo, issueNumber, worktree, barePath, sanitizeEnv, engine, now, forgetClaim } = claimed;
 
-  const pulls = await opts.api.listOpenPulls(owner, repo);
+  let pulls: Awaited<ReturnType<typeof opts.api.listOpenPulls>>;
+  const dependencyReadSecrets = workerPublishSecrets(opts.giteaToken, opts.chain);
+  try {
+    pulls = await opts.api.listOpenPulls(owner, repo);
+  } catch (err) {
+    if (isOwnerFileUnreadableError(err)) {
+      await forgetClaim();
+      throw err;
+    }
+    const enriched = enrichDependencyReadError(err, { owner, repo, operation: "listOpenPulls" });
+    const reason = sanitizeDependencyReadReason(
+      dependencyReadFailureReason(owner, repo, issueNumber, enriched),
+      dependencyReadSecrets
+    );
+    await upsertWorkerComment(opts.api, owner, repo, issueNumber, opts.botUsername, reason).catch(() => undefined);
+    await forgetClaim();
+    await deleteCheckpointForIssueViaForge(opts.api, owner, repo, issueNumber, { log });
+    return { status: "skipped", reason };
+  }
   const jumiCloser = pulls.find((pr) =>
     isJumiCloserForIssue(pr, owner, repo, issueNumber, opts.botUsername, conventions.branchPrefix)
   );
@@ -1626,28 +1650,38 @@ export async function implementIssue(
     return assigned;
   }
 
+  // Shared first-run blocker decision with the Pi gate (first_run_blockers.ts):
+  // the stuck/blocked/unknown mapping lives there; only legacy
+  // persistence (claim/checkpoint cleanup) stays here.
   try {
-    const blockers = await checkIssueBlockers(opts.api, owner, repo, issueNumber, {
+    const decision = await decideFirstRunBlockerSkip(opts.api, owner, repo, issueNumber, {
       branchPrefix: conventions.branchPrefix,
     });
-    if (blockers.status === "stuck") {
-      await upsertWorkerComment(opts.api, owner, repo, issueNumber, opts.botUsername, blockers.reason);
-      await forgetClaim();
-      await deleteCheckpointForIssueViaForge(opts.api, owner, repo, issueNumber, { log });
-      return { status: "skipped", reason: blockers.reason };
-    }
-    if (blockers.status === "blocked") {
-      const reason = blockedOnComment(blockers.blockers, owner, repo);
-      await upsertWorkerComment(opts.api, owner, repo, issueNumber, opts.botUsername, reason);
+    if (decision.status === "skip") {
+      const reason =
+        decision.kind === "unknown"
+          ? sanitizeDependencyReadReason(decision.reason, dependencyReadSecrets)
+          : decision.reason;
+      await upsertWorkerComment(opts.api, owner, repo, issueNumber, opts.botUsername, reason).catch(() => undefined);
       await forgetClaim();
       await deleteCheckpointForIssueViaForge(opts.api, owner, repo, issueNumber, { log });
       return { status: "skipped", reason };
     }
   } catch (err) {
+    if (isOwnerFileUnreadableError(err)) {
+      await forgetClaim();
+      throw err;
+    }
+    const reason = sanitizeDependencyReadReason(
+      dependencyReadFailureReason(owner, repo, issueNumber, err),
+      dependencyReadSecrets
+    );
+    await upsertWorkerComment(opts.api, owner, repo, issueNumber, opts.botUsername, reason).catch(() => undefined);
     await forgetClaim();
+    await deleteCheckpointForIssueViaForge(opts.api, owner, repo, issueNumber, { log });
     return {
       status: "skipped",
-      reason: `failed to load dependencies: ${errorMessage(err)}`,
+      reason,
     };
   }
 
