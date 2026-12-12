@@ -1,11 +1,9 @@
 import { isAssignedToBot, isPullRequestIssue } from "./assignee.ts";
-import { dependencyReadFailureReason, enrichDependencyReadError } from "./dependency_read_errors.ts";
+import { enrichDependencyReadError } from "./dependency_read_errors.ts";
 import { pullRequestWorkingOnIssue } from "./gitea_issues.ts";
 import type { LinkedIssue, Pull } from "./ports.ts";
-import { isOwnerFileUnreadableError } from "./repo_settings_owner.ts";
 import { BLOCKED_BY_REJECTED_STUCK, DEPENDENCY_CYCLE_REASON } from "./skip_why_texts.ts";
 
-export { dependencyReadFailureReason } from "./dependency_read_errors.ts";
 export { BLOCKED_BY_REJECTED_STUCK, DEPENDENCY_CYCLE_REASON };
 
 export const DEPENDENCY_GRAPH_CAP = 32;
@@ -147,41 +145,6 @@ export async function checkIssueBlockers(
   if (result === "cycle" || result === "cap") return { status: "stuck", reason: DEPENDENCY_CYCLE_REASON };
   if (unresolved.size === 0) return { status: "ready" };
   return { status: "blocked", blockers: [...unresolved.values()] };
-}
-
-/**
- * Shared first-run blocker decision (jumi#1206): one mapping for the
- * legacy implement gate and the Pi gate so stuck/blocked/unknown text
- * cannot drift. Returns `ready` when the issue may proceed, otherwise a
- * retryable `skip` with the exact worker-visible reason (`blocked on …`
- * for confirmed blockers, the stuck reason, or `failed to load
- * dependencies …` for an unknown read). Callers own persistence
- * (worker comment, claim/checkpoint cleanup vs Pi skip save).
- */
-export type FirstRunBlockerDecision =
-  | { status: "ready" }
-  | { status: "skip"; kind: "stuck" | "blocked" | "unknown"; reason: string };
-
-export async function decideFirstRunBlockerSkip(
-  api: {
-    listIssueDependencies(owner: string, repo: string, index: number): Promise<LinkedIssue[]>;
-    listOpenPulls(owner: string, repo: string): Promise<Pull[]>;
-  },
-  owner: string,
-  repo: string,
-  issueNumber: number,
-  opts?: { branchPrefix?: string }
-): Promise<FirstRunBlockerDecision> {
-  try {
-    const blockers = await checkIssueBlockers(api, owner, repo, issueNumber, opts);
-    if (blockers.status === "stuck") return { status: "skip", kind: "stuck", reason: blockers.reason };
-    if (blockers.status === "blocked")
-      return { status: "skip", kind: "blocked", reason: blockedOnComment(blockers.blockers, owner, repo) };
-    return { status: "ready" };
-  } catch (err) {
-    if (isOwnerFileUnreadableError(err)) throw err;
-    return { status: "skip", kind: "unknown", reason: dependencyReadFailureReason(owner, repo, issueNumber, err) };
-  }
 }
 
 export const QUEUE_FILE = "JUMI_QUEUE.md";

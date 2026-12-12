@@ -36,14 +36,13 @@ import {
   BLOCKED_BY_REJECTED_STUCK,
   blockedOnComment,
   collectCandidateQueue,
-  decideFirstRunBlockerSkip,
-  dependencyReadFailureReason,
   formatQueueMarkdown,
   parseBlockedByArtifact,
   QUEUE_FILE,
   type QueueCandidate,
   validateYield,
 } from "./dependencies.ts";
+import { dependencyReadFailureReason } from "./dependency_read_errors.ts";
 import { type Engine, type EngineResult, type EngineRunOptions, throwIfEngineFailed, thrownRunner } from "./engine.ts";
 import { registeredEngine } from "./engine_dispatch.ts";
 import {
@@ -52,6 +51,7 @@ import {
   tipTracksAttachments,
   tipTracksEngineScratch,
 } from "./engine_scratch.ts";
+import { decideFirstRunBlockerSkip } from "./first_run_blockers.ts";
 import type { FollowUpResult } from "./followup.ts";
 import type { ForgeKind } from "./forge.ts";
 import { buildBlockedByRejectedPrompt, buildImplementPrompt, buildImplementYieldPrompt } from "./git.ts";
@@ -1627,7 +1627,7 @@ export async function implementIssue(
     return assigned;
   }
 
-  // Shared first-run blocker decision with the Pi gate (dependencies.ts):
+  // Shared first-run blocker decision with the Pi gate (first_run_blockers.ts):
   // the stuck/blocked/unknown mapping lives there; only legacy
   // persistence (claim/checkpoint cleanup) stays here.
   try {

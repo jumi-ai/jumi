@@ -1,4 +1,4 @@
-import { decideFirstRunBlockerSkip } from "./dependencies.ts";
+import { decideFirstRunBlockerSkip } from "./first_run_blockers.ts";
 import { upsertWorkerComment } from "./gitea_issues.ts";
 import type { IssueApi } from "./ports.ts";
 import { isOwnerFileUnreadableError, loadRepoConventions } from "./repo_settings.ts";
@@ -34,7 +34,7 @@ export async function runPiFirstRunBlockerGate(args: {
     if (isOwnerFileUnreadableError(err)) throw err;
     branchPrefix = undefined;
   }
-  // Shared first-run decision with legacy implement (dependencies.ts): the
+  // Shared first-run decision with legacy implement (first_run_blockers.ts): the
   // stuck/blocked/unknown mapping lives there; only Pi persistence stays
   // here.
   const decision = await decideFirstRunBlockerSkip(
