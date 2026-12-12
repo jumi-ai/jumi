@@ -21,7 +21,6 @@ import type { ForgeKind } from "./forge.ts";
 import { forgeCapabilities } from "./forge_capabilities.ts";
 import { isWipOrDraft } from "./gitea_issues.ts";
 import { githubInstallationFromPayload } from "./github_auth.ts";
-import { isPiHarnessMode } from "./harness_mode.ts";
 import {
   blockedIssueJobsToEnqueue,
   enqueueEligibleBlockedIssue,
@@ -34,6 +33,7 @@ import {
 } from "./issue_webhook.ts";
 import { isReleaseCandidateSkipReason, tryReleaseMaintainerHold } from "./maintainer_hold_release.ts";
 import { normalizeBlankTrustedSenders, withIssueAuthorPermission } from "./permissions.ts";
+import { isPiCleanSkipEnabled } from "./push_conflict_clean_skip.ts";
 import { parsePushPayload, shouldEnqueuePushConflicts } from "./push_webhook.ts";
 import type { EnqueueResult } from "./queue.ts";
 import { resolveRepoPolicy } from "./repo_policy.ts";
@@ -1350,7 +1350,7 @@ export async function handleGithubWebhookEvent(
       // Pi clean-skip already performed its single detail read (which doubles
       // as the head refresh on fallback); skip the legacy second read so
       // each candidate costs one lookup per delivery.
-      const piPushFiltered = (policy as { harnessMode?: string }).harnessMode === "pi" || isPiHarnessMode();
+      const piPushFiltered = isPiCleanSkipEnabled((policy as { harnessMode?: string }).harnessMode, undefined);
       if (decision.type === "enqueue") {
         for (const partial of decision.jobs) {
           const job: IssueJob = {

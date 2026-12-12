@@ -170,6 +170,9 @@ export async function shouldEnqueuePushConflicts(
   const cleanSkipReader = resolvePushCleanSkipReader(api as { getPR?: unknown });
 
   function shouldSkipClean(pr: Pull, job: PushCleanSkipJob): Promise<boolean> {
+    // Off-target PRs cost zero detail reads: the skip requires the pushed
+    // default branch as target, so admission applies without a lookup.
+    if (pr.base?.ref !== payload.repository.default_branch) return Promise.resolve(false);
     return shouldSkipCleanPushConflict({
       reader: cleanSkipReader,
       piEnabled,
