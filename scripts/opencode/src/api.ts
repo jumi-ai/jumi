@@ -537,23 +537,48 @@ export class GiteaAPI {
    * Gitea strict-refresh behind detection; an unreadable compare throws so
    * callers treat behind-ness as not established.
    */
-  async compareCommits(owner: string, repo: string, basehead: string): Promise<{ totalCommits?: number }> {
+  async compareCommits(
+    owner: string,
+    repo: string,
+    basehead: string
+  ): Promise<{ totalCommits?: number; behindBy?: number; aheadBy?: number }> {
     const encoded = basehead.includes("...")
       ? basehead
           .split("...")
           .map((part) => encodeURIComponent(part))
           .join("...")
       : encodeURIComponent(basehead);
-    const body = await this.get<{ total_commits?: unknown; totalCommits?: unknown }>(
-      `/repos/${this.repoPath(owner, repo)}/compare/${encoded}?files=false&verification=false`
-    );
+    const body = await this.get<{
+      total_commits?: unknown;
+      totalCommits?: unknown;
+      behind_by?: unknown;
+      behindBy?: unknown;
+      ahead_by?: unknown;
+      aheadBy?: unknown;
+    }>(`/repos/${this.repoPath(owner, repo)}/compare/${encoded}?files=false&verification=false`);
     const raw =
       typeof body?.total_commits === "number"
         ? body.total_commits
         : typeof body?.totalCommits === "number"
           ? body.totalCommits
           : undefined;
-    return typeof raw === "number" ? { totalCommits: raw } : {};
+    const behind =
+      typeof body?.behind_by === "number"
+        ? body.behind_by
+        : typeof body?.behindBy === "number"
+          ? body.behindBy
+          : undefined;
+    const ahead =
+      typeof body?.ahead_by === "number"
+        ? body.ahead_by
+        : typeof body?.aheadBy === "number"
+          ? body.aheadBy
+          : undefined;
+    const out: { totalCommits?: number; behindBy?: number; aheadBy?: number } = {};
+    if (typeof raw === "number") out.totalCommits = raw;
+    if (typeof behind === "number") out.behindBy = behind;
+    if (typeof ahead === "number") out.aheadBy = ahead;
+    return out;
   }
 
   /**

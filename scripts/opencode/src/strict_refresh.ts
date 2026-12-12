@@ -245,7 +245,12 @@ export type StrictRefreshApi = Pick<IssueApi, "listOpenPulls" | "getIssue"> &
       repo: string,
       index: number
     ) => Promise<import("./ports.ts").IssueTimelineEvent[]>;
-    compareCommits: (owner: string, repo: string, basehead: string) => Promise<{ totalCommits?: number }>;
+    compareCommits: (
+      owner: string,
+      repo: string,
+      basehead: string
+    ) => Promise<{ totalCommits?: number; behindBy?: number; aheadBy?: number }>;
+    getBranchHeadSha?: (owner: string, repo: string, branch: string) => Promise<string>;
   }>;
 
 /**
@@ -256,6 +261,121 @@ export type StrictRefreshApi = Pick<IssueApi, "listOpenPulls" | "getIssue"> &
  */
 export function isStrictRefreshBehind(pr: Pull): boolean {
   return typeof pr?.mergeableState === "string" && pr.mergeableState.toLowerCase() === "behind";
+}
+
+/** Live target ancestry for a GitHub head (issue #1226). */
+export type GithubLiveBehind =
+  | { behind: boolean; liveTip: string }
+  | { unknown: true; reason: string };
+
+type GithubLiveBehindApi = Partial<{
+  getBranchHeadSha: (owner: string, repo: string, branch: string) => Promise<string>;
+  compareCommits: (
+    owner: string,
+    repo: string,
+    basehead: string
+  ) => Promise<{
+    totalCommits?: number;
+    behindBy?: number;
+    aheadBy?: number;
+    behind_by?: number;
+    ahead_by?: number;
+    total_commits?: number;
+  }>;
+}>;
+
+export function hasGithubLiveBehindCapability(api: unknown): boolean {
+  const candidate = api as GithubLiveBehindApi | undefined;
+  return (
+    typeof candidate?.getBranchHeadSha === "function" && typeof candidate?.compareCommits === "function"
+  );
+}
+
+/**
+ * Establish whether the live target tip is reachable from the exact reviewed
+ * head (issue #1226). For GitHub compare `live-target-SHA...head-SHA`,
+ * `behind_by > 0` means behind and zero means current. Stale PR `base.sha`
+ * values and `clean`, missing or computing merge-state strings never decide
+ * freshness. Failures, incomplete counts and missing entrypoints are
+ * unknown (fail closed): callers log the reason and defer through the
+ * durable obligation instead of enqueuing.
+ */
+export async function readGithubLiveBehind(opts: {
+  api: GithubLiveBehindApi | undefined;
+  owner: string;
+  repo: string;
+  baseBranch: string;
+  headSha: string;
+  log?: (message: string) => void;
+}): Promise<GithubLiveBehind> {
+  const { api, owner, repo, baseBranch, headSha, log } = opts;
+  const getTip = api?.getBranchHeadSha;
+  if (typeof getTip !== "function" || !baseBranch.trim() || !headSha.trim()) {
+    return { unknown: true, reason: "branch tip unreadable (missing entrypoint)" };
+  }
+  let liveTip: string;
+  try {
+    const tip = await (getTip as NonNullable<GithubLiveBehindApi["getBranchHeadSha"]>).call(
+      api,
+      owner,
+      repo,
+      baseBranch
+    );
+    if (typeof tip !== "string" || !tip.trim()) {
+      log?.(
+        `strict refresh review-green branch tip unreadable for ${owner}/${repo}@${baseBranch}: empty tip`
+      );
+      return { unknown: true, reason: "branch tip unreadable (empty tip)" };
+    }
+    liveTip = tip.trim();
+  } catch (err) {
+    log?.(
+      `strict refresh review-green branch tip unreadable for ${owner}/${repo}@${baseBranch}: ${errorMessage(err)}`
+    );
+    return { unknown: true, reason: `branch tip unreadable (${errorMessage(err)})` };
+  }
+  const compare = api?.compareCommits;
+  if (typeof compare !== "function") {
+    return { unknown: true, reason: "compare unreadable (missing entrypoint)" };
+  }
+  let result: {
+    totalCommits?: unknown;
+    behindBy?: unknown;
+    aheadBy?: unknown;
+    behind_by?: unknown;
+    ahead_by?: unknown;
+    total_commits?: unknown;
+  };
+  try {
+    result = (await (compare as NonNullable<GithubLiveBehindApi["compareCommits"]>).call(
+      api,
+      owner,
+      repo,
+      `${liveTip}...${headSha.trim()}`
+    )) as typeof result;
+  } catch (err) {
+    log?.(
+      `strict refresh review-green compare unreadable for ${owner}/${repo}@${headSha.trim()}: ${errorMessage(err)}`
+    );
+    return { unknown: true, reason: `compare unreadable (${errorMessage(err)})` };
+  }
+  const behind =
+    typeof result?.behind_by === "number"
+      ? result.behind_by
+      : typeof result?.behindBy === "number"
+        ? result.behindBy
+        : typeof result?.total_commits === "number"
+          ? result.total_commits
+          : typeof result?.totalCommits === "number"
+            ? result.totalCommits
+            : undefined;
+  if (typeof behind !== "number" || !Number.isFinite(behind)) {
+    log?.(
+      `strict refresh review-green compare incomplete for ${owner}/${repo}@${headSha.trim()}: behind count unreadable`
+    );
+    return { unknown: true, reason: "compare incomplete (behind count unreadable)" };
+  }
+  return { behind: behind > 0, liveTip };
 }
 
 type StrictMergeApi = Partial<Pick<IssueApi, "getPR" | "getBranch" | "listCommitStatuses" | "listCheckRuns">>;
@@ -833,8 +953,83 @@ export async function shouldEnqueueStrictRefreshOnPush(
     log,
   });
   // Review-last: already-current heads earn a turn (no write when current).
-  const ready = gitea && !reviewLastEff ? await keepGiteaBehind(api, readyRaw, owner, repo, log) : readyRaw;
+  let ready = gitea && !reviewLastEff ? await keepGiteaBehind(api, readyRaw, owner, repo, log) : readyRaw;
+  // GitHub live ancestry on push/tick drains (issue #1226): when the forge
+  // exposes tip+compare, only behind heads stay ready; stale merge-state
+  // never decides. Unknown ancestry fails closed (no job); the tick keeps
+  // the admit-next obligation via the reason below. Without the capability
+  // preserve today's push behavior.
+  let pushAncestryUnknown = false;
+  if (!gitea && !reviewLastEff && hasGithubLiveBehindCapability(api) && ready.length > 0) {
+    const tipReader = (api as { getBranchHeadSha?: (o: string, r: string, b: string) => Promise<string> })
+      .getBranchHeadSha;
+    const compareFn = (
+      api as {
+        compareCommits?: (o: string, r: string, b: string) => Promise<{
+          totalCommits?: number;
+          behindBy?: number;
+          behind_by?: number;
+          total_commits?: number;
+        }>;
+      }
+    ).compareCommits;
+    let liveTip: string | undefined;
+    if (typeof tipReader !== "function" || typeof compareFn !== "function") {
+      pushAncestryUnknown = true;
+      log?.(`strict refresh push ancestry unreadable for ${owner}/${repo}@${branch}: missing tip/compare entrypoint`);
+      ready = [];
+    } else {
+      try {
+        const tip = await tipReader.call(api, owner, repo, branch);
+        if (typeof tip === "string" && tip.trim()) liveTip = tip.trim();
+        else {
+          pushAncestryUnknown = true;
+          log?.(`strict refresh push branch tip unreadable for ${owner}/${repo}@${branch}: empty tip`);
+        }
+      } catch (err) {
+        pushAncestryUnknown = true;
+        log?.(`strict refresh push branch tip unreadable for ${owner}/${repo}@${branch}: ${errorMessage(err)}`);
+      }
+      if (liveTip) {
+        const filtered: Pull[] = [];
+        for (const pr of ready) {
+          try {
+            const res = (await compareFn.call(api, owner, repo, `${liveTip}...${pr.head.sha}`)) as {
+              totalCommits?: unknown;
+              behindBy?: unknown;
+              behind_by?: unknown;
+              total_commits?: unknown;
+            };
+            const behind =
+              typeof res?.behind_by === "number"
+                ? res.behind_by
+                : typeof res?.behindBy === "number"
+                  ? (res as { behindBy?: unknown }).behindBy
+                  : typeof res?.total_commits === "number"
+                    ? res.total_commits
+                    : typeof res?.totalCommits === "number"
+                      ? res.totalCommits
+                      : undefined;
+            if (typeof behind !== "number" || !Number.isFinite(behind)) {
+              pushAncestryUnknown = true;
+              log?.(`strict refresh push compare incomplete for ${owner}/${repo}#${pr.number}: behind count unreadable`);
+              continue;
+            }
+            if (behind > 0) filtered.push(pr);
+            else log?.(`strict refresh #${pr.number} already current; skipping push wake`);
+          } catch (err) {
+            pushAncestryUnknown = true;
+            log?.(`strict refresh push compare unreadable for ${owner}/${repo}#${pr.number}: ${errorMessage(err)}`);
+          }
+        }
+        ready = filtered;
+      } else {
+        ready = [];
+      }
+    }
+  }
   if (ready.length === 0) {
+    if (pushAncestryUnknown) return { jobs: [], reason: "compare unreadable" };
     // A holder that is now blocked or ineligible still needs releasing even
     // when no ready candidate remains: otherwise the queue stays stuck.
     if (slots) {
@@ -1316,13 +1511,20 @@ export async function shouldEnqueueStrictRefreshForPR(opts: {
         repo: string,
         index: number
       ) => Promise<import("./ports.ts").IssueTimelineEvent[]>;
-      compareCommits: (owner: string, repo: string, basehead: string) => Promise<{ totalCommits?: number }>;
+      compareCommits: (
+        owner: string,
+        repo: string,
+        basehead: string
+      ) => Promise<{ totalCommits?: number; behindBy?: number; aheadBy?: number }>;
+      getBranchHeadSha?: (owner: string, repo: string, branch: string) => Promise<string>;
     }>;
   sender?: string;
   log?: (message: string) => void;
   slots?: StrictRefreshSlotStore;
   nowMs?: number;
   hasPendingFollowUp?: StrictPendingFollowUp;
+  /** Live target tip for the review-green wake (issue #1226): anchors the admitted job instead of stale base.sha. */
+  liveBaseSha?: string;
   reviewLast?: boolean;
 }): Promise<(Omit<IssueJob, "delivery" | "receivedAt"> & { mergeOnly: true; strictRefresh: true }) | null> {
   const { owner, repo, policy, api } = opts;
@@ -1464,7 +1666,7 @@ export async function shouldEnqueueStrictRefreshForPR(opts: {
       trigger: { event: "pull_request", sender: opts.sender ?? "pull_request" },
       mergeOnly: true,
       strictRefresh: true,
-      ...(pr.base?.sha ? { strictBaseSha: pr.base.sha } : {}),
+      ...((opts.liveBaseSha?.trim() || pr.base?.sha) ? { strictBaseSha: opts.liveBaseSha?.trim() || pr.base.sha } : {}),
     };
   }
   const now = opts.nowMs ?? Date.now();
@@ -1486,7 +1688,9 @@ export async function shouldEnqueueStrictRefreshForPR(opts: {
   const baseSha = pr.base?.sha ?? "";
   // The triggering PR's base.sha can be stale (older than the slot's tip):
   // anchor on the held slot's base so waiter activity never downgrades the
-  // tip or spuriously re-refreshes the holder. A free slot uses the PR's tip.
+  // tip or spuriously re-refreshes the holder. A free slot uses the live
+  // target tip when the review-green wake established it (issue #1226),
+  // otherwise the PR's tip.
   let heldBefore: { baseSha: string; prNumber: number } | undefined;
   if (slots) {
     try {
@@ -1496,7 +1700,8 @@ export async function shouldEnqueueStrictRefreshForPR(opts: {
       // Fail open to the PR's tip; reconcile re-reads under lock.
     }
   }
-  const effBase = heldBefore?.baseSha || baseSha;
+  const liveBase = (opts.liveBaseSha ?? "").trim();
+  const effBase = heldBefore?.baseSha || liveBase || baseSha;
   let terminal: { prNumber: number; headSha: string; baseSha: string } | undefined;
   if (slots) {
     try {
@@ -1724,9 +1929,11 @@ export async function shouldEnqueueStrictRefreshOnReviewGreen(opts: {
   if (!isStrictRefreshCandidate(fresh, owner, repo, policy.botUsername, policy)) {
     return { job: null, deferred: false };
   }
-  // Behind-ness is established, never guessed: GitHub's mergeable_state, or
-  // Gitea's compare. Unknown or up-to-date means no wake.
+  // Behind-ness is established, never guessed: Gitea's compare, or GitHub's
+  // live target ancestry (issue #1226). Stale PR `base.sha` values and
+  // `clean`, missing or computing merge-state strings never decide freshness.
   // Review-last skips the behind precondition (no write when current).
+  let liveBaseSha: string | undefined;
   if (!opts.reviewLast && gitea) {
     let behind = false;
     try {
@@ -1736,8 +1943,30 @@ export async function shouldEnqueueStrictRefreshOnReviewGreen(opts: {
       return defer(baseBranch);
     }
     if (!behind) return { job: null, deferred: false };
-  } else if (!opts.reviewLast && !isStrictRefreshBehind(fresh)) {
-    return { job: null, deferred: false };
+  } else if (!opts.reviewLast && !gitea) {
+    if (hasGithubLiveBehindCapability(api)) {
+      const live = await readGithubLiveBehind({
+        api: api as never,
+        owner,
+        repo,
+        baseBranch,
+        headSha: fresh.head.sha,
+        ...(log ? { log } : {}),
+      });
+      if ("unknown" in live) {
+        log?.(
+          `strict refresh review-green ancestry unreadable for ${owner}/${repo}#${fresh.number}: ${live.reason}`
+        );
+        return defer(baseBranch);
+      }
+      if (!live.behind) {
+        log?.(`strict refresh #${fresh.number} already current; skipping review-green wake`);
+        return { job: null, deferred: false };
+      }
+      liveBaseSha = live.liveTip;
+    } else if (!isStrictRefreshBehind(fresh)) {
+      return { job: null, deferred: false };
+    }
   }
   const { strict: strictness, requiredContexts } = await strictPolicyForBranch(
     api,
@@ -1816,12 +2045,62 @@ export async function shouldEnqueueStrictRefreshOnReviewGreen(opts: {
       nowMs: now,
       ...(opts.hasPendingFollowUp ? { hasPendingFollowUp: opts.hasPendingFollowUp } : {}),
       ...(opts.reviewLast ? { reviewLast: true as const } : {}),
+      ...(liveBaseSha ? { liveBaseSha } : {}),
     });
   } catch (err) {
     log?.(`strict refresh review-green reconcile failed: ${errorMessage(err)}`);
     return defer(baseBranch);
   }
-  if (job) return { job, deferred: false };
+  if (job) {
+    // Apply live ancestry to the candidate that actually gets the turn
+    // (issue #1226): the triggering head proved behind above, but the slot
+    // may have admitted an older ready PR. Re-establish ancestry for the
+    // admitted head so a current head never earns a write and an unreadable
+    // compare fails closed through the durable obligation.
+    if (liveBaseSha && !gitea && !opts.reviewLast) {
+      const admitted = await readGithubLiveBehind({
+        api: api as never,
+        owner,
+        repo,
+        baseBranch,
+        headSha: job.headSha,
+        ...(log ? { log } : {}),
+      });
+      if ("unknown" in admitted) {
+        log?.(
+          `strict refresh review-green admitted ancestry unreadable for ${owner}/${repo}#${job.prNumber}: ${admitted.reason}`
+        );
+        try {
+          if (opts.slots && job.prNumber && job.headSha) {
+            await opts.slots.releaseIfHolder(owner, repo, baseBranch, job.prNumber, job.headSha, { nowMs: now });
+          }
+        } catch {
+          // Best-effort: the defer below still preserves the wake when free.
+        }
+        return defer(baseBranch);
+      }
+      if (!admitted.behind) {
+        log?.(`strict refresh #${job.prNumber} already current; skipping review-green wake`);
+        try {
+          if (opts.slots && job.prNumber && job.headSha) {
+            await opts.slots.releaseIfHolder(owner, repo, baseBranch, job.prNumber, job.headSha, { nowMs: now });
+          }
+        } catch {
+          // Best-effort.
+        }
+        return { job: null, deferred: false };
+      }
+      if (admitted.liveTip !== liveBaseSha) {
+        job = { ...job, strictBaseSha: admitted.liveTip };
+        try {
+          await opts.slots?.touch(owner, repo, baseBranch, job.prNumber, job.headSha, admitted.liveTip, now, null);
+        } catch {
+          // Best-effort: the job already carries the fresh tip.
+        }
+      }
+    }
+    return { job, deferred: false };
+  }
   // The head proved green above; a null below with a free slot means the
   // second read hit a transient (open-pull/slot/verdict re-read) rather
   // than terminal evidence, so record the admit-next obligation instead of
@@ -2012,7 +2291,12 @@ export type StrictRecheckApi = {
       repo: string,
       index: number
     ) => Promise<import("./ports.ts").IssueTimelineEvent[]>;
-    compareCommits: (owner: string, repo: string, basehead: string) => Promise<{ totalCommits?: number }>;
+    compareCommits: (
+      owner: string,
+      repo: string,
+      basehead: string
+    ) => Promise<{ totalCommits?: number; behindBy?: number; aheadBy?: number }>;
+    getBranchHeadSha?: (owner: string, repo: string, branch: string) => Promise<string>;
   }>;
 
 /**
@@ -2142,6 +2426,27 @@ export async function recheckStrictRefreshEligibility(opts: {
     )
   ) {
     return { fresh, skipReason: "strict refresh: left to author (ignore-conflicts)" };
+  }
+  // Live target ancestry for GitHub (issue #1226): stale base.sha and
+  // merge-state strings never decide. When the forge exposes tip+compare,
+  // behind_by > 0 is required; unreadable fails closed (retryable) and
+  // current is terminal. Without the capability, preserve today's gate.
+  if (!opts.reviewLast && hasGithubLiveBehindCapability(opts.api)) {
+    const live = await readGithubLiveBehind({
+      api: opts.api as never,
+      owner: opts.owner,
+      repo: opts.repo,
+      baseBranch: fresh.base.ref,
+      headSha: fresh.head.sha,
+      ...(opts.log ? { log: opts.log } : {}),
+    });
+    if ("unknown" in live) {
+      opts.log?.(`strict refresh ancestry unreadable for ${opts.owner}/${opts.repo}#${fresh.number}: ${live.reason}`);
+      return { fresh, skipReason: `strict refresh: compare unreadable (${live.reason})` };
+    }
+    if (!live.behind) {
+      return { fresh, skipReason: "strict refresh: not behind" };
+    }
   }
   // Review-last defers the green verdict until after refresh.
   if (opts.reviewLast) return { fresh, skipReason: null };
