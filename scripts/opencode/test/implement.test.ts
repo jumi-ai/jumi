@@ -496,6 +496,7 @@ describe("implementIssue", () => {
         logger: () => undefined,
       });
       expect(result.status).toBe("skipped");
+      if (result.status !== "skipped") throw new Error(`expected skipped, got ${result.status}`);
       expect(result.reason).toContain("failed to load dependencies");
       expect(result.reason).not.toContain("blocked on ");
       expect(api.comments.some((body) => body.includes("failed to load dependencies"))).toBe(true);

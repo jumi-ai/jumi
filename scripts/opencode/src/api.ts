@@ -789,9 +789,7 @@ export class GiteaAPI {
     // A 403 or 404 leaves the dependency result unknown: surface it so the
     // first-run gate fails closed instead of reading an empty graph (jumi#1206).
     // A successful empty page still allows pickup. Matches `GithubAPI`.
-    const issues = await this.getAll<GiteaIssue>(
-      `/repos/${this.repoPath(owner, repo)}/issues/${index}/dependencies`
-    );
+    const issues = await this.getAll<GiteaIssue>(`/repos/${this.repoPath(owner, repo)}/issues/${index}/dependencies`);
     return issues.map((issue) => toLinkedIssue(issue, owner, repo));
   }
 
