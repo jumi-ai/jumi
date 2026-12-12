@@ -245,6 +245,44 @@ describe("file-size ratchet", () => {
     }
   });
 
+  test("requireBase turns an unresolvable local base into an error for pre-push verify", () => {
+    const repo = initRepo();
+    try {
+      writeSrcFile(repo, "a.ts", 10);
+      commitAll(repo, "only commit");
+      const skipped = runFileSizeRatchet(repo, join(repo, "src"), "src", LOCAL_ENV);
+      expect(skipped.kind).toBe("skipped");
+      const strict = runFileSizeRatchet(repo, join(repo, "src"), "src", LOCAL_ENV, { requireBase: true });
+      if (strict.kind !== "error") {
+        throw new Error(`expected an error but got: ${strict.notice}`);
+      }
+      expect(strict.notice).toContain("file-size ratchet error");
+      expect(strict.notice).toContain("no resolvable base");
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  test("requireBase compares dirty working-tree edits against the merge-base", () => {
+    const repo = initRepo();
+    try {
+      writeSrcFile(repo, "a.ts", 100);
+      const base = commitAll(repo, "base");
+      git(repo, ["update-ref", "refs/remotes/origin/main", base]);
+      git(repo, ["checkout", "-qb", "feature"]);
+      // Dirty (uncommitted) follow-up edits count cumulatively toward the +50 budget.
+      writeSrcFile(repo, "a.ts", 100 + MAX_GROWTH_LINES);
+      const passing = runFileSizeRatchet(repo, join(repo, "src"), "src", LOCAL_ENV, { requireBase: true });
+      expectPass(passing);
+      writeSrcFile(repo, "a.ts", 100 + MAX_GROWTH_LINES + 1);
+      const failing = runFileSizeRatchet(repo, join(repo, "src"), "src", LOCAL_ENV, { requireBase: true });
+      expectFail(failing, "a.ts");
+      expect(failing.kind === "compared" && failing.baseSha).toBe(base);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
   test("an unreadable baseline fails instead of passing as empty", () => {
     const repo = initRepo();
     try {
