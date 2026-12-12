@@ -952,63 +952,11 @@ export async function publishPersistedJob(
   logger: (message: string) => void = log,
   store?: ReviewJobStore
 ): Promise<ReviewResult> {
-  // Saved-outcome recovery: same effective trailer, status and verifiable
-  // continuity as direct publication. Recompute the advisory inputs from
-  // forge history (excluding our own already-published body) so a recovery
-  // that sees its own result does not count it as a previous model round.
-  let previousFindings: string[] | undefined;
-  let reviewRound: number | undefined;
-  try {
-    const marker = `<!-- jumi-review:${row.owner}/${row.repo}#${row.prNumber} -->`;
-    const botUsername = config.botUsername;
-    const comments = await api.listIssueComments(row.owner, row.repo, row.prNumber).catch(() => []);
-    const reviews = await api.listPullReviews(row.owner, row.repo, row.prNumber).catch(() => []);
-    const inlines = await api.listPullReviewComments(row.owner, row.repo, row.prNumber, reviews).catch(() => []);
-    const { findPreviousReview } = await import("./review_delta.ts");
-    const { countDistinctModelRounds } = await import("./review_findings.ts");
-    const savedBody = row.resultMarkdown ?? "";
-    const stripMeta = (body: string): string => body.replace(/<!--[\s]*jumi-review:meta[\s\S]*?-->/g, "");
-    const savedStripped = stripMeta(savedBody).replace(/\s+/g, " ").trim();
-    const filteredComments = comments.filter((comment) => {
-      const body = (comment as { body?: string }).body ?? "";
-      if (!body.includes(marker)) return true;
-      return stripMeta(body).replace(/\s+/g, " ").trim() !== savedStripped;
-    });
-    const filteredReviews = (reviews ?? []).filter((review) => {
-      const body = (review as { body?: string }).body ?? "";
-      if (!body.includes(marker)) return true;
-      return stripMeta(body).replace(/\s+/g, " ").trim() !== savedStripped;
-    });
-    const previous = findPreviousReview({
-      comments: filteredComments,
-      reviews: filteredReviews,
-      inlines,
-      botUsername,
-      marker,
-    });
-    if (previous) previousFindings = [...(previous.findings ?? [])];
-    const candidates: Array<{ body: string; sha: string }> = [];
-    for (const comment of filteredComments) {
-      const body = (comment as { body?: string }).body ?? "";
-      if (!body.includes(marker)) continue;
-      const sha = /Reviewed commit:\s*`([0-9a-fA-F]{7,40})`/.exec(body)?.[1] ?? row.headSha;
-      candidates.push({ body, sha });
-    }
-    for (const review of filteredReviews) {
-      if ((review as { dismissed?: boolean }).dismissed) continue;
-      const body = (review as { body?: string }).body ?? "";
-      if (!body.includes(marker)) continue;
-      const sha =
-        /Reviewed commit:\s*`([0-9a-fA-F]{7,40})`/.exec(body)?.[1] ??
-        (review as { commit_id?: string }).commit_id ??
-        row.headSha;
-      candidates.push({ body, sha });
-    }
-    reviewRound = countDistinctModelRounds(candidates) + 1;
-  } catch {
-    previousFindings = undefined;
-    reviewRound = undefined;
-  }
+  // Saved-outcome recovery lives in `server_recovery.ts` (ratchet).
+  const { resolveSavedOutcomeAdvisoryInputs } = await import("./server_recovery.ts");
+  const advisory = await resolveSavedOutcomeAdvisoryInputs(api, row, config.botUsername);
+  const previousFindings = advisory.previousFindings;
+  const reviewRound = advisory.reviewRound;
   const result = await publishReviewResult({
     api,
     owner: row.owner,

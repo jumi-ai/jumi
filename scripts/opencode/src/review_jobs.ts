@@ -44,6 +44,15 @@ import { canonicalKickCoords, type RequeueForgeSnapshot, requeueForgeRefusal } f
 import { BODY_ONLY_REVIEW_ACTION, isTerminalSkipReason, type PersistReviewResult, reviewJobKey } from "./review.ts";
 import { isConflictLookupRetryMarker, isConflictWaitMarker } from "./review_conflict.ts";
 import type { NewReviewFindingRow, ReviewFindingTotalsRow } from "./review_findings.ts";
+import {
+  findingForgeMatches,
+  mapMemoryFindingRow,
+  mapPgFindingRow,
+  normalizeForgeParam,
+  type RecordFindingResponseOpts,
+  type ReviewFindingRow,
+  selectStrictFindingTarget,
+} from "./review_jobs_findings.ts";
 import type { ReviewSuggestionCounts, ReviewSuggestionTotalsRow } from "./review_suggestions.ts";
 import type { ReviewRecord } from "./review_verdict_store.ts";
 import {
@@ -514,35 +523,9 @@ export interface ReviewJobStore {
    * with a reason. Recorded on the matching ledger row (by fingerprint, else by
    * path+line); returns true when a row was updated.
    */
-  recordFindingResponse(opts: {
-    owner: string;
-    repo: string;
-    prNumber: number;
-    fingerprint?: string;
-    path?: string;
-    line?: number;
-    status: string;
-    reason: string;
-    forge?: string;
-  }): Promise<boolean>;
+  recordFindingResponse(opts: RecordFindingResponseOpts): Promise<boolean>;
   /** Fail-open read of durable finding rows for one PR (response attribution). Empty when none. */
-  listReviewFindings(
-    owner: string,
-    repo: string,
-    prNumber: number
-  ): Promise<
-    Array<{
-      forge: string;
-      owner: string;
-      repo: string;
-      prNumber: number;
-      fingerprint: string;
-      path: string;
-      line: number;
-      workerStatus?: string;
-      workerReason?: string;
-    }>
-  >;
+  listReviewFindings(owner: string, repo: string, prNumber: number): Promise<ReviewFindingRow[]>;
   reclaimExpired(maxAttempts: number, now?: Date, leaseMs?: number, kinds?: readonly JobKind[]): Promise<ReclaimResult>;
   /**
    * Router cancel for one issue. Queued worker rows become `cancelled`
@@ -2778,17 +2761,7 @@ export class MemoryReviewJobStore implements ReviewJobStore {
     });
   }
 
-  recordFindingResponse(opts: {
-    owner: string;
-    repo: string;
-    prNumber: number;
-    fingerprint?: string;
-    path?: string;
-    line?: number;
-    status: string;
-    reason: string;
-    forge?: string;
-  }): Promise<boolean> {
+  recordFindingResponse(opts: RecordFindingResponseOpts): Promise<boolean> {
     return this.locked(() => {
       // Strict match: fingerprint wins; a location match only lands when it identifies exactly one row.
       // Empty strings count as absent; with neither selector there is no
@@ -2802,66 +2775,20 @@ export class MemoryReviewJobStore implements ReviewJobStore {
           row.owner === opts.owner &&
           row.repo === opts.repo &&
           row.prNumber === opts.prNumber &&
-          (typeof opts.forge !== "string" ||
-            !opts.forge.trim() ||
-            (row.forge ?? "").trim().toLowerCase() ===
-              (opts.forge.trim().toLowerCase() === "github" ? "github" : "gitea") ||
-            ((row.forge ?? "").trim() === "" &&
-              "gitea" === (opts.forge.trim().toLowerCase() === "github" ? "github" : "gitea")))
+          findingForgeMatches(row.forge, opts.forge)
       );
-      if (fingerprint != null) {
-        const fingerprintMatches = scoped.filter((row) => row.fingerprint === fingerprint);
-        if (fingerprintMatches.length > 0) {
-          const target = fingerprintMatches[fingerprintMatches.length - 1];
-          if (target) {
-            target.workerStatus = opts.status;
-            target.workerReason = opts.reason;
-            return true;
-          }
-        }
-      }
-      if (path == null) return false;
-      const locationMatches = scoped.filter((row) => row.path === path && (line == null || row.line === line));
-      if (locationMatches.length !== 1) return false;
-      const single = locationMatches[0];
-      if (!single) return false;
-      single.workerStatus = opts.status;
-      single.workerReason = opts.reason;
+      const target = selectStrictFindingTarget(scoped, fingerprint, path, line);
+      if (!target) return false;
+      target.workerStatus = opts.status;
+      target.workerReason = opts.reason;
       return true;
     });
   }
-
-  listReviewFindings(
-    owner: string,
-    repo: string,
-    prNumber: number
-  ): Promise<
-    Array<{
-      forge: string;
-      owner: string;
-      repo: string;
-      prNumber: number;
-      fingerprint: string;
-      path: string;
-      line: number;
-      workerStatus?: string;
-      workerReason?: string;
-    }>
-  > {
+  listReviewFindings(owner: string, repo: string, prNumber: number): Promise<ReviewFindingRow[]> {
     return this.locked(() =>
       this.reviewFindings
         .filter((row) => row.owner === owner && row.repo === repo && row.prNumber === prNumber)
-        .map((row) => ({
-          forge: row.forge,
-          owner: row.owner,
-          repo: row.repo,
-          prNumber: row.prNumber,
-          fingerprint: row.fingerprint,
-          path: row.path,
-          line: row.line,
-          ...(row.workerStatus ? { workerStatus: row.workerStatus } : {}),
-          ...(row.workerReason ? { workerReason: row.workerReason } : {}),
-        }))
+        .map(mapMemoryFindingRow)
     );
   }
 
@@ -6683,17 +6610,7 @@ export class PgReviewJobStore implements ReviewJobStore {
     }
   }
 
-  async recordFindingResponse(opts: {
-    owner: string;
-    repo: string;
-    prNumber: number;
-    fingerprint?: string;
-    path?: string;
-    line?: number;
-    status: string;
-    reason: string;
-    forge?: string;
-  }): Promise<boolean> {
+  async recordFindingResponse(opts: RecordFindingResponseOpts): Promise<boolean> {
     // Strict match: fingerprint wins; a location match only lands when it identifies exactly one row.
     // Empty strings count as absent; with neither selector there is no match
     // (updating the PR's latest row would clobber an unrelated finding).
@@ -6701,12 +6618,7 @@ export class PgReviewJobStore implements ReviewJobStore {
     const path = typeof opts.path === "string" && opts.path !== "" ? opts.path : null;
     const line = typeof opts.line === "number" && Number.isFinite(opts.line) ? opts.line : null;
     if (fingerprint == null && path == null) return false;
-    const forge =
-      typeof opts.forge === "string" && opts.forge.trim()
-        ? opts.forge.trim().toLowerCase() === "github"
-          ? "github"
-          : "gitea"
-        : null;
+    const forge = normalizeForgeParam(opts.forge);
     try {
       // Fingerprint first: an exact historical association wins even when the
       // location is shared. A location match only lands when it identifies
@@ -6762,23 +6674,7 @@ export class PgReviewJobStore implements ReviewJobStore {
     }
   }
 
-  async listReviewFindings(
-    owner: string,
-    repo: string,
-    prNumber: number
-  ): Promise<
-    Array<{
-      forge: string;
-      owner: string;
-      repo: string;
-      prNumber: number;
-      fingerprint: string;
-      path: string;
-      line: number;
-      workerStatus?: string;
-      workerReason?: string;
-    }>
-  > {
+  async listReviewFindings(owner: string, repo: string, prNumber: number): Promise<ReviewFindingRow[]> {
     try {
       const rows = asRows<{
         forge: unknown;
@@ -6796,17 +6692,7 @@ export class PgReviewJobStore implements ReviewJobStore {
           [owner, repo, prNumber]
         )
       );
-      return rows.map((row) => ({
-        forge: typeof row.forge === "string" ? row.forge : "gitea",
-        owner: typeof row.owner === "string" ? row.owner : owner,
-        repo: typeof row.repo === "string" ? row.repo : repo,
-        prNumber: typeof row.pr_number === "number" ? row.pr_number : prNumber,
-        fingerprint: typeof row.fingerprint === "string" ? row.fingerprint : "",
-        path: typeof row.path === "string" ? row.path : "",
-        line: typeof row.line === "number" ? row.line : 0,
-        ...(typeof row.worker_status === "string" && row.worker_status ? { workerStatus: row.worker_status } : {}),
-        ...(typeof row.worker_reason === "string" && row.worker_reason ? { workerReason: row.worker_reason } : {}),
-      }));
+      return rows.map((row) => mapPgFindingRow(row, { owner, repo, prNumber }));
     } catch (err) {
       wrapSqlError(err);
       return [];

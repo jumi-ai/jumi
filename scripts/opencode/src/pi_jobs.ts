@@ -72,10 +72,9 @@ import {
 } from "./pi_profiles.ts";
 import type { PiDeployment } from "./pi_runtime.ts";
 import { createPiSessionDepsForRoute, piChainForJob, piScopeForRepo } from "./pi_runtime.ts";
-import { buildPiWorkerTaskBlock, stagePiWorkerTaskFile } from "./pi_task_brief.ts";
+import { stagePiWorkerTaskFile } from "./pi_task_brief.ts";
 import { type PiWorkerCheckout, preparePiWorkerCheckout } from "./pi_worker_checkout.ts";
 import { disclosePiReviewVerdict, orderPiWorkerRoutesForJob, resolvePiReviewRoutesForJob } from "./pi_writer_review.ts";
-import { REVIEW_RUBRIC } from "./prompt.ts";
 import {
   checkoutPullRequestWorkspace,
   createReviewWorkspace,
@@ -114,6 +113,8 @@ import { upsertWorkerComment } from "./gitea_issues.ts";
 import type { ImplementResult } from "./implement.ts";
 import { PR_DESCRIPTION_FILE, type RemainingItem, resolveWorkerPrBody, workerPublishSecrets } from "./implement.ts";
 import { pullAuthorCanPush } from "./permissions.ts";
+import { loadPiReviewPriorContext } from "./pi_jobs_prior.ts";
+import { piReviewPrompt, piWorkerPrompt } from "./pi_jobs_prompts.ts";
 import {
   buildPiFirstPrBody,
   loadPiImplementClosingKeyword,
@@ -152,7 +153,10 @@ import {
   skipReasonForPR,
 } from "./review.ts";
 import { checkReviewSandbox } from "./review_sandbox.ts";
-import { type KeyedPriorInfo, ReviewVerdictStore } from "./review_verdict_store.ts";
+
+export { piReviewPrompt };
+
+import { ReviewVerdictStore } from "./review_verdict_store.ts";
 import { JUMI_SENTINEL_FILES } from "./sentinels.ts";
 import { skipLatchesFor } from "./skip_latches.ts";
 import type { ReviewJob } from "./types.ts";
@@ -437,196 +441,6 @@ export interface PiReviewJobOptions {
   reviewRound?: number;
   /** Job id for the signed block (defaults to the head SHA row). */
   jobId?: string;
-}
-
-export function piReviewPrompt(
-  pr: Pull,
-  headSha: string,
-  files: readonly { filename: string }[],
-  noCiNote?: string
-): string {
-  const names = files.map((file) => file.filename).slice(0, 200);
-  return (
-    `Review pull request #${pr.number} "${pr.title}" at head ${headSha}.\n` +
-    `Base: ${pr.base.ref}, head branch: ${pr.head.ref}.\n` +
-    `PR body:\n${(pr.body ?? "").slice(0, 4000)}\n` +
-    `Changed files (${names.length}):\n${names.join("\n")}\n` +
-    (noCiNote ? `${noCiNote}\n` : "") +
-    `Record one finding per issue through jumi_add_finding (path must be a changed file, line in the diff hunks) ` +
-    `and exactly one verdict through jumi_set_verdict. Do not write files to record the verdict.\n` +
-    `<review-rubric>\n${REVIEW_RUBRIC}\n</review-rubric>`
-  );
-}
-
-function piMarkerFor(owner: string, repo: string, prNumber: number): string {
-  return `<!-- jumi-review:${owner}/${repo}#${prNumber} -->`;
-}
-
-/**
- * Load the previous Jumi review context for a Pi re-review: the latest
- * eligible findings (verified keys where the signed block verifies, else
- * free-text), the distinct completed model round count, and the recorded
- * worker answers attributed to one eligible prior each.
- *
- * All reads are fail-open: an unreadable forge list, an unverifiable block,
- * or an unavailable ledger read yields a review without that context, never
- * a failure. A response by itself grants no disposition and never changes
- * the publication outcome.
- */
-async function loadPiReviewPriorContext(opts: {
-  api: ReviewApi;
-  owner: string;
-  repo: string;
-  prNumber: number;
-  botUsername: string;
-  currentHeadSha: string;
-  prFilenames: readonly string[];
-  git: (args: string[], runOpts: { cwd: string; env: Record<string, string | undefined> }) => Promise<string>;
-  cwd: string;
-  env: Record<string, string | undefined>;
-  webhookSecret?: string;
-  forgeIdentity?: string;
-  giteaUrl?: string;
-  findingLedger?: Pick<import("./review_jobs.ts").ReviewJobStore, "listReviewFindings">;
-  forgeKind?: string;
-  log?: (message: string) => void;
-}): Promise<{
-  keyedPriors: KeyedPriorInfo[];
-  previousFindings: string[];
-  previousSha?: string;
-  verified: boolean;
-  reviewRound: number;
-  previousReviewBody?: string;
-}> {
-  const log = opts.log ?? (() => undefined);
-  const marker = piMarkerFor(opts.owner, opts.repo, opts.prNumber);
-  let comments: import("./ports.ts").Comment[] = [];
-  let reviews: import("./ports.ts").PullReview[] | undefined;
-  let inlines: import("./ports.ts").InlineComment[] = [];
-  try {
-    comments = await opts.api.listIssueComments(opts.owner, opts.repo, opts.prNumber);
-  } catch (err) {
-    log(`pi priors unavailable (comments): ${err instanceof Error ? err.message : String(err)}`);
-  }
-  try {
-    reviews = await opts.api.listPullReviews(opts.owner, opts.repo, opts.prNumber);
-  } catch (err) {
-    log(`pi priors unavailable (reviews): ${err instanceof Error ? err.message : String(err)}`);
-  }
-  try {
-    inlines = await opts.api.listPullReviewComments(opts.owner, opts.repo, opts.prNumber, reviews);
-  } catch (err) {
-    log(`pi priors unavailable (inlines): ${err instanceof Error ? err.message : String(err)}`);
-  }
-  const { findPreviousReview } = await import("./review_delta.ts");
-  const { buildKeyedPriors } = await import("./review_prior.ts");
-  const { defaultForgeIdentity } = await import("./review_meta.ts");
-  const { countDistinctModelRounds } = await import("./review_findings.ts");
-  const previous = findPreviousReview({
-    comments,
-    reviews: reviews ?? [],
-    inlines,
-    botUsername: opts.botUsername,
-    marker,
-  });
-  const candidates: Array<{ body: string; sha: string }> = [];
-  const seenBodies = new Set<string>();
-  const pushCandidate = (body: string, sha?: string) => {
-    if (!body || !body.includes(marker)) return;
-    const resolvedSha = sha ?? /Reviewed commit:\s*`([0-9a-fA-F]{7,40})`/.exec(body)?.[1] ?? "";
-    if (!resolvedSha) return;
-    candidates.push({ body, sha: resolvedSha });
-    void seenBodies;
-  };
-  for (const comment of comments) pushCandidate(comment.body ?? "", undefined);
-  for (const review of reviews ?? []) {
-    if ((review as { dismissed?: boolean }).dismissed) continue;
-    pushCandidate((review as { body?: string }).body ?? "", (review as { commit_id?: string }).commit_id);
-  }
-  const reviewRound = countDistinctModelRounds(candidates) + 1;
-  let keyedPriors: KeyedPriorInfo[] = [];
-  let previousFindings: string[] = [];
-  let previousSha: string | undefined;
-  let verified = false;
-  try {
-    const built = await buildKeyedPriors({
-      comments,
-      reviews: reviews ?? [],
-      inlines,
-      botUsername: opts.botUsername,
-      marker,
-      trust: {
-        ...(opts.webhookSecret ? { webhookSecret: opts.webhookSecret } : {}),
-        forgeIdentity: opts.forgeIdentity ?? defaultForgeIdentity(opts.giteaUrl ?? "gitea", opts.botUsername),
-        owner: opts.owner,
-        repo: opts.repo,
-        prNumber: opts.prNumber,
-      },
-      currentHeadSha: opts.currentHeadSha,
-      prFilenames: new Set(opts.prFilenames),
-      excludedFilenames: new Set<string>(),
-      git: opts.git,
-      cwd: opts.cwd,
-      env: opts.env,
-      log,
-    });
-    keyedPriors = [...built.keyed];
-    previousFindings = [...built.unkeyed];
-    previousSha = built.previousSha ?? previous?.sha;
-    verified = built.verified;
-    if (!built.verified && previous) previousFindings = [...(previous.findings ?? [])];
-    else if (!built.verified && !previous) previousFindings = [];
-  } catch (err) {
-    log(`pi keyed priors unavailable, falling back to text: ${err instanceof Error ? err.message : String(err)}`);
-    if (previous) {
-      previousFindings = [...(previous.findings ?? [])];
-      previousSha = previous.sha;
-    }
-  }
-  // Attach recorded worker answers where exactly one eligible prior claims the row.
-  if (opts.findingLedger && keyedPriors.length > 0) {
-    try {
-      const rows = await opts.findingLedger.listReviewFindings(opts.owner, opts.repo, opts.prNumber);
-      const { attributePriorResponses, normalizeFindingForge } = await import("./review_findings.ts");
-      void normalizeFindingForge;
-      const attributed = attributePriorResponses(
-        keyedPriors.map((prior) => ({
-          key: prior.key,
-          text: prior.text,
-          ...(prior.path !== undefined ? { path: prior.path } : {}),
-          ...(prior.line !== undefined ? { line: prior.line } : {}),
-          ...(prior.autoWithdrawn ? { autoWithdrawn: true as const } : {}),
-        })),
-        rows.map((row) => ({
-          forge: row.forge,
-          owner: row.owner,
-          repo: row.repo,
-          prNumber: row.prNumber,
-          fingerprint: row.fingerprint,
-          path: row.path,
-          line: row.line,
-          ...(row.workerStatus !== undefined ? { workerStatus: row.workerStatus } : {}),
-          ...(row.workerReason !== undefined ? { workerReason: row.workerReason } : {}),
-        })),
-        { forge: opts.forgeKind ?? "gitea", owner: opts.owner, repo: opts.repo, prNumber: opts.prNumber }
-      );
-      if (attributed.size > 0) {
-        keyedPriors = keyedPriors.map((prior) => {
-          const response = attributed.get(prior.key);
-          return response ? { ...prior, response } : prior;
-        });
-      }
-    } catch {
-      // Unavailable response read: review without that context.
-    }
-  }
-  return {
-    keyedPriors,
-    previousFindings,
-    ...(previousSha ? { previousSha } : {}),
-    verified,
-    reviewRound,
-  };
 }
 
 /**
@@ -1182,43 +996,6 @@ export interface PiWorkerJobOptions {
   reviewQueue?: {
     enqueue(job: ReviewJob): Promise<unknown> | unknown;
   };
-}
-
-function piWorkerPrompt(
-  kind: PiWorkerJobKind,
-  opts: PiWorkerJobOptions,
-  feedbackMarkdown?: string,
-  taskFile?: string | null
-): string {
-  const header = `Repository ${opts.owner}/${opts.repo}, issue #${opts.issueNumber}.`;
-  const task = buildPiWorkerTaskBlock(kind, opts, taskFile ?? null);
-  if (kind === "implement") {
-    return (
-      `${header} Implement the change described below in the worktree. ` +
-      `Make the code change with the edit/write tools and verify it by running the repo's tests through bash. ` +
-      `Do not commit, push, or open pulls; the parent owns releases. ` +
-      `Record results only through the jumi_* tools.\n${task}`
-    );
-  }
-  if (kind === "follow-up") {
-    const pr =
-      opts.prNumber !== undefined ? ` Pull request #${opts.prNumber} at head ${opts.headSha ?? "unknown"}.` : "";
-    const feedback =
-      feedbackMarkdown && feedbackMarkdown.trim()
-        ? `\nFeedback (same snapshot the legacy path stages in JUMI_FEEDBACK.md and JUMI_CI.md, already bounded):\n${feedbackMarkdown.slice(0, 24000)}\n`
-        : `\nNo review comments staged (JUMI_FEEDBACK.md holds the full snapshot when present).\n`;
-    return (
-      `${header}${pr} Address the follow-up feedback below in the worktree. ` +
-      `Do not commit, push, or open pulls; the parent owns releases. ` +
-      `Use jumi_no_changes when the tree stays clean. When a failing check cannot be fixed in this repo without narrowing the PR, leave the tree unchanged and call jumi_escalate with the check and a reason citing evidence and maintainer options, plus jumi_set_pr_body.\n${task}${feedback}` +
-      `JUMI_FEEDBACK.md in the worktree holds the same feedback when present; JUMI_CI.md holds the same failing-check log tail when CI is red; read them before editing.`
-    );
-  }
-  const pr = opts.prNumber !== undefined ? ` Pull request #${opts.prNumber}.` : "";
-  return (
-    `${header}${pr} Resolve the merge conflict in the worktree. ` +
-    `Do not commit, push, or open pulls; the parent owns releases.\n${task}`
-  );
 }
 
 /** Pi follow-up feedback with the legacy CI evidence attached. */
