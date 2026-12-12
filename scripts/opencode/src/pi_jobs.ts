@@ -767,11 +767,21 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
       log,
     });
     const piReviewRound = opts.reviewRound ?? priorContext.reviewRound;
-    const store = new ReviewVerdictStore({
+    // Route isolation (jumi#1219): each review route starts from the same
+    // parent-supplied context (changed files plus eligible prior evidence:
+    // verified keys, worker answers, automatic dispositions) and owns the
+    // findings, edits, reviewer dispositions and verdict it produces.
+    // A single shared store would let a successor inherit an abandoned
+    // route's findings/dispositions/verdict and publish them under its own
+    // name, so every hop attempt gets a fresh store and only the terminal
+    // successful route's store publishes.
+    const piReviewStoreOpts = {
       changedFiles: files.map((file) => ({ filename: file.filename, ...(file.patch ? { patch: file.patch } : {}) })),
       ...(priorContext.previousFindings.length > 0 ? { previousFindings: priorContext.previousFindings } : {}),
       ...(priorContext.keyedPriors.length > 0 ? { keyedPriors: priorContext.keyedPriors } : {}),
-    });
+    };
+    const piRouteStores = new Map<string, ReviewVerdictStore>();
+    const makePiRouteStore = (): ReviewVerdictStore => new ReviewVerdictStore({ ...piReviewStoreOpts });
     let baseInstructions = opts.baseInstructions;
     if (baseInstructions === undefined) {
       try {
@@ -803,6 +813,10 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
       lease,
       invoke: async (route, ctx) => {
         const deps = await depsForRoute(route, ctx.sessionId, opts.seams);
+        // Fresh verdict store per route attempt: the abandoned route's
+        // findings, dispositions and verdict never carry into the successor.
+        const routeStore = makePiRouteStore();
+        piRouteStores.set(ctx.sessionId, routeStore);
         // The attempt carries the provider outcome (last assistant
         // stop/error plus the final captured model response); no
         // process-wide fetch sniffing. The attempt's own destinations spy
@@ -811,7 +825,7 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
           workdir: workspace,
           ...(baseInstructions ? { baseInstructions } : {}),
           prompt: piReviewPrompt(pr, opts.headSha, files, noCiNote),
-          store,
+          store: routeStore,
           modelRuntime: deps.modelRuntime,
           model: deps.model,
           allowedFetchHosts: deps.allowedFetchHosts,
@@ -827,15 +841,23 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
     });
 
     if (hop.status === "ok" && hop.route && hop.stamp) {
-      if (!store.hasVerdict()) {
+      // Only the terminal successful route's own complete verdict may
+      // publish. Abandoned routes' stores are never consulted, so their
+      // findings, dispositions and verdicts cannot leak into the saved or
+      // published review.
+      const terminalAttempt =
+        [...hop.attempts].reverse().find((attempt) => attempt.route === hop.route!.name) ?? hop.attempts.at(-1);
+      const terminalStore =
+        (terminalAttempt ? piRouteStores.get(terminalAttempt.sessionId) : undefined) ?? makePiRouteStore();
+      if (!terminalStore.hasVerdict()) {
         const reason = "Incomplete review: no verdict";
         await persistPi({ kind: "error", error: reason, piAttempt: hop.stamp });
         throw new EngineFailedError(`pi review ${reason.toLowerCase()}`, false);
       }
-      const record = store.toRecord();
+      const record = terminalStore.toRecord();
       const piMarkdown = disclosePiReviewVerdict({
         enabled: opts.deployment.writerReviewRouting === true,
-        markdown: store.toMarkdown(),
+        markdown: terminalStore.toMarkdown(),
         routeName: hop.route.name,
         catalog: opts.deployment.catalog,
         writerFamilies: piReviewWriters,
@@ -853,7 +875,7 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
       // to the store output (same rule as legacy): any parent note or
       // disclosure suppresses the signed typed block rather than signing
       // text the store did not produce.
-      const piExactRecord = piMarkdownWithNote === store.toMarkdown() ? record : undefined;
+      const piExactRecord = piMarkdownWithNote === terminalStore.toMarkdown() ? record : undefined;
       const piWriterRunner = await resolveFindingWriterRunner(
         {
           provenance: opts.provenance,
@@ -865,6 +887,18 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
         opts.headSha,
         pr.head.ref
       ).catch(() => null);
+      const piRunner = `pi:${hop.route.name}`;
+      // Durable accepted outcome under current ownership before any verdict
+      // write: recovery reuses this exact markdown/runner/record instead of
+      // re-running inference. The persist must precede publication so an
+      // interrupted POST still leaves a recoverable row.
+      await persistPi({
+        kind: "markdown",
+        markdown: piMarkdownWithNote,
+        runner: piRunner,
+        ...(piExactRecord ? { record: piExactRecord } : { record }),
+        piAttempt: hop.stamp,
+      });
       const published = await publishReviewResult({
         api: opts.api,
         owner: opts.owner,
@@ -878,7 +912,7 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
         ...(opts.config.automergeRepos ? { automergeRepos: opts.config.automergeRepos } : {}),
         ...(opts.config.trustedSenderLogins ? { trustedSenderLogins: opts.config.trustedSenderLogins } : {}),
         resultMarkdown: piMarkdownWithNote,
-        resultRunner: `pi:${hop.route.name}`,
+        resultRunner: piRunner,
         previousFindings: priorContext.previousFindings,
         reviewRound: piReviewRound,
         ...(opts.recordFindings ? { recordFindings: opts.recordFindings } : {}),
@@ -899,14 +933,10 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
         ...(ciPendingOptional && ciPendingOptional.length > 0 ? { ciPendingOptional } : {}),
         ...(escalationBypassCheck ? { escalationBypassCheck } : {}),
         escalationRevokeLatches: skipLatchesFor({ home: opts.config.home }),
+        // Pi Gitea idempotency: an ambiguous review POST must not fall back
+        // to a sticky comment; recovery finishes only missing effects.
+        strictReviewFallback: true,
         logger: log,
-      });
-      await persistPi({
-        kind: "markdown",
-        markdown: piMarkdownWithNote,
-        runner: `pi:${hop.route.name}`,
-        record,
-        piAttempt: hop.stamp,
       });
       return published;
     }
