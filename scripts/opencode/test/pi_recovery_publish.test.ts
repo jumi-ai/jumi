@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import type { ServiceConfig } from "../src/config.ts";
 import { publishPiPersistedReview } from "../src/pi_recovery_publish.ts";
 import type { Check, CheckPayload, Comment, PullReview } from "../src/ports.ts";
-import type { ReviewJobRecord } from "../src/review_jobs.ts";
+import type { ReviewJobRecord, ReviewJobStore } from "../src/review_jobs.ts";
 import { makeReviewApi } from "./fakes/forge.ts";
 import { makeBranch, makeComment, makePR } from "./fixtures.ts";
 
@@ -82,11 +82,23 @@ function row(): ReviewJobRecord {
   } as unknown as ReviewJobRecord;
 }
 
-function fakeForge(opts: { reviews: PullReview[]; comments: Comment[]; statuses: Check[] }) {
+function fakeForge(opts: {
+  reviews: PullReview[];
+  comments: Comment[];
+  statuses: Check[];
+  prState?: string;
+  prMerged?: boolean;
+}) {
   const writes = { reviews: 0, comments: 0, commentUpdates: 0, submits: 0, statuses: 0 };
   let postedStatus: CheckPayload | undefined;
   const api = makeReviewApi({
-    getPR: async () => makePR({ number: PR_NUMBER, head: makeBranch({ sha: HEAD }) }),
+    getPR: async () =>
+      makePR({
+        number: PR_NUMBER,
+        head: makeBranch({ sha: HEAD }),
+        state: (opts.prState ?? "open") as "open",
+        merged: opts.prMerged ?? false,
+      }),
     listPullReviews: async () => opts.reviews,
     listIssueComments: async () => opts.comments,
     listCommitStatuses: async () => opts.statuses,
@@ -113,6 +125,14 @@ function fakeForge(opts: { reviews: PullReview[]; comments: Comment[]; statuses:
     },
   });
   return { api, writes, postedStatus: () => postedStatus };
+}
+
+function fakeStore(fresh: ReviewJobRecord): ReviewJobStore {
+  return {
+    get: async () => fresh,
+    isCancelRequested: async () => false,
+    skipLatches: {} as ReviewJobStore["skipLatches"],
+  } as unknown as ReviewJobStore;
 }
 
 describe("publishPiPersistedReview suppression", () => {
@@ -152,5 +172,63 @@ describe("publishPiPersistedReview suppression", () => {
     expect(writes.reviews).toBe(1);
     expect(writes.statuses).toBe(1);
     expect(postedStatus()?.state).toBe("success");
+  });
+
+  test("both effects present on a merged PR still reports posted with no writes", async () => {
+    const { api, writes } = fakeForge({
+      reviews: [verdictReview()],
+      comments: [],
+      statuses: [verdictStatus()],
+      prState: "closed",
+      prMerged: true,
+    });
+    const result = await publishPiPersistedReview(api, config(), row(), () => undefined);
+    expect(result).toEqual({ status: "posted" });
+    expect(writes).toEqual({ reviews: 0, comments: 0, commentUpdates: 0, submits: 0, statuses: 0 });
+  });
+
+  test("both effects present on a merged PR with a succeeded row reports posted with no writes", async () => {
+    const { api, writes } = fakeForge({
+      reviews: [verdictReview()],
+      comments: [],
+      statuses: [verdictStatus()],
+      prState: "closed",
+      prMerged: true,
+    });
+    const leased = row();
+    const store = fakeStore({ ...leased, state: "succeeded" } as unknown as ReviewJobRecord);
+    const result = await publishPiPersistedReview(api, config(), leased, () => undefined, store);
+    expect(result).toEqual({ status: "posted" });
+    expect(writes).toEqual({ reviews: 0, comments: 0, commentUpdates: 0, submits: 0, statuses: 0 });
+  });
+
+  test("verdict only on a merged PR withholds the missing status write", async () => {
+    const { api, writes } = fakeForge({
+      reviews: [verdictReview()],
+      comments: [],
+      statuses: [],
+      prState: "closed",
+      prMerged: true,
+    });
+    await expect(publishPiPersistedReview(api, config(), row(), () => undefined)).rejects.toThrow(
+      /withholds writes/
+    );
+    expect(writes).toEqual({ reviews: 0, comments: 0, commentUpdates: 0, submits: 0, statuses: 0 });
+  });
+
+  test("verdict only on a merged PR with a succeeded row withholds the missing status write", async () => {
+    const { api, writes } = fakeForge({
+      reviews: [verdictReview()],
+      comments: [],
+      statuses: [],
+      prState: "closed",
+      prMerged: true,
+    });
+    const leased = row();
+    const store = fakeStore({ ...leased, state: "succeeded" } as unknown as ReviewJobRecord);
+    await expect(publishPiPersistedReview(api, config(), leased, () => undefined, store)).rejects.toThrow(
+      /withholds writes/
+    );
+    expect(writes).toEqual({ reviews: 0, comments: 0, commentUpdates: 0, submits: 0, statuses: 0 });
   });
 });
