@@ -277,10 +277,18 @@ export function parseFindingResponseSelector(finding: string): FindingResponseSe
 /** Ledger surface for persisting worker pushback (the full store satisfies this). */
 export type FindingResponseLedger = Pick<import("./review_jobs.ts").ReviewJobStore, "recordFindingResponse">;
 
+/** Forge-aware target for persisting worker pushback. `forge` is forwarded when known. */
+export interface FindingResponseTarget {
+  forge?: string;
+  owner: string;
+  repo: string;
+  prNumber: number;
+}
+
 /** Persist buffered worker `finding_response` answers (fail-open per answer); returns the number recorded. */
 export async function persistFindingResponses(
   responses: readonly { finding: string; status: string; reason: string }[],
-  target: { owner: string; repo: string; prNumber: number },
+  target: FindingResponseTarget,
   ledger: FindingResponseLedger | undefined,
   log?: (message: string) => void
 ): Promise<number> {
@@ -328,3 +336,15 @@ export function validateFindingResponse(
   }
   return { ok: true, finding: rawFinding, status: input.status, reason };
 }
+
+export type {
+  AttributablePrior,
+  AttributedPriorResponse,
+  FindingResponseRow,
+  ModelPublicationCandidate,
+} from "./review_findings_attribution.ts";
+// Split: attribution + round counting live in `review_findings_attribution.ts` (ratchet).
+export {
+  attributePriorResponses,
+  countDistinctModelRounds,
+} from "./review_findings_attribution.ts";

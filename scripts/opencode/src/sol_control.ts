@@ -141,18 +141,23 @@ export function shouldRefreshSol(
 }
 
 /**
- * Terminal refresh codes: any 401 from the token endpoint means the grant is
- * unusable and retrying will not help. Known codes keep their name; an
- * unrecognized 401 still stops refresh as `unauthorized`.
+ * Terminal refresh codes: the grant is unusable and retrying will not
+ * help. Known refresh-grant codes (`invalid_grant` and its refresh-token
+ * variants) are terminal on both 400 and 401 — the provider reports the
+ * terminal `invalid_grant` with either status. An unrecognized 401 still
+ * stops refresh as `unauthorized`. Any other status (transient provider
+ * or network failures, rate limits, 5xx) stays recoverable.
  */
 export function solLoginDeathReason(status: number, body: string): string | undefined {
-  if (status !== 401) return undefined;
   const lower = body.toLowerCase();
-  if (lower.includes("refresh_token_reused")) return "refresh_token_reused";
-  if (lower.includes("refresh_token_expired")) return "refresh_token_expired";
-  if (lower.includes("refresh_token_invalidated")) return "refresh_token_invalidated";
-  if (lower.includes("invalid_refresh_token")) return "invalid_refresh_token";
-  if (lower.includes("invalid_grant")) return "invalid_grant";
+  let known: string | undefined;
+  if (lower.includes("refresh_token_reused")) known = "refresh_token_reused";
+  else if (lower.includes("refresh_token_expired")) known = "refresh_token_expired";
+  else if (lower.includes("refresh_token_invalidated")) known = "refresh_token_invalidated";
+  else if (lower.includes("invalid_refresh_token")) known = "invalid_refresh_token";
+  else if (lower.includes("invalid_grant")) known = "invalid_grant";
+  if (known && (status === 400 || status === 401)) return known;
+  if (status !== 401) return undefined;
   return "unauthorized";
 }
 
@@ -197,6 +202,10 @@ function expiresAtFromResponse(parsed: SolTokenResponse, nowMs: number): number 
 /**
  * One refresh POST with the issued `client_id`. Never `dynamic_agent_client`:
  * the registration entrypoint is refused before any fetch.
+ *
+ * Follows the Sign in with ChatGPT renewal contract: a form-encoded POST
+ * (`application/x-www-form-urlencoded`) carrying `grant_type`,
+ * `refresh_token`, the issued `client_id`, and the `resource` audience.
  */
 export async function postSolRefresh(
   refreshToken: string,
@@ -213,16 +222,16 @@ export async function postSolRefresh(
   const url = deps.tokenUrl ?? solRefreshTokenUrl();
   const nowMs = deps.nowMs ?? Date.now();
   let response: Response;
+  const form = new URLSearchParams();
+  form.set("grant_type", "refresh_token");
+  form.set("refresh_token", refreshToken);
+  form.set("client_id", clientId);
+  form.set("resource", PI_CHATGPT_RESOURCE);
   try {
     response = await fetchImpl(url, {
       method: "POST",
-      headers: { "Content-Type": "application/json", Accept: "application/json" },
-      body: JSON.stringify({
-        grant_type: "refresh_token",
-        refresh_token: refreshToken,
-        client_id: clientId,
-        resource: PI_CHATGPT_RESOURCE,
-      }),
+      headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
+      body: form.toString(),
       signal: AbortSignal.timeout(SOL_TOKEN_TIMEOUT_MS),
     });
   } catch (err) {
