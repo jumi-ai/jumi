@@ -283,7 +283,7 @@
   ],
   "packageRules": [
     {
-      "description": "Codex numeric version via github-releases: rust-v tags map to CODEX_VERSION, only stable numeric releases, grouped so version and both archive checksums move in one update.",
+      "description": "Codex numeric version via github-releases: rust-v tags map to CODEX_VERSION. Pinned to the 0.174 line: 0.175.0 deprecates/restricts -c/--config to legacy keys while scripts/opencode/src/codex.ts still hardens sandbox/approval via -c (see NOTE(codex) in tool-versions.env); lift the cap only after the spawn migrates off -c and a pinned-binary probe proves each hardening key on the new binary.",
       "matchDatasources": [
         "github-releases"
       ],
@@ -291,19 +291,19 @@
         "openai/codex"
       ],
       "extractVersion": "^rust-v(?<version>.+)$",
-      "allowedVersions": "/^[0-9]+\\.[0-9]+\\.[0-9]+$/",
+      "allowedVersions": "/^0\\.174\\.[0-9]+$/",
       "groupName": "codex",
       "groupSlug": "codex"
     },
     {
-      "description": "Codex tag-form archive checksums via github-release-attachments stay on rust-v tags so getDigest requests releases/tags/rust-vX.Y.Z; only stable tags, grouped with the numeric version update.",
+      "description": "Codex tag-form archive checksums via github-release-attachments stay on rust-v tags so getDigest requests releases/tags/rust-vX.Y.Z. Pinned to the rust-v0.174 line for the same -c/--config restriction (see NOTE(codex)); lift with the numeric codex rule.",
       "matchDatasources": [
         "github-release-attachments"
       ],
       "matchPackageNames": [
         "openai/codex"
       ],
-      "allowedVersions": "/^rust-v[0-9]+\\.[0-9]+\\.[0-9]+$/",
+      "allowedVersions": "/^rust-v0\\.174\\.[0-9]+$/",
       "groupName": "codex",
       "groupSlug": "codex"
     },
