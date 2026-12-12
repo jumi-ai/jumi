@@ -248,6 +248,98 @@ describe("shouldEnqueuePushConflicts", () => {
       )
     ).rejects.toThrow("→ 500");
   });
+
+  test("pi clean-skip drops the clean PR but enqueues the conflicted PR in the same push", async () => {
+    const payload = makePushPayload();
+    const pushTip = payload.after;
+    const cleanList = makePR({
+      number: 55,
+      title: "chore(deps)",
+      body: "",
+      user: makeUser({ login: "renovate" }),
+      assignee: makeUser({ login: "jumi" }),
+      assignees: [makeUser({ login: "jumi" })],
+      html_url: "https://gitea.kirmanak.stream/kirmanak/demo/pulls/55",
+      head: {
+        label: "kirmanak:renovate/all-digest",
+        ref: "renovate/all-digest",
+        sha: "cleansha55",
+        repo,
+        repo_id: repo.id,
+      },
+    });
+    const conflictList = makePR({
+      number: 56,
+      title: "chore(deps)",
+      body: "",
+      user: makeUser({ login: "renovate" }),
+      assignee: makeUser({ login: "jumi" }),
+      assignees: [makeUser({ login: "jumi" })],
+      html_url: "https://gitea.kirmanak.stream/kirmanak/demo/pulls/56",
+      head: {
+        label: "kirmanak:renovate/other-digest",
+        ref: "renovate/other-digest",
+        sha: "conflictsha56",
+        repo,
+        repo_id: repo.id,
+      },
+    });
+    const api = pushWebhookApi({
+      listOpenPulls: async () => [cleanList, conflictList],
+      getPR: (async (_owner: string, _repo: string, index: number) => {
+        if (index === 55) {
+          return makePR({
+            number: 55,
+            mergeable: true,
+            head: {
+              label: "kirmanak:renovate/all-digest",
+              ref: "renovate/all-digest",
+              sha: "cleansha55",
+              repo,
+              repo_id: repo.id,
+            },
+            base: { label: "kirmanak:main", ref: "main", sha: pushTip as string, repo, repo_id: repo.id },
+          });
+        }
+        return makePR({
+          number: 56,
+          mergeable: false,
+          head: {
+            label: "kirmanak:renovate/other-digest",
+            ref: "renovate/other-digest",
+            sha: "conflictsha56-refreshed",
+            repo,
+            repo_id: repo.id,
+          },
+          base: { label: "kirmanak:main", ref: "main", sha: pushTip as string, repo, repo_id: repo.id },
+        });
+      }) as never,
+    });
+    const logs: string[] = [];
+    const decision = await shouldEnqueuePushConflicts(
+      payload,
+      { ...policy, harnessMode: "pi" },
+      api,
+      (message: string) => {
+        logs.push(message);
+      },
+      { delivery: "delivery-1" }
+    );
+    expect(decision.type).toBe("enqueue");
+    if (decision.type !== "enqueue") return;
+    expect(decision.jobs).toHaveLength(1);
+    expect(decision.jobs[0]?.prNumber).toBe(56);
+    expect(decision.jobs[0]?.mode).toBe("conflict");
+    // Fallback keeps admission and preserves the head refresh from the read.
+    expect((decision.jobs[0] as { headSha?: string }).headSha).toBe("conflictsha56-refreshed");
+    expect(logs.some((line) => line.includes("clean conflict skip") && line.includes("#55"))).toBe(true);
+    expect(
+      api
+        .callsTo("getPR")
+        .map((call) => call.args[2])
+        .sort()
+    ).toEqual([55, 56]);
+  });
 });
 
 describe("push webhook HTTP", () => {

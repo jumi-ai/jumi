@@ -58,6 +58,7 @@ export type WorkerWebhookPolicy = WebhookPolicy & {
   automergeRepos?: readonly string[];
   automergeEnabled?: boolean;
   forgeKind?: string;
+  harnessMode?: string;
 };
 
 function sameTrustedList(a: readonly string[] | undefined, b: readonly string[] | undefined): boolean {
@@ -1059,7 +1060,7 @@ export async function handleWorkerWebhookEvent(
       return skipped("malformed push payload", logger);
     }
     try {
-      const decision = await shouldEnqueuePushConflicts(payload, policy, deps.api, logger);
+      const decision = await shouldEnqueuePushConflicts(payload, policy, deps.api, logger, { delivery });
       const receivedAt = new Date().toISOString();
       const keys: string[] = [];
       if (decision.type === "enqueue") {
