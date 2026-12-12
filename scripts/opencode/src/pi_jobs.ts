@@ -1370,36 +1370,11 @@ export async function runPiWorkerJob(
     followUpAutoRerun = loaded.autoRerunEnabled;
     followUpBaseRef = prepared.pr.base.ref || opts.defaultBranch;
     followUpBaseSha = prepared.pr.base.sha;
-    followUpSnapshot = loaded.snapshot;
-    followUpFeedbackCommentIds = loaded.feedbackCommentIds;
-    followUpFeedbackReviewIds = loaded.feedbackReviewIds;
-    followUpLiveHead = prepared.pr.head.sha;
-    // Documented no-op (jumi#1211): ordinary GitHub Pi follow-ups evaluate
-    // the live head, outstanding feedback and live CI before starting a model
-    // session. A workflow completion is an occasion to check for work; with
-    // none the job finishes without a model call, consuming no feedback round.
-    // Other forges keep today's behavior.
-    if (opts.forgeKind === "github") {
-      const { piFollowUpWorkForSnapshot } = await import("./pi_followup_gate.ts");
-      const gate = piFollowUpWorkForSnapshot(loaded.snapshot, {
-        liveHeadSha: prepared.pr.head.sha,
-        ...(opts.trigger?.event ? { triggerEvent: opts.trigger.event } : {}),
-        botUsername: opts.config.botUsername,
-      });
-      followUpHasFeedbackWork = gate.hasFeedbackWork;
-      if (!gate.hasWork) {
-        log(gate.reason);
-        await release?.cleanup().catch(() => undefined);
-        await savePi({
-          kind: "skip",
-          reason: gate.reason,
-          piAttempt: buildPiAttemptStamp({ route: firstRoute, role, outcome: "ok" }),
-        });
-        return { status: "skipped", reason: gate.reason };
-      }
-    } else {
-      followUpHasFeedbackWork = loaded.snapshot.hasFeedback;
-    }
+    followUpSnapshot = loaded.snapshot; followUpFeedbackCommentIds = loaded.feedbackCommentIds; followUpFeedbackReviewIds = loaded.feedbackReviewIds; followUpLiveHead = prepared.pr.head.sha;
+    // Documented no-op (jumi#1211): workflow completion is an occasion to check for work.
+    const gate = (await import("./pi_followup_gate.ts")).decidePiFollowUpGate(loaded.snapshot, { liveHeadSha: prepared.pr.head.sha, triggerEvent: opts.trigger?.event, botUsername: opts.config.botUsername, forgeKind: opts.forgeKind, fallbackHasFeedback: loaded.snapshot.hasFeedback });
+    followUpHasFeedbackWork = gate.hasFeedbackWork;
+    if (gate.skip) { log(gate.reason); await release?.cleanup().catch(() => undefined); await savePi({ kind: "skip", reason: gate.reason, piAttempt: buildPiAttemptStamp({ route: firstRoute, role, outcome: "ok" }) }); return { status: "skipped", reason: gate.reason }; }
     try {
       await writeFile(join(workdir, "JUMI_FEEDBACK.md"), followUpFeedback, "utf8");
     } catch (err) {
@@ -1780,27 +1755,7 @@ export async function runPiWorkerJob(
         result = redResult;
       }
     }
-    if (
-      opts.kind === "follow-up" &&
-      opts.prNumber !== undefined &&
-      followUpSnapshot &&
-      result.status !== "skipped" &&
-      opts.forgeKind === "github"
-    ) {
-      const { recordPiFollowUpHandled } = await import("./pi_followup_gate.ts");
-      await recordPiFollowUpHandled({
-        home: opts.config.home,
-        owner: opts.owner,
-        repo: opts.repo,
-        issueNumber: opts.issueNumber,
-        prNumber: opts.prNumber,
-        liveHeadSha: followUpLiveHead || followUpSnapshot.pr.headSha,
-        snapshot: followUpSnapshot,
-        feedbackCommentIds: followUpFeedbackCommentIds,
-        feedbackReviewIds: followUpFeedbackReviewIds,
-        hasFeedbackWork: followUpHasFeedbackWork,
-      }).catch(() => undefined);
-    }
+    await (await import("./pi_followup_gate.ts")).recordPiFollowUpHandledIfNeeded({ home: opts.config.home, owner: opts.owner, repo: opts.repo, issueNumber: opts.issueNumber, prNumber: opts.prNumber, kind: opts.kind, forgeKind: opts.forgeKind, status: result.status, liveHeadSha: followUpLiveHead || (followUpSnapshot?.pr.headSha ?? ""), snapshot: followUpSnapshot, feedbackCommentIds: followUpFeedbackCommentIds, feedbackReviewIds: followUpFeedbackReviewIds, hasFeedbackWork: followUpHasFeedbackWork }).catch(() => undefined);
     await abandonPiWorkerTerminalProvenance(piProvenanceOpts, result, log);
     if ((opts.kind === "follow-up" || opts.kind === "conflict") && opts.prNumber !== undefined) {
       const rawDescription = await resolveWorkerPrBody(store, workdir, log, prSeed);

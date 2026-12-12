@@ -154,6 +154,73 @@ export function piFollowUpWorkForSnapshot(
   };
 }
 
+/**
+ * Compact gate entry for the worker: keeps `pi_jobs.ts` under the file-size
+ * ratchet by evaluating the documented no-op in one call. Non-GitHub forges
+ * keep today's behavior (always work, feedback flag from the snapshot).
+ */
+export function decidePiFollowUpGate(
+  snapshot: PrSnapshot,
+  opts: {
+    liveHeadSha: string;
+    triggerEvent?: string | undefined;
+    botUsername: string;
+    forgeKind?: string | undefined;
+    fallbackHasFeedback: boolean;
+  }
+): PiFollowUpWork & { skip: boolean } {
+  if (opts.forgeKind !== "github") {
+    return {
+      hasWork: true,
+      hasFeedbackWork: opts.fallbackHasFeedback,
+      hasCiWork: false,
+      reason: "pi follow-up: non-github forge keeps today's behavior",
+      skip: false,
+    };
+  }
+  const gate = piFollowUpWorkForSnapshot(snapshot, {
+    liveHeadSha: opts.liveHeadSha,
+    ...(opts.triggerEvent ? { triggerEvent: opts.triggerEvent } : {}),
+    botUsername: opts.botUsername,
+  });
+  return { ...gate, skip: !gate.hasWork };
+}
+
+/**
+ * Best-effort handled-marker write guarded in one call so the worker stays
+ * small. No-ops unless a GitHub follow-up produced a non-skipped result.
+ */
+export async function recordPiFollowUpHandledIfNeeded(opts: {
+  home: string;
+  owner: string;
+  repo: string;
+  issueNumber: number;
+  prNumber?: number | undefined;
+  kind?: string | undefined;
+  forgeKind?: string | undefined;
+  status?: string | undefined;
+  liveHeadSha: string;
+  snapshot?: PrSnapshot | undefined;
+  feedbackCommentIds: readonly number[];
+  feedbackReviewIds: readonly number[];
+  hasFeedbackWork: boolean;
+}): Promise<void> {
+  if (opts.kind !== "follow-up" || opts.prNumber === undefined) return;
+  if (!opts.snapshot || opts.status === "skipped" || opts.forgeKind !== "github") return;
+  await recordPiFollowUpHandled({
+    home: opts.home,
+    owner: opts.owner,
+    repo: opts.repo,
+    issueNumber: opts.issueNumber,
+    prNumber: opts.prNumber,
+    liveHeadSha: opts.liveHeadSha || opts.snapshot.pr.headSha,
+    snapshot: opts.snapshot,
+    feedbackCommentIds: opts.feedbackCommentIds,
+    feedbackReviewIds: opts.feedbackReviewIds,
+    hasFeedbackWork: opts.hasFeedbackWork,
+  });
+}
+
 function uniqueFindings(findings: Array<{ id: number; sha: string }>): Array<{ id: number; sha: string }> {
   const seen = new Set<string>();
   const out: Array<{ id: number; sha: string }> = [];
