@@ -122,6 +122,7 @@ import {
 } from "./pi_pr_body.ts";
 import { handlePiRedCiNoChanges } from "./pi_red_ci.ts";
 import { runPiReviewAttempt } from "./pi_review.ts";
+import { evaluatePiCarry } from "./pi_review_carry.ts";
 import { loadPiReviewBaseInstructions } from "./pi_review_instructions.ts";
 import {
   appendPiVerifyNote,
@@ -710,6 +711,55 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
       });
     }
     const files = await opts.api.getPRFiles(opts.owner, opts.repo, opts.prNumber);
+    const carry = await evaluatePiCarry({
+      api: opts.api,
+      owner: opts.owner,
+      repo: opts.repo,
+      prNumber: opts.prNumber,
+      headSha: opts.headSha,
+      targetBranch: pr.base.ref,
+      targetTipSha: pr.base.sha,
+      pullFiles: files,
+      workspace,
+      ci: {
+        hasChecks: (ciChecks?.length ?? 0) > 0,
+        hasFailed: headFailedCheckNames.length > 0,
+        hasNoCiNote: noCiNote !== undefined,
+        hasEscalationBypass: escalationBypassCheck !== undefined,
+      },
+      botUsername: opts.config.botUsername,
+      giteaUrl: opts.config.giteaUrl,
+      log,
+    }).catch((err) => {
+      log(`pi carry unavailable: ${errorMessage(err)}`);
+      return undefined;
+    });
+    if (carry) {
+      await persistPi({ kind: "markdown", markdown: carry.markdown });
+      const published = await publishReviewResult({
+        api: opts.api,
+        owner: opts.owner,
+        repo: opts.repo,
+        prNumber: opts.prNumber,
+        expectedHeadSha: opts.headSha,
+        botUsername: opts.config.botUsername,
+        ...(opts.config.blockingQuestionAuthors
+          ? { blockingQuestionAuthors: opts.config.blockingQuestionAuthors }
+          : {}),
+        ...(opts.config.automergeRepos ? { automergeRepos: opts.config.automergeRepos } : {}),
+        ...(opts.config.trustedSenderLogins ? { trustedSenderLogins: opts.config.trustedSenderLogins } : {}),
+        resultMarkdown: carry.markdown,
+        ...(ciChecks ? { ciChecks, ciHeadSha: opts.headSha } : {}),
+        ...(ciPendingOptional && ciPendingOptional.length > 0 ? { ciPendingOptional } : {}),
+        previousFindings: carry.findings,
+        changedFiles: files,
+        skipLatches: skipLatchesFor({ home: opts.config.home }),
+        home: opts.config.home,
+        logger: log,
+        ...(opts.forgeKind ? { forgeKind: opts.forgeKind } : {}),
+      });
+      return published;
+    }
     const store = new ReviewVerdictStore({
       changedFiles: files.map((file) => ({ filename: file.filename, ...(file.patch ? { patch: file.patch } : {}) })),
     });
