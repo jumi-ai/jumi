@@ -412,13 +412,14 @@ export function abortIssueQueue(queue: ReviewQueue<IssueJob>): void {
   for (const abort of withAborts.aborts?.values() ?? []) abort.abort();
 }
 
-function bindAbort(signal: AbortSignal | undefined, fn: () => void): void {
-  if (!signal) return;
+function bindAbort(signal: AbortSignal | undefined, fn: () => void): () => void {
+  if (!signal) return () => undefined;
   if (signal.aborted) {
     fn();
-    return;
+    return () => undefined;
   }
   signal.addEventListener("abort", fn, { once: true });
+  return () => signal.removeEventListener("abort", fn);
 }
 
 function abortLocalJob(
@@ -883,7 +884,7 @@ export async function processWorkerTick(
     abortLocalJob(aborts, pids, key);
     killRunningPid();
   };
-  bindAbort(extras.abortSignal, () => {
+  const unbindAbort = bindAbort(extras.abortSignal, () => {
     abortAndKill();
   });
 
@@ -1836,6 +1837,8 @@ export async function processWorkerTick(
     return "processed";
   } finally {
     setActiveRunUsageRecording(undefined);
+    unbindAbort();
+    runningPid = undefined;
     aborts?.delete(key);
     pids?.delete(key);
     stopHeartbeat();
