@@ -104,7 +104,7 @@ function epochOf(value: unknown): number {
   return NaN;
 }
 
-export const RECOVERY_SUPPRESSIONS_SCHEMA_SQL = `
+const RECOVERY_SUPPRESSIONS_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS recovery_suppressions (
   owner TEXT NOT NULL,
   repo TEXT NOT NULL,
@@ -114,7 +114,7 @@ CREATE TABLE IF NOT EXISTS recovery_suppressions (
 );
 `;
 
-export const RECOVERY_REOPENS_SCHEMA_SQL = `
+const RECOVERY_REOPENS_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS recovery_reopens (
   owner TEXT NOT NULL,
   repo TEXT NOT NULL,
