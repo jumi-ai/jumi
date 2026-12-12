@@ -1890,6 +1890,19 @@ async function runMergeOnlyFollowUp(
       if (porcelain) {
         await commitIfDirty(loop, porcelain, `Merge ${opts.job.defaultBranch} into ${branch}`);
       }
+      // Strict-refresh merge-only signal for the settings guard: only a
+      // clean target merge with no worker edit or conflict resolution
+      // qualifies, and only when the push below actually lands (a push
+      // failure throws before any automerge decision). Porcelain must be
+      // empty after the merge commit so PR-owned changes are intact.
+      const strictRefreshMergeOnlyClean =
+        isStrictRefresh &&
+        mergeResult.status === "merged" &&
+        mergeResult.openCodeRan === false &&
+        mergeResult.conflicted === false &&
+        !mergeResult.runner &&
+        (mergeResult.contributors ?? []).length === 0 &&
+        !porcelain;
       if (isStrictRefresh) {
         const { recheckStrictRefreshEligibility } = await import("./strict_refresh.ts");
         // Review-last opt-in (issue #1100): same default-branch setting as
@@ -1945,6 +1958,7 @@ async function runMergeOnlyFollowUp(
           strictRefreshSlots: (
             opts as { strictRefreshSlots?: import("./automerge_review_last.ts").ReviewLastSlotStore }
           ).strictRefreshSlots,
+          ...(strictRefreshMergeOnlyClean ? { strictRefreshMergeOnly: true as const } : {}),
         });
       } catch (err) {
         const { errorMessage } = await import("./util/error.ts");

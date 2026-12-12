@@ -9,6 +9,7 @@ import {
   resolveLabelNames,
 } from "./automerge_decision.ts";
 import { postReviewLastTurnNote, type ReviewLastSlotCarrying, reviewLastTurnBlocked } from "./automerge_review_last.ts";
+import { shouldPreservePersonsSettingsSchedule } from "./automerge_settings_preserve.ts";
 import { branchRequiresReviewCheck, JUMI_REVIEW_CONTEXT } from "./ci.ts";
 import type { ClaimedLoop } from "./claimed_worktree.ts";
 import { pushClaimedBranch } from "./claimed_worktree.ts";
@@ -1338,6 +1339,14 @@ export interface RestoreAutomergeInput extends OwnerGateInput, ReviewLastSlotCar
   prNumber: number;
   /** Schedule state read just before Jumi's push. Absent (person-cancelled or never scheduled) stays absent. */
   wasScheduled: boolean;
+  /**
+   * Strict-refresh merge-only push that actually landed: the refresh only
+   * merged the target cleanly into the current head (no worker edit, no
+   * conflict resolution) and the push succeeded. Lets a person's active
+   * native request survive a settings touch; never set for worker or
+   * conflict pushes. Gitea never reads it.
+   */
+  strictRefreshMergeOnly?: boolean;
   automergeRepos: readonly string[] | undefined;
   botUsername: string;
   automergeEnabled?: boolean;
@@ -1506,6 +1515,20 @@ export async function ensureAutomergeAfterPush(input: RestoreAutomergeInput): Pr
   // `files` is defined from here on.
   if (prTouchesRepoSettings(files as Array<{ filename: string; previous_filename?: string }>)) {
     if (forgeCapabilities(input.forgeKind).readableAutoMergeSchedule) {
+      if (input.strictRefreshMergeOnly === true) {
+        const preserve = await shouldPreservePersonsSettingsSchedule({
+          api: noteApi,
+          owner: input.owner,
+          repo: input.repo,
+          prNumber: input.prNumber,
+          botUsername: input.botUsername,
+          files: files as Array<{ filename: string; previous_filename?: string }>,
+          trustedSenderLogins: input.trustedSenderLogins,
+          issueNumber: input.issueNumber,
+          log,
+        });
+        if (preserve) return;
+      }
       await cancelAutomergeSchedule(noteApi, input.forgeKind, input.owner, input.repo, input.prNumber, log);
       await postAutomergeNote(
         noteApi,
@@ -1911,6 +1934,13 @@ export interface PushWithAutomergeRestoreInput extends ReviewLastSlotCarrying {
   log?: (message: string) => void;
   /** Durable push-confirmation obligation. Unset keeps today's push without a read-back. */
   pushConfirm?: import("./push_confirm.ts").PushConfirmStore | undefined;
+  /**
+   * Strict-refresh merge-only push: only the strict-refresh follow-up sets
+   * this, and only when its merge applied cleanly with no worker edit or
+   * conflict resolution. Lets `ensureAutomergeAfterPush` leave a person's
+   * active request alone when root `.jumi.yml` is the sole cancel reason.
+   */
+  strictRefreshMergeOnly?: boolean;
 }
 
 /**
@@ -1966,6 +1996,7 @@ export async function pushClaimedBranchWithAutomergeRestore(
     repo: input.repo,
     prNumber: input.prNumber,
     wasScheduled,
+    ...(input.strictRefreshMergeOnly === true ? { strictRefreshMergeOnly: true as const } : {}),
     automergeRepos: input.automergeRepos,
     botUsername: input.botUsername,
     automergeEnabled: input.automergeEnabled,
