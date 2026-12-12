@@ -1029,6 +1029,13 @@ export interface PiWorkerJobOptions {
   reviewQueue?: {
     enqueue(job: ReviewJob): Promise<unknown> | unknown;
   };
+  /**
+   * Durable latch store for the ordinary GitHub follow-up gate and its
+   * handled-marker writes. The worker passes its fenced ledger wrapper so
+   * reads see shared Postgres state and writes honor the lease/generation
+   * fence. Unset keeps the per-HOME memory fallback (tests, local/dev).
+   */
+  skipLatches?: import("./skip_latches.ts").SkipLatchStore;
 }
 
 /** Pi follow-up feedback with the legacy CI evidence attached. */
@@ -1097,7 +1104,7 @@ async function loadPiFollowUpFeedback(
       ...(trigger ? { trigger } : {}),
     };
     const { skipLatchesFor } = await import("./skip_latches.ts");
-    const skipLatches = skipLatchesFor({ home: opts.config.home });
+    const skipLatches = opts.skipLatches ?? skipLatchesFor({ home: opts.config.home });
     const { buildFollowUpSnapshot } = await import("./pr_snapshot.ts");
     const snapshot = await buildFollowUpSnapshot(
       {
@@ -1380,6 +1387,7 @@ export async function runPiWorkerJob(
       feedbackReviewIds: loaded.feedbackReviewIds,
       hasFeedbackWork: gate.hasFeedbackWork,
       liveHeadSha: prepared.pr.head.sha,
+      ...(opts.skipLatches ? { skipLatches: opts.skipLatches } : {}),
     };
     if (gate.skip) {
       log(gate.reason);
@@ -1771,8 +1779,8 @@ export async function runPiWorkerJob(
         result = redResult;
       }
     }
-    await (await import("./pi_followup_gate.ts"))
-      .recordPiFollowUpGateStateIfNeeded(
+    try {
+      await (await import("./pi_followup_gate.ts")).recordPiFollowUpGateStateIfNeeded(
         {
           home: opts.config.home,
           owner: opts.owner,
@@ -1782,10 +1790,15 @@ export async function runPiWorkerJob(
           kind: opts.kind,
           forgeKind: opts.forgeKind,
           status: result.status,
+          ...(opts.skipLatches ? { skipLatches: opts.skipLatches } : {}),
         },
         followUpGateState
-      )
-      .catch(() => undefined);
+      );
+    } catch (err) {
+      const { LatchFenceRejected, LatchFenceUnsupported } = await import("./skip_latches.ts");
+      if (err instanceof LatchFenceRejected || err instanceof LatchFenceUnsupported) throw err;
+      // Fail-open: handled markers are best-effort.
+    }
     await abandonPiWorkerTerminalProvenance(piProvenanceOpts, result, log);
     if ((opts.kind === "follow-up" || opts.kind === "conflict") && opts.prNumber !== undefined) {
       const rawDescription = await resolveWorkerPrBody(store, workdir, log, prSeed);

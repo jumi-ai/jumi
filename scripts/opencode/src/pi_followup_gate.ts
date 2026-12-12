@@ -7,7 +7,7 @@ import {
   readFollowUpLatch,
 } from "./followup.ts";
 import type { PrSnapshot } from "./pr_snapshot.ts";
-import { skipLatchesFor } from "./skip_latches.ts";
+import { LatchFenceRejected, LatchFenceUnsupported, type SkipLatchStore, skipLatchesFor } from "./skip_latches.ts";
 
 const JUMI_REVIEW_MARKER = "<!-- jumi-review:";
 
@@ -216,6 +216,8 @@ export interface PiFollowUpGateState {
   feedbackReviewIds: number[];
   hasFeedbackWork: boolean;
   liveHeadSha: string;
+  /** Durable latch store the snapshot was built from; unset keeps the per-HOME fallback. */
+  skipLatches?: SkipLatchStore | undefined;
 }
 
 /**
@@ -236,6 +238,7 @@ async function recordPiFollowUpHandledIfNeeded(opts: {
   feedbackCommentIds: readonly number[];
   feedbackReviewIds: readonly number[];
   hasFeedbackWork: boolean;
+  skipLatches?: SkipLatchStore | undefined;
 }): Promise<void> {
   if (opts.kind !== "follow-up" || opts.prNumber === undefined) return;
   if (!opts.snapshot || opts.status === "skipped" || opts.forgeKind !== "github") return;
@@ -250,6 +253,7 @@ async function recordPiFollowUpHandledIfNeeded(opts: {
     feedbackCommentIds: opts.feedbackCommentIds,
     feedbackReviewIds: opts.feedbackReviewIds,
     hasFeedbackWork: opts.hasFeedbackWork,
+    ...(opts.skipLatches ? { skipLatches: opts.skipLatches } : {}),
   });
 }
 
@@ -267,6 +271,7 @@ export async function recordPiFollowUpGateStateIfNeeded(
     kind?: string | undefined;
     forgeKind?: string | undefined;
     status?: string | undefined;
+    skipLatches?: SkipLatchStore | undefined;
   },
   state: PiFollowUpGateState | undefined
 ): Promise<void> {
@@ -278,6 +283,7 @@ export async function recordPiFollowUpGateStateIfNeeded(
     feedbackCommentIds: state.feedbackCommentIds,
     feedbackReviewIds: state.feedbackReviewIds,
     hasFeedbackWork: state.hasFeedbackWork,
+    skipLatches: state.skipLatches ?? base.skipLatches,
   });
 }
 
@@ -313,8 +319,9 @@ async function recordPiFollowUpHandled(opts: {
   feedbackCommentIds: readonly number[];
   feedbackReviewIds: readonly number[];
   hasFeedbackWork: boolean;
+  skipLatches?: SkipLatchStore | undefined;
 }): Promise<void> {
-  const store = skipLatchesFor({ home: opts.home });
+  const store = opts.skipLatches ?? skipLatchesFor({ home: opts.home });
   const key = { owner: opts.owner, repo: opts.repo, issueNumber: opts.issueNumber };
   let current: Awaited<ReturnType<typeof readFollowUpLatch>>;
   try {
@@ -379,7 +386,10 @@ async function recordPiFollowUpHandled(opts: {
         ...(current.prClosing ? { prClosing: current.prClosing } : {}),
       },
     });
-  } catch {
+  } catch (err) {
+    // The lease/generation fence rejects loudly so the tick settles like
+    // legacy; every other latch blip stays best-effort.
+    if (err instanceof LatchFenceRejected || err instanceof LatchFenceUnsupported) throw err;
     // Fail-open: handled markers are best-effort.
   }
   const failed = opts.snapshot.ci.failed;
@@ -395,7 +405,8 @@ async function recordPiFollowUpHandled(opts: {
         checks: failed as never,
         skipLatches: store,
       });
-    } catch {
+    } catch (err) {
+      if (err instanceof LatchFenceRejected || err instanceof LatchFenceUnsupported) throw err;
       // Fail-open like legacy.
     }
   }
