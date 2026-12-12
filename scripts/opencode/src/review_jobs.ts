@@ -523,7 +523,26 @@ export interface ReviewJobStore {
     line?: number;
     status: string;
     reason: string;
+    forge?: string;
   }): Promise<boolean>;
+  /** Fail-open read of durable finding rows for one PR (response attribution). Empty when none. */
+  listReviewFindings(
+    owner: string,
+    repo: string,
+    prNumber: number
+  ): Promise<
+    Array<{
+      forge: string;
+      owner: string;
+      repo: string;
+      prNumber: number;
+      fingerprint: string;
+      path: string;
+      line: number;
+      workerStatus?: string;
+      workerReason?: string;
+    }>
+  >;
   reclaimExpired(maxAttempts: number, now?: Date, leaseMs?: number, kinds?: readonly JobKind[]): Promise<ReclaimResult>;
   /**
    * Router cancel for one issue. Queued worker rows become `cancelled`
@@ -2768,30 +2787,82 @@ export class MemoryReviewJobStore implements ReviewJobStore {
     line?: number;
     status: string;
     reason: string;
+    forge?: string;
   }): Promise<boolean> {
     return this.locked(() => {
-      // Same match as the Pg store: fingerprint match OR path(+line) match.
+      // Strict match: fingerprint wins; a location match only lands when it identifies exactly one row.
       // Empty strings count as absent; with neither selector there is no
       // match (updating the PR's latest row would clobber an unrelated row).
       const fingerprint = typeof opts.fingerprint === "string" && opts.fingerprint !== "" ? opts.fingerprint : null;
       const path = typeof opts.path === "string" && opts.path !== "" ? opts.path : null;
       const line = typeof opts.line === "number" && Number.isFinite(opts.line) ? opts.line : null;
       if (fingerprint == null && path == null) return false;
-      const match = [...this.reviewFindings]
-        .reverse()
-        .find(
-          (row) =>
-            row.owner === opts.owner &&
-            row.repo === opts.repo &&
-            row.prNumber === opts.prNumber &&
-            ((fingerprint != null && row.fingerprint === fingerprint) ||
-              (path != null && row.path === path && (line == null || row.line === line)))
-        );
-      if (!match) return false;
-      match.workerStatus = opts.status;
-      match.workerReason = opts.reason;
+      const scoped = this.reviewFindings.filter(
+        (row) =>
+          row.owner === opts.owner &&
+          row.repo === opts.repo &&
+          row.prNumber === opts.prNumber &&
+          (typeof opts.forge !== "string" ||
+            !opts.forge.trim() ||
+            (row.forge ?? "").trim().toLowerCase() ===
+              (opts.forge.trim().toLowerCase() === "github" ? "github" : "gitea") ||
+            ((row.forge ?? "").trim() === "" &&
+              "gitea" === (opts.forge.trim().toLowerCase() === "github" ? "github" : "gitea")))
+      );
+      if (fingerprint != null) {
+        const fingerprintMatches = scoped.filter((row) => row.fingerprint === fingerprint);
+        if (fingerprintMatches.length > 0) {
+          const target = fingerprintMatches[fingerprintMatches.length - 1];
+          if (target) {
+            target.workerStatus = opts.status;
+            target.workerReason = opts.reason;
+            return true;
+          }
+        }
+      }
+      if (path == null) return false;
+      const locationMatches = scoped.filter((row) => row.path === path && (line == null || row.line === line));
+      if (locationMatches.length !== 1) return false;
+      const single = locationMatches[0];
+      if (!single) return false;
+      single.workerStatus = opts.status;
+      single.workerReason = opts.reason;
       return true;
     });
+  }
+
+  listReviewFindings(
+    owner: string,
+    repo: string,
+    prNumber: number
+  ): Promise<
+    Array<{
+      forge: string;
+      owner: string;
+      repo: string;
+      prNumber: number;
+      fingerprint: string;
+      path: string;
+      line: number;
+      workerStatus?: string;
+      workerReason?: string;
+    }>
+  > {
+    return this.locked(() =>
+      this.reviewFindings
+        .filter((row) => row.owner === owner && row.repo === repo && row.prNumber === prNumber)
+        .map((row) => ({
+          forge: row.forge,
+          owner: row.owner,
+          repo: row.repo,
+          prNumber: row.prNumber,
+          fingerprint: row.fingerprint,
+          path: row.path,
+          line: row.line,
+          ...(row.workerStatus ? { workerStatus: row.workerStatus } : {}),
+          ...(row.workerReason ? { workerReason: row.workerReason } : {}),
+        }))
+    );
   }
 
   countByState(): Promise<Record<ReviewJobState, number>> {
@@ -6621,33 +6692,124 @@ export class PgReviewJobStore implements ReviewJobStore {
     line?: number;
     status: string;
     reason: string;
+    forge?: string;
   }): Promise<boolean> {
-    // Same match as the Memory store: fingerprint match OR path(+line) match.
+    // Strict match: fingerprint wins; a location match only lands when it identifies exactly one row.
     // Empty strings count as absent; with neither selector there is no match
     // (updating the PR's latest row would clobber an unrelated finding).
     const fingerprint = typeof opts.fingerprint === "string" && opts.fingerprint !== "" ? opts.fingerprint : null;
     const path = typeof opts.path === "string" && opts.path !== "" ? opts.path : null;
     const line = typeof opts.line === "number" && Number.isFinite(opts.line) ? opts.line : null;
     if (fingerprint == null && path == null) return false;
+    const forge =
+      typeof opts.forge === "string" && opts.forge.trim()
+        ? opts.forge.trim().toLowerCase() === "github"
+          ? "github"
+          : "gitea"
+        : null;
     try {
+      // Fingerprint first: an exact historical association wins even when the
+      // location is shared. A location match only lands when it identifies
+      // exactly one row, so two findings sharing a location never receive
+      // each other's answer.
+      if (fingerprint != null) {
+        const fingerRows = asRows<{ id: unknown }>(
+          await this.sql.unsafe(
+            `UPDATE jumi_review_findings SET worker_status = $4, worker_reason = $5
+             WHERE id = (
+               SELECT id FROM jumi_review_findings
+               WHERE owner = $1 AND repo = $2 AND pr_number = $3
+                 AND fingerprint = $6
+                 AND ($9::text IS NULL OR forge = $9)
+               ORDER BY id DESC LIMIT 1
+             )
+             RETURNING id`,
+            [opts.owner, opts.repo, opts.prNumber, opts.status, opts.reason, fingerprint, path, line, forge]
+          )
+        );
+        if (fingerRows.length > 0) return true;
+      }
+      if (path == null) return false;
+      const countRows = asRows<{ count: unknown }>(
+        await this.sql.unsafe(
+          `SELECT COUNT(*)::bigint AS count FROM jumi_review_findings
+           WHERE owner = $1 AND repo = $2 AND pr_number = $3
+             AND path = $7 AND ($8::integer IS NULL OR line = $8)
+             AND ($9::text IS NULL OR forge = $9)`,
+          [opts.owner, opts.repo, opts.prNumber, opts.status, opts.reason, fingerprint, path, line, forge]
+        )
+      );
+      const matchedCount = Number(countRows[0]?.count ?? 0);
+      if (!Number.isSafeInteger(matchedCount) || matchedCount !== 1) return false;
       const rows = asRows<{ id: unknown }>(
         await this.sql.unsafe(
           `UPDATE jumi_review_findings SET worker_status = $4, worker_reason = $5
            WHERE id = (
              SELECT id FROM jumi_review_findings
              WHERE owner = $1 AND repo = $2 AND pr_number = $3
-               AND (($6::text IS NOT NULL AND fingerprint = $6)
-                 OR ($7::text IS NOT NULL AND path = $7 AND ($8::integer IS NULL OR line = $8)))
+               AND path = $7 AND ($8::integer IS NULL OR line = $8)
+               AND ($9::text IS NULL OR forge = $9)
              ORDER BY id DESC LIMIT 1
            )
            RETURNING id`,
-          [opts.owner, opts.repo, opts.prNumber, opts.status, opts.reason, fingerprint, path, line]
+          [opts.owner, opts.repo, opts.prNumber, opts.status, opts.reason, fingerprint, path, line, forge]
         )
       );
       return rows.length > 0;
     } catch (err) {
       wrapSqlError(err);
       return false;
+    }
+  }
+
+  async listReviewFindings(
+    owner: string,
+    repo: string,
+    prNumber: number
+  ): Promise<
+    Array<{
+      forge: string;
+      owner: string;
+      repo: string;
+      prNumber: number;
+      fingerprint: string;
+      path: string;
+      line: number;
+      workerStatus?: string;
+      workerReason?: string;
+    }>
+  > {
+    try {
+      const rows = asRows<{
+        forge: unknown;
+        owner: unknown;
+        repo: unknown;
+        pr_number: unknown;
+        fingerprint: unknown;
+        path: unknown;
+        line: unknown;
+        worker_status: unknown;
+        worker_reason: unknown;
+      }>(
+        await this.sql.unsafe(
+          `SELECT forge, owner, repo, pr_number, fingerprint, path, line, worker_status, worker_reason FROM jumi_review_findings WHERE owner = $1 AND repo = $2 AND pr_number = $3 ORDER BY id ASC`,
+          [owner, repo, prNumber]
+        )
+      );
+      return rows.map((row) => ({
+        forge: typeof row.forge === "string" ? row.forge : "gitea",
+        owner: typeof row.owner === "string" ? row.owner : owner,
+        repo: typeof row.repo === "string" ? row.repo : repo,
+        prNumber: typeof row.pr_number === "number" ? row.pr_number : prNumber,
+        fingerprint: typeof row.fingerprint === "string" ? row.fingerprint : "",
+        path: typeof row.path === "string" ? row.path : "",
+        line: typeof row.line === "number" ? row.line : 0,
+        ...(typeof row.worker_status === "string" && row.worker_status ? { workerStatus: row.worker_status } : {}),
+        ...(typeof row.worker_reason === "string" && row.worker_reason ? { workerReason: row.worker_reason } : {}),
+      }));
+    } catch (err) {
+      wrapSqlError(err);
+      return [];
     }
   }
 

@@ -152,7 +152,7 @@ import {
   skipReasonForPR,
 } from "./review.ts";
 import { checkReviewSandbox } from "./review_sandbox.ts";
-import { ReviewVerdictStore } from "./review_verdict_store.ts";
+import { type KeyedPriorInfo, ReviewVerdictStore } from "./review_verdict_store.ts";
 import { JUMI_SENTINEL_FILES } from "./sentinels.ts";
 import { skipLatchesFor } from "./skip_latches.ts";
 import type { ReviewJob } from "./types.ts";
@@ -425,6 +425,18 @@ export interface PiReviewJobOptions {
   provenance?: ProvenanceStore;
   /** Forge kind for provenance lookups (unset defaults to gitea). */
   forgeKind?: ForgeKind;
+  /** Fail-open recorder for per-finding outcomes (wired to the ledger by the tick). */
+  recordFindings?: (rows: import("./review_findings.ts").NewReviewFindingRow[]) => Promise<void>;
+  /** Durable finding ledger for response attribution (read) and outcome rows (write). */
+  findingLedger?: Pick<import("./review_jobs.ts").ReviewJobStore, "listReviewFindings">;
+  /** Webhook secret for verifying the previous signed block (absent keeps the text fallback). */
+  webhookSecret?: string;
+  /** Expected forge identity for the signed block (defaults from giteaUrl/botUsername). */
+  forgeIdentity?: string;
+  /** Explicit review round override (ticks omit it; Pi counts distinct model publications). */
+  reviewRound?: number;
+  /** Job id for the signed block (defaults to the head SHA row). */
+  jobId?: string;
 }
 
 export function piReviewPrompt(
@@ -444,6 +456,177 @@ export function piReviewPrompt(
     `and exactly one verdict through jumi_set_verdict. Do not write files to record the verdict.\n` +
     `<review-rubric>\n${REVIEW_RUBRIC}\n</review-rubric>`
   );
+}
+
+export function piMarkerFor(owner: string, repo: string, prNumber: number): string {
+  return `<!-- jumi-review:${owner}/${repo}#${prNumber} -->`;
+}
+
+/**
+ * Load the previous Jumi review context for a Pi re-review: the latest
+ * eligible findings (verified keys where the signed block verifies, else
+ * free-text), the distinct completed model round count, and the recorded
+ * worker answers attributed to one eligible prior each.
+ *
+ * All reads are fail-open: an unreadable forge list, an unverifiable block,
+ * or an unavailable ledger read yields a review without that context, never
+ * a failure. A response by itself grants no disposition and never changes
+ * the publication outcome.
+ */
+export async function loadPiReviewPriorContext(opts: {
+  api: ReviewApi;
+  owner: string;
+  repo: string;
+  prNumber: number;
+  botUsername: string;
+  currentHeadSha: string;
+  prFilenames: readonly string[];
+  git: (args: string[], runOpts: { cwd: string; env: Record<string, string | undefined> }) => Promise<string>;
+  cwd: string;
+  env: Record<string, string | undefined>;
+  webhookSecret?: string;
+  forgeIdentity?: string;
+  giteaUrl?: string;
+  findingLedger?: Pick<import("./review_jobs.ts").ReviewJobStore, "listReviewFindings">;
+  forgeKind?: string;
+  log?: (message: string) => void;
+}): Promise<{
+  keyedPriors: KeyedPriorInfo[];
+  previousFindings: string[];
+  previousSha?: string;
+  verified: boolean;
+  reviewRound: number;
+  previousReviewBody?: string;
+}> {
+  const log = opts.log ?? (() => undefined);
+  const marker = piMarkerFor(opts.owner, opts.repo, opts.prNumber);
+  let comments: import("./ports.ts").Comment[] = [];
+  let reviews: import("./ports.ts").PullReview[] | undefined;
+  let inlines: import("./ports.ts").InlineComment[] = [];
+  try {
+    comments = await opts.api.listIssueComments(opts.owner, opts.repo, opts.prNumber);
+  } catch (err) {
+    log(`pi priors unavailable (comments): ${err instanceof Error ? err.message : String(err)}`);
+  }
+  try {
+    reviews = await opts.api.listPullReviews(opts.owner, opts.repo, opts.prNumber);
+  } catch (err) {
+    log(`pi priors unavailable (reviews): ${err instanceof Error ? err.message : String(err)}`);
+  }
+  try {
+    inlines = await opts.api.listPullReviewComments(opts.owner, opts.repo, opts.prNumber, reviews);
+  } catch (err) {
+    log(`pi priors unavailable (inlines): ${err instanceof Error ? err.message : String(err)}`);
+  }
+  const { findPreviousReview } = await import("./review_delta.ts");
+  const { buildKeyedPriors } = await import("./review_prior.ts");
+  const { defaultForgeIdentity } = await import("./review_meta.ts");
+  const { countDistinctModelRounds } = await import("./review_findings.ts");
+  const previous = findPreviousReview({
+    comments,
+    reviews: reviews ?? [],
+    inlines,
+    botUsername: opts.botUsername,
+    marker,
+  });
+  const candidates: Array<{ body: string; sha: string }> = [];
+  const seenBodies = new Set<string>();
+  const pushCandidate = (body: string, sha?: string) => {
+    if (!body || !body.includes(marker)) return;
+    const resolvedSha = sha ?? /Reviewed commit:\s*`([0-9a-fA-F]{7,40})`/.exec(body)?.[1] ?? "";
+    if (!resolvedSha) return;
+    candidates.push({ body, sha: resolvedSha });
+    void seenBodies;
+  };
+  for (const comment of comments) pushCandidate(comment.body ?? "", undefined);
+  for (const review of reviews ?? []) {
+    if ((review as { dismissed?: boolean }).dismissed) continue;
+    pushCandidate((review as { body?: string }).body ?? "", (review as { commit_id?: string }).commit_id);
+  }
+  const reviewRound = countDistinctModelRounds(candidates) + 1;
+  let keyedPriors: KeyedPriorInfo[] = [];
+  let previousFindings: string[] = [];
+  let previousSha: string | undefined;
+  let verified = false;
+  try {
+    const built = await buildKeyedPriors({
+      comments,
+      reviews: reviews ?? [],
+      inlines,
+      botUsername: opts.botUsername,
+      marker,
+      trust: {
+        ...(opts.webhookSecret ? { webhookSecret: opts.webhookSecret } : {}),
+        forgeIdentity: opts.forgeIdentity ?? defaultForgeIdentity(opts.giteaUrl ?? "gitea", opts.botUsername),
+        owner: opts.owner,
+        repo: opts.repo,
+        prNumber: opts.prNumber,
+      },
+      currentHeadSha: opts.currentHeadSha,
+      prFilenames: new Set(opts.prFilenames),
+      excludedFilenames: new Set<string>(),
+      git: opts.git,
+      cwd: opts.cwd,
+      env: opts.env,
+      log,
+    });
+    keyedPriors = [...built.keyed];
+    previousFindings = [...built.unkeyed];
+    previousSha = built.previousSha ?? previous?.sha;
+    verified = built.verified;
+    if (!built.verified && previous) previousFindings = [...(previous.findings ?? [])];
+    else if (!built.verified && !previous) previousFindings = [];
+  } catch (err) {
+    log(`pi keyed priors unavailable, falling back to text: ${err instanceof Error ? err.message : String(err)}`);
+    if (previous) {
+      previousFindings = [...(previous.findings ?? [])];
+      previousSha = previous.sha;
+    }
+  }
+  // Attach recorded worker answers where exactly one eligible prior claims the row.
+  if (opts.findingLedger && keyedPriors.length > 0) {
+    try {
+      const rows = await opts.findingLedger.listReviewFindings(opts.owner, opts.repo, opts.prNumber);
+      const { attributePriorResponses, normalizeFindingForge } = await import("./review_findings.ts");
+      void normalizeFindingForge;
+      const attributed = attributePriorResponses(
+        keyedPriors.map((prior) => ({
+          key: prior.key,
+          text: prior.text,
+          ...(prior.path !== undefined ? { path: prior.path } : {}),
+          ...(prior.line !== undefined ? { line: prior.line } : {}),
+          ...(prior.autoWithdrawn ? { autoWithdrawn: true as const } : {}),
+        })),
+        rows.map((row) => ({
+          forge: row.forge,
+          owner: row.owner,
+          repo: row.repo,
+          prNumber: row.prNumber,
+          fingerprint: row.fingerprint,
+          path: row.path,
+          line: row.line,
+          ...(row.workerStatus !== undefined ? { workerStatus: row.workerStatus } : {}),
+          ...(row.workerReason !== undefined ? { workerReason: row.workerReason } : {}),
+        })),
+        { forge: opts.forgeKind ?? "gitea", owner: opts.owner, repo: opts.repo, prNumber: opts.prNumber }
+      );
+      if (attributed.size > 0) {
+        keyedPriors = keyedPriors.map((prior) => {
+          const response = attributed.get(prior.key);
+          return response ? { ...prior, response } : prior;
+        });
+      }
+    } catch {
+      // Unavailable response read: review without that context.
+    }
+  }
+  return {
+    keyedPriors,
+    previousFindings,
+    ...(previousSha ? { previousSha } : {}),
+    verified,
+    reviewRound,
+  };
 }
 
 /**
@@ -710,8 +893,37 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
       });
     }
     const files = await opts.api.getPRFiles(opts.owner, opts.repo, opts.prNumber);
+    const { runGit } = await import("./workspace.ts");
+    const piGitEnv: Record<string, string | undefined> = {
+      PATH: process.env.PATH,
+      HOME: process.env.HOME,
+      LANG: process.env.LANG,
+      LC_ALL: process.env.LC_ALL,
+      GIT_TERMINAL_PROMPT: "0",
+    };
+    const priorContext = await loadPiReviewPriorContext({
+      api: opts.api,
+      owner: opts.owner,
+      repo: opts.repo,
+      prNumber: opts.prNumber,
+      botUsername: opts.config.botUsername,
+      currentHeadSha: opts.headSha,
+      prFilenames: files.map((file) => file.filename),
+      git: runGit,
+      cwd: workspace,
+      env: piGitEnv,
+      ...(opts.webhookSecret ? { webhookSecret: opts.webhookSecret } : {}),
+      ...(opts.forgeIdentity ? { forgeIdentity: opts.forgeIdentity } : {}),
+      giteaUrl: opts.config.giteaUrl,
+      ...(opts.findingLedger ? { findingLedger: opts.findingLedger } : {}),
+      forgeKind: opts.forgeKind ?? "gitea",
+      log,
+    });
+    const piReviewRound = opts.reviewRound ?? priorContext.reviewRound;
     const store = new ReviewVerdictStore({
       changedFiles: files.map((file) => ({ filename: file.filename, ...(file.patch ? { patch: file.patch } : {}) })),
+      ...(priorContext.previousFindings.length > 0 ? { previousFindings: priorContext.previousFindings } : {}),
+      ...(priorContext.keyedPriors.length > 0 ? { keyedPriors: priorContext.keyedPriors } : {}),
     });
     let baseInstructions = opts.baseInstructions;
     if (baseInstructions === undefined) {
@@ -788,6 +1000,24 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
       // the markdown fallback when the explicit flag is gone.
       const piMarkdownWithNote =
         noCiNote && !piMarkdown.includes(noCiNote) ? `${noCiNote}\n\n${piMarkdown}` : piMarkdown;
+      const { resolvePublishMeta } = await import("./review_meta.ts");
+      const { resolveFindingWriterRunner } = await import("./review_findings_publish.ts");
+      // Exact-text record only when the published markdown is byte-identical
+      // to the store output (same rule as legacy): any parent note or
+      // disclosure suppresses the signed typed block rather than signing
+      // text the store did not produce.
+      const piExactRecord = piMarkdownWithNote === store.toMarkdown() ? record : undefined;
+      const piWriterRunner = await resolveFindingWriterRunner(
+        {
+          provenance: opts.provenance,
+          forgeKind: opts.forgeKind ?? "gitea",
+          owner: opts.owner,
+          repo: opts.repo,
+          prNumber: opts.prNumber,
+        },
+        opts.headSha,
+        pr.head.ref
+      ).catch(() => null);
       const published = await publishReviewResult({
         api: opts.api,
         owner: opts.owner,
@@ -802,6 +1032,22 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
         ...(opts.config.trustedSenderLogins ? { trustedSenderLogins: opts.config.trustedSenderLogins } : {}),
         resultMarkdown: piMarkdownWithNote,
         resultRunner: `pi:${hop.route.name}`,
+        previousFindings: priorContext.previousFindings,
+        reviewRound: piReviewRound,
+        ...(opts.recordFindings ? { recordFindings: opts.recordFindings } : {}),
+        changedFiles: files.map((file) => ({ filename: file.filename })),
+        touchedFiles: files.map((file) => ({ filename: file.filename, ...(file.patch ? { patch: file.patch } : {}) })),
+        ...(piWriterRunner ? { writerRunner: piWriterRunner } : {}),
+        meta: resolvePublishMeta({
+          meta: {
+            ...(opts.webhookSecret ? { webhookSecret: opts.webhookSecret } : {}),
+            giteaUrl: opts.config.giteaUrl,
+            ...(opts.forgeIdentity ? { forgeIdentity: opts.forgeIdentity } : {}),
+            jobId: opts.jobId ?? `pi-${opts.owner}/${opts.repo}#${opts.prNumber}-${opts.headSha.slice(0, 8)}`,
+          },
+          ...(opts.config.giteaUrl ? { giteaUrl: opts.config.giteaUrl } : {}),
+          ...(piExactRecord ? { record: piExactRecord, exactText: true as const } : { exactText: false as const }),
+        }),
         ...(ciChecks ? { ciChecks, ciHeadSha: opts.headSha } : {}),
         ...(ciPendingOptional && ciPendingOptional.length > 0 ? { ciPendingOptional } : {}),
         ...(escalationBypassCheck ? { escalationBypassCheck } : {}),
@@ -1463,7 +1709,7 @@ export async function runPiWorkerJob(
       const { persistFindingResponses } = await import("./review_findings.ts");
       const recordedResponses = await persistFindingResponses(
         store.getFindingResponses(),
-        { owner: opts.owner, repo: opts.repo, prNumber: opts.prNumber },
+        { forge: opts.forgeKind ?? "gitea", owner: opts.owner, repo: opts.repo, prNumber: opts.prNumber },
         opts.ledger,
         log
       ).catch(() => 0);
