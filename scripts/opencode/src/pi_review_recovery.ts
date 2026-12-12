@@ -138,13 +138,18 @@ export async function assertPiRecoveryOwnership(
 
 /**
  * Verify the PR head still names this review's exact head. Throws when the
- * head moved, the PR is closed/merged, or the read is inconclusive: the
- * stale publisher must not write. Already accepted effects stay on the
- * forge; callers use the existing bounded recovery.
+ * head moved or the read is inconclusive: the stale publisher must not
+ * write. By default also throws when the PR is closed/merged (a pending
+ * write needs an open PR). Pass `{ requireOpen: false }` when no write is
+ * needed: a merged/closed PR still counts as done when the exact head
+ * matches, so both-present recovery reports `posted` after automerge/user
+ * merge instead of throwing. Already accepted effects stay on the forge;
+ * callers use the existing bounded recovery.
  */
 export async function assertPiRecoveryHead(
   api: ReviewApi,
-  row: Pick<ReviewJobRecord, "owner" | "repo" | "prNumber" | "headSha" | "id">
+  row: Pick<ReviewJobRecord, "owner" | "repo" | "prNumber" | "headSha" | "id">,
+  options?: { requireOpen?: boolean }
 ): Promise<void> {
   let pr: { head: { sha: string }; state: string; merged?: boolean };
   try {
@@ -159,6 +164,7 @@ export async function assertPiRecoveryHead(
   if (current !== row.headSha) {
     throw new Error(`pi recovery withholds writes for row ${row.id}: head moved ${row.headSha} -> ${current}`);
   }
+  if (options?.requireOpen === false) return;
   const state = (pr as { state?: string }).state;
   const merged = (pr as { merged?: boolean }).merged;
   if (merged === true || (typeof state === "string" && state !== "open")) {

@@ -14,15 +14,20 @@ import { errorMessage } from "./util/error.ts";
 /**
  * Publish a durable Pi review outcome idempotently.
  *
- * - Verifies current ownership (when a store is available) and the exact PR
- *   head before any forge write. A cancelled, failed, or skipped row throws
- *   so the caller withholds writes/handoff and uses bounded recovery (never
- *   reported as posted/success, never starting follow-up work). An already
- *   succeeded row reports posted only after the attributable verdict and
- *   status are both confirmed on the forge; otherwise it throws instead of
- *   claiming success or writing. A superseded owner, cancel, moved head,
- *   or unreadable head throws so the caller withholds writes/handoff and
- *   uses bounded recovery.
+ * - Verifies current ownership (when a store is available) and reads the
+ *   attributable effects before any forge write. A cancelled, failed, or
+ *   skipped row throws so the caller withholds writes/handoff and uses
+ *   bounded recovery (never reported as posted/success, never starting
+ *   follow-up work). An already succeeded row reports posted only after
+ *   the attributable verdict and status are both confirmed on the forge;
+ *   otherwise it throws instead of claiming success or writing. A
+ *   superseded owner, cancel, moved head, or unreadable head throws so the
+ *   caller withholds writes/handoff and uses bounded recovery.
+ * - When both attributable effects are present no write is needed, so only
+ *   the exact head SHA is required: a merged/closed PR still reports
+ *   posted (automerge/user merge between the POSTs and the recovery read).
+ *   A pending write still requires an open PR, so a merged/closed head
+ *   with a missing effect throws and withholds writes.
  * - Reads the attributable top-level verdict (review or fallback comment)
  *   and verdict status. Inconclusive reads throw: no blind POST, no
  *   successful settlement, no worker handoff.
@@ -61,14 +66,11 @@ export async function publishPiPersistedReview(
     if (fresh && fresh.state === "succeeded") {
       // Repeating recovery after completion adds nothing, but only when
       // both attributable effects are confirmed on the forge. The lease is
-      // already released, so ownership cannot be asserted here; confirm the
-      // exact head and both effects instead of blindly reporting success.
-      try {
-        await assertPiRecoveryHead(api, row);
-      } catch (err) {
-        logger(errorMessage(err));
-        throw err;
-      }
+      // already released, so ownership cannot be asserted here. Read the
+      // effects first: when both are present no write is needed, so only
+      // the exact head SHA is required and a merged/closed PR still
+      // reports posted. A missing effect still needs the full open-PR
+      // gate below before withholding.
       let done: Awaited<ReturnType<typeof readPiRecoveryAttribution>>;
       try {
         done = await readPiRecoveryAttribution({
@@ -86,8 +88,20 @@ export async function publishPiPersistedReview(
         throw err;
       }
       if (done.verdict !== undefined && done.status !== undefined) {
+        try {
+          await assertPiRecoveryHead(api, row, { requireOpen: false });
+        } catch (err) {
+          logger(errorMessage(err));
+          throw err;
+        }
         logger(`pi recovery row ${row.id} already succeeded: no further writes`);
         return { status: "posted" };
+      }
+      try {
+        await assertPiRecoveryHead(api, row);
+      } catch (err) {
+        logger(errorMessage(err));
+        throw err;
       }
       const message = `pi recovery withholds writes for row ${row.id}: row is succeeded without both attributable effects`;
       logger(message);
@@ -100,13 +114,9 @@ export async function publishPiPersistedReview(
       throw err;
     }
   }
-  try {
-    await assertPiRecoveryHead(api, row);
-  } catch (err) {
-    logger(errorMessage(err));
-    throw err;
-  }
-
+  // Attribution before the open-PR gate: both-present needs no writes, so
+  // only the exact head SHA is required (merged/closed still posted). A
+  // missing effect requires the full open-PR gate before any write.
   let attribution: Awaited<ReturnType<typeof readPiRecoveryAttribution>>;
   try {
     attribution = await readPiRecoveryAttribution({
@@ -128,10 +138,22 @@ export async function publishPiPersistedReview(
   const verdictPresent = attribution.verdict !== undefined;
   const statusPresent = attribution.status !== undefined;
   if (verdictPresent && statusPresent) {
+    try {
+      await assertPiRecoveryHead(api, row, { requireOpen: false });
+    } catch (err) {
+      logger(errorMessage(err));
+      throw err;
+    }
     logger(
       `pi recovery row ${row.id} already published (${attribution.verdict?.kind} ${attribution.verdict?.id}, status ${attribution.status?.state}): no further writes`
     );
     return { status: "posted" };
+  }
+  try {
+    await assertPiRecoveryHead(api, row);
+  } catch (err) {
+    logger(errorMessage(err));
+    throw err;
   }
   if (verdictPresent) {
     logger(`pi recovery row ${row.id} verdict present, publishing missing status`);
