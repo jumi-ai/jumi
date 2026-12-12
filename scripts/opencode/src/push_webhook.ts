@@ -1,6 +1,5 @@
 import { isIssuePickedUp, type PickupPolicy } from "./assignee.ts";
 import { extractWorkingIssueNumber, type IssueApi, isAssignedForeignPR, isInScopeJumiPR } from "./gitea_issues.ts";
-import { isPiHarnessMode } from "./harness_mode.ts";
 import {
   hasIgnoreConflictsLabel,
   IGNORE_CONFLICTS_SETTINGS_UNREADABLE,
@@ -13,6 +12,11 @@ import {
 } from "./ignore_conflicts.ts";
 import { needsCleanOnlyMerge } from "./ignore_conflicts_clean_only.ts";
 import type { Pull } from "./ports.ts";
+import {
+  isPiCleanSkipEnabled,
+  resolvePushCleanSkipReader,
+  shouldSkipCleanPushConflict,
+} from "./push_conflict_clean_skip.ts";
 import type { GiteaPushPayload, IssueJob } from "./types.ts";
 import { errorMessage } from "./util/error.ts";
 import { isObjectLike } from "./util/object.ts";
@@ -158,57 +162,28 @@ export async function shouldEnqueuePushConflicts(
     return { left, viaAuthor: left && viaAuthor };
   }
 
-  // Pi clean-skip (issue #1213): in Pi deployments, an ordinary conflict
-  // wake from a default-branch push is skipped when a fresh PR detail read
-  // made while handling that push reports the open PR clean
-  // (`mergeable === true`) with matching head, default-branch target, and
-  // new-tip base. Anything else (pending, negative, missing,
-  // contradictory, failed, different target, head/base mismatch, or no
-  // detail reader) keeps the existing admission and dedupe path. One read
-  // per candidate; each delivery decides independently with no durable
-  // record. The detail read doubles as the head refresh on fallback.
+  // Pi clean-skip (issue #1213): one fresh PR detail read per candidate;
+  // helpers live in `push_conflict_clean_skip.ts` for the file-size ratchet.
   const candidateDelivery = filterOpts?.delivery;
-  const piEnabled =
-    (typeof (policy as { harnessMode?: unknown }).harnessMode === "string" &&
-      (policy as { harnessMode?: string }).harnessMode === "pi") ||
-    filterOpts?.harnessMode === "pi" ||
-    isPiHarnessMode();
-  const getPRDetail =
-    typeof (api as { getPR?: unknown }).getPR === "function"
-      ? (api as unknown as { getPR: (owner: string, repo: string, index: number) => Promise<Pull> }).getPR.bind(api)
-      : undefined;
+  const piEnabled = isPiCleanSkipEnabled(policy.harnessMode, filterOpts?.harnessMode);
+  const cleanSkipReader = resolvePushCleanSkipReader(api as { getPR?: unknown });
 
-  async function shouldSkipClean(
+  function shouldSkipClean(
     pr: Pull,
     job: Omit<IssueJob, "delivery" | "receivedAt"> & { headSha: string }
   ): Promise<boolean> {
-    if (!piEnabled || !getPRDetail) return false;
-    let detail: Pull;
-    try {
-      detail = await getPRDetail(owner, repo, pr.number);
-    } catch {
-      return false;
-    }
-    const observedHead = detail.head?.sha;
-    const observedBase = (detail.base as { sha?: unknown } | undefined)?.sha;
-    const observedTarget = (detail.base as { ref?: unknown } | undefined)?.ref;
-    const isOpen = detail.state === "open" && !detail.merged;
-    const mergeableClean = detail.mergeable === true;
-    const headMatches = typeof observedHead === "string" && observedHead !== "" && observedHead === pr.head.sha;
-    const targetMatches = typeof observedTarget === "string" && observedTarget === payload.repository.default_branch;
-    const baseMatches = typeof observedBase === "string" && observedBase !== "" && observedBase === payload.after;
-    if (isOpen && mergeableClean && headMatches && targetMatches && baseMatches) {
-      const deliveryPart = candidateDelivery ? ` delivery=${candidateDelivery}` : "";
-      logger?.(
-        `clean conflict skip ${owner}/${repo}#${pr.number}${deliveryPart} headSha=${observedHead} baseSha=${observedBase}`
-      );
-      return true;
-    }
-    // Fallback keeps admission: preserve the head refresh from this read.
-    if (typeof observedHead === "string" && observedHead !== "") {
-      job.headSha = observedHead;
-    }
-    return false;
+    return shouldSkipCleanPushConflict({
+      reader: cleanSkipReader,
+      piEnabled,
+      owner,
+      repo,
+      pr,
+      job,
+      defaultBranch: payload.repository.default_branch,
+      pushTip: payload.after,
+      delivery: candidateDelivery,
+      logger,
+    });
   }
 
   for (const pr of pulls) {
