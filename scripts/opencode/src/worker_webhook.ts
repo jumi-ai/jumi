@@ -602,13 +602,21 @@ export async function handleWorkerWebhookEvent(
           if (reopenOwner && reopenRepo) {
             await deps.sits
               ?.clearPullClosed?.(reopenOwner, reopenRepo, payload.pull_request.number)
-              .catch(() => undefined);
+              .catch((err: unknown) => {
+                if (isQueueUnavailable(err)) throw err;
+              });
             await handleRecoveryReopen(deps.sits, reopenOwner, reopenRepo, payload.pull_request.number).catch(
-              () => undefined
+              (err: unknown) => {
+                if (isQueueUnavailable(err)) throw err;
+              }
             );
           }
         }
-      } catch {
+      } catch (err) {
+        if (isQueueUnavailable(err)) {
+          logger(`queue unavailable: ${(err as Error).message}`);
+          return json(503, { error: "queue unavailable" });
+        }
         /* Best-effort marker clear only. */
       }
     }
@@ -1310,10 +1318,18 @@ export async function handleWorkerWebhookEvent(
       try {
         const [reOwner, reRepo] = payload.repository.full_name.split("/");
         if (reOwner && reRepo) {
-          await deps.sits?.clearPullClosed?.(reOwner, reRepo, payload.issue.number).catch(() => undefined);
-          await handleRecoveryReopen(deps.sits, reOwner, reRepo, payload.issue.number).catch(() => undefined);
+          await deps.sits?.clearPullClosed?.(reOwner, reRepo, payload.issue.number).catch((err: unknown) => {
+            if (isQueueUnavailable(err)) throw err;
+          });
+          await handleRecoveryReopen(deps.sits, reOwner, reRepo, payload.issue.number).catch((err: unknown) => {
+            if (isQueueUnavailable(err)) throw err;
+          });
         }
-      } catch {
+      } catch (err) {
+        if (isQueueUnavailable(err)) {
+          logger(`queue unavailable: ${(err as Error).message}`);
+          return json(503, { error: "queue unavailable" });
+        }
         /* Best-effort reopen clear only. */
       }
     }

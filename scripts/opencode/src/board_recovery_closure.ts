@@ -19,6 +19,8 @@
  * Repair affects board visibility only.
  */
 
+import { isQueueUnavailable } from "./sql_client.ts";
+
 interface RecoveryForgePR {
   number?: unknown;
   state?: unknown;
@@ -139,7 +141,7 @@ export async function ensureRecoveryTables(sql: {
   }
 }
 
-/** Record a reopen for one object and drop its repair suppression. Never throws for memory. */
+/** Record a reopen for one object and drop its repair suppression. Propagates queue-unavailable so ingress can answer 503 and the forge retries; other ledger failures stay best-effort. */
 async function recordRecoveryReopen(
   sits: unknown,
   owner: string,
@@ -184,7 +186,11 @@ async function recordRecoveryReopen(
         [owner, repo, n, at]
       );
     }
-  } catch {
+  } catch (err) {
+    // A ledger outage must fail closed so the caller answers 503 and the
+    // forge retries; acking 202 would strand the open object behind a stale
+    // suppression. Other unreadable results stay best-effort.
+    if (isQueueUnavailable(err)) throw err;
     // Best-effort: board treats unreadable ledger as not suppressed.
   }
   try {
@@ -192,7 +198,8 @@ async function recordRecoveryReopen(
       `DELETE FROM recovery_suppressions WHERE LOWER(owner) = LOWER($1) AND LOWER(repo) = LOWER($2) AND number = $3`,
       [owner, repo, n]
     );
-  } catch {
+  } catch (err) {
+    if (isQueueUnavailable(err)) throw err;
     // Best-effort.
   }
 }
@@ -780,8 +787,9 @@ export async function maybeMarkIssueClosed(
     }
     try {
       await recordRecoveryReopen(sits, owner, repo, n);
-    } catch {
-      // Best-effort.
+    } catch (err) {
+      if (isQueueUnavailable(err)) throw err;
+      // Best-effort for other ledger failures.
     }
     logger?.(`close skipped: issue ${owner}/${repo}#${n} is open again`);
     return { marked: false, open: true };
@@ -823,7 +831,7 @@ export async function clearRecoveryClosedTx(
   );
 }
 
-/** Reopen for an issue or an unmerged PR: lift board suppression, including repair. */
+/** Reopen for an issue or an unmerged PR: lift board suppression, including repair. Propagates queue-unavailable so ingress answers 503 and the forge retries; other failures stay best-effort. */
 export async function handleRecoveryReopen(sits: unknown, owner: string, repo: string, number: number): Promise<void> {
   const n = validCoords(owner, repo, number);
   if (n === undefined) return;
@@ -831,13 +839,15 @@ export async function handleRecoveryReopen(sits: unknown, owner: string, repo: s
     await (
       sits as { clearPullClosed?: (o: string, r: string, num: number) => Promise<unknown> } | null | undefined
     )?.clearPullClosed?.(owner, repo, n);
-  } catch {
-    // Best-effort: the reopen timestamp below still discards stale repairs.
+  } catch (err) {
+    if (isQueueUnavailable(err)) throw err;
+    // Best-effort otherwise: the reopen timestamp below still discards stale repairs.
   }
   try {
     await recordRecoveryReopen(sits, owner, repo, n);
-  } catch {
-    // Best-effort.
+  } catch (err) {
+    if (isQueueUnavailable(err)) throw err;
+    // Best-effort otherwise.
   }
 }
 
@@ -847,13 +857,14 @@ export function isRecoveryPullReopen(action: string | undefined, state: string |
   return (action === "synchronize" || action === "synchronized") && state === "open";
 }
 
-/** Best-effort webhook reopen: split `owner/repo` and lift suppression. Never throws. */
+/** Webhook reopen: split `owner/repo` and lift suppression. Swallows malformed payloads and non-ledger failures; propagates queue-unavailable so ingress answers 503 and the forge retries. */
 export async function clearRecoveryReopenBestEffort(sits: unknown, fullName: string, number: number): Promise<void> {
   try {
     const [owner, repo] = String(fullName ?? "").split("/");
     if (!owner || !repo) return;
     await handleRecoveryReopen(sits, owner, repo, number);
-  } catch {
+  } catch (err) {
+    if (isQueueUnavailable(err)) throw err;
     // Best-effort marker clear only.
   }
 }

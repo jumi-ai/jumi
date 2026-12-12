@@ -697,8 +697,11 @@ export async function settleReviewsForClosedPull(
     if (pr.state === "open" && !pr.merged) {
       try {
         const { handleRecoveryReopen } = await import("./board_recovery_closure.ts");
-        await handleRecoveryReopen(sits as never, owner, repo, prNumber).catch(() => undefined);
-      } catch {
+        await handleRecoveryReopen(sits as never, owner, repo, prNumber).catch((err: unknown) => {
+          if (isQueueUnavailable(err)) throw err;
+        });
+      } catch (err) {
+        if (isQueueUnavailable(err)) throw err;
         // Best-effort reopen record only.
       }
       try {

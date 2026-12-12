@@ -1697,7 +1697,7 @@ export class MemoryReviewJobStore implements ReviewJobStore {
       const wantsWait = waitUntil != null && waitMarker != null;
       // Live-open evidence clears even when deduped, mirroring `enqueueIssue`.
       if (isRecoveryReopenAction(job.action)) {
-        await handleRecoveryReopenForJobs(this.sits, job.owner, job.repo, job.prNumber).catch(() => undefined);
+        await handleRecoveryReopenForJobs(this.sits, job.owner, job.repo, job.prNumber).catch((err: unknown) => { if (isQueueUnavailable(err)) throw err; });
       }
       const sameKey = this.rows.filter((row) => row.jobKey === key);
       // A follow-up body-only refresh re-queues the same head after a failed
@@ -1815,7 +1815,7 @@ export class MemoryReviewJobStore implements ReviewJobStore {
       // payload state.
       if (isRecoveryReopenAction(job.action)) {
         await this.sits.clearPullClosed?.(job.owner, job.repo, job.prNumber);
-        await handleRecoveryReopenForJobs(this.sits, job.owner, job.repo, job.prNumber).catch(() => undefined);
+        await handleRecoveryReopenForJobs(this.sits, job.owner, job.repo, job.prNumber).catch((err: unknown) => { if (isQueueUnavailable(err)) throw err; });
       }
       return { key, queued: true };
     });
@@ -1827,7 +1827,7 @@ export class MemoryReviewJobStore implements ReviewJobStore {
       // Live-open evidence clears even when deduped or parked behind inflight work.
       if (job.prNumber && isRecoveryReopenAction(job.action)) {
         await this.sits.clearPullClosed?.(job.owner, job.repo, job.prNumber);
-        await handleRecoveryReopenForJobs(this.sits, job.owner, job.repo, job.prNumber).catch(() => undefined);
+        await handleRecoveryReopenForJobs(this.sits, job.owner, job.repo, job.prNumber).catch((err: unknown) => { if (isQueueUnavailable(err)) throw err; });
       }
       if (
         (job.action === "reopened" || job.action === "opened") &&
@@ -1835,9 +1835,7 @@ export class MemoryReviewJobStore implements ReviewJobStore {
         (job.issueNumber as number) > 0
       ) {
         await this.sits.clearPullClosed?.(job.owner, job.repo, job.issueNumber as number);
-        await handleRecoveryReopenForJobs(this.sits, job.owner, job.repo, job.issueNumber as number).catch(
-          () => undefined
-        );
+        await handleRecoveryReopenForJobs(this.sits, job.owner, job.repo, job.issueNumber as number).catch((err: unknown) => { if (isQueueUnavailable(err)) throw err; });
       }
       const key = workerJobKey(job);
       const kind = workerJobKind(job);
@@ -4825,7 +4823,7 @@ export class PgReviewJobStore implements ReviewJobStore {
     const waitMarker = opts?.waitUntilMs != null && opts?.waitMarker != null ? opts.waitMarker : null;
     const wantsWait = waitUntilIso != null && waitMarker != null;
     if (reopened) {
-      await handleRecoveryReopenForJobs(this.sits, job.owner, job.repo, job.prNumber).catch(() => undefined);
+      await handleRecoveryReopenForJobs(this.sits, job.owner, job.repo, job.prNumber).catch((err: unknown) => { if (isQueueUnavailable(err)) throw err; });
     }
     const result: EnqueueResult = await this.sql.begin(async (tx) => {
       // Recovery tables share this ledger: ensure them on the tx connection
@@ -4959,7 +4957,7 @@ export class PgReviewJobStore implements ReviewJobStore {
     if (result.queued && reopened) {
       // Post-commit so no extra pool slot is held inside the transaction:
       // records the reopen timestamp that discards stale repair reads.
-      await handleRecoveryReopenForJobs(this.sits, job.owner, job.repo, job.prNumber).catch(() => undefined);
+      await handleRecoveryReopenForJobs(this.sits, job.owner, job.repo, job.prNumber).catch((err: unknown) => { if (isQueueUnavailable(err)) throw err; });
     }
     return result;
   }
@@ -4970,12 +4968,10 @@ export class PgReviewJobStore implements ReviewJobStore {
     const kind = workerJobKind(job);
     let followUpSupersededCount = 0;
     if (job.prNumber && isRecoveryReopenAction(job.action)) {
-      await handleRecoveryReopenForJobs(this.sits, job.owner, job.repo, job.prNumber).catch(() => undefined);
+      await handleRecoveryReopenForJobs(this.sits, job.owner, job.repo, job.prNumber).catch((err: unknown) => { if (isQueueUnavailable(err)) throw err; });
     }
     if ((job.action === "reopened" || job.action === "opened") && Number.isFinite(job.issueNumber)) {
-      await handleRecoveryReopenForJobs(this.sits, job.owner, job.repo, job.issueNumber as number).catch(
-        () => undefined
-      );
+      await handleRecoveryReopenForJobs(this.sits, job.owner, job.repo, job.issueNumber as number).catch((err: unknown) => { if (isQueueUnavailable(err)) throw err; });
     }
     const result = await this.sql.begin(async (tx) => {
       // Recovery tables share this ledger: ensure them on the tx connection
