@@ -1539,6 +1539,54 @@ export async function handleGithubWebhookEvent(
         return skipped("sender ignored", logger);
       }
       const eventName = event ?? "issue_comment";
+      if (event === "issue_comment" && isObjectLike(parsed)) {
+        try {
+          const { handlePiReviewRequest, parsePiReviewRequestBody } = await import("./pi_review_request.ts");
+          const rawComment = (parsed as { comment?: { body?: unknown } }).comment;
+          const rawBodyText = typeof rawComment?.body === "string" ? rawComment.body : "";
+          if (parsePiReviewRequestBody(rawBodyText).requested) {
+            const repoFull = (parsed as { repository?: { full_name?: unknown; default_branch?: unknown } }).repository;
+            const issueObj = (parsed as { issue?: { number?: unknown } }).issue;
+            const commentObj = (
+              parsed as { comment?: { id?: unknown; user?: { login?: unknown }; created_at?: unknown } }
+            ).comment;
+            const senderObj = (parsed as { sender?: { login?: unknown } }).sender;
+            const [piOwner, piRepo] = String(repoFull?.full_name ?? "").split("/");
+            const piPr = typeof issueObj?.number === "number" ? issueObj.number : undefined;
+            const piCommentId = typeof commentObj?.id === "number" ? commentObj.id : undefined;
+            if (piOwner && piRepo && piPr !== undefined && piCommentId !== undefined) {
+              const piHandled = await handlePiReviewRequest({
+                api: deps.worker?.api as never,
+                store: deps.review as never,
+                policy: effectiveFollowupPolicy as never,
+                owner: piOwner,
+                repo: piRepo,
+                prNumber: piPr,
+                commentId: piCommentId,
+                commentBody: rawBodyText,
+                commentAuthor:
+                  typeof commentObj?.user?.login === "string" ? (commentObj.user.login as string) : undefined,
+                commentCreatedAt:
+                  typeof commentObj?.created_at === "string" ? (commentObj.created_at as string) : undefined,
+                senderLogin: typeof senderObj?.login === "string" ? (senderObj.login as string) : undefined,
+                ...(typeof repoFull?.default_branch === "string"
+                  ? { defaultBranch: repoFull.default_branch as string }
+                  : {}),
+                delivery,
+                home: deps.ciHome ?? deps.worker?.ciHome ?? "/data",
+                log: logger,
+              });
+              if (piHandled.handled) {
+                if (!piHandled.admitted) return skipped(`pi review request denied: ${piHandled.reason}`, logger);
+                logger(`pi review request admitted ${piOwner}/${piRepo}#${piPr} delivery=${delivery}`);
+                return json(202, { queued: true, key: `${piOwner}/${piRepo}#${piPr}` });
+              }
+            }
+          }
+        } catch (err) {
+          if (isQueueUnavailable(err)) return json(503, { error: "queue unavailable" });
+        }
+      }
       let commentBody = rawBody;
       if (event === "pull_request_review_comment") commentBody = issueCommentBody(rawBody);
       else if (event === "issue_comment" && isObjectLike(parsed)) {
