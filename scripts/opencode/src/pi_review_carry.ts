@@ -12,7 +12,7 @@ import type { Comment, InlineComment, PullFile, PullReview } from "./ports.ts";
 import { fallbackPolicyDeployment, resolveRepoPolicy } from "./repo_policy.ts";
 import { isReviewCarryEnabled } from "./repo_settings.ts";
 import { evaluateCarry } from "./review_carry.ts";
-import { type ReviewTrustCtx } from "./review_facts.ts";
+import type { ReviewTrustCtx } from "./review_facts.ts";
 import { defaultForgeIdentity } from "./review_meta.ts";
 import { errorMessage } from "./util/error.ts";
 import { type GitRunner, runGit } from "./workspace.ts";
@@ -162,9 +162,7 @@ export async function evaluatePiCarry(opts: {
   });
   if (evaluated.kind !== "carried") {
     if (evaluated.kind === "refused") {
-      log(
-        `pi carry refused for ${opts.owner}/${opts.repo}#${opts.prNumber}@${opts.headSha}: ${evaluated.reason}`
-      );
+      log(`pi carry refused for ${opts.owner}/${opts.repo}#${opts.prNumber}@${opts.headSha}: ${evaluated.reason}`);
     }
     return undefined;
   }
