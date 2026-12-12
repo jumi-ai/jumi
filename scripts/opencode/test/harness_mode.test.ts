@@ -276,9 +276,7 @@ describe("JUMI_HARNESS_MODE", () => {
         // Configurable forge graph by issue number: #1 is blocked by an
         // open #2, every other issue reads empty (the ready side).
         listIssueDependencies: async (_owner: string, _repo: string, index: number) =>
-          index === 1
-            ? [{ owner: "o", repo: "r", number: 2, state: "open" as const }]
-            : [],
+          index === 1 ? [{ owner: "o", repo: "r", number: 2, state: "open" as const }] : [],
         listOpenPulls: async () => [],
         findStickyIssueComment: async () => undefined,
         createIssueComment: async (_owner: string, _repo: string, _index: number, body: string) => {
@@ -300,12 +298,96 @@ describe("JUMI_HARNESS_MODE", () => {
       );
       expect(tick).toBe("processed");
       expect(spawned).toBe(false);
-      // Gate fires before the scope read (getRepo) and any checkout/model work.
-      expect(getRepoCalls).toBe(0);
+      // Gate fires after the ambient mode-check read but before the Pi scope
+      // read (a second getRepo) and any checkout/model work.
+      expect(getRepoCalls).toBe(1);
       const row = await store.get(1);
       expect(row?.harnessMode).toBe("pi");
       expect(row?.resultReason).toContain("blocked on #2");
       expect(comments.filter((body) => body.includes("blocked on #2"))).toHaveLength(1);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("pi worker tick passes the gate when the forge graph is empty", async () => {
+    const { dir, path } = await piCatalogFile();
+    try {
+      const config = loadWorkerConfig({
+        ...WORKER_BASE,
+        JUMI_HARNESS_MODE: "pi",
+        JUMI_PI_PROFILES_FILE: path,
+        JUMI_PI_ALLOWED_ROUTES: "pi-go-spark",
+      });
+      const store = new MemoryReviewJobStore();
+      await store.enqueueIssue({
+        delivery: "d-ready",
+        owner: "o",
+        repo: "r",
+        issueNumber: 2,
+        action: "opened",
+        title: "t",
+        body: "b",
+        htmlUrl: "https://gitea.example/o/r/issues/2",
+        issueUpdatedAt: new Date().toISOString(),
+        defaultBranch: "main",
+        cloneUrl: "https://gitea.example/o/r.git",
+        receivedAt: new Date().toISOString(),
+      });
+      let spawned = false;
+      const stub = async (): Promise<never> => {
+        spawned = true;
+        throw new Error("must not spawn legacy on pi");
+      };
+      let getRepoCalls = 0;
+      const comments: string[] = [];
+      const api = {
+        getRepo: async () => {
+          getRepoCalls += 1;
+          return {
+            name: "r",
+            full_name: "o/r",
+            html_url: "https://gitea.example/o/r",
+            clone_url: "https://gitea.example/o/r.git",
+            default_branch: "main",
+            owner: { login: "o" },
+            private: true,
+          };
+        },
+        // Same configurable forge graph as the blocked case: only #1 is
+        // blocked by an open #2, so #2 reads empty and must pass the gate.
+        listIssueDependencies: async (_owner: string, _repo: string, index: number) =>
+          index === 1 ? [{ owner: "o", repo: "r", number: 2, state: "open" as const }] : [],
+        listOpenPulls: async () => [],
+        findStickyIssueComment: async () => undefined,
+        createIssueComment: async (_owner: string, _repo: string, _index: number, body: string) => {
+          comments.push(body);
+          return { id: comments.length };
+        },
+        updateIssueComment: async (_owner: string, _repo: string, _id: number, body: string) => {
+          comments.push(body);
+          return { id: 1 };
+        },
+      };
+      const tick = await processWorkerTick(
+        store,
+        config,
+        api as never,
+        "lease-1",
+        { implement: stub, followUp: stub, conflict: stub, piDeployment: piDeployment() } as never,
+        () => undefined
+      );
+      expect(tick).toBe("processed");
+      expect(spawned).toBe(false);
+      // Ready side passes the gate: the Pi scope read runs (a second getRepo
+      // after the ambient mode-check read) and the tick reaches scope
+      // handling (denied here) with no blocker skip or comment.
+      expect(getRepoCalls).toBe(2);
+      const row = await store.get(1);
+      expect(row?.harnessMode).toBe("pi");
+      expect(row?.piOutcome).toBe("denied");
+      expect(row?.resultReason ?? "").not.toContain("blocked on ");
+      expect(comments.filter((body) => body.includes("blocked on #2"))).toHaveLength(0);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
@@ -372,7 +454,9 @@ describe("JUMI_HARNESS_MODE", () => {
       );
       expect(tick).toBe("processed");
       expect(spawned).toBe(false);
-      expect(getRepoCalls).toBe(0);
+      // Unknown read skips after the ambient mode-check read but before the
+      // Pi scope read (a second getRepo) and any checkout/model work.
+      expect(getRepoCalls).toBe(1);
       const row = await store.get(1);
       expect(row?.harnessMode).toBe("pi");
       expect(row?.resultReason).toContain("failed to load dependencies");

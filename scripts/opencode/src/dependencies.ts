@@ -1,8 +1,8 @@
 import { isAssignedToBot, isPullRequestIssue } from "./assignee.ts";
-import { isOwnerFileUnreadableError } from "./repo_settings_owner.ts";
 import { dependencyReadFailureReason, enrichDependencyReadError } from "./dependency_read_errors.ts";
 import { pullRequestWorkingOnIssue } from "./gitea_issues.ts";
 import type { LinkedIssue, Pull } from "./ports.ts";
+import { isOwnerFileUnreadableError } from "./repo_settings_owner.ts";
 import { BLOCKED_BY_REJECTED_STUCK, DEPENDENCY_CYCLE_REASON } from "./skip_why_texts.ts";
 
 export { dependencyReadFailureReason } from "./dependency_read_errors.ts";
