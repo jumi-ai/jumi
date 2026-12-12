@@ -4829,6 +4829,12 @@ export class PgReviewJobStore implements ReviewJobStore {
           `DELETE FROM closed_pulls WHERE LOWER(owner) = LOWER($1) AND LOWER(repo) = LOWER($2) AND number = $3`,
           [job.owner, job.repo, job.prNumber]
         );
+        await tx
+          .unsafe(
+            `DELETE FROM recovery_suppressions WHERE LOWER(owner) = LOWER($1) AND LOWER(repo) = LOWER($2) AND number = $3`,
+            [job.owner, job.repo, job.prNumber]
+          )
+          .catch(() => undefined);
       }
       const done = asRows<{ state: unknown; result_reason: unknown }>(
         await tx.unsafe(
