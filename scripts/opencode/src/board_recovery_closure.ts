@@ -777,19 +777,15 @@ export async function maybeMarkIssueClosed(
   }
   const state = typeof issue.state === "string" ? issue.state.trim().toLowerCase() : "";
   if (state === "open") {
+    // Live-open: lift suppression through the one shared reopen helper so
+    // the legacy closed marker and the repair suppression clear together.
+    // A ledger outage propagates so the caller can answer 503 and the forge
+    // retries; other failures stay best-effort on this close-probe path.
     try {
-      await (
-        sits as { clearPullClosed?: (o: string, r: string, num: number) => Promise<unknown> } | null | undefined
-      )?.clearPullClosed?.(owner, repo, n);
-    } catch (err) {
-      logger?.(`closed marker clear failed: ${err instanceof Error ? err.message : String(err)}`);
-      throw err;
-    }
-    try {
-      await recordRecoveryReopen(sits, owner, repo, n);
+      await handleRecoveryReopen(sits, owner, repo, n);
     } catch (err) {
       if (isQueueUnavailable(err)) throw err;
-      // Best-effort for other ledger failures.
+      logger?.(`closed marker clear failed: ${err instanceof Error ? err.message : String(err)}`);
     }
     logger?.(`close skipped: issue ${owner}/${repo}#${n} is open again`);
     return { marked: false, open: true };

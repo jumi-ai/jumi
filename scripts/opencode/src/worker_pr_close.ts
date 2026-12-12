@@ -505,14 +505,16 @@ async function cancelWorkerJobsForPullClosedBestEffort(
         return;
       }
       if (pr.state === "open" && !pr.merged) {
+        // Live-open: lift suppression through the one shared reopen helper
+        // so the legacy closed marker and the repair suppression clear
+        // together. A ledger outage propagates so the caller answers 503
+        // and the forge retries instead of stranding the open pull.
         try {
-          await (
-            sits as { clearPullClosed?: (o: string, r: string, n: number) => Promise<void> } | undefined
-          )?.clearPullClosed?.(owner, repo, prNumber);
+          const { handleRecoveryReopen } = await import("./board_recovery_closure.ts");
+          await handleRecoveryReopen(sits as never, owner, repo, prNumber).catch((err: unknown) => {
+            if (isQueueUnavailable(err)) throw err;
+          });
         } catch (clearErr) {
-          // Fail-closed on a transient ledger outage so the caller can
-          // answer 503 and the forge retries; the closed marker must not
-          // stay set behind a reopened pull.
           if (isQueueUnavailable(clearErr)) throw clearErr;
         }
         logger(`close skipped: pull ${owner}/${repo}#${prNumber} is open again`);
@@ -695,6 +697,9 @@ export async function settleReviewsForClosedPull(
       return { deferred: true };
     }
     if (pr.state === "open" && !pr.merged) {
+      // One shared helper clears both the legacy closed marker and the
+      // repair suppression; a ledger outage propagates so the caller answers
+      // 503 and the forge retries instead of acking 202 behind stale state.
       try {
         const { handleRecoveryReopen } = await import("./board_recovery_closure.ts");
         await handleRecoveryReopen(sits as never, owner, repo, prNumber).catch((err: unknown) => {
@@ -703,16 +708,6 @@ export async function settleReviewsForClosedPull(
       } catch (err) {
         if (isQueueUnavailable(err)) throw err;
         // Best-effort reopen record only.
-      }
-      try {
-        await (
-          sits as { clearPullClosed?: (o: string, r: string, n: number) => Promise<void> } | undefined
-        )?.clearPullClosed?.(owner, repo, prNumber);
-      } catch (clearErr) {
-        // Fail-closed on a transient ledger outage so the caller answers 503
-        // and the forge retries; acking 202 here would strand reopened work
-        // behind a stale closed marker.
-        if (isQueueUnavailable(clearErr)) throw clearErr;
       }
       logger(`close skipped: pull ${owner}/${repo}#${prNumber} is open again`);
       return { deferred: false };
