@@ -33,7 +33,7 @@ function findingKey(id: number, sha: string): string {
 }
 
 /** Workflow completion wakes: GitHub `workflow_job`/`workflow_run` and the sibling check wakes. */
-export function isPiFollowUpWorkflowWake(event?: string | null): boolean {
+function isPiFollowUpWorkflowWake(event?: string | null): boolean {
   if (!event) return false;
   const normalized = event.trim().toLowerCase();
   if (!normalized) return false;
