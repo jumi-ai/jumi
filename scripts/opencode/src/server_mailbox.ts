@@ -25,6 +25,7 @@ export function workerMailboxApi(
         Forge,
         | "deleteGitRef"
         | "getBranch"
+        | "getBranchHeadSha"
         | "scheduleAutoMerge"
         | "cancelAutoMerge"
         | "listIssueTimeline"
@@ -58,6 +59,10 @@ export function workerMailboxApi(
       ? (owner, repo, index, label) => api.addIssueLabel!(owner, repo, index, label)
       : undefined,
     getBranch: api.getBranch ? (owner, repo, branch) => api.getBranch!(owner, repo, branch) : undefined,
+    getBranchHeadSha: (api as { getBranchHeadSha?: Forge["getBranchHeadSha"] }).getBranchHeadSha
+      ? (owner, repo, branch) =>
+          (api as { getBranchHeadSha?: Forge["getBranchHeadSha"] }).getBranchHeadSha!(owner, repo, branch)
+      : undefined,
     scheduleAutoMerge: api.scheduleAutoMerge
       ? (owner, repo, index, opts) => api.scheduleAutoMerge!(owner, repo, index, opts)
       : undefined,

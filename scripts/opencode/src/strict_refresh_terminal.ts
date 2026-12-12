@@ -33,6 +33,9 @@ export function isStrictRefreshRetryableSkipReason(reason: string | undefined): 
   if (lower.includes("pull request unreadable")) return true;
   if (lower.includes("strictness unknown")) return true;
   if (lower.includes("review status unreadable")) return true;
+  if (lower.includes("compare unreadable")) return true;
+  if (lower.includes("branch tip unreadable")) return true;
+  if (lower.includes("compare incomplete")) return true;
   return (
     lower.includes("503") ||
     lower.includes("502") ||
@@ -563,9 +566,11 @@ export async function expireStrictRefreshSlotsOnTick(opts: {
           );
           keepReason = "branch tip unreadable";
         }
-        const { jobs } =
+        const { jobs, reason: drainReason } =
           keepReason || !repo || !freshTip
-            ? { jobs: [] }
+            ? {
+                jobs: [] as Array<Omit<IssueJob, "delivery" | "receivedAt"> & { mergeOnly: true; strictRefresh: true }>,
+              }
             : await (async () => {
                 // Review-last opt-in (issue #1100): resolve the
                 // default-branch `.jumi.yml` so the admit-next drain keeps
@@ -606,6 +611,16 @@ export async function expireStrictRefreshSlotsOnTick(opts: {
                   tickReviewLast
                 );
               })();
+        // Live ancestry unknown on the drain (issue #1226) fails closed
+        // without consuming: the wake survives to its due retry with bounded
+        // backoff, still fails closed while unreadable, and admits after
+        // recovery. A conclusively current drain consumes normally.
+        if (!keepReason && jobs.length === 0 && typeof drainReason === "string" && drainReason.includes("compare")) {
+          keepReason = drainReason;
+          opts.log?.(
+            `strict refresh admit-next ancestry unreadable for ${target.owner}/${target.repo}#${target.baseBranch}: ${drainReason}`
+          );
+        }
         for (const partial of jobs) {
           const job: IssueJob = {
             ...partial,
