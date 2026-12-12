@@ -216,6 +216,8 @@ function carryApi(opts: {
   statuses: Array<{ state: string; description?: string }>;
   bodies: string[];
   commitStatuses?: Array<{ id: number; context: string; status: "success" | "failure" | "pending" | "error" }>;
+  settingsContent?: string;
+  ownerSettingsContent?: string;
 }): ReviewApi {
   return makeReviewApi({
     getRepo: async () => ({
@@ -268,6 +270,14 @@ function carryApi(opts: {
     listCommitStatuses: async () => opts.commitStatuses ?? [{ id: 1, context: "build", status: "success" }],
     listCheckRuns: async () => [],
     listActionJobs: async () => [],
+    getRepoFile: async (_o: string, r: string) => {
+      if (r === "jumi-config") {
+        return opts.ownerSettingsContent !== undefined
+          ? { found: true, content: opts.ownerSettingsContent }
+          : { found: false };
+      }
+      return opts.settingsContent !== undefined ? { found: true, content: opts.settingsContent } : { found: false };
+    },
     createCommitStatus: async (_o, _r, _s, status) => {
       opts.statuses.push(status);
       return status;
@@ -349,6 +359,43 @@ describe("pi review carry", () => {
       });
       expect(counter2.sessions).toBe(0);
       expect(again.status).toBe("posted");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("review_carry false opts out and runs the model instead of carrying", async () => {
+    restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
+    const dir = await mkdtemp(join(tmpdir(), "jumi-pi-carry-optout-"));
+    try {
+      const { p1, targetTip, head } = await seedMergeRepo(dir, false);
+      const statuses: Array<{ state: string; description?: string }> = [];
+      const bodies: string[] = [];
+      const counter = { sessions: 0 };
+      const api = carryApi({
+        headSha: head,
+        targetTipSha: targetTip,
+        previousBody: stickyBody(p1, "All good.", "<!-- jumi-check: success -->"),
+        previousSha: p1,
+        statuses,
+        bodies,
+        settingsContent: "review_carry: false\n",
+      });
+      const result = await runPiReviewJob({
+        owner: "o",
+        repo: "r",
+        prNumber: 7,
+        headSha: head,
+        config: { workdir: dir, home: dir, giteaUrl: "https://gitea.example", giteaToken: "t", botUsername: "jumi" },
+        api,
+        logger: () => undefined,
+        deployment: piDeployment(),
+        persist: async () => undefined,
+        seams: { ...countingSeams(counter), workdirForReview: dir },
+      });
+      expect(counter.sessions).toBeGreaterThan(0);
+      expect(result.status).toBe("posted");
+      expect(bodies.join("\n")).not.toContain("Carried forward from");
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
