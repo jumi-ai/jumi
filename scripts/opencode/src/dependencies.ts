@@ -14,7 +14,7 @@ export type BlockerCheck =
   | { status: "stuck"; reason: string };
 
 /** Where a native dependency read failed. Attached to the thrown error. */
-export type DependencyReadContext = {
+type DependencyReadContext = {
   owner: string;
   repo: string;
   /** Issue number for `listIssueDependencies`, undefined for repo-wide `listOpenPulls`. */
@@ -24,7 +24,7 @@ export type DependencyReadContext = {
 
 const DEPENDENCY_READ_CONTEXT = Symbol.for("jumi.dependencyReadContext");
 
-export function enrichDependencyReadError(err: unknown, context: DependencyReadContext): Error {
+function enrichDependencyReadError(err: unknown, context: DependencyReadContext): Error {
   const base = err instanceof Error ? err : new Error(errorMessage(err));
   try {
     Object.defineProperty(base, DEPENDENCY_READ_CONTEXT, { value: context, enumerable: false });
@@ -34,7 +34,7 @@ export function enrichDependencyReadError(err: unknown, context: DependencyReadC
   return base;
 }
 
-export function dependencyReadContextOf(err: unknown): DependencyReadContext | undefined {
+function dependencyReadContextOf(err: unknown): DependencyReadContext | undefined {
   if (typeof err !== "object" || err === null) return undefined;
   const context = (err as Record<symbol, unknown>)[DEPENDENCY_READ_CONTEXT];
   if (!context || typeof context !== "object") return undefined;
@@ -46,7 +46,7 @@ export function dependencyReadContextOf(err: unknown): DependencyReadContext | u
 }
 
 /** Status code from a forge request error message (`→ 403:`), when present. */
-export function dependencyReadStatusOf(err: unknown): number | undefined {
+function dependencyReadStatusOf(err: unknown): number | undefined {
   const text = errorMessage(err);
   const match = text.match(/→\s*(\d{3})\b/);
   if (!match) return undefined;
