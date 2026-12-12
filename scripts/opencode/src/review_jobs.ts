@@ -4827,11 +4827,10 @@ export class PgReviewJobStore implements ReviewJobStore {
     }
     return this.sql.begin(async (tx) => {
       if (reopened) {
-        await tx.unsafe(`DELETE FROM closed_pulls WHERE owner = $1 AND repo = $2 AND number = $3`, [
-          job.owner,
-          job.repo,
-          job.prNumber,
-        ]);
+        await tx.unsafe(
+          `DELETE FROM closed_pulls WHERE LOWER(owner) = LOWER($1) AND LOWER(repo) = LOWER($2) AND number = $3`,
+          [job.owner, job.repo, job.prNumber]
+        );
       }
       const done = asRows<{ state: unknown; result_reason: unknown }>(
         await tx.unsafe(
@@ -4948,11 +4947,10 @@ export class PgReviewJobStore implements ReviewJobStore {
         [job.owner, job.repo, job.prNumber, key, prUpdatedAt, REVIEW_KIND]
       );
       await this.clearSitTx(tx, job.owner, job.repo, job.prNumber);
-      await tx.unsafe(`DELETE FROM closed_pulls WHERE owner = $1 AND repo = $2 AND number = $3`, [
-        job.owner,
-        job.repo,
-        job.prNumber,
-      ]);
+      await tx.unsafe(
+        `DELETE FROM closed_pulls WHERE LOWER(owner) = LOWER($1) AND LOWER(repo) = LOWER($2) AND number = $3`,
+        [job.owner, job.repo, job.prNumber]
+      );
       return { key, queued: true };
     });
   }
@@ -4982,11 +4980,10 @@ export class PgReviewJobStore implements ReviewJobStore {
         job.prNumber &&
         (isPullReopenAction(job.action) || job.action === "synchronize" || job.action === "synchronized")
       ) {
-        await tx.unsafe(`DELETE FROM closed_pulls WHERE owner = $1 AND repo = $2 AND number = $3`, [
-          job.owner,
-          job.repo,
-          job.prNumber,
-        ]);
+        await tx.unsafe(
+          `DELETE FROM closed_pulls WHERE LOWER(owner) = LOWER($1) AND LOWER(repo) = LOWER($2) AND number = $3`,
+          [job.owner, job.repo, job.prNumber]
+        );
         await tx
           .unsafe(
             `DELETE FROM recovery_suppressions WHERE LOWER(owner) = LOWER($1) AND LOWER(repo) = LOWER($2) AND number = $3`,
@@ -4996,11 +4993,10 @@ export class PgReviewJobStore implements ReviewJobStore {
       }
       if ((job.action === "reopened" || job.action === "opened") && Number.isFinite(job.issueNumber)) {
         await tx
-          .unsafe(`DELETE FROM closed_pulls WHERE owner = $1 AND repo = $2 AND number = $3`, [
-            job.owner,
-            job.repo,
-            job.issueNumber,
-          ])
+          .unsafe(
+            `DELETE FROM closed_pulls WHERE LOWER(owner) = LOWER($1) AND LOWER(repo) = LOWER($2) AND number = $3`,
+            [job.owner, job.repo, job.issueNumber]
+          )
           .catch(() => undefined);
         await tx
           .unsafe(
