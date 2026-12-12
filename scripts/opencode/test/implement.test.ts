@@ -506,6 +506,44 @@ describe("implementIssue", () => {
     });
   });
 
+  test("skips first-run before clone when the open-pulls read fails", async () => {
+    await withDirs(async (home, workdir) => {
+      const api = implementApi({
+        listOpenPulls: async () => {
+          throw new Error("GET /repos/kirmanak/demo/pulls → 403: rate limit");
+        },
+        listIssueDependencies: async () => [],
+      });
+      const result = await implementIssue({
+        api,
+        job: makeIssueJob(),
+        giteaUrl: "https://gitea.kirmanak.stream",
+        giteaToken: "bot-token",
+        botUsername: "jumi",
+        model: "openai/gpt-5.5",
+        home,
+        workdir,
+        heartbeatIntervalMs: 0,
+        gitRunner: async () => {
+          throw new Error("git should not run");
+        },
+        openCodeRunner: async () => {
+          throw new Error("opencode should not run");
+        },
+        logger: () => undefined,
+      });
+      expect(result.status).toBe("skipped");
+      if (result.status !== "skipped") throw new Error(`expected skipped, got ${result.status}`);
+      expect(result.reason).toContain("failed to load dependencies");
+      expect(result.reason).toContain("listOpenPulls");
+      expect(result.reason).not.toContain("blocked on ");
+      expect(api.comments.some((body) => body.includes("failed to load dependencies"))).toBe(true);
+      expect(api.pulls).toEqual([]);
+      const claim = await readClaim(claimFilePath(home, "kirmanak", "demo", 12));
+      expect(claim).toBeUndefined();
+    });
+  });
+
   test("rethrows an owner-file denial from the first-run blocker gate", async () => {
     await withDirs(async (home, workdir) => {
       const api = implementApi({

@@ -42,7 +42,7 @@ import {
   type QueueCandidate,
   validateYield,
 } from "./dependencies.ts";
-import { dependencyReadFailureReason } from "./dependency_read_errors.ts";
+import { dependencyReadFailureReason, enrichDependencyReadError } from "./dependency_read_errors.ts";
 import { type Engine, type EngineResult, type EngineRunOptions, throwIfEngineFailed, thrownRunner } from "./engine.ts";
 import { registeredEngine } from "./engine_dispatch.ts";
 import {
@@ -1605,7 +1605,23 @@ export async function implementIssue(
   if (isClaimedEarlyResult(claimed)) return claimed;
   const { owner, repo, issueNumber, worktree, barePath, sanitizeEnv, engine, now, forgetClaim } = claimed;
 
-  const pulls = await opts.api.listOpenPulls(owner, repo);
+  let pulls: Awaited<ReturnType<typeof opts.api.listOpenPulls>>;
+  try {
+    pulls = await opts.api.listOpenPulls(owner, repo);
+  } catch (err) {
+    if (isOwnerFileUnreadableError(err)) {
+      await forgetClaim();
+      throw err;
+    }
+    const enriched = enrichDependencyReadError(err, { owner, repo, operation: "listOpenPulls" });
+    const reason = dependencyReadFailureReason(owner, repo, issueNumber, enriched);
+    await upsertWorkerComment(opts.api, owner, repo, issueNumber, opts.botUsername, reason).catch(
+      () => undefined
+    );
+    await forgetClaim();
+    await deleteCheckpointForIssueViaForge(opts.api, owner, repo, issueNumber, { log });
+    return { status: "skipped", reason };
+  }
   const jumiCloser = pulls.find((pr) =>
     isJumiCloserForIssue(pr, owner, repo, issueNumber, opts.botUsername, conventions.branchPrefix)
   );
