@@ -33,6 +33,7 @@ import {
 } from "./issue_webhook.ts";
 import { isReleaseCandidateSkipReason, tryReleaseMaintainerHold } from "./maintainer_hold_release.ts";
 import { normalizeBlankTrustedSenders, withIssueAuthorPermission } from "./permissions.ts";
+import { isPiCleanSkipEnabled } from "./push_conflict_clean_skip.ts";
 import { parsePushPayload, shouldEnqueuePushConflicts } from "./push_webhook.ts";
 import type { EnqueueResult } from "./queue.ts";
 import { resolveRepoPolicy } from "./repo_policy.ts";
@@ -1336,10 +1337,20 @@ export async function handleGithubWebhookEvent(
       } catch {
         return skipped("malformed push payload", logger);
       }
-      const decision = await shouldEnqueuePushConflicts(payload, policy, deps.worker.api, logger);
-      if (decision.type === "skip" && !deps.review) return skipped(decision.reason, logger);
+      const conflictApi = ((): typeof deps.worker.api => {
+        const base = deps.worker.api as typeof deps.worker.api & {
+          getPR?: (owner: string, repo: string, index: number) => Promise<never>;
+        };
+        if (typeof base.getPR === "function" || !deps.getPR) return deps.worker.api;
+        return { ...base, getPR: deps.getPR as never };
+      })();
+      const decision = await shouldEnqueuePushConflicts(payload, policy, conflictApi, logger, { delivery });
       const receivedAt = new Date().toISOString();
       const jobs: IssueJob[] = [];
+      // Pi clean-skip already performed its single detail read (which doubles
+      // as the head refresh on fallback); skip the legacy second read so
+      // each candidate costs one lookup per delivery.
+      const piPushFiltered = isPiCleanSkipEnabled((policy as { harnessMode?: string }).harnessMode, undefined);
       if (decision.type === "enqueue") {
         for (const partial of decision.jobs) {
           const job: IssueJob = {
@@ -1347,14 +1358,16 @@ export async function handleGithubWebhookEvent(
             delivery: isFollowUpJob(partial) ? followupDelivery : delivery,
             receivedAt,
           };
-          const prNumber = job.prNumber;
-          const getPR = deps.getPR ?? deps.worker.api.getPR;
-          if (prNumber != null && getPR) {
-            try {
-              const pr = await getPR(job.owner, job.repo, prNumber);
-              if (pr.head?.sha) job.headSha = pr.head.sha;
-            } catch (err) {
-              logger(`mergeable lookup failed: ${errorMessage(err)}`);
+          if (!piPushFiltered) {
+            const prNumber = job.prNumber;
+            const getPR = deps.getPR ?? deps.worker.api.getPR;
+            if (prNumber != null && getPR) {
+              try {
+                const pr = await getPR(job.owner, job.repo, prNumber);
+                if (pr.head?.sha) job.headSha = pr.head.sha;
+              } catch (err) {
+                logger(`mergeable lookup failed: ${errorMessage(err)}`);
+              }
             }
           }
           jobs.push(job);
