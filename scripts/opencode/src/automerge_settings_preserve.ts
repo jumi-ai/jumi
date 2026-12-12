@@ -8,8 +8,8 @@ import { fallbackPolicyDeployment, resolveRepoPolicy } from "./repo_policy.ts";
 import {
   compileReviewExcludePatterns,
   partitionReviewExcludedFiles,
-  repoMode,
   type RepoSettingsLoad,
+  repoMode,
 } from "./repo_settings.ts";
 import { errorMessage } from "./util/error.ts";
 
