@@ -412,13 +412,14 @@ export function abortIssueQueue(queue: ReviewQueue<IssueJob>): void {
   for (const abort of withAborts.aborts?.values() ?? []) abort.abort();
 }
 
-function bindAbort(signal: AbortSignal | undefined, fn: () => void): void {
-  if (!signal) return;
+function bindAbort(signal: AbortSignal | undefined, fn: () => void): () => void {
+  if (!signal) return () => undefined;
   if (signal.aborted) {
     fn();
-    return;
+    return () => undefined;
   }
   signal.addEventListener("abort", fn, { once: true });
+  return () => signal.removeEventListener("abort", fn);
 }
 
 function abortLocalJob(
@@ -861,16 +862,36 @@ export async function processWorkerTick(
   });
   const abort = new AbortController();
   aborts?.set(key, abort);
-  bindAbort(extras.abortSignal, () => {
+  // One-shot jobs have no shared `pids` map (aborts/pids are long-running
+  // only), so the runner pid would be lost and `abortLocalJob` could not
+  // kill it. Track the latest runner pid locally and kill it alongside the
+  // abort: a runner that misses the AbortSignal (listener attached after
+  // abort, or ignoring the signal) still stops, so the `sleep 30` cancel
+  // path cannot strand the child and miss the 10s settle budget.
+  let runningPid: number | undefined;
+  const killRunningPid = () => {
+    const pid = runningPid;
+    if (pid !== undefined && pid !== process.pid && isPidAlive(pid)) {
+      try {
+        process.kill(pid);
+      } catch {
+        // Already exited.
+      }
+    }
+  };
+  const abortAndKill = () => {
     abort.abort();
     abortLocalJob(aborts, pids, key);
+    killRunningPid();
+  };
+  const unbindAbort = bindAbort(extras.abortSignal, () => {
+    abortAndKill();
   });
 
   let heartbeatStopped = false;
   const loseLease = () => {
     if (heartbeatStopped) return;
-    abort.abort();
-    abortLocalJob(aborts, pids, key);
+    abortAndKill();
   };
   // Unassign while a one-shot job runs: the router marks the leased row
   // cancel_requested (it cannot reach the pod's AbortController). Observe
@@ -882,8 +903,7 @@ export async function processWorkerTick(
   const observeCancel = () => {
     if (cancelObserved || heartbeatStopped) return;
     cancelObserved = true;
-    abort.abort();
-    abortLocalJob(aborts, pids, key);
+    abortAndKill();
   };
   const checkCancelMark = async () => {
     if (cancelObserved || heartbeatStopped) return;
@@ -925,8 +945,7 @@ export async function processWorkerTick(
     // The child already stopped: the heartbeat aborted it and the run await
     // waited for it (or it never started). Abort again defensively, then run
     // the same cleanup as handleIssueCancel's cancelIssueWork and settle.
-    abort.abort();
-    abortLocalJob(aborts, pids, key);
+    abortAndKill();
     try {
       await cancelIssueWork({
         api,
@@ -1084,6 +1103,7 @@ export async function processWorkerTick(
       useClaim: false,
       abortSignal: abort.signal,
       onPid: (pid: number) => {
+        runningPid = pid;
         pids?.set(key, pid);
       },
       logger: (message: string) => logger(message),
@@ -1817,6 +1837,8 @@ export async function processWorkerTick(
     return "processed";
   } finally {
     setActiveRunUsageRecording(undefined);
+    unbindAbort();
+    runningPid = undefined;
     aborts?.delete(key);
     pids?.delete(key);
     stopHeartbeat();
