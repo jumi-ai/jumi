@@ -187,6 +187,19 @@ export function decidePiFollowUpGate(
 }
 
 /**
+ * Compact gate state carried by the worker so `pi_jobs.ts` stays under the
+ * file-size ratchet. Built once when follow-up feedback loads, consumed once
+ * when the run settles.
+ */
+export interface PiFollowUpGateState {
+  snapshot: PrSnapshot;
+  feedbackCommentIds: number[];
+  feedbackReviewIds: number[];
+  hasFeedbackWork: boolean;
+  liveHeadSha: string;
+}
+
+/**
  * Best-effort handled-marker write guarded in one call so the worker stays
  * small. No-ops unless a GitHub follow-up produced a non-skipped result.
  */
@@ -218,6 +231,34 @@ export async function recordPiFollowUpHandledIfNeeded(opts: {
     feedbackCommentIds: opts.feedbackCommentIds,
     feedbackReviewIds: opts.feedbackReviewIds,
     hasFeedbackWork: opts.hasFeedbackWork,
+  });
+}
+
+/**
+ * State-based wrapper so `pi_jobs.ts` passes one object (and one line) at
+ * the settle site instead of re-listing every handled-marker field.
+ */
+export async function recordPiFollowUpGateStateIfNeeded(
+  base: {
+    home: string;
+    owner: string;
+    repo: string;
+    issueNumber: number;
+    prNumber?: number | undefined;
+    kind?: string | undefined;
+    forgeKind?: string | undefined;
+    status?: string | undefined;
+  },
+  state: PiFollowUpGateState | undefined
+): Promise<void> {
+  if (!state) return;
+  await recordPiFollowUpHandledIfNeeded({
+    ...base,
+    liveHeadSha: state.liveHeadSha,
+    snapshot: state.snapshot,
+    feedbackCommentIds: state.feedbackCommentIds,
+    feedbackReviewIds: state.feedbackReviewIds,
+    hasFeedbackWork: state.hasFeedbackWork,
   });
 }
 
