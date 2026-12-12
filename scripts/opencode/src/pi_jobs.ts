@@ -1485,13 +1485,8 @@ export async function runPiWorkerJob(
     piClosingKeyword = prepared.closingKeyword;
   }
   // Repo setup once per admitted implement/follow-up/conflict before the first session (jumi#1235).
-  // Conflict runs the same block before the merge/session so a repo that selects
-  // `setup.kinds` including `conflict` gets its install like the legacy conflict path.
   let piRepoSetupBlock: string | undefined;
-  if (
-    (opts.kind === "implement" || opts.kind === "follow-up" || opts.kind === "conflict") &&
-    seamWorkdir === undefined
-  ) {
+  if (seamWorkdir === undefined) {
     const { runPiRepoSetupForWorker } = await import("./pi_repo_setup.ts");
     const setup = await runPiRepoSetupForWorker({
       api: opts.api,
@@ -1511,10 +1506,8 @@ export async function runPiWorkerJob(
     if (setup.ran) {
       piRepoSetupBlock = setup.promptBlock;
       if (setup.failureReason) {
-        const index =
-          (opts.kind === "follow-up" || opts.kind === "conflict") && opts.prNumber !== undefined
-            ? opts.prNumber
-            : undefined;
+        const needsIndex = (opts.kind === "follow-up" || opts.kind === "conflict") && opts.prNumber !== undefined;
+        const index = needsIndex ? opts.prNumber : undefined;
         await upsertWorkerComment(
           opts.api,
           opts.owner,
