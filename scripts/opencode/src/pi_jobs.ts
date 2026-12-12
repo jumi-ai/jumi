@@ -194,6 +194,8 @@ export interface PiJobSeams {
   skipPush?: boolean;
   /** Injectable verify script runner (tests stub the shell). */
   verifyRunScript?: import("./repo_verify.ts").RepoVerifyRunScript;
+  /** Injectable setup script runner (tests stub the shell; receives the credential-free Pi env). */
+  setupRunScript?: import("./repo_setup.ts").RepoSetupRunScript;
   /** Injectable clock. */
   nowMs?: () => number;
   /** Injectable randomness for writer/reviewer routing (tests control the draw). */
@@ -1045,6 +1047,8 @@ export interface PiWorkerJobOptions {
   verifyTimeoutMaxMs?: number;
   /** Deployer ceiling for repository `verify.attempts`. Unset defaults to 2 resumes. */
   verifyAttemptsMax?: number;
+  /** Deployer maximum for repository `setup` runs. Unset defaults to the env maximum. */
+  setupTimeoutMaxMs?: number;
   /** Durable writer provenance (unset keeps the ledger-free path). */
   provenance?: ProvenanceStore;
   /** Ledger identity for the provenance intent; required when `provenance` is set. */
@@ -1455,6 +1459,36 @@ export async function runPiWorkerJob(
     prSeed = prepared.prSeed;
     piClosingKeyword = prepared.closingKeyword;
   }
+  // Repo setup once per admitted implement/follow-up before the first session (jumi#1235).
+  let piRepoSetupBlock: string | undefined;
+  if ((opts.kind === "implement" || opts.kind === "follow-up") && seamWorkdir === undefined) {
+    const { runPiRepoSetupForWorker } = await import("./pi_repo_setup.ts");
+    const setup = await runPiRepoSetupForWorker({
+      api: opts.api,
+      owner: opts.owner,
+      repo: opts.repo,
+      kind: opts.kind,
+      workdir,
+      ...(opts.defaultBranch !== undefined ? { defaultBranch: opts.defaultBranch } : {}),
+      giteaUrl: opts.config.giteaUrl,
+      botUsername: opts.config.botUsername,
+      log,
+      gitEnv: release?.env ?? (process.env as Record<string, string | undefined>),
+      ...(opts.setupTimeoutMaxMs !== undefined ? { setupTimeoutMaxMs: opts.setupTimeoutMaxMs } : {}),
+      sandboxProbe: sandboxProbeOf(opts.seams),
+      ...(opts.seams?.setupRunScript ? { runScript: opts.seams.setupRunScript } : {}),
+    });
+    if (setup.ran) {
+      piRepoSetupBlock = setup.promptBlock;
+      if (setup.failureReason) {
+        const index = opts.kind === "follow-up" && opts.prNumber !== undefined ? opts.prNumber : undefined;
+        await upsertWorkerComment(opts.api, opts.owner, opts.repo, opts.issueNumber, opts.config.botUsername, setup.failureReason, index !== undefined ? { index } : undefined).catch(() => undefined);
+        await release?.cleanup().catch(() => undefined);
+        await savePi({ kind: "skip", reason: setup.failureReason, piAttempt: buildPiAttemptStamp({ route: firstRoute, role, outcome: "ok" }) });
+        return { status: "skipped", reason: setup.failureReason };
+      }
+    }
+  }
   // Complete task snapshot (jumi#1064): the session must be able to read the
   // full title/body from the job snapshot, not a silent inline prefix. Stage
   // the file before the prompt; a staging failure throws an
@@ -1473,7 +1507,9 @@ export async function runPiWorkerJob(
     log,
   });
   const workerPrompt = buildPiWorkerPromptWithVerify(
-    piWorkerPrompt(opts.kind, opts, ...(opts.kind === "follow-up" ? [followUpFeedback] : [undefined]), taskFile),
+    piRepoSetupBlock
+      ? `${piWorkerPrompt(opts.kind, opts, ...(opts.kind === "follow-up" ? [followUpFeedback] : [undefined]), taskFile)}\n${piRepoSetupBlock}\n`
+      : piWorkerPrompt(opts.kind, opts, ...(opts.kind === "follow-up" ? [followUpFeedback] : [undefined]), taskFile),
     loadedVerify
   );
   let piVerifyNote: string | undefined;
