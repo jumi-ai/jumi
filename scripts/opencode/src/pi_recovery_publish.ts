@@ -89,8 +89,7 @@ export async function publishPiPersistedReview(
         logger(`pi recovery row ${row.id} already succeeded: no further writes`);
         return { status: "posted" };
       }
-      const message =
-        `pi recovery withholds writes for row ${row.id}: row is succeeded without both attributable effects`;
+      const message = `pi recovery withholds writes for row ${row.id}: row is succeeded without both attributable effects`;
       logger(message);
       throw new Error(message);
     }
