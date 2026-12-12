@@ -783,15 +783,6 @@ export class GithubAPI {
     return results;
   }
 
-  private async getPagesOrEmptyOn404<T>(path: string): Promise<T[]> {
-    try {
-      return await this.getPages<T>(path);
-    } catch (err) {
-      if (isNotFoundError(err)) return [];
-      throw err;
-    }
-  }
-
   private async graphql<T>(query: string, variables?: Record<string, unknown>, target?: GithubTokenTarget): Promise<T> {
     const payload = await this.post<{ data?: T; errors?: GraphqlError[] }>(
       "/graphql",
@@ -1243,14 +1234,19 @@ export class GithubAPI {
   }
 
   async listIssueDependencies(owner: string, repo: string, index: number): Promise<LinkedIssue[]> {
-    const issues = await this.getPagesOrEmptyOn404<GithubIssue>(
+    // A 403 or 404 leaves the dependency result unknown: surface it so the
+    // first-run gate, close/reopen wakes and board kicks fail closed instead
+    // of reading an empty graph. A successful empty page still allows pickup.
+    const issues = await this.getPages<GithubIssue>(
       `/repos/${this.repoPath(owner, repo)}/issues/${index}/dependencies/blocked_by`
     );
     return issues.map((issue) => toLinkedIssue(issue, owner, repo));
   }
 
   async listIssueBlocks(owner: string, repo: string, index: number): Promise<LinkedIssue[]> {
-    const issues = await this.getPagesOrEmptyOn404<GithubIssue>(
+    // Same unknown treatment as `listIssueDependencies`: a missing or
+    // forbidden reverse lookup must fail the wake instead of waking nothing.
+    const issues = await this.getPages<GithubIssue>(
       `/repos/${this.repoPath(owner, repo)}/issues/${index}/dependencies/blocking`
     );
     return issues.map((issue) => toLinkedIssue(issue, owner, repo));

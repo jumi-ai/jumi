@@ -51,6 +51,7 @@ import {
   piResolveConflictDefaultBranch,
   startPiConflictMerge,
 } from "./pi_conflict_merge.ts";
+import { runPiFirstRunBlockerGate } from "./pi_first_run_gate.ts";
 import { runPiHop } from "./pi_hop.ts";
 import {
   abandonPiWorkerNoPushIntent,
@@ -1198,6 +1199,25 @@ export async function runPiWorkerJob(
       await savePi({ kind: "skip", reason: denied });
       return { status: "skipped", reason: denied };
     }
+  }
+
+  // First-run native blocker gate (jumi#1206): helper lives in
+  // `pi_first_run_gate.ts` for the file-size ratchet.
+  if (opts.kind === "implement") {
+    const gate = await runPiFirstRunBlockerGate({
+      owner: opts.owner,
+      repo: opts.repo,
+      issueNumber: opts.issueNumber,
+      ...(opts.defaultBranch !== undefined ? { defaultBranch: opts.defaultBranch } : {}),
+      api: opts.api as IssueApi,
+      botUsername: opts.config.botUsername,
+      publishSecrets: workerPublishSecrets(opts.config.giteaToken, []),
+      log,
+      saveSkip: async (reason) => {
+        await savePi({ kind: "skip", reason });
+      },
+    });
+    if (gate) return gate;
   }
 
   const names = piChainForJob(opts.deployment, opts.repoAllowed);

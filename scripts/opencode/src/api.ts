@@ -785,26 +785,17 @@ export class GiteaAPI {
     return this.post(`/repos/${this.repoPath(owner, repo)}/issues/${index}/assignees`, { assignees });
   }
 
-  private async getAllOrEmptyOn404<T>(path: string): Promise<T[]> {
-    try {
-      return await this.getAll<T>(path);
-    } catch (err) {
-      if (isNotFoundError(err)) return [];
-      throw err;
-    }
-  }
-
   async listIssueDependencies(owner: string, repo: string, index: number): Promise<LinkedIssue[]> {
-    const issues = await this.getAllOrEmptyOn404<GiteaIssue>(
-      `/repos/${this.repoPath(owner, repo)}/issues/${index}/dependencies`
-    );
+    // A 403 or 404 leaves the dependency result unknown: surface it so the
+    // first-run gate fails closed instead of reading an empty graph (jumi#1206).
+    // A successful empty page still allows pickup. Matches `GithubAPI`.
+    const issues = await this.getAll<GiteaIssue>(`/repos/${this.repoPath(owner, repo)}/issues/${index}/dependencies`);
     return issues.map((issue) => toLinkedIssue(issue, owner, repo));
   }
 
   async listIssueBlocks(owner: string, repo: string, index: number): Promise<LinkedIssue[]> {
-    const issues = await this.getAllOrEmptyOn404<GiteaIssue>(
-      `/repos/${this.repoPath(owner, repo)}/issues/${index}/blocks`
-    );
+    // Same unknown treatment as `listIssueDependencies`.
+    const issues = await this.getAll<GiteaIssue>(`/repos/${this.repoPath(owner, repo)}/issues/${index}/blocks`);
     return issues.map((issue) => toLinkedIssue(issue, owner, repo));
   }
 

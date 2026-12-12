@@ -29,6 +29,7 @@ import {
   wrapJumiPrBody,
 } from "../src/implement.ts";
 import { isQuotaWaitError, QUOTA_MESSAGE, QUOTA_STUCK_TEXT } from "../src/quota.ts";
+import { ownerUnreadableError } from "../src/repo_settings_owner.ts";
 import { isQuotaStuck, readStuckState } from "../src/stuck.ts";
 import { probeWorkerMcpServer } from "../src/worker_mcp.ts";
 import type { GitRunner } from "../src/workspace.ts";
@@ -464,6 +465,112 @@ describe("implementIssue", () => {
       expect(result).toEqual({ status: "skipped", reason: "blocked on #196" });
       expect(api.comments.some((body) => body.includes("blocked on #196"))).toBe(true);
       expect(api.comments.filter((body) => body.includes("blocked on #196"))).toHaveLength(1);
+      const claim = await readClaim(claimFilePath(home, "kirmanak", "demo", 12));
+      expect(claim).toBeUndefined();
+    });
+  });
+
+  test("skips first-run before clone when the dependency read fails", async () => {
+    await withDirs(async (home, workdir) => {
+      const api = implementApi({
+        listIssueDependencies: async () => {
+          throw new Error("GET /repos/kirmanak/demo/issues/12/dependencies → 404: Not Found");
+        },
+      });
+      const result = await implementIssue({
+        api,
+        job: makeIssueJob(),
+        giteaUrl: "https://gitea.kirmanak.stream",
+        giteaToken: "bot-token",
+        botUsername: "jumi",
+        model: "openai/gpt-5.5",
+        home,
+        workdir,
+        heartbeatIntervalMs: 0,
+        gitRunner: async () => {
+          throw new Error("git should not run");
+        },
+        openCodeRunner: async () => {
+          throw new Error("opencode should not run");
+        },
+        logger: () => undefined,
+      });
+      expect(result.status).toBe("skipped");
+      if (result.status !== "skipped") throw new Error(`expected skipped, got ${result.status}`);
+      expect(result.reason).toContain("failed to load dependencies");
+      expect(result.reason).not.toContain("blocked on ");
+      expect(api.comments.some((body) => body.includes("failed to load dependencies"))).toBe(true);
+      expect(api.pulls).toEqual([]);
+      const claim = await readClaim(claimFilePath(home, "kirmanak", "demo", 12));
+      expect(claim).toBeUndefined();
+    });
+  });
+
+  test("skips first-run before clone when the open-pulls read fails", async () => {
+    await withDirs(async (home, workdir) => {
+      const api = implementApi({
+        listOpenPulls: async () => {
+          throw new Error("GET /repos/kirmanak/demo/pulls → 403: rate limit");
+        },
+        listIssueDependencies: async () => [],
+      });
+      const result = await implementIssue({
+        api,
+        job: makeIssueJob(),
+        giteaUrl: "https://gitea.kirmanak.stream",
+        giteaToken: "bot-token",
+        botUsername: "jumi",
+        model: "openai/gpt-5.5",
+        home,
+        workdir,
+        heartbeatIntervalMs: 0,
+        gitRunner: async () => {
+          throw new Error("git should not run");
+        },
+        openCodeRunner: async () => {
+          throw new Error("opencode should not run");
+        },
+        logger: () => undefined,
+      });
+      expect(result.status).toBe("skipped");
+      if (result.status !== "skipped") throw new Error(`expected skipped, got ${result.status}`);
+      expect(result.reason).toContain("failed to load dependencies");
+      expect(result.reason).toContain("listOpenPulls");
+      expect(result.reason).not.toContain("blocked on ");
+      expect(api.comments.some((body) => body.includes("failed to load dependencies"))).toBe(true);
+      expect(api.pulls).toEqual([]);
+      const claim = await readClaim(claimFilePath(home, "kirmanak", "demo", 12));
+      expect(claim).toBeUndefined();
+    });
+  });
+
+  test("rethrows an owner-file denial from the first-run blocker gate", async () => {
+    await withDirs(async (home, workdir) => {
+      const api = implementApi({
+        listIssueDependencies: async () => {
+          throw ownerUnreadableError("owner file unreadable");
+        },
+      });
+      await expect(
+        implementIssue({
+          api,
+          job: makeIssueJob(),
+          giteaUrl: "https://gitea.kirmanak.stream",
+          giteaToken: "bot-token",
+          botUsername: "jumi",
+          model: "openai/gpt-5.5",
+          home,
+          workdir,
+          heartbeatIntervalMs: 0,
+          gitRunner: async () => {
+            throw new Error("git should not run");
+          },
+          openCodeRunner: async () => {
+            throw new Error("opencode should not run");
+          },
+          logger: () => undefined,
+        })
+      ).rejects.toThrow("owner file unreadable");
       const claim = await readClaim(claimFilePath(home, "kirmanak", "demo", 12));
       expect(claim).toBeUndefined();
     });
