@@ -203,7 +203,7 @@ export interface PiFollowUpGateState {
  * Best-effort handled-marker write guarded in one call so the worker stays
  * small. No-ops unless a GitHub follow-up produced a non-skipped result.
  */
-export async function recordPiFollowUpHandledIfNeeded(opts: {
+async function recordPiFollowUpHandledIfNeeded(opts: {
   home: string;
   owner: string;
   repo: string;
