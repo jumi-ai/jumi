@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createAssistantMessageEventStream, createProvider } from "@earendil-works/pi-ai";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
+import { recordEscalation } from "../src/ci_escalation.ts";
 import { makeReviewApi } from "../src/forge_fake.ts";
 import { type PiJobSeams, runPiReviewJob } from "../src/pi_jobs.ts";
 import type { ReviewApi } from "../src/ports.ts";
@@ -214,6 +215,7 @@ function carryApi(opts: {
   previousSha: string;
   statuses: Array<{ state: string; description?: string }>;
   bodies: string[];
+  commitStatuses?: Array<{ id: number; context: string; status: "success" | "failure" | "pending" | "error" }>;
 }): ReviewApi {
   return makeReviewApi({
     getRepo: async () => ({
@@ -263,7 +265,7 @@ function carryApi(opts: {
     ],
     listPullReviews: async () => [],
     listPullReviewComments: async () => [],
-    listCommitStatuses: async () => [{ id: 1, context: "build", status: "success" }],
+    listCommitStatuses: async () => opts.commitStatuses ?? [{ id: 1, context: "build", status: "success" }],
     listCheckRuns: async () => [],
     listActionJobs: async () => [],
     createCommitStatus: async (_o, _r, _s, status) => {
@@ -418,6 +420,92 @@ describe("pi review carry", () => {
       });
       expect(counter.sessions).toBeGreaterThan(0);
       expect(result.status).toBe("posted");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("absent CI runs the model instead of carrying", async () => {
+    restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
+    const dir = await mkdtemp(join(tmpdir(), "jumi-pi-carry-noci-"));
+    try {
+      const { p1, targetTip, head } = await seedMergeRepo(dir, false);
+      const statuses: Array<{ state: string; description?: string }> = [];
+      const bodies: string[] = [];
+      const counter = { sessions: 0 };
+      const api = carryApi({
+        headSha: head,
+        targetTipSha: targetTip,
+        previousBody: stickyBody(p1, "All good.", "<!-- jumi-check: success -->"),
+        previousSha: p1,
+        statuses,
+        bodies,
+        commitStatuses: [],
+      });
+      const result = await runPiReviewJob({
+        owner: "o",
+        repo: "r",
+        prNumber: 7,
+        headSha: head,
+        config: { workdir: dir, home: dir, giteaUrl: "https://gitea.example", giteaToken: "t", botUsername: "jumi" },
+        api,
+        logger: () => undefined,
+        deployment: piDeployment(),
+        persist: async () => undefined,
+        assumeNoCi: true,
+        seams: { ...countingSeams(counter), workdirForReview: dir },
+      });
+      expect(counter.sessions).toBeGreaterThan(0);
+      expect(result.status).toBe("posted");
+      expect(bodies.join("\n")).not.toContain("Carried forward from");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("red-CI escalation bypass runs the model instead of carrying", async () => {
+    restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
+    const dir = await mkdtemp(join(tmpdir(), "jumi-pi-carry-escalated-"));
+    try {
+      const { p1, targetTip, head } = await seedMergeRepo(dir, false);
+      const statuses: Array<{ state: string; description?: string }> = [];
+      const bodies: string[] = [];
+      const counter = { sessions: 0 };
+      const api = carryApi({
+        headSha: head,
+        targetTipSha: targetTip,
+        previousBody: stickyBody(p1, "All good.", "<!-- jumi-check: success -->"),
+        previousSha: p1,
+        statuses,
+        bodies,
+        commitStatuses: [{ id: 1, context: "build", status: "failure" }],
+      });
+      await recordEscalation({
+        home: dir,
+        owner: "o",
+        repo: "r",
+        issueNumber: 7,
+        prNumber: 7,
+        sha: head,
+        check: "build",
+        reason: "upstream Koin crash; hold or pin 2.4.21",
+      });
+      const result = await runPiReviewJob({
+        owner: "o",
+        repo: "r",
+        prNumber: 7,
+        headSha: head,
+        action: "followup-body",
+        config: { workdir: dir, home: dir, giteaUrl: "https://gitea.example", giteaToken: "t", botUsername: "jumi" },
+        api,
+        logger: () => undefined,
+        deployment: piDeployment(),
+        persist: async () => undefined,
+        seams: { ...countingSeams(counter), workdirForReview: dir },
+      });
+      expect(counter.sessions).toBeGreaterThan(0);
+      expect(result.status).toBe("posted");
+      expect(bodies.join("\n")).not.toContain("Carried forward from");
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
