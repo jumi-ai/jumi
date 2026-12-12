@@ -1,5 +1,4 @@
-import { blockedOnComment, checkIssueBlockers } from "./dependencies.ts";
-import { dependencyReadFailureReason } from "./dependency_read_errors.ts";
+import { decideFirstRunBlockerSkip } from "./dependencies.ts";
 import { upsertWorkerComment } from "./gitea_issues.ts";
 import type { IssueApi } from "./ports.ts";
 import { isOwnerFileUnreadableError, loadRepoConventions } from "./repo_settings.ts";
@@ -35,34 +34,22 @@ export async function runPiFirstRunBlockerGate(args: {
     if (isOwnerFileUnreadableError(err)) throw err;
     branchPrefix = undefined;
   }
-  try {
-    const blockers = await checkIssueBlockers(
-      {
-        listIssueDependencies: (o, r, index) => (api as IssueApi).listIssueDependencies(o, r, index),
-        listOpenPulls: (o, r) => (api as IssueApi).listOpenPulls(o, r),
-      },
-      owner,
-      repo,
-      issueNumber,
-      branchPrefix !== undefined ? { branchPrefix } : undefined
-    );
-    if (blockers.status === "stuck") {
-      await upsertWorkerComment(api, owner, repo, issueNumber, botUsername, blockers.reason).catch(() => undefined);
-      await saveSkip(blockers.reason);
-      return { status: "skipped", reason: blockers.reason };
-    }
-    if (blockers.status === "blocked") {
-      const reason = blockedOnComment(blockers.blockers, owner, repo);
-      await upsertWorkerComment(api, owner, repo, issueNumber, botUsername, reason).catch(() => undefined);
-      await saveSkip(reason);
-      return { status: "skipped", reason };
-    }
-    return undefined;
-  } catch (err) {
-    if (isOwnerFileUnreadableError(err)) throw err;
-    const reason = dependencyReadFailureReason(owner, repo, issueNumber, err);
-    log?.(reason);
-    await saveSkip(reason);
-    return { status: "skipped", reason };
-  }
+  // Shared first-run decision with legacy implement (dependencies.ts): the
+  // stuck/blocked/unknown mapping lives there; only Pi persistence stays
+  // here.
+  const decision = await decideFirstRunBlockerSkip(
+    {
+      listIssueDependencies: (o, r, index) => (api as IssueApi).listIssueDependencies(o, r, index),
+      listOpenPulls: (o, r) => (api as IssueApi).listOpenPulls(o, r),
+    },
+    owner,
+    repo,
+    issueNumber,
+    branchPrefix !== undefined ? { branchPrefix } : undefined
+  );
+  if (decision.status === "ready") return undefined;
+  if (decision.kind === "unknown") log?.(decision.reason);
+  await upsertWorkerComment(api, owner, repo, issueNumber, botUsername, decision.reason).catch(() => undefined);
+  await saveSkip(decision.reason);
+  return { status: "skipped", reason: decision.reason };
 }

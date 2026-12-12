@@ -35,8 +35,8 @@ import {
   BLOCKED_BY_FILE,
   BLOCKED_BY_REJECTED_STUCK,
   blockedOnComment,
-  checkIssueBlockers,
   collectCandidateQueue,
+  decideFirstRunBlockerSkip,
   dependencyReadFailureReason,
   formatQueueMarkdown,
   parseBlockedByArtifact,
@@ -1627,22 +1627,18 @@ export async function implementIssue(
     return assigned;
   }
 
+  // Shared first-run blocker decision with the Pi gate (dependencies.ts):
+  // the stuck/blocked/unknown mapping lives there; only legacy
+  // persistence (claim/checkpoint cleanup) stays here.
   try {
-    const blockers = await checkIssueBlockers(opts.api, owner, repo, issueNumber, {
+    const decision = await decideFirstRunBlockerSkip(opts.api, owner, repo, issueNumber, {
       branchPrefix: conventions.branchPrefix,
     });
-    if (blockers.status === "stuck") {
-      await upsertWorkerComment(opts.api, owner, repo, issueNumber, opts.botUsername, blockers.reason);
+    if (decision.status === "skip") {
+      await upsertWorkerComment(opts.api, owner, repo, issueNumber, opts.botUsername, decision.reason);
       await forgetClaim();
       await deleteCheckpointForIssueViaForge(opts.api, owner, repo, issueNumber, { log });
-      return { status: "skipped", reason: blockers.reason };
-    }
-    if (blockers.status === "blocked") {
-      const reason = blockedOnComment(blockers.blockers, owner, repo);
-      await upsertWorkerComment(opts.api, owner, repo, issueNumber, opts.botUsername, reason);
-      await forgetClaim();
-      await deleteCheckpointForIssueViaForge(opts.api, owner, repo, issueNumber, { log });
-      return { status: "skipped", reason };
+      return { status: "skipped", reason: decision.reason };
     }
   } catch (err) {
     await forgetClaim();
