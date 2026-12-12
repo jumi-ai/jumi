@@ -779,14 +779,9 @@ export async function maybeMarkIssueClosed(
   if (state === "open") {
     // Live-open: lift suppression through the one shared reopen helper so
     // the legacy closed marker and the repair suppression clear together.
-    // A ledger outage propagates so the caller can answer 503 and the forge
-    // retries; other failures stay best-effort on this close-probe path.
-    try {
-      await handleRecoveryReopen(sits, owner, repo, n);
-    } catch (err) {
-      if (isQueueUnavailable(err)) throw err;
-      logger?.(`closed marker clear failed: ${err instanceof Error ? err.message : String(err)}`);
-    }
+    // Every clear failure propagates so the caller answers 503 and the
+    // forge retries instead of acking 202 behind a stale suppression.
+    await handleRecoveryReopen(sits, owner, repo, n);
     logger?.(`close skipped: issue ${owner}/${repo}#${n} is open again`);
     return { marked: false, open: true };
   }

@@ -507,14 +507,10 @@ async function cancelWorkerJobsForPullClosedBestEffort(
       if (pr.state === "open" && !pr.merged) {
         // Live-open: lift suppression through the one shared reopen helper
         // so the legacy closed marker and the repair suppression clear
-        // together. A ledger outage propagates so the caller answers 503
-        // and the forge retries instead of stranding the open pull.
-        try {
-          const { handleRecoveryReopen } = await import("./board_recovery_closure.ts");
-          await handleRecoveryReopen(sits as never, owner, repo, prNumber);
-        } catch (clearErr) {
-          if (isQueueUnavailable(clearErr)) throw clearErr;
-        }
+        // together. Every clear failure propagates so the caller answers
+        // 503 and the forge retries instead of stranding the open pull.
+        const { handleRecoveryReopen } = await import("./board_recovery_closure.ts");
+        await handleRecoveryReopen(sits as never, owner, repo, prNumber);
         logger(`close skipped: pull ${owner}/${repo}#${prNumber} is open again`);
         return;
       }
@@ -696,15 +692,11 @@ export async function settleReviewsForClosedPull(
     }
     if (pr.state === "open" && !pr.merged) {
       // One shared helper clears both the legacy closed marker and the
-      // repair suppression; a ledger outage propagates so the caller answers
-      // 503 and the forge retries instead of acking 202 behind stale state.
-      try {
-        const { handleRecoveryReopen } = await import("./board_recovery_closure.ts");
-        await handleRecoveryReopen(sits as never, owner, repo, prNumber);
-      } catch (err) {
-        if (isQueueUnavailable(err)) throw err;
-        // Best-effort reopen record only.
-      }
+      // repair suppression; every clear failure propagates so the caller
+      // answers 503 and the forge retries instead of acking 202 behind
+      // stale state.
+      const { handleRecoveryReopen } = await import("./board_recovery_closure.ts");
+      await handleRecoveryReopen(sits as never, owner, repo, prNumber);
       logger(`close skipped: pull ${owner}/${repo}#${prNumber} is open again`);
       return { deferred: false };
     }
