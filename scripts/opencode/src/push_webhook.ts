@@ -1,5 +1,6 @@
 import { isIssuePickedUp, type PickupPolicy } from "./assignee.ts";
 import { extractWorkingIssueNumber, type IssueApi, isAssignedForeignPR, isInScopeJumiPR } from "./gitea_issues.ts";
+import { isPiHarnessMode } from "./harness_mode.ts";
 import {
   hasIgnoreConflictsLabel,
   IGNORE_CONFLICTS_SETTINGS_UNREADABLE,
@@ -21,10 +22,16 @@ import { assertRepositoryPolicy } from "./webhook.ts";
 export type PushWebhookPolicy = WebhookPolicy &
   PickupPolicy & {
     ignoreConflictsLabel?: string;
+    harnessMode?: string;
   };
 
 export type PushConflictApi = Pick<IssueApi, "listOpenPulls" | "getIssue" | "getRepo"> &
-  Partial<Pick<IssueApi, "listPullCommits" | "getRepoFile">>;
+  Partial<Pick<IssueApi, "getPR" | "listPullCommits" | "getRepoFile">>;
+
+export type PushConflictFilterOpts = {
+  delivery?: string;
+  harnessMode?: string;
+};
 
 export type PushWebhookDecision =
   | { type: "enqueue"; jobs: Omit<IssueJob, "delivery" | "receivedAt">[] }
@@ -60,7 +67,8 @@ export async function shouldEnqueuePushConflicts(
   payload: GiteaPushPayload,
   policy: PushWebhookPolicy,
   api: PushConflictApi,
-  logger?: (message: string) => void
+  logger?: (message: string) => void,
+  filterOpts?: PushConflictFilterOpts
 ): Promise<PushWebhookDecision> {
   const defaultRef = `refs/heads/${payload.repository.default_branch}`;
   if (!payload.ref.startsWith("refs/heads/")) {
@@ -150,6 +158,59 @@ export async function shouldEnqueuePushConflicts(
     return { left, viaAuthor: left && viaAuthor };
   }
 
+  // Pi clean-skip (issue #1213): in Pi deployments, an ordinary conflict
+  // wake from a default-branch push is skipped when a fresh PR detail read
+  // made while handling that push reports the open PR clean
+  // (`mergeable === true`) with matching head, default-branch target, and
+  // new-tip base. Anything else (pending, negative, missing,
+  // contradictory, failed, different target, head/base mismatch, or no
+  // detail reader) keeps the existing admission and dedupe path. One read
+  // per candidate; each delivery decides independently with no durable
+  // record. The detail read doubles as the head refresh on fallback.
+  const candidateDelivery = filterOpts?.delivery;
+  const piEnabled =
+    (typeof (policy as { harnessMode?: unknown }).harnessMode === "string" &&
+      (policy as { harnessMode?: string }).harnessMode === "pi") ||
+    filterOpts?.harnessMode === "pi" ||
+    isPiHarnessMode();
+  const getPRDetail =
+    typeof (api as { getPR?: unknown }).getPR === "function"
+      ? (api as unknown as { getPR: (owner: string, repo: string, index: number) => Promise<Pull> }).getPR.bind(api)
+      : undefined;
+
+  async function shouldSkipClean(
+    pr: Pull,
+    job: Omit<IssueJob, "delivery" | "receivedAt"> & { headSha: string }
+  ): Promise<boolean> {
+    if (!piEnabled || !getPRDetail) return false;
+    let detail: Pull;
+    try {
+      detail = await getPRDetail(owner, repo, pr.number);
+    } catch {
+      return false;
+    }
+    const observedHead = detail.head?.sha;
+    const observedBase = (detail.base as { sha?: unknown } | undefined)?.sha;
+    const observedTarget = (detail.base as { ref?: unknown } | undefined)?.ref;
+    const isOpen = detail.state === "open" && !detail.merged;
+    const mergeableClean = detail.mergeable === true;
+    const headMatches = typeof observedHead === "string" && observedHead !== "" && observedHead === pr.head.sha;
+    const targetMatches = typeof observedTarget === "string" && observedTarget === payload.repository.default_branch;
+    const baseMatches = typeof observedBase === "string" && observedBase !== "" && observedBase === payload.after;
+    if (isOpen && mergeableClean && headMatches && targetMatches && baseMatches) {
+      const deliveryPart = candidateDelivery ? ` delivery=${candidateDelivery}` : "";
+      logger?.(
+        `clean conflict skip ${owner}/${repo}#${pr.number}${deliveryPart} headSha=${observedHead} baseSha=${observedBase}`
+      );
+      return true;
+    }
+    // Fallback keeps admission: preserve the head refresh from this read.
+    if (typeof observedHead === "string" && observedHead !== "") {
+      job.headSha = observedHead;
+    }
+    return false;
+  }
+
   for (const pr of pulls) {
     if (isAssignedForeignPR(pr, owner, repo, policy.botUsername, policy)) {
       const { left, viaAuthor } = await leftToAuthor(pr);
@@ -158,7 +219,7 @@ export async function shouldEnqueuePushConflicts(
         if (viaAuthor) ignoredAuthor = pr.user?.login;
         continue;
       }
-      jobs.push({
+      const job: Omit<IssueJob, "delivery" | "receivedAt"> & { headSha: string } = {
         owner,
         repo,
         issueNumber: pr.number,
@@ -173,7 +234,9 @@ export async function shouldEnqueuePushConflicts(
         prNumber: pr.number,
         headSha: pr.head.sha,
         trigger: { event: "push", sender },
-      });
+      };
+      if (await shouldSkipClean(pr, job)) continue;
+      jobs.push(job);
       continue;
     }
     if (!isInScopeJumiPR(pr, owner, repo, policy.botUsername)) continue;
@@ -188,7 +251,7 @@ export async function shouldEnqueuePushConflicts(
         if (viaAuthor) ignoredAuthor = pr.user?.login;
         continue;
       }
-      jobs.push({
+      const jumiJob: Omit<IssueJob, "delivery" | "receivedAt"> & { headSha: string } = {
         owner,
         repo,
         issueNumber,
@@ -203,7 +266,9 @@ export async function shouldEnqueuePushConflicts(
         prNumber: pr.number,
         headSha: pr.head.sha,
         trigger: { event: "push", sender },
-      });
+      };
+      if (await shouldSkipClean(pr, jumiJob)) continue;
+      jobs.push(jumiJob);
     } catch (err) {
       if (err instanceof Error && /→ 404\b/.test(err.message)) continue;
       throw err;
