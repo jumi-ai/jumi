@@ -1696,8 +1696,15 @@ export class MemoryReviewJobStore implements ReviewJobStore {
       const waitMarker = opts?.waitMarker;
       const wantsWait = waitUntil != null && waitMarker != null;
       // A reopen means the pull is open again: drop the closed marker even
-      // when this enqueue dedupes against the terminal row (same SHA).
-      if (isPullReopenAction(job.action)) {
+      // when this enqueue dedupes against the terminal row (same SHA). A
+      // synchronize push is the same live-open evidence (stale repair
+      // observation or a missed/deduped reopen where the push arrives first),
+      // so it clears even when deduped, mirroring `enqueueIssue`.
+      if (
+        isPullReopenAction(job.action) ||
+        job.action === "synchronize" ||
+        job.action === "synchronized"
+      ) {
         await handleRecoveryReopenForJobs(this.sits, job.owner, job.repo, job.prNumber).catch(() => undefined);
       }
       const sameKey = this.rows.filter((row) => row.jobKey === key);
@@ -4815,7 +4822,14 @@ export class PgReviewJobStore implements ReviewJobStore {
   async enqueue(job: ReviewJob, opts?: EnqueueReviewOpts): Promise<EnqueueResult> {
     const key = reviewJobKey(job);
     const prUpdatedAt = job.prUpdatedAt ?? null;
-    const reopened = isPullReopenAction(job.action);
+    // A reopen/synchronize means the pull is open again: drop the closed
+    // marker even when this enqueue dedupes or parks behind inflight work.
+    // Mirrors the `enqueueIssue` predicate so a repair-suppressed PR that gets
+    // a `synchronize` push (stale closed observation at repair time, or a
+    // missed/deduped reopen webhook where the push arrives first) is visible
+    // again on both stores.
+    const reopened =
+      isPullReopenAction(job.action) || job.action === "synchronize" || job.action === "synchronized";
     const waitUntilIso =
       opts?.waitUntilMs != null && opts?.waitMarker != null ? new Date(opts.waitUntilMs).toISOString() : null;
     const waitMarker = opts?.waitUntilMs != null && opts?.waitMarker != null ? opts.waitMarker : null;
@@ -4955,6 +4969,17 @@ export class PgReviewJobStore implements ReviewJobStore {
         `DELETE FROM closed_pulls WHERE LOWER(owner) = LOWER($1) AND LOWER(repo) = LOWER($2) AND number = $3`,
         [job.owner, job.repo, job.prNumber]
       );
+      // A freshly queued review is live-open evidence for its own PR, mirroring
+      // the unconditional post-insert `handleRecoveryReopenForJobs` in the memory
+      // store: drop a stale repair suppression so the new row is not hidden by
+      // `isBoardCandidateClosed`. Best-effort when the table predates recovery.
+      await tx
+        .unsafe(
+          `DELETE FROM recovery_suppressions WHERE LOWER(owner) = LOWER($1) AND LOWER(repo) = LOWER($2) AND number = $3`,
+          [job.owner, job.repo, job.prNumber]
+        )
+        .catch(() => undefined);
+      await handleRecoveryReopenForJobs(this.sits, job.owner, job.repo, job.prNumber).catch(() => undefined);
       return { key, queued: true };
     });
   }
