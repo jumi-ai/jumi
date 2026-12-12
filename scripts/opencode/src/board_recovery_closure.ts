@@ -801,6 +801,34 @@ export async function maybeMarkIssueClosed(
   return { marked: true, open: false };
 }
 
+/** Live-open evidence for the recovery board: reopen actions plus synchronize pushes. A synchronize push proves the pull is open when a repair read was stale or a reopen webhook was missed/deduped and the push arrives first. */
+export function isRecoveryReopenAction(action: string | undefined): boolean {
+  return (
+    action === "opened" ||
+    action === "reopened" ||
+    action === "ready_for_review" ||
+    action === "synchronize" ||
+    action === "synchronized"
+  );
+}
+
+/** Drop the legacy closed marker and the repair suppression for one object in one ledger tx. */
+export async function clearRecoveryClosedTx(
+  tx: { unsafe: (sql: string, params?: unknown[]) => Promise<unknown> },
+  owner: string,
+  repo: string,
+  number: number
+): Promise<void> {
+  await tx.unsafe(
+    `DELETE FROM closed_pulls WHERE LOWER(owner) = LOWER($1) AND LOWER(repo) = LOWER($2) AND number = $3`,
+    [owner, repo, number]
+  );
+  await tx.unsafe(
+    `DELETE FROM recovery_suppressions WHERE LOWER(owner) = LOWER($1) AND LOWER(repo) = LOWER($2) AND number = $3`,
+    [owner, repo, number]
+  );
+}
+
 /** Reopen for an issue or an unmerged PR: lift board suppression, including repair. */
 export async function handleRecoveryReopen(sits: unknown, owner: string, repo: string, number: number): Promise<void> {
   const n = validCoords(owner, repo, number);

@@ -4,7 +4,7 @@ import {
   MemoryAutomergeReconcileStore,
   PgAutomergeReconcileStore,
 } from "./automerge_reconcile.ts";
-import { ensureRecoveryTables, handleRecoveryReopen as handleRecoveryReopenForJobs } from "./board_recovery_closure.ts";
+import { clearRecoveryClosedTx, ensureRecoveryTables, handleRecoveryReopen as handleRecoveryReopenForJobs, isRecoveryReopenAction } from "./board_recovery_closure.ts";
 import { CI_PENDING_REASON, isCiLookupRetryMarker, isCiWaitMarker, isCiWaitSkipReason } from "./ci.ts";
 import {
   FOLLOW_UP_WAKE_CAUSES_SCHEMA_SQL,
@@ -1493,11 +1493,6 @@ function leasesWorkerKinds(kinds: readonly JobKind[]): boolean {
   return kinds.some((kind) => isWorkerKind(kind));
 }
 
-/** Reopen actions mean the pull is open again: the closed marker must go. */
-function isPullReopenAction(action: string | undefined): boolean {
-  return action === "opened" || action === "reopened" || action === "ready_for_review";
-}
-
 function isImplementTerminal(
   row: Pick<ReviewJobRecord, "kind" | "state" | "resultReason" | "payload">,
   job: IssueJob
@@ -1695,12 +1690,8 @@ export class MemoryReviewJobStore implements ReviewJobStore {
       const waitUntil = opts?.waitUntilMs;
       const waitMarker = opts?.waitMarker;
       const wantsWait = waitUntil != null && waitMarker != null;
-      // A reopen means the pull is open again: drop the closed marker even
-      // when this enqueue dedupes against the terminal row (same SHA). A
-      // synchronize push is the same live-open evidence (stale repair
-      // observation or a missed/deduped reopen where the push arrives first),
-      // so it clears even when deduped, mirroring `enqueueIssue`.
-      if (isPullReopenAction(job.action) || job.action === "synchronize" || job.action === "synchronized") {
+      // Live-open evidence clears even when deduped, mirroring `enqueueIssue`.
+      if (isRecoveryReopenAction(job.action)) {
         await handleRecoveryReopenForJobs(this.sits, job.owner, job.repo, job.prNumber).catch(() => undefined);
       }
       const sameKey = this.rows.filter((row) => row.jobKey === key);
@@ -1821,14 +1812,8 @@ export class MemoryReviewJobStore implements ReviewJobStore {
   enqueueIssue(job: IssueJob): Promise<EnqueueResult> {
     return this.locked(async () => {
       assertValidIssueJobForEnqueue(job);
-      // A reopen/synchronize means the pull is open again: drop the closed
-      // marker even when this enqueue dedupes (same SHA) or parks behind
-      // inflight work. Mirrors `enqueue` for review rows so worker-only
-      // follow-ups after a close→reopen cycle are not mis-settled as closed.
-      if (
-        job.prNumber &&
-        (isPullReopenAction(job.action) || job.action === "synchronize" || job.action === "synchronized")
-      ) {
+      // Live-open evidence clears even when deduped or parked behind inflight work.
+      if (job.prNumber && isRecoveryReopenAction(job.action)) {
         await this.sits.clearPullClosed?.(job.owner, job.repo, job.prNumber);
         await handleRecoveryReopenForJobs(this.sits, job.owner, job.repo, job.prNumber).catch(() => undefined);
       }
@@ -4821,13 +4806,8 @@ export class PgReviewJobStore implements ReviewJobStore {
   async enqueue(job: ReviewJob, opts?: EnqueueReviewOpts): Promise<EnqueueResult> {
     const key = reviewJobKey(job);
     const prUpdatedAt = job.prUpdatedAt ?? null;
-    // A reopen/synchronize means the pull is open again: drop the closed
-    // marker even when this enqueue dedupes or parks behind inflight work.
-    // Mirrors the `enqueueIssue` predicate so a repair-suppressed PR that gets
-    // a `synchronize` push (stale closed observation at repair time, or a
-    // missed/deduped reopen webhook where the push arrives first) is visible
-    // again on both stores.
-    const reopened = isPullReopenAction(job.action) || job.action === "synchronize" || job.action === "synchronized";
+    // Live-open evidence lifts the closed marker even when deduped or parked.
+    const reopened = isRecoveryReopenAction(job.action);
     const waitUntilIso =
       opts?.waitUntilMs != null && opts?.waitMarker != null ? new Date(opts.waitUntilMs).toISOString() : null;
     const waitMarker = opts?.waitUntilMs != null && opts?.waitMarker != null ? opts.waitMarker : null;
@@ -4840,16 +4820,7 @@ export class PgReviewJobStore implements ReviewJobStore {
       // so the deletes below never abort on a missing table. No extra pool
       // slot is used while this transaction is held.
       await ensureRecoveryTables(tx);
-      if (reopened) {
-        await tx.unsafe(
-          `DELETE FROM closed_pulls WHERE LOWER(owner) = LOWER($1) AND LOWER(repo) = LOWER($2) AND number = $3`,
-          [job.owner, job.repo, job.prNumber]
-        );
-        await tx.unsafe(
-          `DELETE FROM recovery_suppressions WHERE LOWER(owner) = LOWER($1) AND LOWER(repo) = LOWER($2) AND number = $3`,
-          [job.owner, job.repo, job.prNumber]
-        );
-      }
+      if (reopened) await clearRecoveryClosedTx(tx, job.owner, job.repo, job.prNumber);
       const done = asRows<{ state: unknown; result_reason: unknown }>(
         await tx.unsafe(
           `SELECT state, result_reason FROM review_jobs WHERE job_key = $1 AND state IN ('succeeded', 'skipped')`,
@@ -4965,18 +4936,8 @@ export class PgReviewJobStore implements ReviewJobStore {
         [job.owner, job.repo, job.prNumber, key, prUpdatedAt, REVIEW_KIND]
       );
       await this.clearSitTx(tx, job.owner, job.repo, job.prNumber);
-      await tx.unsafe(
-        `DELETE FROM closed_pulls WHERE LOWER(owner) = LOWER($1) AND LOWER(repo) = LOWER($2) AND number = $3`,
-        [job.owner, job.repo, job.prNumber]
-      );
-      // A freshly queued review is live-open evidence for its own PR, mirroring
-      // the unconditional post-insert `handleRecoveryReopenForJobs` in the memory
-      // store: drop a stale repair suppression so the new row is not hidden by
-      // `isBoardCandidateClosed`.
-      await tx.unsafe(
-        `DELETE FROM recovery_suppressions WHERE LOWER(owner) = LOWER($1) AND LOWER(repo) = LOWER($2) AND number = $3`,
-        [job.owner, job.repo, job.prNumber]
-      );
+      // Fresh queued review is live-open evidence for its own PR.
+      await clearRecoveryClosedTx(tx, job.owner, job.repo, job.prNumber);
       return { key, queued: true };
     });
     if (result.queued) {
@@ -4992,10 +4953,7 @@ export class PgReviewJobStore implements ReviewJobStore {
     const key = workerJobKey(job);
     const kind = workerJobKind(job);
     let followUpSupersededCount = 0;
-    if (
-      job.prNumber &&
-      (isPullReopenAction(job.action) || job.action === "synchronize" || job.action === "synchronized")
-    ) {
+    if (job.prNumber && isRecoveryReopenAction(job.action)) {
       await handleRecoveryReopenForJobs(this.sits, job.owner, job.repo, job.prNumber).catch(() => undefined);
     }
     if ((job.action === "reopened" || job.action === "opened") && Number.isFinite(job.issueNumber)) {
@@ -5008,33 +4966,9 @@ export class PgReviewJobStore implements ReviewJobStore {
       // so the deletes below never abort on a missing table. No extra pool
       // slot is used while this transaction is held.
       await ensureRecoveryTables(tx);
-      // A reopen/synchronize means the pull is open again: drop the closed
-      // marker even when this enqueue dedupes or parks behind inflight work.
-      // Mirrors the review `enqueue` reopen clear so worker-only follow-ups
-      // after a close→reopen cycle are not mis-settled as closed.
-      if (
-        job.prNumber &&
-        (isPullReopenAction(job.action) || job.action === "synchronize" || job.action === "synchronized")
-      ) {
-        await tx.unsafe(
-          `DELETE FROM closed_pulls WHERE LOWER(owner) = LOWER($1) AND LOWER(repo) = LOWER($2) AND number = $3`,
-          [job.owner, job.repo, job.prNumber]
-        );
-        await tx.unsafe(
-          `DELETE FROM recovery_suppressions WHERE LOWER(owner) = LOWER($1) AND LOWER(repo) = LOWER($2) AND number = $3`,
-          [job.owner, job.repo, job.prNumber]
-        );
-      }
-      if ((job.action === "reopened" || job.action === "opened") && Number.isFinite(job.issueNumber)) {
-        await tx.unsafe(
-          `DELETE FROM closed_pulls WHERE LOWER(owner) = LOWER($1) AND LOWER(repo) = LOWER($2) AND number = $3`,
-          [job.owner, job.repo, job.issueNumber]
-        );
-        await tx.unsafe(
-          `DELETE FROM recovery_suppressions WHERE LOWER(owner) = LOWER($1) AND LOWER(repo) = LOWER($2) AND number = $3`,
-          [job.owner, job.repo, job.issueNumber]
-        );
-      }
+      // Live-open evidence clears even when deduped or parked behind inflight work.
+      if (job.prNumber && isRecoveryReopenAction(job.action)) await clearRecoveryClosedTx(tx, job.owner, job.repo, job.prNumber);
+      if ((job.action === "reopened" || job.action === "opened") && Number.isFinite(job.issueNumber)) await clearRecoveryClosedTx(tx, job.owner, job.repo, job.issueNumber as number);
       if (isFollowUpKind(kind)) {
         if (job.prNumber) {
           const oldKeys = asRows<{ job_key: unknown }>(
