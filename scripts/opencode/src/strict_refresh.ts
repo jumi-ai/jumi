@@ -767,6 +767,22 @@ export async function shouldEnqueueStrictRefreshOnPush(
       ],
     };
   }
+  if (pushAncestryUnknown && slots) {
+    // Partial live-ancestry failure with surviving ready PRs: the sibling
+    // still gets its turn below, but the unknown PRs must keep a durable
+    // admit-next obligation so a tick retries them instead of dropping
+    // the wake until an unrelated push/tick recreates it.
+    try {
+      const recorded = await slots.ensureAdmitNextDue(owner, repo, branch, nowMs ?? Date.now());
+      if (recorded) {
+        log?.(
+          `strict refresh push wake deferred for ${owner}/${repo}#${branch} (ancestry unreadable; tick retries)`
+        );
+      }
+    } catch (err) {
+      log?.(`strict refresh push defer failed: ${errorMessage(err)}`);
+    }
+  }
   const now = nowMs ?? Date.now();
   try {
     const admitted = await reconcileStrictSlotForCandidates({
