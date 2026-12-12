@@ -59,7 +59,7 @@ export interface PiFollowUpWork {
  * keeps its continuation. CI alone authorizes only when settled with an
  * unhandled non-Jumi failure on the live head.
  */
-export function piFollowUpWorkForSnapshot(
+function piFollowUpWorkForSnapshot(
   snapshot: PrSnapshot,
   opts: { liveHeadSha: string; triggerEvent?: string | undefined; botUsername: string }
 ): PiFollowUpWork {
@@ -242,7 +242,7 @@ function uniqueFindings(findings: Array<{ id: number; sha: string }>): Array<{ i
  * and log fingerprint. Failed/cancelled attempts never call this, and inputs
  * omitted from the prompt stay eligible.
  */
-export async function recordPiFollowUpHandled(opts: {
+async function recordPiFollowUpHandled(opts: {
   home: string;
   owner: string;
   repo: string;
