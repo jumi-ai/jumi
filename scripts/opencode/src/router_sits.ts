@@ -356,6 +356,10 @@ export class PgRouterSitStore implements RouterSitStore {
       await this.sql.unsafe(ROUTER_SITS_SCHEMA_SQL);
       await this.sql.unsafe(CLOSED_PULLS_SCHEMA_SQL);
       await this.sql.unsafe(MW.MAINTAINER_WAITS_SCHEMA_SQL);
+      // Recovery-board repair suppressions share this ledger: create them
+      // here so board reads and in-tx deletes never hit a missing table.
+      const { ensureRecoveryTables } = await import("./board_recovery_closure.ts");
+      await ensureRecoveryTables(this.sql);
     } catch (err) {
       wrapSqlError(err);
     }
