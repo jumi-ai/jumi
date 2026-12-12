@@ -8,137 +8,20 @@
  * handling (returns undefined, never throws for the carry gate itself).
  */
 
-import { lastCheckTrailer, parseReviewedCommitSha } from "./followup.ts";
 import type { Comment, InlineComment, PullFile, PullReview } from "./ports.ts";
 import { fallbackPolicyDeployment, resolveRepoPolicy } from "./repo_policy.ts";
 import { isReviewCarryEnabled } from "./repo_settings.ts";
-import { type ResolvedReviewFacts, type ReviewTrustCtx, resolveReviewFacts } from "./review_facts.ts";
+import {
+  buildCarriedMarkdown,
+  checkCleanMerge,
+  findPreviousReviewWithVerdict,
+  hasOpenBlockers,
+  shaMatches,
+} from "./review_carry_common.ts";
+import { type ReviewTrustCtx, resolveReviewFacts } from "./review_facts.ts";
 import { defaultForgeIdentity } from "./review_meta.ts";
 import { errorMessage } from "./util/error.ts";
 import { type GitRunner, runGit } from "./workspace.ts";
-
-const REVIEW_CARRY_MARKER = "Carried forward from";
-const CARRY_FROM_RE = /Carried forward from\s+`([0-9a-fA-F]{7,40})`/i;
-
-function parseCarrySourceSha(body: string): string | undefined {
-  const match = CARRY_FROM_RE.exec(body ?? "");
-  return match?.[1];
-}
-
-function shaMatches(a: string, b: string): boolean {
-  const x = a.trim().toLowerCase();
-  const y = b.trim().toLowerCase();
-  if (!x || !y) return false;
-  if (x === y) return true;
-  return x.startsWith(y) || y.startsWith(x);
-}
-
-function hasOpenBlockers(findings: readonly string[]): boolean {
-  return findings.some((line) => /🔴|🟡|❓/.test(line));
-}
-
-interface PreviousWithVerdict {
-  sha: string;
-  findings: string[];
-  state: "success" | "failure";
-  body: string;
-  carriedFrom?: string;
-  inlineSubset: InlineComment[];
-  resolved?: ResolvedReviewFacts;
-}
-
-function findPrevious(opts: {
-  comments: readonly Comment[];
-  reviews: readonly PullReview[];
-  inlines: readonly InlineComment[];
-  botUsername: string;
-  marker: string;
-  trust?: ReviewTrustCtx;
-}): PreviousWithVerdict | undefined {
-  type Candidate = { sha: string; at: string; body: string; pull: boolean };
-  const candidates: Candidate[] = [];
-  const isSticky = (comment: { body?: string | null; user?: { login?: string } }) => {
-    const body = comment.body ?? "";
-    if (!body.trim()) return false;
-    if (!body.includes(opts.marker)) return false;
-    if (!lastCheckTrailer(body)) return false;
-    if (typeof opts.botUsername === "string" && opts.botUsername) {
-      const login = comment.user?.login ?? "";
-      if (login.toLowerCase() !== opts.botUsername.toLowerCase()) return false;
-    }
-    return Boolean(parseReviewedCommitSha(body));
-  };
-  const isWriteup = (review: PullReview) => {
-    const login = review.user?.login ?? "";
-    if (login.toLowerCase() !== opts.botUsername.toLowerCase()) return false;
-    const body = review.body ?? review.content ?? "";
-    if (!body.trim()) return false;
-    return lastCheckTrailer(body) !== undefined;
-  };
-  for (const comment of opts.comments) {
-    const body = comment.body ?? "";
-    if (!body.includes(opts.marker) || !isSticky(comment)) continue;
-    const sha = parseReviewedCommitSha(body);
-    if (sha) candidates.push({ sha, at: comment.updated_at || comment.created_at || "", body, pull: false });
-  }
-  for (const review of opts.reviews) {
-    const body = review.body ?? review.content ?? "";
-    if (review.dismissed || !body.includes(opts.marker)) continue;
-    if (!isWriteup(review)) continue;
-    const sha = parseReviewedCommitSha(body) ?? review.commit_id;
-    if (!sha) continue;
-    candidates.push({ sha, at: review.submitted_at ?? review.updated_at ?? review.created_at ?? "", body, pull: true });
-  }
-  const latest = candidates.sort((a, b) => Date.parse(a.at || "") - Date.parse(b.at || "")).at(-1);
-  if (!latest) return undefined;
-  const trailer = lastCheckTrailer(latest.body);
-  if (!trailer) return undefined;
-  const inlineSubset: InlineComment[] = [];
-  if (latest.pull) {
-    const slug = (login: string) => login.toLowerCase().replace(/\[bot\]$/, "");
-    const botSlug = slug(opts.botUsername);
-    for (const inline of opts.inlines) {
-      const login = inline.user?.login ?? "";
-      if (slug(login) !== botSlug) continue;
-      const resolver = inline.resolver?.login;
-      const resolvedByBot = resolver ? slug(resolver) === botSlug : inline.resolved === true;
-      if (resolvedByBot) continue;
-      inlineSubset.push(inline);
-    }
-  }
-  const facts = resolveReviewFacts({
-    body: latest.body,
-    inlines: inlineSubset,
-    carryMarker: opts.marker,
-    ...(opts.trust ? { trust: opts.trust } : {}),
-  });
-  const findings = [...new Set([...facts.facts.carryLines])];
-  const carriedFrom = parseCarrySourceSha(latest.body);
-  return {
-    sha: latest.sha,
-    findings,
-    state: trailer.state,
-    body: latest.body,
-    ...(carriedFrom ? { carriedFrom } : {}),
-    inlineSubset,
-    resolved: facts,
-  };
-}
-
-function buildCarriedMarkdown(opts: {
-  marker: string;
-  headSha: string;
-  previousSha: string;
-  targetBranch: string;
-  findings: readonly string[];
-}): string {
-  const findingsBlock = opts.findings.length > 0 ? `\n\n${opts.findings.map((line) => `- ${line}`).join("\n")}` : "";
-  return (
-    `${opts.marker}\n### Jumi review\n\nReviewed commit: \`${opts.headSha}\`\n\n` +
-    `${REVIEW_CARRY_MARKER} \`${opts.previousSha}\`: this head is a clean merge of \`${opts.targetBranch}\` ` +
-    `into the reviewed head, so no new model review ran.${findingsBlock}\n\n<!-- jumi-check: success -->`
-  );
-}
 
 export interface PiCarryCi {
   hasChecks: boolean;
@@ -151,98 +34,6 @@ export interface PiCarryEvaluation {
   markdown: string;
   previousSha: string;
   findings: string[];
-}
-
-async function checkPiCleanMerge(opts: {
-  previousSha: string;
-  targetTipSha: string;
-  pullFiles: readonly PullFile[];
-  git: GitRunner;
-  cwd: string;
-  env: Record<string, string | undefined>;
-  log?: (message: string) => void;
-}): Promise<{ eligible: boolean; reason?: string; parent1?: string; parent2?: string }> {
-  const run = (args: string[]) => opts.git(args, { cwd: opts.cwd, env: opts.env });
-  let parentsLine: string;
-  try {
-    parentsLine = await run(["rev-list", "--parents", "-n", "1", "HEAD"]);
-  } catch (err) {
-    opts.log?.(`pi carry parents unavailable: ${String(err)}`);
-    return { eligible: false, reason: "parents unavailable" };
-  }
-  const parts = parentsLine.trim().split(/\s+/).filter(Boolean);
-  if (parts.length !== 3) return { eligible: false, reason: "not a two-parent merge" };
-  const [, p1, p2] = parts as [string, string, string];
-  if (!shaMatches(p1, opts.previousSha)) {
-    return { eligible: false, reason: "first parent not the reviewed head", parent1: p1, parent2: p2 };
-  }
-  // Second parent must equal or be an ancestor of the recorded target tip.
-  const tip = opts.targetTipSha.trim();
-  if (!tip) return { eligible: false, reason: "target tip unknown", parent1: p1, parent2: p2 };
-  if (!shaMatches(p2, tip)) {
-    try {
-      await run(["merge-base", "--is-ancestor", p2, tip]);
-    } catch (err) {
-      opts.log?.(`pi carry second parent not target ancestor: ${String(err)}`);
-      return { eligible: false, reason: "second parent not target ancestor", parent1: p1, parent2: p2 };
-    }
-  }
-  let headTree = "";
-  let autoOut = "";
-  try {
-    headTree = (await run(["rev-parse", "HEAD^{tree}"])).trim().toLowerCase();
-    autoOut = await run(["merge-tree", "--write-tree", p1, p2]);
-  } catch (err) {
-    opts.log?.(`pi carry tree check unavailable: ${String(err)}`);
-    return { eligible: false, reason: "tree check unavailable", parent1: p1, parent2: p2 };
-  }
-  const autoLines = autoOut
-    .split("\n")
-    .map((line) => line.trim())
-    .filter(Boolean);
-  const autoTree = autoLines[0]?.toLowerCase() ?? "";
-  const singleTree = autoLines.length === 1 && /^[0-9a-f]{40}$/i.test(autoLines[0] ?? "");
-  if (!singleTree || autoTree !== headTree) {
-    return { eligible: false, reason: "hand-edited merge tree", parent1: p1, parent2: p2 };
-  }
-  // Ambiguous renames decline: a renamed PR file or a renamed merge path
-  // cannot prove disjointness, so fall back to ordinary Pi handling.
-  for (const file of opts.pullFiles) {
-    if ((file.status ?? "").toLowerCase() === "renamed" || (file.previous_filename ?? "").trim() !== "") {
-      return { eligible: false, reason: "ambiguous rename", parent1: p1, parent2: p2 };
-    }
-  }
-  let mergeNames = "";
-  let mergeStatus = "";
-  try {
-    mergeNames = await run(["diff", "--name-only", "--no-renames", p1, "HEAD"]);
-    mergeStatus = await run(["diff", "--name-status", p1, "HEAD"]);
-  } catch (err) {
-    opts.log?.(`pi carry diff unavailable: ${String(err)}`);
-    return { eligible: false, reason: "diff unavailable", parent1: p1, parent2: p2 };
-  }
-  for (const line of mergeStatus.split("\n")) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    // `git diff --name-status` rename scores look like `R100\told\tnew`.
-    if (/^R\d*\s/i.test(trimmed)) {
-      return { eligible: false, reason: "ambiguous rename", parent1: p1, parent2: p2 };
-    }
-  }
-  const mergeSet = new Set(
-    mergeNames
-      .split("\n")
-      .map((line) => line.trim())
-      .filter(Boolean)
-  );
-  const pullNames = opts.pullFiles.map((file) => file.filename.trim()).filter(Boolean);
-  // An empty PR file list is incomplete proof: decline instead of carrying.
-  if (pullNames.length === 0) return { eligible: false, reason: "pr files unavailable", parent1: p1, parent2: p2 };
-  const overlap = pullNames.filter((name) => mergeSet.has(name));
-  if (overlap.length > 0) {
-    return { eligible: false, reason: "overlap with PR files", parent1: p1, parent2: p2 };
-  }
-  return { eligible: true, parent1: p1, parent2: p2 };
 }
 
 /**
@@ -338,7 +129,7 @@ export async function evaluatePiCarry(opts: {
     headSha: opts.headSha,
     log,
   };
-  const withVerdict = findPrevious({
+  const withVerdict = findPreviousReviewWithVerdict({
     comments,
     reviews,
     inlines,
@@ -379,10 +170,18 @@ export async function evaluatePiCarry(opts: {
     LC_ALL: process.env.LC_ALL,
     GIT_TERMINAL_PROMPT: "0",
   };
-  const clean = await checkPiCleanMerge({
+  const pullRenamed = opts.pullFiles.some(
+    (file) => (file.status ?? "").toLowerCase() === "renamed" || (file.previous_filename ?? "").trim() !== ""
+  );
+  const clean = await checkCleanMerge({
     previousSha: anchorSha,
+    pullFilenames: opts.pullFiles.map((file) => file.filename),
+    pullRenamed,
+    strictRenames: true,
+    requirePullFiles: true,
+    useNoRenames: true,
     targetTipSha: opts.targetTipSha,
-    pullFiles: opts.pullFiles,
+    label: "pi carry",
     git,
     cwd: opts.workspace,
     env: gitEnv,
