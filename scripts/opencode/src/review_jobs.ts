@@ -4988,11 +4988,10 @@ export class PgReviewJobStore implements ReviewJobStore {
           job.prNumber,
         ]);
         await tx
-          .unsafe(`DELETE FROM recovery_suppressions WHERE LOWER(owner) = LOWER($1) AND LOWER(repo) = LOWER($2) AND number = $3`, [
-            job.owner,
-            job.repo,
-            job.prNumber,
-          ])
+          .unsafe(
+            `DELETE FROM recovery_suppressions WHERE LOWER(owner) = LOWER($1) AND LOWER(repo) = LOWER($2) AND number = $3`,
+            [job.owner, job.repo, job.prNumber]
+          )
           .catch(() => undefined);
       }
       if ((job.action === "reopened" || job.action === "opened") && Number.isFinite(job.issueNumber)) {
@@ -5004,11 +5003,10 @@ export class PgReviewJobStore implements ReviewJobStore {
           ])
           .catch(() => undefined);
         await tx
-          .unsafe(`DELETE FROM recovery_suppressions WHERE LOWER(owner) = LOWER($1) AND LOWER(repo) = LOWER($2) AND number = $3`, [
-            job.owner,
-            job.repo,
-            job.issueNumber,
-          ])
+          .unsafe(
+            `DELETE FROM recovery_suppressions WHERE LOWER(owner) = LOWER($1) AND LOWER(repo) = LOWER($2) AND number = $3`,
+            [job.owner, job.repo, job.issueNumber]
+          )
           .catch(() => undefined);
       }
       if (isFollowUpKind(kind)) {
