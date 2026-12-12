@@ -39,7 +39,7 @@ import type { ReviewJobRecord, ReviewJobStore } from "./review_jobs.ts";
 import { errorMessage } from "./util/error.ts";
 
 /** Verdict status context shared with `review.ts` (`CHECK_CONTEXT`). */
-export const PI_RECOVERY_STATUS_CONTEXT = REVIEW_CHECK_CONTEXT;
+const PI_RECOVERY_STATUS_CONTEXT = REVIEW_CHECK_CONTEXT;
 
 /** Placeholder description for the running status; never acknowledges a final verdict. */
 const RUNNING_STATUS_DESCRIPTION = "Jumi review is running";
@@ -77,18 +77,6 @@ function checkReasonOf(body: string): string | undefined {
 function isPendingReview(review: PullReview): boolean {
   const blob = `${review.state ?? ""} ${review.type ?? ""}`.toLowerCase();
   return blob.includes("pending");
-}
-
-export interface PiRecoveryRowRef {
-  id: number;
-  owner: string;
-  repo: string;
-  prNumber: number;
-  headSha: string;
-  leasedBy?: string | null;
-  resultMarkdown: string | null;
-  resultRunner?: string | null;
-  harnessMode?: string | null;
 }
 
 /**
@@ -220,7 +208,7 @@ function verdictBodyMatches(opts: {
  * to be missing. Throws when the forge read is inconclusive so callers make
  * no blind POST.
  */
-export async function findPiRecoveryVerdict(opts: {
+async function findPiRecoveryVerdict(opts: {
   api: ReviewApi;
   owner: string;
   repo: string;
@@ -291,7 +279,7 @@ export async function findPiRecoveryVerdict(opts: {
  * or another review's green status (state/reason mismatch) never matches.
  * Throws when the status read is inconclusive.
  */
-export async function findPiRecoveryStatus(opts: {
+async function findPiRecoveryStatus(opts: {
   api: ReviewApi;
   owner: string;
   repo: string;
@@ -326,7 +314,7 @@ export async function findPiRecoveryStatus(opts: {
 }
 
 /** Expected terminal state/reason parsed from the durable markdown trailer. */
-export function piRecoveryExpectedFromMarkdown(markdown: string): {
+function piRecoveryExpectedFromMarkdown(markdown: string): {
   state: "success" | "failure" | undefined;
   reason: string | undefined;
 } {
