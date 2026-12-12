@@ -16,7 +16,7 @@
  * or Git-helper secrets are added here.
  */
 
-import { chmod, cp, lstat, mkdir, mkdtemp, readdir, realpath, rename, rm } from "node:fs/promises";
+import { chmod, cp, lstat, mkdir, mkdtemp, readdir, realpath, rename, rm, stat } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { runRepoChildScript } from "./repo_script.ts";
 import type { RepoVerifyRunScript } from "./repo_verify.ts";
@@ -153,32 +153,57 @@ async function seedPathExists(path: string): Promise<boolean> {
 }
 
 /**
- * Whether every entry under `root` stays inside the selected `canonical`
- * generation. The read-only grant covers the whole `caches/` tree (Gradle
- * expects `modules-2` under it) and the wrapper copy reads
- * `wrapper/dists/`, so a nested sibling symlink such as
- * `caches/transforms -> /etc` must refuse the seed even when `modules-2`
- * itself is valid.
+ * Whether every entry reachable under `root` stays inside `root` itself
+ * (and hence inside the selected `canonical` generation). The read-only
+ * grant covers the whole `caches/` tree (Gradle expects `modules-2` under
+ * it) and the wrapper copy reads the whole `wrapper/dists/` tree, so a
+ * nested sibling symlink such as `caches/transforms -> /etc` must refuse
+ * the seed even when `modules-2` itself is valid. Symlinked directories
+ * are followed by resolved target (with cycle protection) so a link that
+ * stays inside the generation but points outside the granted subtree — or
+ * whose target subtree escapes — cannot smuggle extra seed content or a
+ * host path into the grant or the private wrapper copy.
  */
-async function seedTreeStaysInsideGeneration(root: string, canonical: string): Promise<boolean> {
-  let entries: string[];
+async function seedSubtreeIsConfined(root: string, canonical: string): Promise<boolean> {
+  let scopeReal: string;
   try {
-    entries = await readdir(root);
+    scopeReal = await realpath(root);
   } catch {
     return true;
   }
-  for (const entry of entries) {
-    const full = join(root, entry);
-    if (!(await pathStaysInsideGeneration(full, canonical))) return false;
-    let entryStat: Awaited<ReturnType<typeof lstat>> | undefined;
+  if (scopeReal !== canonical && !scopeReal.startsWith(`${canonical}/`)) return false;
+  const visited = new Set<string>([scopeReal]);
+  async function walk(dirReal: string): Promise<boolean> {
+    let entries: string[];
     try {
-      entryStat = await lstat(full);
+      entries = await readdir(dirReal);
     } catch {
-      continue;
+      return true;
     }
-    if (entryStat.isDirectory() && !(await seedTreeStaysInsideGeneration(full, canonical))) return false;
+    for (const entry of entries) {
+      const full = join(dirReal, entry);
+      let real: string;
+      try {
+        real = await realpath(full);
+      } catch {
+        continue;
+      }
+      if (real !== scopeReal && !real.startsWith(`${scopeReal}/`)) return false;
+      let entryStat: Awaited<ReturnType<typeof stat>> | undefined;
+      try {
+        entryStat = await stat(full);
+      } catch {
+        continue;
+      }
+      if (entryStat.isDirectory()) {
+        if (visited.has(real)) continue;
+        visited.add(real);
+        if (!(await walk(real))) return false;
+      }
+    }
+    return true;
   }
-  return true;
+  return walk(scopeReal);
 }
 
 /**
@@ -240,13 +265,13 @@ export async function preparePiGradleSeed(
   const hasWrapper = await isDirectory(wrapperSrc);
   const hasDeps = (await isDirectory(modulesDir)) && (await pathStaysInsideGeneration(modulesDir, canonical));
   // The grant covers the whole `caches/` tree and the copy reads the whole
-  // `wrapper/dists/` tree, so every nested entry must stay inside the
-  // generation before either is used.
-  if (hasWrapper && !(await seedTreeStaysInsideGeneration(wrapperSrc, canonical))) {
+  // `wrapper/dists/` tree, so every reachable entry must stay inside the
+  // granted subtree before either is used.
+  if (hasWrapper && !(await seedSubtreeIsConfined(wrapperSrc, canonical))) {
     log?.(`gradle seed unavailable: ${trimmed} resolves outside the seed generation, continuing without cache`);
     return { seedEnv: {} };
   }
-  if ((hasDeps || (await seedPathExists(cachesDir))) && !(await seedTreeStaysInsideGeneration(cachesDir, canonical))) {
+  if ((hasDeps || (await seedPathExists(cachesDir))) && !(await seedSubtreeIsConfined(cachesDir, canonical))) {
     log?.(`gradle seed unavailable: ${trimmed} resolves outside the seed generation, continuing without cache`);
     return { seedEnv: {} };
   }

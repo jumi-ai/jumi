@@ -260,6 +260,31 @@ describe("pi build env", () => {
     });
   });
 
+  test("seed sibling link inside the generation but outside the cache grant is unsafe and cold", async () => {
+    await withTempDirs(["jumi-pi-seed-", "jumi-pi-work-"], async (seed, workdir) => {
+      await makeSeedFull(seed!);
+      const { symlink, rm } = await import("node:fs/promises");
+      // A link staying inside the generation but pointing outside the
+      // granted `caches/` subtree must not widen the read-only grant, and
+      // a symlinked dir must not hide a nested escape inside its target.
+      await mkdir(join(seed!, "extra"), { recursive: true });
+      await writeFile(join(seed!, "extra", "not-cache.txt"), "extra\n");
+      await rm(join(seed!, "caches", "transforms"), { recursive: true, force: true });
+      await symlink(join(seed!, "extra"), join(seed!, "caches", "transforms")).catch(() => undefined);
+      const layout = piBuildLayoutForWorkdir(workdir!);
+      await ensurePiBuildDirs(layout);
+      const logs: string[] = [];
+      const result = await preparePiGradleSeed(layout.gradleHome, {
+        seedHome: seed!,
+        logger: (m) => logs.push(m),
+      });
+      expect(result.seedEnv).toEqual({});
+      expect(result.seedReadOnlyDir).toBeUndefined();
+      expect(logs).toHaveLength(1);
+      expect(logs[0]).toMatch(/outside|unavailable/);
+    });
+  });
+
   test("tool shell confinement: build dirs allowed, seed and outside denied; reads confined", async () => {
     await withTempDirs(["jumi-pi-work-", "jumi-pi-seed-"], async (workdir, seed) => {
       await makeSeedFull(seed!);
