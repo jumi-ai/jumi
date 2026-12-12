@@ -569,11 +569,7 @@ export class GiteaAPI {
           ? body.behindBy
           : undefined;
     const ahead =
-      typeof body?.ahead_by === "number"
-        ? body.ahead_by
-        : typeof body?.aheadBy === "number"
-          ? body.aheadBy
-          : undefined;
+      typeof body?.ahead_by === "number" ? body.ahead_by : typeof body?.aheadBy === "number" ? body.aheadBy : undefined;
     const out: { totalCommits?: number; behindBy?: number; aheadBy?: number } = {};
     if (typeof raw === "number") out.totalCommits = raw;
     if (typeof behind === "number") out.behindBy = behind;

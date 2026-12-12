@@ -264,9 +264,7 @@ export function isStrictRefreshBehind(pr: Pull): boolean {
 }
 
 /** Live target ancestry for a GitHub head (issue #1226). */
-export type GithubLiveBehind =
-  | { behind: boolean; liveTip: string }
-  | { unknown: true; reason: string };
+type GithubLiveBehind = { behind: boolean; liveTip: string } | { unknown: true; reason: string };
 
 type GithubLiveBehindApi = Partial<{
   getBranchHeadSha: (owner: string, repo: string, branch: string) => Promise<string>;
@@ -284,11 +282,9 @@ type GithubLiveBehindApi = Partial<{
   }>;
 }>;
 
-export function hasGithubLiveBehindCapability(api: unknown): boolean {
+function hasGithubLiveBehindCapability(api: unknown): boolean {
   const candidate = api as GithubLiveBehindApi | undefined;
-  return (
-    typeof candidate?.getBranchHeadSha === "function" && typeof candidate?.compareCommits === "function"
-  );
+  return typeof candidate?.getBranchHeadSha === "function" && typeof candidate?.compareCommits === "function";
 }
 
 /**
@@ -300,7 +296,7 @@ export function hasGithubLiveBehindCapability(api: unknown): boolean {
  * unknown (fail closed): callers log the reason and defer through the
  * durable obligation instead of enqueuing.
  */
-export async function readGithubLiveBehind(opts: {
+async function readGithubLiveBehind(opts: {
   api: GithubLiveBehindApi | undefined;
   owner: string;
   repo: string;
@@ -322,16 +318,12 @@ export async function readGithubLiveBehind(opts: {
       baseBranch
     );
     if (typeof tip !== "string" || !tip.trim()) {
-      log?.(
-        `strict refresh review-green branch tip unreadable for ${owner}/${repo}@${baseBranch}: empty tip`
-      );
+      log?.(`strict refresh review-green branch tip unreadable for ${owner}/${repo}@${baseBranch}: empty tip`);
       return { unknown: true, reason: "branch tip unreadable (empty tip)" };
     }
     liveTip = tip.trim();
   } catch (err) {
-    log?.(
-      `strict refresh review-green branch tip unreadable for ${owner}/${repo}@${baseBranch}: ${errorMessage(err)}`
-    );
+    log?.(`strict refresh review-green branch tip unreadable for ${owner}/${repo}@${baseBranch}: ${errorMessage(err)}`);
     return { unknown: true, reason: `branch tip unreadable (${errorMessage(err)})` };
   }
   const compare = api?.compareCommits;
@@ -965,7 +957,11 @@ export async function shouldEnqueueStrictRefreshOnPush(
       .getBranchHeadSha;
     const compareFn = (
       api as {
-        compareCommits?: (o: string, r: string, b: string) => Promise<{
+        compareCommits?: (
+          o: string,
+          r: string,
+          b: string
+        ) => Promise<{
           totalCommits?: number;
           behindBy?: number;
           behind_by?: number;
@@ -1012,7 +1008,9 @@ export async function shouldEnqueueStrictRefreshOnPush(
                       : undefined;
             if (typeof behind !== "number" || !Number.isFinite(behind)) {
               pushAncestryUnknown = true;
-              log?.(`strict refresh push compare incomplete for ${owner}/${repo}#${pr.number}: behind count unreadable`);
+              log?.(
+                `strict refresh push compare incomplete for ${owner}/${repo}#${pr.number}: behind count unreadable`
+              );
               continue;
             }
             if (behind > 0) filtered.push(pr);
@@ -1666,7 +1664,7 @@ export async function shouldEnqueueStrictRefreshForPR(opts: {
       trigger: { event: "pull_request", sender: opts.sender ?? "pull_request" },
       mergeOnly: true,
       strictRefresh: true,
-      ...((opts.liveBaseSha?.trim() || pr.base?.sha) ? { strictBaseSha: opts.liveBaseSha?.trim() || pr.base.sha } : {}),
+      ...(opts.liveBaseSha?.trim() || pr.base?.sha ? { strictBaseSha: opts.liveBaseSha?.trim() || pr.base.sha } : {}),
     };
   }
   const now = opts.nowMs ?? Date.now();
@@ -1954,9 +1952,7 @@ export async function shouldEnqueueStrictRefreshOnReviewGreen(opts: {
         ...(log ? { log } : {}),
       });
       if ("unknown" in live) {
-        log?.(
-          `strict refresh review-green ancestry unreadable for ${owner}/${repo}#${fresh.number}: ${live.reason}`
-        );
+        log?.(`strict refresh review-green ancestry unreadable for ${owner}/${repo}#${fresh.number}: ${live.reason}`);
         return defer(baseBranch);
       }
       if (!live.behind) {
@@ -2058,12 +2054,17 @@ export async function shouldEnqueueStrictRefreshOnReviewGreen(opts: {
     // admitted head so a current head never earns a write and an unreadable
     // compare fails closed through the durable obligation.
     if (liveBaseSha && !gitea && !opts.reviewLast) {
+      const admittedPrNumber = job.prNumber;
+      const admittedHeadSha = job.headSha;
+      if (typeof admittedPrNumber !== "number" || !admittedHeadSha) {
+        return { job, deferred: false };
+      }
       const admitted = await readGithubLiveBehind({
         api: api as never,
         owner,
         repo,
         baseBranch,
-        headSha: job.headSha,
+        headSha: admittedHeadSha,
         ...(log ? { log } : {}),
       });
       if ("unknown" in admitted) {
@@ -2093,7 +2094,16 @@ export async function shouldEnqueueStrictRefreshOnReviewGreen(opts: {
       if (admitted.liveTip !== liveBaseSha) {
         job = { ...job, strictBaseSha: admitted.liveTip };
         try {
-          await opts.slots?.touch(owner, repo, baseBranch, job.prNumber, job.headSha, admitted.liveTip, now, null);
+          await opts.slots?.touch(
+            owner,
+            repo,
+            baseBranch,
+            admittedPrNumber,
+            admittedHeadSha,
+            admitted.liveTip,
+            now,
+            null
+          );
         } catch {
           // Best-effort: the job already carries the fresh tip.
         }

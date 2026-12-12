@@ -568,7 +568,9 @@ export async function expireStrictRefreshSlotsOnTick(opts: {
         }
         const { jobs, reason: drainReason } =
           keepReason || !repo || !freshTip
-            ? { jobs: [] as Array<Omit<IssueJob, "delivery" | "receivedAt"> & { mergeOnly: true; strictRefresh: true }> }
+            ? {
+                jobs: [] as Array<Omit<IssueJob, "delivery" | "receivedAt"> & { mergeOnly: true; strictRefresh: true }>,
+              }
             : await (async () => {
                 // Review-last opt-in (issue #1100): resolve the
                 // default-branch `.jumi.yml` so the admit-next drain keeps
