@@ -1700,11 +1700,7 @@ export class MemoryReviewJobStore implements ReviewJobStore {
       // synchronize push is the same live-open evidence (stale repair
       // observation or a missed/deduped reopen where the push arrives first),
       // so it clears even when deduped, mirroring `enqueueIssue`.
-      if (
-        isPullReopenAction(job.action) ||
-        job.action === "synchronize" ||
-        job.action === "synchronized"
-      ) {
+      if (isPullReopenAction(job.action) || job.action === "synchronize" || job.action === "synchronized") {
         await handleRecoveryReopenForJobs(this.sits, job.owner, job.repo, job.prNumber).catch(() => undefined);
       }
       const sameKey = this.rows.filter((row) => row.jobKey === key);
@@ -4831,8 +4827,7 @@ export class PgReviewJobStore implements ReviewJobStore {
     // a `synchronize` push (stale closed observation at repair time, or a
     // missed/deduped reopen webhook where the push arrives first) is visible
     // again on both stores.
-    const reopened =
-      isPullReopenAction(job.action) || job.action === "synchronize" || job.action === "synchronized";
+    const reopened = isPullReopenAction(job.action) || job.action === "synchronize" || job.action === "synchronized";
     const waitUntilIso =
       opts?.waitUntilMs != null && opts?.waitMarker != null ? new Date(opts.waitUntilMs).toISOString() : null;
     const waitMarker = opts?.waitUntilMs != null && opts?.waitMarker != null ? opts.waitMarker : null;
