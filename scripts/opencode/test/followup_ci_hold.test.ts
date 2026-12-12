@@ -11,9 +11,9 @@ import type { IssueJob } from "../src/types.ts";
 const HEAD = "a".repeat(40);
 const NOW = 1_700_000_000_000;
 
-type Partial = Omit<IssueJob, "delivery" | "receivedAt">;
+type PartialFollowUp = Omit<IssueJob, "delivery" | "receivedAt">;
 
-function partial(overrides: Partial<Partial> = {}): Partial {
+function partial(overrides: Partial<PartialFollowUp> = {}): PartialFollowUp {
   return {
     owner: "o",
     repo: "r",
