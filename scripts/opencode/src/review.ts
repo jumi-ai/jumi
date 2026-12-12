@@ -2117,7 +2117,7 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
     // on the forge, so no review or fallback POST is made for this effect.
     result = { status: "posted" };
   } else if (!parsed.verdict.incomplete) {
-    let reviewFailed: unknown;
+    let reviewFailed: unknown = undefined;
     try {
       const landed = await postPullReview({
         api: forgeApi,
