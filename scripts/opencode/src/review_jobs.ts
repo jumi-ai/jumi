@@ -86,13 +86,7 @@ import {
   PgSkipLatchStore,
   type SkipLatchStore,
 } from "./skip_latches.ts";
-import {
-  createBunSqlClient,
-  isQueueUnavailable,
-  pgTextArrayLiteral,
-  type SqlClient,
-  wrapSqlError,
-} from "./sql_client.ts";
+import { createBunSqlClient, pgTextArrayLiteral, type SqlClient, wrapSqlError } from "./sql_client.ts";
 import { transferStrictSlotOnEnqueue } from "./strict_refresh_obligation.ts";
 import {
   MemoryStrictRefreshSlotStore,
@@ -1702,10 +1696,10 @@ export class MemoryReviewJobStore implements ReviewJobStore {
       const waitMarker = opts?.waitMarker;
       const wantsWait = waitUntil != null && waitMarker != null;
       // Live-open evidence clears even when deduped, mirroring `enqueueIssue`.
+      // Every clear failure propagates so ingress answers 503 and the forge
+      // retries instead of acking behind a stale suppression.
       if (isRecoveryReopenAction(job.action)) {
-        await handleRecoveryReopenForJobs(this.sits, job.owner, job.repo, job.prNumber).catch((err: unknown) => {
-          if (isQueueUnavailable(err)) throw err;
-        });
+        await handleRecoveryReopenForJobs(this.sits, job.owner, job.repo, job.prNumber);
       }
       const sameKey = this.rows.filter((row) => row.jobKey === key);
       // A follow-up body-only refresh re-queues the same head after a failed
@@ -1822,9 +1816,7 @@ export class MemoryReviewJobStore implements ReviewJobStore {
       // synchronize clearing happens on the webhook path, which checks the
       // payload state.
       if (isRecoveryReopenAction(job.action)) {
-        await handleRecoveryReopenForJobs(this.sits, job.owner, job.repo, job.prNumber).catch((err: unknown) => {
-          if (isQueueUnavailable(err)) throw err;
-        });
+        await handleRecoveryReopenForJobs(this.sits, job.owner, job.repo, job.prNumber);
       }
       return { key, queued: true };
     });
@@ -1836,16 +1828,10 @@ export class MemoryReviewJobStore implements ReviewJobStore {
       // Live-open evidence clears even when deduped or parked behind inflight work.
       // Issues lift suppression on `reopened` only; PRs via isRecoveryReopenAction.
       if (job.prNumber && isRecoveryReopenAction(job.action)) {
-        await handleRecoveryReopenForJobs(this.sits, job.owner, job.repo, job.prNumber).catch((err: unknown) => {
-          if (isQueueUnavailable(err)) throw err;
-        });
+        await handleRecoveryReopenForJobs(this.sits, job.owner, job.repo, job.prNumber);
       }
       if (job.action === "reopened" && Number.isFinite(job.issueNumber) && (job.issueNumber as number) > 0) {
-        await handleRecoveryReopenForJobs(this.sits, job.owner, job.repo, job.issueNumber as number).catch(
-          (err: unknown) => {
-            if (isQueueUnavailable(err)) throw err;
-          }
-        );
+        await handleRecoveryReopenForJobs(this.sits, job.owner, job.repo, job.issueNumber as number);
       }
       const key = workerJobKey(job);
       const kind = workerJobKind(job);
@@ -4833,9 +4819,7 @@ export class PgReviewJobStore implements ReviewJobStore {
     const waitMarker = opts?.waitUntilMs != null && opts?.waitMarker != null ? opts.waitMarker : null;
     const wantsWait = waitUntilIso != null && waitMarker != null;
     if (reopened) {
-      await handleRecoveryReopenForJobs(this.sits, job.owner, job.repo, job.prNumber).catch((err: unknown) => {
-        if (isQueueUnavailable(err)) throw err;
-      });
+      await handleRecoveryReopenForJobs(this.sits, job.owner, job.repo, job.prNumber);
     }
     const result: EnqueueResult = await this.sql.begin(async (tx) => {
       // Recovery tables share this ledger: ensure them on the tx connection
@@ -4969,9 +4953,7 @@ export class PgReviewJobStore implements ReviewJobStore {
     if (result.queued && reopened) {
       // Post-commit so no extra pool slot is held inside the transaction:
       // records the reopen timestamp that discards stale repair reads.
-      await handleRecoveryReopenForJobs(this.sits, job.owner, job.repo, job.prNumber).catch((err: unknown) => {
-        if (isQueueUnavailable(err)) throw err;
-      });
+      await handleRecoveryReopenForJobs(this.sits, job.owner, job.repo, job.prNumber);
     }
     return result;
   }
@@ -4982,16 +4964,10 @@ export class PgReviewJobStore implements ReviewJobStore {
     const kind = workerJobKind(job);
     let followUpSupersededCount = 0;
     if (job.prNumber && isRecoveryReopenAction(job.action)) {
-      await handleRecoveryReopenForJobs(this.sits, job.owner, job.repo, job.prNumber).catch((err: unknown) => {
-        if (isQueueUnavailable(err)) throw err;
-      });
+      await handleRecoveryReopenForJobs(this.sits, job.owner, job.repo, job.prNumber);
     }
     if (job.action === "reopened" && Number.isFinite(job.issueNumber)) {
-      await handleRecoveryReopenForJobs(this.sits, job.owner, job.repo, job.issueNumber as number).catch(
-        (err: unknown) => {
-          if (isQueueUnavailable(err)) throw err;
-        }
-      );
+      await handleRecoveryReopenForJobs(this.sits, job.owner, job.repo, job.issueNumber as number);
     }
     const result = await this.sql.begin(async (tx) => {
       // Recovery tables share this ledger: ensure them on the tx connection

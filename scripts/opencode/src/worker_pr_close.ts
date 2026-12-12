@@ -511,9 +511,7 @@ async function cancelWorkerJobsForPullClosedBestEffort(
         // and the forge retries instead of stranding the open pull.
         try {
           const { handleRecoveryReopen } = await import("./board_recovery_closure.ts");
-          await handleRecoveryReopen(sits as never, owner, repo, prNumber).catch((err: unknown) => {
-            if (isQueueUnavailable(err)) throw err;
-          });
+          await handleRecoveryReopen(sits as never, owner, repo, prNumber);
         } catch (clearErr) {
           if (isQueueUnavailable(clearErr)) throw clearErr;
         }
@@ -702,9 +700,7 @@ export async function settleReviewsForClosedPull(
       // 503 and the forge retries instead of acking 202 behind stale state.
       try {
         const { handleRecoveryReopen } = await import("./board_recovery_closure.ts");
-        await handleRecoveryReopen(sits as never, owner, repo, prNumber).catch((err: unknown) => {
-          if (isQueueUnavailable(err)) throw err;
-        });
+        await handleRecoveryReopen(sits as never, owner, repo, prNumber);
       } catch (err) {
         if (isQueueUnavailable(err)) throw err;
         // Best-effort reopen record only.
