@@ -11,7 +11,7 @@
 
 import { join } from "node:path";
 import { EngineFailedError } from "./engine.ts";
-import { buildPiVerifyEnv, createPiVerifyRunScript, preparePiBuildEnvironment } from "./pi_build_env.ts";
+import { preparePiVerifyChild } from "./pi_build_env.ts";
 import { piSessionToAdapterResult } from "./pi_jobs.ts";
 import { classifyPiProviderOutcome, type PiAdapterResult, type PiProviderOutcome } from "./pi_profiles.ts";
 import type { PiWorkerIntent } from "./pi_worker.ts";
@@ -207,25 +207,15 @@ export async function invokePiWorkerWithVerify(opts: {
   try {
     const piShellHome = join(opts.workdir, ".jumi-tmp", "pi-shell-home");
     const piScratchDir = join(opts.workdir, ".jumi-tmp", "scratch");
-    const piPrepared = await preparePiBuildEnvironment({
+    const piVerify = await preparePiVerifyChild({
       workdir: opts.workdir,
       scratchDir: piScratchDir,
       shellHome: piShellHome,
       logger: opts.log,
     });
-    const piVerifyEnv = buildPiVerifyEnv({
-      scratchDir: piScratchDir,
-      shellHome: piShellHome,
-      buildEnv: piPrepared.buildEnv,
-    });
+    const piVerifyEnv = piVerify.verifyEnv;
     const piVerifyRunScript: RepoVerifyRunScript | undefined =
-      opts.verifyRunScript === undefined
-        ? createPiVerifyRunScript({
-            scratchDir: piScratchDir,
-            buildDirs: piPrepared.buildDirs,
-            ...(piPrepared.seedReadOnlyDir ? { seedReadOnlyDir: piPrepared.seedReadOnlyDir } : {}),
-          })
-        : undefined;
+      opts.verifyRunScript === undefined ? piVerify.runScript : undefined;
     const verified = await runVerifyToPush({
       workdir: opts.workdir,
       verify: opts.activeVerify!,

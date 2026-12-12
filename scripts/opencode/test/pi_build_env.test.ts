@@ -236,6 +236,30 @@ describe("pi build env", () => {
     });
   });
 
+  test("nested seed sibling symlink outside the generation is unsafe and cold", async () => {
+    await withTempDirs(["jumi-pi-seed-", "jumi-pi-evil-", "jumi-pi-work-"], async (seed, evil, workdir) => {
+      await makeSeedFull(seed!);
+      await mkdir(evil!, { recursive: true });
+      await writeFile(join(evil!, "host-secret.txt"), "secret\n");
+      const { symlink, rm } = await import("node:fs/promises");
+      // A deployment seed naturally holds siblings beside `modules-2`; a
+      // smuggled symlink must not enter the read-only grant.
+      await rm(join(seed!, "caches", "transforms"), { recursive: true, force: true });
+      await symlink(evil!, join(seed!, "caches", "transforms")).catch(() => undefined);
+      const layout = piBuildLayoutForWorkdir(workdir!);
+      await ensurePiBuildDirs(layout);
+      const logs: string[] = [];
+      const result = await preparePiGradleSeed(layout.gradleHome, {
+        seedHome: seed!,
+        logger: (m) => logs.push(m),
+      });
+      expect(result.seedEnv).toEqual({});
+      expect(result.seedReadOnlyDir).toBeUndefined();
+      expect(logs).toHaveLength(1);
+      expect(logs[0]).toMatch(/outside|unavailable/);
+    });
+  });
+
   test("tool shell confinement: build dirs allowed, seed and outside denied; reads confined", async () => {
     await withTempDirs(["jumi-pi-work-", "jumi-pi-seed-"], async (workdir, seed) => {
       await makeSeedFull(seed!);

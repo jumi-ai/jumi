@@ -14,7 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createAgentSession, SessionManager } from "@earendil-works/pi-coding-agent";
 import { EngineFailedError } from "./engine.ts";
-import { preparePiBuildEnvironment } from "./pi_build_env.ts";
+import { preparePiWorkerShellBuild } from "./pi_build_env.ts";
 import {
   collectPiCodemodeCalls,
   findCodemodeEscape,
@@ -91,15 +91,16 @@ export async function startPiWorkerSession(opts: PiWorkerAttemptOptions): Promis
   let piBuildReadOnlyExtra: readonly string[] = [];
   let piBuildDirs: string[] = [];
   if (opts.shellEnv === undefined) {
-    const prepared = await preparePiBuildEnvironment({
+    const built = await preparePiWorkerShellBuild({
       workdir: opts.workdir,
       scratchDir,
       shellHome,
+      baseEnv: sessionEnv,
       logger,
     });
-    sessionEnv = { ...sessionEnv, ...prepared.buildEnv };
-    piBuildDirs = prepared.buildDirs;
-    if (prepared.seedReadOnlyDir) piBuildReadOnlyExtra = [prepared.seedReadOnlyDir];
+    sessionEnv = built.sessionEnv;
+    piBuildDirs = built.buildDirs;
+    piBuildReadOnlyExtra = built.readOnlyExtra;
   }
   const violations = findReviewEnvViolations(sessionEnv);
   if (violations.length > 0) {

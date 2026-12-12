@@ -51,7 +51,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { EngineFailedError } from "./engine.ts";
-import { preparePiBuildEnvironment } from "./pi_build_env.ts";
+import { preparePiWorkerShellBuild } from "./pi_build_env.ts";
 import {
   collectPiCodemodeCalls,
   createTrustedPiLoaderWithCodemode,
@@ -1205,15 +1205,16 @@ export async function runPiWorkerAttempt(opts: PiWorkerAttemptOptions): Promise<
   let piBuildReadOnlyExtra: readonly string[] = [];
   let piBuildDirs: string[] = [];
   if (opts.shellEnv === undefined) {
-    const prepared = await preparePiBuildEnvironment({
+    const built = await preparePiWorkerShellBuild({
       workdir: opts.workdir,
       scratchDir,
       shellHome,
+      baseEnv: sessionEnv,
       logger: log,
     });
-    sessionEnv = { ...sessionEnv, ...prepared.buildEnv };
-    piBuildDirs = prepared.buildDirs;
-    if (prepared.seedReadOnlyDir) piBuildReadOnlyExtra = [prepared.seedReadOnlyDir];
+    sessionEnv = built.sessionEnv;
+    piBuildDirs = built.buildDirs;
+    piBuildReadOnlyExtra = built.readOnlyExtra;
   }
   const violations = findReviewEnvViolations(sessionEnv);
   if (violations.length > 0) {

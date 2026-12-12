@@ -143,6 +143,44 @@ async function pathStaysInsideGeneration(path: string, canonical: string): Promi
   }
 }
 
+async function seedPathExists(path: string): Promise<boolean> {
+  try {
+    await lstat(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether every entry under `root` stays inside the selected `canonical`
+ * generation. The read-only grant covers the whole `caches/` tree (Gradle
+ * expects `modules-2` under it) and the wrapper copy reads
+ * `wrapper/dists/`, so a nested sibling symlink such as
+ * `caches/transforms -> /etc` must refuse the seed even when `modules-2`
+ * itself is valid.
+ */
+async function seedTreeStaysInsideGeneration(root: string, canonical: string): Promise<boolean> {
+  let entries: string[];
+  try {
+    entries = await readdir(root);
+  } catch {
+    return true;
+  }
+  for (const entry of entries) {
+    const full = join(root, entry);
+    if (!(await pathStaysInsideGeneration(full, canonical))) return false;
+    let entryStat: Awaited<ReturnType<typeof lstat>> | undefined;
+    try {
+      entryStat = await lstat(full);
+    } catch {
+      continue;
+    }
+    if (entryStat.isDirectory() && !(await seedTreeStaysInsideGeneration(full, canonical))) return false;
+  }
+  return true;
+}
+
 /**
  * Resolve the deployment seed for a Pi job and copy wrapper dists into the
  * job-private Gradle home.
@@ -201,6 +239,17 @@ export async function preparePiGradleSeed(
   }
   const hasWrapper = await isDirectory(wrapperSrc);
   const hasDeps = (await isDirectory(modulesDir)) && (await pathStaysInsideGeneration(modulesDir, canonical));
+  // The grant covers the whole `caches/` tree and the copy reads the whole
+  // `wrapper/dists/` tree, so every nested entry must stay inside the
+  // generation before either is used.
+  if (hasWrapper && !(await seedTreeStaysInsideGeneration(wrapperSrc, canonical))) {
+    log?.(`gradle seed unavailable: ${trimmed} resolves outside the seed generation, continuing without cache`);
+    return { seedEnv: {} };
+  }
+  if ((hasDeps || (await seedPathExists(cachesDir))) && !(await seedTreeStaysInsideGeneration(cachesDir, canonical))) {
+    log?.(`gradle seed unavailable: ${trimmed} resolves outside the seed generation, continuing without cache`);
+    return { seedEnv: {} };
+  }
   if (!hasWrapper && !hasDeps) {
     log?.(
       `gradle seed has neither wrapper dists nor dependency cache: ${modulesDir} missing, continuing without cache`
@@ -341,5 +390,84 @@ export async function preparePiBuildEnvironment(opts: {
     buildEnv: { ...additions, ...seed.seedEnv },
     ...(seed.seedReadOnlyDir ? { seedReadOnlyDir: seed.seedReadOnlyDir } : {}),
     buildDirs: piBuildReadWriteDirs(opts.workdir),
+  };
+}
+
+/** Merged tool-shell inputs shared by the Pi worker callers. */
+export interface PiWorkerShellBuild {
+  sessionEnv: Record<string, string>;
+  buildDirs: string[];
+  readOnlyExtra: readonly string[];
+}
+
+/**
+ * Shared prepare-then-merge for Pi tool shells (implement, follow-up and
+ * conflict): run the job-private build preparation once and merge it over
+ * the scrubbed base env. `pi_worker.ts` and `pi_worker_session.ts` share
+ * this so a new build dir or seed input is added in one place.
+ */
+export async function preparePiWorkerShellBuild(opts: {
+  workdir: string;
+  scratchDir: string;
+  shellHome: string;
+  baseEnv: Record<string, string>;
+  basePath?: string;
+  seedHome?: string;
+  logger?: (message: string) => void;
+}): Promise<PiWorkerShellBuild> {
+  const prepared = await preparePiBuildEnvironment({
+    workdir: opts.workdir,
+    scratchDir: opts.scratchDir,
+    shellHome: opts.shellHome,
+    ...(opts.basePath !== undefined ? { basePath: opts.basePath } : {}),
+    ...(opts.seedHome !== undefined ? { seedHome: opts.seedHome } : {}),
+    ...(opts.logger ? { logger: opts.logger } : {}),
+  });
+  return {
+    sessionEnv: { ...opts.baseEnv, ...prepared.buildEnv },
+    buildDirs: prepared.buildDirs,
+    readOnlyExtra: prepared.seedReadOnlyDir ? [prepared.seedReadOnlyDir] : [],
+  };
+}
+
+/** Prepared pre-push verify child sharing the shell build state. */
+export interface PiVerifyChildBuild {
+  verifyEnv: Record<string, string>;
+  buildDirs: string[];
+  runScript: RepoVerifyRunScript;
+}
+
+/**
+ * Shared preparation for an eligible Pi pre-push verify child: same
+ * job-private build env, seed and cache choices as the tool shell, plus
+ * the sandboxed verify runner. Shares `preparePiBuildEnvironment` with the
+ * tool-shell helper above so shell and child never diverge.
+ */
+export async function preparePiVerifyChild(opts: {
+  workdir: string;
+  scratchDir: string;
+  shellHome: string;
+  seedHome?: string;
+  logger?: (message: string) => void;
+}): Promise<PiVerifyChildBuild> {
+  const prepared = await preparePiBuildEnvironment({
+    workdir: opts.workdir,
+    scratchDir: opts.scratchDir,
+    shellHome: opts.shellHome,
+    ...(opts.seedHome !== undefined ? { seedHome: opts.seedHome } : {}),
+    ...(opts.logger ? { logger: opts.logger } : {}),
+  });
+  return {
+    verifyEnv: buildPiVerifyEnv({
+      scratchDir: opts.scratchDir,
+      shellHome: opts.shellHome,
+      buildEnv: prepared.buildEnv,
+    }),
+    buildDirs: prepared.buildDirs,
+    runScript: createPiVerifyRunScript({
+      scratchDir: opts.scratchDir,
+      buildDirs: prepared.buildDirs,
+      ...(prepared.seedReadOnlyDir ? { seedReadOnlyDir: prepared.seedReadOnlyDir } : {}),
+    }),
   };
 }
