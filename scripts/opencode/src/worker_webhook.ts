@@ -1,5 +1,5 @@
 import { automergeAdmissionFor, isAutomergeAdmissionError } from "./automerge_admission.ts";
-import { handleRecoveryReopen, maybeMarkIssueClosed } from "./board_recovery_closure.ts";
+import { handleRecoveryReopen, isRecoveryPullReopen, maybeMarkIssueClosed } from "./board_recovery_closure.ts";
 import { deleteCheckpointForIssueViaForge } from "./checkpoint.ts";
 import {
   parseWorkflowJobPayload,
@@ -591,12 +591,9 @@ export async function handleWorkerWebhookEvent(
     ) {
       try {
         const payload = parsePullRequestPayload(rawBody);
-        const isReopenClear =
-          payload.action === "opened" ||
-          payload.action === "reopened" ||
-          payload.action === "ready_for_review" ||
-          ((payload.action === "synchronize" || payload.action === "synchronized") &&
-            payload.pull_request.state === "open");
+        // One reopen rule for both forges: `synchronize` clears only when
+        // the payload says open; nothing else lifts suppression.
+        const isReopenClear = isRecoveryPullReopen(payload.action, payload.pull_request.state);
         if (isReopenClear) {
           const [reopenOwner, reopenRepo] = payload.repository.full_name.split("/");
           if (reopenOwner && reopenRepo) {
