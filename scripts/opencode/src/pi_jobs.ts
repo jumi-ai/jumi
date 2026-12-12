@@ -124,6 +124,7 @@ import {
 } from "./pi_pr_body.ts";
 import { handlePiRedCiNoChanges } from "./pi_red_ci.ts";
 import { runPiReviewAttempt } from "./pi_review.ts";
+import { tryPublishPiCarry } from "./pi_review_carry.ts";
 import { loadPiReviewBaseInstructions } from "./pi_review_instructions.ts";
 import {
   appendPiVerifyNote,
@@ -708,6 +709,37 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
       });
     }
     const files = await opts.api.getPRFiles(opts.owner, opts.repo, opts.prNumber);
+    const publishedCarry = await tryPublishPiCarry({
+      api: opts.api,
+      owner: opts.owner,
+      repo: opts.repo,
+      prNumber: opts.prNumber,
+      headSha: opts.headSha,
+      targetBranch: pr.base.ref,
+      targetTipSha: pr.base.sha,
+      pullFiles: files,
+      workspace,
+      ci: {
+        hasChecks: (ciChecks?.length ?? 0) > 0,
+        hasFailed: headFailedCheckNames.length > 0,
+        hasNoCiNote: noCiNote !== undefined,
+        hasEscalationBypass: escalationBypassCheck !== undefined,
+      },
+      botUsername: opts.config.botUsername,
+      giteaUrl: opts.config.giteaUrl,
+      ...(opts.webhookSecret ? { webhookSecret: opts.webhookSecret } : {}),
+      ...(opts.forgeIdentity ? { forgeIdentity: opts.forgeIdentity } : {}),
+      ...(opts.config.blockingQuestionAuthors ? { blockingQuestionAuthors: opts.config.blockingQuestionAuthors } : {}),
+      ...(opts.config.automergeRepos ? { automergeRepos: opts.config.automergeRepos } : {}),
+      ...(opts.config.trustedSenderLogins ? { trustedSenderLogins: opts.config.trustedSenderLogins } : {}),
+      ...(ciChecks ? { ciChecks } : {}),
+      ...(ciPendingOptional && ciPendingOptional.length > 0 ? { ciPendingOptional } : {}),
+      ...(opts.forgeKind ? { forgeKind: opts.forgeKind } : {}),
+      home: opts.config.home,
+      persistMarkdown: (markdown) => persistPi({ kind: "markdown", markdown }),
+      log,
+    });
+    if (publishedCarry) return publishedCarry;
     const { runGit } = await import("./workspace.ts");
     const piGitEnv: Record<string, string | undefined> = {
       PATH: process.env.PATH,
