@@ -16,7 +16,7 @@ import type { GiteaPushPayload, IssueJob } from "./types.ts";
 import { errorMessage } from "./util/error.ts";
 import { isObjectLike } from "./util/object.ts";
 import type { WebhookPolicy } from "./webhook.ts";
-import { assertRepositoryPolicy } from "./webhook.ts";
+import { assertRepositoryPolicy, isSameRepoHead, isSameRepoOnlyPolicy } from "./webhook.ts";
 
 export type PushWebhookPolicy = WebhookPolicy &
   PickupPolicy & {
@@ -151,6 +151,7 @@ export async function shouldEnqueuePushConflicts(
   }
 
   for (const pr of pulls) {
+    if (isSameRepoOnlyPolicy(policy) && !isSameRepoHead(pr.head?.repo?.full_name, owner, repo)) continue;
     if (isAssignedForeignPR(pr, owner, repo, policy.botUsername, policy)) {
       const { left, viaAuthor } = await leftToAuthor(pr);
       if (left) {

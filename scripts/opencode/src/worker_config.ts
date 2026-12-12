@@ -27,6 +27,10 @@ export interface WorkerConfig {
   webhookAuthToken?: string;
   allowedOrgs: string[];
   allowedRepos: string[];
+  /** Optional deployment-owned exact owner/repo deny list (`GITEA_DENIED_REPOS`). Empty is the default. */
+  deniedRepos: string[];
+  /** Opt-in same-repo-only PR policy (`GITEA_SAME_REPO_ONLY` or `JUMI_SAME_REPO_ONLY`). Unset is false. */
+  sameRepoOnly: boolean;
   githubAppId?: string;
   githubAppPrivateKey?: string;
   githubAppInstallationId?: string;
@@ -202,6 +206,9 @@ export function loadWorkerConfig(env: Env = process.env, opts: { requireWebhookS
   // Mounted Sol bearer file (`src/pi_sol.ts`): must mount outside the Pi shell
   // sandbox readable roots. Read here so the contract gate sees the key.
   void optionalEnv(resolved, "CHATGPT_OSS_ACCESS_FILE");
+  void csvEnv(resolved, "GITEA_DENIED_REPOS");
+  void optionalEnv(resolved, "GITEA_SAME_REPO_ONLY");
+  void optionalEnv(resolved, "JUMI_SAME_REPO_ONLY");
   const opencodeTimeoutMs = intEnv(resolved, "OPENCODE_TIMEOUT_MS", 4 * 60 * 60 * 1000);
   const followupTimeoutMs = intEnv(resolved, "FOLLOWUP_TIMEOUT_MS", 60 * 60 * 1000);
   const conflictTimeoutMs = intEnv(resolved, "CONFLICT_TIMEOUT_MS", 60 * 60 * 1000);

@@ -34,6 +34,13 @@ import { resolveExhaustedFollowUpHoldOrThrow } from "./exhausted_hold.ts";
 import { webhookWakeDeliveryFallback } from "./followup_wake_causes.ts";
 import { createForge, type Forge, type Tracker } from "./forge.ts";
 import { forgeCapabilities } from "./forge_capabilities.ts";
+import {
+  decideServerPayloadAdmission,
+  decideServerPreAdmission,
+  isSameRepoOnlyPolicy,
+  mapServerAdmission,
+  webhookPolicyFor,
+} from "./gitea_admission.ts";
 import { upsertWorkerComment } from "./gitea_issues.ts";
 import {
   decideGithubRateLimitRetry,
@@ -548,10 +555,34 @@ export function createFetchHandler(config: ServiceConfig, deps: FetchHandlerDeps
         }
         return response;
       };
+      {
+        const admission = await decideServerPreAdmission(
+          rawBody,
+          config.deniedRepos ?? [],
+          isSameRepoOnlyPolicy(config),
+          deps.worker?.api,
+          isQueueUnavailable
+        );
+        const response = mapServerAdmission(admission, { logger, json, markDurable });
+        if (response) return response;
+      }
       const reviewAction = event === "pull_request" ? peekWebhookAction(rawBody) : undefined;
       if (event === "pull_request" && (!deps.worker || isReviewWebhookAction(reviewAction))) {
         try {
           const payload = parsePullRequestPayload(rawBody);
+          {
+            const admission = await decideServerPayloadAdmission(
+              payload.repository.full_name,
+              payload.pull_request.head?.repo?.full_name,
+              payload.pull_request.number,
+              config.deniedRepos ?? [],
+              isSameRepoOnlyPolicy(config),
+              deps.worker?.api,
+              isQueueUnavailable
+            );
+            const response = mapServerAdmission(admission, { logger, json, markDurable });
+            if (response) return response;
+          }
           if (payload.action === "closed" || payload.action === "merged") {
             // Review-only mode has no worker handler to record the close:
             // mark it here so the board hides the requeue row, and settle
@@ -622,15 +653,7 @@ export function createFetchHandler(config: ServiceConfig, deps: FetchHandlerDeps
             if (isOwnerFileUnreadableError(err)) throw err;
             reviewDrafts = false;
           }
-          const validation = validateWebhookPayload(
-            payload,
-            {
-              giteaUrl: config.giteaUrl,
-              allowedOrgs: config.allowedOrgs,
-              allowedRepos: config.allowedRepos,
-            },
-            { reviewDrafts }
-          );
+          const validation = validateWebhookPayload(payload, webhookPolicyFor(config), { reviewDrafts });
           if ("skip" in validation) {
             logger(`skipped ${validation.skip}`);
             return markDurable(json(202, { skipped: validation.skip }));
@@ -708,6 +731,8 @@ export function createFetchHandler(config: ServiceConfig, deps: FetchHandlerDeps
                       giteaUrl: config.giteaUrl,
                       allowedOrgs: config.allowedOrgs,
                       allowedRepos: config.allowedRepos,
+                      deniedRepos: config.deniedRepos ?? [],
+                      sameRepoOnly: (config as unknown as { sameRepoOnly?: boolean }).sameRepoOnly ?? false,
                       botUsername: config.botUsername,
                       ignoreConflictsLabel: config.ignoreConflictsLabel,
                       forgeKind: config.forge,
@@ -910,6 +935,8 @@ export function createFetchHandler(config: ServiceConfig, deps: FetchHandlerDeps
               giteaUrl: config.giteaUrl,
               allowedOrgs: config.allowedOrgs,
               allowedRepos: config.allowedRepos,
+              deniedRepos: config.deniedRepos ?? [],
+              sameRepoOnly: (config as unknown as { sameRepoOnly?: boolean }).sameRepoOnly ?? false,
               botUsername: config.botUsername,
               followupIgnoreLogins: config.followupIgnoreLogins,
               trustedSenderLogins: config.trustedSenderLogins,
@@ -1063,6 +1090,8 @@ export async function reclaimExpiredJobs(
         giteaUrl: config.giteaUrl,
         allowedOrgs: config.allowedOrgs,
         allowedRepos: config.allowedRepos,
+        deniedRepos: config.deniedRepos ?? [],
+        sameRepoOnly: (config as unknown as { sameRepoOnly?: boolean }).sameRepoOnly ?? false,
         botUsername: config.botUsername,
         ignoreConflictsLabel: config.ignoreConflictsLabel,
         forgeKind: config.forge,
