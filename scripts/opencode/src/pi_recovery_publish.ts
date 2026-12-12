@@ -11,17 +11,18 @@ import { publishReviewResult } from "./review.ts";
 import type { ReviewJobRecord, ReviewJobStore } from "./review_jobs.ts";
 import { errorMessage } from "./util/error.ts";
 
-function isTerminalState(state: string): boolean {
-  return state === "succeeded" || state === "skipped" || state === "failed" || state === "cancelled";
-}
-
 /**
  * Publish a durable Pi review outcome idempotently.
  *
  * - Verifies current ownership (when a store is available) and the exact PR
- *   head before any forge write. A terminal row returns without writes;
- *   a superseded owner, cancel, moved head, or unreadable head throws so
- *   the caller withholds writes/handoff and uses bounded recovery.
+ *   head before any forge write. A cancelled, failed, or skipped row throws
+ *   so the caller withholds writes/handoff and uses bounded recovery (never
+ *   reported as posted/success, never starting follow-up work). An already
+ *   succeeded row reports posted only after the attributable verdict and
+ *   status are both confirmed on the forge; otherwise it throws instead of
+ *   claiming success or writing. A superseded owner, cancel, moved head,
+ *   or unreadable head throws so the caller withholds writes/handoff and
+ *   uses bounded recovery.
  * - Reads the attributable top-level verdict (review or fallback comment)
  *   and verdict status. Inconclusive reads throw: no blind POST, no
  *   successful settlement, no worker handoff.
@@ -49,10 +50,49 @@ export async function publishPiPersistedReview(
       logger(`pi recovery ownership unreadable for row ${row.id}: ${errorMessage(err)}`);
       throw new Error(`pi recovery withholds writes for row ${row.id}: ownership unreadable`);
     }
-    if (fresh && isTerminalState(fresh.state)) {
-      // Repeating recovery after completion adds nothing: no further POSTs.
-      logger(`pi recovery row ${row.id} already ${fresh.state}: no further writes`);
-      return { status: "posted" };
+    if (fresh && (fresh.state === "failed" || fresh.state === "cancelled" || fresh.state === "skipped")) {
+      // A concurrently cancelled/failed/skipped row never reports success:
+      // withhold writes/handoff so the caller uses bounded recovery and
+      // never maps this to `succeeded` or starts follow-up work.
+      const message = `pi recovery withholds writes for row ${row.id}: row is ${fresh.state}`;
+      logger(message);
+      throw new Error(message);
+    }
+    if (fresh && fresh.state === "succeeded") {
+      // Repeating recovery after completion adds nothing, but only when
+      // both attributable effects are confirmed on the forge. The lease is
+      // already released, so ownership cannot be asserted here; confirm the
+      // exact head and both effects instead of blindly reporting success.
+      try {
+        await assertPiRecoveryHead(api, row);
+      } catch (err) {
+        logger(errorMessage(err));
+        throw err;
+      }
+      let done: Awaited<ReturnType<typeof readPiRecoveryAttribution>>;
+      try {
+        done = await readPiRecoveryAttribution({
+          api,
+          owner: row.owner,
+          repo: row.repo,
+          prNumber: row.prNumber,
+          headSha: row.headSha,
+          botUsername: config.botUsername,
+          runner: row.resultRunner ?? null,
+          markdown,
+        });
+      } catch (err) {
+        logger(errorMessage(err));
+        throw err;
+      }
+      if (done.verdict !== undefined && done.status !== undefined) {
+        logger(`pi recovery row ${row.id} already succeeded: no further writes`);
+        return { status: "posted" };
+      }
+      const message =
+        `pi recovery withholds writes for row ${row.id}: row is succeeded without both attributable effects`;
+      logger(message);
+      throw new Error(message);
     }
     try {
       await assertPiRecoveryOwnership(store, row);
