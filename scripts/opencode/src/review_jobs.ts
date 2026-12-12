@@ -1808,8 +1808,15 @@ export class MemoryReviewJobStore implements ReviewJobStore {
         updatedAt: now,
       });
       await this.sits.clear(job.owner, job.repo, job.prNumber);
-      await this.sits.clearPullClosed?.(job.owner, job.repo, job.prNumber);
-      await handleRecoveryReopenForJobs(this.sits, job.owner, job.repo, job.prNumber).catch(() => undefined);
+      // Only reopen actions lift board closure suppression: a synchronize
+      // push also arrives for closed pulls, so a freshly queued synchronize
+      // for a closed PR must not unhide its recovery card. Open-state
+      // synchronize clearing happens on the webhook path, which checks the
+      // payload state.
+      if (isRecoveryReopenAction(job.action)) {
+        await this.sits.clearPullClosed?.(job.owner, job.repo, job.prNumber);
+        await handleRecoveryReopenForJobs(this.sits, job.owner, job.repo, job.prNumber).catch(() => undefined);
+      }
       return { key, queued: true };
     });
   }
@@ -4941,11 +4948,15 @@ export class PgReviewJobStore implements ReviewJobStore {
         [job.owner, job.repo, job.prNumber, key, prUpdatedAt, REVIEW_KIND]
       );
       await this.clearSitTx(tx, job.owner, job.repo, job.prNumber);
-      // Fresh queued review is live-open evidence for its own PR.
-      await clearRecoveryClosedTx(tx, job.owner, job.repo, job.prNumber);
+      // Only reopen actions lift board closure suppression: a synchronize
+      // push also arrives for closed pulls, so a freshly queued synchronize
+      // for a closed PR must not unhide its recovery card. Open-state
+      // synchronize clearing happens on the webhook path, which checks the
+      // payload state.
+      if (reopened) await clearRecoveryClosedTx(tx, job.owner, job.repo, job.prNumber);
       return { key, queued: true };
     });
-    if (result.queued) {
+    if (result.queued && reopened) {
       // Post-commit so no extra pool slot is held inside the transaction:
       // records the reopen timestamp that discards stale repair reads.
       await handleRecoveryReopenForJobs(this.sits, job.owner, job.repo, job.prNumber).catch(() => undefined);

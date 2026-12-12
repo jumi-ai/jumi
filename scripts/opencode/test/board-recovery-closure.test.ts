@@ -70,4 +70,31 @@ describe("recovery closure repair snapshot", () => {
     expect(isRecoveryReopenAction("closed")).toBe(false);
     expect(isRecoveryReopenAction(undefined)).toBe(false);
   });
+
+  test("enqueueing synchronize keeps a closed pull suppressed, reopen lifts it", async () => {
+    const { MemoryReviewJobStore } = await import("../src/review_jobs.ts");
+    const store = new MemoryReviewJobStore();
+    await store.sits.markPullClosed("o", "r", 5);
+    expect(await isBoardCandidateClosed(store.sits, undefined, "o", "r", 5)).toBe(true);
+    await store.enqueue({
+      delivery: "sync-closed",
+      owner: "o",
+      repo: "r",
+      prNumber: 5,
+      action: "synchronize",
+      headSha: "aaa",
+      receivedAt: new Date().toISOString(),
+    });
+    expect(await isBoardCandidateClosed(store.sits, undefined, "o", "r", 5)).toBe(true);
+    await store.enqueue({
+      delivery: "reopen-5",
+      owner: "o",
+      repo: "r",
+      prNumber: 5,
+      action: "reopened",
+      headSha: "bbb",
+      receivedAt: new Date().toISOString(),
+    });
+    expect(await isBoardCandidateClosed(store.sits, undefined, "o", "r", 5)).toBe(false);
+  });
 });
