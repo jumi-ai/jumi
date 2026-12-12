@@ -952,6 +952,22 @@ export async function publishPersistedJob(
   logger: (message: string) => void = log,
   store?: ReviewJobStore
 ): Promise<ReviewResult> {
+  // Pi Gitea idempotent recovery (jumi#1218): reuse the durable outcome and
+  // publish only the effects still missing. Legacy/GitHub rows keep the
+  // existing blind-republish path untouched.
+  try {
+    const { isPiGiteaRecoveryRow } = await import("./pi_review_recovery.ts");
+    if (isPiGiteaRecoveryRow(row, config.forge)) {
+      const { publishPiPersistedReview } = await import("./pi_recovery_publish.ts");
+      return await publishPiPersistedReview(api, config, row, logger, store);
+    }
+  } catch (err) {
+    // The recovery gate itself must never bypass the durable path: when the
+    // Pi recovery module cannot even load, fall through to the existing
+    // blind path only for non-Pi rows. Pi rows withhold writes instead.
+    const isPiRow = (row as { harnessMode?: unknown }).harnessMode === "pi";
+    if (isPiRow && (config.forge ?? "gitea") !== "github" && row.resultMarkdown) throw err;
+  }
   // Saved-outcome recovery lives in `server_recovery.ts` (ratchet).
   const { resolveSavedOutcomeAdvisoryInputs } = await import("./server_recovery.ts");
   const advisory = await resolveSavedOutcomeAdvisoryInputs(api, row, config.botUsername);
