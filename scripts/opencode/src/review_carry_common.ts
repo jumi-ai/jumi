@@ -3,12 +3,12 @@ import type { Comment, InlineComment, PullReview } from "./ports.ts";
 import { type ResolvedReviewFacts, type ReviewTrustCtx, resolveReviewFacts } from "./review_facts.ts";
 import type { GitRunner } from "./workspace.ts";
 
-export const REVIEW_CARRY_MARKER = "Carried forward from";
+const REVIEW_CARRY_MARKER = "Carried forward from";
 
-export const CARRY_FROM_RE = /Carried forward from\s+`([0-9a-fA-F]{7,40})`/i;
+const CARRY_FROM_RE = /Carried forward from\s+`([0-9a-fA-F]{7,40})`/i;
 
 /** Parse the source SHA a carried review names, if any. */
-export function parseCarrySourceSha(body: string): string | undefined {
+function parseCarrySourceSha(body: string): string | undefined {
   const match = CARRY_FROM_RE.exec(body ?? "");
   return match?.[1];
 }
