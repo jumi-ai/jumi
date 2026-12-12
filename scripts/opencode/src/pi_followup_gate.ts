@@ -1,4 +1,4 @@
-import { recordCiHandled } from "./ci.ts";
+import { CI_PENDING_REASON, recordCiHandled } from "./ci.ts";
 import {
   commitMatchesHead,
   type FollowUpItems,
@@ -143,6 +143,20 @@ function piFollowUpWorkForSnapshot(
   }
 
   const ciLookupUnknown = Boolean(snapshot.ci.lookupFailed);
+  // Pending CI is not settled-green: with no feedback work the follow-up
+  // waits for the sibling check wake instead of completing as a no-op.
+  // Mirrors the legacy `decide` `ci-pending` branch (`hold: skipped`) and
+  // `reviewSkipReasonForCi`, so the skip reason stays `isCiWaitSkipReason`
+  // and the workflow wake is preserved. Feedback work still runs while CI
+  // is pending. `wait=none` never waits, matching the review path.
+  if (!feedbackWork && snapshot.ci.pending && snapshot.ciGateWait !== "none") {
+    return {
+      hasWork: false,
+      hasFeedbackWork: feedbackWork,
+      hasCiWork: false,
+      reason: CI_PENDING_REASON,
+    };
+  }
   // A thrown forge list hides checks: rows from the calls that worked are
   // not a green bill. Keep the lookup error distinct from an empty list so
   // a transient list failure never reads as settled-green and silently
