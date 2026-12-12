@@ -19,7 +19,7 @@
  * Repair affects board visibility only.
  */
 
-import { isQueueUnavailable } from "./sql_client.ts";
+import { isQueueUnavailable, QueueUnavailableError } from "./sql_client.ts";
 
 interface RecoveryForgePR {
   number?: unknown;
@@ -141,7 +141,7 @@ export async function ensureRecoveryTables(sql: {
   }
 }
 
-/** Record a reopen for one object and drop its repair suppression. Propagates queue-unavailable so ingress can answer 503 and the forge retries; other ledger failures stay best-effort. */
+/** Record a reopen for one object and drop its repair suppression. Every ledger failure surfaces as queue-unavailable so ingress answers 503 and the forge retries instead of acking 202 behind a stale suppression. */
 async function recordRecoveryReopen(
   sits: unknown,
   owner: string,
@@ -189,9 +189,10 @@ async function recordRecoveryReopen(
   } catch (err) {
     // A ledger outage must fail closed so the caller answers 503 and the
     // forge retries; acking 202 would strand the open object behind a stale
-    // suppression. Other unreadable results stay best-effort.
-    if (isQueueUnavailable(err)) throw err;
-    // Best-effort: board treats unreadable ledger as not suppressed.
+    // suppression. The production client already wraps SQL failures; wrap
+    // anything else (test fakes, foreign clients) the same way so every
+    // ingress path maps a failed clear to 503.
+    throw isQueueUnavailable(err) ? err : new QueueUnavailableError(err);
   }
   try {
     await sql.unsafe(
@@ -199,8 +200,7 @@ async function recordRecoveryReopen(
       [owner, repo, n]
     );
   } catch (err) {
-    if (isQueueUnavailable(err)) throw err;
-    // Best-effort.
+    throw isQueueUnavailable(err) ? err : new QueueUnavailableError(err);
   }
 }
 
@@ -827,7 +827,7 @@ export async function clearRecoveryClosedTx(
   );
 }
 
-/** Reopen for an issue or an unmerged PR: lift board suppression, including repair. Propagates queue-unavailable so ingress answers 503 and the forge retries; other failures stay best-effort. */
+/** Reopen for an issue or an unmerged PR: the one shared helper that clears the legacy closed marker and the repair suppression together. Every clear failure surfaces as queue-unavailable so ingress answers 503 and the forge retries; the delivery stays unmarked instead of acking 202 behind a stale suppression. */
 export async function handleRecoveryReopen(sits: unknown, owner: string, repo: string, number: number): Promise<void> {
   const n = validCoords(owner, repo, number);
   if (n === undefined) return;
@@ -836,15 +836,9 @@ export async function handleRecoveryReopen(sits: unknown, owner: string, repo: s
       sits as { clearPullClosed?: (o: string, r: string, num: number) => Promise<unknown> } | null | undefined
     )?.clearPullClosed?.(owner, repo, n);
   } catch (err) {
-    if (isQueueUnavailable(err)) throw err;
-    // Best-effort otherwise: the reopen timestamp below still discards stale repairs.
+    throw isQueueUnavailable(err) ? err : new QueueUnavailableError(err);
   }
-  try {
-    await recordRecoveryReopen(sits, owner, repo, n);
-  } catch (err) {
-    if (isQueueUnavailable(err)) throw err;
-    // Best-effort otherwise.
-  }
+  await recordRecoveryReopen(sits, owner, repo, n);
 }
 
 /** Open-state-gated pull reopen: `synchronize` clears only when the payload says open. */
@@ -853,16 +847,11 @@ export function isRecoveryPullReopen(action: string | undefined, state: string |
   return (action === "synchronize" || action === "synchronized") && state === "open";
 }
 
-/** Webhook reopen: split `owner/repo` and lift suppression. Swallows malformed payloads and non-ledger failures; propagates queue-unavailable so ingress answers 503 and the forge retries. */
+/** Webhook reopen: split `owner/repo` and lift suppression through the shared helper. Malformed coordinates are ignored; every clear failure propagates as queue-unavailable so ingress answers 503 and the forge retries. */
 export async function clearRecoveryReopenBestEffort(sits: unknown, fullName: string, number: number): Promise<void> {
-  try {
-    const [owner, repo] = String(fullName ?? "").split("/");
-    if (!owner || !repo) return;
-    await handleRecoveryReopen(sits, owner, repo, number);
-  } catch (err) {
-    if (isQueueUnavailable(err)) throw err;
-    // Best-effort marker clear only.
-  }
+  const [owner, repo] = String(fullName ?? "").split("/");
+  if (!owner || !repo) return;
+  await handleRecoveryReopen(sits, owner, repo, number);
 }
 
 /** Best-effort webhook close: split `owner/repo` and record closure. Never throws. */

@@ -127,9 +127,10 @@ describe("recovery closure repair snapshot", () => {
     await expect(handleRecoveryReopen(outage, "o", "r", 6)).rejects.toBeInstanceOf(QueueUnavailableError);
   });
 
-  test("reopen clear stays best-effort for non-ledger failures", async () => {
-    // A programming error (not a ledger outage) still lifts the visible
-    // suppression through the reopen timestamp instead of failing ingress.
+  test("reopen clear failure keeps the card suppressed so the forge retries", async () => {
+    // A failed clear surfaces as QueueUnavailableError so ingress answers
+    // 503 and the delivery stays unmarked; the card stays suppressed until
+    // the retried delivery clears it through the shared helper.
     const sits = {
       clearPullClosed: async () => {
         throw new Error("boom");
@@ -143,7 +144,10 @@ describe("recovery closure repair snapshot", () => {
     const result = await repairRecoveryBoardSnapshot({ sits, forge, snapshot });
     expect(result.suppressed).toBe(1);
     expect(await isBoardCandidateClosed(sits, new Set(), "o", "r", 31)).toBe(true);
-    await handleRecoveryReopen(sits, "o", "r", 31);
-    expect(await isBoardCandidateClosed(sits, new Set(), "o", "r", 31)).toBe(false);
+    await expect(handleRecoveryReopen(sits, "o", "r", 31)).rejects.toBeInstanceOf(QueueUnavailableError);
+    await expect(clearRecoveryReopenBestEffort(sits, "o/r", 31)).rejects.toBeInstanceOf(QueueUnavailableError);
+    // Delivery stays unmarked: the stale suppression is still in force until
+    // the forge retries the reopen.
+    expect(await isBoardCandidateClosed(sits, new Set(), "o", "r", 31)).toBe(true);
   });
 });
