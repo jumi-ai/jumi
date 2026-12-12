@@ -1216,6 +1216,7 @@ export async function processWorkerTick(
                 issueNumber: job.issueNumber,
               },
               ledger: store,
+              skipLatches: shared.skipLatches,
               ...(extras.piSeams ? { seams: extras.piSeams } : {}),
               reviewQueue: store,
             });

@@ -28,6 +28,10 @@ export interface ServiceConfig {
   webhookAuthToken?: string;
   allowedOrgs: string[];
   allowedRepos: string[];
+  /** Optional deployment-owned exact owner/repo deny list (`GITEA_DENIED_REPOS`). Empty is the default. */
+  deniedRepos: string[];
+  /** Opt-in same-repo-only PR policy (`GITEA_SAME_REPO_ONLY` or `JUMI_SAME_REPO_ONLY`). Unset is false. */
+  sameRepoOnly: boolean;
   githubAppId?: string;
   githubAppPrivateKey?: string;
   githubAppInstallationId?: string;
@@ -181,6 +185,8 @@ export type ForgeBind = {
   webhookAuthToken?: string;
   allowedOrgs: string[];
   allowedRepos: string[];
+  deniedRepos: string[];
+  sameRepoOnly: boolean;
   githubAppId?: string;
   githubAppPrivateKey?: string;
   githubAppInstallationId?: string;
@@ -195,6 +201,41 @@ export const GITHUB_ENV = {
   allowedOrgs: "GITHUB_ALLOWED_ORGS",
   allowedRepos: "GITHUB_ALLOWED_REPOS",
 } as const;
+
+function parseSameRepoOnlyFlag(env: Env): boolean {
+  const gitea = env.GITEA_SAME_REPO_ONLY;
+  if (gitea !== undefined && gitea !== "") {
+    const normalized = gitea.trim().toLowerCase();
+    if (["1", "true", "yes", "y", "on"].includes(normalized)) return true;
+  }
+  const jumi = env.JUMI_SAME_REPO_ONLY;
+  if (jumi !== undefined && jumi !== "") {
+    const normalized = jumi.trim().toLowerCase();
+    if (["1", "true", "yes", "y", "on"].includes(normalized)) return true;
+  }
+  return false;
+}
+
+function parseGiteaDeniedRepos(value: string | undefined): string[] {
+  if (!value) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of value.split(",")) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const segments = trimmed.split("/");
+    if (segments.length !== 2) continue;
+    const owner = (segments[0] ?? "").trim();
+    const repo = (segments[1] ?? "").trim();
+    if (!owner || !repo) continue;
+    if (/\s/.test(owner) || /\s/.test(repo)) continue;
+    const canonical = `${owner.toLowerCase()}/${repo.toLowerCase()}`;
+    if (seen.has(canonical)) continue;
+    seen.add(canonical);
+    out.push(canonical);
+  }
+  return out;
+}
 
 export function loadForgeBind(env: Env, opts: { requireWebhookSecret: boolean }): ForgeBind {
   const forge = parseForge(env.FORGE);
@@ -214,6 +255,8 @@ export function loadForgeBind(env: Env, opts: { requireWebhookSecret: boolean })
       webhookSecret,
       allowedOrgs: csvEnv(env, GITHUB_ENV.allowedOrgs),
       allowedRepos: csvEnv(env, GITHUB_ENV.allowedRepos),
+      deniedRepos: [],
+      sameRepoOnly: false,
       githubAppId,
       githubAppPrivateKey,
       githubAppInstallationId,
@@ -229,6 +272,8 @@ export function loadForgeBind(env: Env, opts: { requireWebhookSecret: boolean })
     webhookAuthToken: optionalEnv(env, "GITEA_WEBHOOK_AUTH_TOKEN"),
     allowedOrgs: csvEnv(env, "GITEA_ALLOWED_ORGS", ["kirmanak"]),
     allowedRepos: csvEnv(env, "GITEA_ALLOWED_REPOS"),
+    deniedRepos: parseGiteaDeniedRepos(env.GITEA_DENIED_REPOS),
+    sameRepoOnly: parseSameRepoOnlyFlag(env),
   };
 }
 
@@ -270,6 +315,9 @@ export function loadConfig(env: Env = process.env): ServiceConfig {
   // outside the Pi shell sandbox readable roots. Read here so the contract
   // gate sees the optional key; the sandbox check runs at Pi session startup.
   void optionalEnv(resolved, "CHATGPT_OSS_ACCESS_FILE");
+  void csvEnv(resolved, "GITEA_DENIED_REPOS");
+  void optionalEnv(resolved, "GITEA_SAME_REPO_ONLY");
+  void optionalEnv(resolved, "JUMI_SAME_REPO_ONLY");
   const opencodeTimeoutMs = intEnv(resolved, "OPENCODE_TIMEOUT_MS", 15 * 60 * 1000);
   const opencodeTimeoutMaxMs = intEnv(resolved, "OPENCODE_TIMEOUT_MAX_MS", opencodeTimeoutMs);
   const setupTimeoutMaxMs = intEnv(resolved, "SETUP_TIMEOUT_MAX_MS", 10 * 60 * 1000);
