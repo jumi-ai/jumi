@@ -710,7 +710,23 @@ export async function shouldEnqueueStrictRefreshOnPush(
   ready = liveFiltered.ready;
   const pushAncestryUnknown = liveFiltered.unknown;
   if (ready.length === 0) {
-    if (pushAncestryUnknown) return { jobs: [], reason: "compare unreadable" };
+    if (pushAncestryUnknown) {
+      // Transient tip/compare failures must defer through the durable
+      // admit-next obligation so a tick retries instead of dropping the wake.
+      if (slots) {
+        try {
+          const recorded = await slots.ensureAdmitNextDue(owner, repo, branch, nowMs ?? Date.now());
+          if (recorded) {
+            log?.(
+              `strict refresh push wake deferred for ${owner}/${repo}#${branch} (ancestry unreadable; tick retries)`
+            );
+          }
+        } catch (err) {
+          log?.(`strict refresh push defer failed: ${errorMessage(err)}`);
+        }
+      }
+      return { jobs: [], reason: "compare unreadable" };
+    }
     // A holder that is now blocked or ineligible still needs releasing even
     // when no ready candidate remains: otherwise the queue stays stuck.
     if (slots) {
