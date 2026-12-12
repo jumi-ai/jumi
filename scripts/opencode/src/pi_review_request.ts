@@ -23,8 +23,10 @@
  *   draft, conflict, owner denial, author push);
  * - at most one comment-triggered review per PR and SHA (durable kick-log
  *   idempotency per SHA plus the ledger in-flight conflict check; a delayed
- *   request never transfers to another head or superseding verdict via the
- *   kick `stale-kick`/`not-kickable` refusal).
+ *   request never transfers to another head or superseding verdict: the
+ *   enqueue head is pinned to the head validated at decide time and
+ *   refused with `head moved` on any drift, in addition to the kick
+ *   `stale-kick`/`not-kickable` refusal).
  *
  * The reviewer receives the verified clarification through the existing
  * working-issue scope (`pi_jobs_scope.ts`, at most two newest trusted
@@ -320,12 +322,16 @@ async function findLatestFailureArtifact(opts: {
 export interface PiReviewRequestDecision {
   admitted: boolean;
   reason: string;
+  /** Live head validated by `decidePiReviewRequest`; the caller must refuse when the enqueue head differs. */
+  headSha?: string;
 }
 
 /**
  * Decide a `/review` request without side effects. Returns admitted only
  * when every gate passes; any uncertainty denies. The caller enqueues via
- * `requeueKick` so the board keeps the single-slot guarantee.
+ * `requeueKick` so the board keeps the single-slot guarantee. An admitted
+ * decision carries the validated `headSha` so the caller can pin the
+ * enqueue to that head.
  */
 export async function decidePiReviewRequest(opts: {
   api: PiReviewRequestForgeApi;
@@ -632,7 +638,7 @@ export async function decidePiReviewRequest(opts: {
     return { admitted: false, reason: "ledger unreadable" };
   }
   if (!terminal) return { admitted: false, reason: "no attributable failure" };
-  return { admitted: true, reason: terminal.kick };
+  return { admitted: true, reason: terminal.kick, headSha: liveHead };
 }
 
 export interface PiReviewRequestHandleInput {
@@ -725,6 +731,13 @@ export async function handlePiReviewRequest(input: PiReviewRequestHandleInput): 
   } catch (err) {
     (input.log ?? (() => undefined))(`pi review request head check failed: ${errorMessage(err)}`);
     return { handled: true, admitted: false, reason: "pr lookup failed" };
+  }
+  // Pin the enqueue to the head validated by `decidePiReviewRequest`: a push
+  // landing between `decide` and the enqueue must not transfer the old
+  // head's gates (failure timing, green CI, clarification) to the new head.
+  const decidedHead = (decision.headSha ?? "").trim();
+  if (!decidedHead || decidedHead.toLowerCase() !== liveHead.trim().toLowerCase()) {
+    return { handled: true, admitted: false, reason: "head moved" };
   }
   try {
     const outcome = await store.requeueKick({

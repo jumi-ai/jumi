@@ -508,6 +508,57 @@ describe("handlePiReviewRequest idempotency", () => {
     expect(decision.admitted).toBe(false);
   });
 
+  test("head change between decide and enqueue does not transfer the request", async () => {
+    const store = new MemoryReviewJobStore();
+    const NEW_HEAD = "newhead".padEnd(40, "0");
+    // Seed the new head first so the live head's terminal stays the latest
+    // per-PR row returned by `listTerminalReviews` (latest-per-PR window);
+    // `requeueKick` still finds the new head's same-kick terminal by SHA.
+    await seedFailed(store, PR, NEW_HEAD, "boom");
+    await seedFailed(store, PR, HEAD, "boom");
+    const comments = [
+      { id: 900, body: failureBody(PR, HEAD), user: { login: BOT }, created_at: "2026-05-23T00:00:00Z" },
+      { id: 901, body: "/review\naccept risk", user: { login: "alice" }, created_at: "2026-05-24T00:00:00Z" },
+    ];
+    let calls = 0;
+    const api = {
+      ...greenCiApi(),
+      // First read (decide time) sees HEAD; every later read sees NEW_HEAD,
+      // simulating a push landing in the decide-to-enqueue window. Both
+      // heads share the same kick reason so only the decided-head pin
+      // refuses the transfer.
+      getPR: async () => {
+        calls += 1;
+        const sha = calls <= 1 ? HEAD : NEW_HEAD;
+        return { ...openPr(), head: { ...(openPr().head as object), sha } };
+      },
+      listIssueComments: async () => comments,
+    };
+    const result = await handlePiReviewRequest({
+      api: api as never,
+      store: store as never,
+      policy: { botUsername: BOT, trustedSenderLogins: ["alice"], followupIgnoreLogins: [], harnessMode: "pi" },
+      owner: OWNER,
+      repo: REPO,
+      prNumber: PR,
+      commentId: 901,
+      commentBody: "/review\naccept risk",
+      commentAuthor: "alice",
+      commentCreatedAt: "2026-05-24T00:00:00Z",
+      senderLogin: "alice",
+      defaultBranch: "main",
+      delivery: "delivery-moved",
+      home: "/tmp",
+      log: () => undefined,
+    });
+    expect(result.handled).toBe(true);
+    expect((result as { admitted: boolean }).admitted).toBe(false);
+    expect((result as { reason: string }).reason).toBe("head moved");
+    expect(store.rows.filter((r) => r.prNumber === PR && r.headSha === NEW_HEAD && r.state === "queued").length).toBe(
+      0
+    );
+  });
+
   test("idempotency key is stable per PR and SHA", () => {
     expect(piReviewRequestIdempotencyKey(OWNER, REPO, PR, HEAD)).toBe(
       piReviewRequestIdempotencyKey(OWNER, REPO, PR, HEAD)
