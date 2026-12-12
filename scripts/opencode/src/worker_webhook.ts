@@ -1,4 +1,5 @@
 import { automergeAdmissionFor, isAutomergeAdmissionError } from "./automerge_admission.ts";
+import { clearRecoveryReopen, isRecoveryPullReopen, maybeMarkIssueClosed } from "./board_recovery_closure.ts";
 import { deleteCheckpointForIssueViaForge } from "./checkpoint.ts";
 import {
   parseWorkflowJobPayload,
@@ -38,7 +39,7 @@ import type { HoldStatusApi } from "./suggestion_hold.ts";
 import type { IssueJob, ReviewJob } from "./types.ts";
 import { errorMessage } from "./util/error.ts";
 import { assertRepositoryPolicy, parsePullRequestPayload, peekWebhookAction, type WebhookPolicy } from "./webhook.ts";
-import { markPullClosedBestEffort, settleReviewsForClosedPull } from "./worker_pr_close.ts";
+import { settleReviewsForClosedPull } from "./worker_pr_close.ts";
 
 export { settleReviewsForClosedPull };
 
@@ -578,6 +579,9 @@ export async function handleWorkerWebhookEvent(
   if (isPullAssignWebhookEvent(event, eventType)) {
     const action = peekWebhookAction(rawBody);
     // Reopen means open again: drop the closed marker (worker-only deploys).
+    // A synchronize push is not reopen evidence on its own: pushes to the
+    // head branch also arrive for closed pulls, so only an open-state
+    // synchronize clears.
     if (
       action === "opened" ||
       action === "reopened" ||
@@ -585,15 +589,21 @@ export async function handleWorkerWebhookEvent(
       action === "synchronize" ||
       action === "synchronized"
     ) {
+      // Parse failures stay best-effort; a failed clear answers 503 so the
+      // forge retries instead of acking 202 behind a stale suppression.
+      let payload: ReturnType<typeof parsePullRequestPayload> | undefined;
       try {
-        const payload = parsePullRequestPayload(rawBody);
-        const [reopenOwner, reopenRepo] = payload.repository.full_name.split("/");
-        if (reopenOwner && reopenRepo)
-          await deps.sits
-            ?.clearPullClosed?.(reopenOwner, reopenRepo, payload.pull_request.number)
-            .catch(() => undefined);
+        payload = parsePullRequestPayload(rawBody);
       } catch {
-        /* Best-effort marker clear only. */
+        payload = undefined;
+      }
+      if (payload && isRecoveryPullReopen(payload.action, payload.pull_request.state)) {
+        try {
+          await clearRecoveryReopen(deps.sits, payload.repository.full_name, payload.pull_request.number);
+        } catch (err) {
+          logger(`queue unavailable: ${(err as Error).message}`);
+          return json(503, { error: "queue unavailable" });
+        }
       }
     }
     if (action === "opened") {
@@ -1290,6 +1300,16 @@ export async function handleWorkerWebhookEvent(
     }
 
     const payload = parseIssuesPayload(rawBody);
+    if (payload.action === "reopened") {
+      // A failed clear answers 503 so the forge retries instead of acking
+      // 202 behind a stale suppression.
+      try {
+        await clearRecoveryReopen(deps.sits, payload.repository.full_name, payload.issue.number);
+      } catch (err) {
+        logger(`queue unavailable: ${(err as Error).message}`);
+        return json(503, { error: "queue unavailable" });
+      }
+    }
     if (payload.action === "closed" || payload.action === "merged") {
       try {
         const owner = payload.repository.full_name.split("/")[0] ?? "";
@@ -1376,11 +1396,17 @@ export async function handleWorkerWebhookEvent(
               repo: payload.repository.full_name.split("/")[1] ?? "",
             };
             if (owner && repo && deps.sits) {
-              await markPullClosedBestEffort(deps.sits, owner, repo, payload.issue.number, logger);
+              try {
+                await maybeMarkIssueClosed(deps.sits, deps.api, owner, repo, payload.issue.number, logger);
+              } catch (err) {
+                if (isQueueUnavailable(err)) throw err;
+                // Best-effort marker only.
+              }
               const cleared = await clearSitForEnqueue(deps.sits, owner, repo, payload.issue.number, logger);
               if (cleared) return cleared;
             }
-          } catch {
+          } catch (err) {
+            if (isQueueUnavailable(err)) throw err;
             // Repository policy failures already return 400; never sit here.
           }
           try {
@@ -1419,6 +1445,25 @@ export async function handleWorkerWebhookEvent(
         return skipped(decision.reason, logger);
       }
       return skipped("no blocked issues to wake", logger);
+    }
+
+    // The closed issue itself leaves the recovery board whether or not a
+    // dependent wakes; the woken dependent continues under wake rules.
+    if (payload.action === "closed" || payload.action === "merged") {
+      try {
+        const [cOwner, cRepo] = payload.repository.full_name.split("/");
+        if (cOwner && cRepo) {
+          try {
+            await maybeMarkIssueClosed(deps.sits, deps.api, cOwner, cRepo, payload.issue.number, logger);
+          } catch (err) {
+            if (isQueueUnavailable(err)) throw err;
+            // Best-effort marker only; the enqueue below owns the response.
+          }
+        }
+      } catch (err) {
+        if (isQueueUnavailable(err)) throw err;
+        // Best-effort marker only; the enqueue below owns the response.
+      }
     }
 
     if (jobs.length === 1) {

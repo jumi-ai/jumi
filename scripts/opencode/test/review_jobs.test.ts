@@ -1027,7 +1027,10 @@ describe("PgReviewJobStore.enqueue", () => {
       key: "kirmanak/demo#7:sha1",
       queued: false,
     });
-    expect(queries.some((query) => query.includes("INSERT"))).toBe(false);
+    // A stale SHA inserts no review job and cancels nothing. Reopen bookkeeping
+    // (recovery_reopens) may still write for the open PR; only review-job
+    // inserts are forbidden here, matching the precise checks below.
+    expect(queries.some((query) => query.includes("INSERT INTO review_jobs"))).toBe(false);
     expect(queries.some((query) => query.includes("cancelled"))).toBe(false);
   });
 

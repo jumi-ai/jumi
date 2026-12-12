@@ -14,6 +14,7 @@ import {
   shouldSuppressBoardSit,
 } from "./board_maintainer_waits.ts";
 import { BOARD_MCP_KICK_ACTOR, BOARD_MCP_PATH, handleBoardMcp } from "./board_mcp.ts";
+import { isBoardCandidateClosed } from "./board_recovery_closure.ts";
 import {
   BOARD_BULK_PATH,
   BULK_CATALOG_SUFFIX,
@@ -21,6 +22,7 @@ import {
   handleBulkHttpRequest,
 } from "./bulk_requeue.ts";
 import { describeGithubRateLimitWait, isGithubRateLimitWaitMarker } from "./github_rate_limit.ts";
+
 import {
   disabledKickWhy,
   isFailingVerdictRow,
@@ -639,10 +641,18 @@ export async function buildBoardGroups(
   // A closed pull never shows as in progress: the close webhook cancels its
   // review rows, and this read-time filter is the backstop for a missed
   // webhook (e.g. a ci-wait-pending row parked until its 24h fallback).
-  // Same key shape as needs_kick below.
-  const all_in_progress = inflight
-    .filter((row) => !closedKeys.has(`${row.owner.toLowerCase()}/${row.repo.toLowerCase()}#${primaryNumber(row)}`))
-    .map((row) => inflightItem(row, forge));
+  // Same key shape as needs_kick below. The per-row ledger read reaches
+  // beyond the old capped marker window so a recorded closure outside that
+  // window still hides while an eligible open neighbour stays visible.
+  const pre_in_progress = inflight.filter(
+    (row) => !closedKeys.has(`${row.owner.toLowerCase()}/${row.repo.toLowerCase()}#${primaryNumber(row)}`)
+  );
+  const kept_in_progress: typeof pre_in_progress = [];
+  for (const row of pre_in_progress) {
+    if (await isBoardCandidateClosed(store.sits, closedKeys, row.owner, row.repo, primaryNumber(row))) continue;
+    kept_in_progress.push(row);
+  }
+  const all_in_progress = kept_in_progress.map((row) => inflightItem(row, forge));
   // Running rows sort before queued rows so the operator sees what Jumi is
   // doing before what is waiting for a worker. Queued age comes from the
   // oldest queued createdAt the ledger reported.
@@ -689,6 +699,7 @@ export async function buildBoardGroups(
     const key = `${row.owner.toLowerCase()}/${row.repo.toLowerCase()}#${row.prNumber}`;
     if (inflightKeys.has(key)) continue;
     if (closedKeys.has(key)) continue;
+    if (await isBoardCandidateClosed(store.sits, closedKeys, row.owner, row.repo, row.prNumber, key)) continue;
     if (inflightJobKeys.has(row.jobKey)) continue;
     if (!isKickableReviewRow(row)) continue;
     // A failing-verdict review hides while a follow-up for the same pull is
@@ -726,6 +737,7 @@ export async function buildBoardGroups(
     const key = `${row.owner.toLowerCase()}/${row.repo.toLowerCase()}#${issueNumber}`;
     if (inflightKeys.has(key)) continue;
     if (closedKeys.has(key)) continue;
+    if (await isBoardCandidateClosed(store.sits, closedKeys, row.owner, row.repo, issueNumber, key)) continue;
     if (inflightJobKeys.has(row.jobKey)) continue;
     const reason = (row.resultReason ?? "").trim();
     if (reason === "") continue;
@@ -740,6 +752,7 @@ export async function buildBoardGroups(
       // needs-kick row shows next to its own inflight follow-up.
       if (inflightKeys.has(key) || inflightPullKeys.has(key)) continue;
       if (closedKeys.has(key)) continue;
+      if (await isBoardCandidateClosed(store.sits, closedKeys, slot.owner, slot.repo, slot.prNumber, key)) continue;
       const err = (slot.lastError ?? "refresh retries exhausted").trim().slice(0, 300);
       const message = `Strict refresh needs attention on ${slot.owner}/${slot.repo}#${slot.baseBranch} (holder #${slot.prNumber}): ${err}`;
       const item: BoardItem = {
@@ -784,6 +797,7 @@ export async function buildBoardGroups(
     // offered as a requeue kick above, never as "Sitting on purpose".
     if (sit.reason === "terminal-result" && requeueKeys.has(key)) continue;
     if (await shouldSuppressBoardSit(sitCtx, sit, key)) continue;
+    if (await isBoardCandidateClosed(store.sits, closedKeys, sit.owner, sit.repo, sit.number, key)) continue;
     const detail = sit.reason === "waiting-maintainer" ? maintainerByKey.get(key) : undefined;
     const { item, kickable } = sitItem(
       sit,

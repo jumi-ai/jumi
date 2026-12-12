@@ -505,16 +505,12 @@ async function cancelWorkerJobsForPullClosedBestEffort(
         return;
       }
       if (pr.state === "open" && !pr.merged) {
-        try {
-          await (
-            sits as { clearPullClosed?: (o: string, r: string, n: number) => Promise<void> } | undefined
-          )?.clearPullClosed?.(owner, repo, prNumber);
-        } catch (clearErr) {
-          // Fail-closed on a transient ledger outage so the caller can
-          // answer 503 and the forge retries; the closed marker must not
-          // stay set behind a reopened pull.
-          if (isQueueUnavailable(clearErr)) throw clearErr;
-        }
+        // Live-open: lift suppression through the one shared reopen helper
+        // so the legacy closed marker and the repair suppression clear
+        // together. Every clear failure propagates so the caller answers
+        // 503 and the forge retries instead of stranding the open pull.
+        const { handleRecoveryReopen } = await import("./board_recovery_closure.ts");
+        await handleRecoveryReopen(sits as never, owner, repo, prNumber);
         logger(`close skipped: pull ${owner}/${repo}#${prNumber} is open again`);
         return;
       }
@@ -616,7 +612,7 @@ export async function settleClosedPullWorkerReclaimRow(
 
 /** Closed/merged marker for the board requeue filter. Best-effort except
  * queue-unavailable, which is rethrown so the caller can answer 503. */
-export async function markPullClosedBestEffort(
+async function markPullClosedBestEffort(
   sits: RouterSitStore | undefined,
   owner: string,
   repo: string,
@@ -695,16 +691,12 @@ export async function settleReviewsForClosedPull(
       return { deferred: true };
     }
     if (pr.state === "open" && !pr.merged) {
-      try {
-        await (
-          sits as { clearPullClosed?: (o: string, r: string, n: number) => Promise<void> } | undefined
-        )?.clearPullClosed?.(owner, repo, prNumber);
-      } catch (clearErr) {
-        // Fail-closed on a transient ledger outage so the caller answers 503
-        // and the forge retries; acking 202 here would strand reopened work
-        // behind a stale closed marker.
-        if (isQueueUnavailable(clearErr)) throw clearErr;
-      }
+      // One shared helper clears both the legacy closed marker and the
+      // repair suppression; every clear failure propagates so the caller
+      // answers 503 and the forge retries instead of acking 202 behind
+      // stale state.
+      const { handleRecoveryReopen } = await import("./board_recovery_closure.ts");
+      await handleRecoveryReopen(sits as never, owner, repo, prNumber);
       logger(`close skipped: pull ${owner}/${repo}#${prNumber} is open again`);
       return { deferred: false };
     }

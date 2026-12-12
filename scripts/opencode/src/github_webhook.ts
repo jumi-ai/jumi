@@ -1,5 +1,6 @@
 import { hasLabel, type IssueAssignees, type PickupPolicy } from "./assignee.ts";
 import { automergeAdmissionFor, isAutomergeAdmissionError } from "./automerge_admission.ts";
+import { clearRecoveryReopen, isRecoveryPullReopen, markRecoveryIssueClosed } from "./board_recovery_closure.ts";
 import { deleteCheckpointForIssueViaForge } from "./checkpoint.ts";
 import {
   parseWorkflowJobPayload,
@@ -693,18 +694,24 @@ export async function handleGithubWebhookEvent(
 
   if (event === "pull_request") {
     const action = peekWebhookAction(rawBody);
-    // Reopen clears the closed marker for worker-only deploys (best-effort).
-    if (action && GITHUB_REVIEW_ACTIONS.has(action) && deps.worker?.sits?.clearPullClosed) {
+    // Reopen clears the closed marker for worker-only deploys. Parse
+    // failures stay best-effort; a failed clear answers 503 so the forge
+    // retries instead of acking 202 behind a stale suppression.
+    if (action && GITHUB_REVIEW_ACTIONS.has(action) && deps.worker?.sits) {
+      let payload: ReturnType<typeof parsePullRequestPayload> | undefined;
       try {
-        const payload = parsePullRequestPayload(rawBody);
-        const [reopenOwner, reopenRepo] = payload.repository.full_name.split("/");
-        if (reopenOwner && reopenRepo) {
-          await deps.worker.sits
-            ?.clearPullClosed?.(reopenOwner, reopenRepo, payload.pull_request.number)
-            .catch(() => undefined);
-        }
+        payload = parsePullRequestPayload(rawBody);
       } catch {
+        payload = undefined;
         // Best-effort marker clear only.
+      }
+      if (payload && isRecoveryPullReopen(payload.action, payload.pull_request.state)) {
+        try {
+          await clearRecoveryReopen(deps.worker.sits, payload.repository.full_name, payload.pull_request.number);
+        } catch (err) {
+          logger(`queue unavailable: ${(err as Error).message}`);
+          return json(503, { error: "queue unavailable" });
+        }
       }
     }
     if (action && GITHUB_REVIEW_ACTIONS.has(action) && deps.review) {
@@ -1628,6 +1635,11 @@ export async function handleGithubWebhookEvent(
     if (event !== "issues") return skipped(`unsupported event ${event ?? "unknown"}`, logger);
 
     const payload = parseIssuesPayload(rawBody);
+    // Reopen evidence for issues is `reopened` only. A ledger outage
+    // propagates to the outer catch below so ingress answers 503 and the
+    // forge retries instead of acking 202 behind a stale closed marker.
+    if (payload.action === "reopened")
+      await clearRecoveryReopen(deps.worker.sits, payload.repository.full_name, payload.issue.number);
     if (payload.action === "closed" || payload.action === "merged") {
       try {
         const owner = payload.repository.full_name.split("/")[0] ?? "";
@@ -1736,6 +1748,13 @@ export async function handleGithubWebhookEvent(
           } catch {
             // Best-effort handoff/checkpoint cleanup only.
           }
+          await markRecoveryIssueClosed(
+            deps.worker.sits,
+            deps.worker.api,
+            payload.repository.full_name,
+            payload.issue.number,
+            logger
+          );
           const cleared = await clearGithubSit(
             deps.worker.sits,
             payload.repository.full_name.split("/")[0] ?? "",
@@ -1762,6 +1781,15 @@ export async function handleGithubWebhookEvent(
       }
       return skipped("no blocked issues to wake", logger);
     }
+
+    if (payload.action === "closed" || payload.action === "merged")
+      await markRecoveryIssueClosed(
+        deps.worker.sits,
+        deps.worker.api,
+        payload.repository.full_name,
+        payload.issue.number,
+        logger
+      );
 
     return await enqueueJobs(jobs, deps.worker.queue, delivery, logger, deps.worker.sits);
   } catch (err) {
