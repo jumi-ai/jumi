@@ -8,6 +8,7 @@ import {
   shouldEnqueueWorkflowJobFollowUp,
   shouldEnqueueWorkflowJobReview,
 } from "./ci_webhook.ts";
+import { enqueueWorkflowFollowUpsWithHold } from "./followup_ci_hold_router.ts";
 import { webhookWakeDeliveryFallback } from "./followup_wake_causes.ts";
 import {
   parseIssueCommentPayload,
@@ -1314,12 +1315,23 @@ export async function handleGithubWebhookEvent(
         }
       }
       if (decision.type === "enqueue") {
-        const jobs: IssueJob[] = decision.jobs.map((partial) => ({
-          ...partial,
-          delivery: isFollowUpJob(partial) ? followupDelivery : delivery,
+        return await enqueueWorkflowFollowUpsWithHold({
+          holdStore: (deps.review ?? deps.worker.review ?? deps.worker.queue) as object,
+          workerQueue: deps.worker.queue,
+          sits: deps.worker.sits,
+          api: deps.worker.api as never,
+          jobs: decision.jobs,
+          payloadHeadSha: payload.workflow_job?.head_sha,
+          payloadHeadBranch: payload.workflow_job?.head_branch,
+          policy: policy as never,
+          logger,
+          home: deps.ciHome ?? deps.worker?.ciHome ?? "/data",
+          forgeKind: "github",
+          defaultBranch: payload.repository.default_branch,
+          delivery,
+          followupDelivery,
           receivedAt,
-        }));
-        return await enqueueJobs(jobs, deps.worker.queue, delivery, logger, deps.worker.sits);
+        });
       }
       if (reviewResults.length === 1 && reviewResults[0]) return json(202, reviewResults[0]);
       if (reviewResults.length > 1) return json(202, { queued: true, keys: reviewResults.map((item) => item.key) });

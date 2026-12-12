@@ -1117,6 +1117,22 @@ export async function reclaimExpiredJobs(
   } catch (err) {
     logger(`strict refresh tick expire failed: ${errorMessage(err)}`);
   }
+  try {
+    const { recoverFollowUpCiHolds } = await import("./followup_ci_hold_router.ts");
+    await recoverFollowUpCiHolds({
+      holdStore: store as never,
+      workerQueue: { enqueue: (job) => store.enqueueIssue(job) },
+      sits: store.sits,
+      api: api as never,
+      logger,
+      home: config.home,
+      botUsername: config.botUsername,
+      forgeKind: config.forge,
+      harnessMode: (config as { harnessMode?: string }).harnessMode,
+    });
+  } catch (err) {
+    logger(`followup-ci-hold recovery failed: ${errorMessage(err)}`);
+  }
   return {
     requeued: requeued.length + worker.requeued.length,
     published: publish.length + worker.publish.length,
