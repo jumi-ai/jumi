@@ -1,0 +1,275 @@
+import { recordCiHandled } from "./ci.ts";
+import {
+  commitMatchesHead,
+  type FollowUpItems,
+  onlyMaintainerQuestionsPending,
+  parseReviewedCommitSha,
+  readFollowUpLatch,
+} from "./followup.ts";
+import type { PrSnapshot } from "./pr_snapshot.ts";
+import { skipLatchesFor } from "./skip_latches.ts";
+
+const JUMI_REVIEW_MARKER = "<!-- jumi-review:";
+
+function findingFromComment(comment: { id: number; body?: string | null }): { id: number; sha: string } | undefined {
+  const body = comment.body ?? "";
+  if (!body.includes(JUMI_REVIEW_MARKER)) return undefined;
+  const sha = parseReviewedCommitSha(body);
+  if (!sha) return undefined;
+  return { id: comment.id, sha };
+}
+
+function shaForReview(review: {
+  body?: string | null;
+  content?: string | null;
+  commit_id?: string | null;
+}): string | undefined {
+  const body = (review.body ?? review.content ?? "") as string;
+  return parseReviewedCommitSha(body) ?? review.commit_id ?? undefined;
+}
+
+function findingKey(id: number, sha: string): string {
+  return `${id}:${sha.toLowerCase()}`;
+}
+
+/** Workflow completion wakes: GitHub `workflow_job`/`workflow_run` and the sibling check wakes. */
+export function isPiFollowUpWorkflowWake(event?: string | null): boolean {
+  if (!event) return false;
+  const normalized = event.trim().toLowerCase();
+  if (!normalized) return false;
+  if (normalized.includes("workflow")) return true;
+  return normalized === "check_run" || normalized === "status" || normalized === "check";
+}
+
+export interface PiFollowUpWork {
+  hasWork: boolean;
+  hasFeedbackWork: boolean;
+  hasCiWork: boolean;
+  reason: string;
+}
+
+/**
+ * Documented no-op gate for ordinary GitHub Pi follow-ups.
+ *
+ * Uses the live PR head, outstanding feedback (existing sender permissions,
+ * ignore lists and finding policy already applied by the snapshot) and live
+ * CI. Writer text stays eligible across head changes until handled; on a
+ * workflow wake a Jumi finding must apply to the live head. Earlier reviews
+ * and open threads are context only. An explicit `review-failure` handover
+ * keeps its continuation. CI alone authorizes only when settled with an
+ * unhandled non-Jumi failure on the live head.
+ */
+export function piFollowUpWorkForSnapshot(
+  snapshot: PrSnapshot,
+  opts: { liveHeadSha: string; triggerEvent?: string | undefined; botUsername: string }
+): PiFollowUpWork {
+  const liveHead = (opts.liveHeadSha ?? "").trim();
+  const triggerEvent = (opts.triggerEvent ?? "").trim();
+  const isWorkflowWake = isPiFollowUpWorkflowWake(triggerEvent);
+  const isHandover = triggerEvent === "review-failure";
+
+  const latch = snapshot.latch.followup;
+  const items = snapshot.items as FollowUpItems;
+  const handledComments = new Set(latch.handledCommentIds);
+  const handledReviews = new Set(latch.handledReviewIds);
+  const handledFindings = new Set(latch.handledReviewFindings.map((finding) => findingKey(finding.id, finding.sha)));
+
+  let writerUnhandled = false;
+  for (const comment of items.comments) {
+    if (findingFromComment(comment)) continue;
+    if (!handledComments.has(comment.id)) {
+      writerUnhandled = true;
+      break;
+    }
+  }
+  if (!writerUnhandled) {
+    for (const inline of items.inlines) {
+      if (!handledComments.has(inline.id)) {
+        writerUnhandled = true;
+        break;
+      }
+    }
+  }
+  if (!writerUnhandled) {
+    for (const review of items.reviews) {
+      if (!handledReviews.has(review.id)) {
+        writerUnhandled = true;
+        break;
+      }
+    }
+  }
+
+  let jumiUnhandled = false;
+  const liveApplies = (sha: string): boolean => {
+    if (!liveHead) return false;
+    if (isHandover) return true;
+    if (isWorkflowWake) return commitMatchesHead(sha, liveHead);
+    return true;
+  };
+  for (const comment of items.comments) {
+    const finding = findingFromComment(comment);
+    if (!finding) continue;
+    if (handledFindings.has(findingKey(finding.id, finding.sha))) continue;
+    if (!liveApplies(finding.sha)) continue;
+    jumiUnhandled = true;
+    break;
+  }
+  if (!jumiUnhandled) {
+    const findingReviews = (items.jumiFindingReviews ?? []) as Array<{
+      id: number;
+      body?: string | null;
+      content?: string | null;
+      commit_id?: string | null;
+    }>;
+    for (const review of findingReviews) {
+      const sha = shaForReview(review);
+      if (!sha) continue;
+      if (handledFindings.has(findingKey(review.id, sha))) continue;
+      if (!liveApplies(sha)) continue;
+      jumiUnhandled = true;
+      break;
+    }
+  }
+
+  const headSettingsWork = Boolean(snapshot.headSettingsFailure?.trim());
+
+  let feedbackWork = writerUnhandled || jumiUnhandled || headSettingsWork;
+  if (feedbackWork && !headSettingsWork) {
+    try {
+      if (onlyMaintainerQuestionsPending(items, latch, opts.botUsername)) feedbackWork = false;
+    } catch {
+      // Fail-open: keep the computed work.
+    }
+  }
+
+  const ciWork = !snapshot.ci.pending && snapshot.ci.unhandled.length > 0;
+  const hasWork = feedbackWork || ciWork;
+  return {
+    hasWork,
+    hasFeedbackWork: feedbackWork,
+    hasCiWork: ciWork,
+    reason: hasWork
+      ? "pi follow-up: unhandled work on live head"
+      : "pi follow-up: no unhandled feedback or CI failure on live head",
+  };
+}
+
+function uniqueFindings(findings: Array<{ id: number; sha: string }>): Array<{ id: number; sha: string }> {
+  const seen = new Set<string>();
+  const out: Array<{ id: number; sha: string }> = [];
+  for (const finding of findings) {
+    const key = findingKey(finding.id, finding.sha);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ id: finding.id, sha: finding.sha.toLowerCase() });
+  }
+  return out;
+}
+
+/**
+ * Persist the inputs a Pi follow-up actually handled so a later worker (even
+ * after a restart) recognizes them. Mirrors the legacy latch: feedback ids
+ * that reached the prompt move to handled (Jumi finding comments become
+ * handled findings), the feedback round is consumed when feedback work ran,
+ * and every failed check on the handled head is recorded by head, check name
+ * and log fingerprint. Failed/cancelled attempts never call this, and inputs
+ * omitted from the prompt stay eligible.
+ */
+export async function recordPiFollowUpHandled(opts: {
+  home: string;
+  owner: string;
+  repo: string;
+  issueNumber: number;
+  prNumber: number;
+  liveHeadSha: string;
+  snapshot: PrSnapshot;
+  feedbackCommentIds: readonly number[];
+  feedbackReviewIds: readonly number[];
+  hasFeedbackWork: boolean;
+}): Promise<void> {
+  const store = skipLatchesFor({ home: opts.home });
+  const key = { owner: opts.owner, repo: opts.repo, issueNumber: opts.issueNumber };
+  let current: Awaited<ReturnType<typeof readFollowUpLatch>>;
+  try {
+    current = await readFollowUpLatch(store, key);
+  } catch {
+    return;
+  }
+  const items = opts.snapshot.items as FollowUpItems & {
+    jumiStickies?: Array<{ id: number; body?: string | null }>;
+    jumiReviews?: Array<{ id: number; body?: string | null; content?: string | null; commit_id?: string | null }>;
+    jumiFindingReviews?: Array<{
+      id: number;
+      body?: string | null;
+      content?: string | null;
+      commit_id?: string | null;
+    }>;
+  };
+  const findingById = new Map<number, { id: number; sha: string }>();
+  for (const comment of [
+    ...(items.comments ?? []),
+    ...((items as { jumiStickies?: typeof items.comments }).jumiStickies ?? []),
+  ]) {
+    const finding = findingFromComment(comment as { id: number; body?: string | null });
+    if (finding) findingById.set(finding.id, finding);
+  }
+  for (const review of [
+    ...(items.jumiFindingReviews ?? []),
+    ...((items as { jumiReviews?: typeof items.jumiFindingReviews }).jumiReviews ?? []),
+  ]) {
+    const sha = shaForReview(review as { body?: string | null; content?: string | null; commit_id?: string | null });
+    if (sha) findingById.set((review as { id: number }).id, { id: (review as { id: number }).id, sha });
+  }
+  const pendingLast = (opts.snapshot as { pendingLastReview?: { id: number; body?: string | null } }).pendingLastReview;
+  if (pendingLast) {
+    const finding = findingFromComment(pendingLast);
+    if (finding) findingById.set(finding.id, finding);
+  }
+
+  let handledCommentIds = [...current.handledCommentIds, ...opts.feedbackCommentIds];
+  const handledReviewIds = [...current.handledReviewIds, ...opts.feedbackReviewIds];
+  const handledReviewFindings = [...current.handledReviewFindings];
+  handledCommentIds = handledCommentIds.filter((id) => {
+    const finding = findingById.get(id);
+    if (!finding) return true;
+    handledReviewFindings.push(finding);
+    return false;
+  });
+
+  const uniqueComments = [...new Set(handledCommentIds)];
+  const uniqueReviews = [...new Set(handledReviewIds)];
+  try {
+    await store.put(key, {
+      followup: {
+        prNumber: opts.prNumber,
+        round: opts.hasFeedbackWork ? current.round + 1 : current.round,
+        lastHeadSha: opts.liveHeadSha,
+        handledCommentIds: uniqueComments,
+        handledReviewIds: uniqueReviews,
+        handledReviewFindings: uniqueFindings(handledReviewFindings),
+        updatedAt: new Date().toISOString(),
+        ...(current.suggestionHold ? { suggestionHold: current.suggestionHold } : {}),
+        ...(current.prClosing ? { prClosing: current.prClosing } : {}),
+      },
+    });
+  } catch {
+    // Fail-open: handled markers are best-effort.
+  }
+  const failed = opts.snapshot.ci.failed;
+  if (failed.length > 0) {
+    try {
+      await recordCiHandled({
+        home: opts.home,
+        owner: opts.owner,
+        repo: opts.repo,
+        issueNumber: opts.issueNumber,
+        prNumber: opts.prNumber,
+        sha: opts.liveHeadSha,
+        checks: failed as never,
+        skipLatches: store,
+      });
+    } catch {
+      // Fail-open like legacy.
+    }
+  }
+}
