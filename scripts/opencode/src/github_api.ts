@@ -903,6 +903,53 @@ export class GithubAPI {
   }
 
   /**
+   * Live target ancestry for GitHub strict refresh (issue #1226): compare
+   * the live target tip against the exact reviewed head
+   * (`live-target-SHA...head-SHA`). `behind_by > 0` means behind and zero
+   * means current. An unreadable compare throws so callers fail closed
+   * through the durable obligation instead of guessing from merge-state.
+   */
+  async compareCommits(
+    owner: string,
+    repo: string,
+    basehead: string
+  ): Promise<{ totalCommits?: number; behindBy?: number; aheadBy?: number }> {
+    const encoded = basehead.includes("...")
+      ? basehead
+          .split("...")
+          .map((part) => encodeURIComponent(part))
+          .join("...")
+      : encodeURIComponent(basehead);
+    const body = await this.get<{
+      total_commits?: unknown;
+      totalCommits?: unknown;
+      behind_by?: unknown;
+      behindBy?: unknown;
+      ahead_by?: unknown;
+      aheadBy?: unknown;
+    }>(`/repos/${this.repoPath(owner, repo)}/compare/${encoded}`);
+    const raw =
+      typeof body?.total_commits === "number"
+        ? body.total_commits
+        : typeof body?.totalCommits === "number"
+          ? body.totalCommits
+          : undefined;
+    const behind =
+      typeof body?.behind_by === "number"
+        ? body.behind_by
+        : typeof body?.behindBy === "number"
+          ? body.behindBy
+          : undefined;
+    const ahead =
+      typeof body?.ahead_by === "number" ? body.ahead_by : typeof body?.aheadBy === "number" ? body.aheadBy : undefined;
+    const out: { totalCommits?: number; behindBy?: number; aheadBy?: number } = {};
+    if (typeof raw === "number") out.totalCommits = raw;
+    if (typeof behind === "number") out.behindBy = behind;
+    if (typeof ahead === "number") out.aheadBy = ahead;
+    return out;
+  }
+
+  /**
    * Required status checks the App can read for the fail-closed auto-merge
    * gate. Reads classic protection first; classic 404s on ruleset-managed
    * branches (and 403s when the App lacks the Administration permission
