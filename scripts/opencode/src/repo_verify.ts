@@ -351,6 +351,8 @@ export interface RunRepoVerifyOpts {
   log?: (message: string) => void;
   /** Injectable script runner (tests stub the shell). */
   runScript?: RepoVerifyRunScript;
+  /** Optional env override (Pi verify passes its job-private build env). */
+  env?: Record<string, string>;
 }
 
 /**
@@ -361,7 +363,7 @@ export interface RunRepoVerifyOpts {
 export async function runRepoVerifyOnce(opts: RunRepoVerifyOpts): Promise<RepoVerifyOutcome> {
   const log = opts.log ?? (() => undefined);
   const timeoutMs = opts.timeoutMs;
-  const env = buildRepoVerifyEnv(opts.workdir);
+  const env = opts.env ?? buildRepoVerifyEnv(opts.workdir);
   const runScript = opts.runScript ?? runRepoChildScript;
   let result: VerifyScriptResult;
   try {
@@ -469,6 +471,7 @@ export async function runVerifyToPush(opts: {
   attempts: number;
   log?: (message: string) => void;
   runScript?: RepoVerifyRunScript;
+  env?: Record<string, string>;
   resume: (prompt: string) => Promise<undefined | { status: "skipped"; reason: string }>;
   recommit: () => Promise<void>;
 }): Promise<{ note: string; status: VerifyStatus; quotaSkip?: { status: "skipped"; reason: string } }> {
@@ -495,6 +498,7 @@ export async function runVerifyToPush(opts: {
       attempts: opts.attempts,
       log,
       runScript: opts.runScript,
+      ...(opts.env ? { env: opts.env } : {}),
     });
     runs += 1;
     if (result.status === "passed") {

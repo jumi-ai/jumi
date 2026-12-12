@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createAgentSession, SessionManager } from "@earendil-works/pi-coding-agent";
 import { EngineFailedError } from "./engine.ts";
+import { preparePiBuildEnvironment } from "./pi_build_env.ts";
 import {
   collectPiCodemodeCalls,
   findCodemodeEscape,
@@ -78,7 +79,8 @@ export async function startPiWorkerSession(opts: PiWorkerAttemptOptions): Promis
     const message = err instanceof Error ? err.message : String(err);
     throw new EngineFailedError(`pi worker refused: cannot create shell scratch dirs: ${message}`, false);
   }
-  const sessionEnv =
+  const logger = opts.logger ?? (() => undefined);
+  let sessionEnv =
     opts.shellEnv ??
     buildPiSessionEnv({
       home: shellHome,
@@ -86,6 +88,19 @@ export async function startPiWorkerSession(opts: PiWorkerAttemptOptions): Promis
       gitHost: opts.gitHost,
       extra: opts.extraEnv,
     });
+  let piBuildReadOnlyExtra: readonly string[] = [];
+  let piBuildDirs: string[] = [];
+  if (opts.shellEnv === undefined) {
+    const prepared = await preparePiBuildEnvironment({
+      workdir: opts.workdir,
+      scratchDir,
+      shellHome,
+      logger,
+    });
+    sessionEnv = { ...sessionEnv, ...prepared.buildEnv };
+    piBuildDirs = prepared.buildDirs;
+    if (prepared.seedReadOnlyDir) piBuildReadOnlyExtra = [prepared.seedReadOnlyDir];
+  }
   const violations = findReviewEnvViolations(sessionEnv);
   if (violations.length > 0) {
     throw new EngineFailedError(
@@ -100,7 +115,7 @@ export async function startPiWorkerSession(opts: PiWorkerAttemptOptions): Promis
     scratchDir,
     agentDir,
     shellHome,
-    extraWriteRoots: opts.extraWriteRoots,
+    extraWriteRoots: [...(opts.extraWriteRoots ?? []), ...piBuildDirs],
     gitDirs: resolveWorktreeGitDirsSync(opts.workdir),
   });
   if (scope.allowedRoots.length === 0) {
@@ -144,6 +159,7 @@ export async function startPiWorkerSession(opts: PiWorkerAttemptOptions): Promis
             scratchDir,
             gitDirs: resolveWorktreeGitDirsSync(opts.workdir),
             wrapperPath: reviewSandboxWrapperPath(),
+            ...(piBuildReadOnlyExtra.length > 0 ? { readOnlyExtra: piBuildReadOnlyExtra } : {}),
           },
         }
       : {}),

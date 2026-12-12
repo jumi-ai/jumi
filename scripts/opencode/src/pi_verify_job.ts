@@ -9,7 +9,9 @@
  * instead of a second key or flag.
  */
 
+import { join } from "node:path";
 import { EngineFailedError } from "./engine.ts";
+import { buildPiVerifyEnv, createPiVerifyRunScript, preparePiBuildEnvironment } from "./pi_build_env.ts";
 import { piSessionToAdapterResult } from "./pi_jobs.ts";
 import { classifyPiProviderOutcome, type PiAdapterResult, type PiProviderOutcome } from "./pi_profiles.ts";
 import type { PiWorkerIntent } from "./pi_worker.ts";
@@ -27,6 +29,7 @@ import {
   verifyForKind,
   verifyTaskNote,
 } from "./repo_verify.ts";
+
 import type { WorkerResultStore } from "./worker_mcp.ts";
 
 export interface PiVerifyLoad {
@@ -202,13 +205,39 @@ export async function invokePiWorkerWithVerify(opts: {
     throw new EngineFailedError("pi worker cancelled", false);
   }
   try {
+    const piShellHome = join(opts.workdir, ".jumi-tmp", "pi-shell-home");
+    const piScratchDir = join(opts.workdir, ".jumi-tmp", "scratch");
+    const piPrepared = await preparePiBuildEnvironment({
+      workdir: opts.workdir,
+      scratchDir: piScratchDir,
+      shellHome: piShellHome,
+      logger: opts.log,
+    });
+    const piVerifyEnv = buildPiVerifyEnv({
+      scratchDir: piScratchDir,
+      shellHome: piShellHome,
+      buildEnv: piPrepared.buildEnv,
+    });
+    const piVerifyRunScript: RepoVerifyRunScript | undefined =
+      opts.verifyRunScript === undefined
+        ? createPiVerifyRunScript({
+            scratchDir: piScratchDir,
+            buildDirs: piPrepared.buildDirs,
+            ...(piPrepared.seedReadOnlyDir ? { seedReadOnlyDir: piPrepared.seedReadOnlyDir } : {}),
+          })
+        : undefined;
     const verified = await runVerifyToPush({
       workdir: opts.workdir,
       verify: opts.activeVerify!,
       timeoutMs: opts.verifyTimeoutMs,
       attempts: opts.verifyAttempts,
       log: opts.log,
-      ...(opts.verifyRunScript !== undefined ? { runScript: opts.verifyRunScript } : {}),
+      env: piVerifyEnv,
+      ...(opts.verifyRunScript !== undefined
+        ? { runScript: opts.verifyRunScript }
+        : piVerifyRunScript
+          ? { runScript: piVerifyRunScript }
+          : {}),
       resume: async (prompt) => {
         if (opts.abortSignal?.aborted) throw new EngineFailedError("pi worker cancelled", false);
         const resumed = await handle.promptTurn(prompt);

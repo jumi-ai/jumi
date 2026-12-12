@@ -51,6 +51,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { EngineFailedError } from "./engine.ts";
+import { preparePiBuildEnvironment } from "./pi_build_env.ts";
 import {
   collectPiCodemodeCalls,
   createTrustedPiLoaderWithCodemode,
@@ -725,7 +726,12 @@ export function createGuardedPiWorkerBashTool(opts: {
   secrets?: readonly (string | undefined)[];
   toolTimeoutMs?: number;
   onCall?: (command: string, denied: boolean) => void;
-  sandbox?: { scratchDir: string; gitDirs?: readonly string[]; wrapperPath?: string };
+  sandbox?: {
+    scratchDir: string;
+    gitDirs?: readonly string[];
+    wrapperPath?: string;
+    readOnlyExtra?: readonly string[];
+  };
 }): {
   name: string;
   label: string;
@@ -780,7 +786,14 @@ export function createGuardedPiWorkerBashTool(opts: {
         const extra = (opts.scope.allowedRoots ?? []).filter(
           (root) => !base.readWrite.includes(root) && root !== opts.cwd && root !== opts.sandbox?.scratchDir
         );
-        const rules = { ...base, readWrite: [...base.readWrite, ...extra] };
+        const readOnlyExtra = [...(opts.sandbox.readOnlyExtra ?? [])].filter(
+          (root) => !base.readOnly.includes(root) && !base.readWrite.includes(root)
+        );
+        const rules = {
+          ...base,
+          readWrite: [...base.readWrite, ...extra],
+          readOnly: [...base.readOnly, ...readOnlyExtra],
+        };
         spawnCommand = wrapShellCommand(command, rules, {
           wrapperPath: opts.sandbox.wrapperPath ?? reviewSandboxWrapperPath(),
           scratchDir: opts.sandbox.scratchDir,
@@ -1181,7 +1194,7 @@ export async function runPiWorkerAttempt(opts: PiWorkerAttemptOptions): Promise<
     const message = err instanceof Error ? err.message : String(err);
     throw new EngineFailedError(`pi worker refused: cannot create shell scratch dirs: ${message}`, false);
   }
-  const sessionEnv =
+  let sessionEnv =
     opts.shellEnv ??
     buildPiSessionEnv({
       home: shellHome,
@@ -1189,6 +1202,19 @@ export async function runPiWorkerAttempt(opts: PiWorkerAttemptOptions): Promise<
       gitHost: opts.gitHost,
       extra: opts.extraEnv,
     });
+  let piBuildReadOnlyExtra: readonly string[] = [];
+  let piBuildDirs: string[] = [];
+  if (opts.shellEnv === undefined) {
+    const prepared = await preparePiBuildEnvironment({
+      workdir: opts.workdir,
+      scratchDir,
+      shellHome,
+      logger: log,
+    });
+    sessionEnv = { ...sessionEnv, ...prepared.buildEnv };
+    piBuildDirs = prepared.buildDirs;
+    if (prepared.seedReadOnlyDir) piBuildReadOnlyExtra = [prepared.seedReadOnlyDir];
+  }
   const violations = findReviewEnvViolations(sessionEnv);
   if (violations.length > 0) {
     throw new EngineFailedError(
@@ -1204,7 +1230,7 @@ export async function runPiWorkerAttempt(opts: PiWorkerAttemptOptions): Promise<
     scratchDir,
     agentDir,
     shellHome,
-    extraWriteRoots: opts.extraWriteRoots,
+    extraWriteRoots: [...(opts.extraWriteRoots ?? []), ...piBuildDirs],
     gitDirs: resolveWorktreeGitDirsSync(opts.workdir),
   });
   // Missing enforcement fails closed: an empty allow-list never authorizes.
@@ -1252,6 +1278,7 @@ export async function runPiWorkerAttempt(opts: PiWorkerAttemptOptions): Promise<
             scratchDir,
             gitDirs: resolveWorktreeGitDirsSync(opts.workdir),
             wrapperPath: reviewSandboxWrapperPath(),
+            ...(piBuildReadOnlyExtra.length > 0 ? { readOnlyExtra: piBuildReadOnlyExtra } : {}),
           },
         }
       : {}),
