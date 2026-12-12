@@ -1041,6 +1041,9 @@ interface PiFollowUpFeedback {
   ciMarkdown: string | undefined;
   /** Whether the legacy auto-rerun gate is on for this head. */
   autoRerunEnabled: boolean;
+  snapshot: import("./pr_snapshot.ts").PrSnapshot;
+  feedbackCommentIds: number[];
+  feedbackReviewIds: number[];
 }
 
 /**
@@ -1126,6 +1129,8 @@ async function loadPiFollowUpFeedback(
       ...(snapshot.pendingLastReview ? { lastReview: snapshot.pendingLastReview } : {}),
       currentInlines: unresolvedJumiInlines(snapshot.items),
     });
+    const feedbackCommentIds = [...feedback.commentIds];
+    const feedbackReviewIds = [...feedback.reviewIds];
     let feedbackMarkdown = feedback.markdown;
     const headFailure = (snapshot as { headSettingsFailure?: string }).headSettingsFailure;
     if (headFailure && headFailure.trim()) {
@@ -1151,6 +1156,9 @@ async function loadPiFollowUpFeedback(
       ci: snapshot.ci,
       ciMarkdown,
       autoRerunEnabled: isAutoRerunFlakesEnabled(failOpenLoadFromSnapshot(snapshot.settings)),
+      snapshot,
+      feedbackCommentIds,
+      feedbackReviewIds,
     };
   } catch (err) {
     log(
@@ -1316,6 +1324,7 @@ export async function runPiWorkerJob(
   let followUpAutoRerun = true;
   let followUpBaseRef: string | undefined;
   let followUpBaseSha: string | undefined;
+  let followUpGateState: import("./pi_followup_gate.ts").PiFollowUpGateState | undefined;
   let prSeed: string | null | undefined;
   let piClosingKeyword: string | undefined;
   if (opts.kind === "follow-up" && opts.prNumber !== undefined) {
@@ -1357,6 +1366,31 @@ export async function runPiWorkerJob(
     followUpAutoRerun = loaded.autoRerunEnabled;
     followUpBaseRef = prepared.pr.base.ref || opts.defaultBranch;
     followUpBaseSha = prepared.pr.base.sha;
+    // Documented no-op (jumi#1211): workflow completion is an occasion to check for work.
+    const gate = (await import("./pi_followup_gate.ts")).decidePiFollowUpGate(loaded.snapshot, {
+      liveHeadSha: prepared.pr.head.sha,
+      triggerEvent: opts.trigger?.event,
+      botUsername: opts.config.botUsername,
+      forgeKind: opts.forgeKind,
+      fallbackHasFeedback: loaded.snapshot.hasFeedback,
+    });
+    followUpGateState = {
+      snapshot: loaded.snapshot,
+      feedbackCommentIds: loaded.feedbackCommentIds,
+      feedbackReviewIds: loaded.feedbackReviewIds,
+      hasFeedbackWork: gate.hasFeedbackWork,
+      liveHeadSha: prepared.pr.head.sha,
+    };
+    if (gate.skip) {
+      log(gate.reason);
+      await release?.cleanup().catch(() => undefined);
+      await savePi({
+        kind: "skip",
+        reason: gate.reason,
+        piAttempt: buildPiAttemptStamp({ route: firstRoute, role, outcome: "ok" }),
+      });
+      return { status: "skipped", reason: gate.reason };
+    }
     try {
       await writeFile(join(workdir, "JUMI_FEEDBACK.md"), followUpFeedback, "utf8");
     } catch (err) {
@@ -1737,6 +1771,21 @@ export async function runPiWorkerJob(
         result = redResult;
       }
     }
+    await (await import("./pi_followup_gate.ts"))
+      .recordPiFollowUpGateStateIfNeeded(
+        {
+          home: opts.config.home,
+          owner: opts.owner,
+          repo: opts.repo,
+          issueNumber: opts.issueNumber,
+          prNumber: opts.prNumber,
+          kind: opts.kind,
+          forgeKind: opts.forgeKind,
+          status: result.status,
+        },
+        followUpGateState
+      )
+      .catch(() => undefined);
     await abandonPiWorkerTerminalProvenance(piProvenanceOpts, result, log);
     if ((opts.kind === "follow-up" || opts.kind === "conflict") && opts.prNumber !== undefined) {
       const rawDescription = await resolveWorkerPrBody(store, workdir, log, prSeed);
