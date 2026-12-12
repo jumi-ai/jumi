@@ -600,11 +600,8 @@ export async function handleWorkerWebhookEvent(
         if (isReopenClear) {
           const [reopenOwner, reopenRepo] = payload.repository.full_name.split("/");
           if (reopenOwner && reopenRepo) {
-            await deps.sits
-              ?.clearPullClosed?.(reopenOwner, reopenRepo, payload.pull_request.number)
-              .catch((err: unknown) => {
-                if (isQueueUnavailable(err)) throw err;
-              });
+            // One shared helper clears both the legacy closed marker and the
+            // repair suppression; a ledger outage throws so ingress answers 503.
             await handleRecoveryReopen(deps.sits, reopenOwner, reopenRepo, payload.pull_request.number).catch(
               (err: unknown) => {
                 if (isQueueUnavailable(err)) throw err;
@@ -1314,13 +1311,12 @@ export async function handleWorkerWebhookEvent(
     }
 
     const payload = parseIssuesPayload(rawBody);
-    if (payload.action === "reopened" || payload.action === "opened") {
+    // Reopen evidence for issues is `reopened` only; one shared helper
+    // clears both the legacy closed marker and the repair suppression.
+    if (payload.action === "reopened") {
       try {
         const [reOwner, reRepo] = payload.repository.full_name.split("/");
         if (reOwner && reRepo) {
-          await deps.sits?.clearPullClosed?.(reOwner, reRepo, payload.issue.number).catch((err: unknown) => {
-            if (isQueueUnavailable(err)) throw err;
-          });
           await handleRecoveryReopen(deps.sits, reOwner, reRepo, payload.issue.number).catch((err: unknown) => {
             if (isQueueUnavailable(err)) throw err;
           });

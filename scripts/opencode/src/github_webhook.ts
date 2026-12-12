@@ -1638,7 +1638,10 @@ export async function handleGithubWebhookEvent(
     if (event !== "issues") return skipped(`unsupported event ${event ?? "unknown"}`, logger);
 
     const payload = parseIssuesPayload(rawBody);
-    if (payload.action === "reopened" || payload.action === "opened")
+    // Reopen evidence for issues is `reopened` only. A ledger outage
+    // propagates to the outer catch below so ingress answers 503 and the
+    // forge retries instead of acking 202 behind a stale closed marker.
+    if (payload.action === "reopened")
       await clearRecoveryReopenBestEffort(deps.worker.sits, payload.repository.full_name, payload.issue.number);
     if (payload.action === "closed" || payload.action === "merged") {
       try {
