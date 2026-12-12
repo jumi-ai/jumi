@@ -882,6 +882,3 @@ export async function markRecoveryIssueClosed(
     // Best-effort marker only.
   }
 }
-
-/** Back-compat alias: queue-unavailable failures still propagate to a 503. */
-export const markRecoveryIssueClosedBestEffort = markRecoveryIssueClosed;
