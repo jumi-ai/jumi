@@ -210,9 +210,7 @@ describe("publishPiPersistedReview suppression", () => {
       prState: "closed",
       prMerged: true,
     });
-    await expect(publishPiPersistedReview(api, config(), row(), () => undefined)).rejects.toThrow(
-      /withholds writes/
-    );
+    await expect(publishPiPersistedReview(api, config(), row(), () => undefined)).rejects.toThrow(/withholds writes/);
     expect(writes).toEqual({ reviews: 0, comments: 0, commentUpdates: 0, submits: 0, statuses: 0 });
   });
 
