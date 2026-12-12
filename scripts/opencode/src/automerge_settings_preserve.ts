@@ -5,7 +5,12 @@ import {
   resolveLabelNames,
 } from "./automerge_decision.ts";
 import { fallbackPolicyDeployment, resolveRepoPolicy } from "./repo_policy.ts";
-import { compileReviewExcludePatterns, partitionReviewExcludedFiles, type RepoSettingsLoad } from "./repo_settings.ts";
+import {
+  compileReviewExcludePatterns,
+  partitionReviewExcludedFiles,
+  repoMode,
+  type RepoSettingsLoad,
+} from "./repo_settings.ts";
 import { errorMessage } from "./util/error.ts";
 
 /**
@@ -14,8 +19,10 @@ import { errorMessage } from "./util/error.ts";
  * the live PR still shows an armed request whose `auto_merge.enabled_by`
  * is a named GitHub `User` distinct from Jumi (bot, Jumi, or unattributed
  * stays on the cancellation path), and root `.jumi.yml` is the sole reason
- * to cancel (no conflicting/`no_automerge`/unadmitted label and no
- * left-out file would cancel anyway). Never schedules or re-arms: callers
+ * to cancel (no conflicting/`no_automerge`/unadmitted label, no
+ * left-out file, no `automerge: false` opt-out without an admitted label,
+ * and no restricted repository mode would cancel anyway). Never schedules
+ * or re-arms: callers
  * return without any enable/disable call or sticky when this resolves true.
  * Never throws.
  */
@@ -87,6 +94,7 @@ export async function shouldPreservePersonsSettingsSchedule(opts: {
   const names = resolveLabelNames(settings);
   const prLabels = (live.labels ?? []) as AutomergeLabelList;
   if (hasLabelCaseInsensitive(prLabels, names.noAutomergeLabel)) return false;
+  let forcedByLabel = false;
   if (hasLabelCaseInsensitive(prLabels, names.automergeLabel)) {
     const { isAutomergeLabelAdmitted } = await import("./automerge.ts");
     const verdict = await isAutomergeLabelAdmitted({
@@ -101,6 +109,7 @@ export async function shouldPreservePersonsSettingsSchedule(opts: {
       log: opts.log,
     });
     if (!verdict.admitted) return false;
+    forcedByLabel = true;
   }
   if (settings.state === "valid" && settings.reviewExclude.length > 0) {
     const compiled = compileReviewExcludePatterns(settings.reviewExclude);
@@ -109,6 +118,12 @@ export async function shouldPreservePersonsSettingsSchedule(opts: {
       if (excluded.length > 0) return false;
     }
   }
+  // Mirror the restore/schedule gates: preservation applies only when the
+  // default-branch policy otherwise allows automerge (opted in directly or
+  // forced by an admitted label) in full mode. An opt-out or restricted
+  // repo is another cancel reason, so follow the cancellation path there.
+  if (!forcedByLabel && settings.automerge !== true) return false;
+  if (repoMode(settings) !== "full") return false;
   opts.log(
     `automerge settings preserved for ${opts.owner}/${opts.repo}#${opts.prNumber}: person's request stays armed after strict refresh`
   );
