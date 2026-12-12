@@ -11,27 +11,6 @@ export interface WebhookPolicy {
   sameRepoOnly?: boolean;
 }
 
-export const GITEA_DENIED_REPOS_ENV = "GITEA_DENIED_REPOS";
-export const GITEA_SAME_REPO_ONLY_ENV = "GITEA_SAME_REPO_ONLY";
-export const JUMI_SAME_REPO_ONLY_ENV = "JUMI_SAME_REPO_ONLY";
-
-/** Parse `GITEA_DENIED_REPOS` into trimmed `owner/repo` entries (malformed entries are dropped). */
-export function parseGiteaDeniedRepos(value: string | undefined | null): string[] {
-  if (!value) return [];
-  const out: string[] = [];
-  const seen = new Set<string>();
-  for (const part of value.split(",")) {
-    const trimmed = part.trim();
-    if (!trimmed) continue;
-    const canonical = canonicalRepoFullName(trimmed);
-    if (!canonical) continue;
-    if (seen.has(canonical)) continue;
-    seen.add(canonical);
-    out.push(canonical);
-  }
-  return out;
-}
-
 /** Canonical `owner/repo` (lowercased) or undefined when the identity is malformed/ambiguous. */
 export function canonicalRepoFullName(fullName: unknown): string | undefined {
   if (typeof fullName !== "string") return undefined;
@@ -66,7 +45,7 @@ export function isDeniedRepoFullName(fullName: string, deniedRepos: readonly str
   return false;
 }
 
-export function isDeniedRepoPolicy(fullName: string, policy: WebhookPolicy): boolean {
+function isDeniedRepoPolicy(fullName: string, policy: WebhookPolicy): boolean {
   return isDeniedRepoFullName(fullName, deniedListFor(policy));
 }
 
@@ -74,11 +53,6 @@ function truthyFlag(value: string | undefined | null): boolean {
   if (value === undefined || value === null) return false;
   const normalized = value.trim().toLowerCase();
   return ["1", "true", "yes", "y", "on"].includes(normalized);
-}
-
-/** Parse the opt-in same-repo-only flag from either deployment variable. */
-export function parseSameRepoOnly(env: Record<string, string | undefined>): boolean {
-  return truthyFlag(env[GITEA_SAME_REPO_ONLY_ENV]) || truthyFlag(env[JUMI_SAME_REPO_ONLY_ENV]);
 }
 
 /** Whether the policy opts into same-repo-only PR heads. */
