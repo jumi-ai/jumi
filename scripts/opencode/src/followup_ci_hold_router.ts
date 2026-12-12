@@ -3,8 +3,9 @@
  *
  * Keeps `github_webhook.ts` and `server.ts` under the file-size ratchet by
  * owning the hold-or-enqueue branch and the bounded recovery tick. Holds
- * live in `followup_ci_holds` (Postgres, memory fallback for tests); the
- * normal ledger only ever sees the single released ordinary evaluation.
+ * live in `followup_ci_holds` (Postgres; memory store only when no `sql`
+ * client is present, i.e. tests). The normal ledger only ever sees the
+ * single released ordinary evaluation.
  */
 import {
   decideFollowUpCiHold,
@@ -138,6 +139,8 @@ export async function enqueueWorkflowFollowUpsWithHold(opts: {
   followupDelivery: string;
   receivedAt: string;
   nowMs?: number;
+  /** Test seam for the hold predicate; defaults to the live CI/feedback decision. */
+  decideHold?: typeof decideFollowUpCiHold;
 }): Promise<Response> {
   const nowMs = opts.nowMs ?? Date.now();
   const logger = opts.logger;
@@ -149,6 +152,8 @@ export async function enqueueWorkflowFollowUpsWithHold(opts: {
       typeof (api as Record<string, unknown>).listCheckRuns === "function" ||
       typeof (api as Record<string, unknown>).listActionJobs === "function");
   const results: Array<{ key: string; queued: boolean; deferred?: boolean }> = [];
+  const heldKeys = new Set<string>();
+  const decideHold = opts.decideHold ?? decideFollowUpCiHold;
   for (const partial of opts.jobs) {
     const prNumber = partial.prNumber ?? 0;
     const liveHeadSha = (partial.headSha ?? "").trim();
@@ -241,7 +246,7 @@ export async function enqueueWorkflowFollowUpsWithHold(opts: {
       });
       continue;
     }
-    const decision = await decideFollowUpCiHold({
+    const decision = await decideHold({
       api: api as Record<string, unknown>,
       owner: partial.owner,
       repo: partial.repo,
@@ -260,7 +265,26 @@ export async function enqueueWorkflowFollowUpsWithHold(opts: {
     });
     const holdKey = followUpHoldKey(partial.owner, partial.repo, prNumber, liveHeadSha);
     if (!decision.hold) {
-      const existing = await findFollowUpCiHold(opts.holdStore, holdKey);
+      let existing: Awaited<ReturnType<typeof findFollowUpCiHold>>;
+      try {
+        existing = await findFollowUpCiHold(opts.holdStore, holdKey);
+      } catch (err) {
+        // Durability unreadable: fail open (enqueue as today) rather than
+        // drop the wake or claim a wait that may not be durable.
+        logger(
+          `followup-ci-hold fallback admission for ${partial.owner}/${partial.repo}#${prNumber}: hold read failed keeps today's behavior: ${errorMessage(err)}`
+        );
+        const job: IssueJob = { ...partial, delivery: opts.followupDelivery, receivedAt: opts.receivedAt };
+        const result = await opts.workerQueue.enqueue(job);
+        logger(`${result.queued ? "queued" : "deduped"} ${result.key} delivery=${job.delivery}`);
+        if (result.queued) await clearSit(opts.sits, job.owner, job.repo, job.issueNumber);
+        results.push({
+          key: result.key,
+          queued: result.queued,
+          ...(result.deferred ? { deferred: result.deferred } : {}),
+        });
+        continue;
+      }
       if (existing) {
         await deleteFollowUpCiHold(opts.holdStore, holdKey);
         const release: IssueJob = holdJobFor(partial, opts.followupDelivery, opts.receivedAt);
@@ -290,18 +314,37 @@ export async function enqueueWorkflowFollowUpsWithHold(opts: {
       continue;
     }
     const generation = await latchGeneration(opts.holdStore, partial.owner, partial.repo, partial.issueNumber);
-    const inserted = await insertFollowUpCiHoldIfMissing(opts.holdStore, {
-      jobKey: holdKey,
-      owner: partial.owner,
-      repo: partial.repo,
-      prNumber,
-      issueNumber: partial.issueNumber,
-      headSha: liveHeadSha,
-      delivery: opts.followupDelivery,
-      generation,
-      firstSeenMs: decision.firstSeenMs,
-      waitUntilMs: decision.waitUntilMs,
-    });
+    let inserted: boolean;
+    try {
+      inserted = await insertFollowUpCiHoldIfMissing(opts.holdStore, {
+        jobKey: holdKey,
+        owner: partial.owner,
+        repo: partial.repo,
+        prNumber,
+        issueNumber: partial.issueNumber,
+        headSha: liveHeadSha,
+        delivery: opts.followupDelivery,
+        generation,
+        firstSeenMs: decision.firstSeenMs,
+        waitUntilMs: decision.waitUntilMs,
+      });
+    } catch (err) {
+      // Durable write failed: fail open (enqueue as today) and never claim
+      // a `waiting` hold backed only by memory; a restart would lose it.
+      logger(
+        `followup-ci-hold fallback admission for ${partial.owner}/${partial.repo}#${prNumber}: hold write failed keeps today's behavior: ${errorMessage(err)}`
+      );
+      const job: IssueJob = { ...partial, delivery: opts.followupDelivery, receivedAt: opts.receivedAt };
+      const result = await opts.workerQueue.enqueue(job);
+      logger(`${result.queued ? "queued" : "deduped"} ${result.key} delivery=${job.delivery}`);
+      if (result.queued) await clearSit(opts.sits, job.owner, job.repo, job.issueNumber);
+      results.push({
+        key: result.key,
+        queued: result.queued,
+        ...(result.deferred ? { deferred: result.deferred } : {}),
+      });
+      continue;
+    }
     if (inserted) {
       logger(
         `followup-ci-hold wait ${holdKey} delivery=${opts.followupDelivery} until=${new Date(decision.waitUntilMs).toISOString()} (pending CI, no feedback)`
@@ -310,11 +353,12 @@ export async function enqueueWorkflowFollowUpsWithHold(opts: {
       logger(`followup-ci-hold deduped ${holdKey} delivery=${opts.followupDelivery} (wait retained)`);
       await rememberMutex(opts.sits, partial.owner, partial.repo, partial.issueNumber);
     }
+    heldKeys.add(holdKey);
     results.push({ key: holdKey, queued: false });
   }
   if (results.length === 1 && results[0]) {
     const only = results[0];
-    if (!only.queued && (await findFollowUpCiHold(opts.holdStore, only.key))) {
+    if (!only.queued && heldKeys.has(only.key)) {
       return json(202, { queued: false, waiting: true, key: only.key });
     }
     return json(202, only);

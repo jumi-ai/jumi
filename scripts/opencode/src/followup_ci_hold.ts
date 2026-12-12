@@ -142,30 +142,29 @@ type HoldStore = object;
 
 export async function findFollowUpCiHold(store: HoldStore, holdKey: string): Promise<FollowUpCiHoldRow | undefined> {
   const sql = holdSqlFor(store);
+  // No `sql` client means the in-process test store; production SQL errors
+  // propagate so the router fails open instead of claiming a durable wait
+  // from memory (a restart would lose the collapsed wake with no retry).
   if (!sql) return memoryMapFor(store as object).get(holdKey);
-  try {
-    await ensureHoldTable(sql);
-    const rows = (await sql.unsafe(
-      `SELECT job_key, owner, repo, pr_number, issue_number, head_sha, delivery, generation, first_seen_ms, wait_until_ms FROM followup_ci_holds WHERE job_key = $1 LIMIT 1`,
-      [holdKey]
-    )) as Array<Record<string, unknown>>;
-    const row = rows[0];
-    if (!row) return undefined;
-    return {
-      jobKey: String(row.job_key),
-      owner: String(row.owner),
-      repo: String(row.repo),
-      prNumber: Number(row.pr_number),
-      issueNumber: Number(row.issue_number),
-      headSha: String(row.head_sha),
-      delivery: String(row.delivery ?? ""),
-      generation: Number(row.generation ?? 0),
-      firstSeenMs: Number(row.first_seen_ms),
-      waitUntilMs: Number(row.wait_until_ms),
-    };
-  } catch {
-    return memoryMapFor(store as object).get(holdKey);
-  }
+  await ensureHoldTable(sql);
+  const rows = (await sql.unsafe(
+    `SELECT job_key, owner, repo, pr_number, issue_number, head_sha, delivery, generation, first_seen_ms, wait_until_ms FROM followup_ci_holds WHERE job_key = $1 LIMIT 1`,
+    [holdKey]
+  )) as Array<Record<string, unknown>>;
+  const row = rows[0];
+  if (!row) return undefined;
+  return {
+    jobKey: String(row.job_key),
+    owner: String(row.owner),
+    repo: String(row.repo),
+    prNumber: Number(row.pr_number),
+    issueNumber: Number(row.issue_number),
+    headSha: String(row.head_sha),
+    delivery: String(row.delivery ?? ""),
+    generation: Number(row.generation ?? 0),
+    firstSeenMs: Number(row.first_seen_ms),
+    waitUntilMs: Number(row.wait_until_ms),
+  };
 }
 
 export async function insertFollowUpCiHoldIfMissing(store: HoldStore, hold: FollowUpCiHoldRow): Promise<boolean> {
@@ -176,76 +175,73 @@ export async function insertFollowUpCiHoldIfMissing(store: HoldStore, hold: Foll
     map.set(hold.jobKey, { ...hold });
     return true;
   }
-  try {
-    await ensureHoldTable(sql);
-    const rows = (await sql.unsafe(
-      `INSERT INTO followup_ci_holds (job_key, owner, repo, pr_number, issue_number, head_sha, delivery, generation, first_seen_ms, wait_until_ms) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT (job_key) DO NOTHING RETURNING job_key`,
-      [
-        hold.jobKey,
-        hold.owner,
-        hold.repo,
-        hold.prNumber,
-        hold.issueNumber,
-        hold.headSha,
-        hold.delivery,
-        hold.generation,
-        hold.firstSeenMs,
-        hold.waitUntilMs,
-      ]
-    )) as Array<unknown>;
-    if (rows.length > 0) return true;
-    return false;
-  } catch {
-    const map = memoryMapFor(store as object);
-    if (map.has(hold.jobKey)) return false;
-    map.set(hold.jobKey, { ...hold });
-    return true;
-  }
+  // Production SQL failures throw: the router fails open (enqueue as today)
+  // and never reports a durable `waiting` hold backed only by memory.
+  await ensureHoldTable(sql);
+  const rows = (await sql.unsafe(
+    `INSERT INTO followup_ci_holds (job_key, owner, repo, pr_number, issue_number, head_sha, delivery, generation, first_seen_ms, wait_until_ms) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT (job_key) DO NOTHING RETURNING job_key`,
+    [
+      hold.jobKey,
+      hold.owner,
+      hold.repo,
+      hold.prNumber,
+      hold.issueNumber,
+      hold.headSha,
+      hold.delivery,
+      hold.generation,
+      hold.firstSeenMs,
+      hold.waitUntilMs,
+    ]
+  )) as Array<unknown>;
+  if (rows.length > 0) return true;
+  return false;
 }
 
 export async function deleteFollowUpCiHold(store: HoldStore, holdKey: string): Promise<void> {
-  memoryMapFor(store as object).delete(holdKey);
   const sql = holdSqlFor(store);
-  if (!sql) return;
+  if (!sql) {
+    memoryMapFor(store as object).delete(holdKey);
+    return;
+  }
   try {
     await ensureHoldTable(sql);
     await sql.unsafe(`DELETE FROM followup_ci_holds WHERE job_key = $1`, [holdKey]);
   } catch {
-    // Best-effort: memory already cleared.
+    // Best-effort.
   }
 }
 
 export async function listFollowUpCiHolds(store: HoldStore): Promise<FollowUpCiHoldRow[]> {
   const sql = holdSqlFor(store);
   if (!sql) return [...memoryMapFor(store as object).values()];
-  try {
-    await ensureHoldTable(sql);
-    const rows = (await sql.unsafe(
-      `SELECT job_key, owner, repo, pr_number, issue_number, head_sha, delivery, generation, first_seen_ms, wait_until_ms FROM followup_ci_holds ORDER BY first_seen_ms ASC LIMIT 200`
-    )) as Array<Record<string, unknown>>;
-    return rows.map((row) => ({
-      jobKey: String(row.job_key),
-      owner: String(row.owner),
-      repo: String(row.repo),
-      prNumber: Number(row.pr_number),
-      issueNumber: Number(row.issue_number),
-      headSha: String(row.head_sha),
-      delivery: String(row.delivery ?? ""),
-      generation: Number(row.generation ?? 0),
-      firstSeenMs: Number(row.first_seen_ms),
-      waitUntilMs: Number(row.wait_until_ms),
-    }));
-  } catch {
-    return [...memoryMapFor(store as object).values()];
-  }
+  // Production SQL failures propagate; recovery logs and retains a future
+  // opportunity on the next tick instead of serving a memory snapshot.
+  await ensureHoldTable(sql);
+  const rows = (await sql.unsafe(
+    `SELECT job_key, owner, repo, pr_number, issue_number, head_sha, delivery, generation, first_seen_ms, wait_until_ms FROM followup_ci_holds ORDER BY first_seen_ms ASC LIMIT 200`
+  )) as Array<Record<string, unknown>>;
+  return rows.map((row) => ({
+    jobKey: String(row.job_key),
+    owner: String(row.owner),
+    repo: String(row.repo),
+    prNumber: Number(row.pr_number),
+    issueNumber: Number(row.issue_number),
+    headSha: String(row.head_sha),
+    delivery: String(row.delivery ?? ""),
+    generation: Number(row.generation ?? 0),
+    firstSeenMs: Number(row.first_seen_ms),
+    waitUntilMs: Number(row.wait_until_ms),
+  }));
 }
 
 export async function rearmFollowUpCiHold(store: HoldStore, holdKey: string, waitUntilMs: number): Promise<void> {
-  const map = memoryMapFor(store as object);
-  const existing = map.get(holdKey);
-  if (existing) map.set(holdKey, { ...existing, waitUntilMs });
   const sql = holdSqlFor(store);
-  if (!sql) return;
+  if (!sql) {
+    const map = memoryMapFor(store as object);
+    const existing = map.get(holdKey);
+    if (existing) map.set(holdKey, { ...existing, waitUntilMs });
+    return;
+  }
   try {
     await ensureHoldTable(sql);
     await sql.unsafe(`UPDATE followup_ci_holds SET wait_until_ms = $2 WHERE job_key = $1`, [holdKey, waitUntilMs]);
