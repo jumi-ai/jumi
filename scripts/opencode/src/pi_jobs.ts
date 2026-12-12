@@ -1208,7 +1208,7 @@ export async function runPiWorkerJob(
         opts.owner,
         opts.repo,
         opts.issueNumber,
-        ...(branchPrefix !== undefined ? { branchPrefix } : {})
+        branchPrefix !== undefined ? { branchPrefix } : undefined
       );
       if (blockers.status === "stuck") {
         await upsertWorkerComment(

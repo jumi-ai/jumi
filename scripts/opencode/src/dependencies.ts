@@ -24,10 +24,7 @@ export type DependencyReadContext = {
 
 const DEPENDENCY_READ_CONTEXT = Symbol.for("jumi.dependencyReadContext");
 
-export function enrichDependencyReadError(
-  err: unknown,
-  context: DependencyReadContext
-): Error {
+export function enrichDependencyReadError(err: unknown, context: DependencyReadContext): Error {
   const base = err instanceof Error ? err : new Error(errorMessage(err));
   try {
     Object.defineProperty(base, DEPENDENCY_READ_CONTEXT, { value: context, enumerable: false });
