@@ -17,8 +17,17 @@ type CarryEvaluation =
   | { kind: "refused"; reason: string }
   | { kind: "no-previous" };
 
-/** Full carry evaluation without settings: find previous, check verdict, check git. */
-async function evaluateCarry(opts: {
+/**
+ * Full carry evaluation without settings: find previous, check verdict, check git.
+ *
+ * Pi-only options extend the legacy gate without changing its defaults:
+ * `targetTipSha` constrains the merge's second parent to the recorded target
+ * tip, `pullRenamed`/`strictRenames`/`requirePullFiles`/`useNoRenames` add the
+ * rename and proof guards, `label` prefixes the git-half log lines, and
+ * `redeliverCarried` republishes an already-carried head instead of refusing
+ * it as already reviewed.
+ */
+export async function evaluateCarry(opts: {
   comments: readonly Comment[];
   reviews: readonly PullReview[];
   inlines: readonly InlineComment[];
@@ -33,6 +42,20 @@ async function evaluateCarry(opts: {
   log?: (message: string) => void;
   /** Signed-block verification coordinates (secret, identity, repo/PR). The evaluated head is set here. */
   trust?: ReviewTrustCtx;
+  /** Recorded target tip the merge's second parent must equal or descend from (Pi path). */
+  targetTipSha?: string;
+  /** True when any PR file is a rename: declines as ambiguous (Pi path). */
+  pullRenamed?: boolean;
+  /** When true, a rename score in the merge diff declines as ambiguous (Pi path). */
+  strictRenames?: boolean;
+  /** When true, an empty PR file list declines as incomplete proof (Pi path). */
+  requirePullFiles?: boolean;
+  /** When true, the merge diff passes `--no-renames` (Pi path). */
+  useNoRenames?: boolean;
+  /** Log prefix for the git half of the gate (`carry`, `pi carry`). */
+  label?: string;
+  /** When true, a head that already names this carried verdict republishes it (Pi redelivery). */
+  redeliverCarried?: boolean;
 }): Promise<CarryEvaluation> {
   const carryTrust: ReviewTrustCtx | undefined = opts.trust
     ? { ...opts.trust, headSha: opts.headSha, log: opts.log ?? opts.trust.log }
@@ -58,7 +81,20 @@ async function evaluateCarry(opts: {
   if (blockers && !pendingPayload) {
     return { kind: "refused", reason: "previous review has open findings" };
   }
-  if (shaMatches(withVerdict.sha, opts.headSha)) return { kind: "refused", reason: "head already reviewed" };
+  if (shaMatches(withVerdict.sha, opts.headSha)) {
+    // Pi redelivery: the head already names this green verdict. Re-publish
+    // it without a model so a duplicate delivery leaves one effective
+    // verdict. The legacy path keeps refusing as already reviewed.
+    if (opts.redeliverCarried === true && withVerdict.carriedFrom && !blockers) {
+      return {
+        kind: "carried",
+        markdown: withVerdict.body,
+        previousSha: withVerdict.carriedFrom,
+        findings,
+      };
+    }
+    return { kind: "refused", reason: "head already reviewed" };
+  }
   // Prefer the signed head as the ancestry anchor when it verifies; the
   // marker SHA otherwise. A mismatch between the two on a verified block
   // refuses below unless the merge proves the signed head.
@@ -66,6 +102,12 @@ async function evaluateCarry(opts: {
   const clean = await checkCleanMerge({
     previousSha: anchorSha,
     pullFilenames: opts.pullFilenames,
+    ...(opts.pullRenamed !== undefined ? { pullRenamed: opts.pullRenamed } : {}),
+    ...(opts.strictRenames !== undefined ? { strictRenames: opts.strictRenames } : {}),
+    ...(opts.requirePullFiles !== undefined ? { requirePullFiles: opts.requirePullFiles } : {}),
+    ...(opts.useNoRenames !== undefined ? { useNoRenames: opts.useNoRenames } : {}),
+    ...(opts.targetTipSha !== undefined ? { targetTipSha: opts.targetTipSha } : {}),
+    ...(opts.label !== undefined ? { label: opts.label } : {}),
     git: opts.git,
     cwd: opts.cwd,
     env: opts.env,
@@ -130,6 +172,20 @@ export async function tryCarryReview<T>(opts: {
   publish: (markdown: string, previousSha: string, findings: string[]) => Promise<T>;
   /** Signed-block verification coordinates (secret, identity, repo/PR). The evaluated head is set here. */
   trust?: ReviewTrustCtx;
+  /** Recorded target tip the merge's second parent must equal or descend from (Pi path). */
+  targetTipSha?: string;
+  /** True when any PR file is a rename: declines as ambiguous (Pi path). */
+  pullRenamed?: boolean;
+  /** When true, a rename score in the merge diff declines as ambiguous (Pi path). */
+  strictRenames?: boolean;
+  /** When true, an empty PR file list declines as incomplete proof (Pi path). */
+  requirePullFiles?: boolean;
+  /** When true, the merge diff passes `--no-renames` (Pi path). */
+  useNoRenames?: boolean;
+  /** Log prefix for the git half of the gate (`carry`, `pi carry`). */
+  label?: string;
+  /** When true, a head that already names this carried verdict republishes it (Pi redelivery). */
+  redeliverCarried?: boolean;
 }): Promise<T | undefined> {
   if (!opts.settingsEnabled) return undefined;
   const evaluated = await evaluateCarry(opts);

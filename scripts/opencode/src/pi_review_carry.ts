@@ -11,14 +11,8 @@
 import type { Comment, InlineComment, PullFile, PullReview } from "./ports.ts";
 import { fallbackPolicyDeployment, resolveRepoPolicy } from "./repo_policy.ts";
 import { isReviewCarryEnabled } from "./repo_settings.ts";
-import {
-  buildCarriedMarkdown,
-  checkCleanMerge,
-  findPreviousReviewWithVerdict,
-  hasOpenBlockers,
-  shaMatches,
-} from "./review_carry_common.ts";
-import { type ReviewTrustCtx, resolveReviewFacts } from "./review_facts.ts";
+import { evaluateCarry } from "./review_carry.ts";
+import { type ReviewTrustCtx } from "./review_facts.ts";
 import { defaultForgeIdentity } from "./review_meta.ts";
 import { errorMessage } from "./util/error.ts";
 import { type GitRunner, runGit } from "./workspace.ts";
@@ -129,39 +123,10 @@ export async function evaluatePiCarry(opts: {
     headSha: opts.headSha,
     log,
   };
-  const withVerdict = findPreviousReviewWithVerdict({
-    comments,
-    reviews,
-    inlines,
-    botUsername: opts.botUsername,
-    marker,
-    trust,
-  });
-  if (!withVerdict) return undefined;
-  if (withVerdict.state !== "success") {
-    log(`pi carry refused: previous review not success`);
-    return undefined;
-  }
-  const pendingPayload =
-    withVerdict.resolved?.source === "text" && withVerdict.resolved.reason === "head-rule"
-      ? withVerdict.resolved.payload
-      : undefined;
-  let findings = withVerdict.findings;
-  let blockers = withVerdict.resolved?.facts.hasOpenBlockers ?? hasOpenBlockers(findings);
-  if (blockers && !pendingPayload) {
-    log(`pi carry refused: previous review has open findings`);
-    return undefined;
-  }
-  // Redelivery of the same carried result: the head already names this
-  // green verdict. Re-publish it without a model so a duplicate delivery
-  // leaves one effective verdict.
-  if (shaMatches(withVerdict.sha, opts.headSha)) {
-    if (withVerdict.carriedFrom && !blockers) {
-      return { markdown: withVerdict.body, previousSha: withVerdict.carriedFrom, findings };
-    }
-    return undefined;
-  }
-  const anchorSha = pendingPayload?.head ?? withVerdict.sha;
+  // Shared carry gate (`review_carry.ts`): find previous, check the green
+  // verdict, prove the clean merge, refresh a verified ancestor. Pi-only
+  // guards (target tip, rename handling, redelivery) ride as options so the
+  // head rule lives in one place.
   const git = opts.git ?? runGit;
   const gitEnv: Record<string, string | undefined> = {
     PATH: process.env.PATH,
@@ -173,57 +138,39 @@ export async function evaluatePiCarry(opts: {
   const pullRenamed = opts.pullFiles.some(
     (file) => (file.status ?? "").toLowerCase() === "renamed" || (file.previous_filename ?? "").trim() !== ""
   );
-  const clean = await checkCleanMerge({
-    previousSha: anchorSha,
+  const evaluated = await evaluateCarry({
+    comments,
+    reviews,
+    inlines,
+    botUsername: opts.botUsername,
+    marker,
+    headSha: opts.headSha,
+    targetBranch: opts.targetBranch,
     pullFilenames: opts.pullFiles.map((file) => file.filename),
-    pullRenamed,
-    strictRenames: true,
-    requirePullFiles: true,
-    useNoRenames: true,
-    targetTipSha: opts.targetTipSha,
-    label: "pi carry",
     git,
     cwd: opts.workspace,
     env: gitEnv,
     log,
+    trust,
+    targetTipSha: opts.targetTipSha,
+    pullRenamed,
+    strictRenames: true,
+    requirePullFiles: true,
+    useNoRenames: true,
+    label: "pi carry",
+    redeliverCarried: true,
   });
-  if (!clean.eligible) {
-    log(
-      `pi carry refused for ${opts.owner}/${opts.repo}#${opts.prNumber}@${opts.headSha}: ${clean.reason ?? "not eligible"}`
-    );
-    return undefined;
-  }
-  if (pendingPayload) {
-    if (!clean.parent1 || !shaMatches(clean.parent1, pendingPayload.head)) {
-      log(`pi carry refused: previous review has open findings`);
-      return undefined;
+  if (evaluated.kind !== "carried") {
+    if (evaluated.kind === "refused") {
+      log(
+        `pi carry refused for ${opts.owner}/${opts.repo}#${opts.prNumber}@${opts.headSha}: ${evaluated.reason}`
+      );
     }
-    const refreshed = resolveReviewFacts({
-      body: withVerdict.body,
-      inlines: withVerdict.inlineSubset,
-      carryMarker: marker,
-      trust: { ...trust, ancestorOk: true },
-    });
-    if (refreshed.source !== "typed") {
-      log(`pi carry refused: previous review has open findings`);
-      return undefined;
-    }
-    findings = [...new Set(refreshed.facts.carryLines)];
-    blockers = refreshed.facts.hasOpenBlockers;
-  }
-  if (blockers) {
-    log(`pi carry refused: previous review has open findings`);
     return undefined;
   }
   return {
-    markdown: buildCarriedMarkdown({
-      marker,
-      headSha: opts.headSha,
-      previousSha: withVerdict.sha,
-      targetBranch: opts.targetBranch,
-      findings,
-    }),
-    previousSha: withVerdict.sha,
-    findings,
+    markdown: evaluated.markdown,
+    previousSha: evaluated.previousSha,
+    findings: evaluated.findings,
   };
 }
