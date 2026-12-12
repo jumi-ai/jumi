@@ -1499,7 +1499,7 @@ export async function runPiWorkerJob(
       botUsername: opts.config.botUsername,
       log,
       gitEnv: release?.env ?? (process.env as Record<string, string | undefined>),
-      ...(opts.setupTimeoutMaxMs !== undefined ? { setupTimeoutMaxMs: opts.setupTimeoutMaxMs } : {}),
+      ...(opts.setupTimeoutMaxMs !== undefined ? { timeoutMaxMs: opts.setupTimeoutMaxMs } : {}),
       sandboxProbe: sandboxProbeOf(opts.seams),
       ...(opts.seams?.setupRunScript ? { runScript: opts.seams.setupRunScript } : {}),
     });
