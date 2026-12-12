@@ -312,8 +312,15 @@ export interface Forge extends AttachmentSupport {
    * Compare a head SHA against a base ref (`head...base`). Resolves the
    * number of base commits not reachable from the head (`total_commits`).
    * Gitea only; absent on forges without an equivalent. Throws when unreadable.
+   * GitHub compare also exposes `behind_by`/`ahead_by` (live target ancestry
+   * for strict refresh); callers prefer `behindBy` when present and fall
+   * back to `totalCommits` for older fakes.
    */
-  compareCommits?(owner: string, repo: string, basehead: string): Promise<{ totalCommits?: number }>;
+  compareCommits?(
+    owner: string,
+    repo: string,
+    basehead: string
+  ): Promise<{ totalCommits?: number; behindBy?: number; aheadBy?: number }>;
   /**
    * Raw file read at a ref (branch name, tag, or SHA); the repository
    * settings file is the only parent-read consumer. Missing paths resolve

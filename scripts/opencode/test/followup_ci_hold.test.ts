@@ -1,0 +1,451 @@
+import { describe, expect, test } from "bun:test";
+import {
+  decideFollowUpCiHold,
+  FOLLOWUP_CI_HOLD_FALLBACK_MS,
+  findFollowUpCiHold,
+  followUpHoldKey,
+  insertFollowUpCiHoldIfMissing,
+  listFollowUpCiHolds,
+} from "../src/followup_ci_hold.ts";
+import { enqueueWorkflowFollowUpsWithHold, recoverFollowUpCiHolds } from "../src/followup_ci_hold_router.ts";
+import { MemorySkipLatchStore } from "../src/skip_latches.ts";
+import type { IssueJob } from "../src/types.ts";
+
+const HEAD = "a".repeat(40);
+const NOW = 1_700_000_000_000;
+
+type PartialFollowUp = Omit<IssueJob, "delivery" | "receivedAt">;
+
+function partial(overrides: Partial<PartialFollowUp> = {}): PartialFollowUp {
+  return {
+    owner: "o",
+    repo: "r",
+    issueNumber: 12,
+    action: "completed",
+    title: "",
+    body: "",
+    htmlUrl: "",
+    issueUpdatedAt: new Date(NOW).toISOString(),
+    defaultBranch: "main",
+    cloneUrl: "",
+    mode: "follow-up",
+    prNumber: 100,
+    headSha: HEAD,
+    trigger: { event: "workflow_job", sender: "workflow_job" },
+    ...overrides,
+  };
+}
+
+function openPr(owner: string, repo: string, prNumber: number) {
+  return {
+    number: prNumber,
+    state: "open",
+    head: { sha: HEAD, ref: "feature", repo: { full_name: `${owner}/${repo}` } },
+    base: { ref: "main" },
+  };
+}
+
+describe("ordinary follow-up CI hold", () => {
+  test("pending sibling holds with no worker enqueue while settled sibling releases one evaluation", async () => {
+    const holdStore: Record<string, unknown> = {};
+    const enqueued: IssueJob[] = [];
+    const logs: string[] = [];
+    const logger = (message: string) => {
+      logs.push(message);
+    };
+    const api = {
+      getPR: async (owner: string, repo: string, prNumber: number) => openPr(owner, repo, prNumber),
+      listCheckRuns: async () => ({}),
+      getIssue: async () => ({ state: "open" }),
+    };
+    const workerQueue = {
+      enqueue: (job: IssueJob) => {
+        enqueued.push(job);
+        return { key: `ledger:${job.owner}/${job.repo}#${job.issueNumber}:${job.headSha}`, queued: true };
+      },
+    };
+    const holdKey = followUpHoldKey("o", "r", 100, HEAD);
+    let calls = 0;
+    const decideHold = async () => {
+      calls++;
+      if (calls === 1) {
+        return {
+          hold: true as const,
+          holdKey,
+          waitUntilMs: NOW + 60_000,
+          waitMarker: "followup-ci-wait-pending:1",
+          firstSeenMs: NOW,
+        };
+      }
+      return { hold: false as const, reason: "settled CI with unhandled failure keeps today's behavior" };
+    };
+
+    const base = {
+      holdStore: holdStore as object,
+      workerQueue,
+      api: api as never,
+      payloadHeadSha: HEAD,
+      payloadHeadBranch: "feature",
+      policy: { botUsername: "jumi[bot]", harnessMode: "pi", forgeKind: "github" },
+      logger,
+      home: "/tmp",
+      forgeKind: "github",
+      defaultBranch: "main",
+      receivedAt: new Date(NOW).toISOString(),
+      nowMs: NOW,
+      decideHold: decideHold as never,
+    };
+
+    // First sibling: pending CI, no feedback -> durable wait, no worker slot.
+    const held = await enqueueWorkflowFollowUpsWithHold({
+      ...base,
+      jobs: [partial()],
+      delivery: "delivery-1",
+      followupDelivery: "followup-1",
+    });
+    expect(held.status).toBe(202);
+    const heldBody = (await held.json()) as { queued: boolean; waiting?: boolean; key?: string };
+    expect(heldBody).toEqual({ queued: false, waiting: true, key: holdKey });
+    expect(enqueued.length).toBe(0);
+    expect(await findFollowUpCiHold(holdStore as object, holdKey)).toMatchObject({ headSha: HEAD });
+    expect(logs.some((line) => line.includes(`followup-ci-hold wait ${holdKey}`))).toBe(true);
+
+    // Second sibling on the same head: settled CI -> releases one evaluation.
+    const released = await enqueueWorkflowFollowUpsWithHold({
+      ...base,
+      jobs: [partial()],
+      delivery: "delivery-2",
+      followupDelivery: "followup-2",
+      nowMs: NOW + 1000,
+    });
+    expect(released.status).toBe(202);
+    const releasedBody = (await released.json()) as { queued: boolean; waiting?: boolean; key?: string };
+    expect(releasedBody.queued).toBe(true);
+    expect(releasedBody.waiting).toBeUndefined();
+    expect(enqueued.length).toBe(1);
+    expect(enqueued[0]?.headSha).toBe(HEAD);
+    expect(enqueued[0]?.mode).toBe("follow-up");
+    expect(await findFollowUpCiHold(holdStore as object, holdKey)).toBeUndefined();
+    expect(logs.some((line) => line.includes(`followup-ci-hold release ${holdKey}`))).toBe(true);
+  });
+
+  test("a Postgres write failure fails open instead of claiming a memory-backed wait", async () => {
+    const enqueued: IssueJob[] = [];
+    const logs: string[] = [];
+    const holdStore = {
+      sql: {
+        unsafe: async () => {
+          throw new Error("connection reset");
+        },
+      },
+    };
+    const api = {
+      getPR: async (owner: string, repo: string, prNumber: number) => openPr(owner, repo, prNumber),
+      listCheckRuns: async () => ({}),
+      getIssue: async () => ({ state: "open" }),
+    };
+    const res = await enqueueWorkflowFollowUpsWithHold({
+      holdStore: holdStore as unknown as object,
+      workerQueue: {
+        enqueue: (job: IssueJob) => {
+          enqueued.push(job);
+          return { key: `ledger:${job.owner}/${job.repo}#${job.issueNumber}`, queued: true };
+        },
+      },
+      api: api as never,
+      jobs: [partial()],
+      payloadHeadSha: HEAD,
+      payloadHeadBranch: "feature",
+      policy: { botUsername: "jumi[bot]", harnessMode: "pi", forgeKind: "github" },
+      logger: (message: string) => {
+        logs.push(message);
+      },
+      home: "/tmp",
+      forgeKind: "github",
+      defaultBranch: "main",
+      delivery: "delivery-sql-fail",
+      followupDelivery: "followup-sql-fail",
+      receivedAt: new Date(NOW).toISOString(),
+      nowMs: NOW,
+      decideHold: (async () => ({
+        hold: true as const,
+        holdKey: followUpHoldKey("o", "r", 100, HEAD),
+        waitUntilMs: NOW + 60_000,
+        waitMarker: "followup-ci-wait-pending:1",
+        firstSeenMs: NOW,
+      })) as never,
+    });
+    expect(res.status).toBe(202);
+    const body = (await res.json()) as { queued: boolean; waiting?: boolean };
+    expect(body.queued).toBe(true);
+    expect(body.waiting).toBeUndefined();
+    expect(enqueued.length).toBe(1);
+    expect(logs.some((line) => line.includes("hold write failed keeps today's behavior"))).toBe(true);
+  });
+
+  test("SQL errors propagate instead of falling back to the in-process memory map", async () => {
+    const failing = {
+      sql: {
+        unsafe: async () => {
+          throw new Error("statement timeout");
+        },
+      },
+    };
+    const hold = {
+      jobKey: followUpHoldKey("o", "r", 100, HEAD),
+      owner: "o",
+      repo: "r",
+      prNumber: 100,
+      issueNumber: 12,
+      headSha: HEAD,
+      delivery: "d",
+      generation: 0,
+      firstSeenMs: NOW,
+      waitUntilMs: NOW + 60_000,
+    };
+    await expect(insertFollowUpCiHoldIfMissing(failing as unknown as object, hold)).rejects.toThrow();
+    await expect(findFollowUpCiHold(failing as unknown as object, hold.jobKey)).rejects.toThrow();
+    await expect(listFollowUpCiHolds(failing as unknown as object)).rejects.toThrow();
+
+    // The memory map stays reserved for the no-`sql` (test) store.
+    const memory: Record<string, unknown> = {};
+    expect(await insertFollowUpCiHoldIfMissing(memory as object, hold)).toBe(true);
+    expect(await insertFollowUpCiHoldIfMissing(memory as object, hold)).toBe(false);
+    expect(await findFollowUpCiHold(memory as object, hold.jobKey)).toMatchObject({ headSha: HEAD });
+  });
+});
+
+describe("ordinary follow-up CI hold live predicate", () => {
+  function liveApi(state: { ci: "pending" | "success"; feedback: boolean }) {
+    return {
+      getPR: async (owner: string, repo: string, prNumber: number) => openPr(owner, repo, prNumber),
+      getIssue: async () => ({ state: "open" }),
+      getRepo: async (_owner: string, _repo: string) => ({ default_branch: "main" }),
+      getRepoFile: async () => ({ found: false }),
+      listIssueComments: async () =>
+        state.feedback
+          ? [
+              {
+                id: 11,
+                body: "Please fix the typo in README",
+                user: { login: "writer" },
+                created_at: "2026-01-01T00:00:00Z",
+                updated_at: "2026-01-01T00:00:00Z",
+              },
+            ]
+          : [],
+      listPullReviews: async () => [],
+      listPullReviewComments: async () => [],
+      getCollaboratorPermission: async () => ({ permission: "write", role_name: "write" }),
+      listCommitStatuses: async () => [],
+      listCheckRuns: async () =>
+        state.ci === "pending"
+          ? [{ id: 1, context: "build", state: "pending" }]
+          : [{ id: 1, context: "build", state: "success", conclusion: "success" }],
+      listActionJobs: async () => [],
+      getBranch: async () => ({ protected: false }),
+      listPullCommits: async () => [],
+      getPRFiles: async () => [],
+    };
+  }
+
+  function decideArgs(
+    api: ReturnType<typeof liveApi>,
+    home: string,
+    nowMs = NOW
+  ): Parameters<typeof decideFollowUpCiHold>[0] {
+    return {
+      api: api as never,
+      owner: "o",
+      repo: "r",
+      prNumber: 100,
+      issueNumber: 12,
+      pr: {
+        head: { sha: HEAD, ref: "feature", repo: { full_name: "o/r" } },
+        base: { ref: "main" },
+      } as never,
+      jobHeadSha: HEAD,
+      jobHeadBranch: "feature",
+      defaultBranch: "main",
+      botUsername: "jumi[bot]",
+      forgeKind: "github",
+      harnessMode: "pi",
+      home,
+      skipLatches: new MemorySkipLatchStore() as never,
+      log: () => undefined,
+      nowMs,
+    };
+  }
+
+  test("real predicate holds pending-no-feedback but admits settled and feedback-during-pending", async () => {
+    const pending = await decideFollowUpCiHold(
+      decideArgs(liveApi({ ci: "pending", feedback: false }), "/tmp/jumi-hold-predicate-pending")
+    );
+    expect(pending.hold).toBe(true);
+    if (pending.hold) {
+      expect(pending.holdKey).toBe(followUpHoldKey("o", "r", 100, HEAD));
+      expect(pending.waitUntilMs).toBe(NOW + FOLLOWUP_CI_HOLD_FALLBACK_MS);
+    }
+
+    const settled = await decideFollowUpCiHold(
+      decideArgs(liveApi({ ci: "success", feedback: false }), "/tmp/jumi-hold-predicate-settled")
+    );
+    expect(settled).toEqual({
+      hold: false,
+      reason:
+        "no unhandled work (pi follow-up: no unhandled feedback or CI failure on live head) keeps today's behavior",
+    });
+
+    const feedback = await decideFollowUpCiHold(
+      decideArgs(liveApi({ ci: "pending", feedback: true }), "/tmp/jumi-hold-predicate-feedback")
+    );
+    expect(feedback.hold).toBe(false);
+  }, 15000);
+
+  test("router with the live predicate holds one wake with zero enqueues then releases on settlement", async () => {
+    const holdStore: Record<string, unknown> = {};
+    const enqueued: IssueJob[] = [];
+    const logs: string[] = [];
+    const state: { ci: "pending" | "success"; feedback: boolean } = { ci: "pending", feedback: false };
+    const api = liveApi(state);
+    const workerQueue = {
+      enqueue: (job: IssueJob) => {
+        enqueued.push(job);
+        return { key: `ledger:${job.owner}/${job.repo}#${job.issueNumber}:${job.headSha}`, queued: true };
+      },
+    };
+    const base = {
+      holdStore: holdStore as object,
+      workerQueue,
+      api: api as never,
+      payloadHeadSha: HEAD,
+      payloadHeadBranch: "feature",
+      policy: { botUsername: "jumi[bot]", harnessMode: "pi", forgeKind: "github" },
+      logger: (message: string) => {
+        logs.push(message);
+      },
+      home: "/tmp/jumi-hold-router-live",
+      forgeKind: "github",
+      defaultBranch: "main",
+      receivedAt: new Date(NOW).toISOString(),
+    };
+    const holdKey = followUpHoldKey("o", "r", 100, HEAD);
+
+    const held = await enqueueWorkflowFollowUpsWithHold({
+      ...base,
+      jobs: [partial()],
+      delivery: "delivery-live-1",
+      followupDelivery: "followup-live-1",
+      nowMs: NOW,
+    });
+    expect(held.status).toBe(202);
+    expect(await held.json()).toEqual({ queued: false, waiting: true, key: holdKey });
+    expect(enqueued.length).toBe(0);
+    expect(await findFollowUpCiHold(holdStore as object, holdKey)).toMatchObject({ headSha: HEAD });
+
+    state.ci = "success";
+    const released = await enqueueWorkflowFollowUpsWithHold({
+      ...base,
+      jobs: [partial()],
+      delivery: "delivery-live-2",
+      followupDelivery: "followup-live-2",
+      nowMs: NOW + 1000,
+    });
+    expect(released.status).toBe(202);
+    const releasedBody = (await released.json()) as { queued: boolean; waiting?: boolean };
+    expect(releasedBody.queued).toBe(true);
+    expect(releasedBody.waiting).toBeUndefined();
+    expect(enqueued.length).toBe(1);
+    expect(enqueued[0]?.headSha).toBe(HEAD);
+    expect(enqueued[0]?.mode).toBe("follow-up");
+    expect(await findFollowUpCiHold(holdStore as object, holdKey)).toBeUndefined();
+    expect(logs.some((line) => line.includes(`followup-ci-hold release ${holdKey}`))).toBe(true);
+  }, 15000);
+
+  test("recovery tick releases a held head on settlement without a new delivery", async () => {
+    const holdStore: Record<string, unknown> = {};
+    const holdKey = followUpHoldKey("o", "r", 100, HEAD);
+    await insertFollowUpCiHoldIfMissing(holdStore as object, {
+      jobKey: holdKey,
+      owner: "o",
+      repo: "r",
+      prNumber: 100,
+      issueNumber: 12,
+      headSha: HEAD,
+      delivery: "followup-live-1",
+      generation: 0,
+      firstSeenMs: NOW,
+      waitUntilMs: NOW + FOLLOWUP_CI_HOLD_FALLBACK_MS,
+    });
+    const enqueued: IssueJob[] = [];
+    const logs: string[] = [];
+    const summary = await recoverFollowUpCiHolds({
+      holdStore: holdStore as object,
+      workerQueue: {
+        enqueue: (job: IssueJob) => {
+          enqueued.push(job);
+          return { key: `ledger:${job.owner}/${job.repo}#${job.issueNumber}:${job.headSha}`, queued: true };
+        },
+      },
+      api: liveApi({ ci: "success", feedback: false }) as never,
+      logger: (message: string) => {
+        logs.push(message);
+      },
+      home: "/tmp/jumi-hold-recover-release",
+      botUsername: "jumi[bot]",
+      forgeKind: "github",
+      harnessMode: "pi",
+      defaultBranch: "main",
+      nowMs: NOW + 1000,
+    });
+    expect(summary).toEqual({ checked: 1, released: 1, rearmed: 0, dropped: 0 });
+    expect(enqueued.length).toBe(1);
+    expect(enqueued[0]?.headSha).toBe(HEAD);
+    expect(enqueued[0]?.mode).toBe("follow-up");
+    expect(await findFollowUpCiHold(holdStore as object, holdKey)).toBeUndefined();
+    expect(logs.some((line) => line.includes(`followup-ci-hold release ${holdKey}`))).toBe(true);
+  });
+
+  test("recovery tick rearms a still-pending hold instead of releasing it", async () => {
+    const holdStore: Record<string, unknown> = {};
+    const holdKey = followUpHoldKey("o", "r", 100, HEAD);
+    await insertFollowUpCiHoldIfMissing(holdStore as object, {
+      jobKey: holdKey,
+      owner: "o",
+      repo: "r",
+      prNumber: 100,
+      issueNumber: 12,
+      headSha: HEAD,
+      delivery: "followup-live-1",
+      generation: 0,
+      firstSeenMs: NOW - 60_000,
+      waitUntilMs: NOW - 1000,
+    });
+    const enqueued: IssueJob[] = [];
+    const logs: string[] = [];
+    const summary = await recoverFollowUpCiHolds({
+      holdStore: holdStore as object,
+      workerQueue: {
+        enqueue: (job: IssueJob) => {
+          enqueued.push(job);
+          return { key: `ledger:${job.owner}/${job.repo}#${job.issueNumber}:${job.headSha}`, queued: true };
+        },
+      },
+      api: liveApi({ ci: "pending", feedback: false }) as never,
+      logger: (message: string) => {
+        logs.push(message);
+      },
+      home: "/tmp/jumi-hold-recover-rearm",
+      botUsername: "jumi[bot]",
+      forgeKind: "github",
+      harnessMode: "pi",
+      defaultBranch: "main",
+      nowMs: NOW,
+    });
+    expect(summary).toEqual({ checked: 1, released: 0, rearmed: 1, dropped: 0 });
+    expect(enqueued.length).toBe(0);
+    const retained = await findFollowUpCiHold(holdStore as object, holdKey);
+    expect(retained?.waitUntilMs).toBe(NOW + FOLLOWUP_CI_HOLD_FALLBACK_MS);
+    expect(logs.some((line) => line.includes(`followup-ci-hold rearm ${holdKey}`))).toBe(true);
+  }, 15000);
+});

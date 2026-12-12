@@ -1,4 +1,3 @@
-import { JUMI_REVIEW_CONTEXT } from "./ci.ts";
 import { parseJumiReviewSuccessFinish } from "./ci_webhook.ts";
 import {
   extractWorkingIssueNumber,
@@ -8,6 +7,17 @@ import {
   isInScopeJumiPR,
 } from "./gitea_issues.ts";
 import type { BranchProtection, Check, Pull } from "./ports.ts";
+import type { StrictFollowUpLedger, StrictPendingFollowUp, StrictReviewGreen } from "./strict_refresh_ancestry.ts";
+import {
+  checkRecheckLiveBehind,
+  filterPushReadyByLiveAncestry,
+  isReviewReadyForStrictRefresh,
+  isStrictRefreshBehind,
+  readStrictReviewGreen,
+  requireGithubBehindForReviewGreen,
+  settleAdmittedLiveTip,
+  strictPendingFollowUpChecker,
+} from "./strict_refresh_ancestry.ts";
 import {
   isGiteaStrictForge,
   keepGiteaBehind,
@@ -26,6 +36,10 @@ import {
   type StrictRefreshSlotStore,
 } from "./strict_refresh_queue.ts";
 import { effectiveReviewLast } from "./strict_refresh_review_last.ts";
+
+export type { StrictFollowUpLedger, StrictPendingFollowUp, StrictReviewGreen };
+export { isReviewReadyForStrictRefresh, isStrictRefreshBehind, readStrictReviewGreen, strictPendingFollowUpChecker };
+
 import type { GiteaPushPayload, IssueJob } from "./types.ts";
 import { errorMessage } from "./util/error.ts";
 import { assertRepositoryPolicy, type WebhookPolicy } from "./webhook.ts";
@@ -33,153 +47,6 @@ import { assertRepositoryPolicy, type WebhookPolicy } from "./webhook.ts";
 export type StrictPolicy = "strict" | "off" | "unknown";
 
 export type StrictBranchApi = Pick<IssueApi, "getBranch">;
-
-/**
- * Pending-fix-loop probe for strict admission (issue #900). Returns true
- * when a follow-up job for the PR's head is queued or leased, meaning the
- * fix loop still owns the head even though its review may read green.
- * Ledger errors are the caller's to interpret; admission fails closed.
- */
-export type StrictPendingFollowUp = (
-  owner: string,
-  repo: string,
-  prNumber: number,
-  headSha: string
-) => boolean | Promise<boolean>;
-
-/** Minimal ledger surface for the pending-fix-loop probe. */
-export interface StrictFollowUpLedger {
-  listInflight(limit?: number): Promise<
-    ReadonlyArray<{
-      kind: string;
-      owner: string;
-      repo: string;
-      prNumber: number;
-      headSha: string;
-      state: string;
-    }>
-  >;
-}
-
-/**
- * Build the pending-fix-loop probe from the first ledger that exposes
- * `listInflight`. Webhook handlers pass their queue stores (which carry
- * more than their enqueue-only types declare); unit tests pass a stub.
- * Returns undefined when no ledger is available: callers then skip only
- * the fix-loop half of the gate.
- */
-export function strictPendingFollowUpChecker(
-  owner: string,
-  repo: string,
-  ...ledgers: Array<StrictFollowUpLedger | undefined | null | unknown>
-): StrictPendingFollowUp | undefined {
-  const ledger = ledgers.find(
-    (candidate): candidate is StrictFollowUpLedger =>
-      typeof (candidate as StrictFollowUpLedger | undefined)?.listInflight === "function"
-  );
-  if (!ledger) return undefined;
-  return async (checkOwner: string, checkRepo: string, prNumber: number, headSha: string): Promise<boolean> => {
-    if (checkOwner !== owner || checkRepo !== repo) return false;
-    const rows = await ledger.listInflight(500);
-    const want = (headSha ?? "").toLowerCase();
-    return rows.some(
-      (row) =>
-        row?.kind === "follow-up" &&
-        row?.owner === owner &&
-        row?.repo === repo &&
-        row?.prNumber === prNumber &&
-        (row?.headSha ?? "").toLowerCase() === want &&
-        (row?.state === "queued" || row?.state === "leased")
-    );
-  };
-}
-
-/** Jumi review verdict for one head, read from the forge's commit statuses. */
-export type StrictReviewGreen = "green" | "not-green" | "unknown";
-
-/**
- * Whether Jumi's own review (`jumi/opencode-review` commit status) is
- * successful on the head. `not-green` covers pending, missing, failure,
- * and warning verdicts; `unknown` covers unreadable checks (fail closed:
- * admission skips, the worker retries). Reads both statuses and check runs
- * because the verdict is posted as a status but fakes may stub either.
- */
-export async function readStrictReviewGreen(opts: {
-  api: Partial<Pick<IssueApi, "listCommitStatuses" | "listCheckRuns">>;
-  owner: string;
-  repo: string;
-  headSha: string;
-  log?: (message: string) => void;
-}): Promise<StrictReviewGreen> {
-  const listStatuses = opts.api?.listCommitStatuses;
-  const listRuns = opts.api?.listCheckRuns;
-  if (typeof listStatuses !== "function" && typeof listRuns !== "function") return "unknown";
-  const checks: Check[] = [];
-  let sawError = false;
-  if (typeof listStatuses === "function") {
-    try {
-      checks.push(...(await listStatuses.call(opts.api, opts.owner, opts.repo, opts.headSha)));
-    } catch (err) {
-      sawError = true;
-      opts.log?.(`strict refresh review status lookup failed: ${errorMessage(err)}`);
-    }
-  }
-  if (typeof listRuns === "function") {
-    try {
-      checks.push(...(await listRuns.call(opts.api, opts.owner, opts.repo, opts.headSha)));
-    } catch (err) {
-      sawError = true;
-      opts.log?.(`strict refresh review check lookup failed: ${errorMessage(err)}`);
-    }
-  }
-  const verdicts = checks.filter((check) => check?.context === JUMI_REVIEW_CONTEXT);
-  if (verdicts.some((check) => String(check?.state ?? check?.status ?? "").toLowerCase() === "success")) {
-    return "green";
-  }
-  if (verdicts.length > 0) return "not-green";
-  return sawError ? "unknown" : "not-green";
-}
-
-/**
- * Review half of the admission gate (issue #900): the head is only
- * refreshable when Jumi's review is green on it and no follow-up for the
- * head is queued or leased. A lookup error fails closed (not ready, no
- * terminal evidence): the next event or tick retries.
- */
-export async function isReviewReadyForStrictRefresh(opts: {
-  api: Partial<Pick<IssueApi, "listCommitStatuses" | "listCheckRuns">>;
-  owner: string;
-  repo: string;
-  pr: Pull;
-  hasPendingFollowUp?: StrictPendingFollowUp;
-  log?: (message: string) => void;
-}): Promise<boolean> {
-  const green = await readStrictReviewGreen({
-    api: opts.api,
-    owner: opts.owner,
-    repo: opts.repo,
-    headSha: opts.pr.head.sha,
-    ...(opts.log ? { log: opts.log } : {}),
-  });
-  if (green !== "green") {
-    opts.log?.(`strict refresh #${opts.pr.number} review not green (${green}); skipping merge-only wake`);
-    return false;
-  }
-  if (opts.hasPendingFollowUp) {
-    let pending = false;
-    try {
-      pending = await opts.hasPendingFollowUp(opts.owner, opts.repo, opts.pr.number, opts.pr.head.sha);
-    } catch (err) {
-      opts.log?.(`strict refresh #${opts.pr.number} follow-up lookup failed: ${errorMessage(err)}`);
-      return false;
-    }
-    if (pending) {
-      opts.log?.(`strict refresh #${opts.pr.number} follow-up pending; skipping merge-only wake`);
-      return false;
-    }
-  }
-  return true;
-}
 
 export async function resolveStrictPolicy(
   api: Partial<StrictBranchApi> | undefined,
@@ -245,18 +112,13 @@ export type StrictRefreshApi = Pick<IssueApi, "listOpenPulls" | "getIssue"> &
       repo: string,
       index: number
     ) => Promise<import("./ports.ts").IssueTimelineEvent[]>;
-    compareCommits: (owner: string, repo: string, basehead: string) => Promise<{ totalCommits?: number }>;
+    compareCommits: (
+      owner: string,
+      repo: string,
+      basehead: string
+    ) => Promise<{ totalCommits?: number; behindBy?: number; aheadBy?: number }>;
+    getBranchHeadSha?: (owner: string, repo: string, branch: string) => Promise<string>;
   }>;
-
-/**
- * True only when GitHub reports the head out of date under strict checks
- * (`mergeable_state: behind`). Absent or any other value (including
- * `unknown` while GitHub computes) means behind-ness is not established:
- * callers fall through to the normal review path instead of parking.
- */
-export function isStrictRefreshBehind(pr: Pull): boolean {
-  return typeof pr?.mergeableState === "string" && pr.mergeableState.toLowerCase() === "behind";
-}
 
 type StrictMergeApi = Partial<Pick<IssueApi, "getPR" | "getBranch" | "listCommitStatuses" | "listCheckRuns">>;
 
@@ -833,8 +695,38 @@ export async function shouldEnqueueStrictRefreshOnPush(
     log,
   });
   // Review-last: already-current heads earn a turn (no write when current).
-  const ready = gitea && !reviewLastEff ? await keepGiteaBehind(api, readyRaw, owner, repo, log) : readyRaw;
+  let ready = gitea && !reviewLastEff ? await keepGiteaBehind(api, readyRaw, owner, repo, log) : readyRaw;
+  // GitHub live ancestry on push/tick drains (issue #1226).
+  const liveFiltered = await filterPushReadyByLiveAncestry({
+    api,
+    owner,
+    repo,
+    branch,
+    ready,
+    gitea,
+    reviewLast: reviewLastEff,
+    ...(log ? { log } : {}),
+  });
+  ready = liveFiltered.ready;
+  const pushAncestryUnknown = liveFiltered.unknown;
   if (ready.length === 0) {
+    if (pushAncestryUnknown) {
+      // Transient tip/compare failures must defer through the durable
+      // admit-next obligation so a tick retries instead of dropping the wake.
+      if (slots) {
+        try {
+          const recorded = await slots.ensureAdmitNextDue(owner, repo, branch, nowMs ?? Date.now());
+          if (recorded) {
+            log?.(
+              `strict refresh push wake deferred for ${owner}/${repo}#${branch} (ancestry unreadable; tick retries)`
+            );
+          }
+        } catch (err) {
+          log?.(`strict refresh push defer failed: ${errorMessage(err)}`);
+        }
+      }
+      return { jobs: [], reason: "compare unreadable" };
+    }
     // A holder that is now blocked or ineligible still needs releasing even
     // when no ready candidate remains: otherwise the queue stays stuck.
     if (slots) {
@@ -874,6 +766,20 @@ export async function shouldEnqueueStrictRefreshOnPush(
         }),
       ],
     };
+  }
+  if (pushAncestryUnknown && slots) {
+    // Partial live-ancestry failure with surviving ready PRs: the sibling
+    // still gets its turn below, but the unknown PRs must keep a durable
+    // admit-next obligation so a tick retries them instead of dropping
+    // the wake until an unrelated push/tick recreates it.
+    try {
+      const recorded = await slots.ensureAdmitNextDue(owner, repo, branch, nowMs ?? Date.now());
+      if (recorded) {
+        log?.(`strict refresh push wake deferred for ${owner}/${repo}#${branch} (ancestry unreadable; tick retries)`);
+      }
+    } catch (err) {
+      log?.(`strict refresh push defer failed: ${errorMessage(err)}`);
+    }
   }
   const now = nowMs ?? Date.now();
   try {
@@ -1316,13 +1222,20 @@ export async function shouldEnqueueStrictRefreshForPR(opts: {
         repo: string,
         index: number
       ) => Promise<import("./ports.ts").IssueTimelineEvent[]>;
-      compareCommits: (owner: string, repo: string, basehead: string) => Promise<{ totalCommits?: number }>;
+      compareCommits: (
+        owner: string,
+        repo: string,
+        basehead: string
+      ) => Promise<{ totalCommits?: number; behindBy?: number; aheadBy?: number }>;
+      getBranchHeadSha?: (owner: string, repo: string, branch: string) => Promise<string>;
     }>;
   sender?: string;
   log?: (message: string) => void;
   slots?: StrictRefreshSlotStore;
   nowMs?: number;
   hasPendingFollowUp?: StrictPendingFollowUp;
+  /** Live target tip for the review-green wake (issue #1226): anchors the admitted job instead of stale base.sha. */
+  liveBaseSha?: string;
   reviewLast?: boolean;
 }): Promise<(Omit<IssueJob, "delivery" | "receivedAt"> & { mergeOnly: true; strictRefresh: true }) | null> {
   const { owner, repo, policy, api } = opts;
@@ -1464,7 +1377,7 @@ export async function shouldEnqueueStrictRefreshForPR(opts: {
       trigger: { event: "pull_request", sender: opts.sender ?? "pull_request" },
       mergeOnly: true,
       strictRefresh: true,
-      ...(pr.base?.sha ? { strictBaseSha: pr.base.sha } : {}),
+      ...(opts.liveBaseSha?.trim() || pr.base?.sha ? { strictBaseSha: opts.liveBaseSha?.trim() || pr.base.sha } : {}),
     };
   }
   const now = opts.nowMs ?? Date.now();
@@ -1486,7 +1399,9 @@ export async function shouldEnqueueStrictRefreshForPR(opts: {
   const baseSha = pr.base?.sha ?? "";
   // The triggering PR's base.sha can be stale (older than the slot's tip):
   // anchor on the held slot's base so waiter activity never downgrades the
-  // tip or spuriously re-refreshes the holder. A free slot uses the PR's tip.
+  // tip or spuriously re-refreshes the holder. A free slot uses the live
+  // target tip when the review-green wake established it (issue #1226),
+  // otherwise the PR's tip.
   let heldBefore: { baseSha: string; prNumber: number } | undefined;
   if (slots) {
     try {
@@ -1496,7 +1411,8 @@ export async function shouldEnqueueStrictRefreshForPR(opts: {
       // Fail open to the PR's tip; reconcile re-reads under lock.
     }
   }
-  const effBase = heldBefore?.baseSha || baseSha;
+  const liveBase = (opts.liveBaseSha ?? "").trim();
+  const effBase = heldBefore?.baseSha || liveBase || baseSha;
   let terminal: { prNumber: number; headSha: string; baseSha: string } | undefined;
   if (slots) {
     try {
@@ -1724,9 +1640,11 @@ export async function shouldEnqueueStrictRefreshOnReviewGreen(opts: {
   if (!isStrictRefreshCandidate(fresh, owner, repo, policy.botUsername, policy)) {
     return { job: null, deferred: false };
   }
-  // Behind-ness is established, never guessed: GitHub's mergeable_state, or
-  // Gitea's compare. Unknown or up-to-date means no wake.
+  // Behind-ness is established, never guessed: Gitea's compare, or GitHub's
+  // live target ancestry (issue #1226). Stale PR `base.sha` values and
+  // `clean`, missing or computing merge-state strings never decide freshness.
   // Review-last skips the behind precondition (no write when current).
+  let liveBaseSha: string | undefined;
   if (!opts.reviewLast && gitea) {
     let behind = false;
     try {
@@ -1736,8 +1654,22 @@ export async function shouldEnqueueStrictRefreshOnReviewGreen(opts: {
       return defer(baseBranch);
     }
     if (!behind) return { job: null, deferred: false };
-  } else if (!opts.reviewLast && !isStrictRefreshBehind(fresh)) {
-    return { job: null, deferred: false };
+  } else if (!opts.reviewLast && !gitea) {
+    // Live target ancestry (issue #1226); stale base.sha and merge-state never decide.
+    const greenBehind = await requireGithubBehindForReviewGreen({
+      api,
+      owner,
+      repo,
+      baseBranch,
+      headSha: fresh.head.sha,
+      prNumber: fresh.number,
+      gitea,
+      ...(log ? { log } : {}),
+    });
+    if (greenBehind.kind === "unknown") return defer(baseBranch);
+    if (greenBehind.kind === "behind") liveBaseSha = greenBehind.liveTip;
+    else if (greenBehind.kind === "current") return { job: null, deferred: false };
+    else if (!isStrictRefreshBehind(fresh)) return { job: null, deferred: false };
   }
   const { strict: strictness, requiredContexts } = await strictPolicyForBranch(
     api,
@@ -1816,12 +1748,37 @@ export async function shouldEnqueueStrictRefreshOnReviewGreen(opts: {
       nowMs: now,
       ...(opts.hasPendingFollowUp ? { hasPendingFollowUp: opts.hasPendingFollowUp } : {}),
       ...(opts.reviewLast ? { reviewLast: true as const } : {}),
+      ...(liveBaseSha ? { liveBaseSha } : {}),
     });
   } catch (err) {
     log?.(`strict refresh review-green reconcile failed: ${errorMessage(err)}`);
     return defer(baseBranch);
   }
-  if (job) return { job, deferred: false };
+  if (job) {
+    // Live ancestry for the admitted candidate (issue #1226).
+    if (liveBaseSha && !gitea && !opts.reviewLast) {
+      if (typeof job.prNumber !== "number" || !job.headSha) return { job, deferred: false };
+      const settled = await settleAdmittedLiveTip({
+        api,
+        owner,
+        repo,
+        baseBranch,
+        liveBaseSha,
+        admittedPrNumber: job.prNumber,
+        admittedHeadSha: job.headSha,
+        job,
+        ...(opts.slots ? { slots: opts.slots } : {}),
+        nowMs: now,
+        ...(log ? { log } : {}),
+      });
+      if (!settled.job) {
+        if (settled.deferred) return defer(baseBranch);
+        return { job: null, deferred: false };
+      }
+      job = settled.job;
+    }
+    return { job, deferred: false };
+  }
   // The head proved green above; a null below with a free slot means the
   // second read hit a transient (open-pull/slot/verdict re-read) rather
   // than terminal evidence, so record the admit-next obligation instead of
@@ -2012,7 +1969,12 @@ export type StrictRecheckApi = {
       repo: string,
       index: number
     ) => Promise<import("./ports.ts").IssueTimelineEvent[]>;
-    compareCommits: (owner: string, repo: string, basehead: string) => Promise<{ totalCommits?: number }>;
+    compareCommits: (
+      owner: string,
+      repo: string,
+      basehead: string
+    ) => Promise<{ totalCommits?: number; behindBy?: number; aheadBy?: number }>;
+    getBranchHeadSha?: (owner: string, repo: string, branch: string) => Promise<string>;
   }>;
 
 /**
@@ -2142,6 +2104,19 @@ export async function recheckStrictRefreshEligibility(opts: {
     )
   ) {
     return { fresh, skipReason: "strict refresh: left to author (ignore-conflicts)" };
+  }
+  // Live target ancestry for GitHub (issue #1226).
+  if (!opts.reviewLast) {
+    const liveSkip = await checkRecheckLiveBehind({
+      api: opts.api,
+      owner: opts.owner,
+      repo: opts.repo,
+      baseRef: fresh.base.ref,
+      headSha: fresh.head.sha,
+      prNumber: fresh.number,
+      ...(opts.log ? { log: opts.log } : {}),
+    });
+    if (liveSkip) return { fresh, skipReason: liveSkip };
   }
   // Review-last defers the green verdict until after refresh.
   if (opts.reviewLast) return { fresh, skipReason: null };
