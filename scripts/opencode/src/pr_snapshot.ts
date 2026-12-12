@@ -407,6 +407,7 @@ export async function buildFollowUpSnapshot(opts: PrSnapshotOpts, deps: PrSnapsh
     ci = await inspectCi(inspectOpts);
   } catch (err) {
     log?.(`CI inspect failed for ${opts.owner}/${opts.repo}#${opts.issueNumber}: ${errorMessage(err)}`);
+    ci = { ...ci, lookupFailed: true };
   }
   if (ci.pending && opts.job.trigger?.event === "workflow_job") {
     try {
@@ -414,6 +415,7 @@ export async function buildFollowUpSnapshot(opts: PrSnapshotOpts, deps: PrSnapsh
       ci = await inspectCi(inspectOpts);
     } catch (err) {
       log?.(`CI inspect failed for ${opts.owner}/${opts.repo}#${opts.issueNumber}: ${errorMessage(err)}`);
+      ci = { ...ci, lookupFailed: true };
     }
   }
   // Base-branch evidence for the worker: once the head's CI has settled red,
