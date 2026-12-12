@@ -26,7 +26,7 @@ import { preparePiVerifyChild } from "./pi_build_env.ts";
 import { assertPiWorkerSandboxAvailable, type PiWorkerSandboxProbe } from "./pi_worker.ts";
 import { type RepoSetupRunScript, runRepoSetupForKind } from "./repo_setup.ts";
 import { ensureSandboxedShellHome } from "./review_sandbox.ts";
-import { gitConfigArgs, runGit, type GitRunner } from "./workspace.ts";
+import { type GitRunner, gitConfigArgs, runGit } from "./workspace.ts";
 
 export interface PiRepoSetupOptions {
   api: { getRepoFile?: unknown; getRepo?: unknown };

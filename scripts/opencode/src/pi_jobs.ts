@@ -1482,9 +1482,21 @@ export async function runPiWorkerJob(
       piRepoSetupBlock = setup.promptBlock;
       if (setup.failureReason) {
         const index = opts.kind === "follow-up" && opts.prNumber !== undefined ? opts.prNumber : undefined;
-        await upsertWorkerComment(opts.api, opts.owner, opts.repo, opts.issueNumber, opts.config.botUsername, setup.failureReason, index !== undefined ? { index } : undefined).catch(() => undefined);
+        await upsertWorkerComment(
+          opts.api,
+          opts.owner,
+          opts.repo,
+          opts.issueNumber,
+          opts.config.botUsername,
+          setup.failureReason,
+          index !== undefined ? { index } : undefined
+        ).catch(() => undefined);
         await release?.cleanup().catch(() => undefined);
-        await savePi({ kind: "skip", reason: setup.failureReason, piAttempt: buildPiAttemptStamp({ route: firstRoute, role, outcome: "ok" }) });
+        await savePi({
+          kind: "skip",
+          reason: setup.failureReason,
+          piAttempt: buildPiAttemptStamp({ route: firstRoute, role, outcome: "ok" }),
+        });
         return { status: "skipped", reason: setup.failureReason };
       }
     }
