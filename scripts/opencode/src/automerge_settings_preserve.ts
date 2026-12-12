@@ -4,13 +4,9 @@ import {
   hasLabelCaseInsensitive,
   resolveLabelNames,
 } from "./automerge_decision.ts";
+import { excludedFilenames, isAutomergeLabelAdmitted, isAutomergeOptedIn } from "./automerge_label_admission.ts";
 import { fallbackPolicyDeployment, resolveRepoPolicy } from "./repo_policy.ts";
-import {
-  compileReviewExcludePatterns,
-  partitionReviewExcludedFiles,
-  type RepoSettingsLoad,
-  repoMode,
-} from "./repo_settings.ts";
+import { type RepoSettingsLoad, repoMode } from "./repo_settings.ts";
 import { errorMessage } from "./util/error.ts";
 
 /**
@@ -19,12 +15,13 @@ import { errorMessage } from "./util/error.ts";
  * the live PR still shows an armed request whose `auto_merge.enabled_by`
  * is a named GitHub `User` distinct from Jumi (bot, Jumi, or unattributed
  * stays on the cancellation path), and root `.jumi.yml` is the sole reason
- * to cancel (no conflicting/`no_automerge`/unadmitted label, no
- * left-out file, no `automerge: false` opt-out without an admitted label,
- * and no restricted repository mode would cancel anyway). Never schedules
- * or re-arms: callers
- * return without any enable/disable call or sticky when this resolves true.
- * Never throws.
+ * to cancel (no `no_automerge`/unadmitted label, no left-out file, no
+ * `automerge: false` opt-out without an admitted label, and no restricted
+ * repository mode would cancel anyway). The label admission and opt-in
+ * answers are the shared restore-path gates from `automerge_decision.ts`,
+ * so the trust check lives in one place. Never schedules or re-arms:
+ * callers return without any enable/disable call or sticky when this
+ * resolves true. Never throws.
  */
 export async function shouldPreservePersonsSettingsSchedule(opts: {
   api: AutomergeApi;
@@ -59,9 +56,12 @@ export async function shouldPreservePersonsSettingsSchedule(opts: {
   if (!login) return false;
   if (login.toLowerCase() === opts.botUsername.trim().toLowerCase()) return false;
   if (login.toLowerCase().endsWith("[bot]")) return false;
+  // Fail closed: only an explicit `User` type preserves. A missing or blank
+  // `type` (the forge omitting `enabled_by.type`, or the adapter dropping a
+  // blank one) stays on the cancellation path, as does any non-`User` type.
   const rawType = live.autoMergeEnabledBy?.type;
   const enablerType = typeof rawType === "string" ? rawType.trim().toLowerCase() : "";
-  if (enablerType && enablerType !== "user") return false;
+  if (enablerType !== "user") return false;
   let defaultBranch = "main";
   try {
     const info = await opts.api.getRepo(opts.owner, opts.repo);
@@ -96,7 +96,6 @@ export async function shouldPreservePersonsSettingsSchedule(opts: {
   if (hasLabelCaseInsensitive(prLabels, names.noAutomergeLabel)) return false;
   let forcedByLabel = false;
   if (hasLabelCaseInsensitive(prLabels, names.automergeLabel)) {
-    const { isAutomergeLabelAdmitted } = await import("./automerge.ts");
     const verdict = await isAutomergeLabelAdmitted({
       api: opts.api,
       owner: opts.owner,
@@ -111,18 +110,10 @@ export async function shouldPreservePersonsSettingsSchedule(opts: {
     if (!verdict.admitted) return false;
     forcedByLabel = true;
   }
-  if (settings.state === "valid" && settings.reviewExclude.length > 0) {
-    const compiled = compileReviewExcludePatterns(settings.reviewExclude);
-    if (compiled.length > 0) {
-      const excluded = partitionReviewExcludedFiles(opts.files, compiled).excluded;
-      if (excluded.length > 0) return false;
-    }
-  }
-  // Mirror the restore/schedule gates: preservation applies only when the
-  // default-branch policy otherwise allows automerge (opted in directly or
-  // forced by an admitted label) in full mode. An opt-out or restricted
-  // repo is another cancel reason, so follow the cancellation path there.
-  if (!forcedByLabel && settings.automerge !== true) return false;
+  // Shared restore-path gates: any left-out file, opt-out, or restricted
+  // mode is another cancel reason, so follow the cancellation path there.
+  if (excludedFilenames(opts.files, settings).length > 0) return false;
+  if (!isAutomergeOptedIn(settings, prLabels, forcedByLabel)) return false;
   if (repoMode(settings) !== "full") return false;
   opts.log(
     `automerge settings preserved for ${opts.owner}/${opts.repo}#${opts.prNumber}: person's request stays armed after strict refresh`

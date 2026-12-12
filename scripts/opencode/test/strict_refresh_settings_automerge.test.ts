@@ -230,6 +230,29 @@ describe("strict refresh settings automerge (#1242)", () => {
     expect(fake.notes[0]).toContain("cancelled");
   });
 
+  test("a typeless enabler still follows the cancellation path", async () => {
+    // The forge omitting `auto_merge.enabled_by.type` fails closed even
+    // for a human login: without an explicit `User` type the request stays
+    // on the cancellation path.
+    const fake = settingsPrApi({ enabledBy: { login: "kirmanak" } });
+    await ensureAutomergeAfterPush(baseInput(fake.api, { strictRefreshMergeOnly: true }) as never);
+    expect(fake.calls).toContain("cancelAutoMerge");
+    expect(fake.calls).not.toContain("scheduleAutoMerge");
+    expect(fake.notes).toHaveLength(1);
+    expect(fake.notes[0]).toContain("cancelled");
+  });
+
+  test("a typeless bot login without the suffix still follows the cancellation path", async () => {
+    // A `Bot`-type enabler whose login lacks a `[bot]` suffix must not
+    // survive on the missing `type` alone.
+    const fake = settingsPrApi({ enabledBy: { login: "deploy-bot" } });
+    await ensureAutomergeAfterPush(baseInput(fake.api, { strictRefreshMergeOnly: true }) as never);
+    expect(fake.calls).toContain("cancelAutoMerge");
+    expect(fake.calls).not.toContain("scheduleAutoMerge");
+    expect(fake.notes).toHaveLength(1);
+    expect(fake.notes[0]).toContain("cancelled");
+  });
+
   test("missing enabler information still follows the cancellation path", async () => {
     const fake = settingsPrApi({ enabledBy: undefined });
     await ensureAutomergeAfterPush(baseInput(fake.api, { strictRefreshMergeOnly: true }) as never);
