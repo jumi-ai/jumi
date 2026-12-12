@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   handleRecoveryReopen,
   isBoardCandidateClosed,
+  isRecoveryReopenAction,
   repairRecoveryBoardSnapshot,
 } from "../src/board_recovery_closure.ts";
 
@@ -56,5 +57,17 @@ describe("recovery closure repair snapshot", () => {
     expect(await isBoardCandidateClosed(sits, new Set(), "kirmanak", "demo", 21)).toBe(true);
     await handleRecoveryReopen(sits, "kirmanak", "demo", 21);
     expect(await isBoardCandidateClosed(sits, new Set(), "kirmanak", "demo", 21)).toBe(false);
+  });
+
+  test("synchronize is not reopen evidence for a closed pull", () => {
+    // Pushes to the head branch also arrive for closed pulls, so a
+    // synchronize must not lift board suppression on its own.
+    expect(isRecoveryReopenAction("opened")).toBe(true);
+    expect(isRecoveryReopenAction("reopened")).toBe(true);
+    expect(isRecoveryReopenAction("ready_for_review")).toBe(true);
+    expect(isRecoveryReopenAction("synchronize")).toBe(false);
+    expect(isRecoveryReopenAction("synchronized")).toBe(false);
+    expect(isRecoveryReopenAction("closed")).toBe(false);
+    expect(isRecoveryReopenAction(undefined)).toBe(false);
   });
 });

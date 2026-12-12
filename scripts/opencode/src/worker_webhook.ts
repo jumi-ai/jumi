@@ -579,6 +579,9 @@ export async function handleWorkerWebhookEvent(
   if (isPullAssignWebhookEvent(event, eventType)) {
     const action = peekWebhookAction(rawBody);
     // Reopen means open again: drop the closed marker (worker-only deploys).
+    // A synchronize push is not reopen evidence on its own: pushes to the
+    // head branch also arrive for closed pulls, so only an open-state
+    // synchronize clears.
     if (
       action === "opened" ||
       action === "reopened" ||
@@ -588,14 +591,22 @@ export async function handleWorkerWebhookEvent(
     ) {
       try {
         const payload = parsePullRequestPayload(rawBody);
-        const [reopenOwner, reopenRepo] = payload.repository.full_name.split("/");
-        if (reopenOwner && reopenRepo) {
-          await deps.sits
-            ?.clearPullClosed?.(reopenOwner, reopenRepo, payload.pull_request.number)
-            .catch(() => undefined);
-          await handleRecoveryReopen(deps.sits, reopenOwner, reopenRepo, payload.pull_request.number).catch(
-            () => undefined
-          );
+        const isReopenClear =
+          payload.action === "opened" ||
+          payload.action === "reopened" ||
+          payload.action === "ready_for_review" ||
+          ((payload.action === "synchronize" || payload.action === "synchronized") &&
+            payload.pull_request.state === "open");
+        if (isReopenClear) {
+          const [reopenOwner, reopenRepo] = payload.repository.full_name.split("/");
+          if (reopenOwner && reopenRepo) {
+            await deps.sits
+              ?.clearPullClosed?.(reopenOwner, reopenRepo, payload.pull_request.number)
+              .catch(() => undefined);
+            await handleRecoveryReopen(deps.sits, reopenOwner, reopenRepo, payload.pull_request.number).catch(
+              () => undefined
+            );
+          }
         }
       } catch {
         /* Best-effort marker clear only. */

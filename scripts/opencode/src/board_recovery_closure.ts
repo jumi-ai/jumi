@@ -801,15 +801,9 @@ export async function maybeMarkIssueClosed(
   return { marked: true, open: false };
 }
 
-/** Live-open evidence for the recovery board: reopen actions plus synchronize pushes. A synchronize push proves the pull is open when a repair read was stale or a reopen webhook was missed/deduped and the push arrives first. */
+/** Live-open evidence for the recovery board: reopen actions only. A `synchronize` push is not reopen evidence: pushes to the head branch also arrive for closed pulls (`pull_request.state` stays `closed`), so clearing on synchronize would unhide confirmed-closed PRs. An open-state synchronize still clears through the webhook path, which checks the payload state. */
 export function isRecoveryReopenAction(action: string | undefined): boolean {
-  return (
-    action === "opened" ||
-    action === "reopened" ||
-    action === "ready_for_review" ||
-    action === "synchronize" ||
-    action === "synchronized"
-  );
+  return action === "opened" || action === "reopened" || action === "ready_for_review";
 }
 
 /** Drop the legacy closed marker and the repair suppression for one object in one ledger tx. */
