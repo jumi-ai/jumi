@@ -3753,7 +3753,7 @@ export async function implementFollowUp(
         // never sees it. Fail-open per answer, like the metrics writes.
         const recordedResponses = await persistFindingResponses(
           workerStore.getFindingResponses(),
-          { owner, repo, prNumber: pr.number },
+          { forge: (opts as { forgeKind?: string }).forgeKind ?? "gitea", owner, repo, prNumber: pr.number },
           opts.ledger,
           log
         );

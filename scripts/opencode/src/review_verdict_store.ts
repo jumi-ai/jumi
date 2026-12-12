@@ -105,6 +105,12 @@ export interface ReviewRecord {
   dispositions?: ReviewDispositionRecord[];
 }
 
+/** Worker pushback recorded for a prior finding (`fixed`, `unchanged`, `needs_maintainer`). */
+interface PriorResponse {
+  status: string;
+  reason: string;
+}
+
 /** Eligible keyed prior the parent supplied for this attempt (verified signed block). */
 export interface KeyedPriorInfo {
   key: string;
@@ -120,6 +126,8 @@ export interface KeyedPriorInfo {
   unchanged?: boolean;
   /** True when the parent auto-withdrew (excluded, not in PR, absent on head). Never required. */
   autoWithdrawn?: boolean;
+  /** Worker answer recorded for this prior on this PR (fail-open; absent when unattributable). */
+  response?: PriorResponse;
 }
 
 export interface KeyedPriorDisplay {
@@ -128,6 +136,8 @@ export interface KeyedPriorDisplay {
   severity: ReviewMcpSeverity;
   location?: { path: string; line: number };
   status: "pending" | "withdrawn";
+  /** Recorded worker answer beside this key (absent when unattributable). */
+  response?: PriorResponse;
 }
 
 export type ReviewMcpError = { ok: false; error: string };
@@ -241,6 +251,9 @@ export class ReviewVerdictStore {
         placement: prior.placement === "inline" ? "inline" : "body",
         ...(prior.unchanged !== undefined ? { unchanged: prior.unchanged } : {}),
         ...(prior.autoWithdrawn ? { autoWithdrawn: true } : {}),
+        ...(prior.response !== undefined
+          ? { response: { status: prior.response.status, reason: prior.response.reason } }
+          : {}),
       });
       if (prior.autoWithdrawn) {
         this.dispositions.set(key, { disposition: "withdrawn", by: "parent" });
@@ -293,6 +306,9 @@ export class ReviewVerdictStore {
       };
       if (prior.path !== undefined && prior.line !== undefined) {
         display.location = { path: prior.path, line: prior.line };
+      }
+      if (prior.response !== undefined) {
+        display.response = { status: prior.response.status, reason: prior.response.reason };
       }
       out.push(display);
     }
