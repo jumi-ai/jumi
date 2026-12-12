@@ -42,7 +42,11 @@ import {
   type QueueCandidate,
   validateYield,
 } from "./dependencies.ts";
-import { dependencyReadFailureReason, enrichDependencyReadError } from "./dependency_read_errors.ts";
+import {
+  dependencyReadFailureReason,
+  enrichDependencyReadError,
+  sanitizeDependencyReadReason,
+} from "./dependency_read_errors.ts";
 import { type Engine, type EngineResult, type EngineRunOptions, throwIfEngineFailed, thrownRunner } from "./engine.ts";
 import { registeredEngine } from "./engine_dispatch.ts";
 import {
@@ -1606,6 +1610,7 @@ export async function implementIssue(
   const { owner, repo, issueNumber, worktree, barePath, sanitizeEnv, engine, now, forgetClaim } = claimed;
 
   let pulls: Awaited<ReturnType<typeof opts.api.listOpenPulls>>;
+  const dependencyReadSecrets = workerPublishSecrets(opts.giteaToken, opts.chain);
   try {
     pulls = await opts.api.listOpenPulls(owner, repo);
   } catch (err) {
@@ -1614,7 +1619,10 @@ export async function implementIssue(
       throw err;
     }
     const enriched = enrichDependencyReadError(err, { owner, repo, operation: "listOpenPulls" });
-    const reason = dependencyReadFailureReason(owner, repo, issueNumber, enriched);
+    const reason = sanitizeDependencyReadReason(
+      dependencyReadFailureReason(owner, repo, issueNumber, enriched),
+      dependencyReadSecrets
+    );
     await upsertWorkerComment(opts.api, owner, repo, issueNumber, opts.botUsername, reason).catch(() => undefined);
     await forgetClaim();
     await deleteCheckpointForIssueViaForge(opts.api, owner, repo, issueNumber, { log });
@@ -1650,19 +1658,24 @@ export async function implementIssue(
       branchPrefix: conventions.branchPrefix,
     });
     if (decision.status === "skip") {
-      await upsertWorkerComment(opts.api, owner, repo, issueNumber, opts.botUsername, decision.reason).catch(
-        () => undefined
-      );
+      const reason =
+        decision.kind === "unknown"
+          ? sanitizeDependencyReadReason(decision.reason, dependencyReadSecrets)
+          : decision.reason;
+      await upsertWorkerComment(opts.api, owner, repo, issueNumber, opts.botUsername, reason).catch(() => undefined);
       await forgetClaim();
       await deleteCheckpointForIssueViaForge(opts.api, owner, repo, issueNumber, { log });
-      return { status: "skipped", reason: decision.reason };
+      return { status: "skipped", reason };
     }
   } catch (err) {
     if (isOwnerFileUnreadableError(err)) {
       await forgetClaim();
       throw err;
     }
-    const reason = dependencyReadFailureReason(owner, repo, issueNumber, err);
+    const reason = sanitizeDependencyReadReason(
+      dependencyReadFailureReason(owner, repo, issueNumber, err),
+      dependencyReadSecrets
+    );
     await upsertWorkerComment(opts.api, owner, repo, issueNumber, opts.botUsername, reason).catch(() => undefined);
     await forgetClaim();
     await deleteCheckpointForIssueViaForge(opts.api, owner, repo, issueNumber, { log });

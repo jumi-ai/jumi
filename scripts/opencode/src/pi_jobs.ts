@@ -1211,6 +1211,7 @@ export async function runPiWorkerJob(
       ...(opts.defaultBranch !== undefined ? { defaultBranch: opts.defaultBranch } : {}),
       api: opts.api as IssueApi,
       botUsername: opts.config.botUsername,
+      publishSecrets: workerPublishSecrets(opts.config.giteaToken, []),
       log,
       saveSkip: async (reason) => {
         await savePi({ kind: "skip", reason });
