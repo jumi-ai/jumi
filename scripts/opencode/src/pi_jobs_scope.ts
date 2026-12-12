@@ -6,8 +6,8 @@ import { conventionsFromLoad, effectiveFollowupIgnoreLogins, loadRepoSettings } 
 import { isOwnerFileUnreadableError } from "./repo_settings_owner.ts";
 import { loginEquals } from "./util/login.ts";
 
-export const PI_SCOPE_MAX_BYTES = 6144;
-export const PI_SCOPE_ISSUE_BUDGET = 4096;
+const PI_SCOPE_MAX_BYTES = 6144;
+const PI_SCOPE_ISSUE_BUDGET = 4096;
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8");
