@@ -116,6 +116,7 @@ import { PR_DESCRIPTION_FILE, type RemainingItem, resolveWorkerPrBody, workerPub
 import { pullAuthorCanPush } from "./permissions.ts";
 import { loadPiReviewPriorContext } from "./pi_jobs_prior.ts";
 import { piReviewPrompt, piWorkerPrompt } from "./pi_jobs_prompts.ts";
+import { loadPiReviewScope } from "./pi_jobs_scope.ts";
 import {
   buildPiFirstPrBody,
   loadPiImplementClosingKeyword,
@@ -804,6 +805,30 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
       isCancelled: async () => opts.abortSignal?.aborted ?? false,
       isWorktreeSafe: async () => true,
     };
+    // Parent-built working-issue scope (jumi#1233): once per job after
+    // skip/carry, before the route loop. Reuses the PR comment list already
+    // read for priors, fetches at most one issue body, and reuses the
+    // identical input on route handoff.
+    let piScopeAddition = "";
+    try {
+      const scopeResult = await loadPiReviewScope({
+        api: opts.api,
+        owner: opts.owner,
+        repo: opts.repo,
+        prNumber: opts.prNumber,
+        pr,
+        forgeKind: opts.forgeKind ?? "gitea",
+        botUsername: opts.config.botUsername,
+        ...(opts.config.trustedSenderLogins ? { deployerTrusted: opts.config.trustedSenderLogins } : {}),
+        prComments: priorContext.prComments ?? [],
+        log,
+      });
+      piScopeAddition = scopeResult.addition;
+    } catch (err) {
+      log(`pi scope unavailable for ${opts.owner}/${opts.repo}#${opts.prNumber}: ${errorMessage(err)}`);
+      piScopeAddition = "";
+    }
+    const piReviewUserPrompt = `${piReviewPrompt(pr, opts.headSha, files, noCiNote)}${piScopeAddition}`;
     const role: PiAttemptRole = "review";
     const hop = await runPiHop({
       routes: piReviewRoutes.length === 1 ? [piReviewRoutes[0]!] : [piReviewRoutes[0]!, piReviewRoutes[1]!],
@@ -826,7 +851,7 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
         const result = await runPiReviewAttempt({
           workdir: workspace,
           ...(baseInstructions ? { baseInstructions } : {}),
-          prompt: piReviewPrompt(pr, opts.headSha, files, noCiNote),
+          prompt: piReviewUserPrompt,
           store: routeStore,
           modelRuntime: deps.modelRuntime,
           model: deps.model,
@@ -1174,7 +1199,7 @@ async function loadPiFollowUpFeedback(
     const feedbackReviewIds = [...feedback.reviewIds];
     let feedbackMarkdown = feedback.markdown;
     const headFailure = (snapshot as { headSettingsFailure?: string }).headSettingsFailure;
-    if (headFailure && headFailure.trim()) {
+    if (headFailure?.trim()) {
       const { headSettingsFollowUpFeedback } = await import("./repo_settings.ts");
       feedbackMarkdown = `${feedback.markdown.trimEnd()}\n\n## Invalid head settings\n\n${headSettingsFollowUpFeedback(headFailure)}\n`;
     }
