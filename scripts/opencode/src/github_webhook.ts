@@ -1,10 +1,6 @@
 import { hasLabel, type IssueAssignees, type PickupPolicy } from "./assignee.ts";
 import { automergeAdmissionFor, isAutomergeAdmissionError } from "./automerge_admission.ts";
-import {
-  clearRecoveryReopen,
-  isRecoveryPullReopen,
-  markRecoveryIssueClosed,
-} from "./board_recovery_closure.ts";
+import { clearRecoveryReopen, isRecoveryPullReopen, markRecoveryIssueClosed } from "./board_recovery_closure.ts";
 import { deleteCheckpointForIssueViaForge } from "./checkpoint.ts";
 import {
   parseWorkflowJobPayload,
@@ -711,11 +707,7 @@ export async function handleGithubWebhookEvent(
       }
       if (payload && isRecoveryPullReopen(payload.action, payload.pull_request.state)) {
         try {
-          await clearRecoveryReopen(
-            deps.worker.sits,
-            payload.repository.full_name,
-            payload.pull_request.number
-          );
+          await clearRecoveryReopen(deps.worker.sits, payload.repository.full_name, payload.pull_request.number);
         } catch (err) {
           logger(`queue unavailable: ${(err as Error).message}`);
           return json(503, { error: "queue unavailable" });
