@@ -98,6 +98,7 @@ import {
   DEFAULT_COMMIT_MESSAGE_TEMPLATE,
   DEFAULT_PR_TITLE_TEMPLATE,
   defaultRepoConventions,
+  isOwnerFileUnreadableError,
   loadDefaultBranchSettings,
   loadRepoConventions,
   type RepoConventions,
@@ -1641,10 +1642,17 @@ export async function implementIssue(
       return { status: "skipped", reason: decision.reason };
     }
   } catch (err) {
+    if (isOwnerFileUnreadableError(err)) {
+      await forgetClaim();
+      throw err;
+    }
+    const reason = dependencyReadFailureReason(owner, repo, issueNumber, err);
+    await upsertWorkerComment(opts.api, owner, repo, issueNumber, opts.botUsername, reason);
     await forgetClaim();
+    await deleteCheckpointForIssueViaForge(opts.api, owner, repo, issueNumber, { log });
     return {
       status: "skipped",
-      reason: dependencyReadFailureReason(owner, repo, issueNumber, err),
+      reason,
     };
   }
 
