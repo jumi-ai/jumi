@@ -207,6 +207,8 @@ describe("JUMI_HARNESS_MODE", () => {
           owner: { login: "o" },
           private: true,
         }),
+        listIssueDependencies: async () => [],
+        listOpenPulls: async () => [],
       };
       const tick = await processWorkerTick(
         store,
