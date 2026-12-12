@@ -6,6 +6,7 @@ import {
   type ChatGptCredentialRecord,
   PI_CHATGPT_DIRECT_SCOPE,
   PI_CHATGPT_DYNAMIC_CLIENT_ID,
+  PI_CHATGPT_RESOURCE,
 } from "../src/pi_chatgpt.ts";
 import { assertSolBearerFileOutsideSandbox, PI_SOL_KEY_FILE_ENV } from "../src/pi_sol.ts";
 import type { SolControlSnapshot, SolRefreshResult } from "../src/sol_control.ts";
@@ -149,14 +150,21 @@ describe("sol control grant", () => {
       await writeGrant(grantPath, record);
 
       const seenBodies: string[] = [];
+      const seenContentTypes: Array<string | undefined> = [];
       const tokenFetch = async (input: string, init?: RequestInit): Promise<Response> => {
-        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
-        seenBodies.push(String(init?.body ?? ""));
+        const rawBody = String(init?.body ?? "");
+        seenBodies.push(rawBody);
+        const headers = new Headers(init?.headers);
+        seenContentTypes.push(headers.get("Content-Type") ?? undefined);
+        expect(headers.get("Content-Type")).toBe("application/x-www-form-urlencoded");
+        const body = new URLSearchParams(rawBody);
         expect(input).toContain("loopback");
-        expect(body.client_id).toBe("oaiapp_soltest1");
-        expect(body.client_id).not.toBe(PI_CHATGPT_DYNAMIC_CLIENT_ID);
-        expect(body.refresh_token).toBe("sol-refresh-old");
-        expect(body.grant_type).toBe("refresh_token");
+        expect(body.get("client_id")).toBe("oaiapp_soltest1");
+        expect(body.get("client_id")).not.toBe(PI_CHATGPT_DYNAMIC_CLIENT_ID);
+        expect(body.get("refresh_token")).toBe("sol-refresh-old");
+        expect(body.get("grant_type")).toBe("refresh_token");
+        expect(body.get("resource")).toBe(PI_CHATGPT_RESOURCE);
+        expect(rawBody).not.toContain('"grant_type"');
         return new Response(
           JSON.stringify({ access_token: "sol-access-new", refresh_token: "sol-refresh-new", expires_in: 3600 }),
           { status: 200 }
@@ -193,6 +201,7 @@ describe("sol control grant", () => {
       expect(result.refreshed).toBe(true);
       expect(result.published).toBe(true);
       expect(seenBodies).toHaveLength(1);
+      expect(seenContentTypes).toEqual(["application/x-www-form-urlencoded"]);
       const reread = await readSolGrantFile(grantPath);
       expect(reread?.accessToken).toBe("sol-access-new");
       expect(reread?.refreshToken).toBe("sol-refresh-new");
@@ -374,6 +383,118 @@ describe("sol control grant", () => {
       });
       expect(second.loginDead).toBe(true);
       expect(posts).toBe(0);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a terminal invalid_grant on 400 latches until operator reauthorization", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "jumi-sol-dead400-"));
+    try {
+      resetSolControlMetricsForTests();
+      const grantPath = join(dir, "grant.json");
+      const now = Date.now();
+      await writeGrant(
+        grantPath,
+        grantRecord({
+          expiresAtMs: now + 5 * 60_000,
+          savedAt: new Date(now - 55 * 60_000).toISOString(),
+        })
+      );
+      const tokenFetch = async (): Promise<Response> => new Response('{"error":"invalid_grant"}', { status: 400 });
+      const k8s = k8sCapture();
+      const state = newSolControlRuntimeState();
+      const first = await runSolControlTick(state, {
+        home: dir,
+        grantFile: grantPath,
+        solSecretName: "sol-bearer",
+        solSecretNamespace: "ns",
+        now: () => now,
+        fetchImpl: tokenFetch,
+        tokenUrl: "https://loopback.invalid/token",
+        k8sApiUrl: "https://k8s.example",
+        k8sToken: "t",
+        k8sFetchImpl: k8s.fetchImpl,
+      });
+      expect(first.loginDead).toBe(true);
+      expect(first.loginDeadReason).toBe("invalid_grant");
+      expect(state.loginDead).toBe(true);
+      expect(state.loginDeadReason).toBe("invalid_grant");
+
+      let posts = 0;
+      const counting = async (): Promise<Response> => {
+        posts += 1;
+        return new Response("{}", { status: 200 });
+      };
+      const second = await runSolControlTick(state, {
+        home: dir,
+        grantFile: grantPath,
+        solSecretName: "sol-bearer",
+        solSecretNamespace: "ns",
+        now: () => now + 1000,
+        fetchImpl: counting,
+        tokenUrl: "https://loopback.invalid/token",
+        k8sApiUrl: "https://k8s.example",
+        k8sToken: "t",
+        k8sFetchImpl: k8s.fetchImpl,
+      });
+      expect(second.loginDead).toBe(true);
+      expect(posts).toBe(0);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("transient provider failures stay recoverable and the next tick retries", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "jumi-sol-transient-"));
+    try {
+      resetSolControlMetricsForTests();
+      const grantPath = join(dir, "grant.json");
+      const now = Date.now();
+      await writeGrant(
+        grantPath,
+        grantRecord({
+          access: "sol-access-old",
+          refresh: "sol-refresh-old",
+          expiresAtMs: now + 5 * 60_000,
+          savedAt: new Date(now - 55 * 60_000).toISOString(),
+        })
+      );
+      let posts = 0;
+      const flakyFetch = async (): Promise<Response> => {
+        posts += 1;
+        if (posts === 1) return new Response('{"error":"temporarily_unavailable"}', { status: 500 });
+        return new Response(
+          JSON.stringify({ access_token: "sol-access-new", refresh_token: "sol-refresh-new", expires_in: 3600 }),
+          { status: 200 }
+        );
+      };
+      const k8s = k8sCapture();
+      const state = newSolControlRuntimeState();
+      const base = {
+        home: dir,
+        grantFile: grantPath,
+        solSecretName: "sol-bearer",
+        solSecretNamespace: "ns",
+        tokenUrl: "https://loopback.invalid/token",
+        k8sApiUrl: "https://k8s.example",
+        k8sToken: "t",
+        k8sFetchImpl: k8s.fetchImpl,
+      };
+      await expect(runSolControlTick(state, { ...base, now: () => now, fetchImpl: flakyFetch })).rejects.toBeInstanceOf(
+        SolGrantError
+      );
+      expect(state.loginDead).toBe(false);
+      const retry = await runSolControlTick(state, {
+        ...base,
+        now: () => now + 1000,
+        fetchImpl: flakyFetch,
+      });
+      expect(retry.refreshed).toBe(true);
+      expect(retry.published).toBe(true);
+      expect(retry.loginDead).toBe(false);
+      expect(posts).toBe(2);
+      expect(k8s.decoded[0]).toBe("sol-access-new\n");
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
@@ -675,16 +796,32 @@ describe("sol control grant", () => {
     expect(solTokenLifetimeMs(record)).toBe(3600_000);
     expect(solAccessRemainingMs(record, now)).toBe(3600_000);
     expect(solLoginDeathReason(401, '{"error":"invalid_grant"}')).toBe("invalid_grant");
+    expect(solLoginDeathReason(400, '{"error":"invalid_grant"}')).toBe("invalid_grant");
+    expect(solLoginDeathReason(400, '{"error":"invalid_grant", "error_description":"refresh expired"}')).toBe(
+      "invalid_grant"
+    );
+    expect(solLoginDeathReason(400, '{"error":"invalid_request"}')).toBeUndefined();
+    expect(solLoginDeathReason(401, '{"error":"something_else"}')).toBe("unauthorized");
+    expect(solLoginDeathReason(429, '{"error":"invalid_grant"}')).toBeUndefined();
     expect(solLoginDeathReason(500, "boom")).toBeUndefined();
-    // Loopback refresh posts with the issued client and computes expiry.
+    // Loopback refresh posts form-encoded with the issued client and computes expiry.
+    const seenRefresh: { contentType?: string | null; params?: URLSearchParams } = {};
     const rotated: SolRefreshResult = await postSolRefresh("r", record.clientId, {
       nowMs: now,
       tokenUrl: "https://loopback.invalid/token",
-      fetchImpl: async () =>
-        new Response(JSON.stringify({ access_token: "a", refresh_token: "n", expires_in: 60 }), {
+      fetchImpl: async (_input: string, init?: RequestInit) => {
+        seenRefresh.contentType = new Headers(init?.headers).get("Content-Type");
+        seenRefresh.params = new URLSearchParams(String(init?.body ?? ""));
+        return new Response(JSON.stringify({ access_token: "a", refresh_token: "n", expires_in: 60 }), {
           status: 200,
-        }),
+        });
+      },
     });
+    expect(seenRefresh.contentType).toBe("application/x-www-form-urlencoded");
+    expect(seenRefresh.params?.get("grant_type")).toBe("refresh_token");
+    expect(seenRefresh.params?.get("refresh_token")).toBe("r");
+    expect(seenRefresh.params?.get("client_id")).toBe(record.clientId);
+    expect(seenRefresh.params?.get("resource")).toBe(PI_CHATGPT_RESOURCE);
     expect(rotated.accessToken).toBe("a");
     expect(rotated.refreshToken).toBe("n");
     expect(rotated.expiresAtMs).toBe(now + 60_000);
@@ -697,6 +834,23 @@ describe("sol control grant", () => {
     await expect(postSolRefresh("r", record.clientId, { fetchImpl: deadFetch })).rejects.toBeInstanceOf(
       SolLoginDeadError
     );
+    const deadFetch400 = async () => new Response('{"error":"invalid_grant"}', { status: 400 });
+    const dead400 = await postSolRefresh("r", record.clientId, { fetchImpl: deadFetch400 }).then(
+      () => undefined,
+      (err: unknown) => err
+    );
+    expect(dead400).toBeInstanceOf(SolLoginDeadError);
+    expect((dead400 as SolLoginDeadError).reason).toBe("invalid_grant");
+    // Transient provider failures stay recoverable: redacted status, no death latch.
+    const transientFetch = async () => new Response('{"error":"temporarily_unavailable"}', { status: 500 });
+    const transient = await postSolRefresh("r", record.clientId, { fetchImpl: transientFetch }).then(
+      () => undefined,
+      (err: unknown) => err
+    );
+    expect(transient).toBeInstanceOf(SolGrantError);
+    expect(transient).not.toBeInstanceOf(SolLoginDeadError);
+    expect((transient as Error).message).toContain("(500)");
+    expect((transient as Error).message).not.toContain("sol-refresh");
     resetSolControlMetricsForTests();
     setSolControlSnapshot({ remainingSeconds: 7 });
     const snap: SolControlSnapshot = getSolControlSnapshot();
