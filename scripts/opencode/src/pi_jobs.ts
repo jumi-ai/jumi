@@ -458,7 +458,7 @@ export function piReviewPrompt(
   );
 }
 
-export function piMarkerFor(owner: string, repo: string, prNumber: number): string {
+function piMarkerFor(owner: string, repo: string, prNumber: number): string {
   return `<!-- jumi-review:${owner}/${repo}#${prNumber} -->`;
 }
 
@@ -473,7 +473,7 @@ export function piMarkerFor(owner: string, repo: string, prNumber: number): stri
  * a failure. A response by itself grants no disposition and never changes
  * the publication outcome.
  */
-export async function loadPiReviewPriorContext(opts: {
+async function loadPiReviewPriorContext(opts: {
   api: ReviewApi;
   owner: string;
   repo: string;

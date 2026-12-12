@@ -106,7 +106,7 @@ export interface ReviewRecord {
 }
 
 /** Worker pushback recorded for a prior finding (`fixed`, `unchanged`, `needs_maintainer`). */
-export interface PriorResponse {
+interface PriorResponse {
   status: string;
   reason: string;
 }

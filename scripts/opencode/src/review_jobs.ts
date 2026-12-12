@@ -6720,11 +6720,11 @@ export class PgReviewJobStore implements ReviewJobStore {
                SELECT id FROM jumi_review_findings
                WHERE owner = $1 AND repo = $2 AND pr_number = $3
                  AND fingerprint = $6
-                 AND ($9::text IS NULL OR forge = $9)
+                 AND ($7::text IS NULL OR forge = $7)
                ORDER BY id DESC LIMIT 1
              )
              RETURNING id`,
-            [opts.owner, opts.repo, opts.prNumber, opts.status, opts.reason, fingerprint, path, line, forge]
+            [opts.owner, opts.repo, opts.prNumber, opts.status, opts.reason, fingerprint, forge]
           )
         );
         if (fingerRows.length > 0) return true;
@@ -6734,9 +6734,9 @@ export class PgReviewJobStore implements ReviewJobStore {
         await this.sql.unsafe(
           `SELECT COUNT(*)::bigint AS count FROM jumi_review_findings
            WHERE owner = $1 AND repo = $2 AND pr_number = $3
-             AND path = $7 AND ($8::integer IS NULL OR line = $8)
-             AND ($9::text IS NULL OR forge = $9)`,
-          [opts.owner, opts.repo, opts.prNumber, opts.status, opts.reason, fingerprint, path, line, forge]
+             AND path = $4 AND ($5::integer IS NULL OR line = $5)
+             AND ($6::text IS NULL OR forge = $6)`,
+          [opts.owner, opts.repo, opts.prNumber, path, line, forge]
         )
       );
       const matchedCount = Number(countRows[0]?.count ?? 0);
@@ -6747,12 +6747,12 @@ export class PgReviewJobStore implements ReviewJobStore {
            WHERE id = (
              SELECT id FROM jumi_review_findings
              WHERE owner = $1 AND repo = $2 AND pr_number = $3
-               AND path = $7 AND ($8::integer IS NULL OR line = $8)
-               AND ($9::text IS NULL OR forge = $9)
+               AND path = $6 AND ($7::integer IS NULL OR line = $7)
+               AND ($8::text IS NULL OR forge = $8)
              ORDER BY id DESC LIMIT 1
            )
            RETURNING id`,
-          [opts.owner, opts.repo, opts.prNumber, opts.status, opts.reason, fingerprint, path, line, forge]
+          [opts.owner, opts.repo, opts.prNumber, opts.status, opts.reason, path, line, forge]
         )
       );
       return rows.length > 0;
