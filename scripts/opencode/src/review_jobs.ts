@@ -4,7 +4,12 @@ import {
   MemoryAutomergeReconcileStore,
   PgAutomergeReconcileStore,
 } from "./automerge_reconcile.ts";
-import { clearRecoveryClosedTx, ensureRecoveryTables, handleRecoveryReopen as handleRecoveryReopenForJobs, isRecoveryReopenAction } from "./board_recovery_closure.ts";
+import {
+  clearRecoveryClosedTx,
+  ensureRecoveryTables,
+  handleRecoveryReopen as handleRecoveryReopenForJobs,
+  isRecoveryReopenAction,
+} from "./board_recovery_closure.ts";
 import { CI_PENDING_REASON, isCiLookupRetryMarker, isCiWaitMarker, isCiWaitSkipReason } from "./ci.ts";
 import {
   FOLLOW_UP_WAKE_CAUSES_SCHEMA_SQL,
@@ -4967,8 +4972,10 @@ export class PgReviewJobStore implements ReviewJobStore {
       // slot is used while this transaction is held.
       await ensureRecoveryTables(tx);
       // Live-open evidence clears even when deduped or parked behind inflight work.
-      if (job.prNumber && isRecoveryReopenAction(job.action)) await clearRecoveryClosedTx(tx, job.owner, job.repo, job.prNumber);
-      if ((job.action === "reopened" || job.action === "opened") && Number.isFinite(job.issueNumber)) await clearRecoveryClosedTx(tx, job.owner, job.repo, job.issueNumber as number);
+      if (job.prNumber && isRecoveryReopenAction(job.action))
+        await clearRecoveryClosedTx(tx, job.owner, job.repo, job.prNumber);
+      if ((job.action === "reopened" || job.action === "opened") && Number.isFinite(job.issueNumber))
+        await clearRecoveryClosedTx(tx, job.owner, job.repo, job.issueNumber as number);
       if (isFollowUpKind(kind)) {
         if (job.prNumber) {
           const oldKeys = asRows<{ job_key: unknown }>(
