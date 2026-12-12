@@ -19,11 +19,7 @@ export const FOLLOWUP_CI_HOLD_FALLBACK_MS = 24 * 60 * 60 * 1000;
 
 const FOLLOWUP_CI_HOLD_PREFIX = "followup-ci-wait-pending:";
 
-export function isFollowUpCiHoldMarker(error: string | null | undefined): boolean {
-  return Boolean(error?.startsWith(FOLLOWUP_CI_HOLD_PREFIX));
-}
-
-export function encodeFollowUpCiHold(firstSeenMs: number): string {
+function encodeFollowUpCiHold(firstSeenMs: number): string {
   return `${FOLLOWUP_CI_HOLD_PREFIX}${firstSeenMs}`;
 }
 
@@ -38,7 +34,7 @@ function headsEqual(a: string, b: string): boolean {
   return Boolean(left && right && left === right);
 }
 
-export interface FollowUpHoldRequest {
+interface FollowUpHoldRequest {
   owner: string;
   repo: string;
   prNumber: number;
@@ -53,14 +49,14 @@ export interface FollowUpHoldRequest {
   botUsername: string;
 }
 
-export type FollowUpHoldEligibility = { eligible: true } | { eligible: false; reason: string };
+type FollowUpHoldEligibility = { eligible: true } | { eligible: false; reason: string };
 
 /**
  * Gate-keeper before any forge CI/feedback read: exact live head, same-repo,
  * known GitHub Pi job. Branch-only matches, forks, unknown head repos,
  * non-GitHub forges and uncertain worker mode all admit as today.
  */
-export function holdEligibilityForHead(req: FollowUpHoldRequest): FollowUpHoldEligibility {
+function holdEligibilityForHead(req: FollowUpHoldRequest): FollowUpHoldEligibility {
   if ((req.forgeKind ?? "github") !== "github") {
     return { eligible: false, reason: "non-github forge keeps today's behavior" };
   }
@@ -104,7 +100,7 @@ export interface FollowUpCiHoldRow {
   waitUntilMs: number;
 }
 
-export const FOLLOWUP_CI_HOLDS_SCHEMA_SQL = `
+const FOLLOWUP_CI_HOLDS_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS followup_ci_holds (
   job_key TEXT PRIMARY KEY,
   owner TEXT NOT NULL,
