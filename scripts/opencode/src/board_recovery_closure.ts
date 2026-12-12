@@ -822,7 +822,8 @@ export async function handleRecoveryReopen(sits: unknown, owner: string, repo: s
 /** Open-state-gated pull reopen: `synchronize` clears only when the payload says open. */
 export function isRecoveryPullReopen(action: string | undefined, state: string | undefined): boolean {
   if (action === "opened" || action === "reopened" || action === "ready_for_review") return true;
-  return (action === "synchronize" || action === "synchronized") && state === "open";
+  const openState = typeof state === "string" ? state.trim().toLowerCase() : "";
+  return (action === "synchronize" || action === "synchronized") && openState === "open";
 }
 
 /** Webhook reopen: split `owner/repo` and lift suppression through the shared helper. Malformed coordinates are ignored; every clear failure propagates as queue-unavailable so ingress answers 503 and the forge retries (never a swallowed best-effort catch before a 202). */
