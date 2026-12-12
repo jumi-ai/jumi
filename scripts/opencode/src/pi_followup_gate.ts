@@ -142,7 +142,12 @@ function piFollowUpWorkForSnapshot(
     }
   }
 
-  const ciWork = !snapshot.ci.pending && snapshot.ci.unhandled.length > 0;
+  const ciLookupUnknown = Boolean(snapshot.ci.lookupFailed);
+  // A thrown forge list hides checks: rows from the calls that worked are
+  // not a green bill. Keep the lookup error distinct from an empty list so
+  // a transient list failure never reads as settled-green and silently
+  // drops the follow-up; the tick runs/retries with degraded CI evidence.
+  const ciWork = (!snapshot.ci.pending && snapshot.ci.unhandled.length > 0) || ciLookupUnknown;
   const hasWork = feedbackWork || ciWork;
   return {
     hasWork,
