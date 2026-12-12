@@ -589,12 +589,18 @@ export async function handleWorkerWebhookEvent(
       action === "synchronize" ||
       action === "synchronized"
     ) {
+      // Parse failures stay best-effort; a failed clear answers 503 so the
+      // forge retries instead of acking 202 behind a stale suppression.
+      let payload: ReturnType<typeof parsePullRequestPayload> | undefined;
       try {
-        const payload = parsePullRequestPayload(rawBody);
-        if (isRecoveryPullReopen(payload.action, payload.pull_request.state))
+        payload = parsePullRequestPayload(rawBody);
+      } catch {
+        payload = undefined;
+      }
+      if (payload && isRecoveryPullReopen(payload.action, payload.pull_request.state)) {
+        try {
           await clearRecoveryReopenBestEffort(deps.sits, payload.repository.full_name, payload.pull_request.number);
-      } catch (err) {
-        if (isQueueUnavailable(err)) {
+        } catch (err) {
           logger(`queue unavailable: ${(err as Error).message}`);
           return json(503, { error: "queue unavailable" });
         }
@@ -1295,13 +1301,13 @@ export async function handleWorkerWebhookEvent(
 
     const payload = parseIssuesPayload(rawBody);
     if (payload.action === "reopened") {
+      // A failed clear answers 503 so the forge retries instead of acking
+      // 202 behind a stale suppression.
       try {
         await clearRecoveryReopenBestEffort(deps.sits, payload.repository.full_name, payload.issue.number);
       } catch (err) {
-        if (isQueueUnavailable(err)) {
-          logger(`queue unavailable: ${(err as Error).message}`);
-          return json(503, { error: "queue unavailable" });
-        }
+        logger(`queue unavailable: ${(err as Error).message}`);
+        return json(503, { error: "queue unavailable" });
       }
     }
     if (payload.action === "closed" || payload.action === "merged") {

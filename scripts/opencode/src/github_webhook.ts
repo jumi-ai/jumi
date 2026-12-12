@@ -698,23 +698,28 @@ export async function handleGithubWebhookEvent(
 
   if (event === "pull_request") {
     const action = peekWebhookAction(rawBody);
-    // Reopen clears the closed marker for worker-only deploys. A ledger
-    // outage answers 503 so the forge retries; other failures stay best-effort.
+    // Reopen clears the closed marker for worker-only deploys. Parse
+    // failures stay best-effort; a failed clear answers 503 so the forge
+    // retries instead of acking 202 behind a stale suppression.
     if (action && GITHUB_REVIEW_ACTIONS.has(action) && deps.worker?.sits) {
+      let payload: ReturnType<typeof parsePullRequestPayload> | undefined;
       try {
-        const payload = parsePullRequestPayload(rawBody);
-        if (isRecoveryPullReopen(payload.action, payload.pull_request.state))
+        payload = parsePullRequestPayload(rawBody);
+      } catch {
+        payload = undefined;
+        // Best-effort marker clear only.
+      }
+      if (payload && isRecoveryPullReopen(payload.action, payload.pull_request.state)) {
+        try {
           await clearRecoveryReopenBestEffort(
             deps.worker.sits,
             payload.repository.full_name,
             payload.pull_request.number
           );
-      } catch (err) {
-        if (isQueueUnavailable(err)) {
+        } catch (err) {
           logger(`queue unavailable: ${(err as Error).message}`);
           return json(503, { error: "queue unavailable" });
         }
-        // Best-effort marker clear only.
       }
     }
     if (action && GITHUB_REVIEW_ACTIONS.has(action) && deps.review) {
