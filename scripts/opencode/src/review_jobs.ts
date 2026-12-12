@@ -4,7 +4,7 @@ import {
   MemoryAutomergeReconcileStore,
   PgAutomergeReconcileStore,
 } from "./automerge_reconcile.ts";
-import { handleRecoveryReopen as handleRecoveryReopenForJobs } from "./board_recovery_closure.ts";
+import { ensureRecoveryTables, handleRecoveryReopen as handleRecoveryReopenForJobs } from "./board_recovery_closure.ts";
 import { CI_PENDING_REASON, isCiLookupRetryMarker, isCiWaitMarker, isCiWaitSkipReason } from "./ci.ts";
 import {
   FOLLOW_UP_WAKE_CAUSES_SCHEMA_SQL,
@@ -4779,6 +4779,9 @@ export class PgReviewJobStore implements ReviewJobStore {
         await tx.unsafe(FOLLOW_UP_WAKE_CAUSES_SCHEMA_SQL);
         await tx.unsafe(AUTOMERGE_RECONCILE_SCHEMA_SQL);
         await tx.unsafe(PUSH_CONFIRM_SCHEMA_SQL);
+        // Recovery-board repair suppressions share this ledger: create them
+        // here so board reads and in-tx deletes never hit a missing table.
+        await ensureRecoveryTables(tx);
       });
     } catch (err) {
       wrapSqlError(err);
@@ -4837,18 +4840,20 @@ export class PgReviewJobStore implements ReviewJobStore {
     if (reopened) {
       await handleRecoveryReopenForJobs(this.sits, job.owner, job.repo, job.prNumber).catch(() => undefined);
     }
-    return this.sql.begin(async (tx) => {
+    const result: EnqueueResult = await this.sql.begin(async (tx) => {
+      // Recovery tables share this ledger: ensure them on the tx connection
+      // so the deletes below never abort on a missing table. No extra pool
+      // slot is used while this transaction is held.
+      await ensureRecoveryTables(tx);
       if (reopened) {
         await tx.unsafe(
           `DELETE FROM closed_pulls WHERE LOWER(owner) = LOWER($1) AND LOWER(repo) = LOWER($2) AND number = $3`,
           [job.owner, job.repo, job.prNumber]
         );
-        await tx
-          .unsafe(
-            `DELETE FROM recovery_suppressions WHERE LOWER(owner) = LOWER($1) AND LOWER(repo) = LOWER($2) AND number = $3`,
-            [job.owner, job.repo, job.prNumber]
-          )
-          .catch(() => undefined);
+        await tx.unsafe(
+          `DELETE FROM recovery_suppressions WHERE LOWER(owner) = LOWER($1) AND LOWER(repo) = LOWER($2) AND number = $3`,
+          [job.owner, job.repo, job.prNumber]
+        );
       }
       const done = asRows<{ state: unknown; result_reason: unknown }>(
         await tx.unsafe(
@@ -4972,16 +4977,19 @@ export class PgReviewJobStore implements ReviewJobStore {
       // A freshly queued review is live-open evidence for its own PR, mirroring
       // the unconditional post-insert `handleRecoveryReopenForJobs` in the memory
       // store: drop a stale repair suppression so the new row is not hidden by
-      // `isBoardCandidateClosed`. Best-effort when the table predates recovery.
-      await tx
-        .unsafe(
-          `DELETE FROM recovery_suppressions WHERE LOWER(owner) = LOWER($1) AND LOWER(repo) = LOWER($2) AND number = $3`,
-          [job.owner, job.repo, job.prNumber]
-        )
-        .catch(() => undefined);
-      await handleRecoveryReopenForJobs(this.sits, job.owner, job.repo, job.prNumber).catch(() => undefined);
+      // `isBoardCandidateClosed`.
+      await tx.unsafe(
+        `DELETE FROM recovery_suppressions WHERE LOWER(owner) = LOWER($1) AND LOWER(repo) = LOWER($2) AND number = $3`,
+        [job.owner, job.repo, job.prNumber]
+      );
       return { key, queued: true };
     });
+    if (result.queued) {
+      // Post-commit so no extra pool slot is held inside the transaction:
+      // records the reopen timestamp that discards stale repair reads.
+      await handleRecoveryReopenForJobs(this.sits, job.owner, job.repo, job.prNumber).catch(() => undefined);
+    }
+    return result;
   }
 
   async enqueueIssue(job: IssueJob): Promise<EnqueueResult> {
@@ -5001,6 +5009,10 @@ export class PgReviewJobStore implements ReviewJobStore {
       );
     }
     const result = await this.sql.begin(async (tx) => {
+      // Recovery tables share this ledger: ensure them on the tx connection
+      // so the deletes below never abort on a missing table. No extra pool
+      // slot is used while this transaction is held.
+      await ensureRecoveryTables(tx);
       // A reopen/synchronize means the pull is open again: drop the closed
       // marker even when this enqueue dedupes or parks behind inflight work.
       // Mirrors the review `enqueue` reopen clear so worker-only follow-ups
@@ -5013,26 +5025,20 @@ export class PgReviewJobStore implements ReviewJobStore {
           `DELETE FROM closed_pulls WHERE LOWER(owner) = LOWER($1) AND LOWER(repo) = LOWER($2) AND number = $3`,
           [job.owner, job.repo, job.prNumber]
         );
-        await tx
-          .unsafe(
-            `DELETE FROM recovery_suppressions WHERE LOWER(owner) = LOWER($1) AND LOWER(repo) = LOWER($2) AND number = $3`,
-            [job.owner, job.repo, job.prNumber]
-          )
-          .catch(() => undefined);
+        await tx.unsafe(
+          `DELETE FROM recovery_suppressions WHERE LOWER(owner) = LOWER($1) AND LOWER(repo) = LOWER($2) AND number = $3`,
+          [job.owner, job.repo, job.prNumber]
+        );
       }
       if ((job.action === "reopened" || job.action === "opened") && Number.isFinite(job.issueNumber)) {
-        await tx
-          .unsafe(
-            `DELETE FROM closed_pulls WHERE LOWER(owner) = LOWER($1) AND LOWER(repo) = LOWER($2) AND number = $3`,
-            [job.owner, job.repo, job.issueNumber]
-          )
-          .catch(() => undefined);
-        await tx
-          .unsafe(
-            `DELETE FROM recovery_suppressions WHERE LOWER(owner) = LOWER($1) AND LOWER(repo) = LOWER($2) AND number = $3`,
-            [job.owner, job.repo, job.issueNumber]
-          )
-          .catch(() => undefined);
+        await tx.unsafe(
+          `DELETE FROM closed_pulls WHERE LOWER(owner) = LOWER($1) AND LOWER(repo) = LOWER($2) AND number = $3`,
+          [job.owner, job.repo, job.issueNumber]
+        );
+        await tx.unsafe(
+          `DELETE FROM recovery_suppressions WHERE LOWER(owner) = LOWER($1) AND LOWER(repo) = LOWER($2) AND number = $3`,
+          [job.owner, job.repo, job.issueNumber]
+        );
       }
       if (isFollowUpKind(kind)) {
         if (job.prNumber) {

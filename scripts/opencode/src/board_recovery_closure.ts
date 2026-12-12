@@ -104,7 +104,7 @@ function epochOf(value: unknown): number {
   return NaN;
 }
 
-const RECOVERY_SUPPRESSIONS_SCHEMA_SQL = `
+export const RECOVERY_SUPPRESSIONS_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS recovery_suppressions (
   owner TEXT NOT NULL,
   repo TEXT NOT NULL,
@@ -114,7 +114,7 @@ CREATE TABLE IF NOT EXISTS recovery_suppressions (
 );
 `;
 
-const RECOVERY_REOPENS_SCHEMA_SQL = `
+export const RECOVERY_REOPENS_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS recovery_reopens (
   owner TEXT NOT NULL,
   repo TEXT NOT NULL,
@@ -124,7 +124,7 @@ CREATE TABLE IF NOT EXISTS recovery_reopens (
 );
 `;
 
-async function ensureRecoveryTables(sql: {
+export async function ensureRecoveryTables(sql: {
   unsafe: (sql: string, params?: unknown[]) => Promise<unknown>;
 }): Promise<void> {
   try {
