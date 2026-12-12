@@ -854,7 +854,7 @@ export async function clearRecoveryReopenBestEffort(sits: unknown, fullName: str
   await handleRecoveryReopen(sits, owner, repo, number);
 }
 
-/** Best-effort webhook close: split `owner/repo` and record closure. Never throws. */
+/** Webhook close: split `owner/repo` and record closure. A live-open probe lifts suppression through the shared reopen helper, so a queue-unavailable ledger failure propagates and ingress answers 503 with a forge retry; every other failure stays best-effort. */
 export async function markRecoveryIssueClosedBestEffort(
   sits: unknown,
   api:
@@ -873,8 +873,14 @@ export async function markRecoveryIssueClosedBestEffort(
   try {
     const [owner, repo] = String(fullName ?? "").split("/");
     if (!owner || !repo) return;
-    await maybeMarkIssueClosed(sits, api, owner, repo, number, logger).catch(() => undefined);
-  } catch {
+    try {
+      await maybeMarkIssueClosed(sits, api, owner, repo, number, logger);
+    } catch (err) {
+      if (isQueueUnavailable(err)) throw err;
+      // Best-effort marker only.
+    }
+  } catch (err) {
+    if (isQueueUnavailable(err)) throw err;
     // Best-effort marker only.
   }
 }

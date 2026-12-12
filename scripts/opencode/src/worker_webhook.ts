@@ -1390,13 +1390,17 @@ export async function handleWorkerWebhookEvent(
               repo: payload.repository.full_name.split("/")[1] ?? "",
             };
             if (owner && repo && deps.sits) {
-              await maybeMarkIssueClosed(deps.sits, deps.api, owner, repo, payload.issue.number, logger).catch(
-                () => undefined
-              );
+              try {
+                await maybeMarkIssueClosed(deps.sits, deps.api, owner, repo, payload.issue.number, logger);
+              } catch (err) {
+                if (isQueueUnavailable(err)) throw err;
+                // Best-effort marker only.
+              }
               const cleared = await clearSitForEnqueue(deps.sits, owner, repo, payload.issue.number, logger);
               if (cleared) return cleared;
             }
-          } catch {
+          } catch (err) {
+            if (isQueueUnavailable(err)) throw err;
             // Repository policy failures already return 400; never sit here.
           }
           try {
@@ -1443,11 +1447,15 @@ export async function handleWorkerWebhookEvent(
       try {
         const [cOwner, cRepo] = payload.repository.full_name.split("/");
         if (cOwner && cRepo) {
-          await maybeMarkIssueClosed(deps.sits, deps.api, cOwner, cRepo, payload.issue.number, logger).catch(
-            () => undefined
-          );
+          try {
+            await maybeMarkIssueClosed(deps.sits, deps.api, cOwner, cRepo, payload.issue.number, logger);
+          } catch (err) {
+            if (isQueueUnavailable(err)) throw err;
+            // Best-effort marker only; the enqueue below owns the response.
+          }
         }
-      } catch {
+      } catch (err) {
+        if (isQueueUnavailable(err)) throw err;
         // Best-effort marker only; the enqueue below owns the response.
       }
     }
