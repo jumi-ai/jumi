@@ -5,7 +5,6 @@ import {
   PgAutomergeReconcileStore,
 } from "./automerge_reconcile.ts";
 import {
-  clearRecoveryClosedTx,
   ensureRecoveryTables,
   handleRecoveryReopen as handleRecoveryReopenForJobs,
   isRecoveryReopenAction,
@@ -1695,9 +1694,15 @@ export class MemoryReviewJobStore implements ReviewJobStore {
       const waitUntil = opts?.waitUntilMs;
       const waitMarker = opts?.waitMarker;
       const wantsWait = waitUntil != null && waitMarker != null;
-      // Live-open evidence clears even when deduped, mirroring `enqueueIssue`.
-      // Every clear failure propagates so ingress answers 503 and the forge
-      // retries instead of acking behind a stale suppression.
+      // The one shared reopen helper clears the legacy closed marker and
+      // the repair suppression together, even when deduped, mirroring
+      // `enqueueIssue`. Reopen evidence only: PR `opened` / `reopened` /
+      // `ready_for_review` (a `synchronize` push also arrives for closed
+      // pulls, so a freshly queued synchronize must not unhide its card;
+      // open-state synchronize clearing happens on the webhook path, which
+      // checks the payload state). Every clear failure propagates so
+      // ingress answers 503 and the forge retries instead of acking behind
+      // a stale suppression.
       if (isRecoveryReopenAction(job.action)) {
         await handleRecoveryReopenForJobs(this.sits, job.owner, job.repo, job.prNumber);
       }
@@ -1810,14 +1815,6 @@ export class MemoryReviewJobStore implements ReviewJobStore {
         updatedAt: now,
       });
       await this.sits.clear(job.owner, job.repo, job.prNumber);
-      // Only reopen actions lift board closure suppression: a synchronize
-      // push also arrives for closed pulls, so a freshly queued synchronize
-      // for a closed PR must not unhide its recovery card. Open-state
-      // synchronize clearing happens on the webhook path, which checks the
-      // payload state.
-      if (isRecoveryReopenAction(job.action)) {
-        await handleRecoveryReopenForJobs(this.sits, job.owner, job.repo, job.prNumber);
-      }
       return { key, queued: true };
     });
   }
@@ -1825,8 +1822,15 @@ export class MemoryReviewJobStore implements ReviewJobStore {
   enqueueIssue(job: IssueJob): Promise<EnqueueResult> {
     return this.locked(async () => {
       assertValidIssueJobForEnqueue(job);
-      // Live-open evidence clears even when deduped or parked behind inflight work.
-      // Issues lift suppression on `reopened` only; PRs via isRecoveryReopenAction.
+      // The one shared reopen helper clears the legacy closed marker and
+      // the repair suppression together, even when deduped or parked behind
+      // inflight work. Reopen evidence only: issues lift on `reopened`
+      // only; a linked PR lifts on PR `opened` / `reopened` /
+      // `ready_for_review` (never on `synchronize` here: the job carries no
+      // PR state, and the webhook path already clears open-state
+      // synchronizes). Every clear failure propagates so ingress answers
+      // 503 and the forge retries instead of acking behind a stale
+      // suppression.
       if (job.prNumber && isRecoveryReopenAction(job.action)) {
         await handleRecoveryReopenForJobs(this.sits, job.owner, job.repo, job.prNumber);
       }
@@ -4812,21 +4816,26 @@ export class PgReviewJobStore implements ReviewJobStore {
   async enqueue(job: ReviewJob, opts?: EnqueueReviewOpts): Promise<EnqueueResult> {
     const key = reviewJobKey(job);
     const prUpdatedAt = job.prUpdatedAt ?? null;
-    // Live-open evidence lifts the closed marker even when deduped or parked.
+    // The one shared reopen helper clears the legacy closed marker and the
+    // repair suppression together, even when deduped or parked. Reopen
+    // evidence only: PR `opened` / `reopened` / `ready_for_review` (a
+    // `synchronize` push also arrives for closed pulls, so a freshly queued
+    // synchronize must not unhide its card; open-state synchronize clearing
+    // happens on the webhook path, which checks the payload state). Every
+    // clear failure propagates so ingress answers 503 and the forge retries
+    // instead of acking behind a stale suppression.
+    // Memory and Postgres agree: both stores funnel every ingress clear
+    // through `handleRecoveryReopen`, which also records the reopen
+    // timestamp that discards stale repair reads.
     const reopened = isRecoveryReopenAction(job.action);
+    if (reopened) {
+      await handleRecoveryReopenForJobs(this.sits, job.owner, job.repo, job.prNumber);
+    }
     const waitUntilIso =
       opts?.waitUntilMs != null && opts?.waitMarker != null ? new Date(opts.waitUntilMs).toISOString() : null;
     const waitMarker = opts?.waitUntilMs != null && opts?.waitMarker != null ? opts.waitMarker : null;
     const wantsWait = waitUntilIso != null && waitMarker != null;
-    if (reopened) {
-      await handleRecoveryReopenForJobs(this.sits, job.owner, job.repo, job.prNumber);
-    }
     const result: EnqueueResult = await this.sql.begin(async (tx) => {
-      // Recovery tables share this ledger: ensure them on the tx connection
-      // so the deletes below never abort on a missing table. No extra pool
-      // slot is used while this transaction is held.
-      await ensureRecoveryTables(tx);
-      if (reopened) await clearRecoveryClosedTx(tx, job.owner, job.repo, job.prNumber);
       const done = asRows<{ state: unknown; result_reason: unknown }>(
         await tx.unsafe(
           `SELECT state, result_reason FROM review_jobs WHERE job_key = $1 AND state IN ('succeeded', 'skipped')`,
@@ -4942,19 +4951,8 @@ export class PgReviewJobStore implements ReviewJobStore {
         [job.owner, job.repo, job.prNumber, key, prUpdatedAt, REVIEW_KIND]
       );
       await this.clearSitTx(tx, job.owner, job.repo, job.prNumber);
-      // Only reopen actions lift board closure suppression: a synchronize
-      // push also arrives for closed pulls, so a freshly queued synchronize
-      // for a closed PR must not unhide its recovery card. Open-state
-      // synchronize clearing happens on the webhook path, which checks the
-      // payload state.
-      if (reopened) await clearRecoveryClosedTx(tx, job.owner, job.repo, job.prNumber);
       return { key, queued: true };
     });
-    if (result.queued && reopened) {
-      // Post-commit so no extra pool slot is held inside the transaction:
-      // records the reopen timestamp that discards stale repair reads.
-      await handleRecoveryReopenForJobs(this.sits, job.owner, job.repo, job.prNumber);
-    }
     return result;
   }
 
@@ -4963,6 +4961,14 @@ export class PgReviewJobStore implements ReviewJobStore {
     const key = workerJobKey(job);
     const kind = workerJobKind(job);
     let followUpSupersededCount = 0;
+    // The one shared reopen helper clears the legacy closed marker and the
+    // repair suppression together, even when deduped or parked behind
+    // inflight work. Reopen evidence only: issues lift on `reopened` only;
+    // a linked PR lifts on PR `opened` / `reopened` / `ready_for_review`
+    // (never on `synchronize` here: the job carries no PR state, and the
+    // webhook path already clears open-state synchronizes). Every clear
+    // failure propagates so ingress answers 503 and the forge retries
+    // instead of acking behind a stale suppression.
     if (job.prNumber && isRecoveryReopenAction(job.action)) {
       await handleRecoveryReopenForJobs(this.sits, job.owner, job.repo, job.prNumber);
     }
@@ -4970,15 +4976,6 @@ export class PgReviewJobStore implements ReviewJobStore {
       await handleRecoveryReopenForJobs(this.sits, job.owner, job.repo, job.issueNumber as number);
     }
     const result = await this.sql.begin(async (tx) => {
-      // Recovery tables share this ledger: ensure them on the tx connection
-      // so the deletes below never abort on a missing table. No extra pool
-      // slot is used while this transaction is held.
-      await ensureRecoveryTables(tx);
-      // Live-open evidence clears even when deduped or parked behind inflight work.
-      if (job.prNumber && isRecoveryReopenAction(job.action))
-        await clearRecoveryClosedTx(tx, job.owner, job.repo, job.prNumber);
-      if (job.action === "reopened" && Number.isFinite(job.issueNumber))
-        await clearRecoveryClosedTx(tx, job.owner, job.repo, job.issueNumber as number);
       if (isFollowUpKind(kind)) {
         if (job.prNumber) {
           const oldKeys = asRows<{ job_key: unknown }>(

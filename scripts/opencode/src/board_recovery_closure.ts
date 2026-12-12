@@ -805,24 +805,7 @@ export function isRecoveryReopenAction(action: string | undefined): boolean {
   return action === "opened" || action === "reopened" || action === "ready_for_review";
 }
 
-/** Drop the legacy closed marker and the repair suppression for one object in one ledger tx. */
-export async function clearRecoveryClosedTx(
-  tx: { unsafe: (sql: string, params?: unknown[]) => Promise<unknown> },
-  owner: string,
-  repo: string,
-  number: number
-): Promise<void> {
-  await tx.unsafe(
-    `DELETE FROM closed_pulls WHERE LOWER(owner) = LOWER($1) AND LOWER(repo) = LOWER($2) AND number = $3`,
-    [owner, repo, number]
-  );
-  await tx.unsafe(
-    `DELETE FROM recovery_suppressions WHERE LOWER(owner) = LOWER($1) AND LOWER(repo) = LOWER($2) AND number = $3`,
-    [owner, repo, number]
-  );
-}
-
-/** Reopen for an issue or an unmerged PR: the one shared helper that clears the legacy closed marker and the repair suppression together. Every clear failure surfaces as queue-unavailable so ingress answers 503 and the forge retries; the delivery stays unmarked instead of acking 202 behind a stale suppression. */
+/** Reopen for an issue or an unmerged PR: the one shared helper that clears the legacy closed marker and the repair suppression together. Every ingress clear on either forge and in either store funnels through this helper (GitHub/Gitea webhooks and review `enqueue`/`enqueueIssue`, memory and Postgres alike). Every clear failure surfaces as queue-unavailable so ingress answers 503 and the forge retries; the delivery stays unmarked instead of acking 202 behind a stale suppression. */
 export async function handleRecoveryReopen(sits: unknown, owner: string, repo: string, number: number): Promise<void> {
   const n = validCoords(owner, repo, number);
   if (n === undefined) return;
