@@ -2842,3 +2842,124 @@ describe("review-last turn fencing for automerge schedules (issue #1100)", () =>
     expect(api.calls).not.toContain("scheduleAutoMerge");
   });
 });
+
+describe("gitea no-automerge person preserve (#1244)", () => {
+  type ScheduleIdentity = { login: string; type?: string };
+  type ScheduleEvent = { kind: string; identity?: ScheduleIdentity | string };
+
+  function preserveInput(api: ReturnType<typeof automergeApi>, overrides: Record<string, unknown> = {}) {
+    return {
+      api,
+      forgeKind: "gitea" as const,
+      owner: "kirmanak",
+      repo: "demo",
+      prNumber: 3,
+      wasScheduled: false,
+      automergeRepos: ["kirmanak/demo"],
+      botUsername: "jumi",
+      log: () => undefined,
+      ...overrides,
+    };
+  }
+
+  function withCustomNoAutomerge(api: ReturnType<typeof automergeApi>, prLabel: string) {
+    api.getRepoFile = async () => {
+      api.calls.push("getRepoFile");
+      return { found: true, content: "automerge: true\nno_automerge_label: Hold-Merge\n" };
+    };
+    api.getPR = async (_o: string, _r: string, index: number) => {
+      api.calls.push("getPR");
+      return makePR({ number: index, labels: [prLabel] as never });
+    };
+  }
+
+  function withScheduleTimeline(api: ReturnType<typeof automergeApi>, events: ScheduleEvent[]) {
+    (api as unknown as Record<string, unknown>)["listIssueTimeline"] = async () => {
+      api.calls.push("listIssueTimeline");
+      return events.map((entry) => ({
+        type: entry.kind,
+        ...(typeof entry.identity === "string"
+          ? { actor: entry.identity }
+          : entry.identity !== undefined
+            ? { user: { ...entry.identity } }
+            : {}),
+      }));
+    };
+  }
+
+  test("a person's armed schedule stays armed with zero cancel/schedule calls and zero notes", async () => {
+    const identities: ScheduleEvent[] = [
+      // Explicit `User` type when the forge reports one.
+      { kind: "pull_scheduled_merge", identity: { login: "sampo", type: "User" } },
+      // Login-only shape Gitea reports in practice (forge omits `type`).
+      { kind: "pull_scheduled_merge", identity: { login: "sampo" } },
+      // Bare-string actor shape.
+      { kind: "pull_scheduled_merge", identity: "sampo" },
+    ];
+    for (const event of identities) {
+      const api = automergeApi();
+      withCustomNoAutomerge(api, "hold-MERGE");
+      withScheduleTimeline(api, [event]);
+      await ensureAutomergeAfterPush(preserveInput(api));
+      expect(api.calls).toContain("listIssueTimeline");
+      expect(api.calls).not.toContain("cancelAutoMerge");
+      expect(api.calls).not.toContain("scheduleAutoMerge");
+      expect(api.notes).toEqual([]);
+    }
+  });
+
+  test("Jumi-owned, bot, unattributed, and cancelled schedules stay on the cancel path", async () => {
+    const cases: Array<{ name: string; events: ScheduleEvent[] }> = [
+      { name: "jumi", events: [{ kind: "pull_scheduled_merge", identity: { login: "jumi", type: "User" } }] },
+      { name: "jumi-typeless", events: [{ kind: "pull_scheduled_merge", identity: { login: "jumi" } }] },
+      {
+        name: "bot-type",
+        events: [{ kind: "pull_scheduled_merge", identity: { login: "deploy-bot", type: "Bot" } }],
+      },
+      {
+        name: "bot-suffix",
+        events: [{ kind: "pull_scheduled_merge", identity: { login: "deploy[bot]", type: "User" } }],
+      },
+      {
+        name: "bot-suffix-typeless",
+        events: [{ kind: "pull_scheduled_merge", identity: { login: "deploy[bot]" } }],
+      },
+      { name: "unattributed", events: [{ kind: "pull_scheduled_merge" }] },
+      {
+        name: "cancelled",
+        events: [
+          { kind: "pull_scheduled_merge", identity: { login: "sampo", type: "User" } },
+          { kind: "pull_cancel_scheduled_merge", identity: { login: "sampo", type: "User" } },
+        ],
+      },
+    ];
+    for (const { events } of cases) {
+      const api = automergeApi();
+      withCustomNoAutomerge(api, "HOLD-merge");
+      withScheduleTimeline(api, events);
+      await ensureAutomergeAfterPush(preserveInput(api));
+      expect(api.calls).toContain("cancelAutoMerge");
+      expect(api.calls).not.toContain("scheduleAutoMerge");
+      expect(api.notes).toEqual([]);
+    }
+  });
+
+  test("a person's schedule with both override labels still cancels with the conflict note", async () => {
+    const api = automergeApi();
+    api.getRepoFile = async () => {
+      api.calls.push("getRepoFile");
+      return { found: true, content: "automerge: true\nautomerge_label: ship-it\nno_automerge_label: hold\n" };
+    };
+    api.getPR = async (_o: string, _r: string, index: number) => {
+      api.calls.push("getPR");
+      return makePR({ number: index, labels: ["ship-it", "hold"] as never });
+    };
+    withScheduleTimeline(api, [{ kind: "pull_scheduled_merge", identity: { login: "sampo", type: "User" } }]);
+    await ensureAutomergeAfterPush(preserveInput(api));
+    expect(api.calls).toContain("cancelAutoMerge");
+    expect(api.calls).not.toContain("scheduleAutoMerge");
+    expect(api.notes).toHaveLength(1);
+    expect(api.notes[0]).toContain("ship-it");
+    expect(api.notes[0]).toContain("hold");
+  });
+});
