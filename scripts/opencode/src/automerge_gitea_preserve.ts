@@ -6,10 +6,11 @@ import { errorMessage } from "./util/error.ts";
  * Whether a Gitea push must leave a person's active native `Merge when
  * checks succeed` request alone when the configured opt-out label is the
  * sole reason to cancel (issue #1244). True only when the issue timeline
- * still shows an armed request whose scheduler is a named Gitea user
+ * still shows an armed request whose scheduler is a named Gitea `User`
  * distinct from the configured Jumi account. A later cancellation ends the
- * request. Jumi-owned, forge-identified bot, and unattributed requests stay
- * on the existing cancellation path. Never schedules or re-arms: callers
+ * request. Jumi-owned, forge-identified bot (non-`User` type or `[bot]`
+ * login), and unattributed (missing login or missing/blank `type`) requests
+ * stay on the existing cancellation path. Never schedules or re-arms: callers
  * return without any cancel/schedule/merge call or sticky when this resolves
  * true. Never throws.
  */
@@ -58,7 +59,13 @@ export async function shouldPreservePersonsGiteaNoAutomergeSchedule(opts: {
   if (!login) return false;
   if (login.toLowerCase() === opts.botUsername.trim().toLowerCase()) return false;
   if (/\[bot\]$/i.test(login)) return false;
-  if (schedulerType !== undefined && schedulerType !== "user") return false;
+  // Fail closed like the settings path (`automerge_settings_preserve.ts`):
+  // only an explicit `User` type preserves. A missing or blank `type`
+  // (the forge omitting it, or the adapter dropping a blank one) stays on
+  // the cancellation path, as does any non-`User` type. This keeps
+  // forge-identified bots/system schedulers that do not use the GitHub
+  // `[bot]` suffix on the cancel path.
+  if (schedulerType !== "user") return false;
   opts.log(
     `automerge preserved for ${opts.owner}/${opts.repo}#${opts.prNumber}: person's request stays armed despite no-automerge label`
   );

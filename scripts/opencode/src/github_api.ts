@@ -224,6 +224,23 @@ function isActionsDisabledError(err: unknown): boolean {
   return /→ (403|404)\b/.test(err.message);
 }
 
+/** Normalize a timeline scheduler identity, keeping an explicit forge `type` when present. */
+function timelineIdentity(value: unknown): IssueTimelineEvent["user"] {
+  if (!value || typeof value !== "object") return undefined;
+  const record = value as { login?: unknown; type?: unknown };
+  const login = typeof record.login === "string" ? record.login : undefined;
+  const rawType = typeof record.type === "string" ? record.type.trim() : "";
+  if (login === undefined && !rawType) return value as IssueTimelineEvent["user"];
+  if (rawType) return { ...(login !== undefined ? { login } : {}), type: record.type as string };
+  return login !== undefined ? { login } : undefined;
+}
+
+/** Normalize a timeline `actor` (object or bare login string), keeping an explicit forge `type`. */
+function timelineActor(value: unknown): IssueTimelineEvent["actor"] {
+  if (typeof value === "string") return value;
+  return timelineIdentity(value) as IssueTimelineEvent["actor"];
+}
+
 function incompleteListError(label: string, seen: number, totalCount: number | undefined): Error {
   const total = typeof totalCount === "number" ? String(totalCount) : "unknown";
   return new Error(`${label} list is incomplete: fetched ${seen} of ${total}`);
@@ -1271,7 +1288,9 @@ export class GithubAPI {
   /**
    * Label history for one issue or pull number. Uses the issue events API
    * (`labeled` / `unlabeled` with `label` and `actor`); entries pass through
-   * as `IssueTimelineEvent`.
+   * as `IssueTimelineEvent`. The scheduler identity keeps an explicit `type`
+   * when the forge reports one (`actor.type`); a missing or blank `type`
+   * stays missing so preserve gates fail closed.
    */
   async listIssueTimeline(owner: string, repo: string, index: number): Promise<IssueTimelineEvent[]> {
     const events = await this.getPages<Record<string, unknown>>(
@@ -1281,8 +1300,8 @@ export class GithubAPI {
       type: typeof entry["event"] === "string" ? (entry["event"] as string) : undefined,
       event: typeof entry["event"] === "string" ? (entry["event"] as string) : undefined,
       label: (entry["label"] as IssueTimelineEvent["label"]) ?? undefined,
-      user: (entry["actor"] as IssueTimelineEvent["user"]) ?? undefined,
-      actor: (entry["actor"] as IssueTimelineEvent["actor"]) ?? undefined,
+      user: timelineIdentity(entry["actor"]),
+      actor: timelineActor(entry["actor"]),
     }));
   }
 

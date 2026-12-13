@@ -290,9 +290,9 @@ interface AttachmentSupport {
   event?: string;
   /** Label name, either a string or `{name}`. */
   label?: string | { name?: string } | null;
-  /** Who performed the event: Gitea `user.login`, GitHub `actor.login`. */
-  user?: { login?: string } | null;
-  actor?: { login?: string } | string | null;
+  /** Who performed the event: Gitea `user.login` (`user.type` when the forge reports one), GitHub `actor.login` (`actor.type`). Absent or blank `type` is unattributed and fails closed. */
+  user?: { login?: string; type?: string } | null;
+  actor?: { login?: string; type?: string } | string | null;
 }
 
 /** Forge: clone + PR + sticky + status (git host identity). */
