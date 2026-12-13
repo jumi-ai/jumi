@@ -6871,6 +6871,11 @@
           "conflict": {
             "lastBaseSha": "abc123",
             "lastHeadSha": "abc123",
+            "mergeDefaultFailed": {
+              "baseSha": "abc123",
+              "headSha": "abc123",
+              "prNumber": 127
+            },
             "prNumber": 127,
             "round": 1,
             "updatedAt": "<iso>"
@@ -6908,6 +6913,11 @@
       "conflict": {
         "lastBaseSha": "abc123",
         "lastHeadSha": "abc123",
+        "mergeDefaultFailed": {
+          "baseSha": "abc123",
+          "headSha": "abc123",
+          "prNumber": 127
+        },
         "prNumber": 127,
         "round": 1,
         "updatedAt": "<iso>"
