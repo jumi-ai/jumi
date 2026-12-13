@@ -435,6 +435,68 @@ describe("adapter result contract", () => {
     expect(parsePiProviderRetryAfterMs({ "retry-after-ms": "2500" })).toBe(2500);
     expect(parsePiProviderRetryAfterMs({})).toBeUndefined();
   });
+
+  test("2xx stream stop with absent or stream-interrupted diagnostic retries with status context", () => {
+    for (const errorMessage of ["", "   ", "stream interrupted", "  Stream Interrupted  "]) {
+      const blank = classifyPiProviderOutcome({ stopReason: "error", errorMessage, status: 200 });
+      expect(blank.kind).toBe("provider-failure");
+      expect(blank.retryable).toBe(true);
+      expect(blank.providerStatus).toBe(200);
+      expect(blank.message).toContain("stream interrupted");
+      expect(blank.message).toContain("200");
+      expect(blank.message).not.toBe("provider HTTP 200");
+    }
+    const aborted = classifyPiProviderOutcome({
+      stopReason: "aborted",
+      errorMessage: "stream interrupted",
+      status: 201,
+    });
+    expect(aborted.kind).toBe("provider-failure");
+    expect(aborted.retryable).toBe(true);
+    expect(aborted.providerStatus).toBe(201);
+    expect(aborted.message).toContain("stream interrupted");
+    // Explicit context/invalid-request diagnostics stay terminal, even with `upstream`.
+    const context = classifyPiProviderOutcome({
+      stopReason: "error",
+      errorMessage: "context_length_exceeded: too many tokens",
+      status: 200,
+    });
+    expect(context.kind).toBe("provider-failure");
+    expect(context.retryable).toBe(false);
+    expect(context.message).toContain("context_length_exceeded");
+    const invalid = classifyPiProviderOutcome({
+      stopReason: "error",
+      errorMessage: "upstream invalid_request_error: bad request",
+      status: 200,
+    });
+    expect(invalid.kind).toBe("provider-failure");
+    expect(invalid.retryable).toBe(false);
+    expect(invalid.message).toContain("invalid_request_error");
+    // Other nonblank diagnostics keep existing paths: unknown stays
+    // terminal, recognized transport errors stay retryable.
+    const unknown = classifyPiProviderOutcome({ stopReason: "error", errorMessage: "boom", status: 200 });
+    expect(unknown.retryable).toBe(false);
+    const transport = classifyPiProviderOutcome({
+      stopReason: "error",
+      errorMessage: "connection reset by peer",
+      status: 200,
+    });
+    expect(transport.retryable).toBe(true);
+    // Existing signals still win after a 2xx, including caller cancel.
+    expect(
+      classifyPiProviderOutcome({ stopReason: "aborted", errorMessage: "", status: 200, abortedByCaller: true }).kind
+    ).toBe("cancelled");
+    expect(
+      classifyPiProviderOutcome({ stopReason: "error", errorMessage: "invalid_grant revoked", status: 200 }).kind
+    ).toBe("auth-expired");
+    expect(
+      classifyPiProviderOutcome({
+        stopReason: "error",
+        errorMessage: "FreeUsageLimitError: Free usage exceeded",
+        status: 200,
+      }).kind
+    ).toBe("quota");
+  });
 });
 
 describe("chain order and independent review", () => {

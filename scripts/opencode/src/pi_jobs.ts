@@ -1352,7 +1352,12 @@ export async function runPiWorkerJob(
     return { status: "skipped", reason };
   }
 
-  const store = new WorkerResultStore();
+  let store = new WorkerResultStore();
+  // Per-route worker stores: only the terminal successful route's store may
+  // supply the published PR body, handoff, skip/no-changes, escalation, or
+  // finding responses. A failed route's partial structured result never
+  // leaks into the successful release, whether recovery hops cleanly or
+  // retries from a fresh checkout (which starts with a fresh store).
   const lease = {
     isLeaseHeld: async () => true,
     isCancelled: async () => opts.abortSignal?.aborted ?? false,
@@ -1648,6 +1653,7 @@ export async function runPiWorkerJob(
     const piProvenance = await startPiWorkerProvenanceSession(opts, release, log);
     const piProvenanceOpts = piProvenance.opts;
     const piHopSnapshots = piProvenance.snapshots;
+    const workerRouteStores = new Map<string, WorkerResultStore>();
     const hop = await runPiHop({
       routes: piWorkerRoutes.length === 1 ? [piWorkerRoutes[0]!] : [piWorkerRoutes[0]!, piWorkerRoutes[1]!],
       catalog: opts.deployment.catalog,
@@ -1657,13 +1663,42 @@ export async function runPiWorkerJob(
       role,
       lease,
       invoke: async (route, ctx) => {
+        // Clean hop: a failed route's partial edits never carry into the
+        // next route's worktree. Best-effort: non-git seam workdirs stay
+        // untouched, and a failed reset never fails the attempt.
+        if (ctx.attemptIndex > 0) {
+          const hopEnv = { ...process.env, ...(release?.env ?? {}) } as Record<string, string>;
+          try {
+            const reset = Bun.spawnSync(["git", "reset", "--hard", "HEAD"], {
+              cwd: workdir,
+              env: hopEnv,
+              stdout: "ignore",
+              stderr: "ignore",
+            });
+            void reset.exitCode;
+          } catch {}
+          try {
+            const clean = Bun.spawnSync(["git", "clean", "-fd", "-e", ".jumi-tmp"], {
+              cwd: workdir,
+              env: hopEnv,
+              stdout: "ignore",
+              stderr: "ignore",
+            });
+            void clean.exitCode;
+          } catch {}
+        }
+        // Fresh structured-result store per route attempt: the abandoned
+        // route's PR body, handoff, skip, escalation, and finding responses
+        // never leak into the terminal route's release.
+        const routeStore = new WorkerResultStore();
+        workerRouteStores.set(ctx.sessionId, routeStore);
         const piBefore = await snapshotPiHopWorktree(workdir, seamWorkdir);
         let piResult: PiAdapterResult;
         try {
           const deps = await depsForRoute(route, ctx.sessionId, opts.seams);
           const invoked = await invokePiWorkerWithVerify({
             workdir,
-            store,
+            store: routeStore,
             intent,
             kind: opts.kind,
             workerPrompt,
@@ -1699,6 +1734,13 @@ export async function runPiWorkerJob(
         role,
         outcome: hop.status === "refused" ? "denied" : "provider-failure",
       });
+    // Only the terminal successful route's store may supply the release.
+    if (hop.status === "ok" && hop.route) {
+      const terminalAttempt =
+        [...hop.attempts].reverse().find((attempt) => attempt.route === hop.route!.name) ?? hop.attempts.at(-1);
+      const terminalStore = terminalAttempt ? workerRouteStores.get(terminalAttempt.sessionId) : undefined;
+      if (terminalStore) store = terminalStore;
+    }
     if (hop.status !== "ok" || !hop.route) {
       const reason =
         hop.status === "refused"
