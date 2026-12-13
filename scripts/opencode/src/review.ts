@@ -2067,13 +2067,19 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
   }
   // The published trailer carries the same parent-computed counts. A bare
   // model trailer (no reason of its own) stays bare, except a success review
-  // with open maintainer questions gains its maintainer count so the hold is
-  // visible in the trailer; any model-written reason is replaced so stale
-  // counts never publish. The reason is sanitized so a `>` in free text can
-  // never break the single-line trailer.
+  // with open suggestions or open maintainer questions gains its counts so
+  // the hold and the follow-up wake are visible in the trailer; any
+  // model-written reason is replaced so stale counts never publish. The
+  // reason is sanitized so a `>` in free text can never break the single-line
+  // trailer.
   const modelReason = parsed.checkLine ? (parseCheckLine(parsed.checkLine)?.reason ?? "") : "";
   const needsMaintainerTrailer =
     countedMaintainers > 0 && !parsed.verdict.incomplete && parsed.verdict.state === "success";
+  // A success review that publishes suggestions must name them even when the
+  // model left a bare trailer: the follow-up wake reads the trailer count,
+  // so a bare `success` would hide the advice from the worker.
+  const needsSuggestionTrailer =
+    publishedSuggestions > 0 && !parsed.verdict.incomplete && parsed.verdict.state === "success";
   // A downgrade (failure with only advisory risks) or a bare trailer on a
   // success review that now names non-blocking risks must rebuild the trailer
   // so the posted check matches the effective verdict.
@@ -2081,7 +2087,7 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
     !parsed.verdict.incomplete &&
     (effectiveVerdict.state !== parsed.verdict.state || (effectiveVerdict.state === "success" && nonBlockingRisks > 0));
   const publishedCheckLine =
-    modelReason.trim() !== "" || needsMaintainerTrailer || needsDowngradeTrailer
+    modelReason.trim() !== "" || needsMaintainerTrailer || needsSuggestionTrailer || needsDowngradeTrailer
       ? buildCheckTrailer(effectiveVerdict.state, effectiveVerdict.description)
       : parsed.checkLine;
   if (blockingQuestions > 0) {

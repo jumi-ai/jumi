@@ -1,6 +1,7 @@
 import { lastCheckTrailer, parseReviewedCommitSha } from "./followup.ts";
 import type { Comment, InlineComment, PullReview } from "./ports.ts";
 import { type ResolvedReviewFacts, type ReviewTrustCtx, resolveReviewFacts } from "./review_facts.ts";
+import { buildCheckTrailer, describeSuggestionsReason, isSuggestionFindingFirstLine } from "./verdict.ts";
 import type { GitRunner } from "./workspace.ts";
 
 const REVIEW_CARRY_MARKER = "Carried forward from";
@@ -156,10 +157,20 @@ export function buildCarriedMarkdown(opts: {
   findings: readonly string[];
 }): string {
   const findingsBlock = opts.findings.length > 0 ? `\n\n${opts.findings.map((line) => `- ${line}`).join("\n")}` : "";
+  // A carried green review with suggestions must name them in the trailer:
+  // the follow-up wake reads the trailer count, so a bare `success` would
+  // hide the carried advice from the worker. Counts come from the carried
+  // finding lines (already capped at publication) via the shared suggestion
+  // marker.
+  const suggestionCount = opts.findings.filter((line) => isSuggestionFindingFirstLine(line)).length;
+  const trailer =
+    suggestionCount > 0
+      ? buildCheckTrailer("success", describeSuggestionsReason(suggestionCount))
+      : "<!-- jumi-check: success -->";
   return (
     `${opts.marker}\n### Jumi review\n\nReviewed commit: \`${opts.headSha}\`\n\n` +
     `${REVIEW_CARRY_MARKER} \`${opts.previousSha}\`: this head is a clean merge of \`${opts.targetBranch}\` ` +
-    `into the reviewed head, so no new model review ran.${findingsBlock}\n\n<!-- jumi-check: success -->`
+    `into the reviewed head, so no new model review ran.${findingsBlock}\n\n${trailer}`
   );
 }
 
