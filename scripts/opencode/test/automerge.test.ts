@@ -2919,7 +2919,7 @@ describe("gitea no-automerge person preserve (#1244)", () => {
         ],
       },
     ];
-    for (const { name, events } of cases) {
+    for (const { events } of cases) {
       const api = automergeApi();
       withCustomNoAutomerge(api, "HOLD-merge");
       withScheduleTimeline(api, events);
