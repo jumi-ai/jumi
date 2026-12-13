@@ -2658,6 +2658,7 @@ export async function implementFollowUp(
           updatedAt: now().toISOString(),
           ...(current.suggestionHold ? { suggestionHold: current.suggestionHold } : {}),
           ...(current.prClosing ? { prClosing: current.prClosing } : {}),
+          ...(current.answerGrant ? { answerGrant: current.answerGrant } : {}),
         });
       } catch (err) {
         log(`post-cap handled latch update failed for ${owner}/${repo}#${pr.number}: ${errorMessage(err)}`);
@@ -2995,6 +2996,7 @@ export async function implementFollowUp(
       updatedAt: now().toISOString(),
       ...(state.suggestionHold ? { suggestionHold: state.suggestionHold } : {}),
       ...(latestPrClosing ? { prClosing: latestPrClosing } : {}),
+      ...(state.answerGrant ? { answerGrant: state.answerGrant } : {}),
     });
     if (currentFingerprint) {
       await appendStuckLatchFingerprint(latches, latchKey, currentFingerprint, now);
@@ -3028,6 +3030,7 @@ export async function implementFollowUp(
         handledReviewFindings: current.handledReviewFindings,
         updatedAt: now().toISOString(),
         ...(current.suggestionHold ? { suggestionHold: current.suggestionHold } : {}),
+        ...(current.answerGrant ? { answerGrant: current.answerGrant } : {}),
         prClosing: record,
       });
     } catch {
@@ -4234,6 +4237,7 @@ export async function implementFollowUp(
           updatedAt: now().toISOString(),
           ...(state.suggestionHold ? { suggestionHold: state.suggestionHold } : {}),
           ...((latestPrClosing ?? state.prClosing) ? { prClosing: (latestPrClosing ?? state.prClosing)! } : {}),
+          ...(state.answerGrant ? { answerGrant: state.answerGrant } : {}),
         }).catch(() => undefined);
         // Intentionally no persistCi(): an unsuccessful attempt must not
         // consume the outstanding CI-fix work. Only recordAttempt() on a
