@@ -1,6 +1,6 @@
 import { payloadGenerationOf } from "./followup_wake_causes.ts";
 import type { SqlClient } from "./sql_client.ts";
-import { asRows, num, str } from "./worker_pr_close.ts";
+import { asRows, num, pgPayloadGeneration, str } from "./worker_pr_close.ts";
 
 export interface MergeDefaultClearOpts {
   owner: string;
@@ -82,11 +82,11 @@ export async function pgMergeDefaultClearTx(tx: SqlClient, clear: MergeDefaultCl
   const job = jobRows[0];
   if (!job) return false;
   if (str(job.state) !== "leased") return false;
-  if ((job.leased_by as string) !== clear.leasedBy) return false;
+  if (str(job.leased_by) !== clear.leasedBy) return false;
   if (str(job.owner) !== clear.owner || str(job.repo) !== clear.repo) return false;
   if (num(job.issue_number) !== clear.issueNumber) return false;
   if (job.cancel_requested === true || job.cancel_requested === "t") return false;
-  if (payloadGenerationOf(job.payload) !== clear.observedGeneration) return false;
+  if (pgPayloadGeneration(job.payload) !== clear.observedGeneration) return false;
   const latchRows = asRows<{ generation: unknown; skip_reason: unknown; conflict: unknown }>(
     await tx.unsafe(
       `SELECT generation, skip_reason, conflict FROM issue_skip_latches
@@ -121,20 +121,8 @@ export async function pgMergeDefaultClearTx(tx: SqlClient, clear: MergeDefaultCl
       `UPDATE issue_skip_latches SET skip_reason = NULL, updated_at = NOW()
        WHERE owner = $1 AND repo = $2 AND issue_number = $3
          AND generation = $4 AND skip_reason = $5
-         AND (conflict->'mergeDefaultFailed'->>'prNumber')::int = $6
-         AND LOWER(conflict->'mergeDefaultFailed'->>'headSha') = LOWER($7)
-         AND LOWER(conflict->'mergeDefaultFailed'->>'baseSha') = LOWER($8)
        RETURNING generation`,
-      [
-        clear.owner,
-        clear.repo,
-        clear.issueNumber,
-        clear.observedGeneration,
-        clear.observedReason,
-        clear.marker.prNumber,
-        clear.marker.headSha,
-        clear.marker.baseSha,
-      ]
+      [clear.owner, clear.repo, clear.issueNumber, clear.observedGeneration, clear.observedReason]
     )
   );
   return updated.length === 1;
