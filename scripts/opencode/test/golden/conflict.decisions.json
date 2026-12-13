@@ -429,6 +429,11 @@
           "conflict": {
             "lastBaseSha": "basesha",
             "lastHeadSha": "headsha",
+            "mergeDefaultFailed": {
+              "baseSha": "basesha",
+              "headSha": "headsha",
+              "prNumber": 127
+            },
             "prNumber": 127,
             "round": 1,
             "updatedAt": "<iso>"
@@ -455,6 +460,11 @@
       "conflict": {
         "lastBaseSha": "basesha",
         "lastHeadSha": "headsha",
+        "mergeDefaultFailed": {
+          "baseSha": "basesha",
+          "headSha": "headsha",
+          "prNumber": 127
+        },
         "prNumber": 127,
         "round": 1,
         "updatedAt": "<iso>"
@@ -575,6 +585,11 @@
           "conflict": {
             "lastBaseSha": "basesha",
             "lastHeadSha": "headsha",
+            "mergeDefaultFailed": {
+              "baseSha": "basesha",
+              "headSha": "headsha",
+              "prNumber": 127
+            },
             "prNumber": 127,
             "round": 1,
             "updatedAt": "<iso>"
@@ -601,6 +616,11 @@
       "conflict": {
         "lastBaseSha": "basesha",
         "lastHeadSha": "headsha",
+        "mergeDefaultFailed": {
+          "baseSha": "basesha",
+          "headSha": "headsha",
+          "prNumber": 127
+        },
         "prNumber": 127,
         "round": 1,
         "updatedAt": "<iso>"
@@ -2282,6 +2302,11 @@
           "conflict": {
             "lastBaseSha": "basesha",
             "lastHeadSha": "headsha",
+            "mergeDefaultFailed": {
+              "baseSha": "basesha",
+              "headSha": "headsha",
+              "prNumber": 127
+            },
             "prNumber": 127,
             "round": 1,
             "updatedAt": "<iso>"
@@ -2308,6 +2333,11 @@
       "conflict": {
         "lastBaseSha": "basesha",
         "lastHeadSha": "headsha",
+        "mergeDefaultFailed": {
+          "baseSha": "basesha",
+          "headSha": "headsha",
+          "prNumber": 127
+        },
         "prNumber": 127,
         "round": 1,
         "updatedAt": "<iso>"

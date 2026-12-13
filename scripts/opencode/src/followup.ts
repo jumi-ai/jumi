@@ -3406,6 +3406,7 @@ export async function implementFollowUp(
             lastHeadSha: result.headSha,
             lastBaseSha: result.baseSha,
             updatedAt: now().toISOString(),
+            mergeDefaultFailed: { prNumber: pr.number, headSha: result.headSha, baseSha: result.baseSha },
           });
         };
         if (mergeResult.status === "stuck") {
