@@ -15,6 +15,7 @@ import {
   isAutomergeOptedIn,
 } from "./automerge_label_admission.ts";
 import { postReviewLastTurnNote, type ReviewLastSlotCarrying, reviewLastTurnBlocked } from "./automerge_review_last.ts";
+import { shouldPreservePersonsGiteaNoAutomergeSchedule } from "./automerge_gitea_preserve.ts";
 import { shouldPreservePersonsSettingsSchedule } from "./automerge_settings_preserve.ts";
 import { branchRequiresReviewCheck, JUMI_REVIEW_CONTEXT } from "./ci.ts";
 import type { ClaimedLoop } from "./claimed_worktree.ts";
@@ -1482,6 +1483,15 @@ export async function ensureAutomergeAfterPush(input: RestoreAutomergeInput): Pr
       return;
     }
     if (hasNo) {
+      const preserve = await shouldPreservePersonsGiteaNoAutomergeSchedule({
+        api: noteApi,
+        owner: input.owner,
+        repo: input.repo,
+        prNumber: input.prNumber,
+        botUsername: input.botUsername,
+        log,
+      });
+      if (preserve) return;
       await cancelAutomergeSchedule(noteApi, input.forgeKind, input.owner, input.repo, input.prNumber, log);
       return;
     }
