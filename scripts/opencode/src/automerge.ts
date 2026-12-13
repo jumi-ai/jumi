@@ -8,6 +8,7 @@ import {
   prBaseRefOf,
   resolveLabelNames,
 } from "./automerge_decision.ts";
+import { shouldPreservePersonsGiteaNoAutomergeSchedule } from "./automerge_gitea_preserve.ts";
 import {
   excludedFilenames,
   findLabelAdder,
@@ -1482,6 +1483,15 @@ export async function ensureAutomergeAfterPush(input: RestoreAutomergeInput): Pr
       return;
     }
     if (hasNo) {
+      const preserve = await shouldPreservePersonsGiteaNoAutomergeSchedule({
+        api: noteApi,
+        owner: input.owner,
+        repo: input.repo,
+        prNumber: input.prNumber,
+        botUsername: input.botUsername,
+        log,
+      });
+      if (preserve) return;
       await cancelAutomergeSchedule(noteApi, input.forgeKind, input.owner, input.repo, input.prNumber, log);
       return;
     }
