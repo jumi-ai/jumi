@@ -1114,13 +1114,13 @@ describe("GiteaAPI listOpenPulls on PR-disabled repos (#1250)", () => {
     globalThis.fetch = (async (url: RequestInfo | URL) => {
       const href = String(url);
       urls.push(href);
-      if (href.includes("/pulls?state=open"))
-        return new Response('{"message":"pulls not found"}', { status: 404 });
-      if (href.endsWith("/repos/owner/repo"))
-        return new Response('{"message":"repo not found"}', { status: 404 });
+      if (href.includes("/pulls?state=open")) return new Response('{"message":"pulls not found"}', { status: 404 });
+      if (href.endsWith("/repos/owner/repo")) return new Response('{"message":"repo not found"}', { status: 404 });
       throw new Error(`unexpected fetch ${href}`);
     }) as unknown as typeof fetch;
-    const err = await api().listOpenPulls("owner", "repo").catch((e: unknown) => e);
+    const err = await api()
+      .listOpenPulls("owner", "repo")
+      .catch((e: unknown) => e);
     expect(err).toBeInstanceOf(Error);
     expect((err as Error).message).toContain("pulls not found");
     expect((err as Error).message).not.toContain("repo not found");

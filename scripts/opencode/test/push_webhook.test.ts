@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import type { IssueApi } from "../src/gitea_issues.ts";
 import { GiteaAPI } from "../src/api.ts";
+import type { IssueApi } from "../src/gitea_issues.ts";
 import { hasJumiLabel } from "../src/github_webhook.ts";
 import { parsePushPayload, shouldEnqueuePushConflicts } from "../src/push_webhook.ts";
 import type { IssueJob } from "../src/types.ts";
@@ -509,8 +509,7 @@ describe("push webhook HTTP", () => {
       globalThis.fetch = (async (url: RequestInfo | URL) => {
         const href = String(url);
         forgeCalls.push(href);
-        if (href.includes("/pulls?state=open"))
-          return new Response('{"message":"not found"}', { status: 404 });
+        if (href.includes("/pulls?state=open")) return new Response('{"message":"not found"}', { status: 404 });
         if (href.includes("/repos/kirmanak/jumi-config") || href.includes("/repos/kirmanak/.jumi"))
           return new Response('{"message":"not found"}', { status: 404 });
         if (href.endsWith("/repos/kirmanak/demo"))
@@ -520,8 +519,7 @@ describe("push webhook HTTP", () => {
           });
         if (href.includes("/contents/")) return new Response('{"message":"not found"}', { status: 404 });
         if (href.includes("/branches/main")) return Response.json({ name: "main", protected: false });
-        if (href.includes("/branch_protections/"))
-          return new Response('{"message":"not found"}', { status: 404 });
+        if (href.includes("/branch_protections/")) return new Response('{"message":"not found"}', { status: 404 });
         return Response.json([]);
       }) as unknown as typeof fetch;
       const api = new GiteaAPI("https://gitea.kirmanak.stream", "bot-token");
