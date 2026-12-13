@@ -129,6 +129,8 @@ export interface RunWorkerJobExtras {
    * environment inside the pi branch.
    */
   piDeployment?: import("./pi_jobs.ts").PiDeployment;
+  /** Injected merge-default recovery probe (tests). Production runs the real git probe. */
+  mergeDefaultRecoveryProbe?: import("./merge_default_recovery.ts").MergeDefaultProbe;
 }
 
 function log(message: string) {
@@ -990,7 +992,9 @@ export async function processWorkerTick(
     await syncHomeSkipLatch(config.home, job.owner, job.repo, job.issueNumber, latch.generation);
     // A follow-up round-cap latch must not refuse a later conflict wake: the
     // conflict job still dispatches to `implementConflict`, which enforces
-    // its own round cap. Every other `stuck:` latch still skips every kind.
+    // its own round cap. Every other `stuck:` latch still skips every kind,
+    // unless opportunistic merge-default recovery proves the failed merge is
+    // no longer needed (genuine marker + clean git proof + fenced clear).
     // A stored round-cap latch stays a hard stop unless the #928 answer
     // decision explicitly grants one answer round (legacy harness only).
     const latched = parseSkipWhy(latch.skipReason);
@@ -1007,9 +1011,41 @@ export async function processWorkerTick(
           if (!latchFenceFailure) latchFenceFailure = failure;
         },
       });
+      let recoveredFollowUp = false;
+      if (latch.skipReason === MERGE_DEFAULT_STUCK_TEXT) {
+        const { handleMergeDefaultLatchGate } = await import("./merge_default_recovery.ts");
+        const action = await handleMergeDefaultLatchGate({
+          store,
+          api: api as never,
+          job,
+          row,
+          rowId,
+          leasedBy,
+          latch,
+          config: {
+            home: effectiveConfig.home,
+            giteaUrl: effectiveConfig.giteaUrl,
+            giteaToken: effectiveConfig.giteaToken,
+            botUsername: effectiveConfig.botUsername,
+            trustedSenderLogins: effectiveConfig.trustedSenderLogins,
+            followupIgnoreLogins: effectiveConfig.followupIgnoreLogins,
+            forge: effectiveConfig.forge,
+          },
+          effectiveForge: effectiveConfig.forge,
+          logger,
+          abortSignal: abort.signal,
+          ...(extras.mergeDefaultRecoveryProbe ? { probe: extras.mergeDefaultRecoveryProbe } : {}),
+          stopHeartbeat,
+          settleObservedCancel,
+          issueJobKey,
+        });
+        if (action === "settled") return "processed";
+        if (action === "recovered-followup") recoveredFollowUp = true;
+      }
       let admitted = false;
       let silentHandled = false;
       if (
+        !recoveredFollowUp &&
         latched.why === "round-cap" &&
         (config.harnessMode ?? "legacy") === "legacy" &&
         job.mode === "follow-up" &&
@@ -1046,7 +1082,7 @@ export async function processWorkerTick(
           logger(`answer gate failed for ${issueJobKey(job)}: ${errorMessage(err)}`);
         }
       }
-      if (!admitted) {
+      if (!admitted && !recoveredFollowUp) {
         if (!silentHandled) {
           try {
             const { maybePostLatchedSkipNotice } = await import("./latched_skip_notice.ts");
