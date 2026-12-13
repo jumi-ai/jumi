@@ -14,6 +14,7 @@ import { EngineFailedError } from "./engine.ts";
 import { preparePiVerifyChild } from "./pi_build_env.ts";
 import { piSessionToAdapterResult } from "./pi_jobs.ts";
 import { classifyPiProviderOutcome, type PiAdapterResult, type PiProviderOutcome } from "./pi_profiles.ts";
+import { piTelemetryFieldsForOutcome } from "./pi_telemetry.ts";
 import type { PiWorkerIntent } from "./pi_worker.ts";
 import { startPiWorkerSession } from "./pi_worker_session.ts";
 import { loadDefaultBranchSettings } from "./repo_settings.ts";
@@ -216,6 +217,12 @@ export async function invokePiWorkerWithVerify(opts: {
     const piVerifyEnv = piVerify.verifyEnv;
     const piVerifyRunScript: RepoVerifyRunScript | undefined =
       opts.verifyRunScript === undefined ? piVerify.runScript : undefined;
+    // The session stays alive across verify resumes, and every completed
+    // prompt already reports cumulative session usage (jumi#1271). Track the
+    // last completed turn so the saved attempt counts repair turns too,
+    // including a repair that reports quota. With zero resumes this is the
+    // first turn, preserving the existing single-turn accounting.
+    let latestProvider: PiProviderOutcome = first.provider;
     const verified = await runVerifyToPush({
       workdir: opts.workdir,
       verify: opts.activeVerify!,
@@ -231,6 +238,7 @@ export async function invokePiWorkerWithVerify(opts: {
       resume: async (prompt) => {
         if (opts.abortSignal?.aborted) throw new EngineFailedError("pi worker cancelled", false);
         const resumed = await handle.promptTurn(prompt);
+        latestProvider = resumed.provider;
         if (resumed.callerAborted) throw new EngineFailedError("pi worker cancelled", false);
         if (resumed.escapedPath)
           throw new EngineFailedError(
@@ -261,15 +269,22 @@ export async function invokePiWorkerWithVerify(opts: {
       recommit: async () => undefined,
     });
     if (verified.quotaSkip) {
+      // Quota skip settles as skipped with the existing reason and an `ok`
+      // attempt: carry the quota turn's cumulative usage without
+      // reclassifying the outcome as quota.
       return {
-        adapterResult: piSessionToAdapterResult("complete", undefined, "pi worker session finished", first.provider),
+        adapterResult: {
+          kind: "ok",
+          message: "pi worker session finished",
+          ...piTelemetryFieldsForOutcome(latestProvider),
+        },
         verifyNote: verified.note,
         quotaSkip: verified.quotaSkip,
       };
     }
     opts.log(`verify ${verified.status}: ${verified.note}`);
     return {
-      adapterResult: piSessionToAdapterResult("complete", undefined, "pi worker session finished", first.provider),
+      adapterResult: piSessionToAdapterResult("complete", undefined, "pi worker session finished", latestProvider),
       verifyNote: verified.note,
     };
   } finally {
