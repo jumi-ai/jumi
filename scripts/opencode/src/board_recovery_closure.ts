@@ -619,10 +619,22 @@ function repairKindFor(item: RecoveryBoardItem): RepairCandidateKind {
   if (kind === "sit" || kind === "") {
     if (item.isPull === true) return "pr";
     if (reason === "waiting-maintainer" || reason === "shared-ci-wait") return "pr";
-    if (reason === "implement-latch" || reason === "no-changes") return "issue";
+    // Ambiguous sits resolve by their own repository and number through a
+    // single issue lookup: GitHub's issues endpoint answers for both issues
+    // and pulls, so one exact-object read covers either shape (for example
+    // a `repo-mutex` or `terminal-result` row backed by an issue, where the
+    // pulls endpoint would 404). Closed state suppresses either shape; open
+    // or unreadable stays under the ordinary board rules.
+    if (
+      reason === "implement-latch" ||
+      reason === "no-changes" ||
+      reason === "repo-mutex" ||
+      reason === "terminal-result"
+    )
+      return "issue";
     // Most remaining sit reasons name PR pickup refusals; defaulting those to
-    // the PR lookup keeps one exact-object read while issue-backed latch and
-    // no-change sits use the issue lookup above.
+    // the PR lookup keeps one exact-object read while ambiguous sits use the
+    // issue lookup above.
     if (
       reason === "foreign-branch" ||
       reason === "no-closer" ||
@@ -631,9 +643,7 @@ function repairKindFor(item: RecoveryBoardItem): RepairCandidateKind {
       reason === "conflict-ignored" ||
       reason === "push-unregistered" ||
       reason === "ci-not-completed" ||
-      reason === "draft-wip" ||
-      reason === "terminal-result" ||
-      reason === "repo-mutex"
+      reason === "draft-wip"
     ) {
       return "pr";
     }
