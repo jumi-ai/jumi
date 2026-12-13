@@ -1231,7 +1231,7 @@ describe("reviewPullRequest", () => {
     });
   });
 
-  test("inlines 💡 findings without flipping a success trailer", async () => {
+  test("inlines 💡 findings reporting the suggestion count in the success trailer", async () => {
     await withWorkspace(async (workspace) => {
       const statuses: Array<{ state: string; description?: string }> = [];
       const reviews: unknown[] = [];
@@ -1273,7 +1273,7 @@ describe("reviewPullRequest", () => {
           event: "APPROVED",
           body: stampedWriteup(
             "<!-- jumi-findings-list:start -->\n- 💡 `src/demo.ts:8`: drop the helper.\n<!-- jumi-findings-list:end -->",
-            "<!-- jumi-check: success -->"
+            "<!-- jumi-check: success; 1 suggestion -->"
           ),
         },
       ]);
