@@ -1049,7 +1049,6 @@ describe("GiteaAPI cancelAutoMerge", () => {
 
 describe("GiteaAPI getBranchHeadSha (#1035)", () => {
   const api = () => new GiteaAPI("https://gitea.example.test/", "token-1");
-
   test("reads commit.id from /branches/{b}", async () => {
     const urls: string[] = [];
     globalThis.fetch = (async (url: RequestInfo | URL) => {
@@ -1068,5 +1067,104 @@ describe("GiteaAPI getBranchHeadSha (#1035)", () => {
       globalThis.fetch = (async () => Response.json(body)) as unknown as typeof fetch;
       await expect(api().getBranchHeadSha("owner", "repo", "main")).rejects.toThrow("no head commit id");
     }
+  });
+});
+
+describe("GiteaAPI listOpenPulls on PR-disabled repos (#1250)", () => {
+  const api = () => new GiteaAPI("https://gitea.example.test", "token-1");
+  const repoBody = {
+    name: "repo",
+    full_name: "owner/repo",
+    html_url: "https://gitea.example.test/owner/repo",
+    clone_url: "https://gitea.example.test/owner/repo.git",
+    default_branch: "main",
+    owner: { login: "owner" },
+  };
+  const pullBody = (n: number) => ({
+    id: n,
+    number: n,
+    title: `PR ${n}`,
+    body: "",
+    state: "open",
+    html_url: `https://gitea.example.test/owner/repo/pulls/${n}`,
+    user: { login: "alice" },
+    head: { ref: "feature", sha: "abc", repo: { full_name: "owner/repo" } },
+    base: { ref: "main", sha: "def" },
+    merged: false,
+    created_at: "2026-05-23T00:00:00Z",
+    updated_at: "2026-05-23T00:00:00Z",
+  });
+
+  test("page-1 404 with a readable repo returns []", async () => {
+    const urls: string[] = [];
+    globalThis.fetch = (async (url: RequestInfo | URL) => {
+      const href = String(url);
+      urls.push(href);
+      if (href.includes("/pulls?state=open")) return new Response('{"message":"not found"}', { status: 404 });
+      if (href.endsWith("/repos/owner/repo")) return Response.json(repoBody);
+      throw new Error(`unexpected fetch ${href}`);
+    }) as unknown as typeof fetch;
+    await expect(api().listOpenPulls("owner", "repo")).resolves.toEqual([]);
+    expect(urls.filter((u) => u.includes("/pulls?state=open"))).toHaveLength(1);
+    expect(urls.filter((u) => u.endsWith("/repos/owner/repo"))).toHaveLength(1);
+  });
+
+  test("page-1 404 with an unreadable repo rethrows the pulls error", async () => {
+    const urls: string[] = [];
+    globalThis.fetch = (async (url: RequestInfo | URL) => {
+      const href = String(url);
+      urls.push(href);
+      if (href.includes("/pulls?state=open")) return new Response('{"message":"pulls not found"}', { status: 404 });
+      if (href.endsWith("/repos/owner/repo")) return new Response('{"message":"repo not found"}', { status: 404 });
+      throw new Error(`unexpected fetch ${href}`);
+    }) as unknown as typeof fetch;
+    const err = await api()
+      .listOpenPulls("owner", "repo")
+      .catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).toContain("pulls not found");
+    expect((err as Error).message).not.toContain("repo not found");
+  });
+
+  test.each([401, 403, 500])("pulls %i throws without a repo call", async (status) => {
+    const urls: string[] = [];
+    globalThis.fetch = (async (url: RequestInfo | URL) => {
+      const href = String(url);
+      urls.push(href);
+      return new Response("boom", { status });
+    }) as unknown as typeof fetch;
+    await expect(api().listOpenPulls("owner", "repo")).rejects.toThrow(`→ ${status}`);
+    expect(urls).toHaveLength(1);
+    expect(urls[0]).toContain("/pulls?state=open");
+  });
+
+  test("success paginates with one request per page and no repo call", async () => {
+    const urls: string[] = [];
+    globalThis.fetch = (async (url: RequestInfo | URL) => {
+      const href = String(url);
+      urls.push(href);
+      if (href.includes("page=1")) return Response.json(Array.from({ length: 50 }, (_, i) => pullBody(i + 1)));
+      if (href.includes("page=2")) return Response.json([]);
+      throw new Error(`unexpected fetch ${href}`);
+    }) as unknown as typeof fetch;
+    const pulls = await api().listOpenPulls("owner", "repo");
+    expect(pulls).toHaveLength(50);
+    expect(urls).toHaveLength(2);
+    expect(urls[0]).toContain("/pulls?state=open");
+    expect(urls.every((u) => !u.endsWith("/repos/owner/repo"))).toBe(true);
+  });
+
+  test("a later-page 404 stays an error without a repo call", async () => {
+    const urls: string[] = [];
+    globalThis.fetch = (async (url: RequestInfo | URL) => {
+      const href = String(url);
+      urls.push(href);
+      if (href.includes("page=1")) return Response.json(Array.from({ length: 50 }, (_, i) => pullBody(i + 1)));
+      if (href.includes("page=2")) return new Response('{"message":"not found"}', { status: 404 });
+      throw new Error(`unexpected fetch ${href}`);
+    }) as unknown as typeof fetch;
+    await expect(api().listOpenPulls("owner", "repo")).rejects.toThrow("→ 404");
+    expect(urls).toHaveLength(2);
+    expect(urls.every((u) => !u.endsWith("/repos/owner/repo"))).toBe(true);
   });
 });

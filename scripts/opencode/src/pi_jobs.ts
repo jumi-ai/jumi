@@ -135,6 +135,7 @@ import {
   withPiVerifyDescription,
 } from "./pi_verify_job.ts";
 import type { PiWorkerIntent } from "./pi_worker.ts";
+import { loadPiWorkerReviewRulesForJob } from "./pi_worker_review_rules.ts";
 import type { IssueApi, Pull, ReviewApi } from "./ports.ts";
 import type { ProvenanceStore } from "./provenance.ts";
 import { decideQuotaRetry, type QuotaWaitDecision, QuotaWaitError } from "./quota.ts";
@@ -446,6 +447,10 @@ export interface PiReviewJobOptions {
   reviewRound?: number;
   /** Job id for the signed block (defaults to the head SHA row). */
   jobId?: string;
+  /** Durable latch store for the one-round suggestion hold. Unset keeps the per-HOME fallback. */
+  skipLatches?: import("./skip_latches.ts").SkipLatchStore;
+  /** Deployment auto-merge switch. Unset defaults to on. Drives the suggestion hold. */
+  automergeEnabled?: boolean;
 }
 
 /**
@@ -734,7 +739,9 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
       ...(opts.forgeIdentity ? { forgeIdentity: opts.forgeIdentity } : {}),
       ...(opts.config.blockingQuestionAuthors ? { blockingQuestionAuthors: opts.config.blockingQuestionAuthors } : {}),
       ...(opts.config.automergeRepos ? { automergeRepos: opts.config.automergeRepos } : {}),
+      ...(opts.automergeEnabled !== undefined ? { automergeEnabled: opts.automergeEnabled } : {}),
       ...(opts.config.trustedSenderLogins ? { trustedSenderLogins: opts.config.trustedSenderLogins } : {}),
+      ...(opts.skipLatches ? { skipLatches: opts.skipLatches } : {}),
       ...(ciChecks ? { ciChecks } : {}),
       ...(ciPendingOptional && ciPendingOptional.length > 0 ? { ciPendingOptional } : {}),
       ...(opts.forgeKind ? { forgeKind: opts.forgeKind } : {}),
@@ -937,6 +944,7 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
           ? { blockingQuestionAuthors: opts.config.blockingQuestionAuthors }
           : {}),
         ...(opts.config.automergeRepos ? { automergeRepos: opts.config.automergeRepos } : {}),
+        ...(opts.automergeEnabled !== undefined ? { automergeEnabled: opts.automergeEnabled } : {}),
         ...(opts.config.trustedSenderLogins ? { trustedSenderLogins: opts.config.trustedSenderLogins } : {}),
         resultMarkdown: piMarkdownWithNote,
         resultRunner: piRunner,
@@ -960,6 +968,8 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
         ...(ciPendingOptional && ciPendingOptional.length > 0 ? { ciPendingOptional } : {}),
         ...(escalationBypassCheck ? { escalationBypassCheck } : {}),
         escalationRevokeLatches: skipLatchesFor({ home: opts.config.home }),
+        ...(opts.skipLatches ? { skipLatches: opts.skipLatches } : {}),
+        home: opts.config.home,
         // Pi Gitea idempotency: an ambiguous review POST must not fall back
         // to a sticky comment; recovery finishes only missing effects.
         strictReviewFallback: true,
@@ -1450,6 +1460,42 @@ export async function runPiWorkerJob(
     };
     if (gate.skip) {
       log(gate.reason);
+      // Terminal no-work settles a consumed suggestion hold to `success`
+      // with the existing skipped-follow-up description; a sibling-CI wait
+      // leaves it pending and never starts a model. Best-effort, never
+      // adds feedback rounds, pushes or model calls.
+      try {
+        const { settlePiFollowUpNoWorkHoldIfNeeded } = await import("./pi_followup_hold_settle.ts");
+        await settlePiFollowUpNoWorkHoldIfNeeded({
+          api: opts.api,
+          owner: opts.owner,
+          repo: opts.repo,
+          prNumber: prepared.pr.number,
+          issueNumber: opts.issueNumber,
+          liveHeadSha: prepared.pr.head.sha,
+          ...(prepared.pr.html_url ? { targetUrl: prepared.pr.html_url } : {}),
+          botUsername: opts.config.botUsername,
+          defaultBranch: prepared.pr.base.ref || opts.defaultBranch || "main",
+          ...(opts.trustedSenderLogins ? { deploymentTrusted: opts.trustedSenderLogins } : {}),
+          ...(opts.trigger
+            ? {
+                trigger: {
+                  ...(opts.trigger.event ? { event: opts.trigger.event } : {}),
+                  ...(opts.trigger.commentId !== undefined ? { commentId: opts.trigger.commentId } : {}),
+                  ...(opts.trigger.reviewId !== undefined ? { reviewId: opts.trigger.reviewId } : {}),
+                  ...(opts.trigger.sender ? { sender: opts.trigger.sender } : {}),
+                },
+              }
+            : {}),
+          ...(opts.skipLatches ? { skipLatches: opts.skipLatches } : {}),
+          home: opts.config.home,
+          ...(opts.forgeKind ? { forgeKind: opts.forgeKind } : {}),
+          reason: gate.reason,
+          log,
+        });
+      } catch {
+        // Best-effort: settlement never fails the no-work skip.
+      }
       await release?.cleanup().catch(() => undefined);
       await savePi({
         kind: "skip",
@@ -1544,10 +1590,27 @@ export async function runPiWorkerJob(
     seamWorkdir,
     log,
   });
+  // Worker review rules (jumi#1252): the legacy base-branch REVIEW.md block
+  // for admitted implement and ordinary model-driven follow-up, in the
+  // existing first session alongside the task, feedback, setup and verify
+  // inputs. Conflict jobs and skipped jobs never reach a session, and the
+  // load itself never calls a model.
+  const piWorkerReviewRules = await loadPiWorkerReviewRulesForJob({
+    api: opts.api,
+    owner: opts.owner,
+    repo: opts.repo,
+    kind: opts.kind,
+    ...(opts.defaultBranch !== undefined ? { defaultBranch: opts.defaultBranch } : {}),
+    ...(opts.kind === "follow-up" && opts.prNumber !== undefined ? { prNumber: opts.prNumber } : {}),
+    ...(followUpBaseRef ? { baseRef: followUpBaseRef } : {}),
+    ...(followUpGateState?.snapshot ? { snapshotSettings: followUpGateState.snapshot.settings } : {}),
+    log,
+  });
+  const workerPromptBase = piRepoSetupBlock
+    ? `${piWorkerPrompt(opts.kind, opts, ...(opts.kind === "follow-up" ? [followUpFeedback] : [undefined]), taskFile)}\n${piRepoSetupBlock}\n`
+    : piWorkerPrompt(opts.kind, opts, ...(opts.kind === "follow-up" ? [followUpFeedback] : [undefined]), taskFile);
   const workerPrompt = buildPiWorkerPromptWithVerify(
-    piRepoSetupBlock
-      ? `${piWorkerPrompt(opts.kind, opts, ...(opts.kind === "follow-up" ? [followUpFeedback] : [undefined]), taskFile)}\n${piRepoSetupBlock}\n`
-      : piWorkerPrompt(opts.kind, opts, ...(opts.kind === "follow-up" ? [followUpFeedback] : [undefined]), taskFile),
+    piWorkerReviewRules ? `${workerPromptBase}\n${piWorkerReviewRules}\n` : workerPromptBase,
     loadedVerify
   );
   let piVerifyNote: string | undefined;

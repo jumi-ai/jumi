@@ -16,6 +16,7 @@ import type { ReviewResult } from "./review.ts";
 import { evaluateCarry } from "./review_carry.ts";
 import type { ReviewTrustCtx } from "./review_facts.ts";
 import { defaultForgeIdentity } from "./review_meta.ts";
+import type { SkipLatchStore } from "./skip_latches.ts";
 import { errorMessage } from "./util/error.ts";
 import { type GitRunner, runGit } from "./workspace.ts";
 
@@ -202,7 +203,9 @@ export async function tryPublishPiCarry(opts: {
   forgeIdentity?: string;
   blockingQuestionAuthors?: readonly string[];
   automergeRepos?: readonly string[];
+  automergeEnabled?: boolean;
   trustedSenderLogins?: readonly string[];
+  skipLatches?: SkipLatchStore;
   ciChecks?: CiCheckSummary[];
   ciPendingOptional?: readonly string[];
   forgeKind?: string;
@@ -244,6 +247,7 @@ export async function tryPublishPiCarry(opts: {
     botUsername: opts.botUsername,
     ...(opts.blockingQuestionAuthors ? { blockingQuestionAuthors: opts.blockingQuestionAuthors } : {}),
     ...(opts.automergeRepos ? { automergeRepos: opts.automergeRepos } : {}),
+    ...(opts.automergeEnabled !== undefined ? { automergeEnabled: opts.automergeEnabled } : {}),
     ...(opts.trustedSenderLogins ? { trustedSenderLogins: opts.trustedSenderLogins } : {}),
     resultMarkdown: carry.markdown,
     ...(opts.ciChecks ? { ciChecks: opts.ciChecks, ciHeadSha: opts.headSha } : {}),
@@ -252,7 +256,7 @@ export async function tryPublishPiCarry(opts: {
       : {}),
     previousFindings: carry.findings,
     changedFiles: opts.pullFiles,
-    skipLatches: skipLatchesFor({ home: opts.home }),
+    skipLatches: opts.skipLatches ?? skipLatchesFor({ home: opts.home }),
     home: opts.home,
     logger: log,
     ...(opts.forgeKind ? { forgeKind: opts.forgeKind } : {}),
