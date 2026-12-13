@@ -8,6 +8,7 @@ import {
   prBaseRefOf,
   resolveLabelNames,
 } from "./automerge_decision.ts";
+import { shouldPreservePersonsGiteaNoAutomergeSchedule } from "./automerge_gitea_preserve.ts";
 import {
   excludedFilenames,
   findLabelAdder,
@@ -15,7 +16,6 @@ import {
   isAutomergeOptedIn,
 } from "./automerge_label_admission.ts";
 import { postReviewLastTurnNote, type ReviewLastSlotCarrying, reviewLastTurnBlocked } from "./automerge_review_last.ts";
-import { shouldPreservePersonsGiteaNoAutomergeSchedule } from "./automerge_gitea_preserve.ts";
 import { shouldPreservePersonsSettingsSchedule } from "./automerge_settings_preserve.ts";
 import { branchRequiresReviewCheck, JUMI_REVIEW_CONTEXT } from "./ci.ts";
 import type { ClaimedLoop } from "./claimed_worktree.ts";

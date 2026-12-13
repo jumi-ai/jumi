@@ -40,11 +40,7 @@ export async function shouldPreservePersonsGiteaNoAutomergeSchedule(opts: {
   for (const entry of events) {
     if (!entry || typeof entry !== "object") continue;
     const raw =
-      typeof entry.type === "string" && entry.type
-        ? entry.type
-        : typeof entry.event === "string"
-          ? entry.event
-          : "";
+      typeof entry.type === "string" && entry.type ? entry.type : typeof entry.event === "string" ? entry.event : "";
     const kind = raw.trim().toLowerCase();
     if (kind === "pull_scheduled_merge") {
       armed = true;
