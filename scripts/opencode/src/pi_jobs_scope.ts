@@ -97,6 +97,27 @@ function splitSections(body: string): Array<{ heading: string; text: string; pri
 const OMISSION_MARK = "\n\n[omitted to fit working-issue budget]\n\n";
 const TRUNCATION_MARK = "\n[truncated to fit working-issue budget]\n";
 
+function selectLeadingTail(leadingText: string, budgetBytes: number): string | undefined {
+  const paragraphs = leadingText
+    .split(/\n\s*\n/)
+    .map((p) => p.trim())
+    .filter((p) => p.length > 0);
+  if (paragraphs.length === 0 || budgetBytes <= 0) return undefined;
+  const sep = "\n\n";
+  const sepBytes = byteLength(sep);
+  const kept: string[] = [];
+  let used = 0;
+  for (let i = paragraphs.length - 1; i >= 0; i -= 1) {
+    const paragraph = paragraphs[i]!;
+    const need = kept.length === 0 ? byteLength(paragraph) : byteLength(paragraph) + sepBytes;
+    if (used + need > budgetBytes) break;
+    kept.unshift(paragraph);
+    used += need;
+  }
+  if (kept.length === 0) return undefined;
+  return kept.join(sep);
+}
+
 function selectIssueBody(body: string, budgetBytes: number): { text: string; truncated: boolean } {
   const raw = body ?? "";
   if (byteLength(raw) <= budgetBytes) return { text: raw, truncated: false };
@@ -116,6 +137,33 @@ function selectIssueBody(body: string, budgetBytes: number): { text: string; tru
   }
   const priorityText = priority.map((s) => s.text).join("\n\n");
   if (byteLength(priorityText) <= budgetBytes) {
+    // Keep priority sections, mark narrative omitted. Use spare bytes for
+    // unheaded leading prose (an author can state a requirement or
+    // exclusion in an ordinary paragraph). When only part fits, prefer
+    // complete paragraphs nearest the first heading, kept in reading order.
+    const firstHeadingIndex = sections.findIndex((s) => s.heading !== "");
+    if (firstHeadingIndex > 0) {
+      const leadingText = sections
+        .slice(0, firstHeadingIndex)
+        .map((s) => s.text)
+        .join("\n\n")
+        .trim();
+      if (leadingText.length > 0) {
+        const markBytes = byteLength(OMISSION_MARK);
+        const fullBytes = byteLength(leadingText);
+        if (fullBytes + markBytes * 2 + byteLength(priorityText) <= budgetBytes) {
+          return { text: `${leadingText}${OMISSION_MARK}${priorityText}${OMISSION_MARK}`, truncated: true };
+        }
+        const tailBudget = budgetBytes - byteLength(priorityText) - markBytes * 3;
+        const tail = selectLeadingTail(leadingText, tailBudget);
+        if (tail !== undefined) {
+          return {
+            text: `${OMISSION_MARK}${tail}${OMISSION_MARK}${priorityText}${OMISSION_MARK}`,
+            truncated: true,
+          };
+        }
+      }
+    }
     // Keep priority sections, mark narrative omitted.
     const mark = OMISSION_MARK;
     if (byteLength(priorityText) + byteLength(mark) <= budgetBytes) {
