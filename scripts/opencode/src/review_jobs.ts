@@ -27,6 +27,7 @@ import {
   kickReasonOf,
   STUCK_KICK_ALIASES,
 } from "./kick.ts";
+import { memoryMergeDefaultClearShouldClear } from "./merge_default_clear.ts";
 import { type PiAttemptStamp, piAttemptStampFromRecord, piAttemptStampToRecord } from "./pi_attempt.ts";
 import { PI_CONFLICT_BASE_MOVED_PREFIX } from "./pi_conflict_retry.ts";
 import { parseSkipWhy } from "./pr_decision.ts";
@@ -649,6 +650,10 @@ export interface ReviewJobStore {
   readIssueSkipLatch(owner: string, repo: string, issueNumber: number): Promise<IssueSkipLatch>;
   clearIssueSkipLatch(owner: string, repo: string, issueNumber: number): Promise<IssueSkipLatch>;
   setIssueSkipReason(owner: string, repo: string, issueNumber: number, reason: string): Promise<void>;
+  /** Targeted recovery clear: only `skip_reason` cleared, no generation bump. */
+  clearMergeDefaultStuckLatchIfUnchanged(
+    opts: import("./merge_default_clear.ts").MergeDefaultClearOpts
+  ): Promise<boolean>;
   /**
    * Shared CI failure ledger (issue #628). Follow-up fingerprints live in
    * `review_jobs.result_json` (`{ sharedFailures: [...] }`) so no new table
@@ -3819,6 +3824,24 @@ export class MemoryReviewJobStore implements ReviewJobStore {
     });
   }
 
+  clearMergeDefaultStuckLatchIfUnchanged(
+    opts: import("./merge_default_clear.ts").MergeDefaultClearOpts
+  ): Promise<boolean> {
+    return this.locked(() => {
+      const row = this.rows.find((item) => item.id === opts.jobId);
+      const key = issueSkipLatchKey(opts.owner, opts.repo, opts.issueNumber);
+      const latch = this.issueSkipLatches.get(key);
+      const conflictValue = (this.skipLatches as MemorySkipLatchStore).peekConflictCell({
+        owner: opts.owner,
+        repo: opts.repo,
+        issueNumber: opts.issueNumber,
+      });
+      if (!memoryMergeDefaultClearShouldClear({ row, latch, conflictValue, clear: opts })) return false;
+      this.issueSkipLatches.set(key, { generation: latch!.generation, skipReason: null });
+      return true;
+    });
+  }
+
   checkRoleGate(role: RoleGateRole, now = new Date()): Promise<RoleGateStatus> {
     return this.locked(() => {
       const gate = this.roleGates.get(role);
@@ -6752,6 +6775,13 @@ export class PgReviewJobStore implements ReviewJobStore {
        DO UPDATE SET skip_reason = EXCLUDED.skip_reason, updated_at = NOW()`,
       [owner, repo, issueNumber, reason]
     );
+  }
+
+  async clearMergeDefaultStuckLatchIfUnchanged(
+    opts: import("./merge_default_clear.ts").MergeDefaultClearOpts
+  ): Promise<boolean> {
+    const { pgMergeDefaultClearTx } = await import("./merge_default_clear.ts");
+    return this.sql.begin((tx) => pgMergeDefaultClearTx(tx, opts));
   }
 
   async checkRoleGate(role: RoleGateRole, now = new Date()): Promise<RoleGateStatus> {

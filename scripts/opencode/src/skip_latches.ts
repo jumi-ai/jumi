@@ -135,7 +135,12 @@ function cloneRecord(record: IssueSkipLatchRecord): IssueSkipLatchRecord {
 }
 
 export class MemorySkipLatchStore implements SkipLatchStore {
-  private readonly rows = new Map<string, IssueSkipLatchRecord>();
+  protected readonly rows = new Map<string, IssueSkipLatchRecord>();
+
+  /** Synchronous peek for ledger-locked reads (no clone; caller must not mutate). */
+  peekConflictCell(key: SkipLatchKey): unknown {
+    return this.rows.get(latchMapKey(key))?.conflict;
+  }
 
   async get(key: SkipLatchKey): Promise<IssueSkipLatchRecord> {
     const row = this.rows.get(latchMapKey(key));
