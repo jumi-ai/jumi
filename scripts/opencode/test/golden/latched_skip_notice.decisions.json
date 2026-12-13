@@ -1,0 +1,1228 @@
+{
+  "latched_skip_notice.test.ts::1": {
+    "claimExists": null,
+    "effects": [
+      {
+        "key": {
+          "issueNumber": 12,
+          "owner": "kirmanak",
+          "repo": "demo"
+        },
+        "op": "put",
+        "patch": {
+          "followup": {
+            "handledCommentIds": [
+              101
+            ],
+            "handledReviewFindings": [],
+            "handledReviewIds": [],
+            "lastHeadSha": "",
+            "prNumber": 19,
+            "round": 0,
+            "updatedAt": "<iso>"
+          }
+        },
+        "seam": "latch",
+        "seq": 0
+      },
+      {
+        "args": [
+          "kirmanak",
+          "demo",
+          19,
+          "Jumi did not act on your comment 101: stuck: repeated error. To retry, use the board stuck kick, or unassign/re-assign to reset pickup."
+        ],
+        "method": "createIssueComment",
+        "seam": "forge",
+        "seq": 1
+      },
+      {
+        "method": "markPublished",
+        "reason": "stuck: repeated error",
+        "seam": "ledger",
+        "seq": 2,
+        "state": "skipped"
+      },
+      {
+        "args": [
+          "kirmanak",
+          "demo",
+          12,
+          "implement-latch"
+        ],
+        "op": "remember",
+        "seam": "sits",
+        "seq": 3
+      }
+    ],
+    "input": {
+      "botUsername": "jumi",
+      "leasedBy": "worker-1"
+    },
+    "latchAfter": null,
+    "latchBefore": null,
+    "name": "processWorkerTick",
+    "result": "processed"
+  },
+  "latched_skip_notice.test.ts::10": {
+    "claimExists": null,
+    "effects": [
+      {
+        "method": "markPublished",
+        "reason": "stuck: repeated error",
+        "seam": "ledger",
+        "seq": 0,
+        "state": "skipped"
+      },
+      {
+        "args": [
+          "kirmanak",
+          "demo",
+          12,
+          "implement-latch"
+        ],
+        "op": "remember",
+        "seam": "sits",
+        "seq": 1
+      }
+    ],
+    "input": {
+      "botUsername": "jumi",
+      "leasedBy": "worker-1"
+    },
+    "latchAfter": null,
+    "latchBefore": null,
+    "name": "processWorkerTick",
+    "result": "processed"
+  },
+  "latched_skip_notice.test.ts::11": {
+    "claimExists": null,
+    "effects": [
+      {
+        "method": "markPublished",
+        "reason": "stuck: repeated error",
+        "seam": "ledger",
+        "seq": 0,
+        "state": "skipped"
+      },
+      {
+        "args": [
+          "kirmanak",
+          "demo",
+          12,
+          "implement-latch"
+        ],
+        "op": "remember",
+        "seam": "sits",
+        "seq": 1
+      }
+    ],
+    "input": {
+      "botUsername": "jumi",
+      "leasedBy": "worker-1"
+    },
+    "latchAfter": null,
+    "latchBefore": null,
+    "name": "processWorkerTick",
+    "result": "processed"
+  },
+  "latched_skip_notice.test.ts::12": {
+    "claimExists": null,
+    "effects": [
+      {
+        "method": "markPublished",
+        "reason": "stuck: repeated error",
+        "seam": "ledger",
+        "seq": 0,
+        "state": "skipped"
+      },
+      {
+        "args": [
+          "kirmanak",
+          "demo",
+          12,
+          "implement-latch"
+        ],
+        "op": "remember",
+        "seam": "sits",
+        "seq": 1
+      }
+    ],
+    "input": {
+      "botUsername": "jumi",
+      "leasedBy": "worker-1"
+    },
+    "latchAfter": null,
+    "latchBefore": null,
+    "name": "processWorkerTick",
+    "result": "processed"
+  },
+  "latched_skip_notice.test.ts::13": {
+    "claimExists": null,
+    "effects": [
+      {
+        "method": "markPublished",
+        "reason": "stuck: repeated error",
+        "seam": "ledger",
+        "seq": 0,
+        "state": "skipped"
+      },
+      {
+        "args": [
+          "kirmanak",
+          "demo",
+          12,
+          "implement-latch"
+        ],
+        "op": "remember",
+        "seam": "sits",
+        "seq": 1
+      }
+    ],
+    "input": {
+      "botUsername": "jumi",
+      "leasedBy": "worker-1"
+    },
+    "latchAfter": null,
+    "latchBefore": null,
+    "name": "processWorkerTick",
+    "result": "processed"
+  },
+  "latched_skip_notice.test.ts::14": {
+    "claimExists": null,
+    "effects": [
+      {
+        "method": "markPublished",
+        "reason": "stuck: repeated error",
+        "seam": "ledger",
+        "seq": 0,
+        "state": "skipped"
+      },
+      {
+        "args": [
+          "kirmanak",
+          "demo",
+          12,
+          "implement-latch"
+        ],
+        "op": "remember",
+        "seam": "sits",
+        "seq": 1
+      }
+    ],
+    "input": {
+      "botUsername": "jumi",
+      "leasedBy": "worker-1"
+    },
+    "latchAfter": null,
+    "latchBefore": null,
+    "name": "processWorkerTick",
+    "result": "processed"
+  },
+  "latched_skip_notice.test.ts::15": {
+    "claimExists": null,
+    "effects": [
+      {
+        "method": "markPublished",
+        "reason": "stuck: repeated error",
+        "seam": "ledger",
+        "seq": 0,
+        "state": "skipped"
+      },
+      {
+        "args": [
+          "kirmanak",
+          "demo",
+          12,
+          "implement-latch"
+        ],
+        "op": "remember",
+        "seam": "sits",
+        "seq": 1
+      }
+    ],
+    "input": {
+      "botUsername": "jumi",
+      "leasedBy": "worker-1"
+    },
+    "latchAfter": null,
+    "latchBefore": null,
+    "name": "processWorkerTick",
+    "result": "processed"
+  },
+  "latched_skip_notice.test.ts::16": {
+    "claimExists": null,
+    "effects": [
+      {
+        "key": {
+          "issueNumber": 12,
+          "owner": "kirmanak",
+          "repo": "demo"
+        },
+        "op": "put",
+        "patch": {
+          "followup": {
+            "handledCommentIds": [
+              601
+            ],
+            "handledReviewFindings": [],
+            "handledReviewIds": [],
+            "lastHeadSha": "",
+            "prNumber": 19,
+            "round": 0,
+            "updatedAt": "<iso>"
+          }
+        },
+        "seam": "latch",
+        "seq": 0
+      },
+      {
+        "args": [
+          "kirmanak",
+          "demo",
+          19,
+          "Jumi did not act on your comment 601: stuck: repeated error. To retry, use the board stuck kick, or unassign/re-assign to reset pickup."
+        ],
+        "method": "createIssueComment",
+        "seam": "forge",
+        "seq": 1
+      },
+      {
+        "method": "markPublished",
+        "reason": "stuck: repeated error",
+        "seam": "ledger",
+        "seq": 2,
+        "state": "skipped"
+      },
+      {
+        "args": [
+          "kirmanak",
+          "demo",
+          12,
+          "implement-latch"
+        ],
+        "op": "remember",
+        "seam": "sits",
+        "seq": 3
+      }
+    ],
+    "input": {
+      "botUsername": "jumi",
+      "leasedBy": "worker-1"
+    },
+    "latchAfter": null,
+    "latchBefore": null,
+    "name": "processWorkerTick",
+    "result": "processed"
+  },
+  "latched_skip_notice.test.ts::17": {
+    "claimExists": null,
+    "effects": [
+      {
+        "key": {
+          "issueNumber": 12,
+          "owner": "kirmanak",
+          "repo": "demo"
+        },
+        "op": "put",
+        "patch": {
+          "followup": {
+            "handledCommentIds": [
+              602
+            ],
+            "handledReviewFindings": [],
+            "handledReviewIds": [],
+            "lastHeadSha": "",
+            "prNumber": 19,
+            "round": 0,
+            "updatedAt": "<iso>"
+          }
+        },
+        "seam": "latch",
+        "seq": 0
+      },
+      {
+        "args": [
+          "kirmanak",
+          "demo",
+          19,
+          "Jumi did not act on your comment 602: stuck: repeated error. To retry, use the board stuck kick, or re-label to reset pickup."
+        ],
+        "method": "createIssueComment",
+        "seam": "forge",
+        "seq": 1
+      },
+      {
+        "method": "markPublished",
+        "reason": "stuck: repeated error",
+        "seam": "ledger",
+        "seq": 2,
+        "state": "skipped"
+      },
+      {
+        "args": [
+          "kirmanak",
+          "demo",
+          12,
+          "implement-latch"
+        ],
+        "op": "remember",
+        "seam": "sits",
+        "seq": 3
+      }
+    ],
+    "input": {
+      "botUsername": "jumi",
+      "leasedBy": "worker-1"
+    },
+    "latchAfter": null,
+    "latchBefore": null,
+    "name": "processWorkerTick",
+    "result": "processed"
+  },
+  "latched_skip_notice.test.ts::18": {
+    "claimExists": null,
+    "effects": [],
+    "input": {
+      "botUsername": "jumi",
+      "leasedBy": "worker-1"
+    },
+    "latchAfter": null,
+    "latchBefore": null,
+    "name": "processWorkerTick",
+    "result": "processed"
+  },
+  "latched_skip_notice.test.ts::19": {
+    "claimExists": null,
+    "effects": [
+      {
+        "issueNumber": 12,
+        "method": "setIssueSkipReason",
+        "owner": "kirmanak",
+        "reason": "stuck: cannot resolve conflicts (3/3 conflict rounds)",
+        "repo": "demo",
+        "seam": "ledger",
+        "seq": 0
+      },
+      {
+        "method": "markPublished",
+        "reason": "stuck",
+        "seam": "ledger",
+        "seq": 1,
+        "state": "succeeded"
+      },
+      {
+        "args": [
+          "kirmanak",
+          "demo",
+          12
+        ],
+        "op": "clear",
+        "seam": "sits",
+        "seq": 2
+      },
+      {
+        "args": [
+          "kirmanak",
+          "demo",
+          12,
+          "implement-latch"
+        ],
+        "op": "remember",
+        "seam": "sits",
+        "seq": 3
+      }
+    ],
+    "input": {
+      "botUsername": "jumi",
+      "leasedBy": "worker-1"
+    },
+    "latchAfter": null,
+    "latchBefore": null,
+    "name": "processWorkerTick",
+    "result": "processed"
+  },
+  "latched_skip_notice.test.ts::2": {
+    "claimExists": null,
+    "effects": [
+      {
+        "key": {
+          "issueNumber": 12,
+          "owner": "kirmanak",
+          "repo": "demo"
+        },
+        "op": "put",
+        "patch": {
+          "followup": {
+            "handledCommentIds": [],
+            "handledReviewFindings": [],
+            "handledReviewIds": [
+              202
+            ],
+            "lastHeadSha": "",
+            "prNumber": 19,
+            "round": 0,
+            "updatedAt": "<iso>"
+          }
+        },
+        "seam": "latch",
+        "seq": 0
+      },
+      {
+        "args": [
+          "kirmanak",
+          "demo",
+          19,
+          "Jumi did not act on your review 202: stuck: cannot resolve conflicts. To retry, use the board stuck kick, or unassign/re-assign to reset pickup."
+        ],
+        "method": "createIssueComment",
+        "seam": "forge",
+        "seq": 1
+      },
+      {
+        "method": "markPublished",
+        "reason": "stuck: cannot resolve conflicts",
+        "seam": "ledger",
+        "seq": 2,
+        "state": "skipped"
+      },
+      {
+        "args": [
+          "kirmanak",
+          "demo",
+          12,
+          "implement-latch"
+        ],
+        "op": "remember",
+        "seam": "sits",
+        "seq": 3
+      }
+    ],
+    "input": {
+      "botUsername": "jumi",
+      "leasedBy": "worker-1"
+    },
+    "latchAfter": null,
+    "latchBefore": null,
+    "name": "processWorkerTick",
+    "result": "processed"
+  },
+  "latched_skip_notice.test.ts::20": {
+    "claimExists": null,
+    "effects": [
+      {
+        "issueNumber": 12,
+        "method": "setIssueSkipReason",
+        "owner": "kirmanak",
+        "reason": "stuck: usage limit exceeded",
+        "repo": "demo",
+        "seam": "ledger",
+        "seq": 0
+      },
+      {
+        "method": "markPublished",
+        "reason": "stuck",
+        "seam": "ledger",
+        "seq": 1,
+        "state": "succeeded"
+      },
+      {
+        "args": [
+          "kirmanak",
+          "demo",
+          12
+        ],
+        "op": "clear",
+        "seam": "sits",
+        "seq": 2
+      },
+      {
+        "args": [
+          "kirmanak",
+          "demo",
+          12,
+          "implement-latch"
+        ],
+        "op": "remember",
+        "seam": "sits",
+        "seq": 3
+      }
+    ],
+    "input": {
+      "botUsername": "jumi",
+      "leasedBy": "worker-1"
+    },
+    "latchAfter": null,
+    "latchBefore": null,
+    "name": "processWorkerTick",
+    "result": "processed"
+  },
+  "latched_skip_notice.test.ts::21": {
+    "claimExists": null,
+    "effects": [
+      {
+        "issueNumber": 12,
+        "method": "setIssueSkipReason",
+        "owner": "kirmanak",
+        "reason": "stuck: repeated error",
+        "repo": "demo",
+        "seam": "ledger",
+        "seq": 0
+      },
+      {
+        "method": "markPublished",
+        "reason": "stuck",
+        "seam": "ledger",
+        "seq": 1,
+        "state": "succeeded"
+      },
+      {
+        "args": [
+          "kirmanak",
+          "demo",
+          12
+        ],
+        "op": "clear",
+        "seam": "sits",
+        "seq": 2
+      },
+      {
+        "args": [
+          "kirmanak",
+          "demo",
+          12,
+          "implement-latch"
+        ],
+        "op": "remember",
+        "seam": "sits",
+        "seq": 3
+      }
+    ],
+    "input": {
+      "botUsername": "jumi",
+      "leasedBy": "worker-1"
+    },
+    "latchAfter": null,
+    "latchBefore": null,
+    "name": "processWorkerTick",
+    "result": "processed"
+  },
+  "latched_skip_notice.test.ts::22": {
+    "claimExists": null,
+    "effects": [
+      {
+        "issueNumber": 12,
+        "method": "setIssueSkipReason",
+        "owner": "kirmanak",
+        "reason": "stuck: ping-pong",
+        "repo": "demo",
+        "seam": "ledger",
+        "seq": 0
+      },
+      {
+        "method": "markPublished",
+        "reason": "stuck",
+        "seam": "ledger",
+        "seq": 1,
+        "state": "succeeded"
+      },
+      {
+        "args": [
+          "kirmanak",
+          "demo",
+          12
+        ],
+        "op": "clear",
+        "seam": "sits",
+        "seq": 2
+      },
+      {
+        "args": [
+          "kirmanak",
+          "demo",
+          12,
+          "implement-latch"
+        ],
+        "op": "remember",
+        "seam": "sits",
+        "seq": 3
+      }
+    ],
+    "input": {
+      "botUsername": "jumi",
+      "leasedBy": "worker-1"
+    },
+    "latchAfter": null,
+    "latchBefore": null,
+    "name": "processWorkerTick",
+    "result": "processed"
+  },
+  "latched_skip_notice.test.ts::23": {
+    "claimExists": null,
+    "effects": [
+      {
+        "issueNumber": 12,
+        "method": "setIssueSkipReason",
+        "owner": "kirmanak",
+        "reason": "stuck: credit balance is too low",
+        "repo": "demo",
+        "seam": "ledger",
+        "seq": 0
+      },
+      {
+        "method": "markPublished",
+        "reason": "stuck",
+        "seam": "ledger",
+        "seq": 1,
+        "state": "succeeded"
+      },
+      {
+        "args": [
+          "kirmanak",
+          "demo",
+          12
+        ],
+        "op": "clear",
+        "seam": "sits",
+        "seq": 2
+      },
+      {
+        "args": [
+          "kirmanak",
+          "demo",
+          12,
+          "implement-latch"
+        ],
+        "op": "remember",
+        "seam": "sits",
+        "seq": 3
+      }
+    ],
+    "input": {
+      "botUsername": "jumi",
+      "leasedBy": "worker-1"
+    },
+    "latchAfter": null,
+    "latchBefore": null,
+    "name": "processWorkerTick",
+    "result": "processed"
+  },
+  "latched_skip_notice.test.ts::24": {
+    "claimExists": null,
+    "effects": [
+      {
+        "issueNumber": 12,
+        "method": "setIssueSkipReason",
+        "owner": "kirmanak",
+        "reason": "stuck: cannot resolve conflicts",
+        "repo": "demo",
+        "seam": "ledger",
+        "seq": 0
+      },
+      {
+        "method": "markPublished",
+        "reason": "stuck",
+        "seam": "ledger",
+        "seq": 1,
+        "state": "succeeded"
+      },
+      {
+        "args": [
+          "kirmanak",
+          "demo",
+          12
+        ],
+        "op": "clear",
+        "seam": "sits",
+        "seq": 2
+      },
+      {
+        "args": [
+          "kirmanak",
+          "demo",
+          12,
+          "implement-latch"
+        ],
+        "op": "remember",
+        "seam": "sits",
+        "seq": 3
+      }
+    ],
+    "input": {
+      "botUsername": "jumi",
+      "leasedBy": "worker-1"
+    },
+    "latchAfter": null,
+    "latchBefore": null,
+    "name": "processWorkerTick",
+    "result": "processed"
+  },
+  "latched_skip_notice.test.ts::25": {
+    "claimExists": null,
+    "effects": [
+      {
+        "issueNumber": 12,
+        "method": "setIssueSkipReason",
+        "owner": "kirmanak",
+        "reason": "stuck: cannot resolve conflicts",
+        "repo": "demo",
+        "seam": "ledger",
+        "seq": 0
+      },
+      {
+        "method": "markPublished",
+        "reason": "stuck",
+        "seam": "ledger",
+        "seq": 1,
+        "state": "succeeded"
+      },
+      {
+        "args": [
+          "kirmanak",
+          "demo",
+          12
+        ],
+        "op": "clear",
+        "seam": "sits",
+        "seq": 2
+      },
+      {
+        "args": [
+          "kirmanak",
+          "demo",
+          12,
+          "implement-latch"
+        ],
+        "op": "remember",
+        "seam": "sits",
+        "seq": 3
+      }
+    ],
+    "input": {
+      "botUsername": "jumi",
+      "leasedBy": "worker-1"
+    },
+    "latchAfter": null,
+    "latchBefore": null,
+    "name": "processWorkerTick",
+    "result": "processed"
+  },
+  "latched_skip_notice.test.ts::26": {
+    "claimExists": null,
+    "effects": [
+      {
+        "key": {
+          "issueNumber": 12,
+          "owner": "kirmanak",
+          "repo": "demo"
+        },
+        "op": "put",
+        "patch": {
+          "followup": {
+            "handledCommentIds": [
+              901
+            ],
+            "handledReviewFindings": [],
+            "handledReviewIds": [],
+            "lastHeadSha": "",
+            "prNumber": 19,
+            "round": 0,
+            "updatedAt": "<iso>"
+          }
+        },
+        "seam": "latch",
+        "seq": 0
+      },
+      {
+        "args": [
+          "kirmanak",
+          "demo",
+          19,
+          "Jumi did not act on your comment 901: stuck: repeated error. To retry, use the board stuck kick, or unassign/re-assign to reset pickup."
+        ],
+        "method": "createIssueComment",
+        "seam": "forge",
+        "seq": 1
+      },
+      {
+        "method": "markPublished",
+        "reason": "stuck: repeated error",
+        "seam": "ledger",
+        "seq": 2,
+        "state": "skipped"
+      },
+      {
+        "args": [
+          "kirmanak",
+          "demo",
+          12,
+          "implement-latch"
+        ],
+        "op": "remember",
+        "seam": "sits",
+        "seq": 3
+      }
+    ],
+    "input": {
+      "botUsername": "jumi",
+      "leasedBy": "worker-1"
+    },
+    "latchAfter": null,
+    "latchBefore": null,
+    "name": "processWorkerTick",
+    "result": "processed"
+  },
+  "latched_skip_notice.test.ts::3": {
+    "claimExists": null,
+    "effects": [
+      {
+        "key": {
+          "issueNumber": 12,
+          "owner": "kirmanak",
+          "repo": "demo"
+        },
+        "op": "put",
+        "patch": {
+          "followup": {
+            "handledCommentIds": [
+              327
+            ],
+            "handledReviewFindings": [],
+            "handledReviewIds": [],
+            "lastHeadSha": "",
+            "prNumber": 19,
+            "round": 0,
+            "updatedAt": "<iso>"
+          }
+        },
+        "seam": "latch",
+        "seq": 0
+      },
+      {
+        "args": [
+          "kirmanak",
+          "demo",
+          19,
+          "Jumi did not act on your comment 327: stuck: usage limit exceeded. To retry, use the board stuck kick, or unassign/re-assign to reset pickup."
+        ],
+        "method": "createIssueComment",
+        "seam": "forge",
+        "seq": 1
+      },
+      {
+        "method": "markPublished",
+        "reason": "stuck: usage limit exceeded",
+        "seam": "ledger",
+        "seq": 2,
+        "state": "skipped"
+      },
+      {
+        "args": [
+          "kirmanak",
+          "demo",
+          12,
+          "implement-latch"
+        ],
+        "op": "remember",
+        "seam": "sits",
+        "seq": 3
+      }
+    ],
+    "input": {
+      "botUsername": "jumi",
+      "leasedBy": "worker-1"
+    },
+    "latchAfter": null,
+    "latchBefore": null,
+    "name": "processWorkerTick",
+    "result": "processed"
+  },
+  "latched_skip_notice.test.ts::4": {
+    "claimExists": null,
+    "effects": [
+      {
+        "key": {
+          "issueNumber": 12,
+          "owner": "kirmanak",
+          "repo": "demo"
+        },
+        "op": "put",
+        "patch": {
+          "followup": {
+            "handledCommentIds": [
+              332
+            ],
+            "handledReviewFindings": [],
+            "handledReviewIds": [],
+            "lastHeadSha": "",
+            "prNumber": 19,
+            "round": 0,
+            "updatedAt": "<iso>"
+          }
+        },
+        "seam": "latch",
+        "seq": 0
+      },
+      {
+        "args": [
+          "kirmanak",
+          "demo",
+          19,
+          "Jumi did not act on your comment 332: stuck: credit balance is too low. To retry, use the board stuck kick, or unassign/re-assign to reset pickup."
+        ],
+        "method": "createIssueComment",
+        "seam": "forge",
+        "seq": 1
+      },
+      {
+        "method": "markPublished",
+        "reason": "stuck: credit balance is too low",
+        "seam": "ledger",
+        "seq": 2,
+        "state": "skipped"
+      },
+      {
+        "args": [
+          "kirmanak",
+          "demo",
+          12,
+          "implement-latch"
+        ],
+        "op": "remember",
+        "seam": "sits",
+        "seq": 3
+      }
+    ],
+    "input": {
+      "botUsername": "jumi",
+      "leasedBy": "worker-1"
+    },
+    "latchAfter": null,
+    "latchBefore": null,
+    "name": "processWorkerTick",
+    "result": "processed"
+  },
+  "latched_skip_notice.test.ts::5": {
+    "claimExists": null,
+    "effects": [
+      {
+        "key": {
+          "issueNumber": 12,
+          "owner": "kirmanak",
+          "repo": "demo"
+        },
+        "op": "put",
+        "patch": {
+          "followup": {
+            "handledCommentIds": [
+              332
+            ],
+            "handledReviewFindings": [],
+            "handledReviewIds": [],
+            "lastHeadSha": "",
+            "prNumber": 19,
+            "round": 0,
+            "updatedAt": "<iso>"
+          }
+        },
+        "seam": "latch",
+        "seq": 0
+      },
+      {
+        "args": [
+          "kirmanak",
+          "demo",
+          19,
+          "Jumi did not act on your comment 332: stuck: too many follow-up rounds. To retry, use the board stuck kick, or unassign/re-assign to reset pickup."
+        ],
+        "method": "createIssueComment",
+        "seam": "forge",
+        "seq": 1
+      },
+      {
+        "method": "markPublished",
+        "reason": "stuck: too many follow-up rounds",
+        "seam": "ledger",
+        "seq": 2,
+        "state": "skipped"
+      },
+      {
+        "args": [
+          "kirmanak",
+          "demo",
+          12,
+          "implement-latch"
+        ],
+        "op": "remember",
+        "seam": "sits",
+        "seq": 3
+      }
+    ],
+    "input": {
+      "botUsername": "jumi",
+      "leasedBy": "worker-1"
+    },
+    "latchAfter": null,
+    "latchBefore": null,
+    "name": "processWorkerTick",
+    "result": "processed"
+  },
+  "latched_skip_notice.test.ts::6": {
+    "claimExists": null,
+    "effects": [
+      {
+        "key": {
+          "issueNumber": 12,
+          "owner": "kirmanak",
+          "repo": "demo"
+        },
+        "op": "put",
+        "patch": {
+          "followup": {
+            "handledCommentIds": [
+              101
+            ],
+            "handledReviewFindings": [],
+            "handledReviewIds": [],
+            "lastHeadSha": "",
+            "prNumber": 19,
+            "round": 0,
+            "updatedAt": "<iso>"
+          }
+        },
+        "seam": "latch",
+        "seq": 0
+      },
+      {
+        "args": [
+          "kirmanak",
+          "demo",
+          19,
+          "Jumi did not act on your comment 101: stuck: repeated error. To retry, use the board stuck kick, or unassign/re-assign to reset pickup."
+        ],
+        "method": "createIssueComment",
+        "seam": "forge",
+        "seq": 1
+      },
+      {
+        "method": "markPublished",
+        "reason": "stuck: repeated error",
+        "seam": "ledger",
+        "seq": 2,
+        "state": "skipped"
+      },
+      {
+        "args": [
+          "kirmanak",
+          "demo",
+          12,
+          "implement-latch"
+        ],
+        "op": "remember",
+        "seam": "sits",
+        "seq": 3
+      }
+    ],
+    "input": {
+      "botUsername": "jumi",
+      "leasedBy": "worker-1"
+    },
+    "latchAfter": null,
+    "latchBefore": null,
+    "name": "processWorkerTick",
+    "result": "processed"
+  },
+  "latched_skip_notice.test.ts::7": {
+    "claimExists": null,
+    "effects": [
+      {
+        "method": "markPublished",
+        "reason": "stuck: repeated error",
+        "seam": "ledger",
+        "seq": 0,
+        "state": "skipped"
+      },
+      {
+        "args": [
+          "kirmanak",
+          "demo",
+          12,
+          "implement-latch"
+        ],
+        "op": "remember",
+        "seam": "sits",
+        "seq": 1
+      }
+    ],
+    "input": {
+      "botUsername": "jumi",
+      "leasedBy": "worker-1"
+    },
+    "latchAfter": null,
+    "latchBefore": null,
+    "name": "processWorkerTick",
+    "result": "processed"
+  },
+  "latched_skip_notice.test.ts::8": {
+    "claimExists": null,
+    "effects": [
+      {
+        "method": "markPublished",
+        "reason": "stuck: repeated error",
+        "seam": "ledger",
+        "seq": 0,
+        "state": "skipped"
+      },
+      {
+        "args": [
+          "kirmanak",
+          "demo",
+          12,
+          "implement-latch"
+        ],
+        "op": "remember",
+        "seam": "sits",
+        "seq": 1
+      }
+    ],
+    "input": {
+      "botUsername": "jumi",
+      "leasedBy": "worker-1"
+    },
+    "latchAfter": null,
+    "latchBefore": null,
+    "name": "processWorkerTick",
+    "result": "processed"
+  },
+  "latched_skip_notice.test.ts::9": {
+    "claimExists": null,
+    "effects": [
+      {
+        "method": "markPublished",
+        "reason": "stuck: repeated error",
+        "seam": "ledger",
+        "seq": 0,
+        "state": "skipped"
+      },
+      {
+        "args": [
+          "kirmanak",
+          "demo",
+          12,
+          "implement-latch"
+        ],
+        "op": "remember",
+        "seam": "sits",
+        "seq": 1
+      }
+    ],
+    "input": {
+      "botUsername": "jumi",
+      "leasedBy": "worker-1"
+    },
+    "latchAfter": null,
+    "latchBefore": null,
+    "name": "processWorkerTick",
+    "result": "processed"
+  }
+}
