@@ -123,7 +123,7 @@ export type ConflictRegenRunner = (
 export type ConflictResult =
   | { status: "pushed"; prNumber: number; htmlUrl: string }
   | { status: "up-to-date" }
-  | { status: "stuck" }
+  | { status: "stuck"; reason?: string }
   | { status: "skipped"; reason: string }
   | { status: "cancelled" };
 
@@ -1211,7 +1211,7 @@ export async function implementConflict(opts: ImplementOptions): Promise<Conflic
         forgetClaim,
       });
       if (decision.why === "conflict-cap" || decision.why === "quota" || decision.why === "stuck") {
-        return { status: "stuck" };
+        return { status: "stuck", reason: decision.reason };
       }
       return { status: "skipped", reason: decision.reason };
     }
@@ -1514,7 +1514,7 @@ export async function implementConflict(opts: ImplementOptions): Promise<Conflic
             await markQuotaStuckLatch(latches, latchKey, quotaReason, now).catch(() => undefined);
             // The stuck outcome is decided; teardown noise must not replace it.
             await runtime.destroyRuntimeWorkspace(loop, { pushLanded: false, logger: log }).catch(() => undefined);
-            return { status: "stuck" };
+            return { status: "stuck", reason: quotaReason };
           }
           mergeDefaultThrew = true;
           throw err;
@@ -1570,7 +1570,7 @@ export async function implementConflict(opts: ImplementOptions): Promise<Conflic
           await sticky(MERGE_DEFAULT_STUCK_TEXT, pr.number);
           await recordAttempt(mergeResult.headSha, mergeResult.baseSha, shouldIncrementRound(mergeResult));
           await runtime.destroyRuntimeWorkspace(loop, { pushLanded: false, logger: log });
-          return { status: "stuck" };
+          return { status: "stuck", reason: MERGE_DEFAULT_STUCK_TEXT };
         }
 
         let gate: ShipGate;
@@ -1678,7 +1678,7 @@ export async function implementConflict(opts: ImplementOptions): Promise<Conflic
             });
             // The stuck outcome is decided; teardown noise must not replace it.
             await runtime.destroyRuntimeWorkspace(loop, { pushLanded: false, logger: log }).catch(() => undefined);
-            return { status: "stuck" };
+            return { status: "stuck", reason: quotaStuckReasonForText(errorMessage(err)) };
           }
           throw err;
         }

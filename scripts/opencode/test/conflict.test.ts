@@ -722,7 +722,7 @@ describe("implementConflict", () => {
       expect(kind).toBe("conflict");
       expect(timeoutMs).toBe(CONFLICT_TIMEOUT_MS);
       expect(timeoutMs).toBe(3_600_000);
-      expect(result).toEqual({ status: "stuck" });
+      expect(result).toEqual({ status: "stuck", reason: MERGE_DEFAULT_STUCK_TEXT });
       expect(api.comments.at(-1)).toContain("stuck: cannot resolve conflicts");
     });
   });
@@ -744,7 +744,7 @@ describe("implementConflict", () => {
         openCodeRunner: async () => ({ status: "stuck", message: QUOTA_MESSAGE, quota: "hard" }),
         logger: () => undefined,
       });
-      expect(result).toEqual({ status: "stuck" });
+      expect(result).toEqual({ status: "stuck", reason: QUOTA_STUCK_TEXT });
       expect(api.comments.at(-1)).toContain(QUOTA_STUCK_TEXT);
       expect(api.comments.at(-1)).toContain("_Jumi · opencode · openai/gpt-5.5_");
     });
@@ -918,7 +918,7 @@ describe("implementConflict", () => {
         },
         logger: () => undefined,
       });
-      expect(stuck).toEqual({ status: "stuck" });
+      expect(stuck).toEqual({ status: "stuck", reason: "stuck: cannot resolve conflicts (5/5 conflict rounds)" });
       expect(openCode).toBe(0);
       expect(api.comments.at(-1)).toContain("stuck: cannot resolve conflicts");
     });
@@ -992,7 +992,7 @@ describe("implementConflict", () => {
         },
         logger: () => undefined,
       });
-      expect(result).toEqual({ status: "stuck" });
+      expect(result).toEqual({ status: "stuck", reason: "stuck: cannot resolve conflicts (3/3 conflict rounds)" });
       expect(openCode).toBe(0);
       expect(api.comments.at(-1)).toContain("stuck: cannot resolve conflicts");
     });
@@ -1030,7 +1030,7 @@ describe("implementConflict", () => {
         },
         logger: () => undefined,
       });
-      expect(result).toEqual({ status: "stuck" });
+      expect(result).toEqual({ status: "stuck", reason: "stuck: repeated error" });
       expect(openCode).toBe(0);
       expect(api.comments.at(-1)).toContain("stuck: repeated error");
     });
@@ -1571,7 +1571,7 @@ describe("implementConflict", () => {
         },
         logger: () => undefined,
       });
-      expect(result).toEqual({ status: "stuck" });
+      expect(result).toEqual({ status: "stuck", reason: MERGE_DEFAULT_STUCK_TEXT });
       expect(openCode).toBe(0);
       expect(api.comments.at(-1)).toContain("stuck: cannot resolve conflicts");
       expect(api.comments.some((body) => body.includes("JUMI_CONFLICT") || body.includes("<<<<<<<"))).toBe(false);

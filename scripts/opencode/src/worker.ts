@@ -993,6 +993,33 @@ export async function processWorkerTick(
     // its own round cap. Every other `stuck:` latch still skips every kind.
     const latched = parseSkipWhy(latch.skipReason);
     if (latched.latches && !(job.mode === "conflict" && latched.why === "round-cap")) {
+      try {
+        const { maybePostLatchedSkipNotice } = await import("./latched_skip_notice.ts");
+        const { fencedSkipLatchesForWorkerJob } = await import("./worker_latch_fence.ts");
+        const { payloadGenerationOf: payloadGen } = await import("./followup_wake_causes.ts");
+        await maybePostLatchedSkipNotice({
+          api: api as never,
+          job,
+          latchReason: latch.skipReason ?? "",
+          skipLatches: fencedSkipLatchesForWorkerJob({
+            skipLatches: store.skipLatches,
+            jobId: rowId,
+            leasedBy,
+            generation: payloadGen(row.payload),
+            abort,
+            record: (failure) => {
+              if (!latchFenceFailure) latchFenceFailure = failure;
+            },
+          }),
+          botUsername: effectiveConfig.botUsername,
+          trustedSenderLogins: effectiveConfig.trustedSenderLogins,
+          followupIgnoreLogins: effectiveConfig.followupIgnoreLogins,
+          forgeKind: effectiveConfig.forge,
+          log: logger,
+        });
+      } catch (err) {
+        logger(`latched skip notice failed for ${issueJobKey(job)}: ${errorMessage(err)}`);
+      }
       const published = await store.markPublished(row.id, leasedBy, {
         state: "skipped",
         reason: latch.skipReason ?? undefined,

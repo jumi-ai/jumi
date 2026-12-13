@@ -1,0 +1,170 @@
+{
+  "latched_skip_notice.test.ts::1": {
+    "name": "processWorkerTick",
+    "reads": {
+      "getRepo": 1,
+      "listOpenPulls": 1
+    }
+  },
+  "latched_skip_notice.test.ts::10": {
+    "name": "processWorkerTick",
+    "reads": {
+      "getRepo": 1
+    }
+  },
+  "latched_skip_notice.test.ts::11": {
+    "name": "processWorkerTick",
+    "reads": {
+      "getRepo": 1
+    }
+  },
+  "latched_skip_notice.test.ts::12": {
+    "name": "processWorkerTick",
+    "reads": {
+      "getRepo": 1
+    }
+  },
+  "latched_skip_notice.test.ts::13": {
+    "name": "processWorkerTick",
+    "reads": {
+      "getRepo": 1
+    }
+  },
+  "latched_skip_notice.test.ts::14": {
+    "name": "processWorkerTick",
+    "reads": {
+      "getRepo": 1,
+      "listOpenPulls": 1
+    }
+  },
+  "latched_skip_notice.test.ts::15": {
+    "name": "processWorkerTick",
+    "reads": {
+      "getRepo": 1,
+      "listOpenPulls": 1
+    }
+  },
+  "latched_skip_notice.test.ts::16": {
+    "name": "processWorkerTick",
+    "reads": {
+      "getRepo": 1,
+      "listOpenPulls": 1
+    }
+  },
+  "latched_skip_notice.test.ts::17": {
+    "name": "processWorkerTick",
+    "reads": {
+      "getRepo": 1,
+      "listOpenPulls": 1
+    }
+  },
+  "latched_skip_notice.test.ts::18": {
+    "name": "processWorkerTick",
+    "reads": {
+      "getRepo": 1
+    }
+  },
+  "latched_skip_notice.test.ts::19": {
+    "name": "processWorkerTick",
+    "reads": {
+      "getRepo": 1
+    }
+  },
+  "latched_skip_notice.test.ts::2": {
+    "name": "processWorkerTick",
+    "reads": {
+      "getRepo": 1,
+      "listOpenPulls": 1
+    }
+  },
+  "latched_skip_notice.test.ts::20": {
+    "name": "processWorkerTick",
+    "reads": {
+      "getRepo": 1
+    }
+  },
+  "latched_skip_notice.test.ts::21": {
+    "name": "processWorkerTick",
+    "reads": {
+      "getRepo": 1
+    }
+  },
+  "latched_skip_notice.test.ts::22": {
+    "name": "processWorkerTick",
+    "reads": {
+      "getRepo": 1
+    }
+  },
+  "latched_skip_notice.test.ts::23": {
+    "name": "processWorkerTick",
+    "reads": {
+      "getRepo": 1
+    }
+  },
+  "latched_skip_notice.test.ts::24": {
+    "name": "processWorkerTick",
+    "reads": {
+      "getRepo": 1
+    }
+  },
+  "latched_skip_notice.test.ts::25": {
+    "name": "processWorkerTick",
+    "reads": {
+      "getRepo": 1
+    }
+  },
+  "latched_skip_notice.test.ts::26": {
+    "name": "processWorkerTick",
+    "reads": {
+      "getRepo": 1,
+      "listOpenPulls": 1
+    }
+  },
+  "latched_skip_notice.test.ts::3": {
+    "name": "processWorkerTick",
+    "reads": {
+      "getRepo": 1,
+      "listOpenPulls": 1
+    }
+  },
+  "latched_skip_notice.test.ts::4": {
+    "name": "processWorkerTick",
+    "reads": {
+      "getRepo": 1,
+      "listOpenPulls": 1
+    }
+  },
+  "latched_skip_notice.test.ts::5": {
+    "name": "processWorkerTick",
+    "reads": {
+      "getRepo": 1,
+      "listOpenPulls": 1
+    }
+  },
+  "latched_skip_notice.test.ts::6": {
+    "name": "processWorkerTick",
+    "reads": {
+      "getRepo": 1,
+      "listOpenPulls": 1
+    }
+  },
+  "latched_skip_notice.test.ts::7": {
+    "name": "processWorkerTick",
+    "reads": {
+      "getRepo": 1,
+      "listOpenPulls": 1
+    }
+  },
+  "latched_skip_notice.test.ts::8": {
+    "name": "processWorkerTick",
+    "reads": {
+      "getRepo": 1
+    }
+  },
+  "latched_skip_notice.test.ts::9": {
+    "name": "processWorkerTick",
+    "reads": {
+      "getRepo": 1
+    }
+  }
+}
