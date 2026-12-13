@@ -100,6 +100,12 @@ export interface Pull {
   nodeId?: string;
   /** True when the forge reports a pending auto-merge request. Absent when the forge exposes none. */
   autoMergeEnabled?: boolean;
+  /**
+   * GitHub `auto_merge.enabled_by`: who armed the pending request.
+   * Present only when the forge reports a schedule with enabler detail
+   * (GitHub REST `auto_merge.enabled_by`). Absent otherwise.
+   */
+  autoMergeEnabledBy?: { login: string; type?: string };
 }
 
 /** Branch protection as a write-level caller can read it (no admin branch-protection endpoints). */

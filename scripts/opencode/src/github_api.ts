@@ -55,7 +55,7 @@ export type GithubAPIOptions = {
   apiUrl?: string;
 };
 
-type GithubUser = { login?: string };
+type GithubUser = { login?: string; type?: string };
 
 type GithubRepo = {
   name: string;
@@ -102,7 +102,7 @@ type GithubPR = {
   html_url: string;
   user?: GithubUser;
   node_id?: string;
-  auto_merge?: { merge_method?: string; enabled_by?: { login?: string } } | null;
+  auto_merge?: { merge_method?: string; enabled_by?: { login?: string; type?: string } | null } | null;
   head: {
     ref: string;
     sha: string;
@@ -356,6 +356,16 @@ function toPull(pr: GithubPR): Pull {
     updated_at: pr.updated_at,
     ...(typeof pr.node_id === "string" && pr.node_id ? { nodeId: pr.node_id } : {}),
     ...(pr.auto_merge != null ? { autoMergeEnabled: true } : {}),
+    ...(typeof pr.auto_merge?.enabled_by?.login === "string" && pr.auto_merge.enabled_by.login.trim()
+      ? {
+          autoMergeEnabledBy: {
+            login: pr.auto_merge.enabled_by.login.trim(),
+            ...(typeof pr.auto_merge.enabled_by.type === "string" && pr.auto_merge.enabled_by.type.trim()
+              ? { type: pr.auto_merge.enabled_by.type.trim() }
+              : {}),
+          },
+        }
+      : {}),
   };
 }
 
