@@ -7,7 +7,7 @@
  * first (Kubernetes Secret mounts are symlinks), then refuse it when it
  * falls under any root the shell sandbox policy grants read access. The
  * root set is derived from the policy itself
- * (`reviewShellSandboxRules`), never a second hand-kept list.
+ * (`piReviewShellSandboxRules`), never a second hand-kept list.
  *
  * The env var name stays owned by `pi_sol.ts` (`PI_SOL_KEY_FILE_ENV`) and
  * is passed in as `envKey` so the error names the deployment-facing
@@ -27,11 +27,11 @@ export async function assertSolBearerPathOutsideSandbox(
   envKey: string,
   envWorkdir?: string
 ): Promise<string> {
-  const { reviewShellSandboxRules } = await import("./review_sandbox.ts");
+  const { piReviewShellSandboxRules } = await import("./review_sandbox.ts");
   const { childScratchDir } = await import("./engine_scratch.ts");
   const workdir = opts.workdir ?? envWorkdir?.trim() ?? process.env.WORKDIR?.trim() ?? "/work";
   const scratchDir = opts.scratchDir ?? childScratchDir(workdir);
-  const rules = reviewShellSandboxRules({ workdir, scratchDir, gitDirs: [...(opts.gitDirs ?? [])] });
+  const rules = piReviewShellSandboxRules({ workdir, scratchDir, gitDirs: [...(opts.gitDirs ?? [])] });
   const roots = [...rules.readWrite, ...rules.readOnly, ...rules.devices];
   const realpathFn =
     opts.realpath ??
