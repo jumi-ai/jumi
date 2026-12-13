@@ -691,8 +691,34 @@ export class GiteaAPI {
   }
 
   async listOpenPulls(owner: string, repo: string): Promise<Pull[]> {
-    const pulls = await this.getAll<GiteaPR>(`/repos/${this.repoPath(owner, repo)}/pulls?state=open`);
-    return pulls.map(toPull);
+    // Gitea answers 404 on the pulls list for repos that exist but cannot
+    // have pull requests (pull mirrors, archived or empty repos, or repos
+    // with the pull-request unit disabled) while `GET /repos/{owner}/{repo}`
+    // still returns 200. A page-1 404 with a readable repo is an empty list,
+    // not a lookup failure; anything else (non-404, later-page 404, or an
+    // unreadable repo) stays an error so callers keep failing closed.
+    const base = `/repos/${this.repoPath(owner, repo)}/pulls?state=open`;
+    const results: GiteaPR[] = [];
+    let page = 1;
+    while (true) {
+      const sep = base.includes("?") ? "&" : "?";
+      let batch: GiteaPR[];
+      try {
+        batch = await this.get<GiteaPR[]>(`${base}${sep}limit=50&page=${page}`);
+      } catch (err) {
+        if (page !== 1 || !isNotFoundError(err)) throw err;
+        try {
+          await this.getRepo(owner, repo);
+        } catch {
+          throw err;
+        }
+        return [];
+      }
+      results.push(...batch);
+      if (batch.length < 50) break;
+      page += 1;
+    }
+    return results.map(toPull);
   }
 
   async createPullRequest(
