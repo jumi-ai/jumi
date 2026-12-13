@@ -327,6 +327,23 @@ function isActionsDisabledError(err: unknown): boolean {
   return /→ (403|404)\b/.test(err.message);
 }
 
+/** Normalize a timeline scheduler identity, keeping an explicit forge `type` when present. */
+function timelineIdentity(value: unknown): IssueTimelineEvent["user"] {
+  if (!value || typeof value !== "object") return undefined;
+  const record = value as { login?: unknown; type?: unknown };
+  const login = typeof record.login === "string" ? record.login : undefined;
+  const rawType = typeof record.type === "string" ? record.type.trim() : "";
+  if (login === undefined && !rawType) return value as IssueTimelineEvent["user"];
+  if (rawType) return { ...(login !== undefined ? { login } : {}), type: record.type as string };
+  return login !== undefined ? { login } : undefined;
+}
+
+/** Normalize a timeline `actor` (object or bare login string), keeping an explicit forge `type`. */
+function timelineActor(value: unknown): IssueTimelineEvent["actor"] {
+  if (typeof value === "string") return value;
+  return timelineIdentity(value) as IssueTimelineEvent["actor"];
+}
+
 const ACTION_PAGE_SIZE = 50;
 const ACTION_MAX_PAGES = 40;
 
@@ -787,7 +804,11 @@ export class GiteaAPI {
   /**
    * Label history for one issue or pull number. Gitea exposes comments and
    * label events together at `/issues/{index}/timeline`. Entries pass through
-   * as `IssueTimelineEvent` (`type`, `label`, `user`).
+   * as `IssueTimelineEvent` (`type`, `label`, `user`). The scheduler identity
+   * keeps an explicit `type` when the forge reports one (`user.type`);
+   * a missing or blank `type` stays missing; the Gitea preserve gate treats
+   * that login-only shape as person-qualifying and only an explicit non-`User`
+   * type stays on the cancel path.
    */
   async listIssueTimeline(owner: string, repo: string, index: number): Promise<IssueTimelineEvent[]> {
     const events = await this.getAll<Record<string, unknown>>(
@@ -797,8 +818,8 @@ export class GiteaAPI {
       type: typeof entry.type === "string" ? (entry.type as string) : undefined,
       event: typeof entry.event === "string" ? (entry.event as string) : undefined,
       label: (entry.label as IssueTimelineEvent["label"]) ?? undefined,
-      user: (entry.user as IssueTimelineEvent["user"]) ?? undefined,
-      actor: (entry.actor as IssueTimelineEvent["actor"]) ?? undefined,
+      user: timelineIdentity(entry.user),
+      actor: timelineActor(entry.actor),
     }));
   }
 
