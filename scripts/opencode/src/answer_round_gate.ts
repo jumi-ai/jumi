@@ -82,6 +82,31 @@ function liveBodyBytes(body: string): number {
   return new TextEncoder().encode(body).byteLength;
 }
 
+type AnswerGrantLatch = Pick<
+  import("./followup.ts").FollowUpState,
+  "answerGrant" | "handledCommentIds" | "handledReviewIds"
+>;
+
+/** A recorded grant whose trigger id already landed in handled state. */
+function isGrantConsumed(latch: AnswerGrantLatch): boolean {
+  const grant = latch.answerGrant;
+  if (!grant) return false;
+  return grant.kind === "comment"
+    ? latch.handledCommentIds.includes(grant.id)
+    : latch.handledReviewIds.includes(grant.id);
+}
+
+function grantMatchesTrigger(
+  grant: NonNullable<AnswerGrantLatch["answerGrant"]>,
+  commentId: number | undefined,
+  reviewId: number | undefined
+): boolean {
+  return (
+    (commentId !== undefined && grant.kind === "comment" && grant.id === commentId) ||
+    (reviewId !== undefined && grant.kind === "review" && grant.id === reviewId)
+  );
+}
+
 export async function tryAnswerRoundUnderLatch(deps: AnswerGateDeps): Promise<AnswerGateDecision> {
   const { api, job, rowKind, store, skipLatches, fencedLatches, logger } = deps;
   const prefix = `${job.owner}/${job.repo}#${job.issueNumber}`;
@@ -102,20 +127,27 @@ export async function tryAnswerRoundUnderLatch(deps: AnswerGateDeps): Promise<An
     }
     if (latch.round < deps.maxFollowupRounds) return { decision: "decline" };
     if (latch.answerGrant) {
-      // One grant per latch: neither a same-job retry nor a redelivered or
-      // distinct delivery gets a second admission (and no second grant
-      // record). A retry that falls through to full re-evaluation would run
-      // the model again for an already-granted trigger, so stop here with
-      // zero model calls instead of revalidating toward another admit.
-      const same =
-        (commentId !== undefined && latch.answerGrant.kind === "comment" && latch.answerGrant.id === commentId) ||
-        (reviewId !== undefined && latch.answerGrant.kind === "review" && latch.answerGrant.id === reviewId);
-      if (same) {
+      // One grant per latch. A consumed grant (its trigger id already
+      // handled) stays silent, as does any distinct delivery or distinct
+      // trigger. Only a same-job retry whose granted trigger is still
+      // unhandled falls through to full re-evaluation toward another
+      // admission under the same grant, without writing a second grant.
+      if (isGrantConsumed(latch)) {
         logger(`answer round already granted for ${prefix} trigger, no second admission`);
-      } else {
-        logger(`answer round already granted for ${prefix}, no further grant`);
+        return { decision: "silent" };
       }
-      return { decision: "silent" };
+      const sameTrigger = grantMatchesTrigger(latch.answerGrant, commentId, reviewId);
+      const sameJob = latch.answerGrant.jobId !== undefined && latch.answerGrant.jobId === deps.rowId;
+      if (sameTrigger && sameJob) {
+        logger(`answer round retry continues same grant for ${prefix} trigger, revalidating admission`);
+      } else {
+        if (sameTrigger) {
+          logger(`answer round already granted for ${prefix} trigger, no second admission`);
+        } else {
+          logger(`answer round already granted for ${prefix}, no further grant`);
+        }
+        return { decision: "silent" };
+      }
     }
     if (commentId !== undefined && latch.handledCommentIds.includes(commentId)) return { decision: "silent" };
     if (reviewId !== undefined && latch.handledReviewIds.includes(reviewId)) return { decision: "silent" };
@@ -426,24 +458,37 @@ export async function tryAnswerRoundUnderLatch(deps: AnswerGateDeps): Promise<An
         return { decision: "silent" };
       }
       if (current.answerGrant) {
-        // A grant landed (or was already present) since the early check:
-        // no second admission and no second grant record.
-        logger(`answer round already granted for ${prefix}, no second admission`);
-        return { decision: "silent" };
+        // Same consumed-vs-failed distinction as the early check: a consumed
+        // grant or a distinct delivery gets no second admission, while a
+        // same-job retry whose granted trigger is still unhandled continues
+        // the same grant without writing a second grant record.
+        if (isGrantConsumed(current)) {
+          logger(`answer round already granted for ${prefix}, no second admission`);
+          return { decision: "silent" };
+        }
+        const sameTrigger = grantMatchesTrigger(current.answerGrant, commentId, reviewId);
+        const sameJob = current.answerGrant.jobId !== undefined && current.answerGrant.jobId === deps.rowId;
+        if (sameTrigger && sameJob) {
+          logger(`answer round retry continues same grant for ${prefix}, no second grant record`);
+        } else {
+          logger(`answer round already granted for ${prefix}, no second admission`);
+          return { decision: "silent" };
+        }
+      } else {
+        await fencedLatches.put(key, {
+          followup: {
+            prNumber: pr.number,
+            round: current.round,
+            lastHeadSha: current.lastHeadSha,
+            handledCommentIds: current.handledCommentIds,
+            handledReviewIds: current.handledReviewIds,
+            handledReviewFindings: current.handledReviewFindings,
+            updatedAt: new Date().toISOString(),
+            ...preservedFollowUpExtras(current),
+            answerGrant: { kind, id, jobId: deps.rowId },
+          },
+        });
       }
-      await fencedLatches.put(key, {
-        followup: {
-          prNumber: pr.number,
-          round: current.round,
-          lastHeadSha: current.lastHeadSha,
-          handledCommentIds: current.handledCommentIds,
-          handledReviewIds: current.handledReviewIds,
-          handledReviewFindings: current.handledReviewFindings,
-          updatedAt: new Date().toISOString(),
-          ...preservedFollowUpExtras(current),
-          answerGrant: { kind, id, jobId: deps.rowId },
-        },
-      });
     } catch {
       return { decision: "silent" };
     }

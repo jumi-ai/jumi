@@ -788,7 +788,7 @@ describe("answer round under round-cap latch", () => {
     });
   });
 
-  test("failed attempt keeps grant: same-job retry gets no second admission, distinct delivery gets no second grant", async () => {
+  test("failed attempt keeps grant: same-job retry re-admits under the same grant, distinct delivery gets no second grant", async () => {
     await withWorkspace(async () => {
       const human = makeComment({ id: 101, body: "answer", user: makeUser({ login: "alice" }) });
       const other = makeComment({ id: 102, body: "another", user: makeUser({ login: "alice" }) });
@@ -842,9 +842,9 @@ describe("answer round under round-cap latch", () => {
       );
       const afterFailure = await readFollowUpLatch(store.skipLatches, key);
       expect(afterFailure.answerGrant).toMatchObject({ kind: "comment", id: 101, jobId: 111 });
-      // Same-job retry gets no second admission and records no second grant.
+      // Same-job retry continues the same grant: re-admission with no second grant record.
       const retry = await gateFor({ event: "issue_comment", commentId: 101, sender: "alice" }, 111);
-      expect(retry.decision).toBe("silent");
+      expect(retry.decision).toBe("admit");
       // A redelivered trigger as a different delivery gets no second grant.
       const redelivered = await gateFor({ event: "issue_comment", commentId: 101, sender: "alice" }, 222);
       expect(redelivered.decision).toBe("silent");
