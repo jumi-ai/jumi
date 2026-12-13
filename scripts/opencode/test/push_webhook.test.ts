@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { IssueApi } from "../src/gitea_issues.ts";
+import { GiteaAPI } from "../src/api.ts";
 import { hasJumiLabel } from "../src/github_webhook.ts";
 import { parsePushPayload, shouldEnqueuePushConflicts } from "../src/push_webhook.ts";
 import type { IssueJob } from "../src/types.ts";
@@ -499,5 +500,50 @@ describe("push webhook HTTP", () => {
 
   test("parsePushPayload requires repository and ref", () => {
     expect(() => parsePushPayload(encodeJson({ ref: "refs/heads/main" }))).toThrow("missing repository");
+  });
+
+  test("PR-disabled repo (pulls 404, repo 200) skips without failed logs (#1250)", async () => {
+    const originalFetch = globalThis.fetch;
+    const forgeCalls: string[] = [];
+    try {
+      globalThis.fetch = (async (url: RequestInfo | URL) => {
+        const href = String(url);
+        forgeCalls.push(href);
+        if (href.includes("/pulls?state=open"))
+          return new Response('{"message":"not found"}', { status: 404 });
+        if (href.includes("/repos/kirmanak/jumi-config") || href.includes("/repos/kirmanak/.jumi"))
+          return new Response('{"message":"not found"}', { status: 404 });
+        if (href.endsWith("/repos/kirmanak/demo"))
+          return Response.json({
+            ...makeRepo(),
+            has_pull_requests: false,
+          });
+        if (href.includes("/contents/")) return new Response('{"message":"not found"}', { status: 404 });
+        if (href.includes("/branches/main")) return Response.json({ name: "main", protected: false });
+        if (href.includes("/branch_protections/"))
+          return new Response('{"message":"not found"}', { status: 404 });
+        return Response.json([]);
+      }) as unknown as typeof fetch;
+      const api = new GiteaAPI("https://gitea.kirmanak.stream", "bot-token");
+      const logs: string[] = [];
+      const queue = makeQueue();
+      const handler = createWorkerFetchHandler(makeWorkerConfig(), {
+        queue,
+        api: api as unknown as IssueApi,
+        logger: (message: string) => logs.push(message),
+      });
+      const response = await handler(await workerPushRequest(makePushPayload(), { event: "push" }));
+      expect(response.status).toBe(202);
+      expect(await responseJson(response)).toEqual({ skipped: "no managed jumi PRs" });
+      expect(queue.jobs).toHaveLength(0);
+      expect(logs.join("\n")).not.toContain("listOpenPulls failed");
+      expect(logs.join("\n")).not.toContain("open-pull lookup failed");
+      expect(logs.join("\n")).not.toContain("push webhook failed");
+      expect(logs.every((line) => !line.includes("failed") && !line.includes("404"))).toBe(true);
+      expect(forgeCalls.some((u) => u.includes("/pulls?state=open"))).toBe(true);
+      expect(forgeCalls.some((u) => u.endsWith("/repos/kirmanak/demo"))).toBe(true);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 });
