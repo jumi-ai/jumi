@@ -69,6 +69,7 @@ import {
   maybeRunCiRefreshBeforeWorker,
 } from "./followup_ci_refresh.ts";
 import { tryHandleEscalatedRedCi } from "./followup_escalation.ts";
+import { buildAttemptLatchPayload, buildPostCapHandledLatch, buildPrClosingLatch } from "./followup_latch.ts";
 import { runNoChangesContinuation } from "./followup_no_changes.ts";
 import { isJumiInternalBody, isJumiWorkerBody, loginInList } from "./followup_webhook.ts";
 import type { IssueApi } from "./gitea_issues.ts";
@@ -241,7 +242,7 @@ export type FollowUpResult =
   | { status: "skipped"; reason: string }
   | { status: "cancelled" };
 
-interface HandledReviewFinding {
+export interface HandledReviewFinding {
   id: number;
   sha: string;
 }
@@ -333,7 +334,11 @@ export async function readFollowUpLatch(store: SkipLatchStore, key: SkipLatchKey
   return parseFollowUpState((await store.get(key)).followup);
 }
 
-async function writeFollowUpLatch(store: SkipLatchStore, key: SkipLatchKey, state: FollowUpState): Promise<void> {
+export async function writeFollowUpLatch(
+  store: SkipLatchStore,
+  key: SkipLatchKey,
+  state: FollowUpState
+): Promise<void> {
   await store.put(key, { followup: state });
 }
 
@@ -2640,26 +2645,16 @@ export async function implementFollowUp(
       // senders never reach here, so they cannot make Jumi write.
       try {
         const current = snapshot.latch.followup;
-        const handledCommentIds = [...current.handledCommentIds];
-        const handledReviewIds = [...current.handledReviewIds];
-        if (triggerCommentId !== undefined && !handledCommentIds.includes(triggerCommentId)) {
-          handledCommentIds.push(triggerCommentId);
-        }
-        if (triggerReviewId !== undefined && !handledReviewIds.includes(triggerReviewId)) {
-          handledReviewIds.push(triggerReviewId);
-        }
-        await writeFollowUpLatch(latches, latchKey, {
-          prNumber: pr.number,
-          round: current.round,
-          lastHeadSha: current.lastHeadSha,
-          handledCommentIds,
-          handledReviewIds,
-          handledReviewFindings: current.handledReviewFindings,
-          updatedAt: now().toISOString(),
-          ...(current.suggestionHold ? { suggestionHold: current.suggestionHold } : {}),
-          ...(current.prClosing ? { prClosing: current.prClosing } : {}),
-          ...(current.answerGrant ? { answerGrant: current.answerGrant } : {}),
-        });
+        await writeFollowUpLatch(
+          latches,
+          latchKey,
+          buildPostCapHandledLatch(
+            current,
+            { commentId: triggerCommentId, reviewId: triggerReviewId },
+            now().toISOString(),
+            pr.number
+          )
+        );
       } catch (err) {
         log(`post-cap handled latch update failed for ${owner}/${repo}#${pr.number}: ${errorMessage(err)}`);
       }
@@ -2986,18 +2981,20 @@ export async function implementFollowUp(
   const recordAttempt = async (headSha: string) => {
     const uniqueComments = [...new Set(handledCommentIds)];
     const uniqueReviews = [...new Set(handledReviewIds)];
-    await writeFollowUpLatch(latches, latchKey, {
-      prNumber: pr.number,
-      round: hasFeedback ? state.round + 1 : state.round,
-      lastHeadSha: headSha,
-      handledCommentIds: uniqueComments,
-      handledReviewIds: uniqueReviews,
-      handledReviewFindings: uniqueReviewFindings(handledReviewFindings),
-      updatedAt: now().toISOString(),
-      ...(state.suggestionHold ? { suggestionHold: state.suggestionHold } : {}),
-      ...(latestPrClosing ? { prClosing: latestPrClosing } : {}),
-      ...(state.answerGrant ? { answerGrant: state.answerGrant } : {}),
-    });
+    await writeFollowUpLatch(
+      latches,
+      latchKey,
+      buildAttemptLatchPayload(state, {
+        prNumber: pr.number,
+        headSha,
+        handledCommentIds: uniqueComments,
+        handledReviewIds: uniqueReviews,
+        handledReviewFindings: uniqueReviewFindings(handledReviewFindings),
+        hasFeedback,
+        updatedAt: now().toISOString(),
+        prClosing: latestPrClosing,
+      })
+    );
     if (currentFingerprint) {
       await appendStuckLatchFingerprint(latches, latchKey, currentFingerprint, now);
     }
@@ -3021,18 +3018,7 @@ export async function implementFollowUp(
   const persistPrClosingRecord = async (record: PersistedPrClosing): Promise<void> => {
     try {
       const current = await readFollowUpLatch(latches, latchKey);
-      await writeFollowUpLatch(latches, latchKey, {
-        prNumber: pr.number,
-        round: current.round,
-        lastHeadSha: current.lastHeadSha,
-        handledCommentIds: current.handledCommentIds,
-        handledReviewIds: current.handledReviewIds,
-        handledReviewFindings: current.handledReviewFindings,
-        updatedAt: now().toISOString(),
-        ...(current.suggestionHold ? { suggestionHold: current.suggestionHold } : {}),
-        ...(current.answerGrant ? { answerGrant: current.answerGrant } : {}),
-        prClosing: record,
-      });
+      await writeFollowUpLatch(latches, latchKey, buildPrClosingLatch(current, record, now().toISOString(), pr.number));
     } catch {
       // Best-effort: the body update already landed.
     }
@@ -4227,18 +4213,20 @@ export async function implementFollowUp(
             })
           ).catch(() => undefined);
         }
-        await writeFollowUpLatch(latches, latchKey, {
-          prNumber: pr.number,
-          round: hasFeedback ? state.round + 1 : state.round,
-          lastHeadSha: pr.head.sha,
-          handledCommentIds: state.handledCommentIds,
-          handledReviewIds: state.handledReviewIds,
-          handledReviewFindings: state.handledReviewFindings,
-          updatedAt: now().toISOString(),
-          ...(state.suggestionHold ? { suggestionHold: state.suggestionHold } : {}),
-          ...((latestPrClosing ?? state.prClosing) ? { prClosing: (latestPrClosing ?? state.prClosing)! } : {}),
-          ...(state.answerGrant ? { answerGrant: state.answerGrant } : {}),
-        }).catch(() => undefined);
+        await writeFollowUpLatch(
+          latches,
+          latchKey,
+          buildAttemptLatchPayload(state, {
+            prNumber: pr.number,
+            headSha: pr.head.sha,
+            handledCommentIds: state.handledCommentIds,
+            handledReviewIds: state.handledReviewIds,
+            handledReviewFindings: state.handledReviewFindings,
+            hasFeedback,
+            updatedAt: now().toISOString(),
+            prClosing: latestPrClosing ?? state.prClosing,
+          })
+        ).catch(() => undefined);
         // Intentionally no persistCi(): an unsuccessful attempt must not
         // consume the outstanding CI-fix work. Only recordAttempt() on a
         // pushed fix or successful no-change disposition marks CI handled.

@@ -6,6 +6,7 @@ import {
   parseReviewedCommitSha,
   readFollowUpLatch,
 } from "./followup.ts";
+import { buildPostCapHandledLatch, preservedFollowUpExtras } from "./followup_latch.ts";
 import { isJumiWorkerBody, loginInList } from "./followup_webhook.ts";
 import { isEligibleWorkerPR, resolveWorkerPullRequest } from "./gitea_issues.ts";
 import { senderCanSteer } from "./permissions.ts";
@@ -326,23 +327,8 @@ export async function tryAnswerRoundUnderLatch(deps: AnswerGateDeps): Promise<An
       }
       try {
         const current = await readFollowUpLatch(skipLatches, key);
-        const handledCommentIds = [...current.handledCommentIds];
-        const handledReviewIds = [...current.handledReviewIds];
-        if (commentId !== undefined && !handledCommentIds.includes(commentId)) handledCommentIds.push(commentId);
-        if (reviewId !== undefined && !handledReviewIds.includes(reviewId)) handledReviewIds.push(reviewId);
         await fencedLatches.put(key, {
-          followup: {
-            prNumber: pr.number,
-            round: current.round,
-            lastHeadSha: current.lastHeadSha,
-            handledCommentIds,
-            handledReviewIds,
-            handledReviewFindings: current.handledReviewFindings,
-            updatedAt: new Date().toISOString(),
-            ...(current.suggestionHold ? { suggestionHold: current.suggestionHold } : {}),
-            ...(current.prClosing ? { prClosing: current.prClosing } : {}),
-            ...(current.answerGrant ? { answerGrant: current.answerGrant } : {}),
-          },
+          followup: buildPostCapHandledLatch(current, { commentId, reviewId }, new Date().toISOString(), pr.number),
         });
       } catch (err) {
         logger(
@@ -448,8 +434,7 @@ export async function tryAnswerRoundUnderLatch(deps: AnswerGateDeps): Promise<An
           handledReviewIds: current.handledReviewIds,
           handledReviewFindings: current.handledReviewFindings,
           updatedAt: new Date().toISOString(),
-          ...(current.suggestionHold ? { suggestionHold: current.suggestionHold } : {}),
-          ...(current.prClosing ? { prClosing: current.prClosing } : {}),
+          ...preservedFollowUpExtras(current),
           answerGrant: { kind, id, jobId: deps.rowId },
         },
       });

@@ -1,9 +1,12 @@
 import { describe, expect, test } from "bun:test";
+import { tryAnswerRoundUnderLatch } from "../src/answer_round_gate.ts";
+import { readFollowUpLatch, writeFollowUpLatch } from "../src/followup.ts";
+import { buildAttemptLatchPayload, buildPostCapHandledLatch, buildPrClosingLatch } from "../src/followup_latch.ts";
 import { MemoryReviewJobStore } from "../src/review_jobs.ts";
 import { processWorkerTick } from "../src/worker.ts";
 
 import { makeIssueApi } from "./fakes/forge.ts";
-import { makeComment, makeIssueJob, makePR, makeRepo, makeUser } from "./fixtures.ts";
+import { makeComment, makeIssueJob, makePR, makeRepo, makeUser, makeWorkerConfig } from "./fixtures.ts";
 import { withWorkspace } from "./harness/temp.ts";
 
 const HEADSHA = "headsha";
@@ -627,6 +630,29 @@ describe("answer round under round-cap latch", () => {
       await setupLatches(store);
       const first = await tickOnce({ api, job: baseJob({ delivery: "d1" }), store });
       expect(first.followUp).toBe(1);
+      // Drive the admitted round through the real latch transition (what
+      // recordAttempt persists on a push): bump the round, mark the trigger
+      // handled, and preserve the grant through the production builder. A
+      // regression that drops the grant would admit the distinct wake below.
+      const key = { owner: "kirmanak", repo: "demo", issueNumber: 12 };
+      const admitted = await readFollowUpLatch(store.skipLatches, key);
+      expect(admitted.answerGrant).toMatchObject({ kind: "comment", id: 101 });
+      await writeFollowUpLatch(
+        store.skipLatches,
+        key,
+        buildAttemptLatchPayload(admitted, {
+          prNumber: admitted.prNumber,
+          headSha: HEADSHA,
+          handledCommentIds: [...admitted.handledCommentIds, 101],
+          handledReviewIds: admitted.handledReviewIds,
+          handledReviewFindings: admitted.handledReviewFindings,
+          hasFeedback: true,
+          updatedAt: new Date().toISOString(),
+          prClosing: admitted.prClosing,
+        })
+      );
+      const afterPush = await readFollowUpLatch(store.skipLatches, key);
+      expect(afterPush.answerGrant).toMatchObject({ kind: "comment", id: 101 });
       const other = makeComment({ id: 102, body: "another", user: makeUser({ login: "alice" }) });
       const api2 = apiFor({ comments: [other], reviews: [{ id: 900, body: jumiReviewBody(), user: "jumi" }] });
       (api2 as { posted: { body: string }[] }).posted = (api as { posted: { body: string }[] }).posted;
@@ -648,6 +674,159 @@ describe("answer round under round-cap latch", () => {
         () => undefined
       );
       expect(followUp).toBe(0);
+      // No second grant recorded and no notice posted after the grant.
+      const final = await readFollowUpLatch(store.skipLatches, key);
+      expect(final.answerGrant).toMatchObject({ kind: "comment", id: 101 });
+      expect((api2 as { posted: { body: string }[] }).posted.filter((p) => p.body.includes("did not act")).length).toBe(
+        0
+      );
+    });
+  });
+
+  test("grant-preserving writes keep answerGrant across attempt, failure and closing shapes", async () => {
+    await withWorkspace(async () => {
+      const store = new MemoryReviewJobStore();
+      const key = { owner: "kirmanak", repo: "demo", issueNumber: 12 };
+      // Seed through the production write path, as the answer gate records it.
+      await writeFollowUpLatch(store.skipLatches, key, {
+        prNumber: 19,
+        round: 3,
+        lastHeadSha: HEADSHA,
+        handledCommentIds: [],
+        handledReviewIds: [],
+        handledReviewFindings: [],
+        updatedAt: "2026-09-11T00:00:00Z",
+        suggestionHold: { count: 1 },
+        answerGrant: { kind: "comment", id: 101, jobId: 111 },
+      });
+      // recordAttempt shape: bump the round, mark the trigger handled, keep extras.
+      const seeded = await readFollowUpLatch(store.skipLatches, key);
+      await writeFollowUpLatch(
+        store.skipLatches,
+        key,
+        buildAttemptLatchPayload(seeded, {
+          prNumber: 19,
+          headSha: HEADSHA,
+          handledCommentIds: [101],
+          handledReviewIds: [],
+          handledReviewFindings: seeded.handledReviewFindings,
+          hasFeedback: true,
+          updatedAt: new Date().toISOString(),
+          prClosing: undefined,
+        })
+      );
+      const afterAttempt = await readFollowUpLatch(store.skipLatches, key);
+      expect(afterAttempt.round).toBe(4);
+      expect(afterAttempt.handledCommentIds).toEqual([101]);
+      expect(afterAttempt.answerGrant).toEqual({ kind: "comment", id: 101, jobId: 111 });
+      expect(afterAttempt.suggestionHold).toEqual({ count: 1 });
+      // Failure-catch shape: same preservation without marking the trigger handled.
+      await writeFollowUpLatch(
+        store.skipLatches,
+        key,
+        buildAttemptLatchPayload(afterAttempt, {
+          prNumber: 19,
+          headSha: HEADSHA,
+          handledCommentIds: afterAttempt.handledCommentIds,
+          handledReviewIds: afterAttempt.handledReviewIds,
+          handledReviewFindings: afterAttempt.handledReviewFindings,
+          hasFeedback: true,
+          updatedAt: new Date().toISOString(),
+          prClosing: afterAttempt.prClosing,
+        })
+      );
+      const afterFailure = await readFollowUpLatch(store.skipLatches, key);
+      expect(afterFailure.answerGrant).toEqual({ kind: "comment", id: 101, jobId: 111 });
+      expect(afterFailure.suggestionHold).toEqual({ count: 1 });
+      // persistPrClosingRecord shape: sets the closing record, keeps the grant.
+      const closing = { prNumber: 19, decision: "fixes" as const, regionSha256: "a".repeat(64) };
+      const beforeClosing = await readFollowUpLatch(store.skipLatches, key);
+      await writeFollowUpLatch(
+        store.skipLatches,
+        key,
+        buildPrClosingLatch(beforeClosing, closing, new Date().toISOString(), 19)
+      );
+      const afterClosing = await readFollowUpLatch(store.skipLatches, key);
+      expect(afterClosing.answerGrant).toEqual({ kind: "comment", id: 101, jobId: 111 });
+      expect(afterClosing.suggestionHold).toEqual({ count: 1 });
+      expect(afterClosing.prClosing).toEqual(closing);
+      // Post-cap handled shape: records the refused trigger without bumping
+      // the round and without clearing the grant.
+      const afterHandled = buildPostCapHandledLatch(afterClosing, { commentId: 102 }, afterClosing.updatedAt, 19);
+      expect(afterHandled.round).toBe(afterClosing.round);
+      expect(afterHandled.handledCommentIds).toEqual(expect.arrayContaining([101, 102]));
+      expect(afterHandled.answerGrant).toEqual({ kind: "comment", id: 101, jobId: 111 });
+    });
+  });
+
+  test("failed attempt keeps grant: same-job retry continues, distinct delivery gets no second grant", async () => {
+    await withWorkspace(async () => {
+      const human = makeComment({ id: 101, body: "answer", user: makeUser({ login: "alice" }) });
+      const other = makeComment({ id: 102, body: "another", user: makeUser({ login: "alice" }) });
+      const api = apiFor({
+        comments: [human, other],
+        reviews: [{ id: 900, body: jumiReviewBody(), user: "jumi" }],
+      });
+      const store = new MemoryReviewJobStore();
+      await setupLatches(store);
+      const config = makeWorkerConfig({ trustedSenderLogins: ["alice"] } as never);
+      const key = { owner: "kirmanak", repo: "demo", issueNumber: 12 };
+      const gateFor = (trigger: { event: string; commentId?: number; sender: string }, rowId: number) =>
+        tryAnswerRoundUnderLatch({
+          api: api as never,
+          job: baseJob({ delivery: `d-${rowId}`, trigger } as never) as never,
+          rowKind: "follow-up",
+          rowId,
+          store,
+          skipLatches: store.skipLatches,
+          fencedLatches: store.skipLatches,
+          latchReason: "stuck: too many follow-up rounds",
+          botUsername: config.botUsername,
+          trustedSenderLogins: config.trustedSenderLogins,
+          followupIgnoreLogins: config.followupIgnoreLogins,
+          maxFollowupRounds: config.maxFollowupRounds,
+          maxConflictRounds: config.maxConflictRounds,
+          defaultBranch: "main",
+          home: config.home,
+          isPi: false,
+          logger: () => undefined,
+        });
+      const first = await gateFor({ event: "issue_comment", commentId: 101, sender: "alice" }, 111);
+      expect(first.decision).toBe("admit");
+      // Failed attempt: the failure-catch latch write bumps the round without
+      // marking the trigger handled, preserving the grant via production code.
+      const admitted = await readFollowUpLatch(store.skipLatches, key);
+      expect(admitted.answerGrant).toMatchObject({ kind: "comment", id: 101, jobId: 111 });
+      await writeFollowUpLatch(
+        store.skipLatches,
+        key,
+        buildAttemptLatchPayload(admitted, {
+          prNumber: admitted.prNumber,
+          headSha: admitted.lastHeadSha,
+          handledCommentIds: admitted.handledCommentIds,
+          handledReviewIds: admitted.handledReviewIds,
+          handledReviewFindings: admitted.handledReviewFindings,
+          hasFeedback: true,
+          updatedAt: new Date().toISOString(),
+          prClosing: admitted.prClosing,
+        })
+      );
+      const afterFailure = await readFollowUpLatch(store.skipLatches, key);
+      expect(afterFailure.answerGrant).toMatchObject({ kind: "comment", id: 101, jobId: 111 });
+      // Same-job retry revalidates and continues the same logical grant.
+      const retry = await gateFor({ event: "issue_comment", commentId: 101, sender: "alice" }, 111);
+      expect(retry.decision).toBe("admit");
+      // A redelivered trigger as a different delivery gets no second grant.
+      const redelivered = await gateFor({ event: "issue_comment", commentId: 101, sender: "alice" }, 222);
+      expect(redelivered.decision).toBe("silent");
+      // A distinct trigger after the grant gets no second grant either.
+      const distinct = await gateFor({ event: "issue_comment", commentId: 102, sender: "alice" }, 333);
+      expect(distinct.decision).toBe("silent");
+      const final = await readFollowUpLatch(store.skipLatches, key);
+      expect(final.answerGrant).toMatchObject({ kind: "comment", id: 101, jobId: 111 });
+      expect((api as { posted: { body: string }[] }).posted.filter((p) => p.body.includes("did not act")).length).toBe(
+        0
+      );
     });
   });
 
