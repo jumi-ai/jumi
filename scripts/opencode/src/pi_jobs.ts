@@ -58,7 +58,9 @@ import {
   abandonPiWorkerTerminalProvenance,
   collectPiWorkerProvenance,
   confirmPiWorkerHeadProvenance,
+  isStreamInterruptedHopResult,
   type PiProvenanceOpts,
+  resetPiHopWorktreeForCleanHop,
   snapshotPiHopWorktree,
   startPiWorkerProvenanceSession,
 } from "./pi_jobs_provenance.ts";
@@ -1352,7 +1354,12 @@ export async function runPiWorkerJob(
     return { status: "skipped", reason };
   }
 
-  const store = new WorkerResultStore();
+  let store = new WorkerResultStore();
+  // Scoped clean-hop worker store: only after the 2xx stream stop does the
+  // terminal route get a fresh store, so the interrupted route's partial
+  // structured result never leaks into the successful release. Other hops
+  // share this store (quota handoff builds on retained work), and a fresh
+  // checkout retry starts with a fresh store.
   const lease = {
     isLeaseHeld: async () => true,
     isCancelled: async () => opts.abortSignal?.aborted ?? false,
@@ -1648,6 +1655,8 @@ export async function runPiWorkerJob(
     const piProvenance = await startPiWorkerProvenanceSession(opts, release, log);
     const piProvenanceOpts = piProvenance.opts;
     const piHopSnapshots = piProvenance.snapshots;
+    const workerRouteStores = new Map<string, WorkerResultStore>();
+    let prevHopResult: PiAdapterResult | undefined;
     const hop = await runPiHop({
       routes: piWorkerRoutes.length === 1 ? [piWorkerRoutes[0]!] : [piWorkerRoutes[0]!, piWorkerRoutes[1]!],
       catalog: opts.deployment.catalog,
@@ -1657,13 +1666,29 @@ export async function runPiWorkerJob(
       role,
       lease,
       invoke: async (route, ctx) => {
+        // Clean hop only after the 2xx stream stop; other hops retain the checkout.
+        const needsCleanHop = ctx.attemptIndex > 0 && isStreamInterruptedHopResult(prevHopResult);
+        if (needsCleanHop) {
+          resetPiHopWorktreeForCleanHop(
+            piHopSnapshots,
+            workdir,
+            {
+              ...process.env,
+              ...(release?.env ?? {}),
+            } as Record<string, string>,
+            seamWorkdir
+          );
+        }
+        // Fresh store only after the stream stop; other hops share the parent store.
+        const routeStore = needsCleanHop ? new WorkerResultStore() : store;
+        if (needsCleanHop) workerRouteStores.set(ctx.sessionId, routeStore);
         const piBefore = await snapshotPiHopWorktree(workdir, seamWorkdir);
         let piResult: PiAdapterResult;
         try {
           const deps = await depsForRoute(route, ctx.sessionId, opts.seams);
           const invoked = await invokePiWorkerWithVerify({
             workdir,
-            store,
+            store: routeStore,
             intent,
             kind: opts.kind,
             workerPrompt,
@@ -1684,6 +1709,7 @@ export async function runPiWorkerJob(
           if (invoked.verifyNote !== undefined) piVerifyNote = invoked.verifyNote;
           if (invoked.quotaSkip !== undefined) piVerifyQuotaSkip = invoked.quotaSkip;
           piResult = invoked.adapterResult;
+          prevHopResult = piResult;
           return piResult;
         } finally {
           const piAfter = await snapshotPiHopWorktree(workdir, seamWorkdir);
@@ -1699,6 +1725,15 @@ export async function runPiWorkerJob(
         role,
         outcome: hop.status === "refused" ? "denied" : "provider-failure",
       });
+    // Only a clean hop's terminal route supplies the release: the
+    // interrupted route's store never leaks into the successful publish.
+    // Other hops share the parent store, so nothing swaps here.
+    if (hop.status === "ok" && hop.route && workerRouteStores.size > 0) {
+      const terminalAttempt =
+        [...hop.attempts].reverse().find((attempt) => attempt.route === hop.route!.name) ?? hop.attempts.at(-1);
+      const terminalStore = terminalAttempt ? workerRouteStores.get(terminalAttempt.sessionId) : undefined;
+      if (terminalStore) store = terminalStore;
+    }
     if (hop.status !== "ok" || !hop.route) {
       const reason =
         hop.status === "refused"
