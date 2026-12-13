@@ -133,6 +133,12 @@ interface MergeThrowRecord {
   errorHash?: string;
 }
 
+export interface MergeDefaultFailedMarker {
+  prNumber: number;
+  headSha: string;
+  baseSha: string;
+}
+
 export interface ConflictState {
   prNumber: number;
   round: number;
@@ -140,6 +146,8 @@ export interface ConflictState {
   lastBaseSha: string;
   updatedAt: string;
   mergeThrow?: MergeThrowRecord;
+  /** Positive evidence the bare merge-default latch came from a genuine failed default merge. */
+  mergeDefaultFailed?: MergeDefaultFailedMarker;
 }
 
 type MergeDefaultStatus = "up-to-date" | "merged" | "stuck" | "conflicted";
@@ -245,7 +253,7 @@ function emptyConflictState(): ConflictState {
 
 function parseConflictState(parsed: unknown): ConflictState {
   if (!parsed || typeof parsed !== "object") return emptyConflictState();
-  const state = parsed as ConflictState & { mergeThrow?: unknown };
+  const state = parsed as ConflictState & { mergeThrow?: unknown; mergeDefaultFailed?: unknown };
   const base: ConflictState = {
     prNumber: typeof state.prNumber === "number" ? state.prNumber : 0,
     round: typeof state.round === "number" ? state.round : 0,
@@ -260,6 +268,21 @@ function parseConflictState(parsed: unknown): ConflictState {
       const record: MergeThrowRecord = { headSha: rec.headSha, baseSha: rec.baseSha };
       if (typeof rec.errorHash === "string" && rec.errorHash) record.errorHash = rec.errorHash;
       base.mergeThrow = record;
+    }
+  }
+  const rawFailed = state.mergeDefaultFailed;
+  if (rawFailed && typeof rawFailed === "object") {
+    const rec = rawFailed as { prNumber?: unknown; headSha?: unknown; baseSha?: unknown };
+    if (
+      typeof rec.prNumber === "number" &&
+      Number.isInteger(rec.prNumber) &&
+      rec.prNumber > 0 &&
+      typeof rec.headSha === "string" &&
+      rec.headSha &&
+      typeof rec.baseSha === "string" &&
+      rec.baseSha
+    ) {
+      base.mergeDefaultFailed = { prNumber: rec.prNumber, headSha: rec.headSha, baseSha: rec.baseSha };
     }
   }
   return base;
@@ -336,7 +359,19 @@ export function conflictStateWithoutMergeThrow(
     lastHeadSha: current.lastHeadSha,
     lastBaseSha: current.lastBaseSha,
     updatedAt: (opts.now ?? (() => new Date()))().toISOString(),
+    ...(current.mergeDefaultFailed ? { mergeDefaultFailed: { ...current.mergeDefaultFailed } } : {}),
   };
+}
+
+/** Validated genuine-failure marker, or undefined when the cell carries none. */
+export function parseMergeDefaultFailedMarker(value: unknown): MergeDefaultFailedMarker | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const rec = value as { prNumber?: unknown; headSha?: unknown; baseSha?: unknown };
+  if (typeof rec.prNumber !== "number" || !Number.isInteger(rec.prNumber) || rec.prNumber <= 0) return undefined;
+  if (typeof rec.headSha !== "string" || !rec.headSha || typeof rec.baseSha !== "string" || !rec.baseSha) {
+    return undefined;
+  }
+  return { prNumber: rec.prNumber, headSha: rec.headSha, baseSha: rec.baseSha };
 }
 
 export async function readConflictState(path: string): Promise<ConflictState> {
@@ -1288,6 +1323,7 @@ export async function implementConflict(opts: ImplementOptions): Promise<Conflic
       lastHeadSha: headSha,
       lastBaseSha: baseSha,
       updatedAt: now().toISOString(),
+      mergeDefaultFailed: { prNumber: pr.number, headSha, baseSha },
     });
   };
 
