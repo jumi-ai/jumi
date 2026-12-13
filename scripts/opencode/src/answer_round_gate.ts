@@ -14,7 +14,7 @@ import { decide } from "./pr_decision.ts";
 import { buildFollowUpSnapshot } from "./pr_snapshot.ts";
 import { quotaStuckReasonForText } from "./quota.ts";
 import type { ReviewJobStore } from "./review_jobs.ts";
-import type { SkipLatchKey, SkipLatchStore } from "./skip_latches.ts";
+import { LatchFenceRejected, LatchFenceUnsupported, type SkipLatchKey, type SkipLatchStore } from "./skip_latches.ts";
 import { TOO_MANY_FOLLOWUP_ROUNDS_REASON } from "./skip_why_texts.ts";
 import { isQuotaStuck, readStuckLatch } from "./stuck.ts";
 import type { IssueJob } from "./types.ts";
@@ -94,6 +94,10 @@ function isGrantConsumed(latch: AnswerGrantLatch): boolean {
   return grant.kind === "comment"
     ? latch.handledCommentIds.includes(grant.id)
     : latch.handledReviewIds.includes(grant.id);
+}
+
+function isLatchFenceError(err: unknown): boolean {
+  return err instanceof LatchFenceRejected || err instanceof LatchFenceUnsupported;
 }
 
 function grantMatchesTrigger(
@@ -370,6 +374,10 @@ export async function tryAnswerRoundUnderLatch(deps: AnswerGateDeps): Promise<An
           followup: buildPostCapHandledLatch(current, { commentId, reviewId }, new Date().toISOString(), pr.number),
         });
       } catch (err) {
+        // A fenced handled write rejected by a generation bump or an
+        // unsupported store must settle through the authoritative fence
+        // path, not as a silent skip: rethrow so the recorded flag wins.
+        if (isLatchFenceError(err)) throw err;
         logger(
           `post-cap handled latch update failed for ${job.owner}/${job.repo}#${pr.number}: ${errorMessage(err as Error)}`
         );
@@ -489,7 +497,11 @@ export async function tryAnswerRoundUnderLatch(deps: AnswerGateDeps): Promise<An
           },
         });
       }
-    } catch {
+    } catch (err) {
+      // A fenced grant write rejected by a generation bump or an
+      // unsupported store must settle through the authoritative fence
+      // path, not as a silent skip: rethrow so the recorded flag wins.
+      if (isLatchFenceError(err)) throw err;
       return { decision: "silent" };
     }
     try {
@@ -509,6 +521,9 @@ export async function tryAnswerRoundUnderLatch(deps: AnswerGateDeps): Promise<An
     logger(`answer round past cap for ${job.owner}/${job.repo}#${pr.number} ${idLabel}`);
     return { decision: "admit" };
   } catch (err) {
+    // The recorded fence flag (not the runner return) is authoritative:
+    // never convert a fence rejection into a decline/silent outcome here.
+    if (isLatchFenceError(err)) throw err;
     logger(`answer gate failed for ${job.owner}/${job.repo}#${job.issueNumber}: ${errorMessage(err as Error)}`);
     return { decision: "decline" };
   }

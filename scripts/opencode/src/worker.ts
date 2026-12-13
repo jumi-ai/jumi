@@ -997,138 +997,29 @@ export async function processWorkerTick(
     // no longer needed (genuine marker + clean git proof + fenced clear).
     // A stored round-cap latch stays a hard stop unless the #928 answer
     // decision explicitly grants one answer round (legacy harness only).
-    const latched = parseSkipWhy(latch.skipReason);
-    if (latched.latches && !(job.mode === "conflict" && latched.why === "round-cap")) {
-      const { fencedSkipLatchesForWorkerJob } = await import("./worker_latch_fence.ts");
-      const { payloadGenerationOf: payloadGen } = await import("./followup_wake_causes.ts");
-      const fencedForLatch = fencedSkipLatchesForWorkerJob({
-        skipLatches: store.skipLatches,
-        jobId: rowId,
+    // The recorded fence flag (not the gate return) is authoritative: the
+    // gate settles generation-bump/stale-lease rejections through
+    // `settleWorkerLatchFenceFailure`, never as a silent latch skip.
+    {
+      const { handleWorkerSkipLatchGate } = await import("./worker_latch_skip.ts");
+      const gated = await handleWorkerSkipLatchGate({
+        store,
+        api,
+        config,
+        effectiveConfig,
+        extras,
+        row,
+        rowId,
         leasedBy,
-        generation: payloadGen(row.payload),
+        job,
+        latch,
         abort,
-        record: (failure) => {
-          if (!latchFenceFailure) latchFenceFailure = failure;
-        },
+        logger,
+        stopHeartbeat,
+        settleObservedCancel,
+        recordModelReached,
       });
-      let recoveredFollowUp = false;
-      if (latch.skipReason === MERGE_DEFAULT_STUCK_TEXT) {
-        const { handleMergeDefaultLatchGate } = await import("./merge_default_recovery.ts");
-        const action = await handleMergeDefaultLatchGate({
-          store,
-          api: api as never,
-          job,
-          row,
-          rowId,
-          leasedBy,
-          latch,
-          config: {
-            home: effectiveConfig.home,
-            giteaUrl: effectiveConfig.giteaUrl,
-            giteaToken: effectiveConfig.giteaToken,
-            botUsername: effectiveConfig.botUsername,
-            trustedSenderLogins: effectiveConfig.trustedSenderLogins,
-            followupIgnoreLogins: effectiveConfig.followupIgnoreLogins,
-            forge: effectiveConfig.forge,
-          },
-          effectiveForge: effectiveConfig.forge,
-          logger,
-          abortSignal: abort.signal,
-          ...(extras.mergeDefaultRecoveryProbe ? { probe: extras.mergeDefaultRecoveryProbe } : {}),
-          stopHeartbeat,
-          settleObservedCancel,
-          issueJobKey,
-        });
-        if (action === "settled") return "processed";
-        if (action === "recovered-followup") recoveredFollowUp = true;
-      }
-      let admitted = false;
-      let silentHandled = false;
-      if (
-        !recoveredFollowUp &&
-        latched.why === "round-cap" &&
-        (config.harnessMode ?? "legacy") === "legacy" &&
-        job.mode === "follow-up" &&
-        row.kind === "follow-up"
-      ) {
-        try {
-          const { tryAnswerRoundUnderLatch } = await import("./answer_round_gate.ts");
-          const gate = await tryAnswerRoundUnderLatch({
-            api: api as never,
-            job,
-            rowKind: row.kind,
-            rowId,
-            store,
-            skipLatches: store.skipLatches,
-            fencedLatches: fencedForLatch,
-            latchReason: latch.skipReason ?? "",
-            botUsername: effectiveConfig.botUsername,
-            trustedSenderLogins: effectiveConfig.trustedSenderLogins,
-            followupIgnoreLogins: effectiveConfig.followupIgnoreLogins,
-            maxFollowupRounds: effectiveConfig.maxFollowupRounds,
-            maxConflictRounds: effectiveConfig.maxConflictRounds,
-            defaultBranch: job.defaultBranch ?? "",
-            home: effectiveConfig.home,
-            isPi: false,
-            logger,
-          });
-          if (gate.decision === "admit") {
-            logger(`${issueJobKey(job)} answer round admitted past round-cap latch`);
-            admitted = true;
-          } else if (gate.decision === "refused" || gate.decision === "silent") {
-            silentHandled = true;
-          }
-        } catch (err) {
-          logger(`answer gate failed for ${issueJobKey(job)}: ${errorMessage(err)}`);
-        }
-      }
-      if (!admitted && !recoveredFollowUp) {
-        if (!silentHandled) {
-          try {
-            const { maybePostLatchedSkipNotice } = await import("./latched_skip_notice.ts");
-            await maybePostLatchedSkipNotice({
-              api: api as never,
-              job,
-              latchReason: latch.skipReason ?? "",
-              skipLatches: fencedForLatch,
-              botUsername: effectiveConfig.botUsername,
-              trustedSenderLogins: effectiveConfig.trustedSenderLogins,
-              followupIgnoreLogins: effectiveConfig.followupIgnoreLogins,
-              forgeKind: effectiveConfig.forge,
-              log: logger,
-            });
-          } catch (err) {
-            logger(`latched skip notice failed for ${issueJobKey(job)}: ${errorMessage(err)}`);
-          }
-        }
-        const published = await store.markPublished(row.id, leasedBy, {
-          state: "skipped",
-          reason: latch.skipReason ?? undefined,
-        });
-        if (published.cancelled) {
-          try {
-            await cancelIssueWork({
-              api,
-              owner: job.owner,
-              repo: job.repo,
-              issueNumber: job.issueNumber,
-              botUsername: config.botUsername,
-              home: config.home,
-              killPid: () => undefined,
-            });
-          } catch (err) {
-            logger(`cancel cleanup failed ${issueJobKey(job)}: ${errorMessage(err)}`);
-          }
-          logger(`${issueJobKey(job)} cancelled`);
-          await abandonWorkerProvenance(store, row.id, "skip latch cancelled without push");
-          return "processed";
-        }
-        recordJobCompleted(row.kind, "skipped");
-        logger(`${issueJobKey(job)} skipped: ${latch.skipReason}`);
-        await rememberSitBestEffort(store.sits, job.owner, job.repo, job.issueNumber, latch.skipReason, logger);
-        await abandonWorkerProvenance(store, row.id, latch.skipReason ?? "skip latch without push");
-        return "processed";
-      }
+      if (gated === "processed") return "processed";
     }
     // Cancel that landed between the lease and the first heartbeat: settle
     // without starting a child at all.
