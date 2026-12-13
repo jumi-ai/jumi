@@ -14,7 +14,7 @@ import {
   shouldSuppressBoardSit,
 } from "./board_maintainer_waits.ts";
 import { BOARD_MCP_KICK_ACTOR, BOARD_MCP_PATH, handleBoardMcp } from "./board_mcp.ts";
-import { isBoardCandidateClosed } from "./board_recovery_closure.ts";
+import { isBoardCandidateClosed, repairRecoveryBoardSnapshot } from "./board_recovery_closure.ts";
 import {
   BOARD_BULK_PATH,
   BULK_CATALOG_SUFFIX,
@@ -99,6 +99,7 @@ const PEER_KICK_MAX_BYTES = PEER_BOARD_MAX_BYTES;
 
 const BOARD_API_PATH = "/api/board";
 const BOARD_KICK_PATH = "/api/board/kick";
+const BOARD_RECOVERY_REPAIR_PATH = "/api/board/repair-recovery";
 const BOARD_PAGE_PATHS = new Set(["/", "/board"]);
 
 /** Ingress injects one of these; the webhook secret is never a substitute.
@@ -1256,6 +1257,7 @@ export interface BoardPullForge {
     repo: string,
     index: number
   ): Promise<{ state: string; merged: boolean; head?: { sha: string } }>;
+  getIssue?(owner: string, repo: string, index: number): Promise<{ number?: unknown; state?: unknown }>;
   closePullRequest(owner: string, repo: string, index: number): Promise<unknown>;
   reopenPullRequest(owner: string, repo: string, index: number): Promise<unknown>;
   /**
@@ -2471,6 +2473,16 @@ export function createBoardFetchHandler(deps: BoardHandlerDeps) {
         headerKey: bulkKey,
       });
     }
+    if (pathname === BOARD_RECOVERY_REPAIR_PATH) {
+      const repairActor = homelab ? (boardUsername(request) ?? "") : "";
+      if (homelab ? repairActor === "" : !hasBearerAuth(request, peerToken))
+        return json(401, { error: homelab ? "missing edge identity" : "missing bearer" });
+      return handleRecoveryRepair(request, deps.store, logger, deps.forgeApi, {
+        actor: repairActor,
+        localForge,
+        scope: deps.scope,
+      });
+    }
     // Device login for one homelab ordinal (Grok and Codex). Not a kick:
     // distinct paths, fixed per-provider invocation, confirm names the
     // ordinal and the provider. The peer (isolated GitHub factory) has no
@@ -2618,6 +2630,44 @@ export function createBoardFetchHandler(deps: BoardHandlerDeps) {
     }
     return json(404, { error: "not found" });
   };
+}
+
+/** Request-only recovery repair of local sitting/needs_kick cards. Visibility-only: no jobs, no kick history. */
+async function handleRecoveryRepair(
+  request: Request,
+  store: ReviewJobStore,
+  logger: (m: string) => void,
+  forgeApi: BoardPullForge | undefined,
+  opts: { actor: string; localForge: string; scope?: BoardRepoScope | null }
+): Promise<Response> {
+  if (request.method !== "POST") return json(405, { error: "method not allowed" });
+  if (request.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !== "application/json")
+    return json(400, { error: "invalid repair payload" });
+  if (!isAllowedBoardOrigin(request)) return json(403, { error: "forbidden" });
+  if (!forgeApi) {
+    logger(`recovery repair unavailable actor=${opts.actor} forge=${opts.localForge}: forge unavailable`);
+    return json(503, { error: "forge unavailable" });
+  }
+  const groups = await buildBoardGroups(store, opts.localForge, opts.scope ?? null).catch((err) => {
+    logger(`recovery repair unavailable actor=${opts.actor}: ${err instanceof Error ? err.message : String(err)}`);
+    return undefined;
+  });
+  if (!groups) return json(503, { error: "queue unavailable" });
+  try {
+    const result = await repairRecoveryBoardSnapshot({
+      sits: store.sits,
+      forge: forgeApi,
+      snapshot: { sitting: groups.sitting, needs_kick: groups.needs_kick },
+      localForge: opts.localForge,
+    });
+    logger(
+      `recovery repair actor=${opts.actor} forge=${opts.localForge} checked=${result.checked} suppressed=${result.suppressed} skipped=${result.skipped}`
+    );
+    return json(200, { ok: true, forge: opts.localForge, ...result });
+  } catch (err) {
+    logger(`recovery repair unavailable actor=${opts.actor}: ${err instanceof Error ? err.message : String(err)}`);
+    return json(503, { error: "queue unavailable" });
+  }
 }
 
 async function handleKick(
