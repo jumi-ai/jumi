@@ -135,6 +135,7 @@ import {
   withPiVerifyDescription,
 } from "./pi_verify_job.ts";
 import type { PiWorkerIntent } from "./pi_worker.ts";
+import { loadPiWorkerReviewRulesForJob } from "./pi_worker_review_rules.ts";
 import type { IssueApi, Pull, ReviewApi } from "./ports.ts";
 import type { ProvenanceStore } from "./provenance.ts";
 import { decideQuotaRetry, type QuotaWaitDecision, QuotaWaitError } from "./quota.ts";
@@ -1544,10 +1545,27 @@ export async function runPiWorkerJob(
     seamWorkdir,
     log,
   });
+  // Worker review rules (jumi#1252): the legacy base-branch REVIEW.md block
+  // for admitted implement and ordinary model-driven follow-up, in the
+  // existing first session alongside the task, feedback, setup and verify
+  // inputs. Conflict jobs and skipped jobs never reach a session, and the
+  // load itself never calls a model.
+  const piWorkerReviewRules = await loadPiWorkerReviewRulesForJob({
+    api: opts.api,
+    owner: opts.owner,
+    repo: opts.repo,
+    kind: opts.kind,
+    ...(opts.defaultBranch !== undefined ? { defaultBranch: opts.defaultBranch } : {}),
+    ...(opts.kind === "follow-up" && opts.prNumber !== undefined ? { prNumber: opts.prNumber } : {}),
+    ...(followUpBaseRef ? { baseRef: followUpBaseRef } : {}),
+    ...(followUpGateState?.snapshot ? { snapshotSettings: followUpGateState.snapshot.settings } : {}),
+    log,
+  });
+  const workerPromptBase = piRepoSetupBlock
+    ? `${piWorkerPrompt(opts.kind, opts, ...(opts.kind === "follow-up" ? [followUpFeedback] : [undefined]), taskFile)}\n${piRepoSetupBlock}\n`
+    : piWorkerPrompt(opts.kind, opts, ...(opts.kind === "follow-up" ? [followUpFeedback] : [undefined]), taskFile);
   const workerPrompt = buildPiWorkerPromptWithVerify(
-    piRepoSetupBlock
-      ? `${piWorkerPrompt(opts.kind, opts, ...(opts.kind === "follow-up" ? [followUpFeedback] : [undefined]), taskFile)}\n${piRepoSetupBlock}\n`
-      : piWorkerPrompt(opts.kind, opts, ...(opts.kind === "follow-up" ? [followUpFeedback] : [undefined]), taskFile),
+    piWorkerReviewRules ? `${workerPromptBase}\n${piWorkerReviewRules}\n` : workerPromptBase,
     loadedVerify
   );
   let piVerifyNote: string | undefined;
