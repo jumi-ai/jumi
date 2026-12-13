@@ -1369,6 +1369,8 @@ async function settleCiAbsent(
         ? { forgeIdentity: (config as { forgeIdentity?: string }).forgeIdentity as string }
         : {}),
       jobId: String(row.id),
+      ...(extras.skipLatches ? { skipLatches: extras.skipLatches } : {}),
+      ...(typeof config.automergeEnabled === "boolean" ? { automergeEnabled: config.automergeEnabled } : {}),
       ...(extras.persistResult ? { persist: extras.persistResult } : {}),
       ...(extras.abortSignal ? { abortSignal: extras.abortSignal } : {}),
       ...(extras.ciRelistDelayMs !== undefined ? { ciRelistDelayMs: extras.ciRelistDelayMs } : {}),
@@ -1668,6 +1670,10 @@ export async function processEngineTick(
             webhookSecret: effectiveConfig.webhookSecret,
             ...(effectiveConfig.forgeIdentity ? { forgeIdentity: effectiveConfig.forgeIdentity } : {}),
             jobId: String(row.id),
+            ...(runExtras.skipLatches ? { skipLatches: runExtras.skipLatches } : {}),
+            ...(typeof effectiveConfig.automergeEnabled === "boolean"
+              ? { automergeEnabled: effectiveConfig.automergeEnabled }
+              : {}),
             ...(extras.ciRelistDelayMs !== undefined ? { ciRelistDelayMs: extras.ciRelistDelayMs } : {}),
             ...(extras.piSeams ? { seams: extras.piSeams } : {}),
           });
