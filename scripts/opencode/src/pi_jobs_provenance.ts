@@ -9,7 +9,7 @@
  */
 
 import { runPiParentGit } from "./pi_parent_git.ts";
-import type { PiResolvedRoute } from "./pi_profiles.ts";
+import type { PiAdapterResult, PiResolvedRoute } from "./pi_profiles.ts";
 import {
   abandonPiWorkerNoPushIntent,
   confirmPiWorkerPublication,
@@ -74,6 +74,41 @@ export async function startPiWorkerProvenanceSession(
 export function snapshotPiHopWorktree(workdir: string, seamWorkdir: string | undefined): Promise<string | undefined> {
   if (seamWorkdir !== undefined) return Promise.resolve(undefined);
   return piSnapshotWorktreeStatus(workdir);
+}
+
+const STREAM_INTERRUPTED_HOP_RE = /stream interrupted \(provider HTTP \d+\)/i;
+
+export function isStreamInterruptedHopResult(result: PiAdapterResult | undefined): boolean {
+  return (
+    result?.kind === "provider-failure" &&
+    result.retryable === true &&
+    STREAM_INTERRUPTED_HOP_RE.test(result.message ?? "")
+  );
+}
+
+export function resetPiHopWorktreeForCleanHop(
+  snapshots: PiHopSnapshot[],
+  workdir: string,
+  env: Record<string, string>
+): void {
+  const prev = snapshots.at(-1);
+  if (prev && prev.before !== undefined && prev.after !== undefined) prev.after = prev.before;
+  try {
+    void Bun.spawnSync(["git", "reset", "--hard", "HEAD"], {
+      cwd: workdir,
+      env,
+      stdout: "ignore",
+      stderr: "ignore",
+    }).exitCode;
+  } catch {}
+  try {
+    void Bun.spawnSync(["git", "clean", "-fd", "-e", ".jumi-tmp"], {
+      cwd: workdir,
+      env,
+      stdout: "ignore",
+      stderr: "ignore",
+    }).exitCode;
+  } catch {}
 }
 
 export async function collectPiWorkerProvenance(

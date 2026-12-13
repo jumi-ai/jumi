@@ -58,7 +58,9 @@ import {
   abandonPiWorkerTerminalProvenance,
   collectPiWorkerProvenance,
   confirmPiWorkerHeadProvenance,
+  isStreamInterruptedHopResult,
   type PiProvenanceOpts,
+  resetPiHopWorktreeForCleanHop,
   snapshotPiHopWorktree,
   startPiWorkerProvenanceSession,
 } from "./pi_jobs_provenance.ts";
@@ -1353,11 +1355,11 @@ export async function runPiWorkerJob(
   }
 
   let store = new WorkerResultStore();
-  // Per-route worker stores: only the terminal successful route's store may
-  // supply the published PR body, handoff, skip/no-changes, escalation, or
-  // finding responses. A failed route's partial structured result never
-  // leaks into the successful release, whether recovery hops cleanly or
-  // retries from a fresh checkout (which starts with a fresh store).
+  // Scoped clean-hop worker store: only after the 2xx stream stop does the
+  // terminal route get a fresh store, so the interrupted route's partial
+  // structured result never leaks into the successful release. Other hops
+  // share this store (quota handoff builds on retained work), and a fresh
+  // checkout retry starts with a fresh store.
   const lease = {
     isLeaseHeld: async () => true,
     isCancelled: async () => opts.abortSignal?.aborted ?? false,
@@ -1654,6 +1656,7 @@ export async function runPiWorkerJob(
     const piProvenanceOpts = piProvenance.opts;
     const piHopSnapshots = piProvenance.snapshots;
     const workerRouteStores = new Map<string, WorkerResultStore>();
+    let prevHopResult: PiAdapterResult | undefined;
     const hop = await runPiHop({
       routes: piWorkerRoutes.length === 1 ? [piWorkerRoutes[0]!] : [piWorkerRoutes[0]!, piWorkerRoutes[1]!],
       catalog: opts.deployment.catalog,
@@ -1663,35 +1666,17 @@ export async function runPiWorkerJob(
       role,
       lease,
       invoke: async (route, ctx) => {
-        // Clean hop: a failed route's partial edits never carry into the
-        // next route's worktree. Best-effort: non-git seam workdirs stay
-        // untouched, and a failed reset never fails the attempt.
-        if (ctx.attemptIndex > 0) {
-          const hopEnv = { ...process.env, ...(release?.env ?? {}) } as Record<string, string>;
-          try {
-            const reset = Bun.spawnSync(["git", "reset", "--hard", "HEAD"], {
-              cwd: workdir,
-              env: hopEnv,
-              stdout: "ignore",
-              stderr: "ignore",
-            });
-            void reset.exitCode;
-          } catch {}
-          try {
-            const clean = Bun.spawnSync(["git", "clean", "-fd", "-e", ".jumi-tmp"], {
-              cwd: workdir,
-              env: hopEnv,
-              stdout: "ignore",
-              stderr: "ignore",
-            });
-            void clean.exitCode;
-          } catch {}
+        // Clean hop only after the 2xx stream stop; other hops retain the checkout.
+        const needsCleanHop = ctx.attemptIndex > 0 && isStreamInterruptedHopResult(prevHopResult);
+        if (needsCleanHop) {
+          resetPiHopWorktreeForCleanHop(piHopSnapshots, workdir, {
+            ...process.env,
+            ...(release?.env ?? {}),
+          } as Record<string, string>);
         }
-        // Fresh structured-result store per route attempt: the abandoned
-        // route's PR body, handoff, skip, escalation, and finding responses
-        // never leak into the terminal route's release.
-        const routeStore = new WorkerResultStore();
-        workerRouteStores.set(ctx.sessionId, routeStore);
+        // Fresh store only after the stream stop; other hops share the parent store.
+        const routeStore = needsCleanHop ? new WorkerResultStore() : store;
+        if (needsCleanHop) workerRouteStores.set(ctx.sessionId, routeStore);
         const piBefore = await snapshotPiHopWorktree(workdir, seamWorkdir);
         let piResult: PiAdapterResult;
         try {
@@ -1719,6 +1704,7 @@ export async function runPiWorkerJob(
           if (invoked.verifyNote !== undefined) piVerifyNote = invoked.verifyNote;
           if (invoked.quotaSkip !== undefined) piVerifyQuotaSkip = invoked.quotaSkip;
           piResult = invoked.adapterResult;
+          prevHopResult = piResult;
           return piResult;
         } finally {
           const piAfter = await snapshotPiHopWorktree(workdir, seamWorkdir);
@@ -1734,8 +1720,10 @@ export async function runPiWorkerJob(
         role,
         outcome: hop.status === "refused" ? "denied" : "provider-failure",
       });
-    // Only the terminal successful route's store may supply the release.
-    if (hop.status === "ok" && hop.route) {
+    // Only a clean hop's terminal route supplies the release: the
+    // interrupted route's store never leaks into the successful publish.
+    // Other hops share the parent store, so nothing swaps here.
+    if (hop.status === "ok" && hop.route && workerRouteStores.size > 0) {
       const terminalAttempt =
         [...hop.attempts].reverse().find((attempt) => attempt.route === hop.route!.name) ?? hop.attempts.at(-1);
       const terminalStore = terminalAttempt ? workerRouteStores.get(terminalAttempt.sessionId) : undefined;
