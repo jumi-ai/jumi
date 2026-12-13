@@ -595,6 +595,35 @@ describe("answer round under round-cap latch", () => {
     });
   });
 
+  test("mismatched comment event with only a review ID stays declined", async () => {
+    await withWorkspace(async () => {
+      const api = apiFor({
+        comments: [],
+        reviews: [{ id: 901, body: "looks good", user: "alice" }],
+      });
+      const store = new MemoryReviewJobStore();
+      await setupLatches(store);
+      const job = baseJob({ trigger: { event: "issue_comment", reviewId: 901, sender: "alice" } });
+      const { followUp } = await tickOnce({ api, job, store });
+      expect(followUp).toBe(0);
+    });
+  });
+
+  test("mismatched review event with only a comment ID stays declined", async () => {
+    await withWorkspace(async () => {
+      const human = makeComment({ id: 101, body: "answer", user: makeUser({ login: "alice" }) });
+      const api = apiFor({
+        comments: [human],
+        reviews: [{ id: 900, body: jumiReviewBody(), user: "jumi" }],
+      });
+      const store = new MemoryReviewJobStore();
+      await setupLatches(store);
+      const job = baseJob({ trigger: { event: "pull_request_review", commentId: 101, sender: "alice" } });
+      const { followUp } = await tickOnce({ api, job, store });
+      expect(followUp).toBe(0);
+    });
+  });
+
   test("zz-red-ci-alone-never-grants", async () => {
     await withWorkspace(async () => {
       const api = apiFor({
@@ -759,7 +788,7 @@ describe("answer round under round-cap latch", () => {
     });
   });
 
-  test("failed attempt keeps grant: same-job retry continues, distinct delivery gets no second grant", async () => {
+  test("failed attempt keeps grant: same-job retry gets no second admission, distinct delivery gets no second grant", async () => {
     await withWorkspace(async () => {
       const human = makeComment({ id: 101, body: "answer", user: makeUser({ login: "alice" }) });
       const other = makeComment({ id: 102, body: "another", user: makeUser({ login: "alice" }) });
@@ -813,9 +842,9 @@ describe("answer round under round-cap latch", () => {
       );
       const afterFailure = await readFollowUpLatch(store.skipLatches, key);
       expect(afterFailure.answerGrant).toMatchObject({ kind: "comment", id: 101, jobId: 111 });
-      // Same-job retry revalidates and continues the same logical grant.
+      // Same-job retry gets no second admission and records no second grant.
       const retry = await gateFor({ event: "issue_comment", commentId: 101, sender: "alice" }, 111);
-      expect(retry.decision).toBe("admit");
+      expect(retry.decision).toBe("silent");
       // A redelivered trigger as a different delivery gets no second grant.
       const redelivered = await gateFor({ event: "issue_comment", commentId: 101, sender: "alice" }, 222);
       expect(redelivered.decision).toBe("silent");

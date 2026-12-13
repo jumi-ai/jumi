@@ -21,14 +21,9 @@ import type { IssueJob } from "./types.ts";
 import { errorMessage } from "./util/error.ts";
 import { loginEquals } from "./util/login.ts";
 
-const ANSWER_RECOGNISED_EVENTS = new Set([
-  "issue_comment",
-  "pull_request_comment",
-  "pull_request_rejected",
-  "pull_request_review_comment",
-  "pull_request_review_rejected",
-  "pull_request_review",
-]);
+const ANSWER_COMMENT_EVENTS = new Set(["issue_comment", "pull_request_comment", "pull_request_review_comment"]);
+
+const ANSWER_REVIEW_EVENTS = new Set(["pull_request_review", "pull_request_rejected", "pull_request_review_rejected"]);
 
 export type AnswerGateDecision =
   | { decision: "decline" }
@@ -64,10 +59,21 @@ function isAnswerEligibleJob(job: IssueJob, rowKind: string): boolean {
   if ((job as { cleanOnly?: boolean }).cleanOnly === true) return false;
   const trigger = job.trigger;
   if (!trigger) return false;
-  if (!ANSWER_RECOGNISED_EVENTS.has(trigger.event)) return false;
   const hasComment = trigger.commentId !== undefined;
   const hasReview = trigger.reviewId !== undefined;
   if (hasComment === hasReview) return false;
+  // Enforce event↔ID pairing: a stale webhook body or redelivered pickup
+  // record can pair one event with the other kind's ID. Admit only the
+  // pairing the forge produces (comment events carry a comment ID, review
+  // events carry a review ID); anything else stays declined with zero model
+  // calls.
+  if (ANSWER_COMMENT_EVENTS.has(trigger.event)) {
+    if (!hasComment || hasReview) return false;
+  } else if (ANSWER_REVIEW_EVENTS.has(trigger.event)) {
+    if (!hasReview || hasComment) return false;
+  } else {
+    return false;
+  }
   if (typeof trigger.sender !== "string" || !trigger.sender.trim()) return false;
   return true;
 }
@@ -96,19 +102,20 @@ export async function tryAnswerRoundUnderLatch(deps: AnswerGateDeps): Promise<An
     }
     if (latch.round < deps.maxFollowupRounds) return { decision: "decline" };
     if (latch.answerGrant) {
+      // One grant per latch: neither a same-job retry nor a redelivered or
+      // distinct delivery gets a second admission (and no second grant
+      // record). A retry that falls through to full re-evaluation would run
+      // the model again for an already-granted trigger, so stop here with
+      // zero model calls instead of revalidating toward another admit.
       const same =
         (commentId !== undefined && latch.answerGrant.kind === "comment" && latch.answerGrant.id === commentId) ||
         (reviewId !== undefined && latch.answerGrant.kind === "review" && latch.answerGrant.id === reviewId);
-      if (same && latch.answerGrant.jobId !== undefined && latch.answerGrant.jobId === deps.rowId) {
-        logger(`answer round retry for ${prefix} trigger continues same grant`);
+      if (same) {
+        logger(`answer round already granted for ${prefix} trigger, no second admission`);
       } else {
-        if (same) {
-          logger(`answer round already granted for ${prefix} trigger, no second grant`);
-        } else {
-          logger(`answer round already granted for ${prefix}, no further grant`);
-        }
-        return { decision: "silent" };
+        logger(`answer round already granted for ${prefix}, no further grant`);
       }
+      return { decision: "silent" };
     }
     if (commentId !== undefined && latch.handledCommentIds.includes(commentId)) return { decision: "silent" };
     if (reviewId !== undefined && latch.handledReviewIds.includes(reviewId)) return { decision: "silent" };
@@ -419,10 +426,9 @@ export async function tryAnswerRoundUnderLatch(deps: AnswerGateDeps): Promise<An
         return { decision: "silent" };
       }
       if (current.answerGrant) {
-        if (current.answerGrant.jobId !== undefined && current.answerGrant.jobId === deps.rowId) {
-          logger(`answer round retry for ${prefix} trigger continues same grant`);
-          return { decision: "admit" };
-        }
+        // A grant landed (or was already present) since the early check:
+        // no second admission and no second grant record.
+        logger(`answer round already granted for ${prefix}, no second admission`);
         return { decision: "silent" };
       }
       await fencedLatches.put(key, {
