@@ -21,7 +21,7 @@
     "@earendil-works/pi-ai": "1.9.0",
     "@earendil-works/pi-coding-agent": "1.9.0",
     "@modelcontextprotocol/sdk": "1.32.2",
-    "typebox": "1.4.8",
+    "typebox": "1.4.9",
     "zod": "4.6.7"
   },
   "devDependencies": {
