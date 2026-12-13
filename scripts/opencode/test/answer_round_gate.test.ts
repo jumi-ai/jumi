@@ -1,8 +1,7 @@
 import { describe, expect, test } from "bun:test";
-import { tryAnswerRoundUnderLatch } from "../src/answer_round_gate.ts";
 import { readFollowUpLatch, writeFollowUpLatch } from "../src/followup.ts";
 import { buildAttemptLatchPayload, buildPostCapHandledLatch, buildPrClosingLatch } from "../src/followup_latch.ts";
-import { MemoryReviewJobStore } from "../src/review_jobs.ts";
+import { MemoryReviewJobStore, WORKER_JOB_KINDS } from "../src/review_jobs.ts";
 import { processWorkerTick } from "../src/worker.ts";
 
 import { makeIssueApi } from "./fakes/forge.ts";
@@ -798,61 +797,61 @@ describe("answer round under round-cap latch", () => {
       });
       const store = new MemoryReviewJobStore();
       await setupLatches(store);
-      const config = makeWorkerConfig({ trustedSenderLogins: ["alice"] } as never);
+      const config = makeWorkerConfig({ trustedSenderLogins: ["alice"] } as never) as never;
       const key = { owner: "kirmanak", repo: "demo", issueNumber: 12 };
-      const gateFor = (trigger: { event: string; commentId?: number; sender: string }, rowId: number) =>
-        tryAnswerRoundUnderLatch({
-          api: api as never,
-          job: baseJob({ delivery: `d-${rowId}`, trigger } as never) as never,
-          rowKind: "follow-up",
-          rowId,
+      const runTick = async (followUpImpl: () => Promise<never | { status: "pushed" }>) => {
+        let calls = 0;
+        const wrapped = async () => {
+          calls++;
+          return followUpImpl() as never;
+        };
+        await processWorkerTick(
           store,
-          skipLatches: store.skipLatches,
-          fencedLatches: store.skipLatches,
-          latchReason: "stuck: too many follow-up rounds",
-          botUsername: config.botUsername,
-          trustedSenderLogins: config.trustedSenderLogins,
-          followupIgnoreLogins: config.followupIgnoreLogins,
-          maxFollowupRounds: config.maxFollowupRounds,
-          maxConflictRounds: config.maxConflictRounds,
-          defaultBranch: "main",
-          home: config.home,
-          isPi: false,
-          logger: () => undefined,
-        });
-      const first = await gateFor({ event: "issue_comment", commentId: 101, sender: "alice" }, 111);
-      expect(first.decision).toBe("admit");
-      // Failed attempt: the failure-catch latch write bumps the round without
-      // marking the trigger handled, preserving the grant via production code.
-      const admitted = await readFollowUpLatch(store.skipLatches, key);
-      expect(admitted.answerGrant).toMatchObject({ kind: "comment", id: 101, jobId: 111 });
-      await writeFollowUpLatch(
-        store.skipLatches,
-        key,
-        buildAttemptLatchPayload(admitted, {
-          prNumber: admitted.prNumber,
-          headSha: admitted.lastHeadSha,
-          handledCommentIds: admitted.handledCommentIds,
-          handledReviewIds: admitted.handledReviewIds,
-          handledReviewFindings: admitted.handledReviewFindings,
-          hasFeedback: true,
-          updatedAt: new Date().toISOString(),
-          prClosing: admitted.prClosing,
-        })
-      );
+          config,
+          api as never,
+          "worker-1",
+          {
+            followUp: wrapped as never,
+            conflict: (async () => ({ status: "skipped" as const, reason: "unreachable" }) as never) as never,
+          },
+          () => undefined
+        );
+        return calls;
+      };
+      // First attempt admits past the latch through the worker tick, then the
+      // injected follow-up throws: the tick expires the lease while the
+      // fenced grant write stays recorded under the leased row id.
+      await store.enqueueIssue(baseJob({ delivery: "d-111" }));
+      const firstCalls = await runTick(async () => {
+        throw new Error("boom");
+      });
+      expect(firstCalls).toBe(1);
       const afterFailure = await readFollowUpLatch(store.skipLatches, key);
-      expect(afterFailure.answerGrant).toMatchObject({ kind: "comment", id: 101, jobId: 111 });
-      // Same-job retry continues the same grant: re-admission with no second grant record.
-      const retry = await gateFor({ event: "issue_comment", commentId: 101, sender: "alice" }, 111);
-      expect(retry.decision).toBe("admit");
+      expect(afterFailure.answerGrant).toMatchObject({ kind: "comment", id: 101 });
+      const grantJobId = (afterFailure.answerGrant as { jobId?: unknown }).jobId;
+      expect(typeof grantJobId).toBe("number");
+      // Same-job retry re-admits under the same grant with no second grant
+      // record: reclaim the expired lease so the next tick leases the same
+      // row id, then run the tick with a succeeding follow-up.
+      await store.reclaimExpired(5, new Date(), 1000, WORKER_JOB_KINDS);
+      const retryCalls = await runTick(async () => ({ status: "pushed" as const }));
+      expect(retryCalls).toBe(1);
+      const afterRetry = await readFollowUpLatch(store.skipLatches, key);
+      expect(afterRetry.answerGrant).toEqual(afterFailure.answerGrant);
       // A redelivered trigger as a different delivery gets no second grant.
-      const redelivered = await gateFor({ event: "issue_comment", commentId: 101, sender: "alice" }, 222);
-      expect(redelivered.decision).toBe("silent");
+      await store.enqueueIssue(
+        baseJob({ delivery: "d-222", trigger: { event: "issue_comment", commentId: 101, sender: "alice" } })
+      );
+      const redeliveredCalls = await runTick(async () => ({ status: "pushed" as const }));
+      expect(redeliveredCalls).toBe(0);
       // A distinct trigger after the grant gets no second grant either.
-      const distinct = await gateFor({ event: "issue_comment", commentId: 102, sender: "alice" }, 333);
-      expect(distinct.decision).toBe("silent");
+      await store.enqueueIssue(
+        baseJob({ delivery: "d-333", trigger: { event: "issue_comment", commentId: 102, sender: "alice" } })
+      );
+      const distinctCalls = await runTick(async () => ({ status: "pushed" as const }));
+      expect(distinctCalls).toBe(0);
       const final = await readFollowUpLatch(store.skipLatches, key);
-      expect(final.answerGrant).toMatchObject({ kind: "comment", id: 101, jobId: 111 });
+      expect(final.answerGrant).toEqual(afterFailure.answerGrant);
       expect((api as { posted: { body: string }[] }).posted.filter((p) => p.body.includes("did not act")).length).toBe(
         0
       );
