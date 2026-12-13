@@ -1,4 +1,5 @@
 import { hasLabel, isIssuePickedUp, type PickupPolicy } from "./assignee.ts";
+import { maybeResolveCapSuggestions } from "./cap_suggestions.ts";
 import { MAX_CONFLICT_ROUNDS } from "./conflict.ts";
 import { MAX_FOLLOWUP_ROUNDS, readFollowUpLatch } from "./followup.ts";
 import { extractWorkingIssueNumber, isAssignedForeignPR, isJumiPrIdentity } from "./gitea_issues.ts";
@@ -225,6 +226,10 @@ export async function enqueueFollowUpFromReview(
       | "createIssueComment"
       | "updateIssueComment"
       | "createCommitStatus"
+      | "listCommitStatuses"
+      | "listPullReviews"
+      | "listPullReviewComments"
+      | "resolvePullComment"
     >;
     row: ReviewJobRecord;
     published: ReviewResult;
@@ -608,6 +613,18 @@ export async function enqueueFollowUpFromReview(
       maintainerHoldEnabled,
       handoverTrust
     );
+    await maybeResolveCapSuggestions({
+      api: opts.api,
+      owner: opts.row.owner,
+      repo: opts.row.repo,
+      pr,
+      markdown: opts.markdown,
+      record,
+      trust: handoverTrust,
+      botUsername: opts.botUsername,
+      blockingAuthors: effectiveBlocking,
+      logger: opts.logger,
+    });
     return logSkip("round cap");
   }
 
