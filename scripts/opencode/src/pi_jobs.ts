@@ -1669,10 +1669,15 @@ export async function runPiWorkerJob(
         // Clean hop only after the 2xx stream stop; other hops retain the checkout.
         const needsCleanHop = ctx.attemptIndex > 0 && isStreamInterruptedHopResult(prevHopResult);
         if (needsCleanHop) {
-          resetPiHopWorktreeForCleanHop(piHopSnapshots, workdir, {
-            ...process.env,
-            ...(release?.env ?? {}),
-          } as Record<string, string>);
+          resetPiHopWorktreeForCleanHop(
+            piHopSnapshots,
+            workdir,
+            {
+              ...process.env,
+              ...(release?.env ?? {}),
+            } as Record<string, string>,
+            seamWorkdir
+          );
         }
         // Fresh store only after the stream stop; other hops share the parent store.
         const routeStore = needsCleanHop ? new WorkerResultStore() : store;

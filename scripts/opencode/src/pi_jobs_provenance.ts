@@ -89,8 +89,13 @@ export function isStreamInterruptedHopResult(result: PiAdapterResult | undefined
 export function resetPiHopWorktreeForCleanHop(
   snapshots: PiHopSnapshot[],
   workdir: string,
-  env: Record<string, string>
+  env: Record<string, string>,
+  seamWorkdir?: string | undefined
 ): void {
+  // A caller-provided worktree is used as-is and never cleaned up: mirror
+  // `snapshotPiHopWorktree`, which skips snapshots there, so a clean hop
+  // never runs `git reset`/`git clean` inside the caller-owned directory.
+  if (seamWorkdir !== undefined) return;
   const prev = snapshots.at(-1);
   if (prev && prev.before !== undefined && prev.after !== undefined) prev.after = prev.before;
   try {
