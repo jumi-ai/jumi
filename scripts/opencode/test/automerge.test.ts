@@ -2887,20 +2887,31 @@ describe("gitea no-automerge person preserve (#1244)", () => {
     };
   }
 
-  test("a person's armed User schedule stays armed with zero cancel/schedule calls and zero notes", async () => {
-    const api = automergeApi();
-    withCustomNoAutomerge(api, "hold-MERGE");
-    withScheduleTimeline(api, [{ kind: "pull_scheduled_merge", identity: { login: "sampo", type: "User" } }]);
-    await ensureAutomergeAfterPush(preserveInput(api));
-    expect(api.calls).toContain("listIssueTimeline");
-    expect(api.calls).not.toContain("cancelAutoMerge");
-    expect(api.calls).not.toContain("scheduleAutoMerge");
-    expect(api.notes).toEqual([]);
+  test("a person's armed schedule stays armed with zero cancel/schedule calls and zero notes", async () => {
+    const identities: ScheduleEvent[] = [
+      // Explicit `User` type when the forge reports one.
+      { kind: "pull_scheduled_merge", identity: { login: "sampo", type: "User" } },
+      // Login-only shape Gitea reports in practice (forge omits `type`).
+      { kind: "pull_scheduled_merge", identity: { login: "sampo" } },
+      // Bare-string actor shape.
+      { kind: "pull_scheduled_merge", identity: "sampo" },
+    ];
+    for (const event of identities) {
+      const api = automergeApi();
+      withCustomNoAutomerge(api, "hold-MERGE");
+      withScheduleTimeline(api, [event]);
+      await ensureAutomergeAfterPush(preserveInput(api));
+      expect(api.calls).toContain("listIssueTimeline");
+      expect(api.calls).not.toContain("cancelAutoMerge");
+      expect(api.calls).not.toContain("scheduleAutoMerge");
+      expect(api.notes).toEqual([]);
+    }
   });
 
-  test("Jumi-owned, bot, typeless, and cancelled schedules stay on the cancel path", async () => {
+  test("Jumi-owned, bot, unattributed, and cancelled schedules stay on the cancel path", async () => {
     const cases: Array<{ name: string; events: ScheduleEvent[] }> = [
       { name: "jumi", events: [{ kind: "pull_scheduled_merge", identity: { login: "jumi", type: "User" } }] },
+      { name: "jumi-typeless", events: [{ kind: "pull_scheduled_merge", identity: { login: "jumi" } }] },
       {
         name: "bot-type",
         events: [{ kind: "pull_scheduled_merge", identity: { login: "deploy-bot", type: "Bot" } }],
@@ -2909,7 +2920,10 @@ describe("gitea no-automerge person preserve (#1244)", () => {
         name: "bot-suffix",
         events: [{ kind: "pull_scheduled_merge", identity: { login: "deploy[bot]", type: "User" } }],
       },
-      { name: "typeless", events: [{ kind: "pull_scheduled_merge", identity: { login: "sampo" } }] },
+      {
+        name: "bot-suffix-typeless",
+        events: [{ kind: "pull_scheduled_merge", identity: { login: "deploy[bot]" } }],
+      },
       { name: "unattributed", events: [{ kind: "pull_scheduled_merge" }] },
       {
         name: "cancelled",

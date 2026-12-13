@@ -806,7 +806,9 @@ export class GiteaAPI {
    * label events together at `/issues/{index}/timeline`. Entries pass through
    * as `IssueTimelineEvent` (`type`, `label`, `user`). The scheduler identity
    * keeps an explicit `type` when the forge reports one (`user.type`);
-   * a missing or blank `type` stays missing so the preserve gate fails closed.
+   * a missing or blank `type` stays missing; the Gitea preserve gate treats
+   * that login-only shape as person-qualifying and only an explicit non-`User`
+   * type stays on the cancel path.
    */
   async listIssueTimeline(owner: string, repo: string, index: number): Promise<IssueTimelineEvent[]> {
     const events = await this.getAll<Record<string, unknown>>(
