@@ -2633,7 +2633,13 @@ export function createBoardFetchHandler(deps: BoardHandlerDeps) {
 }
 
 /** Request-only recovery repair of local sitting/needs_kick cards. Visibility-only: no jobs, no kick history. */
-async function handleRecoveryRepair(request: Request, store: ReviewJobStore, logger: (m: string) => void, forgeApi: BoardPullForge | undefined, opts: { actor: string; localForge: string; scope?: BoardRepoScope | null }): Promise<Response> {
+async function handleRecoveryRepair(
+  request: Request,
+  store: ReviewJobStore,
+  logger: (m: string) => void,
+  forgeApi: BoardPullForge | undefined,
+  opts: { actor: string; localForge: string; scope?: BoardRepoScope | null }
+): Promise<Response> {
   if (request.method !== "POST") return json(405, { error: "method not allowed" });
   if (request.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !== "application/json")
     return json(400, { error: "invalid repair payload" });
@@ -2642,13 +2648,11 @@ async function handleRecoveryRepair(request: Request, store: ReviewJobStore, log
     logger(`recovery repair unavailable actor=${opts.actor} forge=${opts.localForge}: forge unavailable`);
     return json(503, { error: "forge unavailable" });
   }
-  let groups: BoardGroups;
-  try {
-    groups = await buildBoardGroups(store, opts.localForge, opts.scope ?? null);
-  } catch (err) {
+  const groups = await buildBoardGroups(store, opts.localForge, opts.scope ?? null).catch((err) => {
     logger(`recovery repair unavailable actor=${opts.actor}: ${err instanceof Error ? err.message : String(err)}`);
-    return json(503, { error: "queue unavailable" });
-  }
+    return undefined;
+  });
+  if (!groups) return json(503, { error: "queue unavailable" });
   try {
     const result = await repairRecoveryBoardSnapshot({
       sits: store.sits,
