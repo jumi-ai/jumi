@@ -262,6 +262,8 @@ export interface FollowUpState {
   updatedAt: string;
   suggestionHold?: SuggestionHoldLatch;
   prClosing?: import("./pr_closing.ts").PersistedPrClosing;
+  /** One recorded answer-round grant identity for the round-cap latch. */
+  answerGrant?: { kind: "comment" | "review"; id: number; jobId?: number };
 }
 
 function logDefault(message: string) {
@@ -297,6 +299,7 @@ export function parseFollowUpState(parsed: unknown): FollowUpState {
     updatedAt: typeof state.updatedAt === "string" ? state.updatedAt : "",
     ...parseSuggestionHoldLatch(state.suggestionHold),
     ...parsePrClosingLatch((state as { prClosing?: unknown }).prClosing),
+    ...parseAnswerGrantLatch((state as { answerGrant?: unknown }).answerGrant),
   };
 }
 
@@ -314,6 +317,16 @@ function parseSuggestionHoldLatch(value: unknown): Pick<FollowUpState, "suggesti
 function parsePrClosingLatch(value: unknown): Pick<FollowUpState, "prClosing"> {
   const parsed = parsePersistedPrClosing(value);
   return parsed ? { prClosing: parsed } : {};
+}
+
+function parseAnswerGrantLatch(v: unknown): Pick<FollowUpState, "answerGrant"> {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return {};
+  const r = v as { kind?: unknown; id?: unknown; jobId?: unknown };
+  if ((r.kind === "comment" || r.kind === "review") && typeof r.id === "number" && Number.isSafeInteger(r.id))
+    return typeof r.jobId === "number" && Number.isSafeInteger(r.jobId)
+      ? { answerGrant: { kind: r.kind, id: r.id, jobId: r.jobId } }
+      : { answerGrant: { kind: r.kind, id: r.id } };
+  return {};
 }
 
 export async function readFollowUpLatch(store: SkipLatchStore, key: SkipLatchKey): Promise<FollowUpState> {
@@ -782,6 +795,8 @@ export function assessAnswerRoundReview(
   botUsername: string,
   trust?: ReviewTrustCtx
 ): AnswerRoundReviewAssessment {
+  const rawReviews = items.allReviews ?? items.jumiReviews;
+  const rawComments = items.allComments ?? items.jumiStickies;
   const hasAnyReview = items.jumiReviews.length > 0 || items.jumiStickies.length > 0;
   const candidates: Array<{ at: string; body: string; id: number; sha: string; summary?: PullReview }> = [];
   for (const review of items.jumiReviews) {
@@ -799,6 +814,30 @@ export function assessAnswerRoundReview(
     const body = comment.body ?? "";
     const sha = parseReviewedCommitSha(body);
     if (!sha || !commitMatchesHead(sha, headSha)) continue;
+    candidates.push({ at: comment.created_at ?? "", body, id: comment.id, sha });
+  }
+  for (const review of rawReviews) {
+    if (!loginEquals(review.user?.login, botUsername)) continue;
+    const body = pullReviewBody(review);
+    if (isJumiWorkerBody(body) || !body.includes(REVIEW_MARKER)) continue;
+    const sha = pullReviewFindingSha(review);
+    if (!sha || !commitMatchesHead(sha, headSha)) continue;
+    if (candidates.some((c) => c.id === review.id)) continue;
+    candidates.push({
+      at: review.submitted_at ?? review.updated_at ?? review.created_at ?? "",
+      body,
+      id: review.id,
+      sha,
+      summary: review,
+    });
+  }
+  for (const comment of rawComments) {
+    const body = comment.body ?? "";
+    if (!body.includes(REVIEW_MARKER) || isJumiWorkerBody(body)) continue;
+    if (botUsername && !loginEquals(comment.user?.login, botUsername)) continue;
+    const sha = parseReviewedCommitSha(body);
+    if (!sha || !commitMatchesHead(sha, headSha)) continue;
+    if (candidates.some((c) => c.id === comment.id)) continue;
     candidates.push({ at: comment.created_at ?? "", body, id: comment.id, sha });
   }
   if (candidates.length === 0) {
@@ -1065,6 +1104,8 @@ export interface FollowUpItems {
   jumiFindingReviews: PullReview[];
   /** All pull reviews, including empty-body inline-only Jumi reviews. */
   allReviews?: readonly PullReview[];
+  /** All issue comments, including incomplete Jumi review stickies. */
+  allComments?: readonly Comment[];
 }
 
 export function pickLatestJumiFinding(items: FollowUpItems, headSha: string): Comment | undefined {
@@ -1151,6 +1192,7 @@ export async function collectFollowUpItems(
       )
     ),
     allReviews: rawReviews,
+    allComments: rawComments,
   };
 }
 
