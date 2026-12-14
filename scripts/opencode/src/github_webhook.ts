@@ -53,6 +53,7 @@ import {
   type WebhookPolicy,
 } from "./webhook.ts";
 import type { DeliveryDedupe } from "./webhook_delivery.ts";
+import type { WorkerHarnessResolver } from "./worker_harness.ts";
 import {
   type HandleWorkerWebhookDeps,
   handleWorkerWebhookEvent,
@@ -89,6 +90,12 @@ export type GithubMailboxConfig = {
   pickupLabel?: string;
   automergeRepos?: readonly string[];
   automergeEnabled?: boolean;
+  /**
+   * Router harness fallback for follow-up CI holds. The hold selects the
+   * worker Job harness (worker template when configured, otherwise this
+   * router mode so single-process deployments keep today's behavior).
+   */
+  harnessMode?: string;
 };
 
 type GithubReviewQueue = {
@@ -103,6 +110,15 @@ export type GithubWebhookDeps = {
   rememberInstallation?: (installationId: string, owner?: string, repo?: string) => void;
   ciApi?: import("./worker_webhook.ts").HandleWorkerWebhookDeps["ciApi"];
   ciHome?: string;
+  /**
+   * Selected worker Job harness override for follow-up CI holds (`pi`
+   * holds while sibling CI is pending). When absent the worker template is
+   * read when configured. Re-evaluated on every delivery; legacy/unknown
+   * (including a failed lookup) takes ordinary admission.
+   */
+  workerHarnessMode?: string | undefined;
+  /** Injected worker-harness resolver (tests); a throw admits this wake. */
+  resolveWorkerHarness?: WorkerHarnessResolver | undefined;
   /**
    * Replay guard. Checked only after the HMAC passes, and marked only when
    * the event resolves to a durable 200/202 outcome — a 401, 400, or 503
@@ -269,6 +285,9 @@ export function githubWebhookPolicy(config: GithubMailboxConfig): GithubWebhookP
     forgeKind: "github",
     pickupLabel,
     isPickedUp,
+    // Single-process fallback for the worker-harness hold selection:
+    // without a worker template the router keeps its own mode.
+    ...(config.harnessMode !== undefined ? { harnessMode: config.harnessMode } : {}),
   };
 }
 
@@ -1345,6 +1364,8 @@ export async function handleGithubWebhookEvent(
           delivery,
           followupDelivery,
           receivedAt,
+          ...(deps.workerHarnessMode !== undefined ? { workerHarnessMode: deps.workerHarnessMode } : {}),
+          ...(deps.resolveWorkerHarness ? { resolveWorkerHarness: deps.resolveWorkerHarness } : {}),
         });
       }
       if (reviewResults.length === 1 && reviewResults[0]) return json(202, reviewResults[0]);
