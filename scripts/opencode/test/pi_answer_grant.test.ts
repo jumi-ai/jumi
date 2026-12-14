@@ -125,10 +125,11 @@ describe("pi answer grant revalidation", () => {
     expect(resolution.stale).toMatchObject({ kind: "comment", id: 101 });
   });
 
-  test("round below the cap stays stale", () => {
+  test("round below the cap declines without stale so the ordinary gate decides", () => {
     const resolution = resolvePiAnswerGrantForSnapshot(grantSnapshot({ round: 1 }), baseOpts());
     expect(resolution.admitted).toBe(false);
-    expect(resolution.stale).toMatchObject({ kind: "comment", id: 101 });
+    expect(resolution.stale).toBeUndefined();
+    expect(resolution.grant).toBeUndefined();
   });
 
   test("trigger id mismatch stays stale with the grant identity", () => {

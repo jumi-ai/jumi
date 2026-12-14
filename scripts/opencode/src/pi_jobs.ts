@@ -1478,9 +1478,9 @@ export async function runPiWorkerJob(
       ...(opts.trigger?.sender !== undefined ? { triggerSender: opts.trigger.sender } : {}),
     });
     const answerGrantAdmitted = resolvedGrant.admitted;
-    // Fail closed: a stored grant that did not admit skips on both forges.
-    const storedGrant = loaded.snapshot.latch.followup.answerGrant;
-    const answerGrantStale = resolvedGrant.stale !== undefined || (storedGrant !== undefined && !answerGrantAdmitted);
+    // Fail closed while the cap still applies; below the cap the resolver
+    // declines without stale so the ordinary gate decides.
+    const answerGrantStale = resolvedGrant.stale !== undefined;
     const answerGrantForState = resolvedGrant.grant;
     if (answerGrantForState !== undefined) {
       log(

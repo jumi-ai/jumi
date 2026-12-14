@@ -36,7 +36,9 @@ function liveBodyBytes(body: string): number {
  * stays stale), the sender must not be the bot or an ignored login, and an
  * explicit trusted list must still contain the sender. A webhook body that
  * disagrees with the live body stays stale, and the held Jumi write-up must
- * still carry an open question on the live head. Anything else stays stale
+ * still carry an open question on the live head. A live round below the
+ * effective cap returns a bare decline (no stale identity) so the ordinary
+ * gate decides, mirroring the legacy admission. Anything else stays stale
  * so the caller keeps the fail-closed no-work skip and starts no model.
  * Async-only checks (collaborator trust when no explicit list is set,
  * conflict left-to-author, settings readability, quota/stuck and `decide()`
@@ -75,8 +77,9 @@ export function resolvePiAnswerGrantForSnapshot(
   if (!commentMatches && !reviewMatches) return { ...stale };
   // The live round must still sit at or above the effective cap, mirroring
   // the legacy admission. Below the cap there is no round-cap latch to
-  // answer past, so the grant stays stale and the ordinary gate decides.
-  if (snapshot.latch.followup.round < snapshot.policy.maxFollowupRounds) return { ...stale };
+  // answer past, so return a bare decline (no stale identity) and let the
+  // ordinary gate decide instead of failing closed.
+  if (snapshot.latch.followup.round < snapshot.policy.maxFollowupRounds) return { admitted: false };
   const handled =
     latchGrant.kind === "comment"
       ? snapshot.latch.followup.handledCommentIds.includes(latchGrant.id)
