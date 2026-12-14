@@ -56,7 +56,7 @@ function loginEquals(a: string | undefined, b: string | undefined): boolean {
 
 const REVIEWED_COMMIT_RE = /Reviewed commit:\s*`([0-9a-fA-F]{7,40})`/;
 const ROW_MARKER_RE = /<!--\s*jumi-review-row:\s*([^\s>]+)\s*-->/;
-const _ROW_TARGET_RE = /#jumi-review-row-([^\s#&]+)\s*$/;
+const ROW_TARGET_RE = /#jumi-review-row-([^\s#&]+)\s*$/;
 const CHECK_STATE_RE = /<!--\s*jumi-check:\s*(success|failure)(?:\s*;\s*(?:(?!-->).)*?)?\s*-->/i;
 
 function reviewedHeadOf(body: string): string | undefined {
@@ -311,7 +311,7 @@ async function findPiRecoveryStatus(opts: {
   }
   const mine = (statuses ?? []).filter((status) => (status.context ?? "") === PI_RECOVERY_STATUS_CONTEXT);
   if (mine.length === 0) return undefined;
-  const wantRow = `#jumi-review-row-${String(opts.rowId)}`;
+  const wantRowId = String(opts.rowId);
   const wantDescription = opts.expectedReason;
   for (const status of mine) {
     const state = (status.state ?? status.status ?? "") as string;
@@ -321,7 +321,8 @@ async function findPiRecoveryStatus(opts: {
     const description = (status.description ?? "").trim();
     if (description === RUNNING_STATUS_DESCRIPTION) continue;
     const target = (status.target_url ?? "").trim();
-    if (!target.includes(wantRow)) continue;
+    const rowFragment = ROW_TARGET_RE.exec(target)?.[1];
+    if (rowFragment !== wantRowId) continue;
     if (wantDescription === undefined) continue;
     if (description !== wantDescription) continue;
     return status;
