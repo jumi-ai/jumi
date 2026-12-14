@@ -396,10 +396,32 @@ describe("pi publication close guards", () => {
           await seedBare(bare!, seed!);
           const realSha = gitOut(bare!, ["rev-parse", "feature"]);
           const store = new MemoryReviewJobStore();
-          await store.enqueueIssue(makeIssueJob({ mode: "follow-up", prNumber: 19, headSha: realSha }));
+          await store.enqueueIssue(
+            makeIssueJob({
+              mode: "follow-up",
+              prNumber: 19,
+              headSha: realSha,
+              trigger: {
+                event: "comment",
+                commentId: 101,
+                sender: "alice",
+                body: "please fix the typo in app.txt",
+              },
+            })
+          );
           const api = makeIssueApi({
             getRepo: async () => repoApi() as never,
             getPR: async () => openPr(realSha) as never,
+            listIssueComments: async () =>
+              [
+                {
+                  id: 101,
+                  body: "please fix the typo in app.txt",
+                  user: { login: "alice" },
+                  created_at: "",
+                  updated_at: "",
+                },
+              ] as never,
           });
           const config = makeWorkerConfig({ workdir: work!, home: home!, harnessMode: "pi" });
           const tick = await processWorkerTick(
@@ -450,10 +472,32 @@ describe("pi publication close guards", () => {
           const before = gitOut(bare!, ["rev-parse", "feature"]);
           let closed = false;
           const store = new MemoryReviewJobStore();
-          await store.enqueueIssue(makeIssueJob({ mode: "follow-up", prNumber: 19, headSha: realSha }));
+          await store.enqueueIssue(
+            makeIssueJob({
+              mode: "follow-up",
+              prNumber: 19,
+              headSha: realSha,
+              trigger: {
+                event: "comment",
+                commentId: 101,
+                sender: "alice",
+                body: "please fix the typo in app.txt",
+              },
+            })
+          );
           const api = makeIssueApi({
             getRepo: async () => repoApi() as never,
             getPR: async () => (closed ? openPr(realSha, { state: "closed", merged: true }) : openPr(realSha)) as never,
+            listIssueComments: async () =>
+              [
+                {
+                  id: 101,
+                  body: "please fix the typo in app.txt",
+                  user: { login: "alice" },
+                  created_at: "",
+                  updated_at: "",
+                },
+              ] as never,
           });
           const config = makeWorkerConfig({ workdir: work!, home: home!, harnessMode: "pi" });
           const tick = await processWorkerTick(
@@ -506,10 +550,32 @@ describe("pi publication close guards", () => {
           const before = gitOut(bare!, ["rev-parse", "feature"]);
           let moved = false;
           const store = new MemoryReviewJobStore();
-          await store.enqueueIssue(makeIssueJob({ mode: "follow-up", prNumber: 19, headSha: realSha }));
+          await store.enqueueIssue(
+            makeIssueJob({
+              mode: "follow-up",
+              prNumber: 19,
+              headSha: realSha,
+              trigger: {
+                event: "comment",
+                commentId: 101,
+                sender: "alice",
+                body: "please fix the typo in app.txt",
+              },
+            })
+          );
           const api = makeIssueApi({
             getRepo: async () => repoApi() as never,
             getPR: async () => (moved ? openPr("moved-sha") : openPr(realSha)) as never,
+            listIssueComments: async () =>
+              [
+                {
+                  id: 101,
+                  body: "please fix the typo in app.txt",
+                  user: { login: "alice" },
+                  created_at: "",
+                  updated_at: "",
+                },
+              ] as never,
           });
           const config = makeWorkerConfig({ workdir: work!, home: home!, harnessMode: "pi" });
           const tick = await processWorkerTick(
@@ -561,10 +627,32 @@ describe("pi publication close guards", () => {
           const realSha = gitOut(bare!, ["rev-parse", "feature"]);
           let deleted = false;
           const store = new MemoryReviewJobStore();
-          await store.enqueueIssue(makeIssueJob({ mode: "follow-up", prNumber: 19, headSha: realSha }));
+          await store.enqueueIssue(
+            makeIssueJob({
+              mode: "follow-up",
+              prNumber: 19,
+              headSha: realSha,
+              trigger: {
+                event: "comment",
+                commentId: 101,
+                sender: "alice",
+                body: "please fix the typo in app.txt",
+              },
+            })
+          );
           const api = makeIssueApi({
             getRepo: async () => repoApi() as never,
             getPR: async () => openPr(realSha) as never,
+            listIssueComments: async () =>
+              [
+                {
+                  id: 101,
+                  body: "please fix the typo in app.txt",
+                  user: { login: "alice" },
+                  created_at: "",
+                  updated_at: "",
+                },
+              ] as never,
           });
           const config = makeWorkerConfig({ workdir: work!, home: home!, harnessMode: "pi" });
           const tick = await processWorkerTick(

@@ -1341,7 +1341,14 @@ describe("pi worker ticks", () => {
       async (home, work, bare, seed) => {
         await seedBare(bare!, seed!);
         const store = new MemoryReviewJobStore();
-        await store.enqueueIssue(makeIssueJob({ mode: "follow-up", prNumber: 19, headSha: "abc123" }));
+        await store.enqueueIssue(
+          makeIssueJob({
+            mode: "follow-up",
+            prNumber: 19,
+            headSha: "abc123",
+            trigger: { event: "comment", commentId: 101, sender: "alice", body: "please fix the typo in app.txt" },
+          })
+        );
         const api = makeIssueApi({
           getRepo: async () => ({
             name: "demo",
@@ -1352,6 +1359,15 @@ describe("pi worker ticks", () => {
             owner: { login: "kirmanak" },
             private: false,
           }),
+          listIssueComments: async () => [
+            {
+              id: 101,
+              body: "please fix the typo in app.txt",
+              user: { login: "alice" },
+              created_at: "",
+              updated_at: "",
+            },
+          ],
           getPR: async () => ({
             number: 19,
             title: "t",
@@ -1414,7 +1430,14 @@ describe("pi worker ticks", () => {
       async (home, work, bare, seed) => {
         await seedBare(bare!, seed!);
         const store = new MemoryReviewJobStore();
-        await store.enqueueIssue(makeIssueJob({ mode: "follow-up", prNumber: 19, headSha: "abc123" }));
+        await store.enqueueIssue(
+          makeIssueJob({
+            mode: "follow-up",
+            prNumber: 19,
+            headSha: "abc123",
+            trigger: { event: "comment", commentId: 101, sender: "alice", body: "please confirm nothing is left" },
+          })
+        );
         const api = makeIssueApi({
           getRepo: async () => ({
             name: "demo",
@@ -1425,6 +1448,15 @@ describe("pi worker ticks", () => {
             owner: { login: "kirmanak" },
             private: false,
           }),
+          listIssueComments: async () => [
+            {
+              id: 101,
+              body: "please confirm nothing is left",
+              user: { login: "alice" },
+              created_at: "",
+              updated_at: "",
+            },
+          ],
           getPR: async () => ({
             number: 19,
             title: "t",
@@ -3019,7 +3051,19 @@ describe("pi worker engine-scratch guard", () => {
           await seedBare(bare!, seed!);
           const store = new MemoryReviewJobStore();
           await store.enqueueIssue(
-            kind === "implement" ? makeIssueJob() : makeIssueJob({ mode: "follow-up", prNumber: 19, headSha: "abc123" })
+            kind === "implement"
+              ? makeIssueJob()
+              : makeIssueJob({
+                  mode: "follow-up",
+                  prNumber: 19,
+                  headSha: "abc123",
+                  trigger: {
+                    event: "comment",
+                    commentId: 101,
+                    sender: "alice",
+                    body: "please fix the typo in app.txt",
+                  },
+                })
           );
           const api = makeIssueApi({
             getRepo: async () => ({
@@ -3050,6 +3094,19 @@ describe("pi worker engine-scratch guard", () => {
                     created_at: "",
                     updated_at: "",
                   }),
+                }
+              : {}),
+            ...(kind === "follow-up"
+              ? {
+                  listIssueComments: async () => [
+                    {
+                      id: 101,
+                      body: "please fix the typo in app.txt",
+                      user: { login: "alice" },
+                      created_at: "",
+                      updated_at: "",
+                    },
+                  ],
                 }
               : {}),
           });

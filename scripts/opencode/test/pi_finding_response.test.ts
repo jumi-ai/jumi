@@ -155,6 +155,15 @@ describe("pi follow-up finding responses", () => {
           created_at: "",
           updated_at: "",
         }),
+        listIssueComments: async () => [
+          {
+            id: 101,
+            body: "please address the fp note in src/a.ts",
+            user: { login: "alice" },
+            created_at: "",
+            updated_at: "",
+          },
+        ],
       });
       const calls: Array<{
         owner: string;
@@ -183,6 +192,12 @@ describe("pi follow-up finding responses", () => {
         issueNumber: 1,
         prNumber: 7,
         headSha: "abc123",
+        trigger: {
+          event: "comment",
+          commentId: 101,
+          sender: "alice",
+          body: "please address the fp note in src/a.ts",
+        },
         config: { workdir: work, home: work, giteaUrl: "https://example", giteaToken: "t", botUsername: "jumi" },
         api: api as never,
         logger: (message: string) => {
