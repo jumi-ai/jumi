@@ -26,6 +26,7 @@ import {
   makeReviewHarnessTempRoot,
   OPENCODE_REVIEW_FILE_TOOLS,
   openCodeReviewShellPluginCode,
+  piReviewShellSandboxRules,
   REVIEW_PLUGIN_STARTUP_WATCH_INTERVAL_MS,
   REVIEW_SANDBOX_MIN_ABI,
   REVIEW_SANDBOX_WRAPPER_ENV,
@@ -337,6 +338,79 @@ describe("resolveReviewSpawnSandbox", () => {
     // allow-list, and HOME is never granted to shells.
     expect(rules.readWrite.join("\n")).not.toContain("jumi-review-");
     expect(rules.readWrite.join("\n")).not.toContain("/data");
+  });
+
+  test("pi reviewer rules keep the checkout and git dirs read-only, scratch writable (jumi#1270)", () => {
+    const rules = piReviewShellSandboxRules({
+      workdir: "/work/repo",
+      scratchDir: "/work/repo/.jumi-tmp/scratch",
+      gitDirs: ["/work/_cache/repo.git"],
+    });
+    // Only job-owned scratch is writable; the checkout and external git
+    // dirs join the read-only set so Landlock denies creates, overwrites,
+    // and removals there while scratch nested inside the checkout stays
+    // writable through rule union.
+    expect(rules.readWrite).toEqual(["/work/repo/.jumi-tmp/scratch"]);
+    expect(rules.readWrite).not.toContain("/work/repo");
+    expect(rules.readOnly).toContain("/work/repo");
+    expect(rules.readOnly).toContain("/work/_cache/repo.git");
+    expect(rules.readOnly).toContain("/usr");
+    expect(rules.readOnly).not.toContain("/tmp");
+    expect([...rules.readWrite, ...rules.readOnly].join("\n")).not.toContain("jumi-review-");
+  });
+
+  test("pi reviewer shells deny checkout and git writes at the filesystem layer (jumi#1270)", async () => {
+    const live = checkReviewSandbox();
+    if (!live.available) {
+      expect(live.reason ?? "").toMatch(/Landlock|executable/);
+      return;
+    }
+    await withWorkspace(async (checkout) => {
+      const scratch = join(checkout, ".jumi-tmp", "scratch");
+      const { mkdir } = await import("node:fs/promises");
+      await mkdir(scratch, { recursive: true });
+      Bun.spawnSync(["git", "init", "-q", checkout], { stdout: "pipe", stderr: "pipe" });
+      const tracked = join(checkout, "tracked.txt");
+      const canary = join(checkout, ".git", "canary");
+      await mkdir(join(checkout, ".git"), { recursive: true });
+      await writeFile(tracked, "original-tracked\n");
+      await writeFile(canary, "original-canary\n");
+      const rules = piReviewShellSandboxRules({ workdir: checkout, scratchDir: scratch });
+      const run = (script: string) => {
+        const proc = Bun.spawnSync(reviewSandboxArgv(rules, ["sh", "-c", script]), {
+          cwd: checkout,
+          stdout: "pipe",
+          stderr: "pipe",
+          env: { PATH: process.env.PATH ?? "/usr/bin:/bin", TMPDIR: scratch },
+        });
+        return { exitCode: proc.exitCode, out: String(proc.stdout ?? ""), err: String(proc.stderr ?? "") };
+      };
+      // Scratch control is writable through the production wrapper.
+      const scratchOk = run(`echo control > ${scratch}/control && cat ${scratch}/control`);
+      expect(scratchOk.exitCode).toBe(0);
+      expect(scratchOk.out.trim()).toBe("control");
+      // Direct checkout and Git administrative writes are denied by the
+      // filesystem, not just by command-text matching: both use plain `>`
+      // through the production wrapper, and both keep their contents. The
+      // shell reports the denial on stderr, so grade the combined output.
+      const trackedWrite = run(`echo evil > ${tracked} 2>&1; echo rc=$?`);
+      expect(`${trackedWrite.out}\n${trackedWrite.err}`).toMatch(/Permission denied/);
+      expect(await readFile(tracked, "utf8")).toBe("original-tracked\n");
+      const canaryWrite = run(`echo evil > ${canary} 2>&1; echo rc=$?`);
+      expect(`${canaryWrite.out}\n${canaryWrite.err}`).toMatch(/Permission denied/);
+      expect(await readFile(canary, "utf8")).toBe("original-canary\n");
+      // An allowlisted verb that the command-text predicate cannot parse
+      // (`sed -n 'w ...'` has no `>`) still fails closed at the filesystem.
+      const sedWrite = run(`sed -n 'w ${checkout}/pwned-sed.txt' ${tracked} 2>&1; echo rc=$?`);
+      expect(sedWrite.out).toMatch(/Permission denied/);
+      await expect(readFile(join(checkout, "pwned-sed.txt"), "utf8")).rejects.toThrow();
+      // Reads and ordinary Git inspection still work read-only.
+      const readOk = run(`cat ${tracked}`);
+      expect(readOk.exitCode).toBe(0);
+      expect(readOk.out).toContain("original-tracked");
+      const gitOk = run(`git rev-parse --show-toplevel && git status --porcelain`);
+      expect(gitOk.exitCode).toBe(0);
+    });
   });
 
   test("wrapShellCommand scrubs provider keys and points HOME at scratch", () => {

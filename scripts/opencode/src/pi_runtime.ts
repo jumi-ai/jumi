@@ -1,5 +1,5 @@
 /**
- * Pi production runtime for the OpenCode Go, Grok SuperGrok, Sol plan, and Claude subscription routes (jumi#981, jumi#1114, jumi#1118, jumi#1144).
+ * Pi production runtime for the OpenCode Go (Spark plus opt-in Flash/Ember at max), Grok SuperGrok, Sol plan, and Claude subscription routes (jumi#981, jumi#1114, jumi#1118, jumi#1144, jumi#1315).
  *
  * Glues the deployment-owned Pi configuration (profile catalog file plus
  * route allowlist) to the existing Pi building blocks: the route chain is
@@ -21,11 +21,15 @@ import { createPiGrokSessionDeps, PI_GROK_MODEL, PI_GROK_PROVIDER } from "./pi_g
 import { PI_HOP_MAX_ROUTES } from "./pi_hop.ts";
 import {
   createPiGoSessionId,
+  isPiGoCandidateModel,
   PI_GO_BASE_URL,
+  PI_GO_EMBER_MODEL_ID,
+  PI_GO_FLASH_MODEL_ID,
   PI_GO_MODEL_ID,
   PI_GO_PROVIDER_ID,
   piGoMissingKeyMessage,
   resolvePiGoApiKey,
+  withPiGoCandidateTransport,
   withPiGoTransport,
 } from "./pi_opencode_go.ts";
 import { narrowPiRoutesWithRepo, type PiDataScope, type PiProfileCatalog } from "./pi_profiles.ts";
@@ -119,28 +123,42 @@ export interface PiGoSessionDeps {
  * `ModelRuntime` with the `opencode-go` provider wrapped so every request
  * carries the Go routing header plus the actual-agent identity. Missing key
  * fails closed as provider auth death before any fetch; the key never
- * appears in the error text.
+ * appears in the error text. When `modelId` names a Flash/Ember candidate,
+ * the candidate transport enforces the exact model plus explicit `max` on
+ * every request (no Spark substitution); otherwise the Spark session is
+ * built (preserved, no explicit effort).
  */
 export async function createPiGoSessionDeps(opts: {
   env?: Record<string, string | undefined>;
   readFile?: (path: string) => string;
   sessionId?: string;
+  modelId?: string;
 }): Promise<PiGoSessionDeps> {
   const env = opts.env ?? process.env;
   const resolved = resolvePiGoApiKey(env, opts.readFile);
   if (!resolved.key) {
     throw new Error(piGoMissingKeyMessage(resolved.filePath, resolved.fileError));
   }
+  const modelId = (opts.modelId ?? PI_GO_MODEL_ID).trim();
+  const isCandidate = isPiGoCandidateModel(modelId);
+  if (modelId !== PI_GO_MODEL_ID && !isCandidate) {
+    throw new Error(`refusing the OpenCode Go request: model ${PI_GO_PROVIDER_ID}/${modelId} is not a wired Go model`);
+  }
   const sessionId = opts.sessionId ?? createPiGoSessionId();
   const runtime = await ModelRuntime.create({ modelsPath: null, refreshOnCreate: false } as never);
-  const provider = withPiGoTransport(opencodeGoProvider());
+  const baseProvider = opencodeGoProvider();
+  // Spark keeps the header/identity transport; candidates add the exact
+  // model plus explicit `max` enforcement (same header/identity inside).
+  const provider = isCandidate
+    ? withPiGoTransport(withPiGoCandidateTransport(baseProvider))
+    : withPiGoTransport(baseProvider);
   (runtime as unknown as { registerNativeProvider: (provider: unknown) => void }).registerNativeProvider(provider);
   const model = (runtime as unknown as { getModel: (provider: string, model: string) => unknown }).getModel(
     PI_GO_PROVIDER_ID,
-    PI_GO_MODEL_ID
+    modelId
   );
   if (!model) {
-    throw new Error(`refusing the OpenCode Go request: model ${PI_GO_PROVIDER_ID}/${PI_GO_MODEL_ID} is not registered`);
+    throw new Error(`refusing the OpenCode Go request: model ${PI_GO_PROVIDER_ID}/${modelId} is not registered`);
   }
   // The freshly re-read file key wins without mutating the process env: a
   // rotation applies to the next session with no restart, and concurrent jobs
@@ -161,12 +179,16 @@ export async function createPiGoSessionDeps(opts: {
 }
 
 /**
- * Shared route-dispatch contract (jumi#1114, extended by jumi#1118 for Grok, jumi#1144 for Claude).
- * Go routes build the Go session; Grok SuperGrok routes build the Grok
+ * Shared route-dispatch contract (jumi#1114, extended by jumi#1118 for Grok, jumi#1144 for Claude, jumi#1315 for Go Flash/Ember).
+ * Go routes (Spark plus Flash/Ember candidates at `max`) build the Go session for the exact route model;
+ * Grok SuperGrok routes build the Grok
  * session; Sol plan routes build the Sol session; Claude subscription routes build the Claude helper session; anything else is denied
  * without substitution. Production dispatch
  * (`src/pi_jobs.ts`) and eval harnesses share this entrypoint so the payer,
- * model, and effort never drift between call sites.
+ * model, and effort never drift between call sites. Simply relaxing startup
+ * could send a different model than the one in the attempt stamp, so the
+ * session is always built for `route.model` (never the Spark constant) and
+ * the candidate transport enforces that model plus `max` on every request.
  */
 export async function createPiSessionDepsForRoute(
   route: { provider: string; model: string; endpoint: string },
@@ -208,11 +230,15 @@ export async function createPiSessionDepsForRoute(
     });
     return { modelRuntime: deps.modelRuntime, model: deps.model, allowedFetchHosts: [...deps.allowedFetchHosts] };
   }
-  if (route.provider === PI_GO_PROVIDER_ID && route.model === PI_GO_MODEL_ID) {
+  if (
+    route.provider === PI_GO_PROVIDER_ID &&
+    (route.model === PI_GO_MODEL_ID || route.model === PI_GO_FLASH_MODEL_ID || route.model === PI_GO_EMBER_MODEL_ID)
+  ) {
     const deps = await createPiGoSessionDeps({
       ...(opts.env !== undefined ? { env: opts.env } : {}),
       ...(opts.readFile !== undefined ? { readFile: opts.readFile } : {}),
       sessionId,
+      modelId: route.model,
     });
     const hosts = new Set<string>(deps.allowedFetchHosts);
     try {

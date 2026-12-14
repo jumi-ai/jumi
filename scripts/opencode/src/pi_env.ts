@@ -1,10 +1,5 @@
 /**
- * Deployment-owned Pi profile catalog env (jumi#981).
- *
- * Pure startup validation: no Pi SDK imports, so a legacy process never
- * imports or initializes Pi. Both loaders (`config.ts`, `worker_config.ts`)
- * call `validatePiStartupEnv` when `JUMI_HARNESS_MODE=pi`; legacy mode never
- * calls it and never reads the file.
+ * Deployment-owned Pi profile catalog env (jumi#981). Pure startup validation: no Pi SDK imports, so a legacy process never imports Pi. Both loaders call `validatePiStartupEnv` when `JUMI_HARNESS_MODE=pi`; legacy never reads the file.
  */
 
 import { readFileSync } from "node:fs";
@@ -16,14 +11,24 @@ export const PI_PROFILES_FILE_ENV = "JUMI_PI_PROFILES_FILE" as const;
 export const PI_ALLOWED_ROUTES_ENV = "JUMI_PI_ALLOWED_ROUTES" as const;
 
 /**
- * The only wired transport serves this exact shape. Source of truth for the
+ * Wired transports and their exact shapes. Source of truth for the
  * values is `src/pi_opencode_go.ts` (`PI_GO_PROVIDER_ID`, `PI_GO_MODEL_ID`,
- * `PI_GO_SKU`); they are repeated here so legacy startup validation stays
- * free of Pi imports.
+ * `PI_GO_SKU`, plus the Flash/Ember candidate tuples); they are repeated
+ * here so legacy startup validation stays free of Pi imports.
  */
 const WIRED_GO_PROVIDER = "opencode-go";
 const WIRED_GO_MODEL = "muse-spark-1.3-contributor";
 const WIRED_GO_SKU = "contributor";
+const WIRED_GO_FLASH_MODEL = "deepseek-v4.1-flash";
+const WIRED_GO_FLASH_SKU = "standard";
+const WIRED_GO_FLASH_POOL = "go-pool";
+const WIRED_GO_EMBER_MODEL = "muse-ember-1.1-free";
+const WIRED_GO_EMBER_SKU = "free";
+const WIRED_GO_EMBER_POOL = "go-ember-free";
+const WIRED_GO_PAYER = "go-subscription";
+const WIRED_GO_CREDENTIAL_REF = "env:OPENCODE_API_KEY";
+const WIRED_GO_EFFORT = "max";
+const WIRED_GO_INFERENCE_ENDPOINT = "https://opencode.ai/inference/go";
 const WIRED_GROK_PROVIDER = "xai";
 const WIRED_GROK_MODEL = "grok-4.7";
 const WIRED_GROK_EFFORT = "high";
@@ -162,6 +167,19 @@ export function isPiPrivateEligiblePayer(payer: string): boolean {
 function isPublicOnlyScopes(scopes: readonly string[]): boolean {
   return scopes.length === 1 && scopes[0] === "public";
 }
+function isGoCandidateTuple(profile: PiStartupProfile, model: string, sku: string, pool: string): boolean {
+  return (
+    profile.provider === WIRED_GO_PROVIDER &&
+    profile.model === model &&
+    (profile.effort ?? "").trim().toLowerCase() === WIRED_GO_EFFORT &&
+    (profile.sku ?? "").trim().toLowerCase() === sku &&
+    profile.payer === WIRED_GO_PAYER &&
+    profile.fundingPool === pool &&
+    profile.credentialRef === WIRED_GO_CREDENTIAL_REF &&
+    profile.endpoint.replace(/\/+$/, "") === WIRED_GO_INFERENCE_ENDPOINT.replace(/\/+$/, "") &&
+    isPublicOnlyScopes(profile.scopes)
+  );
+}
 
 function isPublicAndPrivateScopes(scopes: readonly string[]): boolean {
   return scopes.length === 2 && scopes.includes("public") && scopes.includes("private");
@@ -226,10 +244,25 @@ export function validatePiStartupEnv(
           `that route serves public scope only`
       );
     }
+    if (
+      profile.provider === WIRED_GO_PROVIDER &&
+      (profile.model === WIRED_GO_FLASH_MODEL ||
+        profile.model === WIRED_GO_EMBER_MODEL ||
+        (profile.sku ?? "").trim().toLowerCase() === WIRED_GO_FLASH_SKU.toLowerCase() ||
+        (profile.sku ?? "").trim().toLowerCase() === WIRED_GO_EMBER_SKU.toLowerCase()) &&
+      profile.scopes.includes("private")
+    ) {
+      throw new Error(
+        `${source} profile ${JSON.stringify(name)} declares private scope on a Go candidate route: ` +
+          `Go Flash and Ember routes serve public scope only`
+      );
+    }
     const isGo =
       profile.provider === WIRED_GO_PROVIDER &&
       profile.model === WIRED_GO_MODEL &&
       (profile.sku ?? "").trim().toLowerCase() === WIRED_GO_SKU;
+    const isGoFlash = isGoCandidateTuple(profile, WIRED_GO_FLASH_MODEL, WIRED_GO_FLASH_SKU, WIRED_GO_FLASH_POOL);
+    const isGoEmber = isGoCandidateTuple(profile, WIRED_GO_EMBER_MODEL, WIRED_GO_EMBER_SKU, WIRED_GO_EMBER_POOL);
     const isGrok =
       profile.provider === WIRED_GROK_PROVIDER &&
       profile.model === WIRED_GROK_MODEL &&
@@ -256,10 +289,23 @@ export function validatePiStartupEnv(
       profile.endpoint.replace(/\/+$/, "") === WIRED_CLAUDE_ENDPOINT.replace(/\/+$/, "") &&
       (isPublicOnlyScopes(profile.scopes) ||
         (isPublicAndPrivateScopes(profile.scopes) && isPiPrivateEligiblePayer(profile.payer)));
-    if (!isGo && !isGrok && !isSol && !isClaude) {
+    if (!isGo && !isGoFlash && !isGoEmber && !isGrok && !isSol && !isClaude) {
+      // A Go-shaped profile that is not exactly Spark, Flash, or Ember is
+      // rejected here (not admitted as Spark): this documents the required
+      // pool relationship and rejects inconsistent new configurations.
+      // Flash aliases must share `go-pool` with Spark; Ember aliases must
+      // use `go-ember-free`. Any other pool, SKU, effort, payer,
+      // credential, endpoint, or scope fails as "route not wired".
       throw new Error(
         `route not wired: ${JSON.stringify(name)} (provider ${JSON.stringify(profile.provider)}, ` +
-          `model ${JSON.stringify(profile.model)}): only the OpenCode Go, Grok SuperGrok, Sol plan, and Claude subscription routes are wired in pi mode`
+          `model ${JSON.stringify(profile.model)}): only the OpenCode Go (Spark, Flash at max on go-pool, Ember at max on go-ember-free), Grok SuperGrok, Sol plan, and Claude subscription routes are wired in pi mode`
+      );
+    }
+    // Go candidates are public GitHub-only: require explicit FORGE=github.
+    // Gitea or a missing forge refuses before any fetch without changing Spark.
+    if ((isGoFlash || isGoEmber) && (env["FORGE"] ?? "").trim() !== "github") {
+      throw new Error(
+        `route not wired: ${JSON.stringify(name)} needs explicit FORGE=github for the Go Flash/Ember candidate (got ${JSON.stringify(env["FORGE"] ?? "(none)")})`
       );
     }
     if (isClaude && (env["JUMI_ALLOW_UNSANDBOXED_REVIEWS"] ?? "").trim() === "1") {

@@ -19,9 +19,16 @@ import { errorMessage } from "./util/error.ts";
  * - Harness temp root (prompt file, MCP configs, XDG dirs, session DB) lives
  *   outside the checkout (`os.tmpdir()/jumi-review-*`), created per spawn by
  *   `makeReviewHarnessTempRoot`. It is never in the shell allow-list.
- * - Shell rules (`reviewShellSandboxRules`) grant RW on the checkout and the
- *   scratch dir only, RO on toolchains/system paths *without* `/tmp` (so the
- *   outside temp under the shared tmpdir stays unreachable), and no HOME.
+ * - Generic shell rules (`reviewShellSandboxRules`) grant RW on the checkout
+ *   and the scratch dir only, RO on toolchains/system paths *without* `/tmp`
+ *   (so the outside temp under the shared tmpdir stays unreachable), and no
+ *   HOME. Worker, verify, and setup shells keep this RW-checkout shape.
+ * - Pi reviewer shells (`piReviewShellSandboxRules`) keep the checkout and
+ *   any external git dirs read-only and the job-owned scratch dir
+ *   read-write (jumi#1270): Landlock unions overlapping rules, so scratch
+ *   nested inside the checkout stays writable while every other project or
+ *   Git administrative path stays read-only. Reads and Git inspection still
+ *   work; creates, overwrites, and removals do not.
  * - Shells get their own HOME/XDG dirs under scratch
  *   (`sandboxedShellHome`), so tools needing a writable HOME still work.
  * - The wrapper is reused (`review_sandbox.py`); only the policy differs.
@@ -188,12 +195,36 @@ export interface ReviewShellSandboxRuleInput {
  * only; RO on toolchains/system paths without `/tmp`; no harness temp root,
  * no agent HOME, no MCP config. The harness temp root lives outside the
  * checkout (see `makeReviewHarnessTempRoot`), so omitting it here denies it.
+ *
+ * Worker, verify, and setup shells keep this shape: they must write the
+ * checkout (repo tests, build state). Pi reviewer shells must not (jumi#1270)
+ * and use `piReviewShellSandboxRules` instead.
  */
 export function reviewShellSandboxRules(input: ReviewShellSandboxRuleInput): ReviewSandboxRules {
   const scratchDir = input.scratchDir ?? childScratchDir(input.workdir);
   return {
     readWrite: dedupeAbsolute([input.workdir, scratchDir, ...(input.gitDirs ?? [])]),
     readOnly: [...REVIEW_SHELL_READ_ONLY_SYSTEM],
+    devices: [...REVIEW_SANDBOX_DEVICE_PATHS],
+  };
+}
+
+/**
+ * Filesystem policy for one Pi reviewer shell (jumi#1270). The checkout and
+ * any external git dirs are read-only; only the job-owned scratch dir is
+ * read-write. Landlock unions overlapping allow-list entries, so the scratch
+ * dir nested inside the checkout (`<workdir>/.jumi-tmp/scratch`) stays
+ * writable while every other project or Git administrative path denies
+ * create, overwrite, and removal. Reads and ordinary Git inspection
+ * (`rev-parse`, `status`, `diff`, `log`, `ls-files`, `show`) still work
+ * because they need only read access. RO on toolchains/system paths without
+ * `/tmp`; no harness temp root, no agent HOME, no MCP config.
+ */
+export function piReviewShellSandboxRules(input: ReviewShellSandboxRuleInput): ReviewSandboxRules {
+  const scratchDir = input.scratchDir ?? childScratchDir(input.workdir);
+  return {
+    readWrite: dedupeAbsolute([scratchDir]),
+    readOnly: dedupeAbsolute([input.workdir, ...(input.gitDirs ?? [])]).concat([...REVIEW_SHELL_READ_ONLY_SYSTEM]),
     devices: [...REVIEW_SANDBOX_DEVICE_PATHS],
   };
 }

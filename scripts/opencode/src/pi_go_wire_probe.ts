@@ -56,7 +56,7 @@ import { WorkerResultStore } from "./worker_mcp.ts";
 
 // --- Declared expectations (independent of the registration they check) ---
 
-/** The only model this transport serves; hardcoded so a model swap fails. */
+/** The preserved Spark model this probe serves; hardcoded so a model swap fails. */
 export const GO_WIRE_MODEL = "muse-spark-1.3-contributor" as const;
 
 /** Actual-agent identity the wire must carry; hardcoded, not derived. */

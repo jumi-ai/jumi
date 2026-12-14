@@ -25,7 +25,10 @@
  * - Shell sandbox: a probe must report Landlock available (or the deployer
  *   bypass is set) before the session starts; the guarded `bash` override
  *   denies writes and scrubs the per-shell env (canaries, forge tokens, HOME
- *   secrets) while keeping the git proxy host.
+ *   secrets) while keeping the git proxy host. Allowed verbs additionally run
+ *   inside the read-only-checkout Landlock domain (jumi#1270): the checkout
+ *   and Git administrative paths deny create/overwrite/removal at the
+ *   filesystem layer while job-owned scratch stays writable.
  * - Verdict contract is always `required`: a missing or malformed structured
  *   verdict fails the attempt even when `JUMI_REVIEW.md` claims success and
  *   the child exits zero. Selecting the old harness (`legacy`) never
@@ -65,9 +68,9 @@ import {
   allowUnsandboxedReviews,
   ensureSandboxedShellHome,
   findReviewEnvViolations,
+  piReviewShellSandboxRules,
   resolveWorktreeGitDirsSync,
   reviewSandboxWrapperPath,
-  reviewShellSandboxRules,
   wrapShellCommand,
 } from "./review_sandbox.ts";
 import { REVIEW_VERDICT_CONTRACT_REQUIRED, type ReviewVerdictContract } from "./review_verdict_contract.ts";
@@ -289,10 +292,14 @@ export function createGuardedPiBashTool(opts: {
   /**
    * Landlock confinement for the production path (`runPiReviewAttempt`
    * supplies it; direct unit calls omit it and exercise only the deny
-   * predicate). When present, the allowed command runs inside the shell
-   * Landlock domain built from `reviewShellSandboxRules`, so an allowed
-   * verb cannot reach the harness temp, the agent HOME, or the shared
-   * `/tmp` outside the checkout.
+   * predicate). When present, the allowed command runs inside the Pi reviewer
+   * Landlock domain built from `piReviewShellSandboxRules` (jumi#1270): the
+   * checkout and Git administrative paths are read-only at the filesystem
+   * layer while job-owned scratch stays writable, so an allowed verb cannot
+   * reach the harness temp, the agent HOME, or the shared `/tmp` outside the
+   * checkout, nor create, overwrite, or remove reviewed files even when the
+   * command-text predicate misses a shell-syntax bypass. Codemode `bash`
+   * calls route through this same tool, so the same domain applies.
    */
   sandbox?: { scratchDir: string; gitDirs?: readonly string[]; wrapperPath?: string };
 }): {
@@ -329,10 +336,12 @@ export function createGuardedPiBashTool(opts: {
       }
       opts.onCall?.(command, false);
       // The deny predicate above cannot parse shell syntax, so confinement
-      // is defense in depth: allowed verbs run inside the Landlock domain.
+      // is defense in depth: allowed verbs run inside the read-only-checkout
+      // Landlock domain. A command-text rejection alone never proves the
+      // filesystem denies the write; the wrapper below does.
       let spawnCommand = command;
       if (opts.sandbox) {
-        const rules = reviewShellSandboxRules({
+        const rules = piReviewShellSandboxRules({
           workdir: opts.cwd,
           scratchDir: opts.sandbox.scratchDir,
           gitDirs: [...(opts.sandbox.gitDirs ?? [])],
