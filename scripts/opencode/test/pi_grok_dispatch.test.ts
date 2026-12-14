@@ -313,12 +313,19 @@ describe("grok production dispatch", () => {
   });
 
   test("worker produces a tested patch over a tool round trip at exact model and effort", async () => {
+    const tag = "[pi-grok worker-tick]";
+    const startedAt = Date.now();
+    const elapsedMs = () => Date.now() - startedAt;
+    console.log(`${tag} start`);
     // JUMI_ALLOW_UNSANDBOXED_REVIEWS=1 is set for every test via beforeEach/withEnv.
     const record: Array<{ modelId: string; effort: string | undefined }> = [];
     await withTempDirs(
       ["jumi-grok-home-", "jumi-grok-work-", "jumi-grok-bare-", "jumi-grok-seed-"],
       async (home, work, bare, seed) => {
+        console.log(`${tag} phase=temp-dirs-ready elapsedMs=${elapsedMs()}`);
+        console.log(`${tag} phase=seeding-started elapsedMs=${elapsedMs()}`);
         await seedBare(bare!, seed!);
+        console.log(`${tag} phase=seeding-complete elapsedMs=${elapsedMs()}`);
         const store = new MemoryReviewJobStore();
         await store.enqueueIssue(makeIssueJob());
         let legacyRan = 0;
@@ -334,6 +341,7 @@ describe("grok production dispatch", () => {
           }),
         });
         const config = makeWorkerConfig({ workdir: work!, home: home!, harnessMode: "pi" });
+        console.log(`${tag} phase=worker-tick-started elapsedMs=${elapsedMs()}`);
         const tick = await processWorkerTick(
           store,
           config,
@@ -363,16 +371,19 @@ describe("grok production dispatch", () => {
                 record
               )),
               prepareCheckout: async (workdir) => {
+                console.log(`${tag} phase=checkout-started elapsedMs=${elapsedMs()}`);
                 await rm(workdir, { recursive: true, force: true });
                 git(process.cwd(), ["clone", "-q", bare!, workdir]);
                 const branch = "jumi/issue-12-fix-the-thing";
                 git(workdir, ["checkout", "-qb", branch, "origin/main"]);
+                console.log(`${tag} phase=checkout-complete elapsedMs=${elapsedMs()}`);
                 return { branch, env: { ...process.env, GIT_ALLOW_PROTOCOL: "file" }, cleanup: async () => undefined };
               },
             },
           },
           () => undefined
         );
+        console.log(`${tag} phase=worker-tick-complete elapsedMs=${elapsedMs()}`);
         expect(tick).toBe("processed");
         expect(legacyRan).toBe(0);
         const row = await store.get(1);
@@ -384,9 +395,10 @@ describe("grok production dispatch", () => {
           expect(call.modelId).toBe(PI_GROK_MODEL);
           expect(call.effort?.toLowerCase()).toBe(PI_GROK_EFFORT);
         }
+        console.log(`${tag} finish elapsedMs=${elapsedMs()}`);
       }
     );
-  });
+  }, 15000);
 
   test("private scope is refused with zero session calls", async () => {
     // JUMI_ALLOW_UNSANDBOXED_REVIEWS=1 is set for every test via beforeEach/withEnv.

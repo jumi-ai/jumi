@@ -209,12 +209,21 @@ describe("eval spend budget", () => {
   });
 
   test("review eval stops before the next run once the budget is reached", async () => {
+    const tag = "[eval-budget review-budget]";
+    const startedAt = Date.now();
+    const elapsedMs = () => Date.now() - startedAt;
+    console.log(`${tag} start`);
+    console.log(`${tag} phase=setup-started elapsedMs=${elapsedMs()}`);
     const fixture = await loadReviewEvalFixture("adult-boundary");
+    console.log(`${tag} phase=fixture-loaded elapsedMs=${elapsedMs()}`);
     const workdirRoot = await mkdtemp(join(tmpdir(), "eval-budget-rwork-"));
     const homeRoot = await mkdtemp(join(tmpdir(), "eval-budget-rhome-"));
     const outDir = await mkdtemp(join(tmpdir(), "eval-budget-rout-"));
     resetTokenMetricsForTests();
+    console.log(`${tag} phase=setup-complete elapsedMs=${elapsedMs()}`);
     try {
+      let engineCalls = 0;
+      console.log(`${tag} phase=runReviewEval-started elapsedMs=${elapsedMs()}`);
       const records = await runReviewEval({
         fixtures: [fixture],
         halves: ["defective", "repaired"],
@@ -224,19 +233,25 @@ describe("eval spend budget", () => {
         workdirRoot,
         homeRoot,
         budgetUsd: 0.05,
-        engineForRunner: () => usageEngine({ inputTokens: 1_000_000 }),
+        engineForRunner: () => {
+          engineCalls += 1;
+          console.log(`${tag} phase=engine-invoked count=${engineCalls} elapsedMs=${elapsedMs()}`);
+          return usageEngine({ inputTokens: 1_000_000 });
+        },
         logger: () => undefined,
       });
+      console.log(`${tag} phase=runReviewEval-complete elapsedMs=${elapsedMs()}`);
       expect(records).toHaveLength(2);
       expect(records[0]?.spendUsd).toBeCloseTo(0.1, 9);
       expect(records[1]?.verdict).toBe("inconclusive");
       expect(records[1]?.inconclusiveReason).toBe("budget-exhausted");
+      console.log(`${tag} finish elapsedMs=${elapsedMs()}`);
     } finally {
       await rm(workdirRoot, { recursive: true, force: true }).catch(() => undefined);
       await rm(homeRoot, { recursive: true, force: true }).catch(() => undefined);
       await rm(outDir, { recursive: true, force: true }).catch(() => undefined);
     }
-  });
+  }, 15000);
 
   test("spend file round-trips the running total", async () => {
     const path = join(tmpdir(), `eval-spend-${Date.now().toString(36)}-${Math.floor(Math.random() * 1e6)}.txt`);

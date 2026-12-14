@@ -1,6 +1,8 @@
 import { isAssignedToBot, isIssuePickedUp, isPullRequestIssue, type PickupPolicy } from "./assignee.ts";
 import { DEPENDENCY_GRAPH_CAP } from "./dependencies.ts";
 import { extractClosingIssueNumbers, isAssignedForeignPR, isForeignPrIdentity } from "./gitea_issues.ts";
+import type { LockReleaseSweepProbes } from "./lock_release_sweep.ts";
+import { assignedLockReleaseJobs, isStrictSweep } from "./lock_release_sweep.ts";
 import type { LinkedIssue, Pull, Repo, Task } from "./ports.ts";
 import type { GiteaIssuePayload, GiteaPRPayload, IssueJob } from "./types.ts";
 import { errorMessage } from "./util/error.ts";
@@ -313,6 +315,8 @@ export async function blockedIssueJobsToEnqueue(
   return blockedIssueJobsFrom(owner, repo, payload.issue.number, payload.repository, payload.action, policy, api);
 }
 
+export type { LockReleaseSweepProbes } from "./lock_release_sweep.ts";
+
 export async function assignedIssueJobsToEnqueue(
   owner: string,
   repo: string,
@@ -326,9 +330,23 @@ export async function assignedIssueJobsToEnqueue(
       opts?: { state?: "open" | "closed" | "all"; type?: "issues" | "pulls"; assignedBy?: string }
     ): Promise<LinkedIssue[]>;
     getIssue(owner: string, repo: string, index: number): Promise<Task>;
+    listOpenPulls?: (owner: string, repo: string) => Promise<Pull[]>;
   },
-  exclude: ReadonlySet<number> = new Set()
+  exclude: ReadonlySet<number> = new Set(),
+  sweep?: LockReleaseSweepProbes
 ): Promise<Omit<IssueJob, "delivery" | "receivedAt">[]> {
+  if (isStrictSweep(sweep)) {
+    return assignedLockReleaseJobs(
+      owner,
+      repo,
+      repository,
+      action,
+      policy,
+      api,
+      exclude,
+      sweep as LockReleaseSweepProbes
+    );
+  }
   const listed = await api.listRepoIssues(owner, repo, {
     state: "open",
     type: "issues",
@@ -391,7 +409,8 @@ export async function pullWaitClearJobsToEnqueue(
     ): Promise<LinkedIssue[]>;
     getRepo?(owner: string, repo: string): Promise<Repo>;
   },
-  logger?: (message: string) => void
+  logger?: (message: string) => void,
+  sweep?: LockReleaseSweepProbes
 ): Promise<Omit<IssueJob, "delivery" | "receivedAt">[]> {
   const { owner, repo } = assertRepositoryPolicy(payload.repository, policy);
   const pr = payload.pull_request;
@@ -405,6 +424,7 @@ export async function pullWaitClearJobsToEnqueue(
   };
 
   let blocksError: unknown;
+  let sweepError: unknown;
   if ((payload.action === "closed" || payload.action === "merged") && api.listIssueBlocks) {
     try {
       const numbers = new Set<number>([pr.number, ...extractClosingIssueNumbers(pr)]);
@@ -424,23 +444,42 @@ export async function pullWaitClearJobsToEnqueue(
 
   if (api.listRepoIssues && shouldWakeAssignedIssues(payload, owner, repo, policy)) {
     const pulls = await api.listOpenPulls(owner, repo);
+    if (!Array.isArray(pulls)) throw new Error("open-pull lookup incomplete");
     const remainingLock = pulls.some(
-      (open) => open.number !== pr.number && isAssignedForeignPR(open, owner, repo, policy.botUsername, policy)
+      (open) =>
+        open != null &&
+        typeof open === "object" &&
+        open.number !== pr.number &&
+        isAssignedForeignPR(open, owner, repo, policy.botUsername, policy)
     );
     if (!remainingLock) {
-      const assigned = await assignedIssueJobsToEnqueue(
-        owner,
-        repo,
-        payload.repository,
-        payload.action,
-        policy,
-        { listRepoIssues: api.listRepoIssues, getIssue: api.getIssue },
-        new Set([pr.number])
-      );
-      for (const job of assigned) add(job);
+      try {
+        const assigned = await assignedIssueJobsToEnqueue(
+          owner,
+          repo,
+          payload.repository,
+          payload.action,
+          policy,
+          {
+            listRepoIssues: api.listRepoIssues,
+            getIssue: api.getIssue,
+            ...(api.listOpenPulls ? { listOpenPulls: api.listOpenPulls } : {}),
+          },
+          new Set([pr.number]),
+          sweep
+        );
+        for (const job of assigned) add(job);
+      } catch (err) {
+        // A sweep failure must not discard healthy dependency-wake partials
+        // already collected above; they still enqueue. Rethrown below when
+        // nothing healthy was produced, preserving the retryable behavior.
+        sweepError = err;
+        logger?.(`failed to wake assigned issues: ${errorMessage(err)}`);
+      }
     }
   }
 
   if (blocksError && jobs.length === 0) throw blocksError;
+  if (sweepError && jobs.length === 0) throw sweepError;
   return jobs;
 }

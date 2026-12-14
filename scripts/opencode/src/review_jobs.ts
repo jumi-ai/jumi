@@ -1203,10 +1203,14 @@ function roleGateStatusFromMs(input: {
   };
 }
 
-const BACKOFF_ERROR_PREDICATE = `(error IS NULL OR error LIKE 'infra-retry:%' OR error LIKE 'quota-wait:%' OR error LIKE '${GITHUB_RATE_LIMIT_WAIT_PREFIX}%' OR error LIKE 'ci-lookup-retry:%' OR error LIKE 'ci-wait-pending:%' OR error LIKE 'ci-wait-absent:%' OR error LIKE 'strict-refresh-wait:%' OR error LIKE 'conflict-wait:%' OR error LIKE 'conflict-lookup-retry:%' OR error LIKE '${PI_CONFLICT_BASE_MOVED_PREFIX}%')`;
+const BACKOFF_ERROR_PREDICATE = `(error IS NULL OR error LIKE 'infra-retry:%' OR error LIKE 'quota-wait:%' OR error LIKE '${GITHUB_RATE_LIMIT_WAIT_PREFIX}%' OR error LIKE 'ci-lookup-retry:%' OR error LIKE 'ci-wait-pending:%' OR error LIKE 'ci-wait-absent:%' OR error LIKE 'strict-refresh-wait:%' OR error LIKE 'conflict-wait:%' OR error LIKE 'conflict-lookup-retry:%' OR error LIKE '${PI_CONFLICT_BASE_MOVED_PREFIX}%' OR error LIKE 'pi-final-retry:%')`;
 
 function isPiConflictBaseMovedBackoffMarker(error: string | null | undefined): boolean {
   return typeof error === "string" && error.startsWith(PI_CONFLICT_BASE_MOVED_PREFIX);
+}
+
+function isPiFinalRetryBackoffMarker(error: string | null | undefined): boolean {
+  return typeof error === "string" && error.startsWith("pi-final-retry:");
 }
 
 function isBackoffMarker(error: string | null | undefined): boolean {
@@ -1219,7 +1223,8 @@ function isBackoffMarker(error: string | null | undefined): boolean {
     isStrictRefreshWaitMarker(error) ||
     isConflictWaitMarker(error) ||
     isConflictLookupRetryMarker(error) ||
-    isPiConflictBaseMovedBackoffMarker(error)
+    isPiConflictBaseMovedBackoffMarker(error) ||
+    isPiFinalRetryBackoffMarker(error)
   );
 }
 
@@ -1502,7 +1507,7 @@ function leasesWorkerKinds(kinds: readonly JobKind[]): boolean {
   return kinds.some((kind) => isWorkerKind(kind));
 }
 
-function isImplementTerminal(
+export function isImplementTerminal(
   row: Pick<ReviewJobRecord, "kind" | "state" | "resultReason" | "payload">,
   job: IssueJob
 ): boolean {

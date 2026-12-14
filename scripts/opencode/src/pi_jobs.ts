@@ -69,9 +69,12 @@ import { guardAndPushPiWorkerBranch, settlePiClosedPrCheckoutSkip } from "./pi_p
 import {
   checkPiHandoff,
   classifyPiProviderOutcome,
+  isPiBenignNormalStop,
+  PI_HARNESS_NO_VERDICT,
   type PiAdapterResult,
   type PiProviderOutcome,
   type PiResolvedRoute,
+  sanitizePiHarnessIncompleteReason,
 } from "./pi_profiles.ts";
 import type { PiDeployment } from "./pi_runtime.ts";
 import { createPiSessionDepsForRoute, piChainForJob, piScopeForRepo } from "./pi_runtime.ts";
@@ -129,13 +132,7 @@ import { handlePiRedCiNoChanges } from "./pi_red_ci.ts";
 import { runPiReviewAttempt } from "./pi_review.ts";
 import { tryPublishPiCarry } from "./pi_review_carry.ts";
 import { loadPiReviewBaseInstructions } from "./pi_review_instructions.ts";
-import {
-  appendPiVerifyNote,
-  buildPiWorkerPromptWithVerify,
-  invokePiWorkerWithVerify,
-  loadPiVerifyForJob,
-  withPiVerifyDescription,
-} from "./pi_verify_job.ts";
+import { buildPiWorkerPromptWithVerify, invokePiWorkerWithVerify, loadPiVerifyForJob } from "./pi_verify_job.ts";
 import type { PiWorkerIntent } from "./pi_worker.ts";
 import { loadPiWorkerReviewRulesForJob } from "./pi_worker_review_rules.ts";
 import type { IssueApi, Pull, ReviewApi } from "./ports.ts";
@@ -297,6 +294,16 @@ export function piSessionToAdapterResult(
     }
     return { kind: "ok", message, ...telemetry };
   }
+  // Harness-owned incomplete after a normal model stop: assistant
+  // `stop=stop`, a captured 2xx, and no provider error or caller
+  // cancellation. Keep the harness cause (sanitized, no dynamic suffixes)
+  // as a terminal failure: no hop, no requeue, no retry.
+  if (isPiBenignNormalStop(provider)) {
+    const safe = sanitizePiHarnessIncompleteReason(reason, message);
+    const extra: { providerStatus?: number } = {};
+    if (provider?.status !== undefined) extra.providerStatus = provider.status;
+    return { kind: "provider-failure", message: safe, retryable: false, ...extra, ...telemetry };
+  }
   const classified = classifyPiProviderOutcome(provider ?? null);
   if (
     provider &&
@@ -309,9 +316,10 @@ export function piSessionToAdapterResult(
     return classified;
   }
   // No provider signal (harness-side incomplete: no verdict, ambient
-  // destinations, timeout with no turn): keep the terminal failure.
+  // destinations, timeout with no turn): keep the terminal failure with a
+  // sanitized harness cause (no dynamic suffixes).
   if (classified.kind === "cancelled") return classified;
-  const text = (reason ?? message).slice(0, 500);
+  const text = sanitizePiHarnessIncompleteReason(reason, message);
   return { kind: "provider-failure", message: text, retryable: false, ...telemetry };
 }
 
@@ -361,9 +369,31 @@ export type PiTransientDecision = { action: "infra-throw"; error: PiInfraRetryEr
  */
 export class PiInfraRetryError extends EngineFailedError {
   readonly piAttempt?: PiAttemptStamp;
-  constructor(message: string, retryAfterMs?: number, piAttempt?: PiAttemptStamp) {
+  readonly providerStatus?: number;
+  readonly retryable?: boolean;
+  constructor(
+    message: string,
+    retryAfterMs?: number,
+    piAttempt?: PiAttemptStamp,
+    extra?: { providerStatus?: number; retryable?: boolean }
+  ) {
     super(message, true, retryAfterMs !== undefined ? { retryAfterMs } : undefined);
     if (piAttempt) this.piAttempt = piAttempt;
+    if (extra?.providerStatus !== undefined) this.providerStatus = extra.providerStatus;
+    if (extra?.retryable !== undefined) this.retryable = extra.retryable;
+  }
+}
+
+/** Park request for one delayed final attempt after 5xx exhaustion (jumi#1289). */
+export class PiFinalRetryParkError extends EngineFailedError {
+  readonly piAttempt?: PiAttemptStamp;
+  readonly providerStatus?: number;
+  readonly retryable?: boolean;
+  constructor(message: string, opts?: { piAttempt?: PiAttemptStamp; providerStatus?: number; retryable?: boolean }) {
+    super(message, false);
+    if (opts?.piAttempt) this.piAttempt = opts.piAttempt;
+    if (opts?.providerStatus !== undefined) this.providerStatus = opts.providerStatus;
+    if (opts?.retryable !== undefined) this.retryable = opts.retryable;
   }
 }
 
@@ -389,9 +419,14 @@ export function decidePiTransientRetry(
     return { action: "terminal" };
   }
   const retryAfterMs = result.retryAfterMs;
+  const providerStatus = (result as { providerStatus?: number }).providerStatus;
+  const retryable = (result as { retryable?: boolean }).retryable;
   return {
     action: "infra-throw",
-    error: new PiInfraRetryError(reason, retryAfterMs, piAttempt),
+    error: new PiInfraRetryError(reason, retryAfterMs, piAttempt, {
+      ...(providerStatus !== undefined ? { providerStatus } : {}),
+      ...(retryable !== undefined ? { retryable } : {}),
+    }),
   };
 }
 
@@ -886,7 +921,7 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
       const terminalStore =
         (terminalAttempt ? piRouteStores.get(terminalAttempt.sessionId) : undefined) ?? makePiRouteStore();
       if (!terminalStore.hasVerdict()) {
-        const reason = "Incomplete review: no verdict";
+        const reason = PI_HARNESS_NO_VERDICT;
         await persistPi({ kind: "error", error: reason, piAttempt: hop.stamp });
         throw new EngineFailedError(`pi review ${reason.toLowerCase()}`, false);
       }
@@ -1020,6 +1055,29 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
       // `requeueInfra`, and a persisted result would block the requeue.
       const transient = decidePiTransientRetry(opts.prevError ?? null, nowMsOf(opts.seams), hop.result, reason, stamp);
       if (transient.action === "infra-throw") throw transient.error;
+      // Ordinary ladder exhausted. Qualifying GitHub Pi Go/Spark 5xx parks
+      // one delayed final attempt; other classes keep the terminal failure.
+      {
+        const providerStatus = (hop.result as { providerStatus?: number } | undefined)?.providerStatus;
+        const { shouldParkFinalRetry } = await import("./pi_final_retry.ts");
+        if (
+          shouldParkFinalRetry({
+            forgeKind: opts.forgeKind ?? "gitea",
+            harnessMode: "pi",
+            kind: "review",
+            hasResultMarkdown: false,
+            providerStatus: providerStatus ?? null,
+            retryable: hop.result?.retryable ?? false,
+            stamp,
+          })
+        ) {
+          throw new PiFinalRetryParkError(reason, {
+            piAttempt: stamp,
+            ...(providerStatus !== undefined ? { providerStatus } : {}),
+            retryable: true,
+          });
+        }
+      }
       await persistPi({ kind: "error", error: reason, piAttempt: stamp });
     }
     await persistPi({ kind: "error", error: reason, piAttempt: stamp });
@@ -2097,19 +2155,19 @@ export async function runPiWorkerJob(
     await abandonPiWorkerTerminalProvenance(piProvenanceOpts, result, log);
     if ((opts.kind === "follow-up" || opts.kind === "conflict") && opts.prNumber !== undefined) {
       const rawDescription = await resolveWorkerPrBody(store, workdir, log, prSeed);
-      const description = withPiVerifyDescription(rawDescription, piVerifyNote);
       const refreshed = await refreshPiWorkerPrBody({
         api: opts.api,
         owner: opts.owner,
         repo: opts.repo,
         prNumber: opts.prNumber,
         issueNumber: opts.issueNumber,
-        description,
+        description: rawDescription,
         remaining: store.getPrRemaining(),
         runner: { type: "pi", model: hop.route.name },
         secrets: workerPublishSecrets(opts.config.giteaToken, []),
         ...(piClosingKeyword !== undefined ? { closingKeyword: piClosingKeyword } : {}),
         ...(opts.headSha ? { fallbackHeadSha: opts.headSha } : {}),
+        ...(piVerifyNote !== undefined ? { verifyNote: piVerifyNote } : {}),
         log,
       });
       await maybeQueuePiBodyOnlyReview({
@@ -2313,7 +2371,7 @@ async function publishPiWorkerRelease(
       });
     }
   }
-  const baseBody =
+  const body =
     opts.kind === "implement"
       ? buildPiFirstPrBody({
           issueNumber: opts.issueNumber,
@@ -2322,12 +2380,12 @@ async function publishPiWorkerRelease(
           runner: { type: "pi", model: opts.hopRoute.name },
           secrets: workerPublishSecrets(opts.config.giteaToken, []),
           ...(firstClosingKeyword !== undefined ? { closingKeyword: firstClosingKeyword } : {}),
+          ...(opts.verifyNote !== undefined ? { verifyNote: opts.verifyNote } : {}),
         })
       : opts.prBody;
   // Verify outcome is trusted parent text (jumi#904/#1110): the review prompt
-  // already includes the PR body as `<body>`, so this line is the review
-  // context too.
-  const body = appendPiVerifyNote(baseBody, opts.verifyNote);
+  // already includes the PR body as `<body>`, so the owned receipt inside the
+  // fenced region is the review context too.
   if (opts.kind === "implement") {
     const base = firstDefaultBranch ?? (await (opts.api as IssueApi).getRepo(opts.owner, opts.repo)).default_branch;
     const pr = await (opts.api as IssueApi).createPullRequest(opts.owner, opts.repo, {
