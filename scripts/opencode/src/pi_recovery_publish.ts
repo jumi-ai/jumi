@@ -71,6 +71,10 @@ export async function publishPiPersistedReview(
       // the exact head SHA is required and a merged/closed PR still
       // reports posted. A missing effect still needs the full open-PR
       // gate below before withholding.
+      const { resolveSavedOutcomeAdvisoryInputs: resolveAdvisoryDone } = await import("./server_recovery.ts");
+      const advisoryDone = await resolveAdvisoryDone(api, row, config.botUsername).catch(
+        () => ({}) as { previousFindings?: string[]; reviewRound?: number }
+      );
       let done: Awaited<ReturnType<typeof readPiRecoveryAttribution>>;
       try {
         done = await readPiRecoveryAttribution({
@@ -82,6 +86,9 @@ export async function publishPiPersistedReview(
           botUsername: config.botUsername,
           runner: row.resultRunner ?? null,
           markdown,
+          rowId: row.id,
+          ...(advisoryDone.previousFindings ? { previousFindings: advisoryDone.previousFindings } : {}),
+          ...(advisoryDone.reviewRound !== undefined ? { reviewRound: advisoryDone.reviewRound } : {}),
         });
       } catch (err) {
         logger(errorMessage(err));
@@ -117,6 +124,10 @@ export async function publishPiPersistedReview(
   // Attribution before the open-PR gate: both-present needs no writes, so
   // only the exact head SHA is required (merged/closed still posted). A
   // missing effect requires the full open-PR gate before any write.
+  const { resolveSavedOutcomeAdvisoryInputs: resolveAdvisoryEarly } = await import("./server_recovery.ts");
+  const advisoryEarly = await resolveAdvisoryEarly(api, row, config.botUsername).catch(
+    () => ({}) as { previousFindings?: string[]; reviewRound?: number }
+  );
   let attribution: Awaited<ReturnType<typeof readPiRecoveryAttribution>>;
   try {
     attribution = await readPiRecoveryAttribution({
@@ -128,6 +139,9 @@ export async function publishPiPersistedReview(
       botUsername: config.botUsername,
       runner: row.resultRunner ?? null,
       markdown,
+      rowId: row.id,
+      ...(advisoryEarly.previousFindings ? { previousFindings: advisoryEarly.previousFindings } : {}),
+      ...(advisoryEarly.reviewRound !== undefined ? { reviewRound: advisoryEarly.reviewRound } : {}),
     });
   } catch (err) {
     // Inconclusive forge read: no blind POST, no settlement, no handoff.
@@ -163,10 +177,8 @@ export async function publishPiPersistedReview(
     logger(`pi recovery row ${row.id} publishing durable outcome (no attributable effects yet)`);
   }
 
-  const { resolveSavedOutcomeAdvisoryInputs } = await import("./server_recovery.ts");
-  const advisory = await resolveSavedOutcomeAdvisoryInputs(api, row, config.botUsername);
-  const previousFindings = advisory.previousFindings;
-  const reviewRound = advisory.reviewRound;
+  const previousFindings = advisoryEarly.previousFindings;
+  const reviewRound = advisoryEarly.reviewRound;
 
   return await publishReviewResult({
     api,
@@ -203,6 +215,7 @@ export async function publishPiPersistedReview(
     },
     ...(verdictPresent ? { skipTopVerdict: true as const } : {}),
     ...(statusPresent ? { skipStatus: true as const } : {}),
+    reviewRowId: row.id,
     strictReviewFallback: true,
   });
 }
