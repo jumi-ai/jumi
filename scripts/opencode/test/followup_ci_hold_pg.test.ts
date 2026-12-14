@@ -107,7 +107,14 @@ describePg("follow-up CI hold against real postgres with a fake Kubernetes API",
   }
 
   function pullRequest() {
-    const repo = makeRepo({ name: "r", owner: makeUser({ login: "o" }) });
+    // GitHub origin: the production mailbox policy pins `giteaUrl` to
+    // github.com, so the admission origin check needs github.com remotes.
+    const repo = makeRepo({
+      name: "r",
+      owner: makeUser({ login: "o" }),
+      html_url: "https://github.com/o/r",
+      clone_url: "https://github.com/o/r.git",
+    });
     return makePR({
       number: 100,
       title: "Fix the thing",
@@ -122,7 +129,12 @@ describePg("follow-up CI hold against real postgres with a fake Kubernetes API",
 
   function siblingPayload(id: number, name: string) {
     return makeWorkflowJobPayload({
-      repository: makeRepo({ name: "r", owner: makeUser({ login: "o" }) }),
+      repository: makeRepo({
+        name: "r",
+        owner: makeUser({ login: "o" }),
+        html_url: "https://github.com/o/r",
+        clone_url: "https://github.com/o/r.git",
+      }),
       workflow_job: {
         id,
         name,
