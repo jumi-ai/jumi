@@ -1,6 +1,6 @@
 /**
- * Read-only board MCP server for operator agents, plus an opt-in `kick`
- * tool behind a separate bearer.
+ * Read-only board MCP server for operator agents, plus opt-in `kick`
+ * and `repair_recovery` tools behind a separate bearer.
  *
  * Served by the router on the board listener (`POST /mcp`, same port as the
  * operator board, never the webhook host). Stateless Streamable HTTP: one
@@ -23,6 +23,9 @@
  * - `kick` (only when the kick bearer authenticated this request): runs the
  *   same kick as `POST /api/board/kick` for this factory only (no peer hop).
  *   The kick-log actor is always `board-mcp`, never a caller argument.
+ * - `repair_recovery` (only when the kick bearer authenticated this request):
+ *   runs the same repair as `POST /api/board/repair-recovery` for this factory
+ *   only (no peer hop). The log actor is always `board-mcp`.
  *
  * Every returned string passes through `redactGitSecrets` with the router's
  * known secrets. Long ledger strings (`error`, `resultReason`) are truncated
@@ -46,6 +49,10 @@ export const BOARD_MCP_KICK_TOKEN_ENV = "BOARD_MCP_KICK_TOKEN";
 
 /** MCP tool that performs the same kick as `POST /api/board/kick`, local factory only. */
 const BOARD_MCP_KICK_TOOL_NAME = "kick";
+
+import { BOARD_MCP_REPAIR_TOOL_NAME, registerMcpRepairTool } from "./board_mcp_repair.ts";
+
+export { BOARD_MCP_REPAIR_TOOL_NAME };
 
 /** Kick-log actor for every MCP kick. Never taken from a tool argument. */
 export const BOARD_MCP_KICK_ACTOR = "board-mcp";
@@ -78,9 +85,9 @@ export interface BoardMcpDeps {
    */
   githubAppWarnings?: readonly string[];
   /**
-   * True when this request authenticated with the kick bearer. Only then is
-   * the `kick` tool listed; a `kick` call without it is a tool error and
-   * never a kick.
+   * True when this request authenticated with the kick bearer. Only then are
+   * the `kick` and `repair_recovery` tools listed; a call without it is a
+   * tool error and never mutates the ledger.
    */
   canKick?: boolean;
   /**
@@ -91,6 +98,14 @@ export interface BoardMcpDeps {
    * the same JSON the HTTP route returns.
    */
   runKick?: (body: unknown, idempotencyKey: string) => Promise<Response>;
+  /**
+   * Runs the local factory repair through the same handler as
+   * `POST /api/board/repair-recovery` (same snapshot, same result object)
+   * with the actor fixed to `board-mcp`. Local factory only: never forwards
+   * over the peer hop. The returned `Response` carries the same JSON the
+   * HTTP route returns.
+   */
+  runRepair?: () => Promise<Response>;
 }
 
 /** Cut a ledger string at a byte boundary; short strings pass through untouched. */
@@ -384,6 +399,7 @@ function createBoardMcpServer(deps: BoardMcpDeps): McpServer {
 
   if (deps.canKick === true) {
     const runKick = deps.runKick;
+    const runRepair = deps.runRepair;
     server.registerTool(
       BOARD_MCP_KICK_TOOL_NAME,
       {
@@ -456,6 +472,7 @@ function createBoardMcpServer(deps: BoardMcpDeps): McpServer {
         }
       }
     );
+    registerMcpRepairTool(server, { forge, secrets, logger, runRepair });
   }
 
   return server;
