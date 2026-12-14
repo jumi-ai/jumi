@@ -54,6 +54,9 @@ import {
 import {
   buildPiProviderOutcome,
   formatPiAttemptDiag,
+  PI_HARNESS_AMBIENT_DESTINATION,
+  PI_HARNESS_CODEMODE_ESCAPE,
+  PI_HARNESS_NO_VERDICT,
   PI_PROVIDER_RETRY,
   type PiProviderOutcome,
   wrapPiModelRuntimeWithResponseCapture,
@@ -745,11 +748,19 @@ export async function runPiReviewAttempt(opts: PiReviewAttemptOptions): Promise<
       const escapedPath = findCodemodeEscape(codemodeCalls, scratchDir, opts.workdir);
       if (escapedPath) {
         const provider = buildPiProviderOutcome(branch, getLastResponse(), callerAborted || timedOut);
-        log(formatPiAttemptDiag({ role: "review", route: opts.routeName, status: "incomplete", provider }));
+        log(
+          formatPiAttemptDiag({
+            role: "review",
+            route: opts.routeName,
+            status: "incomplete",
+            provider,
+            reason: PI_HARNESS_CODEMODE_ESCAPE,
+          })
+        );
         return {
           status: "incomplete",
           markdown: opts.store.toMarkdown(),
-          reason: `Incomplete review: codemode file write escaped scratch: ${escapedPath.slice(0, 120)}`,
+          reason: PI_HARNESS_CODEMODE_ESCAPE,
           destinations,
           toolCalls,
           provider,
@@ -793,11 +804,19 @@ export async function runPiReviewAttempt(opts: PiReviewAttemptOptions): Promise<
     });
     if (ambient.length > 0) {
       const provider = buildPiProviderOutcome(branch, getLastResponse(), callerAborted || timedOut);
-      log(formatPiAttemptDiag({ role: "review", route: opts.routeName, status: "incomplete", provider }));
+      log(
+        formatPiAttemptDiag({
+          role: "review",
+          route: opts.routeName,
+          status: "incomplete",
+          provider,
+          reason: PI_HARNESS_AMBIENT_DESTINATION,
+        })
+      );
       return {
         status: "incomplete",
         markdown: opts.store.toMarkdown(),
-        reason: `Incomplete review: ambient network destinations observed: ${[...new Set(ambient)].join(", ")}`,
+        reason: PI_HARNESS_AMBIENT_DESTINATION,
         destinations,
         toolCalls,
         provider,
@@ -832,11 +851,19 @@ export async function runPiReviewAttempt(opts: PiReviewAttemptOptions): Promise<
     const record = opts.store.toRecord();
     if (record.state === "incomplete" || !opts.store.hasVerdict()) {
       void fileClaimsSuccess;
-      log(formatPiAttemptDiag({ role: "review", route: opts.routeName, status: "incomplete", provider }));
+      log(
+        formatPiAttemptDiag({
+          role: "review",
+          route: opts.routeName,
+          status: "incomplete",
+          provider,
+          reason: PI_HARNESS_NO_VERDICT,
+        })
+      );
       return {
         status: "incomplete",
         markdown: opts.store.toMarkdown(),
-        reason: "Incomplete review: no verdict",
+        reason: PI_HARNESS_NO_VERDICT,
         destinations,
         toolCalls,
         provider,

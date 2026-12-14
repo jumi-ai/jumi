@@ -69,9 +69,11 @@ import { guardAndPushPiWorkerBranch, settlePiClosedPrCheckoutSkip } from "./pi_p
 import {
   checkPiHandoff,
   classifyPiProviderOutcome,
+  isPiBenignNormalStop,
   type PiAdapterResult,
   type PiProviderOutcome,
   type PiResolvedRoute,
+  sanitizePiHarnessIncompleteReason,
 } from "./pi_profiles.ts";
 import type { PiDeployment } from "./pi_runtime.ts";
 import { createPiSessionDepsForRoute, piChainForJob, piScopeForRepo } from "./pi_runtime.ts";
@@ -291,6 +293,16 @@ export function piSessionToAdapterResult(
     }
     return { kind: "ok", message, ...telemetry };
   }
+  // Harness-owned incomplete after a normal model stop: assistant
+  // `stop=stop`, a captured 2xx, and no provider error or caller
+  // cancellation. Keep the harness cause (sanitized, no dynamic suffixes)
+  // as a terminal failure: no hop, no requeue, no retry.
+  if (isPiBenignNormalStop(provider)) {
+    const safe = sanitizePiHarnessIncompleteReason(reason, message);
+    const extra: { providerStatus?: number } = {};
+    if (provider?.status !== undefined) extra.providerStatus = provider.status;
+    return { kind: "provider-failure", message: safe, retryable: false, ...extra, ...telemetry };
+  }
   const classified = classifyPiProviderOutcome(provider ?? null);
   if (
     provider &&
@@ -303,9 +315,10 @@ export function piSessionToAdapterResult(
     return classified;
   }
   // No provider signal (harness-side incomplete: no verdict, ambient
-  // destinations, timeout with no turn): keep the terminal failure.
+  // destinations, timeout with no turn): keep the terminal failure with a
+  // sanitized harness cause (no dynamic suffixes).
   if (classified.kind === "cancelled") return classified;
-  const text = (reason ?? message).slice(0, 500);
+  const text = sanitizePiHarnessIncompleteReason(reason, message);
   return { kind: "provider-failure", message: text, retryable: false, ...telemetry };
 }
 
