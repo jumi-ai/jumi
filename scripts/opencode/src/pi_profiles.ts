@@ -762,6 +762,44 @@ function singleLine(text: string, maxChars: number): string {
   return text.replace(/\s+/g, " ").trim().slice(0, maxChars) || "none";
 }
 
+/** Short harness-owned causes for an incomplete review after a normal model stop. Never paths, URLs, or tool output. */
+export const PI_HARNESS_NO_VERDICT = "Incomplete review: no verdict" as const;
+export const PI_HARNESS_CODEMODE_ESCAPE = "Incomplete review: codemode write escaped scratch" as const;
+export const PI_HARNESS_AMBIENT_DESTINATION = "Incomplete review: ambient network destination observed" as const;
+const PI_HARNESS_REASON_UNAVAILABLE = "Incomplete review: reason unavailable" as const;
+
+/**
+ * Map any harness reason to one short harness-owned description with no
+ * dynamic suffix (no paths, URLs, arguments, or tool output). Unknown
+ * causes become `Incomplete review: reason unavailable`.
+ */
+export function sanitizePiHarnessIncompleteReason(
+  reason: string | undefined | null,
+  fallbackMessage?: string | undefined | null
+): string {
+  const text = `${reason ?? ""} ${fallbackMessage ?? ""}`.toLowerCase();
+  if (text.includes("no verdict")) return PI_HARNESS_NO_VERDICT;
+  if (text.includes("codemode")) return PI_HARNESS_CODEMODE_ESCAPE;
+  if (text.includes("ambient")) return PI_HARNESS_AMBIENT_DESTINATION;
+  return PI_HARNESS_REASON_UNAVAILABLE;
+}
+
+/**
+ * True for the leased-review harness tuple: assistant `stop=stop`, a
+ * captured 2xx, and no provider error or caller cancellation. The harness
+ * owns the incomplete cause; the provider classification (`provider HTTP
+ * 200`) must not replace it.
+ */
+export function isPiBenignNormalStop(provider: PiProviderOutcome | null | undefined): boolean {
+  if (!provider) return false;
+  if (provider.abortedByCaller) return false;
+  if (provider.stopReason !== "stop") return false;
+  const status = provider.status;
+  if (status === undefined || !Number.isInteger(status) || status < 200 || status > 299) return false;
+  if ((provider.errorMessage ?? "").trim() !== "") return false;
+  return true;
+}
+
 /**
  * One log line per Pi attempt: role, route, session status, assistant stop
  * reason, final provider status, and the provider error (truncated). Never
@@ -772,17 +810,20 @@ export function formatPiAttemptDiag(input: {
   route?: string;
   status: string;
   provider: PiProviderOutcome;
+  /** Harness-owned incomplete cause for the benign normal-stop tuple (no paths or URLs). */
+  reason?: string;
 }): string {
   const provider = input.provider ?? {};
   const error = typeof provider.errorMessage === "string" ? provider.errorMessage : "";
-  return (
+  const base =
     `[diag] pi ${input.role} attempt` +
     ` route=${input.route?.trim() ? input.route.trim() : "unknown"}` +
     ` status=${input.status}` +
     ` stop=${provider.stopReason ?? "none"}` +
     ` providerStatus=${provider.status ?? "none"}` +
-    ` error=${error ? singleLine(error, 300) : "none"}`
-  );
+    ` error=${error ? singleLine(error, 300) : "none"}`;
+  const reason = (input.reason ?? "").trim();
+  return reason ? `${base} reason=${singleLine(reason, 200)}` : base;
 }
 
 // --- Chain order (ordered / random-start), never independent review ---

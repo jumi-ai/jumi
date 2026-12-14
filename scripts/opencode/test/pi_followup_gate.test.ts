@@ -11,6 +11,7 @@ function makeSnapshot(opts: {
   inlines?: Array<{ id: number; body: string }>;
   reviews?: Array<{ id: number; body: string }>;
   pending?: boolean;
+  unhandledCount?: number;
   ciGateWait?: "all" | "required" | "none";
 }): PrSnapshot {
   const comments = (opts.comments ?? []).map((comment) => ({
@@ -59,7 +60,7 @@ function makeSnapshot(opts: {
       sha: LIVE_HEAD,
       pending: opts.pending ?? true,
       failed: [],
-      unhandled: [],
+      unhandled: new Array(opts.unhandledCount ?? 0).fill({ name: "checks", conclusion: "failure" }),
       empty: false,
       checks: [],
       pendingOptional: [],
@@ -111,6 +112,56 @@ describe("pi follow-up gate pending-alone wait", () => {
     const gate = decide(makeSnapshot({ ciGateWait: "none" }));
     expect(gate.skip).toBe(true);
     expect(gate.reason).not.toBe(CI_PENDING_REASON);
+  });
+});
+
+describe("pi follow-up gate gitea parity", () => {
+  function decideGitea(snapshot: PrSnapshot, fallbackHasFeedback: boolean) {
+    return decidePiFollowUpGate(snapshot, {
+      liveHeadSha: LIVE_HEAD,
+      triggerEvent: "issue_comment",
+      botUsername: BOT,
+      forgeKind: "gitea",
+      fallbackHasFeedback,
+    });
+  }
+
+  test("green-CI wake with no unhandled feedback skips like github instead of starting a no-op session", () => {
+    const gate = decideGitea(makeSnapshot({ pending: false }), false);
+    expect(gate.skip).toBe(true);
+    expect(gate.hasWork).toBe(false);
+    expect(gate.hasFeedbackWork).toBe(false);
+    expect(gate.hasCiWork).toBe(false);
+  });
+
+  test("ignored-only wake skips: filtered snapshot feedback stays false", () => {
+    const gate = decideGitea(makeSnapshot({ pending: false }), false);
+    expect(gate.skip).toBe(true);
+    expect(gate.hasWork).toBe(false);
+  });
+
+  test("red-CI wake with no feedback keeps its CI-work signal", () => {
+    const gate = decideGitea(makeSnapshot({ pending: false, unhandledCount: 1 }), false);
+    expect(gate.skip).toBe(false);
+    expect(gate.hasWork).toBe(true);
+    expect(gate.hasFeedbackWork).toBe(false);
+    expect(gate.hasCiWork).toBe(true);
+  });
+
+  test("pending CI with no feedback waits for the sibling check wake", () => {
+    const gate = decideGitea(makeSnapshot({ pending: true }), false);
+    expect(gate.skip).toBe(true);
+    expect(gate.reason).toBe(CI_PENDING_REASON);
+  });
+
+  test("unhandled writer feedback still runs on gitea", () => {
+    const gate = decideGitea(
+      makeSnapshot({ pending: false, comments: [{ id: 11, body: "Please fix the typo" }] }),
+      true
+    );
+    expect(gate.skip).toBe(false);
+    expect(gate.hasWork).toBe(true);
+    expect(gate.hasFeedbackWork).toBe(true);
   });
 });
 

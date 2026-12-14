@@ -1134,6 +1134,26 @@ export async function reclaimExpiredJobs(
   } catch (err) {
     logger(`followup-ci-hold recovery failed: ${errorMessage(err)}`);
   }
+  // Aborted Pi follow-up retry (jumi#1313): the router tick replays an
+  // already-failed abort row without a webhook, push, CI rerun or click.
+  try {
+    if ((config.forge ?? "gitea").toLowerCase() === "github") {
+      const { recoverPiFollowupAbortsOnTick } = await import("./pi_followup_abort_retry.ts");
+      await recoverPiFollowupAbortsOnTick({
+        store: store as never,
+        api: api as never,
+        policy: {
+          botUsername: config.botUsername,
+          home: config.home,
+          forgeKind: config.forge,
+          harnessMode: (config as { harnessMode?: string }).harnessMode,
+        },
+        logger,
+      });
+    }
+  } catch (err) {
+    logger(`pi-abort-retry recovery failed: ${errorMessage(err)}`);
+  }
   return {
     requeued: requeued.length + worker.requeued.length,
     published: publish.length + worker.publish.length,

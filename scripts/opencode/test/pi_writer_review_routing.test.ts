@@ -538,6 +538,15 @@ describe("pi writer/reviewer routing production path", () => {
           created_at: "",
           updated_at: "",
         }),
+        listIssueComments: async () => [
+          {
+            id: 101,
+            body: "please fix the typo in app.txt",
+            user: { login: "alice" },
+            created_at: "",
+            updated_at: "",
+          },
+        ],
       });
       const work = join(workdir!, "work");
       await runPiWorkerJob({
@@ -547,6 +556,12 @@ describe("pi writer/reviewer routing production path", () => {
         issueNumber: 1,
         prNumber: 7,
         headSha: "abc123",
+        trigger: {
+          event: "comment",
+          commentId: 101,
+          sender: "alice",
+          body: "please fix the typo in app.txt",
+        },
         config: { workdir: work, home: work, giteaUrl: "https://example", giteaToken: "t", botUsername: "jumi" },
         api: api as never,
         deployment: deployment(true, ["route-a", "route-b"]),
@@ -579,7 +594,19 @@ describe("pi writer/reviewer routing production path", () => {
         issueNumber: 1,
         prNumber: 7,
         headSha: "abc123",
-        config: { workdir: work, home: work, giteaUrl: "https://example", giteaToken: "t", botUsername: "jumi" },
+        trigger: {
+          event: "comment",
+          commentId: 101,
+          sender: "alice",
+          body: "please fix the typo in app.txt",
+        },
+        config: {
+          workdir: work,
+          home: join(workdir!, "work-home-2"),
+          giteaUrl: "https://example",
+          giteaToken: "t",
+          botUsername: "jumi",
+        },
         api: api as never,
         deployment: deployment(true, ["route-a", "route-b"]),
         repoAllowed: ["route-a"],

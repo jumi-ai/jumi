@@ -583,6 +583,8 @@ export interface ReviewJobStore {
    * Backs the read-only board MCP `issue_history` tool. Capped at 50 rows.
    */
   listRowsForNumber(owner: string, repo: string, number: number, limit?: number): Promise<ReviewJobRecord[]>;
+  /** Failed Pi follow-up abort candidates for the abort-retry tick. Ledger scan, no forge calls. */
+  listFollowupAbortCandidates(limit?: number): Promise<ReviewJobRecord[]>;
   /**
    * Same-commit requeue for a terminal review row. Bypasses the enqueue
    * terminal no-op: the terminal row is kept and a new queued row with the
@@ -1507,7 +1509,7 @@ function leasesWorkerKinds(kinds: readonly JobKind[]): boolean {
   return kinds.some((kind) => isWorkerKind(kind));
 }
 
-function isImplementTerminal(
+export function isImplementTerminal(
   row: Pick<ReviewJobRecord, "kind" | "state" | "resultReason" | "payload">,
   job: IssueJob
 ): boolean {
@@ -2934,6 +2936,24 @@ export class MemoryReviewJobStore implements ReviewJobStore {
           (row) => row.owner === owner && row.repo === repo && (row.prNumber === number || row.issueNumber === number)
         )
         .sort((a, b) => b.id - a.id)
+        .slice(0, cap)
+        .map((row) => ({ ...row }));
+    });
+  }
+
+  // Ledger scan for the abort-retry tick (belongs here: only the ledger sees every failed row).
+  listFollowupAbortCandidates(limit = 50): Promise<ReviewJobRecord[]> {
+    return this.locked(() => {
+      const cap = Number.isFinite(limit) && limit > 0 ? Math.min(Math.floor(limit), 50) : 50;
+      return this.rows
+        .filter(
+          (row) =>
+            row.kind === "follow-up" &&
+            row.state === "failed" &&
+            typeof row.error === "string" &&
+            /The operation was aborted/i.test(row.error)
+        )
+        .sort((a, b) => a.id - b.id)
         .slice(0, cap)
         .map((row) => ({ ...row }));
     });
@@ -6198,6 +6218,18 @@ export class PgReviewJobStore implements ReviewJobStore {
       await this.sql.unsafe(
         `SELECT * FROM review_jobs WHERE owner = $1 AND repo = $2 AND (pr_number = $3 OR issue_number = $3) ORDER BY id DESC LIMIT $4`,
         [owner, repo, number, cap]
+      )
+    );
+    return rows.map(mapRow);
+  }
+
+  // Ledger scan for the abort-retry tick (belongs here: only the ledger sees every failed row).
+  async listFollowupAbortCandidates(limit = 50): Promise<ReviewJobRecord[]> {
+    const cap = Number.isFinite(limit) && limit > 0 ? Math.min(Math.floor(limit), 50) : 50;
+    const rows = asRows<ReviewJobRow>(
+      await this.sql.unsafe(
+        `SELECT * FROM review_jobs WHERE kind = 'follow-up' AND state = 'failed' AND error ILIKE '%The operation was aborted%' ORDER BY id ASC LIMIT $1`,
+        [cap]
       )
     );
     return rows.map(mapRow);

@@ -69,9 +69,12 @@ import { guardAndPushPiWorkerBranch, settlePiClosedPrCheckoutSkip } from "./pi_p
 import {
   checkPiHandoff,
   classifyPiProviderOutcome,
+  isPiBenignNormalStop,
+  PI_HARNESS_NO_VERDICT,
   type PiAdapterResult,
   type PiProviderOutcome,
   type PiResolvedRoute,
+  sanitizePiHarnessIncompleteReason,
 } from "./pi_profiles.ts";
 import type { PiDeployment } from "./pi_runtime.ts";
 import { createPiSessionDepsForRoute, piChainForJob, piScopeForRepo } from "./pi_runtime.ts";
@@ -129,13 +132,7 @@ import { handlePiRedCiNoChanges } from "./pi_red_ci.ts";
 import { runPiReviewAttempt } from "./pi_review.ts";
 import { tryPublishPiCarry } from "./pi_review_carry.ts";
 import { loadPiReviewBaseInstructions } from "./pi_review_instructions.ts";
-import {
-  appendPiVerifyNote,
-  buildPiWorkerPromptWithVerify,
-  invokePiWorkerWithVerify,
-  loadPiVerifyForJob,
-  withPiVerifyDescription,
-} from "./pi_verify_job.ts";
+import { buildPiWorkerPromptWithVerify, invokePiWorkerWithVerify, loadPiVerifyForJob } from "./pi_verify_job.ts";
 import type { PiWorkerIntent } from "./pi_worker.ts";
 import { loadPiWorkerReviewRulesForJob } from "./pi_worker_review_rules.ts";
 import type { IssueApi, Pull, ReviewApi } from "./ports.ts";
@@ -297,6 +294,16 @@ export function piSessionToAdapterResult(
     }
     return { kind: "ok", message, ...telemetry };
   }
+  // Harness-owned incomplete after a normal model stop: assistant
+  // `stop=stop`, a captured 2xx, and no provider error or caller
+  // cancellation. Keep the harness cause (sanitized, no dynamic suffixes)
+  // as a terminal failure: no hop, no requeue, no retry.
+  if (isPiBenignNormalStop(provider)) {
+    const safe = sanitizePiHarnessIncompleteReason(reason, message);
+    const extra: { providerStatus?: number } = {};
+    if (provider?.status !== undefined) extra.providerStatus = provider.status;
+    return { kind: "provider-failure", message: safe, retryable: false, ...extra, ...telemetry };
+  }
   const classified = classifyPiProviderOutcome(provider ?? null);
   if (
     provider &&
@@ -309,9 +316,10 @@ export function piSessionToAdapterResult(
     return classified;
   }
   // No provider signal (harness-side incomplete: no verdict, ambient
-  // destinations, timeout with no turn): keep the terminal failure.
+  // destinations, timeout with no turn): keep the terminal failure with a
+  // sanitized harness cause (no dynamic suffixes).
   if (classified.kind === "cancelled") return classified;
-  const text = (reason ?? message).slice(0, 500);
+  const text = sanitizePiHarnessIncompleteReason(reason, message);
   return { kind: "provider-failure", message: text, retryable: false, ...telemetry };
 }
 
@@ -913,7 +921,7 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
       const terminalStore =
         (terminalAttempt ? piRouteStores.get(terminalAttempt.sessionId) : undefined) ?? makePiRouteStore();
       if (!terminalStore.hasVerdict()) {
-        const reason = "Incomplete review: no verdict";
+        const reason = PI_HARNESS_NO_VERDICT;
         await persistPi({ kind: "error", error: reason, piAttempt: hop.stamp });
         throw new EngineFailedError(`pi review ${reason.toLowerCase()}`, false);
       }
@@ -1545,21 +1553,50 @@ export async function runPiWorkerJob(
     } else if (answerGrantStale) {
       log(`pi answer grant stale for ${opts.owner}/${opts.repo}#${prepared.pr.number}, keeping no-work gate`);
     }
-    // Documented no-op (jumi#1211): workflow completion is an occasion to check for work.
-    const gate = (await import("./pi_followup_gate.ts")).decidePiFollowUpGate(loaded.snapshot, {
-      liveHeadSha: prepared.pr.head.sha,
-      triggerEvent: opts.trigger?.event,
-      botUsername: opts.config.botUsername,
-      forgeKind: opts.forgeKind,
-      fallbackHasFeedback: loaded.snapshot.hasFeedback,
-      ...(answerGrantAdmitted ? { answerGrantAdmitted: true as const } : {}),
-      ...(answerGrantStale ? { answerGrantStale: true as const } : {}),
-    });
+    // Ordinary follow-up admission under the shared `decide()` table.
+    const capMod = await import("./pi_followup_cap.ts");
+    const cap = await capMod.evaluatePiFollowUpCap(
+      loaded.snapshot,
+      {
+        liveHeadSha: prepared.pr.head.sha,
+        ...(opts.trigger?.event ? { triggerEvent: opts.trigger.event } : {}),
+        ...(opts.trigger?.commentId !== undefined ? { triggerCommentId: opts.trigger.commentId } : {}),
+        ...(opts.trigger?.reviewId !== undefined ? { triggerReviewId: opts.trigger.reviewId } : {}),
+        ...(opts.trigger?.sender ? { triggerSender: opts.trigger.sender } : {}),
+        botUsername: opts.config.botUsername,
+        ...(opts.forgeKind ? { forgeKind: opts.forgeKind } : {}),
+        fallbackHasFeedback: loaded.snapshot.hasFeedback,
+        ...(answerGrantAdmitted ? { answerGrantAdmitted: true as const } : {}),
+        ...(answerGrantStale ? { answerGrantStale: true as const } : {}),
+        defaultBranch: prepared.pr.base.ref || opts.defaultBranch || "main",
+        owner: opts.owner,
+        repo: opts.repo,
+        prNumber: prepared.pr.number,
+        api: opts.api,
+        log,
+      },
+      {
+        api: opts.api,
+        owner: opts.owner,
+        repo: opts.repo,
+        issueNumber: opts.issueNumber,
+        prNumber: prepared.pr.number,
+        home: opts.config.home,
+        ...(opts.skipLatches ? { skipLatches: opts.skipLatches } : {}),
+        log,
+      }
+    );
+    const gate = capMod.piCapGateView(cap);
+    if (cap.kind === "run" && !cap.hasFeedbackWork && cap.hasCiWork) {
+      loaded.feedbackCommentIds.length = 0;
+      loaded.feedbackReviewIds.length = 0;
+      followUpFeedback = loaded.ciMarkdown ?? "CI failure on live head.";
+    }
     followUpGateState = {
       snapshot: loaded.snapshot,
       feedbackCommentIds: loaded.feedbackCommentIds,
       feedbackReviewIds: loaded.feedbackReviewIds,
-      hasFeedbackWork: gate.hasFeedbackWork,
+      hasFeedbackWork: cap.kind === "run" ? cap.hasFeedbackWork : gate.hasFeedbackWork,
       liveHeadSha: prepared.pr.head.sha,
       ...(opts.skipLatches ? { skipLatches: opts.skipLatches } : {}),
       ...(answerGrantForState ? { answerGrant: answerGrantForState } : {}),
@@ -1868,6 +1905,17 @@ export async function runPiWorkerJob(
         await savePi({ kind: "error", error: reason, piAttempt: stamp });
       }
       await savePi({ kind: "error", error: reason, piAttempt: stamp });
+      if (opts.kind === "follow-up" && followUpGateState?.hasFeedbackWork === true)
+        await (await import("./pi_followup_cap.ts")).advancePiFollowUpRoundForFailure({
+          home: opts.config.home,
+          owner: opts.owner,
+          repo: opts.repo,
+          issueNumber: opts.issueNumber,
+          prNumber: opts.prNumber ?? followUpGateState.snapshot.pr.number,
+          liveHeadSha: followUpGateState.liveHeadSha,
+          snapshot: followUpGateState.snapshot,
+          ...(opts.skipLatches ? { skipLatches: opts.skipLatches } : {}),
+        });
       throw new EngineFailedError(reason, false);
     }
 
@@ -2107,19 +2155,19 @@ export async function runPiWorkerJob(
     await abandonPiWorkerTerminalProvenance(piProvenanceOpts, result, log);
     if ((opts.kind === "follow-up" || opts.kind === "conflict") && opts.prNumber !== undefined) {
       const rawDescription = await resolveWorkerPrBody(store, workdir, log, prSeed);
-      const description = withPiVerifyDescription(rawDescription, piVerifyNote);
       const refreshed = await refreshPiWorkerPrBody({
         api: opts.api,
         owner: opts.owner,
         repo: opts.repo,
         prNumber: opts.prNumber,
         issueNumber: opts.issueNumber,
-        description,
+        description: rawDescription,
         remaining: store.getPrRemaining(),
         runner: { type: "pi", model: hop.route.name },
         secrets: workerPublishSecrets(opts.config.giteaToken, []),
         ...(piClosingKeyword !== undefined ? { closingKeyword: piClosingKeyword } : {}),
         ...(opts.headSha ? { fallbackHeadSha: opts.headSha } : {}),
+        ...(piVerifyNote !== undefined ? { verifyNote: piVerifyNote } : {}),
         log,
       });
       await maybeQueuePiBodyOnlyReview({
@@ -2323,7 +2371,7 @@ async function publishPiWorkerRelease(
       });
     }
   }
-  const baseBody =
+  const body =
     opts.kind === "implement"
       ? buildPiFirstPrBody({
           issueNumber: opts.issueNumber,
@@ -2332,12 +2380,12 @@ async function publishPiWorkerRelease(
           runner: { type: "pi", model: opts.hopRoute.name },
           secrets: workerPublishSecrets(opts.config.giteaToken, []),
           ...(firstClosingKeyword !== undefined ? { closingKeyword: firstClosingKeyword } : {}),
+          ...(opts.verifyNote !== undefined ? { verifyNote: opts.verifyNote } : {}),
         })
       : opts.prBody;
   // Verify outcome is trusted parent text (jumi#904/#1110): the review prompt
-  // already includes the PR body as `<body>`, so this line is the review
-  // context too.
-  const body = appendPiVerifyNote(baseBody, opts.verifyNote);
+  // already includes the PR body as `<body>`, so the owned receipt inside the
+  // fenced region is the review context too.
   if (opts.kind === "implement") {
     const base = firstDefaultBranch ?? (await (opts.api as IssueApi).getRepo(opts.owner, opts.repo)).default_branch;
     const pr = await (opts.api as IssueApi).createPullRequest(opts.owner, opts.repo, {
