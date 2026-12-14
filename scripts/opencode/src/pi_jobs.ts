@@ -361,9 +361,31 @@ export type PiTransientDecision = { action: "infra-throw"; error: PiInfraRetryEr
  */
 export class PiInfraRetryError extends EngineFailedError {
   readonly piAttempt?: PiAttemptStamp;
-  constructor(message: string, retryAfterMs?: number, piAttempt?: PiAttemptStamp) {
+  readonly providerStatus?: number;
+  readonly retryable?: boolean;
+  constructor(
+    message: string,
+    retryAfterMs?: number,
+    piAttempt?: PiAttemptStamp,
+    extra?: { providerStatus?: number; retryable?: boolean }
+  ) {
     super(message, true, retryAfterMs !== undefined ? { retryAfterMs } : undefined);
     if (piAttempt) this.piAttempt = piAttempt;
+    if (extra?.providerStatus !== undefined) this.providerStatus = extra.providerStatus;
+    if (extra?.retryable !== undefined) this.retryable = extra.retryable;
+  }
+}
+
+/** Park request for one delayed final attempt after 5xx exhaustion (jumi#1289). */
+export class PiFinalRetryParkError extends EngineFailedError {
+  readonly piAttempt?: PiAttemptStamp;
+  readonly providerStatus?: number;
+  readonly retryable?: boolean;
+  constructor(message: string, opts?: { piAttempt?: PiAttemptStamp; providerStatus?: number; retryable?: boolean }) {
+    super(message, false);
+    if (opts?.piAttempt) this.piAttempt = opts.piAttempt;
+    if (opts?.providerStatus !== undefined) this.providerStatus = opts.providerStatus;
+    if (opts?.retryable !== undefined) this.retryable = opts.retryable;
   }
 }
 
@@ -389,9 +411,14 @@ export function decidePiTransientRetry(
     return { action: "terminal" };
   }
   const retryAfterMs = result.retryAfterMs;
+  const providerStatus = (result as { providerStatus?: number }).providerStatus;
+  const retryable = (result as { retryable?: boolean }).retryable;
   return {
     action: "infra-throw",
-    error: new PiInfraRetryError(reason, retryAfterMs, piAttempt),
+    error: new PiInfraRetryError(reason, retryAfterMs, piAttempt, {
+      ...(providerStatus !== undefined ? { providerStatus } : {}),
+      ...(retryable !== undefined ? { retryable } : {}),
+    }),
   };
 }
 
@@ -1020,6 +1047,29 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
       // `requeueInfra`, and a persisted result would block the requeue.
       const transient = decidePiTransientRetry(opts.prevError ?? null, nowMsOf(opts.seams), hop.result, reason, stamp);
       if (transient.action === "infra-throw") throw transient.error;
+      // Ordinary ladder exhausted. Qualifying GitHub Pi Go/Spark 5xx parks
+      // one delayed final attempt; other classes keep the terminal failure.
+      {
+        const providerStatus = (hop.result as { providerStatus?: number } | undefined)?.providerStatus;
+        const { shouldParkFinalRetry } = await import("./pi_final_retry.ts");
+        if (
+          shouldParkFinalRetry({
+            forgeKind: opts.forgeKind ?? "gitea",
+            harnessMode: "pi",
+            kind: "review",
+            hasResultMarkdown: false,
+            providerStatus: providerStatus ?? null,
+            retryable: hop.result?.retryable ?? false,
+            stamp,
+          })
+        ) {
+          throw new PiFinalRetryParkError(reason, {
+            piAttempt: stamp,
+            ...(providerStatus !== undefined ? { providerStatus } : {}),
+            retryable: true,
+          });
+        }
+      }
       await persistPi({ kind: "error", error: reason, piAttempt: stamp });
     }
     await persistPi({ kind: "error", error: reason, piAttempt: stamp });

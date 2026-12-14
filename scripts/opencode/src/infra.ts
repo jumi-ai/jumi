@@ -56,7 +56,7 @@ export function isInfraRetryMarker(error: string | null | undefined): boolean {
   return Boolean(error?.startsWith(INFRA_RETRY_PREFIX));
 }
 
-function parseInfraMarker(error: string | null | undefined): { count: number; firstFailAt: number } | undefined {
+export function parseInfraMarker(error: string | null | undefined): { count: number; firstFailAt: number } | undefined {
   if (!isInfraRetryMarker(error) || !error) return undefined;
   const parts = error.slice(INFRA_RETRY_PREFIX.length).split(":");
   const count = Number(parts[0]);

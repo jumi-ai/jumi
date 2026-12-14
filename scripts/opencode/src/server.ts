@@ -57,6 +57,7 @@ import { ensureOpenCodeWellKnownAuth } from "./opencode_auth.ts";
 import { adoptOpenCodeDbCredentials } from "./opencode_credentials.ts";
 import { ownerPolicyField } from "./owner_required_gate.ts";
 import { pullAuthorCanPush } from "./permissions.ts";
+import { isPiFinalRetryMarker } from "./pi_final_retry.ts";
 import type { PiInfraRetryError } from "./pi_jobs.ts";
 import type { EnqueueResult } from "./queue.ts";
 import { isQuotaWaitError, type QuotaCooldown } from "./quota.ts";
@@ -1631,6 +1632,28 @@ export async function processEngineTick(
           }
         }),
     };
+    // One delayed final attempt after provider 5xx exhaustion (jumi#1289).
+    // Due-row handling lives in pi_final_retry_tick.ts for the file-size ratchet.
+    if (isPi && isPiFinalRetryMarker(row.error)) {
+      const { handleDueFinalRetryRow } = await import("./pi_final_retry_tick.ts");
+      const handledDue = await handleDueFinalRetryRow({
+        store,
+        api,
+        config,
+        effectiveConfig,
+        row,
+        leasedBy,
+        extras,
+        job,
+        runExtras,
+        abort,
+        logger,
+        stopHeartbeat,
+        effectiveLease,
+        nowMs,
+      });
+      if (handledDue) return "processed";
+    }
     let result = isPi
       ? await (async () => {
           // Pi path: the same lease, role policy, verdict contract, retries,
@@ -1941,6 +1964,26 @@ export async function processEngineTick(
         logger(`engine rate-limit exhaust failed ${row.jobKey}: ${errorMessage(exhaustErr)}`);
       }
       return "processed";
+    }
+    // One delayed final attempt after provider 5xx exhaustion (jumi#1289).
+    // Park handling lives in pi_final_retry_tick.ts for the file-size ratchet.
+    {
+      const { handleFinalRetryParkError } = await import("./pi_final_retry_tick.ts");
+      const failedRunnerForPark = failedRunnerNameForRetry(config, err);
+      const parkNowMs = extras.now?.() ?? Date.now();
+      const handledPark = await handleFinalRetryParkError({
+        store,
+        api,
+        config,
+        row,
+        leasedBy,
+        err,
+        extras,
+        failedRunner: failedRunnerForPark,
+        nowMs: parkNowMs,
+        logger,
+      }).catch(() => false);
+      if (handledPark) return "processed";
     }
     if (!shutdown && !abort.signal.aborted && isInfraFailure(err)) {
       const failedRunner = failedRunnerNameForRetry(config, err);
