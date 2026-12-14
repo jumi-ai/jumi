@@ -297,19 +297,3 @@ export function buildPiWorkerPromptWithVerify(basePrompt: string, loadedVerify: 
   if (loadedVerify === undefined) return basePrompt;
   return `${basePrompt}\n${verifyTaskNote(loadedVerify.verify)}\n`;
 }
-
-/** Append a trusted verify note to a PR body, preserving the review context. */
-export function appendPiVerifyNote(body: string, note: string | undefined): string {
-  if (note === undefined || note.trim() === "") return body;
-  return `${body}\n\n${note}\n`;
-}
-
-/** Merge a verify note into a follow-up description (null stays publishable). */
-export function withPiVerifyDescription(
-  raw: string | null | undefined,
-  note: string | undefined
-): string | null | undefined {
-  if (note === undefined) return raw;
-  if (raw) return `${raw}\n\n${note}\n`;
-  return note;
-}
