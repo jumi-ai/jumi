@@ -1855,7 +1855,7 @@ export async function handleGithubWebhookEvent(
       return skipped("no blocked issues to wake", logger);
     }
 
-    if (payload.action === "closed" || payload.action === "merged")
+    if (payload.action === "closed" || payload.action === "merged") {
       await markRecoveryIssueClosed(
         deps.worker.sits,
         deps.worker.api,
@@ -1863,6 +1863,15 @@ export async function handleGithubWebhookEvent(
         payload.issue.number,
         logger
       );
+      const cleared = await clearGithubSit(
+        deps.worker.sits,
+        payload.repository.full_name.split("/")[0] ?? "",
+        payload.repository.full_name.split("/")[1] ?? "",
+        payload.issue.number,
+        logger
+      );
+      if (cleared) return cleared;
+    }
 
     return await enqueueJobs(jobs, deps.worker.queue, delivery, logger, deps.worker.sits);
   } catch (err) {
