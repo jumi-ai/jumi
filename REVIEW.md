@@ -53,6 +53,10 @@ When several bypasses or symptoms share a mechanism, report the mechanism once w
 - `ignore-conflicts` PRs get no conflict job and no conflicted merge until Jumi has committed to them, but a clean default-branch merge is allowed on the CI-refresh and shared-waiter paths (#293, #317, #1177).
 - Code that reads Jumi's own published review back (hold release, open-finding counts, follow-up finding detection) is tested on what `postPullReview` publishes: inlines in a separate empty-body review on the same commit and a summary body stripped of them. The release path also runs for every PR the hold covers, not only Jumi-authored ones (#648, #674, #682, #793).
 
+## pi_*.ts
+
+- Pi jobs run in one-shot pods, so ledger state (handled-feedback markers, follow-up and conflict round counts, attempted pairs, latches) is read and written through the job's ledger-backed store, never the `skipLatchesFor` memory fallback; a test shares one ledger between two fresh worker processes (#1212, #1217).
+
 ## git.ts, claude.ts, agy.ts, codex.ts, fallback.ts, auth.ts, quota.ts, quota_wait.ts, runners.ts, engine.ts, engine_dispatch.ts, provenance.ts, independent_review.ts
 
 - Error classification is tested with the exact live string or structured error (#85, #248, #262).
