@@ -14,7 +14,9 @@ import {
   shouldSuppressBoardSit,
 } from "./board_maintainer_waits.ts";
 import { BOARD_MCP_KICK_ACTOR, BOARD_MCP_PATH, handleBoardMcp } from "./board_mcp.ts";
-import { isBoardCandidateClosed, repairRecoveryBoardSnapshot } from "./board_recovery_closure.ts";
+import { isBoardCandidateClosed } from "./board_recovery_closure.ts";
+import { handleBoardRecoveryRepair, runLocalRepair } from "./board_repair.ts";
+import { BOARD_REPAIR_SCRIPT } from "./board_repair_page.ts";
 import {
   BOARD_BULK_PATH,
   BULK_CATALOG_SUFFIX,
@@ -1419,6 +1421,8 @@ button:disabled { opacity: 0.45; }
 <option value="github">github</option>
 </select></label>
 <button id="refresh" class="secondary" type="button">Refresh</button>
+<button id="repair-recovery" class="secondary" type="button">Clear closed</button>
+<span id="repair-note" class="sub" aria-live="polite"></span>
 <span id="catalog" class="catalog-note" title="Kick catalog baked into this page">catalog ${catalog.slice(0, 8)}</span>
 <div id="grant" class="grant" hidden></div>
 </header>
@@ -2344,6 +2348,7 @@ mountDeviceLogin({
 setInterval(load, 15000);
 load();
 ${BOARD_BULK_SCRIPT}
+${BOARD_REPAIR_SCRIPT}
 </script>
 </body>
 </html>`;
@@ -2414,6 +2419,15 @@ export function createBoardFetchHandler(deps: BoardHandlerDeps) {
           const mcpLogger = (message: string) => logger(redactGitSecrets(message, mcpSecrets));
           return handleMcpKick(body, idempotencyKey, deps.store, mcpLogger, deps.forgeApi, localForge, deps.home);
         },
+        runRepair: async () => {
+          const mcpSecrets = deps.mcpSecrets ?? [];
+          const mcpLogger = (message: string) => logger(redactGitSecrets(message, mcpSecrets));
+          return runLocalRecoveryRepair(deps.store, mcpLogger, deps.forgeApi, {
+            actor: BOARD_MCP_KICK_ACTOR,
+            localForge,
+            scope: deps.scope,
+          });
+        },
       });
     }
     // Same-commit requeue kick plus sit-clear kick, both forge-gated.
@@ -2481,6 +2495,10 @@ export function createBoardFetchHandler(deps: BoardHandlerDeps) {
         actor: repairActor,
         localForge,
         scope: deps.scope,
+        peerUrl,
+        peerToken,
+        fetchFn,
+        peerTimeoutMs,
       });
     }
     // Device login for one homelab ordinal (Grok and Codex). Not a kick:
@@ -2632,42 +2650,50 @@ export function createBoardFetchHandler(deps: BoardHandlerDeps) {
   };
 }
 
-/** Request-only recovery repair of local sitting/needs_kick cards. Visibility-only: no jobs, no kick history. */
-async function handleRecoveryRepair(
-  request: Request,
+/** Recovery repair delegates to board_repair.ts (keeps the file-size ratchet green). */
+async function runLocalRecoveryRepair(
   store: ReviewJobStore,
   logger: (m: string) => void,
   forgeApi: BoardPullForge | undefined,
   opts: { actor: string; localForge: string; scope?: BoardRepoScope | null }
 ): Promise<Response> {
-  if (request.method !== "POST") return json(405, { error: "method not allowed" });
-  if (request.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !== "application/json")
-    return json(400, { error: "invalid repair payload" });
-  if (!isAllowedBoardOrigin(request)) return json(403, { error: "forbidden" });
-  if (!forgeApi) {
-    logger(`recovery repair unavailable actor=${opts.actor} forge=${opts.localForge}: forge unavailable`);
-    return json(503, { error: "forge unavailable" });
-  }
-  const groups = await buildBoardGroups(store, opts.localForge, opts.scope ?? null).catch((err) => {
-    logger(`recovery repair unavailable actor=${opts.actor}: ${err instanceof Error ? err.message : String(err)}`);
-    return undefined;
+  return runLocalRepair(store, logger, forgeApi, {
+    actor: opts.actor,
+    localForge: opts.localForge,
+    scope: opts.scope,
+    loadGroups: (s, f, sc) => buildBoardGroups(s as ReviewJobStore, f, sc as BoardRepoScope),
   });
-  if (!groups) return json(503, { error: "queue unavailable" });
-  try {
-    const result = await repairRecoveryBoardSnapshot({
-      sits: store.sits,
-      forge: forgeApi,
-      snapshot: { sitting: groups.sitting, needs_kick: groups.needs_kick },
-      localForge: opts.localForge,
-    });
-    logger(
-      `recovery repair actor=${opts.actor} forge=${opts.localForge} checked=${result.checked} suppressed=${result.suppressed} skipped=${result.skipped}`
-    );
-    return json(200, { ok: true, forge: opts.localForge, ...result });
-  } catch (err) {
-    logger(`recovery repair unavailable actor=${opts.actor}: ${err instanceof Error ? err.message : String(err)}`);
-    return json(503, { error: "queue unavailable" });
+}
+
+async function handleRecoveryRepair(
+  request: Request,
+  store: ReviewJobStore,
+  logger: (m: string) => void,
+  forgeApi: BoardPullForge | undefined,
+  opts: {
+    actor: string;
+    localForge: string;
+    scope?: BoardRepoScope | null;
+    peerUrl?: string;
+    peerToken?: string;
+    fetchFn?: BoardFetchFn;
+    peerTimeoutMs?: number;
   }
+): Promise<Response> {
+  return handleBoardRecoveryRepair(request, store, logger, forgeApi, {
+    actor: opts.actor,
+    localForge: opts.localForge,
+    scope: opts.scope,
+    peerUrl: opts.peerUrl,
+    peerToken: opts.peerToken,
+    fetchFn: opts.fetchFn,
+    peerTimeoutMs: opts.peerTimeoutMs ?? PEER_KICK_TIMEOUT_MS,
+    peerForge: PEER_FORGE,
+    repairPath: BOARD_RECOVERY_REPAIR_PATH,
+    maxBytes: PEER_KICK_MAX_BYTES,
+    loadGroups: (s, f, sc) => buildBoardGroups(s as ReviewJobStore, f, sc as BoardRepoScope),
+    isOriginAllowed: (req) => isAllowedBoardOrigin(req),
+  });
 }
 
 async function handleKick(

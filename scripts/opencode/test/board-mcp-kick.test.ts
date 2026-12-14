@@ -185,7 +185,13 @@ describe("board MCP kick tool (#669)", () => {
       const kickClient = new Client({ name: "board-mcp-kick-test", version: "1.0.0" });
       await kickClient.connect(kickTransport);
       const kickListed = await kickClient.listTools();
-      expect(kickListed.tools.map((tool) => tool.name).sort()).toEqual(["board", "issue_history", "kick", "runners"]);
+      expect(kickListed.tools.map((tool) => tool.name).sort()).toEqual([
+        "board",
+        "issue_history",
+        "kick",
+        "repair_recovery",
+        "runners",
+      ]);
       await kickClient.close();
     } finally {
       server.stop(true);
@@ -593,7 +599,13 @@ describe("board MCP kick tool (#669)", () => {
       const kickClient = new Client({ name: "board-mcp-kick-test", version: "1.0.0" });
       await kickClient.connect(kickTransport);
       const kickListed = await kickClient.listTools();
-      expect(kickListed.tools.map((tool) => tool.name).sort()).toEqual(["board", "issue_history", "kick", "runners"]);
+      expect(kickListed.tools.map((tool) => tool.name).sort()).toEqual([
+        "board",
+        "issue_history",
+        "kick",
+        "repair_recovery",
+        "runners",
+      ]);
       const kicked = await kickClient.callTool({
         name: "kick",
         arguments: { owner: "kirmanak", repo: "demo", number: 7, kick: "sit-clear" },
