@@ -1497,6 +1497,10 @@ export async function handleWorkerWebhookEvent(
             if (isQueueUnavailable(err)) throw err;
             // Best-effort marker only; the enqueue below owns the response.
           }
+          if (deps.sits) {
+            const cleared = await clearSitForEnqueue(deps.sits, cOwner, cRepo, payload.issue.number, logger);
+            if (cleared) return cleared;
+          }
         }
       } catch (err) {
         if (isQueueUnavailable(err)) throw err;
