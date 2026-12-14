@@ -16,10 +16,10 @@
  *   fails before the first fixture starts and writes no records.
  */
 
-import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { dirname } from "node:path";
+import { mkdir } from "node:fs/promises";
+import { evalCatalogModelOf, evalForgeMode, isEvalCandidateModel, tryLoopbackGoRoute } from "./eval_pi_go_route.ts";
 import { validatePiStartupEnv } from "./pi_env.ts";
-import { selectPiGoRoute } from "./pi_opencode_go.ts";
+import { selectPiGoCandidateRoute, selectPiGoRoute } from "./pi_opencode_go.ts";
 import { resolvePiDataScope } from "./pi_runtime.ts";
 import {
   loadRunnersCatalog,
@@ -28,6 +28,13 @@ import {
   parseRunnersFile,
   refuseAntigravityUnlessGithub,
 } from "./runners.ts";
+
+export {
+  EVAL_SPEND_UNMEASURABLE_MARKER,
+  readEvalSpendFile,
+  writeEvalSpendFile,
+  writeEvalSpendUnmeasurable,
+} from "./eval_spend_file.ts";
 
 export type EvalHarness = "legacy" | "pi";
 
@@ -107,7 +114,9 @@ export function loadEvalPiDeployment(
   };
 }
 
-/** First allowlisted Go route for scope `public`. Throws on unwired/denied. */
+/** First allowlisted Go route for scope `public`. Unnamed runs stay Spark-only: a
+ * candidate first is refused before inference so zero requests are sent. Named
+ * candidates run through `resolveEvalPiRouteNamed` with explicit `FORGE=github`. */
 export function resolveEvalPiRoute(deployment: {
   catalog: Parameters<typeof selectPiGoRoute>[1];
   allowlist: readonly string[];
@@ -116,9 +125,9 @@ export function resolveEvalPiRoute(deployment: {
     throw new Error("JUMI_PI_ALLOWED_ROUTES is empty: refusing the Pi eval run before any fixture");
   }
   assertEvalPublicScope();
-  // Interim (jumi#1315): the evals cannot yet select or account for the
-  // Flash/Ember candidates, so both first and named candidate selection
-  // are rejected before inference in both evals.
+  // Unnamed selection stays Spark-only (jumi#1316): a candidate first sends
+  // zero requests. Explicit `--pi-route <candidate>` runs through the named
+  // resolver with `FORGE=github` and exact-tuple enforcement.
   rejectEvalPiCandidate(deployment, deployment.allowlist[0]!);
   try {
     return selectPiGoRoute(deployment.allowlist[0]!, deployment.catalog, deployment.allowlist, { scope: "public" });
@@ -128,87 +137,60 @@ export function resolveEvalPiRoute(deployment: {
 }
 
 /**
- * Interim candidate refusal for the evals (jumi#1315): Flash
- * (`deepseek-v4.1-flash`) and Ember (`muse-ember-1.1-free`) are route
- * support only, not eval harnesses. Reject before inference so the evals
- * keep running only the preserved Spark profile until they can select and
- * account for the new profiles correctly.
+ * Unnamed-candidate refusal for the evals (jumi#1316): an unnamed run keeps
+ * the preserved Spark profile. A first-allowlisted Flash/Ember candidate is
+ * refused before inference (zero requests) until the operator names it
+ * explicitly via `--pi-route` with `FORGE=github`. Named selection
+ * (`resolveEvalPiRouteNamed`) lifts only that explicit case with exact-tuple
+ * dispatch and allowance-only accounting.
  */
 export function rejectEvalPiCandidate(
   deployment: { catalog: Parameters<typeof selectPiGoRoute>[1]; allowlist?: readonly string[] },
   name: string
 ): void {
-  const def = (deployment.catalog as unknown as Record<string, Record<string, unknown>>)[name] as
-    | Record<string, unknown>
-    | undefined;
-  const model = typeof def?.model === "string" ? (def.model as string).trim() : "";
+  const model = evalCatalogModelOf(deployment, name);
   if (model === "deepseek-v4.1-flash" || model === "muse-ember-1.1-free") {
     throw new Error(
-      `refusing Pi eval candidate ${JSON.stringify(name)} (model ${JSON.stringify(model)}): evals run the preserved Spark profile only until they can select and account for candidates`
+      `refusing unnamed Pi eval candidate ${JSON.stringify(name)} (model ${JSON.stringify(model)}): name the profile explicitly via --pi-route with FORGE=github; unnamed evals run the preserved Spark profile only`
     );
   }
 }
 
-/**
- * Hermetic loopback allowance shared by both route resolvers: a catalog
- * endpoint on 127.0.0.1/localhost/::1 with the exact Go provider/model/SKU
- * still selects the Go route, with allowedFetchHosts just that host.
- * Production keeps the known-endpoint deny; only the eval allows loopback.
- */
-function tryLoopbackGoRoute(
-  name: string,
-  catalog: Parameters<typeof selectPiGoRoute>[1],
-  allowlist: readonly string[],
-  err: unknown
-): ReturnType<typeof selectPiGoRoute> {
-  const message = err instanceof Error ? err.message : String(err);
-  if (!/unknown endpoint/i.test(message)) throw err;
-  const def = (catalog as unknown as Record<string, Record<string, unknown>>)[name] as
-    | Record<string, unknown>
-    | undefined;
-  const endpoint = typeof def?.endpoint === "string" ? (def.endpoint as string).trim() : "";
-  let host = "";
-  try {
-    host = new URL(endpoint).hostname.toLowerCase();
-  } catch {
-    throw err;
-  }
-  const loopback = host === "127.0.0.1" || host === "::1" || host === "localhost";
-  if (!loopback) throw err;
-  const provider = typeof def?.provider === "string" ? (def.provider as string).trim() : "";
-  const model = typeof def?.model === "string" ? (def.model as string).trim() : "";
-  const sku = typeof def?.sku === "string" ? (def.sku as string).trim().toLowerCase() : "";
-  if (provider !== "opencode-go" || model !== "muse-spark-1.3-contributor" || sku !== "contributor") {
-    throw err;
-  }
-  const scopes = Array.isArray(def?.scopes) ? (def.scopes as unknown[]) : [];
-  if (!scopes.includes("public")) throw err;
-  if (!allowlist.includes(name)) throw err;
-  return {
-    name,
-    provider,
-    model,
-    endpoint,
-    fundingPool: typeof def?.fundingPool === "string" ? (def.fundingPool as string).trim() : "",
-    payer: typeof def?.payer === "string" ? (def.payer as string).trim() : "",
-    credentialRef: typeof def?.credentialRef === "string" ? (def.credentialRef as string).trim() : "",
-    scopes: ["public"] as never,
-    sku: "contributor",
-    family: `${provider.toLowerCase()}|${model}`,
-  } as ReturnType<typeof selectPiGoRoute>;
-}
-
-/** Named Go route for scope `public`, with the same loopback allowance as the first-route helper. */
+/** Named Go route for scope `public`, with the same loopback allowance as the first-route helper.
+ * An explicitly named Flash/Ember candidate runs with `FORGE=github` and
+ * exact-tuple enforcement; no fallback during measurement. */
 export function resolveEvalPiRouteNamed(
   name: string,
-  deployment: { catalog: Parameters<typeof selectPiGoRoute>[1]; allowlist: readonly string[] }
+  deployment: { catalog: Parameters<typeof selectPiGoRoute>[1]; allowlist: readonly string[] },
+  opts?: { forge?: string }
 ): ReturnType<typeof selectPiGoRoute> {
   assertEvalPublicScope();
-  rejectEvalPiCandidate(deployment, name);
+  const trimmed = name.trim();
+  if (!trimmed) throw new Error("--pi-route needs a non-empty profile name");
+  if (!deployment.allowlist.includes(trimmed)) {
+    throw new Error(`Unknown Pi profile ${JSON.stringify(trimmed)} (allowlist: ${deployment.allowlist.join(", ")})`);
+  }
+  const forge = (opts?.forge ?? evalForgeMode()).trim().toLowerCase();
+  const model = evalCatalogModelOf(deployment, trimmed);
+  if (isEvalCandidateModel(model)) {
+    if (forge !== "github") {
+      throw new Error(
+        `Go candidate routes need explicit FORGE=github, got ${opts?.forge ?? process.env.FORGE ?? "(none)"}`
+      );
+    }
+    try {
+      return selectPiGoCandidateRoute(trimmed, deployment.catalog as never, deployment.allowlist, {
+        scope: "public",
+        forge: "github",
+      }) as unknown as ReturnType<typeof selectPiGoRoute>;
+    } catch (err) {
+      return tryLoopbackGoRoute(trimmed, deployment.catalog, deployment.allowlist, err, "github");
+    }
+  }
   try {
-    return selectPiGoRoute(name, deployment.catalog, deployment.allowlist, { scope: "public" });
+    return selectPiGoRoute(trimmed, deployment.catalog, deployment.allowlist, { scope: "public" });
   } catch (err) {
-    return tryLoopbackGoRoute(name, deployment.catalog, deployment.allowlist, err);
+    return tryLoopbackGoRoute(trimmed, deployment.catalog, deployment.allowlist, err, forge);
   }
 }
 
@@ -366,8 +348,14 @@ function tokenCellsFromObject(obj: Record<string, unknown>): {
  * reasoning, so this never undercounts when a provider reports both).
  * Returns `undefined` when the usage states no token cell at all (unknown,
  * never zero): a stated zero stays measurable with spend `0`.
+ *
+ * Spark-only estimate (jumi#1316): never apply Spark list prices to the
+ * Flash/Ember candidates. Callers pass the resolved route model; candidate
+ * models return `undefined` here so a budgeted run stops as unmeasurable
+ * instead of guessing rates or inferring free usage.
  */
-export function evalListEstimateUsdFrom(usage: unknown): number | undefined {
+export function evalListEstimateUsdFrom(usage: unknown, model?: string): number | undefined {
+  if (typeof model === "string" && isEvalCandidateModel(model.trim())) return undefined;
   if (!usage || typeof usage !== "object") return undefined;
   let input = 0;
   let cached = 0;
@@ -412,14 +400,20 @@ export function evalListEstimateUsdFrom(usage: unknown): number | undefined {
  * `opencode.allowance` figure, else the conservative list-price estimate,
  * else unmeasurable (`spendUsd: null`). An explicit `allowanceUsd` (for
  * example from the scripted `piInvoke` seam) wins over anything in `usage`.
+ *
+ * Model identity rides along (jumi#1316): pass the resolved route model so
+ * Flash/Ember candidates never take the Spark list-price path. Candidates
+ * price from the explicit provider allowance only (including a reported
+ * zero verified through the SDK path); without trustworthy pricing under a
+ * budget they stay unmeasurable so the run stops instead of guessing.
  */
-export function evalSpendForRun(input: { usage?: unknown; allowanceUsd?: unknown }): {
+export function evalSpendForRun(input: { usage?: unknown; allowanceUsd?: unknown; model?: string }): {
   spendUsd: number | null;
   spendSource: EvalSpendSource;
 } {
   const allowance = evalAllowanceUsdFrom(input.usage, input.allowanceUsd);
   if (allowance !== undefined) return { spendUsd: allowance, spendSource: "allowance" };
-  const estimate = evalListEstimateUsdFrom(input.usage);
+  const estimate = evalListEstimateUsdFrom(input.usage, input.model);
   if (estimate !== undefined) return { spendUsd: estimate, spendSource: "list-estimate" };
   return { spendUsd: null, spendSource: "unknown" };
 }
@@ -432,28 +426,6 @@ export function parseEvalBudgetUsd(raw: unknown): number | undefined {
   const value = Number(text);
   if (!Number.isFinite(value) || value <= 0) throw new Error(`Invalid --budget-usd ${String(raw)} (want a number > 0)`);
   return value;
-}
-
-/** Spend carried in from a previous eval via `--spend-file`. Missing/unreadable is `0`, never a throw. */
-export async function readEvalSpendFile(path: string | undefined | null): Promise<number> {
-  if (!path || !path.trim()) return 0;
-  try {
-    const text = (await readFile(path.trim(), "utf8")).trim();
-    if (!text) return 0;
-    const value = Number(text.split(/\s+/)[0]);
-    if (!Number.isFinite(value) || value < 0) return 0;
-    return value;
-  } catch {
-    return 0;
-  }
-}
-
-/** Persist the running total so the next eval in the night shares the budget. */
-export async function writeEvalSpendFile(path: string | undefined | null, totalUsd: number): Promise<void> {
-  if (!path || !path.trim()) return;
-  const target = path.trim();
-  await mkdir(dirname(target), { recursive: true });
-  await writeFile(target, `${totalUsd}\n`, "utf8");
 }
 
 /**
