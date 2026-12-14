@@ -1145,7 +1145,7 @@ export async function handleGithubWebhookEvent(
       await settleClosedFromBody(reviewSitsFor(deps), deps.review, rawBody, logger, {
         api: (deps.worker as { api?: unknown })?.api,
       });
-      return handleWorkerWebhookEvent(
+      const settled = await handleWorkerWebhookEvent(
         rawBody,
         event,
         event,
@@ -1157,6 +1157,20 @@ export async function handleGithubWebhookEvent(
         },
         opts
       );
+      // GitHub-only Pi merge handoff: this branch is the GitHub mailbox, so
+      // no forge gate is needed. Runs after settlement and never changes it.
+      const { piMergeHandoffAfterGithubClose } = await import("./pi_merge_handoff.ts");
+      const handoffResponse = await piMergeHandoffAfterGithubClose({
+        rawBody,
+        action,
+        settledStatus: settled.status,
+        botUsername: policy.botUsername,
+        pickupLabel: policy.pickupLabel,
+        api: deps.worker.api,
+        logger,
+      });
+      if (handoffResponse) return handoffResponse;
+      return settled;
     }
     if ((action === "closed" || action === "merged") && event === "pull_request") {
       // Review-only close: shared 1098 settle without the worker path (forge-free).
