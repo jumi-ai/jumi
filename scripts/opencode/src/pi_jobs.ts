@@ -1470,11 +1470,14 @@ export async function runPiWorkerJob(
     // no-work gate below; a stale grant keeps today's no-work behavior.
     const resolvedGrant = (await import("./pi_answer_grant.ts")).resolvePiAnswerGrantForSnapshot(loaded.snapshot, {
       liveHeadSha: prepared.pr.head.sha,
+      botUsername: opts.config.botUsername,
       ...(loaded.snapshot.pendingTriggerBody !== undefined
         ? { pendingTriggerBody: loaded.snapshot.pendingTriggerBody }
         : {}),
       ...(opts.trigger?.commentId !== undefined ? { triggerCommentId: opts.trigger.commentId } : {}),
       ...(opts.trigger?.reviewId !== undefined ? { triggerReviewId: opts.trigger.reviewId } : {}),
+      ...(opts.trigger?.event !== undefined ? { triggerEvent: opts.trigger.event } : {}),
+      ...(opts.trigger?.body !== undefined ? { triggerBody: opts.trigger.body } : {}),
     });
     const answerGrantAdmitted = resolvedGrant.admitted;
     const answerGrantForState = resolvedGrant.grant;
