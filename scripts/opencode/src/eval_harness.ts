@@ -116,10 +116,36 @@ export function resolveEvalPiRoute(deployment: {
     throw new Error("JUMI_PI_ALLOWED_ROUTES is empty: refusing the Pi eval run before any fixture");
   }
   assertEvalPublicScope();
+  // Interim (jumi#1315): the evals cannot yet select or account for the
+  // Flash/Ember candidates, so both first and named candidate selection
+  // are rejected before inference in both evals.
+  rejectEvalPiCandidate(deployment, deployment.allowlist[0]!);
   try {
     return selectPiGoRoute(deployment.allowlist[0]!, deployment.catalog, deployment.allowlist, { scope: "public" });
   } catch (err) {
     return tryLoopbackGoRoute(deployment.allowlist[0]!, deployment.catalog, deployment.allowlist, err);
+  }
+}
+
+/**
+ * Interim candidate refusal for the evals (jumi#1315): Flash
+ * (`deepseek-v4.1-flash`) and Ember (`muse-ember-1.1-free`) are route
+ * support only, not eval harnesses. Reject before inference so the evals
+ * keep running only the preserved Spark profile until they can select and
+ * account for the new profiles correctly.
+ */
+export function rejectEvalPiCandidate(
+  deployment: { catalog: Parameters<typeof selectPiGoRoute>[1]; allowlist?: readonly string[] },
+  name: string
+): void {
+  const def = (deployment.catalog as unknown as Record<string, Record<string, unknown>>)[name] as
+    | Record<string, unknown>
+    | undefined;
+  const model = typeof def?.model === "string" ? (def.model as string).trim() : "";
+  if (model === "deepseek-v4.1-flash" || model === "muse-ember-1.1-free") {
+    throw new Error(
+      `refusing Pi eval candidate ${JSON.stringify(name)} (model ${JSON.stringify(model)}): evals run the preserved Spark profile only until they can select and account for candidates`
+    );
   }
 }
 
@@ -178,6 +204,7 @@ export function resolveEvalPiRouteNamed(
   deployment: { catalog: Parameters<typeof selectPiGoRoute>[1]; allowlist: readonly string[] }
 ): ReturnType<typeof selectPiGoRoute> {
   assertEvalPublicScope();
+  rejectEvalPiCandidate(deployment, name);
   try {
     return selectPiGoRoute(name, deployment.catalog, deployment.allowlist, { scope: "public" });
   } catch (err) {

@@ -20,10 +20,18 @@
  *   never derives it from a repo path, username, or HOME. Decision and
  *   embedding requests are exempt from the header upstream, but Jumi makes no
  *   unattended decision/embedding calls through this transport.
- * - Model: the exact Spark Contributor SKU only
- *   (`opencode-go/muse-spark-1.3-contributor`, `sku: "contributor"`), served
- *   in the approved scope only. Contributor SKUs train on request data, so
- *   the private scope is refused in code (`PiRouteScopeRefusedError`).
+ * - Model: the preserved Spark Contributor SKU
+ *   (`opencode-go/muse-spark-1.3-contributor`, `sku: "contributor"`, zen
+ *   endpoint, no explicit effort) plus opt-in Go candidates at `max`
+ *   (jumi#1315): Flash (`opencode-go/deepseek-v4.1-flash`, `sku: "standard"`,
+ *   `go-pool`) and Ember (`opencode-go/muse-ember-1.1-free`, `sku: "free"`,
+ *   `go-ember-free`), each payer `go-subscription`, credential
+ *   `env:OPENCODE_API_KEY`, endpoint `https://opencode.ai/inference/go`,
+ *   scopes `["public"]`, explicit `FORGE=github`. Pinned Go catalog maps
+ *   Flash to `openai-completions` and Ember to `openai-responses`, both with
+ *   `max`. Contributor SKUs train on request data, so
+ *   the private scope is refused in code (`PiRouteScopeRefusedError`); Flash
+ *   and Ember stay public-only as well.
  * - Key: the static Go key arrives fresh on every spawn/call
  *   (`OPENCODE_API_KEY_FILE` re-read wins over `OPENCODE_API_KEY`; missing,
  *   unreadable, or empty with no env fallback fails closed as provider auth
@@ -74,11 +82,16 @@ import { isPolicyRefusalText } from "./policy_refusal.ts";
 /** Pi provider id for Go. Covered models bill the Go subscription pool. */
 export const PI_GO_PROVIDER_ID = "opencode-go" as const;
 
-/** The only model this transport serves: the exact Spark Contributor SKU. */
+/** The Spark model this transport serves: the exact Spark Contributor SKU (preserved). */
 export const PI_GO_MODEL_ID = "muse-spark-1.3-contributor" as const;
 
-/** Billing SKU the route must carry. Contributor SKUs train on request data. */
+/** Billing SKU the Spark route must carry. Contributor SKUs train on request data. */
 export const PI_GO_SKU = "contributor" as const;
+
+// Opt-in Flash/Ember candidates at `max` live in `src/pi_go_candidates.ts`
+// (exact tuples, `FORGE=github`, pool relationship, `max` enforcement) so
+// this transport stays at its baseline size. Re-exported here for compat.
+export * from "./pi_go_candidates.ts";
 
 /** Actual-agent User-Agent, never a generic SDK or HTTP-library name. */
 export const PI_GO_USER_AGENT = "jumi/1.0" as const;
@@ -233,7 +246,7 @@ export function buildPiGoHeaders(input: {
  * Contributor SKU passes; anything else (Zen payer, wrong model, wrong SKU)
  * is denied without substitution or paid fallback. `scope` is required so a
  * caller cannot drift private data into a training SKU by omission; the only
- * approved scope for this SKU is `public`.
+ * approved scope for this SKU is `public`. Preserved for Spark (jumi#935).
  */
 export function selectPiGoRoute(
   name: string,
@@ -307,7 +320,8 @@ export function buildPiGoStreamOptions(input: PiGoStreamOptionsInput): {
  * stays stable for the whole conversation. When no loop id is present, a
  * pre-set header is validated in place and kept (Console also recognizes
  * Pi's native session header); the agent User-Agent and client attribution
- * are always enforced.
+ * are always enforced. Model and effort are untouched here: candidate
+ * routes enforce `max` via `assertPiGoCandidateRequest` / `withPiGoCandidateTransport`.
  */
 export function withPiGoTransport<TStreams>(streams: TStreams): TStreams {
   const source = streams as {
