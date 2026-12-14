@@ -1471,25 +1471,23 @@ export async function runPiWorkerJob(
     const resolvedGrant = (await import("./pi_answer_grant.ts")).resolvePiAnswerGrantForSnapshot(loaded.snapshot, {
       liveHeadSha: prepared.pr.head.sha,
       botUsername: opts.config.botUsername,
-      ...(loaded.snapshot.pendingTriggerBody !== undefined
-        ? { pendingTriggerBody: loaded.snapshot.pendingTriggerBody }
-        : {}),
       ...(opts.trigger?.commentId !== undefined ? { triggerCommentId: opts.trigger.commentId } : {}),
       ...(opts.trigger?.reviewId !== undefined ? { triggerReviewId: opts.trigger.reviewId } : {}),
       ...(opts.trigger?.event !== undefined ? { triggerEvent: opts.trigger.event } : {}),
       ...(opts.trigger?.body !== undefined ? { triggerBody: opts.trigger.body } : {}),
+      ...(opts.trigger?.sender !== undefined ? { triggerSender: opts.trigger.sender } : {}),
     });
     const answerGrantAdmitted = resolvedGrant.admitted;
+    // Fail closed: a stored grant that did not admit skips on both forges.
+    const storedGrant = loaded.snapshot.latch.followup.answerGrant;
+    const answerGrantStale = resolvedGrant.stale !== undefined || (storedGrant !== undefined && !answerGrantAdmitted);
     const answerGrantForState = resolvedGrant.grant;
     if (answerGrantForState !== undefined) {
       log(
         `pi answer round past cap for ${opts.owner}/${opts.repo}#${prepared.pr.number} (${answerGrantForState.kind} ${answerGrantForState.id})`
       );
-    } else if (resolvedGrant.stale !== undefined) {
-      const stale = resolvedGrant.stale;
-      log(
-        `pi answer grant stale for ${opts.owner}/${opts.repo}#${prepared.pr.number} (${stale.kind} ${stale.id}), keeping no-work gate`
-      );
+    } else if (answerGrantStale) {
+      log(`pi answer grant stale for ${opts.owner}/${opts.repo}#${prepared.pr.number}, keeping no-work gate`);
     }
     // Documented no-op (jumi#1211): workflow completion is an occasion to check for work.
     const gate = (await import("./pi_followup_gate.ts")).decidePiFollowUpGate(loaded.snapshot, {
@@ -1499,6 +1497,7 @@ export async function runPiWorkerJob(
       forgeKind: opts.forgeKind,
       fallbackHasFeedback: loaded.snapshot.hasFeedback,
       ...(answerGrantAdmitted ? { answerGrantAdmitted: true as const } : {}),
+      ...(answerGrantStale ? { answerGrantStale: true as const } : {}),
     });
     followUpGateState = {
       snapshot: loaded.snapshot,

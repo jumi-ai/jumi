@@ -180,8 +180,8 @@ function piFollowUpWorkForSnapshot(
  *
  * A stored round-cap answer grant counts as feedback work on either forge:
  * when `answerGrantAdmitted` is set the gate reports work and never skips,
- * so the admitted round is not dropped as a no-op. Ordinary Pi follow-ups
- * are unchanged.
+ * so the admitted round is not dropped as a no-op. A stale grant
+ * (`answerGrantStale`) fails closed to a no-work skip on both forges; ordinary Pi follow-ups are unchanged.
  */
 export function decidePiFollowUpGate(
   snapshot: PrSnapshot,
@@ -192,8 +192,12 @@ export function decidePiFollowUpGate(
     forgeKind?: string | undefined;
     fallbackHasFeedback: boolean;
     answerGrantAdmitted?: boolean | undefined;
+    answerGrantStale?: boolean | undefined;
   }
 ): PiFollowUpWork & { skip: boolean } {
+  if (opts.answerGrantStale === true) {
+    return { hasWork: false, hasFeedbackWork: false, hasCiWork: false, reason: "pi stale answer grant", skip: true };
+  }
   if (opts.answerGrantAdmitted === true) {
     return {
       hasWork: true,
