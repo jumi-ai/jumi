@@ -8,6 +8,7 @@
  */
 
 import { evalImageDigest, resolveEvalPiRouteNamed } from "./eval_harness.ts";
+import { parseHandoffPostMerge, parseHandoffRemaining } from "./pi_merge_handoff.ts";
 import { formatRunnerStamp, runnerStamp } from "./runners.ts";
 import { type Env, intEnv } from "./util/env.ts";
 
@@ -71,14 +72,14 @@ export function piEvalRouteFields(route: { name: string; provider: string; model
   };
 }
 
-/** Split a rendered remaining section into bullets (no second CI-text filter). */
-export function evalRemainingBullets(section: string | undefined): string[] {
-  if (!section) return [];
-  return section
-    .split("\n")
-    .map((line) => line.replace(/^\s*-\s*/, "").trim())
-    .map((line) => line.replaceAll("\0", "").trim())
-    .filter(Boolean);
+/**
+ * Combined remaining items for grading: `Remaining:` then `Post-merge checks:`
+ * from a Jumi region, in work-then-post-merge order. Single production
+ * implementation via the handoff section parsers (which share the bullet
+ * splitter); parsed strings are not filtered a second time.
+ */
+export function parseEvalRemainingRegion(region: string): string[] {
+  return [...parseHandoffRemaining(region), ...parseHandoffPostMerge(region)];
 }
 
 type PiDeployment = {

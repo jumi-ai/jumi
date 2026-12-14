@@ -28,8 +28,8 @@ function postMergeRe(): RegExp {
   return piPostMergeSectionRe();
 }
 
-/** Production post-merge section matcher shared with the worker eval parser. */
-export function piPostMergeSectionRe(): RegExp {
+/** Production post-merge section matcher behind the handoff post-merge parser (reused by the worker eval via the section parsers). */
+function piPostMergeSectionRe(): RegExp {
   return new RegExp(`${escapeRegExp(POST_MERGE_HEADING)}\\s*\\n((?:\\s*-\\s*.*\\n?)*)`);
 }
 
@@ -54,13 +54,13 @@ function bulletItems(section: string | undefined): string[] {
     .filter(Boolean);
 }
 
-function parseHandoffRemaining(region: string): string[] {
+export function parseHandoffRemaining(region: string): string[] {
   const match = REMAINING_RE.exec(region);
   if (!match) return [];
   return bulletItems(match[1]);
 }
 
-function parseHandoffPostMerge(region: string): string[] {
+export function parseHandoffPostMerge(region: string): string[] {
   const match = postMergeRe().exec(region);
   if (!match) return [];
   return bulletItems(match[1]);

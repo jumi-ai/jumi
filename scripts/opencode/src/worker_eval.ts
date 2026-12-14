@@ -46,7 +46,7 @@ import {
   writeEvalSpendUnmeasurable,
 } from "./eval_harness.ts";
 import {
-  evalRemainingBullets,
+  parseEvalRemainingRegion,
   parsePiEvalTimeoutMs,
   piBatchTimeoutMs,
   piEvalRouteFields,
@@ -62,7 +62,6 @@ import { closesIssuePattern, refsIssuePattern, visibleClosingText } from "./gite
 import { buildPullRequestBody, implementIssue, jumiPrBodyRegion, wrapJumiPrBody } from "./implement.ts";
 import { buildPiAttemptStamp, normalizePiAttemptUsage } from "./pi_attempt.ts";
 import { runPiHop } from "./pi_hop.ts";
-import { piPostMergeSectionRe } from "./pi_merge_handoff.ts";
 import { piGoMissingKeyMessage, resolvePiGoApiKey } from "./pi_opencode_go.ts";
 import { runPiWorkerAttempt } from "./pi_worker.ts";
 import type { IssueApi } from "./ports.ts";
@@ -477,9 +476,7 @@ export function parseEvalClosingKeyword(prBody: string, issueNumber: number): "f
  */
 export function parseEvalRemaining(prBody: string): string[] {
   const region = jumiPrBodyRegion(prBody) ?? prBody;
-  const workMatch = /Remaining:\s*\n((?:\s*-\s*.*\n?)*)/.exec(region);
-  const postMatch = piPostMergeSectionRe().exec(region);
-  return [...evalRemainingBullets(workMatch?.[1]), ...evalRemainingBullets(postMatch?.[1])];
+  return parseEvalRemainingRegion(region);
 }
 
 function isInconclusiveText(text: string): boolean {
