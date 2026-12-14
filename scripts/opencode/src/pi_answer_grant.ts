@@ -27,10 +27,10 @@ function liveBodyBytes(body: string): number {
  * Revalidate a stored round-cap answer grant against live snapshot evidence.
  * Mirrors the synchronous checks of the shared admission in
  * `answer_round_gate.ts` (`isAnswerEligibleJob` plus the live trigger-body
- * and sender validation): the wake event must pair with the granted ID kind
+ * and sender validation): the live round must still sit at or above the
+ * effective cap, the wake event must pair with the granted ID kind
  * (comment events carry a comment ID, review events a review ID), the
- * trigger IDs must match the grant, the live round must still sit at or
- * above the effective cap, the live trigger body must be present, non-Jumi
+ * trigger IDs must match the grant, the live trigger body must be present, non-Jumi
  * and bounded, the live author must still match the wake sender (so a
  * redelivered pickup record pairing the granted ID with a different sender
  * stays stale), the sender must not be the bot or an ignored login, and an
@@ -61,6 +61,14 @@ export function resolvePiAnswerGrantForSnapshot(
 ): PiAnswerGrantResolution {
   const latchGrant = snapshot.latch.followup.answerGrant as PiAnswerGrant | undefined;
   if (latchGrant === undefined) return { admitted: false };
+  // The live round must still sit at or above the effective cap, mirroring
+  // the legacy admission. Below the cap there is no round-cap latch to
+  // answer past, so return a bare decline (no stale identity) and let the
+  // ordinary gate decide instead of failing closed. This check sits above
+  // the event/ID pairing so a below-cap wake with a mismatched event or ID
+  // (for example after an admin cap raise leaves a stored grant behind)
+  // still declines bare rather than reporting stale.
+  if (snapshot.latch.followup.round < snapshot.policy.maxFollowupRounds) return { admitted: false };
   const stale = { admitted: false, stale: { kind: latchGrant.kind, id: latchGrant.id } } as const;
   // Event↔ID pairing first, mirroring `isAnswerEligibleJob`: a stale webhook
   // body or redelivered pickup record can pair one event with the other
@@ -75,11 +83,6 @@ export function resolvePiAnswerGrantForSnapshot(
   const reviewMatches =
     latchGrant.kind === "review" && opts.triggerReviewId !== undefined && latchGrant.id === opts.triggerReviewId;
   if (!commentMatches && !reviewMatches) return { ...stale };
-  // The live round must still sit at or above the effective cap, mirroring
-  // the legacy admission. Below the cap there is no round-cap latch to
-  // answer past, so return a bare decline (no stale identity) and let the
-  // ordinary gate decide instead of failing closed.
-  if (snapshot.latch.followup.round < snapshot.policy.maxFollowupRounds) return { admitted: false };
   const handled =
     latchGrant.kind === "comment"
       ? snapshot.latch.followup.handledCommentIds.includes(latchGrant.id)

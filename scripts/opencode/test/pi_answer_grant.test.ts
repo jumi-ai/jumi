@@ -138,6 +138,23 @@ describe("pi answer grant revalidation", () => {
     expect(resolution.stale).toMatchObject({ kind: "comment", id: 101 });
   });
 
+  test("below-cap mismatched event and id still decline bare so the ordinary gate decides", () => {
+    const eventMismatch = resolvePiAnswerGrantForSnapshot(
+      grantSnapshot({ round: 1 }),
+      baseOpts({ triggerEvent: "pull_request_review" })
+    );
+    expect(eventMismatch.admitted).toBe(false);
+    expect(eventMismatch.stale).toBeUndefined();
+    expect(eventMismatch.grant).toBeUndefined();
+    const idMismatch = resolvePiAnswerGrantForSnapshot(
+      grantSnapshot({ round: 1 }),
+      baseOpts({ triggerCommentId: 102 })
+    );
+    expect(idMismatch.admitted).toBe(false);
+    expect(idMismatch.stale).toBeUndefined();
+    expect(idMismatch.grant).toBeUndefined();
+  });
+
   test("already-handled trigger stays stale", () => {
     const resolution = resolvePiAnswerGrantForSnapshot(grantSnapshot({ handledCommentIds: [101] }), baseOpts());
     expect(resolution.admitted).toBe(false);
