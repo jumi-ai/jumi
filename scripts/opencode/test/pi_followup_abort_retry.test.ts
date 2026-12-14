@@ -108,6 +108,41 @@ describe("abort text helpers", () => {
     expect(
       isAbortRetryCandidateRow({ ...baseFailedRow(), kind: "review" }, { forgeKind: "github", harnessMode: "pi" })
     ).toBe(false);
+    // Row harness gates ordinary Pi follow-ups only: pre-rollout legacy
+    // rows (`harness_mode` NULL) and non-pi harness rows never retry.
+    expect(isAbortRetryCandidateRow({ ...baseFailedRow(), harnessMode: undefined }, policy())).toBe(false);
+    expect(isAbortRetryCandidateRow({ ...baseFailedRow(), harnessMode: null }, policy())).toBe(false);
+    expect(isAbortRetryCandidateRow({ ...baseFailedRow(), harnessMode: "legacy" }, policy())).toBe(false);
+    expect(isAbortRetryCandidateRow({ ...baseFailedRow(), harnessMode: "other" }, policy())).toBe(false);
+    // Runner/hop surfacing varies in case; the abort text matches either way.
+    expect(
+      isAbortRetryCandidateRow({ ...baseFailedRow(), error: "pi worker failed: THE OPERATION WAS ABORTED." }, policy())
+    ).toBe(true);
+  });
+
+  test("legacy abort rows defer with zero starts on the tick", async () => {
+    const store = new MemoryReviewJobStore();
+    (store as unknown as { rows: ReviewJobRecord[] }).rows.push(baseFailedRow({ harnessMode: undefined }));
+    const result = await recoverPiFollowupAbortsOnTick({
+      store: store as never,
+      api: redForge(HEAD) as never,
+      policy: policy(),
+      logger: () => undefined,
+      nowMs: Date.now(),
+    });
+    expect(result.queued).toBe(0);
+    expect(result.deferred).toBe(1);
+    expect(await store.listInflight(10)).toHaveLength(0);
+  });
+
+  test("the ledger scan matches case-variant abort text like the Pg ILIKE scan", async () => {
+    const store = new MemoryReviewJobStore();
+    (store as unknown as { rows: ReviewJobRecord[] }).rows.push(
+      baseFailedRow({ error: "pi worker failed: THE OPERATION WAS ABORTED." })
+    );
+    const candidates = await store.listFollowupAbortCandidates(50);
+    expect(candidates).toHaveLength(1);
+    expect(isAbortRetryCandidateRow(candidates[0]!, policy())).toBe(true);
   });
 });
 

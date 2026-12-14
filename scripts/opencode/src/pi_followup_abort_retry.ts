@@ -43,6 +43,7 @@
 import { isIssuePickedUp } from "./assignee.ts";
 import { isJumiReviewContext } from "./ci.ts";
 import { extractWorkingIssueNumber, isInScopeJumiPR } from "./gitea_issues.ts";
+import { normalizeHarnessMode } from "./harness_mode.ts";
 import type { ReviewJobRecord, ReviewJobStore } from "./review_jobs.ts";
 import type { RouterSitStore } from "./router_sits.ts";
 import type { IssueJob } from "./types.ts";
@@ -85,6 +86,9 @@ export function isAbortRetryCandidateRow(
 ): boolean {
   if ((filter?.forgeKind ?? "github").trim().toLowerCase() !== "github") return false;
   if (((filter?.harnessMode ?? "pi").trim().toLowerCase() || "pi") !== "pi") return false;
+  // Ordinary Pi follow-ups only: pre-rollout legacy rows (`harness_mode`
+  // NULL reads as legacy) and non-pi harness rows keep today's behavior.
+  if (normalizeHarnessMode(row.harnessMode) !== "pi") return false;
   if (row.kind !== "follow-up") return false;
   if (row.state !== "failed") return false;
   if (row.cancelRequested === true) return false;

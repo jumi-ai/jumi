@@ -6228,7 +6228,7 @@ export class PgReviewJobStore implements ReviewJobStore {
     const cap = Number.isFinite(limit) && limit > 0 ? Math.min(Math.floor(limit), 50) : 50;
     const rows = asRows<ReviewJobRow>(
       await this.sql.unsafe(
-        `SELECT * FROM review_jobs WHERE kind = 'follow-up' AND state = 'failed' AND error LIKE '%The operation was aborted%' ORDER BY id ASC LIMIT $1`,
+        `SELECT * FROM review_jobs WHERE kind = 'follow-up' AND state = 'failed' AND error ILIKE '%The operation was aborted%' ORDER BY id ASC LIMIT $1`,
         [cap]
       )
     );
