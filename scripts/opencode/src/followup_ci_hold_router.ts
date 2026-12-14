@@ -18,8 +18,10 @@ import {
   rearmFollowUpCiHold,
 } from "./followup_ci_hold.ts";
 import type { RouterSitStore } from "./router_sits.ts";
+import { isQueueUnavailable } from "./sql_client.ts";
 import type { IssueJob } from "./types.ts";
 import { errorMessage } from "./util/error.ts";
+import { type WorkerHarnessResolver, workerHarnessForWake } from "./worker_harness.ts";
 
 type WorkerEnqueue = {
   enqueue: (
@@ -139,6 +141,15 @@ export async function enqueueWorkflowFollowUpsWithHold(opts: {
   followupDelivery: string;
   receivedAt: string;
   nowMs?: number;
+  /**
+   * Selected worker Job harness override for this wake (`pi` holds).
+   * When absent the worker template is read when configured, otherwise the
+   * router `policy.harnessMode` fallback is preserved. Re-evaluated on
+   * every wake; legacy/unknown (including a failed lookup) admits.
+   */
+  workerHarnessMode?: string | undefined;
+  /** Injected worker-harness resolver (tests); a throw admits this wake. */
+  resolveWorkerHarness?: WorkerHarnessResolver | undefined;
   /** Test seam for the hold predicate; defaults to the live CI/feedback decision. */
   decideHold?: typeof decideFollowUpCiHold;
 }): Promise<Response> {
@@ -154,6 +165,11 @@ export async function enqueueWorkflowFollowUpsWithHold(opts: {
   const results: Array<{ key: string; queued: boolean; deferred?: boolean }> = [];
   const heldKeys = new Set<string>();
   const decideHold = opts.decideHold ?? decideFollowUpCiHold;
+  const workerHarness = await workerHarnessForWake({
+    workerHarnessMode: opts.workerHarnessMode,
+    resolveWorkerHarness: opts.resolveWorkerHarness,
+    fallbackMode: opts.policy.harnessMode,
+  });
   for (const partial of opts.jobs) {
     const prNumber = partial.prNumber ?? 0;
     const liveHeadSha = (partial.headSha ?? "").trim();
@@ -258,7 +274,7 @@ export async function enqueueWorkflowFollowUpsWithHold(opts: {
       defaultBranch: opts.defaultBranch,
       botUsername: opts.policy.botUsername,
       forgeKind: opts.forgeKind ?? opts.policy.forgeKind ?? "github",
-      harnessMode: opts.policy.harnessMode,
+      harnessMode: workerHarness,
       home: opts.home,
       log: logger,
       nowMs,
@@ -331,18 +347,28 @@ export async function enqueueWorkflowFollowUpsWithHold(opts: {
     } catch (err) {
       // Durable write failed: fail open (enqueue as today) and never claim
       // a `waiting` hold backed only by memory; a restart would lose it.
+      // When the fallback enqueue also fails, return an error that permits
+      // redelivery (the delivery stays unmarked) instead of a 202.
       logger(
         `followup-ci-hold fallback admission for ${partial.owner}/${partial.repo}#${prNumber}: hold write failed keeps today's behavior: ${errorMessage(err)}`
       );
       const job: IssueJob = { ...partial, delivery: opts.followupDelivery, receivedAt: opts.receivedAt };
-      const result = await opts.workerQueue.enqueue(job);
-      logger(`${result.queued ? "queued" : "deduped"} ${result.key} delivery=${job.delivery}`);
-      if (result.queued) await clearSit(opts.sits, job.owner, job.repo, job.issueNumber);
-      results.push({
-        key: result.key,
-        queued: result.queued,
-        ...(result.deferred ? { deferred: result.deferred } : {}),
-      });
+      try {
+        const result = await opts.workerQueue.enqueue(job);
+        logger(`${result.queued ? "queued" : "deduped"} ${result.key} delivery=${job.delivery}`);
+        if (result.queued) await clearSit(opts.sits, job.owner, job.repo, job.issueNumber);
+        results.push({
+          key: result.key,
+          queued: result.queued,
+          ...(result.deferred ? { deferred: result.deferred } : {}),
+        });
+      } catch (enqueueErr) {
+        logger(
+          `followup-ci-hold fallback enqueue failed for ${partial.owner}/${partial.repo}#${prNumber}: ${errorMessage(enqueueErr)}`
+        );
+        if (isQueueUnavailable(enqueueErr)) return json(503, { error: "queue unavailable" });
+        return json(500, { error: "followup enqueue failed" });
+      }
       continue;
     }
     if (inserted) {
@@ -382,12 +408,26 @@ export async function recoverFollowUpCiHolds(opts: {
   botUsername: string;
   forgeKind?: string | undefined;
   harnessMode?: string | undefined;
+  /**
+   * Selected worker Job harness override for this tick (`pi` releases on
+   * settlement). Same selection as webhook admission: template when
+   * configured, otherwise the `harnessMode` fallback. Re-evaluated every
+   * tick; legacy/unknown (including a failed lookup) keeps the wait.
+   */
+  workerHarnessMode?: string | undefined;
+  /** Injected worker-harness resolver (tests); a throw keeps the wait. */
+  resolveWorkerHarness?: WorkerHarnessResolver | undefined;
   defaultBranch?: string | undefined;
   nowMs?: number;
   limit?: number;
 }): Promise<{ checked: number; released: number; rearmed: number; dropped: number }> {
   const nowMs = opts.nowMs ?? Date.now();
   const logger = opts.logger;
+  const workerHarness = await workerHarnessForWake({
+    workerHarnessMode: opts.workerHarnessMode,
+    resolveWorkerHarness: opts.resolveWorkerHarness,
+    fallbackMode: opts.harnessMode,
+  });
   let holds: Array<{
     jobKey: string;
     owner: string;
@@ -476,7 +516,7 @@ export async function recoverFollowUpCiHolds(opts: {
       defaultBranch: opts.defaultBranch,
       botUsername: opts.botUsername,
       forgeKind: opts.forgeKind ?? "github",
-      harnessMode: opts.harnessMode,
+      harnessMode: workerHarness,
       home: opts.home,
       log: () => undefined,
       nowMs,

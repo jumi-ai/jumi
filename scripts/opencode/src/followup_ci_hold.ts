@@ -8,7 +8,6 @@
  * one ordinary evaluation).
  */
 import { CI_PENDING_REASON } from "./ci.ts";
-import { isPiHarnessMode } from "./harness_mode.ts";
 import type { SqlClient } from "./sql_client.ts";
 import type { IssueJob } from "./types.ts";
 import { errorMessage } from "./util/error.ts";
@@ -53,8 +52,11 @@ type FollowUpHoldEligibility = { eligible: true } | { eligible: false; reason: s
 
 /**
  * Gate-keeper before any forge CI/feedback read: exact live head, same-repo,
- * known GitHub Pi job. Branch-only matches, forks, unknown head repos,
- * non-GitHub forges and uncertain worker mode all admit as today.
+ * known GitHub Pi worker-Job harness. Branch-only matches, forks, unknown
+ * head repos, non-GitHub forges and non-Pi worker selections all admit as
+ * today. `harnessMode` is the selected worker Job harness (worker template),
+ * never the router's own mode: only `pi` holds, `legacy`/unknown (including
+ * a failed lookup) admits for this wake and is re-evaluated on the next one.
  */
 function holdEligibilityForHead(req: FollowUpHoldRequest): FollowUpHoldEligibility {
   if ((req.forgeKind ?? "github") !== "github") {
@@ -68,9 +70,9 @@ function holdEligibilityForHead(req: FollowUpHoldRequest): FollowUpHoldEligibili
   if (!isSameRepoHead(liveRepo, req.owner, req.repo)) {
     return { eligible: false, reason: "fork pull request keeps today's behavior" };
   }
-  const mode = (req.harnessMode ?? "").trim();
-  if (mode && mode !== "pi") return { eligible: false, reason: "non-pi worker keeps today's behavior" };
-  if (!mode && !isPiHarnessMode()) {
+  const mode = (req.harnessMode ?? "").trim().toLowerCase();
+  if (mode !== "pi") {
+    if (mode === "legacy") return { eligible: false, reason: "non-pi worker keeps today's behavior" };
     return { eligible: false, reason: "uncertain worker mode keeps today's behavior" };
   }
   const liveSha = (req.liveHeadSha ?? "").trim();

@@ -117,6 +117,7 @@ import {
   verifyGiteaSignature,
 } from "./webhook.ts";
 import { createDeliveryDedupe, type DeliveryDedupe } from "./webhook_delivery.ts";
+import type { WorkerHarnessResolver } from "./worker_harness.ts";
 import { settleClosedPullWorkerReclaimRow } from "./worker_pr_close.ts";
 import {
   cancelLedgerWorkerJobs,
@@ -168,6 +169,14 @@ export interface FetchHandlerDeps {
   ciHome?: string;
   /** Replay guard for delivery IDs. Defaults to a handler-local LRU. */
   deliveryDedupe?: DeliveryDedupe;
+  /**
+   * Selected worker Job harness override for follow-up CI holds. When
+   * absent the worker template is read when configured. Re-evaluated on
+   * every delivery.
+   */
+  workerHarnessMode?: string | undefined;
+  /** Injected worker-harness resolver (tests). */
+  resolveWorkerHarness?: WorkerHarnessResolver | undefined;
 }
 
 export interface RunReviewJobExtras {
@@ -511,6 +520,8 @@ export function createFetchHandler(config: ServiceConfig, deps: FetchHandlerDeps
           ciApi: deps.ciApi,
           ciHome: deps.ciHome ?? config.home,
           deliveryDedupe,
+          ...(deps.workerHarnessMode !== undefined ? { workerHarnessMode: deps.workerHarnessMode } : {}),
+          ...(deps.resolveWorkerHarness ? { resolveWorkerHarness: deps.resolveWorkerHarness } : {}),
         })
       );
     }
@@ -1120,6 +1131,8 @@ export async function reclaimExpiredJobs(
   }
   try {
     const { recoverFollowUpCiHolds } = await import("./followup_ci_hold_router.ts");
+    const { resolveHoldWorkerHarness } = await import("./worker_harness.ts");
+    const workerHarness = await resolveHoldWorkerHarness((config as { harnessMode?: string }).harnessMode);
     await recoverFollowUpCiHolds({
       holdStore: store as never,
       workerQueue: { enqueue: (job) => store.enqueueIssue(job) },
@@ -1129,7 +1142,7 @@ export async function reclaimExpiredJobs(
       home: config.home,
       botUsername: config.botUsername,
       forgeKind: config.forge,
-      harnessMode: (config as { harnessMode?: string }).harnessMode,
+      harnessMode: workerHarness,
     });
   } catch (err) {
     logger(`followup-ci-hold recovery failed: ${errorMessage(err)}`);
