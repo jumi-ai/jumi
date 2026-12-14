@@ -362,6 +362,10 @@ const PI_CANCEL_RE = /AbortError|cancelled|The operation was aborted/i;
 const PI_TRANSIENT_RE =
   /overloaded|fetch failed|Connection error|timeout|timed out|Service unavailable|temporarily unavailable|server error|internal error|connection reset|socket hang up|ECONNRESET|ETIMEDOUT|EAI_AGAIN|upstream/i;
 
+// Scoped 2xx stop: whole-message `stream interrupted` is retryable; explicit context/invalid-request stays terminal.
+const PI_STREAM_INTERRUPTED_RE = /^\s*stream interrupted\s*$/i;
+const PI_STREAM_FATAL_RE = /context_length_exceeded|context[_-]?overflow|context\s+overflow|invalid_request/i;
+
 /**
  * Classify one adapter failure into the result contract. Auth expiry stays
  * distinct from quota/reset; cancellation stays distinct from provider
@@ -512,6 +516,9 @@ export function isPiRetryableProviderStatus(status: number | undefined): boolean
  *   or `Retry-After`; else the caller falls back to `QUOTA_WAIT_DEFAULT_MS`.
  * - Auth expiry → `auth-expired` (unchanged handling).
  * - Entitlement → `denied` (never quota).
+ * - HTTP 200–299 with assistant `error`/`aborted` and absent/blank/`stream
+ *   interrupted` → retryable `provider-failure` naming the interruption;
+ *   explicit context/invalid-request in the same stop stays terminal.
  * - Everything else provider-side (a 429 without limit markers, 5xx/529,
  *   network/timeout, a sub-quota-scale `Server requested Ns` delay, or an
  *   error stop with no status) → transient `provider-failure`
@@ -571,6 +578,29 @@ export function classifyPiProviderOutcome(
     return { ...piAdapterAuthExpired((errorMessage || "401 Unauthorized").slice(0, 500)), ...telemetry };
   if (status !== undefined) {
     const retryAfterMs = parsePiProviderRetryAfterMs(outcome?.headers, nowMs);
+    if (status >= 200 && status <= 299 && (stopReason === "error" || stopReason === "aborted")) {
+      // Explicit context/invalid-request stays terminal, even with `upstream`.
+      if (PI_STREAM_FATAL_RE.test(errorMessage)) {
+        return {
+          ...piAdapterProviderFailure(errorMessage.slice(0, 500), false),
+          ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+          providerStatus: status,
+          ...telemetry,
+        };
+      }
+      // Blank or whole-message `stream interrupted` is retryable. Only the
+      // failing call's 2xx counts (capture clears per model call).
+      const trimmed = errorMessage.trim();
+      if (trimmed === "" || PI_STREAM_INTERRUPTED_RE.test(errorMessage)) {
+        return {
+          ...piAdapterProviderFailure(`stream interrupted (provider HTTP ${status})`, true),
+          ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+          providerStatus: status,
+          ...telemetry,
+        };
+      }
+      // Other nonblank diagnostics keep existing classification below.
+    }
     if (isPiRetryableProviderStatus(status)) {
       return {
         ...piAdapterProviderFailure((errorMessage || `provider HTTP ${status}`).slice(0, 500), true),
@@ -617,9 +647,14 @@ type PiStreamFn = (model: unknown, context: unknown, options?: Record<string, un
 
 function wrapPiStreamFnWithResponseCapture(
   fn: PiStreamFn,
-  record: (response: { status?: unknown; headers?: unknown }) => void
+  record: (response: { status?: unknown; headers?: unknown }) => void,
+  clear: () => void
 ): PiStreamFn {
   return (model: unknown, context: unknown, options?: Record<string, unknown>) => {
+    // A prior model call's 2xx alone must not diagnose a later no-response
+    // error: each model call starts with no captured response, so only the
+    // call that ended the turn can supply the 2xx for the scoped stop.
+    clear();
     const opts: Record<string, unknown> = { ...(options ?? {}) };
     const prevOnResponse = opts.onResponse as
       | ((response: { status?: unknown; headers?: unknown }, model: unknown) => unknown)
@@ -643,9 +678,11 @@ function wrapPiStreamFnWithResponseCapture(
  * Wrap a Pi `ModelRuntime` so the final model response (`onResponse` /
  * `onErrorResponse`) is captured for classification. Model calls only:
  * the wrapper sits on the runtime the session streams through, never on
- * `globalThis.fetch`. Each delivery overwrites the last, so only the
- * response that ended the turn is kept — retried intermediates (which fire
- * `onErrorResponse` per attempt) never accumulate.
+ * `globalThis.fetch`. Each delivery overwrites the last within one model
+ * call, so only the response that ended the turn is kept — retried
+ * intermediates (which fire `onErrorResponse` per attempt) never accumulate.
+ * Each model call clears the previous call's response first, so a prior
+ * round's 2xx never diagnoses a later no-response error.
  */
 export function wrapPiModelRuntimeWithResponseCapture(runtime: unknown): {
   modelRuntime: unknown;
@@ -657,12 +694,16 @@ export function wrapPiModelRuntimeWithResponseCapture(runtime: unknown): {
     const headers = normalizePiResponseHeaders(response?.headers as Record<string, string> | Headers | undefined);
     if (headers) captured.headers = headers;
   };
+  const clear = (): void => {
+    delete captured.status;
+    delete captured.headers;
+  };
   const modelRuntime = new Proxy((runtime ?? {}) as Record<string | symbol, unknown>, {
     get(target, prop, receiver) {
       if (prop === "streamSimple" || prop === "stream") {
         const fn = Reflect.get(target, prop, receiver);
         if (typeof fn === "function") {
-          return wrapPiStreamFnWithResponseCapture(fn.bind(target) as PiStreamFn, record);
+          return wrapPiStreamFnWithResponseCapture(fn.bind(target) as PiStreamFn, record, clear);
         }
       }
       return Reflect.get(target, prop, receiver);

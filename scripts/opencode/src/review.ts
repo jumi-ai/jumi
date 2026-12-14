@@ -490,6 +490,8 @@ export interface PublishReviewOptions {
   skipStatus?: boolean;
   /** Pi Gitea: an ambiguous review POST failure must throw instead of falling back to a sticky comment. */
   strictReviewFallback?: boolean;
+  /** Pi Gitea logical row identity for verdict/status attribution (`row-<id>` marker + status fragment). */
+  reviewRowId?: number | string;
 }
 
 const encoder = new TextEncoder();
@@ -522,15 +524,33 @@ function markerFor(owner: string, repo: string, prNumber: number): string {
   return `<!-- jumi-review:${owner}/${repo}#${prNumber} -->`;
 }
 
+/** Hidden per-row verdict identity; visible body stays identical across rows on one head. */
+function piReviewRowMarker(rowId: number | string): string {
+  return `<!-- jumi-review-row: ${String(rowId)} -->`;
+}
+
+/** Status target fragment carrying the same per-row identity (description stays visible-identical). */
+function piReviewRowTargetFragment(rowId: number | string): string {
+  return `#jumi-review-row-${String(rowId)}`;
+}
+
+function piStatusTargetUrlForRow(base: string | undefined, rowId: number | string): string | undefined {
+  if (!base) return undefined;
+  const fragment = piReviewRowTargetFragment(rowId);
+  return base.includes(fragment) ? base : `${base}${fragment}`;
+}
+
 function buildCommentBody(
   marker: string,
   headSha: string,
   output: string,
   checkLine?: string,
-  runner?: string | null
+  runner?: string | null,
+  rowId?: number | string | null
 ): string {
+  const rowMarker = rowId != null && String(rowId) !== "" ? `\n${piReviewRowMarker(rowId)}` : "";
   const body = appendRunnerStamp(
-    `${marker}\n### Jumi review\n\nReviewed commit: \`${headSha}\`\n\n${output.trim()}`,
+    `${marker}${rowMarker}\n### Jumi review\n\nReviewed commit: \`${headSha}\`\n\n${output.trim()}`,
     runner ?? undefined
   );
   if (!checkLine) return body;
@@ -759,6 +779,8 @@ async function postPullReview(opts: {
   runner?: string | null;
   singleFilePath?: string;
   log: (message: string) => void;
+  /** Pi Gitea logical row identity embedded as a hidden body marker. */
+  rowId?: number | string | null;
   /** Signed summary block inputs (secret, identity, store findings). Absent writes no block. */
   meta?: ReviewMetaPublishOpts;
 }): Promise<boolean> {
@@ -880,7 +902,7 @@ async function postPullReview(opts: {
   const failed = stripFindingLines(opts.comment, { singleFilePath: opts.singleFilePath, posted });
   const list = buildFindingsList(findings, urls);
   const content = [list, failed].filter((part) => part.trim()).join("\n\n");
-  const topBody = buildCommentBody(opts.marker, opts.headSha, content, opts.checkLine, opts.runner);
+  const topBody = buildCommentBody(opts.marker, opts.headSha, content, opts.checkLine, opts.runner, opts.rowId);
   const finalBody = attachPostPullReviewMeta({ ...opts, topBody, findings, posted, published });
   try {
     await createWithFallback(opts.event, [], finalBody);
@@ -2104,7 +2126,14 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
       kept_bytes: comment.length,
     });
   }
-  const stickyBody = buildCommentBody(marker, opts.expectedHeadSha, comment, publishedCheckLine, opts.resultRunner);
+  const stickyBody = buildCommentBody(
+    marker,
+    opts.expectedHeadSha,
+    comment,
+    publishedCheckLine,
+    opts.resultRunner,
+    opts.reviewRowId
+  );
   // Writer-only signed summary block (slice 977): typed facts plus a
   // parent-minted key per finding, HMAC-signed. Suppression keeps publication
   // otherwise unchanged.
@@ -2123,7 +2152,7 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
     // on the forge, so no review or fallback POST is made for this effect.
     result = { status: "posted" };
   } else if (!parsed.verdict.incomplete) {
-    let reviewFailed: unknown = undefined;
+    let reviewFailed: unknown;
     try {
       const landed = await postPullReview({
         api: forgeApi,
@@ -2139,6 +2168,7 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
         checkLine: publishedCheckLine,
         runner: opts.resultRunner,
         singleFilePath,
+        ...(opts.reviewRowId != null ? { rowId: opts.reviewRowId } : {}),
         log,
         meta: metaBase,
       });
@@ -2178,7 +2208,19 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
       body_bytes: byteLength(stickyBody),
       body_bytes_h: formatBytes(byteLength(stickyBody)),
     });
-    const existing = await forgeApi.findStickyIssueComment(opts.owner, opts.repo, pr.number, opts.botUsername, marker);
+    const foundSticky = await forgeApi.findStickyIssueComment(
+      opts.owner,
+      opts.repo,
+      pr.number,
+      opts.botUsername,
+      marker
+    );
+    const existing = (() => {
+      if (!foundSticky) return undefined;
+      if (opts.reviewRowId == null) return foundSticky;
+      const body = (foundSticky as { body?: string }).body ?? "";
+      return body.includes(piReviewRowMarker(opts.reviewRowId)) ? foundSticky : undefined;
+    })();
     await logParentDiag(log, "post_sticky_result", {
       review: reviewLabel,
       sticky_id: existing?.id ?? null,
@@ -2329,7 +2371,15 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
     await logParentDiag(log, "post_review_done", { review: reviewLabel, status: result.status });
     return result;
   }
-  await postReviewStatus(forgeApi, opts.owner, opts.repo, opts.expectedHeadSha, state, description, pr.html_url);
+  await postReviewStatus(
+    forgeApi,
+    opts.owner,
+    opts.repo,
+    opts.expectedHeadSha,
+    state,
+    description,
+    opts.reviewRowId != null ? (piStatusTargetUrlForRow(pr.html_url, opts.reviewRowId) ?? pr.html_url) : pr.html_url
+  );
   await logParentDiag(log, "post_review_done", { review: reviewLabel, status: result.status });
   return result;
 }

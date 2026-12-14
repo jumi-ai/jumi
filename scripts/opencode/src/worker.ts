@@ -129,6 +129,8 @@ export interface RunWorkerJobExtras {
    * environment inside the pi branch.
    */
   piDeployment?: import("./pi_jobs.ts").PiDeployment;
+  /** Injected merge-default recovery probe (tests). Production runs the real git probe. */
+  mergeDefaultRecoveryProbe?: import("./merge_default_recovery.ts").MergeDefaultProbe;
 }
 
 function log(message: string) {
@@ -990,63 +992,34 @@ export async function processWorkerTick(
     await syncHomeSkipLatch(config.home, job.owner, job.repo, job.issueNumber, latch.generation);
     // A follow-up round-cap latch must not refuse a later conflict wake: the
     // conflict job still dispatches to `implementConflict`, which enforces
-    // its own round cap. Every other `stuck:` latch still skips every kind.
-    const latched = parseSkipWhy(latch.skipReason);
-    if (latched.latches && !(job.mode === "conflict" && latched.why === "round-cap")) {
-      try {
-        const { maybePostLatchedSkipNotice } = await import("./latched_skip_notice.ts");
-        const { fencedSkipLatchesForWorkerJob } = await import("./worker_latch_fence.ts");
-        const { payloadGenerationOf: payloadGen } = await import("./followup_wake_causes.ts");
-        await maybePostLatchedSkipNotice({
-          api: api as never,
-          job,
-          latchReason: latch.skipReason ?? "",
-          skipLatches: fencedSkipLatchesForWorkerJob({
-            skipLatches: store.skipLatches,
-            jobId: rowId,
-            leasedBy,
-            generation: payloadGen(row.payload),
-            abort,
-            record: (failure) => {
-              if (!latchFenceFailure) latchFenceFailure = failure;
-            },
-          }),
-          botUsername: effectiveConfig.botUsername,
-          trustedSenderLogins: effectiveConfig.trustedSenderLogins,
-          followupIgnoreLogins: effectiveConfig.followupIgnoreLogins,
-          forgeKind: effectiveConfig.forge,
-          log: logger,
-        });
-      } catch (err) {
-        logger(`latched skip notice failed for ${issueJobKey(job)}: ${errorMessage(err)}`);
-      }
-      const published = await store.markPublished(row.id, leasedBy, {
-        state: "skipped",
-        reason: latch.skipReason ?? undefined,
+    // its own round cap. Every other `stuck:` latch still skips every kind,
+    // unless opportunistic merge-default recovery proves the failed merge is
+    // no longer needed (genuine marker + clean git proof + fenced clear).
+    // A stored round-cap latch stays a hard stop unless the #928 answer
+    // decision explicitly grants one answer round (legacy and Pi harnesses).
+    // The recorded fence flag (not the gate return) is authoritative: the
+    // gate settles generation-bump/stale-lease rejections through
+    // `settleWorkerLatchFenceFailure`, never as a silent latch skip.
+    {
+      const { handleWorkerSkipLatchGate } = await import("./worker_latch_skip.ts");
+      const gated = await handleWorkerSkipLatchGate({
+        store,
+        api,
+        config,
+        effectiveConfig,
+        extras,
+        row,
+        rowId,
+        leasedBy,
+        job,
+        latch,
+        abort,
+        logger,
+        stopHeartbeat,
+        settleObservedCancel,
+        recordModelReached,
       });
-      if (published.cancelled) {
-        try {
-          await cancelIssueWork({
-            api,
-            owner: job.owner,
-            repo: job.repo,
-            issueNumber: job.issueNumber,
-            botUsername: config.botUsername,
-            home: config.home,
-            killPid: () => undefined,
-          });
-        } catch (err) {
-          logger(`cancel cleanup failed ${issueJobKey(job)}: ${errorMessage(err)}`);
-        }
-        logger(`${issueJobKey(job)} cancelled`);
-        await abandonWorkerProvenance(store, row.id, "skip latch cancelled without push");
-        return "processed";
-      }
-      recordJobCompleted(row.kind, "skipped");
-      logger(`${issueJobKey(job)} skipped: ${latch.skipReason}`);
-      await rememberSitBestEffort(store.sits, job.owner, job.repo, job.issueNumber, latch.skipReason, logger);
-      await abandonWorkerProvenance(store, row.id, latch.skipReason ?? "skip latch without push");
-      return "processed";
+      if (gated === "processed") return "processed";
     }
     // Cancel that landed between the lease and the first heartbeat: settle
     // without starting a child at all.
@@ -1225,6 +1198,11 @@ export async function processWorkerTick(
               automergeRepos: effectiveConfig.automergeRepos,
               automergeEnabled: effectiveConfig.automergeEnabled,
               trustedSenderLogins: effectiveConfig.trustedSenderLogins,
+              maxFollowupRounds: effectiveConfig.maxFollowupRounds,
+              maxConflictRounds: effectiveConfig.maxConflictRounds,
+              followupIgnoreLogins: effectiveConfig.followupIgnoreLogins,
+              blockingQuestionAuthors: effectiveConfig.blockingQuestionAuthors,
+              ignoreConflictsLabel: effectiveConfig.ignoreConflictsLabel,
               forgeKind: effectiveConfig.forge,
               verifyEnabled: effectiveConfig.verifyEnabled,
               verifyTimeoutMaxMs: effectiveConfig.verifyTimeoutMaxMs,

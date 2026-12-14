@@ -23,15 +23,15 @@ const RUNNER = "_Jumi · pi · spark_";
 const MARKDOWN = "Looks good\n<!-- jumi-check: success -->";
 const MARKER = `<!-- jumi-review:${OWNER}/${REPO}#${PR_NUMBER} -->`;
 
-function verdictBody(): string {
+function verdictBody(rowId: number | string = 1): string {
   return (
-    `${MARKER}\n### Jumi review\n\nReviewed commit: \`${HEAD}\`\n\n${RUNNER}\n\n` +
+    `${MARKER}\n<!-- jumi-review-row: ${String(rowId)} -->\n### Jumi review\n\nReviewed commit: \`${HEAD}\`\n\n${RUNNER}\n\n` +
     `Looks good\n\n<!-- jumi-check: success -->`
   );
 }
 
 function verdictReview(): PullReview {
-  return { id: 11, body: verdictBody(), user: { login: BOT }, state: "APPROVED" };
+  return { id: 11, body: verdictBody(1), user: { login: BOT }, state: "APPROVED" };
 }
 
 function verdictStatus(): Check {
@@ -39,7 +39,8 @@ function verdictStatus(): Check {
     id: 21,
     context: "jumi/opencode-review",
     state: "success",
-    description: "Jumi review posted",
+    description: "No blocking issues",
+    target_url: "https://gitea.kirmanak.stream/kirmanak/demo/pulls/7#jumi-review-row-1",
   };
 }
 
