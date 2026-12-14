@@ -424,6 +424,7 @@ export async function pullWaitClearJobsToEnqueue(
   };
 
   let blocksError: unknown;
+  let sweepError: unknown;
   if ((payload.action === "closed" || payload.action === "merged") && api.listIssueBlocks) {
     try {
       const numbers = new Set<number>([pr.number, ...extractClosingIssueNumbers(pr)]);
@@ -452,24 +453,33 @@ export async function pullWaitClearJobsToEnqueue(
         isAssignedForeignPR(open, owner, repo, policy.botUsername, policy)
     );
     if (!remainingLock) {
-      const assigned = await assignedIssueJobsToEnqueue(
-        owner,
-        repo,
-        payload.repository,
-        payload.action,
-        policy,
-        {
-          listRepoIssues: api.listRepoIssues,
-          getIssue: api.getIssue,
-          ...(api.listOpenPulls ? { listOpenPulls: api.listOpenPulls } : {}),
-        },
-        new Set([pr.number]),
-        sweep
-      );
-      for (const job of assigned) add(job);
+      try {
+        const assigned = await assignedIssueJobsToEnqueue(
+          owner,
+          repo,
+          payload.repository,
+          payload.action,
+          policy,
+          {
+            listRepoIssues: api.listRepoIssues,
+            getIssue: api.getIssue,
+            ...(api.listOpenPulls ? { listOpenPulls: api.listOpenPulls } : {}),
+          },
+          new Set([pr.number]),
+          sweep
+        );
+        for (const job of assigned) add(job);
+      } catch (err) {
+        // A sweep failure must not discard healthy dependency-wake partials
+        // already collected above; they still enqueue. Rethrown below when
+        // nothing healthy was produced, preserving the retryable behavior.
+        sweepError = err;
+        logger?.(`failed to wake assigned issues: ${errorMessage(err)}`);
+      }
     }
   }
 
   if (blocksError && jobs.length === 0) throw blocksError;
+  if (sweepError && jobs.length === 0) throw sweepError;
   return jobs;
 }

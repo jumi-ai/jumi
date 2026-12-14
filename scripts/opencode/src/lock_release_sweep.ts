@@ -149,6 +149,8 @@ export async function assignedLockReleaseJobs(
   });
   const jobs: Omit<IssueJob, "delivery" | "receivedAt">[] = [];
   const seen = new Set<number>();
+  let pendingFailure: unknown;
+  let sawFailure = false;
   for (const row of listed) {
     if (row.owner !== owner || row.repo !== repo) continue;
     if (typeof row.number !== "number" || !Number.isFinite(row.number)) {
@@ -156,88 +158,107 @@ export async function assignedLockReleaseJobs(
     }
     if (exclude.has(row.number) || seen.has(row.number)) continue;
     seen.add(row.number);
-    if (sweep.findImplementTerminal) {
-      let pre: unknown;
-      try {
-        pre = await sweep.findImplementTerminal(owner, repo, row.number);
-      } catch {
-        pre = undefined;
+    try {
+      if (sweep.findImplementTerminal) {
+        let pre: unknown;
+        try {
+          pre = await sweep.findImplementTerminal(owner, repo, row.number);
+        } catch {
+          pre = undefined;
+        }
+        if (isFailureSentinel(pre)) pre = undefined;
+        const terminal = asTerminalInfo(pre);
+        if (terminalProvesDedupeWithoutFreshData(terminal)) continue;
       }
-      if (isFailureSentinel(pre)) pre = undefined;
-      const terminal = asTerminalInfo(pre);
-      if (terminalProvesDedupeWithoutFreshData(terminal)) continue;
-    }
-    let issue: Task;
-    issue = await api.getIssue(owner, repo, row.number);
-    if (issue == null || typeof issue !== "object" || isFailureSentinel(issue)) {
-      throw new Error(`issue ${row.number} lookup failed`);
-    }
-    requireCompleteIssueForSweep(issue, row.number, policy);
-    if (isPullRequestIssue(issue) || issue.state !== "open") continue;
-    if (!isIssuePickedUp(issue, policy)) continue;
-    const candidate = issueJobFrom(owner, repo, issue, repository, action);
-    if (sweep.findImplementTerminal) {
-      let post: unknown;
-      try {
-        post = await sweep.findImplementTerminal(owner, repo, row.number);
-      } catch {
-        post = undefined;
+      let issue: Task;
+      issue = await api.getIssue(owner, repo, row.number);
+      if (issue == null || typeof issue !== "object" || isFailureSentinel(issue)) {
+        throw new Error(`issue ${row.number} lookup failed`);
       }
-      if (!isFailureSentinel(post)) {
-        const terminal = asTerminalInfo(post);
-        if (terminal) {
-          const terminalRow = {
-            kind: "implement" as const,
-            state: terminal.state as "succeeded" | "skipped",
-            resultReason: terminal.resultReason,
-            payload: terminal.payload as unknown as Parameters<typeof isImplementTerminal>[0]["payload"],
-          };
-          try {
-            if (
-              isImplementTerminal(
-                terminalRow as unknown as Parameters<typeof isImplementTerminal>[0],
-                candidate as unknown as Parameters<typeof isImplementTerminal>[1]
+      requireCompleteIssueForSweep(issue, row.number, policy);
+      if (isPullRequestIssue(issue) || issue.state !== "open") continue;
+      if (!isIssuePickedUp(issue, policy)) continue;
+      const candidate = issueJobFrom(owner, repo, issue, repository, action);
+      if (sweep.findImplementTerminal) {
+        let post: unknown;
+        try {
+          post = await sweep.findImplementTerminal(owner, repo, row.number);
+        } catch {
+          post = undefined;
+        }
+        if (!isFailureSentinel(post)) {
+          const terminal = asTerminalInfo(post);
+          if (terminal) {
+            const terminalRow = {
+              kind: "implement" as const,
+              state: terminal.state as "succeeded" | "skipped",
+              resultReason: terminal.resultReason,
+              payload: terminal.payload as unknown as Parameters<typeof isImplementTerminal>[0]["payload"],
+            };
+            try {
+              if (
+                isImplementTerminal(
+                  terminalRow as unknown as Parameters<typeof isImplementTerminal>[0],
+                  candidate as unknown as Parameters<typeof isImplementTerminal>[1]
+                )
               )
-            )
-              continue;
-          } catch {
-            // A proof that needs fresh data falls through to ordinary admission below.
+                continue;
+            } catch {
+              // A proof that needs fresh data falls through to ordinary admission below.
+            }
           }
         }
       }
-    }
-    if (sweep.findInflightImplement) {
-      let inflight: unknown;
-      try {
-        inflight = await sweep.findInflightImplement(owner, repo, row.number);
-      } catch {
-        inflight = undefined;
-      }
-      if (!isFailureSentinel(inflight) && inflight != null && typeof inflight === "object") {
-        const delivery = (inflight as Record<string, unknown>).delivery;
-        if (typeof delivery === "string" && delivery) {
-          if (sweep.delivery != null && delivery === sweep.delivery) {
-            // Same-delivery replay stays eligible to finish an outstanding sit clear.
+      if (sweep.findInflightImplement) {
+        let inflight: unknown;
+        try {
+          inflight = await sweep.findInflightImplement(owner, repo, row.number);
+        } catch {
+          inflight = undefined;
+        }
+        if (!isFailureSentinel(inflight) && inflight != null && typeof inflight === "object") {
+          const delivery = (inflight as Record<string, unknown>).delivery;
+          if (typeof delivery === "string" && delivery) {
+            if (sweep.delivery != null && delivery === sweep.delivery) {
+              // Same-delivery replay stays eligible to finish an outstanding sit clear.
+            } else {
+              continue;
+            }
           } else {
             continue;
           }
-        } else {
-          continue;
         }
       }
-    }
-    if (sweep.getCollaboratorPermission) {
-      const author = typeof issue.user?.login === "string" ? issue.user.login.trim() : "";
-      if (!author) throw new Error(`issue ${row.number} lookup incomplete: missing author`);
-      if (issue.user == null || typeof issue.user !== "object" || (issue as { user?: unknown }).user === undefined) {
-        throw new Error(`issue ${row.number} lookup incomplete: missing author`);
+      if (sweep.getCollaboratorPermission) {
+        const author = typeof issue.user?.login === "string" ? issue.user.login.trim() : "";
+        if (!author) throw new Error(`issue ${row.number} lookup incomplete: missing author`);
+        if (issue.user == null || typeof issue.user !== "object" || (issue as { user?: unknown }).user === undefined) {
+          throw new Error(`issue ${row.number} lookup incomplete: missing author`);
+        }
+        const access = await cachedPushAccess(owner, repo, author, {
+          getCollaboratorPermission: sweep.getCollaboratorPermission,
+          ...(sweep.permissionCache ? { permissionCache: sweep.permissionCache } : {}),
+        });
+        if (!access.push) continue;
+        const enrichedForBlockers = { ...candidate, issueAuthorPermission: access.permission };
+        if (sweep.listIssueDependencies) {
+          const listDeps = sweep.listIssueDependencies;
+          const listPulls = sweep.listOpenPullsForBlockers ?? api.listOpenPulls;
+          if (listPulls) {
+            const blockers = await checkIssueBlockers(
+              { listIssueDependencies: listDeps, listOpenPulls: listPulls },
+              owner,
+              repo,
+              row.number
+            );
+            if (blockers.status === "blocked" || blockers.status === "stuck") continue;
+          } else {
+            throw new Error(`issue ${row.number} blocker lookup unavailable`);
+          }
+        }
+        jobs.push(enrichedForBlockers);
+        continue;
       }
-      const access = await cachedPushAccess(owner, repo, author, {
-        getCollaboratorPermission: sweep.getCollaboratorPermission,
-        ...(sweep.permissionCache ? { permissionCache: sweep.permissionCache } : {}),
-      });
-      if (!access.push) continue;
-      const enrichedForBlockers = { ...candidate, issueAuthorPermission: access.permission };
       if (sweep.listIssueDependencies) {
         const listDeps = sweep.listIssueDependencies;
         const listPulls = sweep.listOpenPullsForBlockers ?? api.listOpenPulls;
@@ -253,26 +274,18 @@ export async function assignedLockReleaseJobs(
           throw new Error(`issue ${row.number} blocker lookup unavailable`);
         }
       }
-      jobs.push(enrichedForBlockers);
-      continue;
-    }
-    if (sweep.listIssueDependencies) {
-      const listDeps = sweep.listIssueDependencies;
-      const listPulls = sweep.listOpenPullsForBlockers ?? api.listOpenPulls;
-      if (listPulls) {
-        const blockers = await checkIssueBlockers(
-          { listIssueDependencies: listDeps, listOpenPulls: listPulls },
-          owner,
-          repo,
-          row.number
-        );
-        if (blockers.status === "blocked" || blockers.status === "stuck") continue;
-      } else {
-        throw new Error(`issue ${row.number} blocker lookup unavailable`);
+      jobs.push(candidate);
+    } catch (err) {
+      // Park only this candidate: one forge-read failure must not discard
+      // healthy siblings. The first failure is rethrown below when the sweep
+      // produced no jobs, preserving the retryable 503 behavior.
+      if (!sawFailure) {
+        sawFailure = true;
+        pendingFailure = err;
       }
     }
-    jobs.push(candidate);
   }
+  if (sawFailure && jobs.length === 0) throw pendingFailure;
   return jobs;
 }
 

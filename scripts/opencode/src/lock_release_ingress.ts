@@ -9,45 +9,7 @@ import { isQueueUnavailable } from "./review_jobs.ts";
 import type { RouterSitStore } from "./router_sits.ts";
 import type { IssueJob } from "./types.ts";
 import { errorMessage } from "./util/error.ts";
-
-function json(status: number, body: unknown): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { "Content-Type": "application/json" },
-  });
-}
-
-function skipped(reason: string, logger: (message: string) => void): Response {
-  logger(`skipped ${reason}`);
-  return json(202, { skipped: reason });
-}
-
-function enqueueLogLine(result: EnqueueResult, key: string, delivery: string): string {
-  const verb = result.queued ? "queued" : result.deferred ? "deferred" : "deduped";
-  return `${verb} ${result.deferred ? `${key} deferred` : key} delivery=${delivery}`;
-}
-
-async function clearSitForEnqueue(
-  sits: RouterSitStore | undefined,
-  owner: string,
-  repo: string,
-  number: number,
-  logger: (message: string) => void
-): Promise<Response | undefined> {
-  if (!sits) return undefined;
-  try {
-    await sits.clear(owner, repo, number);
-    await sits.clearMaintainerWait?.(owner, repo, number);
-  } catch (err) {
-    if (isQueueUnavailable(err)) {
-      logger(`queue unavailable: ${(err as Error).message}`);
-      return json(503, { error: "queue unavailable" });
-    }
-    logger(`sit clear failed: ${errorMessage(err)}`);
-    return json(503, { error: "queue unavailable" });
-  }
-  return undefined;
-}
+import { clearSitForEnqueue, enqueueLogLine, json, skipped } from "./webhook_response.ts";
 
 type SitSnapshot = { reason: string; decidedAt: number; updatedAt: number };
 
@@ -61,11 +23,6 @@ async function snapshotSitForReplay(
   const sit = await sits.get(owner, repo, number);
   if (!sit) return undefined;
   return { reason: sit.reason, decidedAt: sit.decidedAt, updatedAt: sit.updatedAt };
-}
-
-function sameSitSnapshot(a: SitSnapshot | undefined, b: SitSnapshot | undefined): boolean {
-  if (!a || !b) return false;
-  return a.reason === b.reason && a.decidedAt === b.decidedAt && a.updatedAt === b.updatedAt;
 }
 
 export type ReplayQueue = {
@@ -120,9 +77,6 @@ async function enqueueOneWithReplayClear(
       return { result, replayClearResponse: json(503, { error: "failed to wake waiting issues" }) };
     }
     if (after?.reason === "repo-mutex") {
-      const cleared = await clearSitForEnqueue(sits, job.owner, job.repo, job.issueNumber, logger);
-      if (cleared) return { result, replayClearResponse: cleared };
-    } else if (sameSitSnapshot(before, after)) {
       const cleared = await clearSitForEnqueue(sits, job.owner, job.repo, job.issueNumber, logger);
       if (cleared) return { result, replayClearResponse: cleared };
     }

@@ -46,6 +46,7 @@ import type { HoldStatusApi } from "./suggestion_hold.ts";
 import type { IssueJob, ReviewJob } from "./types.ts";
 import { errorMessage } from "./util/error.ts";
 import { assertRepositoryPolicy, parsePullRequestPayload, peekWebhookAction, type WebhookPolicy } from "./webhook.ts";
+import { clearSitForEnqueue, enqueueLogLine, json, skipped } from "./webhook_response.ts";
 import { settleReviewsForClosedPull } from "./worker_pr_close.ts";
 
 export { settleReviewsForClosedPull };
@@ -299,18 +300,6 @@ function isPullRequestPayloadFollowUp(event: string | null, eventType: string | 
   );
 }
 
-function json(status: number, body: unknown): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { "Content-Type": "application/json" },
-  });
-}
-
-function skipped(reason: string, logger: (message: string) => void): Response {
-  logger(`skipped ${reason}`);
-  return json(202, { skipped: reason });
-}
-
 async function rememberSkipSit(
   sits: RouterSitStore | undefined,
   owner: string | undefined,
@@ -331,30 +320,6 @@ async function rememberSkipSit(
       return json(503, { error: "queue unavailable" });
     }
     logger(`sit remember failed: ${errorMessage(err)}`);
-    return json(503, { error: "queue unavailable" });
-  }
-  return undefined;
-}
-
-async function clearSitForEnqueue(
-  sits: RouterSitStore | undefined,
-  owner: string,
-  repo: string,
-  number: number,
-  logger: (message: string) => void
-): Promise<Response | undefined> {
-  if (!sits) return undefined;
-  try {
-    await sits.clear(owner, repo, number);
-    // A close/merge retires the PR-backed wait even when the answer never
-    // arrived. Best-effort: missing detail on old images is a no-op.
-    await sits.clearMaintainerWait?.(owner, repo, number);
-  } catch (err) {
-    if (isQueueUnavailable(err)) {
-      logger(`queue unavailable: ${(err as Error).message}`);
-      return json(503, { error: "queue unavailable" });
-    }
-    logger(`sit clear failed: ${errorMessage(err)}`);
     return json(503, { error: "queue unavailable" });
   }
   return undefined;
@@ -416,11 +381,6 @@ function stableFollowUpDelivery(
 
 function isFollowUpJob(job: Pick<IssueJob, "mode">): boolean {
   return (job as { mode?: string }).mode === "follow-up";
-}
-
-function enqueueLogLine(result: EnqueueResult, key: string, delivery: string): string {
-  const verb = result.queued ? "queued" : result.deferred ? "deferred" : "deduped";
-  return `${verb} ${result.deferred ? `${key} deferred` : key} delivery=${delivery}`;
 }
 
 async function enqueueJobList(

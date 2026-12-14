@@ -358,6 +358,61 @@ describe("lock-release ingress replay and settlement (jumi#1311)", () => {
     expect(await store.sits.get("kirmanak", "demo", 803)).toEqual(newer);
   });
 
+  test("deduped replay leaves an unchanged non-repo-mutex sit exactly as found", async () => {
+    const store = new MemoryReviewJobStore();
+    const api = baseApi({
+      listRepoIssues: async () => [makeLinkedIssue({ number: 804, title: "waiter" })],
+      getIssue: async () =>
+        makeIssue({
+          number: 804,
+          title: "Waiter",
+          body: "do",
+          html_url: "https://gitea.kirmanak.stream/kirmanak/demo/issues/804",
+          updated_at: "2026-12-01T00:00:00Z",
+          user: makeUser({ login: "alice" }),
+        }),
+    });
+    const deps = {
+      queue: { enqueue: (job: never) => store.enqueueIssue(job) },
+      review: store,
+      api: api as never,
+      sits: store.sits,
+      logger: () => {},
+    };
+    const raw = encodePayload(foreignPR());
+    const first = await handleWorkerWebhookEvent(
+      raw,
+      "pull_request",
+      "pull_request",
+      "d-latch",
+      policy as never,
+      deps as never
+    );
+    expect(first.status).toBe(202);
+    expect(store.rows.filter((r) => r.issueNumber === 804 && r.state === "queued")).toHaveLength(1);
+
+    // Settle the row without touching sits so the replay dedupes through the
+    // same-delivery guard, which leaves sits exactly as found.
+    const settled = store.rows.find((r) => r.issueNumber === 804);
+    expect(settled).toBeDefined();
+    settled!.state = "cancelled";
+    await store.sits.remember("kirmanak", "demo", 804, "implement-latch");
+    const latched = await store.sits.get("kirmanak", "demo", 804);
+    expect(latched?.reason).toBe("implement-latch");
+
+    const replay = await handleWorkerWebhookEvent(
+      raw,
+      "pull_request",
+      "pull_request",
+      "d-latch",
+      policy as never,
+      deps as never
+    );
+    expect(replay.status).toBe(202);
+    expect(store.rows.filter((r) => r.issueNumber === 804)).toHaveLength(1);
+    expect(await store.sits.get("kirmanak", "demo", 804)).toEqual(latched);
+  });
+
   test("close settlement preserved when filtering leaves zero jobs", async () => {
     const store = new MemoryReviewJobStore();
     const api = baseApi({

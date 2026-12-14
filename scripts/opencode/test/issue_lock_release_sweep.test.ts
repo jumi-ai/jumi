@@ -487,6 +487,102 @@ describe("gitea lock-release sweep filtering (jumi#1311)", () => {
     expect(res.queued).toBe(true);
     expect(await sits.get("kirmanak", "demo", 800)).toBeUndefined();
   });
+
+  test("one candidate's read failure parks only that candidate; all-failed still throws", async () => {
+    const listed = [makeLinkedIssue({ number: 901, title: "blip" }), makeLinkedIssue({ number: 902, title: "waiter" })];
+    const api = {
+      listRepoIssues: async () => listed,
+      getIssue: async (_o: string, _r: string, n: number) => {
+        if (n === 901) throw new Error("transient 500");
+        return makeIssue({
+          number: 902,
+          title: "Waiter",
+          body: "do",
+          html_url: "https://gitea.kirmanak.stream/kirmanak/demo/issues/902",
+          updated_at: "2026-12-01T00:00:00Z",
+          user: makeUser({ login: "alice" }),
+        });
+      },
+      listOpenPulls: async () => [],
+    };
+    const jobs = await assignedIssueJobsToEnqueue(
+      "kirmanak",
+      "demo",
+      repo,
+      "closed",
+      policy,
+      api,
+      new Set(),
+      sweepBase({
+        listIssueDependencies: async () => [],
+        getCollaboratorPermission: async () => ({ permission: "write" }),
+      })
+    );
+    expect(jobs.map((j) => j.issueNumber)).toEqual([902]);
+
+    await expect(
+      assignedIssueJobsToEnqueue(
+        "kirmanak",
+        "demo",
+        repo,
+        "closed",
+        policy,
+        { ...api, listRepoIssues: async () => [makeLinkedIssue({ number: 901, title: "blip" })] },
+        new Set(),
+        sweepBase({
+          listIssueDependencies: async () => [],
+          getCollaboratorPermission: async () => ({ permission: "write" }),
+        })
+      )
+    ).rejects.toThrow("transient 500");
+  });
+
+  test("sweep failure keeps healthy dependency-wake partials; total failure still throws", async () => {
+    const api = {
+      listOpenPulls: async () => [],
+      listRepoIssues: async () => [makeLinkedIssue({ number: 900, title: "blip" })],
+      getIssue: async (_o: string, _r: string, n: number) => {
+        if (n === 900) throw new Error("transient 500");
+        return makeIssue({
+          number: 801,
+          title: "Dependent",
+          body: "do",
+          html_url: "https://gitea.kirmanak.stream/kirmanak/demo/issues/801",
+          updated_at: "2026-12-01T00:00:00Z",
+          user: makeUser({ login: "alice" }),
+        });
+      },
+      listIssueBlocks: async () => [makeLinkedIssue({ number: 801, title: "dependent" })],
+      listIssueDependencies: async () => [],
+      getRepo: async () => repo,
+      getCollaboratorPermission: async () => ({ permission: "write" }),
+    };
+    const sweep = sweepBase({
+      listIssueDependencies: async () => [],
+      getCollaboratorPermission: async () => ({ permission: "write" }),
+    });
+    const jobs = await pullWaitClearJobsToEnqueue(
+      makePayload({ action: "closed", pull_request: foreign, repository: repo }),
+      policy,
+      api,
+      undefined,
+      sweep
+    );
+    expect(jobs.map((j) => j.issueNumber)).toEqual([801]);
+
+    await expect(
+      pullWaitClearJobsToEnqueue(
+        makePayload({ action: "closed", pull_request: foreign, repository: repo }),
+        policy,
+        { ...api, listIssueBlocks: async () => [] },
+        undefined,
+        sweepBase({
+          listIssueDependencies: async () => [],
+          getCollaboratorPermission: async () => ({ permission: "write" }),
+        })
+      )
+    ).rejects.toThrow("transient 500");
+  });
 });
 
 function findImpl(): void {}
