@@ -1186,7 +1186,7 @@ describe("pi worker ticks", () => {
     );
   });
 
-  test("pi conflict with leftover markers pushes nothing and settles skipped", async () => {
+  test("pi conflict with leftover markers pushes nothing and records a genuine failure", async () => {
     restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
     await withTempDirs(
       ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
@@ -1253,8 +1253,28 @@ describe("pi worker ticks", () => {
         expect(tick).toBe("processed");
         expect(gitOut(bare!, ["rev-parse", "feature"], gitEnv)).toBe(before);
         const row = await store.get(1);
-        expect(["skipped", "failed"].includes(row?.state ?? "")).toBe(true);
-        expect(`${row?.error ?? ""} ${row?.resultReason ?? ""}`).toMatch(/unresolved|markers|unmerged/i);
+        expect(row?.state).toBe("succeeded");
+        expect(row?.resultReason).toBe("stuck");
+        const latch = await store.readIssueSkipLatch("kirmanak", "demo", 12);
+        expect(latch.skipReason).toBe("stuck: cannot resolve conflicts");
+        const { readConflictLatch } = await import("../src/conflict.ts");
+        const conflict = await readConflictLatch(store.skipLatches, {
+          owner: "kirmanak",
+          repo: "demo",
+          issueNumber: 12,
+        });
+        expect(conflict.round).toBe(1);
+        expect(conflict.lastHeadSha).not.toBe("");
+        expect(conflict.lastBaseSha).not.toBe("");
+        expect(conflict.mergeDefaultFailed).toMatchObject({
+          prNumber: 19,
+          headSha: conflict.lastHeadSha,
+          baseSha: conflict.lastBaseSha,
+        });
+        const stickies = [...api.callsTo("createIssueComment"), ...api.callsTo("updateIssueComment")]
+          .map((c) => String(c.args.at(-1) ?? c.args.join(" ")))
+          .join("\n");
+        expect(stickies).toContain("stuck: cannot resolve conflicts");
       }
     );
   });
