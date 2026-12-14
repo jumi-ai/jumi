@@ -393,7 +393,18 @@ describePg("Pi writer provenance against real postgres", () => {
         const branch = "jumi/issue-12-fix-the-thing";
         const firstHead = gitOut(bare, ["rev-parse", branch]);
         await store.enqueueIssue(
-          makeIssueJob({ delivery: "delivery-2", mode: "follow-up", prNumber: 3, headSha: firstHead })
+          makeIssueJob({
+            delivery: "delivery-2",
+            mode: "follow-up",
+            prNumber: 3,
+            headSha: firstHead,
+            trigger: {
+              event: "comment",
+              commentId: 101,
+              sender: "alice",
+              body: "please add a second file",
+            },
+          })
         );
         const followApi = makeIssueApi({
           getRepo: async () => ({
@@ -418,6 +429,15 @@ describePg("Pi writer provenance against real postgres", () => {
             created_at: "",
             updated_at: "",
           }),
+          listIssueComments: async () => [
+            {
+              id: 101,
+              body: "please add a second file",
+              user: { login: "alice" },
+              created_at: "",
+              updated_at: "",
+            },
+          ],
         });
         await processWorkerTick(
           store,
