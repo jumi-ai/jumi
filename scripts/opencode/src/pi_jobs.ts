@@ -1495,21 +1495,50 @@ export async function runPiWorkerJob(
     } else if (answerGrantStale) {
       log(`pi answer grant stale for ${opts.owner}/${opts.repo}#${prepared.pr.number}, keeping no-work gate`);
     }
-    // Documented no-op (jumi#1211): workflow completion is an occasion to check for work.
-    const gate = (await import("./pi_followup_gate.ts")).decidePiFollowUpGate(loaded.snapshot, {
-      liveHeadSha: prepared.pr.head.sha,
-      triggerEvent: opts.trigger?.event,
-      botUsername: opts.config.botUsername,
-      forgeKind: opts.forgeKind,
-      fallbackHasFeedback: loaded.snapshot.hasFeedback,
-      ...(answerGrantAdmitted ? { answerGrantAdmitted: true as const } : {}),
-      ...(answerGrantStale ? { answerGrantStale: true as const } : {}),
-    });
+    // Ordinary follow-up admission under the shared `decide()` table.
+    const capMod = await import("./pi_followup_cap.ts");
+    const cap = await capMod.evaluatePiFollowUpCap(
+      loaded.snapshot,
+      {
+        liveHeadSha: prepared.pr.head.sha,
+        ...(opts.trigger?.event ? { triggerEvent: opts.trigger.event } : {}),
+        ...(opts.trigger?.commentId !== undefined ? { triggerCommentId: opts.trigger.commentId } : {}),
+        ...(opts.trigger?.reviewId !== undefined ? { triggerReviewId: opts.trigger.reviewId } : {}),
+        ...(opts.trigger?.sender ? { triggerSender: opts.trigger.sender } : {}),
+        botUsername: opts.config.botUsername,
+        ...(opts.forgeKind ? { forgeKind: opts.forgeKind } : {}),
+        fallbackHasFeedback: loaded.snapshot.hasFeedback,
+        ...(answerGrantAdmitted ? { answerGrantAdmitted: true as const } : {}),
+        ...(answerGrantStale ? { answerGrantStale: true as const } : {}),
+        defaultBranch: prepared.pr.base.ref || opts.defaultBranch || "main",
+        owner: opts.owner,
+        repo: opts.repo,
+        prNumber: prepared.pr.number,
+        api: opts.api,
+        log,
+      },
+      {
+        api: opts.api,
+        owner: opts.owner,
+        repo: opts.repo,
+        issueNumber: opts.issueNumber,
+        prNumber: prepared.pr.number,
+        home: opts.config.home,
+        ...(opts.skipLatches ? { skipLatches: opts.skipLatches } : {}),
+        log,
+      }
+    );
+    const gate = capMod.piCapGateView(cap);
+    if (cap.kind === "run" && !cap.hasFeedbackWork) {
+      loaded.feedbackCommentIds.length = 0;
+      loaded.feedbackReviewIds.length = 0;
+      followUpFeedback = loaded.ciMarkdown ?? "CI failure on live head.";
+    }
     followUpGateState = {
       snapshot: loaded.snapshot,
       feedbackCommentIds: loaded.feedbackCommentIds,
       feedbackReviewIds: loaded.feedbackReviewIds,
-      hasFeedbackWork: gate.hasFeedbackWork,
+      hasFeedbackWork: cap.kind === "run" ? cap.hasFeedbackWork : gate.hasFeedbackWork,
       liveHeadSha: prepared.pr.head.sha,
       ...(opts.skipLatches ? { skipLatches: opts.skipLatches } : {}),
       ...(answerGrantForState ? { answerGrant: answerGrantForState } : {}),
@@ -1818,6 +1847,17 @@ export async function runPiWorkerJob(
         await savePi({ kind: "error", error: reason, piAttempt: stamp });
       }
       await savePi({ kind: "error", error: reason, piAttempt: stamp });
+      if (opts.kind === "follow-up" && followUpGateState?.hasFeedbackWork === true)
+        await (await import("./pi_followup_cap.ts")).advancePiFollowUpRoundForFailure({
+          home: opts.config.home,
+          owner: opts.owner,
+          repo: opts.repo,
+          issueNumber: opts.issueNumber,
+          prNumber: opts.prNumber ?? followUpGateState.snapshot.pr.number,
+          liveHeadSha: followUpGateState.liveHeadSha,
+          snapshot: followUpGateState.snapshot,
+          ...(opts.skipLatches ? { skipLatches: opts.skipLatches } : {}),
+        });
       throw new EngineFailedError(reason, false);
     }
 
