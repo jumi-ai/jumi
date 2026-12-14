@@ -9,6 +9,7 @@ import {
   insertFollowUpCiHoldIfMissing,
 } from "../src/followup_ci_hold.ts";
 import { enqueueWorkflowFollowUpsWithHold, recoverFollowUpCiHolds } from "../src/followup_ci_hold_router.ts";
+import { githubWebhookPolicy } from "../src/github_webhook.ts";
 import { QueueUnavailableError } from "../src/sql_client.ts";
 import type { IssueJob } from "../src/types.ts";
 import {
@@ -427,5 +428,78 @@ describe("worker harness selection", () => {
       decideHold: holdDecision as never,
     });
     expect(failed.status).toBe(500);
+  });
+
+  test("single-process router mode survives as the hold fallback without a worker template", async () => {
+    const baseConfig = {
+      webhookSecret: "webhook-secret",
+      maxWebhookBytes: 1_048_576,
+      allowedOrgs: ["o"],
+      allowedRepos: [] as string[],
+      botUsername: "jumi[bot]",
+    };
+    // The mailbox policy carries the router mode so the hold fallback keeps
+    // single-process behavior when no worker template is configured.
+    expect(githubWebhookPolicy({ ...baseConfig, harnessMode: "pi" }).harnessMode).toBe("pi");
+    expect(githubWebhookPolicy({ ...baseConfig, harnessMode: "legacy" }).harnessMode).toBe("legacy");
+    expect(githubWebhookPolicy(baseConfig).harnessMode).toBeUndefined();
+
+    const seen: Array<string | undefined> = [];
+    const decideHold = async (opts: Parameters<typeof decideFollowUpCiHold>[0]) => {
+      seen.push(opts.harnessMode);
+      return { hold: false as const, reason: "stub admits" };
+    };
+    const api = {
+      getPR: async (owner: string, repo: string, _prNumber: number) => openPr(owner, repo),
+      listCheckRuns: async () => ({}),
+      getIssue: async () => ({ state: "open" }),
+    };
+    const queue = {
+      enqueue: (job: IssueJob) => ({ key: `ledger:${job.headSha}`, queued: true }),
+    };
+    await withEnv({ [WORKER_JOB_TEMPLATE_FILE_ENV]: undefined }, async () => {
+      const held = await enqueueWorkflowFollowUpsWithHold({
+        holdStore: {},
+        workerQueue: queue,
+        api: api as never,
+        jobs: [partialJob()],
+        payloadHeadSha: HEAD,
+        payloadHeadBranch: "feature",
+        policy: githubWebhookPolicy({ ...baseConfig, harnessMode: "pi" }),
+        logger: () => undefined,
+        home: "/tmp",
+        forgeKind: "github",
+        defaultBranch: "main",
+        delivery: "d-single-pi",
+        followupDelivery: "f-single-pi",
+        receivedAt: new Date(NOW).toISOString(),
+        nowMs: NOW,
+        decideHold: decideHold as never,
+      });
+      expect(held.status).toBe(202);
+      expect(seen).toEqual(["pi"]);
+
+      seen.length = 0;
+      const admitted = await enqueueWorkflowFollowUpsWithHold({
+        holdStore: {},
+        workerQueue: queue,
+        api: api as never,
+        jobs: [partialJob()],
+        payloadHeadSha: HEAD,
+        payloadHeadBranch: "feature",
+        policy: githubWebhookPolicy({ ...baseConfig, harnessMode: "legacy" }),
+        logger: () => undefined,
+        home: "/tmp",
+        forgeKind: "github",
+        defaultBranch: "main",
+        delivery: "d-single-legacy",
+        followupDelivery: "f-single-legacy",
+        receivedAt: new Date(NOW).toISOString(),
+        nowMs: NOW,
+        decideHold: decideHold as never,
+      });
+      expect(admitted.status).toBe(202);
+      expect(seen).toEqual(["legacy"]);
+    });
   });
 });

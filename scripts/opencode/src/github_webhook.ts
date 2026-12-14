@@ -90,6 +90,12 @@ export type GithubMailboxConfig = {
   pickupLabel?: string;
   automergeRepos?: readonly string[];
   automergeEnabled?: boolean;
+  /**
+   * Router harness fallback for follow-up CI holds. The hold selects the
+   * worker Job harness (worker template when configured, otherwise this
+   * router mode so single-process deployments keep today's behavior).
+   */
+  harnessMode?: string;
 };
 
 type GithubReviewQueue = {
@@ -279,6 +285,9 @@ export function githubWebhookPolicy(config: GithubMailboxConfig): GithubWebhookP
     forgeKind: "github",
     pickupLabel,
     isPickedUp,
+    // Single-process fallback for the worker-harness hold selection:
+    // without a worker template the router keeps its own mode.
+    ...(config.harnessMode !== undefined ? { harnessMode: config.harnessMode } : {}),
   };
 }
 
