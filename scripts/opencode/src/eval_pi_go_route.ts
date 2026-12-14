@@ -64,18 +64,30 @@ export function tryLoopbackGoRoute(
   if (provider !== "opencode-go") throw err;
   if (!allowlist.includes(name)) throw err;
   const scopes = Array.isArray(def?.scopes) ? (def.scopes as unknown[]) : [];
-  if (!scopes.includes("public")) throw err;
+  // Hermetic loopback: exactly `["public"]`, same as the candidate branch
+  // below. A stored `"private"` scope (or any extra scope) fails before
+  // inference instead of running against training-discounted Spark.
+  if (scopes.length !== 1 || scopes[0] !== "public") throw err;
   if (model === "muse-spark-1.3-contributor") {
     const sku = typeof def?.sku === "string" ? def.sku.trim().toLowerCase() : "";
     if (sku !== "contributor") throw err;
+    // Spark keeps its preserved baseline shape (zen or loopback endpoint,
+    // deployment-owned pool/payer/credential), so the loopback only pins
+    // the contributor SKU plus the exact public-only scope above; the
+    // candidates below pin their full exact tuples. Non-empty billing
+    // fields are still required so an empty tuple fails before inference.
+    const pool = typeof def?.fundingPool === "string" ? def.fundingPool.trim() : "";
+    const payer = typeof def?.payer === "string" ? def.payer.trim() : "";
+    const credentialRef = typeof def?.credentialRef === "string" ? def.credentialRef.trim() : "";
+    if (!pool || !payer || !credentialRef) throw err;
     return {
       name,
       provider,
       model,
       endpoint,
-      fundingPool: typeof def?.fundingPool === "string" ? def.fundingPool.trim() : "",
-      payer: typeof def?.payer === "string" ? def.payer.trim() : "",
-      credentialRef: typeof def?.credentialRef === "string" ? def.credentialRef.trim() : "",
+      fundingPool: pool,
+      payer,
+      credentialRef,
       scopes: ["public"],
       sku: "contributor",
       family: `${provider.toLowerCase()}|${model}`,
