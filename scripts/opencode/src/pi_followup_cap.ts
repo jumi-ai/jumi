@@ -132,14 +132,16 @@ export async function evaluatePiFollowUpCap(
   if (opts.answerGrantAdmitted === true) {
     return { kind: "run", hasFeedbackWork: true, hasCiWork: false, answerRoundPastCap: false };
   }
-  // Forge-neutral: the same live-head snapshot gate runs on GitHub and Gitea
-  // so the counter advances on both forges. Forcing `github` reuses the
-  // snapshot gate instead of the legacy Gitea always-work bypass.
+  // Non-GitHub forges keep today's always-work behavior so no-feedback
+  // Gitea follow-ups still reach the session and publication guards. The
+  // feedback flag still comes from the filtered snapshot, so the shared
+  // `decide()` table below vetoes capped feedback on every forge and the
+  // counter still advances through the forge-neutral handled write.
   const piWork = decidePiFollowUpGate(snapshot, {
     liveHeadSha: opts.liveHeadSha,
     ...(opts.triggerEvent ? { triggerEvent: opts.triggerEvent } : {}),
     botUsername: opts.botUsername,
-    forgeKind: "github",
+    ...(opts.forgeKind ? { forgeKind: opts.forgeKind } : {}),
     fallbackHasFeedback: opts.fallbackHasFeedback,
   });
   const liveHead = (opts.liveHeadSha ?? "").trim() || snapshot.pr.headSha;
@@ -263,23 +265,16 @@ export async function evaluatePiFollowUpCap(
           hasFeedbackWork: piWork.hasFeedbackWork,
           hasCiWork: piWork.hasCiWork,
         };
-      // Decide says wait/complete but Pi sees work (lookup-failed): keep Pi.
-      if (final.why === "ci-pending")
-        return {
-          kind: "skip",
-          reason: piWork.reason,
-          why: final.why,
-          effectsApplied: false,
-          hasFeedbackWork: piWork.hasFeedbackWork,
-          hasCiWork: piWork.hasCiWork,
-        };
+      // Pi sees work but the shared table sees none (Gitea always-work
+      // with no snapshot feedback, or a lookup-failed divergence): keep Pi
+      // admitted so no-feedback Gitea follow-ups still reach the session
+      // and publication guards. Cap vetoes live outside this branch, so
+      // capped feedback is still refused on every forge.
       return {
-        kind: "skip",
-        reason: final.reason,
-        why: final.why,
-        effectsApplied: false,
+        kind: "run",
         hasFeedbackWork: piWork.hasFeedbackWork,
         hasCiWork: piWork.hasCiWork,
+        answerRoundPastCap,
       };
     }
     const { upsertWorkerComment } = await import("./gitea_issues.ts");

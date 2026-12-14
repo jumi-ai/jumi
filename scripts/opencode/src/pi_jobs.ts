@@ -1587,7 +1587,7 @@ export async function runPiWorkerJob(
       }
     );
     const gate = capMod.piCapGateView(cap);
-    if (cap.kind === "run" && !cap.hasFeedbackWork) {
+    if (cap.kind === "run" && !cap.hasFeedbackWork && cap.hasCiWork) {
       loaded.feedbackCommentIds.length = 0;
       loaded.feedbackReviewIds.length = 0;
       followUpFeedback = loaded.ciMarkdown ?? "CI failure on live head.";

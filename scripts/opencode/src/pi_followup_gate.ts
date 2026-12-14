@@ -175,9 +175,12 @@ function piFollowUpWorkForSnapshot(
 
 /**
  * Compact gate entry for the worker: keeps `pi_jobs.ts` under the file-size
- * ratchet by evaluating the documented no-op in one call. Forge-neutral:
- * GitHub and Gitea share the live-head snapshot gate so the follow-up
- * counter advances on both forges.
+ * ratchet by evaluating the documented no-op in one call. Non-GitHub forges
+ * keep today's behavior (always work, feedback flag from the snapshot) so
+ * no-feedback Gitea follow-ups still reach the session and publication
+ * guards; the shared `decide()` table in `pi_followup_cap.ts` still vetoes
+ * capped feedback on every forge, and the handled-marker write below is
+ * forge-neutral so the counter advances on both forges.
  *
  * A stored round-cap answer grant counts as feedback work on either forge:
  * when `answerGrantAdmitted` is set the gate reports work and never skips,
@@ -208,8 +211,14 @@ export function decidePiFollowUpGate(
       skip: false,
     };
   }
-  if (opts.forgeKind !== "github" && opts.forgeKind !== "gitea") {
-    void opts.fallbackHasFeedback;
+  if (opts.forgeKind !== "github") {
+    return {
+      hasWork: true,
+      hasFeedbackWork: opts.fallbackHasFeedback,
+      hasCiWork: false,
+      reason: "pi follow-up: non-github forge keeps today's behavior",
+      skip: false,
+    };
   }
   const gate = piFollowUpWorkForSnapshot(snapshot, {
     liveHeadSha: opts.liveHeadSha,
