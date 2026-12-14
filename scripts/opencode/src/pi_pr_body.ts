@@ -12,6 +12,8 @@ import {
   buildPullRequestBody,
   buildRefreshedWorkerPrBody,
   jumiPrBodyRegion,
+  PR_BODY_FENCE_END,
+  PR_BODY_FENCE_START,
   PR_DESCRIPTION_FILE,
   type RemainingItem,
   seedPullRequestDescription,
@@ -25,6 +27,13 @@ import { errorMessage } from "./util/error.ts";
 type PrBodyApi = IssueApi & {
   getPR: (owner: string, repo: string, prNumber: number) => Promise<Pull>;
 };
+
+// Only the parent delimits its region: the two exact literals in worker prose
+// are inert here while surrounding prose before/between/after is preserved.
+function neutralizePiMarkers(text: string): string {
+  if (!text.includes(PR_BODY_FENCE_START) && !text.includes(PR_BODY_FENCE_END)) return text;
+  return text.replaceAll(PR_BODY_FENCE_START, "").replaceAll(PR_BODY_FENCE_END, "");
+}
 
 /**
  * Read the pre-session posted Jumi region, stage it as the read-only
@@ -46,9 +55,16 @@ export async function preparePiWorkerPrSeed(opts: {
   let pr: Pull | undefined;
   let prSeed: string | null | undefined;
   try {
-    pr = await (opts.api as PrBodyApi).getPR(opts.owner, opts.repo, opts.prNumber);
+    const live = await (opts.api as PrBodyApi).getPR(opts.owner, opts.repo, opts.prNumber);
+    if (live == null || typeof (live as Pull).number !== "number") {
+      opts.log(`pi pr seed unavailable for ${opts.owner}/${opts.repo}#${opts.prNumber}: pull request unreadable`);
+      return { prSeed: undefined, closingKeyword: undefined, pr: undefined };
+    }
+    pr = live;
     try {
-      const postedRegion = jumiPrBodyRegion(pr.body);
+      // Null/omitted bodies normalize to empty (GitHub) / empty input (Gitea).
+      const raw: unknown = (live as unknown as { body?: unknown }).body;
+      const postedRegion = jumiPrBodyRegion(typeof raw === "string" ? raw : "");
       if (postedRegion != null) {
         prSeed = seedPullRequestDescription(postedRegion);
         await writeFile(join(opts.workdir, PR_DESCRIPTION_FILE), prSeed, "utf8");
@@ -90,7 +106,7 @@ export function buildPiFirstPrBody(opts: {
   return wrapJumiPrBody(
     buildPullRequestBody(
       opts.issueNumber,
-      opts.description,
+      neutralizePiMarkers(opts.description),
       opts.runner,
       opts.secrets ?? [],
       opts.closingKeyword,
@@ -123,15 +139,10 @@ export async function loadPiImplementClosingKeyword(opts: {
 }
 
 /**
- * Follow-up/conflict body refresh for Pi workers: apply the session's
- * `jumi_set_pr_body` (tool-first, seed-guarded file fallback) through the
- * shared legacy refresh builder (`closing_keyword: refs` repos stay
- * non-closing, the adopted-PR original-title marker is preserved, and
- * publish secrets are redacted). A missing description or forge failure
- * only logs and never fails a good code fix. Pi has no follow-up latch, so
- * there is no persisted closing record to reuse: the builder falls back to
- * the live-body parse, which keeps a published `Refs` body non-closing on
- * the next round.
+ * Follow-up/conflict body refresh for Pi workers: `jumi_set_pr_body`
+ * (tool-first, seed-guarded file fallback) through the shared legacy refresh
+ * builder (refs policy, original-title marker, secret redaction). A missing
+ * description or forge failure only logs and never fails a good code fix.
  */
 export async function refreshPiWorkerPrBody(opts: {
   api: IssueApi;
@@ -148,33 +159,48 @@ export async function refreshPiWorkerPrBody(opts: {
   log: (message: string) => void;
 }): Promise<{ changed: boolean; headSha: string; prUpdatedAt?: string }> {
   const fallback = opts.fallbackHeadSha ?? "";
-  if (opts.description == null || !opts.description.replaceAll("\0", "").trim()) {
+  const description = neutralizePiMarkers(opts.description ?? "");
+  if (!description.replaceAll("\0", "").trim()) {
     opts.log("PR body not refreshed: empty description");
     return { changed: false, headSha: fallback };
   }
+  let live: Pull | null | undefined;
   try {
-    const live = await (opts.api as PrBodyApi).getPR(opts.owner, opts.repo, opts.prNumber);
-    const liveHeadSha = live.head?.sha ?? fallback;
-    const liveUpdatedAt = typeof live.updated_at === "string" && live.updated_at ? live.updated_at : undefined;
+    live = await (opts.api as PrBodyApi).getPR(opts.owner, opts.repo, opts.prNumber);
+  } catch (err) {
+    opts.log(
+      `PR body not refreshed: forge error for ${opts.owner}/${opts.repo}#${opts.prNumber}: ${errorMessage(err)}`
+    );
+    return { changed: false, headSha: fallback };
+  }
+  if (live == null || typeof (live as Pull).number !== "number") {
+    opts.log(`PR body not refreshed: pull request unreadable for ${opts.owner}/${opts.repo}#${opts.prNumber}`);
+    return { changed: false, headSha: fallback };
+  }
+  // Null/omitted bodies normalize to empty; an empty body can take its first section.
+  const raw: unknown = (live as unknown as { body?: unknown }).body;
+  const liveBody = typeof raw === "string" ? raw : "";
+  try {
     const seen = {
-      headSha: liveHeadSha,
-      ...(liveUpdatedAt ? { prUpdatedAt: liveUpdatedAt } : {}),
+      headSha: live.head?.sha ?? fallback,
+      ...(typeof live.updated_at === "string" && live.updated_at ? { prUpdatedAt: live.updated_at } : {}),
     };
     const { body } = buildRefreshedWorkerPrBody({
       issueNumber: opts.issueNumber,
-      description: opts.description,
-      liveBody: live.body,
+      description,
+      liveBody,
       prNumber: opts.prNumber,
       runner: opts.runner,
       secrets: opts.secrets ?? [],
       closingKeyword: opts.closingKeyword,
       remaining: opts.remaining,
     });
-    if (body === live.body) {
+    if (body === liveBody) {
       opts.log("PR body not refreshed: identical text");
       return { changed: false, ...seen };
     }
-    await opts.api.updatePullRequestBody(opts.owner, opts.repo, opts.prNumber, body);
+    const updated = await opts.api.updatePullRequestBody(opts.owner, opts.repo, opts.prNumber, body);
+    if (updated == null) throw new Error("pull request update failed");
     return { changed: true, ...seen };
   } catch (err) {
     opts.log(
