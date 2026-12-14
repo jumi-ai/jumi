@@ -70,6 +70,7 @@ import {
   checkPiHandoff,
   classifyPiProviderOutcome,
   isPiBenignNormalStop,
+  PI_HARNESS_NO_VERDICT,
   type PiAdapterResult,
   type PiProviderOutcome,
   type PiResolvedRoute,
@@ -920,7 +921,7 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
       const terminalStore =
         (terminalAttempt ? piRouteStores.get(terminalAttempt.sessionId) : undefined) ?? makePiRouteStore();
       if (!terminalStore.hasVerdict()) {
-        const reason = "Incomplete review: no verdict";
+        const reason = PI_HARNESS_NO_VERDICT;
         await persistPi({ kind: "error", error: reason, piAttempt: hop.stamp });
         throw new EngineFailedError(`pi review ${reason.toLowerCase()}`, false);
       }
