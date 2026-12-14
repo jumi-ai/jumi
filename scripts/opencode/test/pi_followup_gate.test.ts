@@ -113,3 +113,44 @@ describe("pi follow-up gate pending-alone wait", () => {
     expect(gate.reason).not.toBe(CI_PENDING_REASON);
   });
 });
+
+describe("pi follow-up gate stale answer grant", () => {
+  test("stale grant fails closed on github despite unhandled writer feedback", () => {
+    const gate = decidePiFollowUpGate(makeSnapshot({ comments: [{ id: 11, body: "Please fix the typo in README" }] }), {
+      liveHeadSha: LIVE_HEAD,
+      triggerEvent: "issue_comment",
+      botUsername: BOT,
+      forgeKind: "github",
+      fallbackHasFeedback: true,
+      answerGrantStale: true,
+    });
+    expect(gate.skip).toBe(true);
+    expect(gate.hasWork).toBe(false);
+  });
+
+  test("stale grant fails closed on gitea despite unhandled writer feedback", () => {
+    const gate = decidePiFollowUpGate(makeSnapshot({ comments: [{ id: 11, body: "Please fix the typo in README" }] }), {
+      liveHeadSha: LIVE_HEAD,
+      triggerEvent: "issue_comment",
+      botUsername: BOT,
+      forgeKind: "gitea",
+      fallbackHasFeedback: true,
+      answerGrantStale: true,
+    });
+    expect(gate.skip).toBe(true);
+    expect(gate.hasWork).toBe(false);
+  });
+
+  test("admitted grant still runs next to the stale suppression", () => {
+    const gate = decidePiFollowUpGate(makeSnapshot({ comments: [{ id: 11, body: "Please fix the typo in README" }] }), {
+      liveHeadSha: LIVE_HEAD,
+      triggerEvent: "issue_comment",
+      botUsername: BOT,
+      forgeKind: "gitea",
+      fallbackHasFeedback: true,
+      answerGrantAdmitted: true,
+    });
+    expect(gate.skip).toBe(false);
+    expect(gate.hasWork).toBe(true);
+  });
+});

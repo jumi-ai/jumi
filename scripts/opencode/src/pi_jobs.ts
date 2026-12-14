@@ -1082,6 +1082,15 @@ export interface PiWorkerJobOptions {
   automergeEnabled?: boolean;
   /** Deployment trusted senders for the per-PR `automerge` label verdict. */
   trustedSenderLogins?: readonly string[];
+  /** Effective follow-up/ignore/blocking policy for the answer-round brief.
+   * The worker passes its effective (deployment + owner + repository) values
+   * so Pi's feedback snapshot uses the same policy as legacy; unset keeps
+   * today's Pi behavior for ordinary follow-ups. */
+  maxFollowupRounds?: number | undefined;
+  maxConflictRounds?: number | undefined;
+  followupIgnoreLogins?: readonly string[] | undefined;
+  blockingQuestionAuthors?: readonly string[] | undefined;
+  ignoreConflictsLabel?: string | undefined;
   /** Forge kind for auto-merge (Gitea merge style vs GitHub auto-merge). Unset defaults to `gitea`. */
   forgeKind?: ForgeKind;
   /** Global verify kill switch (mirrors legacy implement/follow-up). Unset defaults on. */
@@ -1194,9 +1203,15 @@ async function loadPiFollowUpFeedback(
         home: opts.config.home,
         defaultBranch,
         deployment: {
-          maxFollowupRounds: 3,
-          maxConflictRounds: 3,
+          maxFollowupRounds: opts.maxFollowupRounds ?? 3,
+          maxConflictRounds: opts.maxConflictRounds ?? 3,
           configRequiredOwners: opts.config.configRequiredOwners,
+          ...(opts.trustedSenderLogins !== undefined ? { trustedSenderLogins: opts.trustedSenderLogins } : {}),
+          ...(opts.followupIgnoreLogins !== undefined ? { followupIgnoreLogins: opts.followupIgnoreLogins } : {}),
+          ...(opts.blockingQuestionAuthors !== undefined
+            ? { blockingQuestionAuthors: opts.blockingQuestionAuthors }
+            : {}),
+          ...(opts.ignoreConflictsLabel !== undefined ? { ignoreConflictsLabel: opts.ignoreConflictsLabel } : {}),
         },
         skipLatches,
       },
@@ -1455,6 +1470,31 @@ export async function runPiWorkerJob(
     followUpAutoRerun = loaded.autoRerunEnabled;
     followUpBaseRef = prepared.pr.base.ref || opts.defaultBranch;
     followUpBaseSha = prepared.pr.base.sha;
+    // A stored round-cap answer grant counts as feedback work on either
+    // forge. Revalidate the grant against live evidence so a stale
+    // checkout, head or trigger never forces model work through the
+    // no-work gate below; a stale grant keeps today's no-work behavior.
+    const resolvedGrant = (await import("./pi_answer_grant.ts")).resolvePiAnswerGrantForSnapshot(loaded.snapshot, {
+      liveHeadSha: prepared.pr.head.sha,
+      botUsername: opts.config.botUsername,
+      ...(opts.trigger?.commentId !== undefined ? { triggerCommentId: opts.trigger.commentId } : {}),
+      ...(opts.trigger?.reviewId !== undefined ? { triggerReviewId: opts.trigger.reviewId } : {}),
+      ...(opts.trigger?.event !== undefined ? { triggerEvent: opts.trigger.event } : {}),
+      ...(opts.trigger?.body !== undefined ? { triggerBody: opts.trigger.body } : {}),
+      ...(opts.trigger?.sender !== undefined ? { triggerSender: opts.trigger.sender } : {}),
+    });
+    const answerGrantAdmitted = resolvedGrant.admitted;
+    // Fail closed while the cap still applies; below the cap the resolver
+    // declines without stale so the ordinary gate decides.
+    const answerGrantStale = resolvedGrant.stale !== undefined;
+    const answerGrantForState = resolvedGrant.grant;
+    if (answerGrantForState !== undefined) {
+      log(
+        `pi answer round past cap for ${opts.owner}/${opts.repo}#${prepared.pr.number} (${answerGrantForState.kind} ${answerGrantForState.id})`
+      );
+    } else if (answerGrantStale) {
+      log(`pi answer grant stale for ${opts.owner}/${opts.repo}#${prepared.pr.number}, keeping no-work gate`);
+    }
     // Documented no-op (jumi#1211): workflow completion is an occasion to check for work.
     const gate = (await import("./pi_followup_gate.ts")).decidePiFollowUpGate(loaded.snapshot, {
       liveHeadSha: prepared.pr.head.sha,
@@ -1462,6 +1502,8 @@ export async function runPiWorkerJob(
       botUsername: opts.config.botUsername,
       forgeKind: opts.forgeKind,
       fallbackHasFeedback: loaded.snapshot.hasFeedback,
+      ...(answerGrantAdmitted ? { answerGrantAdmitted: true as const } : {}),
+      ...(answerGrantStale ? { answerGrantStale: true as const } : {}),
     });
     followUpGateState = {
       snapshot: loaded.snapshot,
@@ -1470,6 +1512,7 @@ export async function runPiWorkerJob(
       hasFeedbackWork: gate.hasFeedbackWork,
       liveHeadSha: prepared.pr.head.sha,
       ...(opts.skipLatches ? { skipLatches: opts.skipLatches } : {}),
+      ...(answerGrantForState ? { answerGrant: answerGrantForState } : {}),
     };
     if (gate.skip) {
       log(gate.reason);
@@ -2005,6 +2048,10 @@ export async function runPiWorkerJob(
     } catch (err) {
       const { LatchFenceRejected, LatchFenceUnsupported } = await import("./skip_latches.ts");
       if (err instanceof LatchFenceRejected || err instanceof LatchFenceUnsupported) throw err;
+      // An answer-round completion write fails closed like legacy so the
+      // tick surfaces instead of silently dropping the handling; the grant
+      // itself is preserved by the latch write, so no second grant follows.
+      if (followUpGateState?.answerGrant !== undefined) throw err;
       // Fail-open: handled markers are best-effort.
     }
     await abandonPiWorkerTerminalProvenance(piProvenanceOpts, result, log);

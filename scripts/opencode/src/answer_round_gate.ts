@@ -115,7 +115,10 @@ export async function tryAnswerRoundUnderLatch(deps: AnswerGateDeps): Promise<An
   const { api, job, rowKind, store, skipLatches, fencedLatches, logger } = deps;
   const prefix = `${job.owner}/${job.repo}#${job.issueNumber}`;
   try {
-    if (deps.isPi) return { decision: "decline" };
+    // Pi and legacy share this admission: the `isPi` flag stays for logging
+    // only and never declines. A check that cannot be reached for Pi keeps
+    // #1263's skip and notice via `decline`/`silent` below.
+    void deps.isPi;
     if (deps.latchReason !== TOO_MANY_FOLLOWUP_ROUNDS_REASON) return { decision: "decline" };
     if (!isAnswerEligibleJob(job, rowKind)) return { decision: "decline" };
     const trigger = job.trigger!;
