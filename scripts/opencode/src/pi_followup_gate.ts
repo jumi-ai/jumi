@@ -234,7 +234,7 @@ export function decidePiFollowUpGate(
         skip: true,
       };
     }
-    const ciWork = (!snapshot.ci.pending && snapshot.ci.unhandled.length > 0) || Boolean(snapshot.ci.lookupFailed);
+    const ciWork = piCiWorkForSnapshot(snapshot);
     const hasWork = feedbackWork || ciWork;
     return {
       hasWork,
