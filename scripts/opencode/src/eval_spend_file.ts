@@ -13,7 +13,10 @@ import { dirname } from "node:path";
 /** Marker persisted when a budgeted run turns unmeasurable. */
 export const EVAL_SPEND_UNMEASURABLE_MARKER = "budget-unmeasurable" as const;
 
-/** Spend carried in from a previous eval via `--spend-file`. */
+/** Spend carried in from a previous eval via `--spend-file`. Reads the
+ * entire file: blank, malformed (extra tokens), unreadable, or a persisted
+ * stop ends the invocation nonzero before inference. An initially absent
+ * file is zero. */
 export async function readEvalSpendFile(
   path: string | undefined | null,
   opts?: { allowUnmeasurableMarker?: boolean }
@@ -22,7 +25,7 @@ export async function readEvalSpendFile(
   const target = path.trim();
   let text: string;
   try {
-    text = (await readFile(target, "utf8")).trim();
+    text = await readFile(target, "utf8");
   } catch (err) {
     const code = (err as { code?: string } | null)?.code;
     if (code === "ENOENT") return 0;
@@ -30,15 +33,33 @@ export async function readEvalSpendFile(
       `eval spend file unreadable ${JSON.stringify(target)}: ${err instanceof Error ? err.message : String(err)}`
     );
   }
-  if (!text) return 0;
-  const first = text.split(/\s+/)[0] ?? "";
-  if (first.toLowerCase() === EVAL_SPEND_UNMEASURABLE_MARKER) {
+  const trimmed = text.trim();
+  if (!trimmed) {
+    throw new Error(
+      `eval spend file invalid ${JSON.stringify(target)}: want a number >= 0 or ${EVAL_SPEND_UNMEASURABLE_MARKER}`
+    );
+  }
+  if (/\s/.test(trimmed)) {
+    // Read the entire file: more than one token is malformed, never a
+    // silent subtotal. A persisted stop with trailing content is also
+    // malformed unless it is exactly the marker.
+    const first = trimmed.split(/\s+/)[0] ?? "";
+    if (first.toLowerCase() !== EVAL_SPEND_UNMEASURABLE_MARKER) {
+      throw new Error(
+        `eval spend file invalid ${JSON.stringify(target)}: want a number >= 0 or ${EVAL_SPEND_UNMEASURABLE_MARKER}`
+      );
+    }
+    throw new Error(
+      `eval spend file invalid ${JSON.stringify(target)}: want a number >= 0 or ${EVAL_SPEND_UNMEASURABLE_MARKER}`
+    );
+  }
+  if (trimmed.toLowerCase() === EVAL_SPEND_UNMEASURABLE_MARKER) {
     if (opts?.allowUnmeasurableMarker) return Number.NaN;
     throw new Error(
       "eval budget unmeasurable: a previous run reported neither an allowance figure nor stated usage, so --budget-usd cannot be enforced"
     );
   }
-  const value = Number(first);
+  const value = Number(trimmed);
   if (!Number.isFinite(value) || value < 0) {
     throw new Error(
       `eval spend file invalid ${JSON.stringify(target)}: want a number >= 0 or ${EVAL_SPEND_UNMEASURABLE_MARKER}`

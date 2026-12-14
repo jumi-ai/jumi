@@ -48,7 +48,11 @@ describe("eval spend budget", () => {
   });
 
   test("estimate counts cached input at the full input price", () => {
-    expect(evalListEstimateUsdFrom({ inputTokens: 1_000_000, cachedInputTokens: 1_000_000 })).toBeCloseTo(0.2, 9);
+    expect(
+      evalListEstimateUsdFrom({ inputTokens: 1_000_000, cachedInputTokens: 1_000_000, outputTokens: 0 })
+    ).toBeCloseTo(0.2, 9);
+    expect(evalListEstimateUsdFrom({ inputTokens: 1_000_000, cachedInputTokens: 1_000_000 })).toBeUndefined();
+    expect(evalListEstimateUsdFrom({ inputTokens: 1_000_000 })).toBeUndefined();
   });
 
   test("allowance figure is preferred over the estimate", () => {
@@ -67,7 +71,7 @@ describe("eval spend budget", () => {
   test("worker eval stops before the next run once the budget is reached (overshoot at most one run)", async () => {
     const fixture = await loadWorkerEvalFixture("done-while-ci-pending");
     await withDirs(async (dirs) => {
-      const usage = { inputTokens: 1_000_000 };
+      const usage = { inputTokens: 1_000_000, outputTokens: 0 };
       const records = await runWorkerEval({
         fixtures: [fixture],
         runners: [{ ...RUNNER }],
@@ -158,7 +162,7 @@ describe("eval spend budget", () => {
         homeRoot,
         tmpRoot,
         spendFile,
-        engineForRunner: () => usageEngine({ inputTokens: 1_000_000 }),
+        engineForRunner: () => usageEngine({ inputTokens: 1_000_000, outputTokens: 0 }),
         logger: () => undefined,
       });
       expect(await readEvalSpendFile(spendFile)).toBeCloseTo(0.1, 9);
@@ -172,7 +176,7 @@ describe("eval spend budget", () => {
         homeRoot,
         budgetUsd: 0.15,
         spendFile,
-        engineForRunner: () => usageEngine({ inputTokens: 1_000_000 }),
+        engineForRunner: () => usageEngine({ inputTokens: 1_000_000, outputTokens: 0 }),
         logger: () => undefined,
       });
       // Carried $0.10 + first review run $0.10 = $0.20, so the second half never starts.
@@ -236,7 +240,7 @@ describe("eval spend budget", () => {
         engineForRunner: () => {
           engineCalls += 1;
           console.log(`${tag} phase=engine-invoked count=${engineCalls} elapsedMs=${elapsedMs()}`);
-          return usageEngine({ inputTokens: 1_000_000 });
+          return usageEngine({ inputTokens: 1_000_000, outputTokens: 0 });
         },
         logger: () => undefined,
       });
@@ -298,7 +302,7 @@ describe("eval spend budget", () => {
         // A bogus `.git` file (not a deletion): git walks up to a parent
         // checkout, so only an invalid `.git` fails discovery outright.
         await writeFile(join(runOpts.workdir, ".git"), "not a git dir\n");
-        return { status: "ok", usage: { inputTokens: 1_000_000 } };
+        return { status: "ok", usage: { inputTokens: 1_000_000, outputTokens: 0 } };
       }) as Engine;
       const records = await runReviewEval({
         fixtures: [fixture],

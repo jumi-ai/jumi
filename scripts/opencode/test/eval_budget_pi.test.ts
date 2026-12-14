@@ -243,11 +243,12 @@ describe("pi eval budget telemetry (production adapter path)", () => {
             {
               tool: "jumi_set_handoff",
               args: { notes: "wrote sum.js" },
-              usage: { input: 1, output: 1 },
+              usage: { input: 1, output: 1, opencode: { allowance: 0 } },
             },
+            { text: "done", usage: { input: 1, output: 1, opencode: { allowance: 0 } } },
           ]),
       });
-      // Allowance sums across requests (0.04 + 0.03) and wins over the token estimate.
+      // Allowance sums across every request (0.04 + 0.03 + 0 + 0) and wins over the token estimate.
       expect(record.spendSource).toBe("allowance");
       expect(record.spendUsd).toBeCloseTo(0.07, 9);
     });
@@ -388,6 +389,7 @@ describe("pi eval budget telemetry (production adapter path)", () => {
             makeUsageLoopback([
               { tool: "jumi_set_pr_body", args: { markdown: "x" }, usage: null },
               { tool: "jumi_set_handoff", args: { notes: "x" }, usage: null },
+              { text: "done", usage: null },
             ]),
         });
       } catch (err) {

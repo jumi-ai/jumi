@@ -300,6 +300,10 @@ export interface PiAdapterResult {
   usage?: PiUsage;
   /** Stated allowance spend in USD, when the provider reported one (missing is unknown, never zero). */
   allowanceUsd?: number;
+  /** True when every request stated complete input+output totals. */
+  tokenComplete?: boolean;
+  /** True when every request stated a valid allowance. */
+  allowanceComplete?: boolean;
   /** True only for auth-expiry results. */
   authExpired?: boolean;
   /** Quota class plus the reset the provider actually stated (never guessed). */
@@ -446,6 +450,10 @@ export interface PiProviderOutcome {
   usage?: PiUsage;
   /** Aggregated allowance spend in USD stated across the session branch (absent is unknown). */
   allowanceUsd?: number;
+  /** True when every assistant message stated complete input+output totals. */
+  tokenComplete?: boolean;
+  /** True when every assistant message stated a valid allowance. */
+  allowanceComplete?: boolean;
 }
 
 /** Normalize response headers to a lowercase-name record. */
@@ -755,6 +763,8 @@ export function buildPiProviderOutcome(
   const telemetry = collectPiSessionTelemetry(branch);
   if (telemetry.usage !== undefined) outcome.usage = telemetry.usage;
   if (telemetry.allowanceUsd !== undefined) outcome.allowanceUsd = telemetry.allowanceUsd;
+  if (telemetry.tokenComplete !== undefined) outcome.tokenComplete = telemetry.tokenComplete;
+  if (telemetry.allowanceComplete !== undefined) outcome.allowanceComplete = telemetry.allowanceComplete;
   return outcome;
 }
 

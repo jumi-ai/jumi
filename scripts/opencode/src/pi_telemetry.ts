@@ -162,13 +162,17 @@ function allowanceFromCandidateObject(obj: Record<string, unknown>): number | un
  * session branch. Each message is counted exactly once (top-level cells win
  * within a message; nested `opencode`/`tokens`/`usage` only fill gaps), and
  * messages are summed across the trial so multi-turn work is priced once per
- * request. Returns `usage` only when at least one token cell was stated and
- * `allowanceUsd` only when at least one allowance figure was stated; missing
- * or incomplete telemetry stays absent (unknown), never zero.
+ * request. Returns `usage` with known totals (partial sums kept for
+ * telemetry) and `allowanceUsd` only when every assistant message stated a
+ * valid allowance (explicit zero counts); a missing final usage event, an
+ * invalid value, or an unresolved request leaves allowance unknown. Missing
+ * telemetry stays absent (unknown), never zero.
  */
 export function collectPiSessionTelemetry(branch: readonly unknown[]): {
   usage?: PiUsage;
   allowanceUsd?: number;
+  tokenComplete?: boolean;
+  allowanceComplete?: boolean;
 } {
   let input = 0;
   let cached = 0;
@@ -181,11 +185,15 @@ export function collectPiSessionTelemetry(branch: readonly unknown[]): {
   let seenCacheWrite = false;
   let seenReasoning = false;
   let allowance = 0;
-  let seenAllowance = false;
+  let assistantMessages = 0;
+  let messagesWithAllowance = 0;
+  let messagesWithCompleteTokens = 0;
   for (const entry of branch) {
     if (!entry || typeof entry !== "object") continue;
     const record = entry as { type?: unknown; message?: unknown; usage?: unknown };
     const message = (record.message ?? null) as Record<string, unknown> | null;
+    const isAssistantMessage = record.type === "message" && message?.role === "assistant";
+    if (isAssistantMessage) assistantMessages += 1;
     // One usage object per entry: providers may stage the same spend at
     // both the entry and message levels, so summing both would price one
     // message twice. Merge both levels into a single per-entry view (entry
@@ -242,12 +250,18 @@ export function collectPiSessionTelemetry(branch: readonly unknown[]): {
         allowanceFromCandidateObject(primary) ??
         (secondary !== undefined ? allowanceFromCandidateObject(secondary) : undefined);
       if (allowanceFound !== undefined) {
-        seenAllowance = true;
+        messagesWithAllowance += 1;
         allowance += allowanceFound;
       }
+      if (cells.input !== undefined && cells.output !== undefined) messagesWithCompleteTokens += 1;
+      // A message whose usage envelope exists but states no allowance
+      // leaves the trial unknown: do not count it as complete.
+    } else if (isAssistantMessage) {
+      // An assistant message with no usage envelope at all (missing final
+      // usage event / unresolved request) leaves allowance unknown.
     }
   }
-  const out: { usage?: PiUsage; allowanceUsd?: number } = {};
+  const out: { usage?: PiUsage; allowanceUsd?: number; tokenComplete?: boolean; allowanceComplete?: boolean } = {};
   if (seenInput || seenCached || seenOutput || seenCacheWrite || seenReasoning) {
     // `PiUsage` requires input+output, but a single stated cell is still
     // measurable for the conservative token estimate: keep whatever was
@@ -266,7 +280,12 @@ export function collectPiSessionTelemetry(branch: readonly unknown[]): {
     // stated cell. If somehow no cell survived, leave usage absent.
     if (Object.keys(usage).length > 0) out.usage = usage as PiUsage;
   }
-  if (seenAllowance) out.allowanceUsd = allowance;
+  // Allowance is measurable only when every assistant message stated a
+  // valid figure (explicit zero counts). A missing final usage event, an
+  // invalid value, or an unresolved request leaves allowance unknown.
+  if (assistantMessages > 0 && messagesWithAllowance === assistantMessages) out.allowanceUsd = allowance;
+  out.allowanceComplete = assistantMessages > 0 && messagesWithAllowance === assistantMessages;
+  out.tokenComplete = assistantMessages > 0 && messagesWithCompleteTokens === assistantMessages;
   return out;
 }
 
@@ -274,9 +293,13 @@ export function collectPiSessionTelemetry(branch: readonly unknown[]): {
 export function piTelemetryFieldsForOutcome(outcome: PiProviderOutcome | null | undefined): {
   usage?: PiUsage;
   allowanceUsd?: number;
+  tokenComplete?: boolean;
+  allowanceComplete?: boolean;
 } {
-  const out: { usage?: PiUsage; allowanceUsd?: number } = {};
+  const out: { usage?: PiUsage; allowanceUsd?: number; tokenComplete?: boolean; allowanceComplete?: boolean } = {};
   if (outcome?.usage !== undefined) out.usage = outcome.usage;
   if (outcome?.allowanceUsd !== undefined) out.allowanceUsd = outcome.allowanceUsd;
+  if (outcome?.tokenComplete !== undefined) out.tokenComplete = outcome.tokenComplete;
+  if (outcome?.allowanceComplete !== undefined) out.allowanceComplete = outcome.allowanceComplete;
   return out;
 }

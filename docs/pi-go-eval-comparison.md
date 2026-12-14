@@ -22,22 +22,48 @@ its session id and thinking level.
 
 ## Reproducible run (same worker case plus both review halves)
 
-Separate local outputs, one shared spend file:
+One profile at a time, serially. Use a fresh private directory per profile,
+separate outputs per role, and a spend file initialized once to zero for that
+profile. Use one runner slot, one explicit Pi route, and `--trials 3` on
+both commands. Run `done-while-ci-pending` then both `adult-boundary`
+halves. Pass the same positive `--budget-usd` and spend file to both roles
+of that profile. The proposed USD 1 threshold applies only with operator
+approval and disabled paid overage.
+
+Verify the catalog first: Spark and Flash share `go-pool`, Ember uses
+`go-ember-free` (exact tuples, `go-subscription`, `env:OPENCODE_API_KEY`,
+`https://opencode.ai/inference/go`, `["public"]`, explicit `FORGE=github`).
+Start the review only after a successful worker and valid handoff state.
+Missing state, a failed command, or an interruption ends the sequence.
+Retain the private files and do not reset or rerun that comparison. Read
+the rows and cumulative subtotal to identify attempted cases, skips, and
+any one-trial overshoot (a started trial may cross the cap; at or above
+the cap later trials record `budget-exhausted`; unknown spend keeps its
+row, stops further inference, and exits nonzero with
+`budget-unmeasurable`).
 
 ```sh
-export FORGE=github
-export OPENCODE_API_KEY='<go-key>'
-export JUMI_PI_PROFILES_FILE=/tmp/pi-profiles.json
-export JUMI_PI_ALLOWED_ROUTES=pi-go-spark,pi-go-flash,pi-go-ember
+PROFILE=pi-go-spark # or pi-go-flash or pi-go-ember, one at a time
+PRIVATE_DIR="/tmp/pi-eval-$PROFILE" # fresh private directory
+mkdir -p "$PRIVATE_DIR"
+printf '0\n' > "$PRIVATE_DIR/spend.txt" # initialized once to zero per profile
 
-for route in pi-go-spark pi-go-flash pi-go-ember; do
-  bun run src/worker_eval.ts --harness pi --pi-route "$route" \
-    --fixture done-while-ci-pending --out "/tmp/eval-worker-$route" \
-    --spend-file /tmp/eval-spend.txt
-  bun run src/review_eval.ts --harness pi --pi-route "$route" \
-    --fixture adult-boundary --out "/tmp/eval-review-$route" \
-    --spend-file /tmp/eval-spend.txt
-done
+export FORGE=github
+# Fake credentials in tests; operator Go key only for the private run.
+# Reject unexpected destinations locally (allowlist is the route endpoint).
+export OPENCODE_API_KEY='<go-key>'
+export JUMI_PI_PROFILES_FILE="$PRIVATE_DIR/profiles.json"
+export JUMI_PI_ALLOWED_ROUTES="$PROFILE"
+
+# One runner slot, one explicit Pi route, --trials 3 on both commands.
+bun run src/worker_eval.ts --harness pi --pi-route "$PROFILE" \
+  --fixture done-while-ci-pending --trials 3 --out "$PRIVATE_DIR/worker" \
+  --budget-usd 1 --spend-file "$PRIVATE_DIR/spend.txt"
+# Start review only after a successful worker and valid handoff state;
+# missing state, a failed command, or an interruption ends the sequence.
+bun run src/review_eval.ts --harness pi --pi-route "$PROFILE" \
+  --fixture adult-boundary --trials 3 --out "$PRIVATE_DIR/review" \
+  --budget-usd 1 --spend-file "$PRIVATE_DIR/spend.txt"
 ```
 
 Each record reports route, provider/model, effort, payer, trial, verdict,
