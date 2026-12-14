@@ -935,6 +935,11 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
         ...(piExactRecord ? { record: piExactRecord } : { record }),
         piAttempt: hop.stamp,
       });
+      const piReviewRowId = (() => {
+        const raw = opts.jobId != null ? String(opts.jobId) : "";
+        const match = /^(?:row-)?(\d+)$/.exec(raw.trim());
+        return match?.[1] ? match[1] : undefined;
+      })();
       const published = await publishReviewResult({
         api: opts.api,
         owner: opts.owner,
@@ -975,6 +980,7 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
         // Pi Gitea idempotency: an ambiguous review POST must not fall back
         // to a sticky comment; recovery finishes only missing effects.
         strictReviewFallback: true,
+        ...(piReviewRowId != null ? { reviewRowId: piReviewRowId } : {}),
         logger: log,
       });
       return published;
