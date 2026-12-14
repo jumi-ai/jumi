@@ -1,7 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { decideFollowUpCiHold } from "../src/followup_ci_hold.ts";
+import {
+  decideFollowUpCiHold,
+  FOLLOWUP_CI_HOLD_FALLBACK_MS,
+  findFollowUpCiHold,
+  followUpHoldKey,
+  insertFollowUpCiHoldIfMissing,
+} from "../src/followup_ci_hold.ts";
 import { enqueueWorkflowFollowUpsWithHold, recoverFollowUpCiHolds } from "../src/followup_ci_hold_router.ts";
 import { QueueUnavailableError } from "../src/sql_client.ts";
 import type { IssueJob } from "../src/types.ts";
@@ -230,19 +236,92 @@ describe("worker harness selection", () => {
   test("recovery uses the same worker selection", async () => {
     await withWorkspace(async (dir) => {
       const templatePath = join(dir, "job.json");
+      const liveApi = () => ({
+        getPR: async (owner: string, repo: string, _prNumber: number) => openPr(owner, repo),
+        getIssue: async () => ({ state: "open" }),
+        getRepo: async (_owner: string, _repo: string) => ({ default_branch: "main" }),
+        getRepoFile: async () => ({ found: false }),
+        listIssueComments: async () => [],
+        listPullReviews: async () => [],
+        listPullReviewComments: async () => [],
+        getCollaboratorPermission: async () => ({ permission: "write", role_name: "write" }),
+        listCommitStatuses: async () => [],
+        listCheckRuns: async () => [{ id: 1, context: "build", state: "pending" }],
+        listActionJobs: async () => [],
+        getBranch: async () => ({ protected: false }),
+        listPullCommits: async () => [],
+        getPRFiles: async () => [],
+      });
+      const seedHold = async (holdStore: object) => {
+        const holdKey = followUpHoldKey("o", "r", 100, HEAD);
+        await insertFollowUpCiHoldIfMissing(holdStore, {
+          jobKey: holdKey,
+          owner: "o",
+          repo: "r",
+          prNumber: 100,
+          issueNumber: 12,
+          headSha: HEAD,
+          delivery: "followup-live-1",
+          generation: 0,
+          firstSeenMs: NOW - 60_000,
+          waitUntilMs: NOW - 1_000,
+        });
+        return holdKey;
+      };
+      // Pi worker template wins over a legacy router fallback: still pending rearms.
       await writeFile(templatePath, JSON.stringify(piTemplate()), "utf8");
       await withEnv({ [WORKER_JOB_TEMPLATE_FILE_ENV]: templatePath }, async () => {
+        const holdStore: Record<string, unknown> = {};
+        const holdKey = await seedHold(holdStore);
+        const enqueued: IssueJob[] = [];
         const summary = await recoverFollowUpCiHolds({
-          holdStore: {},
-          workerQueue: { enqueue: () => ({ key: "k", queued: true }) },
-          api: { getPR: async () => undefined } as never,
+          holdStore: holdStore as object,
+          workerQueue: {
+            enqueue: (job: IssueJob) => {
+              enqueued.push(job);
+              return { key: "k", queued: true };
+            },
+          },
+          api: liveApi() as never,
           logger: () => undefined,
-          home: "/tmp",
+          home: "/tmp/jumi-hold-recover-pi-template",
           botUsername: "jumi[bot]",
           forgeKind: "github",
           harnessMode: "legacy",
+          defaultBranch: "main",
+          nowMs: NOW,
         });
-        expect(summary).toEqual({ checked: 0, released: 0, rearmed: 0, dropped: 0 });
+        expect(summary).toEqual({ checked: 1, released: 0, rearmed: 1, dropped: 0 });
+        expect(enqueued.length).toBe(0);
+        const retained = await findFollowUpCiHold(holdStore, holdKey);
+        expect(retained?.waitUntilMs).toBe(NOW + FOLLOWUP_CI_HOLD_FALLBACK_MS);
+      });
+      // Legacy worker template wins over a pi router fallback: ordinary release.
+      await writeFile(templatePath, JSON.stringify(legacyTemplate()), "utf8");
+      await withEnv({ [WORKER_JOB_TEMPLATE_FILE_ENV]: templatePath }, async () => {
+        const holdStore: Record<string, unknown> = {};
+        const holdKey = await seedHold(holdStore);
+        const enqueued: IssueJob[] = [];
+        const summary = await recoverFollowUpCiHolds({
+          holdStore: holdStore as object,
+          workerQueue: {
+            enqueue: (job: IssueJob) => {
+              enqueued.push(job);
+              return { key: "k", queued: true };
+            },
+          },
+          api: liveApi() as never,
+          logger: () => undefined,
+          home: "/tmp/jumi-hold-recover-legacy-template",
+          botUsername: "jumi[bot]",
+          forgeKind: "github",
+          harnessMode: "pi",
+          defaultBranch: "main",
+          nowMs: NOW,
+        });
+        expect(summary).toEqual({ checked: 1, released: 1, rearmed: 0, dropped: 0 });
+        expect(enqueued.length).toBe(1);
+        expect(await findFollowUpCiHold(holdStore, holdKey)).toBeUndefined();
       });
     });
   });
