@@ -32,6 +32,7 @@ import {
   pullWaitClearJobsToEnqueue,
   shouldEnqueueIssue,
 } from "./issue_webhook.ts";
+import { buildLockReleaseSweep, enqueueJobListWithReplay, enrichLockReleaseJobs } from "./lock_release_ingress.ts";
 import { isReleaseCandidateSkipReason, tryReleaseMaintainerHold } from "./maintainer_hold_release.ts";
 import { normalizeBlankTrustedSenders, withIssueAuthorPermission } from "./permissions.ts";
 import { parsePushPayload, shouldEnqueuePushConflicts } from "./push_webhook.ts";
@@ -429,28 +430,7 @@ async function enqueueJobList(
   logger: (message: string) => void,
   sits?: RouterSitStore
 ): Promise<Response> {
-  if (jobs.length === 1) {
-    const job = jobs[0];
-    if (!job) return skipped("no waiting issues to wake", logger);
-    const result: EnqueueResult = await queue.enqueue(job);
-    logger(enqueueLogLine(result, result.key, job.delivery));
-    if (result.queued && sits) {
-      const cleared = await clearSitForEnqueue(sits, job.owner, job.repo, job.issueNumber, logger);
-      if (cleared) return cleared;
-    }
-    return json(202, result);
-  }
-  const keys: string[] = [];
-  for (const job of jobs) {
-    const result: EnqueueResult = await queue.enqueue(job);
-    keys.push(result.key);
-    logger(enqueueLogLine(result, result.key, job.delivery));
-    if (result.queued && sits) {
-      const cleared = await clearSitForEnqueue(sits, job.owner, job.repo, job.issueNumber, logger);
-      if (cleared) return cleared;
-    }
-  }
-  return json(202, { queued: true, keys });
+  return enqueueJobListWithReplay(jobs, queue, logger, sits);
 }
 
 async function wakeJobsFromPull(
@@ -461,13 +441,27 @@ async function wakeJobsFromPull(
   logger?: (message: string) => void
 ): Promise<IssueJob[]> {
   if (!deps.api) return [];
-  const partials = await pullWaitClearJobsToEnqueue(payload, policy, deps.api, logger);
-  const receivedAt = new Date().toISOString();
-  const jobs: IssueJob[] = [];
-  for (const partial of partials) {
-    jobs.push({ ...(await withIssueAuthorPermission(partial, deps.api)), delivery, receivedAt });
+  const forgeKind = (policy as { forgeKind?: string }).forgeKind ?? "gitea";
+  if (forgeKind === "github") {
+    const partials = await pullWaitClearJobsToEnqueue(payload, policy, deps.api, logger);
+    const receivedAt = new Date().toISOString();
+    const jobs: IssueJob[] = [];
+    for (const partial of partials) {
+      jobs.push({ ...(await withIssueAuthorPermission(partial, deps.api)), delivery, receivedAt });
+    }
+    return jobs;
   }
-  return jobs;
+  const { sweep, permissionCache } = buildLockReleaseSweep(delivery, deps);
+  const hasStrict =
+    sweep.findImplementTerminal != null ||
+    sweep.findInflightImplement != null ||
+    sweep.listIssueDependencies != null ||
+    sweep.getCollaboratorPermission != null;
+  const partials = hasStrict
+    ? await pullWaitClearJobsToEnqueue(payload, policy, deps.api, logger, sweep)
+    : await pullWaitClearJobsToEnqueue(payload, policy, deps.api, logger);
+  const receivedAt = new Date().toISOString();
+  return enrichLockReleaseJobs(partials, delivery, receivedAt, deps.api, permissionCache);
 }
 
 export async function cancelLedgerWorkerJobs(opts: {
