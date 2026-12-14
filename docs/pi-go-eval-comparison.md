@@ -32,7 +32,8 @@ export JUMI_PI_ALLOWED_ROUTES=pi-go-spark,pi-go-flash,pi-go-ember
 
 for route in pi-go-spark pi-go-flash pi-go-ember; do
   bun run src/worker_eval.ts --harness pi --pi-route "$route" \
-    --fixture done-while-ci-pending --out "/tmp/eval-worker-$route"
+    --fixture done-while-ci-pending --out "/tmp/eval-worker-$route" \
+    --spend-file /tmp/eval-spend.txt
   bun run src/review_eval.ts --harness pi --pi-route "$route" \
     --fixture adult-boundary --out "/tmp/eval-review-$route" \
     --spend-file /tmp/eval-spend.txt
