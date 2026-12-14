@@ -152,6 +152,15 @@ function prString(value: unknown): string {
   return typeof value === "string" ? value : "";
 }
 
+/** One matcher for every same-issue-or-PR gate in this file. */
+function isSameIssueOrPr(
+  entry: { issueNumber: number | null; prNumber: number },
+  issueNumber: number,
+  prNumber: number
+): boolean {
+  return entry.issueNumber === issueNumber || entry.prNumber === prNumber;
+}
+
 /**
  * Gate one failed abort row before spending a worker slot. Only live GitHub
  * reads decide: closure/merge/head-change, lost eligibility, green or fully
@@ -267,7 +276,7 @@ export async function checkPiFollowupAbortGates(deps: AbortRetryGateDeps): Promi
         entry.id !== fresh.id &&
         entry.owner === owner &&
         entry.repo === repo &&
-        (entry.issueNumber === issueNumber || entry.prNumber === prNumber) &&
+        isSameIssueOrPr(entry, issueNumber, prNumber) &&
         (entry.kind === "follow-up" || entry.kind === "implement" || entry.kind === "conflict") &&
         (entry.state === "queued" || entry.state === "leased")
     );
@@ -421,7 +430,7 @@ async function suppressOwnerlessMutex(
       (entry) =>
         entry.owner === owner &&
         entry.repo === repo &&
-        (entry.issueNumber === issueNumber || entry.prNumber === prNumber) &&
+        isSameIssueOrPr(entry, issueNumber, prNumber) &&
         (entry.state === "queued" || entry.state === "leased")
     );
     if (live) return;
@@ -537,6 +546,33 @@ export async function recoverPiFollowupAbortsOnTick(deps: AbortRetryTickDeps): P
         const existing = await deps.store.sits.get(candidate.owner, candidate.repo, issueNumber).catch(() => undefined);
         if (!existing) {
           await deps.store.sits.remember(candidate.owner, candidate.repo, issueNumber, PI_FOLLOWUP_ABORT_EXHAUSTED_SIT);
+        } else if (existing.reason === PI_FOLLOWUP_ABORT_MUTEX_SIT) {
+          // A surviving mutex would hide exhaustion behind the old sit, so
+          // overwrite a demonstrably ownerless mutex with the terminal
+          // result. An owned mutex (a live holder for this issue/PR) or an
+          // unreadable ledger keeps the mutex; non-mutex sits are preserved.
+          let live = false;
+          try {
+            const inflight = await deps.store.listInflight(200);
+            live = inflight.some(
+              (entry) =>
+                entry.owner === candidate.owner &&
+                entry.repo === candidate.repo &&
+                isSameIssueOrPr(entry, issueNumber, candidate.prNumber) &&
+                (entry.state === "queued" || entry.state === "leased")
+            );
+          } catch (err) {
+            log(`pi-abort-retry exhaustion mutex read failed row ${candidate.id}: ${errorMessage(err)}`);
+            live = true;
+          }
+          if (!live) {
+            await deps.store.sits.remember(
+              candidate.owner,
+              candidate.repo,
+              issueNumber,
+              PI_FOLLOWUP_ABORT_EXHAUSTED_SIT
+            );
+          }
         }
       } catch (err) {
         log(`pi-abort-retry exhaustion sit failed row ${candidate.id}: ${errorMessage(err)}`);

@@ -402,4 +402,41 @@ describe("transient faults and exhaustion", () => {
     });
     expect(third.queued).toBe(0);
   });
+
+  test("a surviving ownerless mutex still shows exhaustion on the second abort", async () => {
+    const store = new MemoryReviewJobStore();
+    (store as unknown as { rows: ReviewJobRecord[] }).rows.push(baseFailedRow({ id: 1 }));
+    (store as unknown as { rows: ReviewJobRecord[] }).rows.push(baseFailedRow({ id: 2 }));
+    await store.sits.remember("o", "r", 7, "repo-mutex");
+    const exhausted = await recoverPiFollowupAbortsOnTick({
+      store: store as never,
+      api: redForge(HEAD) as never,
+      policy: policy(),
+      logger: () => undefined,
+      nowMs: Date.now(),
+    });
+    expect(exhausted.exhausted).toBeGreaterThanOrEqual(1);
+    expect(exhausted.queued).toBe(0);
+    expect(await store.sits.get("o", "r", 7)).toMatchObject({ reason: "terminal-result" });
+  });
+
+  test("an owned mutex survives exhaustion", async () => {
+    const store = new MemoryReviewJobStore();
+    (store as unknown as { rows: ReviewJobRecord[] }).rows.push(baseFailedRow({ id: 1 }));
+    (store as unknown as { rows: ReviewJobRecord[] }).rows.push(baseFailedRow({ id: 2 }));
+    (store as unknown as { rows: ReviewJobRecord[] }).rows.push({
+      ...baseFailedRow({ id: 3, state: "queued", error: null, delivery: "review-1", issueNumber: 1284 }),
+      kind: "review",
+    } as unknown as ReviewJobRecord);
+    await store.sits.remember("o", "r", 7, "repo-mutex");
+    const exhausted = await recoverPiFollowupAbortsOnTick({
+      store: store as never,
+      api: redForge(HEAD) as never,
+      policy: policy(),
+      logger: () => undefined,
+      nowMs: Date.now(),
+    });
+    expect(exhausted.exhausted).toBeGreaterThanOrEqual(1);
+    expect(await store.sits.get("o", "r", 7)).toMatchObject({ reason: "repo-mutex" });
+  });
 });
