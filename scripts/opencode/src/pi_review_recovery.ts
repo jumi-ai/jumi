@@ -32,6 +32,7 @@
  *   stay on the forge.
  */
 
+import { piRecoveryEffectiveDescription, piRecoveryTruncatedDescription } from "./pi_recovery_expected.ts";
 import type { Check, Comment, PullReview } from "./ports.ts";
 import type { ReviewApi } from "./review.ts";
 import { CHECK_CONTEXT as REVIEW_CHECK_CONTEXT } from "./review.ts";
@@ -54,6 +55,8 @@ function loginEquals(a: string | undefined, b: string | undefined): boolean {
 }
 
 const REVIEWED_COMMIT_RE = /Reviewed commit:\s*`([0-9a-fA-F]{7,40})`/;
+const ROW_MARKER_RE = /<!--\s*jumi-review-row:\s*([^\s>]+)\s*-->/;
+const _ROW_TARGET_RE = /#jumi-review-row-([^\s#&]+)\s*$/;
 const CHECK_STATE_RE = /<!--\s*jumi-check:\s*(success|failure)(?:\s*;\s*(?:(?!-->).)*?)?\s*-->/i;
 
 function reviewedHeadOf(body: string): string | undefined {
@@ -67,7 +70,7 @@ function checkStateOf(body: string): "success" | "failure" | undefined {
   return match[1]?.toLowerCase() === "success" ? "success" : "failure";
 }
 
-function checkReasonOf(body: string): string | undefined {
+function _checkReasonOf(body: string): string | undefined {
   const match = /<!--\s*jumi-check:\s*(?:success|failure)\s*;\s*((?:(?!-->).)*?)\s*-->/i.exec(body);
   if (!match) return undefined;
   return (match[1] ?? "").trim() || undefined;
@@ -180,8 +183,11 @@ function verdictBodyMatches(opts: {
   login: string | undefined;
   runner: string | null | undefined;
   expectedState: "success" | "failure" | undefined;
+  rowId: number | string;
 }): boolean {
   if (!opts.body.includes(opts.marker)) return false;
+  const rowMatch = ROW_MARKER_RE.exec(opts.body);
+  if (!rowMatch || rowMatch[1] !== String(opts.rowId)) return false;
   const head = reviewedHeadOf(opts.body);
   if (!head || head !== opts.headSha) return false;
   if (!loginEquals(opts.login, opts.botUsername)) return false;
@@ -223,6 +229,7 @@ async function findPiRecoveryVerdict(opts: {
   botUsername: string;
   runner: string | null | undefined;
   expectedState: "success" | "failure" | undefined;
+  rowId: number | string;
 }): Promise<{ kind: "review" | "comment"; id: number } | undefined> {
   const marker = markerFor(opts.owner, opts.repo, opts.prNumber);
   let reviews: PullReview[] | undefined;
@@ -251,6 +258,7 @@ async function findPiRecoveryVerdict(opts: {
         login: review.user?.login,
         runner: opts.runner,
         expectedState: opts.expectedState,
+        rowId: opts.rowId,
       })
     ) {
       return { kind: "review", id: review.id };
@@ -268,6 +276,7 @@ async function findPiRecoveryVerdict(opts: {
         login: comment.user?.login,
         runner: opts.runner,
         expectedState: opts.expectedState,
+        rowId: opts.rowId,
       })
     ) {
       return { kind: "comment", id: comment.id };
@@ -292,6 +301,7 @@ async function findPiRecoveryStatus(opts: {
   headSha: string;
   expectedState: "success" | "failure" | undefined;
   expectedReason: string | undefined;
+  rowId: number | string;
 }): Promise<Check | undefined> {
   let statuses: Check[] | undefined;
   try {
@@ -301,9 +311,8 @@ async function findPiRecoveryStatus(opts: {
   }
   const mine = (statuses ?? []).filter((status) => (status.context ?? "") === PI_RECOVERY_STATUS_CONTEXT);
   if (mine.length === 0) return undefined;
-  // Prefer an exact state+description match; fall back to state-only when the
-  // saved trailer carries no reason. Pending never matches a terminal
-  // expectation, and the running placeholder never matches a final reason.
+  const wantRow = `#jumi-review-row-${String(opts.rowId)}`;
+  const wantDescription = opts.expectedReason;
   for (const status of mine) {
     const state = (status.state ?? status.status ?? "") as string;
     if (!state) continue;
@@ -311,22 +320,40 @@ async function findPiRecoveryStatus(opts: {
     if (state === "pending") continue;
     const description = (status.description ?? "").trim();
     if (description === RUNNING_STATUS_DESCRIPTION) continue;
-    if (opts.expectedReason) {
-      if (description !== opts.expectedReason) continue;
-    }
+    const target = (status.target_url ?? "").trim();
+    if (!target.includes(wantRow)) continue;
+    if (wantDescription === undefined) continue;
+    if (description !== wantDescription) continue;
     return status;
   }
   return undefined;
 }
 
-/** Expected terminal state/reason parsed from the durable markdown trailer. */
-function piRecoveryExpectedFromMarkdown(markdown: string): {
-  state: "success" | "failure" | undefined;
-  reason: string | undefined;
-} {
-  const state = checkStateOf(markdown);
-  const reason = checkReasonOf(markdown);
-  return { state, reason };
+/** Single-file path for `L<n>:` findings; undefined keeps today's counting exactly. */
+async function singleFilePathForRecovery(
+  api: ReviewApi,
+  owner: string,
+  repo: string,
+  prNumber: number,
+  markdown: string
+): Promise<string | undefined> {
+  let needs = false;
+  for (const original of markdown.split(/\r?\n/)) {
+    const line = original.trim().replace(/^(?:[-*]|\d+\.)\s+/, "");
+    if (/^L\d+:\s+\S/.test(line)) {
+      needs = true;
+      break;
+    }
+  }
+  if (!needs) return undefined;
+  try {
+    const files = await api.getPRFiles(owner, repo, prNumber);
+    const names = [...new Set(files.map((file) => file.filename).filter((name) => typeof name === "string" && name))];
+    if (names.length === 1) return names[0];
+  } catch {
+    /* fail-open: count without the path */
+  }
+  return undefined;
 }
 
 /**
@@ -342,8 +369,18 @@ export async function readPiRecoveryAttribution(opts: {
   botUsername: string;
   runner: string | null | undefined;
   markdown: string;
+  rowId: number | string;
+  previousFindings?: readonly string[];
+  reviewRound?: number;
 }): Promise<PiRecoveryAttribution> {
-  const expected = piRecoveryExpectedFromMarkdown(opts.markdown);
+  const singleFilePath = await singleFilePathForRecovery(opts.api, opts.owner, opts.repo, opts.prNumber, opts.markdown);
+  const effective = piRecoveryEffectiveDescription({
+    markdown: opts.markdown,
+    ...(opts.previousFindings ? { previousFindings: opts.previousFindings } : {}),
+    ...(opts.reviewRound !== undefined ? { reviewRound: opts.reviewRound } : {}),
+    ...(singleFilePath ? { singleFilePath } : {}),
+  });
+  const expectedTruncated = piRecoveryTruncatedDescription(effective.reason);
   const verdict = await findPiRecoveryVerdict({
     api: opts.api,
     owner: opts.owner,
@@ -352,15 +389,17 @@ export async function readPiRecoveryAttribution(opts: {
     headSha: opts.headSha,
     botUsername: opts.botUsername,
     runner: opts.runner,
-    expectedState: expected.state,
+    expectedState: effective.state,
+    rowId: opts.rowId,
   });
   const status = await findPiRecoveryStatus({
     api: opts.api,
     owner: opts.owner,
     repo: opts.repo,
     headSha: opts.headSha,
-    expectedState: expected.state,
-    expectedReason: expected.reason,
+    expectedState: effective.state,
+    expectedReason: expectedTruncated,
+    rowId: opts.rowId,
   });
   const out: PiRecoveryAttribution = {};
   if (verdict) out.verdict = verdict;
