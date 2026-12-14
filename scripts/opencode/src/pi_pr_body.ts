@@ -16,6 +16,7 @@ import {
   PR_BODY_FENCE_START,
   PR_DESCRIPTION_FILE,
   type RemainingItem,
+  replaceJumiPrBodyRegion,
   seedPullRequestDescription,
   wrapJumiPrBody,
 } from "./implement.ts";
@@ -33,6 +34,35 @@ type PrBodyApi = IssueApi & {
 function neutralizePiMarkers(text: string): string {
   if (!text.includes(PR_BODY_FENCE_START) && !text.includes(PR_BODY_FENCE_END)) return text;
   return text.replaceAll(PR_BODY_FENCE_START, "").replaceAll(PR_BODY_FENCE_END, "");
+}
+
+/** Parent verification receipts are single `Verify: ...` lines from `formatVerifyNote`. */
+const PI_VERIFY_RECEIPT_RE = /^Verify:\s+(passed\b|failed\b|not run\b)/;
+
+/** Whether a single line is a parent verification receipt. */
+function isPiVerifyReceiptLine(line: string): boolean {
+  return PI_VERIFY_RECEIPT_RE.test(line.trim());
+}
+
+/**
+ * Strip parent receipt lines from worker prose. A copied seed line supplies
+ * no new result: only the fresh `verifyNote` passed alongside the prose
+ * ever becomes the owned receipt.
+ */
+function stripPiVerifyReceiptLines(text: string): string {
+  if (!text.includes("Verify:")) return text.trim();
+  const kept = text.split("\n").filter((line) => !isPiVerifyReceiptLine(line));
+  return kept
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+/** Trimmed fresh parent result, or undefined when absent. */
+function normalizePiVerifyNote(note: string | null | undefined): string | undefined {
+  if (note == null) return undefined;
+  const trimmed = note.trim();
+  return trimmed ? trimmed : undefined;
 }
 
 /**
@@ -102,17 +132,20 @@ export function buildPiFirstPrBody(opts: {
   runner: RunnerStamp;
   secrets?: readonly (string | undefined)[];
   closingKeyword?: string;
+  verifyNote?: string | null | undefined;
 }): string {
-  return wrapJumiPrBody(
-    buildPullRequestBody(
-      opts.issueNumber,
-      neutralizePiMarkers(opts.description),
-      opts.runner,
-      opts.secrets ?? [],
-      opts.closingKeyword,
-      opts.remaining
-    )
+  const prose = stripPiVerifyReceiptLines(neutralizePiMarkers(opts.description ?? ""));
+  const inner = buildPullRequestBody(
+    opts.issueNumber,
+    prose,
+    opts.runner,
+    opts.secrets ?? [],
+    opts.closingKeyword,
+    opts.remaining
   );
+  const note = normalizePiVerifyNote(opts.verifyNote);
+  if (!note) return wrapJumiPrBody(inner);
+  return wrapJumiPrBody(`${inner.trim()}\n\n${note}`);
 }
 
 /** Repo closing keyword for a Pi first-open (fail-open default Fixes; an owner-file lookup error rethrows). */
@@ -141,8 +174,13 @@ export async function loadPiImplementClosingKeyword(opts: {
 /**
  * Follow-up/conflict body refresh for Pi workers: `jumi_set_pr_body`
  * (tool-first, seed-guarded file fallback) through the shared legacy refresh
- * builder (refs policy, original-title marker, secret redaction). A missing
- * description or forge failure only logs and never fails a good code fix.
+ * builder (refs policy, original-title marker, secret redaction). The fresh
+ * parent verification result, when present, replaces the previous owned
+ * receipt inside the region (including when the worker supplied no prose);
+ * without a fresh result the rewritten prose omits the receipt. A copied
+ * seed line never becomes a result. With neither prose nor result the write
+ * is skipped. A missing description or forge failure only logs and never
+ * fails a good code fix.
  */
 export async function refreshPiWorkerPrBody(opts: {
   api: IssueApi;
@@ -156,11 +194,14 @@ export async function refreshPiWorkerPrBody(opts: {
   secrets?: readonly (string | undefined)[];
   closingKeyword?: string;
   fallbackHeadSha?: string;
+  verifyNote?: string | null | undefined;
   log: (message: string) => void;
 }): Promise<{ changed: boolean; headSha: string; prUpdatedAt?: string }> {
   const fallback = opts.fallbackHeadSha ?? "";
-  const description = neutralizePiMarkers(opts.description ?? "");
-  if (!description.replaceAll("\0", "").trim()) {
+  const prose = stripPiVerifyReceiptLines(neutralizePiMarkers(opts.description ?? ""));
+  const hasProse = Boolean(prose.replaceAll("\0", "").trim());
+  const freshNote = normalizePiVerifyNote(opts.verifyNote);
+  if (!hasProse && !freshNote) {
     opts.log("PR body not refreshed: empty description");
     return { changed: false, headSha: fallback };
   }
@@ -187,7 +228,7 @@ export async function refreshPiWorkerPrBody(opts: {
     };
     const { body } = buildRefreshedWorkerPrBody({
       issueNumber: opts.issueNumber,
-      description,
+      description: hasProse ? prose : "",
       liveBody,
       prNumber: opts.prNumber,
       runner: opts.runner,
@@ -195,11 +236,14 @@ export async function refreshPiWorkerPrBody(opts: {
       closingKeyword: opts.closingKeyword,
       remaining: opts.remaining,
     });
-    if (body === liveBody) {
+    const finalBody = freshNote
+      ? replaceJumiPrBodyRegion(body, `${(jumiPrBodyRegion(body) ?? body).trim()}\n\n${freshNote}`)
+      : body;
+    if (finalBody === liveBody) {
       opts.log("PR body not refreshed: identical text");
       return { changed: false, ...seen };
     }
-    const updated = await opts.api.updatePullRequestBody(opts.owner, opts.repo, opts.prNumber, body);
+    const updated = await opts.api.updatePullRequestBody(opts.owner, opts.repo, opts.prNumber, finalBody);
     if (updated == null) throw new Error("pull request update failed");
     return { changed: true, ...seen };
   } catch (err) {

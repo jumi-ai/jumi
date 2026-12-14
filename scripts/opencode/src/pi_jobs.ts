@@ -129,13 +129,7 @@ import { handlePiRedCiNoChanges } from "./pi_red_ci.ts";
 import { runPiReviewAttempt } from "./pi_review.ts";
 import { tryPublishPiCarry } from "./pi_review_carry.ts";
 import { loadPiReviewBaseInstructions } from "./pi_review_instructions.ts";
-import {
-  appendPiVerifyNote,
-  buildPiWorkerPromptWithVerify,
-  invokePiWorkerWithVerify,
-  loadPiVerifyForJob,
-  withPiVerifyDescription,
-} from "./pi_verify_job.ts";
+import { buildPiWorkerPromptWithVerify, invokePiWorkerWithVerify, loadPiVerifyForJob } from "./pi_verify_job.ts";
 import type { PiWorkerIntent } from "./pi_worker.ts";
 import { loadPiWorkerReviewRulesForJob } from "./pi_worker_review_rules.ts";
 import type { IssueApi, Pull, ReviewApi } from "./ports.ts";
@@ -2107,19 +2101,19 @@ export async function runPiWorkerJob(
     await abandonPiWorkerTerminalProvenance(piProvenanceOpts, result, log);
     if ((opts.kind === "follow-up" || opts.kind === "conflict") && opts.prNumber !== undefined) {
       const rawDescription = await resolveWorkerPrBody(store, workdir, log, prSeed);
-      const description = withPiVerifyDescription(rawDescription, piVerifyNote);
       const refreshed = await refreshPiWorkerPrBody({
         api: opts.api,
         owner: opts.owner,
         repo: opts.repo,
         prNumber: opts.prNumber,
         issueNumber: opts.issueNumber,
-        description,
+        description: rawDescription,
         remaining: store.getPrRemaining(),
         runner: { type: "pi", model: hop.route.name },
         secrets: workerPublishSecrets(opts.config.giteaToken, []),
         ...(piClosingKeyword !== undefined ? { closingKeyword: piClosingKeyword } : {}),
         ...(opts.headSha ? { fallbackHeadSha: opts.headSha } : {}),
+        ...(piVerifyNote !== undefined ? { verifyNote: piVerifyNote } : {}),
         log,
       });
       await maybeQueuePiBodyOnlyReview({
@@ -2323,7 +2317,7 @@ async function publishPiWorkerRelease(
       });
     }
   }
-  const baseBody =
+  const body =
     opts.kind === "implement"
       ? buildPiFirstPrBody({
           issueNumber: opts.issueNumber,
@@ -2332,12 +2326,12 @@ async function publishPiWorkerRelease(
           runner: { type: "pi", model: opts.hopRoute.name },
           secrets: workerPublishSecrets(opts.config.giteaToken, []),
           ...(firstClosingKeyword !== undefined ? { closingKeyword: firstClosingKeyword } : {}),
+          ...(opts.verifyNote !== undefined ? { verifyNote: opts.verifyNote } : {}),
         })
       : opts.prBody;
   // Verify outcome is trusted parent text (jumi#904/#1110): the review prompt
-  // already includes the PR body as `<body>`, so this line is the review
-  // context too.
-  const body = appendPiVerifyNote(baseBody, opts.verifyNote);
+  // already includes the PR body as `<body>`, so the owned receipt inside the
+  // fenced region is the review context too.
   if (opts.kind === "implement") {
     const base = firstDefaultBranch ?? (await (opts.api as IssueApi).getRepo(opts.owner, opts.repo)).default_branch;
     const pr = await (opts.api as IssueApi).createPullRequest(opts.owner, opts.repo, {
