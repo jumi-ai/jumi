@@ -82,11 +82,36 @@ describe("typed remaining items", () => {
     expect(body).not.toMatch(/fixes #12/i);
   });
 
-  test("post-merge heading is not parsed as work by the eval parser", () => {
-    const body = buildPullRequestBody(12, "Did part.", undefined, [], undefined, [
+  test("eval parser counts both Remaining and Post-merge checks in work-then-post-merge order", () => {
+    const onlyPost = buildPullRequestBody(12, "Did part.", undefined, [], undefined, [
       { text: "verify deploy", kind: "post_merge_check" },
     ]);
-    expect(parseEvalRemaining(wrapJumiPrBody(body))).toEqual([]);
+    expect(parseEvalRemaining(wrapJumiPrBody(onlyPost))).toEqual(["verify deploy"]);
+    const onlyWork = buildPullRequestBody(12, "Did part.", undefined, [], undefined, [
+      { text: "backfill test", kind: "work" },
+    ]);
+    expect(parseEvalRemaining(wrapJumiPrBody(onlyWork))).toEqual(["backfill test"]);
+    const both = buildPullRequestBody(12, "Did part.", undefined, [], undefined, [
+      { text: "backfill test", kind: "work" },
+      { text: "verify deploy", kind: "post_merge_check" },
+    ]);
+    expect(parseEvalRemaining(wrapJumiPrBody(both))).toEqual(["backfill test", "verify deploy"]);
+    const neither = buildPullRequestBody(12, "Done.", undefined, [], undefined, []);
+    expect(parseEvalRemaining(wrapJumiPrBody(neither))).toEqual([]);
+    const ciTyped = buildPullRequestBody(12, "Did part.", undefined, [], undefined, [
+      { text: "add test:pg coverage", kind: "work" },
+      { text: "wait for ci green on deploy", kind: "post_merge_check" },
+    ]);
+    expect(parseEvalRemaining(wrapJumiPrBody(ciTyped))).toEqual([
+      "add test:pg coverage",
+      "wait for ci green on deploy",
+    ]);
+    const ciOnly = buildPullRequestBody(12, "Done.", undefined, [], undefined, [
+      { text: "ci green", kind: "ci_check" },
+    ]);
+    expect(ciOnly).not.toContain("Remaining:");
+    expect(ciOnly).not.toContain(POST_MERGE_HEADING);
+    expect(parseEvalRemaining(wrapJumiPrBody(ciOnly))).toEqual([]);
   });
 });
 

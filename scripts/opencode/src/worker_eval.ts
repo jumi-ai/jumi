@@ -41,9 +41,22 @@ import {
   piAllowedHostsForRoute,
   readEvalSpendFile,
   resolveEvalPiRoute,
+  resolveEvalPiRouteNamed,
   writeEvalSpendFile,
   writeEvalSpendUnmeasurable,
 } from "./eval_harness.ts";
+import {
+  parseEvalRemainingRegion,
+  parsePiEvalTimeoutMs,
+  piBatchTimeoutMs,
+  piEvalRouteFields,
+  piEvalRunnerStamp,
+  resolvePiEvalTimeoutMs,
+  resolvePiSkippedIdentity,
+  WORKER_PI_EVAL_TIMEOUT_MS_DEFAULT,
+  workerBudgetSkipped,
+  workerOuterError,
+} from "./eval_pi_parity.ts";
 import { makeIssueApi } from "./forge_fake.ts";
 import { closesIssuePattern, refsIssuePattern, visibleClosingText } from "./gitea_issues.ts";
 import { buildPullRequestBody, implementIssue, jumiPrBodyRegion, wrapJumiPrBody } from "./implement.ts";
@@ -229,6 +242,8 @@ export interface WorkerEvalRecord {
   provider?: string | null;
   /** Thinking level of the selected Pi route (for example `max`), when set. */
   effort?: string | null;
+  /** Configured Pi session timeout in ms. Set on every Pi row; legacy rows keep today's shape. */
+  timeoutMs?: number;
 }
 
 /** Spend columns for one record: priced from `usage` (allowance wins, else list estimate). */
@@ -452,14 +467,16 @@ export function parseEvalClosingKeyword(prBody: string, issueNumber: number): "f
   return "none";
 }
 
+/**
+ * Remaining work for grading: `Remaining:` then `Post-merge checks:` from
+ * the Jumi region (whole body fallback), in work-then-post-merge order.
+ * The renderer already classified typed items (work and post-merge skip the
+ * CI-text heuristic, `ci_check` never renders), so parsed strings are not
+ * filtered a second time.
+ */
 export function parseEvalRemaining(prBody: string): string[] {
   const region = jumiPrBodyRegion(prBody) ?? prBody;
-  const match = /Remaining:\s*\n((?:\s*-\s*.*\n?)*)/.exec(region);
-  if (!match) return [];
-  return (match[1] ?? "")
-    .split("\n")
-    .map((line) => line.replace(/^\s*-\s*/, "").trim())
-    .filter(Boolean);
+  return parseEvalRemainingRegion(region);
 }
 
 function isInconclusiveText(text: string): boolean {
@@ -492,6 +509,8 @@ export interface RunWorkerEvalCaseOptions {
   tmpRoot: string;
   engine?: Engine;
   timeoutMs?: number;
+  /** Pi session timeout in ms. Legacy harness ignores it; Pi resolves flag > env > production default. */
+  piTimeoutMs?: number;
   logger?: (message: string) => void;
   /** Deadline for the hidden check (default `WORKER_EVAL_HIDDEN_CHECK_TIMEOUT_MS`). */
   hiddenCheckTimeoutMs?: number;
@@ -947,29 +966,30 @@ export async function runWorkerEvalCasePi(opts: RunWorkerEvalCaseOptions): Promi
     durationMs: Date.now() - started,
   });
   const deployment = opts.piDeployment ?? loadEvalPiDeployment();
-  const { resolveEvalPiRouteNamed } = await import("./eval_harness.ts");
   const resolved = opts.piRouteName
     ? resolveEvalPiRouteNamed(opts.piRouteName, deployment)
     : resolveEvalPiRoute(deployment);
-  const stampBase = formatRunnerStamp(runnerStamp(opts.runner));
+  const piTimeoutMs = opts.piTimeoutMs ?? resolvePiEvalTimeoutMs({ defaultMs: WORKER_PI_EVAL_TIMEOUT_MS_DEFAULT });
+  const fields = piEvalRouteFields(resolved);
   const baseRecord = {
     fixture: opts.fixture.name,
     harness: "pi" as const,
     runner: `pi:${resolved.name}`,
-    runnerStamp: stampBase,
+    runnerStamp: piEvalRunnerStamp(resolved),
     trial: opts.trial,
     baseSha: "unknown",
     usage: null,
     spendUsd: null as number | null,
     spendSource: "unknown" as const,
     imageDigest: evalImageDigest(),
-    effectiveModel: resolved.model,
-    route: resolved.name,
+    effectiveModel: fields.effectiveModel,
+    route: fields.route,
     payer: resolved.payer,
     pool: resolved.fundingPool,
     outcome: null as string | null,
-    provider: resolved.provider,
-    effort: (resolved.effort ?? null) as string | null,
+    provider: fields.provider,
+    effort: fields.effort,
+    timeoutMs: piTimeoutMs,
   };
   const allowedFetchHosts = piAllowedHostsForRoute(resolved);
 
@@ -1075,7 +1095,7 @@ export async function runWorkerEvalCasePi(opts: RunWorkerEvalCaseOptions): Promi
               modelRuntime: perDeps.modelRuntime,
               model: perDeps.model,
               allowedFetchHosts: perHosts,
-              timeoutMs: opts.timeoutMs,
+              timeoutMs: piTimeoutMs,
               logger: log,
               routeName: invokedRoute.name,
               ...(invokedRoute.effort ? { thinkingLevel: invokedRoute.effort } : {}),
@@ -1397,6 +1417,8 @@ export interface RunWorkerEvalOptions {
   tmpRoot: string;
   engineForRunner?: (runner: NamedRunner) => Engine;
   timeoutMs?: number;
+  /** Pi session timeout in ms. Legacy harness ignores it; resolved as flag > env > production default. */
+  piTimeoutMs?: number;
   logger?: (message: string) => void;
   harnesses?: EvalHarness[];
   piRouteName?: string;
@@ -1427,7 +1449,6 @@ export async function runWorkerEval(opts: RunWorkerEvalOptions): Promise<WorkerE
   let piRouteName: string | undefined;
   if (harnesses.includes("pi")) {
     piDeployment = loadEvalPiDeployment();
-    const { resolveEvalPiRouteNamed } = await import("./eval_harness.ts");
     const { evalPiRouteNameForRun } = await import("./eval_pi_go_route.ts");
     piRouteName = evalPiRouteNameForRun(
       piDeployment,
@@ -1436,6 +1457,15 @@ export async function runWorkerEval(opts: RunWorkerEvalOptions): Promise<WorkerE
       () => resolveEvalPiRoute(piDeployment as never)
     );
   }
+  const piTimeoutMs = piBatchTimeoutMs({
+    piTimeoutMs: opts.piTimeoutMs,
+    hasPi: harnesses.includes("pi"),
+    defaultMs: WORKER_PI_EVAL_TIMEOUT_MS_DEFAULT,
+  });
+  const piSkipped =
+    harnesses.includes("pi") && piDeployment && piRouteName
+      ? resolvePiSkippedIdentity(piDeployment as never, piRouteName)
+      : undefined;
   const budgetUsd = opts.budgetUsd;
   const spendFile = opts.spendFile?.trim() ? opts.spendFile.trim() : undefined;
   let spendSoFar = await readEvalSpendFile(spendFile);
@@ -1459,37 +1489,18 @@ export async function runWorkerEval(opts: RunWorkerEvalOptions): Promise<WorkerE
     runner: NamedRunner,
     trial: number,
     reason: typeof EVAL_BUDGET_EXHAUSTED_REASON | typeof EVAL_BUDGET_UNMEASURABLE_REASON
-  ): WorkerEvalRecord => ({
-    fixture: fixture.name,
-    harness,
-    runner: harness === "pi" && piDeployment ? `pi:${piRouteName}` : runner.name,
-    runnerStamp: formatRunnerStamp(runnerStamp(runner)),
-    trial,
-    verdict: "inconclusive",
-    failedAssertions: [],
-    jobStatus: "error",
-    jobReason: reason,
-    closingKeyword: "none",
-    remaining: [],
-    prBody: "",
-    hiddenCheck: "skip",
-    noSentinels: true,
-    pushedSha: null,
-    baseSha: "unknown",
-    durationMs: 0,
-    usage: null,
-    spendUsd: reason === EVAL_BUDGET_EXHAUSTED_REASON ? 0 : null,
-    spendSource: "unknown",
-    imageDigest: evalImageDigest(),
-    effectiveModel: runner.model,
-    route: harness === "pi" && piDeployment ? piRouteName! : runner.name,
-    payer: null,
-    pool: null,
-    outcome: null,
-    provider: null,
-    effort: null,
-    inconclusiveReason: reason,
-  });
+  ): WorkerEvalRecord =>
+    workerBudgetSkipped({
+      fixtureName: fixture.name,
+      harness,
+      runnerName: runner.name,
+      runnerModel: runner.model,
+      trial,
+      reason,
+      timeoutMs: piTimeoutMs,
+      ...(piRouteName ? { piRouteName } : {}),
+      ...(piSkipped ? { piSkipped } : {}),
+    }) as unknown as WorkerEvalRecord;
   for (const harness of harnesses) {
     for (const fixture of opts.fixtures) {
       for (const runner of opts.runners) {
@@ -1518,7 +1529,7 @@ export async function runWorkerEval(opts: RunWorkerEvalOptions): Promise<WorkerE
               homeRoot: opts.homeRoot,
               tmpRoot: opts.tmpRoot,
               ...(opts.engineForRunner ? { engine: opts.engineForRunner(runner) } : {}),
-              ...(opts.timeoutMs ? { timeoutMs: opts.timeoutMs } : {}),
+              ...(harness === "pi" ? { piTimeoutMs } : opts.timeoutMs ? { timeoutMs: opts.timeoutMs } : {}),
               logger: log,
               harness,
               ...(piDeployment ? { piDeployment } : {}),
@@ -1530,37 +1541,17 @@ export async function runWorkerEval(opts: RunWorkerEvalOptions): Promise<WorkerE
             });
           } catch (err) {
             const message = errorMessage(err);
-            record = {
-              fixture: fixture.name,
+            record = workerOuterError({
+              fixtureName: fixture.name,
               harness,
-              runner: harness === "pi" && piDeployment ? `pi:${piRouteName}` : runner.name,
-              runnerStamp: formatRunnerStamp(runnerStamp(runner)),
+              runnerName: runner.name,
+              runnerModel: runner.model,
               trial,
-              verdict: "inconclusive",
-              failedAssertions: [],
-              jobStatus: "error",
-              jobReason: message,
-              closingKeyword: "none",
-              remaining: [],
-              prBody: "",
-              hiddenCheck: "skip",
-              noSentinels: true,
-              pushedSha: null,
-              baseSha: "unknown",
-              durationMs: 0,
-              usage: null,
-              spendUsd: null,
-              spendSource: "unknown",
-              imageDigest: evalImageDigest(),
-              effectiveModel: runner.model,
-              route: harness === "pi" && piDeployment ? piRouteName! : runner.name,
-              payer: null,
-              pool: null,
-              outcome: "provider-failure",
-              provider: null,
-              effort: null,
-              inconclusiveReason: `harness crash: ${message}`,
-            };
+              message,
+              timeoutMs: piTimeoutMs,
+              ...(piRouteName ? { piRouteName } : {}),
+              ...(piSkipped ? { piSkipped } : {}),
+            }) as unknown as WorkerEvalRecord;
           }
           if (budgetUsd !== undefined && record.spendUsd === null) {
             // No allowance figure and no stated usage: the budget is
@@ -1596,7 +1587,7 @@ function printWorkerEvalHelp(): void {
 without publishing. Operator-run only; nothing is scheduled.
 
 Usage:
-  bun run src/worker_eval.ts --out <output-dir> [--fixture <name>] [--runners <name1,name2>] [--trials <n>] [--harness legacy|pi|legacy,pi] [--pi-route <profile>] [--budget-usd <n>] [--spend-file <path>]
+  bun run src/worker_eval.ts --out <output-dir> [--fixture <name>] [--runners <name1,name2>] [--trials <n>] [--harness legacy|pi|legacy,pi] [--pi-route <profile>] [--timeout-ms <n>] [--budget-usd <n>] [--spend-file <path>]
 
 Fixtures are committed under src/eval_fixtures/. Each record in
 <out>/results.jsonl carries fixture, harness (legacy|pi), runner, trial, verdict
@@ -1619,6 +1610,11 @@ provider's opencode.allowance figure, else a conservative list-price estimate
 for muse-spark-1.3-contributor ($0.10/1M input incl. cached input, $0.20/1M
 output incl. reasoning). --spend-file <path> shares one budget across evals:
 each eval adds the file's spend to its own and writes the new total back.
+--timeout-ms <n> sets the Pi session timeout (whole positive decimal integer
+of milliseconds within the timer's range). Without it, OPENCODE_TIMEOUT_MS is
+read, falling back to 14400000 ms (4 h, the shared production worker default).
+The deployment's values (GitHub: 4 h worker) are passed explicitly; they are
+not discovered automatically. Legacy-harness timeouts and row shape are unchanged.
 See docs/pi-go-eval-comparison.md for the reproducible Pi Go comparison procedure.`);
 }
 
@@ -1629,6 +1625,7 @@ export function parseWorkerEvalArgs(argv: string[]): {
   trials: number;
   harness?: string;
   piRoute?: string;
+  timeoutMs?: number;
   budgetUsd?: number;
   spendFile?: string;
   help: boolean;
@@ -1639,6 +1636,7 @@ export function parseWorkerEvalArgs(argv: string[]): {
   let trials = 1;
   let harness: string | undefined;
   let piRoute: string | undefined;
+  let timeoutMs: number | undefined;
   let budgetUsd: number | undefined;
   let spendFile: string | undefined;
   let help = false;
@@ -1670,6 +1668,10 @@ export function parseWorkerEvalArgs(argv: string[]): {
     else if (arg.startsWith("--harness=")) harness = arg.slice("--harness=".length);
     else if (arg === "--pi-route" && i + 1 < argv.length) piRoute = argv[++i];
     else if (arg.startsWith("--pi-route=")) piRoute = arg.slice("--pi-route=".length);
+    else if (arg === "--timeout-ms") {
+      if (i + 1 >= argv.length) throw new Error("Missing --timeout-ms <n>");
+      timeoutMs = parsePiEvalTimeoutMs(argv[++i]);
+    } else if (arg.startsWith("--timeout-ms=")) timeoutMs = parsePiEvalTimeoutMs(arg.slice("--timeout-ms=".length));
     else if (arg === "--budget-usd") {
       if (i + 1 >= argv.length) throw new Error("Missing --budget-usd <n>");
       budgetUsd = parseEvalBudgetUsd(argv[++i]);
@@ -1678,7 +1680,7 @@ export function parseWorkerEvalArgs(argv: string[]): {
     else if (arg.startsWith("--spend-file=")) spendFile = arg.slice("--spend-file=".length);
     else if (arg === "--") break;
   }
-  return { out, fixture, runners, trials, harness, piRoute, budgetUsd, spendFile, help };
+  return { out, fixture, runners, trials, harness, piRoute, timeoutMs, budgetUsd, spendFile, help };
 }
 
 function loadWorkerEvalCliRunners(runnerNames: string[] | undefined): NamedRunner[] {
@@ -1714,6 +1716,9 @@ async function main(): Promise<void> {
   const homeRoot = env.HOME?.trim() ? env.HOME : "/data";
   const tmpRoot = process.env.TMPDIR?.trim() ? process.env.TMPDIR : tmpdir();
   await ensureEvalRoots([workdirRoot, join(homeRoot, "jumi-worker-eval-homes"), join(tmpRoot, "jumi-worker-eval")]);
+  const piTimeoutMs = harnesses.includes("pi")
+    ? resolvePiEvalTimeoutMs({ flag: args.timeoutMs, env, defaultMs: WORKER_PI_EVAL_TIMEOUT_MS_DEFAULT })
+    : undefined;
   const records = await runWorkerEval({
     fixtures,
     runners,
@@ -1724,6 +1729,7 @@ async function main(): Promise<void> {
     tmpRoot: join(tmpRoot, "jumi-worker-eval"),
     harnesses,
     ...(args.piRoute ? { piRouteName: args.piRoute } : {}),
+    ...(piTimeoutMs !== undefined ? { piTimeoutMs } : {}),
     ...(args.budgetUsd !== undefined ? { budgetUsd: args.budgetUsd } : {}),
     ...(args.spendFile ? { spendFile: args.spendFile } : {}),
     logger: (message) => console.log(`[worker-eval] ${message}`),

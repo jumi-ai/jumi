@@ -25,6 +25,11 @@ function escapeRegExp(text: string): string {
 }
 
 function postMergeRe(): RegExp {
+  return piPostMergeSectionRe();
+}
+
+/** Production post-merge section matcher behind the handoff post-merge parser (reused by the worker eval via the section parsers). */
+function piPostMergeSectionRe(): RegExp {
   return new RegExp(`${escapeRegExp(POST_MERGE_HEADING)}\\s*\\n((?:\\s*-\\s*.*\\n?)*)`);
 }
 
@@ -49,13 +54,13 @@ function bulletItems(section: string | undefined): string[] {
     .filter(Boolean);
 }
 
-function parseHandoffRemaining(region: string): string[] {
+export function parseHandoffRemaining(region: string): string[] {
   const match = REMAINING_RE.exec(region);
   if (!match) return [];
   return bulletItems(match[1]);
 }
 
-function parseHandoffPostMerge(region: string): string[] {
+export function parseHandoffPostMerge(region: string): string[] {
   const match = postMergeRe().exec(region);
   if (!match) return [];
   return bulletItems(match[1]);
@@ -94,7 +99,7 @@ function buildPiMergeHandoffBody(opts: {
     lines.push("");
   }
   lines.push(`Can #${opts.issueNumber} close, or does it need a follow-up?`);
-  return lines.join("\n").trim() + "\n";
+  return `${lines.join("\n").trim()}\n`;
 }
 
 function labelHas(labels: Task["labels"], needle: string): boolean {
