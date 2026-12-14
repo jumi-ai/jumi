@@ -3,6 +3,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  EVAL_BUDGET_UNMEASURABLE_REASON,
   EVAL_SPEND_UNMEASURABLE_MARKER,
   evalListEstimateUsdFrom,
   evalSpendForRun,
@@ -13,6 +14,7 @@ import {
   writeEvalSpendFile,
   writeEvalSpendUnmeasurable,
 } from "../src/eval_harness.ts";
+import { tryLoopbackGoRoute } from "../src/eval_pi_go_route.ts";
 import { loadReviewEvalFixture, parseReviewEvalArgs, runReviewEval, runReviewEvalCase } from "../src/review_eval.ts";
 import { loadWorkerEvalFixture, parseWorkerEvalArgs, runWorkerEval, runWorkerEvalCase } from "../src/worker_eval.ts";
 import { withEnv } from "./harness/env.ts";
@@ -357,6 +359,73 @@ describe("pi go eval cli and routing", () => {
         }
         expect(requests).toBe(0);
       });
+      for (const key of ["flash", "ember"] as const) {
+        const def = key === "flash" ? flashDef() : emberDef();
+        const privatePath = join(dir, `${key}-private.json`);
+        await writeFile(privatePath, JSON.stringify({ [key]: { ...def, scopes: ["private"] } }));
+        await withEnv(
+          { JUMI_PI_PROFILES_FILE: privatePath, JUMI_PI_ALLOWED_ROUTES: key, FORGE: "github" },
+          async () => {
+            let requests = 0;
+            const prev = globalThis.fetch;
+            globalThis.fetch = (async (...a: Parameters<typeof fetch>) => {
+              requests += 1;
+              return prev(...a);
+            }) as typeof fetch;
+            try {
+              expect(() => loadEvalPiDeployment()).toThrow(/private scope/);
+            } finally {
+              globalThis.fetch = prev;
+            }
+            expect(requests).toBe(0);
+          }
+        );
+      }
+      const loopPrivate = join(dir, "loop-private.json");
+      await writeFile(
+        loopPrivate,
+        JSON.stringify({
+          flash: { ...flashDef("http://127.0.0.1:1"), endpoint: "http://127.0.0.1:1", scopes: ["private"] },
+        })
+      );
+      await withEnv(
+        { JUMI_PI_PROFILES_FILE: loopPrivate, JUMI_PI_ALLOWED_ROUTES: "flash", FORGE: "github" },
+        async () => {
+          let requests = 0;
+          const prev = globalThis.fetch;
+          globalThis.fetch = (async (...a: Parameters<typeof fetch>) => {
+            requests += 1;
+            return prev(...a);
+          }) as typeof fetch;
+          try {
+            expect(() => loadEvalPiDeployment()).toThrow();
+            const privateCatalog = {
+              flash: {
+                ...flashDef("http://127.0.0.1:1"),
+                endpoint: "http://127.0.0.1:1",
+                scopes: ["private"],
+              },
+            };
+            expect(() =>
+              resolveEvalPiRouteNamed("flash", { catalog: privateCatalog, allowlist: ["flash"] } as never, {
+                forge: "github",
+              })
+            ).toThrow();
+            expect(() =>
+              tryLoopbackGoRoute(
+                "flash",
+                privateCatalog as never,
+                ["flash"],
+                new Error("unknown endpoint http://127.0.0.1:1"),
+                "github"
+              )
+            ).toThrow();
+          } finally {
+            globalThis.fetch = prev;
+          }
+          expect(requests).toBe(0);
+        }
+      );
     } finally {
       await rm(dir, { recursive: true, force: true }).catch(() => undefined);
     }
@@ -763,4 +832,131 @@ describe("pi go eval offline for all three profiles", () => {
       }
     );
   }, 60000);
+
+  test("sequential processes stop after an inconclusive unmeasurable trial in both role orders", async () => {
+    const quotaWorkerInvoke = () =>
+      (async () => {
+        throw new Error("Go limit reached (test unmeasurable spend)");
+      }) as never;
+    const quotaReviewInvoke = () =>
+      (async () => {
+        throw new Error("Go limit reached (test unmeasurable spend)");
+      }) as never;
+    const runOrder = async (order: "worker-first" | "review-first") => {
+      const catalogPath = join(dir, `profiles-seq-unmeas-${order}.json`);
+      await writeFile(catalogPath, JSON.stringify({ "pi-go-flash": flashDef() }));
+      const spendFile = join(dir, `spend-seq-unmeas-${order}.txt`);
+      const firstOut = join(dir, `seq-unmeas-first-${order}`);
+      const secondOut = join(dir, `seq-unmeas-second-${order}`);
+      await withEnv(
+        {
+          JUMI_PI_PROFILES_FILE: catalogPath,
+          JUMI_PI_ALLOWED_ROUTES: "pi-go-flash",
+          FORGE: "github",
+          OPENCODE_API_KEY: "probe-loopback-key",
+        },
+        async () => {
+          const workerFixture = await loadWorkerEvalFixture("done-while-ci-pending");
+          const reviewFixture = await loadReviewEvalFixture("adult-boundary");
+          let firstThrew = false;
+          try {
+            if (order === "worker-first") {
+              await runWorkerEval({
+                fixtures: [workerFixture],
+                runners: [{ ...LEGACY_RUNNER }],
+                trials: 2,
+                outDir: firstOut,
+                workdirRoot: join(dir, `seq-unmeas-wwork-${order}`),
+                homeRoot: join(dir, `seq-unmeas-whome-${order}`),
+                tmpRoot: join(dir, `seq-unmeas-wtmp-${order}`),
+                harnesses: ["pi"],
+                piRouteName: "pi-go-flash",
+                budgetUsd: 10,
+                spendFile,
+                piInvokeForRoute: quotaWorkerInvoke,
+              });
+            } else {
+              await runReviewEval({
+                fixtures: [reviewFixture],
+                halves: ["defective"],
+                runners: [{ ...LEGACY_RUNNER }],
+                trials: 2,
+                outDir: firstOut,
+                workdirRoot: join(dir, `seq-unmeas-rwork-${order}`),
+                homeRoot: join(dir, `seq-unmeas-rhome-${order}`),
+                harnesses: ["pi"],
+                piRouteName: "pi-go-flash",
+                budgetUsd: 10,
+                spendFile,
+                piInvokeForRoute: quotaReviewInvoke,
+              });
+            }
+          } catch (err) {
+            firstThrew = true;
+            expect(String(err)).toMatch(/unmeasurable/);
+          }
+          expect(firstThrew).toBe(true);
+          expect((await readFile(spendFile, "utf8")).trim()).toBe(EVAL_SPEND_UNMEASURABLE_MARKER);
+          const firstLines = (await readFile(join(firstOut, "results.jsonl"), "utf8"))
+            .split("\n")
+            .filter((line) => line.trim().length > 0)
+            .map((line) => JSON.parse(line) as { verdict: string; inconclusiveReason?: string });
+          expect(firstLines.some((record) => record.verdict === "inconclusive")).toBe(true);
+          expect(firstLines.some((record) => record.inconclusiveReason === EVAL_BUDGET_UNMEASURABLE_REASON)).toBe(true);
+          let requests = 0;
+          const prev = globalThis.fetch;
+          globalThis.fetch = (async (...a: Parameters<typeof fetch>) => {
+            requests += 1;
+            return prev(...a);
+          }) as typeof fetch;
+          try {
+            let secondThrew = false;
+            try {
+              if (order === "worker-first") {
+                await runReviewEval({
+                  fixtures: [reviewFixture],
+                  halves: ["defective"],
+                  runners: [{ ...LEGACY_RUNNER }],
+                  trials: 1,
+                  outDir: secondOut,
+                  workdirRoot: join(dir, `seq-unmeas-rwork2-${order}`),
+                  homeRoot: join(dir, `seq-unmeas-rhome2-${order}`),
+                  harnesses: ["pi"],
+                  piRouteName: "pi-go-flash",
+                  budgetUsd: 10,
+                  spendFile,
+                  piInvokeForRoute: quotaReviewInvoke,
+                });
+              } else {
+                await runWorkerEval({
+                  fixtures: [workerFixture],
+                  runners: [{ ...LEGACY_RUNNER }],
+                  trials: 1,
+                  outDir: secondOut,
+                  workdirRoot: join(dir, `seq-unmeas-wwork2-${order}`),
+                  homeRoot: join(dir, `seq-unmeas-whome2-${order}`),
+                  tmpRoot: join(dir, `seq-unmeas-wtmp2-${order}`),
+                  harnesses: ["pi"],
+                  piRouteName: "pi-go-flash",
+                  budgetUsd: 10,
+                  spendFile,
+                  piInvokeForRoute: quotaWorkerInvoke,
+                });
+              }
+            } catch (err) {
+              secondThrew = true;
+              expect(String(err)).toMatch(/unmeasurable/);
+            }
+            expect(secondThrew).toBe(true);
+          } finally {
+            globalThis.fetch = prev;
+          }
+          expect(requests).toBe(0);
+          expect((await readFile(spendFile, "utf8")).trim()).toBe(EVAL_SPEND_UNMEASURABLE_MARKER);
+        }
+      );
+    };
+    await runOrder("worker-first");
+    await runOrder("review-first");
+  }, 90000);
 });
