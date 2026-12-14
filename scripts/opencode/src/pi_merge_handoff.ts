@@ -25,6 +25,11 @@ function escapeRegExp(text: string): string {
 }
 
 function postMergeRe(): RegExp {
+  return piPostMergeSectionRe();
+}
+
+/** Production post-merge section matcher shared with the worker eval parser. */
+export function piPostMergeSectionRe(): RegExp {
   return new RegExp(`${escapeRegExp(POST_MERGE_HEADING)}\\s*\\n((?:\\s*-\\s*.*\\n?)*)`);
 }
 
@@ -94,7 +99,7 @@ function buildPiMergeHandoffBody(opts: {
     lines.push("");
   }
   lines.push(`Can #${opts.issueNumber} close, or does it need a follow-up?`);
-  return lines.join("\n").trim() + "\n";
+  return `${lines.join("\n").trim()}\n`;
 }
 
 function labelHas(labels: Task["labels"], needle: string): boolean {
