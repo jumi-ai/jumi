@@ -20,6 +20,21 @@ first is refused before inference (zero requests).
 Every hop builds the production SDK session once for the invoked route with
 its session id and thinking level.
 
+## Timeouts
+
+`--timeout-ms <n>` sets the Pi session timeout for the eval (whole positive
+decimal integer of milliseconds within the timer's range). Without it the
+harness reads `OPENCODE_TIMEOUT_MS`, falling back to the shared production
+defaults: 900000 ms (15 min) for review, 14400000 ms (4 h) for the worker.
+The deployment's values (GitHub: 30 min review, 4 h worker) are passed
+explicitly on the nightly invocations (`--timeout-ms 120000` today); they are
+not discovered automatically. Every Pi row records the configured
+`timeoutMs`, including unstarted budget skips and outer errors. Legacy
+timeouts and row shape are unchanged, including in mixed `legacy,pi` runs.
+Pi rows carry the route stamp `_Jumi · pi · <provider>/<model>[_ (effort)]_`
+with the selected route's provider, model and effort, and the worker grader
+counts both `Remaining:` and `Post-merge checks:` as remaining work.
+
 ## Reproducible run (same worker case plus both review halves)
 
 One profile at a time, serially. Use a fresh private directory per profile,

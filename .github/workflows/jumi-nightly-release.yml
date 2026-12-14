@@ -237,7 +237,7 @@ jobs:
             -e JUMI_PI_ALLOWED_ROUTES \
             -e OPENCODE_API_KEY \
             "${WORKER_IMAGE}@${{ steps.gate.outputs.worker-digest }}" \
-            sh -c 'cd /app/scripts/opencode && bun src/worker_eval.ts --out /nightly/worker --harness pi --trials 3 --budget-usd "$0" --spend-file "$1"' \
+            sh -c 'cd /app/scripts/opencode && bun src/worker_eval.ts --out /nightly/worker --harness pi --trials 3 --timeout-ms 120000 --budget-usd "$0" --spend-file "$1"' \
             "${BUDGET}" "${SPEND_FILE}" || WORKER_EXIT=$?
           echo "worker-exit=${WORKER_EXIT}" >> "$GITHUB_OUTPUT"
           REVIEW_EXIT=0
@@ -247,7 +247,7 @@ jobs:
             -e JUMI_PI_ALLOWED_ROUTES \
             -e OPENCODE_API_KEY \
             "${REVIEWER_IMAGE}@${{ steps.gate.outputs.reviewer-digest }}" \
-            sh -c 'cd /app/scripts/opencode && bun src/review_eval.ts --out /nightly/review --harness pi --trials 3 --budget-usd "$0" --spend-file "$1"' \
+            sh -c 'cd /app/scripts/opencode && bun src/review_eval.ts --out /nightly/review --harness pi --trials 3 --timeout-ms 120000 --budget-usd "$0" --spend-file "$1"' \
             "${BUDGET}" "${SPEND_FILE}" || REVIEW_EXIT=$?
           echo "review-exit=${REVIEW_EXIT}" >> "$GITHUB_OUTPUT"
           bun src/nightly_release.ts normalize \

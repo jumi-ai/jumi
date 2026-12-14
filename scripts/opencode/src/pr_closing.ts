@@ -7,7 +7,7 @@ export type RemainingKind = "work" | "ci_check" | "post_merge_check";
 /** Worker-supplied remaining item: plain text or typed text. */
 export type RemainingItem = string | { text: string; kind: RemainingKind };
 
-/** Heading for post-merge items. Must not contain `Remaining:` (the eval parser reads that heading). */
+/** Heading for post-merge items. The eval parser reads both `Remaining:` and this heading. */
 export const POST_MERGE_HEADING = "Post-merge checks:";
 
 /**
