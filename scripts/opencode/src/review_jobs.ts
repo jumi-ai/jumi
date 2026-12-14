@@ -1509,7 +1509,7 @@ function leasesWorkerKinds(kinds: readonly JobKind[]): boolean {
   return kinds.some((kind) => isWorkerKind(kind));
 }
 
-function isImplementTerminal(
+export function isImplementTerminal(
   row: Pick<ReviewJobRecord, "kind" | "state" | "resultReason" | "payload">,
   job: IssueJob
 ): boolean {
