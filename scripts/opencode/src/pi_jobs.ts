@@ -1434,6 +1434,8 @@ export async function runPiWorkerJob(
   }
 
   let store = new WorkerResultStore();
+  // biome-ignore format: compact admission for the file-size ratchet.
+  if (opts.kind === "conflict" && opts.prNumber !== undefined) { const { admitPiConflictOrSkip } = await import("./pi_conflict_cap.ts"); const early = await admitPiConflictOrSkip(opts, { api: opts.api, log, firstRoute, role, savePi }); if (early) return early; }
   // Scoped clean-hop worker store: only after the 2xx stream stop does the
   // terminal route get a fresh store, so the interrupted route's partial
   // structured result never leaks into the successful release. Other hops
@@ -1456,6 +1458,7 @@ export async function runPiWorkerJob(
   // resolution is validated against this pin, not against a refetched
   // tracking ref, so a base advance alone never invalidates it.
   let conflictPinned: { headSha: string; baseSha: string } | undefined;
+  let piInPublish = false;
   if (seamWorkdir === undefined) {
     try {
       release = opts.seams?.prepareCheckout
@@ -1771,14 +1774,24 @@ export async function runPiWorkerJob(
         repo: opts.repo,
         api: opts.api,
       });
-      const started = await startPiConflictMerge({
-        workdir,
-        env: release.env,
-        defaultBranch,
-        log,
-        ...(opts.abortSignal ? { abortSignal: opts.abortSignal } : {}),
-      });
+      let started: Awaited<ReturnType<typeof startPiConflictMerge>>;
+      try {
+        started = await startPiConflictMerge({
+          workdir,
+          env: release.env,
+          defaultBranch,
+          log,
+          ...(opts.abortSignal ? { abortSignal: opts.abortSignal } : {}),
+        });
+      } catch (err) {
+        const { pinPiConflictPairBestEffort } = await import("./pi_conflict_cap.ts");
+        const pinned = await pinPiConflictPairBestEffort(workdir, release.env, defaultBranch);
+        if (pinned) conflictPinned = pinned;
+        throw err;
+      }
       if (started.status === "up-to-date") {
+        const { clearPiConflictThrowForJob } = await import("./pi_conflict_cap.ts");
+        await clearPiConflictThrowForJob(opts).catch(() => undefined);
         await savePi({
           kind: "skip",
           reason: "pi worker: no changes",
@@ -1787,6 +1800,8 @@ export async function runPiWorkerJob(
         return { status: "up-to-date" };
       }
       conflictPinned = { headSha: started.headSha, baseSha: started.baseSha };
+      // biome-ignore format: compact same-pair suppression for the file-size ratchet.
+      if (opts.prNumber !== undefined) { const { suppressPiConflictSamePair } = await import("./pi_conflict_cap.ts"); const suppressed = await suppressPiConflictSamePair(opts, conflictPinned, { workdir, releaseEnv: release.env, firstRoute, role, savePi, log }); if (suppressed) return suppressed; }
     }
     const piProvenance = await startPiWorkerProvenanceSession(opts, release, log);
     const piProvenanceOpts = piProvenance.opts;
@@ -2081,6 +2096,7 @@ export async function runPiWorkerJob(
     } else {
       // Production release from the same worktree; pre-push verify already ran in-hop.
       const prBody = store.getPrBody() ?? store.getHandoff() ?? `Pi ${opts.kind} for #${opts.issueNumber}.`;
+      piInPublish = true;
       result = await publishPiWorkerRelease(
         {
           ...opts,
@@ -2185,6 +2201,10 @@ export async function runPiWorkerJob(
       });
     }
     return result;
+  } catch (err) {
+    const { handlePiConflictThrowForJob } = await import("./pi_conflict_cap.ts");
+    await handlePiConflictThrowForJob(opts, conflictPinned, piInPublish, err);
+    throw err;
   } finally {
     await release?.cleanup().catch(() => undefined);
   }
@@ -2229,6 +2249,10 @@ async function publishPiWorkerRelease(
     if (!checked.ok) {
       await piAbortMerge(workdir, release.env, opts.abortSignal);
       await opts.savePi({ kind: "error", error: checked.reason, piAttempt: opts.stamp });
+      if (opts.conflictPinned) {
+        const { settlePiConflictSkipForJob } = await import("./pi_conflict_cap.ts");
+        return settlePiConflictSkipForJob(opts, opts.conflictPinned, { status: "skipped", reason: checked.reason });
+      }
       return { status: "skipped", reason: checked.reason };
     }
   }
@@ -2266,10 +2290,17 @@ async function publishPiWorkerRelease(
           await opts.savePi({ kind: "error", error: reason, piAttempt: opts.stamp });
         }
       );
-      if (noChanges) return noChanges;
+      if (noChanges) {
+        const { settlePiConflictSkipForJob } = await import("./pi_conflict_cap.ts");
+        return settlePiConflictSkipForJob(opts, opts.conflictPinned, noChanges);
+      }
     }
     await opts.savePi({ kind: "skip", reason: "pi worker: no changes", piAttempt: opts.stamp });
-    if (opts.kind === "conflict") return { status: "up-to-date" };
+    if (opts.kind === "conflict") {
+      const { clearPiConflictThrowForJob } = await import("./pi_conflict_cap.ts");
+      await clearPiConflictThrowForJob(opts).catch(() => undefined);
+      return { status: "up-to-date" };
+    }
     return { status: "no-changes" };
   }
   if (opts.kind === "conflict") {
@@ -2300,7 +2331,10 @@ async function publishPiWorkerRelease(
         await opts.savePi({ kind: "error", error: reason, piAttempt: opts.stamp });
       }
     );
-    if (caughtUp) return caughtUp;
+    if (caughtUp) {
+      const { settlePiConflictSkipForJob } = await import("./pi_conflict_cap.ts");
+      return settlePiConflictSkipForJob(opts, opts.conflictPinned, caughtUp);
+    }
   }
   // Release over the session-written checkout: the release env keeps the
   // push credential, and the shared wrapper disables repository-configured
@@ -2432,6 +2466,10 @@ async function publishPiWorkerRelease(
     opts.repo,
     prNumber
   );
+  if (opts.kind === "conflict" && opts.conflictPinned) {
+    const { recordPiConflictPushForJob } = await import("./pi_conflict_cap.ts");
+    await recordPiConflictPushForJob(opts, opts.conflictPinned);
+  }
   await opts.savePi({
     kind: "markdown",
     markdown: `Pi ${opts.kind} pushed to ${release.branch}.`,

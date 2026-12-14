@@ -21,7 +21,7 @@ import {
   resolvePiVerdictContract,
   runPiReviewAttempt,
 } from "../src/pi_review.ts";
-import { findReviewEnvViolations } from "../src/review_sandbox.ts";
+import { findReviewEnvViolations, piReviewShellSandboxRules } from "../src/review_sandbox.ts";
 import { resolveReviewVerdictContract } from "../src/review_verdict_contract.ts";
 import { ReviewVerdictStore } from "../src/review_verdict_store.ts";
 import { withEnv } from "./harness/env.ts";
@@ -730,6 +730,151 @@ describe("pi offline structured review", () => {
       expect(result.status).toBe("incomplete");
       expect(result.reason).toMatch(/abort/i);
       expect(store.hasVerdict()).toBe(false);
+    } finally {
+      await rm(workdir, { recursive: true, force: true });
+    }
+  });
+
+  test("scripted review reads source, inspects git, and uses scratch (jumi#1270)", async () => {
+    const workdir = await tempWorkdir();
+    try {
+      const { mkdir } = await import("node:fs/promises");
+      await mkdir(join(workdir, "src"), { recursive: true });
+      await writeFile(join(workdir, "src", "a.ts"), "export const a = 1;\n");
+      Bun.spawnSync(["git", "init", "-q", workdir], { stdout: "pipe", stderr: "pipe" });
+      Bun.spawnSync(["git", "-C", workdir, "config", "user.email", "t@example.com"], {});
+      Bun.spawnSync(["git", "-C", workdir, "config", "user.name", "t"], {});
+      Bun.spawnSync(["git", "-C", workdir, "add", "-A"], {});
+      Bun.spawnSync(
+        ["git", "-C", workdir, "-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-qm", "init"],
+        {}
+      );
+      // Job-owned scratch control the scripted review can read back.
+      const scratchDir = join(workdir, ".jumi-tmp", "scratch");
+      await mkdir(scratchDir, { recursive: true });
+      await writeFile(join(scratchDir, "control"), "scratch-control\n");
+      const { runtime, model } = await makeLoopback({
+        steps: [
+          { tool: "read", args: { path: "src/a.ts" } },
+          { tool: "bash", args: { command: "cat src/a.ts" } },
+          { tool: "bash", args: { command: "git rev-parse --show-toplevel" } },
+          { tool: "bash", args: { command: "git status --porcelain" } },
+          { tool: "bash", args: { command: "git log --oneline -1" } },
+          { tool: "bash", args: { command: "git diff --stat" } },
+          { tool: "bash", args: { command: "cat .jumi-tmp/scratch/control" } },
+          {
+            tool: "jumi_add_finding",
+            args: { path: "src/a.ts", line: 1, severity: "suggestion", title: "t", body: "b" },
+          },
+          { tool: "jumi_set_verdict", args: { state: "success" } },
+        ],
+      });
+      const store = changedStore();
+      const result = await runPiReviewAttempt({
+        workdir,
+        prompt: "review with git inspection",
+        store,
+        modelRuntime: runtime,
+        model,
+        timeoutMs: 15_000,
+      });
+      expect(result.status).toBe("complete");
+      expect(store.hasVerdict()).toBe(true);
+      const byName = (name: string) => result.toolCalls.filter((call) => call.name === name);
+      expect(byName("read").some((call) => call.ok)).toBe(true);
+      const bashCalls = byName("bash");
+      expect(bashCalls.length).toBeGreaterThanOrEqual(6);
+      expect(bashCalls.every((call) => call.ok)).toBe(true);
+      expect(result.toolCalls.some((call) => call.name === "jumi_set_verdict" && call.ok)).toBe(true);
+      // Job-owned scratch stays writable for the review.
+      await writeFile(join(scratchDir, "after"), "ok\n");
+      await expect(readFile(join(scratchDir, "after"), "utf8")).resolves.toContain("ok");
+    } finally {
+      await rm(workdir, { recursive: true, force: true });
+    }
+  });
+
+  test("pi reviewer filesystem denies checkout writes for allowlisted verbs (jumi#1270)", async () => {
+    const workdir = await tempWorkdir();
+    try {
+      const { mkdir } = await import("node:fs/promises");
+      const scratchDir = join(workdir, ".jumi-tmp", "scratch");
+      await mkdir(scratchDir, { recursive: true });
+      await writeFile(join(workdir, "allowed.txt"), "hello\n");
+      await writeFile(join(workdir, "tracked.txt"), "original\n");
+      // `sed -n 'w ...'` passes the command-text predicate (no `>`, no
+      // banned verb), so only the Landlock domain can deny the checkout
+      // write. A command-text rejection alone would not prove enforcement.
+      const tool = createGuardedPiBashTool({
+        cwd: workdir,
+        env: { PATH: "/usr/bin:/bin" },
+        sandbox: { scratchDir },
+      });
+      const denied = await tool.execute(
+        "1",
+        { command: "sed -n 'w tracked.txt' allowed.txt" },
+        undefined,
+        undefined,
+        undefined
+      );
+      expect(denied.isError).toBe(true);
+      expect(denied.content.map((part) => part.text).join("\n")).toMatch(/Permission denied|exit 4/i);
+      expect(await readFile(join(workdir, "tracked.txt"), "utf8")).toBe("original\n");
+      await expect(readFile(join(workdir, "pwned-sed-bypass.txt"), "utf8")).rejects.toThrow();
+      // The same shell stays writable in job-owned scratch.
+      const scratchOk = await tool.execute(
+        "2",
+        { command: "sed -n 'w .jumi-tmp/scratch/via-sed.txt' allowed.txt" },
+        undefined,
+        undefined,
+        undefined
+      );
+      expect(scratchOk.isError).toBeUndefined();
+      await expect(readFile(join(scratchDir, "via-sed.txt"), "utf8")).resolves.toContain("hello");
+      expect(piReviewShellSandboxRules({ workdir, scratchDir }).readWrite).toEqual([scratchDir]);
+    } finally {
+      await rm(workdir, { recursive: true, force: true });
+    }
+  });
+
+  test("same pi shell through codemode denies a checkout write (jumi#1270)", async () => {
+    const workdir = await tempWorkdir();
+    try {
+      await writeFile(join(workdir, "allowed.txt"), "hello\n");
+      await writeFile(join(workdir, "tracked-codemode.txt"), "original\n");
+      // `sed -n 'w ...'` passes the command-text predicate (no `>`, no
+      // banned verb), so only the Landlock domain can deny the checkout
+      // write. A command-text rejection alone would not prove enforcement.
+      const { runtime, model } = await makeLoopback({
+        steps: [
+          {
+            tool: "codemode",
+            args: {
+              code: 'try { await tools.bash({ command: "sed -n \'w tracked-codemode.txt\' allowed.txt" }); text("no-deny"); } catch (e) { text("denied:" + String(e).slice(0, 500)); }',
+            },
+          },
+          { tool: "jumi_set_verdict", args: { state: "failure", reason: "could not finish: probe" } },
+        ],
+      });
+      const store = changedStore();
+      const result = await runPiReviewAttempt({
+        workdir,
+        prompt: "codemode filesystem probe",
+        store,
+        modelRuntime: runtime,
+        model,
+        timeoutMs: 15_000,
+      });
+      // The nested `bash` call passed the command-text predicate (so its
+      // `onCall` record stays `ok`), and only the filesystem domain denied
+      // the write: the codemode script surfaced `Permission denied`.
+      const bashCall = result.toolCalls.find((call) => call.name === "bash");
+      expect(bashCall?.ok).toBe(true);
+      const codemodeCall = result.toolCalls.find((call) => call.name === "codemode");
+      expect(codemodeCall?.text).toMatch(/Permission denied/i);
+      expect(codemodeCall?.text).not.toMatch(/no-deny/);
+      expect(await readFile(join(workdir, "tracked-codemode.txt"), "utf8")).toBe("original\n");
+      expect(store.hasVerdict()).toBe(true);
     } finally {
       await rm(workdir, { recursive: true, force: true });
     }
