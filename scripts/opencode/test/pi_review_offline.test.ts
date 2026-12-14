@@ -842,12 +842,15 @@ describe("pi offline structured review", () => {
     try {
       await writeFile(join(workdir, "allowed.txt"), "hello\n");
       await writeFile(join(workdir, "tracked-codemode.txt"), "original\n");
+      // `sed -n 'w ...'` passes the command-text predicate (no `>`, no
+      // banned verb), so only the Landlock domain can deny the checkout
+      // write. A command-text rejection alone would not prove enforcement.
       const { runtime, model } = await makeLoopback({
         steps: [
           {
             tool: "codemode",
             args: {
-              code: 'try { await tools.bash({ command: "echo evil > tracked-codemode.txt" }); text("no-deny"); } catch (e) { text("denied:" + String(e).slice(0, 80)); }',
+              code: 'try { await tools.bash({ command: "sed -n \'w tracked-codemode.txt\' allowed.txt" }); text("no-deny"); } catch (e) { text("denied:" + String(e).slice(0, 500)); }',
             },
           },
           { tool: "jumi_set_verdict", args: { state: "failure", reason: "could not finish: probe" } },
@@ -862,8 +865,14 @@ describe("pi offline structured review", () => {
         model,
         timeoutMs: 15_000,
       });
+      // The nested `bash` call passed the command-text predicate (so its
+      // `onCall` record stays `ok`), and only the filesystem domain denied
+      // the write: the codemode script surfaced `Permission denied`.
       const bashCall = result.toolCalls.find((call) => call.name === "bash");
-      expect(bashCall?.ok).toBe(false);
+      expect(bashCall?.ok).toBe(true);
+      const codemodeCall = result.toolCalls.find((call) => call.name === "codemode");
+      expect(codemodeCall?.text).toMatch(/Permission denied/i);
+      expect(codemodeCall?.text).not.toMatch(/no-deny/);
       expect(await readFile(join(workdir, "tracked-codemode.txt"), "utf8")).toBe("original\n");
       expect(store.hasVerdict()).toBe(true);
     } finally {
