@@ -23,7 +23,8 @@
  *   review settles without stale publication. Lookup failures, pending/red
  *   CI, empty success or missing fields defer five minutes. At expiry the
  *   row fails with its saved cause (`needs_kick` via the terminal failed
- *   row) and publishes failure only for a verified current head.
+ *   row) only for a verified open and current head with green sibling CI;
+ *   an unverifiable head settles instead so expiry never publishes stale.
  * - The final start is durably consumed before inference. A clean run
  *   publishes its own verdict. Another 5xx ends failed + failure status on
  *   the still-current head. No fresh ladder.
@@ -253,17 +254,25 @@ export interface FinalRetryGateDeps {
  * green sibling CI for the exact live head; every lookup failure, pending
  * or red state, empty success or missing field defers; closure, merge, head
  * change, ineligibility or a newer review settles without publication.
+ * Past `latestAt` the same verification runs first: `expired` is returned
+ * only for a verified open and current head with green sibling CI, while
+ * every otherwise-deferring (unverifiable) outcome settles so expiry never
+ * publishes for a stale or unverified head.
  */
 export async function checkPiFinalRetryGates(deps: FinalRetryGateDeps): Promise<FinalRetryGate> {
   const { store, api, row, leasedBy, marker, nowMs } = deps;
   const log = deps.logger ?? (() => undefined);
-  if (nowMs > marker.latestAt) return { action: "expired" };
+  const expired = nowMs > marker.latestAt;
+  // Past expiry the head can no longer be re-checked later, so an outcome
+  // that would defer (head not verified current) settles instead of failing.
+  const defer = (reason: string): FinalRetryGate =>
+    expired ? { action: "settle", reason: `expired: ${reason}` } : { action: "defer", reason };
   let fresh: ReviewJobRecord | undefined;
   try {
     fresh = await store.get(row.id);
   } catch (err) {
     log(`final-retry re-read failed row ${row.id}: ${errorMessage(err)}`);
-    return { action: "defer", reason: "final-retry re-read failed" };
+    return defer("final-retry re-read failed");
   }
   if (!fresh || fresh.state !== "leased" || fresh.leasedBy !== leasedBy) return { action: "lease-lost" };
   if (fresh.headSha !== row.headSha) return { action: "settle", reason: `PR head changed from ${row.headSha}` };
@@ -283,7 +292,7 @@ export async function checkPiFinalRetryGates(deps: FinalRetryGateDeps): Promise<
     }
   } catch (err) {
     log(`final-retry sibling read failed row ${row.id}: ${errorMessage(err)}`);
-    return { action: "defer", reason: "final-retry sibling lookup failed" };
+    return defer("final-retry sibling lookup failed");
   }
   let pr: {
     head?: { sha?: string; ref?: string };
@@ -298,11 +307,11 @@ export async function checkPiFinalRetryGates(deps: FinalRetryGateDeps): Promise<
     pr = (await (api as { getPR: ReviewApi["getPR"] }).getPR(row.owner, row.repo, row.prNumber)) as typeof pr;
   } catch (err) {
     log(`final-retry PR read failed row ${row.id}: ${errorMessage(err)}`);
-    return { action: "defer", reason: "final-retry PR lookup failed" };
+    return defer("final-retry PR lookup failed");
   }
   const state = prStateOf(pr);
   if (state.state === undefined || state.state === "") {
-    return { action: "defer", reason: "final-retry PR state missing" };
+    return defer("final-retry PR state missing");
   }
   const mergedAt = (state as { mergedAt?: unknown }).mergedAt;
   const mergedAtPresent =
@@ -314,7 +323,7 @@ export async function checkPiFinalRetryGates(deps: FinalRetryGateDeps): Promise<
   }
   if (state.draft === true) return { action: "settle", reason: "PR is draft" };
   const liveHead = prHeadSha(pr);
-  if (!liveHead) return { action: "defer", reason: "final-retry head missing" };
+  if (!liveHead) return defer("final-retry head missing");
   if (liveHead !== row.headSha) return { action: "settle", reason: `PR head changed from ${row.headSha}` };
   // Merge-conflict ineligibility settles like the normal admission path.
   const mergeable = (pr as { mergeable?: unknown }).mergeable;
@@ -326,7 +335,7 @@ export async function checkPiFinalRetryGates(deps: FinalRetryGateDeps): Promise<
     if (!canPush) return { action: "settle", reason: "pull author cannot push" };
   } catch (err) {
     log(`final-retry push-permission read failed row ${row.id}: ${errorMessage(err)}`);
-    return { action: "defer", reason: "final-retry permission lookup failed" };
+    return defer("final-retry permission lookup failed");
   }
   // Owner-file denial settles; an unreadable owner file defers.
   try {
@@ -343,9 +352,9 @@ export async function checkPiFinalRetryGates(deps: FinalRetryGateDeps): Promise<
     );
     if (denied) return { action: "settle", reason: denied };
   } catch (err) {
-    if (isNotFoundError(err)) return { action: "defer", reason: "final-retry owner lookup ambiguous" };
+    if (isNotFoundError(err)) return defer("final-retry owner lookup ambiguous");
     log(`final-retry owner read failed row ${row.id}: ${errorMessage(err)}`);
-    return { action: "defer", reason: "final-retry owner lookup failed" };
+    return defer("final-retry owner lookup failed");
   }
   // Positive green sibling CI on the exact live head under the existing CI
   // policy. Jumi's own check is excluded inside the inspection. One empty
@@ -371,24 +380,27 @@ export async function checkPiFinalRetryGates(deps: FinalRetryGateDeps): Promise<
       ...(gate.requiredContexts ? { requiredContexts: gate.requiredContexts } : {}),
       ...(gate.wait ? { wait: gate.wait } : {}),
     });
-    if (inspection.lookupFailed) return { action: "defer", reason: "final-retry CI lookup failed" };
-    if (inspection.empty) return { action: "defer", reason: "final-retry CI empty" };
-    if (inspection.pending) return { action: "defer", reason: "CI still pending" };
-    if (inspection.failed.length > 0) return { action: "defer", reason: "CI failed" };
+    if (inspection.lookupFailed) return defer("final-retry CI lookup failed");
+    if (inspection.empty) return defer("final-retry CI empty");
+    if (inspection.pending) return defer("CI still pending");
+    if (inspection.failed.length > 0) return defer("CI failed");
     const checks = inspection.checks ?? [];
-    if (checks.length === 0) return { action: "defer", reason: "final-retry CI empty" };
+    if (checks.length === 0) return defer("final-retry CI empty");
     const green = checks.some((check) => {
       const conclusion = (check.conclusion ?? "").toLowerCase();
       const state = ((check as { state?: unknown }).state as string | undefined)?.toLowerCase?.() ?? "";
       return conclusion === "success" || conclusion === "neutral" || state === "success";
     });
-    if (!green) return { action: "defer", reason: "final-retry CI empty" };
+    if (!green) return defer("final-retry CI empty");
     void numField;
+    // Past expiry the verified-green head still fails with its saved cause
+    // (the tick's `expired` branch publishes); anything else settled above.
+    if (expired) return { action: "expired" };
     return { action: "proceed" };
   } catch (err) {
-    if (isNotFoundError(err)) return { action: "defer", reason: "final-retry CI lookup ambiguous" };
+    if (isNotFoundError(err)) return defer("final-retry CI lookup ambiguous");
     log(`final-retry CI read failed row ${row.id}: ${errorMessage(err)}`);
-    return { action: "defer", reason: "final-retry CI lookup failed" };
+    return defer("final-retry CI lookup failed");
   }
 }
 

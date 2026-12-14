@@ -189,49 +189,9 @@ export async function handleDueFinalRetryRow(deps: DueFinalRetryDeps): Promise<b
       return true;
     }
   }
-  if (dueNowMs > parsedFinal.latestAt) {
-    try {
-      const freshExp = await store.get(row.id);
-      if (!freshExp || freshExp.state !== "leased" || freshExp.leasedBy !== leasedBy) {
-        finishHeartbeat();
-        logger(`engine job ${row.jobKey} cancelled`);
-        return true;
-      }
-      try {
-        await store.saveResult(row.id, leasedBy, {
-          kind: "error",
-          error: parsedFinal.cause,
-          harnessMode: effectiveConfig.harnessMode ?? "legacy",
-        });
-      } catch (saveErr) {
-        finishHeartbeat();
-        logger(`engine final-retry expiry failed ${row.jobKey}: ${errorMessage(saveErr)}`);
-        try {
-          await store.expireLease(row.id, leasedBy, new Date(), null);
-        } catch {
-          // best-effort
-        }
-        return true;
-      }
-      const currentExp = await store.get(row.id).catch(() => undefined);
-      finishHeartbeat();
-      if (currentExp) {
-        const published = await publishAndComplete(store, api, effectiveConfig, currentExp, logger);
-        recordJobCompleted(currentExp.kind, publishedJobResult(currentExp, published));
-      }
-      logger(`final-retry expired ${row.jobKey} failed: ${parsedFinal.cause}`);
-      return true;
-    } catch (expErr) {
-      finishHeartbeat();
-      logger(`engine final-retry expiry failed ${row.jobKey}: ${errorMessage(expErr)}`);
-      try {
-        await store.expireLease(row.id, leasedBy, new Date(), null);
-      } catch {
-        // best-effort
-      }
-      return true;
-    }
-  }
+  // Expiry is gated, never blind: `checkPiFinalRetryGates` verifies the live
+  // PR/head first and reports `expired` only for a verified open and current
+  // head, settling (no stale publication) when the head cannot be verified.
   let gate: Awaited<ReturnType<typeof checkPiFinalRetryGates>>;
   try {
     gate = await checkPiFinalRetryGates({ store, api, row, leasedBy, marker: parsedFinal, nowMs: dueNowMs, logger });

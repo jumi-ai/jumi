@@ -443,6 +443,90 @@ describe("due gates", () => {
     ).toBe("expired");
   });
 
+  test("expiry verifies the live head: stale or unverifiable settles, green expires", async () => {
+    const now = Date.now();
+    const marker = encodePiFinalRetryMarker({
+      phase: "pending",
+      count: 8,
+      firstFailAt: now - 1000,
+      dueAt: now,
+      latestAt: now + 1000,
+      status: 503,
+      cause: "provider HTTP 503",
+    });
+    const past = now + 61_000;
+    const gateAt = async (store: MemoryReviewJobStore, api: unknown, row: ReviewJobRecord, nowMs: number) =>
+      checkPiFinalRetryGates({
+        store,
+        api: api as never,
+        row,
+        leasedBy: "engine-1",
+        marker: parsePiFinalRetryMarker(marker)!,
+        nowMs,
+        logger: () => undefined,
+      });
+    // Closed PR at expiry settles without stale publication.
+    {
+      const store = new MemoryReviewJobStore();
+      const row = makeRow({ id: 41, error: marker });
+      (store as unknown as { rows: ReviewJobRecord[] }).rows.push({ ...row });
+      const closedForge = {
+        ...greenForge("head1274"),
+        getPR: async () => ({ state: "closed", merged: false, head: { sha: "head1274" } }),
+      };
+      const gate = await gateAt(store, closedForge, row, past);
+      expect(gate.action).toBe("settle");
+    }
+    // Head moved between park (+15m) and expiry (+30m) settles.
+    {
+      const store = new MemoryReviewJobStore();
+      const row = makeRow({ id: 42, error: marker });
+      (store as unknown as { rows: ReviewJobRecord[] }).rows.push({ ...row });
+      const movedForge = {
+        ...greenForge("other"),
+        getPR: async () => ({ state: "open", merged: false, head: { sha: "other" } }),
+      };
+      const gate = await gateAt(store, movedForge, row, past);
+      expect(gate.action).toBe("settle");
+    }
+    // An unverifiable head (PR lookup failure) settles instead of expiring.
+    {
+      const store = new MemoryReviewJobStore();
+      const row = makeRow({ id: 43, error: marker });
+      (store as unknown as { rows: ReviewJobRecord[] }).rows.push({ ...row });
+      const lookupForge = {
+        ...greenForge("head1274"),
+        getPR: async () => {
+          throw new Error("forge 404");
+        },
+      };
+      const gate = await gateAt(store, lookupForge, row, past);
+      expect(gate.action).toBe("settle");
+      expect((gate as { reason?: string }).reason ?? "").toMatch(/^expired:/);
+    }
+    // Pending gating CI at expiry cannot verify green, so it settles.
+    {
+      const store = new MemoryReviewJobStore();
+      const row = makeRow({ id: 44, error: marker });
+      (store as unknown as { rows: ReviewJobRecord[] }).rows.push({ ...row });
+      const pendingForge = {
+        ...greenForge("head1274"),
+        listCommitStatuses: async () => [{ context: "ci/build", state: "pending" as const }],
+        listCheckRuns: async () => [],
+      };
+      const gate = await gateAt(store, pendingForge, row, past);
+      expect(gate.action).toBe("settle");
+    }
+    // A verified open and current head with green CI still expires (fail + publish).
+    {
+      const store = new MemoryReviewJobStore();
+      const row = makeRow({ id: 45, error: marker });
+      (store as unknown as { rows: ReviewJobRecord[] }).rows.push({ ...row });
+      const gate = await gateAt(store, greenForge("head1274"), row, past);
+      expect(gate.action).toBe("expired");
+    }
+  });
+
   test("spent marker never authorizes a model call and defer uses five minutes", () => {
     const phase: PiFinalRetryPhase = "spent";
     expect(phase).toBe("spent");
