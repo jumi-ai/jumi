@@ -226,6 +226,9 @@ export async function refreshPiWorkerPrBody(opts: {
       headSha: live.head?.sha ?? fallback,
       ...(typeof live.updated_at === "string" && live.updated_at ? { prUpdatedAt: live.updated_at } : {}),
     };
+    // Receipt-only refresh swaps just the owned receipt; rebuilding from "" drops prior prose.
+    const liveRegion = !hasProse && freshNote ? jumiPrBodyRegion(liveBody) : undefined;
+    const receiptBase = liveRegion !== undefined ? stripPiVerifyReceiptLines(liveRegion).trim() : undefined;
     const { body } = buildRefreshedWorkerPrBody({
       issueNumber: opts.issueNumber,
       description: hasProse ? prose : "",
@@ -236,9 +239,12 @@ export async function refreshPiWorkerPrBody(opts: {
       closingKeyword: opts.closingKeyword,
       remaining: opts.remaining,
     });
-    const finalBody = freshNote
-      ? replaceJumiPrBodyRegion(body, `${(jumiPrBodyRegion(body) ?? body).trim()}\n\n${freshNote}`)
-      : body;
+    const finalBody =
+      receiptBase !== undefined && freshNote
+        ? replaceJumiPrBodyRegion(liveBody, receiptBase ? `${receiptBase}\n\n${freshNote}` : freshNote)
+        : freshNote
+          ? replaceJumiPrBodyRegion(body, `${(jumiPrBodyRegion(body) ?? body).trim()}\n\n${freshNote}`)
+          : body;
     if (finalBody === liveBody) {
       opts.log("PR body not refreshed: identical text");
       return { changed: false, ...seen };
