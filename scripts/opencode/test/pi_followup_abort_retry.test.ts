@@ -274,6 +274,49 @@ describe("zero starts on unknown or ineligible state", () => {
   });
 });
 
+describe("ownerless mutex suppression", () => {
+  test("keeps an owned repo-mutex when a live row is keyed by the PR number", async () => {
+    // PR 1284 works on issue 7: a live review row carries the PR number as
+    // its issue number, so only the prNumber arm sees the holder. The gate
+    // ignores review rows, but the mutex must still survive them.
+    const store = new MemoryReviewJobStore();
+    (store as unknown as { rows: ReviewJobRecord[] }).rows.push(baseFailedRow({ id: 1 }));
+    (store as unknown as { rows: ReviewJobRecord[] }).rows.push({
+      ...baseFailedRow({ id: 2, state: "queued", error: null, delivery: "review-1", issueNumber: 1284 }),
+      kind: "review",
+    } as unknown as ReviewJobRecord);
+    await store.sits.remember("o", "r", 7, "repo-mutex");
+    (store as unknown as Record<string, unknown>).enqueueIssue = async () => {
+      throw new Error("ledger blip");
+    };
+    const result = await recoverPiFollowupAbortsOnTick({
+      store: store as never,
+      api: redForge(HEAD) as never,
+      policy: policy(),
+      logger: () => undefined,
+      nowMs: Date.now(),
+    });
+    expect(result.queued).toBe(0);
+    expect(result.deferred).toBe(1);
+    expect(await store.sits.get("o", "r", 7)).toMatchObject({ reason: "repo-mutex" });
+  });
+
+  test("suppresses a demonstrably ownerless repo-mutex and still queues", async () => {
+    const store = new MemoryReviewJobStore();
+    (store as unknown as { rows: ReviewJobRecord[] }).rows.push(baseFailedRow());
+    await store.sits.remember("o", "r", 7, "repo-mutex");
+    const result = await recoverPiFollowupAbortsOnTick({
+      store: store as never,
+      api: redForge(HEAD) as never,
+      policy: policy(),
+      logger: () => undefined,
+      nowMs: Date.now(),
+    });
+    expect(result.queued).toBe(1);
+    expect(await store.sits.get("o", "r", 7)).toBeUndefined();
+  });
+});
+
 describe("transient faults and exhaustion", () => {
   test("recovery after a transient enqueue fault", async () => {
     const store = new MemoryReviewJobStore();

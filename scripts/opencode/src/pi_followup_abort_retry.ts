@@ -401,6 +401,7 @@ async function suppressOwnerlessMutex(
   owner: string,
   repo: string,
   issueNumber: number,
+  prNumber: number,
   logger: (message: string) => void
 ): Promise<void> {
   if (!sits) return;
@@ -420,7 +421,7 @@ async function suppressOwnerlessMutex(
       (entry) =>
         entry.owner === owner &&
         entry.repo === repo &&
-        (entry.issueNumber === issueNumber || entry.prNumber === issueNumber) &&
+        (entry.issueNumber === issueNumber || entry.prNumber === prNumber) &&
         (entry.state === "queued" || entry.state === "leased")
     );
     if (live) return;
@@ -576,7 +577,15 @@ export async function recoverPiFollowupAbortsOnTick(deps: AbortRetryTickDeps): P
       trigger: { event: "pi-abort-retry", sender: deps.policy.botUsername, body: `source-row:${fresh.id}` },
     };
     try {
-      await suppressOwnerlessMutex(deps.store.sits, deps.store, fresh.owner, fresh.repo, issueNumber, log);
+      await suppressOwnerlessMutex(
+        deps.store.sits,
+        deps.store,
+        fresh.owner,
+        fresh.repo,
+        issueNumber,
+        fresh.prNumber,
+        log
+      );
     } catch {
       // Best-effort; the enqueue below still decides.
     }
