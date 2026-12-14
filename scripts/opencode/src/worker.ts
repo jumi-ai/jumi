@@ -996,7 +996,7 @@ export async function processWorkerTick(
     // unless opportunistic merge-default recovery proves the failed merge is
     // no longer needed (genuine marker + clean git proof + fenced clear).
     // A stored round-cap latch stays a hard stop unless the #928 answer
-    // decision explicitly grants one answer round (legacy harness only).
+    // decision explicitly grants one answer round (legacy and Pi harnesses).
     // The recorded fence flag (not the gate return) is authoritative: the
     // gate settles generation-bump/stale-lease rejections through
     // `settleWorkerLatchFenceFailure`, never as a silent latch skip.
@@ -1198,6 +1198,11 @@ export async function processWorkerTick(
               automergeRepos: effectiveConfig.automergeRepos,
               automergeEnabled: effectiveConfig.automergeEnabled,
               trustedSenderLogins: effectiveConfig.trustedSenderLogins,
+              maxFollowupRounds: effectiveConfig.maxFollowupRounds,
+              maxConflictRounds: effectiveConfig.maxConflictRounds,
+              followupIgnoreLogins: effectiveConfig.followupIgnoreLogins,
+              blockingQuestionAuthors: effectiveConfig.blockingQuestionAuthors,
+              ignoreConflictsLabel: effectiveConfig.ignoreConflictsLabel,
               forgeKind: effectiveConfig.forge,
               verifyEnabled: effectiveConfig.verifyEnabled,
               verifyTimeoutMaxMs: effectiveConfig.verifyTimeoutMaxMs,

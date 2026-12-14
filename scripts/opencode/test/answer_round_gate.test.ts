@@ -891,14 +891,19 @@ describe("answer round under round-cap latch", () => {
       const api = apiFor({ comments: [human], reviews: [{ id: 900, body: jumiReviewBody(), user: "jumi" }] });
       const store = new MemoryReviewJobStore();
       await setupLatches(store);
-      const { followUp, posted } = await tickOnce({
+      const { followUp, posted, logs } = await tickOnce({
         api,
         job: baseJob(),
         store,
         config: { harnessMode: "pi", trustedSenderLogins: ["alice"], forge: "gitea" },
       });
+      // Pi shares the #1265 admission: the latch gate admits past the cap
+      // (no #1263 notice), then the Pi run itself has no executor here so
+      // no legacy follow-up runs. Full Pi rounds are covered in
+      // `pi_answer_round.test.ts` with loopback `prepareCheckout` seams.
       expect(followUp).toBe(0);
-      expect(posted.filter((p) => p.body.includes("did not act")).length).toBe(1);
+      expect(posted.filter((p) => p.body.includes("did not act")).length).toBe(0);
+      expect(logs.some((l) => l.includes("answer round admitted"))).toBe(true);
     });
   });
 
@@ -908,14 +913,15 @@ describe("answer round under round-cap latch", () => {
       const api = apiFor({ comments: [human], reviews: [{ id: 900, body: jumiReviewBody(), user: "jumi" }] });
       const store = new MemoryReviewJobStore();
       await setupLatches(store);
-      const { followUp, posted } = await tickOnce({
+      const { followUp, posted, logs } = await tickOnce({
         api,
         job: baseJob(),
         store,
         config: { harnessMode: "pi", trustedSenderLogins: ["alice"], forge: "github" },
       });
       expect(followUp).toBe(0);
-      expect(posted.filter((p) => p.body.includes("did not act")).length).toBe(1);
+      expect(posted.filter((p) => p.body.includes("did not act")).length).toBe(0);
+      expect(logs.some((l) => l.includes("answer round admitted"))).toBe(true);
     });
   });
 

@@ -147,10 +147,11 @@ export async function handleWorkerSkipLatchGate(opts: WorkerLatchSkipGateOpts): 
   }
   let admitted = false;
   let silentHandled = false;
+  const harnessMode = config.harnessMode ?? "legacy";
   if (
     !recoveredFollowUp &&
     latched.why === "round-cap" &&
-    (config.harnessMode ?? "legacy") === "legacy" &&
+    (harnessMode === "legacy" || harnessMode === "pi") &&
     job.mode === "follow-up" &&
     row.kind === "follow-up"
   ) {
@@ -172,7 +173,7 @@ export async function handleWorkerSkipLatchGate(opts: WorkerLatchSkipGateOpts): 
         maxConflictRounds: effectiveConfig.maxConflictRounds,
         defaultBranch: job.defaultBranch ?? "",
         home: effectiveConfig.home,
-        isPi: false,
+        isPi: harnessMode === "pi",
         logger,
       });
       if (gate.decision === "admit") {

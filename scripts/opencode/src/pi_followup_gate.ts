@@ -177,6 +177,11 @@ function piFollowUpWorkForSnapshot(
  * Compact gate entry for the worker: keeps `pi_jobs.ts` under the file-size
  * ratchet by evaluating the documented no-op in one call. Non-GitHub forges
  * keep today's behavior (always work, feedback flag from the snapshot).
+ *
+ * A stored round-cap answer grant counts as feedback work on either forge:
+ * when `answerGrantAdmitted` is set the gate reports work and never skips,
+ * so the admitted round is not dropped as a no-op. Ordinary Pi follow-ups
+ * are unchanged.
  */
 export function decidePiFollowUpGate(
   snapshot: PrSnapshot,
@@ -186,8 +191,18 @@ export function decidePiFollowUpGate(
     botUsername: string;
     forgeKind?: string | undefined;
     fallbackHasFeedback: boolean;
+    answerGrantAdmitted?: boolean | undefined;
   }
 ): PiFollowUpWork & { skip: boolean } {
+  if (opts.answerGrantAdmitted === true) {
+    return {
+      hasWork: true,
+      hasFeedbackWork: true,
+      hasCiWork: false,
+      reason: "pi follow-up: answer round past cap",
+      skip: false,
+    };
+  }
   if (opts.forgeKind !== "github") {
     return {
       hasWork: true,
@@ -218,11 +233,18 @@ export interface PiFollowUpGateState {
   liveHeadSha: string;
   /** Durable latch store the snapshot was built from; unset keeps the per-HOME fallback. */
   skipLatches?: SkipLatchStore | undefined;
+  /** Answer-round grant for this trigger; when set the completion write is
+   * forge-neutral, preserves the grant, and fails closed like legacy. */
+  answerGrant?: { kind: "comment" | "review"; id: number } | undefined;
 }
 
 /**
  * Best-effort handled-marker write guarded in one call so the worker stays
- * small. No-ops unless a GitHub follow-up produced a non-skipped result.
+ * small. No-ops unless a follow-up produced a non-skipped result. GitHub
+ * keeps today's behavior; Gitea stays a no-op except for an answer-round
+ * grant, which is forge-neutral and fail-closed like the legacy completion
+ * write so a completion failure surfaces instead of silently dropping the
+ * handling.
  */
 async function recordPiFollowUpHandledIfNeeded(opts: {
   home: string;
@@ -239,9 +261,12 @@ async function recordPiFollowUpHandledIfNeeded(opts: {
   feedbackReviewIds: readonly number[];
   hasFeedbackWork: boolean;
   skipLatches?: SkipLatchStore | undefined;
+  answerGrant?: { kind: "comment" | "review"; id: number } | undefined;
 }): Promise<void> {
   if (opts.kind !== "follow-up" || opts.prNumber === undefined) return;
-  if (!opts.snapshot || opts.status === "skipped" || opts.forgeKind !== "github") return;
+  if (!opts.snapshot || opts.status === "skipped") return;
+  const isAnswerGrant = opts.answerGrant !== undefined;
+  if (opts.forgeKind !== "github" && !isAnswerGrant) return;
   await recordPiFollowUpHandled({
     home: opts.home,
     owner: opts.owner,
@@ -254,6 +279,7 @@ async function recordPiFollowUpHandledIfNeeded(opts: {
     feedbackReviewIds: opts.feedbackReviewIds,
     hasFeedbackWork: opts.hasFeedbackWork,
     ...(opts.skipLatches ? { skipLatches: opts.skipLatches } : {}),
+    ...(isAnswerGrant ? { answerGrant: opts.answerGrant, failClosed: true as const } : {}),
   });
 }
 
@@ -284,6 +310,7 @@ export async function recordPiFollowUpGateStateIfNeeded(
     feedbackReviewIds: state.feedbackReviewIds,
     hasFeedbackWork: state.hasFeedbackWork,
     skipLatches: state.skipLatches ?? base.skipLatches,
+    ...(state.answerGrant ? { answerGrant: state.answerGrant } : {}),
   });
 }
 
@@ -320,6 +347,8 @@ async function recordPiFollowUpHandled(opts: {
   feedbackReviewIds: readonly number[];
   hasFeedbackWork: boolean;
   skipLatches?: SkipLatchStore | undefined;
+  answerGrant?: { kind: "comment" | "review"; id: number } | undefined;
+  failClosed?: true | undefined;
 }): Promise<void> {
   const store = opts.skipLatches ?? skipLatchesFor({ home: opts.home });
   const key = { owner: opts.owner, repo: opts.repo, issueNumber: opts.issueNumber };
@@ -362,6 +391,16 @@ async function recordPiFollowUpHandled(opts: {
 
   let handledCommentIds = [...current.handledCommentIds, ...opts.feedbackCommentIds];
   const handledReviewIds = [...current.handledReviewIds, ...opts.feedbackReviewIds];
+  // An answer-round grant durably records its trigger even when the bounded
+  // brief omitted it from the feedback id lists: the trigger id advances
+  // with the feedback round below, and a redelivered trigger then hits
+  // `comment-already-handled` instead of a second grant or notice.
+  if (opts.answerGrant?.kind === "comment" && !handledCommentIds.includes(opts.answerGrant.id)) {
+    handledCommentIds.push(opts.answerGrant.id);
+  }
+  if (opts.answerGrant?.kind === "review" && !handledReviewIds.includes(opts.answerGrant.id)) {
+    handledReviewIds.push(opts.answerGrant.id);
+  }
   const handledReviewFindings = [...current.handledReviewFindings];
   handledCommentIds = handledCommentIds.filter((id) => {
     const finding = findingById.get(id);
@@ -372,6 +411,7 @@ async function recordPiFollowUpHandled(opts: {
 
   const uniqueComments = [...new Set(handledCommentIds)];
   const uniqueReviews = [...new Set(handledReviewIds)];
+  const { preservedFollowUpExtras } = await import("./followup_latch.ts");
   try {
     await store.put(key, {
       followup: {
@@ -382,14 +422,16 @@ async function recordPiFollowUpHandled(opts: {
         handledReviewIds: uniqueReviews,
         handledReviewFindings: uniqueFindings(handledReviewFindings),
         updatedAt: new Date().toISOString(),
-        ...(current.suggestionHold ? { suggestionHold: current.suggestionHold } : {}),
-        ...(current.prClosing ? { prClosing: current.prClosing } : {}),
+        ...preservedFollowUpExtras(current),
       },
     });
   } catch (err) {
     // The lease/generation fence rejects loudly so the tick settles like
-    // legacy; every other latch blip stays best-effort.
+    // legacy; an answer-round completion write fails closed like legacy so
+    // the tick surfaces instead of silently dropping the handling. Every
+    // other latch blip stays best-effort.
     if (err instanceof LatchFenceRejected || err instanceof LatchFenceUnsupported) throw err;
+    if (opts.failClosed === true) throw err;
     // Fail-open: handled markers are best-effort.
   }
   const failed = opts.snapshot.ci.failed;
