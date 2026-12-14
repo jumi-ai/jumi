@@ -7,7 +7,7 @@ import {
   readFollowUpLatch,
 } from "./followup.ts";
 import type { PrSnapshot } from "./pr_snapshot.ts";
-import { LatchFenceRejected, LatchFenceUnsupported, type SkipLatchStore, skipLatchesFor } from "./skip_latches.ts";
+import { type SkipLatchStore, skipLatchesFor } from "./skip_latches.ts";
 
 const JUMI_REVIEW_MARKER = "<!-- jumi-review:";
 
@@ -30,6 +30,12 @@ function shaForReview(review: {
 
 function findingKey(id: number, sha: string): string {
   return `${id}:${sha.toLowerCase()}`;
+}
+
+/** Settled CI authorizes work only with an unhandled failure, or when a
+ * thrown forge list hides the checks (never read as settled-green). */
+function piCiWorkForSnapshot(snapshot: PrSnapshot): boolean {
+  return (!snapshot.ci.pending && snapshot.ci.unhandled.length > 0) || Boolean(snapshot.ci.lookupFailed);
 }
 
 /** Workflow completion wakes: GitHub `workflow_job`/`workflow_run` and the sibling check wakes. */
@@ -142,7 +148,6 @@ function piFollowUpWorkForSnapshot(
     }
   }
 
-  const ciLookupUnknown = Boolean(snapshot.ci.lookupFailed);
   // Pending CI is not settled-green: with no feedback work the follow-up
   // waits for the sibling check wake instead of completing as a no-op.
   // Mirrors the legacy `decide` `ci-pending` branch (`hold: skipped`) and
@@ -161,7 +166,7 @@ function piFollowUpWorkForSnapshot(
   // not a green bill. Keep the lookup error distinct from an empty list so
   // a transient list failure never reads as settled-green and silently
   // drops the follow-up; the tick runs/retries with degraded CI evidence.
-  const ciWork = (!snapshot.ci.pending && snapshot.ci.unhandled.length > 0) || ciLookupUnknown;
+  const ciWork = piCiWorkForSnapshot(snapshot);
   const hasWork = feedbackWork || ciWork;
   return {
     hasWork,
@@ -176,7 +181,12 @@ function piFollowUpWorkForSnapshot(
 /**
  * Compact gate entry for the worker: keeps `pi_jobs.ts` under the file-size
  * ratchet by evaluating the documented no-op in one call. Non-GitHub forges
- * keep today's behavior (always work, feedback flag from the snapshot).
+ * use the filtered snapshot feedback flag (`fallbackHasFeedback`, already
+ * policy-filtered) plus live CI from the snapshot, so a green-CI wake with
+ * no unhandled feedback skips like GitHub instead of starting a no-op
+ * session; the shared `decide()` table in `pi_followup_cap.ts` still vetoes
+ * capped feedback on every forge, and the handled-marker write below is
+ * forge-neutral so the counter advances on both forges.
  *
  * A stored round-cap answer grant counts as feedback work on either forge:
  * when `answerGrantAdmitted` is set the gate reports work and never skips,
@@ -208,12 +218,32 @@ export function decidePiFollowUpGate(
     };
   }
   if (opts.forgeKind !== "github") {
+    const feedbackWork = opts.fallbackHasFeedback === true;
+    // Forge parity with the GitHub gate above: pending CI is not
+    // settled-green, so with no feedback work the follow-up waits for the
+    // sibling check wake instead of completing as a no-op. CI alone
+    // authorizes only when settled with an unhandled failure (or a lookup
+    // failure that hides the checks), so a green-CI wake with no unhandled
+    // feedback skips and a red-CI wake keeps its CI-work signal.
+    if (!feedbackWork && snapshot.ci.pending && snapshot.ciGateWait !== "none") {
+      return {
+        hasWork: false,
+        hasFeedbackWork: feedbackWork,
+        hasCiWork: false,
+        reason: CI_PENDING_REASON,
+        skip: true,
+      };
+    }
+    const ciWork = piCiWorkForSnapshot(snapshot);
+    const hasWork = feedbackWork || ciWork;
     return {
-      hasWork: true,
-      hasFeedbackWork: opts.fallbackHasFeedback,
-      hasCiWork: false,
-      reason: "pi follow-up: non-github forge keeps today's behavior",
-      skip: false,
+      hasWork,
+      hasFeedbackWork: feedbackWork,
+      hasCiWork: ciWork,
+      reason: hasWork
+        ? "pi follow-up: unhandled work on live head"
+        : "pi follow-up: no unhandled feedback or CI failure on live head",
+      skip: !hasWork,
     };
   }
   const gate = piFollowUpWorkForSnapshot(snapshot, {
@@ -243,12 +273,11 @@ export interface PiFollowUpGateState {
 }
 
 /**
- * Best-effort handled-marker write guarded in one call so the worker stays
- * small. No-ops unless a follow-up produced a non-skipped result. GitHub
- * keeps today's behavior; Gitea stays a no-op except for an answer-round
- * grant, which is forge-neutral and fail-closed like the legacy completion
- * write so a completion failure surfaces instead of silently dropping the
- * handling.
+ * Handled-marker write guarded in one call so the worker stays
+ * small. No-ops unless a follow-up produced a non-skipped result. Forge-neutral
+ * and fail-closed like the legacy completion write: a counter read or write
+ * failure surfaces through failure handling instead of silently permitting
+ * unlimited rounds.
  */
 async function recordPiFollowUpHandledIfNeeded(opts: {
   home: string;
@@ -269,8 +298,6 @@ async function recordPiFollowUpHandledIfNeeded(opts: {
 }): Promise<void> {
   if (opts.kind !== "follow-up" || opts.prNumber === undefined) return;
   if (!opts.snapshot || opts.status === "skipped") return;
-  const isAnswerGrant = opts.answerGrant !== undefined;
-  if (opts.forgeKind !== "github" && !isAnswerGrant) return;
   await recordPiFollowUpHandled({
     home: opts.home,
     owner: opts.owner,
@@ -283,7 +310,7 @@ async function recordPiFollowUpHandledIfNeeded(opts: {
     feedbackReviewIds: opts.feedbackReviewIds,
     hasFeedbackWork: opts.hasFeedbackWork,
     ...(opts.skipLatches ? { skipLatches: opts.skipLatches } : {}),
-    ...(isAnswerGrant ? { answerGrant: opts.answerGrant, failClosed: true as const } : {}),
+    ...(opts.answerGrant ? { answerGrant: opts.answerGrant, failClosed: true as const } : {}),
   });
 }
 
@@ -356,12 +383,7 @@ async function recordPiFollowUpHandled(opts: {
 }): Promise<void> {
   const store = opts.skipLatches ?? skipLatchesFor({ home: opts.home });
   const key = { owner: opts.owner, repo: opts.repo, issueNumber: opts.issueNumber };
-  let current: Awaited<ReturnType<typeof readFollowUpLatch>>;
-  try {
-    current = await readFollowUpLatch(store, key);
-  } catch {
-    return;
-  }
+  const current: Awaited<ReturnType<typeof readFollowUpLatch>> = await readFollowUpLatch(store, key);
   const items = opts.snapshot.items as FollowUpItems & {
     jumiStickies?: Array<{ id: number; body?: string | null }>;
     jumiReviews?: Array<{ id: number; body?: string | null; content?: string | null; commit_id?: string | null }>;
@@ -416,44 +438,29 @@ async function recordPiFollowUpHandled(opts: {
   const uniqueComments = [...new Set(handledCommentIds)];
   const uniqueReviews = [...new Set(handledReviewIds)];
   const { preservedFollowUpExtras } = await import("./followup_latch.ts");
-  try {
-    await store.put(key, {
-      followup: {
-        prNumber: opts.prNumber,
-        round: opts.hasFeedbackWork ? current.round + 1 : current.round,
-        lastHeadSha: opts.liveHeadSha,
-        handledCommentIds: uniqueComments,
-        handledReviewIds: uniqueReviews,
-        handledReviewFindings: uniqueFindings(handledReviewFindings),
-        updatedAt: new Date().toISOString(),
-        ...preservedFollowUpExtras(current),
-      },
-    });
-  } catch (err) {
-    // The lease/generation fence rejects loudly so the tick settles like
-    // legacy; an answer-round completion write fails closed like legacy so
-    // the tick surfaces instead of silently dropping the handling. Every
-    // other latch blip stays best-effort.
-    if (err instanceof LatchFenceRejected || err instanceof LatchFenceUnsupported) throw err;
-    if (opts.failClosed === true) throw err;
-    // Fail-open: handled markers are best-effort.
-  }
+  await store.put(key, {
+    followup: {
+      prNumber: opts.prNumber,
+      round: opts.hasFeedbackWork ? current.round + 1 : current.round,
+      lastHeadSha: opts.liveHeadSha,
+      handledCommentIds: uniqueComments,
+      handledReviewIds: uniqueReviews,
+      handledReviewFindings: uniqueFindings(handledReviewFindings),
+      updatedAt: new Date().toISOString(),
+      ...preservedFollowUpExtras(current),
+    },
+  });
   const failed = opts.snapshot.ci.failed;
   if (failed.length > 0) {
-    try {
-      await recordCiHandled({
-        home: opts.home,
-        owner: opts.owner,
-        repo: opts.repo,
-        issueNumber: opts.issueNumber,
-        prNumber: opts.prNumber,
-        sha: opts.liveHeadSha,
-        checks: failed as never,
-        skipLatches: store,
-      });
-    } catch (err) {
-      if (err instanceof LatchFenceRejected || err instanceof LatchFenceUnsupported) throw err;
-      // Fail-open like legacy.
-    }
+    await recordCiHandled({
+      home: opts.home,
+      owner: opts.owner,
+      repo: opts.repo,
+      issueNumber: opts.issueNumber,
+      prNumber: opts.prNumber,
+      sha: opts.liveHeadSha,
+      checks: failed as never,
+      skipLatches: store,
+    });
   }
 }
