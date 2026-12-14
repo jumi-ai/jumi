@@ -132,11 +132,10 @@ export async function evaluatePiFollowUpCap(
   if (opts.answerGrantAdmitted === true) {
     return { kind: "run", hasFeedbackWork: true, hasCiWork: false, answerRoundPastCap: false };
   }
-  // Non-GitHub forges keep today's always-work behavior so no-feedback
-  // Gitea follow-ups still reach the session and publication guards. The
-  // feedback flag still comes from the filtered snapshot, so the shared
-  // `decide()` table below vetoes capped feedback on every forge and the
-  // counter still advances through the forge-neutral handled write.
+  // Non-GitHub forges use the filtered snapshot feedback flag plus live
+  // CI from the snapshot, so the shared `decide()` table below vetoes
+  // capped feedback on every forge and the counter still advances through
+  // the forge-neutral handled write.
   const piWork = decidePiFollowUpGate(snapshot, {
     liveHeadSha: opts.liveHeadSha,
     ...(opts.triggerEvent ? { triggerEvent: opts.triggerEvent } : {}),
@@ -256,7 +255,7 @@ export async function evaluatePiFollowUpCap(
     // branches keep Pi's own gate text so the sibling-check wait and the
     // no-work hold settlement stay as today.
     if (final.why === "ci-pending" || final.why === "no-unhandled-feedback") {
-      if (!piWork.hasWork)
+      if (!piWork.hasWork || (!piWork.hasFeedbackWork && !piWork.hasCiWork))
         return {
           kind: "skip",
           reason: piWork.reason,
@@ -265,11 +264,12 @@ export async function evaluatePiFollowUpCap(
           hasFeedbackWork: piWork.hasFeedbackWork,
           hasCiWork: piWork.hasCiWork,
         };
-      // Pi sees work but the shared table sees none (Gitea always-work
-      // with no snapshot feedback, or a lookup-failed divergence): keep Pi
-      // admitted so no-feedback Gitea follow-ups still reach the session
-      // and publication guards. Cap vetoes live outside this branch, so
-      // capped feedback is still refused on every forge.
+      // Pi sees work the shared table cannot see (for example settled
+      // CI work on a non-GitHub forge, or a lookup-failed divergence with
+      // unhandled CI): keep Pi admitted. A no-work Pi gate (both work
+      // flags false) skips like GitHub above so an ignored/untrusted-only
+      // wake never starts a no-op model session. Cap vetoes live outside
+      // this branch, so capped feedback is still refused on every forge.
       return {
         kind: "run",
         hasFeedbackWork: piWork.hasFeedbackWork,

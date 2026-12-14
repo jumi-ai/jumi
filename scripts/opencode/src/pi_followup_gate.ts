@@ -32,6 +32,12 @@ function findingKey(id: number, sha: string): string {
   return `${id}:${sha.toLowerCase()}`;
 }
 
+/** Settled CI authorizes work only with an unhandled failure, or when a
+ * thrown forge list hides the checks (never read as settled-green). */
+function piCiWorkForSnapshot(snapshot: PrSnapshot): boolean {
+  return (!snapshot.ci.pending && snapshot.ci.unhandled.length > 0) || Boolean(snapshot.ci.lookupFailed);
+}
+
 /** Workflow completion wakes: GitHub `workflow_job`/`workflow_run` and the sibling check wakes. */
 function isPiFollowUpWorkflowWake(event?: string | null): boolean {
   if (!event) return false;
@@ -142,7 +148,6 @@ function piFollowUpWorkForSnapshot(
     }
   }
 
-  const ciLookupUnknown = Boolean(snapshot.ci.lookupFailed);
   // Pending CI is not settled-green: with no feedback work the follow-up
   // waits for the sibling check wake instead of completing as a no-op.
   // Mirrors the legacy `decide` `ci-pending` branch (`hold: skipped`) and
@@ -161,7 +166,7 @@ function piFollowUpWorkForSnapshot(
   // not a green bill. Keep the lookup error distinct from an empty list so
   // a transient list failure never reads as settled-green and silently
   // drops the follow-up; the tick runs/retries with degraded CI evidence.
-  const ciWork = (!snapshot.ci.pending && snapshot.ci.unhandled.length > 0) || ciLookupUnknown;
+  const ciWork = piCiWorkForSnapshot(snapshot);
   const hasWork = feedbackWork || ciWork;
   return {
     hasWork,
@@ -176,9 +181,10 @@ function piFollowUpWorkForSnapshot(
 /**
  * Compact gate entry for the worker: keeps `pi_jobs.ts` under the file-size
  * ratchet by evaluating the documented no-op in one call. Non-GitHub forges
- * keep today's behavior (always work, feedback flag from the snapshot) so
- * no-feedback Gitea follow-ups still reach the session and publication
- * guards; the shared `decide()` table in `pi_followup_cap.ts` still vetoes
+ * use the filtered snapshot feedback flag (`fallbackHasFeedback`, already
+ * policy-filtered) plus live CI from the snapshot, so a green-CI wake with
+ * no unhandled feedback skips like GitHub instead of starting a no-op
+ * session; the shared `decide()` table in `pi_followup_cap.ts` still vetoes
  * capped feedback on every forge, and the handled-marker write below is
  * forge-neutral so the counter advances on both forges.
  *
@@ -212,12 +218,32 @@ export function decidePiFollowUpGate(
     };
   }
   if (opts.forgeKind !== "github") {
+    const feedbackWork = opts.fallbackHasFeedback === true;
+    // Forge parity with the GitHub gate above: pending CI is not
+    // settled-green, so with no feedback work the follow-up waits for the
+    // sibling check wake instead of completing as a no-op. CI alone
+    // authorizes only when settled with an unhandled failure (or a lookup
+    // failure that hides the checks), so a green-CI wake with no unhandled
+    // feedback skips and a red-CI wake keeps its CI-work signal.
+    if (!feedbackWork && snapshot.ci.pending && snapshot.ciGateWait !== "none") {
+      return {
+        hasWork: false,
+        hasFeedbackWork: feedbackWork,
+        hasCiWork: false,
+        reason: CI_PENDING_REASON,
+        skip: true,
+      };
+    }
+    const ciWork = (!snapshot.ci.pending && snapshot.ci.unhandled.length > 0) || Boolean(snapshot.ci.lookupFailed);
+    const hasWork = feedbackWork || ciWork;
     return {
-      hasWork: true,
-      hasFeedbackWork: opts.fallbackHasFeedback,
-      hasCiWork: false,
-      reason: "pi follow-up: non-github forge keeps today's behavior",
-      skip: false,
+      hasWork,
+      hasFeedbackWork: feedbackWork,
+      hasCiWork: ciWork,
+      reason: hasWork
+        ? "pi follow-up: unhandled work on live head"
+        : "pi follow-up: no unhandled feedback or CI failure on live head",
+      skip: !hasWork,
     };
   }
   const gate = piFollowUpWorkForSnapshot(snapshot, {
