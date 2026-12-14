@@ -17,7 +17,7 @@ import { errorMessage } from "./util/error.ts";
 import { loginEquals } from "./util/login.ts";
 
 const JUMI_ISSUE_BRANCH = /^jumi\/issue-(\d+)-/;
-const RUNNER_FOOTER_RE = /_Jumi\s*·/;
+const RUNNER_FOOTER_RE = /_Jumi\s*·\s*pi\s*·/;
 const REMAINING_RE = /Remaining:\s*\n((?:\s*-\s*.*\n?)*)/;
 
 function escapeRegExp(text: string): string {

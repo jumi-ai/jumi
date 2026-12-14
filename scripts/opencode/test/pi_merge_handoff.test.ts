@@ -23,8 +23,7 @@ function policy() {
 }
 
 function livePull(overrides: Record<string, unknown> = {}) {
-  const inner =
-    "Refs #1297\n\nRemaining:\n- offline fixture alpha\n- offline fixture beta\n\n_Jumi · opencode · test-model_";
+  const inner = "Refs #1297\n\nRemaining:\n- offline fixture alpha\n- offline fixture beta\n\n_Jumi · pi · test-model_";
   return {
     number: 1298,
     title: "Implement 1297",
@@ -197,7 +196,7 @@ describe("pi merge handoff", () => {
 
   test("bare reference asks for disposition", async () => {
     const created: unknown[] = [];
-    const inner = "Refs #1297\n\n_Jumi · opencode · test-model_";
+    const inner = "Refs #1297\n\n_Jumi · pi · test-model_";
     const api = fakeApi({ pr: livePull({ body: wrapJumiPrBody(inner) }), created });
     const out = await handleWith(api, closedPayload(), "bare-1");
     expect(out.response.status).toBe(202);
@@ -217,7 +216,7 @@ describe("pi merge handoff", () => {
 
   test("normal closer produces no comment", async () => {
     const created: unknown[] = [];
-    const inner = "Fixes #1297\n\nRemaining:\n- offline fixture alpha\n\n_Jumi · opencode · test-model_";
+    const inner = "Fixes #1297\n\nRemaining:\n- offline fixture alpha\n\n_Jumi · pi · test-model_";
     const api = fakeApi({ pr: livePull({ body: wrapJumiPrBody(inner) }), created });
     const out = await handleWith(api, closedPayload(), "closer-1");
     expect(out.response.status).toBe(202);
@@ -270,7 +269,7 @@ describe("pi merge handoff", () => {
 
   test("post-merge checks qualify and are quoted", async () => {
     const created: unknown[] = [];
-    const inner = "Refs #1297\n\nPost-merge checks:\n- offline pg check\n\n_Jumi · opencode · test-model_";
+    const inner = "Refs #1297\n\nPost-merge checks:\n- offline pg check\n\n_Jumi · pi · test-model_";
     const api = fakeApi({ pr: livePull({ body: wrapJumiPrBody(inner) }), created });
     const out = await handleWith(api, closedPayload(), "postmerge-1");
     expect(out.response.status).toBe(202);
@@ -297,6 +296,15 @@ describe("pi merge handoff", () => {
     const created: unknown[] = [];
     const outNoFooter = await handleWith(fakeApi({ pr: noFooter, created }), closedPayload(), "footer-1");
     expect(outNoFooter.response.status).toBe(202);
+    expect(created).toHaveLength(0);
+  });
+
+  test("non-Pi runner footer produces no comment", async () => {
+    const created: unknown[] = [];
+    const inner = "Refs #1297\n\nRemaining:\n- offline fixture alpha\n\n_Jumi · opencode · test-model_";
+    const api = fakeApi({ pr: livePull({ body: wrapJumiPrBody(inner) }), created });
+    const out = await handleWith(api, closedPayload(), "nonpi-1");
+    expect(out.response.status).toBe(202);
     expect(created).toHaveLength(0);
   });
 
