@@ -13,9 +13,12 @@
  */
 
 export const BOARD_REPAIR_SCRIPT = `
-$("repair-recovery").addEventListener("click", async () => {
+const repairButton = $("repair-recovery");
+const repairNoteEl = $("repair-note");
+if (repairButton && repairNoteEl) {
+repairButton.addEventListener("click", async () => {
   const forge = state.forge || "gitea";
-  const note = $("repair-note");
+  const note = repairNoteEl;
   if (state.stale) { note.textContent = "Data is stale — refresh before confirming."; return; }
   const ok = window.confirm("Clear closed on " + forge + "? This only hides cards whose issue or PR is confirmed closed, and queues nothing.");
   if (!ok) return;
@@ -57,4 +60,5 @@ $("repair-recovery").addEventListener("click", async () => {
     note.textContent = "Clear closed did not land. Close and confirm again to try once more.";
   }
 });
+}
 `;
