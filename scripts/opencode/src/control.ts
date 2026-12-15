@@ -36,6 +36,7 @@ import {
   runSolControlTick,
   solRefreshTokenUrl,
 } from "./sol_control.ts";
+import { createSolSigninHandler } from "./sol_signin.ts";
 import { errorMessage } from "./util/error.ts";
 
 function log(message: string) {
@@ -390,6 +391,10 @@ export async function startControl(
     /** Test seam only: ordinal listener port/host. Production always uses the constant 3010. */
     deviceLoginPort?: number;
     deviceLoginHost?: string;
+    /** Test seam: fake JWKS endpoint for the Sol sign-in handler. */
+    jwksUrl?: string;
+    /** Test seam: fake token endpoint for Sol refresh/exchange. */
+    solTokenUrl?: string;
   } = {}
 ): Promise<{ stop: () => Promise<void>; closed: Promise<void>; port?: number; deviceLoginPort?: number }> {
   const logger = deps.logger ?? log;
@@ -438,7 +443,7 @@ export async function startControl(
     solSecretNamespace: config.solSecretNamespace ?? config.secretNamespace,
     now: deps.now,
     fetchImpl: deps.fetchImpl,
-    tokenUrl: solRefreshTokenUrl(),
+    tokenUrl: deps.solTokenUrl ?? solRefreshTokenUrl(),
     k8sApiUrl: config.k8sApiUrl,
     k8sNamespace: config.solSecretNamespace ?? config.secretNamespace,
     k8sSecretName: config.solSecretName,
@@ -465,6 +470,17 @@ export async function startControl(
     logger(`listening on ${server.hostname}:${server.port} role=control`);
     try {
       const ordinal = hostname();
+      const solSignin = createSolSigninHandler({
+        home: config.home,
+        grantFile: config.solGrantFile,
+        solSecretName: config.solSecretName,
+        state: solState,
+        tokenUrl: deps.solTokenUrl ?? solRefreshTokenUrl(),
+        ...(deps.jwksUrl ? { jwksUrl: deps.jwksUrl } : {}),
+        now: deps.now,
+        fetchImpl: deps.fetchImpl,
+        logger,
+      });
       const created = createOrdinalDeviceLoginServer({
         ordinal,
         role: "control",
@@ -478,6 +494,7 @@ export async function startControl(
         hasCodexRunner: true,
         isLeased: () => false,
         isLoginDead: () => (state.loginDead ? { dead: true, reason: state.loginDeadReason } : { dead: false }),
+        solSignin,
         logger,
         onResult: deviceLoginResultLogger(logger),
       });

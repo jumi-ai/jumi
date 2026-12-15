@@ -17,6 +17,17 @@ import { BOARD_MCP_KICK_ACTOR, BOARD_MCP_PATH, handleBoardMcp } from "./board_mc
 import { isBoardCandidateClosed } from "./board_recovery_closure.ts";
 import { handleBoardRecoveryRepair, runLocalRepair } from "./board_repair.ts";
 import { BOARD_REPAIR_SCRIPT } from "./board_repair_page.ts";
+import { BOARD_SOL_SIGNIN_SCRIPT, SOL_SIGNIN_CARD_HTML } from "./board_sol_page.ts";
+import {
+  handleSolSigninCancel,
+  handleSolSigninFinish,
+  handleSolSigninStart,
+  handleSolSigninStatus,
+  SOL_SIGNIN_BOARD_CANCEL_PATH,
+  SOL_SIGNIN_BOARD_FINISH_PATH,
+  SOL_SIGNIN_BOARD_START_PATH,
+  SOL_SIGNIN_BOARD_STATUS_PATH,
+} from "./board_sol_signin.ts";
 import {
   BOARD_BULK_PATH,
   BULK_CATALOG_SUFFIX,
@@ -1472,6 +1483,7 @@ button:disabled { opacity: 0.45; }
 <div id="codex-state" class="codex-state"></div>
 </div>
 </section>
+${SOL_SIGNIN_CARD_HTML}
 </section>
 <main id="layout">
 <div id="lists">
@@ -2345,6 +2357,7 @@ mountDeviceLogin({
   confirmPrompt: "Start Codex sign-in on ",
   confirmEffect: "This will: run a Codex device login on control and write control's retained Codex auth file.",
 });
+${BOARD_SOL_SIGNIN_SCRIPT}
 setInterval(load, 15000);
 load();
 ${BOARD_BULK_SCRIPT}
@@ -2521,6 +2534,31 @@ export function createBoardFetchHandler(deps: BoardHandlerDeps) {
       }
       if (request.method !== "POST") return json(405, { error: "method not allowed" });
       return handleDeviceLoginCancel(request, { fetchFn, logger });
+    }
+    // Sol sign-in on fixed control:3010 (homelab only, no selectable host,
+    // no peer forwarding). The pasted callback URL travels only in the POST
+    // body to control and is never logged or stored here.
+    if (
+      pathname === SOL_SIGNIN_BOARD_STATUS_PATH ||
+      pathname === SOL_SIGNIN_BOARD_START_PATH ||
+      pathname === SOL_SIGNIN_BOARD_CANCEL_PATH ||
+      pathname === SOL_SIGNIN_BOARD_FINISH_PATH
+    ) {
+      if (!homelab) return json(404, { error: "not found" });
+      if (pathname === SOL_SIGNIN_BOARD_STATUS_PATH) {
+        if (request.method !== "GET") return json(405, { error: "method not allowed" });
+        return handleSolSigninStatus(request, { fetchFn, logger });
+      }
+      if (pathname === SOL_SIGNIN_BOARD_START_PATH) {
+        if (request.method !== "POST") return json(405, { error: "method not allowed" });
+        return handleSolSigninStart(request, { fetchFn, logger });
+      }
+      if (pathname === SOL_SIGNIN_BOARD_CANCEL_PATH) {
+        if (request.method !== "POST") return json(405, { error: "method not allowed" });
+        return handleSolSigninCancel(request, { fetchFn, logger });
+      }
+      if (request.method !== "POST") return json(405, { error: "method not allowed" });
+      return handleSolSigninFinish(request, { fetchFn, logger });
     }
     if (pathname === BOARD_API_PATH) {
       if (request.method !== "GET") return json(405, { error: "method not allowed" });
