@@ -40,12 +40,15 @@ import {
   writeSolGrantDurably,
 } from "./sol_control.ts";
 import { SolIdTokenError, verifySolIdToken } from "./sol_id_token.ts";
+import {
+  SOL_BODY_MAX_BYTES,
+  SOL_CALLBACK_URL_MAX_LENGTH,
+  SOL_SIGNIN_CANCEL_PATH,
+  SOL_SIGNIN_FINISH_PATH,
+  SOL_SIGNIN_START_PATH,
+  SOL_SIGNIN_STATUS_PATH,
+} from "./sol_paths.ts";
 import { errorMessage } from "./util/error.ts";
-
-export const SOL_SIGNIN_STATUS_PATH = "/api/sol-signin/status";
-export const SOL_SIGNIN_START_PATH = "/api/sol-signin/start";
-export const SOL_SIGNIN_CANCEL_PATH = "/api/sol-signin/cancel";
-export const SOL_SIGNIN_FINISH_PATH = "/api/sol-signin/finish";
 
 export const SOL_SIGNIN_TARGET = "control" as const;
 export const SOL_SIGNIN_ATTEMPT_TTL_MS = 10 * 60 * 1000;
@@ -56,8 +59,6 @@ export const SOL_HOST_ID_FILE_SUFFIX = ".host-id" as const;
 
 const SOL_CALLBACK_PORT_MIN = 49_152;
 const SOL_CALLBACK_PORT_MAX_EXCLUSIVE = 65_536;
-const SOL_BODY_MAX_BYTES = 16_384;
-const SOL_CALLBACK_URL_MAX_LENGTH = 8_192;
 const SOL_EXCHANGE_TIMEOUT_MS = 30_000;
 const SOL_TOKENS_MAX_BYTES = 65_536;
 const SOL_ERROR_BODY_MAX_BYTES = 65_536;

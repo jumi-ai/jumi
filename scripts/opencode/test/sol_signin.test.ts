@@ -20,6 +20,12 @@ import {
 } from "../src/sol_control.ts";
 import { verifySolIdToken } from "../src/sol_id_token.ts";
 import {
+  SOL_SIGNIN_CANCEL_PATH,
+  SOL_SIGNIN_FINISH_PATH,
+  SOL_SIGNIN_START_PATH,
+  SOL_SIGNIN_STATUS_PATH,
+} from "../src/sol_paths.ts";
+import {
   createSolSigninHandler,
   isSolHostId,
   resolveSolSignInHostId,
@@ -28,10 +34,6 @@ import {
   SOL_SIGNIN_ATTEMPT_TTL_MS,
   SOL_SIGNIN_CALLBACK_HOST,
   SOL_SIGNIN_CALLBACK_PATH,
-  SOL_SIGNIN_CANCEL_PATH,
-  SOL_SIGNIN_FINISH_PATH,
-  SOL_SIGNIN_START_PATH,
-  SOL_SIGNIN_STATUS_PATH,
   SOL_SIGNIN_TARGET,
   solHostIdPath,
 } from "../src/sol_signin.ts";

@@ -1,4 +1,11 @@
-import { boardUsername, isAllowedBoardOrigin } from "./board.ts";
+import { boardUsername } from "./board.ts";
+import {
+  type BoardProxyFetchFn,
+  checkBoardJsonWrite,
+  fetchBoardHop,
+  boardJson as json,
+  readCappedJson,
+} from "./board_proxy.ts";
 import { errorMessage } from "./util/error.ts";
 
 /**
@@ -69,8 +76,6 @@ export interface DeviceLoginBoardStatus {
   loginDead?: boolean;
   loginDeadReason?: string;
 }
-
-type BoardDeviceFetchFn = (input: string, init?: RequestInit) => Promise<Response>;
 
 const DNS_LABEL = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/;
 
@@ -201,77 +206,6 @@ export function sanitizeDeviceLoginStatus(
   return status;
 }
 
-function forwardedHeaders(request: Request): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const name of [
-    "x-forwarded-user",
-    "x-forwarded-email",
-    "x-auth-request-user",
-    "x-remote-user",
-    "x-forwarded-proto",
-    "x-forwarded-host",
-    "origin",
-  ]) {
-    const value = request.headers.get(name);
-    if (value != null && value !== "") out[name] = value;
-  }
-  return out;
-}
-
-async function readCappedJson(response: Response, maxBytes: number): Promise<unknown> {
-  const declared = response.headers?.get("content-length");
-  if (declared != null) {
-    const n = Number.parseInt(declared, 10);
-    if (Number.isFinite(n) && n > maxBytes) throw new Error("ordinal body too large");
-  }
-  const reader = response.body?.getReader();
-  if (!reader) throw new Error("ordinal body unreadable");
-  const chunks: Uint8Array[] = [];
-  let seen = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (!value) continue;
-    seen += value.byteLength;
-    if (seen > maxBytes) {
-      await reader.cancel().catch(() => {});
-      throw new Error("ordinal body too large");
-    }
-    chunks.push(value);
-  }
-  return JSON.parse(new TextDecoder().decode(Buffer.concat(chunks)) as string) as unknown;
-}
-
-async function fetchOrdinal(
-  ordinal: string,
-  path: string,
-  request: Request,
-  init: RequestInit,
-  fetchFn: BoardDeviceFetchFn,
-  timeoutMs: number
-): Promise<Response> {
-  const target = `http://${ordinal}:${DEVICE_LOGIN_ORDINAL_PORT}${path}`;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    return await fetchFn(target, {
-      ...init,
-      headers: { ...forwardedHeaders(request), ...(init.headers as Record<string, string> | undefined) },
-      signal: controller.signal,
-      redirect: "error",
-    });
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-function json(status: number, body: unknown): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
-  });
-}
-
 function ordinalOf(body: unknown, query: URLSearchParams): string {
   const rec = (body ?? {}) as Record<string, unknown>;
   const fromBody = typeof rec.ordinal === "string" ? rec.ordinal.trim() : "";
@@ -287,7 +221,7 @@ function roleOf(body: unknown, query: URLSearchParams): string {
 }
 
 export interface DeviceLoginProxyDeps {
-  fetchFn?: BoardDeviceFetchFn;
+  fetchFn?: BoardProxyFetchFn;
   timeoutMs?: number;
   logger?: (message: string) => void;
 }
@@ -311,9 +245,8 @@ export async function handleDeviceLoginStatus(request: Request, deps: DeviceLogi
   const timeoutMs = deps.timeoutMs ?? DEVICE_LOGIN_FETCH_TIMEOUT_MS;
   let response: Response;
   try {
-    response = await fetchOrdinal(
-      ordinal,
-      ORDINAL_STATUS_PATH,
+    response = await fetchBoardHop(
+      `http://${ordinal}:${DEVICE_LOGIN_ORDINAL_PORT}${ORDINAL_STATUS_PATH}`,
       request,
       { method: "GET", headers: { Accept: "application/json" } },
       fetchFn,
@@ -328,7 +261,7 @@ export async function handleDeviceLoginStatus(request: Request, deps: DeviceLogi
   }
   let parsed: unknown;
   try {
-    parsed = await readCappedJson(response, DEVICE_LOGIN_FETCH_MAX_BYTES);
+    parsed = await readCappedJson(response, DEVICE_LOGIN_FETCH_MAX_BYTES, "ordinal");
   } catch {
     return json(502, { error: "ordinal unavailable", ordinal, role, available: false });
   }
@@ -345,9 +278,11 @@ async function handleDeviceLoginWrite(
   const logger = deps.logger ?? ((message: string) => console.log(`[board] ${message}`));
   const actor = boardUsername(request) ?? "";
   if (!actor) return json(401, { error: "missing edge identity" });
-  const contentType = request.headers.get("content-type")?.split(";")[0].trim().toLowerCase();
-  if (contentType !== "application/json") return json(400, { error: "invalid device login payload" });
-  if (!isAllowedBoardOrigin(request)) return json(403, { error: "forbidden" });
+  const rejected = checkBoardJsonWrite(request, {
+    invalidContentTypeError: "invalid device login payload",
+    requireOrigin: false,
+  });
+  if (rejected) return rejected;
   let body: unknown;
   try {
     const text = await request.text();
@@ -372,9 +307,8 @@ async function handleDeviceLoginWrite(
   const ordinalPath = kind === "start" ? ORDINAL_START_PATH : ORDINAL_CANCEL_PATH;
   let response: Response;
   try {
-    response = await fetchOrdinal(
-      ordinal,
-      ordinalPath,
+    response = await fetchBoardHop(
+      `http://${ordinal}:${DEVICE_LOGIN_ORDINAL_PORT}${ordinalPath}`,
       request,
       {
         method: "POST",
@@ -393,7 +327,7 @@ async function handleDeviceLoginWrite(
   if (!response.ok) {
     let code: unknown;
     try {
-      code = await readCappedJson(response, DEVICE_LOGIN_FETCH_MAX_BYTES);
+      code = await readCappedJson(response, DEVICE_LOGIN_FETCH_MAX_BYTES, "ordinal");
     } catch {
       code = undefined;
     }
@@ -425,7 +359,7 @@ async function handleDeviceLoginWrite(
   }
   let parsed: unknown;
   try {
-    parsed = await readCappedJson(response, DEVICE_LOGIN_FETCH_MAX_BYTES);
+    parsed = await readCappedJson(response, DEVICE_LOGIN_FETCH_MAX_BYTES, "ordinal");
   } catch {
     return json(502, { error: "ordinal unavailable", ordinal, role, available: false });
   }

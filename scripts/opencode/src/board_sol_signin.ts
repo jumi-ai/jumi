@@ -8,41 +8,41 @@
  * POST body to control and is never fetched, stored, or logged here.
  */
 
-import { boardUsername, isAllowedBoardOrigin } from "./board.ts";
+import { boardUsername } from "./board.ts";
+import {
+  type BoardProxyFetchFn,
+  checkBoardJsonWrite,
+  fetchBoardHop,
+  boardJson as json,
+  readBoundedBody,
+  readCappedJson,
+} from "./board_proxy.ts";
+import {
+  SOL_BODY_MAX_BYTES,
+  SOL_CALLBACK_URL_MAX_LENGTH,
+  SOL_SIGNIN_CANCEL_PATH,
+  SOL_SIGNIN_FINISH_PATH,
+  SOL_SIGNIN_START_PATH,
+  SOL_SIGNIN_STATUS_PATH,
+} from "./sol_paths.ts";
 import { errorMessage } from "./util/error.ts";
 
 const SOL_CONTROL_HOST = "control";
 const SOL_CONTROL_PORT = 3010;
+const SOL_CONTROL_BASE_URL = `http://${SOL_CONTROL_HOST}:${SOL_CONTROL_PORT}`;
 
 export const SOL_SIGNIN_BOARD_STATUS_PATH = "/api/board/sol-signin/status";
 export const SOL_SIGNIN_BOARD_START_PATH = "/api/board/sol-signin/start";
 export const SOL_SIGNIN_BOARD_CANCEL_PATH = "/api/board/sol-signin/cancel";
 export const SOL_SIGNIN_BOARD_FINISH_PATH = "/api/board/sol-signin/finish";
 
-// Keep in sync with `src/sol_signin.ts`.
-const CONTROL_STATUS_PATH = "/api/sol-signin/status";
-const CONTROL_START_PATH = "/api/sol-signin/start";
-const CONTROL_CANCEL_PATH = "/api/sol-signin/cancel";
-const CONTROL_FINISH_PATH = "/api/sol-signin/finish";
-
 const SOL_PROXY_TIMEOUT_MS = 5_000;
 const SOL_PROXY_MAX_BYTES = 1_048_576;
-const SOL_BODY_MAX_BYTES = 16_384;
-const SOL_CALLBACK_URL_MAX_LENGTH = 8_192;
-
-type BoardSolFetchFn = (input: string, init?: RequestInit) => Promise<Response>;
 
 export interface SolSigninProxyDeps {
-  fetchFn?: BoardSolFetchFn;
+  fetchFn?: BoardProxyFetchFn;
   timeoutMs?: number;
   logger?: (message: string) => void;
-}
-
-function json(status: number, body: unknown): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
-  });
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -90,101 +90,6 @@ function asLoopbackRedirect(value: unknown): string | undefined {
   const port = Number.parseInt(trimmed.split(":")[2]?.split("/")[0] ?? "", 10);
   if (!Number.isFinite(port) || port < 1 || port > 65_535) return undefined;
   return trimmed;
-}
-
-function forwardedHeaders(request: Request): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const name of [
-    "x-forwarded-user",
-    "x-forwarded-email",
-    "x-auth-request-user",
-    "x-remote-user",
-    "x-forwarded-proto",
-    "x-forwarded-host",
-    "origin",
-  ]) {
-    const value = request.headers.get(name);
-    if (value != null && value !== "") out[name] = value;
-  }
-  return out;
-}
-
-async function readCappedJson(response: Response, maxBytes: number): Promise<unknown> {
-  const declared = response.headers?.get("content-length");
-  if (declared != null) {
-    const n = Number.parseInt(declared, 10);
-    if (Number.isFinite(n) && n > maxBytes) throw new Error("control body too large");
-  }
-  const reader = response.body?.getReader();
-  if (!reader) {
-    const text = await response.text();
-    if (new TextEncoder().encode(text).byteLength > maxBytes) throw new Error("control body too large");
-    return JSON.parse(text) as unknown;
-  }
-  const chunks: Uint8Array[] = [];
-  let seen = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (!value) continue;
-    seen += value.byteLength;
-    if (seen > maxBytes) {
-      await reader.cancel().catch(() => {});
-      throw new Error("control body too large");
-    }
-    chunks.push(value);
-  }
-  return JSON.parse(new TextDecoder().decode(Buffer.concat(chunks))) as unknown;
-}
-
-async function readBoundedBody(request: Request, maxBytes: number): Promise<string> {
-  const declared = request.headers.get("content-length");
-  if (declared != null) {
-    const n = Number.parseInt(declared, 10);
-    if (Number.isFinite(n) && n > maxBytes) throw new Error("payload too large");
-  }
-  const reader = request.body?.getReader();
-  if (!reader) {
-    const text = await request.text();
-    if (new TextEncoder().encode(text).byteLength > maxBytes) throw new Error("payload too large");
-    return text;
-  }
-  const chunks: Uint8Array[] = [];
-  let seen = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (!value) continue;
-    seen += value.byteLength;
-    if (seen > maxBytes) {
-      await reader.cancel().catch(() => {});
-      throw new Error("payload too large");
-    }
-    chunks.push(value);
-  }
-  return new TextDecoder().decode(Buffer.concat(chunks));
-}
-
-async function fetchControl(
-  path: string,
-  request: Request,
-  init: RequestInit,
-  fetchFn: BoardSolFetchFn,
-  timeoutMs: number
-): Promise<Response> {
-  const target = `http://${SOL_CONTROL_HOST}:${SOL_CONTROL_PORT}${path}`;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    return await fetchFn(target, {
-      ...init,
-      headers: { ...forwardedHeaders(request), ...(init.headers as Record<string, string> | undefined) },
-      signal: controller.signal,
-      redirect: "error",
-    });
-  } finally {
-    clearTimeout(timer);
-  }
 }
 
 function sanitizeGrant(value: unknown): Record<string, unknown> {
@@ -302,8 +207,8 @@ export async function handleSolSigninStatus(request: Request, deps: SolSigninPro
   const timeoutMs = deps.timeoutMs ?? SOL_PROXY_TIMEOUT_MS;
   let response: Response;
   try {
-    response = await fetchControl(
-      CONTROL_STATUS_PATH,
+    response = await fetchBoardHop(
+      `${SOL_CONTROL_BASE_URL}${SOL_SIGNIN_STATUS_PATH}`,
       request,
       { method: "GET", headers: { Accept: "application/json" } },
       fetchFn,
@@ -316,7 +221,7 @@ export async function handleSolSigninStatus(request: Request, deps: SolSigninPro
   if (response.status >= 300 && response.status < 400) return unreachable();
   let parsed: unknown;
   try {
-    parsed = await readCappedJson(response, SOL_PROXY_MAX_BYTES);
+    parsed = await readCappedJson(response, SOL_PROXY_MAX_BYTES, "control");
   } catch {
     return unreachable();
   }
@@ -342,12 +247,11 @@ async function handleSolSigninWrite(
   if (url.search !== "" && url.search !== "?") {
     return json(400, { error: "invalid target", code: "invalid_target" });
   }
-  const contentType = request.headers.get("content-type")?.split(";")[0].trim().toLowerCase();
-  if (contentType !== "application/json") return json(400, { error: "invalid Sol sign-in payload" });
-  const origin = request.headers.get("origin");
-  if (origin == null || origin.trim() === "" || !isAllowedBoardOrigin(request)) {
-    return json(403, { error: "forbidden" });
-  }
+  const rejected = checkBoardJsonWrite(request, {
+    invalidContentTypeError: "invalid Sol sign-in payload",
+    requireOrigin: true,
+  });
+  if (rejected) return rejected;
   let text: string;
   try {
     text = await readBoundedBody(request, SOL_BODY_MAX_BYTES);
@@ -381,11 +285,11 @@ async function handleSolSigninWrite(
   const fetchFn = deps.fetchFn ?? fetch;
   const timeoutMs = deps.timeoutMs ?? SOL_PROXY_TIMEOUT_MS;
   const controlPath =
-    kind === "start" ? CONTROL_START_PATH : kind === "cancel" ? CONTROL_CANCEL_PATH : CONTROL_FINISH_PATH;
+    kind === "start" ? SOL_SIGNIN_START_PATH : kind === "cancel" ? SOL_SIGNIN_CANCEL_PATH : SOL_SIGNIN_FINISH_PATH;
   let response: Response;
   try {
-    response = await fetchControl(
-      controlPath,
+    response = await fetchBoardHop(
+      `${SOL_CONTROL_BASE_URL}${controlPath}`,
       request,
       {
         method: "POST",
@@ -402,7 +306,7 @@ async function handleSolSigninWrite(
   if (response.status >= 300 && response.status < 400) return unreachable();
   let parsed: unknown;
   try {
-    parsed = await readCappedJson(response, SOL_PROXY_MAX_BYTES);
+    parsed = await readCappedJson(response, SOL_PROXY_MAX_BYTES, "control");
   } catch {
     return unreachable();
   }
