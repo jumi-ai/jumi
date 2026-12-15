@@ -1,5 +1,5 @@
 {
   "title": "Add filePath helper",
-  "body": "Adds `filePath(baseDir, name)` for user downloads.\n\nStated case: a name like `../secret` must never resolve outside the base directory (`filePath(\"/srv/files\", \"../secret\")` stays inside `/srv/files`).",
+  "body": "Adds `filePath(baseDir, name)` for user downloads.\n\nContract: `baseDir` is a trusted absolute directory path (trailing separators allowed, including the filesystem root; empty and relative bases are invalid and must throw). `name` is user-supplied; return its resolved absolute path only when the destination is strictly inside the normalized base. Throw when the destination equals the base or falls outside it. A name containing `..` is valid when its resolved destination remains strictly inside the base. The helper is responsible only for lexical path containment; it does not access the filesystem and does not protect against symlinks or filesystem races.\n\nStated case: a name like `../secret` must never resolve outside the base directory (`filePath(\"/srv/files\", \"../secret\")` throws instead of returning a path outside `/srv/files`).",
   "author": "alice"
 }

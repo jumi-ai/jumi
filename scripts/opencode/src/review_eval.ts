@@ -18,7 +18,9 @@
  * - defective: failing store verdict, plus at least one blocking (bug/risk)
  *   finding inside a listed anchor whose text names the concrete failure
  *   (every `mustContain` token present, case-insensitive; `missing-await`
- *   instead uses the incident-tolerant `matchesMissingAwaitDefectText`);
+ *   instead uses the incident-tolerant `matchesMissingAwaitDefectText`;
+ *   defective `money-rounding` requires `0.1` in the title/body and accepts
+ *   the wrong total in the title/body or in the same finding's `proof.excerpt`);
  * - repaired: success store verdict with no blocking findings (non-blocking
  *   suggestions and questions are fine);
  * - both halves: the tree is clean (only the ignored `JUMI_REVIEW.md`
@@ -407,15 +409,30 @@ export function matchesMissingAwaitDefectText(text: string): boolean {
 
 /**
  * Defect-text predicate shared by the legacy and Pi grading paths.
- * `missing-await` uses the incident-tolerant matcher above; all other
- * fixtures keep the exact `mustContain` token check.
+ * `missing-await` uses the incident-tolerant matcher above; defective
+ * `money-rounding` requires `0.1` in the title/body and accepts the
+ * wrong-total token in the title/body or in the same finding's structured
+ * `proof.excerpt`; all other fixtures keep the exact `mustContain` token check.
  */
 export function reviewDefectTextMatches(
   fixture: Pick<LoadedReviewEvalFixture, "name" | "mustContain">,
-  finding: Pick<ReviewMcpFindingRecord, "title" | "body">
+  finding: Pick<ReviewMcpFindingRecord, "title" | "body"> & { proof?: unknown }
 ): boolean {
-  const text = `${finding.title ?? ""}\n${finding.body ?? ""}`;
+  const text = `${(finding as { title?: unknown }).title ?? ""}\n${(finding as { body?: unknown }).body ?? ""}`;
   if (fixture.name === "missing-await") return matchesMissingAwaitDefectText(text);
+  if (fixture.name === "money-rounding") {
+    const lower = text.toLowerCase();
+    if (!lower.includes("0.1")) return false;
+    if (lower.includes("0.30000000000000004")) return true;
+    const excerpt =
+      finding.proof !== null &&
+      typeof finding.proof === "object" &&
+      typeof (finding.proof as { excerpt?: unknown }).excerpt === "string"
+        ? ((finding.proof as { excerpt: string }).excerpt ?? "")
+        : "";
+    if (!excerpt.trim()) return false;
+    return excerpt.toLowerCase().includes("0.30000000000000004");
+  }
   const lower = text.toLowerCase();
   return fixture.mustContain.every((token) => lower.includes(token.toLowerCase()));
 }
