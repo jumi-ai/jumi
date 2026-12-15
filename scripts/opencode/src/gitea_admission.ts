@@ -1,3 +1,4 @@
+import { isPullRequestIssue } from "./assignee.ts";
 import { errorMessage } from "./util/error.ts";
 import { isObjectLike } from "./util/object.ts";
 
@@ -158,10 +159,24 @@ export async function decideSameRepoOnlyForEvent(
   const record = parsed as Record<string, unknown>;
   const repository = record.repository;
   const direct = record.pull_request;
-  const fallback = opts?.includeIssueFallback === true ? record.issue : undefined;
-  const pull = (direct ?? fallback) as
-    | { number?: unknown; head?: { repo?: { full_name?: unknown } | null } | null }
-    | undefined;
+  let pull: { number?: unknown; head?: { repo?: { full_name?: unknown } | null } | null } | undefined;
+  if (isObjectLike(direct)) {
+    pull = direct as { number?: unknown; head?: { repo?: { full_name?: unknown } | null } | null };
+  } else if (opts?.includeIssueFallback === true) {
+    const fallback = record.issue;
+    if (isObjectLike(fallback)) {
+      // Ordinary issues carry `pull_request: null` (or no marker): they start
+      // from the admitted repo default branch and need no PR head lookup.
+      // Only PR-backed issue envelopes count as PR evidence for the
+      // same-repo head check.
+      const isPrBacked = isPullRequestIssue(fallback as { pull_request?: unknown; is_pull?: boolean });
+      if (!isPrBacked) return { kind: "proceed" };
+      pull = fallback as {
+        number?: unknown;
+        head?: { repo?: { full_name?: unknown } | null } | null;
+      };
+    }
+  }
   if (!isObjectLike(repository) || pull === undefined || pull === null || !isObjectLike(pull)) {
     return { kind: "proceed" };
   }
