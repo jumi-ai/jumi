@@ -18,6 +18,7 @@
 import { createHash, randomBytes, randomInt, randomUUID } from "node:crypto";
 import { chmod, mkdir, open, readFile, rename, rm } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
+import { BodyTooLargeError, readBoundedText } from "./http_cap.ts";
 import {
   type ChatGptCredentialRecord,
   hasChatGptDirectScope,
@@ -48,7 +49,6 @@ import {
   SOL_SIGNIN_START_PATH,
   SOL_SIGNIN_STATUS_PATH,
 } from "./sol_paths.ts";
-import { errorMessage } from "./util/error.ts";
 
 export const SOL_SIGNIN_TARGET = "control" as const;
 export const SOL_SIGNIN_ATTEMPT_TTL_MS = 10 * 60 * 1000;
@@ -219,34 +219,6 @@ function hasControlChars(value: string): boolean {
   return false;
 }
 
-async function readBoundedBody(request: Request, maxBytes: number): Promise<string> {
-  const declared = request.headers.get("content-length");
-  if (declared != null) {
-    const n = Number.parseInt(declared, 10);
-    if (Number.isFinite(n) && n > maxBytes) throw new Error("payload too large");
-  }
-  const reader = request.body?.getReader();
-  if (!reader) {
-    const text = await request.text();
-    if (new TextEncoder().encode(text).byteLength > maxBytes) throw new Error("payload too large");
-    return text;
-  }
-  const chunks: Uint8Array[] = [];
-  let seen = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (!value) continue;
-    seen += value.byteLength;
-    if (seen > maxBytes) {
-      await reader.cancel().catch(() => {});
-      throw new Error("payload too large");
-    }
-    chunks.push(value);
-  }
-  return new TextDecoder().decode(Buffer.concat(chunks));
-}
-
 type JsonBodyResult =
   | { ok: true; body: Record<string, unknown> }
   | { ok: false; status: number; code: string; error: string };
@@ -254,9 +226,9 @@ type JsonBodyResult =
 async function readJsonObjectBody(request: Request): Promise<JsonBodyResult> {
   let text: string;
   try {
-    text = await readBoundedBody(request, SOL_BODY_MAX_BYTES);
+    text = await readBoundedText(request, SOL_BODY_MAX_BYTES);
   } catch (err) {
-    if (errorMessage(err) === "payload too large") {
+    if (err instanceof BodyTooLargeError) {
       return { ok: false, status: 413, code: "payload_too_large", error: "Sol sign-in payload too large" };
     }
     return { ok: false, status: 400, code: "invalid_payload", error: "invalid Sol sign-in payload" };
@@ -271,34 +243,6 @@ async function readJsonObjectBody(request: Request): Promise<JsonBodyResult> {
     return { ok: false, status: 400, code: "invalid_payload", error: "invalid Sol sign-in payload" };
   }
   return { ok: true, body: parsed };
-}
-
-async function readCappedResponseText(response: Response, maxBytes: number): Promise<string> {
-  const declared = response.headers?.get("content-length");
-  if (declared != null) {
-    const n = Number.parseInt(declared, 10);
-    if (Number.isFinite(n) && n > maxBytes) throw new Error("response too large");
-  }
-  const reader = response.body?.getReader();
-  if (!reader) {
-    const text = await response.text();
-    if (new TextEncoder().encode(text).byteLength > maxBytes) throw new Error("response too large");
-    return text;
-  }
-  const chunks: Uint8Array[] = [];
-  let seen = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (!value) continue;
-    seen += value.byteLength;
-    if (seen > maxBytes) {
-      await reader.cancel().catch(() => {});
-      throw new Error("response too large");
-    }
-    chunks.push(value);
-  }
-  return new TextDecoder().decode(Buffer.concat(chunks));
 }
 
 function randomToken(): string {
@@ -1010,7 +954,7 @@ export function createSolSigninHandler(options: SolSigninOptions): (request: Req
     if (!response.ok) {
       let bodyText = "";
       try {
-        bodyText = await readCappedResponseText(response, SOL_ERROR_BODY_MAX_BYTES);
+        bodyText = await readBoundedText(response, SOL_ERROR_BODY_MAX_BYTES);
       } catch {
         bodyText = "";
       }
@@ -1029,7 +973,7 @@ export function createSolSigninHandler(options: SolSigninOptions): (request: Req
     }
     let text: string;
     try {
-      text = await readCappedResponseText(response, SOL_TOKENS_MAX_BYTES);
+      text = await readBoundedText(response, SOL_TOKENS_MAX_BYTES);
     } catch {
       failAttempt(progress, "provider_error", "ChatGPT token response is unreadable");
       return;

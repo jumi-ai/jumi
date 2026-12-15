@@ -9,6 +9,7 @@
  */
 
 import { isAllowedBoardOrigin } from "./board.ts";
+import { BodyTooLargeError, readBoundedText } from "./http_cap.ts";
 
 export type BoardProxyFetchFn = (input: string, init?: RequestInit) => Promise<Response>;
 
@@ -37,59 +38,23 @@ function forwardedEdgeHeaders(request: Request): Record<string, string> {
 }
 
 export async function readCappedJson(response: Response, maxBytes: number, label: string): Promise<unknown> {
-  const declared = response.headers?.get("content-length");
-  if (declared != null) {
-    const n = Number.parseInt(declared, 10);
-    if (Number.isFinite(n) && n > maxBytes) throw new Error(`${label} body too large`);
+  let text: string;
+  try {
+    text = await readBoundedText(response, maxBytes);
+  } catch (err) {
+    if (err instanceof BodyTooLargeError) throw new Error(`${label} body too large`);
+    throw err;
   }
-  const reader = response.body?.getReader();
-  if (!reader) {
-    const text = await response.text();
-    if (new TextEncoder().encode(text).byteLength > maxBytes) throw new Error(`${label} body too large`);
-    return JSON.parse(text) as unknown;
-  }
-  const chunks: Uint8Array[] = [];
-  let seen = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (!value) continue;
-    seen += value.byteLength;
-    if (seen > maxBytes) {
-      await reader.cancel().catch(() => {});
-      throw new Error(`${label} body too large`);
-    }
-    chunks.push(value);
-  }
-  return JSON.parse(new TextDecoder().decode(Buffer.concat(chunks))) as unknown;
+  return JSON.parse(text) as unknown;
 }
 
 export async function readBoundedBody(request: Request, maxBytes: number): Promise<string> {
-  const declared = request.headers.get("content-length");
-  if (declared != null) {
-    const n = Number.parseInt(declared, 10);
-    if (Number.isFinite(n) && n > maxBytes) throw new Error("payload too large");
+  try {
+    return await readBoundedText(request, maxBytes);
+  } catch (err) {
+    if (err instanceof BodyTooLargeError) throw new Error("payload too large");
+    throw err;
   }
-  const reader = request.body?.getReader();
-  if (!reader) {
-    const text = await request.text();
-    if (new TextEncoder().encode(text).byteLength > maxBytes) throw new Error("payload too large");
-    return text;
-  }
-  const chunks: Uint8Array[] = [];
-  let seen = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (!value) continue;
-    seen += value.byteLength;
-    if (seen > maxBytes) {
-      await reader.cancel().catch(() => {});
-      throw new Error("payload too large");
-    }
-    chunks.push(value);
-  }
-  return new TextDecoder().decode(Buffer.concat(chunks));
 }
 
 export async function fetchBoardHop(

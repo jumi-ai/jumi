@@ -7,6 +7,8 @@
  * provider body is ever echoed in an error message or log line.
  */
 
+import { BodyTooLargeError, readBoundedText } from "./http_cap.ts";
+
 type SolIdTokenFetch = (input: string, init?: RequestInit) => Promise<Response>;
 
 export class SolIdTokenError extends Error {
@@ -125,36 +127,6 @@ function parseSolIdToken(token: string): ParsedJwt {
   };
 }
 
-async function readCappedText(response: Response, maxBytes: number): Promise<string> {
-  const declared = response.headers?.get("content-length");
-  if (declared != null) {
-    const n = Number.parseInt(declared, 10);
-    if (Number.isFinite(n) && n > maxBytes) throw new SolIdTokenError("jwks_invalid", "JWKS response too large");
-  }
-  const reader = response.body?.getReader();
-  if (!reader) {
-    const text = await response.text();
-    if (new TextEncoder().encode(text).byteLength > maxBytes) {
-      throw new SolIdTokenError("jwks_invalid", "JWKS response too large");
-    }
-    return text;
-  }
-  const chunks: Uint8Array[] = [];
-  let seen = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (!value) continue;
-    seen += value.byteLength;
-    if (seen > maxBytes) {
-      await reader.cancel().catch(() => {});
-      throw new SolIdTokenError("jwks_invalid", "JWKS response too large");
-    }
-    chunks.push(value);
-  }
-  return new TextDecoder().decode(Buffer.concat(chunks));
-}
-
 async function fetchJwks(url: string, fetchImpl: SolIdTokenFetch, timeoutMs: number): Promise<JsonWebKey[]> {
   let response: Response;
   try {
@@ -173,8 +145,10 @@ async function fetchJwks(url: string, fetchImpl: SolIdTokenFetch, timeoutMs: num
   if (!response.ok) {
     throw new SolIdTokenError("jwks_unavailable", `OpenAI JWKS failed (${response.status})`);
   }
-  const text = await readCappedText(response, MAX_JWKS_BYTES).catch((err) => {
-    if (err instanceof SolIdTokenError) throw err;
+  const text = await readBoundedText(response, MAX_JWKS_BYTES).catch((err) => {
+    if (err instanceof BodyTooLargeError) {
+      throw new SolIdTokenError("jwks_invalid", "JWKS response too large");
+    }
     throw new SolIdTokenError("jwks_unavailable", "OpenAI JWKS is unreadable");
   });
   let parsed: unknown;
