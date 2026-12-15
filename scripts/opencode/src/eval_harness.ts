@@ -17,6 +17,7 @@
  */
 
 import { mkdir } from "node:fs/promises";
+import { type EvalGoRequestReceipt, evalSpendFromGoReceipts } from "./eval_go_spend.ts";
 import { evalCatalogModelOf, evalForgeMode, isEvalCandidateModel, tryLoopbackGoRoute } from "./eval_pi_go_route.ts";
 import { validatePiStartupEnv } from "./pi_env.ts";
 import { selectPiGoCandidateRoute, selectPiGoRoute } from "./pi_opencode_go.ts";
@@ -342,43 +343,47 @@ function tokenCellsFromObject(obj: Record<string, unknown>): {
 }
 
 /**
- * Conservative token estimate in USD: `(input + cached) / 1M * input price +
- * (output + reasoning) / 1M * output price`. Cached input counts at the full
- * input price; reasoning counts at the output price (output includes
- * reasoning, so this never undercounts when a provider reports both).
- * Returns `undefined` when the usage states no token cell at all (unknown,
- * never zero): a stated zero stays measurable with spend `0`.
+ * Spark list-price estimate in USD: `input / 1M * input price + output /
+ * 1M * output price`, where cached input is already covered by counting
+ * `input + cached` once (SDK input is exclusive) and reasoning output is
+ * already covered by `output` alone (output includes reasoning, so adding
+ * reasoning again would double-count). Returns `undefined` unless the usage
+ * states complete input and output totals (unknown, never zero): a stated
+ * zero stays measurable with spend `0`, but SDK defaults, partial counts,
+ * and a free SKU cannot establish a price.
  *
- * Spark-only estimate (jumi#1316): never apply Spark list prices to the
- * Flash/Ember candidates. Callers pass the resolved route model; candidate
- * models return `undefined` here so a budgeted run stops as unmeasurable
- * instead of guessing rates or inferring free usage.
+ * Spark-only estimate (jumi#1316, jumi#1323): never apply Spark list prices
+ * to the Flash/Ember candidates or a free SKU. Callers pass the resolved
+ * route model (and SKU); candidate models or `free` return `undefined` so a
+ * budgeted run stops as unmeasurable instead of guessing rates or inferring
+ * free usage.
  */
-export function evalListEstimateUsdFrom(usage: unknown, model?: string): number | undefined {
+export function evalListEstimateUsdFrom(usage: unknown, model?: string, sku?: string): number | undefined {
   if (typeof model === "string" && isEvalCandidateModel(model.trim())) return undefined;
+  if (typeof sku === "string" && sku.trim().toLowerCase() === "free") return undefined;
   if (!usage || typeof usage !== "object") return undefined;
   let input = 0;
   let cached = 0;
   let output = 0;
-  let reasoning = 0;
-  let seen = false;
+  let seenInput = false;
+  let seenCached = false;
+  let seenOutput = false;
   const add = (cells: { input?: number; cached?: number; output?: number; reasoning?: number }) => {
     if (cells.input !== undefined) {
-      seen = true;
+      seenInput = true;
       input += cells.input;
     }
     if (cells.cached !== undefined) {
-      seen = true;
+      seenCached = true;
       cached += cells.cached;
     }
     if (cells.output !== undefined) {
-      seen = true;
+      seenOutput = true;
       output += cells.output;
     }
-    if (cells.reasoning !== undefined) {
-      seen = true;
-      reasoning += cells.reasoning;
-    }
+    // Reasoning is already included in output: count output once, never
+    // output + reasoning. Cached input is exclusive in SDK usage, so
+    // input + cached counts the inclusive total once.
   };
   if (usage instanceof Map) {
     for (const value of usage.values()) {
@@ -388,10 +393,14 @@ export function evalListEstimateUsdFrom(usage: unknown, model?: string): number 
   } else {
     add(tokenCellsFromObject(usage as Record<string, unknown>));
   }
-  if (!seen) return undefined;
+  // Complete totals for every request: input and output must both be
+  // stated. Partial counts (input-only, output-only, cache/reasoning-only)
+  // and SDK defaults with no stated totals cannot establish a price.
+  // A stated zero for both stays measurable at $0.
+  if (!seenInput || !seenOutput) return undefined;
+  void seenCached;
   return (
-    ((input + cached) / 1_000_000) * EVAL_SPEND_INPUT_USD_PER_M +
-    ((output + reasoning) / 1_000_000) * EVAL_SPEND_OUTPUT_USD_PER_M
+    ((input + cached) / 1_000_000) * EVAL_SPEND_INPUT_USD_PER_M + (output / 1_000_000) * EVAL_SPEND_OUTPUT_USD_PER_M
   );
 }
 
@@ -401,21 +410,61 @@ export function evalListEstimateUsdFrom(usage: unknown, model?: string): number 
  * else unmeasurable (`spendUsd: null`). An explicit `allowanceUsd` (for
  * example from the scripted `piInvoke` seam) wins over anything in `usage`.
  *
- * Model identity rides along (jumi#1316): pass the resolved route model so
- * Flash/Ember candidates never take the Spark list-price path. Candidates
- * price from the explicit provider allowance only (including a reported
- * zero verified through the SDK path); without trustworthy pricing under a
- * budget they stay unmeasurable so the run stops instead of guessing.
+ * Model identity rides along (jumi#1316, jumi#1323): pass the resolved route
+ * model (and SKU) so Flash/Ember candidates and a free SKU never take the
+ * Spark list-price path. Candidates price from the explicit provider
+ * allowance only (including a reported zero verified through the SDK
+ * path); without trustworthy pricing under a budget they stay unmeasurable
+ * so the run stops instead of guessing. Spark prices complete provider
+ * token totals only (input and output); SDK defaults, partial counts, and
+ * a free SKU cannot establish a price.
  */
-export function evalSpendForRun(input: { usage?: unknown; allowanceUsd?: unknown; model?: string }): {
+export function evalSpendForRun(input: {
+  usage?: unknown;
+  allowanceUsd?: unknown;
+  model?: string;
+  sku?: string;
+  tokenComplete?: boolean;
+  allowanceComplete?: boolean;
+}): {
   spendUsd: number | null;
   spendSource: EvalSpendSource;
 } {
-  const allowance = evalAllowanceUsdFrom(input.usage, input.allowanceUsd);
-  if (allowance !== undefined) return { spendUsd: allowance, spendSource: "allowance" };
-  const estimate = evalListEstimateUsdFrom(input.usage, input.model);
+  if (input.allowanceComplete !== false) {
+    const allowance = evalAllowanceUsdFrom(input.usage, input.allowanceUsd);
+    if (allowance !== undefined) return { spendUsd: allowance, spendSource: "allowance" };
+  }
+  if (input.tokenComplete === false) return { spendUsd: null, spendSource: "unknown" };
+  const estimate = evalListEstimateUsdFrom(input.usage, input.model, input.sku);
   if (estimate !== undefined) return { spendUsd: estimate, spendSource: "list-estimate" };
   return { spendUsd: null, spendSource: "unknown" };
+}
+
+export function evalPiSpendFromReceiptsOrFallback(opts: {
+  receipts: readonly EvalGoRequestReceipt[];
+  fallbackUsage: unknown;
+  fallbackAllowance?: unknown;
+  model: string;
+  sku?: string;
+  tokenComplete?: boolean;
+  allowanceComplete?: boolean;
+}): { usage: unknown; spendUsd: number | null; spendSource: EvalSpendSource } {
+  if (opts.receipts.length > 0) {
+    const { spendUsd, spendSource, usage } = evalSpendFromGoReceipts(opts.receipts, {
+      model: opts.model,
+      ...(opts.sku ? { sku: opts.sku } : {}),
+    });
+    return { usage: evalUsageOrNull(usage), spendUsd, spendSource };
+  }
+  const { spendUsd, spendSource } = evalSpendForRun({
+    usage: opts.fallbackUsage,
+    allowanceUsd: opts.fallbackAllowance,
+    model: opts.model,
+    ...(opts.sku ? { sku: opts.sku } : {}),
+    ...(opts.tokenComplete !== undefined ? { tokenComplete: opts.tokenComplete } : {}),
+    ...(opts.allowanceComplete !== undefined ? { allowanceComplete: opts.allowanceComplete } : {}),
+  });
+  return { usage: evalUsageOrNull(opts.fallbackUsage), spendUsd, spendSource };
 }
 
 /** Parse `--budget-usd <n>`: finite and > 0, else throw (never silently drop a cap). */

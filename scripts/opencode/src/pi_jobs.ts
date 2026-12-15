@@ -285,9 +285,16 @@ export function piSessionToAdapterResult(
   message: string,
   provider?: PiProviderOutcome | null
 ): PiAdapterResult {
-  const telemetry: { usage?: PiProviderOutcome["usage"]; allowanceUsd?: number } = {};
+  const telemetry: {
+    usage?: PiProviderOutcome["usage"];
+    allowanceUsd?: number;
+    tokenComplete?: boolean;
+    allowanceComplete?: boolean;
+  } = {};
   if (provider?.usage !== undefined) telemetry.usage = provider.usage;
   if (provider?.allowanceUsd !== undefined) telemetry.allowanceUsd = provider.allowanceUsd;
+  if (provider?.tokenComplete !== undefined) telemetry.tokenComplete = provider.tokenComplete;
+  if (provider?.allowanceComplete !== undefined) telemetry.allowanceComplete = provider.allowanceComplete;
   if (status === "complete") {
     if (provider?.stopReason === "error" || provider?.stopReason === "aborted") {
       return classifyPiProviderOutcome(provider ?? null);
@@ -311,7 +318,9 @@ export function piSessionToAdapterResult(
       provider.errorMessage !== undefined ||
       provider.status !== undefined ||
       provider.usage !== undefined ||
-      provider.allowanceUsd !== undefined)
+      provider.allowanceUsd !== undefined ||
+      provider.tokenComplete !== undefined ||
+      provider.allowanceComplete !== undefined)
   ) {
     return classified;
   }

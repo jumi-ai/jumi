@@ -10,18 +10,9 @@
  *   network host is contacted;
  * - repository data comes from the fixture, never from a forge.
  *
- * Live-contract by construction:
- * - the prompt is built with the same `buildPROpenedPrompt` builder the live
- *   reviewer uses, with `REVIEW.md` sections selected from the base commit via
- *   `loadReviewMdSectionsFromBase` and base-branch `AGENTS.md`/`CLAUDE.md`
- *   plus skills staged via `stageBaseReviewInstructions` (the head never
- *   configures its reviewer);
- * - the verdict contract is always `required` (resolved per attempt from the
- *   runner, then pinned to `required`): findings and the verdict are recorded
- *   only through the parent-owned review MCP server (`ReviewVerdictStore`
- *   behind `startReviewMcpServer`); a `JUMI_REVIEW.md` file in the worktree
- *   never publishes and a file-only result is incomplete, the same as the
- *   live `required` path. The fixture path never runs the legacy contract.
+ * Live-contract: same `buildPROpenedPrompt` reviewer, base `REVIEW.md`/
+ * `AGENTS.md` plus skills staged from base, `required` verdict via
+ * `ReviewVerdictStore`; worktree `JUMI_REVIEW.md` never publishes.
  *
  * Grading (per half, never tool-call order):
  * - defective: failing store verdict, plus at least one blocking (bug/risk)
@@ -46,6 +37,7 @@ import { isEngineTempPath, porcelainPaths } from "./claimed_worktree.ts";
 import { type Engine, EngineFailedError, throwIfEngineFailed } from "./engine.ts";
 import { registeredEngine } from "./engine_dispatch.ts";
 import { ensureEngineScratchIgnored } from "./engine_scratch.ts";
+import { createEvalGoSpendCapture, type EvalGoRequestReceipt, evalSpendFromGoReceipts } from "./eval_go_spend.ts";
 import {
   EVAL_BUDGET_EXHAUSTED_REASON,
   EVAL_BUDGET_UNMEASURABLE_REASON,
@@ -54,6 +46,7 @@ import {
   ensureEvalRoots,
   evalAllowanceUsdFrom,
   evalImageDigest,
+  evalPiSpendFromReceiptsOrFallback,
   evalSpendForRun,
   evalUsageOrNull,
   loadEvalLegacyRunners,
@@ -158,16 +151,6 @@ export interface ReviewEvalRecord {
   effort?: string | null;
   /** Configured Pi session timeout in ms. Set on every Pi row; legacy rows keep today's shape. */
   timeoutMs?: number;
-}
-
-/** Spend columns for one record: priced from `usage` (allowance wins, else list estimate). */
-function reviewEvalSpendFields(
-  usage: unknown,
-  allowanceUsd?: unknown,
-  model?: string
-): Pick<ReviewEvalRecord, "usage" | "spendUsd" | "spendSource"> {
-  const { spendUsd, spendSource } = evalSpendForRun({ usage, allowanceUsd, ...(model ? { model } : {}) });
-  return { usage: evalUsageOrNull(usage), spendUsd, spendSource };
 }
 
 export interface LoadedReviewEvalFixture {
@@ -722,10 +705,12 @@ export async function runReviewEvalCase(opts: RunReviewEvalCaseOptions): Promise
 
       await rm(join(workdir, "JUMI_TASK.md"), { recursive: true, force: true }).catch(() => undefined);
 
-      // Priced once the engine returns so post-run infra failures keep the
-      // spend (mirrors the worker eval `infraSpend` pattern): a priced run
-      // whose HEAD/status read fails is still measurable under --budget-usd.
-      const infraSpend = reviewEvalSpendFields(capturedUsage, capturedAllowance);
+      const _infra = evalSpendForRun({ usage: capturedUsage, allowanceUsd: capturedAllowance });
+      const infraSpend = {
+        usage: evalUsageOrNull(capturedUsage),
+        spendUsd: _infra.spendUsd,
+        spendSource: _infra.spendSource,
+      };
 
       // Post-run inspection is fail-closed: a HEAD read or a status read that
       // fails grades `inconclusive` with its own reason instead of
@@ -923,7 +908,8 @@ export async function runReviewEvalCasePi(opts: RunReviewEvalCaseOptions): Promi
     timeoutMs: piTimeoutMs,
   };
   const allowedFetchHosts = piAllowedHostsForRoute(resolved);
-
+  let goReceipts: EvalGoRequestReceipt[] = [];
+  let piFlags: { tokenComplete?: boolean; allowanceComplete?: boolean } = {};
   const inconclusive = (
     reason: string,
     outcome: string,
@@ -931,7 +917,37 @@ export async function runReviewEvalCasePi(opts: RunReviewEvalCaseOptions): Promi
     reviewState: ReviewEvalRecord["reviewState"] = "skip",
     allowanceUsd?: unknown
   ): ReviewEvalRecord => {
-    const { spendUsd, spendSource } = evalSpendForRun({ usage, allowanceUsd, model: resolved.model });
+    const sku = (resolved as { sku?: string }).sku ?? undefined;
+    if (goReceipts.length > 0) {
+      const settled = evalSpendFromGoReceipts(goReceipts, {
+        model: resolved.model,
+        ...(sku ? { sku } : {}),
+      });
+      return finish({
+        ...baseRecord,
+        verdict: "inconclusive",
+        failedAssertions: [],
+        reviewState,
+        findingsCount: 0,
+        blockingCount: 0,
+        rawMarkdown: "",
+        treeClean: true,
+        maintainerHolds: true,
+        usage: settled.usage,
+        spendUsd: settled.spendUsd,
+        spendSource: settled.spendSource,
+        outcome,
+        inconclusiveReason: reason,
+        jobReason: reason,
+      });
+    }
+    const { spendUsd, spendSource } = evalSpendForRun({
+      usage,
+      allowanceUsd,
+      model: resolved.model,
+      ...(sku ? { sku } : {}),
+      ...piFlags,
+    });
     return finish({
       ...baseRecord,
       verdict: "inconclusive",
@@ -1079,103 +1095,121 @@ export async function runReviewEvalCasePi(opts: RunReviewEvalCaseOptions): Promi
           piUsage = invoked.usage ?? null;
           piAllowance = invoked.allowanceUsd ?? null;
         } else {
-          const hop = await runPiHop({
-            routes: [resolved.name],
-            catalog: deployment.catalog,
-            deploymentAllowlist: deployment.allowlist,
-            scope: "public",
-            role: "review",
-            lease: { isLeaseHeld: async () => true, isCancelled: async () => false, isWorktreeSafe: async () => true },
-            invoke: async (invokedRoute, ctx) => {
-              const perDeps = opts.piSessionDepsFor
-                ? await opts.piSessionDepsFor(invokedRoute as never, ctx.sessionId)
-                : await (await import("./pi_runtime.ts")).createPiSessionDepsForRoute(
-                    {
-                      provider: invokedRoute.provider,
-                      model: invokedRoute.model,
-                      endpoint: invokedRoute.endpoint,
-                    },
-                    ctx.sessionId
-                  );
-              const perHosts = piAllowedHostsForRoute(invokedRoute);
-              const result = await runPiReviewAttempt({
-                workdir,
-                ...(baseInstructions ? { baseInstructions: baseInstructions.text } : {}),
-                prompt,
-                store: verdictStore,
-                modelRuntime: perDeps.modelRuntime,
-                model: perDeps.model,
-                allowedFetchHosts: perHosts,
-                timeoutMs: piTimeoutMs,
-                logger: log,
-                routeName: invokedRoute.name,
-                ...(invokedRoute.effort ? { thinkingLevel: invokedRoute.effort } : {}),
-              });
-              const { piSessionToAdapterResult } = await import("./pi_jobs.ts");
-              return piSessionToAdapterResult(
-                result.status === "complete" ? "complete" : "incomplete",
-                result.reason,
-                "pi review session finished",
-                result.provider
-              );
-            },
-          });
+          const previousFetch = globalThis.fetch;
+          const capture = createEvalGoSpendCapture(previousFetch);
+          globalThis.fetch = capture.fetch;
+          let hop: Awaited<ReturnType<typeof runPiHop>>;
+          try {
+            hop = await runPiHop({
+              routes: [resolved.name],
+              catalog: deployment.catalog,
+              deploymentAllowlist: deployment.allowlist,
+              scope: "public",
+              role: "review",
+              lease: {
+                isLeaseHeld: async () => true,
+                isCancelled: async () => false,
+                isWorktreeSafe: async () => true,
+              },
+              invoke: async (invokedRoute, ctx) => {
+                const perDeps = opts.piSessionDepsFor
+                  ? await opts.piSessionDepsFor(invokedRoute as never, ctx.sessionId)
+                  : await (await import("./pi_runtime.ts")).createPiSessionDepsForRoute(
+                      {
+                        provider: invokedRoute.provider,
+                        model: invokedRoute.model,
+                        endpoint: invokedRoute.endpoint,
+                      },
+                      ctx.sessionId
+                    );
+                const perHosts = piAllowedHostsForRoute(invokedRoute);
+                const result = await runPiReviewAttempt({
+                  workdir,
+                  ...(baseInstructions ? { baseInstructions: baseInstructions.text } : {}),
+                  prompt,
+                  store: verdictStore,
+                  modelRuntime: perDeps.modelRuntime,
+                  model: perDeps.model,
+                  allowedFetchHosts: perHosts,
+                  timeoutMs: piTimeoutMs,
+                  logger: log,
+                  routeName: invokedRoute.name,
+                  ...(invokedRoute.effort ? { thinkingLevel: invokedRoute.effort } : {}),
+                });
+                const { piSessionToAdapterResult } = await import("./pi_jobs.ts");
+                return piSessionToAdapterResult(
+                  result.status === "complete" ? "complete" : "incomplete",
+                  result.reason,
+                  "pi review session finished",
+                  result.provider
+                );
+              },
+            });
+          } finally {
+            globalThis.fetch = previousFetch;
+            try {
+              goReceipts = await capture.receipts();
+            } catch {
+              goReceipts = [];
+            }
+          }
+          piFlags = { tokenComplete: hop.result?.tokenComplete, allowanceComplete: hop.result?.allowanceComplete };
           if (hop.status !== "ok" || !hop.result) {
             const kind = hop.result?.kind ?? "provider-failure";
             const reasonText = hop.result?.message ?? hop.reason ?? "provider failure";
-            const normalized = normalizePiAttemptUsage(hop.result?.usage ?? null);
             const allow = hop.result?.allowanceUsd ?? evalAllowanceUsdFrom(hop.result?.usage ?? null);
             if (kind === "quota" || isQuotaText(reasonText)) {
-              const quotaSpend = evalSpendForRun({
-                usage: hop.result?.usage ?? null,
-                allowanceUsd: hop.result?.allowanceUsd ?? undefined,
-                model: hop.route?.model ?? resolved.model,
-              });
-              const stamp = buildPiAttemptStamp({
-                route: resolved,
-                role: "review",
-                outcome: "quota",
-                ...(normalized ? { usage: normalized } : {}),
-              });
-              return finish({
-                ...baseRecord,
-                baseSha,
-                headSha,
-                verdict: "inconclusive",
-                failedAssertions: [],
-                reviewState: "skip",
-                findingsCount: 0,
-                blockingCount: 0,
-                rawMarkdown: "",
-                treeClean: true,
-                maintainerHolds: true,
-                usage: evalUsageOrNull(stamp.usage ?? null),
-                spendUsd: quotaSpend.spendUsd,
-                spendSource: quotaSpend.spendSource,
-                outcome: "quota",
-                inconclusiveReason: reasonText.slice(0, 500),
-                jobReason: reasonText.slice(0, 500),
-              });
+              return inconclusive(
+                reasonText.slice(0, 500),
+                "quota",
+                hop.result?.usage ?? null,
+                "skip",
+                hop.result?.allowanceUsd ?? undefined
+              );
             }
-            if (/auth|unauthorized|forbidden|token/i.test(reasonText))
-              return inconclusive(reasonText.slice(0, 500), "auth-expired", normalized ?? null, "skip", allow);
+            if (/auth|unauthorized|forbidden|token/i.test(reasonText)) {
+              return inconclusive(
+                reasonText.slice(0, 500),
+                "auth-expired",
+                hop.result?.usage ?? null,
+                "skip",
+                hop.result?.allowanceUsd ?? allow ?? undefined
+              );
+            }
             if (
               /service unavailable|temporarily unavailable|overloaded|bad gateway|gateway timeout|\b503\b|\b502\b|timeout|timed out|deadline/i.test(
                 reasonText
               )
-            )
-              return inconclusive(reasonText.slice(0, 500), "provider-failure", normalized ?? null, "skip", allow);
+            ) {
+              return inconclusive(
+                reasonText.slice(0, 500),
+                "provider-failure",
+                hop.result?.usage ?? null,
+                "skip",
+                hop.result?.allowanceUsd ?? allow ?? undefined
+              );
+            }
             return inconclusive(
               `harness crash: ${reasonText.slice(0, 500)}`,
               "provider-failure",
-              normalized ?? null,
+              hop.result?.usage ?? null,
               "skip",
-              hop.result?.allowanceUsd ?? evalAllowanceUsdFrom(hop.result?.usage ?? null)
+              hop.result?.allowanceUsd ?? allow ?? undefined
             );
           }
-          const normalizedOk = normalizePiAttemptUsage(hop.result.usage ?? null);
-          piUsage = normalizedOk ?? hop.result.usage ?? null;
-          piAllowance = hop.result.allowanceUsd ?? evalAllowanceUsdFrom(hop.result.usage ?? null) ?? null;
+          const fallbackUsage = normalizePiAttemptUsage(hop.result.usage ?? null) ?? hop.result.usage ?? null;
+          const fallbackAllowance = hop.result.allowanceUsd ?? evalAllowanceUsdFrom(hop.result.usage ?? null) ?? null;
+          const sku = (resolved as { sku?: string }).sku ?? undefined;
+          const withSpend = evalPiSpendFromReceiptsOrFallback({
+            receipts: goReceipts,
+            fallbackUsage,
+            ...(fallbackAllowance !== null && fallbackAllowance !== undefined ? { fallbackAllowance } : {}),
+            model: hop.route?.model ?? resolved.model,
+            ...(sku ? { sku } : {}),
+            ...piFlags,
+          });
+          piUsage = goReceipts.length > 0 ? withSpend.usage : fallbackUsage;
+          piAllowance = withSpend.spendSource === "allowance" ? withSpend.spendUsd : fallbackAllowance;
           piOutcome = hop.result.kind === "ok" ? "ok" : hop.result.kind;
         }
       } catch (err) {
@@ -1251,7 +1285,14 @@ export async function runReviewEvalCasePi(opts: RunReviewEvalCaseOptions): Promi
         outcome: (piOutcome as never) ?? "ok",
         ...(normalizedUsage ? { usage: normalizedUsage } : {}),
       });
-      const finalSpend = evalSpendForRun({ usage: piUsage, allowanceUsd: piAllowance, model: resolved.model });
+      const finalSpend = evalPiSpendFromReceiptsOrFallback({
+        receipts: goReceipts,
+        fallbackUsage: piUsage,
+        ...(piAllowance !== null && piAllowance !== undefined ? { fallbackAllowance: piAllowance } : {}),
+        model: resolved.model,
+        ...((resolved as { sku?: string }).sku ? { sku: (resolved as { sku?: string }).sku as string } : {}),
+        ...piFlags,
+      });
       return finish({
         ...baseRecord,
         baseSha,
@@ -1264,7 +1305,7 @@ export async function runReviewEvalCasePi(opts: RunReviewEvalCaseOptions): Promi
         rawMarkdown: markdown,
         treeClean,
         maintainerHolds,
-        usage: evalUsageOrNull(stamp.usage ?? piUsage ?? null),
+        usage: finalSpend.usage ?? evalUsageOrNull(stamp.usage ?? piUsage ?? null),
         spendUsd: finalSpend.spendUsd,
         spendSource: finalSpend.spendSource,
         outcome: stamp.outcome,
@@ -1376,7 +1417,9 @@ export async function runReviewEval(opts: RunReviewEvalOptions): Promise<ReviewE
   try {
     const current = await readFile(join(opts.outDir, "results.jsonl"), "utf8");
     preexisting = current.split("\n").filter((line) => line.trim().length > 0);
-  } catch {
+  } catch (err) {
+    const code = (err as { code?: string } | null)?.code;
+    if (code !== "ENOENT") throw err;
     preexisting = [];
   }
   const records: ReviewEvalRecord[] = [];
@@ -1470,14 +1513,21 @@ export async function runReviewEval(opts: RunReviewEvalOptions): Promise<ReviewE
             }
             if (budgetUsd !== undefined && record.spendUsd === null) {
               unmeasurable = true;
+              records.push(record);
+              lines.push(JSON.stringify(record));
+              await flush();
               if (spendFile) await writeEvalSpendUnmeasurable(spendFile);
             } else if (record.spendUsd !== null) {
               spendSoFar += record.spendUsd;
+              records.push(record);
+              lines.push(JSON.stringify(record));
+              await flush();
               if (spendFile) await writeEvalSpendFile(spendFile, spendSoFar);
+            } else {
+              records.push(record);
+              lines.push(JSON.stringify(record));
+              await flush();
             }
-            records.push(record);
-            lines.push(JSON.stringify(record));
-            await flush();
           }
         }
       }

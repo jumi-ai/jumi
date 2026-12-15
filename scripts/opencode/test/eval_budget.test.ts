@@ -3,10 +3,12 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Engine, EngineRunOptions } from "../src/engine.ts";
+import { createEvalGoSpendCapture } from "../src/eval_go_spend.ts";
 import {
   EVAL_SPEND_INPUT_USD_PER_M,
   EVAL_SPEND_OUTPUT_USD_PER_M,
   evalListEstimateUsdFrom,
+  evalPiSpendFromReceiptsOrFallback,
   evalSpendForRun,
   parseEvalBudgetUsd,
   readEvalSpendFile,
@@ -48,7 +50,11 @@ describe("eval spend budget", () => {
   });
 
   test("estimate counts cached input at the full input price", () => {
-    expect(evalListEstimateUsdFrom({ inputTokens: 1_000_000, cachedInputTokens: 1_000_000 })).toBeCloseTo(0.2, 9);
+    expect(
+      evalListEstimateUsdFrom({ inputTokens: 1_000_000, cachedInputTokens: 1_000_000, outputTokens: 0 })
+    ).toBeCloseTo(0.2, 9);
+    expect(evalListEstimateUsdFrom({ inputTokens: 1_000_000, cachedInputTokens: 1_000_000 })).toBeUndefined();
+    expect(evalListEstimateUsdFrom({ inputTokens: 1_000_000 })).toBeUndefined();
   });
 
   test("allowance figure is preferred over the estimate", () => {
@@ -67,7 +73,7 @@ describe("eval spend budget", () => {
   test("worker eval stops before the next run once the budget is reached (overshoot at most one run)", async () => {
     const fixture = await loadWorkerEvalFixture("done-while-ci-pending");
     await withDirs(async (dirs) => {
-      const usage = { inputTokens: 1_000_000 };
+      const usage = { inputTokens: 1_000_000, outputTokens: 0 };
       const records = await runWorkerEval({
         fixtures: [fixture],
         runners: [{ ...RUNNER }],
@@ -158,7 +164,7 @@ describe("eval spend budget", () => {
         homeRoot,
         tmpRoot,
         spendFile,
-        engineForRunner: () => usageEngine({ inputTokens: 1_000_000 }),
+        engineForRunner: () => usageEngine({ inputTokens: 1_000_000, outputTokens: 0 }),
         logger: () => undefined,
       });
       expect(await readEvalSpendFile(spendFile)).toBeCloseTo(0.1, 9);
@@ -172,7 +178,7 @@ describe("eval spend budget", () => {
         homeRoot,
         budgetUsd: 0.15,
         spendFile,
-        engineForRunner: () => usageEngine({ inputTokens: 1_000_000 }),
+        engineForRunner: () => usageEngine({ inputTokens: 1_000_000, outputTokens: 0 }),
         logger: () => undefined,
       });
       // Carried $0.10 + first review run $0.10 = $0.20, so the second half never starts.
@@ -236,7 +242,7 @@ describe("eval spend budget", () => {
         engineForRunner: () => {
           engineCalls += 1;
           console.log(`${tag} phase=engine-invoked count=${engineCalls} elapsedMs=${elapsedMs()}`);
-          return usageEngine({ inputTokens: 1_000_000 });
+          return usageEngine({ inputTokens: 1_000_000, outputTokens: 0 });
         },
         logger: () => undefined,
       });
@@ -298,7 +304,7 @@ describe("eval spend budget", () => {
         // A bogus `.git` file (not a deletion): git walks up to a parent
         // checkout, so only an invalid `.git` fails discovery outright.
         await writeFile(join(runOpts.workdir, ".git"), "not a git dir\n");
-        return { status: "ok", usage: { inputTokens: 1_000_000 } };
+        return { status: "ok", usage: { inputTokens: 1_000_000, outputTokens: 0 } };
       }) as Engine;
       const records = await runReviewEval({
         fixtures: [fixture],
@@ -321,5 +327,48 @@ describe("eval spend budget", () => {
       await rm(homeRoot, { recursive: true, force: true }).catch(() => undefined);
       await rm(outDir, { recursive: true, force: true }).catch(() => undefined);
     }
+  });
+});
+
+describe("eval spend fallback completeness", () => {
+  test("empty receipts with provider-reported incompleteness stay unknown", () => {
+    // Loopback seam / non-SSE transport: no captured receipts, but the
+    // provider telemetry says the final usage event never arrived. The
+    // fallback must not price a partial allowance or a partial token total.
+    const spend = evalPiSpendFromReceiptsOrFallback({
+      receipts: [],
+      fallbackUsage: { inputTokens: 1000, outputTokens: 500 },
+      fallbackAllowance: 0.125,
+      model: "muse-spark-1.3-contributor",
+      tokenComplete: false,
+      allowanceComplete: false,
+    });
+    expect(spend.spendUsd).toBeNull();
+    expect(spend.spendSource).toBe("unknown");
+  });
+
+  test("incomplete allowance alone never prices the allowance figure", () => {
+    const spend = evalPiSpendFromReceiptsOrFallback({
+      receipts: [],
+      fallbackUsage: null,
+      fallbackAllowance: 0.125,
+      model: "deepseek-v4.1-flash",
+      allowanceComplete: false,
+    });
+    expect(spend.spendUsd).toBeNull();
+    expect(spend.spendSource).toBe("unknown");
+  });
+
+  test("spend capture rethrows the provider error for downstream classification", async () => {
+    const capture = createEvalGoSpendCapture((async () => {
+      throw new Error("quota exceeded: retry after 60s");
+    }) as unknown as typeof fetch);
+    const failure = await capture.fetch("https://eval.invalid/go").then(
+      () => null,
+      (err: unknown) => err
+    );
+    expect(failure).toBeInstanceOf(Error);
+    expect((failure as Error).message).toContain("quota exceeded");
+    expect(await capture.receipts()).toEqual([{ allowanceValid: false, hasUsage: false, unresolved: true }]);
   });
 });

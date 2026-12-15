@@ -436,12 +436,18 @@ describe("pi go eval spend identity", () => {
   test("never applies spark prices to candidates; allowance wins including zero", () => {
     expect(evalListEstimateUsdFrom({ inputTokens: 1000000 }, FLASH_MODEL)).toBeUndefined();
     expect(evalListEstimateUsdFrom({ inputTokens: 1000000 }, EMBER_MODEL)).toBeUndefined();
-    expect(evalListEstimateUsdFrom({ inputTokens: 1000000 }, SPARK_MODEL)).toBeCloseTo(0.1, 9);
+    expect(evalListEstimateUsdFrom({ inputTokens: 1000000, outputTokens: 0 }, SPARK_MODEL)).toBeCloseTo(0.1, 9);
+    expect(evalListEstimateUsdFrom({ inputTokens: 1000000 }, SPARK_MODEL)).toBeUndefined();
+    expect(evalListEstimateUsdFrom({ outputTokens: 1000000 }, SPARK_MODEL)).toBeUndefined();
+    expect(evalListEstimateUsdFrom({ inputTokens: 1000000 }, SPARK_MODEL, "free")).toBeUndefined();
     const candTokens = evalSpendForRun({ usage: { inputTokens: 1000000 }, model: FLASH_MODEL });
     expect(candTokens).toEqual({ spendUsd: null, spendSource: "unknown" });
     const candZero = evalSpendForRun({ usage: { inputTokens: 1000000 }, allowanceUsd: 0, model: FLASH_MODEL });
     expect(candZero).toEqual({ spendUsd: 0, spendSource: "allowance" });
-    const sparkTokens = evalSpendForRun({ usage: { inputTokens: 1000000 }, model: SPARK_MODEL });
+    const sparkTokens = evalSpendForRun({
+      usage: { inputTokens: 1000000, outputTokens: 0 },
+      model: SPARK_MODEL,
+    });
     expect(sparkTokens.spendSource).toBe("list-estimate");
   });
 

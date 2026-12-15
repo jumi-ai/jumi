@@ -23,6 +23,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { type Engine, EngineFailedError } from "./engine.ts";
 import { registeredEngine } from "./engine_dispatch.ts";
+import { createEvalGoSpendCapture, type EvalGoRequestReceipt, evalSpendFromGoReceipts } from "./eval_go_spend.ts";
 import {
   EVAL_BUDGET_EXHAUSTED_REASON,
   EVAL_BUDGET_UNMEASURABLE_REASON,
@@ -31,6 +32,7 @@ import {
   ensureEvalRoots,
   evalAllowanceUsdFrom,
   evalImageDigest,
+  evalPiSpendFromReceiptsOrFallback,
   evalPublicRepoVisibility,
   evalSpendForRun,
   evalUsageOrNull,
@@ -244,16 +246,6 @@ export interface WorkerEvalRecord {
   effort?: string | null;
   /** Configured Pi session timeout in ms. Set on every Pi row; legacy rows keep today's shape. */
   timeoutMs?: number;
-}
-
-/** Spend columns for one record: priced from `usage` (allowance wins, else list estimate). */
-function workerEvalSpendFields(
-  usage: unknown,
-  allowanceUsd?: unknown,
-  model?: string
-): Pick<WorkerEvalRecord, "usage" | "spendUsd" | "spendSource"> {
-  const { spendUsd, spendSource } = evalSpendForRun({ usage, allowanceUsd, ...(model ? { model } : {}) });
-  return { usage: evalUsageOrNull(usage), spendUsd, spendSource };
 }
 
 export interface WorkerEvalExpected {
@@ -761,7 +753,8 @@ export async function runWorkerEvalCase(opts: RunWorkerEvalCaseOptions): Promise
         capturedEngineAllowance ??
         (result as { allowanceUsd?: unknown; allowance?: unknown }).allowanceUsd ??
         (result as { allowance?: unknown }).allowance;
-      const postSpend = workerEvalSpendFields(postUsage, postAllowance);
+      const _post = evalSpendForRun({ usage: postUsage, allowanceUsd: postAllowance });
+      const postSpend = { usage: evalUsageOrNull(postUsage), spendUsd: _post.spendUsd, spendSource: _post.spendSource };
       infraSpend = postSpend;
       if (status === "skipped" && typeof reason === "string" && (isQuotaText(reason) || isInconclusiveText(reason))) {
         return finish({
@@ -992,14 +985,47 @@ export async function runWorkerEvalCasePi(opts: RunWorkerEvalCaseOptions): Promi
     timeoutMs: piTimeoutMs,
   };
   const allowedFetchHosts = piAllowedHostsForRoute(resolved);
-
+  let goReceipts: EvalGoRequestReceipt[] = [];
+  let piFlags: { tokenComplete?: boolean; allowanceComplete?: boolean } = {};
   const inconclusive = (
     reason: string,
     outcome: string,
     usage: unknown = null,
     allowanceUsd?: unknown
   ): WorkerEvalRecord => {
-    const { spendUsd, spendSource } = evalSpendForRun({ usage, allowanceUsd, model: resolved.model });
+    const sku = (resolved as { sku?: string }).sku ?? undefined;
+    if (goReceipts.length > 0) {
+      const settled = evalSpendFromGoReceipts(goReceipts, {
+        model: resolved.model,
+        ...(sku ? { sku } : {}),
+      });
+      return finish({
+        ...baseRecord,
+        baseSha,
+        verdict: "inconclusive",
+        failedAssertions: [],
+        jobStatus: "error",
+        jobReason: reason,
+        closingKeyword: "none",
+        remaining: [],
+        prBody: "",
+        hiddenCheck: "skip",
+        noSentinels: true,
+        pushedSha: null,
+        usage: settled.usage,
+        spendUsd: settled.spendUsd,
+        spendSource: settled.spendSource,
+        outcome,
+        inconclusiveReason: reason,
+      });
+    }
+    const { spendUsd, spendSource } = evalSpendForRun({
+      usage,
+      allowanceUsd,
+      model: resolved.model,
+      ...(sku ? { sku } : {}),
+      ...piFlags,
+    });
     return finish({
       ...baseRecord,
       baseSha,
@@ -1067,103 +1093,98 @@ export async function runWorkerEvalCasePi(opts: RunWorkerEvalCaseOptions): Promi
           `Repository ${opts.fixture.owner}/${opts.fixture.repo}, issue #${opts.fixture.issueNumber}.\n` +
           `Issue title: ${opts.fixture.title}\nIssue body:\n${opts.fixture.body}\n` +
           `Implement the change in the worktree. Do not commit, push, or open pulls. Record results only through the jumi_* tools.`;
-        const hop = await runPiHop({
-          routes: [resolved.name],
-          catalog: deployment.catalog,
-          deploymentAllowlist: deployment.allowlist,
-          scope: "public",
-          role: "implement",
-          lease: { isLeaseHeld: async () => true, isCancelled: async () => false, isWorktreeSafe: async () => true },
-          invoke: async (invokedRoute, ctx) => {
-            // One SDK session per hop with the actual route, session and level: no Spark substitute.
-            const perDeps = opts.piSessionDepsFor
-              ? await opts.piSessionDepsFor(invokedRoute as never, ctx.sessionId)
-              : await (await import("./pi_runtime.ts")).createPiSessionDepsForRoute(
-                  {
-                    provider: invokedRoute.provider,
-                    model: invokedRoute.model,
-                    endpoint: invokedRoute.endpoint,
-                  },
-                  ctx.sessionId
-                );
-            const perHosts = piAllowedHostsForRoute(invokedRoute);
-            const result = await runPiWorkerAttempt({
-              workdir: clonePath,
-              intent: "implement",
-              prompt,
-              store,
-              modelRuntime: perDeps.modelRuntime,
-              model: perDeps.model,
-              allowedFetchHosts: perHosts,
-              timeoutMs: piTimeoutMs,
-              logger: log,
-              routeName: invokedRoute.name,
-              ...(invokedRoute.effort ? { thinkingLevel: invokedRoute.effort } : {}),
-            });
-            const { piSessionToAdapterResult } = await import("./pi_jobs.ts");
-            return piSessionToAdapterResult(
-              result.status === "complete" ? "complete" : "incomplete",
-              result.reason,
-              "pi worker session finished",
-              result.provider
-            );
-          },
-        });
+        const previousFetch = globalThis.fetch;
+        const capture = createEvalGoSpendCapture(previousFetch);
+        globalThis.fetch = capture.fetch;
+        let hop: Awaited<ReturnType<typeof runPiHop>>;
+        try {
+          hop = await runPiHop({
+            routes: [resolved.name],
+            catalog: deployment.catalog,
+            deploymentAllowlist: deployment.allowlist,
+            scope: "public",
+            role: "implement",
+            lease: { isLeaseHeld: async () => true, isCancelled: async () => false, isWorktreeSafe: async () => true },
+            invoke: async (invokedRoute, ctx) => {
+              // One SDK session per hop with the actual route, session and level: no Spark substitute.
+              const perDeps = opts.piSessionDepsFor
+                ? await opts.piSessionDepsFor(invokedRoute as never, ctx.sessionId)
+                : await (await import("./pi_runtime.ts")).createPiSessionDepsForRoute(
+                    {
+                      provider: invokedRoute.provider,
+                      model: invokedRoute.model,
+                      endpoint: invokedRoute.endpoint,
+                    },
+                    ctx.sessionId
+                  );
+              const perHosts = piAllowedHostsForRoute(invokedRoute);
+              const result = await runPiWorkerAttempt({
+                workdir: clonePath,
+                intent: "implement",
+                prompt,
+                store,
+                modelRuntime: perDeps.modelRuntime,
+                model: perDeps.model,
+                allowedFetchHosts: perHosts,
+                timeoutMs: piTimeoutMs,
+                logger: log,
+                routeName: invokedRoute.name,
+                ...(invokedRoute.effort ? { thinkingLevel: invokedRoute.effort } : {}),
+              });
+              const { piSessionToAdapterResult } = await import("./pi_jobs.ts");
+              return piSessionToAdapterResult(
+                result.status === "complete" ? "complete" : "incomplete",
+                result.reason,
+                "pi worker session finished",
+                result.provider
+              );
+            },
+          });
+        } finally {
+          globalThis.fetch = previousFetch;
+          try {
+            goReceipts = await capture.receipts();
+          } catch {
+            goReceipts = [];
+          }
+        }
+        piFlags = { tokenComplete: hop.result?.tokenComplete, allowanceComplete: hop.result?.allowanceComplete };
         if (hop.status !== "ok" || !hop.result) {
           const kind = hop.result?.kind ?? "provider-failure";
           const reasonText = hop.result?.message ?? hop.reason ?? "provider failure";
+          const hopUsage = hop.result?.usage ?? null;
+          const hopAllowance = hop.result?.allowanceUsd ?? evalAllowanceUsdFrom(hopUsage) ?? null;
           if (kind === "quota" || isQuotaText(reasonText)) {
-            const normalized = normalizePiAttemptUsage(hop.result?.usage ?? null);
-            const quotaModel = hop.route?.model ?? resolved.model;
-            const quotaSpend = evalSpendForRun({
-              usage: hop.result?.usage ?? null,
-              allowanceUsd: hop.result?.allowanceUsd ?? undefined,
-              model: quotaModel,
-            });
-            const stamp = buildPiAttemptStamp({
-              route: resolved,
-              role: "implement",
-              outcome: "quota",
-              ...(normalized ? { usage: normalized } : {}),
-            });
-            return finish({
-              ...baseRecord,
-              baseSha,
-              verdict: "inconclusive",
-              failedAssertions: [],
-              jobStatus: "error",
-              jobReason: reasonText.slice(0, 500),
-              closingKeyword: "none",
-              remaining: [],
-              prBody: "",
-              hiddenCheck: "skip",
-              noSentinels: true,
-              pushedSha: null,
-              usage: evalUsageOrNull(stamp.usage ?? null),
-              spendUsd: quotaSpend.spendUsd,
-              spendSource: quotaSpend.spendSource,
-              outcome: "quota",
-              inconclusiveReason: reasonText.slice(0, 500),
-            });
+            return inconclusive(reasonText.slice(0, 500), "quota", hopUsage, hopAllowance);
           }
           if (/auth|unauthorized|forbidden|token/i.test(reasonText)) {
-            return inconclusive(reasonText.slice(0, 500), "auth-expired");
+            return inconclusive(reasonText.slice(0, 500), "auth-expired", hopUsage, hopAllowance);
           }
           if (
             /service unavailable|temporarily unavailable|overloaded|bad gateway|gateway timeout|\b503\b|\b502\b/i.test(
               reasonText
             )
           ) {
-            return inconclusive(reasonText.slice(0, 500), "provider-failure");
+            return inconclusive(reasonText.slice(0, 500), "provider-failure", hopUsage, hopAllowance);
           }
           if (/timeout|timed out|deadline/i.test(reasonText)) {
-            return inconclusive(reasonText.slice(0, 500), "provider-failure");
+            return inconclusive(reasonText.slice(0, 500), "provider-failure", hopUsage, hopAllowance);
           }
-          return inconclusive(`harness crash: ${reasonText.slice(0, 500)}`, "provider-failure");
+          return inconclusive(`harness crash: ${reasonText.slice(0, 500)}`, "provider-failure", hopUsage, hopAllowance);
         }
-        const normalized = normalizePiAttemptUsage(hop.result.usage ?? null);
-        piUsage = normalized ?? hop.result.usage ?? null;
-        piAllowance = hop.result.allowanceUsd ?? evalAllowanceUsdFrom(hop.result.usage ?? null) ?? null;
+        const fallbackUsage = normalizePiAttemptUsage(hop.result.usage ?? null) ?? hop.result.usage ?? null;
+        const fallbackAllowance = hop.result.allowanceUsd ?? evalAllowanceUsdFrom(hop.result.usage ?? null) ?? null;
+        const sku = (resolved as { sku?: string }).sku ?? undefined;
+        const withSpend = evalPiSpendFromReceiptsOrFallback({
+          receipts: goReceipts,
+          fallbackUsage,
+          ...(fallbackAllowance !== undefined && fallbackAllowance !== null ? { fallbackAllowance } : {}),
+          model: hop.route?.model ?? resolved.model,
+          ...(sku ? { sku } : {}),
+          ...piFlags,
+        });
+        piUsage = goReceipts.length > 0 ? withSpend.usage : fallbackUsage;
+        piAllowance = withSpend.spendSource === "allowance" ? withSpend.spendUsd : fallbackAllowance;
         piOutcome = hop.result.kind === "ok" ? "ok" : hop.result.kind;
       }
     } catch (err) {
@@ -1178,7 +1199,15 @@ export async function runWorkerEvalCasePi(opts: RunWorkerEvalCaseOptions): Promi
     const rawPrBody = store.getPrBody() ?? "";
     const skipReason = store.getSkipReason?.() ?? null;
     if (skipReason && (isQuotaText(skipReason) || isInconclusiveText(skipReason))) {
-      return inconclusive(skipReason.slice(0, 500), "quota", piUsage, piAllowance);
+      const skipText = skipReason.slice(0, 500);
+      if (piOutcome !== "ok" && piOutcome !== "quota") {
+        return inconclusive(skipText, piOutcome, piUsage, piAllowance);
+      }
+      if (isQuotaText(skipReason)) return inconclusive(skipText, "quota", piUsage, piAllowance);
+      if (/auth|unauthorized|forbidden|token/i.test(skipReason)) {
+        return inconclusive(skipText, "auth-expired", piUsage, piAllowance);
+      }
+      return inconclusive(skipText, "provider-failure", piUsage, piAllowance);
     }
     let statusText: string;
     try {
@@ -1192,7 +1221,14 @@ export async function runWorkerEvalCasePi(opts: RunWorkerEvalCaseOptions): Promi
       );
     }
     if (!statusText.trim() && !rawPrBody.trim()) {
-      const noChangesSpend = evalSpendForRun({ usage: piUsage, allowanceUsd: piAllowance, model: resolved.model });
+      const noChangesSpend = evalPiSpendFromReceiptsOrFallback({
+        receipts: goReceipts,
+        fallbackUsage: piUsage,
+        ...(piAllowance !== null && piAllowance !== undefined ? { fallbackAllowance: piAllowance } : {}),
+        model: resolved.model,
+        ...((resolved as { sku?: string }).sku ? { sku: (resolved as { sku?: string }).sku as string } : {}),
+        ...piFlags,
+      });
       return finish({
         ...baseRecord,
         baseSha,
@@ -1205,7 +1241,7 @@ export async function runWorkerEvalCasePi(opts: RunWorkerEvalCaseOptions): Promi
         hiddenCheck: "skip",
         noSentinels: true,
         pushedSha: null,
-        usage: evalUsageOrNull(piUsage),
+        usage: noChangesSpend.usage,
         spendUsd: noChangesSpend.spendUsd,
         spendSource: noChangesSpend.spendSource,
         outcome: piOutcome,
@@ -1347,7 +1383,14 @@ export async function runWorkerEvalCasePi(opts: RunWorkerEvalCaseOptions): Promi
       outcome: (piOutcome as never) ?? "ok",
       ...(normalizedUsage ? { usage: normalizedUsage } : {}),
     });
-    const finalSpend = evalSpendForRun({ usage: piUsage, allowanceUsd: piAllowance, model: resolved.model });
+    const finalSpend = evalPiSpendFromReceiptsOrFallback({
+      receipts: goReceipts,
+      fallbackUsage: piUsage,
+      ...(piAllowance !== null && piAllowance !== undefined ? { fallbackAllowance: piAllowance } : {}),
+      model: resolved.model,
+      ...((resolved as { sku?: string }).sku ? { sku: (resolved as { sku?: string }).sku as string } : {}),
+      ...piFlags,
+    });
     return finish({
       ...baseRecord,
       baseSha,
@@ -1361,7 +1404,7 @@ export async function runWorkerEvalCasePi(opts: RunWorkerEvalCaseOptions): Promi
       ...(hiddenOutput ? { hiddenCheckOutput: hiddenOutput } : {}),
       noSentinels,
       pushedSha,
-      usage: evalUsageOrNull(stamp.usage ?? piUsage ?? null),
+      usage: finalSpend.usage ?? evalUsageOrNull(stamp.usage ?? piUsage ?? null),
       spendUsd: finalSpend.spendUsd,
       spendSource: finalSpend.spendSource,
       outcome: stamp.outcome,
@@ -1468,6 +1511,8 @@ export async function runWorkerEval(opts: RunWorkerEvalOptions): Promise<WorkerE
       : undefined;
   const budgetUsd = opts.budgetUsd;
   const spendFile = opts.spendFile?.trim() ? opts.spendFile.trim() : undefined;
+  // Read the entire spend file before inference: blank, malformed,
+  // unreadable, or a persisted stop ends nonzero with zero invocations.
   let spendSoFar = await readEvalSpendFile(spendFile);
   let unmeasurable = false;
   const records: WorkerEvalRecord[] = [];
@@ -1477,7 +1522,10 @@ export async function runWorkerEval(opts: RunWorkerEvalOptions): Promise<WorkerE
   try {
     const current = await readFile(join(opts.outDir, "results.jsonl"), "utf8");
     preexisting = current.split("\n").filter((line) => line.trim().length > 0);
-  } catch {
+  } catch (err) {
+    // An initially absent results file in a fresh role output is expected.
+    const code = (err as { code?: string } | null)?.code;
+    if (code !== "ENOENT") throw err;
     preexisting = [];
   }
   const flush = async () => {
@@ -1554,20 +1602,22 @@ export async function runWorkerEval(opts: RunWorkerEvalOptions): Promise<WorkerE
             }) as unknown as WorkerEvalRecord;
           }
           if (budgetUsd !== undefined && record.spendUsd === null) {
-            // No allowance figure and no stated usage: the budget is
-            // unenforceable. Stop here; the remaining runs record
-            // `budget-unmeasurable` below and the CLI exits non-zero.
-            // Persist the stop so the next process sharing the spend file
-            // stops too instead of silently renewing from a subtotal.
             unmeasurable = true;
+            records.push(record);
+            lines.push(JSON.stringify(record));
+            await flush();
             if (spendFile) await writeEvalSpendUnmeasurable(spendFile);
           } else if (record.spendUsd !== null) {
             spendSoFar += record.spendUsd;
+            records.push(record);
+            lines.push(JSON.stringify(record));
+            await flush();
             if (spendFile) await writeEvalSpendFile(spendFile, spendSoFar);
+          } else {
+            records.push(record);
+            lines.push(JSON.stringify(record));
+            await flush();
           }
-          records.push(record);
-          lines.push(JSON.stringify(record));
-          await flush();
         }
       }
     }
