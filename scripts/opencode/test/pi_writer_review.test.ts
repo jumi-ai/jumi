@@ -301,7 +301,105 @@ describe("pi review routing", () => {
     expect(out.fallbackAtSelection).toBe(true);
     expect(out.diagnostic).toContain("falling back to the whole reviewer chain");
   });
+});
 
+describe("pi order-then-cap across three routes (jumi#1331)", () => {
+  function threeCatalog(): PiProfileCatalog {
+    return {
+      ...catalog(),
+      "route-c": {
+        provider: "gamma",
+        model: "m3",
+        endpoint: ZEN,
+        fundingPool: "pool-c",
+        payer: "payer-c",
+        credentialRef: "env:C",
+        scopes: ["public", "private"],
+      },
+    };
+  }
+  const three = ["route-a", "route-b", "route-c"];
+
+  test("implement starts cover all three routes; each chain is start plus successor", () => {
+    const cat = threeCatalog();
+    expect(orderPiWorkerRouteNames({ names: three, catalog: cat, enabled: true, random: () => 0 })).toEqual([
+      "route-a",
+      "route-b",
+    ]);
+    expect(orderPiWorkerRouteNames({ names: three, catalog: cat, enabled: true, random: () => 0.4 })).toEqual([
+      "route-b",
+      "route-c",
+    ]);
+    expect(orderPiWorkerRouteNames({ names: three, catalog: cat, enabled: true, random: () => 0.99 })).toEqual([
+      "route-c",
+      "route-a",
+    ]);
+    const starts = new Set<string>();
+    for (let i = 0; i < 60; i++) {
+      const chain = orderPiWorkerRouteNames({
+        names: three,
+        catalog: cat,
+        enabled: true,
+        stableKey: `o/r#${i}:implement`,
+      });
+      expect(chain).toHaveLength(2);
+      expect(chain[1]).toBe(three[(three.indexOf(chain[0] as string) + 1) % three.length]);
+      starts.add(chain[0] as string);
+    }
+    expect([...starts].sort()).toEqual(three);
+  });
+
+  test("follow-up sticks to a third-placed writer family, then caps", () => {
+    expect(
+      orderPiWorkerRouteNames({ names: three, catalog: threeCatalog(), enabled: true, writerFamilies: ["gamma|m3"] })
+    ).toEqual(["route-c", "route-a"]);
+  });
+
+  test("a failed route rotates past the failure across the full list", () => {
+    expect(
+      orderPiWorkerRouteNames({
+        names: three,
+        catalog: threeCatalog(),
+        enabled: true,
+        random: () => 0,
+        failedRouteName: "route-a",
+      })
+    ).toEqual(["route-b", "route-c"]);
+  });
+
+  test("review prefers a third-placed non-writer family first", () => {
+    const out = resolvePiReviewRouteNames({
+      names: three,
+      catalog: threeCatalog(),
+      provenance: {
+        ...knownLookup("alpha", "m1"),
+        contributors: [
+          { type: "alpha", model: "m1" },
+          { type: "beta", model: "m2" },
+        ],
+      },
+      enabled: true,
+    });
+    expect(out.routes).toEqual(["route-c", "route-a"]);
+    expect(out.fallbackAtSelection).toBe(false);
+  });
+
+  test("routing off keeps the first two allowlisted routes", () => {
+    expect(orderPiWorkerRouteNames({ names: three, catalog: threeCatalog(), enabled: false })).toEqual([
+      "route-a",
+      "route-b",
+    ]);
+    const out = resolvePiReviewRouteNames({
+      names: three,
+      catalog: threeCatalog(),
+      provenance: knownLookup("alpha", "m1"),
+      enabled: false,
+    });
+    expect(out.routes).toEqual(["route-a", "route-b"]);
+  });
+});
+
+describe("pi review routing same-family disclosure", () => {
   test("same-family disclosure is parent-owned", () => {
     expect(piIsSameFamilyReview("route-a", catalog(), ["alpha|m1"])).toBe(true);
     expect(piIsSameFamilyReview("route-b", catalog(), ["alpha|m1"])).toBe(false);

@@ -77,7 +77,7 @@ import {
   sanitizePiHarnessIncompleteReason,
 } from "./pi_profiles.ts";
 import type { PiDeployment } from "./pi_runtime.ts";
-import { createPiSessionDepsForRoute, piChainForJob, piScopeForRepo } from "./pi_runtime.ts";
+import { createPiSessionDepsForRoute, piChainForJob, piEligibleRoutesForJob, piScopeForRepo } from "./pi_runtime.ts";
 import { stagePiWorkerTaskFile } from "./pi_task_brief.ts";
 import { type PiWorkerCheckout, preparePiWorkerCheckout } from "./pi_worker_checkout.ts";
 import { disclosePiReviewVerdict, orderPiWorkerRoutesForJob, resolvePiReviewRoutesForJob } from "./pi_writer_review.ts";
@@ -568,14 +568,20 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
   // in the chain the hop actually receives admits the private scope through
   // the existing handoff check; otherwise it refuses with a clear reason and
   // zero requests sent to the provider, and no legacy runner spawns.
-  const names = piChainForJob(opts.deployment, opts.repoAllowed);
+  // Order-first routing (jumi#1331): with the toggle on, ordering sees the
+  // whole eligible allowlist, then the ordered result is capped at
+  // `PI_HOP_MAX_ROUTES`. Routing off keeps the pre-capped chain directly.
+  const piReviewRoutingEnabled = opts.deployment.writerReviewRouting === true;
+  const names = piReviewRoutingEnabled
+    ? piEligibleRoutesForJob(opts.deployment, opts.repoAllowed)
+    : piChainForJob(opts.deployment, opts.repoAllowed);
   if (names.length === 0) {
     const reason = "pi refused: no Pi route is allowlisted for this job";
     await persistPi({ kind: "error", error: reason });
     return { status: "skipped", reason };
   }
   const piReviewSelection = await resolvePiReviewRoutesForJob({
-    enabled: opts.deployment.writerReviewRouting === true,
+    enabled: piReviewRoutingEnabled,
     names,
     catalog: opts.deployment.catalog,
     provenance: opts.provenance,
@@ -1394,14 +1400,17 @@ export async function runPiWorkerJob(
     if (gate) return gate;
   }
 
-  const names = piChainForJob(opts.deployment, opts.repoAllowed);
+  const piWorkerRoutingEnabled = opts.deployment.writerReviewRouting === true;
+  const names = piWorkerRoutingEnabled
+    ? piEligibleRoutesForJob(opts.deployment, opts.repoAllowed)
+    : piChainForJob(opts.deployment, opts.repoAllowed);
   if (names.length === 0) {
     const reason = "pi refused: no Pi route is allowlisted for this job";
     await savePi({ kind: "error", error: reason });
     return { status: "skipped", reason };
   }
   const piWorkerRoutes = await orderPiWorkerRoutesForJob({
-    enabled: opts.deployment.writerReviewRouting === true,
+    enabled: piWorkerRoutingEnabled,
     names,
     catalog: opts.deployment.catalog,
     kind: opts.kind,

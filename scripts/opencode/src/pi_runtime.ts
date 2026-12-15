@@ -67,11 +67,27 @@ export function loadPiDeployment(
 }
 
 /**
+ * Every eligible route for one job: the deployment allowlist order,
+ * optionally narrowed by the repository (never widened), uncapped.
+ * Writer/reviewer routing orders this whole list first, then caps the ordered
+ * result at `PI_HOP_MAX_ROUTES`, so a third allowlisted route can start,
+ * stick, or review even though each job still attempts at most two routes.
+ */
+export function piEligibleRoutesForJob(
+  deployment: Pick<PiDeployment, "allowlist">,
+  repoAllowed?: readonly string[]
+): string[] {
+  return narrowPiRoutesWithRepo(deployment.allowlist, repoAllowed);
+}
+
+/**
  * The route chain for one job: the deployment allowlist order, optionally
  * narrowed by the repository (never widened), capped at `PI_HOP_MAX_ROUTES`.
+ * Routing off uses this capped chain directly; routing on (`pi_writer_review.ts`)
+ * orders `piEligibleRoutesForJob` first and caps the ordered result instead.
  */
 export function piChainForJob(deployment: Pick<PiDeployment, "allowlist">, repoAllowed?: readonly string[]): string[] {
-  return narrowPiRoutesWithRepo(deployment.allowlist, repoAllowed).slice(0, PI_HOP_MAX_ROUTES);
+  return piEligibleRoutesForJob(deployment, repoAllowed).slice(0, PI_HOP_MAX_ROUTES);
 }
 
 /**

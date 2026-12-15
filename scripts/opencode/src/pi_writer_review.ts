@@ -10,6 +10,7 @@
  */
 
 import { stripIndependentFallbackLine, withIndependentFallbackLine } from "./independent_review_fallback.ts";
+import { PI_HOP_MAX_ROUTES } from "./pi_hop.ts";
 import { type PiProfileCatalog, piFamilyOf } from "./pi_profiles.ts";
 import type { ProvenanceLookup, ProvenanceStore } from "./provenance.ts";
 import { chooseRandomStartIndex } from "./runners.ts";
@@ -93,13 +94,19 @@ function rotateNamesForStart(names: readonly string[], startIndex: number): stri
 }
 
 /**
- * Effective worker route names.
- * - Disabled or singleton: ordinary order.
+ * Effective worker route names: order first across the whole eligible list,
+ * then cap the ordered result at `PI_HOP_MAX_ROUTES` so each job still
+ * attempts at most two routes.
+ * - Disabled: ordinary order, capped (routing off keeps the first two
+ *   allowlisted routes).
  * - Follow-up/conflict with known writer families: start at the first
  *   writer-family route still in the eligible chain; otherwise ordinary.
  * - Fresh implement: random start once (controlled `random` in tests,
  *   stable hash otherwise); a `failedRouteName` rotates past the failure
  *   without consulting `random` again, so retries keep the choice.
+ * A fresh implement start on `[a, b, c]` yields the chosen route plus its
+ * successor in allowlist order, wrapping (for example start 2 gives
+ * `[c, a]`).
  */
 export function orderPiWorkerRouteNames(input: {
   names: readonly string[];
@@ -111,7 +118,8 @@ export function orderPiWorkerRouteNames(input: {
   stableKey?: string | undefined;
 }): string[] {
   const names = [...input.names];
-  if (!input.enabled || names.length <= 1) return names;
+  if (names.length <= 1) return names;
+  if (!input.enabled) return names.slice(0, PI_HOP_MAX_ROUTES);
   const families = (input.writerFamilies ?? []).map((f) => f.trim().toLowerCase()).filter(Boolean);
   if (families.length > 0) {
     const familyByName = new Map<string, string>();
@@ -126,17 +134,17 @@ export function orderPiWorkerRouteNames(input: {
     const stickyOrdered = idx > 0 ? rotateNamesForStart(names, idx) : names;
     if (input.failedRouteName) {
       const failedIndex = stickyOrdered.findIndex((name) => name === input.failedRouteName);
-      if (failedIndex >= 0) return rotateNamesForStart(stickyOrdered, failedIndex + 1);
+      if (failedIndex >= 0) return rotateNamesForStart(stickyOrdered, failedIndex + 1).slice(0, PI_HOP_MAX_ROUTES);
     }
-    return stickyOrdered;
+    return stickyOrdered.slice(0, PI_HOP_MAX_ROUTES);
   }
   if (input.failedRouteName) {
     const failedIndex = names.findIndex((name) => name === input.failedRouteName);
-    if (failedIndex >= 0) return rotateNamesForStart(names, failedIndex + 1);
+    if (failedIndex >= 0) return rotateNamesForStart(names, failedIndex + 1).slice(0, PI_HOP_MAX_ROUTES);
   }
   const random = input.random ?? (() => piStableUnitInterval(input.stableKey ?? names.join("|")));
   const start = chooseRandomStartIndex(names.length, random);
-  return rotateNamesForStart(names, start);
+  return rotateNamesForStart(names, start).slice(0, PI_HOP_MAX_ROUTES);
 }
 
 export interface PiReviewRouting {
@@ -151,6 +159,11 @@ export interface PiReviewRouting {
 
 /**
  * Effective review route names with legacy preference semantics.
+ * Ordering sees the whole eligible list first then caps the ordered result
+ * at `PI_HOP_MAX_ROUTES`, so a non-writer family placed third is still
+ * preferred even though each job attempts at most two routes. Disabled
+ * keeps the ordinary eligible order, capped (routing off keeps the first
+ * two allowlisted routes).
  * Disabled or unknown/pending/failed/unreadable provenance keeps the
  * ordinary eligible chain with an independence-not-established diagnostic
  * and never refuses. Known provenance prefers every non-writer family;
@@ -166,11 +179,17 @@ export function resolvePiReviewRouteNames(input: {
   const names = [...input.names];
   const status = input.provenance.status;
   if (!input.enabled) {
-    return { routes: names, writerFamilies: [], fallbackAtSelection: false, provenanceStatus: status, diagnostic: "" };
+    return {
+      routes: names.slice(0, PI_HOP_MAX_ROUTES),
+      writerFamilies: [],
+      fallbackAtSelection: false,
+      provenanceStatus: status,
+      diagnostic: "",
+    };
   }
   if (status === "unknown") {
     return {
-      routes: names,
+      routes: names.slice(0, PI_HOP_MAX_ROUTES),
       writerFamilies: [],
       fallbackAtSelection: false,
       provenanceStatus: status,
@@ -183,7 +202,7 @@ export function resolvePiReviewRouteNames(input: {
         ? ` (job ${input.provenance.jobId}${input.provenance.jobKind ? ` ${input.provenance.jobKind}` : ""})`
         : "";
     return {
-      routes: names,
+      routes: names.slice(0, PI_HOP_MAX_ROUTES),
       writerFamilies: [],
       fallbackAtSelection: false,
       provenanceStatus: status,
@@ -193,7 +212,7 @@ export function resolvePiReviewRouteNames(input: {
   const writerFamilies = piWriterFamiliesFromLookup(input.provenance);
   if (writerFamilies.length === 0) {
     return {
-      routes: names,
+      routes: names.slice(0, PI_HOP_MAX_ROUTES),
       writerFamilies: [],
       fallbackAtSelection: false,
       provenanceStatus: status,
@@ -207,7 +226,7 @@ export function resolvePiReviewRouteNames(input: {
   }
   if (unmapped.length > 0) {
     return {
-      routes: names,
+      routes: names.slice(0, PI_HOP_MAX_ROUTES),
       writerFamilies,
       fallbackAtSelection: false,
       provenanceStatus: status,
@@ -221,7 +240,7 @@ export function resolvePiReviewRouteNames(input: {
   if (preferred.length > 0) {
     const remainder = names.filter((name) => !preferred.includes(name));
     return {
-      routes: [...preferred, ...remainder],
+      routes: [...preferred, ...remainder].slice(0, PI_HOP_MAX_ROUTES),
       writerFamilies,
       fallbackAtSelection: false,
       provenanceStatus: status,
@@ -229,7 +248,7 @@ export function resolvePiReviewRouteNames(input: {
     };
   }
   return {
-    routes: names,
+    routes: names.slice(0, PI_HOP_MAX_ROUTES),
     writerFamilies,
     fallbackAtSelection: true,
     provenanceStatus: status,
@@ -339,7 +358,8 @@ export async function resolvePiReviewRoutesForJob(input: {
   branch: string;
   log: (message: string) => void;
 }): Promise<{ routes: string[]; writerFamilies: string[] }> {
-  if (!input.enabled || input.names.length === 0) return { routes: [...input.names], writerFamilies: [] };
+  if (!input.enabled || input.names.length === 0)
+    return { routes: [...input.names].slice(0, PI_HOP_MAX_ROUTES), writerFamilies: [] };
   const lookup = await piLookupForReviewJob({
     provenance: input.provenance,
     forge: input.forge,
@@ -375,7 +395,7 @@ export async function orderPiWorkerRoutesForJob(input: {
   headSha: string;
   log: (message: string) => void;
 }): Promise<string[]> {
-  if (!input.enabled || input.names.length === 0) return [...input.names];
+  if (!input.enabled || input.names.length === 0) return [...input.names].slice(0, PI_HOP_MAX_ROUTES);
   const failedRouteName = piFailedRouteFromPrevError(input.prevError ?? null);
   if (input.kind !== "implement") {
     const stick = await piWriterFamiliesForHead({
