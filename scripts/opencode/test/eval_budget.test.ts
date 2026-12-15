@@ -3,10 +3,12 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Engine, EngineRunOptions } from "../src/engine.ts";
+import { createEvalGoSpendCapture } from "../src/eval_go_spend.ts";
 import {
   EVAL_SPEND_INPUT_USD_PER_M,
   EVAL_SPEND_OUTPUT_USD_PER_M,
   evalListEstimateUsdFrom,
+  evalPiSpendFromReceiptsOrFallback,
   evalSpendForRun,
   parseEvalBudgetUsd,
   readEvalSpendFile,
@@ -325,5 +327,48 @@ describe("eval spend budget", () => {
       await rm(homeRoot, { recursive: true, force: true }).catch(() => undefined);
       await rm(outDir, { recursive: true, force: true }).catch(() => undefined);
     }
+  });
+});
+
+describe("eval spend fallback completeness", () => {
+  test("empty receipts with provider-reported incompleteness stay unknown", () => {
+    // Loopback seam / non-SSE transport: no captured receipts, but the
+    // provider telemetry says the final usage event never arrived. The
+    // fallback must not price a partial allowance or a partial token total.
+    const spend = evalPiSpendFromReceiptsOrFallback({
+      receipts: [],
+      fallbackUsage: { inputTokens: 1000, outputTokens: 500 },
+      fallbackAllowance: 0.125,
+      model: "muse-spark-1.3-contributor",
+      tokenComplete: false,
+      allowanceComplete: false,
+    });
+    expect(spend.spendUsd).toBeNull();
+    expect(spend.spendSource).toBe("unknown");
+  });
+
+  test("incomplete allowance alone never prices the allowance figure", () => {
+    const spend = evalPiSpendFromReceiptsOrFallback({
+      receipts: [],
+      fallbackUsage: null,
+      fallbackAllowance: 0.125,
+      model: "deepseek-v4.1-flash",
+      allowanceComplete: false,
+    });
+    expect(spend.spendUsd).toBeNull();
+    expect(spend.spendSource).toBe("unknown");
+  });
+
+  test("spend capture rethrows the provider error for downstream classification", async () => {
+    const capture = createEvalGoSpendCapture((async () => {
+      throw new Error("quota exceeded: retry after 60s");
+    }) as unknown as typeof fetch);
+    const failure = await capture.fetch("https://eval.invalid/go").then(
+      () => null,
+      (err: unknown) => err
+    );
+    expect(failure).toBeInstanceOf(Error);
+    expect((failure as Error).message).toContain("quota exceeded");
+    expect(await capture.receipts()).toEqual([{ allowanceValid: false, hasUsage: false, unresolved: true }]);
   });
 });

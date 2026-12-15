@@ -1081,6 +1081,7 @@ export async function runWorkerEvalCasePi(opts: RunWorkerEvalCaseOptions): Promi
     const store = new WorkerResultStore();
     let piUsage: unknown = null;
     let piAllowance: unknown = null;
+    let piFlags: { tokenComplete?: boolean; allowanceComplete?: boolean } = {};
     let piOutcome: string = "ok";
     try {
       if (opts.piInvoke) {
@@ -1170,16 +1171,17 @@ export async function runWorkerEvalCasePi(opts: RunWorkerEvalCaseOptions): Promi
           }
           return inconclusive(`harness crash: ${reasonText.slice(0, 500)}`, "provider-failure", hopUsage, hopAllowance);
         }
-        const normalized = normalizePiAttemptUsage(hop.result.usage ?? null);
-        const fallbackUsage = normalized ?? hop.result.usage ?? null;
+        const fallbackUsage = normalizePiAttemptUsage(hop.result.usage ?? null) ?? hop.result.usage ?? null;
         const fallbackAllowance = hop.result.allowanceUsd ?? evalAllowanceUsdFrom(hop.result.usage ?? null) ?? null;
         const sku = (resolved as { sku?: string }).sku ?? undefined;
+        piFlags = { tokenComplete: hop.result.tokenComplete, allowanceComplete: hop.result.allowanceComplete };
         const withSpend = evalPiSpendFromReceiptsOrFallback({
           receipts: goReceipts,
           fallbackUsage,
           ...(fallbackAllowance !== undefined && fallbackAllowance !== null ? { fallbackAllowance } : {}),
           model: hop.route?.model ?? resolved.model,
           ...(sku ? { sku } : {}),
+          ...piFlags,
         });
         piUsage = goReceipts.length > 0 ? withSpend.usage : fallbackUsage;
         piAllowance = withSpend.spendSource === "allowance" ? withSpend.spendUsd : fallbackAllowance;
@@ -1225,6 +1227,7 @@ export async function runWorkerEvalCasePi(opts: RunWorkerEvalCaseOptions): Promi
         ...(piAllowance !== null && piAllowance !== undefined ? { fallbackAllowance: piAllowance } : {}),
         model: resolved.model,
         ...((resolved as { sku?: string }).sku ? { sku: (resolved as { sku?: string }).sku as string } : {}),
+        ...piFlags,
       });
       return finish({
         ...baseRecord,
@@ -1386,6 +1389,7 @@ export async function runWorkerEvalCasePi(opts: RunWorkerEvalCaseOptions): Promi
       ...(piAllowance !== null && piAllowance !== undefined ? { fallbackAllowance: piAllowance } : {}),
       model: resolved.model,
       ...((resolved as { sku?: string }).sku ? { sku: (resolved as { sku?: string }).sku as string } : {}),
+      ...piFlags,
     });
     return finish({
       ...baseRecord,

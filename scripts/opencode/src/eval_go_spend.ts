@@ -15,6 +15,8 @@
  * Numbers only: no logging, no bodies, no prompts, no credentials.
  */
 
+import { isEvalCandidateModel } from "./eval_pi_go_route.ts";
+
 export interface EvalGoRequestReceipt {
   /** Valid allowance for this request when stated (explicit zero counts). */
   allowance?: number;
@@ -322,9 +324,9 @@ export function createEvalGoSpendCapture(originalFetch: typeof fetch): {
     let response: Response;
     try {
       response = await originalFetch(input as string, init);
-    } catch {
+    } catch (err) {
       pending.push(Promise.resolve({ allowanceValid: false, hasUsage: false, unresolved: true }));
-      throw new Error("fetch failed");
+      throw err;
     }
     const status = response.status;
     if (status < 200 || status > 299) {
@@ -380,7 +382,7 @@ export function evalSpendFromGoReceipts(
 ): { spendUsd: number | null; spendSource: "allowance" | "list-estimate" | "unknown"; usage: unknown } {
   const model = (opts.model ?? "").trim();
   const sku = (opts.sku ?? "").trim().toLowerCase();
-  const isCandidate = model === "deepseek-v4.1-flash" || model === "muse-ember-1.1-free";
+  const isCandidate = isEvalCandidateModel(model);
   let allowanceSum = 0;
   let allowanceComplete = receipts.length > 0;
   let inputSum = 0;
