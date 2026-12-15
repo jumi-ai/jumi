@@ -986,7 +986,7 @@ export async function runWorkerEvalCasePi(opts: RunWorkerEvalCaseOptions): Promi
   };
   const allowedFetchHosts = piAllowedHostsForRoute(resolved);
   let goReceipts: EvalGoRequestReceipt[] = [];
-
+  let piFlags: { tokenComplete?: boolean; allowanceComplete?: boolean } = {};
   const inconclusive = (
     reason: string,
     outcome: string,
@@ -1024,6 +1024,7 @@ export async function runWorkerEvalCasePi(opts: RunWorkerEvalCaseOptions): Promi
       allowanceUsd,
       model: resolved.model,
       ...(sku ? { sku } : {}),
+      ...piFlags,
     });
     return finish({
       ...baseRecord,
@@ -1081,7 +1082,6 @@ export async function runWorkerEvalCasePi(opts: RunWorkerEvalCaseOptions): Promi
     const store = new WorkerResultStore();
     let piUsage: unknown = null;
     let piAllowance: unknown = null;
-    let piFlags: { tokenComplete?: boolean; allowanceComplete?: boolean } = {};
     let piOutcome: string = "ok";
     try {
       if (opts.piInvoke) {
@@ -1148,6 +1148,7 @@ export async function runWorkerEvalCasePi(opts: RunWorkerEvalCaseOptions): Promi
             goReceipts = [];
           }
         }
+        piFlags = { tokenComplete: hop.result?.tokenComplete, allowanceComplete: hop.result?.allowanceComplete };
         if (hop.status !== "ok" || !hop.result) {
           const kind = hop.result?.kind ?? "provider-failure";
           const reasonText = hop.result?.message ?? hop.reason ?? "provider failure";
@@ -1174,7 +1175,6 @@ export async function runWorkerEvalCasePi(opts: RunWorkerEvalCaseOptions): Promi
         const fallbackUsage = normalizePiAttemptUsage(hop.result.usage ?? null) ?? hop.result.usage ?? null;
         const fallbackAllowance = hop.result.allowanceUsd ?? evalAllowanceUsdFrom(hop.result.usage ?? null) ?? null;
         const sku = (resolved as { sku?: string }).sku ?? undefined;
-        piFlags = { tokenComplete: hop.result.tokenComplete, allowanceComplete: hop.result.allowanceComplete };
         const withSpend = evalPiSpendFromReceiptsOrFallback({
           receipts: goReceipts,
           fallbackUsage,
