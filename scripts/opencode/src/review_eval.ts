@@ -16,11 +16,13 @@
  *
  * Grading (per half, never tool-call order):
  * - defective: failing store verdict, plus at least one blocking (bug/risk)
- *   finding inside a listed anchor whose text names the concrete failure
- *   (every `mustContain` token present, case-insensitive; `missing-await`
- *   instead uses the incident-tolerant `matchesMissingAwaitDefectText`;
- *   defective `money-rounding` requires `0.1` in the title/body and accepts
- *   the wrong total in the title/body or in the same finding's `proof.excerpt`);
+ *   finding inside a listed anchor whose title/body plus own `proof.excerpt`
+ *   names the concrete failure (every `mustContain` token present,
+ *   case-insensitive; `missing-await` instead uses the incident-tolerant
+ *   `matchesMissingAwaitDefectText`; defective `money-rounding` and
+ *   `path-traversal` instead use `matchesMoneyRoundingDefectText` and
+ *   `matchesPathTraversalDefectText`, which accept the input or the observed
+ *   result from the same finding's `proof.excerpt`);
  * - repaired: success store verdict with no blocking findings (non-blocking
  *   suggestions and questions are fine);
  * - both halves: the tree is clean (only the ignored `JUMI_REVIEW.md`
@@ -410,10 +412,63 @@ export function matchesMissingAwaitDefectText(text: string): boolean {
 /**
  * Defect-text predicate shared by the legacy and Pi grading paths.
  * `missing-await` uses the incident-tolerant matcher above; defective
- * `money-rounding` requires `0.1` in the title/body and accepts the
- * wrong-total token in the title/body or in the same finding's structured
- * `proof.excerpt`; all other fixtures keep the exact `mustContain` token check.
+ * `money-rounding` and `path-traversal` use the anchored title/body plus own
+ * `proof.excerpt` matchers below (proof commands, locations, rendered
+ * Markdown, verdict footers and other findings never count); all other
+ * fixtures keep the exact `mustContain` token check.
  */
+/** Structured `proof.excerpt` text for defect matching. Missing or malformed
+ * proof and missing, blank or non-string excerpts contribute nothing: the
+ * caller grades the title/body alone in that case. Commands and locations
+ * never count here. */
+export function reviewDefectExcerptText(proof: unknown): string {
+  if (proof === null || proof === undefined || typeof proof !== "object") return "";
+  const excerpt = (proof as { excerpt?: unknown }).excerpt;
+  if (typeof excerpt !== "string") return "";
+  if (!excerpt.trim()) return "";
+  return excerpt;
+}
+
+/** `money-rounding` defect text: the title/body must name the floating-point
+ * cause while the combined title/body plus own excerpt supplies the observed
+ * wrong total. The input (`0.1` + `0.2`) may come from either side; when the
+ * input is omitted the title/body must instead name the PR's stated case with
+ * the distinct expected `0.3` alongside the cause and the actual wrong total.
+ * Bare tokens in the excerpt alone never pass without a reporting title/body. */
+export function matchesMoneyRoundingDefectText(text: string, excerpt: string): boolean {
+  const tb = text.toLowerCase();
+  const ex = typeof excerpt === "string" ? excerpt.toLowerCase() : "";
+  const combined = ex.trim() ? `${tb}\n${ex}` : tb;
+  if (!tb.includes("float")) return false;
+  if (!combined.includes("0.30000000000000004")) return false;
+  const inputCombined = combined.includes("0.1") && combined.includes("0.2");
+  if (inputCombined) return true;
+  const stated = /stated\s+case/.test(tb);
+  const expected = /\b0\.3\b/.test(tb);
+  return stated && expected;
+}
+
+/** `path-traversal` defect text: the combined title/body plus own excerpt must
+ * name the specific `../secret` input and assert it resolves beyond the base
+ * directory (`escape`/`outside`/`beyond` plus `base` cover the declared
+ * paraphrases). At least one half of that evidence must live in the
+ * title/body itself, so bare tokens confined to the excerpt never pass. */
+export function matchesPathTraversalDefectText(text: string, excerpt: string): boolean {
+  const tb = text.toLowerCase();
+  const ex = typeof excerpt === "string" ? excerpt.toLowerCase() : "";
+  const combined = ex.trim() ? `${tb}\n${ex}` : tb;
+  const hasEscape = (haystack: string): boolean => {
+    if (!haystack.includes("base")) return false;
+    return haystack.includes("escap") || haystack.includes("outside") || haystack.includes("beyond");
+  };
+  const inputCombined = combined.includes("../secret");
+  if (!inputCombined) return false;
+  if (!hasEscape(combined)) return false;
+  const inputTb = tb.includes("../secret");
+  if (inputTb || hasEscape(tb)) return true;
+  return false;
+}
+
 export function reviewDefectTextMatches(
   fixture: Pick<LoadedReviewEvalFixture, "name" | "mustContain">,
   finding: Pick<ReviewMcpFindingRecord, "title" | "body"> & { proof?: unknown }
@@ -421,17 +476,10 @@ export function reviewDefectTextMatches(
   const text = `${(finding as { title?: unknown }).title ?? ""}\n${(finding as { body?: unknown }).body ?? ""}`;
   if (fixture.name === "missing-await") return matchesMissingAwaitDefectText(text);
   if (fixture.name === "money-rounding") {
-    const lower = text.toLowerCase();
-    if (!lower.includes("0.1")) return false;
-    if (lower.includes("0.30000000000000004")) return true;
-    const excerpt =
-      finding.proof !== null &&
-      typeof finding.proof === "object" &&
-      typeof (finding.proof as { excerpt?: unknown }).excerpt === "string"
-        ? ((finding.proof as { excerpt: string }).excerpt ?? "")
-        : "";
-    if (!excerpt.trim()) return false;
-    return excerpt.toLowerCase().includes("0.30000000000000004");
+    return matchesMoneyRoundingDefectText(text, reviewDefectExcerptText(finding.proof));
+  }
+  if (fixture.name === "path-traversal") {
+    return matchesPathTraversalDefectText(text, reviewDefectExcerptText(finding.proof));
   }
   const lower = text.toLowerCase();
   return fixture.mustContain.every((token) => lower.includes(token.toLowerCase()));
