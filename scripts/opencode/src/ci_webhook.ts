@@ -17,8 +17,7 @@ import { assertRepositoryPolicy, isSameRepoHead, isSameRepoOnlyPolicy } from "./
 export type CiWebhookPolicy = WebhookPolicy & PickupPolicy;
 
 export type CiWebhookDecision =
-  | { type: "enqueue"; jobs: Omit<IssueJob, "delivery" | "receivedAt">[] }
-  | { type: "skip"; reason: string };
+  { type: "enqueue"; jobs: Omit<IssueJob, "delivery" | "receivedAt">[] } | { type: "skip"; reason: string };
 
 function requireString(value: unknown, name: string): string {
   if (typeof value !== "string" || !value) throw new Error(`Invalid webhook payload: missing ${name}`);
@@ -156,8 +155,7 @@ export async function shouldEnqueueWorkflowJobFollowUp(
 }
 
 export type CiReviewWebhookDecision =
-  | { type: "enqueue"; jobs: Omit<ReviewJob, "delivery" | "receivedAt">[] }
-  | { type: "skip"; reason: string };
+  { type: "enqueue"; jobs: Omit<ReviewJob, "delivery" | "receivedAt">[] } | { type: "skip"; reason: string };
 
 type ReviewDraftsApi = Pick<IssueApi, "listOpenPulls" | "getRepo"> & Partial<Pick<IssueApi, "getRepoFile">>;
 

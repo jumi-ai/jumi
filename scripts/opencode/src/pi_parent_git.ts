@@ -289,8 +289,7 @@ export function piParentGitConfigArgs(): string[] {
 }
 
 type PiParentGitDiscovered =
-  | { kind: "override"; key: string; value: string }
-  | { kind: "urlRewrite"; subsection: string };
+  { kind: "override"; key: string; value: string } | { kind: "urlRewrite"; subsection: string };
 
 /**
  * Map one lowercased repository config key to its neutralization. Returns

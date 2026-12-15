@@ -119,9 +119,7 @@ type PiMergeHandoffApi = {
 };
 
 type PiMergeHandoffOutcome =
-  | { outcome: "posted"; reason: string }
-  | { outcome: "skipped"; reason: string }
-  | { outcome: "retry"; reason: string };
+  { outcome: "posted"; reason: string } | { outcome: "skipped"; reason: string } | { outcome: "retry"; reason: string };
 
 function isNotFoundMessage(err: unknown): boolean {
   return err instanceof Error && /→ 404\b/.test(err.message);

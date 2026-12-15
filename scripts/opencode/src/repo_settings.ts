@@ -105,9 +105,7 @@ export function renderIssueTemplate(template: string, title: string, issueNumber
  * file-API-less caller (no read attempted).
  */
 export type SettingsSnapshot =
-  | { state: "loaded"; load: RepoSettingsLoad }
-  | { state: "threw"; error: unknown }
-  | { state: "no-branch" };
+  { state: "loaded"; load: RepoSettingsLoad } | { state: "threw"; error: unknown } | { state: "no-branch" };
 
 /** Load the default-branch file once into a `SettingsSnapshot`. Never throws. */
 export async function loadSettingsSnapshot(
@@ -1139,8 +1137,7 @@ export async function resolveRepoChain<T extends { name: string }>(opts: {
 }
 
 export type RepoChainApply<T> =
-  | { failedClosed: false; chain: T[] | undefined; narrowed: boolean }
-  | { failedClosed: true; reason: string };
+  { failedClosed: false; chain: T[] | undefined; narrowed: boolean } | { failedClosed: true; reason: string };
 
 /**
  * Shared resolve→log→publish→return step for every job that runs on a

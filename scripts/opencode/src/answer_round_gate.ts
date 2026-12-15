@@ -26,10 +26,7 @@ const ANSWER_COMMENT_EVENTS = new Set(["issue_comment", "pull_request_comment", 
 const ANSWER_REVIEW_EVENTS = new Set(["pull_request_review", "pull_request_rejected", "pull_request_review_rejected"]);
 
 export type AnswerGateDecision =
-  | { decision: "decline" }
-  | { decision: "silent" }
-  | { decision: "refused" }
-  | { decision: "admit" };
+  { decision: "decline" } | { decision: "silent" } | { decision: "refused" } | { decision: "admit" };
 
 export interface AnswerGateDeps {
   api: any;

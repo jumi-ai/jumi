@@ -21,11 +21,7 @@ export class InvalidJobIntentError extends Error {
 }
 
 export type WorkerJobIntentKind =
-  | "implement"
-  | "follow-up"
-  | "follow-up-merge-only"
-  | "follow-up-strict-refresh"
-  | "conflict";
+  "implement" | "follow-up" | "follow-up-merge-only" | "follow-up-strict-refresh" | "conflict";
 
 export type WorkerJobIntent =
   | { kind: "implement" }

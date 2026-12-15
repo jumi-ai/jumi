@@ -227,9 +227,7 @@ export interface TakeoverInput {
 }
 
 export type TakeoverOutcome =
-  | { takeover: false; refused: false }
-  | { takeover: false; refused: true }
-  | { takeover: true; refused: false };
+  { takeover: false; refused: false } | { takeover: false; refused: true } | { takeover: true; refused: false };
 
 export interface TakeoverOpenedInput {
   api: TakeoverFileApi & TakeoverTrustApi & TakeoverMarkerApi;
@@ -267,8 +265,7 @@ export type TakeoverOpenedDecision =
   | { type: "skip"; reason: string };
 
 export type TakeoverEnqueueOutcome =
-  | { type: "enqueued"; key: string; queued: boolean }
-  | { type: "skipped"; reason: string };
+  { type: "enqueued"; key: string; queued: boolean } | { type: "skipped"; reason: string };
 
 /**
  * Decide a takeover for an opened pull and enqueue it. Skips stay skips;

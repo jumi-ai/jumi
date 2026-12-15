@@ -273,6 +273,4 @@ export function parseRepoSettingsText(text: string): RepoSettingsParse {
 }
 
 export type RepoSettingsLoad =
-  | { state: "missing" }
-  | ({ state: "valid" } & RepoSettings)
-  | { state: "invalid"; error: string };
+  { state: "missing" } | ({ state: "valid" } & RepoSettings) | { state: "invalid"; error: string };

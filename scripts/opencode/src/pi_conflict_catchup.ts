@@ -149,8 +149,7 @@ export async function attemptPiConflictCatchUp(opts: {
 const PI_CONFLICT_CATCHUP_MAX_REFRESHES = 3;
 
 type PiConflictCatchUpOutcome =
-  | { status: "ok" }
-  | { status: "base-moved"; latestBaseSha?: string; pinnedBaseSha?: string; readFailed?: boolean };
+  { status: "ok" } | { status: "base-moved"; latestBaseSha?: string; pinnedBaseSha?: string; readFailed?: boolean };
 
 /**
  * Publish-time catch-up for a pinned-validated resolution. Never pushes
