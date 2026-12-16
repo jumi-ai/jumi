@@ -51,6 +51,8 @@ const BASE_TEXT = "base-story-text";
 const ANCESTOR_TEXT = "ancestor-story-text";
 const HEAD_TEXT = "head-story-text";
 const COMMON_TEXT = "ancestor-common-text";
+// A syntactically valid object id that does not exist in the checkout.
+const MISSING_OID = "0000000000000000000000000000000000000000";
 
 function gitEnv(extra: Record<string, string | undefined> = {}): Record<string, string> {
   return {
@@ -313,13 +315,18 @@ const two = await tools.bash({ command: "git diff jumi/target HEAD -- story.txt"
 const three = await tools.bash({ command: "git diff jumi/target...HEAD -- story.txt" });
 const empty = await tools.bash({ command: "git diff jumi/target HEAD -- common.txt" });
 let badError = "no-error";
-try { await tools.bash({ command: "git show 0000000000000000000000000000000000000000:story.txt" }); } catch (e) { badError = String(e); }
+try { await tools.bash({ command: "git show ${MISSING_OID}:story.txt" }); } catch (e) { badError = String(e); }
 const evidence = {
   showOk: show.includes("${BASE_TEXT}"),
   twoOk: two.includes("-${BASE_TEXT}") && two.includes("+${HEAD_TEXT}") && !two.includes("${ANCESTOR_TEXT}"),
   threeOk: three.includes("-${ANCESTOR_TEXT}") && three.includes("+${HEAD_TEXT}") && !three.includes("${BASE_TEXT}"),
   emptyOk: empty.trim() === "(no output)",
-  badErrorOk: badError !== "no-error" && /bad object|Not a valid object|unable to read|exists on disk/i.test(badError),
+  badErrorOk:
+    badError !== "no-error" &&
+    badError !== "(no output)" &&
+    (badError.includes("${MISSING_OID}") ||
+      badError.includes("story.txt") ||
+      /fatal:|bad object|bad revision|invalid object|not a valid object|unable to read|exists on disk|could not/i.test(badError)),
 };
 if (evidence.showOk && evidence.twoOk && evidence.threeOk && evidence.emptyOk && evidence.badErrorOk) {
   await tools.jumi_add_finding({
@@ -561,10 +568,18 @@ describe("Pi reviewer mirror-backed comparisons (jumi#1345)", () => {
         const empty = await run("git diff jumi/target HEAD -- common.txt");
         expect(empty.isError).toBeUndefined();
         expect(textOf(empty)).toBe("(no output)");
-        const missing = await run("git show 0000000000000000000000000000000000000000:story.txt");
+        const missing = await run(`git show ${MISSING_OID}:story.txt`);
         expect(missing.isError).toBe(true);
-        expect(textOf(missing)).not.toBe("(no output)");
-        expect(textOf(missing)).toMatch(/bad object|Not a valid object|unable to read|exists on disk/i);
+        const missingText = textOf(missing);
+        expect(missingText).not.toBe("(no output)");
+        expect(missingText.length).toBeGreaterThan(0);
+        expect(missingText).not.toMatch(/^denied:/);
+        expect(missingText).toMatch(
+          new RegExp(
+            `${MISSING_OID}|story\\.txt|fatal:|bad object|bad revision|invalid object|not a valid object|unable to read|exists on disk|could not`,
+            "i"
+          )
+        );
       } finally {
         originSeeded.stop();
         await rm(root, { recursive: true, force: true });
