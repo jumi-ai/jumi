@@ -1,5 +1,5 @@
 import { JUMI_REVIEW_CONTEXT, latestStatuses } from "./ci.ts";
-import { isJumiWorkerBody } from "./followup_webhook.ts";
+import { isJumiInternalBody, isJumiWorkerBody } from "./followup_webhook.ts";
 import { resolveSettledHoldThreads } from "./hold_resolve.ts";
 import { snapshotMaintainerWaitVersionBestEffort } from "./maintainer_wait_store.ts";
 import { loadOwnerLoginLists } from "./owner_login_lists.ts";
@@ -30,7 +30,7 @@ import {
   suggestionHoldSkippedDescription,
 } from "./suggestion_hold.ts";
 import { errorMessage } from "./util/error.ts";
-import { loginEquals } from "./util/login.ts";
+import { loginEquals, loginEqualsNonEmpty } from "./util/login.ts";
 
 /**
  * Pure hold-settlement decision for follow-up cleanup.
@@ -554,31 +554,33 @@ export async function settleFollowUpHold(opts: SettleFollowUpHoldOpts): Promise<
     }
 
     let authorizedReply = false;
+    let lookupMiss: string | undefined;
     const trigger = opts.trigger;
     if (trigger != null && (trigger.commentId !== undefined || trigger.reviewId !== undefined)) {
+      const authorize = async (candidate: { body?: string | null; user?: { login?: string } } | undefined) => {
+        const body = candidate?.body ?? "";
+        if (!candidate || !body.trim() || isJumiInternalBody(body)) return false;
+        const login = candidate.user?.login;
+        if (loginEquals(login, opts.botUsername)) return false;
+        if ((effectiveIgnore ?? []).some((entry) => loginEquals(login, entry))) return false;
+        if (!loginEqualsNonEmpty(login, trigger.sender)) return false;
+        return senderCanSteer(opts.api, opts.owner, opts.repo, login, effectiveTrusted);
+      };
       try {
         if (trigger.commentId !== undefined) {
-          const found = rawComments.find((comment) => comment.id === trigger.commentId);
-          const login = found?.user?.login;
-          if (
-            found &&
-            (found.body ?? "").trim() &&
-            !loginEquals(login, opts.botUsername) &&
-            !(effectiveIgnore ?? []).some((entry) => loginEquals(login, entry))
-          ) {
-            authorizedReply = await senderCanSteer(opts.api, opts.owner, opts.repo, login, effectiveTrusted);
+          const topLevel = rawComments.find((comment) => comment.id === trigger.commentId);
+          const found = topLevel ?? rawInlines.find((comment) => comment.id === trigger.commentId);
+          if (found) {
+            authorizedReply = await authorize(found);
+          } else {
+            lookupMiss = `trigger=comment:${trigger.commentId} searched=[comments,inlines]`;
           }
         } else if (trigger.reviewId !== undefined) {
           const found = rawReviews.find((review) => review.id === trigger.reviewId);
-          const login = found?.user?.login;
-          const body = found != null ? (found.body ?? found.content ?? "") : "";
-          if (
-            found &&
-            body.trim() &&
-            !loginEquals(login, opts.botUsername) &&
-            !(effectiveIgnore ?? []).some((entry) => loginEquals(login, entry))
-          ) {
-            authorizedReply = await senderCanSteer(opts.api, opts.owner, opts.repo, login, effectiveTrusted);
+          if (found) {
+            authorizedReply = await authorize({ body: found.body ?? found.content ?? "", user: found.user });
+          } else {
+            lookupMiss = `trigger=review:${trigger.reviewId} searched=[reviews]`;
           }
         }
       } catch {
@@ -703,11 +705,12 @@ export async function settleFollowUpHold(opts: SettleFollowUpHoldOpts): Promise<
     // questions so existing dashboards and tests keep matching; other keeps use
     // the settlement prefix. Both name the typed reason in one line.
     const prefix = openMaintainers > 0 ? "maintainer hold kept" : "hold settlement kept";
+    const lookupDetail = lookupMiss ? ` ${lookupMiss}` : "";
     log(
       `${prefix} for ${opts.owner}/${opts.repo}#${opts.prNumber}: ${decision.reason} ` +
         `(maintainers=${openMaintainers} bugs=${openBugs} risks=${openRisks} ` +
         `blocking=${openBlockingQuestions} completeSuccess=${completeSuccess} ` +
-        `reviews=[${groupIds.join(",")}])`
+        `reviews=[${groupIds.join(",")}]${lookupDetail})`
     );
   } catch (err) {
     log(`hold settlement kept for ${opts.owner}/${opts.repo}#${opts.prNumber}: unknown (${errorMessage(err)})`);
