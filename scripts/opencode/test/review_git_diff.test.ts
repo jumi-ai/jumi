@@ -82,8 +82,8 @@ describe("git diff hunk backfill", () => {
     expect(out.find((file) => file.filename === "src/a.ts")?.patch).toBe(forgePatch);
     expect(calls).toHaveLength(1);
     expect(calls[0]?.slice(0, 2)).toEqual(["diff", "jumi/target...HEAD"]);
-    expect(calls[0]).toContain("src/b.ts");
-    expect(calls[0]).not.toContain("src/a.ts");
+    expect(calls[0]).toContain(":(literal)src/b.ts");
+    expect(calls[0]).not.toContain(":(literal)src/a.ts");
   });
 
   test("excluded files are never sent to git", async () => {
@@ -165,7 +165,7 @@ describe("review with Gitea-shaped files (no forge patch)", () => {
         if (args[0] === "diff") {
           expect(args.slice(0, 2)).toEqual(["diff", "jumi/target...HEAD"]);
           expect(args).toContain("--");
-          expect(args).toContain("src/demo.ts");
+          expect(args).toContain(":(literal)src/demo.ts");
           return [
             "diff --git a/src/demo.ts b/src/demo.ts",
             "index 1111111..2222222 100644",
