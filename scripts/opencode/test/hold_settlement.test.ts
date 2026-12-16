@@ -7,7 +7,7 @@ import {
 } from "../src/hold_settlement.ts";
 import { MemorySkipLatchStore } from "../src/skip_latches.ts";
 import { markSuggestionHoldConsumed } from "../src/suggestion_hold.ts";
-import { makeIssueApi } from "./fakes/forge.ts";
+import { type ForgePreset, forEachForge, makeIssueApi } from "./fakes/forge.ts";
 import { makeComment, makePR, makeRepo, makeUser } from "./fixtures.ts";
 
 const HEAD = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -571,5 +571,217 @@ describe("settleFollowUpHold with mixed summary plus empty-body companion", () =
           : "1 suggestion (follow-up skipped: round cap)";
       expect(statuses.at(-1)?.description).toBe(expected);
     }
+  });
+});
+
+describe("settleFollowUpHold inline-thread trigger reply", () => {
+  const INLINE_ID = 4109;
+  const SUMMARY_ID = 4110;
+  const REPLY_ID = 86577;
+  const latchKey = { owner: "kirmanak", repo: "demo", issueNumber: 12 };
+
+  function summaryBody(): string {
+    return [
+      "<!-- jumi-review:kirmanak/demo#127 -->",
+      "### Jumi review",
+      "",
+      `Reviewed commit: \`${HEAD}\``,
+      "",
+      "<!-- jumi-findings-list:start -->",
+      "- ❓ [`src/foo.ts:73`](https://gitea.kirmanak.stream/kirmanak/demo/pulls/127#issuecomment-1): maintainer: please file the follow-up issue?",
+      "<!-- jumi-findings-list:end -->",
+      "",
+      "<!-- jumi-check: success; 1 maintainer question -->",
+    ].join("\n");
+  }
+
+  function heldPr() {
+    const repo = makeRepo();
+    return makePR({
+      number: 127,
+      title: "Fix the thing",
+      body: "Fixes #12",
+      user: makeUser({ login: "jumi" }),
+      html_url: "https://gitea.kirmanak.stream/kirmanak/demo/pulls/127",
+      head: {
+        label: "kirmanak:jumi/issue-12-fix-the-thing",
+        ref: "jumi/issue-12-fix-the-thing",
+        sha: HEAD,
+        repo,
+        repo_id: repo.id,
+      },
+    });
+  }
+
+  function pairReviews() {
+    return [
+      {
+        id: INLINE_ID,
+        body: "",
+        user: makeUser({ login: "jumi" }),
+        commit_id: HEAD,
+        submitted_at: "2026-11-19T18:29:19Z",
+        updated_at: "2026-11-19T18:29:19Z",
+      },
+      {
+        id: SUMMARY_ID,
+        body: summaryBody(),
+        user: makeUser({ login: "jumi" }),
+        commit_id: HEAD,
+        submitted_at: "2026-11-19T18:29:20Z",
+        updated_at: "2026-11-19T18:29:20Z",
+      },
+    ];
+  }
+
+  function inlineReply(id = REPLY_ID, login = "alice", body = "Yes, that answers it.") {
+    return {
+      ...makeComment({ id, body, user: makeUser({ login }) }),
+      path: "src/foo.ts",
+      pull_request_review_id: INLINE_ID,
+    };
+  }
+
+  async function settleInlineReply(
+    preset: ForgePreset,
+    opts: {
+      reply?: ReturnType<typeof inlineReply>;
+      trigger?: { commentId: number; sender: string };
+      permission?: string;
+      deploymentIgnore?: readonly string[];
+    } = {}
+  ): Promise<{ statuses: Array<{ state: string; description?: string }>; logged: string[] }> {
+    const statuses: Array<{ state: string; description?: string }> = [];
+    const question = {
+      ...makeComment({
+        id: 9001,
+        body: "❓ maintainer: please file the follow-up issue?\n\n<!-- jumi-review:kirmanak/demo#127 -->",
+        user: makeUser({ login: "jumi" }),
+      }),
+      path: "src/foo.ts",
+      pull_request_review_id: INLINE_ID,
+    };
+    const api = makeIssueApi({
+      capabilities: preset.capabilities,
+      listOpenPulls: async () => [heldPr()],
+      getPR: async () => heldPr(),
+      // The inline reply exists only on the review-comments endpoint.
+      listIssueComments: async () => [],
+      listPullReviews: async () => pairReviews(),
+      listPullReviewComments: async () => [question, opts.reply ?? inlineReply()],
+      createCommitStatus: async (_o: string, _r: string, _s: string, status: never) => {
+        statuses.push(status as never);
+        return status;
+      },
+      getRepoFile: async (_o: string, r: string) =>
+        r === "jumi-config" ? { found: true, content: "automerge: true\n" } : { found: false },
+      getCollaboratorPermission: async () => ({ permission: opts.permission ?? "write" }),
+      listCommitStatuses: async () => [
+        {
+          context: "jumi/opencode-review",
+          state: "pending",
+          status: "pending",
+          description: "waiting on maintainer: 1 question",
+        },
+      ],
+    } as never);
+    const store = new MemorySkipLatchStore();
+    await markSuggestionHoldConsumed(store, latchKey, HEAD, 1);
+    const logged: string[] = [];
+    const trigger = opts.trigger ?? { commentId: REPLY_ID, sender: "alice" };
+    await settleFollowUpHold({
+      api,
+      owner: "kirmanak",
+      repo: "demo",
+      prNumber: 127,
+      latches: store,
+      latchKey,
+      intent: { kind: "completed" },
+      trigger: { event: "issue_comment", commentId: trigger.commentId, sender: trigger.sender },
+      botUsername: "jumi",
+      defaultBranch: "main",
+      ...(opts.deploymentIgnore ? { deploymentIgnore: opts.deploymentIgnore } : {}),
+      log: (message) => logged.push(message),
+    });
+    return { statuses, logged };
+  }
+
+  forEachForge("inline-thread trusted reply releases the maintainer hold", async (preset) => {
+    const { statuses, logged } = await settleInlineReply(preset);
+    expect(statuses.filter((status) => status.state === "success")).toHaveLength(1);
+    expect(statuses.at(-1)?.description).toBe("No blocking issues");
+    expect(logged.some((line) => line.includes("maintainer hold released") && line.includes("1 answered"))).toBe(true);
+  });
+
+  forEachForge("inline-thread untrusted reply keeps the maintainer hold", async (preset) => {
+    const { statuses, logged } = await settleInlineReply(preset, {
+      reply: inlineReply(REPLY_ID, "mallory"),
+      trigger: { commentId: REPLY_ID, sender: "mallory" },
+      permission: "read",
+    });
+    expect(statuses).toHaveLength(0);
+    expect(logged.some((line) => line.includes("maintainer hold kept") && line.includes("no-authorized-reply"))).toBe(
+      true
+    );
+  });
+
+  forEachForge("inline-thread bot reply keeps the maintainer hold", async (preset) => {
+    const { statuses, logged } = await settleInlineReply(preset, {
+      reply: inlineReply(REPLY_ID, "jumi"),
+      trigger: { commentId: REPLY_ID, sender: "jumi" },
+      permission: "write",
+    });
+    expect(statuses).toHaveLength(0);
+    expect(logged.some((line) => line.includes("maintainer hold kept") && line.includes("no-authorized-reply"))).toBe(
+      true
+    );
+  });
+
+  forEachForge("inline-thread ignored-login reply keeps the maintainer hold", async (preset) => {
+    const { statuses, logged } = await settleInlineReply(preset, {
+      reply: inlineReply(REPLY_ID, "ignored-bot"),
+      trigger: { commentId: REPLY_ID, sender: "ignored-bot" },
+      permission: "write",
+      deploymentIgnore: ["ignored-bot"],
+    });
+    expect(statuses).toHaveLength(0);
+    expect(logged.some((line) => line.includes("maintainer hold kept") && line.includes("no-authorized-reply"))).toBe(
+      true
+    );
+  });
+
+  forEachForge("inline-thread reply from a different author than the trigger sender keeps the hold", async (preset) => {
+    const { statuses, logged } = await settleInlineReply(preset, {
+      reply: inlineReply(REPLY_ID, "alice"),
+      trigger: { commentId: REPLY_ID, sender: "bob" },
+      permission: "write",
+    });
+    expect(statuses).toHaveLength(0);
+    expect(logged.some((line) => line.includes("maintainer hold kept") && line.includes("no-authorized-reply"))).toBe(
+      true
+    );
+  });
+
+  forEachForge("inline-thread Jumi-marker reply keeps the maintainer hold", async (preset) => {
+    const { statuses, logged } = await settleInlineReply(preset, {
+      reply: inlineReply(REPLY_ID, "alice", "<!-- jumi-review:kirmanak/demo#127 -->\nanswered"),
+      permission: "write",
+    });
+    expect(statuses).toHaveLength(0);
+    expect(logged.some((line) => line.includes("maintainer hold kept") && line.includes("no-authorized-reply"))).toBe(
+      true
+    );
+  });
+
+  forEachForge("inline-thread lookup miss logs the trigger id and searched lists", async (preset) => {
+    const { statuses, logged } = await settleInlineReply(preset, {
+      trigger: { commentId: 77777, sender: "alice" },
+      permission: "write",
+    });
+    expect(statuses).toHaveLength(0);
+    const kept = logged.find((line) => line.includes("maintainer hold kept"));
+    expect(kept).toBeDefined();
+    expect(kept).toContain("77777");
+    expect(kept).toContain("searched=[comments,inlines]");
   });
 });

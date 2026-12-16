@@ -7,7 +7,7 @@ import type { IssueApi } from "../src/gitea_issues.ts";
 import { QUOTA_MESSAGE, QUOTA_STUCK_TEXT } from "../src/quota.ts";
 import { probeWorkerMcpServer } from "../src/worker_mcp.ts";
 import type { GitRunner } from "../src/workspace.ts";
-import { makeIssueApi } from "./fakes/forge.ts";
+import { forEachForge, makeIssueApi } from "./fakes/forge.ts";
 import { makeComment, makeIssue, makeIssueJob, makePR, makeRepo, makeUser } from "./fixtures.ts";
 import { withDirs } from "./harness/temp.ts";
 
@@ -1037,6 +1037,132 @@ describe("maintainer hold release from a two-review publish pair", () => {
         true
       );
     });
+  });
+});
+
+forEachForge("inline-thread maintainer reply releases the hold after a follow-up no-changes", async (preset) => {
+  const HELD_SHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+  const INLINE_REVIEW_ID = 4109;
+  const SUMMARY_REVIEW_ID = 4110;
+  const REPLY_ID = 86577;
+
+  function pairBody(): string {
+    return [
+      "<!-- jumi-review:kirmanak/demo#127 -->",
+      "### Jumi review",
+      "",
+      `Reviewed commit: \`${HELD_SHA}\``,
+      "",
+      "<!-- jumi-findings-list:start -->",
+      "- ❓ [`src/foo.ts:73`](https://gitea.kirmanak.stream/kirmanak/demo/pulls/127#issuecomment-1): maintainer: please file the follow-up issue?",
+      "<!-- jumi-findings-list:end -->",
+      "",
+      "<!-- jumi-check: success; 1 maintainer question -->",
+    ].join("\n");
+  }
+
+  await withDirs(async (home, workdir) => {
+    const repo = makeRepo();
+    const pr = makePR({
+      number: 127,
+      title: "Fix the thing",
+      body: "Fixes #12",
+      user: makeUser({ login: "jumi" }),
+      html_url: "https://gitea.kirmanak.stream/kirmanak/demo/pulls/127",
+      head: {
+        label: "kirmanak:jumi/issue-12-fix-the-thing",
+        ref: "jumi/issue-12-fix-the-thing",
+        sha: HELD_SHA,
+        repo,
+        repo_id: repo.id,
+      },
+    });
+    const reviews = [
+      {
+        id: INLINE_REVIEW_ID,
+        body: "",
+        user: makeUser({ login: "jumi" }),
+        commit_id: HELD_SHA,
+        submitted_at: "2026-11-19T18:29:19Z",
+        updated_at: "2026-11-19T18:29:19Z",
+      },
+      {
+        id: SUMMARY_REVIEW_ID,
+        body: pairBody(),
+        user: makeUser({ login: "jumi" }),
+        commit_id: HELD_SHA,
+        submitted_at: "2026-11-19T18:29:20Z",
+        updated_at: "2026-11-19T18:29:20Z",
+      },
+    ];
+    const questionInline = {
+      ...makeComment({
+        id: 9001,
+        body: "❓ maintainer: please file the follow-up issue?\n\n<!-- jumi-review:kirmanak/demo#127 -->",
+        user: makeUser({ login: "jumi" }),
+      }),
+      path: "src/foo.ts",
+      pull_request_review_id: INLINE_REVIEW_ID,
+    };
+    const replyInline = {
+      ...makeComment({
+        id: REPLY_ID,
+        body: "Sampo here: the question is resolved, thanks.",
+        user: makeUser({ login: "sampo" }),
+      }),
+      path: "src/foo.ts",
+      pull_request_review_id: INLINE_REVIEW_ID,
+    };
+    const statuses: Array<{ state: string; description?: string; context?: string }> = [];
+    const api = followupApi({
+      capabilities: preset.capabilities,
+      listOpenPulls: async () => [pr],
+      getPR: async () => pr,
+      // The triggering reply exists only on the review-comments endpoint.
+      listIssueComments: async () => [],
+      listPullReviews: async () => reviews,
+      listPullReviewComments: async () => [questionInline, replyInline],
+      listCommitStatuses: async () => [
+        {
+          context: JUMI_REVIEW_CONTEXT,
+          state: "pending",
+          status: "pending",
+          description: "waiting on maintainer: 1 question",
+        },
+      ],
+      createCommitStatus: async (
+        _owner: string,
+        _repo: string,
+        _sha: string,
+        status: { state: string; description?: string; context?: string }
+      ) => {
+        statuses.push(status);
+        return status as never;
+      },
+    } as never);
+    const logged: string[] = [];
+    const result = await implementFollowUp({
+      api,
+      job: followUpJob({
+        trigger: { event: "issue_comment", commentId: REPLY_ID, sender: "sampo" },
+      }),
+      giteaUrl: "https://gitea.kirmanak.stream",
+      giteaToken: "bot-token",
+      botUsername: "jumi",
+      model: "openai/gpt-5.5",
+      home,
+      workdir,
+      heartbeatIntervalMs: 0,
+      gitRunner: cleanGitRunner(),
+      openCodeRunner: async () => ({ status: "ok" }),
+      logger: (message: string) => {
+        logged.push(message);
+      },
+    });
+    expect(result).toEqual({ status: "no-changes" });
+    expect(statuses.filter((status) => status.state === "success")).toHaveLength(1);
+    expect(statuses.at(-1)?.description).toBe("No blocking issues");
+    expect(logged.some((line) => line.includes("maintainer hold released") && line.includes("1 answered"))).toBe(true);
   });
 });
 
