@@ -33,6 +33,7 @@ Notes (not keys): `JUMI_ROLE` is required (`router`, `engine`, or `control`; uns
 - `GITHUB_APP_PRIVATE_KEY`
 - `GITHUB_ALLOWED_ORGS`
 - `GITHUB_WEBHOOK_SECRET`
+- `CONTROL_ENGINE_JOB_TEMPLATE_FILE`
 - `CONTROL_WORKER_JOB_TEMPLATE_FILE`
 
 #### optional env
@@ -126,7 +127,7 @@ Notes (not keys): `JUMI_ROLE` is required (`router`, `engine`, or `control`; uns
 - `/data`
 - `/work`
 
-The router reads `CONTROL_WORKER_JOB_TEMPLATE_FILE` (the same worker Job template file control uses) to select the follow-up CI hold harness in split deployments; GitOps must mount the worker Job template into the router pod (it may share control's mount). Unset keeps single-process behavior: the router falls back to its own `JUMI_HARNESS_MODE` and ordinary admission.
+Split dispatch role selection: `CONTROL_ENGINE_JOB_TEMPLATE_FILE` and `CONTROL_WORKER_JOB_TEMPLATE_FILE` are the same Job template files control dispatches from. GitOps must mount each role's template into the router pod (it may share control's mounts). The router reads each role's template independently on every delivery or recovery tick: the engine template selects review-request gating and the worker template selects conflict clean-skip, follow-up CI holds and aborted-follow-up recovery. A role whose template input is missing (for example a worker-only mount lacks `CONTROL_ENGINE_JOB_TEMPLATE_FILE`), empty, ambiguous, invalid or unreadable is unknown for that role this wake, so its Pi gate stays off and ordinary behavior applies; the router's own `JUMI_HARNESS_MODE`, the other role and historical row stamps never override it. Unset both keeps single-process behavior: the router uses its own `JUMI_HARNESS_MODE` for both roles.
 
 ### worker
 

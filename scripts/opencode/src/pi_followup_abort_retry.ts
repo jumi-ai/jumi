@@ -45,6 +45,7 @@ import { isJumiReviewContext } from "./ci.ts";
 import { extractWorkingIssueNumber, isInScopeJumiPR } from "./gitea_issues.ts";
 import { normalizeHarnessMode } from "./harness_mode.ts";
 import type { ReviewJobRecord, ReviewJobStore } from "./review_jobs.ts";
+import { type RoleHarnessResolver, resolveRoleHarnessSelection } from "./role_harness.ts";
 import type { RouterSitStore } from "./router_sits.ts";
 import type { IssueJob } from "./types.ts";
 import { errorMessage } from "./util/error.ts";
@@ -85,7 +86,7 @@ export function isAbortRetryCandidateRow(
   filter?: AbortRetryCandidateFilter
 ): boolean {
   if ((filter?.forgeKind ?? "github").trim().toLowerCase() !== "github") return false;
-  if (((filter?.harnessMode ?? "pi").trim().toLowerCase() || "pi") !== "pi") return false;
+  if ((filter?.harnessMode ?? "").trim().toLowerCase() !== "pi") return false;
   // Ordinary Pi follow-ups only: pre-rollout legacy rows (`harness_mode`
   // NULL reads as legacy) and non-pi harness rows keep today's behavior.
   if (normalizeHarnessMode(row.harnessMode) !== "pi") return false;
@@ -210,7 +211,7 @@ export async function checkPiFollowupAbortGates(deps: AbortRetryGateDeps): Promi
   try {
     const payloadGen = (fresh.payload as { generation?: unknown } | null)?.generation;
     if (typeof payloadGen === "number" && Number.isFinite(payloadGen)) {
-      const latch = await store.readIssueSkipLatch(owner, repo, issueNumber).catch(() => undefined);
+      const latch = await store.readIssueSkipLatch(owner, repo, issueNumber);
       const currentGen = (latch as { generation?: unknown } | undefined)?.generation;
       if (typeof currentGen === "number" && Number.isFinite(currentGen) && currentGen > payloadGen) {
         return settle(`generation reset for ${owner}/${repo}#${issueNumber}`);
@@ -256,7 +257,7 @@ export async function checkPiFollowupAbortGates(deps: AbortRetryGateDeps): Promi
       if (sib.state === "queued" || sib.state === "leased") {
         return settle(`recovery row ${sib.id} already ${sib.state}`);
       }
-      if (sib.state === "succeeded" || sib.state === "skipped") {
+      if (sib.state === "succeeded" || sib.state === "skipped" || sib.state === "failed") {
         return settle(`recovery row ${sib.id} already ${sib.state}`);
       }
       continue;
@@ -305,10 +306,9 @@ export async function checkPiFollowupAbortGates(deps: AbortRetryGateDeps): Promi
   const mergedAtPresent =
     (typeof mergedAt === "string" && mergedAt.trim() !== "") ||
     (typeof mergedAt === "number" && Number.isFinite(mergedAt));
-  if (pr.merged === true || state !== "open" || mergedAtPresent) {
-    const reason = pr.merged === true || mergedAtPresent ? "PR is merged" : `PR is ${state}`;
-    return settle(reason);
-  }
+  if (pr.merged === true || mergedAtPresent) return settle("PR is merged");
+  if (state !== "open") return settle(`PR is ${state}`);
+  if (typeof pr.merged !== "boolean") return defer("pi-abort-retry PR merged missing");
   if (pr.draft === true) return settle("PR is draft");
   const liveHead = prString(pr.head?.sha);
   if (!liveHead) return defer("pi-abort-retry head missing");
@@ -348,6 +348,9 @@ export async function checkPiFollowupAbortGates(deps: AbortRetryGateDeps): Promi
   const issueState = typeof issue.state === "string" ? issue.state.toLowerCase() : "";
   if (!issueState) return defer("pi-abort-retry issue state missing");
   if (issueState !== "open") return settle("issue is closed");
+  const hasPickupEvidence =
+    Object.hasOwn(issue, "labels") || Object.hasOwn(issue, "assignee") || Object.hasOwn(issue, "assignees");
+  if (!hasPickupEvidence) return defer("pi-abort-retry issue pickup missing");
   try {
     const picked = isIssuePickedUp(issue as never, { botUsername: policy.botUsername } as never);
     if (!picked) return settle("not labeled jumi");
@@ -468,6 +471,10 @@ export interface AbortRetryTickDeps {
   logger?: (message: string) => void;
   nowMs?: number;
   limit?: number;
+  /** Selected worker Job harness override for this tick (tests/callers). */
+  workerHarnessMode?: string | undefined;
+  /** Injected worker-harness resolver (tests); a throw defers this tick's allowance. */
+  resolveWorkerHarness?: RoleHarnessResolver | undefined;
   /** Test seam: explicit candidates instead of the ledger scan. */
   candidates?: ReviewJobRecord[];
 }
@@ -506,10 +513,14 @@ export async function recoverPiFollowupAbortsOnTick(deps: AbortRetryTickDeps): P
     return { scanned: 0, queued: 0, settled: 0, deferred: 0, exhausted: 0 };
   }
   const result: AbortRetryTickResult = { scanned: candidates.length, queued: 0, settled: 0, deferred: 0, exhausted: 0 };
+  const workerHarness = await resolveRoleHarnessSelection({
+    role: "worker",
+    ...(deps.workerHarnessMode !== undefined ? { override: deps.workerHarnessMode } : {}),
+    ...(deps.resolveWorkerHarness ? { resolver: deps.resolveWorkerHarness } : {}),
+    fallbackMode: deps.policy.harnessMode,
+  });
   for (const candidate of candidates) {
-    if (
-      !isAbortRetryCandidateRow(candidate, { forgeKind: deps.policy.forgeKind, harnessMode: deps.policy.harnessMode })
-    ) {
+    if (!isAbortRetryCandidateRow(candidate, { forgeKind: deps.policy.forgeKind, harnessMode: workerHarness })) {
       // The ledger scan already filters, but a test-supplied candidate list
       // may carry unknown or ineligible rows: zero starts for those.
       result.deferred += 1;
@@ -588,7 +599,14 @@ export async function recoverPiFollowupAbortsOnTick(deps: AbortRetryTickDeps): P
     // to the failed row in the same durable step. The delivery carries the
     // source id; a racing equivalent wake dedupes to one recovery job. The
     // worker's own cancel/head checks revalidate before model work.
-    const fresh = await deps.store.get(candidate.id).catch(() => undefined);
+    let fresh: ReviewJobRecord | undefined;
+    try {
+      fresh = await deps.store.get(candidate.id);
+    } catch (err) {
+      log(`pi-abort-retry enqueue reread failed row ${candidate.id}: ${errorMessage(err)}`);
+      result.deferred += 1;
+      continue;
+    }
     if (!fresh || fresh.state !== "failed" || !isAbortFailureText(fresh.error)) {
       log(`pi-abort-retry reread retired row ${candidate.id}`);
       result.settled += 1;
