@@ -155,6 +155,7 @@ import {
   skipReasonForHeadChange,
   skipReasonForPR,
 } from "./review.ts";
+import { fillMissingVerdictPatches } from "./review_hunks.ts";
 import { checkReviewSandbox } from "./review_sandbox.ts";
 
 export { piReviewPrompt };
@@ -829,6 +830,21 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
       log,
     });
     const piReviewRound = opts.reviewRound ?? priorContext.reviewRound;
+    // Hunk evidence for the verdict stores (jumi#1346): Gitea's files API
+    // has no `patch` field and GitHub's is optional, so a listed eligible
+    // file without a usable forge patch gets bounded parent-side hunks from
+    // the pinned PR comparison. This feeds finding validation only: the
+    // prompt, carry, `changedFiles`/`touchedFiles` publication inputs and
+    // the forge's changed-file list stay unchanged. Missing evidence for one
+    // file (empty diff, comparison failure, exception) leaves only that
+    // file without inferred locations; no retry and no saved state.
+    const verdictFiles = await fillMissingVerdictPatches({
+      git: runGit,
+      cwd: workspace,
+      env: piGitEnv,
+      changedFiles: files,
+      log,
+    });
     // Route isolation (jumi#1219): each review route starts from the same
     // parent-supplied context (changed files plus eligible prior evidence:
     // verified keys, worker answers, automatic dispositions) and owns the
@@ -838,7 +854,10 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
     // name, so every hop attempt gets a fresh store and only the terminal
     // successful route's store publishes.
     const piReviewStoreOpts = {
-      changedFiles: files.map((file) => ({ filename: file.filename, ...(file.patch ? { patch: file.patch } : {}) })),
+      changedFiles: verdictFiles.map((file) => ({
+        filename: file.filename,
+        ...(file.patch ? { patch: file.patch } : {}),
+      })),
       ...(priorContext.previousFindings.length > 0 ? { previousFindings: priorContext.previousFindings } : {}),
       ...(priorContext.keyedPriors.length > 0 ? { keyedPriors: priorContext.keyedPriors } : {}),
     };

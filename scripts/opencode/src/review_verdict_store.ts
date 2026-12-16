@@ -143,7 +143,7 @@ export interface KeyedPriorDisplay {
 export type ReviewMcpError = { ok: false; error: string };
 export type ReviewMcpOk<T> = { ok: true } & T;
 
-function usableMcpPath(path: string): string | undefined {
+export function usableMcpPath(path: string): string | undefined {
   let value = path.trim().replace(/\\/g, "/");
   if (value.startsWith("./")) value = value.slice(2);
   if (!value || value.startsWith("/") || value.includes("\0")) return undefined;
