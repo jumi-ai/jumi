@@ -695,6 +695,8 @@ export interface OrdinalDeviceLoginServerOptions extends DeviceLoginManagerOptio
    * {@link ORDINAL_DEVICE_LOGIN_PORT}, never via an environment variable.
    */
   port?: number;
+  /** Control-only Sol sign-in routes on the same :3010 listener. */
+  solSignin?: (request: Request) => Promise<Response>;
 }
 
 /**
@@ -814,6 +816,9 @@ export function createOrdinalDeviceLoginServer(options: OrdinalDeviceLoginServer
         manager.cancel();
         options.logger?.(`device login cancel actor=${actor} ordinal=${options.ordinal}`);
         return json(200, { ok: true, ordinal: options.ordinal, state: "cancelled" });
+      }
+      if (options.solSignin && url.pathname.startsWith("/api/sol-signin/")) {
+        return options.solSignin(request);
       }
       return json(404, { error: "not found" });
     },

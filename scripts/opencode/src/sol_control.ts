@@ -53,6 +53,15 @@ export function solDefaultGrantPath(home: string): string {
 
 type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
 
+// Serialize sign-in grant commits against the whole Sol tick (read through
+// refresh, write, latch and publication) and startup publication.
+let solControlTail: Promise<unknown> = Promise.resolve();
+export function withSolControlLock<T>(fn: () => Promise<T>): Promise<T> {
+  const run = solControlTail.then(fn, fn);
+  solControlTail = run.catch(() => undefined);
+  return run;
+}
+
 export class SolGrantError extends Error {
   constructor(message: string) {
     super(message);
@@ -787,7 +796,11 @@ async function publishBearerDoc(
  * before publishing, then ensure the Secret holds the current access token.
  * A refused grant latches and is never re-POSTed.
  */
-export async function runSolControlTick(state: SolControlRuntimeState, deps: SolTickDeps): Promise<SolTickResult> {
+export function runSolControlTick(state: SolControlRuntimeState, deps: SolTickDeps): Promise<SolTickResult> {
+  return withSolControlLock(() => runSolControlTickLocked(state, deps));
+}
+
+async function runSolControlTickLocked(state: SolControlRuntimeState, deps: SolTickDeps): Promise<SolTickResult> {
   const logger = deps.logger ?? (() => {});
   const { name: secretName } = secretTarget(deps);
   if (!secretName) {
@@ -886,7 +899,11 @@ export async function runSolControlTick(state: SolControlRuntimeState, deps: Sol
 }
 
 /** Publish the current bearer without refreshing (startup). Disabled when unconfigured. */
-export async function publishCurrentSolBearer(deps: SolTickDeps, state?: SolControlRuntimeState): Promise<boolean> {
+export function publishCurrentSolBearer(deps: SolTickDeps, state?: SolControlRuntimeState): Promise<boolean> {
+  return withSolControlLock(() => publishCurrentSolBearerLocked(deps, state));
+}
+
+async function publishCurrentSolBearerLocked(deps: SolTickDeps, state?: SolControlRuntimeState): Promise<boolean> {
   const logger = deps.logger ?? (() => {});
   const { name: secretName } = secretTarget(deps);
   if (!secretName) return false;

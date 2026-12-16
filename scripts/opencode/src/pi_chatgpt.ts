@@ -71,6 +71,12 @@ export const PI_CHATGPT_TOKEN_URL = "https://auth.openai.com/api/accounts/oauth/
 /** OAuth authorization endpoint (browser only; never called in CI). */
 export const PI_CHATGPT_AUTHORIZE_URL = "https://auth.openai.com/api/accounts/authorize" as const;
 
+/** Trusted OpenAI issuer for Sign in with ChatGPT ID tokens (`/siwc/website`). */
+export const PI_CHATGPT_ISSUER = "https://auth.openai.com" as const;
+
+/** Trusted OpenAI OIDC JWKS endpoint for ID-token verification (`/siwc/website`). */
+export const PI_CHATGPT_JWKS_URL = "https://auth.openai.com/.well-known/jwks.json" as const;
+
 /** Resource audience for every token request on this flow. */
 export const PI_CHATGPT_RESOURCE = "https://api.openai.com/v1" as const;
 
