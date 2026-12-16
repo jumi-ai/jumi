@@ -26,6 +26,7 @@ import {
   SOL_SIGNIN_STATUS_PATH,
 } from "./sol_paths.ts";
 import { errorMessage } from "./util/error.ts";
+import { asLoopbackRedirect, asSafeCode, asSafeString, asSafeUrl } from "./util/sanitize.ts";
 
 const SOL_CONTROL_HOST = "control";
 const SOL_CONTROL_PORT = 3010;
@@ -47,49 +48,6 @@ export interface SolSigninProxyDeps {
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
-}
-
-function hasControlChars(value: string): boolean {
-  for (let i = 0; i < value.length; i++) {
-    const code = value.charCodeAt(i);
-    if (code <= 0x1f || code === 0x7f) return true;
-  }
-  return false;
-}
-
-function asSafeString(value: unknown, max: number): string | undefined {
-  if (typeof value !== "string") return undefined;
-  const trimmed = value.trim();
-  if (!trimmed || hasControlChars(trimmed)) return undefined;
-  return trimmed.slice(0, max);
-}
-
-function asSafeCode(value: unknown): string | undefined {
-  if (typeof value !== "string") return undefined;
-  const trimmed = value.trim();
-  if (!/^[a-z0-9_]{1,64}$/.test(trimmed)) return undefined;
-  return trimmed;
-}
-
-function asSafeUrl(value: unknown): string | undefined {
-  const trimmed = asSafeString(value, 2048);
-  if (!trimmed || !/^https?:\/\/[^\s"'<>]+$/i.test(trimmed)) return undefined;
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return undefined;
-  } catch {
-    return undefined;
-  }
-  return trimmed;
-}
-
-function asLoopbackRedirect(value: unknown): string | undefined {
-  const trimmed = asSafeString(value, 2048);
-  if (!trimmed) return undefined;
-  if (!/^http:\/\/127\.0\.0\.1:\d+\/auth\/callback$/.test(trimmed)) return undefined;
-  const port = Number.parseInt(trimmed.split(":")[2]?.split("/")[0] ?? "", 10);
-  if (!Number.isFinite(port) || port < 1 || port > 65_535) return undefined;
-  return trimmed;
 }
 
 function sanitizeGrant(value: unknown): Record<string, unknown> {

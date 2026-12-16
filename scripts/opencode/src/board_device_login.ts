@@ -7,6 +7,7 @@ import {
   readCappedJson,
 } from "./board_proxy.ts";
 import { errorMessage } from "./util/error.ts";
+import { asSafeString, asSafeUrl, asUserCode } from "./util/sanitize.ts";
 
 /**
  * Router-side proxy for one ordinal's device login (Grok and Codex).
@@ -123,42 +124,6 @@ const ALLOWED_STATES: ReadonlySet<string> = new Set([
   "cancelled",
 ]);
 
-function asTrimmedString(value: unknown, max: number): string | undefined {
-  if (typeof value !== "string") return undefined;
-  const trimmed = value.trim();
-  if (trimmed === "") return undefined;
-  return trimmed.slice(0, max);
-}
-
-function hasControlChars(value: string): boolean {
-  for (let i = 0; i < value.length; i++) {
-    const code = value.charCodeAt(i);
-    if (code <= 0x1f || code === 0x7f) return true;
-  }
-  return false;
-}
-
-function asHttpsUrl(value: unknown): string | undefined {
-  const trimmed = asTrimmedString(value, 2048);
-  if (!trimmed) return undefined;
-  if (hasControlChars(trimmed)) return undefined;
-  if (!/^https?:\/\/[^\s"'<>]+$/i.test(trimmed)) return undefined;
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return undefined;
-  } catch {
-    return undefined;
-  }
-  return trimmed;
-}
-
-function asUserCode(value: unknown): string | undefined {
-  const trimmed = asTrimmedString(value, 64);
-  if (!trimmed) return undefined;
-  if (!/^[A-Za-z0-9][A-Za-z0-9-]*$/.test(trimmed)) return undefined;
-  return trimmed;
-}
-
 /**
  * Keep only the public board shape. Drops tokens, auth files, and anything
  * the ordinal should never have sent (access, refresh, token, key, auth).
@@ -170,7 +135,7 @@ export function sanitizeDeviceLoginStatus(
 ): DeviceLoginBoardStatus | undefined {
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
   const rec = value as Record<string, unknown>;
-  const ordinal = asTrimmedString(rec.ordinal, 253) ?? fallbackOrdinal;
+  const ordinal = asSafeString(rec.ordinal, 253) ?? fallbackOrdinal;
   const role = isValidDeviceRole(rec.role) ? rec.role : fallbackRole;
   const hasXaiRunner = rec.hasXaiRunner === true;
   const hasCodexRunner = rec.hasCodexRunner === true;
@@ -191,16 +156,16 @@ export function sanitizeDeviceLoginStatus(
     available: true,
   };
   if (isValidDeviceLoginProvider(rec.provider)) status.provider = rec.provider;
-  const url = asHttpsUrl(rec.url);
+  const url = asSafeUrl(rec.url);
   if (url) status.url = url;
   const userCode = asUserCode(rec.userCode ?? rec.user_code);
   if (userCode) status.userCode = userCode;
   if (typeof rec.expiresAt === "number" && Number.isFinite(rec.expiresAt)) status.expiresAt = rec.expiresAt;
-  const error = asTrimmedString(rec.error, 500);
+  const error = asSafeString(rec.error, 500);
   if (error) status.error = error;
   if (rec.loginDead === true) {
     status.loginDead = true;
-    const reason = asTrimmedString(rec.loginDeadReason, 64);
+    const reason = asSafeString(rec.loginDeadReason, 64);
     if (reason) status.loginDeadReason = reason;
   }
   return status;
@@ -368,7 +333,7 @@ async function handleDeviceLoginWrite(
   const state = ALLOWED_STATES.has(rawState) ? rawState : "error";
   const outProvider = isValidDeviceLoginProvider(rec.provider) ? rec.provider : provider;
   const out: Record<string, unknown> = { ok: true, ordinal, role, provider: outProvider, state };
-  const outUrl = asHttpsUrl(rec.url);
+  const outUrl = asSafeUrl(rec.url);
   if (outUrl) out.url = outUrl;
   const outCode = asUserCode(rec.userCode ?? rec.user_code);
   if (outCode) out.userCode = outCode;

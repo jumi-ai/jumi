@@ -49,6 +49,7 @@ import {
   SOL_SIGNIN_START_PATH,
   SOL_SIGNIN_STATUS_PATH,
 } from "./sol_paths.ts";
+import { hasControlChars } from "./util/sanitize.ts";
 
 export const SOL_SIGNIN_TARGET = "control" as const;
 export const SOL_SIGNIN_ATTEMPT_TTL_MS = 10 * 60 * 1000;
@@ -209,14 +210,6 @@ function contentTypeIsJson(request: Request): boolean {
 
 function hasQueryTarget(url: URL): boolean {
   return url.search !== "" && url.search !== "?";
-}
-
-function hasControlChars(value: string): boolean {
-  for (let i = 0; i < value.length; i++) {
-    const code = value.charCodeAt(i);
-    if (code <= 0x1f || code === 0x7f) return true;
-  }
-  return false;
 }
 
 type JsonBodyResult =
