@@ -39,8 +39,7 @@ export type PushConflictFilterOpts = {
 };
 
 export type PushWebhookDecision =
-  | { type: "enqueue"; jobs: Omit<IssueJob, "delivery" | "receivedAt">[] }
-  | { type: "skip"; reason: string };
+  { type: "enqueue"; jobs: Omit<IssueJob, "delivery" | "receivedAt">[] } | { type: "skip"; reason: string };
 
 function requireString(value: unknown, name: string): string {
   if (typeof value !== "string" || !value) throw new Error(`Invalid webhook payload: missing ${name}`);

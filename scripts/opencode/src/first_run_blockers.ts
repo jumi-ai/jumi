@@ -16,8 +16,7 @@ import { isOwnerFileUnreadableError } from "./repo_settings_owner.ts";
  * walk stays there, the first-run decision lives here.
  */
 export type FirstRunBlockerDecision =
-  | { status: "ready" }
-  | { status: "skip"; kind: "stuck" | "blocked" | "unknown"; reason: string };
+  { status: "ready" } | { status: "skip"; kind: "stuck" | "blocked" | "unknown"; reason: string };
 
 export async function decideFirstRunBlockerSkip(
   api: {

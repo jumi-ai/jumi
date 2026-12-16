@@ -73,8 +73,7 @@ function conflictLookupBackoffMs(count: number): number {
 }
 
 export type ConflictLookupDecision =
-  | { action: "requeue"; count: number; firstFailAt: number; backoffMs: number; marker: string }
-  | { action: "exhaust" };
+  { action: "requeue"; count: number; firstFailAt: number; backoffMs: number; marker: string } | { action: "exhaust" };
 
 function parseConflictLookupMarker(
   error: string | null | undefined
@@ -132,9 +131,7 @@ function isConfirmedMergeConflict(pr: Pick<Pull, "mergeable">): boolean {
 }
 
 export type MergeConflictState =
-  | { state: "conflict"; pr: Pull }
-  | { state: "clear"; pr: Pull }
-  | { state: "unknown"; pr?: Pull };
+  { state: "conflict"; pr: Pull } | { state: "clear"; pr: Pull } | { state: "unknown"; pr?: Pull };
 
 export async function resolveMergeConflictState(
   api: Pick<import("./review.ts").ReviewApi, "getPR">,
