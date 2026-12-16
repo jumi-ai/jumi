@@ -100,6 +100,7 @@ import {
   WORKER_JOB_KINDS,
 } from "./review_jobs.ts";
 import { defaultForgeIdentity } from "./review_meta.ts";
+import type { RoleHarnessResolver } from "./role_harness.ts";
 import { clearSitBestEffort, rememberSitBestEffort } from "./router_sits.ts";
 import { renderLedgerMetrics, setActiveRunUsageRecording } from "./run_usage.ts";
 import { runnerAuthFingerprints } from "./runner_cooldown.ts";
@@ -177,6 +178,10 @@ export interface FetchHandlerDeps {
   workerHarnessMode?: string | undefined;
   /** Injected worker-harness resolver (tests). */
   resolveWorkerHarness?: WorkerHarnessResolver | undefined;
+  /** Selected engine Job harness override for trusted review requests. */
+  engineHarnessMode?: string | undefined;
+  /** Injected engine-harness resolver (tests). */
+  resolveEngineHarness?: RoleHarnessResolver | undefined;
 }
 
 export interface RunReviewJobExtras {
@@ -522,6 +527,8 @@ export function createFetchHandler(config: ServiceConfig, deps: FetchHandlerDeps
           deliveryDedupe,
           ...(deps.workerHarnessMode !== undefined ? { workerHarnessMode: deps.workerHarnessMode } : {}),
           ...(deps.resolveWorkerHarness ? { resolveWorkerHarness: deps.resolveWorkerHarness } : {}),
+          ...(deps.engineHarnessMode !== undefined ? { engineHarnessMode: deps.engineHarnessMode } : {}),
+          ...(deps.resolveEngineHarness ? { resolveEngineHarness: deps.resolveEngineHarness } : {}),
         })
       );
     }

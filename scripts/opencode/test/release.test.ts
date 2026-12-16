@@ -338,6 +338,7 @@ describe("deploy/contract.md", () => {
       "GITHUB_APP_PRIVATE_KEY",
       "GITHUB_ALLOWED_ORGS",
       "GITHUB_WEBHOOK_SECRET",
+      "CONTROL_ENGINE_JOB_TEMPLATE_FILE",
       "CONTROL_WORKER_JOB_TEMPLATE_FILE",
     ]);
     expect(parsed.reviewer.optionalEnv).toEqual([
