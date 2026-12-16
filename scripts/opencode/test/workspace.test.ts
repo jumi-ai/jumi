@@ -215,7 +215,7 @@ describe("review workspace", () => {
         ["clone", "--bare", url, `${mirror}.incoming`],
         ["config", "gc.auto", "0"],
         ["fetch", "origin", "+refs/heads/*:refs/remotes/origin/*"],
-        ["clone", "--reference", mirror, url, workdir],
+        ["clone", "--reference", mirror, "--dissociate", url, workdir],
         ["fetch", "origin", "+refs/heads/main:refs/remotes/origin/main"],
         ["branch", "--force", "jumi/target", "b".repeat(40)],
         ["fetch", "origin", "+refs/pull/48/head:refs/remotes/origin/pr/48/head"],
@@ -286,6 +286,7 @@ describe("review workspace", () => {
         "clone",
         "--reference",
         mirror,
+        "--dissociate",
         "https://gitea.kirmanak.stream/personal/housing_app.git",
         workdir,
       ]);
@@ -551,6 +552,7 @@ describe("review workspace", () => {
         "clone",
         "--reference",
         reviewMirrorPath(workdir, "personal", "housing_app"),
+        "--dissociate",
         "https://gitea.kirmanak.stream/personal/housing_app.git",
         workdir,
       ]);
@@ -618,7 +620,7 @@ describe("review workspace", () => {
         ["remote", "set-url", "origin", clean],
         ["config", "gc.auto", "0"],
         ["fetch", "origin", "+refs/heads/*:refs/remotes/origin/*"],
-        ["clone", "--reference", mirror, tokenUrl, workdir],
+        ["clone", "--reference", mirror, "--dissociate", tokenUrl, workdir],
         ["remote", "set-url", "origin", clean],
         ["fetch", "origin", "+refs/heads/main:refs/remotes/origin/main"],
         ["branch", "--force", "jumi/target", "b".repeat(40)],
@@ -754,15 +756,17 @@ describe("review mirror checkout", () => {
       expect(seen.filter((args) => args[0] === "clone" && args[1] === "--bare")).toHaveLength(1);
       const referenced = seen.filter((args) => args[0] === "clone" && args.includes("--reference"));
       expect(referenced).toHaveLength(1);
-      expect(referenced[0]?.slice(0, 3)).toEqual(["clone", "--reference", mirror]);
+      expect(referenced[0]?.slice(0, 4)).toEqual(["clone", "--reference", mirror, "--dissociate"]);
       expect(referenced[0]?.[2]).not.toContain("s3cret-token");
-      expect(referenced[0]?.[3]).toContain("s3cret-token");
-      expect(referenced[0]?.[4]).toBe(workdir);
+      expect(referenced[0]?.[4]).toContain("s3cret-token");
+      expect(referenced[0]?.[5]).toBe(workdir);
       expect(
         seen.some((args) => args.includes("--depth") || args.includes("--filter") || args.includes("--shared"))
       ).toBe(false);
-      const alternates = await readFile(join(workdir, ".git", "objects", "info", "alternates"), "utf8");
-      expect(await realpath(alternates.trim())).toBe(await realpath(join(mirror, "objects")));
+      // `--dissociate` copies borrowed objects locally and drops the alternates:
+      // the checkout is self-contained, so a sandboxed shell needs no grant to
+      // the sibling mirror to read the pinned base.
+      await expect(readFile(join(workdir, ".git", "objects", "info", "alternates"), "utf8")).rejects.toThrow();
       expect(seedGit(workdir, ["rev-parse", "--is-shallow-repository"])).toBe("false");
       expect(seedGit(workdir, ["merge-base", "--is-ancestor", base, "HEAD"])).toBe("");
       expect(seedGit(workdir, ["log", "--format=%s", `${base}..HEAD`])).toBe("head-commit");
@@ -789,6 +793,7 @@ describe("review mirror checkout", () => {
       });
       expect(seen.filter((args) => args[0] === "clone" && args[1] === "--bare")).toHaveLength(1);
       expect(seen.filter((args) => args[0] === "clone" && args.includes("--reference"))).toHaveLength(2);
+      expect(seen.filter((args) => args[0] === "clone" && args.includes("--dissociate"))).toHaveLength(2);
       expect(seedGit(workdir2, ["log", "--format=%s", `${base}..HEAD`])).toBe("head-commit");
       expect(seedGit(workdir2, ["rev-parse", "HEAD"])).toBe(head);
 
