@@ -3,9 +3,9 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Engine, EngineRunOptions } from "../src/engine.ts";
-// @ts-ignore - synthetic JS fixture without types
+// @ts-expect-error - synthetic JS fixture without types
 import { filePath as defectiveFilePath } from "../src/eval_fixtures/path-traversal/defective/download.js";
-// @ts-ignore - synthetic JS fixture without types
+// @ts-expect-error - synthetic JS fixture without types
 import { filePath as repairedFilePath } from "../src/eval_fixtures/path-traversal/repaired/download.js";
 import {
   loadReviewEvalFixture,

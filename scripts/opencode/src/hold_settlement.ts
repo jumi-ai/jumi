@@ -71,8 +71,7 @@ export type HoldSettlementEvidence =
     };
 
 export type HoldSettlementStatus =
-  | { kind: "unknown"; reason: string }
-  | { kind: "known"; state: string | undefined; description?: string | undefined };
+  { kind: "unknown"; reason: string } | { kind: "known"; state: string | undefined; description?: string | undefined };
 
 type HoldSettlementIntent = { kind: "completed" } | { kind: "skipped"; reason: string };
 
@@ -94,8 +93,7 @@ type HoldSettlementKeepReason =
   | "no-authorized-reply";
 
 export type HoldSettlementDecision =
-  | { action: "post-success"; description: string }
-  | { action: "keep"; reason: HoldSettlementKeepReason };
+  { action: "post-success"; description: string } | { action: "keep"; reason: HoldSettlementKeepReason };
 
 export interface HoldSettlementInput {
   hold: HoldSettlementHold | undefined;

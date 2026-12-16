@@ -9,9 +9,7 @@ export { BLOCKED_BY_REJECTED_STUCK, DEPENDENCY_CYCLE_REASON };
 export const DEPENDENCY_GRAPH_CAP = 32;
 
 export type BlockerCheck =
-  | { status: "ready" }
-  | { status: "blocked"; blockers: LinkedIssue[] }
-  | { status: "stuck"; reason: string };
+  { status: "ready" } | { status: "blocked"; blockers: LinkedIssue[] } | { status: "stuck"; reason: string };
 
 function issueKey(owner: string, repo: string, number: number): string {
   return `${owner}/${repo}#${number}`;

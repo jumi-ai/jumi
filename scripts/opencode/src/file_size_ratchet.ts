@@ -72,8 +72,7 @@ export function checkFileSizes(baseline: Record<string, number>, current: Record
 }
 
 export type BaseResolution =
-  | { kind: "resolved"; sha: string; via: "ci-parent" | "merge-base"; ref: string }
-  | { kind: "skipped"; reason: string };
+  { kind: "resolved"; sha: string; via: "ci-parent" | "merge-base"; ref: string } | { kind: "skipped"; reason: string };
 
 function runGit(repoRoot: string, args: string[]): { ok: boolean; stdout: string } {
   const proc = Bun.spawnSync(["git", ...args], {

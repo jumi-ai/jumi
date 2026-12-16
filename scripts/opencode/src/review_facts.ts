@@ -750,13 +750,7 @@ export interface ReviewTrustCtx {
 
 /** Logged fallback reason for a `text` decision. */
 export type ReviewFallbackReason =
-  | "no-block"
-  | "bad-version"
-  | "bad-signature"
-  | "digest-mismatch"
-  | "identity-mismatch"
-  | "head-rule"
-  | "no-secret";
+  "no-block" | "bad-version" | "bad-signature" | "digest-mismatch" | "identity-mismatch" | "head-rule" | "no-secret";
 
 export interface ResolvedReviewFacts {
   facts: ReviewFacts;

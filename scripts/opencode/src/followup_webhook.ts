@@ -27,12 +27,10 @@ const SENDER_CANNOT_PUSH = "sender lacks write access";
 const SENDER_NOT_TRUSTED = "sender not on trusted list";
 
 export type FollowUpWebhookDecision =
-  | { type: "enqueue"; job: Omit<IssueJob, "delivery" | "receivedAt"> }
-  | { type: "skip"; reason: string };
+  { type: "enqueue"; job: Omit<IssueJob, "delivery" | "receivedAt"> } | { type: "skip"; reason: string };
 
 export type PullAssignWebhookDecision =
-  | FollowUpWebhookDecision
-  | { type: "cancel"; owner: string; repo: string; issueNumber: number };
+  FollowUpWebhookDecision | { type: "cancel"; owner: string; repo: string; issueNumber: number };
 
 function requireString(value: unknown, name: string): string {
   if (typeof value !== "string" || !value) throw new Error(`Invalid webhook payload: missing ${name}`);

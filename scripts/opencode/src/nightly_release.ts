@@ -373,8 +373,7 @@ export function isOverrideActorAllowed(
 }
 
 export type EvalSkipValidation =
-  | { ok: true; skipped: boolean; actor?: string; reason?: string }
-  | { ok: false; message: string };
+  { ok: true; skipped: boolean; actor?: string; reason?: string } | { ok: false; message: string };
 
 /**
  * Gate the manual eval skip: without `skip` the night runs as usual; with it

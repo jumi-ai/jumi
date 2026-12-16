@@ -15,11 +15,7 @@ import { isOwnerRequired, normalizeRequiredOwners, type OwnerPolicy, parseRequir
 
 /** Required-owner list shape accepted by the denial loader (mirrors owner_settings). */
 export type OwnerRequiredOwners =
-  | readonly string[]
-  | Set<string>
-  | Record<string, string | undefined>
-  | undefined
-  | null;
+  readonly string[] | Set<string> | Record<string, string | undefined> | undefined | null;
 
 /**
  * Router-identical required context for worker/review denial.
