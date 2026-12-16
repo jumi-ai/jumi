@@ -212,9 +212,9 @@ function hasQueryTarget(url: URL): boolean {
   return url.search !== "" && url.search !== "?";
 }
 
-type JsonBodyResult =
-  | { ok: true; body: Record<string, unknown> }
-  | { ok: false; status: number; code: string; error: string };
+type JsonBodySuccess = { ok: true; body: Record<string, unknown> };
+type JsonBodyFailure = { ok: false; status: number; code: string; error: string };
+type JsonBodyResult = JsonBodySuccess | JsonBodyFailure;
 
 async function readJsonObjectBody(request: Request): Promise<JsonBodyResult> {
   let text: string;
@@ -407,9 +407,9 @@ function scopesFromResponse(parsed: Record<string, unknown>): string[] {
   return [...new Set(out)];
 }
 
-type CallbackParseResult =
-  | { ok: true; params: URLSearchParams }
-  | { ok: false; status: number; code: string; error: string };
+type CallbackParseSuccess = { ok: true; params: URLSearchParams };
+type CallbackParseFailure = { ok: false; status: number; code: string; error: string };
+type CallbackParseResult = CallbackParseSuccess | CallbackParseFailure;
 
 function invalidCallback(error: string, code = "invalid_callback"): CallbackParseResult {
   return { ok: false, status: 400, code, error };
