@@ -221,7 +221,7 @@ export async function enqueueWorkflowFollowUpsWithHold(opts: HoldRouterOpts): Pr
         if (outcome.status === "released") {
           logger(`followup-ci-hold release ${holdKey} delivery=${release.delivery} (closed PR)`);
           logger(`${outcome.queued ? "queued" : "deduped"} ${outcome.key} delivery=${release.delivery}`);
-          if (outcome.queued || outcome.holdDeleted) {
+          if (!outcome.holdChanged && (outcome.queued || outcome.holdDeleted)) {
             await clearSitBestEffort(opts.sits, release.owner, release.repo, release.issueNumber, logger);
           }
           results.push({
@@ -232,14 +232,16 @@ export async function enqueueWorkflowFollowUpsWithHold(opts: HoldRouterOpts): Pr
           continue;
         }
         if (outcome.status === "waiting") {
-          await rememberSitBestEffort(
-            opts.sits,
-            partial.owner,
-            partial.repo,
-            partial.issueNumber,
-            "repo-mutex",
-            logger
-          );
+          if (!outcome.holdChanged) {
+            await rememberSitBestEffort(
+              opts.sits,
+              partial.owner,
+              partial.repo,
+              partial.issueNumber,
+              "repo-mutex",
+              logger
+            );
+          }
           heldKeys.add(holdKey);
           results.push({ key: holdKey, queued: false });
           continue;
@@ -309,7 +311,7 @@ export async function enqueueWorkflowFollowUpsWithHold(opts: HoldRouterOpts): Pr
         if (outcome.status === "released") {
           logger(`followup-ci-hold release ${holdKey} delivery=${release.delivery} (${decision.reason})`);
           logger(`${outcome.queued ? "queued" : "deduped"} ${outcome.key} delivery=${release.delivery}`);
-          if (outcome.queued || outcome.holdDeleted) {
+          if (!outcome.holdChanged && (outcome.queued || outcome.holdDeleted)) {
             await clearSitBestEffort(opts.sits, release.owner, release.repo, release.issueNumber, logger);
           }
           results.push({
@@ -323,14 +325,16 @@ export async function enqueueWorkflowFollowUpsWithHold(opts: HoldRouterOpts): Pr
           logger(
             `followup-ci-hold retain ${holdKey} release deferred delivery=${release.delivery}: ${outcome.reason ?? "hold retained"}`
           );
-          await rememberSitBestEffort(
-            opts.sits,
-            partial.owner,
-            partial.repo,
-            partial.issueNumber,
-            "repo-mutex",
-            logger
-          );
+          if (!outcome.holdChanged) {
+            await rememberSitBestEffort(
+              opts.sits,
+              partial.owner,
+              partial.repo,
+              partial.issueNumber,
+              "repo-mutex",
+              logger
+            );
+          }
           heldKeys.add(holdKey);
           results.push({ key: holdKey, queued: false });
           continue;
