@@ -503,6 +503,12 @@ export interface PiReviewJobOptions {
   skipLatches?: import("./skip_latches.ts").SkipLatchStore;
   /** Deployment auto-merge switch. Unset defaults to on. Drives the suggestion hold. */
   automergeEnabled?: boolean;
+  /**
+   * Defer on a recognized GitHub limit while reading the owner settings
+   * (default on for GitHub); provider final retries opt out to keep the
+   * safe owner-denial skip.
+   */
+  deferOwnerGithubRateLimit?: boolean;
 }
 
 /**
@@ -544,7 +550,10 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
       opts.headSha,
       log,
       opts.config.configRequiredOwners,
-      opts.config
+      opts.config,
+      opts.forgeKind === "github" && opts.deferOwnerGithubRateLimit !== false
+        ? { deferGithubRateLimit: true }
+        : undefined
     );
     if (ownerDenied) {
       await persistPi({ kind: "skip", reason: ownerDenied });

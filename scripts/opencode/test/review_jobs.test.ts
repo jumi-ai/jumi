@@ -304,6 +304,20 @@ describe("MemoryReviewJobStore", () => {
     expect(again?.attempt).toBe(0);
   });
 
+  test("requeueInfra refuses a cancel-requested lease", async () => {
+    const store = new MemoryReviewJobStore();
+    await store.enqueue(makeJob());
+    const leased = await store.lease("engine-1", 60_000, new Date(1_000));
+    expect(await store.cancelQueuedForPull("kirmanak", "demo", 7)).toBe(0);
+    expect(await store.isCancelRequested(leased!.id)).toBe(true);
+    const marker = "github-rate-limit-wait:1:1000:2000";
+    expect(await store.requeueInfra(leased!.id, "engine-1", 60_000, marker, new Date(1_000))).toBe(false);
+    const row = await store.get(leased!.id);
+    expect(row?.state).toBe("leased");
+    expect(row?.leasedBy).toBe("engine-1");
+    expect(row?.error).not.toBe(marker);
+  });
+
   test("same-key enqueue clears a queued ci-lookup backoff but keeps the marker", async () => {
     const store = new MemoryReviewJobStore();
     await store.enqueue(makeJob());

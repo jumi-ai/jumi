@@ -10,8 +10,10 @@
  */
 
 import { isNotFoundError } from "./forge_errors.ts";
+import { isGithubRateLimitError } from "./github_rate_limit.ts";
 import { isMissingRequiredOwner, type OwnerDenialGate, type OwnerRequiredOwners } from "./owner_required_gate.ts";
 import {
+  isTransientOwnerError,
   OWNER_SETTINGS_PATH,
   OWNER_SETTINGS_REPO,
   OWNER_SETTINGS_REPO_ALIAS,
@@ -63,13 +65,21 @@ export async function loadOwnerState(
   owner: string,
   log?: (message: string) => void,
   requiredOwners?: OwnerRequiredOwners,
-  gate?: OwnerDenialGate | undefined | null
+  gate?: OwnerDenialGate | undefined | null,
+  readOpts?: { deferGithubRateLimit?: boolean }
 ): Promise<OwnerSettingsLoad> {
   const trimmedOwner = (owner ?? "").trim();
   if (!trimmedOwner) return { state: "missing" };
   if (!api || typeof api.getRepoFile !== "function") return { state: "missing" };
   const getRepo = api.getRepo;
   if (typeof getRepo !== "function") return { state: "missing" };
+  const deferGithubRateLimit = readOpts?.deferGithubRateLimit === true;
+  // On the deferring path a recognized GitHub limit stops this lookup before
+  // any local retry or alias fallback so the tick can wait on it.
+  const retryOwnerRead = <T>(op: () => Promise<T>): Promise<T> =>
+    deferGithubRateLimit
+      ? withOwnerRetry(op, (err) => !isGithubRateLimitError(err) && isTransientOwnerError(err))
+      : withOwnerRetry(op);
   // Try each settings repository in preference order (`.jumi` wins). A clean
   // file miss on the winner falls through to the alias so single-repo forges
   // with only `jumi-config` still resolve; unreadable reads are remembered and
@@ -78,9 +88,10 @@ export async function loadOwnerState(
   for (const candidate of OWNER_SETTINGS_REPOS) {
     let ownerRef = "";
     try {
-      const info = await withOwnerRetry(() => getRepo.call(api, trimmedOwner, candidate));
+      const info = await retryOwnerRead(() => getRepo.call(api, trimmedOwner, candidate));
       ownerRef = info?.default_branch?.trim() ? (info.default_branch as string).trim() : "";
     } catch (err) {
+      if (deferGithubRateLimit && isGithubRateLimitError(err)) throw err;
       if (isNotFoundError(err)) continue;
       const msg = errorMessage(err);
       log?.(`owner settings unreadable for ${trimmedOwner}/${candidate}: ${msg}`);
@@ -93,7 +104,7 @@ export async function loadOwnerState(
     }
     let file: { found: boolean; content?: string };
     try {
-      file = await withOwnerRetry(() =>
+      file = await retryOwnerRead(() =>
         (api.getRepoFile as NonNullable<OwnerSettingsFileApi["getRepoFile"]>)(
           trimmedOwner,
           candidate,
@@ -102,6 +113,7 @@ export async function loadOwnerState(
         )
       );
     } catch (err) {
+      if (deferGithubRateLimit && isGithubRateLimitError(err)) throw err;
       if (!isNotFoundError(err)) {
         const msg = errorMessage(err);
         if (sawUnreadable === undefined) sawUnreadable = msg;
@@ -275,7 +287,8 @@ export async function resolveOwnerReviewDenial(
   headSha: string,
   log: (message: string) => void,
   requiredOwners?: OwnerRequiredOwners,
-  gate?: OwnerDenialGate | undefined | null
+  gate?: OwnerDenialGate | undefined | null,
+  readOpts?: { deferGithubRateLimit?: boolean }
 ): Promise<string | undefined> {
   try {
     const head = await invalidHeadOwnerSettingsFailure({
@@ -294,12 +307,13 @@ export async function resolveOwnerReviewDenial(
     log(`owner head settings unreadable: ${errorMessage(err)}`);
   }
   try {
-    const state = await loadOwnerState(api, owner, log, requiredOwners, gate);
+    const state = await loadOwnerState(api, owner, log, requiredOwners, gate, readOpts);
     if (isOwnerDenied(state)) {
       log(`owner settings denied for ${ownerFileDisplay(owner)}: ${ownerDenialLogReason(owner, state)}`);
       return ownerDenialReason(owner, state);
     }
   } catch (err) {
+    if (readOpts?.deferGithubRateLimit && isGithubRateLimitError(err)) throw err;
     const detail = errorMessage(err);
     log(`owner settings unreadable for ${ownerFileDisplay(owner)}: ${detail}`);
     return ownerDenialReason(owner, { state: "unreadable", error: detail });

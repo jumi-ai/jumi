@@ -351,6 +351,9 @@ export async function handleDueFinalRetryRow(deps: DueFinalRetryDeps): Promise<b
       abortSignal: abort.signal,
       provenance: runExtras.provenance,
       forgeKind: effectiveConfig.forge,
+      // Provider final retries keep the safe owner-denial skip, never the
+      // ordinary review's GitHub rate-limit deferral.
+      deferOwnerGithubRateLimit: false,
       recordFindings: runExtras.recordFindings,
       findingLedger: store,
       webhookSecret: effectiveConfig.webhookSecret,
