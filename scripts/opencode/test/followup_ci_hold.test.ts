@@ -15,6 +15,9 @@ import { MemoryReviewJobStore } from "../src/review_jobs.ts";
 import { workerMailboxApi } from "../src/server_mailbox.ts";
 import { MemorySkipLatchStore } from "../src/skip_latches.ts";
 import type { IssueJob } from "../src/types.ts";
+import { createWorkerFetchHandler } from "../src/worker_server.ts";
+import { encodeJson, makeRepo, makeUser, makeWorkerConfig, makeWorkflowJobPayload, signBody } from "./fixtures.ts";
+import { withEnv } from "./harness/env.ts";
 
 const HEAD = "a".repeat(40);
 const NOW = 1_700_000_000_000;
@@ -202,6 +205,8 @@ describe("ordinary follow-up CI hold", () => {
     const enqueued: IssueJob[] = [];
     const logs: string[] = [];
     const holdStore = {
+      wakeCauses: { get: async () => undefined },
+      listInflight: async () => [],
       readIssueSkipLatch: async () => {
         throw new Error("latch read failed");
       },
@@ -249,6 +254,49 @@ describe("ordinary follow-up CI hold", () => {
       await findFollowUpCiHold(holdStore as unknown as object, followUpHoldKey("o", "r", 100, HEAD))
     ).toBeUndefined();
     expect(logs.some((line) => line.includes("latch read failed keeps today's behavior"))).toBe(true);
+  });
+
+  test("a hold store without durable wake readers admits ordinary instead of holding", async () => {
+    const enqueued: IssueJob[] = [];
+    const holdStore: Record<string, unknown> = {};
+    const api = {
+      getPR: async (owner: string, repo: string, prNumber: number) => openPr(owner, repo, prNumber),
+      listCheckRuns: async () => ({}),
+      getIssue: async () => ({ state: "open", labels: [{ name: "jumi" }] }),
+    };
+    const res = await enqueueWorkflowFollowUpsWithHold({
+      holdStore: holdStore as object,
+      workerQueue: {
+        enqueue: (job: IssueJob) => {
+          enqueued.push(job);
+          return { key: "ledger", queued: true };
+        },
+      },
+      api: api as never,
+      jobs: [partial()],
+      payloadHeadSha: HEAD,
+      payloadHeadBranch: "feature",
+      policy: { botUsername: "jumi[bot]", harnessMode: "pi", forgeKind: "github" },
+      logger: () => undefined,
+      home: "/tmp/jumi-hold-no-reader",
+      forgeKind: "github",
+      defaultBranch: "main",
+      delivery: "delivery-no-reader",
+      followupDelivery: "followup-no-reader",
+      receivedAt: new Date(NOW).toISOString(),
+      nowMs: NOW,
+      decideHold: (async () => ({
+        hold: true as const,
+        holdKey: followUpHoldKey("o", "r", 100, HEAD),
+        waitUntilMs: NOW + 60_000,
+        waitMarker: "followup-ci-wait-pending:1",
+        firstSeenMs: NOW,
+      })) as never,
+    });
+    expect(res.status).toBe(202);
+    expect(await res.json()).toMatchObject({ queued: true });
+    expect(enqueued).toHaveLength(1);
+    expect(await findFollowUpCiHold(holdStore as object, followUpHoldKey("o", "r", 100, HEAD))).toBeUndefined();
   });
 
   test("SQL errors propagate instead of falling back to the in-process memory map", async () => {
@@ -603,7 +651,10 @@ describe("ordinary follow-up CI hold live predicate", () => {
   }, 15000);
 
   test("fresh admission refreshes a stale hold generation and retire marker", async () => {
-    const holdStore: Record<string, unknown> = {};
+    const holdStore: Record<string, unknown> = {
+      wakeCauses: { get: async () => undefined },
+      listInflight: async () => [],
+    };
     const holdKey = followUpHoldKey("o", "r", 100, HEAD);
     let generation = 0;
     holdStore.readIssueSkipLatch = async () => ({ generation });
@@ -764,5 +815,98 @@ describe("ordinary follow-up CI hold live predicate", () => {
     expect(await admitted.json()).toMatchObject({ queued: true });
     expect(actionLogReads).toBe(1);
     expect(actionJobReads).toBeGreaterThan(1);
+  }, 15000);
+
+  test("createWorkerFetchHandler GitHub Pi hold releases on settlement through the ledger store", async () => {
+    await withEnv(
+      { CONTROL_ENGINE_JOB_TEMPLATE_FILE: undefined, CONTROL_WORKER_JOB_TEMPLATE_FILE: undefined },
+      async () => {
+        const store = new MemoryReviewJobStore();
+        const state: { ci: "pending" | "success"; feedback: boolean } = { ci: "pending", feedback: false };
+        const baseApi = liveApi(state);
+        const webhookPr = {
+          ...openPr("o", "r", 100),
+          html_url: "https://github.com/o/r/pull/100",
+          updated_at: "2026-01-01T00:00:00Z",
+        };
+        const api = {
+          ...baseApi,
+          listOpenPulls: async () => [webhookPr],
+          getIssue: async () => ({
+            state: "open",
+            labels: [{ name: "jumi" }],
+            title: "Fix the thing",
+            body: "Fixes #12",
+            html_url: "https://github.com/o/r/issues/12",
+            updated_at: "2026-01-01T00:00:00Z",
+          }),
+        };
+        const config = makeWorkerConfig({
+          forge: "github",
+          webhookSecret: "webhook-secret",
+          githubWebhookSecret: "webhook-secret",
+          harnessMode: "pi",
+          botUsername: "jumi[bot]",
+          allowedOrgs: ["o"],
+          home: "/tmp/jumi-hold-worker",
+        });
+        const handler = createWorkerFetchHandler(config, {
+          queue: { enqueue: (job: IssueJob) => store.enqueueIssue(job) },
+          holdStore: store,
+          api: api as never,
+          sits: store.sits,
+          logger: () => undefined,
+        });
+        const request = async (id: number, delivery: string) => {
+          const raw = encodeJson(
+            makeWorkflowJobPayload({
+              repository: makeRepo({
+                name: "r",
+                owner: makeUser({ login: "o" }),
+                html_url: "https://github.com/o/r",
+                clone_url: "https://github.com/o/r.git",
+              }),
+              workflow_job: {
+                id,
+                name: "build",
+                status: "completed",
+                conclusion: "success",
+                head_sha: HEAD,
+                head_branch: "feature",
+                html_url: `https://github.com/o/r/actions/runs/1/jobs/${id}`,
+                run_id: 1,
+              },
+            })
+          );
+          const signature = await signBody(raw, "webhook-secret");
+          return handler(
+            new Request("https://worker.test/webhooks/github", {
+              method: "POST",
+              body: raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength) as ArrayBuffer,
+              headers: {
+                "content-type": "application/json",
+                "x-hub-signature-256": `sha256=${signature}`,
+                "x-github-event": "workflow_job",
+                "x-github-delivery": delivery,
+              },
+            })
+          );
+        };
+        const holdKey = followUpHoldKey("o", "r", 100, HEAD);
+        const held = await request(101, "worker-delivery-1");
+        expect(held.status).toBe(202);
+        expect(await held.json()).toEqual({ queued: false, waiting: true, key: holdKey });
+        expect(store.rows).toHaveLength(0);
+        expect(await findFollowUpCiHold(store, holdKey)).toBeDefined();
+
+        state.ci = "success";
+        const released = await request(102, "worker-delivery-2");
+        expect(released.status).toBe(202);
+        expect(await released.json()).toMatchObject({ queued: true });
+        expect(store.rows).toHaveLength(1);
+        expect(store.rows[0]?.kind).toBe("follow-up");
+        expect(await findFollowUpCiHold(store, holdKey)).toBeUndefined();
+      }
+    );
   }, 15000);
 });

@@ -15,7 +15,7 @@ import {
   insertFollowUpCiHoldIfMissing,
 } from "./followup_ci_hold.ts";
 import { readHoldLatchGeneration } from "./followup_ci_hold_eligibility.ts";
-import { type HoldWorkerEnqueue, releaseHoldDurably } from "./followup_ci_hold_release.ts";
+import { type HoldWorkerEnqueue, hasDurableWakeReader, releaseHoldDurably } from "./followup_ci_hold_release.ts";
 import { clearSitBestEffort, type RouterSitStore, rememberSitBestEffort } from "./router_sits.ts";
 import { isQueueUnavailable } from "./sql_client.ts";
 import type { IssueJob } from "./types.ts";
@@ -343,6 +343,16 @@ export async function enqueueWorkflowFollowUpsWithHold(opts: HoldRouterOpts): Pr
         opts,
         partial,
         `followup-ci-hold fallback admission for ${partial.owner}/${partial.repo}#${prNumber}: ${decision.reason}`
+      );
+      if (!admitted.ok) return admitted.response;
+      results.push(admitted.result);
+      continue;
+    }
+    if (!hasDurableWakeReader(opts.holdStore)) {
+      const admitted = await admitOrdinary(
+        opts,
+        partial,
+        `followup-ci-hold fallback admission for ${partial.owner}/${partial.repo}#${prNumber}: hold store cannot confirm durable wake keeps today's behavior`
       );
       if (!admitted.ok) return admitted.response;
       results.push(admitted.result);

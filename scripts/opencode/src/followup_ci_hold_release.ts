@@ -77,6 +77,19 @@ interface HoldStoreShape extends WakeCauseReader, RowReader {
   wakeCauses?: WakeCauseReader;
 }
 
+/**
+ * True when `durableWakeState` can read both the job ledger and wake causes
+ * from this store. A hold created against a store without them could never
+ * confirm a release, so admission falls back to ordinary enqueue instead.
+ */
+export function hasDurableWakeReader(store: object): boolean {
+  const shaped = store as HoldStoreShape;
+  const hasSql = Boolean(shaped.sql && typeof shaped.sql.unsafe === "function");
+  const hasCauses = hasSql || Boolean(shaped.wakeCauses && typeof shaped.wakeCauses.get === "function");
+  const hasJobs = hasSql || typeof shaped.listRowsForNumber === "function" || typeof shaped.listInflight === "function";
+  return hasCauses && hasJobs;
+}
+
 /** Check whether the release job or a pending wake cause is durable. */
 export async function durableWakeState(store: object, target: DurableWakeTarget): Promise<DurableWakeState> {
   const delivery = target.delivery.trim();
