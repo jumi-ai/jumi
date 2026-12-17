@@ -2,11 +2,13 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import { createAssistantMessageEventStream, createProvider } from "@earendil-works/pi-ai";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
+import { CI_ABSENT_NOTE } from "../src/ci.ts";
 import { makeIssueApi, makeReviewApi } from "../src/forge_fake.ts";
 import { INDEPENDENT_REVIEW_FALLBACK_LINE } from "../src/independent_review_fallback.ts";
 import { type PiJobSeams, runPiReviewJob, runPiWorkerJob } from "../src/pi_jobs.ts";
 import type { PiProfileCatalog } from "../src/pi_profiles.ts";
 import { MemoryProvenanceStore } from "../src/provenance.ts";
+import type { ReviewApi } from "../src/review.ts";
 import { makeFile } from "./fixtures.ts";
 import { withEnv } from "./harness/env.ts";
 import { withTempDirs } from "./harness/temp.ts";
@@ -202,7 +204,7 @@ afterEach(() => {
   restoreUnsandboxed = undefined;
 });
 
-function reviewApi(headSha = "headsha") {
+function reviewApi(headSha = "headsha", overrides: Partial<ReviewApi> = {}) {
   return makeReviewApi({
     getRepo: async () => ({
       name: "demo",
@@ -228,6 +230,7 @@ function reviewApi(headSha = "headsha") {
     }),
     getPRFiles: async () => [makeFile()],
     listCommitStatuses: async () => [{ id: 1, context: "build", status: "success" }],
+    ...overrides,
   });
 }
 
@@ -931,6 +934,84 @@ describe("pi review published disclosure", () => {
       expect(body).toContain("src/demo.ts:1");
       expect(body).toContain("🟡");
       expect(body).toContain("Jumi dropped 2 💡 suggestions (cap 5).");
+      const status = api.callsTo("createCommitStatus").at(-1)?.args[3] as { state?: string; description?: string };
+      expect(status?.state).toBe("failure");
+      expect(status?.description).toBe("1 risk");
+    });
+  });
+
+  test("same-family disclosure preserves a parent no-CI note alongside findings, counts, stamp and status", async () => {
+    restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
+    await withTempDirs(["jumi-pi-disclosure-"], async (workdir) => {
+      const checkout = join(workdir!, "checkout");
+      const provenance = new MemoryProvenanceStore();
+      await seedKnown(provenance, "headsha", "alpha", "m1");
+      const api = reviewApi("headsha", {
+        listCommitStatuses: async () => [],
+        listCheckRuns: async () => [],
+        listActionJobs: async () => [],
+      });
+      const steps: ScriptStep[] = [
+        {
+          tool: "jumi_add_finding",
+          args: { path: "src/demo.ts", line: 1, severity: "risk", title: "race", body: "retry race" },
+        },
+        ...Array.from({ length: 7 }, (_, index) => ({
+          tool: "jumi_add_finding",
+          args: { severity: "suggestion", title: `tip ${index}`, body: `suggestion ${index}` },
+        })),
+        { tool: "jumi_set_verdict", args: { state: "failure", reason: "1 risk" } },
+      ];
+      const savedRows: { markdown: string; runner?: string }[] = [];
+      const result = await runPiReviewJob({
+        owner: "o",
+        repo: "r",
+        prNumber: 7,
+        headSha: "headsha",
+        config: reviewConfig(workdir!),
+        api: api as never,
+        deployment: deployment(true, ["route-a"]),
+        provenance,
+        forgeKind: "gitea",
+        assumeNoCi: true,
+        persist: async (row) => {
+          if (row.kind === "markdown") {
+            savedRows.push({ markdown: row.markdown, runner: (row as { runner?: string }).runner });
+          }
+        },
+        seams: {
+          sandboxAvailable: true,
+          workdirForReview: checkout,
+          sessionDepsFor: async () => {
+            const { runtime, model } = await makeLoopback(steps);
+            return { modelRuntime: runtime, model, allowedFetchHosts: ["127.0.0.1"] };
+          },
+        },
+      });
+      expect(result.status).toBe("posted");
+      expect(savedRows).toHaveLength(1);
+      expect(savedRows[0]!.runner).toBe("pi:route-a");
+      expect(savedRows[0]!.markdown.split(CI_ABSENT_NOTE)).toHaveLength(2);
+      expect(lineCount(savedRows[0]!.markdown)).toBe(1);
+      const body = topLevelBody(api);
+      expect(body.split("\n").filter((line) => line.trim() === CI_ABSENT_NOTE)).toHaveLength(1);
+      expect(lineCount(body)).toBe(1);
+      expect(body.indexOf(CI_ABSENT_NOTE)).toBeLessThan(body.indexOf(INDEPENDENT_REVIEW_FALLBACK_LINE));
+      expect(body.indexOf(CI_ABSENT_NOTE)).toBeLessThan(body.indexOf("<!-- jumi-check: failure"));
+      expect(body.indexOf(INDEPENDENT_REVIEW_FALLBACK_LINE)).toBeLessThan(body.indexOf("<!-- jumi-check: failure"));
+      expect(body).toContain("pi:route-a");
+      expect(body).toContain("src/demo.ts:1");
+      expect(body).toContain("🟡");
+      expect(body).toContain("Jumi dropped 2 💡 suggestions (cap 5).");
+      const inlineBodies = api
+        .callsTo("createPullReview")
+        .flatMap((call) =>
+          ((call.args[3] as { comments?: Array<{ body?: string }> } | undefined)?.comments ?? []).map(
+            (comment) => comment.body ?? ""
+          )
+        );
+      expect(inlineBodies.length).toBeGreaterThan(0);
+      expect(inlineBodies.every((text) => !text.includes(INDEPENDENT_REVIEW_FALLBACK_LINE))).toBe(true);
       const status = api.callsTo("createCommitStatus").at(-1)?.args[3] as { state?: string; description?: string };
       expect(status?.state).toBe("failure");
       expect(status?.description).toBe("1 risk");
