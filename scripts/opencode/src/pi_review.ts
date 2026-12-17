@@ -57,7 +57,6 @@ import {
 import {
   buildPiProviderOutcome,
   formatPiAttemptDiag,
-  formatPiReviewTimeoutReason,
   PI_HARNESS_AMBIENT_DESTINATION,
   PI_HARNESS_CODEMODE_ESCAPE,
   PI_HARNESS_NO_VERDICT,
@@ -65,6 +64,12 @@ import {
   type PiProviderOutcome,
   wrapPiModelRuntimeWithResponseCapture,
 } from "./pi_profiles.ts";
+import {
+  buildPiReviewTimeoutResult,
+  type PiReviewPromptRun,
+  type PiReviewPromptTimer,
+  schedulePiReviewPromptTimer,
+} from "./pi_review_timeout.ts";
 import {
   allowUnsandboxedReviews,
   ensureSandboxedShellHome,
@@ -563,6 +568,10 @@ export interface PiReviewAttemptOptions {
   abortSignal?: AbortSignal;
   logger?: (message: string) => void;
   timeoutMs?: number;
+  /** Test seam: review prompt timer (production uses setTimeout). */
+  promptTimer?: PiReviewPromptTimer;
+  /** Test seam: replaces the SDK session's prompt call. */
+  runPrompt?: PiReviewPromptRun;
   /** Deployment route name behind this attempt, for the per-attempt diag line. */
   routeName?: string;
   /** Explicit reasoning effort for this attempt (Grok and Sol require `high`). */
@@ -675,31 +684,19 @@ export async function runPiReviewAttempt(opts: PiReviewAttemptOptions): Promise<
   const { modelRuntime: attemptRuntime, getLastResponse } = wrapPiModelRuntimeWithResponseCapture(opts.modelRuntime);
 
   const timeoutMs = opts.timeoutMs ?? 120_000;
-  const timeoutReason = formatPiReviewTimeoutReason(timeoutMs);
   let timerFired = false;
   let callerAborted = opts.abortSignal?.aborted ?? false;
-  const timeoutResult = (branch: readonly unknown[]): PiReviewAttemptResult => {
-    const provider = buildPiProviderOutcome(branch, getLastResponse(), true, { timedOut: true, timeoutMs });
-    log(
-      formatPiAttemptDiag({
-        role: "review",
-        route: opts.routeName,
-        status: "incomplete",
-        provider,
-        reason: timeoutReason,
-      })
-    );
-    return {
-      status: "incomplete",
-      markdown: opts.store.toMarkdown(),
-      reason: timeoutReason,
+  const timeoutResult = (branch: readonly unknown[]): PiReviewAttemptResult =>
+    buildPiReviewTimeoutResult({
+      branch,
+      lastResponse: getLastResponse(),
+      timeoutMs,
+      store: opts.store,
       destinations,
       toolCalls,
-      provider,
-      timedOut: true,
-      timeoutMs,
-    };
-  };
+      routeName: opts.routeName,
+      log,
+    });
   let session: Awaited<ReturnType<typeof createAgentSession>>["session"] | undefined;
   try {
     const created = await withPiCodemodeScratch(scratchDir, () =>
@@ -751,12 +748,13 @@ export async function runPiReviewAttempt(opts: PiReviewAttemptOptions): Promise<
     // Wire the caller signal and the timeout to it so a stuck run cannot
     // hang the attempt (every wait has a wake). The timer and listener are
     // always cleaned up below. Only the local timer callback sets timerFired.
-    const timer = setTimeout(() => {
+    const fireTimer = () => {
       // Always wake the prompt on expiry; explicit cancellation only wins the
       // classification, never the only wake for a pending prompt.
       if (!opts.abortSignal?.aborted) timerFired = true;
       void Promise.resolve(running.abort()).catch(() => undefined);
-    }, timeoutMs);
+    };
+    const cancelTimer = schedulePiReviewPromptTimer(opts.promptTimer, fireTimer, timeoutMs);
     const onAbort = () => {
       callerAborted = true;
       void Promise.resolve(running.abort()).catch(() => undefined);
@@ -773,12 +771,14 @@ export async function runPiReviewAttempt(opts: PiReviewAttemptOptions): Promise<
         // at job-owned scratch so they never land in the diff or outside
         // the write roots. Cancelling aborts the session, which aborts the
         // running script and its in-flight nested calls.
-        await withPiCodemodeScratch(scratchDir, () => running.prompt(opts.prompt));
+        await withPiCodemodeScratch(scratchDir, () =>
+          opts.runPrompt ? opts.runPrompt(running, opts.prompt) : running.prompt(opts.prompt)
+        );
       }
     } catch (err) {
       promptError = err;
     } finally {
-      clearTimeout(timer);
+      cancelTimer();
       opts.abortSignal?.removeEventListener("abort", onAbort);
     }
     const branch = sessionManager.getBranch() as readonly unknown[];

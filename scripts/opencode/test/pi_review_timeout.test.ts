@@ -22,8 +22,59 @@ import { processEngineTick } from "../src/server.ts";
 import { makeConfig, makeFile, makeJob, makePR } from "./fixtures.ts";
 import { withEnv } from "./harness/env.ts";
 
-async function timeoutLoopback(kind: "turn" | "blank" | "stall") {
+type TimeoutLoopbackKind = "turn" | "blank" | "stall" | "partial" | "reject" | "empty";
+
+/** Deterministic prompt timer: the test fires the scheduled callback instead of real time. */
+function fakePromptTimer() {
+  const pending: Array<{ fire: () => void; ms: number; cancelled: boolean }> = [];
+  return {
+    timer: {
+      set(fire: () => void, ms: number) {
+        const entry = { fire, ms, cancelled: false };
+        pending.push(entry);
+        return () => {
+          entry.cancelled = true;
+        };
+      },
+    },
+    delays: () => pending.map((entry) => entry.ms),
+    outstanding: () => pending.filter((entry) => !entry.cancelled),
+    fire() {
+      const entry = pending.at(-1);
+      if (!entry || entry.cancelled) throw new Error("no live prompt timer to fire");
+      entry.fire();
+    },
+  };
+}
+
+async function timeoutLoopback(kind: TimeoutLoopbackKind, finding = { path: "src/a.ts", line: 1 }) {
   let calls = 0;
+  let stallReached: () => void = () => undefined;
+  // Resolves once the model call the timer must end is in flight, so fake
+  // time fires at a deterministic point instead of racing real timers.
+  const stalled = new Promise<void>((resolve) => {
+    stallReached = resolve;
+  });
+  let releaseStub: () => void = () => undefined;
+  const stubReleased = new Promise<void>((resolve) => {
+    releaseStub = resolve;
+  });
+  const assistantMessage = (model: never, overrides: Record<string, unknown>) => ({
+    role: "assistant",
+    api: (model as { api: string }).api,
+    provider: (model as { provider: string }).provider,
+    model: (model as { id: string }).id,
+    usage: {
+      input: 3,
+      output: 2,
+      cacheRead: 1,
+      cacheWrite: 0,
+      totalTokens: 6,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    },
+    timestamp: Date.now(),
+    ...overrides,
+  });
   const api = {
     streamSimple(
       model: never,
@@ -35,28 +86,48 @@ async function timeoutLoopback(kind: "turn" | "blank" | "stall") {
       const signal = options?.signal;
       const abort = () => {
         void options?.onResponse?.({ status: 200, headers: new Headers() }, model);
-        const msg = {
-          role: "assistant",
+        const msg = assistantMessage(model, {
           content: [{ type: "text", text: kind === "turn" ? "Request was aborted" : "" }],
-          api: (model as { api: string }).api,
-          provider: (model as { provider: string }).provider,
-          model: (model as { id: string }).id,
-          usage: {
-            input: 3,
-            output: 2,
-            cacheRead: 1,
-            cacheWrite: 0,
-            totalTokens: 6,
-            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-          },
           stopReason: "aborted",
           ...(kind === "turn" ? { errorMessage: "Request was aborted" } : {}),
-          timestamp: Date.now(),
-        };
+        });
         stream.push({ type: "start", partial: msg } as never);
         stream.push({ type: "done", reason: "aborted", message: msg } as never);
         stream.end(msg as never);
       };
+      if (kind === "partial" && calls <= 2) {
+        // Partial verdict before expiry: record one finding, then a failing
+        // verdict, so the store holds publishable markdown when the timer fires
+        // on the next model call.
+        const toolCall =
+          calls === 1
+            ? {
+                type: "toolCall",
+                id: "call-partial-finding",
+                name: "jumi_add_finding",
+                arguments: {
+                  path: finding.path,
+                  line: finding.line,
+                  severity: "risk",
+                  title: "Partial finding",
+                  body: "Recorded before the timeout",
+                },
+              }
+            : {
+                type: "toolCall",
+                id: "call-partial-verdict",
+                name: "jumi_set_verdict",
+                arguments: { state: "failure", reason: "Partial verdict before timeout" },
+              };
+        const msg = assistantMessage(model, { content: [toolCall], stopReason: "toolUse" });
+        stream.push({ type: "start", partial: msg } as never);
+        stream.push({ type: "toolcall_start", contentIndex: 0, partial: msg } as never);
+        stream.push({ type: "toolcall_end", contentIndex: 0, toolCall, partial: msg } as never);
+        stream.push({ type: "done", reason: "toolUse", message: msg } as never);
+        stream.end(msg as never);
+        return stream;
+      }
+      stallReached();
       if (kind === "stall") {
         // Only reached when an abort was missed before the prompt started;
         // settle shortly so the regression fails instead of hanging.
@@ -103,7 +174,30 @@ async function timeoutLoopback(kind: "turn" | "blank" | "stall") {
   (runtime as unknown as { registerNativeProvider: (p: unknown) => void }).registerNativeProvider(provider);
   const model = runtime.getModel("jumi-timeout-loopback", "loopback-1");
   if (!model) throw new Error("loopback model missing");
-  return { runtime, model, calls: () => calls };
+  type PromptSeam = (session: { prompt(text: string): Promise<void> }, prompt: string) => Promise<unknown>;
+  const runPrompt: PromptSeam | undefined =
+    kind === "reject"
+      ? async (session, prompt) => {
+          // Model the SDK rejecting its prompt while the timer's cancellation unwinds.
+          await session.prompt(prompt);
+          throw new Error("Request was aborted");
+        }
+      : kind === "empty"
+        ? async () => {
+            // No assistant turn ever lands in the branch: the session returns
+            // only after the timer ends the attempt.
+            stallReached();
+            await stubReleased;
+          }
+        : undefined;
+  return {
+    runtime,
+    model,
+    calls: () => calls,
+    stalled,
+    ...(runPrompt ? { runPrompt } : {}),
+    releasePrompt: () => releaseStub(),
+  };
 }
 
 function changedStore() {
@@ -134,12 +228,18 @@ async function timeoutTickFixture(
     store?: MemoryReviewJobStore;
     forge?: "gitea" | "github";
     prepareApi?: (api: ReturnType<typeof makeReviewApi>) => void;
+    kind?: TimeoutLoopbackKind;
+    promptTimer?: { set: (fire: () => void, ms: number) => () => void };
+    timeoutMs?: number;
   } = {}
 ) {
   const workdir = await mkdtemp(join(tmpdir(), "jumi-pi-timeout-tick-"));
   const checkout = join(workdir, "checkout");
   await Bun.write(join(checkout, "src", "demo.ts"), "old\n");
-  const { runtime, model, calls } = await timeoutLoopback("turn");
+  const { runtime, model, calls, stalled } = await timeoutLoopback(opts.kind ?? "turn", {
+    path: "src/demo.ts",
+    line: 1,
+  });
   const store = opts.store ?? new MemoryReviewJobStore();
   if (!opts.store) await store.enqueue(makeJob());
   const api = makeReviewApi({
@@ -156,19 +256,21 @@ async function timeoutTickFixture(
     listCommitStatuses: async () => [{ id: 1, context: "build", status: "success" }],
   });
   opts.prepareApi?.(api);
+  const timeoutMs = opts.timeoutMs ?? 30;
   const config = makeConfig({
     workdir,
     home: workdir,
     forge: opts.forge ?? "gitea",
     harnessMode: "pi",
-    opencodeTimeoutMs: 30,
-    opencodeTimeoutMaxMs: 30,
+    opencodeTimeoutMs: timeoutMs,
+    opencodeTimeoutMaxMs: timeoutMs,
   });
   let sessions = 0;
   const logs: string[] = [];
   const piSeams: PiJobSeams = {
     sandboxAvailable: true,
     workdirForReview: checkout,
+    ...(opts.promptTimer ? { promptTimer: opts.promptTimer } : {}),
     sessionDepsFor: async () => {
       sessions++;
       return { modelRuntime: runtime, model, allowedFetchHosts: ["127.0.0.1"] };
@@ -183,6 +285,8 @@ async function timeoutTickFixture(
     extras,
     logs,
     calls,
+    stalled,
+    timeoutMs,
     sessions: () => sessions,
     cleanup: () => rm(workdir, { recursive: true, force: true }),
   };
@@ -192,10 +296,11 @@ describe("pi review timeout", () => {
   test("timer expiry reports the effective limit for an aborted turn with HTTP 200 and usage", async () => {
     const workdir = await mkdtemp(join(tmpdir(), "jumi-pi-timeout-"));
     try {
-      const { runtime, model, calls } = await timeoutLoopback("turn");
+      const { runtime, model, calls, stalled } = await timeoutLoopback("turn");
       const logs: string[] = [];
       const store = changedStore();
-      const result = await runPiReviewAttempt({
+      const timer = fakePromptTimer();
+      const pending = runPiReviewAttempt({
         workdir,
         prompt: "review",
         store,
@@ -203,22 +308,29 @@ describe("pi review timeout", () => {
         model,
         logger: (line) => logs.push(line),
         routeName: "pi-timeout-route",
-        timeoutMs: 30,
+        timeoutMs: 7 * 60_000,
+        promptTimer: timer.timer,
       });
-      expect(formatPiReviewTimeoutReason(7 * 60_000)).toBe(
+      await stalled;
+      // Non-default effective limit, driven by fake time.
+      expect(timer.delays()).toEqual([7 * 60_000]);
+      timer.fire();
+      const result = await pending;
+      const expected = formatPiReviewTimeoutReason(7 * 60_000);
+      expect(expected).toBe(
         "Incomplete review: timed out after 7 min. Narrow or split the diff and push a new revision."
       );
-      const expected = formatPiReviewTimeoutReason(30);
       expect(result.status).toBe("incomplete");
       expect(result.reason).toBe(expected);
       expect(result.timedOut).toBe(true);
-      expect(result.timeoutMs).toBe(30);
+      expect(result.timeoutMs).toBe(7 * 60_000);
       expect(result.provider.stopReason).toBe("aborted");
       expect(result.provider.status).toBe(200);
       expect(result.provider.usage?.inputTokens).toBe(3);
       expect(result.provider.errorMessage).toBe("Request was aborted");
       expect(result.reason).not.toContain("Request was aborted");
       expect(calls()).toBe(1);
+      expect(timer.outstanding()).toHaveLength(0);
       const diag = logs.find((line) => line.includes("[diag] pi review attempt"));
       expect(diag).toContain("route=pi-timeout-route");
       expect(diag).toContain("stop=aborted");
@@ -240,9 +352,10 @@ describe("pi review timeout", () => {
   test("blank aborted turn with no assistant error still reports timeout", async () => {
     const workdir = await mkdtemp(join(tmpdir(), "jumi-pi-timeout-"));
     try {
-      const { runtime, model } = await timeoutLoopback("blank");
+      const { runtime, model, stalled } = await timeoutLoopback("blank");
       const store = changedStore();
-      const result = await runPiReviewAttempt({
+      const timer = fakePromptTimer();
+      const pending = runPiReviewAttempt({
         workdir,
         prompt: "review",
         store,
@@ -250,10 +363,173 @@ describe("pi review timeout", () => {
         model,
         routeName: "pi-timeout-route",
         timeoutMs: 30,
+        promptTimer: timer.timer,
       });
+      await stalled;
+      timer.fire();
+      const result = await pending;
       expect(result.timedOut).toBe(true);
       expect(result.reason).toBe(formatPiReviewTimeoutReason(30));
       expect(isPiReviewTimeoutReason(result.reason)).toBe(true);
+      expect(result.provider.stopReason).toBe("aborted");
+      expect(result.provider.errorMessage).toBeUndefined();
+    } finally {
+      await rm(workdir, { recursive: true, force: true });
+    }
+  });
+
+  test("rejected prompt during timer cancellation reports the timeout without raw exception text", async () => {
+    const workdir = await mkdtemp(join(tmpdir(), "jumi-pi-timeout-"));
+    try {
+      const { runtime, model, calls, stalled, runPrompt } = await timeoutLoopback("reject");
+      const logs: string[] = [];
+      const timer = fakePromptTimer();
+      const pending = runPiReviewAttempt({
+        workdir,
+        prompt: "review",
+        store: changedStore(),
+        modelRuntime: runtime,
+        model,
+        logger: (line) => logs.push(line),
+        routeName: "pi-timeout-route",
+        timeoutMs: 7 * 60_000,
+        promptTimer: timer.timer,
+        runPrompt,
+      });
+      await stalled;
+      expect(timer.delays()).toEqual([7 * 60_000]);
+      timer.fire();
+      const result = await pending;
+      const expected = formatPiReviewTimeoutReason(7 * 60_000);
+      expect(result.status).toBe("incomplete");
+      expect(result.reason).toBe(expected);
+      expect(result.timedOut).toBe(true);
+      expect(result.timeoutMs).toBe(7 * 60_000);
+      expect(result.reason).not.toContain("Request was aborted");
+      expect(result.provider.stopReason).toBe("aborted");
+      expect(result.provider.status).toBe(200);
+      expect(result.provider.usage?.inputTokens).toBe(3);
+      expect(calls()).toBe(1);
+      const diag = logs.find((line) => line.includes("[diag] pi review attempt"));
+      expect(diag).toContain(`reason=${expected}`);
+      expect(diag).not.toContain("Request was aborted");
+      const adapted = piSessionToAdapterResult(
+        result.status,
+        result.reason,
+        "x",
+        result.provider,
+        result.timedOut ? { timedOut: true, timeoutMs: result.timeoutMs } : undefined
+      );
+      expect(adapted.kind).toBe("provider-failure");
+      if (adapted.kind !== "provider-failure") throw new Error("expected provider-failure");
+      expect(adapted.message).toBe(expected);
+      expect(adapted.retryable).toBe(false);
+    } finally {
+      await rm(workdir, { recursive: true, force: true });
+    }
+  });
+
+  test("empty branch with no assistant turn still reports the timer timeout", async () => {
+    const workdir = await mkdtemp(join(tmpdir(), "jumi-pi-timeout-"));
+    try {
+      const { runtime, model, calls, stalled, runPrompt, releasePrompt } = await timeoutLoopback("empty");
+      const logs: string[] = [];
+      const timer = fakePromptTimer();
+      const pending = runPiReviewAttempt({
+        workdir,
+        prompt: "review",
+        store: changedStore(),
+        modelRuntime: runtime,
+        model,
+        logger: (line) => logs.push(line),
+        routeName: "pi-timeout-route",
+        timeoutMs: 7 * 60_000,
+        promptTimer: timer.timer,
+        runPrompt,
+      });
+      await stalled;
+      timer.fire();
+      releasePrompt();
+      const result = await pending;
+      const expected = formatPiReviewTimeoutReason(7 * 60_000);
+      expect(result.status).toBe("incomplete");
+      expect(result.reason).toBe(expected);
+      expect(result.timedOut).toBe(true);
+      expect(result.timeoutMs).toBe(7 * 60_000);
+      // No turn landed: the outcome keeps direct timer evidence and usage stays unknown.
+      expect(result.provider.stopReason).toBeUndefined();
+      expect(result.provider.errorMessage).toBeUndefined();
+      expect(result.provider.status).toBeUndefined();
+      expect(result.provider.usage).toBeUndefined();
+      expect(result.provider.abortedByCaller).toBe(true);
+      expect(result.provider.timedOutByTimer).toBe(true);
+      expect(result.provider.timeoutLimitMs).toBe(7 * 60_000);
+      expect(calls()).toBe(0);
+      const diag = logs.find((line) => line.includes("[diag] pi review attempt"));
+      expect(diag).toContain("stop=none");
+      expect(diag).toContain("providerStatus=none");
+      expect(diag).toContain(`reason=${expected}`);
+      const adapted = piSessionToAdapterResult(
+        result.status,
+        result.reason,
+        "x",
+        result.provider,
+        result.timedOut ? { timedOut: true, timeoutMs: result.timeoutMs } : undefined
+      );
+      expect(adapted.kind).toBe("provider-failure");
+      if (adapted.kind !== "provider-failure") throw new Error("expected provider-failure");
+      expect(adapted.message).toBe(expected);
+      expect(adapted.retryable).toBe(false);
+      expect(adapted.providerStatus).toBeUndefined();
+    } finally {
+      await rm(workdir, { recursive: true, force: true });
+    }
+  });
+
+  test("partial verdict recorded before expiry stays unpublished and reports the timeout", async () => {
+    const workdir = await mkdtemp(join(tmpdir(), "jumi-pi-timeout-"));
+    try {
+      const { runtime, model, calls, stalled } = await timeoutLoopback("partial");
+      const timer = fakePromptTimer();
+      const pending = runPiReviewAttempt({
+        workdir,
+        prompt: "review",
+        store: changedStore(),
+        modelRuntime: runtime,
+        model,
+        routeName: "pi-timeout-route",
+        timeoutMs: 7 * 60_000,
+        promptTimer: timer.timer,
+      });
+      await stalled;
+      timer.fire();
+      const result = await pending;
+      const expected = formatPiReviewTimeoutReason(7 * 60_000);
+      // The store held a finding and a failing verdict before the timer fired.
+      const toolResults = new Map(result.toolCalls.map((call) => [call.name, call]));
+      expect(toolResults.get("jumi_add_finding")?.ok).toBe(true);
+      expect(toolResults.get("jumi_set_verdict")?.ok).toBe(true);
+      expect(result.markdown).toContain("Partial finding");
+      expect(result.markdown).toContain("<!-- jumi-check: failure");
+      // The attempt still ends as the timeout, never as that partial verdict.
+      expect(result.status).toBe("incomplete");
+      expect(result.reason).toBe(expected);
+      expect(result.timedOut).toBe(true);
+      expect(result.timeoutMs).toBe(7 * 60_000);
+      expect(calls()).toBe(3);
+      const adapted = piSessionToAdapterResult(
+        result.status,
+        result.reason,
+        "x",
+        result.provider,
+        result.timedOut ? { timedOut: true, timeoutMs: result.timeoutMs } : undefined
+      );
+      expect(adapted.kind).toBe("provider-failure");
+      if (adapted.kind !== "provider-failure") throw new Error("expected provider-failure");
+      expect(adapted.message).toBe(expected);
+      expect(adapted.retryable).toBe(false);
+      expect(JSON.stringify(adapted)).not.toContain("Partial finding");
+      expect(JSON.stringify(adapted)).not.toContain("Partial verdict");
     } finally {
       await rm(workdir, { recursive: true, force: true });
     }
@@ -298,98 +574,97 @@ describe("pi review timeout", () => {
   });
 
   test("timeout tick persists the timeout reason and stamp, blocks the head, and publishes no verdict", async () => {
-    const restore = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
-    for (const forge of ["gitea", "github"] as const) {
-      const workdir = await mkdtemp(join(tmpdir(), "jumi-pi-timeout-tick-"));
-      try {
-        const checkout = join(workdir, "checkout");
-        await Bun.write(join(checkout, "src", "demo.ts"), "old\n");
-        const { runtime, model, calls } = await timeoutLoopback("turn");
-        const store = new MemoryReviewJobStore();
-        await store.enqueue(makeJob());
-        let sessions = 0;
-        const api = makeReviewApi({
-          getRepo: async () => ({
-            name: "demo",
-            full_name: "kirmanak/demo",
-            html_url: "https://gitea.example/kirmanak/demo",
-            clone_url: "https://gitea.example/kirmanak/demo.git",
-            default_branch: "main",
-            owner: { login: "kirmanak" },
-            private: false,
-          }),
-          getPRFiles: async () => [makeFile()],
-          listCommitStatuses: async () => [{ id: 1, context: "build", status: "success" }],
-        });
-        const config = makeConfig({
-          workdir,
-          home: workdir,
-          forge,
-          harnessMode: "pi",
-          opencodeTimeoutMs: 30,
-          opencodeTimeoutMaxMs: 30,
-        });
-        const logs: string[] = [];
-        const tick = await processEngineTick(
-          store,
-          config,
-          api as unknown as ReviewApi,
-          "engine-1",
-          {
-            piDeployment: {
-              mode: "pi",
-              catalog: {
-                "pi-go-spark": {
-                  provider: "opencode-go",
-                  model: "muse-spark-1.3-contributor",
-                  endpoint: "https://opencode.ai/zen/go/v1",
-                  fundingPool: "go-pool",
-                  payer: "go-subscription",
-                  credentialRef: "env:EXAMPLE_GO_KEY",
-                  scopes: ["public"],
-                  sku: "contributor",
-                },
-              },
-              allowlist: ["pi-go-spark"],
-            },
-            piSeams: {
-              sandboxAvailable: true,
-              workdirForReview: checkout,
-              sessionDepsFor: async () => {
-                sessions++;
-                return { modelRuntime: runtime, model, allowedFetchHosts: ["127.0.0.1"] };
-              },
-            },
-          },
-          (line) => logs.push(String(line))
-        );
-        expect(tick).toBe("processed");
-        const reason = formatPiReviewTimeoutReason(30);
-        const row = await store.get(1);
-        expect(row?.state).toBe("failed");
-        expect(row?.error).toBe(reason);
-        expect(row?.resultReason).toBe(reason);
-        expect(row?.harnessMode).toBe("pi");
-        expect(row?.piOutcome).toBe("provider-failure");
-        expect(row?.piProfile).toBe("pi-go-spark");
-        expect(row?.piTokensInput).toBe(3);
-        expect(row?.piTokensOutput).toBe(2);
-        expect(row?.resultMarkdown).toBeNull();
-        const statuses = api.callsTo("createCommitStatus");
-        expect(statuses.length).toBeGreaterThan(0);
-        expect(statuses.at(-1)?.args[3]).toMatchObject({ state: "failure", description: reason });
-        expect(api.callsTo("createPullReview")).toHaveLength(0);
-        expect(api.callsTo("createIssueComment")).toHaveLength(0);
-        expect(sessions).toBe(1);
-        expect(calls()).toBe(1);
-        expect(logs.some((line) => line.includes(`reason=${reason}`))).toBe(true);
-        expect(await processEngineTick(store, config, api as unknown as ReviewApi, "engine-1", {})).toBe("idle");
-        expect(calls()).toBe(1);
-      } finally {
-        await rm(workdir, { recursive: true, force: true });
+    await withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" }, async () => {
+      for (const forge of ["gitea", "github"] as const) {
+        const timer = fakePromptTimer();
+        const fixture = await timeoutTickFixture({ forge, promptTimer: timer.timer });
+        try {
+          const pending = processEngineTick(
+            fixture.store,
+            fixture.config,
+            fixture.api as unknown as ReviewApi,
+            "engine-1",
+            fixture.extras,
+            (line) => fixture.logs.push(String(line))
+          );
+          await fixture.stalled;
+          expect(timer.delays()).toEqual([30]);
+          timer.fire();
+          expect(await pending).toBe("processed");
+          const reason = formatPiReviewTimeoutReason(30);
+          const row = await fixture.store.get(1);
+          expect(row?.state).toBe("failed");
+          expect(row?.error).toBe(reason);
+          expect(row?.resultReason).toBe(reason);
+          expect(row?.harnessMode).toBe("pi");
+          expect(row?.piOutcome).toBe("provider-failure");
+          expect(row?.piProfile).toBe("pi-go-spark");
+          expect(row?.piTokensInput).toBe(3);
+          expect(row?.piTokensOutput).toBe(2);
+          expect(row?.resultMarkdown).toBeNull();
+          const statuses = fixture.api.callsTo("createCommitStatus");
+          expect(statuses.length).toBeGreaterThan(0);
+          expect(statuses.at(-1)?.args[3]).toMatchObject({ state: "failure", description: reason });
+          expect(fixture.api.callsTo("createPullReview")).toHaveLength(0);
+          expect(fixture.api.callsTo("createIssueComment")).toHaveLength(0);
+          expect(fixture.sessions()).toBe(1);
+          expect(fixture.calls()).toBe(1);
+          expect(fixture.logs.some((line) => line.includes(`reason=${reason}`))).toBe(true);
+          expect(
+            await processEngineTick(fixture.store, fixture.config, fixture.api as unknown as ReviewApi, "engine-1", {})
+          ).toBe("idle");
+          expect(fixture.calls()).toBe(1);
+        } finally {
+          await fixture.cleanup();
+        }
       }
-    }
-    restore();
+    });
+  });
+
+  test("timeout tick with a partial verdict in the store blocks the head and publishes no review or feedback", async () => {
+    await withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" }, async () => {
+      for (const forge of ["gitea", "github"] as const) {
+        const timer = fakePromptTimer();
+        const fixture = await timeoutTickFixture({
+          forge,
+          kind: "partial",
+          promptTimer: timer.timer,
+          timeoutMs: 7 * 60_000,
+        });
+        try {
+          const pending = processEngineTick(
+            fixture.store,
+            fixture.config,
+            fixture.api as unknown as ReviewApi,
+            "engine-1",
+            fixture.extras,
+            (line) => fixture.logs.push(String(line))
+          );
+          await fixture.stalled;
+          expect(timer.delays()).toEqual([7 * 60_000]);
+          timer.fire();
+          expect(await pending).toBe("processed");
+          const reason = formatPiReviewTimeoutReason(7 * 60_000);
+          const row = await fixture.store.get(1);
+          expect(row?.state).toBe("failed");
+          expect(row?.error).toBe(reason);
+          expect(row?.resultReason).toBe(reason);
+          expect(row?.resultMarkdown).toBeNull();
+          expect(row?.harnessMode).toBe("pi");
+          expect(row?.piOutcome).toBe("provider-failure");
+          const statuses = fixture.api.callsTo("createCommitStatus");
+          expect(statuses.at(-1)?.args[3]).toMatchObject({ state: "failure", description: reason });
+          expect(fixture.api.callsTo("createPullReview")).toHaveLength(0);
+          expect(fixture.api.callsTo("createIssueComment")).toHaveLength(0);
+          // The partial finding never reaches the forge in any write.
+          expect(JSON.stringify(statuses[statuses.length - 1]?.args)).not.toContain("Partial finding");
+          expect(fixture.sessions()).toBe(1);
+          expect(fixture.calls()).toBe(3);
+        } finally {
+          await fixture.cleanup();
+        }
+      }
+    });
   });
 
   test("timeout publication only reports against open, unmerged, matching head and otherwise recovers", async () => {
@@ -457,127 +732,174 @@ describe("pi review timeout", () => {
   });
 
   test("committed timeout save with lost acknowledgement publishes once and never reruns inference", async () => {
-    const restore = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
-    const fixture = await timeoutTickFixture();
-    try {
-      const original = fixture.store.saveResult.bind(fixture.store);
-      let timeoutSaves = 0;
-      fixture.store.saveResult = async (id, leasedBy, result) => {
-        if (result.kind === "error" && isPiReviewTimeoutReason(result.error)) {
-          await original(id, leasedBy, result);
-          timeoutSaves++;
-          throw new Error("ack lost");
-        }
-        return original(id, leasedBy, result);
-      };
-      const tick = await processEngineTick(
-        fixture.store,
-        fixture.config,
-        fixture.api as unknown as ReviewApi,
-        "engine-1",
-        fixture.extras,
-        (line) => fixture.logs.push(String(line))
-      );
-      expect(tick).toBe("processed");
-      expect(timeoutSaves).toBe(1);
-      const reason = formatPiReviewTimeoutReason(30);
-      const row = await fixture.store.get(1);
-      expect(row?.state).toBe("failed");
-      expect(row?.error).toBe(reason);
-      expect(row?.resultReason).toBe(reason);
-      const statuses = fixture.api.callsTo("createCommitStatus");
-      expect(statuses.at(-1)?.args[3]).toMatchObject({ state: "failure", description: reason });
-      expect(fixture.sessions()).toBe(1);
-      expect(fixture.calls()).toBe(1);
-      expect(
-        await processEngineTick(fixture.store, fixture.config, fixture.api as unknown as ReviewApi, "engine-2", {})
-      ).toBe("idle");
-      expect(fixture.calls()).toBe(1);
-    } finally {
-      await fixture.cleanup();
-      restore();
-    }
+    await withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" }, async () => {
+      const timer = fakePromptTimer();
+      const fixture = await timeoutTickFixture({ promptTimer: timer.timer });
+      try {
+        const original = fixture.store.saveResult.bind(fixture.store);
+        let timeoutSaves = 0;
+        fixture.store.saveResult = async (id, leasedBy, result) => {
+          if (result.kind === "error" && isPiReviewTimeoutReason(result.error)) {
+            await original(id, leasedBy, result);
+            timeoutSaves++;
+            throw new Error("ack lost");
+          }
+          return original(id, leasedBy, result);
+        };
+        const pending = processEngineTick(
+          fixture.store,
+          fixture.config,
+          fixture.api as unknown as ReviewApi,
+          "engine-1",
+          fixture.extras,
+          (line) => fixture.logs.push(String(line))
+        );
+        await fixture.stalled;
+        timer.fire();
+        expect(await pending).toBe("processed");
+        expect(timeoutSaves).toBe(1);
+        const reason = formatPiReviewTimeoutReason(30);
+        const row = await fixture.store.get(1);
+        expect(row?.state).toBe("failed");
+        expect(row?.error).toBe(reason);
+        expect(row?.resultReason).toBe(reason);
+        const statuses = fixture.api.callsTo("createCommitStatus");
+        expect(statuses.at(-1)?.args[3]).toMatchObject({ state: "failure", description: reason });
+        expect(fixture.sessions()).toBe(1);
+        expect(fixture.calls()).toBe(1);
+        expect(
+          await processEngineTick(fixture.store, fixture.config, fixture.api as unknown as ReviewApi, "engine-2", {})
+        ).toBe("idle");
+        expect(fixture.calls()).toBe(1);
+      } finally {
+        await fixture.cleanup();
+      }
+    });
+  });
+
+  test("timeout with lost ownership saves nothing and publishes nothing", async () => {
+    await withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" }, async () => {
+      const timer = fakePromptTimer();
+      const fixture = await timeoutTickFixture({ promptTimer: timer.timer });
+      try {
+        const originalDeps = fixture.extras.piSeams.sessionDepsFor!;
+        fixture.extras.piSeams.sessionDepsFor = async (route, sessionId) => {
+          // Another tick took the row before the timer fired.
+          await fixture.store.expireLease(1, "engine-1", new Date(), null);
+          return originalDeps(route, sessionId);
+        };
+        const pending = processEngineTick(
+          fixture.store,
+          fixture.config,
+          fixture.api as unknown as ReviewApi,
+          "engine-1",
+          fixture.extras,
+          (line) => fixture.logs.push(String(line))
+        );
+        await fixture.stalled;
+        timer.fire();
+        expect(await pending).toBe("processed");
+        const row = await fixture.store.get(1);
+        expect(row?.leasedBy).toBeNull();
+        expect(row?.error).toBeNull();
+        expect(row?.resultReason).toBeNull();
+        expect(fixture.api.callsTo("createCommitStatus")).toHaveLength(0);
+        expect(fixture.logs.some((line) => line.includes("pi timeout result save failed"))).toBe(true);
+        expect(fixture.sessions()).toBe(1);
+        expect(fixture.calls()).toBe(1);
+      } finally {
+        await fixture.cleanup();
+      }
+    });
   });
 
   test("refused save leaves the lease path and failed publication recovers through reclaim without inference", async () => {
-    const restore = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
-    const fixture = await timeoutTickFixture();
-    try {
-      const original = fixture.store.saveResult.bind(fixture.store);
-      fixture.store.saveResult = async (id, leasedBy, result) => {
-        if (result.kind === "error" && isPiReviewTimeoutReason(result.error)) {
-          throw new Error("save refused");
-        }
-        return original(id, leasedBy, result);
-      };
-      await processEngineTick(
-        fixture.store,
-        fixture.config,
-        fixture.api as unknown as ReviewApi,
-        "engine-1",
-        fixture.extras,
-        () => undefined
-      );
-      const unsaved = await fixture.store.get(1);
-      expect(unsaved?.error).toBeNull();
-      expect(unsaved?.resultReason).toBeNull();
-      expect(unsaved?.state).toBe("leased");
-      expect(unsaved?.leasedUntil).toBeLessThan(Date.now());
-      expect(fixture.api.callsTo("createCommitStatus")).toHaveLength(0);
+    await withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" }, async () => {
+      const timer = fakePromptTimer();
+      const fixture = await timeoutTickFixture({ promptTimer: timer.timer });
+      try {
+        const original = fixture.store.saveResult.bind(fixture.store);
+        fixture.store.saveResult = async (id, leasedBy, result) => {
+          if (result.kind === "error" && isPiReviewTimeoutReason(result.error)) {
+            throw new Error("save refused");
+          }
+          return original(id, leasedBy, result);
+        };
+        const pending = processEngineTick(
+          fixture.store,
+          fixture.config,
+          fixture.api as unknown as ReviewApi,
+          "engine-1",
+          fixture.extras,
+          () => undefined
+        );
+        await fixture.stalled;
+        timer.fire();
+        await pending;
+        const unsaved = await fixture.store.get(1);
+        expect(unsaved?.error).toBeNull();
+        expect(unsaved?.resultReason).toBeNull();
+        expect(unsaved?.state).toBe("leased");
+        expect(unsaved?.leasedUntil).toBeLessThan(Date.now());
+        expect(fixture.api.callsTo("createCommitStatus")).toHaveLength(0);
 
-      const refused = await fixture.store.reclaimExpired(2);
-      expect(refused.requeued).toHaveLength(1);
-      expect(refused.publish).toHaveLength(0);
-      expect(fixture.calls()).toBe(1);
-    } finally {
-      await fixture.cleanup();
-      restore();
-    }
+        const refused = await fixture.store.reclaimExpired(2);
+        expect(refused.requeued).toHaveLength(1);
+        expect(refused.publish).toHaveLength(0);
+        expect(fixture.calls()).toBe(1);
+      } finally {
+        await fixture.cleanup();
+      }
+    });
 
-    const restore2 = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
-    let failPublication = false;
-    const fixture2 = await timeoutTickFixture();
-    try {
-      const baseGetPR = fixture2.api.getPR;
-      fixture2.api.getPR = async (owner, repo, number) => {
-        if (failPublication) throw new Error("forge down");
-        return baseGetPR(owner, repo, number);
-      };
-      const originalDeps = fixture2.extras.piSeams.sessionDepsFor!;
-      fixture2.extras.piSeams.sessionDepsFor = async (route, sessionId) => {
-        failPublication = true;
-        return originalDeps(route, sessionId);
-      };
-      await processEngineTick(
-        fixture2.store,
-        fixture2.config,
-        fixture2.api as unknown as ReviewApi,
-        "engine-1",
-        fixture2.extras,
-        () => undefined
-      );
-      const reason = formatPiReviewTimeoutReason(30);
-      const saved = await fixture2.store.get(1);
-      expect(saved?.error).toBe(reason);
-      expect(saved?.state).toBe("leased");
-      expect(fixture2.api.callsTo("createCommitStatus")).toHaveLength(0);
-      failPublication = false;
-      const { reclaimExpiredJobs } = await import("../src/server.ts");
-      await reclaimExpiredJobs(fixture2.store, fixture2.api as unknown as ReviewApi, fixture2.config, () => undefined);
-      const settled = await fixture2.store.get(1);
-      expect(settled?.state).toBe("failed");
-      expect(settled?.error).toBe(reason);
-      expect(settled?.resultReason).toBe(reason);
-      expect(fixture2.api.callsTo("createCommitStatus").at(-1)?.args[3]).toMatchObject({
-        state: "failure",
-        description: reason,
-      });
-      expect(fixture2.sessions()).toBe(1);
-      expect(fixture2.calls()).toBe(1);
-    } finally {
-      await fixture2.cleanup();
-      restore2();
-    }
+    await withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" }, async () => {
+      let failPublication = false;
+      const timer = fakePromptTimer();
+      const fixture = await timeoutTickFixture({ promptTimer: timer.timer });
+      try {
+        const baseGetPR = fixture.api.getPR;
+        fixture.api.getPR = async (owner, repo, number) => {
+          if (failPublication) throw new Error("forge down");
+          return baseGetPR(owner, repo, number);
+        };
+        const originalDeps = fixture.extras.piSeams.sessionDepsFor!;
+        fixture.extras.piSeams.sessionDepsFor = async (route, sessionId) => {
+          failPublication = true;
+          return originalDeps(route, sessionId);
+        };
+        const pending = processEngineTick(
+          fixture.store,
+          fixture.config,
+          fixture.api as unknown as ReviewApi,
+          "engine-1",
+          fixture.extras,
+          () => undefined
+        );
+        await fixture.stalled;
+        timer.fire();
+        await pending;
+        const reason = formatPiReviewTimeoutReason(30);
+        const saved = await fixture.store.get(1);
+        expect(saved?.error).toBe(reason);
+        expect(saved?.state).toBe("leased");
+        expect(fixture.api.callsTo("createCommitStatus")).toHaveLength(0);
+        failPublication = false;
+        const { reclaimExpiredJobs } = await import("../src/server.ts");
+        await reclaimExpiredJobs(fixture.store, fixture.api as unknown as ReviewApi, fixture.config, () => undefined);
+        const settled = await fixture.store.get(1);
+        expect(settled?.state).toBe("failed");
+        expect(settled?.error).toBe(reason);
+        expect(settled?.resultReason).toBe(reason);
+        expect(fixture.api.callsTo("createCommitStatus").at(-1)?.args[3]).toMatchObject({
+          state: "failure",
+          description: reason,
+        });
+        expect(fixture.sessions()).toBe(1);
+        expect(fixture.calls()).toBe(1);
+      } finally {
+        await fixture.cleanup();
+      }
+    });
   });
 
   test("caller abort during session creation is honored before the prompt starts", async () => {
@@ -595,6 +917,7 @@ describe("pi review timeout", () => {
           return Reflect.get(target, prop, receiver);
         },
       });
+      const timer = fakePromptTimer();
       const result = await runPiReviewAttempt({
         workdir,
         prompt: "review",
@@ -604,114 +927,122 @@ describe("pi review timeout", () => {
         abortSignal: controller.signal,
         routeName: "pi-timeout-route",
         timeoutMs: 20,
+        promptTimer: timer.timer,
       });
       expect(result.status).toBe("incomplete");
       expect(result.reason).toBe("Incomplete review: aborted");
       expect(result.timedOut).toBeUndefined();
       expect(calls()).toBe(0);
+      expect(timer.outstanding()).toHaveLength(0);
     } finally {
       await rm(workdir, { recursive: true, force: true });
     }
   });
 
   test("delayed final retry timeout keeps its stamp and settles failed", async () => {
-    const restore = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
-    const t0 = Date.now();
-    const fixture = await timeoutTickFixture({ forge: "github" });
-    try {
-      const leased = await fixture.store.lease("seed", 30_000, new Date(t0 - 60_000), ["review"]);
-      expect(leased).toBeDefined();
-      const marker = encodePiFinalRetryMarker({
-        phase: "pending",
-        count: 8,
-        firstFailAt: t0 - 5 * 60_000,
-        dueAt: t0 - 1_000,
-        latestAt: t0 + 60_000,
-        status: 503,
-        cause: "provider HTTP 503 Service Unavailable",
-      });
-      expect(await fixture.store.requeueInfra(leased!.id, "seed", 0, marker, new Date(t0 - 60_000), null)).toBe(true);
-      const tick = await processEngineTick(
-        fixture.store,
-        fixture.config,
-        fixture.api as unknown as ReviewApi,
-        "engine-1",
-        { ...fixture.extras, now: () => t0 },
-        (line) => fixture.logs.push(String(line))
-      );
-      expect(tick).toBe("processed");
-      const reason = formatPiReviewTimeoutReason(30);
-      const row = await fixture.store.get(leased!.id);
-      expect(row?.state).toBe("failed");
-      expect(row?.error).toBe(reason);
-      expect(row?.resultReason).toBe(reason);
-      expect(row?.harnessMode).toBe("pi");
-      expect(row?.piOutcome).toBe("provider-failure");
-      expect(row?.piProfile).toBe("pi-go-spark");
-      expect(row?.piTokensInput).toBe(3);
-      expect(row?.piTokensOutput).toBe(2);
-      expect(row?.resultMarkdown).toBeNull();
-      const statuses = fixture.api.callsTo("createCommitStatus");
-      expect(statuses.at(-1)?.args[3]).toMatchObject({ state: "failure", description: reason });
-      expect(fixture.api.callsTo("createPullReview")).toHaveLength(0);
-      expect(fixture.sessions()).toBe(1);
-      expect(fixture.calls()).toBe(1);
-    } finally {
-      await fixture.cleanup();
-      restore();
-    }
+    await withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" }, async () => {
+      const t0 = Date.now();
+      const timer = fakePromptTimer();
+      const fixture = await timeoutTickFixture({ forge: "github", promptTimer: timer.timer });
+      try {
+        const leased = await fixture.store.lease("seed", 30_000, new Date(t0 - 60_000), ["review"]);
+        expect(leased).toBeDefined();
+        const marker = encodePiFinalRetryMarker({
+          phase: "pending",
+          count: 8,
+          firstFailAt: t0 - 5 * 60_000,
+          dueAt: t0 - 1_000,
+          latestAt: t0 + 60_000,
+          status: 503,
+          cause: "provider HTTP 503 Service Unavailable",
+        });
+        expect(await fixture.store.requeueInfra(leased!.id, "seed", 0, marker, new Date(t0 - 60_000), null)).toBe(true);
+        const pending = processEngineTick(
+          fixture.store,
+          fixture.config,
+          fixture.api as unknown as ReviewApi,
+          "engine-1",
+          { ...fixture.extras, now: () => t0 },
+          (line) => fixture.logs.push(String(line))
+        );
+        await fixture.stalled;
+        timer.fire();
+        expect(await pending).toBe("processed");
+        const reason = formatPiReviewTimeoutReason(30);
+        const row = await fixture.store.get(leased!.id);
+        expect(row?.state).toBe("failed");
+        expect(row?.error).toBe(reason);
+        expect(row?.resultReason).toBe(reason);
+        expect(row?.harnessMode).toBe("pi");
+        expect(row?.piOutcome).toBe("provider-failure");
+        expect(row?.piProfile).toBe("pi-go-spark");
+        expect(row?.piTokensInput).toBe(3);
+        expect(row?.piTokensOutput).toBe(2);
+        expect(row?.resultMarkdown).toBeNull();
+        const statuses = fixture.api.callsTo("createCommitStatus");
+        expect(statuses.at(-1)?.args[3]).toMatchObject({ state: "failure", description: reason });
+        expect(fixture.api.callsTo("createPullReview")).toHaveLength(0);
+        expect(fixture.sessions()).toBe(1);
+        expect(fixture.calls()).toBe(1);
+      } finally {
+        await fixture.cleanup();
+      }
+    });
   });
 
   test("delayed final retry timeout racing cancellation settles cancelled without status", async () => {
-    const restore = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
-    const t0 = Date.now();
-    const fixture = await timeoutTickFixture({ forge: "github" });
-    try {
-      const leased = await fixture.store.lease("seed", 30_000, new Date(t0 - 60_000), ["review"]);
-      expect(leased).toBeDefined();
-      const marker = encodePiFinalRetryMarker({
-        phase: "pending",
-        count: 8,
-        firstFailAt: t0 - 5 * 60_000,
-        dueAt: t0 - 1_000,
-        latestAt: t0 + 60_000,
-        status: 503,
-        cause: "provider HTTP 503 Service Unavailable",
-      });
-      expect(await fixture.store.requeueInfra(leased!.id, "seed", 0, marker, new Date(t0 - 60_000), null)).toBe(true);
-      const originalDeps = fixture.extras.piSeams.sessionDepsFor!;
-      fixture.extras.piSeams.sessionDepsFor = async (route, sessionId) => {
-        await fixture.store.cancelQueuedForPull("kirmanak", "demo", 7);
-        return originalDeps(route, sessionId);
-      };
-      const tick = await processEngineTick(
-        fixture.store,
-        fixture.config,
-        fixture.api as unknown as ReviewApi,
-        "engine-1",
-        { ...fixture.extras, now: () => t0 },
-        (line) => fixture.logs.push(String(line))
-      );
-      expect(tick).toBe("processed");
-      const row = await fixture.store.get(leased!.id);
-      expect(row?.state).toBe("cancelled");
-      expect(row?.resultReason).toBeNull();
-      expect(fixture.api.callsTo("createCommitStatus")).toHaveLength(0);
-      expect(fixture.sessions()).toBe(1);
-      expect(fixture.calls()).toBe(1);
-    } finally {
-      await fixture.cleanup();
-      restore();
-    }
+    await withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" }, async () => {
+      const t0 = Date.now();
+      const timer = fakePromptTimer();
+      const fixture = await timeoutTickFixture({ forge: "github", promptTimer: timer.timer });
+      try {
+        const leased = await fixture.store.lease("seed", 30_000, new Date(t0 - 60_000), ["review"]);
+        expect(leased).toBeDefined();
+        const marker = encodePiFinalRetryMarker({
+          phase: "pending",
+          count: 8,
+          firstFailAt: t0 - 5 * 60_000,
+          dueAt: t0 - 1_000,
+          latestAt: t0 + 60_000,
+          status: 503,
+          cause: "provider HTTP 503 Service Unavailable",
+        });
+        expect(await fixture.store.requeueInfra(leased!.id, "seed", 0, marker, new Date(t0 - 60_000), null)).toBe(true);
+        const originalDeps = fixture.extras.piSeams.sessionDepsFor!;
+        fixture.extras.piSeams.sessionDepsFor = async (route, sessionId) => {
+          await fixture.store.cancelQueuedForPull("kirmanak", "demo", 7);
+          return originalDeps(route, sessionId);
+        };
+        const pending = processEngineTick(
+          fixture.store,
+          fixture.config,
+          fixture.api as unknown as ReviewApi,
+          "engine-1",
+          { ...fixture.extras, now: () => t0 },
+          (line) => fixture.logs.push(String(line))
+        );
+        await fixture.stalled;
+        timer.fire();
+        expect(await pending).toBe("processed");
+        const row = await fixture.store.get(leased!.id);
+        expect(row?.state).toBe("cancelled");
+        expect(row?.resultReason).toBeNull();
+        expect(fixture.api.callsTo("createCommitStatus")).toHaveLength(0);
+        expect(fixture.sessions()).toBe(1);
+        expect(fixture.calls()).toBe(1);
+      } finally {
+        await fixture.cleanup();
+      }
+    });
   });
 
   test("explicit caller cancellation before the timer takes precedence over expiry", async () => {
     const workdir = await mkdtemp(join(tmpdir(), "jumi-pi-timeout-"));
     try {
-      const { runtime, model } = await timeoutLoopback("turn");
+      const { runtime, model, stalled } = await timeoutLoopback("turn");
       const controller = new AbortController();
-      setTimeout(() => controller.abort(), 5);
-      const result = await runPiReviewAttempt({
+      const timer = fakePromptTimer();
+      const pending = runPiReviewAttempt({
         workdir,
         prompt: "review",
         store: changedStore(),
@@ -720,11 +1051,52 @@ describe("pi review timeout", () => {
         abortSignal: controller.signal,
         routeName: "pi-timeout-route",
         timeoutMs: 30,
+        promptTimer: timer.timer,
       });
+      await stalled;
+      controller.abort();
+      const result = await pending;
       expect(result.status).toBe("incomplete");
       expect(result.reason).toBe("Incomplete review: aborted");
       expect(result.timedOut).toBeUndefined();
+      expect(timer.outstanding()).toHaveLength(0);
       const adapted = piSessionToAdapterResult(result.status, result.reason, "x", result.provider);
+      expect(adapted.kind).toBe("cancelled");
+    } finally {
+      await rm(workdir, { recursive: true, force: true });
+    }
+  });
+
+  test("caller cancellation racing the timer keeps the cancellation classification", async () => {
+    const workdir = await mkdtemp(join(tmpdir(), "jumi-pi-timeout-"));
+    try {
+      const { runtime, model, stalled } = await timeoutLoopback("turn");
+      const controller = new AbortController();
+      const timer = fakePromptTimer();
+      const pending = runPiReviewAttempt({
+        workdir,
+        prompt: "review",
+        store: changedStore(),
+        modelRuntime: runtime,
+        model,
+        abortSignal: controller.signal,
+        routeName: "pi-timeout-route",
+        timeoutMs: 30,
+        promptTimer: timer.timer,
+      });
+      await stalled;
+      // The timer fires, then cancellation lands before the attempt resumes:
+      // explicit cancellation wins over the timer evidence.
+      timer.fire();
+      controller.abort();
+      const result = await pending;
+      expect(result.status).toBe("incomplete");
+      expect(result.reason).toBe("Incomplete review: aborted");
+      expect(result.timedOut).toBeUndefined();
+      const adapted = piSessionToAdapterResult(result.status, result.reason, "x", result.provider, {
+        timedOut: true,
+        timeoutMs: 30,
+      });
       expect(adapted.kind).toBe("cancelled");
     } finally {
       await rm(workdir, { recursive: true, force: true });

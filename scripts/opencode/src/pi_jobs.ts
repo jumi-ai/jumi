@@ -204,6 +204,8 @@ export interface PiJobSeams {
   setupRunScript?: import("./repo_setup.ts").RepoSetupRunScript;
   /** Injectable clock. */
   nowMs?: () => number;
+  /** Injectable review prompt timer (tests drive expiry with fake time). */
+  promptTimer?: { set: (fire: () => void, ms: number) => () => void };
   /** Injectable randomness for writer/reviewer routing (tests control the draw). */
   random?: () => number;
 }
@@ -316,13 +318,11 @@ export function piSessionToAdapterResult(
       const timeoutReason = isPiReviewTimeoutReason(reason)
         ? reason
         : formatPiReviewTimeoutReason(limitMs ?? provider?.timeoutLimitMs ?? 0);
-      const extra: { providerStatus?: number } = {};
-      if (provider?.status !== undefined) extra.providerStatus = provider.status;
+      const extra = provider?.status !== undefined ? { providerStatus: provider.status } : {};
       return { kind: "provider-failure", message: timeoutReason, retryable: false, ...extra, ...telemetry };
     }
     if (guardFailure && reason) {
-      const extra: { providerStatus?: number } = {};
-      if (provider?.status !== undefined) extra.providerStatus = provider.status;
+      const extra = provider?.status !== undefined ? { providerStatus: provider.status } : {};
       return { kind: "provider-failure", message: reason, retryable: false, ...extra, ...telemetry };
     }
   }
@@ -969,6 +969,7 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
           timeoutMs: opts.timeoutMs ?? opts.config.opencodeTimeoutMs ?? 15 * 60 * 1000,
           logger: log,
           routeName: route.name,
+          ...(opts.seams?.promptTimer ? { promptTimer: opts.seams.promptTimer } : {}),
           ...(route.effort ? { thinkingLevel: route.effort } : {}),
         });
         return piSessionToAdapterResult(
@@ -1116,7 +1117,6 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
         await persistPi({ kind: "error", error: timeoutMessage, piAttempt: stamp });
       } catch (persistErr) {
         log(`pi timeout result save failed: ${errorMessage(persistErr)}`);
-        throw new EngineFailedError(timeoutMessage, false);
       }
       throw new EngineFailedError(timeoutMessage, false);
     }
