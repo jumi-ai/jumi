@@ -539,7 +539,8 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
       opts.headSha,
       log,
       opts.config.configRequiredOwners,
-      opts.config
+      opts.config,
+      opts.forgeKind === "github" ? { deferGithubRateLimit: true } : undefined
     );
     if (ownerDenied) {
       await persistPi({ kind: "skip", reason: ownerDenied });

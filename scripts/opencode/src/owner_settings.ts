@@ -114,11 +114,14 @@ export function isTransientOwnerError(err: unknown): boolean {
   return false;
 }
 
-export async function withOwnerRetry<T>(op: () => Promise<T>): Promise<T> {
+export async function withOwnerRetry<T>(
+  op: () => Promise<T>,
+  shouldRetry: (err: unknown) => boolean = isTransientOwnerError
+): Promise<T> {
   try {
     return await op();
   } catch (err) {
-    if (!isTransientOwnerError(err)) throw err;
+    if (!shouldRetry(err)) throw err;
     return await op();
   }
 }

@@ -1732,6 +1732,7 @@ export class MemoryReviewJobStore implements ReviewJobStore {
         for (const row of sameKey) {
           if (row.state === "leased") row.rewakeRequested = true;
           if (row.state !== "queued") continue;
+          if (isGithubRateLimitWaitMarker(row.error)) continue;
           if (
             isCiWaitMarker(row.error) ||
             isStrictRefreshWaitMarker(row.error) ||
@@ -4913,13 +4914,14 @@ export class PgReviewJobStore implements ReviewJobStore {
       );
       if (inflight.some((row) => str(row.job_key) === key)) {
         if (wantsWait) {
-          // Still waiting: refresh the wait instead of promoting.
+          // Still waiting: refresh the wait instead of promoting. A GitHub
+          // rate-limit wait keeps its own marker and due time.
           await tx.unsafe(
             `UPDATE review_jobs
              SET rewake_requested = CASE WHEN state = 'leased' THEN TRUE ELSE rewake_requested END,
-                 leased_until = CASE WHEN state = 'queued' THEN $2::timestamptz ELSE leased_until END,
-                 error = CASE WHEN state = 'queued' THEN $3 ELSE error END,
-                 updated_at = NOW()
+                 leased_until = CASE WHEN state = 'queued' AND (error IS NULL OR error NOT LIKE '${GITHUB_RATE_LIMIT_WAIT_PREFIX}%') THEN $2::timestamptz ELSE leased_until END,
+                 error = CASE WHEN state = 'queued' AND (error IS NULL OR error NOT LIKE '${GITHUB_RATE_LIMIT_WAIT_PREFIX}%') THEN $3 ELSE error END,
+                 updated_at = CASE WHEN state = 'leased' OR error IS NULL OR error NOT LIKE '${GITHUB_RATE_LIMIT_WAIT_PREFIX}%' THEN NOW() ELSE updated_at END
              WHERE job_key = $1 AND state IN ('queued', 'leased')`,
             [key, waitUntilIso, waitMarker]
           );
