@@ -14,10 +14,11 @@ import {
   parsePiFinalRetryMarker,
   tryParkFinalRetryRow,
 } from "./pi_final_retry.ts";
+import { isPiReviewTimeoutReason } from "./pi_profiles.ts";
 import type { ReviewApi } from "./ports.ts";
 import type { ReviewResult } from "./review.ts";
 import { clearPendingHandover } from "./review_handover_pending.ts";
-import type { ReviewJobRecord, ReviewJobStore } from "./review_jobs.ts";
+import { hasPersistedResult, type ReviewJobRecord, type ReviewJobStore } from "./review_jobs.ts";
 import { clearSitBestEffort, rememberSitBestEffort } from "./router_sits.ts";
 import type { RunReviewJobExtras } from "./server.ts";
 import type { ReviewJob } from "./types.ts";
@@ -450,7 +451,52 @@ export async function handleDueFinalRetryRow(deps: DueFinalRetryDeps): Promise<b
       logger(`engine job ${row.jobKey} cancelled`);
       return true;
     }
+    if (latestRow.cancelRequested) {
+      finishHeartbeat();
+      try {
+        await store.markCancelled(row.id, leasedBy);
+      } catch (cancelErr) {
+        logger(`engine final-retry cancel settle failed ${row.jobKey}: ${errorMessage(cancelErr)}`);
+        try {
+          await store.expireLease(row.id, leasedBy, new Date(), null);
+        } catch {
+          // best-effort
+        }
+      }
+      logger(`engine job ${row.jobKey} cancelled`);
+      return true;
+    }
+    if (hasPersistedResult(latestRow)) {
+      // A saved result (including a Pi timer timeout with its attempt stamp)
+      // must be published as saved; overwriting it loses the stamp/usage and
+      // would publish after cancellation.
+      finishHeartbeat();
+      try {
+        const { publishAndCompleteJob } = await import("./server.ts");
+        const published = await publishAndCompleteJob(store, api, effectiveConfig, latestRow, logger);
+        recordJobCompleted(latestRow.kind, publishedJobResult(latestRow, published));
+      } catch (publishErr) {
+        logger(`engine final-retry publish failed ${row.jobKey}: ${errorMessage(publishErr)}`);
+        try {
+          await store.expireLease(row.id, leasedBy, new Date(), null);
+        } catch {
+          // best-effort
+        }
+      }
+      logger(`final-retry failed ${row.jobKey}: ${(latestRow.error ?? parsedFinal.cause).slice(0, 200)}`);
+      return true;
+    }
     const finalCause = errorMessage(finalErr) || parsedFinal.cause;
+    if (isPiReviewTimeoutReason(errorMessage(finalErr))) {
+      finishHeartbeat();
+      logger(`final-retry timeout unconfirmed ${row.jobKey}`);
+      try {
+        await store.expireLease(row.id, leasedBy, new Date(), null);
+      } catch {
+        // best-effort
+      }
+      return true;
+    }
     try {
       await store.saveResult(row.id, leasedBy, {
         kind: "error",

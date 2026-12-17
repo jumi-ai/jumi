@@ -721,6 +721,9 @@ export async function runPiReviewAttempt(opts: PiReviewAttemptOptions): Promise<
       })
     );
     session = created.session;
+    // Re-read after await: an abort that landed during createAgentSession
+    // must not attach to an already-aborted signal and start a prompt with no wake.
+    callerAborted = opts.abortSignal?.aborted ?? false;
     const running = created.session;
     const active = new Set(session.getActiveToolNames());
     for (const required of ["read", "bash", PI_CODEMODE_TOOL_NAME, ...PI_REVIEW_TOOL_NAMES]) {
@@ -749,8 +752,9 @@ export async function runPiReviewAttempt(opts: PiReviewAttemptOptions): Promise<
     // hang the attempt (every wait has a wake). The timer and listener are
     // always cleaned up below. Only the local timer callback sets timerFired.
     const timer = setTimeout(() => {
-      if (opts.abortSignal?.aborted) return;
-      timerFired = true;
+      // Always wake the prompt on expiry; explicit cancellation only wins the
+      // classification, never the only wake for a pending prompt.
+      if (!opts.abortSignal?.aborted) timerFired = true;
       void Promise.resolve(running.abort()).catch(() => undefined);
     }, timeoutMs);
     const onAbort = () => {

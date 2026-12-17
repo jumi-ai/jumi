@@ -302,10 +302,8 @@ export function piSessionToAdapterResult(
   if (provider?.tokenComplete !== undefined) telemetry.tokenComplete = provider.tokenComplete;
   if (provider?.allowanceComplete !== undefined) telemetry.allowanceComplete = provider.allowanceComplete;
   if (status === "incomplete") {
-    // Explicit caller cancellation and guard failures take precedence over a
-    // racing timer. Timeout requires direct local timer evidence (result
-    // flag, provider timer stamp, or the exact harness reason), never SDK
-    // text, elapsed time, HTTP status, or an aborted stop alone.
+    // Explicit caller cancellation and guard failures take precedence. Timeout
+    // needs direct local timer evidence, never SDK text or elapsed time alone.
     const callerCancelled = reason === "Incomplete review: aborted";
     const guardFailure = reason === PI_HARNESS_CODEMODE_ESCAPE || reason === PI_HARNESS_AMBIENT_DESTINATION;
     const explicitTimedOut = typeof timeout === "boolean" ? timeout : timeout?.timedOut === true;
@@ -1112,10 +1110,14 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
       return { status: "skipped", reason };
     }
     if (timeoutMessage !== undefined) {
-      // Direct local timer expiry is terminal: retain the same timeout
-      // reason in the ledger error/result reason, never a hop, quota hold,
-      // retry, or partial verdict publication.
-      await persistPi({ kind: "error", error: timeoutMessage, piAttempt: stamp });
+      // Direct local timer expiry is terminal: no hop, quota hold, retry, or
+      // partial verdict publication.
+      try {
+        await persistPi({ kind: "error", error: timeoutMessage, piAttempt: stamp });
+      } catch (persistErr) {
+        log(`pi timeout result save failed: ${errorMessage(persistErr)}`);
+        throw new EngineFailedError(timeoutMessage, false);
+      }
       throw new EngineFailedError(timeoutMessage, false);
     }
     const failedKind = hop.result?.kind ?? "provider-failure";

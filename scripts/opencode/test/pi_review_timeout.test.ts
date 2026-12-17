@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { createAssistantMessageEventStream, createProvider } from "@earendil-works/pi-ai";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { makeReviewApi } from "../src/forge_fake.ts";
+import { encodePiFinalRetryMarker } from "../src/pi_final_retry.ts";
 import { type PiJobSeams, piSessionToAdapterResult } from "../src/pi_jobs.ts";
 import {
   formatPiReviewTimeoutReason,
@@ -21,7 +22,7 @@ import { processEngineTick } from "../src/server.ts";
 import { makeConfig, makeFile, makeJob, makePR } from "./fixtures.ts";
 import { withEnv } from "./harness/env.ts";
 
-async function timeoutLoopback(kind: "turn" | "blank") {
+async function timeoutLoopback(kind: "turn" | "blank" | "stall") {
   let calls = 0;
   const api = {
     streamSimple(
@@ -56,7 +57,12 @@ async function timeoutLoopback(kind: "turn" | "blank") {
         stream.push({ type: "done", reason: "aborted", message: msg } as never);
         stream.end(msg as never);
       };
-      if (signal?.aborted) abort();
+      if (kind === "stall") {
+        // Only reached when an abort was missed before the prompt started;
+        // settle shortly so the regression fails instead of hanging.
+        const fallback = setTimeout(abort, 100);
+        signal?.addEventListener("abort", () => clearTimeout(fallback), { once: true });
+      } else if (signal?.aborted) abort();
       else signal?.addEventListener("abort", abort, { once: true });
       return stream;
     },
@@ -571,6 +577,131 @@ describe("pi review timeout", () => {
     } finally {
       await fixture2.cleanup();
       restore2();
+    }
+  });
+
+  test("caller abort during session creation is honored before the prompt starts", async () => {
+    const workdir = await mkdtemp(join(tmpdir(), "jumi-pi-timeout-"));
+    try {
+      const { runtime, model, calls } = await timeoutLoopback("stall");
+      const controller = new AbortController();
+      let armed = true;
+      const racingModel = new Proxy(model as object, {
+        get(target, prop, receiver) {
+          if (armed) {
+            armed = false;
+            controller.abort();
+          }
+          return Reflect.get(target, prop, receiver);
+        },
+      });
+      const result = await runPiReviewAttempt({
+        workdir,
+        prompt: "review",
+        store: changedStore(),
+        modelRuntime: runtime,
+        model: racingModel,
+        abortSignal: controller.signal,
+        routeName: "pi-timeout-route",
+        timeoutMs: 20,
+      });
+      expect(result.status).toBe("incomplete");
+      expect(result.reason).toBe("Incomplete review: aborted");
+      expect(result.timedOut).toBeUndefined();
+      expect(calls()).toBe(0);
+    } finally {
+      await rm(workdir, { recursive: true, force: true });
+    }
+  });
+
+  test("delayed final retry timeout keeps its stamp and settles failed", async () => {
+    const restore = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
+    const t0 = Date.now();
+    const fixture = await timeoutTickFixture({ forge: "github" });
+    try {
+      const leased = await fixture.store.lease("seed", 30_000, new Date(t0 - 60_000), ["review"]);
+      expect(leased).toBeDefined();
+      const marker = encodePiFinalRetryMarker({
+        phase: "pending",
+        count: 8,
+        firstFailAt: t0 - 5 * 60_000,
+        dueAt: t0 - 1_000,
+        latestAt: t0 + 60_000,
+        status: 503,
+        cause: "provider HTTP 503 Service Unavailable",
+      });
+      expect(await fixture.store.requeueInfra(leased!.id, "seed", 0, marker, new Date(t0 - 60_000), null)).toBe(true);
+      const tick = await processEngineTick(
+        fixture.store,
+        fixture.config,
+        fixture.api as unknown as ReviewApi,
+        "engine-1",
+        { ...fixture.extras, now: () => t0 },
+        (line) => fixture.logs.push(String(line))
+      );
+      expect(tick).toBe("processed");
+      const reason = formatPiReviewTimeoutReason(30);
+      const row = await fixture.store.get(leased!.id);
+      expect(row?.state).toBe("failed");
+      expect(row?.error).toBe(reason);
+      expect(row?.resultReason).toBe(reason);
+      expect(row?.harnessMode).toBe("pi");
+      expect(row?.piOutcome).toBe("provider-failure");
+      expect(row?.piProfile).toBe("pi-go-spark");
+      expect(row?.piTokensInput).toBe(3);
+      expect(row?.piTokensOutput).toBe(2);
+      expect(row?.resultMarkdown).toBeNull();
+      const statuses = fixture.api.callsTo("createCommitStatus");
+      expect(statuses.at(-1)?.args[3]).toMatchObject({ state: "failure", description: reason });
+      expect(fixture.api.callsTo("createPullReview")).toHaveLength(0);
+      expect(fixture.sessions()).toBe(1);
+      expect(fixture.calls()).toBe(1);
+    } finally {
+      await fixture.cleanup();
+      restore();
+    }
+  });
+
+  test("delayed final retry timeout racing cancellation settles cancelled without status", async () => {
+    const restore = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
+    const t0 = Date.now();
+    const fixture = await timeoutTickFixture({ forge: "github" });
+    try {
+      const leased = await fixture.store.lease("seed", 30_000, new Date(t0 - 60_000), ["review"]);
+      expect(leased).toBeDefined();
+      const marker = encodePiFinalRetryMarker({
+        phase: "pending",
+        count: 8,
+        firstFailAt: t0 - 5 * 60_000,
+        dueAt: t0 - 1_000,
+        latestAt: t0 + 60_000,
+        status: 503,
+        cause: "provider HTTP 503 Service Unavailable",
+      });
+      expect(await fixture.store.requeueInfra(leased!.id, "seed", 0, marker, new Date(t0 - 60_000), null)).toBe(true);
+      const originalDeps = fixture.extras.piSeams.sessionDepsFor!;
+      fixture.extras.piSeams.sessionDepsFor = async (route, sessionId) => {
+        await fixture.store.cancelQueuedForPull("kirmanak", "demo", 7);
+        return originalDeps(route, sessionId);
+      };
+      const tick = await processEngineTick(
+        fixture.store,
+        fixture.config,
+        fixture.api as unknown as ReviewApi,
+        "engine-1",
+        { ...fixture.extras, now: () => t0 },
+        (line) => fixture.logs.push(String(line))
+      );
+      expect(tick).toBe("processed");
+      const row = await fixture.store.get(leased!.id);
+      expect(row?.state).toBe("cancelled");
+      expect(row?.resultReason).toBeNull();
+      expect(fixture.api.callsTo("createCommitStatus")).toHaveLength(0);
+      expect(fixture.sessions()).toBe(1);
+      expect(fixture.calls()).toBe(1);
+    } finally {
+      await fixture.cleanup();
+      restore();
     }
   });
 

@@ -1271,7 +1271,7 @@ async function handoverFollowUp(
   }
 }
 
-async function publishAndCompleteJob(
+export async function publishAndCompleteJob(
   store: ReviewJobStore,
   api: ReviewApi,
   config: ServiceConfig,
