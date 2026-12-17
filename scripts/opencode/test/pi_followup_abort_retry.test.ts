@@ -7,6 +7,7 @@ import {
   isAbortRetryDelivery,
   recoverPiFollowupAbortsOnTick,
 } from "../src/pi_followup_abort_retry.ts";
+import { listDuePiFollowupAbortCandidates } from "../src/pi_followup_abort_store.ts";
 import { MemoryReviewJobStore, type ReviewJobRecord } from "../src/review_jobs.ts";
 
 const HEAD = "c662c56c662c56c662c56c662c56c662c56c66";
@@ -135,14 +136,15 @@ describe("abort text helpers", () => {
     expect(await store.listInflight(10)).toHaveLength(0);
   });
 
-  test("the ledger scan matches case-variant abort text like the Pg ILIKE scan", async () => {
+  test("the single candidate scan matches case-variant abort text like the Pg ILIKE scan", async () => {
     const store = new MemoryReviewJobStore();
     (store as unknown as { rows: ReviewJobRecord[] }).rows.push(
       baseFailedRow({ error: "pi worker failed: THE OPERATION WAS ABORTED." })
     );
-    const candidates = await store.listFollowupAbortCandidates(50);
+    const candidates = await listDuePiFollowupAbortCandidates(store, Date.now(), 50);
     expect(candidates).toHaveLength(1);
-    expect(isAbortRetryCandidateRow(candidates[0]!, policy())).toBe(true);
+    const row = await store.get(candidates[0]!.sourceJobId);
+    expect(isAbortRetryCandidateRow(row!, policy())).toBe(true);
   });
 });
 
@@ -370,8 +372,6 @@ describe("transient faults and exhaustion", () => {
     (flakyStore as unknown as Record<string, unknown>).listRowsForNumber = store.listRowsForNumber.bind(store);
     (flakyStore as unknown as Record<string, unknown>).listInflight = store.listInflight.bind(store);
     (flakyStore as unknown as Record<string, unknown>).isCancelRequested = store.isCancelRequested.bind(store);
-    (flakyStore as unknown as Record<string, unknown>).listFollowupAbortCandidates =
-      store.listFollowupAbortCandidates.bind(store);
     const first = await recoverPiFollowupAbortsOnTick({
       store: flakyStore as never,
       api: redForge(HEAD) as never,

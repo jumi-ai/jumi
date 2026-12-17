@@ -170,31 +170,6 @@ function recoveryRoot(store: object): object {
   return memoryRowsFor(store) ?? store;
 }
 
-/** Whether a failed abort row is already outside the candidate set in memory. */
-export function isPiFollowupAbortRecoveryExcludedMemory(
-  store: object,
-  row: { id: number; owner: string; repo: string; prNumber: number; headSha: string; delivery: string }
-): boolean {
-  const map = memoryRecoveries.get(recoveryRoot(store));
-  if (!map) return false;
-  const own = map.get(row.id);
-  if (own && (own.state === "started" || own.state === "retired" || own.state === "exhausted")) return true;
-  if (isAbortRetryDelivery(row.delivery)) return false;
-  const head = (row.headSha ?? "").trim().toLowerCase();
-  for (const recovery of map.values()) {
-    if (recovery.state !== "started" && recovery.state !== "retired" && recovery.state !== "exhausted") continue;
-    if (
-      recovery.owner.toLowerCase() === row.owner.toLowerCase() &&
-      recovery.repo.toLowerCase() === row.repo.toLowerCase() &&
-      recovery.prNumber === row.prNumber &&
-      recovery.headSha.trim().toLowerCase() === head
-    ) {
-      return true;
-    }
-  }
-  return false;
-}
-
 const memoryRecoveries = new WeakMap<object, Map<number, PiFollowupAbortRecovery>>();
 const memoryLocks = new WeakMap<object, Promise<void>>();
 

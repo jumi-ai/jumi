@@ -420,6 +420,147 @@ describe("aborted follow-up recovery persistence and pacing", () => {
     }
   });
 
+  test("pending CI under ci_gate wait none or optional pending checks defers without retiring", async () => {
+    const waitNone = new MemoryReviewJobStore();
+    seed(waitNone, failedRow({ id: 1 }));
+    const waitNoneForge = forge({
+      statuses: [{ context: "ci/build", state: "pending" }],
+      checkRuns: [],
+      repoFile: "ci_gate:\n  wait: none\n",
+    });
+    const noneResult = await tick(waitNone, waitNoneForge.api, NOW);
+    expect(noneResult.queued).toBe(0);
+    expect(noneResult.settled).toBe(0);
+    expect(noneResult.deferred).toBe(1);
+    expect((await readPiFollowupAbortRecovery(waitNone, 1))?.state).toBe("active");
+
+    const optional = new MemoryReviewJobStore();
+    seed(optional, failedRow({ id: 2 }));
+    const optionalForge = forge({
+      statuses: [
+        { context: "ci/required", state: "success" },
+        { context: "ci/optional", state: "pending" },
+      ],
+      checkRuns: [],
+    });
+    const optionalApi = {
+      ...optionalForge.api,
+      getBranch: async () => ({ enableStatusCheck: true, requiredContexts: ["ci/required"] }),
+    };
+    const optionalResult = await tick(optional, optionalApi, NOW);
+    expect(optionalResult.queued).toBe(0);
+    expect(optionalResult.settled).toBe(0);
+    expect(optionalResult.deferred).toBe(1);
+    expect((await readPiFollowupAbortRecovery(optional, 2))?.state).toBe("active");
+  });
+
+  test("404-shaped URLs on 403/429 defer with the limit delay instead of swallowing the failure", async () => {
+    const store = new MemoryReviewJobStore();
+    seed(store, failedRow({ id: 1 }));
+    const resetAt = NOW + 10 * MINUTE;
+    const rateLimited = forge({
+      getPR: async () => {
+        throw attachGithubRateLimitInfo(
+          new Error("GitHub API GET https://api.github.com/repos/o/r-404/pulls/1284 → 429: rate limit exceeded"),
+          githubRateLimitInfoFromParts({
+            status: 429,
+            headers: { reset: String(Math.floor(resetAt / 1000)), remaining: "0" },
+            body: "rate limit exceeded",
+            nowMs: NOW,
+          })
+        );
+      },
+    });
+    const first = await tick(store, rateLimited.api, NOW);
+    expect(first.deferred).toBe(1);
+    expect((await readPiFollowupAbortRecovery(store, 1))?.dueAtMs).toBe(resetAt);
+    expect(rateLimited.calls.getPR).toBe(1);
+    const early = await tick(store, rateLimited.api, resetAt - 1000);
+    expect(early.scanned).toBe(0);
+    expect(rateLimited.calls.getPR).toBe(1);
+
+    const settingsStore = new MemoryReviewJobStore();
+    seed(settingsStore, failedRow({ id: 2 }));
+    const denied = forge({ issue: { state: "open", labels: [{ name: "jumi" }] } });
+    const settingsApi = {
+      ...denied.api,
+      getRepoFile: async () => {
+        throw new Error("GitHub API GET https://api.github.com/repos/o/r-404/contents/.jumi.yml → 403: Forbidden");
+      },
+    };
+    const deniedResult = await tick(settingsStore, settingsApi, NOW);
+    expect(deniedResult.queued).toBe(0);
+    expect(deniedResult.deferred).toBe(1);
+    expect((await readPiFollowupAbortRecovery(settingsStore, 2))?.state).toBe("active");
+    expect(await settingsStore.listInflight(10)).toHaveLength(0);
+  });
+
+  test("a second abort exhausts outside the 50-row window and during starting/pre-start revalidation", async () => {
+    const windowStore = new MemoryReviewJobStore();
+    seed(windowStore, failedRow({ id: 100 }));
+    for (let i = 0; i < 49; i++) {
+      seed(windowStore, failedRow({ id: 200 + i, kind: "review", state: "succeeded", error: null }));
+    }
+    seed(windowStore, failedRow({ id: 300, delivery: "workflow-2" }));
+    const windowResult = await tick(windowStore, forge().api, NOW);
+    expect(windowResult.exhausted).toBe(1);
+    expect(windowResult.queued).toBe(0);
+    expect(await windowStore.sits.get("o", "r", 7)).toMatchObject({ reason: "terminal-result" });
+    expect(await windowStore.listInflight(10)).toHaveLength(0);
+
+    const startingStore = new MemoryReviewJobStore();
+    seed(startingStore, failedRow({ id: 100 }));
+    const red = forge();
+    const flaky = Object.create(startingStore) as MemoryReviewJobStore & {
+      enqueueIssue: typeof startingStore.enqueueIssue;
+    };
+    flaky.enqueueIssue = (async () => {
+      throw new Error("ledger blip");
+    }) as never;
+    (flaky as unknown as Record<string, unknown>).skipLatches = startingStore.skipLatches;
+    (flaky as unknown as Record<string, unknown>).sits = startingStore.sits;
+    (flaky as unknown as Record<string, unknown>).get = startingStore.get.bind(startingStore);
+    (flaky as unknown as Record<string, unknown>).listRowsForNumber =
+      startingStore.listRowsForNumber.bind(startingStore);
+    (flaky as unknown as Record<string, unknown>).listInflight = startingStore.listInflight.bind(startingStore);
+    (flaky as unknown as Record<string, unknown>).isCancelRequested =
+      startingStore.isCancelRequested.bind(startingStore);
+    (flaky as unknown as Record<string, unknown>).readIssueSkipLatch =
+      startingStore.readIssueSkipLatch.bind(startingStore);
+    (flaky as unknown as Record<string, unknown>).wakeCauses = startingStore.wakeCauses;
+    const started = await tick(flaky, red.api, NOW);
+    expect(started.deferred).toBe(1);
+    expect((await readPiFollowupAbortRecovery(startingStore, 100))?.state).toBe("starting");
+    seed(startingStore, failedRow({ id: 101, delivery: "workflow-2" }));
+    const readsBefore = red.calls.getPR;
+    const startingExhausted = await tick(startingStore, red.api, NOW + MINUTE);
+    expect(startingExhausted.queued).toBe(0);
+    expect(startingExhausted.exhausted).toBe(1);
+    expect((await readPiFollowupAbortRecovery(startingStore, 100))?.state).toBe("exhausted");
+    expect(await startingStore.sits.get("o", "r", 7)).toMatchObject({ reason: "terminal-result" });
+    expect(red.calls.getPR).toBe(readsBefore);
+    expect(await startingStore.listInflight(10)).toHaveLength(0);
+
+    const preStartStore = new MemoryReviewJobStore();
+    seed(preStartStore, failedRow({ id: 100 }));
+    let prReads = 0;
+    const base = forge();
+    const racingApi = {
+      ...base.api,
+      getPR: async () => {
+        prReads += 1;
+        if (prReads === 2) seed(preStartStore, failedRow({ id: 101, delivery: "workflow-2" }));
+        return openPr();
+      },
+    };
+    const preStart = await tick(preStartStore, racingApi, NOW);
+    expect(preStart.queued).toBe(0);
+    expect(preStart.exhausted).toBe(1);
+    expect((await readPiFollowupAbortRecovery(preStartStore, 100))?.state).toBe("exhausted");
+    expect(await preStartStore.sits.get("o", "r", 7)).toMatchObject({ reason: "terminal-result" });
+    expect(await preStartStore.listInflight(10)).toHaveLength(0);
+  });
+
   test("failed writes reread and retry only the missing effect, and a possible start is never refilled", async () => {
     const store = new MemoryReviewJobStore();
     seed(store, failedRow());

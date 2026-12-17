@@ -17,6 +17,7 @@
 import {
   type AbortRetryGateDeps,
   checkPiFollowupAbortGates,
+  classifyAbortSiblings,
   isSameIssueOrPr,
   type LivePr,
 } from "./pi_followup_abort_eligibility.ts";
@@ -68,7 +69,6 @@ export interface AbortRetryTickDeps {
     | "enqueueIssue"
     | "readIssueSkipLatch"
   > & {
-    listFollowupAbortCandidates?: (limit: number) => Promise<ReviewJobRecord[]>;
     sql?: import("./sql_client.ts").SqlClient;
     rows?: ReviewJobRecord[];
     wakeCauses?: {
@@ -559,6 +559,32 @@ async function retireRecoveryRecord(
   return "pending";
 }
 
+async function exhaustRecoveryWithSit(
+  deps: AbortRetryTickDeps,
+  record: PiFollowupAbortRecovery,
+  reason: string,
+  issueNumber: number,
+  nowMs: number,
+  logger: (message: string) => void,
+  result: AbortRetryTickResult
+): Promise<void> {
+  const sitIssue = issueNumber > 0 ? issueNumber : record.prNumber;
+  logger(`pi-abort-retry exhausted ${record.owner}/${record.repo}#${record.prNumber}: ${reason}`);
+  await retireRecoveryRecord(deps.store, record, reason, "exhausted", nowMs, logger, result);
+  const sitOk = await ensureExhaustedSit(
+    deps.store.sits,
+    deps.store,
+    record.owner,
+    record.repo,
+    sitIssue,
+    record.prNumber,
+    logger
+  );
+  if (!sitOk) {
+    recordSitPending(deps.store, record.owner, record.repo, sitIssue, record.prNumber, reason, nowMs);
+  }
+}
+
 async function deferRecoveryRecord(
   store: AbortRetryTickDeps["store"],
   record: PiFollowupAbortRecovery,
@@ -771,7 +797,7 @@ async function processDuePendingEffects(
   return true;
 }
 
-type StartingRevalidation = "ok" | "retire" | "defer";
+type StartingRevalidation = "ok" | "retire" | "exhaust" | "defer";
 
 async function revalidateStartingSource(
   deps: AbortRetryTickDeps,
@@ -803,31 +829,9 @@ async function revalidateStartingSource(
     return "defer";
   }
   const head = (fresh.headSha ?? "").trim().toLowerCase();
-  for (const sib of siblings) {
-    if (sib.id === fresh.id) continue;
-    if ((sib.headSha ?? "").trim().toLowerCase() !== head) continue;
-    if (sib.cancelRequested) return "retire";
-    if (sib.kind === "conflict") continue;
-    if (sib.kind !== "follow-up") continue;
-    if (isAbortRetryDelivery(sib.delivery)) {
-      if (
-        sib.state === "queued" ||
-        sib.state === "leased" ||
-        sib.state === "succeeded" ||
-        sib.state === "skipped" ||
-        sib.state === "failed"
-      ) {
-        return "retire";
-      }
-      continue;
-    }
-    if (sib.id < fresh.id) continue;
-    if (sib.state === "queued" || sib.state === "leased" || sib.state === "succeeded" || sib.state === "skipped") {
-      return "retire";
-    }
-    if (sib.state === "cancelled") return "retire";
-    if (sib.state === "failed" && !isAbortFailureText(sib.error)) return "retire";
-  }
+  const siblingScan = classifyAbortSiblings(fresh, head, siblings);
+  if (siblingScan.action === "exhaust") return "exhaust";
+  if (siblingScan.action === "retire") return "retire";
   try {
     const inflight = await deps.store.listInflight(200);
     const competing = inflight.some(
@@ -913,6 +917,19 @@ async function processStartingCandidate(
     await retireRecoveryRecord(deps.store, recovery, "source superseded or reset", "retired", nowMs, log, result);
     return;
   }
+  if (startingCheck === "exhaust") {
+    const issueNumber = fresh.issueNumber && fresh.issueNumber > 0 ? fresh.issueNumber : fresh.prNumber;
+    await exhaustRecoveryWithSit(
+      deps,
+      recovery,
+      `aborted twice on ${(fresh.headSha ?? "").trim().slice(0, 8)}`,
+      issueNumber,
+      nowMs,
+      log,
+      result
+    );
+    return;
+  }
   if (startingCheck === "defer") {
     const next = { ...recovery, dueAtMs: nextPiFollowupAbortWriteRetryMs(nowMs, 1), updatedAtMs: nowMs };
     try {
@@ -979,7 +996,8 @@ async function processStartingCandidate(
   }
 }
 
-type PreStartRevalidation = { status: "ok" } | { status: "retire" } | { status: "defer"; retryDelayMs?: number };
+type PreStartRevalidation =
+  { status: "ok" } | { status: "retire" } | { status: "exhaust" } | { status: "defer"; retryDelayMs?: number };
 
 async function revalidateBeforeStart(
   deps: AbortRetryTickDeps,
@@ -1047,26 +1065,9 @@ async function revalidateBeforeStart(
     log(`pi-abort-retry pre-start sibling read failed row ${fresh.id}: ${errorMessage(err)}`);
     return { status: "defer" };
   }
-  for (const sib of siblings) {
-    if (sib.id === latest.id) continue;
-    if ((sib.headSha ?? "").trim().toLowerCase() !== head) continue;
-    if (sib.cancelRequested) return { status: "retire" };
-    if (sib.kind === "conflict") continue;
-    if (sib.kind !== "follow-up") continue;
-    if (isAbortRetryDelivery(sib.delivery)) {
-      if (sib.state === "queued" || sib.state === "leased" || sib.state === "succeeded" || sib.state === "failed") {
-        return { status: "retire" };
-      }
-      if (sib.state === "skipped") return { status: "retire" };
-      continue;
-    }
-    if (sib.id < latest.id) continue;
-    if (sib.state === "queued" || sib.state === "leased" || sib.state === "succeeded" || sib.state === "skipped") {
-      return { status: "retire" };
-    }
-    if (sib.state === "cancelled") return { status: "retire" };
-    if (sib.state === "failed" && !isAbortFailureText(sib.error)) return { status: "retire" };
-  }
+  const siblingScan = classifyAbortSiblings(latest, head, siblings);
+  if (siblingScan.action === "exhaust") return { status: "exhaust" };
+  if (siblingScan.action === "retire") return { status: "retire" };
   // A normal wake that raced the gate supersedes the recovery; other live
   // work defers instead of starting a second worker.
   try {
@@ -1236,6 +1237,23 @@ async function processRegularCandidate(
       record,
       "cancelled or head changed before start",
       "retired",
+      nowMs,
+      log,
+      result
+    );
+    return;
+  }
+  if (revalidation.status === "exhaust") {
+    log(`pi-abort-retry pre-start revalidation exhausted row ${row.id}`);
+    const issueNumber =
+      typeof row.issueNumber === "number" && Number.isFinite(row.issueNumber) && row.issueNumber > 0
+        ? row.issueNumber
+        : row.prNumber;
+    await exhaustRecoveryWithSit(
+      deps,
+      record,
+      `aborted twice on ${(row.headSha ?? "").trim().slice(0, 8)}`,
+      issueNumber,
       nowMs,
       log,
       result
@@ -1486,27 +1504,11 @@ async function runRecovery(
       dueAtMs: nowMs,
     }));
   } else {
-    const shaped = deps.store as {
-      rows?: unknown;
-      sql?: unknown;
-      listFollowupAbortCandidates?: (limit: number) => Promise<ReviewJobRecord[]>;
-    };
-    const scan = shaped.listFollowupAbortCandidates;
-    if (!Array.isArray(shaped.rows) && !shaped.sql && typeof scan === "function") {
-      try {
-        const rows = await scan.call(deps.store, limit);
-        candidates = rows.map((row) => ({ sourceJobId: row.id, untracked: true, dueAtMs: nowMs }));
-      } catch (err) {
-        log(`pi-abort-retry candidate scan failed: ${errorMessage(err)}`);
-        return result;
-      }
-    } else {
-      try {
-        candidates = await listDuePiFollowupAbortCandidates(deps.store, nowMs, limit);
-      } catch (err) {
-        log(`pi-abort-retry candidate scan failed: ${errorMessage(err)}`);
-        return result;
-      }
+    try {
+      candidates = await listDuePiFollowupAbortCandidates(deps.store, nowMs, limit);
+    } catch (err) {
+      log(`pi-abort-retry candidate scan failed: ${errorMessage(err)}`);
+      return result;
     }
   }
   candidates = candidates.filter((candidate) => !sourceRetryDelayed(deps.store, candidate.sourceJobId, nowMs));

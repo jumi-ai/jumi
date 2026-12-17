@@ -100,11 +100,6 @@ function sameSha(a: string, b: string): boolean {
   return a.trim().toLowerCase() === b.trim().toLowerCase();
 }
 
-function isAmbiguousNotFound(err: unknown): boolean {
-  const text = errorMessage(err).toLowerCase();
-  return text.includes("404") || text.includes("not found");
-}
-
 /** One matcher for every same-issue-or-PR gate in this file. */
 export function isSameIssueOrPr(
   entry: { issueNumber: number | null; prNumber: number },
@@ -112,6 +107,55 @@ export function isSameIssueOrPr(
   prNumber: number
 ): boolean {
   return entry.issueNumber === issueNumber || entry.prNumber === prNumber;
+}
+
+type AbortSiblingScan = { action: "ok" } | { action: "retire"; reason: string } | { action: "exhaust"; reason: string };
+
+/**
+ * One classifier for same-head sibling rows shared by the live gate and the
+ * starting/pre-start revalidations. Any other failed abort follow-up on the
+ * head is the second abort and exhausts; a cancellation, a superseding
+ * ordinary follow-up or an existing recovery row retires; older ordinary
+ * rows and clean conflict rows are history.
+ */
+export function classifyAbortSiblings(
+  fresh: Pick<ReviewJobRecord, "id">,
+  headSha: string,
+  siblings: readonly ReviewJobRecord[]
+): AbortSiblingScan {
+  for (const sib of siblings) {
+    if (sib.id === fresh.id) continue;
+    if (!sameSha(sib.headSha ?? "", headSha)) continue;
+    if (sib.cancelRequested) return { action: "retire", reason: `sibling row ${sib.id} cancelled` };
+    if (sib.kind === "conflict") continue;
+    if (sib.kind !== "follow-up") continue;
+    if (sib.state === "failed" && isAbortFailureText(sib.error)) {
+      return { action: "exhaust", reason: `aborted twice on ${headSha.slice(0, 8)}` };
+    }
+    if (isAbortRetryDelivery(sib.delivery)) {
+      if (
+        sib.state === "queued" ||
+        sib.state === "leased" ||
+        sib.state === "succeeded" ||
+        sib.state === "skipped" ||
+        sib.state === "failed"
+      ) {
+        return { action: "retire", reason: `recovery row ${sib.id} already ${sib.state}` };
+      }
+      continue;
+    }
+    if (sib.id < fresh.id) continue;
+    if (sib.state === "queued" || sib.state === "leased" || sib.state === "succeeded" || sib.state === "skipped") {
+      return { action: "retire", reason: `superseded by ordinary follow-up row ${sib.id}` };
+    }
+    if (sib.state === "cancelled") {
+      return { action: "retire", reason: `superseded by cancelled follow-up row ${sib.id}` };
+    }
+    if (sib.state === "failed") {
+      return { action: "retire", reason: `superseded by follow-up row ${sib.id}` };
+    }
+  }
+  return { action: "ok" };
 }
 
 function mergedAtPresent(value: unknown): boolean {
@@ -356,8 +400,8 @@ async function resolvePickupPolicy(
         }
         return value as { found: boolean; content?: string };
       } catch (err) {
-        if (isAmbiguousNotFound(err)) return { found: false };
-        if (!isForgeNotFound(err)) lookupFailure ??= err;
+        if (isForgeNotFound(err)) return { found: false };
+        lookupFailure ??= err;
         throw err;
       }
     },
@@ -370,8 +414,8 @@ async function resolvePickupPolicy(
               if (!isRecord(info)) throw new Error("repository detail malformed");
               return info as { default_branch?: string };
             } catch (err) {
-              if (isAmbiguousNotFound(err)) return {};
-              if (!isForgeNotFound(err)) lookupFailure ??= err;
+              if (isForgeNotFound(err)) return {};
+              lookupFailure ??= err;
               throw err;
             }
           }
@@ -459,52 +503,14 @@ export async function checkPiFollowupAbortGates(deps: AbortRetryGateDeps): Promi
     log(`pi-abort-retry sibling read failed row ${fresh.id}: ${errorMessage(err)}`);
     return deferWithError("pi-abort-retry sibling lookup failed", err, nowMs);
   }
-  const abortFailures = siblings.filter(
-    (sib) =>
-      sib.kind === "follow-up" &&
-      sib.state === "failed" &&
-      isAbortFailureText(sib.error) &&
-      sameSha(sib.headSha ?? "", headSha)
-  );
-  if (abortFailures.length >= 2) {
-    return { action: "exhausted", reason: `aborted twice on ${headSha.slice(0, 8)}` };
-  }
   if (isAbortRetryDelivery(fresh.delivery)) {
-    // The recovery itself aborted: the source plus this row are the two
-    // failures above, but a lone recovery row (source pruned) still exhausts.
-    const others = abortFailures.filter((sib) => sib.id !== fresh.id);
-    if (others.length >= 1) return { action: "exhausted", reason: `aborted twice on ${headSha.slice(0, 8)}` };
+    // The recovery itself aborted; a lone recovery row (source pruned) still
+    // exhausts and never starts a third attempt.
     return { action: "exhausted", reason: `recovery aborted on ${headSha.slice(0, 8)}` };
   }
-  const sourceId = fresh.id;
-  for (const sib of siblings) {
-    if (sib.id === fresh.id) continue;
-    if (!sameSha(sib.headSha ?? "", headSha)) continue;
-    if (sib.cancelRequested) return settle(`sibling row ${sib.id} cancelled`);
-    if (sib.kind === "conflict") continue;
-    if (sib.kind !== "follow-up") continue;
-    if (isAbortRetryDelivery(sib.delivery)) {
-      if (sib.state === "queued" || sib.state === "leased") {
-        return settle(`recovery row ${sib.id} already ${sib.state}`);
-      }
-      if (sib.state === "succeeded" || sib.state === "skipped" || sib.state === "failed") {
-        return settle(`recovery row ${sib.id} already ${sib.state}`);
-      }
-      continue;
-    }
-    // An ordinary follow-up older than the failed source is history: it never
-    // supersedes the abort recovery. A later one owns the head now.
-    if (sib.id < sourceId) continue;
-    if (sib.state === "queued" || sib.state === "leased" || sib.state === "succeeded" || sib.state === "skipped") {
-      return settle(`superseded by ordinary follow-up row ${sib.id}`);
-    }
-    if (sib.state === "cancelled") {
-      return settle(`superseded by cancelled follow-up row ${sib.id}`);
-    }
-    if (sib.state === "failed" && !isAbortFailureText(sib.error)) {
-      return settle(`superseded by follow-up row ${sib.id}`);
-    }
-  }
+  const siblingScan = classifyAbortSiblings(fresh, headSha, siblings);
+  if (siblingScan.action === "exhaust") return { action: "exhausted", reason: siblingScan.reason };
+  if (siblingScan.action === "retire") return settle(siblingScan.reason);
   // Competing live work for the same issue defers: zero starts while another
   // worker row is queued or leased.
   try {
@@ -528,7 +534,7 @@ export async function checkPiFollowupAbortGates(deps: AbortRetryGateDeps): Promi
   try {
     rawPr = await api.getPR(owner, repo, prNumber);
   } catch (err) {
-    if (isAmbiguousNotFound(err)) return defer("pi-abort-retry PR lookup ambiguous");
+    if (isForgeNotFound(err)) return defer("pi-abort-retry PR lookup ambiguous");
     log(`pi-abort-retry PR read failed row ${fresh.id}: ${errorMessage(err)}`);
     return deferWithError("pi-abort-retry PR lookup failed", err, nowMs);
   }
@@ -582,7 +588,7 @@ export async function checkPiFollowupAbortGates(deps: AbortRetryGateDeps): Promi
   try {
     rawIssue = await api.getIssue(owner, repo, workingIssue);
   } catch (err) {
-    if (isAmbiguousNotFound(err)) return defer("pi-abort-retry issue lookup ambiguous");
+    if (isForgeNotFound(err)) return defer("pi-abort-retry issue lookup ambiguous");
     log(`pi-abort-retry issue read failed row ${fresh.id}: ${errorMessage(err)}`);
     return deferWithError("pi-abort-retry issue lookup failed", err, nowMs);
   }
@@ -656,14 +662,20 @@ export async function checkPiFollowupAbortGates(deps: AbortRetryGateDeps): Promi
         log: () => undefined,
       });
     } catch (err) {
-      if (isAmbiguousNotFound(err)) return defer("pi-abort-retry CI lookup ambiguous");
+      if (isForgeNotFound(err)) return defer("pi-abort-retry CI lookup ambiguous");
       log(`pi-abort-retry CI read failed row ${fresh.id}: ${errorMessage(err)}`);
       return deferWithError("pi-abort-retry CI lookup failed", err, nowMs);
     }
     if (evidence.failures()) return defer("pi-abort-retry CI lookup failed");
     if (inspection.lookupFailed) return defer("pi-abort-retry CI lookup failed");
     if (inspection.empty) return defer("pi-abort-retry CI empty");
-    if (inspection.pending) return defer("CI still pending");
+    if (
+      inspection.pending ||
+      inspection.pendingOptional.length > 0 ||
+      (inspection.checks ?? []).some((check) => check.conclusion === "pending")
+    ) {
+      return defer("CI still pending");
+    }
     const nonJumi = (inspection.checks ?? []).filter((check) => !isJumiReviewContext(check.name));
     if (inspection.failed.length === 0) {
       if (nonJumi.length === 0) return defer("pi-abort-retry CI empty");
@@ -679,7 +691,7 @@ export async function checkPiFollowupAbortGates(deps: AbortRetryGateDeps): Promi
       pickupLabel: pickupPolicy.pickupLabel,
     };
   } catch (err) {
-    if (isAmbiguousNotFound(err)) return defer("pi-abort-retry CI lookup ambiguous");
+    if (isForgeNotFound(err)) return defer("pi-abort-retry CI lookup ambiguous");
     log(`pi-abort-retry CI read failed row ${fresh.id}: ${errorMessage(err)}`);
     return deferWithError("pi-abort-retry CI lookup failed", err, nowMs);
   }
