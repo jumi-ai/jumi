@@ -181,58 +181,6 @@ async function readGithubLiveBehind(opts: {
 }
 
 /**
- * GitHub live ancestry for push/tick drains (issue #1226): when the forge
- * exposes tip+compare, only behind heads stay ready; stale merge-state
- * never decides. Unknown ancestry fails closed (no job); the tick keeps
- * the admit-next obligation via `unknown`. Without the capability the
- * ready list passes through unchanged (today's push behavior).
- */
-export async function filterPushReadyByLiveAncestry(opts: {
-  api: unknown;
-  owner: string;
-  repo: string;
-  branch: string;
-  ready: Pull[];
-  gitea: boolean;
-  reviewLast: boolean;
-  log?: (message: string) => void;
-}): Promise<{ ready: Pull[]; unknown: boolean }> {
-  const { api, owner, repo, branch, gitea, reviewLast, log } = opts;
-  if (gitea || reviewLast || !hasGithubLiveBehindCapability(api) || opts.ready.length === 0) {
-    return { ready: opts.ready, unknown: false };
-  }
-  const tip = await readLiveTip({
-    api,
-    owner,
-    repo,
-    baseBranch: branch,
-    label: "push",
-    ...(log ? { log } : {}),
-  });
-  if ("unknown" in tip) return { ready: [], unknown: true };
-  let unknown = false;
-  const filtered: Pull[] = [];
-  for (const pr of opts.ready) {
-    const compared = await compareLiveBehind({
-      api,
-      owner,
-      repo,
-      liveTip: tip.tip,
-      headSha: pr.head.sha,
-      label: "push",
-      ...(log ? { log } : {}),
-    });
-    if ("unknown" in compared) {
-      unknown = true;
-      continue;
-    }
-    if (compared.behind > 0) filtered.push(pr);
-    else log?.(`strict refresh #${pr.number} already current; skipping push wake`);
-  }
-  return { ready: filtered, unknown };
-}
-
-/**
  * Worker recheck live ancestry for GitHub (issue #1226): stale base.sha
  * and merge-state strings never decide. Returns a skip reason, or null
  * to proceed. Without the capability, returns null (today's gate).

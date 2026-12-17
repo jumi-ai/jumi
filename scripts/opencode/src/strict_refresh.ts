@@ -4,7 +4,6 @@ import type { Pull } from "./ports.ts";
 import type { StrictFollowUpLedger, StrictPendingFollowUp, StrictReviewGreen } from "./strict_refresh_ancestry.ts";
 import {
   checkRecheckLiveBehind,
-  filterPushReadyByLiveAncestry,
   hasGithubLiveBehindCapability,
   isReviewReadyForStrictRefresh,
   isStrictRefreshBehind,
@@ -173,6 +172,36 @@ function strictRefreshIssueNumber(pr: Pull, owner: string, repo: string, botUser
 }
 
 /**
+ * Record the durable admit-next obligation for a strict-refresh target.
+ * `held` means a slot already owns the target, so the deferral is covered;
+ * `failed` means the target or store is missing or the write failed and
+ * GitHub webhook callers must report failure for redelivery.
+ */
+export async function recordStrictDeferral(
+  slots: StrictRefreshSlotStore | undefined,
+  owner: string,
+  repo: string,
+  target: string,
+  nowMs: number,
+  log?: (message: string) => void
+): Promise<"recorded" | "held" | "failed"> {
+  const baseBranch = (target ?? "").trim();
+  if (!baseBranch || !slots) return "failed";
+  try {
+    if (await slots.ensureAdmitNextDue(owner, repo, baseBranch, nowMs)) return "recorded";
+  } catch (err) {
+    log?.(`strict refresh defer failed: ${errorMessage(err)}`);
+    return "failed";
+  }
+  try {
+    const held = await slots.getSlot(owner, repo, baseBranch);
+    return held ? "held" : "failed";
+  } catch {
+    return "failed";
+  }
+}
+
+/**
  * Strict-refresh wakes for a branch push (any target branch, not only the
  * default). At most one merge-only job is admitted per repository and target
  * branch: the oldest ready candidate (see `collectReadyStrictCandidates`).
@@ -302,24 +331,11 @@ export async function shouldEnqueueStrictRefreshOnPush(
     log,
   });
   // Review-last: already-current heads earn a turn (no write when current).
-  let ready = gitea && !reviewLastEff ? await keepGiteaBehind(api, collected.ready, owner, repo, log) : collected.ready;
-  // GitHub live ancestry on push/tick drains (issue #1226). The live scan
+  const ready =
+    gitea && !reviewLastEff ? await keepGiteaBehind(api, collected.ready, owner, repo, log) : collected.ready;
+  // GitHub live ancestry on push/tick drains (issue #1226): the live scan
   // already skipped current heads and recorded temporary blockers.
-  let pushAncestryUnknown = collected.unknown === true;
-  if (!collected.liveHandled) {
-    const liveFiltered = await filterPushReadyByLiveAncestry({
-      api,
-      owner,
-      repo,
-      branch,
-      ready,
-      gitea,
-      reviewLast: reviewLastEff,
-      ...(log ? { log } : {}),
-    });
-    ready = liveFiltered.ready;
-    pushAncestryUnknown = liveFiltered.unknown;
-  }
+  const pushAncestryUnknown = collected.unknown === true;
   const effectiveBase = collected.liveTip || pushedBase;
   const deferReason = collected.deferredReason ?? (pushAncestryUnknown ? "compare unreadable" : undefined);
   if (ready.length === 0) {
@@ -1494,19 +1510,13 @@ export async function shouldEnqueueStrictRefreshOnReviewGreen(opts: {
     const target = (baseBranch || opts.defaultBranch || "").trim();
     if (!target) return { job: null, deferred: false, deferFailure: true, deferReason: "base branch unknown" };
     if (!opts.slots) return { job: null, deferred: false, deferFailure: true, deferReason: "slot store missing" };
-    try {
-      const recorded = await opts.slots.ensureAdmitNextDue(owner, repo, target, now);
-      if (recorded) {
-        log?.(`strict refresh review-green wake deferred for ${owner}/${repo}#${target} (tick retries)`);
-        return { job: null, deferred: true };
-      }
-      const held = await opts.slots.getSlot(owner, repo, target).catch(() => undefined);
-      if (held) return { job: null, deferred: false };
-      return { job: null, deferred: false, deferFailure: true, deferReason: "admit-next recording failed" };
-    } catch (err) {
-      log?.(`strict refresh review-green defer failed: ${errorMessage(err)}`);
-      return { job: null, deferred: false, deferFailure: true, deferReason: errorMessage(err) };
+    const recorded = await recordStrictDeferral(opts.slots, owner, repo, target, now, log);
+    if (recorded === "recorded") {
+      log?.(`strict refresh review-green wake deferred for ${owner}/${repo}#${target} (tick retries)`);
+      return { job: null, deferred: true };
     }
+    if (recorded === "held") return { job: null, deferred: false };
+    return { job: null, deferred: false, deferFailure: true, deferReason: "admit-next recording failed" };
   };
   let fresh: Pull;
   try {
@@ -1782,15 +1792,8 @@ export async function enqueueStrictRefreshForGreenReview(opts: {
         // Fall through to the branchless failure below.
       }
     }
-    if (branch && opts.slots) {
-      try {
-        const recorded = await opts.slots.ensureAdmitNextDue(owner, repo, branch, now);
-        if (recorded) return { outcome: "deferred" };
-        const held = await opts.slots.getSlot(owner, repo, branch).catch(() => undefined);
-        if (held) return { outcome: "deferred" };
-      } catch {
-        // Fall through to the failure below.
-      }
+    if ((await recordStrictDeferral(opts.slots, owner, repo, branch, now, log)) !== "failed") {
+      return { outcome: "deferred" };
     }
     return { outcome: gitea ? "deferred" : "failed", reason: "open-pull lookup failed" };
   }
@@ -1820,19 +1823,9 @@ export async function enqueueStrictRefreshForGreenReview(opts: {
     }
     if (!defaultBranch || !cloneUrl) {
       const target = (baseBranch || defaultBranch || "").trim();
-      let recorded = false;
-      if (target && opts.slots) {
-        try {
-          recorded = await opts.slots.ensureAdmitNextDue(owner, repo, target, now);
-          if (!recorded) {
-            const held = await opts.slots.getSlot(owner, repo, target).catch(() => undefined);
-            if (held) return { outcome: "deferred" };
-          }
-        } catch (err) {
-          log?.(`strict refresh review-green defer failed: ${errorMessage(err)}`);
-        }
+      if ((await recordStrictDeferral(opts.slots, owner, repo, target, now, log)) !== "failed") {
+        return { outcome: "deferred" };
       }
-      if (recorded) return { outcome: "deferred" };
       if (gitea) continue;
       log?.(`strict refresh review-green repo info unreadable for ${owner}/${repo}; reporting failure`);
       return { outcome: "failed", reason: repoReadFailed ? "repo lookup failed" : "repo info unreadable" };

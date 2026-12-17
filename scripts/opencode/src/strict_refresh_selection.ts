@@ -314,7 +314,6 @@ export interface StrictReadyCollection {
   ready: Pull[];
   deferredReason?: string;
   unknown?: boolean;
-  liveHandled?: boolean;
   liveTip?: string;
   currentPrNumbers?: number[];
 }
@@ -332,9 +331,9 @@ export interface StrictReadyCollection {
  * mergeable) but GitHub's list carries none, so GitHub hydrates each
  * inspected candidate with getPR in order. With live target ancestry
  * available, a current GitHub head is skipped and the scan continues to the
- * oldest eligible armed head with `behind_by > 0`; temporary blockers and
- * read failures are reported as `deferredReason` instead of being treated as
- * a conclusive empty scan.
+ * oldest eligible armed head with `behind_by > 0`; the scan still classifies
+ * every candidate after that head so a newer current slot holder and later
+ * temporary blockers or read failures are reported instead of hidden.
  */
 export async function collectReadyStrictCandidates(opts: {
   pulls: Pull[];
@@ -452,7 +451,6 @@ export async function collectReadyStrictCandidates(opts: {
       if (readiness !== "ready") {
         if (readiness === "unknown" || readiness === "followup-unknown") {
           defer(readiness === "unknown" ? "review status unreadable" : "follow-up lookup failed", true);
-          break;
         }
         continue;
       }
@@ -491,19 +489,17 @@ export async function collectReadyStrictCandidates(opts: {
       });
       if ("unknown" in compared) {
         defer(compared.reason, true);
-        break;
+        continue;
       }
       if (compared.behind <= 0) {
         currentPrNumbers.push(candidate.number);
         log?.(`strict refresh #${candidate.number} already current; skipping merge-only wake`);
         continue;
       }
-      ready.push(candidate);
-      break;
+      if (ready.length === 0) ready.push(candidate);
     }
     return {
       ready,
-      liveHandled: true,
       ...(deferredReason ? { deferredReason } : {}),
       ...(unknown ? { unknown: true } : {}),
       ...(liveTip ? { liveTip } : {}),

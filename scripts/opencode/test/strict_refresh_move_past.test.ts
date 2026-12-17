@@ -217,6 +217,43 @@ describe("GitHub strict refresh moves past current heads (#1375)", () => {
     expect(queued[0]?.strictBaseSha).toBe("base-tip");
   });
 
+  test("a current newer holder hands the slot to the older behind head on review success", async () => {
+    const slots = new MemoryStrictRefreshSlotStore();
+    await slots.tryAdmit({
+      owner: "o",
+      repo: "r",
+      baseBranch: "main",
+      prNumber: 1371,
+      headSha: "head-1371",
+      baseSha: "base-tip",
+      admittedAtMs: 1_000,
+      updatedAtMs: 1_000,
+    });
+    const { api } = liveGithub({
+      pulls: replayPulls(),
+      behind: behindMap({ "head-1363": 2, "head-1371": 0 }),
+    });
+    const queued: IssueJob[] = [];
+    const outcome = await enqueueStrictRefreshForGreenReview({
+      rawBody: statusPayload("head-1363"),
+      delivery: "d1",
+      api: api as never,
+      policy,
+      slots,
+      log: () => undefined,
+      nowMs: 2_000,
+      enqueue: async (job) => {
+        queued.push(job);
+        return { queued: true, key: `strict:${job.prNumber}` };
+      },
+    });
+    expect(outcome.outcome).toBe("queued");
+    expect(queued).toHaveLength(1);
+    expect(queued[0]?.prNumber).toBe(1363);
+    expect(queued[0]?.strictBaseSha).toBe("base-tip");
+    expect((await slots.getSlot("o", "r", "main"))?.prNumber).toBe(1363);
+  });
+
   test("push skips the older current PR and admits the oldest behind head", async () => {
     const slots = new MemoryStrictRefreshSlotStore();
     const { api } = liveGithub({ pulls: replayPulls(), behind: replayBehind });

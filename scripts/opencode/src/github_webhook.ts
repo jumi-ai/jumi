@@ -831,6 +831,7 @@ export async function handleGithubWebhookEvent(
               isStrictRefreshBehind,
               encodeStrictRefreshWait,
               STRICT_REFRESH_WAIT_FALLBACK_MS,
+              recordStrictDeferral,
             } = await import("./strict_refresh.ts");
             const [strictOwner, strictRepo] = payload.repository.full_name.split("/");
             if (strictOwner && strictRepo) {
@@ -886,19 +887,15 @@ export async function handleGithubWebhookEvent(
                 });
                 if (!strictJob && strictOutcome.deferred) {
                   const target = fullPr.base?.ref?.trim() || (payload.repository.default_branch ?? "").trim();
-                  let recorded = false;
-                  if (target && strictSlots) {
-                    try {
-                      recorded = await strictSlots.ensureAdmitNextDue(strictOwner, strictRepo, target, Date.now());
-                      if (!recorded) {
-                        const held = await strictSlots.getSlot(strictOwner, strictRepo, target).catch(() => undefined);
-                        if (held) recorded = true;
-                      }
-                    } catch (err) {
-                      logger(`strict refresh defer failed: ${errorMessage(err)}`);
-                    }
-                  }
-                  if (!recorded) {
+                  const recorded = await recordStrictDeferral(
+                    strictSlots,
+                    strictOwner,
+                    strictRepo,
+                    target,
+                    Date.now(),
+                    logger
+                  );
+                  if (recorded === "failed") {
                     logger(
                       `strict refresh defer unrecorded for ${strictOwner}/${strictRepo}#${payload.pull_request.number} (${strictOutcome.reason ?? "unknown"})`
                     );
