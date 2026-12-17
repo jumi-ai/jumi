@@ -303,7 +303,8 @@ describePg("strict refresh keeps queued ordinary follow-ups on postgres (#1370)"
     expect(logs.some((message) => message.includes(`queued ${OWNER}/${REPO}#${PR}`))).toBe(true);
 
     const rows = await jobRows();
-    expect(rows.find((row) => row.jobKey === bareKey)?.state).toBe("queued");
+    expect(rows.find((row) => row.delivery === "bare-completion")?.state).toBe("queued");
+    expect(rows.find((row) => row.delivery === "hold-release")?.state).toBe("cancelled");
     const strictRow = rows.find((row) => row.jobKey === `follow-up:${OWNER}/${REPO}#${PR}:${HEAD}:${BASE}`);
     expect(strictRow?.state).toBe("queued");
     expect(strictRow?.payload).toMatchObject({ strictRefresh: true, mergeOnly: true, strictBaseSha: BASE });
