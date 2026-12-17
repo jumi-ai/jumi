@@ -591,7 +591,7 @@ describe("aborted follow-up recovery persistence and pacing", () => {
     failEnqueue = false;
     const retried = await tick(flaky, redForge.api, NOW + MINUTE);
     expect(retried.queued).toBe(1);
-    expect(redForge.calls.getPR).toBe(2);
+    expect(redForge.calls.getPR).toBe(3);
     expect(await store.listInflight(10)).toHaveLength(1);
 
     // Ambiguous enqueue that committed after throwing still yields one job.
@@ -688,6 +688,145 @@ describe("aborted follow-up recovery persistence and pacing", () => {
     const third = await tick(store, api.api, NOW + 3000);
     expect(third.queued).toBe(0);
     expect(api.calls.getPR).toBe(prReadsBefore);
+  });
+
+  test("an owned repo-mutex exhaustion sit is retried durably until the holder releases", async () => {
+    const store = new MemoryReviewJobStore();
+    seed(store, failedRow({ id: 1 }));
+    seed(store, failedRow({ id: 2 }));
+    seed(store, {
+      ...failedRow({ id: 3, state: "queued", error: null, delivery: "review-1", issueNumber: 1284 }),
+      kind: "review",
+    } as ReviewJobRecord);
+    await store.sits.remember("o", "r", 7, "repo-mutex");
+    const exhausted = await tick(store, forge().api, NOW);
+    expect(exhausted.exhausted).toBe(1);
+    expect(await store.sits.get("o", "r", 7)).toMatchObject({ reason: "repo-mutex" });
+    const rec = await readPiFollowupAbortRecovery(store, 1);
+    expect(rec?.state).toBe("exhausted");
+    expect(rec?.sitPending).toBe(true);
+    expect(rec?.dueAtMs).toBe(NOW + MINUTE);
+
+    const stillHeld = await tick(store, forge().api, NOW + MINUTE);
+    expect(stillHeld.exhausted).toBe(0);
+    expect(await store.sits.get("o", "r", 7)).toMatchObject({ reason: "repo-mutex" });
+    expect((await readPiFollowupAbortRecovery(store, 1))?.dueAtMs).toBe(NOW + 2 * MINUTE);
+
+    const rows = (store as unknown as { rows: ReviewJobRecord[] }).rows;
+    rows.find((row) => row.id === 3)!.state = "succeeded";
+    const repaired = await tick(store, forge().api, NOW + 2 * MINUTE);
+    expect(repaired.queued).toBe(0);
+    expect(await store.sits.get("o", "r", 7)).toMatchObject({ reason: "terminal-result" });
+    expect((await readPiFollowupAbortRecovery(store, 1))?.sitPending).toBe(false);
+  });
+
+  test("a later abort on a superseded or started head still exhausts visibly", async () => {
+    const supersededStore = new MemoryReviewJobStore();
+    seed(supersededStore, failedRow({ id: 100 }));
+    seed(supersededStore, failedRow({ id: 110, state: "succeeded", error: null, delivery: "workflow-2" }));
+    const supersededForge = forge();
+    const retired = await tick(supersededStore, supersededForge.api, NOW);
+    expect(retired.queued).toBe(0);
+    expect(supersededForge.calls.getPR).toBe(0);
+    expect((await readPiFollowupAbortRecovery(supersededStore, 100))?.state).toBe("retired");
+    const supersededRows = (supersededStore as unknown as { rows: ReviewJobRecord[] }).rows;
+    const later = supersededRows.find((row) => row.id === 110)!;
+    later.state = "failed";
+    later.error = "pi worker failed: The operation was aborted.";
+    const retryForge = forge();
+    const exhausted = await tick(supersededStore, retryForge.api, NOW + 2 * MINUTE);
+    expect(exhausted.exhausted).toBe(1);
+    expect(exhausted.queued).toBe(0);
+    expect(retryForge.calls.getPR).toBe(0);
+    expect((await readPiFollowupAbortRecovery(supersededStore, 110))?.state).toBe("exhausted");
+    expect(await supersededStore.sits.get("o", "r", 7)).toMatchObject({ reason: "terminal-result" });
+
+    const startedStore = new MemoryReviewJobStore();
+    seed(startedStore, failedRow({ id: 100 }));
+    const started = await tick(startedStore, forge().api, NOW);
+    expect(started.queued).toBe(1);
+    expect((await readPiFollowupAbortRecovery(startedStore, 100))?.state).toBe("started");
+    seed(startedStore, failedRow({ id: 110, delivery: "workflow-2" }));
+    const startedForge = forge();
+    const exhaustedAgain = await tick(startedStore, startedForge.api, NOW + 2 * MINUTE);
+    expect(exhaustedAgain.exhausted).toBe(1);
+    expect(exhaustedAgain.queued).toBe(0);
+    expect(startedForge.calls.getPR).toBe(0);
+    expect(await startedStore.sits.get("o", "r", 7)).toMatchObject({ reason: "terminal-result" });
+  });
+
+  test("starting retry revalidates the live head and pickup label before enqueueing", async () => {
+    const makeFlaky = (store: MemoryReviewJobStore) => {
+      let fail = true;
+      const flaky = Object.create(store) as MemoryReviewJobStore & { enqueueIssue: typeof store.enqueueIssue };
+      flaky.enqueueIssue = (async (job: IssueJob) => {
+        if (fail) throw new Error("ledger blip");
+        return store.enqueueIssue(job);
+      }) as never;
+      const copy = flaky as unknown as Record<string, unknown>;
+      copy.skipLatches = store.skipLatches;
+      copy.sits = store.sits;
+      copy.get = store.get.bind(store);
+      copy.listRowsForNumber = store.listRowsForNumber.bind(store);
+      copy.listInflight = store.listInflight.bind(store);
+      copy.isCancelRequested = store.isCancelRequested.bind(store);
+      copy.readIssueSkipLatch = store.readIssueSkipLatch.bind(store);
+      copy.wakeCauses = store.wakeCauses;
+      return {
+        flaky,
+        release: () => {
+          fail = false;
+        },
+      };
+    };
+
+    const movedStore = new MemoryReviewJobStore();
+    seed(movedStore, failedRow());
+    const movedFlaky = makeFlaky(movedStore);
+    await tick(movedFlaky.flaky, forge().api, NOW);
+    expect((await readPiFollowupAbortRecovery(movedStore, 100))?.state).toBe("starting");
+    movedFlaky.release();
+    const movedForge = forge({
+      pr: { head: { sha: "d".repeat(40), ref: "jumi/issue-7-work", repo: { full_name: "o/r" } } },
+    });
+    const moved = await tick(movedFlaky.flaky, movedForge.api, NOW + MINUTE);
+    expect(moved.queued).toBe(0);
+    expect(moved.settled).toBe(1);
+    expect(await movedStore.listInflight(10)).toHaveLength(0);
+    expect((await readPiFollowupAbortRecovery(movedStore, 100))?.state).toBe("retired");
+
+    const unlabeledStore = new MemoryReviewJobStore();
+    seed(unlabeledStore, failedRow());
+    const unlabeledFlaky = makeFlaky(unlabeledStore);
+    await tick(unlabeledFlaky.flaky, forge().api, NOW);
+    unlabeledFlaky.release();
+    const unlabeledForge = forge({ issue: { state: "open", labels: [] } });
+    const unlabeled = await tick(unlabeledFlaky.flaky, unlabeledForge.api, NOW + MINUTE);
+    expect(unlabeled.queued).toBe(0);
+    expect(unlabeled.settled).toBe(1);
+    expect(await unlabeledStore.listInflight(10)).toHaveLength(0);
+    expect((await readPiFollowupAbortRecovery(unlabeledStore, 100))?.state).toBe("retired");
+
+    const errorStore = new MemoryReviewJobStore();
+    seed(errorStore, failedRow());
+    const errorFlaky = makeFlaky(errorStore);
+    await tick(errorFlaky.flaky, forge().api, NOW);
+    errorFlaky.release();
+    const failingForge = forge({
+      getPR: async () => {
+        throw new Error("GitHub API GET /pulls/1284 → 500: oops");
+      },
+    });
+    const errored = await tick(errorFlaky.flaky, failingForge.api, NOW + MINUTE);
+    expect(errored.queued).toBe(0);
+    expect(errored.deferred).toBe(1);
+    expect(await errorStore.listInflight(10)).toHaveLength(0);
+    const rec = await readPiFollowupAbortRecovery(errorStore, 100);
+    expect(rec?.state).toBe("starting");
+    expect(rec?.dueAtMs).toBe(NOW + 2 * MINUTE);
+    const recovered = await tick(errorFlaky.flaky, forge().api, NOW + 2 * MINUTE);
+    expect(recovered.queued).toBe(1);
+    expect(await errorStore.listInflight(10)).toHaveLength(1);
   });
 
   test("tick result shape and helpers keep the public surface", async () => {

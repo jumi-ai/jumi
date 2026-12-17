@@ -40,9 +40,13 @@ CREATE TABLE IF NOT EXISTS ${PI_FOLLOWUP_ABORT_RECOVERY_TABLE} (
   recovery_job_key TEXT,
   retired_reason TEXT,
   retired_at_ms BIGINT,
+  head_settled BOOLEAN NOT NULL DEFAULT FALSE,
+  sit_pending BOOLEAN NOT NULL DEFAULT FALSE,
   created_at_ms BIGINT NOT NULL DEFAULT 0,
   updated_at_ms BIGINT NOT NULL DEFAULT 0
 );
+ALTER TABLE ${PI_FOLLOWUP_ABORT_RECOVERY_TABLE} ADD COLUMN IF NOT EXISTS head_settled BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE ${PI_FOLLOWUP_ABORT_RECOVERY_TABLE} ADD COLUMN IF NOT EXISTS sit_pending BOOLEAN NOT NULL DEFAULT FALSE;
 CREATE INDEX IF NOT EXISTS pi_followup_abort_recoveries_due
   ON ${PI_FOLLOWUP_ABORT_RECOVERY_TABLE} (state, due_at_ms, source_job_id);
 CREATE INDEX IF NOT EXISTS ${PI_FOLLOWUP_ABORT_RECOVERY_TABLE}_head
@@ -70,6 +74,10 @@ export interface PiFollowupAbortRecovery {
   recoveryJobKey: string | null;
   retiredReason: string | null;
   retiredAtMs: number | null;
+  /** This head reached a terminal outcome; later unmatched abort sources stay out. */
+  headSettled: boolean;
+  /** Exhaustion persisted but its visible terminal-result sit still needs repair. */
+  sitPending: boolean;
   createdAtMs: number;
   updatedAtMs: number;
 }
@@ -156,6 +164,16 @@ function strOrNull(value: unknown): string | null {
   return typeof value === "string" ? value : null;
 }
 
+function bool(value: unknown): boolean {
+  if (typeof value === "boolean") return value;
+  if (typeof value === "number") return value !== 0;
+  if (typeof value === "string") {
+    const text = value.trim().toLowerCase();
+    return text === "true" || text === "t" || text === "1";
+  }
+  return false;
+}
+
 function sqlFor(store: object): SqlClient | undefined {
   const sql = (store as { sql?: SqlClient }).sql;
   return sql && typeof sql.unsafe === "function" ? sql : undefined;
@@ -238,6 +256,8 @@ function mapRecoveryRow(row: Record<string, unknown>): PiFollowupAbortRecovery {
     recoveryJobKey: strOrNull(row.recovery_job_key),
     retiredReason: strOrNull(row.retired_reason),
     retiredAtMs: numOrNull(row.retired_at_ms),
+    headSettled: bool(row.head_settled),
+    sitPending: bool(row.sit_pending),
     createdAtMs: num(row.created_at_ms),
     updatedAtMs: num(row.updated_at_ms),
   };
@@ -245,7 +265,8 @@ function mapRecoveryRow(row: Record<string, unknown>): PiFollowupAbortRecovery {
 
 const RECOVERY_COLUMNS = `source_job_id, owner, repo, pr_number, head_sha, error, source_error,
   issue_number, state, due_at_ms, deferrals, checks, claim_token, claimed_at_ms,
-  recovery_delivery, recovery_job_key, retired_reason, retired_at_ms, created_at_ms, updated_at_ms`;
+  recovery_delivery, recovery_job_key, retired_reason, retired_at_ms, head_settled, sit_pending,
+  created_at_ms, updated_at_ms`;
 
 export async function readPiFollowupAbortRecovery(
   store: object,
@@ -318,6 +339,8 @@ export async function schedulePiFollowupAbortRecoveryRetry(
         recoveryJobKey: null,
         retiredReason: null,
         retiredAtMs: null,
+        headSettled: false,
+        sitPending: false,
         createdAtMs: nowMs,
         updatedAtMs: nowMs,
       });
@@ -396,6 +419,8 @@ export async function claimPiFollowupAbortRecovery(
           recoveryJobKey: null,
           retiredReason: null,
           retiredAtMs: null,
+          headSettled: false,
+          sitPending: false,
           createdAtMs: nowMs,
           updatedAtMs: nowMs,
         };
@@ -479,7 +504,8 @@ export async function writePiFollowupAbortRecovery(
     await sql.unsafe(
       `UPDATE ${PI_FOLLOWUP_ABORT_RECOVERY_TABLE} SET state = $2, due_at_ms = $3, deferrals = $4,
            issue_number = $5, claim_token = $6, claimed_at_ms = $7, recovery_delivery = $8,
-           recovery_job_key = $9, retired_reason = $10, retired_at_ms = $11, updated_at_ms = $12
+           recovery_job_key = $9, retired_reason = $10, retired_at_ms = $11, updated_at_ms = $12,
+           head_settled = $15, sit_pending = $16
        WHERE source_job_id = $1 AND state = $13 AND checks = $14
        RETURNING source_job_id`,
       [
@@ -497,6 +523,8 @@ export async function writePiFollowupAbortRecovery(
         next.updatedAtMs,
         expected.state,
         expected.checks,
+        next.headSettled,
+        next.sitPending,
       ]
     )
   );
@@ -553,6 +581,39 @@ export async function findAbortedPiFollowupRecoveryJob(store: object): Promise<n
 }
 
 /**
+ * Exhausted recoveries whose visible terminal-result sit still needs writing.
+ * Ledger-only repair retried at the persisted due time across restarts.
+ */
+export async function listDuePiFollowupAbortSitRepairs(
+  store: object,
+  nowMs: number,
+  limit?: number
+): Promise<PiFollowupAbortRecovery[]> {
+  const cap = cappedCandidateLimit(limit);
+  const sql = sqlFor(store);
+  if (!sql) {
+    const rows: PiFollowupAbortRecovery[] = [];
+    for (const recovery of memoryMapFor(store).values()) {
+      if (recovery.state !== "exhausted" || !recovery.sitPending) continue;
+      if (recovery.dueAtMs > nowMs) continue;
+      rows.push({ ...recovery });
+    }
+    return rows.sort((a, b) => a.dueAtMs - b.dueAtMs || a.sourceJobId - b.sourceJobId).slice(0, cap);
+  }
+  await ensurePiFollowupAbortRecoveryTable(sql);
+  const rows = asRows<Record<string, unknown>>(
+    await sql.unsafe(
+      `SELECT ${RECOVERY_COLUMNS} FROM ${PI_FOLLOWUP_ABORT_RECOVERY_TABLE}
+       WHERE state = 'exhausted' AND sit_pending = TRUE AND due_at_ms <= $1
+       ORDER BY due_at_ms ASC, source_job_id ASC
+       LIMIT $2`,
+      [nowMs, cap]
+    )
+  );
+  return rows.map(mapRecoveryRow);
+}
+
+/**
  * Due recovery work, filtered and ordered before the 50-candidate cap:
  * persisted active/claimed/starting sources due now plus untracked eligible
  * failed Pi abort rows (immediate first check). Retired, started, exhausted,
@@ -573,7 +634,7 @@ export async function listDuePiFollowupAbortCandidates(
     const candidates: Array<PiFollowupAbortCandidate & { stale: boolean }> = [];
     const settledHeads = new Set<string>();
     for (const recovery of map.values()) {
-      if (recovery.state === "started" || recovery.state === "retired" || recovery.state === "exhausted") {
+      if (recovery.state === "exhausted" || (recovery.state === "retired" && recovery.headSettled)) {
         settledHeads.add(
           `${recovery.owner.toLowerCase()}/${recovery.repo.toLowerCase()}#${recovery.prNumber}:${recovery.headSha.toLowerCase()}`
         );
@@ -653,7 +714,10 @@ export async function listDuePiFollowupAbortCandidates(
                  AND same_head.repo = r.repo
                  AND same_head.pr_number = r.pr_number
                  AND LOWER(same_head.head_sha) = LOWER(r.head_sha)
-                 AND same_head.state IN ('started', 'retired', 'exhausted')
+                 AND (
+                   same_head.state = 'exhausted'
+                   OR (same_head.state = 'retired' AND same_head.head_settled = TRUE)
+                 )
              )
            )
        ) due

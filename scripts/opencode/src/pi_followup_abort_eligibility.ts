@@ -30,7 +30,7 @@ export type AbortRetryGate =
       defaultBranch?: string;
       pickupLabel?: string;
     }
-  | { action: "settle"; reason: string }
+  | { action: "settle"; reason: string; headSettled?: boolean }
   | { action: "defer"; reason: string; retryDelayMs?: number }
   | { action: "exhausted"; reason: string };
 
@@ -109,7 +109,8 @@ export function isSameIssueOrPr(
   return entry.issueNumber === issueNumber || entry.prNumber === prNumber;
 }
 
-type AbortSiblingScan = { action: "ok" } | { action: "retire"; reason: string } | { action: "exhaust"; reason: string };
+type AbortSiblingScan =
+  { action: "ok" } | { action: "retire"; reason: string; headSettled: boolean } | { action: "exhaust"; reason: string };
 
 /**
  * One classifier for same-head sibling rows shared by the live gate and the
@@ -126,7 +127,7 @@ export function classifyAbortSiblings(
   for (const sib of siblings) {
     if (sib.id === fresh.id) continue;
     if (!sameSha(sib.headSha ?? "", headSha)) continue;
-    if (sib.cancelRequested) return { action: "retire", reason: `sibling row ${sib.id} cancelled` };
+    if (sib.cancelRequested) return { action: "retire", reason: `sibling row ${sib.id} cancelled`, headSettled: true };
     if (sib.kind === "conflict") continue;
     if (sib.kind !== "follow-up") continue;
     if (sib.state === "failed" && isAbortFailureText(sib.error)) {
@@ -140,19 +141,19 @@ export function classifyAbortSiblings(
         sib.state === "skipped" ||
         sib.state === "failed"
       ) {
-        return { action: "retire", reason: `recovery row ${sib.id} already ${sib.state}` };
+        return { action: "retire", reason: `recovery row ${sib.id} already ${sib.state}`, headSettled: false };
       }
       continue;
     }
     if (sib.id < fresh.id) continue;
     if (sib.state === "queued" || sib.state === "leased" || sib.state === "succeeded" || sib.state === "skipped") {
-      return { action: "retire", reason: `superseded by ordinary follow-up row ${sib.id}` };
+      return { action: "retire", reason: `superseded by ordinary follow-up row ${sib.id}`, headSettled: false };
     }
     if (sib.state === "cancelled") {
-      return { action: "retire", reason: `superseded by cancelled follow-up row ${sib.id}` };
+      return { action: "retire", reason: `superseded by cancelled follow-up row ${sib.id}`, headSettled: true };
     }
     if (sib.state === "failed") {
-      return { action: "retire", reason: `superseded by follow-up row ${sib.id}` };
+      return { action: "retire", reason: `superseded by follow-up row ${sib.id}`, headSettled: true };
     }
   }
   return { action: "ok" };
@@ -162,7 +163,11 @@ function mergedAtPresent(value: unknown): boolean {
   return (typeof value === "string" && value.trim() !== "") || (typeof value === "number" && Number.isFinite(value));
 }
 
-function deferWithError(reason: string, err: unknown, nowMs: number): AbortRetryGate {
+function deferWithError(
+  reason: string,
+  err: unknown,
+  nowMs: number
+): { action: "defer"; reason: string; retryDelayMs?: number } {
   const retryDelayMs = piFollowupAbortRateLimitDelayMs(err, nowMs);
   return { action: "defer", reason, ...(retryDelayMs !== undefined ? { retryDelayMs } : {}) };
 }
@@ -358,7 +363,7 @@ async function resolvePickupPolicy(
   log: (message: string) => void
 ): Promise<
   | { ok: true; pickupLabel: string; load?: RepoSettingsLoad; defaultBranch: string }
-  | { ok: false; gate: AbortRetryGate }
+  | { ok: false; gate: { action: "defer"; reason: string; retryDelayMs?: number } }
 > {
   const baseLabel = trimmed(policy.pickupLabel) || "jumi";
   const baseRef = isRecord(pr.base) ? trimmed(pr.base.ref) : "";
@@ -439,6 +444,147 @@ async function resolvePickupPolicy(
   return { ok: true, pickupLabel, load, defaultBranch: branch };
 }
 
+export interface LiveAbortEligibilityInput {
+  api: AbortRetryGateApi;
+  owner: string;
+  repo: string;
+  prNumber: number;
+  headSha: string;
+  rowIssueNumber: number;
+  policy: AbortRetryGateDeps["policy"];
+  nowMs: number;
+  logger?: (message: string) => void;
+  rowId?: number;
+}
+
+export type LiveAbortEligibility =
+  | {
+      action: "ok";
+      pr: LivePr;
+      workingIssue: number;
+      liveHeadSha: string;
+      defaultBranch: string;
+      pickupLabel: string;
+      load?: RepoSettingsLoad | undefined;
+    }
+  | { action: "settle"; reason: string; headSettled?: boolean }
+  | { action: "defer"; reason: string; retryDelayMs?: number };
+
+/**
+ * Shared live GitHub PR/issue eligibility check: open same-repository managed
+ * PR on the saved head with the working issue open and labeled with the
+ * effective pickup label. Closure, merge, head change and lost pickup retire;
+ * pending or partial/returned/thrown lookups defer.
+ */
+export async function checkLiveAbortEligibility(input: LiveAbortEligibilityInput): Promise<LiveAbortEligibility> {
+  const { api, owner, repo, prNumber, headSha, rowIssueNumber, policy, nowMs } = input;
+  const log = input.logger ?? (() => undefined);
+  const rowId = input.rowId ?? 0;
+  const defer = (reason: string): LiveAbortEligibility => ({ action: "defer", reason });
+  const settle = (reason: string): LiveAbortEligibility => ({ action: "settle", reason, headSettled: true });
+  if (!owner || !repo || !prNumber || !headSha) return defer("pi-abort-retry missing required values");
+  // Live PR detail (GitHub): state/merged/draft/title/user/head/body.
+  let rawPr: unknown;
+  try {
+    rawPr = await api.getPR(owner, repo, prNumber);
+  } catch (err) {
+    if (isForgeNotFound(err)) return defer("pi-abort-retry PR lookup ambiguous");
+    log(`pi-abort-retry PR read failed row ${rowId}: ${errorMessage(err)}`);
+    return deferWithError("pi-abort-retry PR lookup failed", err, nowMs);
+  }
+  if (!isRecord(rawPr)) return defer("pi-abort-retry PR detail missing");
+  const pr = rawPr as LivePr;
+  const state = trimmed(pr.state).toLowerCase();
+  if (!state) return defer("pi-abort-retry PR state missing");
+  if (state === "closed") return settle("PR is closed");
+  if (state !== "open") return defer(`pi-abort-retry PR state unreadable (${state})`);
+  if (pr.merged === true || mergedAtPresent(pr.merged_at)) return settle("PR is merged");
+  const mergedKnown = typeof pr.merged === "boolean" || pr.merged_at === null || typeof pr.merged_at === "string";
+  if (!mergedKnown) return defer("pi-abort-retry PR merged missing");
+  if (pr.draft === true) return settle("PR is draft");
+  if (typeof pr.title !== "string" || !pr.title.trim()) return defer("pi-abort-retry PR title missing");
+  if (isWipOrDraft({ title: pr.title, draft: false })) return settle("PR is WIP");
+  if (typeof pr.draft !== "boolean") return defer("pi-abort-retry PR draft missing");
+  if (!isRecord(pr.head)) return defer("pi-abort-retry head missing");
+  const liveHead = trimmed(pr.head.sha);
+  if (!liveHead) return defer("pi-abort-retry head missing");
+  if (!sameSha(liveHead, headSha)) return settle(`PR head changed from ${headSha}`);
+  const headRepo = isRecord(pr.head.repo) ? pr.head.repo : undefined;
+  const headRepoName = trimmed(headRepo?.full_name);
+  if (!headRepoName) return defer("pi-abort-retry head repo missing");
+  if (headRepoName.toLowerCase() !== `${owner.toLowerCase()}/${repo.toLowerCase()}`) {
+    return settle("fork pull request");
+  }
+  if (!trimmed(pr.head.ref)) return defer("pi-abort-retry head ref missing");
+  if (!Object.hasOwn(pr, "body") || (pr.body !== null && typeof pr.body !== "string")) {
+    return defer("pi-abort-retry PR body missing");
+  }
+  if (!isRecord(pr.user) || typeof pr.user.login !== "string" || !pr.user.login.trim()) {
+    return defer("pi-abort-retry PR author missing");
+  }
+  // Working-issue fallback: the PR branch/body names the closer, else the
+  // row's issue. Missing after both fallbacks defers.
+  let workingIssue = rowIssueNumber;
+  try {
+    const parsed = extractWorkingIssueNumber(pr as never);
+    if (typeof parsed === "number" && Number.isFinite(parsed) && parsed > 0) workingIssue = parsed;
+  } catch {
+    // Fallback keeps the row's issue; a thrown parse never settles.
+  }
+  if (!Number.isFinite(workingIssue) || workingIssue <= 0) return defer("pi-abort-retry working issue missing");
+  const baseRef = isRecord(pr.base) ? trimmed(pr.base.ref) : "";
+  const pickupPolicy = await resolvePickupPolicy(api, owner, repo, pr, policy, nowMs, log);
+  if (!pickupPolicy.ok) return pickupPolicy.gate;
+  // Issue detail: open and labeled with the effective GitHub pickup label.
+  // Assignment alone never counts on GitHub.
+  let rawIssue: unknown;
+  try {
+    rawIssue = await api.getIssue(owner, repo, workingIssue);
+  } catch (err) {
+    if (isForgeNotFound(err)) return defer("pi-abort-retry issue lookup ambiguous");
+    log(`pi-abort-retry issue read failed row ${rowId}: ${errorMessage(err)}`);
+    return deferWithError("pi-abort-retry issue lookup failed", err, nowMs);
+  }
+  if (!isRecord(rawIssue)) return defer("pi-abort-retry issue detail missing");
+  const issueState = trimmed(rawIssue.state).toLowerCase();
+  if (!issueState) return defer("pi-abort-retry issue state missing");
+  if (issueState === "closed") return settle("issue is closed");
+  if (issueState !== "open") return defer(`pi-abort-retry issue state unreadable (${issueState})`);
+  const picked = pickupFromLabels(rawIssue.labels, {
+    pickupLabel: pickupPolicy.pickupLabel,
+    ...(policy.isPickedUp ? { isPickedUp: policy.isPickedUp } : {}),
+  });
+  if (picked === "unknown") return defer("pi-abort-retry issue pickup missing");
+  if (picked === "partial") return defer("pi-abort-retry issue labels partial");
+  if (picked === "no") return settle("not labeled pickup label");
+  // Ordinary admission: the author can push and the PR is in scope. Lookup
+  // failures defer; denials settle without a start.
+  try {
+    const canPush = await pullAuthorCanPush(api as never, owner, repo, pr as never);
+    if (!canPush) return settle("pull author cannot push");
+  } catch (err) {
+    log(`pi-abort-retry permission read failed row ${rowId}: ${errorMessage(err)}`);
+    return deferWithError("pi-abort-retry permission lookup failed", err, nowMs);
+  }
+  try {
+    if (!isInScopeJumiPR(pr as never, owner, repo, policy.botUsername)) {
+      return settle("not an in-scope jumi pull request");
+    }
+  } catch (err) {
+    log(`pi-abort-retry scope read failed row ${rowId}: ${errorMessage(err)}`);
+    return deferWithError("pi-abort-retry scope lookup failed", err, nowMs);
+  }
+  return {
+    action: "ok",
+    pr,
+    workingIssue,
+    liveHeadSha: liveHead,
+    defaultBranch: pickupPolicy.defaultBranch || baseRef,
+    pickupLabel: pickupPolicy.pickupLabel,
+    ...(pickupPolicy.load ? { load: pickupPolicy.load } : {}),
+  };
+}
+
 /**
  * Gate one failed abort row before spending a worker slot. Only live GitHub
  * reads decide: closure/merge/head-change, lost eligibility, green or fully
@@ -450,7 +596,11 @@ export async function checkPiFollowupAbortGates(deps: AbortRetryGateDeps): Promi
   const { store, api, row, policy, nowMs } = deps;
   const log = deps.logger ?? (() => undefined);
   const defer = (reason: string): AbortRetryGate => ({ action: "defer", reason });
-  const settle = (reason: string): AbortRetryGate => ({ action: "settle", reason });
+  const settle = (reason: string, headSettled = true): AbortRetryGate => ({
+    action: "settle",
+    reason,
+    ...(headSettled ? {} : { headSettled: false }),
+  });
 
   let fresh: ReviewJobRecord | undefined;
   try {
@@ -510,7 +660,7 @@ export async function checkPiFollowupAbortGates(deps: AbortRetryGateDeps): Promi
   }
   const siblingScan = classifyAbortSiblings(fresh, headSha, siblings);
   if (siblingScan.action === "exhaust") return { action: "exhausted", reason: siblingScan.reason };
-  if (siblingScan.action === "retire") return settle(siblingScan.reason);
+  if (siblingScan.action === "retire") return settle(siblingScan.reason, siblingScan.headSettled);
   // Competing live work for the same issue defers: zero starts while another
   // worker row is queued or leased.
   try {
@@ -529,100 +679,20 @@ export async function checkPiFollowupAbortGates(deps: AbortRetryGateDeps): Promi
     log(`pi-abort-retry inflight read failed row ${fresh.id}: ${errorMessage(err)}`);
     return deferWithError("pi-abort-retry inflight lookup failed", err, nowMs);
   }
-  // Live PR detail (GitHub): state/merged/draft/title/user/head/body.
-  let rawPr: unknown;
-  try {
-    rawPr = await api.getPR(owner, repo, prNumber);
-  } catch (err) {
-    if (isForgeNotFound(err)) return defer("pi-abort-retry PR lookup ambiguous");
-    log(`pi-abort-retry PR read failed row ${fresh.id}: ${errorMessage(err)}`);
-    return deferWithError("pi-abort-retry PR lookup failed", err, nowMs);
-  }
-  if (!isRecord(rawPr)) return defer("pi-abort-retry PR detail missing");
-  const pr = rawPr as LivePr;
-  const state = trimmed(pr.state).toLowerCase();
-  if (!state) return defer("pi-abort-retry PR state missing");
-  if (state === "closed") return settle("PR is closed");
-  if (state !== "open") return defer(`pi-abort-retry PR state unreadable (${state})`);
-  if (pr.merged === true || mergedAtPresent(pr.merged_at)) return settle("PR is merged");
-  const mergedKnown = typeof pr.merged === "boolean" || pr.merged_at === null || typeof pr.merged_at === "string";
-  if (!mergedKnown) return defer("pi-abort-retry PR merged missing");
-  if (pr.draft === true) return settle("PR is draft");
-  if (typeof pr.title !== "string" || !pr.title.trim()) return defer("pi-abort-retry PR title missing");
-  if (isWipOrDraft({ title: pr.title, draft: false })) return settle("PR is WIP");
-  if (typeof pr.draft !== "boolean") return defer("pi-abort-retry PR draft missing");
-  if (!isRecord(pr.head)) return defer("pi-abort-retry head missing");
-  const liveHead = trimmed(pr.head.sha);
-  if (!liveHead) return defer("pi-abort-retry head missing");
-  if (!sameSha(liveHead, headSha)) return settle(`PR head changed from ${headSha}`);
-  const headRepo = isRecord(pr.head.repo) ? pr.head.repo : undefined;
-  const headRepoName = trimmed(headRepo?.full_name);
-  if (!headRepoName) return defer("pi-abort-retry head repo missing");
-  if (headRepoName.toLowerCase() !== `${owner.toLowerCase()}/${repo.toLowerCase()}`) {
-    return settle("fork pull request");
-  }
-  if (!trimmed(pr.head.ref)) return defer("pi-abort-retry head ref missing");
-  if (!Object.hasOwn(pr, "body") || (pr.body !== null && typeof pr.body !== "string")) {
-    return defer("pi-abort-retry PR body missing");
-  }
-  if (!isRecord(pr.user) || typeof pr.user.login !== "string" || !pr.user.login.trim()) {
-    return defer("pi-abort-retry PR author missing");
-  }
-  // Working-issue fallback: the PR branch/body names the closer, else the
-  // row's issue. Missing after both fallbacks defers.
-  let workingIssue = rowIssueNumber;
-  try {
-    const parsed = extractWorkingIssueNumber(pr as never);
-    if (typeof parsed === "number" && Number.isFinite(parsed) && parsed > 0) workingIssue = parsed;
-  } catch {
-    // Fallback keeps the row's issue; a thrown parse never settles.
-  }
-  if (!Number.isFinite(workingIssue) || workingIssue <= 0) return defer("pi-abort-retry working issue missing");
-
-  const pickupPolicy = await resolvePickupPolicy(api, owner, repo, pr, policy, nowMs, log);
-  if (!pickupPolicy.ok) return pickupPolicy.gate;
-
-  // Issue detail: open and labeled with the effective GitHub pickup label.
-  // Assignment alone never counts on GitHub.
-  let rawIssue: unknown;
-  try {
-    rawIssue = await api.getIssue(owner, repo, workingIssue);
-  } catch (err) {
-    if (isForgeNotFound(err)) return defer("pi-abort-retry issue lookup ambiguous");
-    log(`pi-abort-retry issue read failed row ${fresh.id}: ${errorMessage(err)}`);
-    return deferWithError("pi-abort-retry issue lookup failed", err, nowMs);
-  }
-  if (!isRecord(rawIssue)) return defer("pi-abort-retry issue detail missing");
-  const issueState = trimmed(rawIssue.state).toLowerCase();
-  if (!issueState) return defer("pi-abort-retry issue state missing");
-  if (issueState === "closed") return settle("issue is closed");
-  if (issueState !== "open") return defer(`pi-abort-retry issue state unreadable (${issueState})`);
-  const picked = pickupFromLabels(rawIssue.labels, {
-    pickupLabel: pickupPolicy.pickupLabel,
-    ...(policy.isPickedUp ? { isPickedUp: policy.isPickedUp } : {}),
+  const live = await checkLiveAbortEligibility({
+    api,
+    owner,
+    repo,
+    prNumber,
+    headSha,
+    rowIssueNumber,
+    policy,
+    nowMs,
+    logger: log,
+    rowId: fresh.id,
   });
-  if (picked === "unknown") return defer("pi-abort-retry issue pickup missing");
-  if (picked === "partial") return defer("pi-abort-retry issue labels partial");
-  if (picked === "no") return settle("not labeled pickup label");
-
-  // Ordinary admission: the author can push and the PR is in scope. Lookup
-  // failures defer; denials settle without a start.
-  try {
-    const canPush = await pullAuthorCanPush(api as never, owner, repo, pr as never);
-    if (!canPush) return settle("pull author cannot push");
-  } catch (err) {
-    log(`pi-abort-retry permission read failed row ${fresh.id}: ${errorMessage(err)}`);
-    return deferWithError("pi-abort-retry permission lookup failed", err, nowMs);
-  }
-  try {
-    if (!isInScopeJumiPR(pr as never, owner, repo, policy.botUsername)) {
-      return settle("not an in-scope jumi pull request");
-    }
-  } catch (err) {
-    log(`pi-abort-retry scope read failed row ${fresh.id}: ${errorMessage(err)}`);
-    return deferWithError("pi-abort-retry scope lookup failed", err, nowMs);
-  }
-
+  if (live.action !== "ok") return live;
+  const { pr, workingIssue, liveHeadSha: liveHead, defaultBranch, pickupLabel, load } = live;
   // Settled unhandled non-Jumi CI on the exact live head. Pending, empty,
   // fully handled/green, malformed or any partial/returned/thrown lookup
   // failure authorizes zero starts.
@@ -637,11 +707,9 @@ export async function checkPiFollowupAbortGates(deps: AbortRetryGateDeps): Promi
       repo,
       prNumber,
       issueNumber: workingIssue,
-      baseBranch: baseRef || pickupPolicy.defaultBranch || "unknown",
-      ...(pickupPolicy.defaultBranch ? { defaultBranch: pickupPolicy.defaultBranch } : {}),
-      ...(pickupPolicy.load
-        ? { policy: { load: pickupPolicy.load, ciGateWait: effectiveCiGateWait(pickupPolicy.load) } }
-        : {}),
+      baseBranch: baseRef || defaultBranch || "unknown",
+      ...(defaultBranch ? { defaultBranch } : {}),
+      ...(load ? { policy: { load, ciGateWait: effectiveCiGateWait(load) } } : {}),
       log: () => undefined,
     });
     if (gateFailed) return defer("pi-abort-retry CI gate evidence incomplete");
@@ -687,8 +755,8 @@ export async function checkPiFollowupAbortGates(deps: AbortRetryGateDeps): Promi
       workingIssue,
       liveHeadSha: liveHead,
       pr,
-      defaultBranch: pickupPolicy.defaultBranch || baseRef,
-      pickupLabel: pickupPolicy.pickupLabel,
+      defaultBranch,
+      pickupLabel,
     };
   } catch (err) {
     if (isForgeNotFound(err)) return defer("pi-abort-retry CI lookup ambiguous");

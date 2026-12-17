@@ -228,8 +228,8 @@ describePg("aborted Pi follow-up recovery against real postgres", () => {
     await sql.unsafe(
       `INSERT INTO ${PI_FOLLOWUP_ABORT_RECOVERY_TABLE} (
          source_job_id, owner, repo, pr_number, head_sha, error, source_error, issue_number,
-         state, due_at_ms, deferrals, checks, retired_reason, retired_at_ms, created_at_ms, updated_at_ms
-       ) VALUES ($1, $2, $3, $4, $5, $6, $6, $7, 'retired', $8, 0, 1, 'CI green', $8, $8, $8)`,
+         state, due_at_ms, deferrals, checks, retired_reason, retired_at_ms, head_settled, created_at_ms, updated_at_ms
+       ) VALUES ($1, $2, $3, $4, $5, $6, $6, $7, 'retired', $8, 0, 1, 'CI green', $8, TRUE, $8, $8)`,
       [sourceJobId, OWNER, REPO, prNumber, headSha, "pi worker failed: The operation was aborted.", ISSUE, NOW - 1000]
     );
   }
@@ -801,7 +801,7 @@ describePg("aborted Pi follow-up recovery against real postgres", () => {
       expect(red.calls.getPR).toBe(2);
       const retried = await tick(store, red.api, NOW + MINUTE);
       expect(retried.queued).toBe(1);
-      expect(red.calls.getPR).toBe(2);
+      expect(red.calls.getPR).toBe(3);
       expect((await store.listInflight(20)).filter((row) => row.prNumber === 1360)).toHaveLength(1);
       expect((await readPiFollowupAbortRecovery(store, sourceBefore))?.state).toBe("started");
 
@@ -925,6 +925,126 @@ describePg("aborted Pi follow-up recovery against real postgres", () => {
       expect((await readPiFollowupAbortRecovery(store, preStartSource))?.state).toBe("exhausted");
       expect(await store.sits.get(OWNER, REPO, 122)).toMatchObject({ reason: "terminal-result" });
       expect((await store.listInflight(20)).filter((row) => row.prNumber === 1402)).toHaveLength(0);
+    });
+  });
+
+  test("owned repo-mutex exhaustion sit repairs durably across restart", async () => {
+    await withPiWorkerTemplate(async () => {
+      const firstId = await seedFailedRow({ prNumber: 1410, issueNumber: 130, delivery: "mutex-a" });
+      await seedFailedRow({ prNumber: 1410, issueNumber: 130, delivery: "mutex-b" });
+      await sql.unsafe(
+        `INSERT INTO review_jobs (
+           job_key, kind, owner, repo, pr_number, head_sha, issue_number, delivery, state, attempt, error
+         ) VALUES ('review-live', 'review', $1, $2, 1410, $3, 130, 'review-live', 'queued', 1, NULL)`,
+        [OWNER, REPO, HEAD]
+      );
+      await store.sits.remember(OWNER, REPO, 130, "repo-mutex");
+      const red = forge();
+      const exhausted = await tick(store, red.api, NOW);
+      expect(exhausted.exhausted).toBe(1);
+      expect(await store.sits.get(OWNER, REPO, 130)).toMatchObject({ reason: "repo-mutex" });
+      expect((await readPiFollowupAbortRecovery(store, firstId))?.sitPending).toBe(true);
+
+      await withFreshStore(async (fresh) => {
+        const held = await tick(fresh, red.api, NOW + MINUTE);
+        expect(held.exhausted).toBe(0);
+        expect(await store.sits.get(OWNER, REPO, 130)).toMatchObject({ reason: "repo-mutex" });
+        expect((await readPiFollowupAbortRecovery(store, firstId))?.dueAtMs).toBe(NOW + 2 * MINUTE);
+      });
+      await sql.unsafe(`UPDATE review_jobs SET state = 'succeeded' WHERE delivery = 'review-live'`);
+      await withFreshStore(async (fresh) => {
+        const repaired = await tick(fresh, red.api, NOW + 2 * MINUTE);
+        expect(repaired.queued).toBe(0);
+        expect(await store.sits.get(OWNER, REPO, 130)).toMatchObject({ reason: "terminal-result" });
+        expect((await readPiFollowupAbortRecovery(fresh, firstId))?.sitPending).toBe(false);
+      });
+      const afterForge = forge();
+      await withFreshStore(async (fresh) => {
+        const after = await tick(fresh, afterForge.api, NOW + 3 * MINUTE);
+        expect(after.scanned).toBe(0);
+        expect(afterForge.calls.getPR).toBe(0);
+      });
+    });
+  });
+
+  test("a later abort on a superseded head still exhausts and writes the sit", async () => {
+    await withPiWorkerTemplate(async () => {
+      await seedFailedRow({ prNumber: 1420, issueNumber: 140, delivery: "superseded-source" });
+      const laterId = await seedFailedRow({ prNumber: 1420, issueNumber: 140, delivery: "superseding-row" });
+      await sql.unsafe(`UPDATE review_jobs SET state = 'succeeded', error = NULL WHERE id = $1`, [laterId]);
+      const retiredForge = forge();
+      const retired = await tick(store, retiredForge.api, NOW);
+      expect(retired.queued).toBe(0);
+      expect(retiredForge.calls.getPR).toBe(0);
+      await sql.unsafe(
+        `UPDATE review_jobs SET state = 'failed', error = 'pi worker failed: The operation was aborted.' WHERE id = $1`,
+        [laterId]
+      );
+      const retryForge = forge();
+      const exhausted = await withFreshStore(async (fresh) => tick(fresh, retryForge.api, NOW + 2 * MINUTE));
+      expect(exhausted.exhausted).toBe(1);
+      expect(exhausted.queued).toBe(0);
+      expect(retryForge.calls.getPR).toBe(0);
+      expect((await readPiFollowupAbortRecovery(store, laterId))?.state).toBe("exhausted");
+      expect(await store.sits.get(OWNER, REPO, 140)).toMatchObject({ reason: "terminal-result" });
+      await seedFailedRow({ prNumber: 1420, issueNumber: 140, delivery: "post-exhaustion" });
+      const postForge = forge();
+      const post = await withFreshStore(async (fresh) => tick(fresh, postForge.api, NOW + 3 * MINUTE));
+      expect(post.scanned).toBe(0);
+      expect(postForge.calls.getPR).toBe(0);
+    });
+  });
+
+  test("starting retry revalidates live head and pickup label across restart", async () => {
+    await withPiWorkerTemplate(async () => {
+      const sourceId = await seedFailedRow({ prNumber: 1430, issueNumber: 150, delivery: "starting-moved" });
+      const red = forge();
+      const failed = await tick(enqueueFaultStore(store, "before"), red.api, NOW);
+      expect(failed.deferred).toBe(1);
+      expect(red.calls.getPR).toBe(2);
+      expect((await readPiFollowupAbortRecovery(store, sourceId))?.state).toBe("starting");
+      const moved = forge({
+        pr: {
+          number: 1430,
+          body: "Closes #150",
+          head: { sha: "m".repeat(40), ref: "jumi/issue-150-work", repo: { full_name: `${OWNER}/${REPO}` } },
+        },
+      });
+      const retired = await withFreshStore(async (fresh) => tick(fresh, moved.api, NOW + MINUTE));
+      expect(retired.queued).toBe(0);
+      expect(retired.settled).toBe(1);
+      expect(moved.calls.getPR).toBe(1);
+      expect((await store.listInflight(20)).filter((row) => row.prNumber === 1430)).toHaveLength(0);
+      expect((await readPiFollowupAbortRecovery(store, sourceId))?.state).toBe("retired");
+
+      const unlabeledId = await seedFailedRow({
+        prNumber: 1431,
+        issueNumber: 151,
+        headSha: HEAD_B,
+        delivery: "starting-unlabeled",
+      });
+      const redB = forge({
+        pr: {
+          number: 1431,
+          body: "Closes #151",
+          head: { sha: HEAD_B, ref: "jumi/issue-151-work", repo: { full_name: `${OWNER}/${REPO}` } },
+        },
+      });
+      const failedB = await tick(enqueueFaultStore(store, "before"), redB.api, NOW);
+      expect(failedB.deferred).toBe(1);
+      const unlabeled = forge({
+        pr: {
+          number: 1431,
+          body: "Closes #151",
+          head: { sha: HEAD_B, ref: "jumi/issue-151-work", repo: { full_name: `${OWNER}/${REPO}` } },
+        },
+        issue: { state: "open", labels: [] },
+      });
+      const unlabeledResult = await withFreshStore(async (fresh) => tick(fresh, unlabeled.api, NOW + MINUTE));
+      expect(unlabeledResult.queued).toBe(0);
+      expect(unlabeledResult.settled).toBe(1);
+      expect((await store.listInflight(20)).filter((row) => row.prNumber === 1431)).toHaveLength(0);
+      expect((await readPiFollowupAbortRecovery(store, unlabeledId))?.state).toBe("retired");
     });
   });
 });
