@@ -33,6 +33,7 @@ import {
 } from "../src/review_sandbox.ts";
 import { resolveReviewVerdictContract } from "../src/review_verdict_contract.ts";
 import { ReviewVerdictStore } from "../src/review_verdict_store.ts";
+import { SANDBOX_STUB } from "./harness/bins.ts";
 import { withEnv } from "./harness/env.ts";
 
 type ScriptStep = { tool: string; args: Record<string, unknown> } | { text: string } | { fetch: string };
@@ -1052,16 +1053,7 @@ describe("pi offline shell confinement fixtures", () => {
     const dir = await mkdtemp(join(tmpdir(), "jumi-pi-fake-wrapper-"));
     const fakeWrapper = join(dir, "fake-sandbox");
     try {
-      await writeFile(
-        fakeWrapper,
-        `#!/bin/sh
-if [ "$1" = "--check" ]; then echo "landlock-abi=7"; exit 0; fi
-while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do shift; done
-[ "$1" = "--" ] && shift
-exec "$@"
-`,
-        { mode: 0o755 }
-      );
+      await writeFile(fakeWrapper, SANDBOX_STUB, { mode: 0o755 });
       await chmod(fakeWrapper, 0o755);
       await withEnv(
         { [ALLOW_UNSANDBOXED_REVIEWS_ENV]: undefined, [REVIEW_SANDBOX_WRAPPER_ENV]: undefined },

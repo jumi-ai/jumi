@@ -3,9 +3,11 @@
  * Pi Go candidate wire probe (jumi#1315).
  *
  * Proves the real SDK requests for the opt-in Flash
- * (`opencode-go/deepseek-v4.1-flash`, `openai-completions` with `max`) and
- * Ember (`opencode-go/muse-ember-1.1-free`, `openai-responses` with `max`)
- * candidates, for both roles and every worker intent, in offline loopback.
+ * (`opencode-go/deepseek-v4.1-flash`, `openai-completions` with `max`), free
+ * Ember (`opencode-go/muse-ember-1.1-free`, `openai-responses` with `max`),
+ * and paid Ember (`opencode-go/muse-ember-1.1`, `openai-responses` with
+ * `reasoning.effort: "max"` at the exact Go Responses URL) candidates, for
+ * both roles and every worker intent, in offline loopback.
  * Each turn independently checks exact path, model, and effective max,
  * identity/session continuity, tool round trip, malformed-call recovery, and
  * matching attempt attribution. Fails unexpected network requests locally.
@@ -15,7 +17,12 @@
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { PI_GO_EFFORT_MAX, PI_GO_EMBER_MODEL_ID, PI_GO_FLASH_MODEL_ID } from "./pi_go_candidates.ts";
+import {
+  PI_GO_EFFORT_MAX,
+  PI_GO_EMBER_MODEL_ID,
+  PI_GO_FLASH_MODEL_ID,
+  PI_GO_PAID_EMBER_MODEL_ID,
+} from "./pi_go_candidates.ts";
 import {
   type CapturedWireRequest,
   checkWireTools,
@@ -33,9 +40,11 @@ import { WorkerResultStore } from "./worker_mcp.ts";
 
 export const GO_WIRE_FLASH_MODEL = PI_GO_FLASH_MODEL_ID;
 export const GO_WIRE_EMBER_MODEL = PI_GO_EMBER_MODEL_ID;
+const GO_WIRE_PAID_EMBER_MODEL = PI_GO_PAID_EMBER_MODEL_ID;
 export const GO_WIRE_EFFORT_MAX = PI_GO_EFFORT_MAX;
 export const GO_WIRE_FLASH_PATH = "/chat/completions" as const;
 export const GO_WIRE_RESPONSES_PATH = "/responses" as const;
+export const GO_WIRE_RESPONSES_URL = "https://opencode.ai/inference/go/openai/v1/responses" as const;
 
 type WireTurn = { kind: "tool"; name: string; args: Record<string, unknown> } | { kind: "text"; text: string };
 
@@ -229,21 +238,33 @@ export function checkWireCandidateRequest(
   opts: {
     expectedModel: string;
     expectedPath: string;
+    expectedUrl?: string;
+    requireNestedReasoningMax?: boolean;
     expectedJumi: readonly string[];
     baseMarker: string;
     promptMarker: string;
   }
 ): string | null {
+  const paidEmber = opts.expectedModel === GO_WIRE_PAID_EMBER_MODEL;
+  const expectedUrl = opts.expectedUrl ?? (paidEmber ? GO_WIRE_RESPONSES_URL : undefined);
+  const requireNestedReasoningMax = opts.requireNestedReasoningMax ?? paidEmber;
   if (req.method !== "POST") return `wire request is ${req.method}, want POST`;
+  if (expectedUrl !== undefined && req.url !== expectedUrl)
+    return `wire request destination is ${req.url}, want ${expectedUrl}`;
   if (!req.url.includes(opts.expectedPath))
     return `wire request misses the ${opts.expectedModel} path ${opts.expectedPath}: ${req.url}`;
-  let parsed: { model?: unknown; tools?: unknown };
+  let parsed: { model?: unknown; tools?: unknown; reasoning?: unknown };
   try {
-    parsed = JSON.parse(req.body) as { model?: unknown; tools?: unknown };
+    parsed = JSON.parse(req.body) as { model?: unknown; tools?: unknown; reasoning?: unknown };
   } catch {
     return "wire request body is not JSON";
   }
   if (parsed.model !== opts.expectedModel) return `wire model is ${String(parsed.model)}, want ${opts.expectedModel}`;
+  if (requireNestedReasoningMax) {
+    const reasoning = parsed.reasoning as Record<string, unknown> | undefined;
+    if (reasoning?.effort !== GO_WIRE_EFFORT_MAX)
+      return `wire reasoning.effort is ${String(reasoning?.effort)}, want ${GO_WIRE_EFFORT_MAX}`;
+  }
   const maxError = wireEffectiveMax(req.body);
   if (maxError) return maxError;
   const userAgent = headerOf(req, "user-agent") ?? headerOf(req, "User-Agent");
@@ -254,7 +275,16 @@ export function checkWireCandidateRequest(
   if (!isPiGoSessionId(session)) return `wire session is not opaque: ${session}`;
   if (req.body.includes("Bearer") || req.body.includes("OPENCODE_API_KEY"))
     return "wire body exposes credentials to tools";
-  const toolsError = checkWireTools(parsed.tools, opts.expectedJumi);
+  // Chat-completions nests each tool under `function`; Responses keeps it flat.
+  const tools = Array.isArray(parsed.tools)
+    ? parsed.tools.map((entry) => {
+        const record = entry as { function?: unknown } | null;
+        return record && typeof record === "object" && record.function && typeof record.function === "object"
+          ? record.function
+          : entry;
+      })
+    : parsed.tools;
+  const toolsError = checkWireTools(tools, opts.expectedJumi);
   if (toolsError) return toolsError;
   if (!req.body.includes(opts.baseMarker)) return "wire request lost the trusted instructions";
   if (!req.body.includes(opts.promptMarker)) return "wire request lost the task prompt";
@@ -272,6 +302,8 @@ export function checkWireCandidateConversation(
   opts: {
     expectedModel: string;
     expectedPath: string;
+    expectedUrl?: string;
+    requireNestedReasoningMax?: boolean;
     expectedJumi: readonly string[];
     baseMarker: string;
     promptMarker: string;
@@ -489,7 +521,7 @@ async function workerCandidateCase(model: string, expectedPath: string, intent: 
 
 async function main(): Promise<number> {
   const results: CaseResult[] = [];
-  for (const model of [GO_WIRE_FLASH_MODEL, GO_WIRE_EMBER_MODEL] as const) {
+  for (const model of [GO_WIRE_FLASH_MODEL, GO_WIRE_EMBER_MODEL, GO_WIRE_PAID_EMBER_MODEL] as const) {
     const expectedPath = model === GO_WIRE_FLASH_MODEL ? GO_WIRE_FLASH_PATH : GO_WIRE_RESPONSES_PATH;
     results.push(await reviewCandidateCase(model, expectedPath));
     results.push(await reviewCandidateBadCase(model, expectedPath));

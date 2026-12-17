@@ -42,10 +42,11 @@ jobs:
     if: github.repository == 'jumi-ai/jumi'
     runs-on: ubuntu-latest
     # Operator setup: the `release` environment (restricted to `main`) holds
-    # the `OPENCODE_API_KEY` secret, the `JUMI_AI_RELEASES_APP_ID` variable,
-    # and the `JUMI_AI_RELEASES_PRIVATE_KEY` secret for the jumi-ai-releases
-    # App, and defines the EVAL_BUDGET_USD variable. No PR-triggered workflow
-    # may reference this environment.
+    # the `OPENCODE_API_KEY` secret (Go key with public Flash at max access
+    # and provider allowance reporting), the `JUMI_AI_RELEASES_APP_ID`
+    # variable, and the `JUMI_AI_RELEASES_PRIVATE_KEY` secret for the
+    # jumi-ai-releases App, and defines the EVAL_BUDGET_USD variable. No
+    # PR-triggered workflow may reference this environment.
     environment: release
     permissions:
       contents: write
@@ -213,7 +214,7 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
           GITHUB_API_URL: ${{ github.api_url }}
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
-          JUMI_PI_ALLOWED_ROUTES: pi-contributor
+          JUMI_PI_ALLOWED_ROUTES: pi-go-flash
         working-directory: scripts/opencode
         run: |
           set -euo pipefail
@@ -233,21 +234,23 @@ jobs:
           WORKER_EXIT=0
           docker run --rm \
             -v "${NIGHTLY_DIR}:/nightly" \
+            -e FORGE=github \
             -e JUMI_PI_PROFILES_FILE=/nightly/pi-profiles.json \
             -e JUMI_PI_ALLOWED_ROUTES \
             -e OPENCODE_API_KEY \
             "${WORKER_IMAGE}@${{ steps.gate.outputs.worker-digest }}" \
-            sh -c 'cd /app/scripts/opencode && bun src/worker_eval.ts --out /nightly/worker --harness pi --trials 3 --timeout-ms 120000 --budget-usd "$0" --spend-file "$1"' \
+            sh -c 'cd /app/scripts/opencode && bun src/worker_eval.ts --out /nightly/worker --harness pi --pi-route pi-go-flash --trials 3 --timeout-ms 120000 --budget-usd "$0" --spend-file "$1"' \
             "${BUDGET}" "${SPEND_FILE}" || WORKER_EXIT=$?
           echo "worker-exit=${WORKER_EXIT}" >> "$GITHUB_OUTPUT"
           REVIEW_EXIT=0
           docker run --rm \
             -v "${NIGHTLY_DIR}:/nightly" \
+            -e FORGE=github \
             -e JUMI_PI_PROFILES_FILE=/nightly/pi-profiles.json \
             -e JUMI_PI_ALLOWED_ROUTES \
             -e OPENCODE_API_KEY \
             "${REVIEWER_IMAGE}@${{ steps.gate.outputs.reviewer-digest }}" \
-            sh -c 'cd /app/scripts/opencode && bun src/review_eval.ts --out /nightly/review --harness pi --trials 3 --timeout-ms 120000 --budget-usd "$0" --spend-file "$1"' \
+            sh -c 'cd /app/scripts/opencode && bun src/review_eval.ts --out /nightly/review --harness pi --pi-route pi-go-flash --trials 3 --timeout-ms 120000 --budget-usd "$0" --spend-file "$1"' \
             "${BUDGET}" "${SPEND_FILE}" || REVIEW_EXIT=$?
           echo "review-exit=${REVIEW_EXIT}" >> "$GITHUB_OUTPUT"
           bun src/nightly_release.ts normalize \
@@ -259,7 +262,9 @@ jobs:
           EVALUATE_EXIT=0
           bun src/nightly_release.ts evaluate \
             --results "${NIGHTLY_DIR}/gate.jsonl" \
-            --expected "${EXPECTED}" > "${NIGHTLY_DIR}/evaluate.json" || EVALUATE_EXIT=$?
+            --expected "${EXPECTED}" \
+            --worker-exit "${WORKER_EXIT}" \
+            --review-exit "${REVIEW_EXIT}" > "${NIGHTLY_DIR}/evaluate.json" || EVALUATE_EXIT=$?
           echo "evaluate-exit=${EVALUATE_EXIT}" >> "$GITHUB_OUTPUT"
           if [ ! -s "${NIGHTLY_DIR}/evaluate.json" ]; then
             printf '%s' '{"outcome":"inconclusive","reasonCategory":"inconclusive-record","cases":[]}' > "${NIGHTLY_DIR}/evaluate.json"

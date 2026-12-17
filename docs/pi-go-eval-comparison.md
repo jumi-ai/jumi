@@ -7,15 +7,47 @@ reads/writes, no real repository data.
 
 - `pi-go-spark` (`muse-spark-1.3-contributor`, unchanged baseline, zen endpoint, no explicit effort)
 - `pi-go-flash` (`deepseek-v4.1-flash`, `max`, `standard`, `go-pool`)
-- `pi-go-ember` (`muse-ember-1.1-free`, `max`, `free`, `go-ember-free`)
+- `pi-go-ember` (`muse-ember-1.1`, `max`, `standard`, `go-pool`, paid)
+- `pi-go-ember-free` (`muse-ember-1.1-free`, `max`, `free`, `go-ember-free`)
 
 Each candidate bills `go-subscription`, credential `env:OPENCODE_API_KEY`,
 endpoint `https://opencode.ai/inference/go`, scopes `["public"]`, explicit
-`FORGE=github`. Only the exact selected profile runs. No fallback during
-measurement. Default is one explicitly selected allowlisted profile per
-invocation (`--pi-route <profile>`); without it the run uses the first
-allowlisted profile (preserved single-Spark). An unnamed run with a candidate
-first is refused before inference (zero requests).
+`FORGE=github`. Profile names are operator-owned examples: an existing free
+Ember profile keeps its `muse-ember-1.1-free` / `free` / `go-ember-free`
+tuple and is never silently converted to paid.
+
+Paid Ember (`muse-ember-1.1`) shares `go-pool` with Flash and Spark; paid Go
+quota exhaustion can suppress both. The pinned SDK lists the paid ID only
+under Meta, so Go resolves it with reasoning enabled, explicit
+`thinkingLevelMap.max: "max"`, Responses base URL
+`https://opencode.ai/inference/go/openai/v1`, Go session and client
+attribution, and the paid Go catalog costs $0.07 input / $0.002 cache read /
+$0.35 output per million tokens. Every paid Ember payload must contain the
+selected model and nested `reasoning.effort: "max"`; omissions or downgrades
+are rejected before sending.
+
+Only the exact selected profile runs. No fallback during measurement. Both
+eval roles require an explicit `--pi-route <profile>` for this candidate and
+measure only that route. Default is one explicitly selected allowlisted
+profile per invocation (`--pi-route <profile>`); without it the run uses the
+first allowlisted profile (preserved single-Spark). An unnamed run with a
+candidate first is refused before inference (zero requests).
+
+## Nightly release gate
+
+The ordinary nightly release gate runs both tested candidate images on
+`pi-go-flash` (`FORGE=github`, singleton allowlist and catalog) after Spark's
+upstream retirement: public `opencode-go/deepseek-v4.1-flash` at `max`, `sku`
+`standard` on `go-pool`, payer `go-subscription`, credential
+`env:OPENCODE_API_KEY` from the protected `release` environment, endpoint
+`https://opencode.ai/inference/go`. Release prerequisites are a Go
+subscription key with Flash access that reports a provider allowance on every
+request (explicit zero counts). Missing credentials or access, a failed eval
+invocation, missing or mismatched recorded route/model/effort evidence, or
+unknown spend even on the final passing trial holds ordinary promotion as
+`inconclusive`; Spark list prices are never substituted. Operators verify
+Flash access and the recorded route, model, effort, and allowance receipts
+in the normal release run's uploaded records.
 
 Every hop builds the production SDK session once for the invoked route with
 its session id and thinking level.
@@ -45,9 +77,10 @@ halves. Pass the same positive `--budget-usd` and spend file to both roles
 of that profile. The proposed USD 1 threshold applies only with operator
 approval and disabled paid overage.
 
-Verify the catalog first: Spark and Flash share `go-pool`, Ember uses
-`go-ember-free` (exact tuples, `go-subscription`, `env:OPENCODE_API_KEY`,
-`https://opencode.ai/inference/go`, `["public"]`, explicit `FORGE=github`).
+Verify the catalog first: Spark, Flash, and paid Ember share `go-pool`; free
+Ember uses `go-ember-free` (exact tuples, `go-subscription`,
+`env:OPENCODE_API_KEY`, `https://opencode.ai/inference/go`, `["public"]`,
+explicit `FORGE=github`).
 Start the review only after a successful worker and valid handoff state.
 Missing state, a failed command, or an interruption ends the sequence.
 Retain the private files and do not reset or rerun that comparison. Read
@@ -58,7 +91,7 @@ row, stops further inference, and exits nonzero with
 `budget-unmeasurable`).
 
 ```sh
-PROFILE=pi-go-spark # or pi-go-flash or pi-go-ember, one at a time
+PROFILE=pi-go-spark # or pi-go-flash, pi-go-ember, or pi-go-ember-free; one at a time
 PRIVATE_DIR="/tmp/pi-eval-$PROFILE" # fresh private directory
 mkdir -p "$PRIVATE_DIR"
 printf '0\n' > "$PRIVATE_DIR/spend.txt" # initialized once to zero per profile
@@ -86,8 +119,11 @@ duration and usage/cache when known. Quota, unavailable service and
 infrastructure errors stay inconclusive and distinct from model failures.
 Missing usage is unknown (`null`), never zero.
 
-Spend carries model identity: Flash/Ember price from explicit provider
-allowance only (including a reported zero); without trustworthy pricing
-under a budget the run stops as unmeasurable (persisted as
-`budget-unmeasurable`, not a numeric subtotal). Spark keeps list-estimate
-accounting and the nightly path.
+Spend carries model identity: Flash and both Ember variants price from
+explicit provider allowance only (including a reported zero); without
+trustworthy pricing under a budget the run stops as unmeasurable (persisted
+as `budget-unmeasurable`, not a numeric subtotal). Paid Ember's paid catalog
+costs ($0.07 / $0.002 / $0.35 per million tokens) are model identity, never a
+list estimate, and no Spark estimate or free SKU is applied to a candidate.
+Spark keeps list-estimate accounting for this private comparison only; the
+nightly release gate runs Flash at `max` and never substitutes Spark.

@@ -1147,4 +1147,21 @@ describe("sandbox startup check", () => {
     }
     expect(live.abi ?? 0).toBeGreaterThanOrEqual(REVIEW_SANDBOX_MIN_ABI);
   });
+
+  test("absent optional read-only paths are skipped silently", async () => {
+    if (!checkReviewSandbox().available) return;
+    await withTempDirs(["jumi-sandbox-silent-"], async (dir) => {
+      const base = reviewShellSandboxRules({ workdir: dir, scratchDir: dir });
+      const rules = { ...base, readOnly: [...base.readOnly, join(dir, "absent-read-only-path")] };
+      const proc = Bun.spawnSync(reviewSandboxArgv(rules, ["/bin/sh", "-c", "printf ok"]), {
+        cwd: dir,
+        stdout: "pipe",
+        stderr: "pipe",
+        env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+      });
+      expect(proc.exitCode).toBe(0);
+      expect(String(proc.stdout ?? "")).toBe("ok");
+      expect(String(proc.stderr ?? "")).toBe("");
+    });
+  });
 });

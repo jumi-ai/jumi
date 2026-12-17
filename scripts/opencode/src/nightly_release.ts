@@ -10,11 +10,14 @@
  *   revision for the target SHA (the baked identifier is describe-style and
  *   is never compared to the release version). Otherwise `inconclusive`.
  * - Real-model Pi evals (`worker_eval.ts`, then `review_eval.ts`) run inside
- *   the tested candidate images with `--harness pi --trials 3` over all
+ *   the tested candidate images with `--harness pi --pi-route pi-go-flash
+ *   --trials 3` on public Go Flash at `max` with `FORGE=github`, over all
  *   shipped fixtures and both review halves.
  * - A fixture × half case passes when at least 2 of its 3 trials pass. The
- *   night passes only when every case passes and no record is inconclusive
- *   (that includes `budget-exhausted` / `budget-unmeasurable`).
+ *   night passes only when every case passes, both eval commands exited 0,
+ *   every record proves the nightly route/model/effort, every record carries
+ *   complete provider allowance (explicit zero counts), and no record is
+ *   inconclusive (that includes `budget-exhausted` / `budget-unmeasurable`).
  * - Pass → tag plus promote both images to the tested digests. Fail or
  *   inconclusive → no tag, no promotion, job fails.
  * - A manual `workflow_dispatch` with `skip_evals: true` skips the evals and
@@ -27,24 +30,28 @@
  */
 
 import { readFileSync, writeFileSync } from "node:fs";
+import {
+  gateEvidenceFromRow,
+  NIGHTLY_PI_PROFILE,
+  NIGHTLY_PI_ROUTE_NAME,
+  type NightlyEvalEvidenceRow,
+  type NightlyEvidenceFailure,
+  type NightlyGateEvidence,
+  nightlyEvidenceFailure,
+} from "./nightly_gate_evidence.ts";
 
-export const NIGHTLY_PI_ROUTE_NAME = "pi-contributor" as const;
-export const NIGHTLY_PI_PROVIDER = "opencode-go" as const;
-export const NIGHTLY_PI_MODEL = "muse-spark-1.3-contributor" as const;
-export const NIGHTLY_PI_SKU = "contributor" as const;
-export const NIGHTLY_PI_ENDPOINT = "https://opencode.ai/inference/go" as const;
-
-/** Wired OpenCode Go Contributor profile the nightly evals run under (public scope). */
-export const NIGHTLY_PI_PROFILE = {
-  provider: NIGHTLY_PI_PROVIDER,
-  model: NIGHTLY_PI_MODEL,
-  endpoint: NIGHTLY_PI_ENDPOINT,
-  fundingPool: "go-subscription",
-  payer: "go-subscription",
-  credentialRef: "env:OPENCODE_API_KEY",
-  scopes: ["public"],
-  sku: NIGHTLY_PI_SKU,
-} as const;
+export {
+  NIGHTLY_PI_CREDENTIAL_REF,
+  NIGHTLY_PI_EFFORT,
+  NIGHTLY_PI_ENDPOINT,
+  NIGHTLY_PI_MODEL,
+  NIGHTLY_PI_PAYER,
+  NIGHTLY_PI_POOL,
+  NIGHTLY_PI_PROFILE,
+  NIGHTLY_PI_PROVIDER,
+  NIGHTLY_PI_ROUTE_NAME,
+  NIGHTLY_PI_SKU,
+} from "./nightly_gate_evidence.ts";
 
 /** Default budget (USD) when the `EVAL_BUDGET_USD` repo variable is unset. */
 export const NIGHTLY_EVAL_BUDGET_DEFAULT = 1;
@@ -76,7 +83,9 @@ export type NightlyReasonCategory =
   | "inconclusive-record"
   | "missing-case"
   | "budget-exhausted"
-  | "budget-unmeasurable";
+  | "budget-unmeasurable"
+  | NightlyEvidenceFailure
+  | "eval-execution";
 
 export interface NightlyCandidate {
   digest: string;
@@ -85,7 +94,7 @@ export interface NightlyCandidate {
 }
 
 /** Minimal trial shape shared by worker and review eval records. */
-export interface GateRecord {
+export interface GateRecord extends NightlyGateEvidence {
   caseKey: string;
   trial: number;
   verdict: "pass" | "fail" | "inconclusive";
@@ -115,31 +124,42 @@ export function evalCaseKey(evalKind: "worker" | "review", fixture: string, half
 
 /** Normalize worker eval rows (no halves) into gate records. */
 export function workerRecordsToGate(
-  rows: Array<{ fixture: string; trial: number; verdict: GateRecord["verdict"]; inconclusiveReason?: string }>
+  rows: Array<
+    {
+      fixture: string;
+      trial: number;
+      verdict: GateRecord["verdict"];
+      inconclusiveReason?: string;
+    } & NightlyEvalEvidenceRow
+  >
 ): GateRecord[] {
   return rows.map((row) => ({
     caseKey: evalCaseKey("worker", row.fixture),
     trial: row.trial,
     verdict: row.verdict,
     ...(row.inconclusiveReason ? { inconclusiveReason: row.inconclusiveReason } : {}),
+    ...gateEvidenceFromRow(row),
   }));
 }
 
 /** Normalize review eval rows (defective + repaired halves) into gate records. */
 export function reviewRecordsToGate(
-  rows: Array<{
-    fixture: string;
-    half: string;
-    trial: number;
-    verdict: GateRecord["verdict"];
-    inconclusiveReason?: string;
-  }>
+  rows: Array<
+    {
+      fixture: string;
+      half: string;
+      trial: number;
+      verdict: GateRecord["verdict"];
+      inconclusiveReason?: string;
+    } & NightlyEvalEvidenceRow
+  >
 ): GateRecord[] {
   return rows.map((row) => ({
     caseKey: evalCaseKey("review", row.fixture, row.half),
     trial: row.trial,
     verdict: row.verdict,
     ...(row.inconclusiveReason ? { inconclusiveReason: row.inconclusiveReason } : {}),
+    ...gateEvidenceFromRow(row),
   }));
 }
 
@@ -204,34 +224,35 @@ export function casePasses(trials: GateRecord[]): { passes: number; total: numbe
 }
 
 /**
- * Gate over normalized eval records. Any `inconclusive` verdict holds the
+ * Gate over normalized eval records. Any `inconclusive` verdict, failed eval
+ * invocation, missing/mismatched route evidence, or unknown spend holds the
  * release (budget-exhausted and budget-unmeasurable included). When
  * `expectedCases` is given, a missing case is inconclusive, never a pass.
  */
-export function evaluateGate(records: GateRecord[], expectedCases?: readonly string[]): GateEvaluation {
+export function evaluateGate(
+  records: GateRecord[],
+  expectedCases?: readonly string[],
+  opts?: { workerExit?: number; reviewExit?: number }
+): GateEvaluation {
   const groups = groupGateRecords(records);
-  if (expectedCases) {
-    const missing = expectedCases.filter((key) => !groups.has(key));
-    if (missing.length > 0) {
-      const cases = [...groups.entries()].map(([caseKey, trials]) => {
-        const { passes, total, passed } = casePasses(trials);
-        return { caseKey, passes, total, passed };
-      });
-      for (const key of missing) cases.push({ caseKey: key, passes: 0, total: 0, passed: false });
-      cases.sort((a, b) => (a.caseKey < b.caseKey ? -1 : 1));
-      return { outcome: "inconclusive", reasonCategory: "missing-case", cases };
-    }
-  }
   const cases: CaseResult[] = [...groups.entries()].map(([caseKey, trials]) => {
     const { passes, total, passed } = casePasses(trials);
     return { caseKey, passes, total, passed };
   });
+  const missing = (expectedCases ?? []).filter((key) => !groups.has(key));
+  for (const key of missing) cases.push({ caseKey: key, passes: 0, total: 0, passed: false });
   cases.sort((a, b) => (a.caseKey < b.caseKey ? -1 : 1));
+  if ((opts?.workerExit ?? 0) !== 0 || (opts?.reviewExit ?? 0) !== 0) {
+    return { outcome: "inconclusive", reasonCategory: "eval-execution", cases };
+  }
+  if (missing.length > 0) return { outcome: "inconclusive", reasonCategory: "missing-case", cases };
   const inconclusive = records.find((record) => record.verdict === "inconclusive");
   if (inconclusive) {
     return { outcome: "inconclusive", reasonCategory: categorizeInconclusive(inconclusive.inconclusiveReason), cases };
   }
   if (cases.length === 0) return { outcome: "inconclusive", reasonCategory: "missing-case", cases };
+  const evidenceFailure = nightlyEvidenceFailure(records);
+  if (evidenceFailure) return { outcome: "inconclusive", reasonCategory: evidenceFailure, cases };
   if (cases.some((entry) => !entry.passed)) return { outcome: "fail", reasonCategory: "case-failed", cases };
   return { outcome: "pass", reasonCategory: "all-pass", cases };
 }
@@ -522,14 +543,23 @@ export function expectedCaseKeys(workerFixtures: readonly string[], reviewFixtur
 
 /** Normalize raw worker + review eval JSONL rows into gate records. */
 export function normalizeEvalRecords(
-  workerRows: Array<{ fixture: string; trial: number; verdict: GateRecord["verdict"]; inconclusiveReason?: string }>,
-  reviewRows: Array<{
-    fixture: string;
-    half: string;
-    trial: number;
-    verdict: GateRecord["verdict"];
-    inconclusiveReason?: string;
-  }>
+  workerRows: Array<
+    {
+      fixture: string;
+      trial: number;
+      verdict: GateRecord["verdict"];
+      inconclusiveReason?: string;
+    } & NightlyEvalEvidenceRow
+  >,
+  reviewRows: Array<
+    {
+      fixture: string;
+      half: string;
+      trial: number;
+      verdict: GateRecord["verdict"];
+      inconclusiveReason?: string;
+    } & NightlyEvalEvidenceRow
+  >
 ): GateRecord[] {
   return [...workerRecordsToGate(workerRows), ...reviewRecordsToGate(reviewRows)];
 }
@@ -786,7 +816,7 @@ async function main(args: string[]): Promise<void> {
         verdict?: string;
         trial?: number;
         inconclusiveReason?: string;
-      };
+      } & NightlyEvalEvidenceRow;
       if (
         !parsed.caseKey ||
         (parsed.verdict !== "pass" && parsed.verdict !== "fail" && parsed.verdict !== "inconclusive")
@@ -798,6 +828,7 @@ async function main(args: string[]): Promise<void> {
         trial: typeof parsed.trial === "number" ? parsed.trial : 0,
         verdict: parsed.verdict,
         ...(parsed.inconclusiveReason ? { inconclusiveReason: parsed.inconclusiveReason } : {}),
+        ...gateEvidenceFromRow(parsed),
       });
     }
     const expectedIdx = args.indexOf("--expected");
@@ -808,7 +839,21 @@ async function main(args: string[]): Promise<void> {
             .map((part) => part.trim())
             .filter(Boolean)
         : undefined;
-    const result = evaluateGate(records, expected);
+    const exitCode = (flag: string): number | undefined => {
+      const at = args.indexOf(flag);
+      if (at < 0) return undefined;
+      const raw = args[at + 1];
+      if (raw === undefined || raw.trim() === "" || !Number.isInteger(Number(raw))) {
+        throw new Error(`evaluate needs ${flag} <integer>`);
+      }
+      return Number(raw);
+    };
+    const workerExit = exitCode("--worker-exit");
+    const reviewExit = exitCode("--review-exit");
+    const result = evaluateGate(records, expected, {
+      ...(workerExit !== undefined ? { workerExit } : {}),
+      ...(reviewExit !== undefined ? { reviewExit } : {}),
+    });
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
     process.exit(result.outcome === "pass" ? 0 : 1);
     return;
@@ -906,6 +951,7 @@ async function main(args: string[]): Promise<void> {
       trial: typeof row.trial === "number" ? row.trial : 0,
       verdict: row.verdict as GateRecord["verdict"],
       ...(typeof row.inconclusiveReason === "string" ? { inconclusiveReason: row.inconclusiveReason } : {}),
+      ...gateEvidenceFromRow(row),
     }));
     const reviewRows = parseRows(get("--review")).map((row) => ({
       fixture: String(row.fixture ?? ""),
@@ -913,6 +959,7 @@ async function main(args: string[]): Promise<void> {
       trial: typeof row.trial === "number" ? row.trial : 0,
       verdict: row.verdict as GateRecord["verdict"],
       ...(typeof row.inconclusiveReason === "string" ? { inconclusiveReason: row.inconclusiveReason } : {}),
+      ...gateEvidenceFromRow(row),
     }));
     const records = normalizeEvalRecords(workerRows, reviewRows);
     const lines = records.map((record) => JSON.stringify(record));
