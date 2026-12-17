@@ -59,6 +59,15 @@ export interface PiHopRequest {
     route: PiResolvedRoute,
     ctx: { sessionId: string; attemptIndex: number }
   ) => Promise<PiAdapterResult> | PiAdapterResult;
+  /**
+   * Optional pre-attempt clean-handoff hook for a later route in the same
+   * worktree. Returning false stops the hop at the previous route's result
+   * so the caller can retry on a fresh checkout instead.
+   */
+  beforeRetry?: (ctx: {
+    attemptIndex: number;
+    previous: { route: PiResolvedRoute; result: PiAdapterResult; stamp: PiAttemptStamp };
+  }) => boolean | Promise<boolean>;
   /** Clock for `retryAfterMs` resolution. Defaults to `Date.now`. */
   nowMs?: () => number;
   /** Fresh session ids. Defaults to `crypto.randomUUID` with a fallback. */
@@ -140,6 +149,7 @@ export async function runPiHop(request: PiHopRequest): Promise<PiHopResult> {
   const attempts: PiHopAttempt[] = [];
   const exhaustedPools = new Set<string>();
   let statedQuotaResetAtMs: number | undefined;
+  let continuing: { route: PiResolvedRoute; result: PiAdapterResult; stamp: PiAttemptStamp } | undefined;
   const role = String(request.role ?? "").trim();
 
   for (let index = 0; index < names.length; index++) {
@@ -208,6 +218,26 @@ export async function runPiHop(request: PiHopRequest): Promise<PiHopResult> {
         reason: `refused:destination-check:${message.slice(0, 120)}`,
       };
     }
+    if (index > 0 && continuing && request.beforeRetry) {
+      let proceed = true;
+      try {
+        proceed = (await request.beforeRetry({ attemptIndex: index, previous: continuing })) !== false;
+      } catch {
+        proceed = false;
+      }
+      if (!proceed) {
+        return {
+          status: "failed",
+          route: continuing.route,
+          result: continuing.result,
+          stamp: continuing.stamp,
+          attempts,
+          exhaustedPools: [...exhaustedPools],
+          ...(statedQuotaResetAtMs !== undefined ? { quotaResetAtMs: statedQuotaResetAtMs } : {}),
+          reason: "failed:unclean-handoff",
+        };
+      }
+    }
     // Fresh provider session per attempt: never replay opaque tool ids or
     // ambiguous side effects from a previous attempt.
     const sessionId = hopSessionId(request.newSessionId);
@@ -252,6 +282,7 @@ export async function runPiHop(request: PiHopRequest): Promise<PiHopResult> {
       if (resetAtMs !== undefined && statedQuotaResetAtMs === undefined) statedQuotaResetAtMs = resetAtMs;
       exhaustedPools.add(route.fundingPool);
       if (index + 1 < names.length) {
+        continuing = { route, result, stamp };
         continue;
       }
       return {
@@ -292,7 +323,10 @@ export async function runPiHop(request: PiHopRequest): Promise<PiHopResult> {
     if (kind === "denied") {
       // Denial (scope, endpoint, entitlement) is terminal for this route;
       // the next scripted route still gets its own handoff check.
-      if (index + 1 < names.length) continue;
+      if (index + 1 < names.length) {
+        continuing = { route, result, stamp };
+        continue;
+      }
       return {
         status: "refused",
         route,
@@ -308,7 +342,10 @@ export async function runPiHop(request: PiHopRequest): Promise<PiHopResult> {
       // pool: hop from scratch to the next route. Unlike quota the pool is
       // not exhausted and no reset is recorded; unlike denial the terminal
       // failure fails (does not skip) with the provider's refusal wording.
-      if (index + 1 < names.length) continue;
+      if (index + 1 < names.length) {
+        continuing = { route, result, stamp };
+        continue;
+      }
       return {
         status: "failed",
         route,
@@ -321,7 +358,10 @@ export async function runPiHop(request: PiHopRequest): Promise<PiHopResult> {
     }
     // provider-failure: hop only when retryable (transient 5xx/529); a
     // permanent failure is terminal and never becomes a legacy process.
-    if (isAllowedOutcomeForHop(kind, result.retryable) && index + 1 < names.length) continue;
+    if (isAllowedOutcomeForHop(kind, result.retryable) && index + 1 < names.length) {
+      continuing = { route, result, stamp };
+      continue;
+    }
     return {
       status: "failed",
       route,

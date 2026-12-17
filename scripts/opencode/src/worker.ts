@@ -13,7 +13,7 @@ import {
 import { implementConflict } from "./conflict.ts";
 import { recordJobCompleted } from "./control_metrics.ts";
 import { logDiagnostic } from "./diagnostics.ts";
-import { EngineFailedError, thrownRunner } from "./engine.ts";
+import { thrownRunner } from "./engine.ts";
 import { resolveWorkerHeld } from "./exhausted_hold.ts";
 import { implementFollowUp, parsePrHeadChangedReason } from "./followup.ts";
 import { payloadGenerationOf } from "./followup_wake_causes.ts";
@@ -32,11 +32,11 @@ import { type HandoffStore, handoffsFor } from "./handoff.ts";
 import { harnessModeMatches, normalizeHarnessMode } from "./harness_mode.ts";
 import { settleHeldCancelThroughGate } from "./hold_cancel.ts";
 import { abandonProvenanceIntent, cancelIssueWork, implementIssue, issueJobKey } from "./implement.ts";
-import { decideInfraRetry, type InfraCircuitBreaker, isInfraFailure } from "./infra.ts";
+import { type InfraCircuitBreaker, isInfraFailure } from "./infra.ts";
+import { piSeamsWithClock } from "./infra_reconcile.ts";
 import { loadOwnerLoginLists } from "./owner_login_lists.ts";
 import { ownerPolicyField } from "./owner_required_gate.ts";
 import { isPiConflictBaseMovedError } from "./pi_conflict_retry.ts";
-import type { PiInfraRetryError } from "./pi_jobs.ts";
 import { conflictJobIfUnmergeable, pushedPrNumber } from "./pickup.ts";
 import { parseSkipWhy } from "./pr_decision.ts";
 import { ReviewQueue } from "./queue.ts";
@@ -75,6 +75,7 @@ import type { HoldStatusPort } from "./suggestion_hold.ts";
 import type { IssueJob } from "./types.ts";
 import { errorMessage } from "./util/error.ts";
 import type { WorkerConfig } from "./worker_config.ts";
+import { settleWorkerGenericFailure, settleWorkerInfraFailure } from "./worker_infra_settle.ts";
 import { decodeWorkerJobIntent, settleInvalidWorkerJobIntent } from "./worker_intent.ts";
 import {
   fencedSkipLatchesForWorkerJob,
@@ -1223,7 +1224,7 @@ export async function processWorkerTick(
               },
               ledger: store,
               skipLatches: shared.skipLatches,
-              ...(extras.piSeams ? { seams: extras.piSeams } : {}),
+              ...(extras.piSeams ? { seams: piSeamsWithClock(extras.piSeams, extras.now) } : {}),
               reviewQueue: store,
             });
           })()
@@ -1745,102 +1746,32 @@ export async function processWorkerTick(
       const failedRunner = failedRunnerNameForWorkerRetry(config, err);
       if (extras.breaker) extras.breaker.recordInfra();
       else await store.recordRoleInfra("worker");
-      try {
-        const decision = decideInfraRetry(
-          row.error,
-          Date.now(),
-          err instanceof EngineFailedError ? err.retryAfterMs : undefined
-        );
-        if (decision.action === "exhaust") {
-          await store.saveResult(row.id, leasedBy, {
-            kind: "error",
-            error: decision.reason,
-            harnessMode: config.harnessMode ?? "legacy",
-          });
-          const published = await store.markPublished(row.id, leasedBy, {
-            state: "failed",
-            reason: decision.reason,
-          });
-          if (published.cancelled) {
-            if (row.issueNumber != null) {
-              try {
-                await cancelIssueWork({
-                  api,
-                  owner: row.owner,
-                  repo: row.repo,
-                  issueNumber: row.issueNumber,
-                  botUsername: config.botUsername,
-                  home: config.home,
-                  killPid: () => undefined,
-                });
-              } catch (cancelErr) {
-                logger(`cancel cleanup failed ${row.jobKey}: ${errorMessage(cancelErr)}`);
-              }
-            }
-            logger(`${row.jobKey} cancelled`);
-          } else {
-            const { settleStrictSlotForWorkerRow } = await import("./strict_refresh_terminal.ts");
-            await settleStrictSlotForWorkerRow({
-              slots: store.strictSlots,
-              row,
-              status: "failed",
-              reason: decision.reason,
-              log: logger,
-            });
-            if (row.kind === "follow-up" && row.issueNumber != null) {
-              await resolveWorkerHeld(
-                api,
-                store,
-                row.owner,
-                row.repo,
-                row.issueNumber,
-                row.headSha,
-                "skipped",
-                "job failed",
-                row.prNumber
-              );
-            }
-            recordJobCompleted(row.kind, "failed");
-            logger(`infra-published ${row.jobKey} failed: ${decision.reason}`);
-          }
-          await abandonWorkerProvenance(store, row.id, "infra retries exhausted without push");
-        } else {
-          // A Pi transient carries its attempt stamp through the requeue (the
-          // tick path never calls `saveResult`, which would block the requeue).
-          const piAttempt = (err as Partial<Pick<PiInfraRetryError, "piAttempt">>).piAttempt;
-          await store.requeueInfra(
-            row.id,
-            leasedBy,
-            decision.backoffMs,
-            decision.marker,
-            undefined,
-            failedRunner,
-            piAttempt ? { harnessMode: "pi", piAttempt } : undefined
-          );
-          logger(`infra-retry ${row.jobKey} backoff=${decision.backoffMs} n=${decision.count}`);
-          await rependWorkerProvenance(store, row.id);
-        }
-      } catch (infraErr) {
-        logger(`worker infra requeue failed ${row.jobKey}: ${errorMessage(infraErr)}`);
-        try {
-          await store.expireLease(row.id, leasedBy, new Date(), failedRunner);
-        } catch (expireErr) {
-          logger(`worker expire failed ${row.jobKey}: ${errorMessage(expireErr)}`);
-        }
-        await rependWorkerProvenance(store, row.id);
-      }
+      await settleWorkerInfraFailure({
+        store,
+        api,
+        config,
+        row,
+        leasedBy,
+        err,
+        failedRunner,
+        nowMs: extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now(),
+        logger,
+      });
       return "processed";
     }
     if (extras.breaker) extras.breaker.recordModelReached();
     else await store.recordRoleSuccess("worker");
-    try {
-      await store.expireLease(row.id, leasedBy, new Date(), failedRunnerNameForWorkerRetry(config, err));
-    } catch (expireErr) {
-      logger(`worker expire failed ${row.jobKey}: ${errorMessage(expireErr)}`);
-    }
-    // Lease released for reclaim/retry: the next attempt may still push, so
-    // the intent stays pending.
-    await rependWorkerProvenance(store, row.id);
+    await settleWorkerGenericFailure({
+      store,
+      api,
+      config,
+      row,
+      leasedBy,
+      err,
+      failedRunner: failedRunnerNameForWorkerRetry(config, err),
+      nowMs: extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now(),
+      logger,
+    });
     return "processed";
   } finally {
     setActiveRunUsageRecording(undefined);

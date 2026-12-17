@@ -8,7 +8,7 @@
  * head confirmation, terminal abandon) behind a small session object.
  */
 
-import { runPiParentGit } from "./pi_parent_git.ts";
+import { piParentGitReadOnlyEnv, runPiParentGit } from "./pi_parent_git.ts";
 import type { PiAdapterResult, PiResolvedRoute } from "./pi_profiles.ts";
 import {
   abandonPiWorkerNoPushIntent,
@@ -86,34 +86,36 @@ export function isStreamInterruptedHopResult(result: PiAdapterResult | undefined
   );
 }
 
-export function resetPiHopWorktreeForCleanHop(
+export async function resetPiHopWorktreeForCleanHop(
   snapshots: PiHopSnapshot[],
   workdir: string,
   env: Record<string, string>,
   seamWorkdir?: string | undefined
-): void {
-  // A caller-provided worktree is used as-is and never cleaned up: mirror
-  // `snapshotPiHopWorktree`, which skips snapshots there, so a clean hop
-  // never runs `git reset`/`git clean` inside the caller-owned directory.
-  if (seamWorkdir !== undefined) return;
+): Promise<boolean> {
   const prev = snapshots.at(-1);
-  if (prev && prev.before !== undefined && prev.after !== undefined) prev.after = prev.before;
+  const confirmClean = async (): Promise<boolean> => {
+    const after = await piSnapshotWorktreeStatus(workdir);
+    if (after === undefined) return false;
+    const expected = prev?.before ?? "";
+    if (after !== expected) return false;
+    if (prev && prev.before !== undefined && prev.after !== undefined) prev.after = prev.before;
+    return true;
+  };
+  // A caller-provided worktree is never modified. The handoff is clean only
+  // when a read-only snapshot proves no repository edits exist right now.
+  if (seamWorkdir !== undefined) {
+    const current = await piSnapshotWorktreeStatus(workdir);
+    if (current !== "") return false;
+    return confirmClean();
+  }
+  const gitEnv = piParentGitReadOnlyEnv({ ...process.env, ...env });
   try {
-    void Bun.spawnSync(["git", "reset", "--hard", "HEAD"], {
-      cwd: workdir,
-      env,
-      stdout: "ignore",
-      stderr: "ignore",
-    }).exitCode;
-  } catch {}
-  try {
-    void Bun.spawnSync(["git", "clean", "-fd", "-e", ".jumi-tmp"], {
-      cwd: workdir,
-      env,
-      stdout: "ignore",
-      stderr: "ignore",
-    }).exitCode;
-  } catch {}
+    await runPiParentGit(["reset", "--hard", "HEAD"], { cwd: workdir, env: gitEnv });
+    await runPiParentGit(["clean", "-fd", "-e", ".jumi-tmp"], { cwd: workdir, env: gitEnv });
+  } catch {
+    return false;
+  }
+  return confirmClean();
 }
 
 export async function collectPiWorkerProvenance(

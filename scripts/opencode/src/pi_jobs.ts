@@ -1133,7 +1133,7 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
           });
         }
       }
-      await persistPi({ kind: "error", error: reason, piAttempt: stamp });
+      log(`pi review retry exhausted ${opts.owner}/${opts.repo}#${opts.prNumber}@${opts.headSha}: ${reason}`);
     }
     await persistPi({ kind: "error", error: reason, piAttempt: stamp });
     throw new EngineFailedError(reason, false);
@@ -1865,7 +1865,7 @@ export async function runPiWorkerJob(
     const piProvenanceOpts = piProvenance.opts;
     const piHopSnapshots = piProvenance.snapshots;
     const workerRouteStores = new Map<string, WorkerResultStore>();
-    let prevHopResult: PiAdapterResult | undefined;
+    let cleanAttemptPending = false;
     const hop = await runPiHop({
       routes: piWorkerRoutes.length === 1 ? [piWorkerRoutes[0]!] : [piWorkerRoutes[0]!, piWorkerRoutes[1]!],
       catalog: opts.deployment.catalog,
@@ -1874,21 +1874,29 @@ export async function runPiWorkerJob(
       scope,
       role,
       lease,
-      invoke: async (route, ctx) => {
-        // Clean hop only after the 2xx stream stop; other hops retain the checkout.
-        const needsCleanHop = ctx.attemptIndex > 0 && isStreamInterruptedHopResult(prevHopResult);
-        if (needsCleanHop) {
-          resetPiHopWorktreeForCleanHop(
-            piHopSnapshots,
-            workdir,
-            {
-              ...process.env,
-              ...(release?.env ?? {}),
-            } as Record<string, string>,
-            seamWorkdir
-          );
+      beforeRetry: async ({ previous }) => {
+        // Only the 2xx stream stop needs a clean hop; other hops retain the checkout.
+        if (!isStreamInterruptedHopResult(previous.result)) return true;
+        const clean = await resetPiHopWorktreeForCleanHop(
+          piHopSnapshots,
+          workdir,
+          {
+            ...process.env,
+            ...(release?.env ?? {}),
+          } as Record<string, string>,
+          seamWorkdir
+        );
+        if (!clean) {
+          log(`pi worker clean handoff unavailable after ${previous.route.name}; retrying on a fresh checkout`);
+          return false;
         }
-        // Fresh store only after the stream stop; other hops share the parent store.
+        cleanAttemptPending = true;
+        return true;
+      },
+      invoke: async (route, ctx) => {
+        const needsCleanHop = cleanAttemptPending && ctx.attemptIndex > 0;
+        cleanAttemptPending = false;
+        // Fresh store only after the clean handoff; other hops share the parent store.
         const routeStore = needsCleanHop ? new WorkerResultStore() : store;
         if (needsCleanHop) workerRouteStores.set(ctx.sessionId, routeStore);
         const piBefore = await snapshotPiHopWorktree(workdir, seamWorkdir);
@@ -1918,7 +1926,6 @@ export async function runPiWorkerJob(
           if (invoked.verifyNote !== undefined) piVerifyNote = invoked.verifyNote;
           if (invoked.quotaSkip !== undefined) piVerifyQuotaSkip = invoked.quotaSkip;
           piResult = invoked.adapterResult;
-          prevHopResult = piResult;
           return piResult;
         } finally {
           const piAfter = await snapshotPiHopWorktree(workdir, seamWorkdir);
@@ -1975,7 +1982,11 @@ export async function runPiWorkerJob(
           stamp
         );
         if (transient.action === "infra-throw") throw transient.error;
-        await savePi({ kind: "error", error: reason, piAttempt: stamp });
+        log(
+          `pi ${opts.kind} retry exhausted ${opts.owner}/${opts.repo}#${opts.issueNumber}` +
+            `${opts.prNumber !== undefined ? `#${opts.prNumber}` : ""}` +
+            `${opts.headSha ? `@${opts.headSha}` : ""}: ${reason}`
+        );
       }
       await savePi({ kind: "error", error: reason, piAttempt: stamp });
       if (opts.kind === "follow-up" && followUpGateState?.hasFeedbackWork === true)
