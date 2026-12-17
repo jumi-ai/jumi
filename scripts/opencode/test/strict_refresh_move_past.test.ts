@@ -33,6 +33,9 @@ function pull(number: number, overrides: Partial<Pull> = {}): Pull {
   };
 }
 
+// Matches the Postgres suite's far-future sentinel, which must be a representable Date.
+const FAR_FUTURE_MS = Date.UTC(2100, 0, 1);
+
 const policy = {
   giteaUrl: "https://github.com",
   allowedOrgs: ["o"],
@@ -361,7 +364,7 @@ describe("GitHub strict refresh moves past current heads (#1375)", () => {
     expect(enqueued).toHaveLength(1);
     expect(enqueued[0]?.prNumber).toBe(1371);
     expect(enqueued[0]?.strictBaseSha).toBe("base-tip");
-    expect(await slots.listAdmitNextDue(Number.MAX_SAFE_INTEGER)).toHaveLength(0);
+    expect(await slots.listAdmitNextDue(FAR_FUTURE_MS)).toHaveLength(0);
   });
 
   test("a disarmed PR earns no refresh and the obligation is consumed conclusively", async () => {
@@ -408,7 +411,7 @@ describe("GitHub strict refresh moves past current heads (#1375)", () => {
       nowMs: 2_000,
     });
     expect(enqueued).toHaveLength(0);
-    expect(await slots.listAdmitNextDue(Number.MAX_SAFE_INTEGER)).toHaveLength(0);
+    expect(await slots.listAdmitNextDue(FAR_FUTURE_MS)).toHaveLength(0);
   });
 
   test("missing branch or failed admit-next recording reports failure for redelivery", async () => {

@@ -31,6 +31,10 @@ function pull(number: number, overrides: Partial<Pull> = {}): Pull {
   };
 }
 
+// listAdmitNextDue serializes nowMs as an ISO timestamp on Postgres, so the
+// "far future" sentinel has to be a representable Date (MAX_SAFE_INTEGER is not).
+const FAR_FUTURE_MS = Date.UTC(2100, 0, 1);
+
 const policy = {
   giteaUrl: "https://github.com",
   allowedOrgs: ["o"],
@@ -197,7 +201,7 @@ describePg("GitHub strict refresh moves past current heads on postgres (#1375)",
     expect(enqueued).toHaveLength(1);
     expect(enqueued[0]?.prNumber).toBe(1371);
     expect(enqueued[0]?.strictBaseSha).toBe("base-tip");
-    expect(await restarted.listAdmitNextDue(Number.MAX_SAFE_INTEGER)).toHaveLength(0);
+    expect(await restarted.listAdmitNextDue(FAR_FUTURE_MS)).toHaveLength(0);
   });
 
   test("a disarmed behind PR earns no refresh and the obligation is consumed", async () => {
@@ -219,7 +223,7 @@ describePg("GitHub strict refresh moves past current heads on postgres (#1375)",
       nowMs: 2_000,
     });
     expect(enqueued).toHaveLength(0);
-    expect(await slots.listAdmitNextDue(Number.MAX_SAFE_INTEGER)).toHaveLength(0);
+    expect(await slots.listAdmitNextDue(FAR_FUTURE_MS)).toHaveLength(0);
   });
 
   test("an enqueue failure keeps the admitted intent for the next tick after restart", async () => {
