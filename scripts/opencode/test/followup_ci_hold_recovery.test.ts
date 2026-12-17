@@ -253,6 +253,49 @@ describe("follow-up CI hold recovery pacing", () => {
     expect(await findFollowUpCiHold(store, holdKey)).toBeDefined();
   }, 15000);
 
+  test("sequential duplicate tick at the same timestamp keeps one-minute pacing", async () => {
+    const store = new MemoryReviewJobStore();
+    const firstKey = followUpHoldKey("o", "r", 100, HEAD);
+    const secondKey = followUpHoldKey("o", "r", 101, HEAD);
+    await seedHold(store, {
+      jobKey: firstKey,
+      prNumber: 100,
+      firstSeenMs: NOW - FOLLOWUP_CI_HOLD_INITIAL_DELAY_MS,
+      waitUntilMs: NOW,
+    });
+    await seedHold(store, {
+      jobKey: secondKey,
+      prNumber: 101,
+      delivery: "followup-2",
+      firstSeenMs: NOW - FOLLOWUP_CI_HOLD_INITIAL_DELAY_MS,
+      waitUntilMs: NOW,
+    });
+    const { api, calls } = makeApi({ ci: "pending" });
+    const queue = { enqueue: () => ({ key: "k", queued: true }) };
+    const opts = (nowMs: number) => recoverOpts(store, api, queue, nowMs, { limit: 1 });
+
+    expect(await recoverFollowUpCiHolds(opts(NOW))).toEqual({ checked: 1, released: 0, rearmed: 1, dropped: 0 });
+    expect(calls.getPR).toBe(1);
+
+    // Same timestamp after the first pass finished: the second due hold waits.
+    expect(await recoverFollowUpCiHolds(opts(NOW))).toEqual({ checked: 0, released: 0, rearmed: 0, dropped: 0 });
+    expect(await recoverFollowUpCiHolds(opts(NOW + 59_999))).toEqual({
+      checked: 0,
+      released: 0,
+      rearmed: 0,
+      dropped: 0,
+    });
+    expect(calls.getPR).toBe(1);
+
+    expect(await recoverFollowUpCiHolds(opts(NOW + 60_000))).toEqual({
+      checked: 1,
+      released: 0,
+      rearmed: 1,
+      dropped: 0,
+    });
+    expect(calls.getPR).toBe(2);
+  }, 15000);
+
   test("unknown worker selection and missing fields retain without early forge reads", async () => {
     const store = new MemoryReviewJobStore();
     await seedHold(store);
@@ -552,62 +595,50 @@ describe("follow-up CI hold recovery decisions", () => {
   test("failed release/defer writes back off instead of retrying every tick", async () => {
     const memory = new MemoryReviewJobStore();
     const holds = new Map<string, Record<string, unknown>>();
-    let failRearm = true;
-    let failFind = true;
+    let failWrites = true;
     const sql = {
       unsafe: async (query: string, params: unknown[] = []) => {
         const q = query.trim();
-        if (/CREATE TABLE IF NOT EXISTS followup_ci_holds/i.test(q)) return [];
-        if (/INSERT INTO followup_ci_holds/i.test(q)) {
+        if (/^INSERT INTO followup_ci_holds/i.test(q)) {
           const jobKey = String(params[0]);
-          if (holds.has(jobKey)) return [];
-          holds.set(jobKey, {
-            job_key: jobKey,
-            owner: params[1],
-            repo: params[2],
-            pr_number: params[3],
-            issue_number: params[4],
-            head_sha: params[5],
-            delivery: params[6],
-            generation: params[7],
-            first_seen_ms: params[8],
-            wait_until_ms: params[9],
-          });
-          return [{ job_key: jobKey }];
+          if (!holds.has(jobKey)) {
+            holds.set(jobKey, {
+              job_key: jobKey,
+              owner: params[1],
+              repo: params[2],
+              pr_number: params[3],
+              issue_number: params[4],
+              head_sha: params[5],
+              delivery: params[6],
+              generation: params[7],
+              first_seen_ms: params[8],
+              wait_until_ms: params[9],
+            });
+          }
+          return [];
+        }
+        if (failWrites && /followup_ci_holds/i.test(q) && /(WHERE job_key = \$1|SET wait_until_ms)/i.test(q)) {
+          throw new Error("hold storage failed");
         }
         if (/SELECT .* FROM followup_ci_holds WHERE job_key = \$1/i.test(q)) {
-          if (failFind) throw new Error("hold read failed");
           const row = holds.get(String(params[0]));
           return row ? [{ ...row }] : [];
         }
         if (/SELECT .* FROM followup_ci_holds WHERE wait_until_ms <= \$1/i.test(q)) {
-          const dueBefore = Number(params[0]);
-          const limit = Number(params[1]);
           return [...holds.values()]
-            .filter((row) => Number(row.wait_until_ms) <= dueBefore)
+            .filter((row) => Number(row.wait_until_ms) <= Number(params[0]))
             .sort(
               (a, b) =>
                 Number(a.wait_until_ms) - Number(b.wait_until_ms) ||
                 Number(a.first_seen_ms) - Number(b.first_seen_ms) ||
                 String(a.job_key).localeCompare(String(b.job_key))
             )
-            .slice(0, limit)
+            .slice(0, Number(params[1]))
             .map((row) => ({ ...row }));
         }
         if (/UPDATE followup_ci_holds SET wait_until_ms = \$2/i.test(q)) {
-          if (failRearm) throw new Error("hold rearm failed");
           const row = holds.get(String(params[0]));
           if (row) row.wait_until_ms = params[1];
-          return [];
-        }
-        if (/UPDATE followup_ci_holds SET delivery = \$2/i.test(q)) {
-          const row = holds.get(String(params[0]));
-          if (row) row.delivery = params[1];
-          return [];
-        }
-        if (/DELETE FROM followup_ci_holds/i.test(q)) {
-          holds.delete(String(params[0]));
-          return [];
         }
         return [];
       },
@@ -638,6 +669,10 @@ describe("follow-up CI hold recovery decisions", () => {
     expect(first).toEqual({ checked: 1, released: 0, rearmed: 0, dropped: 0 });
     expect(calls.getPR).toBe(1);
 
+    const duplicate = await recoverFollowUpCiHolds(recoverOpts(holdStore, api, queue, NOW));
+    expect(duplicate).toEqual({ checked: 0, released: 0, rearmed: 0, dropped: 0 });
+    expect(calls.getPR).toBe(1);
+
     const backedOff = await recoverFollowUpCiHolds(recoverOpts(holdStore, api, queue, NOW + 60_000));
     expect(backedOff).toEqual({ checked: 0, released: 0, rearmed: 0, dropped: 0 });
     expect(calls.getPR).toBe(1);
@@ -647,8 +682,7 @@ describe("follow-up CI hold recovery decisions", () => {
     );
     expect(retried).toEqual({ checked: 1, released: 0, rearmed: 0, dropped: 0 });
     expect(calls.getPR).toBe(2);
-    failRearm = false;
-    failFind = false;
+    failWrites = false;
   }, 20000);
 
   test("rate-limited settings reads during recovery stop the pass and honor the reset", async () => {

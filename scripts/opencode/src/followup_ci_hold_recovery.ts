@@ -88,12 +88,6 @@ function routerKey(store: object): object {
   return sql && typeof sql === "object" ? (sql as object) : store;
 }
 
-function clearRouterTransient(key: object): void {
-  pendingRetire.delete(key);
-  holdBackoffUntil.delete(key);
-  pendingDefer.delete(key);
-}
-
 function pendingRetireFor(store: object): Set<string> {
   const key = routerKey(store);
   let set = pendingRetire.get(key);
@@ -492,9 +486,10 @@ export async function recoverFollowUpCiHolds(opts: FollowUpCiHoldRecoveryOpts): 
   const stateKey = routerKey(key);
   let state = routerStates.get(stateKey);
   if (state?.inFlight) return state.inFlight;
-  if (!state || nowMs < state.lastStartedMs || (nowMs === state.lastStartedMs && nowMs >= state.blockedUntilMs)) {
-    clearRouterTransient(stateKey);
-    state = { lastStartedMs: Number.NEGATIVE_INFINITY, blockedUntilMs: 0 };
+  if (!state || nowMs < state.lastStartedMs) {
+    // A backwards clock starts a new pacing window; outstanding hold backoff,
+    // deferral and retirement state still apply to the same durable holds.
+    state = { lastStartedMs: Number.NEGATIVE_INFINITY, blockedUntilMs: state?.blockedUntilMs ?? 0 };
     routerStates.set(stateKey, state);
   }
   if (nowMs < state.blockedUntilMs) return emptySummary();
