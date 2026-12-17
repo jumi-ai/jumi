@@ -9,8 +9,6 @@ import {
   isReviewReadyForStrictRefresh,
   isStrictRefreshBehind,
   readStrictReviewGreen,
-  requireGithubBehindForReviewGreen,
-  settleAdmittedLiveTip,
   strictPendingFollowUpChecker,
 } from "./strict_refresh_ancestry.ts";
 import {
@@ -21,8 +19,8 @@ import {
   resolveStrictPolicyWithFallback,
   withGiteaArmed,
 } from "./strict_refresh_gitea.ts";
+import { nextStrictRetry } from "./strict_refresh_obligation.ts";
 import {
-  admitNextBackoffMs,
   compareStrictRefreshOrder,
   isStrictRefreshBlocked,
   isStrictRefreshTerminalEvidence,
@@ -481,6 +479,39 @@ export async function drainGithubRetryDueOnTick(opts: {
   const { slots, api, policy, slot, nowMs: now, log } = opts;
   const pending = slot.pendingJob;
   if (!pending) return { handled: false, enqueued: 0 };
+  const deferRetry = async (opts: {
+    generation: number;
+    retryMarker: string | null | undefined;
+    reason: string;
+    pendingJob: StrictRefreshPendingJob | null | undefined;
+  }): Promise<void> => {
+    const next = nextStrictRetry(opts.retryMarker, now);
+    try {
+      if (!next) {
+        await slots.markNeedsKick(slot.owner, slot.repo, slot.baseBranch, opts.generation, opts.reason, now);
+        log?.(
+          `strict refresh slot ${slot.owner}/${slot.repo}#${slot.baseBranch} needs attention (holder #${slot.prNumber}): ${opts.reason}`
+        );
+        return;
+      }
+      await slots.setRetry(
+        slot.owner,
+        slot.repo,
+        slot.baseBranch,
+        opts.generation,
+        next.marker,
+        next.dueAtMs,
+        opts.reason,
+        now,
+        opts.pendingJob ?? null
+      );
+      log?.(
+        `strict refresh slot ${slot.owner}/${slot.repo}#${slot.baseBranch} retry ${next.count} for #${slot.prNumber} due in ${next.dueAtMs - now}ms: ${opts.reason}`
+      );
+    } catch (err) {
+      log?.(`strict refresh retry defer failed: ${errorMessage(err)}`);
+    }
+  };
   let defaultBranch = (pending.defaultBranch ?? "").trim();
   let cloneUrl = (pending.cloneUrl ?? "").trim();
   let repoReadFailed = false;
@@ -495,21 +526,12 @@ export async function drainGithubRetryDueOnTick(opts: {
     }
   }
   if (!defaultBranch || !cloneUrl) {
-    try {
-      await slots.setRetry(
-        slot.owner,
-        slot.repo,
-        slot.baseBranch,
-        slot.generation ?? 1,
-        slot.retryMarker ?? "",
-        now + admitNextBackoffMs(0),
-        repoReadFailed ? "repo lookup failed" : "repo info unreadable",
-        now,
-        pending
-      );
-    } catch (err) {
-      log?.(`strict refresh retry defer failed: ${errorMessage(err)}`);
-    }
+    await deferRetry({
+      generation: slot.generation ?? 1,
+      retryMarker: slot.retryMarker,
+      reason: repoReadFailed ? "repo lookup failed" : "repo info unreadable",
+      pendingJob: pending,
+    });
     return { handled: true, enqueued: 0 };
   }
   const result = await shouldEnqueueStrictRefreshOnPush(
@@ -532,7 +554,7 @@ export async function drainGithubRetryDueOnTick(opts: {
     slots,
     now,
     opts.hasPendingFollowUp,
-    false,
+    undefined,
     { recordDefer: true, retryDue: true }
   );
   let enqueued = 0;
@@ -562,24 +584,19 @@ export async function drainGithubRetryDueOnTick(opts: {
     log?.(`strict refresh retry slot lookup failed: ${errorMessage(err)}`);
   }
   if (result.deferred || held) {
-    try {
-      if (held) {
-        await slots.setRetry(
-          slot.owner,
-          slot.repo,
-          slot.baseBranch,
-          slot.generation ?? 1,
-          slot.retryMarker ?? "",
-          now + admitNextBackoffMs(0),
-          result.reason ?? (result.deferred ? "deferred" : "scan inconclusive"),
-          now,
-          held.pendingJob ?? pending
-        );
-      } else {
+    if (held) {
+      await deferRetry({
+        generation: slot.generation ?? 1,
+        retryMarker: held.retryMarker ?? slot.retryMarker,
+        reason: result.reason ?? (result.deferred ? "deferred" : "scan inconclusive"),
+        pendingJob: held.pendingJob ?? pending,
+      });
+    } else {
+      try {
         await slots.deferAdmitNext?.(slot.owner, slot.repo, slot.baseBranch, now);
+      } catch (err) {
+        log?.(`strict refresh retry defer failed: ${errorMessage(err)}`);
       }
-    } catch (err) {
-      log?.(`strict refresh retry defer failed: ${errorMessage(err)}`);
     }
     return { handled: true, enqueued: 0 };
   }
@@ -1068,8 +1085,6 @@ export async function shouldEnqueueStrictRefreshForPR(opts: {
   slots?: StrictRefreshSlotStore;
   nowMs?: number;
   hasPendingFollowUp?: StrictPendingFollowUp;
-  /** Live target tip for the review-green wake (issue #1226): anchors the admitted job instead of stale base.sha. */
-  liveBaseSha?: string;
   reviewLast?: boolean;
   /** Review-success scan: skip the triggering PR's own gates and let the ordered scan choose. */
   scanAllCandidates?: boolean;
@@ -1220,7 +1235,7 @@ export async function shouldEnqueueStrictRefreshForPR(opts: {
       trigger: { event: "pull_request", sender: opts.sender ?? "pull_request" },
       mergeOnly: true,
       strictRefresh: true,
-      ...(opts.liveBaseSha?.trim() || pr.base?.sha ? { strictBaseSha: opts.liveBaseSha?.trim() || pr.base.sha } : {}),
+      ...(pr.base?.sha ? { strictBaseSha: pr.base.sha } : {}),
     };
   }
   const now = opts.nowMs ?? Date.now();
@@ -1246,9 +1261,8 @@ export async function shouldEnqueueStrictRefreshForPR(opts: {
   const baseSha = pr.base?.sha ?? "";
   // The triggering PR's base.sha can be stale (older than the slot's tip):
   // anchor on the held slot's base so waiter activity never downgrades the
-  // tip or spuriously re-refreshes the holder. A free slot uses the live
-  // target tip when the review-green wake established it (issue #1226),
-  // otherwise the PR's tip.
+  // tip or spuriously re-refreshes the holder. A free slot uses the PR's
+  // tip until the live scan supplies the target tip.
   let heldBefore: { baseSha: string; prNumber: number } | undefined;
   if (slots) {
     try {
@@ -1258,8 +1272,7 @@ export async function shouldEnqueueStrictRefreshForPR(opts: {
       // Fail open to the PR's tip; reconcile re-reads under lock.
     }
   }
-  const liveBase = (opts.liveBaseSha ?? "").trim();
-  const effBase = heldBefore?.baseSha || liveBase || baseSha;
+  const effBase = heldBefore?.baseSha || baseSha;
   let terminal: { prNumber: number; headSha: string; baseSha: string } | undefined;
   if (slots) {
     try {
@@ -1288,7 +1301,7 @@ export async function shouldEnqueueStrictRefreshForPR(opts: {
     opts.outcome.deferred = true;
     opts.outcome.reason ??= collected.deferredReason;
   }
-  const finalBase = heldBefore?.baseSha || liveBase || collected.liveTip || baseSha;
+  const finalBase = heldBefore?.baseSha || collected.liveTip || baseSha;
   const ready =
     gitea && !opts.reviewLast ? await keepGiteaBehind(api, collected.ready, owner, repo, opts.log) : collected.ready;
   if (ready.length === 0) {
@@ -1576,35 +1589,22 @@ export async function shouldEnqueueStrictRefreshOnReviewGreen(opts: {
     return { job: null, deferred: false };
   }
   // Behind-ness is established, never guessed: Gitea's compare, or GitHub's
-  // live target ancestry (issue #1226). Stale PR `base.sha` values and
-  // `clean`, missing or computing merge-state strings never decide freshness.
-  // Review-last skips the behind precondition (no write when current).
-  let liveBaseSha: string | undefined;
-  if (!opts.reviewLast && gitea) {
-    let behind = false;
-    try {
-      behind = await readGiteaBehindForPull(api, owner, repo, fresh, log);
-    } catch (err) {
-      log?.(`strict refresh review-green behind lookup failed: ${errorMessage(err)}`);
-      return defer(baseBranch);
+  // merge-state fallback when the forge exposes no live tip/compare (live
+  // GitHub wakes return above). Review-last skips the behind precondition
+  // (no write when current).
+  if (!opts.reviewLast) {
+    if (gitea) {
+      let behind = false;
+      try {
+        behind = await readGiteaBehindForPull(api, owner, repo, fresh, log);
+      } catch (err) {
+        log?.(`strict refresh review-green behind lookup failed: ${errorMessage(err)}`);
+        return defer(baseBranch);
+      }
+      if (!behind) return { job: null, deferred: false };
+    } else if (!isStrictRefreshBehind(fresh)) {
+      return { job: null, deferred: false };
     }
-    if (!behind) return { job: null, deferred: false };
-  } else if (!opts.reviewLast && !gitea) {
-    // Live target ancestry (issue #1226); stale base.sha and merge-state never decide.
-    const greenBehind = await requireGithubBehindForReviewGreen({
-      api,
-      owner,
-      repo,
-      baseBranch,
-      headSha: fresh.head.sha,
-      prNumber: fresh.number,
-      gitea,
-      ...(log ? { log } : {}),
-    });
-    if (greenBehind.kind === "unknown") return defer(baseBranch);
-    if (greenBehind.kind === "behind") liveBaseSha = greenBehind.liveTip;
-    else if (greenBehind.kind === "current") return { job: null, deferred: false };
-    else if (!isStrictRefreshBehind(fresh)) return { job: null, deferred: false };
   }
   const { strict: strictness, requiredContexts } = await strictPolicyForBranch(
     api,
@@ -1683,37 +1683,12 @@ export async function shouldEnqueueStrictRefreshOnReviewGreen(opts: {
       nowMs: now,
       ...(opts.hasPendingFollowUp ? { hasPendingFollowUp: opts.hasPendingFollowUp } : {}),
       ...(opts.reviewLast ? { reviewLast: true as const } : {}),
-      ...(liveBaseSha ? { liveBaseSha } : {}),
     });
   } catch (err) {
     log?.(`strict refresh review-green reconcile failed: ${errorMessage(err)}`);
     return defer(baseBranch);
   }
-  if (job) {
-    // Live ancestry for the admitted candidate (issue #1226).
-    if (liveBaseSha && !gitea && !opts.reviewLast) {
-      if (typeof job.prNumber !== "number" || !job.headSha) return { job, deferred: false };
-      const settled = await settleAdmittedLiveTip({
-        api,
-        owner,
-        repo,
-        baseBranch,
-        liveBaseSha,
-        admittedPrNumber: job.prNumber,
-        admittedHeadSha: job.headSha,
-        job,
-        ...(opts.slots ? { slots: opts.slots } : {}),
-        nowMs: now,
-        ...(log ? { log } : {}),
-      });
-      if (!settled.job) {
-        if (settled.deferred) return defer(baseBranch);
-        return { job: null, deferred: false };
-      }
-      job = settled.job;
-    }
-    return { job, deferred: false };
-  }
+  if (job) return { job, deferred: false };
   // The head proved green above; a null below with a free slot means the
   // second read hit a transient (open-pull/slot/verdict re-read) rather
   // than terminal evidence, so record the admit-next obligation instead of

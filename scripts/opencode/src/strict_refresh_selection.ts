@@ -1,9 +1,11 @@
 import { type IssueApi, isAssignedForeignPR, isEligibleWorkerPR, isInScopeJumiPR } from "./gitea_issues.ts";
 import type { BranchProtection, Check, Pull } from "./ports.ts";
 import {
-  extractLiveBehindCount,
+  compareLiveBehind,
+  type GithubLiveBehindApi,
   hasGithubLiveBehindCapability,
   isReviewReadyForStrictRefresh,
+  readLiveTip,
   readStrictReviewReadiness,
   type StrictPendingFollowUp,
 } from "./strict_refresh_ancestry.ts";
@@ -308,60 +310,6 @@ export async function strictPolicyForBranch(
   }
 }
 
-type LiveCompareApi = Partial<{
-  getBranchHeadSha: (owner: string, repo: string, branch: string) => Promise<string>;
-  compareCommits: (
-    owner: string,
-    repo: string,
-    basehead: string
-  ) => Promise<{
-    totalCommits?: unknown;
-    behindBy?: unknown;
-    aheadBy?: unknown;
-    behind_by?: unknown;
-    ahead_by?: unknown;
-    total_commits?: unknown;
-  }>;
-}>;
-
-interface LiveTipState {
-  tip?: string;
-  unknownReason?: string;
-}
-
-async function readLiveTipOnce(opts: {
-  api: LiveCompareApi;
-  owner: string;
-  repo: string;
-  baseBranch: string;
-  state: LiveTipState;
-  log?: (message: string) => void;
-}): Promise<LiveTipState> {
-  if (opts.state.tip || opts.state.unknownReason) return opts.state;
-  const getTip = opts.api.getBranchHeadSha;
-  if (typeof getTip !== "function") {
-    opts.state.unknownReason = "branch tip unreadable (missing entrypoint)";
-    return opts.state;
-  }
-  try {
-    const tip = await getTip.call(opts.api, opts.owner, opts.repo, opts.baseBranch);
-    if (typeof tip === "string" && tip.trim()) {
-      opts.state.tip = tip.trim();
-      return opts.state;
-    }
-    opts.log?.(
-      `strict refresh live branch tip unreadable for ${opts.owner}/${opts.repo}@${opts.baseBranch}: empty tip`
-    );
-    opts.state.unknownReason = "branch tip unreadable (empty tip)";
-  } catch (err) {
-    opts.log?.(
-      `strict refresh live branch tip unreadable for ${opts.owner}/${opts.repo}@${opts.baseBranch}: ${errorMessage(err)}`
-    );
-    opts.state.unknownReason = `branch tip unreadable (${errorMessage(err)})`;
-  }
-  return opts.state;
-}
-
 export interface StrictReadyCollection {
   ready: Pull[];
   deferredReason?: string;
@@ -396,7 +344,7 @@ export async function collectReadyStrictCandidates(opts: {
   api: Partial<
     Pick<IssueApi, "getRepo" | "getRepoFile" | "listPullCommits" | "getPR" | "listCommitStatuses" | "listCheckRuns">
   > &
-    LiveCompareApi;
+    GithubLiveBehindApi;
   defaultBranch: string;
   baseBranch: string;
   requiredContexts?: string[];
@@ -461,7 +409,8 @@ export async function collectReadyStrictCandidates(opts: {
   const ready: Pull[] = [];
   if (liveGithub) {
     const currentPrNumbers: number[] = [];
-    const tipState: LiveTipState = {};
+    let liveTip: string | undefined;
+    let tipReason: string | undefined;
     let deferredReason: string | undefined;
     let unknown = false;
     const defer = (reason: string, unknownFailure: boolean) => {
@@ -507,43 +456,44 @@ export async function collectReadyStrictCandidates(opts: {
         }
         continue;
       }
-      const tipReady = await readLiveTipOnce({
-        api,
-        owner,
-        repo,
-        baseBranch,
-        state: tipState,
-        ...(log ? { log } : {}),
-      });
-      if (!tipReady.tip) {
-        defer(tipReady.unknownReason ?? "branch tip unreadable", true);
+      if (!liveTip && !tipReason) {
+        const read = await readLiveTip({
+          api,
+          owner,
+          repo,
+          baseBranch,
+          label: "live",
+          ...(log ? { log } : {}),
+        });
+        if ("unknown" in read) tipReason = read.reason;
+        else liveTip = read.tip;
+      }
+      if (!liveTip) {
+        defer(tipReason ?? "branch tip unreadable", true);
         break;
       }
       if (
         terminal &&
         terminal.prNumber === candidate.number &&
         (terminal.headSha ?? "").toLowerCase() === (candidate.head.sha ?? "").toLowerCase() &&
-        (terminal.baseSha ?? "").toLowerCase() === tipReady.tip.toLowerCase()
+        (terminal.baseSha ?? "").toLowerCase() === liveTip.toLowerCase()
       ) {
         continue;
       }
-      let behind: number | undefined;
-      try {
-        const res = await api.compareCommits?.call(api, owner, repo, `${tipReady.tip}...${candidate.head.sha}`);
-        behind = extractLiveBehindCount(res ?? {});
-      } catch (err) {
-        log?.(`strict refresh live compare unreadable for ${owner}/${repo}#${candidate.number}: ${errorMessage(err)}`);
-        defer(`compare unreadable (${errorMessage(err)})`, true);
+      const compared = await compareLiveBehind({
+        api,
+        owner,
+        repo,
+        liveTip,
+        headSha: candidate.head.sha,
+        label: "live",
+        ...(log ? { log } : {}),
+      });
+      if ("unknown" in compared) {
+        defer(compared.reason, true);
         break;
       }
-      if (behind === undefined) {
-        log?.(
-          `strict refresh live compare incomplete for ${owner}/${repo}#${candidate.number}: behind count unreadable`
-        );
-        defer("compare incomplete (behind count unreadable)", true);
-        break;
-      }
-      if (behind <= 0) {
+      if (compared.behind <= 0) {
         currentPrNumbers.push(candidate.number);
         log?.(`strict refresh #${candidate.number} already current; skipping merge-only wake`);
         continue;
@@ -556,7 +506,7 @@ export async function collectReadyStrictCandidates(opts: {
       liveHandled: true,
       ...(deferredReason ? { deferredReason } : {}),
       ...(unknown ? { unknown: true } : {}),
-      ...(tipState.tip ? { liveTip: tipState.tip } : {}),
+      ...(liveTip ? { liveTip } : {}),
       ...(currentPrNumbers.length > 0 ? { currentPrNumbers } : {}),
     };
   }

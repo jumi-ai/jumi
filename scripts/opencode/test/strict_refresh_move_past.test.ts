@@ -75,6 +75,7 @@ function liveGithub(opts: {
   compare?: (owner: string, repo: string, basehead: string) => Promise<{ behind_by: number }>;
   branch?: () => Promise<unknown>;
   statuses?: (headSha: string) => Check[];
+  reviewLast?: boolean;
 }) {
   const calls: Record<string, number> = {};
   const count = (name: string) => {
@@ -111,7 +112,7 @@ function liveGithub(opts: {
       return opts.statuses ? opts.statuses(headSha) : [reviewCheck("success")];
     },
     listCheckRuns: async () => [],
-    getRepoFile: async () => ({ found: false }),
+    getRepoFile: async () => (opts.reviewLast ? { found: true, content: "review_last: true\n" } : { found: false }),
     getRepo: async () => {
       count("getRepo");
       if (opts.repo) return opts.repo();
@@ -431,6 +432,119 @@ describe("GitHub strict refresh moves past current heads (#1375)", () => {
       expect(kept?.pendingJob?.prNumber).toBe(scenario.holder);
       expect(kept?.lastError).toBe("holder review not ready");
     }
+  });
+
+  test("a due retry in review-last mode re-enqueues the stored intent despite no green verdict", async () => {
+    const slots = new MemoryStrictRefreshSlotStore();
+    const pending = pendingJob(1363);
+    await slots.tryAdmit(
+      {
+        owner: "o",
+        repo: "r",
+        baseBranch: "main",
+        prNumber: 1363,
+        headSha: "head-1363",
+        baseSha: "base-old",
+        admittedAtMs: 1_000,
+        updatedAtMs: 1_000,
+      },
+      pending
+    );
+    const held = await slots.getSlot("o", "r", "main");
+    await slots.setRetry(
+      "o",
+      "r",
+      "main",
+      held?.generation ?? 1,
+      "strict-refresh-retry:1:500",
+      2_000,
+      "503",
+      2_000,
+      pending
+    );
+    const { api } = liveGithub({
+      pulls: replayPulls(),
+      behind: replayBehind,
+      reviewLast: true,
+      statuses: () => [reviewCheck("pending")],
+    });
+    const enqueued: IssueJob[] = [];
+    const summary = await expireStrictRefreshSlotsOnTick({
+      slots,
+      api: api as never,
+      policy,
+      enqueueIssue: async (job) => {
+        enqueued.push(job);
+        return { queued: true, key: `k-${job.prNumber}` };
+      },
+      log: () => undefined,
+      nowMs: 2_000,
+    });
+    expect(summary.enqueued).toBe(1);
+    expect(enqueued[0]?.prNumber).toBe(1363);
+    expect(enqueued[0]?.strictBaseSha).toBe("base-old");
+  });
+
+  test("a due retry deferral advances the bounded budget and then needs-kick", async () => {
+    const slots = new MemoryStrictRefreshSlotStore();
+    const pending = pendingJob(1363);
+    await slots.tryAdmit(
+      {
+        owner: "o",
+        repo: "r",
+        baseBranch: "main",
+        prNumber: 1363,
+        headSha: "head-1363",
+        baseSha: "base-old",
+        admittedAtMs: 1_000,
+        updatedAtMs: 1_000,
+      },
+      pending
+    );
+    const held = await slots.getSlot("o", "r", "main");
+    await slots.setRetry(
+      "o",
+      "r",
+      "main",
+      held?.generation ?? 1,
+      "strict-refresh-retry:4:500",
+      2_000,
+      "503",
+      2_000,
+      pending
+    );
+    const { api } = liveGithub({
+      pulls: replayPulls(),
+      behind: replayBehind,
+      branch: async () => {
+        throw new Error("GitHub GET /repos/o/r/branches/main → 503");
+      },
+    });
+    const enqueued: IssueJob[] = [];
+    const tick = (nowMs: number) =>
+      expireStrictRefreshSlotsOnTick({
+        slots,
+        api: api as never,
+        policy,
+        enqueueIssue: async (job) => {
+          enqueued.push(job);
+          return { queued: true, key: "k" };
+        },
+        log: () => undefined,
+        nowMs,
+      });
+    const first = await tick(2_000);
+    expect(first.enqueued).toBe(0);
+    const kept = await slots.getSlot("o", "r", "main");
+    expect(kept?.phase).toBe("retry");
+    expect(kept?.retryMarker).toBe("strict-refresh-retry:5:500");
+    expect(kept?.dueAtMs).toBe(2_000 + 300_000);
+    const second = await tick(kept?.dueAtMs ?? 0);
+    expect(second.enqueued).toBe(0);
+    const exhausted = await slots.getSlot("o", "r", "main");
+    expect(exhausted?.phase).toBe("needs-kick");
+    expect(exhausted?.dueAtMs).toBeNull();
+    expect(exhausted?.lastError).toBe("strictness unknown");
   });
 
   test("slot expiry skips the current holder and admits the behind head", async () => {

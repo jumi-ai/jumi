@@ -1,7 +1,6 @@
 import { JUMI_REVIEW_CONTEXT } from "./ci.ts";
 import type { IssueApi } from "./gitea_issues.ts";
 import type { Check, Pull } from "./ports.ts";
-import type { StrictRefreshSlotStore } from "./strict_refresh_queue.ts";
 import { errorMessage } from "./util/error.ts";
 
 /**
@@ -12,7 +11,7 @@ import { errorMessage } from "./util/error.ts";
  */
 type GithubLiveBehind = { behind: boolean; liveTip: string } | { unknown: true; reason: string };
 
-type GithubLiveBehindApi = Partial<{
+export type GithubLiveBehindApi = Partial<{
   getBranchHeadSha: (owner: string, repo: string, branch: string) => Promise<string>;
   compareCommits: (
     owner: string,
@@ -44,7 +43,7 @@ export function isStrictRefreshBehind(pr: Pull): boolean {
 }
 
 /** Shared behind-count read: `behind_by`/`behindBy` win, `total_commits` fakes fall back. */
-export function extractLiveBehindCount(value: {
+function extractLiveBehindCount(value: {
   totalCommits?: unknown;
   behindBy?: unknown;
   aheadBy?: unknown;
@@ -66,6 +65,84 @@ export function extractLiveBehindCount(value: {
 }
 
 /**
+ * Read the live target branch tip for GitHub live ancestry (issue #1226).
+ * Missing entrypoints, empty tips and read failures are unknown (fail
+ * closed) with the same reason text everywhere so callers can defer.
+ */
+export async function readLiveTip(opts: {
+  api: unknown;
+  owner: string;
+  repo: string;
+  baseBranch: string;
+  label?: string;
+  log?: (message: string) => void;
+}): Promise<{ tip: string } | { unknown: true; reason: string }> {
+  const { api, owner, repo, baseBranch, log } = opts;
+  const label = opts.label ?? "live";
+  const getTip = (api as GithubLiveBehindApi | undefined)?.getBranchHeadSha;
+  if (typeof getTip !== "function" || !baseBranch.trim()) {
+    return { unknown: true, reason: "branch tip unreadable (missing entrypoint)" };
+  }
+  try {
+    const tip = await getTip.call(api as GithubLiveBehindApi, owner, repo, baseBranch);
+    if (typeof tip === "string" && tip.trim()) return { tip: tip.trim() };
+    log?.(`strict refresh ${label} branch tip unreadable for ${owner}/${repo}@${baseBranch}: empty tip`);
+    return { unknown: true, reason: "branch tip unreadable (empty tip)" };
+  } catch (err) {
+    log?.(`strict refresh ${label} branch tip unreadable for ${owner}/${repo}@${baseBranch}: ${errorMessage(err)}`);
+    return { unknown: true, reason: `branch tip unreadable (${errorMessage(err)})` };
+  }
+}
+
+/**
+ * Compare the live target tip against one head (issue #1226). Returns the
+ * raw `behind_by` count; unreadable or incomplete compares are unknown
+ * (fail closed). `behind > 0` means behind, zero means current.
+ */
+export async function compareLiveBehind(opts: {
+  api: unknown;
+  owner: string;
+  repo: string;
+  liveTip: string;
+  headSha: string;
+  label?: string;
+  log?: (message: string) => void;
+}): Promise<{ behind: number } | { unknown: true; reason: string }> {
+  const { api, owner, repo, log } = opts;
+  const label = opts.label ?? "live";
+  const headSha = opts.headSha.trim();
+  const compare = (api as GithubLiveBehindApi | undefined)?.compareCommits;
+  if (typeof compare !== "function" || !headSha) {
+    return { unknown: true, reason: "compare unreadable (missing entrypoint)" };
+  }
+  let result: {
+    totalCommits?: unknown;
+    behindBy?: unknown;
+    aheadBy?: unknown;
+    behind_by?: unknown;
+    ahead_by?: unknown;
+    total_commits?: unknown;
+  };
+  try {
+    result = (await compare.call(
+      api as GithubLiveBehindApi,
+      owner,
+      repo,
+      `${opts.liveTip}...${headSha}`
+    )) as typeof result;
+  } catch (err) {
+    log?.(`strict refresh ${label} compare unreadable for ${owner}/${repo}@${headSha}: ${errorMessage(err)}`);
+    return { unknown: true, reason: `compare unreadable (${errorMessage(err)})` };
+  }
+  const behind = extractLiveBehindCount(result);
+  if (behind === undefined) {
+    log?.(`strict refresh ${label} compare incomplete for ${owner}/${repo}@${headSha}: behind count unreadable`);
+    return { unknown: true, reason: "compare incomplete (behind count unreadable)" };
+  }
+  return { behind };
+}
+
+/**
  * Establish whether the live target tip is reachable from the exact reviewed
  * head (issue #1226). Failures, incomplete counts and missing entrypoints are
  * unknown (fail closed): callers log the reason and defer through the
@@ -80,60 +157,27 @@ async function readGithubLiveBehind(opts: {
   log?: (message: string) => void;
 }): Promise<GithubLiveBehind> {
   const { api, owner, repo, baseBranch, headSha, log } = opts;
-  const getTip = api?.getBranchHeadSha;
-  if (typeof getTip !== "function" || !baseBranch.trim() || !headSha.trim()) {
-    return { unknown: true, reason: "branch tip unreadable (missing entrypoint)" };
-  }
-  let liveTip: string;
-  try {
-    const tip = await (getTip as NonNullable<GithubLiveBehindApi["getBranchHeadSha"]>).call(
-      api,
-      owner,
-      repo,
-      baseBranch
-    );
-    if (typeof tip !== "string" || !tip.trim()) {
-      log?.(`strict refresh review-green branch tip unreadable for ${owner}/${repo}@${baseBranch}: empty tip`);
-      return { unknown: true, reason: "branch tip unreadable (empty tip)" };
-    }
-    liveTip = tip.trim();
-  } catch (err) {
-    log?.(`strict refresh review-green branch tip unreadable for ${owner}/${repo}@${baseBranch}: ${errorMessage(err)}`);
-    return { unknown: true, reason: `branch tip unreadable (${errorMessage(err)})` };
-  }
-  const compare = api?.compareCommits;
-  if (typeof compare !== "function") {
-    return { unknown: true, reason: "compare unreadable (missing entrypoint)" };
-  }
-  let result: {
-    totalCommits?: unknown;
-    behindBy?: unknown;
-    aheadBy?: unknown;
-    behind_by?: unknown;
-    ahead_by?: unknown;
-    total_commits?: unknown;
-  };
-  try {
-    result = (await (compare as NonNullable<GithubLiveBehindApi["compareCommits"]>).call(
-      api,
-      owner,
-      repo,
-      `${liveTip}...${headSha.trim()}`
-    )) as typeof result;
-  } catch (err) {
-    log?.(
-      `strict refresh review-green compare unreadable for ${owner}/${repo}@${headSha.trim()}: ${errorMessage(err)}`
-    );
-    return { unknown: true, reason: `compare unreadable (${errorMessage(err)})` };
-  }
-  const behind = extractLiveBehindCount(result);
-  if (behind === undefined) {
-    log?.(
-      `strict refresh review-green compare incomplete for ${owner}/${repo}@${headSha.trim()}: behind count unreadable`
-    );
-    return { unknown: true, reason: "compare incomplete (behind count unreadable)" };
-  }
-  return { behind: behind > 0, liveTip };
+  if (!headSha.trim()) return { unknown: true, reason: "branch tip unreadable (missing entrypoint)" };
+  const tip = await readLiveTip({
+    api,
+    owner,
+    repo,
+    baseBranch,
+    label: "review-green",
+    ...(log ? { log } : {}),
+  });
+  if ("unknown" in tip) return tip;
+  const compared = await compareLiveBehind({
+    api,
+    owner,
+    repo,
+    liveTip: tip.tip,
+    headSha,
+    label: "review-green",
+    ...(log ? { log } : {}),
+  });
+  if ("unknown" in compared) return compared;
+  return { behind: compared.behind > 0, liveTip: tip.tip };
 }
 
 /**
@@ -157,172 +201,35 @@ export async function filterPushReadyByLiveAncestry(opts: {
   if (gitea || reviewLast || !hasGithubLiveBehindCapability(api) || opts.ready.length === 0) {
     return { ready: opts.ready, unknown: false };
   }
-  const tipReader = (api as { getBranchHeadSha?: (o: string, r: string, b: string) => Promise<string> })
-    .getBranchHeadSha;
-  const compareFn = (
-    api as {
-      compareCommits?: (
-        o: string,
-        r: string,
-        b: string
-      ) => Promise<{ totalCommits?: unknown; behindBy?: unknown; behind_by?: unknown; total_commits?: unknown }>;
-    }
-  ).compareCommits;
-  if (typeof tipReader !== "function" || typeof compareFn !== "function") {
-    log?.(`strict refresh push ancestry unreadable for ${owner}/${repo}@${branch}: missing tip/compare entrypoint`);
-    return { ready: [], unknown: true };
-  }
-  let liveTip: string | undefined;
-  try {
-    const tip = await tipReader.call(api, owner, repo, branch);
-    if (typeof tip === "string" && tip.trim()) liveTip = tip.trim();
-    else log?.(`strict refresh push branch tip unreadable for ${owner}/${repo}@${branch}: empty tip`);
-  } catch (err) {
-    log?.(`strict refresh push branch tip unreadable for ${owner}/${repo}@${branch}: ${errorMessage(err)}`);
-  }
-  if (!liveTip) return { ready: [], unknown: true };
+  const tip = await readLiveTip({
+    api,
+    owner,
+    repo,
+    baseBranch: branch,
+    label: "push",
+    ...(log ? { log } : {}),
+  });
+  if ("unknown" in tip) return { ready: [], unknown: true };
   let unknown = false;
   const filtered: Pull[] = [];
   for (const pr of opts.ready) {
-    try {
-      const res = (await compareFn.call(api, owner, repo, `${liveTip}...${pr.head.sha}`)) as {
-        totalCommits?: unknown;
-        behindBy?: unknown;
-        behind_by?: unknown;
-        total_commits?: unknown;
-      };
-      const behind = extractLiveBehindCount(res);
-      if (behind === undefined) {
-        unknown = true;
-        log?.(`strict refresh push compare incomplete for ${owner}/${repo}#${pr.number}: behind count unreadable`);
-        continue;
-      }
-      if (behind > 0) filtered.push(pr);
-      else log?.(`strict refresh #${pr.number} already current; skipping push wake`);
-    } catch (err) {
+    const compared = await compareLiveBehind({
+      api,
+      owner,
+      repo,
+      liveTip: tip.tip,
+      headSha: pr.head.sha,
+      label: "push",
+      ...(log ? { log } : {}),
+    });
+    if ("unknown" in compared) {
       unknown = true;
-      log?.(`strict refresh push compare unreadable for ${owner}/${repo}#${pr.number}: ${errorMessage(err)}`);
+      continue;
     }
+    if (compared.behind > 0) filtered.push(pr);
+    else log?.(`strict refresh #${pr.number} already current; skipping push wake`);
   }
   return { ready: filtered, unknown };
-}
-
-/**
- * Review-green behind precondition for GitHub (issue #1226). `behind`
- * carries the live tip; `current` is terminal; `unknown` fails closed
- * through the durable obligation; `fallback` preserves today's gate
- * when the forge exposes no tip+compare.
- */
-export async function requireGithubBehindForReviewGreen(opts: {
-  api: unknown;
-  owner: string;
-  repo: string;
-  baseBranch: string;
-  headSha: string;
-  prNumber: number;
-  gitea: boolean;
-  log?: (message: string) => void;
-}): Promise<
-  { kind: "behind"; liveTip: string } | { kind: "current" } | { kind: "unknown"; reason: string } | { kind: "fallback" }
-> {
-  if (opts.gitea) return { kind: "fallback" };
-  if (!hasGithubLiveBehindCapability(opts.api)) return { kind: "fallback" };
-  const live = await readGithubLiveBehind({
-    api: opts.api as GithubLiveBehindApi,
-    owner: opts.owner,
-    repo: opts.repo,
-    baseBranch: opts.baseBranch,
-    headSha: opts.headSha,
-    ...(opts.log ? { log: opts.log } : {}),
-  });
-  if ("unknown" in live) {
-    opts.log?.(
-      `strict refresh review-green ancestry unreadable for ${opts.owner}/${opts.repo}#${opts.prNumber}: ${live.reason}`
-    );
-    return { kind: "unknown", reason: live.reason };
-  }
-  if (!live.behind) {
-    opts.log?.(`strict refresh #${opts.prNumber} already current; skipping review-green wake`);
-    return { kind: "current" };
-  }
-  return { kind: "behind", liveTip: live.liveTip };
-}
-
-/**
- * Apply live ancestry to the candidate that actually gets the turn
- * (issue #1226): the triggering head proved behind, but the slot may have
- * admitted an older ready PR. A current admitted head never earns a write
- * and an unreadable compare fails closed through the durable obligation.
- * A changed tip is written back onto the job and the held slot.
- */
-export async function settleAdmittedLiveTip<Job extends { prNumber?: number; headSha?: string }>(opts: {
-  api: unknown;
-  owner: string;
-  repo: string;
-  baseBranch: string;
-  liveBaseSha: string;
-  admittedPrNumber: number;
-  admittedHeadSha: string;
-  job: Job;
-  slots?: Pick<StrictRefreshSlotStore, "releaseIfHolder" | "touch">;
-  nowMs: number;
-  log?: (message: string) => void;
-}): Promise<{ job: (Job & { strictBaseSha?: string }) | null; deferred: boolean }> {
-  const admitted = await readGithubLiveBehind({
-    api: opts.api as GithubLiveBehindApi,
-    owner: opts.owner,
-    repo: opts.repo,
-    baseBranch: opts.baseBranch,
-    headSha: opts.admittedHeadSha,
-    ...(opts.log ? { log: opts.log } : {}),
-  });
-  if ("unknown" in admitted) {
-    opts.log?.(
-      `strict refresh review-green admitted ancestry unreadable for ${opts.owner}/${opts.repo}#${opts.job.prNumber}: ${admitted.reason}`
-    );
-    try {
-      if (opts.slots && opts.job.prNumber && opts.job.headSha) {
-        await opts.slots.releaseIfHolder(opts.owner, opts.repo, opts.baseBranch, opts.job.prNumber, opts.job.headSha, {
-          nowMs: opts.nowMs,
-        });
-      }
-    } catch {
-      // Best-effort: the defer below still preserves the wake when free.
-    }
-    return { job: null, deferred: true };
-  }
-  if (!admitted.behind) {
-    opts.log?.(`strict refresh #${opts.job.prNumber} already current; skipping review-green wake`);
-    try {
-      if (opts.slots && opts.job.prNumber && opts.job.headSha) {
-        await opts.slots.releaseIfHolder(opts.owner, opts.repo, opts.baseBranch, opts.job.prNumber, opts.job.headSha, {
-          nowMs: opts.nowMs,
-        });
-      }
-    } catch {
-      // Best-effort.
-    }
-    return { job: null, deferred: false };
-  }
-  if (admitted.liveTip !== opts.liveBaseSha) {
-    const job = { ...opts.job, strictBaseSha: admitted.liveTip };
-    try {
-      await opts.slots?.touch(
-        opts.owner,
-        opts.repo,
-        opts.baseBranch,
-        opts.admittedPrNumber,
-        opts.admittedHeadSha,
-        admitted.liveTip,
-        opts.nowMs,
-        null
-      );
-    } catch {
-      // Best-effort: the job already carries the fresh tip.
-    }
-    return { job, deferred: false };
-  }
-  return { job: opts.job, deferred: false };
 }
 
 /**
