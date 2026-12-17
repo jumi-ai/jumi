@@ -41,6 +41,7 @@ import { resolveRepoPolicy } from "./repo_policy.ts";
 import { isOwnerFileUnreadableError, isRepoUnreadableMergedLoad, loadReviewDraftsEnabled } from "./repo_settings.ts";
 import { enqueueCiWakeWithGate, enqueueReviewWithCiGate } from "./review_gate.ts";
 import { isQueueUnavailable } from "./review_jobs.ts";
+import { type RoleHarnessResolver, resolveRoleHarnessSelection } from "./role_harness.ts";
 import { normalizeSitReason, type RouterSitStore } from "./router_sits.ts";
 import type { GiteaIssuePayload, IssueJob, ReviewJob } from "./types.ts";
 import { errorMessage } from "./util/error.ts";
@@ -119,6 +120,10 @@ export type GithubWebhookDeps = {
   workerHarnessMode?: string | undefined;
   /** Injected worker-harness resolver (tests); a throw admits this wake. */
   resolveWorkerHarness?: WorkerHarnessResolver | undefined;
+  /** Selected engine Job harness override for trusted review requests. */
+  engineHarnessMode?: string | undefined;
+  /** Injected engine-harness resolver (tests); a throw denies the request this wake. */
+  resolveEngineHarness?: RoleHarnessResolver | undefined;
   /**
    * Replay guard. Checked only after the HMAC passes, and marked only when
    * the event resolves to a durable 200/202 outcome — a 401, 400, or 503
@@ -1391,13 +1396,22 @@ export async function handleGithubWebhookEvent(
         if (typeof base.getPR === "function" || !deps.getPR) return deps.worker.api;
         return { ...base, getPR: deps.getPR as never };
       })();
-      const decision = await shouldEnqueuePushConflicts(payload, policy, conflictApi, logger, { delivery });
+      const workerHarness = await resolveRoleHarnessSelection({
+        role: "worker",
+        ...(deps.workerHarnessMode !== undefined ? { override: deps.workerHarnessMode } : {}),
+        ...(deps.resolveWorkerHarness ? { resolver: deps.resolveWorkerHarness } : {}),
+        fallbackMode: (policy as { harnessMode?: string }).harnessMode,
+      });
+      const decision = await shouldEnqueuePushConflicts(payload, policy, conflictApi, logger, {
+        delivery,
+        workerHarnessMode: workerHarness,
+      });
       const receivedAt = new Date().toISOString();
       const jobs: IssueJob[] = [];
       // Pi clean-skip already performed its single detail read (which doubles
       // as the head refresh on fallback); skip the legacy second read so
       // each candidate costs one lookup per delivery.
-      const piPushFiltered = isPiCleanSkipEnabled((policy as { harnessMode?: string }).harnessMode, undefined);
+      const piPushFiltered = isPiCleanSkipEnabled(workerHarness);
       if (decision.type === "enqueue") {
         for (const partial of decision.jobs) {
           const job: IssueJob = {
@@ -1515,7 +1529,17 @@ export async function handleGithubWebhookEvent(
         return skipped("no managed jumi PRs", logger);
       }
       // Push is out of scope for sits: enqueue without remembering or clearing.
-      const enqueued = await enqueueJobs(jobs, deps.worker.queue, delivery, logger);
+      let enqueued: Response;
+      try {
+        enqueued = await enqueueJobs(jobs, deps.worker.queue, delivery, logger);
+      } catch (err) {
+        if (isQueueUnavailable(err)) {
+          logger(`queue unavailable: ${err.message}`);
+          return json(503, { error: "queue unavailable" });
+        }
+        logger(`push enqueue failed: ${errorMessage(err)}`);
+        return json(500, { error: "enqueue failed" });
+      }
       // Best effort: clear the durable intent now that the job is queued. A
       // throw above skips this and the tick drains the intent instead.
       if (strictSlots) {
@@ -1590,6 +1614,12 @@ export async function handleGithubWebhookEvent(
             const piPr = typeof issueObj?.number === "number" ? issueObj.number : undefined;
             const piCommentId = typeof commentObj?.id === "number" ? commentObj.id : undefined;
             if (piOwner && piRepo && piPr !== undefined && piCommentId !== undefined) {
+              const engineHarness = await resolveRoleHarnessSelection({
+                role: "engine",
+                ...(deps.engineHarnessMode !== undefined ? { override: deps.engineHarnessMode } : {}),
+                ...(deps.resolveEngineHarness ? { resolver: deps.resolveEngineHarness } : {}),
+                fallbackMode: effectiveFollowupPolicy.harnessMode,
+              });
               const piHandled = await handlePiReviewRequest({
                 api: deps.worker?.api as never,
                 store: deps.review as never,
@@ -1609,10 +1639,16 @@ export async function handleGithubWebhookEvent(
                   : {}),
                 delivery,
                 home: deps.ciHome ?? deps.worker?.ciHome ?? "/data",
+                engineHarnessMode: engineHarness,
                 log: logger,
               });
               if (piHandled.handled) {
-                if (!piHandled.admitted) return skipped(`pi review request denied: ${piHandled.reason}`, logger);
+                if (!piHandled.admitted) {
+                  if ((piHandled as { retryable?: boolean }).retryable) {
+                    return json(503, { error: "ledger unavailable" });
+                  }
+                  return skipped(`pi review request denied: ${piHandled.reason}`, logger);
+                }
                 logger(`pi review request admitted ${piOwner}/${piRepo}#${piPr} delivery=${delivery}`);
                 return json(202, { queued: true, key: `${piOwner}/${piRepo}#${piPr}` });
               }

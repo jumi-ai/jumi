@@ -38,10 +38,10 @@
  * path so ordinary follow-up keeps its behavior.
  */
 
-import { isPiHarnessMode } from "./harness_mode.ts";
 import { disabledKickWhy, isKickableReviewRow, kickReasonOf } from "./kick.ts";
 import { hasTrustedSenders, isListedLogin } from "./permissions.ts";
 import { isOwnerFileUnreadableError } from "./repo_settings.ts";
+import { parseRoleHarnessValue, resolveRoleHarnessSelection } from "./role_harness.ts";
 import { errorMessage } from "./util/error.ts";
 import { loginEquals } from "./util/login.ts";
 import { isObjectLike } from "./util/object.ts";
@@ -347,12 +347,18 @@ export async function decidePiReviewRequest(opts: {
   senderLogin: string | undefined;
   defaultBranch?: string;
   home?: string;
+  /** Selected engine Job harness for this delivery (already resolved by the caller). */
+  engineHarnessMode?: string | undefined;
   log?: (message: string) => void;
 }): Promise<PiReviewRequestDecision> {
   const log = opts.log ?? (() => undefined);
   const parsed = parsePiReviewRequestBody(opts.commentBody);
   if (!parsed.requested) return { admitted: false, reason: "not a review request" };
-  if ((opts.policy.harnessMode ?? "").trim().toLowerCase() !== "pi" && !isPiHarnessMode()) {
+  const engineHarness =
+    opts.engineHarnessMode !== undefined
+      ? parseRoleHarnessValue(opts.engineHarnessMode)
+      : await resolveRoleHarnessSelection({ role: "engine", fallbackMode: opts.policy.harnessMode });
+  if (engineHarness !== "pi") {
     return { admitted: false, reason: "not a pi review request" };
   }
   const trust = await checkPiReviewRequestTrust({
@@ -657,12 +663,21 @@ export interface PiReviewRequestHandleInput {
   liveHeadSha?: string;
   delivery: string;
   home?: string;
+  /** Selected engine Job harness for this delivery; unset resolves from config/env. */
+  engineHarnessMode?: string | undefined;
   log?: (message: string) => void;
 }
 
 export type PiReviewRequestHandleResult =
   | { handled: false }
-  | { handled: true; admitted: boolean; reason: string; outcome?: { status: string; deduped?: boolean } };
+  | {
+      handled: true;
+      admitted: boolean;
+      reason: string;
+      outcome?: { status: string; deduped?: boolean };
+      /** The write was failed or uncertain; the delivery stays retryable. */
+      retryable?: boolean;
+    };
 
 /**
  * Enqueue one comment-triggered Pi review via the board requeue path.
@@ -672,7 +687,11 @@ export type PiReviewRequestHandleResult =
 export async function handlePiReviewRequest(input: PiReviewRequestHandleInput): Promise<PiReviewRequestHandleResult> {
   const parsed = parsePiReviewRequestBody(input.commentBody);
   if (!parsed.requested) return { handled: false };
-  if ((input.policy.harnessMode ?? "").trim().toLowerCase() !== "pi" && !isPiHarnessMode()) return { handled: false };
+  const engineHarness =
+    input.engineHarnessMode !== undefined
+      ? parseRoleHarnessValue(input.engineHarnessMode)
+      : await resolveRoleHarnessSelection({ role: "engine", fallbackMode: input.policy.harnessMode });
+  if (engineHarness !== "pi") return { handled: false };
   const decision = await decidePiReviewRequest({
     api: input.api,
     store: input.store,
@@ -688,10 +707,13 @@ export async function handlePiReviewRequest(input: PiReviewRequestHandleInput): 
     ...(input.defaultBranch ? { defaultBranch: input.defaultBranch } : {}),
     ...(input.home ? { home: input.home } : {}),
     ...(input.log ? { log: input.log } : {}),
+    engineHarnessMode: engineHarness,
   });
   if (!decision.admitted) return { handled: true, admitted: false, reason: decision.reason };
   const store = input.store;
-  if (!store?.requeueKick) return { handled: true, admitted: false, reason: "ledger unreadable" };
+  if (!store?.requeueKick) {
+    return { handled: true, admitted: false, reason: "ledger unreadable", retryable: true };
+  }
   let liveHead = (input.liveHeadSha ?? "").trim();
   if (!liveHead) {
     try {
@@ -771,6 +793,6 @@ export async function handlePiReviewRequest(input: PiReviewRequestHandleInput): 
       if (message.includes("queue unavailable")) throw err;
     }
     (input.log ?? (() => undefined))(`pi review request enqueue failed: ${errorMessage(err)}`);
-    return { handled: true, admitted: false, reason: "ledger unreadable" };
+    return { handled: true, admitted: false, reason: "ledger unreadable", retryable: true };
   }
 }

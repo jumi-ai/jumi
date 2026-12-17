@@ -315,11 +315,12 @@ export function loadConfig(env: Env = process.env): ServiceConfig {
   // outside the Pi shell sandbox readable roots. Read here so the contract
   // gate sees the optional key; the sandbox check runs at Pi session startup.
   void optionalEnv(resolved, "CHATGPT_OSS_ACCESS_FILE");
-  // Worker Job template file (`src/worker_harness.ts`): the router reads the
-  // GitOps-mounted worker template to select the follow-up CI hold harness
-  // in split deployments (router legacy, worker Jobs Pi). Read here so the
-  // contract gate sees the gitops key; unset keeps single-process behavior
-  // (router `harnessMode` fallback, ordinary admission).
+  // Role Job template files (`src/role_harness.ts`): the router reads each
+  // role's GitOps-mounted template independently to select that role's Pi
+  // gates in split deployments. Read here so the contract gate sees the
+  // gitops keys; unset keeps single-process behavior (router `harnessMode`
+  // fallback).
+  void optionalEnv(resolved, "CONTROL_ENGINE_JOB_TEMPLATE_FILE");
   void optionalEnv(resolved, "CONTROL_WORKER_JOB_TEMPLATE_FILE");
   void csvEnv(resolved, "GITEA_DENIED_REPOS");
   void optionalEnv(resolved, "GITEA_SAME_REPO_ONLY");

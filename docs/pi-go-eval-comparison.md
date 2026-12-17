@@ -17,6 +17,22 @@ invocation (`--pi-route <profile>`); without it the run uses the first
 allowlisted profile (preserved single-Spark). An unnamed run with a candidate
 first is refused before inference (zero requests).
 
+## Nightly release gate
+
+The ordinary nightly release gate runs both tested candidate images on
+`pi-go-flash` (`FORGE=github`, singleton allowlist and catalog) after Spark's
+upstream retirement: public `opencode-go/deepseek-v4.1-flash` at `max`, `sku`
+`standard` on `go-pool`, payer `go-subscription`, credential
+`env:OPENCODE_API_KEY` from the protected `release` environment, endpoint
+`https://opencode.ai/inference/go`. Release prerequisites are a Go
+subscription key with Flash access that reports a provider allowance on every
+request (explicit zero counts). Missing credentials or access, a failed eval
+invocation, missing or mismatched recorded route/model/effort evidence, or
+unknown spend even on the final passing trial holds ordinary promotion as
+`inconclusive`; Spark list prices are never substituted. Operators verify
+Flash access and the recorded route, model, effort, and allowance receipts
+in the normal release run's uploaded records.
+
 Every hop builds the production SDK session once for the invoked route with
 its session id and thinking level.
 
@@ -90,4 +106,5 @@ Spend carries model identity: Flash/Ember price from explicit provider
 allowance only (including a reported zero); without trustworthy pricing
 under a budget the run stops as unmeasurable (persisted as
 `budget-unmeasurable`, not a numeric subtotal). Spark keeps list-estimate
-accounting and the nightly path.
+accounting for this private comparison only; the nightly release gate runs
+Flash at `max` and never substitutes Spark.

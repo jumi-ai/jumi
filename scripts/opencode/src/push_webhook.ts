@@ -18,6 +18,7 @@ import {
   resolvePushCleanSkipReader,
   shouldSkipCleanPushConflict,
 } from "./push_conflict_clean_skip.ts";
+import { parseRoleHarnessValue, type RoleHarnessResolver, resolveRoleHarnessSelection } from "./role_harness.ts";
 import type { GiteaPushPayload, IssueJob } from "./types.ts";
 import { errorMessage } from "./util/error.ts";
 import { isObjectLike } from "./util/object.ts";
@@ -36,6 +37,10 @@ export type PushConflictApi = Pick<IssueApi, "listOpenPulls" | "getIssue" | "get
 export type PushConflictFilterOpts = {
   delivery?: string;
   harnessMode?: string;
+  /** Selected worker Job harness for this delivery (tests/callers). */
+  workerHarnessMode?: string;
+  /** Injected worker-harness resolver (tests); a throw disables the skip this wake. */
+  resolveWorkerHarness?: RoleHarnessResolver;
 };
 
 export type PushWebhookDecision =
@@ -165,13 +170,19 @@ export async function shouldEnqueuePushConflicts(
   // Pi clean-skip (issue #1213): one fresh PR detail read per candidate;
   // helpers live in `push_conflict_clean_skip.ts` for the file-size ratchet.
   const candidateDelivery = filterOpts?.delivery;
-  const piEnabled = isPiCleanSkipEnabled(policy.harnessMode, filterOpts?.harnessMode);
+  const workerHarness =
+    filterOpts?.workerHarnessMode !== undefined
+      ? parseRoleHarnessValue(filterOpts.workerHarnessMode)
+      : await resolveRoleHarnessSelection({
+          role: "worker",
+          ...(filterOpts?.harnessMode !== undefined ? { override: filterOpts.harnessMode } : {}),
+          ...(filterOpts?.resolveWorkerHarness ? { resolver: filterOpts.resolveWorkerHarness } : {}),
+          fallbackMode: policy.harnessMode,
+        });
+  const piEnabled = isPiCleanSkipEnabled(workerHarness);
   const cleanSkipReader = resolvePushCleanSkipReader(api as { getPR?: unknown });
 
   function shouldSkipClean(pr: Pull, job: PushCleanSkipJob): Promise<boolean> {
-    // Off-target PRs cost zero detail reads: the skip requires the pushed
-    // default branch as target, so admission applies without a lookup.
-    if (pr.base?.ref !== payload.repository.default_branch) return Promise.resolve(false);
     return shouldSkipCleanPushConflict({
       reader: cleanSkipReader,
       piEnabled,

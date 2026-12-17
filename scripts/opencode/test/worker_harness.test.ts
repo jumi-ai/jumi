@@ -108,7 +108,7 @@ describe("worker harness selection", () => {
         },
       },
     });
-    expect(mixed).toBe("pi");
+    expect(mixed).toBe("unknown");
   });
 
   test("missing file and invalid JSON are unknown", async () => {
