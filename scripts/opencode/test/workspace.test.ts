@@ -14,7 +14,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve, sep } from "node:path";
+import { dirname, join, sep } from "node:path";
 import {
   checkoutPullRequestWorkspace,
   createReviewWorkspace,
@@ -35,6 +35,7 @@ import {
 import { makeBranch, makeJob, makePR, makeRepo, makeUser } from "./fixtures.ts";
 import { fakeBin, withFakeBins } from "./harness/bins.ts";
 import { withEnv } from "./harness/env.ts";
+import { startOrigin } from "./harness/git.ts";
 import { withTempDirs, withWorkspace } from "./harness/temp.ts";
 
 function makeCheckoutFixture() {
@@ -677,35 +678,6 @@ async function seedServedRepo(originRoot: string): Promise<{ base: string; head:
   seedGit(bare, ["update-ref", "refs/pull/48/head", head]);
   seedGit(bare, ["update-server-info"]);
   return { base, head };
-}
-
-function startOrigin(originRoot: string): { port: number; stop: () => void } {
-  const root = resolve(originRoot);
-  const server = Bun.serve({
-    hostname: "127.0.0.1",
-    port: 0,
-    async fetch(request) {
-      const url = new URL(request.url);
-      if (request.method !== "GET" && request.method !== "HEAD") return new Response("no", { status: 405 });
-      const rel = decodeURIComponent(url.pathname);
-      const file = resolve(root, `.${rel}`);
-      if (file !== root && !file.startsWith(`${root}${sep}`)) return new Response("no", { status: 404 });
-      const info = await lstat(file).catch(() => undefined);
-      if (!info?.isFile()) return new Response("missing", { status: 404 });
-      const data = await readFile(file);
-      const contentType = file.endsWith(".pack")
-        ? "application/x-git-packed-objects"
-        : file.endsWith(".idx")
-          ? "application/x-git-packed-objects-toc"
-          : "text/plain";
-      return new Response(request.method === "HEAD" ? null : data, {
-        status: 200,
-        headers: { "Content-Type": contentType, "Content-Length": String(data.byteLength) },
-      });
-    },
-  });
-  if (!server.port) throw new Error("origin server did not bind a port");
-  return { port: server.port, stop: () => server.stop(true) };
 }
 
 describe("review mirror checkout", () => {

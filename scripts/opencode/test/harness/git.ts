@@ -1,3 +1,5 @@
+import { lstat, readFile } from "node:fs/promises";
+import { resolve, sep } from "node:path";
 import type { GitRunner } from "../../src/workspace.ts";
 
 export interface FakeGitOptions {
@@ -38,3 +40,37 @@ export function fakeGit(opts: FakeGitOptions | string = {}): GitRunner {
 /** Legacy aliases so migrated call sites keep their `frozenGit()` shape. */
 export const frozenGit = fakeGit;
 export const frozenGitRunner = fakeGit;
+
+/**
+ * Serve a directory of bare Git repositories over dumb HTTP (`update-server-info`
+ * + static files) on a loopback port. Used by tests that clone or fetch from an
+ * `http://127.0.0.1:<port>/<owner>/<repo>.git` origin without a real forge.
+ */
+export function startOrigin(originRoot: string): { port: number; stop: () => void } {
+  const root = resolve(originRoot);
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request) {
+      const url = new URL(request.url);
+      if (request.method !== "GET" && request.method !== "HEAD") return new Response("no", { status: 405 });
+      const rel = decodeURIComponent(url.pathname);
+      const file = resolve(root, `.${rel}`);
+      if (file !== root && !file.startsWith(`${root}${sep}`)) return new Response("no", { status: 404 });
+      const info = await lstat(file).catch(() => undefined);
+      if (!info?.isFile()) return new Response("missing", { status: 404 });
+      const data = await readFile(file);
+      const contentType = file.endsWith(".pack")
+        ? "application/x-git-packed-objects"
+        : file.endsWith(".idx")
+          ? "application/x-git-packed-objects-toc"
+          : "text/plain";
+      return new Response(request.method === "HEAD" ? null : data, {
+        status: 200,
+        headers: { "Content-Type": contentType, "Content-Length": String(data.byteLength) },
+      });
+    },
+  });
+  if (!server.port) throw new Error("origin server did not bind a port");
+  return { port: server.port, stop: () => server.stop(true) };
+}

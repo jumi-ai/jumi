@@ -21,7 +21,7 @@ import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve, sep } from "node:path";
+import { dirname, join } from "node:path";
 import { createAssistantMessageEventStream, createProvider } from "@earendil-works/pi-ai";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { FORGE_CAPABILITIES } from "../src/forge_capabilities.ts";
@@ -44,6 +44,7 @@ import {
 } from "../src/workspace.ts";
 import { makeBranch, makePR, makeRepo, makeUser } from "./fixtures.ts";
 import { withEnv } from "./harness/env.ts";
+import { startOrigin } from "./harness/git.ts";
 
 type ScriptStep = { tool: string; args: Record<string, unknown> } | { text: string };
 
@@ -137,37 +138,6 @@ async function seedDivergentOrigin(root: string): Promise<{
 
   const server = startOrigin(originRoot);
   return { ancestor, base, head, origin: `http://127.0.0.1:${server.port}`, stop: server.stop };
-}
-
-function startOrigin(originRoot: string): { port: number; stop: () => void } {
-  const root = resolve(originRoot);
-  const server = Bun.serve({
-    hostname: "127.0.0.1",
-    port: 0,
-    async fetch(request) {
-      const url = new URL(request.url);
-      if (request.method !== "GET" && request.method !== "HEAD") return new Response("no", { status: 405 });
-      const rel = decodeURIComponent(url.pathname);
-      const file = resolve(root, `.${rel}`);
-      if (file !== root && !file.startsWith(`${root}${sep}`)) return new Response("no", { status: 404 });
-      const info = await Bun.file(file)
-        .stat()
-        .catch(() => undefined);
-      if (!info?.isFile()) return new Response("missing", { status: 404 });
-      const data = await readFile(file);
-      const contentType = file.endsWith(".pack")
-        ? "application/x-git-packed-objects"
-        : file.endsWith(".idx")
-          ? "application/x-git-packed-objects-toc"
-          : "text/plain";
-      return new Response(request.method === "HEAD" ? null : data, {
-        status: 200,
-        headers: { "Content-Type": contentType, "Content-Length": String(data.byteLength) },
-      });
-    },
-  });
-  if (!server.port) throw new Error("origin server did not bind a port");
-  return { port: server.port, stop: () => server.stop(true) };
 }
 
 function baseRepo(origin: string, owner = "personal"): ReturnType<typeof makeRepo> {
