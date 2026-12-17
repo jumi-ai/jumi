@@ -11,6 +11,14 @@ import {
 } from "./board_recovery_closure.ts";
 import { CI_PENDING_REASON, isCiLookupRetryMarker, isCiWaitMarker, isCiWaitSkipReason } from "./ci.ts";
 import {
+  applyQueuedCiWaitChangeMemory,
+  applyQueuedCiWaitChangePg,
+  listQueuedCiWaitPendingMemory,
+  listQueuedCiWaitPendingPg,
+  type QueuedCiWaitChange,
+  type QueuedCiWaitPendingRow,
+} from "./ci_wait_row_store.ts";
+import {
   FOLLOW_UP_WAKE_CAUSES_SCHEMA_SQL,
   type FollowUpWakeCauseStore,
   MemoryFollowUpWakeCauseStore,
@@ -585,6 +593,10 @@ export interface ReviewJobStore {
   listRowsForNumber(owner: string, repo: string, number: number, limit?: number): Promise<ReviewJobRecord[]>;
   /** Failed Pi follow-up abort candidates for the abort-retry tick. Ledger scan, no forge calls. */
   listFollowupAbortCandidates(limit?: number): Promise<ReviewJobRecord[]>;
+  /** Queued `ci-wait-pending` review rows for the router probe; bounded ledger scan, no forge calls. */
+  listQueuedCiWaitPending(limit?: number): Promise<QueuedCiWaitPendingRow[]>;
+  /** Compare-and-swap write on the exact still-queued review row marker; never creates or supersedes rows. */
+  applyQueuedCiWaitChange(id: number, expectedMarker: string, change: QueuedCiWaitChange): Promise<boolean>;
   /**
    * Same-commit requeue for a terminal review row. Bypasses the enqueue
    * terminal no-op: the terminal row is kept and a new queued row with the
@@ -2957,6 +2969,14 @@ export class MemoryReviewJobStore implements ReviewJobStore {
         .slice(0, cap)
         .map((row) => ({ ...row }));
     });
+  }
+
+  listQueuedCiWaitPending(limit = 200): Promise<QueuedCiWaitPendingRow[]> {
+    return this.locked(() => listQueuedCiWaitPendingMemory(this.rows, limit));
+  }
+
+  applyQueuedCiWaitChange(id: number, expectedMarker: string, change: QueuedCiWaitChange): Promise<boolean> {
+    return this.locked(() => applyQueuedCiWaitChangeMemory(this.rows, id, expectedMarker, change));
   }
 
   requeueKick(input: RequeueKickInput): Promise<RequeueKickOutcome> {
@@ -6233,6 +6253,14 @@ export class PgReviewJobStore implements ReviewJobStore {
       )
     );
     return rows.map(mapRow);
+  }
+
+  listQueuedCiWaitPending(limit = 200): Promise<QueuedCiWaitPendingRow[]> {
+    return listQueuedCiWaitPendingPg(this.sql, limit);
+  }
+
+  applyQueuedCiWaitChange(id: number, expectedMarker: string, change: QueuedCiWaitChange): Promise<boolean> {
+    return applyQueuedCiWaitChangePg(this.sql, id, expectedMarker, change);
   }
 
   async cancelQueuedForIssue(owner: string, repo: string, issueNumber: number): Promise<number> {
