@@ -80,7 +80,12 @@ import type { PiDeployment } from "./pi_runtime.ts";
 import { createPiSessionDepsForRoute, piChainForJob, piEligibleRoutesForJob, piScopeForRepo } from "./pi_runtime.ts";
 import { stagePiWorkerTaskFile } from "./pi_task_brief.ts";
 import { type PiWorkerCheckout, preparePiWorkerCheckout } from "./pi_worker_checkout.ts";
-import { disclosePiReviewVerdict, orderPiWorkerRoutesForJob, resolvePiReviewRoutesForJob } from "./pi_writer_review.ts";
+import {
+  disclosePiReviewVerdict,
+  orderPiWorkerRoutesForJob,
+  piReviewDisclosureDecision,
+  resolvePiReviewRoutesForJob,
+} from "./pi_writer_review.ts";
 import {
   checkoutPullRequestWorkspace,
   createReviewWorkspace,
@@ -498,6 +503,12 @@ export interface PiReviewJobOptions {
   skipLatches?: import("./skip_latches.ts").SkipLatchStore;
   /** Deployment auto-merge switch. Unset defaults to on. Drives the suggestion hold. */
   automergeEnabled?: boolean;
+  /**
+   * Defer on a recognized GitHub limit while reading the owner settings
+   * (default on for GitHub); provider final retries opt out to keep the
+   * safe owner-denial skip.
+   */
+  deferOwnerGithubRateLimit?: boolean;
 }
 
 /**
@@ -539,7 +550,10 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
       opts.headSha,
       log,
       opts.config.configRequiredOwners,
-      opts.config
+      opts.config,
+      opts.forgeKind === "github" && opts.deferOwnerGithubRateLimit !== false
+        ? { deferGithubRateLimit: true }
+        : undefined
     );
     if (ownerDenied) {
       await persistPi({ kind: "skip", reason: ownerDenied });
@@ -960,6 +974,12 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
         throw new EngineFailedError(`pi review ${reason.toLowerCase()}`, false);
       }
       const record = terminalStore.toRecord();
+      const piSameFamilyDisclosure = piReviewDisclosureDecision({
+        enabled: opts.deployment.writerReviewRouting === true,
+        routeName: hop.route.name,
+        catalog: opts.deployment.catalog,
+        writerFamilies: piReviewWriters,
+      });
       const piMarkdown = disclosePiReviewVerdict({
         enabled: opts.deployment.writerReviewRouting === true,
         markdown: terminalStore.toMarkdown(),
@@ -1024,6 +1044,7 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
         ...(opts.config.trustedSenderLogins ? { trustedSenderLogins: opts.config.trustedSenderLogins } : {}),
         resultMarkdown: piMarkdownWithNote,
         resultRunner: piRunner,
+        sameFamilyDisclosure: piSameFamilyDisclosure,
         previousFindings: priorContext.previousFindings,
         reviewRound: piReviewRound,
         ...(opts.recordFindings ? { recordFindings: opts.recordFindings } : {}),

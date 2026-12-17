@@ -119,11 +119,16 @@ function isGithubLimit(err: unknown): boolean {
   return isGithubRateLimitError(err) || isGithubRateLimitWaitError(err);
 }
 
-export async function withOwnerRetry<T>(op: () => Promise<T>): Promise<T> {
+export async function withOwnerRetry<T>(
+  op: () => Promise<T>,
+  shouldRetry: (err: unknown) => boolean = isTransientOwnerError
+): Promise<T> {
   try {
     return await op();
   } catch (err) {
-    if (isGithubLimit(err) || !isTransientOwnerError(err)) throw err;
+    // Recognized GitHub limits are never retried locally, whatever the caller's
+    // predicate says: the recovery/tick paths honor Retry-After/reset instead.
+    if (isGithubLimit(err) || !shouldRetry(err)) throw err;
     return await op();
   }
 }

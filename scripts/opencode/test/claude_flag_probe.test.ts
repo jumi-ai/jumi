@@ -11,6 +11,7 @@ import {
   judgeForgeDeny,
   judgeNegativeRun,
   judgeReview,
+  judgeSubagentForgeDeny,
   judgeToolSearchControl,
   judgeWebPreload,
   nonsenseValue,
@@ -243,6 +244,32 @@ describe("judgeForgeDeny", () => {
     expect(judgeForgeDeny(run(`WebFetch denied access to domain:${PROBE_FORGE_HOST}.`)).ok).toBe(true);
     expect(judgeForgeDeny(run("Unable to verify if domain is safe to fetch")).ok).toBe(false);
     expect(judgeForgeDeny(run(`denied access to domain:${PROBE_FORGE_HOST}`, true)).ok).toBe(false);
+  });
+});
+
+describe("judgeSubagentForgeDeny", () => {
+  const denial = (overrides: Record<string, unknown> = {}) =>
+    JSON.stringify({
+      type: "system",
+      subtype: "permission_denied",
+      tool_name: "WebFetch",
+      tool_use_id: "toolu_probe",
+      agent_id: "agent-probe",
+      message: `WebFetch denied access to domain:${PROBE_FORGE_HOST}.`,
+      ...overrides,
+    });
+  const run = (stdout: string, timedOut = false) => ({ code: 0, stdout, stderr: "", timedOut });
+
+  test("needs the binary's refusal from a subagent", () => {
+    expect(judgeSubagentForgeDeny(run(denial())).ok).toBe(true);
+    // A top-level refusal has no agent_id and must not stand in for the subagent case.
+    expect(judgeSubagentForgeDeny(run(denial({ agent_id: undefined }))).ok).toBe(false);
+    expect(judgeSubagentForgeDeny(run(denial({ agent_id: "" }))).ok).toBe(false);
+    expect(judgeSubagentForgeDeny(run(denial({ tool_name: "Bash" }))).ok).toBe(false);
+    expect(judgeSubagentForgeDeny(run(denial({ message: "Unable to verify if domain is safe to fetch" }))).ok).toBe(
+      false
+    );
+    expect(judgeSubagentForgeDeny(run(denial(), true)).ok).toBe(false);
   });
 });
 

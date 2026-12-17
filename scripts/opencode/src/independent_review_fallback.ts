@@ -3,15 +3,55 @@ export const INDEPENDENT_REVIEW_FALLBACK_LINE = "Reviewer family also wrote this
 
 const CHECK_LINE_RE = /<!--\s*jumi-check:\s*(success|failure)(?:\s*;.*?)?\s*-->\s*$/i;
 
+const CHECK_TRAILER_RE = /^(\s*)<!--\s*jumi-check:\s*(success|failure)(?:\s*;\s*((?:(?!-->).)*?))?\s*-->\s*$/i;
+
+/** True when a line is the canonical standalone parent-owned disclosure line. */
+export function isIndependentFallbackLine(line: string): boolean {
+  return line === INDEPENDENT_REVIEW_FALLBACK_LINE;
+}
+
+/** True when the accepted markdown carries the canonical standalone disclosure line. */
+export function hasIndependentFallbackLine(markdown: string): boolean {
+  return markdown.split(/\r?\n/).some(isIndependentFallbackLine);
+}
+
 /** Remove every parent-owned fallback disclosure line. The fallback line is
  * parent-owned: child output (file artifact or MCP verdict) must never be
  * able to forge it on an independent review, so the parent strips any such
- * line when not in fallback and normalizes to the canonical placement when
- * in fallback. Matching is by substring so quoted or emphasized forgeries
- * are also removed. Identity when the line is absent. */
+ * occurrence when not in fallback and normalizes to the canonical placement
+ * when in fallback. Matching is by substring so quoted or emphasized
+ * forgeries are also removed; a finding or trailer that merely carries the
+ * text loses the copied phrase instead of losing its severity or trailer.
+ * Identity when the line is absent. */
 export function stripIndependentFallbackLine(markdown: string): string {
   if (!markdown.includes(INDEPENDENT_REVIEW_FALLBACK_LINE)) return markdown;
-  const kept = markdown.split("\n").filter((line) => !line.includes(INDEPENDENT_REVIEW_FALLBACK_LINE));
+  const kept: string[] = [];
+  for (const line of markdown.split("\n")) {
+    if (!line.includes(INDEPENDENT_REVIEW_FALLBACK_LINE)) {
+      kept.push(line);
+      continue;
+    }
+    const trailer = CHECK_TRAILER_RE.exec(line);
+    if (trailer) {
+      const state = (trailer[2] ?? "success").toLowerCase();
+      const reason = (trailer[3] ?? "").split(INDEPENDENT_REVIEW_FALLBACK_LINE).join("").replace(/\s+/g, " ").trim();
+      kept.push(
+        `${trailer[1] ?? ""}${reason ? `<!-- jumi-check: ${state}; ${reason} -->` : `<!-- jumi-check: ${state} -->`}`
+      );
+      continue;
+    }
+    const leading = /^\s*/.exec(line)?.[0] ?? "";
+    const body = line
+      .slice(leading.length)
+      .split(INDEPENDENT_REVIEW_FALLBACK_LINE)
+      .join("")
+      .replace(/[ \t]{2,}/g, " ")
+      .trimEnd();
+    // A line that only wrapped the forged disclosure publishes nothing; a
+    // finding, proof or prose line keeps its own text without the copy.
+    if (!body.trim() || /^[\s>*_`~\-+]+$/.test(body.trim())) continue;
+    kept.push(`${leading}${body}`);
+  }
   const collapsed = kept.join("\n").replace(/\n{3,}/g, "\n\n");
   if (collapsed.trim() === "") return "";
   return collapsed.trimEnd();
