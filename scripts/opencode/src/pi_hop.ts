@@ -20,6 +20,7 @@
  */
 
 import { buildPiAttemptStamp, type PiAttemptRole, type PiAttemptStamp } from "./pi_attempt.ts";
+import { continuingHopResult } from "./pi_hop_continue.ts";
 import {
   checkPiHandoff,
   type PiAdapterKind,
@@ -172,6 +173,7 @@ export async function runPiHop(request: PiHopRequest): Promise<PiHopResult> {
       // route can still serve a private scope the contributor route
       // refused). When nothing remains the hop is refused.
       if (index + 1 < names.length) continue;
+      if (continuing) return continuingHopResult(continuing, attempts, exhaustedPools, statedQuotaResetAtMs);
       return {
         status: "refused",
         attempts,

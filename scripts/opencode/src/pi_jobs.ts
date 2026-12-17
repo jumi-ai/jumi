@@ -56,6 +56,7 @@ import { runPiHop } from "./pi_hop.ts";
 import {
   abandonPiWorkerNoPushIntent,
   abandonPiWorkerTerminalProvenance,
+  capturePiHopStagedInputs,
   collectPiWorkerProvenance,
   confirmPiWorkerHeadProvenance,
   isStreamInterruptedHopResult,
@@ -1865,6 +1866,7 @@ export async function runPiWorkerJob(
     const piProvenanceOpts = piProvenance.opts;
     const piHopSnapshots = piProvenance.snapshots;
     const workerRouteStores = new Map<string, WorkerResultStore>();
+    const piHopStagedInputs = await capturePiHopStagedInputs(workdir);
     let cleanAttemptPending = false;
     const hop = await runPiHop({
       routes: piWorkerRoutes.length === 1 ? [piWorkerRoutes[0]!] : [piWorkerRoutes[0]!, piWorkerRoutes[1]!],
@@ -1884,7 +1886,8 @@ export async function runPiWorkerJob(
             ...process.env,
             ...(release?.env ?? {}),
           } as Record<string, string>,
-          seamWorkdir
+          seamWorkdir,
+          piHopStagedInputs
         );
         if (!clean) {
           log(`pi worker clean handoff unavailable after ${previous.route.name}; retrying on a fresh checkout`);

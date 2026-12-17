@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createAssistantMessageEventStream, createProvider } from "@earendil-works/pi-ai";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
@@ -10,12 +10,14 @@ import type { PiProfileCatalog, PiProfileDefinition } from "../src/pi_profiles.t
 import { runPiReviewAttempt } from "../src/pi_review.ts";
 import { createPiGoSessionDeps } from "../src/pi_runtime.ts";
 import type { IssueApi, ReviewApi } from "../src/ports.ts";
+import { PR_AUTHOR_CANNOT_PUSH } from "../src/review.ts";
 import { MemoryReviewJobStore } from "../src/review_jobs.ts";
 import { ReviewVerdictStore } from "../src/review_verdict_store.ts";
 import { processEngineTick, reclaimExpiredJobs } from "../src/server.ts";
 import { processWorkerTick } from "../src/worker.ts";
 import { makeConfig, makeFile, makeIssueJob, makeJob, makeWorkerConfig } from "./fixtures.ts";
 import { withEnv } from "./harness/env.ts";
+import { startOrigin } from "./harness/git.ts";
 import { withTempDirs } from "./harness/temp.ts";
 
 const ZEN = "https://opencode.ai/inference/go";
@@ -324,6 +326,80 @@ function twoRouteDeployment(): { mode: "pi"; catalog: PiProfileCatalog; allowlis
     },
     allowlist: ["route-a", "route-b"],
   };
+}
+
+function stagedInputsApi() {
+  return makeIssueApi({
+    getRepo: async () => ({
+      name: "demo",
+      full_name: "kirmanak/demo",
+      html_url: "https://gitea.example/kirmanak/demo",
+      clone_url: "https://gitea.example/kirmanak/demo.git",
+      default_branch: "main",
+      owner: { login: "kirmanak" },
+      private: false,
+    }),
+    getPR: async () => ({
+      number: 19,
+      title: "t",
+      body: "Maintained intro\n\n<!-- jumi-pr-body:start -->\nPARENT_PR_BODY_SEED\n<!-- jumi-pr-body:end -->",
+      state: "open",
+      html_url: "https://gitea.example/kirmanak/demo/pulls/19",
+      user: { login: "alice" },
+      head: { ref: "feature", sha: "abc123", repo: { full_name: "kirmanak/demo", clone_url: "x" } },
+      base: { ref: "main", sha: "basesha" },
+      merged: false,
+      created_at: "",
+      updated_at: "",
+    }),
+    listIssueComments: async () => [
+      { id: 101, body: "PARENT_FEEDBACK_COMMENT", user: { login: "alice" }, created_at: "", updated_at: "" },
+    ],
+    listPullReviews: async () => [],
+    listPullReviewComments: async () => [],
+    getCollaboratorPermission: async () => ({ permission: "write", role_name: "write" }),
+    listCommitStatuses: async (_owner: string, _repo: string, sha: string) =>
+      String(sha) === "abc123"
+        ? [{ id: 1, context: "checks", status: "failure" }]
+        : [{ id: 2, context: "checks", status: "success" }],
+    listCheckRuns: async () => [],
+    listActionJobs: async (_owner: string, _repo: string, filter?: unknown) =>
+      (filter as { headSha?: string } | undefined)?.headSha === "abc123"
+        ? [{ id: 9, name: "checks", head_sha: "abc123", status: "completed", conclusion: "failure" }]
+        : [],
+    getActionJobLogs: async () => "##[error]PARENT_CI_LOG_TAIL",
+  });
+}
+
+async function seedForkOrigin(root: string): Promise<{ base: string; head: string; origin: string; stop: () => void }> {
+  const src = join(root, "src");
+  await mkdir(src, { recursive: true });
+  git(src, ["init", "-q", "-b", "main"]);
+  git(src, ["config", "user.email", "test@example.com"]);
+  git(src, ["config", "user.name", "test"]);
+  await writeFile(join(src, "app.txt"), "base\n");
+  git(src, ["add", "-A"]);
+  git(src, ["commit", "-qm", "base"]);
+  const base = gitOut(src, ["rev-parse", "HEAD"]);
+  git(src, ["checkout", "-qb", "feature"]);
+  await writeFile(join(src, "app.txt"), "head\n");
+  git(src, ["commit", "-qam", "head"]);
+  const head = gitOut(src, ["rev-parse", "HEAD"]);
+  const originRoot = join(root, "origin");
+  const baseBare = join(originRoot, "personal", "housing_app.git");
+  await mkdir(join(originRoot, "personal"), { recursive: true });
+  git(join(originRoot, "personal"), ["clone", "-q", "--bare", src, baseBare]);
+  git(baseBare, ["update-ref", "refs/heads/main", base]);
+  git(baseBare, ["update-ref", "-d", "refs/heads/feature"]);
+  git(baseBare, ["update-server-info"]);
+  const forkBare = join(originRoot, "alice", "housing_app.git");
+  await mkdir(join(originRoot, "alice"), { recursive: true });
+  git(join(originRoot, "alice"), ["clone", "-q", "--bare", src, forkBare]);
+  git(forkBare, ["update-ref", "refs/heads/main", base]);
+  git(forkBare, ["update-ref", "refs/heads/feature", head]);
+  git(forkBare, ["update-server-info"]);
+  const server = startOrigin(originRoot);
+  return { base, head, origin: `http://127.0.0.1:${server.port}`, stop: () => server.stop() };
 }
 
 function workerFollowUpApi(headSha = "abc123") {
@@ -1088,5 +1164,241 @@ describe("pi 2xx finish_reason stream stop", () => {
         expect(sessions).toBe(1);
       });
     }
+  });
+
+  test("clean hop restores parent-staged feedback, CI and PR seed inputs after route-a edits", async () => {
+    restoreEnv = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
+    await withTempDirs(
+      ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
+      async (home, work, bare, seed) => {
+        await seedBare(bare!, seed!);
+        const store = new MemoryReviewJobStore();
+        await store.enqueueIssue(
+          makeIssueJob({
+            mode: "follow-up",
+            prNumber: 19,
+            headSha: "abc123",
+            trigger: { event: "comment", commentId: 101, sender: "alice", body: "please fix" },
+          })
+        );
+        const api = stagedInputsApi();
+        const config = makeWorkerConfig({ workdir: work!, home: home!, harnessMode: "pi" });
+        const seen: string[] = [];
+        let workerWorkdir = "";
+        const routeBInputs: Record<string, string> = {};
+        const tick = await processWorkerTick(
+          store,
+          config,
+          api as unknown as IssueApi,
+          "worker-1",
+          {
+            piDeployment: twoRouteDeployment(),
+            piSeams: {
+              sandboxAvailable: true,
+              sessionDepsFor: async (route) => {
+                seen.push(route.name);
+                if (route.name === "route-b") {
+                  for (const name of ["JUMI_FEEDBACK.md", "JUMI_CI.md", "JUMI_PR.md"]) {
+                    try {
+                      routeBInputs[name] = await readFile(join(workerWorkdir, name), "utf8");
+                    } catch {
+                      routeBInputs[name] = "";
+                    }
+                  }
+                }
+                if (route.name === "route-a") {
+                  return makeLoopback([
+                    { tool: "write", args: { path: "partial-a.txt", content: "ROUTE_A_PARTIAL\n" } },
+                    { tool: "write", args: { path: "JUMI_FEEDBACK.md", content: "ROUTE_A_TAMPERED_FEEDBACK\n" } },
+                    { tool: "write", args: { path: "JUMI_CI.md", content: "ROUTE_A_TAMPERED_CI\n" } },
+                    { tool: "write", args: { path: "JUMI_PR.md", content: "ROUTE_A_TAMPERED_PR\n" } },
+                    { providerError: { status: 200, errorMessage: EXACT } },
+                  ]);
+                }
+                return makeLoopback(routeSteps("route-b"));
+              },
+              prepareCheckout: async (workdir: string) => {
+                workerWorkdir = workdir;
+                return prepareClone(bare!)(workdir);
+              },
+            },
+          },
+          () => undefined
+        );
+        expect(tick).toBe("processed");
+        expect(seen).toEqual(["route-a", "route-b"]);
+        const row = await store.get(1);
+        expect(row?.state).toBe("succeeded");
+        expect(routeBInputs["JUMI_FEEDBACK.md"]).not.toContain("ROUTE_A_TAMPERED");
+        expect(routeBInputs["JUMI_FEEDBACK.md"]).toContain("# Review feedback");
+        expect(routeBInputs["JUMI_CI.md"]).not.toContain("ROUTE_A_TAMPERED");
+        expect(routeBInputs["JUMI_CI.md"]).toContain("PARENT_CI_LOG_TAIL");
+        expect(routeBInputs["JUMI_PR.md"]).not.toContain("ROUTE_A_TAMPERED");
+        expect(routeBInputs["JUMI_PR.md"]).toContain("PARENT_PR_BODY_SEED");
+        const bodies = api.callsTo("updatePullRequestBody");
+        expect(bodies).toHaveLength(1);
+        expect(String(bodies[0]!.args[3])).toContain("CLEAN_ROUTE_B_BODY");
+        expect(JSON.stringify(api.calls)).not.toContain("ROUTE_A_TAMPERED");
+      }
+    );
+  });
+
+  test("admitted fork review retries the same row on a 2xx stream stop and publishes only the clean retry", async () => {
+    restoreEnv = withEnv({ OPENCODE_API_KEY: "probe-loopback-key", JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
+    await withTempDirs(["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-fork-"], async (home, work, forkRoot) => {
+      const seeded = await seedForkOrigin(forkRoot!);
+      const fetchQueue = installFetchQueue([
+        truncatedStream("FAILED_FORK_PARTIAL"),
+        toolTurn("call-1", "jumi_set_verdict", { state: "success", reason: "clean fork review" }),
+        textTurn("clean fork review complete"),
+      ]);
+      try {
+        const store = new MemoryReviewJobStore();
+        await store.enqueue(makeJob({ prNumber: 48, headSha: seeded.head }));
+        const api = makeReviewApi({
+          getRepo: async () => ({
+            name: "housing_app",
+            full_name: "personal/housing_app",
+            html_url: `${seeded.origin}/personal/housing_app`,
+            clone_url: `${seeded.origin}/personal/housing_app.git`,
+            default_branch: "main",
+            owner: { login: "personal" },
+            private: false,
+          }),
+          getPR: async () => ({
+            number: 48,
+            title: "Fork change",
+            body: "PR body",
+            state: "open",
+            html_url: `${seeded.origin}/personal/housing_app/pulls/48`,
+            user: { login: "alice" },
+            head: {
+              ref: "feature",
+              sha: seeded.head,
+              repo: { full_name: "alice/housing_app", clone_url: `${seeded.origin}/alice/housing_app.git` },
+            },
+            base: { ref: "main", sha: seeded.base },
+            merged: false,
+            created_at: "2026-05-23T00:00:00Z",
+            updated_at: "2026-05-23T00:00:00Z",
+          }),
+          getPRFiles: async () => [makeFile({ filename: "app.txt", patch: "@@ -1 +1 @@\n-base\n+head\n" })],
+          getCollaboratorPermission: async () => ({ permission: "write", role_name: "write" }),
+          listCommitStatuses: async () => [{ id: 1, context: "build", status: "success" }],
+        });
+        const config = makeConfig({
+          workdir: work!,
+          home: home!,
+          harnessMode: "pi",
+          giteaUrl: `${seeded.origin}/`,
+        });
+        const lines: string[] = [];
+        const extras = {
+          piDeployment: flashDeployment(),
+          piSeams: { sandboxAvailable: true },
+        };
+        const first = await processEngineTick(store, config, api as unknown as ReviewApi, "engine-1", extras, (line) =>
+          lines.push(String(line))
+        );
+        expect(first).toBe("processed");
+        let row = await store.get(1);
+        expect(row?.state).toBe("queued");
+        expect(row?.error ?? "").toMatch(/^infra-retry:1:/);
+        expect(row?.resultMarkdown).toBeNull();
+        expect(row?.resultReason).toBeNull();
+        expect(row?.harnessMode).toBe("pi");
+        expect(row?.piProfile).toBe("pi-go-flash");
+        expect(row?.piOutcome).toBe("provider-failure");
+        expect(row?.leasedUntil ?? 0).toBeGreaterThan(Date.now());
+        expect(lines.some((line) => line.includes("Fetching PR head branch feature from source repository"))).toBe(
+          true
+        );
+        expect(lines.some((line) => line.includes(EXACT) && line.includes("200"))).toBe(true);
+        expect(api.callsTo("createPullReview")).toHaveLength(0);
+        expect(api.callsTo("createIssueComment")).toHaveLength(0);
+        expect(fetchQueue.remaining()).toBe(2);
+
+        store.rows[0]!.leasedUntil = Date.now() - 1;
+        const second = await processEngineTick(store, config, api as unknown as ReviewApi, "engine-1", extras, (line) =>
+          lines.push(String(line))
+        );
+        expect(second).toBe("processed");
+        row = await store.get(1);
+        expect(row?.state).toBe("succeeded");
+        expect(row?.resultMarkdown).toContain("jumi-check:");
+        expect(row?.piOutcome).toBe("ok");
+        const reviews = [...api.callsTo("createPullReview"), ...api.callsTo("createIssueComment")];
+        expect(reviews.length).toBeGreaterThan(0);
+        expect(JSON.stringify(reviews)).not.toContain("FAILED_FORK_PARTIAL");
+        expect(fetchQueue.remaining()).toBe(0);
+      } finally {
+        fetchQueue.restore();
+        seeded.stop();
+      }
+    });
+  });
+
+  test("ineligible fork review skips before any model call", async () => {
+    restoreEnv = withEnv({ OPENCODE_API_KEY: "probe-loopback-key", JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
+    await withTempDirs(["jumi-pi-home-", "jumi-pi-work-"], async (home, work) => {
+      const fetchQueue = installFetchQueue([textTurn("must not run")]);
+      try {
+        const store = new MemoryReviewJobStore();
+        await store.enqueue(makeJob({ prNumber: 48, headSha: "headsha" }));
+        let sessions = 0;
+        const api = makeReviewApi({
+          getPR: async () => ({
+            number: 48,
+            title: "Fork change",
+            body: "PR body",
+            state: "open",
+            html_url: "https://gitea.kirmanak.stream/personal/housing_app/pulls/48",
+            user: { login: "mallory" },
+            head: {
+              ref: "feature",
+              sha: "headsha",
+              repo: {
+                full_name: "mallory/housing_app",
+                clone_url: "https://gitea.kirmanak.stream/mallory/housing_app.git",
+              },
+            },
+            base: { ref: "main", sha: "basesha" },
+            merged: false,
+            created_at: "2026-05-23T00:00:00Z",
+            updated_at: "2026-05-23T00:00:00Z",
+          }),
+          getCollaboratorPermission: async () => ({ permission: "read", role_name: "read" }),
+        });
+        const config = makeConfig({ workdir: work!, home: home!, harnessMode: "pi" });
+        const result = await processEngineTick(
+          store,
+          config,
+          api as unknown as ReviewApi,
+          "engine-1",
+          {
+            piDeployment: flashDeployment(),
+            piSeams: {
+              sandboxAvailable: true,
+              sessionDepsFor: async () => {
+                sessions += 1;
+                return makeLoopback([{ text: "must not run" }]);
+              },
+            },
+          },
+          () => undefined
+        );
+        expect(result).toBe("processed");
+        const row = await store.get(1);
+        expect(row?.state).toBe("skipped");
+        expect(row?.resultReason).toBe(PR_AUTHOR_CANNOT_PUSH);
+        expect(sessions).toBe(0);
+        expect(fetchQueue.remaining()).toBe(1);
+        expect(api.callsTo("getPRFiles")).toHaveLength(0);
+        expect(api.callsTo("createPullReview")).toHaveLength(0);
+        expect(api.callsTo("createIssueComment")).toHaveLength(0);
+      } finally {
+        fetchQueue.restore();
+      }
+    });
   });
 });
