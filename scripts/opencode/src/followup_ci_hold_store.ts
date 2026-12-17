@@ -149,25 +149,8 @@ export async function insertFollowUpCiHoldIfMissing(
   return rows.length > 0;
 }
 
-export function deleteFollowUpCiHold(store: HoldStore, hold: FollowUpCiHoldRow): Promise<HoldMutationOutcome>;
-/** Legacy key-only fixture overload; release/recovery paths always pass the observed row. */
-export function deleteFollowUpCiHold(store: HoldStore, holdKey: string): Promise<undefined>;
-export async function deleteFollowUpCiHold(
-  store: HoldStore,
-  holdOrKey: FollowUpCiHoldRow | string
-): Promise<HoldMutationOutcome | undefined> {
+export async function deleteFollowUpCiHold(store: HoldStore, hold: FollowUpCiHoldRow): Promise<HoldMutationOutcome> {
   const sql = holdSqlFor(store);
-  if (typeof holdOrKey === "string") {
-    const holdKey = holdOrKey;
-    if (!sql) {
-      memoryMapFor(store as object).delete(holdKey);
-      return;
-    }
-    await ensureHoldTable(sql);
-    await sql.unsafe(`DELETE FROM followup_ci_holds WHERE job_key = $1`, [holdKey]);
-    return;
-  }
-  const hold = holdOrKey;
   if (!sql) {
     const map = memoryMapFor(store as object);
     const current = map.get(hold.jobKey);
@@ -213,32 +196,12 @@ export async function listFollowUpCiHolds(
   return rows.map(rowFromSql);
 }
 
-export function rearmFollowUpCiHold(
+export async function rearmFollowUpCiHold(
   store: HoldStore,
   hold: FollowUpCiHoldRow,
   waitUntilMs: number
-): Promise<HoldMutationOutcome>;
-/** Legacy key-only fixture overload; release/recovery paths always pass the observed row. */
-export function rearmFollowUpCiHold(store: HoldStore, holdKey: string, waitUntilMs: number): Promise<undefined>;
-export async function rearmFollowUpCiHold(
-  store: HoldStore,
-  holdOrKey: FollowUpCiHoldRow | string,
-  waitUntilMs: number
-): Promise<HoldMutationOutcome | undefined> {
+): Promise<HoldMutationOutcome> {
   const sql = holdSqlFor(store);
-  if (typeof holdOrKey === "string") {
-    const holdKey = holdOrKey;
-    if (!sql) {
-      const map = memoryMapFor(store as object);
-      const existing = map.get(holdKey);
-      if (existing) map.set(holdKey, { ...existing, waitUntilMs });
-      return;
-    }
-    await ensureHoldTable(sql);
-    await sql.unsafe(`UPDATE followup_ci_holds SET wait_until_ms = $2 WHERE job_key = $1`, [holdKey, waitUntilMs]);
-    return;
-  }
-  const hold = holdOrKey;
   if (!sql) {
     const map = memoryMapFor(store as object);
     const current = map.get(hold.jobKey);
@@ -254,32 +217,12 @@ export async function rearmFollowUpCiHold(
   return rows.length > 0 ? "matched" : "stale";
 }
 
-export function setFollowUpCiHoldDelivery(
+export async function setFollowUpCiHoldDelivery(
   store: HoldStore,
   hold: FollowUpCiHoldRow,
   delivery: string
-): Promise<HoldMutationOutcome>;
-/** Legacy key-only fixture overload; release/recovery paths always pass the observed row. */
-export function setFollowUpCiHoldDelivery(store: HoldStore, holdKey: string, delivery: string): Promise<undefined>;
-export async function setFollowUpCiHoldDelivery(
-  store: HoldStore,
-  holdOrKey: FollowUpCiHoldRow | string,
-  delivery: string
-): Promise<HoldMutationOutcome | undefined> {
+): Promise<HoldMutationOutcome> {
   const sql = holdSqlFor(store);
-  if (typeof holdOrKey === "string") {
-    const holdKey = holdOrKey;
-    if (!sql) {
-      const map = memoryMapFor(store as object);
-      const existing = map.get(holdKey);
-      if (existing) map.set(holdKey, { ...existing, delivery });
-      return;
-    }
-    await ensureHoldTable(sql);
-    await sql.unsafe(`UPDATE followup_ci_holds SET delivery = $2 WHERE job_key = $1`, [holdKey, delivery]);
-    return;
-  }
-  const hold = holdOrKey;
   if (!sql) {
     const map = memoryMapFor(store as object);
     const current = map.get(hold.jobKey);

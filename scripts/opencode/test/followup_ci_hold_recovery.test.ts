@@ -244,15 +244,11 @@ function holdTableStore(hook?: (query: string) => "pass" | "throw") {
           Number(row.first_seen_ms) === Number(params[4]) &&
           Number(row.wait_until_ms) === Number(params[5])
       );
-    if (/^DELETE FROM followup_ci_holds WHERE job_key = \$1(?: AND|$)/i.test(q)) {
-      if (/AND generation = \$2/i.test(q)) {
-        const key = String(params[0]);
-        if (!matchesObserved(rows.get(key), params)) return [];
-        rows.delete(key);
-        return [{ job_key: key }];
-      }
-      rows.delete(String(params[0]));
-      return [];
+    if (/^DELETE FROM followup_ci_holds WHERE job_key = \$1 AND generation = \$2/i.test(q)) {
+      const key = String(params[0]);
+      if (!matchesObserved(rows.get(key), params)) return [];
+      rows.delete(key);
+      return [{ job_key: key }];
     }
     if (/^UPDATE followup_ci_holds SET wait_until_ms = \$7 WHERE job_key = \$1 AND generation = \$2/i.test(q)) {
       const key = String(params[0]);
@@ -261,22 +257,12 @@ function holdTableStore(hook?: (query: string) => "pass" | "throw") {
       row!.wait_until_ms = Number(params[6]);
       return [{ job_key: key }];
     }
-    if (/^UPDATE followup_ci_holds SET wait_until_ms = \$2 WHERE job_key = \$1/i.test(q)) {
-      const row = rows.get(String(params[0]));
-      if (row) row.wait_until_ms = Number(params[1]);
-      return [];
-    }
     if (/^UPDATE followup_ci_holds SET delivery = \$7 WHERE job_key = \$1 AND generation = \$2/i.test(q)) {
       const key = String(params[0]);
       const row = rows.get(key);
       if (!matchesObserved(row, params)) return [];
       row!.delivery = String(params[6]);
       return [{ job_key: key }];
-    }
-    if (/^UPDATE followup_ci_holds SET delivery = \$2 WHERE job_key = \$1/i.test(q)) {
-      const row = rows.get(String(params[0]));
-      if (row) row.delivery = String(params[1]);
-      return [];
     }
     if (/FROM followup_ci_holds WHERE wait_until_ms <= \$1::bigint/i.test(q)) {
       const due = Number(params[0]);
@@ -1212,9 +1198,23 @@ describe("follow-up CI hold recovery decisions", () => {
     return { selected, resume: () => releaseGate() };
   }
 
+  function recordingQueue(store: MemoryReviewJobStore) {
+    const calls: IssueJob[] = [];
+    return {
+      calls,
+      queue: {
+        enqueue: (job: IssueJob) => {
+          calls.push(job);
+          return store.enqueueIssue(job);
+        },
+      },
+    };
+  }
+
   function holdRefreshOpts(
     store: object,
     api: unknown,
+    workerQueue: { enqueue: (job: IssueJob) => unknown },
     followupDelivery: string,
     nowMs: number,
     waitUntilMs: number,
@@ -1223,7 +1223,7 @@ describe("follow-up CI hold recovery decisions", () => {
     const holdKey = followUpHoldKey("o", "r", 100, HEAD);
     return {
       holdStore: store,
-      workerQueue: { enqueue: () => ({ key: "k", queued: true }) },
+      workerQueue: workerQueue as never,
       api: api as never,
       jobs: [partialJob()],
       payloadHeadSha: HEAD,
@@ -1253,18 +1253,19 @@ describe("follow-up CI hold recovery decisions", () => {
     const refreshedAt = NOW + 1000;
     const refreshedWait = refreshedAt + FOLLOWUP_CI_HOLD_INITIAL_DELAY_MS;
     const listQuery = (q: string) => /FROM followup_ci_holds WHERE wait_until_ms <= \$1::bigint/i.test(q);
-    const queue = { enqueue: () => ({ key: "k", queued: true }) };
 
     const pendingStore = holdTableStore();
     await seedHold(pendingStore, { jobKey: key, waitUntilMs: NOW });
     const pendingApi = makeApi({ ci: "pending" }).api;
+    const pending = recordingQueue(pendingStore);
     const pendingPause = pausingHoldStore(pendingStore, listQuery);
-    const pendingRecovery = recoverFollowUpCiHolds(recoverOpts(pendingStore, pendingApi, queue, NOW));
+    const pendingRecovery = recoverFollowUpCiHolds(recoverOpts(pendingStore, pendingApi, pending.queue, NOW));
     await pendingPause.selected;
     const pendingRefresh = await enqueueWorkflowFollowUpsWithHold(
       holdRefreshOpts(
         pendingStore,
         pendingApi,
+        pending.queue,
         "followup-pending-refresh",
         refreshedAt,
         refreshedWait,
@@ -1281,6 +1282,7 @@ describe("follow-up CI hold recovery decisions", () => {
       firstSeenMs: refreshedAt,
       waitUntilMs: refreshedWait,
     });
+    expect(pending.calls).toHaveLength(0);
     expect(await pendingStore.listInflight(10)).toHaveLength(0);
     expect(await pendingStore.wakeCauses.list(key)).toHaveLength(0);
 
@@ -1289,15 +1291,17 @@ describe("follow-up CI hold recovery decisions", () => {
     const settledSits = new MemoryRouterSitStore();
     await settledSits.remember("o", "r", 12, "repo-mutex");
     const settledApi = makeApi({ ci: "success" }).api;
+    const settled = recordingQueue(settledStore);
     const settledPause = pausingHoldStore(settledStore, listQuery);
     const settledRecovery = recoverFollowUpCiHolds(
-      recoverOpts(settledStore, settledApi, queue, NOW, { sits: settledSits })
+      recoverOpts(settledStore, settledApi, settled.queue, NOW, { sits: settledSits })
     );
     await settledPause.selected;
     const settledRefresh = await enqueueWorkflowFollowUpsWithHold(
       holdRefreshOpts(
         settledStore,
         settledApi,
+        settled.queue,
         "followup-settled-refresh",
         refreshedAt,
         refreshedWait,
@@ -1313,9 +1317,20 @@ describe("follow-up CI hold recovery decisions", () => {
       firstSeenMs: refreshedAt,
       waitUntilMs: refreshedWait,
     });
+    expect(settled.calls).toHaveLength(0);
     expect(await settledStore.listInflight(10)).toHaveLength(0);
     expect(await settledStore.wakeCauses.list(key)).toHaveLength(0);
     expect(await settledSits.get("o", "r", 12)).toBeDefined();
+
+    // Adjacent owned-hold release through the same queue enqueues exactly one job.
+    const ownedRelease = await recoverFollowUpCiHolds(
+      recoverOpts(settledStore, settledApi, settled.queue, refreshedWait, { sits: settledSits })
+    );
+    expect(ownedRelease).toEqual({ checked: 1, released: 1, rearmed: 0, dropped: 0 });
+    expect(settled.calls).toHaveLength(1);
+    expect(await findFollowUpCiHold(settledStore, key)).toBeUndefined();
+    expect(await settledStore.listInflight(10)).toHaveLength(1);
+    expect(await settledSits.get("o", "r", 12)).toBeUndefined();
   }, 20000);
 
   test("same-generation refresh during release wake checks skips the stale enqueue", async () => {
@@ -1344,11 +1359,11 @@ describe("follow-up CI hold recovery decisions", () => {
       }
       return rows;
     };
-    const queue = { enqueue: () => ({ key: "k", queued: true }) };
+    const { calls, queue } = recordingQueue(store);
     const recovery = recoverFollowUpCiHolds(recoverOpts(store, api, queue, NOW));
     await paused;
     const refresh = await enqueueWorkflowFollowUpsWithHold(
-      holdRefreshOpts(store, api, "followup-enqueue-refresh", refreshedAt, refreshedWait, refreshedAt) as never
+      holdRefreshOpts(store, api, queue, "followup-enqueue-refresh", refreshedAt, refreshedWait, refreshedAt) as never
     );
     expect(refresh.status).toBe(202);
     expect(await refresh.json()).toMatchObject({ queued: false, waiting: true, key });
@@ -1360,8 +1375,16 @@ describe("follow-up CI hold recovery decisions", () => {
       firstSeenMs: refreshedAt,
       waitUntilMs: refreshedWait,
     });
+    expect(calls).toHaveLength(0);
     expect(await store.listInflight(10)).toHaveLength(0);
     expect(await store.wakeCauses.list(key)).toHaveLength(0);
+
+    // Adjacent owned-hold release through the same queue enqueues exactly one job.
+    const ownedRelease = await recoverFollowUpCiHolds(recoverOpts(store, api, queue, refreshedWait));
+    expect(ownedRelease).toEqual({ checked: 1, released: 1, rearmed: 0, dropped: 0 });
+    expect(calls).toHaveLength(1);
+    expect(await findFollowUpCiHold(store, key)).toBeUndefined();
+    expect(await store.listInflight(10)).toHaveLength(1);
   }, 20000);
 
   test("conditional hold mutations reject a stale observed row without touching the refresh", async () => {

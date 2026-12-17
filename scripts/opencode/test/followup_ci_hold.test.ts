@@ -698,7 +698,11 @@ describe("ordinary follow-up CI hold live predicate", () => {
       waitUntilMs: NOW + FOLLOWUP_CI_HOLD_INITIAL_DELAY_MS,
     });
 
-    await setFollowUpCiHoldDelivery(holdStore as object, holdKey, FOLLOWUP_CI_HOLD_RETIRE_MARKER);
+    const refreshedHold = await findFollowUpCiHold(holdStore as object, holdKey);
+    expect(refreshedHold).toBeDefined();
+    expect(await setFollowUpCiHoldDelivery(holdStore as object, refreshedHold!, FOLLOWUP_CI_HOLD_RETIRE_MARKER)).toBe(
+      "matched"
+    );
     generation = 2;
     const second = await enqueueWorkflowFollowUpsWithHold(opts("followup-refresh-2", NOW + 1000) as never);
     expect(second.status).toBe(202);
