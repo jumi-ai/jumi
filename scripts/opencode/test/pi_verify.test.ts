@@ -447,11 +447,11 @@ describe("pi verify before push", () => {
   });
 
   test("timeout and infra publish without resuming and report not-run", async () => {
+    restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
     for (const script of [
       { status: "timeout" as const, exitCode: null, output: "hung", durationMs: 5 },
       { status: "failed" as const, exitCode: 127, output: "sh: command not found", durationMs: 1 },
     ]) {
-      restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
       await withTempDirs(
         ["jumi-pi-vhome-", "jumi-pi-vwork-", "jumi-pi-vbare-", "jumi-pi-vseed-"],
         async (home, work, bare, seed) => {
@@ -571,8 +571,8 @@ describe("pi verify before push", () => {
   });
 
   test("absent or disabled verify leaves publication unchanged", async () => {
+    restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
     for (const mode of ["absent", "disabled"] as const) {
-      restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
       await withTempDirs(
         ["jumi-pi-vhome-", "jumi-pi-vwork-", "jumi-pi-vbare-", "jumi-pi-vseed-"],
         async (home, work, bare, seed) => {
