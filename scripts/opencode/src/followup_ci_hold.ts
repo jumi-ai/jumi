@@ -170,19 +170,27 @@ export async function findFollowUpCiHold(store: HoldStore, holdKey: string): Pro
   };
 }
 
-export async function insertFollowUpCiHoldIfMissing(store: HoldStore, hold: FollowUpCiHoldRow): Promise<boolean> {
+export async function insertFollowUpCiHoldIfMissing(
+  store: HoldStore,
+  hold: FollowUpCiHoldRow,
+  refreshExisting = false
+): Promise<boolean> {
   const sql = holdSqlFor(store);
   if (!sql) {
     const map = memoryMapFor(store as object);
-    if (map.has(hold.jobKey)) return false;
+    const existing = map.has(hold.jobKey);
+    if (existing && !refreshExisting) return false;
     map.set(hold.jobKey, { ...hold });
-    return true;
+    return !existing;
   }
-  // Production SQL failures throw: the router fails open (enqueue as today)
-  // and never reports a durable `waiting` hold backed only by memory.
+  // Production SQL failures throw: the router fails open (enqueue as today) and
+  // never reports a durable `waiting` hold backed only by memory.
   await ensureHoldTable(sql);
+  const conflict = refreshExisting
+    ? "DO UPDATE SET delivery = EXCLUDED.delivery, generation = EXCLUDED.generation, issue_number = EXCLUDED.issue_number, first_seen_ms = EXCLUDED.first_seen_ms, wait_until_ms = EXCLUDED.wait_until_ms"
+    : "DO NOTHING";
   const rows = (await sql.unsafe(
-    `INSERT INTO followup_ci_holds (job_key, owner, repo, pr_number, issue_number, head_sha, delivery, generation, first_seen_ms, wait_until_ms) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT (job_key) DO NOTHING RETURNING job_key`,
+    `INSERT INTO followup_ci_holds (job_key, owner, repo, pr_number, issue_number, head_sha, delivery, generation, first_seen_ms, wait_until_ms) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT (job_key) ${conflict} RETURNING job_key`,
     [
       hold.jobKey,
       hold.owner,
@@ -196,10 +204,8 @@ export async function insertFollowUpCiHoldIfMissing(store: HoldStore, hold: Foll
       hold.waitUntilMs,
     ]
   )) as Array<unknown>;
-  if (rows.length > 0) return true;
-  return false;
+  return rows.length > 0;
 }
-
 export async function deleteFollowUpCiHold(store: HoldStore, holdKey: string): Promise<void> {
   const sql = holdSqlFor(store);
   if (!sql) {
@@ -209,18 +215,19 @@ export async function deleteFollowUpCiHold(store: HoldStore, holdKey: string): P
   await ensureHoldTable(sql);
   await sql.unsafe(`DELETE FROM followup_ci_holds WHERE job_key = $1`, [holdKey]);
 }
-
 /** Select holds, optionally only those due by `dueBeforeMs`, oldest due first. */
 export async function listFollowUpCiHolds(
   store: HoldStore,
-  opts?: { dueBeforeMs?: number; limit?: number }
+  opts?: { dueBeforeMs?: number; limit?: number; excludeJobKeys?: readonly string[] }
 ): Promise<FollowUpCiHoldRow[]> {
   const sql = holdSqlFor(store);
   const dueBeforeMs = opts?.dueBeforeMs;
   const limit = Math.max(1, Math.min(500, Math.trunc(opts?.limit ?? 200)));
+  const excluded = opts?.excludeJobKeys ?? [];
   if (!sql) {
     let rows = [...memoryMapFor(store as object).values()];
     if (dueBeforeMs !== undefined) rows = rows.filter((row) => row.waitUntilMs <= dueBeforeMs);
+    if (excluded.length) rows = rows.filter((row) => !excluded.includes(row.jobKey));
     return rows
       .sort((a, b) =>
         dueBeforeMs !== undefined
@@ -231,11 +238,14 @@ export async function listFollowUpCiHolds(
       .map((row) => ({ ...row }));
   }
   await ensureHoldTable(sql);
+  const due = dueBeforeMs !== undefined;
+  const where = due ? "WHERE wait_until_ms <= $1::bigint" : "";
+  const marks = excluded.map((_, i) => "$" + ((due ? 3 : 2) + i)).join(",");
+  const notIn = excluded.length ? `${where ? " AND" : "WHERE"} job_key NOT IN (${marks})` : "";
+  const order = due ? "wait_until_ms ASC, first_seen_ms ASC, job_key ASC" : "first_seen_ms ASC, job_key ASC";
   const rows = (await sql.unsafe(
-    dueBeforeMs !== undefined
-      ? `SELECT job_key, owner, repo, pr_number, issue_number, head_sha, delivery, generation, first_seen_ms, wait_until_ms FROM followup_ci_holds WHERE wait_until_ms <= $1::bigint ORDER BY wait_until_ms ASC, first_seen_ms ASC, job_key ASC LIMIT $2`
-      : `SELECT job_key, owner, repo, pr_number, issue_number, head_sha, delivery, generation, first_seen_ms, wait_until_ms FROM followup_ci_holds ORDER BY first_seen_ms ASC, job_key ASC LIMIT $1`,
-    dueBeforeMs !== undefined ? [dueBeforeMs, limit] : [limit]
+    `SELECT job_key, owner, repo, pr_number, issue_number, head_sha, delivery, generation, first_seen_ms, wait_until_ms FROM followup_ci_holds ${where}${notIn} ORDER BY ${order} LIMIT ${due ? "$2" : "$1"}`,
+    due ? [dueBeforeMs, limit, ...excluded] : [limit, ...excluded]
   )) as Array<Record<string, unknown>>;
   return rows.map((row) => ({
     jobKey: String(row.job_key),
@@ -262,7 +272,6 @@ export async function rearmFollowUpCiHold(store: HoldStore, holdKey: string, wai
   await ensureHoldTable(sql);
   await sql.unsafe(`UPDATE followup_ci_holds SET wait_until_ms = $2 WHERE job_key = $1`, [holdKey, waitUntilMs]);
 }
-
 export async function setFollowUpCiHoldDelivery(store: HoldStore, holdKey: string, delivery: string): Promise<void> {
   const sql = holdSqlFor(store);
   if (!sql) {
@@ -274,7 +283,6 @@ export async function setFollowUpCiHoldDelivery(store: HoldStore, holdKey: strin
   await ensureHoldTable(sql);
   await sql.unsafe(`UPDATE followup_ci_holds SET delivery = $2 WHERE job_key = $1`, [holdKey, delivery]);
 }
-
 /**
  * Router-side hold decision for one otherwise eligible ordinary follow-up.
  * Returns `hold` only when fresh evidence confirms the exact live head,
@@ -300,6 +308,7 @@ export async function decideFollowUpCiHold(opts: {
   nowMs?: number;
   /** Recovery-side read: omit the webhook admission's 2-second CI re-inspect. */
   skipPendingCiRetry?: boolean;
+  sleep?: (ms: number) => Promise<void>;
   /** Recovery-side result detail; ordinary callers keep the historical shape. */
   detailed?: boolean;
   /** Recovery-side: recognized GitHub limits propagate to stop the pass. */
@@ -406,6 +415,7 @@ export async function decideFollowUpCiHold(opts: {
         api: opts.api as never,
         log,
         ...(opts.skipPendingCiRetry ? { skipPendingCiRetry: true } : {}),
+        ...(opts.sleep ? { sleep: opts.sleep } : {}),
         ...(opts.rethrowRateLimit ? { rethrowRateLimit: true } : {}),
       }
     );

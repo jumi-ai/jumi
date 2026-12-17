@@ -5,10 +5,12 @@ import {
   insertFollowUpCiHoldIfMissing,
   listFollowUpCiHolds,
 } from "../src/followup_ci_hold.ts";
+import { FOLLOWUP_CI_HOLD_RETIRE_MARKER } from "../src/followup_ci_hold_release.ts";
 import { enqueueWorkflowFollowUpsWithHold, recoverFollowUpCiHolds } from "../src/followup_ci_hold_router.ts";
 import { FOLLOWUP_CI_HOLD_INITIAL_DELAY_MS } from "../src/followup_ci_hold_schedule.ts";
 import { attachGithubRateLimitInfo, githubRateLimitInfoFromParts } from "../src/github_rate_limit.ts";
 import { MemoryReviewJobStore } from "../src/review_jobs.ts";
+import { MemoryRouterSitStore } from "../src/router_sits.ts";
 import type { IssueJob } from "../src/types.ts";
 
 const HEAD = "a".repeat(40);
@@ -806,5 +808,84 @@ describe("follow-up CI hold recovery decisions", () => {
       };
     });
     expect(targetRepoReads).toBe(1);
+  }, 20000);
+
+  test("retired, marker and durable-consumed holds clear their repo-mutex sit", async () => {
+    const retireStore = new MemoryReviewJobStore();
+    const retireSits = new MemoryRouterSitStore();
+    await retireSits.remember("o", "r", 12, "repo-mutex");
+    await seedHold(retireStore, { waitUntilMs: NOW });
+    const changed = makeApi({
+      ci: "pending",
+      pr: { head: { sha: "d".repeat(40), ref: "feature", repo: { full_name: "o/r" } } },
+    });
+    const retired = await recoverFollowUpCiHolds(
+      recoverOpts(retireStore, changed.api, { enqueue: () => ({ key: "k", queued: true }) }, NOW, { sits: retireSits })
+    );
+    expect(retired).toEqual({ checked: 1, released: 0, rearmed: 0, dropped: 1 });
+    expect(await retireSits.get("o", "r", 12)).toBeUndefined();
+
+    const markerStore = new MemoryReviewJobStore();
+    const markerSits = new MemoryRouterSitStore();
+    await markerSits.remember("o", "r", 12, "repo-mutex");
+    await seedHold(markerStore, { waitUntilMs: NOW, delivery: FOLLOWUP_CI_HOLD_RETIRE_MARKER });
+    const marked = await recoverFollowUpCiHolds(
+      recoverOpts(markerStore, makeApi({ ci: "success" }).api, { enqueue: () => ({ key: "k", queued: true }) }, NOW, {
+        sits: markerSits,
+      })
+    );
+    expect(marked).toEqual({ checked: 1, released: 0, rearmed: 0, dropped: 1 });
+    expect(await markerSits.get("o", "r", 12)).toBeUndefined();
+
+    const consumeStore = new MemoryReviewJobStore();
+    const consumeSits = new MemoryRouterSitStore();
+    await consumeSits.remember("o", "r", 12, "repo-mutex");
+    const key = followUpHoldKey("o", "r", 100, HEAD);
+    await seedHold(consumeStore, { jobKey: key, waitUntilMs: NOW, delivery: "followup-durable" });
+    await consumeStore.enqueueIssue({
+      ...partialJob(),
+      delivery: "followup-durable",
+      receivedAt: new Date(NOW).toISOString(),
+    });
+    const consumed = await recoverFollowUpCiHolds(
+      recoverOpts(consumeStore, makeApi({ ci: "success" }).api, { enqueue: () => ({ key: "k", queued: true }) }, NOW, {
+        sits: consumeSits,
+      })
+    );
+    expect(consumed).toEqual({ checked: 1, released: 0, rearmed: 0, dropped: 0 });
+    expect(await consumeSits.get("o", "r", 12)).toBeUndefined();
+    expect(await findFollowUpCiHold(consumeStore, key)).toBeUndefined();
+  }, 20000);
+
+  test("legacy recovery retains when the default branch cannot be read", async () => {
+    const store = new MemoryReviewJobStore();
+    await seedHold(store, { waitUntilMs: NOW });
+    const base = makeApi({ ci: "success", pr: { base: { ref: "release", sha: "c".repeat(40) } } });
+    const api = {
+      ...base.api,
+      getRepo: async () => {
+        throw new Error("GitHub API GET /repos/o/r → 500: server error");
+      },
+    };
+    const jobs: IssueJob[] = [];
+    const summary = await recoverFollowUpCiHolds(
+      recoverOpts(
+        store,
+        api,
+        {
+          enqueue: (job: IssueJob) => {
+            jobs.push(job);
+            return { key: "k", queued: true };
+          },
+        },
+        NOW,
+        { harnessMode: "legacy", defaultBranch: undefined }
+      )
+    );
+    expect(summary).toEqual({ checked: 1, released: 0, rearmed: 1, dropped: 0 });
+    expect(jobs).toHaveLength(0);
+    expect((await findFollowUpCiHold(store, followUpHoldKey("o", "r", 100, HEAD)))?.waitUntilMs).toBe(
+      NOW + FOLLOWUP_CI_HOLD_INITIAL_DELAY_MS
+    );
   }, 20000);
 });

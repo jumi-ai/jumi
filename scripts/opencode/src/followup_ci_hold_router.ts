@@ -14,8 +14,9 @@ import {
   insertFollowUpCiHoldIfMissing,
 } from "./followup_ci_hold.ts";
 import { readHoldLatchGeneration } from "./followup_ci_hold_eligibility.ts";
+import { resetFollowUpHoldRecoveryState } from "./followup_ci_hold_recovery.ts";
 import { type HoldWorkerEnqueue, releaseHoldDurably } from "./followup_ci_hold_release.ts";
-import type { RouterSitStore } from "./router_sits.ts";
+import { clearSitBestEffort, type RouterSitStore, rememberSitBestEffort } from "./router_sits.ts";
 import { isQueueUnavailable } from "./sql_client.ts";
 import type { IssueJob } from "./types.ts";
 import { errorMessage } from "./util/error.ts";
@@ -47,32 +48,6 @@ function json(status: number, body: unknown): Response {
     status,
     headers: { "Content-Type": "application/json" },
   });
-}
-
-async function clearSit(
-  sits: RouterSitStore | undefined,
-  owner: string,
-  repo: string,
-  issueNumber: number
-): Promise<void> {
-  try {
-    await sits?.clear(owner, repo, issueNumber);
-  } catch {
-    // Best-effort.
-  }
-}
-
-async function rememberMutex(
-  sits: RouterSitStore | undefined,
-  owner: string,
-  repo: string,
-  issueNumber: number
-): Promise<void> {
-  try {
-    await sits?.remember(owner, repo, issueNumber, "repo-mutex");
-  } catch {
-    // Best-effort.
-  }
 }
 
 function holdJobFor(
@@ -115,6 +90,7 @@ type HoldRouterOpts = {
   workerHarnessMode?: string | undefined;
   resolveWorkerHarness?: WorkerHarnessResolver | undefined;
   decideHold?: typeof decideFollowUpCiHold;
+  sleep?: (ms: number) => Promise<void>;
 };
 
 async function admitOrdinary(
@@ -132,7 +108,9 @@ async function admitOrdinary(
     const result = await opts.workerQueue.enqueue(job);
     opts.logger(label);
     opts.logger(`${result.queued ? "queued" : "deduped"} ${result.key} delivery=${job.delivery}`);
-    if (result.queued) await clearSit(opts.sits, job.owner, job.repo, job.issueNumber);
+    if (result.queued) {
+      await clearSitBestEffort(opts.sits, job.owner, job.repo, job.issueNumber, opts.logger);
+    }
     return { ok: true, result };
   } catch (err) {
     opts.logger(
@@ -236,7 +214,9 @@ export async function enqueueWorkflowFollowUpsWithHold(opts: HoldRouterOpts): Pr
         if (outcome.status === "released") {
           logger(`followup-ci-hold release ${holdKey} delivery=${release.delivery} (closed PR)`);
           logger(`${outcome.queued ? "queued" : "deduped"} ${outcome.key} delivery=${release.delivery}`);
-          if (outcome.queued) await clearSit(opts.sits, release.owner, release.repo, release.issueNumber);
+          if (outcome.queued || outcome.holdDeleted) {
+            await clearSitBestEffort(opts.sits, release.owner, release.repo, release.issueNumber, logger);
+          }
           results.push({
             key: outcome.key,
             queued: outcome.queued,
@@ -245,7 +225,14 @@ export async function enqueueWorkflowFollowUpsWithHold(opts: HoldRouterOpts): Pr
           continue;
         }
         if (outcome.status === "waiting") {
-          await rememberMutex(opts.sits, partial.owner, partial.repo, partial.issueNumber);
+          await rememberSitBestEffort(
+            opts.sits,
+            partial.owner,
+            partial.repo,
+            partial.issueNumber,
+            "repo-mutex",
+            logger
+          );
           heldKeys.add(holdKey);
           results.push({ key: holdKey, queued: false });
           continue;
@@ -288,7 +275,7 @@ export async function enqueueWorkflowFollowUpsWithHold(opts: HoldRouterOpts): Pr
       home: opts.home,
       log: logger,
       nowMs,
-      skipPendingCiRetry: true,
+      ...(opts.sleep ? { sleep: opts.sleep } : {}),
     });
     const holdKey = followUpHoldKey(partial.owner, partial.repo, prNumber, liveHeadSha);
     if (!decision.hold) {
@@ -315,7 +302,9 @@ export async function enqueueWorkflowFollowUpsWithHold(opts: HoldRouterOpts): Pr
         if (outcome.status === "released") {
           logger(`followup-ci-hold release ${holdKey} delivery=${release.delivery} (${decision.reason})`);
           logger(`${outcome.queued ? "queued" : "deduped"} ${outcome.key} delivery=${release.delivery}`);
-          if (outcome.queued) await clearSit(opts.sits, release.owner, release.repo, release.issueNumber);
+          if (outcome.queued || outcome.holdDeleted) {
+            await clearSitBestEffort(opts.sits, release.owner, release.repo, release.issueNumber, logger);
+          }
           results.push({
             key: outcome.key,
             queued: outcome.queued,
@@ -327,7 +316,14 @@ export async function enqueueWorkflowFollowUpsWithHold(opts: HoldRouterOpts): Pr
           logger(
             `followup-ci-hold retain ${holdKey} release deferred delivery=${release.delivery}: ${outcome.reason ?? "hold retained"}`
           );
-          await rememberMutex(opts.sits, partial.owner, partial.repo, partial.issueNumber);
+          await rememberSitBestEffort(
+            opts.sits,
+            partial.owner,
+            partial.repo,
+            partial.issueNumber,
+            "repo-mutex",
+            logger
+          );
           heldKeys.add(holdKey);
           results.push({ key: holdKey, queued: false });
           continue;
@@ -356,20 +352,22 @@ export async function enqueueWorkflowFollowUpsWithHold(opts: HoldRouterOpts): Pr
       results.push(admitted.result);
       continue;
     }
+    const holdRow = {
+      jobKey: holdKey,
+      owner: partial.owner,
+      repo: partial.repo,
+      prNumber,
+      issueNumber: partial.issueNumber,
+      headSha: liveHeadSha,
+      delivery: opts.followupDelivery,
+      generation: latch.generation,
+      firstSeenMs: decision.firstSeenMs,
+      waitUntilMs: decision.waitUntilMs,
+    };
     let inserted: boolean;
     try {
-      inserted = await insertFollowUpCiHoldIfMissing(opts.holdStore, {
-        jobKey: holdKey,
-        owner: partial.owner,
-        repo: partial.repo,
-        prNumber,
-        issueNumber: partial.issueNumber,
-        headSha: liveHeadSha,
-        delivery: opts.followupDelivery,
-        generation: latch.generation,
-        firstSeenMs: decision.firstSeenMs,
-        waitUntilMs: decision.waitUntilMs,
-      });
+      inserted = await insertFollowUpCiHoldIfMissing(opts.holdStore, holdRow, true);
+      resetFollowUpHoldRecoveryState(opts.holdStore, holdKey);
     } catch (err) {
       logger(
         `followup-ci-hold fallback admission for ${partial.owner}/${partial.repo}#${prNumber}: hold write failed keeps today's behavior: ${errorMessage(err)}`
@@ -377,13 +375,40 @@ export async function enqueueWorkflowFollowUpsWithHold(opts: HoldRouterOpts): Pr
       try {
         const durable = await findFollowUpCiHold(opts.holdStore, holdKey);
         if (durable) {
-          logger(
-            `followup-ci-hold wait ${holdKey} delivery=${opts.followupDelivery} until=${new Date(durable.waitUntilMs).toISOString()} (claim committed)`
-          );
-          await rememberMutex(opts.sits, partial.owner, partial.repo, partial.issueNumber);
-          heldKeys.add(holdKey);
-          results.push({ key: holdKey, queued: false });
-          continue;
+          const matches =
+            durable.generation === holdRow.generation &&
+            durable.delivery === holdRow.delivery &&
+            durable.issueNumber === holdRow.issueNumber &&
+            durable.firstSeenMs === holdRow.firstSeenMs &&
+            durable.waitUntilMs === holdRow.waitUntilMs;
+          let current = matches;
+          if (matches) {
+            resetFollowUpHoldRecoveryState(opts.holdStore, holdKey);
+          } else {
+            try {
+              await insertFollowUpCiHoldIfMissing(opts.holdStore, holdRow, true);
+              resetFollowUpHoldRecoveryState(opts.holdStore, holdKey);
+              current = true;
+            } catch (refreshErr) {
+              logger(`followup-ci-hold claim refresh failed for ${holdKey}: ${errorMessage(refreshErr)}`);
+            }
+          }
+          if (current) {
+            logger(
+              `followup-ci-hold wait ${holdKey} delivery=${opts.followupDelivery} until=${new Date(holdRow.waitUntilMs).toISOString()} (claim committed)`
+            );
+            await rememberSitBestEffort(
+              opts.sits,
+              partial.owner,
+              partial.repo,
+              partial.issueNumber,
+              "repo-mutex",
+              logger
+            );
+            heldKeys.add(holdKey);
+            results.push({ key: holdKey, queued: false });
+            continue;
+          }
         }
       } catch (rereadErr) {
         logger(`followup-ci-hold claim reread failed for ${holdKey}: ${errorMessage(rereadErr)}`);
@@ -403,9 +428,9 @@ export async function enqueueWorkflowFollowUpsWithHold(opts: HoldRouterOpts): Pr
         `followup-ci-hold wait ${holdKey} delivery=${opts.followupDelivery} until=${new Date(decision.waitUntilMs).toISOString()} (pending CI, no feedback)`
       );
     } else {
-      logger(`followup-ci-hold deduped ${holdKey} delivery=${opts.followupDelivery} (wait retained)`);
+      logger(`followup-ci-hold wait ${holdKey} delivery=${opts.followupDelivery} (pending CI refreshed)`);
     }
-    await rememberMutex(opts.sits, partial.owner, partial.repo, partial.issueNumber);
+    await rememberSitBestEffort(opts.sits, partial.owner, partial.repo, partial.issueNumber, "repo-mutex", logger);
     heldKeys.add(holdKey);
     results.push({ key: holdKey, queued: false });
   }

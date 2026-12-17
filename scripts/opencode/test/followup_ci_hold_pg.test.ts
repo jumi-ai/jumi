@@ -328,6 +328,7 @@ describePg("follow-up CI hold against real postgres with a fake Kubernetes API",
       followupDelivery: opts.followupDelivery,
       receivedAt: new Date(NOW).toISOString(),
       nowMs: NOW,
+      sleep: async () => {},
     });
     expect(response.status).toBe(202);
     return response;
@@ -686,5 +687,57 @@ describePg("follow-up CI hold against real postgres with a fake Kubernetes API",
     expect(await store.listInflight(10)).toHaveLength(1);
     expect((await store.listInflight(10))[0]?.jobKey).toBe(key);
     expect(await findFollowUpCiHold(holdStore, key)).toBeUndefined();
+  }, 30000);
+
+  test("backed-off due holds do not starve newer due holds", async () => {
+    const holdStore = {
+      sql: hookedSql(sql, (query) => {
+        const q = query.trim();
+        return /followup_ci_holds/i.test(q) && /(WHERE job_key = \$1|SET wait_until_ms)/i.test(q) ? "throw" : "pass";
+      }),
+    };
+    for (let i = 0; i < 20; i++) {
+      await insertFollowUpCiHoldIfMissing(holdStore, {
+        jobKey: followUpHoldKey("o", "r", 100 + i, HEAD),
+        owner: "o",
+        repo: "r",
+        prNumber: 100 + i,
+        issueNumber: 12,
+        headSha: HEAD,
+        delivery: `followup-${i}`,
+        generation: 0,
+        firstSeenMs: NOW,
+        waitUntilMs: NOW,
+      });
+    }
+    await insertFollowUpCiHoldIfMissing(holdStore, {
+      jobKey: followUpHoldKey("o", "r", 120, HEAD),
+      owner: "o",
+      repo: "r",
+      prNumber: 120,
+      issueNumber: 12,
+      headSha: HEAD,
+      delivery: "followup-20",
+      generation: 0,
+      firstSeenMs: NOW + 1,
+      waitUntilMs: NOW + 1,
+    });
+    const base = greenHoldApi();
+    let prReads = 0;
+    const api = {
+      ...base,
+      getPR: async () => {
+        prReads++;
+        return base.getPR();
+      },
+    };
+    const queue = { enqueue: async () => ({ key: "k", queued: true }) };
+    const first = await recoverFollowUpCiHolds(followUpRecoveryOpts(holdStore, api, queue, NOW));
+    expect(first).toEqual({ checked: 20, released: 0, rearmed: 0, dropped: 0 });
+    expect(prReads).toBe(20);
+
+    const second = await recoverFollowUpCiHolds(followUpRecoveryOpts(holdStore, api, queue, NOW + 60_000));
+    expect(second).toEqual({ checked: 1, released: 0, rearmed: 0, dropped: 0 });
+    expect(prReads).toBe(21);
   }, 30000);
 });

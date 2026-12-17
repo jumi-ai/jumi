@@ -34,7 +34,7 @@ import {
   isGithubRateLimitError,
   isGithubRateLimitWaitError,
 } from "./github_rate_limit.ts";
-import type { RouterSitStore } from "./router_sits.ts";
+import { clearSitBestEffort, type RouterSitStore } from "./router_sits.ts";
 import type { IssueJob } from "./types.ts";
 import { errorMessage } from "./util/error.ts";
 import { type WorkerHarnessResolver, workerHarnessForWake } from "./worker_harness.ts";
@@ -131,6 +131,22 @@ function pendingDeferDue(store: object, holdKey: string): number | undefined {
   return pendingDefer.get(routerKey(store))?.get(holdKey);
 }
 
+/** Fresh admission supersedes any prior retire, deferral or write backoff for the key. */
+export function resetFollowUpHoldRecoveryState(store: object, holdKey: string): void {
+  const key = routerKey(store);
+  pendingRetire.get(key)?.delete(holdKey);
+  holdBackoffUntil.get(key)?.delete(holdKey);
+  pendingDefer.get(key)?.delete(holdKey);
+}
+
+function activeBackoffKeys(store: object, nowMs: number): string[] {
+  const map = holdBackoffUntil.get(routerKey(store));
+  if (!map) return [];
+  const keys: string[] = [];
+  for (const [key, until] of map) if (until > nowMs) keys.push(key);
+  return keys;
+}
+
 function emptySummary(): FollowUpCiHoldRecoverySummary {
   return { checked: 0, released: 0, rearmed: 0, dropped: 0 };
 }
@@ -158,19 +174,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
-async function clearSit(
-  sits: RouterSitStore | undefined,
-  owner: string,
-  repo: string,
-  issueNumber: number
-): Promise<void> {
-  try {
-    await sits?.clear(owner, repo, issueNumber);
-  } catch {
-    // Best-effort.
-  }
-}
-
 function releaseDeliveryFor(hold: FollowUpCiHoldRow): string {
   if (hold.delivery.trim()) return hold.delivery;
   return `followup-ci-hold-release:${hold.owner}/${hold.repo}#${hold.prNumber}:${hold.headSha}:${hold.firstSeenMs}`;
@@ -189,11 +192,8 @@ function releaseJobFor(
   pr: Record<string, unknown>,
   delivery: string,
   nowMs: number,
-  defaultBranch: string | undefined
+  defaultBranch: string
 ): IssueJob {
-  const base = isRecord(pr.base) ? pr.base : undefined;
-  const branch =
-    (defaultBranch ?? "").trim() || (base && typeof base.ref === "string" && base.ref.trim() ? base.ref.trim() : "");
   return {
     delivery,
     owner: hold.owner,
@@ -204,7 +204,7 @@ function releaseJobFor(
     body: typeof pr.body === "string" ? pr.body : "",
     htmlUrl: typeof pr.html_url === "string" ? pr.html_url : "",
     issueUpdatedAt: new Date(nowMs).toISOString(),
-    defaultBranch: branch,
+    defaultBranch,
     cloneUrl: releaseCloneUrl(hold, pr),
     receivedAt: new Date(nowMs).toISOString(),
     mode: "follow-up",
@@ -220,7 +220,7 @@ async function releaseOne(
   pr: Record<string, unknown>,
   nowMs: number,
   reason: string,
-  defaultBranch: string | undefined
+  defaultBranch: string
 ): Promise<RecoveryOutcome> {
   const delivery = releaseDeliveryFor(hold);
   const job = releaseJobFor(hold, pr, delivery, nowMs, defaultBranch);
@@ -240,7 +240,9 @@ async function releaseOne(
       rememberHoldBackoff(opts.holdStore, hold.jobKey, followUpHoldWriteRetryDueMs(nowMs));
     }
     opts.logger(`followup-ci-hold release ${hold.jobKey} delivery=${delivery} (${reason})`);
-    if (result.queued) await clearSit(opts.sits, hold.owner, hold.repo, hold.issueNumber);
+    if (result.queued || result.holdDeleted) {
+      await clearSitBestEffort(opts.sits, hold.owner, hold.repo, hold.issueNumber, opts.logger);
+    }
     return "released";
   }
   if (result.status === "waiting") {
@@ -277,17 +279,18 @@ async function retainHold(
 }
 
 async function retireHold(
-  store: object,
+  opts: FollowUpCiHoldRecoveryOpts,
   hold: FollowUpCiHoldRow,
   nowMs: number,
-  logger: (message: string) => void,
   reason: string
 ): Promise<RecoveryOutcome> {
+  const { holdStore: store, logger } = opts;
   const state = await retireHoldDurably(store, hold, nowMs, logger);
   logger(`followup-ci-hold drop ${hold.jobKey} (${reason})`);
   if (state === "deleted") {
     pendingRetireFor(store).delete(hold.jobKey);
     clearHoldBackoff(store, hold.jobKey);
+    await clearSitBestEffort(opts.sits, hold.owner, hold.repo, hold.issueNumber, logger);
     return "dropped";
   }
   pendingRetireFor(store).add(hold.jobKey);
@@ -341,6 +344,7 @@ async function processDueHold(
     if (deleted === "deleted") {
       pendingRetireFor(store).delete(hold.jobKey);
       clearHoldBackoff(store, hold.jobKey);
+      await clearSitBestEffort(opts.sits, hold.owner, hold.repo, hold.issueNumber, logger);
       return "dropped";
     }
     await writeHoldDueMs(store, hold, followUpHoldWriteRetryDueMs(nowMs), logger);
@@ -377,6 +381,7 @@ async function processDueHold(
       if (deleted === "deleted") {
         pendingRetireFor(store).delete(hold.jobKey);
         clearHoldBackoff(store, hold.jobKey);
+        await clearSitBestEffort(opts.sits, hold.owner, hold.repo, hold.issueNumber, logger);
         logger(`followup-ci-hold consume durable release ${hold.jobKey}`);
         return "none";
       }
@@ -403,7 +408,7 @@ async function processDueHold(
       return retainHold(store, hold, nowMs, logger, "generation read failed");
     }
     if (generation.generation !== hold.generation) {
-      return retireHold(store, hold, nowMs, logger, "generation change honors pickup removal");
+      return retireHold(opts, hold, nowMs, "generation change honors pickup removal");
     }
   }
 
@@ -421,15 +426,15 @@ async function processDueHold(
     return retainHold(store, hold, nowMs, logger, eligibility.reason);
   }
   if (eligibility.status === "retire") {
-    return retireHold(store, hold, nowMs, logger, eligibility.reason);
+    return retireHold(opts, hold, nowMs, eligibility.reason);
   }
 
   const defaultBranch = await defaultBranchFor(opts, hold, branchCache);
-  if (mode === "legacy") {
-    return releaseOne(opts, hold, eligibility.pr, nowMs, "legacy ordinary eligible admission", defaultBranch);
-  }
   if (!defaultBranch) {
     return retainHold(store, hold, nowMs, logger, "default branch unreadable");
+  }
+  if (mode === "legacy") {
+    return releaseOne(opts, hold, eligibility.pr, nowMs, "legacy ordinary eligible admission", defaultBranch);
   }
 
   const head = isRecord(eligibility.pr.head) ? eligibility.pr.head : undefined;
@@ -464,7 +469,7 @@ async function processDueHold(
     return retainHold(store, hold, nowMs, logger, decision.reason);
   }
   if (decision.outcome === "ineligible") {
-    return retireHold(store, hold, nowMs, logger, decision.reason);
+    return retireHold(opts, hold, nowMs, decision.reason);
   }
   return releaseOne(opts, hold, eligibility.pr, nowMs, decision.reason, defaultBranch);
 }
@@ -477,7 +482,11 @@ async function runRecovery(
   const logger = opts.logger;
   let holds: FollowUpCiHoldRow[];
   try {
-    holds = await listFollowUpCiHolds(opts.holdStore, { dueBeforeMs: nowMs, limit: opts.limit ?? 20 });
+    holds = await listFollowUpCiHolds(opts.holdStore, {
+      dueBeforeMs: nowMs,
+      limit: opts.limit ?? 20,
+      excludeJobKeys: activeBackoffKeys(opts.holdStore, nowMs),
+    });
   } catch (err) {
     logger(`followup-ci-hold recovery list failed: ${errorMessage(err)}`);
     return emptySummary();
