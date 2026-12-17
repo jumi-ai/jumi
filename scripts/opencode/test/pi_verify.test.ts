@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createAssistantMessageEventStream, createProvider } from "@earendil-works/pi-ai";
@@ -9,6 +9,7 @@ import { PI_GO_MODEL_ID, PI_GO_PROVIDER_ID } from "../src/pi_opencode_go.ts";
 import type { PiProfileCatalog } from "../src/pi_profiles.ts";
 import type { IssueApi } from "../src/ports.ts";
 import { MemoryReviewJobStore } from "../src/review_jobs.ts";
+import { ALLOW_UNSANDBOXED_REVIEWS_ENV, REVIEW_SANDBOX_WRAPPER_ENV } from "../src/review_sandbox.ts";
 import { processWorkerTick } from "../src/worker.ts";
 import { makeIssueJob, makeWorkerConfig } from "./fixtures.ts";
 import { withEnv } from "./harness/env.ts";
@@ -213,10 +214,37 @@ function loopbackSeams(steps: ScriptStep[], onDeps?: () => void): PiJobSeams {
 }
 
 let restoreUnsandboxed: (() => void) | undefined;
+let incomingReviewEnv: { allow: string | undefined; wrapper: string | undefined } = {
+  allow: undefined,
+  wrapper: undefined,
+};
+beforeEach(() => {
+  incomingReviewEnv = {
+    allow: process.env[ALLOW_UNSANDBOXED_REVIEWS_ENV],
+    wrapper: process.env[REVIEW_SANDBOX_WRAPPER_ENV],
+  };
+});
 afterEach(() => {
   restoreUnsandboxed?.();
   restoreUnsandboxed = undefined;
+  const observed = {
+    allow: process.env[ALLOW_UNSANDBOXED_REVIEWS_ENV],
+    wrapper: process.env[REVIEW_SANDBOX_WRAPPER_ENV],
+  };
+  if (observed.allow !== incomingReviewEnv.allow || observed.wrapper !== incomingReviewEnv.wrapper) {
+    // Put the incoming environment back so one leaked test cannot mask the next,
+    // while the expectation below still fails the offending test.
+    withEnv({
+      [ALLOW_UNSANDBOXED_REVIEWS_ENV]: incomingReviewEnv.allow,
+      [REVIEW_SANDBOX_WRAPPER_ENV]: incomingReviewEnv.wrapper,
+    });
+  }
+  expect(observed).toEqual(incomingReviewEnv);
 });
+
+async function withUnsandboxedPiReview<T>(run: () => Promise<T> | T): Promise<T> {
+  return withEnv({ [ALLOW_UNSANDBOXED_REVIEWS_ENV]: "1" }, run);
+}
 
 function git(cwd: string, args: string[]): void {
   const proc = Bun.spawnSync(["git", ...args], {
@@ -447,64 +475,68 @@ describe("pi verify before push", () => {
   });
 
   test("timeout and infra publish without resuming and report not-run", async () => {
+    const incomingAllow = process.env[ALLOW_UNSANDBOXED_REVIEWS_ENV];
     for (const script of [
       { status: "timeout" as const, exitCode: null, output: "hung", durationMs: 5 },
       { status: "failed" as const, exitCode: 127, output: "sh: command not found", durationMs: 1 },
     ]) {
-      restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
-      await withTempDirs(
-        ["jumi-pi-vhome-", "jumi-pi-vwork-", "jumi-pi-vbare-", "jumi-pi-vseed-"],
-        async (home, work, bare, seed) => {
-          await seedBare(bare!, seed!);
-          const store = new MemoryReviewJobStore();
-          await store.enqueueIssue(makeIssueJob());
-          let verifyCalls = 0;
-          const api = verifyApi("verify:\n  run: sh check.sh\n  attempts: 2\n");
-          const config = makeWorkerConfig({ workdir: work!, home: home!, harnessMode: "pi" });
-          const tick = await processWorkerTick(
-            store,
-            config,
-            api as unknown as IssueApi,
-            "worker-1",
-            {
-              piDeployment: piDeployment(),
-              piSeams: {
-                ...loopbackSeams([
-                  { tool: "edit", args: { path: "app.txt", edits: [{ oldText: "broken", newText: "fixed" }] } },
-                  { tool: "jumi_set_pr_body", args: { markdown: "fix" } },
-                  { tool: "jumi_set_handoff", args: { notes: "done" } },
-                  { text: "first done" },
-                  // Would only run on a resume; must stay unused.
-                  { tool: "edit", args: { path: "app.txt", edits: [{ oldText: "fixed", newText: "resumed" }] } },
-                ]),
-                verifyRunScript: async () => {
-                  verifyCalls++;
-                  return script;
-                },
-                prepareCheckout: async (workdir) => {
-                  await rm(workdir, { recursive: true, force: true });
-                  git(process.cwd(), ["clone", "-q", bare!, workdir]);
-                  const branch = "jumi/issue-12-fix-the-thing";
-                  git(workdir, ["checkout", "-qb", branch, "origin/main"]);
-                  return {
-                    branch,
-                    env: { ...process.env, GIT_ALLOW_PROTOCOL: "file" },
-                    cleanup: async () => undefined,
-                  };
+      await withUnsandboxedPiReview(async () => {
+        expect(process.env[ALLOW_UNSANDBOXED_REVIEWS_ENV]).toBe("1");
+        await withTempDirs(
+          ["jumi-pi-vhome-", "jumi-pi-vwork-", "jumi-pi-vbare-", "jumi-pi-vseed-"],
+          async (home, work, bare, seed) => {
+            await seedBare(bare!, seed!);
+            const store = new MemoryReviewJobStore();
+            await store.enqueueIssue(makeIssueJob());
+            let verifyCalls = 0;
+            const api = verifyApi("verify:\n  run: sh check.sh\n  attempts: 2\n");
+            const config = makeWorkerConfig({ workdir: work!, home: home!, harnessMode: "pi" });
+            const tick = await processWorkerTick(
+              store,
+              config,
+              api as unknown as IssueApi,
+              "worker-1",
+              {
+                piDeployment: piDeployment(),
+                piSeams: {
+                  ...loopbackSeams([
+                    { tool: "edit", args: { path: "app.txt", edits: [{ oldText: "broken", newText: "fixed" }] } },
+                    { tool: "jumi_set_pr_body", args: { markdown: "fix" } },
+                    { tool: "jumi_set_handoff", args: { notes: "done" } },
+                    { text: "first done" },
+                    // Would only run on a resume; must stay unused.
+                    { tool: "edit", args: { path: "app.txt", edits: [{ oldText: "fixed", newText: "resumed" }] } },
+                  ]),
+                  verifyRunScript: async () => {
+                    verifyCalls++;
+                    return script;
+                  },
+                  prepareCheckout: async (workdir) => {
+                    await rm(workdir, { recursive: true, force: true });
+                    git(process.cwd(), ["clone", "-q", bare!, workdir]);
+                    const branch = "jumi/issue-12-fix-the-thing";
+                    git(workdir, ["checkout", "-qb", branch, "origin/main"]);
+                    return {
+                      branch,
+                      env: { ...process.env, GIT_ALLOW_PROTOCOL: "file" },
+                      cleanup: async () => undefined,
+                    };
+                  },
                 },
               },
-            },
-            () => undefined
-          );
-          expect(tick).toBe("processed");
-          expect(verifyCalls).toBe(1);
-          const pushedFile = gitOut(bare!, ["show", "jumi/issue-12-fix-the-thing:app.txt"]);
-          expect(pushedFile.trim()).toBe("fixed");
-          const bodies = api.callsTo("createPullRequest");
-          expect(bodies).toHaveLength(1);
-          expect(String((bodies[0]!.args[2] as { body: string }).body)).toContain("Verify: not run");
-        }
-      );
+              () => undefined
+            );
+            expect(tick).toBe("processed");
+            expect(verifyCalls).toBe(1);
+            const pushedFile = gitOut(bare!, ["show", "jumi/issue-12-fix-the-thing:app.txt"]);
+            expect(pushedFile.trim()).toBe("fixed");
+            const bodies = api.callsTo("createPullRequest");
+            expect(bodies).toHaveLength(1);
+            expect(String((bodies[0]!.args[2] as { body: string }).body)).toContain("Verify: not run");
+          }
+        );
+      });
+      expect(process.env[ALLOW_UNSANDBOXED_REVIEWS_ENV]).toBe(incomingAllow);
     }
   });
 
@@ -571,61 +603,65 @@ describe("pi verify before push", () => {
   });
 
   test("absent or disabled verify leaves publication unchanged", async () => {
+    const incomingAllow = process.env[ALLOW_UNSANDBOXED_REVIEWS_ENV];
     for (const mode of ["absent", "disabled"] as const) {
-      restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
-      await withTempDirs(
-        ["jumi-pi-vhome-", "jumi-pi-vwork-", "jumi-pi-vbare-", "jumi-pi-vseed-"],
-        async (home, work, bare, seed) => {
-          await seedBare(bare!, seed!);
-          const store = new MemoryReviewJobStore();
-          await store.enqueueIssue(makeIssueJob());
-          let verifyCalls = 0;
-          const api = mode === "absent" ? verifyApi(undefined) : verifyApi("verify:\n  run: sh check.sh\n");
-          const config = makeWorkerConfig({
-            workdir: work!,
-            home: home!,
-            harnessMode: "pi",
-            ...(mode === "disabled" ? { verifyEnabled: false } : {}),
-          });
-          const tick = await processWorkerTick(
-            store,
-            config,
-            api as unknown as IssueApi,
-            "worker-1",
-            {
-              piDeployment: piDeployment(),
-              piSeams: {
-                ...loopbackSeams([
-                  { tool: "edit", args: { path: "app.txt", edits: [{ oldText: "broken", newText: "fixed" }] } },
-                  { tool: "jumi_set_pr_body", args: { markdown: "fix" } },
-                  { tool: "jumi_set_handoff", args: { notes: "done" } },
-                ]),
-                verifyRunScript: async () => {
-                  verifyCalls++;
-                  return { status: "ok", exitCode: 0, output: "ok", durationMs: 1 };
-                },
-                prepareCheckout: async (workdir) => {
-                  await rm(workdir, { recursive: true, force: true });
-                  git(process.cwd(), ["clone", "-q", bare!, workdir]);
-                  const branch = "jumi/issue-12-fix-the-thing";
-                  git(workdir, ["checkout", "-qb", branch, "origin/main"]);
-                  return {
-                    branch,
-                    env: { ...process.env, GIT_ALLOW_PROTOCOL: "file" },
-                    cleanup: async () => undefined,
-                  };
+      await withUnsandboxedPiReview(async () => {
+        expect(process.env[ALLOW_UNSANDBOXED_REVIEWS_ENV]).toBe("1");
+        await withTempDirs(
+          ["jumi-pi-vhome-", "jumi-pi-vwork-", "jumi-pi-vbare-", "jumi-pi-vseed-"],
+          async (home, work, bare, seed) => {
+            await seedBare(bare!, seed!);
+            const store = new MemoryReviewJobStore();
+            await store.enqueueIssue(makeIssueJob());
+            let verifyCalls = 0;
+            const api = mode === "absent" ? verifyApi(undefined) : verifyApi("verify:\n  run: sh check.sh\n");
+            const config = makeWorkerConfig({
+              workdir: work!,
+              home: home!,
+              harnessMode: "pi",
+              ...(mode === "disabled" ? { verifyEnabled: false } : {}),
+            });
+            const tick = await processWorkerTick(
+              store,
+              config,
+              api as unknown as IssueApi,
+              "worker-1",
+              {
+                piDeployment: piDeployment(),
+                piSeams: {
+                  ...loopbackSeams([
+                    { tool: "edit", args: { path: "app.txt", edits: [{ oldText: "broken", newText: "fixed" }] } },
+                    { tool: "jumi_set_pr_body", args: { markdown: "fix" } },
+                    { tool: "jumi_set_handoff", args: { notes: "done" } },
+                  ]),
+                  verifyRunScript: async () => {
+                    verifyCalls++;
+                    return { status: "ok", exitCode: 0, output: "ok", durationMs: 1 };
+                  },
+                  prepareCheckout: async (workdir) => {
+                    await rm(workdir, { recursive: true, force: true });
+                    git(process.cwd(), ["clone", "-q", bare!, workdir]);
+                    const branch = "jumi/issue-12-fix-the-thing";
+                    git(workdir, ["checkout", "-qb", branch, "origin/main"]);
+                    return {
+                      branch,
+                      env: { ...process.env, GIT_ALLOW_PROTOCOL: "file" },
+                      cleanup: async () => undefined,
+                    };
+                  },
                 },
               },
-            },
-            () => undefined
-          );
-          expect(tick).toBe("processed");
-          expect(verifyCalls).toBe(0);
-          const bodies = api.callsTo("createPullRequest");
-          expect(bodies).toHaveLength(1);
-          expect(String((bodies[0]!.args[2] as { body: string }).body)).not.toContain("Verify:");
-        }
-      );
+              () => undefined
+            );
+            expect(tick).toBe("processed");
+            expect(verifyCalls).toBe(0);
+            const bodies = api.callsTo("createPullRequest");
+            expect(bodies).toHaveLength(1);
+            expect(String((bodies[0]!.args[2] as { body: string }).body)).not.toContain("Verify:");
+          }
+        );
+      });
+      expect(process.env[ALLOW_UNSANDBOXED_REVIEWS_ENV]).toBe(incomingAllow);
     }
   });
 
@@ -813,5 +849,25 @@ describe("pi verify before push", () => {
         expect(String(bodies[bodies.length - 1]!.args[3])).toContain("Verify: passed");
       }
     );
+  });
+});
+
+describe("verify unsandboxed opt-out isolation", () => {
+  test("scoped opt-out restores the exact incoming bypass on success and failure", async () => {
+    for (const incoming of [undefined, "0", "1"] as const) {
+      await withEnv({ [ALLOW_UNSANDBOXED_REVIEWS_ENV]: incoming }, async () => {
+        await withUnsandboxedPiReview(async () => {
+          expect(process.env[ALLOW_UNSANDBOXED_REVIEWS_ENV]).toBe("1");
+        });
+        expect(process.env[ALLOW_UNSANDBOXED_REVIEWS_ENV]).toBe(incoming);
+        await expect(
+          withUnsandboxedPiReview(async () => {
+            expect(process.env[ALLOW_UNSANDBOXED_REVIEWS_ENV]).toBe("1");
+            throw new Error("iteration failure");
+          })
+        ).rejects.toThrow("iteration failure");
+        expect(process.env[ALLOW_UNSANDBOXED_REVIEWS_ENV]).toBe(incoming);
+      });
+    }
   });
 });
