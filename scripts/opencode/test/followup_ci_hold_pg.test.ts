@@ -6,6 +6,7 @@ import type { ControlConfig } from "../src/control_config.ts";
 import { resetDispatchMetricsForTests, runDispatchTick } from "../src/dispatch.ts";
 import { followUpHoldKey, listFollowUpCiHolds } from "../src/followup_ci_hold.ts";
 import { enqueueWorkflowFollowUpsWithHold, recoverFollowUpCiHolds } from "../src/followup_ci_hold_router.ts";
+import { FOLLOWUP_CI_HOLD_INITIAL_DELAY_MS } from "../src/followup_ci_hold_schedule.ts";
 import { githubWebhookPolicy } from "../src/github_webhook.ts";
 import { PgReviewJobStore, WORKER_JOB_KINDS } from "../src/review_jobs.ts";
 import type { SqlClient } from "../src/sql_client.ts";
@@ -173,10 +174,16 @@ describePg("follow-up CI hold against real postgres with a fake Kubernetes API",
       getPR: async () => ({
         number: 100,
         state: "open",
+        merged: false,
+        draft: false,
+        title: "Fix the thing",
+        body: "Fixes #12",
+        user: { login: "jumi[bot]" },
+        labels: [],
         head: { sha: HEAD, ref: "feature", repo: { full_name: "o/r" } },
-        base: { ref: "main" },
+        base: { ref: "main", sha: "c".repeat(40) },
       }),
-      getIssue: async () => ({ state: "open" }),
+      getIssue: async () => ({ state: "open", labels: [{ name: "jumi" }] }),
       getRepo: async () => ({ default_branch: "main" }),
       getRepoFile: async () => ({ found: false }),
       listIssueComments: async () => [],
@@ -252,8 +259,9 @@ describePg("follow-up CI hold against real postgres with a fake Kubernetes API",
           key: followUpHoldKey("o", "r", 100, HEAD),
         });
 
-        const recovered = await recoverFollowUpCiHolds({
-          holdStore: { sql } as object,
+        const storeView = { sql } as object;
+        const early = await recoverFollowUpCiHolds({
+          holdStore: storeView,
           workerQueue,
           api: holdApi() as never,
           logger,
@@ -264,7 +272,20 @@ describePg("follow-up CI hold against real postgres with a fake Kubernetes API",
           defaultBranch: "main",
           nowMs: NOW,
         });
-        expect(recovered).toEqual({ checked: 1, released: 0, rearmed: 0, dropped: 0 });
+        expect(early).toEqual({ checked: 0, released: 0, rearmed: 0, dropped: 0 });
+        const recovered = await recoverFollowUpCiHolds({
+          holdStore: storeView,
+          workerQueue,
+          api: holdApi() as never,
+          logger,
+          home,
+          botUsername: "jumi[bot]",
+          forgeKind: "github",
+          harnessMode: "legacy",
+          defaultBranch: "main",
+          nowMs: NOW + FOLLOWUP_CI_HOLD_INITIAL_DELAY_MS,
+        });
+        expect(recovered).toEqual({ checked: 1, released: 0, rearmed: 1, dropped: 0 });
         const fake = createFakeK8s();
         const dispatchOpts = { fetchImpl: fake.fetchImpl, k8sToken: "t", logger: () => {} };
         const ticked = await runDispatchTick(store, testConfig(templateFile), dispatchOpts);

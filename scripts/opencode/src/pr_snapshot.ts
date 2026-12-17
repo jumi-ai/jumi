@@ -14,6 +14,7 @@ import {
   unresolvedJumiInlines,
 } from "./followup.ts";
 import { isEligibleWorkerPR } from "./gitea_issues.ts";
+import { isGithubRateLimitError, isGithubRateLimitWaitError } from "./github_rate_limit.ts";
 import {
   hasIgnoreConflictsLabel,
   hasJumiCommitOnPull,
@@ -136,6 +137,8 @@ export interface PrSnapshotDeps {
   log?: (message: string) => void;
   sleep?: (ms: number) => Promise<void>;
   now?: () => Date;
+  /** Recovery reads perform one bounded snapshot, never the 2-second CI re-inspect. */
+  skipPendingCiRetry?: boolean;
 }
 
 export interface PrSnapshot {
@@ -406,14 +409,16 @@ export async function buildFollowUpSnapshot(opts: PrSnapshotOpts, deps: PrSnapsh
   try {
     ci = await inspectCi(inspectOpts);
   } catch (err) {
+    if (isGithubRateLimitWaitError(err) || isGithubRateLimitError(err)) throw err;
     log?.(`CI inspect failed for ${opts.owner}/${opts.repo}#${opts.issueNumber}: ${errorMessage(err)}`);
     ci = { ...ci, lookupFailed: true };
   }
-  if (ci.pending && opts.job.trigger?.event === "workflow_job") {
+  if (ci.pending && opts.job.trigger?.event === "workflow_job" && deps.skipPendingCiRetry !== true) {
     try {
       await sleepFn(FOLLOWUP_CI_PENDING_RETRY_MS);
       ci = await inspectCi(inspectOpts);
     } catch (err) {
+      if (isGithubRateLimitWaitError(err) || isGithubRateLimitError(err)) throw err;
       log?.(`CI inspect failed for ${opts.owner}/${opts.repo}#${opts.issueNumber}: ${errorMessage(err)}`);
       ci = { ...ci, lookupFailed: true };
     }

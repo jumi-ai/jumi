@@ -8,6 +8,7 @@ import {
   listFollowUpCiHolds,
 } from "../src/followup_ci_hold.ts";
 import { enqueueWorkflowFollowUpsWithHold, recoverFollowUpCiHolds } from "../src/followup_ci_hold_router.ts";
+import { FOLLOWUP_CI_HOLD_INITIAL_DELAY_MS, FOLLOWUP_CI_HOLD_MAX_DELAY_MS } from "../src/followup_ci_hold_schedule.ts";
 import { MemorySkipLatchStore } from "../src/skip_latches.ts";
 import type { IssueJob } from "../src/types.ts";
 
@@ -40,8 +41,14 @@ function openPr(owner: string, repo: string, prNumber: number) {
   return {
     number: prNumber,
     state: "open",
+    merged: false,
+    draft: false,
+    title: "Fix the thing",
+    body: "Fixes #12",
+    user: { login: "jumi[bot]" },
+    labels: [],
     head: { sha: HEAD, ref: "feature", repo: { full_name: `${owner}/${repo}` } },
-    base: { ref: "main" },
+    base: { ref: "main", sha: "c".repeat(40) },
   };
 }
 
@@ -56,7 +63,7 @@ describe("ordinary follow-up CI hold", () => {
     const api = {
       getPR: async (owner: string, repo: string, prNumber: number) => openPr(owner, repo, prNumber),
       listCheckRuns: async () => ({}),
-      getIssue: async () => ({ state: "open" }),
+      getIssue: async () => ({ state: "open", labels: [{ name: "jumi" }] }),
     };
     const workerQueue = {
       enqueue: (job: IssueJob) => {
@@ -142,7 +149,7 @@ describe("ordinary follow-up CI hold", () => {
     const api = {
       getPR: async (owner: string, repo: string, prNumber: number) => openPr(owner, repo, prNumber),
       listCheckRuns: async () => ({}),
-      getIssue: async () => ({ state: "open" }),
+      getIssue: async () => ({ state: "open", labels: [{ name: "jumi" }] }),
     };
     const res = await enqueueWorkflowFollowUpsWithHold({
       holdStore: holdStore as unknown as object,
@@ -219,7 +226,7 @@ describe("ordinary follow-up CI hold live predicate", () => {
   function liveApi(state: { ci: "pending" | "success"; feedback: boolean }) {
     return {
       getPR: async (owner: string, repo: string, prNumber: number) => openPr(owner, repo, prNumber),
-      getIssue: async () => ({ state: "open" }),
+      getIssue: async () => ({ state: "open", labels: [{ name: "jumi" }] }),
       getRepo: async (_owner: string, _repo: string) => ({ default_branch: "main" }),
       getRepoFile: async () => ({ found: false }),
       listIssueComments: async () =>
@@ -284,8 +291,9 @@ describe("ordinary follow-up CI hold live predicate", () => {
     expect(pending.hold).toBe(true);
     if (pending.hold) {
       expect(pending.holdKey).toBe(followUpHoldKey("o", "r", 100, HEAD));
-      expect(pending.waitUntilMs).toBe(NOW + FOLLOWUP_CI_HOLD_FALLBACK_MS);
+      expect(pending.waitUntilMs).toBe(NOW + FOLLOWUP_CI_HOLD_INITIAL_DELAY_MS);
     }
+    expect(FOLLOWUP_CI_HOLD_FALLBACK_MS).toBe(FOLLOWUP_CI_HOLD_MAX_DELAY_MS);
 
     const settled = await decideFollowUpCiHold(
       decideArgs(liveApi({ ci: "success", feedback: false }), "/tmp/jumi-hold-predicate-settled")
@@ -374,8 +382,8 @@ describe("ordinary follow-up CI hold live predicate", () => {
       headSha: HEAD,
       delivery: "followup-live-1",
       generation: 0,
-      firstSeenMs: NOW,
-      waitUntilMs: NOW + FOLLOWUP_CI_HOLD_FALLBACK_MS,
+      firstSeenMs: NOW - FOLLOWUP_CI_HOLD_INITIAL_DELAY_MS,
+      waitUntilMs: NOW - 1000,
     });
     const enqueued: IssueJob[] = [];
     const logs: string[] = [];
@@ -396,7 +404,7 @@ describe("ordinary follow-up CI hold live predicate", () => {
       forgeKind: "github",
       harnessMode: "pi",
       defaultBranch: "main",
-      nowMs: NOW + 1000,
+      nowMs: NOW,
     });
     expect(summary).toEqual({ checked: 1, released: 1, rearmed: 0, dropped: 0 });
     expect(enqueued.length).toBe(1);
@@ -445,7 +453,7 @@ describe("ordinary follow-up CI hold live predicate", () => {
     expect(summary).toEqual({ checked: 1, released: 0, rearmed: 1, dropped: 0 });
     expect(enqueued.length).toBe(0);
     const retained = await findFollowUpCiHold(holdStore as object, holdKey);
-    expect(retained?.waitUntilMs).toBe(NOW + FOLLOWUP_CI_HOLD_FALLBACK_MS);
-    expect(logs.some((line) => line.includes(`followup-ci-hold rearm ${holdKey}`))).toBe(true);
+    expect(retained?.waitUntilMs).toBe(NOW - 60_000 + FOLLOWUP_CI_HOLD_INITIAL_DELAY_MS);
+    expect(logs.some((line) => line.includes(`followup-ci-hold retain ${holdKey}`))).toBe(true);
   }, 15000);
 });
