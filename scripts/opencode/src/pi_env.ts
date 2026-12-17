@@ -25,6 +25,9 @@ const WIRED_GO_FLASH_POOL = "go-pool";
 const WIRED_GO_EMBER_MODEL = "muse-ember-1.1-free";
 const WIRED_GO_EMBER_SKU = "free";
 const WIRED_GO_EMBER_POOL = "go-ember-free";
+const WIRED_GO_PAID_EMBER_MODEL = "muse-ember-1.1";
+const WIRED_GO_PAID_EMBER_SKU = "standard";
+const WIRED_GO_PAID_EMBER_POOL = "go-pool";
 const WIRED_GO_PAYER = "go-subscription";
 const WIRED_GO_CREDENTIAL_REF = "env:OPENCODE_API_KEY";
 const WIRED_GO_EFFORT = "max";
@@ -248,6 +251,7 @@ export function validatePiStartupEnv(
       profile.provider === WIRED_GO_PROVIDER &&
       (profile.model === WIRED_GO_FLASH_MODEL ||
         profile.model === WIRED_GO_EMBER_MODEL ||
+        profile.model === WIRED_GO_PAID_EMBER_MODEL ||
         (profile.sku ?? "").trim().toLowerCase() === WIRED_GO_FLASH_SKU.toLowerCase() ||
         (profile.sku ?? "").trim().toLowerCase() === WIRED_GO_EMBER_SKU.toLowerCase()) &&
       profile.scopes.includes("private")
@@ -263,6 +267,12 @@ export function validatePiStartupEnv(
       (profile.sku ?? "").trim().toLowerCase() === WIRED_GO_SKU;
     const isGoFlash = isGoCandidateTuple(profile, WIRED_GO_FLASH_MODEL, WIRED_GO_FLASH_SKU, WIRED_GO_FLASH_POOL);
     const isGoEmber = isGoCandidateTuple(profile, WIRED_GO_EMBER_MODEL, WIRED_GO_EMBER_SKU, WIRED_GO_EMBER_POOL);
+    const isGoPaidEmber = isGoCandidateTuple(
+      profile,
+      WIRED_GO_PAID_EMBER_MODEL,
+      WIRED_GO_PAID_EMBER_SKU,
+      WIRED_GO_PAID_EMBER_POOL
+    );
     const isGrok =
       profile.provider === WIRED_GROK_PROVIDER &&
       profile.model === WIRED_GROK_MODEL &&
@@ -289,21 +299,21 @@ export function validatePiStartupEnv(
       profile.endpoint.replace(/\/+$/, "") === WIRED_CLAUDE_ENDPOINT.replace(/\/+$/, "") &&
       (isPublicOnlyScopes(profile.scopes) ||
         (isPublicAndPrivateScopes(profile.scopes) && isPiPrivateEligiblePayer(profile.payer)));
-    if (!isGo && !isGoFlash && !isGoEmber && !isGrok && !isSol && !isClaude) {
-      // A Go-shaped profile that is not exactly Spark, Flash, or Ember is
-      // rejected here (not admitted as Spark): this documents the required
-      // pool relationship and rejects inconsistent new configurations.
-      // Flash aliases must share `go-pool` with Spark; Ember aliases must
-      // use `go-ember-free`. Any other pool, SKU, effort, payer,
-      // credential, endpoint, or scope fails as "route not wired".
+    if (!isGo && !isGoFlash && !isGoEmber && !isGoPaidEmber && !isGrok && !isSol && !isClaude) {
+      // A Go-shaped profile that is not exactly Spark, Flash, free Ember, or
+      // paid Ember is rejected here (not admitted as Spark): this documents
+      // the required pool relationship and rejects inconsistent new
+      // configurations. Flash aliases and paid Ember must use `go-pool`;
+      // free Ember aliases must use `go-ember-free`. Any other pool, SKU,
+      // effort, payer, credential, endpoint, or scope fails as "route not wired".
       throw new Error(
         `route not wired: ${JSON.stringify(name)} (provider ${JSON.stringify(profile.provider)}, ` +
-          `model ${JSON.stringify(profile.model)}): only the OpenCode Go (Spark, Flash at max on go-pool, Ember at max on go-ember-free), Grok SuperGrok, Sol plan, and Claude subscription routes are wired in pi mode`
+          `model ${JSON.stringify(profile.model)}): only the OpenCode Go (Spark, Flash at max on go-pool, free Ember at max on go-ember-free, paid Ember at max on go-pool), Grok SuperGrok, Sol plan, and Claude subscription routes are wired in pi mode`
       );
     }
     // Go candidates are public GitHub-only: require explicit FORGE=github.
     // Gitea or a missing forge refuses before any fetch without changing Spark.
-    if ((isGoFlash || isGoEmber) && (env["FORGE"] ?? "").trim() !== "github") {
+    if ((isGoFlash || isGoEmber || isGoPaidEmber) && (env["FORGE"] ?? "").trim() !== "github") {
       throw new Error(
         `route not wired: ${JSON.stringify(name)} needs explicit FORGE=github for the Go Flash/Ember candidate (got ${JSON.stringify(env["FORGE"] ?? "(none)")})`
       );

@@ -138,19 +138,19 @@ export function resolveEvalPiRoute(deployment: {
 }
 
 /**
- * Unnamed-candidate refusal for the evals (jumi#1316): an unnamed run keeps
- * the preserved Spark profile. A first-allowlisted Flash/Ember candidate is
- * refused before inference (zero requests) until the operator names it
- * explicitly via `--pi-route` with `FORGE=github`. Named selection
- * (`resolveEvalPiRouteNamed`) lifts only that explicit case with exact-tuple
- * dispatch and allowance-only accounting.
+ * Unnamed-candidate refusal for the evals (jumi#1316, jumi#1353): an unnamed
+ * run keeps the preserved Spark profile. A first-allowlisted Flash or Ember
+ * candidate (free or paid) is refused before inference (zero requests) until
+ * the operator names it explicitly via `--pi-route` with `FORGE=github`.
+ * Named selection (`resolveEvalPiRouteNamed`) lifts only that explicit case
+ * with exact-tuple dispatch and allowance-only accounting.
  */
 export function rejectEvalPiCandidate(
   deployment: { catalog: Parameters<typeof selectPiGoRoute>[1]; allowlist?: readonly string[] },
   name: string
 ): void {
   const model = evalCatalogModelOf(deployment, name);
-  if (model === "deepseek-v4.1-flash" || model === "muse-ember-1.1-free") {
+  if (isEvalCandidateModel(model)) {
     throw new Error(
       `refusing unnamed Pi eval candidate ${JSON.stringify(name)} (model ${JSON.stringify(model)}): name the profile explicitly via --pi-route with FORGE=github; unnamed evals run the preserved Spark profile only`
     );

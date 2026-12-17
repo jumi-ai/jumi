@@ -23,15 +23,19 @@
  * - Model: the preserved Spark Contributor SKU
  *   (`opencode-go/muse-spark-1.3-contributor`, `sku: "contributor"`, zen
  *   endpoint, no explicit effort) plus opt-in Go candidates at `max`
- *   (jumi#1315): Flash (`opencode-go/deepseek-v4.1-flash`, `sku: "standard"`,
- *   `go-pool`) and Ember (`opencode-go/muse-ember-1.1-free`, `sku: "free"`,
- *   `go-ember-free`), each payer `go-subscription`, credential
- *   `env:OPENCODE_API_KEY`, endpoint `https://opencode.ai/inference/go`,
- *   scopes `["public"]`, explicit `FORGE=github`. Pinned Go catalog maps
- *   Flash to `openai-completions` and Ember to `openai-responses`, both with
- *   `max`. Contributor SKUs train on request data, so
- *   the private scope is refused in code (`PiRouteScopeRefusedError`); Flash
- *   and Ember stay public-only as well.
+ *   (jumi#1315, jumi#1353): Flash (`opencode-go/deepseek-v4.1-flash`,
+ *   `sku: "standard"`, `go-pool`), paid Ember (`opencode-go/muse-ember-1.1`,
+ *   `sku: "standard"`, `go-pool` shared with Flash and Spark) and free Ember
+ *   (`opencode-go/muse-ember-1.1-free`, `sku: "free"`, `go-ember-free`), each
+ *   payer `go-subscription`, credential `env:OPENCODE_API_KEY`, endpoint
+ *   `https://opencode.ai/inference/go`, scopes `["public"]`, explicit
+ *   `FORGE=github`. Pinned Go catalog maps Flash to `openai-completions` and
+ *   free Ember to `openai-responses`, both with `max`; the paid Ember ID is
+ *   listed only under Meta and is registered under Go with the paid Go
+ *   catalog costs and explicit `thinkingLevelMap.max: "max"`. Contributor
+ *   SKUs train on request data, so the private scope is refused in code
+ *   (`PiRouteScopeRefusedError`); Flash and both Ember variants stay
+ *   public-only as well.
  * - Key: the static Go key arrives fresh on every spawn/call
  *   (`OPENCODE_API_KEY_FILE` re-read wins over `OPENCODE_API_KEY`; missing,
  *   unreadable, or empty with no env fallback fails closed as provider auth

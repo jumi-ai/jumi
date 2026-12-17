@@ -1,5 +1,5 @@
 /**
- * Pi production runtime for the OpenCode Go (Spark plus opt-in Flash/Ember at max), Grok SuperGrok, Sol plan, and Claude subscription routes (jumi#981, jumi#1114, jumi#1118, jumi#1144, jumi#1315).
+ * Pi production runtime for the OpenCode Go (Spark plus opt-in Flash, free Ember, and paid Ember at max), Grok SuperGrok, Sol plan, and Claude subscription routes (jumi#981, jumi#1114, jumi#1118, jumi#1144, jumi#1315, jumi#1353).
  *
  * Glues the deployment-owned Pi configuration (profile catalog file plus
  * route allowlist) to the existing Pi building blocks: the route chain is
@@ -17,15 +17,15 @@ import { opencodeGoProvider } from "@earendil-works/pi-ai/providers/opencode-go"
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { createPiClaudeSessionDeps, PI_CLAUDE_MODEL, PI_CLAUDE_PROVIDER } from "./pi_claude.ts";
 import { validatePiStartupEnv } from "./pi_env.ts";
+import { assertPiGoPaidEmberModelRegistration, piGoProviderWithPaidEmber } from "./pi_go_paid_ember_model.ts";
 import { createPiGrokSessionDeps, PI_GROK_MODEL, PI_GROK_PROVIDER } from "./pi_grok.ts";
 import { PI_HOP_MAX_ROUTES } from "./pi_hop.ts";
 import {
   createPiGoSessionId,
   isPiGoCandidateModel,
   PI_GO_BASE_URL,
-  PI_GO_EMBER_MODEL_ID,
-  PI_GO_FLASH_MODEL_ID,
   PI_GO_MODEL_ID,
+  PI_GO_PAID_EMBER_MODEL_ID,
   PI_GO_PROVIDER_ID,
   piGoMissingKeyMessage,
   resolvePiGoApiKey,
@@ -162,7 +162,8 @@ export async function createPiGoSessionDeps(opts: {
   }
   const sessionId = opts.sessionId ?? createPiGoSessionId();
   const runtime = await ModelRuntime.create({ modelsPath: null, refreshOnCreate: false } as never);
-  const baseProvider = opencodeGoProvider();
+  const baseProvider =
+    modelId === PI_GO_PAID_EMBER_MODEL_ID ? piGoProviderWithPaidEmber(opencodeGoProvider()) : opencodeGoProvider();
   // Spark keeps the header/identity transport; candidates add the exact
   // model plus explicit `max` enforcement (same header/identity inside).
   const provider = isCandidate
@@ -176,6 +177,7 @@ export async function createPiGoSessionDeps(opts: {
   if (!model) {
     throw new Error(`refusing the OpenCode Go request: model ${PI_GO_PROVIDER_ID}/${modelId} is not registered`);
   }
+  if (modelId === PI_GO_PAID_EMBER_MODEL_ID) assertPiGoPaidEmberModelRegistration(model);
   // The freshly re-read file key wins without mutating the process env: a
   // rotation applies to the next session with no restart, and concurrent jobs
   // never see each other's key.
@@ -246,10 +248,7 @@ export async function createPiSessionDepsForRoute(
     });
     return { modelRuntime: deps.modelRuntime, model: deps.model, allowedFetchHosts: [...deps.allowedFetchHosts] };
   }
-  if (
-    route.provider === PI_GO_PROVIDER_ID &&
-    (route.model === PI_GO_MODEL_ID || route.model === PI_GO_FLASH_MODEL_ID || route.model === PI_GO_EMBER_MODEL_ID)
-  ) {
+  if (route.provider === PI_GO_PROVIDER_ID && (route.model === PI_GO_MODEL_ID || isPiGoCandidateModel(route.model))) {
     const deps = await createPiGoSessionDeps({
       ...(opts.env !== undefined ? { env: opts.env } : {}),
       ...(opts.readFile !== undefined ? { readFile: opts.readFile } : {}),
