@@ -120,11 +120,14 @@ type HoldRouterOpts = {
 async function admitOrdinary(
   opts: HoldRouterOpts,
   partial: Omit<IssueJob, "delivery" | "receivedAt">,
-  label: string
+  label: string,
+  holdShaped = false
 ): Promise<
   { ok: true; result: { key: string; queued: boolean; deferred?: boolean } } | { ok: false; response: Response }
 > {
-  const job: IssueJob = { ...partial, delivery: opts.followupDelivery, receivedAt: opts.receivedAt };
+  const job: IssueJob = holdShaped
+    ? holdJobFor(partial, opts.followupDelivery, opts.receivedAt)
+    : { ...partial, delivery: opts.followupDelivery, receivedAt: opts.receivedAt };
   try {
     const result = await opts.workerQueue.enqueue(job);
     opts.logger(label);
@@ -388,7 +391,8 @@ export async function enqueueWorkflowFollowUpsWithHold(opts: HoldRouterOpts): Pr
       const admitted = await admitOrdinary(
         opts,
         partial,
-        `followup-ci-hold fallback admission for ${partial.owner}/${partial.repo}#${prNumber}`
+        `followup-ci-hold fallback admission for ${partial.owner}/${partial.repo}#${prNumber}`,
+        true
       );
       if (!admitted.ok) return admitted.response;
       results.push(admitted.result);

@@ -68,6 +68,8 @@ export interface RepoPolicy {
 
 export interface ResolveRepoPolicyOptions {
   onUnreadable: "fallback" | "throw";
+  /** Recovery reads rethrow recognized GitHub limits instead of failing open. */
+  rethrowRateLimit?: boolean;
   /** Memoised policy: returned verbatim unless combined with new owner baselines. */
   reuse?: RepoPolicy | undefined;
   /** Owner baselines; when absent the resolver reads `<owner>/.jumi` itself (`<owner>/jumi-config` alias). */
@@ -121,13 +123,14 @@ export async function resolveRepoPolicy(
   // baselines. Explicit caller lists win; repository trusted list replaces
   // the owner list. An unreadable owner snapshot throws a marked error so
   // the resolver fails closed (lookup-error vs missing not conflated).
-  const ownerFor = createPolicyOwnerResolver({ api, owner: ctx.owner, repo: ctx.repo }, explicit);
+  const rethrowRateLimit = opts.rethrowRateLimit === true;
+  const ownerFor = createPolicyOwnerResolver({ api, owner: ctx.owner, repo: ctx.repo }, explicit, rethrowRateLimit);
   let load: RepoSettingsLoad = { state: "missing" };
   let status: RepoPolicyStatus = "missing";
   let error: string | undefined;
   if (ref && api && typeof api.getRepoFile === "function") {
     try {
-      load = await loadRepoSettings(api, ctx.owner, ctx.repo, ref);
+      load = await loadRepoSettings(api, ctx.owner, ctx.repo, ref, { rethrowRateLimit });
     } catch (err) {
       if (opts.onUnreadable === "throw") throw err;
       if (isOwnerFileUnreadableError(err)) return denyOwnerPolicy(deployment, err) as RepoPolicy;

@@ -72,6 +72,10 @@ function memoize<T>(fn: () => Promise<T>): () => Promise<T> {
   };
 }
 
+function rethrowGithubLimit(err: unknown, rethrow: boolean): void {
+  if (rethrow && (isGithubRateLimitWaitError(err) || isGithubRateLimitError(err))) throw err;
+}
+
 interface PrSnapshotPr {
   number: number;
   headSha: string;
@@ -234,6 +238,7 @@ export async function buildFollowUpSnapshot(opts: PrSnapshotOpts, deps: PrSnapsh
   const log = deps.log;
   const sleepFn = deps.sleep ?? sleepDefault;
   const api = deps.api;
+  const rethrowRateLimit = deps.rethrowRateLimit === true;
   const latchKey: SkipLatchKey = { owner: opts.owner, repo: opts.repo, issueNumber: opts.issueNumber };
 
   let settings = opts.settings;
@@ -264,8 +269,10 @@ export async function buildFollowUpSnapshot(opts: PrSnapshotOpts, deps: PrSnapsh
       log,
       diagExtra: { decision: "follow-up", repo: opts.repo },
       requiredOwners: opts.deployment.configRequiredOwners ?? [],
+      ...(rethrowRateLimit ? { rethrowRateLimit: true } : {}),
     });
   } catch (err) {
+    rethrowGithubLimit(err, rethrowRateLimit);
     ownerSnapshot = { state: "unreadable", error: errorMessage(err) };
   }
   const failOpen = failOpenLoadFromSnapshot(settings);
@@ -336,7 +343,8 @@ export async function buildFollowUpSnapshot(opts: PrSnapshotOpts, deps: PrSnapsh
     opts.pr.head.sha,
     lists.followupIgnore,
     findingOpts,
-    lists.trusted
+    lists.trusted,
+    rethrowRateLimit
   );
   const pendingTriggerBody = triggerBodyFromItems(opts.job.trigger, items);
   const pendingLastReview = pickLatestJumiFinding(items, opts.pr.head.sha);
@@ -364,12 +372,14 @@ export async function buildFollowUpSnapshot(opts: PrSnapshotOpts, deps: PrSnapsh
         headSha: opts.pr.head.sha,
         baseBranch: opts.pr.base.ref,
         log: log ?? (() => undefined),
+        ...(rethrowRateLimit ? { rethrowRateLimit: true } : {}),
       });
       if (failure) {
         headSettingsFailure = failure;
         hasFeedback = true;
       }
-    } catch {
+    } catch (err) {
+      rethrowGithubLimit(err, rethrowRateLimit);
       headSettingsFailure = undefined;
     }
   }
@@ -439,6 +449,7 @@ export async function buildFollowUpSnapshot(opts: PrSnapshotOpts, deps: PrSnapsh
         repo: opts.repo,
         baseSha: opts.pr.base.sha,
         log,
+        ...(rethrowRateLimit ? { rethrowRateLimit: true } : {}),
       });
       if (base) {
         ci = {
@@ -449,6 +460,7 @@ export async function buildFollowUpSnapshot(opts: PrSnapshotOpts, deps: PrSnapsh
         };
       }
     } catch (err) {
+      rethrowGithubLimit(err, rethrowRateLimit);
       log?.(`base CI inspect failed for ${opts.owner}/${opts.repo}#${opts.issueNumber}: ${errorMessage(err)}`);
     }
   }

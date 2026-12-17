@@ -1,3 +1,4 @@
+import { isGithubRateLimitError, isGithubRateLimitWaitError } from "./github_rate_limit.ts";
 import type { CollaboratorPermission } from "./ports.ts";
 import { errorMessage } from "./util/error.ts";
 
@@ -220,13 +221,15 @@ export async function canPush(
   api: Partial<PermissionApi> | undefined,
   owner: string,
   repo: string,
-  login: string | undefined
+  login: string | undefined,
+  rethrowRateLimit = false
 ): Promise<boolean> {
   if (typeof login !== "string" || !login.trim()) return false;
   if (!api || typeof api.getCollaboratorPermission !== "function") return false;
   try {
     return hasWriteAccessFromPermission(await api.getCollaboratorPermission(owner, repo, login.trim()));
-  } catch {
+  } catch (err) {
+    if (rethrowRateLimit && (isGithubRateLimitError(err) || isGithubRateLimitWaitError(err))) throw err;
     return false;
   }
 }
@@ -278,12 +281,13 @@ export async function senderCanSteer(
   owner: string,
   repo: string,
   login: string | undefined,
-  trustedSenderLogins?: readonly string[] | null
+  trustedSenderLogins?: readonly string[] | null,
+  rethrowRateLimit = false
 ): Promise<boolean> {
-  if (trustedSenderLogins == null) return canPush(api, owner, repo, login);
+  if (trustedSenderLogins == null) return canPush(api, owner, repo, login, rethrowRateLimit);
   if (trustedSenderLogins.length === 0) return false;
   if (hasTrustedSenders(trustedSenderLogins)) return isListedLogin(login, trustedSenderLogins);
-  return canPush(api, owner, repo, login);
+  return canPush(api, owner, repo, login, rethrowRateLimit);
 }
 
 /**
@@ -314,7 +318,8 @@ export async function trustedPushLogins(
   owner: string,
   repo: string,
   logins: readonly (string | undefined)[],
-  trustedSenderLogins?: readonly string[] | null
+  trustedSenderLogins?: readonly string[] | null,
+  rethrowRateLimit = false
 ): Promise<Set<string>> {
   const trusted = new Set<string>();
   const seen = new Set<string>();
@@ -326,7 +331,7 @@ export async function trustedPushLogins(
     seen.add(key);
     pending.push(
       (async () => {
-        if (await senderCanSteer(api, owner, repo, raw, trustedSenderLogins)) trusted.add(key);
+        if (await senderCanSteer(api, owner, repo, raw, trustedSenderLogins, rethrowRateLimit)) trusted.add(key);
       })()
     );
   }

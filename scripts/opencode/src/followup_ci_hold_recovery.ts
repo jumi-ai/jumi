@@ -185,15 +185,15 @@ function releaseCloneUrl(hold: FollowUpCiHoldRow, pr: Record<string, unknown>): 
 }
 
 function releaseJobFor(
-  opts: FollowUpCiHoldRecoveryOpts,
   hold: FollowUpCiHoldRow,
   pr: Record<string, unknown>,
   delivery: string,
-  nowMs: number
+  nowMs: number,
+  defaultBranch: string | undefined
 ): IssueJob {
   const base = isRecord(pr.base) ? pr.base : undefined;
-  const defaultBranch =
-    opts.defaultBranch ?? (base && typeof base.ref === "string" && base.ref.trim() ? base.ref.trim() : "");
+  const branch =
+    (defaultBranch ?? "").trim() || (base && typeof base.ref === "string" && base.ref.trim() ? base.ref.trim() : "");
   return {
     delivery,
     owner: hold.owner,
@@ -204,7 +204,7 @@ function releaseJobFor(
     body: typeof pr.body === "string" ? pr.body : "",
     htmlUrl: typeof pr.html_url === "string" ? pr.html_url : "",
     issueUpdatedAt: new Date(nowMs).toISOString(),
-    defaultBranch,
+    defaultBranch: branch,
     cloneUrl: releaseCloneUrl(hold, pr),
     receivedAt: new Date(nowMs).toISOString(),
     mode: "follow-up",
@@ -219,10 +219,11 @@ async function releaseOne(
   hold: FollowUpCiHoldRow,
   pr: Record<string, unknown>,
   nowMs: number,
-  reason: string
+  reason: string,
+  defaultBranch: string | undefined
 ): Promise<RecoveryOutcome> {
   const delivery = releaseDeliveryFor(hold);
-  const job = releaseJobFor(opts, hold, pr, delivery, nowMs);
+  const job = releaseJobFor(hold, pr, delivery, nowMs, defaultBranch);
   const result = await releaseHoldDurably({
     store: opts.holdStore,
     workerQueue: opts.workerQueue,
@@ -294,11 +295,44 @@ async function retireHold(
   return "rearmed";
 }
 
+type DefaultBranchCache = Map<string, string | null>;
+
+async function defaultBranchFor(
+  opts: FollowUpCiHoldRecoveryOpts,
+  hold: FollowUpCiHoldRow,
+  cache: DefaultBranchCache
+): Promise<string | undefined> {
+  const provided = (opts.defaultBranch ?? "").trim();
+  if (provided) return provided;
+  const repoKey = `${hold.owner}/${hold.repo}`.toLowerCase();
+  if (cache.has(repoKey)) return cache.get(repoKey) ?? undefined;
+  const api = opts.api as { getRepo?: (owner: string, repo: string) => Promise<unknown> };
+  if (typeof api.getRepo !== "function") {
+    cache.set(repoKey, null);
+    return undefined;
+  }
+  try {
+    const info = await api.getRepo(hold.owner, hold.repo);
+    const branch =
+      isRecord(info) && typeof info.default_branch === "string" && info.default_branch.trim()
+        ? info.default_branch.trim()
+        : null;
+    cache.set(repoKey, branch);
+    return branch ?? undefined;
+  } catch (err) {
+    if (isGithubRateLimitError(err) || isGithubRateLimitWaitError(err)) throw err;
+    opts.logger(`followup-ci-hold default branch read failed for ${hold.owner}/${hold.repo}: ${errorMessage(err)}`);
+    cache.set(repoKey, null);
+    return undefined;
+  }
+}
+
 async function processDueHold(
   opts: FollowUpCiHoldRecoveryOpts,
   hold: FollowUpCiHoldRow,
   harness: string | undefined,
-  nowMs: number
+  nowMs: number,
+  branchCache: DefaultBranchCache
 ): Promise<RecoveryOutcome> {
   const store = opts.holdStore;
   const logger = opts.logger;
@@ -390,8 +424,12 @@ async function processDueHold(
     return retireHold(store, hold, nowMs, logger, eligibility.reason);
   }
 
+  const defaultBranch = await defaultBranchFor(opts, hold, branchCache);
   if (mode === "legacy") {
-    return releaseOne(opts, hold, eligibility.pr, nowMs, "legacy ordinary eligible admission");
+    return releaseOne(opts, hold, eligibility.pr, nowMs, "legacy ordinary eligible admission", defaultBranch);
+  }
+  if (!defaultBranch) {
+    return retainHold(store, hold, nowMs, logger, "default branch unreadable");
   }
 
   const head = isRecord(eligibility.pr.head) ? eligibility.pr.head : undefined;
@@ -404,7 +442,7 @@ async function processDueHold(
     pr: eligibility.pr as never,
     jobHeadSha: hold.headSha,
     jobHeadBranch: head && typeof head.ref === "string" ? head.ref : undefined,
-    defaultBranch: opts.defaultBranch,
+    defaultBranch,
     botUsername: opts.botUsername,
     forgeKind: opts.forgeKind ?? "github",
     harnessMode: "pi",
@@ -428,7 +466,7 @@ async function processDueHold(
   if (decision.outcome === "ineligible") {
     return retireHold(store, hold, nowMs, logger, decision.reason);
   }
-  return releaseOne(opts, hold, eligibility.pr, nowMs, decision.reason);
+  return releaseOne(opts, hold, eligibility.pr, nowMs, decision.reason, defaultBranch);
 }
 
 async function runRecovery(
@@ -454,11 +492,12 @@ async function runRecovery(
     fallbackMode: opts.harnessMode,
   });
   const summary = emptySummary();
+  const branchCache: DefaultBranchCache = new Map();
   for (const hold of holds) {
     summary.checked++;
     let outcome: RecoveryOutcome;
     try {
-      outcome = await processDueHold(opts, hold, workerHarness, nowMs);
+      outcome = await processDueHold(opts, hold, workerHarness, nowMs, branchCache);
     } catch (err) {
       const retryAt = followUpRateLimitRetryAtMs(err, nowMs);
       if (retryAt !== undefined) {

@@ -4,9 +4,14 @@ import { join } from "node:path";
 import { shouldEnqueueWorkflowJobFollowUp } from "../src/ci_webhook.ts";
 import type { ControlConfig } from "../src/control_config.ts";
 import { resetDispatchMetricsForTests, runDispatchTick } from "../src/dispatch.ts";
-import { followUpHoldKey, listFollowUpCiHolds } from "../src/followup_ci_hold.ts";
+import {
+  findFollowUpCiHold,
+  followUpHoldKey,
+  insertFollowUpCiHoldIfMissing,
+  listFollowUpCiHolds,
+} from "../src/followup_ci_hold.ts";
 import { enqueueWorkflowFollowUpsWithHold, recoverFollowUpCiHolds } from "../src/followup_ci_hold_router.ts";
-import { FOLLOWUP_CI_HOLD_INITIAL_DELAY_MS } from "../src/followup_ci_hold_schedule.ts";
+import { FOLLOWUP_CI_HOLD_INITIAL_DELAY_MS, FOLLOWUP_CI_HOLD_MAX_DELAY_MS } from "../src/followup_ci_hold_schedule.ts";
 import { githubWebhookPolicy } from "../src/github_webhook.ts";
 import { PgReviewJobStore, WORKER_JOB_KINDS } from "../src/review_jobs.ts";
 import type { SqlClient } from "../src/sql_client.ts";
@@ -20,6 +25,25 @@ import { describePg, openTestSqlClient, pgDatabaseUrl } from "./pg.ts";
 
 const HEAD = "b".repeat(40);
 const NOW = 1_700_000_000_000;
+
+type SqlAction = "pass" | "throw" | "throw-after";
+
+/** Real Postgres client wrapper that fails selected statements before or after they execute. */
+function hookedSql(base: SqlClient, hook: (query: string) => SqlAction): SqlClient {
+  const wrap = (real: SqlClient): SqlClient => ({
+    async unsafe(query: string, params?: unknown[]) {
+      const action = hook(query);
+      if (action === "throw") throw new Error("hold storage failed");
+      const result = await real.unsafe(query, params);
+      if (action === "throw-after") throw new Error("hold storage failed after commit");
+      return result;
+    },
+    async begin<T>(fn: (tx: SqlClient) => Promise<T>): Promise<T> {
+      return real.begin((inner) => fn(wrap(inner)));
+    },
+  });
+  return wrap(base);
+}
 
 /**
  * Split-deployment offline acceptance for the ordinary GitHub follow-up CI
@@ -196,6 +220,78 @@ describePg("follow-up CI hold against real postgres with a fake Kubernetes API",
       getBranch: async () => ({ protected: false }),
       listPullCommits: async () => [],
       getPRFiles: async () => [],
+    };
+  }
+
+  function holdPartial(): Omit<IssueJob, "delivery" | "receivedAt"> {
+    return {
+      owner: "o",
+      repo: "r",
+      issueNumber: 12,
+      action: "completed",
+      title: "Fix the thing",
+      body: "Fixes #12",
+      htmlUrl: "https://github.com/o/r/pull/100",
+      issueUpdatedAt: new Date(NOW).toISOString(),
+      defaultBranch: "main",
+      cloneUrl: "https://github.com/o/r.git",
+      mode: "follow-up",
+      prNumber: 100,
+      headSha: HEAD,
+      trigger: { event: "workflow_job", sender: "workflow_job" },
+    };
+  }
+
+  function greenHoldApi() {
+    return {
+      ...holdApi(),
+      listCheckRuns: async () => [{ id: 1, context: "required", state: "success", conclusion: "success" }],
+    };
+  }
+
+  function followUpRecoveryOpts(
+    holdStore: object,
+    api: unknown,
+    workerQueue: { enqueue: (job: IssueJob) => unknown },
+    nowMs: number
+  ) {
+    return {
+      holdStore,
+      workerQueue: workerQueue as never,
+      api: api as never,
+      logger: () => undefined,
+      home: "/data",
+      botUsername: "jumi[bot]",
+      forgeKind: "github",
+      harnessMode: "pi",
+      defaultBranch: "main",
+      nowMs,
+    };
+  }
+
+  function followUpWebhookOpts(
+    holdStore: object,
+    api: unknown,
+    workerQueue: { enqueue: (job: IssueJob) => unknown },
+    followupDelivery: string
+  ) {
+    return {
+      holdStore,
+      workerQueue: workerQueue as never,
+      api: api as never,
+      jobs: [holdPartial()],
+      payloadHeadSha: HEAD,
+      payloadHeadBranch: "feature",
+      policy: { botUsername: "jumi[bot]", harnessMode: "pi", forgeKind: "github" },
+      logger: () => undefined,
+      home: "/data",
+      forgeKind: "github",
+      defaultBranch: "main",
+      delivery: `delivery-${followupDelivery}`,
+      followupDelivery,
+      receivedAt: new Date(NOW).toISOString(),
+      nowMs: NOW,
+      decideHold: async () => ({ hold: false as const, reason: "settled CI" }),
     };
   }
 
@@ -381,5 +477,214 @@ describePg("follow-up CI hold against real postgres with a fake Kubernetes API",
         expect(runnable).not.toBeUndefined();
       });
     });
+  }, 30000);
+
+  test("uncertain delivery or delete write stays one release after restart", async () => {
+    const key = followUpHoldKey("o", "r", 100, HEAD);
+    const api = greenHoldApi();
+
+    let failDelivery = true;
+    const firstHoldStore = {
+      sql: hookedSql(sql, (query) =>
+        failDelivery && /UPDATE followup_ci_holds SET delivery/.test(query) ? "throw" : "pass"
+      ),
+    };
+    await insertFollowUpCiHoldIfMissing(firstHoldStore, {
+      jobKey: key,
+      owner: "o",
+      repo: "r",
+      prNumber: 100,
+      issueNumber: 12,
+      headSha: HEAD,
+      delivery: "followup-old",
+      generation: 0,
+      firstSeenMs: NOW,
+      waitUntilMs: NOW + FOLLOWUP_CI_HOLD_MAX_DELAY_MS,
+    });
+    const jobs: IssueJob[] = [];
+    const queue = {
+      enqueue: (job: IssueJob) => {
+        jobs.push(job);
+        return store.enqueueIssue(job);
+      },
+    };
+    const firstResponse = await enqueueWorkflowFollowUpsWithHold(
+      followUpWebhookOpts(firstHoldStore, api, queue, "followup-new") as never
+    );
+    expect(firstResponse.status).toBe(202);
+    expect(await firstResponse.json()).toMatchObject({ queued: false, waiting: true, key });
+    expect(jobs).toHaveLength(0);
+    const held = await findFollowUpCiHold(firstHoldStore, key);
+    expect(held?.delivery).toBe("followup-old");
+    expect(held?.waitUntilMs).toBe(NOW + FOLLOWUP_CI_HOLD_INITIAL_DELAY_MS);
+
+    failDelivery = false;
+    const retried = await enqueueWorkflowFollowUpsWithHold(
+      followUpWebhookOpts(firstHoldStore, api, queue, "followup-new") as never
+    );
+    expect(await retried.json()).toMatchObject({ queued: true });
+    expect(jobs).toHaveLength(1);
+    expect(await findFollowUpCiHold(firstHoldStore, key)).toBeUndefined();
+    expect(await store.listInflight(10)).toHaveLength(1);
+
+    await sql.unsafe(`TRUNCATE review_jobs, follow_up_wake_causes, followup_ci_holds RESTART IDENTITY`);
+
+    let failDelete = true;
+    const secondHoldStore = {
+      sql: hookedSql(sql, (query) =>
+        failDelete && /^DELETE FROM followup_ci_holds/i.test(query.trim()) ? "throw" : "pass"
+      ),
+    };
+    await insertFollowUpCiHoldIfMissing(secondHoldStore, {
+      jobKey: key,
+      owner: "o",
+      repo: "r",
+      prNumber: 100,
+      issueNumber: 12,
+      headSha: HEAD,
+      delivery: "followup-old",
+      generation: 0,
+      firstSeenMs: NOW,
+      waitUntilMs: NOW + FOLLOWUP_CI_HOLD_MAX_DELAY_MS,
+    });
+    const jobs2: IssueJob[] = [];
+    const queue2 = {
+      enqueue: (job: IssueJob) => {
+        jobs2.push(job);
+        return store.enqueueIssue(job);
+      },
+    };
+    const released = await enqueueWorkflowFollowUpsWithHold(
+      followUpWebhookOpts(secondHoldStore, api, queue2, "followup-new") as never
+    );
+    expect(released.status).toBe(202);
+    expect(await released.json()).toMatchObject({ queued: true });
+    expect(jobs2).toHaveLength(1);
+    const leftover = await findFollowUpCiHold(secondHoldStore, key);
+    expect(leftover?.delivery).toBe("followup-new");
+    failDelete = false;
+    const recovered = await recoverFollowUpCiHolds(
+      followUpRecoveryOpts(secondHoldStore, api, queue2, leftover!.waitUntilMs)
+    );
+    expect(recovered).toEqual({ checked: 1, released: 0, rearmed: 0, dropped: 0 });
+    expect(jobs2).toHaveLength(1);
+    expect(await store.listInflight(10)).toHaveLength(1);
+    expect(await findFollowUpCiHold(secondHoldStore, key)).toBeUndefined();
+  }, 30000);
+
+  test("failed release/defer writes back off instead of retrying every tick", async () => {
+    let failWrites = true;
+    const holdStore = {
+      sql: hookedSql(sql, (query) => {
+        if (!failWrites) return "pass";
+        const q = query.trim();
+        return /followup_ci_holds/i.test(q) && /(WHERE job_key = \$1|SET wait_until_ms)/i.test(q) ? "throw" : "pass";
+      }),
+    };
+    const key = followUpHoldKey("o", "r", 100, HEAD);
+    await insertFollowUpCiHoldIfMissing(holdStore, {
+      jobKey: key,
+      owner: "o",
+      repo: "r",
+      prNumber: 100,
+      issueNumber: 12,
+      headSha: HEAD,
+      delivery: "followup-1",
+      generation: 0,
+      firstSeenMs: NOW,
+      waitUntilMs: NOW,
+    });
+    const base = greenHoldApi();
+    let prReads = 0;
+    const api = {
+      ...base,
+      getPR: async (_owner: string, _repo: string, _prNumber: number) => {
+        prReads++;
+        return base.getPR();
+      },
+    };
+    const queue = { enqueue: async () => ({ key: "k", queued: true }) };
+    const first = await recoverFollowUpCiHolds(followUpRecoveryOpts(holdStore, api, queue, NOW));
+    expect(first).toEqual({ checked: 1, released: 0, rearmed: 0, dropped: 0 });
+    expect(prReads).toBe(1);
+
+    const duplicate = await recoverFollowUpCiHolds(followUpRecoveryOpts(holdStore, api, queue, NOW));
+    expect(duplicate).toEqual({ checked: 0, released: 0, rearmed: 0, dropped: 0 });
+    expect(prReads).toBe(1);
+
+    const backedOff = await recoverFollowUpCiHolds(followUpRecoveryOpts(holdStore, api, queue, NOW + 60_000));
+    expect(backedOff).toEqual({ checked: 0, released: 0, rearmed: 0, dropped: 0 });
+    expect(prReads).toBe(1);
+
+    const retried = await recoverFollowUpCiHolds(
+      followUpRecoveryOpts(holdStore, api, queue, NOW + FOLLOWUP_CI_HOLD_INITIAL_DELAY_MS)
+    );
+    expect(retried).toEqual({ checked: 1, released: 0, rearmed: 0, dropped: 0 });
+    expect(prReads).toBe(2);
+    failWrites = false;
+  }, 30000);
+
+  test("ambiguous committed hold claim with a numeric workflow_job id keeps one hold-keyed wake", async () => {
+    const key = followUpHoldKey("o", "r", 100, HEAD);
+    let failClaim = true;
+    const holdStore = {
+      sql: hookedSql(sql, (query) => {
+        if (!failClaim) return "pass";
+        const q = query.trim();
+        if (/^INSERT INTO followup_ci_holds/i.test(q)) return "throw-after";
+        if (/FROM followup_ci_holds WHERE job_key = \$1/i.test(q)) return "throw";
+        return "pass";
+      }),
+    };
+    const jobs: IssueJob[] = [];
+    const queue = {
+      enqueue: (job: IssueJob) => {
+        jobs.push(job);
+        return store.enqueueIssue(job);
+      },
+    };
+    const response = await enqueueWorkflowFollowUpsWithHold({
+      holdStore,
+      workerQueue: queue,
+      api: holdApi() as never,
+      jobs: [
+        {
+          ...holdPartial(),
+          trigger: { event: "workflow_job", sender: "workflow_job", workflowJobId: 4242 },
+        },
+      ],
+      payloadHeadSha: HEAD,
+      payloadHeadBranch: "feature",
+      policy: { botUsername: "jumi[bot]", harnessMode: "pi", forgeKind: "github" },
+      logger: () => undefined,
+      home: "/data",
+      forgeKind: "github",
+      defaultBranch: "main",
+      delivery: "delivery-ambiguous",
+      followupDelivery: "followup-ambiguous",
+      receivedAt: new Date(NOW).toISOString(),
+      nowMs: NOW,
+      decideHold: async () => ({
+        hold: true as const,
+        holdKey: key,
+        waitUntilMs: NOW + FOLLOWUP_CI_HOLD_INITIAL_DELAY_MS,
+        waitMarker: "followup-ci-wait-pending:1",
+        firstSeenMs: NOW,
+      }),
+    } as never);
+    expect(response.status).toBe(202);
+    expect(await response.json()).toMatchObject({ queued: true, key });
+    expect(jobs).toHaveLength(1);
+    expect(jobs[0]?.trigger?.workflowJobId).toBeUndefined();
+
+    failClaim = false;
+    expect((await findFollowUpCiHold(holdStore, key))?.delivery).toBe("followup-ambiguous");
+    const recovered = await recoverFollowUpCiHolds(
+      followUpRecoveryOpts(holdStore, greenHoldApi(), queue, NOW + FOLLOWUP_CI_HOLD_INITIAL_DELAY_MS)
+    );
+    expect(recovered).toEqual({ checked: 1, released: 0, rearmed: 0, dropped: 0 });
+    expect(await store.listInflight(10)).toHaveLength(1);
+    expect((await store.listInflight(10))[0]?.jobKey).toBe(key);
+    expect(await findFollowUpCiHold(holdStore, key)).toBeUndefined();
   }, 30000);
 });

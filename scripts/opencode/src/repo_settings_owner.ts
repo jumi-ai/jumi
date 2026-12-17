@@ -363,7 +363,8 @@ export interface RepoSettingsFileApi {
  */
 async function loadOwnerFileText(
   api: RepoSettingsFileApi,
-  owner: string
+  owner: string,
+  rethrowRateLimit = false
 ): Promise<{ state: "missing" } | { state: "found"; text: string }> {
   const getFile = api.getRepoFile;
   if (typeof getFile !== "function") return { state: "missing" };
@@ -380,6 +381,7 @@ async function loadOwnerFileText(
     const info = await getRepo.call(api, owner, OWNER_SETTINGS_REPO);
     ownerRef = info?.default_branch?.trim() ? info.default_branch.trim() : undefined;
   } catch (err) {
+    if (rethrowRateLimit && (isGithubRateLimitError(err) || isGithubRateLimitWaitError(err))) throw err;
     if (isNotFoundError(err)) return { state: "missing" };
     throw markOwnerUnreadable(err);
   }
@@ -393,6 +395,7 @@ async function loadOwnerFileText(
     if (file.found !== true || typeof file.content !== "string") return { state: "missing" };
     return { state: "found", text: file.content };
   } catch (err) {
+    if (rethrowRateLimit && (isGithubRateLimitError(err) || isGithubRateLimitWaitError(err))) throw err;
     if (isNotFoundError(err)) return { state: "missing" };
     throw markOwnerUnreadable(err);
   }
@@ -448,7 +451,7 @@ export async function loadRepoSettings(
     } else {
       // Unreadable repository file: the owner values still apply with the
       // safeguards. Only throw when there is no owner file to fall back to.
-      const ownerFile = await loadOwnerFileText(api, owner);
+      const ownerFile = await loadOwnerFileText(api, owner, opts?.rethrowRateLimit === true);
       if (ownerFile.state === "missing") throw err;
       const ownerParsed = parseAndMergeOwnerRepoTexts(ownerFile.text, undefined);
       // An invalid owner file with no usable repository file denies: return
@@ -462,7 +465,9 @@ export async function loadRepoSettings(
   // Avoid an owner-repo self-read: `<owner>/jumi-config` reads its own file as the
   // repository file, so there is no separate owner file to merge.
   const isOwnerRepo = repo === OWNER_SETTINGS_REPO;
-  const ownerFile = isOwnerRepo ? { state: "missing" as const } : await loadOwnerFileText(api, owner);
+  const ownerFile = isOwnerRepo
+    ? { state: "missing" as const }
+    : await loadOwnerFileText(api, owner, opts?.rethrowRateLimit === true);
   // Identical owner and repository texts still merge as (owner, repo): the
   // owner file must be validated even when its text matches the repository
   // file (a repo-only key is forbidden in the owner file either way).
