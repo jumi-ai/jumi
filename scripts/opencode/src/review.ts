@@ -1477,8 +1477,13 @@ export async function invalidHeadSettingsFailure(opts: {
   changedFiles?: readonly { filename: string }[];
   /** Retained for compatibility; no longer gates the check. */
   automergeRepos?: readonly string[] | undefined;
+  /** Recovery reads rethrow recognized GitHub limits instead of failing open. */
+  rethrowRateLimit?: boolean;
   log: (message: string) => void;
 }): Promise<string | undefined> {
+  const rethrowLimit = (err: unknown): void => {
+    if (opts.rethrowRateLimit === true && (isGithubRateLimitWaitError(err) || isGithubRateLimitError(err))) throw err;
+  };
   let touches: boolean;
   if (opts.changedFiles !== undefined) {
     touches = prTouchesRepoSettings(opts.changedFiles);
@@ -1489,6 +1494,7 @@ export async function invalidHeadSettingsFailure(opts: {
     try {
       files = await listFiles.call(opts.api, opts.owner, opts.repo, opts.prNumber);
     } catch (err) {
+      rethrowLimit(err);
       opts.log(`settings pull files unreadable for ${opts.owner}/${opts.repo}#${opts.prNumber}: ${errorMessage(err)}`);
       return undefined;
     }
@@ -1501,10 +1507,11 @@ export async function invalidHeadSettingsFailure(opts: {
       await resolveRepoPolicy(
         { api: opts.api, owner: opts.owner, repo: opts.repo, ref: opts.headSha },
         fallbackPolicyDeployment(),
-        { onUnreadable: "throw" }
+        { onUnreadable: "throw", ...(opts.rethrowRateLimit === true ? { rethrowRateLimit: true } : {}) }
       )
     ).load;
   } catch (err) {
+    rethrowLimit(err);
     opts.log(`settings head unreadable for ${opts.owner}/${opts.repo}@${opts.headSha}: ${errorMessage(err)}`);
     if (isOwnerFileUnreadableError(err))
       return `${REPO_SETTINGS_PATH} is invalid: owner file ".jumi.yml" unreadable: ${errorMessage(err)}`;
@@ -1523,6 +1530,7 @@ export async function invalidHeadSettingsFailure(opts: {
   try {
     branch = await getBranch.call(opts.api, opts.owner, opts.repo, opts.baseBranch);
   } catch (err) {
+    rethrowLimit(err);
     opts.log(`settings branch unreadable for ${opts.owner}/${opts.repo}#${opts.prNumber}: ${errorMessage(err)}`);
     return undefined;
   }
