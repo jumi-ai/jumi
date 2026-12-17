@@ -670,6 +670,10 @@ export async function handleGithubWebhookEvent(
       if (greenWake.outcome === "queued" || greenWake.outcome === "deferred") {
         return json(202, { queued: greenWake.outcome === "queued", ...(greenWake.key ? { key: greenWake.key } : {}) });
       }
+      if (greenWake.outcome === "failed") {
+        logger(`strict refresh deferral failed: ${greenWake.reason ?? "unknown"}`);
+        return json(503, { error: "strict refresh deferral failed" });
+      }
       const decision = await shouldEnqueueSiblingCheckReview(rawBody, event, policy, deps.worker.api, logger);
       if (decision.type === "skip") return skipped(decision.reason, logger);
       const receivedAt = new Date().toISOString();

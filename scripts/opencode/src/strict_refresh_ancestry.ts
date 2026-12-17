@@ -28,7 +28,7 @@ type GithubLiveBehindApi = Partial<{
   }>;
 }>;
 
-function hasGithubLiveBehindCapability(api: unknown): boolean {
+export function hasGithubLiveBehindCapability(api: unknown): boolean {
   const candidate = api as GithubLiveBehindApi | undefined;
   return typeof candidate?.getBranchHeadSha === "function" && typeof candidate?.compareCommits === "function";
 }
@@ -44,7 +44,7 @@ export function isStrictRefreshBehind(pr: Pull): boolean {
 }
 
 /** Shared behind-count read: `behind_by`/`behindBy` win, `total_commits` fakes fall back. */
-function extractLiveBehindCount(value: {
+export function extractLiveBehindCount(value: {
   totalCommits?: unknown;
   behindBy?: unknown;
   aheadBy?: unknown;
@@ -462,6 +462,41 @@ export async function readStrictReviewGreen(opts: {
   return sawError ? "unknown" : "not-green";
 }
 
+export type StrictReviewReadiness = "ready" | "not-green" | "unknown" | "followup-pending" | "followup-unknown";
+
+/** Detailed review gate result used by live GitHub candidate scanning. */
+export async function readStrictReviewReadiness(opts: {
+  api: Partial<Pick<IssueApi, "listCommitStatuses" | "listCheckRuns">>;
+  owner: string;
+  repo: string;
+  pr: Pull;
+  hasPendingFollowUp?: StrictPendingFollowUp;
+  log?: (message: string) => void;
+}): Promise<StrictReviewReadiness> {
+  const green = await readStrictReviewGreen({
+    api: opts.api,
+    owner: opts.owner,
+    repo: opts.repo,
+    headSha: opts.pr.head.sha,
+    ...(opts.log ? { log: opts.log } : {}),
+  });
+  if (green !== "green") {
+    opts.log?.(`strict refresh #${opts.pr.number} review not green (${green}); skipping merge-only wake`);
+    return green;
+  }
+  if (opts.hasPendingFollowUp) {
+    try {
+      if (await opts.hasPendingFollowUp(opts.owner, opts.repo, opts.pr.number, opts.pr.head.sha)) {
+        return "followup-pending";
+      }
+    } catch (err) {
+      opts.log?.(`strict refresh #${opts.pr.number} follow-up lookup failed: ${errorMessage(err)}`);
+      return "followup-unknown";
+    }
+  }
+  return "ready";
+}
+
 /**
  * Review half of the admission gate (issue #900): the head is only
  * refreshable when Jumi's review is green on it and no follow-up for the
@@ -476,29 +511,9 @@ export async function isReviewReadyForStrictRefresh(opts: {
   hasPendingFollowUp?: StrictPendingFollowUp;
   log?: (message: string) => void;
 }): Promise<boolean> {
-  const green = await readStrictReviewGreen({
-    api: opts.api,
-    owner: opts.owner,
-    repo: opts.repo,
-    headSha: opts.pr.head.sha,
-    ...(opts.log ? { log: opts.log } : {}),
-  });
-  if (green !== "green") {
-    opts.log?.(`strict refresh #${opts.pr.number} review not green (${green}); skipping merge-only wake`);
-    return false;
+  const readiness = await readStrictReviewReadiness(opts);
+  if (readiness === "followup-pending") {
+    opts.log?.(`strict refresh #${opts.pr.number} follow-up pending; skipping merge-only wake`);
   }
-  if (opts.hasPendingFollowUp) {
-    let pending = false;
-    try {
-      pending = await opts.hasPendingFollowUp(opts.owner, opts.repo, opts.pr.number, opts.pr.head.sha);
-    } catch (err) {
-      opts.log?.(`strict refresh #${opts.pr.number} follow-up lookup failed: ${errorMessage(err)}`);
-      return false;
-    }
-    if (pending) {
-      opts.log?.(`strict refresh #${opts.pr.number} follow-up pending; skipping merge-only wake`);
-      return false;
-    }
-  }
-  return true;
+  return readiness === "ready";
 }

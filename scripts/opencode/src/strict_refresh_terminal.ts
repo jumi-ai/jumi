@@ -1,4 +1,9 @@
-import { type StrictRefreshPolicy, shouldEnqueueStrictRefreshOnPush } from "./strict_refresh.ts";
+import {
+  drainGithubRetryDueOnTick,
+  githubLiveStrictScanAvailable,
+  type StrictRefreshPolicy,
+  shouldEnqueueStrictRefreshOnPush,
+} from "./strict_refresh.ts";
 import { nextStrictRetry, strictNeedsKickMessage } from "./strict_refresh_obligation.ts";
 import {
   STRICT_REFRESH_SLOT_TIMEOUT_MS,
@@ -530,6 +535,20 @@ export async function expireStrictRefreshSlotsOnTick(opts: {
       now - slot.admittedAtMs <= STRICT_REFRESH_SLOT_TIMEOUT_MS && slot.pendingJob && slot.phase !== "retry";
     if (retryDue || pendingFresh) {
       try {
+        if (retryDue && githubLiveStrictScanAvailable(opts.api, opts.policy)) {
+          const handled = await drainGithubRetryDueOnTick({
+            slots: opts.slots,
+            api: opts.api,
+            policy: opts.policy,
+            slot,
+            ...(opts.hasPendingFollowUp ? { hasPendingFollowUp: opts.hasPendingFollowUp } : {}),
+            nowMs: now,
+            enqueueIssue: opts.enqueueIssue,
+            ...(opts.log ? { log: opts.log } : {}),
+          });
+          enqueued += handled.enqueued;
+          if (handled.handled) continue;
+        }
         await enqueueStored(slot, retryDue ? "retry" : "pending");
       } catch (err) {
         opts.log?.(`strict refresh pending drain failed: ${errorMessage(err)}`);
@@ -566,57 +585,65 @@ export async function expireStrictRefreshSlotsOnTick(opts: {
           );
           keepReason = "branch tip unreadable";
         }
-        const { jobs, reason: drainReason } =
-          keepReason || !repo || !freshTip
-            ? {
-                jobs: [] as Array<Omit<IssueJob, "delivery" | "receivedAt"> & { mergeOnly: true; strictRefresh: true }>,
+        const {
+          jobs,
+          reason: drainReason,
+          deferred: drainDeferred,
+        } = keepReason || !repo || !freshTip
+          ? {
+              jobs: [] as Array<Omit<IssueJob, "delivery" | "receivedAt"> & { mergeOnly: true; strictRefresh: true }>,
+            }
+          : await (async () => {
+              // Review-last opt-in (issue #1100): resolve the
+              // default-branch `.jumi.yml` so the admit-next drain keeps
+              // the no-green admission in this mode.
+              let tickReviewLast = false;
+              try {
+                const { resolveReviewLastEnabled } = await import("./strict_refresh_review_last.ts");
+                tickReviewLast = await resolveReviewLastEnabled({
+                  api: opts.api as never,
+                  owner: target.owner,
+                  repo: target.repo,
+                  defaultBranch: repo.default_branch,
+                  log: opts.log,
+                });
+              } catch {
+                tickReviewLast = false;
               }
-            : await (async () => {
-                // Review-last opt-in (issue #1100): resolve the
-                // default-branch `.jumi.yml` so the admit-next drain keeps
-                // the no-green admission in this mode.
-                let tickReviewLast = false;
-                try {
-                  const { resolveReviewLastEnabled } = await import("./strict_refresh_review_last.ts");
-                  tickReviewLast = await resolveReviewLastEnabled({
-                    api: opts.api as never,
-                    owner: target.owner,
-                    repo: target.repo,
-                    defaultBranch: repo.default_branch,
-                    log: opts.log,
-                  });
-                } catch {
-                  tickReviewLast = false;
-                }
-                return shouldEnqueueStrictRefreshOnPush(
-                  {
-                    ref: `refs/heads/${target.baseBranch}`,
-                    before: freshTip,
-                    after: freshTip,
-                    repository: {
-                      full_name: repo.full_name,
-                      default_branch: repo.default_branch,
-                      clone_url: repo.clone_url,
-                      html_url: repo.html_url,
-                    },
-                    pusher: { login: "strict-refresh-admit-next" },
-                    sender: { login: "strict-refresh-admit-next" },
-                  } as never,
-                  opts.policy,
-                  opts.api,
-                  opts.log,
-                  opts.slots,
-                  now,
-                  opts.hasPendingFollowUp,
-                  tickReviewLast
-                );
-              })();
+              return shouldEnqueueStrictRefreshOnPush(
+                {
+                  ref: `refs/heads/${target.baseBranch}`,
+                  before: freshTip,
+                  after: freshTip,
+                  repository: {
+                    full_name: repo.full_name,
+                    default_branch: repo.default_branch,
+                    clone_url: repo.clone_url,
+                    html_url: repo.html_url,
+                  },
+                  pusher: { login: "strict-refresh-admit-next" },
+                  sender: { login: "strict-refresh-admit-next" },
+                } as never,
+                opts.policy,
+                opts.api,
+                opts.log,
+                opts.slots,
+                now,
+                opts.hasPendingFollowUp,
+                tickReviewLast,
+                { recordDefer: false }
+              );
+            })();
         // Live ancestry unknown on the drain (issue #1226) fails closed
         // without consuming: the wake survives to its due retry with bounded
         // backoff, still fails closed while unreadable, and admits after
         // recovery. A conclusively current drain consumes normally.
-        if (!keepReason && jobs.length === 0 && typeof drainReason === "string" && drainReason.includes("compare")) {
-          keepReason = drainReason;
+        if (
+          !keepReason &&
+          jobs.length === 0 &&
+          (drainDeferred === true || (typeof drainReason === "string" && drainReason.includes("compare")))
+        ) {
+          keepReason = drainReason ?? "deferred";
           opts.log?.(
             `strict refresh admit-next ancestry unreadable for ${target.owner}/${target.repo}#${target.baseBranch}: ${drainReason}`
           );
@@ -704,7 +731,7 @@ export async function expireStrictRefreshSlotsOnTick(opts: {
       } catch {
         timeoutReviewLast = false;
       }
-      const { jobs } = await shouldEnqueueStrictRefreshOnPush(
+      const { jobs, deferred: timeoutDeferred } = await shouldEnqueueStrictRefreshOnPush(
         {
           ref: `refs/heads/${slot.baseBranch}`,
           before: tip,
@@ -743,6 +770,13 @@ export async function expireStrictRefreshSlotsOnTick(opts: {
           .catch(() => undefined);
         enqueued += 1;
         opts.log?.(`queued ${job.owner}/${job.repo}#${job.prNumber} delivery=${job.delivery} strict-refresh-timeout`);
+      }
+      if (jobs.length === 0 && timeoutDeferred) {
+        try {
+          await opts.slots.deferAdmitNext(slot.owner, slot.repo, slot.baseBranch, now);
+        } catch (err) {
+          opts.log?.(`strict refresh admit-next defer failed: ${errorMessage(err)}`);
+        }
       }
     } catch (err) {
       opts.log?.(`strict refresh tick reconcile failed: ${errorMessage(err)}`);

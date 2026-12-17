@@ -1,0 +1,258 @@
+import { afterAll, beforeAll, beforeEach, expect, test } from "bun:test";
+import type { Check, Pull } from "../src/ports.ts";
+import type { SqlClient } from "../src/sql_client.ts";
+import { enqueueStrictRefreshForGreenReview } from "../src/strict_refresh.ts";
+import { admitNextBackoffMs, PgStrictRefreshSlotStore } from "../src/strict_refresh_queue.ts";
+import { expireStrictRefreshSlotsOnTick } from "../src/strict_refresh_terminal.ts";
+import type { IssueJob } from "../src/types.ts";
+import { describePg, openTestSqlClient, pgDatabaseUrl } from "./pg.ts";
+
+function pull(number: number, overrides: Partial<Pull> = {}): Pull {
+  const issue = 1000 + number;
+  return {
+    number,
+    title: `Fix ${number}`,
+    body: `Fixes #${issue}`,
+    state: "open",
+    html_url: `https://github.com/o/r/pull/${number}`,
+    user: { login: "jumi" },
+    head: {
+      ref: `jumi/issue-${issue}-fix`,
+      sha: `head-${number}`,
+      repo: { full_name: "o/r", clone_url: "https://github.com/o/r.git" },
+    },
+    base: { ref: "main", sha: "base-old" },
+    merged: false,
+    draft: false,
+    autoMergeEnabled: true,
+    created_at: new Date(Date.UTC(2026, 4, 23, 0, 0, number - 1300)).toISOString(),
+    updated_at: new Date(Date.UTC(2026, 4, 23, 0, 0, number - 1300)).toISOString(),
+    ...overrides,
+  };
+}
+
+const policy = {
+  giteaUrl: "https://github.com",
+  allowedOrgs: ["o"],
+  allowedRepos: [],
+  botUsername: "jumi",
+} as never;
+
+const repoInfo = {
+  full_name: "o/r",
+  html_url: "https://github.com/o/r",
+  clone_url: "https://github.com/o/r.git",
+  default_branch: "main",
+};
+
+function reviewCheck(state: string): Check {
+  return { context: "jumi/opencode-review", state: state as Check["state"], status: state as Check["state"] };
+}
+
+function statusPayload(sha: string): Uint8Array {
+  return new TextEncoder().encode(
+    JSON.stringify({
+      sha,
+      state: "success",
+      context: "jumi/opencode-review",
+      repository: { full_name: "o/r" },
+      sender: { login: "alice" },
+    })
+  );
+}
+
+function liveGithub(opts: {
+  pulls: Pull[];
+  behind: (head: string) => number;
+  compare?: (owner: string, repo: string, basehead: string) => Promise<{ behind_by: number }>;
+}) {
+  const api = {
+    listOpenPulls: async () => opts.pulls,
+    getPR: async (_o: string, _r: string, number: number) => {
+      const found = opts.pulls.find((pr) => pr.number === number);
+      if (!found) throw new Error(`GitHub GET /repos/o/r/pulls/${number} → 404`);
+      return found;
+    },
+    getBranch: async () => ({ protected: true, strict: true, requiredContexts: ["ci"] }),
+    getBranchHeadSha: async () => "base-tip",
+    compareCommits: async (owner: string, repo: string, basehead: string) => {
+      if (opts.compare) return opts.compare(owner, repo, basehead);
+      return { behind_by: opts.behind(basehead.split("...")[1] ?? "") };
+    },
+    listCommitStatuses: async () => [reviewCheck("success")],
+    listCheckRuns: async () => [],
+    getRepoFile: async () => ({ found: false }),
+    getRepo: async () => repoInfo,
+  } as never;
+  return { api };
+}
+
+function replayPulls(): Pull[] {
+  return [pull(1363), pull(1371)];
+}
+
+const replayBehind = (head: string) => (head === "head-1371" ? 2 : 0);
+
+describePg("GitHub strict refresh moves past current heads on postgres (#1375)", () => {
+  let sql!: SqlClient;
+  let slots!: PgStrictRefreshSlotStore;
+
+  beforeAll(async () => {
+    if (!pgDatabaseUrl) return;
+    sql = openTestSqlClient(pgDatabaseUrl);
+    slots = new PgStrictRefreshSlotStore(sql);
+    await slots.migrate();
+  });
+
+  afterAll(async () => {
+    await (sql as SqlClient | undefined)?.close?.();
+  });
+
+  beforeEach(async () => {
+    if (!pgDatabaseUrl) return;
+    await sql.unsafe(`TRUNCATE strict_refresh_slots`);
+  });
+
+  test("review success on the older current PR skips it and admits the behind head", async () => {
+    const { api } = liveGithub({ pulls: replayPulls(), behind: replayBehind });
+    const queued: IssueJob[] = [];
+    const outcome = await enqueueStrictRefreshForGreenReview({
+      rawBody: statusPayload("head-1363"),
+      delivery: "d1",
+      api: api as never,
+      policy,
+      slots,
+      log: () => undefined,
+      nowMs: 1_000,
+      enqueue: async (job) => {
+        queued.push(job);
+        return { queued: true, key: `strict:${job.prNumber}` };
+      },
+    });
+    expect(outcome.outcome).toBe("queued");
+    expect(queued).toHaveLength(1);
+    expect(queued[0]?.prNumber).toBe(1371);
+    expect(queued[0]?.strictBaseSha).toBe("base-tip");
+    expect((await slots.getSlot("o", "r", "main"))?.prNumber).toBe(1371);
+  });
+
+  test("a failed ancestry lookup records admit-next; restart and tick wait for a same-head follow-up, then admit once", async () => {
+    let failCompare = true;
+    const { api } = liveGithub({
+      pulls: replayPulls(),
+      behind: replayBehind,
+      compare: async (_o, _r, basehead) => {
+        const head = basehead.split("...")[1] ?? "";
+        if (failCompare && head === "head-1371") {
+          throw new Error("GitHub GET /repos/o/r/compare/base-tip...head-1371 → 503");
+        }
+        return { behind_by: replayBehind(head) };
+      },
+    });
+    const outcome = await enqueueStrictRefreshForGreenReview({
+      rawBody: statusPayload("head-1371"),
+      delivery: "d1",
+      api: api as never,
+      policy,
+      slots,
+      log: () => undefined,
+      nowMs: 1_000,
+      enqueue: async () => ({ queued: true, key: "k" }),
+    });
+    expect(outcome.outcome).toBe("deferred");
+    expect(await slots.listAdmitNextDue(1_000)).toHaveLength(1);
+
+    // Restart: a fresh store over the same database sees the obligation.
+    failCompare = false;
+    const restarted = new PgStrictRefreshSlotStore(sql);
+    let followUpActive = true;
+    const hasPendingFollowUp = async (_o: string, _r: string, prNumber: number, headSha: string) =>
+      followUpActive && prNumber === 1371 && headSha === "head-1371";
+    const enqueued: IssueJob[] = [];
+    const tick = (store: PgStrictRefreshSlotStore, nowMs: number) =>
+      expireStrictRefreshSlotsOnTick({
+        slots: store,
+        api: api as never,
+        policy,
+        enqueueIssue: async (job) => {
+          enqueued.push(job);
+          return { queued: true, key: `k-${job.prNumber}` };
+        },
+        hasPendingFollowUp,
+        log: () => undefined,
+        nowMs,
+      });
+
+    await tick(restarted, 2_000);
+    expect(enqueued).toHaveLength(0);
+    const due = 2_000 + admitNextBackoffMs(0);
+    expect(await restarted.listAdmitNextDue(due - 1)).toHaveLength(0);
+    expect(await restarted.listAdmitNextDue(due)).toHaveLength(1);
+    await tick(restarted, 3_000);
+    expect(enqueued).toHaveLength(0);
+
+    // Follow-up ends without pushing: one refresh without another webhook.
+    followUpActive = false;
+    await tick(new PgStrictRefreshSlotStore(sql), due);
+    expect(enqueued).toHaveLength(1);
+    expect(enqueued[0]?.prNumber).toBe(1371);
+    expect(enqueued[0]?.strictBaseSha).toBe("base-tip");
+    expect(await restarted.listAdmitNextDue(Number.MAX_SAFE_INTEGER)).toHaveLength(0);
+  });
+
+  test("a disarmed behind PR earns no refresh and the obligation is consumed", async () => {
+    const pulls = replayPulls();
+    const disarmed = pull(1371, { autoMergeEnabled: false });
+    pulls[1] = disarmed;
+    const { api } = liveGithub({ pulls, behind: replayBehind });
+    await slots.ensureAdmitNextDue("o", "r", "main", 1_000);
+    const enqueued: IssueJob[] = [];
+    await expireStrictRefreshSlotsOnTick({
+      slots: new PgStrictRefreshSlotStore(sql),
+      api: api as never,
+      policy,
+      enqueueIssue: async (job) => {
+        enqueued.push(job);
+        return { queued: true, key: "k" };
+      },
+      log: () => undefined,
+      nowMs: 2_000,
+    });
+    expect(enqueued).toHaveLength(0);
+    expect(await slots.listAdmitNextDue(Number.MAX_SAFE_INTEGER)).toHaveLength(0);
+  });
+
+  test("an enqueue failure keeps the admitted intent for the next tick after restart", async () => {
+    const { api } = liveGithub({ pulls: replayPulls(), behind: replayBehind });
+    await slots.ensureAdmitNextDue("o", "r", "main", 1_000);
+    await expireStrictRefreshSlotsOnTick({
+      slots,
+      api: api as never,
+      policy,
+      enqueueIssue: async () => {
+        throw new Error("queue down");
+      },
+      log: () => undefined,
+      nowMs: 2_000,
+    });
+    const held = await slots.getSlot("o", "r", "main");
+    expect(held?.prNumber).toBe(1371);
+    expect(held?.pendingJob?.prNumber).toBe(1371);
+
+    const enqueued: IssueJob[] = [];
+    await expireStrictRefreshSlotsOnTick({
+      slots: new PgStrictRefreshSlotStore(sql),
+      api: api as never,
+      policy,
+      enqueueIssue: async (job) => {
+        enqueued.push(job);
+        return { queued: true, key: `k-${job.prNumber}` };
+      },
+      log: () => undefined,
+      nowMs: 3_000,
+    });
+    expect(enqueued).toHaveLength(1);
+    expect(enqueued[0]?.prNumber).toBe(1371);
+    expect((await slots.getSlot("o", "r", "main"))?.pendingJob).toBeUndefined();
+  });
+});
