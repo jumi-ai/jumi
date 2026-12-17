@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { piAllowedHostsForRoute, resolveEvalPiRoute, resolveEvalPiRouteNamed } from "../src/eval_harness.ts";
@@ -31,8 +31,12 @@ import {
   issueBodyFromEvaluation,
   labelsForOutcome,
   NIGHTLY_EVAL_BUDGET_DEFAULT,
+  NIGHTLY_PI_CREDENTIAL_REF,
+  NIGHTLY_PI_EFFORT,
   NIGHTLY_PI_ENDPOINT,
   NIGHTLY_PI_MODEL,
+  NIGHTLY_PI_PAYER,
+  NIGHTLY_PI_POOL,
   NIGHTLY_PI_PROFILE,
   NIGHTLY_PI_PROVIDER,
   NIGHTLY_PI_ROUTE_NAME,
@@ -52,16 +56,31 @@ import {
   workflowsReferencingReleaseEnv,
 } from "../src/nightly_release.ts";
 import type { PiProfileCatalog } from "../src/pi_profiles.ts";
-import { listReviewEvalFixtures } from "../src/review_eval.ts";
-import { listWorkerEvalFixtures } from "../src/worker_eval.ts";
+import { listReviewEvalFixtures, loadReviewEvalFixture, runReviewEvalCase } from "../src/review_eval.ts";
+import { listWorkerEvalFixtures, loadWorkerEvalFixture, runWorkerEvalCase } from "../src/worker_eval.ts";
+import { withEnv } from "./harness/env.ts";
 
 const repoRoot = join(import.meta.dir, "..", "..", "..");
+const LEGACY_RUNNER = { name: "fake", type: "opencode", model: "fake/model" } as const;
+const NIGHTLY_EVIDENCE = {
+  route: NIGHTLY_PI_ROUTE_NAME,
+  model: NIGHTLY_PI_MODEL,
+  effort: NIGHTLY_PI_EFFORT,
+  spendUsd: 0,
+  spendSource: "allowance",
+} as const;
 
-function trials(caseKey: string, verdicts: Array<"pass" | "fail" | "inconclusive">, reason?: string): GateRecord[] {
+function trials(
+  caseKey: string,
+  verdicts: Array<"pass" | "fail" | "inconclusive">,
+  reason?: string,
+  evidence: Partial<GateRecord> = NIGHTLY_EVIDENCE
+): GateRecord[] {
   return verdicts.map((verdict, index) => ({
     caseKey,
     trial: index + 1,
     verdict,
+    ...evidence,
     ...(verdict === "inconclusive" ? { inconclusiveReason: reason ?? "eval timeout" } : {}),
   }));
 }
@@ -158,14 +177,57 @@ describe("candidate gate", () => {
     ]);
   });
 
-  test("normalize maps raw eval rows to gate records", () => {
+  test("normalize maps raw eval rows to gate records with route and spend evidence", () => {
     const records = normalizeEvalRecords(
-      [{ fixture: "w", trial: 1, verdict: "pass" }],
-      [{ fixture: "r", half: "defective", trial: 2, verdict: "inconclusive", inconclusiveReason: "budget-exhausted" }]
+      [
+        {
+          fixture: "w",
+          trial: 1,
+          verdict: "pass",
+          route: NIGHTLY_PI_ROUTE_NAME,
+          effectiveModel: NIGHTLY_PI_MODEL,
+          effort: NIGHTLY_PI_EFFORT,
+          spendUsd: 0,
+          spendSource: "allowance",
+        },
+      ],
+      [
+        {
+          fixture: "r",
+          half: "defective",
+          trial: 2,
+          verdict: "inconclusive",
+          inconclusiveReason: "budget-exhausted",
+          route: NIGHTLY_PI_ROUTE_NAME,
+          effectiveModel: NIGHTLY_PI_MODEL,
+          effort: NIGHTLY_PI_EFFORT,
+          spendUsd: 0,
+          spendSource: "unknown",
+        },
+      ]
     );
     expect(records).toEqual([
-      { caseKey: "worker/w/single", trial: 1, verdict: "pass" },
-      { caseKey: "review/r/defective", trial: 2, verdict: "inconclusive", inconclusiveReason: "budget-exhausted" },
+      {
+        caseKey: "worker/w/single",
+        trial: 1,
+        verdict: "pass",
+        route: NIGHTLY_PI_ROUTE_NAME,
+        model: NIGHTLY_PI_MODEL,
+        effort: NIGHTLY_PI_EFFORT,
+        spendUsd: 0,
+        spendSource: "allowance",
+      },
+      {
+        caseKey: "review/r/defective",
+        trial: 2,
+        verdict: "inconclusive",
+        inconclusiveReason: "budget-exhausted",
+        route: NIGHTLY_PI_ROUTE_NAME,
+        model: NIGHTLY_PI_MODEL,
+        effort: NIGHTLY_PI_EFFORT,
+        spendUsd: 0,
+        spendSource: "unknown",
+      },
     ]);
   });
 });
@@ -210,6 +272,84 @@ describe("2-of-3 gate", () => {
     expect(categorizeInconclusive("budget-exhausted")).toBe("budget-exhausted");
   });
 
+  test("complete passing gate with explicit zero allowance authorizes promotion", () => {
+    const records = [
+      ...trials("worker/fixture-a/single", ["pass", "pass", "pass"]),
+      ...trials("review/fixture-b/defective", ["pass", "pass", "pass"]),
+    ];
+    const result = evaluateGate(records, ["worker/fixture-a/single", "review/fixture-b/defective"], {
+      workerExit: 0,
+      reviewExit: 0,
+    });
+    expect(result.outcome).toBe("pass");
+    expect(result.reasonCategory).toBe("all-pass");
+    expect(shouldTagAndPromote(result.outcome)).toBe(true);
+    expect(records.every((record) => record.spendUsd === 0 && record.spendSource === "allowance")).toBe(true);
+  });
+
+  test("unknown spend on the final passing trial blocks ordinary promotion", () => {
+    const records = [
+      ...trials("worker/fixture-a/single", ["pass", "pass", "pass"]),
+      ...trials("review/fixture-b/defective", ["pass", "pass", "pass"]),
+    ];
+    records[records.length - 1] = { ...records[records.length - 1]!, spendUsd: null, spendSource: "unknown" };
+    const result = evaluateGate(records, ["worker/fixture-a/single", "review/fixture-b/defective"]);
+    expect(result.outcome).toBe("inconclusive");
+    expect(result.reasonCategory).toBe("unknown-spend");
+    expect(shouldTagAndPromote(result.outcome)).toBe(false);
+  });
+
+  test("spark list-estimate spend never substitutes for provider allowance", () => {
+    const records = trials("worker/fixture-a/single", ["pass", "pass", "pass"], undefined, {
+      ...NIGHTLY_EVIDENCE,
+      spendUsd: 0.1,
+      spendSource: "list-estimate",
+    });
+    const result = evaluateGate(records);
+    expect(result.outcome).toBe("inconclusive");
+    expect(result.reasonCategory).toBe("unknown-spend");
+  });
+
+  test("missing or mismatched route, model, or effort evidence blocks promotion", () => {
+    const variants: Partial<GateRecord>[] = [
+      { ...NIGHTLY_EVIDENCE, route: null },
+      { ...NIGHTLY_EVIDENCE, model: null },
+      { ...NIGHTLY_EVIDENCE, effort: null },
+      { ...NIGHTLY_EVIDENCE, route: "pi-contributor" },
+      { ...NIGHTLY_EVIDENCE, model: "muse-spark-1.3-contributor" },
+      { ...NIGHTLY_EVIDENCE, effort: "high" },
+    ];
+    for (const evidence of variants) {
+      const records = trials("worker/fixture-a/single", ["pass", "pass", "pass"], undefined, evidence);
+      const result = evaluateGate(records);
+      expect(result.outcome).toBe("inconclusive");
+      expect(result.reasonCategory).toBe("route-evidence");
+      expect(shouldTagAndPromote(result.outcome)).toBe(false);
+    }
+  });
+
+  test("failed worker or review eval execution blocks ordinary promotion", () => {
+    const records = trials("worker/fixture-a/single", ["pass", "pass", "pass"]);
+    for (const opts of [{ workerExit: 1 }, { reviewExit: 2 }]) {
+      const result = evaluateGate(records, undefined, opts);
+      expect(result.outcome).toBe("inconclusive");
+      expect(result.reasonCategory).toBe("eval-execution");
+      expect(shouldTagAndPromote(result.outcome)).toBe(false);
+    }
+  });
+
+  test("access failure record stays inconclusive and blocks promotion", () => {
+    const records = trials(
+      "worker/fixture-a/single",
+      ["inconclusive", "inconclusive", "inconclusive"],
+      "provider auth failure: 403 EntitlementError"
+    );
+    const result = evaluateGate(records);
+    expect(result.outcome).toBe("inconclusive");
+    expect(result.reasonCategory).toBe("inconclusive-record");
+    expect(shouldTagAndPromote(result.outcome)).toBe(false);
+  });
+
   test("a pass tags and promotes the tested digests; fail leaves tags untouched", () => {
     expect(shouldTagAndPromote("pass")).toBe(true);
     expect(shouldTagAndPromote("fail")).toBe(false);
@@ -234,6 +374,106 @@ describe("2-of-3 gate", () => {
       "review/median-fix/defective",
       "review/median-fix/repaired",
     ]);
+  });
+});
+
+describe("nightly evaluate CLI", () => {
+  test("normalized passing records promote; unknown spend and failed execution stay inconclusive", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "nightly-cli-"));
+    try {
+      const run = async (args: string[]): Promise<{ code: number; stdout: string; stderr: string }> => {
+        const proc = Bun.spawn(["bun", "src/nightly_release.ts", ...args], {
+          cwd: join(repoRoot, "scripts", "opencode"),
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [stdout, stderr, code] = await Promise.all([
+          new Response(proc.stdout).text(),
+          new Response(proc.stderr).text(),
+          proc.exited,
+        ]);
+        return { code, stdout, stderr };
+      };
+      const workerPath = join(dir, "worker.jsonl");
+      const reviewPath = join(dir, "review.jsonl");
+      const gatePath = join(dir, "gate.jsonl");
+      await writeFile(reviewPath, "");
+      const base = {
+        fixture: "fixture-a",
+        verdict: "pass",
+        route: NIGHTLY_PI_ROUTE_NAME,
+        effectiveModel: NIGHTLY_PI_MODEL,
+        effort: NIGHTLY_PI_EFFORT,
+        spendUsd: 0,
+        spendSource: "allowance",
+      };
+      await writeFile(workerPath, [1, 2, 3].map((trial) => JSON.stringify({ ...base, trial })).join("\n") + "\n");
+      expect((await run(["normalize", "--worker", workerPath, "--review", reviewPath, "--out", gatePath])).code).toBe(
+        0
+      );
+      const passed = await run([
+        "evaluate",
+        "--results",
+        gatePath,
+        "--expected",
+        "worker/fixture-a/single",
+        "--worker-exit",
+        "0",
+        "--review-exit",
+        "0",
+      ]);
+      expect(passed.code).toBe(0);
+      expect(JSON.parse(passed.stdout)).toMatchObject({ outcome: "pass", reasonCategory: "all-pass" });
+      const failedExecution = await run([
+        "evaluate",
+        "--results",
+        gatePath,
+        "--expected",
+        "worker/fixture-a/single",
+        "--worker-exit",
+        "1",
+        "--review-exit",
+        "0",
+      ]);
+      expect(failedExecution.code).toBe(1);
+      expect(JSON.parse(failedExecution.stdout)).toMatchObject({
+        outcome: "inconclusive",
+        reasonCategory: "eval-execution",
+      });
+      await writeFile(
+        workerPath,
+        [1, 2, 3]
+          .map((trial) =>
+            JSON.stringify({
+              ...base,
+              trial,
+              ...(trial === 3 ? { spendUsd: null, spendSource: "unknown" } : {}),
+            })
+          )
+          .join("\n") + "\n"
+      );
+      expect((await run(["normalize", "--worker", workerPath, "--review", reviewPath, "--out", gatePath])).code).toBe(
+        0
+      );
+      const unknownSpend = await run([
+        "evaluate",
+        "--results",
+        gatePath,
+        "--expected",
+        "worker/fixture-a/single",
+        "--worker-exit",
+        "0",
+        "--review-exit",
+        "0",
+      ]);
+      expect(unknownSpend.code).toBe(1);
+      expect(JSON.parse(unknownSpend.stdout)).toMatchObject({
+        outcome: "inconclusive",
+        reasonCategory: "unknown-spend",
+      });
+    } finally {
+      await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+    }
   });
 });
 
@@ -470,14 +710,31 @@ describe("eval-skip override", () => {
 });
 
 describe("nightly Pi profile and budget", () => {
-  test("profile catalog names the wired OpenCode Go route with public scope", () => {
+  test("profile catalog names the public Go Flash route at max with the exact tuple", () => {
+    expect(NIGHTLY_PI_ROUTE_NAME).toBe("pi-go-flash");
     expect(NIGHTLY_PI_PROVIDER).toBe("opencode-go");
-    expect(NIGHTLY_PI_MODEL).toBe("muse-spark-1.3-contributor");
-    expect(NIGHTLY_PI_SKU).toBe("contributor");
+    expect(NIGHTLY_PI_MODEL).toBe("deepseek-v4.1-flash");
+    expect(NIGHTLY_PI_SKU).toBe("standard");
+    expect(NIGHTLY_PI_EFFORT).toBe("max");
+    expect(NIGHTLY_PI_POOL).toBe("go-pool");
+    expect(NIGHTLY_PI_PAYER).toBe("go-subscription");
+    expect(NIGHTLY_PI_ENDPOINT).toBe("https://opencode.ai/inference/go");
+    expect(NIGHTLY_PI_CREDENTIAL_REF).toBe("env:OPENCODE_API_KEY");
     const catalog = defaultNightlyPiCatalog();
-    expect(catalog[NIGHTLY_PI_ROUTE_NAME].provider).toBe("opencode-go");
-    expect(catalog[NIGHTLY_PI_ROUTE_NAME].model).toBe("muse-spark-1.3-contributor");
-    expect(catalog[NIGHTLY_PI_ROUTE_NAME].scopes).toEqual(["public"]);
+    expect(Object.keys(catalog)).toEqual([NIGHTLY_PI_ROUTE_NAME]);
+    expect(catalog[NIGHTLY_PI_ROUTE_NAME]).toMatchObject({
+      provider: "opencode-go",
+      model: "deepseek-v4.1-flash",
+      effort: "max",
+      endpoint: "https://opencode.ai/inference/go",
+      fundingPool: "go-pool",
+      payer: "go-subscription",
+      credentialRef: "env:OPENCODE_API_KEY",
+      scopes: ["public"],
+      sku: "standard",
+    });
+    expect(JSON.stringify(catalog)).not.toContain("muse-spark-1.3-contributor");
+    expect(JSON.stringify(catalog)).not.toContain("muse-ember-1.1-free");
   });
 
   test("budget defaults to 1 and rejects non-positive values", () => {
@@ -486,39 +743,42 @@ describe("nightly Pi profile and budget", () => {
     expect(() => nightlyBudgetFromEnv({ EVAL_BUDGET_USD: "0" })).toThrow("Invalid EVAL_BUDGET_USD");
   });
 
-  test("nightly catalog resolves through the eval Pi route with the Go endpoint", () => {
+  test("nightly catalog resolves by name with FORGE=github and records route, model and effort", async () => {
     const catalog = defaultNightlyPiCatalog() as unknown as PiProfileCatalog;
     const deployment = { catalog, allowlist: [NIGHTLY_PI_ROUTE_NAME] };
-    for (const route of [resolveEvalPiRoute(deployment), resolveEvalPiRouteNamed(NIGHTLY_PI_ROUTE_NAME, deployment)]) {
-      expect(route.name).toBe(NIGHTLY_PI_ROUTE_NAME);
-      expect(route.endpoint).toBe("https://opencode.ai/inference/go");
-      expect(route.endpoint).toBe(NIGHTLY_PI_ENDPOINT);
-      expect(piAllowedHostsForRoute(route)).toEqual(["opencode.ai"]);
+    const route = resolveEvalPiRouteNamed(NIGHTLY_PI_ROUTE_NAME, deployment, { forge: "github" });
+    expect(route).toMatchObject({
+      name: "pi-go-flash",
+      provider: "opencode-go",
+      model: "deepseek-v4.1-flash",
+      effort: "max",
+      endpoint: "https://opencode.ai/inference/go",
+      fundingPool: "go-pool",
+      payer: "go-subscription",
+      credentialRef: "env:OPENCODE_API_KEY",
+      sku: "standard",
+      scopes: ["public"],
+    });
+    expect(piAllowedHostsForRoute(route)).toEqual(["opencode.ai"]);
+    expect(() => resolveEvalPiRoute(deployment)).toThrow(/unnamed.*candidate|--pi-route/);
+    await withEnv({ FORGE: undefined }, () => {
+      expect(() => resolveEvalPiRouteNamed(NIGHTLY_PI_ROUTE_NAME, deployment)).toThrow(/FORGE=github/);
+    });
+  });
+
+  test("evil Go-lookalike and legacy zen endpoints fail closed for Flash", () => {
+    for (const endpoint of ["https://evil.example/inference/go", "https://opencode.ai/zen/go/v1"]) {
+      const catalog = {
+        [NIGHTLY_PI_ROUTE_NAME]: {
+          ...defaultNightlyPiCatalog()[NIGHTLY_PI_ROUTE_NAME],
+          endpoint,
+        },
+      } as unknown as PiProfileCatalog;
+      const deployment = { catalog, allowlist: [NIGHTLY_PI_ROUTE_NAME] };
+      expect(() => resolveEvalPiRouteNamed(NIGHTLY_PI_ROUTE_NAME, deployment, { forge: "github" })).toThrow(
+        /serves only|unknown endpoint/
+      );
     }
-  });
-
-  test("evil Go-lookalike endpoint still fails closed with unknown endpoint", () => {
-    const catalog = {
-      [NIGHTLY_PI_ROUTE_NAME]: {
-        ...defaultNightlyPiCatalog()[NIGHTLY_PI_ROUTE_NAME],
-        endpoint: "https://evil.example/inference/go",
-      },
-    } as unknown as PiProfileCatalog;
-    const deployment = { catalog, allowlist: [NIGHTLY_PI_ROUTE_NAME] };
-    expect(() => resolveEvalPiRoute(deployment)).toThrow(/unknown endpoint/);
-    expect(() => resolveEvalPiRouteNamed(NIGHTLY_PI_ROUTE_NAME, deployment)).toThrow(/unknown endpoint/);
-  });
-
-  test("legacy zen/go/v1 catalogs still resolve through the eval Pi route", () => {
-    const catalog = {
-      [NIGHTLY_PI_ROUTE_NAME]: {
-        ...defaultNightlyPiCatalog()[NIGHTLY_PI_ROUTE_NAME],
-        endpoint: "https://opencode.ai/zen/go/v1",
-      },
-    } as unknown as PiProfileCatalog;
-    const deployment = { catalog, allowlist: [NIGHTLY_PI_ROUTE_NAME] };
-    expect(resolveEvalPiRoute(deployment).endpoint).toBe("https://opencode.ai/zen/go/v1");
-    expect(resolveEvalPiRouteNamed(NIGHTLY_PI_ROUTE_NAME, deployment).endpoint).toBe("https://opencode.ai/zen/go/v1");
   });
 });
 
@@ -755,6 +1015,121 @@ describe("nightly eval gate roster", () => {
   test("nightly Pi profile labels the Go key env without resolving it", () => {
     expect(NIGHTLY_PI_PROFILE.credentialRef).toBe("env:OPENCODE_API_KEY");
     expect(defaultNightlyPiCatalog()[NIGHTLY_PI_ROUTE_NAME].credentialRef).toBe("env:OPENCODE_API_KEY");
+  });
+
+  test("both tested candidate images run named pi-go-flash with FORGE=github and a singleton catalog", async () => {
+    const yaml = await readFile(join(repoRoot, ".github", "workflows", "jumi-nightly-release.yml"), "utf8");
+    expect(yaml).not.toContain("pi-contributor");
+    expect(yaml).not.toContain("muse-spark-1.3-contributor");
+    const start = yaml.indexOf("- name: Run Pi evals in the tested images and decide");
+    const next = yaml.indexOf("\n      - name: ", start + 1);
+    const step = next < 0 ? yaml.slice(start) : yaml.slice(start, next);
+    expect(step).toContain("JUMI_PI_ALLOWED_ROUTES: pi-go-flash");
+    expect(step).toContain('bun src/nightly_release.ts pi-catalog > "${NIGHTLY_DIR}/pi-profiles.json"');
+    expect(step.match(/-e JUMI_PI_ALLOWED_ROUTES\b/g) ?? []).toHaveLength(2);
+    expect(step.match(/-e FORGE=github\b/g) ?? []).toHaveLength(2);
+    expect(step.match(/--pi-route pi-go-flash\b/g) ?? []).toHaveLength(2);
+    expect(step).toContain('"${WORKER_IMAGE}@${{ steps.gate.outputs.worker-digest }}"');
+    expect(step).toContain('"${REVIEWER_IMAGE}@${{ steps.gate.outputs.reviewer-digest }}"');
+    expect(step).toContain(
+      'bun src/worker_eval.ts --out /nightly/worker --harness pi --pi-route pi-go-flash --trials 3 --timeout-ms 120000 --budget-usd "$0" --spend-file "$1"'
+    );
+    expect(step).toContain(
+      'bun src/review_eval.ts --out /nightly/review --harness pi --pi-route pi-go-flash --trials 3 --timeout-ms 120000 --budget-usd "$0" --spend-file "$1"'
+    );
+    expect(step).toContain('--worker-exit "${WORKER_EXIT}"');
+    expect(step).toContain('--review-exit "${REVIEW_EXIT}"');
+    expect(yaml).toContain(
+      "if: steps.eval.outputs.outcome == 'pass' || (steps.override.outputs.skipped == 'true' && steps.gate.outputs.decision == 'eval')"
+    );
+  });
+
+  test("nightly catalog records route, model, effort and explicit zero allowance on both evals offline", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "nightly-pi-eval-"));
+    try {
+      const catalogPath = join(dir, "pi-profiles.json");
+      await writeFile(catalogPath, JSON.stringify(defaultNightlyPiCatalog()));
+      await withEnv(
+        {
+          JUMI_PI_PROFILES_FILE: catalogPath,
+          JUMI_PI_ALLOWED_ROUTES: NIGHTLY_PI_ROUTE_NAME,
+          FORGE: "github",
+          OPENCODE_API_KEY: "offline-test-key",
+        },
+        async () => {
+          const workerFixture = await loadWorkerEvalFixture("done-while-ci-pending");
+          const workerRecord = await runWorkerEvalCase({
+            fixture: workerFixture,
+            runner: { ...LEGACY_RUNNER },
+            trial: 1,
+            workdirRoot: join(dir, "work"),
+            homeRoot: join(dir, "home"),
+            tmpRoot: join(dir, "tmp"),
+            harness: "pi",
+            piRouteName: NIGHTLY_PI_ROUTE_NAME,
+            piInvoke: async ({ workdir, store }) => {
+              await writeFile(join(workdir, "sum.js"), "export function sum(a, b) {\n  return a + b;\n}\n");
+              const res = store.setPrBody({ markdown: "Adds sum helper.\n\nFixes #1", remaining: [] });
+              if (!res.ok) throw new Error(res.error);
+              return { usage: { inputTokens: 2, outputTokens: 4 }, allowanceUsd: 0 };
+            },
+          });
+          expect(workerRecord.verdict).toBe("pass");
+          expect(workerRecord.route).toBe(NIGHTLY_PI_ROUTE_NAME);
+          expect(workerRecord.effectiveModel).toBe(NIGHTLY_PI_MODEL);
+          expect(workerRecord.effort).toBe(NIGHTLY_PI_EFFORT);
+          expect(workerRecord.spendUsd).toBe(0);
+          expect(workerRecord.spendSource).toBe("allowance");
+          const reviewFixture = await loadReviewEvalFixture("adult-boundary");
+          const reviewRecord = await runReviewEvalCase({
+            fixture: reviewFixture,
+            half: "defective",
+            runner: { ...LEGACY_RUNNER },
+            trial: 1,
+            workdirRoot: join(dir, "review-work"),
+            homeRoot: join(dir, "review-home"),
+            harness: "pi",
+            piRouteName: NIGHTLY_PI_ROUTE_NAME,
+            piInvoke: async ({ store }) => {
+              const added = store.addFinding({
+                path: "eligibility.js",
+                line: 2,
+                severity: "bug",
+                title: "Off-by-one: isAdult(18) is false",
+                body: "isAdult(18) returns false, want true: an 18-year-old counts as an adult.",
+              });
+              if (!added.ok) throw new Error(added.error);
+              const verdict = store.setVerdict({ state: "failure", reason: "blocking" });
+              if (!verdict.ok) throw new Error(verdict.error);
+              return { usage: { inputTokens: 2, outputTokens: 4 }, allowanceUsd: 0 };
+            },
+          });
+          expect(reviewRecord.verdict).toBe("pass");
+          expect(reviewRecord.route).toBe(NIGHTLY_PI_ROUTE_NAME);
+          expect(reviewRecord.effectiveModel).toBe(NIGHTLY_PI_MODEL);
+          expect(reviewRecord.effort).toBe(NIGHTLY_PI_EFFORT);
+          expect(reviewRecord.spendUsd).toBe(0);
+          expect(reviewRecord.spendSource).toBe("allowance");
+          const gateRecords = normalizeEvalRecords([workerRecord], [reviewRecord]);
+          expect(gateRecords[0]).toMatchObject({
+            route: NIGHTLY_PI_ROUTE_NAME,
+            model: NIGHTLY_PI_MODEL,
+            effort: NIGHTLY_PI_EFFORT,
+            spendUsd: 0,
+            spendSource: "allowance",
+          });
+          expect(gateRecords[1]).toMatchObject({
+            route: NIGHTLY_PI_ROUTE_NAME,
+            model: NIGHTLY_PI_MODEL,
+            effort: NIGHTLY_PI_EFFORT,
+            spendUsd: 0,
+            spendSource: "allowance",
+          });
+        }
+      );
+    } finally {
+      await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+    }
   });
 
   test("the eval step delivers the Go key as OPENCODE_API_KEY and fails fast when empty", async () => {
