@@ -78,73 +78,10 @@ interface RouterRecoveryState {
 }
 
 const routerStates = new WeakMap<object, RouterRecoveryState>();
-const pendingRetire = new WeakMap<object, Set<string>>();
-const holdBackoffUntil = new WeakMap<object, Map<string, number>>();
-const pendingDefer = new WeakMap<object, Map<string, number>>();
 
 function routerKey(store: object): object {
   const sql = (store as { sql?: unknown }).sql;
   return sql && typeof sql === "object" ? (sql as object) : store;
-}
-
-function pendingRetireFor(store: object): Set<string> {
-  const key = routerKey(store);
-  let set = pendingRetire.get(key);
-  if (!set) {
-    set = new Set();
-    pendingRetire.set(key, set);
-  }
-  return set;
-}
-
-function rememberHoldBackoff(store: object, holdKey: string, untilMs: number): void {
-  const key = routerKey(store);
-  let map = holdBackoffUntil.get(key);
-  if (!map) {
-    map = new Map();
-    holdBackoffUntil.set(key, map);
-  }
-  map.set(holdKey, untilMs);
-}
-
-function clearHoldBackoff(store: object, holdKey: string): void {
-  const key = routerKey(store);
-  holdBackoffUntil.get(key)?.delete(holdKey);
-  pendingDefer.get(key)?.delete(holdKey);
-}
-
-function holdBackoff(store: object, holdKey: string): number {
-  return holdBackoffUntil.get(routerKey(store))?.get(holdKey) ?? 0;
-}
-
-function rememberPendingDefer(store: object, holdKey: string, dueMs: number): void {
-  const key = routerKey(store);
-  let map = pendingDefer.get(key);
-  if (!map) {
-    map = new Map();
-    pendingDefer.set(key, map);
-  }
-  map.set(holdKey, dueMs);
-}
-
-function pendingDeferDue(store: object, holdKey: string): number | undefined {
-  return pendingDefer.get(routerKey(store))?.get(holdKey);
-}
-
-/** Fresh admission supersedes any prior retire, deferral or write backoff for the key. */
-export function resetFollowUpHoldRecoveryState(store: object, holdKey: string): void {
-  const key = routerKey(store);
-  pendingRetire.get(key)?.delete(holdKey);
-  holdBackoffUntil.get(key)?.delete(holdKey);
-  pendingDefer.get(key)?.delete(holdKey);
-}
-
-function activeBackoffKeys(store: object, nowMs: number): string[] {
-  const map = holdBackoffUntil.get(routerKey(store));
-  if (!map) return [];
-  const keys: string[] = [];
-  for (const [key, until] of map) if (until > nowMs) keys.push(key);
-  return keys;
 }
 
 function emptySummary(): FollowUpCiHoldRecoverySummary {
@@ -233,12 +170,6 @@ async function releaseOne(
     nowMs,
   });
   if (result.status === "released") {
-    pendingRetireFor(opts.holdStore).delete(hold.jobKey);
-    if (result.holdDeleted) {
-      clearHoldBackoff(opts.holdStore, hold.jobKey);
-    } else {
-      rememberHoldBackoff(opts.holdStore, hold.jobKey, followUpHoldWriteRetryDueMs(nowMs));
-    }
     opts.logger(`followup-ci-hold release ${hold.jobKey} delivery=${delivery} (${reason})`);
     if (result.queued || result.holdDeleted) {
       await clearSitBestEffort(opts.sits, hold.owner, hold.repo, hold.issueNumber, opts.logger);
@@ -246,11 +177,9 @@ async function releaseOne(
     return "released";
   }
   if (result.status === "waiting") {
-    rememberHoldBackoff(opts.holdStore, hold.jobKey, followUpHoldWriteRetryDueMs(nowMs));
     opts.logger(`followup-ci-hold retain ${hold.jobKey} (release deferred: ${result.reason ?? "hold retained"})`);
     return "rearmed";
   }
-  rememberHoldBackoff(opts.holdStore, hold.jobKey, followUpHoldWriteRetryDueMs(nowMs));
   opts.logger(
     `followup-ci-hold release failed for ${hold.jobKey}: ${result.reason ?? "neither hold nor wake durable"}`
   );
@@ -267,15 +196,7 @@ async function retainHold(
   const due = nextFollowUpHoldDueMs(hold.firstSeenMs, hold.waitUntilMs, nowMs);
   const written = await writeHoldDueMs(store, hold, due, logger);
   logger(`followup-ci-hold retain ${hold.jobKey} (${reason}) due=${new Date(due).toISOString()}`);
-  if (written === "gone") {
-    clearHoldBackoff(store, hold.jobKey);
-    return "none";
-  }
-  if (written === "retained" || written === "unknown") {
-    rememberPendingDefer(store, hold.jobKey, due);
-    rememberHoldBackoff(store, hold.jobKey, followUpHoldWriteRetryDueMs(nowMs));
-  }
-  return "rearmed";
+  return written === "gone" ? "none" : "rearmed";
 }
 
 async function retireHold(
@@ -288,13 +209,9 @@ async function retireHold(
   const state = await retireHoldDurably(store, hold, nowMs, logger);
   logger(`followup-ci-hold drop ${hold.jobKey} (${reason})`);
   if (state === "deleted") {
-    pendingRetireFor(store).delete(hold.jobKey);
-    clearHoldBackoff(store, hold.jobKey);
     await clearSitBestEffort(opts.sits, hold.owner, hold.repo, hold.issueNumber, logger);
     return "dropped";
   }
-  pendingRetireFor(store).add(hold.jobKey);
-  rememberHoldBackoff(store, hold.jobKey, followUpHoldWriteRetryDueMs(nowMs));
   return "rearmed";
 }
 
@@ -339,29 +256,14 @@ async function processDueHold(
 ): Promise<RecoveryOutcome> {
   const store = opts.holdStore;
   const logger = opts.logger;
-  if (hold.delivery === FOLLOWUP_CI_HOLD_RETIRE_MARKER || pendingRetireFor(store).has(hold.jobKey)) {
+  if (hold.delivery === FOLLOWUP_CI_HOLD_RETIRE_MARKER) {
     const deleted = await deleteHoldDurably(store, hold, logger);
     if (deleted === "deleted") {
-      pendingRetireFor(store).delete(hold.jobKey);
-      clearHoldBackoff(store, hold.jobKey);
       await clearSitBestEffort(opts.sits, hold.owner, hold.repo, hold.issueNumber, logger);
       return "dropped";
     }
     await writeHoldDueMs(store, hold, followUpHoldWriteRetryDueMs(nowMs), logger);
-    rememberHoldBackoff(store, hold.jobKey, followUpHoldWriteRetryDueMs(nowMs));
     return "rearmed";
-  }
-
-  const deferredDue = pendingDeferDue(store, hold.jobKey);
-  if (deferredDue !== undefined) {
-    const written = await writeHoldDueMs(store, hold, deferredDue, logger);
-    if (written === "done" || written === "gone") {
-      clearHoldBackoff(store, hold.jobKey);
-    } else {
-      rememberHoldBackoff(store, hold.jobKey, followUpHoldWriteRetryDueMs(nowMs));
-    }
-    logger(`followup-ci-hold defer retry ${hold.jobKey} state=${written}`);
-    return written === "gone" ? "none" : "rearmed";
   }
 
   // A previous release may already be durable while its hold delete failed.
@@ -379,17 +281,14 @@ async function processDueHold(
     if (state === "job" || state === "cause") {
       const deleted = await deleteHoldDurably(store, hold, logger);
       if (deleted === "deleted") {
-        pendingRetireFor(store).delete(hold.jobKey);
-        clearHoldBackoff(store, hold.jobKey);
         await clearSitBestEffort(opts.sits, hold.owner, hold.repo, hold.issueNumber, logger);
         logger(`followup-ci-hold consume durable release ${hold.jobKey}`);
         return "none";
       }
       await writeHoldDueMs(store, hold, followUpHoldWriteRetryDueMs(nowMs), logger);
-      rememberHoldBackoff(store, hold.jobKey, followUpHoldWriteRetryDueMs(nowMs));
       return "rearmed";
     }
-    if (state === "unknown") {
+    if (state === "unknown" || state === "unavailable") {
       return retainHold(store, hold, nowMs, logger, "release durability unreadable");
     }
   }
@@ -482,19 +381,13 @@ async function runRecovery(
   const logger = opts.logger;
   let holds: FollowUpCiHoldRow[];
   try {
-    holds = await listFollowUpCiHolds(opts.holdStore, {
-      dueBeforeMs: nowMs,
-      limit: opts.limit ?? 20,
-      excludeJobKeys: activeBackoffKeys(opts.holdStore, nowMs),
-    });
+    holds = await listFollowUpCiHolds(opts.holdStore, { dueBeforeMs: nowMs, limit: opts.limit ?? 20 });
   } catch (err) {
     logger(`followup-ci-hold recovery list failed: ${errorMessage(err)}`);
     return emptySummary();
   }
   if (holds.length === 0) return emptySummary();
   state.lastStartedMs = nowMs;
-  holds = holds.filter((hold) => holdBackoff(opts.holdStore, hold.jobKey) <= nowMs);
-  if (holds.length === 0) return emptySummary();
   const workerHarness = await workerHarnessForWake({
     workerHarnessMode: opts.workerHarnessMode,
     resolveWorkerHarness: opts.resolveWorkerHarness,

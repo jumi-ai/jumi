@@ -352,7 +352,7 @@ export async function releaseHoldDurably(opts: {
   if (first === "job" || first === "cause") {
     return consume(false, first === "cause" ? true : undefined);
   }
-  if (first === "unknown") {
+  if (first === "unknown" || first === "unavailable") {
     return defer("release durability unreadable");
   }
 
@@ -379,9 +379,6 @@ export async function releaseHoldDurably(opts: {
       result?.queued ?? confirmed === "job",
       result?.deferred ?? (confirmed === "cause" ? true : undefined)
     );
-  }
-  if (confirmed === "unavailable" && result && (result.queued || result.deferred || result.key)) {
-    return consume(result.queued, result.deferred);
   }
   logger(`followup-ci-hold release ${jobKey} not confirmed after enqueue (state=${confirmed})`);
   const deferred = await defer(`release not confirmed (${confirmed})`);

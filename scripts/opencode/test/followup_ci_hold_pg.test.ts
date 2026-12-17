@@ -573,15 +573,9 @@ describePg("follow-up CI hold against real postgres with a fake Kubernetes API",
     expect(await findFollowUpCiHold(secondHoldStore, key)).toBeUndefined();
   }, 30000);
 
-  test("failed release/defer writes back off instead of retrying every tick", async () => {
-    let failWrites = true;
-    const holdStore = {
-      sql: hookedSql(sql, (query) => {
-        if (!failWrites) return "pass";
-        const q = query.trim();
-        return /followup_ci_holds/i.test(q) && /(WHERE job_key = \$1|SET wait_until_ms)/i.test(q) ? "throw" : "pass";
-      }),
-    };
+  test("failed release writes persist backoff instead of retrying every tick", async () => {
+    let failQueue = true;
+    const holdStore = { sql };
     const key = followUpHoldKey("o", "r", 100, HEAD);
     await insertFollowUpCiHoldIfMissing(holdStore, {
       jobKey: key,
@@ -604,10 +598,16 @@ describePg("follow-up CI hold against real postgres with a fake Kubernetes API",
         return base.getPR();
       },
     };
-    const queue = { enqueue: async () => ({ key: "k", queued: true }) };
+    const queue = {
+      enqueue: async (job: IssueJob) => {
+        if (failQueue) throw new Error("ledger blip");
+        return store.enqueueIssue(job);
+      },
+    };
     const first = await recoverFollowUpCiHolds(followUpRecoveryOpts(holdStore, api, queue, NOW));
-    expect(first).toEqual({ checked: 1, released: 0, rearmed: 0, dropped: 0 });
+    expect(first).toEqual({ checked: 1, released: 0, rearmed: 1, dropped: 0 });
     expect(prReads).toBe(1);
+    expect((await findFollowUpCiHold(holdStore, key))?.waitUntilMs).toBe(NOW + FOLLOWUP_CI_HOLD_INITIAL_DELAY_MS);
 
     const duplicate = await recoverFollowUpCiHolds(followUpRecoveryOpts(holdStore, api, queue, NOW));
     expect(duplicate).toEqual({ checked: 0, released: 0, rearmed: 0, dropped: 0 });
@@ -617,15 +617,16 @@ describePg("follow-up CI hold against real postgres with a fake Kubernetes API",
     expect(backedOff).toEqual({ checked: 0, released: 0, rearmed: 0, dropped: 0 });
     expect(prReads).toBe(1);
 
+    failQueue = false;
     const retried = await recoverFollowUpCiHolds(
       followUpRecoveryOpts(holdStore, api, queue, NOW + FOLLOWUP_CI_HOLD_INITIAL_DELAY_MS)
     );
-    expect(retried).toEqual({ checked: 1, released: 0, rearmed: 0, dropped: 0 });
+    expect(retried).toEqual({ checked: 1, released: 1, rearmed: 0, dropped: 0 });
     expect(prReads).toBe(2);
-    failWrites = false;
+    expect(await findFollowUpCiHold(holdStore, key)).toBeUndefined();
   }, 30000);
 
-  test("ambiguous committed hold claim with a numeric workflow_job id keeps one hold-keyed wake", async () => {
+  test("ambiguous committed hold claim retains the hold for its next due check", async () => {
     const key = followUpHoldKey("o", "r", 100, HEAD);
     let failClaim = true;
     const holdStore = {
@@ -673,29 +674,24 @@ describePg("follow-up CI hold against real postgres with a fake Kubernetes API",
         firstSeenMs: NOW,
       }),
     } as never);
-    expect(response.status).toBe(202);
-    expect(await response.json()).toMatchObject({ queued: true, key });
-    expect(jobs).toHaveLength(1);
-    expect(jobs[0]?.trigger?.workflowJobId).toBeUndefined();
+    expect(response.status).toBe(503);
+    expect(jobs).toHaveLength(0);
 
     failClaim = false;
     expect((await findFollowUpCiHold(holdStore, key))?.delivery).toBe("followup-ambiguous");
     const recovered = await recoverFollowUpCiHolds(
       followUpRecoveryOpts(holdStore, greenHoldApi(), queue, NOW + FOLLOWUP_CI_HOLD_INITIAL_DELAY_MS)
     );
-    expect(recovered).toEqual({ checked: 1, released: 0, rearmed: 0, dropped: 0 });
+    expect(recovered).toEqual({ checked: 1, released: 1, rearmed: 0, dropped: 0 });
+    expect(jobs).toHaveLength(1);
+    expect(jobs[0]?.trigger?.workflowJobId).toBeUndefined();
     expect(await store.listInflight(10)).toHaveLength(1);
     expect((await store.listInflight(10))[0]?.jobKey).toBe(key);
     expect(await findFollowUpCiHold(holdStore, key)).toBeUndefined();
   }, 30000);
 
-  test("backed-off due holds do not starve newer due holds", async () => {
-    const holdStore = {
-      sql: hookedSql(sql, (query) => {
-        const q = query.trim();
-        return /followup_ci_holds/i.test(q) && /(WHERE job_key = \$1|SET wait_until_ms)/i.test(q) ? "throw" : "pass";
-      }),
-    };
+  test("persisted next-due backoff selects newer due holds before the limit", async () => {
+    const holdStore = { sql };
     for (let i = 0; i < 20; i++) {
       await insertFollowUpCiHoldIfMissing(holdStore, {
         jobKey: followUpHoldKey("o", "r", 100 + i, HEAD),
@@ -722,7 +718,7 @@ describePg("follow-up CI hold against real postgres with a fake Kubernetes API",
       firstSeenMs: NOW + 1,
       waitUntilMs: NOW + 1,
     });
-    const base = greenHoldApi();
+    const base = holdApi();
     let prReads = 0;
     const api = {
       ...base,
@@ -733,11 +729,14 @@ describePg("follow-up CI hold against real postgres with a fake Kubernetes API",
     };
     const queue = { enqueue: async () => ({ key: "k", queued: true }) };
     const first = await recoverFollowUpCiHolds(followUpRecoveryOpts(holdStore, api, queue, NOW));
-    expect(first).toEqual({ checked: 20, released: 0, rearmed: 0, dropped: 0 });
+    expect(first).toEqual({ checked: 20, released: 0, rearmed: 20, dropped: 0 });
     expect(prReads).toBe(20);
+    expect((await findFollowUpCiHold(holdStore, followUpHoldKey("o", "r", 100, HEAD)))?.waitUntilMs).toBe(
+      NOW + FOLLOWUP_CI_HOLD_INITIAL_DELAY_MS
+    );
 
     const second = await recoverFollowUpCiHolds(followUpRecoveryOpts(holdStore, api, queue, NOW + 60_000));
-    expect(second).toEqual({ checked: 1, released: 0, rearmed: 0, dropped: 0 });
+    expect(second).toEqual({ checked: 1, released: 0, rearmed: 1, dropped: 0 });
     expect(prReads).toBe(21);
   }, 30000);
 });

@@ -218,16 +218,14 @@ export async function deleteFollowUpCiHold(store: HoldStore, holdKey: string): P
 /** Select holds, optionally only those due by `dueBeforeMs`, oldest due first. */
 export async function listFollowUpCiHolds(
   store: HoldStore,
-  opts?: { dueBeforeMs?: number; limit?: number; excludeJobKeys?: readonly string[] }
+  opts?: { dueBeforeMs?: number; limit?: number }
 ): Promise<FollowUpCiHoldRow[]> {
   const sql = holdSqlFor(store);
   const dueBeforeMs = opts?.dueBeforeMs;
   const limit = Math.max(1, Math.min(500, Math.trunc(opts?.limit ?? 200)));
-  const excluded = opts?.excludeJobKeys ?? [];
   if (!sql) {
     let rows = [...memoryMapFor(store as object).values()];
     if (dueBeforeMs !== undefined) rows = rows.filter((row) => row.waitUntilMs <= dueBeforeMs);
-    if (excluded.length) rows = rows.filter((row) => !excluded.includes(row.jobKey));
     return rows
       .sort((a, b) =>
         dueBeforeMs !== undefined
@@ -238,14 +236,11 @@ export async function listFollowUpCiHolds(
       .map((row) => ({ ...row }));
   }
   await ensureHoldTable(sql);
-  const due = dueBeforeMs !== undefined;
-  const where = due ? "WHERE wait_until_ms <= $1::bigint" : "";
-  const marks = excluded.map((_, i) => "$" + ((due ? 3 : 2) + i)).join(",");
-  const notIn = excluded.length ? `${where ? " AND" : "WHERE"} job_key NOT IN (${marks})` : "";
-  const order = due ? "wait_until_ms ASC, first_seen_ms ASC, job_key ASC" : "first_seen_ms ASC, job_key ASC";
   const rows = (await sql.unsafe(
-    `SELECT job_key, owner, repo, pr_number, issue_number, head_sha, delivery, generation, first_seen_ms, wait_until_ms FROM followup_ci_holds ${where}${notIn} ORDER BY ${order} LIMIT ${due ? "$2" : "$1"}`,
-    due ? [dueBeforeMs, limit, ...excluded] : [limit, ...excluded]
+    dueBeforeMs !== undefined
+      ? `SELECT job_key, owner, repo, pr_number, issue_number, head_sha, delivery, generation, first_seen_ms, wait_until_ms FROM followup_ci_holds WHERE wait_until_ms <= $1::bigint ORDER BY wait_until_ms ASC, first_seen_ms ASC, job_key ASC LIMIT $2`
+      : `SELECT job_key, owner, repo, pr_number, issue_number, head_sha, delivery, generation, first_seen_ms, wait_until_ms FROM followup_ci_holds ORDER BY first_seen_ms ASC, job_key ASC LIMIT $1`,
+    dueBeforeMs !== undefined ? [dueBeforeMs, limit] : [limit]
   )) as Array<Record<string, unknown>>;
   return rows.map((row) => ({
     jobKey: String(row.job_key),
@@ -407,7 +402,7 @@ export async function decideFollowUpCiHold(opts: {
         job: job as never,
         botUsername: opts.botUsername,
         home: opts.home,
-        defaultBranch: opts.defaultBranch ?? opts.pr.base.ref,
+        defaultBranch: opts.defaultBranch ?? "",
         deployment: { maxFollowupRounds: 3, maxConflictRounds: 3 },
         skipLatches: skipLatches as never,
       },

@@ -10,6 +10,7 @@ import {
 import { enqueueWorkflowFollowUpsWithHold, recoverFollowUpCiHolds } from "../src/followup_ci_hold_router.ts";
 import { FOLLOWUP_CI_HOLD_INITIAL_DELAY_MS } from "../src/followup_ci_hold_schedule.ts";
 import { githubWebhookPolicy } from "../src/github_webhook.ts";
+import { MemoryReviewJobStore } from "../src/review_jobs.ts";
 import { QueueUnavailableError } from "../src/sql_client.ts";
 import type { IssueJob } from "../src/types.ts";
 import {
@@ -306,15 +307,15 @@ describe("worker harness selection", () => {
       // Legacy worker template wins over a pi router fallback: ordinary release.
       await writeFile(templatePath, JSON.stringify(legacyTemplate()), "utf8");
       await withEnv({ [WORKER_JOB_TEMPLATE_FILE_ENV]: templatePath }, async () => {
-        const holdStore: Record<string, unknown> = {};
+        const holdStore = new MemoryReviewJobStore();
         const holdKey = await seedHold(holdStore);
         const enqueued: IssueJob[] = [];
         const summary = await recoverFollowUpCiHolds({
-          holdStore: holdStore as object,
+          holdStore,
           workerQueue: {
             enqueue: (job: IssueJob) => {
               enqueued.push(job);
-              return { key: "k", queued: true };
+              return holdStore.enqueueIssue(job);
             },
           },
           api: liveApi() as never,

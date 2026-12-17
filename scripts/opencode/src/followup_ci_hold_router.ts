@@ -14,7 +14,6 @@ import {
   insertFollowUpCiHoldIfMissing,
 } from "./followup_ci_hold.ts";
 import { readHoldLatchGeneration } from "./followup_ci_hold_eligibility.ts";
-import { resetFollowUpHoldRecoveryState } from "./followup_ci_hold_recovery.ts";
 import { type HoldWorkerEnqueue, releaseHoldDurably } from "./followup_ci_hold_release.ts";
 import { clearSitBestEffort, type RouterSitStore, rememberSitBestEffort } from "./router_sits.ts";
 import { isQueueUnavailable } from "./sql_client.ts";
@@ -96,14 +95,11 @@ type HoldRouterOpts = {
 async function admitOrdinary(
   opts: HoldRouterOpts,
   partial: Omit<IssueJob, "delivery" | "receivedAt">,
-  label: string,
-  holdShaped = false
+  label: string
 ): Promise<
   { ok: true; result: { key: string; queued: boolean; deferred?: boolean } } | { ok: false; response: Response }
 > {
-  const job: IssueJob = holdShaped
-    ? holdJobFor(partial, opts.followupDelivery, opts.receivedAt)
-    : { ...partial, delivery: opts.followupDelivery, receivedAt: opts.receivedAt };
+  const job: IssueJob = { ...partial, delivery: opts.followupDelivery, receivedAt: opts.receivedAt };
   try {
     const result = await opts.workerQueue.enqueue(job);
     opts.logger(label);
@@ -367,57 +363,31 @@ export async function enqueueWorkflowFollowUpsWithHold(opts: HoldRouterOpts): Pr
     let inserted: boolean;
     try {
       inserted = await insertFollowUpCiHoldIfMissing(opts.holdStore, holdRow, true);
-      resetFollowUpHoldRecoveryState(opts.holdStore, holdKey);
     } catch (err) {
       logger(
-        `followup-ci-hold fallback admission for ${partial.owner}/${partial.repo}#${prNumber}: hold write failed keeps today's behavior: ${errorMessage(err)}`
+        `followup-ci-hold hold write failed for ${partial.owner}/${partial.repo}#${prNumber}: ${errorMessage(err)}`
       );
+      let durable: Awaited<ReturnType<typeof findFollowUpCiHold>>;
       try {
-        const durable = await findFollowUpCiHold(opts.holdStore, holdKey);
-        if (durable) {
-          const matches =
-            durable.generation === holdRow.generation &&
-            durable.delivery === holdRow.delivery &&
-            durable.issueNumber === holdRow.issueNumber &&
-            durable.firstSeenMs === holdRow.firstSeenMs &&
-            durable.waitUntilMs === holdRow.waitUntilMs;
-          let current = matches;
-          if (matches) {
-            resetFollowUpHoldRecoveryState(opts.holdStore, holdKey);
-          } else {
-            try {
-              await insertFollowUpCiHoldIfMissing(opts.holdStore, holdRow, true);
-              resetFollowUpHoldRecoveryState(opts.holdStore, holdKey);
-              current = true;
-            } catch (refreshErr) {
-              logger(`followup-ci-hold claim refresh failed for ${holdKey}: ${errorMessage(refreshErr)}`);
-            }
-          }
-          if (current) {
-            logger(
-              `followup-ci-hold wait ${holdKey} delivery=${opts.followupDelivery} until=${new Date(holdRow.waitUntilMs).toISOString()} (claim committed)`
-            );
-            await rememberSitBestEffort(
-              opts.sits,
-              partial.owner,
-              partial.repo,
-              partial.issueNumber,
-              "repo-mutex",
-              logger
-            );
-            heldKeys.add(holdKey);
-            results.push({ key: holdKey, queued: false });
-            continue;
-          }
-        }
+        durable = await findFollowUpCiHold(opts.holdStore, holdKey);
       } catch (rereadErr) {
         logger(`followup-ci-hold claim reread failed for ${holdKey}: ${errorMessage(rereadErr)}`);
+        if (isQueueUnavailable(rereadErr)) return json(503, { error: "queue unavailable" });
+        return json(503, { error: "hold write failed" });
+      }
+      if (durable) {
+        logger(
+          `followup-ci-hold wait ${holdKey} delivery=${opts.followupDelivery} until=${new Date(durable.waitUntilMs).toISOString()} (claim committed)`
+        );
+        await rememberSitBestEffort(opts.sits, partial.owner, partial.repo, partial.issueNumber, "repo-mutex", logger);
+        heldKeys.add(holdKey);
+        results.push({ key: holdKey, queued: false });
+        continue;
       }
       const admitted = await admitOrdinary(
         opts,
         partial,
-        `followup-ci-hold fallback admission for ${partial.owner}/${partial.repo}#${prNumber}`,
-        true
+        `followup-ci-hold fallback admission for ${partial.owner}/${partial.repo}#${prNumber}: hold write failed keeps today's behavior: ${errorMessage(err)}`
       );
       if (!admitted.ok) return admitted.response;
       results.push(admitted.result);

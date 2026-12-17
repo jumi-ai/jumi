@@ -11,6 +11,7 @@ import {
 import { FOLLOWUP_CI_HOLD_RETIRE_MARKER } from "../src/followup_ci_hold_release.ts";
 import { enqueueWorkflowFollowUpsWithHold, recoverFollowUpCiHolds } from "../src/followup_ci_hold_router.ts";
 import { FOLLOWUP_CI_HOLD_INITIAL_DELAY_MS, FOLLOWUP_CI_HOLD_MAX_DELAY_MS } from "../src/followup_ci_hold_schedule.ts";
+import { MemoryReviewJobStore } from "../src/review_jobs.ts";
 import { MemorySkipLatchStore } from "../src/skip_latches.ts";
 import type { IssueJob } from "../src/types.ts";
 
@@ -56,7 +57,7 @@ function openPr(owner: string, repo: string, prNumber: number) {
 
 describe("ordinary follow-up CI hold", () => {
   test("pending sibling holds with no worker enqueue while settled sibling releases one evaluation", async () => {
-    const holdStore: Record<string, unknown> = {};
+    const holdStore = new MemoryReviewJobStore();
     const enqueued: IssueJob[] = [];
     const logs: string[] = [];
     const logger = (message: string) => {
@@ -70,7 +71,7 @@ describe("ordinary follow-up CI hold", () => {
     const workerQueue = {
       enqueue: (job: IssueJob) => {
         enqueued.push(job);
-        return { key: `ledger:${job.owner}/${job.repo}#${job.issueNumber}:${job.headSha}`, queued: true };
+        return holdStore.enqueueIssue(job);
       },
     };
     const holdKey = followUpHoldKey("o", "r", 100, HEAD);
@@ -103,6 +104,7 @@ describe("ordinary follow-up CI hold", () => {
       receivedAt: new Date(NOW).toISOString(),
       nowMs: NOW,
       decideHold: decideHold as never,
+      sleep: async () => {},
     };
 
     // First sibling: pending CI, no feedback -> durable wait, no worker slot.
@@ -145,6 +147,8 @@ describe("ordinary follow-up CI hold", () => {
       sql: {
         unsafe: async (query: string) => {
           if (/SELECT generation FROM issue_skip_latches/i.test(query)) return [];
+          if (/SELECT .* FROM followup_ci_holds/i.test(query)) return [];
+          if (/CREATE TABLE IF NOT EXISTS followup_ci_holds/i.test(query)) return [];
           throw new Error("connection reset");
         },
       },
@@ -275,34 +279,6 @@ describe("ordinary follow-up CI hold", () => {
     expect(await insertFollowUpCiHoldIfMissing(memory as object, hold)).toBe(true);
     expect(await insertFollowUpCiHoldIfMissing(memory as object, hold)).toBe(false);
     expect(await findFollowUpCiHold(memory as object, hold.jobKey)).toMatchObject({ headSha: HEAD });
-  });
-
-  test("list excludes backed-off keys before applying the batch limit", async () => {
-    const store: Record<string, unknown> = {};
-    const keys: string[] = [];
-    for (let i = 0; i < 3; i++) {
-      const key = followUpHoldKey("o", "r", 100 + i, HEAD);
-      keys.push(key);
-      await insertFollowUpCiHoldIfMissing(store as object, {
-        jobKey: key,
-        owner: "o",
-        repo: "r",
-        prNumber: 100 + i,
-        issueNumber: 12,
-        headSha: HEAD,
-        delivery: `d-${i}`,
-        generation: 0,
-        firstSeenMs: NOW + i,
-        waitUntilMs: NOW + i,
-      });
-    }
-    const excluded = keys.slice(0, 2);
-    const rows = await listFollowUpCiHolds(store as object, {
-      dueBeforeMs: NOW + 10,
-      limit: 1,
-      excludeJobKeys: excluded,
-    });
-    expect(rows.map((row) => row.jobKey)).toEqual([keys[2]]);
   });
 });
 
@@ -435,7 +411,7 @@ describe("ordinary follow-up CI hold live predicate", () => {
   }, 15000);
 
   test("router with the live predicate holds one wake with zero enqueues then releases on settlement", async () => {
-    const holdStore: Record<string, unknown> = {};
+    const holdStore = new MemoryReviewJobStore();
     const enqueued: IssueJob[] = [];
     const logs: string[] = [];
     const state: { ci: "pending" | "success"; feedback: boolean } = { ci: "pending", feedback: false };
@@ -443,7 +419,7 @@ describe("ordinary follow-up CI hold live predicate", () => {
     const workerQueue = {
       enqueue: (job: IssueJob) => {
         enqueued.push(job);
-        return { key: `ledger:${job.owner}/${job.repo}#${job.issueNumber}:${job.headSha}`, queued: true };
+        return holdStore.enqueueIssue(job);
       },
     };
     const base = {
@@ -496,9 +472,9 @@ describe("ordinary follow-up CI hold live predicate", () => {
   }, 15000);
 
   test("recovery tick releases a held head on settlement without a new delivery", async () => {
-    const holdStore: Record<string, unknown> = {};
+    const holdStore = new MemoryReviewJobStore();
     const holdKey = followUpHoldKey("o", "r", 100, HEAD);
-    await insertFollowUpCiHoldIfMissing(holdStore as object, {
+    await insertFollowUpCiHoldIfMissing(holdStore, {
       jobKey: holdKey,
       owner: "o",
       repo: "r",
@@ -513,11 +489,11 @@ describe("ordinary follow-up CI hold live predicate", () => {
     const enqueued: IssueJob[] = [];
     const logs: string[] = [];
     const summary = await recoverFollowUpCiHolds({
-      holdStore: holdStore as object,
+      holdStore,
       workerQueue: {
         enqueue: (job: IssueJob) => {
           enqueued.push(job);
-          return { key: `ledger:${job.owner}/${job.repo}#${job.issueNumber}:${job.headSha}`, queued: true };
+          return holdStore.enqueueIssue(job);
         },
       },
       api: liveApi({ ci: "success", feedback: false }) as never,
