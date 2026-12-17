@@ -937,6 +937,62 @@ describe("pi review published disclosure", () => {
     });
   });
 
+  test("a located finding ending with a colon keeps the line only in the top-level verdict", async () => {
+    restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
+    await withTempDirs(["jumi-pi-disclosure-"], async (workdir) => {
+      const checkout = join(workdir!, "checkout");
+      const provenance = new MemoryProvenanceStore();
+      await seedKnown(provenance, "headsha", "alpha", "m1");
+      const api = reviewApi();
+      const result = await runPiReviewJob({
+        owner: "o",
+        repo: "r",
+        prNumber: 7,
+        headSha: "headsha",
+        config: reviewConfig(workdir!),
+        api: api as never,
+        deployment: deployment(true, ["route-a"]),
+        provenance,
+        forgeKind: "gitea",
+        persist: async () => undefined,
+        seams: {
+          sandboxAvailable: true,
+          workdirForReview: checkout,
+          sessionDepsFor: async () => {
+            const { runtime, model } = await makeLoopback([
+              {
+                tool: "jumi_add_finding",
+                args: { path: "src/demo.ts", line: 1, severity: "risk", title: "race", body: "retry race:" },
+              },
+              { tool: "jumi_set_verdict", args: { state: "failure", reason: "1 risk" } },
+            ]);
+            return { modelRuntime: runtime, model, allowedFetchHosts: ["127.0.0.1"] };
+          },
+        },
+      });
+      expect(result.status).toBe("posted");
+      const body = topLevelBody(api);
+      expect(body.split("\n").filter((line) => line === INDEPENDENT_REVIEW_FALLBACK_LINE)).toHaveLength(1);
+      expect(body.indexOf(INDEPENDENT_REVIEW_FALLBACK_LINE)).toBeLessThan(body.indexOf("<!-- jumi-check: failure"));
+      expect(body).toContain("src/demo.ts:1");
+      expect(body).toContain("🟡");
+      expect(body).toContain("pi:route-a");
+      const inlineBodies = api
+        .callsTo("createPullReview")
+        .flatMap((call) =>
+          ((call.args[3] as { comments?: Array<{ body?: string }> } | undefined)?.comments ?? []).map(
+            (comment) => comment.body ?? ""
+          )
+        );
+      expect(inlineBodies.length).toBeGreaterThan(0);
+      expect(inlineBodies.every((text) => !text.includes(INDEPENDENT_REVIEW_FALLBACK_LINE))).toBe(true);
+      expect(inlineBodies.some((text) => text.includes("retry race:"))).toBe(true);
+      const status = api.callsTo("createCommitStatus").at(-1)?.args[3] as { state?: string; description?: string };
+      expect(status?.state).toBe("failure");
+      expect(status?.description).toBe("1 risk");
+    });
+  });
+
   test("an ambiguous native write ends the fresh attempt without a sticky on either forge", async () => {
     restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
     for (const forgeKind of ["gitea", "github"] as const) {

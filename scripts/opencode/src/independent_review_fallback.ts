@@ -5,9 +5,14 @@ const CHECK_LINE_RE = /<!--\s*jumi-check:\s*(success|failure)(?:\s*;.*?)?\s*-->\
 
 const CHECK_TRAILER_RE = /^(\s*)<!--\s*jumi-check:\s*(success|failure)(?:\s*;\s*((?:(?!-->).)*?))?\s*-->\s*$/i;
 
+/** True when a line is the canonical standalone parent-owned disclosure line. */
+export function isIndependentFallbackLine(line: string): boolean {
+  return line === INDEPENDENT_REVIEW_FALLBACK_LINE;
+}
+
 /** True when the accepted markdown carries the canonical standalone disclosure line. */
 export function hasIndependentFallbackLine(markdown: string): boolean {
-  return markdown.split(/\r?\n/).some((line) => line === INDEPENDENT_REVIEW_FALLBACK_LINE);
+  return markdown.split(/\r?\n/).some(isIndependentFallbackLine);
 }
 
 /** Remove every parent-owned fallback disclosure line. The fallback line is

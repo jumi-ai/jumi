@@ -1,3 +1,4 @@
+import { isIndependentFallbackLine } from "./independent_review_fallback.ts";
 import type { CheckState } from "./ports.ts";
 import type { ReviewRecord } from "./review_verdict_store.ts";
 
@@ -264,6 +265,9 @@ function collectFindingBlocks(
     let inFence = /^\s*```/.test(stripQuoteMarkers(original));
     while (j < lines.length) {
       const nxt = lines[j];
+      // The parent-owned disclosure line is standalone: it must stay out of a
+      // finding ending with an introducing colon or an unclosed fence.
+      if (isIndependentFallbackLine(nxt)) break;
       if (isCheckTrailerLine(nxt)) break;
       if (keepNotes.some((k) => nxt.includes(k))) break;
       if (!inFence && isHeadingLine(nxt)) break;
