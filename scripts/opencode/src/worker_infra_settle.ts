@@ -11,9 +11,11 @@ import { resolveWorkerHeld } from "./exhausted_hold.ts";
 import { cancelIssueWork } from "./implement.ts";
 import { decideInfraRetry } from "./infra.ts";
 import {
+  piInfraAttempt,
   readRowForFailurePublish,
   requeueInfraAfterFailure,
   saveInfraFailureWithReconcile,
+  terminalInfraFailureResult,
 } from "./infra_reconcile.ts";
 import type { PiInfraRetryError } from "./pi_jobs.ts";
 import type { IssueApi } from "./ports.ts";
@@ -166,7 +168,7 @@ export async function settleWorkerInfraFailure(opts: WorkerInfraSettleOpts): Pro
       store,
       row,
       leasedBy,
-      result: { kind: "error", error: decision.reason, harnessMode: opts.config.harnessMode ?? "legacy" },
+      result: terminalInfraFailureResult(err, decision.reason, opts.config.harnessMode ?? "legacy"),
       failedRunner,
       role: "worker",
       logger,
@@ -185,8 +187,15 @@ export async function settleWorkerInfraFailure(opts: WorkerInfraSettleOpts): Pro
       });
       if (read.status === "row") rowToPublish = read.row;
     }
-    if (rowToPublish) await publishWorkerInfraExhaustRow(opts, rowToPublish);
-    else await rependWorkerProvenance(store, row.id);
+    if (rowToPublish) {
+      // A Pi exhaustion uses normal failure publication (sticky comment and
+      // hold rules); legacy infra exhaustion keeps its original settle.
+      if (piInfraAttempt(err) || rowToPublish.harnessMode === "pi") {
+        await publishOrExpireWorkerFailure(opts, rowToPublish);
+      } else {
+        await publishWorkerInfraExhaustRow(opts, rowToPublish);
+      }
+    } else await rependWorkerProvenance(store, row.id);
     return;
   }
   const piAttempt = (err as Partial<Pick<PiInfraRetryError, "piAttempt">>).piAttempt;

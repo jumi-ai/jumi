@@ -56,6 +56,7 @@ import {
   readRowForFailurePublish,
   requeueInfraAfterFailure,
   saveInfraFailureWithReconcile,
+  terminalInfraFailureResult,
 } from "./infra_reconcile.ts";
 import { ensureOpenCodeWellKnownAuth } from "./opencode_auth.ts";
 import { adoptOpenCodeDbCredentials } from "./opencode_credentials.ts";
@@ -2031,7 +2032,7 @@ export async function processEngineTick(
           store,
           row,
           leasedBy,
-          result: { kind: "error", error: decision.reason, harnessMode: config.harnessMode ?? "legacy" },
+          result: terminalInfraFailureResult(err, decision.reason, config.harnessMode ?? "legacy"),
           failedRunner,
           role: "engine",
           logger,

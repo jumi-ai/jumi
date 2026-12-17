@@ -197,6 +197,30 @@ export type InfraSaveOutcome =
   | { status: "failed" }
   | { status: "uncertain" };
 
+/** Pi attempt stamp carried by a Pi transient retry error, when present. */
+export function piInfraAttempt(err: unknown): PiAttemptStamp | undefined {
+  return (err as { piAttempt?: PiAttemptStamp } | null | undefined)?.piAttempt;
+}
+
+/**
+ * Result payload for an exhausted infrastructure failure. A Pi transient
+ * retry error already carries the job's sanitized failure cause (with HTTP
+ * status) and attempt stamp; a later clock read in the tick must not replace
+ * them with the bare spawn reason. Every other infra error keeps the generic
+ * reason.
+ */
+export function terminalInfraFailureResult(
+  err: unknown,
+  spawnReason: string,
+  harnessMode: string
+): Extract<PersistReviewResult, { kind: "error" }> {
+  const piAttempt = piInfraAttempt(err);
+  if (piAttempt) {
+    return { kind: "error", error: errorMessage(err) || spawnReason, harnessMode: "pi", piAttempt };
+  }
+  return { kind: "error", error: spawnReason, harnessMode };
+}
+
 /**
  * Save a terminal failure result and reconcile a thrown/refused write. A
  * committed result with a lost acknowledgement is returned so the caller can

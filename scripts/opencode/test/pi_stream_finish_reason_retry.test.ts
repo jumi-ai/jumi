@@ -973,6 +973,125 @@ describe("pi 2xx finish_reason stream stop", () => {
     }
   });
 
+  test("budget crossed between the Pi retry decision and the tick keeps cause, status and stamp", async () => {
+    restoreEnv = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
+    const t1 = 1_800_000_000_000;
+    const firstFailAt = t1 - INFRA_BUDGET_MS + 5;
+    const t2 = firstFailAt + INFRA_BUDGET_MS + 5;
+    await withTempDirs(["jumi-pi-flash-"], async (workdir) => {
+      const checkout = join(workdir!, "checkout");
+      await Bun.write(join(checkout, "src", "demo.ts"), "old\n");
+      const store = new MemoryReviewJobStore();
+      await store.enqueue(makeJob());
+      store.rows[0]!.error = encodeInfraMarker(1, firstFailAt);
+      const api = makeReviewApi({
+        getRepo: async () => ({
+          name: "demo",
+          full_name: "kirmanak/demo",
+          html_url: "https://gitea.example/kirmanak/demo",
+          clone_url: "https://gitea.example/kirmanak/demo.git",
+          default_branch: "main",
+          owner: { login: "kirmanak" },
+          private: false,
+        }),
+        getPRFiles: async () => [makeFile()],
+        listCommitStatuses: async () => [{ id: 1, context: "build", status: "success" }],
+      });
+      const config = makeConfig({ workdir: workdir!, home: workdir!, harnessMode: "pi" });
+      const lines: string[] = [];
+      let clockCalls = 0;
+      let sessions = 0;
+      const tick = await processEngineTick(
+        store,
+        config,
+        api as unknown as ReviewApi,
+        "engine-1",
+        {
+          piDeployment: { ...twoRouteDeployment(), allowlist: ["route-a"] },
+          piSeams: {
+            sandboxAvailable: true,
+            workdirForReview: checkout,
+            nowMs: () => (++clockCalls === 1 ? t1 : t2),
+            sessionDepsFor: async () => {
+              sessions += 1;
+              return makeLoopback([{ providerError: { status: 200, errorMessage: EXACT } }]);
+            },
+          },
+        },
+        (line) => lines.push(String(line))
+      );
+      expect(tick).toBe("processed");
+      expect(sessions).toBe(1);
+      expect(clockCalls).toBe(2);
+      const row = await store.get(1);
+      expect(row?.state).toBe("failed");
+      expect(row?.error).toContain(EXACT);
+      expect(row?.error).toContain("200");
+      expect(row?.resultReason).toContain(EXACT);
+      expect(row?.resultReason).toContain("200");
+      expect(row?.harnessMode).toBe("pi");
+      expect(row?.piProfile).toBe("route-a");
+      expect(row?.piOutcome).toBe("provider-failure");
+      expect(row?.error ?? "").not.toMatch(/^infra-retry:/);
+      expect(lines.some((line) => line.includes("infra-retry"))).toBe(false);
+      const failures = api
+        .callsTo("createCommitStatus")
+        .filter((call) => (call.args[3] as { state?: string }).state === "failure");
+      expect(failures).toHaveLength(1);
+      const description = String((failures[0]!.args[3] as { description?: string }).description ?? "");
+      expect(description).toContain("stream interrupted");
+      expect(description).toContain("200");
+    });
+    await withTempDirs(["jumi-pi-seam-"], async (seam) => {
+      const store = new MemoryReviewJobStore();
+      await store.enqueueIssue(makeIssueJob());
+      store.rows[0]!.error = encodeInfraMarker(1, firstFailAt);
+      const api = workerFollowUpApi();
+      const config = makeWorkerConfig({ workdir: seam!, home: seam!, harnessMode: "pi" });
+      const lines: string[] = [];
+      let clockCalls = 0;
+      let sessions = 0;
+      const tick = await processWorkerTick(
+        store,
+        config,
+        api as unknown as IssueApi,
+        "worker-1",
+        {
+          piDeployment: { ...twoRouteDeployment(), allowlist: ["route-a"] },
+          piSeams: {
+            sandboxAvailable: true,
+            workdirForWorker: seam!,
+            nowMs: () => (++clockCalls === 1 ? t1 : t2),
+            sessionDepsFor: async () => {
+              sessions += 1;
+              return makeLoopback([{ providerError: { status: 200, errorMessage: EXACT } }]);
+            },
+          },
+        },
+        (line) => lines.push(String(line))
+      );
+      expect(tick).toBe("processed");
+      expect(sessions).toBe(1);
+      expect(clockCalls).toBe(2);
+      const row = await store.get(1);
+      expect(row?.state).toBe("failed");
+      expect(row?.error).toContain(EXACT);
+      expect(row?.error).toContain("200");
+      expect(row?.resultReason).toContain(EXACT);
+      expect(row?.resultReason).toContain("200");
+      expect(row?.harnessMode).toBe("pi");
+      expect(row?.piProfile).toBe("route-a");
+      expect(row?.piOutcome).toBe("provider-failure");
+      expect(row?.error ?? "").not.toMatch(/^infra-retry:/);
+      expect(lines.some((line) => line.includes("infra-retry"))).toBe(false);
+      const stickies = [...api.callsTo("createIssueComment"), ...api.callsTo("updateIssueComment")]
+        .map((call) => String(call.args[call.args.length - 1] ?? ""))
+        .join("\n");
+      expect(stickies).toContain(EXACT);
+      expect(stickies).toContain("200");
+    });
+  });
+
   test("retry boundary faults never log a false retry or publish stale failure", async () => {
     restoreEnv = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
     const faults = ["refused", "thrown", "lost-ack", "empty-reread", "failed-reread", "cancelled"] as const;
