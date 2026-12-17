@@ -20,11 +20,7 @@ interface StoredFollowUpRowLike {
   payload: unknown;
 }
 
-function storedFollowUpPayloadFacts(value: unknown): {
-  mergeOnly: boolean;
-  strictRefresh: boolean;
-  generation: number;
-} {
+function followUpPayloadRecord(value: unknown): Record<string, unknown> | null {
   let parsed: unknown = value;
   if (typeof parsed === "string") {
     try {
@@ -33,10 +29,23 @@ function storedFollowUpPayloadFacts(value: unknown): {
       parsed = null;
     }
   }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    return { mergeOnly: false, strictRefresh: false, generation: 0 };
-  }
-  const rec = parsed as Record<string, unknown>;
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  return parsed as Record<string, unknown>;
+}
+
+/** Whether a live or stored payload carries both strict-refresh merge-only flags. */
+export function isStrictRefreshMergeOnlyPayload(payload: unknown): boolean {
+  const rec = followUpPayloadRecord(payload);
+  return rec?.strictRefresh === true && rec?.mergeOnly === true;
+}
+
+function storedFollowUpPayloadFacts(value: unknown): {
+  mergeOnly: boolean;
+  strictRefresh: boolean;
+  generation: number;
+} {
+  const rec = followUpPayloadRecord(value);
+  if (!rec) return { mergeOnly: false, strictRefresh: false, generation: 0 };
   return {
     mergeOnly: rec.mergeOnly === true,
     strictRefresh: rec.strictRefresh === true,
@@ -75,18 +84,20 @@ export function preservesOrdinaryFollowUpForStrictRefresh(opts: {
 
 /**
  * Cancel every queued different-key follow-up for the PR except the
- * ordinary same-head rows preserved for an incoming strict refresh.
- * Runs inside the caller's enqueue transaction: read/write errors propagate
- * so the transaction rolls back with the ordinary rows untouched.
+ * ordinary same-head rows preserved for an incoming strict refresh (when
+ * `strictMergeOnly` is set). Runs inside the caller's enqueue transaction:
+ * read/write errors propagate so the transaction rolls back with the
+ * ordinary rows untouched.
  */
 export async function cancelStrictRefreshSupersededFollowUpsPg(opts: {
   tx: SqlClient;
   wakeCauses: Pick<FollowUpWakeCauseStore, "parkPendingForKey">;
   kind: string;
   key: string;
+  strictMergeOnly: boolean;
   job: StrictRefreshAdmissionTarget & { prNumber: number };
 }): Promise<number> {
-  const { tx, wakeCauses, kind, key, job } = opts;
+  const { tx, wakeCauses, kind, key, strictMergeOnly, job } = opts;
   const candidates = asRows<{
     id: unknown;
     job_key: unknown;
@@ -118,7 +129,7 @@ export async function cancelStrictRefreshSupersededFollowUpsPg(opts: {
     };
     if (
       preservesOrdinaryFollowUpForStrictRefresh({
-        strictMergeOnly: true,
+        strictMergeOnly,
         job,
         row,
       })

@@ -89,6 +89,7 @@ import {
 import { createBunSqlClient, pgTextArrayLiteral, type SqlClient, wrapSqlError } from "./sql_client.ts";
 import {
   cancelStrictRefreshSupersededFollowUpsPg,
+  isStrictRefreshMergeOnlyPayload,
   preservesOrdinaryFollowUpForStrictRefresh,
 } from "./strict_refresh_followup.ts";
 import { transferStrictSlotOnEnqueue } from "./strict_refresh_obligation.ts";
@@ -1952,7 +1953,7 @@ export class MemoryReviewJobStore implements ReviewJobStore {
           throw err;
         }
         if (job.prNumber) {
-          const strictMergeOnly = payload.strictRefresh === true && payload.mergeOnly === true;
+          const strictMergeOnly = isStrictRefreshMergeOnlyPayload(payload);
           const supersededRows = this.rows.filter(
             (row) =>
               rowKind(row) === kind &&
@@ -5183,46 +5184,21 @@ export class PgReviewJobStore implements ReviewJobStore {
           return { key, queued: false };
         }
         if (job.prNumber) {
-          if (payload.strictRefresh === true && payload.mergeOnly === true) {
-            followUpSupersededCount = await cancelStrictRefreshSupersededFollowUpsPg({
-              tx,
-              wakeCauses: this.wakeCauses,
-              kind,
-              key,
-              job: {
-                owner: job.owner,
-                repo: job.repo,
-                prNumber: job.prNumber,
-                issueNumber: job.issueNumber,
-                headSha: job.headSha,
-                generation: payload.generation ?? 0,
-              },
-            });
-          } else {
-            const superseded = asRows<{ job_key: unknown; payload: unknown }>(
-              await tx.unsafe(
-                `UPDATE review_jobs
-                 SET state = 'cancelled', updated_at = NOW()
-                 WHERE owner = $1 AND repo = $2 AND pr_number = $3 AND kind = $4 AND state = 'queued' AND job_key <> $5
-                 RETURNING job_key, payload`,
-                [job.owner, job.repo, job.prNumber, kind, key]
-              )
-            );
-            followUpSupersededCount = superseded.length;
-            if (superseded.length > 0) {
-              const sorted = [...superseded].sort((a, b) => {
-                const ka = str(a.job_key);
-                const kb = str(b.job_key);
-                return ka < kb ? -1 : ka > kb ? 1 : 0;
-              });
-              for (const old of sorted) {
-                await this.wakeCauses.parkPendingForKey(str(old.job_key), WAKE_PARK_OBSOLETE_HEAD, {
-                  generation: pgPayloadGeneration(old.payload) + 1,
-                  tx,
-                });
-              }
-            }
-          }
+          followUpSupersededCount = await cancelStrictRefreshSupersededFollowUpsPg({
+            tx,
+            wakeCauses: this.wakeCauses,
+            kind,
+            key,
+            strictMergeOnly: isStrictRefreshMergeOnlyPayload(payload),
+            job: {
+              owner: job.owner,
+              repo: job.repo,
+              prNumber: job.prNumber,
+              issueNumber: job.issueNumber,
+              headSha: job.headSha,
+              generation: payload.generation ?? 0,
+            },
+          });
         }
         await this.clearSitTx(tx, job.owner, job.repo, job.issueNumber);
         return { key, queued: true };
