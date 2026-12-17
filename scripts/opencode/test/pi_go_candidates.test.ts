@@ -31,6 +31,9 @@ import {
   PI_GO_FLASH_SKU,
   PI_GO_INFERENCE_ENDPOINT,
   PI_GO_MODEL_ID,
+  PI_GO_PAID_EMBER_MODEL_ID,
+  PI_GO_PAID_EMBER_POOL,
+  PI_GO_PAID_EMBER_SKU,
   PI_GO_PAYER,
   PI_GO_PROVIDER_ID,
   piGoCandidatePoolForModel,
@@ -104,13 +107,19 @@ describe("Go candidate exact tuples", () => {
     expect(PI_GO_EFFORT_MAX).toBe("max");
     expect(PI_GO_FLASH_POOL).toBe("go-pool");
     expect(PI_GO_EMBER_POOL).toBe("go-ember-free");
+    expect(PI_GO_PAID_EMBER_MODEL_ID).toBe("muse-ember-1.1");
+    expect(PI_GO_PAID_EMBER_SKU).toBe("standard");
+    expect(PI_GO_PAID_EMBER_POOL).toBe("go-pool");
     expect(piGoCandidatePoolForModel(PI_GO_FLASH_MODEL_ID)).toBe("go-pool");
     expect(piGoCandidatePoolForModel(PI_GO_EMBER_MODEL_ID)).toBe("go-ember-free");
-    expect(PI_GO_CANDIDATE_MODEL_IDS).toEqual([PI_GO_FLASH_MODEL_ID, PI_GO_EMBER_MODEL_ID]);
+    expect(piGoCandidatePoolForModel(PI_GO_PAID_EMBER_MODEL_ID)).toBe("go-pool");
+    expect(PI_GO_CANDIDATE_MODEL_IDS).toEqual([PI_GO_FLASH_MODEL_ID, PI_GO_EMBER_MODEL_ID, PI_GO_PAID_EMBER_MODEL_ID]);
     expect(piGoCandidateSkuForModel(PI_GO_FLASH_MODEL_ID)).toBe("standard");
     expect(piGoCandidateSkuForModel(PI_GO_EMBER_MODEL_ID)).toBe("free");
+    expect(piGoCandidateSkuForModel(PI_GO_PAID_EMBER_MODEL_ID)).toBe("standard");
     expect(isPiGoCandidateModel(PI_GO_FLASH_MODEL_ID)).toBe(true);
     expect(isPiGoCandidateModel(PI_GO_EMBER_MODEL_ID)).toBe(true);
+    expect(isPiGoCandidateModel(PI_GO_PAID_EMBER_MODEL_ID)).toBe(true);
     expect(isPiGoCandidateModel(PI_GO_MODEL_ID)).toBe(false);
   });
 
