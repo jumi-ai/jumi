@@ -52,7 +52,6 @@ import {
 import { handleGithubWebhook, pickupPolicyForForge } from "./github_webhook.ts";
 import { enqueueFollowUpFromReview } from "./handover.ts";
 import { harnessModeMatches, normalizeHarnessMode, throwIfPiHarness } from "./harness_mode.ts";
-import { hasIndependentFallbackLine } from "./independent_review_fallback.ts";
 import { decideInfraRetry, type InfraCircuitBreaker, isInfraFailure } from "./infra.ts";
 import { ensureOpenCodeWellKnownAuth } from "./opencode_auth.ts";
 import { adoptOpenCodeDbCredentials } from "./opencode_credentials.ts";
@@ -1035,7 +1034,6 @@ export async function publishPersistedJob(
     trustedSenderLogins: config.trustedSenderLogins,
     resultMarkdown: row.resultMarkdown,
     resultRunner: row.resultRunner,
-    sameFamilyDisclosure: hasIndependentFallbackLine(row.resultMarkdown ?? ""),
     resultReason: row.resultReason,
     error: row.error,
     logger,

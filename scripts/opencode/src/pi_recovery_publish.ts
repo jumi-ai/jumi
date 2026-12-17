@@ -5,7 +5,6 @@
  */
 
 import type { ServiceConfig } from "./config.ts";
-import { hasIndependentFallbackLine } from "./independent_review_fallback.ts";
 import { assertPiRecoveryHead, assertPiRecoveryOwnership, readPiRecoveryAttribution } from "./pi_review_recovery.ts";
 import type { ReviewApi, ReviewResult } from "./review.ts";
 import { publishReviewResult } from "./review.ts";
@@ -196,7 +195,6 @@ export async function publishPiPersistedReview(
     trustedSenderLogins: config.trustedSenderLogins,
     resultMarkdown: row.resultMarkdown,
     resultRunner: row.resultRunner,
-    sameFamilyDisclosure: hasIndependentFallbackLine(markdown),
     resultReason: row.resultReason,
     error: row.error,
     logger,
