@@ -2257,6 +2257,7 @@ export class MemoryReviewJobStore implements ReviewJobStore {
     return this.locked(() => {
       const row = this.rows.find((item) => item.id === id);
       if (row?.state !== "leased" || row.leasedBy !== leasedBy) return false;
+      if (row.cancelRequested) return false;
       if (hasPersistedResult(row)) return false;
       const ts = now.getTime();
       row.state = "queued";
@@ -5660,6 +5661,7 @@ export class PgReviewJobStore implements ReviewJobStore {
              pi_tokens_reasoning = COALESCE($17, pi_tokens_reasoning),
              updated_at = NOW()
          WHERE id = $1 AND leased_by = $2 AND state = 'leased'
+            AND cancel_requested = FALSE
             AND result_markdown IS NULL AND result_reason IS NULL
             AND ${BACKOFF_ERROR_PREDICATE}
            RETURNING id`,

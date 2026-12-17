@@ -13,6 +13,7 @@ import {
   isGithubRateLimitWaitMarker,
 } from "../../src/github_rate_limit.ts";
 import { runOneShotJob } from "../../src/job.ts";
+import { encodePiFinalRetryMarker } from "../../src/pi_final_retry.ts";
 import { PI_GO_MODEL_ID, PI_GO_PROVIDER_ID } from "../../src/pi_opencode_go.ts";
 import type { PiProfileCatalog } from "../../src/pi_profiles.ts";
 import type { PiDeployment } from "../../src/pi_runtime.ts";
@@ -213,6 +214,8 @@ interface FakeState {
   aliasMissing: boolean;
   nowMs: () => number;
   onRepoLimit?: () => Promise<void> | void;
+  shouldLimitRepo?: () => boolean;
+  jumiRepoCalls: number;
 }
 
 function recordOwnerRead(state: FakeState, read: string): void {
@@ -230,7 +233,10 @@ function makeGitHubFake(state: FakeState) {
     getRepo: async (owner: string, repo: string) => {
       recordOwnerRead(state, `getRepo:${repo}`);
       if (repo === ".jumi") {
-        if (state.mode === "repo-limit") {
+        state.jumiRepoCalls++;
+        const limitNow =
+          state.mode === "repo-limit" && (state.shouldLimitRepo ? state.shouldLimitRepo() : state.jumiRepoCalls === 1);
+        if (limitNow) {
           state.limitedCalls++;
           await state.onRepoLimit?.();
           throw primary403(state.nowMs(), state.nowMs() + 120_000);
@@ -319,6 +325,7 @@ async function makeContext(
     aliasMissing?: boolean;
     requiredOwners?: string[];
     onRepoLimit?: () => Promise<void> | void;
+    shouldLimitRepo?: () => boolean;
   }
 ): Promise<RunContext> {
   const jobId = await seed(store);
@@ -334,6 +341,8 @@ async function makeContext(
     aliasMissing: opts.aliasMissing === true,
     nowMs: () => now.ms,
     ...(opts.onRepoLimit ? { onRepoLimit: opts.onRepoLimit } : {}),
+    ...(opts.shouldLimitRepo ? { shouldLimitRepo: opts.shouldLimitRepo } : {}),
+    jumiRepoCalls: 0,
   };
   const api = makeGitHubFake(state);
   const ctx = {
@@ -524,6 +533,124 @@ export async function cancellationWinsOnRateLimit(store: ReviewJobStore): Promis
       if (isGithubRateLimitWaitMarker(row?.error)) throw new Error("cancelled row kept a wait marker");
       if (runCtx.state.statuses.length !== 0) throw new Error("failure status posted for cancelled row");
       if (sessionCount(runCtx) !== 0) throw new Error("inference ran for cancelled row");
+    });
+  });
+}
+
+export async function cancellationRacingRequeueStillWins(store: ReviewJobStore): Promise<void> {
+  await withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" }, async () => {
+    const baseNow = Date.now() + 60_000;
+    const ctx = await makeContext(store, {
+      mode: "repo-limit",
+      baseNow,
+      onRepoLimit: async () => {
+        await store.cancelQueuedForPull(OWNER, REPO, 7);
+      },
+    });
+    // Simulate the cancel landing after the tick's pre-requeue check: the
+    // first isCancelRequested read sees false, so requeueInfra must refuse
+    // the cancel-requested lease and the retry of the check cancels the row.
+    let cancelChecks = 0;
+    const racing = new Proxy(store, {
+      get(target, prop, receiver) {
+        if (prop === "isCancelRequested") {
+          return async (id: number) => {
+            cancelChecks++;
+            if (cancelChecks === 1) return false;
+            return target.isCancelRequested(id);
+          };
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    }) as ReviewJobStore;
+    await withRunDirs(ctx, async (runCtx) => {
+      const result = await runJob(runCtx, racing);
+      if (result.exitCode !== 0) throw new Error(`unexpected exit ${result.exitCode}: ${result.reason}`);
+      const row = await store.get(runCtx.jobId);
+      if (cancelChecks < 2) throw new Error(`expected the cancel check to retry, got ${cancelChecks} checks`);
+      if (row?.state !== "cancelled") throw new Error(`expected cancelled, got ${row?.state}`);
+      if (row?.cancelRequested) throw new Error("cancel flag stayed set");
+      if (row?.leasedBy != null) throw new Error("lease stayed held");
+      if (isGithubRateLimitWaitMarker(row?.error)) throw new Error("cancelled row kept a wait marker");
+      if (runCtx.state.statuses.length !== 0) throw new Error("failure status posted for cancelled row");
+      if (sessionCount(runCtx) !== 0) throw new Error("inference ran for cancelled row");
+    });
+  });
+}
+
+export async function finalRetryOwnerLimitKeepsSafeSkip(store: ReviewJobStore): Promise<void> {
+  await withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" }, async () => {
+    const baseNow = Date.now() + 60_000;
+    let limitArmed = false;
+    const ctx = await makeContext(store, {
+      mode: "repo-limit",
+      baseNow,
+      shouldLimitRepo: () => limitArmed,
+    });
+    // Arm the limit when the final-retry handler consumes its spent marker,
+    // so the gate's owner check and earlier owner reads stay healthy and the
+    // rate limit hits the ordinary review's own owner check.
+    const armed = new Proxy(store, {
+      get(target, prop, receiver) {
+        if (prop === "requeueInfra") {
+          return async (id: number, leasedBy: string, backoffMs: number, marker: string, ...rest: unknown[]) => {
+            if (marker.startsWith("pi-final-retry:spent:")) limitArmed = true;
+            return (
+              target.requeueInfra as (
+                id: number,
+                leasedBy: string,
+                backoffMs: number,
+                marker: string,
+                ...rest: unknown[]
+              ) => Promise<boolean>
+            )(id, leasedBy, backoffMs, marker, ...rest);
+          };
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    }) as ReviewJobStore;
+    await withRunDirs(ctx, async (runCtx) => {
+      const leased = await store.lease("final-setup", 60_000, new Date(baseNow - 10_000), ["review"] as never);
+      if (!leased || leased.id !== runCtx.jobId) throw new Error("setup lease failed");
+      const marker = encodePiFinalRetryMarker({
+        phase: "pending",
+        count: 8,
+        firstFailAt: baseNow - 60_000,
+        dueAt: baseNow,
+        latestAt: baseNow + 10 * 60_000,
+        status: 503,
+        cause: "provider HTTP 503",
+      });
+      const requeued = await store.requeueInfra(runCtx.jobId, "final-setup", 0, marker, new Date(baseNow - 1_000));
+      if (!requeued) throw new Error("setup requeue failed");
+      const result = await runJob(runCtx, armed);
+      if (result.exitCode !== 0) throw new Error(`unexpected exit ${result.exitCode}: ${result.reason}`);
+      if (runCtx.state.limitedCalls === 0) throw new Error("expected a limited owner read");
+      const row = await store.get(runCtx.jobId);
+      if (row?.state !== "skipped") throw new Error(`expected skipped, got ${row?.state}`);
+      const reason = row?.resultReason ?? "";
+      if (!reason.includes("kirmanak/.jumi/.jumi.yml could not be read")) {
+        throw new Error(`unexpected final-retry denial reason: ${reason}`);
+      }
+      if (reason.includes("GitHub API") || reason.includes("api.github.com") || reason.includes("403")) {
+        throw new Error(`raw forge error leaked into result reason: ${reason}`);
+      }
+      if (isGithubRateLimitWaitMarker(row?.error)) {
+        throw new Error("final-retry row wrote an ordinary review wait marker");
+      }
+      if (runCtx.state.statuses.length !== 1 || runCtx.state.statuses[0]?.state !== "failure") {
+        throw new Error(`expected one failure status, got ${JSON.stringify(runCtx.state.statuses)}`);
+      }
+      const description = runCtx.state.statuses[0]?.description ?? "";
+      if (!description.includes("kirmanak/.jumi/.jumi.yml could not be read")) {
+        throw new Error(`unexpected status description: ${description}`);
+      }
+      if (description.includes("GitHub API") || description.includes("api.github.com") || description.includes("403")) {
+        throw new Error(`raw forge error leaked into status description: ${description}`);
+      }
+      if (sessionCount(runCtx) !== 0) throw new Error("inference ran on final-retry owner denial");
     });
   });
 }

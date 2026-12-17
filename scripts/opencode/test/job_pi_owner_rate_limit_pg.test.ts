@@ -2,9 +2,11 @@ import { afterAll, beforeAll, beforeEach, test } from "bun:test";
 import { PgReviewJobStore } from "../src/review_jobs.ts";
 import type { SqlClient } from "../src/sql_client.ts";
 import {
+  cancellationRacingRequeueStillWins,
   cancellationWinsOnRateLimit,
   exhaustionSavesTerminalRateLimitError,
   failedDeferLeavesLeaseRecovery,
+  finalRetryOwnerLimitKeepsSafeSkip,
   plain403StillDenies,
   primaryRepoLimitDefersAndDueReviewRuns,
   requiredOwnerMissingStillDenies,
@@ -46,6 +48,14 @@ describePg("github pi owner rate-limit waits against real postgres", () => {
 
   test("cancellation during a rate-limited owner read wins over defer", async () => {
     await cancellationWinsOnRateLimit(store);
+  });
+
+  test("a cancel landing before requeue still wins over the rate-limit defer", async () => {
+    await cancellationRacingRequeueStillWins(store);
+  });
+
+  test("a final-retry owner rate limit keeps the safe owner-denial skip", async () => {
+    await finalRetryOwnerLimitKeepsSafeSkip(store);
   });
 
   test("exhaustion saves the terminal rate-limit error on the same row", async () => {
