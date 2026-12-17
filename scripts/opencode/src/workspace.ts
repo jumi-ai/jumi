@@ -719,10 +719,13 @@ function withReviewMirrorLock<T>(mirrorPath: string, fn: () => Promise<T>): Prom
  * Parent-owned bare mirror, one per owner/repo, next to the throwaway checkouts.
  * The review child runs the pull request. A worktree of the worker cache at
  * `_cache` would share a writable object store with later implement clones, so
- * this mirror is separate and the throwaway is `clone --reference`: new objects
- * land in the checkout, which is deleted with the review. No `--depth`:
- * merge-base and git log need the history. `gc.auto=0` so a later fetch does
- * not prune objects an in-flight checkout still borrows.
+ * this mirror is separate and the throwaway is `clone --reference --dissociate`:
+ * the mirror supplies history during clone, git copies the borrowed objects
+ * into the checkout and drops the alternates, so the checkout is self-contained
+ * and a sandboxed Pi shell can read base objects without access to the mirror.
+ * The checkout is deleted with the review. No `--depth`: merge-base and git log
+ * need the history. `gc.auto=0` so a later fetch does not prune objects an
+ * in-flight clone still reads.
  */
 async function ensureReviewMirror(opts: {
   mirrorPath: string;
@@ -806,7 +809,7 @@ export async function checkoutPullRequestWorkspace(opts: CheckoutPullRequestWork
 
   opts.logger?.(`Cloning ${opts.repo.full_name} into review workspace`);
   await runAt(
-    ["clone", "--reference", mirrorPath, gitRemoteUrl(baseCloneUrl, auth), opts.workdir],
+    ["clone", "--reference", mirrorPath, "--dissociate", gitRemoteUrl(baseCloneUrl, auth), opts.workdir],
     dirname(opts.workdir)
   );
   if (auth.embedTokenInUrl) {
