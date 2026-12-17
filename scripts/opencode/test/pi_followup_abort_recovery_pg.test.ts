@@ -925,6 +925,42 @@ describePg("aborted Pi follow-up recovery against real postgres", () => {
       expect((await readPiFollowupAbortRecovery(store, preStartSource))?.state).toBe("exhausted");
       expect(await store.sits.get(OWNER, REPO, 122)).toMatchObject({ reason: "terminal-result" });
       expect((await store.listInflight(20)).filter((row) => row.prNumber === 1402)).toHaveLength(0);
+
+      const startingRaceSource = await seedFailedRow({
+        prNumber: 1403,
+        issueNumber: 123,
+        delivery: "starting-race-source",
+      });
+      const racePr = {
+        number: 1403,
+        body: "Closes #123",
+        head: { sha: HEAD, ref: "jumi/issue-123-work", repo: { full_name: `${OWNER}/${REPO}` } },
+      };
+      const raceRed = forge({ pr: racePr, issue: { state: "open", labels: [{ name: "jumi" }] } });
+      const raceStarted = await tick(enqueueFaultStore(store, "before"), raceRed.api, NOW);
+      expect(raceStarted.deferred).toBe(1);
+      expect((await readPiFollowupAbortRecovery(store, startingRaceSource))?.state).toBe("starting");
+      let seededSecond = false;
+      const raceLive = forge({
+        issue: { state: "open", labels: [{ name: "jumi" }] },
+        getPR: async () => {
+          if (!seededSecond) {
+            seededSecond = true;
+            await seedFailedRow({
+              prNumber: 1403,
+              issueNumber: 123,
+              delivery: "starting-race-second-abort",
+            });
+          }
+          return openPr(racePr);
+        },
+      });
+      const raceExhausted = await withFreshStore(async (fresh) => tick(fresh, raceLive.api, NOW + MINUTE));
+      expect(raceExhausted.exhausted).toBe(1);
+      expect(raceExhausted.queued).toBe(0);
+      expect((await readPiFollowupAbortRecovery(store, startingRaceSource))?.state).toBe("exhausted");
+      expect(await store.sits.get(OWNER, REPO, 123)).toMatchObject({ reason: "terminal-result" });
+      expect((await store.listInflight(20)).filter((row) => row.prNumber === 1403)).toHaveLength(0);
     });
   });
 

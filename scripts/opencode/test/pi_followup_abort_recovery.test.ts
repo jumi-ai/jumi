@@ -829,6 +829,81 @@ describe("aborted follow-up recovery persistence and pacing", () => {
     expect(await errorStore.listInflight(10)).toHaveLength(1);
   });
 
+  test("starting retry rechecks siblings, generation and competing work after live reads", async () => {
+    const makeStarting = async () => {
+      const store = new MemoryReviewJobStore();
+      seed(store, failedRow());
+      let fail = true;
+      const flaky = Object.create(store) as MemoryReviewJobStore & { enqueueIssue: typeof store.enqueueIssue };
+      flaky.enqueueIssue = (async (job: IssueJob) => {
+        if (fail) throw new Error("ledger blip");
+        return store.enqueueIssue(job);
+      }) as never;
+      const copy = flaky as unknown as Record<string, unknown>;
+      copy.skipLatches = store.skipLatches;
+      copy.sits = store.sits;
+      copy.get = store.get.bind(store);
+      copy.listRowsForNumber = store.listRowsForNumber.bind(store);
+      copy.listInflight = store.listInflight.bind(store);
+      copy.isCancelRequested = store.isCancelRequested.bind(store);
+      copy.readIssueSkipLatch = store.readIssueSkipLatch.bind(store);
+      copy.wakeCauses = store.wakeCauses;
+      await tick(flaky, forge().api, NOW);
+      expect((await readPiFollowupAbortRecovery(store, 100))?.state).toBe("starting");
+      fail = false;
+      return { store, flaky };
+    };
+
+    const sibling = await makeStarting();
+    const siblingForge = forge({
+      getPR: async () => {
+        seed(sibling.store, failedRow({ id: 101, delivery: "workflow-2" }));
+        return openPr();
+      },
+    });
+    const siblingResult = await tick(sibling.flaky, siblingForge.api, NOW + MINUTE);
+    expect(siblingResult.exhausted).toBe(1);
+    expect(siblingResult.queued).toBe(0);
+    expect((await readPiFollowupAbortRecovery(sibling.store, 100))?.state).toBe("exhausted");
+    expect(await sibling.store.sits.get("o", "r", 7)).toMatchObject({ reason: "terminal-result" });
+    expect(await sibling.store.listInflight(10)).toHaveLength(0);
+
+    const generation = await makeStarting();
+    const generationForge = forge({
+      getPR: async () => {
+        for (let i = 0; i < 4; i++) await generation.store.clearIssueSkipLatch("o", "r", 7);
+        return openPr();
+      },
+    });
+    const generationResult = await tick(generation.flaky, generationForge.api, NOW + MINUTE);
+    expect(generationResult.settled).toBe(1);
+    expect(generationResult.queued).toBe(0);
+    expect((await readPiFollowupAbortRecovery(generation.store, 100))?.state).toBe("retired");
+    expect(await generation.store.listInflight(10)).toHaveLength(0);
+
+    const competing = await makeStarting();
+    const competingForge = forge({
+      getPR: async () => {
+        seed(
+          competing.store,
+          failedRow({
+            id: 50,
+            state: "queued",
+            error: null,
+            delivery: "ordinary",
+            jobKey: `follow-up:o/r#1284:${HEAD}`,
+          })
+        );
+        return openPr();
+      },
+    });
+    const competingResult = await tick(competing.flaky, competingForge.api, NOW + MINUTE);
+    expect(competingResult.queued).toBe(0);
+    expect(competingResult.deferred).toBe(1);
+    expect((await readPiFollowupAbortRecovery(competing.store, 100))?.state).toBe("starting");
+    expect((await competing.store.listInflight(10)).map((row) => row.id)).toEqual([50]);
+  });
+
   test("tick result shape and helpers keep the public surface", async () => {
     const store = new MemoryReviewJobStore();
     const result = await tick(store, forge().api, NOW);

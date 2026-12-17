@@ -1113,6 +1113,49 @@ async function startRecoveryWake(
   }
 }
 
+async function handleStartingPreconditions(
+  deps: AbortRetryTickDeps,
+  fresh: ReviewJobRecord,
+  recovery: PiFollowupAbortRecovery,
+  preconditions: RecoveryPreconditionResult,
+  nowMs: number,
+  log: (message: string) => void,
+  result: AbortRetryTickResult,
+  pacing: RouterPacingState
+): Promise<boolean> {
+  if (preconditions.status === "ok") return false;
+  if (preconditions.status === "retire") {
+    log(`pi-abort-retry starting revalidation retired row ${fresh.id}: ${preconditions.reason}`);
+    await retireRecoveryRecord(deps.store, recovery, preconditions.reason, "retired", nowMs, log, result, {
+      headSettled: preconditions.headSettled,
+    });
+    return true;
+  }
+  if (preconditions.status === "exhaust") {
+    log(`pi-abort-retry starting revalidation exhausted row ${fresh.id}`);
+    await exhaustRecoveryWithSit(
+      deps,
+      recovery,
+      preconditions.reason,
+      sourceIssueNumber(fresh, recovery),
+      nowMs,
+      log,
+      result
+    );
+    return true;
+  }
+  const dueAtMs =
+    preconditions.retryDelayMs !== undefined
+      ? nowMs + preconditions.retryDelayMs
+      : nextPiFollowupAbortWriteRetryMs(nowMs, 1);
+  await rescheduleStartingRecord(deps.store, recovery, dueAtMs, nowMs, log);
+  if (preconditions.retryDelayMs !== undefined) {
+    pacing.blockedUntilMs = Math.max(pacing.blockedUntilMs, nowMs + preconditions.retryDelayMs);
+  }
+  result.deferred += 1;
+  return true;
+}
+
 async function processStartingCandidate(
   deps: AbortRetryTickDeps,
   recovery: PiFollowupAbortRecovery,
@@ -1168,38 +1211,7 @@ async function processStartingCandidate(
     return;
   }
   const preconditions = await checkRecoveryPreconditions(deps, fresh, recovery, log, nowMs);
-  if (preconditions.status === "retire") {
-    log(`pi-abort-retry starting revalidation retired row ${fresh.id}: ${preconditions.reason}`);
-    await retireRecoveryRecord(deps.store, recovery, preconditions.reason, "retired", nowMs, log, result, {
-      headSettled: preconditions.headSettled,
-    });
-    return;
-  }
-  if (preconditions.status === "exhaust") {
-    log(`pi-abort-retry starting revalidation exhausted row ${fresh.id}`);
-    await exhaustRecoveryWithSit(
-      deps,
-      recovery,
-      preconditions.reason,
-      sourceIssueNumber(fresh, recovery),
-      nowMs,
-      log,
-      result
-    );
-    return;
-  }
-  if (preconditions.status === "defer") {
-    const dueAtMs =
-      preconditions.retryDelayMs !== undefined
-        ? nowMs + preconditions.retryDelayMs
-        : nextPiFollowupAbortWriteRetryMs(nowMs, 1);
-    await rescheduleStartingRecord(deps.store, recovery, dueAtMs, nowMs, log);
-    if (preconditions.retryDelayMs !== undefined) {
-      pacing.blockedUntilMs = Math.max(pacing.blockedUntilMs, nowMs + preconditions.retryDelayMs);
-    }
-    result.deferred += 1;
-    return;
-  }
+  if (await handleStartingPreconditions(deps, fresh, recovery, preconditions, nowMs, log, result, pacing)) return;
   let live: Extract<LiveAbortEligibility, { action: "ok" }> | undefined;
   if (typeof deps.api.getPR === "function") {
     const liveResult = await checkLiveAbortEligibility({
@@ -1237,6 +1249,8 @@ async function processStartingCandidate(
     }
     live = liveResult;
   }
+  const rechecked = await checkRecoveryPreconditions(deps, fresh, recovery, log, nowMs);
+  if (await handleStartingPreconditions(deps, fresh, recovery, rechecked, nowMs, log, result, pacing)) return;
   let tail: ReviewJobRecord | undefined;
   try {
     tail = await deps.store.get(fresh.id);
