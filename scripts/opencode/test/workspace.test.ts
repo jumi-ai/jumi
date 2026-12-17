@@ -1,5 +1,4 @@
 import { describe, expect, test } from "bun:test";
-import { spawnSync } from "node:child_process";
 import {
   chmod,
   lstat,
@@ -35,7 +34,7 @@ import {
 import { makeBranch, makeJob, makePR, makeRepo, makeUser } from "./fixtures.ts";
 import { fakeBin, withFakeBins } from "./harness/bins.ts";
 import { withEnv } from "./harness/env.ts";
-import { startOrigin } from "./harness/git.ts";
+import { git, startOrigin } from "./harness/git.ts";
 import { withTempDirs, withWorkspace } from "./harness/temp.ts";
 
 function makeCheckoutFixture() {
@@ -642,41 +641,23 @@ describe("review workspace", () => {
   });
 });
 
-function seedGit(cwd: string, args: string[]): string {
-  const result = spawnSync("git", args, {
-    cwd,
-    encoding: "utf8",
-    env: {
-      ...process.env,
-      GIT_AUTHOR_NAME: "t",
-      GIT_AUTHOR_EMAIL: "t@example.com",
-      GIT_COMMITTER_NAME: "t",
-      GIT_COMMITTER_EMAIL: "t@example.com",
-    },
-  });
-  if (result.status !== 0) {
-    throw new Error(`git ${args.join(" ")} failed: ${result.stderr || result.stdout}`);
-  }
-  return result.stdout.trim();
-}
-
 async function seedServedRepo(originRoot: string): Promise<{ base: string; head: string }> {
   const src = join(originRoot, "src");
   await mkdir(src, { recursive: true });
-  seedGit(src, ["init", "-q", "-b", "main"]);
+  git(src, ["init", "-q", "-b", "main"]);
   await writeFile(join(src, "README.md"), "a\n");
-  seedGit(src, ["add", "README.md"]);
-  seedGit(src, ["commit", "-qm", "base-commit"]);
-  const base = seedGit(src, ["rev-parse", "HEAD"]);
+  git(src, ["add", "README.md"]);
+  git(src, ["commit", "-qm", "base-commit"]);
+  const base = git(src, ["rev-parse", "HEAD"]);
   await writeFile(join(src, "README.md"), "b\n");
-  seedGit(src, ["commit", "-qam", "head-commit"]);
-  const head = seedGit(src, ["rev-parse", "HEAD"]);
+  git(src, ["commit", "-qam", "head-commit"]);
+  const head = git(src, ["rev-parse", "HEAD"]);
   const bare = join(originRoot, "personal", "housing_app.git");
   await mkdir(dirname(bare), { recursive: true });
-  seedGit(originRoot, ["clone", "--bare", src, bare]);
-  seedGit(bare, ["update-ref", "refs/heads/main", base]);
-  seedGit(bare, ["update-ref", "refs/pull/48/head", head]);
-  seedGit(bare, ["update-server-info"]);
+  git(originRoot, ["clone", "--bare", src, bare]);
+  git(bare, ["update-ref", "refs/heads/main", base]);
+  git(bare, ["update-ref", "refs/pull/48/head", head]);
+  git(bare, ["update-server-info"]);
   return { base, head };
 }
 
@@ -739,13 +720,13 @@ describe("review mirror checkout", () => {
       // the checkout is self-contained, so a sandboxed shell needs no grant to
       // the sibling mirror to read the pinned base.
       await expect(readFile(join(workdir, ".git", "objects", "info", "alternates"), "utf8")).rejects.toThrow();
-      expect(seedGit(workdir, ["rev-parse", "--is-shallow-repository"])).toBe("false");
-      expect(seedGit(workdir, ["merge-base", "--is-ancestor", base, "HEAD"])).toBe("");
-      expect(seedGit(workdir, ["log", "--format=%s", `${base}..HEAD`])).toBe("head-commit");
-      expect(seedGit(workdir, ["rev-parse", "--git-common-dir"])).not.toContain("_review-mirrors");
-      expect(seedGit(mirror, ["config", "--get", "gc.auto"])).toBe("0");
-      expect(seedGit(mirror, ["remote", "get-url", "origin"])).toBe(`${origin}/personal/housing_app.git`);
-      expect(seedGit(workdir, ["remote", "get-url", "origin"])).toBe(`${origin}/personal/housing_app.git`);
+      expect(git(workdir, ["rev-parse", "--is-shallow-repository"])).toBe("false");
+      expect(git(workdir, ["merge-base", "--is-ancestor", base, "HEAD"])).toBe("");
+      expect(git(workdir, ["log", "--format=%s", `${base}..HEAD`])).toBe("head-commit");
+      expect(git(workdir, ["rev-parse", "--git-common-dir"])).not.toContain("_review-mirrors");
+      expect(git(mirror, ["config", "--get", "gc.auto"])).toBe("0");
+      expect(git(mirror, ["remote", "get-url", "origin"])).toBe(`${origin}/personal/housing_app.git`);
+      expect(git(workdir, ["remote", "get-url", "origin"])).toBe(`${origin}/personal/housing_app.git`);
       expect(await readFile(join(mirror, "config"), "utf8")).not.toContain("s3cret-token");
       expect(await readFile(join(workdir, ".git", "config"), "utf8")).not.toContain("s3cret-token");
       expect(logs.join("\n")).not.toContain("s3cret-token");
@@ -766,12 +747,12 @@ describe("review mirror checkout", () => {
       expect(seen.filter((args) => args[0] === "clone" && args[1] === "--bare")).toHaveLength(1);
       expect(seen.filter((args) => args[0] === "clone" && args.includes("--reference"))).toHaveLength(2);
       expect(seen.filter((args) => args[0] === "clone" && args.includes("--dissociate"))).toHaveLength(2);
-      expect(seedGit(workdir2, ["log", "--format=%s", `${base}..HEAD`])).toBe("head-commit");
-      expect(seedGit(workdir2, ["rev-parse", "HEAD"])).toBe(head);
+      expect(git(workdir2, ["log", "--format=%s", `${base}..HEAD`])).toBe("head-commit");
+      expect(git(workdir2, ["rev-parse", "HEAD"])).toBe(head);
 
       await removeReviewWorkspace(workdir);
       expect(await readFile(join(mirror, "HEAD"), "utf8")).toContain("ref:");
-      expect(seedGit(workdir2, ["rev-parse", "HEAD"])).toBe(head);
+      expect(git(workdir2, ["rev-parse", "HEAD"])).toBe(head);
     } finally {
       stop();
       await rm(root, { recursive: true, force: true });

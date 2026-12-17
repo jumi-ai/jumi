@@ -1,6 +1,48 @@
+import { spawnSync } from "node:child_process";
 import { lstat, readFile } from "node:fs/promises";
 import { resolve, sep } from "node:path";
 import type { GitRunner } from "../../src/workspace.ts";
+
+/** Deterministic environment for spawning the real `git` binary in tests. */
+export function gitTestEnv(extra: Record<string, string | undefined> = {}): Record<string, string> {
+  return {
+    PATH: process.env.PATH ?? "/usr/bin:/bin",
+    HOME: process.env.HOME ?? "/tmp",
+    LANG: process.env.LANG ?? "C",
+    LC_ALL: process.env.LC_ALL ?? "C",
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_TERMINAL_PROMPT: "0",
+    GIT_OPTIONAL_LOCKS: "0",
+    GIT_AUTHOR_NAME: "test",
+    GIT_AUTHOR_EMAIL: "test@example.com",
+    GIT_COMMITTER_NAME: "test",
+    GIT_COMMITTER_EMAIL: "test@example.com",
+    ...extra,
+  } as Record<string, string>;
+}
+
+/** Run `git` synchronously in `cwd`, returning its decoded status and trimmed output. */
+export function gitSync(
+  cwd: string,
+  args: string[],
+  input?: string
+): { status: number | null; stdout: string; stderr: string } {
+  const proc = spawnSync("git", args, {
+    cwd,
+    input,
+    encoding: "utf8",
+    env: gitTestEnv(),
+  });
+  return { status: proc.status, stdout: proc.stdout.trim(), stderr: proc.stderr.trim() };
+}
+
+/** Run `git` synchronously in `cwd`, throwing when it exits non-zero. */
+export function git(cwd: string, args: string[], input?: string): string {
+  const result = gitSync(cwd, args, input);
+  if (result.status !== 0) throw new Error(`git ${args.join(" ")} failed: ${result.stderr || result.stdout}`);
+  return result.stdout;
+}
 
 export interface FakeGitOptions {
   head?: string;

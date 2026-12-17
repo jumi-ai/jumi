@@ -18,12 +18,9 @@
  *   head are covered.
  */
 import { describe, expect, test } from "bun:test";
-import { spawnSync } from "node:child_process";
 import { mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { createAssistantMessageEventStream, createProvider } from "@earendil-works/pi-ai";
-import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { FORGE_CAPABILITIES } from "../src/forge_capabilities.ts";
 import { makeReviewApi } from "../src/forge_fake.ts";
 import { type PiJobSeams, runPiReviewJob } from "../src/pi_jobs.ts";
@@ -44,9 +41,8 @@ import {
 } from "../src/workspace.ts";
 import { makeBranch, makePR, makeRepo, makeUser } from "./fixtures.ts";
 import { withEnv } from "./harness/env.ts";
-import { startOrigin } from "./harness/git.ts";
-
-type ScriptStep = { tool: string; args: Record<string, unknown> } | { text: string };
+import { git, gitSync, gitTestEnv, startOrigin } from "./harness/git.ts";
+import { makeLoopback } from "./harness/loopback.ts";
 
 const BASE_TEXT = "base-story-text";
 const ANCESTOR_TEXT = "ancestor-story-text";
@@ -54,44 +50,6 @@ const HEAD_TEXT = "head-story-text";
 const COMMON_TEXT = "ancestor-common-text";
 // A syntactically valid object id that does not exist in the checkout.
 const MISSING_OID = "0000000000000000000000000000000000000000";
-
-function gitEnv(extra: Record<string, string | undefined> = {}): Record<string, string> {
-  return {
-    PATH: process.env.PATH ?? "/usr/bin:/bin",
-    HOME: process.env.HOME ?? "/tmp",
-    LANG: process.env.LANG ?? "C",
-    LC_ALL: process.env.LC_ALL ?? "C",
-    GIT_CONFIG_GLOBAL: "/dev/null",
-    GIT_CONFIG_NOSYSTEM: "1",
-    GIT_TERMINAL_PROMPT: "0",
-    GIT_OPTIONAL_LOCKS: "0",
-    GIT_AUTHOR_NAME: "test",
-    GIT_AUTHOR_EMAIL: "test@example.com",
-    GIT_COMMITTER_NAME: "test",
-    GIT_COMMITTER_EMAIL: "test@example.com",
-    ...extra,
-  } as Record<string, string>;
-}
-
-function gitSync(
-  cwd: string,
-  args: string[],
-  input?: string
-): { status: number | null; stdout: string; stderr: string } {
-  const proc = spawnSync("git", args, {
-    cwd,
-    input,
-    encoding: "utf8",
-    env: gitEnv(),
-  });
-  return { status: proc.status, stdout: proc.stdout.trim(), stderr: proc.stderr.trim() };
-}
-
-function git(cwd: string, args: string[]): string {
-  const result = gitSync(cwd, args);
-  if (result.status !== 0) throw new Error(`git ${args.join(" ")} failed: ${result.stderr || result.stdout}`);
-  return result.stdout;
-}
 
 async function seedDivergentOrigin(root: string): Promise<{
   ancestor: string;
@@ -164,104 +122,6 @@ function forkRepo(origin: string): ReturnType<typeof makeRepo> {
   });
 }
 
-async function makeLoopback(opts: { steps: ScriptStep[] }) {
-  const queue = [...opts.steps];
-  const api = {
-    streamSimple(model: never, _context: never) {
-      const stream = createAssistantMessageEventStream();
-      queueMicrotask(async () => {
-        const next = queue.shift() ?? { text: "done" };
-        if ("text" in next) {
-          const msg = {
-            role: "assistant",
-            content: [{ type: "text", text: next.text }],
-            api: (model as { api: string }).api,
-            provider: (model as { provider: string }).provider,
-            model: (model as { id: string }).id,
-            usage: {
-              input: 1,
-              output: 1,
-              cacheRead: 0,
-              cacheWrite: 0,
-              totalTokens: 2,
-              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-            },
-            stopReason: "stop",
-            timestamp: Date.now(),
-          };
-          stream.push({ type: "start", partial: msg } as never);
-          stream.push({ type: "done", reason: "stop", message: msg } as never);
-          stream.end(msg as never);
-          return;
-        }
-        const msg = {
-          role: "assistant",
-          content: [
-            { type: "toolCall", id: `call-${Date.now()}-${Math.random()}`, name: next.tool, arguments: next.args },
-          ],
-          api: (model as { api: string }).api,
-          provider: (model as { provider: string }).provider,
-          model: (model as { id: string }).id,
-          usage: {
-            input: 1,
-            output: 1,
-            cacheRead: 0,
-            cacheWrite: 0,
-            totalTokens: 2,
-            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-          },
-          stopReason: "toolUse",
-          timestamp: Date.now(),
-        };
-        stream.push({ type: "start", partial: msg } as never);
-        stream.push({ type: "toolcall_start", contentIndex: 0, partial: msg } as never);
-        stream.push({
-          type: "toolcall_end",
-          contentIndex: 0,
-          toolCall: (msg.content as Array<never>)[0],
-          partial: msg,
-        } as never);
-        stream.push({ type: "done", reason: "toolUse", message: msg } as never);
-        stream.end(msg as never);
-      });
-      return stream;
-    },
-    stream(model: never, context: never) {
-      return (this as unknown as { streamSimple: (m: never, c: never) => never }).streamSimple(model, context);
-    },
-  };
-  const provider = createProvider({
-    id: "jumi-pi-mirror-loopback",
-    name: "loopback",
-    models: [
-      {
-        id: "loopback-1",
-        name: "loopback",
-        api: "openai-completions",
-        provider: "jumi-pi-mirror-loopback",
-        baseUrl: "http://127.0.0.1/loopback",
-        input: [],
-        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-        reasoning: false,
-        contextWindow: 16_000,
-        maxTokens: 1_000,
-      },
-    ],
-    auth: {
-      apiKey: {
-        name: "loopback",
-        resolve: async () => ({ auth: { type: "apiKey", key: "loopback-key" }, source: "test" }),
-      },
-    },
-    api: api as never,
-  } as never);
-  const runtime = await ModelRuntime.create({ modelsPath: null, refreshOnCreate: false } as never);
-  (runtime as unknown as { registerNativeProvider: (p: unknown) => void }).registerNativeProvider(provider);
-  const model = runtime.getModel("jumi-pi-mirror-loopback", "loopback-1");
-  if (!model) throw new Error("loopback model missing");
-  return { runtime, model };
-}
-
 function storeForComparison(): ReviewVerdictStore {
   return new ReviewVerdictStore({
     changedFiles: [
@@ -327,7 +187,7 @@ describe("Pi reviewer mirror-backed comparisons (jumi#1345)", () => {
       // use a local bare mirror as the sibling store for the reference clone.
       const mirror = join(root, "_review-mirrors", "personal", "housing_app.git");
       await mkdir(dirname(mirror), { recursive: true });
-      const cloneEnv = gitEnv();
+      const cloneEnv = gitTestEnv();
       await runGit(["clone", "-q", "--bare", `${origin}/personal/housing_app.git`, mirror], {
         cwd: dirname(mirror),
         env: cloneEnv,
@@ -354,7 +214,7 @@ describe("Pi reviewer mirror-backed comparisons (jumi#1345)", () => {
         cwd: control,
         stdout: "pipe",
         stderr: "pipe",
-        env: gitEnv({ TMPDIR: scratch }),
+        env: gitTestEnv({ TMPDIR: scratch }),
       });
       expect(shell.exitCode).not.toBe(0);
       expect(`${String(shell.stdout)}${String(shell.stderr)}`).toMatch(/unable to read|fatal|could not/i);
@@ -395,12 +255,10 @@ describe("Pi reviewer mirror-backed comparisons (jumi#1345)", () => {
         });
         await expect(readFile(join(workdir, ".git", "objects", "info", "alternates"), "utf8")).rejects.toThrow();
 
-        const { runtime, model } = await makeLoopback({
-          steps: [
-            { tool: "codemode", args: { code: comparisonCodemodeScript() } },
-            { tool: "jumi_set_verdict", args: { state: "success", reason: "done" } },
-          ],
-        });
+        const { runtime, model } = await makeLoopback("jumi-pi-mirror-loopback", [
+          { tool: "codemode", args: { code: comparisonCodemodeScript() } },
+          { tool: "jumi_set_verdict", args: { state: "success", reason: "done" } },
+        ]);
         const store = storeForComparison();
         const result = await runPiReviewAttempt({
           workdir,
@@ -437,7 +295,7 @@ describe("Pi reviewer mirror-backed comparisons (jumi#1345)", () => {
         await mkdir(scratchDir, { recursive: true });
         const tool = createGuardedPiBashTool({
           cwd: workdir,
-          env: gitEnv({ TMPDIR: scratchDir }),
+          env: gitTestEnv({ TMPDIR: scratchDir }),
           sandbox: { scratchDir, wrapperPath: reviewSandboxWrapperPath() },
         });
         const selfContained = await tool.execute(
@@ -495,7 +353,7 @@ describe("Pi reviewer mirror-backed comparisons (jumi#1345)", () => {
         await mkdir(scratchDir, { recursive: true });
         const tool = createGuardedPiBashTool({
           cwd: workdir,
-          env: gitEnv({ TMPDIR: scratchDir }),
+          env: gitTestEnv({ TMPDIR: scratchDir }),
           sandbox: { scratchDir, wrapperPath: reviewSandboxWrapperPath() },
         });
         const run = (command: string) => tool.execute("1", { command }, undefined, undefined, undefined);
@@ -620,12 +478,10 @@ describe("Pi reviewer mirror-backed comparisons (jumi#1345)", () => {
 
         const seams: PiJobSeams = {
           sessionDepsFor: async () => {
-            const { runtime, model } = await makeLoopback({
-              steps: [
-                { tool: "codemode", args: { code: comparisonCodemodeScript() } },
-                { tool: "jumi_set_verdict", args: { state: "success", reason: "done" } },
-              ],
-            });
+            const { runtime, model } = await makeLoopback("jumi-pi-mirror-loopback", [
+              { tool: "codemode", args: { code: comparisonCodemodeScript() } },
+              { tool: "jumi_set_verdict", args: { state: "success", reason: "done" } },
+            ]);
             return { modelRuntime: runtime, model, allowedFetchHosts: ["127.0.0.1"] };
           },
         };
