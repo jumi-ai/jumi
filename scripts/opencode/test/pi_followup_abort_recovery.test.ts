@@ -1,0 +1,586 @@
+import { describe, expect, test } from "bun:test";
+import { attachGithubRateLimitInfo, githubRateLimitInfoFromParts } from "../src/github_rate_limit.ts";
+import {
+  type AbortRetryCandidateFilter,
+  type AbortRetryGate,
+  type AbortRetryGateApi,
+  type AbortRetryGateDeps,
+  type AbortRetryTickDeps,
+  type AbortRetryTickResult,
+  abortRetryDeliveryFor,
+  abortRetrySourceIdFor,
+  checkPiFollowupAbortGates,
+  isAbortFailureText,
+  isAbortRetryCandidateRow,
+  isAbortRetryDelivery,
+  type LivePr,
+  recoverPiFollowupAbortsOnTick,
+} from "../src/pi_followup_abort_retry.ts";
+import {
+  nextPiFollowupAbortDueMs,
+  PI_FOLLOWUP_ABORT_CHECK_INTERVAL_MS,
+  PI_FOLLOWUP_ABORT_DEFER_DELAYS_MS,
+  PI_FOLLOWUP_ABORT_MAX_DELAY_MS,
+  PI_FOLLOWUP_ABORT_MIN_CHECK_INTERVAL_MS,
+  PI_FOLLOWUP_ABORT_WRITE_RETRY_MS,
+  piFollowupAbortDeferDelayMs,
+} from "../src/pi_followup_abort_schedule.ts";
+import {
+  listPiFollowupAbortRecoveries,
+  PI_FOLLOWUP_ABORT_RECOVERY_SCHEMA_SQL,
+  PI_FOLLOWUP_ABORT_RECOVERY_TABLE,
+  type PiFollowupAbortRecovery,
+  readPiFollowupAbortRecovery,
+} from "../src/pi_followup_abort_store.ts";
+import { MemoryReviewJobStore, type ReviewJobRecord } from "../src/review_jobs.ts";
+import type { IssueJob } from "../src/types.ts";
+
+const HEAD = "c".repeat(40);
+const BOT = "jumi-bot";
+const NOW = 1_700_000_000_000;
+const MINUTE = 60_000;
+
+function failedRow(overrides: Partial<ReviewJobRecord> = {}): ReviewJobRecord {
+  return {
+    id: 100,
+    jobKey: `follow-up:o/r#1284:${HEAD}`,
+    kind: "follow-up",
+    owner: "o",
+    repo: "r",
+    prNumber: 1284,
+    headSha: HEAD,
+    issueNumber: 7,
+    payload: {
+      issueNumber: 7,
+      title: "t",
+      body: "",
+      htmlUrl: "",
+      issueUpdatedAt: "",
+      defaultBranch: "main",
+      cloneUrl: "",
+      action: "completed",
+      generation: 3,
+    } as never,
+    delivery: "workflow-1",
+    state: "failed",
+    attempt: 1,
+    leasedBy: null,
+    leasedUntil: null,
+    resultMarkdown: null,
+    resultRunner: null,
+    resultReason: null,
+    error: "pi worker failed: The operation was aborted.",
+    pendingStatusAt: null,
+    publishedAt: null,
+    prUpdatedAt: null,
+    cancelRequested: false,
+    harnessMode: "pi",
+    createdAt: NOW,
+    updatedAt: NOW,
+    ...overrides,
+  } as ReviewJobRecord;
+}
+
+function openPr(overrides: Record<string, unknown> = {}) {
+  return {
+    number: 1284,
+    state: "open",
+    merged: false,
+    merged_at: null,
+    draft: false,
+    title: "fix red",
+    body: "Closes #7",
+    user: { login: "author" },
+    head: { sha: HEAD, ref: "jumi/issue-7-work", repo: { full_name: "o/r" } },
+    base: { ref: "main" },
+    html_url: "https://github.com/o/r/pull/1284",
+    ...overrides,
+  };
+}
+
+function forge(
+  opts: {
+    pr?: Record<string, unknown>;
+    issue?: unknown;
+    issueLabel?: string;
+    statuses?: unknown[];
+    checkRuns?: unknown[];
+    actionJobs?: unknown[];
+    repoFile?: string | null;
+    getPR?: (owner: string, repo: string, prNumber: number) => Promise<unknown>;
+  } = {}
+) {
+  const calls = {
+    getPR: 0,
+    getIssue: 0,
+    getRepo: 0,
+    getRepoFile: 0,
+    listCommitStatuses: 0,
+    listCheckRuns: 0,
+    listActionJobs: 0,
+  };
+  const label = opts.issueLabel ?? "jumi";
+  const api = {
+    getPR: async (owner: string, repo: string, prNumber: number) => {
+      calls.getPR++;
+      if (opts.getPR) return opts.getPR(owner, repo, prNumber);
+      return openPr(opts.pr);
+    },
+    getIssue: async () => {
+      calls.getIssue++;
+      return opts.issue ?? { state: "open", labels: [{ name: label }] };
+    },
+    listCommitStatuses: async () => {
+      calls.listCommitStatuses++;
+      return opts.statuses ?? [{ context: "ci/build", state: "failure" }];
+    },
+    listCheckRuns: async () => {
+      calls.listCheckRuns++;
+      return opts.checkRuns ?? [{ context: "ci/test", state: "failure", conclusion: "failure" }];
+    },
+    listActionJobs: async () => {
+      calls.listActionJobs++;
+      return opts.actionJobs ?? [];
+    },
+    getRepo: async () => {
+      calls.getRepo++;
+      return { default_branch: "main" };
+    },
+    getRepoFile: async (_owner: string, repo: string, _path: string) => {
+      calls.getRepoFile++;
+      if (repo === "jumi-config" || repo === ".jumi") return { found: false };
+      if (opts.repoFile === null) return { found: false };
+      if (typeof opts.repoFile === "string") return { found: true, content: opts.repoFile };
+      return { found: false };
+    },
+    getCollaboratorPermission: async () => ({ permission: "write" }),
+    listPullReviews: async () => [],
+    getActionJobLogs: async () => "",
+  };
+  return { api, calls };
+}
+
+function policy(extra: Record<string, unknown> = {}) {
+  return {
+    botUsername: BOT,
+    home: "/tmp/jumi-home",
+    forgeKind: "github",
+    harnessMode: "legacy",
+    ...extra,
+  };
+}
+
+function seed(store: MemoryReviewJobStore, ...rows: ReviewJobRecord[]) {
+  for (const row of rows) (store as unknown as { rows: ReviewJobRecord[] }).rows.push(row);
+}
+
+function tick(store: MemoryReviewJobStore, api: unknown, nowMs: number, extra: Partial<AbortRetryTickDeps> = {}) {
+  return recoverPiFollowupAbortsOnTick({
+    store: store as never,
+    api: api as never,
+    policy: policy(),
+    workerHarnessMode: "pi",
+    logger: () => undefined,
+    nowMs,
+    ...extra,
+  } as AbortRetryTickDeps);
+}
+
+describe("aborted follow-up recovery persistence and pacing", () => {
+  test("schedule ladder is 1, 2, 5, then 15 minutes capped", () => {
+    expect(PI_FOLLOWUP_ABORT_DEFER_DELAYS_MS).toEqual([60_000, 120_000, 300_000, 900_000]);
+    expect(PI_FOLLOWUP_ABORT_MAX_DELAY_MS).toBe(15 * MINUTE);
+    expect(PI_FOLLOWUP_ABORT_MIN_CHECK_INTERVAL_MS).toBe(MINUTE);
+    expect(PI_FOLLOWUP_ABORT_CHECK_INTERVAL_MS).toBe(MINUTE);
+    expect(PI_FOLLOWUP_ABORT_WRITE_RETRY_MS).toBe(MINUTE);
+    expect([0, 1, 2, 3, 8].map((n) => piFollowupAbortDeferDelayMs(n))).toEqual([
+      MINUTE,
+      2 * MINUTE,
+      5 * MINUTE,
+      15 * MINUTE,
+      15 * MINUTE,
+    ]);
+    expect(nextPiFollowupAbortDueMs(NOW, 0)).toBe(NOW + MINUTE);
+    expect(PI_FOLLOWUP_ABORT_RECOVERY_TABLE).toBeTruthy();
+  });
+
+  test("label-only pickup queues, assignment-only retires, and a custom label applies", async () => {
+    const labelStore = new MemoryReviewJobStore();
+    seed(labelStore, failedRow());
+    const labelForge = forge({ issue: { state: "open", labels: [{ name: "jumi" }] } });
+    const queued = await tick(labelStore, labelForge.api, NOW);
+    expect(queued.queued).toBe(1);
+
+    const assignmentStore = new MemoryReviewJobStore();
+    seed(assignmentStore, failedRow({ id: 101 }));
+    const assignmentForge = forge({
+      issue: { state: "open", labels: [], assignee: { login: BOT }, assignees: [{ login: BOT }] },
+    });
+    const retired = await tick(assignmentStore, assignmentForge.api, NOW);
+    expect(retired.queued).toBe(0);
+    expect(retired.settled).toBe(1);
+    expect(await readPiFollowupAbortRecovery(assignmentStore, 101)).toMatchObject({ state: "retired" });
+
+    const customStore = new MemoryReviewJobStore();
+    seed(customStore, failedRow({ id: 102 }));
+    const customForge = forge({
+      issue: { state: "open", labels: [{ name: "here" }] },
+      repoFile: "pickup_label: here\n",
+    });
+    const custom = await tick(customStore, customForge.api, NOW);
+    expect(custom.queued).toBe(1);
+
+    const wrongStore = new MemoryReviewJobStore();
+    seed(wrongStore, failedRow({ id: 103 }));
+    const wrongForge = forge({
+      issue: { state: "open", labels: [{ name: "jumi" }] },
+      repoFile: "pickup_label: here\n",
+    });
+    const wrong = await tick(wrongStore, wrongForge.api, NOW, {
+      policy: policy({ pickupLabel: "here" }) as never,
+    });
+    expect(wrong.queued).toBe(0);
+    expect(wrong.settled).toBe(1);
+  });
+
+  test("older ordinary rows do not supersede; a newer ordinary follow-up retires", async () => {
+    for (const [name, siblingId, expected] of [
+      ["older", 90, 1],
+      ["newer", 110, 0],
+    ] as const) {
+      const store = new MemoryReviewJobStore();
+      seed(
+        store,
+        failedRow({ id: 100 }),
+        failedRow({ id: siblingId, state: "succeeded", error: null, delivery: `old-${siblingId}` })
+      );
+      const api = forge();
+      const result = await tick(store, api.api, NOW + (name === "older" ? 0 : 10 * MINUTE));
+      expect(result.queued).toBe(expected);
+    }
+    const conflictStore = new MemoryReviewJobStore();
+    seed(
+      conflictStore,
+      failedRow({ id: 100 }),
+      failedRow({ id: 110, kind: "conflict", state: "succeeded", error: null, delivery: "conflict-1" })
+    );
+    expect((await tick(conflictStore, forge().api, NOW)).queued).toBe(1);
+  });
+
+  test("pending CI persists deferrals 1, 2, 5, 15 and zero early reads after restart", async () => {
+    const store = new MemoryReviewJobStore();
+    seed(store, failedRow());
+    const pendingForge = forge({
+      statuses: [{ context: "ci/build", state: "pending" }],
+      checkRuns: [],
+    });
+    const first = await tick(store, pendingForge.api, NOW);
+    expect(first.deferred).toBe(1);
+    expect(pendingForge.calls.getPR).toBe(1);
+    let rec = await readPiFollowupAbortRecovery(store, 100);
+    expect(rec?.dueAtMs).toBe(NOW + MINUTE);
+    expect(rec?.deferrals).toBe(1);
+    expect(rec?.error).toBe("pi worker failed: The operation was aborted.");
+
+    const early = await tick(store, pendingForge.api, NOW + MINUTE - 1);
+    expect(early.scanned).toBe(0);
+    expect(pendingForge.calls.getPR).toBe(1);
+
+    const second = await tick(store, pendingForge.api, NOW + MINUTE);
+    expect(second.deferred).toBe(1);
+    expect(pendingForge.calls.getPR).toBe(2);
+    rec = await readPiFollowupAbortRecovery(store, 100);
+    expect(rec?.dueAtMs).toBe(NOW + MINUTE + 2 * MINUTE);
+
+    const third = await tick(store, pendingForge.api, NOW + 3 * MINUTE);
+    expect(third.deferred).toBe(1);
+    rec = await readPiFollowupAbortRecovery(store, 100);
+    expect(rec?.dueAtMs).toBe(NOW + 3 * MINUTE + 5 * MINUTE);
+
+    const fourth = await tick(store, pendingForge.api, NOW + 8 * MINUTE);
+    expect(fourth.deferred).toBe(1);
+    rec = await readPiFollowupAbortRecovery(store, 100);
+    expect(rec?.dueAtMs).toBe(NOW + 8 * MINUTE + 15 * MINUTE);
+
+    const fifth = await tick(store, pendingForge.api, NOW + 23 * MINUTE);
+    expect(fifth.deferred).toBe(1);
+    rec = await readPiFollowupAbortRecovery(store, 100);
+    expect(rec?.dueAtMs).toBe(NOW + 23 * MINUTE + 15 * MINUTE);
+  });
+
+  test("at most one scheduled check per minute, first immediate, and due work behind irrelevant or retired matches", async () => {
+    const store = new MemoryReviewJobStore();
+    for (let i = 0; i < 50; i++) {
+      seed(
+        store,
+        failedRow({
+          id: 1000 + i,
+          headSha: `${i}`.padStart(40, "0"),
+          harnessMode: undefined,
+          issueNumber: 20 + i,
+          prNumber: 2000 + i,
+          jobKey: `follow-up:o/r#${2000 + i}:${`${i}`.padStart(40, "0")}`,
+        })
+      );
+      seed(
+        store,
+        failedRow({
+          id: 2000 + i,
+          headSha: `${i}`.padStart(40, "0"),
+          cancelRequested: true,
+          issueNumber: 30 + i,
+          prNumber: 3000 + i,
+          jobKey: `follow-up:o/r#${3000 + i}:${`${i}`.padStart(40, "0")}`,
+        })
+      );
+    }
+    seed(store, failedRow({ id: 5000 }));
+    const api = forge();
+    const result = await tick(store, api.api, NOW);
+    expect(result.scanned).toBe(1);
+    expect(result.queued).toBe(1);
+    expect(api.calls.getPR).toBe(2); // gate check + pre-start revalidation
+    const again = await tick(store, api.api, NOW + 59_000);
+    expect(again.scanned).toBe(0);
+    expect(api.calls.getPR).toBe(2);
+  });
+
+  test("403/429 honors the stated reset and stops the pass", async () => {
+    const store = new MemoryReviewJobStore();
+    seed(store, failedRow({ id: 1 }));
+    seed(store, failedRow({ id: 2, prNumber: 1285, issueNumber: 8, jobKey: `follow-up:o/r#1285:${HEAD}` }));
+    const resetAt = NOW + 10 * MINUTE;
+    let reads = 0;
+    const api = forge({
+      getPR: async (_owner, _repo, prNumber) => {
+        reads++;
+        if (prNumber === 1284) {
+          throw attachGithubRateLimitInfo(
+            new Error("GitHub API GET /pulls/1284 → 429: rate limit exceeded"),
+            githubRateLimitInfoFromParts({
+              status: 429,
+              headers: { reset: String(Math.floor(resetAt / 1000)), remaining: "0" },
+              body: "rate limit exceeded",
+              nowMs: NOW,
+            })
+          );
+        }
+        return openPr({ number: prNumber });
+      },
+    });
+    const first = await tick(store, api.api, NOW);
+    expect(first.deferred).toBe(1);
+    expect(reads).toBe(1);
+    const rec = await readPiFollowupAbortRecovery(store, 1);
+    expect(rec?.dueAtMs).toBe(resetAt);
+    const early = await tick(store, api.api, resetAt - 1000);
+    expect(early.scanned).toBe(0);
+    expect(reads).toBe(1);
+  });
+
+  test("unreadable evidence and ambiguous 404s defer; green and handled retire", async () => {
+    for (const [name, apiOpts] of [
+      [
+        "pr-404",
+        {
+          getPR: async () => {
+            throw new Error("GitHub API GET /pulls/1284 → 404: Not Found");
+          },
+        },
+      ],
+      ["pr-partial", { pr: { title: undefined } }],
+      ["issue-missing", { issue: { state: "open" } }],
+      ["ci-partial", { statuses: [{}] }],
+      ["action-missing-conclusion", { actionJobs: [{ id: 1, name: "build", head_sha: HEAD, status: "completed" }] }],
+    ] as const) {
+      const store = new MemoryReviewJobStore();
+      seed(store, failedRow());
+      const result = await tick(store, forge(apiOpts as never).api, NOW);
+      expect([name, result.queued, result.deferred]).toEqual([name, 0, 1]);
+      expect((await readPiFollowupAbortRecovery(store, 100))?.state).toBe("active");
+    }
+    for (const [name, apiOpts] of [
+      ["green", { statuses: [{ context: "ci/build", state: "success" }], checkRuns: [] }],
+      [
+        "jumi-excluded",
+        {
+          statuses: [
+            { context: "jumi/opencode-review", state: "failure" },
+            { context: "ci/build", state: "success" },
+          ],
+          checkRuns: [],
+        },
+      ],
+    ] as const) {
+      const store = new MemoryReviewJobStore();
+      seed(store, failedRow());
+      const result = await tick(store, forge(apiOpts as never).api, NOW);
+      expect([name, result.queued, result.settled]).toEqual([name, 0, 1]);
+      expect((await readPiFollowupAbortRecovery(store, 100))?.state).toBe("retired");
+    }
+  });
+
+  test("failed writes reread and retry only the missing effect, and a possible start is never refilled", async () => {
+    const store = new MemoryReviewJobStore();
+    seed(store, failedRow());
+    // Enqueue fails before commit; the start is retried after the paced delay
+    // without another forge check.
+    const redForge = forge();
+    let failEnqueue = true;
+    const flaky = Object.create(store) as MemoryReviewJobStore & { enqueueIssue: typeof store.enqueueIssue };
+    flaky.enqueueIssue = (async (job: IssueJob) => {
+      if (failEnqueue) throw new Error("ledger blip");
+      return store.enqueueIssue(job);
+    }) as never;
+    (flaky as unknown as Record<string, unknown>).skipLatches = store.skipLatches;
+    (flaky as unknown as Record<string, unknown>).sits = store.sits;
+    (flaky as unknown as Record<string, unknown>).get = store.get.bind(store);
+    (flaky as unknown as Record<string, unknown>).listRowsForNumber = store.listRowsForNumber.bind(store);
+    (flaky as unknown as Record<string, unknown>).listInflight = store.listInflight.bind(store);
+    (flaky as unknown as Record<string, unknown>).isCancelRequested = store.isCancelRequested.bind(store);
+    (flaky as unknown as Record<string, unknown>).readIssueSkipLatch = store.readIssueSkipLatch.bind(store);
+    (flaky as unknown as Record<string, unknown>).wakeCauses = store.wakeCauses;
+    const first = await tick(flaky, redForge.api, NOW);
+    expect(first.deferred).toBe(1);
+    expect(redForge.calls.getPR).toBe(2);
+    expect((await readPiFollowupAbortRecovery(store, 100))?.state).toBe("starting");
+    const early = await tick(flaky, redForge.api, NOW + MINUTE - 1);
+    expect(early.scanned).toBe(0);
+    expect(redForge.calls.getPR).toBe(2);
+    failEnqueue = false;
+    const retried = await tick(flaky, redForge.api, NOW + MINUTE);
+    expect(retried.queued).toBe(1);
+    expect(redForge.calls.getPR).toBe(2);
+    expect(await store.listInflight(10)).toHaveLength(1);
+
+    // Ambiguous enqueue that committed after throwing still yields one job.
+    const ambiguousStore = new MemoryReviewJobStore();
+    seed(ambiguousStore, failedRow({ id: 200 }));
+    const queuedRun = forge();
+    let throwAfter = true;
+    const ambiguous = Object.create(ambiguousStore) as MemoryReviewJobStore & {
+      enqueueIssue: typeof ambiguousStore.enqueueIssue;
+    };
+    ambiguous.enqueueIssue = (async (job: IssueJob) => {
+      const result = await ambiguousStore.enqueueIssue(job);
+      if (throwAfter) {
+        throwAfter = false;
+        throw new Error("connection reset after commit");
+      }
+      return result;
+    }) as never;
+    (ambiguous as unknown as Record<string, unknown>).skipLatches = ambiguousStore.skipLatches;
+    (ambiguous as unknown as Record<string, unknown>).sits = ambiguousStore.sits;
+    (ambiguous as unknown as Record<string, unknown>).get = ambiguousStore.get.bind(ambiguousStore);
+    (ambiguous as unknown as Record<string, unknown>).listRowsForNumber =
+      ambiguousStore.listRowsForNumber.bind(ambiguousStore);
+    (ambiguous as unknown as Record<string, unknown>).listInflight = ambiguousStore.listInflight.bind(ambiguousStore);
+    (ambiguous as unknown as Record<string, unknown>).isCancelRequested =
+      ambiguousStore.isCancelRequested.bind(ambiguousStore);
+    (ambiguous as unknown as Record<string, unknown>).readIssueSkipLatch =
+      ambiguousStore.readIssueSkipLatch.bind(ambiguousStore);
+    (ambiguous as unknown as Record<string, unknown>).wakeCauses = ambiguousStore.wakeCauses;
+    const ambiguousResult = await tick(ambiguous, queuedRun.api, NOW);
+    expect(ambiguousResult.queued).toBe(1);
+    expect(await ambiguousStore.listInflight(10)).toHaveLength(1);
+    expect((await readPiFollowupAbortRecovery(ambiguousStore, 200))?.state).toBe("started");
+    const after = await tick(ambiguous, queuedRun.api, NOW + 2 * MINUTE);
+    expect(after.queued).toBe(0);
+    expect(queuedRun.calls.getPR).toBe(2);
+  });
+
+  test("racing ticks and a normal wake yield one job", async () => {
+    const store = new MemoryReviewJobStore();
+    seed(store, failedRow());
+    const api = forge();
+    const [first, second] = await Promise.all([tick(store, api.api, NOW), tick(store, api.api, NOW)]);
+    expect(first.queued + second.queued).toBe(1);
+    expect(await store.listInflight(10)).toHaveLength(1);
+
+    const raceStore = new MemoryReviewJobStore();
+    seed(raceStore, failedRow({ id: 300 }));
+    const raceForge = forge();
+    const normalJob: IssueJob = {
+      delivery: "normal-wake",
+      owner: "o",
+      repo: "r",
+      issueNumber: 7,
+      action: "completed",
+      title: "ordinary",
+      body: "",
+      htmlUrl: "",
+      issueUpdatedAt: new Date(NOW).toISOString(),
+      defaultBranch: "main",
+      cloneUrl: "",
+      receivedAt: new Date(NOW).toISOString(),
+      mode: "follow-up",
+      prNumber: 1284,
+      headSha: HEAD,
+      trigger: { event: "workflow_job", sender: "github", workflowJobId: 99 },
+    };
+    const [recoveryResult, normalResult] = await Promise.all([
+      tick(raceStore, raceForge.api, NOW),
+      raceStore.enqueueIssue(normalJob),
+    ]);
+    expect(recoveryResult.queued + (normalResult.queued ? 1 : 0)).toBeGreaterThanOrEqual(1);
+    expect(await raceStore.listInflight(10)).toHaveLength(1);
+    expect(await raceStore.wakeCauses.countPending(`follow-up:o/r#1284:${HEAD}`)).toBe(0);
+  });
+
+  test("a second abort exhausts visibly and never starts a third attempt", async () => {
+    const store = new MemoryReviewJobStore();
+    seed(store, failedRow({ id: 100 }));
+    const api = forge();
+    const first = await tick(store, api.api, NOW);
+    expect(first.queued).toBe(1);
+    const recoveryRow = (await store.listInflight(10)).find((row) => isAbortRetryDelivery(row.delivery))!;
+    const rows = (store as unknown as { rows: ReviewJobRecord[] }).rows;
+    const stored = rows.find((row) => row.id === recoveryRow.id)!;
+    stored.state = "failed";
+    stored.error = "pi worker failed: The operation was aborted.";
+    stored.harnessMode = "pi";
+    const prReadsBefore = api.calls.getPR;
+    const exhausted = await tick(store, api.api, NOW + 2000);
+    expect(exhausted.exhausted).toBe(1);
+    expect(exhausted.queued).toBe(0);
+    expect(await store.sits.get("o", "r", 7)).toMatchObject({ reason: "terminal-result" });
+    const third = await tick(store, api.api, NOW + 3000);
+    expect(third.queued).toBe(0);
+    expect(api.calls.getPR).toBe(prReadsBefore);
+  });
+
+  test("tick result shape and helpers keep the public surface", async () => {
+    const store = new MemoryReviewJobStore();
+    const result = await tick(store, forge().api, NOW);
+    expect(result).toEqual({
+      scanned: 0,
+      queued: 0,
+      settled: 0,
+      deferred: 0,
+      exhausted: 0,
+    } satisfies AbortRetryTickResult);
+    expect(isAbortFailureText("The operation was aborted.")).toBe(true);
+    expect(isAbortRetryDelivery(abortRetryDeliveryFor(1))).toBe(true);
+    expect(abortRetrySourceIdFor(abortRetryDeliveryFor(42))).toBe(42);
+    const row = failedRow();
+    expect(
+      isAbortRetryCandidateRow(row, { forgeKind: "github", harnessMode: "pi" } satisfies AbortRetryCandidateFilter)
+    ).toBe(true);
+    const rec: PiFollowupAbortRecovery | undefined = await readPiFollowupAbortRecovery(store, 1);
+    expect(rec).toBeUndefined();
+    expect(await listPiFollowupAbortRecoveries(store)).toEqual([]);
+    const gate: AbortRetryGate = await checkPiFollowupAbortGates({
+      store: store as never,
+      api: forge().api as AbortRetryGateApi,
+      row,
+      policy: policy(),
+      nowMs: NOW,
+      logger: () => undefined,
+    } satisfies AbortRetryGateDeps);
+    expect(gate.action).toBe("settle");
+    const pr: LivePr = openPr();
+    expect(pr.state).toBe("open");
+    expect(PI_FOLLOWUP_ABORT_RECOVERY_TABLE).toBeTruthy();
+    expect(PI_FOLLOWUP_ABORT_RECOVERY_SCHEMA_SQL).toContain(PI_FOLLOWUP_ABORT_RECOVERY_TABLE);
+  });
+});

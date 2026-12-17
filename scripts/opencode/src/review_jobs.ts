@@ -30,6 +30,11 @@ import {
 import { memoryMergeDefaultClearShouldClear } from "./merge_default_clear.ts";
 import { type PiAttemptStamp, piAttemptStampFromRecord, piAttemptStampToRecord } from "./pi_attempt.ts";
 import { PI_CONFLICT_BASE_MOVED_PREFIX } from "./pi_conflict_retry.ts";
+import {
+  isPiFollowupAbortRecoveryExcludedMemory,
+  PI_FOLLOWUP_ABORT_RECOVERY_SCHEMA_SQL,
+  PI_FOLLOWUP_ABORT_RECOVERY_TABLE,
+} from "./pi_followup_abort_store.ts";
 import { parseSkipWhy } from "./pr_decision.ts";
 import {
   MemoryProvenanceStore,
@@ -102,6 +107,7 @@ import {
 import { deleteReviewStuckLatch } from "./stuck.ts";
 import { isExternalIssueJob } from "./tracker.ts";
 import type { IssueJob, IssueJobTrigger, ReviewJob } from "./types.ts";
+import { errorMessage } from "./util/error.ts";
 import { assertValidIssueJobForEnqueue } from "./worker_intent.ts";
 import {
   asRows,
@@ -2964,7 +2970,8 @@ export class MemoryReviewJobStore implements ReviewJobStore {
             row.kind === "follow-up" &&
             row.state === "failed" &&
             typeof row.error === "string" &&
-            /The operation was aborted/i.test(row.error)
+            /The operation was aborted/i.test(row.error) &&
+            !isPiFollowupAbortRecoveryExcludedMemory(this, row)
         )
         .sort((a, b) => a.id - b.id)
         .slice(0, cap)
@@ -4818,6 +4825,7 @@ export class PgReviewJobStore implements ReviewJobStore {
         await tx.unsafe(ISSUE_HANDOFFS_SCHEMA_SQL);
         await tx.unsafe(REVIEW_HANDOVER_PENDING_SCHEMA_SQL);
         await tx.unsafe(STRICT_REFRESH_SLOTS_SCHEMA_SQL);
+        await tx.unsafe(PI_FOLLOWUP_ABORT_RECOVERY_SCHEMA_SQL);
         await tx.unsafe(`ALTER TABLE strict_refresh_slots ADD COLUMN IF NOT EXISTS laps INTEGER NOT NULL DEFAULT 0`);
         await tx.unsafe(`ALTER TABLE strict_refresh_slots ADD COLUMN IF NOT EXISTS pending_job JSONB`);
         await tx.unsafe(
@@ -6233,12 +6241,35 @@ export class PgReviewJobStore implements ReviewJobStore {
   // Ledger scan for the abort-retry tick (belongs here: only the ledger sees every failed row).
   async listFollowupAbortCandidates(limit = 50): Promise<ReviewJobRecord[]> {
     const cap = Number.isFinite(limit) && limit > 0 ? Math.min(Math.floor(limit), 50) : 50;
-    const rows = asRows<ReviewJobRow>(
-      await this.sql.unsafe(
-        `SELECT * FROM review_jobs WHERE kind = 'follow-up' AND state = 'failed' AND error ILIKE '%The operation was aborted%' ORDER BY id ASC LIMIT $1`,
-        [cap]
-      )
-    );
+    const query = `SELECT r.* FROM review_jobs r
+      WHERE r.kind = 'follow-up' AND r.state = 'failed' AND r.error ILIKE '%The operation was aborted%'
+        AND NOT EXISTS (
+          SELECT 1 FROM ${PI_FOLLOWUP_ABORT_RECOVERY_TABLE} own
+          WHERE own.source_job_id = r.id AND own.state IN ('started', 'retired', 'exhausted')
+        )
+        AND (
+          r.delivery LIKE 'pi-abort-retry:%'
+          OR NOT EXISTS (
+            SELECT 1 FROM ${PI_FOLLOWUP_ABORT_RECOVERY_TABLE} same_head
+            WHERE same_head.owner = r.owner AND same_head.repo = r.repo
+              AND same_head.pr_number = r.pr_number
+              AND LOWER(same_head.head_sha) = LOWER(r.head_sha)
+              AND same_head.state IN ('started', 'retired', 'exhausted')
+          )
+        )
+      ORDER BY r.id ASC LIMIT $1`;
+    let rows: ReviewJobRow[];
+    try {
+      rows = asRows<ReviewJobRow>(await this.sql.unsafe(query, [cap]));
+    } catch (err) {
+      if (!/does not exist/i.test(errorMessage(err))) throw err;
+      rows = asRows<ReviewJobRow>(
+        await this.sql.unsafe(
+          `SELECT * FROM review_jobs WHERE kind = 'follow-up' AND state = 'failed' AND error ILIKE '%The operation was aborted%' ORDER BY id ASC LIMIT $1`,
+          [cap]
+        )
+      );
+    }
     return rows.map(mapRow);
   }
 

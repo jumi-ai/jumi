@@ -70,7 +70,7 @@ function redForge(headSha: string, opts: { pr?: Record<string, unknown> } = {}) 
   };
   return {
     getPR: async () => pr,
-    getIssue: async () => ({ state: "open", assignee: { login: BOT }, labels: [] }),
+    getIssue: async () => ({ state: "open", labels: [{ name: "jumi" }] }),
     listCommitStatuses: async () => [{ context: "ci/build", state: "failure" as const }],
     listCheckRuns: async () => [{ context: "ci/test", state: "failure" as const, conclusion: "failure" }],
     listActionJobs: async () => [],
@@ -120,7 +120,7 @@ describe("abort text helpers", () => {
     ).toBe(true);
   });
 
-  test("legacy abort rows defer with zero starts on the tick", async () => {
+  test("legacy abort rows are excluded from the candidate set with zero starts", async () => {
     const store = new MemoryReviewJobStore();
     (store as unknown as { rows: ReviewJobRecord[] }).rows.push(baseFailedRow({ harnessMode: undefined }));
     const result = await recoverPiFollowupAbortsOnTick({
@@ -131,7 +131,7 @@ describe("abort text helpers", () => {
       nowMs: Date.now(),
     });
     expect(result.queued).toBe(0);
-    expect(result.deferred).toBe(1);
+    expect(result.scanned).toBe(0);
     expect(await store.listInflight(10)).toHaveLength(0);
   });
 
@@ -208,7 +208,7 @@ describe("replay #1284 from an already-failed row", () => {
       api: api as never,
       policy: policy(),
       logger: () => undefined,
-      nowMs: Date.now() + 1000,
+      nowMs: Date.now() + 61_000,
     });
     expect(retry.queued).toBe(1);
   });
@@ -386,14 +386,14 @@ describe("transient faults and exhaustion", () => {
       api: redForge(HEAD) as never,
       policy: policy(),
       logger: () => undefined,
-      nowMs: Date.now() + 1000,
+      nowMs: Date.now() + 61_000,
     });
     expect(second.queued).toBe(1);
   });
 
   test("a second abort exhausts with no third automatic attempt", async () => {
     const store = new MemoryReviewJobStore();
-    (store as unknown as { rows: ReviewJobRecord[] }).rows.push(baseFailedRow({ id: 1 }));
+    (store as unknown as { rows: ReviewJobRecord[] }).rows.push(baseFailedRow({ id: 18499 }));
     const first = await recoverPiFollowupAbortsOnTick({
       store: store as never,
       api: redForge(HEAD) as never,
@@ -406,15 +406,8 @@ describe("transient faults and exhaustion", () => {
     const inflight = await store.listInflight(10);
     expect(inflight).toHaveLength(1);
     const recovery = inflight[0]!;
-    (store as unknown as { rows: ReviewJobRecord[] }).rows.push({
-      ...baseFailedRow({ id: 3, delivery: abortRetryDeliveryFor(1) }),
-      id: recovery.id,
-      jobKey: recovery.jobKey,
-      state: "failed",
-    } as ReviewJobRecord);
-    // Mark the stored inflight row as failed to simulate the second abort.
     const rows = (store as unknown as { rows: ReviewJobRecord[] }).rows;
-    const stored = rows.find((r) => r.id === recovery.id);
+    const stored = rows.find((r) => r.id === recovery.id && r.delivery === recovery.delivery);
     if (stored) {
       stored.state = "failed";
       stored.error = "pi worker failed: The operation was aborted.";
@@ -424,7 +417,7 @@ describe("transient faults and exhaustion", () => {
       api: redForge(HEAD) as never,
       policy: policy(),
       logger: () => undefined,
-      nowMs: Date.now() + 2000,
+      nowMs: Date.now() + 61_000,
     });
     expect(exhausted.exhausted).toBeGreaterThanOrEqual(1);
     expect(exhausted.queued).toBe(0);
@@ -433,7 +426,7 @@ describe("transient faults and exhaustion", () => {
       api: redForge(HEAD) as never,
       policy: policy(),
       logger: () => undefined,
-      nowMs: Date.now() + 3000,
+      nowMs: Date.now() + 122_000,
     });
     expect(third.queued).toBe(0);
   });
