@@ -69,7 +69,11 @@ import { guardAndPushPiWorkerBranch, settlePiClosedPrCheckoutSkip } from "./pi_p
 import {
   checkPiHandoff,
   classifyPiProviderOutcome,
+  formatPiReviewTimeoutReason,
   isPiBenignNormalStop,
+  isPiReviewTimeoutReason,
+  PI_HARNESS_AMBIENT_DESTINATION,
+  PI_HARNESS_CODEMODE_ESCAPE,
   PI_HARNESS_NO_VERDICT,
   type PiAdapterResult,
   type PiProviderOutcome,
@@ -284,7 +288,8 @@ export function piSessionToAdapterResult(
   status: "complete" | "incomplete",
   reason: string | undefined,
   message: string,
-  provider?: PiProviderOutcome | null
+  provider?: PiProviderOutcome | null,
+  timeout?: { timedOut?: boolean; timeoutMs?: number } | boolean
 ): PiAdapterResult {
   const telemetry: {
     usage?: PiProviderOutcome["usage"];
@@ -296,6 +301,33 @@ export function piSessionToAdapterResult(
   if (provider?.allowanceUsd !== undefined) telemetry.allowanceUsd = provider.allowanceUsd;
   if (provider?.tokenComplete !== undefined) telemetry.tokenComplete = provider.tokenComplete;
   if (provider?.allowanceComplete !== undefined) telemetry.allowanceComplete = provider.allowanceComplete;
+  if (status === "incomplete") {
+    // Explicit caller cancellation and guard failures take precedence over a
+    // racing timer. Timeout requires direct local timer evidence (result
+    // flag, provider timer stamp, or the exact harness reason), never SDK
+    // text, elapsed time, HTTP status, or an aborted stop alone.
+    const callerCancelled = reason === "Incomplete review: aborted";
+    const guardFailure = reason === PI_HARNESS_CODEMODE_ESCAPE || reason === PI_HARNESS_AMBIENT_DESTINATION;
+    const explicitTimedOut = typeof timeout === "boolean" ? timeout : timeout?.timedOut === true;
+    const timedOut =
+      !callerCancelled &&
+      !guardFailure &&
+      (explicitTimedOut || provider?.timedOutByTimer === true || isPiReviewTimeoutReason(reason));
+    if (timedOut) {
+      const limitMs = typeof timeout === "object" && timeout !== null ? timeout.timeoutMs : undefined;
+      const timeoutReason = isPiReviewTimeoutReason(reason)
+        ? reason
+        : formatPiReviewTimeoutReason(limitMs ?? provider?.timeoutLimitMs ?? 0);
+      const extra: { providerStatus?: number } = {};
+      if (provider?.status !== undefined) extra.providerStatus = provider.status;
+      return { kind: "provider-failure", message: timeoutReason, retryable: false, ...extra, ...telemetry };
+    }
+    if (guardFailure && reason) {
+      const extra: { providerStatus?: number } = {};
+      if (provider?.status !== undefined) extra.providerStatus = provider.status;
+      return { kind: "provider-failure", message: reason, retryable: false, ...extra, ...telemetry };
+    }
+  }
   if (status === "complete") {
     if (provider?.stopReason === "error" || provider?.stopReason === "aborted") {
       return classifyPiProviderOutcome(provider ?? null);
@@ -941,7 +973,13 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
           routeName: route.name,
           ...(route.effort ? { thinkingLevel: route.effort } : {}),
         });
-        return piSessionToAdapterResult(result.status, result.reason, "pi review session finished", result.provider);
+        return piSessionToAdapterResult(
+          result.status,
+          result.reason,
+          "pi review session finished",
+          result.provider,
+          result.timedOut ? { timedOut: true, timeoutMs: result.timeoutMs } : undefined
+        );
       },
     });
 
@@ -1062,14 +1100,23 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
         role,
         outcome: hop.status === "refused" ? "denied" : "provider-failure",
       });
+    const timeoutMessage =
+      hop.status !== "refused" && isPiReviewTimeoutReason(hop.result?.message) ? hop.result.message : undefined;
     const reason =
       hop.status === "refused"
         ? `pi refused: ${hop.reason ?? "route denied"}`
-        : `pi review failed: ${hop.result?.message ?? hop.reason ?? "provider failure"}`;
+        : (timeoutMessage ?? `pi review failed: ${hop.result?.message ?? hop.reason ?? "provider failure"}`);
     if (hop.status === "refused") {
       log(reason);
       await persistPi({ kind: "error", error: reason, piAttempt: stamp });
       return { status: "skipped", reason };
+    }
+    if (timeoutMessage !== undefined) {
+      // Direct local timer expiry is terminal: retain the same timeout
+      // reason in the ledger error/result reason, never a hop, quota hold,
+      // retry, or partial verdict publication.
+      await persistPi({ kind: "error", error: timeoutMessage, piAttempt: stamp });
+      throw new EngineFailedError(timeoutMessage, false);
     }
     const failedKind = hop.result?.kind ?? "provider-failure";
     if (failedKind === "quota") {

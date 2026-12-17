@@ -59,6 +59,7 @@ import { ownerPolicyField } from "./owner_required_gate.ts";
 import { pullAuthorCanPush } from "./permissions.ts";
 import { isPiFinalRetryMarker } from "./pi_final_retry.ts";
 import type { PiInfraRetryError } from "./pi_jobs.ts";
+import { isPiReviewTimeoutReason } from "./pi_profiles.ts";
 import type { EnqueueResult } from "./queue.ts";
 import { isQuotaWaitError, type QuotaCooldown } from "./quota.ts";
 import { handleReclaimPublishFailure } from "./reclaim_publish.ts";
@@ -1648,6 +1649,22 @@ export async function processEngineTick(
       },
       extendLease: () => store.heartbeat(row.id, leasedBy, effectiveLease),
       persistResult: async (persisted) => {
+        if (persisted.kind === "error" && isPiReviewTimeoutReason(persisted.error)) {
+          // A timeout is retained only for a still-owned, uncancelled leased
+          // review without an already saved result. A refused/thrown reread
+          // leaves settlement unconfirmed; an existing result is never
+          // overwritten so ordinary publication/reclaim can recover it.
+          let fresh: ReviewJobRecord | undefined;
+          try {
+            fresh = await store.get(row.id);
+          } catch (readErr) {
+            throw new Error(`pi timeout reread failed for job ${row.id}: ${errorMessage(readErr)}`);
+          }
+          if (!fresh || fresh.state !== "leased" || fresh.leasedBy !== leasedBy) {
+            throw new Error(`cannot save result for job ${row.id}`);
+          }
+          if (fresh.cancelRequested || hasPersistedResult(fresh)) return;
+        }
         await store.saveResult(row.id, leasedBy, {
           ...persisted,
           harnessMode: effectiveConfig.harnessMode ?? "legacy",
@@ -2077,17 +2094,31 @@ export async function processEngineTick(
       else await store.recordRoleSuccess("engine");
     }
     let published = false;
+    let current: ReviewJobRecord | undefined;
     try {
-      const current = await store.get(row.id);
-      if (current && current.leasedBy !== leasedBy) {
+      current = await store.get(row.id);
+    } catch (readErr) {
+      logger(`engine reread failed ${row.jobKey}: ${errorMessage(readErr)}`);
+    }
+    if (current && (current.state !== "leased" || current.leasedBy !== leasedBy)) {
+      // Lost ownership or supersession: stop without publishing or expiring.
+      published = true;
+    } else if (current?.cancelRequested) {
+      // Explicit cancellation racing the timeout wins: settle cancelled, no status.
+      try {
+        await store.markCancelled(row.id, leasedBy);
         published = true;
-      } else if (current && hasPersistedResult(current)) {
+      } catch (cancelErr) {
+        logger(`engine cancel settle failed ${row.jobKey}: ${errorMessage(cancelErr)}`);
+      }
+    } else if (current && hasPersistedResult(current)) {
+      try {
         const publishedResult = await publishAndCompleteJob(store, api, config, current, logger);
         recordJobCompleted(current.kind, publishedJobResult(current, publishedResult));
         published = true;
+      } catch (publishErr) {
+        logger(`engine publish failed ${row.jobKey}: ${errorMessage(publishErr)}`);
       }
-    } catch (publishErr) {
-      logger(`engine publish failed ${row.jobKey}: ${errorMessage(publishErr)}`);
     }
     if (!published) {
       if (shutdown) {
