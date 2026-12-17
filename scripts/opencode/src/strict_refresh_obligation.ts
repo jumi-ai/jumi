@@ -1,4 +1,5 @@
-import type { StrictRefreshSlotStore } from "./strict_refresh_queue.ts";
+import type { StrictRefreshPendingJob, StrictRefreshSlot, StrictRefreshSlotStore } from "./strict_refresh_queue.ts";
+import { errorMessage } from "./util/error.ts";
 
 /**
  * Durable strict-refresh obligation helpers (issue #894).
@@ -35,7 +36,7 @@ export function strictRetryBackoffMs(count: number): number {
 }
 
 /** Next retry state, or null when the bounded budget is exhausted. */
-export function nextStrictRetry(
+function nextStrictRetry(
   retryMarker: string | null | undefined,
   nowMs: number
 ): { marker: string; dueAtMs: number; count: number } | null {
@@ -44,6 +45,51 @@ export function nextStrictRetry(
   if (count > STRICT_REFRESH_RETRY_MAX_ATTEMPTS) return null;
   const firstFailAt = prev?.firstFailAt ?? nowMs;
   return { marker: encodeStrictRetryMarker(count, firstFailAt), dueAtMs: nowMs + strictRetryBackoffMs(count), count };
+}
+
+/**
+ * Advance the bounded retry budget for a held slot: record the retry with
+ * backoff or, once exhausted, surface the needs-kick state. Shared by the
+ * worker-settlement and tick-drain deferral paths.
+ */
+export async function scheduleStrictRetry(
+  slots: StrictRefreshSlotStore | undefined,
+  slot: Pick<StrictRefreshSlot, "owner" | "repo" | "baseBranch" | "prNumber" | "retryMarker">,
+  opts: {
+    generation: number;
+    pendingJob: StrictRefreshPendingJob | null | undefined;
+    reason: string;
+    nowMs: number;
+    log?: (message: string) => void;
+  }
+): Promise<void> {
+  if (!slots) return;
+  const next = nextStrictRetry(slot.retryMarker, opts.nowMs);
+  try {
+    if (!next) {
+      await slots.markNeedsKick(slot.owner, slot.repo, slot.baseBranch, opts.generation, opts.reason, opts.nowMs);
+      opts.log?.(
+        `strict refresh slot ${slot.owner}/${slot.repo}#${slot.baseBranch} needs attention (holder #${slot.prNumber}): ${opts.reason}`
+      );
+      return;
+    }
+    await slots.setRetry(
+      slot.owner,
+      slot.repo,
+      slot.baseBranch,
+      opts.generation,
+      next.marker,
+      next.dueAtMs,
+      opts.reason,
+      opts.nowMs,
+      opts.pendingJob ?? null
+    );
+    opts.log?.(
+      `strict refresh slot ${slot.owner}/${slot.repo}#${slot.baseBranch} retry ${next.count} for #${slot.prNumber} due in ${next.dueAtMs - opts.nowMs}ms: ${opts.reason}`
+    );
+  } catch (err) {
+    opts.log?.(`strict refresh retry defer failed: ${errorMessage(err)}`);
+  }
 }
 
 export function strictNeedsKickMessage(opts: {

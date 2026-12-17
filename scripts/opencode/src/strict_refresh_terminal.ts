@@ -4,7 +4,7 @@ import {
   type StrictRefreshPolicy,
   shouldEnqueueStrictRefreshOnPush,
 } from "./strict_refresh.ts";
-import { nextStrictRetry, strictNeedsKickMessage } from "./strict_refresh_obligation.ts";
+import { scheduleStrictRetry, strictNeedsKickMessage } from "./strict_refresh_obligation.ts";
 import {
   STRICT_REFRESH_SLOT_TIMEOUT_MS,
   type StrictRefreshPendingJob,
@@ -178,14 +178,6 @@ export async function settleStrictSlotForWorkerOutcome(opts: {
       if (!slot) return false;
       if (opts.expectedGeneration !== undefined && (slot.generation ?? 0) !== opts.expectedGeneration) return false;
       const generation = slot.generation ?? 1;
-      const next = nextStrictRetry(slot.retryMarker, now);
-      if (!next) {
-        await opts.slots.markNeedsKick(slot.owner, slot.repo, slot.baseBranch, generation, reason, now);
-        opts.log?.(
-          `strict refresh slot ${slot.owner}/${slot.repo}#${slot.baseBranch} needs attention (holder #${slot.prNumber}): ${reason}`
-        );
-        return false;
-      }
       const pending: StrictRefreshPendingJob | undefined =
         slot.pendingJob ??
         (opts.job.cloneUrl && opts.job.defaultBranch
@@ -204,20 +196,13 @@ export async function settleStrictSlotForWorkerOutcome(opts: {
               cloneUrl: opts.job.cloneUrl,
             }
           : undefined);
-      await opts.slots.setRetry(
-        slot.owner,
-        slot.repo,
-        slot.baseBranch,
+      await scheduleStrictRetry(opts.slots, slot, {
         generation,
-        next.marker,
-        next.dueAtMs,
+        pendingJob: pending ?? null,
         reason,
-        now,
-        pending ?? null
-      );
-      opts.log?.(
-        `strict refresh slot ${slot.owner}/${slot.repo}#${slot.baseBranch} retry ${next.count} for #${slot.prNumber} due in ${next.dueAtMs - now}ms: ${reason}`
-      );
+        nowMs: now,
+        ...(opts.log ? { log: opts.log } : {}),
+      });
       return false;
     }
     if (!shouldReleaseStrictSlotForTerminalOutcome(opts.job, opts.status, opts.reason)) return false;

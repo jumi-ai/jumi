@@ -18,7 +18,7 @@ import {
   resolveStrictPolicyWithFallback,
   withGiteaArmed,
 } from "./strict_refresh_gitea.ts";
-import { nextStrictRetry } from "./strict_refresh_obligation.ts";
+import { scheduleStrictRetry } from "./strict_refresh_obligation.ts";
 import {
   compareStrictRefreshOrder,
   isStrictRefreshBlocked,
@@ -202,6 +202,33 @@ export async function recordStrictDeferral(
 }
 
 /**
+ * Record deferred work discovered while a sibling is admitted or held: the
+ * obligation lives on the held slot (converted to admit-next on release or
+ * handoff) or as a due admit-next row on a free branch. Failing to write the
+ * obligation leaves the wake dropped, so callers log it.
+ */
+async function recordStrictSiblingDeferral(opts: {
+  slots: StrictRefreshSlotStore | undefined;
+  owner: string;
+  repo: string;
+  baseBranch: string;
+  reason: string;
+  nowMs: number;
+  log?: (message: string) => void;
+}): Promise<void> {
+  if (!opts.slots || !opts.baseBranch) return;
+  try {
+    const recorded = await opts.slots.ensureAdmitNextDeferred(opts.owner, opts.repo, opts.baseBranch, opts.nowMs);
+    if (!recorded) return;
+    opts.log?.(
+      `strict refresh wake deferred for ${opts.owner}/${opts.repo}#${opts.baseBranch} (${opts.reason}; tick retries)`
+    );
+  } catch (err) {
+    opts.log?.(`strict refresh defer failed: ${errorMessage(err)}`);
+  }
+}
+
+/**
  * Strict-refresh wakes for a branch push (any target branch, not only the
  * default). At most one merge-only job is admitted per repository and target
  * branch: the oldest ready candidate (see `collectReadyStrictCandidates`).
@@ -245,7 +272,7 @@ export async function shouldEnqueueStrictRefreshOnPush(
     log?.(`strict refresh open-pull lookup failed: ${errorMessage(err)}`);
     if (slots && opts?.recordDefer !== false) {
       try {
-        const recorded = await slots.ensureAdmitNextDue(owner, repo, branch, nowMs ?? Date.now());
+        const recorded = await slots.ensureAdmitNextDeferred(owner, repo, branch, nowMs ?? Date.now());
         if (recorded)
           log?.(`strict refresh push wake deferred for ${owner}/${repo}#${branch} (open-pull lookup failed)`);
       } catch (deferErr) {
@@ -293,7 +320,7 @@ export async function shouldEnqueueStrictRefreshOnPush(
     if (strict === "unknown") {
       if (slots && opts?.recordDefer !== false) {
         try {
-          const recorded = await slots.ensureAdmitNextDue(owner, repo, branch, nowMs ?? Date.now());
+          const recorded = await slots.ensureAdmitNextDeferred(owner, repo, branch, nowMs ?? Date.now());
           if (recorded) {
             log?.(
               `strict refresh push wake deferred for ${owner}/${repo}#${branch} (strictness unknown; tick retries)`
@@ -375,7 +402,9 @@ export async function shouldEnqueueStrictRefreshOnPush(
       // admit-next obligation so a tick retries instead of dropping the wake.
       if (slots && opts?.recordDefer !== false) {
         try {
-          const recorded = await slots.ensureAdmitNextDue(owner, repo, branch, nowMs ?? Date.now());
+          const recorded = deferReason
+            ? await slots.ensureAdmitNextDeferred(owner, repo, branch, nowMs ?? Date.now())
+            : await slots.ensureAdmitNextDue(owner, repo, branch, nowMs ?? Date.now());
           if (recorded) {
             log?.(`strict refresh push wake deferred for ${owner}/${repo}#${branch} (${reason}; tick retries)`);
           }
@@ -403,20 +432,6 @@ export async function shouldEnqueueStrictRefreshOnPush(
       ],
     };
   }
-  if (pushAncestryUnknown && slots && opts?.recordDefer !== false) {
-    // Partial live-ancestry failure with surviving ready PRs: the sibling
-    // still gets its turn below, but the unknown PRs must keep a durable
-    // admit-next obligation so a tick retries them instead of dropping
-    // the wake until an unrelated push/tick recreates it.
-    try {
-      const recorded = await slots.ensureAdmitNextDue(owner, repo, branch, nowMs ?? Date.now());
-      if (recorded) {
-        log?.(`strict refresh push wake deferred for ${owner}/${repo}#${branch} (ancestry unreadable; tick retries)`);
-      }
-    } catch (err) {
-      log?.(`strict refresh push defer failed: ${errorMessage(err)}`);
-    }
-  }
   const now = nowMs ?? Date.now();
   const outcome: { deferred?: boolean; reason?: string } = {};
   try {
@@ -436,12 +451,25 @@ export async function shouldEnqueueStrictRefreshOnPush(
       ...(hasPendingFollowUp ? { hasPendingFollowUp } : {}),
       ...(reviewLastEff ? { reviewLast: true as const } : {}),
       ...(collected.currentPrNumbers ? { currentPrNumbers: collected.currentPrNumbers } : {}),
-      ...(collected.deferredReason ? { deferredReason: collected.deferredReason } : {}),
+      ...(deferReason ? { deferredReason: deferReason } : {}),
       ...(opts?.retryDue ? { retryDue: true } : {}),
       outcome,
       nowMs: now,
       log,
     });
+    // The sibling deferral is recorded after admission so tryAdmit/handoff
+    // cannot wipe the branch-level obligation it leaves behind.
+    if ((deferReason || outcome.deferred) && slots && (admitted || opts?.recordDefer !== false)) {
+      await recordStrictSiblingDeferral({
+        slots,
+        owner,
+        repo,
+        baseBranch: branch,
+        reason: deferReason ?? outcome.reason ?? "deferred",
+        nowMs: now,
+        ...(log ? { log } : {}),
+      });
+    }
     if (!admitted) {
       return outcome.deferred
         ? { jobs: [], ...(outcome.reason ? { reason: outcome.reason } : {}), deferred: true }
@@ -464,7 +492,8 @@ export async function shouldEnqueueStrictRefreshOnPush(
     log?.(`strict refresh slot reconcile failed: ${errorMessage(err)}`);
     if (slots && opts?.recordDefer !== false) {
       try {
-        await slots.ensureAdmitNextDue(owner, repo, branch, nowMs ?? Date.now());
+        if (deferReason) await slots.ensureAdmitNextDeferred(owner, repo, branch, nowMs ?? Date.now());
+        else await slots.ensureAdmitNextDue(owner, repo, branch, nowMs ?? Date.now());
       } catch (deferErr) {
         log?.(`strict refresh push defer failed: ${errorMessage(deferErr)}`);
       }
@@ -495,39 +524,6 @@ export async function drainGithubRetryDueOnTick(opts: {
   const { slots, api, policy, slot, nowMs: now, log } = opts;
   const pending = slot.pendingJob;
   if (!pending) return { handled: false, enqueued: 0 };
-  const deferRetry = async (opts: {
-    generation: number;
-    retryMarker: string | null | undefined;
-    reason: string;
-    pendingJob: StrictRefreshPendingJob | null | undefined;
-  }): Promise<void> => {
-    const next = nextStrictRetry(opts.retryMarker, now);
-    try {
-      if (!next) {
-        await slots.markNeedsKick(slot.owner, slot.repo, slot.baseBranch, opts.generation, opts.reason, now);
-        log?.(
-          `strict refresh slot ${slot.owner}/${slot.repo}#${slot.baseBranch} needs attention (holder #${slot.prNumber}): ${opts.reason}`
-        );
-        return;
-      }
-      await slots.setRetry(
-        slot.owner,
-        slot.repo,
-        slot.baseBranch,
-        opts.generation,
-        next.marker,
-        next.dueAtMs,
-        opts.reason,
-        now,
-        opts.pendingJob ?? null
-      );
-      log?.(
-        `strict refresh slot ${slot.owner}/${slot.repo}#${slot.baseBranch} retry ${next.count} for #${slot.prNumber} due in ${next.dueAtMs - now}ms: ${opts.reason}`
-      );
-    } catch (err) {
-      log?.(`strict refresh retry defer failed: ${errorMessage(err)}`);
-    }
-  };
   let defaultBranch = (pending.defaultBranch ?? "").trim();
   let cloneUrl = (pending.cloneUrl ?? "").trim();
   let repoReadFailed = false;
@@ -542,11 +538,12 @@ export async function drainGithubRetryDueOnTick(opts: {
     }
   }
   if (!defaultBranch || !cloneUrl) {
-    await deferRetry({
+    await scheduleStrictRetry(slots, slot, {
       generation: slot.generation ?? 1,
-      retryMarker: slot.retryMarker,
-      reason: repoReadFailed ? "repo lookup failed" : "repo info unreadable",
       pendingJob: pending,
+      reason: repoReadFailed ? "repo lookup failed" : "repo info unreadable",
+      nowMs: now,
+      ...(log ? { log } : {}),
     });
     return { handled: true, enqueued: 0 };
   }
@@ -601,12 +598,17 @@ export async function drainGithubRetryDueOnTick(opts: {
   }
   if (result.deferred || held) {
     if (held) {
-      await deferRetry({
-        generation: slot.generation ?? 1,
-        retryMarker: held.retryMarker ?? slot.retryMarker,
-        reason: result.reason ?? (result.deferred ? "deferred" : "scan inconclusive"),
-        pendingJob: held.pendingJob ?? pending,
-      });
+      await scheduleStrictRetry(
+        slots,
+        { ...slot, retryMarker: held.retryMarker ?? slot.retryMarker },
+        {
+          generation: slot.generation ?? 1,
+          pendingJob: held.pendingJob ?? pending,
+          reason: result.reason ?? (result.deferred ? "deferred" : "scan inconclusive"),
+          nowMs: now,
+          ...(log ? { log } : {}),
+        }
+      );
     } else {
       try {
         await slots.deferAdmitNext?.(slot.owner, slot.repo, slot.baseBranch, now);
@@ -1320,6 +1322,19 @@ export async function shouldEnqueueStrictRefreshForPR(opts: {
   const finalBase = heldBefore?.baseSha || collected.liveTip || baseSha;
   const ready =
     gitea && !opts.reviewLast ? await keepGiteaBehind(api, collected.ready, owner, repo, opts.log) : collected.ready;
+  const recordSiblingDeferral = async () => {
+    const why = collected.deferredReason ?? opts.outcome?.reason;
+    if (!why) return;
+    await recordStrictSiblingDeferral({
+      slots,
+      owner,
+      repo,
+      baseBranch,
+      reason: why,
+      nowMs: now,
+      ...(opts.log ? { log: opts.log } : {}),
+    });
+  };
   if (ready.length === 0) {
     let keptReason: string | undefined;
     try {
@@ -1350,6 +1365,7 @@ export async function shouldEnqueueStrictRefreshForPR(opts: {
       opts.outcome.deferred = true;
       opts.outcome.reason ??= keptReason;
     }
+    if (collected.deferredReason) await recordSiblingDeferral();
     return null;
   }
   // Only the oldest ready candidate may hold the slot; a newer PR's activity
@@ -1358,8 +1374,9 @@ export async function shouldEnqueueStrictRefreshForPR(opts: {
   // re-refresh of the already-held oldest is suppressed here: the holder
   // already has its job and the triggering PR's tip may be stale.
   if (ready[0]?.number !== pr.number) {
+    let admitted: Pull | undefined;
     try {
-      const admitted = await reconcileStrictSlotForCandidates({
+      admitted = await reconcileStrictSlotForCandidates({
         slots,
         owner,
         repo,
@@ -1380,26 +1397,6 @@ export async function shouldEnqueueStrictRefreshForPR(opts: {
         nowMs: now,
         log: opts.log,
       });
-      if (!admitted || (heldBefore && admitted.number === heldBefore.prNumber)) return null;
-      return {
-        owner,
-        repo,
-        issueNumber: strictRefreshIssueNumber(admitted, owner, repo, policy.botUsername),
-        action: "push",
-        title: admitted.title,
-        body: admitted.body ?? "",
-        htmlUrl: admitted.html_url,
-        issueUpdatedAt: admitted.updated_at,
-        defaultBranch: opts.defaultBranch,
-        cloneUrl: opts.cloneUrl,
-        mode: "follow-up",
-        prNumber: admitted.number,
-        headSha: admitted.head.sha,
-        trigger: { event: "pull_request", sender: opts.sender ?? "pull_request" },
-        mergeOnly: true,
-        strictRefresh: true,
-        ...(finalBase ? { strictBaseSha: finalBase } : {}),
-      };
     } catch (err) {
       opts.log?.(`strict refresh slot reconcile failed: ${errorMessage(err)}`);
       if (opts.outcome) {
@@ -1407,10 +1404,31 @@ export async function shouldEnqueueStrictRefreshForPR(opts: {
         opts.outcome.reason ??= "slot reconcile failed";
       }
     }
-    return null;
+    if (collected.deferredReason || opts.outcome?.deferred) await recordSiblingDeferral();
+    if (!admitted || (heldBefore && admitted.number === heldBefore.prNumber)) return null;
+    return {
+      owner,
+      repo,
+      issueNumber: strictRefreshIssueNumber(admitted, owner, repo, policy.botUsername),
+      action: "push",
+      title: admitted.title,
+      body: admitted.body ?? "",
+      htmlUrl: admitted.html_url,
+      issueUpdatedAt: admitted.updated_at,
+      defaultBranch: opts.defaultBranch,
+      cloneUrl: opts.cloneUrl,
+      mode: "follow-up",
+      prNumber: admitted.number,
+      headSha: admitted.head.sha,
+      trigger: { event: "pull_request", sender: opts.sender ?? "pull_request" },
+      mergeOnly: true,
+      strictRefresh: true,
+      ...(finalBase ? { strictBaseSha: finalBase } : {}),
+    };
   }
+  let admitted: Pull | undefined;
   try {
-    const admitted = await reconcileStrictSlotForCandidates({
+    admitted = await reconcileStrictSlotForCandidates({
       slots,
       owner,
       repo,
@@ -1431,15 +1449,15 @@ export async function shouldEnqueueStrictRefreshForPR(opts: {
       nowMs: now,
       log: opts.log,
     });
-    if (!admitted || admitted.number !== pr.number) return null;
   } catch (err) {
     opts.log?.(`strict refresh slot reconcile failed: ${errorMessage(err)}`);
     if (opts.outcome) {
       opts.outcome.deferred = true;
       opts.outcome.reason ??= "slot reconcile failed";
     }
-    return null;
   }
+  if (collected.deferredReason || opts.outcome?.deferred) await recordSiblingDeferral();
+  if (!admitted || admitted.number !== pr.number) return null;
   return {
     owner,
     repo,
@@ -1580,7 +1598,7 @@ export async function shouldEnqueueStrictRefreshOnReviewGreen(opts: {
       log?.(`strict refresh review-green reconcile failed: ${errorMessage(err)}`);
       return defer(baseBranch);
     }
-    if (liveJob) return { job: liveJob, deferred: false };
+    if (liveJob) return { job: liveJob, deferred: outcome.deferred === true };
     if (outcome.deferred) return defer(baseBranch);
     return { job: null, deferred: false };
   }

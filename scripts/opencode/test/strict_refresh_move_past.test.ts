@@ -6,7 +6,7 @@ import {
   MemoryStrictRefreshSlotStore,
   STRICT_REFRESH_SLOT_TIMEOUT_MS,
 } from "../src/strict_refresh_queue.ts";
-import { expireStrictRefreshSlotsOnTick } from "../src/strict_refresh_terminal.ts";
+import { expireStrictRefreshSlotsOnTick, releaseStrictSlotForTerminalJob } from "../src/strict_refresh_terminal.ts";
 import type { IssueJob } from "../src/types.ts";
 
 function pull(number: number, overrides: Partial<Pull> = {}): Pull {
@@ -683,6 +683,89 @@ describe("GitHub strict refresh moves past current heads (#1375)", () => {
     expect(enqueued[0]?.prNumber).toBe(1371);
     expect(enqueued[0]?.strictBaseSha).toBe("base-tip");
     expect(await slots.listAdmitNextDue(FAR_FUTURE_MS)).toHaveLength(0);
+  });
+
+  test("a later failed status lookup survives admitting a ready sibling and holder release", async () => {
+    const slots = new MemoryStrictRefreshSlotStore();
+    let failStatus = true;
+    const pulls = [...replayPulls(), pull(1380)];
+    const { api } = liveGithub({
+      pulls,
+      behind: behindMap({ "head-1371": 2, "head-1380": 2 }),
+      statuses: (head) => {
+        if (failStatus && head === "head-1380") {
+          throw new Error("GitHub GET /repos/o/r/commits/head-1380/status → 503");
+        }
+        return [reviewCheck("success")];
+      },
+    });
+    const result = await shouldEnqueueStrictRefreshOnPush(pushPayload(), policy, api, undefined, slots, 1_000);
+    expect(result.jobs).toHaveLength(1);
+    expect(result.jobs[0]?.prNumber).toBe(1371);
+    const held = await slots.getSlot("o", "r", "main");
+    expect(held?.prNumber).toBe(1371);
+    expect(held?.admitNextDeferred).toBe(true);
+
+    // The holder's job ends terminally: the sibling deferral becomes a due
+    // admit-next obligation instead of dying with the release.
+    expect(
+      await releaseStrictSlotForTerminalJob({
+        slots,
+        owner: "o",
+        repo: "r",
+        prNumber: 1371,
+        headSha: "head-1371",
+        baseSha: "base-tip",
+        reason: "no-changes",
+        nowMs: 4_000,
+      })
+    ).toBe(true);
+    expect(await slots.listAdmitNextDue(4_000)).toEqual([{ owner: "o", repo: "r", baseBranch: "main" }]);
+
+    failStatus = false;
+    const enqueued: IssueJob[] = [];
+    await expireStrictRefreshSlotsOnTick({
+      slots,
+      api: api as never,
+      policy,
+      enqueueIssue: async (job) => {
+        enqueued.push(job);
+        return { queued: true, key: `k-${job.prNumber}` };
+      },
+      log: () => undefined,
+      nowMs: 5_000,
+    });
+    expect(enqueued).toHaveLength(1);
+    expect(enqueued[0]?.prNumber).toBe(1380);
+  });
+
+  test("review success keeps a later failed lookup deferred after admitting a sibling", async () => {
+    const slots = new MemoryStrictRefreshSlotStore();
+    const pulls = [...replayPulls(), pull(1380)];
+    const { api } = liveGithub({
+      pulls,
+      behind: behindMap({ "head-1371": 2, "head-1380": 2 }),
+      statuses: (head) => {
+        if (head === "head-1380") throw new Error("GitHub GET /repos/o/r/commits/head-1380/status → 503");
+        return [reviewCheck("success")];
+      },
+    });
+    const outcome = await enqueueStrictRefreshForGreenReview({
+      rawBody: statusPayload("head-1371"),
+      delivery: "d1",
+      api: api as never,
+      policy,
+      slots,
+      log: () => undefined,
+      nowMs: 1_000,
+      enqueue: async (job) => ({ queued: true, key: `strict:${job.prNumber}` }),
+    });
+    expect(outcome.outcome).toBe("queued");
+    const held = await slots.getSlot("o", "r", "main");
+    expect(held?.prNumber).toBe(1371);
+    expect(held?.admitNextDeferred).toBe(true);
+    await slots.releaseIfHolder("o", "r", "main", 1371, "head-1371", { nowMs: 4_000 });
+    expect(await slots.listAdmitNextDue(4_000)).toEqual([{ owner: "o", repo: "r", baseBranch: "main" }]);
   });
 
   test("a disarmed PR earns no refresh and the obligation is consumed conclusively", async () => {
