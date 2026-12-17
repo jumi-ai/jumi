@@ -263,6 +263,21 @@ export async function shouldEnqueueStrictRefreshOnPush(
         log?.(`strict refresh slot release failed: ${errorMessage(err)}`);
       }
     }
+    if (strict === "unknown") {
+      if (slots && opts?.recordDefer !== false) {
+        try {
+          const recorded = await slots.ensureAdmitNextDue(owner, repo, branch, nowMs ?? Date.now());
+          if (recorded) {
+            log?.(
+              `strict refresh push wake deferred for ${owner}/${repo}#${branch} (strictness unknown; tick retries)`
+            );
+          }
+        } catch (err) {
+          log?.(`strict refresh push defer failed: ${errorMessage(err)}`);
+        }
+      }
+      return { jobs: [], reason: "strictness unknown", deferred: true };
+    }
     return { jobs: [] };
   }
   let terminal: { prNumber: number; headSha: string; baseSha: string } | undefined;
@@ -312,42 +327,49 @@ export async function shouldEnqueueStrictRefreshOnPush(
   if (ready.length === 0) {
     // A holder that is now blocked or ineligible still needs releasing even
     // when no ready candidate remains: otherwise the queue stays stuck.
+    let keptReason: string | undefined;
     if (slots) {
       try {
-        await releaseStaleStrictSlot({
-          slots,
-          owner,
-          repo,
-          baseBranch: branch,
-          baseSha: effectiveBase,
-          pulls,
-          policy,
-          api,
-          defaultBranch,
-          requiredContexts,
-          ...(collected.currentPrNumbers ? { currentPrNumbers: collected.currentPrNumbers } : {}),
-          nowMs,
-          log,
-        });
+        if (
+          await releaseStaleStrictSlot({
+            slots,
+            owner,
+            repo,
+            baseBranch: branch,
+            baseSha: effectiveBase,
+            pulls,
+            policy,
+            api,
+            defaultBranch,
+            requiredContexts,
+            ...(collected.currentPrNumbers ? { currentPrNumbers: collected.currentPrNumbers } : {}),
+            nowMs,
+            log,
+          })
+        ) {
+          keptReason = "holder review not ready";
+        }
       } catch (err) {
         log?.(`strict refresh slot reconcile failed: ${errorMessage(err)}`);
+        keptReason = "slot reconcile failed";
       }
     }
-    if (deferReason) {
-      // Transient tip/compare failures, pending follow-ups and read failures
-      // must defer through the durable admit-next obligation so a tick
-      // retries instead of dropping the wake.
+    const reason = deferReason ?? keptReason;
+    if (reason) {
+      // Transient tip/compare failures, pending follow-ups, read failures and
+      // a kept holder whose review is not ready must defer through the durable
+      // admit-next obligation so a tick retries instead of dropping the wake.
       if (slots && opts?.recordDefer !== false) {
         try {
           const recorded = await slots.ensureAdmitNextDue(owner, repo, branch, nowMs ?? Date.now());
           if (recorded) {
-            log?.(`strict refresh push wake deferred for ${owner}/${repo}#${branch} (${deferReason}; tick retries)`);
+            log?.(`strict refresh push wake deferred for ${owner}/${repo}#${branch} (${reason}; tick retries)`);
           }
         } catch (err) {
           log?.(`strict refresh push defer failed: ${errorMessage(err)}`);
         }
       }
-      return { jobs: [], reason: deferReason, deferred: true };
+      return { jobs: [], reason, deferred: true };
     }
     return { jobs: [] };
   }
@@ -426,7 +448,14 @@ export async function shouldEnqueueStrictRefreshOnPush(
     };
   } catch (err) {
     log?.(`strict refresh slot reconcile failed: ${errorMessage(err)}`);
-    return { jobs: [] };
+    if (slots && opts?.recordDefer !== false) {
+      try {
+        await slots.ensureAdmitNextDue(owner, repo, branch, nowMs ?? Date.now());
+      } catch (deferErr) {
+        log?.(`strict refresh push defer failed: ${errorMessage(deferErr)}`);
+      }
+    }
+    return { jobs: [], reason: "slot reconcile failed", deferred: true };
   }
 }
 
@@ -526,8 +555,13 @@ export async function drainGithubRetryDueOnTick(opts: {
     log?.(`queued ${job.owner}/${job.repo}#${job.prNumber} delivery=${job.delivery} strict-refresh-retry`);
   }
   if (result.jobs.length > 0) return { handled: true, enqueued };
-  if (result.deferred) {
-    const held = await slots.getSlot(slot.owner, slot.repo, slot.baseBranch).catch(() => undefined);
+  let held: StrictRefreshSlot | undefined = slot;
+  try {
+    held = await slots.getSlot(slot.owner, slot.repo, slot.baseBranch);
+  } catch (err) {
+    log?.(`strict refresh retry slot lookup failed: ${errorMessage(err)}`);
+  }
+  if (result.deferred || held) {
     try {
       if (held) {
         await slots.setRetry(
@@ -537,7 +571,7 @@ export async function drainGithubRetryDueOnTick(opts: {
           slot.generation ?? 1,
           slot.retryMarker ?? "",
           now + admitNextBackoffMs(0),
-          result.reason ?? "deferred",
+          result.reason ?? (result.deferred ? "deferred" : "scan inconclusive"),
           now,
           held.pendingJob ?? pending
         );
@@ -583,11 +617,11 @@ async function releaseStaleStrictSlot(opts: {
   currentPrNumbers?: readonly number[];
   nowMs?: number;
   log?: (message: string) => void;
-}): Promise<void> {
+}): Promise<boolean> {
   const { slots, owner, repo, baseBranch, baseSha, pulls, policy, api, defaultBranch, requiredContexts, log } = opts;
   const now = opts.nowMs ?? Date.now();
   const held = await slots.getSlot(owner, repo, baseBranch);
-  if (!held) return;
+  if (!held) return false;
   const generation = held.generation ?? 1;
   const fencedRelease = (terminal?: { prNumber: number; headSha: string; baseSha: string; reason: string }) =>
     slots.releaseIfHolder(owner, repo, baseBranch, held.prNumber, held.headSha, {
@@ -598,24 +632,24 @@ async function releaseStaleStrictSlot(opts: {
   if (now - held.admittedAtMs > STRICT_REFRESH_SLOT_TIMEOUT_MS) {
     await fencedRelease({ prNumber: held.prNumber, headSha: held.headSha, baseSha: held.baseSha, reason: "timeout" });
     log?.(`strict refresh slot ${owner}/${repo}#${baseBranch} timed out for #${held.prNumber}`);
-    return;
+    return false;
   }
   if (opts.currentPrNumbers?.includes(held.prNumber)) {
     await fencedRelease();
     log?.(`strict refresh slot ${owner}/${repo}#${baseBranch} released (holder #${held.prNumber} current)`);
-    return;
+    return false;
   }
   const gitea = isGiteaStrictForge(api, policy as { forgeKind?: string });
   const holder = await strictHolderPull({ api, owner, repo, pulls, prNumber: held.prNumber, gitea, log });
   if (!holder) {
     await fencedRelease();
     log?.(`strict refresh slot ${owner}/${repo}#${baseBranch} released (holder #${held.prNumber} gone)`);
-    return;
+    return false;
   }
   if (!isStrictRefreshCandidate(holder, owner, repo, policy.botUsername, policy)) {
     await fencedRelease();
     log?.(`strict refresh slot ${owner}/${repo}#${baseBranch} released (holder #${held.prNumber} ineligible)`);
-    return;
+    return false;
   }
   if (
     await isStrictRefreshLeftToAuthor(
@@ -629,7 +663,7 @@ async function releaseStaleStrictSlot(opts: {
   ) {
     await fencedRelease();
     log?.(`strict refresh slot ${owner}/${repo}#${baseBranch} released (holder #${held.prNumber} left to author)`);
-    return;
+    return false;
   }
   if (
     gitea
@@ -638,7 +672,9 @@ async function releaseStaleStrictSlot(opts: {
   ) {
     await fencedRelease({ prNumber: holder.number, headSha: holder.head.sha, baseSha, reason: "blocked" });
     log?.(`strict refresh slot ${owner}/${repo}#${baseBranch} released (holder #${held.prNumber} blocked)`);
+    return false;
   }
+  return true;
 }
 
 /**
@@ -938,6 +974,10 @@ async function reconcileStrictSlotForCandidates(opts: {
     // the fix loop still owns it). Keep the slot: a later review-green wake
     // or push re-reconciles instead of handing the slot to a newer PR.
     // Review-last skips this gate: review runs after refresh.
+    if (opts.outcome) {
+      opts.outcome.deferred = true;
+      opts.outcome.reason ??= "holder review not ready";
+    }
     return undefined;
   }
   const nb = baseSha || held.baseSha;
@@ -1252,24 +1292,34 @@ export async function shouldEnqueueStrictRefreshForPR(opts: {
   const ready =
     gitea && !opts.reviewLast ? await keepGiteaBehind(api, collected.ready, owner, repo, opts.log) : collected.ready;
   if (ready.length === 0) {
+    let keptReason: string | undefined;
     try {
-      await releaseStaleStrictSlot({
-        slots,
-        owner,
-        repo,
-        baseBranch,
-        baseSha: finalBase,
-        pulls,
-        policy,
-        api,
-        defaultBranch: opts.defaultBranch,
-        requiredContexts,
-        ...(collected.currentPrNumbers ? { currentPrNumbers: collected.currentPrNumbers } : {}),
-        nowMs: now,
-        log: opts.log,
-      });
+      if (
+        await releaseStaleStrictSlot({
+          slots,
+          owner,
+          repo,
+          baseBranch,
+          baseSha: finalBase,
+          pulls,
+          policy,
+          api,
+          defaultBranch: opts.defaultBranch,
+          requiredContexts,
+          ...(collected.currentPrNumbers ? { currentPrNumbers: collected.currentPrNumbers } : {}),
+          nowMs: now,
+          log: opts.log,
+        })
+      ) {
+        keptReason = "holder review not ready";
+      }
     } catch (err) {
       opts.log?.(`strict refresh slot reconcile failed: ${errorMessage(err)}`);
+      keptReason = "slot reconcile failed";
+    }
+    if (keptReason && opts.outcome) {
+      opts.outcome.deferred = true;
+      opts.outcome.reason ??= keptReason;
     }
     return null;
   }
@@ -1323,6 +1373,10 @@ export async function shouldEnqueueStrictRefreshForPR(opts: {
       };
     } catch (err) {
       opts.log?.(`strict refresh slot reconcile failed: ${errorMessage(err)}`);
+      if (opts.outcome) {
+        opts.outcome.deferred = true;
+        opts.outcome.reason ??= "slot reconcile failed";
+      }
     }
     return null;
   }
@@ -1351,6 +1405,10 @@ export async function shouldEnqueueStrictRefreshForPR(opts: {
     if (!admitted || admitted.number !== pr.number) return null;
   } catch (err) {
     opts.log?.(`strict refresh slot reconcile failed: ${errorMessage(err)}`);
+    if (opts.outcome) {
+      opts.outcome.deferred = true;
+      opts.outcome.reason ??= "slot reconcile failed";
+    }
     return null;
   }
   return {
@@ -1791,6 +1849,10 @@ export async function enqueueStrictRefreshForGreenReview(opts: {
       if (target && opts.slots) {
         try {
           recorded = await opts.slots.ensureAdmitNextDue(owner, repo, target, now);
+          if (!recorded) {
+            const held = await opts.slots.getSlot(owner, repo, target).catch(() => undefined);
+            if (held) return { outcome: "deferred" };
+          }
         } catch (err) {
           log?.(`strict refresh review-green defer failed: ${errorMessage(err)}`);
         }

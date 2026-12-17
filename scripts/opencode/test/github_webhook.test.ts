@@ -767,7 +767,7 @@ describe("POST /webhooks/github", () => {
       };
     }
 
-    function strictReconcileDeps(fullPr: unknown) {
+    function strictReconcileDeps(fullPr: unknown, apiOverrides: Record<string, unknown> = {}) {
       const store = new MemoryReviewJobStore();
       const workerJobs: IssueJob[] = [];
       const deps = {
@@ -785,6 +785,7 @@ describe("POST /webhooks/github", () => {
             getBranch: async () => ({ protected: true, strict: true }),
             listCommitStatuses: async () => [{ context: "jumi/opencode-review", state: "success" }],
             listCheckRuns: async () => [],
+            ...apiOverrides,
           },
         },
         logger: () => {},
@@ -875,6 +876,47 @@ describe("POST /webhooks/github", () => {
       expect(workerJobs).toHaveLength(1);
       expect(store.rows).toHaveLength(1);
       expect(store.rows[0]?.error).toBeNull();
+    });
+
+    test("a deferred scan records admit-next on the PR base ref", async () => {
+      const { store, deps } = strictReconcileDeps(strictFullPr("behind"), {
+        listOpenPulls: async () => {
+          throw new Error("GitHub GET /repos/kirmanak/demo/pulls → 503");
+        },
+      });
+      const response = await handleGithubWebhookEvent(
+        synchronizeRaw(),
+        "pull_request",
+        "delivery-deferred-pr",
+        strictPolicy(),
+        deps as never
+      );
+      expect(response.status).toBe(202);
+      expect(await store.strictSlots.listAdmitNextDue(Date.now() + 1_000)).toEqual([
+        { owner: "kirmanak", repo: "demo", baseBranch: "main" },
+      ]);
+    });
+
+    test("a deferred scan that cannot record reports failure for redelivery", async () => {
+      const base = strictReconcileDeps(strictFullPr("behind"), {
+        listOpenPulls: async () => {
+          throw new Error("GitHub GET /repos/kirmanak/demo/pulls → 503");
+        },
+      });
+      const failingSlots = Object.assign(Object.create(base.store.strictSlots), {
+        ensureAdmitNextDue: async () => false,
+        getSlot: async () => undefined,
+      });
+      const deps = { ...base.deps, strictSlots: failingSlots };
+      const response = await handleGithubWebhookEvent(
+        synchronizeRaw(),
+        "pull_request",
+        "delivery-deferred-fail",
+        strictPolicy(),
+        deps as never
+      );
+      expect(response.status).toBe(503);
+      expect(base.store.rows).toHaveLength(0);
     });
   });
 

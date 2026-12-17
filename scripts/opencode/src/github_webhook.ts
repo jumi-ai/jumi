@@ -868,6 +868,7 @@ export async function handleGithubWebhookEvent(
                 } catch {
                   strictReviewLast = false;
                 }
+                const strictOutcome: { deferred?: boolean; reason?: string; liveTip?: string } = {};
                 const strictJob = await shouldEnqueueStrictRefreshForPR({
                   pr: fullPr,
                   owner: strictOwner,
@@ -881,7 +882,29 @@ export async function handleGithubWebhookEvent(
                   ...(strictSlots ? { slots: strictSlots } : {}),
                   ...(strictPending ? { hasPendingFollowUp: strictPending } : {}),
                   reviewLast: strictReviewLast,
+                  outcome: strictOutcome,
                 });
+                if (!strictJob && strictOutcome.deferred) {
+                  const target = fullPr.base?.ref?.trim() || (payload.repository.default_branch ?? "").trim();
+                  let recorded = false;
+                  if (target && strictSlots) {
+                    try {
+                      recorded = await strictSlots.ensureAdmitNextDue(strictOwner, strictRepo, target, Date.now());
+                      if (!recorded) {
+                        const held = await strictSlots.getSlot(strictOwner, strictRepo, target).catch(() => undefined);
+                        if (held) recorded = true;
+                      }
+                    } catch (err) {
+                      logger(`strict refresh defer failed: ${errorMessage(err)}`);
+                    }
+                  }
+                  if (!recorded) {
+                    logger(
+                      `strict refresh defer unrecorded for ${strictOwner}/${strictRepo}#${payload.pull_request.number} (${strictOutcome.reason ?? "unknown"})`
+                    );
+                    return json(503, { error: "strict refresh deferral failed" });
+                  }
+                }
                 if (strictJob) {
                   const receivedAt = new Date().toISOString();
                   const workerJob: import("./types.ts").IssueJob = {

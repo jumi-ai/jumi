@@ -73,6 +73,8 @@ function liveGithub(opts: {
   list?: () => Promise<Pull[]>;
   repo?: () => Promise<typeof repoInfo>;
   compare?: (owner: string, repo: string, basehead: string) => Promise<{ behind_by: number }>;
+  branch?: () => Promise<unknown>;
+  statuses?: (headSha: string) => Check[];
 }) {
   const calls: Record<string, number> = {};
   const count = (name: string) => {
@@ -91,6 +93,7 @@ function liveGithub(opts: {
     },
     getBranch: async () => {
       count("getBranch");
+      if (opts.branch) return opts.branch();
       return { protected: true, strict: true, requiredContexts: ["ci"] };
     },
     getBranchHeadSha: async () => {
@@ -103,9 +106,9 @@ function liveGithub(opts: {
       const head = basehead.split("...")[1] ?? "";
       return { behind_by: opts.behind(head) };
     },
-    listCommitStatuses: async () => {
+    listCommitStatuses: async (_o: string, _r: string, headSha: string) => {
       count("listCommitStatuses");
-      return [reviewCheck("success")];
+      return opts.statuses ? opts.statuses(headSha) : [reviewCheck("success")];
     },
     listCheckRuns: async () => [],
     getRepoFile: async () => ({ found: false }),
@@ -131,6 +134,24 @@ function pushPayload(branch = "main", after = "base-tip") {
 
 function behindMap(values: Record<string, number>): (head: string) => number {
   return (head) => values[head] ?? 0;
+}
+
+function pendingJob(number: number) {
+  const pr = pull(number);
+  return {
+    owner: "o",
+    repo: "r",
+    issueNumber: 1000 + number,
+    prNumber: number,
+    headSha: pr.head.sha,
+    baseSha: "base-old",
+    title: pr.title,
+    body: pr.body ?? "",
+    htmlUrl: pr.html_url,
+    issueUpdatedAt: pr.updated_at,
+    defaultBranch: "main",
+    cloneUrl: "https://github.com/o/r.git",
+  };
 }
 
 /** #1363 is older and current; #1371 is newer and behind. */
@@ -264,6 +285,152 @@ describe("GitHub strict refresh moves past current heads (#1375)", () => {
     expect(enqueued[0]?.prNumber).toBe(1371);
     expect(enqueued[0]?.strictBaseSha).toBe("base-tip");
     expect((await slots.getSlot("o", "r", "main"))?.prNumber).toBe(1371);
+  });
+
+  test("a due retry with unreadable strictness keeps the slot and pending intent", async () => {
+    const slots = new MemoryStrictRefreshSlotStore();
+    const pending = pendingJob(1363);
+    await slots.tryAdmit(
+      {
+        owner: "o",
+        repo: "r",
+        baseBranch: "main",
+        prNumber: 1363,
+        headSha: "head-1363",
+        baseSha: "base-old",
+        admittedAtMs: 1_000,
+        updatedAtMs: 1_000,
+      },
+      pending
+    );
+    const held = await slots.getSlot("o", "r", "main");
+    await slots.setRetry(
+      "o",
+      "r",
+      "main",
+      held?.generation ?? 1,
+      "strict-refresh-retry:1:500",
+      2_000,
+      "503",
+      2_000,
+      pending
+    );
+    const { api } = liveGithub({
+      pulls: replayPulls(),
+      behind: replayBehind,
+      branch: async () => {
+        throw new Error("GitHub GET /repos/o/r/branches/main → 503");
+      },
+    });
+    const enqueued: IssueJob[] = [];
+    const summary = await expireStrictRefreshSlotsOnTick({
+      slots,
+      api: api as never,
+      policy,
+      enqueueIssue: async (job) => {
+        enqueued.push(job);
+        return { queued: true, key: "k" };
+      },
+      log: () => undefined,
+      nowMs: 2_000,
+    });
+    expect(summary.enqueued).toBe(0);
+    expect(enqueued).toHaveLength(0);
+    const kept = await slots.getSlot("o", "r", "main");
+    expect(kept?.prNumber).toBe(1363);
+    expect(kept?.phase).toBe("retry");
+    expect(kept?.pendingJob?.prNumber).toBe(1363);
+    expect(kept?.lastError).toBe("strictness unknown");
+    expect(kept?.dueAtMs).toBe(2_000 + admitNextBackoffMs(0));
+  });
+
+  test("an admit-next drain with unreadable strictness keeps the obligation", async () => {
+    const slots = new MemoryStrictRefreshSlotStore();
+    await slots.ensureAdmitNextDue("o", "r", "main", 1_000);
+    const { api } = liveGithub({
+      pulls: replayPulls(),
+      behind: replayBehind,
+      branch: async () => {
+        throw new Error("GitHub GET /repos/o/r/branches/main → 503");
+      },
+    });
+    const enqueued: IssueJob[] = [];
+    await expireStrictRefreshSlotsOnTick({
+      slots,
+      api: api as never,
+      policy,
+      enqueueIssue: async (job) => {
+        enqueued.push(job);
+        return { queued: true, key: "k" };
+      },
+      log: () => undefined,
+      nowMs: 2_000,
+    });
+    expect(enqueued).toHaveLength(0);
+    const due = 2_000 + admitNextBackoffMs(0);
+    expect(await slots.listAdmitNextDue(due - 1)).toHaveLength(0);
+    expect(await slots.listAdmitNextDue(due)).toHaveLength(1);
+  });
+
+  test("a due retry keeps a holder whose review is not green", async () => {
+    for (const scenario of [
+      {
+        holder: 1371,
+        statuses: () => [reviewCheck("pending")],
+      },
+      {
+        holder: 1363,
+        statuses: (head: string) => (head === "head-1363" ? [reviewCheck("pending")] : [reviewCheck("success")]),
+      },
+    ]) {
+      const slots = new MemoryStrictRefreshSlotStore();
+      const pending = pendingJob(scenario.holder);
+      await slots.tryAdmit(
+        {
+          owner: "o",
+          repo: "r",
+          baseBranch: "main",
+          prNumber: scenario.holder,
+          headSha: `head-${scenario.holder}`,
+          baseSha: "base-old",
+          admittedAtMs: 1_000,
+          updatedAtMs: 1_000,
+        },
+        pending
+      );
+      const held = await slots.getSlot("o", "r", "main");
+      await slots.setRetry(
+        "o",
+        "r",
+        "main",
+        held?.generation ?? 1,
+        "strict-refresh-retry:1:500",
+        2_000,
+        "503",
+        2_000,
+        pending
+      );
+      const { api } = liveGithub({ pulls: replayPulls(), behind: replayBehind, statuses: scenario.statuses });
+      const enqueued: IssueJob[] = [];
+      const summary = await expireStrictRefreshSlotsOnTick({
+        slots,
+        api: api as never,
+        policy,
+        enqueueIssue: async (job) => {
+          enqueued.push(job);
+          return { queued: true, key: "k" };
+        },
+        log: () => undefined,
+        nowMs: 2_000,
+      });
+      expect(summary.enqueued).toBe(0);
+      expect(enqueued).toHaveLength(0);
+      const kept = await slots.getSlot("o", "r", "main");
+      expect(kept?.prNumber).toBe(scenario.holder);
+      expect(kept?.phase).toBe("retry");
+      expect(kept?.pendingJob?.prNumber).toBe(scenario.holder);
+      expect(kept?.lastError).toBe("holder review not ready");
+    }
   });
 
   test("slot expiry skips the current holder and admits the behind head", async () => {
@@ -503,5 +670,39 @@ describe("GitHub strict refresh moves past current heads (#1375)", () => {
     });
     expect(outcome.outcome).toBe("deferred");
     expect(await slots.listAdmitNextDue(1_000)).toEqual([{ owner: "o", repo: "r", baseBranch: "main" }]);
+  });
+
+  test("a repository lookup failure with a held slot stays deferred", async () => {
+    const slots = new MemoryStrictRefreshSlotStore();
+    await slots.tryAdmit({
+      owner: "o",
+      repo: "r",
+      baseBranch: "main",
+      prNumber: 1363,
+      headSha: "head-1363",
+      baseSha: "base-old",
+      admittedAtMs: 1_000,
+      updatedAtMs: 1_000,
+    });
+    const { api } = liveGithub({
+      pulls: replayPulls(),
+      behind: replayBehind,
+      repo: async () => {
+        throw new Error("GitHub GET /repos/o/r → 503");
+      },
+    });
+    const outcome = await enqueueStrictRefreshForGreenReview({
+      rawBody: statusPayload("head-1371"),
+      delivery: "d1",
+      api: api as never,
+      policy,
+      slots,
+      log: () => undefined,
+      nowMs: 2_000,
+      enqueue: async () => ({ queued: true, key: "k" }),
+    });
+    expect(outcome.outcome).toBe("deferred");
+    expect((await slots.getSlot("o", "r", "main"))?.prNumber).toBe(1363);
+    expect(await slots.listAdmitNextDue(FAR_FUTURE_MS)).toHaveLength(0);
   });
 });
