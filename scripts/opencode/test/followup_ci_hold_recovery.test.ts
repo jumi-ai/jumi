@@ -461,4 +461,267 @@ describe("follow-up CI hold recovery decisions", () => {
     expect((await racedStore.wakeCauses.list(key)).filter((cause) => cause.state === "pending")).toHaveLength(1);
     expect(await findFollowUpCiHold(racedStore, key)).toBeUndefined();
   }, 20000);
+
+  test("recovery-released jobs carry the same-repo clone URL or its GitHub fallback", async () => {
+    const cases = [
+      {
+        harnessMode: "legacy",
+        pr: {
+          head: {
+            sha: HEAD,
+            ref: "feature",
+            repo: { full_name: "o/r", clone_url: "https://github.com/o/r.git" },
+          },
+        },
+      },
+      {
+        harnessMode: "pi",
+        pr: { head: { sha: HEAD, ref: "feature", repo: { full_name: "o/r" } } },
+      },
+    ];
+    for (const state of cases) {
+      const store = new MemoryReviewJobStore();
+      const key = followUpHoldKey("o", "r", 100, HEAD);
+      await seedHold(store, { jobKey: key, waitUntilMs: NOW });
+      const { api } = makeApi({ ci: "success", pr: state.pr });
+      const jobs: IssueJob[] = [];
+      const summary = await recoverFollowUpCiHolds(
+        recoverOpts(
+          store,
+          api,
+          {
+            enqueue: (job: IssueJob) => {
+              jobs.push(job);
+              return store.enqueueIssue(job);
+            },
+          },
+          NOW,
+          { harnessMode: state.harnessMode }
+        )
+      );
+      expect(summary).toEqual({ checked: 1, released: 1, rearmed: 0, dropped: 0 });
+      expect(jobs).toHaveLength(1);
+      expect(jobs[0]?.cloneUrl).toBe("https://github.com/o/r.git");
+    }
+  }, 20000);
+
+  test("ambiguous enqueue with unreadable wake state keeps the attempted delivery", async () => {
+    const store = new MemoryReviewJobStore();
+    const key = followUpHoldKey("o", "r", 100, HEAD);
+    await seedHold(store, {
+      jobKey: key,
+      delivery: "followup-old",
+      waitUntilMs: NOW + FOLLOWUP_CI_HOLD_INITIAL_DELAY_MS,
+    });
+    const { api } = makeApi({ ci: "success" });
+    const originalList = store.listRowsForNumber.bind(store);
+    let reads = 0;
+    store.listRowsForNumber = async (owner: string, repo: string, number: number, limit?: number) => {
+      reads++;
+      if (reads === 2) throw new Error("ledger read failed");
+      return originalList(owner, repo, number, limit);
+    };
+    const jobs: IssueJob[] = [];
+    const queue = {
+      enqueue: async (job: IssueJob) => {
+        jobs.push(job);
+        await store.enqueueIssue(job);
+        throw new Error("connection reset after commit");
+      },
+    };
+    const response = await enqueueWorkflowFollowUpsWithHold(
+      webhookReleaseOpts(store, api, queue, "followup-new") as never
+    );
+    expect(response.status).toBe(202);
+    expect(await response.json()).toMatchObject({ queued: false, waiting: true, key });
+    expect(jobs).toHaveLength(1);
+    expect(jobs[0]?.delivery).toBe("followup-new");
+    const retained = await findFollowUpCiHold(store, key);
+    expect(retained?.delivery).toBe("followup-new");
+    expect(await store.listInflight(10)).toHaveLength(1);
+
+    const recovered = await recoverFollowUpCiHolds(
+      recoverOpts(store, api, { enqueue: (job: IssueJob) => store.enqueueIssue(job) }, retained!.waitUntilMs)
+    );
+    expect(recovered).toEqual({ checked: 1, released: 0, rearmed: 0, dropped: 0 });
+    expect(await store.listInflight(10)).toHaveLength(1);
+    expect((await store.wakeCauses.list(key)).filter((cause) => cause.state === "pending")).toHaveLength(0);
+    expect(await findFollowUpCiHold(store, key)).toBeUndefined();
+  }, 20000);
+
+  test("failed release/defer writes back off instead of retrying every tick", async () => {
+    const memory = new MemoryReviewJobStore();
+    const holds = new Map<string, Record<string, unknown>>();
+    let failRearm = true;
+    let failFind = true;
+    const sql = {
+      unsafe: async (query: string, params: unknown[] = []) => {
+        const q = query.trim();
+        if (/CREATE TABLE IF NOT EXISTS followup_ci_holds/i.test(q)) return [];
+        if (/INSERT INTO followup_ci_holds/i.test(q)) {
+          const jobKey = String(params[0]);
+          if (holds.has(jobKey)) return [];
+          holds.set(jobKey, {
+            job_key: jobKey,
+            owner: params[1],
+            repo: params[2],
+            pr_number: params[3],
+            issue_number: params[4],
+            head_sha: params[5],
+            delivery: params[6],
+            generation: params[7],
+            first_seen_ms: params[8],
+            wait_until_ms: params[9],
+          });
+          return [{ job_key: jobKey }];
+        }
+        if (/SELECT .* FROM followup_ci_holds WHERE job_key = \$1/i.test(q)) {
+          if (failFind) throw new Error("hold read failed");
+          const row = holds.get(String(params[0]));
+          return row ? [{ ...row }] : [];
+        }
+        if (/SELECT .* FROM followup_ci_holds WHERE wait_until_ms <= \$1/i.test(q)) {
+          const dueBefore = Number(params[0]);
+          const limit = Number(params[1]);
+          return [...holds.values()]
+            .filter((row) => Number(row.wait_until_ms) <= dueBefore)
+            .sort(
+              (a, b) =>
+                Number(a.wait_until_ms) - Number(b.wait_until_ms) ||
+                Number(a.first_seen_ms) - Number(b.first_seen_ms) ||
+                String(a.job_key).localeCompare(String(b.job_key))
+            )
+            .slice(0, limit)
+            .map((row) => ({ ...row }));
+        }
+        if (/UPDATE followup_ci_holds SET wait_until_ms = \$2/i.test(q)) {
+          if (failRearm) throw new Error("hold rearm failed");
+          const row = holds.get(String(params[0]));
+          if (row) row.wait_until_ms = params[1];
+          return [];
+        }
+        if (/UPDATE followup_ci_holds SET delivery = \$2/i.test(q)) {
+          const row = holds.get(String(params[0]));
+          if (row) row.delivery = params[1];
+          return [];
+        }
+        if (/DELETE FROM followup_ci_holds/i.test(q)) {
+          holds.delete(String(params[0]));
+          return [];
+        }
+        return [];
+      },
+    };
+    const holdStore = {
+      sql,
+      wakeCauses: memory.wakeCauses,
+      listRowsForNumber: memory.listRowsForNumber.bind(memory),
+      listInflight: memory.listInflight.bind(memory),
+      readIssueSkipLatch: memory.readIssueSkipLatch.bind(memory),
+    };
+    const key = followUpHoldKey("o", "r", 100, HEAD);
+    await insertFollowUpCiHoldIfMissing(holdStore, {
+      jobKey: key,
+      owner: "o",
+      repo: "r",
+      prNumber: 100,
+      issueNumber: 12,
+      headSha: HEAD,
+      delivery: "followup-1",
+      generation: 0,
+      firstSeenMs: NOW,
+      waitUntilMs: NOW,
+    });
+    const { api, calls } = makeApi({ ci: "success" });
+    const queue = { enqueue: async () => ({ key: "k", queued: true }) };
+    const first = await recoverFollowUpCiHolds(recoverOpts(holdStore, api, queue, NOW));
+    expect(first).toEqual({ checked: 1, released: 0, rearmed: 0, dropped: 0 });
+    expect(calls.getPR).toBe(1);
+
+    const backedOff = await recoverFollowUpCiHolds(recoverOpts(holdStore, api, queue, NOW + 60_000));
+    expect(backedOff).toEqual({ checked: 0, released: 0, rearmed: 0, dropped: 0 });
+    expect(calls.getPR).toBe(1);
+
+    const retried = await recoverFollowUpCiHolds(
+      recoverOpts(holdStore, api, queue, NOW + FOLLOWUP_CI_HOLD_INITIAL_DELAY_MS)
+    );
+    expect(retried).toEqual({ checked: 1, released: 0, rearmed: 0, dropped: 0 });
+    expect(calls.getPR).toBe(2);
+    failRearm = false;
+    failFind = false;
+  }, 20000);
+
+  test("rate-limited settings reads during recovery stop the pass and honor the reset", async () => {
+    const resetAt = NOW + 10 * 60_000;
+    const rateLimitError = () =>
+      attachGithubRateLimitInfo(
+        new Error("GitHub API GET /repos/o/r/contents/.jumi.yml → 429: rate limit exceeded"),
+        githubRateLimitInfoFromParts({
+          status: 429,
+          headers: { reset: String(Math.floor(resetAt / 1000)), remaining: "0" },
+          body: "rate limit exceeded",
+          nowMs: NOW,
+        })
+      );
+
+    const modeStore = new MemoryReviewJobStore();
+    const firstKey = "follow-up:o/r#100:mode-limit";
+    const secondKey = "follow-up:o/r#101:mode-limit-2";
+    await seedHold(modeStore, { jobKey: firstKey, prNumber: 100, waitUntilMs: NOW });
+    await seedHold(modeStore, {
+      jobKey: secondKey,
+      prNumber: 101,
+      issueNumber: 13,
+      delivery: "followup-2",
+      waitUntilMs: NOW + 1,
+    });
+    const modeBase = makeApi({ ci: "success" });
+    let modeFileReads = 0;
+    const modeApi = {
+      ...modeBase.api,
+      getRepoFile: async () => {
+        modeFileReads++;
+        throw rateLimitError();
+      },
+    };
+    const modeStopped = await recoverFollowUpCiHolds(
+      recoverOpts(modeStore, modeApi, { enqueue: () => ({ key: "k", queued: true }) }, NOW)
+    );
+    expect(modeStopped).toEqual({ checked: 1, released: 0, rearmed: 1, dropped: 0 });
+    expect(modeFileReads).toBe(1);
+    expect(modeBase.calls.getPR).toBe(1);
+    expect((await findFollowUpCiHold(modeStore, firstKey))?.waitUntilMs).toBe(resetAt);
+    expect((await findFollowUpCiHold(modeStore, secondKey))?.waitUntilMs).toBe(NOW + 1);
+    const modeBeforeReset = await recoverFollowUpCiHolds(
+      recoverOpts(modeStore, modeApi, { enqueue: () => ({ key: "k", queued: true }) }, resetAt - 1000)
+    );
+    expect(modeBeforeReset).toEqual({ checked: 0, released: 0, rearmed: 0, dropped: 0 });
+    expect(modeBase.calls.getPR).toBe(1);
+
+    const snapshotStore = new MemoryReviewJobStore();
+    const snapshotKey = "follow-up:o/r#100:snapshot-limit";
+    await seedHold(snapshotStore, { jobKey: snapshotKey, waitUntilMs: NOW });
+    const snapshotBase = makeApi({ ci: "success" });
+    let snapshotFileReads = 0;
+    const snapshotApi = {
+      ...snapshotBase.api,
+      getRepoFile: async () => {
+        snapshotFileReads++;
+        if (snapshotFileReads > 2) throw rateLimitError();
+        return { found: false };
+      },
+    };
+    const snapshotStopped = await recoverFollowUpCiHolds(
+      recoverOpts(snapshotStore, snapshotApi, { enqueue: () => ({ key: "k", queued: true }) }, NOW)
+    );
+    expect(snapshotStopped).toEqual({ checked: 1, released: 0, rearmed: 1, dropped: 0 });
+    expect(snapshotFileReads).toBe(3);
+    expect(snapshotBase.calls.getPR).toBe(1);
+    expect((await findFollowUpCiHold(snapshotStore, snapshotKey))?.waitUntilMs).toBe(resetAt);
+    const snapshotBeforeReset = await recoverFollowUpCiHolds(
+      recoverOpts(snapshotStore, snapshotApi, { enqueue: () => ({ key: "k", queued: true }) }, resetAt - 1000)
+    );
+    expect(snapshotBeforeReset).toEqual({ checked: 0, released: 0, rearmed: 0, dropped: 0 });
+    expect(snapshotBase.calls.getPR).toBe(1);
+  }, 20000);
 });

@@ -8,6 +8,7 @@
  * one ordinary evaluation).
  */
 import { CI_PENDING_REASON } from "./ci.ts";
+import { resolveRepoModeFull } from "./followup_ci_hold_eligibility.ts";
 import { FOLLOWUP_CI_HOLD_MAX_DELAY_MS, initialFollowUpHoldDueMs } from "./followup_ci_hold_schedule.ts";
 import { isGithubRateLimitError, isGithubRateLimitWaitError } from "./github_rate_limit.ts";
 import type { SqlClient } from "./sql_client.ts";
@@ -274,24 +275,6 @@ export async function setFollowUpCiHoldDelivery(store: HoldStore, holdKey: strin
   await sql.unsafe(`UPDATE followup_ci_holds SET delivery = $2 WHERE job_key = $1`, [holdKey, delivery]);
 }
 
-async function resolveRepoModeFull(
-  api: { getRepoFile?: unknown; getRepo?: unknown },
-  owner: string,
-  repo: string,
-  defaultBranch: string | undefined,
-  log?: (message: string) => void
-): Promise<"full" | "other" | "unknown"> {
-  try {
-    const { loadDefaultBranchSettings } = await import("./repo_settings.ts");
-    const branch = (defaultBranch ?? "").trim();
-    const load = await loadDefaultBranchSettings(api as never, owner, repo, branch || undefined, log as never);
-    const mode = (load as { mode?: string }).mode ?? "full";
-    return mode === "full" ? "full" : "other";
-  } catch {
-    return "unknown";
-  }
-}
-
 /**
  * Router-side hold decision for one otherwise eligible ordinary follow-up.
  * Returns `hold` only when fresh evidence confirms the exact live head,
@@ -351,7 +334,14 @@ export async function decideFollowUpCiHold(opts: {
       ...outcome(/uncertain|incomplete|unknown/i.test(eligibility.reason) ? "unknown" : "ineligible"),
     };
   }
-  const mode = await resolveRepoModeFull(opts.api as never, opts.owner, opts.repo, opts.defaultBranch, opts.log);
+  const mode = await resolveRepoModeFull(
+    opts.api as never,
+    opts.owner,
+    opts.repo,
+    opts.defaultBranch,
+    opts.log,
+    opts.rethrowRateLimit === true
+  );
   if (mode !== "full") {
     const reason =
       mode === "unknown"
@@ -412,7 +402,12 @@ export async function decideFollowUpCiHold(opts: {
         deployment: { maxFollowupRounds: 3, maxConflictRounds: 3 },
         skipLatches: skipLatches as never,
       },
-      { api: opts.api as never, log, ...(opts.skipPendingCiRetry ? { skipPendingCiRetry: true } : {}) }
+      {
+        api: opts.api as never,
+        log,
+        ...(opts.skipPendingCiRetry ? { skipPendingCiRetry: true } : {}),
+        ...(opts.rethrowRateLimit ? { rethrowRateLimit: true } : {}),
+      }
     );
     const gate = decidePiFollowUpGate(snapshot, {
       liveHeadSha: opts.pr.head.sha,

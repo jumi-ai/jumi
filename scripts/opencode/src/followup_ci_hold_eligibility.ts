@@ -46,6 +46,29 @@ function isRateLimit(err: unknown): boolean {
   return isGithubRateLimitError(err) || isGithubRateLimitWaitError(err);
 }
 
+/** Repo mode for ordinary eligibility; recovery rethrows recognized GitHub limits. */
+export async function resolveRepoModeFull(
+  api: { getRepoFile?: unknown; getRepo?: unknown },
+  owner: string,
+  repo: string,
+  defaultBranch: string | undefined,
+  log?: (message: string) => void,
+  rethrowRateLimit = false
+): Promise<"full" | "other" | "unknown"> {
+  try {
+    const { loadDefaultBranchSettings } = await import("./repo_settings.ts");
+    const branch = (defaultBranch ?? "").trim();
+    const load = await loadDefaultBranchSettings(api as never, owner, repo, branch || undefined, log as never, {
+      rethrowRateLimit,
+    });
+    const mode = (load as { mode?: string }).mode ?? "full";
+    return mode === "full" ? "full" : "other";
+  } catch (err) {
+    if (rethrowRateLimit && isRateLimit(err)) throw err;
+    return "unknown";
+  }
+}
+
 export async function readHoldLatchGeneration(
   store: object,
   owner: string,

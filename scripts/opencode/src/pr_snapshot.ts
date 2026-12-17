@@ -139,6 +139,8 @@ export interface PrSnapshotDeps {
   now?: () => Date;
   /** Recovery reads perform one bounded snapshot, never the 2-second CI re-inspect. */
   skipPendingCiRetry?: boolean;
+  /** Recovery reads rethrow recognized GitHub limits instead of failing open. */
+  rethrowRateLimit?: boolean;
 }
 
 export interface PrSnapshot {
@@ -237,7 +239,9 @@ export async function buildFollowUpSnapshot(opts: PrSnapshotOpts, deps: PrSnapsh
   let settings = opts.settings;
   if (!settings) {
     const { loadSettingsSnapshot } = await import("./repo_settings.ts");
-    settings = await loadSettingsSnapshot(api, opts.owner, opts.repo, opts.defaultBranch);
+    settings = await loadSettingsSnapshot(api, opts.owner, opts.repo, opts.defaultBranch, {
+      rethrowRateLimit: deps.rethrowRateLimit === true,
+    });
     if (settings.state === "loaded" && settings.load.state === "invalid") {
       log?.(`follow-up settings invalid for ${opts.owner}/${opts.repo}@${opts.defaultBranch}: ${settings.load.error}`);
     }

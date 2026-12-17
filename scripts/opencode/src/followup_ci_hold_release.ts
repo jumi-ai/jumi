@@ -323,6 +323,7 @@ export async function releaseHoldDurably(opts: {
     if (job.delivery) rememberPendingReleaseDelivery(store, jobKey, job.delivery);
     const deliveryState = await updateHoldDelivery(store, hold, job.delivery ?? "", logger);
     if (deliveryState === "gone") {
+      clearPendingReleaseDelivery(store, jobKey);
       return { status: "released", key: jobKey, queued, ...(deferred ? { deferred } : {}), holdDeleted: true };
     }
     const deleted = await deleteHoldDurably(store, hold, logger);
@@ -354,6 +355,16 @@ export async function releaseHoldDurably(opts: {
     };
   }
 
+  const rememberUnconfirmedDelivery = async (): Promise<"done" | "gone"> => {
+    if (job.delivery) rememberPendingReleaseDelivery(store, jobKey, job.delivery);
+    const updated = await updateHoldDelivery(store, hold, job.delivery ?? "", logger);
+    if (updated === "gone") {
+      clearPendingReleaseDelivery(store, jobKey);
+      return "gone";
+    }
+    return "done";
+  };
+
   let result: { key: string; queued: boolean; deferred?: boolean } | undefined;
   let enqueueError: unknown;
   try {
@@ -368,18 +379,15 @@ export async function releaseHoldDurably(opts: {
       return consume(committed === "job", committed === "cause" ? true : undefined);
     }
     logger(`followup-ci-hold release enqueue failed for ${jobKey}: ${errorMessage(enqueueError)}`);
-    if (committed === "none" || committed === "unavailable") {
-      const updated = await updateHoldDelivery(store, hold, job.delivery ?? "", logger);
-      if (updated === "gone") {
-        return {
-          status: "error",
-          key: jobKey,
-          queued: false,
-          holdDeleted: false,
-          reason: "hold gone before release was durable",
-          error: enqueueError,
-        };
-      }
+    if ((await rememberUnconfirmedDelivery()) === "gone") {
+      return {
+        status: "error",
+        key: jobKey,
+        queued: false,
+        holdDeleted: false,
+        reason: "hold gone before release was durable",
+        error: enqueueError,
+      };
     }
     const status = await deferReleaseWait(store, hold, nowMs, logger);
     return {
@@ -403,6 +411,15 @@ export async function releaseHoldDurably(opts: {
     return consume(result.queued, result.deferred);
   }
   logger(`followup-ci-hold release ${jobKey} not confirmed after enqueue (state=${confirmed})`);
+  if ((await rememberUnconfirmedDelivery()) === "gone") {
+    return {
+      status: "error",
+      key: result?.key ?? jobKey,
+      queued: false,
+      holdDeleted: false,
+      reason: "hold gone before release was durable",
+    };
+  }
   const status = await deferReleaseWait(store, hold, nowMs, logger);
   return {
     status,

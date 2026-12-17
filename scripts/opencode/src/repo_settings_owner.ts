@@ -8,6 +8,7 @@
  */
 
 import { isNotFoundError } from "./forge_errors.ts";
+import { isGithubRateLimitError, isGithubRateLimitWaitError } from "./github_rate_limit.ts";
 import {
   assembleSettings,
   defaultRepoSettingsFromRegistry,
@@ -427,7 +428,8 @@ export async function loadRepoSettings(
   api: RepoSettingsFileApi,
   owner: string,
   repo: string,
-  ref: string
+  ref: string,
+  opts?: { rethrowRateLimit?: boolean }
 ): Promise<RepoSettingsLoad> {
   const getFile = api.getRepoFile;
   if (typeof getFile !== "function") return { state: "missing" };
@@ -438,6 +440,9 @@ export async function loadRepoSettings(
     if (file.found !== true || typeof file.content !== "string") repoMissing = true;
     else repoText = file.content;
   } catch (err) {
+    if (opts?.rethrowRateLimit === true && (isGithubRateLimitError(err) || isGithubRateLimitWaitError(err))) {
+      throw err;
+    }
     if (isNotFoundError(err)) {
       repoMissing = true;
     } else {

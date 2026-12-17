@@ -183,6 +183,14 @@ function releaseDeliveryFor(hold: FollowUpCiHoldRow): string {
   return `followup-ci-hold-release:${hold.owner}/${hold.repo}#${hold.prNumber}:${hold.headSha}:${hold.firstSeenMs}`;
 }
 
+function releaseCloneUrl(hold: FollowUpCiHoldRow, pr: Record<string, unknown>): string {
+  const head = isRecord(pr.head) ? pr.head : undefined;
+  const repo = head && isRecord(head.repo) ? head.repo : undefined;
+  const fromPr = repo && typeof repo.clone_url === "string" ? repo.clone_url.trim() : "";
+  if (fromPr) return fromPr;
+  return `https://github.com/${hold.owner}/${hold.repo}.git`;
+}
+
 function releaseJobFor(
   opts: FollowUpCiHoldRecoveryOpts,
   hold: FollowUpCiHoldRow,
@@ -204,7 +212,7 @@ function releaseJobFor(
     htmlUrl: typeof pr.html_url === "string" ? pr.html_url : "",
     issueUpdatedAt: new Date(nowMs).toISOString(),
     defaultBranch,
-    cloneUrl: "",
+    cloneUrl: releaseCloneUrl(hold, pr),
     receivedAt: new Date(nowMs).toISOString(),
     mode: "follow-up",
     prNumber: hold.prNumber,
@@ -232,15 +240,21 @@ async function releaseOne(
   });
   if (result.status === "released") {
     pendingRetireFor(opts.holdStore).delete(hold.jobKey);
-    clearHoldBackoff(opts.holdStore, hold.jobKey);
+    if (result.holdDeleted) {
+      clearHoldBackoff(opts.holdStore, hold.jobKey);
+    } else {
+      rememberHoldBackoff(opts.holdStore, hold.jobKey, followUpHoldWriteRetryDueMs(nowMs));
+    }
     opts.logger(`followup-ci-hold release ${hold.jobKey} delivery=${delivery} (${reason})`);
     if (result.queued) await clearSit(opts.sits, hold.owner, hold.repo, hold.issueNumber);
     return "released";
   }
   if (result.status === "waiting") {
+    rememberHoldBackoff(opts.holdStore, hold.jobKey, followUpHoldWriteRetryDueMs(nowMs));
     opts.logger(`followup-ci-hold retain ${hold.jobKey} (release deferred: ${result.reason ?? "hold retained"})`);
     return "rearmed";
   }
+  rememberHoldBackoff(opts.holdStore, hold.jobKey, followUpHoldWriteRetryDueMs(nowMs));
   opts.logger(
     `followup-ci-hold release failed for ${hold.jobKey}: ${result.reason ?? "neither hold nor wake durable"}`
   );
@@ -338,6 +352,7 @@ async function processDueHold(
         return "none";
       }
       await writeHoldDueMs(store, hold, followUpHoldWriteRetryDueMs(nowMs), logger);
+      rememberHoldBackoff(store, hold.jobKey, followUpHoldWriteRetryDueMs(nowMs));
       return "rearmed";
     }
     if (state === "unknown") {
