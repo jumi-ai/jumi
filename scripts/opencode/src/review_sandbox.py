@@ -131,7 +131,10 @@ def build_ruleset(libc: ctypes.CDLL, numbers: tuple, ro: list, dev: list, rw: li
         except OSError as err:
             if required:
                 raise OSError(f"required sandbox path missing: {path}: {err}") from err
-            print(f"review-sandbox: skipping absent read-only path: {path}", file=sys.stderr)
+            # Optional read-only system paths (/app in the reviewer image, etc.)
+            # are absent on some hosts (for example CI runners). Skip them
+            # silently so the wrapper never pollutes a shell's output (an empty
+            # git diff must stay empty).
             return
         try:
             rule = PathBeneathAttr(access, fd)
