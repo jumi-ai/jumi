@@ -80,7 +80,12 @@ import type { PiDeployment } from "./pi_runtime.ts";
 import { createPiSessionDepsForRoute, piChainForJob, piEligibleRoutesForJob, piScopeForRepo } from "./pi_runtime.ts";
 import { stagePiWorkerTaskFile } from "./pi_task_brief.ts";
 import { type PiWorkerCheckout, preparePiWorkerCheckout } from "./pi_worker_checkout.ts";
-import { disclosePiReviewVerdict, orderPiWorkerRoutesForJob, resolvePiReviewRoutesForJob } from "./pi_writer_review.ts";
+import {
+  disclosePiReviewVerdict,
+  orderPiWorkerRoutesForJob,
+  piReviewDisclosureDecision,
+  resolvePiReviewRoutesForJob,
+} from "./pi_writer_review.ts";
 import {
   checkoutPullRequestWorkspace,
   createReviewWorkspace,
@@ -960,6 +965,12 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
         throw new EngineFailedError(`pi review ${reason.toLowerCase()}`, false);
       }
       const record = terminalStore.toRecord();
+      const piSameFamilyDisclosure = piReviewDisclosureDecision({
+        enabled: opts.deployment.writerReviewRouting === true,
+        routeName: hop.route.name,
+        catalog: opts.deployment.catalog,
+        writerFamilies: piReviewWriters,
+      });
       const piMarkdown = disclosePiReviewVerdict({
         enabled: opts.deployment.writerReviewRouting === true,
         markdown: terminalStore.toMarkdown(),
@@ -1024,6 +1035,7 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
         ...(opts.config.trustedSenderLogins ? { trustedSenderLogins: opts.config.trustedSenderLogins } : {}),
         resultMarkdown: piMarkdownWithNote,
         resultRunner: piRunner,
+        sameFamilyDisclosure: piSameFamilyDisclosure,
         previousFindings: priorContext.previousFindings,
         reviewRound: piReviewRound,
         ...(opts.recordFindings ? { recordFindings: opts.recordFindings } : {}),
