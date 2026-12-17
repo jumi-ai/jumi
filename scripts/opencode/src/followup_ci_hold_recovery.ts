@@ -262,7 +262,11 @@ async function processDueHold(
       await clearSitBestEffort(opts.sits, hold.owner, hold.repo, hold.issueNumber, logger);
       return "dropped";
     }
-    await writeHoldDueMs(store, hold, followUpHoldWriteRetryDueMs(nowMs), logger);
+    const reread = await writeHoldDueMs(store, hold, followUpHoldWriteRetryDueMs(nowMs), logger);
+    if (reread === "gone") {
+      await clearSitBestEffort(opts.sits, hold.owner, hold.repo, hold.issueNumber, logger);
+      return "dropped";
+    }
     return "rearmed";
   }
 
@@ -285,7 +289,12 @@ async function processDueHold(
         logger(`followup-ci-hold consume durable release ${hold.jobKey}`);
         return "none";
       }
-      await writeHoldDueMs(store, hold, followUpHoldWriteRetryDueMs(nowMs), logger);
+      const reread = await writeHoldDueMs(store, hold, followUpHoldWriteRetryDueMs(nowMs), logger);
+      if (reread === "gone") {
+        await clearSitBestEffort(opts.sits, hold.owner, hold.repo, hold.issueNumber, logger);
+        logger(`followup-ci-hold consume durable release ${hold.jobKey}`);
+        return "none";
+      }
       return "rearmed";
     }
     if (state === "unknown" || state === "unavailable") {

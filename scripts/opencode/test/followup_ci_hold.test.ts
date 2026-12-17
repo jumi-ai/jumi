@@ -12,6 +12,7 @@ import { FOLLOWUP_CI_HOLD_RETIRE_MARKER } from "../src/followup_ci_hold_release.
 import { enqueueWorkflowFollowUpsWithHold, recoverFollowUpCiHolds } from "../src/followup_ci_hold_router.ts";
 import { FOLLOWUP_CI_HOLD_INITIAL_DELAY_MS, FOLLOWUP_CI_HOLD_MAX_DELAY_MS } from "../src/followup_ci_hold_schedule.ts";
 import { MemoryReviewJobStore } from "../src/review_jobs.ts";
+import { workerMailboxApi } from "../src/server_mailbox.ts";
 import { MemorySkipLatchStore } from "../src/skip_latches.ts";
 import type { IssueJob } from "../src/types.ts";
 
@@ -668,5 +669,100 @@ describe("ordinary follow-up CI hold live predicate", () => {
     });
     expect(recovered).toEqual({ checked: 1, released: 0, rearmed: 1, dropped: 0 });
     expect(await findFollowUpCiHold(holdStore as object, holdKey)).toBeDefined();
+  }, 15000);
+
+  test("worker mailbox forwards live Action jobs and job logs into hold admission", async () => {
+    let actionJobReads = 0;
+    let actionLogReads = 0;
+    let failing = false;
+    let checkRuns: Array<Record<string, unknown>> = [{ id: 1, context: "build", state: "pending" }];
+    const api = {
+      getPR: async (owner: string, repo: string, prNumber: number) => openPr(owner, repo, prNumber),
+      getIssue: async () => ({ state: "open", labels: [{ name: "jumi" }] }),
+      getRepo: async () => ({ default_branch: "main" }),
+      getRepoFile: async () => ({ found: false }),
+      listIssueComments: async () => [],
+      listPullReviews: async () => [],
+      listPullReviewComments: async () => [],
+      getCollaboratorPermission: async () => ({ permission: "write", role_name: "write" }),
+      listCommitStatuses: async () => [],
+      listCheckRuns: async () => checkRuns,
+      listActionJobs: async () => {
+        actionJobReads++;
+        return [
+          {
+            id: 9,
+            name: "build",
+            status: "completed",
+            conclusion: failing ? "failure" : "success",
+            head_sha: HEAD,
+          },
+        ];
+      },
+      getActionJobLogs: async () => {
+        actionLogReads++;
+        return "##[error]boom\n";
+      },
+      getBranch: async () => ({ protected: false }),
+      listPullCommits: async () => [],
+      getPRFiles: async () => [],
+    };
+    const mailbox = workerMailboxApi(api as never);
+    expect(typeof mailbox?.listActionJobs).toBe("function");
+    expect(typeof mailbox?.getActionJobLogs).toBe("function");
+    const baseOpts = {
+      api: mailbox as never,
+      jobs: [partial()],
+      payloadHeadSha: HEAD,
+      payloadHeadBranch: "feature",
+      policy: { botUsername: "jumi[bot]", harnessMode: "pi", forgeKind: "github" },
+      logger: () => undefined,
+      home: "/tmp/jumi-mailbox-actions",
+      forgeKind: "github",
+      defaultBranch: "main",
+      delivery: "delivery-mailbox",
+      followupDelivery: "followup-mailbox",
+      receivedAt: new Date(NOW).toISOString(),
+      nowMs: NOW,
+      sleep: async () => {},
+    };
+    const holdStore = new MemoryReviewJobStore();
+    const holdKey = followUpHoldKey("o", "r", 100, HEAD);
+    await insertFollowUpCiHoldIfMissing(holdStore, {
+      jobKey: holdKey,
+      owner: "o",
+      repo: "r",
+      prNumber: 100,
+      issueNumber: 12,
+      headSha: HEAD,
+      delivery: "followup-old",
+      generation: 0,
+      firstSeenMs: NOW - 1000,
+      waitUntilMs: NOW + FOLLOWUP_CI_HOLD_INITIAL_DELAY_MS,
+    });
+    const released = await enqueueWorkflowFollowUpsWithHold({
+      ...baseOpts,
+      holdStore,
+      workerQueue: { enqueue: (job: IssueJob) => holdStore.enqueueIssue(job) },
+    } as never);
+    expect(released.status).toBe(202);
+    expect(await released.json()).toMatchObject({ queued: true });
+    expect(actionJobReads).toBeGreaterThan(0);
+    expect(await findFollowUpCiHold(holdStore, holdKey)).toBeUndefined();
+
+    failing = true;
+    checkRuns = [{ id: 1, context: "build", state: "failure", conclusion: "failure" }];
+    const redStore = new MemoryReviewJobStore();
+    const admitted = await enqueueWorkflowFollowUpsWithHold({
+      ...baseOpts,
+      holdStore: redStore,
+      workerQueue: { enqueue: () => ({ key: "ledger", queued: true }) },
+      delivery: "delivery-mailbox-red",
+      followupDelivery: "followup-mailbox-red",
+    } as never);
+    expect(admitted.status).toBe(202);
+    expect(await admitted.json()).toMatchObject({ queued: true });
+    expect(actionLogReads).toBe(1);
+    expect(actionJobReads).toBeGreaterThan(1);
   }, 15000);
 });

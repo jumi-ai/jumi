@@ -230,7 +230,8 @@ export async function retireHoldDurably(
   } catch (err) {
     logger(`followup-ci-hold retire marker failed for ${hold.jobKey}: ${errorMessage(err)}`);
   }
-  await writeHoldDueMs(store, hold, followUpHoldWriteRetryDueMs(nowMs), logger);
+  const reread = await writeHoldDueMs(store, hold, followUpHoldWriteRetryDueMs(nowMs), logger);
+  if (reread === "gone") return "deleted";
   return state;
 }
 
@@ -254,16 +255,6 @@ async function updateHoldDelivery(
   } catch {
     return "unknown";
   }
-}
-
-async function deferReleaseWait(
-  store: object,
-  hold: FollowUpCiHoldRow,
-  nowMs: number,
-  logger: (message: string) => void
-): Promise<"waiting" | "error"> {
-  const state = await writeHoldDueMs(store, hold, followUpHoldWriteRetryDueMs(nowMs), logger);
-  return state === "done" || state === "retained" ? "waiting" : "error";
 }
 
 export interface ReleaseHoldResult {
@@ -326,7 +317,21 @@ export async function releaseHoldDurably(opts: {
   // instead of releasing the hold a second time under the old one.
   const deliveryState = await updateHoldDelivery(store, hold, delivery, logger);
   if (deliveryState === "gone") {
-    return { status: "released", key: jobKey, queued: false, holdDeleted: true };
+    const wake = await durableWakeState(store, target);
+    if (wake === "job" || wake === "cause") {
+      return {
+        status: "released",
+        key: jobKey,
+        queued: false,
+        ...(wake === "cause" ? { deferred: true } : {}),
+        holdDeleted: true,
+      };
+    }
+    const reason =
+      wake === "unknown" || wake === "unavailable"
+        ? "hold gone and release durability unreadable"
+        : "hold gone without durable wake";
+    return { status: "error", key: jobKey, queued: false, holdDeleted: false, reason };
   }
   if (deliveryState === "unknown") {
     return defer("release delivery write uncertain");
@@ -338,13 +343,15 @@ export async function releaseHoldDurably(opts: {
     if (deleted === "deleted") {
       return { status: "released", key: jobKey, queued, ...(deferred ? { deferred } : {}), holdDeleted: true };
     }
-    if (deleted === "retained") {
-      await writeHoldDueMs(store, held, followUpHoldWriteRetryDueMs(nowMs), logger);
-      logger(`followup-ci-hold release durable ${jobKey}; hold retained for delete retry`);
-    } else {
-      await deferReleaseWait(store, held, nowMs, logger);
-      logger(`followup-ci-hold release durable ${jobKey}; hold delete state uncertain`);
+    const reread = await writeHoldDueMs(store, held, followUpHoldWriteRetryDueMs(nowMs), logger);
+    if (reread === "gone") {
+      return { status: "released", key: jobKey, queued, ...(deferred ? { deferred } : {}), holdDeleted: true };
     }
+    logger(
+      `followup-ci-hold release durable ${jobKey}; hold ${
+        deleted === "retained" ? "retained for delete retry" : "delete state uncertain"
+      }`
+    );
     return { status: "released", key: jobKey, queued, ...(deferred ? { deferred } : {}), holdDeleted: false };
   };
 

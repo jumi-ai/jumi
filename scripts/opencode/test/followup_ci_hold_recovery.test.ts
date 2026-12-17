@@ -5,7 +5,11 @@ import {
   insertFollowUpCiHoldIfMissing,
   listFollowUpCiHolds,
 } from "../src/followup_ci_hold.ts";
-import { FOLLOWUP_CI_HOLD_RETIRE_MARKER } from "../src/followup_ci_hold_release.ts";
+import {
+  FOLLOWUP_CI_HOLD_RETIRE_MARKER,
+  releaseHoldDurably,
+  retireHoldDurably,
+} from "../src/followup_ci_hold_release.ts";
 import { enqueueWorkflowFollowUpsWithHold, recoverFollowUpCiHolds } from "../src/followup_ci_hold_router.ts";
 import { FOLLOWUP_CI_HOLD_INITIAL_DELAY_MS } from "../src/followup_ci_hold_schedule.ts";
 import { attachGithubRateLimitInfo, githubRateLimitInfoFromParts } from "../src/github_rate_limit.ts";
@@ -192,6 +196,81 @@ function recoverOpts(
     nowMs,
     ...extra,
   };
+}
+
+/** Memory wake/sit store with a fault-injectable SQL hold table. */
+function holdTableStore(hook?: (query: string) => "pass" | "throw") {
+  const rows = new Map<string, Record<string, unknown>>();
+  const store = new MemoryReviewJobStore();
+  const unsafe = async (query: string, params: unknown[] = []) => {
+    const q = query.trim();
+    if (hook?.(q) === "throw") throw new Error("hold storage failed");
+    if (/^CREATE TABLE IF NOT EXISTS followup_ci_holds/i.test(q)) return [];
+    if (/^INSERT INTO followup_ci_holds/i.test(q)) {
+      const key = String(params[0]);
+      if (rows.has(key) && /DO NOTHING/i.test(q)) return [];
+      rows.set(key, {
+        job_key: key,
+        owner: String(params[1]),
+        repo: String(params[2]),
+        pr_number: Number(params[3]),
+        issue_number: Number(params[4]),
+        head_sha: String(params[5]),
+        delivery: String(params[6]),
+        generation: Number(params[7]),
+        first_seen_ms: Number(params[8]),
+        wait_until_ms: Number(params[9]),
+      });
+      return [{ job_key: key }];
+    }
+    if (
+      /^SELECT job_key, owner, repo, pr_number, issue_number, head_sha, delivery, generation, first_seen_ms, wait_until_ms FROM followup_ci_holds WHERE job_key = \$1 LIMIT 1/i.test(
+        q
+      )
+    ) {
+      const row = rows.get(String(params[0]));
+      return row ? [row] : [];
+    }
+    if (/^DELETE FROM followup_ci_holds WHERE job_key = \$1/i.test(q)) {
+      rows.delete(String(params[0]));
+      return [];
+    }
+    if (/^UPDATE followup_ci_holds SET wait_until_ms = \$2 WHERE job_key = \$1/i.test(q)) {
+      const row = rows.get(String(params[0]));
+      if (row) row.wait_until_ms = Number(params[1]);
+      return [];
+    }
+    if (/^UPDATE followup_ci_holds SET delivery = \$2 WHERE job_key = \$1/i.test(q)) {
+      const row = rows.get(String(params[0]));
+      if (row) row.delivery = String(params[1]);
+      return [];
+    }
+    if (/FROM followup_ci_holds WHERE wait_until_ms <= \$1::bigint/i.test(q)) {
+      const due = Number(params[0]);
+      const limit = Number(params[1]);
+      return [...rows.values()]
+        .filter((row) => Number(row.wait_until_ms) <= due)
+        .sort(
+          (a, b) =>
+            Number(a.wait_until_ms) - Number(b.wait_until_ms) ||
+            Number(a.first_seen_ms) - Number(b.first_seen_ms) ||
+            String(a.job_key).localeCompare(String(b.job_key))
+        )
+        .slice(0, limit);
+    }
+    if (/FROM followup_ci_holds ORDER BY first_seen_ms ASC, job_key ASC LIMIT \$1/i.test(q)) {
+      const limit = Number(params[0]);
+      return [...rows.values()]
+        .sort(
+          (a, b) =>
+            Number(a.first_seen_ms) - Number(b.first_seen_ms) || String(a.job_key).localeCompare(String(b.job_key))
+        )
+        .slice(0, limit);
+    }
+    throw new Error(`unexpected hold SQL in test: ${q}`);
+  };
+  (store as unknown as { sql: { unsafe: typeof unsafe } }).sql = { unsafe };
+  return store;
 }
 
 describe("follow-up CI hold recovery pacing", () => {
@@ -887,5 +966,188 @@ describe("follow-up CI hold recovery decisions", () => {
     expect((await findFollowUpCiHold(store, followUpHoldKey("o", "r", 100, HEAD)))?.waitUntilMs).toBe(
       NOW + FOLLOWUP_CI_HOLD_INITIAL_DELAY_MS
     );
+  }, 20000);
+
+  test("ambiguous hold refresh with a stale row returns a replayable 503", async () => {
+    let failRefresh = true;
+    const store = holdTableStore((q) => (failRefresh && /^INSERT INTO followup_ci_holds/i.test(q) ? "throw" : "pass"));
+    const key = followUpHoldKey("o", "r", 100, HEAD);
+    failRefresh = false;
+    await insertFollowUpCiHoldIfMissing(store, {
+      jobKey: key,
+      owner: "o",
+      repo: "r",
+      prNumber: 100,
+      issueNumber: 12,
+      headSha: HEAD,
+      delivery: "stale-delivery",
+      generation: 0,
+      firstSeenMs: NOW - 60_000,
+      waitUntilMs: NOW - 1_000,
+    });
+    failRefresh = true;
+    (store as unknown as { readIssueSkipLatch: () => Promise<{ generation: number }> }).readIssueSkipLatch =
+      async () => ({ generation: 1 });
+    const api = makeApi({ ci: "pending" }).api;
+    const jobs: IssueJob[] = [];
+    const opts = (delivery: string) => ({
+      holdStore: store,
+      workerQueue: {
+        enqueue: (job: IssueJob) => {
+          jobs.push(job);
+          return { key: "k", queued: true };
+        },
+      },
+      api: api as never,
+      jobs: [partialJob()],
+      payloadHeadSha: HEAD,
+      payloadHeadBranch: "feature",
+      policy: { botUsername: "jumi[bot]", harnessMode: "pi", forgeKind: "github" },
+      logger: () => undefined,
+      home: "/tmp/jumi-hold-recovery-test",
+      forgeKind: "github",
+      defaultBranch: "main",
+      delivery: `delivery-${delivery}`,
+      followupDelivery: delivery,
+      receivedAt: new Date(NOW).toISOString(),
+      nowMs: NOW,
+      decideHold: async () => ({
+        hold: true as const,
+        holdKey: key,
+        waitUntilMs: NOW + FOLLOWUP_CI_HOLD_INITIAL_DELAY_MS,
+        waitMarker: "followup-ci-wait-pending:1",
+        firstSeenMs: NOW,
+      }),
+      sleep: async () => {},
+    });
+    const first = await enqueueWorkflowFollowUpsWithHold(opts("followup-fresh") as never);
+    expect(first.status).toBe(503);
+    expect(jobs).toHaveLength(0);
+    expect(await findFollowUpCiHold(store, key)).toMatchObject({ delivery: "stale-delivery", generation: 0 });
+
+    failRefresh = false;
+    const retried = await enqueueWorkflowFollowUpsWithHold(opts("followup-fresh") as never);
+    expect(retried.status).toBe(202);
+    expect(await retried.json()).toMatchObject({ queued: false, waiting: true, key });
+    expect(await findFollowUpCiHold(store, key)).toMatchObject({
+      delivery: "followup-fresh",
+      generation: 1,
+      waitUntilMs: NOW + FOLLOWUP_CI_HOLD_INITIAL_DELAY_MS,
+    });
+  }, 20000);
+
+  test("gone hold delivery only releases when a durable wake exists", async () => {
+    const key = followUpHoldKey("o", "r", 100, HEAD);
+    const hold = {
+      jobKey: key,
+      owner: "o",
+      repo: "r",
+      prNumber: 100,
+      issueNumber: 12,
+      headSha: HEAD,
+      delivery: "followup-old",
+      generation: 0,
+      firstSeenMs: NOW,
+      waitUntilMs: NOW + FOLLOWUP_CI_HOLD_INITIAL_DELAY_MS,
+    };
+    const job: IssueJob = {
+      ...partialJob(),
+      delivery: "followup-new",
+      receivedAt: new Date(NOW).toISOString(),
+    };
+    const makeStore = (durable: boolean) => {
+      const store = holdTableStore((q) => (/UPDATE followup_ci_holds SET delivery/.test(q) ? "throw" : "pass"));
+      if (durable) {
+        (store as unknown as { listRowsForNumber: () => Promise<unknown[]> }).listRowsForNumber = async () => [
+          { jobKey: key, delivery: "followup-new" },
+        ];
+      }
+      return store;
+    };
+    const attempts: IssueJob[] = [];
+    const workerQueue = {
+      enqueue: (queuedJob: IssueJob) => {
+        attempts.push(queuedJob);
+        return { key: "k", queued: true };
+      },
+    };
+    const noWake = await releaseHoldDurably({
+      store: makeStore(false),
+      workerQueue,
+      hold,
+      job,
+      logger: () => undefined,
+      nowMs: NOW,
+    });
+    expect(noWake.status).toBe("error");
+    expect(noWake.holdDeleted).toBe(false);
+    expect(attempts).toHaveLength(0);
+
+    const durableWake = await releaseHoldDurably({
+      store: makeStore(true),
+      workerQueue,
+      hold,
+      job,
+      logger: () => undefined,
+      nowMs: NOW,
+    });
+    expect(durableWake).toMatchObject({ status: "released", queued: false, holdDeleted: true });
+    expect(attempts).toHaveLength(0);
+  }, 20000);
+
+  test("uncertain delete that rereads gone counts as deleted and clears the repo-mutex sit", async () => {
+    const key = followUpHoldKey("o", "r", 100, HEAD);
+    const hold = {
+      jobKey: key,
+      owner: "o",
+      repo: "r",
+      prNumber: 100,
+      issueNumber: 12,
+      headSha: HEAD,
+      delivery: "followup-1",
+      generation: 0,
+      firstSeenMs: NOW,
+      waitUntilMs: NOW,
+    };
+    const makeStore = () => {
+      let deleteSeen = false;
+      let readsAfterDelete = 0;
+      return holdTableStore((q) => {
+        if (/^DELETE FROM followup_ci_holds/i.test(q)) {
+          deleteSeen = true;
+          return "pass";
+        }
+        if (deleteSeen && /FROM followup_ci_holds WHERE job_key = \$1/i.test(q)) {
+          readsAfterDelete++;
+          if (readsAfterDelete === 1) return "throw";
+        }
+        return "pass";
+      });
+    };
+
+    const retireStore = makeStore();
+    await insertFollowUpCiHoldIfMissing(retireStore, hold);
+    expect(await retireHoldDurably(retireStore, hold, NOW, () => undefined)).toBe("deleted");
+
+    const releaseStore = makeStore();
+    await insertFollowUpCiHoldIfMissing(releaseStore, hold);
+    (releaseStore as unknown as { listRowsForNumber: () => Promise<unknown[]> }).listRowsForNumber = async () => [
+      { jobKey: key, delivery: "followup-1" },
+    ];
+    const sitStore = new MemoryRouterSitStore();
+    await sitStore.remember("o", "r", 12, "repo-mutex");
+    const response = await enqueueWorkflowFollowUpsWithHold(
+      webhookReleaseOpts(
+        releaseStore,
+        makeApi({ ci: "success" }).api,
+        { enqueue: (job: IssueJob) => releaseStore.enqueueIssue(job) },
+        "followup-1",
+        { sits: sitStore }
+      ) as never
+    );
+    expect(response.status).toBe(202);
+    expect(await response.json()).toMatchObject({ queued: false, key });
+    expect(await findFollowUpCiHold(releaseStore, key)).toBeUndefined();
+    expect(await sitStore.get("o", "r", 12)).toBeUndefined();
   }, 20000);
 });

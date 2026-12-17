@@ -9,6 +9,7 @@
  */
 import {
   decideFollowUpCiHold,
+  type FollowUpCiHoldRow,
   findFollowUpCiHold,
   followUpHoldKey,
   insertFollowUpCiHoldIfMissing,
@@ -47,6 +48,16 @@ function json(status: number, body: unknown): Response {
     status,
     headers: { "Content-Type": "application/json" },
   });
+}
+
+function holdClaimMatches(row: FollowUpCiHoldRow, expected: FollowUpCiHoldRow): boolean {
+  return (
+    row.delivery === expected.delivery &&
+    row.generation === expected.generation &&
+    row.issueNumber === expected.issueNumber &&
+    row.firstSeenMs === expected.firstSeenMs &&
+    row.waitUntilMs === expected.waitUntilMs
+  );
 }
 
 function holdJobFor(
@@ -376,6 +387,10 @@ export async function enqueueWorkflowFollowUpsWithHold(opts: HoldRouterOpts): Pr
         return json(503, { error: "hold write failed" });
       }
       if (durable) {
+        if (!holdClaimMatches(durable, holdRow)) {
+          logger(`followup-ci-hold hold refresh unconfirmed for ${holdKey}: stale row retained for replay`);
+          return json(503, { error: "hold write failed" });
+        }
         logger(
           `followup-ci-hold wait ${holdKey} delivery=${opts.followupDelivery} until=${new Date(durable.waitUntilMs).toISOString()} (claim committed)`
         );
