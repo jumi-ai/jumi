@@ -14,13 +14,9 @@ import {
   PI_GO_CANDIDATE_MODEL_IDS,
   PI_GO_CREDENTIAL_REF,
   PI_GO_EFFORT_MAX,
-  PI_GO_EMBER_MODEL_ID,
-  PI_GO_EMBER_POOL,
-  PI_GO_EMBER_SKU,
-  PI_GO_FLASH_MODEL_ID,
-  PI_GO_FLASH_POOL,
-  PI_GO_FLASH_SKU,
   PI_GO_PAYER,
+  piGoCandidatePoolForModel,
+  piGoCandidateSkuForModel,
 } from "./pi_opencode_go.ts";
 import type { PiResolvedRoute } from "./pi_profiles.ts";
 
@@ -93,9 +89,9 @@ export function tryLoopbackGoRoute(
       family: `${provider.toLowerCase()}|${model}`,
     };
   }
-  if (model === PI_GO_FLASH_MODEL_ID || model === PI_GO_EMBER_MODEL_ID) {
-    const expectedSku = model === PI_GO_FLASH_MODEL_ID ? PI_GO_FLASH_SKU : PI_GO_EMBER_SKU;
-    const expectedPool = model === PI_GO_FLASH_MODEL_ID ? PI_GO_FLASH_POOL : PI_GO_EMBER_POOL;
+  if (isEvalCandidateModel(model)) {
+    const expectedSku = piGoCandidateSkuForModel(model);
+    const expectedPool = piGoCandidatePoolForModel(model);
     const sku = typeof def?.sku === "string" ? def.sku.trim().toLowerCase() : "";
     const effort = typeof def?.effort === "string" ? def.effort.trim().toLowerCase() : "";
     const pool = typeof def?.fundingPool === "string" ? def.fundingPool.trim() : "";
