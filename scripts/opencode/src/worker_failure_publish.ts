@@ -6,7 +6,13 @@
 import { resolveExhaustedFollowUpHoldOrThrow } from "./exhausted_hold.ts";
 import { upsertWorkerComment } from "./gitea_issues.ts";
 import type { ReviewJobRecord, ReviewJobStore } from "./review_jobs.ts";
-import { settleClosedPullWorkerReclaimRow } from "./worker_pr_close.ts";
+import { PR_CLOSED_OBSOLETE_REASON, settleClosedPullWorkerReclaimRow } from "./worker_pr_close.ts";
+
+export interface WorkerFailurePublishResult {
+  cancelled: boolean;
+  skipped: boolean;
+  reason: string;
+}
 
 type WorkerFailureApi = Parameters<typeof upsertWorkerComment>[0] &
   Parameters<typeof resolveExhaustedFollowUpHoldOrThrow>[0]["api"];
@@ -23,11 +29,11 @@ export async function publishWorkerFailureRow(
   config: { botUsername: string },
   row: ReviewJobRecord,
   logger: (message: string) => void
-): Promise<{ cancelled: boolean; reason: string }> {
+): Promise<WorkerFailurePublishResult> {
   if (row.leasedBy == null) throw new Error(`cannot mark published for job ${row.id}`);
   const token = row.leasedBy;
   if (await settleClosedPullWorkerReclaimRow(store, row, logger)) {
-    return { cancelled: false, reason: row.error ?? row.resultReason ?? "PR is closed" };
+    return { cancelled: false, skipped: true, reason: PR_CLOSED_OBSOLETE_REASON };
   }
   const reason = row.error ?? row.resultReason ?? "Jumi failed: max attempts exceeded";
   if (row.issueNumber != null) {
@@ -56,5 +62,5 @@ export async function publishWorkerFailureRow(
     const { settleStrictSlotForWorkerRow } = await import("./strict_refresh_terminal.ts");
     await settleStrictSlotForWorkerRow({ slots: store.strictSlots, row, status: "failed", reason, log: logger });
   }
-  return { cancelled: published.cancelled, reason };
+  return { cancelled: published.cancelled, skipped: false, reason };
 }

@@ -36,26 +36,70 @@ export interface WorkerInfraSettleOpts {
   logger: (message: string) => void;
 }
 
-async function publishSavedWorkerFailure(opts: WorkerInfraSettleOpts, saved: ReviewJobRecord): Promise<void> {
-  const { store, api, config, logger } = opts;
-  const published = await publishWorkerFailureRow(store, api, config, saved, logger);
-  if (published.cancelled) {
-    if (saved.issueNumber != null) {
+async function settleCancelledWorker(
+  opts: WorkerInfraSettleOpts,
+  current: ReviewJobRecord,
+  settings: { markCancelled?: boolean; settled?: boolean; provenanceReason?: string } = {}
+): Promise<void> {
+  const { store, api, config, leasedBy, logger } = opts;
+  let settled = settings.settled ?? current.state === "cancelled";
+  if ((settings.markCancelled ?? true) && current.state === "leased" && current.leasedBy === leasedBy) {
+    try {
+      await store.markCancelled(current.id, leasedBy);
+      settled = true;
+    } catch (cancelErr) {
+      logger(`worker cancel settle failed ${current.jobKey}: ${errorMessage(cancelErr)}`);
+      return;
+    }
+  }
+  if (settled) {
+    if (current.issueNumber != null) {
       try {
         await cancelIssueWork({
           api,
-          owner: saved.owner,
-          repo: saved.repo,
-          issueNumber: saved.issueNumber,
+          owner: current.owner,
+          repo: current.repo,
+          issueNumber: current.issueNumber,
           botUsername: config.botUsername,
           home: config.home,
           killPid: () => undefined,
         });
       } catch (cancelErr) {
-        logger(`cancel cleanup failed ${saved.jobKey}: ${errorMessage(cancelErr)}`);
+        logger(`cancel cleanup failed ${current.jobKey}: ${errorMessage(cancelErr)}`);
       }
     }
-    logger(`${saved.jobKey} cancelled`);
+    if (current.kind === "follow-up" && current.issueNumber != null) {
+      await resolveWorkerHeld(
+        api,
+        store,
+        current.owner,
+        current.repo,
+        current.issueNumber,
+        current.headSha,
+        "skipped",
+        "job cancelled",
+        current.prNumber
+      );
+    }
+    logger(`${current.jobKey} cancelled`);
+  }
+  await abandonWorkerProvenance(store, current.id, settings.provenanceReason ?? "job cancelled");
+}
+
+async function publishSavedWorkerFailure(opts: WorkerInfraSettleOpts, saved: ReviewJobRecord): Promise<void> {
+  const { store, api, config, logger } = opts;
+  const published = await publishWorkerFailureRow(store, api, config, saved, logger);
+  if (published.cancelled) {
+    await settleCancelledWorker(opts, saved, {
+      markCancelled: false,
+      settled: true,
+      provenanceReason: "worker failure without push",
+    });
+    return;
+  }
+  if (published.skipped) {
+    recordJobCompleted(saved.kind, "skipped");
+    logger(`infra-published ${saved.jobKey} skipped: ${published.reason}`);
   } else {
     recordJobCompleted(saved.kind, "failed");
     logger(`infra-published ${saved.jobKey} failed: ${saved.error ?? saved.resultReason ?? "saved failure"}`);
@@ -79,75 +123,39 @@ async function publishOrExpireWorkerFailure(opts: WorkerInfraSettleOpts, saved: 
 }
 
 async function settleCancelledWorkerFailure(opts: WorkerInfraSettleOpts, current: ReviewJobRecord): Promise<void> {
-  const { store, api, config, leasedBy, logger } = opts;
-  if (current.state === "leased" && current.leasedBy === leasedBy) {
-    try {
-      await store.markCancelled(current.id, leasedBy);
-    } catch (cancelErr) {
-      logger(`worker cancel settle failed ${current.jobKey}: ${errorMessage(cancelErr)}`);
-      return;
-    }
-    if (current.issueNumber != null) {
-      try {
-        await cancelIssueWork({
-          api,
-          owner: current.owner,
-          repo: current.repo,
-          issueNumber: current.issueNumber,
-          botUsername: config.botUsername,
-          home: config.home,
-          killPid: () => undefined,
-        });
-      } catch (cancelErr) {
-        logger(`cancel cleanup failed ${current.jobKey}: ${errorMessage(cancelErr)}`);
-      }
-    }
-    logger(`${current.jobKey} cancelled`);
-  }
-  await abandonWorkerProvenance(store, current.id, "job cancelled");
+  await settleCancelledWorker(opts, current, { provenanceReason: "job cancelled" });
 }
 
 async function publishWorkerInfraExhaustRow(opts: WorkerInfraSettleOpts, saved: ReviewJobRecord): Promise<void> {
-  const { store, api, config, row, leasedBy, failedRunner, logger } = opts;
+  const { store, api, row, leasedBy, failedRunner, logger } = opts;
   const reason = saved.error ?? saved.resultReason ?? "Jumi failed: infra/spawn";
   try {
     const published = await store.markPublished(row.id, leasedBy, { state: "failed", reason });
     if (published.cancelled) {
-      if (row.issueNumber != null) {
-        try {
-          await cancelIssueWork({
-            api,
-            owner: row.owner,
-            repo: row.repo,
-            issueNumber: row.issueNumber,
-            botUsername: config.botUsername,
-            home: config.home,
-            killPid: () => undefined,
-          });
-        } catch (cancelErr) {
-          logger(`cancel cleanup failed ${row.jobKey}: ${errorMessage(cancelErr)}`);
-        }
-      }
-      logger(`${row.jobKey} cancelled`);
-    } else {
-      const { settleStrictSlotForWorkerRow } = await import("./strict_refresh_terminal.ts");
-      await settleStrictSlotForWorkerRow({ slots: store.strictSlots, row, status: "failed", reason, log: logger });
-      if (row.kind === "follow-up" && row.issueNumber != null) {
-        await resolveWorkerHeld(
-          api,
-          store,
-          row.owner,
-          row.repo,
-          row.issueNumber,
-          row.headSha,
-          "skipped",
-          "job failed",
-          row.prNumber
-        );
-      }
-      recordJobCompleted(row.kind, "failed");
-      logger(`infra-published ${row.jobKey} failed: ${reason}`);
+      await settleCancelledWorker(opts, row, {
+        markCancelled: false,
+        settled: true,
+        provenanceReason: "infra retries exhausted without push",
+      });
+      return;
     }
+    const { settleStrictSlotForWorkerRow } = await import("./strict_refresh_terminal.ts");
+    await settleStrictSlotForWorkerRow({ slots: store.strictSlots, row, status: "failed", reason, log: logger });
+    if (row.kind === "follow-up" && row.issueNumber != null) {
+      await resolveWorkerHeld(
+        api,
+        store,
+        row.owner,
+        row.repo,
+        row.issueNumber,
+        row.headSha,
+        "skipped",
+        "job failed",
+        row.prNumber
+      );
+    }
+    recordJobCompleted(row.kind, "failed");
+    logger(`infra-published ${row.jobKey} failed: ${reason}`);
     await abandonWorkerProvenance(store, row.id, "infra retries exhausted without push");
   } catch (publishErr) {
     logger(`worker infra publish failed ${row.jobKey}: ${errorMessage(publishErr)}`);
@@ -173,6 +181,10 @@ export async function settleWorkerInfraFailure(opts: WorkerInfraSettleOpts): Pro
       role: "worker",
       logger,
     });
+    if (savedOutcome.status === "cancelled") {
+      await settleCancelledWorker(opts, row, { markCancelled: false, settled: savedOutcome.settled });
+      return;
+    }
     let rowToPublish: ReviewJobRecord | undefined;
     if (savedOutcome.status === "reconciled-saved") rowToPublish = savedOutcome.row;
     else if (savedOutcome.status === "saved") {
@@ -186,6 +198,10 @@ export async function settleWorkerInfraFailure(opts: WorkerInfraSettleOpts): Pro
         logger,
       });
       if (read.status === "row") rowToPublish = read.row;
+      else if (read.status === "cancelled") {
+        await settleCancelledWorker(opts, row, { markCancelled: false, settled: read.settled });
+        return;
+      }
     }
     if (rowToPublish) {
       // A Pi exhaustion uses normal failure publication (sticky comment and
@@ -220,7 +236,7 @@ export async function settleWorkerInfraFailure(opts: WorkerInfraSettleOpts): Pro
   } else if (outcome.status === "saved-result") {
     await publishOrExpireWorkerFailure(opts, outcome.row);
   } else if (outcome.status === "cancelled") {
-    await abandonWorkerProvenance(store, row.id, "job cancelled");
+    await settleCancelledWorker(opts, row, { markCancelled: false, settled: outcome.settled });
   } else if (outcome.status === "failed" || outcome.status === "uncertain") {
     await rependWorkerProvenance(store, row.id);
   }

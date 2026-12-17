@@ -28,11 +28,13 @@ export function piSeamsWithClock(
 
 type InfraReadStore = Pick<ReviewJobStore, "get" | "expireLease" | "isCancelRequested" | "markCancelled">;
 
+type InfraCancelOutcome = { status: "cancelled"; settled: boolean };
+
 export type InfraRequeueOutcome =
   | { status: "requeued" }
   | { status: "reconciled-queued"; row: ReviewJobRecord }
   | { status: "saved-result"; row: ReviewJobRecord }
-  | { status: "cancelled" }
+  | InfraCancelOutcome
   | { status: "handled" }
   | { status: "failed" }
   | { status: "uncertain" };
@@ -43,19 +45,20 @@ async function settleCancelForInfra(
   leasedBy: string,
   role: InfraRole,
   logger: (message: string) => void
-): Promise<"cancelled" | "uncertain"> {
-  if (row.state === "cancelled") return "cancelled";
-  if (!row.cancelRequested) return "cancelled";
+): Promise<InfraCancelOutcome | { status: "uncertain" }> {
+  if (row.state === "cancelled") return { status: "cancelled", settled: true };
+  if (!row.cancelRequested) return { status: "cancelled", settled: false };
   if (row.state === "leased" && row.leasedBy === leasedBy) {
     try {
       await store.markCancelled(row.id, leasedBy);
     } catch (err) {
       logger(`${role} cancel settle failed ${row.jobKey}: ${errorMessage(err)}`);
-      return "uncertain";
+      return { status: "uncertain" };
     }
     logger(`${row.jobKey} cancelled`);
+    return { status: "cancelled", settled: true };
   }
-  return "cancelled";
+  return { status: "cancelled", settled: false };
 }
 
 function isTerminalState(state: string): boolean {
@@ -138,8 +141,7 @@ export async function requeueInfraAfterFailure(opts: {
       await expireOnUncertain(store, row.id, leasedBy, failedRunner, role, row.jobKey, logger);
       return { status: "uncertain" };
     }
-    if (cancelRequested)
-      return { status: await settleCancelForInfra(store, { ...row, cancelRequested: true }, leasedBy, role, logger) };
+    if (cancelRequested) return settleCancelForInfra(store, { ...row, cancelRequested: true }, leasedBy, role, logger);
   }
   let acknowledged = false;
   let failure = "";
@@ -170,7 +172,7 @@ export async function requeueInfraAfterFailure(opts: {
     return { status: "uncertain" };
   }
   if (cancelState === "cancelled") {
-    return { status: await settleCancelForInfra(store, { ...current, cancelRequested: true }, leasedBy, role, logger) };
+    return settleCancelForInfra(store, { ...current, cancelRequested: true }, leasedBy, role, logger);
   }
   if (current.state === "queued") {
     if (current.leasedBy == null && current.error === marker) {
@@ -192,7 +194,7 @@ export async function requeueInfraAfterFailure(opts: {
 export type InfraSaveOutcome =
   | { status: "saved" }
   | { status: "reconciled-saved"; row: ReviewJobRecord }
-  | { status: "cancelled" }
+  | InfraCancelOutcome
   | { status: "handled" }
   | { status: "failed" }
   | { status: "uncertain" };
@@ -261,7 +263,7 @@ export async function saveInfraFailureWithReconcile(opts: {
     return { status: "uncertain" };
   }
   if (cancelState === "cancelled") {
-    return { status: await settleCancelForInfra(store, { ...current, cancelRequested: true }, leasedBy, role, logger) };
+    return settleCancelForInfra(store, { ...current, cancelRequested: true }, leasedBy, role, logger);
   }
   if (current.state === "leased" && current.leasedBy === leasedBy) {
     if (hasPersistedResult(current)) return { status: "reconciled-saved", row: current };
@@ -275,7 +277,7 @@ export async function saveInfraFailureWithReconcile(opts: {
 
 export type InfraPublishReadOutcome =
   | { status: "row"; row: ReviewJobRecord }
-  | { status: "cancelled" }
+  | InfraCancelOutcome
   | { status: "handled" }
   | { status: "failed" }
   | { status: "uncertain" };
@@ -314,7 +316,7 @@ export async function readRowForFailurePublish(opts: {
     return { status: "uncertain" };
   }
   if (cancelState === "cancelled") {
-    return { status: await settleCancelForInfra(store, { ...current, cancelRequested: true }, leasedBy, role, logger) };
+    return settleCancelForInfra(store, { ...current, cancelRequested: true }, leasedBy, role, logger);
   }
   if (current.state !== "leased" || current.leasedBy !== leasedBy) {
     return { status: "handled" };

@@ -8,9 +8,7 @@
  * head confirmation, terminal abandon) behind a small session object.
  */
 
-import { readFile, writeFile } from "node:fs/promises";
-import { join } from "node:path";
-import { piParentGitReadOnlyEnv, runPiParentGit } from "./pi_parent_git.ts";
+import { runPiParentGit } from "./pi_parent_git.ts";
 import type { PiAdapterResult, PiResolvedRoute } from "./pi_profiles.ts";
 import {
   abandonPiWorkerNoPushIntent,
@@ -21,8 +19,12 @@ import {
   preparePiWorkerProvenance,
 } from "./pi_provenance.ts";
 import type { ProvenanceCollector, ProvenanceStore } from "./provenance.ts";
-import { JUMI_SENTINEL_FILES } from "./sentinels.ts";
 
+export {
+  capturePiHopBaseline,
+  capturePiHopStagedInputs,
+  resetPiHopWorktreeForCleanHop,
+} from "./pi_hop_clean.ts";
 export type { PiProvenanceOpts };
 export { abandonPiWorkerNoPushIntent };
 
@@ -87,60 +89,6 @@ export function isStreamInterruptedHopResult(result: PiAdapterResult | undefined
     result.retryable === true &&
     STREAM_INTERRUPTED_HOP_RE.test(result.message ?? "")
   );
-}
-
-export type PiHopStagedInput = { path: string; content: string };
-
-/**
- * Snapshot parent-staged sentinel inputs before an attempt so a clean hop can
- * restore them after `reset`/`clean` (route edits never survive, and the
- * pristine feedback/CI/PR seeds stay readable by the successor route).
- */
-export async function capturePiHopStagedInputs(workdir: string): Promise<PiHopStagedInput[]> {
-  const captured: PiHopStagedInput[] = [];
-  for (const name of JUMI_SENTINEL_FILES) {
-    const path = join(workdir, name);
-    try {
-      captured.push({ path, content: await readFile(path, "utf8") });
-    } catch {
-      // Missing is the common case; an unreadable sentinel is not restored.
-    }
-  }
-  return captured;
-}
-
-export async function resetPiHopWorktreeForCleanHop(
-  snapshots: PiHopSnapshot[],
-  workdir: string,
-  env: Record<string, string>,
-  seamWorkdir?: string | undefined,
-  stagedInputs: readonly PiHopStagedInput[] = []
-): Promise<boolean> {
-  const prev = snapshots.at(-1);
-  const confirmClean = async (): Promise<boolean> => {
-    const after = await piSnapshotWorktreeStatus(workdir);
-    if (after === undefined) return false;
-    const expected = prev?.before ?? "";
-    if (after !== expected) return false;
-    if (prev && prev.before !== undefined && prev.after !== undefined) prev.after = prev.before;
-    return true;
-  };
-  // A caller-provided worktree is never modified. The handoff is clean only
-  // when a read-only snapshot proves no repository edits exist right now.
-  if (seamWorkdir !== undefined) {
-    const current = await piSnapshotWorktreeStatus(workdir);
-    if (current !== "") return false;
-    return confirmClean();
-  }
-  const gitEnv = piParentGitReadOnlyEnv({ ...process.env, ...env });
-  try {
-    await runPiParentGit(["reset", "--hard", "HEAD"], { cwd: workdir, env: gitEnv });
-    await runPiParentGit(["clean", "-fd", "-e", ".jumi-tmp"], { cwd: workdir, env: gitEnv });
-    for (const { path, content } of stagedInputs) await writeFile(path, content, "utf8");
-  } catch {
-    return false;
-  }
-  return confirmClean();
 }
 
 export async function collectPiWorkerProvenance(
