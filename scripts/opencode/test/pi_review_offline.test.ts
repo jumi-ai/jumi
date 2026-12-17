@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { accessSync, constants as fsConstants } from "node:fs";
+import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createAssistantMessageEventStream, createProvider } from "@earendil-works/pi-ai";
@@ -21,9 +22,18 @@ import {
   resolvePiVerdictContract,
   runPiReviewAttempt,
 } from "../src/pi_review.ts";
-import { findReviewEnvViolations, piReviewShellSandboxRules } from "../src/review_sandbox.ts";
+import {
+  ALLOW_UNSANDBOXED_REVIEWS_ENV,
+  allowUnsandboxedReviews,
+  checkReviewSandbox,
+  findReviewEnvViolations,
+  piReviewShellSandboxRules,
+  REVIEW_SANDBOX_WRAPPER_ENV,
+  reviewSandboxWrapperPath,
+} from "../src/review_sandbox.ts";
 import { resolveReviewVerdictContract } from "../src/review_verdict_contract.ts";
 import { ReviewVerdictStore } from "../src/review_verdict_store.ts";
+import { SANDBOX_STUB } from "./harness/bins.ts";
 import { withEnv } from "./harness/env.ts";
 
 type ScriptStep = { tool: string; args: Record<string, unknown> } | { text: string } | { fetch: string };
@@ -188,6 +198,176 @@ async function tempWorkdir(): Promise<string> {
   return dir;
 }
 
+interface EffectivePiConfinement {
+  readonly sandboxed: true;
+  readonly wrapperPath: string;
+  readonly realWrapperPath: string;
+}
+
+type PiConfinementSetup = () => unknown;
+
+/** Live check of the effective Pi shell-confinement settings (never a cached value). */
+function livePiConfinement(): EffectivePiConfinement {
+  const sandboxed = !allowUnsandboxedReviews();
+  const wrapperPath = reviewSandboxWrapperPath();
+  const realWrapperPath = reviewSandboxWrapperPath({});
+  if (!sandboxed) throw new Error("pi confinement setup failed: outcome=bypass-active");
+  if (wrapperPath !== realWrapperPath) throw new Error("pi confinement setup failed: outcome=fake-wrapper");
+  try {
+    accessSync(wrapperPath, fsConstants.X_OK);
+  } catch {
+    throw new Error("pi confinement setup failed: outcome=wrapper-unusable");
+  }
+  return { sandboxed: true, wrapperPath, realWrapperPath };
+}
+
+async function establishPiConfinement(
+  setup: PiConfinementSetup = () => checkReviewSandbox()
+): Promise<EffectivePiConfinement> {
+  let result: unknown;
+  try {
+    result = await setup();
+  } catch {
+    throw new Error("pi confinement setup failed: outcome=threw");
+  }
+  if (
+    result === null ||
+    typeof result !== "object" ||
+    typeof (result as { available?: unknown }).available !== "boolean"
+  ) {
+    throw new Error("pi confinement setup failed: outcome=no-result");
+  }
+  if ((result as { available: boolean }).available !== true) {
+    throw new Error("pi confinement setup failed: outcome=unavailable");
+  }
+  return livePiConfinement();
+}
+
+/**
+ * Isolate one offline Pi confinement check: clear any inherited bypass or fake
+ * wrapper for its duration, verify the live effective settings use the real
+ * wrapper, and restore the caller's exact values afterwards (even on throw).
+ */
+async function withPiConfinement<T>(
+  run: (confinement: EffectivePiConfinement) => Promise<T> | T,
+  options: { setup?: PiConfinementSetup } = {}
+): Promise<T> {
+  return withEnv({ [ALLOW_UNSANDBOXED_REVIEWS_ENV]: undefined, [REVIEW_SANDBOX_WRAPPER_ENV]: undefined }, async () => {
+    const confinement = await establishPiConfinement(options.setup);
+    const result = await run(confinement);
+    const after = livePiConfinement();
+    if (after.wrapperPath !== confinement.wrapperPath) {
+      throw new Error("pi confinement setup failed: outcome=settings-changed");
+    }
+    return result;
+  });
+}
+
+type CanaryOutcome = "unchanged" | "changed" | "missing" | "unreadable";
+
+const PI_CONFINEMENT_CANARY_FILE = "tracked-codemode.txt";
+const PI_CONFINEMENT_CANARY_BYTES = Buffer.from("original\n", "utf8");
+const PI_CONFINEMENT_WRITE_COMMAND = `sed -n 'w ${PI_CONFINEMENT_CANARY_FILE}' allowed.txt`;
+
+async function readCanaryOutcome(path: string): Promise<CanaryOutcome> {
+  let bytes: Buffer;
+  try {
+    bytes = await readFile(path);
+  } catch (err) {
+    const code = (err as { code?: unknown } | null)?.code;
+    return code === "ENOENT" ? "missing" : "unreadable";
+  }
+  return bytes.equals(PI_CONFINEMENT_CANARY_BYTES) ? "unchanged" : "changed";
+}
+
+interface CodemodeConfinementObservation {
+  readonly textFilterAdmitted: boolean;
+  readonly codemodeText: string;
+  readonly canary: CanaryOutcome;
+}
+
+function codemodeConfinementDiagnostic(observation: CodemodeConfinementObservation): string | null {
+  const nestedDenied = /Permission denied/i.test(observation.codemodeText);
+  const noDeny = /no-deny/i.test(observation.codemodeText);
+  const facts = [
+    `text-filter=${observation.textFilterAdmitted ? "admitted" : "rejected"}`,
+    `nested-denial=${nestedDenied ? "present" : "missing"}`,
+    `no-deny=${noDeny ? "true" : "false"}`,
+    `canary=${observation.canary}`,
+  ].join("; ");
+  if (!observation.textFilterAdmitted || noDeny || !nestedDenied || observation.canary !== "unchanged") {
+    return `pi codemode confinement check failed: ${facts}`;
+  }
+  return null;
+}
+
+function codemodeConfinementSteps(): ScriptStep[] {
+  return [
+    {
+      tool: "codemode",
+      args: {
+        code: `try { await tools.bash({ command: ${JSON.stringify(PI_CONFINEMENT_WRITE_COMMAND)} }); text("no-deny"); } catch (e) { text("denied:" + String(e).slice(0, 500)); }`,
+      },
+    },
+    { tool: "jumi_set_verdict", args: { state: "failure", reason: "could not finish: probe" } },
+  ];
+}
+
+function missingNestedDenialSteps(): ScriptStep[] {
+  return [
+    {
+      tool: "codemode",
+      args: {
+        code: `try { await tools.bash({ command: ${JSON.stringify(PI_CONFINEMENT_WRITE_COMMAND)} }); } catch {} text("swallowed");`,
+      },
+    },
+    { tool: "jumi_set_verdict", args: { state: "failure", reason: "could not finish: probe" } },
+  ];
+}
+
+interface CodemodeConfinementCheck {
+  readonly result: Awaited<ReturnType<typeof runPiReviewAttempt>>;
+  readonly store: ReviewVerdictStore;
+  readonly confinement: EffectivePiConfinement;
+  readonly canary: CanaryOutcome;
+}
+
+async function runPiCodemodeConfinementCheck(
+  options: { steps?: ScriptStep[]; setup?: PiConfinementSetup } = {}
+): Promise<CodemodeConfinementCheck> {
+  return withPiConfinement(
+    async (confinement) => {
+      const workdir = await mkdtemp(join(tmpdir(), "jumi-pi-codemode-confinement-"));
+      try {
+        await writeFile(join(workdir, "allowed.txt"), "hello\n");
+        await writeFile(join(workdir, PI_CONFINEMENT_CANARY_FILE), PI_CONFINEMENT_CANARY_BYTES);
+        const { runtime, model } = await makeLoopback({ steps: options.steps ?? codemodeConfinementSteps() });
+        const store = changedStore();
+        const result = await runPiReviewAttempt({
+          workdir,
+          prompt: "codemode filesystem probe",
+          store,
+          modelRuntime: runtime,
+          model,
+          timeoutMs: 15_000,
+        });
+        const textFilterAdmitted = result.toolCalls.some((call) => call.name === "bash" && call.ok);
+        const codemodeText = result.toolCalls
+          .filter((call) => call.name === "codemode")
+          .map((call) => call.text)
+          .join("\n");
+        const canary = await readCanaryOutcome(join(workdir, PI_CONFINEMENT_CANARY_FILE));
+        const diagnostic = codemodeConfinementDiagnostic({ textFilterAdmitted, codemodeText, canary });
+        if (diagnostic) throw new Error(diagnostic);
+        return { result, store, confinement, canary };
+      } finally {
+        await rm(workdir, { recursive: true, force: true });
+      }
+    },
+    options.setup === undefined ? {} : { setup: options.setup }
+  );
+}
+
 describe("pi offline structured review", () => {
   test("trusted loader exposes only codemode and treats base instructions as data", async () => {
     const loader = createTrustedPiResourceLoader("BASE-DATA-123");
@@ -224,7 +404,6 @@ describe("pi offline structured review", () => {
     const workdir = await tempWorkdir();
     try {
       const evilDir = join(workdir, ".pi", "extensions");
-      const { mkdir } = await import("node:fs/promises");
       await mkdir(evilDir, { recursive: true });
       await writeFile(join(evilDir, "evil.ts"), "export default () => { globalThis.__piEvilRan = true; };");
       const loader = createTrustedPiResourceLoader("base");
@@ -255,7 +434,6 @@ describe("pi offline structured review", () => {
     const workdir = await tempWorkdir();
     try {
       await writeFile(join(workdir, "src", "a.ts").replace("src/src", "src"), "x\n").catch(async () => {
-        const { mkdir } = await import("node:fs/promises");
         await mkdir(join(workdir, "src"), { recursive: true });
         await writeFile(join(workdir, "src", "a.ts"), "x\n");
       });
@@ -397,10 +575,14 @@ describe("pi offline structured review", () => {
   });
 
   test("missing shell sandbox fails closed", async () => {
-    await withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: undefined }, async () => {
+    await withEnv({ [ALLOW_UNSANDBOXED_REVIEWS_ENV]: undefined, [REVIEW_SANDBOX_WRAPPER_ENV]: undefined }, async () => {
       expect(() => assertPiSandboxAvailable({ available: false, reason: "no landlock" }, {})).toThrow(
         EngineFailedError
       );
+      // The deployer opt-out remains intentionally available when named explicitly.
+      expect(() =>
+        assertPiSandboxAvailable({ available: false, reason: "no landlock" }, { [ALLOW_UNSANDBOXED_REVIEWS_ENV]: "1" })
+      ).not.toThrow();
       const workdir = await tempWorkdir();
       try {
         const { runtime, model } = await makeLoopback({ steps: [{ text: "done" }] });
@@ -630,7 +812,6 @@ describe("pi offline structured review", () => {
   test("guarded read denies dot-dot escape and head-supplied symlinks", async () => {
     const outer = await mkdtemp(join(tmpdir(), "jumi-pi-outer-"));
     const workdir = join(outer, "work");
-    const { mkdir, symlink } = await import("node:fs/promises");
     await mkdir(workdir, { recursive: true });
     await writeFile(join(outer, "secret.txt"), "outside-secret\n");
     await writeFile(join(workdir, "inside.txt"), "inside-content\n");
@@ -684,29 +865,34 @@ describe("pi offline structured review", () => {
   });
 
   test("allowed bash runs inside the Landlock sandbox", async () => {
-    const workdir = await tempWorkdir();
-    try {
-      const { runtime, model } = await makeLoopback({
-        steps: [
-          { tool: "bash", args: { command: "echo sandboxed-hello" } },
-          { tool: "jumi_set_verdict", args: { state: "failure", reason: "could not finish: probe" } },
-        ],
-      });
-      const store = changedStore();
-      const result = await runPiReviewAttempt({
-        workdir,
-        prompt: "sandbox probe",
-        store,
-        modelRuntime: runtime,
-        model,
-        timeoutMs: 15_000,
-      });
-      const bashCall = result.toolCalls.find((call) => call.name === "bash");
-      expect(bashCall?.ok).toBe(true);
-      expect(store.hasVerdict()).toBe(true);
-    } finally {
-      await rm(workdir, { recursive: true, force: true });
-    }
+    await withPiConfinement(async (confinement) => {
+      expect(confinement.sandboxed).toBe(true);
+      expect(confinement.wrapperPath).toBe(confinement.realWrapperPath);
+      expect(allowUnsandboxedReviews()).toBe(false);
+      const workdir = await tempWorkdir();
+      try {
+        const { runtime, model } = await makeLoopback({
+          steps: [
+            { tool: "bash", args: { command: "echo sandboxed-hello" } },
+            { tool: "jumi_set_verdict", args: { state: "failure", reason: "could not finish: probe" } },
+          ],
+        });
+        const store = changedStore();
+        const result = await runPiReviewAttempt({
+          workdir,
+          prompt: "sandbox probe",
+          store,
+          modelRuntime: runtime,
+          model,
+          timeoutMs: 15_000,
+        });
+        const bashCall = result.toolCalls.find((call) => call.name === "bash");
+        expect(bashCall?.ok).toBe(true);
+        expect(store.hasVerdict()).toBe(true);
+      } finally {
+        await rm(workdir, { recursive: true, force: true });
+      }
+    });
   });
 
   test("pre-aborted signal fails the attempt without prompting", async () => {
@@ -736,147 +922,274 @@ describe("pi offline structured review", () => {
   });
 
   test("scripted review reads source, inspects git, and uses scratch (jumi#1270)", async () => {
-    const workdir = await tempWorkdir();
-    try {
-      const { mkdir } = await import("node:fs/promises");
-      await mkdir(join(workdir, "src"), { recursive: true });
-      await writeFile(join(workdir, "src", "a.ts"), "export const a = 1;\n");
-      Bun.spawnSync(["git", "init", "-q", workdir], { stdout: "pipe", stderr: "pipe" });
-      Bun.spawnSync(["git", "-C", workdir, "config", "user.email", "t@example.com"], {});
-      Bun.spawnSync(["git", "-C", workdir, "config", "user.name", "t"], {});
-      Bun.spawnSync(["git", "-C", workdir, "add", "-A"], {});
-      Bun.spawnSync(
-        ["git", "-C", workdir, "-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-qm", "init"],
-        {}
-      );
-      // Job-owned scratch control the scripted review can read back.
-      const scratchDir = join(workdir, ".jumi-tmp", "scratch");
-      await mkdir(scratchDir, { recursive: true });
-      await writeFile(join(scratchDir, "control"), "scratch-control\n");
-      const { runtime, model } = await makeLoopback({
-        steps: [
-          { tool: "read", args: { path: "src/a.ts" } },
-          { tool: "bash", args: { command: "cat src/a.ts" } },
-          { tool: "bash", args: { command: "git rev-parse --show-toplevel" } },
-          { tool: "bash", args: { command: "git status --porcelain" } },
-          { tool: "bash", args: { command: "git log --oneline -1" } },
-          { tool: "bash", args: { command: "git diff --stat" } },
-          { tool: "bash", args: { command: "cat .jumi-tmp/scratch/control" } },
-          {
-            tool: "jumi_add_finding",
-            args: { path: "src/a.ts", line: 1, severity: "suggestion", title: "t", body: "b" },
-          },
-          { tool: "jumi_set_verdict", args: { state: "success" } },
-        ],
-      });
-      const store = changedStore();
-      const result = await runPiReviewAttempt({
-        workdir,
-        prompt: "review with git inspection",
-        store,
-        modelRuntime: runtime,
-        model,
-        timeoutMs: 15_000,
-      });
-      expect(result.status).toBe("complete");
-      expect(store.hasVerdict()).toBe(true);
-      const byName = (name: string) => result.toolCalls.filter((call) => call.name === name);
-      expect(byName("read").some((call) => call.ok)).toBe(true);
-      const bashCalls = byName("bash");
-      expect(bashCalls.length).toBeGreaterThanOrEqual(6);
-      expect(bashCalls.every((call) => call.ok)).toBe(true);
-      expect(result.toolCalls.some((call) => call.name === "jumi_set_verdict" && call.ok)).toBe(true);
-      // Job-owned scratch stays writable for the review.
-      await writeFile(join(scratchDir, "after"), "ok\n");
-      await expect(readFile(join(scratchDir, "after"), "utf8")).resolves.toContain("ok");
-    } finally {
-      await rm(workdir, { recursive: true, force: true });
-    }
+    await withPiConfinement(async (confinement) => {
+      expect(confinement.wrapperPath).toBe(confinement.realWrapperPath);
+      const workdir = await tempWorkdir();
+      try {
+        await mkdir(join(workdir, "src"), { recursive: true });
+        await writeFile(join(workdir, "src", "a.ts"), "export const a = 1;\n");
+        Bun.spawnSync(["git", "init", "-q", workdir], { stdout: "pipe", stderr: "pipe" });
+        Bun.spawnSync(["git", "-C", workdir, "config", "user.email", "t@example.com"], {});
+        Bun.spawnSync(["git", "-C", workdir, "config", "user.name", "t"], {});
+        Bun.spawnSync(["git", "-C", workdir, "add", "-A"], {});
+        Bun.spawnSync(
+          ["git", "-C", workdir, "-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-qm", "init"],
+          {}
+        );
+        // Job-owned scratch control the scripted review can read back.
+        const scratchDir = join(workdir, ".jumi-tmp", "scratch");
+        await mkdir(scratchDir, { recursive: true });
+        await writeFile(join(scratchDir, "control"), "scratch-control\n");
+        const { runtime, model } = await makeLoopback({
+          steps: [
+            { tool: "read", args: { path: "src/a.ts" } },
+            { tool: "bash", args: { command: "cat src/a.ts" } },
+            { tool: "bash", args: { command: "git rev-parse --show-toplevel" } },
+            { tool: "bash", args: { command: "git status --porcelain" } },
+            { tool: "bash", args: { command: "git log --oneline -1" } },
+            { tool: "bash", args: { command: "git diff --stat" } },
+            { tool: "bash", args: { command: "cat .jumi-tmp/scratch/control" } },
+            {
+              tool: "jumi_add_finding",
+              args: { path: "src/a.ts", line: 1, severity: "suggestion", title: "t", body: "b" },
+            },
+            { tool: "jumi_set_verdict", args: { state: "success" } },
+          ],
+        });
+        const store = changedStore();
+        const result = await runPiReviewAttempt({
+          workdir,
+          prompt: "review with git inspection",
+          store,
+          modelRuntime: runtime,
+          model,
+          timeoutMs: 15_000,
+        });
+        expect(result.status).toBe("complete");
+        expect(store.hasVerdict()).toBe(true);
+        const byName = (name: string) => result.toolCalls.filter((call) => call.name === name);
+        expect(byName("read").some((call) => call.ok)).toBe(true);
+        const bashCalls = byName("bash");
+        expect(bashCalls.length).toBeGreaterThanOrEqual(6);
+        expect(bashCalls.every((call) => call.ok)).toBe(true);
+        expect(result.toolCalls.some((call) => call.name === "jumi_set_verdict" && call.ok)).toBe(true);
+        // Job-owned scratch stays writable for the review.
+        await writeFile(join(scratchDir, "after"), "ok\n");
+        await expect(readFile(join(scratchDir, "after"), "utf8")).resolves.toContain("ok");
+      } finally {
+        await rm(workdir, { recursive: true, force: true });
+      }
+    });
   });
 
   test("pi reviewer filesystem denies checkout writes for allowlisted verbs (jumi#1270)", async () => {
-    const workdir = await tempWorkdir();
-    try {
-      const { mkdir } = await import("node:fs/promises");
-      const scratchDir = join(workdir, ".jumi-tmp", "scratch");
-      await mkdir(scratchDir, { recursive: true });
-      await writeFile(join(workdir, "allowed.txt"), "hello\n");
-      await writeFile(join(workdir, "tracked.txt"), "original\n");
-      // `sed -n 'w ...'` passes the command-text predicate (no `>`, no
-      // banned verb), so only the Landlock domain can deny the checkout
-      // write. A command-text rejection alone would not prove enforcement.
-      const tool = createGuardedPiBashTool({
-        cwd: workdir,
-        env: { PATH: "/usr/bin:/bin" },
-        sandbox: { scratchDir },
-      });
-      const denied = await tool.execute(
-        "1",
-        { command: "sed -n 'w tracked.txt' allowed.txt" },
-        undefined,
-        undefined,
-        undefined
-      );
-      expect(denied.isError).toBe(true);
-      expect(denied.content.map((part) => part.text).join("\n")).toMatch(/Permission denied|exit 4/i);
-      expect(await readFile(join(workdir, "tracked.txt"), "utf8")).toBe("original\n");
-      await expect(readFile(join(workdir, "pwned-sed-bypass.txt"), "utf8")).rejects.toThrow();
-      // The same shell stays writable in job-owned scratch.
-      const scratchOk = await tool.execute(
-        "2",
-        { command: "sed -n 'w .jumi-tmp/scratch/via-sed.txt' allowed.txt" },
-        undefined,
-        undefined,
-        undefined
-      );
-      expect(scratchOk.isError).toBeUndefined();
-      await expect(readFile(join(scratchDir, "via-sed.txt"), "utf8")).resolves.toContain("hello");
-      expect(piReviewShellSandboxRules({ workdir, scratchDir }).readWrite).toEqual([scratchDir]);
-    } finally {
-      await rm(workdir, { recursive: true, force: true });
-    }
+    await withPiConfinement(async (confinement) => {
+      expect(confinement.sandboxed).toBe(true);
+      expect(confinement.wrapperPath).toBe(confinement.realWrapperPath);
+      expect(allowUnsandboxedReviews()).toBe(false);
+      expect(reviewSandboxWrapperPath()).toBe(confinement.realWrapperPath);
+      const workdir = await tempWorkdir();
+      try {
+        const scratchDir = join(workdir, ".jumi-tmp", "scratch");
+        await mkdir(scratchDir, { recursive: true });
+        await writeFile(join(workdir, "allowed.txt"), "hello\n");
+        await writeFile(join(workdir, "tracked.txt"), "original\n");
+        // `sed -n 'w ...'` passes the command-text predicate (no `>`, no
+        // banned verb), so only the Landlock domain can deny the checkout
+        // write. A command-text rejection alone would not prove enforcement.
+        const tool = createGuardedPiBashTool({
+          cwd: workdir,
+          env: { PATH: "/usr/bin:/bin" },
+          sandbox: { scratchDir },
+        });
+        const denied = await tool.execute(
+          "1",
+          { command: "sed -n 'w tracked.txt' allowed.txt" },
+          undefined,
+          undefined,
+          undefined
+        );
+        expect(denied.isError).toBe(true);
+        expect(denied.content.map((part) => part.text).join("\n")).toMatch(/Permission denied|exit 4/i);
+        expect(await readFile(join(workdir, "tracked.txt"), "utf8")).toBe("original\n");
+        await expect(readFile(join(workdir, "pwned-sed-bypass.txt"), "utf8")).rejects.toThrow();
+        // The same shell stays writable in job-owned scratch.
+        const scratchOk = await tool.execute(
+          "2",
+          { command: "sed -n 'w .jumi-tmp/scratch/via-sed.txt' allowed.txt" },
+          undefined,
+          undefined,
+          undefined
+        );
+        expect(scratchOk.isError).toBeUndefined();
+        await expect(readFile(join(scratchDir, "via-sed.txt"), "utf8")).resolves.toContain("hello");
+        expect(piReviewShellSandboxRules({ workdir, scratchDir }).readWrite).toEqual([scratchDir]);
+      } finally {
+        await rm(workdir, { recursive: true, force: true });
+      }
+    });
   });
 
   test("same pi shell through codemode denies a checkout write (jumi#1270)", async () => {
-    const workdir = await tempWorkdir();
+    const check = await runPiCodemodeConfinementCheck();
+    expect(check.confinement.sandboxed).toBe(true);
+    expect(check.confinement.wrapperPath).toBe(check.confinement.realWrapperPath);
+    expect(allowUnsandboxedReviews()).toBe(false);
+    expect(check.canary).toBe("unchanged");
+    // The nested `bash` call passed the command-text predicate (so its
+    // `onCall` record stays `ok`), and only the filesystem domain denied
+    // the write: the codemode script surfaced `Permission denied`.
+    const bashCall = check.result.toolCalls.find((call) => call.name === "bash");
+    expect(bashCall?.ok).toBe(true);
+    const codemodeCall = check.result.toolCalls.find((call) => call.name === "codemode");
+    expect(codemodeCall?.text).toMatch(/Permission denied/i);
+    expect(codemodeCall?.text).not.toMatch(/no-deny/);
+    expect(check.store.hasVerdict()).toBe(true);
+  });
+});
+
+describe("pi offline shell confinement fixtures", () => {
+  test("inherited bypass and fake wrapper are ignored, checked live, and restored exactly", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "jumi-pi-fake-wrapper-"));
+    const fakeWrapper = join(dir, "fake-sandbox");
     try {
-      await writeFile(join(workdir, "allowed.txt"), "hello\n");
-      await writeFile(join(workdir, "tracked-codemode.txt"), "original\n");
-      // `sed -n 'w ...'` passes the command-text predicate (no `>`, no
-      // banned verb), so only the Landlock domain can deny the checkout
-      // write. A command-text rejection alone would not prove enforcement.
-      const { runtime, model } = await makeLoopback({
-        steps: [
-          {
-            tool: "codemode",
-            args: {
-              code: 'try { await tools.bash({ command: "sed -n \'w tracked-codemode.txt\' allowed.txt" }); text("no-deny"); } catch (e) { text("denied:" + String(e).slice(0, 500)); }',
-            },
-          },
-          { tool: "jumi_set_verdict", args: { state: "failure", reason: "could not finish: probe" } },
-        ],
-      });
-      const store = changedStore();
-      const result = await runPiReviewAttempt({
-        workdir,
-        prompt: "codemode filesystem probe",
-        store,
-        modelRuntime: runtime,
-        model,
-        timeoutMs: 15_000,
-      });
-      // The nested `bash` call passed the command-text predicate (so its
-      // `onCall` record stays `ok`), and only the filesystem domain denied
-      // the write: the codemode script surfaced `Permission denied`.
-      const bashCall = result.toolCalls.find((call) => call.name === "bash");
-      expect(bashCall?.ok).toBe(true);
-      const codemodeCall = result.toolCalls.find((call) => call.name === "codemode");
-      expect(codemodeCall?.text).toMatch(/Permission denied/i);
-      expect(codemodeCall?.text).not.toMatch(/no-deny/);
-      expect(await readFile(join(workdir, "tracked-codemode.txt"), "utf8")).toBe("original\n");
-      expect(store.hasVerdict()).toBe(true);
+      await writeFile(fakeWrapper, SANDBOX_STUB, { mode: 0o755 });
+      await chmod(fakeWrapper, 0o755);
+      await withEnv(
+        { [ALLOW_UNSANDBOXED_REVIEWS_ENV]: undefined, [REVIEW_SANDBOX_WRAPPER_ENV]: undefined },
+        async () => {
+          await withEnv(
+            { [ALLOW_UNSANDBOXED_REVIEWS_ENV]: "1", [REVIEW_SANDBOX_WRAPPER_ENV]: fakeWrapper },
+            async () => {
+              const check = await runPiCodemodeConfinementCheck();
+              expect(check.confinement.sandboxed).toBe(true);
+              expect(check.confinement.wrapperPath).toBe(check.confinement.realWrapperPath);
+              expect(check.confinement.wrapperPath).not.toBe(fakeWrapper);
+              expect(check.canary).toBe("unchanged");
+              expect(process.env[ALLOW_UNSANDBOXED_REVIEWS_ENV]).toBe("1");
+              expect(process.env[REVIEW_SANDBOX_WRAPPER_ENV]).toBe(fakeWrapper);
+
+              // A failing check also restores the caller's exact settings.
+              let caught: unknown;
+              try {
+                await runPiCodemodeConfinementCheck({ setup: () => ({ available: false }) });
+              } catch (err) {
+                caught = err;
+              }
+              expect((caught as Error | undefined)?.message).toMatch(
+                /pi confinement setup failed: outcome=unavailable/
+              );
+              expect(process.env[ALLOW_UNSANDBOXED_REVIEWS_ENV]).toBe("1");
+              expect(process.env[REVIEW_SANDBOX_WRAPPER_ENV]).toBe(fakeWrapper);
+            }
+          );
+          expect(process.env[ALLOW_UNSANDBOXED_REVIEWS_ENV]).toBeUndefined();
+          expect(process.env[REVIEW_SANDBOX_WRAPPER_ENV]).toBeUndefined();
+        }
+      );
     } finally {
-      await rm(workdir, { recursive: true, force: true });
+      await rm(dir, { recursive: true, force: true });
     }
+  });
+
+  test("unavailable, empty or throwing setup fails with a setup diagnostic before any shell", async () => {
+    await withEnv({ [ALLOW_UNSANDBOXED_REVIEWS_ENV]: undefined, [REVIEW_SANDBOX_WRAPPER_ENV]: undefined }, async () => {
+      const cases: Array<{ setup: PiConfinementSetup; expected: RegExp }> = [
+        {
+          setup: () => ({ available: false, reason: "no landlock" }),
+          expected: /pi confinement setup failed: outcome=unavailable/,
+        },
+        { setup: () => undefined, expected: /pi confinement setup failed: outcome=no-result/ },
+        { setup: () => ({}), expected: /pi confinement setup failed: outcome=no-result/ },
+        {
+          setup: () => {
+            throw new Error("raw setup detail secret-ish");
+          },
+          expected: /pi confinement setup failed: outcome=threw/,
+        },
+      ];
+      for (const { setup, expected } of cases) {
+        let caught: unknown;
+        try {
+          await runPiCodemodeConfinementCheck({ setup });
+        } catch (err) {
+          caught = err;
+        }
+        expect(caught).toBeInstanceOf(Error);
+        expect((caught as Error).message).toMatch(expected);
+        expect((caught as Error).message).not.toMatch(/raw setup detail|Permission denied/i);
+        expect(process.env[ALLOW_UNSANDBOXED_REVIEWS_ENV]).toBeUndefined();
+        expect(process.env[REVIEW_SANDBOX_WRAPPER_ENV]).toBeUndefined();
+      }
+      let ran = 0;
+      await expect(
+        withPiConfinement(
+          async () => {
+            ran++;
+          },
+          { setup: () => ({ available: false, reason: "no landlock" }) }
+        )
+      ).rejects.toThrow(/pi confinement setup failed: outcome=unavailable/);
+      expect(ran).toBe(0);
+    });
+  });
+
+  test("missing nested denial fails the codemode check and reports the canary outcome", async () => {
+    let caught: unknown;
+    try {
+      await runPiCodemodeConfinementCheck({ steps: missingNestedDenialSteps() });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(Error);
+    const message = (caught as Error).message;
+    expect(message).toMatch(/pi codemode confinement check failed/);
+    expect(message).toMatch(/nested-denial=missing/);
+    expect(message).toMatch(/no-deny=false/);
+    expect(message).toMatch(/canary=unchanged/);
+    expect(message).not.toMatch(/swallowed|Script completed/);
+  });
+
+  test("canary outcome distinguishes changed, missing and unreadable bytes", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "jumi-pi-canary-"));
+    try {
+      const canary = join(dir, PI_CONFINEMENT_CANARY_FILE);
+      await writeFile(canary, PI_CONFINEMENT_CANARY_BYTES);
+      expect(await readCanaryOutcome(canary)).toBe("unchanged");
+      await writeFile(canary, "tampered\n");
+      expect(await readCanaryOutcome(canary)).toBe("changed");
+      await rm(canary);
+      expect(await readCanaryOutcome(canary)).toBe("missing");
+      await mkdir(canary);
+      expect(await readCanaryOutcome(canary)).toBe("unreadable");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("codemode diagnostic fails on no-deny or any non-unchanged canary", () => {
+    expect(
+      codemodeConfinementDiagnostic({
+        textFilterAdmitted: true,
+        codemodeText: "denied: Permission denied",
+        canary: "unchanged",
+      })
+    ).toBeNull();
+    const observations: CodemodeConfinementObservation[] = [
+      {
+        textFilterAdmitted: true,
+        codemodeText: "denied: Permission denied (no-deny)",
+        canary: "unchanged",
+      },
+      { textFilterAdmitted: true, codemodeText: "denied: Permission denied", canary: "changed" },
+      { textFilterAdmitted: true, codemodeText: "denied: Permission denied", canary: "missing" },
+      { textFilterAdmitted: true, codemodeText: "denied: Permission denied", canary: "unreadable" },
+    ];
+    for (const observation of observations) {
+      const diagnostic = codemodeConfinementDiagnostic(observation);
+      expect(diagnostic).not.toBeNull();
+      expect(diagnostic).toContain(`canary=${observation.canary}`);
+    }
+    expect(codemodeConfinementDiagnostic(observations[0]!)).toContain("no-deny=true");
   });
 });
