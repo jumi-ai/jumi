@@ -141,7 +141,8 @@ describe("ordinary follow-up CI hold", () => {
     const logs: string[] = [];
     const holdStore = {
       sql: {
-        unsafe: async () => {
+        unsafe: async (query: string) => {
+          if (/SELECT generation FROM issue_skip_latches/i.test(query)) return [];
           throw new Error("connection reset");
         },
       },
@@ -188,6 +189,59 @@ describe("ordinary follow-up CI hold", () => {
     expect(body.waiting).toBeUndefined();
     expect(enqueued.length).toBe(1);
     expect(logs.some((line) => line.includes("hold write failed keeps today's behavior"))).toBe(true);
+  });
+
+  test("a failed latch read falls back to ordinary admission instead of writing generation 0", async () => {
+    const enqueued: IssueJob[] = [];
+    const logs: string[] = [];
+    const holdStore = {
+      readIssueSkipLatch: async () => {
+        throw new Error("latch read failed");
+      },
+    };
+    const api = {
+      getPR: async (owner: string, repo: string, prNumber: number) => openPr(owner, repo, prNumber),
+      listCheckRuns: async () => ({}),
+      getIssue: async () => ({ state: "open", labels: [{ name: "jumi" }] }),
+    };
+    const res = await enqueueWorkflowFollowUpsWithHold({
+      holdStore: holdStore as unknown as object,
+      workerQueue: {
+        enqueue: (job: IssueJob) => {
+          enqueued.push(job);
+          return { key: `ledger:${job.owner}/${job.repo}#${job.issueNumber}`, queued: true };
+        },
+      },
+      api: api as never,
+      jobs: [partial()],
+      payloadHeadSha: HEAD,
+      payloadHeadBranch: "feature",
+      policy: { botUsername: "jumi[bot]", harnessMode: "pi", forgeKind: "github" },
+      logger: (message: string) => {
+        logs.push(message);
+      },
+      home: "/tmp",
+      forgeKind: "github",
+      defaultBranch: "main",
+      delivery: "delivery-latch-fail",
+      followupDelivery: "followup-latch-fail",
+      receivedAt: new Date(NOW).toISOString(),
+      nowMs: NOW,
+      decideHold: (async () => ({
+        hold: true as const,
+        holdKey: followUpHoldKey("o", "r", 100, HEAD),
+        waitUntilMs: NOW + 60_000,
+        waitMarker: "followup-ci-wait-pending:1",
+        firstSeenMs: NOW,
+      })) as never,
+    });
+    expect(res.status).toBe(202);
+    expect(await res.json()).toMatchObject({ queued: true });
+    expect(enqueued).toHaveLength(1);
+    expect(
+      await findFollowUpCiHold(holdStore as unknown as object, followUpHoldKey("o", "r", 100, HEAD))
+    ).toBeUndefined();
+    expect(logs.some((line) => line.includes("latch read failed keeps today's behavior"))).toBe(true);
   });
 
   test("SQL errors propagate instead of falling back to the in-process memory map", async () => {
@@ -308,6 +362,45 @@ describe("ordinary follow-up CI hold live predicate", () => {
       decideArgs(liveApi({ ci: "pending", feedback: true }), "/tmp/jumi-hold-predicate-feedback")
     );
     expect(feedback.hold).toBe(false);
+  }, 15000);
+
+  test("review-only and off repo modes keep ordinary admission instead of holding", async () => {
+    for (const mode of ["review-only", "off"]) {
+      const holdStore: Record<string, unknown> = {};
+      const enqueued: IssueJob[] = [];
+      const base = liveApi({ ci: "pending", feedback: false });
+      const api = {
+        ...base,
+        getRepoFile: async (_owner: string, repo: string) =>
+          repo === "r" ? { found: true, content: `mode: ${mode}\n` } : { found: false },
+      };
+      const res = await enqueueWorkflowFollowUpsWithHold({
+        holdStore: holdStore as object,
+        workerQueue: {
+          enqueue: (job: IssueJob) => {
+            enqueued.push(job);
+            return { key: "ledger", queued: true };
+          },
+        },
+        api: api as never,
+        payloadHeadSha: HEAD,
+        payloadHeadBranch: "feature",
+        jobs: [partial()],
+        policy: { botUsername: "jumi[bot]", harnessMode: "pi", forgeKind: "github" },
+        logger: () => undefined,
+        home: "/tmp/jumi-hold-mode",
+        forgeKind: "github",
+        defaultBranch: "main",
+        delivery: `delivery-mode-${mode}`,
+        followupDelivery: `followup-mode-${mode}`,
+        receivedAt: new Date(NOW).toISOString(),
+        nowMs: NOW,
+      });
+      expect(res.status).toBe(202);
+      expect(await res.json()).toMatchObject({ queued: true });
+      expect(enqueued).toHaveLength(1);
+      expect(await findFollowUpCiHold(holdStore as object, followUpHoldKey("o", "r", 100, HEAD))).toBeUndefined();
+    }
   }, 15000);
 
   test("router with the live predicate holds one wake with zero enqueues then releases on settlement", async () => {

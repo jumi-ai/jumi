@@ -56,12 +56,12 @@ export async function resolveRepoModeFull(
   rethrowRateLimit = false
 ): Promise<"full" | "other" | "unknown"> {
   try {
-    const { loadDefaultBranchSettings } = await import("./repo_settings.ts");
+    const { loadDefaultBranchSettings, repoMode } = await import("./repo_settings.ts");
     const branch = (defaultBranch ?? "").trim();
-    const load = await loadDefaultBranchSettings(api as never, owner, repo, branch || undefined, log as never, {
+    const { load } = await loadDefaultBranchSettings(api as never, owner, repo, branch || undefined, log as never, {
       rethrowRateLimit,
     });
-    const mode = (load as { mode?: string }).mode ?? "full";
+    const mode = repoMode(load);
     return mode === "full" ? "full" : "other";
   } catch (err) {
     if (rethrowRateLimit && isRateLimit(err)) throw err;

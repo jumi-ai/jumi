@@ -343,7 +343,16 @@ export async function enqueueWorkflowFollowUpsWithHold(opts: HoldRouterOpts): Pr
       continue;
     }
     const latch = await readHoldLatchGeneration(opts.holdStore, partial.owner, partial.repo, partial.issueNumber);
-    const generation = latch.ok ? latch.generation : 0;
+    if (!latch.ok) {
+      const admitted = await admitOrdinary(
+        opts,
+        partial,
+        `followup-ci-hold fallback admission for ${partial.owner}/${partial.repo}#${prNumber}: latch read failed keeps today's behavior`
+      );
+      if (!admitted.ok) return admitted.response;
+      results.push(admitted.result);
+      continue;
+    }
     let inserted: boolean;
     try {
       inserted = await insertFollowUpCiHoldIfMissing(opts.holdStore, {
@@ -354,7 +363,7 @@ export async function enqueueWorkflowFollowUpsWithHold(opts: HoldRouterOpts): Pr
         issueNumber: partial.issueNumber,
         headSha: liveHeadSha,
         delivery: opts.followupDelivery,
-        generation,
+        generation: latch.generation,
         firstSeenMs: decision.firstSeenMs,
         waitUntilMs: decision.waitUntilMs,
       });

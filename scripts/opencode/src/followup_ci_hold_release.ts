@@ -173,25 +173,6 @@ export async function durableWakeState(store: object, target: DurableWakeTarget)
   return "unavailable";
 }
 
-const rememberedReleases = new WeakMap<object, Map<string, string>>();
-
-function rememberPendingReleaseDelivery(store: object, holdKey: string, delivery: string): void {
-  let map = rememberedReleases.get(store);
-  if (!map) {
-    map = new Map();
-    rememberedReleases.set(store, map);
-  }
-  map.set(holdKey, delivery);
-}
-
-function clearPendingReleaseDelivery(store: object, holdKey: string): void {
-  rememberedReleases.get(store)?.delete(holdKey);
-}
-
-export function pendingReleaseDelivery(store: object, holdKey: string): string | undefined {
-  return rememberedReleases.get(store)?.get(holdKey);
-}
-
 export async function writeHoldDueMs(
   store: object,
   hold: FollowUpCiHoldRow,
@@ -226,10 +207,7 @@ export async function deleteHoldDurably(
   }
   try {
     const fresh = await findFollowUpCiHold(store, hold.jobKey);
-    if (!fresh) {
-      clearPendingReleaseDelivery(store, hold.jobKey);
-      return "deleted";
-    }
+    if (!fresh) return "deleted";
     return "retained";
   } catch (err) {
     logger(`followup-ci-hold delete reread failed for ${hold.jobKey}: ${errorMessage(err)}`);
@@ -312,29 +290,59 @@ export async function releaseHoldDurably(opts: {
 }): Promise<ReleaseHoldResult> {
   const { store, workerQueue, hold, job, logger, nowMs } = opts;
   const jobKey = hold.jobKey;
+  const delivery = job.delivery ?? "";
   const target: DurableWakeTarget = {
     jobKey,
-    delivery: job.delivery ?? "",
+    delivery,
     owner: hold.owner,
     repo: hold.repo,
     prNumber: hold.prNumber,
   };
-  const consume = async (queued: boolean, deferred: boolean | undefined): Promise<ReleaseHoldResult> => {
-    if (job.delivery) rememberPendingReleaseDelivery(store, jobKey, job.delivery);
-    const deliveryState = await updateHoldDelivery(store, hold, job.delivery ?? "", logger);
-    if (deliveryState === "gone") {
-      clearPendingReleaseDelivery(store, jobKey);
-      return { status: "released", key: jobKey, queued, ...(deferred ? { deferred } : {}), holdDeleted: true };
+
+  const defer = async (reason: string, error?: unknown): Promise<ReleaseHoldResult> => {
+    const state = await writeHoldDueMs(store, hold, followUpHoldWriteRetryDueMs(nowMs), logger);
+    if (state === "gone") {
+      return {
+        status: "error",
+        key: jobKey,
+        queued: false,
+        holdDeleted: false,
+        reason: "hold gone before release was durable",
+        ...(error !== undefined ? { error } : {}),
+      };
     }
-    const deleted = await deleteHoldDurably(store, hold, logger);
+    return {
+      status: state === "done" || state === "retained" ? "waiting" : "error",
+      key: jobKey,
+      queued: false,
+      holdDeleted: false,
+      reason,
+      ...(error !== undefined ? { error } : {}),
+    };
+  };
+
+  // Persist the release delivery before any wake can become durable so a
+  // later durable read (including after a restart) confirms that delivery
+  // instead of releasing the hold a second time under the old one.
+  const deliveryState = await updateHoldDelivery(store, hold, delivery, logger);
+  if (deliveryState === "gone") {
+    return { status: "released", key: jobKey, queued: false, holdDeleted: true };
+  }
+  if (deliveryState === "unknown") {
+    return defer("release delivery write uncertain");
+  }
+  const held = delivery && hold.delivery !== delivery ? { ...hold, delivery } : hold;
+
+  const consume = async (queued: boolean, deferred: boolean | undefined): Promise<ReleaseHoldResult> => {
+    const deleted = await deleteHoldDurably(store, held, logger);
     if (deleted === "deleted") {
       return { status: "released", key: jobKey, queued, ...(deferred ? { deferred } : {}), holdDeleted: true };
     }
     if (deleted === "retained") {
-      await writeHoldDueMs(store, hold, followUpHoldWriteRetryDueMs(nowMs), logger);
+      await writeHoldDueMs(store, held, followUpHoldWriteRetryDueMs(nowMs), logger);
       logger(`followup-ci-hold release durable ${jobKey}; hold retained for delete retry`);
     } else {
-      await deferReleaseWait(store, hold, nowMs, logger);
+      await deferReleaseWait(store, held, nowMs, logger);
       logger(`followup-ci-hold release durable ${jobKey}; hold delete state uncertain`);
     }
     return { status: "released", key: jobKey, queued, ...(deferred ? { deferred } : {}), holdDeleted: false };
@@ -345,25 +353,8 @@ export async function releaseHoldDurably(opts: {
     return consume(false, first === "cause" ? true : undefined);
   }
   if (first === "unknown") {
-    const status = await deferReleaseWait(store, hold, nowMs, logger);
-    return {
-      status,
-      key: jobKey,
-      queued: false,
-      holdDeleted: false,
-      reason: "release durability unreadable",
-    };
+    return defer("release durability unreadable");
   }
-
-  const rememberUnconfirmedDelivery = async (): Promise<"done" | "gone"> => {
-    if (job.delivery) rememberPendingReleaseDelivery(store, jobKey, job.delivery);
-    const updated = await updateHoldDelivery(store, hold, job.delivery ?? "", logger);
-    if (updated === "gone") {
-      clearPendingReleaseDelivery(store, jobKey);
-      return "gone";
-    }
-    return "done";
-  };
 
   let result: { key: string; queued: boolean; deferred?: boolean } | undefined;
   let enqueueError: unknown;
@@ -379,25 +370,7 @@ export async function releaseHoldDurably(opts: {
       return consume(committed === "job", committed === "cause" ? true : undefined);
     }
     logger(`followup-ci-hold release enqueue failed for ${jobKey}: ${errorMessage(enqueueError)}`);
-    if ((await rememberUnconfirmedDelivery()) === "gone") {
-      return {
-        status: "error",
-        key: jobKey,
-        queued: false,
-        holdDeleted: false,
-        reason: "hold gone before release was durable",
-        error: enqueueError,
-      };
-    }
-    const status = await deferReleaseWait(store, hold, nowMs, logger);
-    return {
-      status,
-      key: jobKey,
-      queued: false,
-      holdDeleted: false,
-      reason: errorMessage(enqueueError),
-      error: enqueueError,
-    };
+    return defer(errorMessage(enqueueError), enqueueError);
   }
 
   const confirmed = await durableWakeState(store, target);
@@ -411,21 +384,6 @@ export async function releaseHoldDurably(opts: {
     return consume(result.queued, result.deferred);
   }
   logger(`followup-ci-hold release ${jobKey} not confirmed after enqueue (state=${confirmed})`);
-  if ((await rememberUnconfirmedDelivery()) === "gone") {
-    return {
-      status: "error",
-      key: result?.key ?? jobKey,
-      queued: false,
-      holdDeleted: false,
-      reason: "hold gone before release was durable",
-    };
-  }
-  const status = await deferReleaseWait(store, hold, nowMs, logger);
-  return {
-    status,
-    key: result?.key ?? jobKey,
-    queued: false,
-    holdDeleted: false,
-    reason: `release not confirmed (${confirmed})`,
-  };
+  const deferred = await defer(`release not confirmed (${confirmed})`);
+  return { ...deferred, key: result?.key ?? jobKey };
 }

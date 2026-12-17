@@ -6,7 +6,7 @@ import {
   listFollowUpCiHolds,
 } from "../src/followup_ci_hold.ts";
 import { enqueueWorkflowFollowUpsWithHold, recoverFollowUpCiHolds } from "../src/followup_ci_hold_router.ts";
-import { FOLLOWUP_CI_HOLD_INITIAL_DELAY_MS } from "../src/followup_ci_hold_schedule.ts";
+import { FOLLOWUP_CI_HOLD_INITIAL_DELAY_MS, FOLLOWUP_CI_HOLD_MAX_DELAY_MS } from "../src/followup_ci_hold_schedule.ts";
 import { attachGithubRateLimitInfo, githubRateLimitInfoFromParts } from "../src/github_rate_limit.ts";
 import { MemoryReviewJobStore } from "../src/review_jobs.ts";
 import type { IssueJob } from "../src/types.ts";
@@ -121,6 +121,76 @@ function seedHold(
     waitUntilMs: NOW + FOLLOWUP_CI_HOLD_INITIAL_DELAY_MS,
     ...overrides,
   });
+}
+
+/** SQL-backed hold simulation with injectable write failures and a memory ledger. */
+function makeSqlHoldStore(
+  holds: Map<string, Record<string, unknown>>,
+  fail: (query: string, params: unknown[]) => boolean = () => false
+) {
+  const memory = new MemoryReviewJobStore();
+  const sql = {
+    unsafe: async (query: string, params: unknown[] = []) => {
+      const q = query.trim();
+      if (fail(q, params)) throw new Error("hold storage failed");
+      if (/^INSERT INTO followup_ci_holds/i.test(q)) {
+        const jobKey = String(params[0]);
+        if (!holds.has(jobKey)) {
+          holds.set(jobKey, {
+            job_key: jobKey,
+            owner: params[1],
+            repo: params[2],
+            pr_number: params[3],
+            issue_number: params[4],
+            head_sha: params[5],
+            delivery: params[6],
+            generation: params[7],
+            first_seen_ms: params[8],
+            wait_until_ms: params[9],
+          });
+        }
+        return [];
+      }
+      if (/SELECT .* FROM followup_ci_holds WHERE job_key = \$1/i.test(q)) {
+        const row = holds.get(String(params[0]));
+        return row ? [{ ...row }] : [];
+      }
+      if (/SELECT .* FROM followup_ci_holds WHERE wait_until_ms <= \$1/i.test(q)) {
+        return [...holds.values()]
+          .filter((row) => Number(row.wait_until_ms) <= Number(params[0]))
+          .sort(
+            (a, b) =>
+              Number(a.wait_until_ms) - Number(b.wait_until_ms) ||
+              Number(a.first_seen_ms) - Number(b.first_seen_ms) ||
+              String(a.job_key).localeCompare(String(b.job_key))
+          )
+          .slice(0, Number(params[1]))
+          .map((row) => ({ ...row }));
+      }
+      if (/UPDATE followup_ci_holds SET wait_until_ms = \$2/i.test(q)) {
+        const row = holds.get(String(params[0]));
+        if (row) row.wait_until_ms = params[1];
+      }
+      if (/UPDATE followup_ci_holds SET delivery = \$2/i.test(q)) {
+        const row = holds.get(String(params[0]));
+        if (row) row.delivery = params[1];
+      }
+      if (/^DELETE FROM followup_ci_holds/i.test(q)) {
+        holds.delete(String(params[0]));
+      }
+      return [];
+    },
+  };
+  return {
+    memory,
+    holdStore: {
+      sql,
+      wakeCauses: memory.wakeCauses,
+      listRowsForNumber: memory.listRowsForNumber.bind(memory),
+      listInflight: memory.listInflight.bind(memory),
+      readIssueSkipLatch: memory.readIssueSkipLatch.bind(memory),
+    },
+  };
 }
 
 function partialJob(): Omit<IssueJob, "delivery" | "receivedAt"> {
@@ -592,64 +662,88 @@ describe("follow-up CI hold recovery decisions", () => {
     expect(await findFollowUpCiHold(store, key)).toBeUndefined();
   }, 20000);
 
-  test("failed release/defer writes back off instead of retrying every tick", async () => {
-    const memory = new MemoryReviewJobStore();
-    const holds = new Map<string, Record<string, unknown>>();
-    let failWrites = true;
-    const sql = {
-      unsafe: async (query: string, params: unknown[] = []) => {
-        const q = query.trim();
-        if (/^INSERT INTO followup_ci_holds/i.test(q)) {
-          const jobKey = String(params[0]);
-          if (!holds.has(jobKey)) {
-            holds.set(jobKey, {
-              job_key: jobKey,
-              owner: params[1],
-              repo: params[2],
-              pr_number: params[3],
-              issue_number: params[4],
-              head_sha: params[5],
-              delivery: params[6],
-              generation: params[7],
-              first_seen_ms: params[8],
-              wait_until_ms: params[9],
-            });
-          }
-          return [];
-        }
-        if (failWrites && /followup_ci_holds/i.test(q) && /(WHERE job_key = \$1|SET wait_until_ms)/i.test(q)) {
-          throw new Error("hold storage failed");
-        }
-        if (/SELECT .* FROM followup_ci_holds WHERE job_key = \$1/i.test(q)) {
-          const row = holds.get(String(params[0]));
-          return row ? [{ ...row }] : [];
-        }
-        if (/SELECT .* FROM followup_ci_holds WHERE wait_until_ms <= \$1/i.test(q)) {
-          return [...holds.values()]
-            .filter((row) => Number(row.wait_until_ms) <= Number(params[0]))
-            .sort(
-              (a, b) =>
-                Number(a.wait_until_ms) - Number(b.wait_until_ms) ||
-                Number(a.first_seen_ms) - Number(b.first_seen_ms) ||
-                String(a.job_key).localeCompare(String(b.job_key))
-            )
-            .slice(0, Number(params[1]))
-            .map((row) => ({ ...row }));
-        }
-        if (/UPDATE followup_ci_holds SET wait_until_ms = \$2/i.test(q)) {
-          const row = holds.get(String(params[0]));
-          if (row) row.wait_until_ms = params[1];
-        }
-        return [];
+  test("uncertain delivery or delete write stays one release after restart", async () => {
+    const key = followUpHoldKey("o", "r", 100, HEAD);
+    const { api } = makeApi({ ci: "success" });
+
+    // Delivery write fails and rereads old delivery: no enqueue, hold retained.
+    const holds1 = new Map<string, Record<string, unknown>>();
+    let failDelivery = true;
+    const first = makeSqlHoldStore(
+      holds1,
+      (q) => failDelivery && /UPDATE followup_ci_holds SET delivery = \$2/i.test(q)
+    );
+    await seedHold(first.holdStore, {
+      jobKey: key,
+      delivery: "followup-old",
+      waitUntilMs: NOW + FOLLOWUP_CI_HOLD_MAX_DELAY_MS,
+    });
+    const jobs: IssueJob[] = [];
+    const queue = {
+      enqueue: (job: IssueJob) => {
+        jobs.push(job);
+        return first.memory.enqueueIssue(job);
       },
     };
-    const holdStore = {
-      sql,
-      wakeCauses: memory.wakeCauses,
-      listRowsForNumber: memory.listRowsForNumber.bind(memory),
-      listInflight: memory.listInflight.bind(memory),
-      readIssueSkipLatch: memory.readIssueSkipLatch.bind(memory),
+    const firstResponse = await enqueueWorkflowFollowUpsWithHold(
+      webhookReleaseOpts(first.holdStore, api, queue, "followup-new") as never
+    );
+    expect(firstResponse.status).toBe(202);
+    expect(await firstResponse.json()).toMatchObject({ queued: false, waiting: true, key });
+    expect(jobs).toHaveLength(0);
+    const held = await findFollowUpCiHold(first.holdStore, key);
+    expect(held?.delivery).toBe("followup-old");
+    expect(held?.waitUntilMs).toBe(NOW + FOLLOWUP_CI_HOLD_INITIAL_DELAY_MS);
+
+    failDelivery = false;
+    const retried = await enqueueWorkflowFollowUpsWithHold(
+      webhookReleaseOpts(first.holdStore, api, queue, "followup-new") as never
+    );
+    expect(await retried.json()).toMatchObject({ queued: true });
+    expect(jobs).toHaveLength(1);
+    expect(await findFollowUpCiHold(first.holdStore, key)).toBeUndefined();
+    expect(await first.memory.listInflight(10)).toHaveLength(1);
+
+    // Durable wake with a failed hold delete: a restarted router consumes the
+    // persisted release delivery instead of enqueueing a second wake.
+    const holds2 = new Map<string, Record<string, unknown>>();
+    let failDelete = true;
+    const second = makeSqlHoldStore(holds2, (q) => failDelete && /^DELETE FROM followup_ci_holds/i.test(q));
+    await seedHold(second.holdStore, {
+      jobKey: key,
+      delivery: "followup-old",
+      waitUntilMs: NOW + FOLLOWUP_CI_HOLD_MAX_DELAY_MS,
+    });
+    const jobs2: IssueJob[] = [];
+    const queue2 = {
+      enqueue: (job: IssueJob) => {
+        jobs2.push(job);
+        return second.memory.enqueueIssue(job);
+      },
     };
+    const released = await enqueueWorkflowFollowUpsWithHold(
+      webhookReleaseOpts(second.holdStore, api, queue2, "followup-new") as never
+    );
+    expect(released.status).toBe(202);
+    expect(await released.json()).toMatchObject({ queued: true });
+    expect(jobs2).toHaveLength(1);
+    const leftover = await findFollowUpCiHold(second.holdStore, key);
+    expect(leftover?.delivery).toBe("followup-new");
+    failDelete = false;
+    const recovered = await recoverFollowUpCiHolds(recoverOpts(second.holdStore, api, queue2, leftover!.waitUntilMs));
+    expect(recovered).toEqual({ checked: 1, released: 0, rearmed: 0, dropped: 0 });
+    expect(jobs2).toHaveLength(1);
+    expect(await second.memory.listInflight(10)).toHaveLength(1);
+    expect(await findFollowUpCiHold(second.holdStore, key)).toBeUndefined();
+  }, 20000);
+
+  test("failed release/defer writes back off instead of retrying every tick", async () => {
+    const holds = new Map<string, Record<string, unknown>>();
+    let failWrites = true;
+    const { holdStore } = makeSqlHoldStore(
+      holds,
+      (q) => failWrites && /followup_ci_holds/i.test(q) && /(WHERE job_key = \$1|SET wait_until_ms)/i.test(q)
+    );
     const key = followUpHoldKey("o", "r", 100, HEAD);
     await insertFollowUpCiHoldIfMissing(holdStore, {
       jobKey: key,

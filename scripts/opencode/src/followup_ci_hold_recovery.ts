@@ -19,7 +19,6 @@ import {
   durableWakeState,
   FOLLOWUP_CI_HOLD_RETIRE_MARKER,
   type HoldWorkerEnqueue,
-  pendingReleaseDelivery,
   releaseHoldDurably,
   retireHoldDurably,
   writeHoldDueMs,
@@ -328,7 +327,9 @@ async function processDueHold(
   }
 
   // A previous release may already be durable while its hold delete failed.
-  const knownRelease = pendingReleaseDelivery(store, hold.jobKey) ?? hold.delivery;
+  // The release persists its delivery on the hold before enqueueing, so the
+  // same durable row confirms the wake after a restart.
+  const knownRelease = hold.delivery;
   if (knownRelease.trim()) {
     const state = await durableWakeState(store, {
       jobKey: hold.jobKey,
