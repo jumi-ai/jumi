@@ -5,8 +5,8 @@
  * together.
  */
 
-import { lstat, mkdir, readFile, rm, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { lstat, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { piParentGitReadOnlyEnv, runPiParentGit } from "./pi_parent_git.ts";
 import { piSnapshotWorktreeStatus } from "./pi_provenance.ts";
 import { PI_WORKER_TASK_FILE } from "./pi_task_brief.ts";
@@ -31,12 +31,107 @@ function piHopInputPaths(workdir: string): string[] {
   return [...JUMI_SENTINEL_FILES, PI_WORKER_TASK_FILE].map((name) => join(workdir, name));
 }
 
+async function piHopRealWorkdir(workdir: string): Promise<string | undefined> {
+  try {
+    const real = await realpath(workdir);
+    return (await lstat(real)).isDirectory() ? real : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function piHopRelativeParts(workdir: string, path: string): string[] | undefined {
+  const rel = relative(resolve(workdir), resolve(path));
+  if (!rel || rel.startsWith("..") || isAbsolute(rel)) return undefined;
+  const parts = rel.split(sep);
+  return parts.some((part) => !part || part === "." || part === "..") ? undefined : parts;
+}
+
+/**
+ * Walk a directory below the workdir without following a link. `inspect`
+ * only reports; `sanitize` unlinks a non-directory in a directory position
+ * and reports `absent`; `create` also recreates the real directory chain.
+ */
+async function piHopDirState(
+  workdir: string,
+  relDir: string,
+  mode: "inspect" | "sanitize" | "create"
+): Promise<"ok" | "absent" | "unsafe"> {
+  const root = await piHopRealWorkdir(workdir);
+  if (!root) return "unsafe";
+  if (relDir === "") return "ok";
+  if (relDir.startsWith("..") || isAbsolute(relDir)) return "unsafe";
+  const parts = relDir.split(sep);
+  if (parts.some((part) => !part || part === "." || part === "..")) return "unsafe";
+  let cur = root;
+  for (const part of parts) {
+    const next = join(cur, part);
+    let info: Awaited<ReturnType<typeof lstat>> | undefined;
+    try {
+      info = await lstat(next);
+    } catch (err) {
+      if (!isMissingError(err)) return "unsafe";
+    }
+    if (info && !info.isDirectory()) {
+      if (mode === "inspect") return "unsafe";
+      try {
+        // A symlink is unlinked, never followed; a file or directory in a
+        // directory position is removed before recreating the real dir.
+        await rm(next, { recursive: true, force: true });
+      } catch {
+        return "unsafe";
+      }
+      info = undefined;
+    }
+    if (!info) {
+      if (mode !== "create") return "absent";
+      try {
+        await mkdir(next);
+        info = await lstat(next);
+      } catch {
+        return "unsafe";
+      }
+    }
+    if (!info.isDirectory()) return "unsafe";
+    try {
+      if ((await realpath(next)) !== next) return "unsafe";
+    } catch {
+      return "unsafe";
+    }
+    cur = next;
+  }
+  return "ok";
+}
+
+async function preparePiHopParent(workdir: string, path: string, create: boolean): Promise<"ok" | "absent" | "unsafe"> {
+  const parts = piHopRelativeParts(workdir, path);
+  if (!parts) return "unsafe";
+  parts.pop();
+  return piHopDirState(workdir, parts.join(sep), create ? "create" : "sanitize");
+}
+
+async function removePiHopPath(path: string, recursive: boolean): Promise<boolean> {
+  try {
+    await rm(path, { ...(recursive ? { recursive: true } : {}), force: true });
+    try {
+      await lstat(path);
+      return false;
+    } catch (err) {
+      return isMissingError(err);
+    }
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Capture the parent-staged inputs present before the first route attempt.
- * An existing input that cannot be read is a capture failure (`undefined`),
- * never a silent omission: clean handoff must not confirm a tree it cannot
- * restore. Verified-absent candidates are returned so a route-created file
- * (including `.jumi-tmp/pi-task.md` on a PR-only job) is removed on reset.
+ * An existing input that cannot be read, is not a regular file (a symlink
+ * or directory cannot be restored without following it), or has a symlinked
+ * parent directory is a capture failure (`undefined`), never a silent
+ * omission: clean handoff must not confirm a tree it cannot restore. Verified
+ * absent candidates are returned so a route-created file (including
+ * `.jumi-tmp/pi-task.md` on a PR-only job) is removed on reset.
  */
 async function capturePiHopInputs(
   workdir: string
@@ -44,8 +139,18 @@ async function capturePiHopInputs(
   const staged: PiHopStagedInput[] = [];
   const absent: string[] = [];
   for (const path of piHopInputPaths(workdir)) {
+    const parts = piHopRelativeParts(workdir, path);
+    if (!parts) return undefined;
+    parts.pop();
+    const dirState = await piHopDirState(workdir, parts.join(sep), "inspect");
+    if (dirState === "unsafe") return undefined;
+    if (dirState === "absent") {
+      absent.push(path);
+      continue;
+    }
+    let info: Awaited<ReturnType<typeof lstat>>;
     try {
-      await lstat(path);
+      info = await lstat(path);
     } catch (err) {
       if (isMissingError(err)) {
         absent.push(path);
@@ -53,6 +158,7 @@ async function capturePiHopInputs(
       }
       return undefined;
     }
+    if (!info.isFile()) return undefined;
     try {
       staged.push({ path, content: await readFile(path, "utf8") });
     } catch {
@@ -98,24 +204,30 @@ export async function capturePiHopBaseline(
   return { headSha, branch, stagedInputs: captured.staged, absentInputs: captured.absent };
 }
 
-async function restorePiHopBaselineInputs(baseline: PiHopBaseline): Promise<boolean> {
+async function restorePiHopBaselineInputs(workdir: string, baseline: PiHopBaseline): Promise<boolean> {
   for (const path of baseline.absentInputs) {
-    try {
-      await rm(path, { recursive: true, force: true });
-      try {
-        await lstat(path);
-        return false;
-      } catch (err) {
-        if (!isMissingError(err)) return false;
-      }
-    } catch {
-      return false;
-    }
+    const parent = await preparePiHopParent(workdir, path, false);
+    if (parent === "unsafe") return false;
+    // A missing (or sanitized-away symlink) parent means the absent input
+    // itself cannot exist; nothing to remove.
+    if (parent === "absent") continue;
+    if (!(await removePiHopPath(path, true))) return false;
   }
   for (const input of baseline.stagedInputs) {
+    if ((await preparePiHopParent(workdir, input.path, true)) !== "ok") return false;
     try {
-      await mkdir(dirname(input.path), { recursive: true });
-      await writeFile(input.path, input.content, "utf8");
+      const existing = await lstat(input.path).catch((err) => {
+        if (isMissingError(err)) return undefined;
+        throw err;
+      });
+      if (existing?.isDirectory()) return false;
+      if (existing) {
+        // Unlink any symlink or other non-regular worker artifact before
+        // creating the fresh file; `writeFile` below never follows a link.
+        if (!(await removePiHopPath(input.path, false))) return false;
+      }
+      await writeFile(input.path, input.content, { encoding: "utf8", flag: "wx" });
+      if (!(await lstat(input.path)).isFile()) return false;
       if ((await readFile(input.path, "utf8")) !== input.content) return false;
     } catch {
       return false;
@@ -179,8 +291,15 @@ export async function resetPiHopWorktreeForCleanHop(
         env: gitEnv,
       });
     }
-    await rm(join(workdir, ".jumi-tmp", "scratch"), { recursive: true, force: true });
-    if (!(await restorePiHopBaselineInputs(pinned))) return false;
+    // Sanitize `.jumi-tmp` before touching scratch or restoring inputs: route A
+    // can replace it (or an input) with a symlink that would redirect the
+    // parent's unconfined writes or deletes outside the checkout.
+    const scratchDir = await piHopDirState(workdir, ".jumi-tmp", "sanitize");
+    if (scratchDir === "unsafe") return false;
+    if (scratchDir === "ok") {
+      if (!(await removePiHopPath(join(workdir, ".jumi-tmp", "scratch"), true))) return false;
+    }
+    if (!(await restorePiHopBaselineInputs(workdir, pinned))) return false;
     const head = (await runPiParentGit(["rev-parse", "--verify", "HEAD"], { cwd: workdir, env: gitEnv })).trim();
     if (head !== pinned.headSha) return false;
     if (pinned.branch !== null) {

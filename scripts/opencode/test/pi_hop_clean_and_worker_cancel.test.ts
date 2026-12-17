@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { lstat, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { JUMI_REVIEW_CONTEXT } from "../src/ci.ts";
 import { EngineFailedError } from "../src/engine.ts";
@@ -28,6 +28,7 @@ async function initRepo(repo: string): Promise<{ first: string; head: string }> 
   git(repo, ["init", "-q", "-b", "feature"]);
   git(repo, ["config", "user.email", "test@example.com"]);
   git(repo, ["config", "user.name", "test"]);
+  await writeFile(join(repo, ".gitignore"), "JUMI_*.md\n");
   await writeFile(join(repo, "app.txt"), "one\n");
   git(repo, ["add", "-A"]);
   git(repo, ["commit", "-qm", "one"]);
@@ -114,6 +115,125 @@ describe("pi clean hop baseline and worker cancel cleanup", () => {
       expect(clean).toBe(false);
       expect(await capturePiHopStagedInputs(repo)).toEqual([]);
       expect(await capturePiHopBaseline(repo)).toBeUndefined();
+    });
+  });
+
+  test("clean hop restores through planted file and scratch symlinks without touching their targets", async () => {
+    await withTempDirs(["jumi-hop-clean-links-"], async (dir) => {
+      const repo = join(dir!, "repo");
+      const outside = join(dir!, "outside");
+      await initRepo(repo);
+      await mkdir(join(repo, ".jumi-tmp", "scratch"), { recursive: true });
+      await writeFile(join(repo, ".jumi-tmp", "pi-task.md"), "ORIGINAL_TASK\n");
+      await writeFile(join(repo, "JUMI_FEEDBACK.md"), "ORIGINAL_FEEDBACK\n");
+      const baseline = await capturePiHopBaseline(repo);
+      expect(baseline).toBeDefined();
+      await mkdir(join(outside, "scratch"), { recursive: true });
+      await writeFile(join(outside, "keep.txt"), "OUTSIDE_KEEP\n");
+      await writeFile(join(outside, "scratch", "keep.txt"), "OUTSIDE_SCRATCH\n");
+      // Route A replaces the staged inputs and scratch with links to outside.
+      await rm(join(repo, ".jumi-tmp", "pi-task.md"), { force: true });
+      await symlink(join(outside, "keep.txt"), join(repo, ".jumi-tmp", "pi-task.md"));
+      await rm(join(repo, ".jumi-tmp", "scratch"), { recursive: true, force: true });
+      await symlink(join(outside, "scratch"), join(repo, ".jumi-tmp", "scratch"));
+      await rm(join(repo, "JUMI_FEEDBACK.md"), { force: true });
+      await symlink(join(outside, "keep.txt"), join(repo, "JUMI_FEEDBACK.md"));
+      const clean = await resetPiHopWorktreeForCleanHop(
+        [{ before: "", after: " M app.txt" }],
+        repo,
+        {},
+        undefined,
+        baseline
+      );
+      expect(clean).toBe(true);
+      expect(await readFile(join(outside, "keep.txt"), "utf8")).toBe("OUTSIDE_KEEP\n");
+      expect(await readFile(join(outside, "scratch", "keep.txt"), "utf8")).toBe("OUTSIDE_SCRATCH\n");
+      expect((await lstat(join(repo, ".jumi-tmp", "pi-task.md"))).isFile()).toBe(true);
+      expect(await readFile(join(repo, ".jumi-tmp", "pi-task.md"), "utf8")).toBe("ORIGINAL_TASK\n");
+      expect((await lstat(join(repo, "JUMI_FEEDBACK.md"))).isFile()).toBe(true);
+      expect(await readFile(join(repo, "JUMI_FEEDBACK.md"), "utf8")).toBe("ORIGINAL_FEEDBACK\n");
+      await expect(lstat(join(repo, ".jumi-tmp", "scratch"))).rejects.toThrow();
+    });
+  });
+
+  test("clean hop replaces a symlinked .jumi-tmp with a real directory before restoring", async () => {
+    await withTempDirs(["jumi-hop-clean-tmp-link-"], async (dir) => {
+      const repo = join(dir!, "repo");
+      const outsideJumi = join(dir!, "outside-jumi");
+      await initRepo(repo);
+      await mkdir(join(repo, ".jumi-tmp"), { recursive: true });
+      await writeFile(join(repo, ".jumi-tmp", "pi-task.md"), "ORIGINAL_TASK\n");
+      const baseline = await capturePiHopBaseline(repo);
+      expect(baseline).toBeDefined();
+      await mkdir(join(outsideJumi, "scratch"), { recursive: true });
+      await writeFile(join(outsideJumi, "pi-task.md"), "OUTSIDE_TASK\n");
+      await writeFile(join(outsideJumi, "scratch", "keep.txt"), "OUTSIDE_SCRATCH\n");
+      await rm(join(repo, ".jumi-tmp"), { recursive: true, force: true });
+      await symlink(outsideJumi, join(repo, ".jumi-tmp"));
+      const clean = await resetPiHopWorktreeForCleanHop(
+        [{ before: "", after: " M app.txt" }],
+        repo,
+        {},
+        undefined,
+        baseline
+      );
+      expect(clean).toBe(true);
+      const tmpInfo = await lstat(join(repo, ".jumi-tmp"));
+      expect(tmpInfo.isDirectory()).toBe(true);
+      expect(tmpInfo.isSymbolicLink()).toBe(false);
+      expect(await readFile(join(repo, ".jumi-tmp", "pi-task.md"), "utf8")).toBe("ORIGINAL_TASK\n");
+      expect(await readFile(join(outsideJumi, "pi-task.md"), "utf8")).toBe("OUTSIDE_TASK\n");
+      expect(await readFile(join(outsideJumi, "scratch", "keep.txt"), "utf8")).toBe("OUTSIDE_SCRATCH\n");
+    });
+  });
+
+  test("clean hop removes planted absent-input symlinks without touching their targets", async () => {
+    await withTempDirs(["jumi-hop-clean-absent-link-"], async (dir) => {
+      const repo = join(dir!, "repo");
+      const outsideJumi = join(dir!, "outside-jumi");
+      const outsideKeep = join(dir!, "outside-keep.txt");
+      await initRepo(repo);
+      const baseline = await capturePiHopBaseline(repo);
+      expect(baseline).toBeDefined();
+      await mkdir(outsideJumi, { recursive: true });
+      await writeFile(join(outsideJumi, "pi-task.md"), "OUTSIDE_TASK\n");
+      await writeFile(outsideKeep, "OUTSIDE_KEEP\n");
+      // PR-only style baseline has no .jumi-tmp; route A plants it as a link
+      // and adds an ignored sentinel that is also a link.
+      await symlink(outsideJumi, join(repo, ".jumi-tmp"));
+      await symlink(outsideKeep, join(repo, "JUMI_FEEDBACK.md"));
+      const clean = await resetPiHopWorktreeForCleanHop(
+        [{ before: "", after: " M app.txt" }],
+        repo,
+        {},
+        undefined,
+        baseline
+      );
+      expect(clean).toBe(true);
+      expect(await readFile(join(outsideJumi, "pi-task.md"), "utf8")).toBe("OUTSIDE_TASK\n");
+      expect(await readFile(outsideKeep, "utf8")).toBe("OUTSIDE_KEEP\n");
+      await expect(lstat(join(repo, "JUMI_FEEDBACK.md"))).rejects.toThrow();
+      await expect(lstat(join(repo, ".jumi-tmp", "pi-task.md"))).rejects.toThrow();
+    });
+  });
+
+  test("clean hop capture rejects staged inputs reachable through symlinks", async () => {
+    await withTempDirs(["jumi-hop-clean-capture-link-"], async (dir) => {
+      const repo = join(dir!, "repo");
+      const outsideJumi = join(dir!, "outside-jumi");
+      await initRepo(repo);
+      await mkdir(outsideJumi, { recursive: true });
+      await writeFile(join(outsideJumi, "pi-task.md"), "OUTSIDE_TASK\n");
+      // A symlinked staged input is a capture failure, never read through.
+      await mkdir(join(repo, ".jumi-tmp"), { recursive: true });
+      await symlink(join(outsideJumi, "pi-task.md"), join(repo, ".jumi-tmp", "pi-task.md"));
+      expect(await capturePiHopBaseline(repo)).toBeUndefined();
+      expect(await capturePiHopStagedInputs(repo)).toEqual([]);
+      // A symlinked parent directory is likewise unreadable as clean baseline.
+      await rm(join(repo, ".jumi-tmp"), { recursive: true, force: true });
+      await symlink(outsideJumi, join(repo, ".jumi-tmp"));
+      expect(await capturePiHopBaseline(repo)).toBeUndefined();
+      expect(await capturePiHopStagedInputs(repo)).toEqual([]);
     });
   });
 
