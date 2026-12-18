@@ -1,10 +1,10 @@
 import {
   drainGithubRetryDueOnTick,
   githubLiveStrictScanAvailable,
-  preserveStrictTickDeferral,
   type StrictRefreshPolicy,
   shouldEnqueueStrictRefreshOnPush,
 } from "./strict_refresh.ts";
+import { preserveStrictTickDrainDeferral, type StrictRefreshTickDrainResult } from "./strict_refresh_deferral.ts";
 import { scheduleStrictRetry, strictNeedsKickMessage } from "./strict_refresh_obligation.ts";
 import {
   STRICT_REFRESH_SLOT_TIMEOUT_MS,
@@ -571,55 +571,51 @@ export async function expireStrictRefreshSlotsOnTick(opts: {
           );
           keepReason = "branch tip unreadable";
         }
-        const {
-          jobs,
-          reason: drainReason,
-          deferred: drainDeferred,
-        } = keepReason || !repo || !freshTip
-          ? {
-              jobs: [] as Array<Omit<IssueJob, "delivery" | "receivedAt"> & { mergeOnly: true; strictRefresh: true }>,
-            }
-          : await (async () => {
-              // Review-last opt-in (issue #1100): resolve the
-              // default-branch `.jumi.yml` so the admit-next drain keeps
-              // the no-green admission in this mode.
-              let tickReviewLast = false;
-              try {
-                const { resolveReviewLastEnabled } = await import("./strict_refresh_review_last.ts");
-                tickReviewLast = await resolveReviewLastEnabled({
-                  api: opts.api as never,
-                  owner: target.owner,
-                  repo: target.repo,
-                  defaultBranch: repo.default_branch,
-                  log: opts.log,
-                });
-              } catch {
-                tickReviewLast = false;
-              }
-              return shouldEnqueueStrictRefreshOnPush(
-                {
-                  ref: `refs/heads/${target.baseBranch}`,
-                  before: freshTip,
-                  after: freshTip,
-                  repository: {
-                    full_name: repo.full_name,
-                    default_branch: repo.default_branch,
-                    clone_url: repo.clone_url,
-                    html_url: repo.html_url,
-                  },
-                  pusher: { login: "strict-refresh-admit-next" },
-                  sender: { login: "strict-refresh-admit-next" },
-                } as never,
-                opts.policy,
-                opts.api,
-                opts.log,
-                opts.slots,
-                now,
-                opts.hasPendingFollowUp,
-                tickReviewLast,
-                { recordDefer: false }
-              );
-            })();
+        const drainResult: StrictRefreshTickDrainResult =
+          keepReason || !repo || !freshTip
+            ? { jobs: [] }
+            : await (async () => {
+                // Review-last opt-in (issue #1100): resolve the
+                // default-branch `.jumi.yml` so the admit-next drain keeps
+                // the no-green admission in this mode.
+                let tickReviewLast = false;
+                try {
+                  const { resolveReviewLastEnabled } = await import("./strict_refresh_review_last.ts");
+                  tickReviewLast = await resolveReviewLastEnabled({
+                    api: opts.api as never,
+                    owner: target.owner,
+                    repo: target.repo,
+                    defaultBranch: repo.default_branch,
+                    log: opts.log,
+                  });
+                } catch {
+                  tickReviewLast = false;
+                }
+                return shouldEnqueueStrictRefreshOnPush(
+                  {
+                    ref: `refs/heads/${target.baseBranch}`,
+                    before: freshTip,
+                    after: freshTip,
+                    repository: {
+                      full_name: repo.full_name,
+                      default_branch: repo.default_branch,
+                      clone_url: repo.clone_url,
+                      html_url: repo.html_url,
+                    },
+                    pusher: { login: "strict-refresh-admit-next" },
+                    sender: { login: "strict-refresh-admit-next" },
+                  } as never,
+                  opts.policy,
+                  opts.api,
+                  opts.log,
+                  opts.slots,
+                  now,
+                  opts.hasPendingFollowUp,
+                  tickReviewLast,
+                  { recordDefer: false }
+                );
+              })();
+        const { jobs, reason: drainReason, deferred: drainDeferred } = drainResult;
         // Live ancestry unknown on the drain (issue #1226) fails closed
         // without consuming: the wake survives to its due retry with bounded
         // backoff, still fails closed while unreadable, and admits after
@@ -634,6 +630,7 @@ export async function expireStrictRefreshSlotsOnTick(opts: {
             `strict refresh admit-next ancestry unreadable for ${target.owner}/${target.repo}#${target.baseBranch}: ${drainReason}`
           );
         }
+        let queued: (typeof jobs)[number] | undefined;
         for (const partial of jobs) {
           const job: IssueJob = {
             ...partial,
@@ -651,10 +648,23 @@ export async function expireStrictRefreshSlotsOnTick(opts: {
             .clearPending(job.owner, job.repo, target.baseBranch, job.prNumber ?? 0, job.headSha ?? "")
             .catch(() => undefined);
           enqueued += 1;
+          queued = partial;
           opts.log?.(
             `queued ${job.owner}/${job.repo}#${job.prNumber} delivery=${job.delivery} strict-refresh-admit-next`
           );
         }
+        const deferFailed = await preserveStrictTickDrainDeferral({
+          slots: opts.slots,
+          owner: target.owner,
+          repo: target.repo,
+          baseBranch: target.baseBranch,
+          result: drainResult,
+          ...(queued ? { queued } : {}),
+          nowMs: now,
+          ...(opts.log ? { log: opts.log } : {}),
+        });
+        if (deferFailed && !keepReason)
+          keepReason = drainResult.deferReason ?? drainReason ?? "sibling deferral not recorded";
       } catch (err) {
         opts.log?.(`strict refresh admit-next failed: ${errorMessage(err)}`);
         keepReason = `drain failed: ${errorMessage(err)}`;
@@ -760,20 +770,17 @@ export async function expireStrictRefreshSlotsOnTick(opts: {
         queued = partial;
         opts.log?.(`queued ${job.owner}/${job.repo}#${job.prNumber} delivery=${job.delivery} strict-refresh-timeout`);
       }
-      const deferredJob = queued ?? jobs[0];
-      if (timeoutResult.deferFailure) {
-        await preserveStrictTickDeferral({
-          slots: opts.slots,
-          owner: slot.owner,
-          repo: slot.repo,
-          baseBranch: slot.baseBranch,
-          ...(deferredJob ? { job: deferredJob } : {}),
-          deferred: timeoutDeferred === true,
-          reason: timeoutResult.deferReason ?? "sibling deferral not recorded",
-          nowMs: now,
-          ...(opts.log ? { log: opts.log } : {}),
-        });
-      } else if (jobs.length === 0 && timeoutDeferred) {
+      const deferFailed = await preserveStrictTickDrainDeferral({
+        slots: opts.slots,
+        owner: slot.owner,
+        repo: slot.repo,
+        baseBranch: slot.baseBranch,
+        result: timeoutResult,
+        ...(queued ? { queued } : {}),
+        nowMs: now,
+        ...(opts.log ? { log: opts.log } : {}),
+      });
+      if (!deferFailed && jobs.length === 0 && timeoutDeferred) {
         try {
           await opts.slots.deferAdmitNext(slot.owner, slot.repo, slot.baseBranch, now);
         } catch (err) {

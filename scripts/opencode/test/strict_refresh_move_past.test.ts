@@ -1332,6 +1332,214 @@ describe("GitHub strict refresh moves past current heads (#1375)", () => {
     expect(await slots.listAdmitNextDue(FAR_FUTURE_MS)).toEqual([{ owner: "o", repo: "r", baseBranch: "main" }]);
   });
 
+  test("an admit-next drain keeps retrying a failed sibling deferral after queueing the admitted holder", async () => {
+    class FlakyDeferralStore extends MemoryStrictRefreshSlotStore {
+      failDeferral = true;
+      override async ensureAdmitNextDeferred(
+        owner: string,
+        repo: string,
+        baseBranch: string,
+        nowMs?: number
+      ): Promise<boolean> {
+        if (this.failDeferral) throw new Error("strict_refresh_slots write failed");
+        return super.ensureAdmitNextDeferred(owner, repo, baseBranch, nowMs);
+      }
+    }
+    const slots = new FlakyDeferralStore();
+    await slots.ensureAdmitNextDue("o", "r", "main", 1_000);
+    let failStatus = true;
+    let behind1371 = 2;
+    const { api } = liveGithub({
+      pulls: [...replayPulls(), pull(1380)],
+      behind: (head) => (head === "head-1371" ? behind1371 : head === "head-1380" ? 2 : 0),
+      statuses: (head) => {
+        if (failStatus && head === "head-1380") throw new Error("GitHub status → 503");
+        return [reviewCheck("success")];
+      },
+    });
+    const enqueued: IssueJob[] = [];
+    const tick = (nowMs: number) =>
+      expireStrictRefreshSlotsOnTick({
+        slots,
+        api: api as never,
+        policy,
+        enqueueIssue: async (job) => {
+          enqueued.push(job);
+          return { queued: true, key: `k-${job.prNumber}` };
+        },
+        log: () => undefined,
+        nowMs,
+      });
+
+    const first = await tick(1_000);
+    expect(first.enqueued).toBe(1);
+    expect(enqueued[0]?.prNumber).toBe(1371);
+    expect(enqueued[0]?.strictBaseSha).toBe("base-tip");
+    const retrying = await slots.getSlot("o", "r", "main");
+    expect(retrying?.prNumber).toBe(1371);
+    expect(retrying?.phase).toBe("retry");
+    expect(retrying?.pendingJob?.prNumber).toBe(1371);
+    expect(retrying?.dueAtMs).toBe(1_000 + 30_000);
+    expect(retrying?.admitNextDeferred).toBeUndefined();
+
+    slots.failDeferral = false;
+    await tick(retrying?.dueAtMs ?? 0);
+    const deferred = await slots.getSlot("o", "r", "main");
+    expect(deferred?.admitNextDeferred).toBe(true);
+    await slots.releaseIfHolder("o", "r", "main", 1371, "head-1371", { nowMs: 40_000 });
+    expect(await slots.listAdmitNextDue(40_000)).toEqual([{ owner: "o", repo: "r", baseBranch: "main" }]);
+
+    failStatus = false;
+    behind1371 = 0;
+    await tick(40_000);
+    expect(enqueued.at(-1)?.prNumber).toBe(1380);
+  });
+
+  test("a due-retry drain whose enqueue fails still retries the failed sibling deferral", async () => {
+    class FlakyDeferralStore extends MemoryStrictRefreshSlotStore {
+      failDeferral = true;
+      override async ensureAdmitNextDeferred(
+        owner: string,
+        repo: string,
+        baseBranch: string,
+        nowMs?: number
+      ): Promise<boolean> {
+        if (this.failDeferral) throw new Error("strict_refresh_slots write failed");
+        return super.ensureAdmitNextDeferred(owner, repo, baseBranch, nowMs);
+      }
+    }
+    const slots = new FlakyDeferralStore();
+    const pending = pendingJob(1363);
+    await slots.tryAdmit(
+      {
+        owner: "o",
+        repo: "r",
+        baseBranch: "main",
+        prNumber: 1363,
+        headSha: "head-1363",
+        baseSha: "base-old",
+        admittedAtMs: 1_000,
+        updatedAtMs: 1_000,
+      },
+      pending
+    );
+    const held = await slots.getSlot("o", "r", "main");
+    await slots.setRetry(
+      "o",
+      "r",
+      "main",
+      held?.generation ?? 1,
+      "strict-refresh-retry:1:500",
+      2_000,
+      "503",
+      2_000,
+      pending
+    );
+    let failStatus = true;
+    let failEnqueue = true;
+    let behind1371 = 2;
+    const { api } = liveGithub({
+      pulls: [...replayPulls(), pull(1380)],
+      behind: (head) => (head === "head-1371" ? behind1371 : head === "head-1380" ? 2 : 0),
+      statuses: (head) => {
+        if (failStatus && head === "head-1380") throw new Error("GitHub status → 503");
+        return [reviewCheck("success")];
+      },
+    });
+    const enqueued: IssueJob[] = [];
+    const tick = (nowMs: number) =>
+      expireStrictRefreshSlotsOnTick({
+        slots,
+        api: api as never,
+        policy,
+        enqueueIssue: async (job) => {
+          if (failEnqueue) throw new Error("queue down");
+          enqueued.push(job);
+          return { queued: true, key: `k-${job.prNumber}` };
+        },
+        log: () => undefined,
+        nowMs,
+      });
+
+    const first = await tick(2_000);
+    expect(first.enqueued).toBe(0);
+    expect(enqueued).toHaveLength(0);
+    const retrying = await slots.getSlot("o", "r", "main");
+    expect(retrying?.prNumber).toBe(1371);
+    expect(retrying?.phase).toBe("retry");
+    expect(retrying?.pendingJob?.prNumber).toBe(1371);
+    expect(retrying?.dueAtMs).toBe(2_000 + 30_000);
+    expect(retrying?.admitNextDeferred).toBeUndefined();
+
+    slots.failDeferral = false;
+    failEnqueue = false;
+    await tick(retrying?.dueAtMs ?? 0);
+    const deferred = await slots.getSlot("o", "r", "main");
+    expect(deferred?.prNumber).toBe(1371);
+    expect(deferred?.admitNextDeferred).toBe(true);
+    await slots.releaseIfHolder("o", "r", "main", 1371, "head-1371", { nowMs: 40_000 });
+    expect(await slots.listAdmitNextDue(40_000)).toEqual([{ owner: "o", repo: "r", baseBranch: "main" }]);
+
+    failStatus = false;
+    behind1371 = 0;
+    await tick(40_000);
+    expect(enqueued.at(-1)?.prNumber).toBe(1380);
+  });
+
+  test("a slot-expiry drain records the free-target obligation when the holder disappears before retry", async () => {
+    class FlakyDeferralStore extends MemoryStrictRefreshSlotStore {
+      failDeferrals = 1;
+      override async ensureAdmitNextDeferred(
+        owner: string,
+        repo: string,
+        baseBranch: string,
+        nowMs?: number
+      ): Promise<boolean> {
+        if (this.failDeferrals > 0) {
+          this.failDeferrals -= 1;
+          throw new Error("strict_refresh_slots write failed");
+        }
+        return super.ensureAdmitNextDeferred(owner, repo, baseBranch, nowMs);
+      }
+    }
+    const slots = new FlakyDeferralStore();
+    await slots.tryAdmit({
+      owner: "o",
+      repo: "r",
+      baseBranch: "main",
+      prNumber: 1363,
+      headSha: "head-1363",
+      baseSha: "base-old",
+      admittedAtMs: 1_000,
+      updatedAtMs: 1_000,
+    });
+    const { api } = liveGithub({
+      pulls: [...replayPulls(), pull(1380)],
+      behind: (head) => (head === "head-1380" ? 2 : head === "head-1371" ? 2 : 0),
+      statuses: (head) => {
+        if (head === "head-1380") throw new Error("GitHub status → 503");
+        return [reviewCheck("success")];
+      },
+    });
+    const expiredAt = 1_000 + STRICT_REFRESH_SLOT_TIMEOUT_MS + 1;
+    const enqueued: IssueJob[] = [];
+    await expireStrictRefreshSlotsOnTick({
+      slots,
+      api: api as never,
+      policy,
+      enqueueIssue: async (job) => {
+        enqueued.push(job);
+        await slots.release("o", "r", "main", { nowMs: expiredAt });
+        return { queued: true, key: `k-${job.prNumber}` };
+      },
+      log: () => undefined,
+      nowMs: expiredAt,
+    });
+    expect(enqueued[0]?.prNumber).toBe(1371);
+    expect(await slots.getSlot("o", "r", "main")).toBeUndefined();
+    expect(await slots.listAdmitNextDue(expiredAt)).toEqual([{ owner: "o", repo: "r", baseBranch: "main" }]);
+  });
+
   test("a push sibling deferral write failure reports failure and keeps the admitted intent", async () => {
     class RejectingDeferralStore extends MemoryStrictRefreshSlotStore {
       override async ensureAdmitNextDeferred(): Promise<boolean> {

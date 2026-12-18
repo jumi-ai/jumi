@@ -11,6 +11,11 @@ import {
   strictPendingFollowUpChecker,
 } from "./strict_refresh_ancestry.ts";
 import {
+  preserveStrictTickDrainDeferral,
+  recordStrictDeferral,
+  type StrictRefreshTickDrainResult,
+} from "./strict_refresh_deferral.ts";
+import {
   isGiteaStrictForge,
   keepGiteaBehind,
   readGiteaBehindForPull,
@@ -57,6 +62,7 @@ export {
   isStrictRefreshCandidate,
   isStrictRefreshLeftToAuthor,
   readStrictReviewGreen,
+  recordStrictDeferral,
   resolveStrictPolicy,
   strictPendingFollowUpChecker,
 };
@@ -128,25 +134,6 @@ function strictRefreshJobFor(
   };
 }
 
-function strictRefreshPendingFromJob(
-  job: Omit<IssueJob, "delivery" | "receivedAt"> & { mergeOnly: true; strictRefresh: true }
-): StrictRefreshPendingJob {
-  return {
-    owner: job.owner,
-    repo: job.repo,
-    issueNumber: job.issueNumber,
-    prNumber: job.prNumber ?? 0,
-    headSha: job.headSha ?? "",
-    baseSha: job.strictBaseSha ?? "",
-    title: job.title,
-    body: job.body ?? "",
-    htmlUrl: job.htmlUrl,
-    issueUpdatedAt: job.issueUpdatedAt,
-    defaultBranch: job.defaultBranch,
-    cloneUrl: job.cloneUrl,
-  };
-}
-
 function strictRefreshPendingFor(
   pr: Pull,
   opts: {
@@ -191,42 +178,6 @@ function strictRefreshIssueNumber(pr: Pull, owner: string, repo: string, botUser
 }
 
 /**
- * Record the durable admit-next obligation for a strict-refresh target.
- * `held` means a slot already owns the target and now carries the deferred
- * admit-next flag (converted to a due obligation on release or handoff);
- * `failed` means the target or store is missing or the write failed and
- * GitHub webhook callers must report failure for redelivery.
- */
-export async function recordStrictDeferral(
-  slots: StrictRefreshSlotStore | undefined,
-  owner: string,
-  repo: string,
-  target: string,
-  nowMs: number,
-  log?: (message: string) => void
-): Promise<"recorded" | "held" | "failed"> {
-  const baseBranch = (target ?? "").trim();
-  if (!baseBranch || !slots) return "failed";
-  try {
-    const recorded = await slots.ensureAdmitNextDeferred(owner, repo, baseBranch, nowMs);
-    if (!recorded) {
-      log?.(`strict refresh defer failed: no durable obligation for ${owner}/${repo}#${baseBranch}`);
-      return "failed";
-    }
-  } catch (err) {
-    log?.(`strict refresh defer failed: ${errorMessage(err)}`);
-    return "failed";
-  }
-  try {
-    const held = await slots.getSlot(owner, repo, baseBranch);
-    return held ? "held" : "recorded";
-  } catch (err) {
-    log?.(`strict refresh defer failed: ${errorMessage(err)}`);
-    return "failed";
-  }
-}
-
-/**
  * Record deferred work discovered while a sibling is admitted or held: the
  * obligation lives on the held slot (converted to admit-next on release or
  * handoff) or as a due admit-next row on a free branch. Returns false when
@@ -257,56 +208,6 @@ async function recordStrictSiblingDeferral(opts: {
 }
 
 /**
- * Preserve a failed tick deferral: keep a bounded retry on the holder when a
- * job was admitted (so a later tick re-runs the scan and records the sibling
- * deferral without another webhook), or retry recording the obligation when
- * no job was admitted.
- */
-export async function preserveStrictTickDeferral(opts: {
-  slots: StrictRefreshSlotStore;
-  owner: string;
-  repo: string;
-  baseBranch: string;
-  job?: Omit<IssueJob, "delivery" | "receivedAt"> & { mergeOnly: true; strictRefresh: true };
-  deferred: boolean;
-  reason: string;
-  nowMs: number;
-  log?: (message: string) => void;
-}): Promise<void> {
-  if (!opts.job) {
-    if (!opts.deferred) return;
-    const recorded = await recordStrictDeferral(
-      opts.slots,
-      opts.owner,
-      opts.repo,
-      opts.baseBranch,
-      opts.nowMs,
-      opts.log
-    );
-    if (recorded === "failed")
-      opts.log?.(`strict refresh tick deferral retry failed for ${opts.owner}/${opts.repo}#${opts.baseBranch}`);
-    return;
-  }
-  let held: StrictRefreshSlot | undefined;
-  try {
-    held = await opts.slots.getSlot(opts.owner, opts.repo, opts.baseBranch);
-  } catch (err) {
-    opts.log?.(`strict refresh deferral retry lookup failed: ${errorMessage(err)}`);
-  }
-  if (!held) {
-    opts.log?.(`strict refresh deferral retry lost for ${opts.owner}/${opts.repo}#${opts.baseBranch}: no held slot`);
-    return;
-  }
-  await scheduleStrictRetry(opts.slots, held, {
-    generation: held.generation ?? 1,
-    pendingJob: strictRefreshPendingFromJob(opts.job),
-    reason: opts.reason,
-    nowMs: opts.nowMs,
-    ...(opts.log ? { log: opts.log } : {}),
-  });
-}
-
-/**
  * Strict-refresh wakes for a branch push (any target branch, not only the
  * default). At most one merge-only job is admitted per repository and target
  * branch: the oldest ready candidate (see `collectReadyStrictCandidates`).
@@ -327,13 +228,7 @@ export async function shouldEnqueueStrictRefreshOnPush(
   hasPendingFollowUp?: StrictPendingFollowUp,
   reviewLast?: boolean,
   opts?: { recordDefer?: boolean; retryDue?: boolean }
-): Promise<{
-  jobs: Array<Omit<IssueJob, "delivery" | "receivedAt"> & { mergeOnly: true; strictRefresh: true }>;
-  reason?: string;
-  deferred?: boolean;
-  deferFailure?: boolean;
-  deferReason?: string;
-}> {
+): Promise<StrictRefreshTickDrainResult> {
   const branch = pushBranchName(payload.ref);
   if (!branch) return { jobs: [] };
   if (isZeroSha(payload.after)) return { jobs: [] };
@@ -687,19 +582,16 @@ export async function drainGithubRetryDueOnTick(opts: {
     queued = partial;
     log?.(`queued ${job.owner}/${job.repo}#${job.prNumber} delivery=${job.delivery} strict-refresh-retry`);
   }
-  if (result.deferFailure && queued) {
-    await preserveStrictTickDeferral({
-      slots,
-      owner: slot.owner,
-      repo: slot.repo,
-      baseBranch: slot.baseBranch,
-      job: queued,
-      deferred: result.deferred === true,
-      reason: result.deferReason ?? result.reason ?? "sibling deferral not recorded",
-      nowMs: now,
-      ...(log ? { log } : {}),
-    });
-  }
+  const deferFailed = await preserveStrictTickDrainDeferral({
+    slots,
+    owner: slot.owner,
+    repo: slot.repo,
+    baseBranch: slot.baseBranch,
+    result,
+    ...(queued ? { queued } : {}),
+    nowMs: now,
+    ...(log ? { log } : {}),
+  });
   if (result.jobs.length > 0) return { handled: true, enqueued };
   let held: StrictRefreshSlot | undefined = slot;
   try {
@@ -707,7 +599,7 @@ export async function drainGithubRetryDueOnTick(opts: {
   } catch (err) {
     log?.(`strict refresh retry slot lookup failed: ${errorMessage(err)}`);
   }
-  if (result.deferred || held) {
+  if (result.deferred || held || deferFailed) {
     if (held) {
       await scheduleStrictRetry(
         slots,
