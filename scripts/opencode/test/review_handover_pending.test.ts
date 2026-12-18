@@ -157,6 +157,54 @@ describe("review handover pending (memory)", () => {
     expect(store.rows.filter((row) => row.kind === "follow-up")).toHaveLength(1);
   });
 
+  test("resumed handover does not union live repo authors into a saved outcome's effective list", async () => {
+    const store = new MemoryReviewJobStore();
+    const api = handoverApi({
+      getPR: async () =>
+        makePR({
+          body: "Fixes #12",
+          user: makeUser({ login: "alice" }),
+          head: { ...makePR().head, ref: "jumi/issue-12-fix", sha: "headsha" },
+        }),
+      // The repository file now names alice, but the saved outcome that
+      // produced this question-only success had an empty effective list.
+      getRepoFile: async (_owner: string, repo: string) =>
+        repo === "demo"
+          ? { found: true as const, content: "blocking_question_authors:\n  - alice\n" }
+          : { found: false as const },
+    });
+    const config = makeConfig({ blockingQuestionAuthors: [] });
+    const logger = () => undefined;
+    const markdown = "src/foo.ts:12: ❓ q: is the timeout intentional?\n<!-- jumi-check: success -->";
+
+    await store.enqueue(makeJob());
+    const leased = await store.lease("engine-1", 60_000);
+    if (!leased) throw new Error("lease failed");
+    await store.saveResult(leased.id, "engine-1", {
+      kind: "markdown",
+      markdown,
+      recoveryOutcome: {
+        version: 1,
+        state: "success",
+        reason: "No blocking issues",
+        statusDescription: "No blocking issues",
+        comment: markdown,
+        blockingQuestionAuthors: [],
+        blockingQuestions: 0,
+      },
+    });
+    await recordPendingHandover(store, leased.id, "posted");
+    await store.markPublished(leased.id, "engine-1", { state: "succeeded", reason: "No blocking issues" });
+
+    const resumed = await resumePendingHandoffs(store, api, config, logger);
+    expect(resumed).toEqual({ completed: 1, failed: 0 });
+    expect(store.rows.filter((row) => row.kind === "follow-up")).toHaveLength(0);
+
+    const again = await resumePendingHandoffs(store, api, config, logger);
+    expect(again.completed).toBe(0);
+    expect(store.rows.filter((row) => row.kind === "follow-up")).toHaveLength(0);
+  });
+
   test("maintainer-only reviews keep the hold pending and sit waiting", async () => {
     const store = new MemoryReviewJobStore();
     const statuses: Array<{ state: string }> = [];

@@ -7,8 +7,10 @@ import { type PiJobSeams, runPiReviewJob } from "../src/pi_jobs.ts";
 import type { PiProfileCatalog } from "../src/pi_profiles.ts";
 import { publishPiPersistedReview } from "../src/pi_recovery_publish.ts";
 import type { Check, Comment, PullFile, PullReview, ReviewApi } from "../src/ports.ts";
+import { parseRepoSettingsText } from "../src/repo_settings.ts";
 import { derivePublishedReviewOutcome } from "../src/review_effective.ts";
 import { MemoryReviewJobStore } from "../src/review_jobs.ts";
+import { readSuggestionHold } from "../src/suggestion_hold.ts";
 import { makeReviewApi } from "./fakes/forge.ts";
 import { makeBranch, makeComment, makeConfig, makeFile, makeJob, makePR, makeUser } from "./fixtures.ts";
 import { withEnv } from "./harness/env.ts";
@@ -168,6 +170,8 @@ const RISK_ONLY = "src/demo.ts:1: 🟡 risk: race in cache\n<!-- jumi-check: fai
 const BUG_AND_RISK =
   "src/demo.ts:1: 🔴 bug: crash on empty input\nsrc/demo.ts:2: 🟡 risk: race in cache\n<!-- jumi-check: failure -->";
 const MAINTAINER_ONLY = "src/demo.ts:1: ❓ maintainer: please file the follow-up issue\n<!-- jumi-check: success -->";
+const ONE_SUGGESTION = "src/demo.ts:1: 💡 simpler: one\n<!-- jumi-check: success -->";
+const FAILURE_NO_FINDINGS = "src/demo.ts:1: ❓ q: why is this needed?\n<!-- jumi-check: failure -->";
 const SUGGESTIONS = [
   "src/demo.ts:1: 💡 simpler: one",
   "src/demo.ts:1: 💡 simpler: two",
@@ -543,5 +547,195 @@ describe("Pi review policy recovery (jumi#1382)", () => {
       /withholds writes|differs/
     );
     expect(state.writes).toEqual({ reviews: 0, comments: 0, statuses: 0 });
+  });
+
+  function validSettings(yaml: string) {
+    const parsed = parseRepoSettingsText(yaml);
+    if (!parsed.ok) throw new Error(`settings fixture invalid: ${parsed.error}`);
+    return { state: "valid" as const, ...parsed.settings };
+  }
+
+  test("final posted status models suggestion holds, skip notes, maintainer hold and incomplete-no-findings", () => {
+    const policy = {
+      blockingQuestionAuthors: [] as string[],
+      risksBlock: true,
+      maintainerQuestionsHoldEnabled: true,
+      suggestionCap: 5,
+    };
+    const held = derivePublishedReviewOutcome({
+      markdown: ONE_SUGGESTION,
+      policy,
+      statusHold: {
+        settingsForHold: validSettings("automerge: true\n"),
+        holdOptedIn: true,
+        automergeEnabled: true,
+        suggestionHoldLatch: "unconsumed",
+      },
+    });
+    expect(held?.state).toBe("success");
+    expect(held?.postedState).toBe("pending");
+    expect(held?.postedDescription).toBe("1 suggestion waiting for follow-up");
+    expect(held?.statusDescription).toBe("1 suggestion waiting for follow-up");
+    expect(held?.suggestionHoldPending).toBe(true);
+
+    const consumed = derivePublishedReviewOutcome({
+      markdown: ONE_SUGGESTION,
+      policy,
+      statusHold: {
+        settingsForHold: validSettings("automerge: true\n"),
+        holdOptedIn: true,
+        automergeEnabled: true,
+        suggestionHoldLatch: "consumed",
+      },
+    });
+    expect(consumed?.postedState).toBe("success");
+    expect(consumed?.postedDescription).toBe("1 suggestion");
+
+    const followupOff = derivePublishedReviewOutcome({
+      markdown: ONE_SUGGESTION,
+      policy,
+      statusHold: {
+        settingsForHold: validSettings("automerge: true\nfollowup_on_suggestions: false\n"),
+        holdOptedIn: true,
+        automergeEnabled: true,
+        suggestionHoldLatch: "unconsumed",
+      },
+    });
+    expect(followupOff?.postedState).toBe("success");
+    expect(followupOff?.postedDescription).toBe("1 suggestion (follow-up skipped: suggestions disabled)");
+    expect(followupOff?.statusDescription).toBe("1 suggestion (follow-up skipped: suggestions disabled)");
+
+    const modeRestricted = derivePublishedReviewOutcome({
+      markdown: ONE_SUGGESTION,
+      policy,
+      statusHold: {
+        settingsForHold: validSettings("automerge: true\nmode: review-only\n"),
+        holdOptedIn: true,
+        automergeEnabled: true,
+        suggestionHoldLatch: "unconsumed",
+      },
+    });
+    expect(modeRestricted?.postedDescription).toBe("1 suggestion (follow-up skipped: mode restricted)");
+
+    const maintainerHeld = derivePublishedReviewOutcome({ markdown: MAINTAINER_ONLY, policy });
+    expect(maintainerHeld?.state).toBe("success");
+    expect(maintainerHeld?.postedState).toBe("pending");
+    expect(maintainerHeld?.postedDescription).toBe("waiting on maintainer: 1 question");
+    expect(maintainerHeld?.statusDescription).toBe("waiting on maintainer: 1 question");
+
+    const noFindings = derivePublishedReviewOutcome({ markdown: FAILURE_NO_FINDINGS, policy });
+    expect(noFindings?.incompleteNoFindings).toBe(true);
+    expect(noFindings?.state).toBe("failure");
+    expect(noFindings?.postedState).toBe("failure");
+    expect(noFindings?.reason).toBe("Incomplete review: no findings");
+    expect(noFindings?.statusDescription).toBe("Incomplete review: no findings");
+  });
+
+  test("saved suggestion-hold outcome replays pending under changed live policy and repeats without writes", async () => {
+    const store = new MemoryReviewJobStore();
+    const outcome = derivePublishedReviewOutcome({
+      markdown: ONE_SUGGESTION,
+      runner: RUNNER,
+      policy: {
+        blockingQuestionAuthors: [],
+        risksBlock: true,
+        maintainerQuestionsHoldEnabled: true,
+        suggestionCap: 5,
+      },
+      statusHold: {
+        settingsForHold: validSettings("automerge: true\n"),
+        holdOptedIn: true,
+        automergeEnabled: true,
+        suggestionHoldLatch: "unconsumed",
+      },
+    });
+    const row = await seedRow(store, ONE_SUGGESTION, { outcome: outcome ?? undefined });
+    const state = effects();
+    // Live policy flipped to no-automerge: the saved hold must still post pending.
+    const api = policyForge(state, { prNumber: row.prNumber, repoYaml: "automerge: false\n" });
+    await publishPiPersistedReview(api, cfg({ automergeEnabled: true }), row, () => undefined, store);
+    expect(statusesOf(state)).toEqual([{ state: "pending", description: "1 suggestion waiting for follow-up" }]);
+    expect(state.reviews.filter((review) => (review.body ?? "").includes("### Jumi review"))).toHaveLength(1);
+    const reviewWrites = state.writes.reviews;
+    const hold = await readSuggestionHold(store.skipLatches, {
+      owner: OWNER,
+      repo: REPO,
+      issueNumber: row.prNumber,
+    });
+    expect(hold.consumed).toBe(true);
+
+    const again = await publishPiPersistedReview(api, cfg({ automergeEnabled: true }), row, () => undefined, store);
+    expect(again).toEqual({ status: "posted" });
+    expect(state.writes.reviews).toBe(reviewWrites);
+    expect(state.writes.statuses).toBe(1);
+    expect(state.writes.comments).toBe(0);
+  });
+
+  test("saved skip-note outcome replays its exact status and repeats without writes", async () => {
+    const store = new MemoryReviewJobStore();
+    const outcome = derivePublishedReviewOutcome({
+      markdown: ONE_SUGGESTION,
+      runner: RUNNER,
+      policy: {
+        blockingQuestionAuthors: [],
+        risksBlock: true,
+        maintainerQuestionsHoldEnabled: true,
+        suggestionCap: 5,
+      },
+      statusHold: {
+        settingsForHold: validSettings("automerge: true\nfollowup_on_suggestions: false\n"),
+        holdOptedIn: true,
+        automergeEnabled: true,
+        suggestionHoldLatch: "unconsumed",
+      },
+    });
+    const row = await seedRow(store, ONE_SUGGESTION, { outcome: outcome ?? undefined });
+    const state = effects();
+    const api = policyForge(state, { prNumber: row.prNumber, repoYaml: "automerge: true\n" });
+    await publishPiPersistedReview(api, cfg({ automergeEnabled: true }), row, () => undefined, store);
+    expect(statusesOf(state)).toEqual([
+      { state: "success", description: "1 suggestion (follow-up skipped: suggestions disabled)" },
+    ]);
+    const reviewWrites = state.writes.reviews;
+    const again = await publishPiPersistedReview(api, cfg({ automergeEnabled: true }), row, () => undefined, store);
+    expect(again).toEqual({ status: "posted" });
+    expect(state.writes.reviews).toBe(reviewWrites);
+    expect(state.writes.statuses).toBe(1);
+    expect(state.writes.comments).toBe(0);
+    expect(state.reviews.filter((review) => (review.body ?? "").includes("### Jumi review"))).toHaveLength(1);
+  });
+
+  test("incomplete-no-findings recovery posts one failure status, no verdict, and repeats without writes", async () => {
+    for (const withOutcome of [true, false]) {
+      const store = new MemoryReviewJobStore();
+      const outcome = withOutcome
+        ? derivePublishedReviewOutcome({
+            markdown: FAILURE_NO_FINDINGS,
+            runner: RUNNER,
+            policy: {
+              blockingQuestionAuthors: [],
+              risksBlock: true,
+              maintainerQuestionsHoldEnabled: true,
+              suggestionCap: 5,
+            },
+          })
+        : undefined;
+      const row = await seedRow(store, FAILURE_NO_FINDINGS, { outcome: outcome ?? undefined });
+      const state = effects();
+      const api = policyForge(state, { prNumber: row.prNumber });
+      const result = await publishPiPersistedReview(api, cfg(), row, () => undefined, store);
+      expect(result).toEqual({ status: "skipped", reason: "Incomplete review: no findings" });
+      expect(statusesOf(state)).toEqual([{ state: "failure", description: "Incomplete review: no findings" }]);
+      expect(state.writes.reviews).toBe(0);
+      expect(state.writes.statuses).toBe(1);
+      expect(state.reviews).toHaveLength(0);
+      if (!withOutcome) {
+        expect((await store.get(row.id))?.recoveryOutcome?.incompleteNoFindings).toBe(true);
+      }
+      const again = await publishPiPersistedReview(api, cfg(), row, () => undefined, store);
+      expect(again).toEqual({ status: "skipped", reason: "Incomplete review: no findings" });
+      expect(state.writes.statuses).toBe(1);
+      expect(state.reviews).toHaveLength(0);
+    }
   });
 });

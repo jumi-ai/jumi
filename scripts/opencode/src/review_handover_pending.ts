@@ -106,14 +106,18 @@ async function listPendingHandovers(store: ReviewJobStore, limit = 100): Promise
  * Blocking question authors for a handover decision: a saved outcome's
  * list is the effective list that produced the published verdict, so
  * neither an immediate nor a resumed handover re-decides eligibility
- * under changed deployment defaults. Shared by `handoverFollowUp` and
- * `resumePendingHandoffs`.
+ * under changed deployment or owner/repository policy. Shared by
+ * `handoverFollowUp` and `resumePendingHandoffs`. Without a saved outcome
+ * the deployment fallback is only a baseline and the live union still
+ * applies (`authoritative: false`).
  */
-export function savedBlockingQuestionAuthors(
+export function savedEffectiveBlockingQuestionAuthors(
   row: { recoveryOutcome?: unknown } | null | undefined,
   fallback: readonly string[] | undefined
-): readonly string[] | undefined {
-  return parsePublishedReviewOutcome(row?.recoveryOutcome)?.blockingQuestionAuthors ?? fallback;
+): { blockingQuestionAuthors: readonly string[] | undefined; authoritative: boolean } {
+  const saved = parsePublishedReviewOutcome(row?.recoveryOutcome);
+  if (!saved) return { blockingQuestionAuthors: fallback, authoritative: false };
+  return { blockingQuestionAuthors: saved.blockingQuestionAuthors, authoritative: true };
 }
 
 /**
@@ -165,6 +169,7 @@ export async function resumePendingHandoffs(
         continue;
       }
       const published = { status: pending.publishedStatus } as ReviewResult;
+      const savedAuthors = savedEffectiveBlockingQuestionAuthors(row, config.blockingQuestionAuthors);
       const result = await enqueueFollowUpFromReview({
         store,
         api,
@@ -173,7 +178,8 @@ export async function resumePendingHandoffs(
         published,
         markdown: row.resultMarkdown,
         maxFollowupRounds: config.maxFollowupRounds,
-        blockingQuestionAuthors: savedBlockingQuestionAuthors(row, config.blockingQuestionAuthors),
+        blockingQuestionAuthors: savedAuthors.blockingQuestionAuthors,
+        blockingQuestionAuthorsEffective: savedAuthors.authoritative,
         logger,
         trust: {
           ...(config.webhookSecret ? { webhookSecret: config.webhookSecret } : {}),

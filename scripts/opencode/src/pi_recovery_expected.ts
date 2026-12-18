@@ -14,92 +14,51 @@
  * any same-head terminal status on state alone.
  */
 
+import type { AutomergeLabelList } from "./automerge_decision.ts";
+import type { Forge } from "./ports.ts";
 import type { RepoPolicyFileApi } from "./repo_policy.ts";
 import {
-  assembleReviewComment,
-  carriedStatusReason,
-  deriveEffectivePublication,
   derivePublishedReviewOutcome,
   needsSingleFilePath,
+  outcomeNeedsSuggestionHold,
   type PublishedReviewOutcome,
   prepareReviewComment,
+  type ReviewStatusHoldInput,
   singleFilePathFromFiles,
-  truncatedStatusDescription,
 } from "./review_effective.ts";
 import {
   effectivePolicyFromPublishPolicy,
   loadReviewPublishPolicyStrict,
   type ReviewPublishPolicy,
+  resolveReviewStatusHold,
 } from "./review_publish_policy.ts";
+import type { SkipLatchStore } from "./skip_latches.ts";
 import { errorMessage } from "./util/error.ts";
-import { MAX_SUGGESTION_FINDINGS } from "./verdict.ts";
-
-export interface PiRecoveryExpectedInput {
-  markdown: string;
-  previousFindings?: readonly string[];
-  reviewRound?: number;
-  blockingQuestionAuthors?: readonly string[];
-  prAuthor?: string | undefined;
-  singleFilePath?: string;
-  escalationBypassCheck?: string | null;
-  risksBlock?: boolean;
-  suggestionCap?: number;
-  maintainerQuestionsHoldEnabled?: boolean;
-  savedOutcome?: PublishedReviewOutcome | null;
-}
-
-export function piRecoveryEffectiveDescription(input: PiRecoveryExpectedInput): {
-  state: "success" | "failure" | undefined;
-  reason: string | undefined;
-} {
-  if (input.savedOutcome) {
-    return { state: input.savedOutcome.state, reason: input.savedOutcome.reason };
-  }
-  const prepared = prepareReviewComment(input.markdown);
-  if (prepared.parsed.verdict.incomplete) return { state: undefined, reason: undefined };
-  const assembled = assembleReviewComment({
-    prepared,
-    ...(input.singleFilePath !== undefined ? { singleFilePath: input.singleFilePath } : {}),
-    suggestionCap: input.suggestionCap ?? MAX_SUGGESTION_FINDINGS,
-  });
-  const derived = deriveEffectivePublication({
-    parsed: prepared.parsed,
-    comment: assembled.comment,
-    ...(input.singleFilePath !== undefined ? { singleFilePath: input.singleFilePath } : {}),
-    ...(input.previousFindings ? { previousFindings: input.previousFindings } : {}),
-    ...(input.reviewRound !== undefined ? { reviewRound: input.reviewRound } : {}),
-    ...(input.prAuthor !== undefined ? { prAuthor: input.prAuthor } : {}),
-    ...(input.escalationBypassCheck !== undefined ? { escalationBypassCheck: input.escalationBypassCheck } : {}),
-    resultMarkdown: input.markdown,
-    policy: {
-      blockingQuestionAuthors: input.blockingQuestionAuthors,
-      risksBlock: input.risksBlock ?? true,
-      maintainerQuestionsHoldEnabled: input.maintainerQuestionsHoldEnabled ?? true,
-    },
-  });
-  return {
-    state: derived.effectiveVerdict.state,
-    reason: carriedStatusReason(derived.effectiveVerdict, assembled.comment),
-  };
-}
-
-/** Forge-limited comparison form of the effective reason. */
-export function piRecoveryTruncatedDescription(reason: string | undefined): string | undefined {
-  if (reason == null) return undefined;
-  return truncatedStatusDescription(reason);
-}
 
 export interface PiRecoveryOutcomeInput {
   api: RepoPolicyFileApi & {
-    getPR(owner: string, repo: string, prNumber: number): Promise<{ user?: { login?: string } }>;
+    getPR(
+      owner: string,
+      repo: string,
+      prNumber: number
+    ): Promise<{
+      user?: { login?: string };
+      labels?: AutomergeLabelList | null;
+      title?: string;
+      body?: string | null;
+      head?: { ref?: string };
+    }>;
     getPRFiles(owner: string, repo: string, prNumber: number): Promise<readonly { filename?: string }[]>;
-  };
+  } & Partial<Pick<Forge, "listIssueTimeline" | "getCollaboratorPermission">>;
   owner: string;
   repo: string;
   prNumber: number;
   rowId: number | string;
   markdown: string;
   runner?: string | null;
+  botUsername?: string;
+  automergeEnabled?: boolean;
+  skipLatches?: SkipLatchStore;
   previousFindings?: readonly string[];
   reviewRound?: number;
   blockingQuestionAuthors?: readonly string[];
@@ -118,8 +77,9 @@ export async function resolvePiRecoveryOutcome(
   opts: PiRecoveryOutcomeInput
 ): Promise<PublishedReviewOutcome | undefined> {
   let prAuthor: string | undefined;
+  let pr: Awaited<ReturnType<typeof opts.api.getPR>> | undefined;
   try {
-    const pr = await opts.api.getPR(opts.owner, opts.repo, opts.prNumber);
+    pr = await opts.api.getPR(opts.owner, opts.repo, opts.prNumber);
     prAuthor = pr.user?.login;
   } catch (err) {
     throw new Error(`pi recovery head unreadable for row ${opts.rowId}: ${errorMessage(err)}`);
@@ -149,7 +109,7 @@ export async function resolvePiRecoveryOutcome(
       );
     }
   }
-  return derivePublishedReviewOutcome({
+  const deriveInput = {
     markdown: opts.markdown,
     policy: effectivePolicyFromPublishPolicy(policy),
     ...(singleFilePath !== undefined ? { singleFilePath } : {}),
@@ -157,5 +117,30 @@ export async function resolvePiRecoveryOutcome(
     ...(opts.previousFindings ? { previousFindings: opts.previousFindings } : {}),
     ...(opts.reviewRound !== undefined ? { reviewRound: opts.reviewRound } : {}),
     ...(prAuthor !== undefined ? { prAuthor } : {}),
-  });
+  };
+  let outcome = derivePublishedReviewOutcome(deriveInput);
+  if (outcomeNeedsSuggestionHold(outcome)) {
+    let statusHold: ReviewStatusHoldInput;
+    try {
+      statusHold = await resolveReviewStatusHold({
+        api: opts.api,
+        owner: opts.owner,
+        repo: opts.repo,
+        prNumber: opts.prNumber,
+        botUsername: opts.botUsername,
+        pr,
+        policy,
+        automergeEnabled: opts.automergeEnabled,
+        skipLatches: opts.skipLatches,
+        strictLatch: true,
+        log: opts.log,
+      });
+    } catch (err) {
+      throw new Error(
+        `pi recovery withholds writes for row ${opts.rowId}: suggestion hold unreadable: ${errorMessage(err)}`
+      );
+    }
+    outcome = derivePublishedReviewOutcome({ ...deriveInput, statusHold }) ?? outcome;
+  }
+  return outcome;
 }

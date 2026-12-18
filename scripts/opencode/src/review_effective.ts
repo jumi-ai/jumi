@@ -16,6 +16,7 @@ import {
   stripIndependentFallbackLine,
   withIndependentFallbackLine,
 } from "./independent_review_fallback.ts";
+import { isSuggestionFollowupEnabled, isSuggestionHoldEnabled, type RepoSettingsLoad } from "./repo_settings.ts";
 import { attachCarryNote } from "./review_carry.ts";
 import { parseBlockingFindings, partitionRisksForAdvisoryRule } from "./review_findings.ts";
 import {
@@ -23,6 +24,7 @@ import {
   omitOpenCodeStderr,
   truncateStatusDescription,
 } from "./status_description.ts";
+import { suggestionHoldPendingDescription, suggestionHoldSkippedDescription } from "./suggestion_hold.ts";
 import {
   buildCheckTrailer,
   capSuggestionFindings,
@@ -34,8 +36,10 @@ import {
   describeBlockingReason,
   describeSuccessReason,
   describeSuccessWithNonBlockingRisks,
+  hasBlockingFindings,
   isBlockingQuestionAuthor,
   keepReviewFindingLines,
+  maintainerHoldPendingDescription,
   openQuestionDescription,
   type ParsedReviewOutput,
   parseCheckLine,
@@ -222,6 +226,118 @@ export function deriveEffectivePublication(input: {
   };
 }
 
+/** Publisher skip outcome for a failure trailer with no published blocking finding. */
+export const INCOMPLETE_NO_FINDINGS_REASON = "Incomplete review: no findings";
+
+/** Snapshot of the inputs the suggestion-hold / skip-note branches read. */
+export interface ReviewStatusHoldInput {
+  settingsForHold?: RepoSettingsLoad;
+  holdOptedIn?: boolean;
+  holdForcedByLabel?: boolean;
+  automergeEnabled?: boolean;
+  /** One-hold latch state at decision time; `absent` when no latch store is wired. */
+  suggestionHoldLatch?: "absent" | "unconsumed" | "consumed" | "unavailable";
+}
+
+/** Whether the one-round suggestion hold itself is active (before the latch gate). */
+export function suggestionHoldEnabledFor(input: {
+  holdSuggestionCount: number;
+  settingsForHold?: RepoSettingsLoad;
+  holdOptedIn?: boolean;
+  holdForcedByLabel?: boolean;
+  automergeEnabled?: boolean;
+}): boolean {
+  return (
+    input.holdSuggestionCount > 0 &&
+    (input.holdOptedIn ?? false) &&
+    input.settingsForHold != null &&
+    isSuggestionHoldEnabled(input.settingsForHold, input.automergeEnabled ?? true, input.holdForcedByLabel ?? false) &&
+    isSuggestionFollowupEnabled(input.settingsForHold)
+  );
+}
+
+export interface FinalReviewStatus {
+  state: "success" | "failure" | "pending";
+  description: string;
+  suggestionHoldPending: boolean;
+  maintainerHeld: boolean;
+}
+
+/**
+ * Final forge status the publisher posts for an effective verdict: the
+ * suggestion hold / skip-note branches, then the maintainer hold, then the
+ * carried override. One pure implementation shared by `publishReviewResult`
+ * and the saved-outcome derivation, so recovery predicts the exact status
+ * the first publication posted (including `pending`) instead of the bare
+ * effective verdict.
+ */
+export function deriveFinalReviewStatus(input: {
+  effectiveState: "success" | "failure";
+  effectiveDescription: string;
+  comment: string;
+  parsedIncomplete: boolean;
+  blockingQuestions: number;
+  publishedSuggestions: number;
+  maintainerQuestions: number;
+  maintainerQuestionsHoldEnabled: boolean;
+  hold?: ReviewStatusHoldInput;
+}): FinalReviewStatus {
+  const settingsForHold = input.hold?.settingsForHold;
+  const holdOptedIn = input.hold?.holdOptedIn ?? false;
+  const holdDeployOn = input.hold?.automergeEnabled ?? true;
+  const latch = input.hold?.suggestionHoldLatch ?? "absent";
+  const holdSuggestionCount =
+    !input.parsedIncomplete && input.effectiveState === "success" && input.blockingQuestions === 0
+      ? input.publishedSuggestions
+      : 0;
+  const holdEnabled = suggestionHoldEnabledFor({
+    holdSuggestionCount,
+    settingsForHold,
+    holdOptedIn,
+    holdForcedByLabel: input.hold?.holdForcedByLabel ?? false,
+    automergeEnabled: holdDeployOn,
+  });
+  let state: FinalReviewStatus["state"] = input.effectiveState;
+  let description = input.effectiveDescription;
+  let suggestionHoldPending = false;
+  if (holdEnabled && latch !== "absent") {
+    if (latch === "unconsumed") {
+      state = "pending";
+      description = suggestionHoldPendingDescription(holdSuggestionCount);
+      suggestionHoldPending = true;
+    }
+  } else if (
+    holdSuggestionCount > 0 &&
+    holdOptedIn &&
+    settingsForHold != null &&
+    holdDeployOn &&
+    !isSuggestionFollowupEnabled(settingsForHold)
+  ) {
+    state = "success";
+    description = suggestionHoldSkippedDescription(holdSuggestionCount, "suggestions disabled");
+  } else if (
+    holdSuggestionCount > 0 &&
+    holdOptedIn &&
+    settingsForHold?.state === "valid" &&
+    holdDeployOn &&
+    settingsForHold.mode !== "full"
+  ) {
+    state = "success";
+    description = suggestionHoldSkippedDescription(holdSuggestionCount, "mode restricted");
+  }
+  const holdMaintainerCount =
+    !input.parsedIncomplete && input.effectiveState === "success" && input.blockingQuestions === 0
+      ? input.maintainerQuestions
+      : 0;
+  const maintainerHeld = holdMaintainerCount > 0 && input.maintainerQuestionsHoldEnabled;
+  if (maintainerHeld) {
+    state = "pending";
+    description = maintainerHoldPendingDescription(holdMaintainerCount);
+  }
+  if (state === "success") description = carriedStatusReason({ state, description }, input.comment);
+  return { state, description, suggestionHoldPending, maintainerHeld };
+}
+
 /** Carried-review status description override shared by publisher and recovery. */
 export function carriedStatusReason(
   effective: { state: "success" | "failure"; description: string },
@@ -256,17 +372,55 @@ export interface PublishedReviewOutcome {
   suggestionCap?: number;
   suggestionPosted?: number;
   suggestionDropped?: number;
+  /** Final posted status state after hold/skip branches; defaults to `state` on legacy rows. */
+  postedState?: "success" | "failure" | "pending";
+  /** Final posted status description before forge truncation; defaults to `reason` on legacy rows. */
+  postedDescription?: string;
+  /** True when the final posted status is the one-round suggestion hold (`pending`). */
+  suggestionHoldPending?: boolean;
+  /** True when publishing this outcome posts only the incomplete-no-findings failure status (no verdict). */
+  incompleteNoFindings?: boolean;
 }
 
 function isPublishedReviewOutcome(value: unknown): value is PublishedReviewOutcome {
   if (!value || typeof value !== "object") return false;
   const rec = value as Record<string, unknown>;
+  if (
+    rec.postedState !== undefined &&
+    rec.postedState !== "success" &&
+    rec.postedState !== "failure" &&
+    rec.postedState !== "pending"
+  ) {
+    return false;
+  }
+  if (rec.postedDescription !== undefined && typeof rec.postedDescription !== "string") return false;
+  if (rec.suggestionHoldPending !== undefined && typeof rec.suggestionHoldPending !== "boolean") return false;
+  if (rec.incompleteNoFindings !== undefined && typeof rec.incompleteNoFindings !== "boolean") return false;
   return (
     rec.version === 1 &&
     (rec.state === "success" || rec.state === "failure") &&
     typeof rec.reason === "string" &&
     typeof rec.statusDescription === "string" &&
     typeof rec.comment === "string"
+  );
+}
+
+/** Final posted status for a saved outcome: the hold-aware snapshot, or the effective verdict on legacy rows. */
+export function postedStatusOfOutcome(outcome: PublishedReviewOutcome): {
+  state: "success" | "failure" | "pending";
+  description: string;
+} {
+  return { state: outcome.postedState ?? outcome.state, description: outcome.postedDescription ?? outcome.reason };
+}
+
+/** Whether the suggestion-hold decision can affect this outcome's final status. */
+export function outcomeNeedsSuggestionHold(outcome: PublishedReviewOutcome | undefined): boolean {
+  return (
+    outcome !== undefined &&
+    outcome.state === "success" &&
+    outcome.incompleteNoFindings !== true &&
+    (outcome.blockingQuestions ?? 0) === 0 &&
+    (outcome.suggestionPosted ?? 0) > 0
   );
 }
 
@@ -300,22 +454,47 @@ export function derivePublishedReviewOutcome(input: {
   reviewRound?: number;
   prAuthor?: string;
   escalationBypassCheck?: string | null;
+  statusHold?: ReviewStatusHoldInput;
 }): PublishedReviewOutcome | undefined {
   const prepared = prepareReviewComment(input.markdown, input.sameFamilyDisclosure);
   if (prepared.parsed.verdict.incomplete) return undefined;
-  if (prepared.parsed.verdict.state === "failure") {
-    const singleFilePath = input.singleFilePath;
-    const hasBlocking =
-      countBugFindings(prepared.cleanComment, { singleFilePath }) +
-      countRiskFindings(prepared.cleanComment, { singleFilePath });
-    if (hasBlocking <= 0) return undefined;
-  }
   const assembled = assembleReviewComment({
     prepared,
     ...(input.singleFilePath !== undefined ? { singleFilePath: input.singleFilePath } : {}),
     suggestionCap: input.policy.suggestionCap,
     ...(input.excludedNote !== undefined ? { excludedNote: input.excludedNote } : {}),
   });
+  // Mirror the publisher's incomplete branch exactly: a failure trailer with
+  // no published blocking finding posts only the `Incomplete review: no
+  // findings` failure status and no top-level verdict. Saving that outcome
+  // lets recovery recognize the status instead of upgrading the same
+  // verdict to a green success.
+  if (
+    prepared.parsed.verdict.state === "failure" &&
+    !hasBlockingFindings(prepared.cleanComment, { singleFilePath: input.singleFilePath })
+  ) {
+    return {
+      version: 1,
+      state: "failure",
+      reason: INCOMPLETE_NO_FINDINGS_REASON,
+      statusDescription: truncatedStatusDescription(INCOMPLETE_NO_FINDINGS_REASON),
+      comment: assembled.comment,
+      ...(input.singleFilePath !== undefined ? { singleFilePath: input.singleFilePath } : {}),
+      ...(input.runner !== undefined ? { runner: input.runner } : {}),
+      ...(input.policy.blockingQuestionAuthors
+        ? { blockingQuestionAuthors: [...input.policy.blockingQuestionAuthors] }
+        : {}),
+      blockingQuestions: 0,
+      risksBlock: input.policy.risksBlock,
+      maintainerQuestionsHoldEnabled: input.policy.maintainerQuestionsHoldEnabled,
+      suggestionCap: input.policy.suggestionCap,
+      suggestionPosted: assembled.capped.posted,
+      suggestionDropped: assembled.capped.dropped,
+      postedState: "failure",
+      postedDescription: INCOMPLETE_NO_FINDINGS_REASON,
+      incompleteNoFindings: true,
+    };
+  }
   const derived = deriveEffectivePublication({
     parsed: prepared.parsed,
     comment: assembled.comment,
@@ -332,11 +511,25 @@ export function derivePublishedReviewOutcome(input: {
     },
   });
   const reason = carriedStatusReason(derived.effectiveVerdict, assembled.comment);
+  const finalStatus = deriveFinalReviewStatus({
+    effectiveState: derived.effectiveVerdict.state,
+    effectiveDescription: derived.effectiveVerdict.description,
+    comment: assembled.comment,
+    parsedIncomplete: false,
+    blockingQuestions: derived.blockingQuestions,
+    publishedSuggestions: derived.publishedSuggestions,
+    maintainerQuestions: derived.publishedMaintainers,
+    maintainerQuestionsHoldEnabled: input.policy.maintainerQuestionsHoldEnabled,
+    ...(input.statusHold !== undefined ? { hold: input.statusHold } : {}),
+  });
   return {
     version: 1,
     state: derived.effectiveVerdict.state,
     reason,
-    statusDescription: truncatedStatusDescription(reason),
+    statusDescription: truncatedStatusDescription(finalStatus.description),
+    postedState: finalStatus.state,
+    postedDescription: finalStatus.description,
+    ...(finalStatus.suggestionHoldPending ? { suggestionHoldPending: true } : {}),
     comment: assembled.comment,
     ...(derived.publishedCheckLine !== undefined ? { checkLine: derived.publishedCheckLine } : {}),
     ...(input.singleFilePath !== undefined ? { singleFilePath: input.singleFilePath } : {}),

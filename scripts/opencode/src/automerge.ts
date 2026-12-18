@@ -56,7 +56,6 @@ export { reviewLastAllowsAutomerge } from "./automerge_review_last.ts";
 import { upsertStickyComment } from "./sticky_comment.ts";
 import { errorMessage } from "./util/error.ts";
 
-export type { AutomergeLabelList } from "./automerge_decision.ts";
 // Re-exported so existing `automerge.ts` import sites (tests, review
 // suggestions) keep working after the read/decision split.
 export { cancelAutomergeScheduleOutcome, isAutomergeRepo } from "./automerge_decision.ts";
@@ -409,17 +408,6 @@ async function readReviewGate(
     log(`automerge gate unreadable for ${owner}/${repo}#${prNumber}: ${errorMessage(err)}`);
     return "unreadable";
   }
-}
-
-export function hasAutomergeLabel(labels: AutomergeLabelList | null | undefined, name: string): boolean {
-  return hasLabelCaseInsensitive(labels, name);
-}
-
-export function resolveAutomergeLabelNames(settings: RepoSettingsLoad): {
-  automergeLabel: string;
-  noAutomergeLabel: string;
-} {
-  return resolveLabelNames(settings);
 }
 
 /** Compatibility wrapper for the nine non-handler call sites: `true` only for `removed`. */

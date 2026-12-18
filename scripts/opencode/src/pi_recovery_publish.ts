@@ -5,7 +5,12 @@
  */
 
 import type { ServiceConfig } from "./config.ts";
-import { assertPiRecoveryHead, assertPiRecoveryOwnership, readPiRecoveryAttribution } from "./pi_review_recovery.ts";
+import {
+  assertPiRecoveryHead,
+  assertPiRecoveryOwnership,
+  readPiRecoveryAttribution,
+  settlePiIncompleteNoFindings,
+} from "./pi_review_recovery.ts";
 import type { ReviewApi, ReviewResult } from "./review.ts";
 import { publishReviewResult } from "./review.ts";
 import { type PublishedReviewOutcome, parsePublishedReviewOutcome } from "./review_effective.ts";
@@ -50,6 +55,20 @@ export async function publishPiPersistedReview(
   }
   let savedOutcome = parsePublishedReviewOutcome(row.recoveryOutcome);
   let ownerToken: string | null = row.leasedBy;
+  const attributionBase = {
+    api,
+    owner: row.owner,
+    repo: row.repo,
+    prNumber: row.prNumber,
+    headSha: row.headSha,
+    botUsername: config.botUsername,
+    runner: row.resultRunner ?? null,
+    markdown,
+    rowId: row.id,
+    automergeEnabled: config.automergeEnabled,
+    skipLatches: store?.skipLatches,
+    log: logger,
+  };
   if (store) {
     let fresh: ReviewJobRecord | undefined;
     try {
@@ -88,21 +107,12 @@ export async function publishPiPersistedReview(
       let done: Awaited<ReturnType<typeof readPiRecoveryAttribution>>;
       try {
         done = await readPiRecoveryAttribution({
-          api,
-          owner: row.owner,
-          repo: row.repo,
-          prNumber: row.prNumber,
-          headSha: row.headSha,
-          botUsername: config.botUsername,
-          runner: row.resultRunner ?? null,
-          markdown,
-          rowId: row.id,
+          ...attributionBase,
           ...(savedOutcome ? { savedOutcome } : {}),
           ...(!savedOutcome && config.blockingQuestionAuthors
             ? { blockingQuestionAuthors: config.blockingQuestionAuthors }
             : {}),
           ...(!savedOutcome && config.trustedSenderLogins ? { trustedSenderLogins: config.trustedSenderLogins } : {}),
-          log: logger,
           ...(advisoryDone.previousFindings ? { previousFindings: advisoryDone.previousFindings } : {}),
           ...(advisoryDone.reviewRound !== undefined ? { reviewRound: advisoryDone.reviewRound } : {}),
         });
@@ -155,21 +165,12 @@ export async function publishPiPersistedReview(
   let attribution: Awaited<ReturnType<typeof readPiRecoveryAttribution>>;
   try {
     attribution = await readPiRecoveryAttribution({
-      api,
-      owner: row.owner,
-      repo: row.repo,
-      prNumber: row.prNumber,
-      headSha: row.headSha,
-      botUsername: config.botUsername,
-      runner: row.resultRunner ?? null,
-      markdown,
-      rowId: row.id,
+      ...attributionBase,
       ...(savedOutcome ? { savedOutcome } : {}),
       ...(!savedOutcome && config.blockingQuestionAuthors
         ? { blockingQuestionAuthors: config.blockingQuestionAuthors }
         : {}),
       ...(!savedOutcome && config.trustedSenderLogins ? { trustedSenderLogins: config.trustedSenderLogins } : {}),
-      log: logger,
       ...(advisoryEarly.previousFindings ? { previousFindings: advisoryEarly.previousFindings } : {}),
       ...(advisoryEarly.reviewRound !== undefined ? { reviewRound: advisoryEarly.reviewRound } : {}),
     });
@@ -191,6 +192,8 @@ export async function publishPiPersistedReview(
 
   const verdictPresent = attribution.verdict !== undefined;
   const statusPresent = attribution.status !== undefined;
+  const incompleteNoFindings = await settlePiIncompleteNoFindings({ api, row, logger, outcome, statusPresent });
+  if (incompleteNoFindings) return incompleteNoFindings;
   if (verdictPresent && statusPresent) {
     try {
       await assertPiRecoveryHead(api, row, { requireOpen: false });

@@ -32,15 +32,17 @@
  *   stay on the forge.
  */
 
-import {
-  piRecoveryEffectiveDescription,
-  piRecoveryTruncatedDescription,
-  resolvePiRecoveryOutcome,
-} from "./pi_recovery_expected.ts";
+import { piRecoveryEffectiveDescription, piRecoveryTruncatedDescription } from "./pi_recovery_description.ts";
+import { resolvePiRecoveryOutcome } from "./pi_recovery_expected.ts";
 import { findPiRecoveryStatus, findPiRecoveryVerdict, singleFilePathForRecovery } from "./pi_review_effects.ts";
-import type { ReviewApi } from "./review.ts";
-import type { PublishedReviewOutcome } from "./review_effective.ts";
+import type { ReviewApi, ReviewResult } from "./review.ts";
+import {
+  INCOMPLETE_NO_FINDINGS_REASON,
+  type PublishedReviewOutcome,
+  postedStatusOfOutcome,
+} from "./review_effective.ts";
 import type { ReviewJobRecord, ReviewJobStore } from "./review_jobs.ts";
+import type { SkipLatchStore } from "./skip_latches.ts";
 import { errorMessage } from "./util/error.ts";
 
 /**
@@ -139,6 +141,31 @@ export async function assertPiRecoveryHead(
 }
 
 /**
+ * Settle an incomplete-no-findings outcome whose failure status is already
+ * attributable: the publisher posts no verdict for this outcome, so a
+ * present status means recovery is done. Returns the skipped result, or
+ * undefined when the caller should publish the missing status. Throws on
+ * a moved/unreadable head (exact-head check only; no write is needed).
+ */
+export async function settlePiIncompleteNoFindings(opts: {
+  api: ReviewApi;
+  row: Pick<ReviewJobRecord, "owner" | "repo" | "prNumber" | "headSha" | "id">;
+  logger: (message: string) => void;
+  outcome: PublishedReviewOutcome | undefined;
+  statusPresent: boolean;
+}): Promise<ReviewResult | undefined> {
+  if (!opts.outcome?.incompleteNoFindings || !opts.statusPresent) return undefined;
+  try {
+    await assertPiRecoveryHead(opts.api, opts.row, { requireOpen: false });
+  } catch (err) {
+    opts.logger(errorMessage(err));
+    throw err;
+  }
+  opts.logger(`pi recovery row ${opts.row.id} incomplete-no-findings status already published: no further writes`);
+  return { status: "skipped", reason: INCOMPLETE_NO_FINDINGS_REASON };
+}
+
+/**
  * Full attribution read for one logical Pi review on one exact head.
  * Throws on any inconclusive read so callers withhold blind POSTs.
  */
@@ -157,14 +184,24 @@ export async function readPiRecoveryAttribution(opts: {
   savedOutcome?: PublishedReviewOutcome | null;
   blockingQuestionAuthors?: readonly string[];
   trustedSenderLogins?: readonly string[];
+  automergeEnabled?: boolean;
+  skipLatches?: SkipLatchStore;
   log?: ((message: string) => void) | undefined;
 }): Promise<PiRecoveryAttribution> {
   let outcome = opts.savedOutcome ?? undefined;
+  // Verdict trailer state and final posted status state differ when a hold
+  // posts `pending`: the verdict stays success/failure, the status is the
+  // hold. The incomplete-no-findings outcome posts no verdict at all.
   let expectedState: "success" | "failure" | undefined;
+  let expectedStatusState: "success" | "failure" | "pending" | undefined;
   let expectedTruncated: string | undefined;
+  let skipVerdictSearch = false;
   if (outcome) {
     expectedState = outcome.state;
+    expectedStatusState = postedStatusOfOutcome(outcome).state;
     expectedTruncated = outcome.statusDescription;
+    skipVerdictSearch = outcome.incompleteNoFindings === true;
+    if (skipVerdictSearch) expectedState = undefined;
   } else {
     outcome = await resolvePiRecoveryOutcome({
       api: opts.api,
@@ -178,11 +215,17 @@ export async function readPiRecoveryAttribution(opts: {
       ...(opts.reviewRound !== undefined ? { reviewRound: opts.reviewRound } : {}),
       ...(opts.blockingQuestionAuthors ? { blockingQuestionAuthors: opts.blockingQuestionAuthors } : {}),
       ...(opts.trustedSenderLogins ? { trustedSenderLogins: opts.trustedSenderLogins } : {}),
+      botUsername: opts.botUsername,
+      automergeEnabled: opts.automergeEnabled,
+      skipLatches: opts.skipLatches,
       log: opts.log,
     });
     if (outcome) {
       expectedState = outcome.state;
+      expectedStatusState = postedStatusOfOutcome(outcome).state;
       expectedTruncated = outcome.statusDescription;
+      skipVerdictSearch = outcome.incompleteNoFindings === true;
+      if (skipVerdictSearch) expectedState = undefined;
     } else {
       const singleFilePath = await singleFilePathForRecovery(
         opts.api,
@@ -198,27 +241,32 @@ export async function readPiRecoveryAttribution(opts: {
         ...(singleFilePath ? { singleFilePath } : {}),
       });
       expectedState = effective.state;
-      expectedTruncated = piRecoveryTruncatedDescription(effective.reason);
+      expectedStatusState = effective.postedState ?? effective.state;
+      expectedTruncated = piRecoveryTruncatedDescription(effective.postedDescription ?? effective.reason);
+      skipVerdictSearch = effective.incompleteNoFindings === true;
+      if (skipVerdictSearch) expectedState = undefined;
     }
   }
   const attributionRunner = outcome?.runner ?? opts.runner;
-  const verdict = await findPiRecoveryVerdict({
-    api: opts.api,
-    owner: opts.owner,
-    repo: opts.repo,
-    prNumber: opts.prNumber,
-    headSha: opts.headSha,
-    botUsername: opts.botUsername,
-    runner: attributionRunner,
-    expectedState,
-    rowId: opts.rowId,
-  });
+  const verdict = skipVerdictSearch
+    ? undefined
+    : await findPiRecoveryVerdict({
+        api: opts.api,
+        owner: opts.owner,
+        repo: opts.repo,
+        prNumber: opts.prNumber,
+        headSha: opts.headSha,
+        botUsername: opts.botUsername,
+        runner: attributionRunner,
+        expectedState,
+        rowId: opts.rowId,
+      });
   const status = await findPiRecoveryStatus({
     api: opts.api,
     owner: opts.owner,
     repo: opts.repo,
     headSha: opts.headSha,
-    expectedState,
+    expectedState: expectedStatusState,
     expectedReason: expectedTruncated,
     rowId: opts.rowId,
   });

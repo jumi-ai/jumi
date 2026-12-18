@@ -1,12 +1,6 @@
 import { lstat, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import {
-  type AutomergeLabelList,
-  hasAutomergeLabel,
-  isAutomergeLabelAdmitted,
-  isAutomergeOptedIn,
-  resolveAutomergeLabelNames,
-} from "./automerge.ts";
+import { resolveSuggestionHoldOptIn } from "./automerge_label_admission.ts";
 import {
   branchRequiresReviewCheck,
   CI_LOOKUP_FAILED_REASON,
@@ -91,8 +85,6 @@ import {
   isOwnerFileUnreadableError,
   isReviewCarryEnabled,
   isReviewDraftsEnabled,
-  isSuggestionFollowupEnabled,
-  isSuggestionHoldEnabled,
   loadEffectiveBlockingQuestionAuthors,
   partitionReviewExcludedFiles,
   prTouchesRepoSettings,
@@ -107,9 +99,12 @@ import { findPreviousReview, isJumiReviewComment, loadReviewDelta, type ReviewDe
 import {
   assembleReviewComment,
   deriveEffectivePublication,
+  deriveFinalReviewStatus,
+  INCOMPLETE_NO_FINDINGS_REASON,
   needsSingleFilePath,
   type PublishedReviewOutcome,
   prepareReviewComment,
+  suggestionHoldEnabledFor,
 } from "./review_effective.ts";
 import { recordBlockingFindingOutcomes, resolveFindingWriterRunner } from "./review_findings_publish.ts";
 import { collectRecentHistory } from "./review_history.ts";
@@ -178,19 +173,13 @@ import {
   upsertStuckComment,
   upsertStuckText,
 } from "./stuck.ts";
-import {
-  markSuggestionHoldConsumed,
-  readSuggestionHold,
-  suggestionHoldPendingDescription,
-  suggestionHoldSkippedDescription,
-} from "./suggestion_hold.ts";
+import { markSuggestionHoldConsumed, readSuggestionHold } from "./suggestion_hold.ts";
 import type { ReviewJob } from "./types.ts";
 import { errorMessage, isAbortError } from "./util/error.ts";
 import { loginEqualsNonEmpty } from "./util/login.ts";
 import {
   buildCheckTrailer,
   buildFindingsList,
-  countMaintainerQuestionFindings,
   countSuggestionFindings,
   findingFingerprint,
   hasBlockingFindings,
@@ -200,7 +189,6 @@ import {
   keepReviewFindingLines,
   lastNonEmptyLine,
   MAX_SUGGESTION_FINDINGS,
-  maintainerHoldPendingDescription,
   parseCheckLine,
   parseReviewFindings,
   parseReviewOutput,
@@ -946,8 +934,6 @@ const REVIEW_ARTIFACT = "JUMI_REVIEW.md";
 const DEFAULT_MAX_OUTPUT_BYTES = 80_000;
 export const MAX_INCOMPLETE_RETRIES = 2;
 export { INCOMPLETE_REVIEW_STUCK };
-
-const INCOMPLETE_NO_FINDINGS_REASON = "Incomplete review: no findings";
 
 function isPythonBytecodePath(path: string): boolean {
   if (path.split("/").includes("__pycache__")) return true;
@@ -1774,7 +1760,15 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
     const result: ReviewResult = { status: "skipped", reason: INCOMPLETE_NO_FINDINGS_REASON };
     await upsertStuckText(forgeApi, opts.owner, opts.repo, pr.number, opts.botUsername, INCOMPLETE_REVIEW_STUCK);
     const { state, description } = statusForResult(result);
-    await postReviewStatus(forgeApi, opts.owner, opts.repo, opts.expectedHeadSha, state, description, pr.html_url);
+    await postReviewStatus(
+      forgeApi,
+      opts.owner,
+      opts.repo,
+      opts.expectedHeadSha,
+      state,
+      description,
+      opts.reviewRowId != null ? (piStatusTargetUrlForRow(pr.html_url, opts.reviewRowId) ?? pr.html_url) : pr.html_url
+    );
     await logParentDiag(log, "post_review_done", { review: reviewLabel, status: result.status });
     return result;
   }
@@ -2038,78 +2032,78 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
   let holdForcedByLabel = false;
   if (holdSuggestionCount > 0 && holdDeployOn && settingsForHold) {
     try {
-      const prLabels = (pr.labels ?? []) as AutomergeLabelList;
-      const names = resolveAutomergeLabelNames(settingsForHold);
-      const hasNo = hasAutomergeLabel(prLabels, names.noAutomergeLabel);
-      const hasAuto = hasAutomergeLabel(prLabels, names.automergeLabel);
-      if (!hasNo) {
-        if (hasAuto) {
-          const effectiveTrusted = holdTrusted;
-          const closerForLabel = extractWorkingIssueNumber(pr) ?? pr.number;
-          const verdict = await isAutomergeLabelAdmitted({
-            api: forgeApi,
-            owner: opts.owner,
-            repo: opts.repo,
-            prNumber: pr.number,
-            issueNumber: closerForLabel,
-            automergeLabel: names.automergeLabel,
-            botUsername: opts.botUsername,
-            trustedSenderLogins: effectiveTrusted,
-            log,
-          });
-          holdForcedByLabel = verdict.admitted;
-          holdOptedIn = isAutomergeOptedIn(settingsForHold, prLabels, verdict.admitted);
-        } else {
-          holdOptedIn = isAutomergeOptedIn(settingsForHold, prLabels, false);
-        }
-      }
+      const optIn = await resolveSuggestionHoldOptIn({
+        api: forgeApi,
+        owner: opts.owner,
+        repo: opts.repo,
+        prNumber: pr.number,
+        issueNumber: extractWorkingIssueNumber(pr) ?? pr.number,
+        botUsername: opts.botUsername,
+        settings: settingsForHold,
+        labels: pr.labels ?? [],
+        trustedSenderLogins: holdTrusted,
+        log,
+      });
+      holdOptedIn = optIn.optedIn;
+      holdForcedByLabel = optIn.forcedByLabel;
     } catch (err) {
       log(`suggestion hold labels unreadable for ${reviewLabel}: ${errorMessage(err)}`);
     }
   }
-  const holdEnabled =
-    holdSuggestionCount > 0 &&
-    holdOptedIn &&
-    settingsForHold != null &&
-    isSuggestionHoldEnabled(settingsForHold, holdDeployOn, holdForcedByLabel) &&
-    isSuggestionFollowupEnabled(settingsForHold);
+  const holdEnabled = suggestionHoldEnabledFor({
+    holdSuggestionCount,
+    settingsForHold,
+    holdOptedIn,
+    holdForcedByLabel,
+    automergeEnabled: holdDeployOn,
+  });
+  const latchKey = { owner: opts.owner, repo: opts.repo, issueNumber: extractWorkingIssueNumber(pr) ?? pr.number };
+  let suggestionHoldLatch: "absent" | "unconsumed" | "consumed" | "unavailable" = opts.skipLatches
+    ? "consumed"
+    : "absent";
   if (holdEnabled && opts.skipLatches) {
     try {
-      const closer = extractWorkingIssueNumber(pr) ?? pr.number;
-      const latchKey = { owner: opts.owner, repo: opts.repo, issueNumber: closer };
       const hold = await readSuggestionHold(opts.skipLatches, latchKey);
-      if (!hold.consumed) {
-        await markSuggestionHoldConsumed(opts.skipLatches, latchKey, opts.expectedHeadSha, holdSuggestionCount);
-        state = "pending";
-        description = suggestionHoldPendingDescription(holdSuggestionCount);
-        logDiagnostic(log, "review_suggestion_hold", {
-          review: reviewLabel,
-          head: opts.expectedHeadSha,
-          suggestions: holdSuggestionCount,
-        });
-      }
+      suggestionHoldLatch = hold.consumed ? "consumed" : "unconsumed";
     } catch (err) {
       log(`suggestion hold unavailable for ${reviewLabel}: ${errorMessage(err)}`);
+      suggestionHoldLatch = "unavailable";
     }
-  } else if (
-    holdSuggestionCount > 0 &&
-    holdOptedIn &&
-    settingsForHold != null &&
-    holdDeployOn &&
-    !isSuggestionFollowupEnabled(settingsForHold)
-  ) {
-    state = "success";
-    description = suggestionHoldSkippedDescription(holdSuggestionCount, "suggestions disabled");
-  } else if (
-    holdSuggestionCount > 0 &&
-    holdOptedIn &&
-    settingsForHold?.state === "valid" &&
-    holdDeployOn &&
-    settingsForHold.mode !== "full"
-  ) {
-    state = "success";
-    description = suggestionHoldSkippedDescription(holdSuggestionCount, "mode restricted");
   }
+  const computeFinalStatus = (latch: typeof suggestionHoldLatch) =>
+    deriveFinalReviewStatus({
+      effectiveState: effectiveVerdict.state,
+      effectiveDescription: effectiveVerdict.description,
+      comment,
+      parsedIncomplete: parsed.verdict.incomplete,
+      blockingQuestions,
+      publishedSuggestions,
+      maintainerQuestions: derived.publishedMaintainers,
+      maintainerQuestionsHoldEnabled: effectivePolicy.maintainerQuestionsHoldEnabled,
+      hold: {
+        settingsForHold,
+        holdOptedIn,
+        holdForcedByLabel,
+        automergeEnabled: holdDeployOn,
+        suggestionHoldLatch: latch,
+      },
+    });
+  let finalStatus = computeFinalStatus(suggestionHoldLatch);
+  if (finalStatus.suggestionHoldPending && opts.skipLatches) {
+    try {
+      await markSuggestionHoldConsumed(opts.skipLatches, latchKey, opts.expectedHeadSha, holdSuggestionCount);
+      logDiagnostic(log, "review_suggestion_hold", {
+        review: reviewLabel,
+        head: opts.expectedHeadSha,
+        suggestions: holdSuggestionCount,
+      });
+    } catch (err) {
+      log(`suggestion hold unavailable for ${reviewLabel}: ${errorMessage(err)}`);
+      finalStatus = computeFinalStatus("unavailable");
+    }
+  }
+  state = finalStatus.state;
+  description = finalStatus.description;
   // An explicit `suggestions_hold_merge: false` opt-out and a missing latch
   // store keep today's success silently: the follow-up still runs as today.
   // Maintainer hold: an open `❓ maintainer:` on a success review posts
@@ -2122,12 +2116,9 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
   // holds. An explicit `maintainer_questions_hold_merge: false` opts out.
   const holdMaintainerCount =
     !parsed.verdict.incomplete && effectiveVerdict.state === "success" && blockingQuestions === 0
-      ? countMaintainerQuestionFindings(comment, { singleFilePath })
+      ? derived.publishedMaintainers
       : 0;
-  const maintainerHeld = holdMaintainerCount > 0 && effectivePolicy.maintainerQuestionsHoldEnabled;
-  if (maintainerHeld) {
-    state = "pending";
-    description = maintainerHoldPendingDescription(holdMaintainerCount);
+  if (finalStatus.maintainerHeld) {
     logDiagnostic(log, "review_maintainer_hold", {
       review: reviewLabel,
       head: opts.expectedHeadSha,
@@ -2136,13 +2127,31 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
   }
   // A bypassed review that published failure voids the claim: revoke the escalation and handled mark.
   // An accepted claim keeps them only while the maintainer hold actually engaged.
-  const heldCount = maintainerHeld ? holdMaintainerCount : 0;
+  const heldCount = finalStatus.maintainerHeld ? holdMaintainerCount : 0;
   await maybeRevokeRejectedEscalation(opts, extractWorkingIssueNumber(pr) ?? opts.prNumber, heldCount, log);
-  // Carried reviews name their source SHA in the status too, not just the
-  // sticky, so the gate itself shows where the verdict came from.
-  if (state === "success") {
-    const carriedFrom = /Carried forward from\s+`([0-9a-f]{7,40})`/i.exec(comment)?.[1];
-    if (carriedFrom) description = `Carried from ${carriedFrom.slice(0, 12)}`;
+  // Carried reviews name their source SHA in the status too (applied inside
+  // `deriveFinalReviewStatus`), not just the sticky, so the gate itself
+  // shows where the verdict came from.
+  // Saved-outcome replay: the posted status snapshot from the first
+  // publication wins over any live hold evaluation, so recovery never
+  // turns a held or skip-noted status into a plain success. Consume the
+  // one-hold latch if this replay is the first to post the hold.
+  if (
+    opts.savedOutcome &&
+    (opts.savedOutcome.postedState !== undefined || opts.savedOutcome.postedDescription !== undefined)
+  ) {
+    state = opts.savedOutcome.postedState ?? state;
+    description = opts.savedOutcome.postedDescription ?? description;
+    if (opts.savedOutcome.suggestionHoldPending && opts.skipLatches) {
+      try {
+        const hold = await readSuggestionHold(opts.skipLatches, latchKey);
+        if (!hold.consumed) {
+          await markSuggestionHoldConsumed(opts.skipLatches, latchKey, opts.expectedHeadSha, holdSuggestionCount);
+        }
+      } catch (err) {
+        log(`suggestion hold unavailable for ${reviewLabel}: ${errorMessage(err)}`);
+      }
+    }
   }
   if (opts.skipStatus) {
     // Idempotent Pi recovery: the attributable verdict status is already on

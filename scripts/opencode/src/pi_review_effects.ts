@@ -1,6 +1,7 @@
 import type { Check, Comment, PullReview } from "./ports.ts";
 import type { ReviewApi } from "./review.ts";
 import { CHECK_CONTEXT as REVIEW_CHECK_CONTEXT } from "./review.ts";
+import { needsSingleFilePath, prepareReviewComment, singleFilePathFromFiles } from "./review_effective.ts";
 import { errorMessage } from "./util/error.ts";
 
 /** Verdict status context shared with `review.ts` (`CHECK_CONTEXT`). */
@@ -166,7 +167,7 @@ export async function findPiRecoveryStatus(opts: {
   owner: string;
   repo: string;
   headSha: string;
-  expectedState: "success" | "failure" | undefined;
+  expectedState: "success" | "failure" | "pending" | undefined;
   expectedReason: string | undefined;
   rowId: number | string;
 }): Promise<Check | undefined> {
@@ -184,7 +185,10 @@ export async function findPiRecoveryStatus(opts: {
   for (const status of mine) {
     const state = (status.state ?? status.status ?? "") as string;
     if (!state) continue;
-    if (state === "pending") continue;
+    // A pending CI/running status never acknowledges a verdict; a pending
+    // merge-hold status does when it is the expected posted state for this
+    // exact row (row-target attribution below still applies).
+    if (state === "pending" && opts.expectedState !== "pending") continue;
     const description = (status.description ?? "").trim();
     if (description === RUNNING_STATUS_DESCRIPTION) continue;
     const target = (status.target_url ?? "").trim();
@@ -217,19 +221,9 @@ export async function singleFilePathForRecovery(
   prNumber: number,
   markdown: string
 ): Promise<string | undefined> {
-  let needs = false;
-  for (const original of markdown.split(/\r?\n/)) {
-    const line = original.trim().replace(/^(?:[-*]|\d+\.)\s+/, "");
-    if (/^L\d+:\s+\S/.test(line)) {
-      needs = true;
-      break;
-    }
-  }
-  if (!needs) return undefined;
+  if (!needsSingleFilePath(prepareReviewComment(markdown).cleanComment)) return undefined;
   try {
-    const files = await api.getPRFiles(owner, repo, prNumber);
-    const names = [...new Set(files.map((file) => file.filename).filter((name) => typeof name === "string" && name))];
-    if (names.length === 1) return names[0];
+    return singleFilePathFromFiles(markdown, await api.getPRFiles(owner, repo, prNumber));
   } catch {
     /* fail-open: count without the path */
   }

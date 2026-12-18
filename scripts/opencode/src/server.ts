@@ -93,7 +93,7 @@ import { enqueueReviewWithCiGate } from "./review_gate.ts";
 import {
   clearPendingHandover,
   resumePendingHandoffs,
-  savedBlockingQuestionAuthors,
+  savedEffectiveBlockingQuestionAuthors,
 } from "./review_handover_pending.ts";
 import {
   createPgReviewJobStore,
@@ -1227,6 +1227,7 @@ async function handoverFollowUp(
 ): Promise<void> {
   try {
     const current = await store.get(row.id);
+    const savedAuthors = savedEffectiveBlockingQuestionAuthors(current ?? row, config.blockingQuestionAuthors);
     const result = await enqueueFollowUpFromReview({
       store,
       api,
@@ -1235,7 +1236,8 @@ async function handoverFollowUp(
       published,
       markdown: current?.resultMarkdown ?? row.resultMarkdown,
       maxFollowupRounds: config.maxFollowupRounds,
-      blockingQuestionAuthors: savedBlockingQuestionAuthors(current ?? row, config.blockingQuestionAuthors),
+      blockingQuestionAuthors: savedAuthors.blockingQuestionAuthors,
+      blockingQuestionAuthorsEffective: savedAuthors.authoritative,
       logger,
       trust: {
         ...(config.webhookSecret ? { webhookSecret: config.webhookSecret } : {}),

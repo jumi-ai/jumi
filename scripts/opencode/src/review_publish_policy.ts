@@ -9,7 +9,11 @@
  * recovery withholds writes instead of guessing a weaker gate.
  */
 
+import type { AutomergeLabelList } from "./automerge_decision.ts";
+import { resolveSuggestionHoldOptIn } from "./automerge_label_admission.ts";
+import { extractWorkingIssueNumber } from "./gitea_issues.ts";
 import { loadOwnerLoginLists } from "./owner_login_lists.ts";
+import type { Forge } from "./ports.ts";
 import { fallbackPolicyDeployment, type RepoPolicyFileApi, resolveRepoPolicy } from "./repo_policy.ts";
 import {
   effectiveBlockingQuestionAuthors,
@@ -21,7 +25,9 @@ import {
   loadRepoSettings,
   type RepoSettingsLoad,
 } from "./repo_settings.ts";
-import type { EffectiveReviewPolicy } from "./review_effective.ts";
+import type { EffectiveReviewPolicy, ReviewStatusHoldInput } from "./review_effective.ts";
+import type { SkipLatchStore } from "./skip_latches.ts";
+import { readSuggestionHold } from "./suggestion_hold.ts";
 import { errorMessage } from "./util/error.ts";
 import { MAX_SUGGESTION_FINDINGS } from "./verdict.ts";
 
@@ -151,4 +157,79 @@ export async function loadReviewPublishPolicyStrict(input: ReviewPublishPolicyIn
     holdTrusted: input.trustedSenderLogins,
     defaultBranch,
   };
+}
+
+export interface ReviewStatusHoldResolveInput {
+  api: Partial<Pick<Forge, "listIssueTimeline" | "getCollaboratorPermission">>;
+  owner: string;
+  repo: string;
+  prNumber?: number;
+  botUsername?: string;
+  pr?: {
+    labels?: AutomergeLabelList | null;
+    title?: string;
+    body?: string | null;
+    head?: { ref?: string };
+  };
+  policy: ReviewPublishPolicy;
+  automergeEnabled?: boolean;
+  skipLatches?: SkipLatchStore;
+  /** Strict recovery: an unreadable hold latch throws instead of predicting no hold. */
+  strictLatch?: boolean;
+  log?: ((message: string) => void) | undefined;
+}
+
+/**
+ * Snapshot the suggestion-hold decision inputs the publisher reads at
+ * publication time (settings, label opt-in, one-hold latch) so a saved Pi
+ * review outcome carries the exact final status it will post. Shared by
+ * the one-shot pre-save derivation and strict recovery fallback.
+ */
+export async function resolveReviewStatusHold(input: ReviewStatusHoldResolveInput): Promise<ReviewStatusHoldInput> {
+  const log = input.log ?? (() => undefined);
+  const settingsForHold = input.policy.settingsForHold;
+  const automergeEnabled = input.automergeEnabled ?? true;
+  if (!settingsForHold || !automergeEnabled) {
+    return {
+      settingsForHold,
+      holdOptedIn: false,
+      holdForcedByLabel: false,
+      automergeEnabled,
+      suggestionHoldLatch: input.skipLatches ? "consumed" : "absent",
+    };
+  }
+  let holdOptedIn = false;
+  let holdForcedByLabel = false;
+  const workingIssue = input.pr
+    ? extractWorkingIssueNumber({ title: input.pr.title ?? "", body: input.pr.body, head: input.pr.head })
+    : undefined;
+  if (input.prNumber !== undefined && input.botUsername) {
+    const optIn = await resolveSuggestionHoldOptIn({
+      api: input.api,
+      owner: input.owner,
+      repo: input.repo,
+      prNumber: input.prNumber,
+      issueNumber: workingIssue ?? input.prNumber,
+      botUsername: input.botUsername,
+      settings: settingsForHold,
+      labels: input.pr?.labels ?? [],
+      trustedSenderLogins: input.policy.holdTrusted,
+      log,
+    });
+    holdOptedIn = optIn.optedIn;
+    holdForcedByLabel = optIn.forcedByLabel;
+  }
+  let suggestionHoldLatch: ReviewStatusHoldInput["suggestionHoldLatch"] = input.skipLatches ? "consumed" : "absent";
+  if (input.skipLatches && input.prNumber !== undefined) {
+    const latchKey = { owner: input.owner, repo: input.repo, issueNumber: workingIssue ?? input.prNumber };
+    try {
+      const hold = await readSuggestionHold(input.skipLatches, latchKey);
+      suggestionHoldLatch = hold.consumed ? "consumed" : "unconsumed";
+    } catch (err) {
+      if (input.strictLatch) throw err;
+      log(`suggestion hold latch unreadable for ${input.owner}/${input.repo}: ${errorMessage(err)}`);
+      suggestionHoldLatch = "unavailable";
+    }
+  }
+  return { settingsForHold, holdOptedIn, holdForcedByLabel, automergeEnabled, suggestionHoldLatch };
 }
