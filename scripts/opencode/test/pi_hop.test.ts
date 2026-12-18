@@ -243,4 +243,59 @@ describe("pi bounded hop", () => {
     expect(result.status).toBe("failed");
     expect(result.quotaResetAtMs).toBeUndefined();
   });
+
+  test("refused final handoff keeps the prior route's retryable stop or quota result", async () => {
+    const privateCatalog: PiProfileCatalog = {
+      ...catalog(),
+      "pi-public-only": {
+        provider: "opencode",
+        model: "example-public-model",
+        effort: "medium",
+        endpoint: ZEN,
+        fundingPool: "public-pool",
+        payer: "public",
+        credentialRef: "env:EXAMPLE_PUBLIC_KEY",
+        scopes: ["public"],
+      },
+    };
+    const failure = piAdapterProviderFailure(
+      "stream interrupted (provider HTTP 200): Stream ended without finish_reason",
+      true,
+      { providerStatus: 200 }
+    );
+    let failedCalls = 0;
+    const failed = await runPiHop({
+      routes: ["pi-zen-main", "pi-public-only"],
+      catalog: privateCatalog,
+      deploymentAllowlist: ["pi-zen-main", "pi-public-only"],
+      scope: "private",
+      role: "review",
+      lease: leaseOk(),
+      invoke: () => {
+        failedCalls++;
+        return failure;
+      },
+    });
+    expect(failedCalls).toBe(1);
+    expect(failed.status).toBe("failed");
+    expect(failed.route?.name).toBe("pi-zen-main");
+    expect(failed.result).toBe(failure);
+    expect(failed.stamp?.profile).toBe("pi-zen-main");
+    expect(failed.reason).toBe("failed:provider");
+
+    const quotaFailure = piAdapterQuota("limit", { resetting: true, resetAtMs: 1_700_000_000_000 });
+    const quota = await runPiHop({
+      routes: ["pi-zen-main", "pi-public-only"],
+      catalog: privateCatalog,
+      deploymentAllowlist: ["pi-zen-main", "pi-public-only"],
+      scope: "private",
+      role: "review",
+      lease: leaseOk(),
+      invoke: () => quotaFailure,
+    });
+    expect(quota.status).toBe("failed");
+    expect(quota.route?.name).toBe("pi-zen-main");
+    expect(quota.result).toBe(quotaFailure);
+    expect(quota.quotaResetAtMs).toBe(1_700_000_000_000);
+  });
 });
