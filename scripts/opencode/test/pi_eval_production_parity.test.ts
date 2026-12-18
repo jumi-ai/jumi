@@ -1,8 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createAssistantMessageEventStream, createProvider } from "@earendil-works/pi-ai";
+import { EVAL_SPEND_UNMEASURABLE_MARKER } from "../src/eval_harness.ts";
 import {
   parsePiEvalTimeoutMs,
   REVIEW_PI_EVAL_TIMEOUT_MS_DEFAULT,
@@ -10,7 +11,20 @@ import {
   WORKER_PI_EVAL_TIMEOUT_MS_DEFAULT,
 } from "../src/eval_pi_parity.ts";
 import { buildPullRequestBody, wrapJumiPrBody } from "../src/implement.ts";
-import { loadReviewEvalFixture, parseReviewEvalArgs, runReviewEval, runReviewEvalCase } from "../src/review_eval.ts";
+import {
+  evalCaseKey,
+  evaluateGate,
+  normalizeEvalRecords,
+  reviewRecordsToGate,
+  shouldTagAndPromote,
+} from "../src/nightly_release.ts";
+import {
+  loadReviewEvalFixture,
+  parseReviewEvalArgs,
+  type ReviewEvalRecord,
+  runReviewEval,
+  runReviewEvalCase,
+} from "../src/review_eval.ts";
 import {
   loadWorkerEvalFixture,
   parseEvalClosingKeyword,
@@ -67,18 +81,51 @@ async function makeLoopback(
 ): Promise<{ modelRuntime: unknown; model: unknown }> {
   const queue = [...steps];
   const api = {
-    streamSimple(model: never, _context: { messages: Array<{ role: string; content?: unknown }> }) {
+    streamSimple(
+      model: never,
+      _context: { messages: Array<{ role: string; content?: unknown }> },
+      options?: { signal?: AbortSignal }
+    ) {
       const stream = createAssistantMessageEventStream();
       const run = async () => {
-        const delay = opts?.delayMs ?? 0;
-        if (delay > 0) await new Promise((r) => setTimeout(r, delay));
-        const next: ScriptStep | { text: string } = queue.shift() ?? { text: "done" };
+        const next: ScriptStep = queue.shift() ?? { text: "done" };
+        const delay = next.delayMs ?? opts?.delayMs ?? 0;
+        if (delay > 0) {
+          await new Promise<void>((resolve) => {
+            const timer = setTimeout(resolve, delay);
+            options?.signal?.addEventListener(
+              "abort",
+              () => {
+                clearTimeout(timer);
+                resolve();
+              },
+              { once: true }
+            );
+          });
+        }
+        const aborted = options?.signal?.aborted === true;
         const extra =
           "usage" in next && next.usage !== undefined
             ? next.usage === null
               ? {}
               : { usage: next.usage }
             : { usage: { input: 1, output: 1 } };
+        if (aborted) {
+          const msg: Record<string, unknown> = {
+            role: "assistant",
+            content: [{ type: "text", text: "aborted" }],
+            api: (model as { api: string }).api,
+            provider: (model as { provider: string }).provider,
+            model: (model as { id: string }).id,
+            ...extra,
+            stopReason: "aborted",
+            timestamp: Date.now(),
+          };
+          stream.push({ type: "start", partial: msg } as never);
+          stream.push({ type: "done", reason: "aborted", message: msg } as never);
+          stream.end(msg as never);
+          return;
+        }
         if ("text" in next && !("tool" in (next as Record<string, unknown>))) {
           const msg: Record<string, unknown> = {
             role: "assistant",
@@ -129,10 +176,11 @@ async function makeLoopback(
       });
       return stream;
     },
-    stream(model: never, context: never) {
-      return (this as unknown as { streamSimple: (model: never, context: never) => never }).streamSimple(
+    stream(model: never, context: never, options?: { signal?: AbortSignal }) {
+      return (this as unknown as { streamSimple: (m: never, c: never, o?: unknown) => never }).streamSimple(
         model,
-        context
+        context,
+        options
       );
     },
   };
@@ -608,6 +656,449 @@ describe("pi eval stamp rows", () => {
           expect(record.effort).toBe("max");
         }
       );
+    } finally {
+      await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  });
+});
+
+describe("nightly Flash review deadline acceptance", () => {
+  const FINDING = {
+    path: "eligibility.js",
+    line: 2,
+    severity: "bug",
+    title: "Off-by-one: isAdult(18) is false",
+    body: "isAdult(18) returns false, want true: an 18-year-old counts as an adult.",
+  } as const;
+
+  async function withFlashEnv(dir: string, fn: () => Promise<void>): Promise<void> {
+    const catalogPath = join(dir, "profiles.json");
+    await writeFile(catalogPath, flashCatalog(), "utf8");
+    await withEnv(
+      {
+        JUMI_PI_PROFILES_FILE: catalogPath,
+        JUMI_PI_ALLOWED_ROUTES: FLASH_PROFILE,
+        FORGE: "github",
+        OPENCODE_API_KEY: "offline-test-key",
+        OPENCODE_TIMEOUT_MS: undefined,
+      },
+      fn
+    );
+  }
+
+  function reviewRoots(dir: string, label: string) {
+    return {
+      outDir: join(dir, `out-${label}`),
+      workdirRoot: join(dir, `work-${label}`),
+      homeRoot: join(dir, `home-${label}`),
+    };
+  }
+
+  test("300000 ms review deadline lets a simulated 150-second review finish and grade with its limit recorded", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pi-deadline-150s-"));
+    try {
+      await withFlashEnv(dir, async () => {
+        const fixture = await loadReviewEvalFixture("adult-boundary");
+        const realNow = Date.now;
+        let offsetMs = 0;
+        Date.now = () => realNow() + offsetMs;
+        try {
+          const record = await runReviewEvalCase({
+            fixture,
+            half: "defective",
+            runner: { ...LEGACY_RUNNER },
+            trial: 1,
+            workdirRoot: join(dir, "work"),
+            homeRoot: join(dir, "home"),
+            harness: "pi",
+            piRouteName: FLASH_PROFILE,
+            piTimeoutMs: 300_000,
+            piInvoke: async ({ store }) => {
+              offsetMs = 150_000;
+              const added = store.addFinding(FINDING);
+              if (!added.ok) throw new Error(added.error);
+              const verdict = store.setVerdict({ state: "failure", reason: "blocking" });
+              if (!verdict.ok) throw new Error(verdict.error);
+              return { usage: { input: 100, output: 100 }, allowanceUsd: 0.02 };
+            },
+          });
+          expect(record.verdict).toBe("pass");
+          expect(record.reviewState).toBe("failure");
+          expect(record.durationMs).toBeGreaterThanOrEqual(150_000);
+          expect(record.timeoutMs).toBe(300_000);
+          expect(record.timeoutMs).toBeGreaterThan(120_000);
+          expect(record.spendUsd).toBeCloseTo(0.02, 9);
+          expect(record.spendSource).toBe("allowance");
+          expect(record.route).toBe(FLASH_PROFILE);
+          expect(record.effectiveModel).toBe("deepseek-v4.1-flash");
+          expect(record.effort).toBe("max");
+        } finally {
+          Date.now = realNow;
+        }
+      });
+    } finally {
+      await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  });
+
+  test("expiry with complete allowance is inconclusive, counts allowance once, and holds promotion", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pi-expiry-complete-"));
+    try {
+      await withFlashEnv(dir, async () => {
+        const fixture = await loadReviewEvalFixture("adult-boundary");
+        const spendFile = join(dir, "spend.txt");
+        let factoryCalls = 0;
+        const records = await runReviewEval({
+          fixtures: [fixture],
+          halves: ["defective"],
+          runners: [{ ...LEGACY_RUNNER }],
+          trials: 3,
+          ...reviewRoots(dir, "complete"),
+          harnesses: ["pi"],
+          piRouteName: FLASH_PROFILE,
+          piTimeoutMs: 400,
+          budgetUsd: 1,
+          spendFile,
+          piSessionDepsFor: async () => {
+            factoryCalls += 1;
+            if (factoryCalls <= 2) {
+              return makeLoopback([
+                {
+                  tool: "jumi_add_finding",
+                  args: FINDING,
+                  usage: { input: 100, output: 100, opencode: { allowance: 0.02 } },
+                },
+                {
+                  tool: "jumi_set_verdict",
+                  args: { state: "failure", reason: "blocking" },
+                  usage: { input: 100, output: 100, opencode: { allowance: 0.02 } },
+                },
+                { text: "done", usage: { input: 100, output: 100, opencode: { allowance: 0 } } },
+              ]);
+            }
+            return makeLoopback([
+              {
+                text: "slow",
+                usage: { input: 100, output: 100, opencode: { allowance: 0.05 } },
+                delayMs: 1200,
+              },
+            ]);
+          },
+        });
+        expect(records).toHaveLength(3);
+        expect(factoryCalls).toBe(3);
+        expect(records[0]?.verdict).toBe("pass");
+        expect(records[1]?.verdict).toBe("pass");
+        expect(records[2]?.verdict).toBe("inconclusive");
+        expect(records[2]?.timeoutMs).toBe(400);
+        expect(records[2]?.outcome).toBe("provider-failure");
+        expect(records[0]?.spendUsd).toBeCloseTo(0.04, 9);
+        expect(records[0]?.spendSource).toBe("allowance");
+        expect(records[2]?.spendUsd).toBeCloseTo(0.05, 9);
+        expect(records[2]?.spendSource).toBe("allowance");
+        expect(Number((await readFile(spendFile, "utf8")).trim())).toBeCloseTo(0.13, 9);
+        const gate = evaluateGate(reviewRecordsToGate(records), [evalCaseKey("review", fixture.name, "defective")], {
+          workerExit: 0,
+          reviewExit: 0,
+        });
+        expect(gate.outcome).toBe("inconclusive");
+        expect(gate.reasonCategory).toBe("inconclusive-record");
+        expect(shouldTagAndPromote(gate.outcome)).toBe(false);
+      });
+    } finally {
+      await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  });
+
+  test("expiry with missing allowance on the last trial exits nonzero and holds promotion as eval-execution", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pi-expiry-missing-"));
+    try {
+      await withFlashEnv(dir, async () => {
+        const fixture = await loadReviewEvalFixture("adult-boundary");
+        const spendFile = join(dir, "spend.txt");
+        const roots = reviewRoots(dir, "missing");
+        let factoryCalls = 0;
+        let failure: unknown;
+        try {
+          await runReviewEval({
+            fixtures: [fixture],
+            halves: ["defective"],
+            runners: [{ ...LEGACY_RUNNER }],
+            trials: 3,
+            ...roots,
+            harnesses: ["pi"],
+            piRouteName: FLASH_PROFILE,
+            piTimeoutMs: 400,
+            budgetUsd: 1,
+            spendFile,
+            piSessionDepsFor: async () => {
+              factoryCalls += 1;
+              if (factoryCalls <= 2) {
+                return makeLoopback([
+                  {
+                    tool: "jumi_add_finding",
+                    args: FINDING,
+                    usage: { input: 100, output: 100, opencode: { allowance: 0.02 } },
+                  },
+                  {
+                    tool: "jumi_set_verdict",
+                    args: { state: "failure", reason: "blocking" },
+                    usage: { input: 100, output: 100, opencode: { allowance: 0.02 } },
+                  },
+                  { text: "done", usage: { input: 100, output: 100, opencode: { allowance: 0 } } },
+                ]);
+              }
+              return makeLoopback([{ text: "slow", usage: null, delayMs: 1200 }]);
+            },
+          });
+        } catch (err) {
+          failure = err;
+        }
+        expect(String(failure)).toMatch(/unmeasurable/);
+        expect(factoryCalls).toBe(3);
+        const rows = (await readFile(join(roots.outDir, "results.jsonl"), "utf8"))
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line) as ReviewEvalRecord);
+        expect(rows).toHaveLength(3);
+        expect(rows[0]?.verdict).toBe("pass");
+        expect(rows[1]?.verdict).toBe("pass");
+        expect(rows[2]?.verdict).toBe("inconclusive");
+        expect(rows[2]?.timeoutMs).toBe(400);
+        expect(rows[2]?.spendUsd).toBeNull();
+        expect(rows[2]?.spendSource).toBe("unknown");
+        expect((await readFile(spendFile, "utf8")).trim()).toBe(EVAL_SPEND_UNMEASURABLE_MARKER);
+        const gate = evaluateGate(reviewRecordsToGate(rows), [evalCaseKey("review", fixture.name, "defective")], {
+          workerExit: 0,
+          reviewExit: 1,
+        });
+        expect(gate.outcome).toBe("inconclusive");
+        expect(gate.reasonCategory).toBe("eval-execution");
+        expect(shouldTagAndPromote(gate.outcome)).toBe(false);
+      });
+    } finally {
+      await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  });
+
+  test("partial allowance preserves the attempted row, persists the marker, and skips remaining trials", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pi-partial-allowance-"));
+    try {
+      await withFlashEnv(dir, async () => {
+        const fixture = await loadReviewEvalFixture("adult-boundary");
+        const spendFile = join(dir, "spend.txt");
+        const roots = reviewRoots(dir, "partial");
+        let factoryCalls = 0;
+        let failure: unknown;
+        try {
+          await runReviewEval({
+            fixtures: [fixture],
+            halves: ["defective"],
+            runners: [{ ...LEGACY_RUNNER }],
+            trials: 3,
+            ...roots,
+            harnesses: ["pi"],
+            piRouteName: FLASH_PROFILE,
+            piTimeoutMs: 5_000,
+            budgetUsd: 1,
+            spendFile,
+            piSessionDepsFor: async () => {
+              factoryCalls += 1;
+              if (factoryCalls === 1) {
+                return makeLoopback([
+                  {
+                    tool: "jumi_add_finding",
+                    args: FINDING,
+                    usage: { input: 100, output: 100, opencode: { allowance: 0.02 } },
+                  },
+                  {
+                    tool: "jumi_set_verdict",
+                    args: { state: "failure", reason: "blocking" },
+                    usage: { input: 100, output: 100, opencode: { allowance: 0.02 } },
+                  },
+                  { text: "done", usage: { input: 100, output: 100, opencode: { allowance: 0 } } },
+                ]);
+              }
+              return makeLoopback([
+                {
+                  tool: "jumi_add_finding",
+                  args: FINDING,
+                  usage: { input: 100, output: 100, opencode: { allowance: 0.02 } },
+                },
+                {
+                  tool: "jumi_set_verdict",
+                  args: { state: "failure", reason: "blocking" },
+                  usage: { input: 100, output: 100 },
+                },
+                { text: "done", usage: { input: 100, output: 100 } },
+              ]);
+            },
+          });
+        } catch (err) {
+          failure = err;
+        }
+        expect(String(failure)).toMatch(/unmeasurable/);
+        expect(factoryCalls).toBe(2);
+        const rows = (await readFile(join(roots.outDir, "results.jsonl"), "utf8"))
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line) as ReviewEvalRecord);
+        expect(rows).toHaveLength(3);
+        expect(rows[1]?.verdict).toBe("pass");
+        expect(rows[1]?.spendUsd).toBeNull();
+        expect(rows[1]?.spendSource).toBe("unknown");
+        expect(rows[2]?.verdict).toBe("inconclusive");
+        expect(rows[2]?.inconclusiveReason).toBe("budget-unmeasurable");
+        expect(rows[2]?.spendUsd).toBeNull();
+        expect(rows[2]?.spendSource).toBe("unknown");
+        expect((await readFile(spendFile, "utf8")).trim()).toBe(EVAL_SPEND_UNMEASURABLE_MARKER);
+      });
+    } finally {
+      await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  });
+
+  test("two graded passes and one graded failure pass a case with complete evidence; two failures block promotion", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pi-graded-two-of-three-"));
+    try {
+      await withFlashEnv(dir, async () => {
+        const fixture = await loadReviewEvalFixture("adult-boundary");
+        async function grade(verdicts: Array<"pass" | "fail">, label: string): Promise<ReviewEvalRecord[]> {
+          let trialIndex = 0;
+          return runReviewEval({
+            fixtures: [fixture],
+            halves: ["defective"],
+            runners: [{ ...LEGACY_RUNNER }],
+            trials: 3,
+            ...reviewRoots(dir, label),
+            harnesses: ["pi"],
+            piRouteName: FLASH_PROFILE,
+            piInvokeForRoute:
+              () =>
+              async ({ store }) => {
+                const expected = verdicts[trialIndex++] ?? "fail";
+                if (expected === "pass") {
+                  const added = store.addFinding(FINDING);
+                  if (!added.ok) throw new Error(added.error);
+                  const verdict = store.setVerdict({ state: "failure", reason: "blocking" });
+                  if (!verdict.ok) throw new Error(verdict.error);
+                } else {
+                  const verdict = store.setVerdict({ state: "success", reason: "clean" });
+                  if (!verdict.ok) throw new Error(verdict.error);
+                }
+                return { usage: { input: 100, output: 100 }, allowanceUsd: 0.02 };
+              },
+          });
+        }
+        const expected = [evalCaseKey("review", fixture.name, "defective")];
+        const twoPasses = await grade(["pass", "pass", "fail"], "two-passes");
+        expect(twoPasses.map((record) => record.verdict)).toEqual(["pass", "pass", "fail"]);
+        const twoPassGate = normalizeEvalRecords([], twoPasses);
+        expect(
+          twoPassGate.every(
+            (record) =>
+              record.route === FLASH_PROFILE &&
+              record.model === "deepseek-v4.1-flash" &&
+              record.effort === "max" &&
+              record.spendUsd === 0.02 &&
+              record.spendSource === "allowance"
+          )
+        ).toBe(true);
+        const passing = evaluateGate(twoPassGate, expected, { workerExit: 0, reviewExit: 0 });
+        expect(passing.outcome).toBe("pass");
+        expect(passing.reasonCategory).toBe("all-pass");
+        expect(passing.cases).toEqual([
+          { caseKey: "review/adult-boundary/defective", passes: 2, total: 3, passed: true },
+        ]);
+        expect(shouldTagAndPromote(passing.outcome)).toBe(true);
+
+        const twoFailures = await grade(["pass", "fail", "fail"], "two-failures");
+        expect(twoFailures.map((record) => record.verdict)).toEqual(["pass", "fail", "fail"]);
+        const failing = evaluateGate(normalizeEvalRecords([], twoFailures), expected, {
+          workerExit: 0,
+          reviewExit: 0,
+        });
+        expect(failing.outcome).toBe("fail");
+        expect(failing.reasonCategory).toBe("case-failed");
+        expect(shouldTagAndPromote(failing.outcome)).toBe(false);
+      });
+    } finally {
+      await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  });
+
+  test("route lookup, spend-state read, and spend write failures stop before further review calls", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pi-review-failfast-"));
+    try {
+      await withFlashEnv(dir, async () => {
+        const fixture = await loadReviewEvalFixture("adult-boundary");
+        let factoryCalls = 0;
+        const fakeInvoke =
+          () =>
+          async ({ store }: { store: { setVerdict: (v: unknown) => { ok: boolean; error?: string } } }) => {
+            const verdict = store.setVerdict({ state: "success", reason: "clean" });
+            if (!verdict.ok) throw new Error(verdict.error);
+            return { usage: { input: 100, output: 100 }, allowanceUsd: 0.02 };
+          };
+        await expect(
+          runReviewEval({
+            fixtures: [fixture],
+            halves: ["defective"],
+            runners: [{ ...LEGACY_RUNNER }],
+            trials: 2,
+            ...reviewRoots(dir, "route"),
+            harnesses: ["pi"],
+            piRouteName: "pi-missing-profile",
+            piInvokeForRoute: () => {
+              factoryCalls += 1;
+              return fakeInvoke() as never;
+            },
+          })
+        ).rejects.toThrow(/Unknown Pi profile/);
+        expect(factoryCalls).toBe(0);
+
+        const badSpend = join(dir, "bad-spend.txt");
+        await writeFile(badSpend, "garbage\n", "utf8");
+        await expect(
+          runReviewEval({
+            fixtures: [fixture],
+            halves: ["defective"],
+            runners: [{ ...LEGACY_RUNNER }],
+            trials: 2,
+            ...reviewRoots(dir, "spend-read"),
+            harnesses: ["pi"],
+            piRouteName: FLASH_PROFILE,
+            budgetUsd: 1,
+            spendFile: badSpend,
+            piInvokeForRoute: () => {
+              factoryCalls += 1;
+              return fakeInvoke() as never;
+            },
+          })
+        ).rejects.toThrow(/invalid/);
+        expect(factoryCalls).toBe(0);
+
+        const writeSpend = join(dir, "spend-write-link.txt");
+        await symlink("/proc/jumi-eval-nonexistent-spend.txt", writeSpend);
+        await expect(
+          runReviewEval({
+            fixtures: [fixture],
+            halves: ["defective"],
+            runners: [{ ...LEGACY_RUNNER }],
+            trials: 2,
+            ...reviewRoots(dir, "spend-write"),
+            harnesses: ["pi"],
+            piRouteName: FLASH_PROFILE,
+            budgetUsd: 1,
+            spendFile: writeSpend,
+            piInvokeForRoute: () => {
+              factoryCalls += 1;
+              return fakeInvoke() as never;
+            },
+          })
+        ).rejects.toThrow();
+        expect(factoryCalls).toBe(1);
+      });
     } finally {
       await rm(dir, { recursive: true, force: true }).catch(() => undefined);
     }

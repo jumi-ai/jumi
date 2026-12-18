@@ -23,7 +23,7 @@ import {
   resolveClaudeApiKey,
 } from "./claude_credentials.ts";
 import { claudeTracingEnv, claudeTracingPluginDir } from "./claude_tracing.ts";
-import { ClaudeStreamParser } from "./claude_usage.ts";
+import { type ClaudeHookNoVerdict, ClaudeStreamParser } from "./claude_usage.ts";
 import { observeEngineRun } from "./control_metrics.ts";
 import { EngineFailedError, type EngineResult, type EngineRunOptions, redactEngineText } from "./engine.ts";
 import {
@@ -41,6 +41,7 @@ import { stageBaseSkillsForClaude } from "./review_base.ts";
 import { claudeMcpArgs, REVIEW_MCP_SERVER_NAME, REVIEW_MCP_TOOL_NAMES } from "./review_mcp.ts";
 import {
   assertReviewRunnerSandboxable,
+  CLAUDE_REVIEW_SHELL_PLUGIN_NAME,
   ensureSandboxedShellHome,
   makeReviewHarnessTempRoot,
   resolveReviewSpawnSandbox,
@@ -490,6 +491,32 @@ export async function claudeReviewBasePrompt(dir: string): Promise<string | unde
   );
 }
 
+/**
+ * The review sandbox is a `PreToolUse` plugin hook: if it times out or
+ * cannot run, the pinned binary continues without its verdict and Bash
+ * runs unwrapped, yet still exits 0. On 2.1.348 that continuation emits
+ * no stderr warning in stream-json mode (captured by
+ * `claude_flag_probe.ts`); the signal it does emit is the
+ * `hook_no_verdict` informational event the parser surfaces. Scoped to
+ * the sandbox plugin's own `PreToolUse` verdicts: a tracing hook failure
+ * stays fail-open, and worker spawns never consult this helper.
+ */
+export function inspectClaudeReviewSandboxHookFailure(events: readonly ClaudeHookNoVerdict[]): string | undefined {
+  const failure = events.find(
+    (event) =>
+      event.hookEvent === "PreToolUse" &&
+      (event.pluginId === CLAUDE_REVIEW_SHELL_PLUGIN_NAME ||
+        event.pluginId?.startsWith(`${CLAUDE_REVIEW_SHELL_PLUGIN_NAME}@`))
+  );
+  if (!failure) return undefined;
+  const how = failure.timedOut ? "timed out" : "gave no verdict";
+  const detail = failure.content ? `: ${failure.content}` : "";
+  return (
+    `claude spawn refused as infra: the ${CLAUDE_REVIEW_SHELL_PLUGIN_NAME} PreToolUse sandbox hook ${how}, ` +
+    `so review tools ran without Landlock wrapping${detail}`
+  );
+}
+
 export function inspectClaudeUsageLimit(text: string | null | undefined): QuotaClass | undefined {
   if (!text || !CLAUDE_USAGE_LIMIT_RE.test(text)) return undefined;
   return "resetting";
@@ -685,6 +712,7 @@ export async function runClaude(opts: EngineRunOptions): Promise<EngineResult> {
     const cleanStderr = stripClaudeConfigWarning(stderr);
     const combined = [cleanStderr, stdout].filter(Boolean).join("\n");
     const durationMs = Date.now() - startedAtMs;
+    const sandboxHookFailure = isReview ? inspectClaudeReviewSandboxHookFailure(parser.hookNoVerdicts()) : undefined;
     const credit = !timedOut ? inspectClaudeCreditExhaustion(combined) : undefined;
     const quota = !credit && !timedOut ? inspectClaudeUsageLimit(combined) : undefined;
     const auth = !quota && !credit && !timedOut && exitCode !== 143 && looksLikeProviderAuthDeath(combined);
@@ -733,6 +761,21 @@ export async function runClaude(opts: EngineRunOptions): Promise<EngineResult> {
         stdout,
         message: engineExitMessage("claude", exitCode, combined),
         infra: false,
+        durationMs,
+      });
+    }
+
+    // A failed review sandbox hook is an infra failure, never an `ok`:
+    // the run's tools already executed unwrapped, so nothing it produced
+    // may publish as a sandboxed review. The infra ladder requeues it.
+    if (sandboxHookFailure) {
+      if (stderr) log(`[claude stderr] ${stderr}`);
+      return observeEngineRun(opts, {
+        status: "exit",
+        exitCode,
+        stdout,
+        message: redact(sandboxHookFailure),
+        infra: true,
         durationMs,
       });
     }

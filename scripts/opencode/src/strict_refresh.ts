@@ -1,23 +1,22 @@
 import { parseJumiReviewSuccessFinish } from "./ci_webhook.ts";
-import {
-  extractWorkingIssueNumber,
-  type IssueApi,
-  isAssignedForeignPR,
-  isEligibleWorkerPR,
-  isInScopeJumiPR,
-} from "./gitea_issues.ts";
-import type { BranchProtection, Check, Pull } from "./ports.ts";
+import { extractWorkingIssueNumber, type IssueApi, isInScopeJumiPR } from "./gitea_issues.ts";
+import type { Pull } from "./ports.ts";
 import type { StrictFollowUpLedger, StrictPendingFollowUp, StrictReviewGreen } from "./strict_refresh_ancestry.ts";
 import {
   checkRecheckLiveBehind,
-  filterPushReadyByLiveAncestry,
+  hasGithubLiveBehindCapability,
   isReviewReadyForStrictRefresh,
   isStrictRefreshBehind,
   readStrictReviewGreen,
-  requireGithubBehindForReviewGreen,
-  settleAdmittedLiveTip,
   strictPendingFollowUpChecker,
 } from "./strict_refresh_ancestry.ts";
+import {
+  deferKeptAdmitNext,
+  finishStrictTickDrainJobs,
+  recordStrictDeferral,
+  type StrictRefreshTickDrainResult,
+  strictRefreshPendingFromJob,
+} from "./strict_refresh_deferral.ts";
 import {
   isGiteaStrictForge,
   keepGiteaBehind,
@@ -26,80 +25,52 @@ import {
   resolveStrictPolicyWithFallback,
   withGiteaArmed,
 } from "./strict_refresh_gitea.ts";
+import { scheduleStrictRetry } from "./strict_refresh_obligation.ts";
 import {
   compareStrictRefreshOrder,
   isStrictRefreshBlocked,
   isStrictRefreshTerminalEvidence,
   STRICT_REFRESH_MAX_LAPS,
   STRICT_REFRESH_SLOT_TIMEOUT_MS,
-  type StrictRefreshPendingJob,
+  type StrictRefreshSlot,
   type StrictRefreshSlotStore,
 } from "./strict_refresh_queue.ts";
 import { effectiveReviewLast } from "./strict_refresh_review_last.ts";
+import {
+  collectReadyStrictCandidates,
+  isStrictRefreshCandidate,
+  isStrictRefreshLeftToAuthor,
+  isTerminallyStrictBlocked,
+  resolveStrictPolicy,
+  type StrictBranchApi,
+  type StrictPolicy,
+  type StrictRefreshPolicy,
+  strictHolderPull,
+  strictPolicyForBranch,
+} from "./strict_refresh_selection.ts";
 
-export type { StrictFollowUpLedger, StrictPendingFollowUp, StrictReviewGreen };
-export { isReviewReadyForStrictRefresh, isStrictRefreshBehind, readStrictReviewGreen, strictPendingFollowUpChecker };
+export type {
+  StrictBranchApi,
+  StrictFollowUpLedger,
+  StrictPendingFollowUp,
+  StrictPolicy,
+  StrictRefreshPolicy,
+  StrictReviewGreen,
+};
+export {
+  isReviewReadyForStrictRefresh,
+  isStrictRefreshBehind,
+  isStrictRefreshCandidate,
+  isStrictRefreshLeftToAuthor,
+  readStrictReviewGreen,
+  recordStrictDeferral,
+  resolveStrictPolicy,
+  strictPendingFollowUpChecker,
+};
 
 import type { GiteaPushPayload, IssueJob } from "./types.ts";
 import { errorMessage } from "./util/error.ts";
-import { assertRepositoryPolicy, type WebhookPolicy } from "./webhook.ts";
-
-export type StrictPolicy = "strict" | "off" | "unknown";
-
-export type StrictBranchApi = Pick<IssueApi, "getBranch">;
-
-export async function resolveStrictPolicy(
-  api: Partial<StrictBranchApi> | undefined,
-  owner: string,
-  repo: string,
-  branch: string,
-  log?: (message: string) => void
-): Promise<StrictPolicy> {
-  const getBranch = (api as StrictBranchApi | undefined)?.getBranch;
-  if (typeof getBranch !== "function" || !branch.trim()) return "unknown";
-  let fetched: BranchProtection;
-  try {
-    fetched = await (getBranch as (o: string, r: string, b: string) => Promise<BranchProtection>).call(
-      api,
-      owner,
-      repo,
-      branch
-    );
-  } catch (err) {
-    log?.(`strict policy unreadable for ${owner}/${repo}@${branch}: ${errorMessage(err)}`);
-    return "unknown";
-  }
-  if (fetched?.strict === true) return "strict";
-  if (fetched?.strict === false) return "off";
-  return "unknown";
-}
-
-export function isStrictRefreshCandidate(
-  pr: Pull,
-  owner: string,
-  repo: string,
-  botUsername: string,
-  policy?: { botUsername: string; isPickedUp?: (issue: { assignee?: unknown; assignees?: unknown }) => boolean }
-): boolean {
-  if (!pr || typeof pr !== "object") return false;
-  if (pr.state !== "open" || pr.merged) return false;
-  if (pr.draft === true) return false;
-  if (!pr.head?.repo || pr.head.repo.full_name.toLowerCase() !== `${owner}/${repo}`.toLowerCase()) return false;
-  if (pr.autoMergeEnabled !== true) return false;
-  if (!isEligibleWorkerPR(pr, owner, repo)) return false;
-  if (isInScopeJumiPR(pr, owner, repo, botUsername)) return true;
-  try {
-    if (isAssignedForeignPR(pr, owner, repo, botUsername, policy as never)) return true;
-  } catch {
-    return false;
-  }
-  return false;
-}
-
-export type StrictRefreshPolicy = WebhookPolicy & {
-  botUsername: string;
-  ignoreConflictsLabel?: string;
-};
+import { assertRepositoryPolicy } from "./webhook.ts";
 
 export type StrictRefreshApi = Pick<IssueApi, "listOpenPulls" | "getIssue"> &
   Partial<
@@ -120,205 +91,6 @@ export type StrictRefreshApi = Pick<IssueApi, "listOpenPulls" | "getIssue"> &
     getBranchHeadSha?: (owner: string, repo: string, branch: string) => Promise<string>;
   }>;
 
-type StrictMergeApi = Partial<Pick<IssueApi, "getPR" | "getBranch" | "listCommitStatuses" | "listCheckRuns">>;
-
-/** Suffix-tolerant required-context match (mirrors the CI gate's matcher). */
-function strictRequiredMatches(checkContext: string | undefined, required: string): boolean {
-  if (!checkContext) return false;
-  if (checkContext === required) return true;
-  if (checkContext.endsWith(` / ${required}`)) return true;
-  if (required.endsWith(` / ${checkContext}`)) return true;
-  if (checkContext.includes(` / ${required} (`)) return true;
-  if (required.includes(` / ${checkContext} (`)) return true;
-  return false;
-}
-
-/**
- * Terminal blocker for admission: a conflict (`mergeable === false` or
- * `dirty`) or a `blocked` head with a failed/errored required check. A
- * `blocked` head whose required checks are pending, missing, or unreadable
- * is not terminal: the holder keeps the slot and a pending candidate waits.
- * Callers pass the base branch's requiredContexts read for the strict gate,
- * so this adds no getBranch call.
- */
-async function isTerminallyStrictBlocked(opts: {
-  api: StrictMergeApi;
-  owner: string;
-  repo: string;
-  pr: Pull;
-  requiredContexts?: string[];
-  log?: (message: string) => void;
-}): Promise<boolean> {
-  const pr = opts.pr;
-  if (!pr || typeof pr !== "object") return false;
-  if (pr.mergeable === false) return true;
-  const state = typeof pr.mergeableState === "string" ? pr.mergeableState.toLowerCase() : "";
-  if (state === "dirty") return true;
-  if (state !== "blocked") return false;
-  const contexts = (opts.requiredContexts ?? []).filter((c) => typeof c === "string" && c.length > 0);
-  if (contexts.length === 0) return false;
-  const checks: Check[] = [];
-  const listStatuses = opts.api?.listCommitStatuses;
-  if (typeof listStatuses === "function") {
-    try {
-      checks.push(...(await listStatuses.call(opts.api, opts.owner, opts.repo, pr.head.sha)));
-    } catch (err) {
-      opts.log?.(`strict refresh status lookup failed for #${pr.number}: ${errorMessage(err)}`);
-    }
-  }
-  const listRuns = opts.api?.listCheckRuns;
-  if (typeof listRuns === "function") {
-    try {
-      checks.push(...(await listRuns.call(opts.api, opts.owner, opts.repo, pr.head.sha)));
-    } catch (err) {
-      opts.log?.(`strict refresh check lookup failed for #${pr.number}: ${errorMessage(err)}`);
-    }
-  }
-  for (const required of contexts) {
-    const match =
-      checks.find((check) => check?.context === required) ??
-      checks.find((check) => strictRequiredMatches(check?.context, required));
-    const matchState = String(match?.state ?? match?.status ?? "").toLowerCase();
-    if (matchState === "failure" || matchState === "error") return true;
-  }
-  return false;
-}
-
-/**
- * Fresh holder read for admission. GitHub's open-pull list carries no merge
- * state, so the holder is re-read with getPR (Gitea's list already maps
- * mergeable and skips the extra call). Unreadable falls back to the listed
- * pull, which keeps the slot.
- */
-async function strictHolderPull(opts: {
-  api: StrictMergeApi;
-  owner: string;
-  repo: string;
-  pulls: Pull[];
-  prNumber: number;
-  gitea: boolean;
-  log?: (message: string) => void;
-}): Promise<Pull | undefined> {
-  const listed = opts.pulls.find((pr) => pr?.number === opts.prNumber);
-  if (!listed) return undefined;
-  const getPR = opts.api?.getPR;
-  if (opts.gitea || typeof getPR !== "function") return listed;
-  try {
-    const got = await getPR.call(opts.api, opts.owner, opts.repo, opts.prNumber);
-    if (got && typeof got === "object" && got.number === opts.prNumber) return got;
-    return listed;
-  } catch (err) {
-    opts.log?.(`strict refresh holder #${opts.prNumber} unreadable; keeping listed state: ${errorMessage(err)}`);
-    return listed;
-  }
-}
-
-async function strictIgnoreLabel(
-  // `getRepo` stays optional here; a settings read without it throws inside
-  // `resolveRepoPolicy` and falls back to the deployment label below.
-  api: Partial<Pick<IssueApi, "getRepo" | "getRepoFile">>,
-  owner: string,
-  repo: string,
-  defaultBranch: string,
-  deploymentLabel: string | undefined,
-  _log?: (message: string) => void
-): Promise<string> {
-  const { normalizeIgnoreConflictsLabel } = await import("./ignore_conflicts.ts");
-  let label = normalizeIgnoreConflictsLabel(deploymentLabel);
-  try {
-    const { fallbackPolicyDeployment, resolveRepoPolicy } = await import("./repo_policy.ts");
-    const { isOwnerFileUnreadableError } = await import("./repo_settings.ts");
-    if (typeof (api as { getRepoFile?: unknown }).getRepoFile === "function" && defaultBranch.trim()) {
-      const repoPolicy = await resolveRepoPolicy(
-        // A read without `getRepo` throws inside and falls back to the
-        // deployment label via the catch below.
-        { api: api as never, owner, repo, ref: defaultBranch },
-        fallbackPolicyDeployment({ ignoreConflictsLabel: deploymentLabel }),
-        { onUnreadable: "fallback" }
-      ).catch((err: unknown) => {
-        // Owner-file lookup error (forge error resolving/reading
-        // `<owner>/jumi-config`, not a 404) fails closed: rethrow so the
-        // caller treats the PR as left to the author instead of proceeding
-        // with the deployment label that drops owner narrowing.
-        if (isOwnerFileUnreadableError(err)) throw err;
-        return undefined;
-      });
-      if (repoPolicy !== undefined) {
-        // A deny load (owner-named invalid, status unreadable) also fails
-        // closed: the deployment label would drop a custom owner label.
-        if (
-          repoPolicy.status === "unreadable" &&
-          repoPolicy.load.state === "invalid" &&
-          repoPolicy.load.error.includes("owner file")
-        ) {
-          const { ownerUnreadableError } = await import("./repo_settings.ts");
-          throw ownerUnreadableError(repoPolicy.load.error);
-        }
-        label = repoPolicy.ignoreConflictsLabel;
-      }
-    }
-  } catch (err) {
-    const { isOwnerFileUnreadableError } = await import("./repo_settings.ts");
-    // Owner-file lookup error fails closed upstream (left to author);
-    // any other read error fails open to the deployment value.
-    if (isOwnerFileUnreadableError(err)) throw err;
-    // Fail-open to the deployment value.
-  }
-  return label;
-}
-
-/**
- * Ignore-conflicts guard for strict refresh. A labeled (or author-listed)
- * PR that Jumi has not committed to stays left to the author: no
- * default-branch merge from this path. Mirrors the conflict and
- * shared-waiter paths. Settings-unreadable fails closed (treated as left).
- */
-export async function isStrictRefreshLeftToAuthor(
-  // `getRepo` stays optional here because refresh callers thread broad forge
-  // slices; a settings read without it still fails closed at runtime
-  // (`loadRepoSettings` throws, and a throw resolves to left-to-author).
-  api: Partial<Pick<IssueApi, "getRepo" | "listPullCommits" | "getRepoFile">> | undefined,
-  owner: string,
-  repo: string,
-  pr: Pull,
-  opts: { botUsername: string; ignoreConflictsLabel?: string; defaultBranch?: string },
-  log?: (message: string) => void
-): Promise<boolean> {
-  const { hasIgnoreConflictsLabel, isIgnoreConflictsAuthor, isLeftToAuthor, loadIgnoreConflictsAuthors } = await import(
-    "./ignore_conflicts.ts"
-  );
-  const defaultBranch = typeof opts.defaultBranch === "string" ? opts.defaultBranch : "";
-  const authors = await loadIgnoreConflictsAuthors(api as never, owner, repo, defaultBranch || undefined, log).catch(
-    () => undefined
-  );
-  if (authors === undefined) return true;
-  let label: string;
-  try {
-    label = await strictIgnoreLabel(api ?? {}, owner, repo, defaultBranch, opts.ignoreConflictsLabel, log);
-  } catch {
-    // Owner-file lookup error fails closed (treated as left) so a 500/429
-    // on `<owner>/jumi-config` never refreshes past an owner-narrowed label.
-    return true;
-  }
-  const labeled = hasIgnoreConflictsLabel(pr, label);
-  const viaAuthor = !labeled && isIgnoreConflictsAuthor(pr.user?.login, authors);
-  if (!labeled && !viaAuthor) return false;
-  return isLeftToAuthor(
-    api as never,
-    owner,
-    repo,
-    pr,
-    {
-      botUsername: opts.botUsername,
-      ignoreConflictsLabel: label,
-      ignoreConflictsAuthors: authors,
-      prAuthor: pr.user?.login,
-      defaultBranch: defaultBranch || undefined,
-    },
-    log
-  );
-}
-
 function pushBranchName(ref: string): string | undefined {
   if (!ref.startsWith("refs/heads/")) return undefined;
   const name = ref.slice("refs/heads/".length);
@@ -328,191 +100,6 @@ function pushBranchName(ref: string): string | undefined {
 function isZeroSha(value: string | undefined): boolean {
   if (!value) return true;
   return /^0+$/.test(value);
-}
-
-async function strictPolicyForBranch(
-  api: unknown,
-  owner: string,
-  repo: string,
-  branch: string,
-  policy: StrictRefreshPolicy,
-  defaultBranch: string,
-  log?: (message: string) => void
-): Promise<{ strict: StrictPolicy; requiredContexts?: string[] }> {
-  if (isGiteaStrictForge(api, policy)) {
-    return {
-      strict: await resolveStrictPolicyWithFallback(api, owner, repo, branch, {
-        forgeKind: "gitea",
-        defaultBranch,
-        log,
-      }),
-    };
-  }
-  // One branch read feeds both the strict gate and the blocked-vs-pending
-  // check below (requiredContexts), so admission adds no extra getBranch.
-  const getBranch = (api as Partial<StrictBranchApi> | undefined)?.getBranch;
-  if (typeof getBranch !== "function" || !branch.trim()) return { strict: "unknown" };
-  try {
-    const fetched = await (getBranch as (o: string, r: string, b: string) => Promise<BranchProtection>).call(
-      api,
-      owner,
-      repo,
-      branch
-    );
-    const strict: StrictPolicy = fetched?.strict === true ? "strict" : fetched?.strict === false ? "off" : "unknown";
-    return {
-      strict,
-      ...(Array.isArray(fetched?.requiredContexts) ? { requiredContexts: [...fetched.requiredContexts] } : {}),
-    };
-  } catch (err) {
-    log?.(`strict policy unreadable for ${owner}/${repo}@${branch}: ${errorMessage(err)}`);
-    return { strict: "unknown" };
-  }
-}
-
-/**
- * Collect PRs that are otherwise ready apart from branch freshness: the
- * existing strict-policy, same-repo, non-draft, Jumi-managed and
- * armed-auto-merge gates, plus the ignore-conflicts left-to-author guard.
- * Known terminal blockers (conflict or failing required checks) are filtered
- * here so an older blocked PR never holds the queue ahead of an
- * otherwise-ready one. Returned oldest first (created_at, PR number
- * tie-break).
- *
- * Merge state comes from the list on Gitea (its list endpoint already maps
- * mergeable) but GitHub's list carries none, so GitHub hydrates each
- * inspected candidate with getPR in order and stops at the first ready one:
- * the forge is called only for PRs admission inspects, not every open PR.
- */
-async function collectReadyStrictCandidates(opts: {
-  pulls: Pull[];
-  owner: string;
-  repo: string;
-  policy: StrictRefreshPolicy;
-  api: Partial<
-    Pick<IssueApi, "getRepo" | "getRepoFile" | "listPullCommits" | "getPR" | "listCommitStatuses" | "listCheckRuns">
-  >;
-  defaultBranch: string;
-  baseBranch: string;
-  requiredContexts?: string[];
-  terminal?: { prNumber: number; headSha: string; baseSha: string };
-  baseSha?: string;
-  hasPendingFollowUp?: StrictPendingFollowUp;
-  /** Review-last mode (issue #1100): admit without Jumi's green verdict. Off preserves today's order. */
-  reviewLast?: boolean;
-  log?: (message: string) => void;
-}): Promise<Pull[]> {
-  const { pulls, owner, repo, policy, api, defaultBranch, baseBranch, requiredContexts, terminal, baseSha, log } = opts;
-  const gitea = isGiteaStrictForge(api, policy as { forgeKind?: string });
-  const seen = new Set<number>();
-  const prelim: Pull[] = [];
-  for (const pr of pulls) {
-    if (!pr || pr?.base?.ref !== baseBranch) continue;
-    if (seen.has(pr.number)) continue;
-    seen.add(pr.number);
-    if (!isStrictRefreshCandidate(pr, owner, repo, policy.botUsername, policy)) continue;
-    if (
-      await isStrictRefreshLeftToAuthor(
-        api,
-        owner,
-        repo,
-        pr,
-        { botUsername: policy.botUsername, ignoreConflictsLabel: policy.ignoreConflictsLabel, defaultBranch },
-        log
-      )
-    ) {
-      log?.(`strict refresh #${pr.number} left to author; skipping merge-only wake`);
-      continue;
-    }
-    prelim.push(pr);
-  }
-  prelim.sort(compareStrictRefreshOrder);
-  if (gitea || typeof (api as StrictMergeApi)?.getPR !== "function") {
-    const ready: Pull[] = [];
-    for (const pr of prelim) {
-      if (isStrictRefreshBlocked(pr)) {
-        log?.(`strict refresh #${pr.number} blocked (conflict or failing checks); skipping`);
-        continue;
-      }
-      if (
-        !opts.reviewLast &&
-        !(await isReviewReadyForStrictRefresh({
-          api,
-          owner,
-          repo,
-          pr,
-          ...(opts.hasPendingFollowUp ? { hasPendingFollowUp: opts.hasPendingFollowUp } : {}),
-          ...(log ? { log } : {}),
-        }))
-      ) {
-        continue;
-      }
-      ready.push(pr);
-    }
-    return ready;
-  }
-  const getPR = (api as StrictMergeApi).getPR as NonNullable<StrictMergeApi["getPR"]>;
-  const ready: Pull[] = [];
-  for (const pr of prelim) {
-    let fresh: Pull | undefined;
-    try {
-      const got = await getPR.call(api, owner, repo, pr.number);
-      if (got && typeof got === "object" && got.number === pr.number) fresh = got;
-    } catch (err) {
-      log?.(`strict refresh #${pr.number} unreadable; skipping merge-only wake: ${errorMessage(err)}`);
-    }
-    if (!fresh) {
-      // A mismatched or unreadable read falls back to the listed state
-      // instead of dropping the PR: the pre-hydration behavior.
-      if (isStrictRefreshBlocked(pr)) {
-        log?.(`strict refresh #${pr.number} blocked (conflict or failing checks); skipping`);
-        continue;
-      }
-      if (
-        !opts.reviewLast &&
-        !(await isReviewReadyForStrictRefresh({
-          api,
-          owner,
-          repo,
-          pr,
-          ...(opts.hasPendingFollowUp ? { hasPendingFollowUp: opts.hasPendingFollowUp } : {}),
-          ...(log ? { log } : {}),
-        }))
-      ) {
-        continue;
-      }
-      ready.push(pr);
-      break;
-    }
-    if (await isTerminallyStrictBlocked({ api, owner, repo, pr: fresh, requiredContexts, log })) {
-      log?.(`strict refresh #${pr.number} blocked (conflict or failing checks); skipping`);
-      continue;
-    }
-    if (
-      !opts.reviewLast &&
-      !(await isReviewReadyForStrictRefresh({
-        api,
-        owner,
-        repo,
-        pr: fresh,
-        ...(opts.hasPendingFollowUp ? { hasPendingFollowUp: opts.hasPendingFollowUp } : {}),
-        ...(log ? { log } : {}),
-      }))
-    ) {
-      continue;
-    }
-    if (
-      terminal &&
-      terminal.prNumber === fresh.number &&
-      (terminal.headSha ?? "").toLowerCase() === (fresh.head.sha ?? "").toLowerCase() &&
-      (terminal.baseSha ?? "").toLowerCase() === (baseSha ?? "").toLowerCase()
-    ) {
-      continue;
-    }
-    ready.push(fresh);
-    break;
-  }
-  return ready;
 }
 
 function strictRefreshJobFor(
@@ -548,33 +135,6 @@ function strictRefreshJobFor(
   };
 }
 
-function strictRefreshPendingFor(
-  pr: Pull,
-  opts: {
-    owner: string;
-    repo: string;
-    botUsername: string;
-    defaultBranch: string;
-    cloneUrl: string;
-    baseSha: string;
-  }
-): StrictRefreshPendingJob {
-  return {
-    owner: opts.owner,
-    repo: opts.repo,
-    issueNumber: strictRefreshIssueNumber(pr, opts.owner, opts.repo, opts.botUsername),
-    prNumber: pr.number,
-    headSha: pr.head.sha,
-    baseSha: opts.baseSha,
-    title: pr.title,
-    body: pr.body ?? "",
-    htmlUrl: pr.html_url,
-    issueUpdatedAt: pr.updated_at,
-    defaultBranch: opts.defaultBranch,
-    cloneUrl: opts.cloneUrl,
-  };
-}
-
 /**
  * Ledger identity for a strict-refresh merge-only job. A Jumi closer is keyed
  * to its closing issue (the same `issueNumber` the conflict and ordinary
@@ -589,6 +149,36 @@ function strictRefreshIssueNumber(pr: Pull, owner: string, repo: string, botUser
     return extractWorkingIssueNumber(pr) ?? pr.number;
   }
   return pr.number;
+}
+
+/**
+ * Record deferred work discovered while a sibling is admitted or held: the
+ * obligation lives on the held slot (converted to admit-next on release or
+ * handoff) or as a due admit-next row on a free branch. Returns false when
+ * no durable obligation could be written so callers report failure for
+ * redelivery instead of answering success.
+ */
+async function recordStrictSiblingDeferral(opts: {
+  slots: StrictRefreshSlotStore | undefined;
+  owner: string;
+  repo: string;
+  baseBranch: string;
+  reason: string;
+  nowMs: number;
+  log?: (message: string) => void;
+}): Promise<boolean> {
+  if (!opts.slots || !opts.baseBranch) {
+    opts.log?.(
+      `strict refresh defer failed: ${opts.baseBranch ? "slot store missing" : "target branch missing"} for ${opts.owner}/${opts.repo} (${opts.reason})`
+    );
+    return false;
+  }
+  const recorded = await recordStrictDeferral(opts.slots, opts.owner, opts.repo, opts.baseBranch, opts.nowMs, opts.log);
+  if (recorded === "failed") return false;
+  opts.log?.(
+    `strict refresh wake deferred for ${opts.owner}/${opts.repo}#${opts.baseBranch} (${opts.reason}; tick retries)`
+  );
+  return true;
 }
 
 /**
@@ -610,11 +200,9 @@ export async function shouldEnqueueStrictRefreshOnPush(
   slots?: StrictRefreshSlotStore,
   nowMs?: number,
   hasPendingFollowUp?: StrictPendingFollowUp,
-  reviewLast?: boolean
-): Promise<{
-  jobs: Array<Omit<IssueJob, "delivery" | "receivedAt"> & { mergeOnly: true; strictRefresh: true }>;
-  reason?: string;
-}> {
+  reviewLast?: boolean,
+  opts?: { recordDefer?: boolean; retryDue?: boolean }
+): Promise<StrictRefreshTickDrainResult> {
   const branch = pushBranchName(payload.ref);
   if (!branch) return { jobs: [] };
   if (isZeroSha(payload.after)) return { jobs: [] };
@@ -626,12 +214,25 @@ export async function shouldEnqueueStrictRefreshOnPush(
     log?.(`repository not allowed: ${errorMessage(err)}`);
     return { jobs: [], reason: "repository not allowed" };
   }
+  const recordPushDeferral = async (reason: string): Promise<boolean> => {
+    if (opts?.recordDefer === false) return true;
+    const recorded = await recordStrictDeferral(slots, owner, repo, branch, nowMs ?? Date.now(), log);
+    if (recorded === "failed") return false;
+    log?.(`strict refresh push wake deferred for ${owner}/${repo}#${branch} (${reason}; tick retries)`);
+    return true;
+  };
   let pulls: Pull[];
   try {
     pulls = await api.listOpenPulls(owner, repo);
   } catch (err) {
     log?.(`strict refresh open-pull lookup failed: ${errorMessage(err)}`);
-    return { jobs: [] };
+    const recorded = await recordPushDeferral("open-pull lookup failed");
+    return {
+      jobs: [],
+      reason: "open-pull lookup failed",
+      deferred: true,
+      ...(recorded ? {} : { deferFailure: true, deferReason: "open-pull lookup failed deferral not recorded" }),
+    };
   }
   const pushedBase = payload.after ?? "";
   const defaultBranch = payload.repository.default_branch;
@@ -669,6 +270,15 @@ export async function shouldEnqueueStrictRefreshOnPush(
         log?.(`strict refresh slot release failed: ${errorMessage(err)}`);
       }
     }
+    if (strict === "unknown") {
+      const recorded = await recordPushDeferral("strictness unknown");
+      return {
+        jobs: [],
+        reason: "strictness unknown",
+        deferred: true,
+        ...(recorded ? {} : { deferFailure: true, deferReason: "strictness unknown deferral not recorded" }),
+      };
+    }
     return { jobs: [] };
   }
   let terminal: { prNumber: number; headSha: string; baseSha: string } | undefined;
@@ -679,7 +289,7 @@ export async function shouldEnqueueStrictRefreshOnPush(
       log?.(`strict refresh terminal lookup failed: ${errorMessage(err)}`);
     }
   }
-  const readyRaw = await collectReadyStrictCandidates({
+  const collected = await collectReadyStrictCandidates({
     pulls,
     owner,
     repo,
@@ -695,59 +305,69 @@ export async function shouldEnqueueStrictRefreshOnPush(
     log,
   });
   // Review-last: already-current heads earn a turn (no write when current).
-  let ready = gitea && !reviewLastEff ? await keepGiteaBehind(api, readyRaw, owner, repo, log) : readyRaw;
-  // GitHub live ancestry on push/tick drains (issue #1226).
-  const liveFiltered = await filterPushReadyByLiveAncestry({
-    api,
-    owner,
-    repo,
-    branch,
-    ready,
-    gitea,
-    reviewLast: reviewLastEff,
-    ...(log ? { log } : {}),
-  });
-  ready = liveFiltered.ready;
-  const pushAncestryUnknown = liveFiltered.unknown;
+  const ready =
+    gitea && !reviewLastEff ? await keepGiteaBehind(api, collected.ready, owner, repo, log) : collected.ready;
+  // GitHub live ancestry on push/tick drains (issue #1226): the live scan
+  // already skipped current heads and recorded temporary blockers.
+  const pushAncestryUnknown = collected.unknown === true;
+  const effectiveBase = collected.liveTip || pushedBase;
+  const deferReason = collected.deferredReason ?? (pushAncestryUnknown ? "compare unreadable" : undefined);
   if (ready.length === 0) {
-    if (pushAncestryUnknown) {
-      // Transient tip/compare failures must defer through the durable
-      // admit-next obligation so a tick retries instead of dropping the wake.
-      if (slots) {
-        try {
-          const recorded = await slots.ensureAdmitNextDue(owner, repo, branch, nowMs ?? Date.now());
-          if (recorded) {
-            log?.(
-              `strict refresh push wake deferred for ${owner}/${repo}#${branch} (ancestry unreadable; tick retries)`
-            );
-          }
-        } catch (err) {
-          log?.(`strict refresh push defer failed: ${errorMessage(err)}`);
-        }
+    // Record a scan deferral before releasing the holder so a failed write
+    // leaves the slot for the next tick instead of dropping the obligation.
+    if (deferReason) {
+      const recorded = await recordPushDeferral(deferReason);
+      if (!recorded) {
+        return {
+          jobs: [],
+          reason: deferReason,
+          deferred: true,
+          deferFailure: true,
+          deferReason: `${deferReason} deferral not recorded`,
+        };
       }
-      return { jobs: [], reason: "compare unreadable" };
     }
     // A holder that is now blocked or ineligible still needs releasing even
     // when no ready candidate remains: otherwise the queue stays stuck.
+    let keptReason: string | undefined;
     if (slots) {
       try {
-        await releaseStaleStrictSlot({
-          slots,
-          owner,
-          repo,
-          baseBranch: branch,
-          baseSha: pushedBase,
-          pulls,
-          policy,
-          api,
-          defaultBranch,
-          requiredContexts,
-          nowMs,
-          log,
-        });
+        if (
+          await releaseStaleStrictSlot({
+            slots,
+            owner,
+            repo,
+            baseBranch: branch,
+            baseSha: effectiveBase,
+            pulls,
+            policy,
+            api,
+            defaultBranch,
+            requiredContexts,
+            ...(collected.currentPrNumbers ? { currentPrNumbers: collected.currentPrNumbers } : {}),
+            nowMs,
+            log,
+          })
+        ) {
+          keptReason = "holder review not ready";
+        }
       } catch (err) {
         log?.(`strict refresh slot reconcile failed: ${errorMessage(err)}`);
+        keptReason = "slot reconcile failed";
       }
+    }
+    const reason = deferReason ?? keptReason;
+    if (reason) {
+      // Transient tip/compare failures, pending follow-ups, read failures and
+      // a kept holder whose review is not ready must defer through the durable
+      // admit-next obligation so a tick retries instead of dropping the wake.
+      const recorded = deferReason ? true : await recordPushDeferral(reason);
+      return {
+        jobs: [],
+        reason,
+        deferred: true,
+        ...(recorded ? {} : { deferFailure: true, deferReason: `${reason} deferral not recorded` }),
+      };
     }
     return { jobs: [] };
   }
@@ -762,33 +382,20 @@ export async function shouldEnqueueStrictRefreshOnPush(
           defaultBranch: payload.repository.default_branch,
           cloneUrl: payload.repository.clone_url,
           trigger: { event: "push" as const, sender: payload.sender?.login ?? payload.pusher?.login ?? "push" },
-          baseSha: pushedBase,
+          baseSha: effectiveBase,
         }),
       ],
     };
   }
-  if (pushAncestryUnknown && slots) {
-    // Partial live-ancestry failure with surviving ready PRs: the sibling
-    // still gets its turn below, but the unknown PRs must keep a durable
-    // admit-next obligation so a tick retries them instead of dropping
-    // the wake until an unrelated push/tick recreates it.
-    try {
-      const recorded = await slots.ensureAdmitNextDue(owner, repo, branch, nowMs ?? Date.now());
-      if (recorded) {
-        log?.(`strict refresh push wake deferred for ${owner}/${repo}#${branch} (ancestry unreadable; tick retries)`);
-      }
-    } catch (err) {
-      log?.(`strict refresh push defer failed: ${errorMessage(err)}`);
-    }
-  }
   const now = nowMs ?? Date.now();
+  const outcome: { deferred?: boolean; reason?: string; deferFailure?: boolean; deferReason?: string } = {};
   try {
     const admitted = await reconcileStrictSlotForCandidates({
       slots,
       owner,
       repo,
       baseBranch: branch,
-      baseSha: pushedBase,
+      baseSha: effectiveBase,
       pulls,
       ready,
       policy,
@@ -798,10 +405,40 @@ export async function shouldEnqueueStrictRefreshOnPush(
       requiredContexts,
       ...(hasPendingFollowUp ? { hasPendingFollowUp } : {}),
       ...(reviewLastEff ? { reviewLast: true as const } : {}),
+      ...(collected.currentPrNumbers ? { currentPrNumbers: collected.currentPrNumbers } : {}),
+      ...(deferReason ? { deferredReason: deferReason } : {}),
+      ...(opts?.retryDue ? { retryDue: true } : {}),
+      outcome,
       nowMs: now,
       log,
     });
-    if (!admitted) return { jobs: [] };
+    // The sibling deferral is recorded after admission so tryAdmit/handoff
+    // cannot wipe the branch-level obligation it leaves behind.
+    if ((deferReason || outcome.deferred) && (admitted || opts?.recordDefer !== false)) {
+      const recorded = await recordStrictSiblingDeferral({
+        slots,
+        owner,
+        repo,
+        baseBranch: branch,
+        reason: deferReason ?? outcome.reason ?? "deferred",
+        nowMs: now,
+        ...(log ? { log } : {}),
+      });
+      if (!recorded) {
+        outcome.deferFailure = true;
+        outcome.deferReason ??= deferReason ?? outcome.reason ?? "sibling deferral not recorded";
+      }
+    }
+    if (!admitted) {
+      return {
+        jobs: [],
+        ...(outcome.reason ? { reason: outcome.reason } : {}),
+        ...(outcome.deferred ? { deferred: true } : {}),
+        ...(outcome.deferFailure
+          ? { deferFailure: true, ...(outcome.deferReason ? { deferReason: outcome.deferReason } : {}) }
+          : {}),
+      };
+    }
     return {
       jobs: [
         strictRefreshJobFor(admitted, {
@@ -811,14 +448,161 @@ export async function shouldEnqueueStrictRefreshOnPush(
           defaultBranch: payload.repository.default_branch,
           cloneUrl: payload.repository.clone_url,
           trigger: { event: "push" as const, sender: payload.sender?.login ?? payload.pusher?.login ?? "push" },
-          baseSha: pushedBase,
+          baseSha: effectiveBase,
         }),
       ],
+      ...(outcome.deferFailure
+        ? { deferFailure: true, ...(outcome.deferReason ? { deferReason: outcome.deferReason } : {}) }
+        : {}),
     };
   } catch (err) {
     log?.(`strict refresh slot reconcile failed: ${errorMessage(err)}`);
-    return { jobs: [] };
+    const recorded = await recordPushDeferral("slot reconcile failed");
+    return {
+      jobs: [],
+      reason: "slot reconcile failed",
+      deferred: true,
+      ...(recorded ? {} : { deferFailure: true, deferReason: "slot reconcile deferral not recorded" }),
+    };
   }
+}
+
+export function githubLiveStrictScanAvailable(api: unknown, policy: StrictRefreshPolicy): boolean {
+  return !isGiteaStrictForge(api, policy as { forgeKind?: string }) && hasGithubLiveBehindCapability(api);
+}
+
+/**
+ * Due-retry drain for a held GitHub slot with live ancestry: skip current
+ * heads, admit the oldest eligible armed behind head, and keep or release
+ * the slot with backoff according to the scan outcome.
+ */
+export async function drainGithubRetryDueOnTick(opts: {
+  slots: StrictRefreshSlotStore;
+  api: StrictRefreshApi;
+  policy: StrictRefreshPolicy;
+  slot: StrictRefreshSlot;
+  hasPendingFollowUp?: StrictPendingFollowUp;
+  nowMs: number;
+  enqueueIssue: (job: IssueJob) => Promise<unknown>;
+  log?: (message: string) => void;
+}): Promise<{ handled: boolean; enqueued: number }> {
+  const { slots, api, policy, slot, nowMs: now, log } = opts;
+  const pending = slot.pendingJob;
+  if (!pending) return { handled: false, enqueued: 0 };
+  let defaultBranch = (pending.defaultBranch ?? "").trim();
+  let cloneUrl = (pending.cloneUrl ?? "").trim();
+  let repoReadFailed = false;
+  if ((!defaultBranch || !cloneUrl) && typeof api.getRepo === "function") {
+    try {
+      const info = await api.getRepo(slot.owner, slot.repo);
+      if (!defaultBranch && typeof info?.default_branch === "string") defaultBranch = info.default_branch.trim();
+      if (!cloneUrl && typeof info?.clone_url === "string") cloneUrl = info.clone_url.trim();
+    } catch (err) {
+      repoReadFailed = true;
+      log?.(`strict refresh retry repo lookup failed for ${slot.owner}/${slot.repo}: ${errorMessage(err)}`);
+    }
+  }
+  if (!defaultBranch || !cloneUrl) {
+    await scheduleStrictRetry(slots, slot, {
+      generation: slot.generation ?? 1,
+      pendingJob: pending,
+      reason: repoReadFailed ? "repo lookup failed" : "repo info unreadable",
+      nowMs: now,
+      ...(log ? { log } : {}),
+    });
+    return { handled: true, enqueued: 0 };
+  }
+  const result = await shouldEnqueueStrictRefreshOnPush(
+    {
+      ref: `refs/heads/${slot.baseBranch}`,
+      before: slot.baseSha,
+      after: slot.baseSha,
+      repository: {
+        full_name: `${slot.owner}/${slot.repo}`,
+        default_branch: defaultBranch,
+        clone_url: cloneUrl,
+        html_url: `https://github.com/${slot.owner}/${slot.repo}`,
+      },
+      pusher: { login: "strict-refresh-retry" },
+      sender: { login: "strict-refresh-retry" },
+    } as never,
+    policy,
+    api,
+    log,
+    slots,
+    now,
+    opts.hasPendingFollowUp,
+    undefined,
+    { recordDefer: true, retryDue: true }
+  );
+  let enqueued = 0;
+  let queued: (typeof result.jobs)[number] | undefined;
+  for (const partial of result.jobs) {
+    const job: IssueJob = {
+      ...partial,
+      delivery: `strict-refresh-retry-${slot.owner}-${slot.repo}-${slot.baseBranch}-${partial.prNumber ?? 0}-${now}`,
+      receivedAt: new Date(now).toISOString(),
+    };
+    try {
+      await opts.enqueueIssue(job);
+    } catch (err) {
+      log?.(`strict refresh tick enqueue failed: ${errorMessage(err)}`);
+      continue;
+    }
+    enqueued += 1;
+    queued = partial;
+    log?.(`queued ${job.owner}/${job.repo}#${job.prNumber} delivery=${job.delivery} strict-refresh-retry`);
+  }
+  const preservation = await finishStrictTickDrainJobs({
+    slots,
+    owner: slot.owner,
+    repo: slot.repo,
+    baseBranch: slot.baseBranch,
+    result,
+    ...(queued ? { queued } : {}),
+    nowMs: now,
+    ...(log ? { log } : {}),
+  });
+  if (preservation === "failed") {
+    log?.(
+      `strict refresh retry drain sibling deferral not preserved for ${slot.owner}/${slot.repo}#${slot.baseBranch}: ${result.deferReason ?? result.reason ?? "unknown"}`
+    );
+  }
+  if (result.jobs.length > 0) return { handled: true, enqueued };
+  let held: StrictRefreshSlot | undefined = slot;
+  try {
+    held = await slots.getSlot(slot.owner, slot.repo, slot.baseBranch);
+  } catch (err) {
+    log?.(`strict refresh retry slot lookup failed: ${errorMessage(err)}`);
+  }
+  if (result.deferred || held || result.deferFailure) {
+    if (held) {
+      await scheduleStrictRetry(
+        slots,
+        { ...slot, retryMarker: held.retryMarker ?? slot.retryMarker },
+        {
+          generation: slot.generation ?? 1,
+          pendingJob: held.pendingJob ?? pending,
+          reason: result.reason ?? (result.deferred ? "deferred" : "scan inconclusive"),
+          nowMs: now,
+          ...(log ? { log } : {}),
+        }
+      );
+    } else {
+      await deferKeptAdmitNext(slots, slot.owner, slot.repo, slot.baseBranch, now, true, log);
+    }
+    return { handled: true, enqueued: 0 };
+  }
+  await slots
+    .releaseIfHolder(slot.owner, slot.repo, slot.baseBranch, slot.prNumber, slot.headSha, {
+      nowMs: now,
+      ...(slot.generation !== undefined ? { expectedGeneration: slot.generation } : {}),
+    })
+    .catch(() => undefined);
+  log?.(
+    `strict refresh slot ${slot.owner}/${slot.repo}#${slot.baseBranch} released (holder #${slot.prNumber} no refresh needed)`
+  );
+  return { handled: true, enqueued: 0 };
 }
 
 /**
@@ -840,13 +624,14 @@ async function releaseStaleStrictSlot(opts: {
   >;
   defaultBranch: string;
   requiredContexts?: string[];
+  currentPrNumbers?: readonly number[];
   nowMs?: number;
   log?: (message: string) => void;
-}): Promise<void> {
+}): Promise<boolean> {
   const { slots, owner, repo, baseBranch, baseSha, pulls, policy, api, defaultBranch, requiredContexts, log } = opts;
   const now = opts.nowMs ?? Date.now();
   const held = await slots.getSlot(owner, repo, baseBranch);
-  if (!held) return;
+  if (!held) return false;
   const generation = held.generation ?? 1;
   const fencedRelease = (terminal?: { prNumber: number; headSha: string; baseSha: string; reason: string }) =>
     slots.releaseIfHolder(owner, repo, baseBranch, held.prNumber, held.headSha, {
@@ -857,19 +642,24 @@ async function releaseStaleStrictSlot(opts: {
   if (now - held.admittedAtMs > STRICT_REFRESH_SLOT_TIMEOUT_MS) {
     await fencedRelease({ prNumber: held.prNumber, headSha: held.headSha, baseSha: held.baseSha, reason: "timeout" });
     log?.(`strict refresh slot ${owner}/${repo}#${baseBranch} timed out for #${held.prNumber}`);
-    return;
+    return false;
+  }
+  if (opts.currentPrNumbers?.includes(held.prNumber)) {
+    await fencedRelease();
+    log?.(`strict refresh slot ${owner}/${repo}#${baseBranch} released (holder #${held.prNumber} current)`);
+    return false;
   }
   const gitea = isGiteaStrictForge(api, policy as { forgeKind?: string });
   const holder = await strictHolderPull({ api, owner, repo, pulls, prNumber: held.prNumber, gitea, log });
   if (!holder) {
     await fencedRelease();
     log?.(`strict refresh slot ${owner}/${repo}#${baseBranch} released (holder #${held.prNumber} gone)`);
-    return;
+    return false;
   }
   if (!isStrictRefreshCandidate(holder, owner, repo, policy.botUsername, policy)) {
     await fencedRelease();
     log?.(`strict refresh slot ${owner}/${repo}#${baseBranch} released (holder #${held.prNumber} ineligible)`);
-    return;
+    return false;
   }
   if (
     await isStrictRefreshLeftToAuthor(
@@ -883,7 +673,7 @@ async function releaseStaleStrictSlot(opts: {
   ) {
     await fencedRelease();
     log?.(`strict refresh slot ${owner}/${repo}#${baseBranch} released (holder #${held.prNumber} left to author)`);
-    return;
+    return false;
   }
   if (
     gitea
@@ -892,7 +682,9 @@ async function releaseStaleStrictSlot(opts: {
   ) {
     await fencedRelease({ prNumber: holder.number, headSha: holder.head.sha, baseSha, reason: "blocked" });
     log?.(`strict refresh slot ${owner}/${repo}#${baseBranch} released (holder #${held.prNumber} blocked)`);
+    return false;
   }
+  return true;
 }
 
 /**
@@ -918,6 +710,10 @@ async function reconcileStrictSlotForCandidates(opts: {
   requiredContexts?: string[];
   hasPendingFollowUp?: StrictPendingFollowUp;
   reviewLast?: boolean;
+  currentPrNumbers?: readonly number[];
+  deferredReason?: string;
+  retryDue?: boolean;
+  outcome?: { deferred?: boolean; reason?: string; deferFailure?: boolean; deferReason?: string };
   nowMs: number;
   log?: (message: string) => void;
 }): Promise<Pull | undefined> {
@@ -938,14 +734,24 @@ async function reconcileStrictSlotForCandidates(opts: {
     log,
   } = opts;
   const gitea = isGiteaStrictForge(api, policy as { forgeKind?: string });
+  if (opts.deferredReason && opts.outcome) {
+    opts.outcome.deferred = true;
+    opts.outcome.reason ??= opts.deferredReason;
+  }
   const pendingFor = (pr: Pull, base: string) =>
-    strictRefreshPendingFor(pr, {
+    strictRefreshPendingFromJob({
       owner,
       repo,
-      botUsername: policy.botUsername,
+      issueNumber: strictRefreshIssueNumber(pr, owner, repo, policy.botUsername),
+      prNumber: pr.number,
+      headSha: pr.head.sha,
+      strictBaseSha: base,
+      title: pr.title,
+      body: pr.body,
+      htmlUrl: pr.html_url,
+      issueUpdatedAt: pr.updated_at,
       defaultBranch,
       cloneUrl,
-      baseSha: base,
     });
   const refill = async (terminal: { prNumber: number; headSha: string; baseSha: string } | undefined) => {
     const rec = await collectReadyStrictCandidates({
@@ -963,7 +769,11 @@ async function reconcileStrictSlotForCandidates(opts: {
       ...(opts.reviewLast ? { reviewLast: true as const } : {}),
       log,
     });
-    const kept = gitea && !opts.reviewLast ? await keepGiteaBehind(api, rec, owner, repo, log) : rec;
+    if (rec.deferredReason && opts.outcome) {
+      opts.outcome.deferred = true;
+      opts.outcome.reason ??= rec.deferredReason;
+    }
+    const kept = gitea && !opts.reviewLast ? await keepGiteaBehind(api, rec.ready, owner, repo, log) : rec.ready;
     return kept.filter((pr) => !isStrictRefreshTerminalEvidence(pr.number, pr.head.sha, baseSha, terminal));
   };
   const admitFresh = async (selected: Pull): Promise<Pull | undefined> => {
@@ -1020,6 +830,14 @@ async function reconcileStrictSlotForCandidates(opts: {
     log?.(`strict refresh slot ${owner}/${repo}#${baseBranch} admitted #${next.number}`);
     return next;
   };
+  const recordOutcomeDeferral = async (): Promise<boolean> => {
+    if (!opts.outcome?.deferred) return true;
+    const recorded = await recordStrictDeferral(slots, owner, repo, baseBranch, nowMs, log);
+    if (recorded !== "failed") return true;
+    opts.outcome.deferFailure = true;
+    opts.outcome.deferReason ??= "admit-next recording failed";
+    return false;
+  };
   const held = await slots.getSlot(owner, repo, baseBranch);
   if (!held) {
     const terminal = await slots.getTerminal(owner, repo, baseBranch);
@@ -1033,6 +851,7 @@ async function reconcileStrictSlotForCandidates(opts: {
     const predicted = { prNumber: held.prNumber, headSha: held.headSha, baseSha: held.baseSha, reason: "timeout" };
     const next = (await refill(predicted))[0];
     if (!next) {
+      if (!(await recordOutcomeDeferral())) return undefined;
       await slots.releaseIfHolder(owner, repo, baseBranch, held.prNumber, held.headSha, {
         terminal: predicted,
         nowMs,
@@ -1055,6 +874,23 @@ async function reconcileStrictSlotForCandidates(opts: {
   const waiting = ready.filter(
     (pr) => !isStrictRefreshTerminalEvidence(pr.number, pr.head.sha, baseSha, terminalNow)
   )[0];
+  if (opts.currentPrNumbers?.includes(held.prNumber)) {
+    if (waiting) {
+      return handoffTo(
+        held.prNumber,
+        undefined,
+        waiting,
+        `strict refresh slot ${owner}/${repo}#${baseBranch} released (holder #${held.prNumber} current)`
+      );
+    }
+    if (!(await recordOutcomeDeferral())) return undefined;
+    await slots.releaseIfHolder(owner, repo, baseBranch, held.prNumber, held.headSha, {
+      nowMs,
+      ...(held.generation !== undefined ? { expectedGeneration: held.generation } : {}),
+    });
+    log?.(`strict refresh slot ${owner}/${repo}#${baseBranch} released (holder #${held.prNumber} current)`);
+    return undefined;
+  }
   if (!holder) {
     if (!waiting) {
       await slots.releaseIfHolder(owner, repo, baseBranch, held.prNumber, held.headSha, {
@@ -1150,10 +986,20 @@ async function reconcileStrictSlotForCandidates(opts: {
     // the fix loop still owns it). Keep the slot: a later review-green wake
     // or push re-reconciles instead of handing the slot to a newer PR.
     // Review-last skips this gate: review runs after refresh.
+    if (opts.outcome) {
+      opts.outcome.deferred = true;
+      opts.outcome.reason ??= "holder review not ready";
+    }
     return undefined;
   }
   const nb = baseSha || held.baseSha;
-  if (holder.head.sha === held.headSha && nb === held.baseSha) return undefined;
+  if (holder.head.sha === held.headSha && nb === held.baseSha) {
+    if (opts.retryDue && held.phase === "retry") {
+      log?.(`strict refresh slot ${owner}/${repo}#${baseBranch} retry due for #${held.prNumber}`);
+      return holder;
+    }
+    return undefined;
+  }
   if (nb === held.baseSha) {
     await slots.touch(owner, repo, baseBranch, held.prNumber, holder.head.sha, nb, nowMs, null);
     return undefined;
@@ -1163,8 +1009,12 @@ async function reconcileStrictSlotForCandidates(opts: {
     const predicted = { prNumber: holder.number, headSha: holder.head.sha, baseSha: nb, reason: "laps" };
     const next = (await refill(predicted))[0];
     if (!next) {
-      // biome-ignore format: single-line release keeps the file-size ratchet under +50
-      await slots.release(owner, repo, baseBranch, { terminal: predicted, nowMs });
+      if (!(await recordOutcomeDeferral())) return undefined;
+      await slots.releaseIfHolder(owner, repo, baseBranch, held.prNumber, held.headSha, {
+        terminal: predicted,
+        nowMs,
+        ...(held.generation !== undefined ? { expectedGeneration: held.generation } : {}),
+      });
       // biome-ignore format: exact slot log shape required by #874
       log?.(`strict refresh slot ${owner}/${repo}#${baseBranch} released (holder #${held.prNumber} exceeded refresh laps)`);
       return undefined;
@@ -1234,14 +1084,16 @@ export async function shouldEnqueueStrictRefreshForPR(opts: {
   slots?: StrictRefreshSlotStore;
   nowMs?: number;
   hasPendingFollowUp?: StrictPendingFollowUp;
-  /** Live target tip for the review-green wake (issue #1226): anchors the admitted job instead of stale base.sha. */
-  liveBaseSha?: string;
   reviewLast?: boolean;
+  /** Review-success scan: skip the triggering PR's own gates and let the ordered scan choose. */
+  scanAllCandidates?: boolean;
+  outcome?: { deferred?: boolean; reason?: string; liveTip?: string; deferFailure?: boolean; deferReason?: string };
 }): Promise<(Omit<IssueJob, "delivery" | "receivedAt"> & { mergeOnly: true; strictRefresh: true }) | null> {
   const { owner, repo, policy, api } = opts;
   const gitea = isGiteaStrictForge(api, policy as { forgeKind?: string });
   // biome-ignore format: review-last single line keeps the ratchet under +50
   (opts as { reviewLast?: boolean }).reviewLast = await effectiveReviewLast(opts.reviewLast, api as never, owner, repo, opts.defaultBranch, opts.log);
+  const liveGithub = !gitea && !opts.reviewLast && hasGithubLiveBehindCapability(api);
   let pr = opts.pr;
   let giteaStrict: StrictPolicy | undefined;
   if (gitea) {
@@ -1294,7 +1146,8 @@ export async function shouldEnqueueStrictRefreshForPR(opts: {
       if (!behind) return null;
     }
   }
-  if (!isStrictRefreshCandidate(pr, owner, repo, policy.botUsername, policy)) return null;
+  const scanAll = liveGithub && opts.scanAllCandidates === true;
+  if (!scanAll && !isStrictRefreshCandidate(pr, owner, repo, policy.botUsername, policy)) return null;
   const baseBranch = pr.base?.ref?.trim() ? pr.base.ref.trim() : "";
   if (!baseBranch) return null;
   // Gitea reuses the early check above (same branch, same forge routing):
@@ -1318,9 +1171,13 @@ export async function shouldEnqueueStrictRefreshForPR(opts: {
         opts.log?.(`strict refresh slot release failed: ${errorMessage(err)}`);
       }
     }
+    if (opts.outcome && strict === "unknown") {
+      opts.outcome.deferred = true;
+      opts.outcome.reason ??= "strictness unknown";
+    }
     return null;
   }
-  if (!gitea) {
+  if (!gitea && !scanAll) {
     if (
       await isStrictRefreshLeftToAuthor(
         api,
@@ -1377,7 +1234,7 @@ export async function shouldEnqueueStrictRefreshForPR(opts: {
       trigger: { event: "pull_request", sender: opts.sender ?? "pull_request" },
       mergeOnly: true,
       strictRefresh: true,
-      ...(opts.liveBaseSha?.trim() || pr.base?.sha ? { strictBaseSha: opts.liveBaseSha?.trim() || pr.base.sha } : {}),
+      ...(pr.base?.sha ? { strictBaseSha: pr.base.sha } : {}),
     };
   }
   const now = opts.nowMs ?? Date.now();
@@ -1386,6 +1243,10 @@ export async function shouldEnqueueStrictRefreshForPR(opts: {
     pulls = await (listOpenPulls as (o: string, r: string) => Promise<Pull[]>).call(api, owner, repo);
   } catch (err) {
     opts.log?.(`strict refresh open-pull lookup failed: ${errorMessage(err)}`);
+    if (opts.outcome) {
+      opts.outcome.deferred = true;
+      opts.outcome.reason ??= "open-pull lookup failed";
+    }
     return null;
   }
   if (gitea) {
@@ -1398,10 +1259,10 @@ export async function shouldEnqueueStrictRefreshForPR(opts: {
   }
   const baseSha = pr.base?.sha ?? "";
   // The triggering PR's base.sha can be stale (older than the slot's tip):
-  // anchor on the held slot's base so waiter activity never downgrades the
-  // tip or spuriously re-refreshes the holder. A free slot uses the live
-  // target tip when the review-green wake established it (issue #1226),
-  // otherwise the PR's tip.
+  // anchor on the held slot's base when no live target tip was read so
+  // waiter activity never downgrades the tip or spuriously re-refreshes the
+  // holder. A live target tip wins over the stored base so a target advance
+  // still re-refreshes an eligible holder.
   let heldBefore: { baseSha: string; prNumber: number } | undefined;
   if (slots) {
     try {
@@ -1411,8 +1272,7 @@ export async function shouldEnqueueStrictRefreshForPR(opts: {
       // Fail open to the PR's tip; reconcile re-reads under lock.
     }
   }
-  const liveBase = (opts.liveBaseSha ?? "").trim();
-  const effBase = heldBefore?.baseSha || liveBase || baseSha;
+  const effBase = heldBefore?.baseSha || baseSha;
   let terminal: { prNumber: number; headSha: string; baseSha: string } | undefined;
   if (slots) {
     try {
@@ -1421,7 +1281,7 @@ export async function shouldEnqueueStrictRefreshForPR(opts: {
       opts.log?.(`strict refresh terminal lookup failed: ${errorMessage(err)}`);
     }
   }
-  const readyRaw = await collectReadyStrictCandidates({
+  const collected = await collectReadyStrictCandidates({
     pulls,
     owner,
     repo,
@@ -1436,26 +1296,62 @@ export async function shouldEnqueueStrictRefreshForPR(opts: {
     ...(opts.reviewLast ? { reviewLast: true as const } : {}),
     log: opts.log,
   });
-  const ready = gitea && !opts.reviewLast ? await keepGiteaBehind(api, readyRaw, owner, repo, opts.log) : readyRaw;
+  if (collected.liveTip && opts.outcome) opts.outcome.liveTip = collected.liveTip;
+  if (collected.deferredReason && opts.outcome) {
+    opts.outcome.deferred = true;
+    opts.outcome.reason ??= collected.deferredReason;
+  }
+  const finalBase = collected.liveTip || heldBefore?.baseSha || baseSha;
+  const ready =
+    gitea && !opts.reviewLast ? await keepGiteaBehind(api, collected.ready, owner, repo, opts.log) : collected.ready;
+  const recordSiblingDeferral = async () => {
+    const why = collected.deferredReason ?? opts.outcome?.reason;
+    if (!why) return;
+    const recorded = await recordStrictSiblingDeferral({
+      slots,
+      owner,
+      repo,
+      baseBranch,
+      reason: why,
+      nowMs: now,
+      ...(opts.log ? { log: opts.log } : {}),
+    });
+    if (!recorded && opts.outcome) {
+      opts.outcome.deferFailure = true;
+      opts.outcome.deferReason ??= why;
+    }
+  };
   if (ready.length === 0) {
+    let keptReason: string | undefined;
     try {
-      await releaseStaleStrictSlot({
-        slots,
-        owner,
-        repo,
-        baseBranch,
-        baseSha: effBase,
-        pulls,
-        policy,
-        api,
-        defaultBranch: opts.defaultBranch,
-        requiredContexts,
-        nowMs: now,
-        log: opts.log,
-      });
+      if (
+        await releaseStaleStrictSlot({
+          slots,
+          owner,
+          repo,
+          baseBranch,
+          baseSha: finalBase,
+          pulls,
+          policy,
+          api,
+          defaultBranch: opts.defaultBranch,
+          requiredContexts,
+          ...(collected.currentPrNumbers ? { currentPrNumbers: collected.currentPrNumbers } : {}),
+          nowMs: now,
+          log: opts.log,
+        })
+      ) {
+        keptReason = "holder review not ready";
+      }
     } catch (err) {
       opts.log?.(`strict refresh slot reconcile failed: ${errorMessage(err)}`);
+      keptReason = "slot reconcile failed";
     }
+    if (keptReason && opts.outcome) {
+      opts.outcome.deferred = true;
+      opts.outcome.reason ??= keptReason;
+    }
+    if (collected.deferredReason) await recordSiblingDeferral();
     return null;
   }
   // Only the oldest ready candidate may hold the slot; a newer PR's activity
@@ -1463,58 +1359,14 @@ export async function shouldEnqueueStrictRefreshForPR(opts: {
   // the oldest's job so the caller enqueues it instead of dropping it. A
   // re-refresh of the already-held oldest is suppressed here: the holder
   // already has its job and the triggering PR's tip may be stale.
-  if (ready[0]?.number !== pr.number) {
-    try {
-      const admitted = await reconcileStrictSlotForCandidates({
-        slots,
-        owner,
-        repo,
-        baseBranch,
-        baseSha: effBase,
-        pulls,
-        ready,
-        policy,
-        api,
-        defaultBranch: opts.defaultBranch,
-        cloneUrl: opts.cloneUrl,
-        requiredContexts,
-        ...(opts.hasPendingFollowUp ? { hasPendingFollowUp: opts.hasPendingFollowUp } : {}),
-        ...(opts.reviewLast ? { reviewLast: true as const } : {}),
-        nowMs: now,
-        log: opts.log,
-      });
-      if (!admitted || (heldBefore && admitted.number === heldBefore.prNumber)) return null;
-      return {
-        owner,
-        repo,
-        issueNumber: strictRefreshIssueNumber(admitted, owner, repo, policy.botUsername),
-        action: "push",
-        title: admitted.title,
-        body: admitted.body ?? "",
-        htmlUrl: admitted.html_url,
-        issueUpdatedAt: admitted.updated_at,
-        defaultBranch: opts.defaultBranch,
-        cloneUrl: opts.cloneUrl,
-        mode: "follow-up",
-        prNumber: admitted.number,
-        headSha: admitted.head.sha,
-        trigger: { event: "pull_request", sender: opts.sender ?? "pull_request" },
-        mergeOnly: true,
-        strictRefresh: true,
-        ...(effBase ? { strictBaseSha: effBase } : {}),
-      };
-    } catch (err) {
-      opts.log?.(`strict refresh slot reconcile failed: ${errorMessage(err)}`);
-    }
-    return null;
-  }
+  let admitted: Pull | undefined;
   try {
-    const admitted = await reconcileStrictSlotForCandidates({
+    admitted = await reconcileStrictSlotForCandidates({
       slots,
       owner,
       repo,
       baseBranch,
-      baseSha: effBase,
+      baseSha: finalBase,
       pulls,
       ready,
       policy,
@@ -1524,33 +1376,35 @@ export async function shouldEnqueueStrictRefreshForPR(opts: {
       requiredContexts,
       ...(opts.hasPendingFollowUp ? { hasPendingFollowUp: opts.hasPendingFollowUp } : {}),
       ...(opts.reviewLast ? { reviewLast: true as const } : {}),
+      ...(collected.currentPrNumbers ? { currentPrNumbers: collected.currentPrNumbers } : {}),
+      ...(collected.deferredReason ? { deferredReason: collected.deferredReason } : {}),
+      ...(opts.outcome ? { outcome: opts.outcome } : {}),
       nowMs: now,
       log: opts.log,
     });
-    if (!admitted || admitted.number !== pr.number) return null;
   } catch (err) {
     opts.log?.(`strict refresh slot reconcile failed: ${errorMessage(err)}`);
-    return null;
+    if (opts.outcome) {
+      opts.outcome.deferred = true;
+      opts.outcome.reason ??= "slot reconcile failed";
+    }
   }
-  return {
+  if (collected.deferredReason || opts.outcome?.deferred) await recordSiblingDeferral();
+  if (!admitted) return null;
+  const suppressed =
+    ready[0]?.number === pr.number
+      ? admitted.number !== pr.number
+      : Boolean(heldBefore && admitted.number === heldBefore.prNumber);
+  if (suppressed) return null;
+  return strictRefreshJobFor(admitted, {
     owner,
     repo,
-    issueNumber: strictRefreshIssueNumber(pr, owner, repo, policy.botUsername),
-    action: "push",
-    title: pr.title,
-    body: pr.body ?? "",
-    htmlUrl: pr.html_url,
-    issueUpdatedAt: pr.updated_at,
+    botUsername: policy.botUsername,
     defaultBranch: opts.defaultBranch,
     cloneUrl: opts.cloneUrl,
-    mode: "follow-up",
-    prNumber: pr.number,
-    headSha: pr.head.sha,
     trigger: { event: "pull_request", sender: opts.sender ?? "pull_request" },
-    mergeOnly: true,
-    strictRefresh: true,
-    ...(effBase ? { strictBaseSha: effBase } : {}),
-  };
+    baseSha: finalBase,
+  });
 }
 
 /**
@@ -1589,27 +1443,26 @@ export async function shouldEnqueueStrictRefreshOnReviewGreen(opts: {
 }): Promise<{
   job: (Omit<IssueJob, "delivery" | "receivedAt"> & { mergeOnly: true; strictRefresh: true }) | null;
   deferred: boolean;
+  deferFailure?: boolean;
+  deferReason?: string;
 }> {
   const { owner, repo, prNumber, headSha, policy, api } = opts;
   const log = opts.log;
   const now = opts.nowMs ?? Date.now();
   // biome-ignore format: review-last single line keeps the ratchet under +50
   (opts as { reviewLast?: boolean }).reviewLast = await effectiveReviewLast(opts.reviewLast, api as never, owner, repo, opts.defaultBranch, log);
-  const defer = async (baseBranch: string): Promise<{ job: null; deferred: boolean }> => {
-    if (opts.slots && baseBranch) {
-      try {
-        const recorded = await opts.slots.ensureAdmitNextDue(owner, repo, baseBranch, now);
-        if (recorded) {
-          log?.(
-            `strict refresh review-green wake deferred for ${owner}/${repo}#${baseBranch} (forge error; tick retries)`
-          );
-          return { job: null, deferred: true };
-        }
-      } catch (err) {
-        log?.(`strict refresh review-green defer failed: ${errorMessage(err)}`);
-      }
+  type DeferResult = { job: null; deferred: boolean; deferFailure?: boolean; deferReason?: string };
+  const defer = async (baseBranch: string): Promise<DeferResult> => {
+    const target = (baseBranch || opts.defaultBranch || "").trim();
+    if (!target) return { job: null, deferred: false, deferFailure: true, deferReason: "base branch unknown" };
+    if (!opts.slots) return { job: null, deferred: false, deferFailure: true, deferReason: "slot store missing" };
+    const recorded = await recordStrictDeferral(opts.slots, owner, repo, target, now, log);
+    if (recorded === "recorded") {
+      log?.(`strict refresh review-green wake deferred for ${owner}/${repo}#${target} (tick retries)`);
+      return { job: null, deferred: true };
     }
-    return { job: null, deferred: false };
+    if (recorded === "held") return { job: null, deferred: false };
+    return { job: null, deferred: false, deferFailure: true, deferReason: "admit-next recording failed" };
   };
   let fresh: Pull;
   try {
@@ -1618,14 +1471,85 @@ export async function shouldEnqueueStrictRefreshOnReviewGreen(opts: {
     fresh = got;
   } catch (err) {
     log?.(`strict refresh review-green pr lookup failed for ${owner}/${repo}#${prNumber}: ${errorMessage(err)}`);
-    return defer(opts.baseBranch ?? "");
+    return defer(opts.baseBranch ?? opts.defaultBranch ?? "");
   }
   if ((fresh.head?.sha ?? "").toLowerCase() !== (headSha ?? "").toLowerCase() || !headSha) {
     return { job: null, deferred: false };
   }
-  const baseBranch = fresh.base?.ref?.trim() ? fresh.base.ref.trim() : "";
-  if (!baseBranch) return { job: null, deferred: false };
   const gitea = isGiteaStrictForge(api, policy as { forgeKind?: string });
+  const liveGithub = !gitea && !opts.reviewLast && hasGithubLiveBehindCapability(api);
+  const baseBranch = fresh.base?.ref?.trim()
+    ? fresh.base.ref.trim()
+    : liveGithub
+      ? (opts.baseBranch ?? opts.defaultBranch ?? "").trim()
+      : "";
+  if (!baseBranch) {
+    return liveGithub
+      ? { job: null, deferred: false, deferFailure: true, deferReason: "base branch unknown" }
+      : { job: null, deferred: false };
+  }
+  if (liveGithub) {
+    if (fresh.state !== "open" || fresh.merged) return { job: null, deferred: false };
+    const { strict: liveStrict } = await strictPolicyForBranch(
+      api,
+      owner,
+      repo,
+      baseBranch,
+      policy,
+      opts.defaultBranch,
+      log
+    );
+    if (liveStrict === "unknown") return defer(baseBranch);
+    if (liveStrict !== "strict") return { job: null, deferred: false };
+    const outcome: {
+      deferred?: boolean;
+      reason?: string;
+      liveTip?: string;
+      deferFailure?: boolean;
+      deferReason?: string;
+    } = {};
+    const scanPr: Pull =
+      fresh.base?.ref?.trim() === baseBranch ? fresh : { ...fresh, base: { ...fresh.base, ref: baseBranch } };
+    let liveJob: Awaited<ReturnType<typeof shouldEnqueueStrictRefreshForPR>>;
+    try {
+      liveJob = await shouldEnqueueStrictRefreshForPR({
+        pr: scanPr,
+        owner,
+        repo,
+        defaultBranch: opts.defaultBranch,
+        cloneUrl: opts.cloneUrl,
+        policy,
+        api,
+        ...(opts.sender !== undefined ? { sender: opts.sender } : {}),
+        ...(log ? { log } : {}),
+        ...(opts.slots ? { slots: opts.slots } : {}),
+        nowMs: now,
+        ...(opts.hasPendingFollowUp ? { hasPendingFollowUp: opts.hasPendingFollowUp } : {}),
+        scanAllCandidates: true,
+        outcome,
+      });
+    } catch (err) {
+      log?.(`strict refresh review-green reconcile failed: ${errorMessage(err)}`);
+      return defer(baseBranch);
+    }
+    if (liveJob)
+      return {
+        job: liveJob,
+        deferred: outcome.deferred === true,
+        ...(outcome.deferFailure
+          ? { deferFailure: true, deferReason: outcome.deferReason ?? "sibling deferral not recorded" }
+          : {}),
+      };
+    if (outcome.deferFailure)
+      return {
+        job: null,
+        deferred: false,
+        deferFailure: true,
+        deferReason: outcome.deferReason ?? "admit-next recording failed",
+      };
+    if (outcome.deferred) return defer(baseBranch);
+    return { job: null, deferred: false };
+  }
   if (gitea) {
     let armed = false;
     try {
@@ -1641,35 +1565,22 @@ export async function shouldEnqueueStrictRefreshOnReviewGreen(opts: {
     return { job: null, deferred: false };
   }
   // Behind-ness is established, never guessed: Gitea's compare, or GitHub's
-  // live target ancestry (issue #1226). Stale PR `base.sha` values and
-  // `clean`, missing or computing merge-state strings never decide freshness.
-  // Review-last skips the behind precondition (no write when current).
-  let liveBaseSha: string | undefined;
-  if (!opts.reviewLast && gitea) {
-    let behind = false;
-    try {
-      behind = await readGiteaBehindForPull(api, owner, repo, fresh, log);
-    } catch (err) {
-      log?.(`strict refresh review-green behind lookup failed: ${errorMessage(err)}`);
-      return defer(baseBranch);
+  // merge-state fallback when the forge exposes no live tip/compare (live
+  // GitHub wakes return above). Review-last skips the behind precondition
+  // (no write when current).
+  if (!opts.reviewLast) {
+    if (gitea) {
+      let behind = false;
+      try {
+        behind = await readGiteaBehindForPull(api, owner, repo, fresh, log);
+      } catch (err) {
+        log?.(`strict refresh review-green behind lookup failed: ${errorMessage(err)}`);
+        return defer(baseBranch);
+      }
+      if (!behind) return { job: null, deferred: false };
+    } else if (!isStrictRefreshBehind(fresh)) {
+      return { job: null, deferred: false };
     }
-    if (!behind) return { job: null, deferred: false };
-  } else if (!opts.reviewLast && !gitea) {
-    // Live target ancestry (issue #1226); stale base.sha and merge-state never decide.
-    const greenBehind = await requireGithubBehindForReviewGreen({
-      api,
-      owner,
-      repo,
-      baseBranch,
-      headSha: fresh.head.sha,
-      prNumber: fresh.number,
-      gitea,
-      ...(log ? { log } : {}),
-    });
-    if (greenBehind.kind === "unknown") return defer(baseBranch);
-    if (greenBehind.kind === "behind") liveBaseSha = greenBehind.liveTip;
-    else if (greenBehind.kind === "current") return { job: null, deferred: false };
-    else if (!isStrictRefreshBehind(fresh)) return { job: null, deferred: false };
   }
   const { strict: strictness, requiredContexts } = await strictPolicyForBranch(
     api,
@@ -1733,6 +1644,13 @@ export async function shouldEnqueueStrictRefreshOnReviewGreen(opts: {
     }
   }
   let job: Awaited<ReturnType<typeof shouldEnqueueStrictRefreshForPR>>;
+  const prOutcome: {
+    deferred?: boolean;
+    reason?: string;
+    liveTip?: string;
+    deferFailure?: boolean;
+    deferReason?: string;
+  } = {};
   try {
     job = await shouldEnqueueStrictRefreshForPR({
       pr: fresh,
@@ -1748,37 +1666,27 @@ export async function shouldEnqueueStrictRefreshOnReviewGreen(opts: {
       nowMs: now,
       ...(opts.hasPendingFollowUp ? { hasPendingFollowUp: opts.hasPendingFollowUp } : {}),
       ...(opts.reviewLast ? { reviewLast: true as const } : {}),
-      ...(liveBaseSha ? { liveBaseSha } : {}),
+      outcome: prOutcome,
     });
   } catch (err) {
     log?.(`strict refresh review-green reconcile failed: ${errorMessage(err)}`);
     return defer(baseBranch);
   }
-  if (job) {
-    // Live ancestry for the admitted candidate (issue #1226).
-    if (liveBaseSha && !gitea && !opts.reviewLast) {
-      if (typeof job.prNumber !== "number" || !job.headSha) return { job, deferred: false };
-      const settled = await settleAdmittedLiveTip({
-        api,
-        owner,
-        repo,
-        baseBranch,
-        liveBaseSha,
-        admittedPrNumber: job.prNumber,
-        admittedHeadSha: job.headSha,
-        job,
-        ...(opts.slots ? { slots: opts.slots } : {}),
-        nowMs: now,
-        ...(log ? { log } : {}),
-      });
-      if (!settled.job) {
-        if (settled.deferred) return defer(baseBranch);
-        return { job: null, deferred: false };
-      }
-      job = settled.job;
-    }
-    return { job, deferred: false };
-  }
+  if (job)
+    return {
+      job,
+      deferred: false,
+      ...(prOutcome.deferFailure
+        ? { deferFailure: true, deferReason: prOutcome.deferReason ?? "sibling deferral not recorded" }
+        : {}),
+    };
+  if (prOutcome.deferFailure)
+    return {
+      job: null,
+      deferred: false,
+      deferFailure: true,
+      deferReason: prOutcome.deferReason ?? "admit-next recording failed",
+    };
   // The head proved green above; a null below with a free slot means the
   // second read hit a transient (open-pull/slot/verdict re-read) rather
   // than terminal evidence, so record the admit-next obligation instead of
@@ -1827,7 +1735,7 @@ export async function enqueueStrictRefreshForGreenReview(opts: {
   log?: (message: string) => void;
   nowMs?: number;
   enqueue: (job: IssueJob) => Promise<{ queued: boolean; key: string }> | { queued: boolean; key: string };
-}): Promise<{ outcome: "queued" | "deferred" | "skip"; key?: string; reason?: string }> {
+}): Promise<{ outcome: "queued" | "deferred" | "failed" | "skip"; key?: string; reason?: string }> {
   const log = opts.log;
   const now = opts.nowMs ?? Date.now();
   const green = parseJumiReviewSuccessFinish(opts.rawBody);
@@ -1851,6 +1759,7 @@ export async function enqueueStrictRefreshForGreenReview(opts: {
   if (!owner || !repo) return { outcome: "skip", reason: "malformed status payload" };
   // biome-ignore format: review-last single line keeps the ratchet under +50
   (opts as { reviewLast?: boolean }).reviewLast = await effectiveReviewLast(opts.reviewLast, opts.api as never, owner, repo, opts.defaultBranch, log);
+  const gitea = isGiteaStrictForge(opts.api, opts.policy as { forgeKind?: string });
   const hasPendingFollowUp = strictPendingFollowUpChecker(owner, repo, ...(opts.followUpLedgers ?? []));
   let pulls: Pull[];
   try {
@@ -1860,27 +1769,21 @@ export async function enqueueStrictRefreshForGreenReview(opts: {
     // The payload already proved green; without the pull list the base
     // branch is unknown, so fall back to the repo default for the durable
     // admit-next obligation (the common single-branch case). A held slot
-    // makes the defer a no-op. When no branch can be resolved there is
-    // nothing to drain, so report a retryable deferral without an
-    // obligation rather than a silent skip.
+    // carries the deferred flag. When no branch can be resolved or recording
+    // fails, GitHub reports failure so the webhook is redelivered.
     let branch = (opts.defaultBranch ?? "").trim();
     if (!branch && typeof opts.api.getRepo === "function") {
       try {
         const info = await opts.api.getRepo(owner, repo);
         if (typeof info?.default_branch === "string") branch = info.default_branch.trim();
       } catch {
-        // Fall through to the branchless deferral below.
+        // Fall through to the branchless failure below.
       }
     }
-    if (branch && opts.slots) {
-      try {
-        const recorded = await opts.slots.ensureAdmitNextDue(owner, repo, branch, now);
-        if (recorded) return { outcome: "deferred" };
-      } catch {
-        // Fall through to the branchless deferral below.
-      }
+    if ((await recordStrictDeferral(opts.slots, owner, repo, branch, now, log)) !== "failed") {
+      return { outcome: "deferred" };
     }
-    return { outcome: "deferred", reason: "open-pull lookup failed" };
+    return { outcome: gitea ? "deferred" : "failed", reason: "open-pull lookup failed" };
   }
   const matches = pulls
     .filter((pr) => (pr?.head?.sha ?? "").toLowerCase() === green.sha.toLowerCase())
@@ -1895,18 +1798,25 @@ export async function enqueueStrictRefreshForGreenReview(opts: {
     const baseBranch = pr.base?.ref?.trim() ? pr.base.ref.trim() : "";
     let defaultBranch = (opts.defaultBranch ?? "").trim();
     let cloneUrl = (opts.cloneUrl ?? "").trim();
+    let repoReadFailed = false;
     if ((!defaultBranch || !cloneUrl) && typeof opts.api.getRepo === "function") {
       try {
         const info = await opts.api.getRepo(owner, repo);
         if (!defaultBranch && typeof info?.default_branch === "string") defaultBranch = info.default_branch.trim();
         if (!cloneUrl && typeof info?.clone_url === "string") cloneUrl = info.clone_url.trim();
       } catch (err) {
+        repoReadFailed = true;
         log?.(`strict refresh review-green repo lookup failed for ${owner}/${repo}: ${errorMessage(err)}`);
       }
     }
     if (!defaultBranch || !cloneUrl) {
-      log?.(`strict refresh review-green repo info unreadable for ${owner}/${repo}; skipping`);
-      continue;
+      const target = (baseBranch || defaultBranch || "").trim();
+      if ((await recordStrictDeferral(opts.slots, owner, repo, target, now, log)) !== "failed") {
+        return { outcome: "deferred" };
+      }
+      if (gitea) continue;
+      log?.(`strict refresh review-green repo info unreadable for ${owner}/${repo}; reporting failure`);
+      return { outcome: "failed", reason: repoReadFailed ? "repo lookup failed" : "repo info unreadable" };
     }
     const woken = await shouldEnqueueStrictRefreshOnReviewGreen({
       owner,
@@ -1925,13 +1835,24 @@ export async function enqueueStrictRefreshForGreenReview(opts: {
       ...(hasPendingFollowUp ? { hasPendingFollowUp } : {}),
       ...(opts.reviewLast ? { reviewLast: true as const } : {}),
     });
+    if (woken.deferFailure) {
+      log?.(`strict refresh review-green deferral failed: ${woken.deferReason ?? "unknown"}`);
+      return { outcome: gitea ? "deferred" : "failed", reason: woken.deferReason ?? "deferral not recorded" };
+    }
     if (woken.job) {
       const receivedAt = new Date(now).toISOString();
       const workerJob: IssueJob = { ...woken.job, delivery: opts.delivery, receivedAt };
-      const result = await opts.enqueue(workerJob);
-      if (opts.slots && woken.job.prNumber && woken.job.headSha && baseBranch) {
+      let result: { queued: boolean; key: string };
+      try {
+        result = await opts.enqueue(workerJob);
+      } catch (err) {
+        log?.(`strict refresh review-green enqueue failed: ${errorMessage(err)}`);
+        return { outcome: gitea ? "deferred" : "failed", reason: "enqueue failed" };
+      }
+      const clearBranch = baseBranch || defaultBranch;
+      if (opts.slots && woken.job.prNumber && woken.job.headSha && clearBranch) {
         await opts.slots
-          .clearPending(owner, repo, baseBranch, woken.job.prNumber, woken.job.headSha)
+          .clearPending(owner, repo, clearBranch, woken.job.prNumber, woken.job.headSha)
           .catch(() => undefined);
       }
       log?.(`${result.queued ? "queued" : "deduped"} ${result.key} delivery=${opts.delivery} strict-refresh-green`);

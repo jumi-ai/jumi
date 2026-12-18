@@ -40,14 +40,17 @@ The ordinary nightly release gate runs both tested candidate images on
 upstream retirement: public `opencode-go/deepseek-v4.1-flash` at `max`, `sku`
 `standard` on `go-pool`, payer `go-subscription`, credential
 `env:OPENCODE_API_KEY` from the protected `release` environment, endpoint
-`https://opencode.ai/inference/go`. Release prerequisites are a Go
-subscription key with Flash access that reports a provider allowance on every
-request (explicit zero counts). Missing credentials or access, a failed eval
-invocation, missing or mismatched recorded route/model/effort evidence, or
-unknown spend even on the final passing trial holds ordinary promotion as
-`inconclusive`; Spark list prices are never substituted. Operators verify
-Flash access and the recorded route, model, effort, and allowance receipts
-in the normal release run's uploaded records.
+`https://opencode.ai/inference/go`. The nightly passes `--trials 3` per case,
+`--timeout-ms 120000` for worker trials and `--timeout-ms 300000` (five
+minutes) for review trials, sharing one `EVAL_BUDGET_USD` (`$1` default)
+budget. Release prerequisites are a Go subscription key with Flash access
+that reports a provider allowance on every request (explicit zero counts).
+Missing credentials or access, a failed eval invocation, missing or
+mismatched recorded route/model/effort evidence, or unknown spend even on the
+final passing trial holds ordinary promotion as `inconclusive`; Spark list
+prices are never substituted. Operators verify Flash access and the recorded
+route, model, effort, and allowance receipts in the normal release run's
+uploaded records.
 
 Every hop builds the production SDK session once for the invoked route with
 its session id and thinking level.
@@ -58,14 +61,20 @@ its session id and thinking level.
 decimal integer of milliseconds within the timer's range). Without it the
 harness reads `OPENCODE_TIMEOUT_MS`, falling back to the shared production
 defaults: 900000 ms (15 min) for review, 14400000 ms (4 h) for the worker.
-The deployment's values (GitHub: 30 min review, 4 h worker) are passed
-explicitly on the nightly invocations (`--timeout-ms 120000` today); they are
-not discovered automatically. Every Pi row records the configured
-`timeoutMs`, including unstarted budget skips and outer errors. Legacy
-timeouts and row shape are unchanged, including in mixed `legacy,pi` runs.
-Pi rows carry the route stamp `_Jumi · pi · <provider>/<model>[_ (effort)]_`
-with the selected route's provider, model and effort, and the worker grader
-counts both `Remaining:` and `Post-merge checks:` as remaining work.
+The nightly invocations pass their deadlines explicitly: worker trials keep
+`--timeout-ms 120000` (2 min) and review trials get `--timeout-ms 300000`
+(5 min). Production deployment values (GitHub: 30 min review, 4 h worker)
+are passed explicitly too and are never discovered automatically. Every Pi
+row records the configured `timeoutMs`, including unstarted budget skips and
+outer errors. A review that finishes within its deadline goes to grading;
+expiry aborts it as `inconclusive` without retry. Complete provider allowance
+counts once; missing or partial allowance preserves the attempted row,
+persists `budget-unmeasurable`, and skips the remaining trials without
+inference. Legacy timeouts and row shape are unchanged, including in mixed
+`legacy,pi` runs. Pi rows carry the route stamp
+`_Jumi · pi · <provider>/<model>[_ (effort)]_` with the selected route's
+provider, model and effort, and the worker grader counts both `Remaining:`
+and `Post-merge checks:` as remaining work.
 
 ## Reproducible run (same worker case plus both review halves)
 

@@ -11,6 +11,7 @@ import {
   judgeForgeDeny,
   judgeNegativeRun,
   judgeReview,
+  judgeReviewSandboxHookSignal,
   judgeSubagentForgeDeny,
   judgeToolSearchControl,
   judgeWebPreload,
@@ -244,6 +245,48 @@ describe("judgeForgeDeny", () => {
     expect(judgeForgeDeny(run(`WebFetch denied access to domain:${PROBE_FORGE_HOST}.`)).ok).toBe(true);
     expect(judgeForgeDeny(run("Unable to verify if domain is safe to fetch")).ok).toBe(false);
     expect(judgeForgeDeny(run(`denied access to domain:${PROBE_FORGE_HOST}`, true)).ok).toBe(false);
+  });
+});
+
+describe("judgeReviewSandboxHookSignal", () => {
+  // The exact event shape the pinned 2.1.348 binary emits in stream-json
+  // mode when a plugin PreToolUse hook times out: exit stays 0, no stderr
+  // warning, and the tool call proceeds. The clean control is the same
+  // run's result line with no informational event.
+  const timeoutEvent = JSON.stringify({
+    type: "system",
+    subtype: "informational",
+    content:
+      "A hook of the \"jumi-review-shell-sandbox\" plugin didn't answer in time, so it didn't check this action.",
+    level: "warning",
+    tag: "hook_no_verdict",
+    hook_no_verdict: {
+      hook_event: "PreToolUse",
+      tool_use_id: "toolu_jumi_probe",
+      timed_out: true,
+      plugin_id: "jumi-review-shell-sandbox@inline",
+      plugin_root: "/tmp/probe-plugin",
+    },
+  });
+  const resultEvent = JSON.stringify({ type: "result", subtype: "success", result: "JUMI-CLAUDE-FLAG-PROBE-OK" });
+  const run = (stdout: string) => ({ code: 0, stdout, stderr: "", timedOut: false });
+
+  test("accepts the captured hook_no_verdict event as the fail-closed signal", () => {
+    const judged = judgeReviewSandboxHookSignal(run(`${timeoutEvent}\n${resultEvent}\n`), "failure");
+    expect(judged.ok).toBe(true);
+    expect(judged.observed).toContain("timed out");
+    expect(judged.observed).toContain("didn't answer in time");
+  });
+
+  test("rejects a failure expectation when the binary emitted no hook_no_verdict", () => {
+    expect(judgeReviewSandboxHookSignal(run(`${resultEvent}\n`), "failure").ok).toBe(false);
+  });
+
+  test("accepts a clean run behind a silent hook and rejects it as a failure", () => {
+    const clean = run(`${resultEvent}\n`);
+    expect(judgeReviewSandboxHookSignal(clean, "clean").ok).toBe(true);
+    expect(judgeReviewSandboxHookSignal(clean, "failure").ok).toBe(false);
+    expect(judgeReviewSandboxHookSignal(run(`${timeoutEvent}\n${resultEvent}\n`), "clean").ok).toBe(false);
   });
 });
 

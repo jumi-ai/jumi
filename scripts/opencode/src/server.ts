@@ -41,6 +41,7 @@ import {
   mapServerAdmission,
   webhookPolicyFor,
 } from "./gitea_admission.ts";
+import { renderGithubMetrics } from "./github_metrics.ts";
 import {
   decideGithubRateLimitRetry,
   githubRateLimitResetAtMs,
@@ -1064,7 +1065,7 @@ export async function reclaimExpiredJobs(
   api: ReviewApi,
   config: ServiceConfig,
   logger: (message: string) => void = log,
-  opts?: { nowMs?: number; now?: () => number } | number
+  opts?: { nowMs?: number; now?: () => number; routerKey?: object } | number
 ): Promise<ReclaimResultSummary> {
   await resumePendingHandoffs(store, api, config, logger).catch(() => undefined);
   await drainAutomergeReconcile(store, api, config, logger).catch(() => undefined);
@@ -1187,6 +1188,13 @@ export async function reclaimExpiredJobs(
   try {
     if ((config.forge ?? "gitea").toLowerCase() === "github") {
       const { recoverPiFollowupAbortsOnTick } = await import("./pi_followup_abort_retry.ts");
+      const tickOpts = typeof opts === "number" ? { nowMs: opts } : opts;
+      const nowMs =
+        typeof tickOpts?.now === "function"
+          ? tickOpts.now()
+          : typeof tickOpts?.nowMs === "number"
+            ? tickOpts.nowMs
+            : undefined;
       await recoverPiFollowupAbortsOnTick({
         store: store as never,
         api: api as never,
@@ -1195,7 +1203,12 @@ export async function reclaimExpiredJobs(
           home: config.home,
           forgeKind: config.forge,
           harnessMode: (config as { harnessMode?: string }).harnessMode,
+          ...(typeof (config as { pickupLabel?: unknown }).pickupLabel === "string"
+            ? { pickupLabel: (config as { pickupLabel?: string }).pickupLabel }
+            : {}),
         },
+        ...(nowMs !== undefined ? { nowMs } : {}),
+        ...(tickOpts?.routerKey ? { routerKey: tickOpts.routerKey } : {}),
         logger,
       });
     }
@@ -2192,7 +2205,7 @@ export async function startReviewer(config: ServiceConfig, deps: StartReviewerDe
   const { automergeDeprecationWarning } = await import("./config.ts");
   const automergeWarning = automergeDeprecationWarning(process.env);
   if (automergeWarning) logger(automergeWarning);
-  const api = deps.api ?? createForge(config);
+  const api = deps.api ?? createForge({ ...config, component: config.role === "router" ? "router" : "engine" });
   // The board's close-then-reopen kick needs the full forge client. deps.api
   // is a narrower ReviewApi test seam without close/reopenPullRequest, so it
   // is never cast to the board forge: with the real client this binding keeps
@@ -2237,6 +2250,7 @@ export async function startReviewer(config: ServiceConfig, deps: StartReviewerDe
           privateKey: config.githubAppPrivateKey,
           timeoutMs: GITHUB_APP_SUBSCRIPTIONS_TIMEOUT_MS,
           log: logger,
+          component: "router",
         });
         githubAppWarnings = status.warnings;
       } catch (err) {
@@ -2251,7 +2265,7 @@ export async function startReviewer(config: ServiceConfig, deps: StartReviewerDe
         queue: store,
         logger,
         renderMetrics: async () =>
-          `${await renderQueueMetrics(store)}${renderWebhookMetrics()}${await renderLedgerMetrics(store)}`,
+          `${await renderQueueMetrics(store)}${renderWebhookMetrics()}${renderGithubMetrics()}${await renderLedgerMetrics(store)}`,
         getPR: (owner, repo, index) => api.getPR(owner, repo, index),
         ciApi: api,
         ciHome: config.home,
