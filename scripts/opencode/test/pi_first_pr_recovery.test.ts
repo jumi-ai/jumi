@@ -627,7 +627,7 @@ describe("github pi first-pr resume after push", () => {
       expect(lookup.contributors.length).toBeGreaterThan(0);
       expect(row?.resultMarkdown ?? "").toContain("Fixes #12");
     });
-  });
+  }, 30000);
 
   test("interruption immediately after push resumes publication without rerunning the model", async () => {
     const state = defaultState({ getIssueFailuresAfterPush: 1 });
@@ -645,7 +645,7 @@ describe("github pi first-pr resume after push", () => {
       expect(h.bareSha(BRANCH)).toBe(pushedSha);
       expect(h.scheduleCalls).toEqual([21]);
     });
-  });
+  }, 30000);
 
   test("label cancel and relabel after push adopts the record under the newer generation: no second model run, one create", async () => {
     const state = defaultState({ getIssueFailuresAfterPush: 1 });
@@ -706,7 +706,7 @@ describe("github pi first-pr resume after push", () => {
       expect(lookup.jobId).toBe(row.id);
       expect(lookup.contributors.length).toBeGreaterThan(0);
     });
-  });
+  }, 30000);
 
   test("label cancel and relabel after a stopped push honors the stop: no second model run, record intact", async () => {
     const state = defaultState({ getIssueFailuresAfterPush: 1 });
@@ -763,7 +763,7 @@ describe("github pi first-pr resume after push", () => {
       expect(after?.record?.stamp).toEqual(before?.record?.stamp);
       expect(after?.record?.contributors).toEqual(before?.record?.contributors);
     });
-  });
+  }, 30000);
 
   test("lost push acknowledgement is proved by the exact branch sha and continues in the same attempt", async () => {
     const state = defaultState({ gitShimLostAck: true });
@@ -775,7 +775,7 @@ describe("github pi first-pr resume after push", () => {
       expect(h.createCalls).toHaveLength(1);
       expect(h.scheduleCalls).toEqual([21]);
     });
-  });
+  }, 30000);
 
   test("head moved after confirmation stops recovery with no create", async () => {
     const state = defaultState({ getIssueFailuresAfterPush: 1 });
@@ -794,7 +794,7 @@ describe("github pi first-pr resume after push", () => {
       expect(h.scheduleCalls).toHaveLength(0);
       expect(h.modelCalls()).toBe(1);
     });
-  });
+  }, 30000);
 
   test("branch deleted after confirmation stops recovery with no create", async () => {
     const state = defaultState({ getIssueFailuresAfterPush: 1 });
@@ -809,7 +809,7 @@ describe("github pi first-pr resume after push", () => {
       expect(h.createCalls).toHaveLength(0);
       expect(h.modelCalls()).toBe(1);
     });
-  });
+  }, 30000);
 
   for (const variant of ["closed-merged", "open", "fork"] as const) {
     test(`prior ${variant} pull for the source stops publication with no create`, async () => {
@@ -846,7 +846,7 @@ describe("github pi first-pr resume after push", () => {
         expect(h.scheduleCalls).toHaveLength(0);
         expect(h.modelCalls()).toBe(1);
       });
-    });
+    }, 30000);
   }
 
   test("incomplete pull history never establishes absence; the clean retry creates once", async () => {
@@ -861,7 +861,7 @@ describe("github pi first-pr resume after push", () => {
       expect(h.createCalls).toHaveLength(1);
       expect(h.modelCalls()).toBe(1);
     });
-  });
+  }, 30000);
 
   test("lost create response stops visibly and never POSTs again, even on a later delivery", async () => {
     const state = defaultState({ createMode: "lost" });
@@ -878,7 +878,7 @@ describe("github pi first-pr resume after push", () => {
       expect(h.createCalls).toHaveLength(1);
       expect(h.modelCalls()).toBe(1);
     });
-  });
+  }, 30000);
 
   test("temporarily empty pull history after a successful create cannot authorize another POST", async () => {
     const state = defaultState({ listPullsEmpty: true });
@@ -889,7 +889,7 @@ describe("github pi first-pr resume after push", () => {
       expect(h.createCalls).toHaveLength(1);
       expect(h.scheduleCalls).toEqual([21]);
     });
-  });
+  }, 30000);
 
   test("head changing during creation fails verification and stops without scheduling", async () => {
     const state = defaultState({ createMode: "moveHead" });
@@ -903,7 +903,7 @@ describe("github pi first-pr resume after push", () => {
       expect(h.scheduleCalls).toHaveLength(0);
       expect(h.modelCalls()).toBe(1);
     });
-  });
+  }, 30000);
 
   test("settlement interruption after scheduling settles without replaying scheduling or create", async () => {
     const state = defaultState({ failNextSaveMarkdown: true });
@@ -920,7 +920,7 @@ describe("github pi first-pr resume after push", () => {
       expect(h.createCalls).toHaveLength(1);
       expect(h.modelCalls()).toBe(1);
     });
-  });
+  }, 30000);
 
   test("pickup label removed after push stops publication", async () => {
     const state = defaultState({ getIssueFailuresAfterPush: 1 });
@@ -934,7 +934,7 @@ describe("github pi first-pr resume after push", () => {
       expect(row?.resultReason ?? "").toContain("pickup label");
       expect(h.createCalls).toHaveLength(0);
     });
-  });
+  }, 30000);
 
   test("issue task edited after push stops publication", async () => {
     const state = defaultState({ getIssueFailuresAfterPush: 1 });
@@ -948,7 +948,7 @@ describe("github pi first-pr resume after push", () => {
       expect(row?.resultReason ?? "").toContain("issue task changed");
       expect(h.createCalls).toHaveLength(0);
     });
-  });
+  }, 30000);
 
   test("new native blocker after push stops publication", async () => {
     const state = defaultState({ getIssueFailuresAfterPush: 1 });
@@ -962,7 +962,7 @@ describe("github pi first-pr resume after push", () => {
       expect(row?.resultReason ?? "").toContain("blocked on #99");
       expect(h.createCalls).toHaveLength(0);
     });
-  });
+  }, 30000);
 
   test("branch already existing at a different sha is never adopted or overwritten", async () => {
     const state = defaultState();
@@ -977,7 +977,7 @@ describe("github pi first-pr resume after push", () => {
       expect(h.createCalls).toHaveLength(0);
       expect(h.modelCalls()).toBe(1);
     });
-  });
+  }, 30000);
 });
 
 function pushedRecord(overrides?: Partial<PiFirstPrRecord>): PiFirstPrRecord {

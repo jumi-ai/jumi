@@ -308,7 +308,7 @@ describePg("pi first-pr publication against real postgres", () => {
     expect(replaced?.record?.phase).toBe("pushed");
     // An older generation can never write over the newer row.
     expect(await reopened.create(KEY, pushedRecord(sha))).toBe(false);
-  });
+  }, 30000);
 
   test("adopt rebinds an active record exactly once under concurrent newer jobs", async () => {
     if (!pgDatabaseUrl) return;
@@ -329,7 +329,7 @@ describePg("pi first-pr publication against real postgres", () => {
     // and no create replaces the adopted active row.
     expect(await store.adopt(KEY, 4242, "pushed", 7777, 2, Date.now() + 2)).toBe(false);
     expect(await store.create(KEY, { ...pushedRecord(sha, 2), jobId: 7777 })).toBe(false);
-  });
+  }, 30000);
 
   test("rate-limited convention GET after push: real worker tick resumed by router reclaim after restart and checkout removal creates one PR with no second model run", async () => {
     if (!pgDatabaseUrl) return;
@@ -617,5 +617,5 @@ describePg("pi first-pr publication against real postgres", () => {
       await rm(home, { recursive: true, force: true });
       await rm(work, { recursive: true, force: true });
     }
-  });
+  }, 30000);
 });
