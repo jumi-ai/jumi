@@ -13,6 +13,7 @@ import type { AutomergeLabelList } from "./automerge_decision.ts";
 import { resolveSuggestionHoldOptIn } from "./automerge_label_admission.ts";
 import { extractWorkingIssueNumber } from "./gitea_issues.ts";
 import { loadOwnerLoginLists } from "./owner_login_lists.ts";
+import { normalizeBlankTrustedSenders } from "./permissions.ts";
 import type { Forge } from "./ports.ts";
 import { fallbackPolicyDeployment, type RepoPolicyFileApi, resolveRepoPolicy } from "./repo_policy.ts";
 import {
@@ -22,7 +23,6 @@ import {
   isOwnerFileUnreadableError,
   isRiskBlockingEnabled,
   loadEffectiveBlockingQuestionAuthors,
-  loadRepoSettings,
   type RepoSettingsLoad,
 } from "./repo_settings.ts";
 import type { EffectiveReviewPolicy, ReviewStatusHoldInput } from "./review_effective.ts";
@@ -139,12 +139,25 @@ export async function loadReviewPublishPolicyStrict(input: ReviewPublishPolicyIn
       blockingQuestionAuthors: input.blockingQuestionAuthors,
       suggestionCap: MAX_SUGGESTION_FINDINGS,
       settingsForHold: undefined,
-      holdTrusted: input.trustedSenderLogins,
+      // A raw deployment `[]` (unset env) is unconfigured, not an explicit
+      // deny-all list: normalize it the way the publisher's effective
+      // derivation does so label admission falls back to collaborator check.
+      holdTrusted: normalizeBlankTrustedSenders(input.trustedSenderLogins),
       defaultBranch,
     };
   }
   const ownerLists = await loadOwnerLoginLists(input.api, input.owner, log);
-  const settings = await loadRepoSettings(input.api, input.owner, input.repo, defaultBranch);
+  // Derive hold settings/trust exactly as the publisher does
+  // (`resolveRepoPolicy` -> owner/repo trusted senders capped by the
+  // deployment list; `[]` from an unset deployment list becomes
+  // `undefined`, never a deny-all raw list). `onUnreadable: "throw"`
+  // keeps strict recovery withholding writes on a policy read error.
+  const holdPolicy = await resolveRepoPolicy(
+    { api: input.api, owner: input.owner, repo: input.repo, ref: defaultBranch },
+    fallbackPolicyDeployment({ trustedSenderLogins: input.trustedSenderLogins }),
+    { onUnreadable: "throw" }
+  );
+  const settings = holdPolicy.load;
   const blockingQuestionAuthors = effectiveBlockingQuestionAuthors(input.blockingQuestionAuthors, settings, {
     ownerLogins: ownerLists.blockingQuestionAuthors,
   });
@@ -154,7 +167,7 @@ export async function loadReviewPublishPolicyStrict(input: ReviewPublishPolicyIn
     blockingQuestionAuthors,
     suggestionCap,
     settingsForHold: settings,
-    holdTrusted: input.trustedSenderLogins,
+    holdTrusted: holdPolicy.trustedSenderLogins,
     defaultBranch,
   };
 }

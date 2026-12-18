@@ -1,7 +1,6 @@
 import type { Check, Comment, PullReview } from "./ports.ts";
 import type { ReviewApi } from "./review.ts";
 import { CHECK_CONTEXT as REVIEW_CHECK_CONTEXT } from "./review.ts";
-import { needsSingleFilePath, prepareReviewComment, singleFilePathFromFiles } from "./review_effective.ts";
 import { errorMessage } from "./util/error.ts";
 
 /** Verdict status context shared with `review.ts` (`CHECK_CONTEXT`). */
@@ -209,23 +208,6 @@ export async function findPiRecoveryStatus(opts: {
     throw new Error(
       `pi recovery withholds writes for row ${opts.rowId}: attributable status differs from expected ${opts.expectedState}`
     );
-  }
-  return undefined;
-}
-
-/** Single-file path for `L<n>:` findings; undefined keeps today's counting exactly. */
-export async function singleFilePathForRecovery(
-  api: ReviewApi,
-  owner: string,
-  repo: string,
-  prNumber: number,
-  markdown: string
-): Promise<string | undefined> {
-  if (!needsSingleFilePath(prepareReviewComment(markdown).cleanComment)) return undefined;
-  try {
-    return singleFilePathFromFiles(markdown, await api.getPRFiles(owner, repo, prNumber));
-  } catch {
-    /* fail-open: count without the path */
   }
   return undefined;
 }

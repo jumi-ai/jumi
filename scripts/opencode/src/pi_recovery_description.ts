@@ -1,99 +1,29 @@
 /**
  * Fallback effective-status expectation for Pi Gitea recovery (jumi#1382).
  *
- * Used only when no saved or strictly resolved outcome exists: recomputes
- * the publisher's effective verdict (and its incomplete-no-findings skip
- * expectation) from the saved markdown so attribution never upgrades a
- * failure with no blocking findings to a green success.
+ * Used only when no saved or strictly resolved outcome exists.
+ * `resolvePiRecoveryOutcome` returns a `PublishedReviewOutcome` for every
+ * non-incomplete verdict (`derivePublishedReviewOutcome` returns
+ * `undefined` only for `parsed.verdict.incomplete`), so this fallback only
+ * ever runs on an incomplete markdown — where there is no effective state
+ * or description to expect. The non-incomplete derivation lives solely in
+ * `derivePublishedReviewOutcome`; duplicating it here would force every
+ * policy/count change to mirror a second copy.
  */
 
-import {
-  assembleReviewComment,
-  carriedStatusReason,
-  deriveEffectivePublication,
-  INCOMPLETE_NO_FINDINGS_REASON,
-  type PublishedReviewOutcome,
-  postedStatusOfOutcome,
-  prepareReviewComment,
-  truncatedStatusDescription,
-} from "./review_effective.ts";
-import { hasBlockingFindings, MAX_SUGGESTION_FINDINGS } from "./verdict.ts";
+import { prepareReviewComment, truncatedStatusDescription } from "./review_effective.ts";
 
-export interface PiRecoveryExpectedInput {
-  markdown: string;
-  previousFindings?: readonly string[];
-  reviewRound?: number;
-  blockingQuestionAuthors?: readonly string[];
-  prAuthor?: string | undefined;
-  singleFilePath?: string;
-  escalationBypassCheck?: string | null;
-  risksBlock?: boolean;
-  suggestionCap?: number;
-  maintainerQuestionsHoldEnabled?: boolean;
-  savedOutcome?: PublishedReviewOutcome | null;
-}
-
-export function piRecoveryEffectiveDescription(input: PiRecoveryExpectedInput): {
-  state: "success" | "failure" | undefined;
-  reason: string | undefined;
-  postedState?: "success" | "failure" | "pending";
-  postedDescription?: string;
-  incompleteNoFindings?: boolean;
+export function piRecoveryEffectiveDescription(markdown: string): {
+  state: undefined;
+  reason: undefined;
 } {
-  if (input.savedOutcome) {
-    const posted = postedStatusOfOutcome(input.savedOutcome);
-    return {
-      state: input.savedOutcome.state,
-      reason: input.savedOutcome.reason,
-      postedState: posted.state,
-      postedDescription: posted.description,
-      ...(input.savedOutcome.incompleteNoFindings ? { incompleteNoFindings: true } : {}),
-    };
+  if (!prepareReviewComment(markdown).parsed.verdict.incomplete) {
+    // Invariant break: a non-incomplete verdict must have resolved an
+    // outcome above. Throw so recovery withholds writes instead of
+    // guessing an expectation from a duplicated derivation.
+    throw new Error("pi recovery effective description: non-incomplete verdict unexpectedly unresolved");
   }
-  const prepared = prepareReviewComment(input.markdown);
-  if (prepared.parsed.verdict.incomplete) return { state: undefined, reason: undefined };
-  // Mirror the publisher's incomplete branch: a failure trailer with no
-  // published blocking finding expects the failure skip status, never the
-  // upgraded success the effective-verdict derivation would pick.
-  if (
-    prepared.parsed.verdict.state === "failure" &&
-    !hasBlockingFindings(prepared.cleanComment, { singleFilePath: input.singleFilePath })
-  ) {
-    return {
-      state: "failure",
-      reason: INCOMPLETE_NO_FINDINGS_REASON,
-      postedState: "failure",
-      postedDescription: INCOMPLETE_NO_FINDINGS_REASON,
-      incompleteNoFindings: true,
-    };
-  }
-  const assembled = assembleReviewComment({
-    prepared,
-    ...(input.singleFilePath !== undefined ? { singleFilePath: input.singleFilePath } : {}),
-    suggestionCap: input.suggestionCap ?? MAX_SUGGESTION_FINDINGS,
-  });
-  const derived = deriveEffectivePublication({
-    parsed: prepared.parsed,
-    comment: assembled.comment,
-    ...(input.singleFilePath !== undefined ? { singleFilePath: input.singleFilePath } : {}),
-    ...(input.previousFindings ? { previousFindings: input.previousFindings } : {}),
-    ...(input.reviewRound !== undefined ? { reviewRound: input.reviewRound } : {}),
-    ...(input.prAuthor !== undefined ? { prAuthor: input.prAuthor } : {}),
-    ...(input.escalationBypassCheck !== undefined ? { escalationBypassCheck: input.escalationBypassCheck } : {}),
-    resultMarkdown: input.markdown,
-    policy: {
-      blockingQuestionAuthors: input.blockingQuestionAuthors,
-      risksBlock: input.risksBlock ?? true,
-      maintainerQuestionsHoldEnabled: input.maintainerQuestionsHoldEnabled ?? true,
-    },
-  });
-  const reason = carriedStatusReason(derived.effectiveVerdict, assembled.comment);
-  return {
-    state: derived.effectiveVerdict.state,
-    reason,
-    postedState: derived.effectiveVerdict.state,
-    postedDescription: reason,
-  };
+  return { state: undefined, reason: undefined };
 }
 
 /** Forge-limited comparison form of the effective reason. */

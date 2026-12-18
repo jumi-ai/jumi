@@ -705,6 +705,81 @@ describe("Pi review policy recovery (jumi#1382)", () => {
     expect(state.reviews.filter((review) => (review.body ?? "").includes("### Jumi review"))).toHaveLength(1);
   });
 
+  test("strict recovery without a saved outcome recognizes label-forced suggestion holds when deployment trust is unset", async () => {
+    // Regression: strict recovery used the raw deployment trust list (`[]`
+    // when TRUSTED_SENDER_LOGINS is unset) instead of the publisher's
+    // effective list (`undefined` -> collaborator check). A collaborator-
+    // added `automerge` label therefore replayed as no hold: the pending
+    // hold status was skipped and overwritten with success, and the
+    // skip-note status mismatched. Both cases must replay with no writes.
+    for (const testCase of [
+      {
+        name: "pending hold",
+        repoYaml: "automerge: true\n",
+        statusState: "pending",
+        statusDescription: "1 suggestion waiting for follow-up",
+      },
+      {
+        name: "skip note",
+        repoYaml: "automerge: true\nfollowup_on_suggestions: false\n",
+        statusState: "success",
+        statusDescription: "1 suggestion (follow-up skipped: suggestions disabled)",
+      },
+    ] as const) {
+      const store = new MemoryReviewJobStore();
+      const row = await seedRow(store, ONE_SUGGESTION);
+      const state = effects();
+      state.reviews.push({
+        id: 11,
+        body:
+          `<!-- jumi-review:${OWNER}/${REPO}#${row.prNumber} -->\n` +
+          `<!-- jumi-review-row: ${row.id} -->\n### Jumi review\n\nReviewed commit: \`${HEAD}\`\n\n${RUNNER}\n\n${ONE_SUGGESTION}\n`,
+        user: { login: BOT },
+        state: "APPROVED",
+        commit_id: HEAD,
+      } as PullReview);
+      state.statuses.push({
+        id: 21,
+        context: "jumi/opencode-review",
+        state: testCase.statusState,
+        description: testCase.statusDescription,
+        target_url: `https://gitea.example/${OWNER}/${REPO}/pulls/${row.prNumber}#jumi-review-row-${row.id}`,
+      } as Check);
+      const api = policyForge(state, {
+        prNumber: row.prNumber,
+        repoYaml: testCase.repoYaml,
+        getPR: async () =>
+          makePR({
+            number: row.prNumber,
+            head: makeBranch({ sha: HEAD }),
+            user: makeUser({ login: "alice" }),
+            state: "open",
+            merged: false,
+            labels: [{ name: "automerge" }],
+          }),
+      });
+      (api as unknown as Record<string, unknown>)["listIssueTimeline"] = async () => [
+        { event: "labeled", label: "automerge", actor: { login: "maintainer" } },
+      ];
+      (api as unknown as Record<string, unknown>)["getCollaboratorPermission"] = async () => ({
+        permission: "write",
+        role_name: "write",
+      });
+      const result = await publishPiPersistedReview(
+        api,
+        cfg({ automergeEnabled: true, trustedSenderLogins: [] }),
+        row,
+        () => undefined,
+        store
+      );
+      expect({ case: testCase.name, result }).toEqual({ case: testCase.name, result: { status: "posted" } });
+      expect(state.writes).toEqual({ reviews: 0, comments: 0, statuses: 0 });
+      expect(statusesOf(state)).toEqual([{ state: testCase.statusState, description: testCase.statusDescription }]);
+      const saved = (await store.get(row.id))?.recoveryOutcome;
+      expect(saved?.statusDescription).toBe(testCase.statusDescription);
+    }
+  });
+
   test("incomplete-no-findings recovery posts one failure status, no verdict, and repeats without writes", async () => {
     for (const withOutcome of [true, false]) {
       const store = new MemoryReviewJobStore();

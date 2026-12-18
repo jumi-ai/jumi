@@ -338,8 +338,8 @@ export function deriveFinalReviewStatus(input: {
   return { state, description, suggestionHoldPending, maintainerHeld };
 }
 
-/** Carried-review status description override shared by publisher and recovery. */
-export function carriedStatusReason(
+/** Carried-review status description override for the final-status and saved-outcome derivations. */
+function carriedStatusReason(
   effective: { state: "success" | "failure"; description: string },
   comment: string
 ): string {

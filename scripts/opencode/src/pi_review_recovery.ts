@@ -34,7 +34,7 @@
 
 import { piRecoveryEffectiveDescription, piRecoveryTruncatedDescription } from "./pi_recovery_description.ts";
 import { resolvePiRecoveryOutcome } from "./pi_recovery_expected.ts";
-import { findPiRecoveryStatus, findPiRecoveryVerdict, singleFilePathForRecovery } from "./pi_review_effects.ts";
+import { findPiRecoveryStatus, findPiRecoveryVerdict } from "./pi_review_effects.ts";
 import type { ReviewApi, ReviewResult } from "./review.ts";
 import {
   INCOMPLETE_NO_FINDINGS_REASON,
@@ -227,24 +227,13 @@ export async function readPiRecoveryAttribution(opts: {
       skipVerdictSearch = outcome.incompleteNoFindings === true;
       if (skipVerdictSearch) expectedState = undefined;
     } else {
-      const singleFilePath = await singleFilePathForRecovery(
-        opts.api,
-        opts.owner,
-        opts.repo,
-        opts.prNumber,
-        opts.markdown
-      );
-      const effective = piRecoveryEffectiveDescription({
-        markdown: opts.markdown,
-        ...(opts.previousFindings ? { previousFindings: opts.previousFindings } : {}),
-        ...(opts.reviewRound !== undefined ? { reviewRound: opts.reviewRound } : {}),
-        ...(singleFilePath ? { singleFilePath } : {}),
-      });
+      // `resolvePiRecoveryOutcome` returns undefined only for an incomplete
+      // verdict: no effective state/description exists to expect, so the
+      // attribution searches below run with both undefined (unchanged).
+      const effective = piRecoveryEffectiveDescription(opts.markdown);
       expectedState = effective.state;
-      expectedStatusState = effective.postedState ?? effective.state;
-      expectedTruncated = piRecoveryTruncatedDescription(effective.postedDescription ?? effective.reason);
-      skipVerdictSearch = effective.incompleteNoFindings === true;
-      if (skipVerdictSearch) expectedState = undefined;
+      expectedStatusState = effective.state;
+      expectedTruncated = piRecoveryTruncatedDescription(effective.reason);
     }
   }
   const attributionRunner = outcome?.runner ?? opts.runner;
