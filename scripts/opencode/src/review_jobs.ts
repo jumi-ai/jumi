@@ -104,8 +104,8 @@ import {
 import { transferStrictSlotOnEnqueue } from "./strict_refresh_obligation.ts";
 import {
   MemoryStrictRefreshSlotStore,
+  migrateStrictRefreshSlots,
   PgStrictRefreshSlotStore,
-  STRICT_REFRESH_SLOTS_SCHEMA_SQL,
   type StrictRefreshSlotStore,
 } from "./strict_refresh_queue.ts";
 import { deleteReviewStuckLatch } from "./stuck.ts";
@@ -4847,18 +4847,8 @@ export class PgReviewJobStore implements ReviewJobStore {
         await tx.unsafe(`ALTER TABLE runner_cooldowns ADD COLUMN IF NOT EXISTS fingerprint TEXT`);
         await tx.unsafe(ISSUE_HANDOFFS_SCHEMA_SQL);
         await tx.unsafe(REVIEW_HANDOVER_PENDING_SCHEMA_SQL);
-        await tx.unsafe(STRICT_REFRESH_SLOTS_SCHEMA_SQL);
+        await migrateStrictRefreshSlots(tx);
         await tx.unsafe(PI_FOLLOWUP_ABORT_RECOVERY_SCHEMA_SQL);
-        await tx.unsafe(`ALTER TABLE strict_refresh_slots ADD COLUMN IF NOT EXISTS laps INTEGER NOT NULL DEFAULT 0`);
-        await tx.unsafe(`ALTER TABLE strict_refresh_slots ADD COLUMN IF NOT EXISTS pending_job JSONB`);
-        await tx.unsafe(
-          `ALTER TABLE strict_refresh_slots ADD COLUMN IF NOT EXISTS generation BIGINT NOT NULL DEFAULT 1`
-        );
-        await tx.unsafe(`ALTER TABLE strict_refresh_slots ADD COLUMN IF NOT EXISTS phase TEXT NOT NULL DEFAULT 'held'`);
-        await tx.unsafe(`ALTER TABLE strict_refresh_slots ADD COLUMN IF NOT EXISTS due_at TIMESTAMPTZ`);
-        await tx.unsafe(`ALTER TABLE strict_refresh_slots ADD COLUMN IF NOT EXISTS retry_marker TEXT`);
-        await tx.unsafe(`ALTER TABLE strict_refresh_slots ADD COLUMN IF NOT EXISTS last_error TEXT`);
-        await tx.unsafe(`CREATE SEQUENCE IF NOT EXISTS strict_refresh_generation_seq`);
         await tx.unsafe(FOLLOW_UP_WAKE_CAUSES_SCHEMA_SQL);
         await tx.unsafe(AUTOMERGE_RECONCILE_SCHEMA_SQL);
         await tx.unsafe(PUSH_CONFIRM_SCHEMA_SQL);

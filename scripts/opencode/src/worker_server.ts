@@ -232,7 +232,7 @@ async function main() {
     token: config.opencodeWellKnownToken,
     logger: log,
   });
-  const api = createForge(config);
+  const api = createForge({ ...config, component: "worker" });
   const store: ReviewJobStore | undefined = config.databaseUrl
     ? await createPgReviewJobStore(config.databaseUrl, { migrate: !isJobMode() })
     : undefined;

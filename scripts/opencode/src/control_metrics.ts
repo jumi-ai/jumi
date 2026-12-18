@@ -1,5 +1,6 @@
 import type { EngineResult } from "./engine.ts";
 import { resolveQuotaResetAtMs } from "./engine.ts";
+import { renderGithubMetrics } from "./github_metrics.ts";
 import { looksLikeProviderUnavailable } from "./infra.ts";
 import { isPolicyRefusalText } from "./policy_refusal.ts";
 import type { JobKind } from "./review_jobs.ts";
@@ -364,5 +365,5 @@ export function renderProcessMetrics(): string {
  * here would double totals for anyone scraping every pod. Scrape the router for totals.
  */
 export function renderEphemeralMetrics(): string {
-  return renderTokenExporterHealth();
+  return `${renderTokenExporterHealth()}${renderGithubMetrics()}`;
 }

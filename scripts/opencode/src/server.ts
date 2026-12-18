@@ -41,6 +41,7 @@ import {
   mapServerAdmission,
   webhookPolicyFor,
 } from "./gitea_admission.ts";
+import { renderGithubMetrics } from "./github_metrics.ts";
 import {
   decideGithubRateLimitRetry,
   githubRateLimitResetAtMs,
@@ -2204,7 +2205,7 @@ export async function startReviewer(config: ServiceConfig, deps: StartReviewerDe
   const { automergeDeprecationWarning } = await import("./config.ts");
   const automergeWarning = automergeDeprecationWarning(process.env);
   if (automergeWarning) logger(automergeWarning);
-  const api = deps.api ?? createForge(config);
+  const api = deps.api ?? createForge({ ...config, component: config.role === "router" ? "router" : "engine" });
   // The board's close-then-reopen kick needs the full forge client. deps.api
   // is a narrower ReviewApi test seam without close/reopenPullRequest, so it
   // is never cast to the board forge: with the real client this binding keeps
@@ -2249,6 +2250,7 @@ export async function startReviewer(config: ServiceConfig, deps: StartReviewerDe
           privateKey: config.githubAppPrivateKey,
           timeoutMs: GITHUB_APP_SUBSCRIPTIONS_TIMEOUT_MS,
           log: logger,
+          component: "router",
         });
         githubAppWarnings = status.warnings;
       } catch (err) {
@@ -2263,7 +2265,7 @@ export async function startReviewer(config: ServiceConfig, deps: StartReviewerDe
         queue: store,
         logger,
         renderMetrics: async () =>
-          `${await renderQueueMetrics(store)}${renderWebhookMetrics()}${await renderLedgerMetrics(store)}`,
+          `${await renderQueueMetrics(store)}${renderWebhookMetrics()}${renderGithubMetrics()}${await renderLedgerMetrics(store)}`,
         getPR: (owner, repo, index) => api.getPR(owner, repo, index),
         ciApi: api,
         ciHome: config.home,
