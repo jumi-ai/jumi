@@ -267,16 +267,68 @@ describePg("pi first-pr publication against real postgres", () => {
     ]);
     expect(claimResults.filter(Boolean)).toHaveLength(1);
     expect((await reopened.get(KEY))?.record?.schedulingAttempted).toBe(true);
-    // A same-generation create still cannot replace the active row, but a
-    // strictly newer generation deliberately abandons and replaces it.
+    // `create` never replaces an active row — not same-generation, not
+    // older, and not even strictly newer: a newer generation rebinds the
+    // record with `adopt` so the verified push is never discarded.
     expect(await reopened.create(KEY, pushedRecord(sha))).toBe(false);
-    expect(await reopened.create(KEY, { ...pushedRecord(sha, 1), jobId: 5555 })).toBe(true);
+    expect(await reopened.create(KEY, { ...pushedRecord(sha, 1), jobId: 5555 })).toBe(false);
+    // Adoption is a CAS on the stored job and phase with a strictly
+    // greater generation; every mismatched guard refuses.
+    expect(await reopened.adopt(KEY, 9999, "created", 5555, 1, Date.now() + 4)).toBe(false);
+    expect(await reopened.adopt(KEY, 4242, "pushed", 5555, 1, Date.now() + 4)).toBe(false);
+    expect(await reopened.adopt(KEY, 4242, "created", 5555, 0, Date.now() + 4)).toBe(false);
+    expect(await reopened.adopt(KEY, 4242, "created", 5555, 1, Date.now() + 5)).toBe(true);
+    const adopted = await reopened.get(KEY);
+    expect(adopted?.record?.generation).toBe(1);
+    expect(adopted?.record?.jobId).toBe(5555);
+    expect(adopted?.record?.phase).toBe("created");
+    expect(adopted?.record?.verifiedSha).toBe(sha);
+    expect(adopted?.record?.branch).toBe(BRANCH);
+    expect(adopted?.record?.base).toBe("main");
+    expect(adopted?.record?.prNumber).toBe(21);
+    expect(adopted?.record?.schedulingAttempted).toBe(true);
+    // A same-generation adoption and any create still cannot write over
+    // the adopted active row.
+    expect(await reopened.adopt(KEY, 5555, "created", 6666, 1, Date.now() + 6)).toBe(false);
+    expect(await reopened.create(KEY, { ...pushedRecord(sha, 2), jobId: 6666 })).toBe(false);
+    // Only a terminal `stopped` row is replaceable by `create`.
+    const stopped = {
+      ...pushedRecord(sha, 1),
+      phase: "stopped" as const,
+      jobId: 5555,
+      stopReason: "manual reconciliation",
+      updatedAt: Date.now() + 7,
+    };
+    expect(await reopened.transition(KEY, ["created"], stopped)).toBe(true);
+    expect(await reopened.adopt(KEY, 5555, "stopped", 6666, 2, Date.now() + 8)).toBe(false);
+    expect(await reopened.create(KEY, { ...pushedRecord(sha, 1), jobId: 6666 })).toBe(true);
     const replaced = await reopened.get(KEY);
     expect(replaced?.record?.generation).toBe(1);
-    expect(replaced?.record?.jobId).toBe(5555);
+    expect(replaced?.record?.jobId).toBe(6666);
     expect(replaced?.record?.phase).toBe("pushed");
     // An older generation can never write over the newer row.
     expect(await reopened.create(KEY, pushedRecord(sha))).toBe(false);
+  });
+
+  test("adopt rebinds an active record exactly once under concurrent newer jobs", async () => {
+    if (!pgDatabaseUrl) return;
+    const sha = "d".repeat(40);
+    const store = new PgPiFirstPrPublicationStore(sql);
+    expect(await store.create(KEY, pushedRecord(sha))).toBe(true);
+    const results = await Promise.all([
+      store.adopt(KEY, 4242, "pushed", 5555, 1, Date.now() + 1),
+      store.adopt(KEY, 4242, "pushed", 6666, 1, Date.now() + 1),
+    ]);
+    expect(results.filter(Boolean)).toHaveLength(1);
+    const row = await store.get(KEY);
+    expect(row?.record?.generation).toBe(1);
+    expect([5555, 6666]).toContain(row?.record?.jobId ?? -1);
+    expect(row?.record?.phase).toBe("pushed");
+    expect(row?.record?.verifiedSha).toBe(sha);
+    // The losing job's stale expected jobId can never adopt afterwards,
+    // and no create replaces the adopted active row.
+    expect(await store.adopt(KEY, 4242, "pushed", 7777, 2, Date.now() + 2)).toBe(false);
+    expect(await store.create(KEY, { ...pushedRecord(sha, 2), jobId: 7777 })).toBe(false);
   });
 
   test("rate-limited convention GET after push: real worker tick resumed by router reclaim after restart and checkout removal creates one PR with no second model run", async () => {

@@ -199,6 +199,57 @@ async function requireLease(ctx: PiFirstPrContext, row: PiFirstPrRow): Promise<v
 }
 
 /**
+ * Rebind an active record to a strictly newer generation's job (a latch
+ * clear after `cancel`): the store CAS keeps the phase, verified SHA,
+ * branch, base, PR inputs, closing policy, verification note and writers,
+ * changing only jobId/generation/updatedAt. A refused, failed or lost
+ * adoption rereads the durable ownership and outcome before any further
+ * action: only this job's own landing may proceed to dispatch, anything
+ * else is the bounded infra retry on the same job.
+ */
+async function adoptRecordForNewerGeneration(ctx: PiFirstPrContext, row: PiFirstPrRow): Promise<PiFirstPrRow> {
+  const record = row.record!;
+  const jobId = ctx.provenanceJob!.jobId;
+  const generation = ctx.generation!;
+  const updatedAt = ctx.nowMs();
+  let adopted = false;
+  let adoptError: unknown;
+  try {
+    adopted = await ctx.firstPrPublications!.adopt(
+      keyOf(ctx),
+      record.jobId,
+      record.phase,
+      jobId,
+      generation,
+      updatedAt
+    );
+  } catch (err) {
+    adoptError = err;
+  }
+  if (!adopted || adoptError !== undefined) {
+    const fresh = await rereadRow(ctx, record);
+    const landed = fresh?.record;
+    if (
+      landed &&
+      landed.jobId === jobId &&
+      landed.generation === generation &&
+      landed.phase === record.phase &&
+      landed.verifiedSha === record.verifiedSha
+    ) {
+      return fresh;
+    }
+    throw infraError(
+      ctx,
+      record,
+      `newer-generation adoption ${adoptError !== undefined ? `failed (${causeOf(ctx, adoptError)}); ` : "lost a race; "}` +
+        `reread shows phase=${landed?.phase ?? "absent"}, generation=${landed?.generation ?? "absent"}, ` +
+        `jobId=${landed?.jobId ?? "absent"}; retrying publication`
+    );
+  }
+  return { ...row, jobId, record: { ...record, jobId, generation, updatedAt }, updatedAt };
+}
+
+/**
  * Clear a proven pre-push record, rereading the durable row after any
  * failed or refused clear and retrying once before giving up. Returns
  * undefined when the row is gone; otherwise returns the reread row so the
@@ -822,8 +873,8 @@ export async function resumePiFirstPrPublication(ctx: PiFirstPrContext): Promise
     await ctx.savePi({ kind: "skip", reason });
     return { status: "skipped", reason };
   }
-  const record = row.record;
-  const generationMatches = ctx.generation === undefined || ctx.generation === record.generation;
+  let record = row.record;
+  let generationMatches = ctx.generation === undefined || ctx.generation === record.generation;
   const taskMatches =
     piFirstPrTaskFingerprint({
       owner: ctx.owner,
@@ -833,14 +884,24 @@ export async function resumePiFirstPrPublication(ctx: PiFirstPrContext): Promise
       body: ctx.body,
     }) === record.taskFingerprint;
   if (record.phase === "stopped" && (!generationMatches || !taskMatches)) return undefined;
-  // A strictly newer generation (a latch clear deliberately retries the
-  // issue) abandons the older record: return undefined so normal flow
-  // proceeds, and the generation-aware `create` in
-  // `publishPiFirstPrAfterCommit` replaces the older-generation row. The
-  // record itself is left untouched here — no stale job may transition it.
+  // A strictly newer generation (the pickup label was removed and re-added:
+  // `cancel` cleared the latch, bumping its generation, and the re-label
+  // enqueued this job) must not abandon an active record. Once the push is
+  // confirmed, returning undefined here would rerun model work and commit
+  // a competing result, and a generation-aware `create` would then
+  // overwrite the verified record with a `stopped` row. Instead, under
+  // this job's current lease, rebind the record to this job and fall
+  // through to the existing phase handling with every publication input
+  // preserved. A changed task never adopts: the record stops visibly,
+  // exactly like a same-generation task change.
   if (ctx.generation !== undefined && ctx.generation > record.generation) {
     await requireLease(ctx, row);
-    return undefined;
+    if (!taskMatches) {
+      return stop(ctx, row, "issue task changed since the verified push; refusing publication");
+    }
+    row = await adoptRecordForNewerGeneration(ctx, row);
+    record = row.record!;
+    generationMatches = true;
   }
   if (!generationMatches) {
     // Strictly older generation: this stale job cannot write, but the
@@ -992,7 +1053,12 @@ export async function publishPiFirstPrAfterCommit(args: PiFirstPrAfterCommitArgs
   });
 
   // A pre-existing branch at a different sha is a competing result: never
-  // adopt it by name and never overwrite it with a push. Revalidate the
+  // adopt it by name and never overwrite it with a push. `create` replaces
+  // only a `stopped` row, so an active record (of any generation — e.g. a
+  // verified push from a job this generation superseded) makes the
+  // `stopped` create refuse and the bounded retry below fire instead of
+  // destroying that record; the retry resumes it via generation adoption.
+  // Revalidate the
   // lease before the (non-abort-aware) branch read and again immediately
   // before every durable write below: a cancel or reclaim landing during
   // those calls must not let this stale worker write a record or a skip.

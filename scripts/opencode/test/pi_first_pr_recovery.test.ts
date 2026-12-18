@@ -647,6 +647,67 @@ describe("github pi first-pr resume after push", () => {
     });
   });
 
+  test("label cancel and relabel after push adopts the record under the newer generation: no second model run, one create", async () => {
+    const state = defaultState({ getIssueFailuresAfterPush: 1 });
+    await withHarness(state, async (h) => {
+      await h.tick();
+      const pushedSha = h.bareSha(BRANCH)!;
+      expect(pushedSha).toBeTruthy();
+      expect(h.modelCalls()).toBe(1);
+      expect(h.createCalls).toHaveLength(0);
+      const before = await h.store.firstPrPublications.get(firstPrKey);
+      expect(before?.record?.phase).toBe("pushed");
+      expect(before?.record?.verifiedSha).toBe(pushedSha);
+      const generationBefore = before?.record?.generation ?? -1;
+
+      // Pickup label removed and re-added: the router cancel path clears
+      // the skip latch (bumping its generation) and cancels the queued
+      // work, then the re-label enqueues a fresh implement job carrying
+      // the bumped generation.
+      await h.store.clearIssueSkipLatch("kirmanak", "demo", 12);
+      await h.store.cancelQueuedForIssue("kirmanak", "demo", 12);
+      await h.store.enqueueIssue(makeIssueJob({ delivery: "delivery-relabelled" }));
+      h.releaseRow();
+      for (let i = 0; i < 3 && h.createCalls.length === 0; i += 1) {
+        await h.tick();
+        h.releaseRow();
+      }
+      const succeeded = h.store.rows.filter((row) => row.state === "succeeded");
+      expect(succeeded).toHaveLength(1);
+      const row = succeeded[0]!;
+      // The newer-generation job resumed only publication: one model run,
+      // one checkout, one correctly linked create on the original SHA.
+      expect(h.modelCalls()).toBe(1);
+      expect(h.checkoutCalls()).toBe(1);
+      expect(h.createCalls).toHaveLength(1);
+      expect(h.createCalls[0]?.head).toBe(BRANCH);
+      expect(h.createCalls[0]?.base).toBe("main");
+      expect(h.createCalls[0]?.body).toContain("Fixes #12");
+      expect(h.scheduleCalls).toEqual([21]);
+      expect(h.bareSha(BRANCH)).toBe(pushedSha);
+      expect(row.resultMarkdown ?? "").toContain("Fixes #12");
+      // The verified record survived adoption: rebound to the relabelled
+      // job and the bumped generation, with the pushed result intact.
+      const after = await h.store.firstPrPublications.get(firstPrKey);
+      expect(after?.record?.phase).toBe("created");
+      expect(after?.record?.generation).toBe(generationBefore + 1);
+      expect(after?.record?.jobId).toBe(row.id);
+      expect(after?.record?.verifiedSha).toBe(pushedSha);
+      expect(after?.record?.branch).toBe(before?.record?.branch);
+      expect(after?.record?.base).toBe(before?.record?.base);
+      expect(after?.record?.title).toBe(before?.record?.title);
+      expect(after?.record?.description).toBe(before?.record?.description);
+      expect(after?.record?.taskFingerprint).toBe(before?.record?.taskFingerprint);
+      expect(after?.record?.verifyNote).toBe(before?.record?.verifyNote);
+      expect(after?.record?.stamp).toEqual(before?.record?.stamp);
+      expect(after?.record?.contributors).toEqual(before?.record?.contributors);
+      const lookup = await h.store.provenance.lookupByHead("github", "kirmanak", "demo", pushedSha);
+      expect(lookup.status).toBe("known");
+      expect(lookup.jobId).toBe(row.id);
+      expect(lookup.contributors.length).toBeGreaterThan(0);
+    });
+  });
+
   test("lost push acknowledgement is proved by the exact branch sha and continues in the same attempt", async () => {
     const state = defaultState({ gitShimLostAck: true });
     await withHarness(state, async (h) => {
@@ -1108,26 +1169,77 @@ describe("pi first-pr resume unit gates", () => {
     expect(mutable.createCalls).toBe(0);
   });
 
-  test("newer generation abandons the older record and proceeds to normal flow", async () => {
+  test("newer generation adopts the active pushed record and resumes publication", async () => {
+    const store = new MemoryPiFirstPrPublicationStore();
+    const provenance = new MemoryProvenanceStore();
+    const mutable = { createCalls: 0, scheduleCalls: 0 };
+    const saves: unknown[] = [];
+    const original = pushedRecord({
+      verifyNote: "verification passed: tests green",
+      closingKeyword: "Fixes",
+    });
+    await store.create(firstPrKey, original);
+    // Adoption is a CAS on the stored job/phase with a strictly greater
+    // generation: wrong job, wrong phase and same generation all refuse.
+    expect(await store.adopt(firstPrKey, 12345, "pushed", 111, 4, Date.now())).toBe(false);
+    expect(await store.adopt(firstPrKey, 999, "prepared", 111, 4, Date.now())).toBe(false);
+    expect(await store.adopt(firstPrKey, 999, "pushed", 111, 3, Date.now())).toBe(false);
+    // `create` never replaces an active row, even from a newer generation:
+    // adoption is the only rebind path, so the verified push survives.
+    expect(await store.create(firstPrKey, pushedRecord({ generation: 4, jobId: 222 }))).toBe(false);
+    expect(await store.create(firstPrKey, pushedRecord({ generation: 9, jobId: 222 }))).toBe(false);
+    const result = await resumePiFirstPrPublication(
+      unitCtx({ store, provenance, api: unitApi(mutable), saves, generation: 4 })
+    );
+    expect(result).toEqual({ status: "pr", htmlUrl: "https://github.com/kirmanak/demo/pull/21", prNumber: 21 });
+    expect(mutable.createCalls).toBe(1);
+    const row = await store.get(firstPrKey);
+    expect(row?.record?.phase).toBe("created");
+    // Rebound to the newer job, with every publication input preserved.
+    expect(row?.record?.generation).toBe(4);
+    expect(row?.record?.jobId).toBe(111);
+    expect(row?.record?.verifiedSha).toBe(original.verifiedSha);
+    expect(row?.record?.branch).toBe(original.branch);
+    expect(row?.record?.base).toBe(original.base);
+    expect(row?.record?.title).toBe(original.title);
+    expect(row?.record?.description).toBe(original.description);
+    expect(row?.record?.taskFingerprint).toBe(original.taskFingerprint);
+    expect(row?.record?.closingKeyword).toBe(original.closingKeyword);
+    expect(row?.record?.verifyNote).toBe(original.verifyNote);
+    expect(row?.record?.stamp).toEqual(original.stamp);
+    expect(row?.record?.contributors).toEqual(original.contributors);
+    expect(row?.record?.publisher).toEqual(original.publisher);
+    // The created row is still active: a later create cannot replace it.
+    expect(await store.create(firstPrKey, pushedRecord({ generation: 5, jobId: 222 }))).toBe(false);
+    const lookup = await provenance.lookupByHead("github", "kirmanak", "demo", SHA_A);
+    expect(lookup.status).toBe("known");
+    expect(lookup.jobId).toBe(111);
+    expect(lookup.contributors).toContainEqual({ type: PI_GO_PROVIDER_ID, model: PI_GO_MODEL_ID });
+  });
+
+  test("newer generation with a changed task stops the active record instead of adopting it", async () => {
     const store = new MemoryPiFirstPrPublicationStore();
     const provenance = new MemoryProvenanceStore();
     const mutable = { createCalls: 0, scheduleCalls: 0 };
     const saves: unknown[] = [];
     await store.create(firstPrKey, pushedRecord());
     const result = await resumePiFirstPrPublication(
-      unitCtx({ store, provenance, api: unitApi(mutable), saves, generation: 4 })
+      unitCtx({
+        store,
+        provenance,
+        api: unitApi(mutable),
+        saves,
+        generation: 4,
+        body: "Please implement something else.",
+      })
     );
-    // Undefined hands the job back to normal implementation; the
-    // generation-aware create (asserted below) replaces the older row when
-    // the fresh attempt records its result.
-    expect(result).toBeUndefined();
-    expect(saves).toEqual([]);
+    expect(result?.status).toBe("skipped");
+    expect(JSON.stringify(result)).toContain("issue task changed");
     expect(mutable.createCalls).toBe(0);
     const row = await store.get(firstPrKey);
-    expect(row?.record?.phase).toBe("pushed");
-    expect(await store.create(firstPrKey, pushedRecord({ generation: 4, jobId: 222 }))).toBe(true);
-    expect((await store.get(firstPrKey))?.record?.generation).toBe(4);
-    expect((await store.get(firstPrKey))?.record?.jobId).toBe(222);
+    expect(row?.record?.phase).toBe("stopped");
+    expect(row?.record?.verifiedSha).toBe(SHA_A);
+    expect(row?.record?.generation).toBe(3);
   });
 
   test("older generation refuses stale publication without touching the record", async () => {
@@ -1143,9 +1255,11 @@ describe("pi first-pr resume unit gates", () => {
     expect(mutable.createCalls).toBe(0);
     const row = await store.get(firstPrKey);
     expect(row?.record?.phase).toBe("pushed");
-    // Same-generation and older-generation creates still cannot replace it.
+    // Same-generation, older-generation and newer-generation creates
+    // alike cannot replace an active row; only adoption rebinds it.
     expect(await store.create(firstPrKey, pushedRecord({ generation: 3, jobId: 222 }))).toBe(false);
     expect(await store.create(firstPrKey, pushedRecord({ generation: 2, jobId: 222 }))).toBe(false);
+    expect(await store.create(firstPrKey, pushedRecord({ generation: 4, jobId: 222 }))).toBe(false);
   });
 
   test("same-generation task change stops the record so a later delivery can replace it", async () => {
@@ -1605,6 +1719,54 @@ describe("pi first-pr resume unit gates", () => {
     expect(pushes).toBe(0);
     expect(saves).toEqual([]);
     expect((await store.get(firstPrKey))?.record?.phase).toBe("pushed");
+  });
+
+  test("competing branch with an older-generation active record preserves the verified push", async () => {
+    const store = new MemoryPiFirstPrPublicationStore();
+    const provenance = new MemoryProvenanceStore();
+    const mutable = { createCalls: 0, scheduleCalls: 0 };
+    const saves: unknown[] = [];
+    const original = pushedRecord({ verifyNote: "verification passed: tests green" });
+    await store.create(firstPrKey, original);
+    const api = unitApi(mutable) as unknown as Record<string, unknown>;
+    api["getBranchHeadSha"] = async () => "b".repeat(40);
+    let pushes = 0;
+    let thrown: unknown;
+    try {
+      await publishPiFirstPrAfterCommit({
+        // Generation 4 is strictly newer than the record's generation 3:
+        // the `stopped` create must still refuse (create replaces only a
+        // stopped row), throw the bounded retry, and leave the verified
+        // record byte-for-byte intact for adoption on the retry.
+        ...unitCtx({ store, provenance, api: api as never, saves, generation: 4 }),
+        runGit: async (gitArgs: string[]) => {
+          if (gitArgs[0] === "rev-parse") return SHA_A;
+          if (gitArgs[0] === "push") pushes += 1;
+          return "";
+        },
+        workdir: "/unused",
+        branch: BRANCH,
+        description: "fix the app",
+        remaining: null,
+        stamp: pushedRecord().stamp,
+        contributors: [{ type: PI_GO_PROVIDER_ID, model: PI_GO_MODEL_ID }],
+        publisher: { type: PI_GO_PROVIDER_ID, model: PI_GO_MODEL_ID },
+      });
+    } catch (err) {
+      thrown = err;
+    }
+    const message = (thrown as Error)?.message ?? String(thrown);
+    expect(message).toContain("could not be written");
+    expect(message).toContain("phase=pushed");
+    expect(pushes).toBe(0);
+    expect(saves).toEqual([]);
+    const row = await store.get(firstPrKey);
+    expect(row?.record?.phase).toBe("pushed");
+    expect(row?.record?.generation).toBe(3);
+    expect(row?.record?.jobId).toBe(999);
+    expect(row?.record?.verifiedSha).toBe(SHA_A);
+    expect(row?.record?.verifyNote).toBe(original.verifyNote);
+    expect(row?.record?.contributors).toEqual(original.contributors);
   });
 
   test("competing branch create throw rereads and throws with the cause, saving no skip", async () => {
