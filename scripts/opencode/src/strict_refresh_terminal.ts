@@ -5,8 +5,10 @@ import {
   shouldEnqueueStrictRefreshOnPush,
 } from "./strict_refresh.ts";
 import {
+  deferKeptAdmitNext,
   enqueueStoredStrictPendingJob,
   finishStrictTickDrainJobs,
+  type StrictRefreshTickDrainPreservation,
   type StrictRefreshTickDrainResult,
   strictRefreshPendingFromJob,
 } from "./strict_refresh_deferral.ts";
@@ -522,6 +524,8 @@ export async function expireStrictRefreshSlotsOnTick(opts: {
     const dueAdmit = typeof opts.slots.listAdmitNextDue === "function" ? await opts.slots.listAdmitNextDue(now) : [];
     for (const target of dueAdmit) {
       let keepReason: string | null = null;
+      let scanDeferred = false;
+      let preservation: StrictRefreshTickDrainPreservation = "none";
       try {
         let repo: { full_name: string; html_url: string; clone_url: string; default_branch: string } | null = null;
         try {
@@ -584,6 +588,10 @@ export async function expireStrictRefreshSlotsOnTick(opts: {
                 );
               })();
         const { jobs, reason: drainReason, deferred: drainDeferred } = drainResult;
+        scanDeferred =
+          drainDeferred === true ||
+          drainResult.deferFailure === true ||
+          (jobs.length === 0 && typeof drainReason === "string" && drainReason.includes("compare"));
         // Live ancestry unknown on the drain (issue #1226) fails closed
         // without consuming: the wake survives to its due retry with bounded
         // backoff, still fails closed while unreadable, and admits after
@@ -618,7 +626,7 @@ export async function expireStrictRefreshSlotsOnTick(opts: {
             `queued ${job.owner}/${job.repo}#${job.prNumber} delivery=${job.delivery} strict-refresh-admit-next`
           );
         }
-        const preservation = await finishStrictTickDrainJobs({
+        preservation = await finishStrictTickDrainJobs({
           slots: opts.slots,
           owner: target.owner,
           repo: target.repo,
@@ -643,12 +651,18 @@ export async function expireStrictRefreshSlotsOnTick(opts: {
       if (keepReason) {
         // Keep the obligation but push its due time out (bounded backoff) so
         // the next ticks make no forge calls for this branch until it is due.
-        let nextDue: number | null = null;
-        try {
-          nextDue = (await opts.slots.deferAdmitNext?.(target.owner, target.repo, target.baseBranch, now)) ?? null;
-        } catch (err) {
-          opts.log?.(`strict refresh admit-next defer failed: ${errorMessage(err)}`);
-        }
+        // A deferred scan whose free row was consumed mid-scan leaves nothing
+        // to back off, so re-record the obligation unless a holder retry
+        // already preserves it.
+        const nextDue = await deferKeptAdmitNext(
+          opts.slots,
+          target.owner,
+          target.repo,
+          target.baseBranch,
+          now,
+          scanDeferred && preservation !== "retry",
+          opts.log
+        );
         opts.log?.(
           `strict refresh admit-next kept for ${target.owner}/${target.repo}#${target.baseBranch} (${keepReason}; next due ${nextDue === null ? "unchanged (retries next tick)" : new Date(nextDue).toISOString()})`
         );
@@ -754,11 +768,7 @@ export async function expireStrictRefreshSlotsOnTick(opts: {
         );
       }
       if ((preservation === "none" || preservation === "failed") && jobs.length === 0 && timeoutDeferred) {
-        try {
-          await opts.slots.deferAdmitNext(slot.owner, slot.repo, slot.baseBranch, now);
-        } catch (err) {
-          opts.log?.(`strict refresh admit-next defer failed: ${errorMessage(err)}`);
-        }
+        await deferKeptAdmitNext(opts.slots, slot.owner, slot.repo, slot.baseBranch, now, true, opts.log);
       }
     } catch (err) {
       opts.log?.(`strict refresh tick reconcile failed: ${errorMessage(err)}`);

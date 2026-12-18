@@ -1603,6 +1603,140 @@ describe("GitHub strict refresh moves past current heads (#1375)", () => {
     expect(await slots.listAdmitNextDue(FAR_FUTURE_MS)).toEqual([{ owner: "o", repo: "r", baseBranch: "main" }]);
   });
 
+  test("a slot-expiry drain re-records a failed deferral when the free row is gone", async () => {
+    class FailTwiceStore extends MemoryStrictRefreshSlotStore {
+      failures = 2;
+      override async ensureAdmitNextDeferred(
+        owner: string,
+        repo: string,
+        baseBranch: string,
+        nowMs?: number
+      ): Promise<boolean> {
+        if (this.failures > 0) {
+          this.failures -= 1;
+          throw new Error("strict_refresh_slots write failed");
+        }
+        return super.ensureAdmitNextDeferred(owner, repo, baseBranch, nowMs);
+      }
+    }
+    const slots = new FailTwiceStore();
+    await slots.tryAdmit({
+      owner: "o",
+      repo: "r",
+      baseBranch: "main",
+      prNumber: 1363,
+      headSha: "head-1363",
+      baseSha: "base-old",
+      admittedAtMs: 1_000,
+      updatedAtMs: 1_000,
+    });
+    const { api } = liveGithub({
+      pulls: [...replayPulls(), pull(1380)],
+      behind: (head) => (head === "head-1380" ? 2 : 0),
+      statuses: (head) => {
+        if (head === "head-1380") throw new Error("GitHub status → 503");
+        return [reviewCheck("success")];
+      },
+    });
+    const expiredAt = 1_000 + STRICT_REFRESH_SLOT_TIMEOUT_MS + 1;
+    const enqueued: IssueJob[] = [];
+    await expireStrictRefreshSlotsOnTick({
+      slots,
+      api: api as never,
+      policy,
+      enqueueIssue: async (job) => {
+        enqueued.push(job);
+        return { queued: true, key: `k-${job.prNumber}` };
+      },
+      log: () => undefined,
+      nowMs: expiredAt,
+    });
+    expect(enqueued).toHaveLength(0);
+    const kept = await slots.getSlot("o", "r", "main");
+    expect(kept?.prNumber).toBe(1363);
+    expect(kept?.admitNextDeferred).toBe(true);
+    await slots.releaseIfHolder("o", "r", "main", 1363, "head-1363", { nowMs: expiredAt + 1 });
+    expect(await slots.listAdmitNextDue(expiredAt + 1)).toEqual([{ owner: "o", repo: "r", baseBranch: "main" }]);
+  });
+
+  test("an admit-next drain consumed mid-scan re-records the deferred sibling obligation", async () => {
+    const slots = new MemoryStrictRefreshSlotStore();
+    await slots.ensureAdmitNextDue("o", "r", "main", 1_000);
+    let failCompare = true;
+    let admittedMidScan = false;
+    const { api, calls } = liveGithub({
+      pulls: replayPulls(),
+      behind: replayBehind,
+      compare: async (_o, _r, basehead) => {
+        const head = basehead.split("...")[1] ?? "";
+        if (failCompare && head === "head-1371") {
+          throw new Error("GitHub GET /repos/o/r/compare/base-tip...head-1371 → 503");
+        }
+        return { behind_by: replayBehind(head) };
+      },
+      repo: async () => {
+        // A concurrent webhook admits the current holder while the drain
+        // awaits getRepo, and its enqueue clears the holder's pending intent.
+        if (!admittedMidScan) {
+          admittedMidScan = true;
+          expect(
+            await slots.tryAdmit(
+              {
+                owner: "o",
+                repo: "r",
+                baseBranch: "main",
+                prNumber: 1363,
+                headSha: "head-1363",
+                baseSha: "base-tip",
+                admittedAtMs: 2_000,
+                updatedAtMs: 2_000,
+              },
+              pendingJob(1363)
+            )
+          ).toBe(true);
+          await slots.clearPending("o", "r", "main", 1363, "head-1363");
+        }
+        return repoInfo;
+      },
+    });
+    const logs: string[] = [];
+    const enqueued: IssueJob[] = [];
+    const tick = (nowMs: number) =>
+      expireStrictRefreshSlotsOnTick({
+        slots,
+        api: api as never,
+        policy,
+        enqueueIssue: async (job) => {
+          enqueued.push(job);
+          return { queued: true, key: `k-${job.prNumber}` };
+        },
+        log: (message) => logs.push(message),
+        nowMs,
+      });
+
+    await tick(2_000);
+    expect(enqueued).toHaveLength(0);
+    // The mid-scan holder was current and released with no pending intent, so
+    // the consumed admit-next row had to be re-recorded and backed off.
+    expect(await slots.getSlot("o", "r", "main")).toBeUndefined();
+    const due = 2_000 + admitNextBackoffMs(0);
+    expect(await slots.listAdmitNextDue(due - 1)).toHaveLength(0);
+    expect(await slots.listAdmitNextDue(due)).toEqual([{ owner: "o", repo: "r", baseBranch: "main" }]);
+    expect(logs.some((m) => m.includes("admit-next kept") && m.includes(new Date(due).toISOString()))).toBe(true);
+
+    // The backing-off obligation rechecks without another webhook and admits
+    // the behind sibling once its compare recovers.
+    failCompare = false;
+    const before = calls.compareCommits ?? 0;
+    await tick(due - 1);
+    expect(calls.compareCommits ?? 0).toBe(before);
+    await tick(due);
+    expect(enqueued).toHaveLength(1);
+    expect(enqueued[0]?.prNumber).toBe(1371);
+    expect(enqueued[0]?.strictBaseSha).toBe("base-tip");
+    expect(await slots.listAdmitNextDue(FAR_FUTURE_MS)).toHaveLength(0);
+  });
+
   test("an admit-next drain keeps retrying a failed sibling deferral after queueing the admitted holder", async () => {
     class FlakyDeferralStore extends MemoryStrictRefreshSlotStore {
       failDeferral = true;

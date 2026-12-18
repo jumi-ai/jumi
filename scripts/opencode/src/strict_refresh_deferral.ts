@@ -94,6 +94,40 @@ export async function recordStrictDeferral(
 }
 
 /**
+ * Push an admit-next obligation's due time out with bounded backoff. A
+ * concurrent admission can consume the free row while a drain awaits forge
+ * reads; when `reRecord` is set and the row is gone, re-record the obligation
+ * (flags a held slot or recreates the free row) and back it off again. Only
+ * the null path records, so a surviving row keeps its existing attempts.
+ */
+export async function deferKeptAdmitNext(
+  slots: StrictRefreshSlotStore,
+  owner: string,
+  repo: string,
+  baseBranch: string,
+  nowMs: number,
+  reRecord: boolean,
+  log?: (message: string) => void
+): Promise<number | null> {
+  let nextDue: number | null = null;
+  try {
+    nextDue = (await slots.deferAdmitNext?.(owner, repo, baseBranch, nowMs)) ?? null;
+  } catch (err) {
+    log?.(`strict refresh admit-next defer failed: ${errorMessage(err)}`);
+    return null;
+  }
+  if (nextDue !== null || !reRecord) return nextDue;
+  const recorded = await recordStrictDeferral(slots, owner, repo, baseBranch, nowMs, log);
+  if (recorded === "failed") return null;
+  try {
+    return (await slots.deferAdmitNext?.(owner, repo, baseBranch, nowMs)) ?? null;
+  } catch (err) {
+    log?.(`strict refresh admit-next defer failed: ${errorMessage(err)}`);
+    return null;
+  }
+}
+
+/**
  * Preserve a failed tick deferral: keep a bounded retry on the holder when a
  * job was admitted (so a later tick re-runs the scan and records the sibling
  * deferral without another webhook), or record the durable obligation when

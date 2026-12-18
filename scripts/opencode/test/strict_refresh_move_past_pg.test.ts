@@ -365,6 +365,86 @@ describePg("GitHub strict refresh moves past current heads on postgres (#1375)",
     expect((await slots.getSlot("o", "r", "main"))?.pendingJob).toBeUndefined();
   });
 
+  test("an admit-next drain consumed mid-scan re-records the deferred sibling obligation", async () => {
+    await slots.ensureAdmitNextDue("o", "r", "main", 1_000);
+    let failCompare = true;
+    let admittedMidScan = false;
+    const { api } = liveGithub({
+      pulls: replayPulls(),
+      behind: replayBehind,
+      compare: async (_o, _r, basehead) => {
+        const head = basehead.split("...")[1] ?? "";
+        if (failCompare && head === "head-1371") {
+          throw new Error("GitHub GET /repos/o/r/compare/base-tip...head-1371 → 503");
+        }
+        return { behind_by: replayBehind(head) };
+      },
+      repo: async () => {
+        if (!admittedMidScan) {
+          admittedMidScan = true;
+          const holder = pull(1363);
+          expect(
+            await slots.tryAdmit(
+              {
+                owner: "o",
+                repo: "r",
+                baseBranch: "main",
+                prNumber: 1363,
+                headSha: "head-1363",
+                baseSha: "base-tip",
+                admittedAtMs: 2_000,
+                updatedAtMs: 2_000,
+              },
+              {
+                owner: "o",
+                repo: "r",
+                issueNumber: 2363,
+                prNumber: 1363,
+                headSha: "head-1363",
+                baseSha: "base-old",
+                title: holder.title,
+                body: holder.body ?? "",
+                htmlUrl: holder.html_url,
+                issueUpdatedAt: holder.updated_at,
+                defaultBranch: "main",
+                cloneUrl: "https://github.com/o/r.git",
+              }
+            )
+          ).toBe(true);
+          await slots.clearPending("o", "r", "main", 1363, "head-1363");
+        }
+        return repoInfo;
+      },
+    });
+    const enqueued: IssueJob[] = [];
+    const tick = (store: PgStrictRefreshSlotStore, nowMs: number) =>
+      expireStrictRefreshSlotsOnTick({
+        slots: store,
+        api: api as never,
+        policy,
+        enqueueIssue: async (job) => {
+          enqueued.push(job);
+          return { queued: true, key: `k-${job.prNumber}` };
+        },
+        log: () => undefined,
+        nowMs,
+      });
+
+    await tick(slots, 2_000);
+    expect(enqueued).toHaveLength(0);
+    expect(await slots.getSlot("o", "r", "main")).toBeUndefined();
+    const due = 2_000 + admitNextBackoffMs(0);
+    expect(await slots.listAdmitNextDue(due - 1)).toHaveLength(0);
+    expect(await slots.listAdmitNextDue(due)).toEqual([{ owner: "o", repo: "r", baseBranch: "main" }]);
+
+    failCompare = false;
+    await tick(new PgStrictRefreshSlotStore(sql), due);
+    expect(enqueued).toHaveLength(1);
+    expect(enqueued[0]?.prNumber).toBe(1371);
+    expect(enqueued[0]?.strictBaseSha).toBe("base-tip");
+    expect(await new PgStrictRefreshSlotStore(sql).listAdmitNextDue(FAR_FUTURE_MS)).toHaveLength(0);
+  });
+
   test("getSlot, listHeldSlots and listNeedsKick keep admit_next_deferred parity with Memory", async () => {
     const memory = new MemoryStrictRefreshSlotStore();
     const slot = {
