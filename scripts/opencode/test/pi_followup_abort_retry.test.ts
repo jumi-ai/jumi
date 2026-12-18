@@ -1,7 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
   abortRetryDeliveryFor,
-  checkPiFollowupAbortGates,
   isAbortFailureText,
   isAbortRetryCandidateRow,
   isAbortRetryDelivery,
@@ -276,21 +275,36 @@ describe("zero starts on unknown or ineligible state", () => {
     }
   });
 
-  test("competing live work and superseding ordinary follow-up retire without a start", async () => {
-    const store = new MemoryReviewJobStore();
-    (store as unknown as { rows: ReviewJobRecord[] }).rows.push(baseFailedRow({ id: 1 }));
-    (store as unknown as { rows: ReviewJobRecord[] }).rows.push({
+  test("competing live work defers and a superseding ordinary follow-up retires without a start", async () => {
+    const competingStore = new MemoryReviewJobStore();
+    (competingStore as unknown as { rows: ReviewJobRecord[] }).rows.push(baseFailedRow({ id: 2 }));
+    (competingStore as unknown as { rows: ReviewJobRecord[] }).rows.push({
+      ...baseFailedRow({ id: 1, state: "queued", error: null, delivery: "normal-wake" }),
+    } as ReviewJobRecord);
+    const competing = await recoverPiFollowupAbortsOnTick({
+      store: competingStore as never,
+      api: redForge(HEAD) as never,
+      policy: policy(),
+      logger: () => undefined,
+      nowMs: Date.now(),
+    });
+    expect(competing.queued).toBe(0);
+    expect(competing.deferred).toBe(1);
+
+    const supersedingStore = new MemoryReviewJobStore();
+    (supersedingStore as unknown as { rows: ReviewJobRecord[] }).rows.push(baseFailedRow({ id: 1 }));
+    (supersedingStore as unknown as { rows: ReviewJobRecord[] }).rows.push({
       ...baseFailedRow({ id: 2, state: "queued", error: null, delivery: "normal-wake" }),
     } as ReviewJobRecord);
-    const gate = await checkPiFollowupAbortGates({
-      store: store as never,
+    const superseding = await recoverPiFollowupAbortsOnTick({
+      store: supersedingStore as never,
       api: redForge(HEAD) as never,
-      row: baseFailedRow({ id: 1 }),
-      policy: { botUsername: BOT, home: "/tmp/jumi-home" },
-      nowMs: Date.now(),
+      policy: policy(),
       logger: () => undefined,
+      nowMs: Date.now(),
     });
-    expect(gate.action === "proceed").toBe(false);
+    expect(superseding.queued).toBe(0);
+    expect(superseding.settled).toBe(1);
   });
 
   test("later clean conflict rows never supersede the abort recovery", async () => {
@@ -299,15 +313,15 @@ describe("zero starts on unknown or ineligible state", () => {
     (store as unknown as { rows: ReviewJobRecord[] }).rows.push({
       ...baseFailedRow({ id: 2, kind: "conflict", state: "succeeded", error: null, delivery: "conflict-1" }),
     } as unknown as ReviewJobRecord);
-    const gate = await checkPiFollowupAbortGates({
+    const result = await recoverPiFollowupAbortsOnTick({
       store: store as never,
       api: redForge(HEAD) as never,
-      row: baseFailedRow({ id: 1 }),
-      policy: { botUsername: BOT, home: "/tmp/jumi-home" },
-      nowMs: Date.now(),
+      policy: policy(),
       logger: () => undefined,
+      nowMs: Date.now(),
     });
-    expect(gate.action).toBe("proceed");
+    expect(result.settled).toBe(0);
+    expect(result.queued).toBe(1);
   });
 });
 

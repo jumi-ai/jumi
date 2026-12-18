@@ -16,13 +16,7 @@
  * Existing importers keep importing this module's exported surface.
  */
 
-export {
-  type AbortRetryGate,
-  type AbortRetryGateApi,
-  type AbortRetryGateDeps,
-  checkPiFollowupAbortGates,
-  type LivePr,
-} from "./pi_followup_abort_eligibility.ts";
+export { type AbortRetryGateApi, type LivePr } from "./pi_followup_abort_eligibility.ts";
 export {
   type AbortRetryTickDeps,
   type AbortRetryTickResult,

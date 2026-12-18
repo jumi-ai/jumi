@@ -15,24 +15,11 @@ import { isNotFoundError as isForgeNotFound } from "./forge_errors.ts";
 import { extractWorkingIssueNumber, isInScopeJumiPR, isWipOrDraft } from "./gitea_issues.ts";
 import { pullAuthorCanPush } from "./permissions.ts";
 import { piFollowupAbortRateLimitDelayMs } from "./pi_followup_abort_schedule.ts";
-import { isAbortFailureText, isAbortRetryDelivery, listAbortRetrySiblingRows } from "./pi_followup_abort_store.ts";
+import { isAbortFailureText, isAbortRetryDelivery } from "./pi_followup_abort_store.ts";
 import type { Check, Pull } from "./ports.ts";
 import { effectiveCiGateWait, loadRepoSettings, type RepoSettingsLoad } from "./repo_settings.ts";
 import type { ReviewJobRecord, ReviewJobStore } from "./review_jobs.ts";
 import { errorMessage } from "./util/error.ts";
-
-export type AbortRetryGate =
-  | {
-      action: "proceed";
-      workingIssue?: number;
-      liveHeadSha?: string;
-      pr?: LivePr;
-      defaultBranch?: string;
-      pickupLabel?: string;
-    }
-  | { action: "settle"; reason: string; headSettled?: boolean }
-  | { action: "defer"; reason: string; retryDelayMs?: number }
-  | { action: "exhausted"; reason: string };
 
 export interface AbortRetryGateApi {
   getPR(owner: string, repo: string, prNumber: number): Promise<unknown>;
@@ -51,24 +38,14 @@ export interface AbortRetryGateApi {
   ): Promise<{ enableStatusCheck?: boolean; requiredContexts?: string[] }>;
 }
 
-export interface AbortRetryGateDeps {
-  store: Pick<
-    ReviewJobStore,
-    "get" | "listRowsForNumber" | "listInflight" | "skipLatches" | "sits" | "isCancelRequested" | "readIssueSkipLatch"
-  >;
-  api: AbortRetryGateApi;
-  row: ReviewJobRecord;
-  policy: {
-    botUsername: string;
-    trustedSenderLogins?: readonly string[];
-    followupIgnoreLogins?: readonly string[];
-    home: string;
-    pickupLabel?: string;
-    isPickedUp?: (issue: { labels?: Array<string | { name?: string }> | null }) => boolean;
-    defaultBranch?: string;
-  };
-  nowMs: number;
-  logger?: (message: string) => void;
+export interface AbortRetryPolicy {
+  botUsername: string;
+  trustedSenderLogins?: readonly string[];
+  followupIgnoreLogins?: readonly string[];
+  home: string;
+  pickupLabel?: string;
+  isPickedUp?: (issue: { labels?: Array<string | { name?: string }> | null }) => boolean;
+  defaultBranch?: string;
 }
 
 export interface LivePr {
@@ -365,7 +342,7 @@ async function resolvePickupPolicy(
   owner: string,
   repo: string,
   pr: LivePr,
-  policy: AbortRetryGateDeps["policy"],
+  policy: AbortRetryPolicy,
   nowMs: number,
   log: (message: string) => void
 ): Promise<
@@ -458,7 +435,7 @@ export interface LiveAbortEligibilityInput {
   prNumber: number;
   headSha: string;
   rowIssueNumber: number;
-  policy: AbortRetryGateDeps["policy"];
+  policy: AbortRetryPolicy;
   nowMs: number;
   logger?: (message: string) => void;
   rowId?: number;
@@ -614,7 +591,7 @@ export async function checkAbortRetryCiGate(input: {
   liveHeadSha: string;
   defaultBranch: string;
   load?: RepoSettingsLoad | undefined;
-  policy: AbortRetryGateDeps["policy"];
+  policy: AbortRetryPolicy;
   nowMs: number;
   logger?: (message: string) => void;
   rowId: number;
@@ -700,139 +677,4 @@ export async function checkAbortRetryCiGate(input: {
     log(`pi-abort-retry CI read failed row ${input.rowId}: ${errorMessage(err)}`);
     return deferWithError("pi-abort-retry CI lookup failed", err, nowMs);
   }
-}
-
-/**
- * Gate one failed abort row before spending a worker slot. Only live GitHub
- * reads decide: closure/merge/head-change, lost eligibility, green or fully
- * handled CI settle without a start; pending CI, competing live work, missing
- * values after fallbacks, empty CI evidence and any partial/returned/thrown
- * lookup failure defer with zero starts.
- */
-export async function checkPiFollowupAbortGates(deps: AbortRetryGateDeps): Promise<AbortRetryGate> {
-  const { store, api, row, policy, nowMs } = deps;
-  const log = deps.logger ?? (() => undefined);
-  const defer = (reason: string): AbortRetryGate => ({ action: "defer", reason });
-  const settle = (reason: string, headSettled = true): AbortRetryGate => ({
-    action: "settle",
-    reason,
-    ...(headSettled ? {} : { headSettled: false }),
-  });
-
-  let fresh: ReviewJobRecord | undefined;
-  try {
-    fresh = await store.get(row.id);
-  } catch (err) {
-    log(`pi-abort-retry re-read failed row ${row.id}: ${errorMessage(err)}`);
-    return deferWithError("pi-abort-retry re-read failed", err, nowMs);
-  }
-  if (!fresh) return settle(`source row ${row.id} missing`);
-  if (fresh.state !== "failed") return settle(`source row ${row.id} is ${fresh.state}`);
-  if (fresh.cancelRequested) return settle(`source row ${row.id} cancelled`);
-  if (fresh.resultMarkdown) return settle(`source row ${row.id} has result`);
-  if (!isAbortFailureText(fresh.error)) return settle(`source row ${row.id} no longer aborts`);
-  try {
-    if (await store.isCancelRequested(fresh.id)) return settle(`source row ${fresh.id} cancel requested`);
-  } catch (err) {
-    return deferWithError("pi-abort-retry cancel read failed", err, nowMs);
-  }
-  const owner = fresh.owner;
-  const repo = fresh.repo;
-  const prNumber = fresh.prNumber;
-  const headSha = (fresh.headSha ?? "").trim();
-  const rowIssueNumber = typeof fresh.issueNumber === "number" ? fresh.issueNumber : 0;
-  if (!owner || !repo || !prNumber || !headSha) {
-    return defer("pi-abort-retry missing required values");
-  }
-  // Generation reset retires the recovery: the latch moved past the failed
-  // row's generation (a durable cancel/reset supersedes the abort). Only a
-  // forward move retires; a missing latch or an older generation keeps the
-  // recovery (test rows may carry a fixture generation ahead of the latch).
-  try {
-    const rawPayloadGen = (fresh.payload as { generation?: unknown } | null)?.generation;
-    const payloadGen = typeof rawPayloadGen === "number" && Number.isFinite(rawPayloadGen) ? rawPayloadGen : 0;
-    const latch = await store.readIssueSkipLatch(owner, repo, rowIssueNumber);
-    const currentGen = (latch as { generation?: unknown } | undefined)?.generation;
-    if (typeof currentGen === "number" && Number.isFinite(currentGen) && currentGen > payloadGen) {
-      return settle(`generation reset for ${owner}/${repo}#${rowIssueNumber}`);
-    }
-  } catch (err) {
-    return deferWithError("pi-abort-retry generation read failed", err, nowMs);
-  }
-  // Sibling scan: a durable cancellation, a superseding ordinary follow-up,
-  // or an already-started recovery retires this tick; a second abort for the
-  // same head means exhaustion. Older ordinary rows and later clean conflict
-  // rows never supersede.
-  let siblings: ReviewJobRecord[] = [];
-  try {
-    siblings = await listAbortRetrySiblingRows(store, owner, repo, prNumber, headSha);
-  } catch (err) {
-    log(`pi-abort-retry sibling read failed row ${fresh.id}: ${errorMessage(err)}`);
-    return deferWithError("pi-abort-retry sibling lookup failed", err, nowMs);
-  }
-  if (isAbortRetryDelivery(fresh.delivery)) {
-    // The recovery itself aborted; a lone recovery row (source pruned) still
-    // exhausts and never starts a third attempt.
-    return { action: "exhausted", reason: `recovery aborted on ${headSha.slice(0, 8)}` };
-  }
-  const siblingScan = classifyAbortSiblings(fresh, headSha, siblings);
-  if (siblingScan.action === "exhaust") return { action: "exhausted", reason: siblingScan.reason };
-  if (siblingScan.action === "retire") return settle(siblingScan.reason, siblingScan.headSettled);
-  // Competing live work for the same issue defers: zero starts while another
-  // worker row is queued or leased.
-  try {
-    const inflight = await store.listInflight(200);
-    const competing = inflight.some(
-      (entry) =>
-        entry.id !== fresh.id &&
-        entry.owner === owner &&
-        entry.repo === repo &&
-        isSameIssueOrPr(entry, rowIssueNumber || prNumber, prNumber) &&
-        (entry.kind === "follow-up" || entry.kind === "implement" || entry.kind === "conflict") &&
-        (entry.state === "queued" || entry.state === "leased")
-    );
-    if (competing) return defer("pi-abort-retry competing live work");
-  } catch (err) {
-    log(`pi-abort-retry inflight read failed row ${fresh.id}: ${errorMessage(err)}`);
-    return deferWithError("pi-abort-retry inflight lookup failed", err, nowMs);
-  }
-  const live = await checkLiveAbortEligibility({
-    api,
-    owner,
-    repo,
-    prNumber,
-    headSha,
-    rowIssueNumber,
-    policy,
-    nowMs,
-    logger: log,
-    rowId: fresh.id,
-  });
-  if (live.action !== "ok") return live;
-  const { pr, workingIssue, liveHeadSha: liveHead, defaultBranch, pickupLabel, load } = live;
-  const ciGate = await checkAbortRetryCiGate({
-    store,
-    api,
-    owner,
-    repo,
-    prNumber,
-    pr,
-    workingIssue,
-    liveHeadSha: liveHead,
-    defaultBranch,
-    ...(load ? { load } : {}),
-    policy,
-    nowMs,
-    logger: log,
-    rowId: fresh.id,
-  });
-  if (ciGate.action !== "proceed") return ciGate;
-  return {
-    action: "proceed",
-    workingIssue,
-    liveHeadSha: liveHead,
-    pr,
-    defaultBranch,
-    pickupLabel,
-  };
 }

@@ -31,7 +31,8 @@ import {
   sourceRetryDelayed,
 } from "./pi_followup_abort_effects.ts";
 import {
-  type AbortRetryGateDeps,
+  type AbortRetryGateApi,
+  type AbortRetryPolicy,
   checkAbortRetryCiGate,
   checkLiveAbortEligibility,
   classifyAbortSiblings,
@@ -88,8 +89,8 @@ export interface AbortRetryTickDeps {
       parkPendingByDelivery(jobKey: string, delivery: string, reason: string): Promise<number>;
     };
   };
-  api: AbortRetryGateDeps["api"];
-  policy: AbortRetryGateDeps["policy"] & { forgeKind?: string; harnessMode?: string };
+  api: AbortRetryGateApi;
+  policy: AbortRetryPolicy & { forgeKind?: string; harnessMode?: string };
   logger?: (message: string) => void;
   nowMs?: number;
   limit?: number;

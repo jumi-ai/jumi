@@ -1,16 +1,14 @@
 import { describe, expect, test } from "bun:test";
 import { attachGithubRateLimitInfo, githubRateLimitInfoFromParts } from "../src/github_rate_limit.ts";
 import { processDuePendingEffects, recordTransition, retireRecoveryRecord } from "../src/pi_followup_abort_effects.ts";
+import { checkLiveAbortEligibility } from "../src/pi_followup_abort_eligibility.ts";
 import {
   type AbortRetryCandidateFilter,
-  type AbortRetryGate,
   type AbortRetryGateApi,
-  type AbortRetryGateDeps,
   type AbortRetryTickDeps,
   type AbortRetryTickResult,
   abortRetryDeliveryFor,
   abortRetrySourceIdFor,
-  checkPiFollowupAbortGates,
   isAbortFailureText,
   isAbortRetryCandidateRow,
   isAbortRetryDelivery,
@@ -1212,15 +1210,18 @@ describe("aborted follow-up recovery persistence and pacing", () => {
     const rec: PiFollowupAbortRecovery | undefined = await readPiFollowupAbortRecovery(store, 1);
     expect(rec).toBeUndefined();
     expect(await listPiFollowupAbortRecoveries(store)).toEqual([]);
-    const gate: AbortRetryGate = await checkPiFollowupAbortGates({
-      store: store as never,
+    const live = await checkLiveAbortEligibility({
       api: forge().api as AbortRetryGateApi,
-      row,
+      owner: "o",
+      repo: "r",
+      prNumber: 1284,
+      headSha: HEAD,
+      rowIssueNumber: 7,
       policy: policy(),
       nowMs: NOW,
       logger: () => undefined,
-    } satisfies AbortRetryGateDeps);
-    expect(gate.action).toBe("settle");
+    });
+    expect(live.action).toBe("ok");
     const pr: LivePr = openPr();
     expect(pr.state).toBe("open");
     expect(PI_FOLLOWUP_ABORT_RECOVERY_TABLE).toBeTruthy();
