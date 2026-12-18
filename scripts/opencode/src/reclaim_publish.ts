@@ -1,3 +1,4 @@
+import { isPiReviewTimeoutReason } from "./pi_profiles.ts";
 import type { ReviewApi } from "./ports.ts";
 import { RECLAIM_PUBLISH_MAX_FAILURES, type ReviewJobRecord, type ReviewJobStore } from "./review_jobs.ts";
 import { errorMessage } from "./util/error.ts";
@@ -81,9 +82,10 @@ export async function handleReclaimPublishFailure(
       permanent = false;
     }
   }
+  const settleReason = isPiReviewTimeoutReason(row.error) ? row.error : publishError;
   if (permanent) {
     try {
-      await store.markPublished(row.id, token, { state: "failed", reason: publishError });
+      await store.markPublished(row.id, token, { state: "failed", reason: settleReason });
       logger(`reclaim-publish settled failed ${row.jobKey}: ${publishError}`);
     } catch (settleErr) {
       logger(`reclaim settle failed ${row.jobKey}: ${errorMessage(settleErr)}`);
@@ -92,13 +94,15 @@ export async function handleReclaimPublishFailure(
   }
   let failures = (row.reclaimPublishFailures ?? 0) + 1;
   try {
-    failures = await store.recordReclaimPublishFailure(row.id, token, publishError);
+    // Retain a saved Pi review timeout through transient publication retries:
+    // once the forge evidence is readable, recovery can still report it.
+    failures = await store.recordReclaimPublishFailure(row.id, token, settleReason);
   } catch (recordErr) {
     logger(`reclaim failure record failed ${row.jobKey}: ${errorMessage(recordErr)}`);
   }
   if (failures >= RECLAIM_PUBLISH_MAX_FAILURES) {
     try {
-      await store.markPublished(row.id, token, { state: "failed", reason: publishError });
+      await store.markPublished(row.id, token, { state: "failed", reason: settleReason });
       logger(`reclaim-publish settled failed ${row.jobKey} after ${failures} failures: ${publishError}`);
     } catch (settleErr) {
       logger(`reclaim settle failed ${row.jobKey}: ${errorMessage(settleErr)}`);

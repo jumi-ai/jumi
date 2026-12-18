@@ -35,6 +35,7 @@ import {
   readPiAssistantOutcome,
   resolvePiProfile,
   selectPiRoute,
+  wrapPiModelRuntimeWithResponseCapture,
 } from "../src/pi_profiles.ts";
 import { parseRunnersCatalog, synthesizeRunners } from "../src/runners.ts";
 
@@ -496,6 +497,140 @@ describe("adapter result contract", () => {
         status: 200,
       }).kind
     ).toBe("quota");
+  });
+
+  test("2xx finish-reason stream stop retries only the exact trimmed diagnostic", () => {
+    const exact = "Stream ended without finish_reason";
+    for (const [stopReason, status] of [
+      ["error", 200],
+      ["aborted", 201],
+      ["error", 299],
+    ] as const) {
+      for (const errorMessage of [exact, `  ${exact}\n`, `\t${exact}  `]) {
+        const result = classifyPiProviderOutcome({ stopReason, errorMessage, status });
+        expect(result.kind).toBe("provider-failure");
+        expect(result.retryable).toBe(true);
+        expect(result.providerStatus).toBe(status);
+        expect(result.message).toContain("stream interrupted");
+        expect(result.message).toContain(`HTTP ${status}`);
+        expect(result.message).toContain(exact);
+      }
+    }
+    // A substring, a longer message, a different case, or another diagnostic
+    // never takes the new 2xx class.
+    for (const errorMessage of [
+      `prefix ${exact}`,
+      `${exact} suffix`,
+      `${exact}\nmore`,
+      "stream ended without finish_reason",
+      "provider finish_reason: content_filter",
+      "boom",
+    ]) {
+      const result = classifyPiProviderOutcome({ stopReason: "error", errorMessage, status: 200 });
+      expect(result.kind).toBe("provider-failure");
+      expect(result.retryable).toBe(false);
+      expect(result.message).not.toContain("stream interrupted");
+      expect(result.providerStatus).toBe(200);
+    }
+    // Non-2xx statuses keep their existing classification for the exact text.
+    for (const [status, retryable] of [
+      [400, false],
+      [429, true],
+      [503, true],
+    ] as const) {
+      const result = classifyPiProviderOutcome({ stopReason: "error", errorMessage: exact, status });
+      expect(result.kind).toBe("provider-failure");
+      expect(result.retryable).toBe(retryable);
+      expect(result.providerStatus).toBe(status);
+      expect(result.message).not.toContain("stream interrupted");
+    }
+    // Missing/invalid capture evidence gives no new 2xx diagnosis; a status-less
+    // provider error keeps its ordinary transient handling.
+    const noStatus = classifyPiProviderOutcome({ stopReason: "error", errorMessage: exact });
+    expect(noStatus.kind).toBe("provider-failure");
+    expect(noStatus.retryable).toBe(true);
+    expect(noStatus.providerStatus).toBeUndefined();
+    expect(noStatus.message).not.toContain("stream interrupted");
+    const fractional = classifyPiProviderOutcome({ stopReason: "error", errorMessage: exact, status: 200.5 });
+    expect(fractional.retryable).toBe(false);
+    expect(fractional.message).not.toContain("stream interrupted");
+    // Caller cancellation and Jumi timeouts win over the 2xx diagnostic.
+    expect(
+      classifyPiProviderOutcome({ stopReason: "aborted", errorMessage: exact, status: 200, abortedByCaller: true }).kind
+    ).toBe("cancelled");
+    // Existing precedence stays: auth, entitlement, policy, quota, stated delays,
+    // and explicit context/invalid-request diagnostics.
+    expect(
+      classifyPiProviderOutcome({ stopReason: "error", errorMessage: `invalid_grant ${exact}`, status: 200 }).kind
+    ).toBe("auth-expired");
+    expect(
+      classifyPiProviderOutcome({ stopReason: "error", errorMessage: `EntitlementError ${exact}`, status: 200 }).kind
+    ).toBe("denied");
+    expect(
+      classifyPiProviderOutcome({
+        stopReason: "error",
+        errorMessage: `flagged for possible cybersecurity risk ${exact}`,
+        status: 200,
+      }).kind
+    ).toBe("policy");
+    expect(
+      classifyPiProviderOutcome({ stopReason: "error", errorMessage: `Go limit reached ${exact}`, status: 200 }).kind
+    ).toBe("quota");
+    const delay = classifyPiProviderOutcome({
+      stopReason: "error",
+      errorMessage: `Server requested 45s retry delay (max: 60s): ${exact}`,
+      status: 200,
+    });
+    expect(delay.kind).toBe("provider-failure");
+    expect(delay.retryable).toBe(true);
+    expect(delay.retryAfterMs).toBe(45_000);
+    expect(delay.message).not.toContain("stream interrupted");
+    for (const fatal of [`context_length_exceeded: ${exact}`, `invalid_request: ${exact}`]) {
+      const result = classifyPiProviderOutcome({ stopReason: "error", errorMessage: fatal, status: 200 });
+      expect(result.retryable).toBe(false);
+      expect(result.message).not.toContain("stream interrupted");
+    }
+  });
+
+  test("response capture clears per model call and ignores invalid statuses", () => {
+    const createStream = () => ({});
+    let fn: (model: unknown, context: unknown, options?: Record<string, unknown>) => unknown = () => createStream();
+    const runtime = {
+      streamSimple: (model: unknown, context: unknown, options?: Record<string, unknown>) =>
+        fn(model, context, options),
+    };
+    const wrapped = wrapPiModelRuntimeWithResponseCapture(runtime);
+    fn = (_model, _context, options) => {
+      (options?.onResponse as ((r: unknown, m: unknown) => unknown) | undefined)?.({ status: 200 }, {});
+      return createStream();
+    };
+    const modeled = wrapped.modelRuntime as {
+      streamSimple: (m: unknown, c: unknown, o?: Record<string, unknown>) => unknown;
+    };
+    modeled.streamSimple({}, {}, {});
+    expect(wrapped.getLastResponse().status).toBe(200);
+    // The next model call starts with no captured response (an earlier 200
+    // cannot diagnose a later no-response error).
+    fn = () => createStream();
+    modeled.streamSimple({}, {}, {});
+    expect(wrapped.getLastResponse()).toEqual({});
+    // Within one call the final delivery wins; invalid capture statuses are ignored.
+    fn = (_model, _context, options) => {
+      const onResponse = options?.onResponse as ((r: unknown, m: unknown) => unknown) | undefined;
+      onResponse?.({ status: 200 }, {});
+      onResponse?.({ status: 503 }, {});
+      return createStream();
+    };
+    modeled.streamSimple({}, {}, {});
+    expect(wrapped.getLastResponse().status).toBe(503);
+    for (const invalid of [200.5, Number.NaN, "200", 42, 700]) {
+      fn = (_model, _context, options) => {
+        (options?.onResponse as ((r: unknown, m: unknown) => unknown) | undefined)?.({ status: invalid }, {});
+        return createStream();
+      };
+      modeled.streamSimple({}, {}, {});
+      expect(wrapped.getLastResponse().status).toBeUndefined();
+    }
   });
 });
 

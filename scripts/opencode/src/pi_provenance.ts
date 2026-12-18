@@ -22,6 +22,7 @@ import { piParentGitConfigArgs, piParentGitReadOnlyEnv, piParentGitRepoArgs, run
 import type { PiResolvedRoute } from "./pi_profiles.ts";
 import { normalizeForge, ProvenanceCollector, type ProvenanceStore } from "./provenance.ts";
 import type { RunnerStamp } from "./runners.ts";
+import { JUMI_SENTINEL_FILES } from "./sentinels.ts";
 
 /**
  * Writer stamp for one Pi route. Only provider and model survive: effort,
@@ -47,10 +48,11 @@ function piRelevantPorcelainLines(status: string): string[] {
       part = part.trim();
       if (part.startsWith('"') && part.endsWith('"') && part.length >= 2) part = part.slice(1, -1);
       if (part.endsWith("/")) part = part.slice(0, -1);
-      if (part !== ".jumi-tmp" && !part.startsWith(".jumi-tmp/") && part !== "") {
-        relevant = true;
-        break;
+      if (part === ".jumi-tmp" || part.startsWith(".jumi-tmp/") || JUMI_SENTINEL_FILES.includes(part) || part === "") {
+        continue;
       }
+      relevant = true;
+      break;
     }
     if (relevant) out.push(line);
   }

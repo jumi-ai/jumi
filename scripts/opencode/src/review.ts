@@ -48,6 +48,7 @@ import { loadOwnerLoginLists } from "./owner_login_lists.ts";
 import type { OwnerPolicy } from "./owner_settings.ts";
 import { resolvePermissions } from "./permissions.ts";
 import type { PiAttemptStamp } from "./pi_attempt.ts";
+import { assertPiReviewTimeoutPublication } from "./pi_review_timeout.ts";
 import type {
   CheckPayload,
   Comment,
@@ -1614,6 +1615,7 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
   const log = opts.logger ?? defaultLog;
   const forgeApi = opts.forge ?? opts.api;
   const pr = await forgeApi.getPR(opts.owner, opts.repo, opts.prNumber);
+  assertPiReviewTimeoutPublication(opts.error, pr);
   const reviewLabel = `${opts.owner}/${opts.repo}#${opts.prNumber}`;
   // Effective blocking authors, suggestion cap and hold policy: the deployer
   // list plus the repository's default-branch file. Read from the default
