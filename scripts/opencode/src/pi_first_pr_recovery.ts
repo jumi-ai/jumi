@@ -209,6 +209,7 @@ async function requireLease(ctx: PiFirstPrContext, row: PiFirstPrRow): Promise<v
  * else is the bounded infra retry on the same job.
  */
 async function adoptRecordForNewerGeneration(ctx: PiFirstPrContext, row: PiFirstPrRow): Promise<PiFirstPrRow> {
+  await requireLease(ctx, row);
   const record = row.record!;
   const jobId = ctx.provenanceJob!.jobId;
   const generation = ctx.generation!;
@@ -262,6 +263,16 @@ async function tryClearPhases(
   expected: readonly PiFirstPrPhase[]
 ): Promise<PiFirstPrRow | undefined> {
   for (let attempt = 0; attempt < 2; attempt += 1) {
+    // Revalidate on every pass: the previous clear/reread awaited the
+    // ledger, and a cancelled or reclaimed job must not write another
+    // clear. A lease loss here throws instead of clearing.
+    await requireLease(ctx, {
+      key: keyOf(ctx),
+      jobId: fallback.jobId,
+      record: fallback,
+      corrupt: false,
+      updatedAt: fallback.updatedAt,
+    });
     try {
       if (await ctx.firstPrPublications!.clear(keyOf(ctx), expected)) return undefined;
     } catch {
@@ -443,20 +454,53 @@ function sameRepoFullName(fullName: string | null, ctx: PiFirstPrContext): boole
   return fullName !== null && fullName.toLowerCase() === `${ctx.owner}/${ctx.repo}`.toLowerCase();
 }
 
-/** Read-only exact-match lookup used only to name known details in a stop reason. */
-async function findExactPullDetails(ctx: PiFirstPrContext, record: PiFirstPrRecord): Promise<string> {
+/**
+ * Read-only lookup used only to name known details in a stop reason. An
+ * exact match is reported as matching; otherwise a pull for this source
+ * (same ref in the same repository, preferably the intended base) is
+ * still named even when its head moved after a lost create response, as
+ * is a same-repository pull linked to this issue. Naming a known pull
+ * never authorizes another create.
+ */
+async function findKnownPullDetails(ctx: PiFirstPrContext, record: PiFirstPrRecord): Promise<string> {
   try {
     const history = await readPullHistory(ctx);
-    const match = history.find(
+    const exact = history.find(
       (entry) =>
         entry.headRef === record.branch &&
         entry.headSha === record.verifiedSha &&
         entry.baseRef === record.base &&
         sameRepoFullName(entry.headRepo, ctx)
     );
-    return match
-      ? `; a matching pull #${match.number} (${match.htmlUrl}) exists on the forge for manual reconciliation`
-      : "; no matching pull was found by lookup (an empty lookup never authorizes another create)";
+    if (exact) {
+      return `; a matching pull #${exact.number} (${exact.htmlUrl}) exists on the forge for manual reconciliation`;
+    }
+    const sourceMatches = history.filter(
+      (entry) => entry.headRef === record.branch && sameRepoFullName(entry.headRepo, ctx)
+    );
+    const source = sourceMatches.find((entry) => entry.baseRef === record.base) ?? sourceMatches[0];
+    if (source) {
+      const baseNote = source.baseRef === record.base ? "" : `, base ${source.baseRef} instead of ${record.base}`;
+      return (
+        `; found pull #${source.number} (${source.htmlUrl}) at head ${source.headSha} ` +
+        `(differs from verified ${record.verifiedSha}${baseNote}) for manual reconciliation`
+      );
+    }
+    const linked = history.find(
+      (entry) =>
+        sameRepoFullName(entry.headRepo, ctx) &&
+        pullRequestWorkingOnIssue(
+          { title: entry.title, body: entry.body, head: { ref: entry.headRef } },
+          ctx.issueNumber
+        )
+    );
+    if (linked) {
+      return (
+        `; found pull #${linked.number} (${linked.htmlUrl}) at head ${linked.headSha} on ref ${linked.headRef} ` +
+        `(differs from verified ${record.verifiedSha} on ${record.branch}) for manual reconciliation`
+      );
+    }
+    return "; no matching pull was found by lookup (an empty lookup never authorizes another create)";
   } catch (err) {
     return `; pull lookup failed (${causeOf(ctx, err)}), which never authorizes another create`;
   }
@@ -541,6 +585,10 @@ async function settleCreatedBody(ctx: PiFirstPrContext, row: PiFirstPrRow): Prom
       row = { ...row, record };
     }
     if (wonScheduling) {
+      // The scheduling claim awaited the ledger: revalidate before the
+      // forge write so a cancelled or reclaimed job arms nothing. The
+      // landed claim still prevents any later replay of scheduling.
+      await requireLease(ctx, row);
       try {
         await scheduleAutomergeForNewPr({
           api: ctx.api as unknown as Parameters<typeof scheduleAutomergeForNewPr>[0]["api"],
@@ -568,6 +616,7 @@ async function settleCreatedBody(ctx: PiFirstPrContext, row: PiFirstPrRow): Prom
   }
   await requireLease(ctx, row);
   await confirmProvenanceForRecord(ctx, record);
+  await requireLease(ctx, row);
   const body = buildBody(ctx, record);
   await ctx.savePi({ kind: "markdown", markdown: body, runner: `pi:${record.stamp.profile}`, piAttempt: record.stamp });
   ctx.log(`pi implement opened ${record.prUrl}`);
@@ -802,10 +851,15 @@ async function publishPushed(ctx: PiFirstPrContext, row: PiFirstPrRow): Promise<
       base: claimedRecord.base,
     });
   } catch (err) {
-    const details = await findExactPullDetails(ctx, claimedRecord);
+    const details = await findKnownPullDetails(ctx, claimedRecord);
     return stop(ctx, claimedRow, `the single claimed create did not settle visibly${details}: ${causeOf(ctx, err)}`);
   }
 
+  // The create awaited the forge: revalidate before recording the
+  // created pull durably, so a lease lost mid-create writes nothing.
+  // The record stays `create-claimed` and a later attempt stops visibly
+  // with the known pull details instead of ever POSTing again.
+  await requireLease(ctx, claimedRow);
   const problem = verifyCreatedPull(ctx, claimedRecord, pr);
   const knownPr = `pull #${typeof pr?.number === "number" ? pr.number : "?"} (${typeof pr?.html_url === "string" ? pr.html_url : "no url"})`;
   if (problem) {
@@ -960,6 +1014,9 @@ export async function resumePiFirstPrPublication(ctx: PiFirstPrContext): Promise
     if (head.sha !== record.verifiedSha) {
       return stop(ctx, row, `branch head is ${head.sha}, not the verified sha; the uncertain push cannot be proved`);
     }
+    // The branch read awaited the forge: revalidate before recording the
+    // confirmed push durably.
+    await requireLease(ctx, row);
     const pushedRecord: PiFirstPrRecord = { ...record, phase: "pushed", updatedAt: ctx.nowMs() };
     const ok = await tryTransition(ctx, row, [record.phase], pushedRecord);
     if (!ok) {
@@ -977,7 +1034,7 @@ export async function resumePiFirstPrPublication(ctx: PiFirstPrContext): Promise
   }
   if (record.phase === "pushed") return publishPushed(ctx, row);
   if (record.phase === "create-claimed") {
-    const details = await findExactPullDetails(ctx, record);
+    const details = await findKnownPullDetails(ctx, record);
     return stop(ctx, row, `create may already have started; refusing another create${details}`);
   }
   return settleCreated(ctx, row);
@@ -1155,6 +1212,9 @@ export async function publishPiFirstPrAfterCommit(args: PiFirstPrAfterCommitArgs
   const attemptedRow: PiFirstPrRow = { ...preparedRow, record: attempted };
 
   if (!(pre.present && pre.sha === verifiedSha)) {
+    // The push-attempted transition awaited the ledger: revalidate
+    // immediately before the forge write.
+    await requireLease(ctx, attemptedRow);
     try {
       await args.runGit(["push", "origin", args.branch], args.workdir);
     } catch (pushErr) {
@@ -1195,6 +1255,11 @@ export async function publishPiFirstPrAfterCommit(args: PiFirstPrAfterCommitArgs
     }
   }
 
+  // The push (or its proof read) awaited git/the forge: revalidate before
+  // recording the confirmed push. On loss the record stays
+  // `push-attempted` and a later attempt under a current lease proves
+  // the exact branch head before continuing.
+  await requireLease(ctx, attemptedRow);
   const pushed = buildRecord("pushed");
   const confirmed = await tryTransition(ctx, attemptedRow, ["push-attempted"], pushed);
   if (!confirmed) {

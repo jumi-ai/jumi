@@ -1226,6 +1226,191 @@ describe("pi first-pr resume unit gates", () => {
     expect(mutable.createCalls).toBe(0);
   });
 
+  test("create-claimed stop names the known pull even when its head moved after a lost response", async () => {
+    const store = new MemoryPiFirstPrPublicationStore();
+    const provenance = new MemoryProvenanceStore();
+    const mutable = { createCalls: 0, scheduleCalls: 0 };
+    const saves: unknown[] = [];
+    await store.create(firstPrKey, pushedRecord({ phase: "create-claimed" }));
+    const movedSha = "b".repeat(40);
+    const api = unitApi(mutable) as unknown as Record<string, unknown>;
+    api["listPulls"] = async () => [
+      {
+        number: 21,
+        title: "Fix the thing",
+        body: "Fixes #12",
+        state: "open",
+        html_url: "https://github.com/kirmanak/demo/pull/21",
+        user: { login: "jumi" },
+        head: {
+          ref: BRANCH,
+          sha: movedSha,
+          repo: { full_name: "kirmanak/demo", clone_url: "https://github.com/kirmanak/demo.git" },
+        },
+        base: { ref: "main", sha: "basesha" },
+        labels: [],
+      },
+    ];
+    const result = await resumePiFirstPrPublication(unitCtx({ store, provenance, api: api as never, saves }));
+    expect(result?.status).toBe("skipped");
+    const reason = result?.status === "skipped" ? result.reason : "";
+    expect(reason).toContain("pull #21");
+    expect(reason).toContain("https://github.com/kirmanak/demo/pull/21");
+    expect(reason).toContain(`at head ${movedSha}`);
+    expect(reason).toContain(`differs from verified ${SHA_A}`);
+    expect(reason).not.toContain("no matching pull was found");
+    expect(mutable.createCalls).toBe(0);
+    expect((await store.get(firstPrKey))?.record?.phase).toBe("stopped");
+  });
+
+  test("lease loss during the push writes no pushed record and creates nothing", async () => {
+    const store = new MemoryPiFirstPrPublicationStore();
+    const provenance = new MemoryProvenanceStore();
+    const mutable = { createCalls: 0, scheduleCalls: 0 };
+    const saves: unknown[] = [];
+    const api = unitApi(mutable) as unknown as Record<string, unknown>;
+    api["getBranchHeadSha"] = async () => {
+      throw new Error("GitHub API GET /repos/kirmanak/demo/branches/jumi/issue-12-fix-the-thing \u2192 404: Not Found");
+    };
+    let leaseHeld = true;
+    let pushes = 0;
+    const stamp = pushedRecord().stamp;
+    let thrown: unknown;
+    try {
+      await publishPiFirstPrAfterCommit({
+        ...unitCtx({
+          store,
+          provenance,
+          api: api as never,
+          saves,
+          revalidateLease: async () => leaseHeld,
+        }),
+        runGit: async (gitArgs: string[]) => {
+          if (gitArgs[0] === "rev-parse") return SHA_A;
+          if (gitArgs[0] === "push") {
+            pushes += 1;
+            // Cancellation lands while the slow push is in flight.
+            leaseHeld = false;
+          }
+          return "";
+        },
+        workdir: "/unused",
+        branch: BRANCH,
+        description: "fix the app",
+        remaining: null,
+        stamp,
+        contributors: [{ type: PI_GO_PROVIDER_ID, model: PI_GO_MODEL_ID }],
+        publisher: { type: PI_GO_PROVIDER_ID, model: PI_GO_MODEL_ID },
+      });
+    } catch (err) {
+      thrown = err;
+    }
+    expect(String(thrown)).toContain("lease lost or cancelled");
+    expect((thrown as { piAttempt?: unknown }).piAttempt).toEqual(stamp);
+    expect(pushes).toBe(1);
+    expect(saves).toEqual([]);
+    expect(mutable.createCalls).toBe(0);
+    // The push landed but was never confirmed durably by the stale worker;
+    // a later attempt under a current lease proves the exact head.
+    expect((await store.get(firstPrKey))?.record?.phase).toBe("push-attempted");
+  });
+
+  test("lease loss during the branch-read proof writes no pushed record on resume", async () => {
+    const store = new MemoryPiFirstPrPublicationStore();
+    const provenance = new MemoryProvenanceStore();
+    const mutable = { createCalls: 0, scheduleCalls: 0 };
+    const saves: unknown[] = [];
+    await store.create(firstPrKey, pushedRecord({ phase: "push-attempted" }));
+    let leaseHeld = true;
+    const api = unitApi(mutable) as unknown as Record<string, unknown>;
+    api["getBranchHeadSha"] = async () => {
+      leaseHeld = false;
+      return SHA_A;
+    };
+    await expect(
+      resumePiFirstPrPublication(
+        unitCtx({ store, provenance, api: api as never, saves, revalidateLease: async () => leaseHeld })
+      )
+    ).rejects.toThrow(/lease lost or cancelled/);
+    expect(saves).toEqual([]);
+    expect(mutable.createCalls).toBe(0);
+    expect((await store.get(firstPrKey))?.record?.phase).toBe("push-attempted");
+  });
+
+  test("lease loss during the claimed create writes no created record and schedules nothing", async () => {
+    const store = new MemoryPiFirstPrPublicationStore();
+    const provenance = new MemoryProvenanceStore();
+    const mutable = { createCalls: 0, scheduleCalls: 0 };
+    const saves: unknown[] = [];
+    await store.create(firstPrKey, pushedRecord());
+    let leaseHeld = true;
+    const api = unitApi(mutable) as unknown as Record<string, unknown>;
+    api["createPullRequest"] = async (
+      _o: string,
+      _r: string,
+      input: { title: string; body: string; head: string; base: string }
+    ) => {
+      mutable.createCalls += 1;
+      leaseHeld = false;
+      return {
+        number: 21,
+        title: input.title,
+        body: input.body,
+        state: "open",
+        html_url: "https://github.com/kirmanak/demo/pull/21",
+        user: { login: "jumi" },
+        head: {
+          ref: input.head,
+          sha: SHA_A,
+          repo: { full_name: "kirmanak/demo", clone_url: "https://github.com/kirmanak/demo.git" },
+        },
+        base: { ref: input.base, sha: "basesha" },
+        merged: false,
+        created_at: "2026-05-23T00:00:00Z",
+        updated_at: "2026-05-23T00:00:00Z",
+        labels: [],
+      };
+    };
+    await expect(
+      resumePiFirstPrPublication(
+        unitCtx({ store, provenance, api: api as never, saves, revalidateLease: async () => leaseHeld })
+      )
+    ).rejects.toThrow(/lease lost or cancelled/);
+    expect(mutable.createCalls).toBe(1);
+    expect(mutable.scheduleCalls).toBe(0);
+    expect(saves).toEqual([]);
+    // Still create-claimed: a later attempt stops visibly and never POSTs again.
+    expect((await store.get(firstPrKey))?.record?.phase).toBe("create-claimed");
+  });
+
+  test("lease loss after the scheduling claim schedules nothing", async () => {
+    const store = new MemoryPiFirstPrPublicationStore();
+    const provenance = new MemoryProvenanceStore();
+    const mutable = { createCalls: 0, scheduleCalls: 0 };
+    const saves: unknown[] = [];
+    await store.create(
+      firstPrKey,
+      pushedRecord({ phase: "created", prNumber: 21, prUrl: "https://github.com/kirmanak/demo/pull/21" })
+    );
+    let leaseHeld = true;
+    const originalTransition = store.transition.bind(store);
+    store.transition = (async (...args: Parameters<typeof originalTransition>) => {
+      const result = await originalTransition(...args);
+      if (args[2].schedulingAttempted) leaseHeld = false;
+      return result;
+    }) as typeof store.transition;
+    await expect(
+      resumePiFirstPrPublication(
+        unitCtx({ store, provenance, api: unitApi(mutable), saves, revalidateLease: async () => leaseHeld })
+      )
+    ).rejects.toThrow(/lease lost or cancelled/);
+    expect(mutable.scheduleCalls).toBe(0);
+    expect(saves).toEqual([]);
+    const row = await store.get(firstPrKey);
+    expect(row?.record?.phase).toBe("created");
+    expect(row?.record?.schedulingAttempted).toBe(true);
+  });
+
   test("newer generation adopts the active pushed record and resumes publication", async () => {
     const store = new MemoryPiFirstPrPublicationStore();
     const provenance = new MemoryProvenanceStore();
