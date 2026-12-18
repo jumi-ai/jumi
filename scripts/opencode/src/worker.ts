@@ -13,7 +13,7 @@ import {
 import { implementConflict } from "./conflict.ts";
 import { recordJobCompleted } from "./control_metrics.ts";
 import { logDiagnostic } from "./diagnostics.ts";
-import { EngineFailedError, thrownRunner } from "./engine.ts";
+import { thrownRunner } from "./engine.ts";
 import { resolveWorkerHeld } from "./exhausted_hold.ts";
 import { implementFollowUp, parsePrHeadChangedReason } from "./followup.ts";
 import { payloadGenerationOf } from "./followup_wake_causes.ts";
@@ -32,11 +32,11 @@ import { type HandoffStore, handoffsFor } from "./handoff.ts";
 import { harnessModeMatches, normalizeHarnessMode } from "./harness_mode.ts";
 import { settleHeldCancelThroughGate } from "./hold_cancel.ts";
 import { abandonProvenanceIntent, cancelIssueWork, implementIssue, issueJobKey } from "./implement.ts";
-import { decideInfraRetry, type InfraCircuitBreaker, isInfraFailure } from "./infra.ts";
+import { type InfraCircuitBreaker, isInfraFailure } from "./infra.ts";
+import { piSeamsWithClock } from "./infra_reconcile.ts";
 import { loadOwnerLoginLists } from "./owner_login_lists.ts";
 import { ownerPolicyField } from "./owner_required_gate.ts";
 import { isPiConflictBaseMovedError } from "./pi_conflict_retry.ts";
-import type { PiInfraRetryError } from "./pi_jobs.ts";
 import { conflictJobIfUnmergeable, pushedPrNumber } from "./pickup.ts";
 import { parseSkipWhy } from "./pr_decision.ts";
 import { ReviewQueue } from "./queue.ts";
@@ -75,6 +75,8 @@ import type { HoldStatusPort } from "./suggestion_hold.ts";
 import type { IssueJob } from "./types.ts";
 import { errorMessage } from "./util/error.ts";
 import type { WorkerConfig } from "./worker_config.ts";
+import { publishWorkerFailureRow } from "./worker_failure_publish.ts";
+import { settleWorkerGenericFailure, settleWorkerInfraFailure } from "./worker_infra_settle.ts";
 import { decodeWorkerJobIntent, settleInvalidWorkerJobIntent } from "./worker_intent.ts";
 import {
   fencedSkipLatchesForWorkerJob,
@@ -605,57 +607,17 @@ export async function reclaimExpiredWorkerJobs(
   }
   for (const row of publish) {
     try {
-      if (row.leasedBy == null) throw new Error(`cannot mark published for job ${row.id}`);
-      // Max-attempts rows previously got `markPublished` with no forge comment,
-      // leaving the sticky at "Jumi is implementing this issue". Publish the
-      // failure when the forge is available so the router-only path and the
-      // long-running worker path behave the same.
-      if (opts?.api && row.issueNumber != null) {
-        const reason = row.error ?? row.resultReason ?? "Jumi failed: max attempts exceeded";
-        await upsertWorkerComment(opts.api, row.owner, row.repo, row.issueNumber, opts.botUsername ?? "jumi", reason);
-        const published = await store.markPublished(row.id, row.leasedBy, { state: "failed", reason });
-        if (published.cancelled) {
-          await upsertWorkerComment(
-            opts.api,
-            row.owner,
-            row.repo,
-            row.issueNumber,
-            opts.botUsername ?? "jumi",
-            "stopped"
-          );
-          logger(`reclaim-cancelled ${row.jobKey}`);
-        } else {
-          if (row.kind === "follow-up" && row.issueNumber != null && opts?.api && "createCommitStatus" in opts.api) {
-            await resolveWorkerHeld(
-              opts.api,
-              store,
-              row.owner,
-              row.repo,
-              row.issueNumber,
-              row.headSha,
-              "skipped",
-              "job failed",
-              row.prNumber
-            );
-          }
-          logger(`reclaim-published ${row.jobKey} failed${row.error ? `: ${row.error}` : ""}`);
-          const { settleStrictSlotForWorkerRow } = await import("./strict_refresh_terminal.ts");
-          await settleStrictSlotForWorkerRow({ slots: store.strictSlots, row, status: "failed", reason, log: logger });
-        }
-        await abandonWorkerProvenance(store, row.id, "reclaim max attempts without push");
-      } else {
-        const published = await store.markPublished(row.id, row.leasedBy, {
-          state: "failed",
-          reason: row.error ?? row.resultReason ?? undefined,
-        });
-        if (published.cancelled) logger(`reclaim-cancelled ${row.jobKey}`);
-        else {
-          const { settleStrictSlotForWorkerRow } = await import("./strict_refresh_terminal.ts");
-          await settleStrictSlotForWorkerRow({ slots: store.strictSlots, row, status: "failed", log: logger });
-          logger(`reclaim-published ${row.jobKey} failed${row.error ? `: ${row.error}` : ""}`);
-        }
-        await abandonWorkerProvenance(store, row.id, "reclaim max attempts without push");
-      }
+      const result = await publishWorkerFailureRow(
+        store,
+        opts?.api,
+        { botUsername: opts?.botUsername ?? "jumi" },
+        row,
+        logger
+      );
+      if (result.cancelled) logger(`reclaim-cancelled ${row.jobKey}`);
+      else if (result.skipped) logger(`reclaim-published ${row.jobKey} skipped: ${result.reason}`);
+      else logger(`reclaim-published ${row.jobKey} failed${row.error ? `: ${row.error}` : ""}`);
+      await abandonWorkerProvenance(store, row.id, "reclaim max attempts without push");
     } catch (err) {
       logger(`reclaim-publish failed ${row.jobKey}: ${errorMessage(err)}`);
       try {
@@ -979,6 +941,16 @@ export async function processWorkerTick(
     if (extras.breaker) extras.breaker.recordModelReached();
     else return store.recordRoleSuccess("worker");
   };
+  const workerSkipLatches = fencedSkipLatchesForWorkerJob({
+    skipLatches: store.skipLatches,
+    jobId: rowId,
+    leasedBy,
+    generation: payloadGenerationOf(row.payload),
+    abort,
+    record: (failure) => {
+      if (!latchFenceFailure) latchFenceFailure = failure;
+    },
+  });
 
   try {
     let job: IssueJob;
@@ -1077,16 +1049,7 @@ export async function processWorkerTick(
       home: effectiveConfig.home,
       // Runner-local: runners see the fenced wrapper; operator kick/cancel
       // and settleObservedCancel keep the original unfenced store.
-      skipLatches: fencedSkipLatchesForWorkerJob({
-        skipLatches: store.skipLatches,
-        jobId: rowId,
-        leasedBy,
-        generation: payloadGenerationOf(row.payload),
-        abort,
-        record: (failure) => {
-          if (!latchFenceFailure) latchFenceFailure = failure;
-        },
-      }),
+      skipLatches: workerSkipLatches,
       ledger: store,
       handoffs: store.handoffs,
       sits: store.sits,
@@ -1223,7 +1186,7 @@ export async function processWorkerTick(
               },
               ledger: store,
               skipLatches: shared.skipLatches,
-              ...(extras.piSeams ? { seams: extras.piSeams } : {}),
+              ...(extras.piSeams ? { seams: piSeamsWithClock(extras.piSeams, extras.now) } : {}),
               reviewQueue: store,
             });
           })()
@@ -1745,102 +1708,34 @@ export async function processWorkerTick(
       const failedRunner = failedRunnerNameForWorkerRetry(config, err);
       if (extras.breaker) extras.breaker.recordInfra();
       else await store.recordRoleInfra("worker");
-      try {
-        const decision = decideInfraRetry(
-          row.error,
-          Date.now(),
-          err instanceof EngineFailedError ? err.retryAfterMs : undefined
-        );
-        if (decision.action === "exhaust") {
-          await store.saveResult(row.id, leasedBy, {
-            kind: "error",
-            error: decision.reason,
-            harnessMode: config.harnessMode ?? "legacy",
-          });
-          const published = await store.markPublished(row.id, leasedBy, {
-            state: "failed",
-            reason: decision.reason,
-          });
-          if (published.cancelled) {
-            if (row.issueNumber != null) {
-              try {
-                await cancelIssueWork({
-                  api,
-                  owner: row.owner,
-                  repo: row.repo,
-                  issueNumber: row.issueNumber,
-                  botUsername: config.botUsername,
-                  home: config.home,
-                  killPid: () => undefined,
-                });
-              } catch (cancelErr) {
-                logger(`cancel cleanup failed ${row.jobKey}: ${errorMessage(cancelErr)}`);
-              }
-            }
-            logger(`${row.jobKey} cancelled`);
-          } else {
-            const { settleStrictSlotForWorkerRow } = await import("./strict_refresh_terminal.ts");
-            await settleStrictSlotForWorkerRow({
-              slots: store.strictSlots,
-              row,
-              status: "failed",
-              reason: decision.reason,
-              log: logger,
-            });
-            if (row.kind === "follow-up" && row.issueNumber != null) {
-              await resolveWorkerHeld(
-                api,
-                store,
-                row.owner,
-                row.repo,
-                row.issueNumber,
-                row.headSha,
-                "skipped",
-                "job failed",
-                row.prNumber
-              );
-            }
-            recordJobCompleted(row.kind, "failed");
-            logger(`infra-published ${row.jobKey} failed: ${decision.reason}`);
-          }
-          await abandonWorkerProvenance(store, row.id, "infra retries exhausted without push");
-        } else {
-          // A Pi transient carries its attempt stamp through the requeue (the
-          // tick path never calls `saveResult`, which would block the requeue).
-          const piAttempt = (err as Partial<Pick<PiInfraRetryError, "piAttempt">>).piAttempt;
-          await store.requeueInfra(
-            row.id,
-            leasedBy,
-            decision.backoffMs,
-            decision.marker,
-            undefined,
-            failedRunner,
-            piAttempt ? { harnessMode: "pi", piAttempt } : undefined
-          );
-          logger(`infra-retry ${row.jobKey} backoff=${decision.backoffMs} n=${decision.count}`);
-          await rependWorkerProvenance(store, row.id);
-        }
-      } catch (infraErr) {
-        logger(`worker infra requeue failed ${row.jobKey}: ${errorMessage(infraErr)}`);
-        try {
-          await store.expireLease(row.id, leasedBy, new Date(), failedRunner);
-        } catch (expireErr) {
-          logger(`worker expire failed ${row.jobKey}: ${errorMessage(expireErr)}`);
-        }
-        await rependWorkerProvenance(store, row.id);
-      }
+      await settleWorkerInfraFailure({
+        store,
+        api,
+        config,
+        row,
+        leasedBy,
+        err,
+        failedRunner,
+        nowMs: extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now(),
+        logger,
+        skipLatches: workerSkipLatches,
+      });
       return "processed";
     }
     if (extras.breaker) extras.breaker.recordModelReached();
     else await store.recordRoleSuccess("worker");
-    try {
-      await store.expireLease(row.id, leasedBy, new Date(), failedRunnerNameForWorkerRetry(config, err));
-    } catch (expireErr) {
-      logger(`worker expire failed ${row.jobKey}: ${errorMessage(expireErr)}`);
-    }
-    // Lease released for reclaim/retry: the next attempt may still push, so
-    // the intent stays pending.
-    await rependWorkerProvenance(store, row.id);
+    await settleWorkerGenericFailure({
+      store,
+      api,
+      config,
+      row,
+      leasedBy,
+      err,
+      failedRunner: failedRunnerNameForWorkerRetry(config, err),
+      nowMs: extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now(),
+      logger,
+      skipLatches: workerSkipLatches,
+    });
     return "processed";
   } finally {
     setActiveRunUsageRecording(undefined);

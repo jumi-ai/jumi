@@ -366,8 +366,12 @@ const PI_CANCEL_RE = /AbortError|cancelled|The operation was aborted/i;
 const PI_TRANSIENT_RE =
   /overloaded|fetch failed|Connection error|timeout|timed out|Service unavailable|temporarily unavailable|server error|internal error|connection reset|socket hang up|ECONNRESET|ETIMEDOUT|EAI_AGAIN|upstream/i;
 
-// Scoped 2xx stop: whole-message `stream interrupted` is retryable; explicit context/invalid-request stays terminal.
+// Scoped 2xx stop: a blank stop or one whole-message stream diagnostic is
+// retryable; explicit context/invalid-request stays terminal. The finish-reason
+// diagnostic is pi-ai's exact openai-completions phrase (surrounding whitespace
+// trimmed), never a substring or another provider diagnostic.
 const PI_STREAM_INTERRUPTED_RE = /^\s*stream interrupted\s*$/i;
+const PI_STREAM_ENDED_WITHOUT_FINISH_REASON = "Stream ended without finish_reason";
 const PI_STREAM_FATAL_RE = /context_length_exceeded|context[_-]?overflow|context\s+overflow|invalid_request/i;
 
 /**
@@ -525,8 +529,9 @@ export function isPiRetryableProviderStatus(status: number | undefined): boolean
  * - Auth expiry → `auth-expired` (unchanged handling).
  * - Entitlement → `denied` (never quota).
  * - HTTP 200–299 with assistant `error`/`aborted` and absent/blank/`stream
- *   interrupted` → retryable `provider-failure` naming the interruption;
- *   explicit context/invalid-request in the same stop stays terminal.
+ *   interrupted`/`Stream ended without finish_reason` → retryable
+ *   `provider-failure` naming the interruption; explicit
+ *   context/invalid-request in the same stop stays terminal.
  * - Everything else provider-side (a 429 without limit markers, 5xx/529,
  *   network/timeout, a sub-quota-scale `Server requested Ns` delay, or an
  *   error stop with no status) → transient `provider-failure`
@@ -586,7 +591,12 @@ export function classifyPiProviderOutcome(
     return { ...piAdapterAuthExpired((errorMessage || "401 Unauthorized").slice(0, 500)), ...telemetry };
   if (status !== undefined) {
     const retryAfterMs = parsePiProviderRetryAfterMs(outcome?.headers, nowMs);
-    if (status >= 200 && status <= 299 && (stopReason === "error" || stopReason === "aborted")) {
+    if (
+      Number.isInteger(status) &&
+      status >= 200 &&
+      status <= 299 &&
+      (stopReason === "error" || stopReason === "aborted")
+    ) {
       // Explicit context/invalid-request stays terminal, even with `upstream`.
       if (PI_STREAM_FATAL_RE.test(errorMessage)) {
         return {
@@ -596,12 +606,17 @@ export function classifyPiProviderOutcome(
           ...telemetry,
         };
       }
-      // Blank or whole-message `stream interrupted` is retryable. Only the
-      // failing call's 2xx counts (capture clears per model call).
+      // Blank, whole-message `stream interrupted`, or the exact pi-ai
+      // finish-reason stop is retryable. Only the failing call's 2xx counts
+      // (capture clears per model call).
       const trimmed = errorMessage.trim();
-      if (trimmed === "" || PI_STREAM_INTERRUPTED_RE.test(errorMessage)) {
+      const finishReasonStop = trimmed === PI_STREAM_ENDED_WITHOUT_FINISH_REASON;
+      if (trimmed === "" || PI_STREAM_INTERRUPTED_RE.test(errorMessage) || finishReasonStop) {
+        const cause = finishReasonStop
+          ? `stream interrupted (provider HTTP ${status}): ${PI_STREAM_ENDED_WITHOUT_FINISH_REASON}`
+          : `stream interrupted (provider HTTP ${status})`;
         return {
-          ...piAdapterProviderFailure(`stream interrupted (provider HTTP ${status})`, true),
+          ...piAdapterProviderFailure(cause, true),
           ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
           providerStatus: status,
           ...telemetry,
@@ -698,7 +713,14 @@ export function wrapPiModelRuntimeWithResponseCapture(runtime: unknown): {
 } {
   const captured: PiCapturedModelResponse = {};
   const record = (response: { status?: unknown; headers?: unknown }): void => {
-    if (typeof response?.status === "number") captured.status = response.status;
+    if (
+      typeof response?.status === "number" &&
+      Number.isInteger(response.status) &&
+      response.status >= 100 &&
+      response.status <= 599
+    ) {
+      captured.status = response.status;
+    }
     const headers = normalizePiResponseHeaders(response?.headers as Record<string, string> | Headers | undefined);
     if (headers) captured.headers = headers;
   };

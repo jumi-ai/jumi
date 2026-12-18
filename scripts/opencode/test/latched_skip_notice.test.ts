@@ -448,3 +448,44 @@ describe("harness parity", () => {
     });
   });
 });
+
+describe("latched skip notice latch rewrite", () => {
+  test("preserves answerGrant and failureAdvance alongside handled trigger id", async () => {
+    await withWorkspace(async () => {
+      const { readFollowUpLatch } = await import("../src/followup.ts");
+      const api = workerApi();
+      const store = new MemoryReviewJobStore();
+      const key = { owner: "kirmanak", repo: "demo", issueNumber: 12 };
+      await store.setIssueSkipReason("kirmanak", "demo", 12, "stuck: repeated error");
+      await store.skipLatches.put(key, {
+        followup: {
+          prNumber: 19,
+          round: 2,
+          lastHeadSha: "headsha",
+          handledCommentIds: [],
+          handledReviewIds: [],
+          handledReviewFindings: [],
+          updatedAt: "2025-01-01T00:00:00.000Z",
+          answerGrant: { kind: "comment", id: 77, jobId: 5 },
+          failureAdvance: { jobId: 5, marker: "attempt-marker" },
+        },
+      });
+      await store.enqueueIssue(followUpTriggerJob({ event: "issue_comment", commentId: 951, sender: "alice" }));
+      await processWorkerTick(
+        store,
+        makeWorkerConfig({ trustedSenderLogins: ["alice"] } as never),
+        api as never,
+        "worker-1",
+        {
+          followUp: async () => ({ status: "skipped" as const, reason: "unreachable" }),
+          conflict: async () => ({ status: "skipped" as const, reason: "unreachable" }),
+        }
+      );
+      const stored = await readFollowUpLatch(store.skipLatches, key);
+      expect(stored.handledCommentIds).toEqual([951]);
+      expect(stored.answerGrant).toEqual({ kind: "comment", id: 77, jobId: 5 });
+      expect(stored.failureAdvance).toEqual({ jobId: 5, marker: "attempt-marker" });
+      expect(api.comments.filter((c) => c.body.includes("did not act on your comment")).length).toBe(1);
+    });
+  });
+});
