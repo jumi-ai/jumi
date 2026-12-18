@@ -1,149 +1,25 @@
 import { expect, test } from "bun:test";
-import { createAssistantMessageEventStream, createProvider } from "@earendil-works/pi-ai";
-import { ModelRuntime } from "@earendil-works/pi-coding-agent";
-import { runOneShotJob } from "../src/job.ts";
+import { encodePiFinalRetryMarker, parsePiFinalRetryMarker } from "../src/pi_final_retry.ts";
 import type { PiJobSeams } from "../src/pi_jobs.ts";
-import { PI_GO_MODEL_ID, PI_GO_PROVIDER_ID } from "../src/pi_opencode_go.ts";
-import type { PiProfileCatalog } from "../src/pi_profiles.ts";
+import { runPiPromptWithAbort } from "../src/pi_prompt_abort.ts";
 import { piShutdownInterruptsJob, releasePiShutdownLease } from "../src/pi_shutdown_contract.ts";
 import { MemoryReviewJobStore } from "../src/review_jobs.ts";
-import { makeIssueApi, makeReviewApi } from "./fakes/forge.ts";
-import { makeConfig, makeFile, makeIssueJob, makeJob, makeWorkerConfig } from "./fixtures.ts";
-import { withEnv } from "./harness/env.ts";
+import { makeIssueJob, makeJob } from "./fixtures.ts";
+import { makeLoopback } from "./harness/loopback.ts";
+import {
+  failureStatusCalls,
+  githubFollowUpApi,
+  githubPiConfigs,
+  githubReviewApi,
+  makeAbortLoopback,
+  runGithubPiFollowUp,
+  runGithubPiReview,
+  SHUTDOWN_HEAD,
+  SHUTDOWN_OTHER_HEAD,
+  withShutdownFollowUpWorkspace,
+  withShutdownReviewWorkspace,
+} from "./harness/pi_shutdown.ts";
 import { withTempDirs } from "./harness/temp.ts";
-
-const GO_ENDPOINT = "https://opencode.ai/zen/go/v1";
-const HEAD = "a".repeat(40);
-
-function piDeployment() {
-  const catalog: PiProfileCatalog = {
-    "pi-go-spark": {
-      provider: PI_GO_PROVIDER_ID,
-      model: PI_GO_MODEL_ID,
-      effort: "high",
-      endpoint: GO_ENDPOINT,
-      fundingPool: "go-pool",
-      payer: "go-subscription",
-      credentialRef: "env:EXAMPLE_GO_KEY",
-      scopes: ["public"],
-      sku: "contributor",
-    },
-  };
-  return { mode: "pi" as const, catalog, allowlist: ["pi-go-spark"] };
-}
-
-async function makeAbortLoopback(onPrompt: () => void, opts: { abortText?: string; autoFinish?: boolean } = {}) {
-  const api = {
-    streamSimple(model: never, _context: never, streamOptions?: { signal?: AbortSignal }) {
-      const stream = createAssistantMessageEventStream();
-      onPrompt();
-      let done = false;
-      const finish = () => {
-        if (done) return;
-        done = true;
-        const msg = {
-          role: "assistant",
-          content: [{ type: "text", text: opts.abortText ?? "Request was aborted" }],
-          api: (model as { api: string }).api,
-          provider: (model as { provider: string }).provider,
-          model: (model as { id: string }).id,
-          usage: {
-            input: 1,
-            output: 1,
-            cacheRead: 0,
-            cacheWrite: 0,
-            totalTokens: 2,
-            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-          },
-          stopReason: "aborted",
-          errorMessage: opts.abortText ?? "Request was aborted",
-          timestamp: Date.now(),
-        };
-        stream.push({ type: "start", partial: msg } as never);
-        stream.push({ type: "done", reason: "aborted", message: msg } as never);
-        stream.end(msg as never);
-      };
-      if (opts.autoFinish) setTimeout(finish, 5);
-      else if (streamOptions?.signal?.aborted) finish();
-      else streamOptions?.signal?.addEventListener("abort", finish, { once: true });
-      return stream;
-    },
-    stream(model: never, context: never, options?: never) {
-      return (this as unknown as { streamSimple: (m: never, c: never, o?: never) => never }).streamSimple(
-        model,
-        context,
-        options
-      );
-    },
-  };
-  const provider = createProvider({
-    id: "jumi-pi-shutdown-contract-loopback",
-    name: "loopback",
-    models: [
-      {
-        id: "loopback-1",
-        name: "loopback",
-        api: "openai-completions",
-        provider: "jumi-pi-shutdown-contract-loopback",
-        baseUrl: "http://127.0.0.1/loopback",
-        input: [],
-        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-        reasoning: false,
-        contextWindow: 16_000,
-        maxTokens: 1_000,
-      },
-    ],
-    auth: {
-      apiKey: {
-        name: "loopback",
-        resolve: async () => ({ auth: { type: "apiKey", key: "loopback-key" }, source: "test" }),
-      },
-    },
-    api: api as never,
-  } as never);
-  const runtime = await ModelRuntime.create({ modelsPath: null, refreshOnCreate: false } as never);
-  (runtime as unknown as { registerNativeProvider: (p: unknown) => void }).registerNativeProvider(provider);
-  const model = runtime.getModel("jumi-pi-shutdown-contract-loopback", "loopback-1");
-  if (!model) throw new Error("loopback model missing");
-  return { runtime, model };
-}
-
-function githubRepo() {
-  return {
-    name: "demo",
-    full_name: "kirmanak/demo",
-    html_url: "https://github.example/kirmanak/demo",
-    clone_url: "https://github.example/kirmanak/demo.git",
-    default_branch: "main",
-    owner: { login: "kirmanak" },
-    private: false,
-  };
-}
-
-function githubPull() {
-  return {
-    number: 7,
-    title: "Add feature",
-    body: "PR body",
-    state: "open" as const,
-    html_url: "https://github.example/kirmanak/demo/pull/7",
-    user: { login: "alice" },
-    head: { ref: "feature", sha: HEAD, repo: { full_name: "kirmanak/demo", clone_url: githubRepo().clone_url } },
-    base: { ref: "main", sha: "b".repeat(40) },
-    merged: false,
-    created_at: "",
-    updated_at: "",
-  };
-}
-
-function githubReviewApi() {
-  return makeReviewApi({
-    getRepo: async () => githubRepo() as never,
-    getPR: async () => githubPull() as never,
-    getPRFiles: async () => [makeFile({ filename: "src/demo.ts" })],
-    listCommitStatuses: async () => [{ id: 1, context: "build", status: "success" }] as never,
-  });
-}
 
 test("shutdown release predicate only scopes GitHub one-shot process shutdown", () => {
   const signal = new AbortController();
@@ -165,10 +41,51 @@ test("shutdown release predicate only scopes GitHub one-shot process shutdown", 
   );
 });
 
+test("prompt rejection still waits for the abort to settle before returning", async () => {
+  await withTempDirs(["jumi-pi-prompt-abort-"], async (scratch) => {
+    const gate = Promise.withResolvers<void>();
+    let abortSettled = false;
+    const controller = new AbortController();
+    const session = {
+      prompt: async () => {
+        await Promise.resolve();
+        throw new Error("Request aborted");
+      },
+      abort: async () => {
+        await gate.promise;
+        abortSettled = true;
+      },
+    };
+    const run = runPiPromptWithAbort({
+      session,
+      prompt: "hello",
+      scratchDir: scratch,
+      abortSignal: controller.signal,
+      timeoutMs: 5_000,
+    });
+    controller.abort();
+    let settled = false;
+    void run.then(
+      () => {
+        settled = true;
+      },
+      () => {
+        settled = true;
+      }
+    );
+    await Bun.sleep(10);
+    expect(settled).toBe(false);
+    expect(abortSettled).toBe(false);
+    gate.resolve();
+    await expect(run).rejects.toThrow("Request aborted");
+    expect(abortSettled).toBe(true);
+  });
+});
+
 test("strict shutdown release rereads refusal/rollback and never duplicates a lost ack", async () => {
   const makeStore = async () => {
     const store = new MemoryReviewJobStore();
-    await store.enqueue(makeJob({ headSha: HEAD, prNumber: 7 }));
+    await store.enqueue(makeJob({ headSha: SHUTDOWN_HEAD, prNumber: 7 }));
     const leased = await store.lease("probe", 60_000);
     return { store, id: leased!.id };
   };
@@ -257,286 +174,507 @@ test("shutdownRelease refuses a cancelled row", async () => {
   expect(await store.getJobReclaimTotals()).toEqual([]);
 });
 
-test("pi github review SIGTERM mid-prompt releases the same row with one reclaim", async () => {
-  const restore = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
-  try {
-    await withTempDirs(["jumi-pi-shut-home-", "jumi-pi-shut-work-"], async (home, work) => {
-      const checkout = `${work}/checkout`;
-      await Bun.write(`${checkout}/src/demo.ts`, "old\n");
-      const store = new MemoryReviewJobStore();
-      await store.enqueue(makeJob({ headSha: HEAD, prNumber: 7 }));
-      const api = githubReviewApi();
-      const controller = new AbortController();
-      const started = Promise.withResolvers<void>();
-      const seams: PiJobSeams = {
-        sessionDepsFor: async () => {
-          const { runtime, model } = await makeAbortLoopback(() => started.resolve(), {
-            abortText: "Request was aborted",
-          });
-          return { modelRuntime: runtime, model, allowedFetchHosts: [] };
-        },
-        workdirForReview: checkout,
-        sandboxAvailable: true,
-      };
-      const run = runOneShotJob({
-        store,
-        jobId: 1,
-        engineConfig: makeConfig({
-          workdir: work,
-          home,
-          harnessMode: "pi",
-          forge: "github",
-          giteaUrl: "https://github.example",
-          opencodeWellKnownUrl: "disabled",
-        }),
-        workerConfig: makeWorkerConfig({
-          workdir: work,
-          home,
-          harnessMode: "pi",
-          forge: "github",
-          opencodeWellKnownUrl: "disabled",
-        }),
-        api: api as never,
-        logger: () => undefined,
-        abortSignal: controller.signal,
-        leasedBy: "probe",
-        engineExtras: { piDeployment: piDeployment(), piSeams: seams },
-      });
-      await started.promise;
-      controller.abort();
-      const result = await run;
-      expect(result.exitCode).toBe(0);
-      const row = await store.get(1);
-      expect(row?.id).toBe(1);
-      expect(row?.state).toBe("queued");
-      expect(row?.attempt).toBe(0);
-      expect(row?.error).toBeNull();
-      expect(api.callsTo("createPullReview")).toEqual([]);
-      expect(
-        api.callsTo("createCommitStatus").filter((c) => (c.args[3] as { state?: string })?.state === "failure")
-      ).toEqual([]);
-      expect(await store.getJobReclaimTotals()).toContainEqual({
-        kind: "review",
-        reason: "shutdown_released",
-        count: 1,
-        leasedSeconds: expect.any(Number),
-      });
+test("pi github review SIGTERM mid-prompt holds the lease until the child stops, releases the same row, then redispatches once", async () => {
+  await withShutdownReviewWorkspace(async (home, work, checkout) => {
+    const store = new MemoryReviewJobStore();
+    await store.enqueue(makeJob({ headSha: SHUTDOWN_HEAD, prNumber: 7 }));
+    const api = githubReviewApi();
+    const controller = new AbortController();
+    const started = Promise.withResolvers<void>();
+    const hold = Promise.withResolvers<void>();
+    const seams: PiJobSeams = {
+      sessionDepsFor: async () => {
+        const { runtime, model } = await makeAbortLoopback(() => started.resolve(), {
+          abortText: "Request was aborted",
+          holdAbortUntil: hold.promise,
+        });
+        return { modelRuntime: runtime, model, allowedFetchHosts: [] };
+      },
+      workdirForReview: checkout,
+      sandboxAvailable: true,
+    };
+    const run = runGithubPiReview({
+      store,
+      home,
+      work,
+      api,
+      seams,
+      abortSignal: controller.signal,
     });
-  } finally {
-    restore();
-  }
+    await started.promise;
+    controller.abort();
+    await Bun.sleep(10);
+    // The child has not stopped yet: the lease must still be held.
+    expect((await store.get(1))?.state).toBe("leased");
+    expect((await store.get(1))?.leasedBy).toBe("probe");
+    expect(await store.getJobReclaimTotals()).toEqual([]);
+    hold.resolve();
+    const result = await run;
+    expect(result.exitCode).toBe(0);
+    const row = await store.get(1);
+    expect(row?.id).toBe(1);
+    expect(row?.state).toBe("queued");
+    expect(row?.attempt).toBe(0);
+    expect(row?.error).toBeNull();
+    expect(api.callsTo("createPullReview")).toEqual([]);
+    expect(failureStatusCalls(api)).toEqual([]);
+    expect(await store.getJobReclaimTotals()).toContainEqual({
+      kind: "review",
+      reason: "shutdown_released",
+      count: 1,
+      leasedSeconds: expect.any(Number),
+    });
+
+    // One redispatch on the same row completes cleanly.
+    const redispatchSeams: PiJobSeams = {
+      sessionDepsFor: async () => {
+        const { runtime, model } = await makeLoopback("jumi-pi-shutdown-redispatch-review", [
+          { tool: "jumi_set_verdict", args: { state: "success" } },
+        ]);
+        return { modelRuntime: runtime, model, allowedFetchHosts: [] };
+      },
+      workdirForReview: checkout,
+      sandboxAvailable: true,
+    };
+    const second = await runGithubPiReview({ store, home, work, api, seams: redispatchSeams });
+    expect(second.exitCode).toBe(0);
+    expect((await store.get(1))?.state).toBe("succeeded");
+    expect(api.callsTo("createPullReview")).toHaveLength(1);
+    expect(failureStatusCalls(api)).toEqual([]);
+  });
 }, 30_000);
 
-test("pi github green-CI feedback follow-up SIGTERM mid-prompt releases the same row", async () => {
-  const restore = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
-  try {
-    await withTempDirs(["jumi-pi-shutw-home-", "jumi-pi-shutw-work-"], async (home, work) => {
-      const workerDir = `${work}/worker`;
-      await Bun.write(`${workerDir}/README.md`, "seed\n");
-      const store = new MemoryReviewJobStore();
-      await store.enqueueIssue(makeIssueJob({ mode: "follow-up", prNumber: 7, headSha: HEAD, delivery: "d1" }));
-      const api = makeIssueApi({
-        getRepo: async () => githubRepo() as never,
-        getPR: async () => githubPull() as never,
-        listIssueComments: async () =>
-          [
-            {
-              id: 38022,
-              body: [
-                "<!-- jumi-review:kirmanak/demo#7 -->",
-                "### Jumi review",
-                "",
-                `Reviewed commit: \`${HEAD}\``,
-                "",
-                "src/demo.ts:1: blocking: fix the null deref",
-                "<!-- jumi-check: failure -->",
-              ].join("\n"),
-              user: { login: "jumi" },
-              created_at: "",
-              updated_at: "",
-            },
-          ] as never,
-        listPullReviews: async () => [],
-        listPullReviewComments: async () => [],
-        listCommitStatuses: async () => [{ id: 1, context: "build", status: "success" }] as never,
-        getRepoFile: async (_o: string, r: string) =>
-          r === "jumi-config" ? ({ found: true, content: "automerge: true\n" } as never) : ({ found: false } as never),
-      });
-      const controller = new AbortController();
-      const started = Promise.withResolvers<void>();
-      const seams: PiJobSeams = {
-        sessionDepsFor: async () => {
-          const { runtime, model } = await makeAbortLoopback(() => started.resolve(), { abortText: "Request aborted" });
-          return { modelRuntime: runtime, model, allowedFetchHosts: [] };
-        },
-        workdirForWorker: workerDir,
-        sandboxAvailable: true,
-      };
-      const run = runOneShotJob({
-        store,
-        jobId: 1,
-        engineConfig: makeConfig({
-          workdir: work,
-          home,
-          harnessMode: "pi",
-          forge: "github",
-          giteaUrl: "https://github.example",
-          opencodeWellKnownUrl: "disabled",
-        }),
-        workerConfig: makeWorkerConfig({
-          workdir: work,
-          home,
-          harnessMode: "pi",
-          forge: "github",
-          opencodeWellKnownUrl: "disabled",
-        }),
-        api: api as never,
-        logger: () => undefined,
-        abortSignal: controller.signal,
-        leasedBy: "probe",
-        workerExtras: { piDeployment: piDeployment(), piSeams: seams },
-      });
-      await started.promise;
-      controller.abort();
-      const result = await run;
-      expect(result.exitCode).toBe(0);
-      const row = await store.get(1);
-      expect(row?.state).toBe("queued");
-      expect(row?.attempt).toBe(0);
-      expect(row?.error).toBeNull();
-      expect(api.callsTo("updatePullRequestBody")).toEqual([]);
-      expect(api.callsTo("createIssueComment")).toEqual([]);
-      expect(await store.getJobReclaimTotals()).toContainEqual({
-        kind: "follow-up",
-        reason: "shutdown_released",
-        count: 1,
-        leasedSeconds: expect.any(Number),
-      });
+test("pi github green-CI feedback follow-up SIGTERM mid-prompt holds the lease, releases the same row, then redispatches once", async () => {
+  await withShutdownFollowUpWorkspace(async (home, work, workerDir) => {
+    const store = new MemoryReviewJobStore();
+    await store.enqueueIssue(makeIssueJob({ mode: "follow-up", prNumber: 7, headSha: SHUTDOWN_HEAD, delivery: "d1" }));
+    const api = githubFollowUpApi();
+    const controller = new AbortController();
+    const started = Promise.withResolvers<void>();
+    const hold = Promise.withResolvers<void>();
+    const seams: PiJobSeams = {
+      sessionDepsFor: async () => {
+        const { runtime, model } = await makeAbortLoopback(() => started.resolve(), {
+          abortText: "Request aborted",
+          holdAbortUntil: hold.promise,
+        });
+        return { modelRuntime: runtime, model, allowedFetchHosts: [] };
+      },
+      workdirForWorker: workerDir,
+      sandboxAvailable: true,
+    };
+    const run = runGithubPiFollowUp({ store, home, work, api, seams, abortSignal: controller.signal });
+    await started.promise;
+    controller.abort();
+    await Bun.sleep(10);
+    expect((await store.get(1))?.state).toBe("leased");
+    expect((await store.get(1))?.leasedBy).toBe("probe");
+    expect(await store.getJobReclaimTotals()).toEqual([]);
+    hold.resolve();
+    const result = await run;
+    expect(result.exitCode).toBe(0);
+    const row = await store.get(1);
+    expect(row?.state).toBe("queued");
+    expect(row?.attempt).toBe(0);
+    expect(row?.error).toBeNull();
+    expect(api.callsTo("updatePullRequestBody")).toEqual([]);
+    expect(api.callsTo("createIssueComment")).toEqual([]);
+    expect(failureStatusCalls(api)).toEqual([]);
+    expect(await store.getJobReclaimTotals()).toContainEqual({
+      kind: "follow-up",
+      reason: "shutdown_released",
+      count: 1,
+      leasedSeconds: expect.any(Number),
     });
-  } finally {
-    restore();
-  }
+
+    const nextWorkerDir = `${work}/worker-redispatch`;
+    await Bun.write(`${nextWorkerDir}/README.md`, "seed\n");
+    const redispatchSeams: PiJobSeams = {
+      sessionDepsFor: async () => {
+        const { runtime, model } = await makeLoopback("jumi-pi-shutdown-redispatch-followup", [
+          { tool: "jumi_no_changes", args: { reason: "Nothing to change. Tree is clean." } },
+        ]);
+        return { modelRuntime: runtime, model, allowedFetchHosts: [] };
+      },
+      workdirForWorker: nextWorkerDir,
+      sandboxAvailable: true,
+    };
+    const second = await runGithubPiFollowUp({ store, home, work, api, seams: redispatchSeams });
+    expect(second.exitCode).toBe(0);
+    const after = await store.get(1);
+    expect(after?.state).toBe("skipped");
+    expect(failureStatusCalls(api)).toEqual([]);
+  });
 }, 30_000);
 
 test("a result committed before release is recovered through publication, never released", async () => {
-  const restore = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
-  try {
-    await withTempDirs(["jumi-pi-shutc-home-", "jumi-pi-shutc-work-"], async (home, work) => {
-      const checkout = `${work}/checkout`;
-      await Bun.write(`${checkout}/src/demo.ts`, "old\n");
-      const store = new MemoryReviewJobStore();
-      await store.enqueue(makeJob({ headSha: HEAD, prNumber: 7 }));
-      const api = githubReviewApi();
-      const controller = new AbortController();
-      const started = Promise.withResolvers<void>();
-      let committed = false;
-      store.shutdownRelease = async () => {
-        if (!committed) {
-          committed = true;
-          await store.saveResult(1, "probe", {
-            kind: "markdown",
-            markdown: `### Jumi review\n\nReviewed commit: \`${HEAD}\`\n\nLooks good\n<!-- jumi-check: success -->`,
-            runner: "pi:pi-go-spark",
-          });
-        }
-        return false;
-      };
-      const seams: PiJobSeams = {
-        sessionDepsFor: async () => {
-          const { runtime, model } = await makeAbortLoopback(() => started.resolve(), { abortText: "Request aborted" });
-          return { modelRuntime: runtime, model, allowedFetchHosts: [] };
-        },
-        workdirForReview: checkout,
-        sandboxAvailable: true,
-      };
-      const run = runOneShotJob({
-        store,
-        jobId: 1,
-        engineConfig: makeConfig({
-          workdir: work,
-          home,
-          harnessMode: "pi",
-          forge: "github",
-          giteaUrl: "https://github.example",
-          opencodeWellKnownUrl: "disabled",
-        }),
-        workerConfig: makeWorkerConfig({
-          workdir: work,
-          home,
-          harnessMode: "pi",
-          forge: "github",
-          opencodeWellKnownUrl: "disabled",
-        }),
-        api: api as never,
-        logger: () => undefined,
-        abortSignal: controller.signal,
-        leasedBy: "probe",
-        engineExtras: { piDeployment: piDeployment(), piSeams: seams },
-      });
-      await started.promise;
-      controller.abort();
-      const result = await run;
-      expect(result.exitCode).toBe(0);
-      const row = await store.get(1);
-      expect(row?.state).toBe("succeeded");
-      expect(api.callsTo("createPullReview")).toHaveLength(1);
-      expect(await store.getJobReclaimTotals()).toEqual([]);
-    });
-  } finally {
-    restore();
-  }
+  await withShutdownReviewWorkspace(async (home, work, checkout) => {
+    const store = new MemoryReviewJobStore();
+    await store.enqueue(makeJob({ headSha: SHUTDOWN_HEAD, prNumber: 7 }));
+    const api = githubReviewApi();
+    const controller = new AbortController();
+    const started = Promise.withResolvers<void>();
+    let committed = false;
+    store.shutdownRelease = async () => {
+      if (!committed) {
+        committed = true;
+        await store.saveResult(1, "probe", {
+          kind: "markdown",
+          markdown: `### Jumi review\n\nReviewed commit: \`${SHUTDOWN_HEAD}\`\n\nLooks good\n<!-- jumi-check: success -->`,
+          runner: "pi:pi-go-spark",
+        });
+      }
+      return false;
+    };
+    const seams: PiJobSeams = {
+      sessionDepsFor: async () => {
+        const { runtime, model } = await makeAbortLoopback(() => started.resolve(), { abortText: "Request aborted" });
+        return { modelRuntime: runtime, model, allowedFetchHosts: [] };
+      },
+      workdirForReview: checkout,
+      sandboxAvailable: true,
+    };
+    const run = runGithubPiReview({ store, home, work, api, seams, abortSignal: controller.signal });
+    await started.promise;
+    controller.abort();
+    const result = await run;
+    expect(result.exitCode).toBe(0);
+    const row = await store.get(1);
+    expect(row?.state).toBe("succeeded");
+    expect(api.callsTo("createPullReview")).toHaveLength(1);
+    expect(await store.getJobReclaimTotals()).toEqual([]);
+  });
 }, 30_000);
 
 test("the same SDK abort error without process shutdown never releases", async () => {
-  const restore = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
-  try {
-    await withTempDirs(["jumi-pi-shutn-home-", "jumi-pi-shutn-work-"], async (home, work) => {
-      const checkout = `${work}/checkout`;
-      await Bun.write(`${checkout}/src/demo.ts`, "old\n");
-      const store = new MemoryReviewJobStore();
-      await store.enqueue(makeJob({ headSha: HEAD, prNumber: 7 }));
-      const api = githubReviewApi();
-      const seams: PiJobSeams = {
-        sessionDepsFor: async () => {
-          const { runtime, model } = await makeAbortLoopback(() => undefined, {
-            abortText: "Request was aborted",
-            autoFinish: true,
-          });
-          return { modelRuntime: runtime, model, allowedFetchHosts: [] };
-        },
-        workdirForReview: checkout,
-        sandboxAvailable: true,
-      };
-      const result = await runOneShotJob({
-        store,
-        jobId: 1,
-        engineConfig: makeConfig({
-          workdir: work,
-          home,
-          harnessMode: "pi",
-          forge: "github",
-          giteaUrl: "https://github.example",
-          opencodeWellKnownUrl: "disabled",
-        }),
-        workerConfig: makeWorkerConfig({
-          workdir: work,
-          home,
-          harnessMode: "pi",
-          forge: "github",
-          opencodeWellKnownUrl: "disabled",
-        }),
-        api: api as never,
-        logger: () => undefined,
-        leasedBy: "probe",
-        engineExtras: { piDeployment: piDeployment(), piSeams: seams },
-      });
-      expect(result.exitCode).toBe(0);
-      const row = await store.get(1);
-      expect(row?.error ?? "").not.toBeNull();
-      expect(row?.error ?? "").toMatch(/retry|aborted/i);
-      expect(await store.getJobReclaimTotals()).toEqual([]);
-    });
-  } finally {
-    restore();
-  }
+  await withShutdownReviewWorkspace(async (home, work, checkout) => {
+    const store = new MemoryReviewJobStore();
+    await store.enqueue(makeJob({ headSha: SHUTDOWN_HEAD, prNumber: 7 }));
+    const api = githubReviewApi();
+    const seams: PiJobSeams = {
+      sessionDepsFor: async () => {
+        const { runtime, model } = await makeAbortLoopback(() => undefined, {
+          abortText: "Request was aborted",
+          autoFinish: true,
+        });
+        return { modelRuntime: runtime, model, allowedFetchHosts: [] };
+      },
+      workdirForReview: checkout,
+      sandboxAvailable: true,
+    };
+    const result = await runGithubPiReview({ store, home, work, api, seams });
+    expect(result.exitCode).toBe(0);
+    const row = await store.get(1);
+    expect(row?.error ?? "").not.toBeNull();
+    expect(row?.error ?? "").toMatch(/retry|aborted/i);
+    expect(await store.getJobReclaimTotals()).toEqual([]);
+  });
 }, 30_000);
+
+test("a stream error on abort still takes the shutdown release path", async () => {
+  await withShutdownReviewWorkspace(async (home, work, checkout) => {
+    const store = new MemoryReviewJobStore();
+    await store.enqueue(makeJob({ headSha: SHUTDOWN_HEAD, prNumber: 7 }));
+    const api = githubReviewApi();
+    const controller = new AbortController();
+    const started = Promise.withResolvers<void>();
+    const seams: PiJobSeams = {
+      sessionDepsFor: async () => {
+        const { runtime, model } = await makeAbortLoopback(() => started.resolve(), {
+          abortText: "Request aborted",
+          abortMode: "error",
+        });
+        return { modelRuntime: runtime, model, allowedFetchHosts: [] };
+      },
+      workdirForReview: checkout,
+      sandboxAvailable: true,
+    };
+    const run = runGithubPiReview({ store, home, work, api, seams, abortSignal: controller.signal });
+    await started.promise;
+    controller.abort();
+    const result = await run;
+    expect(result.exitCode).toBe(0);
+    const row = await store.get(1);
+    expect(row?.state).toBe("queued");
+    expect(row?.error).toBeNull();
+    expect(failureStatusCalls(api)).toEqual([]);
+    expect(await store.getJobReclaimTotals()).toContainEqual({
+      kind: "review",
+      reason: "shutdown_released",
+      count: 1,
+      leasedSeconds: expect.any(Number),
+    });
+  });
+}, 30_000);
+
+test("a rejecting stream on abort still takes the shutdown release path", async () => {
+  await withShutdownReviewWorkspace(async (home, work, checkout) => {
+    const store = new MemoryReviewJobStore();
+    await store.enqueue(makeJob({ headSha: SHUTDOWN_HEAD, prNumber: 7 }));
+    const api = githubReviewApi();
+    const controller = new AbortController();
+    const started = Promise.withResolvers<void>();
+    const seams: PiJobSeams = {
+      sessionDepsFor: async () => {
+        const { runtime, model } = await makeAbortLoopback(() => started.resolve(), {
+          abortText: "Request aborted",
+          rejectStreamOnAbort: true,
+        });
+        return { modelRuntime: runtime, model, allowedFetchHosts: [] };
+      },
+      workdirForReview: checkout,
+      sandboxAvailable: true,
+    };
+    const run = runGithubPiReview({ store, home, work, api, seams, abortSignal: controller.signal });
+    await started.promise;
+    controller.abort();
+    const result = await run;
+    expect(result.exitCode).toBe(0);
+    const row = await store.get(1);
+    expect(row?.state).toBe("queued");
+    expect(row?.error).toBeNull();
+    expect(failureStatusCalls(api)).toEqual([]);
+    expect(await store.getJobReclaimTotals()).toContainEqual({
+      kind: "review",
+      reason: "shutdown_released",
+      count: 1,
+      leasedSeconds: expect.any(Number),
+    });
+  });
+}, 30_000);
+
+test("final-retry review SIGTERM restores the pending marker and reruns without spending the final attempt", async () => {
+  await withShutdownReviewWorkspace(async (home, work, checkout) => {
+    const store = new MemoryReviewJobStore();
+    const nowMs = Date.now();
+    const pending = {
+      phase: "pending" as const,
+      count: 8,
+      firstFailAt: nowMs - 10 * 60 * 1000,
+      dueAt: nowMs - 1_000,
+      latestAt: nowMs + 30 * 60 * 1000,
+      status: 503,
+      cause: "provider HTTP 503",
+    };
+    await store.enqueue(makeJob({ headSha: SHUTDOWN_HEAD, prNumber: 7, delivery: "final-retry-1" }));
+    const seed = await store.lease("seed", 60_000, new Date(nowMs - 60_000));
+    expect(seed?.id).toBe(1);
+    expect(
+      await store.requeueInfra(
+        1,
+        "seed",
+        0,
+        encodePiFinalRetryMarker(pending),
+        new Date(nowMs - 1_000),
+        null,
+        undefined
+      )
+    ).toBe(true);
+    const api = githubReviewApi();
+    const controller = new AbortController();
+    const started = Promise.withResolvers<void>();
+    const hold = Promise.withResolvers<void>();
+    const seams: PiJobSeams = {
+      sessionDepsFor: async () => {
+        const { runtime, model } = await makeAbortLoopback(() => started.resolve(), {
+          abortText: "Request was aborted",
+          holdAbortUntil: hold.promise,
+        });
+        return { modelRuntime: runtime, model, allowedFetchHosts: [] };
+      },
+      workdirForReview: checkout,
+      sandboxAvailable: true,
+    };
+    const run = runGithubPiReview({ store, home, work, api, seams, abortSignal: controller.signal });
+    await started.promise;
+    controller.abort();
+    await Bun.sleep(10);
+    expect((await store.get(1))?.state).toBe("leased");
+    hold.resolve();
+    const result = await run;
+    expect(result.exitCode).toBe(0);
+    const row = await store.get(1);
+    expect(row?.state).toBe("queued");
+    expect(row?.attempt).toBe(0);
+    expect(row?.resultMarkdown).toBeNull();
+    expect(row?.resultReason).toBeNull();
+    const restored = parsePiFinalRetryMarker(row?.error);
+    expect(restored).toEqual(pending);
+    expect(api.callsTo("createPullReview")).toEqual([]);
+    expect(failureStatusCalls(api)).toEqual([]);
+    expect(await store.getJobReclaimTotals()).toContainEqual({
+      kind: "review",
+      reason: "shutdown_released",
+      count: 1,
+      leasedSeconds: expect.any(Number),
+    });
+
+    const successSeams: PiJobSeams = {
+      sessionDepsFor: async () => {
+        const { runtime, model } = await makeLoopback("jumi-pi-shutdown-redispatch-final", [
+          { tool: "jumi_set_verdict", args: { state: "success" } },
+        ]);
+        return { modelRuntime: runtime, model, allowedFetchHosts: [] };
+      },
+      workdirForReview: checkout,
+      sandboxAvailable: true,
+    };
+    const second = await runGithubPiReview({ store, home, work, api, seams: successSeams });
+    expect(second.exitCode).toBe(0);
+    expect((await store.get(1))?.state).toBe("succeeded");
+    expect(api.callsTo("createPullReview")).toHaveLength(1);
+    expect(failureStatusCalls(api)).toEqual([]);
+  });
+}, 30_000);
+
+test("cancellation requested mid-prompt refuses shutdown release and settles cancelled on reclaim", async () => {
+  await withShutdownReviewWorkspace(async (home, work, checkout) => {
+    const store = new MemoryReviewJobStore();
+    await store.enqueue(makeJob({ headSha: SHUTDOWN_HEAD, prNumber: 7 }));
+    const api = githubReviewApi();
+    const controller = new AbortController();
+    const started = Promise.withResolvers<void>();
+    const hold = Promise.withResolvers<void>();
+    const seams: PiJobSeams = {
+      sessionDepsFor: async () => {
+        const { runtime, model } = await makeAbortLoopback(() => started.resolve(), {
+          abortText: "Request was aborted",
+          holdAbortUntil: hold.promise,
+        });
+        return { modelRuntime: runtime, model, allowedFetchHosts: [] };
+      },
+      workdirForReview: checkout,
+      sandboxAvailable: true,
+    };
+    const run = runGithubPiReview({ store, home, work, api, seams, abortSignal: controller.signal });
+    await started.promise;
+    await store.cancelQueuedForPull("kirmanak", "demo", 7);
+    controller.abort();
+    hold.resolve();
+    const result = await run;
+    expect(result.exitCode).toBe(1);
+    const row = await store.get(1);
+    expect(row?.state).toBe("leased");
+    expect(row?.cancelRequested).toBe(true);
+    expect(await store.getJobReclaimTotals()).toEqual([]);
+    expect(api.callsTo("createPullReview")).toEqual([]);
+    expect(failureStatusCalls(api)).toEqual([]);
+
+    const reclaimed = await store.reclaimExpired(3, new Date((row?.leasedUntil ?? Date.now()) + 1_000), 1_000);
+    expect(reclaimed.requeued).toEqual([]);
+    expect(reclaimed.publish).toEqual([]);
+    expect((await store.get(1))?.state).toBe("cancelled");
+    expect(await store.getJobReclaimTotals()).toEqual([]);
+    expect(api.callsTo("createPullReview")).toEqual([]);
+    expect(failureStatusCalls(api)).toEqual([]);
+  });
+}, 30_000);
+
+test("ownership loss mid-prompt skips shutdown release and honors the new owner", async () => {
+  await withShutdownReviewWorkspace(async (home, work, checkout) => {
+    const store = new MemoryReviewJobStore();
+    await store.enqueue(makeJob({ headSha: SHUTDOWN_HEAD, prNumber: 7 }));
+    const api = githubReviewApi();
+    const controller = new AbortController();
+    const started = Promise.withResolvers<void>();
+    const hold = Promise.withResolvers<void>();
+    const seams: PiJobSeams = {
+      sessionDepsFor: async () => {
+        const { runtime, model } = await makeAbortLoopback(() => started.resolve(), {
+          abortText: "Request was aborted",
+          holdAbortUntil: hold.promise,
+        });
+        return { modelRuntime: runtime, model, allowedFetchHosts: [] };
+      },
+      workdirForReview: checkout,
+      sandboxAvailable: true,
+    };
+    const run = runGithubPiReview({ store, home, work, api, seams, abortSignal: controller.signal });
+    await started.promise;
+    expect(await store.expireLease(1, "probe", new Date(Date.now() - 60_000))).toBe(true);
+    const reclaimed = await store.reclaimExpired(3, new Date(), 30_000);
+    expect(reclaimed.requeued).toHaveLength(1);
+    const taken = await store.lease("other-owner", 60_000);
+    expect(taken?.leasedBy).toBe("other-owner");
+    controller.abort();
+    hold.resolve();
+    const result = await run;
+    expect(result.exitCode).toBe(0);
+    const row = await store.get(1);
+    expect(row?.state).toBe("leased");
+    expect(row?.leasedBy).toBe("other-owner");
+    expect(row?.resultMarkdown).toBeNull();
+    expect(row?.resultReason).toBeNull();
+    expect(await store.getJobReclaimTotals()).not.toContainEqual(
+      expect.objectContaining({ reason: "shutdown_released" })
+    );
+    expect(api.callsTo("createPullReview")).toEqual([]);
+    expect(failureStatusCalls(api)).toEqual([]);
+  });
+}, 30_000);
+
+test("head change mid-prompt releases the same row and the next run settles skipped without failure", async () => {
+  await withShutdownReviewWorkspace(async (home, work, checkout) => {
+    const store = new MemoryReviewJobStore();
+    await store.enqueue(makeJob({ headSha: SHUTDOWN_HEAD, prNumber: 7 }));
+    const state = { head: SHUTDOWN_HEAD };
+    const api = githubReviewApi(state);
+    const controller = new AbortController();
+    const started = Promise.withResolvers<void>();
+    const hold = Promise.withResolvers<void>();
+    const seams: PiJobSeams = {
+      sessionDepsFor: async () => {
+        const { runtime, model } = await makeAbortLoopback(() => started.resolve(), {
+          abortText: "Request was aborted",
+          holdAbortUntil: hold.promise,
+        });
+        return { modelRuntime: runtime, model, allowedFetchHosts: [] };
+      },
+      workdirForReview: checkout,
+      sandboxAvailable: true,
+    };
+    const run = runGithubPiReview({ store, home, work, api, seams, abortSignal: controller.signal });
+    await started.promise;
+    state.head = SHUTDOWN_OTHER_HEAD;
+    controller.abort();
+    hold.resolve();
+    const result = await run;
+    expect(result.exitCode).toBe(0);
+    const row = await store.get(1);
+    expect(row?.state).toBe("queued");
+    expect(row?.error).toBeNull();
+    expect(api.callsTo("createPullReview")).toEqual([]);
+    expect(failureStatusCalls(api)).toEqual([]);
+    expect(await store.getJobReclaimTotals()).toContainEqual({
+      kind: "review",
+      reason: "shutdown_released",
+      count: 1,
+      leasedSeconds: expect.any(Number),
+    });
+
+    const nextSeams: PiJobSeams = {
+      sessionDepsFor: async () => {
+        const { runtime, model } = await makeLoopback("jumi-pi-shutdown-head-change", [
+          { tool: "jumi_set_verdict", args: { state: "success" } },
+        ]);
+        return { modelRuntime: runtime, model, allowedFetchHosts: [] };
+      },
+      workdirForReview: checkout,
+      sandboxAvailable: true,
+    };
+    const next = await runGithubPiReview({ store, home, work, api, seams: nextSeams });
+    expect(next.exitCode).toBe(0);
+    const after = await store.get(1);
+    expect(after?.state).toBe("skipped");
+    expect(api.callsTo("createPullReview")).toEqual([]);
+    expect(failureStatusCalls(api)).toEqual([]);
+  });
+}, 30_000);
+
+test("the helper runner options stay wired to the GitHub Pi configs", () => {
+  const { engineConfig, workerConfig } = githubPiConfigs("/home", "/work");
+  expect(engineConfig.forge).toBe("github");
+  expect(engineConfig.harnessMode).toBe("pi");
+  expect(workerConfig.forge).toBe("github");
+  expect(workerConfig.harnessMode).toBe("pi");
+});

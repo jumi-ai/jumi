@@ -64,6 +64,7 @@ import {
   type PiProviderOutcome,
   wrapPiModelRuntimeWithResponseCapture,
 } from "./pi_profiles.ts";
+import { runPiPromptWithAbort } from "./pi_prompt_abort.ts";
 import {
   allowUnsandboxedReviews,
   ensureSandboxedShellHome,
@@ -715,43 +716,16 @@ export async function runPiReviewAttempt(opts: PiReviewAttemptOptions): Promise<
 
     // `session.prompt` takes no signal: cancellation is `session.abort()`.
     // Wire the caller signal and the timeout to it so a stuck run cannot
-    // hang the attempt (every wait has a wake). The timer and listener are
-    // always cleaned up below.
-    const timeoutMs = opts.timeoutMs ?? 120_000;
-    let timedOut = false;
-    let callerAborted = opts.abortSignal?.aborted ?? false;
-    let abortPromise: Promise<void> | undefined;
-    const requestAbort = () => {
-      abortPromise ??= running.abort().catch(() => undefined);
-      return abortPromise;
-    };
-    const timer = setTimeout(() => {
-      timedOut = true;
-      void requestAbort();
-    }, timeoutMs);
-    const onAbort = () => {
-      callerAborted = true;
-      void requestAbort();
-    };
-    if (!callerAborted) {
-      opts.abortSignal?.addEventListener("abort", onAbort, { once: true });
-    } else {
-      void requestAbort();
-    }
-    try {
-      if (!callerAborted) {
-        // Codemode spill/image files use `os.tmpdir()`: keep TMPDIR pointed
-        // at job-owned scratch so they never land in the diff or outside
-        // the write roots. Cancelling aborts the session, which aborts the
-        // running script and its in-flight nested calls.
-        await withPiCodemodeScratch(scratchDir, () => running.prompt(opts.prompt));
-      }
-    } finally {
-      clearTimeout(timer);
-      opts.abortSignal?.removeEventListener("abort", onAbort);
-      // Wait for the attempt to stop whether the prompt returned or rejected.
-      await abortPromise;
-    }
+    // hang the attempt (every wait has a wake). Codemode spill/image files
+    // use `os.tmpdir()`: keep TMPDIR pointed at job-owned scratch so they
+    // never land in the diff or outside the write roots.
+    const { callerAborted, timedOut } = await runPiPromptWithAbort({
+      session: running,
+      prompt: opts.prompt,
+      scratchDir,
+      ...(opts.abortSignal ? { abortSignal: opts.abortSignal } : {}),
+      timeoutMs: opts.timeoutMs ?? 120_000,
+    });
     // Codemode outer calls are extension tools, not guarded custom tools, so
     // record them from the branch for telemetry and evidence. Nested calls
     // are already in `toolCalls` via the guarded tools' `onCall`.

@@ -461,6 +461,10 @@ export interface ReviewJobStore {
    * shutdown path; the Pi shutdown contract rereads and leaves reclaim to it).
    */
   shutdownRelease(id: number, leasedBy: string, now?: Date): Promise<boolean>;
+  /** Restore the pending `pi-final-retry` marker on a still-leased, uncancelled row after
+   * shutdown interrupted the consumed final attempt; fenced on the exact `spent` marker,
+   * no state transition or reclaim event so the caller then runs one `shutdownRelease`. */
+  restoreFinalRetryMarker(id: number, leasedBy: string, fromMarker: string, toMarker: string): Promise<boolean>;
   saveResult(id: number, leasedBy: string, result: PersistReviewResult): Promise<void>;
   markPublished(
     id: number,
@@ -2334,6 +2338,19 @@ export class MemoryReviewJobStore implements ReviewJobStore {
         leasedSeconds,
         createdAt: ts,
       });
+      return true;
+    });
+  }
+
+  restoreFinalRetryMarker(id: number, leasedBy: string, fromMarker: string, toMarker: string): Promise<boolean> {
+    return this.locked(() => {
+      const row = this.rows.find((item) => item.id === id);
+      if (row?.state !== "leased" || row.leasedBy !== leasedBy) return false;
+      if (row.cancelRequested) return false;
+      if (hasPersistedResult(row)) return false;
+      if (row.error !== fromMarker) return false;
+      row.error = toMarker;
+      row.updatedAt = Date.now();
       return true;
     });
   }
@@ -5746,6 +5763,22 @@ export class PgReviewJobStore implements ReviewJobStore {
       );
       return true;
     });
+  }
+
+  async restoreFinalRetryMarker(id: number, leasedBy: string, fromMarker: string, toMarker: string): Promise<boolean> {
+    const rows = asRows<{ id: unknown }>(
+      await this.sql.unsafe(
+        `UPDATE review_jobs
+         SET error = $4, updated_at = NOW()
+         WHERE id = $1 AND leased_by = $2 AND state = 'leased'
+           AND cancel_requested = FALSE
+           AND result_markdown IS NULL AND result_reason IS NULL
+           AND error = $3
+         RETURNING id`,
+        [id, leasedBy, fromMarker, toMarker]
+      )
+    );
+    return rows.length > 0;
   }
 
   async saveResult(id: number, leasedBy: string, result: PersistReviewResult): Promise<void> {

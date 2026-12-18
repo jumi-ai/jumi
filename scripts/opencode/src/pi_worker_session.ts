@@ -26,6 +26,7 @@ import {
   type PiProviderOutcome,
   wrapPiModelRuntimeWithResponseCapture,
 } from "./pi_profiles.ts";
+import { runPiPromptWithAbort } from "./pi_prompt_abort.ts";
 import { buildPiSessionEnv, createGuardedPiReadTool } from "./pi_review.ts";
 import {
   assertPiWorkerSandboxAvailable,
@@ -237,36 +238,13 @@ export async function startPiWorkerSession(opts: PiWorkerAttemptOptions): Promis
       toolCalls,
       destinations,
       async promptTurn(prompt: string) {
-        const timeoutMs = opts.timeoutMs ?? 120_000;
-        let timedOut = false;
-        let callerAborted = opts.abortSignal?.aborted ?? false;
-        let abortPromise: Promise<void> | undefined;
-        const requestAbort = () => {
-          abortPromise ??= running.abort().catch(() => undefined);
-          return abortPromise;
-        };
-        const timer = setTimeout(() => {
-          timedOut = true;
-          void requestAbort();
-        }, timeoutMs);
-        const onAbort = () => {
-          callerAborted = true;
-          void requestAbort();
-        };
-        if (!callerAborted) {
-          opts.abortSignal?.addEventListener("abort", onAbort, { once: true });
-        } else {
-          void requestAbort();
-        }
-        try {
-          if (!callerAborted) {
-            await withPiCodemodeScratch(scratchDir, () => running.prompt(prompt));
-          }
-        } finally {
-          clearTimeout(timer);
-          opts.abortSignal?.removeEventListener("abort", onAbort);
-          await abortPromise;
-        }
+        const { callerAborted, timedOut } = await runPiPromptWithAbort({
+          session: running,
+          prompt,
+          scratchDir,
+          ...(opts.abortSignal ? { abortSignal: opts.abortSignal } : {}),
+          timeoutMs: opts.timeoutMs ?? 120_000,
+        });
         const branch = sessionManager.getBranch() as readonly unknown[];
         try {
           const codemodeCalls = collectPiCodemodeCalls(branch);
