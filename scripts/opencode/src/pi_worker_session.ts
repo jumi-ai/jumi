@@ -240,18 +240,23 @@ export async function startPiWorkerSession(opts: PiWorkerAttemptOptions): Promis
         const timeoutMs = opts.timeoutMs ?? 120_000;
         let timedOut = false;
         let callerAborted = opts.abortSignal?.aborted ?? false;
+        let abortPromise: Promise<void> | undefined;
+        const requestAbort = () => {
+          abortPromise ??= running.abort().catch(() => undefined);
+          return abortPromise;
+        };
         const timer = setTimeout(() => {
           timedOut = true;
-          void running.abort().catch(() => undefined);
+          void requestAbort();
         }, timeoutMs);
         const onAbort = () => {
           callerAborted = true;
-          void running.abort().catch(() => undefined);
+          void requestAbort();
         };
         if (!callerAborted) {
           opts.abortSignal?.addEventListener("abort", onAbort, { once: true });
         } else {
-          void running.abort().catch(() => undefined);
+          void requestAbort();
         }
         try {
           if (!callerAborted) {
@@ -260,6 +265,7 @@ export async function startPiWorkerSession(opts: PiWorkerAttemptOptions): Promis
         } finally {
           clearTimeout(timer);
           opts.abortSignal?.removeEventListener("abort", onAbort);
+          await abortPromise;
         }
         const branch = sessionManager.getBranch() as readonly unknown[];
         try {

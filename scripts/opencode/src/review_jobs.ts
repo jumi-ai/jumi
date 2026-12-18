@@ -454,8 +454,11 @@ export interface ReviewJobStore {
    * Shutdown release for SIGTERM/SIGINT (issue #994): the same fenced
    * `queued` transition as `releaseLease`, plus one durable
    * `shutdown_released` reclaim event with the attempt's running time. No
-   * attempt is consumed. Returns false when the row is not releasable (then
-   * the caller falls back to `expireLease` like the old shutdown path).
+   * attempt is consumed. Requires a current, uncancelled row still leased to
+   * this owner with no saved result or terminal error; identity, generation,
+   * attempt and prior retry state stay intact. Returns false when the row is
+   * not releasable (legacy callers fall back to `expireLease` like the old
+   * shutdown path; the Pi shutdown contract rereads and leaves reclaim to it).
    */
   shutdownRelease(id: number, leasedBy: string, now?: Date): Promise<boolean>;
   saveResult(id: number, leasedBy: string, result: PersistReviewResult): Promise<void>;
@@ -2314,6 +2317,7 @@ export class MemoryReviewJobStore implements ReviewJobStore {
     return this.locked(() => {
       const row = this.rows.find((item) => item.id === id);
       if (row?.state !== "leased" || row.leasedBy !== leasedBy) return false;
+      if (row.cancelRequested) return false;
       if (hasPersistedResult(row)) return false;
       const ts = now.getTime();
       const kind = rowKind(row);
@@ -5713,6 +5717,7 @@ export class PgReviewJobStore implements ReviewJobStore {
         await tx.unsafe(
           `SELECT kind, leased_started_at FROM review_jobs
            WHERE id = $1 AND leased_by = $2 AND state = 'leased'
+             AND cancel_requested = FALSE
              AND result_markdown IS NULL AND result_reason IS NULL
              AND ${BACKOFF_ERROR_PREDICATE}
            FOR UPDATE`,
@@ -5727,6 +5732,7 @@ export class PgReviewJobStore implements ReviewJobStore {
           `UPDATE review_jobs
            SET state = 'queued', leased_by = NULL, leased_until = NULL, leased_started_at = NULL, updated_at = NOW()
            WHERE id = $1 AND leased_by = $2 AND state = 'leased'
+             AND cancel_requested = FALSE
              AND result_markdown IS NULL AND result_reason IS NULL
              AND ${BACKOFF_ERROR_PREDICATE}
            RETURNING id`,

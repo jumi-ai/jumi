@@ -720,18 +720,23 @@ export async function runPiReviewAttempt(opts: PiReviewAttemptOptions): Promise<
     const timeoutMs = opts.timeoutMs ?? 120_000;
     let timedOut = false;
     let callerAborted = opts.abortSignal?.aborted ?? false;
+    let abortPromise: Promise<void> | undefined;
+    const requestAbort = () => {
+      abortPromise ??= running.abort().catch(() => undefined);
+      return abortPromise;
+    };
     const timer = setTimeout(() => {
       timedOut = true;
-      void running.abort().catch(() => undefined);
+      void requestAbort();
     }, timeoutMs);
     const onAbort = () => {
       callerAborted = true;
-      void running.abort().catch(() => undefined);
+      void requestAbort();
     };
     if (!callerAborted) {
       opts.abortSignal?.addEventListener("abort", onAbort, { once: true });
     } else {
-      void running.abort().catch(() => undefined);
+      void requestAbort();
     }
     try {
       if (!callerAborted) {
@@ -744,6 +749,8 @@ export async function runPiReviewAttempt(opts: PiReviewAttemptOptions): Promise<
     } finally {
       clearTimeout(timer);
       opts.abortSignal?.removeEventListener("abort", onAbort);
+      // Wait for the attempt to stop whether the prompt returned or rejected.
+      await abortPromise;
     }
     // Codemode outer calls are extension tools, not guarded custom tools, so
     // record them from the branch for telemetry and evidence. Nested calls

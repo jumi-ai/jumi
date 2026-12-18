@@ -347,6 +347,7 @@ export async function handleDueFinalRetryRow(deps: DueFinalRetryDeps): Promise<b
       logger,
       deployment: extras.piDeployment ?? pi.loadPiDeployment(),
       prevError: row.error ?? extras.previousError ?? null,
+      ...(extras.processShutdownSignal ? { processShutdownSignal: extras.processShutdownSignal } : {}),
       persist: runExtras.persistResult,
       abortSignal: abort.signal,
       provenance: runExtras.provenance,

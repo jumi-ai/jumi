@@ -140,6 +140,7 @@ import { handlePiRedCiNoChanges } from "./pi_red_ci.ts";
 import { runPiReviewAttempt } from "./pi_review.ts";
 import { tryPublishPiCarry } from "./pi_review_carry.ts";
 import { loadPiReviewBaseInstructions } from "./pi_review_instructions.ts";
+import { PiShutdownInterruptedError, piShutdownInterruptsJob } from "./pi_shutdown_contract.ts";
 import { buildPiWorkerPromptWithVerify, invokePiWorkerWithVerify, loadPiVerifyForJob } from "./pi_verify_job.ts";
 import type { PiWorkerIntent } from "./pi_worker.ts";
 import { loadPiWorkerReviewRulesForJob } from "./pi_worker_review_rules.ts";
@@ -488,6 +489,8 @@ export interface PiReviewJobOptions {
   baseInstructions?: string;
   timeoutMs?: number;
   abortSignal?: AbortSignal;
+  /** One-shot process SIGTERM/SIGINT only (never the shared abort signal). */
+  processShutdownSignal?: AbortSignal;
   prevError?: string | null;
   persist?: PiPersist;
   seams?: PiJobSeams;
@@ -970,6 +973,16 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
       },
     });
 
+    if (
+      piShutdownInterruptsJob({
+        processShutdownSignal: opts.processShutdownSignal,
+        forgeKind: opts.forgeKind,
+        kind: "review",
+      })
+    ) {
+      throw new PiShutdownInterruptedError();
+    }
+
     if (hop.status === "ok" && hop.route && hop.stamp) {
       // Only the terminal successful route's own complete verdict may
       // publish. Abandoned routes' stores are never consulted, so their
@@ -1024,6 +1037,15 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
         pr.head.ref
       ).catch(() => null);
       const piRunner = `pi:${hop.route.name}`;
+      if (
+        piShutdownInterruptsJob({
+          processShutdownSignal: opts.processShutdownSignal,
+          forgeKind: opts.forgeKind,
+          kind: "review",
+        })
+      ) {
+        throw new PiShutdownInterruptedError();
+      }
       // Durable accepted outcome under current ownership before any verdict
       // write: recovery reuses this exact markdown/runner/record instead of
       // re-running inference. The persist must precede publication so an
@@ -1197,6 +1219,8 @@ export interface PiWorkerJobOptions {
   baseInstructions?: string;
   timeoutMs?: number;
   abortSignal?: AbortSignal;
+  /** One-shot process SIGTERM/SIGINT only (never the shared abort signal). */
+  processShutdownSignal?: AbortSignal;
   prevError?: string | null;
   save?: PiSave;
   seams?: PiJobSeams;
@@ -1960,6 +1984,16 @@ export async function runPiWorkerJob(
         }
       },
     });
+
+    if (
+      piShutdownInterruptsJob({
+        processShutdownSignal: opts.processShutdownSignal,
+        forgeKind: opts.forgeKind,
+        kind: opts.kind,
+      })
+    ) {
+      throw new PiShutdownInterruptedError();
+    }
 
     const stamp =
       hop.stamp ??
