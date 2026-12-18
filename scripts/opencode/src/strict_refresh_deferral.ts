@@ -18,20 +18,42 @@ export type StrictRefreshTickDrainResult = {
 
 export type StrictRefreshTickDrainPreservation = "none" | "retry" | "deferred" | "failed";
 
-function strictRefreshPendingFromJob(job: StrictRefreshDrainJob): StrictRefreshPendingJob {
+/**
+ * Build the durable enqueue intent for a strict-refresh job. `slot` supplies
+ * the holder's head/base fallbacks when the job carries only row identity;
+ * `nowMs` fills a missing `issueUpdatedAt`. Single builder for every path
+ * that turns a job into a `StrictRefreshPendingJob`.
+ */
+export function strictRefreshPendingFromJob(
+  job: {
+    owner: string;
+    repo: string;
+    issueNumber?: number;
+    prNumber?: number;
+    headSha?: string;
+    strictBaseSha?: string;
+    title?: string;
+    body?: string;
+    htmlUrl?: string;
+    issueUpdatedAt?: string;
+    defaultBranch?: string;
+    cloneUrl?: string;
+  },
+  opts?: { slot?: Pick<StrictRefreshSlot, "headSha" | "baseSha">; nowMs?: number }
+): StrictRefreshPendingJob {
   return {
     owner: job.owner,
     repo: job.repo,
-    issueNumber: job.issueNumber,
+    issueNumber: job.issueNumber ?? job.prNumber ?? 0,
     prNumber: job.prNumber ?? 0,
-    headSha: job.headSha ?? "",
-    baseSha: job.strictBaseSha ?? "",
-    title: job.title,
+    headSha: job.headSha ?? opts?.slot?.headSha ?? "",
+    baseSha: job.strictBaseSha ?? opts?.slot?.baseSha ?? "",
+    title: job.title ?? "",
     body: job.body ?? "",
-    htmlUrl: job.htmlUrl,
-    issueUpdatedAt: job.issueUpdatedAt,
-    defaultBranch: job.defaultBranch,
-    cloneUrl: job.cloneUrl,
+    htmlUrl: job.htmlUrl ?? "",
+    issueUpdatedAt: job.issueUpdatedAt ?? new Date(opts?.nowMs ?? Date.now()).toISOString(),
+    defaultBranch: job.defaultBranch ?? "",
+    cloneUrl: job.cloneUrl ?? "",
   };
 }
 
@@ -112,14 +134,26 @@ async function preserveStrictTickDeferral(opts: {
   } catch (err) {
     opts.log?.(`strict refresh deferral retry lookup failed: ${errorMessage(err)}`);
   }
-  if (!held) {
-    // The holder slot disappeared between enqueue and here (concurrent
-    // release/settle): fall back to the free-target obligation so the
-    // sibling is still reconsidered without another webhook.
+  // Only schedule the retry on the slot still holding the admitted job. A
+  // concurrent handoff or release must not have its new holder overwritten
+  // with this job's retry state; a different or missing holder falls through
+  // to the branch-level obligation, which flags the current holder for the
+  // sibling instead.
+  const sameHolder =
+    held !== undefined &&
+    held.prNumber === opts.job.prNumber &&
+    (held.headSha ?? "").toLowerCase() === (opts.job.headSha ?? "").toLowerCase() &&
+    (held.baseSha ?? "").toLowerCase() === (opts.job.strictBaseSha ?? "").toLowerCase();
+  if (!held || !sameHolder) {
+    // The holder slot disappeared or moved to another job between enqueue and
+    // here (concurrent release/settle/handoff): fall back to the free-target
+    // obligation so the sibling is still reconsidered without another webhook.
     const recorded = await record();
     if (recorded === "failed") {
       opts.log?.(
-        `strict refresh deferral retry lost for ${opts.owner}/${opts.repo}#${opts.baseBranch}: no held slot and obligation not recorded`
+        `strict refresh deferral retry lost for ${opts.owner}/${opts.repo}#${opts.baseBranch}: ${
+          held ? "holder changed" : "no held slot"
+        } and obligation not recorded`
       );
     }
     return recorded;

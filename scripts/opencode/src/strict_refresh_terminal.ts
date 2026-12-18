@@ -8,6 +8,7 @@ import {
   enqueueStoredStrictPendingJob,
   finishStrictTickDrainJobs,
   type StrictRefreshTickDrainResult,
+  strictRefreshPendingFromJob,
 } from "./strict_refresh_deferral.ts";
 import { scheduleStrictRetry, strictNeedsKickMessage } from "./strict_refresh_obligation.ts";
 import {
@@ -186,20 +187,7 @@ export async function settleStrictSlotForWorkerOutcome(opts: {
       const pending: StrictRefreshPendingJob | undefined =
         slot.pendingJob ??
         (opts.job.cloneUrl && opts.job.defaultBranch
-          ? {
-              owner: opts.job.owner,
-              repo: opts.job.repo,
-              issueNumber: opts.job.issueNumber ?? opts.job.prNumber ?? 0,
-              prNumber: opts.job.prNumber,
-              headSha: opts.job.headSha ?? slot.headSha,
-              baseSha: opts.job.strictBaseSha ?? slot.baseSha,
-              title: opts.job.title ?? "",
-              body: opts.job.body ?? "",
-              htmlUrl: opts.job.htmlUrl ?? "",
-              issueUpdatedAt: opts.job.issueUpdatedAt ?? new Date(now).toISOString(),
-              defaultBranch: opts.job.defaultBranch,
-              cloneUrl: opts.job.cloneUrl,
-            }
+          ? strictRefreshPendingFromJob(opts.job, { slot, nowMs: now })
           : undefined);
       await scheduleStrictRetry(opts.slots, slot, {
         generation,
