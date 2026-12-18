@@ -89,9 +89,12 @@ import {
   skipReasonForHeadChange,
   skipReasonForPR,
 } from "./review.ts";
-import { parsePublishedReviewOutcome } from "./review_effective.ts";
 import { enqueueReviewWithCiGate } from "./review_gate.ts";
-import { clearPendingHandover, resumePendingHandoffs } from "./review_handover_pending.ts";
+import {
+  clearPendingHandover,
+  resumePendingHandoffs,
+  savedBlockingQuestionAuthors,
+} from "./review_handover_pending.ts";
 import {
   createPgReviewJobStore,
   HEARTBEAT_MS,
@@ -1224,7 +1227,6 @@ async function handoverFollowUp(
 ): Promise<void> {
   try {
     const current = await store.get(row.id);
-    const savedOutcome = parsePublishedReviewOutcome((current ?? row).recoveryOutcome);
     const result = await enqueueFollowUpFromReview({
       store,
       api,
@@ -1233,7 +1235,7 @@ async function handoverFollowUp(
       published,
       markdown: current?.resultMarkdown ?? row.resultMarkdown,
       maxFollowupRounds: config.maxFollowupRounds,
-      blockingQuestionAuthors: savedOutcome?.blockingQuestionAuthors ?? config.blockingQuestionAuthors,
+      blockingQuestionAuthors: savedBlockingQuestionAuthors(current ?? row, config.blockingQuestionAuthors),
       logger,
       trust: {
         ...(config.webhookSecret ? { webhookSecret: config.webhookSecret } : {}),

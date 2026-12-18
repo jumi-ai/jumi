@@ -113,6 +113,50 @@ describe("review handover pending (memory)", () => {
     expect(second.completed).toBe(0);
   });
 
+  test("resumed pending handover uses the saved outcome's blocking authors under changed defaults", async () => {
+    const store = new MemoryReviewJobStore();
+    const api = handoverApi({
+      getPR: async () =>
+        makePR({
+          body: "Fixes #12",
+          user: makeUser({ login: "alice" }),
+          head: { ...makePR().head, ref: "jumi/issue-12-fix", sha: "headsha" },
+        }),
+    });
+    // Router restarted with changed deployment defaults: the author list
+    // that produced the published failure is only in the saved outcome.
+    const config = makeConfig({ blockingQuestionAuthors: [] });
+    const logger = () => undefined;
+    const markdown = "src/foo.ts:12: ❓ q: is the timeout intentional?\n<!-- jumi-check: success -->";
+
+    await store.enqueue(makeJob());
+    const leased = await store.lease("engine-1", 60_000);
+    if (!leased) throw new Error("lease failed");
+    await store.saveResult(leased.id, "engine-1", {
+      kind: "markdown",
+      markdown,
+      recoveryOutcome: {
+        version: 1,
+        state: "failure",
+        reason: "1 open question",
+        statusDescription: "1 open question",
+        comment: markdown,
+        blockingQuestionAuthors: ["alice"],
+        blockingQuestions: 1,
+      },
+    });
+    await recordPendingHandover(store, leased.id, "posted");
+    await store.markPublished(leased.id, "engine-1", { state: "succeeded", reason: "1 open question" });
+
+    const resumed = await resumePendingHandoffs(store, api, config, logger);
+    expect(resumed).toEqual({ completed: 1, failed: 0 });
+    expect(store.rows.filter((row) => row.kind === "follow-up")).toHaveLength(1);
+
+    const again = await resumePendingHandoffs(store, api, config, logger);
+    expect(again.completed).toBe(0);
+    expect(store.rows.filter((row) => row.kind === "follow-up")).toHaveLength(1);
+  });
+
   test("maintainer-only reviews keep the hold pending and sit waiting", async () => {
     const store = new MemoryReviewJobStore();
     const statuses: Array<{ state: string }> = [];

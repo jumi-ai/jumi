@@ -14,11 +14,14 @@ import { fallbackPolicyDeployment, type RepoPolicyFileApi, resolveRepoPolicy } f
 import {
   effectiveBlockingQuestionAuthors,
   effectiveSuggestionCap,
+  isMaintainerQuestionsHoldEnabled,
   isOwnerFileUnreadableError,
+  isRiskBlockingEnabled,
   loadEffectiveBlockingQuestionAuthors,
   loadRepoSettings,
   type RepoSettingsLoad,
 } from "./repo_settings.ts";
+import type { EffectiveReviewPolicy } from "./review_effective.ts";
 import { errorMessage } from "./util/error.ts";
 import { MAX_SUGGESTION_FINDINGS } from "./verdict.ts";
 
@@ -28,6 +31,22 @@ export interface ReviewPublishPolicy {
   settingsForHold: RepoSettingsLoad | undefined;
   holdTrusted: readonly string[] | undefined;
   defaultBranch: string;
+}
+
+/**
+ * The one `ReviewPublishPolicy` → effective posting policy mapping shared
+ * by the publisher, the Pi pre-save snapshot and strict recovery, so a new
+ * policy key lands in a single edit site instead of diverging copies.
+ */
+export function effectivePolicyFromPublishPolicy(
+  policy: ReviewPublishPolicy
+): EffectiveReviewPolicy & { suggestionCap: number } {
+  return {
+    blockingQuestionAuthors: policy.blockingQuestionAuthors,
+    risksBlock: isRiskBlockingEnabled(policy.settingsForHold ?? { state: "missing" }),
+    maintainerQuestionsHoldEnabled: isMaintainerQuestionsHoldEnabled(policy.settingsForHold),
+    suggestionCap: policy.suggestionCap,
+  };
 }
 
 export interface ReviewPublishPolicyInput {

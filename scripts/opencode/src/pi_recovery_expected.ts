@@ -15,7 +15,6 @@
  */
 
 import type { RepoPolicyFileApi } from "./repo_policy.ts";
-import { isMaintainerQuestionsHoldEnabled, isRiskBlockingEnabled } from "./repo_settings.ts";
 import {
   assembleReviewComment,
   carriedStatusReason,
@@ -27,7 +26,11 @@ import {
   singleFilePathFromFiles,
   truncatedStatusDescription,
 } from "./review_effective.ts";
-import { loadReviewPublishPolicyStrict, type ReviewPublishPolicy } from "./review_publish_policy.ts";
+import {
+  effectivePolicyFromPublishPolicy,
+  loadReviewPublishPolicyStrict,
+  type ReviewPublishPolicy,
+} from "./review_publish_policy.ts";
 import { errorMessage } from "./util/error.ts";
 import { MAX_SUGGESTION_FINDINGS } from "./verdict.ts";
 
@@ -148,12 +151,7 @@ export async function resolvePiRecoveryOutcome(
   }
   return derivePublishedReviewOutcome({
     markdown: opts.markdown,
-    policy: {
-      blockingQuestionAuthors: policy.blockingQuestionAuthors,
-      risksBlock: isRiskBlockingEnabled(policy.settingsForHold ?? { state: "missing" }),
-      maintainerQuestionsHoldEnabled: isMaintainerQuestionsHoldEnabled(policy.settingsForHold),
-      suggestionCap: policy.suggestionCap,
-    },
+    policy: effectivePolicyFromPublishPolicy(policy),
     ...(singleFilePath !== undefined ? { singleFilePath } : {}),
     ...(opts.runner !== undefined ? { runner: opts.runner } : {}),
     ...(opts.previousFindings ? { previousFindings: opts.previousFindings } : {}),

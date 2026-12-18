@@ -10,13 +10,16 @@
  */
 
 import type { RepoPolicyFileApi } from "./repo_policy.ts";
-import { isMaintainerQuestionsHoldEnabled, isRiskBlockingEnabled } from "./repo_settings.ts";
 import {
   derivePublishedReviewOutcome,
   type PublishedReviewOutcome,
   singleFilePathFromFiles,
 } from "./review_effective.ts";
-import { loadReviewPublishPolicy, type ReviewPublishPolicy } from "./review_publish_policy.ts";
+import {
+  effectivePolicyFromPublishPolicy,
+  loadReviewPublishPolicy,
+  type ReviewPublishPolicy,
+} from "./review_publish_policy.ts";
 
 export interface PiReviewPublicationInput {
   api: RepoPolicyFileApi;
@@ -53,12 +56,7 @@ export async function buildPiReviewPublication(input: PiReviewPublicationInput):
   const singleFilePath = singleFilePathFromFiles(input.markdown, input.files);
   const outcome = derivePublishedReviewOutcome({
     markdown: input.markdown,
-    policy: {
-      blockingQuestionAuthors: policy.blockingQuestionAuthors,
-      risksBlock: isRiskBlockingEnabled(policy.settingsForHold ?? { state: "missing" }),
-      maintainerQuestionsHoldEnabled: isMaintainerQuestionsHoldEnabled(policy.settingsForHold),
-      suggestionCap: policy.suggestionCap,
-    },
+    policy: effectivePolicyFromPublishPolicy(policy),
     ...(input.sameFamilyDisclosure !== undefined ? { sameFamilyDisclosure: input.sameFamilyDisclosure } : {}),
     ...(singleFilePath !== undefined ? { singleFilePath } : {}),
     ...(input.runner !== undefined ? { runner: input.runner } : {}),

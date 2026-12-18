@@ -88,11 +88,9 @@ import {
   applyRepoChain,
   compileReviewExcludePatterns,
   effectiveReviewBudget,
-  isMaintainerQuestionsHoldEnabled,
   isOwnerFileUnreadableError,
   isReviewCarryEnabled,
   isReviewDraftsEnabled,
-  isRiskBlockingEnabled,
   isSuggestionFollowupEnabled,
   isSuggestionHoldEnabled,
   loadEffectiveBlockingQuestionAuthors,
@@ -132,7 +130,11 @@ import {
   withMetaBase,
 } from "./review_meta.ts";
 import { buildKeyedPriors } from "./review_prior.ts";
-import { loadReviewPublishPolicy, type ReviewPublishPolicy } from "./review_publish_policy.ts";
+import {
+  effectivePolicyFromPublishPolicy,
+  loadReviewPublishPolicy,
+  type ReviewPublishPolicy,
+} from "./review_publish_policy.ts";
 import {
   countAddressedSuggestions,
   forgeLabelForKind,
@@ -1677,18 +1679,20 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
   // fails because those pulls could never merge. The parser decides: the
   // reviewer model is never consulted. The head file is read only when the
   // pull changes it, so other pulls cost no extra head-file read.
-  const settingsFailure = opts.savedOutcome
-    ? undefined
-    : await invalidHeadSettingsFailure({
-        api: forgeApi,
-        owner: opts.owner,
-        repo: opts.repo,
-        prNumber: pr.number,
-        headSha: opts.expectedHeadSha,
-        baseBranch: pr.base.ref,
-        changedFiles: opts.changedFiles,
-        log,
-      });
+  // The head settings gate reads the exact reviewed head and base branch,
+  // not mutable default-branch policy, so it runs unchanged on saved-outcome
+  // replay: an invalid head file (or `mode: off` where the check is
+  // required) must never publish the saved verdict green on recovery.
+  const settingsFailure = await invalidHeadSettingsFailure({
+    api: forgeApi,
+    owner: opts.owner,
+    repo: opts.repo,
+    prNumber: pr.number,
+    headSha: opts.expectedHeadSha,
+    baseBranch: pr.base.ref,
+    changedFiles: opts.changedFiles,
+    log,
+  });
   if (settingsFailure) {
     await postReviewStatus(
       forgeApi,
@@ -1845,11 +1849,7 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
         risksBlock: opts.savedOutcome.risksBlock ?? true,
         maintainerQuestionsHoldEnabled: opts.savedOutcome.maintainerQuestionsHoldEnabled ?? true,
       }
-    : {
-        blockingQuestionAuthors,
-        risksBlock: isRiskBlockingEnabled(settingsForHold ?? { state: "missing" }),
-        maintainerQuestionsHoldEnabled: isMaintainerQuestionsHoldEnabled(settingsForHold),
-      };
+    : effectivePolicyFromPublishPolicy(policy);
   const derived = deriveEffectivePublication({
     parsed,
     comment,

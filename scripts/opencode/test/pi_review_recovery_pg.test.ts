@@ -63,6 +63,8 @@ interface Effects {
   comments: Comment[];
   statuses: Check[];
   writes: { topReviews: number; inlineReviews: number; comments: number; statuses: number };
+  topReviewEvents: string[];
+  selfReviewRejections: number;
 }
 
 function effects(): Effects {
@@ -71,6 +73,8 @@ function effects(): Effects {
     comments: [],
     statuses: [],
     writes: { topReviews: 0, inlineReviews: 0, comments: 0, statuses: 0 },
+    topReviewEvents: [],
+    selfReviewRejections: 0,
   };
 }
 
@@ -82,6 +86,7 @@ function recordingForge(
     headSha?: () => string;
     fault?: () => Fault | undefined;
     priorComments?: number;
+    selfReviewRejectTopLevel?: boolean;
   } = {}
 ): ReviewApi {
   let commentId = 500;
@@ -129,6 +134,11 @@ function recordingForge(
     createPullReview: async (_owner, _repo, _index, review) => {
       const body = (review as { body?: string }).body ?? "";
       const topLevel = body.includes("### Jumi review");
+      const event = (review as { event?: string }).event ?? "";
+      if (topLevel && opts.selfReviewRejectTopLevel && event !== "COMMENT") {
+        state.selfReviewRejections += 1;
+        throw new Error("not allowed to review own pull request");
+      }
       const decision = decide({ kind: "review", topLevel });
       if (decision === "throw-before") throw new Error("injected write failure before commit");
       state.reviews.push({
@@ -138,8 +148,10 @@ function recordingForge(
         state: "APPROVED",
         commit_id: headSha(),
       } as PullReview);
-      if (topLevel) state.writes.topReviews += 1;
-      else state.writes.inlineReviews += 1;
+      if (topLevel) {
+        state.writes.topReviews += 1;
+        state.topReviewEvents.push(event);
+      } else state.writes.inlineReviews += 1;
       if (decision === "commit-then-throw") throw new Error("injected lost POST response");
       return { id: state.reviews.length + 200 };
     },
@@ -593,6 +605,102 @@ describePg("Pi Gitea review recovery under the effective policy against real pos
         await reclaimExpiredJobs(store, api, reclaimConfig, () => undefined);
         expect((await store.get(row.id))?.state).toBe("succeeded");
         expect(topLevelReviews(state)).toHaveLength(1);
+        expect(rowStatuses(state)).toEqual([{ state: "failure", description: "1 open question" }]);
+        expect(await countFollowUps()).toBe(1);
+        expect(sessions).toBe(1);
+
+        await reclaimExpiredJobs(store, api, reclaimConfig, () => undefined);
+        expect(topLevelReviews(state)).toHaveLength(1);
+        expect(rowStatuses(state)).toHaveLength(1);
+        expect(await countFollowUps()).toBe(1);
+        await rm(workdir, { recursive: true, force: true });
+      }
+    });
+  });
+
+  test("fallback COMMENT verdict replays once after stop-before-settlement and a lost fallback response", async () => {
+    await withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" }, async () => {
+      const scenarios: Array<{
+        name: string;
+        fault: () => Fault | undefined;
+        shouldReject: boolean;
+      }> = [
+        {
+          name: "stop before settlement after the COMMENT fallback commits",
+          fault: () => undefined,
+          shouldReject: false,
+        },
+        {
+          name: "lost committed COMMENT fallback response",
+          fault: () => (info) => (info.kind === "review" && info.topLevel ? "commit-then-throw" : "ok"),
+          shouldReject: true,
+        },
+      ];
+      for (const [index, scenario] of scenarios.entries()) {
+        await reset();
+        const workdir = await mkdtemp(join(tmpdir(), "jumi-pi-recovery-pg-fallback-"));
+        await mkdir(join(workdir, "src"), { recursive: true });
+        await writeFile(join(workdir, "src", "demo.ts"), "old\n");
+        const state = effects();
+        let activeFault: Fault | undefined = scenario.fault();
+        const api = recordingForge(state, {
+          fault: () => activeFault,
+          selfReviewRejectTopLevel: true,
+        });
+        const row = await enqueueLease(`pg-fallback-${index}`);
+        let sessions = 0;
+        let rejected = false;
+        try {
+          await runPiReviewJob({
+            owner: OWNER,
+            repo: REPO,
+            prNumber: PR,
+            headSha: HEAD,
+            jobId: String(row.id),
+            config: jobRunConfig(workdir, ["alice"]),
+            api,
+            logger: () => undefined,
+            deployment: { mode: "pi", catalog: catalog(), allowlist: ["route-a"] },
+            persist: async (saved) => {
+              await store.saveResult(row.id, "engine-1", saved as PersistReviewResult);
+            },
+            seams: seamsFor(workdir, QUESTION_STEPS, () => {
+              sessions += 1;
+            }),
+          });
+        } catch {
+          rejected = true;
+        }
+        expect({ scenario: scenario.name, rejected }).toEqual({
+          scenario: scenario.name,
+          rejected: scenario.shouldReject,
+        });
+        expect(sessions).toBe(1);
+        const saved = await store.get(row.id);
+        expect(saved?.recoveryOutcome?.state).toBe("failure");
+        expect(saved?.recoveryOutcome?.statusDescription).toBe("1 open question");
+        // The REQUEST_CHANGES top-level POST was rejected as self-review and
+        // the committed top-level verdict is the COMMENT fallback.
+        expect(state.selfReviewRejections).toBe(1);
+        expect(state.topReviewEvents).toEqual(["COMMENT"]);
+        expect(topLevelReviews(state)).toHaveLength(1);
+
+        activeFault = undefined;
+        await expireLease(row.id);
+        const reclaimConfig = makeConfig({
+          workdir,
+          home: workdir,
+          forge: "gitea",
+          harnessMode: "pi",
+          blockingQuestionAuthors: [],
+          automergeEnabled: false,
+          maxJobAttempts: 5,
+        });
+        await reclaimExpiredJobs(store, api, reclaimConfig, () => undefined);
+        expect((await store.get(row.id))?.state).toBe("succeeded");
+        expect(topLevelReviews(state)).toHaveLength(1);
+        expect(state.topReviewEvents).toEqual(["COMMENT"]);
+        expect(state.selfReviewRejections).toBe(1);
         expect(rowStatuses(state)).toEqual([{ state: "failure", description: "1 open question" }]);
         expect(await countFollowUps()).toBe(1);
         expect(sessions).toBe(1);

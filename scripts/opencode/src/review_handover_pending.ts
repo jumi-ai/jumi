@@ -2,6 +2,7 @@ import type { ServiceConfig } from "./config.ts";
 import { pickupPolicyForForge } from "./github_webhook.ts";
 import { enqueueFollowUpFromReview } from "./handover.ts";
 import type { ReviewApi, ReviewResult } from "./review.ts";
+import { parsePublishedReviewOutcome } from "./review_effective.ts";
 import type { ReviewJobStore } from "./review_jobs.ts";
 import { defaultForgeIdentity } from "./review_meta.ts";
 import type { SqlClient } from "./sql_client.ts";
@@ -102,6 +103,20 @@ async function listPendingHandovers(store: ReviewJobStore, limit = 100): Promise
 }
 
 /**
+ * Blocking question authors for a handover decision: a saved outcome's
+ * list is the effective list that produced the published verdict, so
+ * neither an immediate nor a resumed handover re-decides eligibility
+ * under changed deployment defaults. Shared by `handoverFollowUp` and
+ * `resumePendingHandoffs`.
+ */
+export function savedBlockingQuestionAuthors(
+  row: { recoveryOutcome?: unknown } | null | undefined,
+  fallback: readonly string[] | undefined
+): readonly string[] | undefined {
+  return parsePublishedReviewOutcome(row?.recoveryOutcome)?.blockingQuestionAuthors ?? fallback;
+}
+
+/**
  * Finish owed handovers without spawning the reviewer or posting another
  * review. Only terminal review rows that can still hand over are drained:
  * queued/leased rows wait for the normal reclaim path to settle them first,
@@ -158,7 +173,7 @@ export async function resumePendingHandoffs(
         published,
         markdown: row.resultMarkdown,
         maxFollowupRounds: config.maxFollowupRounds,
-        blockingQuestionAuthors: config.blockingQuestionAuthors,
+        blockingQuestionAuthors: savedBlockingQuestionAuthors(row, config.blockingQuestionAuthors),
         logger,
         trust: {
           ...(config.webhookSecret ? { webhookSecret: config.webhookSecret } : {}),
