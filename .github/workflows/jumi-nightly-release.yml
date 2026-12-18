@@ -427,34 +427,26 @@ jobs:
           bun src/release.ts check-gate-target \
             --target-sha "${{ steps.gate.outputs.target-sha }}" \
             --version "${{ steps.gate.outputs.version }}"
-          PROMOTE_REFS="$(bun src/nightly_release.ts promote-refs \
-            --reviewer-image "${REVIEWER_IMAGE}" \
-            --reviewer-digest "${{ steps.gate.outputs.reviewer-digest }}" \
-            --worker-image "${WORKER_IMAGE}" \
-            --worker-digest "${{ steps.gate.outputs.worker-digest }}" \
-            --version "${{ steps.gate.outputs.version }}")"
-          REVIEWER_SOURCE="$(printf '%s' "${PROMOTE_REFS}" | jq -r '.reviewer.source')"
-          REVIEWER_VERSION_TAG="$(printf '%s' "${PROMOTE_REFS}" | jq -r '.reviewer.versionTag')"
-          REVIEWER_LATEST_TAG="$(printf '%s' "${PROMOTE_REFS}" | jq -r '.reviewer.latestTag')"
-          WORKER_SOURCE="$(printf '%s' "${PROMOTE_REFS}" | jq -r '.worker.source')"
-          WORKER_VERSION_TAG="$(printf '%s' "${PROMOTE_REFS}" | jq -r '.worker.versionTag')"
-          WORKER_LATEST_TAG="$(printf '%s' "${PROMOTE_REFS}" | jq -r '.worker.latestTag')"
-          # Fail before tagging when either tested digest is unreadable.
-          docker buildx imagetools inspect "${REVIEWER_SOURCE}"
-          docker buildx imagetools inspect "${WORKER_SOURCE}"
-          # Preflight BOTH version destinations before either is written:
-          # promote-version-refs inspects both refs first, creates only
-          # confirmed-absent ones from the exact tested digests, leaves an
-          # exact tested-digest match untouched, and fails on a conflicting
-          # or indeterminate destination with zero writes. Tag the tested
-          # digests first, so a promotion failure leaves no GitHub tag or
-          # release for a later night to retry.
+          # Single ref derivation + preflight: promote-version-refs builds
+          # every ref, inspects both tested sources (failing before any
+          # write when either is unreadable) and both version destinations,
+          # creates only confirmed-absent ones from the exact tested
+          # digests, and leaves an exact tested-digest match untouched; a
+          # conflicting or indeterminate destination fails with zero writes.
+          # Tag the tested digests first, so a promotion failure leaves no
+          # GitHub tag or release for a later night to retry.
           PROMOTED="$(bun src/nightly_release.ts promote-version-refs \
             --reviewer-image "${REVIEWER_IMAGE}" \
             --reviewer-digest "${{ steps.gate.outputs.reviewer-digest }}" \
             --worker-image "${WORKER_IMAGE}" \
             --worker-digest "${{ steps.gate.outputs.worker-digest }}" \
             --version "${{ steps.gate.outputs.version }}")"
+          REVIEWER_SOURCE="$(printf '%s' "${PROMOTED}" | jq -r '.reviewer.source')"
+          REVIEWER_VERSION_TAG="$(printf '%s' "${PROMOTED}" | jq -r '.reviewer.versionTag')"
+          REVIEWER_LATEST_TAG="$(printf '%s' "${PROMOTED}" | jq -r '.reviewer.latestTag')"
+          WORKER_SOURCE="$(printf '%s' "${PROMOTED}" | jq -r '.worker.source')"
+          WORKER_VERSION_TAG="$(printf '%s' "${PROMOTED}" | jq -r '.worker.versionTag')"
+          WORKER_LATEST_TAG="$(printf '%s' "${PROMOTED}" | jq -r '.worker.latestTag')"
           echo "reviewer version ref ${REVIEWER_VERSION_TAG}: $(printf '%s' "${PROMOTED}" | jq -r '.reviewer.action')"
           echo "worker version ref ${WORKER_VERSION_TAG}: $(printf '%s' "${PROMOTED}" | jq -r '.worker.action')"
           EXTRA_ARGS=()

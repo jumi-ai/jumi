@@ -1579,10 +1579,6 @@ async function main(args: string[]): Promise<void> {
     if (!token) throw new Error("GITHUB_TOKEN is required to verify a release");
     if (!repository?.includes("/")) throw new Error("GITHUB_REPOSITORY is required");
     const [owner, repo] = repository.split("/");
-    const flagValue = (flag: string): string | undefined => {
-      const idx = args.indexOf(flag);
-      return idx >= 0 && idx + 1 < args.length ? args[idx + 1] : undefined;
-    };
     const targetSha = flagValue("--target-sha") ?? flagValue("--sha");
     const version = flagValue("--version") ?? flagValue("--expected-version");
     if (!targetSha?.trim() || !version?.trim()) {
@@ -1606,16 +1602,12 @@ async function main(args: string[]): Promise<void> {
     if (!token) throw new Error("GITHUB_TOKEN is required to publish a release");
     if (!repository?.includes("/")) throw new Error("GITHUB_REPOSITORY is required");
     const [owner, repo] = repository.split("/");
-    const overrideFlag = (flag: string): string | undefined => {
-      const idx = args.indexOf(flag);
-      return idx >= 0 && idx + 1 < args.length ? args[idx + 1] : undefined;
-    };
     // The nightly gate passes its target explicitly: GitHub does not allow a
     // workflow to overwrite the default `GITHUB_SHA`, so that variable names
     // the workflow dispatch SHA even when a step tries to set it to the
     // releasable target below HEAD. Explicit flags win over it entirely.
-    const targetSha = overrideFlag("--target-sha") ?? overrideFlag("--sha");
-    const expectedVersion = overrideFlag("--version") ?? overrideFlag("--expected-version");
+    const targetSha = flagValue("--target-sha") ?? flagValue("--sha");
+    const expectedVersion = flagValue("--version") ?? flagValue("--expected-version");
     if (
       (targetSha !== undefined || expectedVersion !== undefined) &&
       (!targetSha?.trim() || !expectedVersion?.trim())
@@ -1624,8 +1616,8 @@ async function main(args: string[]): Promise<void> {
     }
     const sha = targetSha ?? process.env.GITHUB_SHA;
     if (!sha) throw new Error("GITHUB_SHA is required (or pass --target-sha and --version explicitly)");
-    const overrideActor = overrideFlag("--override-actor");
-    const overrideReason = overrideFlag("--override-reason");
+    const overrideActor = flagValue("--override-actor");
+    const overrideReason = flagValue("--override-reason");
     let override: { actor: string; actorType?: string; reason: string; allowlist?: string } | undefined;
     if (overrideActor !== undefined || overrideReason !== undefined) {
       if (!overrideActor || !overrideReason) {
@@ -1635,9 +1627,9 @@ async function main(args: string[]): Promise<void> {
       }
       override = {
         actor: overrideActor,
-        actorType: overrideFlag("--override-actor-type"),
+        actorType: flagValue("--override-actor-type"),
         reason: overrideReason,
-        allowlist: overrideFlag("--override-allowlist"),
+        allowlist: flagValue("--override-allowlist"),
       };
     }
     await runPublishGitHub({

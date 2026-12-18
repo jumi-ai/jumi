@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -1045,10 +1046,44 @@ describe("gate publication binding", () => {
 });
 
 describe("version destination preflight", () => {
-  const reviewerDigest = `sha256:${"a".repeat(64)}`;
-  const workerDigest = `sha256:${"b".repeat(64)}`;
-  const otherDigest = `sha256:${"d".repeat(64)}`;
-  const indexDigest = `sha256:${"e".repeat(64)}`;
+  // `--raw` fixtures follow the OCI spec shapes buildx `--raw` emits: a
+  // direct manifest's digest is sha256 of its exact bytes, and an index
+  // carries `manifests[].digest` + `platform.{os,architecture}`. Tested
+  // digests are computed from the fixture bytes, never invented constants.
+  const manifestJson = (seed: string): string =>
+    JSON.stringify({
+      schemaVersion: 2,
+      mediaType: "application/vnd.oci.image.manifest.v1+json",
+      config: {
+        mediaType: "application/vnd.oci.image.config.v1+json",
+        digest: `sha256:${createHash("sha256").update(`config:${seed}`).digest("hex")}`,
+        size: 2,
+      },
+      layers: [],
+    });
+  const digestOfManifest = (seed: string): string =>
+    `sha256:${createHash("sha256").update(manifestJson(seed), "utf8").digest("hex")}`;
+  const reviewerManifest = manifestJson("reviewer");
+  const workerManifest = manifestJson("worker");
+  const otherManifest = manifestJson("other");
+  const reviewerDigest = digestOfManifest("reviewer");
+  const workerDigest = digestOfManifest("worker");
+  const otherDigest = digestOfManifest("other");
+  const manifestByDigest = new Map([
+    [reviewerDigest, reviewerManifest],
+    [workerDigest, workerManifest],
+    [otherDigest, otherManifest],
+  ]);
+  const indexJson = (children: Array<{ digest: string; platform?: { os: string; architecture: string } }>): string =>
+    JSON.stringify({
+      schemaVersion: 2,
+      mediaType: "application/vnd.oci.image.index.v1+json",
+      manifests: children.map((child) => ({
+        mediaType: "application/vnd.oci.image.manifest.v1+json",
+        digest: child.digest,
+        ...(child.platform ? { platform: child.platform } : {}),
+      })),
+    });
   const reviewerTag = "ghcr.io/jumi-ai/jumi-reviewer:v13.0.1";
   const workerTag = "ghcr.io/jumi-ai/jumi-worker:v13.0.1";
   const targets = {
@@ -1088,45 +1123,45 @@ describe("version destination preflight", () => {
       };
     }
     if (kind === "unreadable") return { status: 1, stdout: "", stderr: "dial tcp: connection reset by peer" };
-    if (kind === "conflict") return { status: 0, stdout: `Digest:    ${otherDigest}\n`, stderr: "" };
+    if (kind === "conflict") return { status: 0, stdout: `${otherManifest}\n`, stderr: "" };
     if (kind === "index-child") {
       return {
         status: 0,
-        stdout:
-          `Digest:    ${indexDigest}\nMediaType: application/vnd.oci.image.index.v1+json\nManifests:\n` +
-          `  Name:        x@${tested}\n  MediaType:   application/vnd.oci.image.manifest.v1+json\n  Platform:    linux/amd64\n\n` +
-          `  Name:        x@${otherDigest}\n  MediaType:   application/vnd.oci.image.manifest.v1+json\n  Platform:    linux/arm64\n`,
+        stdout: indexJson([
+          { digest: tested, platform: { os: "linux", architecture: "amd64" } },
+          { digest: otherDigest, platform: { os: "linux", architecture: "arm64" } },
+        ]),
         stderr: "",
       };
     }
     if (kind === "index-wrong-platform") {
       return {
         status: 0,
-        stdout:
-          `Digest:    ${indexDigest}\nMediaType: application/vnd.oci.image.index.v1+json\nManifests:\n` +
-          `  Name:        x@${otherDigest}\n  MediaType:   application/vnd.oci.image.manifest.v1+json\n  Platform:    linux/amd64\n\n` +
-          `  Name:        x@${tested}\n  MediaType:   application/vnd.oci.image.manifest.v1+json\n  Platform:    linux/arm64\n`,
+        stdout: indexJson([
+          { digest: otherDigest, platform: { os: "linux", architecture: "amd64" } },
+          { digest: tested, platform: { os: "linux", architecture: "arm64" } },
+        ]),
         stderr: "",
       };
     }
     if (kind === "index-no-platform") {
       return {
         status: 0,
-        stdout: `Digest:    ${indexDigest}\nManifests:\n  Name:        x@${tested}\n`,
+        stdout: indexJson([{ digest: tested }]),
         stderr: "",
       };
     }
     if (kind === "index-ambiguous") {
       return {
         status: 0,
-        stdout:
-          `Digest:    ${indexDigest}\nManifests:\n` +
-          `  Name:        x@${otherDigest}\n  Platform:    linux/amd64\n\n` +
-          `  Name:        x@${tested}\n  Platform:    linux/amd64\n`,
+        stdout: indexJson([
+          { digest: otherDigest, platform: { os: "linux", architecture: "amd64" } },
+          { digest: tested, platform: { os: "linux", architecture: "amd64" } },
+        ]),
         stderr: "",
       };
     }
-    return { status: 0, stdout: `Digest:    ${tested}\n`, stderr: "" };
+    return { status: 0, stdout: `${manifestByDigest.get(tested) ?? otherManifest}\n`, stderr: "" };
   }
 
   function fakeRun(dests: Record<"reviewer" | "worker", Dest>) {
@@ -1137,7 +1172,7 @@ describe("version destination preflight", () => {
       const ref = args.at(-1) ?? "";
       if (ref === reviewerTag) return destResult(dests.reviewer, reviewerDigest, reviewerTag);
       if (ref === workerTag) return destResult(dests.worker, workerDigest, workerTag);
-      return { status: 0, stdout: `Digest:    ${otherDigest}\n`, stderr: "" };
+      return { status: 0, stdout: `${otherManifest}\n`, stderr: "" };
     };
     return { calls, run };
   }
@@ -1149,8 +1184,8 @@ describe("version destination preflight", () => {
     expect(() => promoteVersionRefs({ ...targets, runImagetools: run })).toThrow(
       /worker destination .* already points at .*not tested digest/
     );
-    expect(calls).toContain(`inspect ${reviewerTag}`);
-    expect(calls).toContain(`inspect ${workerTag}`);
+    expect(calls).toContain(`inspect --raw ${reviewerTag}`);
+    expect(calls).toContain(`inspect --raw ${workerTag}`);
     expect(creates(calls)).toEqual([]);
   });
 
@@ -1167,8 +1202,8 @@ describe("version destination preflight", () => {
     expect(() => promoteVersionRefs({ ...targets, runImagetools: run })).toThrow(
       /worker destination .* is indeterminate/
     );
-    expect(calls).toContain(`inspect ${reviewerTag}`);
-    expect(calls).toContain(`inspect ${workerTag}`);
+    expect(calls).toContain(`inspect --raw ${reviewerTag}`);
+    expect(calls).toContain(`inspect --raw ${workerTag}`);
     expect(creates(calls)).toEqual([]);
   });
 
@@ -1177,12 +1212,12 @@ describe("version destination preflight", () => {
     expect(() => promoteVersionRefs({ ...targets, runImagetools: run })).toThrow(
       /worker destination .* already points at .*not tested digest/
     );
-    expect(calls).toContain(`inspect ${reviewerTag}`);
-    expect(calls).toContain(`inspect ${workerTag}`);
+    expect(calls).toContain(`inspect --raw ${reviewerTag}`);
+    expect(calls).toContain(`inspect --raw ${workerTag}`);
     expect(creates(calls)).toEqual([]);
   });
 
-  test("an index child without a Platform line is incomplete evidence: zero creates", () => {
+  test("an index child without a platform object is incomplete evidence: zero creates", () => {
     const { calls, run } = fakeRun({ reviewer: "absent", worker: "index-no-platform" });
     expect(() => promoteVersionRefs({ ...targets, runImagetools: run })).toThrow(
       /worker destination .* is indeterminate/
@@ -1203,6 +1238,24 @@ describe("version destination preflight", () => {
       worker: { action: "skipped-exact" },
     });
     expect(creates(calls)).toEqual([]);
+  });
+
+  test("a skipped-exact reviewer beside an absent worker still creates the worker", () => {
+    const { calls, run } = fakeRun({ reviewer: "exact", worker: "absent" });
+    expect(promoteVersionRefs({ ...targets, runImagetools: run })).toEqual({
+      reviewer: { action: "skipped-exact" },
+      worker: { action: "created" },
+    });
+    expect(creates(calls)).toEqual([`create --tag ${workerTag} ${targets.worker.source}`]);
+  });
+
+  test("a reviewer exact through an index beside an absent worker still creates the worker", () => {
+    const { calls, run } = fakeRun({ reviewer: "index-child", worker: "absent" });
+    expect(promoteVersionRefs({ ...targets, runImagetools: run })).toEqual({
+      reviewer: { action: "skipped-exact" },
+      worker: { action: "created" },
+    });
+    expect(creates(calls)).toEqual([`create --tag ${workerTag} ${targets.worker.source}`]);
   });
 
   test("both absent destinations are created from the exact tested sources", () => {
@@ -1306,22 +1359,15 @@ describe("version destination preflight", () => {
     ).toMatchObject({ kind: "indeterminate" });
   });
 
-  test("inspect parsing of an index counts only the proven linux/amd64 child digest", () => {
-    const indexStdout = (children: Array<{ digest: string; platform?: string }>): string =>
-      `Digest:    ${indexDigest}\nMediaType: application/vnd.oci.image.index.v1+json\nManifests:\n` +
-      children
-        .map(
-          (child) =>
-            `  Name:        x@${child.digest}\n  MediaType:   application/vnd.oci.image.manifest.v1+json\n` +
-            (child.platform ? `  Platform:    ${child.platform}\n` : "")
-        )
-        .join("\n");
+  test("inspect --raw parsing of an index counts only the proven linux/amd64 child digest", () => {
+    const amd64 = { os: "linux", architecture: "amd64" };
+    const arm64 = { os: "linux", architecture: "arm64" };
     expect(
       parseVersionDestinationInspect({
         status: 0,
-        stdout: indexStdout([
-          { digest: workerDigest, platform: "linux/amd64" },
-          { digest: otherDigest, platform: "linux/arm64" },
+        stdout: indexJson([
+          { digest: workerDigest, platform: amd64 },
+          { digest: otherDigest, platform: arm64 },
         ]),
         stderr: "",
       })
@@ -1329,9 +1375,9 @@ describe("version destination preflight", () => {
     expect(
       parseVersionDestinationInspect({
         status: 0,
-        stdout: indexStdout([
-          { digest: otherDigest, platform: "linux/amd64" },
-          { digest: workerDigest, platform: "linux/arm64" },
+        stdout: indexJson([
+          { digest: otherDigest, platform: amd64 },
+          { digest: workerDigest, platform: arm64 },
         ]),
         stderr: "",
       })
@@ -1339,32 +1385,77 @@ describe("version destination preflight", () => {
     expect(
       parseVersionDestinationInspect({
         status: 0,
-        stdout: indexStdout([{ digest: workerDigest }]),
+        stdout: indexJson([{ digest: workerDigest }]),
         stderr: "",
       })
     ).toMatchObject({ kind: "indeterminate" });
-    // Name and Digest lines disagreeing inside one child is conflicting evidence.
+    // A child digest that is not sha256:<64 hex> is conflicting evidence.
     expect(
       parseVersionDestinationInspect({
         status: 0,
-        stdout:
-          `Digest:    ${indexDigest}\nManifests:\n` +
-          `  Name:        x@${workerDigest}\n  Digest:      ${otherDigest}\n  Platform:    linux/amd64\n`,
+        stdout: indexJson([{ digest: "sha256:not-hex", platform: amd64 }]),
         stderr: "",
       })
     ).toMatchObject({ kind: "indeterminate" });
-    expect(parseVersionDestinationInspect({ status: 0, stdout: `Digest:    ${workerDigest}\n`, stderr: "" })).toEqual({
+    // An empty index proves nothing about either destination.
+    expect(parseVersionDestinationInspect({ status: 0, stdout: indexJson([]), stderr: "" })).toMatchObject({
+      kind: "indeterminate",
+    });
+    // A direct manifest's digest is sha256 of its exact `--raw` bytes, with
+    // or without the single trailing newline a framing layer may add.
+    expect(parseVersionDestinationInspect({ status: 0, stdout: workerManifest, stderr: "" })).toEqual({
       kind: "present",
       digests: [workerDigest],
     });
+    expect(parseVersionDestinationInspect({ status: 0, stdout: `${workerManifest}\n`, stderr: "" })).toEqual({
+      kind: "present",
+      digests: [workerDigest],
+    });
+    // The human-readable summary is not parsed: non-JSON output stays
+    // indeterminate even when it names the tested digest.
+    expect(
+      parseVersionDestinationInspect({ status: 0, stdout: `Digest:    ${workerDigest}\nManifests:\n`, stderr: "" })
+    ).toMatchObject({ kind: "indeterminate" });
   });
 });
 
 describe("version destination preflight CLI (fake docker)", () => {
-  const reviewerDigest = `sha256:${"a".repeat(64)}`;
-  const workerDigest = `sha256:${"b".repeat(64)}`;
-  const otherDigest = `sha256:${"d".repeat(64)}`;
-  const indexDigest = `sha256:${"e".repeat(64)}`;
+  // Same OCI `--raw` fixture discipline as the unit suite above: tested
+  // digests are sha256 of the exact manifest bytes the fake docker emits.
+  const manifestJson = (seed: string): string =>
+    JSON.stringify({
+      schemaVersion: 2,
+      mediaType: "application/vnd.oci.image.manifest.v1+json",
+      config: {
+        mediaType: "application/vnd.oci.image.config.v1+json",
+        digest: `sha256:${createHash("sha256").update(`config:${seed}`).digest("hex")}`,
+        size: 2,
+      },
+      layers: [],
+    });
+  const digestOfManifest = (seed: string): string =>
+    `sha256:${createHash("sha256").update(manifestJson(seed), "utf8").digest("hex")}`;
+  const reviewerManifest = manifestJson("reviewer");
+  const workerManifest = manifestJson("worker");
+  const otherManifest = manifestJson("other");
+  const reviewerDigest = digestOfManifest("reviewer");
+  const workerDigest = digestOfManifest("worker");
+  const otherDigest = digestOfManifest("other");
+  const manifestByDigest = new Map([
+    [reviewerDigest, reviewerManifest],
+    [workerDigest, workerManifest],
+    [otherDigest, otherManifest],
+  ]);
+  const indexJson = (children: Array<{ digest: string; platform: { os: string; architecture: string } }>): string =>
+    JSON.stringify({
+      schemaVersion: 2,
+      mediaType: "application/vnd.oci.image.index.v1+json",
+      manifests: children.map((child) => ({
+        mediaType: "application/vnd.oci.image.manifest.v1+json",
+        digest: child.digest,
+        platform: child.platform,
+      })),
+    });
   const version = "v13.0.1";
   const absentShellFor = (repo: string): string =>
     `echo 'Head "https://ghcr.io/v2/jumi-ai/${repo}/manifests/${version}": 404 Not Found' >&2; exit 1`;
@@ -1374,30 +1465,14 @@ describe("version destination preflight CLI (fake docker)", () => {
     `echo 'ERROR: ghcr.io/jumi-ai/jumi-worker:${version}: failed to fetch oauth token: ` +
     `Head "https://ghcr.io/token?scope=repository%3Ajumi-ai%2Fjumi-worker%3Apull&service=ghcr.io": 404 Not Found' >&2; exit 1`;
   const unreadableShell = `echo "dial tcp: connection reset by peer" >&2; exit 1`;
-  const exactShell = (digest: string): string => `echo "Digest:    ${digest}"; exit 0`;
+  const exactShell = (digest: string): string =>
+    `printf '%s\\n' '${manifestByDigest.get(digest) ?? otherManifest}'; exit 0`;
   const indexChildShell = (tested: string): string =>
-    [
-      `echo "Digest:    ${indexDigest}"`,
-      `echo "MediaType: application/vnd.oci.image.index.v1+json"`,
-      `echo "Manifests:"`,
-      `echo "  Name:        ghcr.io/x@${tested}"`,
-      `echo "  MediaType:   application/vnd.oci.image.manifest.v1+json"`,
-      `echo "  Platform:    linux/amd64"`,
-      `exit 0`,
-    ].join("; ");
-  const wrongPlatformIndexShell: string = [
-    `echo "Digest:    ${indexDigest}"`,
-    `echo "MediaType: application/vnd.oci.image.index.v1+json"`,
-    `echo "Manifests:"`,
-    `echo "  Name:        ghcr.io/x@${otherDigest}"`,
-    `echo "  MediaType:   application/vnd.oci.image.manifest.v1+json"`,
-    `echo "  Platform:    linux/amd64"`,
-    `echo ""`,
-    `echo "  Name:        ghcr.io/x@${workerDigest}"`,
-    `echo "  MediaType:   application/vnd.oci.image.manifest.v1+json"`,
-    `echo "  Platform:    linux/arm64"`,
-    `exit 0`,
-  ].join("; ");
+    `printf '%s\\n' '${indexJson([{ digest: tested, platform: { os: "linux", architecture: "amd64" } }])}'; exit 0`;
+  const wrongPlatformIndexShell: string = `printf '%s\\n' '${indexJson([
+    { digest: otherDigest, platform: { os: "linux", architecture: "amd64" } },
+    { digest: workerDigest, platform: { os: "linux", architecture: "arm64" } },
+  ])}'; exit 0`;
 
   function fakeDockerBody(reviewerDest: string, workerDest: string): string {
     return [
@@ -1407,7 +1482,7 @@ describe("version destination preflight CLI (fake docker)", () => {
       `case "$last" in`,
       `  *jumi-reviewer:${version}) ${reviewerDest} ;;`,
       `  *jumi-worker:${version}) ${workerDest} ;;`,
-      `  *) echo "Digest:    sha256:${"0".repeat(64)}"; exit 0 ;;`,
+      `  *) printf '%s\\n' '${otherManifest}'; exit 0 ;;`,
       `esac`,
     ].join("\n");
   }
@@ -1464,8 +1539,8 @@ describe("version destination preflight CLI (fake docker)", () => {
       expect(result.code).not.toBe(0);
       expect(result.stderr).toContain("already points at");
       const log = await readLog(argsLog);
-      expect(log).toContain(`imagetools inspect ghcr.io/jumi-ai/jumi-reviewer:${version}`);
-      expect(log).toContain(`imagetools inspect ghcr.io/jumi-ai/jumi-worker:${version}`);
+      expect(log).toContain(`imagetools inspect --raw ghcr.io/jumi-ai/jumi-reviewer:${version}`);
+      expect(log).toContain(`imagetools inspect --raw ghcr.io/jumi-ai/jumi-worker:${version}`);
       expect(log.match(/imagetools create/g) ?? []).toHaveLength(0);
     });
   });
@@ -1492,14 +1567,46 @@ describe("version destination preflight CLI (fake docker)", () => {
     });
   });
 
+  test("exact reviewer beside absent worker: only the worker ref is created once", async () => {
+    await withFakeDocker(exactShell(reviewerDigest), workerAbsentShell, async (argsLog) => {
+      const result = await runPromoteCli(argsLog);
+      expect(result.code).toBe(0);
+      const out = JSON.parse(result.stdout) as { reviewer: { action: string }; worker: { action: string } };
+      expect(out.reviewer.action).toBe("skipped-exact");
+      expect(out.worker.action).toBe("created");
+      const log = await readLog(argsLog);
+      expect(log).toContain(
+        `docker buildx imagetools create --tag ghcr.io/jumi-ai/jumi-worker:${version} ghcr.io/jumi-ai/jumi-worker@${workerDigest}`
+      );
+      expect(log).not.toContain(`imagetools create --tag ghcr.io/jumi-ai/jumi-reviewer:${version}`);
+      expect(log.match(/imagetools create/g) ?? []).toHaveLength(1);
+    });
+  });
+
+  test("reviewer exact through an index beside absent worker: only the worker ref is created once", async () => {
+    await withFakeDocker(indexChildShell(reviewerDigest), workerAbsentShell, async (argsLog) => {
+      const result = await runPromoteCli(argsLog);
+      expect(result.code).toBe(0);
+      const out = JSON.parse(result.stdout) as { reviewer: { action: string }; worker: { action: string } };
+      expect(out.reviewer.action).toBe("skipped-exact");
+      expect(out.worker.action).toBe("created");
+      const log = await readLog(argsLog);
+      expect(log).toContain(
+        `docker buildx imagetools create --tag ghcr.io/jumi-ai/jumi-worker:${version} ghcr.io/jumi-ai/jumi-worker@${workerDigest}`
+      );
+      expect(log).not.toContain(`imagetools create --tag ghcr.io/jumi-ai/jumi-reviewer:${version}`);
+      expect(log.match(/imagetools create/g) ?? []).toHaveLength(1);
+    });
+  });
+
   test("auth token endpoint 404 on the worker destination: zero writes", async () => {
     await withFakeDocker(reviewerAbsentShell, authTokenShell, async (argsLog) => {
       const result = await runPromoteCli(argsLog);
       expect(result.code).not.toBe(0);
       expect(result.stderr).toContain("is indeterminate");
       const log = await readLog(argsLog);
-      expect(log).toContain(`imagetools inspect ghcr.io/jumi-ai/jumi-reviewer:${version}`);
-      expect(log).toContain(`imagetools inspect ghcr.io/jumi-ai/jumi-worker:${version}`);
+      expect(log).toContain(`imagetools inspect --raw ghcr.io/jumi-ai/jumi-reviewer:${version}`);
+      expect(log).toContain(`imagetools inspect --raw ghcr.io/jumi-ai/jumi-worker:${version}`);
       expect(log.match(/imagetools create/g) ?? []).toHaveLength(0);
     });
   });
@@ -1547,32 +1654,38 @@ describe("nightly promotion ordering", () => {
     const yaml = await readFile(join(repoRoot, ".github", "workflows", "jumi-nightly-release.yml"), "utf8");
     expect(yaml).not.toContain("${pair##*:}");
     const script = await publishScript();
-    expect(script).toContain("promote-refs");
-    expect(script).toContain("imagetools inspect");
+    // One call derives every ref and preflights both destinations;
+    // promote-version-refs returns each ref's source/version/latest fields,
+    // so no separate promote-refs derivation or bash source inspect remains.
+    expect(script).not.toContain("nightly_release.ts promote-refs");
+    expect(script).not.toContain("imagetools inspect");
     expect(script).toContain("check-gate-target");
     expect(script).toContain("promote-version-refs");
     expect(script).toContain("publish-github");
+    expect(script).toContain("'.reviewer.source'");
+    expect(script).toContain("'.worker.source'");
+    expect(script).toContain("'.reviewer.latestTag'");
+    expect(script).toContain("'.worker.latestTag'");
     const gateIndex = script.indexOf("check-gate-target");
-    const inspectIndex = script.indexOf("imagetools inspect");
     const promoteVersionIndex = script.indexOf("promote-version-refs");
     const publishIndex = script.indexOf("bun src/release.ts publish-github");
+    const verifyIndex = script.indexOf("verify-github --target-sha");
     const firstCreate = script.indexOf("imagetools create");
     const lastCreate = script.lastIndexOf("imagetools create");
     const versionTagIndex = script.indexOf("VERSION_TAG");
     const latestTagIndex = script.lastIndexOf("LATEST_TAG");
     expect(gateIndex).toBeGreaterThan(-1);
-    expect(inspectIndex).toBeGreaterThan(-1);
     expect(publishIndex).toBeGreaterThan(-1);
+    expect(verifyIndex).toBeGreaterThan(publishIndex);
     // The actual release-plan check and both destination preflights finish
     // before publish-github; version creates live inside
     // promote-version-refs, so the only bash `imagetools create` calls left
     // are the two :latest moves after the readback.
     expect(gateIndex).toBeLessThan(promoteVersionIndex);
-    expect(inspectIndex).toBeLessThan(promoteVersionIndex);
     expect(promoteVersionIndex).toBeLessThan(publishIndex);
-    expect(firstCreate).toBeGreaterThan(publishIndex);
+    expect(firstCreate).toBeGreaterThan(verifyIndex);
     expect(script.match(/imagetools create/g) ?? []).toHaveLength(2);
-    expect(versionTagIndex).toBeGreaterThan(-1);
+    expect(versionTagIndex).toBeGreaterThan(promoteVersionIndex);
     expect(versionTagIndex).toBeLessThan(publishIndex);
     expect(latestTagIndex).toBeGreaterThan(publishIndex);
     expect(lastCreate).toBeGreaterThan(publishIndex);
@@ -1583,7 +1696,6 @@ describe("nightly promotion ordering", () => {
     const script = await publishScript();
     const bindingIndex = script.indexOf("check-publication-binding");
     const gateIndex = script.indexOf("check-gate-target");
-    const promoteIndex = script.indexOf("promote-refs");
     const promoteVersionIndex = script.indexOf("promote-version-refs");
     const firstCreate = script.indexOf("imagetools create");
     const publishIndex = script.indexOf("publish-github --target-sha");
@@ -1591,7 +1703,7 @@ describe("nightly promotion ordering", () => {
     const latestIndex = script.indexOf("REVIEWER_LATEST_TAG", publishIndex);
     expect(bindingIndex).toBeGreaterThan(-1);
     expect(bindingIndex).toBeLessThan(gateIndex);
-    expect(gateIndex).toBeLessThan(promoteIndex);
+    expect(gateIndex).toBeLessThan(promoteVersionIndex);
     expect(bindingIndex).toBeLessThan(firstCreate);
     expect(script).toContain(
       "--candidate-reviewer-digest \"$(printf '%s' \"${CANDIDATES}\" | jq -r '.reviewer.digest')\""
@@ -1602,8 +1714,8 @@ describe("nightly promotion ordering", () => {
     expect(firstCreate).toBeGreaterThan(verifyIndex);
     expect(verifyIndex).toBeGreaterThan(publishIndex);
     expect(latestIndex).toBeGreaterThan(verifyIndex);
-    // The versioned refs are built from the gate digests by promote-refs,
-    // so the exact tested digests are what gets promoted.
+    // The versioned refs are built from the gate digests by
+    // promote-version-refs, so the exact tested digests are what gets promoted.
     expect(script).toContain('--reviewer-digest "${{ steps.gate.outputs.reviewer-digest }}"');
     expect(script).toContain('--worker-digest "${{ steps.gate.outputs.worker-digest }}"');
     // The rolling blocker closes only on a fully successful publish step

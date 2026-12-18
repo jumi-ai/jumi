@@ -1380,8 +1380,7 @@ describe("image labels and no double-build", () => {
     expect(reviewer).toContain("ghcr.io/jumi-ai/jumi-reviewer");
     const nightly = await readFile(join(repoRoot, ".github/workflows/jumi-nightly-release.yml"), "utf8");
     expect(nightly).toContain("imagetools create");
-    expect(nightly).toContain("imagetools inspect");
-    expect(nightly).toContain("promote-refs");
+    expect(nightly).toContain("promote-version-refs");
     expect(nightly).toContain("VERSION_TAG");
     expect(nightly).toContain("LATEST_TAG");
     expect(nightly).not.toContain("${pair##*:}");
@@ -2103,7 +2102,7 @@ describe("gate-verified publish-github", () => {
         `last=""`,
         `for a in "$@"; do last="$a"; done`,
         `case "$*" in *" imagetools create "*) exit 0 ;; esac`,
-        `case "$last" in *@*) echo "Digest:    sha256:${"0".repeat(64)}"; exit 0 ;; *jumi-reviewer:v1.0.1) echo 'Head "https://ghcr.io/v2/jumi-ai/jumi-reviewer/manifests/v1.0.1": 404 Not Found' >&2; exit 1 ;; *jumi-worker:v1.0.1) echo 'Head "https://ghcr.io/v2/jumi-ai/jumi-worker/manifests/v1.0.1": 404 Not Found' >&2; exit 1 ;; esac`,
+        `case "$last" in *@*) echo '{"schemaVersion":2,"config":{},"layers":[]}'; exit 0 ;; *jumi-reviewer:v1.0.1) echo 'Head "https://ghcr.io/v2/jumi-ai/jumi-reviewer/manifests/v1.0.1": 404 Not Found' >&2; exit 1 ;; *jumi-worker:v1.0.1) echo 'Head "https://ghcr.io/v2/jumi-ai/jumi-worker/manifests/v1.0.1": 404 Not Found' >&2; exit 1 ;; esac`,
       ].join("\n");
       await withFakeBins({ docker: fakeBin("docker", body) }, async (env) => {
         const releaseScript = join(repoRoot, "scripts/opencode/src/release.ts");

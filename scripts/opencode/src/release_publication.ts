@@ -6,6 +6,7 @@
  */
 
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 
 interface GitHubRefObject {
   sha?: string;
@@ -314,7 +315,12 @@ const AMBIGUOUS_INSPECT_RE = /token|auth|bearer|denied|credential|proxy|\b401\b|
  * ref in the error, or the registry's `/v2/<repo>/manifests/<tag>` URL),
  * with no auth/intermediary ambiguity in the detail. A bare
  * `404`/"not found" (e.g. from an auth token endpoint) proves nothing
- * about the destination manifest and stays indeterminate.
+ * about the destination manifest and stays indeterminate. The anchored
+ * shapes are the ones buildx's resolver surfaces for a missing manifest:
+ * the containerd resolver returns the registry response as
+ * `Head "https://<registry>/v2/<repo>/manifests/<tag>": 404 Not Found`,
+ * and the OCI distribution spec defines the `MANIFEST_UNKNOWN` error code
+ * for a manifest that does not exist.
  */
 function isDefiniteManifestAbsent(detail: string, versionTag?: string): boolean {
   if (AMBIGUOUS_INSPECT_RE.test(detail)) return false;
@@ -343,95 +349,107 @@ function isDefiniteManifestAbsent(detail: string, versionTag?: string): boolean 
   );
 }
 
-function isLinuxAmd64Platform(platform: string): boolean {
-  return /^linux\/amd64(?:\/\S+)?$/.test(platform.trim().toLowerCase());
-}
-
-interface IndexChild {
-  digest?: string;
-  platform?: string;
-  conflict?: boolean;
-}
-
-/** Parse the child blocks of an image-index inspect (`Manifests:` section). */
-function parseIndexChildren(stdout: string): IndexChild[] {
-  const lines = stdout.split(/\r?\n/);
-  const section = lines.findIndex((line) => /^\s*Manifests:\s*$/.test(line));
-  if (section < 0) return [];
-  const children: IndexChild[] = [];
-  let current: IndexChild | null = null;
-  const flush = (): void => {
-    if (current) children.push(current);
-    current = null;
-  };
-  for (const line of lines.slice(section + 1)) {
-    // A new unindented section heading (e.g. `Labels:`) ends the manifest list.
-    if (/^\S[^:]*:\s*$/.test(line)) break;
-    const nameMatch = /^\s*Name:\s*(\S+)/.exec(line);
-    if (nameMatch) {
-      flush();
-      current = {};
-      const atDigest = /@(sha256:[0-9a-f]{64})\b/.exec(nameMatch[1] ?? "")?.[1];
-      if (atDigest) current.digest = atDigest;
-    }
-    const digestLine = /^\s*Digest:\s*(sha256:[0-9a-f]{64})\s*$/.exec(line)?.[1];
-    if (digestLine) {
-      current ??= {};
-      if (current.digest && current.digest !== digestLine) current.conflict = true;
-      current.digest ??= digestLine;
-    }
-    const platform = /^\s*Platform:\s*(\S+)/.exec(line)?.[1];
-    if (platform) {
-      current ??= {};
-      current.platform ??= platform;
-    }
-  }
-  flush();
-  return children;
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 /**
- * Classify one `docker buildx imagetools inspect` run for a version
- * destination. Fail closed: only a definite not-found for the exact
+ * Digest of one direct (non-index) manifest from its `--raw` bytes: per the
+ * OCI image spec a manifest's digest is `sha256:` + hex of its exact bytes,
+ * so hash stdout after stripping the single trailing newline a framing
+ * layer may add (registry manifest bytes themselves end in `}`).
+ */
+function directManifestDigest(stdout: string): string {
+  const bytes = stdout.replace(/\r?\n$/, "");
+  return `sha256:${createHash("sha256").update(bytes, "utf8").digest("hex")}`;
+}
+
+/**
+ * Digests proven to be an index's linux/amd64 images, or `null` when any
+ * child lacks a valid digest or a complete `platform.{os,architecture}` —
+ * incomplete evidence must never count as an exact match. Per the OCI
+ * image spec an index child carries `digest` and, for platform-specific
+ * manifests, `platform.os` / `platform.architecture`.
+ */
+function linuxAmd64ChildDigests(manifests: unknown[]): string[] | null {
+  const digests: string[] = [];
+  for (const child of manifests) {
+    if (!isRecord(child)) return null;
+    const digest = child.digest;
+    const platform = child.platform;
+    if (typeof digest !== "string" || !PROMOTE_DIGEST_RE.test(digest) || !isRecord(platform)) return null;
+    const os = platform.os;
+    const architecture = platform.architecture;
+    if (typeof os !== "string" || !os || typeof architecture !== "string" || !architecture) return null;
+    if (os.toLowerCase() === "linux" && architecture.toLowerCase() === "amd64" && !digests.includes(digest)) {
+      digests.push(digest);
+    }
+  }
+  return digests;
+}
+
+/**
+ * Classify one `docker buildx imagetools inspect --raw <ref>` run for a
+ * version destination. Fail closed: only a definite not-found for the exact
  * destination manifest is "absent" (see `isDefiniteManifestAbsent`), and a
- * successful inspect without a `Digest:` line is indeterminate (never a
- * guess). A present direct manifest contributes its digest. A present
- * image index contributes only the digests proven to be its linux/amd64
- * image (each child block must carry a digest and a `Platform:` line), so
- * a tested digest listed under another platform — or carried by an index
+ * successful inspect whose stdout is not the structured manifest JSON is
+ * indeterminate (never a guess). Evidence for the parsed shapes: buildx
+ * upstream (`commands/imagetools/inspect.go`) implements `--raw` by writing
+ * the resolved manifest bytes to stdout, and the OCI image spec defines an
+ * image index by its `manifests[]` entries (`digest`,
+ * `platform.{os,architecture}`) and a manifest digest as the sha256 of its
+ * exact bytes. The human-readable summary format is deliberately not
+ * parsed, so a summary-format change cannot misclassify a destination. A
+ * present direct manifest contributes its computed digest. A present image
+ * index contributes only the digests proven to be its linux/amd64 images
+ * (every child needs a valid digest and a complete platform object), so a
+ * tested digest listed under another platform — or carried by an index
  * whose platform evidence is missing — never counts as an exact match.
  * Pass `versionTag` (the promotion path always does) to anchor the
  * not-found evidence to the exact destination ref.
  */
 export function parseVersionDestinationInspect(result: ImagetoolsResult, versionTag?: string): VersionDestinationState {
   if (result.status === 0) {
-    const top = /^\s*Digest:\s*(sha256:[0-9a-f]{64})\s*$/m.exec(result.stdout)?.[1];
-    if (!top) {
-      return { kind: "indeterminate", detail: `inspect output has no Digest line: ${imagetoolsDetail(result)}` };
-    }
-    if (!/^\s*Manifests:\s*$/m.test(result.stdout)) {
-      return { kind: "present", digests: [top] };
-    }
-    const children = parseIndexChildren(result.stdout);
-    if (children.length === 0) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(result.stdout);
+    } catch {
       return {
         kind: "indeterminate",
-        detail: `inspect output is an index with no parseable child manifests: ${imagetoolsDetail(result)}`,
+        detail: `inspect --raw output is not manifest JSON: ${imagetoolsDetail(result)}`,
       };
     }
-    if (children.some((child) => child.conflict || !child.digest || !child.platform)) {
+    if (!isRecord(parsed)) {
       return {
         kind: "indeterminate",
-        detail: `inspect output is an index with incomplete or conflicting child evidence (every child needs one digest and a Platform line): ${imagetoolsDetail(result)}`,
+        detail: `inspect --raw output is not a manifest object: ${imagetoolsDetail(result)}`,
       };
     }
-    const digests: string[] = [];
-    for (const child of children) {
-      if (child.digest && child.platform && isLinuxAmd64Platform(child.platform) && !digests.includes(child.digest)) {
-        digests.push(child.digest);
+    if (Array.isArray(parsed.manifests)) {
+      if (parsed.manifests.length === 0) {
+        return {
+          kind: "indeterminate",
+          detail: `inspect --raw output is an index with no child manifests: ${imagetoolsDetail(result)}`,
+        };
       }
+      const digests = linuxAmd64ChildDigests(parsed.manifests);
+      if (digests === null) {
+        return {
+          kind: "indeterminate",
+          detail:
+            `inspect --raw output is an index with incomplete child evidence ` +
+            `(every child needs a valid digest and platform.os/architecture): ${imagetoolsDetail(result)}`,
+        };
+      }
+      return { kind: "present", digests };
     }
-    return { kind: "present", digests };
+    if ("config" in parsed || "layers" in parsed || parsed.schemaVersion === 2) {
+      return { kind: "present", digests: [directManifestDigest(result.stdout)] };
+    }
+    return {
+      kind: "indeterminate",
+      detail: `inspect --raw output is neither an index nor a manifest: ${imagetoolsDetail(result)}`,
+    };
   }
   const detail = imagetoolsDetail(result);
   if (isDefiniteManifestAbsent(detail, versionTag)) {
@@ -459,9 +477,10 @@ export type VersionPromotionAction = "created" | "skipped-exact";
 
 /**
  * Preflight both version destinations, then create only the confirmed-absent
- * ones from the exact tested digests. Both destinations are inspected (and
- * classified against their tested digest) before either `imagetools create`
- * runs, so a conflicting or indeterminate destination — or an unreadable
+ * ones from the exact tested digests. Both tested sources and both
+ * destinations are inspected with `imagetools inspect --raw` (and classified
+ * against their tested digest) before either `imagetools create` runs, so a
+ * conflicting or indeterminate destination — or an unreadable
  * source — fails with zero registry writes instead of leaving one image
  * promoted under a version the other image (or the GitHub release) does not
  * share. An exact match — a direct manifest with the tested digest, or an
@@ -487,7 +506,7 @@ export function promoteVersionRefs(opts: {
         `refusing version promotion: ${name} digest ${JSON.stringify(target.digest)} is not sha256:<64 hex>`
       );
     }
-    const source = run(["inspect", target.source]);
+    const source = run(["inspect", "--raw", target.source]);
     if (source.status !== 0) {
       throw new Error(
         `refusing version promotion: ${name} source ${target.source} is unreadable: ${imagetoolsDetail(source)}`
@@ -496,7 +515,7 @@ export function promoteVersionRefs(opts: {
     return {
       name,
       target,
-      state: parseVersionDestinationInspect(run(["inspect", target.versionTag]), target.versionTag),
+      state: parseVersionDestinationInspect(run(["inspect", "--raw", target.versionTag]), target.versionTag),
     };
   });
   for (const { name, target, state } of plans) {
