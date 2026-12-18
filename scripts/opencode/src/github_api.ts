@@ -472,9 +472,12 @@ function githubPullCommitDate(commit: {
 }
 
 export function checkRunState(status?: string, conclusion?: string | null): CheckState {
-  const runStatus = (status ?? "").toLowerCase();
-  if (runStatus && runStatus !== "completed") return "pending";
-  switch ((conclusion ?? "").toLowerCase()) {
+  const runStatus = (status ?? "").trim().toLowerCase();
+  if (runStatus !== "completed") return "pending";
+  const state = (conclusion ?? "").trim().toLowerCase();
+  // A completed run without its conclusion is not evidence of success.
+  if (!state) return "pending";
+  switch (state) {
     case "failure":
     case "timed_out":
     case "startup_failure":

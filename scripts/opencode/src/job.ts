@@ -299,6 +299,8 @@ export async function runOneShotJob(options: OneShotRunOptions): Promise<OneShot
           ...options.engineExtras,
           runnerCooldowns,
           abortSignal: options.abortSignal ?? options.engineExtras?.abortSignal,
+          processShutdownSignal:
+            options.abortSignal ?? options.engineExtras?.processShutdownSignal ?? options.engineExtras?.abortSignal,
           workspacePreparer: wrappedPreparer,
         },
         log
@@ -352,6 +354,8 @@ export async function runOneShotJob(options: OneShotRunOptions): Promise<OneShot
         ...options.workerExtras,
         runnerCooldowns: workerCooldowns,
         abortSignal: options.abortSignal ?? options.workerExtras?.abortSignal,
+        processShutdownSignal:
+          options.abortSignal ?? options.workerExtras?.processShutdownSignal ?? options.workerExtras?.abortSignal,
         runtime: wrappedRuntime as never,
       },
       log
