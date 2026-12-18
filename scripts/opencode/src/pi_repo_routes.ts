@@ -13,15 +13,11 @@
  * route fail closed through `publish` before any model starts.
  */
 
-import { logDiagnostic } from "./diagnostics.ts";
 import { narrowPiRoutesWithRepo } from "./pi_profiles.ts";
 import {
   applyRepoChain,
   failOpenLoadFromSnapshot,
-  invalidRepoSettingsReason,
-  isOwnerFileUnreadableError,
   loadSettingsSnapshot,
-  noAllowedRunnerReason,
   type RepoSettingsFileApi,
   type RepoSettingsLoad,
 } from "./repo_settings.ts";
@@ -88,47 +84,10 @@ export async function resolvePiRepoRoutes(input: ResolvePiRepoRoutesInput): Prom
     }
   }
   const snapshot = await loadSettingsSnapshot(input.api, input.owner, input.repo, ref || undefined);
-  if (baseNames.length === 0) {
-    // `applyRepoChain` exits before inspecting the snapshot on an empty
-    // chain, so an invalid file or a valid list matching no route would
-    // never publish its denial. Mirror its semantics here: an owner-file
-    // lookup error rethrows, other unreadable reads fail open silently,
-    // and only an invalid load or a set `allowed_runners` list publishes.
-    if (snapshot.state === "threw") {
-      input.log?.(
-        `runner settings unreadable for ${input.owner}/${input.repo}@${ref || "(unknown branch)"}: ${errorMessage(snapshot.error)}`
-      );
-      if (isOwnerFileUnreadableError(snapshot.error)) throw snapshot.error;
-      return {
-        failedClosed: false,
-        names: [],
-        repoAllowed: input.repoAllowed,
-        load: failOpenLoadFromSnapshot(snapshot),
-      };
-    }
-    const load = failOpenLoadFromSnapshot(snapshot);
-    const denial =
-      load.state === "invalid"
-        ? { state: "invalid", reason: invalidRepoSettingsReason(load.error) }
-        : load.state === "valid" && load.allowedRunners !== undefined
-          ? {
-              state: "empty",
-              reason: noAllowedRunnerReason(input.owner, input.repo, load.allowedRunners),
-            }
-          : undefined;
-    if (denial) {
-      if (input.log) {
-        logDiagnostic(input.log, "repo_settings", {
-          ...(input.diagBase ?? {}),
-          state: denial.state,
-          reason: denial.reason,
-        });
-      }
-      await input.publish(denial.reason);
-      return { failedClosed: true, reason: denial.reason };
-    }
-    return { failedClosed: false, names: [], repoAllowed: input.repoAllowed, load };
-  }
+  // Unconditional, even on an empty base list: with the preloaded snapshot
+  // `applyRepoChain` still resolves it against the empty chain, so an
+  // invalid file or a set `allowed_runners` list publishes its denial,
+  // an owner-file error rethrows, and other unreadable reads fail open.
   const applied = await applyRepoChain({
     api: input.api as RepoSettingsFileApi,
     owner: input.owner,

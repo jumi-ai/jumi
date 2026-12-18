@@ -10,7 +10,9 @@ import {
   noAllowedRunnerReason,
   parseRepoSettingsText,
   resolveRepoChain,
+  type SettingsSnapshot,
 } from "../src/repo_settings.ts";
+import { ownerUnreadableError } from "../src/repo_settings_owner.ts";
 import { type ReviewApi, reviewPullRequest } from "../src/review.ts";
 import { makeReviewApi } from "./fakes/forge.ts";
 import { emptyCiMethods, makeBranch, makeComment, makeFile, makeIssue, makePR, makeRepo } from "./fixtures.ts";
@@ -564,6 +566,89 @@ describe("applyRepoChain fail-closed ordering", () => {
       expect(applied.narrowed).toBe(false);
       expect(applied.chain?.map((r) => r.name)).toEqual(["grok", "opus"]);
     }
+  });
+
+  test("empty chain stays silent without a preloaded snapshot but fails closed with one", async () => {
+    // Legacy callers pass no `preloaded`: an empty chain returns before
+    // any forge read and publishes nothing.
+    let reads = 0;
+    const silentPublished: string[] = [];
+    const silent = await applyRepoChain({
+      api: {
+        getRepo: noOwnerRepo,
+        getRepoFile: async () => {
+          reads++;
+          throw new Error("must not read");
+        },
+      },
+      owner: "o",
+      repo: "r",
+      defaultBranch: "main",
+      chain: [] as { name: string }[],
+      log: () => undefined,
+      publish: async (reason) => {
+        silentPublished.push(reason);
+      },
+    });
+    expect(reads).toBe(0);
+    expect(silentPublished).toEqual([]);
+    expect(silent).toEqual({ failedClosed: false, chain: [], narrowed: false });
+
+    async function runEmpty(preloaded: SettingsSnapshot) {
+      const published: string[] = [];
+      const applied = await applyRepoChain({
+        api: {
+          getRepo: noOwnerRepo,
+          getRepoFile: async () => {
+            throw new Error("must not read");
+          },
+        },
+        owner: "o",
+        repo: "r",
+        defaultBranch: "main",
+        chain: [] as { name: string }[],
+        log: () => undefined,
+        preloaded,
+        publish: async (reason) => {
+          published.push(reason);
+        },
+      });
+      return { applied, published };
+    }
+
+    const invalid = await runEmpty({ state: "loaded", load: { state: "invalid", error: "bad yaml" } });
+    expect(invalid.published).toEqual([invalidRepoSettingsReason("bad yaml")]);
+    expect(invalid.applied).toEqual({
+      failedClosed: true,
+      reason: invalidRepoSettingsReason("bad yaml"),
+    });
+
+    const parsed = parseRepoSettingsText("allowed_runners: [grok]\n");
+    if (!parsed.ok) throw new Error(parsed.error);
+    const allowed = await runEmpty({ state: "loaded", load: { state: "valid", ...parsed.settings } });
+    expect(allowed.published).toEqual([noAllowedRunnerReason("o", "r", ["grok"])]);
+    expect(allowed.applied.failedClosed).toBe(true);
+
+    const missing = await runEmpty({ state: "loaded", load: { state: "missing" } });
+    expect(missing.published).toEqual([]);
+    expect(missing.applied).toEqual({ failedClosed: false, chain: [], narrowed: false });
+
+    const unreadable = await runEmpty({ state: "threw", error: new Error("GitHub API → 500") });
+    expect(unreadable.published).toEqual([]);
+    expect(unreadable.applied).toEqual({ failedClosed: false, chain: [], narrowed: false });
+
+    await expect(
+      applyRepoChain({
+        api: { getRepo: noOwnerRepo, getRepoFile: async () => ({ found: false as const }) },
+        owner: "o",
+        repo: "r",
+        defaultBranch: "main",
+        chain: [] as { name: string }[],
+        log: () => undefined,
+        preloaded: { state: "threw", error: ownerUnreadableError("owner file unreadable") },
+        publish: async () => undefined,
+      })
+    ).rejects.toThrow("owner file unreadable");
   });
 
   test("publish failure propagates instead of continuing on the full chain", async () => {
