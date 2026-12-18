@@ -472,7 +472,7 @@ export class MemoryStrictRefreshSlotStore implements StrictRefreshSlotStore {
       if (opts?.expectedGeneration !== undefined && (slot.generation ?? 0) !== opts.expectedGeneration) return false;
       const dueAtMs = opts?.nowMs ?? Date.now();
       this.slots.delete(key);
-      if (slot.admitNextDeferred) this.admitNext.set(key, { owner, repo, baseBranch, dueAtMs });
+      if (slot.admitNextDeferred || slot.pendingJob) this.admitNext.set(key, { owner, repo, baseBranch, dueAtMs });
       if (opts?.terminal) this.terminals.set(key, { ...opts.terminal, atMs: dueAtMs });
       return true;
     });
@@ -950,7 +950,7 @@ export class PgStrictRefreshSlotStore implements StrictRefreshSlotStore {
               ON CONFLICT (owner, repo, base_branch)
               DO UPDATE SET pr_number = NULL, head_sha = NULL, base_sha = NULL, admitted_at = NULL,
                 updated_at = EXCLUDED.updated_at, laps = 0, pending_job = NULL,
-                phase = CASE WHEN ${STRICT_REFRESH_SLOT_TABLE}.admit_next_deferred THEN 'admit-next' ELSE ${STRICT_REFRESH_SLOT_TABLE}.phase END, due_at = CASE WHEN ${STRICT_REFRESH_SLOT_TABLE}.admit_next_deferred THEN EXCLUDED.updated_at ELSE ${STRICT_REFRESH_SLOT_TABLE}.due_at END, admit_next_deferred = FALSE,
+                phase = CASE WHEN (${STRICT_REFRESH_SLOT_TABLE}.admit_next_deferred OR ${STRICT_REFRESH_SLOT_TABLE}.pending_job IS NOT NULL) THEN 'admit-next' ELSE ${STRICT_REFRESH_SLOT_TABLE}.phase END, due_at = CASE WHEN (${STRICT_REFRESH_SLOT_TABLE}.admit_next_deferred OR ${STRICT_REFRESH_SLOT_TABLE}.pending_job IS NOT NULL) THEN EXCLUDED.updated_at ELSE ${STRICT_REFRESH_SLOT_TABLE}.due_at END, admit_next_deferred = FALSE,
                 last_terminal_pr = EXCLUDED.last_terminal_pr, last_terminal_head = EXCLUDED.last_terminal_head,
                 last_terminal_base = EXCLUDED.last_terminal_base, last_terminal_reason = EXCLUDED.last_terminal_reason,
                 last_terminal_at = EXCLUDED.last_terminal_at`,
@@ -968,7 +968,7 @@ export class PgStrictRefreshSlotStore implements StrictRefreshSlotStore {
         } else {
           await tx.unsafe(
             `UPDATE ${STRICT_REFRESH_SLOT_TABLE}
-              SET pr_number = NULL, head_sha = NULL, base_sha = NULL, admitted_at = NULL, updated_at = $4::timestamptz, laps = 0, pending_job = NULL, phase = CASE WHEN admit_next_deferred THEN 'admit-next' ELSE phase END, due_at = CASE WHEN admit_next_deferred THEN $4::timestamptz ELSE due_at END, admit_next_deferred = FALSE
+              SET pr_number = NULL, head_sha = NULL, base_sha = NULL, admitted_at = NULL, updated_at = $4::timestamptz, laps = 0, pending_job = NULL, phase = CASE WHEN (admit_next_deferred OR pending_job IS NOT NULL) THEN 'admit-next' ELSE phase END, due_at = CASE WHEN (admit_next_deferred OR pending_job IS NOT NULL) THEN $4::timestamptz ELSE due_at END, admit_next_deferred = FALSE
               WHERE owner = $1 AND repo = $2 AND base_branch = $3`,
             [owner, repo, baseBranch, nowIso]
           );

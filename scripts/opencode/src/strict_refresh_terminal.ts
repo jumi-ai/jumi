@@ -1,6 +1,7 @@
 import {
   drainGithubRetryDueOnTick,
   githubLiveStrictScanAvailable,
+  preserveStrictTickDeferral,
   type StrictRefreshPolicy,
   shouldEnqueueStrictRefreshOnPush,
 } from "./strict_refresh.ts";
@@ -716,7 +717,7 @@ export async function expireStrictRefreshSlotsOnTick(opts: {
       } catch {
         timeoutReviewLast = false;
       }
-      const { jobs, deferred: timeoutDeferred } = await shouldEnqueueStrictRefreshOnPush(
+      const timeoutResult = await shouldEnqueueStrictRefreshOnPush(
         {
           ref: `refs/heads/${slot.baseBranch}`,
           before: tip,
@@ -738,6 +739,8 @@ export async function expireStrictRefreshSlotsOnTick(opts: {
         opts.hasPendingFollowUp,
         timeoutReviewLast
       );
+      const { jobs, deferred: timeoutDeferred } = timeoutResult;
+      let queued: (typeof jobs)[number] | undefined;
       for (const partial of jobs) {
         const job: IssueJob = {
           ...partial,
@@ -754,9 +757,23 @@ export async function expireStrictRefreshSlotsOnTick(opts: {
           .clearPending(job.owner, job.repo, slot.baseBranch, job.prNumber ?? 0, job.headSha ?? "")
           .catch(() => undefined);
         enqueued += 1;
+        queued = partial;
         opts.log?.(`queued ${job.owner}/${job.repo}#${job.prNumber} delivery=${job.delivery} strict-refresh-timeout`);
       }
-      if (jobs.length === 0 && timeoutDeferred) {
+      const deferredJob = queued ?? jobs[0];
+      if (timeoutResult.deferFailure) {
+        await preserveStrictTickDeferral({
+          slots: opts.slots,
+          owner: slot.owner,
+          repo: slot.repo,
+          baseBranch: slot.baseBranch,
+          ...(deferredJob ? { job: deferredJob } : {}),
+          deferred: timeoutDeferred === true,
+          reason: timeoutResult.deferReason ?? "sibling deferral not recorded",
+          nowMs: now,
+          ...(opts.log ? { log: opts.log } : {}),
+        });
+      } else if (jobs.length === 0 && timeoutDeferred) {
         try {
           await opts.slots.deferAdmitNext(slot.owner, slot.repo, slot.baseBranch, now);
         } catch (err) {
