@@ -1,4 +1,5 @@
 import { createGithubAppJwt, GITHUB_API_URL } from "./github_auth.ts";
+import { type GithubComponent, githubRouteTemplate, recordGithubResponse } from "./github_metrics.ts";
 import { errorMessage } from "./util/error.ts";
 
 /**
@@ -132,6 +133,7 @@ export async function checkGithubAppSubscriptions(opts: {
   log?: (message: string) => void;
   /** Ceiling for the `GET /app` read. Defaults to GITHUB_APP_SUBSCRIPTIONS_TIMEOUT_MS. */
   timeoutMs?: number;
+  component?: GithubComponent;
 }): Promise<GithubAppSubscriptionStatus> {
   const log = opts.log ?? ((message: string) => console.log(message));
   const base = (opts.apiUrl ?? GITHUB_API_URL).replace(/\/+$/, "");
@@ -152,7 +154,8 @@ export async function checkGithubAppSubscriptions(opts: {
     timeout.catch(() => undefined);
     const { res, text } = await Promise.race([
       (async () => {
-        const res = await fetchImpl(`${base}/app`, {
+        const url = `${base}/app`;
+        const res = await fetchImpl(url, {
           method: "GET",
           headers: {
             Accept: "application/vnd.github+json",
@@ -161,6 +164,12 @@ export async function checkGithubAppSubscriptions(opts: {
             "User-Agent": "jumi",
           },
           signal: controller.signal,
+        });
+        recordGithubResponse({
+          component: opts.component ?? "unknown",
+          route: githubRouteTemplate(url),
+          method: "GET",
+          status: res.status,
         });
         const text = await res.text().catch(() => "");
         return { res, text };

@@ -39,6 +39,7 @@ import {
 import { memoryMergeDefaultClearShouldClear } from "./merge_default_clear.ts";
 import { type PiAttemptStamp, piAttemptStampFromRecord, piAttemptStampToRecord } from "./pi_attempt.ts";
 import { PI_CONFLICT_BASE_MOVED_PREFIX } from "./pi_conflict_retry.ts";
+import { PI_FOLLOWUP_ABORT_RECOVERY_SCHEMA_SQL } from "./pi_followup_abort_store.ts";
 import { parseSkipWhy } from "./pr_decision.ts";
 import {
   MemoryProvenanceStore,
@@ -104,8 +105,8 @@ import {
 import { transferStrictSlotOnEnqueue } from "./strict_refresh_obligation.ts";
 import {
   MemoryStrictRefreshSlotStore,
+  migrateStrictRefreshSlots,
   PgStrictRefreshSlotStore,
-  STRICT_REFRESH_SLOTS_SCHEMA_SQL,
   type StrictRefreshSlotStore,
 } from "./strict_refresh_queue.ts";
 import { deleteReviewStuckLatch } from "./stuck.ts";
@@ -604,8 +605,6 @@ export interface ReviewJobStore {
    * Backs the read-only board MCP `issue_history` tool. Capped at 50 rows.
    */
   listRowsForNumber(owner: string, repo: string, number: number, limit?: number): Promise<ReviewJobRecord[]>;
-  /** Failed Pi follow-up abort candidates for the abort-retry tick. Ledger scan, no forge calls. */
-  listFollowupAbortCandidates(limit?: number): Promise<ReviewJobRecord[]>;
   /** Queued `ci-wait-pending` review rows for the router probe; bounded ledger scan, no forge calls. */
   listQueuedCiWaitPending(limit?: number): Promise<QueuedCiWaitPendingRow[]>;
   /** Compare-and-swap write on the exact still-queued review row marker; never creates or supersedes rows. */
@@ -2998,24 +2997,6 @@ export class MemoryReviewJobStore implements ReviewJobStore {
     });
   }
 
-  // Ledger scan for the abort-retry tick (belongs here: only the ledger sees every failed row).
-  listFollowupAbortCandidates(limit = 50): Promise<ReviewJobRecord[]> {
-    return this.locked(() => {
-      const cap = Number.isFinite(limit) && limit > 0 ? Math.min(Math.floor(limit), 50) : 50;
-      return this.rows
-        .filter(
-          (row) =>
-            row.kind === "follow-up" &&
-            row.state === "failed" &&
-            typeof row.error === "string" &&
-            /The operation was aborted/i.test(row.error)
-        )
-        .sort((a, b) => a.id - b.id)
-        .slice(0, cap)
-        .map((row) => ({ ...row }));
-    });
-  }
-
   listQueuedCiWaitPending(limit = 200): Promise<QueuedCiWaitPendingRow[]> {
     return this.locked(() => listQueuedCiWaitPendingMemory(this.rows, limit));
   }
@@ -4872,17 +4853,8 @@ export class PgReviewJobStore implements ReviewJobStore {
         await tx.unsafe(`ALTER TABLE runner_cooldowns ADD COLUMN IF NOT EXISTS fingerprint TEXT`);
         await tx.unsafe(ISSUE_HANDOFFS_SCHEMA_SQL);
         await tx.unsafe(REVIEW_HANDOVER_PENDING_SCHEMA_SQL);
-        await tx.unsafe(STRICT_REFRESH_SLOTS_SCHEMA_SQL);
-        await tx.unsafe(`ALTER TABLE strict_refresh_slots ADD COLUMN IF NOT EXISTS laps INTEGER NOT NULL DEFAULT 0`);
-        await tx.unsafe(`ALTER TABLE strict_refresh_slots ADD COLUMN IF NOT EXISTS pending_job JSONB`);
-        await tx.unsafe(
-          `ALTER TABLE strict_refresh_slots ADD COLUMN IF NOT EXISTS generation BIGINT NOT NULL DEFAULT 1`
-        );
-        await tx.unsafe(`ALTER TABLE strict_refresh_slots ADD COLUMN IF NOT EXISTS phase TEXT NOT NULL DEFAULT 'held'`);
-        await tx.unsafe(`ALTER TABLE strict_refresh_slots ADD COLUMN IF NOT EXISTS due_at TIMESTAMPTZ`);
-        await tx.unsafe(`ALTER TABLE strict_refresh_slots ADD COLUMN IF NOT EXISTS retry_marker TEXT`);
-        await tx.unsafe(`ALTER TABLE strict_refresh_slots ADD COLUMN IF NOT EXISTS last_error TEXT`);
-        await tx.unsafe(`CREATE SEQUENCE IF NOT EXISTS strict_refresh_generation_seq`);
+        await migrateStrictRefreshSlots(tx);
+        await tx.unsafe(PI_FOLLOWUP_ABORT_RECOVERY_SCHEMA_SQL);
         await tx.unsafe(FOLLOW_UP_WAKE_CAUSES_SCHEMA_SQL);
         await tx.unsafe(AUTOMERGE_RECONCILE_SCHEMA_SQL);
         await tx.unsafe(PUSH_CONFIRM_SCHEMA_SQL);
@@ -6301,18 +6273,6 @@ export class PgReviewJobStore implements ReviewJobStore {
       await this.sql.unsafe(
         `SELECT * FROM review_jobs WHERE owner = $1 AND repo = $2 AND (pr_number = $3 OR issue_number = $3) ORDER BY id DESC LIMIT $4`,
         [owner, repo, number, cap]
-      )
-    );
-    return rows.map(mapRow);
-  }
-
-  // Ledger scan for the abort-retry tick (belongs here: only the ledger sees every failed row).
-  async listFollowupAbortCandidates(limit = 50): Promise<ReviewJobRecord[]> {
-    const cap = Number.isFinite(limit) && limit > 0 ? Math.min(Math.floor(limit), 50) : 50;
-    const rows = asRows<ReviewJobRow>(
-      await this.sql.unsafe(
-        `SELECT * FROM review_jobs WHERE kind = 'follow-up' AND state = 'failed' AND error ILIKE '%The operation was aborted%' ORDER BY id ASC LIMIT $1`,
-        [cap]
       )
     );
     return rows.map(mapRow);

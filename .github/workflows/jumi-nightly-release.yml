@@ -231,6 +231,8 @@ jobs:
             echo "OPENCODE_API_KEY is not set: refusing the OpenCode Go request (provider auth failure)" >&2
             exit 1
           fi
+          # Workers keep the 120000 ms deadline; review trials get 300000 ms
+          # (five minutes) so a full Flash review can finish before expiry.
           WORKER_EXIT=0
           docker run --rm \
             -v "${NIGHTLY_DIR}:/nightly" \
@@ -250,7 +252,7 @@ jobs:
             -e JUMI_PI_ALLOWED_ROUTES \
             -e OPENCODE_API_KEY \
             "${REVIEWER_IMAGE}@${{ steps.gate.outputs.reviewer-digest }}" \
-            sh -c 'cd /app/scripts/opencode && bun src/review_eval.ts --out /nightly/review --harness pi --pi-route pi-go-flash --trials 3 --timeout-ms 120000 --budget-usd "$0" --spend-file "$1"' \
+            sh -c 'cd /app/scripts/opencode && bun src/review_eval.ts --out /nightly/review --harness pi --pi-route pi-go-flash --trials 3 --timeout-ms 300000 --budget-usd "$0" --spend-file "$1"' \
             "${BUDGET}" "${SPEND_FILE}" || REVIEW_EXIT=$?
           echo "review-exit=${REVIEW_EXIT}" >> "$GITHUB_OUTPUT"
           bun src/nightly_release.ts normalize \
