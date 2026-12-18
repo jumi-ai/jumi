@@ -43,7 +43,6 @@ import {
   tipTracksAttachments,
   tipTracksEngineScratch,
 } from "./engine_scratch.ts";
-import { isVisibilityWaitMarker } from "./github_visibility.ts";
 import { decideInfraRetry } from "./infra.ts";
 import { buildPiAttemptStamp, type PiAttemptRole, type PiAttemptStamp } from "./pi_attempt.ts";
 import { maybeQueuePiBodyOnlyReview } from "./pi_body_only_review.ts";
@@ -534,8 +533,6 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
   const persistPi = async (result: PersistReviewResult): Promise<void> => {
     await persist({ ...result, harnessMode: "pi" });
   };
-  const visibilityDeferred =
-    opts.forgeKind === "github" && opts.deferGithubVisibility !== false && isVisibilityWaitMarker(opts.prevError);
   const piReviewRoutingEnabled = opts.deployment.writerReviewRouting === true;
   const names = piReviewRoutingEnabled
     ? piEligibleRoutesForJob(opts.deployment, opts.repoAllowed)
@@ -549,7 +546,7 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
     await persistPi({ kind: "skip", reason: early });
     return { status: "skipped", reason: early };
   }
-  if (!visibilityDeferred && !(await pullAuthorCanPush(opts.api, opts.owner, opts.repo, pr))) {
+  if (preparedPr.revalidated !== true && !(await pullAuthorCanPush(opts.api, opts.owner, opts.repo, pr))) {
     log(`${opts.owner}/${opts.repo}#${opts.prNumber} skipped: ${PR_AUTHOR_CANNOT_PUSH}`);
     await persistPi({ kind: "skip", reason: PR_AUTHOR_CANNOT_PUSH });
     return { status: "skipped", reason: PR_AUTHOR_CANNOT_PUSH };

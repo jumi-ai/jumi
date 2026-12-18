@@ -8,7 +8,7 @@
 
 import { extractWorkingIssueNumber, isInScopeJumiPR, isJumiPrIdentity, isWipOrDraft } from "./gitea_issues.ts";
 import { isGithubRateLimitError, isGithubRateLimitWaitError } from "./github_rate_limit.ts";
-import { hasWriteAccessFromPermission, PR_AUTHOR_CANNOT_PUSH } from "./permissions.ts";
+import { PR_AUTHOR_CANNOT_PUSH, pullAuthorPushAccess } from "./permissions.ts";
 import { errorMessage } from "./util/error.ts";
 
 export interface DuePullPolicy {
@@ -70,28 +70,10 @@ async function classifyReviewHead(
   owner: string,
   repo: string
 ): Promise<DuePullEligibility> {
-  const head = isRecord(pr.head) ? pr.head : undefined;
-  const headRepo = head && isRecord(head.repo) ? head.repo : undefined;
-  const headRepoName = headRepo && typeof headRepo.full_name === "string" ? headRepo.full_name.trim() : "";
-  const sameRepo = headRepoName.toLowerCase() === `${owner}/${repo}`.toLowerCase();
-  if (sameRepo) return { status: "eligible", pr };
-  const user = isRecord(pr.user) ? pr.user : undefined;
-  const login = user && typeof user.login === "string" ? user.login.trim() : "";
-  const getPermission = api.getCollaboratorPermission;
-  if (typeof getPermission !== "function" || !login) {
-    return { status: "retain", reason: "PR author permission unavailable" };
-  }
-  let permission: { permission: string; role_name?: string } | undefined;
-  try {
-    permission = await getPermission.call(api, owner, repo, login);
-  } catch (err) {
-    if (isRateLimit(err)) throw err;
-    return { status: "retain", reason: `author permission read failed: ${errorMessage(err)}` };
-  }
-  if (!hasWriteAccessFromPermission(permission)) {
-    return { status: "retire", reason: PR_AUTHOR_CANNOT_PUSH };
-  }
-  return { status: "eligible", pr };
+  const access = await pullAuthorPushAccess(api, owner, repo, pr as never);
+  if (access === "yes") return { status: "eligible", pr };
+  if (access === "no") return { status: "retire", reason: PR_AUTHOR_CANNOT_PUSH };
+  return { status: "retain", reason: "PR author permission unavailable" };
 }
 
 async function classifyFollowUp(

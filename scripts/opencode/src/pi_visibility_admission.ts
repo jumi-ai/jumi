@@ -235,7 +235,8 @@ function visibilityDeniedStamp(
   }
 }
 
-export type VisibilityEarlyOutcome = { status: "continue"; pr: Pull } | { status: "skipped"; reason: string };
+export type VisibilityEarlyOutcome =
+  { status: "continue"; pr: Pull; revalidated?: boolean } | { status: "skipped"; reason: string };
 
 export type VisibilityPrEarlyOutcome = { status: "continue"; pr?: Pull } | { status: "skipped"; reason: string };
 
@@ -319,7 +320,7 @@ export async function prepareReviewPrVisibility(
     policy: { botUsername: "" },
     isCancelRequested: job.isCancelRequested,
   });
-  return settleDueRevalidation(revalidation, {
+  const outcome = await settleDueRevalidation(revalidation, {
     prevError: job.prevError,
     nowMs: nowMsOf(job.seams),
     owner: job.owner,
@@ -329,6 +330,7 @@ export async function prepareReviewPrVisibility(
     persistSkip: (reason) => persistVisibilityResult(persist, { kind: "skip", reason }),
     persistExhausted: (reason) => persistDeniedWithRoute(persist, reason, names[0], job, "review"),
   });
+  return outcome.status === "continue" ? { ...outcome, revalidated: true } : outcome;
 }
 
 export async function prepareFollowUpPrVisibility(
