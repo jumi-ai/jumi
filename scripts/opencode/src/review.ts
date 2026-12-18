@@ -2030,7 +2030,17 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
   const holdDeployOn = opts.automergeEnabled ?? true;
   let holdOptedIn = false;
   let holdForcedByLabel = false;
-  if (holdSuggestionCount > 0 && holdDeployOn && settingsForHold) {
+  // Saved-outcome replay (recovery, and Pi one-shot publishing the outcome
+  // it just persisted): the saved posted-status snapshot is authoritative,
+  // so label admission and the one-hold latch are not re-read live here. A
+  // transient forge failure on a second read could otherwise consume the
+  // latch and post a status the saved outcome does not expect; the
+  // saved-status override below applies the snapshot and consumes the
+  // latch only when the saved outcome is the pending hold.
+  const savedPostedStatus =
+    opts.savedOutcome !== undefined &&
+    (opts.savedOutcome.postedState !== undefined || opts.savedOutcome.postedDescription !== undefined);
+  if (holdSuggestionCount > 0 && holdDeployOn && settingsForHold && !savedPostedStatus) {
     try {
       const optIn = await resolveSuggestionHoldOptIn({
         api: forgeApi,
@@ -2061,7 +2071,7 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
   let suggestionHoldLatch: "absent" | "unconsumed" | "consumed" | "unavailable" = opts.skipLatches
     ? "consumed"
     : "absent";
-  if (holdEnabled && opts.skipLatches) {
+  if (holdEnabled && opts.skipLatches && !savedPostedStatus) {
     try {
       const hold = await readSuggestionHold(opts.skipLatches, latchKey);
       suggestionHoldLatch = hold.consumed ? "consumed" : "unconsumed";

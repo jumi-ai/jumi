@@ -109,12 +109,19 @@ async function listPendingHandovers(store: ReviewJobStore, limit = 100): Promise
  * under changed deployment or owner/repository policy. Shared by
  * `handoverFollowUp` and `resumePendingHandoffs`. Without a saved outcome
  * the deployment fallback is only a baseline and the live union still
- * applies (`authoritative: false`).
+ * applies (`authoritative: false`). GitHub keeps the live union exactly
+ * as before jumi#1382, so a saved outcome is never authoritative there
+ * (Pi one-shot no longer saves one for GitHub rows; this also covers any
+ * row persisted before that gate).
  */
 export function savedEffectiveBlockingQuestionAuthors(
   row: { recoveryOutcome?: unknown } | null | undefined,
-  fallback: readonly string[] | undefined
+  fallback: readonly string[] | undefined,
+  forgeKind?: string | null
 ): { blockingQuestionAuthors: readonly string[] | undefined; authoritative: boolean } {
+  if ((forgeKind ?? "gitea").trim().toLowerCase() === "github") {
+    return { blockingQuestionAuthors: fallback, authoritative: false };
+  }
   const saved = parsePublishedReviewOutcome(row?.recoveryOutcome);
   if (!saved) return { blockingQuestionAuthors: fallback, authoritative: false };
   return { blockingQuestionAuthors: saved.blockingQuestionAuthors, authoritative: true };
@@ -169,7 +176,7 @@ export async function resumePendingHandoffs(
         continue;
       }
       const published = { status: pending.publishedStatus } as ReviewResult;
-      const savedAuthors = savedEffectiveBlockingQuestionAuthors(row, config.blockingQuestionAuthors);
+      const savedAuthors = savedEffectiveBlockingQuestionAuthors(row, config.blockingQuestionAuthors, config.forge);
       const result = await enqueueFollowUpFromReview({
         store,
         api,

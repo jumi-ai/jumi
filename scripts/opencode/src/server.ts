@@ -1227,7 +1227,11 @@ async function handoverFollowUp(
 ): Promise<void> {
   try {
     const current = await store.get(row.id);
-    const savedAuthors = savedEffectiveBlockingQuestionAuthors(current ?? row, config.blockingQuestionAuthors);
+    const savedAuthors = savedEffectiveBlockingQuestionAuthors(
+      current ?? row,
+      config.blockingQuestionAuthors,
+      config.forge
+    );
     const result = await enqueueFollowUpFromReview({
       store,
       api,

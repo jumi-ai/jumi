@@ -10,6 +10,7 @@ import type { Check, Comment, PullFile, PullReview, ReviewApi } from "../src/por
 import { parseRepoSettingsText } from "../src/repo_settings.ts";
 import { derivePublishedReviewOutcome } from "../src/review_effective.ts";
 import { MemoryReviewJobStore } from "../src/review_jobs.ts";
+import { MemorySkipLatchStore } from "../src/skip_latches.ts";
 import { readSuggestionHold } from "../src/suggestion_hold.ts";
 import { makeReviewApi } from "./fakes/forge.ts";
 import { makeBranch, makeComment, makeConfig, makeFile, makeJob, makePR, makeUser } from "./fixtures.ts";
@@ -62,6 +63,7 @@ function policyForge(
     getPR?: () => Promise<ReturnType<typeof makePR>>;
     files?: PullFile[];
     prNumber?: number;
+    listIssueTimeline?: NonNullable<ReviewApi["listIssueTimeline"]>;
   } = {}
 ): ReviewApi {
   let commentId = 100;
@@ -90,6 +92,7 @@ function policyForge(
             state: "open",
             merged: false,
           }),
+    ...(opts.listIssueTimeline ? { listIssueTimeline: opts.listIssueTimeline } : {}),
     getPRFiles: async () => opts.files ?? [makeFile({ filename: "src/demo.ts" })],
     listPullReviews: async () => state.reviews,
     listIssueComments: async () => state.comments,
@@ -156,6 +159,111 @@ async function seedRow(
   const row = await store.get(leased.id);
   if (!row) throw new Error("row missing");
   return row;
+}
+
+interface OneShotSaved {
+  kind: string;
+  recoveryOutcome?: { state?: string; statusDescription?: string; postedState?: string };
+}
+
+async function runOneShotReview(opts: {
+  severity: string;
+  title: string;
+  repoYaml?: string;
+  forgeKind?: "gitea" | "github";
+  prLabels?: Array<{ name: string }>;
+  skipLatches?: MemorySkipLatchStore;
+  timelineUnreadableBeforeVerdict?: boolean;
+}): Promise<{
+  result: Awaited<ReturnType<typeof runPiReviewJob>>;
+  saved: OneShotSaved[];
+  state: ForgeEffects;
+  sessions: number;
+}> {
+  const workdir = await mkdtemp(join(tmpdir(), "jumi-pi-outcome-policy-"));
+  const catalog: PiProfileCatalog = {
+    "route-a": {
+      provider: "alpha",
+      model: "m1",
+      endpoint: "https://opencode.ai/zen/v1",
+      fundingPool: "pool-a",
+      payer: "payer-a",
+      credentialRef: "env:FICTIONAL_A",
+      scopes: ["public", "private"],
+    },
+  };
+  try {
+    return await withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" }, async () => {
+      await mkdir(join(workdir, "src"), { recursive: true });
+      await writeFile(join(workdir, "src", "demo.ts"), "old\n");
+      const state = effects();
+      const api = policyForge(state, {
+        prNumber: 7,
+        ...(opts.repoYaml !== undefined ? { repoYaml: opts.repoYaml } : {}),
+        getPR: async () =>
+          makePR({
+            number: 7,
+            head: makeBranch({ sha: HEAD }),
+            user: makeUser({ login: "alice" }),
+            state: "open",
+            merged: false,
+            ...(opts.prLabels ? { labels: opts.prLabels } : {}),
+          }),
+        ...(opts.timelineUnreadableBeforeVerdict
+          ? {
+              listIssueTimeline: async () => {
+                if (state.reviews.length === 0) throw new Error("timeline unreadable");
+                return [{ event: "labeled", label: { name: "automerge" }, actor: { login: "alice" } }];
+              },
+            }
+          : {}),
+      });
+      const saved: OneShotSaved[] = [];
+      let sessions = 0;
+      const seams: PiJobSeams = {
+        sandboxAvailable: true,
+        workdirForReview: workdir,
+        sessionDepsFor: async () => {
+          sessions += 1;
+          const { runtime, model } = await makeLoopback(`jumi-pi-policy-${nextReq++}`, [
+            {
+              tool: "jumi_add_finding",
+              args: { path: "src/demo.ts", line: 1, severity: opts.severity, title: opts.title, body: "explain" },
+            },
+            { tool: "jumi_set_verdict", args: { state: "success" } },
+          ]);
+          return { modelRuntime: runtime, model, allowedFetchHosts: ["127.0.0.1"] };
+        },
+      };
+      const result = await runPiReviewJob({
+        owner: OWNER,
+        repo: REPO,
+        prNumber: 7,
+        headSha: HEAD,
+        ...(opts.forgeKind ? { forgeKind: opts.forgeKind } : {}),
+        ...(opts.skipLatches ? { skipLatches: opts.skipLatches } : {}),
+        config: {
+          workdir,
+          home: workdir,
+          giteaUrl: "https://gitea.example",
+          giteaToken: "fictional-token",
+          botUsername: BOT,
+          blockingQuestionAuthors: [],
+          trustedSenderLogins: [],
+          automergeRepos: [],
+        },
+        api,
+        deployment: { mode: "pi", catalog, allowlist: ["route-a"] },
+        persist: async (savedResult) => {
+          saved.push(savedResult as never);
+        },
+        seams,
+      });
+      return { result, saved, state, sessions };
+    });
+  } finally {
+    await rm(workdir, { recursive: true, force: true });
+  }
 }
 
 function statusesOf(state: ForgeEffects): Array<{ state?: string; description?: string }> {
@@ -260,6 +368,42 @@ describe("Pi review policy recovery (jumi#1382)", () => {
     } finally {
       await rm(workdir, { recursive: true, force: true });
     }
+  });
+
+  test("one-shot publication replays the saved suggestion-hold snapshot instead of re-reading label admission", async () => {
+    const latches = new MemorySkipLatchStore();
+    // The timeline is unreadable while the outcome snapshot is taken (before
+    // the verdict POST) and readable afterwards: a live publisher re-read
+    // would admit the `automerge` label, consume the one-hold latch and post
+    // `pending`, disagreeing with the saved plain-success outcome.
+    const { result, saved, state } = await runOneShotReview({
+      severity: "suggestion",
+      title: "extract helper",
+      repoYaml: "automerge: false\n",
+      prLabels: [{ name: "automerge" }],
+      skipLatches: latches,
+      timelineUnreadableBeforeVerdict: true,
+    });
+    expect(result.status).toBe("posted");
+    expect(saved).toHaveLength(1);
+    expect(saved[0]?.recoveryOutcome?.postedState).toBe("success");
+    expect(saved[0]?.recoveryOutcome?.statusDescription).toBe("1 suggestion");
+    expect(statusesOf(state).at(-1)).toEqual({ state: "success", description: "1 suggestion" });
+    const hold = await readSuggestionHold(latches, { owner: OWNER, repo: REPO, issueNumber: 7 });
+    expect(hold.consumed).toBeUndefined();
+  });
+
+  test("GitHub Pi one-shot saves no recovery outcome and publishes the live policy", async () => {
+    const { result, saved, state } = await runOneShotReview({
+      severity: "question",
+      title: "why?",
+      repoYaml: "blocking_question_authors:\n  - alice\n",
+      forgeKind: "github",
+    });
+    expect(result.status).toBe("posted");
+    expect(saved).toHaveLength(1);
+    expect(saved[0]?.recoveryOutcome).toBeUndefined();
+    expect(statusesOf(state).at(-1)).toEqual({ state: "failure", description: "1 open question" });
   });
 
   test("blocking questions honor deployment, owner and repo author lists and the unlisted control", async () => {
