@@ -127,3 +127,43 @@ export function assertPiShutdownReleaseSettled(outcome: PiShutdownReleaseOutcome
     throw new Error(`pi shutdown release not confirmed for ${jobKey}: ledger unreadable`);
   }
 }
+
+/**
+ * Restore a consumed `pi-final-retry` marker from spent to pending for a
+ * shutdown release, rereading after each attempt (jumi#1289, #1386). Retries
+ * once while the row is still leased to us without a result and holds
+ * `spentMarker`; returns true when pending is confirmed or the row moved / has
+ * a result (the release fence decides), false when still spent/unreadable.
+ */
+export async function restoreFinalRetryMarkerForShutdown(opts: {
+  store: ReviewJobStore;
+  id: number;
+  jobKey: string;
+  leasedBy: string;
+  spentMarker: string;
+  pendingMarker: string;
+  logger: (message: string) => void;
+}): Promise<boolean> {
+  const { store, id, jobKey, leasedBy, spentMarker, pendingMarker, logger } = opts;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const restored = await store.restoreFinalRetryMarker(id, leasedBy, spentMarker, pendingMarker);
+      if (!restored) logger(`final-retry pending restore refused ${jobKey}`);
+    } catch (restoreErr) {
+      logger(`final-retry pending restore failed ${jobKey}: ${errorMessage(restoreErr)}`);
+    }
+    let reread: ReviewJobRecord | undefined;
+    try {
+      reread = await store.get(id);
+    } catch (readErr) {
+      logger(`final-retry pending restore reread failed ${jobKey}: ${errorMessage(readErr)}`);
+      return false;
+    }
+    if (!reread || reread.state !== "leased" || reread.leasedBy !== leasedBy) return true;
+    if (reread.resultMarkdown || reread.resultReason) return true;
+    if (reread.error === pendingMarker) return true;
+    if (reread.error !== spentMarker) return false;
+  }
+  logger(`final-retry pending restore unconfirmed ${jobKey}`);
+  return false;
+}

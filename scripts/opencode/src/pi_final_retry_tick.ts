@@ -16,7 +16,7 @@ import {
   tryParkFinalRetryRow,
 } from "./pi_final_retry.ts";
 import { isPiReviewTimeoutReason } from "./pi_profiles.ts";
-import { isPiShutdownInterrupted } from "./pi_shutdown_contract.ts";
+import { isPiShutdownInterrupted, restoreFinalRetryMarkerForShutdown } from "./pi_shutdown_contract.ts";
 import type { ReviewApi } from "./ports.ts";
 import type { ReviewResult } from "./review.ts";
 import { clearPendingHandover } from "./review_handover_pending.ts";
@@ -451,16 +451,20 @@ export async function handleDueFinalRetryRow(deps: DueFinalRetryDeps): Promise<b
         return true;
       }
       // The pending marker was consumed to spent before inference: restore it
-      // so the shutdown release queues a row that reruns the final attempt
-      // instead of settling it failed without spending the reserved try.
+      // and confirm the reread so the shutdown release queues a row that
+      // reruns the final attempt instead of releasing a spent row.
       if (!latestRow.resultMarkdown && !latestRow.resultReason) {
         const pendingMarker = encodePiFinalRetryMarker({ ...parsedFinal, phase: "pending" });
-        try {
-          const restored = await store.restoreFinalRetryMarker(row.id, leasedBy, spentMarker, pendingMarker);
-          if (!restored) logger(`final-retry pending restore refused ${row.jobKey}`);
-        } catch (restoreErr) {
-          logger(`final-retry pending restore failed ${row.jobKey}: ${errorMessage(restoreErr)}`);
-        }
+        const restoreConfirmed = await restoreFinalRetryMarkerForShutdown({
+          store,
+          id: row.id,
+          jobKey: row.jobKey,
+          leasedBy,
+          spentMarker,
+          pendingMarker,
+          logger,
+        });
+        if (!restoreConfirmed) return true;
       }
       // Rethrow to the tick's one-shot shutdown contract: no abort result, no
       // failure publication, one fenced release (or nonzero for reclaim).

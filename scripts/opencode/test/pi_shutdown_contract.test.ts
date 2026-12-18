@@ -527,6 +527,113 @@ test("final-retry review SIGTERM restores the pending marker and reruns without 
   });
 }, 30_000);
 
+async function seedDueFinalRetryReview(store: MemoryReviewJobStore) {
+  const nowMs = Date.now();
+  const pending = {
+    phase: "pending" as const,
+    count: 8,
+    firstFailAt: nowMs - 10 * 60 * 1000,
+    dueAt: nowMs - 1_000,
+    latestAt: nowMs + 30 * 60 * 1000,
+    status: 503,
+    cause: "provider HTTP 503",
+  };
+  await store.enqueue(makeJob({ headSha: SHUTDOWN_HEAD, prNumber: 7, delivery: "final-retry-1" }));
+  const seed = await store.lease("seed", 60_000, new Date(nowMs - 60_000));
+  expect(seed?.id).toBe(1);
+  expect(
+    await store.requeueInfra(1, "seed", 0, encodePiFinalRetryMarker(pending), new Date(nowMs - 1_000), null, undefined)
+  ).toBe(true);
+  return pending;
+}
+
+test("final-retry review SIGTERM retries once and releases pending after a transient restore failure", async () => {
+  await withShutdownReviewWorkspace(async (home, work, checkout) => {
+    const store = new MemoryReviewJobStore();
+    const pending = await seedDueFinalRetryReview(store);
+    const originalRestore = store.restoreFinalRetryMarker.bind(store);
+    let restoreCalls = 0;
+    store.restoreFinalRetryMarker = async (id, leasedBy, fromMarker, toMarker) => {
+      restoreCalls++;
+      if (restoreCalls === 1) throw new Error("transient pooler drop");
+      return originalRestore(id, leasedBy, fromMarker, toMarker);
+    };
+    const api = githubReviewApi();
+    const controller = new AbortController();
+    const started = Promise.withResolvers<void>();
+    const seams: PiJobSeams = {
+      sessionDepsFor: async () => {
+        const { runtime, model } = await makeAbortLoopback(() => started.resolve(), {
+          abortText: "Request was aborted",
+        });
+        return { modelRuntime: runtime, model, allowedFetchHosts: [] };
+      },
+      workdirForReview: checkout,
+      sandboxAvailable: true,
+    };
+    const run = runGithubPiReview({ store, home, work, api, seams, abortSignal: controller.signal });
+    await started.promise;
+    controller.abort();
+    const result = await run;
+    expect(result.exitCode).toBe(0);
+    expect(restoreCalls).toBe(2);
+    const row = await store.get(1);
+    expect(row?.state).toBe("queued");
+    expect(row?.resultMarkdown).toBeNull();
+    expect(row?.resultReason).toBeNull();
+    expect(parsePiFinalRetryMarker(row?.error)).toEqual(pending);
+    expect(parsePiFinalRetryMarker(row?.error)?.phase).toBe("pending");
+    expect(api.callsTo("createPullReview")).toEqual([]);
+    expect(failureStatusCalls(api)).toEqual([]);
+    expect(await store.getJobReclaimTotals()).toContainEqual({
+      kind: "review",
+      reason: "shutdown_released",
+      count: 1,
+      leasedSeconds: expect.any(Number),
+    });
+  });
+}, 30_000);
+
+test("final-retry review SIGTERM exits nonzero without releasing when the pending restore stays unconfirmed", async () => {
+  await withShutdownReviewWorkspace(async (home, work, checkout) => {
+    const store = new MemoryReviewJobStore();
+    await seedDueFinalRetryReview(store);
+    let restoreCalls = 0;
+    store.restoreFinalRetryMarker = async () => {
+      restoreCalls++;
+      throw new Error("postgres unavailable");
+    };
+    const api = githubReviewApi();
+    const controller = new AbortController();
+    const started = Promise.withResolvers<void>();
+    const seams: PiJobSeams = {
+      sessionDepsFor: async () => {
+        const { runtime, model } = await makeAbortLoopback(() => started.resolve(), {
+          abortText: "Request was aborted",
+        });
+        return { modelRuntime: runtime, model, allowedFetchHosts: [] };
+      },
+      workdirForReview: checkout,
+      sandboxAvailable: true,
+    };
+    const run = runGithubPiReview({ store, home, work, api, seams, abortSignal: controller.signal });
+    await started.promise;
+    controller.abort();
+    const result = await run;
+    expect(result.exitCode).toBe(1);
+    expect(restoreCalls).toBe(2);
+    const row = await store.get(1);
+    expect(row?.state).toBe("leased");
+    expect(row?.leasedBy).toBe("probe");
+    expect(row?.resultMarkdown).toBeNull();
+    expect(row?.resultReason).toBeNull();
+    expect(parsePiFinalRetryMarker(row?.error)?.phase).toBe("spent");
+    expect(api.callsTo("createPullReview")).toEqual([]);
+    expect(failureStatusCalls(api)).toEqual([]);
+    expect(await store.getJobReclaimTotals()).toEqual([]);
+  });
+}, 30_000);
+
 test("cancellation requested mid-prompt refuses shutdown release and settles cancelled on reclaim", async () => {
   await withShutdownReviewWorkspace(async (home, work, checkout) => {
     const store = new MemoryReviewJobStore();
