@@ -303,6 +303,14 @@ export interface Forge extends AttachmentSupport {
   getRepo(owner: string, repo: string): Promise<Repo>;
   getPR(owner: string, repo: string, index: number): Promise<Pull>;
   listOpenPulls(owner: string, repo: string): Promise<Pull[]>;
+  /**
+   * Pull requests in one state (`open`/`closed`/`all`), fully paged.
+   * Optional: only forges that can prove a complete history implement it;
+   * callers that need absence proof must treat a missing method or a thrown
+   * (incomplete) read as unknown, never as empty. GitHub implements it;
+   * Gitea callers do not use it yet.
+   */
+  listPulls?(owner: string, repo: string, opts?: { state?: "open" | "closed" | "all" }): Promise<Pull[]>;
   /** Best-effort pickup marker for takeovers (Gitea assignee). Missing is not an error for callers. */
   addIssueAssignees?(owner: string, repo: string, index: number, assignees: string[]): Promise<unknown>;
   addIssueLabel?(owner: string, repo: string, index: number, label: string): Promise<unknown>;

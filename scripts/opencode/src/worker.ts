@@ -1186,6 +1186,22 @@ export async function processWorkerTick(
               },
               ledger: store,
               skipLatches: shared.skipLatches,
+              firstPrPublications: store.firstPrPublications,
+              generation: payloadGenerationOf(row.payload),
+              pickupLabel: repoPickup,
+              revalidateLease: async () => {
+                try {
+                  const fresh = await store.get(row.id);
+                  return (
+                    fresh?.state === "leased" &&
+                    fresh.leasedBy === leasedBy &&
+                    fresh.cancelRequested !== true &&
+                    payloadGenerationOf(fresh.payload) === payloadGenerationOf(row.payload)
+                  );
+                } catch {
+                  return false;
+                }
+              },
               ...(extras.piSeams ? { seams: piSeamsWithClock(extras.piSeams, extras.now) } : {}),
               reviewQueue: store,
             });

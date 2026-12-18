@@ -1,0 +1,1142 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createAssistantMessageEventStream, createProvider } from "@earendil-works/pi-ai";
+import { ModelRuntime } from "@earendil-works/pi-coding-agent";
+import { JUMI_REVIEW_CONTEXT } from "../src/ci.ts";
+import { makeIssueApi } from "../src/forge_fake.ts";
+import { encodeGithubRateLimitMarker } from "../src/github_rate_limit.ts";
+import {
+  type PiFirstPrContext,
+  piFirstPrTaskFingerprint,
+  resumePiFirstPrPublication,
+} from "../src/pi_first_pr_recovery.ts";
+import { MemoryPiFirstPrPublicationStore, type PiFirstPrRecord } from "../src/pi_first_pr_store.ts";
+import type { PiJobSeams } from "../src/pi_jobs.ts";
+import { PI_GO_MODEL_ID, PI_GO_PROVIDER_ID } from "../src/pi_opencode_go.ts";
+import type { PiProfileCatalog } from "../src/pi_profiles.ts";
+import type { IssueApi } from "../src/ports.ts";
+import { MemoryProvenanceStore } from "../src/provenance.ts";
+import { MemoryReviewJobStore } from "../src/review_jobs.ts";
+import { processWorkerTick } from "../src/worker.ts";
+import { makeIssueJob, makeWorkerConfig } from "./fixtures.ts";
+import { withEnv } from "./harness/env.ts";
+import { withTempDirs } from "./harness/temp.ts";
+
+const GO_ENDPOINT = "https://opencode.ai/zen/go/v1";
+const BRANCH = "jumi/issue-12-fix-the-thing";
+const SHA_A = "a".repeat(40);
+
+function goCatalog(): PiProfileCatalog {
+  return {
+    "pi-go-spark": {
+      provider: PI_GO_PROVIDER_ID,
+      model: PI_GO_MODEL_ID,
+      effort: "high",
+      endpoint: GO_ENDPOINT,
+      fundingPool: "go-pool",
+      payer: "go-subscription",
+      credentialRef: "env:EXAMPLE_GO_KEY",
+      scopes: ["public"],
+      sku: "contributor",
+    },
+  };
+}
+
+function piDeployment() {
+  return { mode: "pi" as const, catalog: goCatalog(), allowlist: ["pi-go-spark"] };
+}
+
+type ScriptStep = { tool: string; args: Record<string, unknown> } | { text: string };
+
+async function makeLoopback(steps: ScriptStep[]) {
+  const queue = [...steps];
+  const api = {
+    streamSimple(model: never, _context: never) {
+      const stream = createAssistantMessageEventStream();
+      queueMicrotask(() => {
+        const next = queue.shift() ?? { text: "done" };
+        if ("text" in next) {
+          const msg = {
+            role: "assistant",
+            content: [{ type: "text", text: (next as { text: string }).text }],
+            api: (model as { api: string }).api,
+            provider: (model as { provider: string }).provider,
+            model: (model as { id: string }).id,
+            usage: {
+              input: 1,
+              output: 1,
+              cacheRead: 0,
+              cacheWrite: 0,
+              totalTokens: 2,
+              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+            },
+            stopReason: "stop",
+            timestamp: Date.now(),
+          };
+          stream.push({ type: "start", partial: msg } as never);
+          stream.push({ type: "done", reason: "stop", message: msg } as never);
+          stream.end(msg as never);
+          return;
+        }
+        const msg = {
+          role: "assistant",
+          content: [
+            {
+              type: "toolCall",
+              id: `call-${Date.now()}-${Math.random()}`,
+              name: (next as { tool: string }).tool,
+              arguments: (next as { tool: string; args: Record<string, unknown> }).args,
+            },
+          ],
+          api: (model as { api: string }).api,
+          provider: (model as { provider: string }).provider,
+          model: (model as { id: string }).id,
+          usage: {
+            input: 1,
+            output: 1,
+            cacheRead: 0,
+            cacheWrite: 0,
+            totalTokens: 2,
+            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+          },
+          stopReason: "toolUse",
+          timestamp: Date.now(),
+        };
+        stream.push({ type: "start", partial: msg } as never);
+        stream.push({ type: "toolcall_start", contentIndex: 0, partial: msg } as never);
+        stream.push({
+          type: "toolcall_end",
+          contentIndex: 0,
+          toolCall: (msg.content as Array<never>)[0],
+          partial: msg,
+        } as never);
+        stream.push({ type: "done", reason: "toolUse", message: msg } as never);
+        stream.end(msg as never);
+      });
+      return stream;
+    },
+    stream(model: never, context: never) {
+      return (this as unknown as { streamSimple: (model: never, context: never) => never }).streamSimple(
+        model,
+        context
+      );
+    },
+  };
+  const provider = createProvider({
+    id: "jumi-pi-first-pr-loopback",
+    name: "loopback",
+    models: [
+      {
+        id: "loopback-1",
+        name: "loopback",
+        api: "openai-completions",
+        provider: "jumi-pi-first-pr-loopback",
+        baseUrl: "http://127.0.0.1/loopback",
+        input: [],
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        reasoning: false,
+        contextWindow: 16_000,
+        maxTokens: 1_000,
+      },
+    ],
+    auth: {
+      apiKey: {
+        name: "loopback",
+        resolve: async () => ({ auth: { type: "apiKey", key: "loopback-key" }, source: "test" }),
+      },
+    },
+    api: api as never,
+  } as never);
+  const runtime = await ModelRuntime.create({ modelsPath: null, refreshOnCreate: false } as never);
+  (runtime as unknown as { registerNativeProvider: (p: unknown) => void }).registerNativeProvider(provider);
+  const model = runtime.getModel("jumi-pi-first-pr-loopback", "loopback-1");
+  if (!model) throw new Error("loopback model missing");
+  return { runtime, model };
+}
+
+function implementSteps(): ScriptStep[] {
+  return [
+    { tool: "edit", args: { path: "app.txt", edits: [{ oldText: "broken", newText: "fixed" }] } },
+    { tool: "jumi_set_pr_body", args: { markdown: "fix the app" } },
+    { tool: "jumi_set_handoff", args: { notes: "edited app.txt" } },
+  ];
+}
+
+let restoreUnsandboxed: (() => void) | undefined;
+afterEach(() => {
+  restoreUnsandboxed?.();
+  restoreUnsandboxed = undefined;
+});
+
+function git(cwd: string, args: string[], env?: Record<string, string>): string {
+  const proc = Bun.spawnSync(["git", ...args], {
+    cwd,
+    stdout: "pipe",
+    stderr: "pipe",
+    env: (env ?? process.env) as Record<string, string>,
+  });
+  if (proc.exitCode !== 0) throw new Error(`git ${args.join(" ")} failed: ${String(proc.stderr)}`);
+  return proc.stdout.toString().trim();
+}
+
+function gitMaybe(cwd: string, args: string[]): string | undefined {
+  try {
+    return git(cwd, args) || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function seedBare(bare: string, seed: string): Promise<void> {
+  git(process.cwd(), ["init", "-q", seed]);
+  git(seed, ["config", "user.email", "test@example.com"]);
+  git(seed, ["config", "user.name", "test"]);
+  await writeFile(join(seed, "app.txt"), "broken\n");
+  git(seed, ["add", "-A"]);
+  git(seed, ["commit", "-qm", "init"]);
+  git(seed, ["branch", "-M", "main"]);
+  git(process.cwd(), ["clone", "-q", "--bare", seed, bare]);
+}
+
+function rateLimitError(): Error {
+  const err = new Error("GitHub API GET /repos/kirmanak/demo/contents/.jumi.yml → 403: API rate limit exceeded");
+  (err as unknown as { githubRateLimit: unknown }).githubRateLimit = {
+    status: 403,
+    isRateLimit: true,
+    remaining: "0",
+    resetAtMs: Date.now() + 60_000,
+    retryAfterMs: 1_000,
+  };
+  return err;
+}
+
+interface FakeState {
+  issueLabels: string[];
+  issueBody: string;
+  issueState: string;
+  blockers: Array<{ owner: string; repo: string; number: number; title: string; state: string }>;
+  getIssueFailuresAfterPush: number;
+  armConventionRateLimitAfterPush: boolean;
+  conventionRateLimited: boolean;
+  conventionConsumed: boolean;
+  listPullsInvalidOnce: boolean;
+  listPullsEmpty: boolean;
+  createMode: "ok" | "lost" | "moveHead";
+  pulls: Array<Record<string, unknown>>;
+  failNextSaveMarkdown: boolean;
+  gitShimLostAck: boolean;
+}
+
+function defaultState(overrides?: Partial<FakeState>): FakeState {
+  return {
+    issueLabels: ["jumi"],
+    issueBody: "Please implement this.",
+    issueState: "open",
+    blockers: [],
+    getIssueFailuresAfterPush: 0,
+    armConventionRateLimitAfterPush: false,
+    conventionRateLimited: false,
+    conventionConsumed: false,
+    listPullsInvalidOnce: false,
+    listPullsEmpty: false,
+    createMode: "ok",
+    pulls: [],
+    failNextSaveMarkdown: false,
+    gitShimLostAck: false,
+    ...overrides,
+  };
+}
+
+interface Harness {
+  state: FakeState;
+  store: MemoryReviewJobStore;
+  api: IssueApi;
+  modelCalls: () => number;
+  checkoutCalls: () => number;
+  createCalls: Array<{ title: string; body: string; head: string; base: string }>;
+  scheduleCalls: number[];
+  notes: string[];
+  bareSha: (branch: string) => string | undefined;
+  moveBareBranch: (branch: string) => Promise<void>;
+  pushCompetingBranch: (branch: string) => Promise<void>;
+  deleteBareBranch: (branch: string) => void;
+  tick: () => Promise<string>;
+  releaseRow: () => void;
+  reclaim: () => Promise<unknown>;
+  row: () => Promise<Awaited<ReturnType<MemoryReviewJobStore["get"]>>>;
+}
+
+async function withHarness<T>(state: FakeState, run: (h: Harness) => Promise<T>): Promise<T> {
+  restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
+  return withTempDirs(
+    [
+      "jumi-pi-firstpr-home-",
+      "jumi-pi-firstpr-work-",
+      "jumi-pi-firstpr-bare-",
+      "jumi-pi-firstpr-seed-",
+      "jumi-pi-firstpr-bin-",
+    ],
+    async (home, work, bare, seed, bindir) => {
+      await seedBare(bare!, seed!);
+      const store = new MemoryReviewJobStore();
+      await store.enqueueIssue(makeIssueJob());
+      let modelCalls = 0;
+      let checkoutCalls = 0;
+      const createCalls: Harness["createCalls"] = [];
+      const scheduleCalls: number[] = [];
+      const notes: string[] = [];
+
+      const bareSha = (branch: string): string | undefined =>
+        gitMaybe(bare!, ["rev-parse", "--verify", `refs/heads/${branch}`]);
+
+      let shimPath: string | undefined;
+      if (state.gitShimLostAck) {
+        const realGit = gitMaybe(process.cwd(), ["--version"]) ? (Bun.which("git") ?? "git") : "git";
+        await writeFile(
+          join(bindir!, "git"),
+          `#!/bin/sh\nfor a in "$@"; do if [ "$a" = "push" ]; then ${realGit} "$@" >/dev/null 2>&1; echo "fatal: transfer closed with outstanding refs still to send" >&2; exit 1; fi; done\nexec ${realGit} "$@"\n`,
+          { mode: 0o755 }
+        );
+        shimPath = `${bindir}:${process.env.PATH ?? ""}`;
+      }
+
+      const defaultPr = (number: number) => ({
+        number,
+        title: "Fix the thing",
+        body: "Fixes #12",
+        state: "open",
+        html_url: `https://github.com/kirmanak/demo/pull/${number}`,
+        user: { login: "jumi" },
+        head: {
+          ref: BRANCH,
+          sha: bareSha(BRANCH) ?? SHA_A,
+          repo: { full_name: "kirmanak/demo", clone_url: "https://github.com/kirmanak/demo.git" },
+        },
+        base: { ref: "main", sha: "basesha" },
+        merged: false,
+        created_at: "2026-05-23T00:00:00Z",
+        updated_at: "2026-05-23T00:00:00Z",
+        labels: [],
+      });
+
+      const base = makeIssueApi({
+        getRepo: async (owner: string, repo: string) => {
+          if (owner === "kirmanak" && repo === "jumi-config") {
+            return {
+              name: "jumi-config",
+              full_name: "kirmanak/jumi-config",
+              html_url: "https://github.com/kirmanak/jumi-config",
+              clone_url: "https://github.com/kirmanak/jumi-config.git",
+              default_branch: "main",
+              owner: { login: "kirmanak" },
+            };
+          }
+          return {
+            name: "demo",
+            full_name: "kirmanak/demo",
+            html_url: "https://github.com/kirmanak/demo",
+            clone_url: "https://github.com/kirmanak/demo.git",
+            default_branch: "main",
+            owner: { login: "kirmanak" },
+            private: false,
+            allowAutoMerge: true,
+            allowMergeCommit: true,
+          };
+        },
+        getIssue: async () =>
+          ({
+            number: 12,
+            title: "Fix the thing",
+            body: state.issueBody,
+            state: state.issueState,
+            html_url: "https://github.com/kirmanak/demo/issues/12",
+            user: { login: "alice" },
+            assignee: { login: "jumi" },
+            assignees: [{ login: "jumi" }],
+            updated_at: "2026-05-23T00:00:00Z",
+            created_at: "2026-05-23T00:00:00Z",
+            labels: [...state.issueLabels],
+          }) as never,
+        getPR: async (_o: string, _r: string, n: number) => {
+          const found = state.pulls.find((pr) => pr.number === n);
+          return (found ?? defaultPr(n)) as never;
+        },
+        createPullRequest: async (
+          _o: string,
+          _r: string,
+          input: { title: string; body: string; head: string; base: string }
+        ) => {
+          createCalls.push(input);
+          const number = 21;
+          const pr: Record<string, unknown> = {
+            number,
+            title: input.title,
+            body: input.body,
+            state: "open",
+            html_url: `https://github.com/kirmanak/demo/pull/${number}`,
+            user: { login: "jumi" },
+            head: {
+              ref: input.head,
+              sha: bareSha(input.head) ?? SHA_A,
+              repo: { full_name: "kirmanak/demo", clone_url: "https://github.com/kirmanak/demo.git" },
+            },
+            base: { ref: input.base, sha: "basesha" },
+            merged: false,
+            created_at: "2026-05-23T00:00:00Z",
+            updated_at: "2026-05-23T00:00:00Z",
+            labels: [],
+          };
+          state.pulls.push(pr);
+          if (state.createMode === "lost") {
+            throw new Error("GitHub API POST /repos/kirmanak/demo/pulls → 502: Bad Gateway");
+          }
+          if (state.createMode === "moveHead") {
+            await moveBareBranch(input.head);
+            return { ...pr, head: { ...(pr.head as object), sha: bareSha(input.head) } } as never;
+          }
+          return pr as never;
+        },
+        listIssueDependencies: async (_o: string, _r: string, index: number) =>
+          index === 12
+            ? (state.blockers.map((b) => ({
+                owner: b.owner,
+                repo: b.repo,
+                number: b.number,
+                title: b.title,
+                state: b.state,
+                html_url: `https://github.com/${b.owner}/${b.repo}/issues/${b.number}`,
+                body: "",
+                assignee: null,
+                updated_at: "2026-05-23T00:00:00Z",
+                created_at: "2026-05-23T00:00:00Z",
+              })) as never)
+            : ([] as never),
+        listOpenPulls: async () => [] as never,
+      });
+      const anyApi = base as unknown as Record<string, unknown>;
+      anyApi["getBranchHeadSha"] = async (_o: string, _r: string, branch: string) => {
+        const sha = bareSha(branch);
+        if (sha && state.armConventionRateLimitAfterPush && !state.conventionConsumed) {
+          state.conventionConsumed = true;
+          state.conventionRateLimited = true;
+        }
+        if (!sha) throw new Error(`GitHub API GET /repos/kirmanak/demo/branches/${branch} → 404: Not Found`);
+        return sha;
+      };
+      anyApi["listPulls"] = async () => {
+        if (state.listPullsEmpty) return [];
+        if (state.listPullsInvalidOnce) {
+          state.listPullsInvalidOnce = false;
+          return [{ number: 55, state: "open", title: "broken", head: { ref: "other" } }];
+        }
+        return [...state.pulls];
+      };
+      anyApi["getRepoFile"] = async () => {
+        if (state.conventionRateLimited) throw rateLimitError();
+        return { found: true, content: "automerge: true\n" };
+      };
+      anyApi["getPRFiles"] = async () => [];
+      anyApi["getBranch"] = async () => ({
+        protected: true,
+        enableStatusCheck: true,
+        requiredContexts: [JUMI_REVIEW_CONTEXT],
+      });
+      anyApi["scheduleAutoMerge"] = async (_o: string, _r: string, prNumber: number) => {
+        scheduleCalls.push(prNumber);
+      };
+      anyApi["cancelAutoMerge"] = async () => false;
+      anyApi["findStickyIssueComment"] = async () => undefined;
+      anyApi["createIssueComment"] = async (_o: string, _r: string, _n: number, body: string) => {
+        notes.push(body);
+        return { id: 55, body, user: { login: "jumi" }, created_at: "", updated_at: "" };
+      };
+      anyApi["updateIssueComment"] = async (_o: string, _r: string, id: number, body: string) => {
+        notes.push(body);
+        return { id, body, user: { login: "jumi" }, created_at: "", updated_at: "" };
+      };
+      anyApi["listIssueComments"] = async () => [];
+      anyApi["listIssueTimeline"] = async () => [];
+      anyApi["getCollaboratorPermission"] = async () => ({ permission: "write", role_name: "write" });
+      anyApi["addIssueLabel"] = async () => undefined;
+
+      // Fail the first recovery-stage issue read after the push lands: the
+      // same interruption a worker loss right after push would leave, while
+      // the push itself stays accepted on the bare remote.
+      const originalGetIssue = (base as unknown as { getIssue: IssueApi["getIssue"] }).getIssue;
+      (base as unknown as { getIssue: IssueApi["getIssue"] }).getIssue = (async (...args: unknown[]) => {
+        if (state.getIssueFailuresAfterPush > 0 && bareSha(BRANCH)) {
+          state.getIssueFailuresAfterPush -= 1;
+          throw new Error("GitHub API GET /repos/kirmanak/demo/issues/12 → 500: boom");
+        }
+        return (originalGetIssue as (...a: unknown[]) => Promise<unknown>)(...args);
+      }) as IssueApi["getIssue"];
+
+      if (state.failNextSaveMarkdown) {
+        const originalSave = store.saveResult.bind(store);
+        let thrown = false;
+        store.saveResult = (async (id: number, leasedBy: string, result: never) => {
+          if (!thrown && (result as { kind?: string }).kind === "markdown") {
+            thrown = true;
+            throw new Error("ledger write failed");
+          }
+          return originalSave(id, leasedBy, result);
+        }) as typeof store.saveResult;
+      }
+
+      const moveBareBranch = async (branch: string): Promise<void> => {
+        const dir = await mkdtemp(join(tmpdir(), "jumi-pi-firstpr-move-"));
+        try {
+          git(process.cwd(), ["clone", "-q", bare!, dir]);
+          git(dir, ["config", "user.email", "test@example.com"]);
+          git(dir, ["config", "user.name", "test"]);
+          git(dir, ["checkout", "-q", branch]);
+          await writeFile(join(dir, "moved.txt"), "moved\n");
+          git(dir, ["add", "-A"]);
+          git(dir, ["commit", "-qm", "move head"]);
+          git(dir, ["push", "-q", "origin", branch], { ...process.env, GIT_ALLOW_PROTOCOL: "file" });
+        } finally {
+          await rm(dir, { recursive: true, force: true });
+        }
+      };
+
+      const seams: PiJobSeams = {
+        sandboxAvailable: true,
+        sessionDepsFor: async (_route, _sessionId) => {
+          modelCalls += 1;
+          const { runtime, model } = await makeLoopback(implementSteps());
+          return { modelRuntime: runtime, model, allowedFetchHosts: ["127.0.0.1"] };
+        },
+        prepareCheckout: async (workdir: string) => {
+          checkoutCalls += 1;
+          await rm(workdir, { recursive: true, force: true });
+          git(process.cwd(), ["clone", "-q", bare!, workdir]);
+          git(workdir, ["checkout", "-qb", BRANCH, "origin/main"]);
+          return {
+            branch: BRANCH,
+            env: {
+              ...process.env,
+              GIT_ALLOW_PROTOCOL: "file",
+              ...(shimPath ? { PATH: shimPath } : {}),
+            },
+            cleanup: async () => undefined,
+          };
+        },
+      };
+
+      const config = makeWorkerConfig({
+        workdir: work!,
+        home: home!,
+        harnessMode: "pi",
+        forge: "github",
+      });
+
+      const h: Harness = {
+        state,
+        store,
+        api: base as unknown as IssueApi,
+        modelCalls: () => modelCalls,
+        checkoutCalls: () => checkoutCalls,
+        createCalls,
+        scheduleCalls,
+        notes,
+        bareSha,
+        moveBareBranch,
+        pushCompetingBranch: async (branch: string) => {
+          const dir = await mkdtemp(join(tmpdir(), "jumi-pi-firstpr-compete-"));
+          try {
+            git(process.cwd(), ["clone", "-q", bare!, dir]);
+            git(dir, ["config", "user.email", "test@example.com"]);
+            git(dir, ["config", "user.name", "test"]);
+            git(dir, ["checkout", "-qB", branch, "origin/main"]);
+            await writeFile(join(dir, "competing.txt"), "competing\n");
+            git(dir, ["add", "-A"]);
+            git(dir, ["commit", "-qm", "competing"]);
+            git(dir, ["push", "-q", "origin", branch], { ...process.env, GIT_ALLOW_PROTOCOL: "file" });
+          } finally {
+            await rm(dir, { recursive: true, force: true });
+          }
+        },
+        deleteBareBranch: (branch: string) => git(bare!, ["branch", "-D", branch]),
+        tick: async () =>
+          processWorkerTick(
+            store,
+            config,
+            base as unknown as IssueApi,
+            "worker-1",
+            {
+              implement: (async () => {
+                throw new Error("must not spawn legacy on pi");
+              }) as never,
+              followUp: (async () => {
+                throw new Error("must not spawn legacy on pi");
+              }) as never,
+              conflict: (async () => {
+                throw new Error("must not spawn legacy on pi");
+              }) as never,
+              piDeployment: piDeployment(),
+              piSeams: seams,
+            },
+            () => undefined
+          ),
+        releaseRow: () => {
+          for (const row of store.rows) row.leasedUntil = Date.now() - 1000;
+        },
+        reclaim: async () => store.reclaimExpired(10, new Date(), 60_000, ["implement"]),
+        row: async () => store.get(1),
+      };
+      return run(h);
+    }
+  );
+}
+
+const firstPrKey = { forge: "github", owner: "kirmanak", repo: "demo", issueNumber: 12 };
+
+describe("github pi first-pr resume after push", () => {
+  test("rate-limited convention GET after push: restart and duplicate wakes create exactly one linked PR", async () => {
+    const state = defaultState({ armConventionRateLimitAfterPush: true });
+    await withHarness(state, async (h) => {
+      await h.tick();
+      const pushedSha = h.bareSha(BRANCH);
+      expect(pushedSha).toBeTruthy();
+      expect(h.createCalls).toHaveLength(0);
+      expect(h.modelCalls()).toBe(1);
+      const record = await h.store.firstPrPublications.get(firstPrKey);
+      expect(record?.record?.phase).toBe("pushed");
+      expect(record?.record?.verifiedSha).toBe(pushedSha);
+
+      // The rate limit clears; a duplicate wake races the retry.
+      state.conventionRateLimited = false;
+      await h.store.enqueueIssue(makeIssueJob({ delivery: "delivery-duplicate" }));
+      h.releaseRow();
+      await Promise.all([h.tick(), h.tick()]);
+      const row = await h.row();
+      expect(row?.state).toBe("succeeded");
+      expect(h.modelCalls()).toBe(1);
+      expect(h.checkoutCalls()).toBe(1);
+      expect(h.createCalls).toHaveLength(1);
+      expect(h.createCalls[0]?.head).toBe(BRANCH);
+      expect(h.createCalls[0]?.base).toBe("main");
+      expect(h.createCalls[0]?.body).toContain("Fixes #12");
+      expect(h.scheduleCalls).toEqual([21]);
+      expect(h.bareSha(BRANCH)).toBe(pushedSha);
+      const lookup = await h.store.provenance.lookupByHead("github", "kirmanak", "demo", pushedSha!);
+      expect(lookup.status).toBe("known");
+      expect(lookup.contributors.length).toBeGreaterThan(0);
+      expect(row?.resultMarkdown ?? "").toContain("Fixes #12");
+    });
+  });
+
+  test("interruption immediately after push resumes publication without rerunning the model", async () => {
+    const state = defaultState({ getIssueFailuresAfterPush: 1 });
+    await withHarness(state, async (h) => {
+      await h.tick();
+      const pushedSha = h.bareSha(BRANCH);
+      expect(h.createCalls).toHaveLength(0);
+      expect(h.modelCalls()).toBe(1);
+      h.releaseRow();
+      await h.tick();
+      const row = await h.row();
+      expect(row?.state).toBe("succeeded");
+      expect(h.modelCalls()).toBe(1);
+      expect(h.createCalls).toHaveLength(1);
+      expect(h.bareSha(BRANCH)).toBe(pushedSha);
+      expect(h.scheduleCalls).toEqual([21]);
+    });
+  });
+
+  test("lost push acknowledgement is proved by the exact branch sha and continues in the same attempt", async () => {
+    const state = defaultState({ gitShimLostAck: true });
+    await withHarness(state, async (h) => {
+      await h.tick();
+      const row = await h.row();
+      expect(row?.state).toBe("succeeded");
+      expect(h.modelCalls()).toBe(1);
+      expect(h.createCalls).toHaveLength(1);
+      expect(h.scheduleCalls).toEqual([21]);
+    });
+  });
+
+  test("head moved after confirmation stops recovery with no create", async () => {
+    const state = defaultState({ getIssueFailuresAfterPush: 1 });
+    await withHarness(state, async (h) => {
+      await h.tick();
+      const pushedSha = h.bareSha(BRANCH)!;
+      await h.moveBareBranch(BRANCH);
+      expect(h.bareSha(BRANCH)).not.toBe(pushedSha);
+      h.releaseRow();
+      await h.tick();
+      const row = await h.row();
+      expect(row?.state).toBe("skipped");
+      expect(row?.resultReason ?? "").toContain("branch head moved");
+      expect(row?.resultReason ?? "").toContain(pushedSha);
+      expect(h.createCalls).toHaveLength(0);
+      expect(h.scheduleCalls).toHaveLength(0);
+      expect(h.modelCalls()).toBe(1);
+    });
+  });
+
+  test("branch deleted after confirmation stops recovery with no create", async () => {
+    const state = defaultState({ getIssueFailuresAfterPush: 1 });
+    await withHarness(state, async (h) => {
+      await h.tick();
+      h.deleteBareBranch(BRANCH);
+      h.releaseRow();
+      await h.tick();
+      const row = await h.row();
+      expect(row?.state).toBe("skipped");
+      expect(row?.resultReason ?? "").toContain("branch is missing");
+      expect(h.createCalls).toHaveLength(0);
+      expect(h.modelCalls()).toBe(1);
+    });
+  });
+
+  for (const variant of ["closed-merged", "open", "fork"] as const) {
+    test(`prior ${variant} pull for the source stops publication with no create`, async () => {
+      const state = defaultState();
+      state.pulls = [
+        {
+          number: 31,
+          title: "Fix the thing",
+          body: "Fixes #12",
+          state: variant === "closed-merged" ? "closed" : "open",
+          merged: variant === "closed-merged",
+          html_url: "https://github.com/kirmanak/demo/pull/31",
+          user: { login: "jumi" },
+          head: {
+            ref: BRANCH,
+            sha: "b".repeat(40),
+            repo: {
+              full_name: variant === "fork" ? "someone/demo" : "kirmanak/demo",
+              clone_url: "https://github.com/kirmanak/demo.git",
+            },
+          },
+          base: { ref: "main", sha: "basesha" },
+          created_at: "2026-05-23T00:00:00Z",
+          updated_at: "2026-05-23T00:00:00Z",
+          labels: [],
+        },
+      ];
+      await withHarness(state, async (h) => {
+        await h.tick();
+        const row = await h.row();
+        expect(row?.state).toBe("skipped");
+        expect(row?.resultReason ?? "").toContain("prior pull #31");
+        expect(h.createCalls).toHaveLength(0);
+        expect(h.scheduleCalls).toHaveLength(0);
+        expect(h.modelCalls()).toBe(1);
+      });
+    });
+  }
+
+  test("incomplete pull history never establishes absence; the clean retry creates once", async () => {
+    const state = defaultState({ listPullsInvalidOnce: true });
+    await withHarness(state, async (h) => {
+      await h.tick();
+      expect(h.createCalls).toHaveLength(0);
+      h.releaseRow();
+      await h.tick();
+      const row = await h.row();
+      expect(row?.state).toBe("succeeded");
+      expect(h.createCalls).toHaveLength(1);
+      expect(h.modelCalls()).toBe(1);
+    });
+  });
+
+  test("lost create response stops visibly and never POSTs again, even on a later delivery", async () => {
+    const state = defaultState({ createMode: "lost" });
+    await withHarness(state, async (h) => {
+      await h.tick();
+      const row = await h.row();
+      expect(row?.state).toBe("skipped");
+      expect(row?.resultReason ?? "").toContain("create-claimed");
+      expect(row?.resultReason ?? "").toContain("pull #21");
+      expect(h.createCalls).toHaveLength(1);
+      expect(h.scheduleCalls).toHaveLength(0);
+      await h.store.enqueueIssue(makeIssueJob({ delivery: "delivery-later" }));
+      await h.tick();
+      expect(h.createCalls).toHaveLength(1);
+      expect(h.modelCalls()).toBe(1);
+    });
+  });
+
+  test("temporarily empty pull history after a successful create cannot authorize another POST", async () => {
+    const state = defaultState({ listPullsEmpty: true });
+    await withHarness(state, async (h) => {
+      await h.tick();
+      const row = await h.row();
+      expect(row?.state).toBe("succeeded");
+      expect(h.createCalls).toHaveLength(1);
+      expect(h.scheduleCalls).toEqual([21]);
+    });
+  });
+
+  test("head changing during creation fails verification and stops without scheduling", async () => {
+    const state = defaultState({ createMode: "moveHead" });
+    await withHarness(state, async (h) => {
+      await h.tick();
+      const row = await h.row();
+      expect(row?.state).toBe("skipped");
+      expect(row?.resultReason ?? "").toContain("failed verification");
+      expect(row?.resultReason ?? "").toContain("pull #21");
+      expect(h.createCalls).toHaveLength(1);
+      expect(h.scheduleCalls).toHaveLength(0);
+      expect(h.modelCalls()).toBe(1);
+    });
+  });
+
+  test("settlement interruption after scheduling settles without replaying scheduling or create", async () => {
+    const state = defaultState({ failNextSaveMarkdown: true });
+    await withHarness(state, async (h) => {
+      await h.tick();
+      expect(h.scheduleCalls).toEqual([21]);
+      expect(h.createCalls).toHaveLength(1);
+      h.releaseRow();
+      await h.reclaim();
+      await h.tick();
+      const row = await h.row();
+      expect(row?.state).toBe("succeeded");
+      expect(h.scheduleCalls).toEqual([21]);
+      expect(h.createCalls).toHaveLength(1);
+      expect(h.modelCalls()).toBe(1);
+    });
+  });
+
+  test("pickup label removed after push stops publication", async () => {
+    const state = defaultState({ getIssueFailuresAfterPush: 1 });
+    await withHarness(state, async (h) => {
+      await h.tick();
+      state.issueLabels = [];
+      h.releaseRow();
+      await h.tick();
+      const row = await h.row();
+      expect(row?.state).toBe("skipped");
+      expect(row?.resultReason ?? "").toContain("pickup label");
+      expect(h.createCalls).toHaveLength(0);
+    });
+  });
+
+  test("issue task edited after push stops publication", async () => {
+    const state = defaultState({ getIssueFailuresAfterPush: 1 });
+    await withHarness(state, async (h) => {
+      await h.tick();
+      state.issueBody = "Please do something else entirely.";
+      h.releaseRow();
+      await h.tick();
+      const row = await h.row();
+      expect(row?.state).toBe("skipped");
+      expect(row?.resultReason ?? "").toContain("issue task changed");
+      expect(h.createCalls).toHaveLength(0);
+    });
+  });
+
+  test("new native blocker after push stops publication", async () => {
+    const state = defaultState({ getIssueFailuresAfterPush: 1 });
+    await withHarness(state, async (h) => {
+      await h.tick();
+      state.blockers = [{ owner: "kirmanak", repo: "demo", number: 99, title: "Blocker", state: "open" }];
+      h.releaseRow();
+      await h.tick();
+      const row = await h.row();
+      expect(row?.state).toBe("skipped");
+      expect(row?.resultReason ?? "").toContain("blocked on #99");
+      expect(h.createCalls).toHaveLength(0);
+    });
+  });
+
+  test("branch already existing at a different sha is never adopted or overwritten", async () => {
+    const state = defaultState();
+    await withHarness(state, async (h) => {
+      await h.pushCompetingBranch(BRANCH);
+      const competingSha = h.bareSha(BRANCH)!;
+      await h.tick();
+      const row = await h.row();
+      expect(row?.state).toBe("skipped");
+      expect(row?.resultReason ?? "").toContain("already exists at");
+      expect(h.bareSha(BRANCH)).toBe(competingSha);
+      expect(h.createCalls).toHaveLength(0);
+      expect(h.modelCalls()).toBe(1);
+    });
+  });
+});
+
+function pushedRecord(overrides?: Partial<PiFirstPrRecord>): PiFirstPrRecord {
+  return {
+    version: 1,
+    phase: "pushed",
+    jobId: 999,
+    delivery: "delivery-999",
+    generation: 3,
+    taskFingerprint: piFirstPrTaskFingerprint({
+      owner: "kirmanak",
+      repo: "demo",
+      issueNumber: 12,
+      title: "Fix the thing",
+      body: "Please implement this.",
+    }),
+    branch: BRANCH,
+    verifiedSha: SHA_A,
+    base: "main",
+    title: "Fix the thing",
+    description: "fix the app",
+    remaining: null,
+    pickupLabel: "jumi",
+    stamp: {
+      profile: "pi-go-spark",
+      role: "implement",
+      model: PI_GO_MODEL_ID,
+      fundingPool: "go-pool",
+      payer: "go-subscription",
+      outcome: "ok",
+    },
+    contributors: [{ type: PI_GO_PROVIDER_ID, model: PI_GO_MODEL_ID }],
+    publisher: { type: PI_GO_PROVIDER_ID, model: PI_GO_MODEL_ID },
+    schedulingAttempted: false,
+    updatedAt: Date.now(),
+    ...overrides,
+  };
+}
+
+function unitApi(mutable: { getIssue?: () => Promise<unknown>; createCalls: number; scheduleCalls: number }): IssueApi {
+  const base = makeIssueApi({
+    getRepo: async () => ({
+      name: "demo",
+      full_name: "kirmanak/demo",
+      html_url: "https://github.com/kirmanak/demo",
+      clone_url: "https://github.com/kirmanak/demo.git",
+      default_branch: "main",
+      owner: { login: "kirmanak" },
+    }),
+    getIssue: (async () =>
+      mutable.getIssue
+        ? mutable.getIssue()
+        : {
+            number: 12,
+            title: "Fix the thing",
+            body: "Please implement this.",
+            state: "open",
+            html_url: "https://github.com/kirmanak/demo/issues/12",
+            user: { login: "alice" },
+            assignee: { login: "jumi" },
+            assignees: [{ login: "jumi" }],
+            updated_at: "2026-05-23T00:00:00Z",
+            created_at: "2026-05-23T00:00:00Z",
+            labels: ["jumi"],
+          }) as never,
+    listIssueDependencies: async () => [] as never,
+    listOpenPulls: async () => [] as never,
+    getPR: async (_o: string, _r: string, n: number) =>
+      ({
+        number: n,
+        title: "Fix the thing",
+        body: "Fixes #12\n\nfix the app",
+        state: "open",
+        html_url: `https://github.com/kirmanak/demo/pull/${n}`,
+        user: { login: "jumi" },
+        head: {
+          ref: BRANCH,
+          sha: SHA_A,
+          repo: { full_name: "kirmanak/demo", clone_url: "https://github.com/kirmanak/demo.git" },
+        },
+        base: { ref: "main", sha: "basesha" },
+        merged: false,
+        created_at: "2026-05-23T00:00:00Z",
+        updated_at: "2026-05-23T00:00:00Z",
+        labels: [],
+      }) as never,
+    createPullRequest: async (
+      _o: string,
+      _r: string,
+      input: { title: string; body: string; head: string; base: string }
+    ) => {
+      mutable.createCalls += 1;
+      return {
+        number: 21,
+        title: input.title,
+        body: input.body,
+        state: "open",
+        html_url: "https://github.com/kirmanak/demo/pull/21",
+        user: { login: "jumi" },
+        head: {
+          ref: input.head,
+          sha: SHA_A,
+          repo: { full_name: "kirmanak/demo", clone_url: "https://github.com/kirmanak/demo.git" },
+        },
+        base: { ref: input.base, sha: "basesha" },
+        merged: false,
+        created_at: "2026-05-23T00:00:00Z",
+        updated_at: "2026-05-23T00:00:00Z",
+        labels: [],
+      } as never;
+    },
+  });
+  const anyApi = base as unknown as Record<string, unknown>;
+  anyApi["listPulls"] = async () => [];
+  anyApi["getBranchHeadSha"] = async () => SHA_A;
+  anyApi["getRepoFile"] = async () => ({ found: false });
+  anyApi["getPRFiles"] = async () => [];
+  anyApi["getBranch"] = async () => ({ protected: false });
+  anyApi["scheduleAutoMerge"] = async () => {
+    mutable.scheduleCalls += 1;
+  };
+  anyApi["cancelAutoMerge"] = async () => false;
+  anyApi["findStickyIssueComment"] = async () => undefined;
+  anyApi["createIssueComment"] = async () => ({
+    id: 1,
+    body: "",
+    user: { login: "jumi" },
+    created_at: "",
+    updated_at: "",
+  });
+  anyApi["updateIssueComment"] = async () => ({
+    id: 1,
+    body: "",
+    user: { login: "jumi" },
+    created_at: "",
+    updated_at: "",
+  });
+  anyApi["listIssueComments"] = async () => [];
+  anyApi["listIssueTimeline"] = async () => [];
+  anyApi["getCollaboratorPermission"] = async () => ({ permission: "write", role_name: "write" });
+  anyApi["addIssueLabel"] = async () => undefined;
+  return base as unknown as IssueApi;
+}
+
+function unitCtx(args: {
+  store: MemoryPiFirstPrPublicationStore;
+  provenance: MemoryProvenanceStore;
+  api: IssueApi;
+  saves: unknown[];
+  jobId?: number;
+  generation?: number;
+  prevError?: string | null;
+  revalidateLease?: () => Promise<boolean>;
+  nowMs?: () => number;
+}): PiFirstPrContext {
+  return {
+    api: args.api,
+    owner: "kirmanak",
+    repo: "demo",
+    issueNumber: 12,
+    botUsername: "jumi",
+    log: () => undefined,
+    savePi: async (result) => {
+      args.saves.push(result);
+    },
+    provenance: args.provenance,
+    provenanceJob: {
+      jobId: args.jobId ?? 111,
+      jobKey: "implement:kirmanak/demo#12",
+      delivery: "delivery-111",
+      kind: "implement",
+      forge: "github",
+      issueNumber: 12,
+    },
+    firstPrPublications: args.store,
+    generation: args.generation ?? 3,
+    pickupLabel: "jumi",
+    title: "Fix the thing",
+    body: "Please implement this.",
+    prevError: args.prevError ?? null,
+    revalidateLease: args.revalidateLease,
+    nowMs: args.nowMs ?? (() => Date.now()),
+  };
+}
+
+describe("pi first-pr resume unit gates", () => {
+  test("later same-generation delivery resumes publication under its own job and preserves writers", async () => {
+    const store = new MemoryPiFirstPrPublicationStore();
+    const provenance = new MemoryProvenanceStore();
+    const mutable = { createCalls: 0, scheduleCalls: 0 };
+    await store.create(firstPrKey, pushedRecord());
+    const result = await resumePiFirstPrPublication(unitCtx({ store, provenance, api: unitApi(mutable), saves: [] }));
+    expect(result).toEqual({ status: "pr", htmlUrl: "https://github.com/kirmanak/demo/pull/21", prNumber: 21 });
+    expect(mutable.createCalls).toBe(1);
+    const row = await store.get(firstPrKey);
+    expect(row?.record?.phase).toBe("created");
+    const lookup = await provenance.lookupByHead("github", "kirmanak", "demo", SHA_A);
+    expect(lookup.status).toBe("known");
+    expect(lookup.jobId).toBe(111);
+    expect(lookup.contributors).toContainEqual({ type: PI_GO_PROVIDER_ID, model: PI_GO_MODEL_ID });
+  });
+
+  test("ownership loss refuses every write", async () => {
+    const store = new MemoryPiFirstPrPublicationStore();
+    const provenance = new MemoryProvenanceStore();
+    const mutable = { createCalls: 0, scheduleCalls: 0 };
+    await store.create(firstPrKey, pushedRecord());
+    const result = await resumePiFirstPrPublication(
+      unitCtx({
+        store,
+        provenance,
+        api: unitApi(mutable),
+        saves: [],
+        revalidateLease: async () => false,
+      })
+    );
+    expect(result?.status).toBe("skipped");
+    expect(mutable.createCalls).toBe(0);
+    const row = await store.get(firstPrKey);
+    expect(row?.record?.phase).toBe("pushed");
+  });
+
+  test("generation change refuses stale publication without touching the record", async () => {
+    const store = new MemoryPiFirstPrPublicationStore();
+    const provenance = new MemoryProvenanceStore();
+    const mutable = { createCalls: 0, scheduleCalls: 0 };
+    await store.create(firstPrKey, pushedRecord());
+    const result = await resumePiFirstPrPublication(
+      unitCtx({ store, provenance, api: unitApi(mutable), saves: [], generation: 4 })
+    );
+    expect(result?.status).toBe("skipped");
+    expect(JSON.stringify(result)).toContain("generation changed");
+    expect(mutable.createCalls).toBe(0);
+    const row = await store.get(firstPrKey);
+    expect(row?.record?.phase).toBe("pushed");
+  });
+
+  test("rate-limit exhaustion surfaces ref, sha, phase and cause, with no create", async () => {
+    const store = new MemoryPiFirstPrPublicationStore();
+    const provenance = new MemoryProvenanceStore();
+    const mutable = {
+      createCalls: 0,
+      scheduleCalls: 0,
+      getIssue: async () => {
+        throw rateLimitError();
+      },
+    };
+    await store.create(firstPrKey, pushedRecord());
+    const now = Date.now();
+    const result = await resumePiFirstPrPublication(
+      unitCtx({
+        store,
+        provenance,
+        api: unitApi(mutable),
+        saves: [],
+        prevError: encodeGithubRateLimitMarker(23, now - 1000),
+        nowMs: () => now,
+      })
+    );
+    expect(result?.status).toBe("skipped");
+    const reason = result?.status === "skipped" ? result.reason : "";
+    expect(reason).toContain("phase=pushed");
+    expect(reason).toContain(`ref=${BRANCH}`);
+    expect(reason).toContain(SHA_A);
+    expect(reason).toContain("rate-limit wait exhausted");
+    expect(mutable.createCalls).toBe(0);
+    const row = await store.get(firstPrKey);
+    expect(row?.record?.phase).toBe("stopped");
+  });
+
+  test("corrupt record cannot authorize publication", async () => {
+    const store = new MemoryPiFirstPrPublicationStore();
+    const provenance = new MemoryProvenanceStore();
+    const mutable = { createCalls: 0, scheduleCalls: 0 };
+    await store.create(firstPrKey, { phase: "pushed" } as unknown as PiFirstPrRecord);
+    const result = await resumePiFirstPrPublication(unitCtx({ store, provenance, api: unitApi(mutable), saves: [] }));
+    expect(result?.status).toBe("skipped");
+    expect(JSON.stringify(result)).toContain("corrupt record");
+    expect(mutable.createCalls).toBe(0);
+  });
+});

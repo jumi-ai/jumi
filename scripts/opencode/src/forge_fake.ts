@@ -159,6 +159,10 @@ export function makeForgeApi(overrides: Partial<Forge> = {}): ForgeFake<Forge> {
       record("listOpenPulls", args);
       return [];
     },
+    listPulls: async (...args) => {
+      record("listPulls", args);
+      return [];
+    },
     addIssueAssignees: async (...args) => {
       record("addIssueAssignees", args);
       return undefined;

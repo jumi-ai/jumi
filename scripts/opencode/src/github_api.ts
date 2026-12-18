@@ -1150,6 +1150,32 @@ export class GithubAPI {
   }
 
   /**
+   * Complete pull history in one state, fully paged (jumi#1395). A full page
+   * at the page cap throws incomplete instead of silently truncating, so
+   * callers never treat a partial history as proof of absence.
+   */
+  async listPulls(owner: string, repo: string, opts?: { state?: "open" | "closed" | "all" }): Promise<Pull[]> {
+    const state = opts?.state ?? "all";
+    if (state !== "open" && state !== "closed" && state !== "all") {
+      throw new Error(`GitHub API listPulls → invalid state ${String(state)}`);
+    }
+    const results: GithubPR[] = [];
+    for (let page = 1; page <= MAX_PAGES; page += 1) {
+      const batch = await this.get<GithubPR[]>(
+        `/repos/${this.repoPath(owner, repo)}/pulls?state=${state}&per_page=${PAGE_SIZE}&page=${page}`
+      );
+      if (!Array.isArray(batch)) throw new Error("GitHub API listPulls → incomplete: page is not a list");
+      results.push(...batch);
+      if (
+        finishForgePage("pull requests", results.length, undefined, batch.length === PAGE_SIZE, page === MAX_PAGES) ===
+        "done"
+      )
+        break;
+    }
+    return results.map(toPull);
+  }
+
+  /**
    * Forge-authoritative closing list for the review context: GitHub's
    * `closingIssuesReferences` for the pull. Numbers only; callers fall back
    * to the shared parser when this throws.
