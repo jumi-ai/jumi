@@ -69,6 +69,41 @@ export async function publishPiPersistedReview(
     skipLatches: store?.skipLatches,
     log: logger,
   };
+  // One advisory lookup + attribution assembly for both branches below.
+  // Lazy (not eager above the store read) so a `savedOutcome` refreshed
+  // from the fresh row still skips the history read, and cached so a
+  // second call reuses the same inputs instead of re-reading history.
+  let advisoryInputs: { previousFindings?: string[]; reviewRound?: number } = {};
+  let advisoryResolved = false;
+  const readAttribution = async () => {
+    if (!savedOutcome && !advisoryResolved) {
+      const { resolveSavedOutcomeAdvisoryInputs } = await import("./server_recovery.ts");
+      try {
+        advisoryInputs = await resolveSavedOutcomeAdvisoryInputs(api, row, config.botUsername, { strict: true });
+        advisoryResolved = true;
+      } catch (err) {
+        // Inconclusive history read: no blind POST, no settlement, no handoff.
+        logger(errorMessage(err));
+        throw err;
+      }
+    }
+    try {
+      return await readPiRecoveryAttribution({
+        ...attributionBase,
+        ...(savedOutcome ? { savedOutcome } : {}),
+        ...(!savedOutcome && config.blockingQuestionAuthors
+          ? { blockingQuestionAuthors: config.blockingQuestionAuthors }
+          : {}),
+        ...(!savedOutcome && config.trustedSenderLogins ? { trustedSenderLogins: config.trustedSenderLogins } : {}),
+        ...(advisoryInputs.previousFindings ? { previousFindings: advisoryInputs.previousFindings } : {}),
+        ...(advisoryInputs.reviewRound !== undefined ? { reviewRound: advisoryInputs.reviewRound } : {}),
+      });
+    } catch (err) {
+      // Inconclusive forge read: no blind POST, no settlement, no handoff.
+      logger(errorMessage(err));
+      throw err;
+    }
+  };
   if (store) {
     let fresh: ReviewJobRecord | undefined;
     try {
@@ -94,32 +129,7 @@ export async function publishPiPersistedReview(
       // the exact head SHA is required and a merged/closed PR still
       // reports posted. A missing effect still needs the full open-PR
       // gate below before withholding.
-      let advisoryDone: { previousFindings?: string[]; reviewRound?: number } = {};
-      if (!savedOutcome) {
-        const { resolveSavedOutcomeAdvisoryInputs: resolveAdvisoryDone } = await import("./server_recovery.ts");
-        try {
-          advisoryDone = await resolveAdvisoryDone(api, row, config.botUsername, { strict: true });
-        } catch (err) {
-          logger(errorMessage(err));
-          throw err;
-        }
-      }
-      let done: Awaited<ReturnType<typeof readPiRecoveryAttribution>>;
-      try {
-        done = await readPiRecoveryAttribution({
-          ...attributionBase,
-          ...(savedOutcome ? { savedOutcome } : {}),
-          ...(!savedOutcome && config.blockingQuestionAuthors
-            ? { blockingQuestionAuthors: config.blockingQuestionAuthors }
-            : {}),
-          ...(!savedOutcome && config.trustedSenderLogins ? { trustedSenderLogins: config.trustedSenderLogins } : {}),
-          ...(advisoryDone.previousFindings ? { previousFindings: advisoryDone.previousFindings } : {}),
-          ...(advisoryDone.reviewRound !== undefined ? { reviewRound: advisoryDone.reviewRound } : {}),
-        });
-      } catch (err) {
-        logger(errorMessage(err));
-        throw err;
-      }
+      const done = await readAttribution();
       if (done.verdict !== undefined && done.status !== undefined) {
         try {
           await assertPiRecoveryHead(api, row, { requireOpen: false });
@@ -151,34 +161,7 @@ export async function publishPiPersistedReview(
   // Attribution before the open-PR gate: both-present needs no writes, so
   // only the exact head SHA is required (merged/closed still posted). A
   // missing effect requires the full open-PR gate before any write.
-  const { resolveSavedOutcomeAdvisoryInputs: resolveAdvisoryEarly } = await import("./server_recovery.ts");
-  let advisoryEarly: { previousFindings?: string[]; reviewRound?: number } = {};
-  if (!savedOutcome) {
-    try {
-      advisoryEarly = await resolveAdvisoryEarly(api, row, config.botUsername, { strict: true });
-    } catch (err) {
-      // Inconclusive history read: no blind POST, no settlement, no handoff.
-      logger(errorMessage(err));
-      throw err;
-    }
-  }
-  let attribution: Awaited<ReturnType<typeof readPiRecoveryAttribution>>;
-  try {
-    attribution = await readPiRecoveryAttribution({
-      ...attributionBase,
-      ...(savedOutcome ? { savedOutcome } : {}),
-      ...(!savedOutcome && config.blockingQuestionAuthors
-        ? { blockingQuestionAuthors: config.blockingQuestionAuthors }
-        : {}),
-      ...(!savedOutcome && config.trustedSenderLogins ? { trustedSenderLogins: config.trustedSenderLogins } : {}),
-      ...(advisoryEarly.previousFindings ? { previousFindings: advisoryEarly.previousFindings } : {}),
-      ...(advisoryEarly.reviewRound !== undefined ? { reviewRound: advisoryEarly.reviewRound } : {}),
-    });
-  } catch (err) {
-    // Inconclusive forge read: no blind POST, no settlement, no handoff.
-    logger(errorMessage(err));
-    throw err;
-  }
+  const attribution = await readAttribution();
   const outcome: PublishedReviewOutcome | undefined = savedOutcome ?? attribution.outcome;
   if (!savedOutcome && outcome && store && ownerToken && typeof store.saveRecoveryOutcome === "function") {
     try {
@@ -220,8 +203,8 @@ export async function publishPiPersistedReview(
     logger(`pi recovery row ${row.id} publishing durable outcome (no attributable effects yet)`);
   }
 
-  const previousFindings = advisoryEarly.previousFindings;
-  const reviewRound = advisoryEarly.reviewRound;
+  const previousFindings = advisoryInputs.previousFindings;
+  const reviewRound = advisoryInputs.reviewRound;
 
   return await publishReviewResult({
     api,

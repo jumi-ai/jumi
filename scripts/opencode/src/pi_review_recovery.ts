@@ -189,20 +189,7 @@ export async function readPiRecoveryAttribution(opts: {
   log?: ((message: string) => void) | undefined;
 }): Promise<PiRecoveryAttribution> {
   let outcome = opts.savedOutcome ?? undefined;
-  // Verdict trailer state and final posted status state differ when a hold
-  // posts `pending`: the verdict stays success/failure, the status is the
-  // hold. The incomplete-no-findings outcome posts no verdict at all.
-  let expectedState: "success" | "failure" | undefined;
-  let expectedStatusState: "success" | "failure" | "pending" | undefined;
-  let expectedTruncated: string | undefined;
-  let skipVerdictSearch = false;
-  if (outcome) {
-    expectedState = outcome.state;
-    expectedStatusState = postedStatusOfOutcome(outcome).state;
-    expectedTruncated = outcome.statusDescription;
-    skipVerdictSearch = outcome.incompleteNoFindings === true;
-    if (skipVerdictSearch) expectedState = undefined;
-  } else {
+  if (!outcome) {
     outcome = await resolvePiRecoveryOutcome({
       api: opts.api,
       owner: opts.owner,
@@ -220,21 +207,28 @@ export async function readPiRecoveryAttribution(opts: {
       skipLatches: opts.skipLatches,
       log: opts.log,
     });
-    if (outcome) {
-      expectedState = outcome.state;
-      expectedStatusState = postedStatusOfOutcome(outcome).state;
-      expectedTruncated = outcome.statusDescription;
-      skipVerdictSearch = outcome.incompleteNoFindings === true;
-      if (skipVerdictSearch) expectedState = undefined;
-    } else {
-      // `resolvePiRecoveryOutcome` returns undefined only for an incomplete
-      // verdict: no effective state/description exists to expect, so the
-      // attribution searches below run with both undefined (unchanged).
-      const effective = piRecoveryEffectiveDescription(opts.markdown);
-      expectedState = effective.state;
-      expectedStatusState = effective.state;
-      expectedTruncated = piRecoveryTruncatedDescription(effective.reason);
-    }
+  }
+  // Verdict trailer state and final posted status state differ when a hold
+  // posts `pending`: the verdict stays success/failure, the status is the
+  // hold. The incomplete-no-findings outcome posts no verdict at all.
+  let expectedState: "success" | "failure" | undefined;
+  let expectedStatusState: "success" | "failure" | "pending" | undefined;
+  let expectedTruncated: string | undefined;
+  let skipVerdictSearch = false;
+  if (outcome) {
+    expectedState = outcome.state;
+    expectedStatusState = postedStatusOfOutcome(outcome).state;
+    expectedTruncated = outcome.statusDescription;
+    skipVerdictSearch = outcome.incompleteNoFindings === true;
+    if (skipVerdictSearch) expectedState = undefined;
+  } else {
+    // `resolvePiRecoveryOutcome` returns undefined only for an incomplete
+    // verdict: no effective state/description exists to expect, so the
+    // attribution searches below run with both undefined (unchanged).
+    const effective = piRecoveryEffectiveDescription(opts.markdown);
+    expectedState = effective.state;
+    expectedStatusState = effective.state;
+    expectedTruncated = piRecoveryTruncatedDescription(effective.reason);
   }
   const attributionRunner = outcome?.runner ?? opts.runner;
   const verdict = skipVerdictSearch
