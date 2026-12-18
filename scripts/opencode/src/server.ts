@@ -60,6 +60,11 @@ import { pullAuthorCanPush } from "./permissions.ts";
 import { isPiFinalRetryMarker } from "./pi_final_retry.ts";
 import { isPiReviewTimeoutReason } from "./pi_profiles.ts";
 import { handlePiVisibilityTickError } from "./pi_visibility_admission.ts";
+import {
+  assertPiShutdownReleaseSettled,
+  isPiShutdownInterrupted,
+  releasePiShutdownLease,
+} from "./pi_shutdown_contract.ts";
 import type { EnqueueResult } from "./queue.ts";
 import { isQuotaWaitError, type QuotaCooldown } from "./quota.ts";
 import { handleReclaimPublishFailure } from "./reclaim_publish.ts";
@@ -200,6 +205,8 @@ export interface RunReviewJobExtras {
   workspacePreparer?: WorkspacePreparer;
   gitRunner?: GitRunner;
   abortSignal?: AbortSignal;
+  /** One-shot process SIGTERM/SIGINT only (never the shared/lease-loss signal). */
+  processShutdownSignal?: AbortSignal;
   heartbeatMs?: number;
   jobId?: string;
   breaker?: InfraCircuitBreaker;
@@ -1407,6 +1414,7 @@ async function settleCiAbsent(
       ...(typeof config.automergeEnabled === "boolean" ? { automergeEnabled: config.automergeEnabled } : {}),
       ...(extras.persistResult ? { persist: extras.persistResult } : {}),
       ...(extras.abortSignal ? { abortSignal: extras.abortSignal } : {}),
+      ...(extras.processShutdownSignal ? { processShutdownSignal: extras.processShutdownSignal } : {}),
       ...(extras.ciRelistDelayMs !== undefined ? { ciRelistDelayMs: extras.ciRelistDelayMs } : {}),
       ...(extras.piSeams ? { seams: piSeamsWithClock(extras.piSeams, extras.now) } : {}),
       assumeNoCi: true,
@@ -1736,6 +1744,7 @@ export async function processEngineTick(
             isCancelRequested: () => store.isCancelRequested(row.id),
             persist: runExtras.persistResult,
             abortSignal: abort.signal,
+            ...(extras.processShutdownSignal ? { processShutdownSignal: extras.processShutdownSignal } : {}),
             provenance: runExtras.provenance,
             forgeKind: effectiveConfig.forge,
             recordFindings: runExtras.recordFindings,
@@ -1833,7 +1842,7 @@ export async function processEngineTick(
     }
     return "processed";
   } catch (err) {
-    const shutdown = Boolean(extras.abortSignal?.aborted);
+    const shutdown = Boolean(extras.abortSignal?.aborted) || isPiShutdownInterrupted(err);
     const triedSuffix = describeTriedRunnersSuffix(err);
     const baseMessage = errorMessage(err);
     logger(
@@ -2096,6 +2105,23 @@ export async function processEngineTick(
     if (!shutdown && !abort.signal.aborted) {
       if (extras.breaker) extras.breaker.recordModelReached();
       else await store.recordRoleSuccess("engine");
+    }
+    if (isPiShutdownInterrupted(err)) {
+      // One-shot process shutdown: no settlement/cancel write, no failure
+      // publication; one fenced same-row release (or nonzero for reclaim).
+      const outcome = await releasePiShutdownLease({
+        store,
+        id: row.id,
+        jobKey: row.jobKey,
+        leasedBy,
+        logger,
+        recoverCommitted: async (current) => {
+          const publishedResult = await publishAndCompleteJob(store, api, config, current, logger);
+          recordJobCompleted(current.kind, publishedJobResult(current, publishedResult));
+        },
+      });
+      assertPiShutdownReleaseSettled(outcome, row.jobKey);
+      return "processed";
     }
     const settlement = await settleFailedEngineRow({
       store,
