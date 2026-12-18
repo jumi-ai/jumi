@@ -117,6 +117,59 @@ describe("github rate-limit header parsing", () => {
     expect(text).not.toContain("jumi_github_ratelimit_remaining{");
     expect(text).not.toContain("jumi_github_ratelimit_reset_seconds{");
   });
+
+  test("ownerless header-bearing responses count but record no rate-limit gauge", () => {
+    const headers = new Headers({
+      "x-ratelimit-limit": "5000",
+      "x-ratelimit-remaining": "4999",
+      "x-ratelimit-used": "1",
+      "x-ratelimit-reset": "1766000000",
+      "x-ratelimit-resource": "core",
+    });
+    recordGithubResponse({
+      component: "router",
+      route: githubRouteTemplate("/apps/jumi-ai"),
+      method: "GET",
+      status: 200,
+      headers,
+      installation: "jumi-ai",
+    });
+    recordGithubResponse({
+      component: "router",
+      route: githubRouteTemplate("/apps/jumi-ai"),
+      method: "GET",
+      status: 200,
+      headers,
+      installation: "unknown",
+    });
+    recordGithubResponse({
+      component: "router",
+      route: githubRouteTemplate("/graphql"),
+      method: "POST",
+      status: 200,
+      headers: new Headers({
+        "x-ratelimit-limit": "5000",
+        "x-ratelimit-remaining": "0",
+        "x-ratelimit-used": "5000",
+        "x-ratelimit-reset": "1766003600",
+        "x-ratelimit-resource": "graphql",
+      }),
+    });
+    const text = renderGithubMetrics();
+    expect(text).toContain(
+      'jumi_github_requests_total{component="router",route="/apps/{slug}",method="GET",status="2xx"} 2'
+    );
+    expect(text).toContain(
+      'jumi_github_requests_total{component="router",route="/graphql",method="POST",status="2xx"} 1'
+    );
+    expect(text).toContain('jumi_github_ratelimit_remaining{installation="jumi-ai",resource="core"} 4999');
+    expect(text).not.toContain('installation="unknown"');
+    expect(text).not.toContain('resource="graphql"');
+    const line = formatGithubRequestsLog();
+    expect(line).toContain("installation=jumi-ai");
+    expect(line).toContain("remaining=4999");
+    expect(line).not.toContain("unknown");
+  });
 });
 
 describe("github request counter", () => {
@@ -226,6 +279,39 @@ describe("github request counter", () => {
       'jumi_github_requests_total{component="job",route="/repos/{owner}/{repo}/actions/jobs/{job_id}/logs",method="GET",status="2xx"}'
     );
     expect(text).not.toContain("pipelines.actions.githubusercontent.com");
+  });
+
+  test("ownerless GET /apps/{slug} counts the route and records no unknown installation gauge", async () => {
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async () =>
+      jsonResponse(
+        200,
+        { permissions: { contents: "read" } },
+        {
+          "x-ratelimit-limit": "5000",
+          "x-ratelimit-remaining": "4998",
+          "x-ratelimit-used": "2",
+          "x-ratelimit-reset": "1766000000",
+          "x-ratelimit-resource": "core",
+        }
+      )) as unknown as typeof fetch;
+    try {
+      const api = new GithubAPI({
+        token: "ghs_secret_token",
+        component: "router",
+        apiUrl: "https://api.github.com",
+      });
+      expect(await api.getAppPermissions("jumi-ai")).toEqual({ contents: "read" });
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+    const text = renderGithubMetrics();
+    expect(text).toContain(
+      'jumi_github_requests_total{component="router",route="/apps/{slug}",method="GET",status="2xx"} 1'
+    );
+    expect(text).not.toContain("jumi_github_ratelimit_remaining{");
+    expect(text).not.toContain('installation="unknown"');
+    expect(formatGithubRequestsLog()).not.toContain("unknown");
   });
 });
 

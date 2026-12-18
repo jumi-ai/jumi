@@ -6,7 +6,9 @@
  * the same responses keep the latest headroom per installation and resource.
  * No request path, repository, PR number, branch, SHA, URL or token is ever a
  * metric label or log value; the only account name is the bounded installation
- * label (the installation's owner login, or `unknown`).
+ * label (the installation's owner login). Ownerless responses still count as
+ * requests, but their headers do not record headroom because they carry the
+ * deployment token's quota under no single installation.
  *
  * Long-running components serve the counters on `/metrics`; one-shot Jobs log
  * one `github-requests` line at exit so Loki can sum them.
@@ -260,6 +262,12 @@ export function recordGithubResponse(input: RecordGithubResponseInput): void {
   else requestCounts.set(key, { component: input.component, route: input.route, method, status, count: 1 });
 
   if (!input.headers) return;
+  const installation = normalizeInstallation(input.installation);
+  // Responses with no target (e.g. `GET /apps/{slug}`, viewer GraphQL, signed
+  // attachment downloads) still carry the deployment token's `x-ratelimit-*`
+  // headers. Recording them under `unknown` would double-count the installation
+  // they came from, so keep the request count above and skip the gauge update.
+  if (installation === "unknown") return;
   const parsed = parseGithubRateLimitHeaders(input.headers);
   if (
     parsed.remaining === undefined &&
@@ -269,7 +277,6 @@ export function recordGithubResponse(input: RecordGithubResponseInput): void {
   ) {
     return;
   }
-  const installation = normalizeInstallation(input.installation);
   const resource = parsed.resource ?? "unknown";
   const rateKey = `${installation}\0${resource}`;
   const current = rateLimits.get(rateKey) ?? { installation, resource };
