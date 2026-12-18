@@ -869,7 +869,13 @@ export async function handleGithubWebhookEvent(
                 } catch {
                   strictReviewLast = false;
                 }
-                const strictOutcome: { deferred?: boolean; reason?: string; liveTip?: string } = {};
+                const strictOutcome: {
+                  deferred?: boolean;
+                  reason?: string;
+                  liveTip?: string;
+                  deferFailure?: boolean;
+                  deferReason?: string;
+                } = {};
                 const strictJob = await shouldEnqueueStrictRefreshForPR({
                   pr: fullPr,
                   owner: strictOwner,
@@ -885,6 +891,12 @@ export async function handleGithubWebhookEvent(
                   reviewLast: strictReviewLast,
                   outcome: strictOutcome,
                 });
+                if (strictOutcome.deferFailure) {
+                  logger(
+                    `strict refresh defer failed for ${strictOwner}/${strictRepo}#${payload.pull_request.number} (${strictOutcome.deferReason ?? strictOutcome.reason ?? "unknown"})`
+                  );
+                  return json(503, { error: "strict refresh deferral failed" });
+                }
                 if (!strictJob && strictOutcome.deferred) {
                   const target = fullPr.base?.ref?.trim() || (payload.repository.default_branch ?? "").trim();
                   const recorded = await recordStrictDeferral(
@@ -1524,6 +1536,12 @@ export async function handleGithubWebhookEvent(
           strictPending,
           strictReviewLast
         );
+        if (strict.deferFailure) {
+          logger(
+            `strict refresh defer failed for ${pushOwner ?? ""}/${pushRepo ?? ""} (${strict.deferReason ?? strict.reason ?? "unknown"})`
+          );
+          return json(503, { error: "strict refresh deferral failed" });
+        }
         for (const partial of strict.jobs) {
           const job: IssueJob = {
             ...partial,

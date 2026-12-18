@@ -841,8 +841,9 @@ describe("GitHub strict refresh moves past current heads (#1375)", () => {
 
     const slots = new MemoryStrictRefreshSlotStore();
     const failingSlots = Object.assign(Object.create(slots), {
-      ensureAdmitNextDue: async () => false,
-      getSlot: async () => undefined,
+      ensureAdmitNextDeferred: async () => {
+        throw new Error("slot store down");
+      },
     });
     const { api: okApi } = liveGithub({
       pulls: replayPulls(),
@@ -906,7 +907,7 @@ describe("GitHub strict refresh moves past current heads (#1375)", () => {
     expect(await slots.listAdmitNextDue(1_000)).toEqual([{ owner: "o", repo: "r", baseBranch: "main" }]);
   });
 
-  test("a repository lookup failure with a held slot stays deferred", async () => {
+  test("a repository lookup failure with a held slot sets the deferred flag and keeps the holder", async () => {
     const slots = new MemoryStrictRefreshSlotStore();
     await slots.tryAdmit({
       owner: "o",
@@ -936,7 +937,141 @@ describe("GitHub strict refresh moves past current heads (#1375)", () => {
       enqueue: async () => ({ queued: true, key: "k" }),
     });
     expect(outcome.outcome).toBe("deferred");
-    expect((await slots.getSlot("o", "r", "main"))?.prNumber).toBe(1363);
+    const held = await slots.getSlot("o", "r", "main");
+    expect(held?.prNumber).toBe(1363);
+    expect(held?.admitNextDeferred).toBe(true);
     expect(await slots.listAdmitNextDue(FAR_FUTURE_MS)).toHaveLength(0);
+    await slots.releaseIfHolder("o", "r", "main", 1363, "head-1363", { nowMs: 3_000 });
+    expect(await slots.listAdmitNextDue(3_000)).toEqual([{ owner: "o", repo: "r", baseBranch: "main" }]);
+  });
+
+  test("a list lookup failure with a held slot sets the deferred flag and keeps the holder", async () => {
+    const slots = new MemoryStrictRefreshSlotStore();
+    await slots.tryAdmit({
+      owner: "o",
+      repo: "r",
+      baseBranch: "main",
+      prNumber: 1363,
+      headSha: "head-1363",
+      baseSha: "base-old",
+      admittedAtMs: 1_000,
+      updatedAtMs: 1_000,
+    });
+    const { api } = liveGithub({
+      pulls: replayPulls(),
+      behind: replayBehind,
+      list: async () => {
+        throw new Error("GitHub GET /repos/o/r/pulls → 503");
+      },
+    });
+    const outcome = await enqueueStrictRefreshForGreenReview({
+      rawBody: statusPayload("head-1371"),
+      delivery: "d1",
+      api: api as never,
+      policy,
+      slots,
+      log: () => undefined,
+      nowMs: 2_000,
+      enqueue: async () => ({ queued: true, key: "k" }),
+    });
+    expect(outcome.outcome).toBe("deferred");
+    const held = await slots.getSlot("o", "r", "main");
+    expect(held?.prNumber).toBe(1363);
+    expect(held?.admitNextDeferred).toBe(true);
+    await slots.releaseIfHolder("o", "r", "main", 1363, "head-1363", { nowMs: 3_000 });
+    expect(await slots.listAdmitNextDue(3_000)).toEqual([{ owner: "o", repo: "r", baseBranch: "main" }]);
+  });
+
+  test("a push scan list failure with a held slot sets the deferred flag and keeps the holder", async () => {
+    const slots = new MemoryStrictRefreshSlotStore();
+    await slots.tryAdmit({
+      owner: "o",
+      repo: "r",
+      baseBranch: "main",
+      prNumber: 1363,
+      headSha: "head-1363",
+      baseSha: "base-old",
+      admittedAtMs: 1_000,
+      updatedAtMs: 1_000,
+    });
+    const { api } = liveGithub({
+      pulls: replayPulls(),
+      behind: replayBehind,
+      list: async () => {
+        throw new Error("GitHub GET /repos/o/r/pulls → 503");
+      },
+    });
+    const result = await shouldEnqueueStrictRefreshOnPush(pushPayload(), policy, api as never, undefined, slots, 1_000);
+    expect(result.jobs).toHaveLength(0);
+    expect(result.deferred).toBe(true);
+    expect(result.deferFailure).toBeUndefined();
+    const held = await slots.getSlot("o", "r", "main");
+    expect(held?.prNumber).toBe(1363);
+    expect(held?.admitNextDeferred).toBe(true);
+    await slots.releaseIfHolder("o", "r", "main", 1363, "head-1363", { nowMs: 2_000 });
+    expect(await slots.listAdmitNextDue(2_000)).toEqual([{ owner: "o", repo: "r", baseBranch: "main" }]);
+  });
+
+  test("a sibling deferral write failure reports failure and keeps the admitted intent", async () => {
+    class RejectingDeferralStore extends MemoryStrictRefreshSlotStore {
+      override async ensureAdmitNextDeferred(): Promise<boolean> {
+        throw new Error("strict_refresh_slots write failed");
+      }
+    }
+    const slots = new RejectingDeferralStore();
+    const pulls = [...replayPulls(), pull(1380)];
+    const { api } = liveGithub({
+      pulls,
+      behind: behindMap({ "head-1371": 2, "head-1380": 2 }),
+      statuses: (head) => {
+        if (head === "head-1380") throw new Error("GitHub GET /repos/o/r/commits/head-1380/status → 503");
+        return [reviewCheck("success")];
+      },
+    });
+    const queued: IssueJob[] = [];
+    const outcome = await enqueueStrictRefreshForGreenReview({
+      rawBody: statusPayload("head-1371"),
+      delivery: "d1",
+      api: api as never,
+      policy,
+      slots,
+      log: () => undefined,
+      nowMs: 1_000,
+      enqueue: async (job) => {
+        queued.push(job);
+        return { queued: true, key: `strict:${job.prNumber}` };
+      },
+    });
+    expect(outcome.outcome).toBe("failed");
+    expect(queued).toHaveLength(0);
+    const held = await slots.getSlot("o", "r", "main");
+    expect(held?.prNumber).toBe(1371);
+    expect(held?.pendingJob?.prNumber).toBe(1371);
+    expect(held?.admitNextDeferred).toBeUndefined();
+  });
+
+  test("a push sibling deferral write failure reports failure and keeps the admitted intent", async () => {
+    class RejectingDeferralStore extends MemoryStrictRefreshSlotStore {
+      override async ensureAdmitNextDeferred(): Promise<boolean> {
+        throw new Error("strict_refresh_slots write failed");
+      }
+    }
+    const slots = new RejectingDeferralStore();
+    const pulls = [...replayPulls(), pull(1380)];
+    const { api } = liveGithub({
+      pulls,
+      behind: behindMap({ "head-1371": 2, "head-1380": 2 }),
+      statuses: (head) => {
+        if (head === "head-1380") throw new Error("GitHub GET /repos/o/r/commits/head-1380/status → 503");
+        return [reviewCheck("success")];
+      },
+    });
+    const result = await shouldEnqueueStrictRefreshOnPush(pushPayload(), policy, api as never, undefined, slots, 1_000);
+    expect(result.jobs).toHaveLength(1);
+    expect(result.jobs[0]?.prNumber).toBe(1371);
+    expect(result.deferFailure).toBe(true);
+    const held = await slots.getSlot("o", "r", "main");
+    expect(held?.prNumber).toBe(1371);
+    expect(held?.pendingJob?.prNumber).toBe(1371);
   });
 });

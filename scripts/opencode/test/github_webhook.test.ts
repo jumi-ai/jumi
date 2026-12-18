@@ -10,6 +10,7 @@ import {
 import { MemoryReviewJobStore, QueueUnavailableError, WORKER_JOB_KINDS } from "../src/review_jobs.ts";
 import { MemoryRouterSitStore } from "../src/router_sits.ts";
 import { createFetchHandler } from "../src/server.ts";
+import { MemoryStrictRefreshSlotStore } from "../src/strict_refresh_queue.ts";
 import type { IssueJob, ReviewJob } from "../src/types.ts";
 import type { WorkerQueueLike } from "../src/worker.ts";
 import { createWorkerFetchHandler } from "../src/worker_server.ts";
@@ -23,6 +24,7 @@ import {
   makeLinkedIssue,
   makePayload,
   makePR,
+  makePushPayload,
   makeRepo,
   makeUser,
   makeWorkerConfig,
@@ -904,8 +906,9 @@ describe("POST /webhooks/github", () => {
         },
       });
       const failingSlots = Object.assign(Object.create(base.store.strictSlots), {
-        ensureAdmitNextDue: async () => false,
-        getSlot: async () => undefined,
+        ensureAdmitNextDeferred: async () => {
+          throw new Error("slot store down");
+        },
       });
       const deps = { ...base.deps, strictSlots: failingSlots };
       const response = await handleGithubWebhookEvent(
@@ -917,6 +920,116 @@ describe("POST /webhooks/github", () => {
       );
       expect(response.status).toBe(503);
       expect(base.store.rows).toHaveLength(0);
+    });
+
+    test("a deferred scan with a held slot flags the holder for the next admit-next", async () => {
+      const base = strictReconcileDeps(strictFullPr("behind"), {
+        listOpenPulls: async () => {
+          throw new Error("GitHub GET /repos/kirmanak/demo/pulls → 503");
+        },
+      });
+      await base.store.strictSlots.tryAdmit({
+        owner: "kirmanak",
+        repo: "demo",
+        baseBranch: "main",
+        prNumber: 200,
+        headSha: "head-200",
+        baseSha: "basesha",
+        admittedAtMs: 1_000,
+        updatedAtMs: 1_000,
+      });
+      const response = await handleGithubWebhookEvent(
+        synchronizeRaw(),
+        "pull_request",
+        "delivery-deferred-held",
+        strictPolicy(),
+        base.deps as never
+      );
+      expect(response.status).toBe(202);
+      const held = await base.store.strictSlots.getSlot("kirmanak", "demo", "main");
+      expect(held?.prNumber).toBe(200);
+      expect(held?.admitNextDeferred).toBe(true);
+      await base.store.strictSlots.releaseIfHolder("kirmanak", "demo", "main", 200, "head-200", { nowMs: 3_000 });
+      expect(await base.store.strictSlots.listAdmitNextDue(3_000)).toEqual([
+        { owner: "kirmanak", repo: "demo", baseBranch: "main" },
+      ]);
+    });
+
+    test("a sibling deferral write failure reports failure and keeps the admitted intent", async () => {
+      const fullPr = strictFullPr("behind");
+      const sibling = {
+        ...fullPr,
+        number: 8,
+        html_url: "https://github.com/kirmanak/demo/pull/8",
+        head: { ...fullPr.head, ref: "jumi/issue-13-fix", sha: "head8" },
+        created_at: "2026-05-24T00:00:00Z",
+        updated_at: "2026-05-24T00:00:00Z",
+      };
+      const base = strictReconcileDeps(fullPr, {
+        listOpenPulls: async () => [fullPr, sibling],
+        getPR: async (_o: string, _r: string, number: number) => (number === 8 ? sibling : fullPr),
+        getBranchHeadSha: async () => "base-tip",
+        compareCommits: async () => ({ behind_by: 2 }),
+        listCommitStatuses: async (_o: string, _r: string, head: string) => {
+          if (head === "head8") throw new Error("GitHub GET /repos/kirmanak/demo/commits/head8/status → 503");
+          return [{ context: "jumi/opencode-review", state: "success" }];
+        },
+      });
+      const failingSlots = new (class extends MemoryStrictRefreshSlotStore {
+        override async ensureAdmitNextDeferred(): Promise<boolean> {
+          throw new Error("strict_refresh_slots write failed");
+        }
+      })();
+      const deps = { ...base.deps, strictSlots: failingSlots };
+      const response = await handleGithubWebhookEvent(
+        synchronizeRaw(),
+        "pull_request",
+        "delivery-sibling-defer-fail",
+        strictPolicy(),
+        deps as never
+      );
+      expect(response.status).toBe(503);
+      expect(base.workerJobs).toHaveLength(0);
+      expect(base.store.rows).toHaveLength(0);
+      const held = await failingSlots.getSlot("kirmanak", "demo", "main");
+      expect(held?.prNumber).toBe(7);
+      expect(held?.pendingJob?.prNumber).toBe(7);
+    });
+
+    test("a push whose deferral cannot be recorded reports failure for redelivery", async () => {
+      const store = new MemoryReviewJobStore();
+      const failingSlots = new (class extends MemoryStrictRefreshSlotStore {
+        override async ensureAdmitNextDeferred(): Promise<boolean> {
+          throw new Error("strict_refresh_slots write failed");
+        }
+      })();
+      let listCalls = 0;
+      const deps = {
+        review: store,
+        strictSlots: failingSlots,
+        worker: {
+          queue: { enqueue: async () => ({ key: "k", queued: true }) },
+          api: {
+            listOpenPulls: async () => {
+              listCalls += 1;
+              if (listCalls === 1) return [];
+              throw new Error("GitHub GET /repos/kirmanak/demo/pulls → 503");
+            },
+            getRepo: async () => githubRepo,
+            getRepoFile: async () => ({ found: false }),
+          },
+        },
+        logger: () => {},
+      };
+      const raw = encodeJson(makePushPayload({ repository: githubRepo }));
+      const response = await handleGithubWebhookEvent(
+        raw,
+        "push",
+        "delivery-push-defer-fail",
+        strictPolicy(),
+        deps as never
+      );
+      expect(response.status).toBe(503);
     });
   });
 

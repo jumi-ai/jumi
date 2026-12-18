@@ -70,9 +70,11 @@ function liveGithub(opts: {
   behind: (head: string) => number;
   compare?: (owner: string, repo: string, basehead: string) => Promise<{ behind_by: number }>;
   statuses?: (headSha: string) => Check[];
+  list?: () => Promise<Pull[]>;
+  repo?: () => Promise<typeof repoInfo>;
 }) {
   const api = {
-    listOpenPulls: async () => opts.pulls,
+    listOpenPulls: async () => (opts.list ? opts.list() : opts.pulls),
     getPR: async (_o: string, _r: string, number: number) => {
       const found = opts.pulls.find((pr) => pr.number === number);
       if (!found) throw new Error(`GitHub GET /repos/o/r/pulls/${number} → 404`);
@@ -88,7 +90,7 @@ function liveGithub(opts: {
       opts.statuses ? opts.statuses(headSha) : [reviewCheck("success")],
     listCheckRuns: async () => [],
     getRepoFile: async () => ({ found: false }),
-    getRepo: async () => repoInfo,
+    getRepo: async () => (opts.repo ? opts.repo() : repoInfo),
   } as never;
   return { api };
 }
@@ -263,6 +265,43 @@ describePg("GitHub strict refresh moves past current heads on postgres (#1375)",
     });
     expect(enqueued).toHaveLength(1);
     expect(enqueued[0]?.prNumber).toBe(1380);
+  });
+
+  test("a held slot and failed repository lookup set admit_next_deferred and release creates the obligation", async () => {
+    await slots.tryAdmit({
+      owner: "o",
+      repo: "r",
+      baseBranch: "main",
+      prNumber: 1363,
+      headSha: "head-1363",
+      baseSha: "base-old",
+      admittedAtMs: 1_000,
+      updatedAtMs: 1_000,
+    });
+    const { api } = liveGithub({
+      pulls: replayPulls(),
+      behind: replayBehind,
+      repo: async () => {
+        throw new Error("GitHub GET /repos/o/r → 503");
+      },
+    });
+    const outcome = await enqueueStrictRefreshForGreenReview({
+      rawBody: statusPayload("head-1371"),
+      delivery: "d1",
+      api: api as never,
+      policy,
+      slots,
+      log: () => undefined,
+      nowMs: 2_000,
+      enqueue: async () => ({ queued: true, key: "k" }),
+    });
+    expect(outcome.outcome).toBe("deferred");
+    const held = await slots.getSlot("o", "r", "main");
+    expect(held?.prNumber).toBe(1363);
+    expect(held?.admitNextDeferred).toBe(true);
+    expect(await slots.listAdmitNextDue(FAR_FUTURE_MS)).toHaveLength(0);
+    await slots.releaseIfHolder("o", "r", "main", 1363, "head-1363", { nowMs: 3_000 });
+    expect(await slots.listAdmitNextDue(3_000)).toEqual([{ owner: "o", repo: "r", baseBranch: "main" }]);
   });
 
   test("a disarmed behind PR earns no refresh and the obligation is consumed", async () => {

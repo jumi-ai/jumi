@@ -173,7 +173,8 @@ function strictRefreshIssueNumber(pr: Pull, owner: string, repo: string, botUser
 
 /**
  * Record the durable admit-next obligation for a strict-refresh target.
- * `held` means a slot already owns the target, so the deferral is covered;
+ * `held` means a slot already owns the target and now carries the deferred
+ * admit-next flag (converted to a due obligation on release or handoff);
  * `failed` means the target or store is missing or the write failed and
  * GitHub webhook callers must report failure for redelivery.
  */
@@ -188,15 +189,20 @@ export async function recordStrictDeferral(
   const baseBranch = (target ?? "").trim();
   if (!baseBranch || !slots) return "failed";
   try {
-    if (await slots.ensureAdmitNextDue(owner, repo, baseBranch, nowMs)) return "recorded";
+    const recorded = await slots.ensureAdmitNextDeferred(owner, repo, baseBranch, nowMs);
+    if (!recorded) {
+      log?.(`strict refresh defer failed: no durable obligation for ${owner}/${repo}#${baseBranch}`);
+      return "failed";
+    }
   } catch (err) {
     log?.(`strict refresh defer failed: ${errorMessage(err)}`);
     return "failed";
   }
   try {
     const held = await slots.getSlot(owner, repo, baseBranch);
-    return held ? "held" : "failed";
-  } catch {
+    return held ? "held" : "recorded";
+  } catch (err) {
+    log?.(`strict refresh defer failed: ${errorMessage(err)}`);
     return "failed";
   }
 }
@@ -204,8 +210,9 @@ export async function recordStrictDeferral(
 /**
  * Record deferred work discovered while a sibling is admitted or held: the
  * obligation lives on the held slot (converted to admit-next on release or
- * handoff) or as a due admit-next row on a free branch. Failing to write the
- * obligation leaves the wake dropped, so callers log it.
+ * handoff) or as a due admit-next row on a free branch. Returns false when
+ * no durable obligation could be written so callers report failure for
+ * redelivery instead of answering success.
  */
 async function recordStrictSiblingDeferral(opts: {
   slots: StrictRefreshSlotStore | undefined;
@@ -215,16 +222,28 @@ async function recordStrictSiblingDeferral(opts: {
   reason: string;
   nowMs: number;
   log?: (message: string) => void;
-}): Promise<void> {
-  if (!opts.slots || !opts.baseBranch) return;
+}): Promise<boolean> {
+  if (!opts.slots || !opts.baseBranch) {
+    opts.log?.(
+      `strict refresh defer failed: ${opts.baseBranch ? "slot store missing" : "target branch missing"} for ${opts.owner}/${opts.repo} (${opts.reason})`
+    );
+    return false;
+  }
   try {
     const recorded = await opts.slots.ensureAdmitNextDeferred(opts.owner, opts.repo, opts.baseBranch, opts.nowMs);
-    if (!recorded) return;
+    if (!recorded) {
+      opts.log?.(
+        `strict refresh defer failed: no durable obligation for ${opts.owner}/${opts.repo}#${opts.baseBranch} (${opts.reason})`
+      );
+      return false;
+    }
     opts.log?.(
       `strict refresh wake deferred for ${opts.owner}/${opts.repo}#${opts.baseBranch} (${opts.reason}; tick retries)`
     );
+    return true;
   } catch (err) {
     opts.log?.(`strict refresh defer failed: ${errorMessage(err)}`);
+    return false;
   }
 }
 
@@ -253,6 +272,8 @@ export async function shouldEnqueueStrictRefreshOnPush(
   jobs: Array<Omit<IssueJob, "delivery" | "receivedAt"> & { mergeOnly: true; strictRefresh: true }>;
   reason?: string;
   deferred?: boolean;
+  deferFailure?: boolean;
+  deferReason?: string;
 }> {
   const branch = pushBranchName(payload.ref);
   if (!branch) return { jobs: [] };
@@ -265,21 +286,25 @@ export async function shouldEnqueueStrictRefreshOnPush(
     log?.(`repository not allowed: ${errorMessage(err)}`);
     return { jobs: [], reason: "repository not allowed" };
   }
+  const recordPushDeferral = async (reason: string): Promise<boolean> => {
+    if (opts?.recordDefer === false) return true;
+    const recorded = await recordStrictDeferral(slots, owner, repo, branch, nowMs ?? Date.now(), log);
+    if (recorded === "failed") return false;
+    log?.(`strict refresh push wake deferred for ${owner}/${repo}#${branch} (${reason}; tick retries)`);
+    return true;
+  };
   let pulls: Pull[];
   try {
     pulls = await api.listOpenPulls(owner, repo);
   } catch (err) {
     log?.(`strict refresh open-pull lookup failed: ${errorMessage(err)}`);
-    if (slots && opts?.recordDefer !== false) {
-      try {
-        const recorded = await slots.ensureAdmitNextDeferred(owner, repo, branch, nowMs ?? Date.now());
-        if (recorded)
-          log?.(`strict refresh push wake deferred for ${owner}/${repo}#${branch} (open-pull lookup failed)`);
-      } catch (deferErr) {
-        log?.(`strict refresh push defer failed: ${errorMessage(deferErr)}`);
-      }
-    }
-    return { jobs: [], reason: "open-pull lookup failed", deferred: true };
+    const recorded = await recordPushDeferral("open-pull lookup failed");
+    return {
+      jobs: [],
+      reason: "open-pull lookup failed",
+      deferred: true,
+      ...(recorded ? {} : { deferFailure: true, deferReason: "open-pull lookup failed deferral not recorded" }),
+    };
   }
   const pushedBase = payload.after ?? "";
   const defaultBranch = payload.repository.default_branch;
@@ -318,19 +343,13 @@ export async function shouldEnqueueStrictRefreshOnPush(
       }
     }
     if (strict === "unknown") {
-      if (slots && opts?.recordDefer !== false) {
-        try {
-          const recorded = await slots.ensureAdmitNextDeferred(owner, repo, branch, nowMs ?? Date.now());
-          if (recorded) {
-            log?.(
-              `strict refresh push wake deferred for ${owner}/${repo}#${branch} (strictness unknown; tick retries)`
-            );
-          }
-        } catch (err) {
-          log?.(`strict refresh push defer failed: ${errorMessage(err)}`);
-        }
-      }
-      return { jobs: [], reason: "strictness unknown", deferred: true };
+      const recorded = await recordPushDeferral("strictness unknown");
+      return {
+        jobs: [],
+        reason: "strictness unknown",
+        deferred: true,
+        ...(recorded ? {} : { deferFailure: true, deferReason: "strictness unknown deferral not recorded" }),
+      };
     }
     return { jobs: [] };
   }
@@ -400,19 +419,13 @@ export async function shouldEnqueueStrictRefreshOnPush(
       // Transient tip/compare failures, pending follow-ups, read failures and
       // a kept holder whose review is not ready must defer through the durable
       // admit-next obligation so a tick retries instead of dropping the wake.
-      if (slots && opts?.recordDefer !== false) {
-        try {
-          const recorded = deferReason
-            ? await slots.ensureAdmitNextDeferred(owner, repo, branch, nowMs ?? Date.now())
-            : await slots.ensureAdmitNextDue(owner, repo, branch, nowMs ?? Date.now());
-          if (recorded) {
-            log?.(`strict refresh push wake deferred for ${owner}/${repo}#${branch} (${reason}; tick retries)`);
-          }
-        } catch (err) {
-          log?.(`strict refresh push defer failed: ${errorMessage(err)}`);
-        }
-      }
-      return { jobs: [], reason, deferred: true };
+      const recorded = await recordPushDeferral(reason);
+      return {
+        jobs: [],
+        reason,
+        deferred: true,
+        ...(recorded ? {} : { deferFailure: true, deferReason: `${reason} deferral not recorded` }),
+      };
     }
     return { jobs: [] };
   }
@@ -433,7 +446,7 @@ export async function shouldEnqueueStrictRefreshOnPush(
     };
   }
   const now = nowMs ?? Date.now();
-  const outcome: { deferred?: boolean; reason?: string } = {};
+  const outcome: { deferred?: boolean; reason?: string; deferFailure?: boolean; deferReason?: string } = {};
   try {
     const admitted = await reconcileStrictSlotForCandidates({
       slots,
@@ -459,8 +472,8 @@ export async function shouldEnqueueStrictRefreshOnPush(
     });
     // The sibling deferral is recorded after admission so tryAdmit/handoff
     // cannot wipe the branch-level obligation it leaves behind.
-    if ((deferReason || outcome.deferred) && slots && (admitted || opts?.recordDefer !== false)) {
-      await recordStrictSiblingDeferral({
+    if ((deferReason || outcome.deferred) && (admitted || opts?.recordDefer !== false)) {
+      const recorded = await recordStrictSiblingDeferral({
         slots,
         owner,
         repo,
@@ -469,11 +482,20 @@ export async function shouldEnqueueStrictRefreshOnPush(
         nowMs: now,
         ...(log ? { log } : {}),
       });
+      if (!recorded) {
+        outcome.deferFailure = true;
+        outcome.deferReason ??= deferReason ?? outcome.reason ?? "sibling deferral not recorded";
+      }
     }
     if (!admitted) {
-      return outcome.deferred
-        ? { jobs: [], ...(outcome.reason ? { reason: outcome.reason } : {}), deferred: true }
-        : { jobs: [] };
+      return {
+        jobs: [],
+        ...(outcome.reason ? { reason: outcome.reason } : {}),
+        ...(outcome.deferred ? { deferred: true } : {}),
+        ...(outcome.deferFailure
+          ? { deferFailure: true, ...(outcome.deferReason ? { deferReason: outcome.deferReason } : {}) }
+          : {}),
+      };
     }
     return {
       jobs: [
@@ -487,18 +509,19 @@ export async function shouldEnqueueStrictRefreshOnPush(
           baseSha: effectiveBase,
         }),
       ],
+      ...(outcome.deferFailure
+        ? { deferFailure: true, ...(outcome.deferReason ? { deferReason: outcome.deferReason } : {}) }
+        : {}),
     };
   } catch (err) {
     log?.(`strict refresh slot reconcile failed: ${errorMessage(err)}`);
-    if (slots && opts?.recordDefer !== false) {
-      try {
-        if (deferReason) await slots.ensureAdmitNextDeferred(owner, repo, branch, nowMs ?? Date.now());
-        else await slots.ensureAdmitNextDue(owner, repo, branch, nowMs ?? Date.now());
-      } catch (deferErr) {
-        log?.(`strict refresh push defer failed: ${errorMessage(deferErr)}`);
-      }
-    }
-    return { jobs: [], reason: "slot reconcile failed", deferred: true };
+    const recorded = await recordPushDeferral("slot reconcile failed");
+    return {
+      jobs: [],
+      reason: "slot reconcile failed",
+      deferred: true,
+      ...(recorded ? {} : { deferFailure: true, deferReason: "slot reconcile deferral not recorded" }),
+    };
   }
 }
 
@@ -738,7 +761,7 @@ async function reconcileStrictSlotForCandidates(opts: {
   currentPrNumbers?: readonly number[];
   deferredReason?: string;
   retryDue?: boolean;
-  outcome?: { deferred?: boolean; reason?: string };
+  outcome?: { deferred?: boolean; reason?: string; deferFailure?: boolean; deferReason?: string };
   nowMs: number;
   log?: (message: string) => void;
 }): Promise<Pull | undefined> {
@@ -849,6 +872,14 @@ async function reconcileStrictSlotForCandidates(opts: {
     log?.(`strict refresh slot ${owner}/${repo}#${baseBranch} admitted #${next.number}`);
     return next;
   };
+  const recordOutcomeDeferral = async () => {
+    if (!opts.outcome?.deferred) return;
+    const recorded = await recordStrictDeferral(slots, owner, repo, baseBranch, nowMs, log);
+    if (recorded === "failed") {
+      opts.outcome.deferFailure = true;
+      opts.outcome.deferReason ??= "admit-next recording failed";
+    }
+  };
   const held = await slots.getSlot(owner, repo, baseBranch);
   if (!held) {
     const terminal = await slots.getTerminal(owner, repo, baseBranch);
@@ -867,13 +898,7 @@ async function reconcileStrictSlotForCandidates(opts: {
         nowMs,
         ...(held.generation !== undefined ? { expectedGeneration: held.generation } : {}),
       });
-      if (opts.outcome?.deferred) {
-        try {
-          await slots.ensureAdmitNextDue(owner, repo, baseBranch, nowMs);
-        } catch (err) {
-          log?.(`strict refresh slot defer failed: ${errorMessage(err)}`);
-        }
-      }
+      await recordOutcomeDeferral();
       log?.(`strict refresh slot ${owner}/${repo}#${baseBranch} timed out for #${held.prNumber}`);
       return undefined;
     }
@@ -904,13 +929,7 @@ async function reconcileStrictSlotForCandidates(opts: {
       nowMs,
       ...(held.generation !== undefined ? { expectedGeneration: held.generation } : {}),
     });
-    if (opts.outcome?.deferred) {
-      try {
-        await slots.ensureAdmitNextDue(owner, repo, baseBranch, nowMs);
-      } catch (err) {
-        log?.(`strict refresh slot defer failed: ${errorMessage(err)}`);
-      }
-    }
+    await recordOutcomeDeferral();
     log?.(`strict refresh slot ${owner}/${repo}#${baseBranch} released (holder #${held.prNumber} current)`);
     return undefined;
   }
@@ -1106,7 +1125,7 @@ export async function shouldEnqueueStrictRefreshForPR(opts: {
   reviewLast?: boolean;
   /** Review-success scan: skip the triggering PR's own gates and let the ordered scan choose. */
   scanAllCandidates?: boolean;
-  outcome?: { deferred?: boolean; reason?: string; liveTip?: string };
+  outcome?: { deferred?: boolean; reason?: string; liveTip?: string; deferFailure?: boolean; deferReason?: string };
 }): Promise<(Omit<IssueJob, "delivery" | "receivedAt"> & { mergeOnly: true; strictRefresh: true }) | null> {
   const { owner, repo, policy, api } = opts;
   const gitea = isGiteaStrictForge(api, policy as { forgeKind?: string });
@@ -1325,7 +1344,7 @@ export async function shouldEnqueueStrictRefreshForPR(opts: {
   const recordSiblingDeferral = async () => {
     const why = collected.deferredReason ?? opts.outcome?.reason;
     if (!why) return;
-    await recordStrictSiblingDeferral({
+    const recorded = await recordStrictSiblingDeferral({
       slots,
       owner,
       repo,
@@ -1334,6 +1353,10 @@ export async function shouldEnqueueStrictRefreshForPR(opts: {
       nowMs: now,
       ...(opts.log ? { log: opts.log } : {}),
     });
+    if (!recorded && opts.outcome) {
+      opts.outcome.deferFailure = true;
+      opts.outcome.deferReason ??= why;
+    }
   };
   if (ready.length === 0) {
     let keptReason: string | undefined;
@@ -1573,7 +1596,13 @@ export async function shouldEnqueueStrictRefreshOnReviewGreen(opts: {
     );
     if (liveStrict === "unknown") return defer(baseBranch);
     if (liveStrict !== "strict") return { job: null, deferred: false };
-    const outcome: { deferred?: boolean; reason?: string; liveTip?: string } = {};
+    const outcome: {
+      deferred?: boolean;
+      reason?: string;
+      liveTip?: string;
+      deferFailure?: boolean;
+      deferReason?: string;
+    } = {};
     const scanPr: Pull =
       fresh.base?.ref?.trim() === baseBranch ? fresh : { ...fresh, base: { ...fresh.base, ref: baseBranch } };
     let liveJob: Awaited<ReturnType<typeof shouldEnqueueStrictRefreshForPR>>;
@@ -1598,7 +1627,21 @@ export async function shouldEnqueueStrictRefreshOnReviewGreen(opts: {
       log?.(`strict refresh review-green reconcile failed: ${errorMessage(err)}`);
       return defer(baseBranch);
     }
-    if (liveJob) return { job: liveJob, deferred: outcome.deferred === true };
+    if (liveJob)
+      return {
+        job: liveJob,
+        deferred: outcome.deferred === true,
+        ...(outcome.deferFailure
+          ? { deferFailure: true, deferReason: outcome.deferReason ?? "sibling deferral not recorded" }
+          : {}),
+      };
+    if (outcome.deferFailure)
+      return {
+        job: null,
+        deferred: false,
+        deferFailure: true,
+        deferReason: outcome.deferReason ?? "admit-next recording failed",
+      };
     if (outcome.deferred) return defer(baseBranch);
     return { job: null, deferred: false };
   }
@@ -1696,6 +1739,13 @@ export async function shouldEnqueueStrictRefreshOnReviewGreen(opts: {
     }
   }
   let job: Awaited<ReturnType<typeof shouldEnqueueStrictRefreshForPR>>;
+  const prOutcome: {
+    deferred?: boolean;
+    reason?: string;
+    liveTip?: string;
+    deferFailure?: boolean;
+    deferReason?: string;
+  } = {};
   try {
     job = await shouldEnqueueStrictRefreshForPR({
       pr: fresh,
@@ -1711,12 +1761,27 @@ export async function shouldEnqueueStrictRefreshOnReviewGreen(opts: {
       nowMs: now,
       ...(opts.hasPendingFollowUp ? { hasPendingFollowUp: opts.hasPendingFollowUp } : {}),
       ...(opts.reviewLast ? { reviewLast: true as const } : {}),
+      outcome: prOutcome,
     });
   } catch (err) {
     log?.(`strict refresh review-green reconcile failed: ${errorMessage(err)}`);
     return defer(baseBranch);
   }
-  if (job) return { job, deferred: false };
+  if (job)
+    return {
+      job,
+      deferred: false,
+      ...(prOutcome.deferFailure
+        ? { deferFailure: true, deferReason: prOutcome.deferReason ?? "sibling deferral not recorded" }
+        : {}),
+    };
+  if (prOutcome.deferFailure)
+    return {
+      job: null,
+      deferred: false,
+      deferFailure: true,
+      deferReason: prOutcome.deferReason ?? "admit-next recording failed",
+    };
   // The head proved green above; a null below with a free slot means the
   // second read hit a transient (open-pull/slot/verdict re-read) rather
   // than terminal evidence, so record the admit-next obligation instead of
@@ -1799,7 +1864,7 @@ export async function enqueueStrictRefreshForGreenReview(opts: {
     // The payload already proved green; without the pull list the base
     // branch is unknown, so fall back to the repo default for the durable
     // admit-next obligation (the common single-branch case). A held slot
-    // makes the defer a no-op. When no branch can be resolved or recording
+    // carries the deferred flag. When no branch can be resolved or recording
     // fails, GitHub reports failure so the webhook is redelivered.
     let branch = (opts.defaultBranch ?? "").trim();
     if (!branch && typeof opts.api.getRepo === "function") {
@@ -1865,6 +1930,10 @@ export async function enqueueStrictRefreshForGreenReview(opts: {
       ...(hasPendingFollowUp ? { hasPendingFollowUp } : {}),
       ...(opts.reviewLast ? { reviewLast: true as const } : {}),
     });
+    if (woken.deferFailure) {
+      log?.(`strict refresh review-green deferral failed: ${woken.deferReason ?? "unknown"}`);
+      return { outcome: gitea ? "deferred" : "failed", reason: woken.deferReason ?? "deferral not recorded" };
+    }
     if (woken.job) {
       const receivedAt = new Date(now).toISOString();
       const workerJob: IssueJob = { ...woken.job, delivery: opts.delivery, receivedAt };
@@ -1883,9 +1952,6 @@ export async function enqueueStrictRefreshForGreenReview(opts: {
       }
       log?.(`${result.queued ? "queued" : "deduped"} ${result.key} delivery=${opts.delivery} strict-refresh-green`);
       return { outcome: "queued", key: result.key };
-    }
-    if (woken.deferFailure) {
-      return { outcome: gitea ? "deferred" : "failed", reason: woken.deferReason ?? "deferral not recorded" };
     }
     if (woken.deferred) return { outcome: "deferred" };
   }
