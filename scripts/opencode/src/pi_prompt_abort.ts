@@ -7,22 +7,29 @@
  * rejects so the lease is released only after the child really stopped.
  */
 import { withPiCodemodeScratch } from "./pi_codemode.ts";
+import { type PiReviewPromptTimer, schedulePiReviewPromptTimer } from "./pi_review_timeout.ts";
 
 interface PiPromptSession {
   prompt(text: string): Promise<unknown>;
   abort(): Promise<unknown>;
 }
 
-interface PiPromptAbortOpts {
-  session: PiPromptSession;
+interface PiPromptAbortOpts<S extends PiPromptSession = PiPromptSession> {
+  session: S;
   prompt: string;
   scratchDir: string;
   abortSignal?: AbortSignal;
   timeoutMs: number;
+  /** Test seam: replaces the timeout `setTimeout`; `set` returns the cancel function. */
+  promptTimer?: PiReviewPromptTimer;
+  /** Test seam: replaces the SDK session's prompt call. */
+  runPrompt?: (session: S, prompt: string) => Promise<unknown>;
+  /** Called when the local timeout timer fires before any external abort. */
+  onTimerFired?: () => void;
 }
 
-export async function runPiPromptWithAbort(
-  opts: PiPromptAbortOpts
+export async function runPiPromptWithAbort<S extends PiPromptSession>(
+  opts: PiPromptAbortOpts<S>
 ): Promise<{ callerAborted: boolean; timedOut: boolean }> {
   const { session, abortSignal } = opts;
   let timedOut = false;
@@ -38,10 +45,16 @@ export async function runPiPromptWithAbort(
     }
     return abortPromise;
   };
-  const timer = setTimeout(() => {
-    timedOut = true;
-    void requestAbort();
-  }, opts.timeoutMs);
+  const cancelTimer = schedulePiReviewPromptTimer(
+    opts.promptTimer,
+    () => {
+      timedOut = true;
+      // Explicit cancellation wins the classification, never the only wake.
+      if (!abortSignal?.aborted) opts.onTimerFired?.();
+      void requestAbort();
+    },
+    opts.timeoutMs
+  );
   const onAbort = () => {
     callerAborted = true;
     void requestAbort();
@@ -53,10 +66,16 @@ export async function runPiPromptWithAbort(
   }
   try {
     if (!callerAborted) {
-      await withPiCodemodeScratch(opts.scratchDir, () => session.prompt(opts.prompt));
+      // Codemode spill/image files use `os.tmpdir()`: keep TMPDIR pointed at
+      // job-owned scratch so they never land in the diff or outside the write
+      // roots. Cancelling aborts the session, which aborts the running script
+      // and its in-flight nested calls.
+      await withPiCodemodeScratch(opts.scratchDir, () =>
+        opts.runPrompt ? opts.runPrompt(session, opts.prompt) : session.prompt(opts.prompt)
+      );
     }
   } finally {
-    clearTimeout(timer);
+    cancelTimer();
     abortSignal?.removeEventListener("abort", onAbort);
     await abortPromise;
   }

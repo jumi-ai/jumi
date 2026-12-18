@@ -66,6 +66,12 @@ import {
 } from "./pi_profiles.ts";
 import { runPiPromptWithAbort } from "./pi_prompt_abort.ts";
 import {
+  buildPiReviewGuardProviderOutcome,
+  buildPiReviewTimeoutResult,
+  type PiReviewPromptRun,
+  type PiReviewPromptTimer,
+} from "./pi_review_timeout.ts";
+import {
   allowUnsandboxedReviews,
   ensureSandboxedShellHome,
   findReviewEnvViolations,
@@ -563,6 +569,10 @@ export interface PiReviewAttemptOptions {
   abortSignal?: AbortSignal;
   logger?: (message: string) => void;
   timeoutMs?: number;
+  /** Test seam: review prompt timer (production uses setTimeout). */
+  promptTimer?: PiReviewPromptTimer;
+  /** Test seam: replaces the SDK session's prompt call. */
+  runPrompt?: PiReviewPromptRun;
   /** Deployment route name behind this attempt, for the per-attempt diag line. */
   routeName?: string;
   /** Explicit reasoning effort for this attempt (Grok and Sol require `high`). */
@@ -577,6 +587,10 @@ export interface PiReviewAttemptResult {
   toolCalls: PiToolCallRecord[];
   /** Provider outcome that ended the turn (stop, provider error, final model response). */
   provider: PiProviderOutcome;
+  /** Direct local timer evidence: Jumi's review prompt timer fired and ended this attempt. */
+  timedOut?: boolean;
+  /** Effective prompt limit in ms when `timedOut` is true. */
+  timeoutMs?: number;
 }
 
 /**
@@ -670,6 +684,20 @@ export async function runPiReviewAttempt(opts: PiReviewAttemptOptions): Promise<
   // Model calls only: capture the final model response for classification.
   const { modelRuntime: attemptRuntime, getLastResponse } = wrapPiModelRuntimeWithResponseCapture(opts.modelRuntime);
 
+  const timeoutMs = opts.timeoutMs ?? 120_000;
+  let timerFired = false;
+  let callerAborted = opts.abortSignal?.aborted ?? false;
+  const timeoutResult = (branch: readonly unknown[]): PiReviewAttemptResult =>
+    buildPiReviewTimeoutResult({
+      branch,
+      lastResponse: getLastResponse(),
+      timeoutMs,
+      store: opts.store,
+      destinations,
+      toolCalls,
+      routeName: opts.routeName,
+      log,
+    });
   let session: Awaited<ReturnType<typeof createAgentSession>>["session"] | undefined;
   try {
     const created = await withPiCodemodeScratch(scratchDir, () =>
@@ -691,6 +719,9 @@ export async function runPiReviewAttempt(opts: PiReviewAttemptOptions): Promise<
       })
     );
     session = created.session;
+    // Re-read after await: an abort that landed during createAgentSession
+    // must not attach to an already-aborted signal and start a prompt with no wake.
+    callerAborted = opts.abortSignal?.aborted ?? false;
     const running = created.session;
     const active = new Set(session.getActiveToolNames());
     for (const required of ["read", "bash", PI_CODEMODE_TOOL_NAME, ...PI_REVIEW_TOOL_NAMES]) {
@@ -716,20 +747,33 @@ export async function runPiReviewAttempt(opts: PiReviewAttemptOptions): Promise<
 
     // `session.prompt` takes no signal: cancellation is `session.abort()`.
     // Wire the caller signal and the timeout to it so a stuck run cannot
-    // hang the attempt (every wait has a wake). Codemode spill/image files
-    // use `os.tmpdir()`: keep TMPDIR pointed at job-owned scratch so they
-    // never land in the diff or outside the write roots.
-    const { callerAborted, timedOut } = await runPiPromptWithAbort({
-      session: running,
-      prompt: opts.prompt,
-      scratchDir,
-      ...(opts.abortSignal ? { abortSignal: opts.abortSignal } : {}),
-      timeoutMs: opts.timeoutMs ?? 120_000,
-    });
+    // hang the attempt (every wait has a wake). The timer and listener are
+    // always cleaned up inside `runPiPromptWithAbort`, which waits for the
+    // abort to settle whether the prompt returns or rejects. Only the local
+    // timer callback sets timerFired.
+    let promptError: unknown;
+    try {
+      const promptResult = await runPiPromptWithAbort({
+        session: running,
+        prompt: opts.prompt,
+        scratchDir,
+        ...(opts.abortSignal ? { abortSignal: opts.abortSignal } : {}),
+        timeoutMs,
+        ...(opts.promptTimer ? { promptTimer: opts.promptTimer } : {}),
+        ...(opts.runPrompt ? { runPrompt: opts.runPrompt } : {}),
+        onTimerFired: () => {
+          timerFired = true;
+        },
+      });
+      callerAborted = promptResult.callerAborted;
+    } catch (err) {
+      promptError = err;
+    }
+    const branch = sessionManager.getBranch() as readonly unknown[];
+    const cancelled = callerAborted || (opts.abortSignal?.aborted ?? false);
     // Codemode outer calls are extension tools, not guarded custom tools, so
     // record them from the branch for telemetry and evidence. Nested calls
     // are already in `toolCalls` via the guarded tools' `onCall`.
-    const branch = sessionManager.getBranch() as readonly unknown[];
     try {
       const codemodeCalls = collectPiCodemodeCalls(branch);
       for (const call of codemodeCalls) {
@@ -737,7 +781,7 @@ export async function runPiReviewAttempt(opts: PiReviewAttemptOptions): Promise<
       }
       const escapedPath = findCodemodeEscape(codemodeCalls, scratchDir, opts.workdir);
       if (escapedPath) {
-        const provider = buildPiProviderOutcome(branch, getLastResponse(), callerAborted || timedOut);
+        const provider = buildPiReviewGuardProviderOutcome(branch, getLastResponse(), cancelled, timerFired, timeoutMs);
         log(
           formatPiAttemptDiag({
             role: "review",
@@ -759,8 +803,10 @@ export async function runPiReviewAttempt(opts: PiReviewAttemptOptions): Promise<
     } catch {
       // Evidence collection never fails the attempt.
     }
-    if (callerAborted) {
-      const provider = buildPiProviderOutcome(branch, getLastResponse(), callerAborted || timedOut);
+    // Explicit cancellation (including shutdown or a lost lease) wins over
+    // a timer that raced it, whether the prompt returned or rejected.
+    if (cancelled) {
+      const provider = buildPiProviderOutcome(branch, getLastResponse(), true);
       log(formatPiAttemptDiag({ role: "review", route: opts.routeName, status: "incomplete", provider }));
       return {
         status: "incomplete",
@@ -771,19 +817,6 @@ export async function runPiReviewAttempt(opts: PiReviewAttemptOptions): Promise<
         provider,
       };
     }
-    if (timedOut) {
-      const provider = buildPiProviderOutcome(branch, getLastResponse(), callerAborted || timedOut);
-      log(formatPiAttemptDiag({ role: "review", route: opts.routeName, status: "incomplete", provider }));
-      return {
-        status: "incomplete",
-        markdown: opts.store.toMarkdown(),
-        reason: "Incomplete review: timed out",
-        destinations,
-        toolCalls,
-        provider,
-      };
-    }
-
     const ambient = destinations.filter((destination) => {
       try {
         const host = new URL(destination).hostname.toLowerCase();
@@ -793,7 +826,7 @@ export async function runPiReviewAttempt(opts: PiReviewAttemptOptions): Promise<
       }
     });
     if (ambient.length > 0) {
-      const provider = buildPiProviderOutcome(branch, getLastResponse(), callerAborted || timedOut);
+      const provider = buildPiReviewGuardProviderOutcome(branch, getLastResponse(), false, timerFired, timeoutMs);
       log(
         formatPiAttemptDiag({
           role: "review",
@@ -812,10 +845,26 @@ export async function runPiReviewAttempt(opts: PiReviewAttemptOptions): Promise<
         provider,
       };
     }
+    // Direct evidence from Jumi's local prompt timer ends the attempt as an
+    // incomplete timeout whether the prompt returned an aborted turn, no
+    // assistant error, or rejected during cancellation.
+    if (timerFired) return timeoutResult(branch);
+    if (promptError !== undefined) {
+      if (promptError instanceof EngineFailedError) throw promptError;
+      const message = promptError instanceof Error ? promptError.message : String(promptError);
+      return {
+        status: "incomplete",
+        markdown: opts.store.toMarkdown(),
+        reason: `Incomplete review: ${message}`,
+        destinations,
+        toolCalls,
+        provider: { errorMessage: message },
+      };
+    }
 
     // A provider error stop is never complete: the turn ended in a provider
     // failure, whatever the verdict store holds. Nothing publishes.
-    const provider = buildPiProviderOutcome(branch, getLastResponse(), callerAborted || timedOut);
+    const provider = buildPiProviderOutcome(branch, getLastResponse(), false);
     if (provider.stopReason === "error" || provider.stopReason === "aborted") {
       const detail = provider.errorMessage ? `: ${provider.errorMessage.slice(0, 200)}` : "";
       log(formatPiAttemptDiag({ role: "review", route: opts.routeName, status: "incomplete", provider }));
@@ -863,6 +912,13 @@ export async function runPiReviewAttempt(opts: PiReviewAttemptOptions): Promise<
     return { status: "complete", markdown: opts.store.toMarkdown(), destinations, toolCalls, provider };
   } catch (err) {
     if (err instanceof EngineFailedError) throw err;
+    if (timerFired && !(callerAborted || opts.abortSignal?.aborted) && session) {
+      try {
+        return timeoutResult(sessionManager.getBranch() as readonly unknown[]);
+      } catch {
+        // Fall through to the ordinary rejection path below.
+      }
+    }
     const message = err instanceof Error ? err.message : String(err);
     return {
       status: "incomplete",

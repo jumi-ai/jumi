@@ -19,7 +19,7 @@ import { errorMessage } from "./util/error.ts";
 const PI_SHUTDOWN_INTERRUPTED = Symbol.for("jumi.piShutdownInterrupted");
 
 /** Thrown to the tick after a qualifying process shutdown interrupted the prompt. */
-export class PiShutdownInterruptedError extends EngineFailedError {
+class PiShutdownInterruptedError extends EngineFailedError {
   constructor(message = "pi job interrupted by process shutdown") {
     super(message, false);
     this.name = "PiShutdownInterruptedError";
@@ -37,14 +37,21 @@ export function isPiShutdownInterrupted(err: unknown): boolean {
  * process shutdown signal is aborted. Never inferred from abort text or the
  * shared tick abort signal.
  */
-export function piShutdownInterruptsJob(input: {
+export interface PiShutdownJobScope {
   processShutdownSignal?: AbortSignal | undefined;
   forgeKind?: string | undefined;
   kind: "review" | "follow-up" | "implement" | "conflict";
-}): boolean {
+}
+
+export function piShutdownInterruptsJob(input: PiShutdownJobScope): boolean {
   if (input.kind !== "review" && input.kind !== "follow-up") return false;
   if (input.forgeKind !== "github") return false;
   return input.processShutdownSignal?.aborted === true;
+}
+
+/** Throw the typed interruption before any side effect for a qualifying process shutdown. */
+export function throwIfPiShutdownInterrupted(input: PiShutdownJobScope): void {
+  if (piShutdownInterruptsJob(input)) throw new PiShutdownInterruptedError();
 }
 
 export type PiShutdownReleaseOutcome =

@@ -6,6 +6,7 @@
 
 import type { ServiceConfig } from "./config.ts";
 import { recordJobCompleted } from "./control_metrics.ts";
+import { publishedJobResult, publishedState, settleFailedEngineRow } from "./engine_settle.ts";
 import { ownerPolicyField } from "./owner_required_gate.ts";
 import {
   checkPiFinalRetryGates,
@@ -14,6 +15,7 @@ import {
   parsePiFinalRetryMarker,
   tryParkFinalRetryRow,
 } from "./pi_final_retry.ts";
+import { isPiReviewTimeoutReason } from "./pi_profiles.ts";
 import { isPiShutdownInterrupted } from "./pi_shutdown_contract.ts";
 import type { ReviewApi } from "./ports.ts";
 import type { ReviewResult } from "./review.ts";
@@ -23,15 +25,6 @@ import { clearSitBestEffort, rememberSitBestEffort } from "./router_sits.ts";
 import type { RunReviewJobExtras } from "./server.ts";
 import type { ReviewJob } from "./types.ts";
 import { errorMessage } from "./util/error.ts";
-
-function publishedState(result: ReviewResult): "succeeded" | "skipped" {
-  return result.status === "skipped" ? "skipped" : "succeeded";
-}
-
-function publishedJobResult(row: ReviewJobRecord, result: ReviewResult): "succeeded" | "skipped" | "failed" {
-  if (row.error && !row.resultMarkdown) return "failed";
-  return publishedState(result);
-}
 
 async function publishAndComplete(
   store: ReviewJobStore,
@@ -435,27 +428,28 @@ export async function handleDueFinalRetryRow(deps: DueFinalRetryDeps): Promise<b
     }
     return true;
   } catch (finalErr) {
-    let latestRow: Awaited<ReturnType<typeof store.get>>;
-    try {
-      latestRow = await store.get(row.id);
-    } catch {
-      latestRow = undefined;
-    }
-    if (!latestRow || latestRow.state !== "leased" || latestRow.leasedBy !== leasedBy) {
-      finishHeartbeat();
-      try {
-        const reread = await store.get(row.id).catch(() => undefined);
-        if (reread && (reread.resultMarkdown || reread.resultReason)) {
-          const published = await publishAndComplete(store, api, effectiveConfig, reread, logger);
-          recordJobCompleted(reread.kind, publishedJobResult(reread, published));
-        }
-      } catch {
-        // best-effort
-      }
-      logger(`engine job ${row.jobKey} cancelled`);
-      return true;
-    }
+    const finalCause = errorMessage(finalErr) || parsedFinal.cause;
     if (isPiShutdownInterrupted(finalErr)) {
+      let latestRow: Awaited<ReturnType<typeof store.get>>;
+      try {
+        latestRow = await store.get(row.id);
+      } catch {
+        latestRow = undefined;
+      }
+      finishHeartbeat();
+      if (!latestRow || latestRow.state !== "leased" || latestRow.leasedBy !== leasedBy) {
+        try {
+          const reread = await store.get(row.id).catch(() => undefined);
+          if (reread && (reread.resultMarkdown || reread.resultReason)) {
+            const published = await publishAndComplete(store, api, effectiveConfig, reread, logger);
+            recordJobCompleted(reread.kind, publishedJobResult(reread, published));
+          }
+        } catch {
+          // best-effort
+        }
+        logger(`engine job ${row.jobKey} cancelled`);
+        return true;
+      }
       // The pending marker was consumed to spent before inference: restore it
       // so the shutdown release queues a row that reruns the final attempt
       // instead of settling it failed without spending the reserved try.
@@ -472,7 +466,42 @@ export async function handleDueFinalRetryRow(deps: DueFinalRetryDeps): Promise<b
       // failure publication, one fenced release (or nonzero for reclaim).
       throw finalErr;
     }
-    const finalCause = errorMessage(finalErr) || parsedFinal.cause;
+    finishHeartbeat();
+    const settlement = await settleFailedEngineRow({
+      store,
+      api,
+      config: effectiveConfig,
+      rowId: row.id,
+      leasedBy,
+      jobKey: row.jobKey,
+      logPrefix: "engine final-retry",
+      logger,
+    });
+    if (settlement === "stopped" || settlement === "cancelled") {
+      logger(`engine job ${row.jobKey} cancelled`);
+      return true;
+    }
+    if (settlement === "published") {
+      logger(`final-retry failed ${row.jobKey}: ${finalCause.slice(0, 200)}`);
+      return true;
+    }
+    if (settlement === "unsettled") {
+      try {
+        await store.expireLease(row.id, leasedBy, new Date(), null);
+      } catch {
+        // best-effort
+      }
+      return true;
+    }
+    if (isPiReviewTimeoutReason(errorMessage(finalErr))) {
+      logger(`final-retry timeout unconfirmed ${row.jobKey}`);
+      try {
+        await store.expireLease(row.id, leasedBy, new Date(), null);
+      } catch {
+        // best-effort
+      }
+      return true;
+    }
     try {
       await store.saveResult(row.id, leasedBy, {
         kind: "error",
@@ -480,7 +509,6 @@ export async function handleDueFinalRetryRow(deps: DueFinalRetryDeps): Promise<b
         harnessMode: effectiveConfig.harnessMode ?? "legacy",
       });
     } catch (saveErr) {
-      finishHeartbeat();
       logger(`engine final-retry save failed ${row.jobKey}: ${errorMessage(saveErr)}`);
       try {
         const reread2 = await store.get(row.id).catch(() => undefined);
@@ -510,7 +538,6 @@ export async function handleDueFinalRetryRow(deps: DueFinalRetryDeps): Promise<b
       return true;
     }
     const currentFail = await store.get(row.id).catch(() => undefined);
-    finishHeartbeat();
     if (currentFail) {
       try {
         const published = await publishAndComplete(store, api, effectiveConfig, currentFail, logger);
