@@ -1,4 +1,5 @@
 import { readFollowUpLatch } from "./followup.ts";
+import { buildPostCapHandledLatch } from "./followup_latch.ts";
 import { loginInList } from "./followup_webhook.ts";
 import { isEligibleWorkerPR, resolveWorkerPullRequest } from "./gitea_issues.ts";
 import { senderCanSteer } from "./permissions.ts";
@@ -107,26 +108,13 @@ export async function maybePostLatchedSkipNotice(deps: LatchedSkipNoticeDeps): P
     return;
   }
   try {
-    const nextCommentIds =
-      commentId !== undefined && !handled.handledCommentIds.includes(commentId)
-        ? [...handled.handledCommentIds, commentId]
-        : [...handled.handledCommentIds];
-    const nextReviewIds =
-      reviewId !== undefined && !handled.handledReviewIds.includes(reviewId)
-        ? [...handled.handledReviewIds, reviewId]
-        : [...handled.handledReviewIds];
     await skipLatches.put(key, {
-      followup: {
-        prNumber: handled.prNumber || prNumber,
-        round: handled.round,
-        lastHeadSha: handled.lastHeadSha,
-        handledCommentIds: nextCommentIds,
-        handledReviewIds: nextReviewIds,
-        handledReviewFindings: handled.handledReviewFindings,
-        updatedAt: new Date().toISOString(),
-        ...(handled.suggestionHold ? { suggestionHold: handled.suggestionHold } : {}),
-        ...(handled.prClosing ? { prClosing: handled.prClosing } : {}),
-      },
+      followup: buildPostCapHandledLatch(
+        handled,
+        { commentId, reviewId },
+        new Date().toISOString(),
+        handled.prNumber || prNumber
+      ),
     });
   } catch (err) {
     log(`latched skip notice skipped for ${prefix} ${label}: stale lease or generation: ${errorMessage(err)}`);

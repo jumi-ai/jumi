@@ -1,5 +1,6 @@
 import { logDiagnostic } from "./diagnostics.ts";
 import { isNotFoundError } from "./forge_errors.ts";
+import { isGithubRateLimitError, isGithubRateLimitWaitError } from "./github_rate_limit.ts";
 import { parseRepoSettingsText, REPO_SETTINGS_PATH } from "./repo_settings.ts";
 import { errorMessage } from "./util/error.ts";
 
@@ -114,6 +115,10 @@ export function isTransientOwnerError(err: unknown): boolean {
   return false;
 }
 
+function isGithubLimit(err: unknown): boolean {
+  return isGithubRateLimitError(err) || isGithubRateLimitWaitError(err);
+}
+
 export async function withOwnerRetry<T>(
   op: () => Promise<T>,
   shouldRetry: (err: unknown) => boolean = isTransientOwnerError
@@ -121,7 +126,9 @@ export async function withOwnerRetry<T>(
   try {
     return await op();
   } catch (err) {
-    if (!shouldRetry(err)) throw err;
+    // Recognized GitHub limits are never retried locally, whatever the caller's
+    // predicate says: the recovery/tick paths honor Retry-After/reset instead.
+    if (isGithubLimit(err) || !shouldRetry(err)) throw err;
     return await op();
   }
 }
@@ -147,6 +154,8 @@ export interface ResolveOwnerOptions {
   /** Required owners: raw env map, split list, or pre-normalized set. */
   requiredOwners?: Record<string, string | undefined> | readonly string[] | Set<string> | undefined | null;
   log?: ((message: string) => void) | undefined;
+  /** Recovery reads rethrow recognized GitHub limits instead of returning unreadable. */
+  rethrowRateLimit?: boolean | undefined;
 }
 
 function requiredSetFromOption(requiredOwners: ResolveOwnerOptions["requiredOwners"]): Set<string> {
@@ -183,7 +192,8 @@ type OwnerLocation = { repo: string; ref: string } | { missing: true } | { unrea
 async function resolveOwnerLocation(
   api: NonNullable<OwnerFileApi>,
   owner: string,
-  repos: readonly string[]
+  repos: readonly string[],
+  rethrowRateLimit = false
 ): Promise<OwnerLocation> {
   for (const candidate of repos) {
     try {
@@ -192,6 +202,7 @@ async function resolveOwnerLocation(
       if (branch) return { repo: candidate, ref: branch };
       return { unreadable: `default branch for ${owner}/${candidate} cannot be resolved` };
     } catch (err) {
+      if (rethrowRateLimit && isGithubLimit(err)) throw err;
       if (!isNotFoundError(err)) return { unreadable: errorMessage(err) };
     }
   }
@@ -205,7 +216,8 @@ async function readOwnerFileAtRef(
   api: NonNullable<OwnerFileApi>,
   owner: string,
   repos: readonly string[],
-  ref: string
+  ref: string,
+  rethrowRateLimit = false
 ): Promise<OwnerFileRead> {
   let sawUnreadable: string | undefined;
   for (const candidate of repos) {
@@ -216,6 +228,7 @@ async function readOwnerFileAtRef(
       if (read.found === true && typeof read.content === "string") return { content: read.content, repo: candidate };
       if (read.found === true) return { unreadable: `owner file has no content for ${owner}/${candidate}@${ref}` };
     } catch (err) {
+      if (rethrowRateLimit && isGithubLimit(err)) throw err;
       if (!isNotFoundError(err) && sawUnreadable === undefined) sawUnreadable = errorMessage(err);
     }
   }
@@ -243,6 +256,7 @@ export async function loadOwnerSnapshot(
   opts: ResolveOwnerOptions = {}
 ): Promise<OwnerSnapshot> {
   const required = requiredSetFromOption(opts.requiredOwners);
+  const rethrowRateLimit = opts.rethrowRateLimit === true;
   const cleanOwner = (owner ?? "").trim();
   if (!cleanOwner) return { state: "unreadable", error: "owner login is missing" };
   if (!api || typeof api.getRepo !== "function" || typeof api.getRepoFile !== "function") {
@@ -264,13 +278,15 @@ export async function loadOwnerSnapshot(
       if (!branch)
         return { state: "unreadable", error: `default branch for ${cleanOwner}/${candidate} cannot be resolved` };
     } catch (err) {
+      if (rethrowRateLimit && isGithubLimit(err)) throw err;
       if (isNotFoundError(err)) continue;
       return { state: "unreadable", error: errorMessage(err) };
     }
     let read: OwnerFileRead;
     try {
-      read = await readOwnerFileAtRef(fullApi, cleanOwner, [candidate], branch);
+      read = await readOwnerFileAtRef(fullApi, cleanOwner, [candidate], branch, rethrowRateLimit);
     } catch (err) {
+      if (rethrowRateLimit && isGithubLimit(err)) throw err;
       if (isNotFoundError(err)) continue;
       if (sawUnreadable === undefined) sawUnreadable = errorMessage(err);
       continue;
@@ -355,23 +371,24 @@ export async function loadSharedConfigRepoSnapshots(
     return { ref, repoText: undefined, owner: { state: "unreadable", error: "no file-read capability" } };
   }
   const fullApi = api as NonNullable<OwnerFileApi>;
+  const rethrowRateLimit = opts.rethrowRateLimit === true;
   // A pinned ref (the job's own branch) is tried on both candidates;
   // otherwise the first existing repository supplies the ref.
   if (ref) {
-    const read = await readOwnerFileAtRef(fullApi, owner, OWNER_SETTINGS_REPOS, ref);
+    const read = await readOwnerFileAtRef(fullApi, owner, OWNER_SETTINGS_REPOS, ref, rethrowRateLimit);
     return sharedFromRead(read, ref, required, opts.log, owner);
   }
   if (typeof api.getRepo !== "function") {
     return { ref: undefined, repoText: undefined, owner: { state: "unreadable", error: "no file-read capability" } };
   }
-  const location = await resolveOwnerLocation(fullApi, owner, OWNER_SETTINGS_REPOS);
+  const location = await resolveOwnerLocation(fullApi, owner, OWNER_SETTINGS_REPOS, rethrowRateLimit);
   if ("unreadable" in location) {
     return { ref: undefined, repoText: undefined, owner: { state: "unreadable", error: location.unreadable } };
   }
   if ("missing" in location) {
     return { ref: undefined, repoText: undefined, owner: missingToSnapshot(owner, required) };
   }
-  const read = await readOwnerFileAtRef(fullApi, owner, [location.repo], location.ref);
+  const read = await readOwnerFileAtRef(fullApi, owner, [location.repo], location.ref, rethrowRateLimit);
   return sharedFromRead(read, location.ref, required, opts.log, owner);
 }
 

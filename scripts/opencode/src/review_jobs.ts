@@ -11,6 +11,14 @@ import {
 } from "./board_recovery_closure.ts";
 import { CI_PENDING_REASON, isCiLookupRetryMarker, isCiWaitMarker, isCiWaitSkipReason } from "./ci.ts";
 import {
+  applyQueuedCiWaitChangeMemory,
+  applyQueuedCiWaitChangePg,
+  listQueuedCiWaitPendingMemory,
+  listQueuedCiWaitPendingPg,
+  type QueuedCiWaitChange,
+  type QueuedCiWaitPendingRow,
+} from "./ci_wait_row_store.ts";
+import {
   FOLLOW_UP_WAKE_CAUSES_SCHEMA_SQL,
   type FollowUpWakeCauseStore,
   MemoryFollowUpWakeCauseStore,
@@ -454,10 +462,17 @@ export interface ReviewJobStore {
    * Shutdown release for SIGTERM/SIGINT (issue #994): the same fenced
    * `queued` transition as `releaseLease`, plus one durable
    * `shutdown_released` reclaim event with the attempt's running time. No
-   * attempt is consumed. Returns false when the row is not releasable (then
-   * the caller falls back to `expireLease` like the old shutdown path).
+   * attempt is consumed. Requires a current, uncancelled row still leased to
+   * this owner with no saved result or terminal error; identity, generation,
+   * attempt and prior retry state stay intact. Returns false when the row is
+   * not releasable (legacy callers fall back to `expireLease` like the old
+   * shutdown path; the Pi shutdown contract rereads and leaves reclaim to it).
    */
   shutdownRelease(id: number, leasedBy: string, now?: Date): Promise<boolean>;
+  /** Restore the pending `pi-final-retry` marker on a still-leased, uncancelled row after
+   * shutdown interrupted the consumed final attempt; fenced on the exact `spent` marker,
+   * no state transition or reclaim event so the caller then runs one `shutdownRelease`. */
+  restoreFinalRetryMarker(id: number, leasedBy: string, fromMarker: string, toMarker: string): Promise<boolean>;
   saveResult(id: number, leasedBy: string, result: PersistReviewResult): Promise<void>;
   markPublished(
     id: number,
@@ -590,6 +605,10 @@ export interface ReviewJobStore {
   listRowsForNumber(owner: string, repo: string, number: number, limit?: number): Promise<ReviewJobRecord[]>;
   /** Failed Pi follow-up abort candidates for the abort-retry tick. Ledger scan, no forge calls. */
   listFollowupAbortCandidates(limit?: number): Promise<ReviewJobRecord[]>;
+  /** Queued `ci-wait-pending` review rows for the router probe; bounded ledger scan, no forge calls. */
+  listQueuedCiWaitPending(limit?: number): Promise<QueuedCiWaitPendingRow[]>;
+  /** Compare-and-swap write on the exact still-queued review row marker; never creates or supersedes rows. */
+  applyQueuedCiWaitChange(id: number, expectedMarker: string, change: QueuedCiWaitChange): Promise<boolean>;
   /**
    * Same-commit requeue for a terminal review row. Bypasses the enqueue
    * terminal no-op: the terminal row is kept and a new queued row with the
@@ -1749,9 +1768,17 @@ export class MemoryReviewJobStore implements ReviewJobStore {
               // strict refresh still queued, or a conflict still present):
               // refresh the wait instead of promoting. A conflict-to-CI
               // transition replaces the marker so the CI gate owns the head.
-              row.leasedUntil = waitUntil;
-              row.error = waitMarker;
-              row.updatedAt = now;
+              // A pending-CI wait keeps its persisted probe schedule and the
+              // original 24h fallback across webhook replays.
+              const preservePendingTiming =
+                typeof row.error === "string" &&
+                row.error.startsWith("ci-wait-pending:") &&
+                waitMarker.startsWith("ci-wait-pending:");
+              if (!preservePendingTiming) {
+                row.leasedUntil = waitUntil;
+                row.error = waitMarker;
+                row.updatedAt = now;
+              }
             } else {
               // Wake for the same head: make it dispatchable. A strict-refresh
               // failure/cancel promotes the parked head so the review does not
@@ -2314,6 +2341,7 @@ export class MemoryReviewJobStore implements ReviewJobStore {
     return this.locked(() => {
       const row = this.rows.find((item) => item.id === id);
       if (row?.state !== "leased" || row.leasedBy !== leasedBy) return false;
+      if (row.cancelRequested) return false;
       if (hasPersistedResult(row)) return false;
       const ts = now.getTime();
       const kind = rowKind(row);
@@ -2330,6 +2358,19 @@ export class MemoryReviewJobStore implements ReviewJobStore {
         leasedSeconds,
         createdAt: ts,
       });
+      return true;
+    });
+  }
+
+  restoreFinalRetryMarker(id: number, leasedBy: string, fromMarker: string, toMarker: string): Promise<boolean> {
+    return this.locked(() => {
+      const row = this.rows.find((item) => item.id === id);
+      if (row?.state !== "leased" || row.leasedBy !== leasedBy) return false;
+      if (row.cancelRequested) return false;
+      if (hasPersistedResult(row)) return false;
+      if (row.error !== fromMarker) return false;
+      row.error = toMarker;
+      row.updatedAt = Date.now();
       return true;
     });
   }
@@ -2970,6 +3011,14 @@ export class MemoryReviewJobStore implements ReviewJobStore {
         .slice(0, cap)
         .map((row) => ({ ...row }));
     });
+  }
+
+  listQueuedCiWaitPending(limit = 200): Promise<QueuedCiWaitPendingRow[]> {
+    return this.locked(() => listQueuedCiWaitPendingMemory(this.rows, limit));
+  }
+
+  applyQueuedCiWaitChange(id: number, expectedMarker: string, change: QueuedCiWaitChange): Promise<boolean> {
+    return this.locked(() => applyQueuedCiWaitChangeMemory(this.rows, id, expectedMarker, change));
   }
 
   requeueKick(input: RequeueKickInput): Promise<RequeueKickOutcome> {
@@ -4917,13 +4966,15 @@ export class PgReviewJobStore implements ReviewJobStore {
       if (inflight.some((row) => str(row.job_key) === key)) {
         if (wantsWait) {
           // Still waiting: refresh the wait instead of promoting. A GitHub
-          // rate-limit wait keeps its own marker and due time.
+          // rate-limit wait keeps its own marker and due time. A pending-CI
+          // wait keeps its persisted probe schedule and the original fallback
+          // across duplicate/replayed pending webhooks.
           await tx.unsafe(
             `UPDATE review_jobs
              SET rewake_requested = CASE WHEN state = 'leased' THEN TRUE ELSE rewake_requested END,
-                 leased_until = CASE WHEN state = 'queued' AND (error IS NULL OR error NOT LIKE '${GITHUB_RATE_LIMIT_WAIT_PREFIX}%') THEN $2::timestamptz ELSE leased_until END,
-                 error = CASE WHEN state = 'queued' AND (error IS NULL OR error NOT LIKE '${GITHUB_RATE_LIMIT_WAIT_PREFIX}%') THEN $3 ELSE error END,
-                 updated_at = CASE WHEN state = 'leased' OR error IS NULL OR error NOT LIKE '${GITHUB_RATE_LIMIT_WAIT_PREFIX}%' THEN NOW() ELSE updated_at END
+                 leased_until = CASE WHEN state = 'queued' AND (error IS NULL OR error NOT LIKE '${GITHUB_RATE_LIMIT_WAIT_PREFIX}%') AND NOT (COALESCE(error, '') LIKE 'ci-wait-pending:%' AND $3::text LIKE 'ci-wait-pending:%') THEN $2::timestamptz ELSE leased_until END,
+                 error = CASE WHEN state = 'queued' AND (error IS NULL OR error NOT LIKE '${GITHUB_RATE_LIMIT_WAIT_PREFIX}%') AND NOT (COALESCE(error, '') LIKE 'ci-wait-pending:%' AND $3::text LIKE 'ci-wait-pending:%') THEN $3 ELSE error END,
+                 updated_at = CASE WHEN state = 'leased' OR error IS NULL OR (error NOT LIKE '${GITHUB_RATE_LIMIT_WAIT_PREFIX}%' AND NOT (COALESCE(error, '') LIKE 'ci-wait-pending:%' AND $3::text LIKE 'ci-wait-pending:%')) THEN NOW() ELSE updated_at END
              WHERE job_key = $1 AND state IN ('queued', 'leased')`,
             [key, waitUntilIso, waitMarker]
           );
@@ -5703,6 +5754,7 @@ export class PgReviewJobStore implements ReviewJobStore {
         await tx.unsafe(
           `SELECT kind, leased_started_at FROM review_jobs
            WHERE id = $1 AND leased_by = $2 AND state = 'leased'
+             AND cancel_requested = FALSE
              AND result_markdown IS NULL AND result_reason IS NULL
              AND ${BACKOFF_ERROR_PREDICATE}
            FOR UPDATE`,
@@ -5717,6 +5769,7 @@ export class PgReviewJobStore implements ReviewJobStore {
           `UPDATE review_jobs
            SET state = 'queued', leased_by = NULL, leased_until = NULL, leased_started_at = NULL, updated_at = NOW()
            WHERE id = $1 AND leased_by = $2 AND state = 'leased'
+             AND cancel_requested = FALSE
              AND result_markdown IS NULL AND result_reason IS NULL
              AND ${BACKOFF_ERROR_PREDICATE}
            RETURNING id`,
@@ -5730,6 +5783,22 @@ export class PgReviewJobStore implements ReviewJobStore {
       );
       return true;
     });
+  }
+
+  async restoreFinalRetryMarker(id: number, leasedBy: string, fromMarker: string, toMarker: string): Promise<boolean> {
+    const rows = asRows<{ id: unknown }>(
+      await this.sql.unsafe(
+        `UPDATE review_jobs
+         SET error = $4, updated_at = NOW()
+         WHERE id = $1 AND leased_by = $2 AND state = 'leased'
+           AND cancel_requested = FALSE
+           AND result_markdown IS NULL AND result_reason IS NULL
+           AND error = $3
+         RETURNING id`,
+        [id, leasedBy, fromMarker, toMarker]
+      )
+    );
+    return rows.length > 0;
   }
 
   async saveResult(id: number, leasedBy: string, result: PersistReviewResult): Promise<void> {
@@ -6230,6 +6299,14 @@ export class PgReviewJobStore implements ReviewJobStore {
       )
     );
     return rows.map(mapRow);
+  }
+
+  listQueuedCiWaitPending(limit = 200): Promise<QueuedCiWaitPendingRow[]> {
+    return listQueuedCiWaitPendingPg(this.sql, limit);
+  }
+
+  applyQueuedCiWaitChange(id: number, expectedMarker: string, change: QueuedCiWaitChange): Promise<boolean> {
+    return applyQueuedCiWaitChangePg(this.sql, id, expectedMarker, change);
   }
 
   async cancelQueuedForIssue(owner: string, repo: string, issueNumber: number): Promise<number> {

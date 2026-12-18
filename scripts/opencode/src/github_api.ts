@@ -2,6 +2,7 @@ import { readBoundedAttachmentBytes, readBoundedErrorText } from "./attachment_t
 import { FORGE_CAPABILITIES, type ForgeCapabilities } from "./forge_capabilities.ts";
 import { forgeRequestError, isForbiddenError, isNotFoundError } from "./forge_errors.ts";
 import { GITHUB_API_URL, GITHUB_GIT_USERNAME, type GithubTokenTarget } from "./github_auth.ts";
+import { type GithubComponent, githubRouteTemplate, recordGithubResponse } from "./github_metrics.ts";
 import {
   attachGithubRateLimitInfo,
   githubRateLimitInfoFromParts,
@@ -53,6 +54,7 @@ export type GithubAPIOptions = {
   token?: string;
   auth?: GithubAuth;
   apiUrl?: string;
+  component?: GithubComponent;
 };
 
 type GithubUser = { login?: string; type?: string };
@@ -470,9 +472,12 @@ function githubPullCommitDate(commit: {
 }
 
 export function checkRunState(status?: string, conclusion?: string | null): CheckState {
-  const runStatus = (status ?? "").toLowerCase();
-  if (runStatus && runStatus !== "completed") return "pending";
-  switch ((conclusion ?? "").toLowerCase()) {
+  const runStatus = (status ?? "").trim().toLowerCase();
+  if (runStatus !== "completed") return "pending";
+  const state = (conclusion ?? "").trim().toLowerCase();
+  // A completed run without its conclusion is not evidence of success.
+  if (!state) return "pending";
+  switch (state) {
     case "failure":
     case "timed_out":
     case "startup_failure":
@@ -646,6 +651,7 @@ export class GithubAPI {
   private readonly staticToken: string | undefined;
   private readonly auth: GithubAuth | undefined;
   private readonly base: string;
+  private readonly component: GithubComponent;
   private viewerLogin: string | undefined;
   private viewerDatabaseId: number | undefined;
 
@@ -655,6 +661,26 @@ export class GithubAPI {
     this.staticToken = token;
     this.auth = opts.auth;
     this.base = (opts.apiUrl ?? GITHUB_API_URL).replace(/\/+$/, "");
+    this.component = opts.component ?? "unknown";
+  }
+
+  private async fetchGithub(
+    pathOrUrl: string,
+    url: string,
+    init: RequestInit,
+    target?: GithubTokenTarget
+  ): Promise<Response> {
+    const res = await fetch(url, init);
+    const owner = target?.owner?.trim().toLowerCase();
+    recordGithubResponse({
+      component: this.component,
+      route: githubRouteTemplate(pathOrUrl),
+      method: init.method ?? "GET",
+      status: res.status,
+      headers: res.headers,
+      installation: owner || "unknown",
+    });
+    return res;
   }
 
   rememberInstallation(installationId: string, owner?: string, repo?: string): void {
@@ -690,12 +716,18 @@ export class GithubAPI {
 
   private async request<T>(method: string, path: string, body?: unknown, target?: GithubTokenTarget): Promise<T> {
     const url = `${this.base}${path}`;
-    const token = await this.accessToken(target ?? repoTargetFromPath(path));
-    const res = await fetch(url, {
-      method,
-      headers: this.headerRecord(token),
-      body: body !== undefined ? JSON.stringify(body) : undefined,
-    });
+    const resolvedTarget = target ?? repoTargetFromPath(path);
+    const token = await this.accessToken(resolvedTarget);
+    const res = await this.fetchGithub(
+      path,
+      url,
+      {
+        method,
+        headers: this.headerRecord(token),
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+      },
+      resolvedTarget
+    );
     if (!res.ok) {
       const text = await res.text().catch(() => "");
       const info = githubRateLimitInfoFromParts({
@@ -719,12 +751,18 @@ export class GithubAPI {
 
   private async requestText(path: string, maxBytes = LOG_MAX_BYTES): Promise<string> {
     const url = `${this.base}${path}`;
-    const token = await this.accessToken(repoTargetFromPath(path));
-    const res = await fetch(url, {
-      method: "GET",
-      headers: this.headerRecord(token),
-      redirect: "manual",
-    });
+    const target = repoTargetFromPath(path);
+    const token = await this.accessToken(target);
+    const res = await this.fetchGithub(
+      path,
+      url,
+      {
+        method: "GET",
+        headers: this.headerRecord(token),
+        redirect: "manual",
+      },
+      target
+    );
     if (res.status >= 300 && res.status < 400) {
       const location = res.headers.get("Location");
       if (!location) {
@@ -737,6 +775,8 @@ export class GithubAPI {
           secrets: [token, this.staticToken],
         });
       }
+      // The signed Location is a storage download, not a second GitHub REST
+      // response, so fetch it directly without counting it against the route.
       const signed = await fetch(new URL(location, url).toString(), { method: "GET" });
       if (!signed.ok) {
         const text = await signed.text().catch(() => "");
@@ -1254,7 +1294,7 @@ export class GithubAPI {
     }
     // Do not mint or send a token for an off-host URL. A configured static token is still scrubbed.
     const token = sameHost ? await this.accessToken() : undefined;
-    const res = await fetch(url, {
+    const res = await this.fetchGithub(url, url, {
       headers: {
         ...(token ? { Authorization: `Bearer ${token}` } : {}),
         Accept: "application/octet-stream",

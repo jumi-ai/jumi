@@ -1,3 +1,4 @@
+import { isGithubRateLimitError, isGithubRateLimitWaitError } from "./github_rate_limit.ts";
 import { type OwnerLoginLists, ownerLoginListsFromSnapshot } from "./owner_login_lists.ts";
 import { type OwnerSnapshot, resolveOwnerSnapshot } from "./owner_settings.ts";
 import type { RepoPolicyOwner } from "./repo_policy_derive.ts";
@@ -16,7 +17,8 @@ export interface PolicyOwnerContext {
 /** Build the owner-baseline reader for `resolveRepoPolicy` (fail-closed on lookup errors). */
 export function createPolicyOwnerResolver(
   ctx: PolicyOwnerContext,
-  explicit: OwnerLoginLists | undefined
+  explicit: OwnerLoginLists | undefined,
+  rethrowRateLimit = false
 ): (load: RepoSettingsLoad) => Promise<RepoPolicyOwner | undefined> {
   const api = ctx.api;
   return async (load: RepoSettingsLoad): Promise<RepoPolicyOwner | undefined> => {
@@ -45,9 +47,12 @@ export function createPolicyOwnerResolver(
     }
     let snapshot: OwnerSnapshot | undefined;
     try {
-      snapshot = await resolveOwnerSnapshot(api as never, ctx.owner);
+      snapshot = await resolveOwnerSnapshot(api as never, ctx.owner, {
+        ...(rethrowRateLimit ? { rethrowRateLimit: true } : {}),
+      });
     } catch (err) {
       if (isOwnerFileUnreadableError(err)) throw err;
+      if (rethrowRateLimit && (isGithubRateLimitError(err) || isGithubRateLimitWaitError(err))) throw err;
       snapshot = undefined;
     }
     if (snapshot && snapshot.state === "unreadable") {

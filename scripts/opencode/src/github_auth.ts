@@ -1,5 +1,6 @@
 import { createPrivateKey, type KeyObject, sign } from "node:crypto";
 import { forgeRequestError } from "./forge_errors.ts";
+import { type GithubComponent, githubRouteTemplate, recordGithubResponse } from "./github_metrics.ts";
 import { isRecord } from "./util/object.ts";
 
 const JWT_IAT_SKEW_SEC = 60;
@@ -22,6 +23,7 @@ export type GithubAppAuthOptions = {
   apiUrl?: string;
   now?: () => number;
   fetchImpl?: FetchLike;
+  component?: GithubComponent;
 };
 
 type CachedToken = {
@@ -154,6 +156,7 @@ export class GithubAppAuth {
   private readonly apiUrl: string;
   private readonly now: () => number;
   private readonly fetchImpl: FetchLike;
+  private readonly component: GithubComponent;
   private readonly tokens = new Map<string, CachedToken>();
   private readonly repoInstallations = new Map<string, string>();
 
@@ -164,6 +167,16 @@ export class GithubAppAuth {
     this.apiUrl = (opts.apiUrl ?? GITHUB_API_URL).replace(/\/+$/, "");
     this.now = opts.now ?? Date.now;
     this.fetchImpl = opts.fetchImpl ?? ((input, init) => globalThis.fetch(input, init));
+    this.component = opts.component ?? "unknown";
+  }
+
+  private recordRequest(method: string, url: string, res: Response): void {
+    recordGithubResponse({
+      component: this.component,
+      route: githubRouteTemplate(url),
+      method,
+      status: res.status,
+    });
   }
 
   createJwt(): string {
@@ -219,6 +232,7 @@ export class GithubAppAuth {
         Authorization: `Bearer ${jwt}`,
       },
     });
+    this.recordRequest("GET", url, res);
     const text = await res.text().catch(() => "");
     if (!res.ok) {
       throw forgeRequestError({
@@ -243,6 +257,7 @@ export class GithubAppAuth {
         Authorization: `Bearer ${jwt}`,
       },
     });
+    this.recordRequest("POST", url, res);
     const text = await res.text().catch(() => "");
     if (!res.ok) {
       throw forgeRequestError({

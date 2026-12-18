@@ -366,8 +366,12 @@ const PI_CANCEL_RE = /AbortError|cancelled|The operation was aborted/i;
 const PI_TRANSIENT_RE =
   /overloaded|fetch failed|Connection error|timeout|timed out|Service unavailable|temporarily unavailable|server error|internal error|connection reset|socket hang up|ECONNRESET|ETIMEDOUT|EAI_AGAIN|upstream/i;
 
-// Scoped 2xx stop: whole-message `stream interrupted` is retryable; explicit context/invalid-request stays terminal.
+// Scoped 2xx stop: a blank stop or one whole-message stream diagnostic is
+// retryable; explicit context/invalid-request stays terminal. The finish-reason
+// diagnostic is pi-ai's exact openai-completions phrase (surrounding whitespace
+// trimmed), never a substring or another provider diagnostic.
 const PI_STREAM_INTERRUPTED_RE = /^\s*stream interrupted\s*$/i;
+const PI_STREAM_ENDED_WITHOUT_FINISH_REASON = "Stream ended without finish_reason";
 const PI_STREAM_FATAL_RE = /context_length_exceeded|context[_-]?overflow|context\s+overflow|invalid_request/i;
 
 /**
@@ -446,6 +450,10 @@ export interface PiProviderOutcome {
   headers?: Record<string, string>;
   /** True when Jumi's own cancel/timeout aborted the turn (never a provider error). */
   abortedByCaller?: boolean;
+  /** Direct local timer evidence: Jumi's review prompt timer fired and ended the attempt. */
+  timedOutByTimer?: boolean;
+  /** Effective review prompt limit in ms when `timedOutByTimer` is true. */
+  timeoutLimitMs?: number;
   /** Aggregated token usage stated across the session branch (absent is unknown, never zero). */
   usage?: PiUsage;
   /** Aggregated allowance spend in USD stated across the session branch (absent is unknown). */
@@ -525,8 +533,9 @@ export function isPiRetryableProviderStatus(status: number | undefined): boolean
  * - Auth expiry → `auth-expired` (unchanged handling).
  * - Entitlement → `denied` (never quota).
  * - HTTP 200–299 with assistant `error`/`aborted` and absent/blank/`stream
- *   interrupted` → retryable `provider-failure` naming the interruption;
- *   explicit context/invalid-request in the same stop stays terminal.
+ *   interrupted`/`Stream ended without finish_reason` → retryable
+ *   `provider-failure` naming the interruption; explicit
+ *   context/invalid-request in the same stop stays terminal.
  * - Everything else provider-side (a 429 without limit markers, 5xx/529,
  *   network/timeout, a sub-quota-scale `Server requested Ns` delay, or an
  *   error stop with no status) → transient `provider-failure`
@@ -586,7 +595,12 @@ export function classifyPiProviderOutcome(
     return { ...piAdapterAuthExpired((errorMessage || "401 Unauthorized").slice(0, 500)), ...telemetry };
   if (status !== undefined) {
     const retryAfterMs = parsePiProviderRetryAfterMs(outcome?.headers, nowMs);
-    if (status >= 200 && status <= 299 && (stopReason === "error" || stopReason === "aborted")) {
+    if (
+      Number.isInteger(status) &&
+      status >= 200 &&
+      status <= 299 &&
+      (stopReason === "error" || stopReason === "aborted")
+    ) {
       // Explicit context/invalid-request stays terminal, even with `upstream`.
       if (PI_STREAM_FATAL_RE.test(errorMessage)) {
         return {
@@ -596,12 +610,17 @@ export function classifyPiProviderOutcome(
           ...telemetry,
         };
       }
-      // Blank or whole-message `stream interrupted` is retryable. Only the
-      // failing call's 2xx counts (capture clears per model call).
+      // Blank, whole-message `stream interrupted`, or the exact pi-ai
+      // finish-reason stop is retryable. Only the failing call's 2xx counts
+      // (capture clears per model call).
       const trimmed = errorMessage.trim();
-      if (trimmed === "" || PI_STREAM_INTERRUPTED_RE.test(errorMessage)) {
+      const finishReasonStop = trimmed === PI_STREAM_ENDED_WITHOUT_FINISH_REASON;
+      if (trimmed === "" || PI_STREAM_INTERRUPTED_RE.test(errorMessage) || finishReasonStop) {
+        const cause = finishReasonStop
+          ? `stream interrupted (provider HTTP ${status}): ${PI_STREAM_ENDED_WITHOUT_FINISH_REASON}`
+          : `stream interrupted (provider HTTP ${status})`;
         return {
-          ...piAdapterProviderFailure(`stream interrupted (provider HTTP ${status})`, true),
+          ...piAdapterProviderFailure(cause, true),
           ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
           providerStatus: status,
           ...telemetry,
@@ -698,7 +717,14 @@ export function wrapPiModelRuntimeWithResponseCapture(runtime: unknown): {
 } {
   const captured: PiCapturedModelResponse = {};
   const record = (response: { status?: unknown; headers?: unknown }): void => {
-    if (typeof response?.status === "number") captured.status = response.status;
+    if (
+      typeof response?.status === "number" &&
+      Number.isInteger(response.status) &&
+      response.status >= 100 &&
+      response.status <= 599
+    ) {
+      captured.status = response.status;
+    }
     const headers = normalizePiResponseHeaders(response?.headers as Record<string, string> | Headers | undefined);
     if (headers) captured.headers = headers;
   };
@@ -750,13 +776,20 @@ export function readPiAssistantOutcome(branch: readonly unknown[]): {
 export function buildPiProviderOutcome(
   branch: readonly unknown[],
   lastResponse: PiCapturedModelResponse,
-  abortedByCaller: boolean
+  abortedByCaller: boolean,
+  timeout?: { timedOut: boolean; timeoutMs?: number }
 ): PiProviderOutcome {
   const assistant = readPiAssistantOutcome(branch);
   const outcome: PiProviderOutcome = { ...assistant };
   if (lastResponse.status !== undefined) outcome.status = lastResponse.status;
   if (lastResponse.headers !== undefined) outcome.headers = lastResponse.headers;
   if (abortedByCaller) outcome.abortedByCaller = true;
+  if (timeout?.timedOut) {
+    outcome.timedOutByTimer = true;
+    if (typeof timeout.timeoutMs === "number" && Number.isFinite(timeout.timeoutMs)) {
+      outcome.timeoutLimitMs = timeout.timeoutMs;
+    }
+  }
   // Aggregate real usage/allowance stated across every model request in
   // the trial (once per assistant message). Missing stays unknown, never
   // zero, and a trial that did work but did not pass still carries spend.
@@ -778,6 +811,34 @@ export const PI_HARNESS_CODEMODE_ESCAPE = "Incomplete review: codemode write esc
 export const PI_HARNESS_AMBIENT_DESTINATION = "Incomplete review: ambient network destination observed" as const;
 const PI_HARNESS_REASON_UNAVAILABLE = "Incomplete review: reason unavailable" as const;
 
+const PI_REVIEW_TIMEOUT_PREFIX = "Incomplete review: timed out after " as const;
+const PI_REVIEW_TIMEOUT_ACTION = "Narrow or split the diff and push a new revision." as const;
+const escapeRegExpLiteral = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, (char) => `\\${char}`);
+const PI_REVIEW_TIMEOUT_RE = new RegExp(
+  "^" +
+    escapeRegExpLiteral(PI_REVIEW_TIMEOUT_PREFIX) +
+    "[0-9]+(?:\\.[0-9]+)? (?:ms|sec|min)\\. " +
+    escapeRegExpLiteral(PI_REVIEW_TIMEOUT_ACTION) +
+    "$"
+);
+
+/** Format the effective review prompt limit for the timeout reason (actual limit, never guessed). */
+function formatPiReviewTimeoutLimit(timeoutMs: number): string {
+  const ms = typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 0;
+  if (ms > 0 && ms % 60_000 === 0) return `${ms / 60_000} min`;
+  if (ms > 0 && ms % 1000 === 0) return `${ms / 1000} sec`;
+  return `${Math.round(ms)} ms`;
+}
+
+export function formatPiReviewTimeoutReason(timeoutMs: number): string {
+  return `${PI_REVIEW_TIMEOUT_PREFIX}${formatPiReviewTimeoutLimit(timeoutMs)}. ${PI_REVIEW_TIMEOUT_ACTION}`;
+}
+
+/** True only for the exact harness-owned timeout reason (never provider text). */
+export function isPiReviewTimeoutReason(reason: string | null | undefined): reason is string {
+  return typeof reason === "string" && PI_REVIEW_TIMEOUT_RE.test(reason);
+}
+
 /**
  * Map any harness reason to one short harness-owned description with no
  * dynamic suffix (no paths, URLs, arguments, or tool output). Unknown
@@ -787,6 +848,7 @@ export function sanitizePiHarnessIncompleteReason(
   reason: string | undefined | null,
   fallbackMessage?: string | undefined | null
 ): string {
+  if (isPiReviewTimeoutReason(reason)) return reason;
   const text = `${reason ?? ""} ${fallbackMessage ?? ""}`.toLowerCase();
   if (text.includes("no verdict")) return PI_HARNESS_NO_VERDICT;
   if (text.includes("codemode")) return PI_HARNESS_CODEMODE_ESCAPE;

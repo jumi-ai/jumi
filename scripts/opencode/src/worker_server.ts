@@ -60,6 +60,8 @@ function authMatches(actual: string | null, expected?: string): boolean {
 
 export interface WorkerFetchHandlerDeps extends HandleWorkerWebhookDeps {
   queue: WorkerQueueLike;
+  /** Durable ledger store for follow-up CI holds (defaults to `review`). */
+  holdStore?: object;
   /** Replay guard for delivery IDs. Defaults to a handler-local LRU. */
   deliveryDedupe?: DeliveryDedupe;
 }
@@ -84,6 +86,8 @@ export function createWorkerFetchHandler(config: WorkerConfig, deps: WorkerFetch
       return meterWebhook(
         request.headers.get("x-github-event"),
         handleGithubWebhook(request, config, {
+          ...((deps.holdStore ?? deps.review) ? { holdStore: (deps.holdStore ?? deps.review) as object } : {}),
+          ciHome: config.home,
           worker: {
             queue: deps.queue,
             api: deps.api,
@@ -228,7 +232,7 @@ async function main() {
     token: config.opencodeWellKnownToken,
     logger: log,
   });
-  const api = createForge(config);
+  const api = createForge({ ...config, component: "worker" });
   const store: ReviewJobStore | undefined = config.databaseUrl
     ? await createPgReviewJobStore(config.databaseUrl, { migrate: !isJobMode() })
     : undefined;
@@ -244,6 +248,7 @@ async function main() {
     port: config.port,
     fetch: createWorkerFetchHandler(config, {
       queue,
+      holdStore: store,
       api,
       sits: store?.sits,
       handoffs: store?.handoffs,
@@ -304,9 +309,33 @@ async function main() {
   }
 
   if (store) {
+    const recoverHolds = async () => {
+      try {
+        const { recoverFollowUpCiHolds } = await import("./followup_ci_hold_router.ts");
+        const { resolveHoldWorkerHarness } = await import("./worker_harness.ts");
+        const harness = await resolveHoldWorkerHarness(config.harnessMode);
+        // The router selects the worker Job template too; a legacy worker pod
+        // must not recover (and release) holds the Pi worker template owns.
+        if (harness !== "pi") return;
+        await recoverFollowUpCiHolds({
+          holdStore: store as never,
+          workerQueue: { enqueue: (job) => store.enqueueIssue(job) },
+          sits: store.sits,
+          api: api as never,
+          logger: log,
+          home: config.home,
+          botUsername: config.botUsername,
+          forgeKind: config.forge,
+          harnessMode: harness,
+        });
+      } catch (err) {
+        log(`followup-ci-hold recovery failed: ${errorMessage(err)}`);
+      }
+    };
     const run = async () => {
       while (!shutdown.signal.aborted) {
         try {
+          await recoverHolds();
           const { result } = await runPersistentWorkerTick({
             store,
             config,

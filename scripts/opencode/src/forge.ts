@@ -1,6 +1,7 @@
 import { GiteaAPI } from "./api.ts";
 import { GithubAPI } from "./github_api.ts";
 import { GithubAppAuth } from "./github_auth.ts";
+import type { GithubComponent } from "./github_metrics.ts";
 import type { Forge, Tracker } from "./ports.ts";
 
 export type { Forge, Tracker } from "./ports.ts";
@@ -33,17 +34,20 @@ export function createGithubForge(config: {
   githubAppId?: string;
   githubAppPrivateKey?: string;
   githubAppInstallationId?: string;
+  component?: GithubComponent;
 }): Tracker & Forge {
   if (config.githubAppId && config.githubAppPrivateKey) {
     return new GithubAPI({
+      component: config.component,
       auth: new GithubAppAuth({
         appId: config.githubAppId,
         privateKey: config.githubAppPrivateKey,
         installationId: config.githubAppInstallationId,
+        component: config.component,
       }),
     });
   }
-  if (config.token) return new GithubAPI({ token: config.token });
+  if (config.token) return new GithubAPI({ token: config.token, component: config.component });
   throw new Error("GitHub credentials are missing");
 }
 
@@ -54,6 +58,7 @@ export function createForge(config: {
   githubAppId?: string;
   githubAppPrivateKey?: string;
   githubAppInstallationId?: string;
+  component?: GithubComponent;
 }): Tracker & Forge {
   const forge = config.forge ?? "gitea";
   switch (forge) {
@@ -65,6 +70,7 @@ export function createForge(config: {
         githubAppId: config.githubAppId,
         githubAppPrivateKey: config.githubAppPrivateKey,
         githubAppInstallationId: config.githubAppInstallationId,
+        component: config.component,
       });
     default: {
       const _exhaustive: never = forge;

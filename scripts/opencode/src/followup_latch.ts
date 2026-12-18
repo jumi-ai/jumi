@@ -5,17 +5,18 @@ import type { PersistedPrClosing } from "./pr_closing.ts";
  * Extras every follow-up latch rewrite must carry forward: the recorded
  * answer-round grant identity (so a pushed or failed attempt never clears
  * the one-grant record and a distinct later wake stays capped), plus the
- * suggestion hold and PR-closing state. All latch write sites spread this
- * helper instead of repeating the conditional spreads, so a new write path
- * cannot silently drop the grant.
+ * suggestion hold, PR-closing state and last Pi failure-advance identity.
+ * All latch write sites spread this helper instead of repeating the
+ * conditional spreads, so a new write path cannot silently drop the grant.
  */
 export function preservedFollowUpExtras(
-  source: Pick<FollowUpState, "suggestionHold" | "prClosing" | "answerGrant">
-): Pick<FollowUpState, "suggestionHold" | "prClosing" | "answerGrant"> {
+  source: Pick<FollowUpState, "suggestionHold" | "prClosing" | "answerGrant" | "failureAdvance">
+): Pick<FollowUpState, "suggestionHold" | "prClosing" | "answerGrant" | "failureAdvance"> {
   return {
     ...(source.suggestionHold ? { suggestionHold: source.suggestionHold } : {}),
     ...(source.prClosing ? { prClosing: source.prClosing } : {}),
     ...(source.answerGrant ? { answerGrant: source.answerGrant } : {}),
+    ...(source.failureAdvance ? { failureAdvance: source.failureAdvance } : {}),
   };
 }
 
@@ -51,6 +52,7 @@ export function buildAttemptLatchPayload(
       suggestionHold: state.suggestionHold,
       prClosing: opts.prClosing,
       answerGrant: state.answerGrant,
+      failureAdvance: state.failureAdvance,
     }),
   };
 }

@@ -3,7 +3,7 @@ import { type CiRefreshRecord, parseCiRefreshes } from "./ci_refresh.ts";
 import { isGithubRateLimitError, isGithubRateLimitWaitError } from "./github_rate_limit.ts";
 import type { ActionJob, BranchProtection, Check, CheckState, Forge, Pull } from "./ports.ts";
 import { fallbackPolicyDeployment, resolveRepoPolicy } from "./repo_policy.ts";
-import { type CiGateWait, DEFAULT_CI_GATE_WAIT } from "./repo_settings.ts";
+import { type CiGateWait, DEFAULT_CI_GATE_WAIT, effectiveCiGateWait, type RepoSettingsLoad } from "./repo_settings.ts";
 import { type SkipLatchKey, type SkipLatchStore, skipLatchesFor, skipLatchStoreFromPath } from "./skip_latches.ts";
 import { errorMessage } from "./util/error.ts";
 
@@ -148,7 +148,7 @@ function parseCiWaitMarker(
   } else {
     return undefined;
   }
-  const firstSeen = Number(rest);
+  const firstSeen = Number(rest.split(":")[0]);
   if (!Number.isFinite(firstSeen)) return undefined;
   return { kind, firstSeen };
 }
@@ -279,13 +279,21 @@ function emptyInspection(sha: string): CiInspection {
 }
 
 export function actionJobCheckState(job: ActionJob): CheckState | undefined {
-  const status = (job.status ?? "").toLowerCase();
-  const conclusion = (job.conclusion ?? "").toLowerCase();
+  const status = (job.status ?? "").trim().toLowerCase();
+  const conclusion = (job.conclusion ?? "").trim().toLowerCase();
   if (PENDING_JOB_STATUS.has(status)) return "pending";
+  if (status === "completed") {
+    // A completed job without its conclusion is not evidence of success.
+    if (!conclusion) return "pending";
+    if (FAILED_JOB_RESULT.has(conclusion)) return conclusion === "error" ? "error" : "failure";
+    if (PENDING_JOB_STATUS.has(conclusion)) return "pending";
+    return "success";
+  }
   const result = conclusion || status;
   if (!result) return undefined;
   if (FAILED_JOB_RESULT.has(result)) return result === "error" ? "error" : "failure";
   if (PENDING_JOB_STATUS.has(result)) return "pending";
+  if (result === "completed") return "pending";
   return "success";
 }
 
@@ -1111,7 +1119,8 @@ export async function inspectCi(opts: {
   let jobs: ActionJob[] = [];
   try {
     jobs = await opts.api.listActionJobs(opts.owner, opts.repo, { status: "failure", headSha: opts.sha });
-  } catch {
+  } catch (err) {
+    if (isGithubRateLimitWaitError(err) || isGithubRateLimitError(err)) throw err;
     jobs = [];
   }
 
@@ -1193,35 +1202,41 @@ export async function resolveCiGate(
     baseBranch?: string;
     defaultBranch?: string;
     log?: (message: string) => void;
+    /** Already-resolved repository policy; avoids a second default-branch file read. */
+    policy?: { load: RepoSettingsLoad; ciGateWait?: CiGateWait };
   }
 ): Promise<CiGateResolution> {
   let wait: CiGateWait = DEFAULT_CI_GATE_WAIT;
-  let settingsRef = (opts.defaultBranch ?? "").trim();
-  if (!settingsRef && typeof api.getRepo === "function") {
-    try {
-      const info = await api.getRepo(opts.owner, opts.repo);
-      const branch = info?.default_branch?.trim() ? (info.default_branch as string).trim() : "";
-      if (branch) settingsRef = branch;
-    } catch (err) {
-      if (isGithubRateLimitWaitError(err) || isGithubRateLimitError(err)) throw err;
-      opts.log?.(`ci gate settings unreadable for ${opts.owner}/${opts.repo}: ${errorMessage(err)}`);
-    }
-  }
-  if (settingsRef && typeof api.getRepoFile === "function") {
-    try {
-      const policy = await resolveRepoPolicy(
-        { api, owner: opts.owner, repo: opts.repo, ref: settingsRef },
-        fallbackPolicyDeployment(),
-        { onUnreadable: "throw" }
-      );
-      if (policy.status === "invalid") {
-        opts.log?.(`ci gate settings invalid for ${opts.owner}/${opts.repo}@${settingsRef}: ${policy.error}`);
-      } else {
-        wait = policy.ciGateWait;
+  if (opts.policy) {
+    wait = opts.policy.ciGateWait ?? effectiveCiGateWait(opts.policy.load);
+  } else {
+    let settingsRef = (opts.defaultBranch ?? "").trim();
+    if (!settingsRef && typeof api.getRepo === "function") {
+      try {
+        const info = await api.getRepo(opts.owner, opts.repo);
+        const branch = info?.default_branch?.trim() ? (info.default_branch as string).trim() : "";
+        if (branch) settingsRef = branch;
+      } catch (err) {
+        if (isGithubRateLimitWaitError(err) || isGithubRateLimitError(err)) throw err;
+        opts.log?.(`ci gate settings unreadable for ${opts.owner}/${opts.repo}: ${errorMessage(err)}`);
       }
-    } catch (err) {
-      if (isGithubRateLimitWaitError(err) || isGithubRateLimitError(err)) throw err;
-      opts.log?.(`ci gate settings unreadable for ${opts.owner}/${opts.repo}@${settingsRef}: ${errorMessage(err)}`);
+    }
+    if (settingsRef && typeof api.getRepoFile === "function") {
+      try {
+        const policy = await resolveRepoPolicy(
+          { api, owner: opts.owner, repo: opts.repo, ref: settingsRef },
+          fallbackPolicyDeployment(),
+          { onUnreadable: "throw" }
+        );
+        if (policy.status === "invalid") {
+          opts.log?.(`ci gate settings invalid for ${opts.owner}/${opts.repo}@${settingsRef}: ${policy.error}`);
+        } else {
+          wait = policy.ciGateWait;
+        }
+      } catch (err) {
+        if (isGithubRateLimitWaitError(err) || isGithubRateLimitError(err)) throw err;
+        opts.log?.(`ci gate settings unreadable for ${opts.owner}/${opts.repo}@${settingsRef}: ${errorMessage(err)}`);
+      }
     }
   }
   if (wait === "all" || wait === "none") return { wait };
