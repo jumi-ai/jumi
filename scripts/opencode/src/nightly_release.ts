@@ -53,9 +53,9 @@ export {
   NIGHTLY_PI_SKU,
 } from "./nightly_gate_evidence.ts";
 
-import { PROMOTE_DIGEST_RE, validateGatePublicationBinding } from "./release_publication.ts";
+import { PROMOTE_DIGEST_RE, promoteVersionRefs, validateGatePublicationBinding } from "./release_publication.ts";
 
-export { PROMOTE_DIGEST_RE, validateGatePublicationBinding };
+export { PROMOTE_DIGEST_RE, promoteVersionRefs, validateGatePublicationBinding };
 
 /** Default budget (USD) when the `EVAL_BUDGET_USD` repo variable is unset. */
 export const NIGHTLY_EVAL_BUDGET_DEFAULT = 1;
@@ -1012,6 +1012,30 @@ async function main(args: string[]): Promise<void> {
     process.stdout.write(`${JSON.stringify(refs, null, 2)}\n`);
     return;
   }
+  if (command === "promote-version-refs") {
+    const get = (flag: string): string => {
+      const idx = args.indexOf(flag);
+      if (idx < 0 || idx + 1 >= args.length) throw new Error(`promote-version-refs needs ${flag} <value>`);
+      return args[idx + 1];
+    };
+    const refs = buildPromoteRefs({
+      reviewerImage: get("--reviewer-image"),
+      reviewerDigest: get("--reviewer-digest"),
+      workerImage: get("--worker-image"),
+      workerDigest: get("--worker-digest"),
+      version: get("--version"),
+    });
+    const promoted = promoteVersionRefs({
+      reviewer: { digest: refs.reviewer.digest, source: refs.reviewer.source, versionTag: refs.reviewer.versionTag },
+      worker: { digest: refs.worker.digest, source: refs.worker.source, versionTag: refs.worker.versionTag },
+    });
+    const out = {
+      reviewer: { ...refs.reviewer, action: promoted.reviewer.action },
+      worker: { ...refs.worker, action: promoted.worker.action },
+    };
+    process.stdout.write(`${JSON.stringify(out, null, 2)}\n`);
+    return;
+  }
   if (command === "latest-tag") {
     process.stdout.write(`${(await getLatestReleaseTag(readApiEnv())) ?? ""}\n`);
     return;
@@ -1105,7 +1129,7 @@ async function main(args: string[]): Promise<void> {
   }
   process.stdout.write(
     `"usage: nightly_release.ts <budget|pi-catalog|is-head-released|check-candidates|check-publication-binding|evaluate|normalize|expected|` +
-      `latest-tag|open-issues|candidate-status|promote-refs|labels|issue-action|issue-body|issue-open|issue-comment|issue-close|` +
+      `latest-tag|open-issues|candidate-status|promote-refs|promote-version-refs|labels|issue-action|issue-body|issue-open|issue-comment|issue-close|` +
       `check-override|override-comment|override-issue-action>\\n"`
   );
 }

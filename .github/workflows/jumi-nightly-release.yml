@@ -420,6 +420,13 @@ jobs:
             --worker-digest "${{ steps.gate.outputs.worker-digest }}" \
             --candidate-reviewer-digest "$(printf '%s' "${CANDIDATES}" | jq -r '.reviewer.digest')" \
             --candidate-worker-digest "$(printf '%s' "${CANDIDATES}" | jq -r '.worker.digest')"
+          # Validate the actual SHA/version release plan before any registry
+          # write: a well-formed but wrong version, or a workflow-touching
+          # target, must not leave versioned images behind. publish-github
+          # re-validates the same binding before it tags.
+          bun src/release.ts check-gate-target \
+            --target-sha "${{ steps.gate.outputs.target-sha }}" \
+            --version "${{ steps.gate.outputs.version }}"
           PROMOTE_REFS="$(bun src/nightly_release.ts promote-refs \
             --reviewer-image "${REVIEWER_IMAGE}" \
             --reviewer-digest "${{ steps.gate.outputs.reviewer-digest }}" \
@@ -435,16 +442,21 @@ jobs:
           # Fail before tagging when either tested digest is unreadable.
           docker buildx imagetools inspect "${REVIEWER_SOURCE}"
           docker buildx imagetools inspect "${WORKER_SOURCE}"
-          # Tag the tested digests first, so a promotion failure leaves no
-          # tag or release for a later night to retry.
-          docker buildx imagetools create \
-            --tag "${REVIEWER_VERSION_TAG}" \
-            "${REVIEWER_SOURCE}"
-          echo "Promoted ${REVIEWER_SOURCE} to ${REVIEWER_VERSION_TAG}"
-          docker buildx imagetools create \
-            --tag "${WORKER_VERSION_TAG}" \
-            "${WORKER_SOURCE}"
-          echo "Promoted ${WORKER_SOURCE} to ${WORKER_VERSION_TAG}"
+          # Preflight BOTH version destinations before either is written:
+          # promote-version-refs inspects both refs first, creates only
+          # confirmed-absent ones from the exact tested digests, leaves an
+          # exact tested-digest match untouched, and fails on a conflicting
+          # or indeterminate destination with zero writes. Tag the tested
+          # digests first, so a promotion failure leaves no GitHub tag or
+          # release for a later night to retry.
+          PROMOTED="$(bun src/nightly_release.ts promote-version-refs \
+            --reviewer-image "${REVIEWER_IMAGE}" \
+            --reviewer-digest "${{ steps.gate.outputs.reviewer-digest }}" \
+            --worker-image "${WORKER_IMAGE}" \
+            --worker-digest "${{ steps.gate.outputs.worker-digest }}" \
+            --version "${{ steps.gate.outputs.version }}")"
+          echo "reviewer version ref ${REVIEWER_VERSION_TAG}: $(printf '%s' "${PROMOTED}" | jq -r '.reviewer.action')"
+          echo "worker version ref ${WORKER_VERSION_TAG}: $(printf '%s' "${PROMOTED}" | jq -r '.worker.action')"
           EXTRA_ARGS=()
           if [ "${OVERRIDE_SKIPPED}" = "true" ]; then
             EXTRA_ARGS+=(--override-actor "${OVERRIDE_ACTOR}" --override-reason "${OVERRIDE_REASON}" --override-allowlist "${OVERRIDE_ALLOWLIST:-}")

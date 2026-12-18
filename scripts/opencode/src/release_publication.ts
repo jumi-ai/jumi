@@ -5,6 +5,8 @@
  * publication to the exact digests an eval ran.
  */
 
+import { spawnSync } from "node:child_process";
+
 interface GitHubRefObject {
   sha?: string;
   type?: string;
@@ -282,4 +284,128 @@ export function validateGatePublicationBinding(opts: {
     }
   }
   return { ok: true };
+}
+
+export interface ImagetoolsResult {
+  status: number;
+  stdout: string;
+  stderr: string;
+}
+
+export type VersionDestinationState =
+  { kind: "absent" } | { kind: "present"; digests: string[] } | { kind: "indeterminate"; detail: string };
+
+function imagetoolsDetail(result: ImagetoolsResult): string {
+  const detail = `${result.stdout}\n${result.stderr}`.trim();
+  return detail || `imagetools exited ${result.status} with no output`;
+}
+
+/**
+ * Classify one `docker buildx imagetools inspect` run for a version
+ * destination. Fail closed: only a recognizable not-found is "absent", and
+ * a successful inspect without a `Digest:` line is indeterminate (never a
+ * guess). A present index reports its own digest plus every child manifest
+ * digest (`Name: ...@sha256:…` lines), so a tested digest carried through
+ * an image index still counts as an exact match.
+ */
+export function parseVersionDestinationInspect(result: ImagetoolsResult): VersionDestinationState {
+  if (result.status === 0) {
+    const top = /^\s*Digest:\s*(sha256:[0-9a-f]{64})\s*$/m.exec(result.stdout)?.[1];
+    if (!top) {
+      return { kind: "indeterminate", detail: `inspect output has no Digest line: ${imagetoolsDetail(result)}` };
+    }
+    const digests = [top];
+    for (const match of result.stdout.matchAll(/@(sha256:[0-9a-f]{64})/g)) {
+      if (match[1] && !digests.includes(match[1])) digests.push(match[1]);
+    }
+    return { kind: "present", digests };
+  }
+  const detail = imagetoolsDetail(result);
+  if (/not found|no such manifest|manifest unknown|name unknown|\b404\b/i.test(detail)) {
+    return { kind: "absent" };
+  }
+  return { kind: "indeterminate", detail };
+}
+
+function runImagetoolsDefault(args: string[]): ImagetoolsResult {
+  try {
+    const proc = spawnSync("docker", ["buildx", "imagetools", ...args], { encoding: "utf8" });
+    return { status: proc.status ?? -1, stdout: proc.stdout ?? "", stderr: proc.stderr ?? "" };
+  } catch (error) {
+    return { status: -1, stdout: "", stderr: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+export interface VersionPromotionTarget {
+  digest: string;
+  source: string;
+  versionTag: string;
+}
+
+export type VersionPromotionAction = "created" | "skipped-exact";
+
+/**
+ * Preflight both version destinations, then create only the confirmed-absent
+ * ones from the exact tested digests. Both destinations are inspected (and
+ * classified against their tested digest) before either `imagetools create`
+ * runs, so a conflicting or indeterminate destination — or an unreadable
+ * source — fails with zero registry writes instead of leaving one image
+ * promoted under a version the other image (or the GitHub release) does not
+ * share. An exact match, including one carried through an image index, is
+ * left untouched, which is what makes a retry after a partial create safe.
+ */
+export function promoteVersionRefs(opts: {
+  reviewer: VersionPromotionTarget;
+  worker: VersionPromotionTarget;
+  runImagetools?: (args: string[]) => ImagetoolsResult;
+}): { reviewer: { action: VersionPromotionAction }; worker: { action: VersionPromotionAction } } {
+  const run = opts.runImagetools ?? runImagetoolsDefault;
+  const entries = [
+    ["reviewer", opts.reviewer],
+    ["worker", opts.worker],
+  ] as const;
+  const plans = entries.map(([name, target]) => {
+    if (!PROMOTE_DIGEST_RE.test(target.digest)) {
+      throw new Error(
+        `refusing version promotion: ${name} digest ${JSON.stringify(target.digest)} is not sha256:<64 hex>`
+      );
+    }
+    const source = run(["inspect", target.source]);
+    if (source.status !== 0) {
+      throw new Error(
+        `refusing version promotion: ${name} source ${target.source} is unreadable: ${imagetoolsDetail(source)}`
+      );
+    }
+    return { name, target, state: parseVersionDestinationInspect(run(["inspect", target.versionTag])) };
+  });
+  for (const { name, target, state } of plans) {
+    if (state.kind === "indeterminate") {
+      throw new Error(
+        `refusing version promotion: ${name} destination ${target.versionTag} is indeterminate (expected absent or tested digest ${target.digest}): ${state.detail}`
+      );
+    }
+    if (state.kind === "present" && !state.digests.includes(target.digest)) {
+      throw new Error(
+        `refusing version promotion: ${name} destination ${target.versionTag} already points at ${state.digests.join(", ")}, not tested digest ${target.digest}`
+      );
+    }
+  }
+  const actions = {} as Record<string, VersionPromotionAction>;
+  for (const { name, target, state } of plans) {
+    if (state.kind === "present") {
+      actions[name] = "skipped-exact";
+      continue;
+    }
+    const created = run(["create", "--tag", target.versionTag, target.source]);
+    if (created.status !== 0) {
+      throw new Error(
+        `version promotion failed for ${name} ${target.versionTag} from ${target.source}: ${imagetoolsDetail(created)}`
+      );
+    }
+    actions[name] = "created";
+  }
+  return {
+    reviewer: { action: actions.reviewer! },
+    worker: { action: actions.worker! },
+  };
 }

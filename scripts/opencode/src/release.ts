@@ -1271,6 +1271,39 @@ export interface PublishGitHubResult {
   verified: boolean;
 }
 
+/**
+ * Validate an explicit gate target against the actual release plan: the SHA
+ * must resolve, must not touch workflows, and `expectedVersion` (a
+ * well-formed `vX.Y.Z` tag) must be the version the plan binds to it. Shared
+ * by the nightly pre-write `check-gate-target` CLI and by
+ * `runPublishGitHub`, so both reject the same mismatches before any registry
+ * or GitHub write. Throws with the gate-publication wording callers match on.
+ */
+export function validateGateTargetBinding(
+  repoDir: string,
+  sha: string,
+  expectedVersion: string
+): { sha: string; plan: ReleasePlan } {
+  const version = expectedVersion.trim();
+  if (!parseSemVerTag(version)) {
+    throw new Error(`gate version ${JSON.stringify(version)} is not a vX.Y.Z tag`);
+  }
+  const resolvedSha = gitAllowFail(["rev-parse", `${sha}^{commit}`], repoDir)?.trim() ?? "";
+  if (!resolvedSha) throw new Error(`gate target SHA ${sha} does not resolve to a commit`);
+  const plan = computeReleaseForSha(repoDir, resolvedSha);
+  if (!plan || touchesGitHubWorkflows(repoDir, resolvedSha)) {
+    throw new Error(
+      `refusing gate publication for ${resolvedSha}: workflow-touching or non-releasable SHA binds no version (expected ${version}); no tag, Release, or backfill will be attempted for this target`
+    );
+  }
+  if (plan.version !== version) {
+    throw new Error(
+      `version mismatch for gate target ${resolvedSha}: expected ${version}, release plan binds ${plan.version}`
+    );
+  }
+  return { sha: resolvedSha, plan };
+}
+
 export async function runPublishGitHub(opts: {
   repoDir: string;
   apiUrl: string;
@@ -1308,22 +1341,7 @@ export async function runPublishGitHub(opts: {
   // before this returns, so the caller may only then advance `:latest`.
   const expectedVersion = opts.expectedVersion?.trim() ?? "";
   if (expectedVersion) {
-    if (!parseSemVerTag(expectedVersion)) {
-      throw new Error(`gate version ${JSON.stringify(expectedVersion)} is not a vX.Y.Z tag`);
-    }
-    const resolvedSha = gitAllowFail(["rev-parse", `${sha}^{commit}`], root)?.trim() ?? "";
-    if (!resolvedSha) throw new Error(`gate target SHA ${sha} does not resolve to a commit`);
-    const gatePlan = computeReleaseForSha(root, resolvedSha);
-    if (!gatePlan || touchesGitHubWorkflows(root, resolvedSha)) {
-      throw new Error(
-        `refusing gate publication for ${resolvedSha}: workflow-touching or non-releasable SHA binds no version (expected ${expectedVersion}); no tag, Release, or backfill will be attempted for this target`
-      );
-    }
-    if (gatePlan.version !== expectedVersion) {
-      throw new Error(
-        `version mismatch for gate target ${resolvedSha}: expected ${expectedVersion}, release plan binds ${gatePlan.version}`
-      );
-    }
+    const { sha: resolvedSha, plan: gatePlan } = validateGateTargetBinding(root, sha, expectedVersion);
     const gateResult = await publishGitHubRelease({
       apiUrl,
       token,
@@ -1482,6 +1500,10 @@ export async function runPublishGitHub(opts: {
 async function main(args: string[]): Promise<void> {
   const command = args[0] ?? "next-version";
   const root = repoRoot();
+  const flagValue = (flag: string): string | undefined => {
+    const idx = args.indexOf(flag);
+    return idx >= 0 && idx + 1 < args.length ? args[idx + 1] : undefined;
+  };
   // Note: `computeRelease` is the legacy HEAD-based derivation kept for the `release-body` /
   // `publish` CLI paths and their pinned tests. `next-version` prints the candidate build
   // identifier (`candidateIdentifierForSha`); `publish-github` and `releasable-sha` use the
@@ -1535,6 +1557,18 @@ async function main(args: string[]): Promise<void> {
     });
     console.log(
       `Published ${plan.version} bump=${plan.bump} tagCreated=${result.tagCreated} releaseCreated=${result.releaseCreated}`
+    );
+    return;
+  }
+  if (command === "check-gate-target") {
+    const targetSha = flagValue("--target-sha") ?? flagValue("--sha");
+    const version = flagValue("--version") ?? flagValue("--expected-version");
+    if (!targetSha?.trim() || !version?.trim()) {
+      throw new Error("check-gate-target --target-sha <sha> and --version <vX.Y.Z> are both required");
+    }
+    const checked = validateGateTargetBinding(root, targetSha, version);
+    process.stdout.write(
+      `${JSON.stringify({ sha: checked.sha, version: checked.plan.version, bump: checked.plan.bump })}\n`
     );
     return;
   }

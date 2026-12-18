@@ -52,6 +52,7 @@ import {
   overrideActors,
   parseOverrideActors,
   parseReleaseBlockedBody,
+  promoteVersionRefs,
   resolveCandidatesFromStatuses,
   reviewRecordsToGate,
   shouldTagAndPromote,
@@ -62,6 +63,8 @@ import {
   workflowsReferencingReleaseEnv,
 } from "../src/nightly_release.ts";
 import type { PiProfileCatalog } from "../src/pi_profiles.ts";
+import type { ImagetoolsResult } from "../src/release_publication.ts";
+import { parseVersionDestinationInspect } from "../src/release_publication.ts";
 import {
   listReviewEvalFixtures,
   loadReviewEvalFixture,
@@ -74,6 +77,7 @@ import {
   parseWorkerEvalArgs,
   runWorkerEvalCase,
 } from "../src/worker_eval.ts";
+import { fakeBin, withFakeBins } from "./harness/bins.ts";
 import { withEnv } from "./harness/env.ts";
 
 const repoRoot = join(import.meta.dir, "..", "..", "..");
@@ -1040,6 +1044,248 @@ describe("gate publication binding", () => {
   });
 });
 
+describe("version destination preflight", () => {
+  const reviewerDigest = `sha256:${"a".repeat(64)}`;
+  const workerDigest = `sha256:${"b".repeat(64)}`;
+  const otherDigest = `sha256:${"d".repeat(64)}`;
+  const indexDigest = `sha256:${"e".repeat(64)}`;
+  const reviewerTag = "ghcr.io/jumi-ai/jumi-reviewer:v13.0.1";
+  const workerTag = "ghcr.io/jumi-ai/jumi-worker:v13.0.1";
+  const targets = {
+    reviewer: {
+      digest: reviewerDigest,
+      source: `ghcr.io/jumi-ai/jumi-reviewer@${reviewerDigest}`,
+      versionTag: reviewerTag,
+    },
+    worker: { digest: workerDigest, source: `ghcr.io/jumi-ai/jumi-worker@${workerDigest}`, versionTag: workerTag },
+  };
+
+  type Dest = "absent" | "exact" | "index-child" | "conflict" | "unreadable";
+
+  function destResult(kind: Dest, tested: string): ImagetoolsResult {
+    if (kind === "absent") return { status: 1, stdout: "", stderr: "ERROR: not found" };
+    if (kind === "unreadable") return { status: 1, stdout: "", stderr: "dial tcp: connection reset by peer" };
+    if (kind === "conflict") return { status: 0, stdout: `Digest:    ${otherDigest}\n`, stderr: "" };
+    if (kind === "index-child") {
+      return { status: 0, stdout: `Digest:    ${indexDigest}\nManifests:\n  Name:        x@${tested}\n`, stderr: "" };
+    }
+    return { status: 0, stdout: `Digest:    ${tested}\n`, stderr: "" };
+  }
+
+  function fakeRun(dests: Record<"reviewer" | "worker", Dest>) {
+    const calls: string[] = [];
+    const run = (args: string[]): ImagetoolsResult => {
+      calls.push(args.join(" "));
+      if (args[0] === "create") return { status: 0, stdout: "", stderr: "" };
+      const ref = args.at(-1) ?? "";
+      if (ref === reviewerTag) return destResult(dests.reviewer, reviewerDigest);
+      if (ref === workerTag) return destResult(dests.worker, workerDigest);
+      return { status: 0, stdout: `Digest:    ${otherDigest}\n`, stderr: "" };
+    };
+    return { calls, run };
+  }
+
+  const creates = (calls: string[]): string[] => calls.filter((call) => call.startsWith("create "));
+
+  test("absent reviewer plus conflicting worker fails with zero creates after inspecting both", () => {
+    const { calls, run } = fakeRun({ reviewer: "absent", worker: "conflict" });
+    expect(() => promoteVersionRefs({ ...targets, runImagetools: run })).toThrow(
+      /worker destination .* already points at .*not tested digest/
+    );
+    expect(calls).toContain(`inspect ${reviewerTag}`);
+    expect(calls).toContain(`inspect ${workerTag}`);
+    expect(creates(calls)).toEqual([]);
+  });
+
+  test("an unreadable destination fails indeterminate with zero creates", () => {
+    const { calls, run } = fakeRun({ reviewer: "absent", worker: "unreadable" });
+    expect(() => promoteVersionRefs({ ...targets, runImagetools: run })).toThrow(
+      /worker destination .* is indeterminate/
+    );
+    expect(creates(calls)).toEqual([]);
+  });
+
+  test("exact matches, including through an image index, are left untouched", () => {
+    const { calls, run } = fakeRun({ reviewer: "exact", worker: "index-child" });
+    expect(promoteVersionRefs({ ...targets, runImagetools: run })).toEqual({
+      reviewer: { action: "skipped-exact" },
+      worker: { action: "skipped-exact" },
+    });
+    expect(creates(calls)).toEqual([]);
+  });
+
+  test("both absent destinations are created from the exact tested sources", () => {
+    const { calls, run } = fakeRun({ reviewer: "absent", worker: "absent" });
+    expect(promoteVersionRefs({ ...targets, runImagetools: run })).toEqual({
+      reviewer: { action: "created" },
+      worker: { action: "created" },
+    });
+    expect(creates(calls)).toEqual([
+      `create --tag ${reviewerTag} ${targets.reviewer.source}`,
+      `create --tag ${workerTag} ${targets.worker.source}`,
+    ]);
+  });
+
+  test("an unreadable source fails before any destination write", () => {
+    const calls: string[] = [];
+    const run = (args: string[]): ImagetoolsResult => {
+      calls.push(args.join(" "));
+      return { status: 1, stdout: "", stderr: "connection reset by peer" };
+    };
+    expect(() => promoteVersionRefs({ ...targets, runImagetools: run })).toThrow(/reviewer source .* is unreadable/);
+    expect(creates(calls)).toEqual([]);
+  });
+
+  test("inspect parsing stays fail-closed: no Digest line or auth failure is indeterminate, not-found is absent", () => {
+    expect(parseVersionDestinationInspect({ status: 0, stdout: "Name: x\n", stderr: "" })).toMatchObject({
+      kind: "indeterminate",
+    });
+    expect(
+      parseVersionDestinationInspect({
+        status: 1,
+        stdout: "",
+        stderr: "denied: requested access to the resource is denied",
+      })
+    ).toMatchObject({ kind: "indeterminate" });
+    expect(
+      parseVersionDestinationInspect({ status: 1, stdout: "", stderr: 'Head "https://ghcr.io/v2/x": not found' })
+    ).toEqual({
+      kind: "absent",
+    });
+    expect(
+      parseVersionDestinationInspect({
+        status: 0,
+        stdout: `Digest:    ${indexDigest}\nManifests:\n  Name:        x@${workerDigest}\n`,
+        stderr: "",
+      })
+    ).toEqual({ kind: "present", digests: [indexDigest, workerDigest] });
+  });
+});
+
+describe("version destination preflight CLI (fake docker)", () => {
+  const reviewerDigest = `sha256:${"a".repeat(64)}`;
+  const workerDigest = `sha256:${"b".repeat(64)}`;
+  const otherDigest = `sha256:${"d".repeat(64)}`;
+  const indexDigest = `sha256:${"e".repeat(64)}`;
+  const version = "v13.0.1";
+  const absentShell = `echo "ERROR: not found" >&2; exit 1`;
+  const unreadableShell = `echo "dial tcp: connection reset by peer" >&2; exit 1`;
+  const exactShell = (digest: string): string => `echo "Digest:    ${digest}"; exit 0`;
+  const indexChildShell = (tested: string): string =>
+    `echo "Digest:    ${indexDigest}"; echo "Manifests:"; echo "  Name:        ghcr.io/x@${tested}"; exit 0`;
+
+  function fakeDockerBody(reviewerDest: string, workerDest: string): string {
+    return [
+      `last=""`,
+      `for a in "$@"; do last="$a"; done`,
+      `case "$*" in *" imagetools create "*) exit 0 ;; esac`,
+      `case "$last" in`,
+      `  *jumi-reviewer:${version}) ${reviewerDest} ;;`,
+      `  *jumi-worker:${version}) ${workerDest} ;;`,
+      `  *) echo "Digest:    sha256:${"0".repeat(64)}"; exit 0 ;;`,
+      `esac`,
+    ].join("\n");
+  }
+
+  async function runPromoteCli(argsLog: string): Promise<{ code: number; stdout: string; stderr: string }> {
+    const proc = Bun.spawn(
+      [
+        "bun",
+        "src/nightly_release.ts",
+        "promote-version-refs",
+        "--reviewer-image",
+        "ghcr.io/jumi-ai/jumi-reviewer",
+        "--reviewer-digest",
+        reviewerDigest,
+        "--worker-image",
+        "ghcr.io/jumi-ai/jumi-worker",
+        "--worker-digest",
+        workerDigest,
+        "--version",
+        version,
+      ],
+      {
+        cwd: join(repoRoot, "scripts", "opencode"),
+        env: { ...process.env, ARGS_LOG: argsLog },
+        stdout: "pipe",
+        stderr: "pipe",
+      }
+    );
+    const [stdout, stderr, code] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+    return { code, stdout, stderr };
+  }
+
+  async function withFakeDocker(
+    reviewerDest: string,
+    workerDest: string,
+    run: (argsLog: string) => Promise<void>
+  ): Promise<void> {
+    await withFakeBins({ docker: fakeBin("docker", fakeDockerBody(reviewerDest, workerDest)) }, async ({ argsLog }) => {
+      await run(argsLog);
+    });
+  }
+
+  async function readLog(argsLog: string): Promise<string> {
+    return readFile(argsLog, "utf8").catch(() => "");
+  }
+
+  test("absent reviewer ref plus conflicting worker ref: zero writes", async () => {
+    await withFakeDocker(absentShell, exactShell(otherDigest), async (argsLog) => {
+      const result = await runPromoteCli(argsLog);
+      expect(result.code).not.toBe(0);
+      expect(result.stderr).toContain("already points at");
+      const log = await readLog(argsLog);
+      expect(log).toContain(`imagetools inspect ghcr.io/jumi-ai/jumi-reviewer:${version}`);
+      expect(log).toContain(`imagetools inspect ghcr.io/jumi-ai/jumi-worker:${version}`);
+      expect(log.match(/imagetools create/g) ?? []).toHaveLength(0);
+    });
+  });
+
+  test("unreadable worker destination: zero writes", async () => {
+    await withFakeDocker(absentShell, unreadableShell, async (argsLog) => {
+      const result = await runPromoteCli(argsLog);
+      expect(result.code).not.toBe(0);
+      expect(result.stderr).toContain("is indeterminate");
+      const log = await readLog(argsLog);
+      expect(log.match(/imagetools create/g) ?? []).toHaveLength(0);
+    });
+  });
+
+  test("exact matches are not rewritten, including a worker match through an index", async () => {
+    await withFakeDocker(exactShell(reviewerDigest), indexChildShell(workerDigest), async (argsLog) => {
+      const result = await runPromoteCli(argsLog);
+      expect(result.code).toBe(0);
+      const out = JSON.parse(result.stdout) as { reviewer: { action: string }; worker: { action: string } };
+      expect(out.reviewer.action).toBe("skipped-exact");
+      expect(out.worker.action).toBe("skipped-exact");
+      const log = await readLog(argsLog);
+      expect(log.match(/imagetools create/g) ?? []).toHaveLength(0);
+    });
+  });
+
+  test("both destinations absent: exactly the two tested digests are created", async () => {
+    await withFakeDocker(absentShell, absentShell, async (argsLog) => {
+      const result = await runPromoteCli(argsLog);
+      expect(result.code).toBe(0);
+      const out = JSON.parse(result.stdout) as { reviewer: { action: string }; worker: { action: string } };
+      expect(out.reviewer.action).toBe("created");
+      expect(out.worker.action).toBe("created");
+      const log = await readLog(argsLog);
+      expect(log).toContain(
+        `docker buildx imagetools create --tag ghcr.io/jumi-ai/jumi-reviewer:${version} ghcr.io/jumi-ai/jumi-reviewer@${reviewerDigest}`
+      );
+      expect(log).toContain(
+        `docker buildx imagetools create --tag ghcr.io/jumi-ai/jumi-worker:${version} ghcr.io/jumi-ai/jumi-worker@${workerDigest}`
+      );
+      expect(log.match(/imagetools create/g) ?? []).toHaveLength(2);
+    });
+  });
+});
+
 describe("nightly promotion ordering", () => {
   async function publishScript(): Promise<string> {
     const yaml = await readFile(join(repoRoot, ".github", "workflows", "jumi-nightly-release.yml"), "utf8");
@@ -1049,24 +1295,35 @@ describe("nightly promotion ordering", () => {
     return next < 0 ? yaml.slice(start) : yaml.slice(start, next);
   }
 
-  test("inspect and version promotion come before publish-github; latest moves after", async () => {
+  test("plan check and destination preflight come before publish-github; only latest creates move after", async () => {
     const yaml = await readFile(join(repoRoot, ".github", "workflows", "jumi-nightly-release.yml"), "utf8");
     expect(yaml).not.toContain("${pair##*:}");
     const script = await publishScript();
     expect(script).toContain("promote-refs");
     expect(script).toContain("imagetools inspect");
-    expect(script).toContain("imagetools create");
+    expect(script).toContain("check-gate-target");
+    expect(script).toContain("promote-version-refs");
     expect(script).toContain("publish-github");
+    const gateIndex = script.indexOf("check-gate-target");
     const inspectIndex = script.indexOf("imagetools inspect");
-    const publishIndex = script.indexOf("publish-github");
+    const promoteVersionIndex = script.indexOf("promote-version-refs");
+    const publishIndex = script.indexOf("bun src/release.ts publish-github");
     const firstCreate = script.indexOf("imagetools create");
     const lastCreate = script.lastIndexOf("imagetools create");
     const versionTagIndex = script.indexOf("VERSION_TAG");
     const latestTagIndex = script.lastIndexOf("LATEST_TAG");
+    expect(gateIndex).toBeGreaterThan(-1);
     expect(inspectIndex).toBeGreaterThan(-1);
     expect(publishIndex).toBeGreaterThan(-1);
-    expect(inspectIndex).toBeLessThan(publishIndex);
-    expect(firstCreate).toBeLessThan(publishIndex);
+    // The actual release-plan check and both destination preflights finish
+    // before publish-github; version creates live inside
+    // promote-version-refs, so the only bash `imagetools create` calls left
+    // are the two :latest moves after the readback.
+    expect(gateIndex).toBeLessThan(promoteVersionIndex);
+    expect(inspectIndex).toBeLessThan(promoteVersionIndex);
+    expect(promoteVersionIndex).toBeLessThan(publishIndex);
+    expect(firstCreate).toBeGreaterThan(publishIndex);
+    expect(script.match(/imagetools create/g) ?? []).toHaveLength(2);
     expect(versionTagIndex).toBeGreaterThan(-1);
     expect(versionTagIndex).toBeLessThan(publishIndex);
     expect(latestTagIndex).toBeGreaterThan(publishIndex);
@@ -1077,18 +1334,24 @@ describe("nightly promotion ordering", () => {
     const yaml = await readFile(join(repoRoot, ".github", "workflows", "jumi-nightly-release.yml"), "utf8");
     const script = await publishScript();
     const bindingIndex = script.indexOf("check-publication-binding");
+    const gateIndex = script.indexOf("check-gate-target");
     const promoteIndex = script.indexOf("promote-refs");
+    const promoteVersionIndex = script.indexOf("promote-version-refs");
     const firstCreate = script.indexOf("imagetools create");
     const publishIndex = script.indexOf("publish-github --target-sha");
     const verifyIndex = script.indexOf("verify-github --target-sha");
     const latestIndex = script.indexOf("REVIEWER_LATEST_TAG", publishIndex);
     expect(bindingIndex).toBeGreaterThan(-1);
-    expect(bindingIndex).toBeLessThan(promoteIndex);
+    expect(bindingIndex).toBeLessThan(gateIndex);
+    expect(gateIndex).toBeLessThan(promoteIndex);
     expect(bindingIndex).toBeLessThan(firstCreate);
     expect(script).toContain(
       "--candidate-reviewer-digest \"$(printf '%s' \"${CANDIDATES}\" | jq -r '.reviewer.digest')\""
     );
-    expect(publishIndex).toBeGreaterThan(firstCreate);
+    // Version promotion (preflight + conditional creates) finishes before
+    // the single GitHub publisher runs; :latest creates come after readback.
+    expect(promoteVersionIndex).toBeLessThan(publishIndex);
+    expect(firstCreate).toBeGreaterThan(verifyIndex);
     expect(verifyIndex).toBeGreaterThan(publishIndex);
     expect(latestIndex).toBeGreaterThan(verifyIndex);
     // The versioned refs are built from the gate digests by promote-refs,

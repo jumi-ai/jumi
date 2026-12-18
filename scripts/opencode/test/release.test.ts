@@ -32,6 +32,7 @@ import { allocateReleaseVersion, describeCandidateIdentifier, strongestBump } fr
 import type { BindingStep, ShaBindingDeps } from "../src/release_binding.ts";
 import { allocateShaVersion, assertSingleOwner, describeShaBinding } from "../src/release_binding.ts";
 import { ANTIGRAVITY_HOMELAB_CONSTRAINT } from "../src/runners.ts";
+import { fakeBin, withFakeBins } from "./harness/bins.ts";
 
 const repoRoot = join(process.cwd(), "../..");
 
@@ -2069,6 +2070,87 @@ describe("gate-verified publish-github", () => {
       expect(`${unpaired.stdout}\n${unpaired.stderr}`).toContain(
         "publish-github --target-sha <sha> and --version <vX.Y.Z> must be passed together"
       );
+    });
+  });
+
+  test("check-gate-target CLI validates the actual plan before any write", async () => {
+    await withGateRepo(async (dir, { target, workflowHead }) => {
+      const script = join(repoRoot, "scripts/opencode/src/release.ts");
+      const run = (args: string[]) => spawnSync("bun", [script, ...args], { cwd: dir, encoding: "utf8" });
+      const ok = run(["check-gate-target", "--target-sha", target, "--version", "v1.0.1"]);
+      expect(ok.status).toBe(0);
+      expect(String(ok.stdout)).toContain('"version":"v1.0.1"');
+      // A well-formed but wrong version is not the plan's version: rejected
+      // by the actual SHA/version binding, not by syntax alone.
+      const wrong = run(["check-gate-target", "--target-sha", target, "--version", "v1.0.2"]);
+      expect(wrong.status).not.toBe(0);
+      expect(`${wrong.stdout}\n${wrong.stderr}`).toContain("version mismatch for gate target");
+      const workflow = run(["check-gate-target", "--target-sha", workflowHead, "--version", "v1.0.1"]);
+      expect(workflow.status).not.toBe(0);
+      expect(`${workflow.stdout}\n${workflow.stderr}`).toContain("refusing gate publication");
+      const malformed = run(["check-gate-target", "--target-sha", target, "--version", "1.0.1"]);
+      expect(malformed.status).not.toBe(0);
+      expect(`${malformed.stdout}\n${malformed.stderr}`).toContain("is not a vX.Y.Z tag");
+      const unpaired = run(["check-gate-target", "--target-sha", target]);
+      expect(unpaired.status).not.toBe(0);
+      expect(`${unpaired.stdout}\n${unpaired.stderr}`).toContain("are both required");
+    });
+  });
+
+  test("the nightly CLI chain writes no image on a wrong gate version, and both version refs on the right one", async () => {
+    await withGateRepo(async (dir, { target }) => {
+      const body = [
+        `last=""`,
+        `for a in "$@"; do last="$a"; done`,
+        `case "$*" in *" imagetools create "*) exit 0 ;; esac`,
+        `case "$last" in *@*) echo "Digest:    sha256:${"0".repeat(64)}"; exit 0 ;; *) echo "ERROR: not found" >&2; exit 1 ;; esac`,
+      ].join("\n");
+      await withFakeBins({ docker: fakeBin("docker", body) }, async (env) => {
+        const releaseScript = join(repoRoot, "scripts/opencode/src/release.ts");
+        const nightlyScript = join(repoRoot, "scripts/opencode/src/nightly_release.ts");
+        const spawnEnv = { ...process.env, ARGS_LOG: env.argsLog };
+        // The workflow's order under `set -e`: the gate-target check runs
+        // first and promotion only runs when it exits 0.
+        const runChain = (version: string): number => {
+          const gate = spawnSync(
+            "bun",
+            [releaseScript, "check-gate-target", "--target-sha", target, "--version", version],
+            { cwd: dir, encoding: "utf8", env: spawnEnv }
+          );
+          if (gate.status !== 0) return gate.status ?? -1;
+          const promote = spawnSync(
+            "bun",
+            [
+              nightlyScript,
+              "promote-version-refs",
+              "--reviewer-image",
+              "ghcr.io/jumi-ai/jumi-reviewer",
+              "--reviewer-digest",
+              `sha256:${"a".repeat(64)}`,
+              "--worker-image",
+              "ghcr.io/jumi-ai/jumi-worker",
+              "--worker-digest",
+              `sha256:${"b".repeat(64)}`,
+              "--version",
+              version,
+            ],
+            { cwd: dir, encoding: "utf8", env: spawnEnv }
+          );
+          return promote.status ?? -1;
+        };
+        expect(runChain("v1.0.2")).not.toBe(0);
+        const logAfterWrong = existsSync(env.argsLog) ? await readFile(env.argsLog, "utf8") : "";
+        expect(logAfterWrong).toBe("");
+        expect(runChain("v1.0.1")).toBe(0);
+        const log = await readFile(env.argsLog, "utf8");
+        expect(log.match(/imagetools create/g) ?? []).toHaveLength(2);
+        expect(log).toContain(
+          `imagetools create --tag ghcr.io/jumi-ai/jumi-reviewer:v1.0.1 ghcr.io/jumi-ai/jumi-reviewer@sha256:${"a".repeat(64)}`
+        );
+        expect(log).toContain(
+          `imagetools create --tag ghcr.io/jumi-ai/jumi-worker:v1.0.1 ghcr.io/jumi-ai/jumi-worker@sha256:${"b".repeat(64)}`
+        );
+      });
     });
   });
 
