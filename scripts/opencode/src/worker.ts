@@ -37,12 +37,12 @@ import { piSeamsWithClock } from "./infra_reconcile.ts";
 import { loadOwnerLoginLists } from "./owner_login_lists.ts";
 import { ownerPolicyField } from "./owner_required_gate.ts";
 import { isPiConflictBaseMovedError } from "./pi_conflict_retry.ts";
-import { handlePiVisibilityTickError } from "./pi_visibility_admission.ts";
 import {
   assertPiShutdownReleaseSettled,
   isPiShutdownInterrupted,
   releasePiShutdownLease,
 } from "./pi_shutdown_contract.ts";
+import { handlePiVisibilityTickError } from "./pi_visibility_admission.ts";
 import { conflictJobIfUnmergeable, pushedPrNumber } from "./pickup.ts";
 import { parseSkipWhy } from "./pr_decision.ts";
 import { ReviewQueue } from "./queue.ts";

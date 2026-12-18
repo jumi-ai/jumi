@@ -59,12 +59,12 @@ import { ownerPolicyField } from "./owner_required_gate.ts";
 import { pullAuthorCanPush } from "./permissions.ts";
 import { isPiFinalRetryMarker } from "./pi_final_retry.ts";
 import { isPiReviewTimeoutReason } from "./pi_profiles.ts";
-import { handlePiVisibilityTickError } from "./pi_visibility_admission.ts";
 import {
   assertPiShutdownReleaseSettled,
   isPiShutdownInterrupted,
   releasePiShutdownLease,
 } from "./pi_shutdown_contract.ts";
+import { handlePiVisibilityTickError } from "./pi_visibility_admission.ts";
 import type { EnqueueResult } from "./queue.ts";
 import { isQuotaWaitError, type QuotaCooldown } from "./quota.ts";
 import { handleReclaimPublishFailure } from "./reclaim_publish.ts";
