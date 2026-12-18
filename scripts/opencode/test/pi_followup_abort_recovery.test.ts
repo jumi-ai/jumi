@@ -174,6 +174,22 @@ function seed(store: MemoryReviewJobStore, ...rows: ReviewJobRecord[]) {
   for (const row of rows) (store as unknown as { rows: ReviewJobRecord[] }).rows.push(row);
 }
 
+function copyStoreForFaults(
+  store: MemoryReviewJobStore
+): MemoryReviewJobStore & { enqueueIssue: typeof store.enqueueIssue } {
+  const wrapped = Object.create(store) as MemoryReviewJobStore & { enqueueIssue: typeof store.enqueueIssue };
+  const copy = wrapped as unknown as Record<string, unknown>;
+  copy.skipLatches = store.skipLatches;
+  copy.sits = store.sits;
+  copy.get = store.get.bind(store);
+  copy.listRowsForNumber = store.listRowsForNumber.bind(store);
+  copy.listInflight = store.listInflight.bind(store);
+  copy.isCancelRequested = store.isCancelRequested.bind(store);
+  copy.readIssueSkipLatch = store.readIssueSkipLatch.bind(store);
+  copy.wakeCauses = store.wakeCauses;
+  return wrapped;
+}
+
 function tick(store: MemoryReviewJobStore, api: unknown, nowMs: number, extra: Partial<AbortRetryTickDeps> = {}) {
   return recoverPiFollowupAbortsOnTick({
     store: store as never,
@@ -502,6 +518,11 @@ describe("aborted follow-up recovery persistence and pacing", () => {
       seed(windowStore, failedRow({ id: 200 + i, kind: "review", state: "succeeded", error: null }));
     }
     seed(windowStore, failedRow({ id: 300, delivery: "workflow-2" }));
+    // Later unrelated rows push both the source and the second abort outside
+    // the newest-50 window as well.
+    for (let i = 0; i < 50; i++) {
+      seed(windowStore, failedRow({ id: 400 + i, kind: "review", state: "succeeded", error: null }));
+    }
     const windowResult = await tick(windowStore, forge().api, NOW);
     expect(windowResult.exhausted).toBe(1);
     expect(windowResult.queued).toBe(0);
@@ -902,6 +923,156 @@ describe("aborted follow-up recovery persistence and pacing", () => {
     expect(competingResult.deferred).toBe(1);
     expect((await readPiFollowupAbortRecovery(competing.store, 100))?.state).toBe("starting");
     expect((await competing.store.listInflight(10)).map((row) => row.id)).toEqual([50]);
+  });
+
+  test("starting retry reruns the CI gate and persists the deferral ladder", async () => {
+    const startWithFailedEnqueue = async (store: MemoryReviewJobStore) => {
+      const wrapped = copyStoreForFaults(store);
+      let fail = true;
+      wrapped.enqueueIssue = (async (job: IssueJob) => {
+        if (fail) throw new Error("ledger blip");
+        return store.enqueueIssue(job);
+      }) as never;
+      await tick(wrapped, forge().api, NOW);
+      expect((await readPiFollowupAbortRecovery(store, 100))?.state).toBe("starting");
+      fail = false;
+      return wrapped;
+    };
+
+    const greenStore = new MemoryReviewJobStore();
+    seed(greenStore, failedRow());
+    const greenStart = await startWithFailedEnqueue(greenStore);
+    const green = forge({ statuses: [{ context: "ci/build", state: "success" }], checkRuns: [] });
+    const retired = await tick(greenStart, green.api, NOW + MINUTE);
+    expect(retired.queued).toBe(0);
+    expect(retired.settled).toBe(1);
+    expect((await readPiFollowupAbortRecovery(greenStore, 100))?.state).toBe("retired");
+    expect(await greenStore.listInflight(10)).toHaveLength(0);
+
+    const pendingStore = new MemoryReviewJobStore();
+    seed(pendingStore, failedRow());
+    const pendingStart = await startWithFailedEnqueue(pendingStore);
+    const pendingForge = forge({ statuses: [{ context: "ci/build", state: "pending" }], checkRuns: [] });
+    const firstDefer = await tick(pendingStart, pendingForge.api, NOW + MINUTE);
+    expect(firstDefer.deferred).toBe(1);
+    let pendingRec = await readPiFollowupAbortRecovery(pendingStore, 100);
+    expect(pendingRec).toMatchObject({ state: "starting", deferrals: 1, dueAtMs: NOW + 2 * MINUTE });
+    const early = await tick(pendingStart, pendingForge.api, NOW + 2 * MINUTE - 1);
+    expect(early.scanned).toBe(0);
+    const secondDefer = await tick(pendingStart, pendingForge.api, NOW + 2 * MINUTE);
+    expect(secondDefer.deferred).toBe(1);
+    pendingRec = await readPiFollowupAbortRecovery(pendingStore, 100);
+    expect(pendingRec).toMatchObject({ state: "starting", deferrals: 2, dueAtMs: NOW + 4 * MINUTE });
+
+    const limitedStore = new MemoryReviewJobStore();
+    seed(limitedStore, failedRow());
+    const limitedStart = await startWithFailedEnqueue(limitedStore);
+    const resetAt = NOW + 10 * MINUTE;
+    const limited = forge({
+      getPR: async () => {
+        throw attachGithubRateLimitInfo(
+          new Error("GitHub API GET /pulls/1284 → 429: rate limit exceeded"),
+          githubRateLimitInfoFromParts({
+            status: 429,
+            headers: { reset: String(Math.floor(resetAt / 1000)), remaining: "0" },
+            body: "rate limit exceeded",
+            nowMs: NOW + MINUTE,
+          })
+        );
+      },
+    });
+    const limitedResult = await tick(limitedStart, limited.api, NOW + MINUTE);
+    expect(limitedResult.deferred).toBe(1);
+    expect(await readPiFollowupAbortRecovery(limitedStore, 100)).toMatchObject({
+      state: "starting",
+      deferrals: 1,
+      dueAtMs: resetAt,
+    });
+  });
+
+  test("coalesced recovery parks only its recovery cause durably before retiring", async () => {
+    const key = `follow-up:o/r#1284:${HEAD}`;
+    const normalJob = (delivery: string): IssueJob => ({
+      delivery,
+      owner: "o",
+      repo: "r",
+      issueNumber: 7,
+      action: "completed",
+      title: "ordinary",
+      body: "",
+      htmlUrl: "",
+      issueUpdatedAt: new Date(NOW).toISOString(),
+      defaultBranch: "main",
+      cloneUrl: "",
+      receivedAt: new Date(NOW).toISOString(),
+      mode: "follow-up",
+      prNumber: 1284,
+      headSha: HEAD,
+      trigger: { event: "issue_comment", sender: "github" },
+    });
+    const wrapWithPendingOrdinaryWake = (store: MemoryReviewJobStore, failPark?: () => boolean) => {
+      const wrapped = copyStoreForFaults(store);
+      const original = store.enqueueIssue.bind(store);
+      let injected = false;
+      wrapped.enqueueIssue = (async (job: IssueJob) => {
+        if (!injected && isAbortRetryDelivery(job.delivery)) {
+          injected = true;
+          await original(normalJob("normal-wake-1"));
+          await original(normalJob("normal-wake-2"));
+        }
+        return original(job);
+      }) as never;
+      if (failPark) {
+        const baseWake = store.wakeCauses;
+        (wrapped as unknown as Record<string, unknown>).wakeCauses = {
+          list: (jobKey: string, state?: "pending" | "promoted" | "parked") => baseWake.list(jobKey, state),
+          parkPendingByDelivery: async (jobKey: string, delivery: string, reason: string) => {
+            if (failPark()) throw new Error("wake park blip");
+            return baseWake.parkPendingByDelivery(jobKey, delivery, reason);
+          },
+        };
+      }
+      return wrapped;
+    };
+
+    const immediateStore = new MemoryReviewJobStore();
+    seed(immediateStore, failedRow({ id: 100 }));
+    const immediate = await tick(wrapWithPendingOrdinaryWake(immediateStore), forge().api, NOW);
+    expect(immediate.queued).toBe(0);
+    expect(immediate.settled).toBe(1);
+    expect((await readPiFollowupAbortRecovery(immediateStore, 100))?.state).toBe("retired");
+    expect((await immediateStore.wakeCauses.list(key, "pending")).map((cause) => cause.delivery)).toEqual([
+      "normal-wake-2",
+    ]);
+    expect(await immediateStore.listInflight(10)).toHaveLength(1);
+
+    const retryStore = new MemoryReviewJobStore();
+    seed(retryStore, failedRow({ id: 100 }));
+    let parkFails = true;
+    const failing = wrapWithPendingOrdinaryWake(retryStore, () => parkFails);
+    const deferred = await tick(failing, forge().api, NOW);
+    expect(deferred.queued).toBe(0);
+    expect(deferred.deferred).toBe(1);
+    expect(await readPiFollowupAbortRecovery(retryStore, 100)).toMatchObject({
+      state: "starting",
+      parkPending: true,
+      recoveryDelivery: "pi-abort-retry:100",
+    });
+    expect((await retryStore.wakeCauses.list(key, "pending")).map((cause) => cause.delivery).sort()).toEqual([
+      "normal-wake-2",
+      "pi-abort-retry:100",
+    ]);
+    parkFails = false;
+    const restarted = copyStoreForFaults(retryStore);
+    const redAfter = forge();
+    const repaired = await tick(restarted, redAfter.api, NOW + MINUTE);
+    expect(repaired.queued).toBe(0);
+    expect(repaired.settled).toBe(1);
+    expect(redAfter.calls.getPR).toBe(0);
+    expect((await readPiFollowupAbortRecovery(retryStore, 100))?.state).toBe("retired");
+    expect((await retryStore.wakeCauses.list(key, "pending")).map((cause) => cause.delivery)).toEqual([
+      "normal-wake-2",
+    ]);
   });
 
   test("tick result shape and helpers keep the public surface", async () => {

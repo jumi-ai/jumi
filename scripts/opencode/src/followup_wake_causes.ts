@@ -113,6 +113,8 @@ export interface FollowUpWakeCauseStore {
    * causes stay pending. Returns the parked count.
    */
   parkPendingForKey(jobKey: string, reason: string, opts?: { generation?: number; tx?: SqlClient }): Promise<number>;
+  /** Park pending causes for one job key and exact delivery without touching other causes. */
+  parkPendingByDelivery(jobKey: string, delivery: string, reason: string, opts?: { tx?: SqlClient }): Promise<number>;
   /** Park pending causes for one issue. Same generation filter as `parkPendingForKey`. */
   parkPendingForIssue(
     owner: string,
@@ -413,6 +415,28 @@ export class MemoryFollowUpWakeCauseStore implements FollowUpWakeCauseStore {
     });
   }
 
+  async parkPendingByDelivery(
+    jobKey: string,
+    delivery: string,
+    reason: string,
+    opts?: { tx?: SqlClient }
+  ): Promise<number> {
+    void opts?.tx;
+    if (!delivery) return 0;
+    return this.locked(() => {
+      const now = Date.now();
+      let parked = 0;
+      for (const cause of this.causes.values()) {
+        if (cause.jobKey !== jobKey || cause.state !== "pending" || cause.delivery !== delivery) continue;
+        cause.state = "parked";
+        cause.parkReason = reason;
+        cause.settledAtMs = now;
+        parked++;
+      }
+      return parked;
+    });
+  }
+
   async parkPendingForIssue(
     owner: string,
     repo: string,
@@ -589,6 +613,30 @@ export class PgFollowUpWakeCauseStore implements FollowUpWakeCauseStore {
                 THEN TRUNC((payload ->> 'generation')::numeric)::integer ELSE 0 END < $3
             RETURNING id`,
           [jobKey, reason, Math.trunc(opts.generation)]
+        )
+      );
+      return rows.length;
+    } catch (err) {
+      wrapSqlError(err);
+    }
+  }
+
+  async parkPendingByDelivery(
+    jobKey: string,
+    delivery: string,
+    reason: string,
+    opts?: { tx?: SqlClient }
+  ): Promise<number> {
+    if (!delivery) return 0;
+    const client = opts?.tx ?? this.sql;
+    try {
+      const rows = asRows<{ id: unknown }>(
+        await client.unsafe(
+          `UPDATE follow_up_wake_causes
+            SET state = 'parked', park_reason = $3, settled_at = NOW()
+            WHERE job_key = $1 AND state = 'pending' AND delivery = $2
+            RETURNING id`,
+          [jobKey, delivery, reason]
         )
       );
       return rows.length;

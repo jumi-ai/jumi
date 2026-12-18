@@ -15,7 +15,7 @@ import { isNotFoundError as isForgeNotFound } from "./forge_errors.ts";
 import { extractWorkingIssueNumber, isInScopeJumiPR, isWipOrDraft } from "./gitea_issues.ts";
 import { pullAuthorCanPush } from "./permissions.ts";
 import { piFollowupAbortRateLimitDelayMs } from "./pi_followup_abort_schedule.ts";
-import { isAbortFailureText, isAbortRetryDelivery } from "./pi_followup_abort_store.ts";
+import { isAbortFailureText, isAbortRetryDelivery, listAbortRetrySiblingRows } from "./pi_followup_abort_store.ts";
 import type { Check, Pull } from "./ports.ts";
 import { effectiveCiGateWait, loadRepoSettings, type RepoSettingsLoad } from "./repo_settings.ts";
 import type { ReviewJobRecord, ReviewJobStore } from "./review_jobs.ts";
@@ -585,6 +585,116 @@ export async function checkLiveAbortEligibility(input: LiveAbortEligibilityInput
   };
 }
 
+type AbortRetryCiGate =
+  | { action: "proceed" }
+  | { action: "settle"; reason: string; headSettled?: boolean }
+  | { action: "defer"; reason: string; retryDelayMs?: number };
+
+/**
+ * Shared live CI gate for a fresh PR eligibility result: settled unhandled
+ * non-Jumi CI on the exact live head proceeds; green or fully handled CI
+ * settles; pending, empty, malformed, partial, returned or thrown evidence
+ * (including ambiguous 404s) defers with zero starts.
+ */
+export async function checkAbortRetryCiGate(input: {
+  store: Pick<ReviewJobStore, "skipLatches">;
+  api: AbortRetryGateApi;
+  owner: string;
+  repo: string;
+  prNumber: number;
+  pr: LivePr;
+  workingIssue: number;
+  liveHeadSha: string;
+  defaultBranch: string;
+  load?: RepoSettingsLoad | undefined;
+  policy: AbortRetryGateDeps["policy"];
+  nowMs: number;
+  logger?: (message: string) => void;
+  rowId: number;
+}): Promise<AbortRetryCiGate> {
+  const {
+    store,
+    api,
+    owner,
+    repo,
+    prNumber,
+    pr,
+    workingIssue,
+    liveHeadSha: liveHead,
+    defaultBranch,
+    load,
+    policy,
+    nowMs,
+  } = input;
+  const log = input.logger ?? (() => undefined);
+  const defer = (reason: string): AbortRetryCiGate => ({ action: "defer", reason });
+  const settle = (reason: string, headSettled = true): AbortRetryCiGate => ({
+    action: "settle",
+    reason,
+    ...(headSettled ? {} : { headSettled: false }),
+  });
+  try {
+    let gateFailed = false;
+    const gateApi = createGateApi(api, () => {
+      gateFailed = true;
+    });
+    const baseRef = isRecord(pr.base) ? trimmed(pr.base.ref) : "";
+    const gate = await resolveCiGate(gateApi, {
+      owner,
+      repo,
+      prNumber,
+      issueNumber: workingIssue,
+      baseBranch: baseRef || defaultBranch || "unknown",
+      ...(defaultBranch ? { defaultBranch } : {}),
+      ...(load ? { policy: { load, ciGateWait: effectiveCiGateWait(load) } } : {}),
+      log: () => undefined,
+    });
+    if (gateFailed) return defer("pi-abort-retry CI gate evidence incomplete");
+    const evidence = createEvidenceApi(api, liveHead);
+    let inspection: CiInspection;
+    try {
+      inspection = await inspectCi({
+        api: evidence.api as never,
+        owner,
+        repo,
+        sha: liveHead,
+        home: policy.home,
+        issueNumber: workingIssue,
+        // Ledger-backed handled-check policy: never the process-memory fallback.
+        skipLatches: store.skipLatches,
+        ...(gate.requiredContexts ? { requiredContexts: gate.requiredContexts } : {}),
+        ...(gate.wait ? { wait: gate.wait } : {}),
+        log: () => undefined,
+      });
+    } catch (err) {
+      if (isForgeNotFound(err)) return defer("pi-abort-retry CI lookup ambiguous");
+      log(`pi-abort-retry CI read failed row ${input.rowId}: ${errorMessage(err)}`);
+      return deferWithError("pi-abort-retry CI lookup failed", err, nowMs);
+    }
+    if (evidence.failures()) return defer("pi-abort-retry CI lookup failed");
+    if (inspection.lookupFailed) return defer("pi-abort-retry CI lookup failed");
+    if (inspection.empty) return defer("pi-abort-retry CI empty");
+    if (
+      inspection.pending ||
+      inspection.pendingOptional.length > 0 ||
+      (inspection.checks ?? []).some((check) => check.conclusion === "pending")
+    ) {
+      return defer("CI still pending");
+    }
+    const nonJumi = (inspection.checks ?? []).filter((check) => !isJumiReviewContext(check.name));
+    if (inspection.failed.length === 0) {
+      if (nonJumi.length === 0) return defer("pi-abort-retry CI empty");
+      return settle("CI green");
+    }
+    if (inspection.unhandled.length === 0) return settle("CI handled");
+    return { action: "proceed" };
+  } catch (err) {
+    if (isForgeNotFound(err)) return defer("pi-abort-retry CI lookup ambiguous");
+    log(`pi-abort-retry CI read failed row ${input.rowId}: ${errorMessage(err)}`);
+    return deferWithError("pi-abort-retry CI lookup failed", err, nowMs);
+  }
+}
+
 /**
  * Gate one failed abort row before spending a worker slot. Only live GitHub
  * reads decide: closure/merge/head-change, lost eligibility, green or fully
@@ -648,7 +758,7 @@ export async function checkPiFollowupAbortGates(deps: AbortRetryGateDeps): Promi
   // rows never supersede.
   let siblings: ReviewJobRecord[] = [];
   try {
-    siblings = await store.listRowsForNumber(owner, repo, prNumber, 50);
+    siblings = await listAbortRetrySiblingRows(store, owner, repo, prNumber, headSha);
   } catch (err) {
     log(`pi-abort-retry sibling read failed row ${fresh.id}: ${errorMessage(err)}`);
     return deferWithError("pi-abort-retry sibling lookup failed", err, nowMs);
@@ -693,74 +803,29 @@ export async function checkPiFollowupAbortGates(deps: AbortRetryGateDeps): Promi
   });
   if (live.action !== "ok") return live;
   const { pr, workingIssue, liveHeadSha: liveHead, defaultBranch, pickupLabel, load } = live;
-  // Settled unhandled non-Jumi CI on the exact live head. Pending, empty,
-  // fully handled/green, malformed or any partial/returned/thrown lookup
-  // failure authorizes zero starts.
-  try {
-    let gateFailed = false;
-    const gateApi = createGateApi(api, () => {
-      gateFailed = true;
-    });
-    const baseRef = isRecord(pr.base) ? trimmed(pr.base.ref) : "";
-    const gate = await resolveCiGate(gateApi, {
-      owner,
-      repo,
-      prNumber,
-      issueNumber: workingIssue,
-      baseBranch: baseRef || defaultBranch || "unknown",
-      ...(defaultBranch ? { defaultBranch } : {}),
-      ...(load ? { policy: { load, ciGateWait: effectiveCiGateWait(load) } } : {}),
-      log: () => undefined,
-    });
-    if (gateFailed) return defer("pi-abort-retry CI gate evidence incomplete");
-    const evidence = createEvidenceApi(api, liveHead);
-    let inspection: CiInspection;
-    try {
-      inspection = await inspectCi({
-        api: evidence.api as never,
-        owner,
-        repo,
-        sha: liveHead,
-        home: policy.home,
-        issueNumber: workingIssue,
-        // Ledger-backed handled-check policy: never the process-memory fallback.
-        skipLatches: store.skipLatches,
-        ...(gate.requiredContexts ? { requiredContexts: gate.requiredContexts } : {}),
-        ...(gate.wait ? { wait: gate.wait } : {}),
-        log: () => undefined,
-      });
-    } catch (err) {
-      if (isForgeNotFound(err)) return defer("pi-abort-retry CI lookup ambiguous");
-      log(`pi-abort-retry CI read failed row ${fresh.id}: ${errorMessage(err)}`);
-      return deferWithError("pi-abort-retry CI lookup failed", err, nowMs);
-    }
-    if (evidence.failures()) return defer("pi-abort-retry CI lookup failed");
-    if (inspection.lookupFailed) return defer("pi-abort-retry CI lookup failed");
-    if (inspection.empty) return defer("pi-abort-retry CI empty");
-    if (
-      inspection.pending ||
-      inspection.pendingOptional.length > 0 ||
-      (inspection.checks ?? []).some((check) => check.conclusion === "pending")
-    ) {
-      return defer("CI still pending");
-    }
-    const nonJumi = (inspection.checks ?? []).filter((check) => !isJumiReviewContext(check.name));
-    if (inspection.failed.length === 0) {
-      if (nonJumi.length === 0) return defer("pi-abort-retry CI empty");
-      return settle("CI green");
-    }
-    if (inspection.unhandled.length === 0) return settle("CI handled");
-    return {
-      action: "proceed",
-      workingIssue,
-      liveHeadSha: liveHead,
-      pr,
-      defaultBranch,
-      pickupLabel,
-    };
-  } catch (err) {
-    if (isForgeNotFound(err)) return defer("pi-abort-retry CI lookup ambiguous");
-    log(`pi-abort-retry CI read failed row ${fresh.id}: ${errorMessage(err)}`);
-    return deferWithError("pi-abort-retry CI lookup failed", err, nowMs);
-  }
+  const ciGate = await checkAbortRetryCiGate({
+    store,
+    api,
+    owner,
+    repo,
+    prNumber,
+    pr,
+    workingIssue,
+    liveHeadSha: liveHead,
+    defaultBranch,
+    ...(load ? { load } : {}),
+    policy,
+    nowMs,
+    logger: log,
+    rowId: fresh.id,
+  });
+  if (ciGate.action !== "proceed") return ciGate;
+  return {
+    action: "proceed",
+    workingIssue,
+    liveHeadSha: liveHead,
+    pr,
+    defaultBranch,
+    pickupLabel,
+  };
 }

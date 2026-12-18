@@ -42,11 +42,13 @@ CREATE TABLE IF NOT EXISTS ${PI_FOLLOWUP_ABORT_RECOVERY_TABLE} (
   retired_at_ms BIGINT,
   head_settled BOOLEAN NOT NULL DEFAULT FALSE,
   sit_pending BOOLEAN NOT NULL DEFAULT FALSE,
+  park_pending BOOLEAN NOT NULL DEFAULT FALSE,
   created_at_ms BIGINT NOT NULL DEFAULT 0,
   updated_at_ms BIGINT NOT NULL DEFAULT 0
 );
 ALTER TABLE ${PI_FOLLOWUP_ABORT_RECOVERY_TABLE} ADD COLUMN IF NOT EXISTS head_settled BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE ${PI_FOLLOWUP_ABORT_RECOVERY_TABLE} ADD COLUMN IF NOT EXISTS sit_pending BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE ${PI_FOLLOWUP_ABORT_RECOVERY_TABLE} ADD COLUMN IF NOT EXISTS park_pending BOOLEAN NOT NULL DEFAULT FALSE;
 CREATE INDEX IF NOT EXISTS pi_followup_abort_recoveries_due
   ON ${PI_FOLLOWUP_ABORT_RECOVERY_TABLE} (state, due_at_ms, source_job_id);
 CREATE INDEX IF NOT EXISTS ${PI_FOLLOWUP_ABORT_RECOVERY_TABLE}_head
@@ -78,6 +80,8 @@ export interface PiFollowupAbortRecovery {
   headSettled: boolean;
   /** Exhaustion persisted but its visible terminal-result sit still needs repair. */
   sitPending: boolean;
+  /** Coalesced recovery cause still needs a durable targeted park before retirement. */
+  parkPending: boolean;
   createdAtMs: number;
   updatedAtMs: number;
 }
@@ -258,6 +262,7 @@ function mapRecoveryRow(row: Record<string, unknown>): PiFollowupAbortRecovery {
     retiredAtMs: numOrNull(row.retired_at_ms),
     headSettled: bool(row.head_settled),
     sitPending: bool(row.sit_pending),
+    parkPending: bool(row.park_pending),
     createdAtMs: num(row.created_at_ms),
     updatedAtMs: num(row.updated_at_ms),
   };
@@ -266,7 +271,7 @@ function mapRecoveryRow(row: Record<string, unknown>): PiFollowupAbortRecovery {
 const RECOVERY_COLUMNS = `source_job_id, owner, repo, pr_number, head_sha, error, source_error,
   issue_number, state, due_at_ms, deferrals, checks, claim_token, claimed_at_ms,
   recovery_delivery, recovery_job_key, retired_reason, retired_at_ms, head_settled, sit_pending,
-  created_at_ms, updated_at_ms`;
+  park_pending, created_at_ms, updated_at_ms`;
 
 export async function readPiFollowupAbortRecovery(
   store: object,
@@ -341,6 +346,7 @@ export async function schedulePiFollowupAbortRecoveryRetry(
         retiredAtMs: null,
         headSettled: false,
         sitPending: false,
+        parkPending: false,
         createdAtMs: nowMs,
         updatedAtMs: nowMs,
       });
@@ -421,6 +427,7 @@ export async function claimPiFollowupAbortRecovery(
           retiredAtMs: null,
           headSettled: false,
           sitPending: false,
+          parkPending: false,
           createdAtMs: nowMs,
           updatedAtMs: nowMs,
         };
@@ -505,7 +512,7 @@ export async function writePiFollowupAbortRecovery(
       `UPDATE ${PI_FOLLOWUP_ABORT_RECOVERY_TABLE} SET state = $2, due_at_ms = $3, deferrals = $4,
            issue_number = $5, claim_token = $6, claimed_at_ms = $7, recovery_delivery = $8,
            recovery_job_key = $9, retired_reason = $10, retired_at_ms = $11, updated_at_ms = $12,
-           head_settled = $15, sit_pending = $16
+           head_settled = $15, sit_pending = $16, park_pending = $17
        WHERE source_job_id = $1 AND state = $13 AND checks = $14
        RETURNING source_job_id`,
       [
@@ -525,6 +532,7 @@ export async function writePiFollowupAbortRecovery(
         expected.checks,
         next.headSettled,
         next.sitPending,
+        next.parkPending,
       ]
     )
   );
@@ -536,6 +544,88 @@ export interface PiFollowupAbortCandidate {
   untracked: boolean;
   state?: PiFollowupAbortRecoveryState | undefined;
   dueAtMs: number;
+}
+
+/**
+ * Every same-head sibling row that can affect abort recovery on a PR: all
+ * follow-up/conflict rows and any cancelled row. Queried directly by
+ * repo/PR/head rather than through the newest-50 window so a second abort on
+ * the head is never hidden by later unrelated rows.
+ */
+export async function listAbortRetrySiblingRows(
+  store: object,
+  owner: string,
+  repo: string,
+  prNumber: number,
+  headSha: string
+): Promise<ReviewJobRecord[]> {
+  const needle = headSha.trim().toLowerCase();
+  const matches = (row: ReviewJobRecord): boolean =>
+    row.owner === owner &&
+    row.repo === repo &&
+    (row.prNumber === prNumber || row.issueNumber === prNumber) &&
+    (row.headSha ?? "").trim().toLowerCase() === needle &&
+    (row.cancelRequested === true || row.kind === "follow-up" || row.kind === "conflict");
+  const rows = memoryRowsFor(store);
+  if (rows) {
+    return rows
+      .filter(matches)
+      .sort((a, b) => b.id - a.id)
+      .map((row) => ({ ...row }));
+  }
+  const sql = sqlFor(store);
+  if (!sql) {
+    const fallback = (
+      store as {
+        listRowsForNumber?: (o: string, r: string, n: number, limit?: number) => Promise<ReviewJobRecord[]>;
+      }
+    ).listRowsForNumber;
+    if (typeof fallback === "function") {
+      const recent = await fallback.call(store, owner, repo, prNumber, 50);
+      return recent.filter(matches);
+    }
+    return [];
+  }
+  const result = await sql.unsafe(
+    `SELECT id, job_key, kind, owner, repo, pr_number, issue_number, head_sha, delivery, state, error,
+            cancel_requested, result_markdown, harness_mode, created_at, updated_at
+       FROM review_jobs
+      WHERE owner = $1 AND repo = $2
+        AND (pr_number = $3 OR issue_number = $3)
+        AND LOWER(head_sha) = $4
+        AND (cancel_requested = TRUE OR kind IN ('follow-up', 'conflict'))
+      ORDER BY id DESC`,
+    [owner, repo, prNumber, needle]
+  );
+  return asRows<Record<string, unknown>>(result).map(
+    (row) =>
+      ({
+        id: num(row.id),
+        jobKey: str(row.job_key),
+        kind: str(row.kind) as ReviewJobRecord["kind"],
+        owner: str(row.owner),
+        repo: str(row.repo),
+        prNumber: num(row.pr_number),
+        headSha: str(row.head_sha),
+        issueNumber: row.issue_number == null || row.issue_number === "" ? null : num(row.issue_number),
+        payload: null,
+        delivery: str(row.delivery),
+        state: str(row.state) as ReviewJobRecord["state"],
+        attempt: 0,
+        leasedBy: null,
+        leasedUntil: null,
+        resultMarkdown: strOrNull(row.result_markdown),
+        resultRunner: null,
+        resultReason: null,
+        error: strOrNull(row.error),
+        pendingStatusAt: null,
+        publishedAt: null,
+        prUpdatedAt: null,
+        cancelRequested: bool(row.cancel_requested),
+        createdAt: 0,
+        updatedAt: 0,
+      }) as ReviewJobRecord
+  );
 }
 
 function cappedCandidateLimit(limit: number | undefined): number {

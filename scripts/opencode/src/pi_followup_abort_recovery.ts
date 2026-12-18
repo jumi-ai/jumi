@@ -16,11 +16,11 @@
 
 import {
   type AbortRetryGateDeps,
+  checkAbortRetryCiGate,
   checkLiveAbortEligibility,
   checkPiFollowupAbortGates,
   classifyAbortSiblings,
   isSameIssueOrPr,
-  type LiveAbortEligibility,
   type LivePr,
 } from "./pi_followup_abort_eligibility.ts";
 import {
@@ -38,6 +38,7 @@ import {
   isAbortFailureText,
   isAbortRetryCandidateRow,
   isAbortRetryDelivery,
+  listAbortRetrySiblingRows,
   listDuePiFollowupAbortCandidates,
   listDuePiFollowupAbortSitRepairs,
   type PiFollowupAbortCandidate,
@@ -76,7 +77,7 @@ export interface AbortRetryTickDeps {
     rows?: ReviewJobRecord[];
     wakeCauses?: {
       list(jobKey: string, state?: "pending" | "promoted" | "parked"): Promise<Array<{ delivery?: string }>>;
-      parkPendingForKey(jobKey: string, reason: string): Promise<number>;
+      parkPendingByDelivery(jobKey: string, delivery: string, reason: string): Promise<number>;
     };
   };
   api: AbortRetryGateDeps["api"];
@@ -117,17 +118,6 @@ interface PendingTransition {
   attempts: number;
 }
 
-interface PendingPark {
-  key: string;
-  kind: "parkCause";
-  jobKey: string;
-  delivery: string;
-  nextAtMs: number;
-  attempts: number;
-}
-
-type PendingEffect = PendingTransition | PendingPark;
-
 interface RouterPacingState {
   lastStartedMs: number;
   blockedUntilMs: number;
@@ -135,7 +125,7 @@ interface RouterPacingState {
 }
 
 const routerStates = new WeakMap<object, RouterPacingState>();
-const pendingEffects = new WeakMap<object, Map<string, PendingEffect>>();
+const pendingEffects = new WeakMap<object, Map<string, PendingTransition>>();
 const retryDelays = new WeakMap<object, Map<number, number>>();
 
 function retryDelayMapFor(store: object): Map<number, number> {
@@ -179,7 +169,7 @@ function persistenceRoot(store: object): object {
   return store;
 }
 
-function pendingMapFor(store: object): Map<string, PendingEffect> {
+function pendingMapFor(store: object): Map<string, PendingTransition> {
   const root = persistenceRoot(store);
   let map = pendingEffects.get(root);
   if (!map) {
@@ -205,19 +195,6 @@ function recordTransition(
     sourceJobId,
     next,
     expected,
-    nextAtMs: nextPiFollowupAbortWriteRetryMs(nowMs, attempts),
-    attempts,
-  });
-}
-
-function recordParkPending(store: object, jobKey: string, delivery: string, nowMs: number, attempts = 1): void {
-  const map = pendingMapFor(store);
-  const key = `park:${jobKey}:${delivery}`;
-  map.set(key, {
-    key,
-    kind: "parkCause",
-    jobKey,
-    delivery,
     nextAtMs: nextPiFollowupAbortWriteRetryMs(nowMs, attempts),
     attempts,
   });
@@ -550,6 +527,7 @@ async function markStarted(
     updatedAtMs: nowMs,
     retiredAtMs: null,
     retiredReason: null,
+    parkPending: false,
   };
   try {
     const written = await writePiFollowupAbortRecovery(store, next, {
@@ -595,6 +573,7 @@ async function retireRecoveryRecord(
     updatedAtMs: nowMs,
     headSettled: opts.headSettled ?? true,
     sitPending,
+    parkPending: false,
   };
   try {
     const written = await writePiFollowupAbortRecovery(store, next, {
@@ -675,6 +654,7 @@ async function deferRecoveryRecord(
     dueAtMs,
     deferrals,
     updatedAtMs: nowMs,
+    parkPending: false,
   };
   result.deferred += 1;
   try {
@@ -714,18 +694,18 @@ async function parkRecoveryPendingCauses(
 ): Promise<boolean> {
   const wakeCauses = store.wakeCauses;
   if (!wakeCauses) return true;
+  const isRecoveryDelivery = (value: unknown): value is string =>
+    typeof value === "string" && value.trim() !== "" && (value === delivery || isAbortRetryDelivery(value));
   try {
     const pending = await wakeCauses.list(jobKey, "pending");
-    if (!pending.length) return true;
-    const onlyRecovery = pending.every(
-      (cause) =>
-        typeof cause.delivery === "string" &&
-        cause.delivery.trim() !== "" &&
-        (cause.delivery === delivery || isAbortRetryDelivery(cause.delivery))
-    );
-    if (!onlyRecovery) return false;
-    await wakeCauses.parkPendingForKey(jobKey, "pi-abort-retry-coalesced");
-    return true;
+    const recoveryDeliveries = [
+      ...new Set(pending.map((cause) => cause.delivery).filter((value): value is string => isRecoveryDelivery(value))),
+    ];
+    for (const target of recoveryDeliveries) {
+      await wakeCauses.parkPendingByDelivery(jobKey, target, "pi-abort-retry-coalesced");
+    }
+    const remaining = await wakeCauses.list(jobKey, "pending");
+    return !remaining.some((cause) => isRecoveryDelivery(cause.delivery));
   } catch (err) {
     logger(`pi-abort-retry pending cause park failed: ${errorMessage(err)}`);
     return false;
@@ -768,7 +748,8 @@ async function processDuePendingEffects(
         fresh.recoveryDelivery === target.recoveryDelivery &&
         fresh.retiredReason === target.retiredReason &&
         fresh.headSettled === target.headSettled &&
-        fresh.sitPending === target.sitPending
+        fresh.sitPending === target.sitPending &&
+        fresh.parkPending === target.parkPending
       ) {
         map.delete(effect.key);
         if (target.state === "active") result.deferred += 1;
@@ -818,7 +799,8 @@ async function processDuePendingEffects(
         again.recoveryDelivery === target.recoveryDelivery &&
         again.retiredReason === target.retiredReason &&
         again.headSettled === target.headSettled &&
-        again.sitPending === target.sitPending
+        again.sitPending === target.sitPending &&
+        again.parkPending === target.parkPending
       ) {
         map.delete(effect.key);
         if (target.state === "active") result.deferred += 1;
@@ -836,18 +818,6 @@ async function processDuePendingEffects(
         attempts: effect.attempts + 1,
         nextAtMs: nextPiFollowupAbortWriteRetryMs(nowMs, effect.attempts + 1),
       });
-      continue;
-    }
-    if (effect.kind === "parkCause") {
-      const ok = await parkRecoveryPendingCauses(deps.store, effect.jobKey, effect.delivery, log);
-      if (ok) map.delete(effect.key);
-      else {
-        map.set(effect.key, {
-          ...effect,
-          attempts: effect.attempts + 1,
-          nextAtMs: nextPiFollowupAbortWriteRetryMs(nowMs, effect.attempts + 1),
-        });
-      }
     }
   }
   return true;
@@ -896,7 +866,7 @@ async function checkRecoveryPreconditions(
   }
   let siblings: ReviewJobRecord[];
   try {
-    siblings = await deps.store.listRowsForNumber(owner, repo, fresh.prNumber, 50);
+    siblings = await listAbortRetrySiblingRows(deps.store, owner, repo, fresh.prNumber, fresh.headSha ?? "");
   } catch (err) {
     log(`pi-abort-retry precondition sibling read failed row ${fresh.id}: ${errorMessage(err)}`);
     const retryDelayMs = piFollowupAbortRateLimitDelayMs(err, nowMs);
@@ -974,11 +944,81 @@ async function rescheduleStartingRecord(
     const fresh = await readPiFollowupAbortRecovery(store, record.sourceJobId);
     if (!fresh || fresh.state !== "starting") return;
     if (fresh.dueAtMs >= dueAtMs) return;
-    const pending: PiFollowupAbortRecovery = { ...fresh, dueAtMs, updatedAtMs: nowMs };
+    const pending: PiFollowupAbortRecovery = {
+      ...fresh,
+      dueAtMs,
+      deferrals: Math.max(fresh.deferrals, record.deferrals),
+      parkPending: record.parkPending,
+      updatedAtMs: nowMs,
+    };
     recordTransition(store, record.sourceJobId, pending, { state: fresh.state, checks: fresh.checks }, nowMs);
     return;
   } catch (err) {
     logger(`pi-abort-retry starting defer reread failed row ${record.sourceJobId}: ${errorMessage(err)}`);
+  }
+  recordTransition(store, record.sourceJobId, next, { state: record.state, checks: record.checks }, nowMs);
+}
+
+/** Check-evidence deferral in the starting state: advance the persisted ladder. */
+async function deferStartingRecord(
+  store: AbortRetryTickDeps["store"],
+  record: PiFollowupAbortRecovery,
+  nowMs: number,
+  retryDelayMs: number | undefined,
+  logger: (message: string) => void,
+  result: AbortRetryTickResult
+): Promise<void> {
+  const deferrals = record.deferrals + 1;
+  const ladderDue = nextPiFollowupAbortDueMs(nowMs, record.deferrals);
+  const dueAtMs = retryDelayMs !== undefined ? Math.max(ladderDue, nowMs + retryDelayMs) : ladderDue;
+  await rescheduleStartingRecord(store, { ...record, deferrals }, dueAtMs, nowMs, logger);
+  result.deferred += 1;
+}
+
+/** Persist that a coalesced recovery cause still needs a durable targeted park. */
+async function markParkPending(
+  store: AbortRetryTickDeps["store"],
+  record: PiFollowupAbortRecovery,
+  jobKey: string,
+  delivery: string,
+  nowMs: number,
+  logger: (message: string) => void
+): Promise<void> {
+  const next: PiFollowupAbortRecovery = {
+    ...record,
+    state: "starting",
+    recoveryDelivery: delivery,
+    recoveryJobKey: jobKey,
+    parkPending: true,
+    dueAtMs: nextPiFollowupAbortWriteRetryMs(nowMs, 1),
+    updatedAtMs: nowMs,
+  };
+  try {
+    const written = await writePiFollowupAbortRecovery(store, next, {
+      state: record.state,
+      checks: record.checks,
+    });
+    if (written) return;
+  } catch (err) {
+    logger(`pi-abort-retry park pending write failed row ${record.sourceJobId}: ${errorMessage(err)}`);
+  }
+  try {
+    const fresh = await readPiFollowupAbortRecovery(store, record.sourceJobId);
+    if (
+      fresh &&
+      fresh.state === "starting" &&
+      fresh.parkPending &&
+      fresh.recoveryDelivery === delivery &&
+      fresh.recoveryJobKey === jobKey
+    ) {
+      return;
+    }
+    if (fresh && fresh.state === "starting" && fresh.checks === record.checks) {
+      recordTransition(store, record.sourceJobId, next, { state: fresh.state, checks: fresh.checks }, nowMs);
+      return;
+    }
+  } catch (err) {
+    logger(`pi-abort-retry park pending reread failed row ${record.sourceJobId}: ${errorMessage(err)}`);
   }
   recordTransition(store, record.sourceJobId, next, { state: record.state, checks: record.checks }, nowMs);
 }
@@ -1006,6 +1046,7 @@ async function startRecoveryWake(
       updatedAtMs: nowMs,
       headSettled: false,
       sitPending: false,
+      parkPending: false,
     };
     let startingPersisted = false;
     try {
@@ -1078,15 +1119,6 @@ async function startRecoveryWake(
       log(`pi-abort-retry queued ${enqueued.key} delivery=${delivery} source-row=${fresh.id}`);
       return;
     }
-    if (enqueued.deferred) {
-      const parked = await parkRecoveryPendingCauses(deps.store, workerJobKey(job), delivery, log);
-      if (!parked) recordParkPending(deps.store, workerJobKey(job), delivery, nowMs);
-      log(`pi-abort-retry coalesced with ordinary wake ${enqueued.key} delivery=${delivery} source-row=${fresh.id}`);
-      await retireRecoveryRecord(deps.store, current, "coalesced with ordinary wake", "retired", nowMs, log, result, {
-        headSettled: false,
-      });
-      return;
-    }
     const confirmed = await linkedRecoveryJob(deps.store, current.owner, current.repo, current.prNumber, delivery);
     if (confirmed.status === "found") {
       await markStarted(deps.store, current, nowMs, log);
@@ -1094,9 +1126,23 @@ async function startRecoveryWake(
       log(`pi-abort-retry confirmed existing start delivery=${delivery} source-row=${fresh.id}`);
       return;
     }
-    await markStarted(deps.store, current, nowMs, log);
-    result.settled += 1;
-    log(`pi-abort-retry coalesced ${enqueued.key} delivery=${delivery} source-row=${fresh.id}`);
+    if (confirmed.status === "unknown") {
+      await rescheduleStartingRecord(deps.store, current, nextPiFollowupAbortWriteRetryMs(nowMs, 1), nowMs, log);
+      result.deferred += 1;
+      return;
+    }
+    const jobKey = workerJobKey(job);
+    const parked = await parkRecoveryPendingCauses(deps.store, jobKey, delivery, log);
+    if (!parked) {
+      log(`pi-abort-retry pending cause park deferred ${enqueued.key} delivery=${delivery} source-row=${fresh.id}`);
+      await markParkPending(deps.store, current, jobKey, delivery, nowMs, log);
+      result.deferred += 1;
+      return;
+    }
+    log(`pi-abort-retry coalesced with ordinary wake ${enqueued.key} delivery=${delivery} source-row=${fresh.id}`);
+    await retireRecoveryRecord(deps.store, current, "coalesced with ordinary wake", "retired", nowMs, log, result, {
+      headSettled: false,
+    });
   } catch (err) {
     log(`pi-abort-retry enqueue failed row ${fresh.id}: ${errorMessage(err)}`);
     const committed = await linkedRecoveryJob(deps.store, current.owner, current.repo, current.prNumber, delivery);
@@ -1144,15 +1190,10 @@ async function handleStartingPreconditions(
     );
     return true;
   }
-  const dueAtMs =
-    preconditions.retryDelayMs !== undefined
-      ? nowMs + preconditions.retryDelayMs
-      : nextPiFollowupAbortWriteRetryMs(nowMs, 1);
-  await rescheduleStartingRecord(deps.store, recovery, dueAtMs, nowMs, log);
+  await deferStartingRecord(deps.store, recovery, nowMs, preconditions.retryDelayMs, log, result);
   if (preconditions.retryDelayMs !== undefined) {
     pacing.blockedUntilMs = Math.max(pacing.blockedUntilMs, nowMs + preconditions.retryDelayMs);
   }
-  result.deferred += 1;
   return true;
 }
 
@@ -1173,6 +1214,22 @@ async function processStartingCandidate(
     return;
   }
   if (linked.status === "unknown") {
+    await rescheduleStartingRecord(deps.store, recovery, nextPiFollowupAbortWriteRetryMs(nowMs, 1), nowMs, log);
+    result.deferred += 1;
+    return;
+  }
+  if (recovery.parkPending) {
+    const jobKey =
+      recovery.recoveryJobKey ||
+      `follow-up:${recovery.owner}/${recovery.repo}#${recovery.prNumber}:${recovery.headSha}`;
+    const parked = await parkRecoveryPendingCauses(deps.store, jobKey, delivery, log);
+    if (parked) {
+      log(`pi-abort-retry coalesced pending cause parked source-row=${recovery.sourceJobId}`);
+      await retireRecoveryRecord(deps.store, recovery, "coalesced with ordinary wake", "retired", nowMs, log, result, {
+        headSettled: false,
+      });
+      return;
+    }
     await rescheduleStartingRecord(deps.store, recovery, nextPiFollowupAbortWriteRetryMs(nowMs, 1), nowMs, log);
     result.deferred += 1;
     return;
@@ -1212,42 +1269,64 @@ async function processStartingCandidate(
   }
   const preconditions = await checkRecoveryPreconditions(deps, fresh, recovery, log, nowMs);
   if (await handleStartingPreconditions(deps, fresh, recovery, preconditions, nowMs, log, result, pacing)) return;
-  let live: Extract<LiveAbortEligibility, { action: "ok" }> | undefined;
-  if (typeof deps.api.getPR === "function") {
-    const liveResult = await checkLiveAbortEligibility({
-      api: deps.api,
-      owner: fresh.owner,
-      repo: fresh.repo,
-      prNumber: fresh.prNumber,
-      headSha: (fresh.headSha ?? recovery.headSha ?? "").trim(),
-      rowIssueNumber:
-        typeof fresh.issueNumber === "number" && Number.isFinite(fresh.issueNumber) ? fresh.issueNumber : 0,
-      policy: deps.policy,
-      nowMs,
-      logger: log,
-      rowId: fresh.id,
+  const liveResult = await checkLiveAbortEligibility({
+    api: deps.api,
+    owner: fresh.owner,
+    repo: fresh.repo,
+    prNumber: fresh.prNumber,
+    headSha: (fresh.headSha ?? recovery.headSha ?? "").trim(),
+    rowIssueNumber: typeof fresh.issueNumber === "number" && Number.isFinite(fresh.issueNumber) ? fresh.issueNumber : 0,
+    policy: deps.policy,
+    nowMs,
+    logger: log,
+    rowId: fresh.id,
+  });
+  if (liveResult.action === "settle") {
+    log(`pi-abort-retry starting live revalidation retired row ${fresh.id}: ${liveResult.reason}`);
+    await retireRecoveryRecord(deps.store, recovery, liveResult.reason, "retired", nowMs, log, result, {
+      headSettled: true,
     });
-    if (liveResult.action === "settle") {
-      log(`pi-abort-retry starting live revalidation retired row ${fresh.id}: ${liveResult.reason}`);
-      await retireRecoveryRecord(deps.store, recovery, liveResult.reason, "retired", nowMs, log, result, {
-        headSettled: true,
-      });
-      return;
+    return;
+  }
+  if (liveResult.action === "defer") {
+    log(`pi-abort-retry defers row ${fresh.id}: ${liveResult.reason}`);
+    await deferStartingRecord(deps.store, recovery, nowMs, liveResult.retryDelayMs, log, result);
+    if (liveResult.retryDelayMs !== undefined) {
+      pacing.blockedUntilMs = Math.max(pacing.blockedUntilMs, nowMs + liveResult.retryDelayMs);
     }
-    if (liveResult.action === "defer") {
-      log(`pi-abort-retry defers row ${fresh.id}: ${liveResult.reason}`);
-      const dueAtMs =
-        liveResult.retryDelayMs !== undefined
-          ? nowMs + liveResult.retryDelayMs
-          : nextPiFollowupAbortWriteRetryMs(nowMs, 1);
-      await rescheduleStartingRecord(deps.store, recovery, dueAtMs, nowMs, log);
-      if (liveResult.retryDelayMs !== undefined) {
-        pacing.blockedUntilMs = Math.max(pacing.blockedUntilMs, nowMs + liveResult.retryDelayMs);
-      }
-      result.deferred += 1;
-      return;
+    return;
+  }
+  const live = liveResult;
+  const ciGate = await checkAbortRetryCiGate({
+    store: deps.store,
+    api: deps.api,
+    owner: fresh.owner,
+    repo: fresh.repo,
+    prNumber: fresh.prNumber,
+    pr: live.pr,
+    workingIssue: live.workingIssue,
+    liveHeadSha: live.liveHeadSha,
+    defaultBranch: live.defaultBranch,
+    ...(live.load ? { load: live.load } : {}),
+    policy: deps.policy,
+    nowMs,
+    logger: log,
+    rowId: fresh.id,
+  });
+  if (ciGate.action === "settle") {
+    log(`pi-abort-retry starting CI gate retired row ${fresh.id}: ${ciGate.reason}`);
+    await retireRecoveryRecord(deps.store, recovery, ciGate.reason, "retired", nowMs, log, result, {
+      headSettled: true,
+    });
+    return;
+  }
+  if (ciGate.action === "defer") {
+    log(`pi-abort-retry defers row ${fresh.id}: ${ciGate.reason}`);
+    await deferStartingRecord(deps.store, recovery, nowMs, ciGate.retryDelayMs, log, result);
+    if (ciGate.retryDelayMs !== undefined) {
+      pacing.blockedUntilMs = Math.max(pacing.blockedUntilMs, nowMs + ciGate.retryDelayMs);
     }
-    live = liveResult;
+    return;
   }
   const rechecked = await checkRecoveryPreconditions(deps, fresh, recovery, log, nowMs);
   if (await handleStartingPreconditions(deps, fresh, recovery, rechecked, nowMs, log, result, pacing)) return;
@@ -1277,8 +1356,8 @@ async function processStartingCandidate(
     result.deferred += 1;
     return;
   }
-  const workingIssue = live?.workingIssue ?? (recovery.issueNumber || fresh.issueNumber || fresh.prNumber);
-  const job = recoveryJobFor(fresh, recovery, workingIssue, live?.pr, live?.defaultBranch ?? "", deps.policy, nowMs);
+  const workingIssue = live.workingIssue || recovery.issueNumber || fresh.issueNumber || fresh.prNumber;
+  const job = recoveryJobFor(fresh, recovery, workingIssue, live.pr, live.defaultBranch, deps.policy, nowMs);
   await startRecoveryWake(deps, fresh, recovery, job, true, nowMs, log, result);
 }
 

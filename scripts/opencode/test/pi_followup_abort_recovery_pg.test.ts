@@ -847,6 +847,16 @@ describePg("aborted Pi follow-up recovery against real postgres", () => {
         [OWNER, REPO, HEAD]
       );
       await seedFailedRow({ prNumber: 1400, issueNumber: 120, delivery: "second-abort" });
+      await sql.unsafe(
+        `INSERT INTO review_jobs (
+           job_key, kind, owner, repo, pr_number, head_sha, issue_number, delivery, state, attempt,
+           error, harness_mode
+         )
+         SELECT 'window-review-late-' || g, 'review', $1, $2, 1400, $3, 120,
+                'window-review-late-' || g, 'succeeded', 1, NULL, NULL
+         FROM generate_series(1, 50) g`,
+        [OWNER, REPO, HEAD]
+      );
       const red = forge({ pr: { number: 1400, body: "Closes #120" } });
       const exhausted = await tick(store, red.api, NOW);
       expect(exhausted.exhausted).toBe(1);
