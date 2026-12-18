@@ -3,6 +3,7 @@ import { dirname } from "node:path";
 import { loadConfig, overlaySecretsFromFile, SECRETS_FILE_ENV, type ServiceConfig, scrubSecretEnv } from "./config.ts";
 import { createForge } from "./forge.ts";
 import type { IssueApi } from "./gitea_issues.ts";
+import { logGithubRequests } from "./github_metrics.ts";
 import { JOB_ID_ENV } from "./job_env.ts";
 import { refuseAgyJobMode, refuseXaiOAuth } from "./job_requirements.ts";
 import { ensureOpenCodeWellKnownAuth } from "./opencode_auth.ts";
@@ -448,7 +449,7 @@ async function main(): Promise<void> {
     process.exit(1);
   }
 
-  const api = createForge(engineConfig);
+  const api = createForge({ ...engineConfig, component: "job" });
   const abort = new AbortController();
   const onShutdownAbort = () => abort.abort();
   if (shutdown.signal.aborted) onShutdownAbort();
@@ -471,14 +472,17 @@ async function main(): Promise<void> {
     });
   } catch (err) {
     console.error(`[job] failed: ${errorMessage(err)}`);
+    logGithubRequests(logger, "job");
     process.exit(1);
   }
 
   if (result.exitCode === 0) {
     logger(`${result.reason}`);
+    logGithubRequests(logger, "job");
     process.exit(0);
   }
   console.error(`[job] ${result.reason}`);
+  logGithubRequests(logger, "job");
   process.exit(result.exitCode);
 }
 
