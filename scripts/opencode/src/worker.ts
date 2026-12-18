@@ -20,13 +20,7 @@ import { payloadGenerationOf } from "./followup_wake_causes.ts";
 import { createForge } from "./forge.ts";
 import { forgeCapabilities } from "./forge_capabilities.ts";
 import { type IssueApi, upsertWorkerComment } from "./gitea_issues.ts";
-import {
-  decideGithubRateLimitRetry,
-  githubRateLimitResetAtMs,
-  githubRateLimitRetryAfterMs,
-  isGithubRateLimitError,
-  isGithubRateLimitWaitError,
-} from "./github_rate_limit.ts";
+import { isGithubRateLimitError, isGithubRateLimitWaitError } from "./github_rate_limit.ts";
 import { pickupPolicyForForge } from "./github_webhook.ts";
 import { type HandoffStore, handoffsFor } from "./handoff.ts";
 import { harnessModeMatches, normalizeHarnessMode } from "./harness_mode.ts";
@@ -88,6 +82,7 @@ import {
   rependWorkerProvenance,
   settleWorkerProvenanceForResult,
 } from "./worker_provenance.ts";
+import { settleWorkerGithubRateLimit } from "./worker_rate_limit.ts";
 import { gitAuthResolverFor } from "./workspace.ts";
 
 export { issueJobKey };
@@ -767,7 +762,25 @@ export async function processWorkerTick(
   // `pickup_label` (GitHub only) all come from the same default-branch read
   // that supplied the timeouts. Missing, invalid, or unreadable falls back to
   // the deployment values.
-  const tickOwnerLists = await loadOwnerLoginLists(api, row.owner, logger);
+  // The owner login-list lookup runs before the dispatch catch below, so a
+  // recognized GitHub rate limit here must defer on that same row instead of
+  // escaping the tick with the lease held. Only that lookup is covered:
+  // plain 403 and other errors keep today's propagation, and no model,
+  // publish, or replacement row happens while waiting.
+  let tickOwnerLists: Awaited<ReturnType<typeof loadOwnerLoginLists>>;
+  try {
+    tickOwnerLists = await loadOwnerLoginLists(api, row.owner, logger, { rethrowRateLimit: true });
+  } catch (err) {
+    if (!isGithubRateLimitError(err) && !isGithubRateLimitWaitError(err)) throw err;
+    if (extras.abortSignal?.aborted) {
+      logger(`worker job ${row.jobKey} interrupted`);
+      await releaseLeaseOnShutdown(store, row.id, row.jobKey, leasedBy, logger, "worker expire failed");
+      await rependWorkerProvenance(store, row.id);
+      return "processed";
+    }
+    await settleWorkerGithubRateLimit({ store, row, leasedBy, err, nowMs: extras.now?.() ?? Date.now(), logger });
+    return "processed";
+  }
   const tickPolicy = deriveRepoPolicy(
     tickSettingsLoad,
     {
@@ -1615,63 +1628,16 @@ export async function processWorkerTick(
       }
       return "processed";
     }
-    if (isGithubRateLimitWaitError(err)) {
-      try {
-        const now = Date.now();
-        await store.requeueInfra(row.id, leasedBy, err.backoffMs, err.marker, new Date(now), null);
-        const resetSuffix = err.resetAtMs != null ? ` reset=${new Date(err.resetAtMs).toISOString()}` : "";
-        logger(`github-rate-limit-wait ${row.jobKey} backoff=${err.backoffMs} n=${err.count}${resetSuffix}`);
-        await rependWorkerProvenance(store, row.id);
-      } catch (rateErr) {
-        logger(`worker rate-limit requeue failed ${row.jobKey}: ${errorMessage(rateErr)}`);
-        try {
-          await store.expireLease(row.id, leasedBy, new Date(), failedRunnerNameForWorkerRetry(config, err));
-        } catch (expireErr) {
-          logger(`worker expire failed ${row.jobKey}: ${errorMessage(expireErr)}`);
-        }
-        await rependWorkerProvenance(store, row.id);
-      }
-      return "processed";
-    }
-    if (isGithubRateLimitError(err)) {
-      const nowMs = Date.now();
-      const waitMs = githubRateLimitRetryAfterMs(err, nowMs);
-      const resetAtMs = githubRateLimitResetAtMs(err);
-      const decision = decideGithubRateLimitRetry(row.error, nowMs, waitMs, resetAtMs);
-      if (decision.action === "requeue") {
-        try {
-          await store.requeueInfra(row.id, leasedBy, decision.backoffMs, decision.marker, new Date(nowMs), null);
-          const resetSuffix = decision.resetAtMs != null ? ` reset=${new Date(decision.resetAtMs).toISOString()}` : "";
-          logger(
-            `github-rate-limit-wait ${row.jobKey} backoff=${decision.backoffMs} n=${decision.count}${resetSuffix}`
-          );
-          await rependWorkerProvenance(store, row.id);
-        } catch (rateErr) {
-          logger(`worker rate-limit requeue failed ${row.jobKey}: ${errorMessage(rateErr)}`);
-          try {
-            await store.expireLease(row.id, leasedBy, new Date(), failedRunnerNameForWorkerRetry(config, err));
-          } catch (expireErr) {
-            logger(`worker expire failed ${row.jobKey}: ${errorMessage(expireErr)}`);
-          }
-          await rependWorkerProvenance(store, row.id);
-        }
-        return "processed";
-      }
-      try {
-        await store.markPublished(row.id, leasedBy, { state: "skipped", reason: decision.reason });
-        await rememberSitBestEffort(store.sits, row.owner, row.repo, row.issueNumber ?? 0, decision.reason, logger);
-        recordJobCompleted(row.kind, "skipped");
-        logger(`github-rate-limit-exhausted ${row.jobKey}: ${decision.reason}`);
-        await abandonWorkerProvenance(store, row.id, "github rate-limit exhausted without push");
-      } catch (exhaustErr) {
-        logger(`worker rate-limit exhaust failed ${row.jobKey}: ${errorMessage(exhaustErr)}`);
-        try {
-          await store.expireLease(row.id, leasedBy, new Date(), failedRunnerNameForWorkerRetry(config, err));
-        } catch (expireErr) {
-          logger(`worker expire failed ${row.jobKey}: ${errorMessage(expireErr)}`);
-        }
-        await rependWorkerProvenance(store, row.id);
-      }
+    if (isGithubRateLimitWaitError(err) || isGithubRateLimitError(err)) {
+      await settleWorkerGithubRateLimit({
+        store,
+        row,
+        leasedBy,
+        err,
+        nowMs: Date.now(),
+        logger,
+        failedRunner: failedRunnerNameForWorkerRetry(config, err),
+      });
       return "processed";
     }
     if (isPiConflictBaseMovedError(err)) {
