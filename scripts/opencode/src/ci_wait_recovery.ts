@@ -302,17 +302,20 @@ function createEvidenceApi(
         try {
           value = await api.listActionJobs(owner, repo, opts);
         } catch (err) {
+          // The status-filtered job read only feeds failure-log matching and
+          // `inspectCi` treats its failure as non-decisive; never record it.
+          if (opts?.status) throw err;
           return record(err);
         }
+        // Non-decisive failure-detail data must not block a settled-red promotion.
+        if (opts?.status) return validateActionJobList(value, expectedSha);
         return validate(() => validateActionJobList(value, expectedSha));
       },
       getActionJobLogs: async (owner, repo, jobId) => {
         if (typeof api.getActionJobLogs !== "function") return "";
-        try {
-          return await api.getActionJobLogs(owner, repo, jobId);
-        } catch (err) {
-          return record(err);
-        }
+        // Log downloads are non-decisive: `logsForCheck` falls back to the check
+        // description for other errors and rethrows rate limits itself.
+        return api.getActionJobLogs(owner, repo, jobId);
       },
     },
     failures: () => failure,

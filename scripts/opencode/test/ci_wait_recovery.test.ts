@@ -315,6 +315,53 @@ describe("ci-wait recovery probe", () => {
     expect(store.rows[0]?.error).toBeNull();
   });
 
+  test("settled red promotes when a failed check run's log download throws", async () => {
+    const now = 1_700_000_000_000;
+    const store = new MemoryReviewJobStore();
+    await parkPending(store, now);
+    const api = ciApi({
+      listCommitStatuses: async () => [],
+      listCheckRuns: async () => [{ id: 55, context: "codecov/patch", state: "failure", jobId: 55 }],
+      listActionJobs: async () => [],
+      getActionJobLogs: async () => {
+        throw new Error("Must have admin rights to Repository");
+      },
+    });
+    const result = await recoverCiWaitPendingReviewsOnTick({
+      store: store as never,
+      api: api as never,
+      home: "/tmp",
+      nowMs: now + FIVE_MIN,
+      probeState: probeState(),
+    });
+    expect(result.promoted).toBe(1);
+    expect(store.rows[0]?.error).toBeNull();
+    expect(store.rows[0]?.leasedUntil).toBeNull();
+  });
+
+  test("settled red promotes when the failure-detail job read throws", async () => {
+    const now = 1_700_000_000_000;
+    const store = new MemoryReviewJobStore();
+    await parkPending(store, now);
+    const api = ciApi({
+      listCommitStatuses: async () => [{ id: 1, context: "build", state: "failure" }],
+      listCheckRuns: async () => [],
+      listActionJobs: async (_owner: string, _repo: string, opts?: { status?: string }) => {
+        if (opts?.status === "failure") throw new Error("502 bad gateway");
+        return [];
+      },
+    });
+    const result = await recoverCiWaitPendingReviewsOnTick({
+      store: store as never,
+      api: api as never,
+      home: "/tmp",
+      nowMs: now + FIVE_MIN,
+      probeState: probeState(),
+    });
+    expect(result.promoted).toBe(1);
+    expect(store.rows[0]?.error).toBeNull();
+  });
+
   test("complete absence enters ci-wait-absent for ten minutes capped by original fallback", async () => {
     const now = 1_700_000_000_000;
     const store = new MemoryReviewJobStore();
