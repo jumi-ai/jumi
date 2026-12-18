@@ -37,7 +37,7 @@ export type StrictRefreshPhase = "held" | "retry" | "admit-next" | "needs-kick";
 
 const STRICT_REFRESH_SLOT_TABLE = "strict_refresh_slots";
 
-export const STRICT_REFRESH_SLOTS_SCHEMA_SQL = `
+const STRICT_REFRESH_SLOTS_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS strict_refresh_slots (
   owner TEXT NOT NULL,
   repo TEXT NOT NULL,
@@ -642,29 +642,29 @@ export class MemoryStrictRefreshSlotStore implements StrictRefreshSlotStore {
   }
 }
 
+/** Schema plus every post-ship column migration; shared by both Pg stores. */
+export async function migrateStrictRefreshSlots(sql: SqlClient): Promise<void> {
+  await sql.unsafe(STRICT_REFRESH_SLOTS_SCHEMA_SQL);
+  for (const column of [
+    "laps INTEGER NOT NULL DEFAULT 0",
+    "pending_job JSONB",
+    "generation BIGINT NOT NULL DEFAULT 1",
+    "phase TEXT NOT NULL DEFAULT 'held'",
+    "due_at TIMESTAMPTZ",
+    "retry_marker TEXT",
+    "last_error TEXT",
+    "admit_next_deferred BOOLEAN NOT NULL DEFAULT false",
+  ]) {
+    await sql.unsafe(`ALTER TABLE ${STRICT_REFRESH_SLOT_TABLE} ADD COLUMN IF NOT EXISTS ${column}`);
+  }
+}
+
 export class PgStrictRefreshSlotStore implements StrictRefreshSlotStore {
   constructor(private readonly sql: SqlClient) {}
 
   async migrate(): Promise<void> {
     try {
-      await this.sql.unsafe(STRICT_REFRESH_SLOTS_SCHEMA_SQL);
-      await this.sql.unsafe(
-        `ALTER TABLE ${STRICT_REFRESH_SLOT_TABLE} ADD COLUMN IF NOT EXISTS laps INTEGER NOT NULL DEFAULT 0`
-      );
-      await this.sql.unsafe(`ALTER TABLE ${STRICT_REFRESH_SLOT_TABLE} ADD COLUMN IF NOT EXISTS pending_job JSONB`);
-      await this.sql.unsafe(
-        `ALTER TABLE ${STRICT_REFRESH_SLOT_TABLE} ADD COLUMN IF NOT EXISTS generation BIGINT NOT NULL DEFAULT 1`
-      );
-      await this.sql.unsafe(
-        `ALTER TABLE ${STRICT_REFRESH_SLOT_TABLE} ADD COLUMN IF NOT EXISTS phase TEXT NOT NULL DEFAULT 'held'`
-      );
-      await this.sql.unsafe(`ALTER TABLE ${STRICT_REFRESH_SLOT_TABLE} ADD COLUMN IF NOT EXISTS due_at TIMESTAMPTZ`);
-      await this.sql.unsafe(`ALTER TABLE ${STRICT_REFRESH_SLOT_TABLE} ADD COLUMN IF NOT EXISTS retry_marker TEXT`);
-      await this.sql.unsafe(`ALTER TABLE ${STRICT_REFRESH_SLOT_TABLE} ADD COLUMN IF NOT EXISTS last_error TEXT`);
-      await this.sql.unsafe(
-        `ALTER TABLE ${STRICT_REFRESH_SLOT_TABLE} ADD COLUMN IF NOT EXISTS admit_next_deferred BOOLEAN NOT NULL DEFAULT false`
-      );
-      await this.sql.unsafe(`CREATE SEQUENCE IF NOT EXISTS strict_refresh_generation_seq`);
+      await migrateStrictRefreshSlots(this.sql);
     } catch (err) {
       wrapSqlError(err);
     }

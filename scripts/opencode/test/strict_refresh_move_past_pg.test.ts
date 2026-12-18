@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, beforeEach, expect, test } from "bun:test";
 import type { Check, Pull } from "../src/ports.ts";
+import { PgReviewJobStore } from "../src/review_jobs.ts";
 import type { SqlClient } from "../src/sql_client.ts";
 import { enqueueStrictRefreshForGreenReview } from "../src/strict_refresh.ts";
 import { admitNextBackoffMs, PgStrictRefreshSlotStore } from "../src/strict_refresh_queue.ts";
@@ -358,5 +359,48 @@ describePg("GitHub strict refresh moves past current heads on postgres (#1375)",
     expect(enqueued).toHaveLength(1);
     expect(enqueued[0]?.prNumber).toBe(1371);
     expect((await slots.getSlot("o", "r", "main"))?.pendingJob).toBeUndefined();
+  });
+
+  test("production PgReviewJobStore.migrate adds admit_next_deferred to a pre-existing slot table", async () => {
+    await sql.unsafe(`DROP TABLE IF EXISTS strict_refresh_slots`);
+    await sql.unsafe(
+      `CREATE TABLE strict_refresh_slots (
+        owner TEXT NOT NULL,
+        repo TEXT NOT NULL,
+        base_branch TEXT NOT NULL,
+        pr_number INTEGER,
+        head_sha TEXT,
+        base_sha TEXT,
+        admitted_at TIMESTAMPTZ,
+        updated_at TIMESTAMPTZ,
+        last_terminal_pr INTEGER,
+        last_terminal_head TEXT,
+        last_terminal_base TEXT,
+        last_terminal_reason TEXT,
+        last_terminal_at TIMESTAMPTZ,
+        laps INTEGER NOT NULL DEFAULT 0,
+        pending_job JSONB,
+        generation BIGINT NOT NULL DEFAULT 1,
+        phase TEXT NOT NULL DEFAULT 'held',
+        due_at TIMESTAMPTZ,
+        retry_marker TEXT,
+        last_error TEXT,
+        PRIMARY KEY (owner, repo, base_branch)
+      )`
+    );
+    await sql.unsafe(
+      `INSERT INTO strict_refresh_slots (owner, repo, base_branch, pr_number, head_sha, base_sha, admitted_at, updated_at)
+       VALUES ('o', 'r', 'main', 1363, 'head-1363', 'base-old', to_timestamp(1), to_timestamp(1))`
+    );
+    const store = new PgReviewJobStore(sql);
+    await store.migrate();
+    const migrated = await store.strictSlots.getSlot("o", "r", "main");
+    expect(migrated?.prNumber).toBe(1363);
+    expect(migrated?.admitNextDeferred).toBe(false);
+
+    await store.strictSlots.ensureAdmitNextDeferred("o", "r", "main", 2_000);
+    expect((await store.strictSlots.getSlot("o", "r", "main"))?.admitNextDeferred).toBe(true);
+    await store.strictSlots.releaseIfHolder("o", "r", "main", 1363, "head-1363", { nowMs: 3_000 });
+    expect(await store.strictSlots.listAdmitNextDue(3_000)).toEqual([{ owner: "o", repo: "r", baseBranch: "main" }]);
   });
 });
