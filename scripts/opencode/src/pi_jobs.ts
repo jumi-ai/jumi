@@ -2002,6 +2002,8 @@ export async function runPiWorkerJob(
               hasFeedbackWork: true,
               prNumber: opts.prNumber ?? followUpGateState.snapshot.pr.number,
               liveHeadSha: followUpGateState.liveHeadSha,
+              jobId: opts.provenanceJob?.jobId,
+              piAttempt: stamp,
             }
           : undefined;
       if (hop.result?.kind === "provider-failure" && hop.result?.retryable) {

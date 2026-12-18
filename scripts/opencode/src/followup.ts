@@ -253,6 +253,12 @@ interface SuggestionHoldLatch {
   count?: number;
 }
 
+/** Identity of the terminal Pi failure that last advanced `round` (jumi#1364). */
+export interface FollowUpFailureAdvanceIdentity {
+  jobId?: number;
+  marker: string;
+}
+
 export interface FollowUpState {
   prNumber: number;
   round: number;
@@ -265,6 +271,8 @@ export interface FollowUpState {
   prClosing?: import("./pr_closing.ts").PersistedPrClosing;
   /** One recorded answer-round grant identity for the round-cap latch. */
   answerGrant?: { kind: "comment" | "review"; id: number; jobId?: number };
+  /** Makes the Pi terminal-failure round advance idempotent per failed job/attempt. */
+  failureAdvance?: FollowUpFailureAdvanceIdentity;
 }
 
 function logDefault(message: string) {
@@ -301,6 +309,7 @@ export function parseFollowUpState(parsed: unknown): FollowUpState {
     ...parseSuggestionHoldLatch(state.suggestionHold),
     ...parsePrClosingLatch((state as { prClosing?: unknown }).prClosing),
     ...parseAnswerGrantLatch((state as { answerGrant?: unknown }).answerGrant),
+    ...parseFailureAdvanceLatch((state as { failureAdvance?: unknown }).failureAdvance),
   };
 }
 
@@ -328,6 +337,16 @@ function parseAnswerGrantLatch(v: unknown): Pick<FollowUpState, "answerGrant"> {
       ? { answerGrant: { kind: r.kind, id: r.id, jobId: r.jobId } }
       : { answerGrant: { kind: r.kind, id: r.id } };
   return {};
+}
+
+function parseFailureAdvanceLatch(v: unknown): Pick<FollowUpState, "failureAdvance"> {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return {};
+  const r = v as { jobId?: unknown; marker?: unknown };
+  if (typeof r.marker !== "string" || !r.marker) return {};
+  if (typeof r.jobId === "number" && Number.isSafeInteger(r.jobId)) {
+    return { failureAdvance: { jobId: r.jobId, marker: r.marker } };
+  }
+  return { failureAdvance: { marker: r.marker } };
 }
 
 export async function readFollowUpLatch(store: SkipLatchStore, key: SkipLatchKey): Promise<FollowUpState> {

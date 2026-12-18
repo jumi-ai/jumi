@@ -29,7 +29,7 @@ import {
 } from "./device_login.ts";
 import { formatBytes, logDiagnostic, sampleMemory } from "./diagnostics.ts";
 import type { Engine } from "./engine.ts";
-import { EngineFailedError, thrownRunner } from "./engine.ts";
+import { thrownRunner } from "./engine.ts";
 import { webhookWakeDeliveryFallback } from "./followup_wake_causes.ts";
 import { createForge, type Forge, type Tracker } from "./forge.ts";
 import { forgeCapabilities } from "./forge_capabilities.ts";
@@ -50,20 +50,13 @@ import {
 import { handleGithubWebhook, pickupPolicyForForge } from "./github_webhook.ts";
 import { enqueueFollowUpFromReview } from "./handover.ts";
 import { harnessModeMatches, normalizeHarnessMode, throwIfPiHarness } from "./harness_mode.ts";
-import { decideInfraRetry, type InfraCircuitBreaker, isInfraFailure } from "./infra.ts";
-import {
-  piSeamsWithClock,
-  readRowForFailurePublish,
-  requeueInfraAfterFailure,
-  saveInfraFailureWithReconcile,
-  terminalInfraFailureResult,
-} from "./infra_reconcile.ts";
+import { type InfraCircuitBreaker, isInfraFailure } from "./infra.ts";
+import { piSeamsWithClock, settleInfraFailure } from "./infra_reconcile.ts";
 import { ensureOpenCodeWellKnownAuth } from "./opencode_auth.ts";
 import { adoptOpenCodeDbCredentials } from "./opencode_credentials.ts";
 import { ownerPolicyField } from "./owner_required_gate.ts";
 import { pullAuthorCanPush } from "./permissions.ts";
 import { isPiFinalRetryMarker } from "./pi_final_retry.ts";
-import type { PiInfraRetryError } from "./pi_jobs.ts";
 import type { EnqueueResult } from "./queue.ts";
 import { isQuotaWaitError, type QuotaCooldown } from "./quota.ts";
 import { handleReclaimPublishFailure } from "./reclaim_publish.ts";
@@ -2016,85 +2009,26 @@ export async function processEngineTick(
       else await store.recordRoleInfra("engine");
       const decisionNowMs = extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now();
       if (await settleEngineRateLimitCancel(store, row, leasedBy, logger, decisionNowMs)) return "processed";
-      const decision = decideInfraRetry(
-        row.error,
-        decisionNowMs,
-        err instanceof EngineFailedError ? err.retryAfterMs : undefined
-      );
-      const publishSaved = async (saved: ReviewJobRecord) => {
-        const published = await publishAndCompleteJob(store, api, config, saved, logger);
-        recordJobCompleted(saved.kind, publishedJobResult(saved, published));
-        if (published.cancelled) logger(`${row.jobKey} cancelled`);
-        else logger(`infra-published ${row.jobKey} failed: ${saved.error ?? saved.resultReason ?? "saved failure"}`);
-      };
-      if (decision.action === "exhaust") {
-        const savedOutcome = await saveInfraFailureWithReconcile({
-          store,
-          row,
-          leasedBy,
-          result: terminalInfraFailureResult(err, decision.reason, config.harnessMode ?? "legacy"),
-          failedRunner,
-          role: "engine",
-          logger,
-        });
-        let rowToPublish: ReviewJobRecord | undefined;
-        if (savedOutcome.status === "reconciled-saved") rowToPublish = savedOutcome.row;
-        else if (savedOutcome.status === "saved") {
-          const read = await readRowForFailurePublish({
-            store,
-            rowId: row.id,
-            jobKey: row.jobKey,
-            leasedBy,
-            failedRunner,
-            role: "engine",
-            logger,
-          });
-          if (read.status === "row") rowToPublish = read.row;
-        }
-        if (rowToPublish) {
-          try {
-            await publishSaved(rowToPublish);
-          } catch (publishErr) {
-            logger(`engine infra publish failed ${row.jobKey}: ${errorMessage(publishErr)}`);
-            try {
-              await store.expireLease(row.id, leasedBy, new Date(), failedRunner);
-            } catch (expireErr) {
-              logger(`engine expire failed ${row.jobKey}: ${errorMessage(expireErr)}`);
-            }
-          }
-        }
-      } else {
-        // A Pi transient carries its attempt stamp through the requeue (the
-        // tick path never calls `saveResult`, which would block the requeue).
-        const piAttempt = (err as Partial<Pick<PiInfraRetryError, "piAttempt">>).piAttempt;
-        const outcome = await requeueInfraAfterFailure({
-          store,
-          row,
-          leasedBy,
-          backoffMs: decision.backoffMs,
-          marker: decision.marker,
-          count: decision.count,
-          now: new Date(decisionNowMs),
-          failedRunner,
-          ...(piAttempt ? { stamp: { harnessMode: "pi", piAttempt } } : {}),
-          role: "engine",
-          logger,
-        });
-        if (outcome.status === "requeued") {
-          logger(`infra-retry ${row.jobKey} backoff=${decision.backoffMs} n=${decision.count}`);
-        } else if (outcome.status === "saved-result") {
-          try {
-            await publishSaved(outcome.row);
-          } catch (publishErr) {
-            logger(`engine infra publish failed ${row.jobKey}: ${errorMessage(publishErr)}`);
-            try {
-              await store.expireLease(row.id, leasedBy, new Date(), failedRunner);
-            } catch (expireErr) {
-              logger(`engine expire failed ${row.jobKey}: ${errorMessage(expireErr)}`);
-            }
-          }
-        }
-      }
+      await settleInfraFailure({
+        store,
+        row,
+        leasedBy,
+        err,
+        failedRunner,
+        nowMs: decisionNowMs,
+        harnessMode: config.harnessMode ?? "legacy",
+        role: "engine",
+        logger,
+        publish: async (saved) => {
+          const published = await publishAndCompleteJob(store, api, config, saved, logger);
+          recordJobCompleted(saved.kind, publishedJobResult(saved, published));
+          if (published.cancelled) logger(`${row.jobKey} cancelled`);
+          else logger(`infra-published ${row.jobKey} failed: ${saved.error ?? saved.resultReason ?? "saved failure"}`);
+        },
+        onCancelled: (current, settled) => {
+          if (settled) logger(`engine job ${current.jobKey} cancelled`);
+        },
+      });
       return "processed";
     }
     if (!shutdown && !abort.signal.aborted) {

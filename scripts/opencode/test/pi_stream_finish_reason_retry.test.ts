@@ -1552,6 +1552,69 @@ describe("pi 2xx finish_reason stream stop", () => {
     }
   });
 
+  test("worker follow-up terminal failure with an ambiguous latch write advances the feedback round once", async () => {
+    restoreEnv = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
+    const faults = ["refused", "lost-ack"] as const;
+    for (const fault of faults) {
+      await withTempDirs(
+        ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
+        async (home, work, bare, seed) => {
+          await seedBare(bare!, seed!);
+          const store = new MemoryReviewJobStore();
+          await store.enqueueIssue(
+            makeIssueJob({
+              mode: "follow-up",
+              prNumber: 19,
+              headSha: "abc123",
+              trigger: { event: "comment", commentId: 101, sender: "alice", body: "please fix" },
+            })
+          );
+          store.rows[0]!.error = encodeInfraMarker(7, Date.now() - 1_000);
+          const originalPut = store.skipLatches.put.bind(store.skipLatches);
+          let latchPuts = 0;
+          store.skipLatches.put = async (key, patch, fence) => {
+            latchPuts += 1;
+            if (fault === "refused" && latchPuts === 1) throw new Error("latch write refused");
+            await originalPut(key, patch, fence);
+            if (fault === "lost-ack") throw new Error("latch ack lost");
+          };
+          const api = workerFollowUpApi();
+          const config = makeWorkerConfig({ workdir: work!, home: home!, harnessMode: "pi" });
+          let sessions = 0;
+          const tick = await processWorkerTick(
+            store,
+            config,
+            api as unknown as IssueApi,
+            "worker-1",
+            {
+              piDeployment: { ...twoRouteDeployment(), allowlist: ["route-a"] },
+              piSeams: {
+                sandboxAvailable: true,
+                prepareCheckout: prepareClone(bare!),
+                sessionDepsFor: async () => {
+                  sessions += 1;
+                  return makeLoopback([{ providerError: { status: 200, errorMessage: EXACT } }]);
+                },
+              },
+            },
+            () => undefined
+          );
+          expect(tick).toBe("processed");
+          expect(sessions).toBe(1);
+          const row = await store.get(1);
+          expect(row?.state).toBe("failed");
+          const latch = await readFollowUpLatch(store.skipLatches, {
+            owner: "kirmanak",
+            repo: "demo",
+            issueNumber: 12,
+          });
+          expect(latch.round).toBe(1);
+          expect(latchPuts).toBe(fault === "lost-ack" ? 1 : 2);
+        }
+      );
+    }
+  });
+
   test("clean hop restores parent-staged feedback, CI and PR seed inputs after route-a edits", async () => {
     restoreEnv = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
     await withTempDirs(

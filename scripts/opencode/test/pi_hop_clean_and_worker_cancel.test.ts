@@ -4,11 +4,7 @@ import { join } from "node:path";
 import { JUMI_REVIEW_CONTEXT } from "../src/ci.ts";
 import { EngineFailedError } from "../src/engine.ts";
 import { encodeInfraMarker } from "../src/infra.ts";
-import {
-  capturePiHopBaseline,
-  capturePiHopStagedInputs,
-  resetPiHopWorktreeForCleanHop,
-} from "../src/pi_jobs_provenance.ts";
+import { capturePiHopBaseline, resetPiHopWorktreeForCleanHop } from "../src/pi_jobs_provenance.ts";
 import type { IssueApi } from "../src/ports.ts";
 import { MemoryReviewJobStore } from "../src/review_jobs.ts";
 import { markSuggestionHoldConsumed } from "../src/suggestion_hold.ts";
@@ -113,7 +109,6 @@ describe("pi clean hop baseline and worker cancel cleanup", () => {
         baseline
       );
       expect(clean).toBe(false);
-      expect(await capturePiHopStagedInputs(repo)).toEqual([]);
       expect(await capturePiHopBaseline(repo)).toBeUndefined();
     });
   });
@@ -228,12 +223,10 @@ describe("pi clean hop baseline and worker cancel cleanup", () => {
       await mkdir(join(repo, ".jumi-tmp"), { recursive: true });
       await symlink(join(outsideJumi, "pi-task.md"), join(repo, ".jumi-tmp", "pi-task.md"));
       expect(await capturePiHopBaseline(repo)).toBeUndefined();
-      expect(await capturePiHopStagedInputs(repo)).toEqual([]);
       // A symlinked parent directory is likewise unreadable as clean baseline.
       await rm(join(repo, ".jumi-tmp"), { recursive: true, force: true });
       await symlink(outsideJumi, join(repo, ".jumi-tmp"));
       expect(await capturePiHopBaseline(repo)).toBeUndefined();
-      expect(await capturePiHopStagedInputs(repo)).toEqual([]);
     });
   });
 

@@ -20,11 +20,7 @@ import {
 } from "./pi_provenance.ts";
 import type { ProvenanceCollector, ProvenanceStore } from "./provenance.ts";
 
-export {
-  capturePiHopBaseline,
-  capturePiHopStagedInputs,
-  resetPiHopWorktreeForCleanHop,
-} from "./pi_hop_clean.ts";
+export { capturePiHopBaseline, resetPiHopWorktreeForCleanHop } from "./pi_hop_clean.ts";
 export type { PiProvenanceOpts };
 export { abandonPiWorkerNoPushIntent };
 

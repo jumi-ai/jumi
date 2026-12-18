@@ -169,11 +169,6 @@ async function capturePiHopInputs(
   return { staged, absent };
 }
 
-/** Present parent-staged inputs (sentinels plus the worker task snapshot). */
-export async function capturePiHopStagedInputs(workdir: string): Promise<PiHopStagedInput[]> {
-  return (await capturePiHopInputs(workdir))?.staged ?? [];
-}
-
 /**
  * Pin the pre-attempt HEAD (and checked-out branch) plus the parent-staged
  * inputs. Returns `undefined` when any of it cannot be captured; the caller
@@ -242,7 +237,7 @@ export async function resetPiHopWorktreeForCleanHop(
   workdir: string,
   env: Record<string, string>,
   seamWorkdir?: string | undefined,
-  baseline?: PiHopBaseline | readonly PiHopStagedInput[],
+  baseline?: PiHopBaseline,
   afterReset?: () => Promise<boolean>
 ): Promise<boolean> {
   const prev = snapshots.at(-1);
@@ -264,22 +259,7 @@ export async function resetPiHopWorktreeForCleanHop(
   if (!baseline) return false;
   const gitEnv = piParentGitReadOnlyEnv({ ...process.env, ...env });
   try {
-    let pinned: PiHopBaseline;
-    if (Array.isArray(baseline)) {
-      const headSha = (await runPiParentGit(["rev-parse", "--verify", "HEAD"], { cwd: workdir, env: gitEnv })).trim();
-      if (!headSha) return false;
-      let branch: string | null = null;
-      try {
-        branch = (
-          await runPiParentGit(["symbolic-ref", "--quiet", "--short", "HEAD"], { cwd: workdir, env: gitEnv })
-        ).trim();
-      } catch {
-        branch = null;
-      }
-      pinned = { headSha, branch, stagedInputs: [...baseline], absentInputs: [] };
-    } else {
-      pinned = baseline as PiHopBaseline;
-    }
+    const pinned = baseline;
     await runPiParentGit(["reset", "--hard", pinned.headSha], { cwd: workdir, env: gitEnv });
     await runPiParentGit(["clean", "-fd", "-e", ".jumi-tmp"], { cwd: workdir, env: gitEnv });
     if (pinned.branch !== null) {

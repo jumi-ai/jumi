@@ -7,6 +7,7 @@
  * never imports Pi modules at startup.
  */
 
+import type { PiAttemptStamp } from "./pi_attempt.ts";
 import type { SkipLatchStore } from "./skip_latches.ts";
 import { errorMessage } from "./util/error.ts";
 
@@ -16,6 +17,8 @@ export interface PiFollowUpFailureAdvance {
   hasFeedbackWork: boolean;
   prNumber: number;
   liveHeadSha: string;
+  jobId?: number;
+  piAttempt?: PiAttemptStamp;
 }
 
 /** Attach the gate facts to a thrown error (or a message-only wrapper if frozen). */
@@ -43,7 +46,29 @@ export function piFollowUpFailureAdvanceOf(err: unknown): PiFollowUpFailureAdvan
   if (rec.hasFeedbackWork !== true || typeof rec.prNumber !== "number" || typeof rec.liveHeadSha !== "string") {
     return undefined;
   }
-  return { hasFeedbackWork: true, prNumber: rec.prNumber, liveHeadSha: rec.liveHeadSha };
+  const jobId = typeof rec.jobId === "number" && Number.isSafeInteger(rec.jobId) ? rec.jobId : undefined;
+  const piAttempt = parsePiAttempt(rec.piAttempt);
+  return {
+    hasFeedbackWork: true,
+    prNumber: rec.prNumber,
+    liveHeadSha: rec.liveHeadSha,
+    ...(jobId !== undefined ? { jobId } : {}),
+    ...(piAttempt ? { piAttempt } : {}),
+  };
+}
+
+function parsePiAttempt(value: unknown): PiAttemptStamp | undefined {
+  if (value === null || typeof value !== "object") return undefined;
+  const rec = value as Partial<PiAttemptStamp>;
+  if (
+    typeof rec.profile !== "string" ||
+    typeof rec.role !== "string" ||
+    typeof rec.model !== "string" ||
+    typeof rec.outcome !== "string"
+  ) {
+    return undefined;
+  }
+  return rec as PiAttemptStamp;
 }
 
 /** Save one terminal Pi error and advance its feedback round once; failures retain the facts for reconcile. */
@@ -87,6 +112,13 @@ export async function advancePiFollowUpFailureRound(opts: {
 }): Promise<void> {
   if (!opts.advance.hasFeedbackWork) return;
   const { advancePiFollowUpRoundForFailure } = await import("./pi_followup_cap.ts");
+  const stamp = opts.advance.piAttempt;
+  const failureIdentity = stamp
+    ? {
+        ...(opts.advance.jobId !== undefined ? { jobId: opts.advance.jobId } : {}),
+        marker: `${stamp.profile}:${stamp.role}:${stamp.model}:${stamp.outcome}`,
+      }
+    : undefined;
   await advancePiFollowUpRoundForFailure({
     home: opts.home,
     owner: opts.owner,
@@ -94,6 +126,7 @@ export async function advancePiFollowUpFailureRound(opts: {
     issueNumber: opts.issueNumber,
     prNumber: opts.advance.prNumber,
     liveHeadSha: opts.advance.liveHeadSha,
+    ...(failureIdentity ? { failureIdentity } : {}),
     ...(opts.skipLatches ? { skipLatches: opts.skipLatches } : {}),
   });
 }

@@ -9,13 +9,15 @@
  * saved failure is retried for publication without rerunning inference.
  */
 
+import { EngineFailedError } from "./engine.ts";
+import { decideInfraRetry } from "./infra.ts";
 import type { PiAttemptStamp } from "./pi_attempt.ts";
 import type { PiJobSeams } from "./pi_jobs.ts";
 import type { PersistReviewResult } from "./review.ts";
 import { hasPersistedResult, type ReviewJobRecord, type ReviewJobStore } from "./review_jobs.ts";
 import { errorMessage } from "./util/error.ts";
 
-export type InfraRole = "engine" | "worker";
+type InfraRole = "engine" | "worker";
 
 /** Pass the tick's injectable clock into Pi seams that did not carry their own. */
 export function piSeamsWithClock(
@@ -30,7 +32,7 @@ type InfraReadStore = Pick<ReviewJobStore, "get" | "expireLease" | "isCancelRequ
 
 type InfraCancelOutcome = { status: "cancelled"; settled: boolean };
 
-export type InfraRequeueOutcome =
+type InfraRequeueOutcome =
   | { status: "requeued" }
   | { status: "reconciled-queued"; row: ReviewJobRecord }
   | { status: "saved-result"; row: ReviewJobRecord }
@@ -118,7 +120,7 @@ async function expireOnUncertain(
  * `true` acknowledgement or a reconciled durable queue write logs the retry;
  * a refused write, a thrown write, or an unreadable reconcile never does.
  */
-export async function requeueInfraAfterFailure(opts: {
+async function requeueInfraAfterFailure(opts: {
   store: InfraReadStore & Pick<ReviewJobStore, "requeueInfra">;
   row: ReviewJobRecord;
   leasedBy: string;
@@ -191,7 +193,7 @@ export async function requeueInfraAfterFailure(opts: {
   return { status: "handled" };
 }
 
-export type InfraSaveOutcome =
+type InfraSaveOutcome =
   | { status: "saved" }
   | { status: "reconciled-saved"; row: ReviewJobRecord }
   | InfraCancelOutcome
@@ -211,7 +213,7 @@ export function piInfraAttempt(err: unknown): PiAttemptStamp | undefined {
  * them with the bare spawn reason. Every other infra error keeps the generic
  * reason.
  */
-export function terminalInfraFailureResult(
+function terminalInfraFailureResult(
   err: unknown,
   spawnReason: string,
   harnessMode: string
@@ -228,7 +230,7 @@ export function terminalInfraFailureResult(
  * committed result with a lost acknowledgement is returned so the caller can
  * publish it without rerunning inference.
  */
-export async function saveInfraFailureWithReconcile(opts: {
+async function saveInfraFailureWithReconcile(opts: {
   store: InfraReadStore & Pick<ReviewJobStore, "saveResult">;
   row: ReviewJobRecord;
   leasedBy: string;
@@ -275,7 +277,7 @@ export async function saveInfraFailureWithReconcile(opts: {
   return { status: "handled" };
 }
 
-export type InfraPublishReadOutcome =
+type InfraPublishReadOutcome =
   | { status: "row"; row: ReviewJobRecord }
   | InfraCancelOutcome
   | { status: "handled" }
@@ -287,7 +289,7 @@ export type InfraPublishReadOutcome =
  * failed read or a throw claims no outcome; a durable queue delay or terminal
  * result is honored; a still-owned row with the saved result is returned.
  */
-export async function readRowForFailurePublish(opts: {
+async function readRowForFailurePublish(opts: {
   store: InfraReadStore;
   rowId: number;
   jobKey: string;
@@ -326,4 +328,114 @@ export async function readRowForFailurePublish(opts: {
     return { status: "failed" };
   }
   return { status: "row", row: current };
+}
+
+type InfraPublishOrigin = "exhaust" | "saved-result";
+
+export interface SettleInfraFailureOpts {
+  store: InfraReadStore & Pick<ReviewJobStore, "requeueInfra" | "saveResult">;
+  row: ReviewJobRecord;
+  leasedBy: string;
+  err: unknown;
+  failedRunner: string | null;
+  nowMs: number;
+  harnessMode: string;
+  role: InfraRole;
+  logger: (message: string) => void;
+  /** Publish one saved failure; throw to trigger lease expiry and recovery. */
+  publish: (saved: ReviewJobRecord, origin: InfraPublishOrigin) => Promise<void>;
+  onCancelled?: (row: ReviewJobRecord, settled: boolean) => Promise<void> | void;
+  /** Re-pend a retried/released row (worker provenance; no-op for engine). */
+  onRecovery?: () => Promise<void> | void;
+}
+
+async function publishInfraFailureWithRecovery(
+  opts: SettleInfraFailureOpts,
+  saved: ReviewJobRecord,
+  origin: InfraPublishOrigin
+): Promise<void> {
+  const { store, row, leasedBy, failedRunner, role, logger } = opts;
+  try {
+    await opts.publish(saved, origin);
+  } catch (publishErr) {
+    logger(`${role} infra publish failed ${row.jobKey}: ${errorMessage(publishErr)}`);
+    try {
+      await store.expireLease(row.id, leasedBy, new Date(), failedRunner);
+    } catch (expireErr) {
+      logger(`${role} expire failed ${row.jobKey}: ${errorMessage(expireErr)}`);
+    }
+    await opts.onRecovery?.();
+  }
+}
+
+/**
+ * One shared failed-transition state machine for engine and worker infra
+ * failures: requeue on the ordinary ladder or save and publish the terminal
+ * failure, reconciling every uncertain write against durable row state.
+ */
+export async function settleInfraFailure(opts: SettleInfraFailureOpts): Promise<void> {
+  const { store, row, leasedBy, err, failedRunner, nowMs, harnessMode, role, logger } = opts;
+  const decision = decideInfraRetry(row.error, nowMs, err instanceof EngineFailedError ? err.retryAfterMs : undefined);
+  if (decision.action === "exhaust") {
+    const savedOutcome = await saveInfraFailureWithReconcile({
+      store,
+      row,
+      leasedBy,
+      result: terminalInfraFailureResult(err, decision.reason, harnessMode),
+      failedRunner,
+      role,
+      logger,
+    });
+    if (savedOutcome.status === "cancelled") {
+      await opts.onCancelled?.(row, savedOutcome.settled);
+      return;
+    }
+    let rowToPublish: ReviewJobRecord | undefined;
+    if (savedOutcome.status === "reconciled-saved") rowToPublish = savedOutcome.row;
+    else if (savedOutcome.status === "saved") {
+      const read = await readRowForFailurePublish({
+        store,
+        rowId: row.id,
+        jobKey: row.jobKey,
+        leasedBy,
+        failedRunner,
+        role,
+        logger,
+      });
+      if (read.status === "row") rowToPublish = read.row;
+      else if (read.status === "cancelled") {
+        await opts.onCancelled?.(row, read.settled);
+        return;
+      }
+    }
+    if (rowToPublish) await publishInfraFailureWithRecovery(opts, rowToPublish, "exhaust");
+    else await opts.onRecovery?.();
+    return;
+  }
+  const piAttempt = piInfraAttempt(err);
+  const outcome = await requeueInfraAfterFailure({
+    store,
+    row,
+    leasedBy,
+    backoffMs: decision.backoffMs,
+    marker: decision.marker,
+    count: decision.count,
+    now: new Date(nowMs),
+    failedRunner,
+    ...(piAttempt ? { stamp: { harnessMode: "pi", piAttempt } } : {}),
+    role,
+    logger,
+  });
+  if (outcome.status === "requeued") {
+    logger(`infra-retry ${row.jobKey} backoff=${decision.backoffMs} n=${decision.count}`);
+    await opts.onRecovery?.();
+  } else if (outcome.status === "reconciled-queued") {
+    await opts.onRecovery?.();
+  } else if (outcome.status === "saved-result") {
+    await publishInfraFailureWithRecovery(opts, outcome.row, "saved-result");
+  } else if (outcome.status === "cancelled") {
+    await opts.onCancelled?.(row, outcome.settled);
+  } else if (outcome.status === "failed" || outcome.status === "uncertain") {
+    await opts.onRecovery?.();
+  }
 }

@@ -6,19 +6,10 @@
  */
 
 import { recordJobCompleted } from "./control_metrics.ts";
-import { EngineFailedError } from "./engine.ts";
 import { resolveWorkerHeld } from "./exhausted_hold.ts";
 import { cancelIssueWork } from "./implement.ts";
-import { decideInfraRetry } from "./infra.ts";
-import {
-  piInfraAttempt,
-  readRowForFailurePublish,
-  requeueInfraAfterFailure,
-  saveInfraFailureWithReconcile,
-  terminalInfraFailureResult,
-} from "./infra_reconcile.ts";
+import { piInfraAttempt, settleInfraFailure } from "./infra_reconcile.ts";
 import { advancePiFollowUpFailureRound, piFollowUpFailureAdvanceOf } from "./pi_followup_failure.ts";
-import type { PiInfraRetryError } from "./pi_jobs.ts";
 import type { IssueApi } from "./ports.ts";
 import { hasPersistedResult, type ReviewJobRecord, type ReviewJobStore } from "./review_jobs.ts";
 import type { SkipLatchStore } from "./skip_latches.ts";
@@ -110,21 +101,25 @@ async function publishSavedWorkerFailure(opts: WorkerInfraSettleOpts, saved: Rev
   await abandonWorkerProvenance(store, saved.id, "worker failure without push");
 }
 
+async function publishSavedWithAdvance(opts: WorkerInfraSettleOpts, saved: ReviewJobRecord): Promise<void> {
+  const advance = piFollowUpFailureAdvanceOf(opts.err);
+  if (advance?.hasFeedbackWork && saved.issueNumber != null) {
+    await advancePiFollowUpFailureRound({
+      advance,
+      home: opts.config.home,
+      owner: saved.owner,
+      repo: saved.repo,
+      issueNumber: saved.issueNumber,
+      ...(opts.skipLatches ? { skipLatches: opts.skipLatches } : {}),
+    });
+  }
+  await publishSavedWorkerFailure(opts, saved);
+}
+
 async function publishOrExpireWorkerFailure(opts: WorkerInfraSettleOpts, saved: ReviewJobRecord): Promise<void> {
   const { store, row, leasedBy, failedRunner, logger } = opts;
   try {
-    const advance = piFollowUpFailureAdvanceOf(opts.err);
-    if (advance?.hasFeedbackWork && saved.issueNumber != null) {
-      await advancePiFollowUpFailureRound({
-        advance,
-        home: opts.config.home,
-        owner: saved.owner,
-        repo: saved.repo,
-        issueNumber: saved.issueNumber,
-        ...(opts.skipLatches ? { skipLatches: opts.skipLatches } : {}),
-      });
-    }
-    await publishSavedWorkerFailure(opts, saved);
+    await publishSavedWithAdvance(opts, saved);
   } catch (publishErr) {
     logger(`worker infra publish failed ${row.jobKey}: ${errorMessage(publishErr)}`);
     try {
@@ -141,119 +136,61 @@ async function settleCancelledWorkerFailure(opts: WorkerInfraSettleOpts, current
 }
 
 async function publishWorkerInfraExhaustRow(opts: WorkerInfraSettleOpts, saved: ReviewJobRecord): Promise<void> {
-  const { store, api, row, leasedBy, failedRunner, logger } = opts;
+  const { store, api, row, leasedBy, logger } = opts;
   const reason = saved.error ?? saved.resultReason ?? "Jumi failed: infra/spawn";
-  try {
-    const published = await store.markPublished(row.id, leasedBy, { state: "failed", reason });
-    if (published.cancelled) {
-      await settleCancelledWorker(opts, row, {
-        markCancelled: false,
-        settled: true,
-        provenanceReason: "infra retries exhausted without push",
-      });
-      return;
-    }
-    const { settleStrictSlotForWorkerRow } = await import("./strict_refresh_terminal.ts");
-    await settleStrictSlotForWorkerRow({ slots: store.strictSlots, row, status: "failed", reason, log: logger });
-    if (row.kind === "follow-up" && row.issueNumber != null) {
-      await resolveWorkerHeld(
-        api,
-        store,
-        row.owner,
-        row.repo,
-        row.issueNumber,
-        row.headSha,
-        "skipped",
-        "job failed",
-        row.prNumber
-      );
-    }
-    recordJobCompleted(row.kind, "failed");
-    logger(`infra-published ${row.jobKey} failed: ${reason}`);
-    await abandonWorkerProvenance(store, row.id, "infra retries exhausted without push");
-  } catch (publishErr) {
-    logger(`worker infra publish failed ${row.jobKey}: ${errorMessage(publishErr)}`);
-    try {
-      await store.expireLease(row.id, leasedBy, new Date(), failedRunner);
-    } catch (expireErr) {
-      logger(`worker expire failed ${row.jobKey}: ${errorMessage(expireErr)}`);
-    }
-    await rependWorkerProvenance(store, row.id);
+  const published = await store.markPublished(row.id, leasedBy, { state: "failed", reason });
+  if (published.cancelled) {
+    await settleCancelledWorker(opts, row, {
+      markCancelled: false,
+      settled: true,
+      provenanceReason: "infra retries exhausted without push",
+    });
+    return;
   }
+  const { settleStrictSlotForWorkerRow } = await import("./strict_refresh_terminal.ts");
+  await settleStrictSlotForWorkerRow({ slots: store.strictSlots, row, status: "failed", reason, log: logger });
+  if (row.kind === "follow-up" && row.issueNumber != null) {
+    await resolveWorkerHeld(
+      api,
+      store,
+      row.owner,
+      row.repo,
+      row.issueNumber,
+      row.headSha,
+      "skipped",
+      "job failed",
+      row.prNumber
+    );
+  }
+  recordJobCompleted(row.kind, "failed");
+  logger(`infra-published ${row.jobKey} failed: ${reason}`);
+  await abandonWorkerProvenance(store, row.id, "infra retries exhausted without push");
 }
 
 export async function settleWorkerInfraFailure(opts: WorkerInfraSettleOpts): Promise<void> {
-  const { store, row, leasedBy, err, failedRunner, nowMs, logger } = opts;
-  const decision = decideInfraRetry(row.error, nowMs, err instanceof EngineFailedError ? err.retryAfterMs : undefined);
-  if (decision.action === "exhaust") {
-    const savedOutcome = await saveInfraFailureWithReconcile({
-      store,
-      row,
-      leasedBy,
-      result: terminalInfraFailureResult(err, decision.reason, opts.config.harnessMode ?? "legacy"),
-      failedRunner,
-      role: "worker",
-      logger,
-    });
-    if (savedOutcome.status === "cancelled") {
-      await settleCancelledWorker(opts, row, { markCancelled: false, settled: savedOutcome.settled });
-      return;
-    }
-    let rowToPublish: ReviewJobRecord | undefined;
-    if (savedOutcome.status === "reconciled-saved") rowToPublish = savedOutcome.row;
-    else if (savedOutcome.status === "saved") {
-      const read = await readRowForFailurePublish({
-        store,
-        rowId: row.id,
-        jobKey: row.jobKey,
-        leasedBy,
-        failedRunner,
-        role: "worker",
-        logger,
-      });
-      if (read.status === "row") rowToPublish = read.row;
-      else if (read.status === "cancelled") {
-        await settleCancelledWorker(opts, row, { markCancelled: false, settled: read.settled });
-        return;
-      }
-    }
-    if (rowToPublish) {
-      // A Pi exhaustion uses normal failure publication (sticky comment and
-      // hold rules); legacy infra exhaustion keeps its original settle.
-      if (piInfraAttempt(err) || rowToPublish.harnessMode === "pi") {
-        await publishOrExpireWorkerFailure(opts, rowToPublish);
-      } else {
-        await publishWorkerInfraExhaustRow(opts, rowToPublish);
-      }
-    } else await rependWorkerProvenance(store, row.id);
-    return;
-  }
-  const piAttempt = (err as Partial<Pick<PiInfraRetryError, "piAttempt">>).piAttempt;
-  const outcome = await requeueInfraAfterFailure({
+  const { store, row, err, logger } = opts;
+  await settleInfraFailure({
     store,
     row,
-    leasedBy,
-    backoffMs: decision.backoffMs,
-    marker: decision.marker,
-    count: decision.count,
-    now: new Date(nowMs),
-    failedRunner,
-    ...(piAttempt ? { stamp: { harnessMode: "pi", piAttempt } } : {}),
+    leasedBy: opts.leasedBy,
+    err,
+    failedRunner: opts.failedRunner,
+    nowMs: opts.nowMs,
+    harnessMode: opts.config.harnessMode ?? "legacy",
     role: "worker",
     logger,
+    publish: async (saved, origin) => {
+      // A Pi exhaustion uses normal failure publication (sticky comment and
+      // hold rules); legacy infra exhaustion keeps its original settle.
+      if (origin === "saved-result" || piInfraAttempt(err) || saved.harnessMode === "pi") {
+        await publishSavedWithAdvance(opts, saved);
+      } else {
+        await publishWorkerInfraExhaustRow(opts, saved);
+      }
+    },
+    onCancelled: (current, settled) => settleCancelledWorker(opts, current, { markCancelled: false, settled }),
+    onRecovery: () => rependWorkerProvenance(store, row.id),
   });
-  if (outcome.status === "requeued") {
-    logger(`infra-retry ${row.jobKey} backoff=${decision.backoffMs} n=${decision.count}`);
-    await rependWorkerProvenance(store, row.id);
-  } else if (outcome.status === "reconciled-queued") {
-    await rependWorkerProvenance(store, row.id);
-  } else if (outcome.status === "saved-result") {
-    await publishOrExpireWorkerFailure(opts, outcome.row);
-  } else if (outcome.status === "cancelled") {
-    await settleCancelledWorker(opts, row, { markCancelled: false, settled: outcome.settled });
-  } else if (outcome.status === "failed" || outcome.status === "uncertain") {
-    await rependWorkerProvenance(store, row.id);
-  }
 }
 
 /** Generic failure path: publish a saved failure without rerunning inference, else expire as before. */

@@ -10,7 +10,7 @@
  * canonical round-cap latch through the worker's `skipped` settlement.
  */
 import { recordCiHandled } from "./ci.ts";
-import { assessAnswerRoundReview, type FollowUpItems } from "./followup.ts";
+import { assessAnswerRoundReview, type FollowUpFailureAdvanceIdentity, type FollowUpItems } from "./followup.ts";
 import { loginInList } from "./followup_webhook.ts";
 import { senderCanSteer } from "./permissions.ts";
 import { decidePiFollowUpGate } from "./pi_followup_gate.ts";
@@ -416,25 +416,36 @@ export async function advancePiFollowUpRoundForFailure(opts: {
   prNumber: number;
   liveHeadSha: string;
   snapshot?: PrSnapshot;
+  failureIdentity?: FollowUpFailureAdvanceIdentity;
   skipLatches?: import("./skip_latches.ts").SkipLatchStore | undefined;
 }): Promise<void> {
   const { readFollowUpLatch } = await import("./followup.ts");
   const { skipLatchesFor } = await import("./skip_latches.ts");
-  const { preservedFollowUpExtras, buildAttemptLatchPayload } = await import("./followup_latch.ts");
-  void preservedFollowUpExtras;
+  const { buildAttemptLatchPayload } = await import("./followup_latch.ts");
   const store = opts.skipLatches ?? skipLatchesFor({ home: opts.home });
   const key = { owner: opts.owner, repo: opts.repo, issueNumber: opts.issueNumber };
   const current = await readFollowUpLatch(store, key);
+  const identity = opts.failureIdentity;
+  if (
+    identity &&
+    current.failureAdvance?.marker === identity.marker &&
+    current.failureAdvance.jobId === identity.jobId
+  ) {
+    return;
+  }
   await store.put(key, {
-    followup: buildAttemptLatchPayload(current, {
-      prNumber: opts.prNumber,
-      headSha: opts.liveHeadSha,
-      handledCommentIds: [...current.handledCommentIds],
-      handledReviewIds: [...current.handledReviewIds],
-      handledReviewFindings: [...current.handledReviewFindings],
-      hasFeedback: true,
-      updatedAt: new Date().toISOString(),
-      prClosing: current.prClosing,
-    }),
+    followup: {
+      ...buildAttemptLatchPayload(current, {
+        prNumber: opts.prNumber,
+        headSha: opts.liveHeadSha,
+        handledCommentIds: [...current.handledCommentIds],
+        handledReviewIds: [...current.handledReviewIds],
+        handledReviewFindings: [...current.handledReviewFindings],
+        hasFeedback: true,
+        updatedAt: new Date().toISOString(),
+        prClosing: current.prClosing,
+      }),
+      ...(identity ? { failureAdvance: identity } : {}),
+    },
   });
 }
