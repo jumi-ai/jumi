@@ -708,6 +708,63 @@ describe("github pi first-pr resume after push", () => {
     });
   });
 
+  test("label cancel and relabel after a stopped push honors the stop: no second model run, record intact", async () => {
+    const state = defaultState({ getIssueFailuresAfterPush: 1 });
+    await withHarness(state, async (h) => {
+      await h.tick();
+      const pushedSha = h.bareSha(BRANCH)!;
+      expect(pushedSha).toBeTruthy();
+      expect(h.modelCalls()).toBe(1);
+      // The label is removed before publication resumes: the verified push
+      // stops visibly and the record goes terminally `stopped`.
+      state.issueLabels = [];
+      h.releaseRow();
+      await h.tick();
+      const stoppedRow = await h.row();
+      expect(stoppedRow?.state).toBe("skipped");
+      expect(stoppedRow?.resultReason ?? "").toContain("pickup label");
+      const before = await h.store.firstPrPublications.get(firstPrKey);
+      expect(before?.record?.phase).toBe("stopped");
+      expect(before?.record?.verifiedSha).toBe(pushedSha);
+      const generationBefore = before?.record?.generation ?? -1;
+      const jobIdBefore = before?.record?.jobId;
+
+      // The label is re-added: the router cancel path clears the skip latch
+      // (bumping its generation) and the re-label enqueues a newer-
+      // generation implement job. That job must honor the terminal stop
+      // instead of rerunning the model and overwriting the record.
+      state.issueLabels = ["jumi"];
+      await h.store.clearIssueSkipLatch("kirmanak", "demo", 12);
+      await h.store.cancelQueuedForIssue("kirmanak", "demo", 12);
+      await h.store.enqueueIssue(makeIssueJob({ delivery: "delivery-relabelled-stopped" }));
+      h.releaseRow();
+      for (let i = 0; i < 3; i += 1) {
+        await h.tick();
+        h.releaseRow();
+      }
+      expect(h.modelCalls()).toBe(1);
+      expect(h.checkoutCalls()).toBe(1);
+      expect(h.createCalls).toHaveLength(0);
+      expect(h.scheduleCalls).toHaveLength(0);
+      expect(h.bareSha(BRANCH)).toBe(pushedSha);
+      const relabelled = h.store.rows.find((row) => row.id !== stoppedRow?.id);
+      expect(relabelled?.state).toBe("skipped");
+      expect(relabelled?.resultReason ?? "").toContain("pickup label");
+      const after = await h.store.firstPrPublications.get(firstPrKey);
+      expect(after?.record?.phase).toBe("stopped");
+      expect(after?.record?.generation).toBe(generationBefore);
+      expect(after?.record?.jobId).toBe(jobIdBefore);
+      expect(after?.record?.verifiedSha).toBe(pushedSha);
+      expect(after?.record?.branch).toBe(before?.record?.branch);
+      expect(after?.record?.base).toBe(before?.record?.base);
+      expect(after?.record?.title).toBe(before?.record?.title);
+      expect(after?.record?.taskFingerprint).toBe(before?.record?.taskFingerprint);
+      expect(after?.record?.verifyNote).toBe(before?.record?.verifyNote);
+      expect(after?.record?.stamp).toEqual(before?.record?.stamp);
+      expect(after?.record?.contributors).toEqual(before?.record?.contributors);
+    });
+  });
+
   test("lost push acknowledgement is proved by the exact branch sha and continues in the same attempt", async () => {
     const state = defaultState({ gitShimLostAck: true });
     await withHarness(state, async (h) => {
@@ -1262,6 +1319,80 @@ describe("pi first-pr resume unit gates", () => {
     expect(await store.create(firstPrKey, pushedRecord({ generation: 4, jobId: 222 }))).toBe(false);
   });
 
+  test("newer generation honors a stopped record for the same task without rerunning", async () => {
+    const store = new MemoryPiFirstPrPublicationStore();
+    const provenance = new MemoryProvenanceStore();
+    const mutable = { createCalls: 0, scheduleCalls: 0 };
+    const saves: unknown[] = [];
+    const original = pushedRecord({
+      phase: "stopped",
+      stopReason: "pi first-pr publication phase=pushed ref=stopped: issue no longer carries pickup label jumi",
+      verifyNote: "verification passed: tests green",
+    });
+    await store.create(firstPrKey, original);
+    const result = await resumePiFirstPrPublication(
+      unitCtx({ store, provenance, api: unitApi(mutable), saves, generation: 4 })
+    );
+    // A non-undefined skip decides the outcome: no fresh model run, so the
+    // competing-branch path can never overwrite the verified record.
+    expect(result?.status).toBe("skipped");
+    expect(result?.status === "skipped" ? result.reason : "").toBe(original.stopReason!);
+    expect(mutable.createCalls).toBe(0);
+    expect(saves).toHaveLength(1);
+    expect(saves[0]).toMatchObject({ kind: "skip", piAttempt: original.stamp });
+    const row = await store.get(firstPrKey);
+    expect(row?.record?.phase).toBe("stopped");
+    expect(row?.record?.generation).toBe(3);
+    expect(row?.record?.jobId).toBe(999);
+    expect(row?.record?.verifiedSha).toBe(SHA_A);
+    expect(row?.record?.verifyNote).toBe(original.verifyNote);
+    expect(row?.record?.contributors).toEqual(original.contributors);
+    expect(row?.record?.publisher).toEqual(original.publisher);
+  });
+
+  test("older generation gets the stale skip for a stopped record, untouched", async () => {
+    const store = new MemoryPiFirstPrPublicationStore();
+    const provenance = new MemoryProvenanceStore();
+    const mutable = { createCalls: 0, scheduleCalls: 0 };
+    const saves: unknown[] = [];
+    await store.create(firstPrKey, pushedRecord({ phase: "stopped", stopReason: "stopped earlier" }));
+    const result = await resumePiFirstPrPublication(
+      unitCtx({ store, provenance, api: unitApi(mutable), saves, generation: 2 })
+    );
+    expect(result?.status).toBe("skipped");
+    expect(JSON.stringify(result)).toContain("generation changed");
+    expect(mutable.createCalls).toBe(0);
+    const row = await store.get(firstPrKey);
+    expect(row?.record?.phase).toBe("stopped");
+    expect(row?.record?.generation).toBe(3);
+    expect(row?.record?.jobId).toBe(999);
+    expect(row?.record?.verifiedSha).toBe(SHA_A);
+  });
+
+  test("stopped record with a changed task falls through to a fresh implementation", async () => {
+    const store = new MemoryPiFirstPrPublicationStore();
+    const provenance = new MemoryProvenanceStore();
+    const mutable = { createCalls: 0, scheduleCalls: 0 };
+    const saves: unknown[] = [];
+    await store.create(firstPrKey, pushedRecord({ phase: "stopped", stopReason: "stopped earlier" }));
+    const result = await resumePiFirstPrPublication(
+      unitCtx({
+        store,
+        provenance,
+        api: unitApi(mutable),
+        saves,
+        generation: 4,
+        body: "Please implement something else.",
+      })
+    );
+    expect(result).toBeUndefined();
+    expect(mutable.createCalls).toBe(0);
+    expect(saves).toEqual([]);
+    const row = await store.get(firstPrKey);
+    expect(row?.record?.phase).toBe("stopped");
+    expect(row?.record?.verifiedSha).toBe(SHA_A);
+  });
+
   test("same-generation task change stops the record so a later delivery can replace it", async () => {
     const store = new MemoryPiFirstPrPublicationStore();
     const provenance = new MemoryProvenanceStore();
@@ -1562,6 +1693,82 @@ describe("pi first-pr resume unit gates", () => {
         publisher: { type: PI_GO_PROVIDER_ID, model: PI_GO_MODEL_ID },
       })
     ).rejects.toThrow(/could not be cleared/);
+    expect((await store.get(firstPrKey))?.record?.phase).toBe("push-attempted");
+  });
+
+  test("definite push rejection clears even when the branch proof read fails", async () => {
+    for (const proofError of [
+      () => new Error("GitHub API GET /repos/kirmanak/demo/branches/x → 500: boom"),
+      () => rateLimitError(),
+    ]) {
+      const store = new MemoryPiFirstPrPublicationStore();
+      const provenance = new MemoryProvenanceStore();
+      const mutable = { createCalls: 0, scheduleCalls: 0 };
+      const api = unitApi(mutable) as unknown as Record<string, unknown>;
+      let branchReads = 0;
+      api["getBranchHeadSha"] = async () => {
+        branchReads += 1;
+        if (branchReads === 1) {
+          throw new Error("GitHub API GET /repos/kirmanak/demo/branches/x → 404: Not Found");
+        }
+        throw proofError();
+      };
+      const ctx = unitCtx({ store, provenance, api: api as never, saves: [] });
+      await expect(
+        publishPiFirstPrAfterCommit({
+          ...ctx,
+          runGit: async (args: string[]) => {
+            if (args[0] === "rev-parse") return SHA_A;
+            if (args[0] === "push") throw new Error("! [rejected] branch -> branch (non-fast-forward)");
+            return "";
+          },
+          workdir: "/unused",
+          branch: BRANCH,
+          description: "fix the app",
+          remaining: null,
+          stamp: pushedRecord().stamp,
+          contributors: [{ type: PI_GO_PROVIDER_ID, model: PI_GO_MODEL_ID }],
+          publisher: { type: PI_GO_PROVIDER_ID, model: PI_GO_MODEL_ID },
+        })
+      ).rejects.toThrow(/non-fast-forward/);
+      // The definite rejection clears the record despite the failed proof
+      // read, so the next attempt retries normally instead of stopping on
+      // a `push-attempted` row whose branch is missing.
+      expect(await store.get(firstPrKey)).toBeUndefined();
+      expect(await resumePiFirstPrPublication(ctx)).toBeUndefined();
+    }
+  });
+
+  test("uncertain push with a failing proof read stays push-attempted for proof", async () => {
+    const store = new MemoryPiFirstPrPublicationStore();
+    const provenance = new MemoryProvenanceStore();
+    const mutable = { createCalls: 0, scheduleCalls: 0 };
+    const api = unitApi(mutable) as unknown as Record<string, unknown>;
+    let branchReads = 0;
+    api["getBranchHeadSha"] = async () => {
+      branchReads += 1;
+      if (branchReads === 1) {
+        throw new Error("GitHub API GET /repos/kirmanak/demo/branches/x → 404: Not Found");
+      }
+      throw new Error("GitHub API GET /repos/kirmanak/demo/branches/x → 500: boom");
+    };
+    await expect(
+      publishPiFirstPrAfterCommit({
+        ...unitCtx({ store, provenance, api: api as never, saves: [] }),
+        runGit: async (args: string[]) => {
+          if (args[0] === "rev-parse") return SHA_A;
+          if (args[0] === "push") throw new Error("connection reset while pushing");
+          return "";
+        },
+        workdir: "/unused",
+        branch: BRANCH,
+        description: "fix the app",
+        remaining: null,
+        stamp: pushedRecord().stamp,
+        contributors: [{ type: PI_GO_PROVIDER_ID, model: PI_GO_MODEL_ID }],
+        publisher: { type: PI_GO_PROVIDER_ID, model: PI_GO_MODEL_ID },
+      })
+    ).rejects.toThrow(/recheck inconclusive/);
     expect((await store.get(firstPrKey))?.record?.phase).toBe("push-attempted");
   });
 

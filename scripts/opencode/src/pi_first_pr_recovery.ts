@@ -883,7 +883,14 @@ export async function resumePiFirstPrPublication(ctx: PiFirstPrContext): Promise
       title: ctx.title,
       body: ctx.body,
     }) === record.taskFingerprint;
-  if (record.phase === "stopped" && (!generationMatches || !taskMatches)) return undefined;
+  // Only a changed task lets a stopped row fall through to a fresh
+  // implementation (a later delivery may then replace the stopped row).
+  // A generation mismatch alone never abandons it: a newer generation
+  // would rerun the model after a confirmed push and its competing-branch
+  // `create` would overwrite the verified record, while a strictly older
+  // generation must get the stale-publication skip below with the record
+  // untouched. For a matching task the generation rules below decide.
+  if (record.phase === "stopped" && !taskMatches) return undefined;
   // A strictly newer generation (the pickup label was removed and re-added:
   // `cancel` cleared the latch, bumping its generation, and the re-label
   // enqueued this job) must not abandon an active record. Once the push is
@@ -898,6 +905,12 @@ export async function resumePiFirstPrPublication(ctx: PiFirstPrContext): Promise
     await requireLease(ctx, row);
     if (!taskMatches) {
       return stop(ctx, row, "issue task changed since the verified push; refusing publication");
+    }
+    if (record.phase === "stopped") {
+      // Terminal stop for the same task: `adopt` refuses stopped rows by
+      // design, so honor the stop instead of abandoning the verified
+      // record to a fresh model run. The record stays untouched.
+      return stoppedResult(ctx, row);
     }
     row = await adoptRecordForNewerGeneration(ctx, row);
     record = row.record!;
@@ -1148,26 +1161,34 @@ export async function publishPiFirstPrAfterCommit(args: PiFirstPrAfterCommitArgs
     try {
       await args.runGit(["push", "origin", args.branch], args.workdir);
     } catch (pushErr) {
+      // Proven pre-push rejection: clear the record and keep normal retry.
+      // A failed clear is reread and retried once; if the record still
+      // stands, throw the bounded infra error instead of swallowing it and
+      // stranding a permanent stop on the next try. Evaluated independently
+      // of the branch proof read below (and when that read fails): a
+      // definite rejection proves this attempt did not land, so a failed
+      // or rate-limited proof read must not leave a `push-attempted` row
+      // that the next attempt would stop for a missing branch. When the
+      // proof read succeeds and shows this exact SHA, the push is proved
+      // despite the error and publication continues below.
+      const clearDefiniteRejection = async (): Promise<never> => {
+        const remaining = await tryClearPhases(ctx, attempted, ["push-attempted"]);
+        if (!remaining) throw pushErr;
+        throw infraError(
+          ctx,
+          attempted,
+          `definite push rejection but the durable record could not be cleared; reread shows phase=${remaining.record?.phase ?? "corrupt"}, retrying publication`
+        );
+      };
       let proof: BranchHeadRead;
       try {
         proof = await readBranchHead(ctx, args.branch);
       } catch (proofErr) {
+        if (isDefinitePushRejection(pushErr)) await clearDefiniteRejection();
         return inconclusive(ctx, attemptedRow, proofErr);
       }
       if (!(proof.present && proof.sha === verifiedSha)) {
-        if (isDefinitePushRejection(pushErr)) {
-          // Proven pre-push rejection: clear the record and keep normal
-          // retry. A failed clear is reread and retried once; if the
-          // record still stands, throw the bounded infra error instead of
-          // swallowing it and stranding a permanent stop on the next try.
-          const remaining = await tryClearPhases(ctx, attempted, ["push-attempted"]);
-          if (!remaining) throw pushErr;
-          throw infraError(
-            ctx,
-            attempted,
-            `definite push rejection but the durable record could not be cleared; reread shows phase=${remaining.record?.phase ?? "corrupt"}, retrying publication`
-          );
-        }
+        if (isDefinitePushRejection(pushErr)) await clearDefiniteRejection();
         throw infraError(
           ctx,
           attempted,
