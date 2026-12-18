@@ -120,6 +120,13 @@
       "listOpenPulls": 1
     }
   },
+  "latched_skip_notice.test.ts::27": {
+    "name": "processWorkerTick",
+    "reads": {
+      "getRepo": 1,
+      "listOpenPulls": 1
+    }
+  },
   "latched_skip_notice.test.ts::3": {
     "name": "processWorkerTick",
     "reads": {
