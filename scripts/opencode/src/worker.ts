@@ -75,6 +75,7 @@ import type { HoldStatusPort } from "./suggestion_hold.ts";
 import type { IssueJob } from "./types.ts";
 import { errorMessage } from "./util/error.ts";
 import type { WorkerConfig } from "./worker_config.ts";
+import { publishWorkerFailureRow } from "./worker_failure_publish.ts";
 import { settleWorkerGenericFailure, settleWorkerInfraFailure } from "./worker_infra_settle.ts";
 import { decodeWorkerJobIntent, settleInvalidWorkerJobIntent } from "./worker_intent.ts";
 import {
@@ -606,57 +607,17 @@ export async function reclaimExpiredWorkerJobs(
   }
   for (const row of publish) {
     try {
-      if (row.leasedBy == null) throw new Error(`cannot mark published for job ${row.id}`);
-      // Max-attempts rows previously got `markPublished` with no forge comment,
-      // leaving the sticky at "Jumi is implementing this issue". Publish the
-      // failure when the forge is available so the router-only path and the
-      // long-running worker path behave the same.
-      if (opts?.api && row.issueNumber != null) {
-        const reason = row.error ?? row.resultReason ?? "Jumi failed: max attempts exceeded";
-        await upsertWorkerComment(opts.api, row.owner, row.repo, row.issueNumber, opts.botUsername ?? "jumi", reason);
-        const published = await store.markPublished(row.id, row.leasedBy, { state: "failed", reason });
-        if (published.cancelled) {
-          await upsertWorkerComment(
-            opts.api,
-            row.owner,
-            row.repo,
-            row.issueNumber,
-            opts.botUsername ?? "jumi",
-            "stopped"
-          );
-          logger(`reclaim-cancelled ${row.jobKey}`);
-        } else {
-          if (row.kind === "follow-up" && row.issueNumber != null && opts?.api && "createCommitStatus" in opts.api) {
-            await resolveWorkerHeld(
-              opts.api,
-              store,
-              row.owner,
-              row.repo,
-              row.issueNumber,
-              row.headSha,
-              "skipped",
-              "job failed",
-              row.prNumber
-            );
-          }
-          logger(`reclaim-published ${row.jobKey} failed${row.error ? `: ${row.error}` : ""}`);
-          const { settleStrictSlotForWorkerRow } = await import("./strict_refresh_terminal.ts");
-          await settleStrictSlotForWorkerRow({ slots: store.strictSlots, row, status: "failed", reason, log: logger });
-        }
-        await abandonWorkerProvenance(store, row.id, "reclaim max attempts without push");
-      } else {
-        const published = await store.markPublished(row.id, row.leasedBy, {
-          state: "failed",
-          reason: row.error ?? row.resultReason ?? undefined,
-        });
-        if (published.cancelled) logger(`reclaim-cancelled ${row.jobKey}`);
-        else {
-          const { settleStrictSlotForWorkerRow } = await import("./strict_refresh_terminal.ts");
-          await settleStrictSlotForWorkerRow({ slots: store.strictSlots, row, status: "failed", log: logger });
-          logger(`reclaim-published ${row.jobKey} failed${row.error ? `: ${row.error}` : ""}`);
-        }
-        await abandonWorkerProvenance(store, row.id, "reclaim max attempts without push");
-      }
+      const result = await publishWorkerFailureRow(
+        store,
+        opts?.api,
+        { botUsername: opts?.botUsername ?? "jumi" },
+        row,
+        logger
+      );
+      if (result.cancelled) logger(`reclaim-cancelled ${row.jobKey}`);
+      else if (result.skipped) logger(`reclaim-published ${row.jobKey} skipped: ${result.reason}`);
+      else logger(`reclaim-published ${row.jobKey} failed${row.error ? `: ${row.error}` : ""}`);
+      await abandonWorkerProvenance(store, row.id, "reclaim max attempts without push");
     } catch (err) {
       logger(`reclaim-publish failed ${row.jobKey}: ${errorMessage(err)}`);
       try {
@@ -980,6 +941,16 @@ export async function processWorkerTick(
     if (extras.breaker) extras.breaker.recordModelReached();
     else return store.recordRoleSuccess("worker");
   };
+  const workerSkipLatches = fencedSkipLatchesForWorkerJob({
+    skipLatches: store.skipLatches,
+    jobId: rowId,
+    leasedBy,
+    generation: payloadGenerationOf(row.payload),
+    abort,
+    record: (failure) => {
+      if (!latchFenceFailure) latchFenceFailure = failure;
+    },
+  });
 
   try {
     let job: IssueJob;
@@ -1078,16 +1049,7 @@ export async function processWorkerTick(
       home: effectiveConfig.home,
       // Runner-local: runners see the fenced wrapper; operator kick/cancel
       // and settleObservedCancel keep the original unfenced store.
-      skipLatches: fencedSkipLatchesForWorkerJob({
-        skipLatches: store.skipLatches,
-        jobId: rowId,
-        leasedBy,
-        generation: payloadGenerationOf(row.payload),
-        abort,
-        record: (failure) => {
-          if (!latchFenceFailure) latchFenceFailure = failure;
-        },
-      }),
+      skipLatches: workerSkipLatches,
       ledger: store,
       handoffs: store.handoffs,
       sits: store.sits,
@@ -1756,6 +1718,7 @@ export async function processWorkerTick(
         failedRunner,
         nowMs: extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now(),
         logger,
+        skipLatches: workerSkipLatches,
       });
       return "processed";
     }
@@ -1771,6 +1734,7 @@ export async function processWorkerTick(
       failedRunner: failedRunnerNameForWorkerRetry(config, err),
       nowMs: extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now(),
       logger,
+      skipLatches: workerSkipLatches,
     });
     return "processed";
   } finally {

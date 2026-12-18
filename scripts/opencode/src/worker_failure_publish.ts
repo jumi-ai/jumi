@@ -25,7 +25,7 @@ type WorkerFailureApi = Parameters<typeof upsertWorkerComment>[0] &
  */
 export async function publishWorkerFailureRow(
   store: ReviewJobStore,
-  api: WorkerFailureApi,
+  api: WorkerFailureApi | undefined,
   config: { botUsername: string },
   row: ReviewJobRecord,
   logger: (message: string) => void
@@ -37,11 +37,15 @@ export async function publishWorkerFailureRow(
   }
   const reason = row.error ?? row.resultReason ?? "Jumi failed: max attempts exceeded";
   if (row.issueNumber != null) {
-    await upsertWorkerComment(api, row.owner, row.repo, row.issueNumber, config.botUsername, reason);
+    if (api) {
+      await upsertWorkerComment(api, row.owner, row.repo, row.issueNumber, config.botUsername, reason);
+    } else {
+      logger(`reclaim-publish ${row.jobKey} has no forge api; marking failed without a forge comment`);
+    }
   } else {
     logger(`reclaim-publish ${row.jobKey} has no issue number; marking failed without a forge comment`);
   }
-  if (row.kind === "follow-up" && row.issueNumber != null) {
+  if (api && row.kind === "follow-up" && row.issueNumber != null) {
     const cancelled = await store.isCancelRequested(row.id).catch(() => false);
     if (!cancelled) {
       await resolveExhaustedFollowUpHoldOrThrow({
@@ -55,7 +59,7 @@ export async function publishWorkerFailureRow(
     }
   }
   const published = await store.markPublished(row.id, token, { state: "failed", reason });
-  if (published.cancelled && row.issueNumber != null) {
+  if (published.cancelled && row.issueNumber != null && api) {
     await upsertWorkerComment(api, row.owner, row.repo, row.issueNumber, config.botUsername, "stopped");
   }
   if (!published.cancelled) {

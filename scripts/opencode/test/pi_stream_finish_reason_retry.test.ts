@@ -3,6 +3,7 @@ import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createAssistantMessageEventStream, createProvider } from "@earendil-works/pi-ai";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
+import { readFollowUpLatch } from "../src/followup.ts";
 import { makeIssueApi, makeReviewApi } from "../src/forge_fake.ts";
 import { encodeInfraMarker, INFRA_BUDGET_MS } from "../src/infra.ts";
 import { piSessionToAdapterResult } from "../src/pi_jobs.ts";
@@ -108,10 +109,49 @@ function git(cwd: string, args: string[], env?: Record<string, string>): void {
   if (proc.exitCode !== 0) throw new Error(`git ${args.join(" ")} failed: ${String(proc.stderr)}`);
 }
 
-function gitOut(cwd: string, args: string[]): string {
-  const proc = Bun.spawnSync(["git", ...args], { cwd, stdout: "pipe", stderr: "pipe" });
+function gitOut(cwd: string, args: string[], env?: Record<string, string>): string {
+  const proc = Bun.spawnSync(["git", ...args], {
+    cwd,
+    stdout: "pipe",
+    stderr: "pipe",
+    ...(env ? { env } : {}),
+  });
   if (proc.exitCode !== 0) throw new Error(`git ${args.join(" ")} failed: ${String(proc.stderr)}`);
   return String(proc.stdout).trim();
+}
+
+function conflictGitEnv(): Record<string, string> {
+  return {
+    PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+    HOME: process.env.HOME ?? "/tmp",
+    ...(process.env.LANG !== undefined ? { LANG: process.env.LANG } : {}),
+    ...(process.env.LC_ALL !== undefined ? { LC_ALL: process.env.LC_ALL } : {}),
+    ...(process.env.TZ !== undefined ? { TZ: process.env.TZ } : {}),
+    ...(process.env.TMPDIR !== undefined ? { TMPDIR: process.env.TMPDIR } : {}),
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_TERMINAL_PROMPT: "0",
+    GIT_OPTIONAL_LOCKS: "0",
+    GIT_ALLOW_PROTOCOL: "file",
+  };
+}
+
+async function seedConflictBare(bare: string, seed: string): Promise<void> {
+  const env = conflictGitEnv();
+  git(process.cwd(), ["init", "-q", seed], env);
+  git(seed, ["config", "user.email", "test@example.com"], env);
+  git(seed, ["config", "user.name", "test"], env);
+  await writeFile(join(seed, "app.txt"), "common\n");
+  git(seed, ["add", "-A"], env);
+  git(seed, ["commit", "-qm", "init"], env);
+  git(seed, ["branch", "-M", "main"], env);
+  const base = gitOut(seed, ["rev-parse", "HEAD"], env);
+  await writeFile(join(seed, "app.txt"), "main version\n");
+  git(seed, ["commit", "-qam", "main change"], env);
+  git(seed, ["checkout", "-qb", "feature", base], env);
+  await writeFile(join(seed, "app.txt"), "feature version\n");
+  git(seed, ["commit", "-qam", "feature change"], env);
+  git(process.cwd(), ["clone", "-q", "--bare", seed, bare], env);
 }
 
 async function seedBare(bare: string, seed: string): Promise<void> {
@@ -1282,6 +1322,233 @@ describe("pi 2xx finish_reason stream stop", () => {
         }
         expect(sessions).toBe(1);
       });
+    }
+  });
+
+  test("two-route conflict job replays the conflicted merge before route B", async () => {
+    restoreEnv = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
+    await withTempDirs(
+      ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
+      async (home, work, bare, seed) => {
+        await seedConflictBare(bare!, seed!);
+        const env = conflictGitEnv();
+        const store = new MemoryReviewJobStore();
+        await store.enqueueIssue(makeIssueJob({ mode: "conflict", prNumber: 19, headSha: "abc123" }));
+        const api = workerFollowUpApi();
+        const config = makeWorkerConfig({ workdir: work!, home: home!, harnessMode: "pi" });
+        const seen: string[] = [];
+        const beforeRouteB: string[] = [];
+        let workerWorkdir = "";
+        const tick = await processWorkerTick(
+          store,
+          config,
+          api as unknown as IssueApi,
+          "worker-1",
+          {
+            piDeployment: twoRouteDeployment(),
+            piSeams: {
+              sandboxAvailable: true,
+              prepareCheckout: async (workdir) => {
+                workerWorkdir = workdir;
+                await rm(workdir, { recursive: true, force: true });
+                git(process.cwd(), ["clone", "-q", bare!, workdir], env);
+                git(workdir, ["checkout", "-qB", "feature", "origin/feature"], env);
+                return { branch: "feature", env, cleanup: async () => undefined };
+              },
+              sessionDepsFor: async (route) => {
+                seen.push(route.name);
+                if (route.name === "route-b") {
+                  beforeRouteB.push(await readFile(join(workerWorkdir, "app.txt"), "utf8"));
+                }
+                if (route.name === "route-a") {
+                  return makeLoopback([
+                    { tool: "write", args: { path: "route-a-partial.txt", content: "ROUTE_A_PARTIAL\n" } },
+                    { providerError: { status: 200, errorMessage: EXACT } },
+                  ]);
+                }
+                return makeLoopback([
+                  { tool: "write", args: { path: "app.txt", content: "resolved by route b\n" } },
+                  { tool: "jumi_set_pr_body", args: { markdown: "conflict resolved by route b" } },
+                  { tool: "jumi_set_handoff", args: { notes: "conflict resolved" } },
+                ]);
+              },
+            },
+          },
+          () => undefined
+        );
+        expect(tick).toBe("processed");
+        expect(seen).toEqual(["route-a", "route-b"]);
+        expect(beforeRouteB[0]).toContain("<<<<<<<");
+        expect(beforeRouteB[0]).toContain("main version");
+        const row = await store.get(1);
+        expect(row?.state).toBe("succeeded");
+        expect(gitOut(bare!, ["show", "feature:app.txt"], env)).toContain("resolved by route b");
+        expect(gitOut(bare!, ["rev-list", "--parents", "-n", "1", "feature"], env).split(" ")).toHaveLength(3);
+        expect(
+          Bun.spawnSync(["git", "cat-file", "-e", "feature:route-a-partial.txt"], { cwd: bare!, stdout: "pipe" })
+            .exitCode
+        ).not.toBe(0);
+      }
+    );
+  });
+
+  test("worker follow-up exhaustion crossing the budget advances the feedback round once", async () => {
+    restoreEnv = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
+    const t1 = 1_800_000_000_000;
+    const firstFailAt = t1 - INFRA_BUDGET_MS + 5;
+    const t2 = firstFailAt + INFRA_BUDGET_MS + 5;
+    await withTempDirs(
+      ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
+      async (home, work, bare, seed) => {
+        await seedBare(bare!, seed!);
+        const store = new MemoryReviewJobStore();
+        await store.enqueueIssue(
+          makeIssueJob({
+            mode: "follow-up",
+            prNumber: 19,
+            headSha: "abc123",
+            trigger: { event: "comment", commentId: 101, sender: "alice", body: "please fix" },
+          })
+        );
+        store.rows[0]!.error = encodeInfraMarker(1, firstFailAt);
+        const api = workerFollowUpApi();
+        const config = makeWorkerConfig({ workdir: work!, home: home!, harnessMode: "pi" });
+        const lines: string[] = [];
+        let clockCalls = 0;
+        let sessions = 0;
+        const tick = await processWorkerTick(
+          store,
+          config,
+          api as unknown as IssueApi,
+          "worker-1",
+          {
+            piDeployment: { ...twoRouteDeployment(), allowlist: ["route-a"] },
+            piSeams: {
+              sandboxAvailable: true,
+              nowMs: () => (++clockCalls === 1 ? t1 : t2),
+              prepareCheckout: prepareClone(bare!),
+              sessionDepsFor: async () => {
+                sessions += 1;
+                return makeLoopback([{ providerError: { status: 200, errorMessage: EXACT } }]);
+              },
+            },
+          },
+          (line) => lines.push(String(line))
+        );
+        expect(tick).toBe("processed");
+        expect(sessions).toBe(1);
+        expect(clockCalls).toBe(2);
+        const row = await store.get(1);
+        expect(row?.state).toBe("failed");
+        expect(row?.error).toContain(EXACT);
+        expect(row?.resultReason).toContain(EXACT);
+        expect(lines.some((line) => line.includes("infra-retry"))).toBe(false);
+        const latch = await readFollowUpLatch(store.skipLatches, {
+          owner: "kirmanak",
+          repo: "demo",
+          issueNumber: 12,
+        });
+        expect(latch.round).toBe(1);
+        const idle = await processWorkerTick(
+          store,
+          config,
+          api as unknown as IssueApi,
+          "worker-1",
+          {
+            piDeployment: { ...twoRouteDeployment(), allowlist: ["route-a"] },
+            piSeams: { sandboxAvailable: true, prepareCheckout: prepareClone(bare!) },
+          },
+          () => undefined
+        );
+        expect(idle).toBe("idle");
+        expect(
+          (
+            await readFollowUpLatch(store.skipLatches, {
+              owner: "kirmanak",
+              repo: "demo",
+              issueNumber: 12,
+            })
+          ).round
+        ).toBe(1);
+      }
+    );
+  });
+
+  test("worker follow-up ack-lost terminal save reconciles and advances the feedback round once", async () => {
+    restoreEnv = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
+    const faults = ["refused", "lost-ack"] as const;
+    for (const fault of faults) {
+      await withTempDirs(
+        ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
+        async (home, work, bare, seed) => {
+          await seedBare(bare!, seed!);
+          const store = new MemoryReviewJobStore();
+          await store.enqueueIssue(
+            makeIssueJob({
+              mode: "follow-up",
+              prNumber: 19,
+              headSha: "abc123",
+              trigger: { event: "comment", commentId: 101, sender: "alice", body: "please fix" },
+            })
+          );
+          store.rows[0]!.error = encodeInfraMarker(7, Date.now() - 1_000);
+          const originalSave = store.saveResult.bind(store);
+          if (fault === "refused") {
+            store.saveResult = async () => {
+              throw new Error("save refused");
+            };
+          } else {
+            store.saveResult = async (...args) => {
+              await originalSave(...args);
+              throw new Error("ack lost");
+            };
+          }
+          const api = workerFollowUpApi();
+          const config = makeWorkerConfig({ workdir: work!, home: home!, harnessMode: "pi" });
+          let sessions = 0;
+          const lines: string[] = [];
+          const tick = await processWorkerTick(
+            store,
+            config,
+            api as unknown as IssueApi,
+            "worker-1",
+            {
+              piDeployment: { ...twoRouteDeployment(), allowlist: ["route-a"] },
+              piSeams: {
+                sandboxAvailable: true,
+                prepareCheckout: prepareClone(bare!),
+                sessionDepsFor: async () => {
+                  sessions += 1;
+                  return makeLoopback([{ providerError: { status: 200, errorMessage: EXACT } }]);
+                },
+              },
+            },
+            (line) => lines.push(String(line))
+          );
+          expect(tick).toBe("processed");
+          expect(sessions).toBe(1);
+          expect(lines.some((line) => line.includes("infra-retry"))).toBe(false);
+          const row = await store.get(1);
+          const latch = await readFollowUpLatch(store.skipLatches, {
+            owner: "kirmanak",
+            repo: "demo",
+            issueNumber: 12,
+          });
+          if (fault === "refused") {
+            expect(row?.state).toBe("leased");
+            expect(row?.resultReason).toBeNull();
+            expect(latch.round).toBe(0);
+          } else {
+            expect(row?.state).toBe("failed");
+            expect(row?.error).toContain(EXACT);
+            expect(latch.round).toBe(1);
+            const stickies = [...api.callsTo("createIssueComment"), ...api.callsTo("updateIssueComment")]
+              .map((call) => String(call.args[call.args.length - 1] ?? ""))
+              .join("\n");
+            expect(stickies).toContain(EXACT);
+          }
+        }
+      );
     }
   });
 

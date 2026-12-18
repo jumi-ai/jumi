@@ -415,7 +415,7 @@ export async function advancePiFollowUpRoundForFailure(opts: {
   issueNumber: number;
   prNumber: number;
   liveHeadSha: string;
-  snapshot: PrSnapshot;
+  snapshot?: PrSnapshot;
   skipLatches?: import("./skip_latches.ts").SkipLatchStore | undefined;
 }): Promise<void> {
   const { readFollowUpLatch } = await import("./followup.ts");

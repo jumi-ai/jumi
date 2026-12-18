@@ -7,6 +7,7 @@
 
 import { lstat, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { startPiConflictMerge } from "./pi_conflict_merge.ts";
 import { piParentGitReadOnlyEnv, runPiParentGit } from "./pi_parent_git.ts";
 import { piSnapshotWorktreeStatus } from "./pi_provenance.ts";
 import { PI_WORKER_TASK_FILE } from "./pi_task_brief.ts";
@@ -241,7 +242,8 @@ export async function resetPiHopWorktreeForCleanHop(
   workdir: string,
   env: Record<string, string>,
   seamWorkdir?: string | undefined,
-  baseline?: PiHopBaseline | readonly PiHopStagedInput[]
+  baseline?: PiHopBaseline | readonly PiHopStagedInput[],
+  afterReset?: () => Promise<boolean>
 ): Promise<boolean> {
   const prev = snapshots.at(-1);
   const confirmClean = async (): Promise<boolean> => {
@@ -311,5 +313,40 @@ export async function resetPiHopWorktreeForCleanHop(
   } catch {
     return false;
   }
+  if (afterReset) {
+    try {
+      if (!(await afterReset())) return false;
+    } catch {
+      return false;
+    }
+  }
   return confirmClean();
+}
+
+/**
+ * Clean-hop hook for conflict jobs: after the reset, replay the parent-owned
+ * merge so route B resolves the same conflicted state route A saw instead of
+ * a silently clean tree. Returns false (fresh-checkout retry) when the replay
+ * no longer conflicts, and reports the replayed pin for later validation.
+ */
+export function piConflictCleanHopReplay(opts: {
+  workdir: string;
+  env: Record<string, string | undefined>;
+  defaultBranch: string;
+  log: (message: string) => void;
+  abortSignal?: AbortSignal;
+  setPinned: (pinned: { headSha: string; baseSha: string }) => void;
+}): () => Promise<boolean> {
+  return async () => {
+    const restarted = await startPiConflictMerge({
+      workdir: opts.workdir,
+      env: opts.env,
+      defaultBranch: opts.defaultBranch,
+      log: opts.log,
+      ...(opts.abortSignal ? { abortSignal: opts.abortSignal } : {}),
+    });
+    if (restarted.status !== "conflicted") return false;
+    opts.setPinned({ headSha: restarted.headSha, baseSha: restarted.baseSha });
+    return true;
+  };
 }

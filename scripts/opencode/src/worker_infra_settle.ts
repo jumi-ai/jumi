@@ -17,9 +17,11 @@ import {
   saveInfraFailureWithReconcile,
   terminalInfraFailureResult,
 } from "./infra_reconcile.ts";
+import { advancePiFollowUpFailureRound, piFollowUpFailureAdvanceOf } from "./pi_followup_failure.ts";
 import type { PiInfraRetryError } from "./pi_jobs.ts";
 import type { IssueApi } from "./ports.ts";
 import { hasPersistedResult, type ReviewJobRecord, type ReviewJobStore } from "./review_jobs.ts";
+import type { SkipLatchStore } from "./skip_latches.ts";
 import { errorMessage } from "./util/error.ts";
 import { publishWorkerFailureRow } from "./worker_failure_publish.ts";
 import { abandonWorkerProvenance, rependWorkerProvenance } from "./worker_provenance.ts";
@@ -34,6 +36,7 @@ export interface WorkerInfraSettleOpts {
   failedRunner: string | null;
   nowMs: number;
   logger: (message: string) => void;
+  skipLatches?: SkipLatchStore;
 }
 
 async function settleCancelledWorker(
@@ -110,6 +113,17 @@ async function publishSavedWorkerFailure(opts: WorkerInfraSettleOpts, saved: Rev
 async function publishOrExpireWorkerFailure(opts: WorkerInfraSettleOpts, saved: ReviewJobRecord): Promise<void> {
   const { store, row, leasedBy, failedRunner, logger } = opts;
   try {
+    const advance = piFollowUpFailureAdvanceOf(opts.err);
+    if (advance?.hasFeedbackWork && saved.issueNumber != null) {
+      await advancePiFollowUpFailureRound({
+        advance,
+        home: opts.config.home,
+        owner: saved.owner,
+        repo: saved.repo,
+        issueNumber: saved.issueNumber,
+        ...(opts.skipLatches ? { skipLatches: opts.skipLatches } : {}),
+      });
+    }
     await publishSavedWorkerFailure(opts, saved);
   } catch (publishErr) {
     logger(`worker infra publish failed ${row.jobKey}: ${errorMessage(publishErr)}`);
