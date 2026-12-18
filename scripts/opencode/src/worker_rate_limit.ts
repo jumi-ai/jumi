@@ -32,7 +32,7 @@ import {
   cancelStateFor,
   expireOnUncertain,
   requeueInfraAfterFailure,
-  settleCancelForInfra,
+  settleCancelWithExpiry,
 } from "./infra_reconcile.ts";
 import type { IssueApi } from "./ports.ts";
 import type { ReviewJobRecord, ReviewJobStore } from "./review_jobs.ts";
@@ -147,18 +147,18 @@ export async function settleWorkerGithubRateLimit(input: SettleWorkerGithubRateL
   if (current) {
     const cancelState = await cancelStateFor(store, current, leasedBy, "worker", logger);
     if (cancelState === "cancelled") {
-      const settled = await settleCancelForInfra(
+      const settled = await settleCancelWithExpiry(
         store,
         { ...current, cancelRequested: true },
         leasedBy,
+        failedRunner,
         "worker",
         logger
       );
       if (settled.status === "uncertain") {
-        // The cancel write failed or its ack was lost: expire the leased
-        // row for ordinary recovery and run no cancel cleanup yet, since
-        // the cancellation is not durably settled.
-        await expireOnUncertain(store, row.id, leasedBy, failedRunner, "worker", row.jobKey, logger);
+        // The cancel write failed or its ack was lost: the helper already
+        // expired the leased row for ordinary recovery, and no cancel
+        // cleanup runs yet, since the cancellation is not durably settled.
         await abandonWorkerProvenance(store, row.id, "job cancelled");
         return;
       }

@@ -41,7 +41,7 @@ type InfraRequeueOutcome =
   | { status: "failed" }
   | { status: "uncertain" };
 
-export async function settleCancelForInfra(
+async function settleCancelForInfra(
   store: InfraReadStore,
   row: ReviewJobRecord,
   leasedBy: string,
@@ -108,7 +108,7 @@ export async function expireOnUncertain(
  * timeout. `expireLease` is fenced by `leasedBy`, so a lease already
  * settled or taken over is untouched.
  */
-async function settleCancelWithExpiry(
+export async function settleCancelWithExpiry(
   store: InfraReadStore,
   row: ReviewJobRecord,
   leasedBy: string,

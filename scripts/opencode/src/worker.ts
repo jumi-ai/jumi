@@ -75,7 +75,7 @@ import type { IssueJob } from "./types.ts";
 import { errorMessage } from "./util/error.ts";
 import type { WorkerConfig } from "./worker_config.ts";
 import { publishWorkerFailureRow } from "./worker_failure_publish.ts";
-import { settleWorkerGenericFailure, settleWorkerInfraFailure } from "./worker_infra_settle.ts";
+import { runWorkerCancelCleanup, settleWorkerGenericFailure, settleWorkerInfraFailure } from "./worker_infra_settle.ts";
 import { decodeWorkerJobIntent, settleInvalidWorkerJobIntent } from "./worker_intent.ts";
 import {
   fencedSkipLatchesForWorkerJob,
@@ -936,28 +936,19 @@ export async function processWorkerTick(
       }
     }
     // The child already stopped: the heartbeat aborted it and the run await
-    // waited for it (or it never started). Abort again defensively, then run
-    // the same cleanup as handleIssueCancel's cancelIssueWork and settle.
+    // waited for it (or it never started). Abort again defensively, settle
+    // the cancellation, then run the shared cancel cleanup only once the
+    // settle is durably confirmed; an unsettled write runs no cleanup and
+    // leaves the lease to ordinary recovery.
     abortAndKill();
-    try {
-      await cancelIssueWork({
-        api,
-        owner,
-        repo,
-        issueNumber,
-        botUsername: config.botUsername,
-        home: config.home,
-        killPid: () => undefined,
-      });
-    } catch (err) {
-      logger(`cancel cleanup failed ${jobKey}: ${errorMessage(err)}`);
-    }
     try {
       await store.markCancelled(rowId, leasedBy);
     } catch (err) {
       logger(`cancel settle failed ${jobKey}: ${errorMessage(err)}`);
       return true;
     }
+    if (!row) return true;
+    await runWorkerCancelCleanup({ api, store, config, row: { ...row, owner, repo, issueNumber }, logger });
     logger(`${jobKey} cancelled`);
     return true;
   }
@@ -1245,19 +1236,8 @@ export async function processWorkerTick(
     stopHeartbeat();
     await settleWorkerProvenanceForResult(store, row.id, result as { status?: string; reason?: unknown });
     if (await settleObservedCancel(job.owner, job.repo, job.issueNumber, issueJobKey(job))) {
-      if (job.mode === "follow-up") {
-        await resolveWorkerHeld(
-          api,
-          store,
-          job.owner,
-          job.repo,
-          job.issueNumber,
-          job.headSha ?? "",
-          "skipped",
-          "job cancelled",
-          job.prNumber
-        );
-      }
+      // The shared cancel cleanup (including follow-up hold resolution)
+      // already ran inside settleObservedCancel once the settle landed.
       return "processed";
     }
     const current = await store.get(row.id);
@@ -1411,19 +1391,7 @@ export async function processWorkerTick(
       });
     }
     if (published.cancelled) {
-      if (job.mode === "follow-up") {
-        await resolveWorkerHeld(
-          api,
-          store,
-          job.owner,
-          job.repo,
-          job.issueNumber,
-          job.headSha ?? "",
-          "skipped",
-          "job cancelled",
-          job.prNumber
-        );
-      }
+      await runWorkerCancelCleanup({ api, store, config, row, logger });
       if (
         (job as { strictRefresh?: boolean; mergeOnly?: boolean }).strictRefresh === true &&
         (job as { mergeOnly?: boolean }).mergeOnly === true &&
@@ -1461,19 +1429,6 @@ export async function processWorkerTick(
         } catch {
           // Best-effort.
         }
-      }
-      try {
-        await cancelIssueWork({
-          api,
-          owner: job.owner,
-          repo: job.repo,
-          issueNumber: job.issueNumber,
-          botUsername: config.botUsername,
-          home: config.home,
-          killPid: () => undefined,
-        });
-      } catch (err) {
-        logger(`cancel cleanup failed ${issueJobKey(job)}: ${errorMessage(err)}`);
       }
       logger(`${issueJobKey(job)} cancelled`);
       return "processed";
@@ -1535,19 +1490,6 @@ export async function processWorkerTick(
     stopHeartbeat();
     // Terminal-aware provenance: requeues keep `pending` (fail-closed for retry); terminal exits abandon.
     if (await settleObservedCancel(row.owner, row.repo, row.issueNumber ?? 0, row.jobKey).catch(() => false)) {
-      if (row.kind === "follow-up" && row.issueNumber != null) {
-        await resolveWorkerHeld(
-          api,
-          store,
-          row.owner,
-          row.repo,
-          row.issueNumber,
-          row.headSha,
-          "skipped",
-          "job cancelled",
-          row.prNumber
-        );
-      }
       await abandonWorkerProvenance(store, row.id, "job cancelled");
       return "processed";
     }
