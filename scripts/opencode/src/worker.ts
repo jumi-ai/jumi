@@ -37,6 +37,11 @@ import { piSeamsWithClock } from "./infra_reconcile.ts";
 import { loadOwnerLoginLists } from "./owner_login_lists.ts";
 import { ownerPolicyField } from "./owner_required_gate.ts";
 import { isPiConflictBaseMovedError } from "./pi_conflict_retry.ts";
+import {
+  assertPiShutdownReleaseSettled,
+  isPiShutdownInterrupted,
+  releasePiShutdownLease,
+} from "./pi_shutdown_contract.ts";
 import { conflictJobIfUnmergeable, pushedPrNumber } from "./pickup.ts";
 import { parseSkipWhy } from "./pr_decision.ts";
 import { ReviewQueue } from "./queue.ts";
@@ -110,6 +115,8 @@ export interface RunWorkerJobExtras {
   conflict?: typeof implementConflict;
   heartbeatMs?: number;
   abortSignal?: AbortSignal;
+  /** One-shot process SIGTERM/SIGINT only (never the shared/lease-loss signal). */
+  processShutdownSignal?: AbortSignal;
   breaker?: InfraCircuitBreaker;
   quotaCooldown?: QuotaCooldown;
   runnerCooldowns?: import("./runner_cooldown.ts").RunnerCooldownStore;
@@ -1175,6 +1182,7 @@ export async function processWorkerTick(
               prevError: row.error,
               save: (persisted) => store.saveResult(rowId, leasedBy, persisted),
               abortSignal: abort.signal,
+              ...(extras.processShutdownSignal ? { processShutdownSignal: extras.processShutdownSignal } : {}),
               provenance: store.provenance,
               provenanceJob: {
                 jobId: row.id,
@@ -1521,9 +1529,34 @@ export async function processWorkerTick(
       await abandonWorkerProvenance(store, row.id, "job cancelled");
       return "processed";
     }
-    if (extras.abortSignal?.aborted) {
+    if (extras.abortSignal?.aborted || isPiShutdownInterrupted(err)) {
       logger(`worker job ${row.jobKey} interrupted`);
-      await releaseLeaseOnShutdown(store, row.id, row.jobKey, leasedBy, logger, "worker expire failed");
+      if (isPiShutdownInterrupted(err)) {
+        const outcome = await releasePiShutdownLease({
+          store,
+          id: row.id,
+          jobKey: row.jobKey,
+          leasedBy,
+          logger,
+          recoverCommitted: async (current) => {
+            if (current.resultMarkdown || current.resultReason) {
+              const state = current.resultMarkdown ? "succeeded" : "skipped";
+              const reason = current.resultMarkdown ? undefined : (current.resultReason ?? undefined);
+              const published = await store.markPublished(current.id, leasedBy, {
+                state,
+                ...(reason ? { reason } : {}),
+              });
+              if (!published.cancelled) recordJobCompleted(current.kind, state);
+            } else {
+              const published = await publishWorkerFailureRow(store, api, config, current, logger);
+              if (!published.cancelled) recordJobCompleted(current.kind, published.skipped ? "skipped" : "failed");
+            }
+          },
+        });
+        assertPiShutdownReleaseSettled(outcome, row.jobKey);
+      } else {
+        await releaseLeaseOnShutdown(store, row.id, row.jobKey, leasedBy, logger, "worker expire failed");
+      }
       await rependWorkerProvenance(store, row.id);
       return "processed";
     }
