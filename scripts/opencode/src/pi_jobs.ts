@@ -1412,6 +1412,23 @@ export async function runPiWorkerJob(
   const savePi = async (result: PersistReviewResult): Promise<void> => {
     await save({ ...result, harnessMode: "pi" });
   };
+  // A worker note lands where the job started: follow-up and conflict jobs run
+  // on their PR, so it belongs there; implement jobs have no PR.
+  const publishWorkerNote = async (reason: string): Promise<void> => {
+    const index =
+      (opts.kind === "follow-up" || opts.kind === "conflict") && opts.prNumber !== undefined
+        ? opts.prNumber
+        : undefined;
+    await upsertWorkerComment(
+      opts.api,
+      opts.owner,
+      opts.repo,
+      opts.issueNumber,
+      opts.config.botUsername,
+      reason,
+      index !== undefined ? { index } : undefined
+    ).catch(() => undefined);
+  };
   const intent: PiWorkerIntent =
     opts.kind === "implement" ? "implement" : opts.kind === "follow-up" ? "follow-up" : "conflict";
   const role: PiAttemptRole = intent;
@@ -1469,16 +1486,7 @@ export async function runPiWorkerJob(
     ...(opts.repoAllowed !== undefined ? { repoAllowed: opts.repoAllowed } : {}),
     diagBase: { job: `${opts.owner}/${opts.repo}#${opts.issueNumber}` },
     log,
-    publish: async (reason) => {
-      await upsertWorkerComment(
-        opts.api,
-        opts.owner,
-        opts.repo,
-        opts.issueNumber,
-        opts.config.botUsername,
-        reason
-      ).catch(() => undefined);
-    },
+    publish: publishWorkerNote,
   });
   if (repoRoutes.failedClosed) {
     await savePi({ kind: "skip", reason: repoRoutes.reason });
@@ -1801,17 +1809,7 @@ export async function runPiWorkerJob(
     if (setup.ran) {
       piRepoSetupBlock = setup.promptBlock;
       if (setup.failureReason) {
-        const needsIndex = (opts.kind === "follow-up" || opts.kind === "conflict") && opts.prNumber !== undefined;
-        const index = needsIndex ? opts.prNumber : undefined;
-        await upsertWorkerComment(
-          opts.api,
-          opts.owner,
-          opts.repo,
-          opts.issueNumber,
-          opts.config.botUsername,
-          setup.failureReason,
-          index !== undefined ? { index } : undefined
-        ).catch(() => undefined);
+        await publishWorkerNote(setup.failureReason);
         await release?.cleanup().catch(() => undefined);
         await savePi({
           kind: "skip",

@@ -737,14 +737,52 @@ describe("pi repository allowed_runners production dispatch: worker", () => {
         expect(tick).toBe("processed");
         expect(seen).toEqual([]);
         expect(api.callsTo("createPullRequest")).toHaveLength(0);
-        const comments = api
-          .callsTo("createIssueComment")
-          .map((call) => String(call.args[3] ?? ""))
-          .filter((body) => body.includes(expected));
-        expect(comments.length).toBeGreaterThan(0);
+        const notes = api.callsTo("createIssueComment").filter((call) => String(call.args[3] ?? "").includes(expected));
+        expect(notes.length).toBeGreaterThan(0);
+        // An implement job has no PR: the note lands on the issue it started on.
+        for (const note of notes) expect(note.args[2]).toBe(12);
         expect(store.rows[0]?.state).toBe("skipped");
       });
     }
+    // A follow-up starts on its PR, so the denial note lands on the PR, not the
+    // linked working issue.
+    await withTempDirs(["jumi-pi-repo-followup-deny-"], async (workdir) => {
+      const work = join(workdir!, "work");
+      const api = workerApi({ repo: "allowed_runners: [primary]\n" });
+      const seen: string[] = [];
+      const result = await runPiWorkerJob({
+        kind: "follow-up",
+        owner: "o",
+        repo: "r",
+        issueNumber: 1,
+        prNumber: 19,
+        headSha: "abc123",
+        trigger: { event: "comment", commentId: 101, sender: "alice", body: "please fix the typo" },
+        config: { workdir: work, home: work, giteaUrl: "https://example", giteaToken: "t", botUsername: "jumi" },
+        api: api as never,
+        deployment: deployment(true),
+        save: async () => undefined,
+        seams: {
+          sandboxAvailable: true,
+          workdirForWorker: work,
+          sessionDepsFor: async (route) => {
+            seen.push(route.name);
+            const { runtime, model } = await makeLoopback([]);
+            return { modelRuntime: runtime, model, allowedFetchHosts: ["127.0.0.1"] };
+          },
+        } as PiJobSeams,
+      });
+      expect(result.status).toBe("skipped");
+      if (result.status === "skipped") {
+        expect(result.reason).toContain("repository settings left no eligible runner");
+      }
+      expect(seen).toEqual([]);
+      const notes = api
+        .callsTo("createIssueComment")
+        .filter((call) => String(call.args[3] ?? "").includes("repository settings left no eligible runner"));
+      expect(notes.length).toBeGreaterThan(0);
+      for (const note of notes) expect(note.args[2]).toBe(19);
+    });
   });
 
   test("conflict jobs fail closed on an empty repository allow-list without a merge or model", async () => {
@@ -782,11 +820,12 @@ describe("pi repository allowed_runners production dispatch: worker", () => {
         expect(result.reason).toContain("repository settings left no eligible runner");
       }
       expect(seen).toEqual([]);
-      const comments = api
+      const notes = api
         .callsTo("createIssueComment")
-        .map((call) => String(call.args[3] ?? ""))
-        .filter((body) => body.includes("repository settings left no eligible runner"));
-      expect(comments.length).toBeGreaterThan(0);
+        .filter((call) => String(call.args[3] ?? "").includes("repository settings left no eligible runner"));
+      expect(notes.length).toBeGreaterThan(0);
+      // The conflict job started on PR #19, so the denial note lands there.
+      for (const note of notes) expect(note.args[2]).toBe(19);
     });
   });
 });
