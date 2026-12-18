@@ -227,7 +227,7 @@ export function resolvePiReviewRouteNames(input: {
   if (unmapped.length > 0) {
     return {
       routes: names.slice(0, PI_HOP_MAX_ROUTES),
-      writerFamilies,
+      writerFamilies: [],
       fallbackAtSelection: false,
       provenanceStatus: status,
       diagnostic: `reviewer lacks independence group for ${input.provenance.headSha} (unmapped: ${unmapped.join(", ")}); ordinary reviewer chain applies with independence not attested`,
@@ -369,6 +369,19 @@ export async function resolvePiReviewRoutesForJob(input: {
     headSha: input.headSha,
     branch: input.branch,
   });
+  if (
+    lookup.status === "known" &&
+    String(lookup.headSha ?? "")
+      .trim()
+      .toLowerCase() !==
+      String(input.headSha ?? "")
+        .trim()
+        .toLowerCase()
+  ) {
+    const diagnostic = `writer provenance head ${lookup.headSha || "missing"} does not match exact head ${input.headSha}; ordinary reviewer chain applies with independence not attested`;
+    input.log(`pi reviewer routing: ${diagnostic}`);
+    return { routes: [...input.names].slice(0, PI_HOP_MAX_ROUTES), writerFamilies: [] };
+  }
   const routing = resolvePiReviewRouteNames({
     names: input.names,
     catalog: input.catalog,
@@ -426,6 +439,16 @@ export async function orderPiWorkerRoutesForJob(input: {
   });
 }
 
+/** Whether the actual final reviewer route triggers the parent-owned family disclosure. */
+export function piReviewDisclosureDecision(input: {
+  enabled: boolean;
+  routeName: string;
+  catalog: PiProfileCatalog;
+  writerFamilies: readonly string[];
+}): boolean {
+  return input.enabled && piIsSameFamilyReview(input.routeName, input.catalog, input.writerFamilies);
+}
+
 /** Apply same-family disclosure to a review verdict (toggle-gated). */
 export function disclosePiReviewVerdict(input: {
   enabled: boolean;
@@ -435,7 +458,7 @@ export function disclosePiReviewVerdict(input: {
   writerFamilies: readonly string[];
   log: (message: string) => void;
 }): string {
-  const sameFamily = input.enabled && piIsSameFamilyReview(input.routeName, input.catalog, input.writerFamilies);
+  const sameFamily = piReviewDisclosureDecision(input);
   if (sameFamily) input.log(`pi reviewer routing: same-family review by ${input.routeName}; disclosure added`);
   return piApplyReviewDisclosure(input.markdown, sameFamily);
 }

@@ -3,6 +3,7 @@ import type { ServiceConfig } from "../src/config.ts";
 import { publishPiPersistedReview } from "../src/pi_recovery_publish.ts";
 import type { Check, CheckPayload, Comment, PullReview } from "../src/ports.ts";
 import type { ReviewJobRecord, ReviewJobStore } from "../src/review_jobs.ts";
+import { publishPersistedJob } from "../src/server.ts";
 import { makeReviewApi } from "./fakes/forge.ts";
 import { makeBranch, makeComment, makePR } from "./fixtures.ts";
 
@@ -21,6 +22,8 @@ const HEAD = "d90b7289701097dae3ffa3dc0ccdc348be552697";
 const BOT = "jumi";
 const RUNNER = "_Jumi · pi · spark_";
 const MARKDOWN = "Looks good\n<!-- jumi-check: success -->";
+const DISCLOSURE_LINE = "Reviewer family also wrote this PR: no other family available";
+const DISCLOSED_MARKDOWN = `Looks good\n\n${DISCLOSURE_LINE}\n<!-- jumi-check: success -->`;
 const MARKER = `<!-- jumi-review:${OWNER}/${REPO}#${PR_NUMBER} -->`;
 
 function verdictBody(rowId: number | string = 1): string {
@@ -57,7 +60,7 @@ function config(): ServiceConfig {
   } as unknown as ServiceConfig;
 }
 
-function row(): ReviewJobRecord {
+function row(markdown = MARKDOWN): ReviewJobRecord {
   return {
     id: 1,
     jobKey: `${OWNER}/${REPO}#${PR_NUMBER}:${HEAD}`,
@@ -73,7 +76,7 @@ function row(): ReviewJobRecord {
     attempt: 1,
     leasedBy: "worker-1",
     leasedUntil: null,
-    resultMarkdown: MARKDOWN,
+    resultMarkdown: markdown,
     resultRunner: RUNNER,
     resultReason: null,
     error: null,
@@ -91,6 +94,8 @@ function fakeForge(opts: {
   prMerged?: boolean;
 }) {
   const writes = { reviews: 0, comments: 0, commentUpdates: 0, submits: 0, statuses: 0 };
+  const postedReviews: Array<{ body?: string }> = [];
+  const postedComments: string[] = [];
   let postedStatus: CheckPayload | undefined;
   const api = makeReviewApi({
     getPR: async () =>
@@ -103,8 +108,9 @@ function fakeForge(opts: {
     listPullReviews: async () => opts.reviews,
     listIssueComments: async () => opts.comments,
     listCommitStatuses: async () => opts.statuses,
-    createPullReview: async () => {
+    createPullReview: async (_owner, _repo, _index, review) => {
       writes.reviews += 1;
+      postedReviews.push(review as { body?: string });
       return { id: 501 };
     },
     submitPullReview: async () => {
@@ -113,6 +119,7 @@ function fakeForge(opts: {
     },
     createIssueComment: async (_owner, _repo, _index, body) => {
       writes.comments += 1;
+      postedComments.push(body);
       return makeComment({ body });
     },
     updateIssueComment: async (_owner, _repo, commentId, body) => {
@@ -125,7 +132,7 @@ function fakeForge(opts: {
       return status;
     },
   });
-  return { api, writes, postedStatus: () => postedStatus };
+  return { api, writes, postedStatus: () => postedStatus, postedReviews, postedComments };
 }
 
 function fakeStore(fresh: ReviewJobRecord): ReviewJobStore {
@@ -229,5 +236,111 @@ describe("publishPiPersistedReview suppression", () => {
       /withholds writes/
     );
     expect(writes).toEqual({ reviews: 0, comments: 0, commentUpdates: 0, submits: 0, statuses: 0 });
+  });
+
+  test("replays the saved disclosure decision on the recovered Gitea verdict once", async () => {
+    const { api, writes, postedReviews } = fakeForge({ reviews: [], comments: [], statuses: [] });
+    const result = await publishPiPersistedReview(api, config(), row(DISCLOSED_MARKDOWN), () => undefined);
+    expect(result).toEqual({ status: "posted" });
+    expect(writes.reviews).toBe(1);
+    expect(writes.statuses).toBe(1);
+    const body = postedReviews[0]?.body ?? "";
+    expect(body.split(DISCLOSURE_LINE)).toHaveLength(2);
+    expect(body.indexOf(DISCLOSURE_LINE)).toBeLessThan(body.indexOf("<!-- jumi-check: success"));
+  });
+
+  test("omits the line on recovered Gitea verdict when the saved outcome has none", async () => {
+    const { api, postedReviews } = fakeForge({ reviews: [], comments: [], statuses: [] });
+    const result = await publishPiPersistedReview(api, config(), row(), () => undefined);
+    expect(result).toEqual({ status: "posted" });
+    expect(postedReviews[0]?.body ?? "").not.toContain(DISCLOSURE_LINE);
+  });
+
+  test("leaves an attributable Gitea verdict alone even when its body carries the line", async () => {
+    const disclosedBody = verdictBody(1).replace("Looks good", `Looks good\n\n${DISCLOSURE_LINE}`);
+    const { api, writes } = fakeForge({
+      reviews: [{ ...verdictReview(), body: disclosedBody }],
+      comments: [],
+      statuses: [verdictStatus()],
+    });
+    const result = await publishPiPersistedReview(api, config(), row(DISCLOSED_MARKDOWN), () => undefined);
+    expect(result).toEqual({ status: "posted" });
+    expect(writes).toEqual({ reviews: 0, comments: 0, commentUpdates: 0, submits: 0, statuses: 0 });
+  });
+
+  test("missing or changed Gitea PR head authorizes no recovered verdict write", async () => {
+    for (const head of ["", "otherhead"] as const) {
+      const api = makeReviewApi({
+        getPR: async () =>
+          makePR({
+            number: PR_NUMBER,
+            head: makeBranch({ sha: head }),
+          }),
+        listPullReviews: async () => [],
+        listIssueComments: async () => [],
+        listCommitStatuses: async () => [],
+      });
+      await expect(publishPiPersistedReview(api, config(), row(DISCLOSED_MARKDOWN), () => undefined)).rejects.toThrow();
+      expect(api.callsTo("createPullReview")).toHaveLength(0);
+      expect(api.callsTo("createIssueComment")).toHaveLength(0);
+      expect(api.callsTo("updateIssueComment")).toHaveLength(0);
+      expect(api.callsTo("createCommitStatus")).toHaveLength(0);
+    }
+  });
+});
+
+describe("saved verdict publication on GitHub", () => {
+  function githubConfig(): ServiceConfig {
+    return { ...config(), forge: "github" } as ServiceConfig;
+  }
+
+  test("sticky fallback keeps the saved disclosure line once before the trailer", async () => {
+    const comments: string[] = [];
+    const api = makeReviewApi({
+      getPR: async () => makePR({ number: PR_NUMBER, head: makeBranch({ sha: HEAD }) }),
+      listIssueComments: async () => [],
+      listPullReviews: async () => [],
+      listPullReviewComments: async () => [],
+      listCommitStatuses: async () => [],
+      createPullReview: async () => {
+        throw new Error("native review unavailable");
+      },
+      createIssueComment: async (_owner, _repo, _index, body) => {
+        comments.push(body);
+        return makeComment({ body });
+      },
+    });
+    const result = await publishPersistedJob(
+      api,
+      githubConfig(),
+      { ...row(DISCLOSED_MARKDOWN), harnessMode: "pi" } as ReviewJobRecord,
+      () => undefined
+    );
+    expect(result.status).toBe("posted");
+    expect(comments).toHaveLength(1);
+    const body = comments[0] ?? "";
+    expect(body.split(DISCLOSURE_LINE)).toHaveLength(2);
+    expect(body.indexOf(DISCLOSURE_LINE)).toBeLessThan(body.indexOf("<!-- jumi-check: success"));
+  });
+
+  test("missing or changed GitHub PR head authorizes no saved verdict write", async () => {
+    for (const head of ["", "otherhead"] as const) {
+      const api = makeReviewApi({
+        getPR: async () => makePR({ number: PR_NUMBER, head: makeBranch({ sha: head }) }),
+        listIssueComments: async () => [],
+        listPullReviews: async () => [],
+        listPullReviewComments: async () => [],
+        listCommitStatuses: async () => [],
+      });
+      await publishPersistedJob(
+        api,
+        githubConfig(),
+        { ...row(DISCLOSED_MARKDOWN), harnessMode: "pi" } as ReviewJobRecord,
+        () => undefined
+      );
+      expect(api.callsTo("createPullReview")).toHaveLength(0);
+      expect(api.callsTo("createIssueComment")).toHaveLength(0);
+      expect(api.callsTo("updateIssueComment")).toHaveLength(0);
+    }
   });
 });

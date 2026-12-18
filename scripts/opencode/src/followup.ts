@@ -1144,7 +1144,8 @@ export async function collectFollowUpItems(
   headSha: string,
   ignoreLogins: readonly string[] = [],
   findingOpts: ReviewFindingMatchOpts = {},
-  trustedSenderLogins?: readonly string[] | null
+  trustedSenderLogins?: readonly string[] | null,
+  rethrowRateLimit = false
 ): Promise<FollowUpItems> {
   const [rawComments, rawReviews] = await Promise.all([
     api.listIssueComments(owner, repo, prNumber),
@@ -1175,7 +1176,8 @@ export async function collectFollowUpItems(
       ...candidateInlines.map((comment) => comment.user?.login),
       ...candidateReviews.map((review) => review.user?.login),
     ],
-    trustedSenderLogins
+    trustedSenderLogins,
+    rethrowRateLimit
   );
   const isTrusted = (login: string | undefined): boolean =>
     typeof login === "string" && trusted.has(login.toLowerCase());

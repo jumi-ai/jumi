@@ -3,13 +3,14 @@ import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
   decideFollowUpCiHold,
-  FOLLOWUP_CI_HOLD_FALLBACK_MS,
   findFollowUpCiHold,
   followUpHoldKey,
   insertFollowUpCiHoldIfMissing,
 } from "../src/followup_ci_hold.ts";
 import { enqueueWorkflowFollowUpsWithHold, recoverFollowUpCiHolds } from "../src/followup_ci_hold_router.ts";
+import { FOLLOWUP_CI_HOLD_INITIAL_DELAY_MS } from "../src/followup_ci_hold_schedule.ts";
 import { githubWebhookPolicy } from "../src/github_webhook.ts";
+import { MemoryReviewJobStore } from "../src/review_jobs.ts";
 import { QueueUnavailableError } from "../src/sql_client.ts";
 import type { IssueJob } from "../src/types.ts";
 import {
@@ -62,8 +63,14 @@ function openPr(owner: string, repo: string) {
   return {
     number: 100,
     state: "open",
+    merged: false,
+    draft: false,
+    title: "Fix the thing",
+    body: "Fixes #12",
+    user: { login: "jumi[bot]" },
+    labels: [],
     head: { sha: HEAD, ref: "feature", repo: { full_name: `${owner}/${repo}` } },
-    base: { ref: "main" },
+    base: { ref: "main", sha: "c".repeat(40) },
   };
 }
 
@@ -239,7 +246,7 @@ describe("worker harness selection", () => {
       const templatePath = join(dir, "job.json");
       const liveApi = () => ({
         getPR: async (owner: string, repo: string, _prNumber: number) => openPr(owner, repo),
-        getIssue: async () => ({ state: "open" }),
+        getIssue: async () => ({ state: "open", labels: [{ name: "jumi" }] }),
         getRepo: async (_owner: string, _repo: string) => ({ default_branch: "main" }),
         getRepoFile: async () => ({ found: false }),
         listIssueComments: async () => [],
@@ -295,20 +302,20 @@ describe("worker harness selection", () => {
         expect(summary).toEqual({ checked: 1, released: 0, rearmed: 1, dropped: 0 });
         expect(enqueued.length).toBe(0);
         const retained = await findFollowUpCiHold(holdStore, holdKey);
-        expect(retained?.waitUntilMs).toBe(NOW + FOLLOWUP_CI_HOLD_FALLBACK_MS);
+        expect(retained?.waitUntilMs).toBe(NOW - 60_000 + FOLLOWUP_CI_HOLD_INITIAL_DELAY_MS);
       });
       // Legacy worker template wins over a pi router fallback: ordinary release.
       await writeFile(templatePath, JSON.stringify(legacyTemplate()), "utf8");
       await withEnv({ [WORKER_JOB_TEMPLATE_FILE_ENV]: templatePath }, async () => {
-        const holdStore: Record<string, unknown> = {};
+        const holdStore = new MemoryReviewJobStore();
         const holdKey = await seedHold(holdStore);
         const enqueued: IssueJob[] = [];
         const summary = await recoverFollowUpCiHolds({
-          holdStore: holdStore as object,
+          holdStore,
           workerQueue: {
             enqueue: (job: IssueJob) => {
               enqueued.push(job);
-              return { key: "k", queued: true };
+              return holdStore.enqueueIssue(job);
             },
           },
           api: liveApi() as never,

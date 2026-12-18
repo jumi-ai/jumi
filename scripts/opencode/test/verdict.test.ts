@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { INDEPENDENT_REVIEW_FALLBACK_LINE } from "../src/independent_review_fallback.ts";
 import type { ReviewRecord } from "../src/review_verdict_store.ts";
 import {
   blockingOpenQuestionCount,
@@ -232,6 +233,22 @@ describe("parseReviewFindings", () => {
         posted: new Set([findingFingerprint("src/foo.ts", "🔴 bug: null deref. Guard it.")]),
       })
     ).toBe("plain prose without a location\nL12: ❓ q: is the timeout intentional?");
+  });
+
+  test("a finding ending with a colon or an unclosed fence does not absorb the parent disclosure line", () => {
+    const finding = "src/demo.ts:1: 🟡 risk: retry race:";
+    const disclosed = [finding, "", INDEPENDENT_REVIEW_FALLBACK_LINE].join("\n");
+    expect(parseReviewFindings(disclosed)).toEqual([{ path: "src/demo.ts", line: 1, body: "🟡 risk: retry race:" }]);
+    expect(keepReviewFindingLines(disclosed)).toBe(finding);
+    expect(stripFindingLines(disclosed)).toBe(INDEPENDENT_REVIEW_FALLBACK_LINE);
+
+    const fenced = [finding, "```ts", "const retry = 1;", INDEPENDENT_REVIEW_FALLBACK_LINE].join("\n");
+    const parsed = parseReviewFindings(fenced);
+    expect(parsed).toHaveLength(1);
+    expect(parsed[0]!.body).toContain("const retry = 1;");
+    expect(parsed[0]!.body).not.toContain(INDEPENDENT_REVIEW_FALLBACK_LINE);
+    expect(keepReviewFindingLines(fenced)).not.toContain(INDEPENDENT_REVIEW_FALLBACK_LINE);
+    expect(stripFindingLines(fenced)).toBe(INDEPENDENT_REVIEW_FALLBACK_LINE);
   });
 
   test("fingerprints findings by path and normalized text, not line", () => {

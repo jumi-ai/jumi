@@ -34,6 +34,7 @@ import { PI_SOL_EFFORT, PI_SOL_MODEL, PI_SOL_PROVIDER } from "../src/pi_sol.ts";
 import type { IssueApi, ReviewApi } from "../src/ports.ts";
 import { MemoryReviewJobStore } from "../src/review_jobs.ts";
 import { processEngineTick } from "../src/server.ts";
+import { expireStrictRefreshSlotsOnTick } from "../src/strict_refresh_terminal.ts";
 import { processWorkerTick } from "../src/worker.ts";
 import { makeConfig, makeFile, makeIssueJob, makeJob, makeWorkerConfig } from "./fixtures.ts";
 import { withEnv } from "./harness/env.ts";
@@ -1897,6 +1898,182 @@ describe("pi worker ticks", () => {
         expect(secondSticky).toContain("already happened");
         expect(secondSticky).toContain("stuck:");
         expect(secondSticky).toContain("attributable to");
+      }
+    );
+  });
+
+  test("issue #1370 replay: ordinary Pi no-change survives strict refresh and spends no extra rerun", async () => {
+    restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
+    await withTempDirs(
+      ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
+      async (home, work, bare, seed) => {
+        await seedBare(bare!, seed!);
+        const store = new MemoryReviewJobStore();
+        const baseOrd = { mode: "follow-up" as const, prNumber: 19, headSha: "abc123" };
+        await store.enqueueIssue(
+          makeIssueJob({
+            ...baseOrd,
+            delivery: "hold-release",
+            trigger: { event: "comment", commentId: 100, sender: "alice", body: "release" },
+          })
+        );
+        for (const id of [1, 2, 3]) {
+          await store.enqueueIssue(
+            makeIssueJob({
+              ...baseOrd,
+              delivery: `actions-${id}`,
+              trigger: { event: "workflow_job", sender: "github", workflowJobId: id },
+            })
+          );
+        }
+        await store.enqueueIssue(
+          makeIssueJob({
+            ...baseOrd,
+            delivery: "bare-completion",
+            trigger: { event: "comment", commentId: 101, sender: "alice", body: "please fix" },
+          })
+        );
+        const head = "abc123";
+        const baseSha = "basesha";
+        const pendingStrict = {
+          owner: "kirmanak",
+          repo: "demo",
+          issueNumber: 12,
+          prNumber: 19,
+          headSha: head,
+          baseSha,
+          title: "Fix the thing",
+          body: "Please implement this.",
+          htmlUrl: "https://gitea.kirmanak.stream/kirmanak/demo/issues/12",
+          issueUpdatedAt: "2026-05-23T00:00:00Z",
+          defaultBranch: "main",
+          cloneUrl: "https://gitea.kirmanak.stream/kirmanak/demo.git",
+        };
+        await store.strictSlots.tryAdmit(
+          {
+            owner: "kirmanak",
+            repo: "demo",
+            baseBranch: "main",
+            prNumber: 19,
+            headSha: head,
+            baseSha,
+            admittedAtMs: 1_000,
+            updatedAtMs: 1_000,
+          },
+          pendingStrict
+        );
+        const drained = await expireStrictRefreshSlotsOnTick({
+          slots: store.strictSlots,
+          api: {} as never,
+          policy: { botUsername: "jumi" } as never,
+          enqueueIssue: (job) => store.enqueueIssue(job),
+          nowMs: 2_000,
+        });
+        expect(drained).toEqual({ expired: 0, enqueued: 1 });
+        expect(store.rows.filter((row) => row.state === "cancelled")).toHaveLength(4);
+        expect(store.rows.find((row) => row.delivery === "bare-completion")?.state).toBe("queued");
+        const strictRow = store.rows.find((row) => row.payload?.strictRefresh === true);
+        expect(strictRow?.state).toBe("queued");
+
+        const api = makeIssueApi({
+          getRepo: async () => ({
+            name: "demo",
+            full_name: "kirmanak/demo",
+            html_url: "https://gitea.example/kirmanak/demo",
+            clone_url: "https://gitea.example/kirmanak/demo.git",
+            default_branch: "main",
+            owner: { login: "kirmanak" },
+            private: false,
+          }),
+          getPR: async () => ({
+            number: 19,
+            title: "t",
+            body: "b",
+            state: "open",
+            html_url: "https://gitea.example/kirmanak/demo/pulls/19",
+            user: { login: "alice" },
+            head: { ref: "feature", sha: head, repo: { full_name: "kirmanak/demo", clone_url: "x" } },
+            base: { ref: "main", sha: baseSha },
+            merged: false,
+            created_at: "",
+            updated_at: "",
+          }),
+          listIssueComments: async () => [],
+          listPullReviews: async () => [],
+          listPullReviewComments: async () => [],
+          getCollaboratorPermission: async () => ({ permission: "write", role_name: "write" }),
+          listCommitStatuses: async (_owner: string, _repo: string, sha: string) =>
+            String(sha) === head
+              ? [{ id: 1, context: "checks", status: "failure" }]
+              : [{ id: 2, context: "checks", status: "success" }],
+          listCheckRuns: async () => [],
+          listActionJobs: async (_owner: string, _repo: string, filter?: unknown) =>
+            (filter as { headSha?: string } | undefined)?.headSha === head
+              ? [{ id: 9, name: "checks", head_sha: head, status: "completed", conclusion: "failure" }]
+              : [],
+          getActionJobLogs: async () => "##[error]boom tail",
+          rerunActionJob: async () => undefined,
+        });
+        const baseSeams = loopbackSeams([{ tool: "jumi_no_changes", args: { reason: "nothing to do" } }]);
+        let sessions = 0;
+        let strictFollowUps = 0;
+        const seams = {
+          ...baseSeams,
+          sessionDepsFor: async (
+            route: Parameters<NonNullable<PiJobSeams["sessionDepsFor"]>>[0],
+            sessionId: string
+          ) => {
+            sessions += 1;
+            return baseSeams.sessionDepsFor!(route, sessionId);
+          },
+          prepareCheckout: async (workdir: string) => {
+            await rm(workdir, { recursive: true, force: true });
+            git(process.cwd(), ["clone", "-q", bare!, workdir]);
+            git(workdir, ["checkout", "-qB", "feature", "origin/feature"]);
+            return {
+              branch: "feature",
+              env: { ...process.env, GIT_ALLOW_PROTOCOL: "file" },
+              cleanup: async () => undefined,
+            };
+          },
+        };
+        const config = makeWorkerConfig({ workdir: work!, home: home!, harnessMode: "pi" });
+        const strictStub = async () => {
+          strictFollowUps += 1;
+          return { status: "skipped", reason: "strict refresh: not behind" };
+        };
+        const extras = {
+          followUp: strictStub as never,
+          piDeployment: piDeployment(),
+          piSeams: seams,
+        };
+        const first = await processWorkerTick(
+          store,
+          config,
+          api as unknown as IssueApi,
+          "worker-1",
+          extras,
+          () => undefined
+        );
+        expect(first).toBe("processed");
+        expect(api.callsTo("rerunActionJob")).toHaveLength(1);
+        expect(sessions).toBe(1);
+        expect(strictFollowUps).toBe(0);
+
+        const second = await processWorkerTick(
+          store,
+          config,
+          api as unknown as IssueApi,
+          "worker-2",
+          extras,
+          () => undefined
+        );
+        expect(second).toBe("processed");
+        expect(strictFollowUps).toBe(1);
+        expect(sessions).toBe(1);
+        expect(api.callsTo("rerunActionJob")).toHaveLength(1);
+        expect((await store.get(strictRow!.id))?.resultReason).toBe("strict refresh: not behind");
+        expect(await store.strictSlots.getSlot("kirmanak", "demo", "main")).toBeUndefined();
       }
     );
   });
