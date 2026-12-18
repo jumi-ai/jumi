@@ -59,6 +59,11 @@ import { ownerPolicyField } from "./owner_required_gate.ts";
 import { pullAuthorCanPush } from "./permissions.ts";
 import { isPiFinalRetryMarker } from "./pi_final_retry.ts";
 import { isPiReviewTimeoutReason } from "./pi_profiles.ts";
+import {
+  assertPiShutdownReleaseSettled,
+  isPiShutdownInterrupted,
+  releasePiShutdownLease,
+} from "./pi_shutdown_contract.ts";
 import type { EnqueueResult } from "./queue.ts";
 import { isQuotaWaitError, type QuotaCooldown } from "./quota.ts";
 import { handleReclaimPublishFailure } from "./reclaim_publish.ts";
@@ -199,6 +204,8 @@ export interface RunReviewJobExtras {
   workspacePreparer?: WorkspacePreparer;
   gitRunner?: GitRunner;
   abortSignal?: AbortSignal;
+  /** One-shot process SIGTERM/SIGINT only (never the shared/lease-loss signal). */
+  processShutdownSignal?: AbortSignal;
   heartbeatMs?: number;
   jobId?: string;
   breaker?: InfraCircuitBreaker;
@@ -1133,6 +1140,30 @@ export async function reclaimExpiredJobs(
   } catch (err) {
     logger(`strict refresh tick expire failed: ${errorMessage(err)}`);
   }
+  // GitHub pending-CI review probe (jumi#1355): recover rows parked on a
+  // missed CI completion before any harness selection. Ledger-only scan;
+  // at most one due probe per minute per router, oldest first.
+  try {
+    if ((config.forge ?? "gitea").toLowerCase() === "github") {
+      const { recoverCiWaitPendingReviewsOnTick } = await import("./ci_wait_recovery.ts");
+      const nowMs = typeof opts === "number" ? opts : typeof opts?.now === "function" ? opts.now() : opts?.nowMs;
+      await recoverCiWaitPendingReviewsOnTick({
+        store: store as never,
+        api: api as never,
+        home: config.home,
+        logger,
+        probeKey: config,
+        ...(nowMs !== undefined ? { nowMs } : {}),
+        repositoryPolicy: {
+          allowedOrgs: config.allowedOrgs,
+          allowedRepos: config.allowedRepos,
+          deniedRepos: config.deniedRepos ?? [],
+        },
+      });
+    }
+  } catch (err) {
+    logger(`ci-wait review recovery failed: ${errorMessage(err)}`);
+  }
   try {
     const { recoverFollowUpCiHolds } = await import("./followup_ci_hold_router.ts");
     const { resolveHoldWorkerHarness } = await import("./worker_harness.ts");
@@ -1393,6 +1424,7 @@ async function settleCiAbsent(
       ...(typeof config.automergeEnabled === "boolean" ? { automergeEnabled: config.automergeEnabled } : {}),
       ...(extras.persistResult ? { persist: extras.persistResult } : {}),
       ...(extras.abortSignal ? { abortSignal: extras.abortSignal } : {}),
+      ...(extras.processShutdownSignal ? { processShutdownSignal: extras.processShutdownSignal } : {}),
       ...(extras.ciRelistDelayMs !== undefined ? { ciRelistDelayMs: extras.ciRelistDelayMs } : {}),
       ...(extras.piSeams ? { seams: piSeamsWithClock(extras.piSeams, extras.now) } : {}),
       assumeNoCi: true,
@@ -1721,6 +1753,7 @@ export async function processEngineTick(
             prevError: row.error ?? extras.previousError ?? null,
             persist: runExtras.persistResult,
             abortSignal: abort.signal,
+            ...(extras.processShutdownSignal ? { processShutdownSignal: extras.processShutdownSignal } : {}),
             provenance: runExtras.provenance,
             forgeKind: effectiveConfig.forge,
             recordFindings: runExtras.recordFindings,
@@ -1818,7 +1851,7 @@ export async function processEngineTick(
     }
     return "processed";
   } catch (err) {
-    const shutdown = Boolean(extras.abortSignal?.aborted);
+    const shutdown = Boolean(extras.abortSignal?.aborted) || isPiShutdownInterrupted(err);
     const triedSuffix = describeTriedRunnersSuffix(err);
     const baseMessage = errorMessage(err);
     logger(
@@ -2056,6 +2089,23 @@ export async function processEngineTick(
     if (!shutdown && !abort.signal.aborted) {
       if (extras.breaker) extras.breaker.recordModelReached();
       else await store.recordRoleSuccess("engine");
+    }
+    if (isPiShutdownInterrupted(err)) {
+      // One-shot process shutdown: no settlement/cancel write, no failure
+      // publication; one fenced same-row release (or nonzero for reclaim).
+      const outcome = await releasePiShutdownLease({
+        store,
+        id: row.id,
+        jobKey: row.jobKey,
+        leasedBy,
+        logger,
+        recoverCommitted: async (current) => {
+          const publishedResult = await publishAndCompleteJob(store, api, config, current, logger);
+          recordJobCompleted(current.kind, publishedJobResult(current, publishedResult));
+        },
+      });
+      assertPiShutdownReleaseSettled(outcome, row.jobKey);
+      return "processed";
     }
     const settlement = await settleFailedEngineRow({
       store,

@@ -148,7 +148,7 @@ function parseCiWaitMarker(
   } else {
     return undefined;
   }
-  const firstSeen = Number(rest);
+  const firstSeen = Number(rest.split(":")[0]);
   if (!Number.isFinite(firstSeen)) return undefined;
   return { kind, firstSeen };
 }
@@ -1207,10 +1207,10 @@ export async function resolveCiGate(
   }
 ): Promise<CiGateResolution> {
   let wait: CiGateWait = DEFAULT_CI_GATE_WAIT;
-  let settingsRef = (opts.defaultBranch ?? "").trim();
   if (opts.policy) {
     wait = opts.policy.ciGateWait ?? effectiveCiGateWait(opts.policy.load);
   } else {
+    let settingsRef = (opts.defaultBranch ?? "").trim();
     if (!settingsRef && typeof api.getRepo === "function") {
       try {
         const info = await api.getRepo(opts.owner, opts.repo);
