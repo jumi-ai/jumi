@@ -229,22 +229,12 @@ async function recordStrictSiblingDeferral(opts: {
     );
     return false;
   }
-  try {
-    const recorded = await opts.slots.ensureAdmitNextDeferred(opts.owner, opts.repo, opts.baseBranch, opts.nowMs);
-    if (!recorded) {
-      opts.log?.(
-        `strict refresh defer failed: no durable obligation for ${opts.owner}/${opts.repo}#${opts.baseBranch} (${opts.reason})`
-      );
-      return false;
-    }
-    opts.log?.(
-      `strict refresh wake deferred for ${opts.owner}/${opts.repo}#${opts.baseBranch} (${opts.reason}; tick retries)`
-    );
-    return true;
-  } catch (err) {
-    opts.log?.(`strict refresh defer failed: ${errorMessage(err)}`);
-    return false;
-  }
+  const recorded = await recordStrictDeferral(opts.slots, opts.owner, opts.repo, opts.baseBranch, opts.nowMs, opts.log);
+  if (recorded === "failed") return false;
+  opts.log?.(
+    `strict refresh wake deferred for ${opts.owner}/${opts.repo}#${opts.baseBranch} (${opts.reason}; tick retries)`
+  );
+  return true;
 }
 
 /**
@@ -1396,59 +1386,6 @@ export async function shouldEnqueueStrictRefreshForPR(opts: {
   // the oldest's job so the caller enqueues it instead of dropping it. A
   // re-refresh of the already-held oldest is suppressed here: the holder
   // already has its job and the triggering PR's tip may be stale.
-  if (ready[0]?.number !== pr.number) {
-    let admitted: Pull | undefined;
-    try {
-      admitted = await reconcileStrictSlotForCandidates({
-        slots,
-        owner,
-        repo,
-        baseBranch,
-        baseSha: finalBase,
-        pulls,
-        ready,
-        policy,
-        api,
-        defaultBranch: opts.defaultBranch,
-        cloneUrl: opts.cloneUrl,
-        requiredContexts,
-        ...(opts.hasPendingFollowUp ? { hasPendingFollowUp: opts.hasPendingFollowUp } : {}),
-        ...(opts.reviewLast ? { reviewLast: true as const } : {}),
-        ...(collected.currentPrNumbers ? { currentPrNumbers: collected.currentPrNumbers } : {}),
-        ...(collected.deferredReason ? { deferredReason: collected.deferredReason } : {}),
-        ...(opts.outcome ? { outcome: opts.outcome } : {}),
-        nowMs: now,
-        log: opts.log,
-      });
-    } catch (err) {
-      opts.log?.(`strict refresh slot reconcile failed: ${errorMessage(err)}`);
-      if (opts.outcome) {
-        opts.outcome.deferred = true;
-        opts.outcome.reason ??= "slot reconcile failed";
-      }
-    }
-    if (collected.deferredReason || opts.outcome?.deferred) await recordSiblingDeferral();
-    if (!admitted || (heldBefore && admitted.number === heldBefore.prNumber)) return null;
-    return {
-      owner,
-      repo,
-      issueNumber: strictRefreshIssueNumber(admitted, owner, repo, policy.botUsername),
-      action: "push",
-      title: admitted.title,
-      body: admitted.body ?? "",
-      htmlUrl: admitted.html_url,
-      issueUpdatedAt: admitted.updated_at,
-      defaultBranch: opts.defaultBranch,
-      cloneUrl: opts.cloneUrl,
-      mode: "follow-up",
-      prNumber: admitted.number,
-      headSha: admitted.head.sha,
-      trigger: { event: "pull_request", sender: opts.sender ?? "pull_request" },
-      mergeOnly: true,
-      strictRefresh: true,
-      ...(finalBase ? { strictBaseSha: finalBase } : {}),
-    };
-  }
   let admitted: Pull | undefined;
   try {
     admitted = await reconcileStrictSlotForCandidates({
@@ -1480,26 +1417,21 @@ export async function shouldEnqueueStrictRefreshForPR(opts: {
     }
   }
   if (collected.deferredReason || opts.outcome?.deferred) await recordSiblingDeferral();
-  if (!admitted || admitted.number !== pr.number) return null;
-  return {
+  if (!admitted) return null;
+  const suppressed =
+    ready[0]?.number === pr.number
+      ? admitted.number !== pr.number
+      : Boolean(heldBefore && admitted.number === heldBefore.prNumber);
+  if (suppressed) return null;
+  return strictRefreshJobFor(admitted, {
     owner,
     repo,
-    issueNumber: strictRefreshIssueNumber(pr, owner, repo, policy.botUsername),
-    action: "push",
-    title: pr.title,
-    body: pr.body ?? "",
-    htmlUrl: pr.html_url,
-    issueUpdatedAt: pr.updated_at,
+    botUsername: policy.botUsername,
     defaultBranch: opts.defaultBranch,
     cloneUrl: opts.cloneUrl,
-    mode: "follow-up",
-    prNumber: pr.number,
-    headSha: pr.head.sha,
     trigger: { event: "pull_request", sender: opts.sender ?? "pull_request" },
-    mergeOnly: true,
-    strictRefresh: true,
-    ...(finalBase ? { strictBaseSha: finalBase } : {}),
-  };
+    baseSha: finalBase,
+  });
 }
 
 /**
