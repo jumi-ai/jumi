@@ -2103,7 +2103,7 @@ describe("gate-verified publish-github", () => {
         `last=""`,
         `for a in "$@"; do last="$a"; done`,
         `case "$*" in *" imagetools create "*) exit 0 ;; esac`,
-        `case "$last" in *@*) echo "Digest:    sha256:${"0".repeat(64)}"; exit 0 ;; *) echo "ERROR: not found" >&2; exit 1 ;; esac`,
+        `case "$last" in *@*) echo "Digest:    sha256:${"0".repeat(64)}"; exit 0 ;; *jumi-reviewer:v1.0.1) echo 'Head "https://ghcr.io/v2/jumi-ai/jumi-reviewer/manifests/v1.0.1": 404 Not Found' >&2; exit 1 ;; *jumi-worker:v1.0.1) echo 'Head "https://ghcr.io/v2/jumi-ai/jumi-worker/manifests/v1.0.1": 404 Not Found' >&2; exit 1 ;; esac`,
       ].join("\n");
       await withFakeBins({ docker: fakeBin("docker", body) }, async (env) => {
         const releaseScript = join(repoRoot, "scripts/opencode/src/release.ts");

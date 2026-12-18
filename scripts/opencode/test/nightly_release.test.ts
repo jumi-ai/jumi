@@ -1060,14 +1060,71 @@ describe("version destination preflight", () => {
     worker: { digest: workerDigest, source: `ghcr.io/jumi-ai/jumi-worker@${workerDigest}`, versionTag: workerTag },
   };
 
-  type Dest = "absent" | "exact" | "index-child" | "conflict" | "unreadable";
+  type Dest =
+    | "absent"
+    | "exact"
+    | "index-child"
+    | "index-wrong-platform"
+    | "index-no-platform"
+    | "index-ambiguous"
+    | "auth-404"
+    | "conflict"
+    | "unreadable";
 
-  function destResult(kind: Dest, tested: string): ImagetoolsResult {
-    if (kind === "absent") return { status: 1, stdout: "", stderr: "ERROR: not found" };
+  function destResult(kind: Dest, tested: string, versionTag: string): ImagetoolsResult {
+    const registry = versionTag.slice(0, versionTag.indexOf("/"));
+    const repoAndTag = versionTag.slice(versionTag.indexOf("/") + 1);
+    const repo = repoAndTag.slice(0, repoAndTag.lastIndexOf(":"));
+    const ver = repoAndTag.slice(repoAndTag.lastIndexOf(":") + 1);
+    const manifestUrl = `https://${registry}/v2/${repo}/manifests/${ver}`;
+    if (kind === "absent") {
+      return { status: 1, stdout: "", stderr: `Head "${manifestUrl}": 404 Not Found` };
+    }
+    if (kind === "auth-404") {
+      return {
+        status: 1,
+        stdout: "",
+        stderr: `ERROR: ${versionTag}: failed to fetch oauth token: Head "https://ghcr.io/token?scope=repository%3A${repo}%3Apull&service=ghcr.io": 404 Not Found`,
+      };
+    }
     if (kind === "unreadable") return { status: 1, stdout: "", stderr: "dial tcp: connection reset by peer" };
     if (kind === "conflict") return { status: 0, stdout: `Digest:    ${otherDigest}\n`, stderr: "" };
     if (kind === "index-child") {
-      return { status: 0, stdout: `Digest:    ${indexDigest}\nManifests:\n  Name:        x@${tested}\n`, stderr: "" };
+      return {
+        status: 0,
+        stdout:
+          `Digest:    ${indexDigest}\nMediaType: application/vnd.oci.image.index.v1+json\nManifests:\n` +
+          `  Name:        x@${tested}\n  MediaType:   application/vnd.oci.image.manifest.v1+json\n  Platform:    linux/amd64\n\n` +
+          `  Name:        x@${otherDigest}\n  MediaType:   application/vnd.oci.image.manifest.v1+json\n  Platform:    linux/arm64\n`,
+        stderr: "",
+      };
+    }
+    if (kind === "index-wrong-platform") {
+      return {
+        status: 0,
+        stdout:
+          `Digest:    ${indexDigest}\nMediaType: application/vnd.oci.image.index.v1+json\nManifests:\n` +
+          `  Name:        x@${otherDigest}\n  MediaType:   application/vnd.oci.image.manifest.v1+json\n  Platform:    linux/amd64\n\n` +
+          `  Name:        x@${tested}\n  MediaType:   application/vnd.oci.image.manifest.v1+json\n  Platform:    linux/arm64\n`,
+        stderr: "",
+      };
+    }
+    if (kind === "index-no-platform") {
+      return {
+        status: 0,
+        stdout: `Digest:    ${indexDigest}\nManifests:\n  Name:        x@${tested}\n`,
+        stderr: "",
+      };
+    }
+    if (kind === "index-ambiguous") {
+      return {
+        status: 0,
+        stdout:
+          `Digest:    ${indexDigest}\nManifests:\n` +
+          `  Name:        x@${otherDigest}\n  Platform:    linux/amd64\n\n` +
+          `  Name:        x@${tested}\n  Platform:    linux/amd64\n`,
+        stderr: "",
+      };
     }
     return { status: 0, stdout: `Digest:    ${tested}\n`, stderr: "" };
   }
@@ -1078,8 +1135,8 @@ describe("version destination preflight", () => {
       calls.push(args.join(" "));
       if (args[0] === "create") return { status: 0, stdout: "", stderr: "" };
       const ref = args.at(-1) ?? "";
-      if (ref === reviewerTag) return destResult(dests.reviewer, reviewerDigest);
-      if (ref === workerTag) return destResult(dests.worker, workerDigest);
+      if (ref === reviewerTag) return destResult(dests.reviewer, reviewerDigest, reviewerTag);
+      if (ref === workerTag) return destResult(dests.worker, workerDigest, workerTag);
       return { status: 0, stdout: `Digest:    ${otherDigest}\n`, stderr: "" };
     };
     return { calls, run };
@@ -1102,6 +1159,40 @@ describe("version destination preflight", () => {
     expect(() => promoteVersionRefs({ ...targets, runImagetools: run })).toThrow(
       /worker destination .* is indeterminate/
     );
+    expect(creates(calls)).toEqual([]);
+  });
+
+  test("an auth token endpoint 404 is indeterminate, not absent: zero creates", () => {
+    const { calls, run } = fakeRun({ reviewer: "absent", worker: "auth-404" });
+    expect(() => promoteVersionRefs({ ...targets, runImagetools: run })).toThrow(
+      /worker destination .* is indeterminate/
+    );
+    expect(calls).toContain(`inspect ${reviewerTag}`);
+    expect(calls).toContain(`inspect ${workerTag}`);
+    expect(creates(calls)).toEqual([]);
+  });
+
+  test("a tested digest carried only under a non-amd64 platform in an index conflicts: zero creates", () => {
+    const { calls, run } = fakeRun({ reviewer: "absent", worker: "index-wrong-platform" });
+    expect(() => promoteVersionRefs({ ...targets, runImagetools: run })).toThrow(
+      /worker destination .* already points at .*not tested digest/
+    );
+    expect(calls).toContain(`inspect ${reviewerTag}`);
+    expect(calls).toContain(`inspect ${workerTag}`);
+    expect(creates(calls)).toEqual([]);
+  });
+
+  test("an index child without a Platform line is incomplete evidence: zero creates", () => {
+    const { calls, run } = fakeRun({ reviewer: "absent", worker: "index-no-platform" });
+    expect(() => promoteVersionRefs({ ...targets, runImagetools: run })).toThrow(
+      /worker destination .* is indeterminate/
+    );
+    expect(creates(calls)).toEqual([]);
+  });
+
+  test("an index with two linux/amd64 images is ambiguous even when one is tested: zero creates", () => {
+    const { calls, run } = fakeRun({ reviewer: "absent", worker: "index-ambiguous" });
+    expect(() => promoteVersionRefs({ ...targets, runImagetools: run })).toThrow(/worker destination .* is ambiguous/);
     expect(creates(calls)).toEqual([]);
   });
 
@@ -1136,7 +1227,7 @@ describe("version destination preflight", () => {
     expect(creates(calls)).toEqual([]);
   });
 
-  test("inspect parsing stays fail-closed: no Digest line or auth failure is indeterminate, not-found is absent", () => {
+  test("inspect parsing stays fail-closed: only a definite exact-manifest not-found is absent", () => {
     expect(parseVersionDestinationInspect({ status: 0, stdout: "Name: x\n", stderr: "" })).toMatchObject({
       kind: "indeterminate",
     });
@@ -1147,18 +1238,125 @@ describe("version destination preflight", () => {
         stderr: "denied: requested access to the resource is denied",
       })
     ).toMatchObject({ kind: "indeterminate" });
+    // An auth token endpoint answering 404 is not a missing manifest, with
+    // or without the destination ref carried into the same error line.
+    const token404 =
+      'Head "https://ghcr.io/token?scope=repository%3Ajumi-ai%2Fjumi-worker%3Apull&service=ghcr.io": 404 Not Found';
+    expect(parseVersionDestinationInspect({ status: 1, stdout: "", stderr: token404 })).toMatchObject({
+      kind: "indeterminate",
+    });
+    expect(parseVersionDestinationInspect({ status: 1, stdout: "", stderr: token404 }, workerTag)).toMatchObject({
+      kind: "indeterminate",
+    });
     expect(
-      parseVersionDestinationInspect({ status: 1, stdout: "", stderr: 'Head "https://ghcr.io/v2/x": not found' })
+      parseVersionDestinationInspect(
+        {
+          status: 1,
+          stdout: "",
+          stderr: `ERROR: ${workerTag}: failed to fetch oauth token: ${token404}`,
+        },
+        workerTag
+      )
+    ).toMatchObject({ kind: "indeterminate" });
+    expect(
+      parseVersionDestinationInspect(
+        {
+          status: 1,
+          stdout: "",
+          stderr: 'Head "https://ghcr.io/auth?service=ghcr.io": 404 Not Found',
+        },
+        workerTag
+      )
+    ).toMatchObject({ kind: "indeterminate" });
+    // A bare not-found/404 with no destination evidence proves nothing.
+    expect(
+      parseVersionDestinationInspect({ status: 1, stdout: "", stderr: "ERROR: not found" }, workerTag)
+    ).toMatchObject({
+      kind: "indeterminate",
+    });
+    expect(
+      parseVersionDestinationInspect(
+        { status: 1, stdout: "", stderr: 'Head "https://ghcr.io/v2/x": not found' },
+        workerTag
+      )
+    ).toMatchObject({ kind: "indeterminate" });
+    // Definite not-found for the exact destination manifest is absent, in
+    // both the registry-URL and the full-ref error shapes.
+    const manifestUrl = "https://ghcr.io/v2/jumi-ai/jumi-worker/manifests/v13.0.1";
+    expect(
+      parseVersionDestinationInspect(
+        { status: 1, stdout: "", stderr: `Head "${manifestUrl}": 404 Not Found` },
+        workerTag
+      )
+    ).toEqual({ kind: "absent" });
+    expect(
+      parseVersionDestinationInspect({ status: 1, stdout: "", stderr: `Head "${manifestUrl}": not found` })
     ).toEqual({
       kind: "absent",
     });
     expect(
+      parseVersionDestinationInspect({ status: 1, stdout: "", stderr: `ERROR: ${workerTag}: not found` }, workerTag)
+    ).toEqual({ kind: "absent" });
+    // ...but that URL under another image's version tag is not evidence.
+    expect(
+      parseVersionDestinationInspect(
+        { status: 1, stdout: "", stderr: `Head "${manifestUrl}": 404 Not Found` },
+        reviewerTag
+      )
+    ).toMatchObject({ kind: "indeterminate" });
+  });
+
+  test("inspect parsing of an index counts only the proven linux/amd64 child digest", () => {
+    const indexStdout = (children: Array<{ digest: string; platform?: string }>): string =>
+      `Digest:    ${indexDigest}\nMediaType: application/vnd.oci.image.index.v1+json\nManifests:\n` +
+      children
+        .map(
+          (child) =>
+            `  Name:        x@${child.digest}\n  MediaType:   application/vnd.oci.image.manifest.v1+json\n` +
+            (child.platform ? `  Platform:    ${child.platform}\n` : "")
+        )
+        .join("\n");
+    expect(
       parseVersionDestinationInspect({
         status: 0,
-        stdout: `Digest:    ${indexDigest}\nManifests:\n  Name:        x@${workerDigest}\n`,
+        stdout: indexStdout([
+          { digest: workerDigest, platform: "linux/amd64" },
+          { digest: otherDigest, platform: "linux/arm64" },
+        ]),
         stderr: "",
       })
-    ).toEqual({ kind: "present", digests: [indexDigest, workerDigest] });
+    ).toEqual({ kind: "present", digests: [workerDigest] });
+    expect(
+      parseVersionDestinationInspect({
+        status: 0,
+        stdout: indexStdout([
+          { digest: otherDigest, platform: "linux/amd64" },
+          { digest: workerDigest, platform: "linux/arm64" },
+        ]),
+        stderr: "",
+      })
+    ).toEqual({ kind: "present", digests: [otherDigest] });
+    expect(
+      parseVersionDestinationInspect({
+        status: 0,
+        stdout: indexStdout([{ digest: workerDigest }]),
+        stderr: "",
+      })
+    ).toMatchObject({ kind: "indeterminate" });
+    // Name and Digest lines disagreeing inside one child is conflicting evidence.
+    expect(
+      parseVersionDestinationInspect({
+        status: 0,
+        stdout:
+          `Digest:    ${indexDigest}\nManifests:\n` +
+          `  Name:        x@${workerDigest}\n  Digest:      ${otherDigest}\n  Platform:    linux/amd64\n`,
+        stderr: "",
+      })
+    ).toMatchObject({ kind: "indeterminate" });
+    expect(parseVersionDestinationInspect({ status: 0, stdout: `Digest:    ${workerDigest}\n`, stderr: "" })).toEqual({
+      kind: "present",
+      digests: [workerDigest],
+    });
   });
 });
 
@@ -1168,11 +1366,38 @@ describe("version destination preflight CLI (fake docker)", () => {
   const otherDigest = `sha256:${"d".repeat(64)}`;
   const indexDigest = `sha256:${"e".repeat(64)}`;
   const version = "v13.0.1";
-  const absentShell = `echo "ERROR: not found" >&2; exit 1`;
+  const absentShellFor = (repo: string): string =>
+    `echo 'Head "https://ghcr.io/v2/jumi-ai/${repo}/manifests/${version}": 404 Not Found' >&2; exit 1`;
+  const reviewerAbsentShell = absentShellFor("jumi-reviewer");
+  const workerAbsentShell = absentShellFor("jumi-worker");
+  const authTokenShell =
+    `echo 'ERROR: ghcr.io/jumi-ai/jumi-worker:${version}: failed to fetch oauth token: ` +
+    `Head "https://ghcr.io/token?scope=repository%3Ajumi-ai%2Fjumi-worker%3Apull&service=ghcr.io": 404 Not Found' >&2; exit 1`;
   const unreadableShell = `echo "dial tcp: connection reset by peer" >&2; exit 1`;
   const exactShell = (digest: string): string => `echo "Digest:    ${digest}"; exit 0`;
   const indexChildShell = (tested: string): string =>
-    `echo "Digest:    ${indexDigest}"; echo "Manifests:"; echo "  Name:        ghcr.io/x@${tested}"; exit 0`;
+    [
+      `echo "Digest:    ${indexDigest}"`,
+      `echo "MediaType: application/vnd.oci.image.index.v1+json"`,
+      `echo "Manifests:"`,
+      `echo "  Name:        ghcr.io/x@${tested}"`,
+      `echo "  MediaType:   application/vnd.oci.image.manifest.v1+json"`,
+      `echo "  Platform:    linux/amd64"`,
+      `exit 0`,
+    ].join("; ");
+  const wrongPlatformIndexShell: string = [
+    `echo "Digest:    ${indexDigest}"`,
+    `echo "MediaType: application/vnd.oci.image.index.v1+json"`,
+    `echo "Manifests:"`,
+    `echo "  Name:        ghcr.io/x@${otherDigest}"`,
+    `echo "  MediaType:   application/vnd.oci.image.manifest.v1+json"`,
+    `echo "  Platform:    linux/amd64"`,
+    `echo ""`,
+    `echo "  Name:        ghcr.io/x@${workerDigest}"`,
+    `echo "  MediaType:   application/vnd.oci.image.manifest.v1+json"`,
+    `echo "  Platform:    linux/arm64"`,
+    `exit 0`,
+  ].join("; ");
 
   function fakeDockerBody(reviewerDest: string, workerDest: string): string {
     return [
@@ -1234,7 +1459,7 @@ describe("version destination preflight CLI (fake docker)", () => {
   }
 
   test("absent reviewer ref plus conflicting worker ref: zero writes", async () => {
-    await withFakeDocker(absentShell, exactShell(otherDigest), async (argsLog) => {
+    await withFakeDocker(reviewerAbsentShell, exactShell(otherDigest), async (argsLog) => {
       const result = await runPromoteCli(argsLog);
       expect(result.code).not.toBe(0);
       expect(result.stderr).toContain("already points at");
@@ -1246,7 +1471,7 @@ describe("version destination preflight CLI (fake docker)", () => {
   });
 
   test("unreadable worker destination: zero writes", async () => {
-    await withFakeDocker(absentShell, unreadableShell, async (argsLog) => {
+    await withFakeDocker(reviewerAbsentShell, unreadableShell, async (argsLog) => {
       const result = await runPromoteCli(argsLog);
       expect(result.code).not.toBe(0);
       expect(result.stderr).toContain("is indeterminate");
@@ -1267,8 +1492,31 @@ describe("version destination preflight CLI (fake docker)", () => {
     });
   });
 
+  test("auth token endpoint 404 on the worker destination: zero writes", async () => {
+    await withFakeDocker(reviewerAbsentShell, authTokenShell, async (argsLog) => {
+      const result = await runPromoteCli(argsLog);
+      expect(result.code).not.toBe(0);
+      expect(result.stderr).toContain("is indeterminate");
+      const log = await readLog(argsLog);
+      expect(log).toContain(`imagetools inspect ghcr.io/jumi-ai/jumi-reviewer:${version}`);
+      expect(log).toContain(`imagetools inspect ghcr.io/jumi-ai/jumi-worker:${version}`);
+      expect(log.match(/imagetools create/g) ?? []).toHaveLength(0);
+    });
+  });
+
+  test("tested worker digest only under linux/arm64 in an index: zero writes", async () => {
+    await withFakeDocker(reviewerAbsentShell, wrongPlatformIndexShell, async (argsLog) => {
+      const result = await runPromoteCli(argsLog);
+      expect(result.code).not.toBe(0);
+      expect(result.stderr).toContain("already points at");
+      expect(result.stderr).toContain("not tested digest");
+      const log = await readLog(argsLog);
+      expect(log.match(/imagetools create/g) ?? []).toHaveLength(0);
+    });
+  });
+
   test("both destinations absent: exactly the two tested digests are created", async () => {
-    await withFakeDocker(absentShell, absentShell, async (argsLog) => {
+    await withFakeDocker(reviewerAbsentShell, workerAbsentShell, async (argsLog) => {
       const result = await runPromoteCli(argsLog);
       expect(result.code).toBe(0);
       const out = JSON.parse(result.stdout) as { reviewer: { action: string }; worker: { action: string } };

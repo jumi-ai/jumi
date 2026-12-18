@@ -300,28 +300,141 @@ function imagetoolsDetail(result: ImagetoolsResult): string {
   return detail || `imagetools exited ${result.status} with no output`;
 }
 
+const NOT_FOUND_INDICATOR_RE = /not found|manifest unknown|MANIFEST_UNKNOWN|no such manifest|name unknown|\b404\b/i;
+const MANIFEST_NOT_FOUND_CODE_RE = /manifest unknown|MANIFEST_UNKNOWN|no such manifest|name unknown/i;
+// An auth/token, permission, or intermediary failure anywhere in the error
+// makes the whole response ambiguous, even when it also carries a 404 or
+// not-found phrase: only a definite not-found for the exact destination
+// manifest may authorize a create.
+const AMBIGUOUS_INSPECT_RE = /token|auth|bearer|denied|credential|proxy|\b401\b|\b403\b/i;
+
+/**
+ * Whether a failed inspect proves the exact destination manifest absent:
+ * a not-found indicator tied to the destination itself (its full version
+ * ref in the error, or the registry's `/v2/<repo>/manifests/<tag>` URL),
+ * with no auth/intermediary ambiguity in the detail. A bare
+ * `404`/"not found" (e.g. from an auth token endpoint) proves nothing
+ * about the destination manifest and stays indeterminate.
+ */
+function isDefiniteManifestAbsent(detail: string, versionTag?: string): boolean {
+  if (AMBIGUOUS_INSPECT_RE.test(detail)) return false;
+  if (versionTag) {
+    if (detail.includes(versionTag) && NOT_FOUND_INDICATOR_RE.test(detail)) return true;
+    const slash = versionTag.indexOf("/");
+    const colon = versionTag.lastIndexOf(":");
+    if (slash > 0 && colon > slash) {
+      const registry = versionTag.slice(0, slash);
+      const repo = versionTag.slice(slash + 1, colon);
+      const tag = versionTag.slice(colon + 1);
+      if (
+        repo &&
+        tag &&
+        detail.includes(`${registry}/v2/${repo}/manifests/${tag}`) &&
+        NOT_FOUND_INDICATOR_RE.test(detail)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+  return (
+    (/\/v2\/\S+\/manifests\/\S+/.test(detail) && NOT_FOUND_INDICATOR_RE.test(detail)) ||
+    MANIFEST_NOT_FOUND_CODE_RE.test(detail)
+  );
+}
+
+function isLinuxAmd64Platform(platform: string): boolean {
+  return /^linux\/amd64(?:\/\S+)?$/.test(platform.trim().toLowerCase());
+}
+
+interface IndexChild {
+  digest?: string;
+  platform?: string;
+  conflict?: boolean;
+}
+
+/** Parse the child blocks of an image-index inspect (`Manifests:` section). */
+function parseIndexChildren(stdout: string): IndexChild[] {
+  const lines = stdout.split(/\r?\n/);
+  const section = lines.findIndex((line) => /^\s*Manifests:\s*$/.test(line));
+  if (section < 0) return [];
+  const children: IndexChild[] = [];
+  let current: IndexChild | null = null;
+  const flush = (): void => {
+    if (current) children.push(current);
+    current = null;
+  };
+  for (const line of lines.slice(section + 1)) {
+    // A new unindented section heading (e.g. `Labels:`) ends the manifest list.
+    if (/^\S[^:]*:\s*$/.test(line)) break;
+    const nameMatch = /^\s*Name:\s*(\S+)/.exec(line);
+    if (nameMatch) {
+      flush();
+      current = {};
+      const atDigest = /@(sha256:[0-9a-f]{64})\b/.exec(nameMatch[1] ?? "")?.[1];
+      if (atDigest) current.digest = atDigest;
+    }
+    const digestLine = /^\s*Digest:\s*(sha256:[0-9a-f]{64})\s*$/.exec(line)?.[1];
+    if (digestLine) {
+      current ??= {};
+      if (current.digest && current.digest !== digestLine) current.conflict = true;
+      current.digest ??= digestLine;
+    }
+    const platform = /^\s*Platform:\s*(\S+)/.exec(line)?.[1];
+    if (platform) {
+      current ??= {};
+      current.platform ??= platform;
+    }
+  }
+  flush();
+  return children;
+}
+
 /**
  * Classify one `docker buildx imagetools inspect` run for a version
- * destination. Fail closed: only a recognizable not-found is "absent", and
- * a successful inspect without a `Digest:` line is indeterminate (never a
- * guess). A present index reports its own digest plus every child manifest
- * digest (`Name: ...@sha256:…` lines), so a tested digest carried through
- * an image index still counts as an exact match.
+ * destination. Fail closed: only a definite not-found for the exact
+ * destination manifest is "absent" (see `isDefiniteManifestAbsent`), and a
+ * successful inspect without a `Digest:` line is indeterminate (never a
+ * guess). A present direct manifest contributes its digest. A present
+ * image index contributes only the digests proven to be its linux/amd64
+ * image (each child block must carry a digest and a `Platform:` line), so
+ * a tested digest listed under another platform — or carried by an index
+ * whose platform evidence is missing — never counts as an exact match.
+ * Pass `versionTag` (the promotion path always does) to anchor the
+ * not-found evidence to the exact destination ref.
  */
-export function parseVersionDestinationInspect(result: ImagetoolsResult): VersionDestinationState {
+export function parseVersionDestinationInspect(result: ImagetoolsResult, versionTag?: string): VersionDestinationState {
   if (result.status === 0) {
     const top = /^\s*Digest:\s*(sha256:[0-9a-f]{64})\s*$/m.exec(result.stdout)?.[1];
     if (!top) {
       return { kind: "indeterminate", detail: `inspect output has no Digest line: ${imagetoolsDetail(result)}` };
     }
-    const digests = [top];
-    for (const match of result.stdout.matchAll(/@(sha256:[0-9a-f]{64})/g)) {
-      if (match[1] && !digests.includes(match[1])) digests.push(match[1]);
+    if (!/^\s*Manifests:\s*$/m.test(result.stdout)) {
+      return { kind: "present", digests: [top] };
+    }
+    const children = parseIndexChildren(result.stdout);
+    if (children.length === 0) {
+      return {
+        kind: "indeterminate",
+        detail: `inspect output is an index with no parseable child manifests: ${imagetoolsDetail(result)}`,
+      };
+    }
+    if (children.some((child) => child.conflict || !child.digest || !child.platform)) {
+      return {
+        kind: "indeterminate",
+        detail: `inspect output is an index with incomplete or conflicting child evidence (every child needs one digest and a Platform line): ${imagetoolsDetail(result)}`,
+      };
+    }
+    const digests: string[] = [];
+    for (const child of children) {
+      if (child.digest && child.platform && isLinuxAmd64Platform(child.platform) && !digests.includes(child.digest)) {
+        digests.push(child.digest);
+      }
     }
     return { kind: "present", digests };
   }
   const detail = imagetoolsDetail(result);
-  if (/not found|no such manifest|manifest unknown|name unknown|\b404\b/i.test(detail)) {
+  if (isDefiniteManifestAbsent(detail, versionTag)) {
     return { kind: "absent" };
   }
   return { kind: "indeterminate", detail };
@@ -351,8 +464,12 @@ export type VersionPromotionAction = "created" | "skipped-exact";
  * runs, so a conflicting or indeterminate destination — or an unreadable
  * source — fails with zero registry writes instead of leaving one image
  * promoted under a version the other image (or the GitHub release) does not
- * share. An exact match, including one carried through an image index, is
- * left untouched, which is what makes a retry after a partial create safe.
+ * share. An exact match — a direct manifest with the tested digest, or an
+ * image index whose single linux/amd64 child is the tested digest — is
+ * left untouched, which is what makes a retry after a partial create safe;
+ * an index that carries the tested digest only under another platform, or
+ * several linux/amd64 images, is conflicting/ambiguous evidence and fails
+ * before either ref is written.
  */
 export function promoteVersionRefs(opts: {
   reviewer: VersionPromotionTarget;
@@ -376,7 +493,11 @@ export function promoteVersionRefs(opts: {
         `refusing version promotion: ${name} source ${target.source} is unreadable: ${imagetoolsDetail(source)}`
       );
     }
-    return { name, target, state: parseVersionDestinationInspect(run(["inspect", target.versionTag])) };
+    return {
+      name,
+      target,
+      state: parseVersionDestinationInspect(run(["inspect", target.versionTag]), target.versionTag),
+    };
   });
   for (const { name, target, state } of plans) {
     if (state.kind === "indeterminate") {
@@ -384,9 +505,15 @@ export function promoteVersionRefs(opts: {
         `refusing version promotion: ${name} destination ${target.versionTag} is indeterminate (expected absent or tested digest ${target.digest}): ${state.detail}`
       );
     }
-    if (state.kind === "present" && !state.digests.includes(target.digest)) {
+    if (state.kind === "present" && state.digests.includes(target.digest) && state.digests.length > 1) {
       throw new Error(
-        `refusing version promotion: ${name} destination ${target.versionTag} already points at ${state.digests.join(", ")}, not tested digest ${target.digest}`
+        `refusing version promotion: ${name} destination ${target.versionTag} is ambiguous: index carries multiple linux/amd64 images (${state.digests.join(", ")}), expected exactly the tested digest ${target.digest}`
+      );
+    }
+    if (state.kind === "present" && !state.digests.includes(target.digest)) {
+      const pointedAt = state.digests.length > 0 ? state.digests.join(", ") : "an index with no linux/amd64 image";
+      throw new Error(
+        `refusing version promotion: ${name} destination ${target.versionTag} already points at ${pointedAt}, not tested digest ${target.digest}`
       );
     }
   }
