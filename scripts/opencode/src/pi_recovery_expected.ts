@@ -15,23 +15,16 @@
  */
 
 import type { AutomergeLabelList } from "./automerge_decision.ts";
+import { derivePiReviewOutcome } from "./pi_review_publication.ts";
 import type { Forge } from "./ports.ts";
 import type { RepoPolicyFileApi } from "./repo_policy.ts";
 import {
-  derivePublishedReviewOutcome,
   needsSingleFilePath,
-  outcomeNeedsSuggestionHold,
   type PublishedReviewOutcome,
   prepareReviewComment,
-  type ReviewStatusHoldInput,
   singleFilePathFromFiles,
 } from "./review_effective.ts";
-import {
-  effectivePolicyFromPublishPolicy,
-  loadReviewPublishPolicyStrict,
-  type ReviewPublishPolicy,
-  resolveReviewStatusHold,
-} from "./review_publish_policy.ts";
+import { loadReviewPublishPolicy, type ReviewPublishPolicy, resolveReviewStatusHold } from "./review_publish_policy.ts";
 import type { SkipLatchStore } from "./skip_latches.ts";
 import { errorMessage } from "./util/error.ts";
 
@@ -86,14 +79,17 @@ export async function resolvePiRecoveryOutcome(
   }
   let policy: ReviewPublishPolicy;
   try {
-    policy = await loadReviewPublishPolicyStrict({
-      api: opts.api,
-      owner: opts.owner,
-      repo: opts.repo,
-      blockingQuestionAuthors: opts.blockingQuestionAuthors,
-      trustedSenderLogins: opts.trustedSenderLogins,
-      log: opts.log,
-    });
+    policy = await loadReviewPublishPolicy(
+      {
+        api: opts.api,
+        owner: opts.owner,
+        repo: opts.repo,
+        blockingQuestionAuthors: opts.blockingQuestionAuthors,
+        trustedSenderLogins: opts.trustedSenderLogins,
+        log: opts.log,
+      },
+      { strict: true }
+    );
   } catch (err) {
     throw new Error(`pi recovery withholds writes for row ${opts.rowId}: policy unreadable: ${errorMessage(err)}`);
   }
@@ -109,38 +105,34 @@ export async function resolvePiRecoveryOutcome(
       );
     }
   }
-  const deriveInput = {
+  return derivePiReviewOutcome({
     markdown: opts.markdown,
-    policy: effectivePolicyFromPublishPolicy(policy),
-    ...(singleFilePath !== undefined ? { singleFilePath } : {}),
-    ...(opts.runner !== undefined ? { runner: opts.runner } : {}),
-    ...(opts.previousFindings ? { previousFindings: opts.previousFindings } : {}),
-    ...(opts.reviewRound !== undefined ? { reviewRound: opts.reviewRound } : {}),
-    ...(prAuthor !== undefined ? { prAuthor } : {}),
-  };
-  let outcome = derivePublishedReviewOutcome(deriveInput);
-  if (outcomeNeedsSuggestionHold(outcome)) {
-    let statusHold: ReviewStatusHoldInput;
-    try {
-      statusHold = await resolveReviewStatusHold({
-        api: opts.api,
-        owner: opts.owner,
-        repo: opts.repo,
-        prNumber: opts.prNumber,
-        botUsername: opts.botUsername,
-        pr,
-        policy,
-        automergeEnabled: opts.automergeEnabled,
-        skipLatches: opts.skipLatches,
-        strictLatch: true,
-        log: opts.log,
-      });
-    } catch (err) {
-      throw new Error(
-        `pi recovery withholds writes for row ${opts.rowId}: suggestion hold unreadable: ${errorMessage(err)}`
-      );
-    }
-    outcome = derivePublishedReviewOutcome({ ...deriveInput, statusHold }) ?? outcome;
-  }
-  return outcome;
+    policy,
+    runner: opts.runner,
+    previousFindings: opts.previousFindings,
+    reviewRound: opts.reviewRound,
+    prAuthor,
+    singleFilePath,
+    resolveHold: async () => {
+      try {
+        return await resolveReviewStatusHold({
+          api: opts.api,
+          owner: opts.owner,
+          repo: opts.repo,
+          prNumber: opts.prNumber,
+          botUsername: opts.botUsername,
+          pr,
+          policy,
+          automergeEnabled: opts.automergeEnabled,
+          skipLatches: opts.skipLatches,
+          strictLatch: true,
+          log: opts.log,
+        });
+      } catch (err) {
+        throw new Error(
+          `pi recovery withholds writes for row ${opts.rowId}: suggestion hold unreadable: ${errorMessage(err)}`
+        );
+      }
+    },
+  });
 }

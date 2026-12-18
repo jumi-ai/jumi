@@ -22,7 +22,6 @@ import {
   isMaintainerQuestionsHoldEnabled,
   isOwnerFileUnreadableError,
   isRiskBlockingEnabled,
-  loadEffectiveBlockingQuestionAuthors,
   type RepoSettingsLoad,
 } from "./repo_settings.ts";
 import type { EffectiveReviewPolicy, ReviewStatusHoldInput } from "./review_effective.ts";
@@ -65,109 +64,109 @@ export interface ReviewPublishPolicyInput {
 }
 
 /**
- * Fail-open policy load matching the publisher's long-standing block:
- * missing/invalid/unreadable repository settings contribute nothing, while
- * an owner-file lookup error denies trust and leaves the owner/repo lists
- * out. Never throws.
+ * Load the effective posting policy once: `getRepo` -> owner lists -> a
+ * single `resolveRepoPolicy` read whose load derives both the hold
+ * settings/trust and the blocking-question union (deployment + owner +
+ * repository), so a new policy key lands in this one path. Fail-open
+ * (the default) matches the publisher's long-standing block and never
+ * throws: missing/invalid/unreadable repository settings contribute
+ * nothing beyond the deployment+owner union, while an owner-file lookup
+ * error denies trust (`holdTrusted: []`) and leaves the owner/repo lists
+ * out. Strict (`{ strict: true }`, recovery without a saved outcome)
+ * propagates any forge read error so callers withhold writes instead of
+ * guessing a weaker gate; missing or invalid settings files keep their
+ * documented fail-open semantics.
  */
-export async function loadReviewPublishPolicy(input: ReviewPublishPolicyInput): Promise<ReviewPublishPolicy> {
+export async function loadReviewPublishPolicy(
+  input: ReviewPublishPolicyInput,
+  opts?: { strict?: boolean }
+): Promise<ReviewPublishPolicy> {
+  const strict = opts?.strict === true;
   const log = input.log ?? (() => undefined);
-  let blockingQuestionAuthors = input.blockingQuestionAuthors;
-  let suggestionCap = MAX_SUGGESTION_FINDINGS;
-  let settingsForHold: RepoSettingsLoad | undefined;
-  let holdTrusted: readonly string[] | undefined;
+  // Deployment-only fallback: no settings read landed. Fail-open keeps the
+  // publisher's historical `holdTrusted: undefined` (label admission falls
+  // back to the collaborator check); strict normalizes a raw deployment
+  // `[]` (unset env) to unconfigured instead of an explicit deny-all.
+  const deploymentOnly = (defaultBranch: string): ReviewPublishPolicy => ({
+    blockingQuestionAuthors: input.blockingQuestionAuthors,
+    suggestionCap: MAX_SUGGESTION_FINDINGS,
+    settingsForHold: undefined,
+    holdTrusted: strict ? normalizeBlankTrustedSenders(input.trustedSenderLogins) : undefined,
+    defaultBranch,
+  });
+  const ownerDenied = (
+    err: unknown,
+    blockingQuestionAuthors: readonly string[] | undefined,
+    defaultBranch: string
+  ): ReviewPublishPolicy => ({
+    blockingQuestionAuthors,
+    suggestionCap: MAX_SUGGESTION_FINDINGS,
+    settingsForHold: {
+      state: "invalid",
+      error: `owner file ".jumi.yml" unreadable: ${errorMessage(err)}`,
+    },
+    holdTrusted: [],
+    defaultBranch,
+  });
   let defaultBranch = "";
+  let ownerLogins: readonly string[] | undefined;
   try {
     const repoInfo = await input.api.getRepo(input.owner, input.repo);
     defaultBranch = repoInfo.default_branch?.trim() ? repoInfo.default_branch : "";
-    if (defaultBranch) {
-      const ownerLists = await loadOwnerLoginLists(input.api, input.owner, log);
-      blockingQuestionAuthors = await loadEffectiveBlockingQuestionAuthors(
-        input.api,
-        input.owner,
-        input.repo,
-        defaultBranch,
-        input.blockingQuestionAuthors,
-        { ownerLogins: ownerLists.blockingQuestionAuthors, log }
-      );
-      try {
-        const holdPolicy = await resolveRepoPolicy(
-          { api: input.api, owner: input.owner, repo: input.repo, ref: defaultBranch },
-          fallbackPolicyDeployment({ trustedSenderLogins: input.trustedSenderLogins }),
-          { onUnreadable: "throw" }
-        );
-        settingsForHold = holdPolicy.load;
-        holdTrusted = holdPolicy.trustedSenderLogins;
-        if (settingsForHold.state === "valid") {
-          suggestionCap = effectiveSuggestionCap(settingsForHold, MAX_SUGGESTION_FINDINGS);
-        }
-      } catch (holdErr) {
-        if (isOwnerFileUnreadableError(holdErr)) {
-          holdTrusted = [];
-          settingsForHold = {
-            state: "invalid",
-            error: `owner file ".jumi.yml" unreadable: ${errorMessage(holdErr)}`,
-          };
-        }
-      }
-    }
-  } catch (outerErr) {
-    if (isOwnerFileUnreadableError(outerErr)) {
-      holdTrusted = [];
-      settingsForHold = {
-        state: "invalid",
-        error: `owner file ".jumi.yml" unreadable: ${errorMessage(outerErr)}`,
-      };
-      defaultBranch = "";
-    }
+    if (!defaultBranch) return deploymentOnly(defaultBranch);
+    ownerLogins = (await loadOwnerLoginLists(input.api, input.owner, log)).blockingQuestionAuthors;
+  } catch (err) {
+    if (strict) throw err;
+    if (isOwnerFileUnreadableError(err)) return ownerDenied(err, input.blockingQuestionAuthors, "");
+    return deploymentOnly(defaultBranch);
   }
-  return { blockingQuestionAuthors, suggestionCap, settingsForHold, holdTrusted, defaultBranch };
-}
-
-/**
- * Strict policy load for recovery without a saved outcome. Any forge read
- * error propagates so callers withhold writes and use bounded reclaim;
- * missing or invalid settings files keep their documented fail-open
- * semantics.
- */
-export async function loadReviewPublishPolicyStrict(input: ReviewPublishPolicyInput): Promise<ReviewPublishPolicy> {
-  const log = input.log ?? (() => undefined);
-  const repoInfo = await input.api.getRepo(input.owner, input.repo);
-  const defaultBranch = repoInfo.default_branch?.trim() ? repoInfo.default_branch : "";
-  if (!defaultBranch) {
+  // One settings read (`onUnreadable: "throw"`) serves hold settings/trust
+  // and the blocking-question union, exactly as the publisher derives them
+  // (`resolveRepoPolicy` -> owner/repo trusted senders capped by the
+  // deployment list; `[]` from an unset deployment list becomes
+  // `undefined`, never a deny-all raw list).
+  let settings: RepoSettingsLoad;
+  let holdTrusted: readonly string[] | undefined;
+  try {
+    const holdPolicy = await resolveRepoPolicy(
+      { api: input.api, owner: input.owner, repo: input.repo, ref: defaultBranch },
+      fallbackPolicyDeployment({ trustedSenderLogins: input.trustedSenderLogins }),
+      { onUnreadable: "throw" }
+    );
+    settings = holdPolicy.load;
+    holdTrusted = holdPolicy.trustedSenderLogins;
+  } catch (err) {
+    if (strict) throw err;
+    log(`blocking settings unreadable for ${input.owner}/${input.repo}@${defaultBranch}: ${errorMessage(err)}`);
+    // The settings read itself failed: fall back to the deployment+owner
+    // union (never a weaker trust answer than the owner list allows).
+    const fallbackAuthors = effectiveBlockingQuestionAuthors(
+      input.blockingQuestionAuthors,
+      { state: "missing" },
+      {
+        ownerLogins,
+      }
+    );
+    if (isOwnerFileUnreadableError(err)) return ownerDenied(err, fallbackAuthors, defaultBranch);
     return {
-      blockingQuestionAuthors: input.blockingQuestionAuthors,
+      blockingQuestionAuthors: fallbackAuthors,
       suggestionCap: MAX_SUGGESTION_FINDINGS,
       settingsForHold: undefined,
-      // A raw deployment `[]` (unset env) is unconfigured, not an explicit
-      // deny-all list: normalize it the way the publisher's effective
-      // derivation does so label admission falls back to collaborator check.
-      holdTrusted: normalizeBlankTrustedSenders(input.trustedSenderLogins),
+      holdTrusted: undefined,
       defaultBranch,
     };
   }
-  const ownerLists = await loadOwnerLoginLists(input.api, input.owner, log);
-  // Derive hold settings/trust exactly as the publisher does
-  // (`resolveRepoPolicy` -> owner/repo trusted senders capped by the
-  // deployment list; `[]` from an unset deployment list becomes
-  // `undefined`, never a deny-all raw list). `onUnreadable: "throw"`
-  // keeps strict recovery withholding writes on a policy read error.
-  const holdPolicy = await resolveRepoPolicy(
-    { api: input.api, owner: input.owner, repo: input.repo, ref: defaultBranch },
-    fallbackPolicyDeployment({ trustedSenderLogins: input.trustedSenderLogins }),
-    { onUnreadable: "throw" }
-  );
-  const settings = holdPolicy.load;
-  const blockingQuestionAuthors = effectiveBlockingQuestionAuthors(input.blockingQuestionAuthors, settings, {
-    ownerLogins: ownerLists.blockingQuestionAuthors,
-  });
-  const suggestionCap =
-    settings.state === "valid" ? effectiveSuggestionCap(settings, MAX_SUGGESTION_FINDINGS) : MAX_SUGGESTION_FINDINGS;
+  if (settings.state === "invalid") {
+    log(`blocking settings invalid for ${input.owner}/${input.repo}@${defaultBranch}: ${settings.error}`);
+  }
   return {
-    blockingQuestionAuthors,
-    suggestionCap,
+    blockingQuestionAuthors: effectiveBlockingQuestionAuthors(input.blockingQuestionAuthors, settings, {
+      ownerLogins,
+    }),
+    suggestionCap:
+      settings.state === "valid" ? effectiveSuggestionCap(settings, MAX_SUGGESTION_FINDINGS) : MAX_SUGGESTION_FINDINGS,
     settingsForHold: settings,
-    holdTrusted: holdPolicy.trustedSenderLogins,
+    holdTrusted,
     defaultBranch,
   };
 }
