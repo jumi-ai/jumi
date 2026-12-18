@@ -170,6 +170,10 @@ async function releaseOne(
     nowMs,
   });
   if (result.status === "released") {
+    if (result.holdChanged) {
+      opts.logger(`followup-ci-hold yield ${hold.jobKey} (release conflict)`);
+      return "none";
+    }
     opts.logger(`followup-ci-hold release ${hold.jobKey} delivery=${delivery} (${reason})`);
     if (result.queued || result.holdDeleted) {
       await clearSitBestEffort(opts.sits, hold.owner, hold.repo, hold.issueNumber, opts.logger);
@@ -178,7 +182,7 @@ async function releaseOne(
   }
   if (result.status === "waiting") {
     opts.logger(`followup-ci-hold retain ${hold.jobKey} (release deferred: ${result.reason ?? "hold retained"})`);
-    return "rearmed";
+    return result.holdChanged ? "none" : "rearmed";
   }
   opts.logger(
     `followup-ci-hold release failed for ${hold.jobKey}: ${result.reason ?? "neither hold nor wake durable"}`
@@ -195,8 +199,9 @@ async function retainHold(
 ): Promise<RecoveryOutcome> {
   const due = nextFollowUpHoldDueMs(hold.firstSeenMs, hold.waitUntilMs, nowMs);
   const written = await writeHoldDueMs(store, hold, due, logger);
+  if (written === "gone" || written === "stale") return "none";
   logger(`followup-ci-hold retain ${hold.jobKey} (${reason}) due=${new Date(due).toISOString()}`);
-  return written === "gone" ? "none" : "rearmed";
+  return "rearmed";
 }
 
 async function retireHold(
@@ -207,6 +212,10 @@ async function retireHold(
 ): Promise<RecoveryOutcome> {
   const { holdStore: store, logger } = opts;
   const state = await retireHoldDurably(store, hold, nowMs, logger);
+  if (state === "stale") {
+    logger(`followup-ci-hold yield ${hold.jobKey} (retire conflict)`);
+    return "none";
+  }
   logger(`followup-ci-hold drop ${hold.jobKey} (${reason})`);
   if (state === "deleted") {
     await clearSitBestEffort(opts.sits, hold.owner, hold.repo, hold.issueNumber, logger);
@@ -262,11 +271,13 @@ async function processDueHold(
       await clearSitBestEffort(opts.sits, hold.owner, hold.repo, hold.issueNumber, logger);
       return "dropped";
     }
+    if (deleted === "stale") return "none";
     const reread = await writeHoldDueMs(store, hold, followUpHoldWriteRetryDueMs(nowMs), logger);
     if (reread === "gone") {
       await clearSitBestEffort(opts.sits, hold.owner, hold.repo, hold.issueNumber, logger);
       return "dropped";
     }
+    if (reread === "stale") return "none";
     return "rearmed";
   }
 
@@ -289,12 +300,14 @@ async function processDueHold(
         logger(`followup-ci-hold consume durable release ${hold.jobKey}`);
         return "none";
       }
+      if (deleted === "stale") return "none";
       const reread = await writeHoldDueMs(store, hold, followUpHoldWriteRetryDueMs(nowMs), logger);
       if (reread === "gone") {
         await clearSitBestEffort(opts.sits, hold.owner, hold.repo, hold.issueNumber, logger);
         logger(`followup-ci-hold consume durable release ${hold.jobKey}`);
         return "none";
       }
+      if (reread === "stale") return "none";
       return "rearmed";
     }
     if (state === "unknown" || state === "unavailable") {

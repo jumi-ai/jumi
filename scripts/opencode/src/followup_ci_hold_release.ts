@@ -2,21 +2,26 @@
  * Durable consumption and release for follow-up CI holds.
  *
  * A hold is consumed only after the equivalent worker job or pending wake
- * cause is durable in `review_jobs` or `follow_up_wake_causes`. Failed or
- * uncertain writes reread durable state, retry only the outstanding step, and
- * keep the hold for a backed-off later pass instead of deleting it first.
+ * cause is durable in `review_jobs` or `follow_up_wake_causes`. Every write is
+ * conditional on the observed hold row; a zero-row match or an unreadable
+ * conflict yields to the next due pass instead of deleting or rescheduling a
+ * newer refresher. After a write error the row is reread to confirm the
+ * effect or defer the outstanding step.
  */
 import {
   deleteFollowUpCiHold,
   type FollowUpCiHoldRow,
   findFollowUpCiHold,
+  holdRowMatches,
   rearmFollowUpCiHold,
   setFollowUpCiHoldDelivery,
 } from "./followup_ci_hold.ts";
 import { followUpHoldWriteRetryDueMs } from "./followup_ci_hold_schedule.ts";
-import { resolveFollowUpWakeCauseId } from "./followup_wake_causes.ts";
+import { type DurableWakeTarget, durableWakeState } from "./followup_ci_hold_wake.ts";
 import type { IssueJob } from "./types.ts";
 import { errorMessage } from "./util/error.ts";
+
+export { durableWakeState, hasDurableWakeReader } from "./followup_ci_hold_wake.ts";
 
 export type HoldWorkerEnqueue = {
   enqueue: (
@@ -26,182 +31,26 @@ export type HoldWorkerEnqueue = {
     | Promise<{ key: string; queued: boolean; deferred?: boolean }>;
 };
 
-export type DurableWakeState = "job" | "cause" | "none" | "unavailable" | "unknown";
-
-export interface DurableWakeTarget {
-  jobKey: string;
-  delivery: string;
-  owner?: string;
-  repo?: string;
-  prNumber?: number;
-  causeId?: string;
-}
-
-function asRows<T>(value: unknown): T[] {
-  if (Array.isArray(value)) return value as T[];
-  if (value && typeof value === "object" && Array.isArray((value as { rows?: unknown }).rows)) {
-    return (value as { rows: T[] }).rows;
-  }
-  return [];
-}
-
-function field(row: unknown, key: string): unknown {
-  if (!row || typeof row !== "object") return undefined;
-  return (row as Record<string, unknown>)[key];
-}
-
-interface WakeCauseRowLike {
-  state?: unknown;
-}
-
-interface WakeCauseReader {
-  get?: (jobKey: string, causeId: string) => Promise<WakeCauseRowLike | undefined>;
-}
-
-interface RowReader {
-  listRowsForNumber?: (
-    owner: string,
-    repo: string,
-    number: number,
-    limit?: number
-  ) => Promise<Array<Record<string, unknown>>>;
-  listInflight?: (limit?: number) => Promise<Array<Record<string, unknown>>>;
-}
-
-interface SqlLike {
-  unsafe?: (query: string, params?: unknown[]) => Promise<unknown>;
-}
-
-interface HoldStoreShape extends WakeCauseReader, RowReader {
-  sql?: SqlLike;
-  wakeCauses?: WakeCauseReader;
-}
-
-/**
- * True when `durableWakeState` can read both the job ledger and wake causes
- * from this store. A hold created against a store without them could never
- * confirm a release, so admission falls back to ordinary enqueue instead.
- */
-export function hasDurableWakeReader(store: object): boolean {
-  const shaped = store as HoldStoreShape;
-  const hasSql = Boolean(shaped.sql && typeof shaped.sql.unsafe === "function");
-  const hasCauses = hasSql || Boolean(shaped.wakeCauses && typeof shaped.wakeCauses.get === "function");
-  const hasJobs = hasSql || typeof shaped.listRowsForNumber === "function" || typeof shaped.listInflight === "function";
-  return hasCauses && hasJobs;
-}
-
-/** Check whether the release job or a pending wake cause is durable. */
-export async function durableWakeState(store: object, target: DurableWakeTarget): Promise<DurableWakeState> {
-  const delivery = target.delivery.trim();
-  const causeId = target.causeId ?? (delivery ? resolveFollowUpWakeCauseId({ delivery }) : undefined);
-  const shaped = store as HoldStoreShape;
-  const wakeCauses = shaped.wakeCauses;
-  const listRows = shaped.listRowsForNumber;
-  const listInflight = shaped.listInflight;
-  const sqlUnsafe =
-    shaped.sql && typeof shaped.sql.unsafe === "function" ? shaped.sql.unsafe.bind(shaped.sql) : undefined;
-  let queried = false;
-  let causePromoted = false;
-
-  if (wakeCauses && typeof wakeCauses.get === "function" && causeId) {
-    queried = true;
-    try {
-      const cause = await wakeCauses.get(target.jobKey, causeId);
-      if (cause) {
-        const state = String(cause.state ?? "").toLowerCase();
-        if (state === "pending") return "cause";
-        if (state === "promoted") causePromoted = true;
-      }
-    } catch {
-      return "unknown";
-    }
-  }
-  if (typeof listRows === "function" && target.owner && target.repo && typeof target.prNumber === "number") {
-    queried = true;
-    try {
-      const rows = await listRows.call(store, target.owner, target.repo, target.prNumber, 50);
-      if (
-        rows.some((row) => {
-          const key = field(row, "jobKey") ?? field(row, "job_key");
-          return String(key ?? "") === target.jobKey && String(field(row, "delivery") ?? "") === delivery;
-        })
-      ) {
-        return "job";
-      }
-    } catch {
-      return "unknown";
-    }
-  } else if (typeof listInflight === "function") {
-    queried = true;
-    try {
-      const rows = await listInflight.call(store, 500);
-      if (
-        rows.some(
-          (row) =>
-            String(field(row, "jobKey") ?? field(row, "job_key") ?? "") === target.jobKey &&
-            String(field(row, "delivery") ?? "") === delivery
-        )
-      ) {
-        return "job";
-      }
-    } catch {
-      return "unknown";
-    }
-  } else if (sqlUnsafe) {
-    queried = true;
-    let failed = false;
-    if (causeId) {
-      try {
-        const rows = asRows<Record<string, unknown>>(
-          await sqlUnsafe(`SELECT state FROM follow_up_wake_causes WHERE job_key = $1 AND cause_id = $2 LIMIT 1`, [
-            target.jobKey,
-            causeId,
-          ])
-        );
-        const row = rows[0];
-        if (row) {
-          const state = String(row.state ?? "").toLowerCase();
-          if (state === "pending") return "cause";
-          if (state === "promoted") causePromoted = true;
-        }
-      } catch (err) {
-        if (!/does not exist/i.test(errorMessage(err))) failed = true;
-      }
-    }
-    try {
-      const rows = asRows<Record<string, unknown>>(
-        await sqlUnsafe(`SELECT 1 AS one FROM review_jobs WHERE job_key = $1 AND delivery = $2 LIMIT 1`, [
-          target.jobKey,
-          delivery,
-        ])
-      );
-      if (rows.length > 0) return "job";
-    } catch (err) {
-      if (!/does not exist/i.test(errorMessage(err))) failed = true;
-    }
-    if (failed) return "unknown";
-  }
-  if (causePromoted) return "cause";
-  if (queried) return "none";
-  return "unavailable";
-}
+export const FOLLOWUP_CI_HOLD_RETIRE_MARKER = "followup-ci-hold-retire-pending";
 
 export async function writeHoldDueMs(
   store: object,
   hold: FollowUpCiHoldRow,
   dueMs: number,
   logger: (message: string) => void
-): Promise<"done" | "gone" | "retained" | "unknown"> {
+): Promise<"done" | "gone" | "stale" | "retained" | "unknown"> {
   try {
-    await rearmFollowUpCiHold(store, hold.jobKey, dueMs);
+    const outcome = await rearmFollowUpCiHold(store, hold, dueMs);
+    return outcome === "matched" ? "done" : "stale";
   } catch (err) {
     logger(`followup-ci-hold defer write failed for ${hold.jobKey}: ${errorMessage(err)}`);
   }
   try {
     const fresh = await findFollowUpCiHold(store, hold.jobKey);
     if (!fresh) return "gone";
-    if (fresh.waitUntilMs === dueMs) return "done";
-    return "retained";
+    if (holdRowMatches(fresh, hold, { waitUntilMs: dueMs })) return "done";
+    if (holdRowMatches(fresh, hold)) return "retained";
+    return "stale";
   } catch (err) {
     logger(`followup-ci-hold defer reread failed for ${hold.jobKey}: ${errorMessage(err)}`);
     return "unknown";
@@ -212,59 +61,120 @@ export async function deleteHoldDurably(
   store: object,
   hold: FollowUpCiHoldRow,
   logger: (message: string) => void
-): Promise<"deleted" | "retained" | "unknown"> {
+): Promise<"deleted" | "retained" | "stale" | "unknown"> {
   try {
-    await deleteFollowUpCiHold(store, hold.jobKey);
+    const outcome = await deleteFollowUpCiHold(store, hold);
+    if (outcome === "stale") return "stale";
+    try {
+      const fresh = await findFollowUpCiHold(store, hold.jobKey);
+      if (!fresh) return "deleted";
+      return holdRowMatches(fresh, hold) ? "retained" : "stale";
+    } catch (err) {
+      logger(`followup-ci-hold delete reread failed for ${hold.jobKey}: ${errorMessage(err)}`);
+      return "deleted";
+    }
   } catch (err) {
     logger(`followup-ci-hold delete write failed for ${hold.jobKey}: ${errorMessage(err)}`);
   }
   try {
     const fresh = await findFollowUpCiHold(store, hold.jobKey);
     if (!fresh) return "deleted";
-    return "retained";
+    if (holdRowMatches(fresh, hold)) return "retained";
+    return "stale";
   } catch (err) {
     logger(`followup-ci-hold delete reread failed for ${hold.jobKey}: ${errorMessage(err)}`);
     return "unknown";
   }
 }
 
-export const FOLLOWUP_CI_HOLD_RETIRE_MARKER = "followup-ci-hold-retire-pending";
+async function deferRetireStep(
+  store: object,
+  hold: FollowUpCiHoldRow,
+  state: "retained" | "unknown",
+  nowMs: number,
+  logger: (message: string) => void
+): Promise<"deleted" | "retained" | "stale" | "unknown"> {
+  const deferred = await writeHoldDueMs(store, hold, followUpHoldWriteRetryDueMs(nowMs), logger);
+  if (deferred === "gone") return "deleted";
+  if (deferred === "stale") return "stale";
+  if (deferred === "unknown") return "unknown";
+  return state;
+}
 
 export async function retireHoldDurably(
   store: object,
   hold: FollowUpCiHoldRow,
   nowMs: number,
   logger: (message: string) => void
-): Promise<"deleted" | "retained" | "unknown"> {
+): Promise<"deleted" | "retained" | "stale" | "unknown"> {
   const state = await deleteHoldDurably(store, hold, logger);
-  if (state === "deleted") return "deleted";
+  if (state === "deleted" || state === "stale") return state;
+
   try {
-    await setFollowUpCiHoldDelivery(store, hold.jobKey, FOLLOWUP_CI_HOLD_RETIRE_MARKER);
+    const outcome = await setFollowUpCiHoldDelivery(store, hold, FOLLOWUP_CI_HOLD_RETIRE_MARKER);
+    if (outcome === "stale") return "stale";
   } catch (err) {
     logger(`followup-ci-hold retire marker failed for ${hold.jobKey}: ${errorMessage(err)}`);
+    try {
+      const fresh = await findFollowUpCiHold(store, hold.jobKey);
+      if (!fresh) return "deleted";
+      if (!holdRowMatches(fresh, hold, { delivery: FOLLOWUP_CI_HOLD_RETIRE_MARKER })) {
+        if (holdRowMatches(fresh, hold)) return deferRetireStep(store, hold, state, nowMs, logger);
+        return "stale";
+      }
+    } catch (rereadErr) {
+      logger(`followup-ci-hold retire marker reread failed for ${hold.jobKey}: ${errorMessage(rereadErr)}`);
+      return deferRetireStep(store, hold, state, nowMs, logger);
+    }
   }
-  const reread = await writeHoldDueMs(store, hold, followUpHoldWriteRetryDueMs(nowMs), logger);
+
+  const marked = { ...hold, delivery: FOLLOWUP_CI_HOLD_RETIRE_MARKER };
+  const reread = await writeHoldDueMs(store, marked, followUpHoldWriteRetryDueMs(nowMs), logger);
   if (reread === "gone") return "deleted";
+  if (reread === "stale") return "stale";
+  if (reread === "unknown") return "unknown";
   return state;
 }
 
-async function updateHoldDelivery(
+async function claimHoldDelivery(
   store: object,
   hold: FollowUpCiHoldRow,
   delivery: string,
   logger: (message: string) => void
-): Promise<"done" | "gone" | "unknown"> {
-  if (!delivery || hold.delivery === delivery) return "done";
+): Promise<"done" | "gone" | "stale" | "unknown"> {
+  const targetDelivery = delivery.trim() ? delivery : hold.delivery;
   try {
-    await setFollowUpCiHoldDelivery(store, hold.jobKey, delivery);
-    return "done";
+    const outcome = await setFollowUpCiHoldDelivery(store, hold, targetDelivery);
+    return outcome === "matched" ? "done" : "stale";
   } catch (err) {
     logger(`followup-ci-hold delivery write failed for ${hold.jobKey}: ${errorMessage(err)}`);
   }
   try {
     const fresh = await findFollowUpCiHold(store, hold.jobKey);
     if (!fresh) return "gone";
-    return fresh.delivery === delivery ? "done" : "unknown";
+    if (holdRowMatches(fresh, hold, { delivery: targetDelivery })) return "done";
+    if (holdRowMatches(fresh, hold)) return "unknown";
+    return "stale";
+  } catch {
+    return "unknown";
+  }
+}
+
+async function verifiedHoldWait(store: object, hold: FollowUpCiHoldRow, nowMs: number): Promise<boolean | "unknown"> {
+  try {
+    const fresh = await findFollowUpCiHold(store, hold.jobKey);
+    if (!fresh) return false;
+    if (
+      fresh.owner !== hold.owner ||
+      fresh.repo !== hold.repo ||
+      fresh.prNumber !== hold.prNumber ||
+      fresh.headSha !== hold.headSha
+    ) {
+      return false;
+    }
+    if (fresh.delivery === FOLLOWUP_CI_HOLD_RETIRE_MARKER) return false;
+    if (!Number.isFinite(fresh.waitUntilMs) || fresh.waitUntilMs <= nowMs) return false;
+    return true;
   } catch {
     return "unknown";
   }
@@ -276,13 +186,16 @@ export interface ReleaseHoldResult {
   queued: boolean;
   deferred?: boolean;
   holdDeleted: boolean;
+  holdChanged?: boolean;
   reason?: string;
   error?: unknown;
 }
 
 /**
- * Release one held wake: enqueue (or confirm an ambiguous prior commit) first,
- * confirm the equivalent worker job or pending cause, then consume the hold.
+ * Release one held wake: claim the observed row, enqueue (or confirm an
+ * ambiguous prior commit), confirm the equivalent worker job or pending cause,
+ * then consume the hold. Conflicts and uncertainties report an error unless a
+ * verified durable wake or future hold wait covers the request.
  */
 export async function releaseHoldDurably(opts: {
   store: object;
@@ -295,6 +208,7 @@ export async function releaseHoldDurably(opts: {
   const { store, workerQueue, hold, job, logger, nowMs } = opts;
   const jobKey = hold.jobKey;
   const delivery = job.delivery ?? "";
+  let held: FollowUpCiHoldRow = hold;
   const target: DurableWakeTarget = {
     jobKey,
     delivery,
@@ -303,8 +217,45 @@ export async function releaseHoldDurably(opts: {
     prNumber: hold.prNumber,
   };
 
+  const coveredOrError = async (reason: string, error: unknown, holdChanged: boolean): Promise<ReleaseHoldResult> => {
+    const wake = await durableWakeState(store, target);
+    if (wake === "job" || wake === "cause") {
+      return {
+        status: "released",
+        key: jobKey,
+        queued: false,
+        ...(wake === "cause" ? { deferred: true } : {}),
+        holdDeleted: false,
+        ...(holdChanged ? { holdChanged: true } : {}),
+        ...(error !== undefined ? { error } : {}),
+      };
+    }
+    const wait = await verifiedHoldWait(store, hold, nowMs);
+    if (wait === true) {
+      return {
+        status: "waiting",
+        key: jobKey,
+        queued: false,
+        holdDeleted: false,
+        ...(holdChanged ? { holdChanged: true } : {}),
+        reason,
+        ...(error !== undefined ? { error } : {}),
+      };
+    }
+    const unreadable = wake === "unknown" || wake === "unavailable" || wait === "unknown";
+    return {
+      status: "error",
+      key: jobKey,
+      queued: false,
+      holdDeleted: false,
+      ...(holdChanged ? { holdChanged: true } : {}),
+      reason: unreadable ? `${reason}; durability unreadable` : reason,
+      ...(error !== undefined ? { error } : {}),
+    };
+  };
+
   const defer = async (reason: string, error?: unknown): Promise<ReleaseHoldResult> => {
-    const state = await writeHoldDueMs(store, hold, followUpHoldWriteRetryDueMs(nowMs), logger);
+    const state = await writeHoldDueMs(store, held, followUpHoldWriteRetryDueMs(nowMs), logger);
     if (state === "gone") {
       return {
         status: "error",
@@ -315,20 +266,46 @@ export async function releaseHoldDurably(opts: {
         ...(error !== undefined ? { error } : {}),
       };
     }
-    return {
-      status: state === "done" || state === "retained" ? "waiting" : "error",
-      key: jobKey,
-      queued: false,
-      holdDeleted: false,
-      reason,
-      ...(error !== undefined ? { error } : {}),
-    };
+    if (state === "stale") return coveredOrError("hold changed before release was durable", error, true);
+    if (state === "done") {
+      return {
+        status: "waiting",
+        key: jobKey,
+        queued: false,
+        holdDeleted: false,
+        reason,
+        ...(error !== undefined ? { error } : {}),
+      };
+    }
+    if (state === "retained") {
+      const wait = await verifiedHoldWait(store, hold, nowMs);
+      if (wait === true) {
+        return {
+          status: "waiting",
+          key: jobKey,
+          queued: false,
+          holdDeleted: false,
+          reason,
+          ...(error !== undefined ? { error } : {}),
+        };
+      }
+      return {
+        status: "error",
+        key: jobKey,
+        queued: false,
+        holdDeleted: false,
+        reason,
+        ...(error !== undefined ? { error } : {}),
+      };
+    }
+    return coveredOrError(reason, error, false);
   };
 
   // Persist the release delivery before any wake can become durable so a
   // later durable read (including after a restart) confirms that delivery
-  // instead of releasing the hold a second time under the old one.
-  const deliveryState = await updateHoldDelivery(store, hold, delivery, logger);
+  // instead of releasing the hold a second time under the old one. This
+  // conditional claim also verifies ownership before the enqueue.
+  const deliveryState = await claimHoldDelivery(store, hold, delivery, logger);
   if (deliveryState === "gone") {
     const wake = await durableWakeState(store, target);
     if (wake === "job" || wake === "cause") {
@@ -346,19 +323,40 @@ export async function releaseHoldDurably(opts: {
         : "hold gone without durable wake";
     return { status: "error", key: jobKey, queued: false, holdDeleted: false, reason };
   }
+  if (deliveryState === "stale") return coveredOrError("hold changed before release", undefined, true);
   if (deliveryState === "unknown") {
     return defer("release delivery write uncertain");
   }
-  const held = delivery && hold.delivery !== delivery ? { ...hold, delivery } : hold;
+  held = delivery && hold.delivery !== delivery ? { ...hold, delivery } : hold;
 
   const consume = async (queued: boolean, deferred: boolean | undefined): Promise<ReleaseHoldResult> => {
     const deleted = await deleteHoldDurably(store, held, logger);
     if (deleted === "deleted") {
       return { status: "released", key: jobKey, queued, ...(deferred ? { deferred } : {}), holdDeleted: true };
     }
+    if (deleted === "stale") {
+      return {
+        status: "released",
+        key: jobKey,
+        queued,
+        ...(deferred ? { deferred } : {}),
+        holdDeleted: false,
+        holdChanged: true,
+      };
+    }
     const reread = await writeHoldDueMs(store, held, followUpHoldWriteRetryDueMs(nowMs), logger);
     if (reread === "gone") {
       return { status: "released", key: jobKey, queued, ...(deferred ? { deferred } : {}), holdDeleted: true };
+    }
+    if (reread === "stale") {
+      return {
+        status: "released",
+        key: jobKey,
+        queued,
+        ...(deferred ? { deferred } : {}),
+        holdDeleted: false,
+        holdChanged: true,
+      };
     }
     logger(
       `followup-ci-hold release durable ${jobKey}; hold ${
@@ -375,6 +373,12 @@ export async function releaseHoldDurably(opts: {
   if (first === "unknown" || first === "unavailable") {
     return defer("release durability unreadable");
   }
+
+  const ownership = await claimHoldDelivery(store, held, held.delivery, logger);
+  if (ownership === "stale" || ownership === "gone") {
+    return coveredOrError("hold changed before release enqueue", undefined, true);
+  }
+  if (ownership === "unknown") return defer("release ownership write uncertain");
 
   let result: { key: string; queued: boolean; deferred?: boolean } | undefined;
   let enqueueError: unknown;

@@ -45,6 +45,34 @@ function hookedSql(base: SqlClient, hook: (query: string) => SqlAction): SqlClie
   return wrap(base);
 }
 
+/** Real Postgres client wrapper that can pause after one selected statement returns its rows. */
+function pausingSql(base: SqlClient, pauseOn: (query: string) => boolean) {
+  let paused = false;
+  let releaseGate: () => void = () => {};
+  const gate = new Promise<void>((resolve) => {
+    releaseGate = resolve;
+  });
+  let markSelected: () => void = () => {};
+  const selected = new Promise<void>((resolve) => {
+    markSelected = resolve;
+  });
+  const wrap = (real: SqlClient): SqlClient => ({
+    async unsafe(query: string, params?: unknown[]) {
+      const result = await real.unsafe(query, params);
+      if (!paused && pauseOn(query.trim())) {
+        paused = true;
+        markSelected();
+        await gate;
+      }
+      return result;
+    },
+    async begin<T>(fn: (tx: SqlClient) => Promise<T>): Promise<T> {
+      return real.begin((inner) => fn(wrap(inner)));
+    },
+  });
+  return { sql: wrap(base), selected, resume: () => releaseGate() };
+}
+
 /**
  * Split-deployment offline acceptance for the ordinary GitHub follow-up CI
  * hold (#1317): the router runs legacy while worker Jobs run Pi. Two
@@ -738,5 +766,125 @@ describePg("follow-up CI hold against real postgres with a fake Kubernetes API",
     const second = await recoverFollowUpCiHolds(followUpRecoveryOpts(holdStore, api, queue, NOW + 60_000));
     expect(second).toEqual({ checked: 1, released: 0, rearmed: 1, dropped: 0 });
     expect(prReads).toBe(21);
+  }, 30000);
+
+  test("stale recovery over a refreshed same-SHA hold preserves G+1 and settles once", async () => {
+    await withWorkspace(async (dir) => {
+      const templateFile = join(dir, "job.json");
+      await writeFile(templateFile, JSON.stringify(dispatchTemplate("pi")), "utf8");
+      await withEnv({ [WORKER_JOB_TEMPLATE_FILE_ENV]: templateFile }, async () => {
+        const home = join(dir, "home");
+        const key = followUpHoldKey("o", "r", 100, HEAD);
+        const first = await deliverSibling({
+          payloadId: 501,
+          payloadName: "build",
+          delivery: "delivery-g0",
+          followupDelivery: "followup-g0",
+          home,
+        });
+        expect(await first.json()).toEqual({ queued: false, waiting: true, key });
+        const holdStore = { sql } as object;
+        expect(await findFollowUpCiHold(holdStore, key)).toMatchObject({
+          generation: 0,
+          delivery: "followup-g0",
+          firstSeenMs: NOW,
+        });
+
+        const dueNow = NOW + FOLLOWUP_CI_HOLD_INITIAL_DELAY_MS;
+        const pauser = pausingSql(sql, (q) => /FROM followup_ci_holds WHERE wait_until_ms <= \$1::bigint/i.test(q));
+        const workerQueue = { enqueue: (job: IssueJob) => store.enqueueIssue(job) };
+        const recoveryStore = { sql: pauser.sql } as object;
+        const recovery = recoverFollowUpCiHolds({
+          holdStore: recoveryStore,
+          workerQueue,
+          api: holdApi() as never,
+          logger: () => undefined,
+          home,
+          botUsername: "jumi[bot]",
+          forgeKind: "github",
+          harnessMode: "pi",
+          defaultBranch: "main",
+          nowMs: dueNow,
+        });
+        await pauser.selected;
+
+        let pickedUp = false;
+        const pickupApi = {
+          ...holdApi(),
+          getIssue: async () => ({ state: "open", labels: pickedUp ? [{ name: "jumi" }] : [] }),
+        };
+        await store.clearIssueSkipLatch("o", "r", 12);
+        pickedUp = true;
+
+        const refreshedAt = dueNow + 1000;
+        const refreshedWait = refreshedAt + FOLLOWUP_CI_HOLD_INITIAL_DELAY_MS;
+        const refreshedDelivery = "followup-g1";
+        const refreshed = await enqueueWorkflowFollowUpsWithHold({
+          holdStore,
+          workerQueue,
+          api: pickupApi as never,
+          jobs: [holdPartial()],
+          payloadHeadSha: HEAD,
+          payloadHeadBranch: "feature",
+          policy: { botUsername: "jumi[bot]", harnessMode: "pi", forgeKind: "github" },
+          logger: () => undefined,
+          home,
+          forgeKind: "github",
+          defaultBranch: "main",
+          delivery: "delivery-g1",
+          followupDelivery: refreshedDelivery,
+          receivedAt: new Date(refreshedAt).toISOString(),
+          nowMs: refreshedAt,
+          sleep: async () => {},
+        });
+        expect(refreshed.status).toBe(202);
+        expect(await refreshed.json()).toEqual({ queued: false, waiting: true, key });
+        expect(await findFollowUpCiHold(holdStore, key)).toMatchObject({
+          generation: 1,
+          delivery: refreshedDelivery,
+          firstSeenMs: refreshedAt,
+          waitUntilMs: refreshedWait,
+        });
+
+        pauser.resume();
+        expect(await recovery).toEqual({ checked: 1, released: 0, rearmed: 0, dropped: 0 });
+        expect(await findFollowUpCiHold(holdStore, key)).toMatchObject({
+          generation: 1,
+          delivery: refreshedDelivery,
+          firstSeenMs: refreshedAt,
+          waitUntilMs: refreshedWait,
+        });
+        expect(await store.listInflight(10)).toHaveLength(0);
+        const causesBefore = (await sql.unsafe(
+          `SELECT COUNT(*)::int AS n FROM follow_up_wake_causes WHERE job_key = $1`,
+          [key]
+        )) as Array<{ n: number }>;
+        expect(causesBefore[0]?.n).toBe(0);
+
+        const settleSql = pausingSql(sql, () => false).sql;
+        const settled = await recoverFollowUpCiHolds({
+          holdStore: { sql: settleSql },
+          workerQueue,
+          api: greenHoldApi() as never,
+          logger: () => undefined,
+          home,
+          botUsername: "jumi[bot]",
+          forgeKind: "github",
+          harnessMode: "pi",
+          defaultBranch: "main",
+          nowMs: refreshedWait,
+        });
+        expect(settled).toEqual({ checked: 1, released: 1, rearmed: 0, dropped: 0 });
+        expect(await findFollowUpCiHold(holdStore, key)).toBeUndefined();
+        expect(await store.listInflight(10)).toHaveLength(1);
+        expect((await store.listInflight(10))[0]?.jobKey).toBe(key);
+        const jobs = (await sql.unsafe(`SELECT COUNT(*)::int AS n FROM review_jobs WHERE job_key = $1`, [
+          key,
+        ])) as Array<{
+          n: number;
+        }>;
+        expect(jobs[0]?.n).toBe(1);
+      });
+    });
   }, 30000);
 });
