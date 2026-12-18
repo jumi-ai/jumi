@@ -37,6 +37,7 @@ import { piSeamsWithClock } from "./infra_reconcile.ts";
 import { loadOwnerLoginLists } from "./owner_login_lists.ts";
 import { ownerPolicyField } from "./owner_required_gate.ts";
 import { isPiConflictBaseMovedError } from "./pi_conflict_retry.ts";
+import { handlePiVisibilityTickError } from "./pi_visibility_admission.ts";
 import { conflictJobIfUnmergeable, pushedPrNumber } from "./pickup.ts";
 import { parseSkipWhy } from "./pr_decision.ts";
 import { ReviewQueue } from "./queue.ts";
@@ -1173,6 +1174,8 @@ export async function processWorkerTick(
               setupTimeoutMaxMs: effectiveConfig.setupTimeoutMaxMs,
               deployment: extras.piDeployment ?? pi.loadPiDeployment(),
               prevError: row.error,
+              isCancelRequested: () => store.isCancelRequested(rowId),
+              ...(repoPickup !== undefined ? { pickupLabel: repoPickup } : {}),
               save: (persisted) => store.saveResult(rowId, leasedBy, persisted),
               abortSignal: abort.signal,
               provenance: store.provenance,
@@ -1557,6 +1560,27 @@ export async function processWorkerTick(
     if (abort.signal.aborted) {
       logger(`${row.jobKey} cancelled`);
       await rependWorkerProvenance(store, row.id);
+      return "processed";
+    }
+    if (
+      await handlePiVisibilityTickError(
+        {
+          store,
+          row,
+          leasedBy,
+          nowMs: () => extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now(),
+          role: "worker",
+          logger,
+          onCancel: async () => {
+            const cancelled = await settleObservedCancel(row.owner, row.repo, row.issueNumber ?? 0, row.jobKey);
+            if (cancelled) await abandonWorkerProvenance(store, row.id, "job cancelled");
+            return cancelled;
+          },
+          onRecovery: () => rependWorkerProvenance(store, row.id),
+        },
+        err
+      )
+    ) {
       return "processed";
     }
     {

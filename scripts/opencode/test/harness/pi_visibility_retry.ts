@@ -1,0 +1,1002 @@
+import { join } from "node:path";
+import { createAssistantMessageEventStream, createProvider } from "@earendil-works/pi-ai";
+import { ModelRuntime } from "@earendil-works/pi-coding-agent";
+import { FORGE_CAPABILITIES } from "../../src/forge_capabilities.ts";
+import { forgeRequestError } from "../../src/forge_errors.ts";
+import { makeForgeApi } from "../../src/forge_fake.ts";
+import {
+  attachGithubRateLimitInfo,
+  githubRateLimitInfoFromParts,
+  isGithubRateLimitWaitMarker,
+} from "../../src/github_rate_limit.ts";
+import { isVisibilityWaitMarker } from "../../src/github_visibility.ts";
+import { runOneShotJob } from "../../src/job.ts";
+import { PI_GO_MODEL_ID, PI_GO_PROVIDER_ID } from "../../src/pi_opencode_go.ts";
+import type { PiProfileCatalog } from "../../src/pi_profiles.ts";
+import type { PiDeployment } from "../../src/pi_runtime.ts";
+import type { CheckPayload } from "../../src/ports.ts";
+import type { ReviewJobRecord, ReviewJobStore } from "../../src/review_jobs.ts";
+import { makeConfig, makeFile, makeIssueJob, makeJob, makeWorkerConfig } from "../fixtures.ts";
+import { withEnv } from "./env.ts";
+import { withTempDirs } from "./temp.ts";
+
+const GO_ENDPOINT = "https://opencode.ai/zen/go/v1";
+const OWNER = "kirmanak";
+const REPO = "demo";
+const PR = 7;
+const ISSUE = 12;
+const HEAD = "headsha";
+const BOT = "jumi";
+
+function goCatalog(): PiProfileCatalog {
+  return {
+    "pi-go-spark": {
+      provider: PI_GO_PROVIDER_ID,
+      model: PI_GO_MODEL_ID,
+      effort: "high",
+      endpoint: GO_ENDPOINT,
+      fundingPool: "go-pool",
+      payer: "go-subscription",
+      credentialRef: "env:EXAMPLE_GO_KEY",
+      scopes: ["public"],
+      sku: "contributor",
+    },
+  };
+}
+
+function piDeployment(): PiDeployment {
+  return { mode: "pi", catalog: goCatalog(), allowlist: ["pi-go-spark"] };
+}
+
+type ScriptStep = { tool: string; args: Record<string, unknown> } | { text: string };
+
+async function makeLoopback(steps: ScriptStep[]) {
+  const queue = [...steps];
+  const api = {
+    streamSimple(model: never, _context: never) {
+      const stream = createAssistantMessageEventStream();
+      queueMicrotask(() => {
+        const next = queue.shift() ?? { text: "done" };
+        if ("text" in next) {
+          const msg = {
+            role: "assistant",
+            content: [{ type: "text", text: next.text }],
+            api: (model as { api: string }).api,
+            provider: (model as { provider: string }).provider,
+            model: (model as { id: string }).id,
+            usage: {
+              input: 1,
+              output: 1,
+              cacheRead: 0,
+              cacheWrite: 0,
+              totalTokens: 2,
+              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+            },
+            stopReason: "stop",
+            timestamp: Date.now(),
+          };
+          stream.push({ type: "start", partial: msg } as never);
+          stream.push({ type: "done", reason: "stop", message: msg } as never);
+          stream.end(msg as never);
+          return;
+        }
+        const msg = {
+          role: "assistant",
+          content: [
+            { type: "toolCall", id: `call-${Date.now()}-${Math.random()}`, name: next.tool, arguments: next.args },
+          ],
+          api: (model as { api: string }).api,
+          provider: (model as { provider: string }).provider,
+          model: (model as { id: string }).id,
+          usage: {
+            input: 1,
+            output: 1,
+            cacheRead: 0,
+            cacheWrite: 0,
+            totalTokens: 2,
+            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+          },
+          stopReason: "toolUse",
+          timestamp: Date.now(),
+        };
+        stream.push({ type: "start", partial: msg } as never);
+        stream.push({ type: "toolcall_start", contentIndex: 0, partial: msg } as never);
+        stream.push({
+          type: "toolcall_end",
+          contentIndex: 0,
+          toolCall: (msg.content as Array<never>)[0],
+          partial: msg,
+        } as never);
+        stream.push({ type: "done", reason: "toolUse", message: msg } as never);
+        stream.end(msg as never);
+      });
+      return stream;
+    },
+    stream(model: never, context: never) {
+      return (this as unknown as { streamSimple: (m: never, c: never) => never }).streamSimple(model, context);
+    },
+  };
+  const provider = createProvider({
+    id: "jumi-pi-visibility-loopback",
+    name: "loopback",
+    models: [
+      {
+        id: "loopback-1",
+        name: "loopback",
+        api: "openai-completions",
+        provider: "jumi-pi-visibility-loopback",
+        baseUrl: "http://127.0.0.1/loopback",
+        input: [],
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        reasoning: false,
+        contextWindow: 16_000,
+        maxTokens: 1_000,
+      },
+    ],
+    auth: {
+      apiKey: {
+        name: "loopback",
+        resolve: async () => ({ auth: { type: "apiKey", key: "loopback-key" }, source: "test" }),
+      },
+    },
+    api: api as never,
+  } as never);
+  const runtime = await ModelRuntime.create({ modelsPath: null, refreshOnCreate: false } as never);
+  (runtime as unknown as { registerNativeProvider: (p: unknown) => void }).registerNativeProvider(provider);
+  const model = runtime.getModel("jumi-pi-visibility-loopback", "loopback-1");
+  if (!model) throw new Error("loopback model missing");
+  return { runtime, model };
+}
+
+function forgeError(status: number, body: string, url = `https://api.github.com/repos/${OWNER}/${REPO}`): Error {
+  return forgeRequestError({ service: "GitHub API", method: "GET", url, status, body, secrets: [] });
+}
+
+function plain403(): Error {
+  const body = "Resource not accessible by integration";
+  return attachGithubRateLimitInfo(
+    forgeError(403, body),
+    githubRateLimitInfoFromParts({ status: 403, headers: {}, body })
+  );
+}
+
+function primary403(nowMs: number, resetAtMs: number): Error {
+  const headers = { remaining: "0", reset: String(Math.floor(resetAtMs / 1000)) };
+  return attachGithubRateLimitInfo(
+    forgeError(403, "API rate limit exceeded"),
+    githubRateLimitInfoFromParts({ status: 403, headers, body: "API rate limit exceeded", nowMs })
+  );
+}
+
+function secondary429(nowMs: number, retryAfterSec: number): Error {
+  const headers = { retryAfter: String(retryAfterSec) };
+  return attachGithubRateLimitInfo(
+    forgeError(429, "secondary rate limit", `https://api.github.com/repos/${OWNER}/${REPO}/pulls/${PR}`),
+    githubRateLimitInfoFromParts({ status: 429, headers, body: "", nowMs })
+  );
+}
+
+type RepoResult = { kind: "value"; value: unknown } | { kind: "throw"; error: unknown };
+
+function publicRepo() {
+  return {
+    name: REPO,
+    full_name: `${OWNER}/${REPO}`,
+    html_url: `https://github.com/${OWNER}/${REPO}`,
+    clone_url: `https://github.com/${OWNER}/${REPO}.git`,
+    default_branch: "main",
+    owner: { login: OWNER },
+    private: false,
+    visibility: "public",
+  };
+}
+
+function privateRepo() {
+  return { ...publicRepo(), private: true, visibility: "private" };
+}
+
+function internalRepo() {
+  return { ...publicRepo(), private: false, visibility: "internal" };
+}
+
+function openPr(overrides: Record<string, unknown> = {}) {
+  return {
+    number: PR,
+    title: "Fix the thing",
+    body: `Fixes #${ISSUE}`,
+    state: "open",
+    html_url: `https://github.com/${OWNER}/${REPO}/pull/${PR}`,
+    user: { login: BOT },
+    head: {
+      ref: `jumi/issue-${ISSUE}-fix`,
+      sha: HEAD,
+      repo: { full_name: `${OWNER}/${REPO}`, clone_url: `https://github.com/${OWNER}/${REPO}.git` },
+    },
+    base: { ref: "main", sha: "basesha" },
+    merged: false,
+    merged_at: null,
+    draft: false,
+    labels: [{ name: "jumi" }],
+    created_at: "2026-05-23T00:00:00Z",
+    updated_at: "2026-05-23T00:00:00Z",
+    ...overrides,
+  };
+}
+
+interface FakeState {
+  repoResults: RepoResult[];
+  repoReads: number;
+  repoSawUnreadable: boolean;
+  readsAfterUnknown: number;
+  unknownSeen: boolean;
+  pr: ReturnType<typeof openPr>;
+  issue: { state: string; labels: Array<{ name: string }> };
+  getIssueError: unknown;
+  comments: Array<{ id: number; body: string; user: { login: string }; created_at: string; updated_at: string }>;
+  statuses: Array<{ state: string; description?: string }>;
+  reviews: unknown[];
+  nowMs: () => number;
+  onRepoRead?: () => Promise<void> | void;
+  onPrRead?: () => Promise<void> | void;
+  onIssueRead?: () => Promise<void> | void;
+  pruneComments?: boolean;
+}
+
+function defaultState(nowMs: () => number): FakeState {
+  return {
+    repoResults: [{ kind: "value", value: publicRepo() }],
+    repoReads: 0,
+    repoSawUnreadable: false,
+    readsAfterUnknown: 0,
+    unknownSeen: false,
+    pr: openPr(),
+    issue: { state: "open", labels: [{ name: "jumi" }] },
+    getIssueError: undefined,
+    comments: [
+      {
+        id: 101,
+        body: "please fix the typo in app.txt",
+        user: { login: "alice" },
+        created_at: "",
+        updated_at: "",
+      },
+    ],
+    statuses: [],
+    reviews: [],
+    nowMs,
+  };
+}
+
+function nextRepoResult(state: FakeState): RepoResult {
+  const next = state.repoResults.length > 1 ? state.repoResults.shift()! : state.repoResults[0]!;
+  return next;
+}
+
+function makeGitHubFake(state: FakeState) {
+  return makeForgeApi({
+    capabilities: FORGE_CAPABILITIES.github,
+    getPRFiles: async () => [makeFile({ filename: "src/demo.ts" })],
+    listCommitStatuses: async () => [{ id: 1, context: "build", status: "success" as const }],
+    listCheckRuns: async () => [],
+    listActionJobs: async () => [],
+    listIssueComments: async () => state.comments,
+    listPullReviews: async () => [],
+    listPullReviewComments: async () => [],
+    listOpenPulls: async () => [],
+    findStickyIssueComment: async () => undefined,
+    getIssue: async () => {
+      await state.onIssueRead?.();
+      if (state.getIssueError !== undefined) throw state.getIssueError;
+      return { number: ISSUE, title: "Fix the thing", body: "", state: state.issue.state, labels: state.issue.labels };
+    },
+    getCollaboratorPermission: async () => ({ permission: "write", role_name: "write" }),
+    getRepo: async (owner: string, repo: string) => {
+      if (repo !== REPO) {
+        return {
+          name: repo,
+          full_name: `${owner}/${repo}`,
+          html_url: `https://github.com/${owner}/${repo}`,
+          clone_url: `https://github.com/${owner}/${repo}.git`,
+          default_branch: "main",
+          owner: { login: owner },
+          private: false,
+          visibility: "public",
+        };
+      }
+      state.repoReads++;
+      if (state.repoSawUnreadable) state.readsAfterUnknown++;
+      await state.onRepoRead?.();
+      const next = nextRepoResult(state);
+      if (next.kind === "throw") {
+        state.repoSawUnreadable = true;
+        throw next.error;
+      }
+      if (next.value === undefined || next.value === null) state.repoSawUnreadable = true;
+      else {
+        const rec = next.value as { private?: unknown; visibility?: unknown };
+        if (rec.private !== false || (rec.visibility !== undefined && rec.visibility !== "public")) {
+          state.repoSawUnreadable = true;
+        }
+      }
+      return next.value as never;
+    },
+    getRepoFile: async () => ({ found: false }),
+    getPR: async () => {
+      await state.onPrRead?.();
+      return state.pr as never;
+    },
+    createCommitStatus: async (_o: string, _r: string, _sha: string, payload: CheckPayload) => {
+      state.statuses.push({ state: payload.state, description: payload.description });
+      return payload;
+    },
+    createPullReview: async (_o: string, _r: string, _n: number, review: unknown) => {
+      state.reviews.push(review);
+      return { id: 1 };
+    },
+  } as never);
+}
+
+interface RunContext {
+  store: ReviewJobStore;
+  api: ReturnType<typeof makeGitHubFake>;
+  state: FakeState;
+  jobId: number;
+  checkout: string;
+  workdir: string;
+  now: { ms: number };
+  sessions: { count: number };
+  kind: "review" | "follow-up";
+}
+
+async function seed(store: ReviewJobStore, kind: "review" | "follow-up"): Promise<number> {
+  if (kind === "review") {
+    await store.enqueue(
+      makeJob({ owner: OWNER, repo: REPO, headSha: HEAD, prNumber: PR, delivery: "visibility-review" })
+    );
+  } else {
+    await store.enqueueIssue(
+      makeIssueJob({
+        delivery: "visibility-followup",
+        owner: OWNER,
+        repo: REPO,
+        issueNumber: ISSUE,
+        mode: "follow-up",
+        prNumber: PR,
+        headSha: HEAD,
+        title: "Fix the thing",
+        body: "Fixes #12",
+      } as never)
+    );
+  }
+  const rows = await store.listInflight(20);
+  const row = rows.find((item) => item.owner === OWNER && item.repo === REPO && item.kind === kind);
+  if (!row) throw new Error("seeded row missing");
+  return row.id;
+}
+
+async function makeContext(
+  store: ReviewJobStore,
+  opts: {
+    kind: "review" | "follow-up";
+    baseNow: number;
+    repoResults?: RepoResult[];
+    onRepoRead?: () => Promise<void> | void;
+    onPrRead?: () => Promise<void> | void;
+    onIssueRead?: () => Promise<void> | void;
+  }
+): Promise<RunContext> {
+  const jobId = await seed(store, opts.kind);
+  const now = { ms: opts.baseNow };
+  const state = defaultState(() => now.ms);
+  if (opts.repoResults) state.repoResults = opts.repoResults;
+  if (opts.onRepoRead) state.onRepoRead = opts.onRepoRead;
+  if (opts.onPrRead) state.onPrRead = opts.onPrRead;
+  if (opts.onIssueRead) state.onIssueRead = opts.onIssueRead;
+  const api = makeGitHubFake(state);
+  return {
+    store,
+    api,
+    state,
+    jobId,
+    checkout: "",
+    workdir: "",
+    now,
+    sessions: { count: 0 },
+    kind: opts.kind,
+  };
+}
+
+async function runJob(ctx: RunContext, store: ReviewJobStore = ctx.store) {
+  const sessionDepsFor = async () => {
+    ctx.sessions.count++;
+    const steps: ScriptStep[] =
+      ctx.kind === "review"
+        ? [{ tool: "jumi_set_verdict", args: { state: "success" } }]
+        : [{ tool: "jumi_no_changes", args: { reason: "done" } }];
+    const { runtime, model } = await makeLoopback(steps);
+    return { modelRuntime: runtime, model, allowedFetchHosts: ["127.0.0.1"] };
+  };
+  return runOneShotJob({
+    store,
+    jobId: ctx.jobId,
+    engineConfig: makeConfig({
+      workdir: ctx.workdir,
+      home: ctx.workdir,
+      forge: "github",
+      harnessMode: "pi",
+      opencodeWellKnownUrl: "disabled",
+    }),
+    workerConfig: makeWorkerConfig({
+      workdir: ctx.workdir,
+      home: ctx.workdir,
+      forge: "github",
+      harnessMode: "pi",
+      opencodeWellKnownUrl: "disabled",
+    }),
+    api: ctx.api as never,
+    engineExtras: {
+      now: () => ctx.now.ms,
+      piDeployment: piDeployment(),
+      piSeams: {
+        sandboxAvailable: true,
+        workdirForReview: ctx.checkout,
+        sessionDepsFor,
+      },
+    },
+    workerExtras: {
+      now: () => ctx.now.ms,
+      piDeployment: piDeployment(),
+      piSeams: {
+        sandboxAvailable: true,
+        workdirForWorker: ctx.workdir,
+        skipPush: true,
+        sessionDepsFor,
+      },
+    },
+  });
+}
+
+async function withRunDirs<T>(ctx: Omit<RunContext, "checkout" | "workdir">, run: (ctx: RunContext) => Promise<T>) {
+  return withTempDirs(["jumi-pi-visibility-"], async (workdir) => {
+    const checkout = join(workdir, "checkout");
+    await Bun.write(join(checkout, "src", "demo.ts"), "old\n");
+    return run({ ...ctx, workdir, checkout });
+  });
+}
+
+function assertWaiting(row: ReviewJobRecord | undefined, expectedMs: number, nowMs: number) {
+  if (!row) throw new Error("row missing");
+  if (row.state !== "queued") throw new Error(`expected queued, got ${row.state}`);
+  if (!isVisibilityWaitMarker(row.error)) throw new Error(`expected visibility marker, got ${row.error}`);
+  if (row.leasedUntil == null) throw new Error("expected a due time");
+  const wait = row.leasedUntil - nowMs;
+  if (Math.abs(wait - expectedMs) > 5_000) {
+    throw new Error(`expected wait ~${expectedMs}ms, got ${wait}ms (${row.error})`);
+  }
+  if (row.attempt !== 0) throw new Error(`expected attempt 0, got ${row.attempt}`);
+  if (row.resultMarkdown != null || row.resultReason != null) throw new Error("unexpected saved result");
+}
+
+async function advanceToDue(ctx: RunContext) {
+  const row = await ctx.store.get(ctx.jobId);
+  if (row?.leasedUntil == null) throw new Error("no due time to advance to");
+  ctx.now.ms = row.leasedUntil;
+}
+
+function sessionCount(ctx: RunContext): number {
+  return ctx.sessions.count;
+}
+
+export async function reviewUnknownDefersThenPublicContinuation(store: ReviewJobStore): Promise<void> {
+  await withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" }, async () => {
+    const baseNow = Date.now() + 60_000;
+    const ctx = await makeContext(store, {
+      kind: "review",
+      baseNow,
+      repoResults: [{ kind: "value", value: { private: false, visibility: "bogus" } }],
+    });
+    await withRunDirs(ctx, async (runCtx) => {
+      const first = await runJob(runCtx);
+      if (first.exitCode !== 0) throw new Error(`unexpected exit ${first.exitCode}: ${first.reason}`);
+      const queued = await store.get(runCtx.jobId);
+      assertWaiting(queued, 60_000, baseNow);
+      if (sessionCount(runCtx) !== 0) throw new Error("inference ran while visibility unknown");
+      if (runCtx.state.statuses.length !== 0) throw new Error("status posted while visibility unknown");
+      if (runCtx.api.callsTo("createPullReview").length !== 0) throw new Error("review posted while unknown");
+      const readsAfterFirst = runCtx.state.repoReads;
+
+      const early = await runJob(runCtx);
+      if (early.exitCode !== 0) throw new Error(`early exit ${early.exitCode}`);
+      if (runCtx.state.repoReads !== readsAfterFirst) throw new Error("repo read happened inside wait window");
+      if ((await store.get(runCtx.jobId))?.state !== "queued") throw new Error("row left queued inside wait");
+
+      // Same-head pending CI + CI completion wakes must not shorten or reset the wait.
+      const pending = await store.enqueue(
+        makeJob({ owner: OWNER, repo: REPO, headSha: HEAD, prNumber: PR, delivery: "ci-pending" }),
+        { waitUntilMs: baseNow + 24 * 60 * 60 * 1000, waitMarker: "ci-wait-pending:1", nowMs: baseNow }
+      );
+      if (pending.queued) throw new Error("pending enqueue created a row");
+      const completed = await store.enqueue(
+        makeJob({ owner: OWNER, repo: REPO, headSha: HEAD, prNumber: PR, delivery: "ci-complete" })
+      );
+      if (completed.queued) throw new Error("CI completion created a row");
+      const afterWake = await store.get(runCtx.jobId);
+      if (afterWake?.error !== queued?.error || afterWake?.leasedUntil !== queued?.leasedUntil) {
+        throw new Error("same-head wakes changed the visibility wait");
+      }
+
+      await advanceToDue(runCtx);
+      runCtx.state.repoResults = [{ kind: "value", value: publicRepo() }];
+      const due = await runJob(runCtx);
+      if (due.exitCode !== 0) throw new Error(`due exit ${due.exitCode}: ${due.reason}`);
+      const row = await store.get(runCtx.jobId);
+      if (row?.state !== "succeeded") throw new Error(`expected succeeded, got ${row?.state} ${row?.error ?? ""}`);
+      if (row?.attempt !== 0) throw new Error(`attempt changed: ${row?.attempt}`);
+      if (sessionCount(runCtx) !== 1) throw new Error(`expected one continuation, got ${sessionCount(runCtx)}`);
+      if (runCtx.api.callsTo("createPullReview").length === 0) throw new Error("review was not posted");
+    });
+  });
+}
+
+export async function reviewNetworkFailureRetriesThenExhausts(store: ReviewJobStore): Promise<void> {
+  await withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" }, async () => {
+    const baseNow = Date.now() + 60_000;
+    const ctx = await makeContext(store, {
+      kind: "review",
+      baseNow,
+      repoResults: [{ kind: "throw", error: new Error("network down") }],
+    });
+    await withRunDirs(ctx, async (runCtx) => {
+      const waits = [60_000, 120_000, 300_000];
+      for (const expected of waits) {
+        const result = await runJob(runCtx);
+        if (result.exitCode !== 0) throw new Error(`exit ${result.exitCode}: ${result.reason}`);
+        const row = await store.get(runCtx.jobId);
+        assertWaiting(row, expected, runCtx.now.ms);
+        await advanceToDue(runCtx);
+      }
+      const fourth = await runJob(runCtx);
+      if (fourth.exitCode !== 0) throw new Error(`exhaust exit ${fourth.exitCode}: ${fourth.reason}`);
+      const row = await store.get(runCtx.jobId);
+      if (row?.state !== "skipped") throw new Error(`expected skipped on exhaustion, got ${row?.state}`);
+      const reason = row?.error ?? row?.resultReason ?? "";
+      if (!reason.includes("unreadable") || !reason.includes("4 failed reads")) {
+        throw new Error(`unexpected exhaustion reason: ${reason}`);
+      }
+      if (row?.piOutcome !== "denied") throw new Error(`expected denied stamp, got ${row?.piOutcome}`);
+      if (row?.attempt !== 0) throw new Error(`attempt changed: ${row?.attempt}`);
+      if (isVisibilityWaitMarker(row?.error)) throw new Error("exhausted row kept a wait marker");
+      if (sessionCount(runCtx) !== 0) throw new Error("inference ran on exhaustion");
+    });
+  });
+}
+
+export async function reviewPlain403IsUnknownNotRateLimit(store: ReviewJobStore): Promise<void> {
+  await withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" }, async () => {
+    const baseNow = Date.now() + 60_000;
+    const ctx = await makeContext(store, {
+      kind: "review",
+      baseNow,
+      repoResults: [{ kind: "throw", error: plain403() }],
+    });
+    await withRunDirs(ctx, async (runCtx) => {
+      const first = await runJob(runCtx);
+      if (first.exitCode !== 0) throw new Error(`exit ${first.exitCode}: ${first.reason}`);
+      const row = await store.get(runCtx.jobId);
+      assertWaiting(row, 60_000, baseNow);
+      if (!String(row?.error).startsWith("visibility-wait:")) {
+        throw new Error(`plain 403 used rate-limit accounting: ${row?.error}`);
+      }
+      if (String(row?.error).includes("rate-limit")) throw new Error("plain 403 marked as rate limit");
+      if (sessionCount(runCtx) !== 0) throw new Error("inference ran while unknown");
+    });
+  });
+}
+
+export async function reviewPrimaryAndSecondaryLimitsUseRateLimitWait(
+  store: ReviewJobStore,
+  variant: "primary" | "secondary"
+): Promise<void> {
+  await withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" }, async () => {
+    const baseNow = Date.now() + 60_000;
+    const resetAt = baseNow + 120_000;
+    const error = variant === "primary" ? primary403(baseNow, resetAt) : secondary429(baseNow, 90);
+    const ctx = await makeContext(store, {
+      kind: "review",
+      baseNow,
+      repoResults: [{ kind: "throw", error }],
+    });
+    await withRunDirs(ctx, async (runCtx) => {
+      const first = await runJob(runCtx);
+      if (first.exitCode !== 0) throw new Error(`${variant} exit ${first.exitCode}: ${first.reason}`);
+      const row = await store.get(runCtx.jobId);
+      if (!row || !isGithubRateLimitWaitMarker(row.error) || !isVisibilityWaitMarker(row.error)) {
+        throw new Error(`${variant} did not use the rate-limit marker: ${row?.error}`);
+      }
+      const expected = (variant === "primary" ? 120_000 : 90_000) - 2_000;
+      if (row.leasedUntil == null || row.leasedUntil - baseNow < expected) {
+        throw new Error(`${variant} ignored Retry-After/reset: ${row.leasedUntil}`);
+      }
+      if (row.attempt !== 0) throw new Error(`${variant} changed attempt`);
+      if (sessionCount(runCtx) !== 0) throw new Error(`${variant} ran inference`);
+      await advanceToDue(runCtx);
+      runCtx.state.repoResults = [{ kind: "value", value: publicRepo() }];
+      const due = await runJob(runCtx);
+      if (due.exitCode !== 0) throw new Error(`${variant} due exit ${due.exitCode}`);
+      const after = await store.get(runCtx.jobId);
+      if (after?.state !== "succeeded") throw new Error(`${variant} due did not continue: ${after?.state}`);
+      if (sessionCount(runCtx) !== 1) throw new Error(`${variant} expected one continuation`);
+    });
+  });
+}
+
+export async function reviewRateLimitsExhaustAt24(store: ReviewJobStore): Promise<void> {
+  await withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" }, async () => {
+    const baseNow = Date.now() + 60_000;
+    const ctx = await makeContext(store, {
+      kind: "review",
+      baseNow,
+      repoResults: [{ kind: "throw", error: primary403(baseNow, baseNow + 120_000) }],
+    });
+    await withRunDirs(ctx, async (runCtx) => {
+      for (let attempt = 0; attempt < 24; attempt++) {
+        const result = await runJob(runCtx);
+        if (result.exitCode !== 0) throw new Error(`attempt ${attempt + 1} exit ${result.exitCode}`);
+        const row = await store.get(runCtx.jobId);
+        if (attempt < 23) {
+          if (row?.state !== "queued" || !isGithubRateLimitWaitMarker(row.error)) {
+            throw new Error(`attempt ${attempt + 1} did not wait: ${row?.state} ${row?.error ?? ""}`);
+          }
+          if (row.attempt !== 0) throw new Error("attempt counter changed during rate-limit waits");
+          await advanceToDue(runCtx);
+        } else {
+          if (row?.state !== "skipped") throw new Error(`expected skipped on cap, got ${row?.state}`);
+          const reason = row?.error ?? row?.resultReason ?? "";
+          if (!reason.includes("unreadable") || !reason.includes("GitHub rate limit wait exhausted")) {
+            throw new Error(`unexpected combined cap reason: ${reason}`);
+          }
+          if (row?.attempt !== 0) throw new Error("attempt counter changed on cap");
+          if (row?.piOutcome !== "denied") throw new Error("missing denied stamp on cap");
+        }
+      }
+      if (sessionCount(runCtx) !== 0) throw new Error("inference ran during rate-limit waits");
+    });
+  });
+}
+
+export async function reviewPrivateAndInternalKeepPrivatePolicy(
+  store: ReviewJobStore,
+  variant: "private" | "internal"
+): Promise<void> {
+  await withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" }, async () => {
+    const baseNow = Date.now() + 60_000;
+    const ctx = await makeContext(store, {
+      kind: "review",
+      baseNow,
+      repoResults: [{ kind: "value", value: variant === "private" ? privateRepo() : internalRepo() }],
+    });
+    await withRunDirs(ctx, async (runCtx) => {
+      const result = await runJob(runCtx);
+      if (result.exitCode !== 0) throw new Error(`exit ${result.exitCode}: ${result.reason}`);
+      const row = await store.get(runCtx.jobId);
+      if (row?.state !== "skipped") throw new Error(`expected skipped private refusal, got ${row?.state}`);
+      if (!(row?.error ?? "").includes("private")) throw new Error(`unexpected private refusal: ${row?.error}`);
+      if (isVisibilityWaitMarker(row?.error)) throw new Error("private repo deferred");
+      if (row?.attempt !== 0) throw new Error("private refusal changed attempt");
+      if (sessionCount(runCtx) !== 0) throw new Error("private refusal ran inference");
+    });
+  });
+}
+
+export async function reviewStaleAndClosedSettleWithoutInference(
+  store: ReviewJobStore,
+  caseName: "closed" | "merged" | "merged_at" | "head"
+): Promise<void> {
+  await withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" }, async () => {
+    const pr =
+      caseName === "closed"
+        ? openPr({ state: "closed" })
+        : caseName === "merged"
+          ? openPr({ merged: true })
+          : caseName === "merged_at"
+            ? openPr({ merged_at: "2026-06-01T00:00:00Z" })
+            : openPr({ head: { ...openPr().head, sha: "othersha" } });
+    const baseNow = Date.now() + 60_000;
+    const ctx = await makeContext(store, {
+      kind: "review",
+      baseNow,
+      repoResults: [{ kind: "value", value: { private: false, visibility: "bogus" } }],
+    });
+    await withRunDirs(ctx, async (runCtx) => {
+      const first = await runJob(runCtx);
+      if (first.exitCode !== 0) throw new Error(`${caseName} first exit ${first.exitCode}`);
+      await advanceToDue(runCtx);
+      runCtx.state.pr = pr;
+      const due = await runJob(runCtx);
+      if (due.exitCode !== 0) throw new Error(`${caseName} due exit ${due.exitCode}`);
+      const row = await store.get(runCtx.jobId);
+      if (row?.state !== "skipped") throw new Error(`${caseName}: expected skipped, got ${row?.state}`);
+      if (isVisibilityWaitMarker(row?.error)) throw new Error(`${caseName}: terminal row kept a wait marker`);
+      if (sessionCount(runCtx) !== 0) throw new Error(`${caseName}: inference ran`);
+      if (runCtx.state.statuses.length !== 0) throw new Error(`${caseName}: status posted`);
+    });
+  });
+}
+
+export async function reviewCancellationDuringRead(store: ReviewJobStore): Promise<void> {
+  await withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" }, async () => {
+    const baseNow = Date.now() + 60_000;
+    let cancelFirst = true;
+    const ctx = await makeContext(store, {
+      kind: "review",
+      baseNow,
+      repoResults: [{ kind: "throw", error: new Error("network down") }],
+      onRepoRead: async () => {
+        if (!cancelFirst) return;
+        cancelFirst = false;
+        await store.cancelQueuedForPull(OWNER, REPO, PR);
+      },
+    });
+    await withRunDirs(ctx, async (runCtx) => {
+      const first = await runJob(runCtx);
+      if (first.exitCode !== 0) throw new Error(`exit ${first.exitCode}`);
+      const row = await store.get(runCtx.jobId);
+      if (row?.state !== "cancelled") throw new Error(`expected cancelled, got ${row?.state}`);
+      if (row?.cancelRequested) throw new Error("cancel flag stayed set");
+      if (isVisibilityWaitMarker(row?.error)) throw new Error("cancelled row kept wait marker");
+      if (sessionCount(runCtx) !== 0) throw new Error("inference ran");
+    });
+  });
+}
+
+export async function reviewDueCancellationStops(store: ReviewJobStore): Promise<void> {
+  await withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" }, async () => {
+    const baseNow = Date.now() + 60_000;
+    const ctx = await makeContext(store, {
+      kind: "review",
+      baseNow,
+      repoResults: [{ kind: "value", value: { private: false, visibility: "bogus" } }],
+    });
+    await withRunDirs(ctx, async (runCtx) => {
+      const first = await runJob(runCtx);
+      if (first.exitCode !== 0) throw new Error(`first exit ${first.exitCode}`);
+      await advanceToDue(runCtx);
+      runCtx.state.repoResults = [{ kind: "value", value: publicRepo() }];
+      let once = false;
+      runCtx.state.onPrRead = async () => {
+        if (once) return;
+        once = true;
+        await store.cancelQueuedForPull(OWNER, REPO, PR);
+      };
+      const due = await runJob(runCtx);
+      if (due.exitCode !== 0) throw new Error(`due exit ${due.exitCode}`);
+      const row = await store.get(runCtx.jobId);
+      if (row?.state !== "cancelled") throw new Error(`expected cancelled on due, got ${row?.state}`);
+      if (sessionCount(runCtx) !== 0) throw new Error("inference ran on cancelled due");
+    });
+  });
+}
+
+export async function followUpInternalKeepsPrivatePolicy(store: ReviewJobStore): Promise<void> {
+  await withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" }, async () => {
+    const baseNow = Date.now() + 60_000;
+    const ctx = await makeContext(store, {
+      kind: "follow-up",
+      baseNow,
+      repoResults: [{ kind: "value", value: internalRepo() }],
+    });
+    await withRunDirs(ctx, async (runCtx) => {
+      const refused = await runJob(runCtx);
+      if (refused.exitCode !== 0) throw new Error(`refused exit ${refused.exitCode}`);
+      const row = await store.get(runCtx.jobId);
+      if (row?.state !== "skipped") throw new Error(`expected skipped internal refusal, got ${row?.state}`);
+      if (!(row?.error ?? "").includes("private")) throw new Error(`unexpected internal reason: ${row?.error}`);
+      if (sessionCount(runCtx) !== 0) throw new Error("internal refusal ran inference");
+    });
+  });
+}
+
+export async function followUpUnknownDefersAndPublicContinuation(store: ReviewJobStore): Promise<void> {
+  await withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" }, async () => {
+    const baseNow = Date.now() + 60_000;
+    const ctx = await makeContext(store, {
+      kind: "follow-up",
+      baseNow,
+      repoResults: [{ kind: "throw", error: new Error("network down") }],
+    });
+    await withRunDirs(ctx, async (runCtx) => {
+      const first = await runJob(runCtx);
+      if (first.exitCode !== 0) throw new Error(`first exit ${first.exitCode}: ${first.reason}`);
+      const queued = await store.get(runCtx.jobId);
+      assertWaiting(queued, 60_000, baseNow);
+      if (sessionCount(runCtx) !== 0) throw new Error("follow-up ran inference while unknown");
+      await advanceToDue(runCtx);
+      runCtx.state.repoResults = [{ kind: "value", value: publicRepo() }];
+      runCtx.state.pr = openPr({ labels: [] });
+      const due = await runJob(runCtx);
+      if (due.exitCode !== 0) throw new Error(`due exit ${due.exitCode}: ${due.reason}`);
+      const row = await store.get(runCtx.jobId);
+      if (row?.state === "queued" || row?.state === "leased") {
+        throw new Error(`follow-up stayed pending after public due: ${row?.state} ${row?.error ?? ""}`);
+      }
+      if (row?.attempt !== 0) throw new Error(`attempt changed: ${row?.attempt}`);
+      if (sessionCount(runCtx) !== 1) throw new Error(`expected one continuation, got ${sessionCount(runCtx)}`);
+    });
+  });
+}
+
+export async function followUpRevalidationRequiresPickupAndSameRepo(
+  store: ReviewJobStore,
+  caseName: "fork" | "head" | "closed" | "not picked" | "issue closed"
+): Promise<void> {
+  await withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" }, async () => {
+    const item =
+      caseName === "fork"
+        ? { pr: openPr({ head: { ...openPr().head, repo: { full_name: "other/fork" } } }) }
+        : caseName === "head"
+          ? { pr: openPr({ head: { ...openPr().head, sha: "othersha" } }) }
+          : caseName === "closed"
+            ? { pr: openPr({ state: "closed" }) }
+            : caseName === "not picked"
+              ? { pr: openPr({ labels: [] }), issue: { state: "open", labels: [] as Array<{ name: string }> } }
+              : { pr: openPr({ labels: [] }), issue: { state: "closed", labels: [{ name: "jumi" }] } };
+    const baseNow = Date.now() + 60_000;
+    const ctx = await makeContext(store, {
+      kind: "follow-up",
+      baseNow,
+      repoResults: [{ kind: "throw", error: new Error("network down") }],
+    });
+    await withRunDirs(ctx, async (runCtx) => {
+      const first = await runJob(runCtx);
+      if (first.exitCode !== 0) throw new Error(`${caseName} first exit ${first.exitCode}`);
+      await advanceToDue(runCtx);
+      runCtx.state.pr = item.pr;
+      if (item.issue) runCtx.state.issue = item.issue;
+      const due = await runJob(runCtx);
+      if (due.exitCode !== 0) throw new Error(`${caseName} due exit ${due.exitCode}`);
+      const row = await store.get(runCtx.jobId);
+      if (row?.state !== "skipped") throw new Error(`${caseName}: expected skipped, got ${row?.state}`);
+      if (isVisibilityWaitMarker(row?.error)) throw new Error(`${caseName}: terminal row kept a wait marker`);
+      if (sessionCount(runCtx) !== 0) throw new Error(`${caseName}: inference ran`);
+    });
+  });
+}
+
+export async function followUpRevalidationMissingWaits(store: ReviewJobStore): Promise<void> {
+  await withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" }, async () => {
+    const baseNow = Date.now() + 60_000;
+    const ctx = await makeContext(store, {
+      kind: "follow-up",
+      baseNow,
+      repoResults: [{ kind: "throw", error: new Error("network down") }],
+    });
+    await withRunDirs(ctx, async (runCtx) => {
+      const first = await runJob(runCtx);
+      if (first.exitCode !== 0) throw new Error(`first exit ${first.exitCode}`);
+      await advanceToDue(runCtx);
+      runCtx.state.pr = openPr({ labels: [] });
+      runCtx.state.issue = { state: "open", labels: [] };
+      runCtx.state.getIssueError = new Error("issue network down");
+      const due = await runJob(runCtx);
+      if (due.exitCode !== 0) throw new Error(`due exit ${due.exitCode}`);
+      const row = await store.get(runCtx.jobId);
+      if (row?.state !== "queued") throw new Error(`expected wait on missing issue, got ${row?.state}`);
+      if (!isVisibilityWaitMarker(row?.error)) throw new Error(`expected visibility marker, got ${row?.error}`);
+      if (sessionCount(runCtx) !== 0) throw new Error("inference ran on missing revalidation");
+    });
+  });
+}
+
+export async function failedDeferralRecoversThroughLease(store: ReviewJobStore): Promise<void> {
+  await withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" }, async () => {
+    const baseNow = Date.now() + 60_000;
+    const refusing = new Proxy(store, {
+      get(target, prop, receiver) {
+        if (prop === "requeueInfra") return async () => false;
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    }) as ReviewJobStore;
+    const ctx = await makeContext(store, {
+      kind: "review",
+      baseNow,
+      repoResults: [{ kind: "throw", error: new Error("network down") }],
+    });
+    await withRunDirs(ctx, async (runCtx) => {
+      const result = await runJob(runCtx, refusing);
+      if (result.exitCode !== 0) throw new Error(`exit ${result.exitCode}: ${result.reason}`);
+      const row = await store.get(runCtx.jobId);
+      if (row?.state !== "leased") throw new Error(`expected leased recovery, got ${row?.state}`);
+      if (row?.leasedBy != null) throw new Error("refused defer kept lease owner");
+      if (row?.leasedUntil == null || row.leasedUntil >= baseNow) throw new Error("lease was not expired");
+      if (isVisibilityWaitMarker(row?.error)) throw new Error("refused defer wrote a marker");
+      if (sessionCount(runCtx) !== 0) throw new Error("inference ran after refused defer");
+      const reclaimed = await store.reclaimExpired(2, new Date(baseNow + 1_000), 1_000, ["review"] as never);
+      if (reclaimed.requeued.length !== 1) throw new Error("normal recovery did not requeue");
+    });
+  });
+}
+
+export async function ambiguousSettlementRecoversWithoutOverwrite(store: ReviewJobStore): Promise<void> {
+  await withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" }, async () => {
+    const baseNow = Date.now() + 60_000;
+    let ambiguousArmed = false;
+    const ambiguous = new Proxy(store, {
+      get(target, prop, receiver) {
+        if (prop === "saveResult" && ambiguousArmed) {
+          return async (id: number, leasedBy: string, result: never) => {
+            await target.saveResult(id, leasedBy, result);
+            ambiguousArmed = false;
+            throw new Error("write acknowledged after commit");
+          };
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    }) as ReviewJobStore;
+    const ctx = await makeContext(store, {
+      kind: "review",
+      baseNow,
+      repoResults: [{ kind: "throw", error: new Error("network down") }],
+    });
+    await withRunDirs(ctx, async (runCtx) => {
+      for (let i = 0; i < 3; i++) {
+        const r = await runJob(runCtx, ambiguous);
+        if (r.exitCode !== 0) throw new Error(`pre-exhaust exit ${r.exitCode}`);
+        await advanceToDue(runCtx);
+      }
+      ambiguousArmed = true;
+      const exhaust = await runJob(runCtx, ambiguous);
+      if (exhaust.exitCode !== 0) throw new Error(`exhaust exit ${exhaust.exitCode}: ${exhaust.reason}`);
+      const row = await store.get(runCtx.jobId);
+      if (row?.state !== "leased") throw new Error(`ambiguous row expected leased for recovery, got ${row?.state}`);
+      if (row?.leasedBy != null) throw new Error("ambiguous settlement kept lease owner");
+      if (row?.leasedUntil == null || row.leasedUntil >= runCtx.now.ms) {
+        throw new Error("ambiguous settlement did not expire lease");
+      }
+      if (row?.error == null || isVisibilityWaitMarker(row?.error)) {
+        throw new Error(`ambiguous committed result was not kept: ${row?.error}`);
+      }
+      if (sessionCount(runCtx) !== 0) throw new Error("inference ran on exhaustion");
+    });
+  });
+}
+
+export async function followUpDuplicateWakePreservesGeneration(store: ReviewJobStore): Promise<void> {
+  await withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" }, async () => {
+    const baseNow = Date.now() + 60_000;
+    const ctx = await makeContext(store, {
+      kind: "follow-up",
+      baseNow,
+      repoResults: [{ kind: "throw", error: new Error("network down") }],
+    });
+    await withRunDirs(ctx, async (runCtx) => {
+      const first = await runJob(runCtx);
+      if (first.exitCode !== 0) throw new Error(`first exit ${first.exitCode}`);
+      const queued = await store.get(runCtx.jobId);
+      assertWaiting(queued, 60_000, baseNow);
+      const beforePayload = queued?.payload ? JSON.stringify(queued.payload) : "";
+      const dup = await store.enqueueIssue(
+        makeIssueJob({
+          delivery: "visibility-followup-dup",
+          owner: OWNER,
+          repo: REPO,
+          issueNumber: ISSUE,
+          mode: "follow-up",
+          prNumber: PR,
+          headSha: HEAD,
+          title: "Fix the thing",
+          body: "Fixes #12",
+        } as never)
+      );
+      if (dup.queued) throw new Error("duplicate wake created another row");
+      const after = await store.get(runCtx.jobId);
+      if (after?.error !== queued?.error || after?.leasedUntil !== queued?.leasedUntil) {
+        throw new Error("duplicate wake changed visibility wait");
+      }
+      if ((after?.payload ? JSON.stringify(after.payload) : "") !== beforePayload) {
+        throw new Error("duplicate wake changed payload generation");
+      }
+    });
+  });
+}

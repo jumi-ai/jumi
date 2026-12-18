@@ -79,13 +79,15 @@ export async function preparePiWorkerPrSeed(opts: {
   repo: string;
   prNumber: number;
   defaultBranch?: string;
+  /** Fresh PR detail already validated by a visibility-deferred due lease. */
+  pr?: Pull | undefined;
   workdir: string;
   log: (message: string) => void;
 }): Promise<{ prSeed: string | null | undefined; closingKeyword: string | undefined; pr: Pull | undefined }> {
-  let pr: Pull | undefined;
+  let pr: Pull | undefined = opts.pr;
   let prSeed: string | null | undefined;
   try {
-    const live = await (opts.api as PrBodyApi).getPR(opts.owner, opts.repo, opts.prNumber);
+    const live = pr ?? (await (opts.api as PrBodyApi).getPR(opts.owner, opts.repo, opts.prNumber));
     if (live == null || typeof (live as Pull).number !== "number") {
       opts.log(`pi pr seed unavailable for ${opts.owner}/${opts.repo}#${opts.prNumber}: pull request unreadable`);
       return { prSeed: undefined, closingKeyword: undefined, pr: undefined };

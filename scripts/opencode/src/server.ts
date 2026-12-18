@@ -59,6 +59,7 @@ import { ownerPolicyField } from "./owner_required_gate.ts";
 import { pullAuthorCanPush } from "./permissions.ts";
 import { isPiFinalRetryMarker } from "./pi_final_retry.ts";
 import { isPiReviewTimeoutReason } from "./pi_profiles.ts";
+import { handlePiVisibilityTickError } from "./pi_visibility_admission.ts";
 import type { EnqueueResult } from "./queue.ts";
 import { isQuotaWaitError, type QuotaCooldown } from "./quota.ts";
 import { handleReclaimPublishFailure } from "./reclaim_publish.ts";
@@ -1384,6 +1385,7 @@ async function settleCiAbsent(
       logger,
       deployment: extras.piDeployment ?? pi.loadPiDeployment(),
       prevError: row.error ?? extras.previousError ?? null,
+      isCancelRequested: () => store.isCancelRequested(row.id),
       provenance: extras.provenance ?? store.provenance,
       forgeKind: config.forge,
       recordFindings:
@@ -1731,6 +1733,7 @@ export async function processEngineTick(
             logger,
             deployment: extras.piDeployment ?? pi.loadPiDeployment(),
             prevError: row.error ?? extras.previousError ?? null,
+            isCancelRequested: () => store.isCancelRequested(row.id),
             persist: runExtras.persistResult,
             abortSignal: abort.signal,
             provenance: runExtras.provenance,
@@ -1841,6 +1844,31 @@ export async function processEngineTick(
           : `engine job ${row.jobKey} failed: ${baseMessage}${triedSuffix ? ` ${triedSuffix}` : ""}`
     );
     stopHeartbeat();
+    if (
+      !shutdown &&
+      !abort.signal.aborted &&
+      (await handlePiVisibilityTickError(
+        {
+          store,
+          row,
+          leasedBy,
+          nowMs: () => extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now(),
+          role: "engine",
+          logger,
+          onCancel: () =>
+            settleEngineRateLimitCancel(
+              store,
+              row,
+              leasedBy,
+              logger,
+              extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now()
+            ),
+        },
+        err
+      ))
+    ) {
+      return "processed";
+    }
     if (!shutdown && !abort.signal.aborted && isQuotaWaitError(err)) {
       const failedRunner = failedRunnerNameForRetry(config, err);
       // Persist the per-runner cooldown so a restart does not resurrect the
