@@ -1,4 +1,7 @@
+import { strictRefreshPendingFromJob } from "./strict_refresh_deferral.ts";
 import type { StrictRefreshSlotStore } from "./strict_refresh_queue.ts";
+
+export * from "./strict_refresh_retry.ts";
 
 /**
  * Durable strict-refresh obligation helpers (issue #894).
@@ -9,42 +12,6 @@ import type { StrictRefreshSlotStore } from "./strict_refresh_queue.ts";
  * No general polling: forge reads happen only when an obligation Jumi itself
  * created is due.
  */
-
-export const STRICT_REFRESH_RETRY_MAX_ATTEMPTS = 5;
-export const STRICT_REFRESH_RETRY_BACKOFFS_MS = [30_000, 60_000, 120_000, 300_000] as const;
-export const STRICT_REFRESH_RETRY_PREFIX = "strict-refresh-retry:";
-
-export function parseStrictRetryMarker(
-  marker: string | null | undefined
-): { count: number; firstFailAt: number } | undefined {
-  if (!marker?.startsWith(STRICT_REFRESH_RETRY_PREFIX)) return undefined;
-  const parts = marker.slice(STRICT_REFRESH_RETRY_PREFIX.length).split(":");
-  const count = Number(parts[0]);
-  const firstFailAt = Number(parts[1]);
-  if (!Number.isFinite(count) || count < 1 || !Number.isFinite(firstFailAt)) return undefined;
-  return { count, firstFailAt };
-}
-
-export function encodeStrictRetryMarker(count: number, firstFailAt: number): string {
-  return `${STRICT_REFRESH_RETRY_PREFIX}${count}:${firstFailAt}`;
-}
-
-export function strictRetryBackoffMs(count: number): number {
-  const idx = Math.min(Math.max(count, 1), STRICT_REFRESH_RETRY_BACKOFFS_MS.length) - 1;
-  return STRICT_REFRESH_RETRY_BACKOFFS_MS[idx] ?? 300_000;
-}
-
-/** Next retry state, or null when the bounded budget is exhausted. */
-export function nextStrictRetry(
-  retryMarker: string | null | undefined,
-  nowMs: number
-): { marker: string; dueAtMs: number; count: number } | null {
-  const prev = parseStrictRetryMarker(retryMarker);
-  const count = (prev?.count ?? 0) + 1;
-  if (count > STRICT_REFRESH_RETRY_MAX_ATTEMPTS) return null;
-  const firstFailAt = prev?.firstFailAt ?? nowMs;
-  return { marker: encodeStrictRetryMarker(count, firstFailAt), dueAtMs: nowMs + strictRetryBackoffMs(count), count };
-}
 
 export function strictNeedsKickMessage(opts: {
   owner: string;
@@ -167,20 +134,23 @@ export async function transferStrictSlotOnEnqueue(
       prNumber: slot.prNumber,
       headSha,
       baseSha,
-      pendingJob: {
-        owner: job.owner,
-        repo: job.repo,
-        issueNumber: job.issueNumber,
-        prNumber: slot.prNumber,
-        headSha,
-        baseSha,
-        title: job.title,
-        body: job.body,
-        htmlUrl: job.htmlUrl,
-        issueUpdatedAt: job.issueUpdatedAt,
-        defaultBranch: job.defaultBranch,
-        cloneUrl: job.cloneUrl,
-      },
+      pendingJob: strictRefreshPendingFromJob(
+        {
+          owner: job.owner,
+          repo: job.repo,
+          issueNumber: job.issueNumber,
+          prNumber: slot.prNumber,
+          headSha,
+          strictBaseSha: baseSha,
+          title: job.title,
+          body: job.body,
+          htmlUrl: job.htmlUrl,
+          issueUpdatedAt: job.issueUpdatedAt,
+          defaultBranch: job.defaultBranch,
+          cloneUrl: job.cloneUrl,
+        },
+        { slot }
+      ),
       ...(nowMs !== undefined ? { nowMs } : {}),
     });
   } catch {

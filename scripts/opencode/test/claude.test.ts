@@ -13,6 +13,7 @@ import {
   claudeReviewMcpTools,
   claudeSearxngMcpConfigForSpawn,
   claudeWorkerMcpTools,
+  inspectClaudeReviewSandboxHookFailure,
   inspectClaudeUsageLimit,
   runClaude,
 } from "../src/claude.ts";
@@ -23,6 +24,7 @@ import { withEngineChain } from "../src/fallback.ts";
 import { claudeDisallowedTools } from "../src/forge_webfetch.ts";
 import { QUOTA_MESSAGE } from "../src/quota.ts";
 import { REVIEW_MCP_SERVER_NAME, REVIEW_MCP_TOOL_NAMES } from "../src/review_mcp.ts";
+import { CLAUDE_REVIEW_SHELL_PLUGIN_NAME, setReviewSandboxProbeForTests } from "../src/review_sandbox.ts";
 import { SEARXNG_CLAUDE_TOOL, SEARXNG_SERVER_NAME } from "../src/searxng.ts";
 import { omitClaudeConfigWarning } from "../src/status_description.ts";
 import { renderTokenMetrics, resetTokenMetricsForTests } from "../src/token_metrics.ts";
@@ -40,6 +42,7 @@ afterEach(() => {
   resetControlMetricsForTests();
   resetTokenMetricsForTests();
   setClaudeTracingPluginDirForTests(undefined);
+  setReviewSandboxProbeForTests(undefined);
   if (originalPhoenix === undefined) delete process.env.PHOENIX_OTLP_ENDPOINT;
   else process.env.PHOENIX_OTLP_ENDPOINT = originalPhoenix;
   if (originalAgent === undefined) delete process.env.AGENT_INSTANCE;
@@ -440,6 +443,74 @@ printf 'ok\\n'
         expect(result.auth).toBeFalsy();
       }
     );
+  });
+
+  test("the sandbox hook failure inspector scopes to the review plugin's PreToolUse verdicts", () => {
+    const sandbox = (timedOut: boolean) => ({
+      hookEvent: "PreToolUse",
+      timedOut,
+      pluginId: `${CLAUDE_REVIEW_SHELL_PLUGIN_NAME}@inline`,
+      content: "capture wording",
+    });
+    expect(inspectClaudeReviewSandboxHookFailure([sandbox(true)])).toContain("timed out");
+    expect(inspectClaudeReviewSandboxHookFailure([sandbox(false)])).toContain("gave no verdict");
+    // Tracing hooks stay fail-open, and non-PreToolUse events are not the sandbox gate.
+    expect(
+      inspectClaudeReviewSandboxHookFailure([{ ...sandbox(true), pluginId: "claude-code-tracing@inline" }])
+    ).toBeUndefined();
+    expect(inspectClaudeReviewSandboxHookFailure([{ ...sandbox(true), hookEvent: "SessionStart" }])).toBeUndefined();
+    expect(inspectClaudeReviewSandboxHookFailure([])).toBeUndefined();
+  });
+
+  test("a review sandbox hook_no_verdict fails as infra instead of ok; clean, worker and tracing runs stay ok", async () => {
+    setReviewSandboxProbeForTests({ available: true, abi: 7 });
+    const hookLine = (pluginId: string) =>
+      JSON.stringify({
+        type: "system",
+        subtype: "informational",
+        content: "A hook gave no usable answer in this fixture",
+        level: "warning",
+        tag: "hook_no_verdict",
+        hook_no_verdict: {
+          hook_event: "PreToolUse",
+          tool_use_id: "toolu_1",
+          timed_out: true,
+          plugin_id: pluginId,
+          plugin_root: "/tmp/probe-plugin",
+        },
+      });
+    const script = (line?: string) => `#!/bin/sh\n${line ? `printf '%s\\n' '${line}'\n` : ""}printf 'ok\\n'\n`;
+    const review = { kind: "review" as const, owner: "o", repo: "r" };
+    await withFakeClaude(script(hookLine(`${CLAUDE_REVIEW_SHELL_PLUGIN_NAME}@inline`)), async (workdir) => {
+      const result = await runClaude({ prompt: "prompt", model: "opus", workdir, sanitizeEnv: true, trace: review });
+      expect(result.status).toBe("exit");
+      expect(result.infra).toBe(true);
+      expect(result.message).toContain("PreToolUse sandbox hook timed out");
+      expect(result.stdout).toContain("ok");
+    });
+    // Clean review spawn behind a working hook: no event, still ok.
+    await withFakeClaude(script(), async (workdir) => {
+      const result = await runClaude({ prompt: "prompt", model: "opus", workdir, sanitizeEnv: true, trace: review });
+      expect(result.status).toBe("ok");
+      expect(result.infra).toBeFalsy();
+    });
+    // Worker spawns never fail closed on this signal (tracing is fail-open by design).
+    await withFakeClaude(script(hookLine(`${CLAUDE_REVIEW_SHELL_PLUGIN_NAME}@inline`)), async (workdir) => {
+      const result = await runClaude({
+        prompt: "prompt",
+        model: "opus",
+        workdir,
+        sanitizeEnv: true,
+        trace: { kind: "implement", owner: "o", repo: "r" },
+      });
+      expect(result.status).toBe("ok");
+    });
+    // A tracing plugin's failed PreToolUse on a review is not the sandbox gate.
+    await withFakeClaude(script(hookLine("claude-code-tracing@inline")), async (workdir) => {
+      const result = await runClaude({ prompt: "prompt", model: "opus", workdir, sanitizeEnv: true, trace: review });
+      expect(result.status).toBe("ok");
+      expect(result.infra).toBeFalsy();
+    });
   });
 
   test("expired OAuth chain hops to the next runner", async () => {

@@ -4,6 +4,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { piAllowedHostsForRoute, resolveEvalPiRoute, resolveEvalPiRouteNamed } from "../src/eval_harness.ts";
 import {
+  REVIEW_PI_EVAL_TIMEOUT_MS_DEFAULT,
+  resolvePiEvalTimeoutMs,
+  WORKER_PI_EVAL_TIMEOUT_MS_DEFAULT,
+} from "../src/eval_pi_parity.ts";
+import {
   buildOverrideIssueComment,
   buildOverrideReleasePrefix,
   buildPromoteRefs,
@@ -56,8 +61,18 @@ import {
   workflowsReferencingReleaseEnv,
 } from "../src/nightly_release.ts";
 import type { PiProfileCatalog } from "../src/pi_profiles.ts";
-import { listReviewEvalFixtures, loadReviewEvalFixture, runReviewEvalCase } from "../src/review_eval.ts";
-import { listWorkerEvalFixtures, loadWorkerEvalFixture, runWorkerEvalCase } from "../src/worker_eval.ts";
+import {
+  listReviewEvalFixtures,
+  loadReviewEvalFixture,
+  parseReviewEvalArgs,
+  runReviewEvalCase,
+} from "../src/review_eval.ts";
+import {
+  listWorkerEvalFixtures,
+  loadWorkerEvalFixture,
+  parseWorkerEvalArgs,
+  runWorkerEvalCase,
+} from "../src/worker_eval.ts";
 import { withEnv } from "./harness/env.ts";
 
 const repoRoot = join(import.meta.dir, "..", "..", "..");
@@ -1035,13 +1050,44 @@ describe("nightly eval gate roster", () => {
       'bun src/worker_eval.ts --out /nightly/worker --harness pi --pi-route pi-go-flash --trials 3 --timeout-ms 120000 --budget-usd "$0" --spend-file "$1"'
     );
     expect(step).toContain(
-      'bun src/review_eval.ts --out /nightly/review --harness pi --pi-route pi-go-flash --trials 3 --timeout-ms 120000 --budget-usd "$0" --spend-file "$1"'
+      'bun src/review_eval.ts --out /nightly/review --harness pi --pi-route pi-go-flash --trials 3 --timeout-ms 300000 --budget-usd "$0" --spend-file "$1"'
     );
     expect(step).toContain('--worker-exit "${WORKER_EXIT}"');
     expect(step).toContain('--review-exit "${REVIEW_EXIT}"');
     expect(yaml).toContain(
       "if: steps.eval.outputs.outcome == 'pass' || (steps.override.outputs.skipped == 'true' && steps.gate.outputs.decision == 'eval')"
     );
+  });
+
+  test("nightly effective deadlines are 300000 ms for review and 120000 ms for worker", async () => {
+    const yaml = await readFile(join(repoRoot, ".github", "workflows", "jumi-nightly-release.yml"), "utf8");
+    const start = yaml.indexOf("- name: Run Pi evals in the tested images and decide");
+    const next = yaml.indexOf("\n      - name: ", start + 1);
+    const step = next < 0 ? yaml.slice(start) : yaml.slice(start, next);
+    const workerFlag = /bun src\/worker_eval\.ts[^']*--timeout-ms (\d+)/.exec(step)?.[1];
+    const reviewFlag = /bun src\/review_eval\.ts[^']*--timeout-ms (\d+)/.exec(step)?.[1];
+    expect(workerFlag).toBeDefined();
+    expect(reviewFlag).toBeDefined();
+    const workerMs = parseWorkerEvalArgs(["--out", "x", "--timeout-ms", workerFlag ?? ""]).timeoutMs;
+    const reviewMs = parseReviewEvalArgs(["--out", "x", "--timeout-ms", reviewFlag ?? ""]).timeoutMs;
+    expect(workerMs).toBe(120_000);
+    expect(reviewMs).toBe(300_000);
+    await withEnv({ OPENCODE_TIMEOUT_MS: "999999" }, async () => {
+      expect(
+        resolvePiEvalTimeoutMs({
+          flag: workerMs,
+          env: process.env,
+          defaultMs: WORKER_PI_EVAL_TIMEOUT_MS_DEFAULT,
+        })
+      ).toBe(120_000);
+      expect(
+        resolvePiEvalTimeoutMs({
+          flag: reviewMs,
+          env: process.env,
+          defaultMs: REVIEW_PI_EVAL_TIMEOUT_MS_DEFAULT,
+        })
+      ).toBe(300_000);
+    });
   });
 
   test("nightly catalog records route, model, effort and explicit zero allowance on both evals offline", async () => {

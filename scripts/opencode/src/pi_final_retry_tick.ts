@@ -16,6 +16,7 @@ import {
   tryParkFinalRetryRow,
 } from "./pi_final_retry.ts";
 import { isPiReviewTimeoutReason } from "./pi_profiles.ts";
+import { isPiShutdownInterrupted, restoreFinalRetryMarkerForShutdown } from "./pi_shutdown_contract.ts";
 import type { ReviewApi } from "./ports.ts";
 import type { ReviewResult } from "./review.ts";
 import { clearPendingHandover } from "./review_handover_pending.ts";
@@ -340,6 +341,7 @@ export async function handleDueFinalRetryRow(deps: DueFinalRetryDeps): Promise<b
       logger,
       deployment: extras.piDeployment ?? pi.loadPiDeployment(),
       prevError: row.error ?? extras.previousError ?? null,
+      ...(extras.processShutdownSignal ? { processShutdownSignal: extras.processShutdownSignal } : {}),
       persist: runExtras.persistResult,
       abortSignal: abort.signal,
       provenance: runExtras.provenance,
@@ -427,6 +429,47 @@ export async function handleDueFinalRetryRow(deps: DueFinalRetryDeps): Promise<b
     return true;
   } catch (finalErr) {
     const finalCause = errorMessage(finalErr) || parsedFinal.cause;
+    if (isPiShutdownInterrupted(finalErr)) {
+      let latestRow: Awaited<ReturnType<typeof store.get>>;
+      try {
+        latestRow = await store.get(row.id);
+      } catch {
+        latestRow = undefined;
+      }
+      finishHeartbeat();
+      if (!latestRow || latestRow.state !== "leased" || latestRow.leasedBy !== leasedBy) {
+        try {
+          const reread = await store.get(row.id).catch(() => undefined);
+          if (reread && (reread.resultMarkdown || reread.resultReason)) {
+            const published = await publishAndComplete(store, api, effectiveConfig, reread, logger);
+            recordJobCompleted(reread.kind, publishedJobResult(reread, published));
+          }
+        } catch {
+          // best-effort
+        }
+        logger(`engine job ${row.jobKey} cancelled`);
+        return true;
+      }
+      // The pending marker was consumed to spent before inference: restore it
+      // and confirm the reread so the shutdown release queues a row that
+      // reruns the final attempt instead of releasing a spent row.
+      if (!latestRow.resultMarkdown && !latestRow.resultReason) {
+        const pendingMarker = encodePiFinalRetryMarker({ ...parsedFinal, phase: "pending" });
+        const restoreConfirmed = await restoreFinalRetryMarkerForShutdown({
+          store,
+          id: row.id,
+          jobKey: row.jobKey,
+          leasedBy,
+          spentMarker,
+          pendingMarker,
+          logger,
+        });
+        if (!restoreConfirmed) return true;
+      }
+      // Rethrow to the tick's one-shot shutdown contract: no abort result, no
+      // failure publication, one fenced release (or nonzero for reclaim).
+      throw finalErr;
+    }
     finishHeartbeat();
     const settlement = await settleFailedEngineRow({
       store,

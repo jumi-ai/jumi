@@ -42,7 +42,10 @@ const GITHUB_RATE_LIMIT_BACKOFF_LADDER_MS = [60_000, 120_000, 300_000, 600_000] 
 
 export interface GithubRateLimitHeaders {
   remaining?: string | undefined;
+  used?: string | undefined;
+  limit?: string | undefined;
   reset?: string | undefined;
+  resource?: string | undefined;
   retryAfter?: string | undefined;
 }
 
@@ -100,11 +103,20 @@ export function normalizeGithubRateLimitHeaders(
     }
     return undefined;
   };
-  return {
-    ...(get("x-ratelimit-remaining") !== undefined ? { remaining: get("x-ratelimit-remaining") } : {}),
-    ...(get("x-ratelimit-reset") !== undefined ? { reset: get("x-ratelimit-reset") } : {}),
-    ...(get("retry-after") !== undefined ? { retryAfter: get("retry-after") } : {}),
-  };
+  const entries: Array<[keyof GithubRateLimitHeaders, string]> = [
+    ["remaining", "x-ratelimit-remaining"],
+    ["used", "x-ratelimit-used"],
+    ["limit", "x-ratelimit-limit"],
+    ["reset", "x-ratelimit-reset"],
+    ["resource", "x-ratelimit-resource"],
+    ["retryAfter", "retry-after"],
+  ];
+  const out: GithubRateLimitHeaders = {};
+  for (const [field, header] of entries) {
+    const value = get(header);
+    if (value !== undefined) out[field] = value;
+  }
+  return out;
 }
 
 const RATE_LIMIT_MESSAGE_RE = /rate[\s_-]*limit|secondary|abuse/i;
