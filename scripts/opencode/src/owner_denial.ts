@@ -256,28 +256,21 @@ export async function invalidHeadOwnerSettingsFailure(opts: {
   return undefined;
 }
 
-/**
- * Worker-time owner denial: default-branch state only (no head check).
- * Never throws, except that `deferGithubRateLimit` rethrows a recognized
- * GitHub limit so the caller can take the existing rate-limit wait instead
- * of mistaking the limit for a denial.
- */
+/** Worker-time owner denial: default-branch state only (no head check). Never throws. */
 export async function resolveOwnerWorkerDenial(
   api: OwnerSettingsFileApi | undefined,
   owner: string,
   log: (message: string) => void,
   requiredOwners?: OwnerRequiredOwners,
-  gate?: OwnerDenialGate | undefined | null,
-  readOpts?: { deferGithubRateLimit?: boolean }
+  gate?: OwnerDenialGate | undefined | null
 ): Promise<string | undefined> {
   try {
-    const state = await loadOwnerState(api, owner, log, requiredOwners, gate, readOpts);
+    const state = await loadOwnerState(api, owner, log, requiredOwners, gate);
     if (isOwnerDenied(state)) {
       log(`owner settings denied for ${ownerFileDisplay(owner)}: ${ownerDenialLogReason(owner, state)}`);
       return ownerDenialReason(owner, state);
     }
   } catch (err) {
-    if (readOpts?.deferGithubRateLimit && isGithubRateLimitError(err)) throw err;
     const detail = errorMessage(err);
     log(`owner settings unreadable for ${ownerFileDisplay(owner)}: ${detail}`);
     return ownerDenialReason(owner, { state: "unreadable", error: detail });

@@ -46,6 +46,63 @@ describe("GithubAPI", () => {
     expect(urls[0].startsWith(`${GITHUB_API_URL}/`)).toBe(true);
   });
 
+  test("listPulls pages past 2,000 PRs at per_page=100 until a short page", async () => {
+    const pullRow = (number: number) => ({
+      number,
+      title: `pr ${number}`,
+      body: "",
+      state: "closed",
+      html_url: `https://github.com/owner/repo/pull/${number}`,
+      user: { login: "jumi" },
+      head: { ref: `jumi/issue-${number}-x`, sha: "abc123", repo: { full_name: "owner/repo" } },
+      base: { ref: "main", sha: "def456" },
+      created_at: "2026-01-01T00:00:00Z",
+      updated_at: "2026-01-01T00:00:00Z",
+    });
+    // The old shared cap (40 pages x 50) threw incomplete at 2,000 rows.
+    for (const total of [2005, 200]) {
+      const urls: string[] = [];
+      globalThis.fetch = (async (url: RequestInfo | URL) => {
+        urls.push(String(url));
+        const params = new URL(String(url)).searchParams;
+        const perPage = Number(params.get("per_page") ?? "0");
+        const page = Number(params.get("page") ?? "0");
+        expect(perPage).toBe(100);
+        const start = (page - 1) * perPage;
+        const rows = Array.from({ length: Math.max(0, Math.min(perPage, total - start)) }, (_, i) =>
+          pullRow(start + i + 1)
+        );
+        return Response.json(rows);
+      }) as unknown as typeof fetch;
+
+      const pulls = await api().listPulls("owner", "repo", { state: "all" });
+
+      expect(pulls).toHaveLength(total);
+      expect(pulls[0]?.number).toBe(1);
+      expect(pulls[pulls.length - 1]?.number).toBe(total);
+      expect(urls[0]).toContain("/repos/owner/repo/pulls?state=all&per_page=100&page=1");
+      // An exactly-full final page (200 rows) still needs the short empty
+      // page 3 to prove the history ended; 2,005 rows end on short page 21.
+      const lastPage = total === 2005 ? 21 : 3;
+      expect(urls).toHaveLength(lastPage);
+      expect(urls[urls.length - 1]).toContain(`&page=${lastPage}`);
+    }
+  });
+
+  test("listPulls propagates a rate-limit read instead of treating it as an empty history", async () => {
+    let pages = 0;
+    globalThis.fetch = (async () => {
+      pages += 1;
+      return new Response("API rate limit exceeded", {
+        status: 403,
+        headers: { "x-ratelimit-remaining": "0", "x-ratelimit-reset": "1893456000" },
+      });
+    }) as unknown as typeof fetch;
+
+    await expect(api().listPulls("owner", "repo")).rejects.toThrow(/→ 403/);
+    expect(pages).toBe(1);
+  });
+
   test("creates and updates issue comments and commit statuses", async () => {
     const requests: Array<{ url: string; method: string; body: string | undefined }> = [];
     globalThis.fetch = (async (url: RequestInfo | URL, init?: RequestInit) => {

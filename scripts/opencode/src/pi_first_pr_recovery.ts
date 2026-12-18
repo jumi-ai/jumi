@@ -19,6 +19,7 @@ import { scheduleAutomergeForNewPr } from "./automerge.ts";
 import { blockedOnComment, checkIssueBlockers } from "./dependencies.ts";
 import { EngineFailedError } from "./engine.ts";
 import type { ForgeKind } from "./forge.ts";
+import { isNotFoundError } from "./forge_errors.ts";
 import { pullRequestWorkingOnIssue } from "./gitea_issues.ts";
 import {
   decideGithubRateLimitRetry,
@@ -332,10 +333,6 @@ async function inconclusive(ctx: PiFirstPrContext, row: PiFirstPrRow, err: unkno
   throw infraError(ctx, record, `recheck inconclusive: ${causeOf(ctx, err)}`);
 }
 
-function isDefiniteNotFound(err: unknown): boolean {
-  return /→\s*404\b/.test(errorMessage(err));
-}
-
 type BranchHeadRead = { present: true; sha: string } | { present: false };
 
 async function readBranchHead(ctx: PiFirstPrContext, branch: string): Promise<BranchHeadRead> {
@@ -350,7 +347,7 @@ async function readBranchHead(ctx: PiFirstPrContext, branch: string): Promise<Br
       branch
     );
   } catch (err) {
-    if (isDefiniteNotFound(err)) return { present: false };
+    if (isNotFoundError(err)) return { present: false };
     throw err;
   }
   if (typeof sha !== "string" || !sha.trim()) throw new Error("branch head read returned no sha");

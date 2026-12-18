@@ -474,30 +474,6 @@ describe("allowlisted owner without an owner file", () => {
   const allowlist = { allowedOrgs: ["o"], allowedRepos: [] as string[] };
   const otherAllowlist = { allowedOrgs: ["other"], allowedRepos: [] as string[] };
 
-  test("worker denial defers a recognized GitHub rate limit only when asked", async () => {
-    const { resolveOwnerWorkerDenial } = await import("../src/owner_denial.ts");
-    const limit = new Error("GitHub API GET /repos/o/.jumi → 403: API rate limit exceeded");
-    (limit as unknown as { githubRateLimit: unknown }).githubRateLimit = {
-      status: 403,
-      isRateLimit: true,
-      remaining: "0",
-      resetAtMs: Date.now() + 60_000,
-      retryAfterMs: 1_000,
-    };
-    const api = {
-      getRepo: async () => {
-        throw limit;
-      },
-      getRepoFile: async () => ({ found: false }),
-    } as never;
-    // Default worker denial never throws: the limit reads as unreadable.
-    expect(await resolveOwnerWorkerDenial(api, "o", () => undefined, [])).toContain("could not be read");
-    // Deferring callers rethrow so they can take the rate-limit wait.
-    await expect(
-      resolveOwnerWorkerDenial(api, "o", () => undefined, [], undefined, { deferGithubRateLimit: true })
-    ).rejects.toThrow(/rate limit/);
-  });
-
   test("missing file changes nothing for an allowlisted-but-not-env-listed owner", async () => {
     // Counterexample (#1123): allowlisted (including `*`) without an env
     // listing is not required, so a missing file changes nothing.
