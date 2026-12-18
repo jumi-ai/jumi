@@ -941,7 +941,7 @@ describe("nightly releasable target", () => {
   });
 });
 
-describe("promote-refs helper", () => {
+describe("buildPromoteRefs helper", () => {
   const reviewerDigest = `sha256:${"a".repeat(64)}`;
   const workerDigest = `sha256:${"b".repeat(64)}`;
 
@@ -1638,6 +1638,36 @@ describe("version destination preflight CLI (fake docker)", () => {
       );
       expect(log.match(/imagetools create/g) ?? []).toHaveLength(2);
     });
+  });
+
+  test("the removed promote-refs CLI falls through to usage without that command", async () => {
+    const proc = Bun.spawn(
+      [
+        "bun",
+        "src/nightly_release.ts",
+        "promote-refs",
+        "--reviewer-image",
+        "ghcr.io/jumi-ai/jumi-reviewer",
+        "--reviewer-digest",
+        reviewerDigest,
+        "--worker-image",
+        "ghcr.io/jumi-ai/jumi-worker",
+        "--worker-digest",
+        workerDigest,
+        "--version",
+        version,
+      ],
+      { cwd: join(repoRoot, "scripts", "opencode"), stdout: "pipe", stderr: "pipe" }
+    );
+    const [stdout, stderr, code] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+    expect(code).toBe(0);
+    expect(stderr).toBe("");
+    expect(stdout).toContain("promote-version-refs");
+    expect(stdout).not.toContain("promote-refs|");
   });
 });
 
