@@ -42,7 +42,7 @@ import {
   isPiShutdownInterrupted,
   releasePiShutdownLease,
 } from "./pi_shutdown_contract.ts";
-import { handlePiVisibilityTickError } from "./pi_visibility_admission.ts";
+import { handlePiVisibilityTickError } from "./pi_visibility_tick.ts";
 import { conflictJobIfUnmergeable, pushedPrNumber } from "./pickup.ts";
 import { parseSkipWhy } from "./pr_decision.ts";
 import { ReviewQueue } from "./queue.ts";

@@ -65,7 +65,7 @@ import {
   isPiShutdownInterrupted,
   releasePiShutdownLease,
 } from "./pi_shutdown_contract.ts";
-import { handlePiVisibilityTickError } from "./pi_visibility_admission.ts";
+import { handlePiVisibilityTickError } from "./pi_visibility_tick.ts";
 import type { EnqueueResult } from "./queue.ts";
 import { isQuotaWaitError, type QuotaCooldown } from "./quota.ts";
 import { handleReclaimPublishFailure } from "./reclaim_publish.ts";
