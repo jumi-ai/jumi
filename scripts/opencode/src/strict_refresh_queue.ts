@@ -337,6 +337,52 @@ function parsePendingJob(value: unknown): StrictRefreshPendingJob | null {
   }
 }
 
+interface StrictRefreshSlotRow {
+  owner?: unknown;
+  repo?: unknown;
+  base_branch?: unknown;
+  pr_number: unknown;
+  head_sha: unknown;
+  base_sha: unknown;
+  admitted_at: unknown;
+  updated_at: unknown;
+  laps: unknown;
+  pending_job: unknown;
+  generation: unknown;
+  phase: unknown;
+  due_at: unknown;
+  retry_marker: unknown;
+  last_error: unknown;
+  admit_next_deferred: unknown;
+}
+
+/** One Pg row mapper for getSlot/listHeldSlots/listNeedsKick so they stay in parity with Memory. */
+function slotFromRow(
+  row: StrictRefreshSlotRow,
+  identity: { owner: string; repo: string; baseBranch: string },
+  now: number
+): StrictRefreshSlot {
+  const pending = parsePendingJob(row.pending_job);
+  return {
+    owner: identity.owner,
+    repo: identity.repo,
+    baseBranch: identity.baseBranch,
+    prNumber: Number(row.pr_number),
+    headSha: String(row.head_sha ?? ""),
+    baseSha: String(row.base_sha ?? ""),
+    admittedAtMs: epochMs(row.admitted_at, now),
+    updatedAtMs: epochMs(row.updated_at, now),
+    laps: Number(row.laps ?? 0),
+    ...(pending ? { pendingJob: pending } : {}),
+    generation: Number(row.generation ?? 1),
+    phase: (String(row.phase ?? "held") as StrictRefreshSlot["phase"]) ?? "held",
+    dueAtMs: row.due_at == null ? null : epochMs(row.due_at, now),
+    retryMarker: row.retry_marker == null ? null : String(row.retry_marker),
+    lastError: row.last_error == null ? null : String(row.last_error),
+    ...(row.admit_next_deferred === true ? { admitNextDeferred: true } : {}),
+  };
+}
+
 function asRows<T>(result: unknown): T[] {
   if (Array.isArray(result)) return result as T[];
   if (result && typeof result === "object" && Array.isArray((result as { rows?: unknown }).rows)) {
@@ -684,21 +730,7 @@ export class PgStrictRefreshSlotStore implements StrictRefreshSlotStore {
 
   async getSlot(owner: string, repo: string, baseBranch: string): Promise<StrictRefreshSlot | undefined> {
     try {
-      const rows = asRows<{
-        pr_number: unknown;
-        head_sha: unknown;
-        base_sha: unknown;
-        admitted_at: unknown;
-        updated_at: unknown;
-        laps: unknown;
-        pending_job: unknown;
-        generation: unknown;
-        phase: unknown;
-        due_at: unknown;
-        retry_marker: unknown;
-        last_error: unknown;
-        admit_next_deferred: unknown;
-      }>(
+      const rows = asRows<StrictRefreshSlotRow>(
         await this.sql.unsafe(
           `SELECT pr_number, head_sha, base_sha, admitted_at, updated_at, laps, pending_job, generation, phase, due_at, retry_marker, last_error, admit_next_deferred FROM ${STRICT_REFRESH_SLOT_TABLE} WHERE owner = $1 AND repo = $2 AND base_branch = $3`,
           [owner, repo, baseBranch]
@@ -706,26 +738,7 @@ export class PgStrictRefreshSlotStore implements StrictRefreshSlotStore {
       );
       const row = rows[0];
       if (!row || row.pr_number == null) return undefined;
-      const now = Date.now();
-      const pending = parsePendingJob(row.pending_job);
-      return {
-        owner,
-        repo,
-        baseBranch,
-        prNumber: Number(row.pr_number),
-        headSha: String(row.head_sha ?? ""),
-        baseSha: String(row.base_sha ?? ""),
-        admittedAtMs: epochMs(row.admitted_at, now),
-        updatedAtMs: epochMs(row.updated_at, now),
-        laps: Number(row.laps ?? 0),
-        ...(pending ? { pendingJob: pending } : {}),
-        generation: Number(row.generation ?? 1),
-        phase: (String(row.phase ?? "held") as StrictRefreshSlot["phase"]) ?? "held",
-        dueAtMs: row.due_at == null ? null : epochMs(row.due_at, now),
-        retryMarker: row.retry_marker == null ? null : String(row.retry_marker),
-        lastError: row.last_error == null ? null : String(row.last_error),
-        admitNextDeferred: row.admit_next_deferred === true,
-      };
+      return slotFromRow(row, { owner, repo, baseBranch }, Date.now());
     } catch (err) {
       wrapSqlError(err);
     }
@@ -1111,51 +1124,27 @@ export class PgStrictRefreshSlotStore implements StrictRefreshSlotStore {
 
   async listHeldSlots(): Promise<StrictRefreshSlot[]> {
     try {
-      const rows = asRows<{
-        owner: unknown;
-        repo: unknown;
-        base_branch: unknown;
-        pr_number: unknown;
-        head_sha: unknown;
-        base_sha: unknown;
-        admitted_at: unknown;
-        updated_at: unknown;
-        laps: unknown;
-        pending_job: unknown;
-        generation: unknown;
-        phase: unknown;
-        due_at: unknown;
-        retry_marker: unknown;
-        last_error: unknown;
-      }>(
+      const rows = asRows<StrictRefreshSlotRow>(
         await this.sql.unsafe(
-          `SELECT owner, repo, base_branch, pr_number, head_sha, base_sha, admitted_at, updated_at, laps, pending_job, generation, phase, due_at, retry_marker, last_error FROM ${STRICT_REFRESH_SLOT_TABLE} WHERE pr_number IS NOT NULL ORDER BY admitted_at ASC NULLS LAST`
+          `SELECT owner, repo, base_branch, pr_number, head_sha, base_sha, admitted_at, updated_at, laps, pending_job, generation, phase, due_at, retry_marker, last_error, admit_next_deferred FROM ${STRICT_REFRESH_SLOT_TABLE} WHERE pr_number IS NOT NULL ORDER BY admitted_at ASC NULLS LAST`
         )
       );
       const now = Date.now();
-      return rows.flatMap((row) => {
-        if (row.pr_number == null) return [];
-        const pending = parsePendingJob(row.pending_job);
-        return [
-          {
-            owner: String(row.owner ?? ""),
-            repo: String(row.repo ?? ""),
-            baseBranch: String(row.base_branch ?? ""),
-            prNumber: Number(row.pr_number),
-            headSha: String(row.head_sha ?? ""),
-            baseSha: String(row.base_sha ?? ""),
-            admittedAtMs: epochMs(row.admitted_at, now),
-            updatedAtMs: epochMs(row.updated_at, now),
-            laps: Number(row.laps ?? 0),
-            ...(pending ? { pendingJob: pending } : {}),
-            generation: Number(row.generation ?? 1),
-            phase: (String(row.phase ?? "held") as StrictRefreshSlot["phase"]) ?? "held",
-            dueAtMs: row.due_at == null ? null : epochMs(row.due_at, now),
-            retryMarker: row.retry_marker == null ? null : String(row.retry_marker),
-            lastError: row.last_error == null ? null : String(row.last_error),
-          },
-        ];
-      });
+      return rows.flatMap((row) =>
+        row.pr_number == null
+          ? []
+          : [
+              slotFromRow(
+                row,
+                {
+                  owner: String(row.owner ?? ""),
+                  repo: String(row.repo ?? ""),
+                  baseBranch: String(row.base_branch ?? ""),
+                },
+                now
+              ),
+            ]
+      );
     } catch (err) {
       wrapSqlError(err);
     }
@@ -1382,51 +1371,27 @@ export class PgStrictRefreshSlotStore implements StrictRefreshSlotStore {
 
   async listNeedsKick(): Promise<StrictRefreshSlot[]> {
     try {
-      const rows = asRows<{
-        owner: unknown;
-        repo: unknown;
-        base_branch: unknown;
-        pr_number: unknown;
-        head_sha: unknown;
-        base_sha: unknown;
-        admitted_at: unknown;
-        updated_at: unknown;
-        laps: unknown;
-        pending_job: unknown;
-        generation: unknown;
-        phase: unknown;
-        due_at: unknown;
-        retry_marker: unknown;
-        last_error: unknown;
-      }>(
+      const rows = asRows<StrictRefreshSlotRow>(
         await this.sql.unsafe(
-          `SELECT owner, repo, base_branch, pr_number, head_sha, base_sha, admitted_at, updated_at, laps, pending_job, generation, phase, due_at, retry_marker, last_error FROM ${STRICT_REFRESH_SLOT_TABLE} WHERE pr_number IS NOT NULL AND phase = 'needs-kick' ORDER BY updated_at ASC`
+          `SELECT owner, repo, base_branch, pr_number, head_sha, base_sha, admitted_at, updated_at, laps, pending_job, generation, phase, due_at, retry_marker, last_error, admit_next_deferred FROM ${STRICT_REFRESH_SLOT_TABLE} WHERE pr_number IS NOT NULL AND phase = 'needs-kick' ORDER BY updated_at ASC`
         )
       );
       const now = Date.now();
-      return rows.flatMap((row) => {
-        if (row.pr_number == null) return [];
-        const pending = parsePendingJob(row.pending_job);
-        return [
-          {
-            owner: String(row.owner ?? ""),
-            repo: String(row.repo ?? ""),
-            baseBranch: String(row.base_branch ?? ""),
-            prNumber: Number(row.pr_number),
-            headSha: String(row.head_sha ?? ""),
-            baseSha: String(row.base_sha ?? ""),
-            admittedAtMs: epochMs(row.admitted_at, now),
-            updatedAtMs: epochMs(row.updated_at, now),
-            laps: Number(row.laps ?? 0),
-            ...(pending ? { pendingJob: pending } : {}),
-            generation: Number(row.generation ?? 1),
-            phase: "needs-kick" as const,
-            dueAtMs: row.due_at == null ? null : epochMs(row.due_at, now),
-            retryMarker: row.retry_marker == null ? null : String(row.retry_marker),
-            lastError: row.last_error == null ? null : String(row.last_error),
-          },
-        ];
-      });
+      return rows.flatMap((row) =>
+        row.pr_number == null
+          ? []
+          : [
+              slotFromRow(
+                row,
+                {
+                  owner: String(row.owner ?? ""),
+                  repo: String(row.repo ?? ""),
+                  baseBranch: String(row.base_branch ?? ""),
+                },
+                now
+              ),
+            ]
+      );
     } catch (err) {
       wrapSqlError(err);
     }

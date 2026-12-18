@@ -3,7 +3,11 @@ import type { Check, Pull } from "../src/ports.ts";
 import { PgReviewJobStore } from "../src/review_jobs.ts";
 import type { SqlClient } from "../src/sql_client.ts";
 import { enqueueStrictRefreshForGreenReview } from "../src/strict_refresh.ts";
-import { admitNextBackoffMs, PgStrictRefreshSlotStore } from "../src/strict_refresh_queue.ts";
+import {
+  admitNextBackoffMs,
+  MemoryStrictRefreshSlotStore,
+  PgStrictRefreshSlotStore,
+} from "../src/strict_refresh_queue.ts";
 import { expireStrictRefreshSlotsOnTick, releaseStrictSlotForTerminalJob } from "../src/strict_refresh_terminal.ts";
 import type { IssueJob } from "../src/types.ts";
 import { describePg, openTestSqlClient, pgDatabaseUrl } from "./pg.ts";
@@ -361,6 +365,35 @@ describePg("GitHub strict refresh moves past current heads on postgres (#1375)",
     expect((await slots.getSlot("o", "r", "main"))?.pendingJob).toBeUndefined();
   });
 
+  test("getSlot, listHeldSlots and listNeedsKick keep admit_next_deferred parity with Memory", async () => {
+    const memory = new MemoryStrictRefreshSlotStore();
+    const slot = {
+      owner: "o",
+      repo: "r",
+      baseBranch: "main",
+      prNumber: 1363,
+      headSha: "head-1363",
+      baseSha: "base-old",
+      admittedAtMs: 1_000,
+      updatedAtMs: 1_000,
+    };
+    expect(await slots.tryAdmit({ ...slot })).toBe(true);
+    expect(await memory.tryAdmit({ ...slot })).toBe(true);
+
+    for (const store of [slots, memory]) {
+      expect((await store.getSlot("o", "r", "main"))?.admitNextDeferred).toBeUndefined();
+      expect((await store.listHeldSlots())[0]?.admitNextDeferred).toBeUndefined();
+      expect(await store.ensureAdmitNextDeferred("o", "r", "main", 2_000)).toBe(true);
+    }
+    for (const store of [slots, memory]) {
+      expect((await store.getSlot("o", "r", "main"))?.admitNextDeferred).toBe(true);
+      expect((await store.listHeldSlots())[0]?.admitNextDeferred).toBe(true);
+      const generation = (await store.getSlot("o", "r", "main"))?.generation ?? 1;
+      expect(await store.markNeedsKick("o", "r", "main", generation, "boom", 3_000)).toBe(true);
+      expect((await store.listNeedsKick())[0]?.admitNextDeferred).toBe(true);
+    }
+  });
+
   test("production PgReviewJobStore.migrate adds admit_next_deferred to a pre-existing slot table", async () => {
     await sql.unsafe(`DROP TABLE IF EXISTS strict_refresh_slots`);
     await sql.unsafe(
@@ -396,7 +429,7 @@ describePg("GitHub strict refresh moves past current heads on postgres (#1375)",
     await store.migrate();
     const migrated = await store.strictSlots.getSlot("o", "r", "main");
     expect(migrated?.prNumber).toBe(1363);
-    expect(migrated?.admitNextDeferred).toBe(false);
+    expect(migrated?.admitNextDeferred).toBeUndefined();
 
     await store.strictSlots.ensureAdmitNextDeferred("o", "r", "main", 2_000);
     expect((await store.strictSlots.getSlot("o", "r", "main"))?.admitNextDeferred).toBe(true);
