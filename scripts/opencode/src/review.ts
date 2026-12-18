@@ -44,6 +44,11 @@ import {
   provenanceLookupFailureReason,
   resolveIndependentReviewers,
 } from "./independent_review.ts";
+import {
+  hasIndependentFallbackLine,
+  stripIndependentFallbackLine,
+  withIndependentFallbackLine,
+} from "./independent_review_fallback.ts";
 import { isInfraFailure } from "./infra.ts";
 import { resolveOwnerReviewDenial } from "./owner_denial.ts";
 import { loadOwnerLoginLists } from "./owner_login_lists.ts";
@@ -491,6 +496,8 @@ export interface PublishReviewOptions {
   skipStatus?: boolean;
   /** Pi Gitea: an ambiguous review POST failure must throw instead of falling back to a sticky comment. */
   strictReviewFallback?: boolean;
+  /** Parent-owned same-family disclosure decision; unset replays the accepted markdown's canonical line. */
+  sameFamilyDisclosure?: boolean;
   /** Pi Gitea logical row identity for verdict/status attribution (`row-<id>` marker + status fragment). */
   reviewRowId?: number | string;
 }
@@ -1470,8 +1477,13 @@ export async function invalidHeadSettingsFailure(opts: {
   changedFiles?: readonly { filename: string }[];
   /** Retained for compatibility; no longer gates the check. */
   automergeRepos?: readonly string[] | undefined;
+  /** Recovery reads rethrow recognized GitHub limits instead of failing open. */
+  rethrowRateLimit?: boolean;
   log: (message: string) => void;
 }): Promise<string | undefined> {
+  const rethrowLimit = (err: unknown): void => {
+    if (opts.rethrowRateLimit === true && (isGithubRateLimitWaitError(err) || isGithubRateLimitError(err))) throw err;
+  };
   let touches: boolean;
   if (opts.changedFiles !== undefined) {
     touches = prTouchesRepoSettings(opts.changedFiles);
@@ -1482,6 +1494,7 @@ export async function invalidHeadSettingsFailure(opts: {
     try {
       files = await listFiles.call(opts.api, opts.owner, opts.repo, opts.prNumber);
     } catch (err) {
+      rethrowLimit(err);
       opts.log(`settings pull files unreadable for ${opts.owner}/${opts.repo}#${opts.prNumber}: ${errorMessage(err)}`);
       return undefined;
     }
@@ -1494,10 +1507,11 @@ export async function invalidHeadSettingsFailure(opts: {
       await resolveRepoPolicy(
         { api: opts.api, owner: opts.owner, repo: opts.repo, ref: opts.headSha },
         fallbackPolicyDeployment(),
-        { onUnreadable: "throw" }
+        { onUnreadable: "throw", ...(opts.rethrowRateLimit === true ? { rethrowRateLimit: true } : {}) }
       )
     ).load;
   } catch (err) {
+    rethrowLimit(err);
     opts.log(`settings head unreadable for ${opts.owner}/${opts.repo}@${opts.headSha}: ${errorMessage(err)}`);
     if (isOwnerFileUnreadableError(err))
       return `${REPO_SETTINGS_PATH} is invalid: owner file ".jumi.yml" unreadable: ${errorMessage(err)}`;
@@ -1516,6 +1530,7 @@ export async function invalidHeadSettingsFailure(opts: {
   try {
     branch = await getBranch.call(opts.api, opts.owner, opts.repo, opts.baseBranch);
   } catch (err) {
+    rethrowLimit(err);
     opts.log(`settings branch unreadable for ${opts.owner}/${opts.repo}#${opts.prNumber}: ${errorMessage(err)}`);
     return undefined;
   }
@@ -1798,7 +1813,13 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
 
   const marker = markerFor(opts.owner, opts.repo, pr.number);
   const parsed = parseReviewOutput(opts.resultMarkdown);
-  const singleFilePath = needsSingleFilePath(parsed.comment)
+  // The same-family disclosure is parent-owned: strip every child-supplied
+  // copy before any count or publication decision, and re-add the canonical
+  // line below only when the parent decision (or a recovered accepted
+  // markdown's canonical line) says the final reviewer shares the writer.
+  const sameFamilyDisclosure = opts.sameFamilyDisclosure ?? hasIndependentFallbackLine(opts.resultMarkdown ?? "");
+  const cleanComment = stripIndependentFallbackLine(parsed.comment);
+  const singleFilePath = needsSingleFilePath(cleanComment)
     ? await resolveSingleFilePath(forgeApi, opts.owner, opts.repo, pr.number, log)
     : undefined;
   // A failure trailer with no actionable published finding is an incomplete
@@ -1811,7 +1832,7 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
   if (
     !parsed.verdict.incomplete &&
     parsed.verdict.state === "failure" &&
-    !hasBlockingFindings(parsed.comment, { singleFilePath })
+    !hasBlockingFindings(cleanComment, { singleFilePath })
   ) {
     logDiagnostic(log, "review_trailer_counts", {
       review: reviewLabel,
@@ -1832,7 +1853,7 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
   // not contain the `` `review_exclude` `` marker: `collectFindingBlocks`
   // would collapse any line containing it (a child disclosure, or a real
   // finding about the setting) to the bare marker.
-  const kept = keepReviewFindingLines(parsed.comment, { singleFilePath, keep: [CI_ABSENT_NOTE] });
+  const kept = keepReviewFindingLines(cleanComment, { singleFilePath, keep: [CI_ABSENT_NOTE] });
   // Parent-enforced 💡 cap: the repository `max_suggestions` (ceiling
   // MAX_SUGGESTION_FINDINGS) publish. 🔴/🟡/❓ are never dropped. The dropped
   // count rides in one body line so the next follow-up still sees the trailer
@@ -1848,7 +1869,10 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
       ? `${capped.comment.trimEnd()}\n\n${excludedNote}`
       : excludedNote
     : capped.comment;
-  const comment = attachCarryNote(baseComment, parsed.comment);
+  const commented = attachCarryNote(baseComment, cleanComment);
+  const comment = sameFamilyDisclosure
+    ? withIndependentFallbackLine(stripIndependentFallbackLine(commented))
+    : commented;
   let suggestionAddressed = 0;
   if (opts.previousFindings && opts.previousFindings.length > 0) {
     try {

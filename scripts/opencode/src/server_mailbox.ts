@@ -14,6 +14,8 @@ export function workerMailboxApi(
         | "listPullCommits"
         | "listCommitStatuses"
         | "listCheckRuns"
+        | "listActionJobs"
+        | "getActionJobLogs"
         | "deleteGitRef"
         | "getRepoFile"
         | "addIssueAssignees"
@@ -50,6 +52,10 @@ export function workerMailboxApi(
       ? (owner, repo, sha) => api.listCommitStatuses!(owner, repo, sha)
       : undefined,
     listCheckRuns: api.listCheckRuns ? (owner, repo, sha) => api.listCheckRuns!(owner, repo, sha) : undefined,
+    listActionJobs: api.listActionJobs ? (owner, repo, opts) => api.listActionJobs!(owner, repo, opts) : undefined,
+    getActionJobLogs: api.getActionJobLogs
+      ? (owner, repo, jobId) => api.getActionJobLogs!(owner, repo, jobId)
+      : undefined,
     deleteGitRef: api.deleteGitRef ? (owner, repo, ref) => api.deleteGitRef!(owner, repo, ref) : undefined,
     getRepoFile: api.getRepoFile ? (owner, repo, path, ref) => api.getRepoFile!(owner, repo, path, ref) : undefined,
     addIssueAssignees: api.addIssueAssignees

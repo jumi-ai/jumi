@@ -1119,7 +1119,8 @@ export async function inspectCi(opts: {
   let jobs: ActionJob[] = [];
   try {
     jobs = await opts.api.listActionJobs(opts.owner, opts.repo, { status: "failure", headSha: opts.sha });
-  } catch {
+  } catch (err) {
+    if (isGithubRateLimitWaitError(err) || isGithubRateLimitError(err)) throw err;
     jobs = [];
   }
 

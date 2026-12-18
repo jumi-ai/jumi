@@ -95,6 +95,11 @@ import {
   type SkipLatchStore,
 } from "./skip_latches.ts";
 import { createBunSqlClient, pgTextArrayLiteral, type SqlClient, wrapSqlError } from "./sql_client.ts";
+import {
+  cancelStrictRefreshSupersededFollowUpsPg,
+  isStrictRefreshMergeOnlyPayload,
+  preservesOrdinaryFollowUpForStrictRefresh,
+} from "./strict_refresh_followup.ts";
 import { transferStrictSlotOnEnqueue } from "./strict_refresh_obligation.ts";
 import {
   MemoryStrictRefreshSlotStore,
@@ -1744,6 +1749,7 @@ export class MemoryReviewJobStore implements ReviewJobStore {
         for (const row of sameKey) {
           if (row.state === "leased") row.rewakeRequested = true;
           if (row.state !== "queued") continue;
+          if (isGithubRateLimitWaitMarker(row.error)) continue;
           if (
             isCiWaitMarker(row.error) ||
             isStrictRefreshWaitMarker(row.error) ||
@@ -1960,28 +1966,34 @@ export class MemoryReviewJobStore implements ReviewJobStore {
           throw err;
         }
         if (job.prNumber) {
-          const superseded: Array<{ key: string; generation: number }> = [];
-          for (const row of this.rows) {
-            if (
+          const strictMergeOnly = isStrictRefreshMergeOnlyPayload(payload);
+          const supersededRows = this.rows.filter(
+            (row) =>
               rowKind(row) === kind &&
-              isSamePullRequest(row, { owner: job.owner, repo: job.repo, prNumber: job.prNumber }) &&
+              isSamePullRequest(row, { owner: job.owner, repo: job.repo, prNumber: job.prNumber as number }) &&
               row.state === "queued" &&
-              row.jobKey !== key
-            ) {
-              superseded.push({ key: row.jobKey, generation: payloadGeneration(row.payload) });
-            }
-          }
-          superseded.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
-          for (const row of this.rows) {
-            if (
-              rowKind(row) === kind &&
-              isSamePullRequest(row, { owner: job.owner, repo: job.repo, prNumber: job.prNumber }) &&
-              row.state === "queued" &&
-              row.jobKey !== key
-            ) {
-              row.state = "cancelled";
-              row.updatedAt = now;
-            }
+              row.jobKey !== key &&
+              !preservesOrdinaryFollowUpForStrictRefresh({
+                strictMergeOnly,
+                job: {
+                  owner: job.owner,
+                  repo: job.repo,
+                  prNumber: job.prNumber,
+                  issueNumber: job.issueNumber,
+                  headSha: job.headSha,
+                  generation: payload.generation ?? 0,
+                },
+                row,
+              })
+          );
+          supersededRows.sort((a, b) => (a.jobKey < b.jobKey ? -1 : a.jobKey > b.jobKey ? 1 : 0));
+          const superseded = supersededRows.map((row) => ({
+            key: row.jobKey,
+            generation: payloadGeneration(row.payload),
+          }));
+          for (const row of supersededRows) {
+            row.state = "cancelled";
+            row.updatedAt = now;
           }
           for (const entry of superseded) {
             await this.wakeCauses.parkPendingForKey(entry.key, WAKE_PARK_OBSOLETE_HEAD, {
@@ -2268,6 +2280,7 @@ export class MemoryReviewJobStore implements ReviewJobStore {
     return this.locked(() => {
       const row = this.rows.find((item) => item.id === id);
       if (row?.state !== "leased" || row.leasedBy !== leasedBy) return false;
+      if (row.cancelRequested) return false;
       if (hasPersistedResult(row)) return false;
       const ts = now.getTime();
       row.state = "queued";
@@ -4933,13 +4946,14 @@ export class PgReviewJobStore implements ReviewJobStore {
       );
       if (inflight.some((row) => str(row.job_key) === key)) {
         if (wantsWait) {
-          // Still waiting: refresh the wait instead of promoting.
+          // Still waiting: refresh the wait instead of promoting. A GitHub
+          // rate-limit wait keeps its own marker and due time.
           await tx.unsafe(
             `UPDATE review_jobs
              SET rewake_requested = CASE WHEN state = 'leased' THEN TRUE ELSE rewake_requested END,
-                 leased_until = CASE WHEN state = 'queued' THEN $2::timestamptz ELSE leased_until END,
-                 error = CASE WHEN state = 'queued' THEN $3 ELSE error END,
-                 updated_at = NOW()
+                 leased_until = CASE WHEN state = 'queued' AND (error IS NULL OR error NOT LIKE '${GITHUB_RATE_LIMIT_WAIT_PREFIX}%') THEN $2::timestamptz ELSE leased_until END,
+                 error = CASE WHEN state = 'queued' AND (error IS NULL OR error NOT LIKE '${GITHUB_RATE_LIMIT_WAIT_PREFIX}%') THEN $3 ELSE error END,
+                 updated_at = CASE WHEN state = 'leased' OR error IS NULL OR error NOT LIKE '${GITHUB_RATE_LIMIT_WAIT_PREFIX}%' THEN NOW() ELSE updated_at END
              WHERE job_key = $1 AND state IN ('queued', 'leased')`,
             [key, waitUntilIso, waitMarker]
           );
@@ -5193,29 +5207,21 @@ export class PgReviewJobStore implements ReviewJobStore {
           return { key, queued: false };
         }
         if (job.prNumber) {
-          const superseded = asRows<{ job_key: unknown; payload: unknown }>(
-            await tx.unsafe(
-              `UPDATE review_jobs
-               SET state = 'cancelled', updated_at = NOW()
-               WHERE owner = $1 AND repo = $2 AND pr_number = $3 AND kind = $4 AND state = 'queued' AND job_key <> $5
-               RETURNING job_key, payload`,
-              [job.owner, job.repo, job.prNumber, kind, key]
-            )
-          );
-          followUpSupersededCount = superseded.length;
-          if (superseded.length > 0) {
-            const sorted = [...superseded].sort((a, b) => {
-              const ka = str(a.job_key);
-              const kb = str(b.job_key);
-              return ka < kb ? -1 : ka > kb ? 1 : 0;
-            });
-            for (const old of sorted) {
-              await this.wakeCauses.parkPendingForKey(str(old.job_key), WAKE_PARK_OBSOLETE_HEAD, {
-                generation: pgPayloadGeneration(old.payload) + 1,
-                tx,
-              });
-            }
-          }
+          followUpSupersededCount = await cancelStrictRefreshSupersededFollowUpsPg({
+            tx,
+            wakeCauses: this.wakeCauses,
+            kind,
+            key,
+            strictMergeOnly: isStrictRefreshMergeOnlyPayload(payload),
+            job: {
+              owner: job.owner,
+              repo: job.repo,
+              prNumber: job.prNumber,
+              issueNumber: job.issueNumber,
+              headSha: job.headSha,
+              generation: payload.generation ?? 0,
+            },
+          });
         }
         await this.clearSitTx(tx, job.owner, job.repo, job.issueNumber);
         return { key, queued: true };
@@ -5678,6 +5684,7 @@ export class PgReviewJobStore implements ReviewJobStore {
              pi_tokens_reasoning = COALESCE($17, pi_tokens_reasoning),
              updated_at = NOW()
          WHERE id = $1 AND leased_by = $2 AND state = 'leased'
+            AND cancel_requested = FALSE
             AND result_markdown IS NULL AND result_reason IS NULL
             AND ${BACKOFF_ERROR_PREDICATE}
            RETURNING id`,

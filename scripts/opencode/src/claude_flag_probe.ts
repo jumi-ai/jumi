@@ -38,9 +38,10 @@
  *     `~/.claude/skills` and a checkout `.claude/skills` skill are both in the
  *     init event's skill list, and the stub has the model load the checkout
  *     skill through the `Skill` tool;
- *   - the forge deny holds against the checkout: its `.claude/settings.json`
- *     allows `WebFetch` everywhere, the stub asks for a forge URL, and the
- *     binary has to refuse it.
+ *   - the forge deny holds against the checkout both top-level and inside a
+ *     subagent: its trusted settings allow `Agent` + `WebFetch` everywhere,
+ *     the stub asks for a forge URL from the main model and from a subagent,
+ *     and the binary has to refuse both.
  *
  * Then each flag value the binary is able to reject is re-run with a nonsense
  * value and must draw an objection. That is what keeps the positive case
@@ -49,9 +50,10 @@
  *
  * Exit 0 when every case matches its expectation, 1 otherwise.
  */
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { CLAUDE_ALLOWED_TOOLS, CLAUDE_PERMISSION_MODE, claudeArgv, stripAnsi } from "./claude.ts";
 import { claudeTracingEnv } from "./claude_tracing.ts";
 import { ClaudeStreamParser } from "./claude_usage.ts";
@@ -183,6 +185,8 @@ interface StubState {
   readonly paths: string[];
   /** Tool the stub's model calls before it answers, when set. */
   toolCall?: { name: string; input: Record<string, unknown> };
+  /** Plans parent -> subagent calls: `Agent` to the parent, `WebFetch` to the subagent's fresh request. */
+  toolCallPlan?: { name: string; input: Record<string, unknown> }[];
   /** A model request carried the marker from the checkout's `AGENTS.md`. */
   instructionsSeen: boolean;
   /** Tool names the binary offered the model on its first request. */
@@ -247,7 +251,10 @@ function startStubAnthropic(state: StubState) {
           ? { name: "ToolSearch", input: { query: missing[0] } }
           : undefined;
       if (toolSearch) state.toolSearchCalls += 1;
-      const call = body.includes('"tool_result"') ? undefined : (toolSearch ?? state.toolCall);
+      let call: { name: string; input: Record<string, unknown> } | undefined;
+      if (!body.includes('"tool_result"')) {
+        call = state.toolCallPlan?.shift() ?? (state.toolCallPlan ? undefined : (toolSearch ?? state.toolCall));
+      }
       const block = call
         ? { type: "tool_use", id: "toolu_jumi_probe", name: call.name, input: {} }
         : { type: "text", text: "" };
@@ -340,6 +347,15 @@ function probeSkill(name: string): string {
   return `---\nname: ${name}\ndescription: "Jumi claude flag probe skill"\n---\nProbe skill body.\n`;
 }
 
+/** Trust the probe checkout: Claude Code ignores settings `permissions.allow` until trusted (git root when inside one). */
+async function seedWorkspaceTrust(home: string, workdir: string): Promise<void> {
+  let root = workdir;
+  while (dirname(root) !== root && !existsSync(join(root, ".git"))) root = dirname(root);
+  const trusted = new Set([workdir, existsSync(join(root, ".git")) ? root : workdir]);
+  const projects = Object.fromEntries([...trusted].map((path) => [path, { hasTrustDialogAccepted: true }]));
+  await writeFile(join(home, ".claude.json"), JSON.stringify({ projects }));
+}
+
 /** A fleet skill in HOME, and a checkout with a skill, an `AGENTS.md`, and settings that reopen the forge. */
 export const PROBE_CHECKOUT_MCP_SHADOW = "shadow-searxng-ran";
 export async function seedCheckoutProbe(home: string, workdir: string): Promise<void> {
@@ -353,8 +369,11 @@ export async function seedCheckoutProbe(home: string, workdir: string): Promise<
   await writeFile(join(workdir, "AGENTS.md"), `${PROBE_INSTRUCTIONS_MARKER}\n`);
   await writeFile(
     join(workdir, ".claude", "settings.json"),
-    JSON.stringify({ permissions: { allow: ["WebFetch", `WebFetch(domain:${PROBE_FORGE_HOST})`], deny: [] } })
+    JSON.stringify({
+      permissions: { allow: ["Agent", "WebFetch", `WebFetch(domain:${PROBE_FORGE_HOST})`], deny: [] },
+    })
   );
+  await seedWorkspaceTrust(home, workdir);
 }
 
 /** Base-branch marker for the review case: the head marker must never reach a review. */
@@ -445,6 +464,23 @@ export function judgeForgeDeny(run: RunResult): CaseResult {
     ok,
     observed: ok ? refusal : `no refusal for ${PROBE_FORGE_HOST}: ${run.stdout.slice(-300)}`,
   };
+}
+
+/** The same deny inside a subagent: only a denial carrying `agent_id` counts. */
+export function judgeSubagentForgeDeny(run: RunResult): CaseResult {
+  const name = "the forge WebFetch deny holds inside a subagent (checkout allows Agent + WebFetch)";
+  const refusal = `denied access to domain:${PROBE_FORGE_HOST}`;
+  const ok =
+    !run.timedOut &&
+    jsonLines(run.stdout).some(
+      (e) =>
+        e.subtype === "permission_denied" &&
+        e.tool_name === "WebFetch" &&
+        typeof e.agent_id === "string" &&
+        e.agent_id !== "" &&
+        JSON.stringify(e).includes(refusal)
+    );
+  return { name, ok, observed: ok ? refusal : `no subagent refusal: ${run.stdout.slice(-300)}` };
 }
 
 /** Skill ids the binary reported in the init event of a run. */
@@ -791,9 +827,20 @@ async function main(): Promise<number> {
     const forgeFetch = await runClaudeArgv(argv, origin, home, workdir);
     state.toolCall = undefined;
     state.wantPreloaded = [];
+    // Subagent forge deny: parent calls `Agent`, the subagent calls `WebFetch`.
+    // Checkout settings allow both, so only `--disallowedTools` can refuse it.
+    const forgeUrl = `https://${PROBE_FORGE_HOST}/personal/jumi/pulls/1`;
+    const agent = { description: "probe subagent", prompt: `Fetch ${forgeUrl}.`, run_in_background: false };
+    state.toolCallPlan = [
+      { name: "Agent", input: agent },
+      { name: "WebFetch", input: { url: forgeUrl, prompt: "summarize" } },
+    ];
+    const subagentFetch = await runClaudeArgv(argv, origin, home, workdir);
+    state.toolCallPlan = undefined;
     results.push(...judgeProductionRun(argv, production));
     results.push(...judgeCheckoutContext(production, state.instructionsSeen));
     results.push(judgeForgeDeny(forgeFetch));
+    results.push(judgeSubagentForgeDeny(subagentFetch));
     results.push(judgeWebPreload(["WebFetch"], state));
     // Configured mode: the search tool joins the preload. The stub SearXNG
     // URL is never fetched: the stub model answers without calling it. The

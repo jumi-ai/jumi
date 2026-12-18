@@ -17,6 +17,7 @@
  */
 
 import { logDiagnostic } from "./diagnostics.ts";
+import { isGithubRateLimitError, isGithubRateLimitWaitError } from "./github_rate_limit.ts";
 import { isPiHarnessMode } from "./harness_mode.ts";
 import { isOwnerFileUnreadableError, loadRepoSettings, type RepoSettingsFileApi } from "./repo_settings_owner.ts";
 import { REPO_SETTINGS_PATH, type RepoSettingsLoad } from "./repo_settings_registry.ts";
@@ -107,20 +108,26 @@ export function renderIssueTemplate(template: string, title: string, issueNumber
 export type SettingsSnapshot =
   { state: "loaded"; load: RepoSettingsLoad } | { state: "threw"; error: unknown } | { state: "no-branch" };
 
-/** Load the default-branch file once into a `SettingsSnapshot`. Never throws. */
+function isRateLimitFailure(error: unknown): boolean {
+  return isGithubRateLimitError(error) || isGithubRateLimitWaitError(error);
+}
+
+/** Load the default-branch file once into a `SettingsSnapshot`. Never throws, except a recognized GitHub limit when `rethrowRateLimit` is set. */
 export async function loadSettingsSnapshot(
   api: RepoSettingsFileApi | undefined,
   owner: string,
   repo: string,
-  defaultBranch: string | undefined | null
+  defaultBranch: string | undefined | null,
+  opts?: { rethrowRateLimit?: boolean }
 ): Promise<SettingsSnapshot> {
   const ref = (defaultBranch ?? "").trim();
   if (!ref) return { state: "no-branch" };
   if (!api || typeof api.getRepoFile !== "function") return { state: "no-branch" };
   try {
-    const load = await loadRepoSettings(api, owner, repo, ref);
+    const load = await loadRepoSettings(api, owner, repo, ref, opts);
     return { state: "loaded", load };
   } catch (error) {
+    if (opts?.rethrowRateLimit === true && isRateLimitFailure(error)) throw error;
     return { state: "threw", error };
   }
 }
@@ -385,7 +392,8 @@ export async function loadDefaultBranchSettings(
   owner: string,
   repo: string,
   defaultBranch: string | undefined,
-  log?: (message: string) => void
+  log?: (message: string) => void,
+  opts?: { rethrowRateLimit?: boolean }
 ): Promise<{ load: RepoSettingsLoad; ref: string | undefined }> {
   let ref = defaultBranch;
   if (!ref) {
@@ -395,18 +403,20 @@ export async function loadDefaultBranchSettings(
       const info = await getRepo.call(api, owner, repo);
       ref = info?.default_branch;
     } catch (err) {
+      if (opts?.rethrowRateLimit === true && isRateLimitFailure(err)) throw err;
       log?.(`settings timeouts unreadable for ${owner}/${repo}: ${errorMessage(err)}`);
       return { load: { state: "missing" }, ref: undefined };
     }
     if (!ref) return { load: { state: "missing" }, ref: undefined };
   }
   try {
-    const load = await loadRepoSettings(api, owner, repo, ref);
+    const load = await loadRepoSettings(api, owner, repo, ref, opts);
     if (load.state === "invalid") {
       log?.(`settings timeouts invalid for ${owner}/${repo}@${ref}: ${load.error}`);
     }
     return { load, ref };
   } catch (err) {
+    if (opts?.rethrowRateLimit === true && isRateLimitFailure(err)) throw err;
     log?.(`settings timeouts unreadable for ${owner}/${repo}@${ref}: ${errorMessage(err)}`);
     if (isOwnerFileUnreadableError(err)) {
       const message = errorMessage(err);
