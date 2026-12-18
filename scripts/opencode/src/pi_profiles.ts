@@ -450,6 +450,10 @@ export interface PiProviderOutcome {
   headers?: Record<string, string>;
   /** True when Jumi's own cancel/timeout aborted the turn (never a provider error). */
   abortedByCaller?: boolean;
+  /** Direct local timer evidence: Jumi's review prompt timer fired and ended the attempt. */
+  timedOutByTimer?: boolean;
+  /** Effective review prompt limit in ms when `timedOutByTimer` is true. */
+  timeoutLimitMs?: number;
   /** Aggregated token usage stated across the session branch (absent is unknown, never zero). */
   usage?: PiUsage;
   /** Aggregated allowance spend in USD stated across the session branch (absent is unknown). */
@@ -772,13 +776,20 @@ export function readPiAssistantOutcome(branch: readonly unknown[]): {
 export function buildPiProviderOutcome(
   branch: readonly unknown[],
   lastResponse: PiCapturedModelResponse,
-  abortedByCaller: boolean
+  abortedByCaller: boolean,
+  timeout?: { timedOut: boolean; timeoutMs?: number }
 ): PiProviderOutcome {
   const assistant = readPiAssistantOutcome(branch);
   const outcome: PiProviderOutcome = { ...assistant };
   if (lastResponse.status !== undefined) outcome.status = lastResponse.status;
   if (lastResponse.headers !== undefined) outcome.headers = lastResponse.headers;
   if (abortedByCaller) outcome.abortedByCaller = true;
+  if (timeout?.timedOut) {
+    outcome.timedOutByTimer = true;
+    if (typeof timeout.timeoutMs === "number" && Number.isFinite(timeout.timeoutMs)) {
+      outcome.timeoutLimitMs = timeout.timeoutMs;
+    }
+  }
   // Aggregate real usage/allowance stated across every model request in
   // the trial (once per assistant message). Missing stays unknown, never
   // zero, and a trial that did work but did not pass still carries spend.
@@ -800,6 +811,34 @@ export const PI_HARNESS_CODEMODE_ESCAPE = "Incomplete review: codemode write esc
 export const PI_HARNESS_AMBIENT_DESTINATION = "Incomplete review: ambient network destination observed" as const;
 const PI_HARNESS_REASON_UNAVAILABLE = "Incomplete review: reason unavailable" as const;
 
+const PI_REVIEW_TIMEOUT_PREFIX = "Incomplete review: timed out after " as const;
+const PI_REVIEW_TIMEOUT_ACTION = "Narrow or split the diff and push a new revision." as const;
+const escapeRegExpLiteral = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, (char) => `\\${char}`);
+const PI_REVIEW_TIMEOUT_RE = new RegExp(
+  "^" +
+    escapeRegExpLiteral(PI_REVIEW_TIMEOUT_PREFIX) +
+    "[0-9]+(?:\\.[0-9]+)? (?:ms|sec|min)\\. " +
+    escapeRegExpLiteral(PI_REVIEW_TIMEOUT_ACTION) +
+    "$"
+);
+
+/** Format the effective review prompt limit for the timeout reason (actual limit, never guessed). */
+function formatPiReviewTimeoutLimit(timeoutMs: number): string {
+  const ms = typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 0;
+  if (ms > 0 && ms % 60_000 === 0) return `${ms / 60_000} min`;
+  if (ms > 0 && ms % 1000 === 0) return `${ms / 1000} sec`;
+  return `${Math.round(ms)} ms`;
+}
+
+export function formatPiReviewTimeoutReason(timeoutMs: number): string {
+  return `${PI_REVIEW_TIMEOUT_PREFIX}${formatPiReviewTimeoutLimit(timeoutMs)}. ${PI_REVIEW_TIMEOUT_ACTION}`;
+}
+
+/** True only for the exact harness-owned timeout reason (never provider text). */
+export function isPiReviewTimeoutReason(reason: string | null | undefined): reason is string {
+  return typeof reason === "string" && PI_REVIEW_TIMEOUT_RE.test(reason);
+}
+
 /**
  * Map any harness reason to one short harness-owned description with no
  * dynamic suffix (no paths, URLs, arguments, or tool output). Unknown
@@ -809,6 +848,7 @@ export function sanitizePiHarnessIncompleteReason(
   reason: string | undefined | null,
   fallbackMessage?: string | undefined | null
 ): string {
+  if (isPiReviewTimeoutReason(reason)) return reason;
   const text = `${reason ?? ""} ${fallbackMessage ?? ""}`.toLowerCase();
   if (text.includes("no verdict")) return PI_HARNESS_NO_VERDICT;
   if (text.includes("codemode")) return PI_HARNESS_CODEMODE_ESCAPE;
