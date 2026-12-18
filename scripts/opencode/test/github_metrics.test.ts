@@ -186,6 +186,47 @@ describe("github request counter", () => {
     expect(text).not.toContain("ghs_secret_token");
     expect(text).not.toContain("/repos/jumi-ai/jumi");
   });
+
+  test("counts the job-logs REST redirect once and not the signed storage download", async () => {
+    const originalFetch = globalThis.fetch;
+    const requests: Array<{ url: string; authorized: boolean }> = [];
+    globalThis.fetch = (async (url: RequestInfo | URL, init?: RequestInit) => {
+      const href = String(url);
+      const authorized = Boolean((init?.headers as Record<string, string> | undefined)?.Authorization);
+      requests.push({ url: href, authorized });
+      if (href.includes("/actions/jobs/9/logs")) {
+        return new Response(null, {
+          status: 302,
+          headers: { Location: "https://pipelines.actions.githubusercontent.com/signed?exp=1" },
+        });
+      }
+      if (new URL(href).hostname === "pipelines.actions.githubusercontent.com") {
+        return new Response("##[error]boom\n", { status: 200 });
+      }
+      throw new Error(`unexpected fetch: ${href}`);
+    }) as unknown as typeof fetch;
+    try {
+      const api = new GithubAPI({
+        token: "ghs_secret_token",
+        component: "job",
+        apiUrl: "https://api.github.com",
+      });
+      await expect(api.getActionJobLogs("jumi-ai", "jumi", 9)).resolves.toBe("##[error]boom\n");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+
+    expect(requests).toHaveLength(2);
+    expect(requests[1]?.authorized).toBe(false);
+    const text = renderGithubMetrics();
+    expect(text).toContain(
+      'jumi_github_requests_total{component="job",route="/repos/{owner}/{repo}/actions/jobs/{job_id}/logs",method="GET",status="3xx"} 1'
+    );
+    expect(text).not.toContain(
+      'jumi_github_requests_total{component="job",route="/repos/{owner}/{repo}/actions/jobs/{job_id}/logs",method="GET",status="2xx"}'
+    );
+    expect(text).not.toContain("pipelines.actions.githubusercontent.com");
+  });
 });
 
 describe("github metrics exposure", () => {

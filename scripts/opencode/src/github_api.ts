@@ -772,7 +772,9 @@ export class GithubAPI {
           secrets: [token, this.staticToken],
         });
       }
-      const signed = await this.fetchGithub(path, new URL(location, url).toString(), { method: "GET" }, target);
+      // The signed Location is a storage download, not a second GitHub REST
+      // response, so fetch it directly without counting it against the route.
+      const signed = await fetch(new URL(location, url).toString(), { method: "GET" });
       if (!signed.ok) {
         const text = await signed.text().catch(() => "");
         const signedInfo = githubRateLimitInfoFromParts({
