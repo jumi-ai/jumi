@@ -533,6 +533,58 @@ export async function claimPiFollowupAbortRecovery(
 }
 
 /**
+ * Atomically claim one due `starting` recovery for its revalidation and start
+ * attempt: bump `checks`, set a lease `dueAtMs` and keep the `starting` state
+ * the handlers expect. Returns the claimed record, or undefined when another
+ * tick owns it, the row is no longer starting, its persisted due time has not
+ * arrived, or a pending transition is outstanding.
+ */
+export async function claimPiFollowupAbortStartingRecovery(
+  store: object,
+  sourceJobId: number,
+  nowMs: number,
+  claimLeaseMs: number,
+  claimToken?: string
+): Promise<PiFollowupAbortRecovery | undefined> {
+  const token = claimToken ?? newClaimToken(nowMs, sourceJobId);
+  const claimedDue = nowMs + Math.max(1, Math.trunc(claimLeaseMs));
+  const sql = sqlFor(store);
+  if (!sql) {
+    return withMemoryLock(store, () => {
+      const map = memoryMapFor(store);
+      if (memoryPendingMapFor(store).has(sourceJobId)) return undefined;
+      const existing = map.get(sourceJobId);
+      if (!existing || existing.state !== "starting") return undefined;
+      if (existing.dueAtMs > nowMs) return undefined;
+      const next: PiFollowupAbortRecovery = {
+        ...existing,
+        checks: existing.checks + 1,
+        claimToken: token,
+        claimedAtMs: nowMs,
+        dueAtMs: claimedDue,
+        updatedAtMs: nowMs,
+      };
+      map.set(sourceJobId, next);
+      return { ...next };
+    });
+  }
+  await ensurePiFollowupAbortRecoveryTable(sql);
+  const rows = asRows<Record<string, unknown>>(
+    await sql.unsafe(
+      `UPDATE ${PI_FOLLOWUP_ABORT_RECOVERY_TABLE} SET checks = ${PI_FOLLOWUP_ABORT_RECOVERY_TABLE}.checks + 1,
+           claim_token = $2, claimed_at_ms = $3, due_at_ms = $4, updated_at_ms = $3
+       WHERE source_job_id = $1
+         AND state = 'starting'
+         AND due_at_ms <= $3
+         AND pending_transition IS NULL
+       RETURNING ${RECOVERY_COLUMNS}`,
+      [sourceJobId, token, nowMs, claimedDue]
+    )
+  );
+  return rows[0] ? mapRecoveryRow(rows[0]) : undefined;
+}
+
+/**
  * Compare-and-swap write of one recovery transition. The caller holds the
  * record read/claimed at `expectedState`/`expectedChecks`. Returns false when
  * another writer advanced the row first.

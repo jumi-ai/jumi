@@ -692,6 +692,73 @@ describe("aborted follow-up recovery persistence and pacing", () => {
     expect(await raceStore.wakeCauses.countPending(`follow-up:o/r#1284:${HEAD}`)).toBe(0);
   });
 
+  test("starting claim blocks a stale red tick after a competing green retire and starts once", async () => {
+    const startWithFailedEnqueue = async () => {
+      const store = new MemoryReviewJobStore();
+      seed(store, failedRow());
+      const failing = copyStoreForFaults(store);
+      failing.enqueueIssue = (async () => {
+        throw new Error("ledger blip");
+      }) as never;
+      const seeded = await tick(failing, forge().api, NOW);
+      expect(seeded.deferred).toBe(1);
+      expect((await readPiFollowupAbortRecovery(store, 100))?.state).toBe("starting");
+      return store;
+    };
+
+    const staleStore = await startWithFailedEnqueue();
+    let releaseRed!: () => void;
+    const redGate = new Promise<void>((resolve) => {
+      releaseRed = resolve;
+    });
+    let signalRed!: () => void;
+    const redStarted = new Promise<void>((resolve) => {
+      signalRed = resolve;
+    });
+    const redBase = forge();
+    const redApi = {
+      ...redBase.api,
+      listCommitStatuses: async () => {
+        signalRed();
+        await redGate;
+        return [{ context: "ci/build", state: "failure" }];
+      },
+    };
+    const staleA = copyStoreForFaults(staleStore);
+    const staleB = copyStoreForFaults(staleStore);
+    staleA.enqueueIssue = staleStore.enqueueIssue.bind(staleStore) as never;
+    staleB.enqueueIssue = staleStore.enqueueIssue.bind(staleStore) as never;
+    const staleTick = tick(staleA, redApi, NOW + MINUTE);
+    await redStarted;
+    expect((await readPiFollowupAbortRecovery(staleStore, 100))?.dueAtMs).toBe(NOW + 2 * MINUTE);
+    const green = forge({ statuses: [{ context: "ci/build", state: "success" }], checkRuns: [] });
+    const competing = await tick(staleB, green.api, NOW + 2 * MINUTE);
+    expect(competing.settled).toBe(1);
+    expect(competing.queued).toBe(0);
+    expect((await readPiFollowupAbortRecovery(staleStore, 100))?.state).toBe("retired");
+    releaseRed();
+    const stale = await staleTick;
+    expect(stale.queued).toBe(0);
+    expect(await staleStore.listInflight(10)).toHaveLength(0);
+    const retired = await readPiFollowupAbortRecovery(staleStore, 100);
+    expect(retired?.state).toBe("retired");
+    expect(retired?.retiredReason).toBe("CI green");
+
+    const eligibleStore = await startWithFailedEnqueue();
+    const raceA = copyStoreForFaults(eligibleStore);
+    const raceB = copyStoreForFaults(eligibleStore);
+    raceA.enqueueIssue = eligibleStore.enqueueIssue.bind(eligibleStore) as never;
+    raceB.enqueueIssue = eligibleStore.enqueueIssue.bind(eligibleStore) as never;
+    const [a, b] = await Promise.all([tick(raceA, forge().api, NOW + MINUTE), tick(raceB, forge().api, NOW + MINUTE)]);
+    expect(a.queued + b.queued).toBe(1);
+    expect(await eligibleStore.listInflight(10)).toHaveLength(1);
+    expect((await readPiFollowupAbortRecovery(eligibleStore, 100))?.state).toBe("started");
+    const after = await tick(eligibleStore, forge().api, NOW + 2 * MINUTE);
+    expect(after.scanned).toBe(0);
+    expect(after.queued).toBe(0);
+    expect(await eligibleStore.listInflight(10)).toHaveLength(1);
+  });
+
   test("a second abort exhausts visibly and never starts a third attempt", async () => {
     const store = new MemoryReviewJobStore();
     seed(store, failedRow({ id: 100 }));

@@ -609,6 +609,102 @@ describePg("aborted Pi follow-up recovery against real postgres", () => {
     });
   });
 
+  test("starting claim blocks a stale red tick after a competing green retire and starts once", async () => {
+    await withPiWorkerTemplate(async () => {
+      const stalePr = 1435;
+      const staleIssue = 155;
+      const staleHead = "f".repeat(40);
+      const staleSource = await seedFailedRow({
+        prNumber: stalePr,
+        issueNumber: staleIssue,
+        headSha: staleHead,
+        delivery: "starting-stale-source",
+      });
+      const stalePrOverrides = {
+        number: stalePr,
+        body: `Closes #${staleIssue}`,
+        head: { sha: staleHead, ref: `jumi/issue-${staleIssue}-work`, repo: { full_name: `${OWNER}/${REPO}` } },
+      };
+      const initial = forge({ pr: stalePrOverrides });
+      const started = await tick(enqueueFaultStore(store, "before"), initial.api, NOW);
+      expect(started.deferred).toBe(1);
+      expect((await readPiFollowupAbortRecovery(store, staleSource))?.state).toBe("starting");
+
+      let releaseRed!: () => void;
+      const redGate = new Promise<void>((resolve) => {
+        releaseRed = resolve;
+      });
+      let signalRed!: () => void;
+      const redStarted = new Promise<void>((resolve) => {
+        signalRed = resolve;
+      });
+      const redBase = forge({ pr: stalePrOverrides, issue: { state: "open", labels: [{ name: "jumi" }] } });
+      const redApi = {
+        ...redBase.api,
+        listCommitStatuses: async () => {
+          signalRed();
+          await redGate;
+          return [{ context: "ci/build", state: "failure" }];
+        },
+      };
+      const storeA = new PgReviewJobStore(sql);
+      const storeB = new PgReviewJobStore(sql);
+      const staleTick = tick(storeA, redApi, NOW + MINUTE);
+      await redStarted;
+      const claimed = await readPiFollowupAbortRecovery(store, staleSource);
+      expect(claimed?.state).toBe("starting");
+      expect(claimed?.dueAtMs).toBe(NOW + 2 * MINUTE);
+      const green = greenForge({ pr: stalePrOverrides });
+      const competing = await tick(storeB, green.api, NOW + 2 * MINUTE);
+      expect(competing.settled).toBe(1);
+      expect(competing.queued).toBe(0);
+      expect((await readPiFollowupAbortRecovery(store, staleSource))?.state).toBe("retired");
+      releaseRed();
+      const stale = await staleTick;
+      expect(stale.queued).toBe(0);
+      expect((await store.listInflight(20)).filter((row) => row.prNumber === stalePr)).toHaveLength(0);
+      const retired = await readPiFollowupAbortRecovery(store, staleSource);
+      expect(retired?.state).toBe("retired");
+      expect(retired?.retiredReason).toBe("CI green");
+
+      const eligiblePr = 1436;
+      const eligibleIssue = 156;
+      const eligibleHead = "0".repeat(40);
+      const eligibleSource = await seedFailedRow({
+        prNumber: eligiblePr,
+        issueNumber: eligibleIssue,
+        headSha: eligibleHead,
+        delivery: "starting-eligible-source",
+      });
+      const eligiblePrOverrides = {
+        number: eligiblePr,
+        body: `Closes #${eligibleIssue}`,
+        head: { sha: eligibleHead, ref: `jumi/issue-${eligibleIssue}-work`, repo: { full_name: `${OWNER}/${REPO}` } },
+      };
+      const seedRed = forge({ pr: eligiblePrOverrides });
+      const seeded = await tick(enqueueFaultStore(store, "before"), seedRed.api, NOW);
+      expect(seeded.deferred).toBe(1);
+      expect((await readPiFollowupAbortRecovery(store, eligibleSource))?.state).toBe("starting");
+      const raceA = forge({ pr: eligiblePrOverrides });
+      const raceB = forge({ pr: eligiblePrOverrides });
+      const [a, b] = await Promise.all([
+        tick(new PgReviewJobStore(sql), raceA.api, NOW + MINUTE),
+        tick(new PgReviewJobStore(sql), raceB.api, NOW + MINUTE),
+      ]);
+      expect(a.queued + b.queued).toBe(1);
+      expect(
+        (await store.listInflight(20)).filter((row) => row.prNumber === eligiblePr && row.kind === "follow-up")
+      ).toHaveLength(1);
+      expect((await readPiFollowupAbortRecovery(store, eligibleSource))?.state).toBe("started");
+      const after = await withFreshStore(async (fresh) => tick(fresh, raceA.api, NOW + 2 * MINUTE));
+      expect(after.scanned).toBe(0);
+      expect(after.queued).toBe(0);
+      expect(
+        (await store.listInflight(20)).filter((row) => row.prNumber === eligiblePr && row.kind === "follow-up")
+      ).toHaveLength(1);
+    });
+  });
+
   test("failed and ambiguous claim writes reread durable state and retry only the missing effect", async () => {
     await withPiWorkerTemplate(async () => {
       const sourceId = await seedFailedRow({ prNumber: 1330, issueNumber: 80 });

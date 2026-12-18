@@ -49,6 +49,7 @@ import {
   abortRetryDeliveryFor,
   abortRetrySourceIdFor,
   claimPiFollowupAbortRecovery,
+  claimPiFollowupAbortStartingRecovery,
   findAbortedPiFollowupRecoveryJob,
   isAbortFailureText,
   isAbortRetryCandidateRow,
@@ -492,25 +493,67 @@ async function startRecoveryWake(
     }
     current = { ...starting };
   } else {
+    // Revalidation ownership: the claimed starting record must still be ours
+    // before the wake is enqueued. A failed CAS (a competing tick retired or
+    // advanced the row) aborts the enqueue instead of refilling a start.
     const jobKey = workerJobKey(job);
-    if (current.recoveryDelivery !== delivery || current.recoveryJobKey !== jobKey) {
-      const updated: PiFollowupAbortRecovery = {
-        ...current,
-        checks: current.checks + 1,
-        state: "starting",
-        issueNumber: job.issueNumber || current.issueNumber,
-        recoveryDelivery: delivery,
-        recoveryJobKey: jobKey,
-        updatedAtMs: nowMs,
-      };
+    const updated: PiFollowupAbortRecovery = {
+      ...current,
+      checks: current.checks + 1,
+      state: "starting",
+      issueNumber: job.issueNumber || current.issueNumber,
+      recoveryDelivery: delivery,
+      recoveryJobKey: jobKey,
+      dueAtMs: nextPiFollowupAbortWriteRetryMs(nowMs, 1),
+      updatedAtMs: nowMs,
+    };
+    let written = false;
+    try {
+      written = await writePiFollowupAbortRecovery(deps.store, updated, {
+        state: current.state,
+        checks: current.checks,
+      });
+    } catch (err) {
+      log(`pi-abort-retry starting update failed row ${fresh.id}: ${errorMessage(err)}`);
+    }
+    if (written) {
+      current = { ...updated };
+    } else {
+      let reread: PiFollowupAbortRecovery | undefined;
       try {
-        const written = await writePiFollowupAbortRecovery(deps.store, updated, {
-          state: current.state,
-          checks: current.checks,
-        });
-        if (written) current = { ...updated };
+        reread = await readPiFollowupAbortRecovery(deps.store, fresh.id);
       } catch (err) {
-        log(`pi-abort-retry starting update failed row ${fresh.id}: ${errorMessage(err)}`);
+        log(`pi-abort-retry starting update reread failed row ${fresh.id}: ${errorMessage(err)}`);
+      }
+      if (
+        reread &&
+        reread.state === "starting" &&
+        reread.checks === updated.checks &&
+        reread.recoveryDelivery === delivery &&
+        reread.recoveryJobKey === jobKey &&
+        reread.claimToken === current.claimToken
+      ) {
+        current = { ...reread };
+      } else if (
+        reread &&
+        reread.state === "starting" &&
+        reread.checks === current.checks &&
+        reread.claimToken === current.claimToken
+      ) {
+        await recordTransition(
+          deps.store,
+          fresh.id,
+          updated,
+          { state: current.state, checks: current.checks },
+          nowMs,
+          1,
+          log
+        );
+        result.deferred += 1;
+        return;
+      } else {
+        if (!reread) result.deferred += 1;
+        return;
       }
     }
   }
@@ -801,45 +844,79 @@ async function processStartingCandidate(
   result: AbortRetryTickResult,
   pacing: RouterPacingState
 ): Promise<void> {
-  const delivery = recovery.recoveryDelivery ?? abortRetryDeliveryFor(recovery.sourceJobId);
-  const linked = await linkedRecoveryJob(deps.store, recovery.owner, recovery.repo, recovery.prNumber, delivery);
+  const claimToken = `starting:${nowMs}:${recovery.sourceJobId}:${Math.random().toString(36).slice(2)}`;
+  let claimed: PiFollowupAbortRecovery | undefined;
+  try {
+    claimed = await claimPiFollowupAbortStartingRecovery(
+      deps.store,
+      recovery.sourceJobId,
+      nowMs,
+      PI_FOLLOWUP_ABORT_CLAIM_LEASE_MS,
+      claimToken
+    );
+  } catch (err) {
+    log(`pi-abort-retry starting claim failed row ${recovery.sourceJobId}: ${errorMessage(err)}`);
+    let fresh: PiFollowupAbortRecovery | undefined;
+    try {
+      fresh = await readPiFollowupAbortRecovery(deps.store, recovery.sourceJobId);
+    } catch (rereadErr) {
+      log(`pi-abort-retry starting claim reread failed row ${recovery.sourceJobId}: ${errorMessage(rereadErr)}`);
+    }
+    if (fresh && fresh.state === "starting" && fresh.claimToken === claimToken && fresh.checks > recovery.checks) {
+      claimed = fresh;
+    } else {
+      const retryDue = nextPiFollowupAbortWriteRetryMs(nowMs, 1);
+      try {
+        await rescheduleStartingRecord(deps.store, recovery, retryDue, nowMs, log);
+      } catch (rescheduleErr) {
+        log(
+          `pi-abort-retry starting claim retry reschedule failed row ${recovery.sourceJobId}: ${errorMessage(rescheduleErr)}`
+        );
+      }
+      delaySourceRetry(deps.store, recovery.sourceJobId, retryDue);
+      result.deferred += 1;
+      return;
+    }
+  }
+  if (!claimed) return;
+  const delivery = claimed.recoveryDelivery ?? abortRetryDeliveryFor(claimed.sourceJobId);
+  const linked = await linkedRecoveryJob(deps.store, claimed.owner, claimed.repo, claimed.prNumber, delivery);
   if (linked.status === "found") {
-    await markStarted(deps.store, recovery, nowMs, log);
+    await markStarted(deps.store, claimed, nowMs, log);
     result.queued += 1;
-    log(`pi-abort-retry confirmed durable start ${delivery} source-row=${recovery.sourceJobId}`);
+    log(`pi-abort-retry confirmed durable start ${delivery} source-row=${claimed.sourceJobId}`);
     return;
   }
   if (linked.status === "unknown") {
-    await rescheduleStartingRecord(deps.store, recovery, nextPiFollowupAbortWriteRetryMs(nowMs, 1), nowMs, log);
+    await rescheduleStartingRecord(deps.store, claimed, nextPiFollowupAbortWriteRetryMs(nowMs, 1), nowMs, log);
     result.deferred += 1;
     return;
   }
-  if (recovery.parkPending) {
+  if (claimed.parkPending) {
     const jobKey =
-      recovery.recoveryJobKey ||
-      `follow-up:${recovery.owner}/${recovery.repo}#${recovery.prNumber}:${recovery.headSha}`;
+      claimed.recoveryJobKey || `follow-up:${claimed.owner}/${claimed.repo}#${claimed.prNumber}:${claimed.headSha}`;
     const parked = await parkRecoveryPendingCauses(deps.store, jobKey, delivery, log);
     if (parked) {
-      log(`pi-abort-retry coalesced pending cause parked source-row=${recovery.sourceJobId}`);
-      await retireRecoveryRecord(deps.store, recovery, "coalesced with ordinary wake", "retired", nowMs, log, result, {
+      log(`pi-abort-retry coalesced pending cause parked source-row=${claimed.sourceJobId}`);
+      await retireRecoveryRecord(deps.store, claimed, "coalesced with ordinary wake", "retired", nowMs, log, result, {
         headSettled: false,
       });
       return;
     }
-    await rescheduleStartingRecord(deps.store, recovery, nextPiFollowupAbortWriteRetryMs(nowMs, 1), nowMs, log);
+    await rescheduleStartingRecord(deps.store, claimed, nextPiFollowupAbortWriteRetryMs(nowMs, 1), nowMs, log);
     result.deferred += 1;
     return;
   }
   const validation = await validateRecoveryStart(
     deps,
-    recovery.sourceJobId,
-    recovery,
-    recovery.headSha ?? "",
+    claimed.sourceJobId,
+    claimed,
+    claimed.headSha ?? "",
     true,
     log,
     nowMs
   );
-  await handleStartValidation(deps, recovery, undefined, validation, true, nowMs, log, result, pacing);
+  await handleStartValidation(deps, claimed, undefined, validation, true, nowMs, log, result, pacing);
 }
 
 async function processRegularCandidate(
