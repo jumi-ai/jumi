@@ -73,7 +73,6 @@ import {
   checkPiHandoff,
   classifyPiProviderOutcome,
   isPiBenignNormalStop,
-  isPiReviewTimeoutReason,
   PI_HARNESS_NO_VERDICT,
   type PiAdapterResult,
   type PiProviderOutcome,
@@ -141,7 +140,13 @@ import { handlePiRedCiNoChanges } from "./pi_red_ci.ts";
 import { runPiReviewAttempt } from "./pi_review.ts";
 import { tryPublishPiCarry } from "./pi_review_carry.ts";
 import { loadPiReviewBaseInstructions } from "./pi_review_instructions.ts";
-import { piReviewGuardRaceResult, piReviewTimeoutAdapterResult } from "./pi_review_timeout.ts";
+import {
+  type PiReviewPromptTimer,
+  persistAndThrowPiReviewTimeout,
+  piReviewGuardRaceResult,
+  piReviewTimeoutAdapterResult,
+  piReviewTimeoutHopMessage,
+} from "./pi_review_timeout.ts";
 import { buildPiWorkerPromptWithVerify, invokePiWorkerWithVerify, loadPiVerifyForJob } from "./pi_verify_job.ts";
 import type { PiWorkerIntent } from "./pi_worker.ts";
 import { loadPiWorkerReviewRulesForJob } from "./pi_worker_review_rules.ts";
@@ -211,7 +216,7 @@ export interface PiJobSeams {
   /** Injectable clock. */
   nowMs?: () => number;
   /** Injectable review prompt timer (tests drive expiry with fake time). */
-  promptTimer?: { set: (fire: () => void, ms: number) => () => void };
+  promptTimer?: PiReviewPromptTimer;
   /** Injectable randomness for writer/reviewer routing (tests control the draw). */
   random?: () => number;
 }
@@ -1111,8 +1116,7 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
         role,
         outcome: hop.status === "refused" ? "denied" : "provider-failure",
       });
-    const timeoutMessage =
-      hop.status !== "refused" && isPiReviewTimeoutReason(hop.result?.message) ? hop.result.message : undefined;
+    const timeoutMessage = piReviewTimeoutHopMessage(hop);
     const reason =
       hop.status === "refused"
         ? `pi refused: ${hop.reason ?? "route denied"}`
@@ -1125,12 +1129,7 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
     if (timeoutMessage !== undefined) {
       // Direct local timer expiry is terminal: no hop, quota hold, retry, or
       // partial verdict publication.
-      try {
-        await persistPi({ kind: "error", error: timeoutMessage, piAttempt: stamp });
-      } catch (persistErr) {
-        log(`pi timeout result save failed: ${errorMessage(persistErr)}`);
-      }
-      throw new EngineFailedError(timeoutMessage, false);
+      return persistAndThrowPiReviewTimeout({ reason: timeoutMessage, stamp, persist: persistPi, log });
     }
     const failedKind = hop.result?.kind ?? "provider-failure";
     if (failedKind === "quota") {

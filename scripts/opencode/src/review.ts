@@ -55,7 +55,7 @@ import { loadOwnerLoginLists } from "./owner_login_lists.ts";
 import type { OwnerPolicy } from "./owner_settings.ts";
 import { resolvePermissions } from "./permissions.ts";
 import type { PiAttemptStamp } from "./pi_attempt.ts";
-import { isPiReviewTimeoutReason } from "./pi_profiles.ts";
+import { assertPiReviewTimeoutPublication } from "./pi_review_timeout.ts";
 import type {
   CheckPayload,
   Comment,
@@ -1626,22 +1626,7 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
   const log = opts.logger ?? defaultLog;
   const forgeApi = opts.forge ?? opts.api;
   const pr = await forgeApi.getPR(opts.owner, opts.repo, opts.prNumber);
-  if (isPiReviewTimeoutReason(opts.error)) {
-    // A timeout may only be reported against the owned review's live open,
-    // unmerged PR with the exact head. Confirmed closure/merge/head movement
-    // falls through to ordinary stale settlement; missing state/head evidence
-    // throws so ordinary publication recovery rechecks instead of posting a
-    // timeout or claiming success.
-    if (!pr || typeof pr !== "object") throw new Error("review timeout publication: PR unreadable");
-    const state = (pr as { state?: unknown }).state;
-    if (typeof state !== "string" || !state) throw new Error("review timeout publication: PR state unreadable");
-    if (state === "open" && (pr as { merged?: unknown }).merged !== true) {
-      const head = (pr as { head?: { sha?: unknown } }).head;
-      if (!head || typeof head.sha !== "string" || !head.sha) {
-        throw new Error("review timeout publication: PR head unreadable");
-      }
-    }
-  }
+  assertPiReviewTimeoutPublication(opts.error, pr);
   const reviewLabel = `${opts.owner}/${opts.repo}#${opts.prNumber}`;
   // Effective blocking authors and suggestion cap: the deployer list plus the
   // repository's default-branch file. Read from the default branch only so a

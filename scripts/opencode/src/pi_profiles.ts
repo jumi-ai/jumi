@@ -813,8 +813,14 @@ const PI_HARNESS_REASON_UNAVAILABLE = "Incomplete review: reason unavailable" as
 
 const PI_REVIEW_TIMEOUT_PREFIX = "Incomplete review: timed out after " as const;
 const PI_REVIEW_TIMEOUT_ACTION = "Narrow or split the diff and push a new revision." as const;
-const PI_REVIEW_TIMEOUT_RE =
-  /^Incomplete review: timed out after [0-9]+(?:\.[0-9]+)? (?:ms|sec|min)\. Narrow or split the diff and push a new revision\.$/;
+const escapeRegExpLiteral = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, (char) => `\\${char}`);
+const PI_REVIEW_TIMEOUT_RE = new RegExp(
+  "^" +
+    escapeRegExpLiteral(PI_REVIEW_TIMEOUT_PREFIX) +
+    "[0-9]+(?:\\.[0-9]+)? (?:ms|sec|min)\\. " +
+    escapeRegExpLiteral(PI_REVIEW_TIMEOUT_ACTION) +
+    "$"
+);
 
 /** Format the effective review prompt limit for the timeout reason (actual limit, never guessed). */
 function formatPiReviewTimeoutLimit(timeoutMs: number): string {
