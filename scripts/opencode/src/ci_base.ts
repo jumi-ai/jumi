@@ -5,6 +5,7 @@ import {
   latestStatuses,
   mergeForgeAndLiveChecks,
 } from "./ci.ts";
+import { isGithubRateLimitError, isGithubRateLimitWaitError } from "./github_rate_limit.ts";
 import type { Check, Forge } from "./ports.ts";
 import { errorMessage } from "./util/error.ts";
 
@@ -24,8 +25,9 @@ export interface BaseCiComparison {
 /**
  * Same-name check conclusions on the PR's base commit. A `success` conclusion
  * means the check is green on base, so a head failure of the same check is
- * attributable to the PR and never "pre-existing". Never throws: a missing
- * SHA returns undefined and a throwing list call degrades to `lookupFailed`,
+ * attributable to the PR and never "pre-existing". Never throws except a
+ * recognized GitHub limit when `rethrowRateLimit` is set: a missing SHA
+ * returns undefined and a throwing list call degrades to `lookupFailed`,
  * both of which keep today's fail-open behaviour.
  */
 export async function inspectBaseCi(opts: {
@@ -33,12 +35,17 @@ export async function inspectBaseCi(opts: {
   owner: string;
   repo: string;
   baseSha: string;
+  /** Recovery reads rethrow recognized GitHub limits instead of failing open. */
+  rethrowRateLimit?: boolean;
   log?: (message: string) => void;
 }): Promise<BaseCiComparison | undefined> {
   const sha = (opts.baseSha ?? "").trim();
   if (!sha) return undefined;
   let lookupFailed = false;
   const note = (err: unknown) => {
+    if (opts.rethrowRateLimit === true && (isGithubRateLimitError(err) || isGithubRateLimitWaitError(err))) {
+      throw err;
+    }
     lookupFailed = true;
     opts.log?.(`base CI lookup failed for ${opts.owner}/${opts.repo}@${sha}: ${errorMessage(err)}`);
   };

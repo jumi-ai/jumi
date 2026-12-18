@@ -20,6 +20,7 @@ import {
 } from "./pi_provenance.ts";
 import type { ProvenanceCollector, ProvenanceStore } from "./provenance.ts";
 
+export { capturePiHopBaseline, resetPiHopWorktreeForCleanHop } from "./pi_hop_clean.ts";
 export type { PiProvenanceOpts };
 export { abandonPiWorkerNoPushIntent };
 
@@ -84,36 +85,6 @@ export function isStreamInterruptedHopResult(result: PiAdapterResult | undefined
     result.retryable === true &&
     STREAM_INTERRUPTED_HOP_RE.test(result.message ?? "")
   );
-}
-
-export function resetPiHopWorktreeForCleanHop(
-  snapshots: PiHopSnapshot[],
-  workdir: string,
-  env: Record<string, string>,
-  seamWorkdir?: string | undefined
-): void {
-  // A caller-provided worktree is used as-is and never cleaned up: mirror
-  // `snapshotPiHopWorktree`, which skips snapshots there, so a clean hop
-  // never runs `git reset`/`git clean` inside the caller-owned directory.
-  if (seamWorkdir !== undefined) return;
-  const prev = snapshots.at(-1);
-  if (prev && prev.before !== undefined && prev.after !== undefined) prev.after = prev.before;
-  try {
-    void Bun.spawnSync(["git", "reset", "--hard", "HEAD"], {
-      cwd: workdir,
-      env,
-      stdout: "ignore",
-      stderr: "ignore",
-    }).exitCode;
-  } catch {}
-  try {
-    void Bun.spawnSync(["git", "clean", "-fd", "-e", ".jumi-tmp"], {
-      cwd: workdir,
-      env,
-      stdout: "ignore",
-      stderr: "ignore",
-    }).exitCode;
-  } catch {}
 }
 
 export async function collectPiWorkerProvenance(

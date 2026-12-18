@@ -14,6 +14,7 @@ import {
   unresolvedJumiInlines,
 } from "./followup.ts";
 import { isEligibleWorkerPR } from "./gitea_issues.ts";
+import { isGithubRateLimitError, isGithubRateLimitWaitError } from "./github_rate_limit.ts";
 import {
   hasIgnoreConflictsLabel,
   hasJumiCommitOnPull,
@@ -69,6 +70,10 @@ function memoize<T>(fn: () => Promise<T>): () => Promise<T> {
     if (!cached) cached = fn();
     return cached;
   };
+}
+
+function rethrowGithubLimit(err: unknown, rethrow: boolean): void {
+  if (rethrow && (isGithubRateLimitWaitError(err) || isGithubRateLimitError(err))) throw err;
 }
 
 interface PrSnapshotPr {
@@ -136,6 +141,10 @@ export interface PrSnapshotDeps {
   log?: (message: string) => void;
   sleep?: (ms: number) => Promise<void>;
   now?: () => Date;
+  /** Recovery reads perform one bounded snapshot, never the 2-second CI re-inspect. */
+  skipPendingCiRetry?: boolean;
+  /** Recovery reads rethrow recognized GitHub limits instead of failing open. */
+  rethrowRateLimit?: boolean;
 }
 
 export interface PrSnapshot {
@@ -229,12 +238,15 @@ export async function buildFollowUpSnapshot(opts: PrSnapshotOpts, deps: PrSnapsh
   const log = deps.log;
   const sleepFn = deps.sleep ?? sleepDefault;
   const api = deps.api;
+  const rethrowRateLimit = deps.rethrowRateLimit === true;
   const latchKey: SkipLatchKey = { owner: opts.owner, repo: opts.repo, issueNumber: opts.issueNumber };
 
   let settings = opts.settings;
   if (!settings) {
     const { loadSettingsSnapshot } = await import("./repo_settings.ts");
-    settings = await loadSettingsSnapshot(api, opts.owner, opts.repo, opts.defaultBranch);
+    settings = await loadSettingsSnapshot(api, opts.owner, opts.repo, opts.defaultBranch, {
+      rethrowRateLimit: deps.rethrowRateLimit === true,
+    });
     if (settings.state === "loaded" && settings.load.state === "invalid") {
       log?.(`follow-up settings invalid for ${opts.owner}/${opts.repo}@${opts.defaultBranch}: ${settings.load.error}`);
     }
@@ -257,8 +269,10 @@ export async function buildFollowUpSnapshot(opts: PrSnapshotOpts, deps: PrSnapsh
       log,
       diagExtra: { decision: "follow-up", repo: opts.repo },
       requiredOwners: opts.deployment.configRequiredOwners ?? [],
+      ...(rethrowRateLimit ? { rethrowRateLimit: true } : {}),
     });
   } catch (err) {
+    rethrowGithubLimit(err, rethrowRateLimit);
     ownerSnapshot = { state: "unreadable", error: errorMessage(err) };
   }
   const failOpen = failOpenLoadFromSnapshot(settings);
@@ -329,7 +343,8 @@ export async function buildFollowUpSnapshot(opts: PrSnapshotOpts, deps: PrSnapsh
     opts.pr.head.sha,
     lists.followupIgnore,
     findingOpts,
-    lists.trusted
+    lists.trusted,
+    rethrowRateLimit
   );
   const pendingTriggerBody = triggerBodyFromItems(opts.job.trigger, items);
   const pendingLastReview = pickLatestJumiFinding(items, opts.pr.head.sha);
@@ -357,12 +372,14 @@ export async function buildFollowUpSnapshot(opts: PrSnapshotOpts, deps: PrSnapsh
         headSha: opts.pr.head.sha,
         baseBranch: opts.pr.base.ref,
         log: log ?? (() => undefined),
+        ...(rethrowRateLimit ? { rethrowRateLimit: true } : {}),
       });
       if (failure) {
         headSettingsFailure = failure;
         hasFeedback = true;
       }
-    } catch {
+    } catch (err) {
+      rethrowGithubLimit(err, rethrowRateLimit);
       headSettingsFailure = undefined;
     }
   }
@@ -406,14 +423,16 @@ export async function buildFollowUpSnapshot(opts: PrSnapshotOpts, deps: PrSnapsh
   try {
     ci = await inspectCi(inspectOpts);
   } catch (err) {
+    if (isGithubRateLimitWaitError(err) || isGithubRateLimitError(err)) throw err;
     log?.(`CI inspect failed for ${opts.owner}/${opts.repo}#${opts.issueNumber}: ${errorMessage(err)}`);
     ci = { ...ci, lookupFailed: true };
   }
-  if (ci.pending && opts.job.trigger?.event === "workflow_job") {
+  if (ci.pending && opts.job.trigger?.event === "workflow_job" && deps.skipPendingCiRetry !== true) {
     try {
       await sleepFn(FOLLOWUP_CI_PENDING_RETRY_MS);
       ci = await inspectCi(inspectOpts);
     } catch (err) {
+      if (isGithubRateLimitWaitError(err) || isGithubRateLimitError(err)) throw err;
       log?.(`CI inspect failed for ${opts.owner}/${opts.repo}#${opts.issueNumber}: ${errorMessage(err)}`);
       ci = { ...ci, lookupFailed: true };
     }
@@ -430,6 +449,7 @@ export async function buildFollowUpSnapshot(opts: PrSnapshotOpts, deps: PrSnapsh
         repo: opts.repo,
         baseSha: opts.pr.base.sha,
         log,
+        ...(rethrowRateLimit ? { rethrowRateLimit: true } : {}),
       });
       if (base) {
         ci = {
@@ -440,6 +460,7 @@ export async function buildFollowUpSnapshot(opts: PrSnapshotOpts, deps: PrSnapsh
         };
       }
     } catch (err) {
+      rethrowGithubLimit(err, rethrowRateLimit);
       log?.(`base CI inspect failed for ${opts.owner}/${opts.repo}#${opts.issueNumber}: ${errorMessage(err)}`);
     }
   }
