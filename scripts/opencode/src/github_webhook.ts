@@ -105,6 +105,8 @@ type GithubReviewQueue = {
 
 export type GithubWebhookDeps = {
   review?: GithubReviewQueue;
+  /** Durable ledger store for follow-up CI holds when no review queue carries one. */
+  holdStore?: object;
   worker?: HandleWorkerWebhookDeps;
   getPR?: (owner: string, repo: string, index: number) => Promise<{ head: { sha: string } }>;
   logger?: (message: string) => void;
@@ -1354,7 +1356,7 @@ export async function handleGithubWebhookEvent(
       }
       if (decision.type === "enqueue") {
         return await enqueueWorkflowFollowUpsWithHold({
-          holdStore: (deps.review ?? deps.worker.review ?? deps.worker.queue) as object,
+          holdStore: (deps.holdStore ?? deps.review ?? deps.worker.review ?? deps.worker.queue) as object,
           workerQueue: deps.worker.queue,
           sits: deps.worker.sits,
           api: deps.worker.api as never,

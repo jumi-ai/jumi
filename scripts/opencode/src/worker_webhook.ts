@@ -177,6 +177,8 @@ type WorkerWebhookApi = Pick<IssueApi, "listOpenPulls" | "getIssue" | "getRepo">
       | "listPullCommits"
       | "listCommitStatuses"
       | "listCheckRuns"
+      | "listActionJobs"
+      | "getActionJobLogs"
       | "deleteGitRef"
       | "getRepoFile"
       | "addIssueAssignees"
