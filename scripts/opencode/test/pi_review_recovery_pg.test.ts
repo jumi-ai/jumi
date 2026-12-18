@@ -255,7 +255,7 @@ describePg("Pi Gitea review recovery under the effective policy against real pos
   async function reset(): Promise<void> {
     await store.migrate();
     await sql.unsafe(
-      `TRUNCATE review_jobs, follow_up_wake_causes, review_handoff_pending, issue_skip_latches, jumi_run_usage RESTART IDENTITY`
+      `TRUNCATE review_jobs, follow_up_wake_causes, review_handover_pending, issue_skip_latches, jumi_run_usage RESTART IDENTITY`
     );
     await sql.unsafe(`TRUNCATE role_gates`);
   }
@@ -326,6 +326,7 @@ describePg("Pi Gitea review recovery under the effective policy against real pos
       repo: REPO,
       prNumber: PR,
       headSha: HEAD,
+      jobId: String(row.id),
       config: jobRunConfig(workdir, opts.blockingQuestionAuthors ?? []),
       api,
       logger: () => undefined,
@@ -554,6 +555,7 @@ describePg("Pi Gitea review recovery under the effective policy against real pos
             repo: REPO,
             prNumber: PR,
             headSha: HEAD,
+            jobId: String(row.id),
             config: jobRunConfig(workdir, ["alice"]),
             api,
             logger: () => undefined,
@@ -625,6 +627,7 @@ describePg("Pi Gitea review recovery under the effective policy against real pos
             repo: REPO,
             prNumber: PR,
             headSha: HEAD,
+            jobId: String(movedRow.id),
             config: jobRunConfig(workdir, ["alice"]),
             api: movedApi,
             logger: () => undefined,
@@ -665,6 +668,7 @@ describePg("Pi Gitea review recovery under the effective policy against real pos
             repo: REPO,
             prNumber: PR,
             headSha: HEAD,
+            jobId: String(leaseRow.id),
             config: jobRunConfig(workdir, ["alice"]),
             api: leaseApi,
             logger: () => undefined,
@@ -695,6 +699,7 @@ describePg("Pi Gitea review recovery under the effective policy against real pos
             repo: REPO,
             prNumber: PR,
             headSha: HEAD,
+            jobId: String(readRow.id),
             config: jobRunConfig(workdir, ["alice"]),
             api: readApi,
             logger: () => undefined,
