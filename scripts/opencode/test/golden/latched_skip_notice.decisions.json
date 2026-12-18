@@ -872,6 +872,80 @@
     "name": "processWorkerTick",
     "result": "processed"
   },
+  "latched_skip_notice.test.ts::27": {
+    "claimExists": null,
+    "effects": [
+      {
+        "key": {
+          "issueNumber": 12,
+          "owner": "kirmanak",
+          "repo": "demo"
+        },
+        "op": "put",
+        "patch": {
+          "followup": {
+            "answerGrant": {
+              "id": 77,
+              "jobId": 5,
+              "kind": "comment"
+            },
+            "failureAdvance": {
+              "jobId": 5,
+              "marker": "attempt-marker"
+            },
+            "handledCommentIds": [
+              951
+            ],
+            "handledReviewFindings": [],
+            "handledReviewIds": [],
+            "lastHeadSha": "headsha",
+            "prNumber": 19,
+            "round": 2,
+            "updatedAt": "<iso>"
+          }
+        },
+        "seam": "latch",
+        "seq": 0
+      },
+      {
+        "args": [
+          "kirmanak",
+          "demo",
+          19,
+          "Jumi did not act on your comment 951: stuck: repeated error. To retry, use the board stuck kick, or unassign/re-assign to reset pickup."
+        ],
+        "method": "createIssueComment",
+        "seam": "forge",
+        "seq": 1
+      },
+      {
+        "method": "markPublished",
+        "reason": "stuck: repeated error",
+        "seam": "ledger",
+        "seq": 2,
+        "state": "skipped"
+      },
+      {
+        "args": [
+          "kirmanak",
+          "demo",
+          12,
+          "implement-latch"
+        ],
+        "op": "remember",
+        "seam": "sits",
+        "seq": 3
+      }
+    ],
+    "input": {
+      "botUsername": "jumi",
+      "leasedBy": "worker-1"
+    },
+    "latchAfter": null,
+    "latchBefore": null,
+    "name": "processWorkerTick",
+    "result": "processed"
+  },
   "latched_skip_notice.test.ts::3": {
     "claimExists": null,
     "effects": [

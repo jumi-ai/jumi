@@ -409,22 +409,28 @@ describe("pi review route isolation", () => {
           ]);
         },
       };
-      const result = await runPiReviewJob({
-        owner: "o",
-        repo: "r",
-        prNumber: 7,
-        headSha: HEAD,
-        config: reviewConfig(workdir!),
-        api: api as never,
-        deployment: { mode: "pi" as const, catalog: privateCatalog, allowlist: ["route-a", "route-b"] },
-        forgeKind: "gitea",
-        persist: async (row) => {
-          saved.push({ kind: row.kind });
-        },
-        seams,
-      });
+      let error: unknown;
+      try {
+        await runPiReviewJob({
+          owner: "o",
+          repo: "r",
+          prNumber: 7,
+          headSha: HEAD,
+          config: reviewConfig(workdir!),
+          api: api as never,
+          deployment: { mode: "pi" as const, catalog: privateCatalog, allowlist: ["route-a", "route-b"] },
+          forgeKind: "gitea",
+          persist: async (row) => {
+            saved.push({ kind: row.kind });
+          },
+          seams,
+        });
+      } catch (err) {
+        error = err;
+      }
       expect(seen).toEqual(["route-a"]);
-      expect(result.status).toBe("skipped");
+      expect(error).toBeDefined();
+      expect(String(error)).toContain("transient 503 after verdict");
       expect(saved.filter((row) => row.kind === "markdown")).toHaveLength(0);
       expect([...api.callsTo("createPullReview"), ...api.callsTo("createIssueComment")]).toHaveLength(0);
     });

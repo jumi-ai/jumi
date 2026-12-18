@@ -52,10 +52,13 @@ import {
   startPiConflictMerge,
 } from "./pi_conflict_merge.ts";
 import { runPiFirstRunBlockerGate } from "./pi_first_run_gate.ts";
+import { type PiFollowUpFailureAdvance, savePiFailureAndAdvance } from "./pi_followup_failure.ts";
 import { runPiHop } from "./pi_hop.ts";
+import { piConflictCleanHopReplay } from "./pi_hop_clean.ts";
 import {
   abandonPiWorkerNoPushIntent,
   abandonPiWorkerTerminalProvenance,
+  capturePiHopBaseline,
   collectPiWorkerProvenance,
   confirmPiWorkerHeadProvenance,
   isStreamInterruptedHopResult,
@@ -396,16 +399,22 @@ export class PiInfraRetryError extends EngineFailedError {
   readonly piAttempt?: PiAttemptStamp;
   readonly providerStatus?: number;
   readonly retryable?: boolean;
+  readonly followUpFailureAdvance?: PiFollowUpFailureAdvance;
   constructor(
     message: string,
     retryAfterMs?: number,
     piAttempt?: PiAttemptStamp,
-    extra?: { providerStatus?: number; retryable?: boolean }
+    extra?: {
+      providerStatus?: number;
+      retryable?: boolean;
+      followUpFailureAdvance?: PiFollowUpFailureAdvance;
+    }
   ) {
     super(message, true, retryAfterMs !== undefined ? { retryAfterMs } : undefined);
     if (piAttempt) this.piAttempt = piAttempt;
     if (extra?.providerStatus !== undefined) this.providerStatus = extra.providerStatus;
     if (extra?.retryable !== undefined) this.retryable = extra.retryable;
+    if (extra?.followUpFailureAdvance) this.followUpFailureAdvance = extra.followUpFailureAdvance;
   }
 }
 
@@ -437,7 +446,8 @@ export function decidePiTransientRetry(
   nowMs: number,
   result: PiAdapterResult,
   reason: string,
-  piAttempt?: PiAttemptStamp
+  piAttempt?: PiAttemptStamp,
+  followUpFailureAdvance?: PiFollowUpFailureAdvance
 ): PiTransientDecision {
   const peek = decideInfraRetry(prevError, nowMs);
   if (peek.action === "exhaust") {
@@ -451,6 +461,7 @@ export function decidePiTransientRetry(
     error: new PiInfraRetryError(reason, retryAfterMs, piAttempt, {
       ...(providerStatus !== undefined ? { providerStatus } : {}),
       ...(retryable !== undefined ? { retryable } : {}),
+      ...(followUpFailureAdvance ? { followUpFailureAdvance } : {}),
     }),
   };
 }
@@ -1162,7 +1173,7 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
           });
         }
       }
-      await persistPi({ kind: "error", error: reason, piAttempt: stamp });
+      log(`pi review retry exhausted ${opts.owner}/${opts.repo}#${opts.prNumber}@${opts.headSha}: ${reason}`);
     }
     await persistPi({ kind: "error", error: reason, piAttempt: stamp });
     throw new EngineFailedError(reason, false);
@@ -1545,6 +1556,7 @@ export async function runPiWorkerJob(
   // resolution is validated against this pin, not against a refetched
   // tracking ref, so a base advance alone never invalidates it.
   let conflictPinned: { headSha: string; baseSha: string } | undefined;
+  let conflictDefaultBranch: string | undefined;
   let piInPublish = false;
   if (seamWorkdir === undefined) {
     try {
@@ -1854,6 +1866,7 @@ export async function runPiWorkerJob(
     // Observation only; never fail the job.
   }
   try {
+    const piHopBaseline = await capturePiHopBaseline(workdir);
     if (opts.kind === "conflict" && release) {
       const defaultBranch = await piResolveConflictDefaultBranch({
         defaultBranch: opts.defaultBranch,
@@ -1861,6 +1874,7 @@ export async function runPiWorkerJob(
         repo: opts.repo,
         api: opts.api,
       });
+      conflictDefaultBranch = defaultBranch;
       let started: Awaited<ReturnType<typeof startPiConflictMerge>>;
       try {
         started = await startPiConflictMerge({
@@ -1894,7 +1908,7 @@ export async function runPiWorkerJob(
     const piProvenanceOpts = piProvenance.opts;
     const piHopSnapshots = piProvenance.snapshots;
     const workerRouteStores = new Map<string, WorkerResultStore>();
-    let prevHopResult: PiAdapterResult | undefined;
+    let cleanAttemptPending = false;
     const hop = await runPiHop({
       routes: piWorkerRoutes.length === 1 ? [piWorkerRoutes[0]!] : [piWorkerRoutes[0]!, piWorkerRoutes[1]!],
       catalog: opts.deployment.catalog,
@@ -1903,21 +1917,42 @@ export async function runPiWorkerJob(
       scope,
       role,
       lease,
-      invoke: async (route, ctx) => {
-        // Clean hop only after the 2xx stream stop; other hops retain the checkout.
-        const needsCleanHop = ctx.attemptIndex > 0 && isStreamInterruptedHopResult(prevHopResult);
-        if (needsCleanHop) {
-          resetPiHopWorktreeForCleanHop(
-            piHopSnapshots,
-            workdir,
-            {
-              ...process.env,
-              ...(release?.env ?? {}),
-            } as Record<string, string>,
-            seamWorkdir
-          );
+      beforeRetry: async ({ previous }) => {
+        // Only the 2xx stream stop needs a clean hop; other hops retain the checkout.
+        if (!isStreamInterruptedHopResult(previous.result)) return true;
+        const clean = await resetPiHopWorktreeForCleanHop(
+          piHopSnapshots,
+          workdir,
+          {
+            ...process.env,
+            ...(release?.env ?? {}),
+          } as Record<string, string>,
+          seamWorkdir,
+          piHopBaseline,
+          opts.kind === "conflict" && release && conflictDefaultBranch
+            ? piConflictCleanHopReplay({
+                workdir,
+                env: release.env,
+                defaultBranch: conflictDefaultBranch,
+                log,
+                ...(opts.abortSignal ? { abortSignal: opts.abortSignal } : {}),
+                setPinned: (pinned) => {
+                  conflictPinned = pinned;
+                },
+              })
+            : undefined
+        );
+        if (!clean) {
+          log(`pi worker clean handoff unavailable after ${previous.route.name}; retrying on a fresh checkout`);
+          return false;
         }
-        // Fresh store only after the stream stop; other hops share the parent store.
+        cleanAttemptPending = true;
+        return true;
+      },
+      invoke: async (route, ctx) => {
+        const needsCleanHop = cleanAttemptPending && ctx.attemptIndex > 0;
+        cleanAttemptPending = false;
+        // Fresh store only after the clean handoff; other hops share the parent store.
         const routeStore = needsCleanHop ? new WorkerResultStore() : store;
         if (needsCleanHop) workerRouteStores.set(ctx.sessionId, routeStore);
         const piBefore = await snapshotPiHopWorktree(workdir, seamWorkdir);
@@ -1947,7 +1982,6 @@ export async function runPiWorkerJob(
           if (invoked.verifyNote !== undefined) piVerifyNote = invoked.verifyNote;
           if (invoked.quotaSkip !== undefined) piVerifyQuotaSkip = invoked.quotaSkip;
           piResult = invoked.adapterResult;
-          prevHopResult = piResult;
           return piResult;
         } finally {
           const piAfter = await snapshotPiHopWorktree(workdir, seamWorkdir);
@@ -1991,6 +2025,16 @@ export async function runPiWorkerJob(
         }
         throw decision.error;
       }
+      const followUpFailureAdvance =
+        opts.kind === "follow-up" && followUpGateState?.hasFeedbackWork === true
+          ? {
+              hasFeedbackWork: true,
+              prNumber: opts.prNumber ?? followUpGateState.snapshot.pr.number,
+              liveHeadSha: followUpGateState.liveHeadSha,
+              jobId: opts.provenanceJob?.jobId,
+              piAttempt: stamp,
+            }
+          : undefined;
       if (hop.result?.kind === "provider-failure" && hop.result?.retryable) {
         // Transient provider failure: same job on the infra ladder, no role
         // hold, including at ladder exhaustion (terminal there).
@@ -2001,23 +2045,25 @@ export async function runPiWorkerJob(
           nowMsOf(opts.seams),
           hop.result,
           reason,
-          stamp
+          stamp,
+          followUpFailureAdvance
         );
         if (transient.action === "infra-throw") throw transient.error;
-        await savePi({ kind: "error", error: reason, piAttempt: stamp });
+        log(
+          `pi ${opts.kind} retry exhausted ${opts.owner}/${opts.repo}#${opts.issueNumber}` +
+            `${opts.prNumber !== undefined ? `#${opts.prNumber}` : ""}` +
+            `${opts.headSha ? `@${opts.headSha}` : ""}: ${reason}`
+        );
       }
-      await savePi({ kind: "error", error: reason, piAttempt: stamp });
-      if (opts.kind === "follow-up" && followUpGateState?.hasFeedbackWork === true)
-        await (await import("./pi_followup_cap.ts")).advancePiFollowUpRoundForFailure({
-          home: opts.config.home,
-          owner: opts.owner,
-          repo: opts.repo,
-          issueNumber: opts.issueNumber,
-          prNumber: opts.prNumber ?? followUpGateState.snapshot.pr.number,
-          liveHeadSha: followUpGateState.liveHeadSha,
-          snapshot: followUpGateState.snapshot,
-          ...(opts.skipLatches ? { skipLatches: opts.skipLatches } : {}),
-        });
+      await savePiFailureAndAdvance({
+        save: () => savePi({ kind: "error", error: reason, piAttempt: stamp }),
+        advance: followUpFailureAdvance,
+        home: opts.config.home,
+        owner: opts.owner,
+        repo: opts.repo,
+        issueNumber: opts.issueNumber,
+        ...(opts.skipLatches ? { skipLatches: opts.skipLatches } : {}),
+      });
       throw new EngineFailedError(reason, false);
     }
 

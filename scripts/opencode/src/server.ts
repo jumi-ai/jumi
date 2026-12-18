@@ -29,9 +29,8 @@ import {
 } from "./device_login.ts";
 import { formatBytes, logDiagnostic, sampleMemory } from "./diagnostics.ts";
 import type { Engine } from "./engine.ts";
-import { EngineFailedError, thrownRunner } from "./engine.ts";
+import { thrownRunner } from "./engine.ts";
 import { publishedJobResult, publishedState, settleFailedEngineRow } from "./engine_settle.ts";
-import { resolveExhaustedFollowUpHoldOrThrow } from "./exhausted_hold.ts";
 import { webhookWakeDeliveryFallback } from "./followup_wake_causes.ts";
 import { createForge, type Forge, type Tracker } from "./forge.ts";
 import { forgeCapabilities } from "./forge_capabilities.ts";
@@ -42,7 +41,6 @@ import {
   mapServerAdmission,
   webhookPolicyFor,
 } from "./gitea_admission.ts";
-import { upsertWorkerComment } from "./gitea_issues.ts";
 import {
   decideGithubRateLimitRetry,
   githubRateLimitResetAtMs,
@@ -53,13 +51,13 @@ import {
 import { handleGithubWebhook, pickupPolicyForForge } from "./github_webhook.ts";
 import { enqueueFollowUpFromReview } from "./handover.ts";
 import { harnessModeMatches, normalizeHarnessMode, throwIfPiHarness } from "./harness_mode.ts";
-import { decideInfraRetry, type InfraCircuitBreaker, isInfraFailure } from "./infra.ts";
+import { type InfraCircuitBreaker, isInfraFailure } from "./infra.ts";
+import { piSeamsWithClock, settleInfraFailure } from "./infra_reconcile.ts";
 import { ensureOpenCodeWellKnownAuth } from "./opencode_auth.ts";
 import { adoptOpenCodeDbCredentials } from "./opencode_credentials.ts";
 import { ownerPolicyField } from "./owner_required_gate.ts";
 import { pullAuthorCanPush } from "./permissions.ts";
 import { isPiFinalRetryMarker } from "./pi_final_retry.ts";
-import type { PiInfraRetryError } from "./pi_jobs.ts";
 import { isPiReviewTimeoutReason } from "./pi_profiles.ts";
 import type { EnqueueResult } from "./queue.ts";
 import { isQuotaWaitError, type QuotaCooldown } from "./quota.ts";
@@ -120,8 +118,8 @@ import {
   verifyGiteaSignature,
 } from "./webhook.ts";
 import { createDeliveryDedupe, type DeliveryDedupe } from "./webhook_delivery.ts";
+import { publishWorkerFailureRow } from "./worker_failure_publish.ts";
 import type { WorkerHarnessResolver } from "./worker_harness.ts";
-import { settleClosedPullWorkerReclaimRow } from "./worker_pr_close.ts";
 import {
   cancelLedgerWorkerJobs,
   type HandleWorkerWebhookDeps,
@@ -1089,7 +1087,7 @@ export async function reclaimExpiredJobs(
   }
   for (const row of worker.publish) {
     try {
-      await publishWorkerReclaimRow(store, api, config, row, logger);
+      await publishWorkerFailureRow(store, api, config, row, logger);
       logger(`reclaim-published ${row.jobKey} failed${row.error ? `: ${row.error}` : ""}`);
     } catch (err) {
       await handleReclaimPublishFailure(store, api, row, err, logger, "worker");
@@ -1178,59 +1176,6 @@ export async function reclaimExpiredJobs(
   };
 }
 
-/**
- * Max-attempts worker rows previously got `markPublished` with no forge
- * comment, leaving the sticky at "Jumi is implementing this issue". Publish
- * the failure to the issue so the board and the sticky move on like review
- * rows do. A terminally exhausted follow-up also resolves a suggestion-only
- * hold via the same shared decision the standing worker uses; maintainer and
- * other holds stay pending. The hold write throws (it is not best-effort):
- * a failed write expires the lease below so a later reclaim pass retries it
- * without duplicating the sticky comment above.
- */
-async function publishWorkerReclaimRow(
-  store: ReviewJobStore,
-  api: ReviewApi,
-  config: ServiceConfig,
-  row: ReviewJobRecord,
-  logger: (message: string) => void
-): Promise<void> {
-  if (row.leasedBy == null) throw new Error(`cannot mark published for job ${row.id}`);
-  const token = row.leasedBy;
-  // Obsolete work for a closed/merged pull settles with a clear ledger reason
-  // and no issue-sticky write; see settleClosedPullWorkerReclaimRow.
-  if (await settleClosedPullWorkerReclaimRow(store, row, logger)) return;
-  const reason = row.error ?? row.resultReason ?? "Jumi failed: max attempts exceeded";
-  if (row.issueNumber != null) {
-    await upsertWorkerComment(api, row.owner, row.repo, row.issueNumber, config.botUsername, reason);
-  } else {
-    logger(`reclaim-publish ${row.jobKey} has no issue number; marking failed without a forge comment`);
-  }
-  if (row.kind === "follow-up" && row.issueNumber != null) {
-    // A cancel that lands between reclaim and publish settles to `cancelled`
-    // below; the cancel path owns the hold there, so leave it alone.
-    const cancelled = await store.isCancelRequested(row.id).catch(() => false);
-    if (!cancelled) {
-      await resolveExhaustedFollowUpHoldOrThrow({
-        api,
-        store,
-        row,
-        ownerToken: token,
-        kind: "skipped",
-        reason: "job failed",
-      });
-    }
-  }
-  const published = await store.markPublished(row.id, token, { state: "failed", reason });
-  if (published.cancelled && row.issueNumber != null) {
-    await upsertWorkerComment(api, row.owner, row.repo, row.issueNumber, config.botUsername, "stopped");
-  }
-  if (!published.cancelled) {
-    const { settleStrictSlotForWorkerRow } = await import("./strict_refresh_terminal.ts");
-    await settleStrictSlotForWorkerRow({ slots: store.strictSlots, row, status: "failed", reason, log: logger });
-  }
-}
-
 export interface ReclaimResultSummary {
   requeued: number;
   published: number;
@@ -1274,7 +1219,7 @@ export async function publishAndCompleteJob(
   config: ServiceConfig,
   row: ReviewJobRecord,
   logger: (message: string) => void
-): Promise<ReviewResult> {
+): Promise<ReviewResult & { cancelled?: boolean }> {
   const result = await publishPersistedJob(api, config, row, logger, store);
   if (row.leasedBy == null) throw new Error(`cannot mark published for job ${row.id}`);
   const failed = Boolean(row.error) && !row.resultMarkdown;
@@ -1289,7 +1234,7 @@ export async function publishAndCompleteJob(
   );
   if (outcome.cancelled) {
     await clearPendingHandover(store, row.id).catch(() => undefined);
-    return result;
+    return { ...result, cancelled: true };
   }
   await handoverFollowUp(store, api, config, row, result, logger);
   return result;
@@ -1436,7 +1381,7 @@ async function settleCiAbsent(
       ...(extras.persistResult ? { persist: extras.persistResult } : {}),
       ...(extras.abortSignal ? { abortSignal: extras.abortSignal } : {}),
       ...(extras.ciRelistDelayMs !== undefined ? { ciRelistDelayMs: extras.ciRelistDelayMs } : {}),
-      ...(extras.piSeams ? { seams: extras.piSeams } : {}),
+      ...(extras.piSeams ? { seams: piSeamsWithClock(extras.piSeams, extras.now) } : {}),
       assumeNoCi: true,
     });
   }
@@ -1775,7 +1720,7 @@ export async function processEngineTick(
               ? { automergeEnabled: effectiveConfig.automergeEnabled }
               : {}),
             ...(extras.ciRelistDelayMs !== undefined ? { ciRelistDelayMs: extras.ciRelistDelayMs } : {}),
-            ...(extras.piSeams ? { seams: extras.piSeams } : {}),
+            ...(extras.piSeams ? { seams: piSeamsWithClock(extras.piSeams, extras.now) } : {}),
           });
         })()
       : await runReviewJob(effectiveConfig, job, api, logger, runExtras);
@@ -2071,47 +2016,28 @@ export async function processEngineTick(
       const failedRunner = failedRunnerNameForRetry(config, err);
       if (extras.breaker) extras.breaker.recordInfra();
       else await store.recordRoleInfra("engine");
-      try {
-        const decision = decideInfraRetry(
-          row.error,
-          Date.now(),
-          err instanceof EngineFailedError ? err.retryAfterMs : undefined
-        );
-        if (decision.action === "exhaust") {
-          await store.saveResult(row.id, leasedBy, {
-            kind: "error",
-            error: decision.reason,
-            harnessMode: config.harnessMode ?? "legacy",
-          });
-          const current = await store.get(row.id);
-          if (current) {
-            const published = await publishAndCompleteJob(store, api, config, current, logger);
-            recordJobCompleted(current.kind, publishedJobResult(current, published));
-          }
-          logger(`infra-published ${row.jobKey} failed: ${decision.reason}`);
-        } else {
-          // A Pi transient carries its attempt stamp through the requeue (the
-          // tick path never calls `saveResult`, which would block the requeue).
-          const piAttempt = (err as Partial<Pick<PiInfraRetryError, "piAttempt">>).piAttempt;
-          await store.requeueInfra(
-            row.id,
-            leasedBy,
-            decision.backoffMs,
-            decision.marker,
-            undefined,
-            failedRunner,
-            piAttempt ? { harnessMode: "pi", piAttempt } : undefined
-          );
-          logger(`infra-retry ${row.jobKey} backoff=${decision.backoffMs} n=${decision.count}`);
-        }
-      } catch (infraErr) {
-        logger(`engine infra requeue failed ${row.jobKey}: ${errorMessage(infraErr)}`);
-        try {
-          await store.expireLease(row.id, leasedBy, new Date(), failedRunner);
-        } catch (expireErr) {
-          logger(`engine expire failed ${row.jobKey}: ${errorMessage(expireErr)}`);
-        }
-      }
+      const decisionNowMs = extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now();
+      if (await settleEngineRateLimitCancel(store, row, leasedBy, logger, decisionNowMs)) return "processed";
+      await settleInfraFailure({
+        store,
+        row,
+        leasedBy,
+        err,
+        failedRunner,
+        nowMs: decisionNowMs,
+        harnessMode: config.harnessMode ?? "legacy",
+        role: "engine",
+        logger,
+        publish: async (saved) => {
+          const published = await publishAndCompleteJob(store, api, config, saved, logger);
+          recordJobCompleted(saved.kind, publishedJobResult(saved, published));
+          if (published.cancelled) logger(`${row.jobKey} cancelled`);
+          else logger(`infra-published ${row.jobKey} failed: ${saved.error ?? saved.resultReason ?? "saved failure"}`);
+        },
+        onCancelled: (current, settled) => {
+          if (settled) logger(`engine job ${current.jobKey} cancelled`);
+        },
+      });
       return "processed";
     }
     if (!shutdown && !abort.signal.aborted) {
