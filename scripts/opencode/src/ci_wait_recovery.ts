@@ -46,7 +46,7 @@ import {
 } from "./github_rate_limit.ts";
 import type { ActionJob, Check, Pull } from "./ports.ts";
 import { deriveRepoPolicy, fallbackPolicyDeployment, type RepoPolicy, resolveRepoPolicy } from "./repo_policy.ts";
-import { loadRepoSettings, REPO_MODE_OFF_REASON } from "./repo_settings.ts";
+import { isRepoUnreadableMergedLoad, loadRepoSettings, REPO_MODE_OFF_REASON } from "./repo_settings.ts";
 import { skipReasonForDraft, skipReasonForPR } from "./review.ts";
 import { encodeConflictWait } from "./review_conflict.ts";
 import type { ReviewJobRecord, ReviewJobStore } from "./review_jobs.ts";
@@ -507,13 +507,13 @@ async function probeWaitingRow(
           ? await resolveRepoPolicy(
               { api: probePolicyApi(api) as never, owner: row.owner, repo: row.repo, ref: policyRef },
               fallbackPolicyDeployment(),
-              { onUnreadable: "throw" }
+              { onUnreadable: "throw", rethrowRateLimit: true }
             )
           : fallbackProbePolicy();
     } else if (typeof api.getRepoFile === "function" && policyRef) {
       // Minimal forges without getRepo cannot resolve owner baselines; read
       // the repository file at the fresh PR's base ref directly.
-      const load = await loadRepoSettings(api as never, row.owner, row.repo, policyRef);
+      const load = await loadRepoSettings(api as never, row.owner, row.repo, policyRef, { rethrowRateLimit: true });
       repoPolicy = {
         load,
         status: load.state === "valid" ? "ok" : load.state,
@@ -524,6 +524,11 @@ async function probeWaitingRow(
     }
   } catch (err) {
     return deferOutcome(`repository policy unreadable: ${errorMessage(err)}`, err, nowMs);
+  }
+  // Partial settings (an unreadable repository file falling back to owner or
+  // deployment defaults) must authorize neither promotion nor retirement.
+  if (repoPolicy.status === "unreadable" || isRepoUnreadableMergedLoad(repoPolicy.load)) {
+    return deferOutcome("repository policy unreadable; settings incomplete");
   }
   if (repoPolicy.mode === "off") {
     return { action: "settle", state: "skipped", reason: REPO_MODE_OFF_REASON, log: REPO_MODE_OFF_REASON };

@@ -213,6 +213,35 @@ describe("ci-wait recovery probe", () => {
     expect((await store.peekRunnable(["review"], 10, new Date(now + FIVE_MIN))).map((r) => r.id)).toEqual([seeded.id]);
   });
 
+  test("pending webhook replay preserves persisted probe timing and original fallback", async () => {
+    const now = 1_700_000_000_000;
+    const store = new MemoryReviewJobStore();
+    const seeded = await parkPending(store, now);
+    const originalFallback = seeded.leasedUntil!;
+    await recoverCiWaitPendingReviewsOnTick({
+      store: store as never,
+      api: ciApi({ listCommitStatuses: async () => [{ id: 1, context: "build", state: "pending" }] }) as never,
+      home: "/tmp",
+      nowMs: now + FIVE_MIN,
+      probeState: probeState(),
+    });
+    const marker = encodeCiPendingProbeWait(now, 1, now + FIVE_MIN + TEN_MIN);
+    expect(store.rows[0]?.error).toBe(marker);
+    expect(store.rows[0]?.leasedUntil).toBe(originalFallback);
+
+    // A duplicate/replayed pending webhook (or ready_for_review) in a later
+    // router tick must not reset the schedule or extend the 24h fallback.
+    const replay = await store.enqueue(makeJob({ headSha: HEAD, prNumber: 7, delivery: "replay" }), {
+      waitUntilMs: now + 2 * DAY,
+      waitMarker: encodeCiPendingWait(now + FIVE_MIN),
+      nowMs: now + FIVE_MIN + 30_000,
+    });
+    expect(replay.queued).toBe(false);
+    expect(store.rows).toHaveLength(1);
+    expect(store.rows[0]?.error).toBe(marker);
+    expect(store.rows[0]?.leasedUntil).toBe(originalFallback);
+  });
+
   test("pending stays parked and doubles the interval with zero early reads", async () => {
     const now = 1_700_000_000_000;
     const store = new MemoryReviewJobStore();
@@ -474,6 +503,91 @@ describe("ci-wait recovery probe", () => {
       expect(callLog(api)).not.toContain("createIssueComment");
       expect(callLog(api)).not.toContain("updateIssueComment");
       expect(callLog(api)).not.toContain("listCommitStatuses");
+    }
+  });
+
+  test("unreadable repository settings with owner fallback defer without settling or promoting", async () => {
+    const base = 1_700_000_000_000;
+    const cases = [
+      { pr: openPr(), owner: "mode: off\n" },
+      { pr: openPr({ draft: true }), owner: "review_drafts: false\n" },
+    ];
+    for (const [index, item] of cases.entries()) {
+      const now = base + index * DAY;
+      const store = new MemoryReviewJobStore();
+      await parkPending(store, now);
+      const api = ciApi({
+        getPR: async () => item.pr,
+        getRepoFile: async (_owner: string, repo: string) => {
+          if (repo === ".jumi" || repo === "jumi-config") return { found: true, content: item.owner };
+          throw new Error("GitHub API GET → 500: boom");
+        },
+      });
+      const result = await recoverCiWaitPendingReviewsOnTick({
+        store: store as never,
+        api: api as never,
+        home: "/tmp",
+        nowMs: now + FIVE_MIN,
+        probeState: probeState(),
+      });
+      expect(result.settled).toBe(0);
+      expect(result.promoted).toBe(0);
+      expect(result.deferred).toBe(1);
+      const row = store.rows[0]!;
+      expect(row.state).toBe("queued");
+      expect(row.error?.startsWith("ci-wait-pending:")).toBe(true);
+      expect(parseCiPendingWaitTiming(row.error)?.probesDone).toBe(1);
+      expect(row.leasedUntil).toBe(now + DAY);
+    }
+  });
+
+  test("rate-limited repository and owner settings defer honoring the GitHub reset delay", async () => {
+    const base = 1_700_000_000_000;
+    const scenarios = ["repository", "owner"] as const;
+    for (const [index, scenario] of scenarios.entries()) {
+      const now = base + index * DAY;
+      const probeAt = now + FIVE_MIN;
+      const rateErr = attachGithubRateLimitInfo(
+        new Error("GitHub API GET → 403 : API rate limit exceeded"),
+        githubRateLimitInfoFromParts({
+          status: 403,
+          headers: normalizeGithubRateLimitHeaders(
+            new Headers({
+              "x-ratelimit-remaining": "0",
+              "x-ratelimit-reset": String(Math.floor((probeAt + 7 * MINUTE) / 1000)),
+            })
+          ),
+          body: "API rate limit exceeded",
+          nowMs: probeAt,
+        })
+      );
+      const store = new MemoryReviewJobStore();
+      await parkPending(store, now);
+      const api = ciApi({
+        getRepoFile: async (_owner: string, repo: string) => {
+          if (scenario === "repository") {
+            if (repo === ".jumi" || repo === "jumi-config") return { found: true, content: "mode: off\n" };
+            throw rateErr;
+          }
+          if (repo === ".jumi") throw rateErr;
+          return { found: false };
+        },
+      });
+      const result = await recoverCiWaitPendingReviewsOnTick({
+        store: store as never,
+        api: api as never,
+        home: "/tmp",
+        nowMs: probeAt,
+        probeState: probeState(),
+      });
+      expect(result.settled).toBe(0);
+      expect(result.promoted).toBe(0);
+      expect(result.deferred).toBe(1);
+      const row = store.rows[0]!;
+      expect(row.state).toBe("queued");
+      expect(row.leasedUntil).toBe(now + DAY);
+      const timing = parseCiPendingWaitTiming(row.error)!;
+      expect(timing.nextProbeAtMs).toBe(probeAt + 7 * MINUTE);
     }
   });
 
