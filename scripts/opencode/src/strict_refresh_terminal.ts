@@ -4,7 +4,11 @@ import {
   type StrictRefreshPolicy,
   shouldEnqueueStrictRefreshOnPush,
 } from "./strict_refresh.ts";
-import { finishStrictTickDrainJobs, type StrictRefreshTickDrainResult } from "./strict_refresh_deferral.ts";
+import {
+  enqueueStoredStrictPendingJob,
+  finishStrictTickDrainJobs,
+  type StrictRefreshTickDrainResult,
+} from "./strict_refresh_deferral.ts";
 import { scheduleStrictRetry, strictNeedsKickMessage } from "./strict_refresh_obligation.ts";
 import {
   STRICT_REFRESH_SLOT_TIMEOUT_MS,
@@ -481,39 +485,6 @@ export async function expireStrictRefreshSlotsOnTick(opts: {
   const now = opts.nowMs ?? Date.now();
   const held = await opts.slots.listHeldSlots();
   let enqueued = 0;
-  const enqueueStored = async (slot: (typeof held)[number], deliveryPrefix: string): Promise<void> => {
-    const p = slot.pendingJob;
-    if (!p) return;
-    const job: IssueJob = {
-      owner: p.owner,
-      repo: p.repo,
-      issueNumber: p.issueNumber,
-      action: "push",
-      title: p.title,
-      body: p.body,
-      htmlUrl: p.htmlUrl,
-      issueUpdatedAt: p.issueUpdatedAt,
-      defaultBranch: p.defaultBranch,
-      cloneUrl: p.cloneUrl,
-      mode: "follow-up",
-      prNumber: p.prNumber,
-      headSha: p.headSha,
-      trigger: { event: "push", sender: deliveryPrefix },
-      mergeOnly: true,
-      strictRefresh: true,
-      strictBaseSha: p.baseSha,
-      delivery: `strict-refresh-${deliveryPrefix}-${p.owner}-${p.repo}-${slot.baseBranch}-${p.prNumber}-${now}`,
-      receivedAt: new Date(now).toISOString(),
-    };
-    const res = (await opts.enqueueIssue(job)) as { queued?: boolean } | undefined;
-    await opts.slots
-      .clearPending(slot.owner, slot.repo, slot.baseBranch, slot.prNumber, slot.headSha)
-      .catch(() => undefined);
-    if ((res as { queued?: boolean } | undefined)?.queued !== false) enqueued += 1;
-    opts.log?.(
-      `queued ${job.owner}/${job.repo}#${job.prNumber} delivery=${job.delivery} strict-refresh-${deliveryPrefix}`
-    );
-  };
   for (const slot of held) {
     if (slot.phase === "needs-kick") continue;
     const retryDue = slot.phase === "retry" && slot.dueAtMs != null && slot.dueAtMs <= now && slot.pendingJob;
@@ -535,7 +506,16 @@ export async function expireStrictRefreshSlotsOnTick(opts: {
           enqueued += handled.enqueued;
           if (handled.handled) continue;
         }
-        await enqueueStored(slot, retryDue ? "retry" : "pending");
+        const queued = await enqueueStoredStrictPendingJob({
+          slots: opts.slots,
+          slot,
+          deliveryPrefix: retryDue ? "retry" : "pending",
+          convertPendingObligation: !retryDue,
+          enqueueIssue: opts.enqueueIssue,
+          nowMs: now,
+          ...(opts.log ? { log: opts.log } : {}),
+        });
+        if (queued) enqueued += 1;
       } catch (err) {
         opts.log?.(`strict refresh pending drain failed: ${errorMessage(err)}`);
       }

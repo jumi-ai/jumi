@@ -144,6 +144,69 @@ async function preserveStrictTickDeferral(opts: {
 }
 
 /**
+ * Enqueue a held slot's stored pending intent. A `convertPendingObligation`
+ * drain (`pendingFresh` outside `retry`) converts the intent's implied sibling
+ * deferral (`releaseIfHolder` turns `pendingJob` into an admit-next
+ * obligation) into the durable `admitNextDeferred` flag before clearing it.
+ * When that write fails, keep `pendingJob` untouched and skip the slot this
+ * tick so a later release still reconsiders the sibling without another
+ * webhook. Returns whether the queue accepted the job (`queued !== false`).
+ */
+export async function enqueueStoredStrictPendingJob(opts: {
+  slots: StrictRefreshSlotStore;
+  slot: StrictRefreshSlot;
+  deliveryPrefix: string;
+  convertPendingObligation: boolean;
+  enqueueIssue: (job: IssueJob) => Promise<unknown>;
+  nowMs: number;
+  log?: (message: string) => void;
+}): Promise<boolean> {
+  const slot = opts.slot;
+  const p = slot.pendingJob;
+  if (!p) return false;
+  const now = opts.nowMs;
+  const job: IssueJob = {
+    owner: p.owner,
+    repo: p.repo,
+    issueNumber: p.issueNumber,
+    action: "push",
+    title: p.title,
+    body: p.body,
+    htmlUrl: p.htmlUrl,
+    issueUpdatedAt: p.issueUpdatedAt,
+    defaultBranch: p.defaultBranch,
+    cloneUrl: p.cloneUrl,
+    mode: "follow-up",
+    prNumber: p.prNumber,
+    headSha: p.headSha,
+    trigger: { event: "push", sender: opts.deliveryPrefix },
+    mergeOnly: true,
+    strictRefresh: true,
+    strictBaseSha: p.baseSha,
+    delivery: `strict-refresh-${opts.deliveryPrefix}-${p.owner}-${p.repo}-${slot.baseBranch}-${p.prNumber}-${now}`,
+    receivedAt: new Date(now).toISOString(),
+  };
+  const res = (await opts.enqueueIssue(job)) as { queued?: boolean } | undefined;
+  const queued = res?.queued !== false;
+  opts.log?.(
+    `queued ${job.owner}/${job.repo}#${job.prNumber} delivery=${job.delivery} strict-refresh-${opts.deliveryPrefix}`
+  );
+  if (opts.convertPendingObligation) {
+    const recorded = await recordStrictDeferral(opts.slots, slot.owner, slot.repo, slot.baseBranch, now, opts.log);
+    if (recorded === "failed") {
+      opts.log?.(
+        `strict refresh pending drain deferral not recorded for ${slot.owner}/${slot.repo}#${slot.baseBranch}; keeping admitted intent`
+      );
+      return queued;
+    }
+  }
+  await opts.slots
+    .clearPending(slot.owner, slot.repo, slot.baseBranch, slot.prNumber, slot.headSha)
+    .catch(() => undefined);
+  return queued;
+}
+
+/**
  * Finish a tick drain's enqueue loop: preserve a failed sibling deferral and
  * clear the queued enqueue intent only once the durable state no longer
  * needs it. A holder retry keeps the pendingJob written by `setRetry`, and a

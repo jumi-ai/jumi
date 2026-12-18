@@ -1318,9 +1318,24 @@ describe("GitHub strict refresh moves past current heads (#1375)", () => {
     expect(kept?.pendingJob?.prNumber).toBe(1371);
     expect(kept?.admitNextDeferred).toBeUndefined();
 
-    // The holder job ends without pushing: the retained admitted intent still
-    // becomes a due admit-next obligation once the store recovers.
+    // The next engine tick drains the retained pending intent before the
+    // holder settles: while writes still fail it keeps the marker, and once
+    // the store recovers it converts the marker into the durable flag instead
+    // of clearing the sibling obligation.
+    await tick(expiredAt + 500);
+    const stillKept = await slots.getSlot("o", "r", "main");
+    expect(stillKept?.pendingJob?.prNumber).toBe(1371);
+    expect(stillKept?.admitNextDeferred).toBeUndefined();
     slots.failWrites = false;
+    await tick(expiredAt + 1_000);
+    const converted = await slots.getSlot("o", "r", "main");
+    expect(converted?.prNumber).toBe(1371);
+    expect(converted?.pendingJob).toBeUndefined();
+    expect(converted?.admitNextDeferred).toBe(true);
+
+    // The holder job ends without pushing: the converted intent still
+    // becomes a due admit-next obligation and admits the sibling without
+    // another webhook.
     expect(
       await releaseStrictSlotForTerminalJob({
         slots,
@@ -1330,14 +1345,102 @@ describe("GitHub strict refresh moves past current heads (#1375)", () => {
         headSha: "head-1371",
         baseSha: "base-tip",
         reason: "no-changes",
-        nowMs: expiredAt + 1_000,
+        nowMs: expiredAt + 1_500,
       })
     ).toBe(true);
-    expect(await slots.listAdmitNextDue(expiredAt + 1_000)).toEqual([{ owner: "o", repo: "r", baseBranch: "main" }]);
+    expect(await slots.listAdmitNextDue(expiredAt + 1_500)).toEqual([{ owner: "o", repo: "r", baseBranch: "main" }]);
 
     failStatus = false;
     behind1371 = 0;
-    await tick(expiredAt + 2_000);
+    await tick(expiredAt + 2_500);
+    expect(enqueued.at(-1)?.prNumber).toBe(1380);
+  });
+
+  test("an admit-next drain keeps the admitted intent when retry and deferral writes both fail", async () => {
+    class DoubleFailStore extends MemoryStrictRefreshSlotStore {
+      failWrites = true;
+      override async setRetry(...args: Parameters<MemoryStrictRefreshSlotStore["setRetry"]>): Promise<boolean> {
+        if (this.failWrites) throw new Error("strict_refresh_slots write failed");
+        return super.setRetry(...args);
+      }
+      override async ensureAdmitNextDeferred(
+        owner: string,
+        repo: string,
+        baseBranch: string,
+        nowMs?: number
+      ): Promise<boolean> {
+        if (this.failWrites) throw new Error("strict_refresh_slots write failed");
+        return super.ensureAdmitNextDeferred(owner, repo, baseBranch, nowMs);
+      }
+    }
+    const slots = new DoubleFailStore();
+    await slots.ensureAdmitNextDue("o", "r", "main", 1_000);
+    let failStatus = true;
+    let behind1371 = 2;
+    const { api } = liveGithub({
+      pulls: [...replayPulls(), pull(1380)],
+      behind: (head) => (head === "head-1371" ? behind1371 : head === "head-1380" ? 2 : 0),
+      statuses: (head) => {
+        if (failStatus && head === "head-1380") throw new Error("GitHub status → 503");
+        return [reviewCheck("success")];
+      },
+    });
+    const enqueued: IssueJob[] = [];
+    const tick = (nowMs: number) =>
+      expireStrictRefreshSlotsOnTick({
+        slots,
+        api: api as never,
+        policy,
+        enqueueIssue: async (job) => {
+          enqueued.push(job);
+          return { queued: true, key: `k-${job.prNumber}` };
+        },
+        log: () => undefined,
+        nowMs,
+      });
+
+    const first = await tick(1_000);
+    expect(first.enqueued).toBe(1);
+    expect(enqueued[0]?.prNumber).toBe(1371);
+    expect(enqueued[0]?.strictBaseSha).toBe("base-tip");
+    const kept = await slots.getSlot("o", "r", "main");
+    expect(kept?.prNumber).toBe(1371);
+    expect(kept?.pendingJob?.prNumber).toBe(1371);
+    expect(kept?.admitNextDeferred).toBeUndefined();
+
+    // The next tick drains the retained pending intent before the admitted
+    // job settles: while writes still fail it keeps the marker, and once the
+    // store recovers it converts the marker instead of clearing it.
+    await tick(1_001);
+    const stillKept = await slots.getSlot("o", "r", "main");
+    expect(stillKept?.pendingJob?.prNumber).toBe(1371);
+    expect(stillKept?.admitNextDeferred).toBeUndefined();
+    slots.failWrites = false;
+    await tick(1_002);
+    const converted = await slots.getSlot("o", "r", "main");
+    expect(converted?.prNumber).toBe(1371);
+    expect(converted?.pendingJob).toBeUndefined();
+    expect(converted?.admitNextDeferred).toBe(true);
+
+    // The admitted holder ends without pushing: the sibling deferral becomes
+    // due and is admitted without another webhook.
+    expect(
+      await releaseStrictSlotForTerminalJob({
+        slots,
+        owner: "o",
+        repo: "r",
+        prNumber: 1371,
+        headSha: "head-1371",
+        baseSha: "base-tip",
+        reason: "no-changes",
+        nowMs: 2_000,
+      })
+    ).toBe(true);
+    expect(await slots.listAdmitNextDue(2_000)).toEqual([{ owner: "o", repo: "r", baseBranch: "main" }]);
+
+    failStatus = false;
+    behind1371 = 0;
+    await tick(2_000);
     expect(enqueued.at(-1)?.prNumber).toBe(1380);
   });
 
