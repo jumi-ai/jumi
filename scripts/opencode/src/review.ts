@@ -104,7 +104,9 @@ import {
   needsSingleFilePath,
   type PublishedReviewOutcome,
   prepareReviewComment,
+  singleFilePathFromFiles,
   suggestionHoldEnabledFor,
+  truncatedStatusDescription,
 } from "./review_effective.ts";
 import { recordBlockingFindingOutcomes, resolveFindingWriterRunner } from "./review_findings_publish.ts";
 import { collectRecentHistory } from "./review_history.ts";
@@ -155,11 +157,6 @@ import {
 } from "./runners.ts";
 import type { SkipLatchStore } from "./skip_latches.ts";
 import { INCOMPLETE_REVIEW_STUCK } from "./skip_why_texts.ts";
-import {
-  GITEA_STATUS_DESCRIPTION_MAX_BYTES,
-  omitOpenCodeStderr,
-  truncateStatusDescription,
-} from "./status_description.ts";
 import {
   appendReviewStuckState,
   clearReviewQuotaStuckState,
@@ -558,12 +555,12 @@ async function resolveSingleFilePath(
   owner: string,
   repo: string,
   prNumber: number,
+  markdown: string,
   log: (message: string) => void
 ): Promise<string | undefined> {
   try {
     const files = await api.getPRFiles(owner, repo, prNumber);
-    const names = [...new Set(files.map((file) => file.filename).filter((name) => typeof name === "string" && name))];
-    if (names.length === 1) return names[0];
+    return singleFilePathFromFiles(markdown, files);
   } catch (err) {
     log(`inline single-file path unavailable: ${errorMessage(err)}`);
   }
@@ -976,12 +973,6 @@ async function readReviewArtifact(worktree: string, maxOutputBytes: number): Pro
   }
 }
 
-function statusDescription(description: string): string {
-  return truncateStatusDescription(omitOpenCodeStderr(description), {
-    maxBytes: GITEA_STATUS_DESCRIPTION_MAX_BYTES,
-  });
-}
-
 async function postReviewStatus(
   api: ReviewApi,
   owner: string,
@@ -994,7 +985,7 @@ async function postReviewStatus(
   await api.createCommitStatus(owner, repo, headSha, {
     state,
     context: CHECK_CONTEXT,
-    description: statusDescription(description),
+    description: truncatedStatusDescription(description),
     target_url: targetUrl,
   });
 }
@@ -1749,7 +1740,7 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
       : opts.singleFilePath !== undefined
         ? opts.singleFilePath
         : needsSingleFilePath(cleanComment)
-          ? await resolveSingleFilePath(forgeApi, opts.owner, opts.repo, pr.number, log)
+          ? await resolveSingleFilePath(forgeApi, opts.owner, opts.repo, pr.number, opts.resultMarkdown, log)
           : undefined;
   // A failure trailer with no actionable published finding is an incomplete
   // review: the trailer reason is not a finding, and prose the publisher
@@ -3492,7 +3483,7 @@ export async function reviewPullRequest(opts: ReviewOptions): Promise<ReviewResu
           let blankFailure = false;
           if (parsedArtifact.verdict.state === "failure") {
             const singleFilePath = needsSingleFilePath(parsedArtifact.comment)
-              ? await resolveSingleFilePath(forgeApi, opts.owner, opts.repo, opts.prNumber, log)
+              ? await resolveSingleFilePath(forgeApi, opts.owner, opts.repo, opts.prNumber, markdown, log)
               : undefined;
             blankFailure = !hasBlockingFindings(parsedArtifact.comment, { singleFilePath });
             if (!blankFailure) {
