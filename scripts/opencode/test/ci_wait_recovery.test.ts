@@ -452,6 +452,52 @@ describe("ci-wait recovery probe", () => {
     expect(store.rows[0]?.error).toBeNull();
   });
 
+  test("file-only API without getRepo applies repository policy at the PR base ref", async () => {
+    const cases = [
+      {
+        policy: "mode: off\n",
+        settled: 1,
+        promoted: 0,
+        state: "skipped",
+        reason: "repository mode is off",
+      },
+      {
+        policy: "ci_gate:\n  wait: none\n",
+        settled: 0,
+        promoted: 1,
+        state: "queued",
+        reason: null,
+      },
+    ] as const;
+    for (const [index, item] of cases.entries()) {
+      const now = 1_700_000_000_000 + index * DAY;
+      const store = new MemoryReviewJobStore();
+      await parkPending(store, now);
+      const api = ciApi({
+        getRepoFile: async (_owner: string, repo: string) =>
+          repo === "demo" ? { found: true, content: item.policy } : { found: false },
+      });
+      delete (api as unknown as Record<string, unknown>).getRepo;
+      const result = await recoverCiWaitPendingReviewsOnTick({
+        store: store as never,
+        api: api as never,
+        home: "/tmp",
+        nowMs: now + FIVE_MIN,
+        probeState: probeState(),
+      });
+      expect(result.deferred).toBe(0);
+      expect(result.settled).toBe(item.settled);
+      expect(result.promoted).toBe(item.promoted);
+      const row = store.rows[0]!;
+      expect(row.state).toBe(item.state);
+      if (item.reason) expect(row.resultReason).toBe(item.reason);
+      else expect(row.error).toBeNull();
+      expect(api.calls.filter((call) => call.method === "getRepoFile").map((call) => call.args)).toEqual([
+        ["kirmanak", "demo", ".jumi.yml", "main"],
+      ]);
+    }
+  });
+
   test("missing decisive PR fields defer without promotion or retirement", async () => {
     const cases: unknown[] = [
       openPr({ merged: undefined }),

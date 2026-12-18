@@ -515,8 +515,15 @@ async function probeWaitingRow(
           : fallbackProbePolicy();
     } else if (typeof api.getRepoFile === "function" && policyRef) {
       // Minimal forges without getRepo cannot resolve owner baselines; read
-      // the repository file at the fresh PR's base ref directly.
-      const load = await loadRepoSettings(api as never, row.owner, row.repo, policyRef, { rethrowRateLimit: true });
+      // the repository file at the fresh PR's base ref directly. The stub
+      // getRepo returns no owner default branch so owner files stay `missing`.
+      const load = await loadRepoSettings(
+        { getRepoFile: api.getRepoFile.bind(api), getRepo: async () => ({}) },
+        row.owner,
+        row.repo,
+        policyRef,
+        { rethrowRateLimit: true }
+      );
       repoPolicy = {
         load,
         status: load.state === "valid" ? "ok" : load.state,
