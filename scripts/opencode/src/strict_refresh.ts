@@ -11,9 +11,11 @@ import {
   strictPendingFollowUpChecker,
 } from "./strict_refresh_ancestry.ts";
 import {
+  deferKeptAdmitNext,
   finishStrictTickDrainJobs,
   recordStrictDeferral,
   type StrictRefreshTickDrainResult,
+  strictRefreshPendingFromJob,
 } from "./strict_refresh_deferral.ts";
 import {
   isGiteaStrictForge,
@@ -30,7 +32,6 @@ import {
   isStrictRefreshTerminalEvidence,
   STRICT_REFRESH_MAX_LAPS,
   STRICT_REFRESH_SLOT_TIMEOUT_MS,
-  type StrictRefreshPendingJob,
   type StrictRefreshSlot,
   type StrictRefreshSlotStore,
 } from "./strict_refresh_queue.ts";
@@ -131,33 +132,6 @@ function strictRefreshJobFor(
     mergeOnly: true as const,
     strictRefresh: true as const,
     ...(opts.baseSha ? { strictBaseSha: opts.baseSha } : {}),
-  };
-}
-
-function strictRefreshPendingFor(
-  pr: Pull,
-  opts: {
-    owner: string;
-    repo: string;
-    botUsername: string;
-    defaultBranch: string;
-    cloneUrl: string;
-    baseSha: string;
-  }
-): StrictRefreshPendingJob {
-  return {
-    owner: opts.owner,
-    repo: opts.repo,
-    issueNumber: strictRefreshIssueNumber(pr, opts.owner, opts.repo, opts.botUsername),
-    prNumber: pr.number,
-    headSha: pr.head.sha,
-    baseSha: opts.baseSha,
-    title: pr.title,
-    body: pr.body ?? "",
-    htmlUrl: pr.html_url,
-    issueUpdatedAt: pr.updated_at,
-    defaultBranch: opts.defaultBranch,
-    cloneUrl: opts.cloneUrl,
   };
 }
 
@@ -615,11 +589,7 @@ export async function drainGithubRetryDueOnTick(opts: {
         }
       );
     } else {
-      try {
-        await slots.deferAdmitNext?.(slot.owner, slot.repo, slot.baseBranch, now);
-      } catch (err) {
-        log?.(`strict refresh retry defer failed: ${errorMessage(err)}`);
-      }
+      await deferKeptAdmitNext(slots, slot.owner, slot.repo, slot.baseBranch, now, true, log);
     }
     return { handled: true, enqueued: 0 };
   }
@@ -769,13 +739,19 @@ async function reconcileStrictSlotForCandidates(opts: {
     opts.outcome.reason ??= opts.deferredReason;
   }
   const pendingFor = (pr: Pull, base: string) =>
-    strictRefreshPendingFor(pr, {
+    strictRefreshPendingFromJob({
       owner,
       repo,
-      botUsername: policy.botUsername,
+      issueNumber: strictRefreshIssueNumber(pr, owner, repo, policy.botUsername),
+      prNumber: pr.number,
+      headSha: pr.head.sha,
+      strictBaseSha: base,
+      title: pr.title,
+      body: pr.body,
+      htmlUrl: pr.html_url,
+      issueUpdatedAt: pr.updated_at,
       defaultBranch,
       cloneUrl,
-      baseSha: base,
     });
   const refill = async (terminal: { prNumber: number; headSha: string; baseSha: string } | undefined) => {
     const rec = await collectReadyStrictCandidates({
@@ -1033,8 +1009,12 @@ async function reconcileStrictSlotForCandidates(opts: {
     const predicted = { prNumber: holder.number, headSha: holder.head.sha, baseSha: nb, reason: "laps" };
     const next = (await refill(predicted))[0];
     if (!next) {
-      // biome-ignore format: single-line release keeps the file-size ratchet under +50
-      await slots.release(owner, repo, baseBranch, { terminal: predicted, nowMs });
+      if (!(await recordOutcomeDeferral())) return undefined;
+      await slots.releaseIfHolder(owner, repo, baseBranch, held.prNumber, held.headSha, {
+        terminal: predicted,
+        nowMs,
+        ...(held.generation !== undefined ? { expectedGeneration: held.generation } : {}),
+      });
       // biome-ignore format: exact slot log shape required by #874
       log?.(`strict refresh slot ${owner}/${repo}#${baseBranch} released (holder #${held.prNumber} exceeded refresh laps)`);
       return undefined;

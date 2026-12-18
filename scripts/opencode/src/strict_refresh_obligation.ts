@@ -1,3 +1,4 @@
+import { strictRefreshPendingFromJob } from "./strict_refresh_deferral.ts";
 import type { StrictRefreshSlotStore } from "./strict_refresh_queue.ts";
 
 export * from "./strict_refresh_retry.ts";
@@ -133,20 +134,23 @@ export async function transferStrictSlotOnEnqueue(
       prNumber: slot.prNumber,
       headSha,
       baseSha,
-      pendingJob: {
-        owner: job.owner,
-        repo: job.repo,
-        issueNumber: job.issueNumber,
-        prNumber: slot.prNumber,
-        headSha,
-        baseSha,
-        title: job.title,
-        body: job.body,
-        htmlUrl: job.htmlUrl,
-        issueUpdatedAt: job.issueUpdatedAt,
-        defaultBranch: job.defaultBranch,
-        cloneUrl: job.cloneUrl,
-      },
+      pendingJob: strictRefreshPendingFromJob(
+        {
+          owner: job.owner,
+          repo: job.repo,
+          issueNumber: job.issueNumber,
+          prNumber: slot.prNumber,
+          headSha,
+          strictBaseSha: baseSha,
+          title: job.title,
+          body: job.body,
+          htmlUrl: job.htmlUrl,
+          issueUpdatedAt: job.issueUpdatedAt,
+          defaultBranch: job.defaultBranch,
+          cloneUrl: job.cloneUrl,
+        },
+        { slot }
+      ),
       ...(nowMs !== undefined ? { nowMs } : {}),
     });
   } catch {

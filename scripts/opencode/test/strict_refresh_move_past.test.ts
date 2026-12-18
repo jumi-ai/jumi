@@ -4,6 +4,7 @@ import { enqueueStrictRefreshForGreenReview, shouldEnqueueStrictRefreshOnPush } 
 import {
   admitNextBackoffMs,
   MemoryStrictRefreshSlotStore,
+  STRICT_REFRESH_MAX_LAPS,
   STRICT_REFRESH_SLOT_TIMEOUT_MS,
 } from "../src/strict_refresh_queue.ts";
 import { expireStrictRefreshSlotsOnTick, releaseStrictSlotForTerminalJob } from "../src/strict_refresh_terminal.ts";
@@ -2104,5 +2105,191 @@ describe("GitHub strict refresh moves past current heads (#1375)", () => {
     const held = await slots.getSlot("o", "r", "main");
     expect(held?.prNumber).toBe(1371);
     expect(held?.pendingJob?.prNumber).toBe(1371);
+  });
+
+  test("a laps-exhausted retry holder keeps the slot and retries when the sibling deferral write fails", async () => {
+    class FailingDeferralStore extends MemoryStrictRefreshSlotStore {
+      failDeferrals = true;
+      override async ensureAdmitNextDeferred(
+        owner: string,
+        repo: string,
+        baseBranch: string,
+        nowMs?: number
+      ): Promise<boolean> {
+        if (this.failDeferrals) throw new Error("strict_refresh_slots write failed");
+        return super.ensureAdmitNextDeferred(owner, repo, baseBranch, nowMs);
+      }
+    }
+    const slots = new FailingDeferralStore();
+    const pending = pendingJob(1371);
+    await slots.tryAdmit(
+      {
+        owner: "o",
+        repo: "r",
+        baseBranch: "main",
+        prNumber: 1371,
+        headSha: "head-1371",
+        baseSha: "base-old",
+        admittedAtMs: 1_000,
+        updatedAtMs: 1_000,
+        laps: STRICT_REFRESH_MAX_LAPS,
+      },
+      pending
+    );
+    const held = await slots.getSlot("o", "r", "main");
+    await slots.setRetry(
+      "o",
+      "r",
+      "main",
+      held?.generation ?? 1,
+      "strict-refresh-retry:1:500",
+      2_000,
+      "503",
+      2_000,
+      pending
+    );
+    let failCompare = true;
+    const { api } = liveGithub({
+      pulls: [...replayPulls(), pull(1380)],
+      behind: (head) => (head === "head-1371" || head === "head-1380" ? 2 : 0),
+      compare: async (_o, _r, basehead) => {
+        const head = basehead.split("...")[1] ?? "";
+        if (failCompare && head === "head-1380") {
+          throw new Error("GitHub GET /repos/o/r/compare/base-tip...head-1380 → 503");
+        }
+        return { behind_by: head === "head-1371" || head === "head-1380" ? 2 : 0 };
+      },
+    });
+    const enqueued: IssueJob[] = [];
+    const tick = (nowMs: number) =>
+      expireStrictRefreshSlotsOnTick({
+        slots,
+        api: api as never,
+        policy,
+        enqueueIssue: async (job) => {
+          enqueued.push(job);
+          return { queued: true, key: `k-${job.prNumber}` };
+        },
+        log: () => undefined,
+        nowMs,
+      });
+
+    const first = await tick(2_000);
+    expect(first.enqueued).toBe(0);
+    expect(enqueued).toHaveLength(0);
+    const kept = await slots.getSlot("o", "r", "main");
+    expect(kept?.prNumber).toBe(1371);
+    expect(kept?.pendingJob?.prNumber).toBe(1371);
+    expect(kept?.phase).toBe("retry");
+    expect(kept?.dueAtMs).toBe(2_000 + 60_000);
+    expect(kept?.admitNextDeferred).toBeUndefined();
+    expect(await slots.getTerminal("o", "r", "main")).toBeUndefined();
+    expect(await slots.listAdmitNextDue(FAR_FUTURE_MS)).toHaveLength(0);
+
+    slots.failDeferrals = false;
+    failCompare = false;
+    await tick(kept?.dueAtMs ?? 0);
+    expect(enqueued).toHaveLength(1);
+    expect(enqueued[0]?.prNumber).toBe(1380);
+  });
+
+  test("a due-retry drain with no holder left re-records and backs off the deferred sibling obligation", async () => {
+    class ConsumingDeferralStore extends MemoryStrictRefreshSlotStore {
+      failNext = 0;
+      override async release(...args: Parameters<MemoryStrictRefreshSlotStore["release"]>): Promise<void> {
+        await super.release(...args);
+        await this.consumeAdmitNext(args[0], args[1], args[2]);
+        this.failNext = 2;
+      }
+      override async releaseIfHolder(
+        ...args: Parameters<MemoryStrictRefreshSlotStore["releaseIfHolder"]>
+      ): Promise<boolean> {
+        const released = await super.releaseIfHolder(...args);
+        if (released) {
+          await this.consumeAdmitNext(args[0], args[1], args[2]);
+          this.failNext = 2;
+        }
+        return released;
+      }
+      override async ensureAdmitNextDeferred(
+        owner: string,
+        repo: string,
+        baseBranch: string,
+        nowMs?: number
+      ): Promise<boolean> {
+        if (this.failNext > 0) {
+          this.failNext -= 1;
+          throw new Error("strict_refresh_slots write failed");
+        }
+        return super.ensureAdmitNextDeferred(owner, repo, baseBranch, nowMs);
+      }
+    }
+    const slots = new ConsumingDeferralStore();
+    const pending = pendingJob(1371);
+    await slots.tryAdmit(
+      {
+        owner: "o",
+        repo: "r",
+        baseBranch: "main",
+        prNumber: 1371,
+        headSha: "head-1371",
+        baseSha: "base-old",
+        admittedAtMs: 1_000,
+        updatedAtMs: 1_000,
+        laps: STRICT_REFRESH_MAX_LAPS,
+      },
+      pending
+    );
+    const held = await slots.getSlot("o", "r", "main");
+    await slots.setRetry(
+      "o",
+      "r",
+      "main",
+      held?.generation ?? 1,
+      "strict-refresh-retry:1:500",
+      2_000,
+      "503",
+      2_000,
+      pending
+    );
+    let failCompare = true;
+    const { api } = liveGithub({
+      pulls: [...replayPulls(), pull(1380)],
+      behind: (head) => (head === "head-1371" || head === "head-1380" ? 2 : 0),
+      compare: async (_o, _r, basehead) => {
+        const head = basehead.split("...")[1] ?? "";
+        if (failCompare && head === "head-1380") {
+          throw new Error("GitHub GET /repos/o/r/compare/base-tip...head-1380 → 503");
+        }
+        return { behind_by: head === "head-1371" || head === "head-1380" ? 2 : 0 };
+      },
+    });
+    const enqueued: IssueJob[] = [];
+    const tick = (nowMs: number) =>
+      expireStrictRefreshSlotsOnTick({
+        slots,
+        api: api as never,
+        policy,
+        enqueueIssue: async (job) => {
+          enqueued.push(job);
+          return { queued: true, key: `k-${job.prNumber}` };
+        },
+        log: () => undefined,
+        nowMs,
+      });
+
+    await tick(2_000);
+    expect(enqueued).toHaveLength(0);
+    expect(await slots.getSlot("o", "r", "main")).toBeUndefined();
+    const due = 2_000 + admitNextBackoffMs(0);
+    expect(await slots.listAdmitNextDue(due - 1)).toHaveLength(0);
+    expect(await slots.listAdmitNextDue(due)).toEqual([{ owner: "o", repo: "r", baseBranch: "main" }]);
+
+    failCompare = false;
+    await tick(due);
+    expect(enqueued).toHaveLength(1);
+    expect(enqueued[0]?.prNumber).toBe(1380);
+    expect(enqueued[0]?.strictBaseSha).toBe("base-tip");
+    expect(await slots.listAdmitNextDue(FAR_FUTURE_MS)).toHaveLength(0);
   });
 });

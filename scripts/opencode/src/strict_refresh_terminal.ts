@@ -324,20 +324,20 @@ export function selectStrictRefreshSuccessor(
   return {
     headSha,
     baseSha,
-    pendingJob: {
+    pendingJob: strictRefreshPendingFromJob({
       owner: successor.owner,
       repo: successor.repo,
       issueNumber,
       prNumber: opts.prNumber,
       headSha,
-      baseSha,
-      title: payload?.title ?? "",
-      body: payload?.body ?? "",
-      htmlUrl: payload?.htmlUrl ?? "",
-      issueUpdatedAt: payload?.issueUpdatedAt ?? new Date().toISOString(),
-      defaultBranch: payload?.defaultBranch ?? "",
-      cloneUrl: payload?.cloneUrl ?? "",
-    },
+      strictBaseSha: baseSha,
+      title: payload?.title,
+      body: payload?.body,
+      htmlUrl: payload?.htmlUrl,
+      issueUpdatedAt: payload?.issueUpdatedAt,
+      defaultBranch: payload?.defaultBranch,
+      cloneUrl: payload?.cloneUrl,
+    }),
   };
 }
 
