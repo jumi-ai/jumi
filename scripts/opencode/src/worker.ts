@@ -785,7 +785,16 @@ export async function processWorkerTick(
       await rependWorkerProvenance(store, row.id);
       return "processed";
     }
-    await settleWorkerGithubRateLimit({ store, row, leasedBy, err, nowMs: extras.now?.() ?? Date.now(), logger });
+    await settleWorkerGithubRateLimit({
+      store,
+      api,
+      config,
+      row,
+      leasedBy,
+      err,
+      nowMs: extras.now?.() ?? Date.now(),
+      logger,
+    });
     return "processed";
   }
   const tickPolicy = deriveRepoPolicy(
@@ -1664,6 +1673,8 @@ export async function processWorkerTick(
     if (isGithubRateLimitWaitError(err) || isGithubRateLimitError(err)) {
       await settleWorkerGithubRateLimit({
         store,
+        api,
+        config,
         row,
         leasedBy,
         err,

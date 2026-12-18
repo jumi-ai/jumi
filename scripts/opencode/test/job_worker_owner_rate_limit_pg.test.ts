@@ -5,12 +5,14 @@ import {
   ambiguousDeferRereadConfirmsWait,
   cancellationWinsOnRateLimit,
   cleanMissingAliasFallbackRuns,
+  exhaustionCancelRunsWorkerCleanup,
   exhaustionSettlesTerminalOnSameRow,
   lostLeaseWinsOnRateLimit,
   plain403KeepsCurrentBehavior,
   primaryRepoLimitDefersAndDueWorkerRuns,
   refusedDeferLeavesLeaseForRecovery,
   secondaryContentsLimitDefersWithHealthyAlias,
+  uncertainCancelSettleExpiresLeaseForRecovery,
 } from "./harness/worker_owner_rate_limit.ts";
 import { describePg, openTestSqlClient, pgDatabaseUrl } from "./pg.ts";
 
@@ -53,6 +55,10 @@ describePg("github worker owner rate-limit waits against real postgres", () => {
     await cancellationWinsOnRateLimit(store);
   });
 
+  test("an uncertain cancel settle expires the lease for ordinary recovery", async () => {
+    await uncertainCancelSettleExpiresLeaseForRecovery(store);
+  });
+
   test("a lease lost during a rate-limited owner lookup wins over defer", async () => {
     await lostLeaseWinsOnRateLimit(store);
   });
@@ -67,6 +73,10 @@ describePg("github worker owner rate-limit waits against real postgres", () => {
 
   test("repeated limits exhaust to the terminal rate-limit reason on the same row", async () => {
     await exhaustionSettlesTerminalOnSameRow(store);
+  });
+
+  test("cancellation on the exhaustion path runs the worker cancel cleanup", async () => {
+    await exhaustionCancelRunsWorkerCleanup(store);
   });
 
   test("a clean 404 falls back to the alias owner repo and runs", async () => {

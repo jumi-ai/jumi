@@ -4,12 +4,14 @@ import {
   ambiguousDeferRereadConfirmsWait,
   cancellationWinsOnRateLimit,
   cleanMissingAliasFallbackRuns,
+  exhaustionCancelRunsWorkerCleanup,
   exhaustionSettlesTerminalOnSameRow,
   lostLeaseWinsOnRateLimit,
   plain403KeepsCurrentBehavior,
   primaryRepoLimitDefersAndDueWorkerRuns,
   refusedDeferLeavesLeaseForRecovery,
   secondaryContentsLimitDefersWithHealthyAlias,
+  uncertainCancelSettleExpiresLeaseForRecovery,
 } from "./harness/worker_owner_rate_limit.ts";
 
 test("primary 403 at the owner repo detail defers the leased worker and runs when due", async () => {
@@ -28,6 +30,10 @@ test("cancellation during a rate-limited owner lookup wins over defer", async ()
   await cancellationWinsOnRateLimit(new MemoryReviewJobStore());
 });
 
+test("an uncertain cancel settle expires the lease for ordinary recovery", async () => {
+  await uncertainCancelSettleExpiresLeaseForRecovery(new MemoryReviewJobStore());
+});
+
 test("a lease lost during a rate-limited owner lookup wins over defer", async () => {
   await lostLeaseWinsOnRateLimit(new MemoryReviewJobStore());
 });
@@ -42,6 +48,10 @@ test("an ambiguous defer is decided by re-reading the landed wait", async () => 
 
 test("repeated limits exhaust to the terminal rate-limit reason on the same row", async () => {
   await exhaustionSettlesTerminalOnSameRow(new MemoryReviewJobStore());
+});
+
+test("cancellation on the exhaustion path runs the worker cancel cleanup", async () => {
+  await exhaustionCancelRunsWorkerCleanup(new MemoryReviewJobStore());
 });
 
 test("a clean 404 falls back to the alias owner repo and runs", async () => {

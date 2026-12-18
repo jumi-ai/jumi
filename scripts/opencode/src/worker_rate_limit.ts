@@ -14,7 +14,10 @@
  * persisted result). This module keeps only the GitHub decision and the
  * terminal `markPublished` confirmation. Cancellation and ownership loss
  * win; a refused, failed, or unclear write is never reported as a
- * successful wait.
+ * successful wait. A settled cancellation runs the shared worker cancel
+ * cleanup (`runWorkerCancelCleanup`: the `stopped` note and the follow-up
+ * hold resolution) exactly like the other worker cancel paths, because
+ * the router only flags leased rows and posts nothing for them.
  */
 
 import { recordJobCompleted } from "./control_metrics.ts";
@@ -31,13 +34,17 @@ import {
   requeueInfraAfterFailure,
   settleCancelForInfra,
 } from "./infra_reconcile.ts";
+import type { IssueApi } from "./ports.ts";
 import type { ReviewJobRecord, ReviewJobStore } from "./review_jobs.ts";
 import { rememberSitBestEffort } from "./router_sits.ts";
 import { errorMessage } from "./util/error.ts";
+import { runWorkerCancelCleanup } from "./worker_infra_settle.ts";
 import { abandonWorkerProvenance, rependWorkerProvenance } from "./worker_provenance.ts";
 
 export interface SettleWorkerGithubRateLimitInput {
   store: ReviewJobStore;
+  api: IssueApi;
+  config: { botUsername: string; home: string };
   row: ReviewJobRecord;
   leasedBy: string;
   err: unknown;
@@ -47,8 +54,16 @@ export interface SettleWorkerGithubRateLimitInput {
 }
 
 export async function settleWorkerGithubRateLimit(input: SettleWorkerGithubRateLimitInput): Promise<void> {
-  const { store, row, leasedBy, err, nowMs, logger } = input;
+  const { store, api, config, row, leasedBy, err, nowMs, logger } = input;
   const failedRunner = input.failedRunner ?? null;
+
+  // A settled cancellation still owes the worker cancel cleanup (the
+  // router posts nothing for leased rows, only flagging them). An
+  // unsettled one does not: expiry/recovery owns the row from here.
+  const settleCancelledRateLimit = async (cleanupRow: ReviewJobRecord, settled: boolean): Promise<void> => {
+    if (settled) await runWorkerCancelCleanup({ api, store, config, row: cleanupRow, logger });
+    await abandonWorkerProvenance(store, row.id, "job cancelled");
+  };
 
   const decision: GithubRateLimitDecision = isGithubRateLimitWaitError(err)
     ? {
@@ -87,7 +102,7 @@ export async function settleWorkerGithubRateLimit(input: SettleWorkerGithubRateL
       return;
     }
     if (outcome.status === "cancelled") {
-      await abandonWorkerProvenance(store, row.id, "job cancelled");
+      await settleCancelledRateLimit(row, outcome.settled);
       return;
     }
     if (outcome.status === "saved-result") {
@@ -99,7 +114,12 @@ export async function settleWorkerGithubRateLimit(input: SettleWorkerGithubRateL
       return;
     }
     if (outcome.status === "failed" || outcome.status === "uncertain") {
-      // The shared helper already expired the still-owned lease for recovery.
+      // Expire the still-owned lease for ordinary recovery. The shared
+      // helper already does this (including for an uncertain cancel
+      // settle, where `markCancelled` threw); repeating it here is fenced
+      // by `leasedBy`, so it is a no-op when the lease already expired,
+      // and it keeps this path correct if the helper's outcome changes.
+      await expireOnUncertain(store, row.id, leasedBy, failedRunner, "worker", row.jobKey, logger);
       await rependWorkerProvenance(store, row.id);
       return;
     }
@@ -135,9 +155,14 @@ export async function settleWorkerGithubRateLimit(input: SettleWorkerGithubRateL
         logger
       );
       if (settled.status === "uncertain") {
+        // The cancel write failed or its ack was lost: expire the leased
+        // row for ordinary recovery and run no cancel cleanup yet, since
+        // the cancellation is not durably settled.
         await expireOnUncertain(store, row.id, leasedBy, failedRunner, "worker", row.jobKey, logger);
+        await abandonWorkerProvenance(store, row.id, "job cancelled");
+        return;
       }
-      await abandonWorkerProvenance(store, row.id, "job cancelled");
+      await settleCancelledRateLimit(current, settled.settled);
       return;
     }
     if (cancelState === "uncertain") {
@@ -147,8 +172,9 @@ export async function settleWorkerGithubRateLimit(input: SettleWorkerGithubRateL
     }
   } else if (publishedCancelled) {
     // The store settled the row cancelled atomically; its ack is the
-    // confirmation available when the re-read is unavailable.
-    await abandonWorkerProvenance(store, row.id, "job cancelled");
+    // confirmation available when the re-read is unavailable. The
+    // cancellation is settled, so it owes the same cancel cleanup.
+    await settleCancelledRateLimit(row, true);
     return;
   }
   // The terminal write is confirmed by the re-read, or by its own ack when

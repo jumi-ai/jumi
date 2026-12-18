@@ -10,6 +10,7 @@ import {
 } from "../../src/github_rate_limit.ts";
 import { runOneShotJob } from "../../src/job.ts";
 import { type ReviewJobRecord, type ReviewJobStore, WORKER_JOB_KINDS, workerJobKey } from "../../src/review_jobs.ts";
+import { markSuggestionHoldConsumed } from "../../src/suggestion_hold.ts";
 import type { IssueJob } from "../../src/types.ts";
 import { makeConfig, makeIssueJob, makeRepo, makeWorkerConfig } from "../fixtures.ts";
 import { withDirs } from "./temp.ts";
@@ -265,6 +266,25 @@ function assertNoPublish(ctx: RunContext): void {
   check(ctx.api.callsTo("createPullReview").length === 0, "review published while waiting");
 }
 
+function assertStoppedPosted(ctx: RunContext): void {
+  const comments = [...ctx.api.callsTo("createIssueComment"), ...ctx.api.callsTo("updateIssueComment")];
+  check(
+    comments.some((call) => String(call.args[3] ?? "").includes("stopped")),
+    "cancel cleanup did not post stopped"
+  );
+}
+
+function assertHeldResolved(ctx: RunContext): void {
+  check(
+    ctx.api
+      .callsTo("createCommitStatus")
+      .some((call) =>
+        String((call.args[3] as { description?: string } | undefined)?.description ?? "").includes("job cancelled")
+      ),
+    "cancel cleanup did not resolve the held status"
+  );
+}
+
 function assertWaitingRow(row: ReviewJobRecord | undefined, expectedCount: number, nowMs: number): void {
   if (!row) throw new Error("row missing");
   check(row.state === "queued", `expected queued, got ${row.state}`);
@@ -392,6 +412,14 @@ export async function cancellationWinsOnRateLimit(store: ReviewJobStore): Promis
     },
   });
   await withRunDirs(ctx, async (runCtx) => {
+    // A consumed suggestion hold is pending on this follow-up: settling the
+    // cancellation must resolve it, like every other worker cancel path.
+    await markSuggestionHoldConsumed(
+      runCtx.store.skipLatches,
+      { owner: OWNER, repo: REPO, issueNumber: ISSUE },
+      HEAD,
+      2
+    );
     const result = await runJob(runCtx);
     check(result.exitCode === 0, `unexpected exit ${result.exitCode}: ${result.reason}`);
     const row = await store.get(runCtx.jobId);
@@ -400,7 +428,58 @@ export async function cancellationWinsOnRateLimit(store: ReviewJobStore): Promis
     check(row?.leasedBy == null, "lease stayed held");
     check(!isGithubRateLimitWaitMarker(row?.error), "cancelled row kept a wait marker");
     check(runCtx.followUpCalls === 0 && runCtx.implementCalls === 0, "model ran for cancelled row");
+    // The router only flags leased rows, so the settling job posts
+    // `stopped` itself and resolves the held status; nothing else publishes.
+    assertStoppedPosted(runCtx);
+    assertHeldResolved(runCtx);
+    check(runCtx.api.callsTo("createPullReview").length === 0, "review published for cancelled row");
+  });
+}
+
+export async function uncertainCancelSettleExpiresLeaseForRecovery(store: ReviewJobStore): Promise<void> {
+  const baseNow = Date.now() + 60_000;
+  const ctx = await makeContext(store, {
+    mode: "repo-limit",
+    baseNow,
+    onLimit: async () => {
+      await store.cancelQueuedForIssue(OWNER, REPO, ISSUE);
+    },
+  });
+  // The cancel write fails (ledger/connection error): the row stays leased
+  // and cancel-requested, but the lease must expire for ordinary recovery
+  // instead of blocking same-issue work until the full lease timeout.
+  const failingCancel = new Proxy(store, {
+    get(target, prop, receiver) {
+      if (prop === "markCancelled")
+        return async () => {
+          throw new Error("ledger down");
+        };
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  }) as ReviewJobStore;
+  await withRunDirs(ctx, async (runCtx) => {
+    const result = await runJob(runCtx, failingCancel);
+    check(result.exitCode === 0, `unexpected exit ${result.exitCode}: ${result.reason}`);
+    const row = await store.get(runCtx.jobId);
+    check(row?.state === "leased", `expected leased for recovery, got ${row?.state}`);
+    check(row?.leasedBy == null, "uncertain cancel settle kept the lease owner");
+    check(row?.leasedUntil != null && row.leasedUntil < baseNow, "lease was not expired for recovery");
+    check(row?.cancelRequested === true, "cancel request was lost");
+    check(!isGithubRateLimitWaitMarker(row?.error), "uncertain cancel wrote a wait marker");
+    check(
+      !runCtx.lines.some((line) => line.includes("github-rate-limit-wait")),
+      "uncertain cancel reported as a successful wait"
+    );
+    check(runCtx.followUpCalls === 0 && runCtx.implementCalls === 0, "model ran after uncertain cancel");
+    // No cancel cleanup runs for an unsettled cancellation.
     assertNoPublish(runCtx);
+    // Ordinary recovery now settles the still-requested cancellation.
+    await store.reclaimExpired(2, new Date(baseNow + 1_000), 1_000, ["follow-up"]);
+    check(
+      (await store.get(runCtx.jobId))?.state === "cancelled",
+      "expired cancel-requested row did not settle on reclaim"
+    );
   });
 }
 
@@ -517,6 +596,42 @@ export async function exhaustionSettlesTerminalOnSameRow(store: ReviewJobStore):
     check(all.length === 1, `replacement row created: ${all.length}`);
     const sit = await store.sits.get(OWNER, REPO, ISSUE);
     check(sit != null, "exhaustion left no sit for the board");
+  });
+}
+
+export async function exhaustionCancelRunsWorkerCleanup(store: ReviewJobStore): Promise<void> {
+  const baseNow = Date.now() + 60_000;
+  const ctx = await makeContext(store, {
+    mode: "repo-limit",
+    baseNow,
+    onLimit: async () => {
+      await store.cancelQueuedForIssue(OWNER, REPO, ISSUE);
+    },
+  });
+  await withRunDirs(ctx, async (runCtx) => {
+    const leased = await store.lease("exhaust-cancel-setup", 60_000, new Date(baseNow - 10_000), ["follow-up"]);
+    check(leased?.id === runCtx.jobId, "setup lease failed");
+    const prev = encodeGithubRateLimitMarker(23, baseNow - 60_000, baseNow - 30_000);
+    const requeued = await store.requeueInfra(runCtx.jobId, "exhaust-cancel-setup", 0, prev, new Date(baseNow - 1_000));
+    check(requeued, "setup requeue failed");
+
+    await markSuggestionHoldConsumed(
+      runCtx.store.skipLatches,
+      { owner: OWNER, repo: REPO, issueNumber: ISSUE },
+      HEAD,
+      2
+    );
+    const result = await runJob(runCtx);
+    check(result.exitCode === 0, `unexpected exit ${result.exitCode}: ${result.reason}`);
+    const row = await store.get(runCtx.jobId);
+    check(row?.state === "cancelled", `expected cancelled, got ${row?.state}`);
+    check(row?.leasedBy == null, "cancelled row kept its lease");
+    check(runCtx.followUpCalls === 0 && runCtx.implementCalls === 0, "model ran for cancelled row");
+    // The exhaustion-path cancellation owes the same cleanup as the
+    // requeue-path one: `stopped` posted and the held status resolved.
+    assertStoppedPosted(runCtx);
+    assertHeldResolved(runCtx);
+    check(runCtx.api.callsTo("createPullReview").length === 0, "review published for cancelled row");
   });
 }
 
