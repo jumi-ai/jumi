@@ -394,7 +394,12 @@ export class PgPiFirstPrPublicationStore implements PiFirstPrPublicationStore {
           key.repo,
           key.issueNumber,
           record.jobId,
-          JSON.stringify(record),
+          // Pass the object through, not a pre-stringified string: Bun's
+          // driver JSON-encodes the bound value for a ::jsonb target, so a
+          // string would land as a JSONB string scalar and the server-side
+          // `record->>'phase'` guards above would see NULL and never match.
+          // The clone drops `undefined` fields and detaches nested values.
+          cloneRecord(record),
           new Date(record.updatedAt).toISOString(),
         ]
       )
@@ -417,7 +422,10 @@ export class PgPiFirstPrPublicationStore implements PiFirstPrPublicationStore {
           key.repo,
           key.issueNumber,
           record.jobId,
-          JSON.stringify(record),
+          // Same ::jsonb rule as `create`: bind the object itself so the row
+          // stays a JSONB object and `record->>'phase' = ANY(...)` can match
+          // exactly one winning claim.
+          cloneRecord(record),
           new Date(record.updatedAt).toISOString(),
           [...expected],
         ]
