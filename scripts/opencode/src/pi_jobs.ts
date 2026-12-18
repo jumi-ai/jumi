@@ -140,6 +140,13 @@ import { handlePiRedCiNoChanges } from "./pi_red_ci.ts";
 import { runPiReviewAttempt } from "./pi_review.ts";
 import { tryPublishPiCarry } from "./pi_review_carry.ts";
 import { loadPiReviewBaseInstructions } from "./pi_review_instructions.ts";
+import {
+  type PiReviewPromptTimer,
+  persistAndThrowPiReviewTimeout,
+  piReviewGuardRaceResult,
+  piReviewTimeoutAdapterResult,
+  piReviewTimeoutHopMessage,
+} from "./pi_review_timeout.ts";
 import { buildPiWorkerPromptWithVerify, invokePiWorkerWithVerify, loadPiVerifyForJob } from "./pi_verify_job.ts";
 import type { PiWorkerIntent } from "./pi_worker.ts";
 import { loadPiWorkerReviewRulesForJob } from "./pi_worker_review_rules.ts";
@@ -208,6 +215,8 @@ export interface PiJobSeams {
   setupRunScript?: import("./repo_setup.ts").RepoSetupRunScript;
   /** Injectable clock. */
   nowMs?: () => number;
+  /** Injectable review prompt timer (tests drive expiry with fake time). */
+  promptTimer?: PiReviewPromptTimer;
   /** Injectable randomness for writer/reviewer routing (tests control the draw). */
   random?: () => number;
 }
@@ -292,7 +301,8 @@ export function piSessionToAdapterResult(
   status: "complete" | "incomplete",
   reason: string | undefined,
   message: string,
-  provider?: PiProviderOutcome | null
+  provider?: PiProviderOutcome | null,
+  timeout?: { timedOut?: boolean; timeoutMs?: number } | boolean
 ): PiAdapterResult {
   const telemetry: {
     usage?: PiProviderOutcome["usage"];
@@ -304,6 +314,10 @@ export function piSessionToAdapterResult(
   if (provider?.allowanceUsd !== undefined) telemetry.allowanceUsd = provider.allowanceUsd;
   if (provider?.tokenComplete !== undefined) telemetry.tokenComplete = provider.tokenComplete;
   if (provider?.allowanceComplete !== undefined) telemetry.allowanceComplete = provider.allowanceComplete;
+  if (status === "incomplete") {
+    const timeoutResult = piReviewTimeoutAdapterResult(reason, provider, timeout, telemetry);
+    if (timeoutResult) return timeoutResult;
+  }
   if (status === "complete") {
     if (provider?.stopReason === "error" || provider?.stopReason === "aborted") {
       return classifyPiProviderOutcome(provider ?? null);
@@ -331,7 +345,8 @@ export function piSessionToAdapterResult(
       provider.tokenComplete !== undefined ||
       provider.allowanceComplete !== undefined)
   ) {
-    return classified;
+    const guardRace = piReviewGuardRaceResult({ reason, message, provider, timeout, classified, telemetry });
+    return guardRace ?? classified;
   }
   // No provider signal (harness-side incomplete: no verdict, ambient
   // destinations, timeout with no turn): keep the terminal failure with a
@@ -964,9 +979,16 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
           timeoutMs: opts.timeoutMs ?? opts.config.opencodeTimeoutMs ?? 15 * 60 * 1000,
           logger: log,
           routeName: route.name,
+          ...(opts.seams?.promptTimer ? { promptTimer: opts.seams.promptTimer } : {}),
           ...(route.effort ? { thinkingLevel: route.effort } : {}),
         });
-        return piSessionToAdapterResult(result.status, result.reason, "pi review session finished", result.provider);
+        return piSessionToAdapterResult(
+          result.status,
+          result.reason,
+          "pi review session finished",
+          result.provider,
+          result.timedOut ? { timedOut: true, timeoutMs: result.timeoutMs } : undefined
+        );
       },
     });
 
@@ -1094,14 +1116,20 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
         role,
         outcome: hop.status === "refused" ? "denied" : "provider-failure",
       });
+    const timeoutMessage = piReviewTimeoutHopMessage(hop);
     const reason =
       hop.status === "refused"
         ? `pi refused: ${hop.reason ?? "route denied"}`
-        : `pi review failed: ${hop.result?.message ?? hop.reason ?? "provider failure"}`;
+        : (timeoutMessage ?? `pi review failed: ${hop.result?.message ?? hop.reason ?? "provider failure"}`);
     if (hop.status === "refused") {
       log(reason);
       await persistPi({ kind: "error", error: reason, piAttempt: stamp });
       return { status: "skipped", reason };
+    }
+    if (timeoutMessage !== undefined) {
+      // Direct local timer expiry is terminal: no hop, quota hold, retry, or
+      // partial verdict publication.
+      return persistAndThrowPiReviewTimeout({ reason: timeoutMessage, stamp, persist: persistPi, log });
     }
     const failedKind = hop.result?.kind ?? "provider-failure";
     if (failedKind === "quota") {

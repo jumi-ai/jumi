@@ -30,6 +30,7 @@ import {
 import { formatBytes, logDiagnostic, sampleMemory } from "./diagnostics.ts";
 import type { Engine } from "./engine.ts";
 import { thrownRunner } from "./engine.ts";
+import { publishedJobResult, publishedState, settleFailedEngineRow } from "./engine_settle.ts";
 import { webhookWakeDeliveryFallback } from "./followup_wake_causes.ts";
 import { createForge, type Forge, type Tracker } from "./forge.ts";
 import { forgeCapabilities } from "./forge_capabilities.ts";
@@ -57,6 +58,7 @@ import { adoptOpenCodeDbCredentials } from "./opencode_credentials.ts";
 import { ownerPolicyField } from "./owner_required_gate.ts";
 import { pullAuthorCanPush } from "./permissions.ts";
 import { isPiFinalRetryMarker } from "./pi_final_retry.ts";
+import { isPiReviewTimeoutReason } from "./pi_profiles.ts";
 import type { EnqueueResult } from "./queue.ts";
 import { isQuotaWaitError, type QuotaCooldown } from "./quota.ts";
 import { handleReclaimPublishFailure } from "./reclaim_publish.ts";
@@ -975,10 +977,6 @@ export function createFetchHandler(config: ServiceConfig, deps: FetchHandlerDeps
   };
 }
 
-function publishedState(result: ReviewResult): "succeeded" | "skipped" {
-  return result.status === "skipped" ? "skipped" : "succeeded";
-}
-
 function failedRunnerNameForRetry(config: ServiceConfig, err: unknown): string | null {
   try {
     const stamp = thrownRunner(err);
@@ -1215,7 +1213,7 @@ async function handoverFollowUp(
   }
 }
 
-async function publishAndCompleteJob(
+export async function publishAndCompleteJob(
   store: ReviewJobStore,
   api: ReviewApi,
   config: ServiceConfig,
@@ -1240,11 +1238,6 @@ async function publishAndCompleteJob(
   }
   await handoverFollowUp(store, api, config, row, result, logger);
   return result;
-}
-
-function publishedJobResult(row: ReviewJobRecord, result: ReviewResult): "succeeded" | "skipped" | "failed" {
-  if (row.error && !row.resultMarkdown) return "failed";
-  return publishedState(result);
 }
 
 async function settleEngineRateLimitCancel(
@@ -1621,6 +1614,22 @@ export async function processEngineTick(
       },
       extendLease: () => store.heartbeat(row.id, leasedBy, effectiveLease),
       persistResult: async (persisted) => {
+        if (persisted.kind === "error" && isPiReviewTimeoutReason(persisted.error)) {
+          // A timeout is retained only for a still-owned, uncancelled leased
+          // review without an already saved result. A refused/thrown reread
+          // leaves settlement unconfirmed; an existing result is never
+          // overwritten so ordinary publication/reclaim can recover it.
+          let fresh: ReviewJobRecord | undefined;
+          try {
+            fresh = await store.get(row.id);
+          } catch (readErr) {
+            throw new Error(`pi timeout reread failed for job ${row.id}: ${errorMessage(readErr)}`);
+          }
+          if (!fresh || fresh.state !== "leased" || fresh.leasedBy !== leasedBy) {
+            throw new Error(`cannot save result for job ${row.id}`);
+          }
+          if (fresh.cancelRequested || hasPersistedResult(fresh)) return;
+        }
         await store.saveResult(row.id, leasedBy, {
           ...persisted,
           harnessMode: effectiveConfig.harnessMode ?? "legacy",
@@ -2035,27 +2044,16 @@ export async function processEngineTick(
       if (extras.breaker) extras.breaker.recordModelReached();
       else await store.recordRoleSuccess("engine");
     }
-    let published = false;
-    try {
-      const current = await store.get(row.id);
-      if (current && current.leasedBy !== leasedBy) {
-        published = true;
-      } else if (
-        current &&
-        current.state === "leased" &&
-        current.error &&
-        !current.resultMarkdown &&
-        (await settleEngineRateLimitCancel(store, current, leasedBy, logger, Date.now()))
-      ) {
-        published = true;
-      } else if (current && hasPersistedResult(current)) {
-        const publishedResult = await publishAndCompleteJob(store, api, config, current, logger);
-        recordJobCompleted(current.kind, publishedJobResult(current, publishedResult));
-        published = true;
-      }
-    } catch (publishErr) {
-      logger(`engine publish failed ${row.jobKey}: ${errorMessage(publishErr)}`);
-    }
+    const settlement = await settleFailedEngineRow({
+      store,
+      api,
+      config,
+      rowId: row.id,
+      leasedBy,
+      jobKey: row.jobKey,
+      logger,
+    });
+    const published = settlement === "stopped" || settlement === "cancelled" || settlement === "published";
     if (!published) {
       if (shutdown) {
         await releaseLeaseOnShutdown(store, row.id, row.jobKey, leasedBy, logger, "engine expire failed");
