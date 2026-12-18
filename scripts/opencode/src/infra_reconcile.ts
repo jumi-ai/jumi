@@ -84,21 +84,6 @@ async function cancelStateFor(
   }
 }
 
-async function expireOwnedLease(
-  store: InfraReadStore,
-  row: ReviewJobRecord,
-  leasedBy: string,
-  failedRunner: string | null | undefined,
-  role: InfraRole,
-  logger: (message: string) => void
-): Promise<void> {
-  try {
-    await store.expireLease(row.id, leasedBy, new Date(), failedRunner ?? null);
-  } catch (err) {
-    logger(`${role} expire failed ${row.jobKey}: ${errorMessage(err)}`);
-  }
-}
-
 async function expireOnUncertain(
   store: InfraReadStore,
   rowId: number,
@@ -185,7 +170,7 @@ async function requeueInfraAfterFailure(opts: {
   }
   if (current.state === "leased" && current.leasedBy === leasedBy) {
     if (hasPersistedResult(current)) return { status: "saved-result", row: current };
-    await expireOwnedLease(store, current, leasedBy, failedRunner, role, logger);
+    await expireOnUncertain(store, current.id, leasedBy, failedRunner, role, current.jobKey, logger);
     return { status: "failed" };
   }
   if (current.state === "leased") return { status: "handled" };
@@ -269,7 +254,7 @@ async function saveInfraFailureWithReconcile(opts: {
   }
   if (current.state === "leased" && current.leasedBy === leasedBy) {
     if (hasPersistedResult(current)) return { status: "reconciled-saved", row: current };
-    await expireOwnedLease(store, current, leasedBy, failedRunner, role, logger);
+    await expireOnUncertain(store, current.id, leasedBy, failedRunner, role, current.jobKey, logger);
     return { status: "failed" };
   }
   if (current.state === "queued") return { status: "handled" };
@@ -289,7 +274,7 @@ type InfraPublishReadOutcome =
  * failed read or a throw claims no outcome; a durable queue delay or terminal
  * result is honored; a still-owned row with the saved result is returned.
  */
-async function readRowForFailurePublish(opts: {
+export interface FailureRowReadOpts {
   store: InfraReadStore;
   rowId: number;
   jobKey: string;
@@ -297,18 +282,23 @@ async function readRowForFailurePublish(opts: {
   failedRunner?: string | null;
   role: InfraRole;
   logger: (message: string) => void;
-}): Promise<InfraPublishReadOutcome> {
+  /** Log prefix for read failures; defaults to `infra publish read`. */
+  readLabel?: string;
+}
+
+export async function readRowForFailurePublish(opts: FailureRowReadOpts): Promise<InfraPublishReadOutcome> {
   const { store, rowId, jobKey, leasedBy, failedRunner, role, logger } = opts;
+  const readLabel = opts.readLabel ?? "infra publish read";
   let current: ReviewJobRecord | undefined;
   try {
     current = await store.get(rowId);
   } catch (err) {
-    logger(`${role} infra publish read failed ${jobKey}: ${errorMessage(err)}`);
+    logger(`${role} ${readLabel} failed ${jobKey}: ${errorMessage(err)}`);
     await expireOnUncertain(store, rowId, leasedBy, failedRunner, role, jobKey, logger);
     return { status: "uncertain" };
   }
   if (!current) {
-    logger(`${role} infra publish read found no row ${jobKey}`);
+    logger(`${role} ${readLabel} found no row ${jobKey}`);
     await expireOnUncertain(store, rowId, leasedBy, failedRunner, role, jobKey, logger);
     return { status: "uncertain" };
   }
@@ -324,7 +314,7 @@ async function readRowForFailurePublish(opts: {
     return { status: "handled" };
   }
   if (!hasPersistedResult(current)) {
-    await expireOwnedLease(store, current, leasedBy, failedRunner, role, logger);
+    await expireOnUncertain(store, current.id, leasedBy, failedRunner, role, current.jobKey, logger);
     return { status: "failed" };
   }
   return { status: "row", row: current };
@@ -349,23 +339,44 @@ export interface SettleInfraFailureOpts {
   onRecovery?: () => Promise<void> | void;
 }
 
+export interface FailurePublishRecoveryOpts {
+  store: InfraReadStore;
+  row: ReviewJobRecord;
+  leasedBy: string;
+  failedRunner?: string | null;
+  role: InfraRole;
+  logger: (message: string) => void;
+  publish: () => Promise<void>;
+  onRecovery?: () => Promise<void> | void;
+}
+
+/** Publish a saved failure; when publication throws, release the lease and re-pend. */
+export async function publishFailureWithRecovery(opts: FailurePublishRecoveryOpts): Promise<void> {
+  const { store, row, leasedBy, failedRunner, role, logger } = opts;
+  try {
+    await opts.publish();
+  } catch (publishErr) {
+    logger(`${role} infra publish failed ${row.jobKey}: ${errorMessage(publishErr)}`);
+    await expireOnUncertain(store, row.id, leasedBy, failedRunner, role, row.jobKey, logger);
+    await opts.onRecovery?.();
+  }
+}
+
 async function publishInfraFailureWithRecovery(
   opts: SettleInfraFailureOpts,
   saved: ReviewJobRecord,
   origin: InfraPublishOrigin
 ): Promise<void> {
-  const { store, row, leasedBy, failedRunner, role, logger } = opts;
-  try {
-    await opts.publish(saved, origin);
-  } catch (publishErr) {
-    logger(`${role} infra publish failed ${row.jobKey}: ${errorMessage(publishErr)}`);
-    try {
-      await store.expireLease(row.id, leasedBy, new Date(), failedRunner);
-    } catch (expireErr) {
-      logger(`${role} expire failed ${row.jobKey}: ${errorMessage(expireErr)}`);
-    }
-    await opts.onRecovery?.();
-  }
+  await publishFailureWithRecovery({
+    store: opts.store,
+    row: opts.row,
+    leasedBy: opts.leasedBy,
+    failedRunner: opts.failedRunner,
+    role: opts.role,
+    logger: opts.logger,
+    publish: () => opts.publish(saved, origin),
+    ...(opts.onRecovery ? { onRecovery: opts.onRecovery } : {}),
+  });
 }
 
 /**

@@ -8,10 +8,15 @@
 import { recordJobCompleted } from "./control_metrics.ts";
 import { resolveWorkerHeld } from "./exhausted_hold.ts";
 import { cancelIssueWork } from "./implement.ts";
-import { piInfraAttempt, settleInfraFailure } from "./infra_reconcile.ts";
+import {
+  piInfraAttempt,
+  publishFailureWithRecovery,
+  readRowForFailurePublish,
+  settleInfraFailure,
+} from "./infra_reconcile.ts";
 import { advancePiFollowUpFailureRound, piFollowUpFailureAdvanceOf } from "./pi_followup_failure.ts";
 import type { IssueApi } from "./ports.ts";
-import { hasPersistedResult, type ReviewJobRecord, type ReviewJobStore } from "./review_jobs.ts";
+import type { ReviewJobRecord, ReviewJobStore } from "./review_jobs.ts";
 import type { SkipLatchStore } from "./skip_latches.ts";
 import { errorMessage } from "./util/error.ts";
 import { publishWorkerFailureRow } from "./worker_failure_publish.ts";
@@ -116,25 +121,6 @@ async function publishSavedWithAdvance(opts: WorkerInfraSettleOpts, saved: Revie
   await publishSavedWorkerFailure(opts, saved);
 }
 
-async function publishOrExpireWorkerFailure(opts: WorkerInfraSettleOpts, saved: ReviewJobRecord): Promise<void> {
-  const { store, row, leasedBy, failedRunner, logger } = opts;
-  try {
-    await publishSavedWithAdvance(opts, saved);
-  } catch (publishErr) {
-    logger(`worker infra publish failed ${row.jobKey}: ${errorMessage(publishErr)}`);
-    try {
-      await store.expireLease(row.id, leasedBy, new Date(), failedRunner);
-    } catch (expireErr) {
-      logger(`worker expire failed ${row.jobKey}: ${errorMessage(expireErr)}`);
-    }
-    await rependWorkerProvenance(store, row.id);
-  }
-}
-
-async function settleCancelledWorkerFailure(opts: WorkerInfraSettleOpts, current: ReviewJobRecord): Promise<void> {
-  await settleCancelledWorker(opts, current, { provenanceReason: "job cancelled" });
-}
-
 async function publishWorkerInfraExhaustRow(opts: WorkerInfraSettleOpts, saved: ReviewJobRecord): Promise<void> {
   const { store, api, row, leasedBy, logger } = opts;
   const reason = saved.error ?? saved.resultReason ?? "Jumi failed: infra/spawn";
@@ -196,58 +182,31 @@ export async function settleWorkerInfraFailure(opts: WorkerInfraSettleOpts): Pro
 /** Generic failure path: publish a saved failure without rerunning inference, else expire as before. */
 export async function settleWorkerGenericFailure(opts: WorkerInfraSettleOpts): Promise<void> {
   const { store, row, leasedBy, failedRunner, logger } = opts;
-  let current: ReviewJobRecord | undefined;
-  try {
-    current = await store.get(row.id);
-  } catch (readErr) {
-    logger(`worker failure read failed ${row.jobKey}: ${errorMessage(readErr)}`);
-    try {
-      await store.expireLease(row.id, leasedBy, new Date(), failedRunner);
-    } catch (expireErr) {
-      logger(`worker expire failed ${row.jobKey}: ${errorMessage(expireErr)}`);
-    }
+  const read = await readRowForFailurePublish({
+    store,
+    rowId: row.id,
+    jobKey: row.jobKey,
+    leasedBy,
+    failedRunner,
+    role: "worker",
+    logger,
+    readLabel: "failure read",
+  });
+  if (read.status === "row") {
+    await publishFailureWithRecovery({
+      store,
+      row,
+      leasedBy,
+      failedRunner,
+      role: "worker",
+      logger,
+      publish: () => publishSavedWithAdvance(opts, read.row),
+      onRecovery: () => rependWorkerProvenance(store, row.id),
+    });
     return;
   }
-  if (!current) {
-    logger(`worker failure read found no row ${row.jobKey}`);
-    try {
-      await store.expireLease(row.id, leasedBy, new Date(), failedRunner);
-    } catch (expireErr) {
-      logger(`worker expire failed ${row.jobKey}: ${errorMessage(expireErr)}`);
-    }
-    return;
-  }
-  if (current.cancelRequested || current.state === "cancelled") {
-    await settleCancelledWorkerFailure(opts, current);
-    return;
-  }
-  if (current.state === "leased" && current.leasedBy === leasedBy) {
-    let cancelRequested: boolean;
-    try {
-      cancelRequested = await store.isCancelRequested(row.id);
-    } catch (cancelErr) {
-      logger(`worker cancel check failed ${row.jobKey}: ${errorMessage(cancelErr)}`);
-      try {
-        await store.expireLease(row.id, leasedBy, new Date(), failedRunner);
-      } catch (expireErr) {
-        logger(`worker expire failed ${row.jobKey}: ${errorMessage(expireErr)}`);
-      }
-      return;
-    }
-    if (cancelRequested) {
-      await settleCancelledWorkerFailure(opts, { ...current, cancelRequested: true });
-      return;
-    }
-    if (hasPersistedResult(current)) {
-      await publishOrExpireWorkerFailure(opts, current);
-      return;
-    }
-    try {
-      await store.expireLease(row.id, leasedBy, new Date(), failedRunner);
-    } catch (expireErr) {
-      logger(`worker expire failed ${row.jobKey}: ${errorMessage(expireErr)}`);
-    }
-    await rependWorkerProvenance(store, row.id);
+  if (read.status === "cancelled") {
+    await settleCancelledWorker(opts, row, { markCancelled: false, settled: read.settled });
     return;
   }
   await rependWorkerProvenance(store, row.id);

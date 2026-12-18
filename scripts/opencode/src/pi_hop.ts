@@ -20,7 +20,7 @@
  */
 
 import { buildPiAttemptStamp, type PiAttemptRole, type PiAttemptStamp } from "./pi_attempt.ts";
-import { continuingHopResult } from "./pi_hop_continue.ts";
+import { hopTerminalResult } from "./pi_hop_continue.ts";
 import {
   checkPiHandoff,
   type PiAdapterKind,
@@ -173,7 +173,7 @@ export async function runPiHop(request: PiHopRequest): Promise<PiHopResult> {
       // route can still serve a private scope the contributor route
       // refused). When nothing remains the hop is refused.
       if (index + 1 < names.length) continue;
-      if (continuing) return continuingHopResult(continuing, attempts, exhaustedPools, statedQuotaResetAtMs);
+      if (continuing) return hopTerminalResult({ ...continuing, attempts, exhaustedPools, statedQuotaResetAtMs });
       return {
         status: "refused",
         attempts,
@@ -287,16 +287,7 @@ export async function runPiHop(request: PiHopRequest): Promise<PiHopResult> {
         continuing = { route, result, stamp };
         continue;
       }
-      return {
-        status: "failed",
-        route,
-        result,
-        stamp,
-        attempts,
-        exhaustedPools: [...exhaustedPools],
-        ...(statedQuotaResetAtMs !== undefined ? { quotaResetAtMs: statedQuotaResetAtMs } : {}),
-        reason: "failed:quota",
-      };
+      return hopTerminalResult({ route, result, stamp, attempts, exhaustedPools, statedQuotaResetAtMs });
     }
     if (kind === "auth-expired") {
       // Authentication stays distinct from quota: never a quota reset, never
@@ -329,15 +320,7 @@ export async function runPiHop(request: PiHopRequest): Promise<PiHopResult> {
         continuing = { route, result, stamp };
         continue;
       }
-      return {
-        status: "refused",
-        route,
-        result,
-        stamp,
-        attempts,
-        exhaustedPools: [...exhaustedPools],
-        reason: "refused:denied",
-      };
+      return hopTerminalResult({ route, result, stamp, attempts, exhaustedPools });
     }
     if (kind === "policy") {
       // Provider safety/content-policy refusal is about this prompt, not the
@@ -348,15 +331,7 @@ export async function runPiHop(request: PiHopRequest): Promise<PiHopResult> {
         continuing = { route, result, stamp };
         continue;
       }
-      return {
-        status: "failed",
-        route,
-        result,
-        stamp,
-        attempts,
-        exhaustedPools: [...exhaustedPools],
-        reason: "failed:policy",
-      };
+      return hopTerminalResult({ route, result, stamp, attempts, exhaustedPools });
     }
     // provider-failure: hop only when retryable (transient 5xx/529); a
     // permanent failure is terminal and never becomes a legacy process.
@@ -364,15 +339,7 @@ export async function runPiHop(request: PiHopRequest): Promise<PiHopResult> {
       continuing = { route, result, stamp };
       continue;
     }
-    return {
-      status: "failed",
-      route,
-      result,
-      stamp,
-      attempts,
-      exhaustedPools: [...exhaustedPools],
-      reason: "failed:provider",
-    };
+    return hopTerminalResult({ route, result, stamp, attempts, exhaustedPools });
   }
   return { status: "refused", attempts, exhaustedPools: [...exhaustedPools], reason: "refused:exhausted" };
 }
