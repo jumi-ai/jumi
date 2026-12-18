@@ -22,6 +22,7 @@ import {
   reviewRateLimitsExhaustAt24,
   reviewStaleAndClosedSettleWithoutInference,
   reviewUnknownDefersThenPublicContinuation,
+  visibilityExhaustCancelRunsWorkerCleanup,
   visibilityExhaustPreservesPersistedReviewResult,
 } from "./harness/pi_visibility_retry.ts";
 
@@ -112,5 +113,8 @@ describe("Pi GitHub visibility retry", () => {
   });
   test("visibility exhaust on a publish rate limit preserves the persisted review result", async () => {
     await visibilityExhaustPreservesPersistedReviewResult(new MemoryReviewJobStore());
+  });
+  test("cancelled markPublished during visibility exhaustion runs worker cleanup", async () => {
+    await visibilityExhaustCancelRunsWorkerCleanup(new MemoryReviewJobStore());
   });
 });

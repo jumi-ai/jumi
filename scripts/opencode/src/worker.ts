@@ -787,7 +787,16 @@ export async function processWorkerTick(
         onExhausted: async (reason) => {
           try {
             await store.saveResult(row.id, leasedBy, { kind: "error", error: reason, harnessMode: "pi" });
-            await store.markPublished(row.id, leasedBy, { state: "skipped", reason });
+            const published = await store.markPublished(row.id, leasedBy, { state: "skipped", reason });
+            if (published.cancelled) {
+              // A cancel that landed between the tick's cancel poll and this
+              // write settled the row cancelled atomically: it still owes the
+              // worker cancel cleanup and must not record a sit or completion.
+              await runWorkerCancelCleanup({ api, store, config, row, logger });
+              logger(`${row.jobKey} cancelled`);
+              await abandonWorkerProvenance(store, row.id, "job cancelled");
+              return true;
+            }
             await rememberSitBestEffort(store.sits, row.owner, row.repo, row.issueNumber ?? 0, reason, logger);
             recordJobCompleted(row.kind, "skipped");
             logger(`visibility-exhausted ${row.jobKey}: ${reason}`);

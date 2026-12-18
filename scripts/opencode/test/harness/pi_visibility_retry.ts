@@ -14,6 +14,7 @@ import type { PiProfileCatalog } from "../../src/pi_profiles.ts";
 import type { PiDeployment } from "../../src/pi_runtime.ts";
 import type { CheckPayload } from "../../src/ports.ts";
 import type { ReviewJobRecord, ReviewJobStore } from "../../src/review_jobs.ts";
+import { markSuggestionHoldConsumed } from "../../src/suggestion_hold.ts";
 import { makeConfig, makeFile, makeIssueJob, makeJob, makeWorkerConfig } from "../fixtures.ts";
 import { withEnv } from "./env.ts";
 import { type LoopbackStep, makeLoopback } from "./loopback.ts";
@@ -1167,6 +1168,65 @@ export async function followUpBotAuthoredWithoutIssueAdmitsViaPickupLabel(store:
       }
       if (row?.attempt !== 0) throw new Error(`attempt changed: ${row?.attempt}`);
       if (sessionCount(runCtx) !== 1) throw new Error(`expected one continuation, got ${sessionCount(runCtx)}`);
+    });
+  });
+}
+
+export async function visibilityExhaustCancelRunsWorkerCleanup(store: ReviewJobStore): Promise<void> {
+  await withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" }, async () => {
+    const baseNow = Date.now() + 60_000;
+    let cancelArmed = false;
+    const flipping = new Proxy(store, {
+      get(target, prop, receiver) {
+        if (prop === "saveResult" && cancelArmed) {
+          return async (id: number, leasedBy: string, result: never) => {
+            cancelArmed = false;
+            await target.cancelQueuedForIssue(OWNER, REPO, ISSUE);
+            return target.saveResult(id, leasedBy, result);
+          };
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    }) as ReviewJobStore;
+    const ctx = await makeContext(store, {
+      kind: "follow-up",
+      baseNow,
+      repoResults: [{ kind: "throw", error: new Error("network down") }],
+    });
+    await withRunDirs(ctx, async (runCtx) => {
+      for (let i = 0; i < 3; i++) {
+        const wait = await runJob(runCtx, flipping);
+        if (wait.exitCode !== 0) throw new Error(`wait ${i + 1} exit ${wait.exitCode}: ${wait.reason}`);
+        const row = await store.get(runCtx.jobId);
+        if (row?.state !== "queued" || !isVisibilityWaitMarker(row.error)) {
+          throw new Error(`wait ${i + 1} did not wait: ${row?.state} ${row?.error ?? ""}`);
+        }
+        await advanceToDue(runCtx);
+      }
+      await markSuggestionHoldConsumed(store.skipLatches, { owner: OWNER, repo: REPO, issueNumber: ISSUE }, HEAD, 2);
+      cancelArmed = true;
+      const exhaust = await runJob(runCtx, flipping);
+      if (exhaust.exitCode !== 0) throw new Error(`exhaust exit ${exhaust.exitCode}: ${exhaust.reason}`);
+      const row = await store.get(runCtx.jobId);
+      if (row?.state !== "cancelled") throw new Error(`expected cancelled, got ${row?.state} ${row?.error ?? ""}`);
+      if (row?.cancelRequested) throw new Error("cancel flag stayed set");
+      if (row?.leasedBy != null) throw new Error("cancelled row kept its lease");
+      if (await store.sits.get(OWNER, REPO, ISSUE)) throw new Error("cancelled exhaustion recorded a sit");
+      if (sessionCount(runCtx) !== 0) throw new Error("inference ran for cancelled exhaustion");
+      const comments = [...runCtx.api.callsTo("createIssueComment"), ...runCtx.api.callsTo("updateIssueComment")];
+      if (!comments.some((call) => String(call.args[3] ?? "").includes("stopped"))) {
+        throw new Error("cancelled exhaustion did not post stopped");
+      }
+      if (
+        !runCtx.api
+          .callsTo("createCommitStatus")
+          .some((call) =>
+            String((call.args[3] as { description?: string } | undefined)?.description ?? "").includes("job cancelled")
+          )
+      ) {
+        throw new Error("cancelled exhaustion did not resolve the held status");
+      }
     });
   });
 }
