@@ -7,13 +7,14 @@
  * handling, and bounded budget from `github_rate_limit.ts`; neither creates
  * a replacement row, spends an attempt, or calls a model.
  *
- * Settlement is conditional on the still-owned, uncancelled lease with no
- * saved result (the store fences enforce the same, and the durable row is
- * re-read before the outcome is decided). Cancellation and ownership loss
- * win. A refused, failed, or unclear write is never reported as a
- * successful wait: the still-owned lease is expired (fenced, so a no-op
- * when the write actually landed or the lease was lost) and left to
- * ordinary reclaim, which is the only path that counts the attempt.
+ * The durable-row reconciliation is the shared infra state machine's
+ * (`infra_reconcile.ts`): the cancel check and fenced requeue, the
+ * refused/ambiguous-write re-read, and lease expiry for recovery all live
+ * there, together with the store fences (still-owned, uncancelled, no
+ * persisted result). This module keeps only the GitHub decision and the
+ * terminal `markPublished` confirmation. Cancellation and ownership loss
+ * win; a refused, failed, or unclear write is never reported as a
+ * successful wait.
  */
 
 import { recordJobCompleted } from "./control_metrics.ts";
@@ -24,6 +25,12 @@ import {
   githubRateLimitRetryAfterMs,
   isGithubRateLimitWaitError,
 } from "./github_rate_limit.ts";
+import {
+  cancelStateFor,
+  expireOnUncertain,
+  requeueInfraAfterFailure,
+  settleCancelForInfra,
+} from "./infra_reconcile.ts";
 import type { ReviewJobRecord, ReviewJobStore } from "./review_jobs.ts";
 import { rememberSitBestEffort } from "./router_sits.ts";
 import { errorMessage } from "./util/error.ts";
@@ -39,69 +46,9 @@ export interface SettleWorkerGithubRateLimitInput {
   failedRunner?: string | null;
 }
 
-interface CurrentRow {
-  known: boolean;
-  row: ReviewJobRecord | undefined;
-}
-
-function hasSavedResult(row: ReviewJobRecord): boolean {
-  return Boolean(row.resultMarkdown || row.resultReason);
-}
-
 export async function settleWorkerGithubRateLimit(input: SettleWorkerGithubRateLimitInput): Promise<void> {
   const { store, row, leasedBy, err, nowMs, logger } = input;
   const failedRunner = input.failedRunner ?? null;
-
-  const readCurrent = async (): Promise<CurrentRow> => {
-    try {
-      return { known: true, row: await store.get(row.id) };
-    } catch {
-      return { known: false, row: undefined };
-    }
-  };
-  const expireForRecovery = async (): Promise<void> => {
-    try {
-      await store.expireLease(row.id, leasedBy, new Date(nowMs), failedRunner);
-    } catch (expireErr) {
-      logger(`worker expire failed ${row.jobKey}: ${errorMessage(expireErr)}`);
-    }
-  };
-  const settleCancel = async (initial: CurrentRow): Promise<boolean> => {
-    let cancelled = initial.row?.state === "cancelled" || initial.row?.cancelRequested === true;
-    if (!cancelled && !initial.known) {
-      try {
-        cancelled = await store.isCancelRequested(row.id);
-      } catch {
-        return false;
-      }
-    }
-    if (!cancelled) return false;
-    if (initial.row?.state !== "cancelled") {
-      try {
-        await store.markCancelled(row.id, leasedBy);
-        logger(`${row.jobKey} cancelled`);
-      } catch (cancelErr) {
-        logger(`worker rate-limit cancel failed ${row.jobKey}: ${errorMessage(cancelErr)}`);
-        const after = await readCurrent();
-        if (after.row?.state !== "cancelled") await expireForRecovery();
-      }
-    }
-    await abandonWorkerProvenance(store, row.id, "job cancelled");
-    return true;
-  };
-
-  const initial = await readCurrent();
-  if (await settleCancel(initial)) return;
-  if (initial.row) {
-    if (initial.row.state !== "leased" || initial.row.leasedBy !== leasedBy) {
-      logger(`worker rate-limit defer skipped ${row.jobKey}: lease lost`);
-      return;
-    }
-    if (hasSavedResult(initial.row)) {
-      logger(`worker rate-limit defer skipped ${row.jobKey}: result persisted`);
-      return;
-    }
-  }
 
   const decision: GithubRateLimitDecision = isGithubRateLimitWaitError(err)
     ? {
@@ -121,62 +68,97 @@ export async function settleWorkerGithubRateLimit(input: SettleWorkerGithubRateL
       );
 
   if (decision.action === "requeue") {
-    let writeOk = false;
-    let writeError: string | undefined;
-    try {
-      writeOk = await store.requeueInfra(row.id, leasedBy, decision.backoffMs, decision.marker, new Date(nowMs), null);
-    } catch (rateErr) {
-      writeError = errorMessage(rateErr);
-      logger(`worker rate-limit requeue failed ${row.jobKey}: ${writeError}`);
-    }
-    const current = await readCurrent();
-    const markerLanded =
-      current.row?.state === "queued" && current.row.error === decision.marker && !hasSavedResult(current.row);
-    // A lost ack (throw after the write landed) is decided by the re-read;
-    // an acked write whose re-read is unavailable is decided by the ack.
-    if (markerLanded || (writeOk && !current.known)) {
+    const outcome = await requeueInfraAfterFailure({
+      store,
+      row,
+      leasedBy,
+      backoffMs: decision.backoffMs,
+      marker: decision.marker,
+      count: decision.count,
+      now: new Date(nowMs),
+      failedRunner,
+      role: "worker",
+      logger,
+    });
+    if (outcome.status === "requeued" || outcome.status === "reconciled-queued") {
       const resetSuffix = decision.resetAtMs != null ? ` reset=${new Date(decision.resetAtMs).toISOString()}` : "";
       logger(`github-rate-limit-wait ${row.jobKey} backoff=${decision.backoffMs} n=${decision.count}${resetSuffix}`);
       await rependWorkerProvenance(store, row.id);
       return;
     }
-    if (await settleCancel(current)) return;
-    logger(`worker rate-limit defer unsettled ${row.jobKey}${writeError ? `: ${writeError}` : ""}`);
-    if (!current.known || (current.row?.state === "leased" && current.row.leasedBy === leasedBy)) {
-      await expireForRecovery();
+    if (outcome.status === "cancelled") {
+      await abandonWorkerProvenance(store, row.id, "job cancelled");
+      return;
     }
-    await rependWorkerProvenance(store, row.id);
-    return;
-  }
-
-  let confirmed = false;
-  try {
-    const published = await store.markPublished(row.id, leasedBy, { state: "skipped", reason: decision.reason });
-    const current = await readCurrent();
-    if (current.row?.state === "cancelled" || published.cancelled) {
-      if (await settleCancel(current)) return;
-    }
-    // The terminal write is confirmed by the re-read, or by its own ack
-    // when the re-read is unavailable (a cancelled ack is handled above).
-    confirmed =
-      (current.row?.state === "skipped" && current.row.resultReason === decision.reason) ||
-      (!current.known && !published.cancelled);
-  } catch (exhaustErr) {
-    logger(`worker rate-limit exhaust failed ${row.jobKey}: ${errorMessage(exhaustErr)}`);
-    const current = await readCurrent();
-    if (await settleCancel(current)) return;
-    confirmed = current.row?.state === "skipped" && current.row.resultReason === decision.reason;
-    if (!confirmed) {
-      if (!current.known || (current.row?.state === "leased" && current.row.leasedBy === leasedBy)) {
-        await expireForRecovery();
-      }
+    if (outcome.status === "saved-result") {
+      // A result is already persisted: never defer over it. Expire the lease
+      // so ordinary recovery publishes the saved result.
+      logger(`worker rate-limit defer skipped ${row.jobKey}: result persisted`);
+      await expireOnUncertain(store, row.id, leasedBy, failedRunner, "worker", row.jobKey, logger);
       await rependWorkerProvenance(store, row.id);
       return;
     }
+    if (outcome.status === "failed" || outcome.status === "uncertain") {
+      // The shared helper already expired the still-owned lease for recovery.
+      await rependWorkerProvenance(store, row.id);
+      return;
+    }
+    // Handled by another owner, a terminal state, or a foreign queue state:
+    // the row is no longer ours to settle.
+    logger(`worker rate-limit defer unsettled ${row.jobKey}`);
+    return;
   }
+
+  let publishedAck = false;
+  let publishedCancelled = false;
+  try {
+    const published = await store.markPublished(row.id, leasedBy, { state: "skipped", reason: decision.reason });
+    publishedAck = true;
+    publishedCancelled = published.cancelled;
+  } catch (exhaustErr) {
+    logger(`worker rate-limit exhaust failed ${row.jobKey}: ${errorMessage(exhaustErr)}`);
+  }
+  let current: ReviewJobRecord | undefined;
+  try {
+    current = await store.get(row.id);
+  } catch {
+    current = undefined;
+  }
+  if (current) {
+    const cancelState = await cancelStateFor(store, current, leasedBy, "worker", logger);
+    if (cancelState === "cancelled") {
+      const settled = await settleCancelForInfra(
+        store,
+        { ...current, cancelRequested: true },
+        leasedBy,
+        "worker",
+        logger
+      );
+      if (settled.status === "uncertain") {
+        await expireOnUncertain(store, row.id, leasedBy, failedRunner, "worker", row.jobKey, logger);
+      }
+      await abandonWorkerProvenance(store, row.id, "job cancelled");
+      return;
+    }
+    if (cancelState === "uncertain") {
+      await expireOnUncertain(store, row.id, leasedBy, failedRunner, "worker", row.jobKey, logger);
+      await rependWorkerProvenance(store, row.id);
+      return;
+    }
+  } else if (publishedCancelled) {
+    // The store settled the row cancelled atomically; its ack is the
+    // confirmation available when the re-read is unavailable.
+    await abandonWorkerProvenance(store, row.id, "job cancelled");
+    return;
+  }
+  // The terminal write is confirmed by the re-read, or by its own ack when
+  // the re-read is unavailable (a cancelled ack is handled above).
+  const confirmed = current
+    ? current.state === "skipped" && current.resultReason === decision.reason
+    : publishedAck && !publishedCancelled;
   if (!confirmed) {
     logger(`worker rate-limit exhaust unsettled ${row.jobKey}`);
-    await expireForRecovery();
+    await expireOnUncertain(store, row.id, leasedBy, failedRunner, "worker", row.jobKey, logger);
     await rependWorkerProvenance(store, row.id);
     return;
   }

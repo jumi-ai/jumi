@@ -41,7 +41,7 @@ type InfraRequeueOutcome =
   | { status: "failed" }
   | { status: "uncertain" };
 
-async function settleCancelForInfra(
+export async function settleCancelForInfra(
   store: InfraReadStore,
   row: ReviewJobRecord,
   leasedBy: string,
@@ -67,7 +67,7 @@ function isTerminalState(state: string): boolean {
   return state === "failed" || state === "succeeded" || state === "skipped" || state === "cancelled";
 }
 
-async function cancelStateFor(
+export async function cancelStateFor(
   store: InfraReadStore,
   row: ReviewJobRecord,
   leasedBy: string,
@@ -84,7 +84,7 @@ async function cancelStateFor(
   }
 }
 
-async function expireOnUncertain(
+export async function expireOnUncertain(
   store: InfraReadStore,
   rowId: number,
   leasedBy: string,
@@ -105,7 +105,7 @@ async function expireOnUncertain(
  * `true` acknowledgement or a reconciled durable queue write logs the retry;
  * a refused write, a thrown write, or an unreadable reconcile never does.
  */
-async function requeueInfraAfterFailure(opts: {
+export async function requeueInfraAfterFailure(opts: {
   store: InfraReadStore & Pick<ReviewJobStore, "requeueInfra">;
   row: ReviewJobRecord;
   leasedBy: string;
