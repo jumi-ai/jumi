@@ -4,7 +4,7 @@ import {
   type StrictRefreshPolicy,
   shouldEnqueueStrictRefreshOnPush,
 } from "./strict_refresh.ts";
-import { preserveStrictTickDrainDeferral, type StrictRefreshTickDrainResult } from "./strict_refresh_deferral.ts";
+import { finishStrictTickDrainJobs, type StrictRefreshTickDrainResult } from "./strict_refresh_deferral.ts";
 import { scheduleStrictRetry, strictNeedsKickMessage } from "./strict_refresh_obligation.ts";
 import {
   STRICT_REFRESH_SLOT_TIMEOUT_MS,
@@ -644,16 +644,13 @@ export async function expireStrictRefreshSlotsOnTick(opts: {
             keepReason = `enqueue failed: ${errorMessage(err)}`;
             continue;
           }
-          await opts.slots
-            .clearPending(job.owner, job.repo, target.baseBranch, job.prNumber ?? 0, job.headSha ?? "")
-            .catch(() => undefined);
           enqueued += 1;
           queued = partial;
           opts.log?.(
             `queued ${job.owner}/${job.repo}#${job.prNumber} delivery=${job.delivery} strict-refresh-admit-next`
           );
         }
-        const preserved = await preserveStrictTickDrainDeferral({
+        const preservation = await finishStrictTickDrainJobs({
           slots: opts.slots,
           owner: target.owner,
           repo: target.repo,
@@ -663,12 +660,12 @@ export async function expireStrictRefreshSlotsOnTick(opts: {
           nowMs: now,
           ...(opts.log ? { log: opts.log } : {}),
         });
+        if (preservation === "failed") {
+          opts.log?.(
+            `strict refresh admit-next sibling deferral not preserved for ${target.owner}/${target.repo}#${target.baseBranch}: ${drainResult.deferReason ?? drainReason ?? "unknown"}`
+          );
+        }
         if (drainResult.deferFailure && !keepReason) {
-          if (!preserved) {
-            opts.log?.(
-              `strict refresh admit-next sibling deferral not preserved for ${target.owner}/${target.repo}#${target.baseBranch}: ${drainResult.deferReason ?? drainReason ?? "unknown"}`
-            );
-          }
           keepReason = drainResult.deferReason ?? drainReason ?? "sibling deferral not recorded";
         }
       } catch (err) {
@@ -769,14 +766,11 @@ export async function expireStrictRefreshSlotsOnTick(opts: {
           opts.log?.(`strict refresh tick enqueue failed: ${errorMessage(err)}`);
           continue;
         }
-        await opts.slots
-          .clearPending(job.owner, job.repo, slot.baseBranch, job.prNumber ?? 0, job.headSha ?? "")
-          .catch(() => undefined);
         enqueued += 1;
         queued = partial;
         opts.log?.(`queued ${job.owner}/${job.repo}#${job.prNumber} delivery=${job.delivery} strict-refresh-timeout`);
       }
-      const preserved = await preserveStrictTickDrainDeferral({
+      const preservation = await finishStrictTickDrainJobs({
         slots: opts.slots,
         owner: slot.owner,
         repo: slot.repo,
@@ -786,7 +780,12 @@ export async function expireStrictRefreshSlotsOnTick(opts: {
         nowMs: now,
         ...(opts.log ? { log: opts.log } : {}),
       });
-      if (!preserved && jobs.length === 0 && timeoutDeferred) {
+      if (preservation === "failed") {
+        opts.log?.(
+          `strict refresh timeout drain sibling deferral not preserved for ${slot.owner}/${slot.repo}#${slot.baseBranch}: ${timeoutResult.deferReason ?? "unknown"}`
+        );
+      }
+      if ((preservation === "none" || preservation === "failed") && jobs.length === 0 && timeoutDeferred) {
         try {
           await opts.slots.deferAdmitNext(slot.owner, slot.repo, slot.baseBranch, now);
         } catch (err) {

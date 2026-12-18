@@ -16,6 +16,8 @@ export type StrictRefreshTickDrainResult = {
   deferReason?: string;
 };
 
+export type StrictRefreshTickDrainPreservation = "none" | "retry" | "deferred" | "failed";
+
 function strictRefreshPendingFromJob(job: StrictRefreshDrainJob): StrictRefreshPendingJob {
   return {
     owner: job.owner,
@@ -73,8 +75,8 @@ export async function recordStrictDeferral(
  * Preserve a failed tick deferral: keep a bounded retry on the holder when a
  * job was admitted (so a later tick re-runs the scan and records the sibling
  * deferral without another webhook), or record the durable obligation when
- * no job was admitted or the holder disappeared. Returns true only when the
- * durable retry or obligation write actually landed.
+ * no job was admitted or the holder disappeared. Reports which durable
+ * state landed (or that both writes failed).
  */
 async function preserveStrictTickDeferral(opts: {
   slots: StrictRefreshSlotStore;
@@ -85,15 +87,24 @@ async function preserveStrictTickDeferral(opts: {
   reason: string;
   nowMs: number;
   log?: (message: string) => void;
-}): Promise<boolean> {
-  const record = () => recordStrictDeferral(opts.slots, opts.owner, opts.repo, opts.baseBranch, opts.nowMs, opts.log);
+}): Promise<Exclude<StrictRefreshTickDrainPreservation, "none">> {
+  const record = async (): Promise<"deferred" | "failed"> => {
+    const recorded = await recordStrictDeferral(
+      opts.slots,
+      opts.owner,
+      opts.repo,
+      opts.baseBranch,
+      opts.nowMs,
+      opts.log
+    );
+    return recorded === "failed" ? "failed" : "deferred";
+  };
   if (!opts.job) {
     const recorded = await record();
     if (recorded === "failed") {
       opts.log?.(`strict refresh tick deferral retry failed for ${opts.owner}/${opts.repo}#${opts.baseBranch}`);
-      return false;
     }
-    return true;
+    return recorded;
   }
   let held: StrictRefreshSlot | undefined;
   try {
@@ -110,9 +121,8 @@ async function preserveStrictTickDeferral(opts: {
       opts.log?.(
         `strict refresh deferral retry lost for ${opts.owner}/${opts.repo}#${opts.baseBranch}: no held slot and obligation not recorded`
       );
-      return false;
     }
-    return true;
+    return recorded;
   }
   const scheduled = await scheduleStrictRetry(opts.slots, held, {
     generation: held.generation ?? 1,
@@ -121,7 +131,7 @@ async function preserveStrictTickDeferral(opts: {
     nowMs: opts.nowMs,
     ...(opts.log ? { log: opts.log } : {}),
   });
-  if (scheduled) return true;
+  if (scheduled) return "retry";
   // The retry write raced a handoff/release or failed transiently: fall back
   // to the deferred flag/obligation so the sibling is not dropped.
   const recorded = await record();
@@ -129,21 +139,20 @@ async function preserveStrictTickDeferral(opts: {
     opts.log?.(
       `strict refresh deferral retry lost for ${opts.owner}/${opts.repo}#${opts.baseBranch}: retry and obligation not recorded`
     );
-    return false;
   }
-  return true;
+  return recorded;
 }
 
 /**
- * Apply a failed sibling deferral after a tick drain's enqueue loop: keep a
- * bounded holder retry with the admitted (or attempted) intent, or write the
- * free-target obligation when no holder remains. Shared by every tick drain
- * so an admitted job never drops the sibling's deferral, including when
- * enqueueing failed. Returns true only when the failed deferral was durably
- * preserved; callers keep the pending intent or existing obligation when it
- * returns false.
+ * Finish a tick drain's enqueue loop: preserve a failed sibling deferral and
+ * clear the queued enqueue intent only once the durable state no longer
+ * needs it. A holder retry keeps the pendingJob written by `setRetry`, and a
+ * failed preservation keeps the admitted pending intent so `releaseIfHolder`
+ * or the next tick still reconsiders the sibling without another webhook.
+ * Shared by every tick drain so an admitted job never drops the sibling's
+ * deferral, including when enqueueing failed.
  */
-export async function preserveStrictTickDrainDeferral(opts: {
+export async function finishStrictTickDrainJobs(opts: {
   slots: StrictRefreshSlotStore;
   owner: string;
   repo: string;
@@ -152,17 +161,26 @@ export async function preserveStrictTickDrainDeferral(opts: {
   queued?: StrictRefreshDrainJob;
   nowMs: number;
   log?: (message: string) => void;
-}): Promise<boolean> {
-  if (!opts.result.deferFailure) return false;
-  const job = opts.queued ?? opts.result.jobs[0];
-  return preserveStrictTickDeferral({
-    slots: opts.slots,
-    owner: opts.owner,
-    repo: opts.repo,
-    baseBranch: opts.baseBranch,
-    ...(job ? { job } : {}),
-    reason: opts.result.deferReason ?? opts.result.reason ?? "sibling deferral not recorded",
-    nowMs: opts.nowMs,
-    ...(opts.log ? { log: opts.log } : {}),
-  });
+}): Promise<StrictRefreshTickDrainPreservation> {
+  let preservation: StrictRefreshTickDrainPreservation = "none";
+  if (opts.result.deferFailure) {
+    const job = opts.queued ?? opts.result.jobs[0];
+    preservation = await preserveStrictTickDeferral({
+      slots: opts.slots,
+      owner: opts.owner,
+      repo: opts.repo,
+      baseBranch: opts.baseBranch,
+      ...(job ? { job } : {}),
+      reason: opts.result.deferReason ?? opts.result.reason ?? "sibling deferral not recorded",
+      nowMs: opts.nowMs,
+      ...(opts.log ? { log: opts.log } : {}),
+    });
+  }
+  if (opts.queued && preservation !== "retry" && preservation !== "failed") {
+    const job = opts.queued;
+    await opts.slots
+      .clearPending(opts.owner, opts.repo, opts.baseBranch, job.prNumber ?? 0, job.headSha ?? "")
+      .catch(() => undefined);
+  }
+  return preservation;
 }

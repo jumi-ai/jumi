@@ -11,7 +11,7 @@ import {
   strictPendingFollowUpChecker,
 } from "./strict_refresh_ancestry.ts";
 import {
-  preserveStrictTickDrainDeferral,
+  finishStrictTickDrainJobs,
   recordStrictDeferral,
   type StrictRefreshTickDrainResult,
 } from "./strict_refresh_deferral.ts";
@@ -575,14 +575,11 @@ export async function drainGithubRetryDueOnTick(opts: {
       log?.(`strict refresh tick enqueue failed: ${errorMessage(err)}`);
       continue;
     }
-    await slots
-      .clearPending(job.owner, job.repo, slot.baseBranch, job.prNumber ?? 0, job.headSha ?? "")
-      .catch(() => undefined);
     enqueued += 1;
     queued = partial;
     log?.(`queued ${job.owner}/${job.repo}#${job.prNumber} delivery=${job.delivery} strict-refresh-retry`);
   }
-  await preserveStrictTickDrainDeferral({
+  const preservation = await finishStrictTickDrainJobs({
     slots,
     owner: slot.owner,
     repo: slot.repo,
@@ -592,6 +589,11 @@ export async function drainGithubRetryDueOnTick(opts: {
     nowMs: now,
     ...(log ? { log } : {}),
   });
+  if (preservation === "failed") {
+    log?.(
+      `strict refresh retry drain sibling deferral not preserved for ${slot.owner}/${slot.repo}#${slot.baseBranch}: ${result.deferReason ?? result.reason ?? "unknown"}`
+    );
+  }
   if (result.jobs.length > 0) return { handled: true, enqueued };
   let held: StrictRefreshSlot | undefined = slot;
   try {
