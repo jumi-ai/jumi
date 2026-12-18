@@ -148,6 +148,7 @@ import {
   piReviewTimeoutAdapterResult,
   piReviewTimeoutHopMessage,
 } from "./pi_review_timeout.ts";
+import { throwIfPiShutdownInterrupted } from "./pi_shutdown_contract.ts";
 import { buildPiWorkerPromptWithVerify, invokePiWorkerWithVerify, loadPiVerifyForJob } from "./pi_verify_job.ts";
 import type { PiWorkerIntent } from "./pi_worker.ts";
 import { loadPiWorkerReviewRulesForJob } from "./pi_worker_review_rules.ts";
@@ -499,6 +500,8 @@ export interface PiReviewJobOptions {
   baseInstructions?: string;
   timeoutMs?: number;
   abortSignal?: AbortSignal;
+  /** One-shot process SIGTERM/SIGINT only (never the shared abort signal). */
+  processShutdownSignal?: AbortSignal;
   prevError?: string | null;
   persist?: PiPersist;
   seams?: PiJobSeams;
@@ -1010,6 +1013,8 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
       },
     });
 
+    throwIfPiShutdownInterrupted({ ...opts, kind: "review" });
+
     if (hop.status === "ok" && hop.route && hop.stamp) {
       // Only the terminal successful route's own complete verdict may
       // publish. Abandoned routes' stores are never consulted, so their
@@ -1064,6 +1069,7 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
         pr.head.ref
       ).catch(() => null);
       const piRunner = `pi:${hop.route.name}`;
+      throwIfPiShutdownInterrupted({ ...opts, kind: "review" });
       // Durable accepted outcome under current ownership before any verdict
       // write: recovery reuses this exact markdown/runner/record instead of
       // re-running inference. The persist must precede publication so an
@@ -1243,6 +1249,8 @@ export interface PiWorkerJobOptions {
   baseInstructions?: string;
   timeoutMs?: number;
   abortSignal?: AbortSignal;
+  /** One-shot process SIGTERM/SIGINT only (never the shared abort signal). */
+  processShutdownSignal?: AbortSignal;
   prevError?: string | null;
   save?: PiSave;
   seams?: PiJobSeams;
@@ -2031,6 +2039,8 @@ export async function runPiWorkerJob(
         }
       },
     });
+
+    throwIfPiShutdownInterrupted(opts);
 
     const stamp =
       hop.stamp ??
