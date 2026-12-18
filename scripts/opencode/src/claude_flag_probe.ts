@@ -971,6 +971,7 @@ async function main(): Promise<number> {
       const { stageBaseSkillsForClaude } = await import("./review_base.ts");
       const { claudeReviewBasePrompt } = await import("./claude.ts");
       const {
+        CLAUDE_REVIEW_SHELL_PLUGIN_NAME,
         ensureSandboxedShellHome,
         resolveWorktreeGitDirsSync,
         reviewSandboxWrapperPath,
@@ -1067,7 +1068,7 @@ async function main(): Promise<number> {
       const hookPlugin = join(reviewDir, "hook-signal-plugin");
       await mkdir(join(hookPlugin, "hooks"), { recursive: true });
       await mkdir(join(hookPlugin, ".claude-plugin"), { recursive: true });
-      const manifest = JSON.stringify({ name: "jumi-review-shell-sandbox", description: "probe hook signal" });
+      const manifest = JSON.stringify({ name: CLAUDE_REVIEW_SHELL_PLUGIN_NAME, description: "probe hook signal" });
       await writeFile(join(hookPlugin, ".claude-plugin", "plugin.json"), manifest);
       const writeHook = async (command: string, timeout: number) => {
         const hooks = { hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command, timeout }] }] } };
