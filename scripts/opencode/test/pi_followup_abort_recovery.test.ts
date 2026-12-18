@@ -767,12 +767,19 @@ describe("aborted follow-up recovery persistence and pacing", () => {
     const started = await tick(startedStore, forge().api, NOW);
     expect(started.queued).toBe(1);
     expect((await readPiFollowupAbortRecovery(startedStore, 100))?.state).toBe("started");
+    const recoveryRow = (startedStore as unknown as { rows: ReviewJobRecord[] }).rows.find((row) =>
+      isAbortRetryDelivery(row.delivery)
+    )!;
+    // Production id order: the started recovery row sits between the failed
+    // source and the later abort, so it is scanned before the older abort.
+    recoveryRow.id = 105;
     seed(startedStore, failedRow({ id: 110, delivery: "workflow-2" }));
     const startedForge = forge();
     const exhaustedAgain = await tick(startedStore, startedForge.api, NOW + 2 * MINUTE);
     expect(exhaustedAgain.exhausted).toBe(1);
     expect(exhaustedAgain.queued).toBe(0);
     expect(startedForge.calls.getPR).toBe(0);
+    expect((await readPiFollowupAbortRecovery(startedStore, 110))?.state).toBe("exhausted");
     expect(await startedStore.sits.get("o", "r", 7)).toMatchObject({ reason: "terminal-result" });
   });
 

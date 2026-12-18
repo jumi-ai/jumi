@@ -1041,6 +1041,34 @@ describePg("aborted Pi follow-up recovery against real postgres", () => {
     });
   });
 
+  test("a later abort behind a started recovery row still exhausts and writes the sit", async () => {
+    await withPiWorkerTemplate(async () => {
+      const sourceId = await seedFailedRow({ prNumber: 1425, issueNumber: 145, delivery: "started-source" });
+      const pr = {
+        number: 1425,
+        body: "Closes #145",
+        head: { sha: HEAD, ref: "jumi/issue-145-work", repo: { full_name: `${OWNER}/${REPO}` } },
+      };
+      const started = await tick(store, forge({ pr }).api, NOW);
+      expect(started.queued).toBe(1);
+      // The started recovery row sits after its source and before the later abort.
+      await sql.unsafe(`UPDATE review_jobs SET state = 'succeeded', error = NULL WHERE delivery = $1`, [
+        `pi-abort-retry:${sourceId}`,
+      ]);
+      const laterId = await seedFailedRow({ prNumber: 1425, issueNumber: 145, delivery: "started-later-abort" });
+      const red = forge({ pr });
+      const exhausted = await withFreshStore(async (fresh) => tick(fresh, red.api, NOW + 2 * MINUTE));
+      expect(exhausted.exhausted).toBe(1);
+      expect(exhausted.queued).toBe(0);
+      expect(red.calls.getPR).toBe(0);
+      expect((await readPiFollowupAbortRecovery(store, laterId))?.state).toBe("exhausted");
+      expect(await store.sits.get(OWNER, REPO, 145)).toMatchObject({ reason: "terminal-result" });
+      expect((await store.listInflight(20)).filter((row) => row.prNumber === 1425 && row.id === laterId)).toHaveLength(
+        0
+      );
+    });
+  });
+
   test("starting retry revalidates live head and pickup label across restart", async () => {
     await withPiWorkerTemplate(async () => {
       const sourceId = await seedFailedRow({ prNumber: 1430, issueNumber: 150, delivery: "starting-moved" });

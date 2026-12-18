@@ -124,15 +124,22 @@ export function classifyAbortSiblings(
   headSha: string,
   siblings: readonly ReviewJobRecord[]
 ): AbortSiblingScan {
-  for (const sib of siblings) {
-    if (sib.id === fresh.id) continue;
-    if (!sameSha(sib.headSha ?? "", headSha)) continue;
-    if (sib.cancelRequested) return { action: "retire", reason: `sibling row ${sib.id} cancelled`, headSettled: true };
-    if (sib.kind === "conflict") continue;
+  const sameHead = siblings.filter((sib) => sib.id !== fresh.id && sameSha(sib.headSha ?? "", headSha));
+  // Scan the whole head for another failed abort follow-up before any
+  // cancellation/recovery/supersession branch: siblings arrive newest-first,
+  // so a started recovery row (newer than its failed source in production id
+  // order) must not hide the older abort and silently retire instead of
+  // recording visible exhaustion.
+  for (const sib of sameHead) {
     if (sib.kind !== "follow-up") continue;
     if (sib.state === "failed" && isAbortFailureText(sib.error)) {
       return { action: "exhaust", reason: `aborted twice on ${headSha.slice(0, 8)}` };
     }
+  }
+  for (const sib of sameHead) {
+    if (sib.cancelRequested) return { action: "retire", reason: `sibling row ${sib.id} cancelled`, headSettled: true };
+    if (sib.kind === "conflict") continue;
+    if (sib.kind !== "follow-up") continue;
     if (isAbortRetryDelivery(sib.delivery)) {
       if (
         sib.state === "queued" ||

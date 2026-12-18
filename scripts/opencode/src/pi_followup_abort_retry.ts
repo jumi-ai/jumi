@@ -8,8 +8,10 @@
  * - `pi_followup_abort_schedule.ts` owns the persisted deferral ladder,
  *   pacing and GitHub limit delays;
  * - `pi_followup_abort_eligibility.ts` owns the live GitHub/CI gate;
- * - `pi_followup_abort_recovery.ts` owns the router tick and durable retry
- *   effects.
+ * - `pi_followup_abort_effects.ts` owns durable write-reread transitions,
+ *   pending effect retries and exhaustion sit repair;
+ * - `pi_followup_abort_recovery.ts` owns the router tick and candidate
+ *   selection.
  *
  * Existing importers keep importing this module's exported surface.
  */
