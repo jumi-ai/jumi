@@ -981,7 +981,16 @@ export async function publishPiFirstPrAfterCommit(args: PiFirstPrAfterCommitArgs
   });
 
   // A pre-existing branch at a different sha is a competing result: never
-  // adopt it by name and never overwrite it with a push.
+  // adopt it by name and never overwrite it with a push. Revalidate the
+  // lease before the (non-abort-aware) branch read and again immediately
+  // before every durable write below: a cancel or reclaim landing during
+  // those calls must not let this stale worker write a record or a skip.
+  // On loss throw the bounded infra error carrying the attempt stamp so
+  // the tick releases or requeues without writing; a later attempt under
+  // a current lease resumes (or clears) from whatever is durable.
+  if (!(await leaseOk(ctx))) {
+    throw infraError(ctx, buildRecord("prepared"), "lease lost or cancelled; refusing further publication writes");
+  }
   const pre = await readBranchHead(ctx, args.branch);
   if (pre.present && pre.sha !== verifiedSha) {
     const preparedForReason = buildRecord("prepared");
@@ -991,6 +1000,9 @@ export async function publishPiFirstPrAfterCommit(args: PiFirstPrAfterCommitArgs
       `branch already exists at ${pre.sha}; refusing to adopt or overwrite it`
     );
     const stopped = buildRecord("stopped", { stopReason: stoppedReason });
+    if (!(await leaseOk(ctx))) {
+      throw infraError(ctx, stopped, "lease lost or cancelled; refusing further publication writes");
+    }
     let created = false;
     try {
       created = await store.create(key, stopped);
@@ -998,6 +1010,9 @@ export async function publishPiFirstPrAfterCommit(args: PiFirstPrAfterCommitArgs
       created = false;
     }
     const reason = stopped.stopReason!;
+    if (!(await leaseOk(ctx))) {
+      throw infraError(ctx, stopped, "lease lost or cancelled; refusing further publication writes");
+    }
     await ctx.savePi({ kind: "skip", reason, piAttempt: args.stamp }).catch(() => undefined);
     if (!created) {
       // An active record already binds this issue; the next attempt resumes it.
@@ -1007,6 +1022,9 @@ export async function publishPiFirstPrAfterCommit(args: PiFirstPrAfterCommitArgs
   }
 
   const prepared = buildRecord("prepared");
+  if (!(await leaseOk(ctx))) {
+    throw infraError(ctx, prepared, "lease lost or cancelled; refusing further publication writes");
+  }
   let created: boolean;
   try {
     created = await store.create(key, prepared);

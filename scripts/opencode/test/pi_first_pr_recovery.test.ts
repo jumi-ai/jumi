@@ -1398,4 +1398,213 @@ describe("pi first-pr resume unit gates", () => {
     ).rejects.toThrow(/could not be cleared/);
     expect((await store.get(firstPrKey))?.record?.phase).toBe("push-attempted");
   });
+
+  test("lease loss before the branch read writes no record and saves no skip", async () => {
+    const stamp = pushedRecord().stamp;
+    const publishWith = async (args: {
+      store: MemoryPiFirstPrPublicationStore;
+      saves: unknown[];
+      aborted: boolean;
+      leaseHeld: boolean;
+    }) => {
+      const provenance = new MemoryProvenanceStore();
+      const mutable = { createCalls: 0, scheduleCalls: 0 };
+      const api = unitApi(mutable) as unknown as Record<string, unknown>;
+      let branchReads = 0;
+      api["getBranchHeadSha"] = async () => {
+        branchReads += 1;
+        return SHA_A;
+      };
+      let pushes = 0;
+      const controller = new AbortController();
+      if (args.aborted) controller.abort();
+      let thrown: unknown;
+      try {
+        await publishPiFirstPrAfterCommit({
+          ...unitCtx({
+            store: args.store,
+            provenance,
+            api: api as never,
+            saves: args.saves,
+            revalidateLease: async () => args.leaseHeld,
+          }),
+          abortSignal: controller.signal,
+          runGit: async (gitArgs: string[]) => {
+            if (gitArgs[0] === "rev-parse") return SHA_A;
+            if (gitArgs[0] === "push") pushes += 1;
+            return "";
+          },
+          workdir: "/unused",
+          branch: BRANCH,
+          description: "fix the app",
+          remaining: null,
+          stamp,
+          contributors: [{ type: PI_GO_PROVIDER_ID, model: PI_GO_MODEL_ID }],
+          publisher: { type: PI_GO_PROVIDER_ID, model: PI_GO_MODEL_ID },
+        });
+      } catch (err) {
+        thrown = err;
+      }
+      return { thrown, branchReads, pushes };
+    };
+
+    // First case loses the lease via revalidate; second is already aborted
+    // even though revalidate would still report the lease held.
+    for (const scenario of [
+      { aborted: false, leaseHeld: false },
+      { aborted: true, leaseHeld: true },
+    ]) {
+      const store = new MemoryPiFirstPrPublicationStore();
+      const saves: unknown[] = [];
+      const { thrown, branchReads, pushes } = await publishWith({ store, saves, ...scenario });
+      expect(String(thrown)).toContain("lease lost or cancelled");
+      expect((thrown as { piAttempt?: unknown }).piAttempt).toEqual(stamp);
+      expect(branchReads).toBe(0);
+      expect(pushes).toBe(0);
+      expect(saves).toEqual([]);
+      expect(await store.get(firstPrKey)).toBeUndefined();
+    }
+  });
+
+  test("lease loss during the competing-branch read writes no stopped record or skip", async () => {
+    const store = new MemoryPiFirstPrPublicationStore();
+    const provenance = new MemoryProvenanceStore();
+    const mutable = { createCalls: 0, scheduleCalls: 0 };
+    const saves: unknown[] = [];
+    const api = unitApi(mutable) as unknown as Record<string, unknown>;
+    let branchReads = 0;
+    api["getBranchHeadSha"] = async () => {
+      branchReads += 1;
+      return "b".repeat(40);
+    };
+    let leaseCalls = 0;
+    let pushes = 0;
+    const stamp = pushedRecord().stamp;
+    let thrown: unknown;
+    try {
+      await publishPiFirstPrAfterCommit({
+        ...unitCtx({
+          store,
+          provenance,
+          api: api as never,
+          saves,
+          revalidateLease: async () => {
+            leaseCalls += 1;
+            return leaseCalls < 2;
+          },
+        }),
+        runGit: async (gitArgs: string[]) => {
+          if (gitArgs[0] === "rev-parse") return SHA_A;
+          if (gitArgs[0] === "push") pushes += 1;
+          return "";
+        },
+        workdir: "/unused",
+        branch: BRANCH,
+        description: "fix the app",
+        remaining: null,
+        stamp,
+        contributors: [{ type: PI_GO_PROVIDER_ID, model: PI_GO_MODEL_ID }],
+        publisher: { type: PI_GO_PROVIDER_ID, model: PI_GO_MODEL_ID },
+      });
+    } catch (err) {
+      thrown = err;
+    }
+    expect(String(thrown)).toContain("lease lost or cancelled");
+    expect((thrown as { piAttempt?: unknown }).piAttempt).toEqual(stamp);
+    expect(branchReads).toBe(1);
+    expect(pushes).toBe(0);
+    expect(saves).toEqual([]);
+    expect(await store.get(firstPrKey)).toBeUndefined();
+  });
+
+  test("lease loss after the stopped record lands saves no skip", async () => {
+    const store = new MemoryPiFirstPrPublicationStore();
+    const provenance = new MemoryProvenanceStore();
+    const mutable = { createCalls: 0, scheduleCalls: 0 };
+    const saves: unknown[] = [];
+    const api = unitApi(mutable) as unknown as Record<string, unknown>;
+    api["getBranchHeadSha"] = async () => "b".repeat(40);
+    let leaseCalls = 0;
+    const stamp = pushedRecord().stamp;
+    let thrown: unknown;
+    try {
+      await publishPiFirstPrAfterCommit({
+        ...unitCtx({
+          store,
+          provenance,
+          api: api as never,
+          saves,
+          revalidateLease: async () => {
+            leaseCalls += 1;
+            return leaseCalls <= 2;
+          },
+        }),
+        runGit: async (gitArgs: string[]) => (gitArgs[0] === "rev-parse" ? SHA_A : ""),
+        workdir: "/unused",
+        branch: BRANCH,
+        description: "fix the app",
+        remaining: null,
+        stamp,
+        contributors: [{ type: PI_GO_PROVIDER_ID, model: PI_GO_MODEL_ID }],
+        publisher: { type: PI_GO_PROVIDER_ID, model: PI_GO_MODEL_ID },
+      });
+    } catch (err) {
+      thrown = err;
+    }
+    expect(String(thrown)).toContain("lease lost or cancelled");
+    expect((thrown as { piAttempt?: unknown }).piAttempt).toEqual(stamp);
+    expect(saves).toEqual([]);
+    expect((await store.get(firstPrKey))?.record?.phase).toBe("stopped");
+  });
+
+  test("lease loss before the prepared write pushes nothing and writes no record", async () => {
+    const store = new MemoryPiFirstPrPublicationStore();
+    const provenance = new MemoryProvenanceStore();
+    const mutable = { createCalls: 0, scheduleCalls: 0 };
+    const saves: unknown[] = [];
+    const api = unitApi(mutable) as unknown as Record<string, unknown>;
+    let branchReads = 0;
+    api["getBranchHeadSha"] = async () => {
+      branchReads += 1;
+      return SHA_A;
+    };
+    let leaseCalls = 0;
+    let pushes = 0;
+    const stamp = pushedRecord().stamp;
+    let thrown: unknown;
+    try {
+      await publishPiFirstPrAfterCommit({
+        ...unitCtx({
+          store,
+          provenance,
+          api: api as never,
+          saves,
+          revalidateLease: async () => {
+            leaseCalls += 1;
+            return leaseCalls < 2;
+          },
+        }),
+        runGit: async (gitArgs: string[]) => {
+          if (gitArgs[0] === "rev-parse") return SHA_A;
+          if (gitArgs[0] === "push") pushes += 1;
+          return "";
+        },
+        workdir: "/unused",
+        branch: BRANCH,
+        description: "fix the app",
+        remaining: null,
+        stamp,
+        contributors: [{ type: PI_GO_PROVIDER_ID, model: PI_GO_MODEL_ID }],
+        publisher: { type: PI_GO_PROVIDER_ID, model: PI_GO_MODEL_ID },
+      });
+    } catch (err) {
+      thrown = err;
+    }
+    expect(String(thrown)).toContain("lease lost or cancelled");
+    expect((thrown as { piAttempt?: unknown }).piAttempt).toEqual(stamp);
+    expect(branchReads).toBe(1);
+    expect(pushes).toBe(0);
+    expect(saves).toEqual([]);
+    expect(await store.get(firstPrKey)).toBeUndefined();
+  });
 });
