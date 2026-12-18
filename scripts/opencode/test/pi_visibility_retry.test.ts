@@ -5,12 +5,15 @@ import {
   failedDeferralRecoversThroughLease,
   followUpDuplicateWakePreservesGeneration,
   followUpInternalKeepsPrivatePolicy,
+  followUpRateLimitAfterVisibilityPreservesUnknownBudget,
   followUpRevalidationMissingWaits,
   followUpRevalidationRequiresPickupAndSameRepo,
   followUpUnknownDefersAndPublicContinuation,
   reviewCancellationDuringRead,
   reviewDueCancellationStops,
   reviewNetworkFailureRetriesThenExhausts,
+  reviewOwnerRateLimitExhaustsVisibly,
+  reviewOwnerRateLimitPreservesUnknownBudget,
   reviewPlain403IsUnknownNotRateLimit,
   reviewPrimaryAndSecondaryLimitsUseRateLimitWait,
   reviewPrivateAndInternalKeepPrivatePolicy,
@@ -47,6 +50,17 @@ describe("Pi GitHub visibility retry", () => {
       await reviewStaleAndClosedSettleWithoutInference(new MemoryReviewJobStore(), caseName);
     });
   }
+  for (const variant of ["primary", "secondary"] as const) {
+    test(`${variant} owner rate limit keeps the visibility unknown budget`, async () => {
+      await reviewOwnerRateLimitPreservesUnknownBudget(new MemoryReviewJobStore(), variant);
+    });
+  }
+  test("owner rate limit exhaustion settles visibly with both causes", async () => {
+    await reviewOwnerRateLimitExhaustsVisibly(new MemoryReviewJobStore());
+  });
+  test("follow-up rate limit keeps the visibility unknown budget", async () => {
+    await followUpRateLimitAfterVisibilityPreservesUnknownBudget(new MemoryReviewJobStore());
+  });
   test("cancellation wins during the visibility read", async () => {
     await reviewCancellationDuringRead(new MemoryReviewJobStore());
   });

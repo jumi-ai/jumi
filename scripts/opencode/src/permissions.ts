@@ -4,6 +4,9 @@ import { errorMessage } from "./util/error.ts";
 
 export type { CollaboratorPermission };
 
+/** Review refusal reason for a fork author without write access to the base repository. */
+export const PR_AUTHOR_CANNOT_PUSH = "PR author cannot push to the base repository";
+
 export type PermissionApi = {
   getCollaboratorPermission(owner: string, repo: string, username: string): Promise<CollaboratorPermission>;
   /** GitHub only: the permissions an App's installations hold, e.g. `{ contents: "write" }`. */

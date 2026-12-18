@@ -239,6 +239,10 @@ interface FakeState {
   onRepoRead?: () => Promise<void> | void;
   onPrRead?: () => Promise<void> | void;
   onIssueRead?: () => Promise<void> | void;
+  ownerRepoError?: unknown;
+  ownerRepoErrorAtRead?: number;
+  ownerRepoReads: number;
+  commentsError?: unknown;
   pruneComments?: boolean;
 }
 
@@ -246,6 +250,7 @@ function defaultState(nowMs: () => number): FakeState {
   return {
     repoResults: [{ kind: "value", value: publicRepo() }],
     repoReads: 0,
+    ownerRepoReads: 0,
     repoSawUnreadable: false,
     readsAfterUnknown: 0,
     unknownSeen: false,
@@ -279,7 +284,10 @@ function makeGitHubFake(state: FakeState) {
     listCommitStatuses: async () => [{ id: 1, context: "build", status: "success" as const }],
     listCheckRuns: async () => [],
     listActionJobs: async () => [],
-    listIssueComments: async () => state.comments,
+    listIssueComments: async () => {
+      if (state.commentsError !== undefined) throw state.commentsError;
+      return state.comments;
+    },
     listPullReviews: async () => [],
     listPullReviewComments: async () => [],
     listOpenPulls: async () => [],
@@ -292,6 +300,13 @@ function makeGitHubFake(state: FakeState) {
     getCollaboratorPermission: async () => ({ permission: "write", role_name: "write" }),
     getRepo: async (owner: string, repo: string) => {
       if (repo !== REPO) {
+        state.ownerRepoReads++;
+        if (
+          state.ownerRepoError !== undefined &&
+          (state.ownerRepoErrorAtRead === undefined || state.ownerRepoReads >= state.ownerRepoErrorAtRead)
+        ) {
+          throw state.ownerRepoError;
+        }
         return {
           name: repo,
           full_name: `${owner}/${repo}`,
@@ -997,6 +1012,134 @@ export async function followUpDuplicateWakePreservesGeneration(store: ReviewJobS
       if ((after?.payload ? JSON.stringify(after.payload) : "") !== beforePayload) {
         throw new Error("duplicate wake changed payload generation");
       }
+    });
+  });
+}
+
+export async function reviewOwnerRateLimitPreservesUnknownBudget(
+  store: ReviewJobStore,
+  variant: "primary" | "secondary"
+): Promise<void> {
+  await withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" }, async () => {
+    const baseNow = Date.now() + 60_000;
+    const ctx = await makeContext(store, {
+      kind: "review",
+      baseNow,
+      repoResults: [{ kind: "value", value: { private: false, visibility: "bogus" } }],
+    });
+    await withRunDirs(ctx, async (runCtx) => {
+      const first = await runJob(runCtx);
+      if (first.exitCode !== 0) throw new Error(`${variant} first exit ${first.exitCode}: ${first.reason}`);
+      assertWaiting(await store.get(runCtx.jobId), 60_000, baseNow);
+      await advanceToDue(runCtx);
+      const dueNow = runCtx.now.ms;
+      const resetAt = dueNow + 90_000;
+      runCtx.state.repoResults = [{ kind: "value", value: publicRepo() }];
+      runCtx.state.ownerRepoError = variant === "primary" ? primary403(dueNow, resetAt) : secondary429(dueNow, 75);
+      runCtx.state.ownerRepoErrorAtRead = runCtx.state.ownerRepoReads + 3;
+      const due = await runJob(runCtx);
+      if (due.exitCode !== 0) throw new Error(`${variant} due exit ${due.exitCode}: ${due.reason}`);
+      const row = await store.get(runCtx.jobId);
+      if (!row || !isGithubRateLimitWaitMarker(row.error) || !isVisibilityWaitMarker(row.error)) {
+        throw new Error(`${variant} downgraded visibility marker: ${row?.error}`);
+      }
+      if (row.attempt !== 0) throw new Error(`${variant} attempt changed`);
+      if (sessionCount(runCtx) !== 0) throw new Error(`${variant} ran inference`);
+      const wait = (row.leasedUntil ?? 0) - runCtx.now.ms;
+      if (wait < (variant === "primary" ? 88_000 : 73_000)) {
+        throw new Error(`${variant} lost stated wait: ${wait}`);
+      }
+      await advanceToDue(runCtx);
+      runCtx.state.ownerRepoError = undefined;
+      runCtx.state.ownerRepoErrorAtRead = undefined;
+      runCtx.state.repoResults = [{ kind: "throw", error: new Error("network down") }];
+      const next = await runJob(runCtx);
+      if (next.exitCode !== 0) throw new Error(`${variant} next exit ${next.exitCode}: ${next.reason}`);
+      const after = await store.get(runCtx.jobId);
+      if (!after || !String(after.error ?? "").startsWith("visibility-wait:")) {
+        throw new Error(`${variant} expected unknown marker, got ${after?.error}`);
+      }
+      assertWaiting(after, 120_000, runCtx.now.ms);
+      if (sessionCount(runCtx) !== 0) throw new Error(`${variant} ran inference on unknown`);
+    });
+  });
+}
+
+export async function reviewOwnerRateLimitExhaustsVisibly(store: ReviewJobStore): Promise<void> {
+  await withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" }, async () => {
+    const baseNow = Date.now() + 60_000;
+    const ctx = await makeContext(store, {
+      kind: "review",
+      baseNow,
+      repoResults: [{ kind: "value", value: { private: false, visibility: "bogus" } }],
+    });
+    await withRunDirs(ctx, async (runCtx) => {
+      const first = await runJob(runCtx);
+      if (first.exitCode !== 0) throw new Error(`first exit ${first.exitCode}: ${first.reason}`);
+      await advanceToDue(runCtx);
+      runCtx.state.repoResults = [{ kind: "value", value: publicRepo() }];
+      let terminal: ReviewJobRecord | undefined;
+      for (let attempt = 0; attempt < 30; attempt++) {
+        const now = runCtx.now.ms;
+        runCtx.state.ownerRepoError = primary403(now, now + 60_000);
+        runCtx.state.ownerRepoErrorAtRead = runCtx.state.ownerRepoReads + 3;
+        const result = await runJob(runCtx);
+        if (result.exitCode !== 0) throw new Error(`owner limit ${attempt + 1} exit ${result.exitCode}`);
+        const row = await store.get(runCtx.jobId);
+        if (row?.state !== "queued") {
+          terminal = row;
+          break;
+        }
+        if (row.attempt !== 0) throw new Error("attempt changed during owner limit waits");
+        await advanceToDue(runCtx);
+      }
+      if (!terminal) throw new Error("owner rate limit never exhausted");
+      if (terminal.state !== "skipped") throw new Error(`expected skipped exhaustion, got ${terminal.state}`);
+      const reason = terminal.error ?? terminal.resultReason ?? "";
+      if (!reason.includes("unreadable") || !reason.includes("GitHub rate limit wait exhausted")) {
+        throw new Error(`unexpected owner exhaustion reason: ${reason}`);
+      }
+      if (terminal.attempt !== 0) throw new Error("attempt changed on owner exhaustion");
+      if (sessionCount(runCtx) !== 0) throw new Error("inference ran on owner exhaustion");
+    });
+  });
+}
+
+export async function followUpRateLimitAfterVisibilityPreservesUnknownBudget(store: ReviewJobStore): Promise<void> {
+  await withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" }, async () => {
+    const baseNow = Date.now() + 60_000;
+    const ctx = await makeContext(store, {
+      kind: "follow-up",
+      baseNow,
+      repoResults: [{ kind: "throw", error: new Error("network down") }],
+    });
+    await withRunDirs(ctx, async (runCtx) => {
+      const first = await runJob(runCtx);
+      if (first.exitCode !== 0) throw new Error(`first exit ${first.exitCode}: ${first.reason}`);
+      assertWaiting(await store.get(runCtx.jobId), 60_000, baseNow);
+      await advanceToDue(runCtx);
+      const dueNow = runCtx.now.ms;
+      runCtx.state.repoResults = [{ kind: "value", value: publicRepo() }];
+      runCtx.state.commentsError = primary403(dueNow, dueNow + 90_000);
+      const due = await runJob(runCtx);
+      if (due.exitCode !== 0) throw new Error(`due exit ${due.exitCode}: ${due.reason}`);
+      const row = await store.get(runCtx.jobId);
+      if (!row || !isGithubRateLimitWaitMarker(row.error) || !isVisibilityWaitMarker(row.error)) {
+        throw new Error(`follow-up downgraded visibility marker: ${row?.error}`);
+      }
+      if (row.attempt !== 0) throw new Error("follow-up attempt changed");
+      if (sessionCount(runCtx) !== 0) throw new Error("follow-up ran inference");
+      await advanceToDue(runCtx);
+      runCtx.state.commentsError = undefined;
+      runCtx.state.repoResults = [{ kind: "throw", error: new Error("network down") }];
+      const next = await runJob(runCtx);
+      if (next.exitCode !== 0) throw new Error(`next exit ${next.exitCode}: ${next.reason}`);
+      const after = await store.get(runCtx.jobId);
+      if (!after || !String(after.error ?? "").startsWith("visibility-wait:")) {
+        throw new Error(`follow-up expected unknown marker, got ${after?.error}`);
+      }
+      assertWaiting(after, 120_000, runCtx.now.ms);
+      if (sessionCount(runCtx) !== 0) throw new Error("follow-up ran inference on unknown");
     });
   });
 }

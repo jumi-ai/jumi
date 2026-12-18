@@ -212,7 +212,13 @@ export function isGithubRateLimitError(err: unknown): boolean {
 export function githubRateLimitResetAtMs(err: unknown): number | undefined {
   const shaped = err as RateLimitErrorShape;
   const reset = shaped.githubRateLimit?.resetAtMs;
-  return typeof reset === "number" && Number.isFinite(reset) ? reset : undefined;
+  if (typeof reset === "number" && Number.isFinite(reset)) return reset;
+  // A pre-classified wait error carries the reset it already decided on, so
+  // a visibility wait continuing past it keeps the stated retry/reset wait.
+  const direct = (err as { resetAtMs?: unknown } | null)?.resetAtMs;
+  return err instanceof GithubRateLimitWaitError && typeof direct === "number" && Number.isFinite(direct)
+    ? direct
+    : undefined;
 }
 
 /** Retry-after delay (ms) attached to this rate-limit error, if present. */

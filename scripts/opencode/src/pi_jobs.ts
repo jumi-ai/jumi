@@ -13,13 +13,16 @@
  *   `PI_HOP_MAX_ROUTES` and driven by `runPiHop`; a repository may narrow it,
  *   never add to it.
  * - Data scope comes from the forge's repository visibility read at job time:
- *   `private: true`, any visibility other than `public`, or a failed read
- *   means `private`. A private job proceeds only when at least one route in
- *   the chain the hop receives admits the private scope through the existing
- *   handoff check; otherwise it is refused with a clear reason before any
- *   request is sent to the provider, and no legacy runner spawns. Inside the
- *   hop the scope is passed to every handoff check, so a Contributor route
- *   is skipped without a request and the next private-capable route runs.
+ *   `private: true`, any explicit visibility other than `public`, or a failed
+ *   read means `private` (GitHub Pi reviews and ordinary PR follow-ups defer
+ *   unreadable visibility on the same row under the bounded retry budget and
+ *   refuse visibly only on exhaustion). A private job proceeds only when at
+ *   least one route in the chain the hop receives admits the private scope
+ *   through the existing handoff check; otherwise it is refused with a clear
+ *   reason before any request is sent to the provider, and no legacy runner
+ *   spawns. Inside the hop the scope is passed to every handoff check, so a
+ *   Contributor route is skipped without a request and the next
+ *   private-capable route runs.
  * - The Go key arrives fresh via `resolvePiGoApiKey`; the model never holds
  *   the forge token. Session env scrubbing, write scopes, and
  *   `allowedFetchHosts` stay in force.

@@ -1610,6 +1610,20 @@ export async function processWorkerTick(
             return cancelled;
           },
           onRecovery: () => rependWorkerProvenance(store, row.id),
+          onExhausted: async (reason) => {
+            try {
+              await store.saveResult(row.id, leasedBy, { kind: "error", error: reason, harnessMode: "pi" });
+              await store.markPublished(row.id, leasedBy, { state: "skipped", reason });
+              await rememberSitBestEffort(store.sits, row.owner, row.repo, row.issueNumber ?? 0, reason, logger);
+              recordJobCompleted(row.kind, "skipped");
+              logger(`visibility-exhausted ${row.jobKey}: ${reason}`);
+              await abandonWorkerProvenance(store, row.id, "github rate-limit exhausted without push");
+              return true;
+            } catch (exhaustErr) {
+              logger(`worker visibility exhaust failed ${row.jobKey}: ${errorMessage(exhaustErr)}`);
+              return false;
+            }
+          },
         },
         err
       )

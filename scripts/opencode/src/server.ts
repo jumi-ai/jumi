@@ -30,6 +30,7 @@ import {
 import { formatBytes, logDiagnostic, sampleMemory } from "./diagnostics.ts";
 import type { Engine } from "./engine.ts";
 import { thrownRunner } from "./engine.ts";
+import { settleEngineRateLimitGiveUp, settleEngineVisibilityExhausted } from "./engine_rate_limit_settle.ts";
 import { publishedJobResult, publishedState, settleFailedEngineRow } from "./engine_settle.ts";
 import { webhookWakeDeliveryFallback } from "./followup_wake_causes.ts";
 import { createForge, type Forge, type Tracker } from "./forge.ts";
@@ -1872,6 +1873,15 @@ export async function processEngineTick(
               logger,
               extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now()
             ),
+          onExhausted: (reason) =>
+            settleEngineVisibilityExhausted({
+              store,
+              row,
+              leasedBy,
+              logger,
+              reason,
+              harnessMode: config.harnessMode,
+            }),
         },
         err
       ))
@@ -2009,48 +2019,22 @@ export async function processEngineTick(
       // Rate-limit give-up settles best-effort: GitHub writes run while the
       // limit is still active, so they must never fail the settle or cost an
       // attempt. The ledger reason stays the rate-limit reason for requeue.
-      try {
-        await store.saveResult(row.id, leasedBy, {
-          kind: "error",
-          error: decision.reason,
-          harnessMode: config.harnessMode ?? "legacy",
-        });
-      } catch (saveErr) {
-        logger(`engine rate-limit exhaust failed ${row.jobKey}: ${errorMessage(saveErr)}`);
+      const settled = await settleEngineRateLimitGiveUp({
+        store,
+        api,
+        config,
+        row,
+        leasedBy,
+        logger,
+        reason: decision.reason,
+        settleCancel: () => settleEngineRateLimitCancel(store, row, leasedBy, logger, nowMs),
+      });
+      if (!settled) {
         try {
           await store.expireLease(row.id, leasedBy, new Date(nowMs), failedRunnerNameForRetry(config, err));
         } catch (expireErr) {
           logger(`engine expire failed ${row.jobKey}: ${errorMessage(expireErr)}`);
         }
-        return "processed";
-      }
-      if (await settleEngineRateLimitCancel(store, row, leasedBy, logger, nowMs)) return "processed";
-      try {
-        const current = await store.get(row.id);
-        if (current) {
-          try {
-            const published = await publishAndCompleteJob(store, api, config, current, logger);
-            recordJobCompleted(current.kind, publishedJobResult(current, published));
-          } catch (publishErr) {
-            // Best-effort while still rate-limited: settle the ledger
-            // without GitHub so no attempt is used.
-            logger(`engine rate-limit publish best-effort ${row.jobKey}: ${errorMessage(publishErr)}`);
-            try {
-              const after = await store.get(row.id);
-              if (after && after.leasedBy === leasedBy && hasPersistedResult(after)) {
-                await store
-                  .markPublishedWithHandover(row.id, leasedBy, { state: "failed", reason: decision.reason }, "skipped")
-                  .catch(() => undefined);
-                recordJobCompleted(row.kind, "failed");
-              }
-            } catch {
-              // Best-effort: the saved rate-limit reason already settles.
-            }
-          }
-        }
-        logger(`github-rate-limit-exhausted ${row.jobKey}: ${decision.reason}`);
-      } catch (exhaustErr) {
-        logger(`engine rate-limit exhaust failed ${row.jobKey}: ${errorMessage(exhaustErr)}`);
       }
       return "processed";
     }

@@ -15,7 +15,8 @@
  * normal lease recovery without overwriting another owner's result.
  */
 
-import { extractWorkingIssueNumber, isJumiPrIdentity, isWipOrDraft } from "./gitea_issues.ts";
+import { classifyDuePullEligibility } from "./due_pull_eligibility.ts";
+import { isGithubRateLimitError, isGithubRateLimitWaitError } from "./github_rate_limit.ts";
 import {
   decideVisibilityWait,
   formatVisibilityExhaustedReason,
@@ -30,12 +31,11 @@ import {
   readGithubVisibilityScope,
   visibilityFailureFromError,
 } from "./github_visibility.ts";
-import { hasWriteAccessFromPermission } from "./permissions.ts";
 import { buildPiAttemptStamp, type PiAttemptRole, type PiAttemptStamp } from "./pi_attempt.ts";
 import { checkPiHandoff, type PiDataScope, type PiResolvedRoute } from "./pi_profiles.ts";
 import { type PiDeployment, piChainForJob, piEligibleRoutesForJob, piScopeForRepo } from "./pi_runtime.ts";
 import type { Pull, Repo } from "./ports.ts";
-import { type PersistReviewResult, PR_AUTHOR_CANNOT_PUSH } from "./review.ts";
+import type { PersistReviewResult } from "./review.ts";
 import type { ReviewJobRecord, ReviewJobStore } from "./review_jobs.ts";
 import { errorMessage } from "./util/error.ts";
 
@@ -112,22 +112,6 @@ function routeNamesForJob(job: VisibilityJobLike): string[] {
     : piChainForJob(job.deployment, job.repoAllowed);
 }
 
-function isRecordLike(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
-
-function trimmedString(value: unknown): string {
-  return typeof value === "string" ? value.trim() : "";
-}
-
-function sameSha(a: string, b: string): boolean {
-  return a.trim().toLowerCase() === b.trim().toLowerCase();
-}
-
-function missingFailure(causeCode: string, causeLabel: string): GithubVisibilityFailure {
-  return { kind: "unknown", causeCode, causeLabel };
-}
-
 type VisibilityRevalidation =
   | { status: "eligible"; pr: Pull }
   | { status: "cancelled" }
@@ -148,53 +132,12 @@ async function checkVisibilityCancellation(
   }
 }
 
-interface PrDetail {
-  raw: Record<string, unknown>;
-  pr: Pull;
-}
-
-function validatePrDetail(
-  raw: unknown,
-  expectedHeadSha: string
-): { ok: true; detail: PrDetail } | { stale: string } | { wait: GithubVisibilityFailure } {
-  if (!isRecordLike(raw)) return { wait: missingFailure("pr-missing", "PR detail missing") };
-  const state = trimmedString(raw.state);
-  if (!state) return { wait: missingFailure("pr-state-missing", "PR state missing") };
-
-  const mergedAt = raw.merged_at;
-  const mergedAtPresent =
-    (typeof mergedAt === "string" && mergedAt.trim() !== "") ||
-    (typeof mergedAt === "number" && Number.isFinite(mergedAt));
-  if (raw.merged === true || mergedAtPresent) return { stale: "PR is already merged" };
-  if (state.toLowerCase() !== "open") return { stale: `PR is ${state}` };
-  const hasMergedAtNull = Object.hasOwn(raw, "merged_at") && mergedAt === null;
-  if (raw.merged !== false && !hasMergedAtNull) {
-    if (raw.merged !== undefined) {
-      return { wait: missingFailure("pr-merged-malformed", "PR merged state malformed") };
-    }
-    return { wait: missingFailure("pr-merged-missing", "PR merged state missing") };
-  }
-
-  const head = isRecordLike(raw.head) ? raw.head : undefined;
-  if (!head) return { wait: missingFailure("pr-head-missing", "PR head missing") };
-  const liveSha = trimmedString(head.sha);
-  if (!liveSha) return { wait: missingFailure("pr-head-sha-missing", "PR head SHA missing") };
-  const expected = trimmedString(expectedHeadSha);
-  if (!expected) return { wait: missingFailure("stored-head-missing", "stored PR head SHA missing") };
-  if (!sameSha(liveSha, expected)) return { stale: `PR head changed from ${expected} to ${liveSha}` };
-
-  return { ok: true, detail: { raw, pr: raw as unknown as Pull } };
+function classificationWait(failure: GithubVisibilityFailure): VisibilityRevalidation {
+  return { status: "wait", failure };
 }
 
 async function revalidateDueVisibilityReview(opts: {
-  api: {
-    getPR(owner: string, repo: string, prNumber: number): Promise<unknown>;
-    getCollaboratorPermission?(
-      owner: string,
-      repo: string,
-      username: string
-    ): Promise<{ permission: string; role_name?: string } | undefined>;
-  };
+  api: VisibilityJobLike["api"];
   owner: string;
   repo: string;
   prNumber: number;
@@ -203,94 +146,35 @@ async function revalidateDueVisibilityReview(opts: {
 }): Promise<VisibilityRevalidation> {
   const firstCancel = await checkVisibilityCancellation(opts.isCancelRequested);
   if (firstCancel.status === "cancelled") return { status: "cancelled" };
-  if (firstCancel.status === "wait") return { status: "wait", failure: firstCancel.failure };
+  if (firstCancel.status === "wait") return classificationWait(firstCancel.failure);
 
-  let raw: unknown;
+  let result: Awaited<ReturnType<typeof classifyDuePullEligibility>>;
   try {
-    raw = await opts.api.getPR(opts.owner, opts.repo, opts.prNumber);
+    result = await classifyDuePullEligibility({
+      api: opts.api,
+      owner: opts.owner,
+      repo: opts.repo,
+      prNumber: opts.prNumber,
+      headSha: opts.headSha,
+      mode: "review",
+      policy: { botUsername: "" },
+    });
   } catch (err) {
-    return { status: "wait", failure: visibilityFailureFromError(err, "PR detail read failed") };
+    return classificationWait(visibilityFailureFromError(err, "PR revalidation read failed"));
   }
-  const validated = validatePrDetail(raw, opts.headSha);
-  if ("stale" in validated) return { status: "stale", reason: validated.stale };
-  if ("wait" in validated) return { status: "wait", failure: validated.wait };
-  const { raw: detail, pr } = validated.detail;
-
-  // Preserve existing fork review eligibility: a same-repository head needs
-  // no permission lookup; a fork or missing head repo keeps the collaborator
-  // write check, while a failed lookup waits under the visibility bounds.
-  const head = isRecordLike(detail.head) ? detail.head : undefined;
-  const headRepo = head && isRecordLike(head.repo) ? head.repo : undefined;
-  const headRepoName = trimmedString(headRepo?.full_name);
-  const sameRepo = headRepoName.toLowerCase() === `${opts.owner}/${opts.repo}`.toLowerCase();
-  if (!sameRepo) {
-    const user = isRecordLike(detail.user) ? detail.user : undefined;
-    const login = trimmedString(user?.login);
-    const getPermission = opts.api.getCollaboratorPermission;
-    if (typeof getPermission !== "function" || !login) {
-      return { status: "stale", reason: PR_AUTHOR_CANNOT_PUSH };
-    }
-    try {
-      const permission = await getPermission.call(opts.api, opts.owner, opts.repo, login);
-      if (!hasWriteAccessFromPermission(permission)) {
-        return { status: "stale", reason: PR_AUTHOR_CANNOT_PUSH };
-      }
-    } catch (err) {
-      return { status: "wait", failure: visibilityFailureFromError(err, "author permission read failed") };
-    }
+  if (result.status === "retain") {
+    return classificationWait({ kind: "unknown", causeCode: "revalidation", causeLabel: result.reason });
   }
+  if (result.status === "retire") return { status: "stale", reason: result.reason };
 
   const lastCancel = await checkVisibilityCancellation(opts.isCancelRequested);
   if (lastCancel.status === "cancelled") return { status: "cancelled" };
-  if (lastCancel.status === "wait") return { status: "wait", failure: lastCancel.failure };
-  return { status: "eligible", pr };
-}
-
-function labelName(label: unknown): string {
-  if (typeof label === "string") return label;
-  if (isRecordLike(label) && typeof label.name === "string") return label.name;
-  return "";
-}
-
-function labelsHavePickup(labels: readonly unknown[], pickupLabel: string): boolean {
-  const wanted = pickupLabel.trim().toLowerCase() || "jumi";
-  for (const label of labels) {
-    if (labelName(label).trim().toLowerCase() === wanted) return true;
-  }
-  return false;
-}
-
-function workingIssueOf(
-  raw: Record<string, unknown>,
-  rowIssueNumber: number,
-  prNumber: number,
-  botUsername: string
-): { number?: number; jumi: boolean; closingMismatch: boolean } {
-  const pr = raw as unknown as Parameters<typeof isJumiPrIdentity>[0];
-  const jumi = isJumiPrIdentity(pr, botUsername);
-  let extracted: number | undefined;
-  try {
-    extracted = extractWorkingIssueNumber(raw as unknown as Parameters<typeof extractWorkingIssueNumber>[0]);
-  } catch {
-    extracted = undefined;
-  }
-  if (jumi && extracted !== undefined && Number.isFinite(rowIssueNumber) && rowIssueNumber > 0) {
-    if (rowIssueNumber !== prNumber && rowIssueNumber !== extracted) {
-      return { jumi, closingMismatch: true };
-    }
-  }
-  if (extracted !== undefined) return { number: extracted, jumi, closingMismatch: false };
-  if (jumi && Number.isFinite(rowIssueNumber) && rowIssueNumber > 0 && rowIssueNumber !== prNumber) {
-    return { number: rowIssueNumber, jumi, closingMismatch: false };
-  }
-  return { jumi, closingMismatch: false };
+  if (lastCancel.status === "wait") return classificationWait(lastCancel.failure);
+  return { status: "eligible", pr: result.pr as unknown as Pull };
 }
 
 async function revalidateDueVisibilityFollowUp(opts: {
-  api: {
-    getPR(owner: string, repo: string, prNumber: number): Promise<unknown>;
-    getIssue?(owner: string, repo: string, issueNumber: number): Promise<unknown>;
-  };
+  api: VisibilityJobLike["api"];
   owner: string;
   repo: string;
   prNumber: number;
@@ -302,70 +186,35 @@ async function revalidateDueVisibilityFollowUp(opts: {
 }): Promise<VisibilityRevalidation> {
   const firstCancel = await checkVisibilityCancellation(opts.isCancelRequested);
   if (firstCancel.status === "cancelled") return { status: "cancelled" };
-  if (firstCancel.status === "wait") return { status: "wait", failure: firstCancel.failure };
+  if (firstCancel.status === "wait") return classificationWait(firstCancel.failure);
 
-  let raw: unknown;
+  let result: Awaited<ReturnType<typeof classifyDuePullEligibility>>;
   try {
-    raw = await opts.api.getPR(opts.owner, opts.repo, opts.prNumber);
+    result = await classifyDuePullEligibility({
+      api: opts.api,
+      owner: opts.owner,
+      repo: opts.repo,
+      prNumber: opts.prNumber,
+      headSha: opts.headSha,
+      issueNumber: opts.issueNumber,
+      mode: "follow-up",
+      policy: {
+        botUsername: opts.botUsername,
+        ...(opts.pickupLabel !== undefined ? { pickupLabel: opts.pickupLabel } : {}),
+      },
+    });
   } catch (err) {
-    return { status: "wait", failure: visibilityFailureFromError(err, "PR detail read failed") };
+    return classificationWait(visibilityFailureFromError(err, "PR revalidation read failed"));
   }
-  const validated = validatePrDetail(raw, opts.headSha);
-  if ("stale" in validated) return { status: "stale", reason: validated.stale };
-  if ("wait" in validated) return { status: "wait", failure: validated.wait };
-  const { raw: detail, pr } = validated.detail;
-
-  const head = isRecordLike(detail.head) ? detail.head : undefined;
-  const headRepo = head && isRecordLike(head.repo) ? head.repo : undefined;
-  const headRepoName = trimmedString(headRepo?.full_name);
-  if (!headRepoName)
-    return { status: "wait", failure: missingFailure("pr-head-repo-missing", "PR head repository missing") };
-  if (headRepoName.toLowerCase() !== `${opts.owner}/${opts.repo}`.toLowerCase()) {
-    return { status: "stale", reason: "fork pull request" };
+  if (result.status === "retain") {
+    return classificationWait({ kind: "unknown", causeCode: "revalidation", causeLabel: result.reason });
   }
-  if (detail.draft === true) return { status: "stale", reason: "draft or WIP pull request" };
-  if (typeof detail.title === "string" && isWipOrDraft({ title: detail.title, draft: false })) {
-    return { status: "stale", reason: "draft or WIP pull request" };
-  }
-
-  const pickupLabel = (opts.pickupLabel ?? "").trim() || "jumi";
-  const labelsKnown = Array.isArray(detail.labels);
-  let picked = labelsKnown && labelsHavePickup(detail.labels as readonly unknown[], pickupLabel);
-
-  if (!picked) {
-    const working = workingIssueOf(detail, opts.issueNumber ?? 0, opts.prNumber, opts.botUsername);
-    if (working.closingMismatch) return { status: "stale", reason: "closing issue mismatch" };
-    if (working.number !== undefined) {
-      if (typeof opts.api.getIssue !== "function") {
-        return { status: "wait", failure: missingFailure("issue-reader-missing", "issue reader unavailable") };
-      }
-      let rawIssue: unknown;
-      try {
-        rawIssue = await opts.api.getIssue(opts.owner, opts.repo, working.number);
-      } catch (err) {
-        return { status: "wait", failure: visibilityFailureFromError(err, "issue detail read failed") };
-      }
-      if (!isRecordLike(rawIssue))
-        return { status: "wait", failure: missingFailure("issue-missing", "issue detail missing") };
-      const issueState = trimmedString(rawIssue.state);
-      if (!issueState) return { status: "wait", failure: missingFailure("issue-state-missing", "issue state missing") };
-      if (issueState.toLowerCase() !== "open") return { status: "stale", reason: "issue not open" };
-      if (!Array.isArray(rawIssue.labels)) {
-        return { status: "wait", failure: missingFailure("issue-labels-missing", "issue labels missing") };
-      }
-      picked = labelsHavePickup(rawIssue.labels as readonly unknown[], pickupLabel);
-      if (!picked) return { status: "stale", reason: `not labeled ${pickupLabel}` };
-    } else if (!labelsKnown) {
-      return { status: "wait", failure: missingFailure("pr-labels-missing", "PR labels missing") };
-    } else {
-      return { status: "stale", reason: working.jumi ? "working issue missing" : `not labeled ${pickupLabel}` };
-    }
-  }
+  if (result.status === "retire") return { status: "stale", reason: result.reason };
 
   const lastCancel = await checkVisibilityCancellation(opts.isCancelRequested);
   if (lastCancel.status === "cancelled") return { status: "cancelled" };
-  if (lastCancel.status === "wait") return { status: "wait", failure: lastCancel.failure };
-  return { status: "eligible", pr };
+  if (lastCancel.status === "wait") return classificationWait(lastCancel.failure);
+  return { status: "eligible", pr: result.pr as unknown as Pull };
 }
 
 async function deferOrExhaustVisibility(opts: {
@@ -686,6 +535,8 @@ export interface PiVisibilityTickOpts {
   onCancel?: (() => Promise<boolean>) | undefined;
   /** Re-pend worker provenance after a retry/recovery; no-op for engine. */
   onRecovery?: (() => Promise<void> | void) | undefined;
+  /** Settle a visibility exhaustion surfaced as a tick error; false leaves recovery to the lease. */
+  onExhausted?: ((reason: string, nowMs: number) => Promise<boolean>) | undefined;
 }
 
 function visibilityNowMs(deps: PiVisibilityTickOpts): number {
@@ -752,52 +603,102 @@ async function recoverVisibilityLease(
   return "recovered";
 }
 
+type VisibilityWaitRequeue = {
+  backoffMs: number;
+  marker: string;
+  count: number;
+  resetAtMs?: number | undefined;
+  causeCode: string;
+};
+
+async function handleVisibilityWaitRequeue(deps: PiVisibilityTickOpts, wait: VisibilityWaitRequeue): Promise<boolean> {
+  let cancelRequested: boolean;
+  try {
+    cancelRequested = await deps.store.isCancelRequested(deps.row.id);
+  } catch (readErr) {
+    deps.logger(`${deps.role} visibility cancel check failed ${deps.row.jobKey}: ${errorMessage(readErr)}`);
+    const outcome = await recoverVisibilityLease(deps);
+    if (outcome === "recovered" || outcome === "uncertain") await deps.onRecovery?.();
+    return true;
+  }
+  if (cancelRequested) {
+    await recoverVisibilityLease(deps, { forceCancel: true });
+    return true;
+  }
+  let acknowledged = false;
+  let failure = "";
+  try {
+    acknowledged = await deps.store.requeueInfra(
+      deps.row.id,
+      deps.leasedBy,
+      wait.backoffMs,
+      wait.marker,
+      new Date(visibilityNowMs(deps)),
+      null
+    );
+    if (!acknowledged) failure = "refused by ledger";
+  } catch (writeErr) {
+    failure = errorMessage(writeErr);
+  }
+  if (acknowledged) {
+    const resetSuffix = wait.resetAtMs != null ? ` reset=${new Date(wait.resetAtMs).toISOString()}` : "";
+    deps.logger(
+      `visibility-wait ${deps.row.jobKey} backoff=${wait.backoffMs} n=${wait.count} cause=${wait.causeCode}${resetSuffix}`
+    );
+    await deps.onRecovery?.();
+    return true;
+  }
+  deps.logger(`${deps.role} visibility wait requeue failed ${deps.row.jobKey}: ${failure}`);
+  const outcome = await recoverVisibilityLease(deps);
+  if (outcome === "recovered" || outcome === "uncertain") await deps.onRecovery?.();
+  return true;
+}
+
+async function handleVisibilityExhaust(deps: PiVisibilityTickOpts, reason: string, nowMs: number): Promise<boolean> {
+  let cancelRequested: boolean;
+  try {
+    cancelRequested = await deps.store.isCancelRequested(deps.row.id);
+  } catch (readErr) {
+    deps.logger(`${deps.role} visibility cancel check failed ${deps.row.jobKey}: ${errorMessage(readErr)}`);
+    const outcome = await recoverVisibilityLease(deps);
+    if (outcome === "recovered" || outcome === "uncertain") await deps.onRecovery?.();
+    return true;
+  }
+  if (cancelRequested) {
+    await recoverVisibilityLease(deps, { forceCancel: true });
+    return true;
+  }
+  let settled = false;
+  if (deps.onExhausted) {
+    try {
+      settled = await deps.onExhausted(reason, nowMs);
+    } catch (settleErr) {
+      deps.logger(`${deps.role} visibility exhaust settle failed ${deps.row.jobKey}: ${errorMessage(settleErr)}`);
+    }
+  }
+  if (!settled) {
+    const outcome = await recoverVisibilityLease(deps);
+    if (outcome === "recovered" || outcome === "uncertain") await deps.onRecovery?.();
+  }
+  return true;
+}
+
 export async function handlePiVisibilityTickError(deps: PiVisibilityTickOpts, err: unknown): Promise<boolean> {
   if (isPiVisibilityCancelledError(err)) {
     await recoverVisibilityLease(deps, { forceCancel: true });
     return true;
   }
   if (isPiVisibilityWaitError(err)) {
-    let cancelRequested: boolean;
-    try {
-      cancelRequested = await deps.store.isCancelRequested(deps.row.id);
-    } catch (readErr) {
-      deps.logger(`${deps.role} visibility cancel check failed ${deps.row.jobKey}: ${errorMessage(readErr)}`);
-      const outcome = await recoverVisibilityLease(deps);
-      if (outcome === "recovered" || outcome === "uncertain") await deps.onRecovery?.();
-      return true;
-    }
-    if (cancelRequested) {
-      await recoverVisibilityLease(deps, { forceCancel: true });
-      return true;
-    }
-    let acknowledged = false;
-    let failure = "";
-    try {
-      acknowledged = await deps.store.requeueInfra(
-        deps.row.id,
-        deps.leasedBy,
-        err.backoffMs,
-        err.marker,
-        new Date(visibilityNowMs(deps)),
-        null
-      );
-      if (!acknowledged) failure = "refused by ledger";
-    } catch (writeErr) {
-      failure = errorMessage(writeErr);
-    }
-    if (acknowledged) {
-      const resetSuffix = err.resetAtMs != null ? ` reset=${new Date(err.resetAtMs).toISOString()}` : "";
-      deps.logger(
-        `visibility-wait ${deps.row.jobKey} backoff=${err.backoffMs} n=${err.count} cause=${err.causeCode}${resetSuffix}`
-      );
-      await deps.onRecovery?.();
-      return true;
-    }
-    deps.logger(`${deps.role} visibility wait requeue failed ${deps.row.jobKey}: ${failure}`);
-    const outcome = await recoverVisibilityLease(deps);
-    if (outcome === "recovered" || outcome === "uncertain") await deps.onRecovery?.();
-    return true;
+    return await handleVisibilityWaitRequeue(deps, err);
+  }
+  if (isVisibilityWaitMarker(deps.row.error) && (isGithubRateLimitError(err) || isGithubRateLimitWaitError(err))) {
+    const nowMs = visibilityNowMs(deps);
+    const failure = visibilityFailureFromError(err, "GitHub rate limit wait");
+    const decision = decideVisibilityWait(deps.row.error, nowMs, failure);
+    if (decision.action === "requeue") return await handleVisibilityWaitRequeue(deps, decision);
+    const reason = formatVisibilityExhaustedReason(deps.row.owner, deps.row.repo, decision);
+    deps.logger(`${deps.role} visibility exhausted ${deps.row.jobKey}: ${reason}`);
+    return await handleVisibilityExhaust(deps, reason, nowMs);
   }
   if (isPiVisibilitySettleError(err)) {
     deps.logger(`${deps.role} visibility settlement failed ${deps.row.jobKey}: ${errorMessage(err.cause ?? err)}`);
