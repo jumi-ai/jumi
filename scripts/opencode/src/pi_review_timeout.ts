@@ -8,7 +8,13 @@ import {
   buildPiProviderOutcome,
   formatPiAttemptDiag,
   formatPiReviewTimeoutReason,
+  isPiReviewTimeoutReason,
+  PI_HARNESS_AMBIENT_DESTINATION,
+  PI_HARNESS_CODEMODE_ESCAPE,
+  type PiAdapterResult,
   type PiCapturedModelResponse,
+  type PiProviderOutcome,
+  sanitizePiHarnessIncompleteReason,
 } from "./pi_profiles.ts";
 import type { PiReviewAttemptResult, PiToolCallRecord } from "./pi_review.ts";
 
@@ -57,5 +63,78 @@ export function buildPiReviewTimeoutResult(input: {
     provider,
     timedOut: true,
     timeoutMs: input.timeoutMs,
+  };
+}
+
+/** Provider outcome for a guard failure: explicit cancellation stays caller-side; timer expiry is local timer evidence. */
+export function buildPiReviewGuardProviderOutcome(
+  branch: readonly unknown[],
+  lastResponse: PiCapturedModelResponse,
+  cancelled: boolean,
+  timerFired: boolean,
+  timeoutMs: number
+): PiProviderOutcome {
+  return buildPiProviderOutcome(
+    branch,
+    lastResponse,
+    cancelled,
+    timerFired ? { timedOut: true, timeoutMs } : undefined
+  );
+}
+
+type AdapterTelemetry = Pick<PiAdapterResult, "usage" | "allowanceUsd" | "tokenComplete" | "allowanceComplete">;
+
+function isGuardFailure(reason: string | undefined): boolean {
+  return reason === PI_HARNESS_CODEMODE_ESCAPE || reason === PI_HARNESS_AMBIENT_DESTINATION;
+}
+
+function hasTimerEvidence(
+  reason: string | undefined,
+  provider: PiProviderOutcome | null | undefined,
+  timeout: { timedOut?: boolean; timeoutMs?: number } | boolean | undefined
+): boolean {
+  const explicitTimedOut = typeof timeout === "boolean" ? timeout : timeout?.timedOut === true;
+  return explicitTimedOut || provider?.timedOutByTimer === true || isPiReviewTimeoutReason(reason);
+}
+
+/** Terminal timeout adapter result for direct timer evidence; precedence stays with cancellation and guard failures. */
+export function piReviewTimeoutAdapterResult(
+  reason: string | undefined,
+  provider: PiProviderOutcome | null | undefined,
+  timeout: { timedOut?: boolean; timeoutMs?: number } | boolean | undefined,
+  telemetry: AdapterTelemetry
+): PiAdapterResult | undefined {
+  if (reason === "Incomplete review: aborted" || isGuardFailure(reason)) return undefined;
+  if (!hasTimerEvidence(reason, provider, timeout)) return undefined;
+  const limitMs = typeof timeout === "object" && timeout !== null ? timeout.timeoutMs : undefined;
+  const timeoutReason = isPiReviewTimeoutReason(reason)
+    ? reason
+    : formatPiReviewTimeoutReason(limitMs ?? provider?.timeoutLimitMs ?? 0);
+  const extra = provider?.status !== undefined ? { providerStatus: provider.status } : {};
+  return { kind: "provider-failure", message: timeoutReason, retryable: false, ...extra, ...telemetry };
+}
+
+/** Guard failure racing the timer keeps the guard cause over a timer-induced abort outcome. */
+export function piReviewGuardRaceResult(input: {
+  reason: string | undefined;
+  message: string;
+  provider: PiProviderOutcome | null | undefined;
+  timeout: { timedOut?: boolean; timeoutMs?: number } | boolean | undefined;
+  classified: PiAdapterResult;
+  telemetry: AdapterTelemetry;
+}): PiAdapterResult | undefined {
+  const { reason, provider, classified } = input;
+  if (!provider || !isGuardFailure(reason)) return undefined;
+  if (!hasTimerEvidence(reason, provider, input.timeout)) return undefined;
+  if (provider.abortedByCaller === true || classified.kind !== "provider-failure") return undefined;
+  if (provider.stopReason === "error") return undefined;
+  if (provider.status !== undefined && !(provider.status >= 200 && provider.status <= 299)) return undefined;
+  const extra = provider.status !== undefined ? { providerStatus: provider.status } : {};
+  return {
+    kind: "provider-failure",
+    message: sanitizePiHarnessIncompleteReason(reason, input.message),
+    retryable: false,
+    ...extra,
+    ...input.telemetry,
   };
 }

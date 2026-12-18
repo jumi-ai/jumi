@@ -22,7 +22,7 @@ import { processEngineTick } from "../src/server.ts";
 import { makeConfig, makeFile, makeJob, makePR } from "./fixtures.ts";
 import { withEnv } from "./harness/env.ts";
 
-type TimeoutLoopbackKind = "turn" | "blank" | "stall" | "partial" | "reject" | "empty";
+type TimeoutLoopbackKind = "turn" | "blank" | "stall" | "partial" | "reject" | "empty" | "ambient";
 
 /** Deterministic prompt timer: the test fires the scheduled callback instead of real time. */
 function fakePromptTimer() {
@@ -82,6 +82,10 @@ async function timeoutLoopback(kind: TimeoutLoopbackKind, finding = { path: "src
       options?: { signal?: AbortSignal; onResponse?: (response: unknown, m: unknown) => unknown }
     ) {
       calls++;
+      if (kind === "ambient") {
+        // Exercise the ambient-destination guard without real network I/O.
+        void globalThis.fetch("data:text/plain,ambient").catch(() => undefined);
+      }
       const stream = createAssistantMessageEventStream();
       const signal = options?.signal;
       const abort = () => {
@@ -570,6 +574,154 @@ describe("pi review timeout", () => {
       expect(adapted.kind).toBe("provider-failure");
       if (adapted.kind !== "provider-failure") throw new Error("expected provider-failure");
       expect(adapted.message).toBe(guard);
+    }
+  });
+
+  test("guard failure racing the timer keeps the guard cause instead of timeout or cancellation", () => {
+    for (const guard of [PI_HARNESS_CODEMODE_ESCAPE, PI_HARNESS_AMBIENT_DESTINATION]) {
+      const raced = piSessionToAdapterResult("incomplete", guard, "x", {
+        stopReason: "aborted",
+        errorMessage: "Request was aborted",
+        status: 200,
+        timedOutByTimer: true,
+        usage: { inputTokens: 3, outputTokens: 2 },
+      });
+      expect(raced.kind).toBe("provider-failure");
+      if (raced.kind !== "provider-failure") throw new Error("expected provider-failure");
+      expect(raced.message).toBe(guard);
+      expect(raced.retryable).toBe(false);
+      expect(raced.providerStatus).toBe(200);
+      expect(raced.usage).toEqual({ inputTokens: 3, outputTokens: 2 });
+
+      const cancelled = piSessionToAdapterResult(
+        "incomplete",
+        guard,
+        "x",
+        {
+          stopReason: "aborted",
+          errorMessage: "Request was aborted",
+          status: 200,
+          abortedByCaller: true,
+          timedOutByTimer: true,
+        },
+        { timedOut: true, timeoutMs: 30 * 60_000 }
+      );
+      expect(cancelled.kind).toBe("cancelled");
+    }
+  });
+
+  test("guard failures keep non-timeout provider classifications and recovery", () => {
+    for (const guard of [PI_HARNESS_CODEMODE_ESCAPE, PI_HARNESS_AMBIENT_DESTINATION]) {
+      const quota = piSessionToAdapterResult("incomplete", guard, "x", {
+        stopReason: "error",
+        errorMessage: "FreeUsageLimitError: Free usage exceeded",
+        status: 429,
+      });
+      expect(quota.kind).toBe("quota");
+
+      const auth = piSessionToAdapterResult("incomplete", guard, "x", {
+        stopReason: "error",
+        errorMessage: "401 Unauthorized",
+        status: 401,
+      });
+      expect(auth.kind).toBe("auth-expired");
+
+      const bare429 = piSessionToAdapterResult("incomplete", guard, "x", {
+        stopReason: "error",
+        errorMessage: "Rate limit exceeded",
+        status: 429,
+      });
+      expect(bare429.kind).toBe("provider-failure");
+      if (bare429.kind !== "provider-failure") throw new Error("expected provider-failure");
+      expect(bare429.retryable).toBe(true);
+      expect(bare429.providerStatus).toBe(429);
+
+      const retryable5xx = piSessionToAdapterResult("incomplete", guard, "x", {
+        stopReason: "error",
+        errorMessage: "Service unavailable",
+        status: 503,
+      });
+      expect(retryable5xx.kind).toBe("provider-failure");
+      if (retryable5xx.kind !== "provider-failure") throw new Error("expected provider-failure");
+      expect(retryable5xx.retryable).toBe(true);
+      expect(retryable5xx.providerStatus).toBe(503);
+
+      const cancelled = piSessionToAdapterResult("incomplete", guard, "x", {
+        stopReason: "aborted",
+        errorMessage: "Request was aborted",
+        status: 200,
+        abortedByCaller: true,
+      });
+      expect(cancelled.kind).toBe("cancelled");
+
+      // A real provider outcome still classifies from the provider even when
+      // the timer raced the guard check.
+      const quotaRaced = piSessionToAdapterResult("incomplete", guard, "x", {
+        stopReason: "error",
+        errorMessage: "FreeUsageLimitError: Free usage exceeded",
+        status: 429,
+        timedOutByTimer: true,
+      });
+      expect(quotaRaced.kind).toBe("quota");
+
+      const benign = piSessionToAdapterResult("incomplete", guard, "x", {
+        stopReason: "stop",
+        status: 200,
+        errorMessage: "",
+      });
+      expect(benign.kind).toBe("provider-failure");
+      if (benign.kind !== "provider-failure") throw new Error("expected provider-failure");
+      expect(benign.message).toBe(guard);
+      expect(benign.retryable).toBe(false);
+      expect(benign.providerStatus).toBe(200);
+
+      const noSignal = piSessionToAdapterResult("incomplete", guard, "x");
+      expect(noSignal.kind).toBe("provider-failure");
+      if (noSignal.kind !== "provider-failure") throw new Error("expected provider-failure");
+      expect(noSignal.message).toBe(guard);
+      expect(noSignal.retryable).toBe(false);
+    }
+  });
+
+  test("ambient guard failure racing the timer keeps the guard cause and not timeout", async () => {
+    const workdir = await mkdtemp(join(tmpdir(), "jumi-pi-timeout-"));
+    try {
+      const { runtime, model, calls, stalled } = await timeoutLoopback("ambient");
+      const logs: string[] = [];
+      const timer = fakePromptTimer();
+      const pending = runPiReviewAttempt({
+        workdir,
+        prompt: "review",
+        store: changedStore(),
+        modelRuntime: runtime,
+        model,
+        allowedFetchHosts: ["127.0.0.1"],
+        logger: (line) => logs.push(line),
+        routeName: "pi-timeout-route",
+        timeoutMs: 7 * 60_000,
+        promptTimer: timer.timer,
+      });
+      await stalled;
+      timer.fire();
+      const result = await pending;
+      expect(result.status).toBe("incomplete");
+      expect(result.reason).toBe(PI_HARNESS_AMBIENT_DESTINATION);
+      expect(result.timedOut).toBeUndefined();
+      expect(result.provider.timedOutByTimer).toBe(true);
+      expect(result.provider.abortedByCaller).toBeUndefined();
+      expect(result.provider.status).toBe(200);
+      expect(result.provider.usage?.inputTokens).toBe(3);
+      expect(calls()).toBe(1);
+      const adapted = piSessionToAdapterResult(result.status, result.reason, "x", result.provider);
+      expect(adapted.kind).toBe("provider-failure");
+      if (adapted.kind !== "provider-failure") throw new Error("expected provider-failure");
+      expect(adapted.message).toBe(PI_HARNESS_AMBIENT_DESTINATION);
+      expect(adapted.retryable).toBe(false);
+      expect(adapted.providerStatus).toBe(200);
+      expect(adapted.usage).toEqual({ inputTokens: 3, outputTokens: 2, cachedInputTokens: 1, cacheWriteTokens: 0 });
+      expect(result.reason).not.toContain("timed out");
+    } finally {
+      await rm(workdir, { recursive: true, force: true });
     }
   });
 

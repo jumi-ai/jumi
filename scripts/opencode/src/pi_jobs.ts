@@ -69,11 +69,8 @@ import { guardAndPushPiWorkerBranch, settlePiClosedPrCheckoutSkip } from "./pi_p
 import {
   checkPiHandoff,
   classifyPiProviderOutcome,
-  formatPiReviewTimeoutReason,
   isPiBenignNormalStop,
   isPiReviewTimeoutReason,
-  PI_HARNESS_AMBIENT_DESTINATION,
-  PI_HARNESS_CODEMODE_ESCAPE,
   PI_HARNESS_NO_VERDICT,
   type PiAdapterResult,
   type PiProviderOutcome,
@@ -141,6 +138,7 @@ import { handlePiRedCiNoChanges } from "./pi_red_ci.ts";
 import { runPiReviewAttempt } from "./pi_review.ts";
 import { tryPublishPiCarry } from "./pi_review_carry.ts";
 import { loadPiReviewBaseInstructions } from "./pi_review_instructions.ts";
+import { piReviewGuardRaceResult, piReviewTimeoutAdapterResult } from "./pi_review_timeout.ts";
 import { buildPiWorkerPromptWithVerify, invokePiWorkerWithVerify, loadPiVerifyForJob } from "./pi_verify_job.ts";
 import type { PiWorkerIntent } from "./pi_worker.ts";
 import { loadPiWorkerReviewRulesForJob } from "./pi_worker_review_rules.ts";
@@ -309,27 +307,8 @@ export function piSessionToAdapterResult(
   if (provider?.tokenComplete !== undefined) telemetry.tokenComplete = provider.tokenComplete;
   if (provider?.allowanceComplete !== undefined) telemetry.allowanceComplete = provider.allowanceComplete;
   if (status === "incomplete") {
-    // Explicit caller cancellation and guard failures take precedence. Timeout
-    // needs direct local timer evidence, never SDK text or elapsed time alone.
-    const callerCancelled = reason === "Incomplete review: aborted";
-    const guardFailure = reason === PI_HARNESS_CODEMODE_ESCAPE || reason === PI_HARNESS_AMBIENT_DESTINATION;
-    const explicitTimedOut = typeof timeout === "boolean" ? timeout : timeout?.timedOut === true;
-    const timedOut =
-      !callerCancelled &&
-      !guardFailure &&
-      (explicitTimedOut || provider?.timedOutByTimer === true || isPiReviewTimeoutReason(reason));
-    if (timedOut) {
-      const limitMs = typeof timeout === "object" && timeout !== null ? timeout.timeoutMs : undefined;
-      const timeoutReason = isPiReviewTimeoutReason(reason)
-        ? reason
-        : formatPiReviewTimeoutReason(limitMs ?? provider?.timeoutLimitMs ?? 0);
-      const extra = provider?.status !== undefined ? { providerStatus: provider.status } : {};
-      return { kind: "provider-failure", message: timeoutReason, retryable: false, ...extra, ...telemetry };
-    }
-    if (guardFailure && reason) {
-      const extra = provider?.status !== undefined ? { providerStatus: provider.status } : {};
-      return { kind: "provider-failure", message: reason, retryable: false, ...extra, ...telemetry };
-    }
+    const timeoutResult = piReviewTimeoutAdapterResult(reason, provider, timeout, telemetry);
+    if (timeoutResult) return timeoutResult;
   }
   if (status === "complete") {
     if (provider?.stopReason === "error" || provider?.stopReason === "aborted") {
@@ -358,7 +337,8 @@ export function piSessionToAdapterResult(
       provider.tokenComplete !== undefined ||
       provider.allowanceComplete !== undefined)
   ) {
-    return classified;
+    const guardRace = piReviewGuardRaceResult({ reason, message, provider, timeout, classified, telemetry });
+    return guardRace ?? classified;
   }
   // No provider signal (harness-side incomplete: no verdict, ambient
   // destinations, timeout with no turn): keep the terminal failure with a

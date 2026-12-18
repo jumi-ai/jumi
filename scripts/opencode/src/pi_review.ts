@@ -65,6 +65,7 @@ import {
   wrapPiModelRuntimeWithResponseCapture,
 } from "./pi_profiles.ts";
 import {
+  buildPiReviewGuardProviderOutcome,
   buildPiReviewTimeoutResult,
   type PiReviewPromptRun,
   type PiReviewPromptTimer,
@@ -793,7 +794,7 @@ export async function runPiReviewAttempt(opts: PiReviewAttemptOptions): Promise<
       }
       const escapedPath = findCodemodeEscape(codemodeCalls, scratchDir, opts.workdir);
       if (escapedPath) {
-        const provider = buildPiProviderOutcome(branch, getLastResponse(), cancelled || timerFired);
+        const provider = buildPiReviewGuardProviderOutcome(branch, getLastResponse(), cancelled, timerFired, timeoutMs);
         log(
           formatPiAttemptDiag({
             role: "review",
@@ -838,7 +839,7 @@ export async function runPiReviewAttempt(opts: PiReviewAttemptOptions): Promise<
       }
     });
     if (ambient.length > 0) {
-      const provider = buildPiProviderOutcome(branch, getLastResponse(), timerFired);
+      const provider = buildPiReviewGuardProviderOutcome(branch, getLastResponse(), false, timerFired, timeoutMs);
       log(
         formatPiAttemptDiag({
           role: "review",
