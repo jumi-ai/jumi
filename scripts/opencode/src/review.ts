@@ -1633,14 +1633,26 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
   const suggestionCap = policy.suggestionCap;
   const settingsForHold = policy.settingsForHold;
   const holdTrusted = policy.holdTrusted;
-  if (!opts.savedOutcome) {
-    const draftSkipEarly = skipReasonForDraft(pr, isReviewDraftsEnabled(settingsForHold ?? { state: "missing" }));
-    if (draftSkipEarly) {
-      const result: ReviewResult = { status: "skipped", reason: draftSkipEarly };
-      const { state, description } = statusForResult(result);
-      await postReviewStatus(forgeApi, opts.owner, opts.repo, opts.expectedHeadSha, state, description, pr.html_url);
-      return result;
-    }
+  // Draft/WIP backstop runs on every publication path, including saved-
+  // outcome ones: a PR marked draft (or retitled `WIP:`) while the review
+  // was in flight, or between saving the outcome and reclaiming it, must
+  // not gain a verdict. The opt-in flag comes from the policy loaded for
+  // this publication when one was supplied (normal Pi one-shot, which
+  // passes the same policy its saved outcome was derived under); on pure
+  // replay it is the flag saved with the outcome that produced the
+  // verdict, so a later settings change cannot rewrite that decision.
+  // Legacy saved outcomes predate the saved flag: no opt-in is proven, so
+  // they fail closed (drafts skipped) instead of publishing on a draft.
+  const reviewDraftsEnabledForGate =
+    opts.publishPolicy || !opts.savedOutcome
+      ? isReviewDraftsEnabled(settingsForHold ?? { state: "missing" })
+      : (opts.savedOutcome.reviewDraftsEnabled ?? false);
+  const draftSkipEarly = skipReasonForDraft(pr, reviewDraftsEnabledForGate);
+  if (draftSkipEarly) {
+    const result: ReviewResult = { status: "skipped", reason: draftSkipEarly };
+    const { state, description } = statusForResult(result);
+    await postReviewStatus(forgeApi, opts.owner, opts.repo, opts.expectedHeadSha, state, description, pr.html_url);
+    return result;
   }
   const skipReason = skipReasonForPR(pr) ?? skipReasonForHeadChange(pr, opts.expectedHeadSha);
   if (skipReason) {

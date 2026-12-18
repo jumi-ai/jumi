@@ -21,10 +21,15 @@ import {
   effectiveSuggestionCap,
   isMaintainerQuestionsHoldEnabled,
   isOwnerFileUnreadableError,
+  isReviewDraftsEnabled,
   isRiskBlockingEnabled,
   type RepoSettingsLoad,
 } from "./repo_settings.ts";
-import type { EffectiveReviewPolicy, ReviewStatusHoldInput } from "./review_effective.ts";
+import {
+  type EffectiveReviewPolicy,
+  type ReviewStatusHoldInput,
+  suggestionHoldEnabledFor,
+} from "./review_effective.ts";
 import type { SkipLatchStore } from "./skip_latches.ts";
 import { readSuggestionHold } from "./suggestion_hold.ts";
 import { errorMessage } from "./util/error.ts";
@@ -50,6 +55,7 @@ export function effectivePolicyFromPublishPolicy(
     blockingQuestionAuthors: policy.blockingQuestionAuthors,
     risksBlock: isRiskBlockingEnabled(policy.settingsForHold ?? { state: "missing" }),
     maintainerQuestionsHoldEnabled: isMaintainerQuestionsHoldEnabled(policy.settingsForHold),
+    reviewDraftsEnabled: isReviewDraftsEnabled(policy.settingsForHold ?? { state: "missing" }),
     suggestionCap: policy.suggestionCap,
   };
 }
@@ -232,7 +238,19 @@ export async function resolveReviewStatusHold(input: ReviewStatusHoldResolveInpu
     holdForcedByLabel = optIn.forcedByLabel;
   }
   let suggestionHoldLatch: ReviewStatusHoldInput["suggestionHoldLatch"] = input.skipLatches ? "consumed" : "absent";
-  if (input.skipLatches && input.prNumber !== undefined) {
+  // Read the one-hold latch only when the hold can actually apply (the
+  // publisher's predicate, with a placeholder positive count): when opt-in,
+  // settings or follow-up already rule the hold out, the latch cannot
+  // change the final status, so even strict recovery must not withhold
+  // writes on an unreadable latch store.
+  const holdEnabled = suggestionHoldEnabledFor({
+    holdSuggestionCount: 1,
+    settingsForHold,
+    holdOptedIn,
+    holdForcedByLabel,
+    automergeEnabled,
+  });
+  if (holdEnabled && input.skipLatches && input.prNumber !== undefined) {
     const latchKey = { owner: input.owner, repo: input.repo, issueNumber: workingIssue ?? input.prNumber };
     try {
       const hold = await readSuggestionHold(input.skipLatches, latchKey);

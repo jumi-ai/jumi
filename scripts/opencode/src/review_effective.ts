@@ -118,6 +118,14 @@ export interface EffectiveReviewPolicy {
   blockingQuestionAuthors?: readonly string[];
   risksBlock: boolean;
   maintainerQuestionsHoldEnabled: boolean;
+  /**
+   * `review_drafts` opt-in captured with the policy that produced the
+   * verdict. Carried into the saved outcome so replay re-evaluates the
+   * draft/WIP gate against the PR's current draft state under the policy
+   * that produced the verdict, not a later settings change. Absent on
+   * callers that never loaded settings; the publisher then fails closed.
+   */
+  reviewDraftsEnabled?: boolean;
 }
 
 export interface DerivedEffectivePublication {
@@ -380,6 +388,8 @@ export interface PublishedReviewOutcome {
   suggestionHoldPending?: boolean;
   /** True when publishing this outcome posts only the incomplete-no-findings failure status (no verdict). */
   incompleteNoFindings?: boolean;
+  /** `review_drafts` opt-in from the policy that produced this outcome; legacy rows omit it. */
+  reviewDraftsEnabled?: boolean;
 }
 
 function isPublishedReviewOutcome(value: unknown): value is PublishedReviewOutcome {
@@ -396,6 +406,7 @@ function isPublishedReviewOutcome(value: unknown): value is PublishedReviewOutco
   if (rec.postedDescription !== undefined && typeof rec.postedDescription !== "string") return false;
   if (rec.suggestionHoldPending !== undefined && typeof rec.suggestionHoldPending !== "boolean") return false;
   if (rec.incompleteNoFindings !== undefined && typeof rec.incompleteNoFindings !== "boolean") return false;
+  if (rec.reviewDraftsEnabled !== undefined && typeof rec.reviewDraftsEnabled !== "boolean") return false;
   return (
     rec.version === 1 &&
     (rec.state === "success" || rec.state === "failure") &&
@@ -493,6 +504,9 @@ export function derivePublishedReviewOutcome(input: {
       postedState: "failure",
       postedDescription: INCOMPLETE_NO_FINDINGS_REASON,
       incompleteNoFindings: true,
+      ...(input.policy.reviewDraftsEnabled !== undefined
+        ? { reviewDraftsEnabled: input.policy.reviewDraftsEnabled }
+        : {}),
     };
   }
   const derived = deriveEffectivePublication({
@@ -543,5 +557,8 @@ export function derivePublishedReviewOutcome(input: {
     suggestionCap: input.policy.suggestionCap,
     suggestionPosted: assembled.capped.posted,
     suggestionDropped: assembled.capped.dropped,
+    ...(input.policy.reviewDraftsEnabled !== undefined
+      ? { reviewDraftsEnabled: input.policy.reviewDraftsEnabled }
+      : {}),
   };
 }

@@ -10,7 +10,8 @@ import type { Check, Comment, PullFile, PullReview, ReviewApi } from "../src/por
 import { parseRepoSettingsText } from "../src/repo_settings.ts";
 import { derivePublishedReviewOutcome } from "../src/review_effective.ts";
 import { MemoryReviewJobStore } from "../src/review_jobs.ts";
-import { MemorySkipLatchStore } from "../src/skip_latches.ts";
+import { effectivePolicyFromPublishPolicy, resolveReviewStatusHold } from "../src/review_publish_policy.ts";
+import { MemorySkipLatchStore, type SkipLatchStore } from "../src/skip_latches.ts";
 import { readSuggestionHold } from "../src/suggestion_hold.ts";
 import { makeReviewApi } from "./fakes/forge.ts";
 import { makeBranch, makeComment, makeConfig, makeFile, makeJob, makePR, makeUser } from "./fixtures.ts";
@@ -698,6 +699,136 @@ describe("Pi review policy recovery (jumi#1382)", () => {
     if (!parsed.ok) throw new Error(`settings fixture invalid: ${parsed.error}`);
     return { state: "valid" as const, ...parsed.settings };
   }
+
+  test("effective policy and derived outcome carry reviewDraftsEnabled", () => {
+    const policyFor = (yaml?: string) =>
+      effectivePolicyFromPublishPolicy({
+        blockingQuestionAuthors: [],
+        suggestionCap: 5,
+        settingsForHold: yaml !== undefined ? validSettings(yaml) : undefined,
+        holdTrusted: [],
+        defaultBranch: "main",
+      });
+    expect(policyFor("review_drafts: true\n").reviewDraftsEnabled).toBe(true);
+    expect(policyFor("review_drafts: false\n").reviewDraftsEnabled).toBe(false);
+    expect(policyFor(undefined).reviewDraftsEnabled).toBe(false);
+    const base = {
+      blockingQuestionAuthors: [] as string[],
+      risksBlock: true,
+      maintainerQuestionsHoldEnabled: true,
+      suggestionCap: 5,
+    };
+    expect(
+      derivePublishedReviewOutcome({ markdown: ONE_SUGGESTION, policy: { ...base, reviewDraftsEnabled: true } })
+        ?.reviewDraftsEnabled
+    ).toBe(true);
+    expect(
+      derivePublishedReviewOutcome({
+        markdown: FAILURE_NO_FINDINGS,
+        policy: { ...base, reviewDraftsEnabled: false },
+      })?.reviewDraftsEnabled
+    ).toBe(false);
+    expect(
+      derivePublishedReviewOutcome({ markdown: ONE_SUGGESTION, policy: base })?.reviewDraftsEnabled
+    ).toBeUndefined();
+  });
+
+  test("recovery replay of a saved outcome re-applies the draft gate under the saved opt-in", async () => {
+    const markdown = "Looks good\n<!-- jumi-check: success -->";
+    for (const testCase of [
+      { savedDraftsEnabled: false, repoYaml: "review_drafts: true\n", posted: false },
+      { savedDraftsEnabled: true, repoYaml: "review_drafts: false\n", posted: true },
+    ]) {
+      const store = new MemoryReviewJobStore();
+      const outcome = derivePublishedReviewOutcome({
+        markdown,
+        runner: RUNNER,
+        policy: {
+          blockingQuestionAuthors: [],
+          risksBlock: true,
+          maintainerQuestionsHoldEnabled: true,
+          suggestionCap: 5,
+          reviewDraftsEnabled: testCase.savedDraftsEnabled,
+        },
+      });
+      const row = await seedRow(store, markdown, { outcome: outcome ?? undefined });
+      const state = effects();
+      // Live settings say the opposite of the saved flag: replay must honor
+      // the policy that produced the verdict, in both directions.
+      const api = policyForge(state, {
+        prNumber: row.prNumber,
+        repoYaml: testCase.repoYaml,
+        getPR: async () =>
+          makePR({
+            number: row.prNumber,
+            head: makeBranch({ sha: HEAD }),
+            user: makeUser({ login: "alice" }),
+            state: "open",
+            merged: false,
+            draft: true,
+          }),
+      });
+      const result = await publishPiPersistedReview(api, cfg(), row, () => undefined, store);
+      if (testCase.posted) {
+        expect(result).toEqual({ status: "posted" });
+        expect(state.writes.reviews).toBe(1);
+        expect(statusesOf(state)).toEqual([{ state: "success", description: "No blocking issues" }]);
+      } else {
+        expect(result).toEqual({ status: "skipped", reason: "draft or WIP pull request" });
+        expect(state.writes.reviews).toBe(0);
+        expect(state.writes.comments).toBe(0);
+        expect(statusesOf(state)).toEqual([
+          { state: "warning", description: "Jumi review skipped: draft or WIP pull request" },
+        ]);
+      }
+    }
+  });
+
+  test("strict hold resolution reads the suggestion-hold latch only when the hold can apply", async () => {
+    let reads = 0;
+    const throwingLatches: SkipLatchStore = {
+      get: async () => {
+        reads += 1;
+        throw new Error("latch unreadable");
+      },
+      put: async () => undefined,
+      delete: async () => undefined,
+    };
+    const resolve = (yaml: string) =>
+      resolveReviewStatusHold({
+        api: {},
+        owner: OWNER,
+        repo: REPO,
+        prNumber: 7,
+        botUsername: BOT,
+        pr: { labels: [], title: "Add thing", body: "", head: { ref: "feat" } },
+        policy: {
+          blockingQuestionAuthors: [],
+          suggestionCap: 5,
+          settingsForHold: validSettings(yaml),
+          holdTrusted: [],
+          defaultBranch: "main",
+        },
+        automergeEnabled: true,
+        skipLatches: throwingLatches,
+        strictLatch: true,
+      });
+    // Hold ruled out by settings: an unreadable latch cannot change the
+    // outcome, so strict recovery resolves without touching the store.
+    reads = 0;
+    await expect(resolve("automerge: false\n")).resolves.toMatchObject({
+      holdOptedIn: false,
+      suggestionHoldLatch: "consumed",
+    });
+    expect(reads).toBe(0);
+    await expect(resolve("automerge: true\nsuggestions_hold_merge: false\n")).resolves.toMatchObject({
+      suggestionHoldLatch: "consumed",
+    });
+    expect(reads).toBe(0);
+    // Hold actually enabled: the latch is read and strict recovery throws.
+    await expect(resolve("automerge: true\n")).rejects.toThrow("latch unreadable");
+    expect(reads).toBe(1);
+  });
 
   test("final posted status models suggestion holds, skip notes, maintainer hold and incomplete-no-findings", () => {
     const policy = {
