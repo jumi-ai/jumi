@@ -184,6 +184,17 @@ describe("MemoryFollowUpWakeCauseStore", () => {
     expect((await store.get("k", "delivery:newer"))?.state).toBe("pending");
   });
 
+  test("park by delivery leaves other pending causes for the key", async () => {
+    const store = new MemoryFollowUpWakeCauseStore();
+    await store.record(input({ jobKey: "k", delivery: "keep" }));
+    await store.record(input({ jobKey: "k", delivery: "drop" }));
+    expect(await store.parkPendingByDelivery("k", "drop", "coalesced")).toBe(1);
+    expect(await store.parkPendingByDelivery("k", "", "coalesced")).toBe(0);
+    expect((await store.get("k", "delivery:keep"))?.state).toBe("pending");
+    expect((await store.get("k", "delivery:drop"))?.state).toBe("parked");
+    expect((await store.get("k", "delivery:drop"))?.parkReason).toBe("coalesced");
+  });
+
   test("park by issue filters on owner, repo, and issue", async () => {
     const store = new MemoryFollowUpWakeCauseStore();
     await store.record(input({ jobKey: "k1", delivery: "a" }));
