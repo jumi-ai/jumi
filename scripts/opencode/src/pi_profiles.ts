@@ -225,17 +225,26 @@ export function isPiRouteAllowed(name: string, allowlist: readonly string[]): bo
 }
 
 /**
- * Repository narrowing: the effective allowlist is the intersection. A repo
- * list may narrow permissions, never add models or accounts; `undefined`
- * keeps the deployment list.
+ * Repository narrowing: the effective allowlist is the intersection, keeping
+ * deployment order before any writer/reviewer routing. A repo list may narrow
+ * permissions, never add models or accounts; `undefined` keeps the deployment
+ * list, and unknown or legacy-only names grant no route.
  */
 export function narrowPiRoutesWithRepo(
   deploymentAllowlist: readonly string[],
   repoAllowed: readonly string[] | undefined
 ): string[] {
   if (repoAllowed === undefined) return [...deploymentAllowlist];
-  const deployed = new Set(deploymentAllowlist.map((name) => name.trim()).filter(Boolean));
-  return repoAllowed.map((name) => name.trim()).filter((name) => name && deployed.has(name));
+  const allowed = new Set(repoAllowed.map((name) => name.trim()).filter(Boolean));
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of deploymentAllowlist) {
+    const name = raw.trim();
+    if (!name || seen.has(name) || !allowed.has(name)) continue;
+    seen.add(name);
+    out.push(name);
+  }
+  return out;
 }
 
 function throwIfScopeRefused(route: PiResolvedRoute, scope: PiDataScope | undefined): void {
