@@ -25,12 +25,14 @@ import {
   runPublishGitHub,
   shouldSkipImageBuild,
   touchesGitHubWorkflows,
+  verifyPublishedGitHubRelease,
   workflowRebuildsOnTag,
 } from "../src/release.ts";
 import { allocateReleaseVersion, describeCandidateIdentifier, strongestBump } from "../src/release_allocation.ts";
 import type { BindingStep, ShaBindingDeps } from "../src/release_binding.ts";
 import { allocateShaVersion, assertSingleOwner, describeShaBinding } from "../src/release_binding.ts";
 import { ANTIGRAVITY_HOMELAB_CONSTRAINT } from "../src/runners.ts";
+import { fakeBin, withFakeBins } from "./harness/bins.ts";
 
 const repoRoot = join(process.cwd(), "../..");
 
@@ -1378,8 +1380,7 @@ describe("image labels and no double-build", () => {
     expect(reviewer).toContain("ghcr.io/jumi-ai/jumi-reviewer");
     const nightly = await readFile(join(repoRoot, ".github/workflows/jumi-nightly-release.yml"), "utf8");
     expect(nightly).toContain("imagetools create");
-    expect(nightly).toContain("imagetools inspect");
-    expect(nightly).toContain("promote-refs");
+    expect(nightly).toContain("promote-version-refs");
     expect(nightly).toContain("VERSION_TAG");
     expect(nightly).toContain("LATEST_TAG");
     expect(nightly).not.toContain("${pair##*:}");
@@ -1776,6 +1777,419 @@ describe("publishGitHubRelease override", () => {
         expect(calls).toEqual([]);
       }
     });
+  });
+});
+
+describe("gate-verified publish-github", () => {
+  interface FakeRef {
+    sha: string;
+    type: string;
+  }
+
+  function fakeGitHub(seed?: {
+    refs?: Record<string, FakeRef>;
+    tagObjects?: Record<string, string>;
+    releases?: Record<string, { tag_name: string; draft: boolean }>;
+  }) {
+    const refs = new Map(Object.entries(seed?.refs ?? {}));
+    const tagObjects = new Map(Object.entries(seed?.tagObjects ?? {}));
+    const releases = new Map(Object.entries(seed?.releases ?? {}));
+    const calls: { method: string; url: string; body?: unknown }[] = [];
+    let tagSeq = 0;
+    const fetchImpl = async (input: string, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      calls.push({ method, url, body });
+      const refMatch = /\/git\/ref\/tags\/(.+)$/.exec(url);
+      if (refMatch && method === "GET") {
+        const ref = refs.get(decodeURIComponent(refMatch[1]!));
+        return ref
+          ? new Response(JSON.stringify({ object: ref }), { status: 200 })
+          : new Response("Not Found", { status: 404 });
+      }
+      const tagObjMatch = /\/git\/tags\/(.+)$/.exec(url);
+      if (tagObjMatch && method === "GET") {
+        const commit = tagObjects.get(decodeURIComponent(tagObjMatch[1]!));
+        return commit
+          ? new Response(JSON.stringify({ object: { sha: commit, type: "commit" } }), { status: 200 })
+          : new Response("Not Found", { status: 404 });
+      }
+      if (url.endsWith("/git/tags") && method === "POST") {
+        tagSeq += 1;
+        const tagObjectSha = `tagobj-${body.tag}-${tagSeq}`;
+        tagObjects.set(tagObjectSha, body.object);
+        return new Response(JSON.stringify({ sha: tagObjectSha }), { status: 201 });
+      }
+      if (url.endsWith("/git/refs") && method === "POST") {
+        const version = String(body.ref).replace("refs/tags/", "");
+        refs.set(version, { sha: body.sha, type: "tag" });
+        return new Response("{}", { status: 201 });
+      }
+      const releaseMatch = /\/releases\/tags\/(.+)$/.exec(url);
+      if (releaseMatch && method === "GET") {
+        const release = releases.get(decodeURIComponent(releaseMatch[1]!));
+        return release
+          ? new Response(JSON.stringify(release), { status: 200 })
+          : new Response("Not Found", { status: 404 });
+      }
+      if (url.endsWith("/releases") && method === "POST") {
+        releases.set(body.tag_name, { tag_name: body.tag_name, draft: false });
+        return new Response(JSON.stringify({ tag_name: body.tag_name }), { status: 201 });
+      }
+      return new Response("unexpected", { status: 500 });
+    };
+    return { calls, fetchImpl };
+  }
+
+  const revParse = (dir: string, ref: string): string =>
+    spawnSync("git", ["rev-parse", ref], { cwd: dir, encoding: "utf8" }).stdout.trim();
+
+  async function withGateRepo(
+    run: (dir: string, ctx: { baseline: string; target: string; workflowHead: string }) => Promise<void>
+  ): Promise<void> {
+    await withRepo(
+      async (dir) => {
+        await mkdir(join(dir, "deploy"), { recursive: true });
+        await writeFile(join(dir, "deploy/contract.md"), BASE_CONTRACT);
+        git(["add", "deploy/contract.md"], dir);
+        git(["commit", "-m", "baseline"], dir);
+        git(["tag", "-a", "v1.0.0", "-m", "v1.0.0"], dir);
+        await writeFile(join(dir, "fix.txt"), "hotfix\n");
+        git(["add", "fix.txt"], dir);
+        git(["commit", "-m", "code fix"], dir);
+        await mkdir(join(dir, ".github/workflows"), { recursive: true });
+        await writeFile(join(dir, ".github/workflows/ci.yml"), "name: ci\non: push\n");
+        git(["add", ".github/workflows/ci.yml"], dir);
+        git(["commit", "-m", "workflow only"], dir);
+      },
+      async (dir) => {
+        await run(dir, {
+          baseline: revParse(dir, "v1.0.0^{commit}"),
+          target: revParse(dir, "HEAD~1"),
+          workflowHead: revParse(dir, "HEAD"),
+        });
+      }
+    );
+  }
+
+  const gateOpts = (dir: string, sha: string, fetchImpl: (input: string, init?: RequestInit) => Promise<Response>) => ({
+    repoDir: dir,
+    apiUrl: "https://api.github.com",
+    token: "t",
+    owner: "jumi-ai",
+    repo: "jumi",
+    sha,
+    fetchImpl,
+  });
+
+  test("publishes the explicit target below workflow HEAD and readback follows creation", async () => {
+    await withGateRepo(async (dir, { target, workflowHead }) => {
+      const gh = fakeGitHub();
+      const result = await runPublishGitHub({
+        ...gateOpts(dir, target, gh.fetchImpl),
+        expectedVersion: "v1.0.1",
+      });
+      expect(result).toEqual({
+        outcome: "published",
+        sha: target,
+        version: "v1.0.1",
+        tagCreated: true,
+        releaseCreated: true,
+        verified: true,
+      });
+      const tagPost = gh.calls.find((call) => call.method === "POST" && call.url.endsWith("/git/tags"));
+      expect(tagPost?.body).toMatchObject({ tag: "v1.0.1", object: target });
+      expect(tagPost?.body).not.toMatchObject({ object: workflowHead });
+      const created = gh.calls.find((call) => call.method === "POST" && call.url.endsWith("/releases"));
+      expect(created?.body).toMatchObject({ tag_name: "v1.0.1", target_commitish: target });
+      // Explicit publication attempts no unrelated backfill.
+      expect(gh.calls.some((call) => call.url.includes("v1.0.0"))).toBe(false);
+      const createIdx = gh.calls.findIndex((call) => call.method === "POST" && call.url.endsWith("/releases"));
+      const refGetIdxs = gh.calls
+        .map((call, index) => ({ call, index }))
+        .filter(({ call }) => call.method === "GET" && call.url.endsWith("/git/ref/tags/v1.0.1"))
+        .map(({ index }) => index);
+      const releaseGetIdxs = gh.calls
+        .map((call, index) => ({ call, index }))
+        .filter(({ call }) => call.method === "GET" && call.url.endsWith("/releases/tags/v1.0.1"))
+        .map(({ index }) => index);
+      expect(refGetIdxs.length).toBeGreaterThanOrEqual(2);
+      expect(refGetIdxs.at(-1)).toBeGreaterThan(createIdx);
+      expect(releaseGetIdxs.at(-1)).toBeGreaterThan(createIdx);
+    });
+  });
+
+  test("an already-existing matching tag and Release satisfies publication after verification", async () => {
+    await withGateRepo(async (dir, { target }) => {
+      const gh = fakeGitHub({
+        refs: { "v1.0.1": { sha: "tagobj-existing", type: "tag" } },
+        tagObjects: { "tagobj-existing": target },
+        releases: { "v1.0.1": { tag_name: "v1.0.1", draft: false } },
+      });
+      const result = await runPublishGitHub({
+        ...gateOpts(dir, target, gh.fetchImpl),
+        expectedVersion: "v1.0.1",
+      });
+      expect(result).toEqual({
+        outcome: "already-published",
+        sha: target,
+        version: "v1.0.1",
+        tagCreated: false,
+        releaseCreated: false,
+        verified: true,
+      });
+      expect(gh.calls.every((call) => call.method === "GET")).toBe(true);
+    });
+  });
+
+  test("version mismatch for the explicit target fails before any GitHub call", async () => {
+    await withGateRepo(async (dir, { target }) => {
+      const gh = fakeGitHub();
+      await expect(
+        runPublishGitHub({ ...gateOpts(dir, target, gh.fetchImpl), expectedVersion: "v1.0.2" })
+      ).rejects.toThrow(/version mismatch for gate target .*expected v1\.0\.2, release plan binds v1\.0\.1/);
+      expect(gh.calls).toEqual([]);
+    });
+  });
+
+  test("a workflow-touching explicit target fails without the skip/backfill path", async () => {
+    await withGateRepo(async (dir, { workflowHead }) => {
+      const gh = fakeGitHub();
+      await expect(
+        runPublishGitHub({ ...gateOpts(dir, workflowHead, gh.fetchImpl), expectedVersion: "v1.0.1" })
+      ).rejects.toThrow(/refusing gate publication .*workflow-touching or non-releasable/);
+      expect(gh.calls).toEqual([]);
+    });
+  });
+
+  test("a draft Release behind a matching tag fails readback on the no-op publisher return", async () => {
+    await withGateRepo(async (dir, { target }) => {
+      const gh = fakeGitHub({
+        refs: { "v1.0.1": { sha: target, type: "commit" } },
+        releases: { "v1.0.1": { tag_name: "v1.0.1", draft: true } },
+      });
+      await expect(
+        runPublishGitHub({ ...gateOpts(dir, target, gh.fetchImpl), expectedVersion: "v1.0.1" })
+      ).rejects.toThrow(/publication readback mismatch: GitHub Release for v1\.0\.1 is not published/);
+      expect(gh.calls.some((call) => call.method === "POST" && call.url.endsWith("/releases"))).toBe(false);
+    });
+  });
+
+  test("the legacy path without an explicit version still reports a distinct skipped backfill", async () => {
+    await withGateRepo(async (dir, { baseline, workflowHead }) => {
+      const gh = fakeGitHub({
+        refs: { "v1.0.0": { sha: baseline, type: "commit" } },
+        releases: { "v1.0.0": { tag_name: "v1.0.0", draft: false } },
+      });
+      const result = await runPublishGitHub(gateOpts(dir, workflowHead, gh.fetchImpl));
+      expect(result).toEqual({
+        outcome: "skipped",
+        sha: workflowHead,
+        version: "v1.0.0",
+        tagCreated: false,
+        releaseCreated: false,
+        verified: false,
+      });
+      expect(gh.calls.some((call) => call.url.includes("v1.0.1"))).toBe(false);
+    });
+  });
+
+  test("a legacy skip/backfill return does not satisfy readback for the gate target", async () => {
+    await withGateRepo(async (dir, { baseline, target, workflowHead }) => {
+      const gh = fakeGitHub({
+        refs: { "v1.0.0": { sha: baseline, type: "commit" } },
+        releases: { "v1.0.0": { tag_name: "v1.0.0", draft: false } },
+      });
+      const result = await runPublishGitHub(gateOpts(dir, workflowHead, gh.fetchImpl));
+      expect(result.outcome).toBe("skipped");
+      expect(result.version).toBe("v1.0.0");
+      await expect(
+        verifyPublishedGitHubRelease({
+          apiUrl: "https://api.github.com",
+          token: "t",
+          owner: "jumi-ai",
+          repo: "jumi",
+          sha: target,
+          version: "v1.0.1",
+          fetchImpl: gh.fetchImpl,
+        })
+      ).rejects.toThrow(/publication readback failed: GitHub ref tags\/v1\.0\.1 → 404/);
+    });
+  });
+
+  test("explicit publication keeps the authorized override and rejects others before any call", async () => {
+    await withGateRepo(async (dir, { target }) => {
+      const allowed = fakeGitHub();
+      const result = await runPublishGitHub({
+        ...gateOpts(dir, target, allowed.fetchImpl),
+        expectedVersion: "v1.0.1",
+        override: { actor: "kirmanak", reason: "hotfix for the outage" },
+      });
+      expect(result.outcome).toBe("published");
+      const created = allowed.calls.find((call) => call.method === "POST" && call.url.endsWith("/releases"));
+      const notes = String((created?.body as { body?: string } | undefined)?.body ?? "");
+      expect(notes.startsWith("Evals skipped by @kirmanak: hotfix for the outage\n\n## GitOps")).toBe(true);
+
+      const denied = fakeGitHub();
+      await expect(
+        runPublishGitHub({
+          ...gateOpts(dir, target, denied.fetchImpl),
+          expectedVersion: "v1.0.1",
+          override: { actor: "mallory", reason: "hotfix for the outage" },
+        })
+      ).rejects.toThrow(/eval skip/);
+      expect(denied.calls).toEqual([]);
+    });
+  });
+
+  test("CLI flags win over a differing GITHUB_SHA and an unpaired flag fails", async () => {
+    await withGateRepo(async (dir, { target, workflowHead }) => {
+      const script = join(repoRoot, "scripts/opencode/src/release.ts");
+      const env = {
+        ...process.env,
+        GITHUB_TOKEN: "t",
+        GITHUB_REPOSITORY: "jumi-ai/jumi",
+        GITHUB_API_URL: "https://api.github.com",
+        GITHUB_SHA: target,
+      };
+      const refused = spawnSync(
+        "bun",
+        [script, "publish-github", "--target-sha", workflowHead, "--version", "v1.0.1"],
+        { cwd: dir, encoding: "utf8", env }
+      );
+      expect(refused.status).not.toBe(0);
+      expect(`${refused.stdout}\n${refused.stderr}`).toContain("refusing gate publication");
+      const unpaired = spawnSync("bun", [script, "publish-github", "--target-sha", target], {
+        cwd: dir,
+        encoding: "utf8",
+        env: { ...env, GITHUB_SHA: workflowHead },
+      });
+      expect(unpaired.status).not.toBe(0);
+      expect(`${unpaired.stdout}\n${unpaired.stderr}`).toContain(
+        "publish-github --target-sha <sha> and --version <vX.Y.Z> must be passed together"
+      );
+    });
+  });
+
+  test("check-gate-target CLI validates the actual plan before any write", async () => {
+    await withGateRepo(async (dir, { target, workflowHead }) => {
+      const script = join(repoRoot, "scripts/opencode/src/release.ts");
+      const run = (args: string[]) => spawnSync("bun", [script, ...args], { cwd: dir, encoding: "utf8" });
+      const ok = run(["check-gate-target", "--target-sha", target, "--version", "v1.0.1"]);
+      expect(ok.status).toBe(0);
+      expect(String(ok.stdout)).toContain('"version":"v1.0.1"');
+      // A well-formed but wrong version is not the plan's version: rejected
+      // by the actual SHA/version binding, not by syntax alone.
+      const wrong = run(["check-gate-target", "--target-sha", target, "--version", "v1.0.2"]);
+      expect(wrong.status).not.toBe(0);
+      expect(`${wrong.stdout}\n${wrong.stderr}`).toContain("version mismatch for gate target");
+      const workflow = run(["check-gate-target", "--target-sha", workflowHead, "--version", "v1.0.1"]);
+      expect(workflow.status).not.toBe(0);
+      expect(`${workflow.stdout}\n${workflow.stderr}`).toContain("refusing gate publication");
+      const malformed = run(["check-gate-target", "--target-sha", target, "--version", "1.0.1"]);
+      expect(malformed.status).not.toBe(0);
+      expect(`${malformed.stdout}\n${malformed.stderr}`).toContain("is not a vX.Y.Z tag");
+      const unpaired = run(["check-gate-target", "--target-sha", target]);
+      expect(unpaired.status).not.toBe(0);
+      expect(`${unpaired.stdout}\n${unpaired.stderr}`).toContain("are both required");
+    });
+  });
+
+  test("the nightly CLI chain writes no image on a wrong gate version, and both version refs on the right one", async () => {
+    await withGateRepo(async (dir, { target }) => {
+      const body = [
+        `last=""`,
+        `for a in "$@"; do last="$a"; done`,
+        `case "$*" in *" imagetools create "*) exit 0 ;; esac`,
+        `case "$last" in *@*) echo '{"schemaVersion":2,"config":{},"layers":[]}'; exit 0 ;; *jumi-reviewer:v1.0.1) echo 'Head "https://ghcr.io/v2/jumi-ai/jumi-reviewer/manifests/v1.0.1": 404 Not Found' >&2; exit 1 ;; *jumi-worker:v1.0.1) echo 'Head "https://ghcr.io/v2/jumi-ai/jumi-worker/manifests/v1.0.1": 404 Not Found' >&2; exit 1 ;; esac`,
+      ].join("\n");
+      await withFakeBins({ docker: fakeBin("docker", body) }, async (env) => {
+        const releaseScript = join(repoRoot, "scripts/opencode/src/release.ts");
+        const nightlyScript = join(repoRoot, "scripts/opencode/src/nightly_release.ts");
+        const spawnEnv = { ...process.env, ARGS_LOG: env.argsLog };
+        // The workflow's order under `set -e`: the gate-target check runs
+        // first and promotion only runs when it exits 0.
+        const runChain = (version: string): number => {
+          const gate = spawnSync(
+            "bun",
+            [releaseScript, "check-gate-target", "--target-sha", target, "--version", version],
+            { cwd: dir, encoding: "utf8", env: spawnEnv }
+          );
+          if (gate.status !== 0) return gate.status ?? -1;
+          const promote = spawnSync(
+            "bun",
+            [
+              nightlyScript,
+              "promote-version-refs",
+              "--reviewer-image",
+              "ghcr.io/jumi-ai/jumi-reviewer",
+              "--reviewer-digest",
+              `sha256:${"a".repeat(64)}`,
+              "--worker-image",
+              "ghcr.io/jumi-ai/jumi-worker",
+              "--worker-digest",
+              `sha256:${"b".repeat(64)}`,
+              "--version",
+              version,
+            ],
+            { cwd: dir, encoding: "utf8", env: spawnEnv }
+          );
+          return promote.status ?? -1;
+        };
+        expect(runChain("v1.0.2")).not.toBe(0);
+        const logAfterWrong = existsSync(env.argsLog) ? await readFile(env.argsLog, "utf8") : "";
+        expect(logAfterWrong).toBe("");
+        expect(runChain("v1.0.1")).toBe(0);
+        const log = await readFile(env.argsLog, "utf8");
+        expect(log.match(/imagetools create/g) ?? []).toHaveLength(2);
+        expect(log).toContain(
+          `imagetools create --tag ghcr.io/jumi-ai/jumi-reviewer:v1.0.1 ghcr.io/jumi-ai/jumi-reviewer@sha256:${"a".repeat(64)}`
+        );
+        expect(log).toContain(
+          `imagetools create --tag ghcr.io/jumi-ai/jumi-worker:v1.0.1 ghcr.io/jumi-ai/jumi-worker@sha256:${"b".repeat(64)}`
+        );
+      });
+    });
+  });
+
+  test("readback rejects an absent tag, a tag on another SHA, and absent/draft/misnamed Releases", async () => {
+    const base = { apiUrl: "https://api.github.com", token: "t", owner: "jumi-ai", repo: "jumi", version: "v1.0.1" };
+    await expect(
+      verifyPublishedGitHubRelease({ ...base, sha: "abc", fetchImpl: fakeGitHub().fetchImpl })
+    ).rejects.toThrow(/publication readback failed: GitHub ref tags\/v1\.0\.1 → 404/);
+    await expect(
+      verifyPublishedGitHubRelease({
+        ...base,
+        sha: "abc",
+        fetchImpl: fakeGitHub({ refs: { "v1.0.1": { sha: "other", type: "commit" } } }).fetchImpl,
+      })
+    ).rejects.toThrow(/publication readback mismatch: tag v1\.0\.1 resolves to other, expected gate target abc/);
+    await expect(
+      verifyPublishedGitHubRelease({
+        ...base,
+        sha: "abc",
+        fetchImpl: fakeGitHub({ refs: { "v1.0.1": { sha: "abc", type: "commit" } } }).fetchImpl,
+      })
+    ).rejects.toThrow(/publication readback failed: GitHub Release for tag v1\.0\.1 → 404/);
+    await expect(
+      verifyPublishedGitHubRelease({
+        ...base,
+        sha: "abc",
+        fetchImpl: fakeGitHub({
+          refs: { "v1.0.1": { sha: "abc", type: "commit" } },
+          releases: { "v1.0.1": { tag_name: "v9.9.9", draft: false } },
+        }).fetchImpl,
+      })
+    ).rejects.toThrow(/publication readback mismatch: GitHub Release tag_name "v9\.9\.9" != v1\.0\.1/);
+    const annotated = fakeGitHub({
+      refs: { "v1.0.1": { sha: "tagobj1", type: "tag" } },
+      tagObjects: { tagobj1: "abc" },
+      releases: { "v1.0.1": { tag_name: "v1.0.1", draft: false } },
+    });
+    await expect(
+      verifyPublishedGitHubRelease({ ...base, sha: "ABC", fetchImpl: annotated.fetchImpl })
+    ).resolves.toEqual({ version: "v1.0.1", sha: "abc", tagName: "v1.0.1" });
   });
 });
 
