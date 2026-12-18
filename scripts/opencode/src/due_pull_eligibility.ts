@@ -129,23 +129,17 @@ async function classifyFollowUp(
     return { status: "retain", reason: "PR base missing" };
   }
 
-  // Pickup applies through matching PR labels or an open working issue
-  // carrying the configured pickup label; either admits.
-  const labelsKnown = Array.isArray(pr.labels);
-  const labelPickup = labelsKnown ? pickupFromLabels(pr.labels, policy) : "unknown";
-  if (labelPickup === "yes") {
-    return { status: "eligible", pr, ...(issueNumber !== undefined ? { issueNumber } : {}) };
-  }
-  if (labelsKnown && labelPickup === "unknown") return { status: "retain", reason: "PR pickup unreadable" };
-
+  // Identity-dependent pickup precedence mirrors ordinary admission: Jumi
+  // PRs admit only through their open, picked working issue; foreign PRs
+  // admit only through matching PR labels, never a body/branch issue number.
   const isJumi = isJumiPrIdentity(pr as never, policy.botUsername);
-  const workingIssue = extractWorkingIssueNumber(pr as never);
-  if (workingIssue !== undefined) {
-    if (isJumi && !isInScopeJumiPR(pr as never, owner, repo, policy.botUsername)) {
+  if (isJumi) {
+    const workingIssue = extractWorkingIssueNumber(pr as never);
+    if (workingIssue === undefined) return { status: "retire", reason: "working issue missing" };
+    if (!isInScopeJumiPR(pr as never, owner, repo, policy.botUsername)) {
       return { status: "retire", reason: "not an in-scope jumi pull request" };
     }
     if (
-      isJumi &&
       typeof issueNumber === "number" &&
       Number.isFinite(issueNumber) &&
       issueNumber > 0 &&
@@ -174,8 +168,13 @@ async function classifyFollowUp(
     return { status: "eligible", pr, issueNumber: workingIssue };
   }
 
-  if (!labelsKnown) return { status: "retain", reason: "PR labels missing" };
-  return { status: "retire", reason: isJumi ? "working issue missing" : "PR not picked up" };
+  if (!Array.isArray(pr.labels)) return { status: "retain", reason: "PR labels missing" };
+  const picked = pickupFromLabels(pr.labels, policy);
+  if (picked === "unknown") return { status: "retain", reason: "PR pickup unreadable" };
+  if (picked === "yes") {
+    return { status: "eligible", pr, ...(issueNumber !== undefined ? { issueNumber } : {}) };
+  }
+  return { status: "retire", reason: "PR not picked up" };
 }
 
 /**

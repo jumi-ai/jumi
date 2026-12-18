@@ -74,7 +74,15 @@ describe("Pi GitHub visibility retry", () => {
   test("follow-up unknown defers then continues when public", async () => {
     await followUpUnknownDefersAndPublicContinuation(new MemoryReviewJobStore());
   });
-  for (const caseName of ["fork", "head", "closed", "not picked", "issue closed"] as const) {
+  for (const caseName of [
+    "fork",
+    "head",
+    "closed",
+    "not picked",
+    "issue closed",
+    "jumi label closed issue",
+    "foreign body issue",
+  ] as const) {
     test(`follow-up revalidation settles ineligible (${caseName})`, async () => {
       await followUpRevalidationRequiresPickupAndSameRepo(new MemoryReviewJobStore(), caseName);
     });

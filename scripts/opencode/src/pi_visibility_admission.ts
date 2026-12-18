@@ -106,6 +106,12 @@ function routeNamesForJob(job: VisibilityJobLike): string[] {
     : piChainForJob(job.deployment, job.repoAllowed);
 }
 
+/** GitHub visibility deferral applies to reviews and follow-ups that carry a PR. */
+function visibilityGateApplies(job: VisibilityJobLike, role: PiAttemptRole): boolean {
+  if (job.forgeKind !== "github" || job.deferGithubVisibility === false) return false;
+  return role === "review" || (role === "follow-up" && typeof job.prNumber === "number");
+}
+
 type VisibilityRevalidation =
   | { status: "eligible"; pr: Pull }
   | { status: "cancelled" }
@@ -299,8 +305,7 @@ export async function prepareReviewPrVisibility(
   persist: (result: PersistReviewResult) => Promise<void>
 ): Promise<VisibilityEarlyOutcome> {
   const log = logOf(job.logger);
-  const applies = job.forgeKind === "github" && job.deferGithubVisibility !== false;
-  if (!applies || !isVisibilityWaitMarker(job.prevError)) {
+  if (!visibilityGateApplies(job, "review") || !isVisibilityWaitMarker(job.prevError)) {
     return { status: "continue", pr: await job.api.getPR(job.owner, job.repo, job.prNumber as number) };
   }
   const names = routeNamesForJob(job);
@@ -333,8 +338,7 @@ export async function prepareFollowUpPrVisibility(
   role: PiAttemptRole
 ): Promise<VisibilityPrEarlyOutcome> {
   const log = logOf(job.logger);
-  const applies = role === "follow-up" && job.forgeKind === "github" && typeof job.prNumber === "number";
-  if (!applies || !isVisibilityWaitMarker(job.prevError)) return { status: "continue" };
+  if (!visibilityGateApplies(job, role) || !isVisibilityWaitMarker(job.prevError)) return { status: "continue" };
   const revalidation = await revalidateDueVisibility({
     api: job.api,
     owner: job.owner,
@@ -375,13 +379,9 @@ export async function gatePiVisibility(
   persist: (result: PersistReviewResult) => Promise<void>
 ): Promise<{ status: "continue"; scope: PiDataScope } | { status: "skipped"; reason: string }> {
   const log = logOf(job.logger);
-  const applies =
-    job.forgeKind === "github" &&
-    job.deferGithubVisibility !== false &&
-    (role === "review" || (role === "follow-up" && typeof job.prNumber === "number"));
   let scope: PiDataScope;
   let visibilityFailed = false;
-  if (applies) {
+  if (visibilityGateApplies(job, role)) {
     const gate = await admitGithubVisibilityScope({
       api: job.api,
       owner: job.owner,

@@ -790,7 +790,14 @@ export async function followUpUnknownDefersAndPublicContinuation(store: ReviewJo
 
 export async function followUpRevalidationRequiresPickupAndSameRepo(
   store: ReviewJobStore,
-  caseName: "fork" | "head" | "closed" | "not picked" | "issue closed"
+  caseName:
+    | "fork"
+    | "head"
+    | "closed"
+    | "not picked"
+    | "issue closed"
+    | "jumi label closed issue"
+    | "foreign body issue"
 ): Promise<void> {
   await withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" }, async () => {
     const item =
@@ -802,7 +809,18 @@ export async function followUpRevalidationRequiresPickupAndSameRepo(
             ? { pr: openPr({ state: "closed" }) }
             : caseName === "not picked"
               ? { pr: openPr({ labels: [] }), issue: { state: "open", labels: [] as Array<{ name: string }> } }
-              : { pr: openPr({ labels: [] }), issue: { state: "closed", labels: [{ name: "jumi" }] } };
+              : caseName === "jumi label closed issue"
+                ? { pr: openPr(), issue: { state: "closed", labels: [{ name: "jumi" }] } }
+                : caseName === "foreign body issue"
+                  ? {
+                      pr: openPr({
+                        labels: [],
+                        user: { login: "alice" },
+                        head: { ...openPr().head, ref: "feature" },
+                      }),
+                      issue: { state: "open", labels: [{ name: "jumi" }] },
+                    }
+                  : { pr: openPr({ labels: [] }), issue: { state: "closed", labels: [{ name: "jumi" }] } };
     const baseNow = Date.now() + 60_000;
     const ctx = await makeContext(store, {
       kind: "follow-up",
