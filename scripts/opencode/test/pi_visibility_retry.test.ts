@@ -20,6 +20,7 @@ import {
   reviewRateLimitsExhaustAt24,
   reviewStaleAndClosedSettleWithoutInference,
   reviewUnknownDefersThenPublicContinuation,
+  visibilityExhaustPreservesPersistedReviewResult,
 } from "./harness/pi_visibility_retry.ts";
 
 describe("Pi GitHub visibility retry", () => {
@@ -89,5 +90,8 @@ describe("Pi GitHub visibility retry", () => {
   });
   test("duplicate follow-up wake keeps the wait and generation", async () => {
     await followUpDuplicateWakePreservesGeneration(new MemoryReviewJobStore());
+  });
+  test("visibility exhaust on a publish rate limit preserves the persisted review result", async () => {
+    await visibilityExhaustPreservesPersistedReviewResult(new MemoryReviewJobStore());
   });
 });

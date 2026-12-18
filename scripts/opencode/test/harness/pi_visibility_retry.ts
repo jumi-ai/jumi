@@ -243,6 +243,7 @@ interface FakeState {
   ownerRepoErrorAtRead?: number;
   ownerRepoReads: number;
   commentsError?: unknown;
+  createCommitStatusError?: unknown;
   pruneComments?: boolean;
 }
 
@@ -341,6 +342,7 @@ function makeGitHubFake(state: FakeState) {
       return state.pr as never;
     },
     createCommitStatus: async (_o: string, _r: string, _sha: string, payload: CheckPayload) => {
+      if (state.createCommitStatusError !== undefined) throw state.createCommitStatusError;
       state.statuses.push({ state: payload.state, description: payload.description });
       return payload;
     },
@@ -641,6 +643,51 @@ export async function reviewPrimaryAndSecondaryLimitsUseRateLimitWait(
       const after = await store.get(runCtx.jobId);
       if (after?.state !== "succeeded") throw new Error(`${variant} due did not continue: ${after?.state}`);
       if (sessionCount(runCtx) !== 1) throw new Error(`${variant} expected one continuation`);
+    });
+  });
+}
+
+export async function visibilityExhaustPreservesPersistedReviewResult(store: ReviewJobStore): Promise<void> {
+  await withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" }, async () => {
+    const baseNow = Date.now() + 60_000;
+    const ctx = await makeContext(store, {
+      kind: "review",
+      baseNow,
+      repoResults: [{ kind: "throw", error: primary403(baseNow, baseNow + 120_000) }],
+    });
+    await withRunDirs(ctx, async (runCtx) => {
+      for (let attempt = 0; attempt < 23; attempt++) {
+        runCtx.state.repoResults = [{ kind: "throw", error: primary403(runCtx.now.ms, runCtx.now.ms + 120_000) }];
+        const result = await runJob(runCtx);
+        if (result.exitCode !== 0) throw new Error(`wait ${attempt + 1} exit ${result.exitCode}: ${result.reason}`);
+        const row = await store.get(runCtx.jobId);
+        if (row?.state !== "queued" || !isGithubRateLimitWaitMarker(row.error)) {
+          throw new Error(`wait ${attempt + 1} did not use the rate-limit marker: ${row?.state} ${row?.error ?? ""}`);
+        }
+        if (row.attempt !== 0) throw new Error("attempt changed during visibility rate-limit waits");
+        await advanceToDue(runCtx);
+      }
+      runCtx.state.repoResults = [{ kind: "value", value: publicRepo() }];
+      runCtx.state.createCommitStatusError = primary403(runCtx.now.ms, runCtx.now.ms + 60_000);
+      const due = await runJob(runCtx);
+      if (due.exitCode !== 0) throw new Error(`publish-limit exit ${due.exitCode}: ${due.reason}`);
+      const row = await store.get(runCtx.jobId);
+      if (!row) throw new Error("row missing after persisted-result visibility limit");
+      if (row.resultMarkdown == null || row.resultMarkdown.trim() === "") {
+        throw new Error(`persisted review result was overwritten: markdown=${row.resultMarkdown} error=${row.error}`);
+      }
+      if (row.error != null) throw new Error(`persisted result row kept an error: ${row.error}`);
+      if (row.state !== "leased") throw new Error(`expected lease recovery, got ${row.state}`);
+      if (row.leasedBy != null) throw new Error("expired lease kept its owner");
+      if (row.leasedUntil == null || row.leasedUntil >= runCtx.now.ms) {
+        throw new Error("persisted result lease was not expired for normal reclaim");
+      }
+      if (row.attempt !== 0) throw new Error(`attempt changed on publish limit: ${row.attempt}`);
+      if (sessionCount(runCtx) !== 1) throw new Error(`expected one inference, got ${sessionCount(runCtx)}`);
+      const reclaimed = await store.reclaimExpired(1, new Date(runCtx.now.ms + 1_000), 1_000, ["review"] as never);
+      if (!reclaimed.publish.some((item) => item.id === runCtx.jobId)) {
+        throw new Error("normal reclaim did not select the persisted review for publication");
+      }
     });
   });
 }

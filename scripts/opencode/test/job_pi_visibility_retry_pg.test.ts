@@ -13,6 +13,7 @@ import {
   reviewPlain403IsUnknownNotRateLimit,
   reviewPrimaryAndSecondaryLimitsUseRateLimitWait,
   reviewUnknownDefersThenPublicContinuation,
+  visibilityExhaustPreservesPersistedReviewResult,
 } from "./harness/pi_visibility_retry.ts";
 import { describePg, openTestSqlClient, pgDatabaseUrl } from "./pg.ts";
 
@@ -82,5 +83,9 @@ describePg("github pi visibility waits against real postgres", () => {
 
   test("ambiguous settlement recovers without overwriting", async () => {
     await ambiguousSettlementRecoversWithoutOverwrite(store);
+  });
+
+  test("visibility exhaust preserves the persisted review result", async () => {
+    await visibilityExhaustPreservesPersistedReviewResult(store);
   });
 });

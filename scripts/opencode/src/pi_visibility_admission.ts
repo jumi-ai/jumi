@@ -15,7 +15,7 @@
  * normal lease recovery without overwriting another owner's result.
  */
 
-import { classifyDuePullEligibility } from "./due_pull_eligibility.ts";
+import { classifyDuePullEligibility, type DuePullPolicy } from "./due_pull_eligibility.ts";
 import { isGithubRateLimitError, isGithubRateLimitWaitError } from "./github_rate_limit.ts";
 import {
   decideVisibilityWait,
@@ -36,7 +36,7 @@ import { checkPiHandoff, type PiDataScope, type PiResolvedRoute } from "./pi_pro
 import { type PiDeployment, piChainForJob, piEligibleRoutesForJob, piScopeForRepo } from "./pi_runtime.ts";
 import type { Pull, Repo } from "./ports.ts";
 import type { PersistReviewResult } from "./review.ts";
-import type { ReviewJobRecord, ReviewJobStore } from "./review_jobs.ts";
+import { hasPersistedResult, type ReviewJobRecord, type ReviewJobStore } from "./review_jobs.ts";
 import { errorMessage } from "./util/error.ts";
 
 /** True when at least one route in the hop chain admits the private scope. */
@@ -136,52 +136,15 @@ function classificationWait(failure: GithubVisibilityFailure): VisibilityRevalid
   return { status: "wait", failure };
 }
 
-async function revalidateDueVisibilityReview(opts: {
+async function revalidateDueVisibility(opts: {
   api: VisibilityJobLike["api"];
   owner: string;
   repo: string;
   prNumber: number;
   headSha: string;
-  isCancelRequested?: (() => Promise<boolean>) | undefined;
-}): Promise<VisibilityRevalidation> {
-  const firstCancel = await checkVisibilityCancellation(opts.isCancelRequested);
-  if (firstCancel.status === "cancelled") return { status: "cancelled" };
-  if (firstCancel.status === "wait") return classificationWait(firstCancel.failure);
-
-  let result: Awaited<ReturnType<typeof classifyDuePullEligibility>>;
-  try {
-    result = await classifyDuePullEligibility({
-      api: opts.api,
-      owner: opts.owner,
-      repo: opts.repo,
-      prNumber: opts.prNumber,
-      headSha: opts.headSha,
-      mode: "review",
-      policy: { botUsername: "" },
-    });
-  } catch (err) {
-    return classificationWait(visibilityFailureFromError(err, "PR revalidation read failed"));
-  }
-  if (result.status === "retain") {
-    return classificationWait({ kind: "unknown", causeCode: "revalidation", causeLabel: result.reason });
-  }
-  if (result.status === "retire") return { status: "stale", reason: result.reason };
-
-  const lastCancel = await checkVisibilityCancellation(opts.isCancelRequested);
-  if (lastCancel.status === "cancelled") return { status: "cancelled" };
-  if (lastCancel.status === "wait") return classificationWait(lastCancel.failure);
-  return { status: "eligible", pr: result.pr as unknown as Pull };
-}
-
-async function revalidateDueVisibilityFollowUp(opts: {
-  api: VisibilityJobLike["api"];
-  owner: string;
-  repo: string;
-  prNumber: number;
-  headSha: string;
+  mode: "review" | "follow-up";
+  policy: DuePullPolicy;
   issueNumber?: number | undefined;
-  botUsername: string;
-  pickupLabel?: string | undefined;
   isCancelRequested?: (() => Promise<boolean>) | undefined;
 }): Promise<VisibilityRevalidation> {
   const firstCancel = await checkVisibilityCancellation(opts.isCancelRequested);
@@ -196,12 +159,9 @@ async function revalidateDueVisibilityFollowUp(opts: {
       repo: opts.repo,
       prNumber: opts.prNumber,
       headSha: opts.headSha,
-      issueNumber: opts.issueNumber,
-      mode: "follow-up",
-      policy: {
-        botUsername: opts.botUsername,
-        ...(opts.pickupLabel !== undefined ? { pickupLabel: opts.pickupLabel } : {}),
-      },
+      ...(opts.issueNumber !== undefined ? { issueNumber: opts.issueNumber } : {}),
+      mode: opts.mode,
+      policy: opts.policy,
     });
   } catch (err) {
     return classificationWait(visibilityFailureFromError(err, "PR revalidation read failed"));
@@ -350,12 +310,14 @@ export async function prepareReviewPrVisibility(
     return { status: "continue", pr: await job.api.getPR(job.owner, job.repo, job.prNumber as number) };
   }
   const names = routeNamesForJob(job);
-  const revalidation = await revalidateDueVisibilityReview({
+  const revalidation = await revalidateDueVisibility({
     api: job.api,
     owner: job.owner,
     repo: job.repo,
     prNumber: job.prNumber as number,
     headSha: job.headSha ?? "",
+    mode: "review",
+    policy: { botUsername: "" },
     isCancelRequested: job.isCancelRequested,
   });
   return settleDueRevalidation(revalidation, {
@@ -379,15 +341,18 @@ export async function prepareFollowUpPrVisibility(
   const log = logOf(job.logger);
   const applies = role === "follow-up" && job.forgeKind === "github" && typeof job.prNumber === "number";
   if (!applies || !isVisibilityWaitMarker(job.prevError)) return { status: "continue" };
-  const revalidation = await revalidateDueVisibilityFollowUp({
+  const revalidation = await revalidateDueVisibility({
     api: job.api,
     owner: job.owner,
     repo: job.repo,
     prNumber: job.prNumber as number,
     headSha: job.headSha ?? "",
     issueNumber: job.issueNumber,
-    botUsername: job.config?.botUsername ?? "",
-    pickupLabel: job.pickupLabel,
+    mode: "follow-up",
+    policy: {
+      botUsername: job.config?.botUsername ?? "",
+      ...(job.pickupLabel !== undefined ? { pickupLabel: job.pickupLabel } : {}),
+    },
     isCancelRequested: job.isCancelRequested,
   });
   const outcome = await settleDueRevalidation(revalidation, {
@@ -683,6 +648,27 @@ async function handleVisibilityExhaust(deps: PiVisibilityTickOpts, reason: strin
   return true;
 }
 
+async function stopForPersistedVisibilityResult(deps: PiVisibilityTickOpts): Promise<boolean> {
+  let current: ReviewJobRecord | undefined;
+  try {
+    current = await deps.store.get(deps.row.id);
+  } catch (err) {
+    deps.logger(`${deps.role} visibility ownership reread failed ${deps.row.jobKey}: ${errorMessage(err)}`);
+    const outcome = await recoverVisibilityLease(deps);
+    if (outcome === "recovered" || outcome === "uncertain") await deps.onRecovery?.();
+    return true;
+  }
+  if (!current || current.state !== "leased" || current.leasedBy !== deps.leasedBy) {
+    deps.logger(`${deps.role} visibility exhaust stopped ${deps.row.jobKey}: lease not owned`);
+    return true;
+  }
+  if (!hasPersistedResult(current)) return false;
+  deps.logger(`${deps.role} visibility exhaust kept persisted result ${deps.row.jobKey}`);
+  const outcome = await recoverVisibilityLease(deps);
+  if (outcome === "recovered" || outcome === "uncertain") await deps.onRecovery?.();
+  return true;
+}
+
 export async function handlePiVisibilityTickError(deps: PiVisibilityTickOpts, err: unknown): Promise<boolean> {
   if (isPiVisibilityCancelledError(err)) {
     await recoverVisibilityLease(deps, { forceCancel: true });
@@ -698,6 +684,7 @@ export async function handlePiVisibilityTickError(deps: PiVisibilityTickOpts, er
     if (decision.action === "requeue") return await handleVisibilityWaitRequeue(deps, decision);
     const reason = formatVisibilityExhaustedReason(deps.row.owner, deps.row.repo, decision);
     deps.logger(`${deps.role} visibility exhausted ${deps.row.jobKey}: ${reason}`);
+    if (await stopForPersistedVisibilityResult(deps)) return true;
     return await handleVisibilityExhaust(deps, reason, nowMs);
   }
   if (isPiVisibilitySettleError(err)) {
