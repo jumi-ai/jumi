@@ -267,6 +267,41 @@ describePg("ci-wait pending recovery against real postgres and dispatcher", () =
     expect(listed[0]).toMatchObject({ id: seeded.id, error: marker, leasedUntil: originalFallback });
   }, 30000);
 
+  test("pending wait parks a dispatchable queued row with null error on postgres", async () => {
+    const now = Date.now();
+    const job = makeJob({
+      headSha: HEAD,
+      prNumber: 7,
+      delivery: "dispatchable",
+      prUpdatedAt: new Date(now).toISOString(),
+    });
+    expect(await store.enqueue(job)).toEqual({ key: `kirmanak/demo#7:${HEAD}`, queued: true });
+    const row = (await store.listRowsForNumber("kirmanak", "demo", 7, 10))[0]!;
+    expect(row.state).toBe("queued");
+    expect(row.error).toBeNull();
+    expect(row.leasedUntil).toBeNull();
+
+    const waitMarker = encodeCiPendingWait(now);
+    const waitUntilMs = now + DAY;
+    const refresh = await store.enqueue(
+      makeJob({
+        headSha: HEAD,
+        prNumber: 7,
+        delivery: "dispatchable-pending",
+        prUpdatedAt: new Date(now + 30_000).toISOString(),
+      }),
+      { waitUntilMs, waitMarker, nowMs: now }
+    );
+    expect(refresh.queued).toBe(false);
+    expect(await rawReviewRow(row.id)).toEqual({
+      id: row.id,
+      state: "queued",
+      error: waitMarker,
+      leasedUntil: waitUntilMs,
+    });
+    expect(await reviewJobCount()).toBe(1);
+  }, 30000);
+
   test("compare-and-swap SQL updates reschedule, absent, conflict and settle on review_jobs", async () => {
     const now = Date.now();
     const seeded = await seedPending(now);
