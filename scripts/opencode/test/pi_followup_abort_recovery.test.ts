@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { attachGithubRateLimitInfo, githubRateLimitInfoFromParts } from "../src/github_rate_limit.ts";
+import { processDuePendingEffects, recordTransition, retireRecoveryRecord } from "../src/pi_followup_abort_effects.ts";
 import {
   type AbortRetryCandidateFilter,
   type AbortRetryGate,
@@ -26,11 +27,15 @@ import {
   piFollowupAbortDeferDelayMs,
 } from "../src/pi_followup_abort_schedule.ts";
 import {
+  claimPiFollowupAbortRecovery,
+  listDuePiFollowupAbortPendingTransitions,
   listPiFollowupAbortRecoveries,
   PI_FOLLOWUP_ABORT_RECOVERY_SCHEMA_SQL,
   PI_FOLLOWUP_ABORT_RECOVERY_TABLE,
   type PiFollowupAbortRecovery,
+  readPiFollowupAbortPendingTransition,
   readPiFollowupAbortRecovery,
+  writePiFollowupAbortRecovery,
 } from "../src/pi_followup_abort_store.ts";
 import { MemoryReviewJobStore, type ReviewJobRecord } from "../src/review_jobs.ts";
 import type { IssueJob } from "../src/types.ts";
@@ -355,10 +360,10 @@ describe("aborted follow-up recovery persistence and pacing", () => {
     const result = await tick(store, api.api, NOW);
     expect(result.scanned).toBe(1);
     expect(result.queued).toBe(1);
-    expect(api.calls.getPR).toBe(2); // gate check + pre-start revalidation
+    expect(api.calls.getPR).toBe(1);
     const again = await tick(store, api.api, NOW + 59_000);
     expect(again.scanned).toBe(0);
-    expect(api.calls.getPR).toBe(2);
+    expect(api.calls.getPR).toBe(1);
   });
 
   test("403/429 honors the stated reset and stops the pass", async () => {
@@ -570,7 +575,7 @@ describe("aborted follow-up recovery persistence and pacing", () => {
       ...base.api,
       getPR: async () => {
         prReads += 1;
-        if (prReads === 2) seed(preStartStore, failedRow({ id: 101, delivery: "workflow-2" }));
+        if (prReads === 1) seed(preStartStore, failedRow({ id: 101, delivery: "workflow-2" }));
         return openPr();
       },
     };
@@ -604,15 +609,15 @@ describe("aborted follow-up recovery persistence and pacing", () => {
     (flaky as unknown as Record<string, unknown>).wakeCauses = store.wakeCauses;
     const first = await tick(flaky, redForge.api, NOW);
     expect(first.deferred).toBe(1);
-    expect(redForge.calls.getPR).toBe(2);
+    expect(redForge.calls.getPR).toBe(1);
     expect((await readPiFollowupAbortRecovery(store, 100))?.state).toBe("starting");
     const early = await tick(flaky, redForge.api, NOW + MINUTE - 1);
     expect(early.scanned).toBe(0);
-    expect(redForge.calls.getPR).toBe(2);
+    expect(redForge.calls.getPR).toBe(1);
     failEnqueue = false;
     const retried = await tick(flaky, redForge.api, NOW + MINUTE);
     expect(retried.queued).toBe(1);
-    expect(redForge.calls.getPR).toBe(3);
+    expect(redForge.calls.getPR).toBe(2);
     expect(await store.listInflight(10)).toHaveLength(1);
 
     // Ambiguous enqueue that committed after throwing still yields one job.
@@ -648,7 +653,7 @@ describe("aborted follow-up recovery persistence and pacing", () => {
     expect((await readPiFollowupAbortRecovery(ambiguousStore, 200))?.state).toBe("started");
     const after = await tick(ambiguous, queuedRun.api, NOW + 2 * MINUTE);
     expect(after.queued).toBe(0);
-    expect(queuedRun.calls.getPR).toBe(2);
+    expect(queuedRun.calls.getPR).toBe(1);
   });
 
   test("racing ticks and a normal wake yield one job", async () => {
@@ -1080,6 +1085,111 @@ describe("aborted follow-up recovery persistence and pacing", () => {
     expect((await retryStore.wakeCauses.list(key, "pending")).map((cause) => cause.delivery)).toEqual([
       "normal-wake-2",
     ]);
+  });
+
+  test("pending transition retries keep their deadline and report exhaustion once applied", async () => {
+    const store = new MemoryReviewJobStore();
+    seed(store, failedRow({ id: 100 }));
+    const claimed = await claimPiFollowupAbortRecovery(
+      store,
+      {
+        sourceJobId: 100,
+        owner: "o",
+        repo: "r",
+        prNumber: 1284,
+        headSha: HEAD,
+        error: "pi worker failed: The operation was aborted.",
+        issueNumber: 7,
+      },
+      NOW,
+      MINUTE
+    );
+    expect(claimed).toBeDefined();
+    const expected = { state: claimed!.state, checks: claimed!.checks };
+    const target: PiFollowupAbortRecovery = {
+      ...claimed!,
+      checks: claimed!.checks + 1,
+      state: "exhausted",
+      dueAtMs: NOW + MINUTE,
+      retiredReason: "aborted twice",
+      retiredAtMs: NOW,
+      headSettled: true,
+      sitPending: true,
+      updatedAtMs: NOW,
+    };
+    await recordTransition(store, 100, target, expected, NOW, 1, () => undefined);
+    expect(await listDuePiFollowupAbortPendingTransitions(store, NOW + MINUTE - 1, 10)).toHaveLength(0);
+    const due = await listDuePiFollowupAbortPendingTransitions(store, NOW + MINUTE, 10);
+    expect(due).toHaveLength(1);
+    expect(due[0]?.nextAtMs).toBe(NOW + MINUTE);
+    expect(due[0]?.attempts).toBe(1);
+    await recordTransition(store, 100, target, expected, NOW + 30_000, 1, () => undefined);
+    const preserved = await listDuePiFollowupAbortPendingTransitions(store, NOW + MINUTE, 10);
+    expect(preserved[0]?.nextAtMs).toBe(NOW + MINUTE);
+    expect(preserved[0]?.attempts).toBe(1);
+    const result = { settled: 0, deferred: 0, exhausted: 0 };
+    expect(await processDuePendingEffects(store, NOW + MINUTE, () => undefined, result)).toBe(true);
+    expect(result.exhausted).toBe(1);
+    const rec = await readPiFollowupAbortRecovery(store, 100);
+    expect(rec?.state).toBe("exhausted");
+    expect(rec?.sitPending).toBe(true);
+    expect(await readPiFollowupAbortPendingTransition(store, 100)).toBeUndefined();
+  });
+
+  test("a racing retire preserves a committed terminal state and pending exhaustion sit", async () => {
+    const store = new MemoryReviewJobStore();
+    seed(store, failedRow({ id: 100 }));
+    const claimed = await claimPiFollowupAbortRecovery(
+      store,
+      {
+        sourceJobId: 100,
+        owner: "o",
+        repo: "r",
+        prNumber: 1284,
+        headSha: HEAD,
+        error: "pi worker failed: The operation was aborted.",
+        issueNumber: 7,
+      },
+      NOW,
+      MINUTE
+    );
+    expect(claimed).toBeDefined();
+    const expected = { state: claimed!.state, checks: claimed!.checks };
+    const retiring: PiFollowupAbortRecovery = {
+      ...claimed!,
+      checks: claimed!.checks + 1,
+      state: "retired",
+      dueAtMs: NOW + MINUTE,
+      retiredReason: "CI green",
+      retiredAtMs: NOW,
+      headSettled: true,
+      sitPending: false,
+      updatedAtMs: NOW,
+    };
+    await recordTransition(store, 100, retiring, expected, NOW, 1, () => undefined);
+    const exhausted: PiFollowupAbortRecovery = {
+      ...claimed!,
+      checks: claimed!.checks + 1,
+      state: "exhausted",
+      dueAtMs: NOW + MINUTE,
+      retiredReason: "aborted twice",
+      retiredAtMs: NOW,
+      headSettled: true,
+      sitPending: true,
+      updatedAtMs: NOW,
+    };
+    expect(await writePiFollowupAbortRecovery(store, exhausted, expected)).toBe(true);
+    const result = { settled: 0, deferred: 0, exhausted: 0 };
+    expect(await processDuePendingEffects(store, NOW + MINUTE, () => undefined, result)).toBe(true);
+    expect(result.settled).toBe(0);
+    const rec = await readPiFollowupAbortRecovery(store, 100);
+    expect(rec?.state).toBe("exhausted");
+    expect(rec?.sitPending).toBe(true);
+    const loser = { settled: 0, deferred: 0, exhausted: 0 };
+    await retireRecoveryRecord(store, { ...claimed! }, "CI green", "retired", NOW + MINUTE + 1, () => undefined, loser);
+    expect(loser.settled).toBe(0);
+    expect((await readPiFollowupAbortRecovery(store, 100))?.state).toBe("exhausted");
+    expect((await readPiFollowupAbortRecovery(store, 100))?.sitPending).toBe(true);
   });
 
   test("tick result shape and helpers keep the public surface", async () => {

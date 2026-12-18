@@ -11,10 +11,16 @@
 import { isSameIssueOrPr } from "./pi_followup_abort_eligibility.ts";
 import { nextPiFollowupAbortDueMs, nextPiFollowupAbortWriteRetryMs } from "./pi_followup_abort_schedule.ts";
 import {
+  clearPiFollowupAbortPendingTransition,
+  listDuePiFollowupAbortPendingTransitions,
   listDuePiFollowupAbortSitRepairs,
+  type PiFollowupAbortPendingTransition,
   type PiFollowupAbortRecovery,
   type PiFollowupAbortRecoveryState,
+  readPiFollowupAbortPendingTransition,
   readPiFollowupAbortRecovery,
+  reschedulePiFollowupAbortSitRepairDue,
+  writePiFollowupAbortPendingTransition,
   writePiFollowupAbortRecovery,
 } from "./pi_followup_abort_store.ts";
 import type { ReviewJobRecord, ReviewJobStore } from "./review_jobs.ts";
@@ -39,14 +45,9 @@ export interface TransitionResultCounts {
   exhausted: number;
 }
 
-interface PendingTransition {
+interface PendingTransition extends PiFollowupAbortPendingTransition {
   key: string;
   kind: "transition";
-  sourceJobId: number;
-  next: PiFollowupAbortRecovery;
-  expected: { state: PiFollowupAbortRecoveryState; checks: number };
-  nextAtMs: number;
-  attempts: number;
 }
 
 const pendingEffects = new WeakMap<object, Map<string, PendingTransition>>();
@@ -93,25 +94,85 @@ function pendingMapFor(store: object): Map<string, PendingTransition> {
   return map;
 }
 
-export function recordTransition(
+function isTerminalRecoveryState(state: PiFollowupAbortRecoveryState): boolean {
+  return state === "retired" || state === "exhausted";
+}
+
+function pendingMatchesTarget(
+  pending: Pick<PiFollowupAbortPendingTransition, "next" | "expected" | "reportOutcome">,
+  next: PiFollowupAbortRecovery,
+  expected: { state: PiFollowupAbortRecoveryState; checks: number },
+  reportOutcome: boolean
+): boolean {
+  return (
+    pending.expected.state === expected.state &&
+    pending.expected.checks === expected.checks &&
+    (pending.reportOutcome ?? true) === reportOutcome &&
+    recoveryMatchesDurable(pending.next, next)
+  );
+}
+
+/**
+ * Queue the one missing transition effect and persist its retry deadline on
+ * the durable row. Repeating the same target keeps the existing attempt count
+ * and deadline so pacing survives ticks and restarts; the durable row is the
+ * single source of truth for selection while the effect is outstanding.
+ */
+export async function recordTransition(
   store: object,
   sourceJobId: number,
   next: PiFollowupAbortRecovery,
   expected: { state: PiFollowupAbortRecoveryState; checks: number },
   nowMs: number,
-  attempts = 1
-): void {
+  attempts = 1,
+  logger?: (message: string) => void,
+  reportOutcome = true
+): Promise<void> {
   const map = pendingMapFor(store);
   const key = `transition:${sourceJobId}`;
-  map.set(key, {
+  let existing: PiFollowupAbortPendingTransition | undefined = map.get(key);
+  if (!existing) {
+    try {
+      existing = await readPiFollowupAbortPendingTransition(store, sourceJobId);
+    } catch (err) {
+      logger?.(`pi-abort-retry pending transition read failed row ${sourceJobId}: ${errorMessage(err)}`);
+    }
+  }
+  const sameTarget = existing !== undefined && pendingMatchesTarget(existing, next, expected, reportOutcome);
+  const finalAttempts = sameTarget && existing ? Math.max(existing.attempts, attempts) : attempts;
+  const nextAtMs = sameTarget && existing ? existing.nextAtMs : nextPiFollowupAbortWriteRetryMs(nowMs, finalAttempts);
+  const effect: PendingTransition = {
     key,
     kind: "transition",
     sourceJobId,
-    next,
-    expected,
-    nextAtMs: nextPiFollowupAbortWriteRetryMs(nowMs, attempts),
-    attempts,
-  });
+    next: { ...next },
+    expected: { ...expected },
+    nextAtMs,
+    attempts: finalAttempts,
+    reportOutcome,
+  };
+  map.set(key, effect);
+  try {
+    const persisted = await writePiFollowupAbortPendingTransition(
+      store,
+      {
+        sourceJobId,
+        next: effect.next,
+        expected: effect.expected,
+        nextAtMs: effect.nextAtMs,
+        attempts: effect.attempts,
+        reportOutcome: effect.reportOutcome,
+      },
+      effect.expected
+    );
+    if (!persisted) {
+      map.delete(key);
+      return;
+    }
+  } catch (err) {
+    logger?.(`pi-abort-retry pending transition persist failed row ${sourceJobId}: ${errorMessage(err)}`);
+  }
+  delaySourceRetry(store, sourceJobId, nextAtMs);
 }
 
 type TransitionAttempt =
@@ -130,7 +191,10 @@ async function attemptTransition(
       state: record.state,
       checks: record.checks,
     });
-    if (written) return { status: "written" };
+    if (written) {
+      pendingMapFor(store).delete(`transition:${record.sourceJobId}`);
+      return { status: "written" };
+    }
   } catch (err) {
     logger(`pi-abort-retry ${label} write failed row ${record.sourceJobId}: ${errorMessage(err)}`);
   }
@@ -161,12 +225,45 @@ function countPendingOutcome(target: PiFollowupAbortRecovery, result: Transition
   else if (target.state === "retired") result.settled += 1;
 }
 
-function postponePendingEffect(map: Map<string, PendingTransition>, effect: PendingTransition, nowMs: number): void {
-  map.set(effect.key, {
-    ...effect,
-    attempts: effect.attempts + 1,
-    nextAtMs: nextPiFollowupAbortWriteRetryMs(nowMs, effect.attempts + 1),
-  });
+async function postponePendingEffect(
+  store: object,
+  map: Map<string, PendingTransition>,
+  effect: PendingTransition,
+  nowMs: number,
+  log: (message: string) => void
+): Promise<void> {
+  const attempts = effect.attempts + 1;
+  const nextAtMs = nextPiFollowupAbortWriteRetryMs(nowMs, attempts);
+  const updated: PendingTransition = { ...effect, attempts, nextAtMs };
+  map.set(effect.key, updated);
+  delaySourceRetry(store, effect.sourceJobId, nextAtMs);
+  try {
+    const persisted = await writePiFollowupAbortPendingTransition(
+      store,
+      {
+        sourceJobId: effect.sourceJobId,
+        next: updated.next,
+        expected: updated.expected,
+        nextAtMs,
+        attempts,
+        reportOutcome: updated.reportOutcome,
+      },
+      updated.expected
+    );
+    if (!persisted) {
+      log(`pi-abort-retry pending transition postpone not persisted row ${effect.sourceJobId}`);
+    }
+  } catch (err) {
+    log(`pi-abort-retry pending transition postpone persist failed row ${effect.sourceJobId}: ${errorMessage(err)}`);
+  }
+}
+
+async function clearDurablePending(store: object, sourceJobId: number, log: (message: string) => void): Promise<void> {
+  try {
+    await clearPiFollowupAbortPendingTransition(store, sourceJobId);
+  } catch (err) {
+    log(`pi-abort-retry pending transition clear failed row ${sourceJobId}: ${errorMessage(err)}`);
+  }
 }
 
 export async function ensureExhaustedSit(
@@ -213,36 +310,61 @@ export async function ensureExhaustedSit(
   }
 }
 
+async function delaySitRepairDurably(
+  store: object,
+  sourceJobId: number,
+  nowMs: number,
+  logger: (message: string) => void
+): Promise<void> {
+  const dueAtMs = nextPiFollowupAbortWriteRetryMs(nowMs, 1);
+  try {
+    await reschedulePiFollowupAbortSitRepairDue(store, sourceJobId, dueAtMs);
+  } catch (err) {
+    logger(`pi-abort-retry exhaustion sit retry reschedule failed row ${sourceJobId}: ${errorMessage(err)}`);
+  }
+  delaySourceRetry(store, sourceJobId, dueAtMs);
+}
+
 async function clearExhaustedSitPending(
   store: object,
   sourceJobId: number,
   nowMs: number,
   logger: (message: string) => void
 ): Promise<void> {
+  let fresh: PiFollowupAbortRecovery | undefined;
   try {
-    const fresh = await readPiFollowupAbortRecovery(store, sourceJobId);
-    if (!fresh || fresh.state !== "exhausted" || !fresh.sitPending) return;
-    const next: PiFollowupAbortRecovery = { ...fresh, sitPending: false, updatedAtMs: nowMs };
-    try {
-      const written = await writePiFollowupAbortRecovery(store, next, {
-        state: "exhausted",
-        checks: fresh.checks,
-      });
-      if (written) return;
-    } catch (err) {
-      logger(`pi-abort-retry exhaustion sit clear failed row ${sourceJobId}: ${errorMessage(err)}`);
-    }
-    try {
-      const again = await readPiFollowupAbortRecovery(store, sourceJobId);
-      if (!again || again.state !== "exhausted" || !again.sitPending) return;
-      await rescheduleExhaustedSitRepair(store, again, nowMs, logger);
-      return;
-    } catch (err) {
-      logger(`pi-abort-retry exhaustion sit clear reread failed row ${sourceJobId}: ${errorMessage(err)}`);
-    }
+    fresh = await readPiFollowupAbortRecovery(store, sourceJobId);
   } catch (err) {
     logger(`pi-abort-retry exhaustion sit clear read failed row ${sourceJobId}: ${errorMessage(err)}`);
+    await delaySitRepairDurably(store, sourceJobId, nowMs, logger);
+    return;
   }
+  if (!fresh || fresh.state !== "exhausted" || !fresh.sitPending) return;
+  const next: PiFollowupAbortRecovery = {
+    ...fresh,
+    checks: fresh.checks + 1,
+    sitPending: false,
+    updatedAtMs: nowMs,
+  };
+  try {
+    const written = await writePiFollowupAbortRecovery(store, next, {
+      state: "exhausted",
+      checks: fresh.checks,
+    });
+    if (written) return;
+  } catch (err) {
+    logger(`pi-abort-retry exhaustion sit clear failed row ${sourceJobId}: ${errorMessage(err)}`);
+  }
+  let again: PiFollowupAbortRecovery | undefined;
+  try {
+    again = await readPiFollowupAbortRecovery(store, sourceJobId);
+  } catch (err) {
+    logger(`pi-abort-retry exhaustion sit clear reread failed row ${sourceJobId}: ${errorMessage(err)}`);
+    await delaySitRepairDurably(store, sourceJobId, nowMs, logger);
+    return;
+  }
+  if (!again || again.state !== "exhausted" || !again.sitPending) return;
+  await rescheduleExhaustedSitRepair(store, again, nowMs, logger);
 }
 
 async function rescheduleExhaustedSitRepair(
@@ -251,9 +373,11 @@ async function rescheduleExhaustedSitRepair(
   nowMs: number,
   logger: (message: string) => void
 ): Promise<void> {
-  const dueAtMs = nextPiFollowupAbortWriteRetryMs(nowMs, 1);
+  const retryDue = nextPiFollowupAbortWriteRetryMs(nowMs, 1);
+  const dueAtMs = record.dueAtMs > nowMs ? Math.max(retryDue, record.dueAtMs) : retryDue;
   const next: PiFollowupAbortRecovery = {
     ...record,
+    checks: record.checks + 1,
     state: "exhausted",
     sitPending: true,
     headSettled: true,
@@ -322,6 +446,7 @@ export async function markStarted(
 ): Promise<"done" | "pending"> {
   const next: PiFollowupAbortRecovery = {
     ...record,
+    checks: record.checks + 1,
     state: "started",
     dueAtMs: nowMs,
     updatedAtMs: nowMs,
@@ -333,14 +458,43 @@ export async function markStarted(
   if (attempt.status === "written") return "done";
   if (attempt.status === "fresh") {
     const fresh = attempt.fresh;
-    if (fresh?.state === "started") return "done";
-    if (fresh && (fresh.state === "retired" || fresh.state === "exhausted")) return "done";
-    if (fresh && fresh.state === "starting" && fresh.checks === record.checks) {
-      recordTransition(store, record.sourceJobId, next, { state: fresh.state, checks: fresh.checks }, nowMs);
+    if (!fresh) {
+      await recordTransition(
+        store,
+        record.sourceJobId,
+        next,
+        { state: record.state, checks: record.checks },
+        nowMs,
+        1,
+        logger
+      );
       return "pending";
     }
+    if (fresh.state === "started") return "done";
+    if (isTerminalRecoveryState(fresh.state)) return "done";
+    if (fresh.state === "starting" && fresh.checks === record.checks) {
+      await recordTransition(
+        store,
+        record.sourceJobId,
+        next,
+        { state: fresh.state, checks: fresh.checks },
+        nowMs,
+        1,
+        logger
+      );
+      return "pending";
+    }
+    return "done";
   }
-  recordTransition(store, record.sourceJobId, next, { state: record.state, checks: record.checks }, nowMs);
+  await recordTransition(
+    store,
+    record.sourceJobId,
+    next,
+    { state: record.state, checks: record.checks },
+    nowMs,
+    1,
+    logger
+  );
   return "pending";
 }
 
@@ -352,11 +506,13 @@ export async function retireRecoveryRecord(
   nowMs: number,
   logger: (message: string) => void,
   result: TransitionResultCounts,
-  opts: { headSettled?: boolean; sitPending?: boolean } = {}
+  opts: { headSettled?: boolean; sitPending?: boolean; reportOutcome?: boolean } = {}
 ): Promise<"done" | "pending"> {
   const sitPending = opts.sitPending === true;
+  const reportOutcome = opts.reportOutcome !== false;
   const next: PiFollowupAbortRecovery = {
     ...record,
+    checks: record.checks + 1,
     state,
     dueAtMs: sitPending ? nextPiFollowupAbortWriteRetryMs(nowMs, 1) : nowMs,
     retiredReason: reason,
@@ -367,6 +523,7 @@ export async function retireRecoveryRecord(
     parkPending: false,
   };
   const count = () => {
+    if (!reportOutcome) return;
     if (state === "exhausted") result.exhausted += 1;
     else result.settled += 1;
   };
@@ -377,17 +534,51 @@ export async function retireRecoveryRecord(
   }
   if (attempt.status === "fresh") {
     const fresh = attempt.fresh;
-    if (fresh && fresh.state === state) {
+    if (!fresh) {
+      await recordTransition(
+        store,
+        record.sourceJobId,
+        next,
+        { state: record.state, checks: record.checks },
+        nowMs,
+        1,
+        logger,
+        reportOutcome
+      );
+      return "pending";
+    }
+    if (fresh.state === state) {
       count();
       return "done";
     }
-    if (fresh?.state === "started") return "done";
-    if (fresh && fresh.checks === record.checks) {
-      recordTransition(store, record.sourceJobId, next, { state: fresh.state, checks: fresh.checks }, nowMs);
+    // Preserve a committed terminal decision and any pending exhaustion sit
+    // report instead of queueing the losing terminal state over it.
+    if (isTerminalRecoveryState(fresh.state) || fresh.state === "started") return "done";
+    if (fresh.state === record.state && fresh.checks === record.checks) {
+      await recordTransition(
+        store,
+        record.sourceJobId,
+        next,
+        { state: fresh.state, checks: fresh.checks },
+        nowMs,
+        1,
+        logger,
+        reportOutcome
+      );
       return "pending";
     }
+    return "done";
   }
-  recordTransition(store, record.sourceJobId, next, { state: record.state, checks: record.checks }, nowMs);
+  await recordTransition(
+    store,
+    record.sourceJobId,
+    next,
+    { state: record.state, checks: record.checks },
+    nowMs,
+    1,
+    logger,
+    reportOutcome
+  );
   return "pending";
 }
 
@@ -402,10 +593,6 @@ export async function exhaustRecoveryWithSit(
 ): Promise<void> {
   const sitIssue = issueNumber > 0 ? issueNumber : record.prNumber;
   logger(`pi-abort-retry exhausted ${record.owner}/${record.repo}#${record.prNumber}: ${reason}`);
-  await retireRecoveryRecord(store, record, reason, "exhausted", nowMs, logger, result, {
-    headSettled: true,
-    sitPending: true,
-  });
   const sitOk = await ensureExhaustedSit(
     store.sits,
     store,
@@ -415,6 +602,10 @@ export async function exhaustRecoveryWithSit(
     record.prNumber,
     logger
   );
+  await retireRecoveryRecord(store, record, reason, "exhausted", nowMs, logger, result, {
+    headSettled: true,
+    sitPending: !sitOk,
+  });
   if (sitOk) await clearExhaustedSitPending(store, record.sourceJobId, nowMs, logger);
 }
 
@@ -432,6 +623,7 @@ export async function deferRecoveryRecord(
   const dueAtMs = retryDelayMs !== undefined ? Math.max(ladderDue, nowMs + retryDelayMs) : ladderDue;
   const next: PiFollowupAbortRecovery = {
     ...record,
+    checks: record.checks + 1,
     state: "active",
     dueAtMs,
     deferrals,
@@ -443,19 +635,46 @@ export async function deferRecoveryRecord(
   if (attempt.status === "written") return "done";
   if (attempt.status === "fresh") {
     const fresh = attempt.fresh;
-    if (fresh && fresh.state === "active" && fresh.dueAtMs === next.dueAtMs && fresh.deferrals === next.deferrals) {
-      return "done";
-    }
-    if (fresh && fresh.state === "active" && fresh.dueAtMs >= next.dueAtMs) return "done";
-    if (fresh && (fresh.state === "retired" || fresh.state === "exhausted" || fresh.state === "started")) {
-      return "done";
-    }
-    if (fresh && fresh.checks === record.checks) {
-      recordTransition(store, record.sourceJobId, next, { state: fresh.state, checks: fresh.checks }, nowMs);
+    if (!fresh) {
+      await recordTransition(
+        store,
+        record.sourceJobId,
+        next,
+        { state: record.state, checks: record.checks },
+        nowMs,
+        1,
+        logger
+      );
       return "pending";
     }
+    if (fresh.state === "active" && fresh.dueAtMs === next.dueAtMs && fresh.deferrals === next.deferrals) {
+      return "done";
+    }
+    if (fresh.state === "active" && fresh.dueAtMs >= next.dueAtMs) return "done";
+    if (isTerminalRecoveryState(fresh.state) || fresh.state === "started") return "done";
+    if (fresh.state === record.state && fresh.checks === record.checks) {
+      await recordTransition(
+        store,
+        record.sourceJobId,
+        next,
+        { state: fresh.state, checks: fresh.checks },
+        nowMs,
+        1,
+        logger
+      );
+      return "pending";
+    }
+    return "done";
   }
-  recordTransition(store, record.sourceJobId, next, { state: record.state, checks: record.checks }, nowMs);
+  await recordTransition(
+    store,
+    record.sourceJobId,
+    next,
+    { state: record.state, checks: record.checks },
+    nowMs,
+    1,
+    logger
+  );
   return "pending";
 }
 
@@ -466,68 +685,121 @@ export async function processDuePendingEffects(
   result: TransitionResultCounts
 ): Promise<boolean> {
   const map = pendingMapFor(store);
-  if (map.size === 0) return false;
-  const due = [...map.values()].filter((effect) => effect.nextAtMs <= nowMs).sort((a, b) => a.nextAtMs - b.nextAtMs);
-  if (due.length === 0) return false;
+  let durableDue: PiFollowupAbortPendingTransition[] = [];
+  try {
+    durableDue = await listDuePiFollowupAbortPendingTransitions(store, nowMs, 50);
+  } catch (err) {
+    log(`pi-abort-retry pending transition scan failed: ${errorMessage(err)}`);
+  }
+  const dueByKey = new Map<string, PendingTransition>();
+  for (const effect of map.values()) {
+    if (effect.nextAtMs <= nowMs) dueByKey.set(effect.key, effect);
+  }
+  for (const stored of durableDue) {
+    const key = `transition:${stored.sourceJobId}`;
+    const existing = map.get(key);
+    if (existing && existing.nextAtMs > nowMs) continue;
+    if (dueByKey.has(key)) continue;
+    const effect: PendingTransition = {
+      ...stored,
+      key,
+      kind: "transition",
+      next: { ...stored.next },
+      expected: { ...stored.expected },
+    };
+    map.set(key, effect);
+    dueByKey.set(key, effect);
+  }
+  if (dueByKey.size === 0) return false;
+  const due = [...dueByKey.values()].sort((a, b) => a.nextAtMs - b.nextAtMs);
   for (const effect of due) {
     if (effect.kind !== "transition") continue;
+    const sourceJobId = effect.sourceJobId;
     let fresh: PiFollowupAbortRecovery | undefined;
     try {
-      fresh = await readPiFollowupAbortRecovery(store, effect.sourceJobId);
+      fresh = await readPiFollowupAbortRecovery(store, sourceJobId);
     } catch (err) {
-      log(`pi-abort-retry pending write reread failed row ${effect.sourceJobId}: ${errorMessage(err)}`);
-      postponePendingEffect(map, effect, nowMs);
+      log(`pi-abort-retry pending write reread failed row ${sourceJobId}: ${errorMessage(err)}`);
+      await postponePendingEffect(store, map, effect, nowMs, log);
       continue;
     }
     if (!fresh) {
       map.delete(effect.key);
+      await clearDurablePending(store, sourceJobId, log);
       continue;
     }
     const target = effect.next;
+    const count = () => {
+      if (effect.reportOutcome !== false) countPendingOutcome(target, result);
+    };
     if (recoveryMatchesDurable(fresh, target)) {
       map.delete(effect.key);
-      countPendingOutcome(target, result);
-      log(`pi-abort-retry pending transition already durable row ${effect.sourceJobId}`);
+      await clearDurablePending(store, sourceJobId, log);
+      count();
+      log(`pi-abort-retry pending transition already durable row ${sourceJobId}`);
+      continue;
+    }
+    if (isTerminalRecoveryState(fresh.state)) {
+      map.delete(effect.key);
+      await clearDurablePending(store, sourceJobId, log);
+      if (fresh.state === target.state) count();
+      log(`pi-abort-retry pending transition preserved terminal row ${sourceJobId} state=${fresh.state}`);
       continue;
     }
     if (fresh.state !== effect.expected.state || fresh.checks !== effect.expected.checks) {
       map.delete(effect.key);
-      log(`pi-abort-retry pending transition dropped row ${effect.sourceJobId}: state advanced`);
+      await clearDurablePending(store, sourceJobId, log);
+      log(`pi-abort-retry pending transition dropped row ${sourceJobId}: state advanced`);
       continue;
     }
     try {
-      const written = await writePiFollowupAbortRecovery(store, target, {
+      const applied: PiFollowupAbortRecovery = { ...target, checks: fresh.checks + 1 };
+      const written = await writePiFollowupAbortRecovery(store, applied, {
         state: fresh.state,
         checks: fresh.checks,
       });
       if (written) {
         map.delete(effect.key);
-        countPendingOutcome(target, result);
-        log(`pi-abort-retry pending transition applied row ${effect.sourceJobId} state=${target.state}`);
+        count();
+        log(`pi-abort-retry pending transition applied row ${sourceJobId} state=${target.state}`);
         continue;
       }
     } catch (err) {
-      log(`pi-abort-retry pending transition failed row ${effect.sourceJobId}: ${errorMessage(err)}`);
+      log(`pi-abort-retry pending transition failed row ${sourceJobId}: ${errorMessage(err)}`);
     }
     let again: PiFollowupAbortRecovery | undefined;
     try {
-      again = await readPiFollowupAbortRecovery(store, effect.sourceJobId);
+      again = await readPiFollowupAbortRecovery(store, sourceJobId);
     } catch (err) {
-      log(`pi-abort-retry pending transition reread failed row ${effect.sourceJobId}: ${errorMessage(err)}`);
-      postponePendingEffect(map, effect, nowMs);
+      log(`pi-abort-retry pending transition reread failed row ${sourceJobId}: ${errorMessage(err)}`);
+      await postponePendingEffect(store, map, effect, nowMs, log);
       continue;
     }
-    if (again && recoveryMatchesDurable(again, target)) {
+    if (!again) {
       map.delete(effect.key);
-      countPendingOutcome(target, result);
+      await clearDurablePending(store, sourceJobId, log);
       continue;
     }
-    if (again && (again.state !== effect.expected.state || again.checks !== effect.expected.checks)) {
+    if (recoveryMatchesDurable(again, target)) {
       map.delete(effect.key);
-      log(`pi-abort-retry pending transition dropped row ${effect.sourceJobId}: state advanced`);
+      await clearDurablePending(store, sourceJobId, log);
+      count();
       continue;
     }
-    postponePendingEffect(map, effect, nowMs);
+    if (isTerminalRecoveryState(again.state)) {
+      map.delete(effect.key);
+      await clearDurablePending(store, sourceJobId, log);
+      if (again.state === target.state) count();
+      log(`pi-abort-retry pending transition preserved terminal row ${sourceJobId} state=${again.state}`);
+      continue;
+    }
+    if (again.state !== effect.expected.state || again.checks !== effect.expected.checks) {
+      map.delete(effect.key);
+      await clearDurablePending(store, sourceJobId, log);
+      log(`pi-abort-retry pending transition dropped row ${sourceJobId}: state advanced`);
+      continue;
+    }
+    await postponePendingEffect(store, map, effect, nowMs, log);
   }
   return true;
 }
@@ -540,7 +812,13 @@ export async function rescheduleStartingRecord(
   logger: (message: string) => void
 ): Promise<void> {
   if (record.state !== "starting") return;
-  const next: PiFollowupAbortRecovery = { ...record, state: "starting", dueAtMs, updatedAtMs: nowMs };
+  const next: PiFollowupAbortRecovery = {
+    ...record,
+    checks: record.checks + 1,
+    state: "starting",
+    dueAtMs,
+    updatedAtMs: nowMs,
+  };
   const attempt = await attemptTransition(store, record, next, logger, "starting defer");
   if (attempt.status === "written") return;
   if (attempt.status === "fresh") {
@@ -549,15 +827,32 @@ export async function rescheduleStartingRecord(
     if (fresh.dueAtMs >= dueAtMs) return;
     const pending: PiFollowupAbortRecovery = {
       ...fresh,
+      checks: fresh.checks + 1,
       dueAtMs,
       deferrals: Math.max(fresh.deferrals, record.deferrals),
       parkPending: record.parkPending,
       updatedAtMs: nowMs,
     };
-    recordTransition(store, record.sourceJobId, pending, { state: fresh.state, checks: fresh.checks }, nowMs);
+    await recordTransition(
+      store,
+      record.sourceJobId,
+      pending,
+      { state: fresh.state, checks: fresh.checks },
+      nowMs,
+      1,
+      logger
+    );
     return;
   }
-  recordTransition(store, record.sourceJobId, next, { state: record.state, checks: record.checks }, nowMs);
+  await recordTransition(
+    store,
+    record.sourceJobId,
+    next,
+    { state: record.state, checks: record.checks },
+    nowMs,
+    1,
+    logger
+  );
 }
 
 /** Check-evidence deferral in the starting state: advance the persisted ladder. */
@@ -587,6 +882,7 @@ export async function markParkPending(
 ): Promise<void> {
   const next: PiFollowupAbortRecovery = {
     ...record,
+    checks: record.checks + 1,
     state: "starting",
     recoveryDelivery: delivery,
     recoveryJobKey: jobKey,
@@ -598,8 +894,19 @@ export async function markParkPending(
   if (attempt.status === "written") return;
   if (attempt.status === "fresh") {
     const fresh = attempt.fresh;
+    if (!fresh) {
+      await recordTransition(
+        store,
+        record.sourceJobId,
+        next,
+        { state: record.state, checks: record.checks },
+        nowMs,
+        1,
+        logger
+      );
+      return;
+    }
     if (
-      fresh &&
       fresh.state === "starting" &&
       fresh.parkPending &&
       fresh.recoveryDelivery === delivery &&
@@ -607,10 +914,28 @@ export async function markParkPending(
     ) {
       return;
     }
-    if (fresh && fresh.state === "starting" && fresh.checks === record.checks) {
-      recordTransition(store, record.sourceJobId, next, { state: fresh.state, checks: fresh.checks }, nowMs);
+    if (isTerminalRecoveryState(fresh.state) || fresh.state === "started") return;
+    if (fresh.state === "starting" && fresh.checks === record.checks) {
+      await recordTransition(
+        store,
+        record.sourceJobId,
+        next,
+        { state: fresh.state, checks: fresh.checks },
+        nowMs,
+        1,
+        logger
+      );
       return;
     }
+    return;
   }
-  recordTransition(store, record.sourceJobId, next, { state: record.state, checks: record.checks }, nowMs);
+  await recordTransition(
+    store,
+    record.sourceJobId,
+    next,
+    { state: record.state, checks: record.checks },
+    nowMs,
+    1,
+    logger
+  );
 }

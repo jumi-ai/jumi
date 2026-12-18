@@ -34,7 +34,6 @@ import {
   type AbortRetryGateDeps,
   checkAbortRetryCiGate,
   checkLiveAbortEligibility,
-  checkPiFollowupAbortGates,
   classifyAbortSiblings,
   isSameIssueOrPr,
   type LivePr,
@@ -444,6 +443,7 @@ async function startRecoveryWake(
   if (!alreadyStarting) {
     const starting: PiFollowupAbortRecovery = {
       ...current,
+      checks: current.checks + 1,
       state: "starting",
       issueNumber: job.issueNumber || current.issueNumber,
       recoveryDelivery: delivery,
@@ -477,7 +477,15 @@ async function startRecoveryWake(
       }
     }
     if (!startingPersisted) {
-      recordTransition(deps.store, fresh.id, starting, { state: current.state, checks: current.checks }, nowMs);
+      await recordTransition(
+        deps.store,
+        fresh.id,
+        starting,
+        { state: current.state, checks: current.checks },
+        nowMs,
+        1,
+        log
+      );
       result.deferred += 1;
       return;
     }
@@ -487,6 +495,7 @@ async function startRecoveryWake(
     if (current.recoveryDelivery !== delivery || current.recoveryJobKey !== jobKey) {
       const updated: PiFollowupAbortRecovery = {
         ...current,
+        checks: current.checks + 1,
         state: "starting",
         issueNumber: job.issueNumber || current.issueNumber,
         recoveryDelivery: delivery,
@@ -597,9 +606,15 @@ async function validateRecoveryStart(
     current = await deps.store.get(sourceId);
   } catch (err) {
     log(`pi-abort-retry pre-start reread failed row ${sourceId}: ${errorMessage(err)}`);
-    return { status: "defer" };
+    const retryDelayMs = piFollowupAbortRateLimitDelayMs(err, nowMs);
+    return { status: "defer", ...(retryDelayMs !== undefined ? { retryDelayMs } : {}) };
   }
-  if (current?.state !== "failed" || current.cancelRequested || !isAbortFailureText(current.error)) {
+  if (
+    current?.state !== "failed" ||
+    current.cancelRequested ||
+    current.resultMarkdown ||
+    !isAbortFailureText(current.error)
+  ) {
     return {
       status: "retire",
       reason: `source row ${sourceId} no longer eligible`,
@@ -695,7 +710,7 @@ async function validateRecoveryStart(
   let tail: ReviewJobRecord | undefined;
   try {
     tail = await deps.store.get(current.id);
-    if (tail?.state !== "failed" || tail.cancelRequested || !isAbortFailureText(tail.error)) {
+    if (tail?.state !== "failed" || tail.cancelRequested || tail.resultMarkdown || !isAbortFailureText(tail.error)) {
       return {
         status: "retire",
         reason: `source row ${current.id} no longer eligible`,
@@ -711,9 +726,70 @@ async function validateRecoveryStart(
     }
   } catch (err) {
     log(`pi-abort-retry pre-start final reread failed row ${current.id}: ${errorMessage(err)}`);
-    return { status: "defer", fresh: current };
+    const retryDelayMs = piFollowupAbortRateLimitDelayMs(err, nowMs);
+    return { status: "defer", fresh: current, ...(retryDelayMs !== undefined ? { retryDelayMs } : {}) };
   }
   return { status: "ok", fresh: tail, live };
+}
+
+/** Shared mapping of one validated start attempt to its durable transition. */
+async function handleStartValidation(
+  deps: AbortRetryTickDeps,
+  record: PiFollowupAbortRecovery,
+  fallbackFresh: ReviewJobRecord | undefined,
+  validation: StartValidation,
+  alreadyStarting: boolean,
+  nowMs: number,
+  log: (message: string) => void,
+  result: AbortRetryTickResult,
+  pacing: RouterPacingState
+): Promise<void> {
+  const phase = alreadyStarting ? "starting revalidation" : "pre-start revalidation";
+  if (validation.status === "retire") {
+    log(`pi-abort-retry ${phase} retired row ${record.sourceJobId}: ${validation.reason}`);
+    await retireRecoveryRecord(deps.store, record, validation.reason, "retired", nowMs, log, result, {
+      headSettled: validation.headSettled,
+    });
+    return;
+  }
+  if (validation.status === "exhaust") {
+    log(`pi-abort-retry ${phase} exhausted row ${record.sourceJobId}`);
+    await exhaustRecoveryWithSit(
+      deps.store,
+      record,
+      validation.reason,
+      sourceIssueNumber(validation.fresh ?? fallbackFresh, record),
+      nowMs,
+      log,
+      result
+    );
+    return;
+  }
+  if (validation.status === "defer") {
+    log(`pi-abort-retry defers row ${record.sourceJobId}: ${validation.reason ?? "revalidation unavailable"}`);
+    if (alreadyStarting) {
+      await deferStartingRecord(deps.store, record, nowMs, validation.retryDelayMs, log, result);
+    } else {
+      await deferRecoveryRecord(
+        deps.store,
+        record,
+        validation.reason ?? "pi-abort-retry pre-start validation unavailable",
+        nowMs,
+        validation.retryDelayMs,
+        log,
+        result
+      );
+    }
+    if (validation.retryDelayMs !== undefined) {
+      pacing.blockedUntilMs = Math.max(pacing.blockedUntilMs, nowMs + validation.retryDelayMs);
+    }
+    return;
+  }
+  const fresh = validation.fresh;
+  const live = validation.live;
+  const workingIssue = live.workingIssue || record.issueNumber || fresh.issueNumber || fresh.prNumber;
+  const job = recoveryJobFor(fresh, record, workingIssue, live.pr, live.defaultBranch ?? "", deps.policy, nowMs);
+  await startRecoveryWake(deps, fresh, record, job, alreadyStarting, nowMs, log, result);
 }
 
 async function processStartingCandidate(
@@ -762,39 +838,7 @@ async function processStartingCandidate(
     log,
     nowMs
   );
-  if (validation.status === "retire") {
-    log(`pi-abort-retry starting revalidation retired row ${recovery.sourceJobId}: ${validation.reason}`);
-    await retireRecoveryRecord(deps.store, recovery, validation.reason, "retired", nowMs, log, result, {
-      headSettled: validation.headSettled,
-    });
-    return;
-  }
-  if (validation.status === "exhaust") {
-    log(`pi-abort-retry starting revalidation exhausted row ${recovery.sourceJobId}`);
-    await exhaustRecoveryWithSit(
-      deps.store,
-      recovery,
-      validation.reason,
-      sourceIssueNumber(validation.fresh, recovery),
-      nowMs,
-      log,
-      result
-    );
-    return;
-  }
-  if (validation.status === "defer") {
-    log(`pi-abort-retry defers row ${recovery.sourceJobId}: ${validation.reason ?? "revalidation unavailable"}`);
-    await deferStartingRecord(deps.store, recovery, nowMs, validation.retryDelayMs, log, result);
-    if (validation.retryDelayMs !== undefined) {
-      pacing.blockedUntilMs = Math.max(pacing.blockedUntilMs, nowMs + validation.retryDelayMs);
-    }
-    return;
-  }
-  const fresh = validation.fresh;
-  const live = validation.live;
-  const workingIssue = live.workingIssue || recovery.issueNumber || fresh.issueNumber || fresh.prNumber;
-  const job = recoveryJobFor(fresh, recovery, workingIssue, live.pr, live.defaultBranch, deps.policy, nowMs);
-  await startRecoveryWake(deps, fresh, recovery, job, true, nowMs, log, result);
+  await handleStartValidation(deps, recovery, undefined, validation, true, nowMs, log, result, pacing);
 }
 
 async function processRegularCandidate(
@@ -865,91 +909,8 @@ async function processRegularCandidate(
   if (!record) return;
   pacing.lastStartedMs = nowMs;
 
-  let gate: Awaited<ReturnType<typeof checkPiFollowupAbortGates>>;
-  try {
-    gate = await checkPiFollowupAbortGates({
-      store: deps.store,
-      api: deps.api,
-      row,
-      policy: deps.policy,
-      nowMs,
-      logger: log,
-    });
-  } catch (err) {
-    log(`pi-abort-retry gate failed row ${row.id}: ${errorMessage(err)}`);
-    const delay = piFollowupAbortRateLimitDelayMs(err, nowMs);
-    await deferRecoveryRecord(deps.store, record, "pi-abort-retry gate threw", nowMs, delay, log, result);
-    if (delay !== undefined) pacing.blockedUntilMs = Math.max(pacing.blockedUntilMs, nowMs + delay);
-    return;
-  }
-  if (gate.action === "settle") {
-    log(`pi-abort-retry retires row ${row.id}: ${gate.reason}`);
-    await retireRecoveryRecord(deps.store, record, gate.reason, "retired", nowMs, log, result, {
-      headSettled: gate.headSettled !== false,
-    });
-    return;
-  }
-  if (gate.action === "defer") {
-    log(`pi-abort-retry defers row ${row.id}: ${gate.reason}`);
-    await deferRecoveryRecord(deps.store, record, gate.reason, nowMs, gate.retryDelayMs, log, result);
-    if (gate.retryDelayMs !== undefined) {
-      pacing.blockedUntilMs = Math.max(pacing.blockedUntilMs, nowMs + gate.retryDelayMs);
-      log(
-        `pi-abort-retry recovery stopped for row ${row.id}: retryAt=${new Date(nowMs + gate.retryDelayMs).toISOString()}`
-      );
-    }
-    return;
-  }
-  if (gate.action === "exhausted") {
-    const issueNumber =
-      typeof row.issueNumber === "number" && Number.isFinite(row.issueNumber) && row.issueNumber > 0
-        ? row.issueNumber
-        : row.prNumber;
-    await exhaustRecoveryWithSit(deps.store, record, gate.reason, issueNumber, nowMs, log, result);
-    return;
-  }
-
-  const liveHead = gate.liveHeadSha ?? (row.headSha ?? "").trim();
-  const workingIssue = gate.workingIssue ?? row.issueNumber ?? 0;
-  const revalidation = await validateRecoveryStart(deps, row.id, record, liveHead, false, log, nowMs);
-  if (revalidation.status === "retire") {
-    log(`pi-abort-retry pre-start revalidation retired row ${row.id}: ${revalidation.reason}`);
-    await retireRecoveryRecord(deps.store, record, revalidation.reason, "retired", nowMs, log, result, {
-      headSettled: revalidation.headSettled,
-    });
-    return;
-  }
-  if (revalidation.status === "exhaust") {
-    log(`pi-abort-retry pre-start revalidation exhausted row ${row.id}`);
-    await exhaustRecoveryWithSit(
-      deps.store,
-      record,
-      revalidation.reason,
-      sourceIssueNumber(revalidation.fresh ?? row, record),
-      nowMs,
-      log,
-      result
-    );
-    return;
-  }
-  if (revalidation.status === "defer") {
-    await deferRecoveryRecord(
-      deps.store,
-      record,
-      revalidation.reason ?? "pi-abort-retry pre-start validation unavailable",
-      nowMs,
-      revalidation.retryDelayMs,
-      log,
-      result
-    );
-    if (revalidation.retryDelayMs !== undefined) {
-      pacing.blockedUntilMs = Math.max(pacing.blockedUntilMs, nowMs + revalidation.retryDelayMs);
-    }
-    return;
-  }
-  const fresh = revalidation.fresh;
-  const job = recoveryJobFor(fresh, record, workingIssue, gate.pr, gate.defaultBranch ?? "", deps.policy, nowMs);
-  await startRecoveryWake(deps, fresh, record, job, false, nowMs, log, result);
+  const validation = await validateRecoveryStart(deps, row.id, record, (row.headSha ?? "").trim(), true, log, nowMs);
+  await handleStartValidation(deps, record, row, validation, false, nowMs, log, result, pacing);
 }
 
 async function exhaustAbortedRecoveryRow(
@@ -1028,6 +989,7 @@ async function exhaustAbortedRecoveryRow(
     await retireRecoveryRecord(deps.store, sourceRecord, "recovery aborted", "exhausted", nowMs, log, emptyResult(), {
       headSettled: true,
       sitPending: false,
+      reportOutcome: false,
     });
   }
   const issueNumber = row.issueNumber && row.issueNumber > 0 ? row.issueNumber : row.prNumber;
@@ -1058,7 +1020,7 @@ async function runRecovery(
   // Ledger-only exhaustion for a failed recovery job needs no forge read and
   // stays visible even inside the per-minute check window.
   try {
-    const abortedId = await findAbortedPiFollowupRecoveryJob(deps.store);
+    const abortedId = await findAbortedPiFollowupRecoveryJob(deps.store, nowMs);
     if (abortedId !== undefined) {
       if (sourceRetryDelayed(deps.store, abortedId, nowMs)) return result;
       const row = await deps.store.get(abortedId);

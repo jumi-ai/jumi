@@ -383,8 +383,8 @@ describePg("aborted Pi follow-up recovery against real postgres", () => {
       const result = await tick(store, red.api, NOW);
       expect(result.scanned).toBe(1);
       expect(result.queued).toBe(1);
-      expect(red.calls.getPR).toBe(2);
-      expect(red.calls.prNumbers).toEqual([PR, PR]);
+      expect(red.calls.getPR).toBe(1);
+      expect(red.calls.prNumbers).toEqual([PR]);
       expect((await readPiFollowupAbortRecovery(store, dueId))?.state).toBe("started");
 
       const restarted = forge();
@@ -553,7 +553,7 @@ describePg("aborted Pi follow-up recovery against real postgres", () => {
     await withPiWorkerTemplate(async () => {
       const selected = await tick(store, red.api, NOW);
       expect(selected.queued).toBe(1);
-      expect(red.calls.getPR).toBe(2);
+      expect(red.calls.getPR).toBe(1);
       expect((await readPiFollowupAbortRecovery(store, sourceId))?.state).toBe("started");
     });
   });
@@ -627,7 +627,7 @@ describePg("aborted Pi follow-up recovery against real postgres", () => {
 
       const retried = await tick(claimBefore, red.api, NOW + MINUTE);
       expect(retried.queued).toBe(1);
-      expect(red.calls.getPR).toBe(2);
+      expect(red.calls.getPR).toBe(1);
       expect((await readPiFollowupAbortRecovery(store, sourceId))?.state).toBe("started");
       expect((await store.listInflight(20)).filter((row) => row.prNumber === 1330)).toHaveLength(1);
 
@@ -657,12 +657,12 @@ describePg("aborted Pi follow-up recovery against real postgres", () => {
 
       const confirmed = await tick(claimAfter, red2.api, NOW + MINUTE);
       expect(confirmed.queued).toBe(1);
-      expect(red2.calls.getPR).toBe(2);
+      expect(red2.calls.getPR).toBe(1);
       expect((await store.listInflight(20)).filter((row) => row.prNumber === 1331)).toHaveLength(1);
       const after = await withFreshStore(async (fresh) => tick(fresh, red2.api, NOW + 2 * MINUTE));
       expect(after.scanned).toBe(0);
       expect(after.queued).toBe(0);
-      expect(red2.calls.getPR).toBe(2);
+      expect(red2.calls.getPR).toBe(1);
     });
   });
 
@@ -790,7 +790,7 @@ describePg("aborted Pi follow-up recovery against real postgres", () => {
       const enqueueBefore = enqueueFaultStore(store, "before");
       const failed = await tick(enqueueBefore, red.api, NOW);
       expect(failed.deferred).toBe(1);
-      expect(red.calls.getPR).toBe(2);
+      expect(red.calls.getPR).toBe(1);
       const startingRec = await readPiFollowupAbortRecovery(store, sourceBefore);
       expect(startingRec?.state).toBe("starting");
       expect(startingRec?.dueAtMs).toBe(NOW + MINUTE);
@@ -798,10 +798,10 @@ describePg("aborted Pi follow-up recovery against real postgres", () => {
 
       const early = await withFreshStore(async (fresh) => tick(fresh, red.api, NOW + MINUTE - 1));
       expect(early.scanned).toBe(0);
-      expect(red.calls.getPR).toBe(2);
+      expect(red.calls.getPR).toBe(1);
       const retried = await tick(store, red.api, NOW + MINUTE);
       expect(retried.queued).toBe(1);
-      expect(red.calls.getPR).toBe(3);
+      expect(red.calls.getPR).toBe(2);
       expect((await store.listInflight(20)).filter((row) => row.prNumber === 1360)).toHaveLength(1);
       expect((await readPiFollowupAbortRecovery(store, sourceBefore))?.state).toBe("started");
 
@@ -822,14 +822,14 @@ describePg("aborted Pi follow-up recovery against real postgres", () => {
       const enqueueAfter = enqueueFaultStore(store, "after");
       const ambiguous = await tick(enqueueAfter, red2.api, NOW);
       expect(ambiguous.queued).toBe(1);
-      expect(red2.calls.getPR).toBe(2);
+      expect(red2.calls.getPR).toBe(1);
       expect((await readPiFollowupAbortRecovery(store, sourceAfter))?.state).toBe("started");
       const inflight = (await store.listInflight(20)).filter((row) => row.prNumber === 1361);
       expect(inflight).toHaveLength(1);
       const after = await withFreshStore(async (fresh) => tick(fresh, red2.api, NOW + 2 * MINUTE));
       expect(after.scanned).toBe(0);
       expect(after.queued).toBe(0);
-      expect(red2.calls.getPR).toBe(2);
+      expect(red2.calls.getPR).toBe(1);
     });
   });
 
@@ -914,7 +914,7 @@ describePg("aborted Pi follow-up recovery against real postgres", () => {
         issue: { state: "open", labels: [{ name: "jumi" }] },
         getPR: async () => {
           prReads += 1;
-          if (prReads === 2) {
+          if (prReads === 1) {
             await seedFailedRow({
               prNumber: 1402,
               issueNumber: 122,
@@ -1075,7 +1075,7 @@ describePg("aborted Pi follow-up recovery against real postgres", () => {
       const red = forge();
       const failed = await tick(enqueueFaultStore(store, "before"), red.api, NOW);
       expect(failed.deferred).toBe(1);
-      expect(red.calls.getPR).toBe(2);
+      expect(red.calls.getPR).toBe(1);
       expect((await readPiFollowupAbortRecovery(store, sourceId))?.state).toBe("starting");
       const moved = forge({
         pr: {

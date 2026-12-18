@@ -43,12 +43,20 @@ CREATE TABLE IF NOT EXISTS ${PI_FOLLOWUP_ABORT_RECOVERY_TABLE} (
   head_settled BOOLEAN NOT NULL DEFAULT FALSE,
   sit_pending BOOLEAN NOT NULL DEFAULT FALSE,
   park_pending BOOLEAN NOT NULL DEFAULT FALSE,
+  pending_transition TEXT,
+  pending_next_at_ms BIGINT,
+  pending_state TEXT,
+  pending_head_settled BOOLEAN,
   created_at_ms BIGINT NOT NULL DEFAULT 0,
   updated_at_ms BIGINT NOT NULL DEFAULT 0
 );
 ALTER TABLE ${PI_FOLLOWUP_ABORT_RECOVERY_TABLE} ADD COLUMN IF NOT EXISTS head_settled BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE ${PI_FOLLOWUP_ABORT_RECOVERY_TABLE} ADD COLUMN IF NOT EXISTS sit_pending BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE ${PI_FOLLOWUP_ABORT_RECOVERY_TABLE} ADD COLUMN IF NOT EXISTS park_pending BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE ${PI_FOLLOWUP_ABORT_RECOVERY_TABLE} ADD COLUMN IF NOT EXISTS pending_transition TEXT;
+ALTER TABLE ${PI_FOLLOWUP_ABORT_RECOVERY_TABLE} ADD COLUMN IF NOT EXISTS pending_next_at_ms BIGINT;
+ALTER TABLE ${PI_FOLLOWUP_ABORT_RECOVERY_TABLE} ADD COLUMN IF NOT EXISTS pending_state TEXT;
+ALTER TABLE ${PI_FOLLOWUP_ABORT_RECOVERY_TABLE} ADD COLUMN IF NOT EXISTS pending_head_settled BOOLEAN;
 CREATE INDEX IF NOT EXISTS pi_followup_abort_recoveries_due
   ON ${PI_FOLLOWUP_ABORT_RECOVERY_TABLE} (state, due_at_ms, source_job_id);
 CREATE INDEX IF NOT EXISTS ${PI_FOLLOWUP_ABORT_RECOVERY_TABLE}_head
@@ -84,6 +92,17 @@ export interface PiFollowupAbortRecovery {
   parkPending: boolean;
   createdAtMs: number;
   updatedAtMs: number;
+}
+
+/** One failed recovery transition persisted for paced retry (across restarts). */
+export interface PiFollowupAbortPendingTransition {
+  sourceJobId: number;
+  next: PiFollowupAbortRecovery;
+  expected: { state: PiFollowupAbortRecoveryState; checks: number };
+  nextAtMs: number;
+  attempts: number;
+  /** Count the applied transition in the applying tick's result (default true). */
+  reportOutcome?: boolean;
 }
 
 export function isAbortFailureText(text: string | null | undefined): boolean {
@@ -193,6 +212,7 @@ function recoveryRoot(store: object): object {
 }
 
 const memoryRecoveries = new WeakMap<object, Map<number, PiFollowupAbortRecovery>>();
+const memoryPendingTransitions = new WeakMap<object, Map<number, PiFollowupAbortPendingTransition>>();
 const memoryLocks = new WeakMap<object, Promise<void>>();
 
 function memoryMapFor(store: object): Map<number, PiFollowupAbortRecovery> {
@@ -203,6 +223,27 @@ function memoryMapFor(store: object): Map<number, PiFollowupAbortRecovery> {
     memoryRecoveries.set(root, map);
   }
   return map;
+}
+
+function memoryPendingMapFor(store: object): Map<number, PiFollowupAbortPendingTransition> {
+  const root = recoveryRoot(store);
+  let map = memoryPendingTransitions.get(root);
+  if (!map) {
+    map = new Map();
+    memoryPendingTransitions.set(root, map);
+  }
+  return map;
+}
+
+function clonePendingTransition(pending: PiFollowupAbortPendingTransition): PiFollowupAbortPendingTransition {
+  return {
+    sourceJobId: pending.sourceJobId,
+    next: { ...pending.next },
+    expected: { ...pending.expected },
+    nextAtMs: pending.nextAtMs,
+    attempts: pending.attempts,
+    ...(pending.reportOutcome === undefined ? {} : { reportOutcome: pending.reportOutcome }),
+  };
 }
 
 async function withMemoryLock<T>(store: object, fn: () => T | Promise<T>): Promise<T> {
@@ -405,6 +446,7 @@ export async function claimPiFollowupAbortRecovery(
   if (!sql) {
     return withMemoryLock(store, () => {
       const map = memoryMapFor(store);
+      if (memoryPendingMapFor(store).has(source.sourceJobId)) return undefined;
       const existing = map.get(source.sourceJobId);
       if (!existing) {
         const created: PiFollowupAbortRecovery = {
@@ -464,9 +506,14 @@ export async function claimPiFollowupAbortRecovery(
          due_at_ms = $8,
          updated_at_ms = $10,
          issue_number = CASE WHEN EXCLUDED.issue_number > 0
-           THEN EXCLUDED.issue_number ELSE ${PI_FOLLOWUP_ABORT_RECOVERY_TABLE}.issue_number END
+           THEN EXCLUDED.issue_number ELSE ${PI_FOLLOWUP_ABORT_RECOVERY_TABLE}.issue_number END,
+         pending_transition = NULL,
+         pending_next_at_ms = NULL,
+         pending_state = NULL,
+         pending_head_settled = NULL
        WHERE ${PI_FOLLOWUP_ABORT_RECOVERY_TABLE}.state IN ('active', 'claimed')
          AND ${PI_FOLLOWUP_ABORT_RECOVERY_TABLE}.due_at_ms <= $10
+         AND ${PI_FOLLOWUP_ABORT_RECOVERY_TABLE}.pending_transition IS NULL
        RETURNING ${RECOVERY_COLUMNS}`,
       [
         source.sourceJobId,
@@ -503,6 +550,7 @@ export async function writePiFollowupAbortRecovery(
       if (!current) return false;
       if (current.state !== expected.state || current.checks !== expected.checks) return false;
       map.set(next.sourceJobId, { ...next });
+      memoryPendingMapFor(store).delete(next.sourceJobId);
       return true;
     });
   }
@@ -510,9 +558,12 @@ export async function writePiFollowupAbortRecovery(
   const rows = asRows<{ source_job_id: unknown }>(
     await sql.unsafe(
       `UPDATE ${PI_FOLLOWUP_ABORT_RECOVERY_TABLE} SET state = $2, due_at_ms = $3, deferrals = $4,
+           checks = $18,
            issue_number = $5, claim_token = $6, claimed_at_ms = $7, recovery_delivery = $8,
            recovery_job_key = $9, retired_reason = $10, retired_at_ms = $11, updated_at_ms = $12,
-           head_settled = $15, sit_pending = $16, park_pending = $17
+           head_settled = $15, sit_pending = $16, park_pending = $17,
+           pending_transition = NULL, pending_next_at_ms = NULL,
+           pending_state = NULL, pending_head_settled = NULL
        WHERE source_job_id = $1 AND state = $13 AND checks = $14
        RETURNING source_job_id`,
       [
@@ -533,7 +584,166 @@ export async function writePiFollowupAbortRecovery(
         next.headSettled,
         next.sitPending,
         next.parkPending,
+        next.checks,
       ]
+    )
+  );
+  return rows.length > 0;
+}
+
+function parsePendingTransition(raw: unknown): PiFollowupAbortPendingTransition | undefined {
+  if (raw == null) return undefined;
+  let value: unknown = raw;
+  if (typeof raw === "string") {
+    if (raw.trim() === "") return undefined;
+    try {
+      value = JSON.parse(raw);
+    } catch {
+      return undefined;
+    }
+  }
+  if (!value || typeof value !== "object") return undefined;
+  const pending = value as Partial<PiFollowupAbortPendingTransition>;
+  if (
+    typeof pending.sourceJobId !== "number" ||
+    typeof pending.nextAtMs !== "number" ||
+    typeof pending.attempts !== "number" ||
+    !pending.next ||
+    typeof pending.next !== "object" ||
+    !pending.expected ||
+    typeof pending.expected !== "object"
+  ) {
+    return undefined;
+  }
+  return clonePendingTransition(pending as PiFollowupAbortPendingTransition);
+}
+
+export async function readPiFollowupAbortPendingTransition(
+  store: object,
+  sourceJobId: number
+): Promise<PiFollowupAbortPendingTransition | undefined> {
+  const sql = sqlFor(store);
+  if (!sql) {
+    const pending = memoryPendingMapFor(store).get(sourceJobId);
+    return pending ? clonePendingTransition(pending) : undefined;
+  }
+  await ensurePiFollowupAbortRecoveryTable(sql);
+  const rows = asRows<Record<string, unknown>>(
+    await sql.unsafe(
+      `SELECT pending_transition FROM ${PI_FOLLOWUP_ABORT_RECOVERY_TABLE} WHERE source_job_id = $1 LIMIT 1`,
+      [sourceJobId]
+    )
+  );
+  return parsePendingTransition(rows[0]?.pending_transition);
+}
+
+/** Persist one pending transition against the durable row's current state/version. */
+export async function writePiFollowupAbortPendingTransition(
+  store: object,
+  pending: PiFollowupAbortPendingTransition,
+  expected: { state: PiFollowupAbortRecoveryState; checks: number }
+): Promise<boolean> {
+  const sql = sqlFor(store);
+  if (!sql) {
+    return withMemoryLock(store, () => {
+      const current = memoryMapFor(store).get(pending.sourceJobId);
+      if (!current || current.state === "retired" || current.state === "exhausted") return false;
+      if (current.state !== expected.state || current.checks !== expected.checks) return false;
+      memoryPendingMapFor(store).set(pending.sourceJobId, clonePendingTransition(pending));
+      return true;
+    });
+  }
+  await ensurePiFollowupAbortRecoveryTable(sql);
+  const rows = asRows<{ source_job_id: unknown }>(
+    await sql.unsafe(
+      `UPDATE ${PI_FOLLOWUP_ABORT_RECOVERY_TABLE} SET pending_transition = $2, pending_next_at_ms = $3,
+           pending_state = $4, pending_head_settled = $5
+       WHERE source_job_id = $1 AND state = $6 AND checks = $7
+         AND state NOT IN ('retired', 'exhausted')
+       RETURNING source_job_id`,
+      [
+        pending.sourceJobId,
+        JSON.stringify(pending),
+        pending.nextAtMs,
+        pending.next.state,
+        pending.next.headSettled,
+        expected.state,
+        expected.checks,
+      ]
+    )
+  );
+  return rows.length > 0;
+}
+
+export async function clearPiFollowupAbortPendingTransition(store: object, sourceJobId: number): Promise<void> {
+  const sql = sqlFor(store);
+  if (!sql) {
+    memoryPendingMapFor(store).delete(sourceJobId);
+    return;
+  }
+  await ensurePiFollowupAbortRecoveryTable(sql);
+  await sql.unsafe(
+    `UPDATE ${PI_FOLLOWUP_ABORT_RECOVERY_TABLE} SET pending_transition = NULL, pending_next_at_ms = NULL,
+         pending_state = NULL, pending_head_settled = NULL
+     WHERE source_job_id = $1`,
+    [sourceJobId]
+  );
+}
+
+export async function listDuePiFollowupAbortPendingTransitions(
+  store: object,
+  nowMs: number,
+  limit?: number
+): Promise<PiFollowupAbortPendingTransition[]> {
+  const cap = cappedCandidateLimit(limit);
+  const sql = sqlFor(store);
+  if (!sql) {
+    return [...memoryPendingMapFor(store).values()]
+      .filter((pending) => pending.nextAtMs <= nowMs)
+      .sort((a, b) => a.nextAtMs - b.nextAtMs || a.sourceJobId - b.sourceJobId)
+      .slice(0, cap)
+      .map(clonePendingTransition);
+  }
+  await ensurePiFollowupAbortRecoveryTable(sql);
+  const rows = asRows<Record<string, unknown>>(
+    await sql.unsafe(
+      `SELECT pending_transition FROM ${PI_FOLLOWUP_ABORT_RECOVERY_TABLE}
+       WHERE pending_transition IS NOT NULL AND pending_next_at_ms IS NOT NULL AND pending_next_at_ms <= $1
+       ORDER BY pending_next_at_ms ASC, source_job_id ASC
+       LIMIT $2`,
+      [nowMs, cap]
+    )
+  );
+  const out: PiFollowupAbortPendingTransition[] = [];
+  for (const row of rows) {
+    const pending = parsePendingTransition(row.pending_transition);
+    if (pending) out.push(pending);
+  }
+  return out;
+}
+
+/** Advance the durable retry deadline of an exhausted sit repair without a full reread. */
+export async function reschedulePiFollowupAbortSitRepairDue(
+  store: object,
+  sourceJobId: number,
+  dueAtMs: number
+): Promise<boolean> {
+  const sql = sqlFor(store);
+  if (!sql) {
+    return withMemoryLock(store, () => {
+      const current = memoryMapFor(store).get(sourceJobId);
+      if (!current || current.state !== "exhausted" || !current.sitPending) return false;
+      memoryMapFor(store).set(sourceJobId, { ...current, dueAtMs });
+      return true;
+    });
+  }
+  await ensurePiFollowupAbortRecoveryTable(sql);
+  const rows = asRows<{ source_job_id: unknown }>(
+    await sql.unsafe(
+      `UPDATE ${PI_FOLLOWUP_ABORT_RECOVERY_TABLE} SET due_at_ms = $2
+       WHERE source_job_id = $1 AND state = 'exhausted' AND sit_pending = TRUE
+       RETURNING source_job_id`,
+      [sourceJobId, dueAtMs]
     )
   );
   return rows.length > 0;
@@ -635,18 +845,26 @@ function cappedCandidateLimit(limit: number | undefined): number {
 }
 
 /** First unretired failed recovery-job row on a saved abort, for ledger-only exhaustion. */
-export async function findAbortedPiFollowupRecoveryJob(store: object): Promise<number | undefined> {
+export async function findAbortedPiFollowupRecoveryJob(
+  store: object,
+  nowMs: number = Number.MAX_SAFE_INTEGER
+): Promise<number | undefined> {
   const sql = sqlFor(store);
   if (!sql) {
     const rows = memoryRowsFor(store) ?? [];
     const map = memoryMapFor(store);
+    const pending = memoryPendingMapFor(store);
     for (const row of rows) {
       if (row.kind !== "follow-up" || row.state !== "failed") continue;
       if (!isAbortRetryDelivery(row.delivery)) continue;
       if (row.cancelRequested === true || row.resultMarkdown) continue;
       if (!isAbortFailureText(row.error)) continue;
       const rec = map.get(row.id);
-      if (rec && rec.state !== "active" && rec.state !== "claimed" && rec.state !== "starting") continue;
+      if (rec) {
+        if (rec.state !== "active" && rec.state !== "claimed" && rec.state !== "starting") continue;
+        if (rec.dueAtMs > nowMs) continue;
+        if (pending.has(row.id)) continue;
+      }
       return row.id;
     }
     return undefined;
@@ -662,9 +880,17 @@ export async function findAbortedPiFollowupRecoveryJob(store: object): Promise<n
          AND r.error ILIKE '%The operation was aborted%'
          AND r.cancel_requested = FALSE
          AND r.result_markdown IS NULL
-         AND (rec.source_job_id IS NULL OR rec.state IN ('active', 'claimed', 'starting'))
+         AND (
+           rec.source_job_id IS NULL
+           OR (
+             rec.state IN ('active', 'claimed', 'starting')
+             AND rec.due_at_ms <= $1
+             AND rec.pending_transition IS NULL
+           )
+         )
        ORDER BY r.id ASC
-       LIMIT 1`
+       LIMIT 1`,
+      [nowMs]
     )
   );
   return rows[0] ? num(rows[0].id) : undefined;
@@ -723,14 +949,22 @@ export async function listDuePiFollowupAbortCandidates(
     const rowsById = new Map(rows.map((row) => [row.id, row]));
     const candidates: Array<PiFollowupAbortCandidate & { stale: boolean }> = [];
     const settledHeads = new Set<string>();
+    const pendingMap = memoryPendingMapFor(store);
     for (const recovery of map.values()) {
-      if (recovery.state === "exhausted" || (recovery.state === "retired" && recovery.headSettled)) {
+      const pendingTarget = pendingMap.get(recovery.sourceJobId)?.next;
+      if (
+        recovery.state === "exhausted" ||
+        (recovery.state === "retired" && recovery.headSettled) ||
+        pendingTarget?.state === "exhausted" ||
+        (pendingTarget?.state === "retired" && pendingTarget.headSettled)
+      ) {
         settledHeads.add(
           `${recovery.owner.toLowerCase()}/${recovery.repo.toLowerCase()}#${recovery.prNumber}:${recovery.headSha.toLowerCase()}`
         );
       }
       if (recovery.state !== "active" && recovery.state !== "claimed" && recovery.state !== "starting") continue;
       if (recovery.dueAtMs > nowMs) continue;
+      if (pendingMap.has(recovery.sourceJobId)) continue;
       const source = rowsById.get(recovery.sourceJobId);
       const current =
         source !== undefined &&
@@ -785,6 +1019,7 @@ export async function listDuePiFollowupAbortCandidates(
          FROM ${PI_FOLLOWUP_ABORT_RECOVERY_TABLE} rec
          LEFT JOIN review_jobs r ON r.id = rec.source_job_id
          WHERE rec.state IN ('active', 'claimed', 'starting') AND rec.due_at_ms <= $1
+           AND rec.pending_transition IS NULL
          UNION ALL
          SELECT r.id AS source_job_id, 1 AS untracked, NULL::text AS state, $1::bigint AS due_at_ms, 0 AS stale
          FROM review_jobs r
@@ -807,6 +1042,8 @@ export async function listDuePiFollowupAbortCandidates(
                  AND (
                    same_head.state = 'exhausted'
                    OR (same_head.state = 'retired' AND same_head.head_settled = TRUE)
+                   OR same_head.pending_state = 'exhausted'
+                   OR (same_head.pending_state = 'retired' AND same_head.pending_head_settled = TRUE)
                  )
              )
            )
