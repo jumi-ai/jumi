@@ -547,10 +547,11 @@ describe("pi scope and chain", () => {
     expect(out).toEqual({ scope: "private", visibilityFailed: true });
   });
 
-  test("the chain follows the allowlist order capped at two", () => {
+  test("the chain follows the deployment allowlist order capped at two", () => {
     const deployment = { mode: "legacy" as const, catalog: {}, allowlist: ["a", "b", "c"] };
     expect(piChainForJob(deployment)).toEqual(["a", "b"]);
-    expect(piChainForJob(deployment, ["c", "b", "a"])).toEqual(["c", "b"]);
+    // Repository narrowing keeps deployment order before any writer routing.
+    expect(piChainForJob(deployment, ["c", "b", "a"])).toEqual(["a", "b"]);
     expect(piScopeRefusalReason("o", "r", false)).toContain("private");
     expect(piScopeRefusalReason("o", "r", true)).toContain("unreadable");
   });

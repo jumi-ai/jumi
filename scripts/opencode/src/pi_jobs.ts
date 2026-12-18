@@ -137,6 +137,7 @@ import {
   refreshPiWorkerPrBody,
 } from "./pi_pr_body.ts";
 import { handlePiRedCiNoChanges } from "./pi_red_ci.ts";
+import { piRouteStatusDescription, resolvePiRepoRoutes } from "./pi_repo_routes.ts";
 import { runPiReviewAttempt } from "./pi_review.ts";
 import { tryPublishPiCarry } from "./pi_review_carry.ts";
 import { loadPiReviewBaseInstructions } from "./pi_review_instructions.ts";
@@ -155,12 +156,7 @@ import type { IssueApi, Pull, ReviewApi } from "./ports.ts";
 import type { ProvenanceStore } from "./provenance.ts";
 import { decideQuotaRetry, type QuotaWaitDecision, QuotaWaitError } from "./quota.ts";
 import type { CiGateWait } from "./repo_settings.ts";
-import {
-  failOpenLoadFromSnapshot,
-  isAutoRerunFlakesEnabled,
-  isReviewDraftsEnabled,
-  loadDefaultBranchSettings,
-} from "./repo_settings.ts";
+import { failOpenLoadFromSnapshot, isAutoRerunFlakesEnabled, isReviewDraftsEnabled } from "./repo_settings.ts";
 import {
   inspectOtherChecks,
   type PersistReviewResult,
@@ -615,10 +611,35 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
   // Order-first routing (jumi#1331): with the toggle on, ordering sees the
   // whole eligible allowlist, then the ordered result is capped at
   // `PI_HOP_MAX_ROUTES`. Routing off keeps the pre-capped chain directly.
+  // Repository allowed_runners narrows every attempt, retry and hop from the
+  // merged default branch only (never the PR head); invalid/empty fails closed.
+  const repoRoutes = await resolvePiRepoRoutes({
+    api: opts.api,
+    owner: opts.owner,
+    repo: opts.repo,
+    deploymentAllowlist: opts.deployment.allowlist,
+    ...(opts.repoAllowed !== undefined ? { repoAllowed: opts.repoAllowed } : {}),
+    diagBase: { review: `${opts.owner}/${opts.repo}#${opts.prNumber}`, head: opts.headSha },
+    log,
+    // No catch around the status: the skip is already persisted, so a
+    // publish failure propagates and the tick retries the notice instead
+    // of settling skipped with no failure status on the PR.
+    publish: async (reason) => {
+      await persistPi({ kind: "skip", reason });
+      await opts.api.createCommitStatus(opts.owner, opts.repo, opts.headSha, {
+        state: "failure",
+        context: "jumi/opencode-review",
+        description: piRouteStatusDescription(reason),
+        target_url: (pr as unknown as { html_url?: string }).html_url,
+      });
+    },
+  });
+  if (repoRoutes.failedClosed) return { status: "skipped", reason: repoRoutes.reason };
+  const repoAllowed = repoRoutes.repoAllowed;
   const piReviewRoutingEnabled = opts.deployment.writerReviewRouting === true;
   const names = piReviewRoutingEnabled
-    ? piEligibleRoutesForJob(opts.deployment, opts.repoAllowed)
-    : piChainForJob(opts.deployment, opts.repoAllowed);
+    ? piEligibleRoutesForJob(opts.deployment, repoAllowed)
+    : piChainForJob(opts.deployment, repoAllowed);
   if (names.length === 0) {
     const reason = "pi refused: no Pi route is allowlisted for this job";
     await persistPi({ kind: "error", error: reason });
@@ -649,12 +670,12 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
     opts.deployment.catalog,
     opts.deployment.allowlist,
     {
-      ...(opts.repoAllowed !== undefined ? { repoAllowed: opts.repoAllowed } : {}),
+      ...(repoAllowed !== undefined ? { repoAllowed } : {}),
     }
   );
   if (
     scope === "private" &&
-    !piChainAdmitsPrivateScope(piReviewRoutes, opts.deployment.catalog, opts.deployment.allowlist, opts.repoAllowed)
+    !piChainAdmitsPrivateScope(piReviewRoutes, opts.deployment.catalog, opts.deployment.allowlist, repoAllowed)
   ) {
     const reason = piScopeRefusalReason(opts.owner, opts.repo, visibilityFailed);
     log(reason);
@@ -668,18 +689,12 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
   // Draft / WIP gate mirrors the legacy review dispatch: a draft reviews
   // only when the default branch opts in via `review_drafts`. Fail-open to
   // today's skip so an unreadable file never reviews a draft by accident.
-  try {
-    const { load: draftLoad } = await loadDefaultBranchSettings(opts.api, opts.owner, opts.repo, undefined, log);
-    const draftsEnabled = draftLoad.state === "valid" ? isReviewDraftsEnabled(draftLoad) : false;
-    const draftSkip = skipReasonForDraft(pr, draftsEnabled);
-    if (draftSkip) {
-      log(`${opts.owner}/${opts.repo}#${opts.prNumber} skipped: ${draftSkip}`);
-      await persistPi({ kind: "skip", reason: draftSkip });
-      return { status: "skipped", reason: draftSkip };
-    }
-  } catch {
-    // Fail-open: an unexpected mode-gate failure still runs the review and
-    // the publisher below applies its own draft check.
+  const draftsEnabled = repoRoutes.load.state === "valid" ? isReviewDraftsEnabled(repoRoutes.load) : false;
+  const draftSkip = skipReasonForDraft(pr, draftsEnabled);
+  if (draftSkip) {
+    log(`${opts.owner}/${opts.repo}#${opts.prNumber} skipped: ${draftSkip}`);
+    await persistPi({ kind: "skip", reason: draftSkip });
+    return { status: "skipped", reason: draftSkip };
   }
 
   // CI gate mirrors the legacy review dispatch: failing or pending CI skips
@@ -955,7 +970,7 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
       routes: piReviewRoutes.length === 1 ? [piReviewRoutes[0]!] : [piReviewRoutes[0]!, piReviewRoutes[1]!],
       catalog: opts.deployment.catalog,
       deploymentAllowlist: opts.deployment.allowlist,
-      ...(opts.repoAllowed !== undefined ? { repoAllowed: opts.repoAllowed } : {}),
+      ...(repoAllowed !== undefined ? { repoAllowed } : {}),
       scope,
       role,
       lease,
@@ -1441,6 +1456,31 @@ export async function runPiWorkerJob(
   const savePi = async (result: PersistReviewResult): Promise<void> => {
     await save({ ...result, harnessMode: "pi" });
   };
+  // A worker note lands where the job started: follow-up and conflict jobs run
+  // on their PR, so it belongs there; implement jobs have no PR.
+  // Best-effort by default (the pre-existing setup-failure note); a
+  // settings denial passes `rethrow` so a failed note propagates and the
+  // tick retries it instead of settling skipped with no explanation.
+  const publishWorkerNote = async (reason: string, noteOpts?: { rethrow?: boolean }): Promise<void> => {
+    const index =
+      (opts.kind === "follow-up" || opts.kind === "conflict") && opts.prNumber !== undefined
+        ? opts.prNumber
+        : undefined;
+    const posted = upsertWorkerComment(
+      opts.api,
+      opts.owner,
+      opts.repo,
+      opts.issueNumber,
+      opts.config.botUsername,
+      reason,
+      index !== undefined ? { index } : undefined
+    );
+    if (noteOpts?.rethrow) {
+      await posted;
+    } else {
+      await posted.catch(() => undefined);
+    }
+  };
   const intent: PiWorkerIntent =
     opts.kind === "implement" ? "implement" : opts.kind === "follow-up" ? "follow-up" : "conflict";
   const role: PiAttemptRole = intent;
@@ -1487,10 +1527,28 @@ export async function runPiWorkerJob(
     if (gate) return gate;
   }
 
+  // Repository allowed_runners narrows every attempt, retry and hop from the
+  // merged default branch only (never the PR head); invalid/empty fails closed.
+  const repoRoutes = await resolvePiRepoRoutes({
+    api: opts.api,
+    owner: opts.owner,
+    repo: opts.repo,
+    ...(opts.defaultBranch !== undefined ? { defaultBranch: opts.defaultBranch } : {}),
+    deploymentAllowlist: opts.deployment.allowlist,
+    ...(opts.repoAllowed !== undefined ? { repoAllowed: opts.repoAllowed } : {}),
+    diagBase: { job: `${opts.owner}/${opts.repo}#${opts.issueNumber}` },
+    log,
+    publish: (reason) => publishWorkerNote(reason, { rethrow: true }),
+  });
+  if (repoRoutes.failedClosed) {
+    await savePi({ kind: "skip", reason: repoRoutes.reason });
+    return { status: "skipped", reason: repoRoutes.reason };
+  }
+  const repoAllowed = repoRoutes.repoAllowed;
   const piWorkerRoutingEnabled = opts.deployment.writerReviewRouting === true;
   const names = piWorkerRoutingEnabled
-    ? piEligibleRoutesForJob(opts.deployment, opts.repoAllowed)
-    : piChainForJob(opts.deployment, opts.repoAllowed);
+    ? piEligibleRoutesForJob(opts.deployment, repoAllowed)
+    : piChainForJob(opts.deployment, repoAllowed);
   if (names.length === 0) {
     const reason = "pi refused: no Pi route is allowlisted for this job";
     await savePi({ kind: "error", error: reason });
@@ -1521,12 +1579,12 @@ export async function runPiWorkerJob(
     opts.deployment.catalog,
     opts.deployment.allowlist,
     {
-      ...(opts.repoAllowed !== undefined ? { repoAllowed: opts.repoAllowed } : {}),
+      ...(repoAllowed !== undefined ? { repoAllowed } : {}),
     }
   );
   if (
     scope === "private" &&
-    !piChainAdmitsPrivateScope(piWorkerRoutes, opts.deployment.catalog, opts.deployment.allowlist, opts.repoAllowed)
+    !piChainAdmitsPrivateScope(piWorkerRoutes, opts.deployment.catalog, opts.deployment.allowlist, repoAllowed)
   ) {
     const reason = piScopeRefusalReason(opts.owner, opts.repo, visibilityFailed);
     log(reason);
@@ -1804,17 +1862,7 @@ export async function runPiWorkerJob(
     if (setup.ran) {
       piRepoSetupBlock = setup.promptBlock;
       if (setup.failureReason) {
-        const needsIndex = (opts.kind === "follow-up" || opts.kind === "conflict") && opts.prNumber !== undefined;
-        const index = needsIndex ? opts.prNumber : undefined;
-        await upsertWorkerComment(
-          opts.api,
-          opts.owner,
-          opts.repo,
-          opts.issueNumber,
-          opts.config.botUsername,
-          setup.failureReason,
-          index !== undefined ? { index } : undefined
-        ).catch(() => undefined);
+        await publishWorkerNote(setup.failureReason);
         await release?.cleanup().catch(() => undefined);
         await savePi({
           kind: "skip",
@@ -1920,7 +1968,7 @@ export async function runPiWorkerJob(
       routes: piWorkerRoutes.length === 1 ? [piWorkerRoutes[0]!] : [piWorkerRoutes[0]!, piWorkerRoutes[1]!],
       catalog: opts.deployment.catalog,
       deploymentAllowlist: opts.deployment.allowlist,
-      ...(opts.repoAllowed !== undefined ? { repoAllowed: opts.repoAllowed } : {}),
+      ...(repoAllowed !== undefined ? { repoAllowed } : {}),
       scope,
       role,
       lease,

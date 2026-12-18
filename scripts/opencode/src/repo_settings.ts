@@ -1155,7 +1155,10 @@ export type RepoChainApply<T> =
  * open with a log); the `invalid`/`empty` publish runs after the `catch` so
  * a publish failure propagates instead of continuing on the full chain.
  * The caller passes its own `publish` (review status, worker comment, PR
- * sticky) and returns `skipped` when `failedClosed` is true.
+ * sticky) and returns `skipped` when `failedClosed` is true. An empty or
+ * undefined chain stays silent only without a `preloaded` snapshot: with
+ * one, `resolveRepoChain` still decides `invalid`/`empty`/unrestricted
+ * against the empty base chain, so a settings denial publishes there too.
  */
 export async function applyRepoChain<T extends { name: string }>(opts: {
   api: RepoSettingsFileApi;
@@ -1173,7 +1176,13 @@ export async function applyRepoChain<T extends { name: string }>(opts: {
   preloaded?: SettingsSnapshot;
 }): Promise<RepoChainApply<T>> {
   const base = opts.chain ? [...opts.chain] : undefined;
-  if (!opts.chain || opts.chain.length === 0) return { failedClosed: false, chain: base, narrowed: false };
+  // Legacy callers pass no `preloaded` (or guard on a non-empty chain), so
+  // an empty chain keeps its silent return; a preloaded snapshot falls
+  // through to `resolveRepoChain`, which fails closed on an invalid file
+  // or an allow-list matching no (empty) chain entry.
+  if ((!opts.chain || opts.chain.length === 0) && !opts.preloaded) {
+    return { failedClosed: false, chain: base, narrowed: false };
+  }
   let resolution: RepoChainResolution<T>;
   try {
     resolution = await resolveRepoChain({
