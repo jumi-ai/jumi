@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, beforeEach, expect, test } from "bun:test";
+import { existsSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -169,13 +170,13 @@ function git(cwd: string, args: string[], env?: Record<string, string>): string 
   return proc.stdout.toString().trim();
 }
 
-function pushedRecord(sha: string): PiFirstPrRecord {
+function pushedRecord(sha: string, generation = 0): PiFirstPrRecord {
   return {
     version: 1,
     phase: "pushed",
     jobId: 4242,
     delivery: "delivery-4242",
-    generation: 0,
+    generation,
     taskFingerprint: piFirstPrTaskFingerprint({
       owner: "kirmanak",
       repo: "demo",
@@ -266,9 +267,19 @@ describePg("pi first-pr publication against real postgres", () => {
     ]);
     expect(claimResults.filter(Boolean)).toHaveLength(1);
     expect((await reopened.get(KEY))?.record?.schedulingAttempted).toBe(true);
+    // A same-generation create still cannot replace the active row, but a
+    // strictly newer generation deliberately abandons and replaces it.
+    expect(await reopened.create(KEY, pushedRecord(sha))).toBe(false);
+    expect(await reopened.create(KEY, { ...pushedRecord(sha, 1), jobId: 5555 })).toBe(true);
+    const replaced = await reopened.get(KEY);
+    expect(replaced?.record?.generation).toBe(1);
+    expect(replaced?.record?.jobId).toBe(5555);
+    expect(replaced?.record?.phase).toBe("pushed");
+    // An older generation can never write over the newer row.
+    expect(await reopened.create(KEY, pushedRecord(sha))).toBe(false);
   });
 
-  test("real worker tick resumed by router reclaim after restart creates one PR with no second model run", async () => {
+  test("rate-limited convention GET after push: real worker tick resumed by router reclaim after restart and checkout removal creates one PR with no second model run", async () => {
     if (!pgDatabaseUrl) return;
     restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
     const seed = await mkdtemp(join(tmpdir(), "jumi-pi-firstpr-pg-seed-"));
@@ -294,7 +305,26 @@ describePg("pi first-pr publication against real postgres", () => {
       };
 
       let modelCalls = 0;
-      let getIssueFailures = 1;
+      let checkoutCalls = 0;
+      // Injected clock: the pi seams and the worker ticks read fakeNow, so
+      // the rate-limit wait, the reclaim expiry and the durable record
+      // timestamps all advance only when the test advances it.
+      let fakeNow = Date.now();
+      let conventionRateLimited = false;
+      let conventionConsumed = false;
+      const conventionRateLimitError = (): Error => {
+        const err = new Error(
+          "GitHub API GET /repos/kirmanak/demo/contents/.jumi.yml \u2192 403: API rate limit exceeded"
+        );
+        (err as unknown as { githubRateLimit: unknown }).githubRateLimit = {
+          status: 403,
+          isRateLimit: true,
+          remaining: "0",
+          resetAtMs: fakeNow + 60_000,
+          retryAfterMs: 1_000,
+        };
+        return err;
+      };
       const createCalls: Array<{ head: string; base: string; body: string }> = [];
       const scheduleCalls: number[] = [];
       const pulls: Array<Record<string, unknown>> = [];
@@ -389,11 +419,20 @@ describePg("pi first-pr publication against real postgres", () => {
       const anyApi = base as unknown as Record<string, unknown>;
       anyApi["getBranchHeadSha"] = async (_o: string, _r: string, branch: string) => {
         const sha = bareSha(branch);
+        // Arm the convention rate limit once the pushed branch is readable:
+        // the push has landed locally, the next settings GET is limited.
+        if (sha && branch === BRANCH && !conventionConsumed) {
+          conventionConsumed = true;
+          conventionRateLimited = true;
+        }
         if (!sha) throw new Error(`GitHub API GET /repos/kirmanak/demo/branches/${branch} → 404: Not Found`);
         return sha;
       };
       anyApi["listPulls"] = async () => [...pulls];
-      anyApi["getRepoFile"] = async () => ({ found: true, content: "automerge: true\n" });
+      anyApi["getRepoFile"] = async () => {
+        if (conventionRateLimited) throw conventionRateLimitError();
+        return { found: true, content: "automerge: true\n" };
+      };
       anyApi["getPRFiles"] = async () => [];
       anyApi["getBranch"] = async () => ({
         protected: true,
@@ -424,23 +463,16 @@ describePg("pi first-pr publication against real postgres", () => {
       anyApi["getCollaboratorPermission"] = async () => ({ permission: "write", role_name: "write" });
       anyApi["addIssueLabel"] = async () => undefined;
 
-      const originalGetIssue = (base as unknown as { getIssue: never }).getIssue;
-      (base as unknown as { getIssue: never }).getIssue = (async (...args: unknown[]) => {
-        if (getIssueFailures > 0 && bareSha(BRANCH)) {
-          getIssueFailures -= 1;
-          throw new Error("GitHub API GET /repos/kirmanak/demo/issues/12 → 500: boom");
-        }
-        return (originalGetIssue as (...a: unknown[]) => Promise<unknown>)(...args);
-      }) as never;
-
       const seams: PiJobSeams = {
         sandboxAvailable: true,
+        nowMs: () => fakeNow,
         sessionDepsFor: async (_route, _sessionId) => {
           modelCalls += 1;
           const { runtime, model } = await makeLoopback(implementSteps());
           return { modelRuntime: runtime, model, allowedFetchHosts: ["127.0.0.1"] };
         },
         prepareCheckout: async (workdir: string) => {
+          checkoutCalls += 1;
           await rm(workdir, { recursive: true, force: true });
           git(process.cwd(), ["clone", "-q", bare, workdir]);
           git(workdir, ["checkout", "-qb", BRANCH, "origin/main"]);
@@ -464,6 +496,7 @@ describePg("pi first-pr publication against real postgres", () => {
         }) as never,
         piDeployment: piDeployment(),
         piSeams: seams,
+        now: () => fakeNow,
       };
 
       const storeA = new PgReviewJobStore(sql);
@@ -476,26 +509,53 @@ describePg("pi first-pr publication against real postgres", () => {
       const recordA = await storeA.firstPrPublications.get(KEY);
       expect(recordA?.record?.phase).toBe("pushed");
       expect(recordA?.record?.verifiedSha).toBe(pushedSha);
+      // The convention GET was rate-limited after the push landed, so no
+      // create was attempted and the durable record is the only evidence.
+      expect(conventionRateLimited).toBe(true);
+      expect(checkoutCalls).toBe(1);
+
+      // Remove the checkout entirely: the retry must publish from the
+      // durable record alone, without cloning or running the model again.
+      const checkoutDir = join(work, "jumi-pi-kirmanak-demo-12");
+      expect(existsSync(checkoutDir)).toBe(true);
+      await rm(checkoutDir, { recursive: true, force: true });
+      expect(existsSync(checkoutDir)).toBe(false);
+      conventionRateLimited = false;
+      fakeNow += 120_000;
 
       // Restart: a fresh store on the same database, the dead attempt marked
-      // leased-expired, then the router reclaim requeues the same row.
+      // leased-expired on the injected clock, then the router reclaim
+      // requeues the same row. A duplicate delivery wakes the same row.
       const storeB = new PgReviewJobStore(sql);
       await sql.unsafe(
-        "UPDATE review_jobs SET state = 'leased', leased_by = 'dead-pod', leased_until = NOW() - interval '1 second' WHERE id = $1",
-        [recordA!.record!.jobId]
+        "UPDATE review_jobs SET state = 'leased', leased_by = 'dead-pod', leased_until = $2::timestamptz WHERE id = $1",
+        [recordA!.record!.jobId, new Date(fakeNow - 1_000).toISOString()]
       );
-      const reclaimed = await storeB.reclaimExpired(10, new Date(), 60_000, ["implement"]);
+      const reclaimed = await storeB.reclaimExpired(10, new Date(fakeNow), 60_000, ["implement"]);
       expect(reclaimed.requeued.map((row) => row.id)).toContain(recordA!.record!.jobId);
       await storeB.enqueueIssue(makeIssueJob({ delivery: "delivery-duplicate" }));
-      await processWorkerTick(storeB, config, base as unknown as never, "worker-b", extras, () => undefined);
+      // Duplicate wakes race the lease: exactly one tick wins the row and
+      // publishes; the loser leases nothing.
+      await Promise.all([
+        processWorkerTick(storeB, config, base as unknown as never, "worker-b1", extras, () => undefined),
+        processWorkerTick(storeB, config, base as unknown as never, "worker-b2", extras, () => undefined),
+      ]);
 
       const row = await storeB.get(recordA!.record!.jobId);
       expect(row?.state).toBe("succeeded");
       expect(modelCalls).toBe(1);
+      expect(checkoutCalls).toBe(1);
+      expect(existsSync(checkoutDir)).toBe(false);
       expect(createCalls).toHaveLength(1);
+      expect(createCalls[0]?.head).toBe(BRANCH);
+      expect(createCalls[0]?.base).toBe("main");
       expect(createCalls[0]?.body).toContain("Fixes #12");
       expect(scheduleCalls).toEqual([21]);
       expect(bareSha(BRANCH)).toBe(pushedSha);
+      const finalRecord = await storeB.firstPrPublications.get(KEY);
+      expect(finalRecord?.record?.phase).toBe("created");
+      expect(finalRecord?.record?.verifiedSha).toBe(pushedSha);
+      expect(finalRecord?.record?.updatedAt).toBe(fakeNow);
       const lookup = await storeB.provenance.lookupByHead("github", "kirmanak", "demo", pushedSha!);
       expect(lookup.status).toBe("known");
       expect(lookup.contributors.length).toBeGreaterThan(0);

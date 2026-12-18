@@ -833,7 +833,18 @@ export async function resumePiFirstPrPublication(ctx: PiFirstPrContext): Promise
       body: ctx.body,
     }) === record.taskFingerprint;
   if (record.phase === "stopped" && (!generationMatches || !taskMatches)) return undefined;
+  // A strictly newer generation (a latch clear deliberately retries the
+  // issue) abandons the older record: return undefined so normal flow
+  // proceeds, and the generation-aware `create` in
+  // `publishPiFirstPrAfterCommit` replaces the older-generation row. The
+  // record itself is left untouched here — no stale job may transition it.
+  if (ctx.generation !== undefined && ctx.generation > record.generation) {
+    await requireLease(ctx, row);
+    return undefined;
+  }
   if (!generationMatches) {
+    // Strictly older generation: this stale job cannot write, but the
+    // record stays intact for the newer-generation job that owns it.
     await requireLease(ctx, row);
     const reason = detailReason(
       ctx,
@@ -844,10 +855,10 @@ export async function resumePiFirstPrPublication(ctx: PiFirstPrContext): Promise
     return { status: "skipped", reason };
   }
   if (!taskMatches) {
-    await requireLease(ctx, row);
-    const reason = detailReason(ctx, record, "issue task changed since the verified push; refusing publication");
-    await ctx.savePi({ kind: "skip", reason, piAttempt: record.stamp });
-    return { status: "skipped", reason };
+    // Same generation, changed task: durably stop the record so a later
+    // delivery can replace the `stopped` row and implement afresh instead
+    // of being wedged by this active record forever.
+    return stop(ctx, row, "issue task changed since the verified push; refusing publication");
   }
   if (record.phase === "stopped") return stoppedResult(ctx, row);
   await requireLease(ctx, row);
@@ -1004,20 +1015,31 @@ export async function publishPiFirstPrAfterCommit(args: PiFirstPrAfterCommitArgs
       throw infraError(ctx, stopped, "lease lost or cancelled; refusing further publication writes");
     }
     let created = false;
+    let createError: unknown;
     try {
       created = await store.create(key, stopped);
-    } catch {
+    } catch (err) {
       created = false;
+      createError = err;
     }
     const reason = stopped.stopReason!;
+    if (!created) {
+      // Never save a skip the durable record did not land: a persisted
+      // result would settle the row terminally and strand the competing
+      // branch invisibly. Reread the durable row and throw the bounded
+      // retry instead, carrying the create cause; the next attempt resumes
+      // the active record or retries this write.
+      const fresh = await rereadRow(ctx, stopped);
+      throw infraError(
+        ctx,
+        stopped,
+        `stopped record for the competing branch could not be written (reread shows phase=${fresh?.record?.phase ?? "absent"}); an active first-pr record may already exist for this issue${createError !== undefined ? `: ${causeOf(ctx, createError)}` : ""}`
+      );
+    }
     if (!(await leaseOk(ctx))) {
       throw infraError(ctx, stopped, "lease lost or cancelled; refusing further publication writes");
     }
     await ctx.savePi({ kind: "skip", reason, piAttempt: args.stamp }).catch(() => undefined);
-    if (!created) {
-      // An active record already binds this issue; the next attempt resumes it.
-      throw infraError(ctx, stopped, "an active first-pr record already exists for this issue");
-    }
     return { status: "skipped", reason };
   }
 

@@ -12,8 +12,10 @@
  * parse strictly reads back as corrupt and can never authorize a push or a
  * publication.
  *
- * `create` replaces only a terminal `stopped` row (a later generation may
- * implement afresh); an active row blocks a competing record. `transition`
+ * `create` replaces only a terminal `stopped` row or a row from a strictly
+ * older generation (a latch clear deliberately retries under a newer
+ * generation, abandoning the older active record); a same-generation active
+ * row blocks a competing record. `transition`
  * is the single-winner claim: only the caller whose expected phases match
  * the durable phase may advance it, so at most one create request is ever
  * claimed for a result.
@@ -92,7 +94,7 @@ export interface PiFirstPrRow {
 export interface PiFirstPrPublicationStore {
   migrate(): Promise<void>;
   get(key: PiFirstPrKey): Promise<PiFirstPrRow | undefined>;
-  /** Insert, replacing only a terminal `stopped` row. False when an active row exists. */
+  /** Insert, replacing only a terminal `stopped` row or a strictly older-generation row. False when a same-generation active row exists. */
   create(key: PiFirstPrKey, record: PiFirstPrRecord): Promise<boolean>;
   /** Advance only from an expected phase. False when the durable phase differs. */
   transition(key: PiFirstPrKey, expected: readonly PiFirstPrPhase[], record: PiFirstPrRecord): Promise<boolean>;
@@ -286,8 +288,11 @@ export class MemoryPiFirstPrPublicationStore implements PiFirstPrPublicationStor
     if (existing) {
       const parsed = parsePiFirstPrRecord(existing.raw);
       // A corrupt active row blocks replacement: it may be an unresolved
-      // publication whose phase we simply cannot read.
-      if (parsed?.phase !== "stopped") return false;
+      // publication whose phase we simply cannot read. An active row from a
+      // strictly older generation is abandoned by the newer generation's
+      // deliberate retry and may be replaced; same/older incoming generations
+      // never replace an active row.
+      if (parsed?.phase !== "stopped" && !(parsed && parsed.generation < record.generation)) return false;
     }
     this.rows.set(storeKey(key), { jobId: record.jobId, raw: cloneRecord(record), updatedAt: record.updatedAt });
     return true;
@@ -392,6 +397,9 @@ export class PgPiFirstPrPublicationStore implements PiFirstPrPublicationStore {
          ON CONFLICT (forge, owner, repo, issue_number) DO UPDATE
            SET job_id = EXCLUDED.job_id, record = EXCLUDED.record, updated_at = EXCLUDED.updated_at
            WHERE pi_first_pr_publications.record->>'phase' = 'stopped'
+              OR CASE WHEN jsonb_typeof(pi_first_pr_publications.record->'generation') = 'number'
+                      THEN (pi_first_pr_publications.record->'generation')::text::numeric < $8::numeric
+                      ELSE false END
          RETURNING job_id`,
         [
           key.forge,
@@ -406,6 +414,7 @@ export class PgPiFirstPrPublicationStore implements PiFirstPrPublicationStore {
           // The clone drops `undefined` fields and detaches nested values.
           cloneRecord(record),
           new Date(record.updatedAt).toISOString(),
+          record.generation,
         ]
       )
     );

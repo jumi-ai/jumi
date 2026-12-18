@@ -4686,6 +4686,7 @@ const REQUIRED_LEDGER_TABLES = [
   "automerge_reconcile_cause",
   "push_confirm",
   "push_confirm_cause",
+  "pi_first_pr_publications",
 ] as const;
 
 const REQUIRED_REVIEW_JOB_COLUMNS = [

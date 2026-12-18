@@ -1014,6 +1014,8 @@ function unitCtx(args: {
   prevError?: string | null;
   revalidateLease?: () => Promise<boolean>;
   nowMs?: () => number;
+  title?: string;
+  body?: string;
 }): PiFirstPrContext {
   return {
     api: args.api,
@@ -1037,8 +1039,8 @@ function unitCtx(args: {
     firstPrPublications: args.store,
     generation: args.generation ?? 3,
     pickupLabel: "jumi",
-    title: "Fix the thing",
-    body: "Please implement this.",
+    title: args.title ?? "Fix the thing",
+    body: args.body ?? "Please implement this.",
     prevError: args.prevError ?? null,
     revalidateLease: args.revalidateLease,
     nowMs: args.nowMs ?? (() => Date.now()),
@@ -1106,19 +1108,69 @@ describe("pi first-pr resume unit gates", () => {
     expect(mutable.createCalls).toBe(0);
   });
 
-  test("generation change refuses stale publication without touching the record", async () => {
+  test("newer generation abandons the older record and proceeds to normal flow", async () => {
+    const store = new MemoryPiFirstPrPublicationStore();
+    const provenance = new MemoryProvenanceStore();
+    const mutable = { createCalls: 0, scheduleCalls: 0 };
+    const saves: unknown[] = [];
+    await store.create(firstPrKey, pushedRecord());
+    const result = await resumePiFirstPrPublication(
+      unitCtx({ store, provenance, api: unitApi(mutable), saves, generation: 4 })
+    );
+    // Undefined hands the job back to normal implementation; the
+    // generation-aware create (asserted below) replaces the older row when
+    // the fresh attempt records its result.
+    expect(result).toBeUndefined();
+    expect(saves).toEqual([]);
+    expect(mutable.createCalls).toBe(0);
+    const row = await store.get(firstPrKey);
+    expect(row?.record?.phase).toBe("pushed");
+    expect(await store.create(firstPrKey, pushedRecord({ generation: 4, jobId: 222 }))).toBe(true);
+    expect((await store.get(firstPrKey))?.record?.generation).toBe(4);
+    expect((await store.get(firstPrKey))?.record?.jobId).toBe(222);
+  });
+
+  test("older generation refuses stale publication without touching the record", async () => {
     const store = new MemoryPiFirstPrPublicationStore();
     const provenance = new MemoryProvenanceStore();
     const mutable = { createCalls: 0, scheduleCalls: 0 };
     await store.create(firstPrKey, pushedRecord());
     const result = await resumePiFirstPrPublication(
-      unitCtx({ store, provenance, api: unitApi(mutable), saves: [], generation: 4 })
+      unitCtx({ store, provenance, api: unitApi(mutable), saves: [], generation: 2 })
     );
     expect(result?.status).toBe("skipped");
     expect(JSON.stringify(result)).toContain("generation changed");
     expect(mutable.createCalls).toBe(0);
     const row = await store.get(firstPrKey);
     expect(row?.record?.phase).toBe("pushed");
+    // Same-generation and older-generation creates still cannot replace it.
+    expect(await store.create(firstPrKey, pushedRecord({ generation: 3, jobId: 222 }))).toBe(false);
+    expect(await store.create(firstPrKey, pushedRecord({ generation: 2, jobId: 222 }))).toBe(false);
+  });
+
+  test("same-generation task change stops the record so a later delivery can replace it", async () => {
+    const store = new MemoryPiFirstPrPublicationStore();
+    const provenance = new MemoryProvenanceStore();
+    const mutable = { createCalls: 0, scheduleCalls: 0 };
+    const saves: unknown[] = [];
+    await store.create(firstPrKey, pushedRecord());
+    const result = await resumePiFirstPrPublication(
+      unitCtx({
+        store,
+        provenance,
+        api: unitApi(mutable),
+        saves,
+        generation: 3,
+        body: "Please implement something else.",
+      })
+    );
+    expect(result?.status).toBe("skipped");
+    expect(JSON.stringify(result)).toContain("issue task changed");
+    expect(mutable.createCalls).toBe(0);
+    const row = await store.get(firstPrKey);
+    expect(row?.record?.phase).toBe("stopped");
+    // A stopped row is replaceable by the next delivery's fresh record.
+    expect(await store.create(firstPrKey, pushedRecord({ generation: 3, jobId: 222 }))).toBe(true);
   });
 
   test("rate-limit exhaustion surfaces ref, sha, phase and cause, with no create", async () => {
@@ -1512,6 +1564,84 @@ describe("pi first-pr resume unit gates", () => {
     expect(String(thrown)).toContain("lease lost or cancelled");
     expect((thrown as { piAttempt?: unknown }).piAttempt).toEqual(stamp);
     expect(branchReads).toBe(1);
+    expect(pushes).toBe(0);
+    expect(saves).toEqual([]);
+    expect(await store.get(firstPrKey)).toBeUndefined();
+  });
+
+  test("competing branch with an active record throws the bounded retry and saves no skip", async () => {
+    const store = new MemoryPiFirstPrPublicationStore();
+    const provenance = new MemoryProvenanceStore();
+    const mutable = { createCalls: 0, scheduleCalls: 0 };
+    const saves: unknown[] = [];
+    await store.create(firstPrKey, pushedRecord());
+    const api = unitApi(mutable) as unknown as Record<string, unknown>;
+    api["getBranchHeadSha"] = async () => "b".repeat(40);
+    let pushes = 0;
+    let thrown: unknown;
+    try {
+      await publishPiFirstPrAfterCommit({
+        ...unitCtx({ store, provenance, api: api as never, saves }),
+        runGit: async (gitArgs: string[]) => {
+          if (gitArgs[0] === "rev-parse") return SHA_A;
+          if (gitArgs[0] === "push") pushes += 1;
+          return "";
+        },
+        workdir: "/unused",
+        branch: BRANCH,
+        description: "fix the app",
+        remaining: null,
+        stamp: pushedRecord().stamp,
+        contributors: [{ type: PI_GO_PROVIDER_ID, model: PI_GO_MODEL_ID }],
+        publisher: { type: PI_GO_PROVIDER_ID, model: PI_GO_MODEL_ID },
+      });
+    } catch (err) {
+      thrown = err;
+    }
+    // The stopped-record create refused (same-generation active row): no
+    // terminal skip is persisted, so the bounded retry can resume it.
+    expect((thrown as Error)?.message ?? String(thrown)).toContain("could not be written");
+    expect((thrown as Error)?.message ?? String(thrown)).toContain("phase=pushed");
+    expect(pushes).toBe(0);
+    expect(saves).toEqual([]);
+    expect((await store.get(firstPrKey))?.record?.phase).toBe("pushed");
+  });
+
+  test("competing branch create throw rereads and throws with the cause, saving no skip", async () => {
+    const store = new MemoryPiFirstPrPublicationStore();
+    const provenance = new MemoryProvenanceStore();
+    const mutable = { createCalls: 0, scheduleCalls: 0 };
+    const saves: unknown[] = [];
+    store.create = async () => {
+      throw new Error("ledger write exploded");
+    };
+    const api = unitApi(mutable) as unknown as Record<string, unknown>;
+    api["getBranchHeadSha"] = async () => "b".repeat(40);
+    let pushes = 0;
+    let thrown: unknown;
+    try {
+      await publishPiFirstPrAfterCommit({
+        ...unitCtx({ store, provenance, api: api as never, saves }),
+        runGit: async (gitArgs: string[]) => {
+          if (gitArgs[0] === "rev-parse") return SHA_A;
+          if (gitArgs[0] === "push") pushes += 1;
+          return "";
+        },
+        workdir: "/unused",
+        branch: BRANCH,
+        description: "fix the app",
+        remaining: null,
+        stamp: pushedRecord().stamp,
+        contributors: [{ type: PI_GO_PROVIDER_ID, model: PI_GO_MODEL_ID }],
+        publisher: { type: PI_GO_PROVIDER_ID, model: PI_GO_MODEL_ID },
+      });
+    } catch (err) {
+      thrown = err;
+    }
+    const message = (thrown as Error)?.message ?? String(thrown);
+    expect(message).toContain("could not be written");
+    expect(message).toContain("phase=absent");
+    expect(message).toContain("ledger write exploded");
     expect(pushes).toBe(0);
     expect(saves).toEqual([]);
     expect(await store.get(firstPrKey)).toBeUndefined();
