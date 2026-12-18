@@ -653,7 +653,7 @@ export async function expireStrictRefreshSlotsOnTick(opts: {
             `queued ${job.owner}/${job.repo}#${job.prNumber} delivery=${job.delivery} strict-refresh-admit-next`
           );
         }
-        const deferFailed = await preserveStrictTickDrainDeferral({
+        const preserved = await preserveStrictTickDrainDeferral({
           slots: opts.slots,
           owner: target.owner,
           repo: target.repo,
@@ -663,8 +663,14 @@ export async function expireStrictRefreshSlotsOnTick(opts: {
           nowMs: now,
           ...(opts.log ? { log: opts.log } : {}),
         });
-        if (deferFailed && !keepReason)
+        if (drainResult.deferFailure && !keepReason) {
+          if (!preserved) {
+            opts.log?.(
+              `strict refresh admit-next sibling deferral not preserved for ${target.owner}/${target.repo}#${target.baseBranch}: ${drainResult.deferReason ?? drainReason ?? "unknown"}`
+            );
+          }
           keepReason = drainResult.deferReason ?? drainReason ?? "sibling deferral not recorded";
+        }
       } catch (err) {
         opts.log?.(`strict refresh admit-next failed: ${errorMessage(err)}`);
         keepReason = `drain failed: ${errorMessage(err)}`;
@@ -770,7 +776,7 @@ export async function expireStrictRefreshSlotsOnTick(opts: {
         queued = partial;
         opts.log?.(`queued ${job.owner}/${job.repo}#${job.prNumber} delivery=${job.delivery} strict-refresh-timeout`);
       }
-      const deferFailed = await preserveStrictTickDrainDeferral({
+      const preserved = await preserveStrictTickDrainDeferral({
         slots: opts.slots,
         owner: slot.owner,
         repo: slot.repo,
@@ -780,7 +786,7 @@ export async function expireStrictRefreshSlotsOnTick(opts: {
         nowMs: now,
         ...(opts.log ? { log: opts.log } : {}),
       });
-      if (!deferFailed && jobs.length === 0 && timeoutDeferred) {
+      if (!preserved && jobs.length === 0 && timeoutDeferred) {
         try {
           await opts.slots.deferAdmitNext(slot.owner, slot.repo, slot.baseBranch, now);
         } catch (err) {

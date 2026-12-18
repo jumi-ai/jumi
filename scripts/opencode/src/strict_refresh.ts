@@ -582,7 +582,7 @@ export async function drainGithubRetryDueOnTick(opts: {
     queued = partial;
     log?.(`queued ${job.owner}/${job.repo}#${job.prNumber} delivery=${job.delivery} strict-refresh-retry`);
   }
-  const deferFailed = await preserveStrictTickDrainDeferral({
+  await preserveStrictTickDrainDeferral({
     slots,
     owner: slot.owner,
     repo: slot.repo,
@@ -599,7 +599,7 @@ export async function drainGithubRetryDueOnTick(opts: {
   } catch (err) {
     log?.(`strict refresh retry slot lookup failed: ${errorMessage(err)}`);
   }
-  if (result.deferred || held || deferFailed) {
+  if (result.deferred || held || result.deferFailure) {
     if (held) {
       await scheduleStrictRetry(
         slots,
