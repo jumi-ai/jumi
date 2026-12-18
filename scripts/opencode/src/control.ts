@@ -24,6 +24,7 @@ import { scrubSecretEnv } from "./config.ts";
 import { type ControlConfig, loadControlConfig } from "./control_config.ts";
 import { createOrdinalDeviceLoginServer, deviceLoginResultLogger } from "./device_login.ts";
 import { renderDispatchMetrics, runDispatchTick } from "./dispatch.ts";
+import { renderGithubMetrics } from "./github_metrics.ts";
 import { readK8sCa, withK8sCa } from "./k8s_ca.ts";
 import { openPgReviewJobStoreForJob, type ReviewJobStore } from "./review_jobs.ts";
 import { CONTROL_SHUTDOWN_GRACE_MS, installProcessShutdown, stopServersWithinBound } from "./shutdown.ts";
@@ -341,10 +342,13 @@ export function createControlFetchHandler(opts: {
     if (url.pathname === "/healthz") return json(200, { ok: true });
     if (url.pathname === "/metrics") {
       if (request.method !== "GET" && request.method !== "HEAD") return json(405, { error: "method not allowed" });
-      return new Response(`${renderCodexControlMetrics()}${renderSolControlMetrics()}${renderDispatchMetrics()}`, {
-        status: 200,
-        headers: { "Content-Type": "text/plain; version=0.0.4; charset=utf-8" },
-      });
+      return new Response(
+        `${renderCodexControlMetrics()}${renderSolControlMetrics()}${renderDispatchMetrics()}${renderGithubMetrics()}`,
+        {
+          status: 200,
+          headers: { "Content-Type": "text/plain; version=0.0.4; charset=utf-8" },
+        }
+      );
     }
     if (url.pathname === "/api/control/status") {
       if (request.method !== "GET") return json(405, { error: "method not allowed" });
