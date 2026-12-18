@@ -6,10 +6,11 @@ import { createAssistantMessageEventStream, createProvider } from "@earendil-wor
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { JUMI_REVIEW_CONTEXT } from "../src/ci.ts";
 import { makeIssueApi } from "../src/forge_fake.ts";
-import { encodeGithubRateLimitMarker } from "../src/github_rate_limit.ts";
+import { encodeGithubRateLimitMarker, isGithubRateLimitWaitError } from "../src/github_rate_limit.ts";
 import {
   type PiFirstPrContext,
   piFirstPrTaskFingerprint,
+  publishPiFirstPrAfterCommit,
   resumePiFirstPrPublication,
 } from "../src/pi_first_pr_recovery.ts";
 import { MemoryPiFirstPrPublicationStore, type PiFirstPrRecord } from "../src/pi_first_pr_store.ts";
@@ -1061,24 +1062,48 @@ describe("pi first-pr resume unit gates", () => {
     expect(lookup.contributors).toContainEqual({ type: PI_GO_PROVIDER_ID, model: PI_GO_MODEL_ID });
   });
 
-  test("ownership loss refuses every write", async () => {
+  test("ownership loss refuses every write and spends no skip result", async () => {
     const store = new MemoryPiFirstPrPublicationStore();
     const provenance = new MemoryProvenanceStore();
     const mutable = { createCalls: 0, scheduleCalls: 0 };
+    const saves: unknown[] = [];
     await store.create(firstPrKey, pushedRecord());
-    const result = await resumePiFirstPrPublication(
-      unitCtx({
-        store,
-        provenance,
-        api: unitApi(mutable),
-        saves: [],
-        revalidateLease: async () => false,
-      })
-    );
-    expect(result?.status).toBe("skipped");
+    await expect(
+      resumePiFirstPrPublication(
+        unitCtx({
+          store,
+          provenance,
+          api: unitApi(mutable),
+          saves,
+          revalidateLease: async () => false,
+        })
+      )
+    ).rejects.toThrow(/lease lost or cancelled/);
+    expect(saves).toEqual([]);
     expect(mutable.createCalls).toBe(0);
     const row = await store.get(firstPrKey);
     expect(row?.record?.phase).toBe("pushed");
+  });
+
+  test("lease loss before a corrupt-record skip save throws without writing", async () => {
+    const store = new MemoryPiFirstPrPublicationStore();
+    const provenance = new MemoryProvenanceStore();
+    const mutable = { createCalls: 0, scheduleCalls: 0 };
+    const saves: unknown[] = [];
+    await store.create(firstPrKey, { phase: "pushed" } as unknown as PiFirstPrRecord);
+    await expect(
+      resumePiFirstPrPublication(
+        unitCtx({
+          store,
+          provenance,
+          api: unitApi(mutable),
+          saves,
+          revalidateLease: async () => false,
+        })
+      )
+    ).rejects.toThrow(/lease lost or cancelled/);
+    expect(saves).toEqual([]);
+    expect(mutable.createCalls).toBe(0);
   });
 
   test("generation change refuses stale publication without touching the record", async () => {
@@ -1138,5 +1163,239 @@ describe("pi first-pr resume unit gates", () => {
     expect(result?.status).toBe("skipped");
     expect(JSON.stringify(result)).toContain("corrupt record");
     expect(mutable.createCalls).toBe(0);
+  });
+
+  test("owner policy rate limit defers to the rate-limit wait instead of stopping", async () => {
+    const store = new MemoryPiFirstPrPublicationStore();
+    const provenance = new MemoryProvenanceStore();
+    const mutable = { createCalls: 0, scheduleCalls: 0 };
+    const saves: unknown[] = [];
+    await store.create(firstPrKey, pushedRecord());
+    const api = unitApi(mutable) as unknown as Record<string, unknown>;
+    api["getRepo"] = async () => {
+      throw rateLimitError();
+    };
+    let thrown: unknown;
+    try {
+      await resumePiFirstPrPublication(unitCtx({ store, provenance, api: api as never, saves }));
+    } catch (err) {
+      thrown = err;
+    }
+    expect(isGithubRateLimitWaitError(thrown)).toBe(true);
+    expect(saves).toEqual([]);
+    expect(mutable.createCalls).toBe(0);
+    expect((await store.get(firstPrKey))?.record?.phase).toBe("pushed");
+  });
+
+  test("owner policy unreadable read rechecks instead of stopping", async () => {
+    const store = new MemoryPiFirstPrPublicationStore();
+    const provenance = new MemoryProvenanceStore();
+    const mutable = { createCalls: 0, scheduleCalls: 0 };
+    await store.create(firstPrKey, pushedRecord());
+    const api = unitApi(mutable) as unknown as Record<string, unknown>;
+    api["getRepo"] = async () => {
+      throw new Error("GitHub API GET /repos/kirmanak/.jumi → 500: boom");
+    };
+    await expect(
+      resumePiFirstPrPublication(unitCtx({ store, provenance, api: api as never, saves: [] }))
+    ).rejects.toThrow(/could not be read/);
+    expect(mutable.createCalls).toBe(0);
+    expect((await store.get(firstPrKey))?.record?.phase).toBe("pushed");
+  });
+
+  test("invalid owner policy is a definite stop", async () => {
+    const store = new MemoryPiFirstPrPublicationStore();
+    const provenance = new MemoryProvenanceStore();
+    const mutable = { createCalls: 0, scheduleCalls: 0 };
+    await store.create(firstPrKey, pushedRecord());
+    const api = unitApi(mutable) as unknown as Record<string, unknown>;
+    api["getRepoFile"] = async () => ({ found: true, content: "bogus_key: true\n" });
+    const result = await resumePiFirstPrPublication(unitCtx({ store, provenance, api: api as never, saves: [] }));
+    expect(result?.status).toBe("skipped");
+    expect(JSON.stringify(result)).toContain("owner policy denied");
+    expect(JSON.stringify(result)).toContain("is invalid");
+    expect(mutable.createCalls).toBe(0);
+    expect((await store.get(firstPrKey))?.record?.phase).toBe("stopped");
+  });
+
+  test("resumed created pull whose head sha moved stops without scheduling", async () => {
+    const store = new MemoryPiFirstPrPublicationStore();
+    const provenance = new MemoryProvenanceStore();
+    const mutable = { createCalls: 0, scheduleCalls: 0 };
+    await store.create(
+      firstPrKey,
+      pushedRecord({
+        phase: "created",
+        prNumber: 21,
+        prUrl: "https://github.com/kirmanak/demo/pull/21",
+      })
+    );
+    const api = unitApi(mutable) as unknown as Record<string, unknown>;
+    const originalGetPR = api["getPR"] as (o: string, r: string, n: number) => Promise<Record<string, unknown>>;
+    api["getPR"] = async (o: string, r: string, n: number) => {
+      const pr = await originalGetPR(o, r, n);
+      return { ...pr, head: { ...(pr.head as object), sha: "b".repeat(40) } };
+    };
+    const result = await resumePiFirstPrPublication(unitCtx({ store, provenance, api: api as never, saves: [] }));
+    expect(result?.status).toBe("skipped");
+    expect(JSON.stringify(result)).toContain("head sha does not match the verified sha");
+    expect(mutable.createCalls).toBe(0);
+    expect(mutable.scheduleCalls).toBe(0);
+    expect((await store.get(firstPrKey))?.record?.phase).toBe("stopped");
+  });
+
+  test("scheduling claim lost to a concurrent attempt never schedules again", async () => {
+    const store = new MemoryPiFirstPrPublicationStore();
+    const provenance = new MemoryProvenanceStore();
+    const mutable = { createCalls: 0, scheduleCalls: 0 };
+    await store.create(
+      firstPrKey,
+      pushedRecord({
+        phase: "created",
+        prNumber: 21,
+        prUrl: "https://github.com/kirmanak/demo/pull/21",
+      })
+    );
+    const api = unitApi(mutable) as unknown as Record<string, unknown>;
+    let repoFileCalls = 0;
+    const originalGetRepoFile = api["getRepoFile"] as (...args: unknown[]) => Promise<unknown>;
+    api["getRepoFile"] = async (...args: unknown[]) => {
+      repoFileCalls += 1;
+      return originalGetRepoFile(...args);
+    };
+    const originalTransition = store.transition.bind(store);
+    let flipped = false;
+    store.transition = async (key, expected, record) => {
+      if (!flipped && record.phase === "created" && record.schedulingAttempted) {
+        flipped = true;
+        // A concurrent attempt lands the claim first; our CAS reports the loss.
+        await originalTransition(key, expected, record);
+        return false;
+      }
+      return originalTransition(key, expected, record);
+    };
+    const saves: unknown[] = [];
+    const result = await resumePiFirstPrPublication(unitCtx({ store, provenance, api: api as never, saves }));
+    expect(result).toEqual({ status: "pr", htmlUrl: "https://github.com/kirmanak/demo/pull/21", prNumber: 21 });
+    // Scheduling reads repo settings first; the loser never entered it.
+    expect(repoFileCalls).toBe(0);
+    expect(mutable.scheduleCalls).toBe(0);
+    expect(mutable.createCalls).toBe(0);
+    expect((await store.get(firstPrKey))?.record?.schedulingAttempted).toBe(true);
+  });
+
+  test("scheduling claim transition admits exactly one winner", async () => {
+    const store = new MemoryPiFirstPrPublicationStore();
+    const created = pushedRecord({
+      phase: "created",
+      prNumber: 21,
+      prUrl: "https://github.com/kirmanak/demo/pull/21",
+    });
+    await store.create(firstPrKey, created);
+    const claimed = { ...created, schedulingAttempted: true, updatedAt: Date.now() + 1 };
+    expect(await store.transition(firstPrKey, ["created"], claimed)).toBe(true);
+    expect(await store.transition(firstPrKey, ["created"], claimed)).toBe(false);
+  });
+
+  test("prepared record with a missing branch clears for normal retry", async () => {
+    const store = new MemoryPiFirstPrPublicationStore();
+    const provenance = new MemoryProvenanceStore();
+    const mutable = { createCalls: 0, scheduleCalls: 0 };
+    const saves: unknown[] = [];
+    await store.create(firstPrKey, pushedRecord({ phase: "prepared" }));
+    const api = unitApi(mutable) as unknown as Record<string, unknown>;
+    api["getBranchHeadSha"] = async () => {
+      throw new Error("GitHub API GET /repos/kirmanak/demo/branches/x → 404: Not Found");
+    };
+    const result = await resumePiFirstPrPublication(unitCtx({ store, provenance, api: api as never, saves }));
+    expect(result).toBeUndefined();
+    expect(await store.get(firstPrKey)).toBeUndefined();
+    expect(saves).toEqual([]);
+    expect(mutable.createCalls).toBe(0);
+  });
+
+  test("push-attempted record with a missing branch still stops", async () => {
+    const store = new MemoryPiFirstPrPublicationStore();
+    const provenance = new MemoryProvenanceStore();
+    const mutable = { createCalls: 0, scheduleCalls: 0 };
+    await store.create(firstPrKey, pushedRecord({ phase: "push-attempted" }));
+    const api = unitApi(mutable) as unknown as Record<string, unknown>;
+    api["getBranchHeadSha"] = async () => {
+      throw new Error("GitHub API GET /repos/kirmanak/demo/branches/x → 404: Not Found");
+    };
+    const result = await resumePiFirstPrPublication(unitCtx({ store, provenance, api: api as never, saves: [] }));
+    expect(result?.status).toBe("skipped");
+    expect(JSON.stringify(result)).toContain("branch is missing");
+    expect(mutable.createCalls).toBe(0);
+    expect((await store.get(firstPrKey))?.record?.phase).toBe("stopped");
+  });
+
+  test("definite push rejection retries a failed record clear before normal retry", async () => {
+    const store = new MemoryPiFirstPrPublicationStore();
+    const provenance = new MemoryProvenanceStore();
+    const mutable = { createCalls: 0, scheduleCalls: 0 };
+    const api = unitApi(mutable) as unknown as Record<string, unknown>;
+    api["getBranchHeadSha"] = async () => {
+      throw new Error("GitHub API GET /repos/kirmanak/demo/branches/x → 404: Not Found");
+    };
+    const originalClear = store.clear.bind(store);
+    let clearCalls = 0;
+    store.clear = async (...args: Parameters<typeof originalClear>) => {
+      clearCalls += 1;
+      if (clearCalls === 1) throw new Error("ledger blip");
+      return originalClear(...args);
+    };
+    const stamp = pushedRecord().stamp;
+    await expect(
+      publishPiFirstPrAfterCommit({
+        ...unitCtx({ store, provenance, api: api as never, saves: [] }),
+        runGit: async (args: string[]) => {
+          if (args[0] === "rev-parse") return SHA_A;
+          if (args[0] === "push") throw new Error("! [rejected] branch -> branch (non-fast-forward)");
+          return "";
+        },
+        workdir: "/unused",
+        branch: BRANCH,
+        description: "fix the app",
+        remaining: null,
+        stamp,
+        contributors: [{ type: PI_GO_PROVIDER_ID, model: PI_GO_MODEL_ID }],
+        publisher: { type: PI_GO_PROVIDER_ID, model: PI_GO_MODEL_ID },
+      })
+    ).rejects.toThrow(/non-fast-forward/);
+    expect(clearCalls).toBe(2);
+    expect(await store.get(firstPrKey)).toBeUndefined();
+  });
+
+  test("definite push rejection with a persistently failing clear throws instead of stranding", async () => {
+    const store = new MemoryPiFirstPrPublicationStore();
+    const provenance = new MemoryProvenanceStore();
+    const mutable = { createCalls: 0, scheduleCalls: 0 };
+    const api = unitApi(mutable) as unknown as Record<string, unknown>;
+    api["getBranchHeadSha"] = async () => {
+      throw new Error("GitHub API GET /repos/kirmanak/demo/branches/x → 404: Not Found");
+    };
+    store.clear = async () => {
+      throw new Error("ledger down");
+    };
+    const stamp = pushedRecord().stamp;
+    await expect(
+      publishPiFirstPrAfterCommit({
+        ...unitCtx({ store, provenance, api: api as never, saves: [] }),
+        runGit: async (args: string[]) => {
+          if (args[0] === "rev-parse") return SHA_A;
+          if (args[0] === "push") throw new Error("! [rejected] branch -> branch (non-fast-forward)");
+          return "";
+        },
+        workdir: "/unused",
+        branch: BRANCH,
+        description: "fix the app",
+        remaining: null,
+        stamp,
+        contributors: [{ type: PI_GO_PROVIDER_ID, model: PI_GO_MODEL_ID }],
+        publisher: { type: PI_GO_PROVIDER_ID, model: PI_GO_MODEL_ID },
+      })
+    ).rejects.toThrow(/could not be cleared/);
+    expect((await store.get(firstPrKey))?.record?.phase).toBe("push-attempted");
   });
 });

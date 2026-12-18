@@ -29,7 +29,7 @@ import {
   isGithubRateLimitWaitError,
 } from "./github_rate_limit.ts";
 import { confirmProvenancePublication, type ImplementResult, workerPublishSecrets } from "./implement.ts";
-import { resolveOwnerWorkerDenial } from "./owner_denial.ts";
+import { loadOwnerState, ownerDenialReason } from "./owner_denial.ts";
 import type { PiAttemptStamp } from "./pi_attempt.ts";
 import type {
   PiFirstPrKey,
@@ -184,18 +184,47 @@ async function tryTransition(
   }
 }
 
-async function leaseLostResult(ctx: PiFirstPrContext, row: PiFirstPrRow): Promise<ImplementResult> {
-  const reason = detailReason(ctx, row.record!, "lease lost or cancelled; refusing further publication writes");
-  try {
-    await ctx.savePi({ kind: "skip", reason, piAttempt: row.record!.stamp });
-  } catch {
-    // The row is no longer ours to save; the tick's own lease recheck settles it.
+/**
+ * Lease lost/cancelled: never write a result. Throwing the bounded infra
+ * error lets the tick's abort/cancel/lost-lease handling release or
+ * requeue the job without spending this attempt on a terminal skip; a
+ * later attempt under a current lease resumes from the durable record.
+ */
+function leaseLostError(ctx: PiFirstPrContext, row: PiFirstPrRow): EngineFailedError {
+  return infraError(ctx, row.record!, "lease lost or cancelled; refusing further publication writes");
+}
+
+async function requireLease(ctx: PiFirstPrContext, row: PiFirstPrRow): Promise<void> {
+  if (!(await leaseOk(ctx))) throw leaseLostError(ctx, row);
+}
+
+/**
+ * Clear a proven pre-push record, rereading the durable row after any
+ * failed or refused clear and retrying once before giving up. Returns
+ * undefined when the row is gone; otherwise returns the reread row so the
+ * caller can throw a bounded retry instead of guessing the outcome.
+ */
+async function tryClearPhases(
+  ctx: PiFirstPrContext,
+  fallback: PiFirstPrRecord,
+  expected: readonly PiFirstPrPhase[]
+): Promise<PiFirstPrRow | undefined> {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      if (await ctx.firstPrPublications!.clear(keyOf(ctx), expected)) return undefined;
+    } catch {
+      // Fall through to the reread: a thrown clear may or may not have landed.
+    }
+    const fresh = await rereadRow(ctx, fallback);
+    if (!fresh) return undefined;
+    if (!fresh.record || !expected.includes(fresh.record.phase)) return fresh;
   }
-  return { status: "skipped", reason };
+  return rereadRow(ctx, fallback);
 }
 
 async function stoppedResult(ctx: PiFirstPrContext, row: PiFirstPrRow): Promise<ImplementResult> {
   const record = row.record!;
+  await requireLease(ctx, row);
   const reason = record.stopReason ?? detailReason(ctx, record, "publication stopped");
   await ctx.savePi({ kind: "skip", reason, piAttempt: record.stamp });
   return { status: "skipped", reason };
@@ -204,7 +233,7 @@ async function stoppedResult(ctx: PiFirstPrContext, row: PiFirstPrRow): Promise<
 /** Terminal visible stop: durably mark the record stopped, then save the skip. */
 async function stop(ctx: PiFirstPrContext, row: PiFirstPrRow, cause: string): Promise<ImplementResult> {
   const record = row.record!;
-  if (!(await leaseOk(ctx))) return leaseLostResult(ctx, row);
+  await requireLease(ctx, row);
   const reason = detailReason(ctx, record, sanitize(ctx, cause));
   const stopped: PiFirstPrRecord = { ...record, phase: "stopped", stopReason: reason, updatedAt: ctx.nowMs() };
   const ok = await tryTransition(ctx, row, [record.phase], stopped);
@@ -223,6 +252,7 @@ async function stop(ctx: PiFirstPrContext, row: PiFirstPrRow, cause: string): Pr
     }
     return stoppedResult(ctx, fresh);
   }
+  await requireLease(ctx, row);
   await ctx.savePi({ kind: "skip", reason, piAttempt: record.stamp });
   return { status: "skipped", reason };
 }
@@ -433,16 +463,27 @@ async function confirmProvenanceForRecord(ctx: PiFirstPrContext, record: PiFirst
 async function settleCreatedBody(ctx: PiFirstPrContext, row: PiFirstPrRow): Promise<ImplementResult> {
   let record = row.record!;
   if (!record.schedulingAttempted) {
-    if (!(await leaseOk(ctx))) return leaseLostResult(ctx, row);
+    await requireLease(ctx, row);
     const attempted: PiFirstPrRecord = { ...record, schedulingAttempted: true, updatedAt: ctx.nowMs() };
-    const ok = await tryTransition(ctx, row, ["created"], attempted);
-    if (!ok) {
+    // Call the store directly (not tryTransition's throw/reread-as-won)
+    // so scheduling runs only on this invocation's unambiguous claim win.
+    // A lost or ambiguous claim whose reread shows the claim landed is
+    // settled without scheduling: the one-shot claim must never replay.
+    let wonScheduling = false;
+    let claimError: unknown;
+    try {
+      wonScheduling = await ctx.firstPrPublications!.transition(keyOf(ctx), ["created"], attempted);
+    } catch (err) {
+      claimError = err;
+    }
+    if (claimError !== undefined || !wonScheduling) {
       const fresh = await rereadRow(ctx, record);
       if (!fresh?.record?.schedulingAttempted) {
         throw infraError(
           ctx,
           record,
-          `scheduling claim changed; reread shows phase=${fresh?.record?.phase ?? "absent"}`
+          `scheduling claim ${claimError !== undefined ? `failed (${causeOf(ctx, claimError)}); ` : "lost a race; "}` +
+            `reread shows phase=${fresh?.record?.phase ?? "absent"}, retrying settlement`
         );
       }
       record = fresh.record;
@@ -451,30 +492,33 @@ async function settleCreatedBody(ctx: PiFirstPrContext, row: PiFirstPrRow): Prom
       record = attempted;
       row = { ...row, record };
     }
-    try {
-      await scheduleAutomergeForNewPr({
-        api: ctx.api as unknown as Parameters<typeof scheduleAutomergeForNewPr>[0]["api"],
-        forgeKind: (ctx.forgeKind === "github" || ctx.provenanceJob?.forge === "github"
-          ? "github"
-          : "gitea") as ForgeKind,
-        owner: ctx.owner,
-        repo: ctx.repo,
-        prNumber: record.prNumber!,
-        baseBranch: record.base,
-        automergeRepos: ctx.automergeRepos,
-        botUsername: ctx.botUsername,
-        automergeEnabled: ctx.automergeEnabled,
-        trustedSenderLogins: ctx.trustedSenderLogins,
-        issueNumber: ctx.issueNumber,
-        log: ctx.log,
-      });
-    } catch (err) {
-      // A scheduling refusal leaves the created pull valid; it is never replayed.
-      ctx.log(
-        `pi first-pr automerge scheduling refused for ${ctx.owner}/${ctx.repo}#${record.prNumber}: ${causeOf(ctx, err)}`
-      );
+    if (wonScheduling) {
+      try {
+        await scheduleAutomergeForNewPr({
+          api: ctx.api as unknown as Parameters<typeof scheduleAutomergeForNewPr>[0]["api"],
+          forgeKind: (ctx.forgeKind === "github" || ctx.provenanceJob?.forge === "github"
+            ? "github"
+            : "gitea") as ForgeKind,
+          owner: ctx.owner,
+          repo: ctx.repo,
+          prNumber: record.prNumber!,
+          baseBranch: record.base,
+          automergeRepos: ctx.automergeRepos,
+          botUsername: ctx.botUsername,
+          automergeEnabled: ctx.automergeEnabled,
+          trustedSenderLogins: ctx.trustedSenderLogins,
+          issueNumber: ctx.issueNumber,
+          log: ctx.log,
+        });
+      } catch (err) {
+        // A scheduling refusal leaves the created pull valid; it is never replayed.
+        ctx.log(
+          `pi first-pr automerge scheduling refused for ${ctx.owner}/${ctx.repo}#${record.prNumber}: ${causeOf(ctx, err)}`
+        );
+      }
     }
   }
+  await requireLease(ctx, row);
   await confirmProvenanceForRecord(ctx, record);
   const body = buildBody(ctx, record);
   await ctx.savePi({ kind: "markdown", markdown: body, runner: `pi:${record.stamp.profile}`, piAttempt: record.stamp });
@@ -485,7 +529,7 @@ async function settleCreatedBody(ctx: PiFirstPrContext, row: PiFirstPrRow): Prom
 /** Resume settlement after the create response was durably recorded. */
 async function settleCreated(ctx: PiFirstPrContext, row: PiFirstPrRow): Promise<ImplementResult> {
   const record = row.record!;
-  if (!(await leaseOk(ctx))) return leaseLostResult(ctx, row);
+  await requireLease(ctx, row);
   let pr: Pull;
   try {
     pr = await ctx.api.getPR(ctx.owner, ctx.repo, record.prNumber!);
@@ -495,6 +539,9 @@ async function settleCreated(ctx: PiFirstPrContext, row: PiFirstPrRow): Promise<
   const problems: string[] = [];
   if (!pr || pr.number !== record.prNumber) problems.push("pull number does not match the durable record");
   if (pr?.head?.ref !== record.branch) problems.push("head ref does not match");
+  if (typeof pr?.head?.sha !== "string" || pr.head.sha.toLowerCase() !== record.verifiedSha) {
+    problems.push("head sha does not match the verified sha");
+  }
   if (!sameRepoFullName(pr?.head?.repo?.full_name ?? null, ctx)) problems.push("head repository does not match");
   if (pr?.base?.ref !== record.base) problems.push("base does not match");
   if (pr && !pullRequestWorkingOnIssue(pr, ctx.issueNumber)) problems.push("pull is not linked to the issue");
@@ -526,16 +573,31 @@ function issueLabelsOrThrow(labels: unknown): string[] {
  */
 async function publishPushed(ctx: PiFirstPrContext, row: PiFirstPrRow): Promise<ImplementResult> {
   let record = row.record!;
-  if (!(await leaseOk(ctx))) return leaseLostResult(ctx, row);
+  await requireLease(ctx, row);
 
-  const denied = await resolveOwnerWorkerDenial(
-    ctx.api as never,
-    ctx.owner,
-    ctx.log,
-    ctx.configRequiredOwners,
-    ctx.ownerConfig as Parameters<typeof resolveOwnerWorkerDenial>[4]
-  );
-  if (denied) return stop(ctx, row, `owner policy denied: ${denied}`);
+  // Owner policy revalidation: a recognized GitHub limit defers to the
+  // existing rate-limit wait and an unreadable read rechecks within the
+  // bounded retry — neither is a definite denial. Invalid or
+  // missing-required owner policy stops visibly.
+  let ownerState: Awaited<ReturnType<typeof loadOwnerState>>;
+  try {
+    ownerState = await loadOwnerState(
+      ctx.api as never,
+      ctx.owner,
+      ctx.log,
+      ctx.configRequiredOwners,
+      ctx.ownerConfig as Parameters<typeof loadOwnerState>[4],
+      { deferGithubRateLimit: true }
+    );
+  } catch (err) {
+    return inconclusive(ctx, row, err);
+  }
+  if (ownerState.state === "unreadable") {
+    return inconclusive(ctx, row, new Error(ownerDenialReason(ctx.owner, ownerState)));
+  }
+  if (ownerState.state === "invalid" || ownerState.state === "missing-required") {
+    return stop(ctx, row, `owner policy denied: ${ownerDenialReason(ctx.owner, ownerState)}`);
+  }
 
   let issue: Awaited<ReturnType<IssueApi["getIssue"]>>;
   try {
@@ -643,7 +705,7 @@ async function publishPushed(ctx: PiFirstPrContext, row: PiFirstPrRow): Promise<
     } catch (err) {
       return inconclusive(ctx, row, err);
     }
-    if (!(await leaseOk(ctx))) return leaseLostResult(ctx, row);
+    await requireLease(ctx, row);
     const landed = await tryTransition(ctx, row, ["pushed"], {
       ...record,
       closingKeyword: keyword,
@@ -663,7 +725,7 @@ async function publishPushed(ctx: PiFirstPrContext, row: PiFirstPrRow): Promise<
     }
   }
 
-  if (!(await leaseOk(ctx))) return leaseLostResult(ctx, row);
+  await requireLease(ctx, row);
   const claimedRecord: PiFirstPrRecord = { ...record, phase: "create-claimed", updatedAt: ctx.nowMs() };
   const claimed = await tryTransition(ctx, row, ["pushed"], claimedRecord);
   if (!claimed) {
@@ -748,6 +810,12 @@ export async function resumePiFirstPrPublication(ctx: PiFirstPrContext): Promise
   }
   if (!row) return undefined;
   if (row.corrupt || !row.record) {
+    if (!(await leaseOk(ctx))) {
+      throw new EngineFailedError(
+        `pi first-pr publication lease lost or cancelled for ${ctx.owner}/${ctx.repo}#${ctx.issueNumber}: refusing further publication writes`,
+        true
+      );
+    }
     const reason =
       `pi first-pr publication corrupt record for ${ctx.owner}/${ctx.repo}#${ctx.issueNumber}: ` +
       "the stored record does not parse, so it cannot authorize a push or publication; manual reconciliation required";
@@ -766,6 +834,7 @@ export async function resumePiFirstPrPublication(ctx: PiFirstPrContext): Promise
     }) === record.taskFingerprint;
   if (record.phase === "stopped" && (!generationMatches || !taskMatches)) return undefined;
   if (!generationMatches) {
+    await requireLease(ctx, row);
     const reason = detailReason(
       ctx,
       record,
@@ -775,12 +844,13 @@ export async function resumePiFirstPrPublication(ctx: PiFirstPrContext): Promise
     return { status: "skipped", reason };
   }
   if (!taskMatches) {
+    await requireLease(ctx, row);
     const reason = detailReason(ctx, record, "issue task changed since the verified push; refusing publication");
     await ctx.savePi({ kind: "skip", reason, piAttempt: record.stamp });
     return { status: "skipped", reason };
   }
   if (record.phase === "stopped") return stoppedResult(ctx, row);
-  if (!(await leaseOk(ctx))) return leaseLostResult(ctx, row);
+  await requireLease(ctx, row);
 
   if (record.phase === "prepared" || record.phase === "push-attempted") {
     let head: BranchHeadRead;
@@ -788,6 +858,19 @@ export async function resumePiFirstPrPublication(ctx: PiFirstPrContext): Promise
       head = await readBranchHead(ctx, record.branch);
     } catch (err) {
       return inconclusive(ctx, row, err);
+    }
+    if (!head.present && record.phase === "prepared") {
+      // `prepared` is durable before the push-attempted CAS and before any
+      // push runs, so an absent branch proves a pre-push failure: clear
+      // the record and let normal implementation retry run.
+      await requireLease(ctx, row);
+      const remaining = await tryClearPhases(ctx, record, ["prepared"]);
+      if (!remaining) return undefined;
+      throw infraError(
+        ctx,
+        record,
+        `proven pre-push record could not be cleared; reread shows phase=${remaining.record?.phase ?? "corrupt"}, retrying preparation`
+      );
     }
     if (!head.present) {
       return stop(ctx, row, "branch is missing; the uncertain push cannot be proved to have landed");
@@ -967,9 +1050,17 @@ export async function publishPiFirstPrAfterCommit(args: PiFirstPrAfterCommitArgs
       }
       if (!(proof.present && proof.sha === verifiedSha)) {
         if (isDefinitePushRejection(pushErr)) {
-          // Proven pre-push rejection: clear the record and keep normal retry.
-          await store.clear(key, ["push-attempted"]).catch(() => undefined);
-          throw pushErr;
+          // Proven pre-push rejection: clear the record and keep normal
+          // retry. A failed clear is reread and retried once; if the
+          // record still stands, throw the bounded infra error instead of
+          // swallowing it and stranding a permanent stop on the next try.
+          const remaining = await tryClearPhases(ctx, attempted, ["push-attempted"]);
+          if (!remaining) throw pushErr;
+          throw infraError(
+            ctx,
+            attempted,
+            `definite push rejection but the durable record could not be cleared; reread shows phase=${remaining.record?.phase ?? "corrupt"}, retrying publication`
+          );
         }
         throw infraError(
           ctx,

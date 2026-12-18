@@ -298,6 +298,11 @@ export class MemoryPiFirstPrPublicationStore implements PiFirstPrPublicationStor
     if (!existing || existing.jobId !== record.jobId) return false;
     const parsed = parsePiFirstPrRecord(existing.raw);
     if (!parsed || !expected.includes(parsed.phase)) return false;
+    // The scheduling claim is a same-phase `created` -> `created`
+    // transition, so the phase guard alone would let every concurrent
+    // caller win. Exactly one claim wins: once the durable record already
+    // carries `schedulingAttempted`, a same-phase re-claim is refused.
+    if (parsed.phase === record.phase && parsed.schedulingAttempted && record.schedulingAttempted) return false;
     this.rows.set(storeKey(key), { jobId: record.jobId, raw: cloneRecord(record), updatedAt: record.updatedAt });
     return true;
   }
@@ -415,6 +420,9 @@ export class PgPiFirstPrPublicationStore implements PiFirstPrPublicationStore {
          SET record = $6::jsonb, updated_at = $7::timestamptz
          WHERE forge = $1 AND owner = $2 AND repo = $3 AND issue_number = $4
            AND job_id = $5 AND record->>'phase' = ANY($8::text[])
+           AND NOT (record->>'phase' = ($6::jsonb->>'phase')
+             AND record->>'schedulingAttempted' = 'true'
+             AND ($6::jsonb->>'schedulingAttempted') = 'true')
          RETURNING job_id`,
         [
           key.forge,
@@ -424,7 +432,8 @@ export class PgPiFirstPrPublicationStore implements PiFirstPrPublicationStore {
           record.jobId,
           // Same ::jsonb rule as `create`: bind the object itself so the row
           // stays a JSONB object and `record->>'phase' = ANY(...)` can match
-          // exactly one winning claim.
+          // exactly one winning claim. The NOT guard keeps the same-phase
+          // scheduling claim single-winner once `schedulingAttempted` lands.
           cloneRecord(record),
           new Date(record.updatedAt).toISOString(),
           [...expected],

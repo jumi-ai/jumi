@@ -249,6 +249,23 @@ describePg("pi first-pr publication against real postgres", () => {
     expect(await reopened.transition(KEY, ["pushed"], claimed)).toBe(false);
     const after = await reopened.get(KEY);
     expect(after?.record?.phase).toBe("create-claimed");
+    // The same-phase scheduling claim is single-winner too: the second
+    // concurrent claim sees `schedulingAttempted` already landed.
+    const created = {
+      ...pushedRecord(sha),
+      phase: "created" as const,
+      prNumber: 21,
+      prUrl: "https://github.com/kirmanak/demo/pull/21",
+      updatedAt: Date.now() + 2,
+    };
+    expect(await reopened.transition(KEY, ["create-claimed"], created)).toBe(true);
+    const schedulingClaimed = { ...created, schedulingAttempted: true, updatedAt: Date.now() + 3 };
+    const claimResults = await Promise.all([
+      reopened.transition(KEY, ["created"], schedulingClaimed),
+      reopened.transition(KEY, ["created"], schedulingClaimed),
+    ]);
+    expect(claimResults.filter(Boolean)).toHaveLength(1);
+    expect((await reopened.get(KEY))?.record?.schedulingAttempted).toBe(true);
   });
 
   test("real worker tick resumed by router reclaim after restart creates one PR with no second model run", async () => {
