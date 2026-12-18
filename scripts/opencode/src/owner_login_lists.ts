@@ -65,12 +65,15 @@ function listsFromLoad(load: RepoSettingsLoad): OwnerLoginLists {
  * `<owner>/.jumi` (`<owner>/jumi-config` alias) or reading its file (not a 404) throws a marked
  * owner-unreadable error so callers fail closed instead of silently dropping
  * owner entries (lookup-error vs missing are not conflated). Never returns a
- * fallback list on a lookup error.
+ * fallback list on a lookup error. With `rethrowRateLimit`, a recognized
+ * GitHub rate limit on the settings file also throws (marked, metadata
+ * intact) instead of the in-load owner fallback, for callers that defer on it.
  */
 export async function loadOwnerLoginLists(
   api: RepoSettingsFileApi | undefined | null,
   owner: string,
-  log?: (message: string) => void
+  log?: (message: string) => void,
+  opts?: { rethrowRateLimit?: boolean }
 ): Promise<OwnerLoginLists> {
   try {
     if (!api || typeof api.getRepoFile !== "function") return {};
@@ -101,7 +104,18 @@ export async function loadOwnerLoginLists(
       }
       let load: RepoSettingsLoad;
       try {
-        load = await loadRepoSettings(api, trimmedOwner, candidate, ownerRef);
+        // With `rethrowRateLimit` a recognized GitHub limit on the settings
+        // file (Contents) throws here instead of falling through to the
+        // `jumi-config` owner read inside `loadRepoSettings`, so a leased
+        // worker can defer on it; the repo-detail limit above already
+        // throws. Default callers keep the existing fallback.
+        load = await loadRepoSettings(
+          api,
+          trimmedOwner,
+          candidate,
+          ownerRef,
+          opts?.rethrowRateLimit === true ? { rethrowRateLimit: true } : undefined
+        );
       } catch (err) {
         if (isNotFoundError(err)) continue;
         if (isOwnerFileUnreadableError(err)) throw err;
