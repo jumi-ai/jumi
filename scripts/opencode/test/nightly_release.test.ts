@@ -56,6 +56,7 @@ import {
   reviewRecordsToGate,
   shouldTagAndPromote,
   validateEvalSkipOverride,
+  validateGatePublicationBinding,
   withOverrideNote,
   workerRecordsToGate,
   workflowsReferencingReleaseEnv,
@@ -893,7 +894,15 @@ describe("nightly releasable target", () => {
 
   test("every release use switches to target-sha while head-sha stays the real HEAD", async () => {
     const yaml = await nightlyYaml();
-    expect(yaml).toContain("GITHUB_SHA: ${{ steps.gate.outputs.target-sha }}");
+    // GitHub does not let a workflow overwrite the default GITHUB_SHA, so the
+    // publish step must not pretend to: the gate target goes explicitly.
+    expect(yaml).not.toContain("GITHUB_SHA: ${{ steps.gate.outputs.target-sha }}");
+    expect(yaml).toContain(
+      'bun src/release.ts publish-github --target-sha "${{ steps.gate.outputs.target-sha }}" --version "${{ steps.gate.outputs.version }}"'
+    );
+    expect(yaml).toContain(
+      'bun src/release.ts verify-github --target-sha "${{ steps.gate.outputs.target-sha }}" --version "${{ steps.gate.outputs.version }}"'
+    );
     expect(yaml).toContain('is-head-released "${{ steps.gate.outputs.target-sha }}"');
     expect(yaml).toContain('--head-sha "${{ steps.gate.outputs.target-sha }}"');
     expect(yaml).toContain("name: nightly-eval-${{ steps.gate.outputs.target-sha }}");
@@ -921,7 +930,8 @@ describe("nightly releasable target", () => {
     const yaml = await nightlyYaml();
     // One publish step serves both the passing night and the override, and it
     // tags the target: the override resolves no SHA of its own.
-    expect(yaml).toContain("GITHUB_SHA: ${{ steps.gate.outputs.target-sha }}");
+    expect(yaml).not.toContain("GITHUB_SHA: ${{ steps.gate.outputs.target-sha }}");
+    expect(yaml).toContain("publish-github --target-sha");
     expect(yaml.split("bun src/release.ts releasable-sha").length - 1).toBe(1);
   });
 });
@@ -977,6 +987,59 @@ describe("promote-refs helper", () => {
   });
 });
 
+describe("gate publication binding", () => {
+  const reviewerDigest = `sha256:${"a".repeat(64)}`;
+  const workerDigest = `sha256:${"b".repeat(64)}`;
+  const targetSha = "c".repeat(40);
+  const base = {
+    targetSha,
+    version: "v13.0.1",
+    reviewerDigest,
+    workerDigest,
+    reviewerCandidateDigest: reviewerDigest,
+    workerCandidateDigest: workerDigest,
+  };
+
+  test("exact tested digests for the target SHA and version pass", () => {
+    expect(validateGatePublicationBinding(base)).toEqual({ ok: true });
+  });
+
+  test("a candidate digest that differs from the tested digest fails by image", () => {
+    expect(
+      validateGatePublicationBinding({ ...base, reviewerCandidateDigest: `sha256:${"d".repeat(64)}` })
+    ).toMatchObject({ ok: false, reason: "version-mismatch", detail: expect.stringContaining("reviewer") });
+    expect(
+      validateGatePublicationBinding({ ...base, workerCandidateDigest: `sha256:${"e".repeat(64)}` })
+    ).toMatchObject({ ok: false, reason: "version-mismatch", detail: expect.stringContaining("worker") });
+  });
+
+  test("a malformed version or non-full SHA fails before promotion", () => {
+    expect(validateGatePublicationBinding({ ...base, version: "13.0.1" })).toMatchObject({
+      ok: false,
+      reason: "version-mismatch",
+    });
+    expect(validateGatePublicationBinding({ ...base, version: "v13.0" })).toMatchObject({
+      ok: false,
+      reason: "version-mismatch",
+    });
+    expect(validateGatePublicationBinding({ ...base, targetSha: "abc1234" })).toMatchObject({
+      ok: false,
+      reason: "version-mismatch",
+    });
+  });
+
+  test("a malformed tested digest fails as a missing candidate", () => {
+    expect(validateGatePublicationBinding({ ...base, reviewerDigest: "sha256:abc" })).toMatchObject({
+      ok: false,
+      reason: "missing-candidate",
+    });
+    expect(validateGatePublicationBinding({ ...base, workerDigest: "" })).toMatchObject({
+      ok: false,
+      reason: "missing-candidate",
+    });
+  });
+});
+
 describe("nightly promotion ordering", () => {
   async function publishScript(): Promise<string> {
     const yaml = await readFile(join(repoRoot, ".github", "workflows", "jumi-nightly-release.yml"), "utf8");
@@ -1008,6 +1071,36 @@ describe("nightly promotion ordering", () => {
     expect(versionTagIndex).toBeLessThan(publishIndex);
     expect(latestTagIndex).toBeGreaterThan(publishIndex);
     expect(lastCreate).toBeGreaterThan(publishIndex);
+  });
+
+  test("binding check precedes promotion; readback precedes latest; close requires success", async () => {
+    const yaml = await readFile(join(repoRoot, ".github", "workflows", "jumi-nightly-release.yml"), "utf8");
+    const script = await publishScript();
+    const bindingIndex = script.indexOf("check-publication-binding");
+    const promoteIndex = script.indexOf("promote-refs");
+    const firstCreate = script.indexOf("imagetools create");
+    const publishIndex = script.indexOf("publish-github --target-sha");
+    const verifyIndex = script.indexOf("verify-github --target-sha");
+    const latestIndex = script.indexOf("REVIEWER_LATEST_TAG", publishIndex);
+    expect(bindingIndex).toBeGreaterThan(-1);
+    expect(bindingIndex).toBeLessThan(promoteIndex);
+    expect(bindingIndex).toBeLessThan(firstCreate);
+    expect(script).toContain(
+      "--candidate-reviewer-digest \"$(printf '%s' \"${CANDIDATES}\" | jq -r '.reviewer.digest')\""
+    );
+    expect(publishIndex).toBeGreaterThan(firstCreate);
+    expect(verifyIndex).toBeGreaterThan(publishIndex);
+    expect(latestIndex).toBeGreaterThan(verifyIndex);
+    // The versioned refs are built from the gate digests by promote-refs,
+    // so the exact tested digests are what gets promoted.
+    expect(script).toContain('--reviewer-digest "${{ steps.gate.outputs.reviewer-digest }}"');
+    expect(script).toContain('--worker-digest "${{ steps.gate.outputs.worker-digest }}"');
+    // The rolling blocker closes only on a fully successful publish step
+    // (which includes readback and both :latest promotions).
+    expect(yaml).toContain("if: success() && steps.eval.outputs.outcome == 'pass'");
+    const closeIndex = yaml.indexOf("- name: Close the rolling issue on a passing night");
+    const publishStepIndex = yaml.indexOf("- name: Publish the release and promote the tested digests");
+    expect(closeIndex).toBeGreaterThan(publishStepIndex);
   });
 });
 

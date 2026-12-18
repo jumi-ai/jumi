@@ -53,6 +53,10 @@ export {
   NIGHTLY_PI_SKU,
 } from "./nightly_gate_evidence.ts";
 
+import { PROMOTE_DIGEST_RE, validateGatePublicationBinding } from "./release_publication.ts";
+
+export { PROMOTE_DIGEST_RE, validateGatePublicationBinding };
+
 /** Default budget (USD) when the `EVAL_BUDGET_USD` repo variable is unset. */
 export const NIGHTLY_EVAL_BUDGET_DEFAULT = 1;
 
@@ -487,9 +491,6 @@ export function resolveCandidatesFromStatuses(
   return { ok: true, reviewer: images.reviewer as CandidateImage, worker: images.worker as CandidateImage };
 }
 
-/** Digest shape the gate outputs and the registry promotes (`sha256:` + 64 hex). */
-export const PROMOTE_DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
-
 export interface PromoteImageRefs {
   image: string;
   digest: string;
@@ -803,6 +804,27 @@ async function main(args: string[]): Promise<void> {
     process.stdout.write("ok\n");
     return;
   }
+  if (command === "check-publication-binding") {
+    const get = (flag: string): string => {
+      const idx = args.indexOf(flag);
+      if (idx < 0 || idx + 1 >= args.length) throw new Error(`check-publication-binding needs ${flag} <value>`);
+      return args[idx + 1];
+    };
+    const checked = validateGatePublicationBinding({
+      targetSha: get("--target-sha"),
+      version: get("--version"),
+      reviewerDigest: get("--reviewer-digest"),
+      workerDigest: get("--worker-digest"),
+      reviewerCandidateDigest: get("--candidate-reviewer-digest"),
+      workerCandidateDigest: get("--candidate-worker-digest"),
+    });
+    if (!checked.ok) {
+      process.stderr.write(`${checked.reason}: ${checked.detail}\n`);
+      process.exit(2);
+    }
+    process.stdout.write("ok\n");
+    return;
+  }
   if (command === "evaluate") {
     const idx = args.indexOf("--results");
     if (idx < 0 || idx + 1 >= args.length) throw new Error("evaluate needs --results <jsonl> [--expected <csv>]");
@@ -1082,7 +1104,7 @@ async function main(args: string[]): Promise<void> {
     return;
   }
   process.stdout.write(
-    `"usage: nightly_release.ts <budget|pi-catalog|is-head-released|check-candidates|evaluate|normalize|expected|` +
+    `"usage: nightly_release.ts <budget|pi-catalog|is-head-released|check-candidates|check-publication-binding|evaluate|normalize|expected|` +
       `latest-tag|open-issues|candidate-status|promote-refs|labels|issue-action|issue-body|issue-open|issue-comment|issue-close|` +
       `check-override|override-comment|override-issue-action>\\n"`
   );

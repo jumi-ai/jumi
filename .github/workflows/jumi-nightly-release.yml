@@ -385,7 +385,10 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           GITHUB_API_URL: ${{ github.api_url }}
-          GITHUB_SHA: ${{ steps.gate.outputs.target-sha }}
+          # No GITHUB_SHA override here: GitHub ignores attempts to set the
+          # default GITHUB_* variables, so it would still name the workflow
+          # dispatch SHA. The publish step passes the gate target explicitly
+          # (--target-sha/--version) instead.
           OVERRIDE_ACTOR: ${{ github.actor }}
           OVERRIDE_ACTOR_TYPE: ${{ github.event.sender.type }}
           OVERRIDE_REASON: ${{ inputs.reason }}
@@ -407,7 +410,16 @@ jobs:
             echo "HEAD was released during the evals; refusing to publish" >&2
             exit 1
           fi
-          bun src/nightly_release.ts candidate-status --sha "${{ steps.gate.outputs.target-sha }}" > /dev/null
+          CANDIDATES="$(bun src/nightly_release.ts candidate-status --sha "${{ steps.gate.outputs.target-sha }}")"
+          # The re-read candidates must still carry the exact digests the
+          # evals ran; a digest mismatch fails before anything is promoted.
+          bun src/nightly_release.ts check-publication-binding \
+            --target-sha "${{ steps.gate.outputs.target-sha }}" \
+            --version "${{ steps.gate.outputs.version }}" \
+            --reviewer-digest "${{ steps.gate.outputs.reviewer-digest }}" \
+            --worker-digest "${{ steps.gate.outputs.worker-digest }}" \
+            --candidate-reviewer-digest "$(printf '%s' "${CANDIDATES}" | jq -r '.reviewer.digest')" \
+            --candidate-worker-digest "$(printf '%s' "${CANDIDATES}" | jq -r '.worker.digest')"
           PROMOTE_REFS="$(bun src/nightly_release.ts promote-refs \
             --reviewer-image "${REVIEWER_IMAGE}" \
             --reviewer-digest "${{ steps.gate.outputs.reviewer-digest }}" \
@@ -440,9 +452,15 @@ jobs:
               EXTRA_ARGS+=(--override-actor-type "${OVERRIDE_ACTOR_TYPE}")
             fi
           fi
-          bun src/release.ts publish-github "${EXTRA_ARGS[@]}"
-          # Move :latest last: a failure here leaves a release whose
-          # :version images exist and only a stale :latest.
+          bun src/release.ts publish-github --target-sha "${{ steps.gate.outputs.target-sha }}" --version "${{ steps.gate.outputs.version }}" "${EXTRA_ARGS[@]}"
+          # Independent readback before :latest moves: the exact tag must
+          # resolve to the gate target and a published Release must exist for
+          # it, even when publish-github was a no-op (already published) or
+          # only backfilled an older tag. A failure here leaves :latest
+          # untouched and keeps the rolling issue open.
+          bun src/release.ts verify-github --target-sha "${{ steps.gate.outputs.target-sha }}" --version "${{ steps.gate.outputs.version }}"
+          # Move :latest last, after the readback: a failure here leaves a
+          # release whose :version images exist and only a stale :latest.
           docker buildx imagetools create \
             --tag "${REVIEWER_LATEST_TAG}" \
             "${REVIEWER_SOURCE}"
@@ -483,7 +501,7 @@ jobs:
             --body-file "${RUNNER_TEMP}/override-body.txt"
 
       - name: Close the rolling issue on a passing night
-        if: steps.eval.outputs.outcome == 'pass'
+        if: success() && steps.eval.outputs.outcome == 'pass'
         env:
           GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
