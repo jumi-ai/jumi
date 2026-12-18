@@ -621,20 +621,17 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
     ...(opts.repoAllowed !== undefined ? { repoAllowed: opts.repoAllowed } : {}),
     diagBase: { review: `${opts.owner}/${opts.repo}#${opts.prNumber}`, head: opts.headSha },
     log,
+    // No catch around the status: the skip is already persisted, so a
+    // publish failure propagates and the tick retries the notice instead
+    // of settling skipped with no failure status on the PR.
     publish: async (reason) => {
       await persistPi({ kind: "skip", reason });
-      try {
-        await opts.api.createCommitStatus(opts.owner, opts.repo, opts.headSha, {
-          state: "failure",
-          context: "jumi/opencode-review",
-          description: piRouteStatusDescription(reason),
-          target_url: (pr as unknown as { html_url?: string }).html_url,
-        });
-      } catch (err) {
-        log(
-          `route settings status publish failed for ${opts.owner}/${opts.repo}#${opts.prNumber}: ${errorMessage(err)}`
-        );
-      }
+      await opts.api.createCommitStatus(opts.owner, opts.repo, opts.headSha, {
+        state: "failure",
+        context: "jumi/opencode-review",
+        description: piRouteStatusDescription(reason),
+        target_url: (pr as unknown as { html_url?: string }).html_url,
+      });
     },
   });
   if (repoRoutes.failedClosed) return { status: "skipped", reason: repoRoutes.reason };
@@ -1461,12 +1458,15 @@ export async function runPiWorkerJob(
   };
   // A worker note lands where the job started: follow-up and conflict jobs run
   // on their PR, so it belongs there; implement jobs have no PR.
-  const publishWorkerNote = async (reason: string): Promise<void> => {
+  // Best-effort by default (the pre-existing setup-failure note); a
+  // settings denial passes `rethrow` so a failed note propagates and the
+  // tick retries it instead of settling skipped with no explanation.
+  const publishWorkerNote = async (reason: string, noteOpts?: { rethrow?: boolean }): Promise<void> => {
     const index =
       (opts.kind === "follow-up" || opts.kind === "conflict") && opts.prNumber !== undefined
         ? opts.prNumber
         : undefined;
-    await upsertWorkerComment(
+    const posted = upsertWorkerComment(
       opts.api,
       opts.owner,
       opts.repo,
@@ -1474,7 +1474,12 @@ export async function runPiWorkerJob(
       opts.config.botUsername,
       reason,
       index !== undefined ? { index } : undefined
-    ).catch(() => undefined);
+    );
+    if (noteOpts?.rethrow) {
+      await posted;
+    } else {
+      await posted.catch(() => undefined);
+    }
   };
   const intent: PiWorkerIntent =
     opts.kind === "implement" ? "implement" : opts.kind === "follow-up" ? "follow-up" : "conflict";
@@ -1533,7 +1538,7 @@ export async function runPiWorkerJob(
     ...(opts.repoAllowed !== undefined ? { repoAllowed: opts.repoAllowed } : {}),
     diagBase: { job: `${opts.owner}/${opts.repo}#${opts.issueNumber}` },
     log,
-    publish: publishWorkerNote,
+    publish: (reason) => publishWorkerNote(reason, { rethrow: true }),
   });
   if (repoRoutes.failedClosed) {
     await savePi({ kind: "skip", reason: repoRoutes.reason });

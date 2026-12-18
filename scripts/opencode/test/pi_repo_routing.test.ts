@@ -5,7 +5,7 @@ import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { CI_ABSENT_NOTE, CI_LOOKUP_MAX_ATTEMPTS, encodeCiLookupMarker } from "../src/ci.ts";
 import { makeIssueApi, makeReviewApi } from "../src/forge_fake.ts";
 import { INDEPENDENT_REVIEW_FALLBACK_LINE } from "../src/independent_review_fallback.ts";
-import { type PiJobSeams, runPiWorkerJob } from "../src/pi_jobs.ts";
+import { type PiJobSeams, runPiReviewJob, runPiWorkerJob } from "../src/pi_jobs.ts";
 import type { PiProfileCatalog } from "../src/pi_profiles.ts";
 import type { IssueApi, ReviewApi } from "../src/ports.ts";
 import { MemoryProvenanceStore } from "../src/provenance.ts";
@@ -43,11 +43,11 @@ function catalog(): PiProfileCatalog {
   };
 }
 
-function deployment(enabled: boolean) {
+function deployment(enabled: boolean, allowlist: readonly string[] = [FIRST, SECOND]) {
   return {
     mode: "pi" as const,
     catalog: catalog(),
-    allowlist: [FIRST, SECOND],
+    allowlist: [...allowlist],
     ...(enabled ? { writerReviewRouting: true as const } : {}),
   };
 }
@@ -307,6 +307,7 @@ async function driveReviewTick(
     workdir: string;
     provenance?: MemoryProvenanceStore;
     assumeNoCi?: boolean;
+    allowlist?: readonly string[];
   }
 ) {
   const store = opts.store ?? new MemoryReviewJobStore();
@@ -334,7 +335,7 @@ async function driveReviewTick(
       openCodeRunner: async () => {
         throw new Error("must not spawn legacy on pi");
       },
-      piDeployment: deployment(opts.enabled),
+      piDeployment: deployment(opts.enabled, opts.allowlist),
       ...(opts.provenance ? { provenance: opts.provenance } : {}),
       piSeams: {
         sandboxAvailable: true,
@@ -361,6 +362,7 @@ async function driveWorkerTick(
     prevError?: string;
     api?: ReturnType<typeof workerApi>;
     job?: ReturnType<typeof makeIssueJob>;
+    allowlist?: readonly string[];
   }
 ) {
   const store = new MemoryReviewJobStore();
@@ -386,7 +388,7 @@ async function driveWorkerTick(
       conflict: async () => {
         throw new Error("must not spawn legacy on pi");
       },
-      piDeployment: deployment(opts.enabled),
+      piDeployment: deployment(opts.enabled, opts.allowlist),
       piSeams: {
         sandboxAvailable: true,
         workdirForWorker: join(opts.workdir, "work"),
@@ -561,6 +563,109 @@ describe("pi repository allowed_runners production dispatch: review", () => {
         expect(store.rows[0]?.state).toBe("skipped");
       });
     }
+  });
+
+  test("empty deployment allowlist still publishes the settings denial and contacts no provider", async () => {
+    restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
+    for (const [repo, expected] of [
+      ["allowed_runners: 42\n", ".jumi.yml is invalid"],
+      [`allowed_runners: [${FIRST}]\n`, "repository settings left no eligible runner"],
+    ] as const) {
+      await withTempDirs(["jumi-pi-repo-empty-deny-"], async (workdir) => {
+        await Bun.write(join(workdir!, "checkout", "src", "demo.ts"), "old\n");
+        const seen: string[] = [];
+        const api = reviewApi({ repo });
+        const { tick, store } = await driveReviewTick(
+          { repo },
+          {
+            enabled: true,
+            allowlist: [],
+            seen,
+            workdir: workdir!,
+            api,
+            steps: [{ tool: "jumi_set_verdict", args: { state: "success" } }],
+          }
+        );
+        expect(tick).toBe("processed");
+        expect(seen).toEqual([]);
+        const status = api.callsTo("createCommitStatus").at(-1)?.args[3] as
+          | { state?: string; description?: string }
+          | undefined;
+        expect(status?.state).toBe("failure");
+        expect(status?.description ?? "").toContain(expected);
+        expect(store.rows[0]?.state).toBe("skipped");
+      });
+    }
+    // Missing settings with an empty deployment allowlist stay silent: no
+    // failure status is published for a restriction that does not exist.
+    await withTempDirs(["jumi-pi-repo-empty-silent-"], async (workdir) => {
+      await Bun.write(join(workdir!, "checkout", "src", "demo.ts"), "old\n");
+      const seen: string[] = [];
+      const api = reviewApi({});
+      const { tick } = await driveReviewTick(
+        {},
+        {
+          enabled: false,
+          allowlist: [],
+          seen,
+          workdir: workdir!,
+          api,
+          steps: [{ tool: "jumi_set_verdict", args: { state: "success" } }],
+        }
+      );
+      expect(tick).toBe("processed");
+      expect(seen).toEqual([]);
+      const failures = api
+        .callsTo("createCommitStatus")
+        .filter((call) => (call.args[3] as { state?: string } | undefined)?.state === "failure");
+      expect(failures).toHaveLength(0);
+    });
+  });
+
+  test("settings denial status publish failure propagates instead of settling skipped silently", async () => {
+    restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
+    await withTempDirs(["jumi-pi-repo-deny-publish-"], async (workdir) => {
+      const seen: string[] = [];
+      const persisted: string[] = [];
+      const api = reviewApi(
+        { repo: "allowed_runners: 42\n" },
+        {
+          createCommitStatus: async () => {
+            throw new Error("forge 5xx");
+          },
+        }
+      );
+      await expect(
+        runPiReviewJob({
+          owner: "o",
+          repo: "r",
+          prNumber: 7,
+          headSha: "headsha",
+          config: {
+            workdir: workdir!,
+            home: workdir!,
+            giteaUrl: "https://example",
+            giteaToken: "t",
+            botUsername: "jumi",
+          },
+          api: api as unknown as ReviewApi,
+          deployment: deployment(true),
+          persist: async (result) => {
+            if (result.kind === "skip") persisted.push(result.reason);
+          },
+          seams: {
+            sandboxAvailable: true,
+            sessionDepsFor: async (route) => {
+              seen.push(route.name);
+              const { runtime, model } = await makeLoopback([]);
+              return { modelRuntime: runtime, model, allowedFetchHosts: ["127.0.0.1"] };
+            },
+          } as PiJobSeams,
+        })
+      ).rejects.toThrow("forge 5xx");
+      expect(seen).toEqual([]);
+      expect(persisted.some((reason) => reason.includes(".jumi.yml is invalid"))).toBe(true);
+    });
   });
 
   test("unreadable repository settings fail open while owner denial still denies first", async () => {
@@ -782,6 +887,105 @@ describe("pi repository allowed_runners production dispatch: worker", () => {
         .filter((call) => String(call.args[3] ?? "").includes("repository settings left no eligible runner"));
       expect(notes.length).toBeGreaterThan(0);
       for (const note of notes) expect(note.args[2]).toBe(19);
+    });
+  });
+
+  test("empty deployment allowlist still publishes the settings denial note and contacts no provider", async () => {
+    restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
+    for (const [repo, expected] of [
+      ["allowed_runners: 42\n", ".jumi.yml is invalid"],
+      [`allowed_runners: [${FIRST}]\n`, "repository settings left no eligible runner"],
+    ] as const) {
+      await withTempDirs(["jumi-pi-repo-worker-empty-deny-"], async (workdir) => {
+        const seen: string[] = [];
+        const api = workerApi({ repo });
+        const { tick, store } = await driveWorkerTick(
+          { repo },
+          {
+            enabled: true,
+            allowlist: [],
+            seen,
+            workdir: workdir!,
+            api,
+            steps: [{ tool: "jumi_no_changes", args: { reason: "done" } }],
+          }
+        );
+        expect(tick).toBe("processed");
+        expect(seen).toEqual([]);
+        expect(api.callsTo("createPullRequest")).toHaveLength(0);
+        const notes = api.callsTo("createIssueComment").filter((call) => String(call.args[3] ?? "").includes(expected));
+        expect(notes.length).toBeGreaterThan(0);
+        for (const note of notes) expect(note.args[2]).toBe(12);
+        expect(store.rows[0]?.state).toBe("skipped");
+      });
+    }
+    // Missing settings with an empty deployment allowlist stay silent: no
+    // denial note is published for a restriction that does not exist.
+    await withTempDirs(["jumi-pi-repo-worker-empty-silent-"], async (workdir) => {
+      const seen: string[] = [];
+      const api = workerApi({});
+      const { tick } = await driveWorkerTick(
+        {},
+        {
+          enabled: false,
+          allowlist: [],
+          seen,
+          workdir: workdir!,
+          api,
+          steps: [{ tool: "jumi_no_changes", args: { reason: "done" } }],
+        }
+      );
+      expect(tick).toBe("processed");
+      expect(seen).toEqual([]);
+      const notes = api
+        .callsTo("createIssueComment")
+        .filter(
+          (call) =>
+            String(call.args[3] ?? "").includes(".jumi.yml is invalid") ||
+            String(call.args[3] ?? "").includes("repository settings left no eligible runner")
+        );
+      expect(notes).toHaveLength(0);
+    });
+  });
+
+  test("worker settings denial note failure propagates instead of settling skipped silently", async () => {
+    restoreUnsandboxed = withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" });
+    await withTempDirs(["jumi-pi-repo-worker-deny-publish-"], async (workdir) => {
+      const work = join(workdir!, "work");
+      const seen: string[] = [];
+      const api = workerApi(
+        { repo: "allowed_runners: [primary]\n" },
+        {
+          createIssueComment: async () => {
+            throw new Error("forge 5xx");
+          },
+        }
+      );
+      await expect(
+        runPiWorkerJob({
+          kind: "follow-up",
+          owner: "o",
+          repo: "r",
+          issueNumber: 1,
+          prNumber: 19,
+          headSha: "abc123",
+          trigger: { event: "comment", commentId: 101, sender: "alice", body: "please fix the typo" },
+          config: { workdir: work, home: work, giteaUrl: "https://example", giteaToken: "t", botUsername: "jumi" },
+          api: api as never,
+          deployment: deployment(true),
+          save: async () => undefined,
+          seams: {
+            sandboxAvailable: true,
+            workdirForWorker: work,
+            sessionDepsFor: async (route) => {
+              seen.push(route.name);
+              const { runtime, model } = await makeLoopback([]);
+              return { modelRuntime: runtime, model, allowedFetchHosts: ["127.0.0.1"] };
+            },
+          } as PiJobSeams,
+        })
+      ).rejects.toThrow("forge 5xx");
+      expect(seen).toEqual([]);
     });
   });
 
