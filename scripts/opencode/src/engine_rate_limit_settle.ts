@@ -10,6 +10,7 @@ import { recordJobCompleted } from "./control_metrics.ts";
 import { publishedJobResult } from "./engine_settle.ts";
 import type { ReviewApi } from "./ports.ts";
 import { hasPersistedResult, type ReviewJobRecord, type ReviewJobStore } from "./review_jobs.ts";
+import { rememberSitBestEffort } from "./router_sits.ts";
 import { errorMessage } from "./util/error.ts";
 
 /** Settle a consumed GitHub rate-limit budget. Returns false when the saved
@@ -86,7 +87,10 @@ export async function settleEngineVisibilityExhausted(opts: {
       harnessMode: opts.harnessMode ?? "legacy",
     });
     const outcome = await store.markPublishedWithHandover(row.id, leasedBy, { state: "skipped", reason }, "skipped");
-    if (!outcome.cancelled) recordJobCompleted(row.kind, "skipped");
+    if (!outcome.cancelled) {
+      recordJobCompleted(row.kind, "skipped");
+      await rememberSitBestEffort(store.sits, row.owner, row.repo, row.prNumber, reason, logger);
+    }
     logger(`visibility-exhausted ${row.jobKey}: ${reason}`);
     return true;
   } catch (err) {

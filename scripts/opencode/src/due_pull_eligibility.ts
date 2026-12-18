@@ -112,12 +112,12 @@ async function classifyFollowUp(
   }
 
   // Identity-dependent pickup precedence mirrors ordinary admission: Jumi
-  // PRs admit only through their open, picked working issue; foreign PRs
+  // PRs with a working issue admit only through that open, picked issue;
+  // foreign PRs (including a bot-authored PR that names no working issue)
   // admit only through matching PR labels, never a body/branch issue number.
   const isJumi = isJumiPrIdentity(pr as never, policy.botUsername);
-  if (isJumi) {
-    const workingIssue = extractWorkingIssueNumber(pr as never);
-    if (workingIssue === undefined) return { status: "retire", reason: "working issue missing" };
+  const workingIssue = isJumi ? extractWorkingIssueNumber(pr as never) : undefined;
+  if (isJumi && workingIssue !== undefined) {
     if (!isInScopeJumiPR(pr as never, owner, repo, policy.botUsername)) {
       return { status: "retire", reason: "not an in-scope jumi pull request" };
     }

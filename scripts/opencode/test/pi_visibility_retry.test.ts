@@ -3,8 +3,10 @@ import { MemoryReviewJobStore } from "../src/review_jobs.ts";
 import {
   ambiguousSettlementRecoversWithoutOverwrite,
   failedDeferralRecoversThroughLease,
+  followUpBotAuthoredWithoutIssueAdmitsViaPickupLabel,
   followUpDuplicateWakePreservesGeneration,
   followUpInternalKeepsPrivatePolicy,
+  followUpOwnerRateLimitPreservesUnknownBudget,
   followUpRateLimitAfterVisibilityPreservesUnknownBudget,
   followUpRevalidationMissingWaits,
   followUpRevalidationRequiresPickupAndSameRepo,
@@ -62,6 +64,14 @@ describe("Pi GitHub visibility retry", () => {
   test("follow-up rate limit keeps the visibility unknown budget", async () => {
     await followUpRateLimitAfterVisibilityPreservesUnknownBudget(new MemoryReviewJobStore());
   });
+  for (const variant of ["primary", "secondary"] as const) {
+    test(`${variant} preflight owner rate limit keeps the follow-up visibility budget`, async () => {
+      await followUpOwnerRateLimitPreservesUnknownBudget(new MemoryReviewJobStore(), variant);
+    });
+  }
+  test("bot-authored PR without a working issue admits through its pickup label", async () => {
+    await followUpBotAuthoredWithoutIssueAdmitsViaPickupLabel(new MemoryReviewJobStore());
+  });
   test("cancellation wins during the visibility read", async () => {
     await reviewCancellationDuringRead(new MemoryReviewJobStore());
   });
@@ -82,6 +92,7 @@ describe("Pi GitHub visibility retry", () => {
     "issue closed",
     "jumi label closed issue",
     "foreign body issue",
+    "bot-authored unpicked",
   ] as const) {
     test(`follow-up revalidation settles ineligible (${caseName})`, async () => {
       await followUpRevalidationRequiresPickupAndSameRepo(new MemoryReviewJobStore(), caseName);

@@ -798,6 +798,7 @@ export async function followUpRevalidationRequiresPickupAndSameRepo(
     | "issue closed"
     | "jumi label closed issue"
     | "foreign body issue"
+    | "bot-authored unpicked"
 ): Promise<void> {
   await withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" }, async () => {
     const item =
@@ -820,7 +821,16 @@ export async function followUpRevalidationRequiresPickupAndSameRepo(
                       }),
                       issue: { state: "open", labels: [{ name: "jumi" }] },
                     }
-                  : { pr: openPr({ labels: [] }), issue: { state: "closed", labels: [{ name: "jumi" }] } };
+                  : caseName === "bot-authored unpicked"
+                    ? {
+                        pr: openPr({
+                          labels: [],
+                          user: { login: BOT },
+                          head: { ...openPr().head, ref: "feature" },
+                          body: "No issue reference",
+                        }),
+                      }
+                    : { pr: openPr({ labels: [] }), issue: { state: "closed", labels: [{ name: "jumi" }] } };
     const baseNow = Date.now() + 60_000;
     const ctx = await makeContext(store, {
       kind: "follow-up",
@@ -1067,6 +1077,96 @@ export async function reviewOwnerRateLimitExhaustsVisibly(store: ReviewJobStore)
       }
       if (terminal.attempt !== 0) throw new Error("attempt changed on owner exhaustion");
       if (sessionCount(runCtx) !== 0) throw new Error("inference ran on owner exhaustion");
+    });
+  });
+}
+
+export async function followUpOwnerRateLimitPreservesUnknownBudget(
+  store: ReviewJobStore,
+  variant: "primary" | "secondary"
+): Promise<void> {
+  await withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" }, async () => {
+    const baseNow = Date.now() + 60_000;
+    const ctx = await makeContext(store, {
+      kind: "follow-up",
+      baseNow,
+      repoResults: [{ kind: "throw", error: new Error("network down") }],
+    });
+    await withRunDirs(ctx, async (runCtx) => {
+      const first = await runJob(runCtx);
+      if (first.exitCode !== 0) throw new Error(`${variant} first exit ${first.exitCode}: ${first.reason}`);
+      assertWaiting(await store.get(runCtx.jobId), 60_000, baseNow);
+      await advanceToDue(runCtx);
+      const dueNow = runCtx.now.ms;
+      const resetAt = dueNow + 90_000;
+      runCtx.state.repoResults = [{ kind: "value", value: publicRepo() }];
+      runCtx.state.ownerRepoError = variant === "primary" ? primary403(dueNow, resetAt) : secondary429(dueNow, 75);
+      runCtx.state.ownerRepoErrorAtRead = runCtx.state.ownerRepoReads + 3;
+      const due = await runJob(runCtx);
+      if (due.exitCode !== 0) throw new Error(`${variant} due exit ${due.exitCode}: ${due.reason}`);
+      const row = await store.get(runCtx.jobId);
+      if (!row || !isGithubRateLimitWaitMarker(row.error) || !isVisibilityWaitMarker(row.error)) {
+        throw new Error(`${variant} preflight limit downgraded visibility marker: ${row?.error}`);
+      }
+      if (row.attempt !== 0) throw new Error(`${variant} preflight limit changed attempt`);
+      if (sessionCount(runCtx) !== 0) throw new Error(`${variant} preflight limit ran inference`);
+      const wait = (row.leasedUntil ?? 0) - runCtx.now.ms;
+      if (wait < (variant === "primary" ? 88_000 : 73_000)) {
+        throw new Error(`${variant} preflight limit lost stated wait: ${wait}`);
+      }
+      await advanceToDue(runCtx);
+      runCtx.state.ownerRepoError = undefined;
+      runCtx.state.ownerRepoErrorAtRead = undefined;
+      runCtx.state.repoResults = [{ kind: "throw", error: new Error("network down") }];
+      const next = await runJob(runCtx);
+      if (next.exitCode !== 0) throw new Error(`${variant} next exit ${next.exitCode}: ${next.reason}`);
+      const after = await store.get(runCtx.jobId);
+      if (!after || !String(after.error ?? "").startsWith("visibility-wait:2:1:")) {
+        throw new Error(`${variant} expected visibility unknown count 2, got ${after?.error}`);
+      }
+      assertWaiting(after, 120_000, runCtx.now.ms);
+      if (sessionCount(runCtx) !== 0) throw new Error(`${variant} ran inference on next unknown`);
+      await advanceToDue(runCtx);
+      runCtx.state.repoResults = [{ kind: "value", value: publicRepo() }];
+      runCtx.state.issue = { state: "open", labels: [] };
+      const stale = await runJob(runCtx);
+      if (stale.exitCode !== 0) throw new Error(`${variant} stale exit ${stale.exitCode}: ${stale.reason}`);
+      const settled = await store.get(runCtx.jobId);
+      if (settled?.state !== "skipped") throw new Error(`${variant} expected stale skip, got ${settled?.state}`);
+      if (isVisibilityWaitMarker(settled?.error)) throw new Error(`${variant} stale kept a wait marker`);
+      if (sessionCount(runCtx) !== 0) throw new Error(`${variant} stale ran inference`);
+    });
+  });
+}
+
+export async function followUpBotAuthoredWithoutIssueAdmitsViaPickupLabel(store: ReviewJobStore): Promise<void> {
+  await withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" }, async () => {
+    const baseNow = Date.now() + 60_000;
+    const ctx = await makeContext(store, {
+      kind: "follow-up",
+      baseNow,
+      repoResults: [{ kind: "throw", error: new Error("network down") }],
+    });
+    await withRunDirs(ctx, async (runCtx) => {
+      const first = await runJob(runCtx);
+      if (first.exitCode !== 0) throw new Error(`first exit ${first.exitCode}: ${first.reason}`);
+      assertWaiting(await store.get(runCtx.jobId), 60_000, baseNow);
+      await advanceToDue(runCtx);
+      runCtx.state.repoResults = [{ kind: "value", value: publicRepo() }];
+      runCtx.state.pr = openPr({
+        user: { login: BOT },
+        head: { ...openPr().head, ref: "feature-branch" },
+        body: "No issue reference",
+        labels: [{ name: "jumi" }],
+      });
+      const due = await runJob(runCtx);
+      if (due.exitCode !== 0) throw new Error(`due exit ${due.exitCode}: ${due.reason}`);
+      const row = await store.get(runCtx.jobId);
+      if (row?.state === "queued" || row?.state === "leased") {
+        throw new Error(`bot-authored picked PR stayed pending: ${row?.state} ${row?.error ?? ""}`);
+      }
+      if (row?.attempt !== 0) throw new Error(`attempt changed: ${row?.attempt}`);
+      if (sessionCount(runCtx) !== 1) throw new Error(`expected one continuation, got ${sessionCount(runCtx)}`);
     });
   });
 }
