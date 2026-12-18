@@ -8,6 +8,7 @@ import type { ServiceConfig } from "./config.ts";
 import { assertPiRecoveryHead, assertPiRecoveryOwnership, readPiRecoveryAttribution } from "./pi_review_recovery.ts";
 import type { ReviewApi, ReviewResult } from "./review.ts";
 import { publishReviewResult } from "./review.ts";
+import { type PublishedReviewOutcome, parsePublishedReviewOutcome } from "./review_effective.ts";
 import type { ReviewJobRecord, ReviewJobStore } from "./review_jobs.ts";
 import { errorMessage } from "./util/error.ts";
 
@@ -47,6 +48,8 @@ export async function publishPiPersistedReview(
   if (!markdown) {
     throw new Error(`pi recovery withholds writes for row ${row.id}: no durable outcome`);
   }
+  let savedOutcome = parsePublishedReviewOutcome(row.recoveryOutcome);
+  let ownerToken: string | null = row.leasedBy;
   if (store) {
     let fresh: ReviewJobRecord | undefined;
     try {
@@ -55,6 +58,7 @@ export async function publishPiPersistedReview(
       logger(`pi recovery ownership unreadable for row ${row.id}: ${errorMessage(err)}`);
       throw new Error(`pi recovery withholds writes for row ${row.id}: ownership unreadable`);
     }
+    if (!savedOutcome && fresh) savedOutcome = parsePublishedReviewOutcome(fresh.recoveryOutcome);
     if (fresh && (fresh.state === "failed" || fresh.state === "cancelled" || fresh.state === "skipped")) {
       // A concurrently cancelled/failed/skipped row never reports success:
       // withhold writes/handoff so the caller uses bounded recovery and
@@ -71,10 +75,16 @@ export async function publishPiPersistedReview(
       // the exact head SHA is required and a merged/closed PR still
       // reports posted. A missing effect still needs the full open-PR
       // gate below before withholding.
-      const { resolveSavedOutcomeAdvisoryInputs: resolveAdvisoryDone } = await import("./server_recovery.ts");
-      const advisoryDone = await resolveAdvisoryDone(api, row, config.botUsername).catch(
-        () => ({}) as { previousFindings?: string[]; reviewRound?: number }
-      );
+      let advisoryDone: { previousFindings?: string[]; reviewRound?: number } = {};
+      if (!savedOutcome) {
+        const { resolveSavedOutcomeAdvisoryInputs: resolveAdvisoryDone } = await import("./server_recovery.ts");
+        try {
+          advisoryDone = await resolveAdvisoryDone(api, row, config.botUsername, { strict: true });
+        } catch (err) {
+          logger(errorMessage(err));
+          throw err;
+        }
+      }
       let done: Awaited<ReturnType<typeof readPiRecoveryAttribution>>;
       try {
         done = await readPiRecoveryAttribution({
@@ -87,6 +97,12 @@ export async function publishPiPersistedReview(
           runner: row.resultRunner ?? null,
           markdown,
           rowId: row.id,
+          ...(savedOutcome ? { savedOutcome } : {}),
+          ...(!savedOutcome && config.blockingQuestionAuthors
+            ? { blockingQuestionAuthors: config.blockingQuestionAuthors }
+            : {}),
+          ...(!savedOutcome && config.trustedSenderLogins ? { trustedSenderLogins: config.trustedSenderLogins } : {}),
+          log: logger,
           ...(advisoryDone.previousFindings ? { previousFindings: advisoryDone.previousFindings } : {}),
           ...(advisoryDone.reviewRound !== undefined ? { reviewRound: advisoryDone.reviewRound } : {}),
         });
@@ -115,7 +131,8 @@ export async function publishPiPersistedReview(
       throw new Error(message);
     }
     try {
-      await assertPiRecoveryOwnership(store, row);
+      const fresh = await assertPiRecoveryOwnership(store, row);
+      ownerToken = fresh.leasedBy ?? ownerToken;
     } catch (err) {
       logger(errorMessage(err));
       throw err;
@@ -125,9 +142,16 @@ export async function publishPiPersistedReview(
   // only the exact head SHA is required (merged/closed still posted). A
   // missing effect requires the full open-PR gate before any write.
   const { resolveSavedOutcomeAdvisoryInputs: resolveAdvisoryEarly } = await import("./server_recovery.ts");
-  const advisoryEarly = await resolveAdvisoryEarly(api, row, config.botUsername).catch(
-    () => ({}) as { previousFindings?: string[]; reviewRound?: number }
-  );
+  let advisoryEarly: { previousFindings?: string[]; reviewRound?: number } = {};
+  if (!savedOutcome) {
+    try {
+      advisoryEarly = await resolveAdvisoryEarly(api, row, config.botUsername, { strict: true });
+    } catch (err) {
+      // Inconclusive history read: no blind POST, no settlement, no handoff.
+      logger(errorMessage(err));
+      throw err;
+    }
+  }
   let attribution: Awaited<ReturnType<typeof readPiRecoveryAttribution>>;
   try {
     attribution = await readPiRecoveryAttribution({
@@ -140,6 +164,12 @@ export async function publishPiPersistedReview(
       runner: row.resultRunner ?? null,
       markdown,
       rowId: row.id,
+      ...(savedOutcome ? { savedOutcome } : {}),
+      ...(!savedOutcome && config.blockingQuestionAuthors
+        ? { blockingQuestionAuthors: config.blockingQuestionAuthors }
+        : {}),
+      ...(!savedOutcome && config.trustedSenderLogins ? { trustedSenderLogins: config.trustedSenderLogins } : {}),
+      log: logger,
       ...(advisoryEarly.previousFindings ? { previousFindings: advisoryEarly.previousFindings } : {}),
       ...(advisoryEarly.reviewRound !== undefined ? { reviewRound: advisoryEarly.reviewRound } : {}),
     });
@@ -147,6 +177,16 @@ export async function publishPiPersistedReview(
     // Inconclusive forge read: no blind POST, no settlement, no handoff.
     logger(errorMessage(err));
     throw err;
+  }
+  const outcome: PublishedReviewOutcome | undefined = savedOutcome ?? attribution.outcome;
+  if (!savedOutcome && outcome && store && ownerToken && typeof store.saveRecoveryOutcome === "function") {
+    try {
+      await store.saveRecoveryOutcome(row.id, ownerToken, outcome);
+    } catch (err) {
+      const message = `pi recovery withholds writes for row ${row.id}: outcome not durable: ${errorMessage(err)}`;
+      logger(message);
+      throw new Error(message);
+    }
   }
 
   const verdictPresent = attribution.verdict !== undefined;
@@ -194,7 +234,8 @@ export async function publishPiPersistedReview(
     automergeEnabled: config.automergeEnabled,
     trustedSenderLogins: config.trustedSenderLogins,
     resultMarkdown: row.resultMarkdown,
-    resultRunner: row.resultRunner,
+    resultRunner: outcome?.runner ?? row.resultRunner,
+    ...(outcome !== undefined ? { savedOutcome: outcome } : {}),
     resultReason: row.resultReason,
     error: row.error,
     logger,

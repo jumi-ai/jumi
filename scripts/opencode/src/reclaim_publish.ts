@@ -106,7 +106,7 @@ export async function handleReclaimPublishFailure(
     return;
   }
   try {
-    await store.expireLease(row.id, token);
+    await store.expireLease(row.id, token, undefined, row.resultRunner ?? null);
   } catch (expireErr) {
     logger(`reclaim expire failed ${row.jobKey}: ${errorMessage(expireErr)}`);
   }

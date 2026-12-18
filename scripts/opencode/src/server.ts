@@ -84,6 +84,7 @@ import {
   skipReasonForHeadChange,
   skipReasonForPR,
 } from "./review.ts";
+import { parsePublishedReviewOutcome } from "./review_effective.ts";
 import { enqueueReviewWithCiGate } from "./review_gate.ts";
 import { clearPendingHandover, resumePendingHandoffs } from "./review_handover_pending.ts";
 import {
@@ -1248,6 +1249,7 @@ async function handoverFollowUp(
 ): Promise<void> {
   try {
     const current = await store.get(row.id);
+    const savedOutcome = parsePublishedReviewOutcome((current ?? row).recoveryOutcome);
     const result = await enqueueFollowUpFromReview({
       store,
       api,
@@ -1256,7 +1258,7 @@ async function handoverFollowUp(
       published,
       markdown: current?.resultMarkdown ?? row.resultMarkdown,
       maxFollowupRounds: config.maxFollowupRounds,
-      blockingQuestionAuthors: config.blockingQuestionAuthors,
+      blockingQuestionAuthors: savedOutcome?.blockingQuestionAuthors ?? config.blockingQuestionAuthors,
       logger,
       trust: {
         ...(config.webhookSecret ? { webhookSecret: config.webhookSecret } : {}),
@@ -2110,11 +2112,13 @@ export async function processEngineTick(
       else await store.recordRoleSuccess("engine");
     }
     let published = false;
+    let persistedRunner: string | null | undefined;
     try {
       const current = await store.get(row.id);
       if (current && current.leasedBy !== leasedBy) {
         published = true;
       } else if (current && hasPersistedResult(current)) {
+        persistedRunner = current.resultRunner ?? null;
         const publishedResult = await publishAndCompleteJob(store, api, config, current, logger);
         recordJobCompleted(current.kind, publishedJobResult(current, publishedResult));
         published = true;
@@ -2127,7 +2131,12 @@ export async function processEngineTick(
         await releaseLeaseOnShutdown(store, row.id, row.jobKey, leasedBy, logger, "engine expire failed");
       } else if (!abort.signal.aborted) {
         try {
-          await store.expireLease(row.id, leasedBy, new Date(), failedRunnerNameForRetry(config, err));
+          await store.expireLease(
+            row.id,
+            leasedBy,
+            new Date(),
+            persistedRunner !== undefined ? persistedRunner : failedRunnerNameForRetry(config, err)
+          );
         } catch (expireErr) {
           logger(`engine expire failed ${row.jobKey}: ${errorMessage(expireErr)}`);
         }

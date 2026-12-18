@@ -137,6 +137,7 @@ import { handlePiRedCiNoChanges } from "./pi_red_ci.ts";
 import { runPiReviewAttempt } from "./pi_review.ts";
 import { tryPublishPiCarry } from "./pi_review_carry.ts";
 import { loadPiReviewBaseInstructions } from "./pi_review_instructions.ts";
+import { buildPiReviewPublication } from "./pi_review_publication.ts";
 import { buildPiWorkerPromptWithVerify, invokePiWorkerWithVerify, loadPiVerifyForJob } from "./pi_verify_job.ts";
 import type { PiWorkerIntent } from "./pi_worker.ts";
 import { loadPiWorkerReviewRulesForJob } from "./pi_worker_review_rules.ts";
@@ -1013,6 +1014,27 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
         pr.head.ref
       ).catch(() => null);
       const piRunner = `pi:${hop.route.name}`;
+      const piPublication = await buildPiReviewPublication({
+        api: opts.api,
+        owner: opts.owner,
+        repo: opts.repo,
+        ...(pr.user?.login !== undefined ? { prAuthor: pr.user.login } : {}),
+        markdown: piMarkdownWithNote,
+        runner: piRunner,
+        files,
+        sameFamilyDisclosure: piSameFamilyDisclosure,
+        previousFindings: priorContext.previousFindings,
+        reviewRound: piReviewRound,
+        ...(escalationBypassCheck ? { escalationBypassCheck } : {}),
+        ...(opts.config.blockingQuestionAuthors
+          ? { blockingQuestionAuthors: opts.config.blockingQuestionAuthors }
+          : {}),
+        ...(opts.config.trustedSenderLogins ? { trustedSenderLogins: opts.config.trustedSenderLogins } : {}),
+        log,
+      }).catch((err) => {
+        log(`pi review outcome unavailable: ${errorMessage(err)}`);
+        return undefined;
+      });
       // Durable accepted outcome under current ownership before any verdict
       // write: recovery reuses this exact markdown/runner/record instead of
       // re-running inference. The persist must precede publication so an
@@ -1023,6 +1045,7 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
         runner: piRunner,
         ...(piExactRecord ? { record: piExactRecord } : { record }),
         piAttempt: hop.stamp,
+        ...(piPublication?.outcome ? { recoveryOutcome: piPublication.outcome } : {}),
       });
       const piReviewRowId = (() => {
         const raw = opts.jobId != null ? String(opts.jobId) : "";
@@ -1044,6 +1067,8 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
         ...(opts.config.trustedSenderLogins ? { trustedSenderLogins: opts.config.trustedSenderLogins } : {}),
         resultMarkdown: piMarkdownWithNote,
         resultRunner: piRunner,
+        ...(piPublication ? { publishPolicy: piPublication.policy } : {}),
+        ...(piPublication?.singleFilePath !== undefined ? { singleFilePath: piPublication.singleFilePath } : {}),
         sameFamilyDisclosure: piSameFamilyDisclosure,
         previousFindings: priorContext.previousFindings,
         reviewRound: piReviewRound,

@@ -15,15 +15,23 @@ import type { ReviewJobRecord } from "./review_jobs.ts";
 export async function resolveSavedOutcomeAdvisoryInputs(
   api: ReviewApi,
   row: ReviewJobRecord,
-  botUsername: string
+  botUsername: string,
+  opts?: { strict?: boolean }
 ): Promise<{ previousFindings?: string[]; reviewRound?: number }> {
   let previousFindings: string[] | undefined;
   let reviewRound: number | undefined;
+  const strict = opts?.strict === true;
   try {
     const marker = `<!-- jumi-review:${row.owner}/${row.repo}#${row.prNumber} -->`;
-    const comments = await api.listIssueComments(row.owner, row.repo, row.prNumber).catch(() => []);
-    const reviews = await api.listPullReviews(row.owner, row.repo, row.prNumber).catch(() => []);
-    const inlines = await api.listPullReviewComments(row.owner, row.repo, row.prNumber, reviews).catch(() => []);
+    const comments = strict
+      ? await api.listIssueComments(row.owner, row.repo, row.prNumber)
+      : await api.listIssueComments(row.owner, row.repo, row.prNumber).catch(() => []);
+    const reviews = strict
+      ? await api.listPullReviews(row.owner, row.repo, row.prNumber)
+      : await api.listPullReviews(row.owner, row.repo, row.prNumber).catch(() => []);
+    const inlines = strict
+      ? await api.listPullReviewComments(row.owner, row.repo, row.prNumber, reviews)
+      : await api.listPullReviewComments(row.owner, row.repo, row.prNumber, reviews).catch(() => []);
     const { findPreviousReview } = await import("./review_delta.ts");
     const { countDistinctModelRounds } = await import("./review_findings.ts");
     const savedBody = row.resultMarkdown ?? "";
@@ -65,7 +73,10 @@ export async function resolveSavedOutcomeAdvisoryInputs(
       candidates.push({ body, sha });
     }
     reviewRound = countDistinctModelRounds(candidates) + 1;
-  } catch {
+  } catch (err) {
+    if (strict) {
+      throw new Error(`pi recovery history unreadable for row ${row.id}: ${(err as Error)?.message ?? String(err)}`);
+    }
     previousFindings = undefined;
     reviewRound = undefined;
   }
