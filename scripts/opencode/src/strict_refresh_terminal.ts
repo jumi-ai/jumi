@@ -1,5 +1,18 @@
-import { type StrictRefreshPolicy, shouldEnqueueStrictRefreshOnPush } from "./strict_refresh.ts";
-import { nextStrictRetry, strictNeedsKickMessage } from "./strict_refresh_obligation.ts";
+import {
+  drainGithubRetryDueOnTick,
+  githubLiveStrictScanAvailable,
+  type StrictRefreshPolicy,
+  shouldEnqueueStrictRefreshOnPush,
+} from "./strict_refresh.ts";
+import {
+  deferKeptAdmitNext,
+  enqueueStoredStrictPendingJob,
+  finishStrictTickDrainJobs,
+  type StrictRefreshTickDrainPreservation,
+  type StrictRefreshTickDrainResult,
+  strictRefreshPendingFromJob,
+} from "./strict_refresh_deferral.ts";
+import { scheduleStrictRetry, strictNeedsKickMessage } from "./strict_refresh_obligation.ts";
 import {
   STRICT_REFRESH_SLOT_TIMEOUT_MS,
   type StrictRefreshPendingJob,
@@ -173,46 +186,18 @@ export async function settleStrictSlotForWorkerOutcome(opts: {
       if (!slot) return false;
       if (opts.expectedGeneration !== undefined && (slot.generation ?? 0) !== opts.expectedGeneration) return false;
       const generation = slot.generation ?? 1;
-      const next = nextStrictRetry(slot.retryMarker, now);
-      if (!next) {
-        await opts.slots.markNeedsKick(slot.owner, slot.repo, slot.baseBranch, generation, reason, now);
-        opts.log?.(
-          `strict refresh slot ${slot.owner}/${slot.repo}#${slot.baseBranch} needs attention (holder #${slot.prNumber}): ${reason}`
-        );
-        return false;
-      }
       const pending: StrictRefreshPendingJob | undefined =
         slot.pendingJob ??
         (opts.job.cloneUrl && opts.job.defaultBranch
-          ? {
-              owner: opts.job.owner,
-              repo: opts.job.repo,
-              issueNumber: opts.job.issueNumber ?? opts.job.prNumber ?? 0,
-              prNumber: opts.job.prNumber,
-              headSha: opts.job.headSha ?? slot.headSha,
-              baseSha: opts.job.strictBaseSha ?? slot.baseSha,
-              title: opts.job.title ?? "",
-              body: opts.job.body ?? "",
-              htmlUrl: opts.job.htmlUrl ?? "",
-              issueUpdatedAt: opts.job.issueUpdatedAt ?? new Date(now).toISOString(),
-              defaultBranch: opts.job.defaultBranch,
-              cloneUrl: opts.job.cloneUrl,
-            }
+          ? strictRefreshPendingFromJob(opts.job, { slot, nowMs: now })
           : undefined);
-      await opts.slots.setRetry(
-        slot.owner,
-        slot.repo,
-        slot.baseBranch,
+      await scheduleStrictRetry(opts.slots, slot, {
         generation,
-        next.marker,
-        next.dueAtMs,
+        pendingJob: pending ?? null,
         reason,
-        now,
-        pending ?? null
-      );
-      opts.log?.(
-        `strict refresh slot ${slot.owner}/${slot.repo}#${slot.baseBranch} retry ${next.count} for #${slot.prNumber} due in ${next.dueAtMs - now}ms: ${reason}`
-      );
+        nowMs: now,
+        ...(opts.log ? { log: opts.log } : {}),
+      });
       return false;
     }
     if (!shouldReleaseStrictSlotForTerminalOutcome(opts.job, opts.status, opts.reason)) return false;
@@ -339,20 +324,20 @@ export function selectStrictRefreshSuccessor(
   return {
     headSha,
     baseSha,
-    pendingJob: {
+    pendingJob: strictRefreshPendingFromJob({
       owner: successor.owner,
       repo: successor.repo,
       issueNumber,
       prNumber: opts.prNumber,
       headSha,
-      baseSha,
-      title: payload?.title ?? "",
-      body: payload?.body ?? "",
-      htmlUrl: payload?.htmlUrl ?? "",
-      issueUpdatedAt: payload?.issueUpdatedAt ?? new Date().toISOString(),
-      defaultBranch: payload?.defaultBranch ?? "",
-      cloneUrl: payload?.cloneUrl ?? "",
-    },
+      strictBaseSha: baseSha,
+      title: payload?.title,
+      body: payload?.body,
+      htmlUrl: payload?.htmlUrl,
+      issueUpdatedAt: payload?.issueUpdatedAt,
+      defaultBranch: payload?.defaultBranch,
+      cloneUrl: payload?.cloneUrl,
+    }),
   };
 }
 
@@ -490,39 +475,6 @@ export async function expireStrictRefreshSlotsOnTick(opts: {
   const now = opts.nowMs ?? Date.now();
   const held = await opts.slots.listHeldSlots();
   let enqueued = 0;
-  const enqueueStored = async (slot: (typeof held)[number], deliveryPrefix: string): Promise<void> => {
-    const p = slot.pendingJob;
-    if (!p) return;
-    const job: IssueJob = {
-      owner: p.owner,
-      repo: p.repo,
-      issueNumber: p.issueNumber,
-      action: "push",
-      title: p.title,
-      body: p.body,
-      htmlUrl: p.htmlUrl,
-      issueUpdatedAt: p.issueUpdatedAt,
-      defaultBranch: p.defaultBranch,
-      cloneUrl: p.cloneUrl,
-      mode: "follow-up",
-      prNumber: p.prNumber,
-      headSha: p.headSha,
-      trigger: { event: "push", sender: deliveryPrefix },
-      mergeOnly: true,
-      strictRefresh: true,
-      strictBaseSha: p.baseSha,
-      delivery: `strict-refresh-${deliveryPrefix}-${p.owner}-${p.repo}-${slot.baseBranch}-${p.prNumber}-${now}`,
-      receivedAt: new Date(now).toISOString(),
-    };
-    const res = (await opts.enqueueIssue(job)) as { queued?: boolean } | undefined;
-    await opts.slots
-      .clearPending(slot.owner, slot.repo, slot.baseBranch, slot.prNumber, slot.headSha)
-      .catch(() => undefined);
-    if ((res as { queued?: boolean } | undefined)?.queued !== false) enqueued += 1;
-    opts.log?.(
-      `queued ${job.owner}/${job.repo}#${job.prNumber} delivery=${job.delivery} strict-refresh-${deliveryPrefix}`
-    );
-  };
   for (const slot of held) {
     if (slot.phase === "needs-kick") continue;
     const retryDue = slot.phase === "retry" && slot.dueAtMs != null && slot.dueAtMs <= now && slot.pendingJob;
@@ -530,7 +482,30 @@ export async function expireStrictRefreshSlotsOnTick(opts: {
       now - slot.admittedAtMs <= STRICT_REFRESH_SLOT_TIMEOUT_MS && slot.pendingJob && slot.phase !== "retry";
     if (retryDue || pendingFresh) {
       try {
-        await enqueueStored(slot, retryDue ? "retry" : "pending");
+        if (retryDue && githubLiveStrictScanAvailable(opts.api, opts.policy)) {
+          const handled = await drainGithubRetryDueOnTick({
+            slots: opts.slots,
+            api: opts.api,
+            policy: opts.policy,
+            slot,
+            ...(opts.hasPendingFollowUp ? { hasPendingFollowUp: opts.hasPendingFollowUp } : {}),
+            nowMs: now,
+            enqueueIssue: opts.enqueueIssue,
+            ...(opts.log ? { log: opts.log } : {}),
+          });
+          enqueued += handled.enqueued;
+          if (handled.handled) continue;
+        }
+        const queued = await enqueueStoredStrictPendingJob({
+          slots: opts.slots,
+          slot,
+          deliveryPrefix: retryDue ? "retry" : "pending",
+          convertPendingObligation: !retryDue,
+          enqueueIssue: opts.enqueueIssue,
+          nowMs: now,
+          ...(opts.log ? { log: opts.log } : {}),
+        });
+        if (queued) enqueued += 1;
       } catch (err) {
         opts.log?.(`strict refresh pending drain failed: ${errorMessage(err)}`);
       }
@@ -549,6 +524,8 @@ export async function expireStrictRefreshSlotsOnTick(opts: {
     const dueAdmit = typeof opts.slots.listAdmitNextDue === "function" ? await opts.slots.listAdmitNextDue(now) : [];
     for (const target of dueAdmit) {
       let keepReason: string | null = null;
+      let scanDeferred = false;
+      let preservation: StrictRefreshTickDrainPreservation = "none";
       try {
         let repo: { full_name: string; html_url: string; clone_url: string; default_branch: string } | null = null;
         try {
@@ -566,11 +543,9 @@ export async function expireStrictRefreshSlotsOnTick(opts: {
           );
           keepReason = "branch tip unreadable";
         }
-        const { jobs, reason: drainReason } =
+        const drainResult: StrictRefreshTickDrainResult =
           keepReason || !repo || !freshTip
-            ? {
-                jobs: [] as Array<Omit<IssueJob, "delivery" | "receivedAt"> & { mergeOnly: true; strictRefresh: true }>,
-              }
+            ? { jobs: [] }
             : await (async () => {
                 // Review-last opt-in (issue #1100): resolve the
                 // default-branch `.jumi.yml` so the admit-next drain keeps
@@ -608,19 +583,30 @@ export async function expireStrictRefreshSlotsOnTick(opts: {
                   opts.slots,
                   now,
                   opts.hasPendingFollowUp,
-                  tickReviewLast
+                  tickReviewLast,
+                  { recordDefer: false }
                 );
               })();
+        const { jobs, reason: drainReason, deferred: drainDeferred } = drainResult;
+        scanDeferred =
+          drainDeferred === true ||
+          drainResult.deferFailure === true ||
+          (jobs.length === 0 && typeof drainReason === "string" && drainReason.includes("compare"));
         // Live ancestry unknown on the drain (issue #1226) fails closed
         // without consuming: the wake survives to its due retry with bounded
         // backoff, still fails closed while unreadable, and admits after
         // recovery. A conclusively current drain consumes normally.
-        if (!keepReason && jobs.length === 0 && typeof drainReason === "string" && drainReason.includes("compare")) {
-          keepReason = drainReason;
+        if (
+          !keepReason &&
+          jobs.length === 0 &&
+          (drainDeferred === true || (typeof drainReason === "string" && drainReason.includes("compare")))
+        ) {
+          keepReason = drainReason ?? "deferred";
           opts.log?.(
             `strict refresh admit-next ancestry unreadable for ${target.owner}/${target.repo}#${target.baseBranch}: ${drainReason}`
           );
         }
+        let queued: (typeof jobs)[number] | undefined;
         for (const partial of jobs) {
           const job: IssueJob = {
             ...partial,
@@ -634,13 +620,29 @@ export async function expireStrictRefreshSlotsOnTick(opts: {
             keepReason = `enqueue failed: ${errorMessage(err)}`;
             continue;
           }
-          await opts.slots
-            .clearPending(job.owner, job.repo, target.baseBranch, job.prNumber ?? 0, job.headSha ?? "")
-            .catch(() => undefined);
           enqueued += 1;
+          queued = partial;
           opts.log?.(
             `queued ${job.owner}/${job.repo}#${job.prNumber} delivery=${job.delivery} strict-refresh-admit-next`
           );
+        }
+        preservation = await finishStrictTickDrainJobs({
+          slots: opts.slots,
+          owner: target.owner,
+          repo: target.repo,
+          baseBranch: target.baseBranch,
+          result: drainResult,
+          ...(queued ? { queued } : {}),
+          nowMs: now,
+          ...(opts.log ? { log: opts.log } : {}),
+        });
+        if (preservation === "failed") {
+          opts.log?.(
+            `strict refresh admit-next sibling deferral not preserved for ${target.owner}/${target.repo}#${target.baseBranch}: ${drainResult.deferReason ?? drainReason ?? "unknown"}`
+          );
+        }
+        if (drainResult.deferFailure && !keepReason) {
+          keepReason = drainResult.deferReason ?? drainReason ?? "sibling deferral not recorded";
         }
       } catch (err) {
         opts.log?.(`strict refresh admit-next failed: ${errorMessage(err)}`);
@@ -649,12 +651,18 @@ export async function expireStrictRefreshSlotsOnTick(opts: {
       if (keepReason) {
         // Keep the obligation but push its due time out (bounded backoff) so
         // the next ticks make no forge calls for this branch until it is due.
-        let nextDue: number | null = null;
-        try {
-          nextDue = (await opts.slots.deferAdmitNext?.(target.owner, target.repo, target.baseBranch, now)) ?? null;
-        } catch (err) {
-          opts.log?.(`strict refresh admit-next defer failed: ${errorMessage(err)}`);
-        }
+        // A deferred scan whose free row was consumed mid-scan leaves nothing
+        // to back off, so re-record the obligation unless a holder retry
+        // already preserves it.
+        const nextDue = await deferKeptAdmitNext(
+          opts.slots,
+          target.owner,
+          target.repo,
+          target.baseBranch,
+          now,
+          scanDeferred && preservation !== "retry",
+          opts.log
+        );
         opts.log?.(
           `strict refresh admit-next kept for ${target.owner}/${target.repo}#${target.baseBranch} (${keepReason}; next due ${nextDue === null ? "unchanged (retries next tick)" : new Date(nextDue).toISOString()})`
         );
@@ -704,7 +712,7 @@ export async function expireStrictRefreshSlotsOnTick(opts: {
       } catch {
         timeoutReviewLast = false;
       }
-      const { jobs } = await shouldEnqueueStrictRefreshOnPush(
+      const timeoutResult = await shouldEnqueueStrictRefreshOnPush(
         {
           ref: `refs/heads/${slot.baseBranch}`,
           before: tip,
@@ -726,6 +734,8 @@ export async function expireStrictRefreshSlotsOnTick(opts: {
         opts.hasPendingFollowUp,
         timeoutReviewLast
       );
+      const { jobs, deferred: timeoutDeferred } = timeoutResult;
+      let queued: (typeof jobs)[number] | undefined;
       for (const partial of jobs) {
         const job: IssueJob = {
           ...partial,
@@ -738,11 +748,27 @@ export async function expireStrictRefreshSlotsOnTick(opts: {
           opts.log?.(`strict refresh tick enqueue failed: ${errorMessage(err)}`);
           continue;
         }
-        await opts.slots
-          .clearPending(job.owner, job.repo, slot.baseBranch, job.prNumber ?? 0, job.headSha ?? "")
-          .catch(() => undefined);
         enqueued += 1;
+        queued = partial;
         opts.log?.(`queued ${job.owner}/${job.repo}#${job.prNumber} delivery=${job.delivery} strict-refresh-timeout`);
+      }
+      const preservation = await finishStrictTickDrainJobs({
+        slots: opts.slots,
+        owner: slot.owner,
+        repo: slot.repo,
+        baseBranch: slot.baseBranch,
+        result: timeoutResult,
+        ...(queued ? { queued } : {}),
+        nowMs: now,
+        ...(opts.log ? { log: opts.log } : {}),
+      });
+      if (preservation === "failed") {
+        opts.log?.(
+          `strict refresh timeout drain sibling deferral not preserved for ${slot.owner}/${slot.repo}#${slot.baseBranch}: ${timeoutResult.deferReason ?? "unknown"}`
+        );
+      }
+      if ((preservation === "none" || preservation === "failed") && jobs.length === 0 && timeoutDeferred) {
+        await deferKeptAdmitNext(opts.slots, slot.owner, slot.repo, slot.baseBranch, now, true, opts.log);
       }
     } catch (err) {
       opts.log?.(`strict refresh tick reconcile failed: ${errorMessage(err)}`);

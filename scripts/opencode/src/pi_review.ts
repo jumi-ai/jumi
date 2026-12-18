@@ -64,12 +64,12 @@ import {
   type PiProviderOutcome,
   wrapPiModelRuntimeWithResponseCapture,
 } from "./pi_profiles.ts";
+import { runPiPromptWithAbort } from "./pi_prompt_abort.ts";
 import {
   buildPiReviewGuardProviderOutcome,
   buildPiReviewTimeoutResult,
   type PiReviewPromptRun,
   type PiReviewPromptTimer,
-  schedulePiReviewPromptTimer,
 } from "./pi_review_timeout.ts";
 import {
   allowUnsandboxedReviews,
@@ -748,39 +748,26 @@ export async function runPiReviewAttempt(opts: PiReviewAttemptOptions): Promise<
     // `session.prompt` takes no signal: cancellation is `session.abort()`.
     // Wire the caller signal and the timeout to it so a stuck run cannot
     // hang the attempt (every wait has a wake). The timer and listener are
-    // always cleaned up below. Only the local timer callback sets timerFired.
-    const fireTimer = () => {
-      // Always wake the prompt on expiry; explicit cancellation only wins the
-      // classification, never the only wake for a pending prompt.
-      if (!opts.abortSignal?.aborted) timerFired = true;
-      void Promise.resolve(running.abort()).catch(() => undefined);
-    };
-    const cancelTimer = schedulePiReviewPromptTimer(opts.promptTimer, fireTimer, timeoutMs);
-    const onAbort = () => {
-      callerAborted = true;
-      void Promise.resolve(running.abort()).catch(() => undefined);
-    };
-    if (!callerAborted) {
-      opts.abortSignal?.addEventListener("abort", onAbort, { once: true });
-    } else {
-      void Promise.resolve(running.abort()).catch(() => undefined);
-    }
+    // always cleaned up inside `runPiPromptWithAbort`, which waits for the
+    // abort to settle whether the prompt returns or rejects. Only the local
+    // timer callback sets timerFired.
     let promptError: unknown;
     try {
-      if (!callerAborted) {
-        // Codemode spill/image files use `os.tmpdir()`: keep TMPDIR pointed
-        // at job-owned scratch so they never land in the diff or outside
-        // the write roots. Cancelling aborts the session, which aborts the
-        // running script and its in-flight nested calls.
-        await withPiCodemodeScratch(scratchDir, () =>
-          opts.runPrompt ? opts.runPrompt(running, opts.prompt) : running.prompt(opts.prompt)
-        );
-      }
+      const promptResult = await runPiPromptWithAbort({
+        session: running,
+        prompt: opts.prompt,
+        scratchDir,
+        ...(opts.abortSignal ? { abortSignal: opts.abortSignal } : {}),
+        timeoutMs,
+        ...(opts.promptTimer ? { promptTimer: opts.promptTimer } : {}),
+        ...(opts.runPrompt ? { runPrompt: opts.runPrompt } : {}),
+        onTimerFired: () => {
+          timerFired = true;
+        },
+      });
+      callerAborted = promptResult.callerAborted;
     } catch (err) {
       promptError = err;
-    } finally {
-      cancelTimer();
-      opts.abortSignal?.removeEventListener("abort", onAbort);
     }
     const branch = sessionManager.getBranch() as readonly unknown[];
     const cancelled = callerAborted || (opts.abortSignal?.aborted ?? false);

@@ -41,6 +41,7 @@ import {
   mapServerAdmission,
   webhookPolicyFor,
 } from "./gitea_admission.ts";
+import { renderGithubMetrics } from "./github_metrics.ts";
 import {
   decideGithubRateLimitRetry,
   githubRateLimitResetAtMs,
@@ -59,6 +60,11 @@ import { ownerPolicyField } from "./owner_required_gate.ts";
 import { pullAuthorCanPush } from "./permissions.ts";
 import { isPiFinalRetryMarker } from "./pi_final_retry.ts";
 import { isPiReviewTimeoutReason } from "./pi_profiles.ts";
+import {
+  assertPiShutdownReleaseSettled,
+  isPiShutdownInterrupted,
+  releasePiShutdownLease,
+} from "./pi_shutdown_contract.ts";
 import type { EnqueueResult } from "./queue.ts";
 import { isQuotaWaitError, type QuotaCooldown } from "./quota.ts";
 import { handleReclaimPublishFailure } from "./reclaim_publish.ts";
@@ -199,6 +205,8 @@ export interface RunReviewJobExtras {
   workspacePreparer?: WorkspacePreparer;
   gitRunner?: GitRunner;
   abortSignal?: AbortSignal;
+  /** One-shot process SIGTERM/SIGINT only (never the shared/lease-loss signal). */
+  processShutdownSignal?: AbortSignal;
   heartbeatMs?: number;
   jobId?: string;
   breaker?: InfraCircuitBreaker;
@@ -1057,7 +1065,7 @@ export async function reclaimExpiredJobs(
   api: ReviewApi,
   config: ServiceConfig,
   logger: (message: string) => void = log,
-  opts?: { nowMs?: number; now?: () => number } | number
+  opts?: { nowMs?: number; now?: () => number; routerKey?: object } | number
 ): Promise<ReclaimResultSummary> {
   await resumePendingHandoffs(store, api, config, logger).catch(() => undefined);
   await drainAutomergeReconcile(store, api, config, logger).catch(() => undefined);
@@ -1180,6 +1188,13 @@ export async function reclaimExpiredJobs(
   try {
     if ((config.forge ?? "gitea").toLowerCase() === "github") {
       const { recoverPiFollowupAbortsOnTick } = await import("./pi_followup_abort_retry.ts");
+      const tickOpts = typeof opts === "number" ? { nowMs: opts } : opts;
+      const nowMs =
+        typeof tickOpts?.now === "function"
+          ? tickOpts.now()
+          : typeof tickOpts?.nowMs === "number"
+            ? tickOpts.nowMs
+            : undefined;
       await recoverPiFollowupAbortsOnTick({
         store: store as never,
         api: api as never,
@@ -1188,7 +1203,12 @@ export async function reclaimExpiredJobs(
           home: config.home,
           forgeKind: config.forge,
           harnessMode: (config as { harnessMode?: string }).harnessMode,
+          ...(typeof (config as { pickupLabel?: unknown }).pickupLabel === "string"
+            ? { pickupLabel: (config as { pickupLabel?: string }).pickupLabel }
+            : {}),
         },
+        ...(nowMs !== undefined ? { nowMs } : {}),
+        ...(tickOpts?.routerKey ? { routerKey: tickOpts.routerKey } : {}),
         logger,
       });
     }
@@ -1405,6 +1425,7 @@ async function settleCiAbsent(
       ...(typeof config.automergeEnabled === "boolean" ? { automergeEnabled: config.automergeEnabled } : {}),
       ...(extras.persistResult ? { persist: extras.persistResult } : {}),
       ...(extras.abortSignal ? { abortSignal: extras.abortSignal } : {}),
+      ...(extras.processShutdownSignal ? { processShutdownSignal: extras.processShutdownSignal } : {}),
       ...(extras.ciRelistDelayMs !== undefined ? { ciRelistDelayMs: extras.ciRelistDelayMs } : {}),
       ...(extras.piSeams ? { seams: piSeamsWithClock(extras.piSeams, extras.now) } : {}),
       assumeNoCi: true,
@@ -1733,6 +1754,7 @@ export async function processEngineTick(
             prevError: row.error ?? extras.previousError ?? null,
             persist: runExtras.persistResult,
             abortSignal: abort.signal,
+            ...(extras.processShutdownSignal ? { processShutdownSignal: extras.processShutdownSignal } : {}),
             provenance: runExtras.provenance,
             forgeKind: effectiveConfig.forge,
             recordFindings: runExtras.recordFindings,
@@ -1830,7 +1852,7 @@ export async function processEngineTick(
     }
     return "processed";
   } catch (err) {
-    const shutdown = Boolean(extras.abortSignal?.aborted);
+    const shutdown = Boolean(extras.abortSignal?.aborted) || isPiShutdownInterrupted(err);
     const triedSuffix = describeTriedRunnersSuffix(err);
     const baseMessage = errorMessage(err);
     logger(
@@ -2069,6 +2091,23 @@ export async function processEngineTick(
       if (extras.breaker) extras.breaker.recordModelReached();
       else await store.recordRoleSuccess("engine");
     }
+    if (isPiShutdownInterrupted(err)) {
+      // One-shot process shutdown: no settlement/cancel write, no failure
+      // publication; one fenced same-row release (or nonzero for reclaim).
+      const outcome = await releasePiShutdownLease({
+        store,
+        id: row.id,
+        jobKey: row.jobKey,
+        leasedBy,
+        logger,
+        recoverCommitted: async (current) => {
+          const publishedResult = await publishAndCompleteJob(store, api, config, current, logger);
+          recordJobCompleted(current.kind, publishedJobResult(current, publishedResult));
+        },
+      });
+      assertPiShutdownReleaseSettled(outcome, row.jobKey);
+      return "processed";
+    }
     const settlement = await settleFailedEngineRow({
       store,
       api,
@@ -2166,7 +2205,7 @@ export async function startReviewer(config: ServiceConfig, deps: StartReviewerDe
   const { automergeDeprecationWarning } = await import("./config.ts");
   const automergeWarning = automergeDeprecationWarning(process.env);
   if (automergeWarning) logger(automergeWarning);
-  const api = deps.api ?? createForge(config);
+  const api = deps.api ?? createForge({ ...config, component: config.role === "router" ? "router" : "engine" });
   // The board's close-then-reopen kick needs the full forge client. deps.api
   // is a narrower ReviewApi test seam without close/reopenPullRequest, so it
   // is never cast to the board forge: with the real client this binding keeps
@@ -2211,6 +2250,7 @@ export async function startReviewer(config: ServiceConfig, deps: StartReviewerDe
           privateKey: config.githubAppPrivateKey,
           timeoutMs: GITHUB_APP_SUBSCRIPTIONS_TIMEOUT_MS,
           log: logger,
+          component: "router",
         });
         githubAppWarnings = status.warnings;
       } catch (err) {
@@ -2225,7 +2265,7 @@ export async function startReviewer(config: ServiceConfig, deps: StartReviewerDe
         queue: store,
         logger,
         renderMetrics: async () =>
-          `${await renderQueueMetrics(store)}${renderWebhookMetrics()}${await renderLedgerMetrics(store)}`,
+          `${await renderQueueMetrics(store)}${renderWebhookMetrics()}${renderGithubMetrics()}${await renderLedgerMetrics(store)}`,
         getPR: (owner, repo, index) => api.getPR(owner, repo, index),
         ciApi: api,
         ciHome: config.home,
