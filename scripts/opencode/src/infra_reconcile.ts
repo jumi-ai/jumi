@@ -67,7 +67,7 @@ function isTerminalState(state: string): boolean {
   return state === "failed" || state === "succeeded" || state === "skipped" || state === "cancelled";
 }
 
-async function cancelStateFor(
+export async function cancelStateFor(
   store: InfraReadStore,
   row: ReviewJobRecord,
   leasedBy: string,
@@ -84,7 +84,7 @@ async function cancelStateFor(
   }
 }
 
-async function expireOnUncertain(
+export async function expireOnUncertain(
   store: InfraReadStore,
   rowId: number,
   leasedBy: string,
@@ -101,11 +101,34 @@ async function expireOnUncertain(
 }
 
 /**
+ * Settle a cancellation, expiring the still-owned lease for ordinary
+ * recovery when the cancel write itself fails or its ack is lost. Without
+ * the expiry an `uncertain` outcome would leave the row leased to a job
+ * that is about to exit, blocking same-issue work until the full lease
+ * timeout. `expireLease` is fenced by `leasedBy`, so a lease already
+ * settled or taken over is untouched.
+ */
+export async function settleCancelWithExpiry(
+  store: InfraReadStore,
+  row: ReviewJobRecord,
+  leasedBy: string,
+  failedRunner: string | null | undefined,
+  role: InfraRole,
+  logger: (message: string) => void
+): Promise<InfraCancelOutcome | { status: "uncertain" }> {
+  const outcome = await settleCancelForInfra(store, row, leasedBy, role, logger);
+  if (outcome.status === "uncertain") {
+    await expireOnUncertain(store, row.id, leasedBy, failedRunner, role, row.jobKey, logger);
+  }
+  return outcome;
+}
+
+/**
  * Requeue one still-owned row on the ordinary infrastructure ladder. Only a
  * `true` acknowledgement or a reconciled durable queue write logs the retry;
  * a refused write, a thrown write, or an unreadable reconcile never does.
  */
-async function requeueInfraAfterFailure(opts: {
+export async function requeueInfraAfterFailure(opts: {
   store: InfraReadStore & Pick<ReviewJobStore, "requeueInfra">;
   row: ReviewJobRecord;
   leasedBy: string;
@@ -128,7 +151,8 @@ async function requeueInfraAfterFailure(opts: {
       await expireOnUncertain(store, row.id, leasedBy, failedRunner, role, row.jobKey, logger);
       return { status: "uncertain" };
     }
-    if (cancelRequested) return settleCancelForInfra(store, { ...row, cancelRequested: true }, leasedBy, role, logger);
+    if (cancelRequested)
+      return settleCancelWithExpiry(store, { ...row, cancelRequested: true }, leasedBy, failedRunner, role, logger);
   }
   let acknowledged = false;
   let failure = "";
@@ -159,7 +183,7 @@ async function requeueInfraAfterFailure(opts: {
     return { status: "uncertain" };
   }
   if (cancelState === "cancelled") {
-    return settleCancelForInfra(store, { ...current, cancelRequested: true }, leasedBy, role, logger);
+    return settleCancelWithExpiry(store, { ...current, cancelRequested: true }, leasedBy, failedRunner, role, logger);
   }
   if (current.state === "queued") {
     if (current.leasedBy == null && current.error === marker) {
@@ -250,7 +274,7 @@ async function saveInfraFailureWithReconcile(opts: {
     return { status: "uncertain" };
   }
   if (cancelState === "cancelled") {
-    return settleCancelForInfra(store, { ...current, cancelRequested: true }, leasedBy, role, logger);
+    return settleCancelWithExpiry(store, { ...current, cancelRequested: true }, leasedBy, failedRunner, role, logger);
   }
   if (current.state === "leased" && current.leasedBy === leasedBy) {
     if (hasPersistedResult(current)) return { status: "reconciled-saved", row: current };
@@ -308,7 +332,7 @@ export async function readRowForFailurePublish(opts: FailureRowReadOpts): Promis
     return { status: "uncertain" };
   }
   if (cancelState === "cancelled") {
-    return settleCancelForInfra(store, { ...current, cancelRequested: true }, leasedBy, role, logger);
+    return settleCancelWithExpiry(store, { ...current, cancelRequested: true }, leasedBy, failedRunner, role, logger);
   }
   if (current.state !== "leased" || current.leasedBy !== leasedBy) {
     return { status: "handled" };
