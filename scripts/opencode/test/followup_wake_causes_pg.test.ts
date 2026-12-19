@@ -117,6 +117,15 @@ describePg("follow-up wake causes against real postgres", () => {
     expect(parked[0]?.parkReason).toBe("stale");
   });
 
+  test("park by delivery leaves other pending causes for the key", async () => {
+    await store.wakeCauses.record(input({ jobKey: "delivery-park", delivery: "keep" }));
+    await store.wakeCauses.record(input({ jobKey: "delivery-park", delivery: "drop" }));
+    expect(await store.wakeCauses.parkPendingByDelivery("delivery-park", "drop", "coalesced")).toBe(1);
+    expect(await store.wakeCauses.parkPendingByDelivery("delivery-park", "", "coalesced")).toBe(0);
+    expect((await store.wakeCauses.get("delivery-park", "delivery:keep"))?.state).toBe("pending");
+    expect((await store.wakeCauses.get("delivery-park", "delivery:drop"))?.state).toBe("parked");
+  });
+
   test("explicit, delivery, and digest identities with key-order irrelevance", async () => {
     expect(await store.wakeCauses.record(input({ jobKey: "explicit", causeId: "src:9", delivery: "" }))).toBe(
       "recorded"

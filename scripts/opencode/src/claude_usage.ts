@@ -47,10 +47,27 @@ function parseClaudeModelUsage(modelUsage: unknown): ModelTokenUsage | undefined
   return usage.size > 0 ? usage : undefined;
 }
 
+/**
+ * One `hook_no_verdict` informational event from the pinned binary's
+ * stream-json output: a hook that could not run or timed out, after which
+ * the binary continued without that hook's verdict. Captured live from
+ * claude 2.1.348 (`claude_flag_probe.ts`): a timed-out hook and an unfound
+ * hook command emit this event; a hook exiting 1 or returning invalid
+ * JSON emits nothing in stream-json mode, and an exit-2 block is a tool
+ * refusal, not a no-verdict.
+ */
+export interface ClaudeHookNoVerdict {
+  readonly hookEvent?: string;
+  readonly timedOut?: boolean;
+  readonly pluginId?: string;
+  readonly content?: string;
+}
+
 export class ClaudeStreamParser {
   private readonly decoder = new TextDecoder();
   private buffer = "";
   private readonly textParts: string[] = [];
+  private readonly noVerdictHooks: ClaudeHookNoVerdict[] = [];
   private resultUsage: ModelTokenUsage | undefined;
   private readonly assistantUsage = new Map<string, { model: string; tokens: Record<TokenType, number> }>();
   private anonymousMessages = 0;
@@ -76,6 +93,11 @@ export class ClaudeStreamParser {
     return this.textParts.join("\n");
   }
 
+  /** Hooks that gave no verdict, in arrival order. Empty on a clean run. */
+  hookNoVerdicts(): readonly ClaudeHookNoVerdict[] {
+    return this.noVerdictHooks;
+  }
+
   usage(): ModelTokenUsage | undefined {
     if (this.resultUsage) return this.resultUsage;
     if (this.assistantUsage.size === 0) return undefined;
@@ -97,6 +119,15 @@ export class ClaudeStreamParser {
     if (!isRecord(event) || typeof event.type !== "string") {
       this.textParts.push(line);
       return;
+    }
+    if (event.tag === "hook_no_verdict" && isRecord(event.hook_no_verdict)) {
+      const noVerdict = event.hook_no_verdict;
+      this.noVerdictHooks.push({
+        ...(typeof noVerdict.hook_event === "string" ? { hookEvent: noVerdict.hook_event } : {}),
+        ...(typeof noVerdict.timed_out === "boolean" ? { timedOut: noVerdict.timed_out } : {}),
+        ...(typeof noVerdict.plugin_id === "string" ? { pluginId: noVerdict.plugin_id } : {}),
+        ...(typeof event.content === "string" && event.content ? { content: event.content } : {}),
+      });
     }
     if (event.type === "result") {
       if (typeof event.result === "string" && event.result) this.textParts.push(event.result);

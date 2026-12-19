@@ -231,6 +231,8 @@ jobs:
             echo "OPENCODE_API_KEY is not set: refusing the OpenCode Go request (provider auth failure)" >&2
             exit 1
           fi
+          # Workers keep the 120000 ms deadline; review trials get 300000 ms
+          # (five minutes) so a full Flash review can finish before expiry.
           WORKER_EXIT=0
           docker run --rm \
             -v "${NIGHTLY_DIR}:/nightly" \
@@ -250,7 +252,7 @@ jobs:
             -e JUMI_PI_ALLOWED_ROUTES \
             -e OPENCODE_API_KEY \
             "${REVIEWER_IMAGE}@${{ steps.gate.outputs.reviewer-digest }}" \
-            sh -c 'cd /app/scripts/opencode && bun src/review_eval.ts --out /nightly/review --harness pi --pi-route pi-go-flash --trials 3 --timeout-ms 120000 --budget-usd "$0" --spend-file "$1"' \
+            sh -c 'cd /app/scripts/opencode && bun src/review_eval.ts --out /nightly/review --harness pi --pi-route pi-go-flash --trials 3 --timeout-ms 300000 --budget-usd "$0" --spend-file "$1"' \
             "${BUDGET}" "${SPEND_FILE}" || REVIEW_EXIT=$?
           echo "review-exit=${REVIEW_EXIT}" >> "$GITHUB_OUTPUT"
           bun src/nightly_release.ts normalize \
@@ -383,7 +385,10 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           GITHUB_API_URL: ${{ github.api_url }}
-          GITHUB_SHA: ${{ steps.gate.outputs.target-sha }}
+          # No GITHUB_SHA override here: GitHub ignores attempts to set the
+          # default GITHUB_* variables, so it would still name the workflow
+          # dispatch SHA. The publish step passes the gate target explicitly
+          # (--target-sha/--version) instead.
           OVERRIDE_ACTOR: ${{ github.actor }}
           OVERRIDE_ACTOR_TYPE: ${{ github.event.sender.type }}
           OVERRIDE_REASON: ${{ inputs.reason }}
@@ -405,32 +410,45 @@ jobs:
             echo "HEAD was released during the evals; refusing to publish" >&2
             exit 1
           fi
-          bun src/nightly_release.ts candidate-status --sha "${{ steps.gate.outputs.target-sha }}" > /dev/null
-          PROMOTE_REFS="$(bun src/nightly_release.ts promote-refs \
+          CANDIDATES="$(bun src/nightly_release.ts candidate-status --sha "${{ steps.gate.outputs.target-sha }}")"
+          # The re-read candidates must still carry the exact digests the
+          # evals ran; a digest mismatch fails before anything is promoted.
+          bun src/nightly_release.ts check-publication-binding \
+            --target-sha "${{ steps.gate.outputs.target-sha }}" \
+            --version "${{ steps.gate.outputs.version }}" \
+            --reviewer-digest "${{ steps.gate.outputs.reviewer-digest }}" \
+            --worker-digest "${{ steps.gate.outputs.worker-digest }}" \
+            --candidate-reviewer-digest "$(printf '%s' "${CANDIDATES}" | jq -r '.reviewer.digest')" \
+            --candidate-worker-digest "$(printf '%s' "${CANDIDATES}" | jq -r '.worker.digest')"
+          # Validate the actual SHA/version release plan before any registry
+          # write: a well-formed but wrong version, or a workflow-touching
+          # target, must not leave versioned images behind. publish-github
+          # re-validates the same binding before it tags.
+          bun src/release.ts check-gate-target \
+            --target-sha "${{ steps.gate.outputs.target-sha }}" \
+            --version "${{ steps.gate.outputs.version }}"
+          # Single ref derivation + preflight: promote-version-refs builds
+          # every ref, inspects both tested sources (failing before any
+          # write when either is unreadable) and both version destinations,
+          # creates only confirmed-absent ones from the exact tested
+          # digests, and leaves an exact tested-digest match untouched; a
+          # conflicting or indeterminate destination fails with zero writes.
+          # Tag the tested digests first, so a promotion failure leaves no
+          # GitHub tag or release for a later night to retry.
+          PROMOTED="$(bun src/nightly_release.ts promote-version-refs \
             --reviewer-image "${REVIEWER_IMAGE}" \
             --reviewer-digest "${{ steps.gate.outputs.reviewer-digest }}" \
             --worker-image "${WORKER_IMAGE}" \
             --worker-digest "${{ steps.gate.outputs.worker-digest }}" \
             --version "${{ steps.gate.outputs.version }}")"
-          REVIEWER_SOURCE="$(printf '%s' "${PROMOTE_REFS}" | jq -r '.reviewer.source')"
-          REVIEWER_VERSION_TAG="$(printf '%s' "${PROMOTE_REFS}" | jq -r '.reviewer.versionTag')"
-          REVIEWER_LATEST_TAG="$(printf '%s' "${PROMOTE_REFS}" | jq -r '.reviewer.latestTag')"
-          WORKER_SOURCE="$(printf '%s' "${PROMOTE_REFS}" | jq -r '.worker.source')"
-          WORKER_VERSION_TAG="$(printf '%s' "${PROMOTE_REFS}" | jq -r '.worker.versionTag')"
-          WORKER_LATEST_TAG="$(printf '%s' "${PROMOTE_REFS}" | jq -r '.worker.latestTag')"
-          # Fail before tagging when either tested digest is unreadable.
-          docker buildx imagetools inspect "${REVIEWER_SOURCE}"
-          docker buildx imagetools inspect "${WORKER_SOURCE}"
-          # Tag the tested digests first, so a promotion failure leaves no
-          # tag or release for a later night to retry.
-          docker buildx imagetools create \
-            --tag "${REVIEWER_VERSION_TAG}" \
-            "${REVIEWER_SOURCE}"
-          echo "Promoted ${REVIEWER_SOURCE} to ${REVIEWER_VERSION_TAG}"
-          docker buildx imagetools create \
-            --tag "${WORKER_VERSION_TAG}" \
-            "${WORKER_SOURCE}"
-          echo "Promoted ${WORKER_SOURCE} to ${WORKER_VERSION_TAG}"
+          REVIEWER_SOURCE="$(printf '%s' "${PROMOTED}" | jq -r '.reviewer.source')"
+          REVIEWER_VERSION_TAG="$(printf '%s' "${PROMOTED}" | jq -r '.reviewer.versionTag')"
+          REVIEWER_LATEST_TAG="$(printf '%s' "${PROMOTED}" | jq -r '.reviewer.latestTag')"
+          WORKER_SOURCE="$(printf '%s' "${PROMOTED}" | jq -r '.worker.source')"
+          WORKER_VERSION_TAG="$(printf '%s' "${PROMOTED}" | jq -r '.worker.versionTag')"
+          WORKER_LATEST_TAG="$(printf '%s' "${PROMOTED}" | jq -r '.worker.latestTag')"
+          echo "reviewer version ref ${REVIEWER_VERSION_TAG}: $(printf '%s' "${PROMOTED}" | jq -r '.reviewer.action')"
+          echo "worker version ref ${WORKER_VERSION_TAG}: $(printf '%s' "${PROMOTED}" | jq -r '.worker.action')"
           EXTRA_ARGS=()
           if [ "${OVERRIDE_SKIPPED}" = "true" ]; then
             EXTRA_ARGS+=(--override-actor "${OVERRIDE_ACTOR}" --override-reason "${OVERRIDE_REASON}" --override-allowlist "${OVERRIDE_ALLOWLIST:-}")
@@ -438,9 +456,15 @@ jobs:
               EXTRA_ARGS+=(--override-actor-type "${OVERRIDE_ACTOR_TYPE}")
             fi
           fi
-          bun src/release.ts publish-github "${EXTRA_ARGS[@]}"
-          # Move :latest last: a failure here leaves a release whose
-          # :version images exist and only a stale :latest.
+          bun src/release.ts publish-github --target-sha "${{ steps.gate.outputs.target-sha }}" --version "${{ steps.gate.outputs.version }}" "${EXTRA_ARGS[@]}"
+          # Independent readback before :latest moves: the exact tag must
+          # resolve to the gate target and a published Release must exist for
+          # it, even when publish-github was a no-op (already published) or
+          # only backfilled an older tag. A failure here leaves :latest
+          # untouched and keeps the rolling issue open.
+          bun src/release.ts verify-github --target-sha "${{ steps.gate.outputs.target-sha }}" --version "${{ steps.gate.outputs.version }}"
+          # Move :latest last, after the readback: a failure here leaves a
+          # release whose :version images exist and only a stale :latest.
           docker buildx imagetools create \
             --tag "${REVIEWER_LATEST_TAG}" \
             "${REVIEWER_SOURCE}"
@@ -481,7 +505,7 @@ jobs:
             --body-file "${RUNNER_TEMP}/override-body.txt"
 
       - name: Close the rolling issue on a passing night
-        if: steps.eval.outputs.outcome == 'pass'
+        if: success() && steps.eval.outputs.outcome == 'pass'
         env:
           GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}

@@ -47,6 +47,13 @@ import { errorMessage } from "./util/error.ts";
  */
 
 export const REVIEW_SANDBOX_MIN_ABI = 6;
+/**
+ * Name `writeClaudeReviewShellPlugin` stamps on the Claude review plugin.
+ * The binary reports it as `<name>@inline` in `plugin_id` on
+ * `hook_no_verdict` stream events, which is how the parent tells a failed
+ * sandbox hook from a failed tracing hook.
+ */
+export const CLAUDE_REVIEW_SHELL_PLUGIN_NAME = "jumi-review-shell-sandbox";
 export const REVIEW_SANDBOX_WRAPPER_ENV = "JUMI_REVIEW_SANDBOX_WRAPPER";
 export const ALLOW_UNSANDBOXED_REVIEWS_ENV = "JUMI_ALLOW_UNSANDBOXED_REVIEWS";
 
@@ -1194,7 +1201,7 @@ export async function writeClaudeReviewShellPlugin(
   await mkdir(join(pluginDir, ".claude-plugin"), { recursive: true });
   await writeFile(
     join(pluginDir, ".claude-plugin", "plugin.json"),
-    `${JSON.stringify({ name: "jumi-review-shell-sandbox", description: "Jumi-owned review shell sandbox" }, null, 2)}\n`
+    `${JSON.stringify({ name: CLAUDE_REVIEW_SHELL_PLUGIN_NAME, description: "Jumi-owned review shell sandbox" }, null, 2)}\n`
   );
   return pluginDir;
 }
