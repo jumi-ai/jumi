@@ -156,7 +156,12 @@ export async function runPiHop(request: PiHopRequest): Promise<PiHopResult> {
   for (let index = 0; index < names.length; index++) {
     const name = (names[index] as string).trim();
     if (!name) {
-      return { status: "refused", attempts, exhaustedPools: [...exhaustedPools], reason: "refused:empty-route" };
+      return {
+        status: "refused",
+        attempts,
+        exhaustedPools: [...exhaustedPools],
+        reason: "refused:empty-route",
+      };
     }
     // Destination re-evaluation: privacy + funding through the handoff
     // check (repo narrowing applies at the destination, never widens).
@@ -198,10 +203,20 @@ export async function runPiHop(request: PiHopRequest): Promise<PiHopResult> {
     // before every invoke. Any failure refuses the hop without inference.
     try {
       if (await request.lease.isCancelled()) {
-        return { status: "refused", attempts, exhaustedPools: [...exhaustedPools], reason: "refused:cancelled" };
+        return {
+          status: "refused",
+          attempts,
+          exhaustedPools: [...exhaustedPools],
+          reason: "refused:cancelled",
+        };
       }
       if (!(await request.lease.isLeaseHeld())) {
-        return { status: "refused", attempts, exhaustedPools: [...exhaustedPools], reason: "refused:lease-lost" };
+        return {
+          status: "refused",
+          attempts,
+          exhaustedPools: [...exhaustedPools],
+          reason: "refused:lease-lost",
+        };
       }
       if (!(await request.lease.isWorktreeSafe())) {
         return {
