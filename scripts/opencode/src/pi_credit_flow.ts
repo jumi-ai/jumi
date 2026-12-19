@@ -61,7 +61,6 @@ export interface PiCreditRuntime {
     repoAllowed?: readonly string[];
     scope?: PiDataScope;
   }): Promise<PiCreditAdmittedRoutes>;
-  holdUntil(route: PiResolvedRoute): Promise<number | undefined>;
   /** Recovery gate: atomically claims an expired pool's one attempt. */
   gateRoute(route: PiResolvedRoute): Promise<PiHopGateResult>;
   /** Settle one gated attempt on its provider outcome (live hold deadline, stale-credit settlement, or none). */
@@ -220,13 +219,6 @@ function createPiCreditRuntime(opts: {
         });
       }
       return result;
-    },
-    async holdUntil(route) {
-      if (!store) return undefined;
-      const hold = await readHold(route);
-      if (!hold) return undefined;
-      logSkip(route, hold.untilMs);
-      return hold.untilMs;
     },
     async gateRoute(route) {
       return claimGate ? claimGate.gateRoute(route) : { kind: "proceed" as const };

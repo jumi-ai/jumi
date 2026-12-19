@@ -56,7 +56,6 @@ interface RecoveryClaim {
   generation: number;
   untilMs: number;
   failedRecoveries: number;
-  creditExhausted: boolean;
   settled: boolean;
 }
 
@@ -223,7 +222,6 @@ export function createPiCreditClaimGate(deps: PiCreditClaimGateDeps): PiCreditCl
           generation: result.state.generation,
           untilMs,
           failedRecoveries: result.state.failedRecoveries,
-          creditExhausted: false,
           settled: false,
         };
         const capture: AttemptCapture = { generation: result.state.generation, claim };
@@ -266,10 +264,10 @@ export function createPiCreditClaimGate(deps: PiCreditClaimGateDeps): PiCreditCl
       claim.settled = true;
       if (fenceStatus !== "ok") {
         await releaseClaim(route, claim, "ownership-lost");
-        if (claim.creditExhausted || outcome.creditExhausted) return staleCreditSettlement(route, "ownership-lost");
+        if (outcome.creditExhausted) return staleCreditSettlement(route, "ownership-lost");
         return undefined;
       }
-      if (claim.creditExhausted || outcome.creditExhausted) {
+      if (outcome.creditExhausted) {
         const recordedUntil = await failClaim(route, claim);
         return recordedUntil !== undefined ? recordedUntil : staleCreditSettlement(route, "displaced");
       }
@@ -323,7 +321,6 @@ export function createPiCreditClaimGate(deps: PiCreditClaimGateDeps): PiCreditCl
     async claimCredit(route) {
       const capture = attempts.get(route.fundingPool);
       if (!capture?.claim || capture.claim.settled) return { handled: false };
-      capture.claim.creditExhausted = true;
       stopTimer(capture);
       capture.claim.settled = true;
       const untilMs = await failClaim(route, capture.claim);

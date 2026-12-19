@@ -580,34 +580,40 @@ export class PgPiPoolHoldStore implements PiPoolHoldStore {
   ): Promise<PiPoolHoldRecord | undefined> {
     const key = normalizePool(pool);
     try {
+      // One schedule lives in `piCreditHoldMsForFailedRecoveries`: fence-read
+      // the streak under the token/generation/live-claim guard, compute the
+      // next hold here, and let the UPDATE's guard (including the streak it
+      // was computed from) reject any takeover or change since the read.
+      // Only this claim's token holder can advance the streak, so a valid
+      // read cannot go stale while the guard still matches.
+      const current = await this.readStateRow(key);
+      if (
+        !current ||
+        current.recoveryClaimId !== token ||
+        current.generation !== Math.trunc(expectedGeneration) ||
+        !hasLiveClaim(current, nowMs)
+      ) {
+        return undefined;
+      }
+      const nowIso = new Date(nowMs).toISOString();
+      const untilIso = new Date(nowMs + piCreditHoldMsForFailedRecoveries(current.failedRecoveries + 1)).toISOString();
       const rows = asRows<PgPoolHoldRow>(
         await this.sql.unsafe(
           `UPDATE pi_pool_holds
-           SET held_until = $4::timestamptz + (
-             CASE WHEN failed_recoveries + 1 >= 2 THEN make_interval(secs => $5)
-                  WHEN failed_recoveries + 1 = 1 THEN make_interval(secs => $6)
-                  ELSE make_interval(secs => $7)
-             END),
+           SET held_until = $5::timestamptz,
                first_rejected_at = $4::timestamptz,
                hold_cleared_at = NULL,
                pre_recovery_held_until = NULL,
-               failed_recoveries = failed_recoveries + 1,
+               failed_recoveries = $6 + 1,
                generation = generation + 1,
                recovery_claim_id = NULL, recovery_claim_until = NULL,
                recovery_claimed_at = NULL, recovery_claim_owner = NULL,
                updated_at = $4::timestamptz
            WHERE pool_id = $1 AND recovery_claim_id = $2 AND generation = $3::bigint
+             AND failed_recoveries = $6
              AND recovery_claim_until > $4::timestamptz
            RETURNING ${POOL_HOLD_COLUMNS}`,
-          [
-            key,
-            token,
-            Math.trunc(expectedGeneration),
-            new Date(nowMs).toISOString(),
-            piCreditHoldMsForFailedRecoveries(2) / 1000,
-            piCreditHoldMsForFailedRecoveries(1) / 1000,
-            piCreditHoldMsForFailedRecoveries(0) / 1000,
-          ]
+          [key, token, Math.trunc(expectedGeneration), nowIso, untilIso, current.failedRecoveries]
         )
       );
       const row = rows[0];
