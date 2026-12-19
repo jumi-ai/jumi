@@ -8,6 +8,7 @@
  * opening inside the window takes the existing expiry path.
  */
 
+import { payloadGenerationOf } from "./followup_wake_causes.ts";
 import type { PiAttemptStamp } from "./pi_attempt.ts";
 import { encodePiFinalRetryMarker, type PiFinalRetryMarker } from "./pi_final_retry.ts";
 import { isPiCreditDeferError, isPiCreditFenceError, isPiPoolHoldLedgerError } from "./pi_pool_hold.ts";
@@ -161,7 +162,7 @@ export async function handleFinalRetryCreditFailure(opts: {
       new Date(nowMs),
       null,
       undefined,
-      { generation: 0 }
+      { generation: payloadGenerationOf(row.payload) }
     );
     finishHeartbeat();
     if (!ok) logger(`final-retry credit defer requeue failed ${row.jobKey}: lease lost or result persisted`);

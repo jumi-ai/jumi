@@ -62,7 +62,8 @@ describePg("pi pool holds against real postgres", () => {
     expect((await store.piPoolHolds.getHold("pool-a", first.untilMs))?.untilMs).toBe(refreshed.untilMs);
 
     const other = await store.piPoolHolds.recordHold("pool-b", t0 + 60_000);
-    expect((await store.piPoolHolds.listHolds(t0 + 60_000)).map((hold) => hold.pool)).toEqual(["pool-a", "pool-b"]);
+    expect((await store.piPoolHolds.getHold("pool-a", t0 + 60_000))?.untilMs).toBe(refreshed.untilMs);
+    expect((await store.piPoolHolds.getHold("pool-b", t0 + 60_000))?.untilMs).toBe(other.untilMs);
     expect(other.untilMs).toBe(t0 + 60_000 + PI_CREDIT_POOL_HOLD_DEFAULT_MS);
   });
 
@@ -219,6 +220,46 @@ describePg("pi pool holds against real postgres", () => {
     expect(queued?.leasedUntil).toBe(due);
     expect(queued?.error).toBe(marker);
     expect(parsePiCreditDeferMarker(queued?.error)).toMatchObject({ pool: "pool-a", untilMs: due });
+
+    const excluded = await store.peekRunnable(["implement"], 10, new Date(due), [
+      { id: leased!.id, attempt: queued!.attempt, generation: 1 },
+    ]);
+    expect(excluded.some((row) => row.id === leased!.id)).toBe(false);
+    const included = await store.peekRunnable(["implement"], 10, new Date(due), [
+      { id: leased!.id, attempt: queued!.attempt, generation: 0 },
+    ]);
+    expect(included.some((row) => row.id === leased!.id)).toBe(true);
+
+    const reclaimed = await store.lease("worker-2", 60_000, new Date(due), ["implement"]);
+    expect(reclaimed?.id).toBe(leased!.id);
+    expect(reclaimed?.payload?.generation).toBe(1);
+    expect(
+      await store.forceExpireLease(
+        leased!.id,
+        { attempt: reclaimed!.attempt, leasedBy: "worker-2", generation: 0 },
+        new Date(due)
+      )
+    ).toBe(false);
+    expect(
+      await store.forceExpireLease(
+        leased!.id,
+        { attempt: reclaimed!.attempt, leasedBy: "worker-2", generation: 1 },
+        new Date(due)
+      )
+    ).toBe(true);
+
+    await sql.unsafe(
+      `INSERT INTO issue_skip_latches (owner, repo, issue_number, generation) VALUES ('kirmanak', 'demo', 99, 1)`
+    );
+    await sql.unsafe(
+      `INSERT INTO review_jobs (
+         job_key, kind, owner, repo, pr_number, head_sha, issue_number, payload, delivery, state, attempt
+       ) VALUES
+         ('implement:kirmanak/demo#99', 'implement', 'kirmanak', 'demo', 0, '', 99, to_jsonb($1::text), 'credit-post-migrate-scalar-succeeded', 'succeeded', 0),
+         ('implement:kirmanak/demo#99-old', 'implement', 'kirmanak', 'demo', 0, '', 99, to_jsonb($2::text), 'credit-post-migrate-scalar-old', 'succeeded', 0)`,
+      [JSON.stringify({ issueNumber: 99, generation: 1 }), JSON.stringify({ issueNumber: 99, generation: 0 })]
+    );
+    expect(await store.countSucceeded("implement", "kirmanak", "demo", 99)).toBe(1);
   });
 
   test("a duplicate enqueue after a credit deferral keeps the marker and due time", async () => {

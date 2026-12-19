@@ -50,8 +50,6 @@ export interface PiPoolHoldStore {
   recordHold(pool: string, nowMs: number, holdMs?: number): Promise<PiPoolHoldRecord>;
   /** Active hold for one pool (filtered when `nowMs` is given), or undefined when absent. */
   getHold(pool: string, nowMs?: number): Promise<PiPoolHoldRecord | undefined>;
-  /** All active holds. */
-  listHolds(nowMs: number): Promise<PiPoolHoldRecord[]>;
 }
 
 function normalizePool(pool: string): string {
@@ -109,13 +107,6 @@ export class MemoryPiPoolHoldStore implements PiPoolHoldStore {
     if (!existing) return undefined;
     if (nowMs !== undefined && existing.untilMs <= nowMs) return undefined;
     return { ...existing };
-  }
-
-  async listHolds(nowMs: number): Promise<PiPoolHoldRecord[]> {
-    return [...this.holds.values()]
-      .filter((hold) => hold.untilMs > nowMs)
-      .sort((a, b) => (a.pool < b.pool ? -1 : a.pool > b.pool ? 1 : 0))
-      .map((hold) => ({ ...hold }));
   }
 }
 
@@ -189,25 +180,6 @@ export class PgPiPoolHoldStore implements PiPoolHoldStore {
         untilMs: toMs(row.held_until),
         firstRejectedAtMs: toMs(row.first_rejected_at),
       };
-    } catch (err) {
-      wrapSqlError(err);
-    }
-  }
-
-  async listHolds(nowMs: number): Promise<PiPoolHoldRecord[]> {
-    try {
-      const rows = asRows<{ pool_id: unknown; held_until: unknown; first_rejected_at: unknown }>(
-        await this.sql.unsafe(
-          `SELECT pool_id, held_until, first_rejected_at FROM pi_pool_holds
-           WHERE held_until > $1::timestamptz ORDER BY pool_id ASC`,
-          [new Date(nowMs).toISOString()]
-        )
-      );
-      return rows.map((row) => ({
-        pool: String(row.pool_id),
-        untilMs: toMs(row.held_until),
-        firstRejectedAtMs: toMs(row.first_rejected_at),
-      }));
     } catch (err) {
       wrapSqlError(err);
     }

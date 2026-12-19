@@ -149,6 +149,9 @@ import {
   parkMemoryObsoleteFollowUp,
   parkPgObsoleteFollowUp,
   payloadGeneration,
+  payloadGenerationNumberExpr,
+  payloadGenerationTextExpr,
+  payloadObjectScalarPredicate,
   pgCancelWorkerJobsForPull,
   pgLatchGenerationTx,
   pgLockWakeKeys,
@@ -1043,19 +1046,6 @@ function kickIdempotencyMismatchOutcome(
   };
 }
 
-/**
- * Predicate matching a jsonb payload stored as an object string scalar.
- * Pre-#1412 writers (including old-image job pods still running during a
- * rollout) bind `JSON.stringify(payload)` to `::jsonb`, so the object lands as
- * a jsonb string scalar. Shared by the migration unwrap and SQL generation
- * fences so a row written after the router's one-time migrate() still reads
- * its generation. The type and prefix guards keep the cast off any other scalar.
- */
-const PAYLOAD_OBJECT_SCALAR_PREDICATE = `jsonb_typeof(payload) = 'string' AND (payload #>> '{}') ~ '^[[:space:]]*[{]'`;
-
-/** Scalar-aware SQL text extraction for `payload.generation` (NULL when absent). */
-const PAYLOAD_GENERATION_TEXT_EXPR = `COALESCE(payload->>'generation', CASE WHEN ${PAYLOAD_OBJECT_SCALAR_PREDICATE} THEN ((payload #>> '{}')::jsonb)->>'generation' END)`;
-
 export const REVIEW_JOBS_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS review_jobs (
   id BIGSERIAL PRIMARY KEY,
@@ -1119,7 +1109,7 @@ ALTER TABLE review_jobs ADD COLUMN IF NOT EXISTS leased_started_at TIMESTAMPTZ;
 -- but SQL payload->>'generation' is NULL. Unwrap object scalars in place.
 UPDATE review_jobs
 SET payload = (payload #>> '{}')::jsonb
-WHERE ${PAYLOAD_OBJECT_SCALAR_PREDICATE};
+WHERE ${payloadObjectScalarPredicate()};
 
 CREATE INDEX IF NOT EXISTS review_jobs_queued_kind_created
   ON review_jobs (kind, created_at, id)
@@ -5658,7 +5648,7 @@ export class PgReviewJobStore implements ReviewJobStore {
          SET leased_until = $2::timestamptz, leased_by = NULL, updated_at = NOW()
          WHERE id = $1 AND state = 'leased' AND attempt = $3
            AND leased_by IS NOT DISTINCT FROM $4
-           AND (CASE WHEN payload->>'generation' ~ '^-?[0-9]+$' THEN (payload->>'generation')::integer ELSE 0 END) = $5
+           AND ${payloadGenerationNumberExpr()} = $5
          RETURNING id`,
         [id, new Date(now.getTime() - 1).toISOString(), expected.attempt, expected.leasedBy, expected.generation]
       )
@@ -5686,7 +5676,7 @@ export class PgReviewJobStore implements ReviewJobStore {
         Number.isInteger(entry.generation) &&
         entry.generation >= 0
     );
-    const generationExpr = `COALESCE(CASE WHEN review_jobs.payload->>'generation' ~ '^[0-9]+$' THEN (review_jobs.payload->>'generation')::bigint ELSE 0 END, 0)`;
+    const generationExpr = payloadGenerationNumberExpr("review_jobs.payload", "bigint");
     const buildExclusion = (start: number): { clause: string; params: number[] } => {
       if (valid.length === 0) return { clause: "", params: [] };
       const parts: string[] = [];
@@ -5775,7 +5765,7 @@ export class PgReviewJobStore implements ReviewJobStore {
             AND cancel_requested = FALSE
             AND result_markdown IS NULL AND result_reason IS NULL
             AND ${BACKOFF_ERROR_PREDICATE}
-            AND ($18::text IS NULL OR COALESCE(${PAYLOAD_GENERATION_TEXT_EXPR}, '0') = $18::text)
+            AND ($18::text IS NULL OR COALESCE(${payloadGenerationTextExpr()}, '0') = $18::text)
            RETURNING id`,
         [
           id,
@@ -6522,7 +6512,7 @@ export class PgReviewJobStore implements ReviewJobStore {
       await this.sql.unsafe(
         `SELECT COUNT(*)::bigint AS n FROM review_jobs
          WHERE kind = $1 AND owner = $2 AND repo = $3 AND issue_number = $4 AND state = 'succeeded'
-           AND COALESCE((payload->>'generation')::integer, 0) = (
+           AND ${payloadGenerationNumberExpr()} = (
              SELECT COALESCE(
                (SELECT generation FROM issue_skip_latches WHERE owner = $2 AND repo = $3 AND issue_number = $4),
                0

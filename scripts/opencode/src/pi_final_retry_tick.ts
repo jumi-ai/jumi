@@ -7,6 +7,7 @@
 import type { ServiceConfig } from "./config.ts";
 import { recordJobCompleted } from "./control_metrics.ts";
 import { publishedJobResult, publishedState, settleFailedEngineRow } from "./engine_settle.ts";
+import { payloadGenerationOf } from "./followup_wake_causes.ts";
 import { piSeamsWithClock } from "./infra_reconcile.ts";
 import { ownerPolicyField } from "./owner_required_gate.ts";
 import type { PiAttemptStamp } from "./pi_attempt.ts";
@@ -328,7 +329,11 @@ export async function handleDueFinalRetryRow(deps: DueFinalRetryDeps): Promise<b
         deferOwnerGithubRateLimit: false,
         recordFindings: runExtras.recordFindings,
         findingLedger: store,
-        credit: { poolHolds: store.piPoolHolds, ledger: store, fence: { jobId: row.id, leasedBy, generation: 0 } },
+        credit: {
+          poolHolds: store.piPoolHolds,
+          ledger: store,
+          fence: { jobId: row.id, leasedBy, generation: payloadGenerationOf(row.payload) },
+        },
         webhookSecret: effectiveConfig.webhookSecret,
         ...(effectiveConfig.forgeIdentity ? { forgeIdentity: effectiveConfig.forgeIdentity } : {}),
         jobId: String(row.id),

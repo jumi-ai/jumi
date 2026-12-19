@@ -31,7 +31,7 @@ import { formatBytes, logDiagnostic, sampleMemory } from "./diagnostics.ts";
 import type { Engine } from "./engine.ts";
 import { thrownRunner } from "./engine.ts";
 import { publishedJobResult, publishedState, settleFailedEngineRow } from "./engine_settle.ts";
-import { webhookWakeDeliveryFallback } from "./followup_wake_causes.ts";
+import { payloadGenerationOf, webhookWakeDeliveryFallback } from "./followup_wake_causes.ts";
 import { createForge, type Forge, type Tracker } from "./forge.ts";
 import { forgeCapabilities } from "./forge_capabilities.ts";
 import {
@@ -1425,7 +1425,11 @@ async function settleCiAbsent(
       jobId: String(row.id),
       ...(extras.skipLatches ? { skipLatches: extras.skipLatches } : {}),
       ...(typeof config.automergeEnabled === "boolean" ? { automergeEnabled: config.automergeEnabled } : {}),
-      credit: { poolHolds: store.piPoolHolds, ledger: store, fence: { jobId: row.id, leasedBy, generation: 0 } },
+      credit: {
+        poolHolds: store.piPoolHolds,
+        ledger: store,
+        fence: { jobId: row.id, leasedBy, generation: payloadGenerationOf(row.payload) },
+      },
       ...(extras.persistResult ? { persist: extras.persistResult } : {}),
       ...(extras.abortSignal ? { abortSignal: extras.abortSignal } : {}),
       ...(extras.processShutdownSignal ? { processShutdownSignal: extras.processShutdownSignal } : {}),
@@ -1769,7 +1773,11 @@ export async function processEngineTick(
             ...(typeof effectiveConfig.automergeEnabled === "boolean"
               ? { automergeEnabled: effectiveConfig.automergeEnabled }
               : {}),
-            credit: { poolHolds: store.piPoolHolds, ledger: store, fence: { jobId: row.id, leasedBy, generation: 0 } },
+            credit: {
+              poolHolds: store.piPoolHolds,
+              ledger: store,
+              fence: { jobId: row.id, leasedBy, generation: payloadGenerationOf(row.payload) },
+            },
             ...(extras.ciRelistDelayMs !== undefined ? { ciRelistDelayMs: extras.ciRelistDelayMs } : {}),
             ...(extras.piSeams ? { seams: piSeamsWithClock(extras.piSeams, extras.now) } : {}),
           });

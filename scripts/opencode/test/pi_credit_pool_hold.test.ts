@@ -226,8 +226,9 @@ describe("pi pool hold ledger and markers", () => {
     const second = await store.recordHold("pool-a", t0 + 60_000);
     expect(second.untilMs).toBe(first.untilMs);
     expect(await store.getHold("pool-b", t0 + 60_000)).toBeUndefined();
-    await store.recordHold("pool-b", t0 + 60_000);
-    expect((await store.listHolds(t0 + 60_000)).map((hold) => hold.pool)).toEqual(["pool-a", "pool-b"]);
+    const other = await store.recordHold("pool-b", t0 + 60_000);
+    expect((await store.getHold("pool-a", t0 + 60_000))?.untilMs).toBe(first.untilMs);
+    expect((await store.getHold("pool-b", t0 + 60_000))?.untilMs).toBe(other.untilMs);
     expect(await store.getHold("pool-a", first.untilMs)).toBeUndefined();
     const renewed = await store.recordHold("pool-a", first.untilMs);
     expect(renewed.untilMs).toBe(first.untilMs + PI_CREDIT_POOL_HOLD_DEFAULT_MS);
