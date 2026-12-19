@@ -1101,6 +1101,14 @@ ALTER TABLE review_jobs ADD COLUMN IF NOT EXISTS pi_tokens_cache_write BIGINT;
 ALTER TABLE review_jobs ADD COLUMN IF NOT EXISTS pi_tokens_reasoning BIGINT;
 ALTER TABLE review_jobs ADD COLUMN IF NOT EXISTS leased_started_at TIMESTAMPTZ;
 
+-- Pre-#1412 writers bound JSON.stringify(payload) to ::jsonb, so Bun stored
+-- the object as a jsonb string scalar: JS parsePayload still JSON-parses it,
+-- but SQL payload->>'generation' is NULL. Unwrap object scalars in place;
+-- the type and prefix guards keep the cast off any other scalar.
+UPDATE review_jobs
+SET payload = (payload #>> '{}')::jsonb
+WHERE jsonb_typeof(payload) = 'string' AND (payload #>> '{}') ~ '^[[:space:]]*[{]';
+
 CREATE INDEX IF NOT EXISTS review_jobs_queued_kind_created
   ON review_jobs (kind, created_at, id)
   WHERE state = 'queued';

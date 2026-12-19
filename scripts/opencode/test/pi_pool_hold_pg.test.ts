@@ -30,6 +30,10 @@ describePg("pi pool holds against real postgres", () => {
     await (sql as SqlClient | undefined)?.close?.();
   });
 
+  function asRows<T>(result: unknown): T[] {
+    return Array.isArray(result) ? (result as T[]) : [];
+  }
+
   beforeEach(async () => {
     if (!pgDatabaseUrl) return;
     await sql.unsafe(
@@ -106,6 +110,70 @@ describePg("pi pool holds against real postgres", () => {
     expect(await store.lease("worker-2", 60_000, new Date(due - 1), ["implement"])).toBeUndefined();
     const reclaimed = await store.lease("worker-2", 60_000, new Date(due), ["implement"]);
     expect(reclaimed?.id).toBe(leased!.id);
+  });
+
+  test("migrate unwraps a legacy jsonb string-scalar payload so the generation fence sees it", async () => {
+    const t0 = Date.UTC(2026, 6, 1);
+    const backoffMs = 6 * 60 * 60 * 1000;
+    const due = t0 + backoffMs;
+    const legacyObject = JSON.stringify({
+      issueNumber: 12,
+      title: "Fix the thing",
+      body: "Please implement this.",
+      htmlUrl: "https://gitea.kirmanak.stream/kirmanak/demo/issues/12",
+      issueUpdatedAt: "2026-05-23T00:00:00Z",
+      defaultBranch: "main",
+      cloneUrl: "https://gitea.kirmanak.stream/kirmanak/demo.git",
+      action: "assigned",
+      generation: 1,
+    });
+    // Pre-#1412 enqueue bound `JSON.stringify(payload)` to `::jsonb`, so Bun
+    // stored a jsonb string scalar (`"{...}"`): `parsePayload` still reads
+    // generation 1 in JS while SQL `payload->>'generation'` is NULL until
+    // `migrate()` repairs it. The non-object scalars prove the cast guard
+    // does not abort the migration transaction.
+    await sql.unsafe(
+      `INSERT INTO review_jobs (
+         job_key, kind, owner, repo, pr_number, head_sha, issue_number, payload, delivery, state, attempt
+       ) VALUES
+         ('implement:kirmanak/demo#12', 'implement', 'kirmanak', 'demo', 0, '', 12, to_jsonb($1::text), 'credit-legacy-object', 'queued', 0),
+         ('follow-up:kirmanak/demo#12', 'follow-up', 'kirmanak', 'demo', 0, '', 12, to_jsonb($2::text), 'credit-legacy-text', 'queued', 0),
+         ('conflict:kirmanak/demo#12', 'conflict', 'kirmanak', 'demo', 0, '', 12, '42'::jsonb, 'credit-legacy-number', 'queued', 0)`,
+      [legacyObject, "not json at all"]
+    );
+    const payloadTypes = async () =>
+      asRows<{ type: unknown; generation: unknown }>(
+        await sql.unsafe(
+          `SELECT jsonb_typeof(payload) AS type, payload->>'generation' AS generation FROM review_jobs ORDER BY id`
+        )
+      );
+    expect((await payloadTypes()).map((row) => String(row.type))).toEqual(["string", "string", "number"]);
+
+    await store.migrate();
+
+    const repaired = await payloadTypes();
+    expect(repaired.map((row) => String(row.type))).toEqual(["object", "string", "number"]);
+    expect(String(repaired[0]?.generation)).toBe("1");
+
+    const leased = await store.lease("worker-1", 60_000, new Date(t0), ["implement"]);
+    expect(leased).toBeDefined();
+    expect(leased!.payload?.generation).toBe(1);
+    const marker = encodePiCreditDeferMarker({ untilMs: due, pool: "pool-a" });
+    expect(
+      await store.requeueInfra(leased!.id, "worker-1", backoffMs, marker, new Date(t0), null, undefined, {
+        generation: 0,
+      })
+    ).toBe(false);
+    expect(
+      await store.requeueInfra(leased!.id, "worker-1", backoffMs, marker, new Date(t0), null, undefined, {
+        generation: 1,
+      })
+    ).toBe(true);
+    const queued = await store.get(leased!.id);
+    expect(queued?.state).toBe("queued");
+    expect(queued?.leasedUntil).toBe(due);
+    expect(queued?.error).toBe(marker);
+    expect(parsePiCreditDeferMarker(queued?.error)).toMatchObject({ pool: "pool-a", untilMs: due });
   });
 
   test("a duplicate enqueue after a credit deferral keeps the marker and due time", async () => {
