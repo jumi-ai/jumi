@@ -95,9 +95,9 @@ describePg("pi pool holds against real postgres", () => {
     );
   });
 
-  test("recordHold is idempotent during a hold and returns the fresh row after expiry", async () => {
+  test("recordInitialHold is idempotent during a hold and refuses renewal after expiry pending recovery", async () => {
     const t0 = Date.UTC(2026, 6, 1);
-    const first = await store.piPoolHolds.recordHold("pool-a", t0);
+    const first = await store.piPoolHolds.recordInitialHold("pool-a", t0, 0);
     expect(first).toEqual({
       pool: "pool-a",
       untilMs: t0 + PI_CREDIT_POOL_HOLD_DEFAULT_MS,
@@ -106,21 +106,21 @@ describePg("pi pool holds against real postgres", () => {
       generation: 1,
     });
 
-    const during = await store.piPoolHolds.recordHold("pool-a", t0 + 60_000);
-    expect(during.untilMs).toBe(first.untilMs);
-    expect(during.firstRejectedAtMs).toBe(first.firstRejectedAtMs);
-    expect(await store.piPoolHolds.getHold("pool-a", first.untilMs)).toBeUndefined();
-    expect((await store.piPoolHolds.getHold("pool-a", t0))?.untilMs).toBe(first.untilMs);
+    const during = await store.piPoolHolds.recordInitialHold("pool-a", t0 + 60_000, 0);
+    expect(during?.untilMs).toBe(first?.untilMs);
+    expect(during?.firstRejectedAtMs).toBe(first?.firstRejectedAtMs);
+    expect(await store.piPoolHolds.getHold("pool-a", first!.untilMs)).toBeUndefined();
+    expect((await store.piPoolHolds.getHold("pool-a", t0))?.untilMs).toBe(first?.untilMs);
 
-    const refreshed = await store.piPoolHolds.recordHold("pool-a", first.untilMs);
-    expect(refreshed.untilMs).toBe(first.untilMs + PI_CREDIT_POOL_HOLD_DEFAULT_MS);
-    expect(refreshed.firstRejectedAtMs).toBe(first.untilMs);
-    expect((await store.piPoolHolds.getHold("pool-a", first.untilMs))?.untilMs).toBe(refreshed.untilMs);
+    // After expiry the pool is pending recovery: an ordinary first-outage
+    // report cannot renew it, only the recovery claimant moves the pool.
+    expect(await store.piPoolHolds.recordInitialHold("pool-a", first!.untilMs, first!.generation)).toBeUndefined();
+    expect((await store.piPoolHolds.getPoolState("pool-a"))?.heldUntilMs).toBe(first?.untilMs);
 
-    const other = await store.piPoolHolds.recordHold("pool-b", t0 + 60_000);
-    expect((await store.piPoolHolds.getHold("pool-a", t0 + 60_000))?.untilMs).toBe(refreshed.untilMs);
-    expect((await store.piPoolHolds.getHold("pool-b", t0 + 60_000))?.untilMs).toBe(other.untilMs);
-    expect(other.untilMs).toBe(t0 + 60_000 + PI_CREDIT_POOL_HOLD_DEFAULT_MS);
+    const other = await store.piPoolHolds.recordInitialHold("pool-b", t0 + 60_000);
+    expect((await store.piPoolHolds.getHold("pool-a", t0 + 60_000))?.untilMs).toBe(first?.untilMs);
+    expect((await store.piPoolHolds.getHold("pool-b", t0 + 60_000))?.untilMs).toBe(other?.untilMs);
+    expect(other?.untilMs).toBe(t0 + 60_000 + PI_CREDIT_POOL_HOLD_DEFAULT_MS);
   });
 
   test("concurrent worker and reviewer claims at expiry produce exactly one recovery owner", async () => {

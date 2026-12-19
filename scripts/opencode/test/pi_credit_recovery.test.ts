@@ -146,7 +146,6 @@ function gatedClaimStore(underlying: PiPoolHoldStore) {
   let firstClaim = true;
   let onGetPoolState: (() => Promise<void>) | undefined;
   const store: PiPoolHoldStore = {
-    recordHold: (pool, nowMs, holdMs) => underlying.recordHold(pool, nowMs, holdMs),
     recordInitialHold: (pool, nowMs, expectedGeneration) =>
       underlying.recordInitialHold(pool, nowMs, expectedGeneration),
     getHold: (pool, nowMs) => underlying.getHold(pool, nowMs),
@@ -230,21 +229,20 @@ describe("pi credit recovery schedule", () => {
     expect(again?.failedRecoveries).toBe(0);
   });
 
-  test("cleared pools are explicit and a live claim is the hold legacy recordHold/getHold respect", async () => {
+  test("cleared pools are explicit and a live claim is the hold legacy getHold respects", async () => {
     const store = new MemoryPiPoolHoldStore();
     const t0 = 1_000_000;
     const initial = await store.recordInitialHold("pool-a", t0, 0);
     const expiry = initial!.untilMs;
     const claim = await store.claimRecovery("pool-a", { token: "claim-a", nowMs: expiry, untilMs: expiry + 60_000 });
     expect(claim.claimed).toBe(true);
-    // Legacy readers see the live claim as the active hold; a legacy
-    // recordHold during the claim is idempotent at the claim deadline
-    // and must not erase the claimant or advance the streak.
+    // Legacy readers see the live claim as the active hold; an ordinary
+    // first-outage write during the claim is refused and must not erase
+    // the claimant or advance the streak.
     expect((await store.getHold("pool-a", expiry + 1_000))?.untilMs).toBe(expiry + 60_000);
-    const legacyDuringClaim = await store.recordHold("pool-a", expiry + 1_000);
-    expect(legacyDuringClaim.untilMs).toBe(expiry + 60_000);
-    expect(legacyDuringClaim.generation).toBe(initial!.generation);
+    expect(await store.recordInitialHold("pool-a", expiry + 1_000)).toBeUndefined();
     expect((await store.getPoolState("pool-a"))?.recoveryClaimId).toBe("claim-a");
+    expect((await store.getPoolState("pool-a"))?.generation).toBe(initial!.generation);
     expect(await store.heartbeatRecovery("pool-a", "claim-a", expiry + 1_000, expiry + 120_000)).toBe(true);
 
     // Ambiguous release restores the expired hold: still claimable later,
@@ -266,9 +264,9 @@ describe("pi credit recovery schedule", () => {
     expect(cleared?.cleared).toBe(true);
     expect(await store.getHold("pool-a", expiry + 2_000)).toBeUndefined();
     // A fresh outage after the clear starts a new six-hour hold at zero.
-    const reopened = await store.recordHold("pool-a", expiry + 3_000);
-    expect(reopened.untilMs).toBe(expiry + 3_000 + 6 * H);
-    expect(reopened.failedRecoveries).toBe(0);
+    const reopened = await store.recordInitialHold("pool-a", expiry + 3_000, cleared!.generation);
+    expect(reopened?.untilMs).toBe(expiry + 3_000 + 6 * H);
+    expect(reopened?.failedRecoveries).toBe(0);
     expect((await store.getPoolState("pool-a"))?.cleared).toBeUndefined();
   });
 
@@ -907,6 +905,60 @@ describe("pi credit recovery runtime", () => {
     expect(state?.failedRecoveries).toBe(1);
     expect(state?.heldUntilMs).toBe(expiry);
     expect(state?.recoveryClaimId).toBeUndefined();
+  });
+
+  test("fence lost during the clean handoff releases the recovery claim when the re-gate drops it", async () => {
+    const store = new MemoryPiPoolHoldStore();
+    const c = clock(1_000_000);
+    const expiryA = await seedExpiredHold(store, "pool-a", c.now());
+    const expiryB = await seedExpiredHold(store, "pool-b", c.now());
+    expect(expiryB).toBe(expiryA);
+    c.set(expiryA);
+    const row: Record<string, unknown> = { state: "leased", leasedBy: "worker-1", payload: {} };
+    const runtime = runtimeFor(store, "implement", c.now, {
+      ledger: { get: async () => row },
+      fence: { jobId: 7, leasedBy: "worker-1", generation: 0 },
+    });
+    const invoked: string[] = [];
+    const hop = await runPiHop({
+      routes: ["route-a", "route-b"],
+      catalog: catalog(),
+      deploymentAllowlist: ["route-a", "route-b"],
+      scope: "public",
+      role: "implement",
+      lease: { isLeaseHeld: () => true, isCancelled: () => false, isWorktreeSafe: () => true },
+      nowMs: c.now,
+      ...piCreditHopCallbacks(runtime),
+      beforeRetry: async () => {
+        // The clean handoff outlasts a heartbeat interval and the job is
+        // handed off mid-handoff: the heartbeat that fires now (the same
+        // call the claim timer makes) marks the route-b recovery claim
+        // this job took at its first gate as lost, while the claim is
+        // still live in the store.
+        row.leasedBy = "worker-2";
+        expect(await runtime.heartbeatClaim(routeB)).toBe(false);
+        expect((await store.getPoolState("pool-b"))?.recoveryClaimId).toBeDefined();
+        return true;
+      },
+      invoke: async (route) => {
+        invoked.push(route.name);
+        return { kind: "provider-failure", message: "503", retryable: true } as const;
+      },
+    });
+    // The re-gate drops the lost capture: route-b is never invoked, and
+    // its live claim is released instead of stranding an unowned
+    // reservation that would block the pool until it expired.
+    expect(invoked).toEqual(["route-a"]);
+    expect(hop.result?.kind).toBe("provider-failure");
+    const stateB = await store.getPoolState("pool-b");
+    expect(stateB?.recoveryClaimId).toBeUndefined();
+    expect(stateB?.recoveryClaimUntilMs).toBeUndefined();
+    expect(stateB?.heldUntilMs).toBe(expiryB);
+    expect(stateB?.failedRecoveries).toBe(0);
+    // Pool-a's transient failure also released ambiguously, untouched.
+    const stateA = await store.getPoolState("pool-a");
+    expect(stateA?.recoveryClaimId).toBeUndefined();
+    expect(stateA?.failedRecoveries).toBe(0);
   });
 
   test("independent pools progress while one pool is claimed", async () => {

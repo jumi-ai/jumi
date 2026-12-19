@@ -27,7 +27,7 @@
  * Rollout compatibility: `held_until` stays NOT NULL and meaningful to
  * pre-#1413 job pods that can run for hours after a rollout. A cleared
  * pool keeps its expired `held_until` in the past and sets
- * `hold_cleared_at` (a later old-image `recordHold` that moves
+ * `hold_cleared_at` (a later old-image writer that moves
  * `held_until` past that instant supersedes the clear), and a live
  * recovery claim mirrors its deadline into `held_until` while the expired
  * deadline is kept in `pre_recovery_held_until` and restored on release,
@@ -134,8 +134,6 @@ export interface PiPoolHoldState {
 }
 
 export interface PiPoolHoldStore {
-  /** Record one confirmed rejection. Idempotent while active; never slides the deadline. */
-  recordHold(pool: string, nowMs: number, holdMs?: number): Promise<PiPoolHoldRecord>;
   /**
    * Record the first rejection of an ordinary attempt, fenced on the pool
    * generation captured when that attempt reached the route. Returns the
@@ -182,11 +180,6 @@ export function normalizePool(pool: string): string {
   const trimmed = String(pool ?? "").trim();
   if (!trimmed) throw new Error("pi pool hold requires a non-empty funding pool");
   return trimmed;
-}
-
-export function normalizeHoldMs(holdMs: number | undefined): number {
-  if (typeof holdMs === "number" && Number.isFinite(holdMs) && holdMs > 0) return Math.trunc(holdMs);
-  return PI_CREDIT_POOL_HOLD_DEFAULT_MS;
 }
 
 export function toMs(value: unknown): number {

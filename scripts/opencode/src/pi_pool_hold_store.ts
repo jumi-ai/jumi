@@ -10,7 +10,6 @@
  */
 
 import {
-  normalizeHoldMs,
   normalizePool,
   type PiPoolHoldRecord,
   type PiPoolHoldState,
@@ -88,10 +87,10 @@ export function piPoolUnavailableUntil(state: PiPoolHoldState | undefined, nowMs
 }
 
 /**
- * Deadline a legacy `recordHold`/`getHold` caller must respect: the one
- * shared availability rule (`piPoolUnavailableUntil`), falling back to
- * the raw hold deadline so an expired hold still reports its past
- * deadline to callers that filter on `> nowMs` themselves.
+ * Deadline a `getHold` caller must respect: the one shared availability
+ * rule (`piPoolUnavailableUntil`), falling back to the raw hold deadline
+ * so an expired hold still reports its past deadline to callers that
+ * filter on `> nowMs` themselves.
  */
 function effectiveRecordUntilMs(state: PiPoolHoldState, nowMs: number): number {
   return piPoolUnavailableUntil(state, nowMs) ?? state.heldUntilMs ?? 0;
@@ -108,30 +107,6 @@ export class MemoryPiPoolHoldStore implements PiPoolHoldStore {
       () => undefined
     );
     return run;
-  }
-
-  recordHold(pool: string, nowMs: number, holdMs?: number): Promise<PiPoolHoldRecord> {
-    const key = normalizePool(pool);
-    return this.locked(() => {
-      const existing = this.holds.get(key);
-      // A live recovery claim owns the pool: idempotent at its deadline
-      // (mirroring the Postgres `held_until` projection old pods read),
-      // never a fresh hold that would erase the claim.
-      if (hasLiveClaim(existing, nowMs))
-        return piPoolHoldRecordFromState(existing!, effectiveRecordUntilMs(existing!, nowMs));
-      if (isActiveHold(existing, nowMs)) return piPoolHoldRecordFromState(existing!);
-      const next: PiPoolHoldState = {
-        pool: key,
-        heldUntilMs: nowMs + normalizeHoldMs(holdMs),
-        firstRejectedAtMs: nowMs,
-        // An expired hold keeps its failed-recovery streak; a cleared or
-        // new pool starts a fresh outage at zero.
-        failedRecoveries: existing?.heldUntilMs != null ? existing.failedRecoveries : 0,
-        generation: (existing?.generation ?? 0) + 1,
-      };
-      this.holds.set(key, next);
-      return piPoolHoldRecordFromState(next);
-    });
   }
 
   recordInitialHold(pool: string, nowMs: number, expectedGeneration?: number): Promise<PiPoolHoldRecord | undefined> {
@@ -302,7 +277,7 @@ function pgRowToState(row: PgPoolHoldRow): PiPoolHoldState {
   // authoritative deadline for new readers is `pre_recovery_held_until`
   // during a claim and null once effectively cleared. A clear is only
   // effective while `hold_cleared_at` has not been overtaken by a later
-  // `held_until`: an old-image `recordHold` after the clear moves
+  // `held_until`: an old-image writer after the clear moves
   // `held_until` into the future past `hold_cleared_at`, which supersedes
   // the clear. Likewise an old-image write after a claim lapsed moves
   // `held_until` off the (mirrored) claim deadline; that stored deadline
@@ -347,74 +322,6 @@ export class PgPiPoolHoldStore implements PiPoolHoldStore {
     );
     const row = rows[0];
     return row ? pgRowToState(row) : undefined;
-  }
-
-  async recordHold(pool: string, nowMs: number, holdMs?: number): Promise<PiPoolHoldRecord> {
-    const key = normalizePool(pool);
-    const nowIso = new Date(nowMs).toISOString();
-    const untilIso = new Date(nowMs + normalizeHoldMs(holdMs)).toISOString();
-    try {
-      const rows = asRows<PgPoolHoldRow>(
-        await this.sql.unsafe(
-          `INSERT INTO pi_pool_holds (pool_id, held_until, first_rejected_at, failed_recoveries, generation, hold_cleared_at, pre_recovery_held_until, updated_at)
-           VALUES ($1, $2::timestamptz, $3::timestamptz, 0, 1, NULL, NULL, $3::timestamptz)
-           ON CONFLICT (pool_id) DO UPDATE
-           SET held_until = CASE
-                 WHEN pi_pool_holds.held_until > $3::timestamptz THEN pi_pool_holds.held_until
-                 ELSE EXCLUDED.held_until
-               END,
-               first_rejected_at = CASE
-                 WHEN pi_pool_holds.held_until > $3::timestamptz THEN pi_pool_holds.first_rejected_at
-                 ELSE EXCLUDED.first_rejected_at
-               END,
-               failed_recoveries = CASE
-                 WHEN pi_pool_holds.held_until > $3::timestamptz THEN pi_pool_holds.failed_recoveries
-                 WHEN pi_pool_holds.hold_cleared_at IS NOT NULL AND pi_pool_holds.hold_cleared_at >= pi_pool_holds.held_until THEN 0
-                 ELSE pi_pool_holds.failed_recoveries
-               END,
-               generation = CASE
-                 WHEN pi_pool_holds.held_until > $3::timestamptz THEN pi_pool_holds.generation
-                 ELSE pi_pool_holds.generation + 1
-               END,
-               recovery_claim_id = CASE
-                 WHEN pi_pool_holds.held_until > $3::timestamptz THEN pi_pool_holds.recovery_claim_id
-                 ELSE NULL
-               END,
-               recovery_claim_until = CASE
-                 WHEN pi_pool_holds.held_until > $3::timestamptz THEN pi_pool_holds.recovery_claim_until
-                 ELSE NULL
-               END,
-               recovery_claimed_at = CASE
-                 WHEN pi_pool_holds.held_until > $3::timestamptz THEN pi_pool_holds.recovery_claimed_at
-                 ELSE NULL
-               END,
-               recovery_claim_owner = CASE
-                 WHEN pi_pool_holds.held_until > $3::timestamptz THEN pi_pool_holds.recovery_claim_owner
-                 ELSE NULL
-               END,
-               hold_cleared_at = CASE
-                 WHEN pi_pool_holds.held_until > $3::timestamptz THEN pi_pool_holds.hold_cleared_at
-                 ELSE NULL
-               END,
-               pre_recovery_held_until = CASE
-                 WHEN pi_pool_holds.held_until > $3::timestamptz THEN pi_pool_holds.pre_recovery_held_until
-                 ELSE NULL
-               END,
-               updated_at = CASE
-                 WHEN pi_pool_holds.held_until > $3::timestamptz THEN pi_pool_holds.updated_at
-                 ELSE EXCLUDED.updated_at
-               END
-           RETURNING ${POOL_HOLD_COLUMNS}`,
-          [key, untilIso, nowIso]
-        )
-      );
-      const row = rows[0];
-      if (!row) throw new Error("pi pool hold write returned no row");
-      const state = pgRowToState(row);
-      return piPoolHoldRecordFromState(state, effectiveRecordUntilMs(state, nowMs));
-    } catch (err) {
-      wrapSqlError(err);
-    }
   }
 
   async recordInitialHold(

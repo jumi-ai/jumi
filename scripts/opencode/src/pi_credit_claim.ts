@@ -189,6 +189,19 @@ export function createPiCreditClaimGate(deps: PiCreditClaimGateDeps): PiCreditCl
       const nowMs = now();
       const heldUntil = unavailableUntil(state, nowMs);
       if (heldUntil !== undefined) {
+        // This job's own claim can be the live claim behind the hold:
+        // its heartbeat fence went stale (cancelled, lease handed off)
+        // during a long retry handoff and marked the capture lost, but
+        // the reservation is still live in the store. Dropping the
+        // capture without releasing that token would strand an unowned
+        // live claim blocking the pool until the reservation expires,
+        // because no model call follows on this path to settle it.
+        // Release it (a displaced token is a no-op) before overwriting.
+        if (existing?.claim && !existing.claim.settled && state.recoveryClaimId === existing.claim.token) {
+          stopTimer(existing);
+          await releaseClaim(route, existing.claim, "ownership-lost");
+          existing.claim.settled = true;
+        }
         attempts.set(pool, { generation: state.generation });
         logSkip(route, heldUntil);
         return { kind: "held", untilMs: heldUntil };
