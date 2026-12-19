@@ -36,9 +36,10 @@
  * throws it plainly so the tick's generic failure publication settles
  * the row `failed`). GitHub rate limits and aborts pass through
  * unwrapped to their existing tick policies. A recorded publication
- * (persisted result or a provenance intent that already recorded its
- * PR target) keeps priority: fresh admission stands aside and the
- * existing recovery owns the outcome.
+ * (persisted result, a provenance intent that already recorded its PR
+ * target, or the durable #1395 first-PR publication record in a
+ * post-push phase when the store exposes one) keeps priority: fresh
+ * admission stands aside and the existing recovery owns the outcome.
  */
 
 import { sanitizeDependencyReadReason } from "./dependency_read_errors.ts";
@@ -118,6 +119,17 @@ type FreshPiPrAdmissionApi = Pick<IssueApi, "listOpenPulls"> & {
   listClosingIssues?: (owner: string, repo: string, index: number) => Promise<number[]>;
 };
 
+/**
+ * Structural view of the #1395 durable first-PR publication store
+ * (`pi_first_pr_publications`, keyed by forge/owner/repo/issue). It is
+ * read structurally, never imported, so stores predating #1395 (which
+ * do not expose it) simply never stand aside for it, while a store that
+ * has merged #1395 is honoured before the open-PR scan.
+ */
+type FirstPrPublicationProbeStore = {
+  get: (key: { forge: string; owner: string; repo: string; issueNumber: number }) => Promise<unknown>;
+};
+
 export interface FreshPiPrAdmissionArgs {
   owner: string;
   repo: string;
@@ -136,6 +148,12 @@ export interface FreshPiPrAdmissionArgs {
   hasPersistedResult?: boolean;
   /** Provenance intent reader for this job, when a store is available. */
   provenanceIntent?: () => Promise<IntentRecord | undefined>;
+  /**
+   * #1395 durable first-PR publication reader for this issue, when the
+   * store exposes one. Resolves to the stored row (or undefined when no
+   * record exists); a post-push or corrupt row stands the gate aside.
+   */
+  firstPrPublication?: () => Promise<unknown>;
   /** Configured issue-branch prefix reader (repo conventions). */
   loadBranchPrefix?: () => Promise<string | undefined>;
   /** Persists the terminal lookup failure before the plain throw. */
@@ -157,6 +175,33 @@ function isPassThroughError(err: unknown, signal: AbortSignal | undefined): bool
   if (signal?.aborted) return true;
   if (isGithubRateLimitError(err) || isGithubRateLimitWaitError(err)) return true;
   return isOwnerFileUnreadableError(err);
+}
+
+const FIRST_PR_POST_PUSH_PHASES = new Set(["push-attempted", "pushed", "create-claimed", "created"]);
+
+/**
+ * True when a #1395 publication row must own this wake before any fresh
+ * admission: a corrupt/unreadable record (recovery settles it visibly),
+ * or a post-push phase whose verified push/PR creation is already in
+ * flight (persisted result and intent checks miss this window — the
+ * implement intent keeps `prNumber: 0` until provenance is confirmed
+ * after scheduling). `prepared` and `stopped` rows do not stand aside:
+ * recovery can clear a prepared record, or fall through a stopped one,
+ * into fresh implementation, so those still take the fresh scan first.
+ */
+function firstPrPublicationStandsAside(row: unknown): boolean {
+  if (!row || typeof row !== "object" || Array.isArray(row)) return false;
+  const value = row as Record<string, unknown>;
+  if (value.corrupt === true) return true;
+  const record = value.record;
+  const phase =
+    record && typeof record === "object" && !Array.isArray(record)
+      ? (record as Record<string, unknown>).phase
+      : typeof value.phase === "string"
+        ? value.phase
+        : undefined;
+  if (typeof phase === "string") return FIRST_PR_POST_PUSH_PHASES.has(phase);
+  return "record" in value || "corrupt" in value;
 }
 
 function validPrNumber(pr: Pull): number | undefined {
@@ -209,6 +254,11 @@ export async function admitFreshGithubPiIssueJob(opts: {
     return { admitted: true };
   }
   const { api, store, row, leasedBy } = opts;
+  // #1395's durable publication store, when this store exposes it. Read
+  // structurally (see FirstPrPublicationProbeStore): a store predating
+  // #1395 has no such member and the gate simply never stands aside.
+  const firstPrPublications = (store as unknown as { firstPrPublications?: Partial<FirstPrPublicationProbeStore> })
+    .firstPrPublications;
   const admission = await runFreshGithubPiPrAdmission({
     owner: job.owner,
     repo: job.repo,
@@ -223,6 +273,16 @@ export async function admitFreshGithubPiIssueJob(opts: {
     publishSecrets: [opts.giteaToken],
     hasPersistedResult: hasPersistedResult(row),
     provenanceIntent: store.provenance ? () => store.provenance.getIntent(row.id) : undefined,
+    firstPrPublication:
+      firstPrPublications && typeof firstPrPublications.get === "function"
+        ? () =>
+            firstPrPublications.get!({
+              forge: "github",
+              owner: job.owner,
+              repo: job.repo,
+              issueNumber: job.issueNumber,
+            })
+        : undefined,
     // Strict branch-prefix read: this gate fails closed, so a settings
     // read that threw (or an invalid/unreadable repository file whose
     // configured prefix is unknown) throws into the lookup ladder
@@ -318,6 +378,24 @@ export async function runFreshGithubPiPrAdmission(args: FreshPiPrAdmissionArgs):
     throwIfAborted();
     if (intent?.status === "confirmed") return { admitted: true };
     if (intent?.status === "pending" && intent.prNumber > 0) return { admitted: true };
+  }
+  // #1395's durable publication record keeps priority over the fresh
+  // scan: neither bypass above fires while a post-push record exists
+  // (the implement intent still carries prNumber 0 until recovery
+  // confirms provenance), so matching the open PR here would settle
+  // this row skipped and abandon the record recovery must resume. An
+  // unreadable record is unknown, never an admission: it takes the
+  // same bounded lookup ladder as a failed PR read.
+  if (args.firstPrPublication) {
+    let publication: unknown;
+    try {
+      publication = await args.firstPrPublication();
+    } catch (err) {
+      if (isPassThroughError(err, args.abortSignal)) throw err;
+      return unknown(`first-PR publication record unreadable: ${boundedDetail(err)}`);
+    }
+    throwIfAborted();
+    if (firstPrPublicationStandsAside(publication)) return { admitted: true };
   }
 
   let branchPrefix = args.branchPrefix;

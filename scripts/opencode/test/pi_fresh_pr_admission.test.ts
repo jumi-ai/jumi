@@ -421,6 +421,71 @@ describe("fresh GitHub Pi PR admission unknown decisions", () => {
     expect(pendingRecorded.listCalls()).toBe(0);
   });
 
+  test("#1395 post-push publication record stands the fresh gate aside before any PR read", async () => {
+    for (const phase of ["push-attempted", "pushed", "create-claimed", "created"]) {
+      const probe = gateArgs([pull()], {
+        firstPrPublication: async () => ({ corrupt: false, record: { phase, prNumber: 1397 } }),
+      });
+      expect((await runFreshGithubPiPrAdmission(probe.args as never)).admitted).toBe(true);
+      expect(probe.listCalls()).toBe(0);
+    }
+    const corrupt = gateArgs([pull()], {
+      firstPrPublication: async () => ({ corrupt: true, record: undefined }),
+    });
+    expect((await runFreshGithubPiPrAdmission(corrupt.args as never)).admitted).toBe(true);
+    expect(corrupt.listCalls()).toBe(0);
+  });
+
+  test("#1395 prepared and stopped records do not stand aside; the fresh scan still decides", async () => {
+    for (const phase of ["prepared", "stopped"]) {
+      const matched = gateArgs([pull()], {
+        firstPrPublication: async () => ({ corrupt: false, record: { phase } }),
+      });
+      expect((await runFreshGithubPiPrAdmission(matched.args as never)).admitted).toBe(false);
+      expect(matched.listCalls()).toBe(1);
+    }
+    const absent = gateArgs([], {
+      firstPrPublication: async () => ({ corrupt: false, record: { phase: "stopped" } }),
+    });
+    expect((await runFreshGithubPiPrAdmission(absent.args as never)).admitted).toBe(true);
+    expect(absent.listCalls()).toBe(1);
+  });
+
+  test("unreadable #1395 publication record is unknown on the bounded ladder, with a fresh read on retry", async () => {
+    let fail = true;
+    const { args, listCalls } = gateArgs([pull()], {
+      firstPrPublication: async () => {
+        if (fail) throw new Error("ledger unavailable");
+        return undefined;
+      },
+    });
+    let marker: string | undefined;
+    try {
+      await runFreshGithubPiPrAdmission(args as never);
+      throw new Error("expected a lookup retry");
+    } catch (err) {
+      expect(isPiFreshPrLookupError(err)).toBe(true);
+      marker = (err as PiFreshPrLookupError).marker;
+    }
+    expect(listCalls()).toBe(0);
+    fail = false;
+    const retried = await runFreshGithubPiPrAdmission({ ...args, prevError: marker } as never);
+    expect(retried.admitted).toBe(false);
+    expect(listCalls()).toBe(1);
+
+    const rateLimited = attachGithubRateLimitInfo(new Error("GitHub API rate limit exceeded"), {
+      status: 429,
+      isRateLimit: true,
+    });
+    const limited = gateArgs([pull()], {
+      firstPrPublication: async () => {
+        throw rateLimited;
+      },
+    });
+    await expect(runFreshGithubPiPrAdmission(limited.args as never)).rejects.toBe(rateLimited);
+    expect(limited.listCalls()).toBe(0);
+  });
+
   test("scope guard admits PR-bound, Gitea, legacy, and external-tracker jobs without a read", async () => {
     let calls = 0;
     const api = {
@@ -966,6 +1031,32 @@ describe("fresh GitHub Pi admission at the leased worker boundary", () => {
       expect(counters.checkout).toBe(1);
       const row = await store.get(1);
       expect(row?.resultReason ?? "").not.toContain("already works on");
+    });
+  });
+
+  test("created #1395 publication record stands the gate aside at the tick boundary", async () => {
+    await tickFixture(async ({ store, api, counters, tick }) => {
+      const keys: unknown[] = [];
+      (store as unknown as { firstPrPublications?: unknown }).firstPrPublications = {
+        get: async (key: unknown) => {
+          keys.push(key);
+          return { corrupt: false, record: { phase: "created", prNumber: 1397 } };
+        },
+      };
+
+      await tick("worker-1");
+      // The structural #1395 store was probed with the GitHub issue key
+      // and the gate stood aside before its open-PR scan: no fresh read,
+      // no skip settlement, no PR creation or scheduling from this gate.
+      // Dispatch reached checkout (whose seam then stops the run),
+      // where #1395 recovery resumes the recorded publication.
+      expect(keys).toEqual([{ forge: "github", owner: OWNER, repo: REPO, issueNumber: ISSUE }]);
+      expect(api.callsTo("listOpenPulls")).toHaveLength(0);
+      expect(counters.checkout).toBe(1);
+      const row = await store.get(1);
+      expect(row?.resultReason ?? "").not.toContain("already works on");
+      expect(api.callsTo("createPullRequest")).toHaveLength(0);
+      expect(api.callsTo("scheduleAutoMerge")).toHaveLength(0);
     });
   });
 });
