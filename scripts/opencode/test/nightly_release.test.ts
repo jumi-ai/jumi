@@ -56,6 +56,7 @@ import {
   reviewRecordsToGate,
   shouldTagAndPromote,
   validateEvalSkipOverride,
+  validateGatePublicationBinding,
   withOverrideNote,
   workerRecordsToGate,
   workflowsReferencingReleaseEnv,
@@ -871,7 +872,7 @@ describe("nightly releasable target", () => {
     const yaml = await nightlyYaml();
     expect(yaml).toContain("already released as ${VERSION}; skipped ${SKIPPED_COUNT} workflow commits");
     expect(yaml).toContain(
-      "if: steps.gate.outputs.decision == 'inconclusive' || (steps.gate.outputs.decision == 'eval'"
+      "if: steps.gate.outputs.decision == 'inconclusive' || steps.gate.outputs.decision == 'hold' || (steps.gate.outputs.decision == 'eval'"
     );
     // A noop uploads no artifact and reports no failing night.
     expect(yaml).toContain("if: always() && steps.gate.outputs.decision != 'noop'");
@@ -893,7 +894,15 @@ describe("nightly releasable target", () => {
 
   test("every release use switches to target-sha while head-sha stays the real HEAD", async () => {
     const yaml = await nightlyYaml();
-    expect(yaml).toContain("GITHUB_SHA: ${{ steps.gate.outputs.target-sha }}");
+    // GitHub does not let a workflow overwrite the default GITHUB_SHA, so the
+    // publish step must not pretend to: the gate target goes explicitly.
+    expect(yaml).not.toContain("GITHUB_SHA: ${{ steps.gate.outputs.target-sha }}");
+    expect(yaml).toContain(
+      'bun src/release.ts publish-github --target-sha "${{ steps.gate.outputs.target-sha }}" --version "${{ steps.gate.outputs.version }}"'
+    );
+    expect(yaml).toContain(
+      'bun src/release.ts verify-github --target-sha "${{ steps.gate.outputs.target-sha }}" --version "${{ steps.gate.outputs.version }}"'
+    );
     expect(yaml).toContain('is-head-released "${{ steps.gate.outputs.target-sha }}"');
     expect(yaml).toContain('--head-sha "${{ steps.gate.outputs.target-sha }}"');
     expect(yaml).toContain("name: nightly-eval-${{ steps.gate.outputs.target-sha }}");
@@ -904,29 +913,72 @@ describe("nightly releasable target", () => {
   test("the issue range and both summaries use the target and record the skipped commits", async () => {
     const yaml = await nightlyYaml();
     expect(yaml).toContain(
-      "'{decision:$decision, reason:$reason, head:$head, target:$target, version:$version, skipped:$skipped}'"
+      "'{decision:$decision, reason:$reason, head:$head, target:$target, version:$version, skipped:$skipped, allocation:$allocation}'"
     );
     expect(yaml).toContain("skipped.json");
     expect(yaml).toContain("ships with the next code-only commit");
     // The fallback issue body ranges from the base tag to the target commit.
-    expect(yaml).toContain(
-      '"${{ steps.gate.outputs.base-tag }}" \\\n                "${{ steps.gate.outputs.target-sha }}"'
-    );
-    // The eval summary overwrites summary.json with the same target and the
-    // skipped list.
-    expect(yaml).toContain("evaluateExit:$evaluateExit, skipped:$skipped}");
+    // Both travel via env (see the Report step), never inline substitution.
+    expect(yaml).toContain('"${GATE_BASE_TAG}" \\\n                "${GATE_TARGET_SHA}"');
+    // The eval summary overwrites summary.json with the same target, the
+    // skipped list, and the bound allocation tuple.
+    expect(yaml).toContain("evaluateExit:$evaluateExit, skipped:$skipped, allocation:$allocation}");
+    // Allocation runs before the eval decision and holds before spend.
+    expect(yaml.indexOf("allocate-version")).toBeGreaterThan(yaml.indexOf("check-candidates"));
+    expect(yaml.indexOf("allocate-version")).toBeLessThan(yaml.indexOf('gout "decision=eval"'));
+    expect(yaml).toContain('gout "decision=hold"');
+    expect(yaml).toContain("allocation-hold: proposed");
+    // The hold reason is truncated at the first colon for the issue body's
+    // `reason:` field, so the missing side(s) travel on their own output
+    // and are printed as a dedicated `missing-sides:` line in that body.
+    expect(yaml).toContain('gout "missing-sides=${MISSING_SIDES}"');
+    expect(yaml).toContain("steps.gate.outputs.missing-sides");
+    expect(yaml).toContain("printf 'missing-sides: %s\\n'");
+  });
+
+  test("gate step outputs flatten newlines so multi-line reasons cannot break the output file", async () => {
+    const yaml = await nightlyYaml();
+    // Reasons are built from diagnostic text and raw error files that can
+    // contain newlines; `gout` must flatten them or the runner rejects
+    // the whole $GITHUB_OUTPUT file and the gate fails unreported.
+    expect(yaml).toContain("flat=\"$(printf '%s' \"$1\" | tr '\\r\\n' '  ')\"");
+    expect(yaml).toContain('printf \'%s\\n\' "${flat}" >> "$GITHUB_OUTPUT"');
+    // Allocation evidence is the flat `evidence` string computed by
+    // allocate-version (summarizeAllocationDiagnostics, CR/LF collapsed
+    // in TypeScript); the workflow reads it verbatim and must not
+    // re-implement the formatting in jq.
+    expect(yaml).toContain("jq -r '.evidence'");
+    expect(yaml).not.toContain("gsub(");
+  });
+
+  test("the failing-night steps receive reasons via env, never inline script substitution", async () => {
+    const yaml = await nightlyYaml();
+    // The runner substitutes ${{ }} into run: text before bash parses
+    // it, so a gate reason carrying quotes or $(...) from remote error
+    // evidence would break (or execute in) the Report/Fail steps
+    // before the rolling issue is written. Both steps take every
+    // step output they print through env instead.
+    expect(yaml).toContain("GATE_REASON: ${{ steps.gate.outputs.reason }}");
+    expect(yaml).toContain("EVAL_REASON: ${{ steps.eval.outputs.reason }}");
+    expect(yaml).toContain('"${GATE_REASON}"');
+    expect(yaml).toContain("(${GATE_REASON})");
+    expect(yaml).toContain("(${EVAL_REASON})");
+    expect(yaml).not.toContain('"${{ steps.gate.outputs.reason }}"');
+    expect(yaml).not.toContain('"${{ steps.eval.outputs.reason }}"');
+    expect(yaml).not.toContain("night ${{ steps.");
   });
 
   test("the override publishes the same target the scheduled night resolved", async () => {
     const yaml = await nightlyYaml();
     // One publish step serves both the passing night and the override, and it
     // tags the target: the override resolves no SHA of its own.
-    expect(yaml).toContain("GITHUB_SHA: ${{ steps.gate.outputs.target-sha }}");
+    expect(yaml).not.toContain("GITHUB_SHA: ${{ steps.gate.outputs.target-sha }}");
+    expect(yaml).toContain("publish-github --target-sha");
     expect(yaml.split("bun src/release.ts releasable-sha").length - 1).toBe(1);
   });
 });
 
-describe("promote-refs helper", () => {
+describe("buildPromoteRefs helper", () => {
   const reviewerDigest = `sha256:${"a".repeat(64)}`;
   const workerDigest = `sha256:${"b".repeat(64)}`;
 
@@ -977,6 +1029,59 @@ describe("promote-refs helper", () => {
   });
 });
 
+describe("gate publication binding", () => {
+  const reviewerDigest = `sha256:${"a".repeat(64)}`;
+  const workerDigest = `sha256:${"b".repeat(64)}`;
+  const targetSha = "c".repeat(40);
+  const base = {
+    targetSha,
+    version: "v13.0.1",
+    reviewerDigest,
+    workerDigest,
+    reviewerCandidateDigest: reviewerDigest,
+    workerCandidateDigest: workerDigest,
+  };
+
+  test("exact tested digests for the target SHA and version pass", () => {
+    expect(validateGatePublicationBinding(base)).toEqual({ ok: true });
+  });
+
+  test("a candidate digest that differs from the tested digest fails by image", () => {
+    expect(
+      validateGatePublicationBinding({ ...base, reviewerCandidateDigest: `sha256:${"d".repeat(64)}` })
+    ).toMatchObject({ ok: false, reason: "version-mismatch", detail: expect.stringContaining("reviewer") });
+    expect(
+      validateGatePublicationBinding({ ...base, workerCandidateDigest: `sha256:${"e".repeat(64)}` })
+    ).toMatchObject({ ok: false, reason: "version-mismatch", detail: expect.stringContaining("worker") });
+  });
+
+  test("a malformed version or non-full SHA fails before promotion", () => {
+    expect(validateGatePublicationBinding({ ...base, version: "13.0.1" })).toMatchObject({
+      ok: false,
+      reason: "version-mismatch",
+    });
+    expect(validateGatePublicationBinding({ ...base, version: "v13.0" })).toMatchObject({
+      ok: false,
+      reason: "version-mismatch",
+    });
+    expect(validateGatePublicationBinding({ ...base, targetSha: "abc1234" })).toMatchObject({
+      ok: false,
+      reason: "version-mismatch",
+    });
+  });
+
+  test("a malformed tested digest fails as a missing candidate", () => {
+    expect(validateGatePublicationBinding({ ...base, reviewerDigest: "sha256:abc" })).toMatchObject({
+      ok: false,
+      reason: "missing-candidate",
+    });
+    expect(validateGatePublicationBinding({ ...base, workerDigest: "" })).toMatchObject({
+      ok: false,
+      reason: "missing-candidate",
+    });
+  });
+});
+
 describe("nightly promotion ordering", () => {
   async function publishScript(): Promise<string> {
     const yaml = await readFile(join(repoRoot, ".github", "workflows", "jumi-nightly-release.yml"), "utf8");
@@ -986,28 +1091,85 @@ describe("nightly promotion ordering", () => {
     return next < 0 ? yaml.slice(start) : yaml.slice(start, next);
   }
 
-  test("inspect and version promotion come before publish-github; latest moves after", async () => {
+  test("allocation recheck and exact version readback come before publish-github; only latest creates move after, each verified", async () => {
     const yaml = await readFile(join(repoRoot, ".github", "workflows", "jumi-nightly-release.yml"), "utf8");
     expect(yaml).not.toContain("${pair##*:}");
     const script = await publishScript();
-    expect(script).toContain("promote-refs");
-    expect(script).toContain("imagetools inspect");
-    expect(script).toContain("imagetools create");
+    // No version-tag create exists anywhere in the publish path: the
+    // allocation recheck (check-gate-target) holds when a create would be
+    // needed, and the only imagetools creates left are the two :latest moves.
+    expect(script).not.toContain("promote-version-refs");
+    expect(script).not.toContain("imagetools inspect");
+    expect(script).toContain("check-gate-target");
+    expect(script).toContain("nightly_release.ts version-refs");
     expect(script).toContain("publish-github");
-    const inspectIndex = script.indexOf("imagetools inspect");
-    const publishIndex = script.indexOf("publish-github");
+    expect(script).toContain("'.reviewer.source'");
+    expect(script).toContain("'.worker.source'");
+    expect(script).toContain("'.reviewer.latestTag'");
+    expect(script).toContain("'.worker.latestTag'");
+    const gateIndex = script.indexOf("check-gate-target");
+    const versionRefsIndex = script.indexOf("nightly_release.ts version-refs");
+    const publishIndex = script.indexOf("bun src/release.ts publish-github");
+    const verifyIndex = script.indexOf("verify-github --target-sha");
     const firstCreate = script.indexOf("imagetools create");
     const lastCreate = script.lastIndexOf("imagetools create");
+    const reviewerLatestVerify = script.indexOf("verify-image-ref", firstCreate);
+    const workerLatestVerify = script.lastIndexOf("verify-image-ref");
     const versionTagIndex = script.indexOf("VERSION_TAG");
     const latestTagIndex = script.lastIndexOf("LATEST_TAG");
-    expect(inspectIndex).toBeGreaterThan(-1);
+    expect(gateIndex).toBeGreaterThan(-1);
     expect(publishIndex).toBeGreaterThan(-1);
-    expect(inspectIndex).toBeLessThan(publishIndex);
-    expect(firstCreate).toBeLessThan(publishIndex);
-    expect(versionTagIndex).toBeGreaterThan(-1);
+    expect(verifyIndex).toBeGreaterThan(publishIndex);
+    // Version readback finishes before publish-github; each :latest move
+    // is verified before the next dependent action.
+    expect(gateIndex).toBeLessThan(versionRefsIndex);
+    expect(versionRefsIndex).toBeLessThan(publishIndex);
+    expect(firstCreate).toBeGreaterThan(verifyIndex);
+    expect(script.match(/imagetools create/g) ?? []).toHaveLength(2);
+    expect(script.match(/verify-image-ref/g) ?? []).toHaveLength(2);
+    expect(script.match(/--ref latest/g) ?? []).toHaveLength(2);
+    expect(reviewerLatestVerify).toBeGreaterThan(firstCreate);
+    expect(lastCreate).toBeGreaterThan(reviewerLatestVerify);
+    expect(workerLatestVerify).toBeGreaterThan(lastCreate);
+    expect(versionTagIndex).toBeGreaterThan(versionRefsIndex);
     expect(versionTagIndex).toBeLessThan(publishIndex);
     expect(latestTagIndex).toBeGreaterThan(publishIndex);
     expect(lastCreate).toBeGreaterThan(publishIndex);
+  });
+
+  test("binding check precedes promotion; readback precedes latest; close requires success", async () => {
+    const yaml = await readFile(join(repoRoot, ".github", "workflows", "jumi-nightly-release.yml"), "utf8");
+    const script = await publishScript();
+    const bindingIndex = script.indexOf("check-publication-binding");
+    const gateIndex = script.indexOf("check-gate-target");
+    const versionRefsIndex = script.indexOf("nightly_release.ts version-refs");
+    const firstCreate = script.indexOf("imagetools create");
+    const publishIndex = script.indexOf("publish-github --target-sha");
+    const verifyIndex = script.indexOf("verify-github --target-sha");
+    const latestIndex = script.indexOf("REVIEWER_LATEST_TAG", publishIndex);
+    expect(bindingIndex).toBeGreaterThan(-1);
+    expect(bindingIndex).toBeLessThan(gateIndex);
+    expect(gateIndex).toBeLessThan(versionRefsIndex);
+    expect(bindingIndex).toBeLessThan(firstCreate);
+    expect(script).toContain(
+      "--candidate-reviewer-digest \"$(printf '%s' \"${CANDIDATES}\" | jq -r '.reviewer.digest')\""
+    );
+    // The allocation recheck and exact version readback finish before the
+    // single GitHub publisher runs; :latest creates come after readback.
+    expect(versionRefsIndex).toBeLessThan(publishIndex);
+    expect(firstCreate).toBeGreaterThan(verifyIndex);
+    expect(verifyIndex).toBeGreaterThan(publishIndex);
+    expect(latestIndex).toBeGreaterThan(verifyIndex);
+    // The versioned refs are built from the gate digests by version-refs,
+    // and publish-github receives the same bound digests.
+    expect(script).toContain('--reviewer-digest "${{ steps.gate.outputs.reviewer-digest }}"');
+    expect(script).toContain('--worker-digest "${{ steps.gate.outputs.worker-digest }}"');
+    // The rolling blocker closes only on a fully successful publish step
+    // (which includes readback and both :latest promotions).
+    expect(yaml).toContain("if: success() && steps.eval.outputs.outcome == 'pass'");
+    const closeIndex = yaml.indexOf("- name: Close the rolling issue on a passing night");
+    const publishStepIndex = yaml.indexOf("- name: Publish the release and promote the tested digests");
+    expect(closeIndex).toBeGreaterThan(publishStepIndex);
   });
 });
 
