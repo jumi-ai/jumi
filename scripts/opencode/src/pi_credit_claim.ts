@@ -222,7 +222,12 @@ export function createPiCreditClaimGate(deps: PiCreditClaimGateDeps): PiCreditCl
         return undefined;
       }
       if (claim.creditExhausted || outcome.creditExhausted) return failClaim(route, claim);
-      if (outcome.kind === "ok") {
+      // A completed model response clears the streak even when the harness
+      // check after it failed the job (no verdict / no changes): that
+      // outcome arrives as a benign-stop provider-failure flagged
+      // `providerCompleted`, not as `ok` (jumi#1413). Credit exhaustion on
+      // any turn of this attempt already won above.
+      if (outcome.kind === "ok" || outcome.providerCompleted) {
         let cleared: PiPoolHoldState | undefined;
         try {
           cleared = await store.settleRecoverySuccess(pool, claim.token, claim.generation, now());

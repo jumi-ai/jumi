@@ -17,6 +17,8 @@ export interface PiHopAttemptOutcome {
   kind: PiAdapterKind;
   /** Confirmed credit exhaustion observed on any turn of this attempt. */
   creditExhausted?: boolean;
+  /** Last provider turn completed normally (benign normal stop) even if a harness check after it failed the job (jumi#1413). */
+  providerCompleted?: boolean;
 }
 
 export type PiHopGateFn = (route: PiResolvedRoute) => PiHopGateResult | Promise<PiHopGateResult>;
@@ -94,6 +96,7 @@ export async function piHopSettleOutcome(
       heldUntil = await input.onAttemptOutcome(route, {
         kind,
         ...(creditExhausted ? { creditExhausted: true } : {}),
+        ...(result?.providerCompleted ? { providerCompleted: true } : {}),
       });
     } else if (creditExhausted && result && input.onCreditRejected) {
       heldUntil = await input.onCreditRejected(route, result);

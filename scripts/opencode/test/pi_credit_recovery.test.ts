@@ -3,6 +3,7 @@ import { buildBoardGroups } from "../src/board.ts";
 import { makeReviewApi } from "../src/forge_fake.ts";
 import { type PiCreditRuntime, piCreditHopCallbacks, piCreditRuntimeForJob } from "../src/pi_credit_flow.ts";
 import { runPiHop } from "../src/pi_hop.ts";
+import { piSessionToAdapterResult } from "../src/pi_jobs.ts";
 import {
   isPiCreditDeferError,
   MemoryPiPoolHoldStore,
@@ -11,7 +12,12 @@ import {
   parsePiCreditDeferMarker,
   piCreditHoldMsForFailedRecoveries,
 } from "../src/pi_pool_hold.ts";
-import { PI_CREDIT_EXHAUSTED_REASON, type PiProfileCatalog, piAdapterQuota } from "../src/pi_profiles.ts";
+import {
+  PI_CREDIT_EXHAUSTED_REASON,
+  PI_HARNESS_NO_VERDICT,
+  type PiProfileCatalog,
+  piAdapterQuota,
+} from "../src/pi_profiles.ts";
 import { MemoryReviewJobStore } from "../src/review_jobs.ts";
 import { processEngineTick } from "../src/server.ts";
 import { makeConfig, makeJob } from "./fixtures.ts";
@@ -257,6 +263,135 @@ describe("pi credit recovery runtime", () => {
     const state = await store.getPoolState("pool-a");
     expect(state?.heldUntilMs).toBeNull();
     expect(state?.failedRecoveries).toBe(0);
+  });
+
+  test.each([
+    [
+      "review",
+      PI_HARNESS_NO_VERDICT,
+      piSessionToAdapterResult("incomplete", PI_HARNESS_NO_VERDICT, "pi review session finished", {
+        stopReason: "stop",
+        status: 200,
+        errorMessage: "",
+      }),
+    ],
+    [
+      "implement",
+      "Incomplete worker: no changes and no skip/no-changes",
+      piSessionToAdapterResult("incomplete", "Incomplete worker: no changes and no skip/no-changes", "x", {
+        stopReason: "stop",
+        status: 200,
+        errorMessage: "",
+      }),
+    ],
+  ] as const)(
+    "completed model response with a later harness failure (%s) clears the streak, job result unchanged",
+    async (role, _reason, adapterResult) => {
+      const store = new MemoryPiPoolHoldStore();
+      const c = clock(1_000_000);
+      const expiry = await seedExpiredHold(store, "pool-a", c.now(), 1);
+      c.set(expiry);
+      const runtime = runtimeFor(store, role, c.now);
+      const hop = await runPiHop({
+        routes: ["route-a"],
+        catalog: catalog(),
+        deploymentAllowlist: ["route-a"],
+        scope: "public",
+        role,
+        lease: { isLeaseHeld: () => true, isCancelled: () => false, isWorktreeSafe: () => true },
+        nowMs: c.now,
+        ...piCreditHopCallbacks(runtime),
+        invoke: () => adapterResult,
+      });
+      // The job itself still fails terminally on the harness check; only
+      // the recovery settlement treats the completed response as success.
+      expect(hop.status).not.toBe("ok");
+      expect(hop.result?.kind).toBe("provider-failure");
+      expect(hop.result?.retryable).toBe(false);
+      expect(hop.result?.providerCompleted).toBe(true);
+      const cleared = await store.getPoolState("pool-a");
+      expect(cleared?.heldUntilMs).toBeNull();
+      expect(cleared?.failedRecoveries).toBe(0);
+      // A new outage after that confirmed recovery starts at six hours again.
+      const again = await store.recordInitialHold("pool-a", c.now(), cleared!.generation);
+      expect(again?.untilMs).toBe(c.now() + 6 * H);
+      expect(again?.failedRecoveries).toBe(0);
+    }
+  );
+
+  test("credit exhaustion wins over providerCompleted at settlement", async () => {
+    const store = new MemoryPiPoolHoldStore();
+    const c = clock(1_000_000);
+    const expiry = await seedExpiredHold(store, "pool-a", c.now());
+    c.set(expiry);
+    const runtime = runtimeFor(store, "implement", c.now);
+    expect(await runtime.gateRoute(routeA)).toEqual({ kind: "proceed" });
+    const until = await runtime.settleAttempt(routeA, {
+      kind: "provider-failure",
+      providerCompleted: true,
+      creditExhausted: true,
+    });
+    expect(until).toBe(expiry + 12 * H);
+    const state = await store.getPoolState("pool-a");
+    expect(state?.failedRecoveries).toBe(1);
+    expect(state?.heldUntilMs).toBe(expiry + 12 * H);
+  });
+
+  test("credit exhaustion during verify repair wins over a providerCompleted adapter result", async () => {
+    const store = new MemoryPiPoolHoldStore();
+    const c = clock(1_000_000);
+    const expiry = await seedExpiredHold(store, "pool-a", c.now());
+    c.set(expiry);
+    const runtime = runtimeFor(store, "implement", c.now);
+    const hop = await runPiHop({
+      routes: ["route-a"],
+      catalog: catalog(),
+      deploymentAllowlist: ["route-a"],
+      scope: "public",
+      role: "implement",
+      lease: { isLeaseHeld: () => true, isCancelled: () => false, isWorktreeSafe: () => true },
+      nowMs: c.now,
+      ...piCreditHopCallbacks(runtime),
+      invoke: async (route) => {
+        await runtime.recordCredit(route);
+        return piSessionToAdapterResult("incomplete", PI_HARNESS_NO_VERDICT, "x", {
+          stopReason: "stop",
+          status: 200,
+          errorMessage: "",
+        });
+      },
+    });
+    expect(hop.result?.providerCompleted).toBe(true);
+    const state = await store.getPoolState("pool-a");
+    expect(state?.failedRecoveries).toBe(1);
+    expect(state?.heldUntilMs).toBe(expiry + 12 * H);
+  });
+
+  test("no model call (no provider signal) releases ambiguous without clearing", async () => {
+    const store = new MemoryPiPoolHoldStore();
+    const c = clock(1_000_000);
+    const expiry = await seedExpiredHold(store, "pool-a", c.now(), 1);
+    c.set(expiry);
+    const runtime = runtimeFor(store, "review", c.now);
+    const hop = await runPiHop({
+      routes: ["route-a"],
+      catalog: catalog(),
+      deploymentAllowlist: ["route-a"],
+      scope: "public",
+      role: "review",
+      lease: { isLeaseHeld: () => true, isCancelled: () => false, isWorktreeSafe: () => true },
+      nowMs: c.now,
+      ...piCreditHopCallbacks(runtime),
+      invoke: () => piSessionToAdapterResult("incomplete", PI_HARNESS_NO_VERDICT, "x"),
+    });
+    expect(hop.result?.kind).toBe("provider-failure");
+    expect(hop.result?.providerCompleted).toBeUndefined();
+    const state = await store.getPoolState("pool-a");
+    expect(state?.failedRecoveries).toBe(1);
+    expect(state?.heldUntilMs).toBe(expiry);
+    expect(state?.recoveryClaimId).toBeUndefined();
+    const next = runtimeFor(store, "implement", c.now);
+    expect(await next.gateRoute(routeA)).toEqual({ kind: "proceed" });
   });
 
   test("credit exhaustion inside the attempt wins over an ok adapter result (verify repair)", async () => {

@@ -124,6 +124,8 @@ describe("pi harness incomplete after a normal model stop (#1274 tuple)", () => 
       expect(adapted.message).not.toContain("provider HTTP 200");
       expect(adapted.retryable).toBe(false);
       expect(adapted.providerStatus).toBe(200);
+      // Provider completed normally (jumi#1413 recovery flag); job result stays a failure.
+      expect(adapted.providerCompleted).toBe(true);
 
       // The attempt log carries the same cause with route, stop, and HTTP 200.
       const diag = formatPiAttemptDiag({
@@ -198,6 +200,7 @@ describe("pi harness incomplete after a normal model stop (#1274 tuple)", () => 
     expect(isPiBenignNormalStop(tuple)).toBe(true);
     const adapted = piSessionToAdapterResult("complete", undefined, "pi review session finished", tuple);
     expect(adapted.kind).toBe("ok");
+    expect(adapted.providerCompleted).toBe(true);
   });
 
   test("blank-error 2xx assistant error or provider abort still takes the bounded retry path", () => {
@@ -209,6 +212,9 @@ describe("pi harness incomplete after a normal model stop (#1274 tuple)", () => 
       if (adapted.kind !== "provider-failure") throw new Error("expected provider-failure");
       expect(adapted.retryable).toBe(true);
       expect(adapted.providerStatus).toBe(200);
+      expect(adapted.providerCompleted).toBeUndefined();
     }
+    // No model call at all is not a completed response either.
+    expect(piSessionToAdapterResult("incomplete", PI_HARNESS_NO_VERDICT, "x").providerCompleted).toBeUndefined();
   });
 });
