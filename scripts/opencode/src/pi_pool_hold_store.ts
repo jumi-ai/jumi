@@ -1,0 +1,555 @@
+/**
+ * Ledger stores for Pi funding-pool credit holds (jumi#1412, recovery
+ * fencing jumi#1413).
+ *
+ * Split from `pi_pool_hold.ts` for the file-size ratchet. The memory and
+ * Postgres stores share one contract: idempotent holds while active,
+ * generation-fenced initial records, and single-claimant recovery claims
+ * whose heartbeat, release, success, and failure settlements all match on
+ * the claim token (and generation where the pool state moves).
+ */
+
+import {
+  normalizeHoldMs,
+  normalizePool,
+  type PiPoolHoldRecord,
+  type PiPoolHoldState,
+  type PiPoolHoldStore,
+  piCreditHoldMsForFailedRecoveries,
+  toMs,
+} from "./pi_pool_hold.ts";
+import { type SqlClient, wrapSqlError } from "./sql_client.ts";
+
+function copyState(state: PiPoolHoldState): PiPoolHoldState {
+  const out: PiPoolHoldState = {
+    pool: state.pool,
+    heldUntilMs: state.heldUntilMs,
+    firstRejectedAtMs: state.firstRejectedAtMs,
+    failedRecoveries: state.failedRecoveries,
+    generation: state.generation,
+  };
+  if (state.recoveryClaimId !== undefined) out.recoveryClaimId = state.recoveryClaimId;
+  if (state.recoveryClaimUntilMs !== undefined) out.recoveryClaimUntilMs = state.recoveryClaimUntilMs;
+  if (state.recoveryClaimedAtMs !== undefined) out.recoveryClaimedAtMs = state.recoveryClaimedAtMs;
+  if (state.recoveryClaimOwner !== undefined) out.recoveryClaimOwner = state.recoveryClaimOwner;
+  return out;
+}
+
+function clearClaimFields(state: PiPoolHoldState): void {
+  delete state.recoveryClaimId;
+  delete state.recoveryClaimUntilMs;
+  delete state.recoveryClaimedAtMs;
+  delete state.recoveryClaimOwner;
+}
+
+function stateToRecord(state: PiPoolHoldState, untilMs?: number): PiPoolHoldRecord {
+  const record: PiPoolHoldRecord = {
+    pool: state.pool,
+    untilMs: untilMs ?? state.heldUntilMs ?? 0,
+    firstRejectedAtMs: state.firstRejectedAtMs,
+    failedRecoveries: state.failedRecoveries,
+    generation: state.generation,
+  };
+  if (state.recoveryClaimId !== undefined) record.recoveryClaimId = state.recoveryClaimId;
+  if (state.recoveryClaimUntilMs !== undefined) record.recoveryClaimUntilMs = state.recoveryClaimUntilMs;
+  return record;
+}
+
+function isActiveHold(state: PiPoolHoldState | undefined, nowMs: number): boolean {
+  return state !== undefined && state.heldUntilMs !== null && state.heldUntilMs > nowMs;
+}
+
+function hasLiveClaim(state: PiPoolHoldState | undefined, nowMs: number): boolean {
+  return (
+    state?.recoveryClaimId !== undefined &&
+    state.recoveryClaimUntilMs !== undefined &&
+    state.recoveryClaimUntilMs > nowMs
+  );
+}
+
+export class MemoryPiPoolHoldStore implements PiPoolHoldStore {
+  private readonly holds = new Map<string, PiPoolHoldState>();
+  private chain = Promise.resolve();
+
+  private locked<T>(fn: () => T | Promise<T>): Promise<T> {
+    const run = this.chain.then(fn, fn);
+    this.chain = run.then(
+      () => undefined,
+      () => undefined
+    );
+    return run;
+  }
+
+  recordHold(pool: string, nowMs: number, holdMs?: number): Promise<PiPoolHoldRecord> {
+    const key = normalizePool(pool);
+    return this.locked(() => {
+      const existing = this.holds.get(key);
+      if (isActiveHold(existing, nowMs)) return stateToRecord(existing!);
+      const next: PiPoolHoldState = {
+        pool: key,
+        heldUntilMs: nowMs + normalizeHoldMs(holdMs),
+        firstRejectedAtMs: nowMs,
+        // An expired hold keeps its failed-recovery streak; a cleared or
+        // new pool starts a fresh outage at zero.
+        failedRecoveries: existing?.heldUntilMs != null ? existing.failedRecoveries : 0,
+        generation: (existing?.generation ?? 0) + 1,
+      };
+      this.holds.set(key, next);
+      return stateToRecord(next);
+    });
+  }
+
+  recordInitialHold(pool: string, nowMs: number, expectedGeneration?: number): Promise<PiPoolHoldRecord | undefined> {
+    const key = normalizePool(pool);
+    return this.locked(() => {
+      const existing = this.holds.get(key);
+      if (isActiveHold(existing, nowMs)) return stateToRecord(existing!);
+      // Expired but not yet recovered: only a recovery claimant may move
+      // the pool from here, never an ordinary first-outage report.
+      if (existing?.heldUntilMs != null) return undefined;
+      if (existing && expectedGeneration !== undefined && existing.generation !== expectedGeneration) return undefined;
+      const next: PiPoolHoldState = {
+        pool: key,
+        heldUntilMs: nowMs + piCreditHoldMsForFailedRecoveries(0),
+        firstRejectedAtMs: nowMs,
+        failedRecoveries: 0,
+        generation: (existing?.generation ?? 0) + 1,
+      };
+      this.holds.set(key, next);
+      return stateToRecord(next);
+    });
+  }
+
+  async getHold(pool: string, nowMs?: number): Promise<PiPoolHoldRecord | undefined> {
+    const existing = this.holds.get(normalizePool(pool));
+    if (!existing || existing.heldUntilMs === null) return undefined;
+    if (nowMs !== undefined && existing.heldUntilMs <= nowMs) return undefined;
+    return stateToRecord(existing);
+  }
+
+  async getPoolState(pool: string): Promise<PiPoolHoldState | undefined> {
+    const existing = this.holds.get(normalizePool(pool));
+    return existing ? copyState(existing) : undefined;
+  }
+
+  claimRecovery(
+    pool: string,
+    input: { token: string; nowMs: number; untilMs: number; owner?: string }
+  ): Promise<{ claimed: boolean; state?: PiPoolHoldState }> {
+    const key = normalizePool(pool);
+    const token = String(input.token ?? "").trim();
+    if (!token) throw new Error("pi pool recovery claim requires a fencing token");
+    return this.locked(() => {
+      const existing = this.holds.get(key);
+      if (
+        !existing ||
+        existing.heldUntilMs === null ||
+        existing.heldUntilMs > input.nowMs ||
+        hasLiveClaim(existing, input.nowMs)
+      ) {
+        return { claimed: false, ...(existing ? { state: copyState(existing) } : {}) };
+      }
+      existing.recoveryClaimId = token;
+      existing.recoveryClaimUntilMs = input.untilMs;
+      existing.recoveryClaimedAtMs = input.nowMs;
+      if (input.owner) existing.recoveryClaimOwner = input.owner;
+      else delete existing.recoveryClaimOwner;
+      return { claimed: true, state: copyState(existing) };
+    });
+  }
+
+  heartbeatRecovery(pool: string, token: string, nowMs: number, untilMs: number): Promise<boolean> {
+    const key = normalizePool(pool);
+    return this.locked(() => {
+      const existing = this.holds.get(key);
+      if (!existing || existing.recoveryClaimId !== token || !hasLiveClaim(existing, nowMs)) return false;
+      existing.recoveryClaimUntilMs = untilMs;
+      return true;
+    });
+  }
+
+  releaseRecovery(pool: string, token: string): Promise<boolean> {
+    const key = normalizePool(pool);
+    return this.locked(() => {
+      const existing = this.holds.get(key);
+      if (!existing || existing.recoveryClaimId !== token) return false;
+      clearClaimFields(existing);
+      return true;
+    });
+  }
+
+  settleRecoverySuccess(
+    pool: string,
+    token: string,
+    expectedGeneration: number,
+    nowMs: number
+  ): Promise<PiPoolHoldState | undefined> {
+    const key = normalizePool(pool);
+    return this.locked(() => {
+      const existing = this.holds.get(key);
+      if (
+        !existing ||
+        existing.recoveryClaimId !== token ||
+        existing.generation !== expectedGeneration ||
+        !hasLiveClaim(existing, nowMs)
+      ) {
+        return undefined;
+      }
+      existing.heldUntilMs = null;
+      existing.failedRecoveries = 0;
+      existing.generation += 1;
+      clearClaimFields(existing);
+      return copyState(existing);
+    });
+  }
+
+  settleRecoveryFailure(
+    pool: string,
+    token: string,
+    expectedGeneration: number,
+    nowMs: number
+  ): Promise<PiPoolHoldRecord | undefined> {
+    const key = normalizePool(pool);
+    return this.locked(() => {
+      const existing = this.holds.get(key);
+      if (
+        !existing ||
+        existing.recoveryClaimId !== token ||
+        existing.generation !== expectedGeneration ||
+        !hasLiveClaim(existing, nowMs)
+      ) {
+        return undefined;
+      }
+      existing.failedRecoveries += 1;
+      existing.heldUntilMs = nowMs + piCreditHoldMsForFailedRecoveries(existing.failedRecoveries);
+      existing.firstRejectedAtMs = nowMs;
+      existing.generation += 1;
+      clearClaimFields(existing);
+      return stateToRecord(existing);
+    });
+  }
+}
+
+function asRows<T>(result: unknown): T[] {
+  return Array.isArray(result) ? (result as T[]) : [];
+}
+
+const POOL_HOLD_COLUMNS =
+  "pool_id, held_until, first_rejected_at, failed_recoveries, generation, recovery_claim_id, recovery_claim_until, recovery_claimed_at, recovery_claim_owner";
+
+interface PgPoolHoldRow {
+  pool_id: unknown;
+  held_until: unknown;
+  first_rejected_at: unknown;
+  failed_recoveries: unknown;
+  generation: unknown;
+  recovery_claim_id: unknown;
+  recovery_claim_until: unknown;
+  recovery_claimed_at: unknown;
+  recovery_claim_owner: unknown;
+}
+
+function pgRowToState(row: PgPoolHoldRow): PiPoolHoldState {
+  const state: PiPoolHoldState = {
+    pool: String(row.pool_id),
+    heldUntilMs: row.held_until == null ? null : toMs(row.held_until),
+    firstRejectedAtMs: toMs(row.first_rejected_at),
+    failedRecoveries: Number(row.failed_recoveries) || 0,
+    generation: Number(row.generation) || 0,
+  };
+  if (typeof row.recovery_claim_id === "string" && row.recovery_claim_id !== "") {
+    state.recoveryClaimId = row.recovery_claim_id;
+  }
+  if (row.recovery_claim_until != null) state.recoveryClaimUntilMs = toMs(row.recovery_claim_until);
+  if (row.recovery_claimed_at != null) state.recoveryClaimedAtMs = toMs(row.recovery_claimed_at);
+  if (typeof row.recovery_claim_owner === "string" && row.recovery_claim_owner !== "") {
+    state.recoveryClaimOwner = row.recovery_claim_owner;
+  }
+  return state;
+}
+
+export class PgPiPoolHoldStore implements PiPoolHoldStore {
+  constructor(private readonly sql: SqlClient) {}
+
+  private async readStateRow(key: string): Promise<PiPoolHoldState | undefined> {
+    const rows = asRows<PgPoolHoldRow>(
+      await this.sql.unsafe(`SELECT ${POOL_HOLD_COLUMNS} FROM pi_pool_holds WHERE pool_id = $1`, [key])
+    );
+    const row = rows[0];
+    return row ? pgRowToState(row) : undefined;
+  }
+
+  async recordHold(pool: string, nowMs: number, holdMs?: number): Promise<PiPoolHoldRecord> {
+    const key = normalizePool(pool);
+    const nowIso = new Date(nowMs).toISOString();
+    const untilIso = new Date(nowMs + normalizeHoldMs(holdMs)).toISOString();
+    try {
+      const rows = asRows<PgPoolHoldRow>(
+        await this.sql.unsafe(
+          `INSERT INTO pi_pool_holds (pool_id, held_until, first_rejected_at, failed_recoveries, generation, updated_at)
+           VALUES ($1, $2::timestamptz, $3::timestamptz, 0, 1, $3::timestamptz)
+           ON CONFLICT (pool_id) DO UPDATE
+           SET held_until = CASE
+                 WHEN pi_pool_holds.held_until IS NOT NULL AND pi_pool_holds.held_until > $3::timestamptz THEN pi_pool_holds.held_until
+                 ELSE EXCLUDED.held_until
+               END,
+               first_rejected_at = CASE
+                 WHEN pi_pool_holds.held_until IS NOT NULL AND pi_pool_holds.held_until > $3::timestamptz THEN pi_pool_holds.first_rejected_at
+                 ELSE EXCLUDED.first_rejected_at
+               END,
+               failed_recoveries = CASE
+                 WHEN pi_pool_holds.held_until IS NOT NULL AND pi_pool_holds.held_until > $3::timestamptz THEN pi_pool_holds.failed_recoveries
+                 WHEN pi_pool_holds.held_until IS NULL THEN 0
+                 ELSE pi_pool_holds.failed_recoveries
+               END,
+               generation = CASE
+                 WHEN pi_pool_holds.held_until IS NOT NULL AND pi_pool_holds.held_until > $3::timestamptz THEN pi_pool_holds.generation
+                 ELSE pi_pool_holds.generation + 1
+               END,
+               recovery_claim_id = CASE
+                 WHEN pi_pool_holds.held_until IS NOT NULL AND pi_pool_holds.held_until > $3::timestamptz THEN pi_pool_holds.recovery_claim_id
+                 ELSE NULL
+               END,
+               recovery_claim_until = CASE
+                 WHEN pi_pool_holds.held_until IS NOT NULL AND pi_pool_holds.held_until > $3::timestamptz THEN pi_pool_holds.recovery_claim_until
+                 ELSE NULL
+               END,
+               recovery_claimed_at = CASE
+                 WHEN pi_pool_holds.held_until IS NOT NULL AND pi_pool_holds.held_until > $3::timestamptz THEN pi_pool_holds.recovery_claimed_at
+                 ELSE NULL
+               END,
+               recovery_claim_owner = CASE
+                 WHEN pi_pool_holds.held_until IS NOT NULL AND pi_pool_holds.held_until > $3::timestamptz THEN pi_pool_holds.recovery_claim_owner
+                 ELSE NULL
+               END,
+               updated_at = CASE
+                 WHEN pi_pool_holds.held_until IS NOT NULL AND pi_pool_holds.held_until > $3::timestamptz THEN pi_pool_holds.updated_at
+                 ELSE EXCLUDED.updated_at
+               END
+           RETURNING ${POOL_HOLD_COLUMNS}`,
+          [key, untilIso, nowIso]
+        )
+      );
+      const row = rows[0];
+      if (!row) throw new Error("pi pool hold write returned no row");
+      return stateToRecord(pgRowToState(row));
+    } catch (err) {
+      wrapSqlError(err);
+    }
+  }
+
+  async recordInitialHold(
+    pool: string,
+    nowMs: number,
+    expectedGeneration?: number
+  ): Promise<PiPoolHoldRecord | undefined> {
+    const key = normalizePool(pool);
+    const nowIso = new Date(nowMs).toISOString();
+    const untilIso = new Date(nowMs + piCreditHoldMsForFailedRecoveries(0)).toISOString();
+    try {
+      const rows = asRows<PgPoolHoldRow>(
+        await this.sql.unsafe(
+          `INSERT INTO pi_pool_holds (pool_id, held_until, first_rejected_at, failed_recoveries, generation, updated_at)
+           VALUES ($1, $2::timestamptz, $3::timestamptz, 0, 1, $3::timestamptz)
+           ON CONFLICT (pool_id) DO UPDATE
+           SET held_until = EXCLUDED.held_until,
+               first_rejected_at = EXCLUDED.first_rejected_at,
+               failed_recoveries = 0,
+               generation = pi_pool_holds.generation + 1,
+               recovery_claim_id = NULL,
+               recovery_claim_until = NULL,
+               recovery_claimed_at = NULL,
+               recovery_claim_owner = NULL,
+               updated_at = EXCLUDED.updated_at
+           WHERE pi_pool_holds.held_until IS NULL
+             AND ($4::bigint IS NULL OR pi_pool_holds.generation = $4::bigint)
+           RETURNING ${POOL_HOLD_COLUMNS}`,
+          [key, untilIso, nowIso, expectedGeneration === undefined ? null : Math.trunc(expectedGeneration)]
+        )
+      );
+      const row = rows[0];
+      if (row) return stateToRecord(pgRowToState(row));
+      const current = await this.readStateRow(key);
+      if (current && isActiveHold(current, nowMs)) return stateToRecord(current);
+      return undefined;
+    } catch (err) {
+      wrapSqlError(err);
+    }
+  }
+
+  async getHold(pool: string, nowMs?: number): Promise<PiPoolHoldRecord | undefined> {
+    const key = normalizePool(pool);
+    try {
+      const rows =
+        nowMs === undefined
+          ? asRows<PgPoolHoldRow>(
+              await this.sql.unsafe(
+                `SELECT ${POOL_HOLD_COLUMNS} FROM pi_pool_holds WHERE pool_id = $1 AND held_until IS NOT NULL`,
+                [key]
+              )
+            )
+          : asRows<PgPoolHoldRow>(
+              await this.sql.unsafe(
+                `SELECT ${POOL_HOLD_COLUMNS} FROM pi_pool_holds
+                 WHERE pool_id = $1 AND held_until > $2::timestamptz`,
+                [key, new Date(nowMs).toISOString()]
+              )
+            );
+      const row = rows[0];
+      if (!row) return undefined;
+      return stateToRecord(pgRowToState(row));
+    } catch (err) {
+      wrapSqlError(err);
+    }
+  }
+
+  async getPoolState(pool: string): Promise<PiPoolHoldState | undefined> {
+    const key = normalizePool(pool);
+    try {
+      return await this.readStateRow(key);
+    } catch (err) {
+      wrapSqlError(err);
+    }
+  }
+
+  async claimRecovery(
+    pool: string,
+    input: { token: string; nowMs: number; untilMs: number; owner?: string }
+  ): Promise<{ claimed: boolean; state?: PiPoolHoldState }> {
+    const key = normalizePool(pool);
+    const token = String(input.token ?? "").trim();
+    if (!token) throw new Error("pi pool recovery claim requires a fencing token");
+    const nowIso = new Date(input.nowMs).toISOString();
+    try {
+      const rows = asRows<PgPoolHoldRow>(
+        await this.sql.unsafe(
+          `UPDATE pi_pool_holds
+           SET recovery_claim_id = $2,
+               recovery_claim_until = $3::timestamptz,
+               recovery_claimed_at = $4::timestamptz,
+               recovery_claim_owner = $5,
+               updated_at = $4::timestamptz
+           WHERE pool_id = $1
+             AND held_until IS NOT NULL
+             AND held_until <= $4::timestamptz
+             AND (recovery_claim_id IS NULL OR recovery_claim_until IS NULL OR recovery_claim_until <= $4::timestamptz)
+           RETURNING ${POOL_HOLD_COLUMNS}`,
+          [key, token, new Date(input.untilMs).toISOString(), nowIso, input.owner ?? null]
+        )
+      );
+      const row = rows[0];
+      if (row) return { claimed: true, state: pgRowToState(row) };
+      const current = await this.readStateRow(key);
+      return { claimed: false, ...(current ? { state: current } : {}) };
+    } catch (err) {
+      wrapSqlError(err);
+    }
+  }
+
+  async heartbeatRecovery(pool: string, token: string, nowMs: number, untilMs: number): Promise<boolean> {
+    const key = normalizePool(pool);
+    try {
+      const rows = asRows<{ pool_id: unknown }>(
+        await this.sql.unsafe(
+          `UPDATE pi_pool_holds SET recovery_claim_until = $4::timestamptz, updated_at = $3::timestamptz
+           WHERE pool_id = $1 AND recovery_claim_id = $2 AND recovery_claim_until > $3::timestamptz
+           RETURNING pool_id`,
+          [key, token, new Date(nowMs).toISOString(), new Date(untilMs).toISOString()]
+        )
+      );
+      return rows.length > 0;
+    } catch (err) {
+      wrapSqlError(err);
+    }
+  }
+
+  async releaseRecovery(pool: string, token: string): Promise<boolean> {
+    const key = normalizePool(pool);
+    try {
+      const rows = asRows<{ pool_id: unknown }>(
+        await this.sql.unsafe(
+          `UPDATE pi_pool_holds
+           SET recovery_claim_id = NULL, recovery_claim_until = NULL,
+               recovery_claimed_at = NULL, recovery_claim_owner = NULL, updated_at = NOW()
+           WHERE pool_id = $1 AND recovery_claim_id = $2
+           RETURNING pool_id`,
+          [key, token]
+        )
+      );
+      return rows.length > 0;
+    } catch (err) {
+      wrapSqlError(err);
+    }
+  }
+
+  async settleRecoverySuccess(
+    pool: string,
+    token: string,
+    expectedGeneration: number,
+    nowMs: number
+  ): Promise<PiPoolHoldState | undefined> {
+    const key = normalizePool(pool);
+    try {
+      const rows = asRows<PgPoolHoldRow>(
+        await this.sql.unsafe(
+          `UPDATE pi_pool_holds
+           SET held_until = NULL, failed_recoveries = 0, generation = generation + 1,
+               recovery_claim_id = NULL, recovery_claim_until = NULL,
+               recovery_claimed_at = NULL, recovery_claim_owner = NULL,
+               updated_at = $4::timestamptz
+           WHERE pool_id = $1 AND recovery_claim_id = $2 AND generation = $3::bigint
+             AND recovery_claim_until > $4::timestamptz
+           RETURNING ${POOL_HOLD_COLUMNS}`,
+          [key, token, Math.trunc(expectedGeneration), new Date(nowMs).toISOString()]
+        )
+      );
+      const row = rows[0];
+      return row ? pgRowToState(row) : undefined;
+    } catch (err) {
+      wrapSqlError(err);
+    }
+  }
+
+  async settleRecoveryFailure(
+    pool: string,
+    token: string,
+    expectedGeneration: number,
+    nowMs: number
+  ): Promise<PiPoolHoldRecord | undefined> {
+    const key = normalizePool(pool);
+    try {
+      const rows = asRows<PgPoolHoldRow>(
+        await this.sql.unsafe(
+          `UPDATE pi_pool_holds
+           SET held_until = $4::timestamptz + (
+             CASE WHEN failed_recoveries + 1 >= 2 THEN make_interval(secs => $5)
+                  WHEN failed_recoveries + 1 = 1 THEN make_interval(secs => $6)
+                  ELSE make_interval(secs => $7)
+             END),
+               first_rejected_at = $4::timestamptz,
+               failed_recoveries = failed_recoveries + 1,
+               generation = generation + 1,
+               recovery_claim_id = NULL, recovery_claim_until = NULL,
+               recovery_claimed_at = NULL, recovery_claim_owner = NULL,
+               updated_at = $4::timestamptz
+           WHERE pool_id = $1 AND recovery_claim_id = $2 AND generation = $3::bigint
+             AND recovery_claim_until > $4::timestamptz
+           RETURNING ${POOL_HOLD_COLUMNS}`,
+          [
+            key,
+            token,
+            Math.trunc(expectedGeneration),
+            new Date(nowMs).toISOString(),
+            piCreditHoldMsForFailedRecoveries(2) / 1000,
+            piCreditHoldMsForFailedRecoveries(1) / 1000,
+            piCreditHoldMsForFailedRecoveries(0) / 1000,
+          ]
+        )
+      );
+      const row = rows[0];
+      return row ? stateToRecord(pgRowToState(row)) : undefined;
+    } catch (err) {
+      wrapSqlError(err);
+    }
+  }
+}

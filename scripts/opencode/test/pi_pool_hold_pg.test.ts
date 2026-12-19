@@ -48,6 +48,8 @@ describePg("pi pool holds against real postgres", () => {
       pool: "pool-a",
       untilMs: t0 + PI_CREDIT_POOL_HOLD_DEFAULT_MS,
       firstRejectedAtMs: t0,
+      failedRecoveries: 0,
+      generation: 1,
     });
 
     const during = await store.piPoolHolds.recordHold("pool-a", t0 + 60_000);
@@ -65,6 +67,114 @@ describePg("pi pool holds against real postgres", () => {
     expect((await store.piPoolHolds.getHold("pool-a", t0 + 60_000))?.untilMs).toBe(refreshed.untilMs);
     expect((await store.piPoolHolds.getHold("pool-b", t0 + 60_000))?.untilMs).toBe(other.untilMs);
     expect(other.untilMs).toBe(t0 + 60_000 + PI_CREDIT_POOL_HOLD_DEFAULT_MS);
+  });
+
+  test("concurrent worker and reviewer claims at expiry produce exactly one recovery owner", async () => {
+    const t0 = Date.UTC(2026, 6, 1);
+    const holds = store.piPoolHolds;
+    const initial = await holds.recordInitialHold("pool-a", t0, 0);
+    expect(initial?.untilMs).toBe(t0 + PI_CREDIT_POOL_HOLD_DEFAULT_MS);
+    const expiry = initial!.untilMs;
+    // A claim cannot be taken while the hold is still active.
+    expect((await holds.claimRecovery("pool-a", { token: "early", nowMs: t0, untilMs: t0 + 60_000 })).claimed).toBe(
+      false
+    );
+
+    const [worker, reviewer] = await Promise.all([
+      holds.claimRecovery("pool-a", {
+        token: "worker-claim",
+        nowMs: expiry,
+        untilMs: expiry + 60_000,
+        owner: "job:1:worker-1",
+      }),
+      holds.claimRecovery("pool-a", {
+        token: "reviewer-claim",
+        nowMs: expiry,
+        untilMs: expiry + 60_000,
+        owner: "job:2:engine-1",
+      }),
+    ]);
+    expect([worker.claimed, reviewer.claimed].filter(Boolean)).toHaveLength(1);
+    const winnerToken = worker.claimed ? "worker-claim" : "reviewer-claim";
+    const loserToken = worker.claimed ? "reviewer-claim" : "worker-claim";
+    expect(await holds.heartbeatRecovery("pool-a", loserToken, expiry, expiry + 120_000)).toBe(false);
+    expect(await holds.heartbeatRecovery("pool-a", winnerToken, expiry, expiry + 120_000)).toBe(true);
+
+    const failedAt = expiry + 5_000;
+    const failed = await holds.settleRecoveryFailure("pool-a", winnerToken, initial!.generation, failedAt);
+    expect(failed?.failedRecoveries).toBe(1);
+    expect(failed?.untilMs).toBe(failedAt + 12 * 60 * 60 * 1000);
+    // The loser's late result cannot clear or re-advance the settled pool.
+    expect(await holds.settleRecoverySuccess("pool-a", loserToken, initial!.generation, failedAt)).toBeUndefined();
+    const state = await holds.getPoolState("pool-a");
+    expect(state?.failedRecoveries).toBe(1);
+    expect(state?.heldUntilMs).toBe(failed?.untilMs);
+    expect(state?.recoveryClaimId).toBeUndefined();
+  });
+
+  test("late heartbeat and result from a displaced claimant cannot resurrect it after reclaim", async () => {
+    const t0 = Date.UTC(2026, 6, 1);
+    const holds = store.piPoolHolds;
+    const initial = await holds.recordInitialHold("pool-a", t0, 0);
+    const expiry = initial!.untilMs;
+    const first = await holds.claimRecovery("pool-a", { token: "first", nowMs: expiry, untilMs: expiry + 10_000 });
+    expect(first.claimed).toBe(true);
+    // The first claimant's pod vanishes; its reservation lapses.
+    const secondAt = expiry + 11_000;
+    const second = await holds.claimRecovery("pool-a", {
+      token: "second",
+      nowMs: secondAt,
+      untilMs: secondAt + 60_000,
+    });
+    expect(second.claimed).toBe(true);
+
+    expect(await holds.heartbeatRecovery("pool-a", "first", secondAt, secondAt + 60_000)).toBe(false);
+    expect(await holds.heartbeatRecovery("pool-a", "second", secondAt, secondAt + 120_000)).toBe(true);
+    expect(await holds.settleRecoveryFailure("pool-a", "first", initial!.generation, secondAt)).toBeUndefined();
+    expect(await holds.settleRecoverySuccess("pool-a", "first", initial!.generation, secondAt)).toBeUndefined();
+    let state = await holds.getPoolState("pool-a");
+    expect(state?.failedRecoveries).toBe(0);
+    expect(state?.heldUntilMs).toBe(expiry);
+    expect(state?.recoveryClaimId).toBe("second");
+
+    const cleared = await holds.settleRecoverySuccess("pool-a", "second", initial!.generation, secondAt + 1_000);
+    expect(cleared?.heldUntilMs).toBeNull();
+    expect(cleared?.failedRecoveries).toBe(0);
+    expect(cleared?.generation).toBe(initial!.generation + 1);
+    state = await holds.getPoolState("pool-a");
+    expect(state?.recoveryClaimId).toBeUndefined();
+    // No claim exists on a cleared pool, and the displaced result stays dead.
+    expect(
+      (await holds.claimRecovery("pool-a", { token: "third", nowMs: secondAt, untilMs: secondAt + 60_000 })).claimed
+    ).toBe(false);
+    expect(await holds.settleRecoveryFailure("pool-a", "first", initial!.generation, secondAt)).toBeUndefined();
+  });
+
+  test("overlapping initial reports settle once and a stale generation cannot reopen a recovered pool", async () => {
+    const t0 = Date.UTC(2026, 6, 1);
+    const holds = store.piPoolHolds;
+    const [a, b] = await Promise.all([
+      holds.recordInitialHold("pool-a", t0, 0),
+      holds.recordInitialHold("pool-a", t0 + 1_000, 0),
+    ]);
+    expect(a?.untilMs).toBe(t0 + PI_CREDIT_POOL_HOLD_DEFAULT_MS);
+    expect(b?.untilMs).toBe(a?.untilMs);
+    expect(b?.generation).toBe(a?.generation);
+    expect((await holds.getPoolState("pool-a"))?.generation).toBe(1);
+
+    const expiry = a!.untilMs;
+    const claim = await holds.claimRecovery("pool-a", { token: "recovery", nowMs: expiry, untilMs: expiry + 60_000 });
+    expect(claim.claimed).toBe(true);
+    const cleared = await holds.settleRecoverySuccess("pool-a", "recovery", claim.state!.generation, expiry);
+    expect(cleared?.heldUntilMs).toBeNull();
+
+    // A request that started before the outage reports its rejection now:
+    // generation 0 is stale, so the recovered pool stays open.
+    expect(await holds.recordInitialHold("pool-a", expiry + 1_000, 0)).toBeUndefined();
+    expect((await holds.getPoolState("pool-a"))?.heldUntilMs).toBeNull();
+    const reopened = await holds.recordInitialHold("pool-a", expiry + 2_000, cleared!.generation);
+    expect(reopened?.untilMs).toBe(expiry + 2_000 + PI_CREDIT_POOL_HOLD_DEFAULT_MS);
+    expect(reopened?.failedRecoveries).toBe(0);
   });
 
   test("requeueInfra fences credit deferrals by lease ownership and payload generation and writes the due time", async () => {

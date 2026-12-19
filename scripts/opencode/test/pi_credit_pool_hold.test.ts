@@ -1216,10 +1216,12 @@ describe("pi conflict credit deferral", () => {
           expect((await readStuckLatch(store.skipLatches, latchKey)).fingerprints).toEqual([]);
           expect(commentBodies().some((body) => body.includes("Jumi failed"))).toBe(false);
           // Second consecutive deferral on the same head/base once the hold
-          // expires: refreshed hold defers again, still no merge-throw charge.
+          // expires: the recovery attempt itself rejected, so the failed
+          // recovery backs the pool off twelve hours (jumi#1413), still with
+          // no merge-throw charge.
           const secondNow = firstDue + 1;
           expect(await tickAt(secondNow, creditSteps)).toBe("processed");
-          const secondDue = secondNow + PI_CREDIT_POOL_HOLD_DEFAULT_MS;
+          const secondDue = secondNow + 2 * PI_CREDIT_POOL_HOLD_DEFAULT_MS;
           row = await store.get(1);
           expect(row?.state).toBe("queued");
           expect(row?.leasedUntil).toBe(secondDue);
