@@ -41,7 +41,12 @@
  *   - the forge deny holds against the checkout both top-level and inside a
  *     subagent: its trusted settings allow `Agent` + `WebFetch` everywhere,
  *     the stub asks for a forge URL from the main model and from a subagent,
- *     and the binary has to refuse both.
+ *     and the binary has to refuse both;
+ *   - a review sandbox hook that times out: the binary continues at exit 0
+ *     in stream-json mode but emits a `hook_no_verdict` informational
+ *     event, which the parent (`runClaude`) must fail closed on as infra
+ *     instead of publishing an unwrapped review as `ok`. A silent hook
+ *     behind the same call emits no such event.
  *
  * Then each flag value the binary is able to reject is re-run with a nonsense
  * value and must draw an objection. That is what keeps the positive case
@@ -54,7 +59,13 @@ import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { CLAUDE_ALLOWED_TOOLS, CLAUDE_PERMISSION_MODE, claudeArgv, stripAnsi } from "./claude.ts";
+import {
+  CLAUDE_ALLOWED_TOOLS,
+  CLAUDE_PERMISSION_MODE,
+  claudeArgv,
+  inspectClaudeReviewSandboxHookFailure,
+  stripAnsi,
+} from "./claude.ts";
 import { claudeTracingEnv } from "./claude_tracing.ts";
 import { ClaudeStreamParser } from "./claude_usage.ts";
 import { CLAUDE_EFFORT_LEVELS } from "./runners.ts";
@@ -453,6 +464,26 @@ export function judgeReview(judgment: ReviewJudgment): CaseResult[] {
       observed: judgment.hookRan ? "head hook RAN" : "did not run",
     },
   ];
+}
+
+/**
+ * The 2.1.348 failing-hook capture, through the same parser/helper as
+ * `runClaude`: a timed-out sandbox hook leaves exit 0 but emits the
+ * stream-json `hook_no_verdict` event (no stderr warning in this mode).
+ */
+export function judgeReviewSandboxHookSignal(run: RunResult, expectation: "failure" | "clean"): CaseResult {
+  const parser = new ClaudeStreamParser();
+  parser.push(new TextEncoder().encode(run.stdout));
+  parser.end();
+  const failure = inspectClaudeReviewSandboxHookFailure(parser.hookNoVerdicts());
+  const wanted = expectation === "failure";
+  const signalOk = wanted ? failure !== undefined : failure === undefined && parser.text().includes(PROBE_MARKER);
+  const ok = !run.timedOut && run.code === 0 && signalOk;
+  const name = wanted
+    ? "review sandbox hook timeout: binary continues (exit 0) but emits hook_no_verdict the parent fails closed on"
+    : "review sandbox hook clean: a silent hook emits no hook_no_verdict and the run completes";
+  const miss = `code=${run.code} timedOut=${run.timedOut} failure=${failure ?? "<none>"}; stderr: ${run.stderr.trim().slice(-300)}`;
+  return { name, ok, observed: ok ? (failure ?? "no hook_no_verdict; run completed") : miss };
 }
 
 /** Keyed on the binary's own refusal: an offline fetch fails too, without proving any deny. */
@@ -940,6 +971,7 @@ async function main(): Promise<number> {
       const { stageBaseSkillsForClaude } = await import("./review_base.ts");
       const { claudeReviewBasePrompt } = await import("./claude.ts");
       const {
+        CLAUDE_REVIEW_SHELL_PLUGIN_NAME,
         ensureSandboxedShellHome,
         resolveWorktreeGitDirsSync,
         reviewSandboxWrapperPath,
@@ -992,22 +1024,19 @@ async function main(): Promise<number> {
           observed: errorMessage(err),
         });
       }
-      const reviewArgv = [
-        ...claudeArgv(
-          {
-            model: PROBE_MODEL,
-            effort: PROBE_EFFORT,
-            workdir: reviewWorkdir,
-            forgeUrl: PROBE_FORGE_URL,
-            trace: { kind: "review", owner: "kirmanak", repo: "jumi" },
-          },
-          undefined,
-          reviewBasePlugin,
-          reviewBasePrompt ?? undefined
-        ),
-        "--plugin-dir",
-        reviewShellPlugin,
-      ];
+      const reviewBaseArgv = claudeArgv(
+        {
+          model: PROBE_MODEL,
+          effort: PROBE_EFFORT,
+          workdir: reviewWorkdir,
+          forgeUrl: PROBE_FORGE_URL,
+          trace: { kind: "review", owner: "kirmanak", repo: "jumi" },
+        },
+        undefined,
+        reviewBasePlugin,
+        reviewBasePrompt ?? undefined
+      );
+      const reviewArgv = [...reviewBaseArgv, "--plugin-dir", reviewShellPlugin];
       if (!reviewArgv.includes("--append-system-prompt") || !reviewArgv.includes("--plugin-dir")) {
         results.push({
           name: "review argv carries the base plugin and base instructions",
@@ -1034,6 +1063,26 @@ async function main(): Promise<number> {
           hookRan: await Bun.file(join(reviewDir, REVIEW_HOOK_MARKER)).exists(),
         })
       );
+      // Failing-hook capture (2.1.348): production-named sandbox plugin
+      // whose hook sleeps past its 1s timeout, plus a silent clean control.
+      const hookPlugin = join(reviewDir, "hook-signal-plugin");
+      await mkdir(join(hookPlugin, "hooks"), { recursive: true });
+      await mkdir(join(hookPlugin, ".claude-plugin"), { recursive: true });
+      const manifest = JSON.stringify({ name: CLAUDE_REVIEW_SHELL_PLUGIN_NAME, description: "probe hook signal" });
+      await writeFile(join(hookPlugin, ".claude-plugin", "plugin.json"), manifest);
+      const writeHook = async (command: string, timeout: number) => {
+        const hooks = { hooks: { PreToolUse: [{ matcher: "Bash", hooks: [{ type: "command", command, timeout }] }] } };
+        await writeFile(join(hookPlugin, "hooks", "hooks.json"), JSON.stringify(hooks));
+      };
+      const hookArgv = [...reviewBaseArgv, "--plugin-dir", hookPlugin];
+      state.toolCall = { name: "Bash", input: { command: "echo probe-bash-ran" } };
+      await writeHook("sleep 5", 1);
+      const hookFailRun = await runClaudeArgv(hookArgv, origin, home, reviewWorkdir, tracing);
+      results.push(judgeReviewSandboxHookSignal(hookFailRun, "failure"));
+      await writeHook("true", 5);
+      const hookCleanRun = await runClaudeArgv(hookArgv, origin, home, reviewWorkdir, tracing);
+      state.toolCall = undefined;
+      results.push(judgeReviewSandboxHookSignal(hookCleanRun, "clean"));
     } finally {
       await rm(reviewDir, { recursive: true, force: true });
     }

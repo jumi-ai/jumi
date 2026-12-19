@@ -225,17 +225,26 @@ export function isPiRouteAllowed(name: string, allowlist: readonly string[]): bo
 }
 
 /**
- * Repository narrowing: the effective allowlist is the intersection. A repo
- * list may narrow permissions, never add models or accounts; `undefined`
- * keeps the deployment list.
+ * Repository narrowing: the effective allowlist is the intersection, keeping
+ * deployment order before any writer/reviewer routing. A repo list may narrow
+ * permissions, never add models or accounts; `undefined` keeps the deployment
+ * list, and unknown or legacy-only names grant no route.
  */
 export function narrowPiRoutesWithRepo(
   deploymentAllowlist: readonly string[],
   repoAllowed: readonly string[] | undefined
 ): string[] {
   if (repoAllowed === undefined) return [...deploymentAllowlist];
-  const deployed = new Set(deploymentAllowlist.map((name) => name.trim()).filter(Boolean));
-  return repoAllowed.map((name) => name.trim()).filter((name) => name && deployed.has(name));
+  const allowed = new Set(repoAllowed.map((name) => name.trim()).filter(Boolean));
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of deploymentAllowlist) {
+    const name = raw.trim();
+    if (!name || seen.has(name) || !allowed.has(name)) continue;
+    seen.add(name);
+    out.push(name);
+  }
+  return out;
 }
 
 function throwIfScopeRefused(route: PiResolvedRoute, scope: PiDataScope | undefined): void {
@@ -294,6 +303,17 @@ export interface PiUsage {
 
 export type PiAdapterKind = "ok" | "auth-expired" | "quota" | "cancelled" | "provider-failure" | "denied" | "policy";
 
+/** Typed quota subtype for confirmed credit exhaustion (jumi#1411); settlement unchanged. */
+export type PiQuotaReason = "credit-exhausted";
+
+export const PI_CREDIT_EXHAUSTED_REASON: PiQuotaReason = "credit-exhausted";
+
+/** One credit-exhaustion signal tied to the route that produced it. Names only, never provider content. */
+export interface PiCreditExhaustedObservation {
+  reason: PiQuotaReason;
+  route: string;
+}
+
 export interface PiAdapterResult {
   kind: PiAdapterKind;
   /** Absent means the provider reported no usage (missing), never zero. */
@@ -306,8 +326,8 @@ export interface PiAdapterResult {
   allowanceComplete?: boolean;
   /** True only for auth-expiry results. */
   authExpired?: boolean;
-  /** Quota class plus the reset the provider actually stated (never guessed). */
-  quota?: { resetting: boolean; resetAtMs?: number; retryAfterMs?: number };
+  /** Quota class plus the reset the provider actually stated (never guessed). `reason` is set only for confirmed credit exhaustion. */
+  quota?: { resetting: boolean; resetAtMs?: number; retryAfterMs?: number; reason?: PiQuotaReason };
   message?: string;
   /** Whether the caller may retry (quota with reset, transient 5xx/529). */
   retryable?: boolean;
@@ -400,7 +420,9 @@ export function piAdapterAuthExpired(message: string): PiAdapterResult {
 
 export function piAdapterQuota(
   message: string,
-  opts: { resetting: boolean; resetAtMs?: number; retryAfterMs?: number } = { resetting: false }
+  opts: { resetting: boolean; resetAtMs?: number; retryAfterMs?: number; reason?: PiQuotaReason } = {
+    resetting: false,
+  }
 ): PiAdapterResult {
   return {
     kind: "quota",
@@ -523,6 +545,28 @@ export function isPiRetryableProviderStatus(status: number | undefined): boolean
   return status === 408 || status === 409 || status === 429 || status >= 500;
 }
 
+/** Explicit balance evidence only (jumi#1411): documented Anthropic credit message (code.claude.com/docs/en/errors#credit-balance-is-too-low) + existing insufficient-balance forms. Generic billing, bare 402/429, `insufficient_quota`, usage-limit text, and reset/Retry-After alone never match. */
+const PI_CREDIT_EXHAUSTED_RE = /credit balance is too low|insufficient balance|insufficient account funds/i;
+
+/**
+ * Confirmed credit exhaustion from one finished turn, or `undefined`: only
+ * the final route-owned provider failure (last assistant `error`/`aborted`
+ * stop) counts. Healthy/intermediate text, locally thrown harness errors,
+ * caller cancellation/timer expiry, auth, entitlement, and policy never match.
+ */
+export function piCreditExhaustedReason(outcome: PiProviderOutcome | null | undefined): PiQuotaReason | undefined {
+  const errorMessage = outcome?.errorMessage ?? "";
+  if (!errorMessage) return undefined;
+  if (outcome?.abortedByCaller || outcome?.timedOutByTimer) return undefined;
+  if (outcome?.stopReason !== "error" && outcome?.stopReason !== "aborted") return undefined;
+  if (outcome?.status === 401) return undefined;
+  if (PI_CANCEL_RE.test(errorMessage)) return undefined;
+  if (PI_DENIED_RE.test(errorMessage)) return undefined;
+  if (PI_AUTH_RE.test(errorMessage)) return undefined;
+  if (isPolicyRefusalText(errorMessage)) return undefined;
+  return PI_CREDIT_EXHAUSTED_RE.test(errorMessage) ? PI_CREDIT_EXHAUSTED_REASON : undefined;
+}
+
 /**
  * Classify one finished Pi turn from the provider outcome only, never from
  * Jumi's reason strings:
@@ -530,6 +574,9 @@ export function isPiRetryableProviderStatus(status: number | undefined): boolean
  *   `Server requested Ns retry delay` overflow at quota scale, Ns >= 1h) →
  *   `quota` (role hold, unchanged). Reset from a stated reset
  *   or `Retry-After`; else the caller falls back to `QUOTA_WAIT_DEFAULT_MS`.
+ *   Confirmed credit exhaustion (`piCreditExhaustedReason`) rides on that
+ *   same quota outcome as `quota.reason: "credit-exhausted"`; settlement is
+ *   unchanged.
  * - Auth expiry → `auth-expired` (unchanged handling).
  * - Entitlement → `denied` (never quota).
  * - HTTP 200–299 with assistant `error`/`aborted` and absent/blank/`stream
@@ -555,13 +602,15 @@ export function classifyPiProviderOutcome(
   if (PI_DENIED_RE.test(errorMessage)) return { ...piAdapterDenied(errorMessage.slice(0, 500)), ...telemetry };
   if (PI_AUTH_RE.test(errorMessage)) return { ...piAdapterAuthExpired(errorMessage.slice(0, 500)), ...telemetry };
   if (isPolicyRefusalText(errorMessage)) return { ...piAdapterPolicy(errorMessage.slice(0, 500)), ...telemetry };
-  if (PI_QUOTA_RE.test(errorMessage)) {
+  const creditReason = piCreditExhaustedReason(outcome);
+  if (PI_QUOTA_RE.test(errorMessage) || creditReason !== undefined) {
     const delaySeconds = piQuotaDelaySeconds(errorMessage);
     const headerRetryAfterMs = parsePiProviderRetryAfterMs(outcome?.headers, nowMs);
     const retryAfterMs = delaySeconds !== undefined ? delaySeconds * 1000 : headerRetryAfterMs;
     return {
       ...piAdapterQuota(errorMessage.slice(0, 500), {
         resetting: false,
+        ...(creditReason !== undefined ? { reason: creditReason } : {}),
         ...(retryAfterMs !== undefined ? { retryAfterMs, resetAtMs: nowMs + retryAfterMs } : {}),
       }),
       ...(status !== undefined ? { providerStatus: status } : {}),

@@ -74,6 +74,8 @@ describe("adapter capabilities conformance", () => {
     // Gitea leaves them absent so callers fall back to the shared parser.
     expect(typeof github.listClosingIssues).toBe("function");
     expect(gitea.listClosingIssues).toBeUndefined();
+    expect(typeof github.listClosingIssuesForPulls).toBe("function");
+    expect(gitea.listClosingIssuesForPulls).toBeUndefined();
     expect(typeof github.getAppPermissions).toBe("function");
     expect(gitea.getAppPermissions).toBeUndefined();
     // The table still routes markers and schedules per kind.

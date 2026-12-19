@@ -12,8 +12,14 @@
 import { join } from "node:path";
 import { EngineFailedError } from "./engine.ts";
 import { preparePiVerifyChild } from "./pi_build_env.ts";
+import { piCreditReasonOf } from "./pi_credit.ts";
 import { piSessionToAdapterResult } from "./pi_jobs.ts";
-import { classifyPiProviderOutcome, type PiAdapterResult, type PiProviderOutcome } from "./pi_profiles.ts";
+import {
+  classifyPiProviderOutcome,
+  type PiAdapterResult,
+  type PiCreditExhaustedObservation,
+  type PiProviderOutcome,
+} from "./pi_profiles.ts";
 import { piTelemetryFieldsForOutcome } from "./pi_telemetry.ts";
 import type { PiWorkerIntent } from "./pi_worker.ts";
 import { startPiWorkerSession } from "./pi_worker_session.ts";
@@ -87,6 +93,14 @@ export interface PiWorkerVerifyOutcome {
   adapterResult: PiAdapterResult;
   verifyNote?: string;
   quotaSkip?: { status: "skipped"; reason: string };
+  /**
+   * Confirmed credit exhaustion from a verify-resume turn's final provider
+   * failure (jumi#1411), tied to this session's route. Present only
+   * alongside the quota-skip settlement below; never derived from thrown
+   * error text (the `runVerifyToPush` quota-throw conversion stays
+   * untyped). Absent for every other resume ending.
+   */
+  creditExhausted?: PiCreditExhaustedObservation;
 }
 
 /**
@@ -223,6 +237,7 @@ export async function invokePiWorkerWithVerify(opts: {
     // including a repair that reports quota. With zero resumes this is the
     // first turn, preserving the existing single-turn accounting.
     let latestProvider: PiProviderOutcome = first.provider;
+    let creditExhausted: PiCreditExhaustedObservation | undefined;
     const verified = await runVerifyToPush({
       workdir: opts.workdir,
       verify: opts.activeVerify!,
@@ -248,6 +263,10 @@ export async function invokePiWorkerWithVerify(opts: {
         if (resumed.timedOut) throw new EngineFailedError("pi worker resume timed out", false);
         const classified = classifyPiProviderOutcome(resumed.provider, Date.now());
         if ((classified as { kind: string }).kind === "quota") {
+          const creditReason = piCreditReasonOf(classified);
+          if (creditReason) {
+            creditExhausted = { reason: creditReason, route: opts.routeName };
+          }
           const reason = (classified as { message?: string }).message ?? resumed.provider.errorMessage ?? "quota";
           return { status: "skipped" as const, reason: String(reason).slice(0, 500) };
         }
@@ -280,6 +299,7 @@ export async function invokePiWorkerWithVerify(opts: {
         },
         verifyNote: verified.note,
         quotaSkip: verified.quotaSkip,
+        ...(creditExhausted ? { creditExhausted } : {}),
       };
     }
     opts.log(`verify ${verified.status}: ${verified.note}`);

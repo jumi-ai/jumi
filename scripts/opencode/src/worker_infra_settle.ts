@@ -35,6 +35,51 @@ export interface WorkerInfraSettleOpts {
   skipLatches?: SkipLatchStore;
 }
 
+/**
+ * Worker cancellation cleanup for a row whose cancellation is already
+ * durably settled: post `stopped` (and clear the checkpoint/claim) and
+ * resolve a pending follow-up hold. Leased rows are only flagged by the
+ * router, so the settling job owns this cleanup; every worker cancel path
+ * that settles a cancellation must run it.
+ */
+export async function runWorkerCancelCleanup(opts: {
+  api: IssueApi;
+  store: ReviewJobStore;
+  config: { botUsername: string; home: string };
+  row: ReviewJobRecord;
+  logger: (message: string) => void;
+}): Promise<void> {
+  const { api, store, config, row: current, logger } = opts;
+  if (current.issueNumber != null) {
+    try {
+      await cancelIssueWork({
+        api,
+        owner: current.owner,
+        repo: current.repo,
+        issueNumber: current.issueNumber,
+        botUsername: config.botUsername,
+        home: config.home,
+        killPid: () => undefined,
+      });
+    } catch (cancelErr) {
+      logger(`cancel cleanup failed ${current.jobKey}: ${errorMessage(cancelErr)}`);
+    }
+  }
+  if (current.kind === "follow-up" && current.issueNumber != null) {
+    await resolveWorkerHeld(
+      api,
+      store,
+      current.owner,
+      current.repo,
+      current.issueNumber,
+      current.headSha,
+      "skipped",
+      "job cancelled",
+      current.prNumber
+    );
+  }
+}
+
 async function settleCancelledWorker(
   opts: WorkerInfraSettleOpts,
   current: ReviewJobRecord,
@@ -52,34 +97,7 @@ async function settleCancelledWorker(
     }
   }
   if (settled) {
-    if (current.issueNumber != null) {
-      try {
-        await cancelIssueWork({
-          api,
-          owner: current.owner,
-          repo: current.repo,
-          issueNumber: current.issueNumber,
-          botUsername: config.botUsername,
-          home: config.home,
-          killPid: () => undefined,
-        });
-      } catch (cancelErr) {
-        logger(`cancel cleanup failed ${current.jobKey}: ${errorMessage(cancelErr)}`);
-      }
-    }
-    if (current.kind === "follow-up" && current.issueNumber != null) {
-      await resolveWorkerHeld(
-        api,
-        store,
-        current.owner,
-        current.repo,
-        current.issueNumber,
-        current.headSha,
-        "skipped",
-        "job cancelled",
-        current.prNumber
-      );
-    }
+    await runWorkerCancelCleanup({ api, store, config, row: current, logger });
     logger(`${current.jobKey} cancelled`);
   }
   await abandonWorkerProvenance(store, current.id, settings.provenanceReason ?? "job cancelled");
