@@ -474,6 +474,13 @@ export interface ReviewJobStore {
    * shutdown interrupted the consumed final attempt; fenced on the exact `spent` marker,
    * no state transition or reclaim event so the caller then runs one `shutdownRelease`. */
   restoreFinalRetryMarker(id: number, leasedBy: string, fromMarker: string, toMarker: string): Promise<boolean>;
+  /**
+   * Clear the exact fresh-Pi-PR-lookup retry marker on a still-leased,
+   * uncancelled row with no saved result, after a successful admission
+   * read resets the lookup ladder. Fenced on the exact marker; no state
+   * transition. Optional so partial store doubles in tests can omit it.
+   */
+  clearFreshPrLookupMarker?(id: number, leasedBy: string, fromMarker: string): Promise<boolean>;
   saveResult(id: number, leasedBy: string, result: PersistReviewResult): Promise<void>;
   markPublished(
     id: number,
@@ -1228,7 +1235,10 @@ function roleGateStatusFromMs(input: {
   };
 }
 
-const BACKOFF_ERROR_PREDICATE = `(error IS NULL OR error LIKE 'infra-retry:%' OR error LIKE 'quota-wait:%' OR error LIKE '${GITHUB_RATE_LIMIT_WAIT_PREFIX}%' OR error LIKE 'ci-lookup-retry:%' OR error LIKE 'ci-wait-pending:%' OR error LIKE 'ci-wait-absent:%' OR error LIKE 'strict-refresh-wait:%' OR error LIKE 'conflict-wait:%' OR error LIKE 'conflict-lookup-retry:%' OR error LIKE '${PI_CONFLICT_BASE_MOVED_PREFIX}%' OR error LIKE 'pi-final-retry:%')`;
+/** Fresh Pi PR-admission lookup retry marker prefix (owned here; `pi_fresh_pr_admission.ts` imports it). */
+export const PI_FRESH_PR_LOOKUP_PREFIX = "pi-fresh-pr-lookup:";
+
+const BACKOFF_ERROR_PREDICATE = `(error IS NULL OR error LIKE 'infra-retry:%' OR error LIKE 'quota-wait:%' OR error LIKE '${GITHUB_RATE_LIMIT_WAIT_PREFIX}%' OR error LIKE 'ci-lookup-retry:%' OR error LIKE 'ci-wait-pending:%' OR error LIKE 'ci-wait-absent:%' OR error LIKE 'strict-refresh-wait:%' OR error LIKE 'conflict-wait:%' OR error LIKE 'conflict-lookup-retry:%' OR error LIKE '${PI_CONFLICT_BASE_MOVED_PREFIX}%' OR error LIKE 'pi-final-retry:%' OR error LIKE '${PI_FRESH_PR_LOOKUP_PREFIX}%')`;
 
 function isPiConflictBaseMovedBackoffMarker(error: string | null | undefined): boolean {
   return typeof error === "string" && error.startsWith(PI_CONFLICT_BASE_MOVED_PREFIX);
@@ -1236,6 +1246,10 @@ function isPiConflictBaseMovedBackoffMarker(error: string | null | undefined): b
 
 function isPiFinalRetryBackoffMarker(error: string | null | undefined): boolean {
   return typeof error === "string" && error.startsWith("pi-final-retry:");
+}
+
+function isPiFreshPrLookupBackoffMarker(error: string | null | undefined): boolean {
+  return typeof error === "string" && error.startsWith(PI_FRESH_PR_LOOKUP_PREFIX);
 }
 
 function isBackoffMarker(error: string | null | undefined): boolean {
@@ -1249,7 +1263,8 @@ function isBackoffMarker(error: string | null | undefined): boolean {
     isConflictWaitMarker(error) ||
     isConflictLookupRetryMarker(error) ||
     isPiConflictBaseMovedBackoffMarker(error) ||
-    isPiFinalRetryBackoffMarker(error)
+    isPiFinalRetryBackoffMarker(error) ||
+    isPiFreshPrLookupBackoffMarker(error)
   );
 }
 
@@ -2374,6 +2389,19 @@ export class MemoryReviewJobStore implements ReviewJobStore {
     });
   }
 
+  clearFreshPrLookupMarker(id: number, leasedBy: string, fromMarker: string): Promise<boolean> {
+    return this.locked(() => {
+      const row = this.rows.find((item) => item.id === id);
+      if (row?.state !== "leased" || row.leasedBy !== leasedBy) return false;
+      if (row.cancelRequested) return false;
+      if (hasPersistedResult(row)) return false;
+      if (row.error !== fromMarker) return false;
+      row.error = null;
+      row.updatedAt = Date.now();
+      return true;
+    });
+  }
+
   saveResult(id: number, leasedBy: string, result: PersistReviewResult): Promise<void> {
     return this.locked(() => {
       const row = this.rows.find((item) => item.id === id);
@@ -2574,7 +2602,7 @@ export class MemoryReviewJobStore implements ReviewJobStore {
         }
         row.attempt += 1;
         row.updatedAt = ts;
-        if (isInfraRetryMarker(row.error)) row.error = null;
+        if (isInfraRetryMarker(row.error) || isPiFreshPrLookupBackoffMarker(row.error)) row.error = null;
         if (row.attempt >= maxAttempts) {
           const reason = maxAttemptsReasonFor(rowKind(row));
           const lostKind = rowKind(row);
@@ -5783,6 +5811,22 @@ export class PgReviewJobStore implements ReviewJobStore {
     return rows.length > 0;
   }
 
+  async clearFreshPrLookupMarker(id: number, leasedBy: string, fromMarker: string): Promise<boolean> {
+    const rows = asRows<{ id: unknown }>(
+      await this.sql.unsafe(
+        `UPDATE review_jobs
+         SET error = NULL, updated_at = NOW()
+         WHERE id = $1 AND leased_by = $2 AND state = 'leased'
+           AND cancel_requested = FALSE
+           AND result_markdown IS NULL AND result_reason IS NULL
+           AND error = $3
+         RETURNING id`,
+        [id, leasedBy, fromMarker]
+      )
+    );
+    return rows.length > 0;
+  }
+
   async saveResult(id: number, leasedBy: string, result: PersistReviewResult): Promise<void> {
     const modeRaw = (result as { harnessMode?: unknown }).harnessMode;
     // Additive stamp: `pi` persists, legacy (or absent) clears to NULL so old
@@ -6137,7 +6181,7 @@ export class PgReviewJobStore implements ReviewJobStore {
                  leased_by = NULL,
                  leased_until = NULL,
                  leased_started_at = NULL,
-                 error = CASE WHEN error LIKE 'infra-retry:%' THEN NULL ELSE error END,
+                 error = CASE WHEN error LIKE 'infra-retry:%' OR error LIKE '${PI_FRESH_PR_LOOKUP_PREFIX}%' THEN NULL ELSE error END,
                  updated_at = NOW()
              WHERE id = $1 AND state = 'leased' AND cancel_requested = FALSE
              RETURNING *`,

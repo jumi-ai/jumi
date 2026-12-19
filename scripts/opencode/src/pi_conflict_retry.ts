@@ -15,21 +15,23 @@
  */
 
 import type { PiAttemptStamp } from "./pi_attempt.ts";
+import {
+  BoundedPiRetryError,
+  boundedPiRetryConfig,
+  decideBoundedRetry,
+  isBoundedRetryMarker,
+  parseBoundedRetryMarker,
+} from "./pi_bounded_retry.ts";
 
 export const PI_CONFLICT_BASE_MOVED_PREFIX = "pi-conflict-base-moved:";
 
-/** Bounded ladder: a handful of fast retries, well inside a single shift. */
-export const PI_CONFLICT_BASE_MOVED_MAX_ATTEMPTS = 5;
-const PI_CONFLICT_BASE_MOVED_BUDGET_MS = 30 * 60 * 1000;
-const PI_CONFLICT_BASE_MOVED_BACKOFF_MS = [5_000, 15_000, 30_000, 60_000, 120_000] as const;
+const PI_CONFLICT_BASE_MOVED_LADDER = boundedPiRetryConfig(PI_CONFLICT_BASE_MOVED_PREFIX);
 
-function baseMovedBackoffMs(count: number): number {
-  const index = Math.min(Math.max(count, 1), PI_CONFLICT_BASE_MOVED_BACKOFF_MS.length) - 1;
-  return PI_CONFLICT_BASE_MOVED_BACKOFF_MS[index] ?? 60_000;
-}
+/** Bounded ladder: a handful of fast retries, well inside a single shift. */
+export const PI_CONFLICT_BASE_MOVED_MAX_ATTEMPTS = PI_CONFLICT_BASE_MOVED_LADDER.maxAttempts;
 
 export function isPiConflictBaseMovedMarker(error: string | null | undefined): boolean {
-  return typeof error === "string" && error.startsWith(PI_CONFLICT_BASE_MOVED_PREFIX);
+  return isBoundedRetryMarker(error, PI_CONFLICT_BASE_MOVED_PREFIX);
 }
 
 interface PiConflictBaseMovedMarker {
@@ -39,20 +41,11 @@ interface PiConflictBaseMovedMarker {
 }
 
 function parsePiConflictBaseMovedMarker(error: string | null | undefined): PiConflictBaseMovedMarker | undefined {
-  if (!isPiConflictBaseMovedMarker(error) || !error) return undefined;
-  const rest = error.slice(PI_CONFLICT_BASE_MOVED_PREFIX.length);
-  const parts = rest.split(":");
-  const count = Number(parts[0]);
-  const firstHitAt = Number(parts[1]);
-  if (!Number.isFinite(count) || count < 1 || !Number.isFinite(firstHitAt)) return undefined;
-  const latestBaseSha = parts[2]?.trim() ? parts[2]!.trim() : undefined;
-  return latestBaseSha ? { count, firstHitAt, latestBaseSha } : { count, firstHitAt };
-}
-
-function encodePiConflictBaseMovedMarker(count: number, firstHitAt: number, latestBaseSha?: string): string {
-  const base = `${PI_CONFLICT_BASE_MOVED_PREFIX}${count}:${firstHitAt}`;
-  const suffix = latestBaseSha?.trim() ? `:${latestBaseSha.trim().slice(0, 40)}` : "";
-  return `${base}${suffix}`;
+  const parsed = parseBoundedRetryMarker(error, PI_CONFLICT_BASE_MOVED_PREFIX);
+  if (!parsed) return undefined;
+  return parsed.suffix
+    ? { count: parsed.count, firstHitAt: parsed.firstHitAt, latestBaseSha: parsed.suffix }
+    : { count: parsed.count, firstHitAt: parsed.firstHitAt };
 }
 
 /** Distinct stale-attempt reason. Always starts with the same prefix so the board can filter it. */
@@ -98,25 +91,24 @@ export function decidePiConflictBaseMovedRetry(
   latestBaseSha?: string
 ): PiConflictBaseMovedDecision {
   const prev = parsePiConflictBaseMovedMarker(prevError);
-  const count = (prev?.count ?? 0) + 1;
-  const firstHitAt = prev?.firstHitAt ?? nowMs;
   const latest = latestBaseSha?.trim() ? latestBaseSha.trim().slice(0, 40) : prev?.latestBaseSha;
-  if (count >= PI_CONFLICT_BASE_MOVED_MAX_ATTEMPTS || nowMs - firstHitAt >= PI_CONFLICT_BASE_MOVED_BUDGET_MS) {
+  const decision = decideBoundedRetry(PI_CONFLICT_BASE_MOVED_LADDER, prevError, nowMs, latest);
+  if (decision.action === "exhaust") {
     return {
       action: "exhaust",
       reason: piConflictBaseMovedExhaustedReason({
         defaultBranch: "base",
-        attempts: count,
+        attempts: decision.count,
         ...(latest ? { latestBaseSha: latest } : {}),
       }),
     };
   }
   return {
     action: "requeue",
-    count,
-    firstHitAt,
-    backoffMs: baseMovedBackoffMs(count),
-    marker: encodePiConflictBaseMovedMarker(count, firstHitAt, latest),
+    count: decision.count,
+    firstHitAt: decision.firstHitAt,
+    backoffMs: decision.backoffMs,
+    marker: decision.marker,
     ...(latest ? { latestBaseSha: latest } : {}),
   };
 }
@@ -128,11 +120,7 @@ export function decidePiConflictBaseMovedRetry(
  * retry is not blocked; the marker carries the attempt stamp and the newest
  * observed base. Never a role hold.
  */
-export class PiConflictBaseMovedError extends Error {
-  readonly backoffMs: number;
-  readonly marker: string;
-  readonly count: number;
-  readonly firstHitAt: number;
+export class PiConflictBaseMovedError extends BoundedPiRetryError {
   readonly latestBaseSha?: string;
   readonly pinnedBaseSha?: string;
   readonly piAttempt?: PiAttemptStamp;
@@ -142,12 +130,7 @@ export class PiConflictBaseMovedError extends Error {
     decision: Extract<PiConflictBaseMovedDecision, { action: "requeue" }>,
     opts?: { latestBaseSha?: string; pinnedBaseSha?: string; piAttempt?: PiAttemptStamp }
   ) {
-    super(message);
-    this.name = "PiConflictBaseMovedError";
-    this.backoffMs = decision.backoffMs;
-    this.marker = decision.marker;
-    this.count = decision.count;
-    this.firstHitAt = decision.firstHitAt;
+    super("PiConflictBaseMovedError", message, decision);
     if (opts?.latestBaseSha) this.latestBaseSha = opts.latestBaseSha;
     if (opts?.pinnedBaseSha) this.pinnedBaseSha = opts.pinnedBaseSha;
     if (opts?.piAttempt) this.piAttempt = opts.piAttempt;
