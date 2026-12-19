@@ -1,0 +1,693 @@
+import { describe, expect, test } from "bun:test";
+import { makeIssueApi } from "../src/forge_fake.ts";
+import { attachGithubRateLimitInfo } from "../src/github_rate_limit.ts";
+import {
+  admitFreshGithubPiIssueJob,
+  decidePiFreshPrLookupRetry,
+  isPiFreshPrLookupError,
+  PI_FRESH_PR_LOOKUP_MAX_ATTEMPTS,
+  PI_FRESH_PR_LOOKUP_PREFIX,
+  PiFreshPrLookupError,
+  runFreshGithubPiPrAdmission,
+} from "../src/pi_fresh_pr_admission.ts";
+import type { PiJobSeams } from "../src/pi_jobs.ts";
+import { PI_GO_MODEL_ID, PI_GO_PROVIDER_ID } from "../src/pi_opencode_go.ts";
+import type { PiProfileCatalog } from "../src/pi_profiles.ts";
+import type { IssueApi, Pull } from "../src/ports.ts";
+import { MemoryReviewJobStore } from "../src/review_jobs.ts";
+import { processWorkerTick, reclaimExpiredWorkerJobs } from "../src/worker.ts";
+import { makeIssueJob, makeWorkerConfig } from "./fixtures.ts";
+import { withTempDirs } from "./harness/temp.ts";
+
+const OWNER = "kirmanak";
+const REPO = "demo";
+const ISSUE = 1382;
+const BOT = "jumi";
+const LIVE_SHA = "liveheadsha1397";
+
+function pull(overrides: Partial<Pull> = {}): Pull {
+  return {
+    number: 1397,
+    title: "Fix the thing",
+    body: `Fixes #${ISSUE}`,
+    state: "open",
+    html_url: `https://github.example/${OWNER}/${REPO}/pull/1397`,
+    user: { login: "maintainer" },
+    head: {
+      ref: `jumi/issue-${ISSUE}-fix-the-thing`,
+      sha: LIVE_SHA,
+      repo: { full_name: `${OWNER}/${REPO}` },
+    },
+    base: { ref: "main", sha: "basesha" },
+    merged: false,
+    draft: false,
+    created_at: "2026-05-23T00:00:00Z",
+    updated_at: "2026-05-23T00:00:00Z",
+    ...overrides,
+  };
+}
+
+function gateApi(pulls: Pull[], listClosingIssues?: (o: string, r: string, n: number) => Promise<number[]>) {
+  let listCalls = 0;
+  const api = {
+    listOpenPulls: async () => {
+      listCalls++;
+      return pulls;
+    },
+    ...(listClosingIssues ? { listClosingIssues } : {}),
+  };
+  return { api, listCalls: () => listCalls };
+}
+
+function gateArgs(pulls: Pull[], extra: Record<string, unknown> = {}) {
+  const { api, listCalls } = gateApi(pulls, extra.listClosingIssues as never);
+  return {
+    args: {
+      owner: OWNER,
+      repo: REPO,
+      issueNumber: ISSUE,
+      botUsername: BOT,
+      api,
+      nowMs: () => 1_700_000_000_000,
+      ...extra,
+    },
+    listCalls,
+  };
+}
+
+describe("fresh GitHub Pi PR admission matching", () => {
+  test("canonical-branch manual closer suppresses with the live PR and head", async () => {
+    const { args } = gateArgs([pull()]);
+    const result = await runFreshGithubPiPrAdmission(args as never);
+    expect(result.admitted).toBe(false);
+    if (!result.admitted) {
+      expect(result.prNumber).toBe(1397);
+      expect(result.headSha).toBe(LIVE_SHA);
+      expect(result.reason).toContain("#1397");
+      expect(result.reason).toContain(`${OWNER}/${REPO}#${ISSUE}`);
+      expect(result.reason).toContain(LIVE_SHA);
+    }
+  });
+
+  test("configured prefix and canonical fallback both identify a working PR", async () => {
+    const custom = gateArgs(
+      [
+        pull({
+          head: { ref: `custom/issue-${ISSUE}-x`, sha: LIVE_SHA, repo: { full_name: `${OWNER}/${REPO}` } },
+          body: `Refs #${ISSUE}`,
+        }),
+      ],
+      { branchPrefix: "custom" }
+    );
+    expect((await runFreshGithubPiPrAdmission(custom.args as never)).admitted).toBe(false);
+
+    const fallback = gateArgs([pull()], { branchPrefix: "custom" });
+    expect((await runFreshGithubPiPrAdmission(fallback.args as never)).admitted).toBe(false);
+  });
+
+  test("branch issue takes precedence over a non-closing reference to another issue", async () => {
+    const pr = pull({ body: "Refs #999" });
+    const own = gateArgs([pr]);
+    expect((await runFreshGithubPiPrAdmission(own.args as never)).admitted).toBe(false);
+    const other = gateArgs([pr]);
+    const result = await runFreshGithubPiPrAdmission({ ...other.args, issueNumber: 999 } as never);
+    expect(result.admitted).toBe(true);
+  });
+
+  test("eligible bot Refs suppresses; foreign Refs does not", async () => {
+    const botRefs = gateArgs([
+      pull({
+        user: { login: BOT },
+        head: { ref: "feature-x", sha: LIVE_SHA, repo: { full_name: `${OWNER}/${REPO}` } },
+        body: `Refs #${ISSUE}`,
+      }),
+    ]);
+    expect((await runFreshGithubPiPrAdmission(botRefs.args as never)).admitted).toBe(false);
+
+    const foreignRefs = gateArgs([
+      pull({
+        head: { ref: "feature-x", sha: LIVE_SHA, repo: { full_name: `${OWNER}/${REPO}` } },
+        body: `Refs #${ISSUE}`,
+      }),
+    ]);
+    expect((await runFreshGithubPiPrAdmission(foreignRefs.args as never)).admitted).toBe(true);
+  });
+
+  test("draft Jumi Refs admits, but a draft's visible closing text suppresses", async () => {
+    const noClosing = async () => [] as number[];
+    const draftRefs = gateArgs([pull({ draft: true, body: `Refs #${ISSUE}` })], { listClosingIssues: noClosing });
+    expect((await runFreshGithubPiPrAdmission(draftRefs.args as never)).admitted).toBe(true);
+
+    const draftCloser = gateArgs([pull({ draft: true })], { listClosingIssues: noClosing });
+    expect((await runFreshGithubPiPrAdmission(draftCloser.args as never)).admitted).toBe(false);
+  });
+
+  test("fork branch name alone admits; verified forge closing relationship suppresses", async () => {
+    const fork = pull({
+      user: { login: "contributor" },
+      head: { ref: `jumi/issue-${ISSUE}-fix`, sha: LIVE_SHA, repo: { full_name: "contributor/demo" } },
+      body: "work in progress",
+    });
+    const bare = gateArgs([fork], { listClosingIssues: async () => [] });
+    expect((await runFreshGithubPiPrAdmission(bare.args as never)).admitted).toBe(true);
+
+    const seen: Array<[string, string, number]> = [];
+    const verified = gateArgs([fork], {
+      listClosingIssues: async (o: string, r: string, n: number) => {
+        seen.push([o, r, n]);
+        return [ISSUE];
+      },
+    });
+    expect((await runFreshGithubPiPrAdmission(verified.args as never)).admitted).toBe(false);
+    expect(seen).toEqual([[OWNER, REPO, 1397]]);
+  });
+
+  test("quoted, code, bare mention, and similar-title lookalikes admit", async () => {
+    for (const body of [`> Fixes #${ISSUE}`, "```\nFixes #" + ISSUE + "\n```", `mention #${ISSUE}`, ""]) {
+      // Non-Jumi feature branch: only the (blanked) text could identify
+      // the issue, and a canonical branch would legitimately match.
+      const { args } = gateArgs([
+        pull({
+          body,
+          title: "Fix the thing part two",
+          head: { ref: "feature-x", sha: LIVE_SHA, repo: { full_name: `${OWNER}/${REPO}` } },
+        }),
+      ]);
+      expect((await runFreshGithubPiPrAdmission(args as never)).admitted).toBe(true);
+    }
+  });
+
+  test("WIP Jumi branch work admits when nothing positively closes", async () => {
+    const { args } = gateArgs([pull({ title: `WIP: fix`, body: `Refs #${ISSUE}` })], {
+      listClosingIssues: async () => [],
+    });
+    expect((await runFreshGithubPiPrAdmission(args as never)).admitted).toBe(true);
+  });
+
+  test("stale closed hint cannot rule out a different live closer; moved head uses the live SHA", async () => {
+    const closedHint = pull({
+      number: 1390,
+      state: "closed",
+      head: { ref: `jumi/issue-${ISSUE}-old`, sha: "oldsha", repo: { full_name: `${OWNER}/${REPO}` } },
+    });
+    const { args } = gateArgs([closedHint, pull()], { hintPrNumber: 1390 });
+    const result = await runFreshGithubPiPrAdmission(args as never);
+    expect(result.admitted).toBe(false);
+    if (!result.admitted) expect(result.prNumber).toBe(1397);
+
+    const moved = gateArgs([pull()], { hintPrNumber: 1397 });
+    const movedResult = await runFreshGithubPiPrAdmission(moved.args as never);
+    expect(movedResult.admitted).toBe(false);
+    if (!movedResult.admitted) expect(movedResult.reason).toContain(LIVE_SHA);
+  });
+
+  test("complete empty and unrelated reads admit ordinary implementation", async () => {
+    expect((await runFreshGithubPiPrAdmission(gateArgs([]).args as never)).admitted).toBe(true);
+    const unrelated = gateArgs([
+      pull({ body: "Fixes #999", head: { ref: "feature", sha: LIVE_SHA, repo: { full_name: `${OWNER}/${REPO}` } } }),
+    ]);
+    expect((await runFreshGithubPiPrAdmission(unrelated.args as never)).admitted).toBe(true);
+  });
+});
+
+describe("fresh GitHub Pi PR admission unknown decisions", () => {
+  test("bounded ladder counts, backs off, and exhausts on the marker", () => {
+    const now = 1_700_000_000_000;
+    const first = decidePiFreshPrLookupRetry(null, now);
+    expect(first.action).toBe("requeue");
+    if (first.action === "requeue") {
+      expect(first.count).toBe(1);
+      expect(first.backoffMs).toBe(5_000);
+      expect(first.marker).toBe(`${PI_FRESH_PR_LOOKUP_PREFIX}1:${now}`);
+    }
+    const prev = `${PI_FRESH_PR_LOOKUP_PREFIX}${PI_FRESH_PR_LOOKUP_MAX_ATTEMPTS - 1}:${now}`;
+    expect(decidePiFreshPrLookupRetry(prev, now).action).toBe("exhaust");
+  });
+
+  test("missing decisive fields leave the decision unknown", async () => {
+    const missingSha = gateArgs([
+      pull({ head: { ref: `jumi/issue-${ISSUE}-x`, sha: "", repo: { full_name: `${OWNER}/${REPO}` } } }),
+    ]);
+    await expect(runFreshGithubPiPrAdmission(missingSha.args as never)).rejects.toThrowError(PiFreshPrLookupError);
+  });
+
+  test("returned failure and partial pagination throw the retryable lookup error", async () => {
+    const failing = {
+      owner: OWNER,
+      repo: REPO,
+      issueNumber: ISSUE,
+      botUsername: BOT,
+      api: {
+        listOpenPulls: async () => {
+          throw new Error("open pulls list is incomplete: fetched 50 of 120");
+        },
+      },
+      nowMs: () => 1_700_000_000_000,
+    };
+    let caught: unknown;
+    try {
+      await runFreshGithubPiPrAdmission(failing as never);
+    } catch (err) {
+      caught = err;
+    }
+    expect(isPiFreshPrLookupError(caught)).toBe(true);
+    if (isPiFreshPrLookupError(caught)) expect(caught.marker).toContain(`${PI_FRESH_PR_LOOKUP_PREFIX}1:`);
+  });
+
+  test("truncated scan without a match is unknown", async () => {
+    const many = Array.from({ length: 1001 }, (_, i) =>
+      pull({
+        number: 2000 + i,
+        body: "unrelated work",
+        title: `PR ${i}`,
+        user: { login: "maintainer" },
+        head: { ref: `feature-${i}`, sha: `sha${i}`, repo: { full_name: `${OWNER}/${REPO}` } },
+      })
+    );
+    const { args } = gateArgs(many);
+    await expect(runFreshGithubPiPrAdmission(args as never)).rejects.toThrowError(PiFreshPrLookupError);
+  });
+
+  test("exhaustion saves a distinguishable lookup reason and throws it plainly", async () => {
+    const saved: string[] = [];
+    const now = 1_700_000_000_000;
+    const args = {
+      owner: OWNER,
+      repo: REPO,
+      issueNumber: ISSUE,
+      botUsername: BOT,
+      api: {
+        listOpenPulls: async () => {
+          throw new Error("GitHub API boom → 500: upstream unavailable");
+        },
+      },
+      nowMs: () => now,
+      prevError: `${PI_FRESH_PR_LOOKUP_PREFIX}${PI_FRESH_PR_LOOKUP_MAX_ATTEMPTS - 1}:${now}`,
+      saveLookupFailure: async (reason: string) => {
+        saved.push(reason);
+      },
+    };
+    let caught: unknown;
+    try {
+      await runFreshGithubPiPrAdmission(args as never);
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(Error);
+    expect(isPiFreshPrLookupError(caught)).toBe(false);
+    expect(saved).toHaveLength(1);
+    expect(saved[0]).toContain(`failed to look up open PRs for ${OWNER}/${REPO}#${ISSUE}`);
+    expect(saved[0]).toContain(`after ${PI_FRESH_PR_LOOKUP_MAX_ATTEMPTS} attempts`);
+    expect((caught as Error).message).toBe(saved[0]);
+  });
+
+  test("rate limits and aborts pass through unwrapped", async () => {
+    const rateLimited = attachGithubRateLimitInfo(new Error("GitHub API rate limit exceeded"), {
+      status: 429,
+      isRateLimit: true,
+    });
+    const rateArgs = {
+      owner: OWNER,
+      repo: REPO,
+      issueNumber: ISSUE,
+      botUsername: BOT,
+      api: {
+        listOpenPulls: async () => {
+          throw rateLimited;
+        },
+      },
+      nowMs: () => 1_700_000_000_000,
+    };
+    await expect(runFreshGithubPiPrAdmission(rateArgs as never)).rejects.toBe(rateLimited);
+
+    const controller = new AbortController();
+    controller.abort();
+    const abortError = new Error("aborted by test");
+    const abortArgs = {
+      ...rateArgs,
+      abortSignal: controller.signal,
+      api: {
+        listOpenPulls: async () => {
+          throw abortError;
+        },
+      },
+    };
+    await expect(runFreshGithubPiPrAdmission(abortArgs as never)).rejects.toBe(abortError);
+  });
+
+  test("failed forge closing lookup for a fork is unknown, not an admission", async () => {
+    const fork = pull({
+      user: { login: "contributor" },
+      head: { ref: "feature", sha: LIVE_SHA, repo: { full_name: "contributor/demo" } },
+      body: "no keyword here",
+    });
+    const { args } = gateArgs([fork], {
+      listClosingIssues: async () => {
+        throw new Error("GraphQL unavailable");
+      },
+    });
+    await expect(runFreshGithubPiPrAdmission(args as never)).rejects.toThrowError(PiFreshPrLookupError);
+  });
+
+  test("recorded publication bypasses the fresh read entirely", async () => {
+    const persisted = gateArgs([pull()], { hasPersistedResult: true });
+    expect((await runFreshGithubPiPrAdmission(persisted.args as never)).admitted).toBe(true);
+    expect(persisted.listCalls()).toBe(0);
+
+    const intent = { status: "confirmed", prNumber: 1397, headSha: LIVE_SHA };
+    const confirmed = gateArgs([pull()], { provenanceIntent: async () => intent });
+    expect((await runFreshGithubPiPrAdmission(confirmed.args as never)).admitted).toBe(true);
+    expect(confirmed.listCalls()).toBe(0);
+
+    const pendingRecorded = gateArgs([pull()], {
+      provenanceIntent: async () => ({ status: "pending", prNumber: 1397, headSha: "" }),
+    });
+    expect((await runFreshGithubPiPrAdmission(pendingRecorded.args as never)).admitted).toBe(true);
+    expect(pendingRecorded.listCalls()).toBe(0);
+  });
+
+  test("scope guard admits PR-bound, Gitea, legacy, and external-tracker jobs without a read", async () => {
+    let calls = 0;
+    const api = {
+      listOpenPulls: async () => {
+        calls++;
+        return [pull()];
+      },
+    };
+    const base = {
+      api,
+      store: {} as never,
+      row: {} as never,
+      leasedBy: "worker-1",
+      job: makeIssueJob({ owner: OWNER, repo: REPO, issueNumber: ISSUE }),
+      kind: "implement",
+      forge: "github",
+      isPi: true,
+      strictMergeOnly: false,
+      botUsername: BOT,
+    };
+    expect((await admitFreshGithubPiIssueJob({ ...base, kind: "follow-up" } as never)).admitted).toBe(true);
+    expect((await admitFreshGithubPiIssueJob({ ...base, forge: "gitea" } as never)).admitted).toBe(true);
+    expect((await admitFreshGithubPiIssueJob({ ...base, isPi: false } as never)).admitted).toBe(true);
+    expect(
+      (
+        await admitFreshGithubPiIssueJob({
+          ...base,
+          job: makeIssueJob({ owner: OWNER, repo: REPO, issueNumber: ISSUE, tracker: "linear", trackerId: "abc" }),
+        } as never)
+      ).admitted
+    ).toBe(true);
+    expect(calls).toBe(0);
+  });
+});
+
+function piCatalog(): PiProfileCatalog {
+  return {
+    "pi-go-spark": {
+      provider: PI_GO_PROVIDER_ID,
+      model: PI_GO_MODEL_ID,
+      effort: "high",
+      endpoint: "https://opencode.ai/zen/go/v1",
+      fundingPool: "go-pool",
+      payer: "go-subscription",
+      credentialRef: "env:EXAMPLE_GO_KEY",
+      scopes: ["public"],
+      sku: "contributor",
+    },
+  };
+}
+
+interface TickCounters {
+  checkout: number;
+  session: number;
+}
+
+function tickSeams(counters: TickCounters): PiJobSeams {
+  return {
+    prepareCheckout: async () => {
+      counters.checkout++;
+      throw new Error("checkout sentinel: fresh admission must stand aside first");
+    },
+    sessionDepsFor: async () => {
+      counters.session++;
+      throw new Error("session sentinel");
+    },
+  } as PiJobSeams;
+}
+
+async function tickFixture(
+  run: (ctx: {
+    store: MemoryReviewJobStore;
+    config: ReturnType<typeof makeWorkerConfig>;
+    api: ReturnType<typeof makeIssueApi>;
+    counters: TickCounters;
+    tick: (leasedBy: string, now?: () => number) => Promise<string>;
+  }) => Promise<void>,
+  apiOverrides: Record<string, unknown> | ((store: MemoryReviewJobStore) => Record<string, unknown>) = {}
+): Promise<void> {
+  await withTempDirs(["jumi-fresh-home-", "jumi-fresh-work-"], async (home, work) => {
+    const store = new MemoryReviewJobStore();
+    await store.enqueueIssue(
+      makeIssueJob({
+        owner: OWNER,
+        repo: REPO,
+        issueNumber: ISSUE,
+        title: "Fix the thing",
+        body: "Please implement this.",
+        defaultBranch: "main",
+        cloneUrl: `https://github.example/${OWNER}/${REPO}.git`,
+      })
+    );
+    const api = makeIssueApi({
+      getRepo: async () => ({
+        name: REPO,
+        full_name: `${OWNER}/${REPO}`,
+        html_url: `https://github.example/${OWNER}/${REPO}`,
+        clone_url: `https://github.example/${OWNER}/${REPO}.git`,
+        default_branch: "main",
+        owner: { login: OWNER },
+        private: false,
+      }),
+      listOpenPulls: async () => [pull()],
+      listClosingIssues: async () => [],
+      ...(typeof apiOverrides === "function" ? apiOverrides(store) : apiOverrides),
+    } as never);
+    const config = makeWorkerConfig({ workdir: work!, home: home!, harnessMode: "pi", forge: "github" });
+    const counters: TickCounters = { checkout: 0, session: 0 };
+    const tick = async (leasedBy: string, now?: () => number) =>
+      processWorkerTick(
+        store,
+        config,
+        api as unknown as IssueApi,
+        leasedBy,
+        {
+          piDeployment: { mode: "pi", catalog: piCatalog(), allowlist: ["pi-go-spark"] } as never,
+          piSeams: tickSeams(counters),
+          ...(now ? { now } : {}),
+        },
+        () => undefined
+      );
+    await run({ store, config, api, counters, tick });
+  });
+}
+
+describe("fresh GitHub Pi admission at the leased worker boundary", () => {
+  test("batch wake with no PR coordinates settles one skip with zero downstream effects", async () => {
+    await tickFixture(async ({ store, api, counters, tick }) => {
+      // Exhausted PR corrective round state and a maintainer hold sit next
+      // to the suppressed case; both must survive untouched, and no issue
+      // latch blocks entry.
+      await store.skipLatches.put(
+        { owner: OWNER, repo: REPO, issueNumber: ISSUE },
+        { followup: { round: 3, prNumber: 1397 } }
+      );
+      await store.sits.remember(OWNER, REPO, ISSUE, "waiting-maintainer");
+
+      expect(await tick("worker-1")).toBe("processed");
+
+      const row = await store.get(1);
+      expect(row?.state).toBe("skipped");
+      expect(row?.resultReason).toContain("#1397");
+      expect(row?.resultReason).toContain(`${OWNER}/${REPO}#${ISSUE}`);
+      expect(row?.resultReason).toContain(LIVE_SHA);
+      expect(counters).toEqual({ checkout: 0, session: 0 });
+      expect(api.callsTo("createPullRequest")).toHaveLength(0);
+      expect(api.callsTo("scheduleAutoMerge")).toHaveLength(0);
+      expect(await store.provenance.getIntent(1)).toBeUndefined();
+      const latch = await store.skipLatches.get({ owner: OWNER, repo: REPO, issueNumber: ISSUE });
+      expect(latch.followup).toEqual({ round: 3, prNumber: 1397 });
+      expect((await store.sits.get(OWNER, REPO, ISSUE))?.reason).toBe("waiting-maintainer");
+    });
+  });
+
+  test("replay after interrupted settlement re-reads and lands one effective skip", async () => {
+    await tickFixture(async ({ store, api, counters, tick }) => {
+      const original = store.markPublished.bind(store);
+      let markCalls = 0;
+      store.markPublished = (async (...args: Parameters<typeof original>) => {
+        markCalls++;
+        if (markCalls === 1) throw new Error("settlement interrupted");
+        return original(...args);
+      }) as typeof original;
+
+      expect(await tick("worker-1")).toBe("processed");
+      const interrupted = await store.get(1);
+      expect(interrupted?.state).not.toBe("skipped");
+      expect(counters).toEqual({ checkout: 0, session: 0 });
+
+      await reclaimExpiredWorkerJobs(store, 5, () => undefined, {
+        api: api as never,
+        botUsername: BOT,
+      });
+      expect(await tick("worker-2")).toBe("processed");
+
+      const row = await store.get(1);
+      expect(row?.state).toBe("skipped");
+      expect(row?.resultReason).toContain(LIVE_SHA);
+      expect(counters).toEqual({ checkout: 0, session: 0 });
+      expect(api.callsTo("listOpenPulls").length).toBeGreaterThanOrEqual(2);
+    });
+  });
+
+  test("unknown lookup requeues the same row, then a fresh read finds the closer", async () => {
+    let mode: "fail" | "match" = "fail";
+    const now = 1_700_000_000_000;
+    let clock = now;
+    await tickFixture(
+      async ({ store, counters, tick }) => {
+        expect(await tick("worker-1", () => clock)).toBe("processed");
+        const queued = await store.get(1);
+        expect(queued?.state).toBe("queued");
+        expect(queued?.error).toContain(`${PI_FRESH_PR_LOOKUP_PREFIX}1:`);
+        expect(counters).toEqual({ checkout: 0, session: 0 });
+
+        mode = "match";
+        clock += 10_000;
+        expect(await tick("worker-2", () => clock)).toBe("processed");
+        const row = await store.get(1);
+        expect(row?.state).toBe("skipped");
+        expect(row?.resultReason).toContain(LIVE_SHA);
+        expect(counters).toEqual({ checkout: 0, session: 0 });
+      },
+      {
+        listOpenPulls: async () => {
+          if (mode === "fail") throw new Error("GitHub API boom → 500: upstream unavailable");
+          return [pull()];
+        },
+      }
+    );
+  });
+
+  test("bounded exhaustion settles failed with the distinguishable lookup reason", async () => {
+    const start = 1_700_000_000_000;
+    let clock = start;
+    await tickFixture(
+      async ({ store, counters, tick }) => {
+        for (let attempt = 1; attempt <= PI_FRESH_PR_LOOKUP_MAX_ATTEMPTS; attempt++) {
+          expect(await tick(`worker-${attempt}`, () => clock)).toBe("processed");
+          const row = await store.get(1);
+          if (attempt < PI_FRESH_PR_LOOKUP_MAX_ATTEMPTS) {
+            expect(row?.state).toBe("queued");
+            expect(row?.error).toContain(`${PI_FRESH_PR_LOOKUP_PREFIX}${attempt}:`);
+          } else {
+            expect(row?.state).toBe("failed");
+            expect(row?.error).toContain(`failed to look up open PRs for ${OWNER}/${REPO}#${ISSUE}`);
+            expect(row?.resultReason).toContain("failed to look up open PRs");
+          }
+          clock += 200_000;
+        }
+        expect(counters).toEqual({ checkout: 0, session: 0 });
+      },
+      {
+        listOpenPulls: async () => {
+          throw new Error("GitHub API boom → 500: upstream unavailable");
+        },
+      }
+    );
+  });
+
+  test("complete absence admits and the existing native blocker gate still stops the run", async () => {
+    await tickFixture(
+      async ({ store, counters, tick }) => {
+        expect(await tick("worker-1")).toBe("processed");
+        const row = await store.get(1);
+        expect(row?.state).toBe("skipped");
+        expect(row?.resultReason).toContain("blocked on #999");
+        expect(counters).toEqual({ checkout: 0, session: 0 });
+      },
+      {
+        listOpenPulls: async () => [],
+        listIssueDependencies: async (_o: string, _r: string, index: number) =>
+          index === ISSUE
+            ? [
+                {
+                  owner: OWNER,
+                  repo: REPO,
+                  number: 999,
+                  title: "Blocker",
+                  state: "open",
+                  html_url: `https://github.example/${OWNER}/${REPO}/issues/999`,
+                  body: null,
+                },
+              ]
+            : [],
+      }
+    );
+  });
+
+  test("lease loss during the lookup lands no stale skip", async () => {
+    await tickFixture(
+      async ({ store, counters, tick }) => {
+        expect(await tick("worker-1")).toBe("processed");
+        const row = await store.get(1);
+        expect(row?.state).not.toBe("skipped");
+        expect(row?.resultReason).toBeFalsy();
+        expect(counters).toEqual({ checkout: 0, session: 0 });
+      },
+      (store) => ({
+        listOpenPulls: async () => {
+          await store.expireLease(1, "worker-1");
+          return [pull()];
+        },
+      })
+    );
+  });
+
+  test("confirmed recorded publication stands the fresh gate aside for existing dispatch", async () => {
+    await tickFixture(async ({ store, counters, tick }) => {
+      await store.provenance.ensureIntent({
+        forge: "github",
+        owner: OWNER,
+        repo: REPO,
+        issueNumber: ISSUE,
+        prNumber: 1397,
+        branch: `jumi/issue-${ISSUE}-fix-the-thing`,
+        jobId: 1,
+        jobKey: `implement:${OWNER}/${REPO}#${ISSUE}`,
+        jobKind: "implement",
+        delivery: "delivery-1",
+      });
+      await store.provenance.confirmPublication({
+        forge: "github",
+        owner: OWNER,
+        repo: REPO,
+        prNumber: 1397,
+        branch: `jumi/issue-${ISSUE}-fix-the-thing`,
+        headSha: LIVE_SHA,
+        contributors: [],
+        jobId: 1,
+        jobKey: `implement:${OWNER}/${REPO}#${ISSUE}`,
+        delivery: "delivery-1",
+        jobKind: "implement",
+        issueNumber: ISSUE,
+      } as never);
+
+      await tick("worker-1");
+      // The gate stood aside: ordinary dispatch reached checkout (whose
+      // seam then stops the run) instead of settling a fresh skip.
+      expect(counters.checkout).toBe(1);
+      const row = await store.get(1);
+      expect(row?.resultReason ?? "").not.toContain("already works on");
+    });
+  });
+});

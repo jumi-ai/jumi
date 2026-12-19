@@ -32,6 +32,11 @@ import { loadOwnerLoginLists } from "./owner_login_lists.ts";
 import { ownerPolicyField } from "./owner_required_gate.ts";
 import { isPiConflictBaseMovedError } from "./pi_conflict_retry.ts";
 import {
+  admitFreshGithubPiIssueJob,
+  isPiFreshPrLookupError,
+  settlePiFreshPrLookupRetry,
+} from "./pi_fresh_pr_admission.ts";
+import {
   assertPiShutdownReleaseSettled,
   isPiShutdownInterrupted,
   releasePiShutdownLease,
@@ -1139,100 +1144,122 @@ export async function processWorkerTick(
         // Fail-open: settlement below still checks (PR, head).
       }
     }
-    const result = strictMergeOnly
-      ? await runFollowUp({
-          ...shared,
-          timeoutMs: effectiveConfig.followupTimeoutMs,
-          conflictTimeoutMs: effectiveConfig.conflictTimeoutMs,
-          maxFollowupRounds: effectiveConfig.maxFollowupRounds,
-          maxConflictRounds: effectiveConfig.maxConflictRounds,
-        })
-      : isPi
-        ? await (async () => {
-            // Pi path: the same lease, role policy, retries, quota holds, and
-            // publication as legacy; only the coding loop is Pi. The modules
-            // load dynamically so legacy never imports Pi.
-            const pi = await import("./pi_jobs.ts");
-            const piKind = row.kind === "conflict" ? "conflict" : row.kind === "follow-up" ? "follow-up" : "implement";
-            return pi.runPiWorkerJob({
-              kind: piKind,
-              owner: row.owner,
-              repo: row.repo,
-              issueNumber: job.issueNumber,
-              ...(job.prNumber !== undefined ? { prNumber: job.prNumber } : {}),
-              ...(job.headSha ? { headSha: job.headSha } : {}),
-              title: job.title,
-              body: job.body,
-              ...(job.defaultBranch ? { defaultBranch: job.defaultBranch } : {}),
-              ...(job.cloneUrl ? { cloneUrl: job.cloneUrl } : {}),
-              ...(job.trigger ? { trigger: job.trigger } : {}),
-              config: {
-                workdir: effectiveConfig.workdir,
-                home: effectiveConfig.home,
-                giteaUrl: effectiveConfig.giteaUrl,
-                giteaToken: effectiveConfig.giteaToken,
-                botUsername: effectiveConfig.botUsername,
-                opencodeTimeoutMs: effectiveConfig.opencodeTimeoutMs,
-                configRequiredOwners: effectiveConfig.configRequiredOwners,
-                ...ownerPolicyField(effectiveConfig),
-              },
-              api,
-              logger,
-              automergeRepos: effectiveConfig.automergeRepos,
-              automergeEnabled: effectiveConfig.automergeEnabled,
-              trustedSenderLogins: effectiveConfig.trustedSenderLogins,
-              maxFollowupRounds: effectiveConfig.maxFollowupRounds,
-              maxConflictRounds: effectiveConfig.maxConflictRounds,
-              followupIgnoreLogins: effectiveConfig.followupIgnoreLogins,
-              blockingQuestionAuthors: effectiveConfig.blockingQuestionAuthors,
-              ignoreConflictsLabel: effectiveConfig.ignoreConflictsLabel,
-              forgeKind: effectiveConfig.forge,
-              verifyEnabled: effectiveConfig.verifyEnabled,
-              verifyTimeoutMaxMs: effectiveConfig.verifyTimeoutMaxMs,
-              verifyAttemptsMax: effectiveConfig.verifyAttemptsMax,
-              setupTimeoutMaxMs: effectiveConfig.setupTimeoutMaxMs,
-              deployment: extras.piDeployment ?? pi.loadPiDeployment(),
-              prevError: row.error,
-              save: (persisted) => store.saveResult(rowId, leasedBy, persisted),
-              abortSignal: abort.signal,
-              ...(extras.processShutdownSignal ? { processShutdownSignal: extras.processShutdownSignal } : {}),
-              provenance: store.provenance,
-              provenanceJob: {
-                jobId: row.id,
-                jobKey: row.jobKey,
-                delivery: row.delivery,
-                kind: row.kind,
-                forge: effectiveConfig.forge,
+    // Fresh GitHub Pi issue admission (jumi#1409), before checkout/setup/
+    // inference; scope guard and recorded-publication priority live in
+    // the gate module. Unknown lookups throw to the retry branch below.
+    const freshAdmission = await admitFreshGithubPiIssueJob({
+      api,
+      store,
+      row,
+      leasedBy,
+      job,
+      kind: row.kind,
+      forge: effectiveConfig.forge,
+      isPi,
+      strictMergeOnly,
+      botUsername: effectiveConfig.botUsername,
+      giteaToken: effectiveConfig.giteaToken,
+      abortSignal: abort.signal,
+      nowMs: () => extras.now?.() ?? Date.now(),
+      logger,
+    });
+    const result = !freshAdmission.admitted
+      ? { status: "skipped" as const, reason: freshAdmission.reason }
+      : strictMergeOnly
+        ? await runFollowUp({
+            ...shared,
+            timeoutMs: effectiveConfig.followupTimeoutMs,
+            conflictTimeoutMs: effectiveConfig.conflictTimeoutMs,
+            maxFollowupRounds: effectiveConfig.maxFollowupRounds,
+            maxConflictRounds: effectiveConfig.maxConflictRounds,
+          })
+        : isPi
+          ? await (async () => {
+              // Pi path: the same lease, role policy, retries, quota holds, and
+              // publication as legacy; only the coding loop is Pi. The modules
+              // load dynamically so legacy never imports Pi.
+              const pi = await import("./pi_jobs.ts");
+              const piKind =
+                row.kind === "conflict" ? "conflict" : row.kind === "follow-up" ? "follow-up" : "implement";
+              return pi.runPiWorkerJob({
+                kind: piKind,
+                owner: row.owner,
+                repo: row.repo,
                 issueNumber: job.issueNumber,
-              },
-              ledger: store,
-              skipLatches: shared.skipLatches,
-              ...(extras.piSeams ? { seams: piSeamsWithClock(extras.piSeams, extras.now) } : {}),
-              reviewQueue: store,
-            });
-          })()
-        : job.mode === "conflict"
-          ? await runConflict({
-              ...shared,
-              timeoutMs: effectiveConfig.conflictTimeoutMs,
-              maxConflictRounds: effectiveConfig.maxConflictRounds,
-            })
-          : job.mode === "follow-up"
-            ? await runFollowUp({
-                ...shared,
-                timeoutMs: effectiveConfig.followupTimeoutMs,
-                conflictTimeoutMs: effectiveConfig.conflictTimeoutMs,
+                ...(job.prNumber !== undefined ? { prNumber: job.prNumber } : {}),
+                ...(job.headSha ? { headSha: job.headSha } : {}),
+                title: job.title,
+                body: job.body,
+                ...(job.defaultBranch ? { defaultBranch: job.defaultBranch } : {}),
+                ...(job.cloneUrl ? { cloneUrl: job.cloneUrl } : {}),
+                ...(job.trigger ? { trigger: job.trigger } : {}),
+                config: {
+                  workdir: effectiveConfig.workdir,
+                  home: effectiveConfig.home,
+                  giteaUrl: effectiveConfig.giteaUrl,
+                  giteaToken: effectiveConfig.giteaToken,
+                  botUsername: effectiveConfig.botUsername,
+                  opencodeTimeoutMs: effectiveConfig.opencodeTimeoutMs,
+                  configRequiredOwners: effectiveConfig.configRequiredOwners,
+                  ...ownerPolicyField(effectiveConfig),
+                },
+                api,
+                logger,
+                automergeRepos: effectiveConfig.automergeRepos,
+                automergeEnabled: effectiveConfig.automergeEnabled,
+                trustedSenderLogins: effectiveConfig.trustedSenderLogins,
                 maxFollowupRounds: effectiveConfig.maxFollowupRounds,
+                maxConflictRounds: effectiveConfig.maxConflictRounds,
+                followupIgnoreLogins: effectiveConfig.followupIgnoreLogins,
+                blockingQuestionAuthors: effectiveConfig.blockingQuestionAuthors,
+                ignoreConflictsLabel: effectiveConfig.ignoreConflictsLabel,
+                forgeKind: effectiveConfig.forge,
+                verifyEnabled: effectiveConfig.verifyEnabled,
+                verifyTimeoutMaxMs: effectiveConfig.verifyTimeoutMaxMs,
+                verifyAttemptsMax: effectiveConfig.verifyAttemptsMax,
+                setupTimeoutMaxMs: effectiveConfig.setupTimeoutMaxMs,
+                deployment: extras.piDeployment ?? pi.loadPiDeployment(),
+                prevError: row.error,
+                save: (persisted) => store.saveResult(rowId, leasedBy, persisted),
+                abortSignal: abort.signal,
+                ...(extras.processShutdownSignal ? { processShutdownSignal: extras.processShutdownSignal } : {}),
+                provenance: store.provenance,
+                provenanceJob: {
+                  jobId: row.id,
+                  jobKey: row.jobKey,
+                  delivery: row.delivery,
+                  kind: row.kind,
+                  forge: effectiveConfig.forge,
+                  issueNumber: job.issueNumber,
+                },
+                ledger: store,
+                skipLatches: shared.skipLatches,
+                ...(extras.piSeams ? { seams: piSeamsWithClock(extras.piSeams, extras.now) } : {}),
+                reviewQueue: store,
+              });
+            })()
+          : job.mode === "conflict"
+            ? await runConflict({
+                ...shared,
+                timeoutMs: effectiveConfig.conflictTimeoutMs,
                 maxConflictRounds: effectiveConfig.maxConflictRounds,
               })
-            : await runImplement({
-                ...shared,
-                timeoutMs: effectiveConfig.opencodeTimeoutMs,
-                followupTimeoutMs: effectiveConfig.followupTimeoutMs,
-                conflictTimeoutMs: effectiveConfig.conflictTimeoutMs,
-                maxFollowupRounds: effectiveConfig.maxFollowupRounds,
-                maxConflictRounds: effectiveConfig.maxConflictRounds,
-              });
+            : job.mode === "follow-up"
+              ? await runFollowUp({
+                  ...shared,
+                  timeoutMs: effectiveConfig.followupTimeoutMs,
+                  conflictTimeoutMs: effectiveConfig.conflictTimeoutMs,
+                  maxFollowupRounds: effectiveConfig.maxFollowupRounds,
+                  maxConflictRounds: effectiveConfig.maxConflictRounds,
+                })
+              : await runImplement({
+                  ...shared,
+                  timeoutMs: effectiveConfig.opencodeTimeoutMs,
+                  followupTimeoutMs: effectiveConfig.followupTimeoutMs,
+                  conflictTimeoutMs: effectiveConfig.conflictTimeoutMs,
+                  maxFollowupRounds: effectiveConfig.maxFollowupRounds,
+                  maxConflictRounds: effectiveConfig.maxConflictRounds,
+                });
     stopHeartbeat();
     await settleWorkerProvenanceForResult(store, row.id, result as { status?: string; reason?: unknown });
     if (await settleObservedCancel(job.owner, job.repo, job.issueNumber, issueJobKey(job))) {
@@ -1623,6 +1650,22 @@ export async function processWorkerTick(
         nowMs: Date.now(),
         logger,
         failedRunner: failedRunnerNameForWorkerRetry(config, err),
+      });
+      return "processed";
+    }
+    if (isPiFreshPrLookupError(err)) {
+      // Unknown fresh-admission PR lookup (jumi#1409): same-row bounded
+      // retry with a fresh read next attempt; exhaustion already saved
+      // the lookup reason and settles failed through the generic path.
+      await settlePiFreshPrLookupRetry({
+        store,
+        api,
+        config,
+        row,
+        leasedBy,
+        err,
+        nowMs: extras.now?.() ?? Date.now(),
+        logger,
       });
       return "processed";
     }
