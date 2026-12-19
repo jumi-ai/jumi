@@ -30,7 +30,7 @@ ARG NODE_SHA256_ARM64
 ARG TEMURIN_TAG=21.0.12_8-jdk@sha256:92a2a4d7a928d057e7bd999c418d66c26a34eb9a0442f3ab67721c3f88110b2d
 ARG TEMURIN_25_TAG=25.0.5.1_2-jdk@sha256:a3004be8af9de358fb952d3535a3c3475d16d32430b9dff29f91a6fb8f9c8677
 
-FROM docker.io/library/debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS tools
+FROM docker.io/library/debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS tools
 
 ARG BUN_VERSION
 ARG OPENCODE_VERSION
@@ -131,7 +131,7 @@ RUN set -eu; \
     install -m 755 "${tmp_dir}/bun-${bun_platform}/bun" /usr/local/bin/bun; \
     rm -rf "${tmp_dir}"
 
-FROM docker.io/library/debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS android-sdk
+FROM docker.io/library/debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS android-sdk
 
 # Android SDK in its own cache-stable stage: only the pins below affect this
 # layer, never the Jumi sources or the Codex/Claude/opencode versions, so nodes
@@ -188,7 +188,7 @@ COPY .gitea/opencode-implement.json /app/.gitea/opencode-implement.json
 # TypeScript literal.
 COPY .gitea/tool-versions.env /app/.gitea/tool-versions.env
 
-FROM docker.io/library/debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime
+FROM docker.io/library/debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS runtime
 
 ARG VERSION=dev
 ARG REVISION=unknown
