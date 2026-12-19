@@ -73,6 +73,7 @@ import {
   decideBoundedRetry,
   isBoundedRetryMarker,
 } from "./pi_bounded_retry.ts";
+import { effectivePiRetryError } from "./pi_pool_hold.ts";
 import type { IssueApi, Pull } from "./ports.ts";
 import type { IntentRecord } from "./provenance.ts";
 import { conventionsFromLoad, isRepoUnreadableMergedLoad, loadSettingsSnapshot } from "./repo_settings.ts";
@@ -429,7 +430,7 @@ export async function runFreshGithubPiPrAdmission(args: FreshPiPrAdmissionArgs):
   };
   const unknown = async (detail: string): Promise<never> => {
     throwIfAborted();
-    const decision = decidePiFreshPrLookupRetry(args.prevError ?? null, nowMs());
+    const decision = decidePiFreshPrLookupRetry(effectivePiRetryError(args.prevError) ?? null, nowMs());
     if (decision.action === "requeue") {
       const message = sanitizeDependencyReadReason(
         `failed to look up open PRs for ${owner}/${repo}#${issueNumber}: ${detail}; retry ${decision.count}/${PI_FRESH_PR_LOOKUP_MAX_ATTEMPTS} in ${decision.backoffMs}ms`,

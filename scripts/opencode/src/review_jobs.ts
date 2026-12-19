@@ -9,7 +9,15 @@ import {
   handleRecoveryReopen as handleRecoveryReopenForJobs,
   isRecoveryReopenAction,
 } from "./board_recovery_closure.ts";
-import { CI_PENDING_REASON, isCiLookupRetryMarker, isCiWaitMarker, isCiWaitSkipReason } from "./ci.ts";
+import {
+  CI_ABSENT_WAIT_PREFIX,
+  CI_LOOKUP_RETRY_PREFIX,
+  CI_PENDING_REASON,
+  CI_PENDING_WAIT_PREFIX,
+  isCiLookupRetryMarker,
+  isCiWaitMarker,
+  isCiWaitSkipReason,
+} from "./ci.ts";
 import {
   applyQueuedCiWaitChangeMemory,
   applyQueuedCiWaitChangePg,
@@ -27,7 +35,12 @@ import {
 } from "./followup_wake_causes.ts";
 import { GITHUB_RATE_LIMIT_WAIT_PREFIX, isGithubRateLimitWaitMarker } from "./github_rate_limit.ts";
 import { type HandoffStore, ISSUE_HANDOFFS_SCHEMA_SQL, MemoryHandoffStore, PgHandoffStore } from "./handoff.ts";
-import { INFRA_BREAKER_CONSECUTIVE, INFRA_BREAKER_COOLDOWN_MS, isInfraRetryMarker } from "./infra.ts";
+import {
+  INFRA_BREAKER_CONSECUTIVE,
+  INFRA_BREAKER_COOLDOWN_MS,
+  INFRA_RETRY_PREFIX,
+  isInfraRetryMarker,
+} from "./infra.ts";
 import {
   disabledKickWhy,
   isKickableReviewRow,
@@ -38,6 +51,7 @@ import {
 import { memoryMergeDefaultClearShouldClear } from "./merge_default_clear.ts";
 import { type PiAttemptStamp, piAttemptStampFromRecord, piAttemptStampToRecord } from "./pi_attempt.ts";
 import { PI_CONFLICT_BASE_MOVED_PREFIX } from "./pi_conflict_retry.ts";
+import { PI_FINAL_RETRY_PREFIX } from "./pi_final_retry.ts";
 import {
   MemoryPiFirstPrPublicationStore,
   PgPiFirstPrPublicationStore,
@@ -45,6 +59,14 @@ import {
   type PiFirstPrPublicationStore,
 } from "./pi_first_pr_store.ts";
 import { PI_FOLLOWUP_ABORT_RECOVERY_SCHEMA_SQL } from "./pi_followup_abort_store.ts";
+import {
+  isPiCreditWaitMarker,
+  MemoryPiPoolHoldStore,
+  PgPiPoolHoldStore,
+  PI_CREDIT_WAIT_PREFIXES,
+  PI_POOL_HOLDS_SCHEMA_SQL,
+  type PiPoolHoldStore,
+} from "./pi_pool_hold.ts";
 import { parseSkipWhy } from "./pr_decision.ts";
 import {
   MemoryProvenanceStore,
@@ -60,10 +82,15 @@ import {
   type PushConfirmStore,
 } from "./push_confirm.ts";
 import type { EnqueueResult } from "./queue.ts";
-import { isQuotaWaitMarker } from "./quota.ts";
+import { QUOTA_WAIT_PREFIX } from "./quota.ts";
 import { canonicalKickCoords, type RequeueForgeSnapshot, requeueForgeRefusal } from "./requeue_gate.ts";
 import { BODY_ONLY_REVIEW_ACTION, isTerminalSkipReason, type PersistReviewResult, reviewJobKey } from "./review.ts";
-import { isConflictLookupRetryMarker, isConflictWaitMarker } from "./review_conflict.ts";
+import {
+  CONFLICT_LOOKUP_RETRY_PREFIX,
+  CONFLICT_WAIT_PREFIX,
+  isConflictLookupRetryMarker,
+  isConflictWaitMarker,
+} from "./review_conflict.ts";
 import type { NewReviewFindingRow, ReviewFindingTotalsRow } from "./review_findings.ts";
 import {
   findingForgeMatches,
@@ -102,6 +129,7 @@ import {
   type SkipLatchStore,
 } from "./skip_latches.ts";
 import { createBunSqlClient, pgTextArrayLiteral, type SqlClient, wrapSqlError } from "./sql_client.ts";
+import { isStrictRefreshWaitMarker, STRICT_REFRESH_WAIT_PREFIX } from "./strict_refresh.ts";
 import {
   cancelStrictRefreshSupersededFollowUpsPg,
   isStrictRefreshMergeOnlyPayload,
@@ -127,6 +155,9 @@ import {
   parkMemoryObsoleteFollowUp,
   parkPgObsoleteFollowUp,
   payloadGeneration,
+  payloadGenerationNumberExpr,
+  payloadGenerationTextExpr,
+  payloadObjectScalarPredicate,
   pgCancelWorkerJobsForPull,
   pgLatchGenerationTx,
   pgLockWakeKeys,
@@ -462,7 +493,9 @@ export interface ReviewJobStore {
      * without a `saveResult`, so a Pi quota attempt carries its stamp here;
      * legacy callers omit it and the row keeps its existing stamp columns.
      */
-    stamp?: { harnessMode?: unknown; piAttempt?: PiAttemptStamp }
+    stamp?: { harnessMode?: unknown; piAttempt?: PiAttemptStamp },
+    /** Optional payload-generation fence for credit deferrals. */
+    fence?: { generation?: number }
   ): Promise<boolean>;
   releaseLease(id: number, leasedBy: string): Promise<boolean>;
   /**
@@ -687,6 +720,8 @@ export interface ReviewJobStore {
   readonly automergeReconcile: AutomergeReconcileStore;
   /** Durable push-confirmation obligation (at most one per PR). */
   readonly pushConfirm: PushConfirmStore;
+  /** Durable Pi funding-pool credit holds (router-migrated, shared ledger). */
+  readonly piPoolHolds: PiPoolHoldStore;
   readIssueSkipLatch(owner: string, repo: string, issueNumber: number): Promise<IssueSkipLatch>;
   clearIssueSkipLatch(owner: string, repo: string, issueNumber: number): Promise<IssueSkipLatch>;
   setIssueSkipReason(owner: string, repo: string, issueNumber: number, reason: string): Promise<void>;
@@ -1077,6 +1112,13 @@ ALTER TABLE review_jobs ADD COLUMN IF NOT EXISTS pi_tokens_cache_write BIGINT;
 ALTER TABLE review_jobs ADD COLUMN IF NOT EXISTS pi_tokens_reasoning BIGINT;
 ALTER TABLE review_jobs ADD COLUMN IF NOT EXISTS leased_started_at TIMESTAMPTZ;
 
+-- Pre-#1412 writers bound JSON.stringify(payload) to ::jsonb, so Bun stored
+-- the object as a jsonb string scalar: JS parsePayload still JSON-parses it,
+-- but SQL payload->>'generation' is NULL. Unwrap object scalars in place.
+UPDATE review_jobs
+SET payload = (payload #>> '{}')::jsonb
+WHERE ${payloadObjectScalarPredicate()};
+
 CREATE INDEX IF NOT EXISTS review_jobs_queued_kind_created
   ON review_jobs (kind, created_at, id)
   WHERE state = 'queued';
@@ -1246,39 +1288,41 @@ function roleGateStatusFromMs(input: {
 /** Fresh Pi PR-admission lookup retry marker prefix (owned here; `pi_fresh_pr_admission.ts` imports it). */
 export const PI_FRESH_PR_LOOKUP_PREFIX = "pi-fresh-pr-lookup:";
 
-const BACKOFF_ERROR_PREDICATE = `(error IS NULL OR error LIKE 'infra-retry:%' OR error LIKE 'quota-wait:%' OR error LIKE '${GITHUB_RATE_LIMIT_WAIT_PREFIX}%' OR error LIKE 'ci-lookup-retry:%' OR error LIKE 'ci-wait-pending:%' OR error LIKE 'ci-wait-absent:%' OR error LIKE 'strict-refresh-wait:%' OR error LIKE 'conflict-wait:%' OR error LIKE 'conflict-lookup-retry:%' OR error LIKE '${PI_CONFLICT_BASE_MOVED_PREFIX}%' OR error LIKE 'pi-final-retry:%' OR error LIKE '${PI_FRESH_PR_LOOKUP_PREFIX}%')`;
+/** Every queued backoff/wait marker prefix; drives `isBackoffMarker` and its SQL predicate. */
+export const BACKOFF_ERROR_PREFIXES = [
+  INFRA_RETRY_PREFIX,
+  QUOTA_WAIT_PREFIX,
+  GITHUB_RATE_LIMIT_WAIT_PREFIX,
+  CI_LOOKUP_RETRY_PREFIX,
+  CI_PENDING_WAIT_PREFIX,
+  CI_ABSENT_WAIT_PREFIX,
+  STRICT_REFRESH_WAIT_PREFIX,
+  CONFLICT_WAIT_PREFIX,
+  CONFLICT_LOOKUP_RETRY_PREFIX,
+  PI_CONFLICT_BASE_MOVED_PREFIX,
+  PI_FINAL_RETRY_PREFIX,
+  ...PI_CREDIT_WAIT_PREFIXES,
+  PI_FRESH_PR_LOOKUP_PREFIX,
+] as const;
 
-function isPiConflictBaseMovedBackoffMarker(error: string | null | undefined): boolean {
-  return typeof error === "string" && error.startsWith(PI_CONFLICT_BASE_MOVED_PREFIX);
+function sqlLikePrefixPattern(prefix: string): string {
+  const escaped = prefix.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+  return `${escaped.replace(/'/g, "''")}%`;
 }
 
-function isPiFinalRetryBackoffMarker(error: string | null | undefined): boolean {
-  return typeof error === "string" && error.startsWith("pi-final-retry:");
+function sqlLikeAnyPrefix(column: string, prefixes: readonly string[]): string {
+  return prefixes.map((prefix) => `${column} LIKE '${sqlLikePrefixPattern(prefix)}'`).join(" OR ");
 }
+
+const BACKOFF_ERROR_PREDICATE = `(error IS NULL OR ${sqlLikeAnyPrefix("error", BACKOFF_ERROR_PREFIXES)})`;
+const CREDIT_WAIT_ERROR_GUARD = `NOT (${sqlLikeAnyPrefix("COALESCE(error, '')", PI_CREDIT_WAIT_PREFIXES)})`;
 
 function isPiFreshPrLookupBackoffMarker(error: string | null | undefined): boolean {
   return typeof error === "string" && error.startsWith(PI_FRESH_PR_LOOKUP_PREFIX);
 }
 
-function isBackoffMarker(error: string | null | undefined): boolean {
-  return (
-    isInfraRetryMarker(error) ||
-    isQuotaWaitMarker(error) ||
-    isGithubRateLimitWaitMarker(error) ||
-    isCiLookupRetryMarker(error) ||
-    isCiWaitMarker(error) ||
-    isStrictRefreshWaitMarker(error) ||
-    isConflictWaitMarker(error) ||
-    isConflictLookupRetryMarker(error) ||
-    isPiConflictBaseMovedBackoffMarker(error) ||
-    isPiFinalRetryBackoffMarker(error) ||
-    isPiFreshPrLookupBackoffMarker(error)
-  );
-}
-
-/** Waiting for an authorized strict refresh; shares the CI-wait slot semantics. */
-function isStrictRefreshWaitMarker(error: string | null | undefined): boolean {
-  return typeof error === "string" && error.startsWith("strict-refresh-wait:");
+export function isBackoffMarker(error: string | null | undefined): boolean {
+  return typeof error === "string" && BACKOFF_ERROR_PREFIXES.some((prefix) => error.startsWith(prefix));
 }
 
 /**
@@ -1625,6 +1669,7 @@ export class MemoryReviewJobStore implements ReviewJobStore {
   readonly wakeCauses = new MemoryFollowUpWakeCauseStore();
   readonly automergeReconcile = new MemoryAutomergeReconcileStore();
   readonly pushConfirm = new MemoryPushConfirmStore();
+  readonly piPoolHolds = new MemoryPiPoolHoldStore();
   private nextId = 1;
   private chain = Promise.resolve();
   private readonly sharedLocks = new Map<string, Promise<void>>();
@@ -1780,6 +1825,7 @@ export class MemoryReviewJobStore implements ReviewJobStore {
           if (row.state === "leased") row.rewakeRequested = true;
           if (row.state !== "queued") continue;
           if (isGithubRateLimitWaitMarker(row.error)) continue;
+          if (isPiCreditWaitMarker(row.error)) continue;
           if (
             isCiWaitMarker(row.error) ||
             isStrictRefreshWaitMarker(row.error) ||
@@ -2313,12 +2359,14 @@ export class MemoryReviewJobStore implements ReviewJobStore {
     marker: string,
     now = new Date(),
     failedRunner?: string | null,
-    stamp?: { harnessMode?: unknown; piAttempt?: PiAttemptStamp }
+    stamp?: { harnessMode?: unknown; piAttempt?: PiAttemptStamp },
+    fence?: { generation?: number }
   ): Promise<boolean> {
     return this.locked(() => {
       const row = this.rows.find((item) => item.id === id);
       if (row?.state !== "leased" || row.leasedBy !== leasedBy) return false;
       if (row.cancelRequested) return false;
+      if (fence?.generation !== undefined && payloadGeneration(row.payload) !== fence.generation) return false;
       if (hasPersistedResult(row)) return false;
       const ts = now.getTime();
       row.state = "queued";
@@ -4717,6 +4765,7 @@ const REQUIRED_LEDGER_TABLES = [
   "push_confirm",
   "push_confirm_cause",
   "pi_first_pr_publications",
+  "pi_pool_holds",
 ] as const;
 
 const REQUIRED_REVIEW_JOB_COLUMNS = [
@@ -4849,6 +4898,7 @@ export class PgReviewJobStore implements ReviewJobStore {
   readonly wakeCauses: PgFollowUpWakeCauseStore;
   readonly automergeReconcile: PgAutomergeReconcileStore;
   readonly pushConfirm: PgPushConfirmStore;
+  readonly piPoolHolds: PgPiPoolHoldStore;
 
   constructor(private readonly sql: SqlClient) {
     this.skipLatches = new PgSkipLatchStore(sql);
@@ -4860,6 +4910,7 @@ export class PgReviewJobStore implements ReviewJobStore {
     this.wakeCauses = new PgFollowUpWakeCauseStore(sql);
     this.automergeReconcile = new PgAutomergeReconcileStore(sql);
     this.pushConfirm = new PgPushConfirmStore(sql);
+    this.piPoolHolds = new PgPiPoolHoldStore(sql);
   }
 
   async migrate(): Promise<void> {
@@ -4893,6 +4944,7 @@ export class PgReviewJobStore implements ReviewJobStore {
         await tx.unsafe(FOLLOW_UP_WAKE_CAUSES_SCHEMA_SQL);
         await tx.unsafe(AUTOMERGE_RECONCILE_SCHEMA_SQL);
         await tx.unsafe(PUSH_CONFIRM_SCHEMA_SQL);
+        await tx.unsafe(PI_POOL_HOLDS_SCHEMA_SQL);
         // Recovery-board repair suppressions share this ledger: create them
         // here so board reads and in-tx deletes never hit a missing table.
         await ensureRecoveryTables(tx);
@@ -4995,9 +5047,9 @@ export class PgReviewJobStore implements ReviewJobStore {
           await tx.unsafe(
             `UPDATE review_jobs
              SET rewake_requested = CASE WHEN state = 'leased' THEN TRUE ELSE rewake_requested END,
-                 leased_until = CASE WHEN state = 'queued' AND (error IS NULL OR error NOT LIKE '${GITHUB_RATE_LIMIT_WAIT_PREFIX}%') AND NOT (COALESCE(error, '') LIKE 'ci-wait-pending:%' AND $3::text LIKE 'ci-wait-pending:%') THEN $2::timestamptz ELSE leased_until END,
-                 error = CASE WHEN state = 'queued' AND (error IS NULL OR error NOT LIKE '${GITHUB_RATE_LIMIT_WAIT_PREFIX}%') AND NOT (COALESCE(error, '') LIKE 'ci-wait-pending:%' AND $3::text LIKE 'ci-wait-pending:%') THEN $3 ELSE error END,
-                 updated_at = CASE WHEN state = 'leased' OR error IS NULL OR (error NOT LIKE '${GITHUB_RATE_LIMIT_WAIT_PREFIX}%' AND NOT (COALESCE(error, '') LIKE 'ci-wait-pending:%' AND $3::text LIKE 'ci-wait-pending:%')) THEN NOW() ELSE updated_at END
+                 leased_until = CASE WHEN state = 'queued' AND (error IS NULL OR error NOT LIKE '${GITHUB_RATE_LIMIT_WAIT_PREFIX}%') AND ${CREDIT_WAIT_ERROR_GUARD} AND NOT (COALESCE(error, '') LIKE 'ci-wait-pending:%' AND $3::text LIKE 'ci-wait-pending:%') THEN $2::timestamptz ELSE leased_until END,
+                 error = CASE WHEN state = 'queued' AND (error IS NULL OR error NOT LIKE '${GITHUB_RATE_LIMIT_WAIT_PREFIX}%') AND ${CREDIT_WAIT_ERROR_GUARD} AND NOT (COALESCE(error, '') LIKE 'ci-wait-pending:%' AND $3::text LIKE 'ci-wait-pending:%') THEN $3 ELSE error END,
+                 updated_at = CASE WHEN state = 'leased' OR error IS NULL OR (error NOT LIKE '${GITHUB_RATE_LIMIT_WAIT_PREFIX}%' AND ${CREDIT_WAIT_ERROR_GUARD} AND NOT (COALESCE(error, '') LIKE 'ci-wait-pending:%' AND $3::text LIKE 'ci-wait-pending:%')) THEN NOW() ELSE updated_at END
              WHERE job_key = $1 AND state IN ('queued', 'leased')`,
             [key, waitUntilIso, waitMarker]
           );
@@ -5196,7 +5248,11 @@ export class PgReviewJobStore implements ReviewJobStore {
               job.prNumber ?? 0,
               job.headSha ?? "",
               job.issueNumber,
-              JSON.stringify(payload),
+              // Pass the object, not a pre-stringified string: Bun's driver
+              // JSON-encodes a bound value for a ::jsonb target, so a string
+              // would land as a jsonb string scalar and server-side
+              // `payload->>'generation'` fences would see NULL.
+              payload,
               job.delivery,
             ]
           )
@@ -5340,17 +5396,7 @@ export class PgReviewJobStore implements ReviewJobStore {
            ON CONFLICT (job_key) WHERE state IN ('queued', 'leased')
            DO NOTHING
            RETURNING id`,
-          [
-            key,
-            kind,
-            job.owner,
-            job.repo,
-            job.prNumber ?? 0,
-            job.headSha ?? "",
-            job.issueNumber,
-            JSON.stringify(payload),
-            job.delivery,
-          ]
+          [key, kind, job.owner, job.repo, job.prNumber ?? 0, job.headSha ?? "", job.issueNumber, payload, job.delivery]
         )
       );
       if (inserted.length === 0) {
@@ -5615,7 +5661,7 @@ export class PgReviewJobStore implements ReviewJobStore {
          SET leased_until = $2::timestamptz, leased_by = NULL, updated_at = NOW()
          WHERE id = $1 AND state = 'leased' AND attempt = $3
            AND leased_by IS NOT DISTINCT FROM $4
-           AND (CASE WHEN payload->>'generation' ~ '^-?[0-9]+$' THEN (payload->>'generation')::integer ELSE 0 END) = $5
+           AND ${payloadGenerationNumberExpr()} = $5
          RETURNING id`,
         [id, new Date(now.getTime() - 1).toISOString(), expected.attempt, expected.leasedBy, expected.generation]
       )
@@ -5643,7 +5689,7 @@ export class PgReviewJobStore implements ReviewJobStore {
         Number.isInteger(entry.generation) &&
         entry.generation >= 0
     );
-    const generationExpr = `COALESCE(CASE WHEN review_jobs.payload->>'generation' ~ '^[0-9]+$' THEN (review_jobs.payload->>'generation')::bigint ELSE 0 END, 0)`;
+    const generationExpr = payloadGenerationNumberExpr("review_jobs.payload", "bigint");
     const buildExclusion = (start: number): { clause: string; params: number[] } => {
       if (valid.length === 0) return { clause: "", params: [] };
       const parts: string[] = [];
@@ -5700,7 +5746,8 @@ export class PgReviewJobStore implements ReviewJobStore {
     marker: string,
     now = new Date(),
     failedRunner?: string | null,
-    stamp?: { harnessMode?: unknown; piAttempt?: PiAttemptStamp }
+    stamp?: { harnessMode?: unknown; piAttempt?: PiAttemptStamp },
+    fence?: { generation?: number }
   ): Promise<boolean> {
     const modeRaw = (stamp as { harnessMode?: unknown } | undefined)?.harnessMode;
     const modeValue = modeRaw === "pi" ? "pi" : null;
@@ -5731,6 +5778,7 @@ export class PgReviewJobStore implements ReviewJobStore {
             AND cancel_requested = FALSE
             AND result_markdown IS NULL AND result_reason IS NULL
             AND ${BACKOFF_ERROR_PREDICATE}
+            AND ($18::text IS NULL OR COALESCE(${payloadGenerationTextExpr()}, '0') = $18::text)
            RETURNING id`,
         [
           id,
@@ -5750,6 +5798,7 @@ export class PgReviewJobStore implements ReviewJobStore {
           pi.piTokensOutput,
           pi.piTokensCacheWrite,
           pi.piTokensReasoning,
+          fence?.generation ?? null,
         ]
       )
     );
@@ -6476,7 +6525,7 @@ export class PgReviewJobStore implements ReviewJobStore {
       await this.sql.unsafe(
         `SELECT COUNT(*)::bigint AS n FROM review_jobs
          WHERE kind = $1 AND owner = $2 AND repo = $3 AND issue_number = $4 AND state = 'succeeded'
-           AND COALESCE((payload->>'generation')::integer, 0) = (
+           AND ${payloadGenerationNumberExpr()} = (
              SELECT COALESCE(
                (SELECT generation FROM issue_skip_latches WHERE owner = $2 AND repo = $3 AND issue_number = $4),
                0
@@ -7624,7 +7673,7 @@ export class PgReviewJobStore implements ReviewJobStore {
              ON CONFLICT (job_key) WHERE state IN ('queued', 'leased')
              DO NOTHING
              RETURNING *`,
-            [terminal.jobKey, terminal.owner, terminal.repo, input.issueNumber, JSON.stringify(payload), input.delivery]
+            [terminal.jobKey, terminal.owner, terminal.repo, input.issueNumber, payload, input.delivery]
           )
         );
         if (inserted.length === 0) {
@@ -7914,17 +7963,7 @@ export class PgReviewJobStore implements ReviewJobStore {
              ON CONFLICT (job_key) WHERE state IN ('queued', 'leased')
              DO NOTHING
              RETURNING *`,
-            [
-              key,
-              kind,
-              terminal.owner,
-              terminal.repo,
-              closer,
-              headSha,
-              input.issueNumber,
-              JSON.stringify(payload),
-              input.delivery,
-            ]
+            [key, kind, terminal.owner, terminal.repo, closer, headSha, input.issueNumber, payload, input.delivery]
           )
         );
         if (inserted.length === 0) {

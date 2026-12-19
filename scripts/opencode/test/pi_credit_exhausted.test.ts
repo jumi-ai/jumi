@@ -1,9 +1,10 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { writeFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createAssistantMessageEventStream, createProvider } from "@earendil-works/pi-ai";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { makeIssueApi, makeReviewApi } from "../src/forge_fake.ts";
+import { PI_VERIFY_REPAIR_CREDIT_SKIP_REASON } from "../src/pi_credit.ts";
 import {
   type PiJobCreditExhaustedObservation,
   type PiJobSeams,
@@ -22,7 +23,7 @@ import {
 import { invokePiWorkerWithVerify } from "../src/pi_verify_job.ts";
 import type { IssueApi } from "../src/ports.ts";
 import { MemoryReviewJobStore } from "../src/review_jobs.ts";
-import { processWorkerTick } from "../src/worker.ts";
+import { processWorkerTick, reclaimExpiredWorkerJobs } from "../src/worker.ts";
 import { WorkerResultStore } from "../src/worker_mcp.ts";
 import { makeFile, makeIssueJob, makeWorkerConfig } from "./fixtures.ts";
 import { withEnv } from "./harness/env.ts";
@@ -595,6 +596,17 @@ function git(cwd: string, args: string[]): void {
   if (proc.exitCode !== 0) throw new Error(`git ${args.join(" ")} failed: ${String(proc.stderr)}`);
 }
 
+function gitOut(cwd: string, args: string[]): string {
+  const proc = Bun.spawnSync(["git", ...args], {
+    cwd,
+    stdout: "pipe",
+    stderr: "pipe",
+    env: process.env as Record<string, string>,
+  });
+  if (proc.exitCode !== 0) throw new Error(`git ${args.join(" ")} failed: ${String(proc.stderr)}`);
+  return String(proc.stdout).trim();
+}
+
 async function seedBare(bare: string, seed: string): Promise<void> {
   git(process.cwd(), ["init", "-q", seed]);
   git(seed, ["config", "user.email", "test@example.com"]);
@@ -736,6 +748,7 @@ describe("pi worker boundary credit exhaustion", () => {
         // messages at one input token each in the fake).
         const row = await store.get(1);
         expect(row?.piOutcome).toBe("ok");
+        expect(row?.resultReason).toBe(PI_VERIFY_REPAIR_CREDIT_SKIP_REASON);
         expect((row as unknown as { piTokensInput?: number }).piTokensInput).toBe(5);
       }
     );
@@ -824,6 +837,7 @@ describe("pi worker boundary credit exhaustion", () => {
         });
         expect(outcome.creditExhausted).toEqual({ reason: PI_CREDIT_EXHAUSTED_REASON, route: "pi-go-spark" });
         expect(outcome.quotaSkip?.status).toBe("skipped");
+        expect(outcome.quotaSkip?.reason).toBe(PI_VERIFY_REPAIR_CREDIT_SKIP_REASON);
         expect(outcome.adapterResult.kind).toBe("ok");
         expect(outcome.adapterResult.usage?.inputTokens).toBe(5);
       }
@@ -903,6 +917,406 @@ describe("pi worker boundary credit exhaustion", () => {
         expect(outcome.creditExhausted).toBeUndefined();
         expect(outcome.quotaSkip).toBeUndefined();
         expect(outcome.adapterResult.kind).toBe("ok");
+      }
+    );
+  });
+
+  test("implement verify repair with an Anthropic credit suffix settles with the fixed reason everywhere", async () => {
+    unsandboxed();
+    await withTempDirs(
+      ["jumi-pi-credit-achome-", "jumi-pi-credit-acwork-", "jumi-pi-credit-acbare-", "jumi-pi-credit-acseed-"],
+      async (home, work, bare, seed) => {
+        await seedBare(bare!, seed!);
+        const suffix = "DISTINCTIVE_ANTHROPIC_SUFFIX_1417";
+        const rejection = `${ANTHROPIC_CREDIT} ${suffix}`;
+        expect(rejection.length).toBeLessThan(500);
+        const store = new MemoryReviewJobStore();
+        await store.enqueueIssue(makeIssueJob());
+        const observations: PiJobCreditExhaustedObservation[] = [];
+        const logs: string[] = [];
+        const api = verifyApi("verify:\n  run: sh check.sh\n");
+        const config = makeWorkerConfig({ workdir: work!, home: home!, harnessMode: "pi" });
+        let depsCalls = 0;
+        const seams = workerLoopbackSeams(
+          [...EDIT_STEPS_PREFIX, { providerError: { status: 400, errorMessage: rejection } }],
+          {
+            onPiCreditExhausted: (observation) => observations.push(observation),
+            verifyRunScript: async () => ({ status: "failed", exitCode: 1, output: "still broken", durationMs: 1 }),
+            prepareCheckout: cloneCheckout(bare!, "jumi/issue-12-fix-the-thing"),
+          }
+        );
+        const origSessionDeps = seams.sessionDepsFor;
+        if (!origSessionDeps) throw new Error("loopback seams missing");
+        seams.sessionDepsFor = async (route, sessionId) => {
+          depsCalls += 1;
+          return origSessionDeps(route, sessionId);
+        };
+        const tick = await processWorkerTick(
+          store,
+          config,
+          api as unknown as IssueApi,
+          "worker-1",
+          {
+            piDeployment: goDeployment(),
+            piSeams: seams,
+          },
+          (message) => logs.push(message)
+        );
+        expect(tick).toBe("processed");
+        // One session only: the credit skip neither pushes nor hops.
+        expect(depsCalls).toBe(1);
+        expect(observations).toEqual([
+          { reason: PI_CREDIT_EXHAUSTED_REASON, role: "implement", route: "pi-go-spark", fundingPool: "go-pool" },
+        ]);
+        expect(api.callsTo("createPullRequest")).toHaveLength(0);
+        const branches = Bun.spawnSync(["git", "-C", bare!, "branch", "--list", "jumi/issue-12-fix-the-thing"], {
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        expect(String(branches.stdout).trim()).toBe("");
+        const row = await store.get(1);
+        expect(row?.state).toBe("skipped");
+        expect(row?.resultReason).toBe(PI_VERIFY_REPAIR_CREDIT_SKIP_REASON);
+        expect(row?.error ?? null).toBeNull();
+        expect(row?.piOutcome).toBe("ok");
+        expect((row as unknown as { piTokensInput?: number }).piTokensInput).toBe(5);
+        const intent = await store.provenance.getIntent(1);
+        expect(intent?.status).toBe("abandoned");
+        expect(intent?.error).toBe(PI_VERIFY_REPAIR_CREDIT_SKIP_REASON);
+        const joinedLogs = logs.join("\n");
+        expect(joinedLogs).toContain(PI_VERIFY_REPAIR_CREDIT_SKIP_REASON);
+        expect(joinedLogs).not.toContain(suffix);
+        expect(joinedLogs).not.toContain(rejection);
+      }
+    );
+  });
+
+  test("follow-up verify repair with an OpenCode Go credit suffix settles with the fixed reason everywhere", async () => {
+    unsandboxed();
+    await withTempDirs(
+      ["jumi-pi-credit-fghome-", "jumi-pi-credit-fgwork-", "jumi-pi-credit-fgbare-", "jumi-pi-credit-fgseed-"],
+      async (home, work, bare, seed) => {
+        await seedBare(bare!, seed!);
+        const realSha = gitOut(bare!, ["rev-parse", "feature"]);
+        const suffix = "DISTINCTIVE_GO_SUFFIX_1417";
+        const rejection = `Insufficient balance: account funds exhausted. ${suffix}`;
+        expect(rejection.length).toBeLessThan(500);
+        const store = new MemoryReviewJobStore();
+        await store.enqueueIssue(
+          makeIssueJob({
+            mode: "follow-up",
+            prNumber: 19,
+            headSha: realSha,
+            trigger: {
+              event: "comment",
+              commentId: 101,
+              sender: "alice",
+              body: "please fix the typo in app.txt",
+            },
+          })
+        );
+        const observations: PiJobCreditExhaustedObservation[] = [];
+        const logs: string[] = [];
+        const api = makeIssueApi({
+          getRepo: async () => ({
+            name: "demo",
+            full_name: "kirmanak/demo",
+            html_url: "https://gitea.example/kirmanak/demo",
+            clone_url: "https://gitea.example/kirmanak/demo.git",
+            default_branch: "main",
+            owner: { login: "kirmanak" },
+            private: false,
+          }),
+          getRepoFile: async (_owner: string, repo: string) => {
+            if (repo === "jumi-config" || repo === ".jumi") return { found: true as const, content: "{}\n" };
+            return { found: true as const, content: "verify:\n  run: sh check.sh\n" };
+          },
+          getPR: async () => ({
+            number: 19,
+            title: "t",
+            body: "b",
+            state: "open",
+            html_url: "https://gitea.example/kirmanak/demo/pulls/19",
+            user: { login: "alice" },
+            head: {
+              ref: "feature",
+              sha: realSha,
+              repo: { full_name: "kirmanak/demo", clone_url: "https://gitea.example/kirmanak/demo.git" },
+            },
+            base: { ref: "main", sha: realSha },
+            merged: false,
+            created_at: "",
+            updated_at: "",
+          }),
+          listIssueComments: async () =>
+            [
+              {
+                id: 101,
+                body: "please fix the typo in app.txt",
+                user: { login: "alice" },
+                created_at: "",
+              },
+            ] as never,
+        } as never);
+        const config = makeWorkerConfig({ workdir: work!, home: home!, harnessMode: "pi" });
+        let depsCalls = 0;
+        const seams = workerLoopbackSeams(
+          [...EDIT_STEPS_PREFIX, { providerError: { status: 400, errorMessage: rejection } }],
+          {
+            onPiCreditExhausted: (observation) => observations.push(observation),
+            verifyRunScript: async () => ({ status: "failed", exitCode: 1, output: "still broken", durationMs: 1 }),
+            prepareCheckout: async (workdir: string) => {
+              const { rm } = await import("node:fs/promises");
+              await rm(workdir, { recursive: true, force: true });
+              git(process.cwd(), ["clone", "-q", bare!, workdir]);
+              git(workdir, ["checkout", "-qB", "feature", "origin/feature"]);
+              return {
+                branch: "feature",
+                headSha: realSha,
+                env: { ...process.env, GIT_ALLOW_PROTOCOL: "file" },
+                cleanup: async () => undefined,
+              };
+            },
+          }
+        );
+        const origSessionDeps = seams.sessionDepsFor;
+        if (!origSessionDeps) throw new Error("loopback seams missing");
+        seams.sessionDepsFor = async (route, sessionId) => {
+          depsCalls += 1;
+          return origSessionDeps(route, sessionId);
+        };
+        const tick = await processWorkerTick(
+          store,
+          config,
+          api as unknown as IssueApi,
+          "worker-1",
+          {
+            piDeployment: goDeployment(),
+            piSeams: seams,
+          },
+          (message) => logs.push(message)
+        );
+        expect(tick).toBe("processed");
+        expect(depsCalls).toBe(1);
+        expect(observations).toEqual([
+          { reason: PI_CREDIT_EXHAUSTED_REASON, role: "follow-up", route: "pi-go-spark", fundingPool: "go-pool" },
+        ]);
+        expect(api.callsTo("createPullRequest")).toHaveLength(0);
+        expect(api.callsTo("updatePullRequestBody")).toHaveLength(0);
+        expect(gitOut(bare!, ["show", "feature:app.txt"])).toBe("broken");
+        const row = await store.get(1);
+        expect(row?.state).toBe("skipped");
+        expect(row?.resultReason).toBe(PI_VERIFY_REPAIR_CREDIT_SKIP_REASON);
+        expect(row?.error ?? null).toBeNull();
+        expect(row?.piOutcome).toBe("ok");
+        expect((row as unknown as { piTokensInput?: number }).piTokensInput).toBe(5);
+        const intent = await store.provenance.getIntent(1);
+        expect(intent?.status).toBe("abandoned");
+        expect(intent?.error).toBe(PI_VERIFY_REPAIR_CREDIT_SKIP_REASON);
+        const joinedLogs = logs.join("\n");
+        expect(joinedLogs).toContain(PI_VERIFY_REPAIR_CREDIT_SKIP_REASON);
+        expect(joinedLogs).not.toContain(suffix);
+        expect(joinedLogs).not.toContain(rejection);
+      }
+    );
+  });
+
+  test("expired lease after a saved credit skip recovers the fixed reason on reclaim without another model call", async () => {
+    unsandboxed();
+    await withTempDirs(
+      ["jumi-pi-credit-rhome-", "jumi-pi-credit-rwork-", "jumi-pi-credit-rbare-", "jumi-pi-credit-rseed-"],
+      async (home, work, bare, seed) => {
+        await seedBare(bare!, seed!);
+        const suffix = "DISTINCTIVE_RECLAIM_SUFFIX_1417";
+        const rejection = `${ANTHROPIC_CREDIT} ${suffix}`;
+        expect(rejection.length).toBeLessThan(500);
+        const store = new MemoryReviewJobStore();
+        await store.enqueueIssue(makeIssueJob());
+        // Expire the lease immediately after the skip is saved, before the
+        // tick's final settlement, leaving no overriding row error.
+        const originalSave = store.saveResult.bind(store);
+        let expired = false;
+        store.saveResult = async (
+          id: number,
+          leasedBy: string,
+          result: Parameters<MemoryReviewJobStore["saveResult"]>[2]
+        ) => {
+          await originalSave(id, leasedBy, result);
+          if (!expired && result.kind === "skip") {
+            expired = true;
+            await store.expireLease(id, leasedBy);
+          }
+        };
+        const observations: PiJobCreditExhaustedObservation[] = [];
+        const logs: string[] = [];
+        const api = verifyApi("verify:\n  run: sh check.sh\n");
+        const config = makeWorkerConfig({ workdir: work!, home: home!, harnessMode: "pi" });
+        let depsCalls = 0;
+        const seams = workerLoopbackSeams(
+          [...EDIT_STEPS_PREFIX, { providerError: { status: 400, errorMessage: rejection } }],
+          {
+            onPiCreditExhausted: (observation) => observations.push(observation),
+            verifyRunScript: async () => ({ status: "failed", exitCode: 1, output: "still broken", durationMs: 1 }),
+            prepareCheckout: cloneCheckout(bare!, "jumi/issue-12-fix-the-thing"),
+          }
+        );
+        const origSessionDeps = seams.sessionDepsFor;
+        if (!origSessionDeps) throw new Error("loopback seams missing");
+        seams.sessionDepsFor = async (route, sessionId) => {
+          depsCalls += 1;
+          return origSessionDeps(route, sessionId);
+        };
+        const tick = await processWorkerTick(
+          store,
+          config,
+          api as unknown as IssueApi,
+          "worker-1",
+          {
+            piDeployment: goDeployment(),
+            piSeams: seams,
+            heartbeatMs: 60_000,
+          },
+          (message) => logs.push(message)
+        );
+        expect(tick).toBe("processed");
+        expect(expired).toBe(true);
+        expect(depsCalls).toBe(1);
+        expect(observations).toEqual([
+          { reason: PI_CREDIT_EXHAUSTED_REASON, role: "implement", route: "pi-go-spark", fundingPool: "go-pool" },
+        ]);
+        const savedRow = await store.get(1);
+        expect(savedRow?.state).toBe("leased");
+        expect(savedRow?.resultReason).toBe(PI_VERIFY_REPAIR_CREDIT_SKIP_REASON);
+        expect(savedRow?.error ?? null).toBeNull();
+        expect(logs.join("\n")).not.toContain(suffix);
+        expect(logs.join("\n")).not.toContain(rejection);
+        const reclaimLogs: string[] = [];
+        const summary = await reclaimExpiredWorkerJobs(store, 2, (message) => reclaimLogs.push(message), {
+          api: api as never,
+          botUsername: "jumi",
+        });
+        expect(summary).toEqual({ requeued: 0, published: 1 });
+        // Recovery publishes the confirmed saved result without inference.
+        expect(depsCalls).toBe(1);
+        const commentBodies = [
+          ...api.callsTo("createIssueComment").map((call) => String(call.args[3] ?? "")),
+          ...api.callsTo("updateIssueComment").map((call) => String(call.args[3] ?? "")),
+        ];
+        expect(commentBodies.some((body) => body.includes(PI_VERIFY_REPAIR_CREDIT_SKIP_REASON))).toBe(true);
+        expect(commentBodies.join("\n")).not.toContain(suffix);
+        expect(commentBodies.join("\n")).not.toContain(rejection);
+        expect(reclaimLogs.join("\n")).not.toContain(suffix);
+        expect(reclaimLogs.join("\n")).not.toContain(rejection);
+        const row = await store.get(1);
+        // Current recovery state is preserved: the saved skip publishes as a
+        // failed row on reclaim, still carrying only the fixed reason.
+        expect(row?.state).toBe("failed");
+        expect(row?.resultReason).toBe(PI_VERIFY_REPAIR_CREDIT_SKIP_REASON);
+      }
+    );
+  });
+
+  test("intent abandon failure does not block a credit-skip settlement", async () => {
+    unsandboxed();
+    await withTempDirs(
+      ["jumi-pi-credit-ihome-", "jumi-pi-credit-iwork-", "jumi-pi-credit-ibare-", "jumi-pi-credit-iseed-"],
+      async (home, work, bare, seed) => {
+        await seedBare(bare!, seed!);
+        const suffix = "DISTINCTIVE_INTENT_SUFFIX_1417";
+        const rejection = `${ANTHROPIC_CREDIT} ${suffix}`;
+        const store = new MemoryReviewJobStore();
+        await store.enqueueIssue(makeIssueJob());
+        const provenance = store.provenance as unknown as {
+          abandonIntent: (jobId: number, reason?: string) => Promise<void>;
+        };
+        provenance.abandonIntent = async () => {
+          throw new Error("intent store unavailable");
+        };
+        const observations: PiJobCreditExhaustedObservation[] = [];
+        const logs: string[] = [];
+        const api = verifyApi("verify:\n  run: sh check.sh\n");
+        const config = makeWorkerConfig({ workdir: work!, home: home!, harnessMode: "pi" });
+        const tick = await processWorkerTick(
+          store,
+          config,
+          api as unknown as IssueApi,
+          "worker-1",
+          {
+            piDeployment: goDeployment(),
+            piSeams: workerLoopbackSeams(
+              [...EDIT_STEPS_PREFIX, { providerError: { status: 400, errorMessage: rejection } }],
+              {
+                onPiCreditExhausted: (observation) => observations.push(observation),
+                verifyRunScript: async () => ({ status: "failed", exitCode: 1, output: "still broken", durationMs: 1 }),
+                prepareCheckout: cloneCheckout(bare!, "jumi/issue-12-fix-the-thing"),
+              }
+            ),
+          },
+          (message) => logs.push(message)
+        );
+        expect(tick).toBe("processed");
+        expect(observations).toEqual([
+          { reason: PI_CREDIT_EXHAUSTED_REASON, role: "implement", route: "pi-go-spark", fundingPool: "go-pool" },
+        ]);
+        expect(api.callsTo("createPullRequest")).toHaveLength(0);
+        const row = await store.get(1);
+        expect(row?.state).toBe("skipped");
+        expect(row?.resultReason).toBe(PI_VERIFY_REPAIR_CREDIT_SKIP_REASON);
+        expect((row as unknown as { piTokensInput?: number }).piTokensInput).toBe(5);
+        // The stub really fired (settlement logged it) yet never blocked the
+        // skipped settlement above; the intent simply stays pending.
+        expect(logs.join("\n")).toContain("provenance abandon unavailable");
+        expect(logs.join("\n")).not.toContain(suffix);
+        expect(logs.join("\n")).not.toContain(rejection);
+        const intent = await store.provenance.getIntent(1);
+        expect(intent?.status).toBe("pending");
+      }
+    );
+  });
+
+  test("balance phrase in failed verify output alone yields no credit observation or skip for a healthy repair", async () => {
+    unsandboxed();
+    await withTempDirs(
+      ["jumi-pi-credit-vohome-", "jumi-pi-credit-vowork-", "jumi-pi-credit-vobare-", "jumi-pi-credit-voseed-"],
+      async (_home, work, bare, seed) => {
+        await seedBare(bare!, seed!);
+        const workdir = join(work!, "checkout");
+        git(process.cwd(), ["clone", "-q", bare!, workdir]);
+        const suffix = "DISTINCTIVE_VERIFY_OUTPUT_SUFFIX_1417";
+        const deps = await makeLoopback([
+          ...EDIT_STEPS_PREFIX,
+          { tool: "edit", args: { path: "app.txt", edits: [{ oldText: "intermediate", newText: "fixed" }] } },
+          { text: "repair done" },
+        ]);
+        let verifyCalls = 0;
+        const outcome = await invokePiWorkerWithVerify({
+          workdir,
+          store: new WorkerResultStore(),
+          intent: "follow-up",
+          kind: "follow-up",
+          workerPrompt: "fix it",
+          deps,
+          sandboxProbe: { available: true },
+          timeoutMs: 60_000,
+          logger: () => undefined,
+          routeName: "pi-go-spark",
+          activeVerify: { run: "sh check.sh", kinds: ["implement", "followup"] },
+          verifyTimeoutMs: 10_000,
+          verifyAttempts: 1,
+          verifyRunScript: async () => {
+            verifyCalls += 1;
+            return verifyCalls === 1
+              ? { status: "failed", exitCode: 1, output: `${ANTHROPIC_CREDIT} ${suffix}`, durationMs: 1 }
+              : { status: "ok", exitCode: 0, output: "ok", durationMs: 1 };
+          },
+          log: () => undefined,
+        });
+        expect(verifyCalls).toBe(2);
+        expect(outcome.creditExhausted).toBeUndefined();
+        expect(outcome.quotaSkip).toBeUndefined();
+        expect(outcome.adapterResult.kind).toBe("ok");
+        expect(outcome.adapterResult.usage?.inputTokens).toBe(6);
+        expect((await readFile(join(workdir, "app.txt"), "utf8")).trim()).toBe("fixed");
       }
     );
   });
