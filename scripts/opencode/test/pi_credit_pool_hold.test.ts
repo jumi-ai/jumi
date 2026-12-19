@@ -2,9 +2,15 @@ import { describe, expect, test } from "bun:test";
 import { rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { buildBoardGroups } from "../src/board.ts";
+import { CI_LOOKUP_BACKOFF_MS, CI_LOOKUP_FAILED_REASON, encodeCiLookupMarker } from "../src/ci.ts";
 import { readConflictLatch } from "../src/conflict.ts";
 import { makeIssueApi, makeReviewApi } from "../src/forge_fake.ts";
 import { encodeInfraMarker } from "../src/infra.ts";
+import {
+  decidePiConflictBaseMovedRetry,
+  PI_CONFLICT_BASE_MOVED_MAX_ATTEMPTS,
+  PI_CONFLICT_BASE_MOVED_PREFIX,
+} from "../src/pi_conflict_retry.ts";
 import type { PiCreditJobHooks } from "../src/pi_credit_flow.ts";
 import { piCreditRuntimeForJob } from "../src/pi_credit_flow.ts";
 import { encodePiFinalRetryMarker, parsePiFinalRetryMarker } from "../src/pi_final_retry.ts";
@@ -78,7 +84,7 @@ function deployment(allowlist: string[]) {
   return { mode: "pi" as const, catalog: catalog(), allowlist };
 }
 
-function reviewApi(prOverrides: Record<string, unknown> = {}) {
+function reviewApi(prOverrides: Record<string, unknown> = {}, apiOverrides: Record<string, unknown> = {}) {
   return makeReviewApi({
     getRepo: async () => ({
       name: "demo",
@@ -109,6 +115,7 @@ function reviewApi(prOverrides: Record<string, unknown> = {}) {
     listIssueComments: async () => [],
     listPullReviews: async () => [],
     listPullReviewComments: async () => [],
+    ...apiOverrides,
   });
 }
 
@@ -1236,6 +1243,173 @@ describe("pi conflict credit deferral", () => {
           expect((await store.get(1))?.state).toBe("succeeded");
         }
       );
+    });
+  });
+});
+
+async function advanceConflictBaseTo(bare: string, seed: string, content: string): Promise<string> {
+  git(seed, ["checkout", "-q", "main"]);
+  await writeFile(join(seed, "app.txt"), content);
+  git(seed, ["add", "-A"]);
+  git(seed, ["commit", "-qm", "advance base"]);
+  const sha = gitOut(seed, ["rev-parse", "HEAD"]);
+  git(seed, ["push", "-q", bare, "main:main"]);
+  return sha;
+}
+
+describe("pi credit deferral preserves carried retry budgets", () => {
+  test("carried CI lookup budget continues on absent CI and exhausts on lookup failure", async () => {
+    await withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" }, async () => {
+      const t0 = Date.UTC(2026, 6, 1);
+      const firstFailAt = t0 - 1_000;
+      const store = new MemoryReviewJobStore();
+      await store.enqueue(makeJob({ owner: "o", repo: "r", prNumber: 7, headSha: HEAD, delivery: "d-ci-1" }));
+      const leased = (await store.lease("seed", 30_000, new Date(t0 - 1_000), ["review"]))!;
+      const creditMarker = encodePiCreditDeferMarker({
+        untilMs: t0,
+        pool: "pool-a",
+        carriedMarker: encodeCiLookupMarker(3, firstFailAt),
+      });
+      expect(await store.requeueInfra(leased.id, "seed", 1_000, creditMarker, new Date(t0 - 1_000), null)).toBe(true);
+      expect(
+        await processEngineTick(
+          store,
+          makeConfig({ harnessMode: "pi", forge: "gitea" }),
+          reviewApi({}, { listCommitStatuses: async () => [] }) as never,
+          "engine-1",
+          { now: () => t0, piDeployment: deployment(["route-a"]), piSeams: { sandboxAvailable: true } },
+          () => undefined
+        )
+      ).toBe("processed");
+      const row = await store.get(1);
+      expect(row?.state).toBe("queued");
+      expect(row?.error).toBe(encodeCiLookupMarker(4, firstFailAt));
+      expect(row?.leasedUntil).toBe(t0 + CI_LOOKUP_BACKOFF_MS[3]);
+    });
+
+    await withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" }, async () => {
+      const t0 = Date.UTC(2026, 6, 1);
+      const firstFailAt = t0 - 1_000;
+      const store = new MemoryReviewJobStore();
+      await store.enqueue(makeJob({ owner: "o", repo: "r", prNumber: 7, headSha: HEAD, delivery: "d-ci-2" }));
+      const leased = (await store.lease("seed", 30_000, new Date(t0 - 1_000), ["review"]))!;
+      const creditMarker = encodePiCreditDeferMarker({
+        untilMs: t0,
+        pool: "pool-a",
+        carriedMarker: encodeCiLookupMarker(7, firstFailAt),
+      });
+      expect(await store.requeueInfra(leased.id, "seed", 1_000, creditMarker, new Date(t0 - 1_000), null)).toBe(true);
+      const down = async () => {
+        throw new Error("CI API down");
+      };
+      expect(
+        await processEngineTick(
+          store,
+          makeConfig({ harnessMode: "pi", forge: "gitea" }),
+          reviewApi({}, { listCommitStatuses: down, listCheckRuns: down, listActionJobs: down }) as never,
+          "engine-1",
+          { now: () => t0, piDeployment: deployment(["route-a"]), piSeams: { sandboxAvailable: true } },
+          () => undefined
+        )
+      ).toBe("processed");
+      const row = await store.get(1);
+      expect(row?.state).toBe("failed");
+      expect(row?.resultReason).toBe(CI_LOOKUP_FAILED_REASON);
+      expect(row?.error ?? "").not.toContain("ci-lookup-retry:");
+    });
+  });
+
+  test("carried conflict base-moved budget continues and exhausts after a credit deferral", async () => {
+    await withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" }, async () => {
+      const runConflictTick = async (carriedCount: number) => {
+        const t0 = Date.now() + 60_000;
+        const firstHit = t0 - 10_000;
+        let carried = "";
+        for (let i = 1; i <= carriedCount; i++) {
+          const decision = decidePiConflictBaseMovedRetry(carried || null, firstHit, "base-a");
+          if (decision.action !== "requeue") throw new Error("expected requeue while building carried marker");
+          carried = decision.marker;
+        }
+        const store = new MemoryReviewJobStore();
+        return withTempDirs(
+          ["jumi-pi-cbmh-", "jumi-pi-cbmw-", "jumi-pi-cbmb-", "jumi-pi-cbms-"],
+          async (home, work, bare, seed) => {
+            await seedConflictBare(bare!, seed!);
+            const realHead = gitOut(bare!, ["rev-parse", "feature"]);
+            const realBase = gitOut(bare!, ["rev-parse", "main"]);
+            await store.enqueueIssue(makeIssueJob({ mode: "conflict", prNumber: 19, headSha: realHead }));
+            const seedLease = (await store.lease("seed", 60_000, new Date(t0 - 1_000), ["conflict"]))!;
+            const creditMarker = encodePiCreditDeferMarker({
+              untilMs: t0,
+              pool: "pool-a",
+              carriedMarker: carried,
+            });
+            expect(
+              await store.requeueInfra(seedLease.id, "seed", 1_000, creditMarker, new Date(t0 - 1_000), null)
+            ).toBe(true);
+            const api = workerApi({
+              getPR: async () => ({
+                number: 19,
+                title: "t",
+                body: "b",
+                state: "open" as const,
+                html_url: "x",
+                user: { login: "alice" },
+                head: { ref: "feature", sha: realHead, repo: { full_name: "demo", clone_url: "x" } },
+                base: { ref: "main", sha: realBase },
+                merged: false,
+                created_at: "",
+                updated_at: "",
+              }),
+            });
+            const config = makeWorkerConfig({ workdir: work!, home: home!, harnessMode: "pi" });
+            let newBase: string | undefined;
+            const steps: LoopbackStep[] = [
+              { tool: "write", args: { path: "app.txt", content: "resolved\n" } },
+              { tool: "jumi_set_pr_body", args: { markdown: "resolved" } },
+              { tool: "jumi_set_handoff", args: { notes: "resolved" } },
+              { text: "resolved" },
+            ];
+            expect(
+              await processWorkerTick(
+                store,
+                config,
+                api,
+                "worker-1",
+                {
+                  now: () => t0,
+                  piDeployment: deployment(["route-a"]),
+                  piSeams: {
+                    sandboxAvailable: true,
+                    prepareCheckout: cloneConflictCheckout(bare!),
+                    sessionDepsFor: async (route) => {
+                      if (route.name !== "route-a") throw new Error("no second route expected");
+                      newBase = await advanceConflictBaseTo(bare!, seed!, "main moved\n");
+                      const { runtime, model } = await makeLoopback(
+                        `credit-base-moved-${carriedCount}-${Date.now()}`,
+                        steps
+                      );
+                      return { modelRuntime: runtime, model, allowedFetchHosts: ["127.0.0.1"] as const };
+                    },
+                  },
+                },
+                () => undefined
+              )
+            ).toBe("processed");
+            const row = await store.get(1);
+            return { row, newBase };
+          }
+        );
+      };
+
+      const continued = await runConflictTick(1);
+      expect(continued.row?.state).toBe("queued");
+      expect(continued.row?.error?.startsWith(`${PI_CONFLICT_BASE_MOVED_PREFIX}2:`)).toBe(true);
+      expect(continued.row?.error).toContain(continued.newBase!.slice(0, 12));
+
+      const exhausted = await runConflictTick(PI_CONFLICT_BASE_MOVED_MAX_ATTEMPTS - 1);
+      expect(exhausted.row?.state).not.toBe("queued");
+      expect(`${exhausted.row?.error ?? ""} ${exhausted.row?.resultReason ?? ""}`).toContain("beyond the retry budget");
     });
   });
 });

@@ -60,6 +60,7 @@ import { ownerPolicyField } from "./owner_required_gate.ts";
 import { pullAuthorCanPush } from "./permissions.ts";
 import { settlePiCreditFailure } from "./pi_credit_flow.ts";
 import { isPiFinalRetryMarker } from "./pi_final_retry.ts";
+import { effectivePiRetryError } from "./pi_pool_hold.ts";
 import { isPiReviewTimeoutReason } from "./pi_profiles.ts";
 import {
   assertPiShutdownReleaseSettled,
@@ -1328,7 +1329,7 @@ async function settleCiLookupFailure(
     logger(`ci-lookup-rewake ${row.jobKey}`);
     return;
   }
-  const decision = decideCiLookupRetry(row.error, nowMs);
+  const decision = decideCiLookupRetry(effectivePiRetryError(row.error), nowMs);
   if (decision.action === "requeue") {
     const ok = await store.requeueInfra(row.id, leasedBy, decision.backoffMs, decision.marker, new Date(nowMs), null);
     if (!ok) {
@@ -1369,7 +1370,7 @@ async function settleCiAbsent(
     logger(`ci-absent-rewake ${row.jobKey}`);
     return undefined;
   }
-  const decision = decideCiLookupRetry(row.error, nowMs);
+  const decision = decideCiLookupRetry(effectivePiRetryError(row.error), nowMs);
   if (decision.action === "requeue") {
     const ok = await store.requeueInfra(row.id, leasedBy, decision.backoffMs, decision.marker, new Date(nowMs), null);
     if (!ok) {
@@ -1974,7 +1975,7 @@ export async function processEngineTick(
       if (await settleEngineRateLimitCancel(store, row, leasedBy, logger, nowMs)) return "processed";
       const waitMs = githubRateLimitRetryAfterMs(err, nowMs);
       const resetAtMs = githubRateLimitResetAtMs(err);
-      const decision = decideGithubRateLimitRetry(row.error, nowMs, waitMs, resetAtMs);
+      const decision = decideGithubRateLimitRetry(effectivePiRetryError(row.error), nowMs, waitMs, resetAtMs);
       if (decision.action === "requeue") {
         try {
           const ok = await store.requeueInfra(

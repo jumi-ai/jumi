@@ -19,6 +19,7 @@ import {
   piConflictBaseMovedMessage,
 } from "./pi_conflict_retry.ts";
 import { runPiParentGit } from "./pi_parent_git.ts";
+import { effectivePiRetryError } from "./pi_pool_hold.ts";
 
 function piLines(text: string): string[] {
   return text
@@ -285,7 +286,7 @@ async function settlePiConflictBaseMoved(
         latestBaseSha: newest,
       });
   const decision = decidePiConflictBaseMovedRetry(
-    settlement.prevError ?? null,
+    effectivePiRetryError(settlement.prevError) ?? null,
     settlement.nowMs(),
     readFailed ? observed : newest
   );
