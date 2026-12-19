@@ -35,7 +35,6 @@ import {
   handleBulkHttpRequest,
 } from "./bulk_requeue.ts";
 import { describeGithubRateLimitWait, isGithubRateLimitWaitMarker } from "./github_rate_limit.ts";
-
 import {
   disabledKickWhy,
   isFailingVerdictRow,
@@ -51,6 +50,7 @@ import {
   parseStuckKickBody,
   rawKickIdOf,
 } from "./kick.ts";
+import { describePiCreditDeferWait, isPiCreditWaitMarker } from "./pi_pool_hold.ts";
 import { parseSkipWhy } from "./pr_decision.ts";
 import { fetchRequeueForgeSnapshot } from "./requeue_gate.ts";
 import type { KickLogRecord, ReviewJobRecord, ReviewJobStore } from "./review_jobs.ts";
@@ -473,6 +473,8 @@ function inflightItem(row: ReviewJobRecord, forge?: string): BoardItem {
   let message = inflightMessage(row.kind, row.state);
   if (isGithubRateLimitWaitMarker(row.error)) {
     message = `${capitalizeKind(row.kind)} is ${describeGithubRateLimitWait(row.error)}.`;
+  } else if (isPiCreditWaitMarker(row.error)) {
+    message = `${capitalizeKind(row.kind)} is ${describePiCreditDeferWait(row.error)}.`;
   }
   const item: BoardItem = {
     reason,

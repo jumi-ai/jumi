@@ -548,6 +548,7 @@ async function maybeRecordPiConflictMergeThrow(
   if (isAbortError(err)) return;
   const name = (err as { name?: unknown }).name;
   if (name === "PiQuotaWaitError" || name === "PiInfraRetryError" || name === "PiFinalRetryParkError") return;
+  if (name === "PiCreditDeferError" || name === "PiCreditFenceError" || name === "PiPoolHoldLedgerError") return;
   await recordPiConflictMergeThrow({
     home: jobOpts.config.home,
     owner: jobOpts.owner,

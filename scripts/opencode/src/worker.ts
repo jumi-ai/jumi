@@ -31,6 +31,7 @@ import { piSeamsWithClock } from "./infra_reconcile.ts";
 import { loadOwnerLoginLists } from "./owner_login_lists.ts";
 import { ownerPolicyField } from "./owner_required_gate.ts";
 import { isPiConflictBaseMovedError } from "./pi_conflict_retry.ts";
+import { settlePiCreditFailure } from "./pi_credit_flow.ts";
 import {
   admitFreshGithubPiIssueJob,
   isPiFreshPrLookupError,
@@ -1287,6 +1288,11 @@ export async function processWorkerTick(
                   issueNumber: job.issueNumber,
                 },
                 ledger: store,
+                credit: {
+                  poolHolds: store.piPoolHolds,
+                  ledger: store,
+                  fence: { jobId: row.id, leasedBy, generation: payloadGenerationOf(row.payload) },
+                },
                 skipLatches: shared.skipLatches,
                 ...(extras.piSeams ? { seams: piSeamsWithClock(extras.piSeams, extras.now) } : {}),
                 reviewQueue: store,
@@ -1642,6 +1648,26 @@ export async function processWorkerTick(
       const baseMessage = errorMessage(err);
       const triedSuffix = describeTriedRunnersSuffix(err);
       logger(`worker job ${row.jobKey} failed: ${baseMessage}${triedSuffix ? ` ${triedSuffix}` : ""}`);
+    }
+    {
+      const credit = await settlePiCreditFailure({
+        store,
+        row,
+        leasedBy,
+        err,
+        nowMs: () => extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now(),
+        logger,
+        role: "worker",
+      });
+      if (credit === "cancelled") {
+        await settleObservedCancel(row.owner, row.repo, row.issueNumber ?? 0, row.jobKey);
+        await rependWorkerProvenance(store, row.id);
+        return "processed";
+      }
+      if (credit === "handled") {
+        await rependWorkerProvenance(store, row.id);
+        return "processed";
+      }
     }
     if (isQuotaWaitError(err)) {
       const failedRunner = failedRunnerNameForWorkerRetry(config, err);

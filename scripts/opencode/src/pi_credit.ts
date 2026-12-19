@@ -23,6 +23,19 @@ export interface PiJobCreditExhaustedObservation extends PiCreditExhaustedObserv
   fundingPool: string;
 }
 
+/**
+ * Fixed settlement reason for a same-session Pi verify repair that ended in
+ * confirmed credit exhaustion (jumi#1417). Never derived from the provider
+ * error text (up to 500 chars of which previously became the skip reason and
+ * could be republished on reclaim): the returned reason, the saved
+ * `result_reason`, and the abandoned intent error all carry exactly this
+ * string, so settlement logs, board reads, and recovery comments stay free
+ * of provider text. Ordinary quota without the typed credit reason keeps its
+ * existing reason.
+ */
+export const PI_VERIFY_REPAIR_CREDIT_SKIP_REASON =
+  "Pi verify repair skipped because provider credit is exhausted" as const;
+
 /** Typed credit reason on one adapter result, or `undefined` (quota subtype only). */
 export function piCreditReasonOf(result: PiAdapterResult): PiQuotaReason | undefined {
   return result.kind === "quota" && result.quota?.reason === PI_CREDIT_EXHAUSTED_REASON

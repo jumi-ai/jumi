@@ -9,7 +9,7 @@
 
 import type { PiAttemptStamp } from "./pi_attempt.ts";
 import type { PiHopAttempt, PiHopResult } from "./pi_hop.ts";
-import type { PiAdapterResult, PiResolvedRoute } from "./pi_profiles.ts";
+import { PI_CREDIT_EXHAUSTED_REASON, type PiAdapterResult, type PiResolvedRoute } from "./pi_profiles.ts";
 
 interface HopTerminalInput {
   route: PiResolvedRoute;
@@ -20,11 +20,53 @@ interface HopTerminalInput {
   statedQuotaResetAtMs?: number | undefined;
 }
 
-/**
- * Terminal `PiHopResult` for the route that ended the hop: a denial is
- * refused, quota/policy/other failures fail, and only a quota outcome
- * carries the provider-stated reset.
- */
+/** Credit-hold deferral for an all-held chain; a non-credit failure in `continuing` wins. */
+export function hopCreditDeferral(input: {
+  admittedRoutes: readonly PiResolvedRoute[];
+  creditHeldUntil: ReadonlyMap<string, number>;
+  attempts: PiHopAttempt[];
+  exhaustedPools: Iterable<string>;
+  continuing?: { route: PiResolvedRoute; result: PiAdapterResult; stamp: PiAttemptStamp } | undefined;
+  statedQuotaResetAtMs?: number | undefined;
+}): PiHopResult | undefined {
+  const { admittedRoutes, creditHeldUntil, continuing, attempts, exhaustedPools, statedQuotaResetAtMs } = input;
+  if (admittedRoutes.length === 0) return undefined;
+  if (!admittedRoutes.every((route) => creditHeldUntil.has(route.fundingPool))) return undefined;
+  if (
+    continuing &&
+    !(continuing.result.kind === "quota" && continuing.result.quota?.reason === PI_CREDIT_EXHAUSTED_REASON)
+  ) {
+    return undefined;
+  }
+  const pools: string[] = [];
+  let earliest = Number.POSITIVE_INFINITY;
+  let earliestPool = "";
+  for (const route of admittedRoutes) {
+    if (!pools.includes(route.fundingPool)) pools.push(route.fundingPool);
+    const until = creditHeldUntil.get(route.fundingPool);
+    if (until !== undefined && until < earliest) {
+      earliest = until;
+      earliestPool = route.fundingPool;
+    }
+  }
+  if (earliestPool && pools[0] !== earliestPool) pools.unshift(...pools.splice(pools.indexOf(earliestPool), 1));
+  return {
+    status: "deferred",
+    ...(continuing ? { route: continuing.route, result: continuing.result, stamp: continuing.stamp } : {}),
+    attempts,
+    exhaustedPools: [...exhaustedPools],
+    creditHeldPools: pools,
+    holdUntilMs: Number.isFinite(earliest) ? earliest : Date.now(),
+    ...(statedQuotaResetAtMs !== undefined ? { quotaResetAtMs: statedQuotaResetAtMs } : {}),
+    reason: "deferred:credit-hold",
+  };
+}
+
+export function isPiHopPropagatedError(err: unknown): boolean {
+  const name = (err as { name?: unknown } | null)?.name;
+  return name === "PiPoolHoldLedgerError" || name === "PiCreditFenceError" || name === "PiCreditDeferError";
+}
+
 export function hopTerminalResult(input: HopTerminalInput): PiHopResult {
   const { route, result, stamp, attempts, exhaustedPools, statedQuotaResetAtMs } = input;
   if (result.kind === "denied") {

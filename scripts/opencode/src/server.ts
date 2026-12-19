@@ -32,7 +32,7 @@ import type { Engine } from "./engine.ts";
 import { thrownRunner } from "./engine.ts";
 import { settleEngineRateLimitGiveUp, settleEngineVisibilityExhausted } from "./engine_rate_limit_settle.ts";
 import { publishedJobResult, publishedState, settleFailedEngineRow } from "./engine_settle.ts";
-import { webhookWakeDeliveryFallback } from "./followup_wake_causes.ts";
+import { payloadGenerationOf, webhookWakeDeliveryFallback } from "./followup_wake_causes.ts";
 import { createForge, type Forge, type Tracker } from "./forge.ts";
 import { forgeCapabilities } from "./forge_capabilities.ts";
 import {
@@ -59,7 +59,9 @@ import { ensureOpenCodeWellKnownAuth } from "./opencode_auth.ts";
 import { adoptOpenCodeDbCredentials } from "./opencode_credentials.ts";
 import { ownerPolicyField } from "./owner_required_gate.ts";
 import { pullAuthorCanPush } from "./permissions.ts";
+import { settlePiCreditFailure } from "./pi_credit_flow.ts";
 import { isPiFinalRetryMarker } from "./pi_final_retry.ts";
+import { effectivePiRetryError } from "./pi_pool_hold.ts";
 import { isPiReviewTimeoutReason } from "./pi_profiles.ts";
 import {
   assertPiShutdownReleaseSettled,
@@ -1329,7 +1331,7 @@ async function settleCiLookupFailure(
     logger(`ci-lookup-rewake ${row.jobKey}`);
     return;
   }
-  const decision = decideCiLookupRetry(row.error, nowMs);
+  const decision = decideCiLookupRetry(effectivePiRetryError(row.error), nowMs);
   if (decision.action === "requeue") {
     const ok = await store.requeueInfra(row.id, leasedBy, decision.backoffMs, decision.marker, new Date(nowMs), null);
     if (!ok) {
@@ -1370,7 +1372,7 @@ async function settleCiAbsent(
     logger(`ci-absent-rewake ${row.jobKey}`);
     return undefined;
   }
-  const decision = decideCiLookupRetry(row.error, nowMs);
+  const decision = decideCiLookupRetry(effectivePiRetryError(row.error), nowMs);
   if (decision.action === "requeue") {
     const ok = await store.requeueInfra(row.id, leasedBy, decision.backoffMs, decision.marker, new Date(nowMs), null);
     if (!ok) {
@@ -1426,6 +1428,11 @@ async function settleCiAbsent(
       jobId: String(row.id),
       ...(extras.skipLatches ? { skipLatches: extras.skipLatches } : {}),
       ...(typeof config.automergeEnabled === "boolean" ? { automergeEnabled: config.automergeEnabled } : {}),
+      credit: {
+        poolHolds: store.piPoolHolds,
+        ledger: store,
+        fence: { jobId: row.id, leasedBy, generation: payloadGenerationOf(row.payload) },
+      },
       ...(extras.persistResult ? { persist: extras.persistResult } : {}),
       ...(extras.abortSignal ? { abortSignal: extras.abortSignal } : {}),
       ...(extras.processShutdownSignal ? { processShutdownSignal: extras.processShutdownSignal } : {}),
@@ -1770,6 +1777,11 @@ export async function processEngineTick(
             ...(typeof effectiveConfig.automergeEnabled === "boolean"
               ? { automergeEnabled: effectiveConfig.automergeEnabled }
               : {}),
+            credit: {
+              poolHolds: store.piPoolHolds,
+              ledger: store,
+              fence: { jobId: row.id, leasedBy, generation: payloadGenerationOf(row.payload) },
+            },
             ...(extras.ciRelistDelayMs !== undefined ? { ciRelistDelayMs: extras.ciRelistDelayMs } : {}),
             ...(extras.piSeams ? { seams: piSeamsWithClock(extras.piSeams, extras.now) } : {}),
           });
@@ -1901,6 +1913,22 @@ export async function processEngineTick(
     ) {
       return "processed";
     }
+    if (!shutdown && !abort.signal.aborted) {
+      const credit = await settlePiCreditFailure({
+        store,
+        row,
+        leasedBy,
+        err,
+        nowMs: () => extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now(),
+        logger,
+        role: "engine",
+      });
+      if (credit === "handled") return "processed";
+      if (credit === "cancelled") {
+        await settleEngineRateLimitCancel(store, row, leasedBy, logger, extras.now?.() ?? Date.now());
+        return "processed";
+      }
+    }
     if (!shutdown && !abort.signal.aborted && isQuotaWaitError(err)) {
       const failedRunner = failedRunnerNameForRetry(config, err);
       // Persist the per-runner cooldown so a restart does not resurrect the
@@ -1993,7 +2021,7 @@ export async function processEngineTick(
       if (await settleEngineRateLimitCancel(store, row, leasedBy, logger, nowMs)) return "processed";
       const waitMs = githubRateLimitRetryAfterMs(err, nowMs);
       const resetAtMs = githubRateLimitResetAtMs(err);
-      const decision = decideGithubRateLimitRetry(row.error, nowMs, waitMs, resetAtMs);
+      const decision = decideGithubRateLimitRetry(effectivePiRetryError(row.error), nowMs, waitMs, resetAtMs);
       if (decision.action === "requeue") {
         try {
           const ok = await store.requeueInfra(
