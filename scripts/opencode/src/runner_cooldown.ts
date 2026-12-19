@@ -10,7 +10,7 @@ import { errorMessage } from "./util/error.ts";
 
 const RUNNER_QUOTA_COOLDOWN_DEFAULT_MS = 60 * 60 * 1000;
 const RUNNER_QUOTA_COOLDOWN_MAX_MS = 24 * 60 * 60 * 1000;
-const RUNNER_CREDIT_COOLDOWN_DEFAULT_MS = 6 * 60 * 60 * 1000;
+export const RUNNER_CREDIT_COOLDOWN_DEFAULT_MS = 6 * 60 * 60 * 1000;
 const RUNNER_AUTH_COOLDOWN_DEFAULT_MS = 30 * 60 * 1000;
 
 export interface RunnerCooldownConfig {
