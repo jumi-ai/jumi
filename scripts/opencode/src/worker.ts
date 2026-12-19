@@ -1163,6 +1163,10 @@ export async function processWorkerTick(
       nowMs: () => extras.now?.() ?? Date.now(),
       logger,
     });
+    // Admission may have cleared a stale pi-fresh-pr-lookup marker from
+    // the leased row; keep the admitted run's prevError in step so the
+    // consumed backoff marker does not leak into it.
+    if (freshAdmission.admitted) shared.previousError = row.error;
     const result = !freshAdmission.admitted
       ? { status: "skipped" as const, reason: freshAdmission.reason }
       : strictMergeOnly

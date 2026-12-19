@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { makeIssueApi } from "../src/forge_fake.ts";
 import { attachGithubRateLimitInfo } from "../src/github_rate_limit.ts";
 import {
@@ -13,10 +13,12 @@ import type { PiJobSeams } from "../src/pi_jobs.ts";
 import { PI_GO_MODEL_ID, PI_GO_PROVIDER_ID } from "../src/pi_opencode_go.ts";
 import type { PiProfileCatalog } from "../src/pi_profiles.ts";
 import type { IssueApi, Pull } from "../src/ports.ts";
-import { MemoryReviewJobStore, PI_FRESH_PR_LOOKUP_PREFIX } from "../src/review_jobs.ts";
+import { MemoryReviewJobStore, PgReviewJobStore, PI_FRESH_PR_LOOKUP_PREFIX } from "../src/review_jobs.ts";
+import type { SqlClient } from "../src/sql_client.ts";
 import { processWorkerTick, reclaimExpiredWorkerJobs } from "../src/worker.ts";
 import { makeIssueJob, makeWorkerConfig } from "./fixtures.ts";
 import { withTempDirs } from "./harness/temp.ts";
+import { describePg, openTestSqlClient, pgDatabaseUrl } from "./pg.ts";
 
 const OWNER = "kirmanak";
 const REPO = "demo";
@@ -454,6 +456,153 @@ describe("fresh GitHub Pi PR admission unknown decisions", () => {
   });
 });
 
+describe("fresh admission marker reset and strict branch-prefix read", () => {
+  const NOT_FOUND_OWNER = new Error(
+    "GitHub API GET https://example.invalid/repos/kirmanak/jumi-config → 404: not found"
+  );
+
+  async function admitFixture(
+    pulls: Pull[],
+    apiExtra: Record<string, unknown> = {}
+  ): Promise<{
+    store: MemoryReviewJobStore;
+    leased: { id: number };
+    marker: string;
+    listCalls: () => number;
+    admit: (leasedBy?: string) => Promise<{ admitted: boolean }>;
+  }> {
+    const store = new MemoryReviewJobStore();
+    const job = makeIssueJob({
+      owner: OWNER,
+      repo: REPO,
+      issueNumber: ISSUE,
+      title: "Fix the thing",
+      body: "Please implement this.",
+      defaultBranch: "main",
+      cloneUrl: `https://github.example/${OWNER}/${REPO}.git`,
+    });
+    await store.enqueueIssue(job);
+    const t0 = 1_700_000_000_000;
+    const first = await store.lease("worker-1", 60_000, new Date(t0), ["implement"]);
+    if (!first) throw new Error("seed lease failed");
+    const decision = decidePiFreshPrLookupRetry(null, t0);
+    if (decision.action !== "requeue") throw new Error("expected requeue decision");
+    await store.requeueInfra(first.id, "worker-1", decision.backoffMs, decision.marker, new Date(t0), null, undefined);
+    const leased = await store.lease("worker-2", 60_000, new Date(t0 + decision.backoffMs + 1), ["implement"]);
+    if (!leased) throw new Error("second lease failed");
+    let listCalls = 0;
+    const api = {
+      getRepo: async () => ({ default_branch: "main" }),
+      getRepoFile: async () => ({ found: false }),
+      listOpenPulls: async () => {
+        listCalls++;
+        return pulls;
+      },
+      ...apiExtra,
+    };
+    return {
+      store,
+      leased,
+      marker: decision.marker,
+      listCalls: () => listCalls,
+      admit: (leasedBy = "worker-2") =>
+        admitFreshGithubPiIssueJob({
+          api,
+          store,
+          row: leased,
+          leasedBy,
+          job,
+          kind: "implement",
+          forge: "github",
+          isPi: true,
+          strictMergeOnly: false,
+          botUsername: BOT,
+          nowMs: () => t0 + decision.backoffMs + 1,
+        } as never),
+    };
+  }
+
+  test("successful admission clears the lookup-retry marker under the lease fence", async () => {
+    const fixture = await admitFixture([]);
+    expect((await fixture.store.get(fixture.leased.id))?.error).toBe(fixture.marker);
+    expect((await fixture.admit()).admitted).toBe(true);
+    expect((await fixture.store.get(fixture.leased.id))?.error).toBeNull();
+  });
+
+  test("the marker clear does not land under a foreign lease", async () => {
+    const fixture = await admitFixture([]);
+    expect((await fixture.admit("worker-99")).admitted).toBe(true);
+    expect((await fixture.store.get(fixture.leased.id))?.error).toBe(fixture.marker);
+  });
+
+  test("an expired admitted lease reclaims without the stale lookup marker", async () => {
+    const fixture = await admitFixture([]);
+    const expiredAt = new Date(1_700_000_000_000 + 120_000);
+    const { requeued } = await fixture.store.reclaimExpired(5, expiredAt, 1_000, ["implement"]);
+    expect(requeued).toHaveLength(1);
+    expect(requeued[0]?.error).toBeNull();
+    expect((await fixture.store.get(fixture.leased.id))?.error).toBeNull();
+  });
+
+  test("a transient settings-read failure leaves the decision unknown instead of admitting on the default prefix", async () => {
+    const customBranchPr = pull({
+      body: "unrelated work",
+      head: { ref: `custom/issue-${ISSUE}-x`, sha: LIVE_SHA, repo: { full_name: `${OWNER}/${REPO}` } },
+    });
+    const fixture = await admitFixture([customBranchPr], {
+      getRepo: async (_o: string, r: string) => {
+        if (r === "jumi-config") throw NOT_FOUND_OWNER;
+        return { default_branch: "main" };
+      },
+      getRepoFile: async (_o: string, r: string) => {
+        if (r === "jumi-config") throw new Error("must not read owner file");
+        throw new Error("GitHub API GET https://example.invalid/repos/kirmanak/demo/contents/.jumi.yml → 500: boom");
+      },
+    });
+    await expect(fixture.admit()).rejects.toThrowError(PiFreshPrLookupError);
+    expect(fixture.listCalls()).toBe(0);
+    expect((await fixture.store.get(fixture.leased.id))?.error).toBe(fixture.marker);
+  });
+
+  test("an invalid settings file leaves the branch prefix unknown", async () => {
+    const fixture = await admitFixture([pull()], {
+      getRepo: async (_o: string, r: string) => {
+        if (r === "jumi-config") throw NOT_FOUND_OWNER;
+        return { default_branch: "main" };
+      },
+      getRepoFile: async (_o: string, r: string) =>
+        r === "jumi-config" ? { found: false } : { found: true, content: "bogus_key: 1\n" },
+    });
+    await expect(fixture.admit()).rejects.toThrowError(PiFreshPrLookupError);
+    expect(fixture.listCalls()).toBe(0);
+  });
+
+  test("a repository file unreadable behind an owner fallback leaves the prefix unknown", async () => {
+    const fixture = await admitFixture([pull()], {
+      getRepoFile: async (_o: string, r: string) => {
+        if (r === "jumi-config") return { found: true, content: "automerge: true\n" };
+        throw new Error("GitHub API GET https://example.invalid/contents/.jumi.yml → 500: boom");
+      },
+    });
+    await expect(fixture.admit()).rejects.toThrowError(PiFreshPrLookupError);
+    expect(fixture.listCalls()).toBe(0);
+  });
+
+  test("a valid configured prefix from the settings file still suppresses", async () => {
+    const customBranchPr = pull({
+      body: "unrelated work",
+      head: { ref: `custom/issue-${ISSUE}-x`, sha: LIVE_SHA, repo: { full_name: `${OWNER}/${REPO}` } },
+    });
+    const fixture = await admitFixture([customBranchPr], {
+      getRepoFile: async (_o: string, r: string) =>
+        r === "jumi-config" ? { found: false } : { found: true, content: "branch_prefix: custom\n" },
+    });
+    const result = await fixture.admit();
+    expect(result.admitted).toBe(false);
+    expect(fixture.listCalls()).toBe(1);
+  });
+});
+
 function piCatalog(): PiProfileCatalog {
   return {
     "pi-go-spark": {
@@ -818,5 +967,62 @@ describe("fresh GitHub Pi admission at the leased worker boundary", () => {
       const row = await store.get(1);
       expect(row?.resultReason ?? "").not.toContain("already works on");
     });
+  });
+});
+
+describePg("fresh PR lookup marker clear against real postgres", () => {
+  let sql!: SqlClient;
+  let store!: PgReviewJobStore;
+
+  beforeAll(async () => {
+    if (!pgDatabaseUrl) return;
+    sql = openTestSqlClient(pgDatabaseUrl);
+    store = new PgReviewJobStore(sql);
+    await store.migrate();
+  });
+
+  afterAll(async () => {
+    await (sql as SqlClient | undefined)?.close?.();
+  });
+
+  beforeEach(async () => {
+    if (!pgDatabaseUrl) return;
+    await sql.unsafe(
+      `TRUNCATE review_jobs, jumi_job_reclaims, issue_skip_latches, router_sits, review_handover_pending,
+        pr_writer_provenance, pr_publication_intents, jumi_run_usage, jumi_review_suggestions,
+        jumi_review_findings, role_gates, runner_cooldowns, follow_up_wake_causes RESTART IDENTITY`
+    );
+  });
+
+  async function seedMarkerLease(leasedBy: string, leaseMs = 60_000) {
+    const t0 = Date.now() - 120_000;
+    await store.enqueueIssue(makeIssueJob({ owner: OWNER, repo: REPO, issueNumber: ISSUE, defaultBranch: "main" }));
+    const seed = await store.lease("seed", 60_000, new Date(t0), ["implement"]);
+    if (!seed) throw new Error("seed lease failed");
+    const decision = decidePiFreshPrLookupRetry(null, t0);
+    if (decision.action !== "requeue") throw new Error("expected requeue decision");
+    await store.requeueInfra(seed.id, "seed", decision.backoffMs, decision.marker, new Date(t0), null, undefined);
+    const leased = await store.lease(leasedBy, leaseMs, new Date(t0 + decision.backoffMs + 1), ["implement"]);
+    if (!leased) throw new Error("probe lease failed");
+    return { leased, marker: decision.marker, t0, backoffMs: decision.backoffMs };
+  }
+
+  test("clearFreshPrLookupMarker clears only under the lease fence and exact marker", async () => {
+    const { leased, marker } = await seedMarkerLease("probe");
+    expect(await store.clearFreshPrLookupMarker?.(leased.id, "other", marker)).toBe(false);
+    expect(await store.clearFreshPrLookupMarker?.(leased.id, "probe", `${PI_FRESH_PR_LOOKUP_PREFIX}9:1`)).toBe(false);
+    expect(await store.clearFreshPrLookupMarker?.(leased.id, "probe", marker)).toBe(true);
+    const row = await store.get(leased.id);
+    expect(row?.state).toBe("leased");
+    expect(row?.error).toBeNull();
+  });
+
+  test("an expired admitted lease reclaims without the stale lookup marker", async () => {
+    const { leased, t0, backoffMs } = await seedMarkerLease("probe", 1_000);
+    const expiredAt = new Date(t0 + backoffMs + 5_000);
+    const { requeued } = await store.reclaimExpired(5, expiredAt, 1_000, ["implement"]);
+    expect(requeued).toHaveLength(1);
+    expect(requeued[0]?.error).toBeNull();
+    expect((await store.get(leased.id))?.error).toBeNull();
   });
 });

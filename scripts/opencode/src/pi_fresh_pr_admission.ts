@@ -50,9 +50,15 @@ import {
 } from "./gitea_issues.ts";
 import { isGithubRateLimitError, isGithubRateLimitWaitError } from "./github_rate_limit.ts";
 import { publishFailureWithRecovery, requeueInfraAfterFailure } from "./infra_reconcile.ts";
+import {
+  BoundedPiRetryError,
+  boundedPiRetryConfig,
+  decideBoundedRetry,
+  isBoundedRetryMarker,
+} from "./pi_bounded_retry.ts";
 import type { IssueApi, Pull } from "./ports.ts";
 import type { IntentRecord } from "./provenance.ts";
-import { loadRepoConventions } from "./repo_settings.ts";
+import { conventionsFromLoad, isRepoUnreadableMergedLoad, loadSettingsSnapshot } from "./repo_settings.ts";
 import { isOwnerFileUnreadableError } from "./repo_settings_owner.ts";
 import {
   hasPersistedResult,
@@ -65,26 +71,16 @@ import { errorMessage } from "./util/error.ts";
 import { publishWorkerFailureRow } from "./worker_failure_publish.ts";
 import { abandonWorkerProvenance, rependWorkerProvenance } from "./worker_provenance.ts";
 
-export const PI_FRESH_PR_LOOKUP_MAX_ATTEMPTS = 5;
+const PI_FRESH_PR_LOOKUP_LADDER = boundedPiRetryConfig(PI_FRESH_PR_LOOKUP_PREFIX);
 
-const PI_FRESH_PR_LOOKUP_BUDGET_MS = 30 * 60 * 1000;
-const PI_FRESH_PR_LOOKUP_BACKOFF_MS = [5_000, 15_000, 30_000, 60_000, 120_000] as const;
+export const PI_FRESH_PR_LOOKUP_MAX_ATTEMPTS = PI_FRESH_PR_LOOKUP_LADDER.maxAttempts;
+
 const MAX_PULLS_SCANNED = 1_000;
 const MAX_FORGE_CLOSING_LOOKUPS = 50;
 const LOOKUP_DETAIL_MAX_CHARS = 500;
 
-function lookupBackoffMs(count: number): number {
-  const index = Math.min(Math.max(count, 1), PI_FRESH_PR_LOOKUP_BACKOFF_MS.length) - 1;
-  return PI_FRESH_PR_LOOKUP_BACKOFF_MS[index] ?? 60_000;
-}
-
-function parseLookupMarker(error: string | null | undefined): { count: number; firstHitAt: number } | undefined {
-  if (!error?.startsWith(PI_FRESH_PR_LOOKUP_PREFIX)) return undefined;
-  const parts = error.slice(PI_FRESH_PR_LOOKUP_PREFIX.length).split(":");
-  const count = Number(parts[0]);
-  const firstHitAt = Number(parts[1]);
-  if (!Number.isFinite(count) || count < 1 || !Number.isFinite(firstHitAt)) return undefined;
-  return { count, firstHitAt };
+function isPiFreshPrLookupMarker(error: string | null | undefined): boolean {
+  return isBoundedRetryMarker(error, PI_FRESH_PR_LOOKUP_PREFIX);
 }
 
 export type PiFreshPrLookupDecision =
@@ -95,19 +91,8 @@ export function decidePiFreshPrLookupRetry(
   prevError: string | null | undefined,
   nowMs: number
 ): PiFreshPrLookupDecision {
-  const prev = parseLookupMarker(prevError);
-  const count = (prev?.count ?? 0) + 1;
-  const firstHitAt = prev?.firstHitAt ?? nowMs;
-  if (count >= PI_FRESH_PR_LOOKUP_MAX_ATTEMPTS || nowMs - firstHitAt >= PI_FRESH_PR_LOOKUP_BUDGET_MS) {
-    return { action: "exhaust", count };
-  }
-  return {
-    action: "requeue",
-    count,
-    firstHitAt,
-    backoffMs: lookupBackoffMs(count),
-    marker: `${PI_FRESH_PR_LOOKUP_PREFIX}${count}:${firstHitAt}`,
-  };
+  const decision = decideBoundedRetry(PI_FRESH_PR_LOOKUP_LADDER, prevError, nowMs);
+  return decision.action === "exhaust" ? { action: "exhaust", count: decision.count } : decision;
 }
 
 /**
@@ -116,19 +101,9 @@ export function decidePiFreshPrLookupRetry(
  * saved result, so the requeue is never blocked) and the next attempt
  * reads the PR list fresh. Never a role hold.
  */
-export class PiFreshPrLookupError extends Error {
-  readonly backoffMs: number;
-  readonly marker: string;
-  readonly count: number;
-  readonly firstHitAt: number;
-
+export class PiFreshPrLookupError extends BoundedPiRetryError {
   constructor(message: string, decision: Extract<PiFreshPrLookupDecision, { action: "requeue" }>) {
-    super(message);
-    this.name = "PiFreshPrLookupError";
-    this.backoffMs = decision.backoffMs;
-    this.marker = decision.marker;
-    this.count = decision.count;
-    this.firstHitAt = decision.firstHitAt;
+    super("PiFreshPrLookupError", message, decision);
   }
 }
 
@@ -234,7 +209,7 @@ export async function admitFreshGithubPiIssueJob(opts: {
     return { admitted: true };
   }
   const { api, store, row, leasedBy } = opts;
-  return runFreshGithubPiPrAdmission({
+  const admission = await runFreshGithubPiPrAdmission({
     owner: job.owner,
     repo: job.repo,
     issueNumber: job.issueNumber,
@@ -248,11 +223,45 @@ export async function admitFreshGithubPiIssueJob(opts: {
     publishSecrets: [opts.giteaToken],
     hasPersistedResult: hasPersistedResult(row),
     provenanceIntent: store.provenance ? () => store.provenance.getIntent(row.id) : undefined,
-    loadBranchPrefix: async () =>
-      (await loadRepoConventions(api as never, job.owner, job.repo, job.defaultBranch ?? "", opts.logger)).branchPrefix,
+    // Strict branch-prefix read: this gate fails closed, so a settings
+    // read that threw (or an invalid/unreadable repository file whose
+    // configured prefix is unknown) throws into the lookup ladder
+    // instead of falling back to the default prefix. A missing file is a
+    // conclusive read and yields the default through conventions.
+    loadBranchPrefix: async () => {
+      const snapshot = await loadSettingsSnapshot(api as never, job.owner, job.repo, job.defaultBranch ?? "", {
+        rethrowRateLimit: true,
+      });
+      if (snapshot.state === "threw") throw snapshot.error;
+      if (snapshot.state === "no-branch") return undefined;
+      if (snapshot.load.state === "invalid") {
+        throw new Error(
+          `branch-prefix settings invalid for ${job.owner}/${job.repo}@${job.defaultBranch}: ${snapshot.load.error}`
+        );
+      }
+      if (isRepoUnreadableMergedLoad(snapshot.load)) {
+        throw new Error(
+          `branch-prefix settings unreadable for ${job.owner}/${job.repo}@${job.defaultBranch}: repository settings file could not be read`
+        );
+      }
+      return conventionsFromLoad(snapshot.load).branchPrefix;
+    },
     saveLookupFailure: (reason) =>
       store.saveResult(row.id, leasedBy, { kind: "error", error: reason, harnessMode: "pi" }),
   });
+  // A successful read resets the lookup ladder: clear the exact marker
+  // from the leased row (fenced) so it cannot leak into the admitted
+  // run's prevError or resume the old count on a later lease. A failed
+  // clear (lease moved, result saved) leaves reclaim to settle it.
+  const marker = row.error;
+  if (admission.admitted && marker && isPiFreshPrLookupMarker(marker) && store.clearFreshPrLookupMarker) {
+    try {
+      if (await store.clearFreshPrLookupMarker(row.id, leasedBy, marker)) row.error = null;
+    } catch (err) {
+      opts.logger?.(`pi-fresh-pr-lookup marker clear failed for ${row.jobKey}: ${errorMessage(err)}`);
+    }
+  }
+  return admission;
 }
 
 /**
