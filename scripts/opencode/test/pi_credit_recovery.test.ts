@@ -3,6 +3,7 @@ import { buildBoardGroups } from "../src/board.ts";
 import { makeReviewApi } from "../src/forge_fake.ts";
 import { type PiCreditRuntime, piCreditHopCallbacks, piCreditRuntimeForJob } from "../src/pi_credit_flow.ts";
 import { runPiHop } from "../src/pi_hop.ts";
+import { PI_HOP_STALE_CREDIT_SETTLEMENT } from "../src/pi_hop_gate.ts";
 import { piSessionToAdapterResult } from "../src/pi_jobs.ts";
 import {
   isPiCreditDeferError,
@@ -679,7 +680,7 @@ describe("pi credit recovery runtime", () => {
     const untilB = await b.settleAttempt(routeA, { kind: "quota", creditExhausted: true });
     expect(untilB).toBe(untilA);
     const state = await store.getPoolState("pool-a");
-    expect(state?.heldUntilMs).toBe(untilA);
+    expect(state?.heldUntilMs).toBe(untilA as number);
     expect(state?.generation).toBe(1);
     expect(state?.failedRecoveries).toBe(0);
   });
@@ -693,14 +694,20 @@ describe("pi credit recovery runtime", () => {
     expect(await first.gateRoute(routeA)).toEqual({ kind: "proceed" });
     const holdUntil = await first.settleAttempt(routeA, { kind: "quota", creditExhausted: true });
     expect(holdUntil).toBe(c.now() + 6 * H);
-    c.set(holdUntil!);
+    c.set(holdUntil as number);
     const claimant = runtimeFor(store, "review", c.now);
     expect(await claimant.gateRoute(routeA)).toEqual({ kind: "proceed" });
     await claimant.settleAttempt(routeA, { kind: "ok" });
     expect((await store.getPoolState("pool-a"))?.heldUntilMs).toBeNull();
 
-    // The pre-outage request finally settles with the same credit rejection.
-    expect(await stale.settleAttempt(routeA, { kind: "quota", creditExhausted: true })).toBeUndefined();
+    // The pre-outage request finally settles with the same credit rejection:
+    // fenced out of recording, and no live deadline exists after the
+    // confirmed recovery, so it settles as a stale credit (immediate
+    // recheck at the hop) rather than a plain undefined that would fall
+    // through to the role quota wait.
+    expect(await stale.settleAttempt(routeA, { kind: "quota", creditExhausted: true })).toBe(
+      PI_HOP_STALE_CREDIT_SETTLEMENT
+    );
     const state = await store.getPoolState("pool-a");
     expect(state?.heldUntilMs).toBeNull();
     expect(state?.failedRecoveries).toBe(0);
@@ -720,7 +727,9 @@ describe("pi credit recovery runtime", () => {
     expect(await successor.gateRoute(routeA)).toEqual({ kind: "proceed" });
 
     expect(await displaced.heartbeatClaim(routeA)).toBe(false);
-    expect(await displaced.settleAttempt(routeA, { kind: "quota", creditExhausted: true })).toBeUndefined();
+    // Displaced: the credit outcome cannot advance the pool, but the live
+    // successor claim deadline is returned so the hop defers to it.
+    expect(await displaced.settleAttempt(routeA, { kind: "quota", creditExhausted: true })).toBe(c.now() + 60_000);
     let state = await store.getPoolState("pool-a");
     expect(state?.failedRecoveries).toBe(0);
     expect(state?.heldUntilMs).toBe(expiry);
@@ -731,6 +740,106 @@ describe("pi credit recovery runtime", () => {
     state = await store.getPoolState("pool-a");
     expect(state?.failedRecoveries).toBe(1);
     expect(state?.heldUntilMs).toBe(failAt + 12 * H);
+  });
+
+  test("hop defers a stale-generation credit rejection after confirmed recovery instead of a terminal quota", async () => {
+    const store = new MemoryPiPoolHoldStore();
+    const c = clock(1_000_000);
+    const stale = runtimeFor(store, "review", c.now);
+    const hop = await runPiHop({
+      routes: ["route-a"],
+      catalog: catalog(),
+      deploymentAllowlist: ["route-a"],
+      scope: "public",
+      role: "review",
+      lease: { isLeaseHeld: () => true, isCancelled: () => false, isWorktreeSafe: () => true },
+      nowMs: c.now,
+      ...piCreditHopCallbacks(stale),
+      invoke: async (route) => {
+        // A concurrent first outage opens and then recovers the pool while
+        // this request is in flight, advancing the generation past the one
+        // this hop gated on.
+        const first = runtimeFor(store, "implement", c.now);
+        expect(await first.gateRoute(route)).toEqual({ kind: "proceed" });
+        const holdUntil = await first.settleAttempt(route, { kind: "quota", creditExhausted: true });
+        c.set(holdUntil as number);
+        const claimant = runtimeFor(store, "review", c.now);
+        expect(await claimant.gateRoute(route)).toEqual({ kind: "proceed" });
+        await claimant.settleAttempt(route, { kind: "ok" });
+        expect((await store.getPoolState("pool-a"))?.heldUntilMs).toBeNull();
+        return piAdapterQuota("Your credit balance is too low to access the Anthropic API", {
+          resetting: false,
+          reason: PI_CREDIT_EXHAUSTED_REASON,
+        });
+      },
+    });
+    // Immediate recheck deferral (registered at the settle clock), never a
+    // terminal quota result for the job/tick quota-wait path to consume.
+    expect(hop.status).toBe("deferred");
+    expect(hop.reason).toBe("deferred:credit-hold");
+    expect(hop.holdUntilMs).toBe(c.now());
+    expect(hop.creditHeldPools).toEqual(["pool-a"]);
+    const state = await store.getPoolState("pool-a");
+    expect(state?.heldUntilMs).toBeNull();
+    expect(state?.failedRecoveries).toBe(0);
+  });
+
+  test("hop defers a displaced claimant to the successor claim deadline instead of a terminal quota", async () => {
+    const store = new MemoryPiPoolHoldStore();
+    const c = clock(1_000_000);
+    const expiry = await seedExpiredHold(store, "pool-a", c.now());
+    c.set(expiry);
+    const displaced = runtimeFor(store, "review", c.now);
+    const hop = await runPiHop({
+      routes: ["route-a"],
+      catalog: catalog(),
+      deploymentAllowlist: ["route-a"],
+      scope: "public",
+      role: "review",
+      lease: { isLeaseHeld: () => true, isCancelled: () => false, isWorktreeSafe: () => true },
+      nowMs: c.now,
+      ...piCreditHopCallbacks(displaced),
+      invoke: async (route) => {
+        // This claimant goes silent past its reservation; a fresh job
+        // claims the same recovery with a new token.
+        c.advance(61_000);
+        const successor = runtimeFor(store, "implement", c.now);
+        expect(await successor.gateRoute(route)).toEqual({ kind: "proceed" });
+        return piAdapterQuota("Your credit balance is too low to access the Anthropic API", {
+          resetting: false,
+          reason: PI_CREDIT_EXHAUSTED_REASON,
+        });
+      },
+    });
+    expect(hop.status).toBe("deferred");
+    expect(hop.reason).toBe("deferred:credit-hold");
+    expect(hop.holdUntilMs).toBe(expiry + 121_000);
+    expect(hop.creditHeldPools).toEqual(["pool-a"]);
+    const state = await store.getPoolState("pool-a");
+    expect(state?.failedRecoveries).toBe(0);
+    expect(state?.heldUntilMs).toBe(expiry);
+    expect(state?.recoveryClaimId).toBeDefined();
+  });
+
+  test("lost job ownership with a credit outcome settles stale-credit: no clear, no advance", async () => {
+    const store = new MemoryPiPoolHoldStore();
+    const c = clock(1_000_000);
+    const expiry = await seedExpiredHold(store, "pool-a", c.now(), 1);
+    c.set(expiry);
+    const row: Record<string, unknown> = { state: "leased", leasedBy: "worker-1", payload: {} };
+    const runtime = runtimeFor(store, "implement", c.now, {
+      ledger: { get: async () => row },
+      fence: { jobId: 7, leasedBy: "worker-1", generation: 0 },
+    });
+    expect(await runtime.gateRoute(routeA)).toEqual({ kind: "proceed" });
+    row.leasedBy = "worker-2";
+    expect(await runtime.settleAttempt(routeA, { kind: "quota", creditExhausted: true })).toBe(
+      PI_HOP_STALE_CREDIT_SETTLEMENT
+    );
+    const state = await store.getPoolState("pool-a");
+    expect(state?.failedRecoveries).toBe(1);
+    expect(state?.heldUntilMs).toBe(expiry);
+    expect(state?.recoveryClaimId).toBeUndefined();
   });
 
   test("lost job ownership settles ambiguous: no clear, no advance", async () => {

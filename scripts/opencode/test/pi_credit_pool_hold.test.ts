@@ -555,6 +555,67 @@ describe("pi tick credit deferral", () => {
     expect(parsePiCreditDeferMarker(row?.error)?.untilMs).toBe(t0 + PI_CREDIT_POOL_HOLD_DEFAULT_MS);
     expect((await store.checkRoleGate("worker", new Date(t0))).quotaBlocked).toBe(false);
   });
+
+  test("stale-generation credit rejection after a concurrent recovery defers the row without a role quota gate", async () => {
+    const t0 = Date.UTC(2026, 6, 1);
+    const store = new MemoryReviewJobStore();
+    await store.enqueue(makeJob({ owner: "o", repo: "r", prNumber: 7, headSha: HEAD, delivery: "stale-1" }));
+    const recheckWindowStart = Date.now();
+    await withTempDirs(["jumi-pi-credit-stale-"], async (workdir) => {
+      const tick = await processEngineTick(
+        store,
+        makeConfig({ harnessMode: "pi", forge: "gitea" }),
+        reviewApi() as never,
+        "engine-1",
+        {
+          now: () => t0,
+          piDeployment: deployment(["route-a"]),
+          piSeams: {
+            sandboxAvailable: true,
+            workdirForReview: workdir!,
+            sessionDepsFor: async () => {
+              // A concurrent outage and confirmed recovery advance the pool
+              // generation while this job's request is in flight, so its
+              // later credit rejection is fenced out of recording a hold.
+              const first = await store.piPoolHolds.recordInitialHold("pool-a", t0, 0);
+              const expiry = first!.untilMs;
+              const claim = await store.piPoolHolds.claimRecovery("pool-a", {
+                token: "concurrent-recovery",
+                nowMs: expiry,
+                untilMs: expiry + 60_000,
+              });
+              expect(claim.claimed).toBe(true);
+              await store.piPoolHolds.settleRecoverySuccess("pool-a", "concurrent-recovery", first!.generation, expiry);
+              const { runtime, model } = await makeLoopback(`credit-stale-${Date.now()}`, [
+                {
+                  providerError: {
+                    status: 400,
+                    errorMessage: "Your credit balance is too low to access the Anthropic API",
+                  },
+                },
+              ]);
+              return { modelRuntime: runtime, model, allowedFetchHosts: ["127.0.0.1"] as const };
+            },
+          },
+        },
+        () => undefined
+      );
+      expect(tick).toBe("processed");
+    });
+    const row = await store.get(1);
+    expect(row?.state).toBe("queued");
+    // Immediate recheck: the stale attempt recorded no hold, so the row
+    // defers to the settle instant (the hop clock) rather than a new hold
+    // expiry, and no role quota gate is set.
+    const marker = parsePiCreditDeferMarker(row?.error);
+    expect(marker?.pool).toBe("pool-a");
+    expect(marker?.untilMs).toBeGreaterThanOrEqual(recheckWindowStart);
+    expect(marker?.untilMs).toBeLessThanOrEqual(Date.now());
+    expect((await store.checkRoleGate("engine", new Date(t0))).quotaBlocked).toBe(false);
+    const state = await store.piPoolHolds.getPoolState("pool-a");
+    expect(state?.heldUntilMs).toBeNull();
+    expect(state?.failedRecoveries).toBe(0);
+  });
 });
 
 describe("pi credit pool selection and cancellation", () => {

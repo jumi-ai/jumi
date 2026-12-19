@@ -23,10 +23,21 @@ export interface PiHopAttemptOutcome {
 
 export type PiHopGateFn = (route: PiResolvedRoute) => PiHopGateResult | Promise<PiHopGateResult>;
 export type PiHopHoldFn = (route: PiResolvedRoute) => number | undefined | Promise<number | undefined>;
+/**
+ * Settlement for a credit outcome this attempt was fenced out of recording
+ * (stale pool generation, displaced/expired claim, or lost claim fence)
+ * with no live hold or claim deadline left to defer to. The attempt did
+ * not advance the pool; the hop defers the row for an immediate recheck
+ * instead of letting the credit result fall through to the role-wide
+ * quota wait (jumi#1413 follow-up).
+ */
+export const PI_HOP_STALE_CREDIT_SETTLEMENT = "stale-credit" as const;
+/** A recorded hold deadline, a stale-credit settlement, or no settlement. */
+export type PiHopAttemptSettlement = number | typeof PI_HOP_STALE_CREDIT_SETTLEMENT | undefined;
 export type PiHopOutcomeFn = (
   route: PiResolvedRoute,
   outcome: PiHopAttemptOutcome
-) => number | undefined | Promise<number | undefined>;
+) => PiHopAttemptSettlement | Promise<PiHopAttemptSettlement>;
 export type PiHopCreditRejectedFn = (
   route: PiResolvedRoute,
   result: PiAdapterResult
@@ -92,16 +103,24 @@ export async function piHopSettleOutcome(
 ): Promise<void> {
   try {
     let heldUntil: number | undefined;
+    let staleCredit = false;
     if (input.onAttemptOutcome) {
-      heldUntil = await input.onAttemptOutcome(route, {
+      const settlement = await input.onAttemptOutcome(route, {
         kind,
         ...(creditExhausted ? { creditExhausted: true } : {}),
         ...(result?.providerCompleted ? { providerCompleted: true } : {}),
       });
+      if (settlement === PI_HOP_STALE_CREDIT_SETTLEMENT) staleCredit = true;
+      else heldUntil = settlement;
     } else if (creditExhausted && result && input.onCreditRejected) {
       heldUntil = await input.onCreditRejected(route, result);
     }
-    if (heldUntil !== undefined && heldUntil > input.nowMs()) input.creditHeldUntil.set(route.fundingPool, heldUntil);
+    // A stale credit settlement registers an immediate-recheck deadline so
+    // the hop defers this row (after trying any permitted alternative
+    // route) instead of returning a terminal quota result.
+    if (staleCredit) input.creditHeldUntil.set(route.fundingPool, input.nowMs());
+    else if (heldUntil !== undefined && heldUntil > input.nowMs())
+      input.creditHeldUntil.set(route.fundingPool, heldUntil);
   } catch (err) {
     if (opts?.swallow) return;
     throw err;

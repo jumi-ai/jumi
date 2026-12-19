@@ -10,7 +10,12 @@
  */
 
 import type { PiAttemptRole } from "./pi_attempt.ts";
-import type { PiHopAttemptOutcome, PiHopGateResult } from "./pi_hop_gate.ts";
+import {
+  PI_HOP_STALE_CREDIT_SETTLEMENT,
+  type PiHopAttemptOutcome,
+  type PiHopAttemptSettlement,
+  type PiHopGateResult,
+} from "./pi_hop_gate.ts";
 import {
   inspectPiCreditFence,
   type PiCreditFence,
@@ -38,7 +43,7 @@ export interface PiCreditClaimGateDeps {
 
 export interface PiCreditClaimGate {
   gateRoute(route: PiResolvedRoute): Promise<PiHopGateResult>;
-  settleAttempt(route: PiResolvedRoute, outcome: PiHopAttemptOutcome): Promise<number | undefined>;
+  settleAttempt(route: PiResolvedRoute, outcome: PiHopAttemptOutcome): Promise<PiHopAttemptSettlement>;
   heartbeatClaim(route: PiResolvedRoute): Promise<boolean>;
   /** Worker verify-repair turns report credit from inside the invoke. */
   claimCredit(route: PiResolvedRoute): Promise<{ handled: true; untilMs: number | undefined } | { handled: false }>;
@@ -122,6 +127,32 @@ export function createPiCreditClaimGate(deps: PiCreditClaimGateDeps): PiCreditCl
       `[diag] pi credit-recovery failed role=${role} route=${route.name} pool=${claim.pool} streak=${recorded.failedRecoveries} next=${new Date(recorded.untilMs).toISOString()}`
     );
     return recorded.untilMs;
+  };
+
+  /**
+   * Settlement for a credit outcome fencing refused to record (stale pool
+   * generation, displaced/expired claim, or lost claim fence): defer to
+   * the pool's live hold/claim deadline when one exists, else report the
+   * stale-credit settlement so the hop rechecks immediately instead of
+   * falling through to the role-wide quota wait. This attempt never
+   * records a hold of its own here.
+   */
+  const staleCreditSettlement = async (
+    route: PiResolvedRoute,
+    reason: string
+  ): Promise<number | typeof PI_HOP_STALE_CREDIT_SETTLEMENT> => {
+    const state = await readState(route);
+    const untilMs = unavailableUntil(state, now());
+    if (untilMs !== undefined) {
+      log(
+        `[diag] pi credit-recovery stale role=${role} route=${route.name} pool=${route.fundingPool} reason=${reason} next=${new Date(untilMs).toISOString()}`
+      );
+      return untilMs;
+    }
+    log(
+      `[diag] pi credit-recovery stale role=${role} route=${route.name} pool=${route.fundingPool} reason=${reason} recheck=immediate`
+    );
+    return PI_HOP_STALE_CREDIT_SETTLEMENT;
   };
 
   const releaseClaim = async (route: PiResolvedRoute, claim: RecoveryClaim, reason: string): Promise<void> => {
@@ -211,13 +242,21 @@ export function createPiCreditClaimGate(deps: PiCreditClaimGateDeps): PiCreditCl
     throw new PiPoolHoldLedgerError(`pi pool recovery claim repeatedly lost for funding pool ${pool}`);
   };
 
-  const settleAttempt = async (route: PiResolvedRoute, outcome: PiHopAttemptOutcome): Promise<number | undefined> => {
+  const settleAttempt = async (
+    route: PiResolvedRoute,
+    outcome: PiHopAttemptOutcome
+  ): Promise<PiHopAttemptSettlement> => {
     const pool = route.fundingPool;
     const capture = attempts.get(pool);
     if (!capture) return undefined;
     const claim = capture.claim;
     if (claim && claim.settled) {
       attempts.delete(pool);
+      // Settled inside the invoke (verify-repair credit via `claimCredit`):
+      // a final credit outcome still defers to the live pool deadline (or
+      // an immediate recheck when fencing refused that settlement), never
+      // to the role quota wait. A non-credit final outcome stands as is.
+      if (outcome.creditExhausted) return staleCreditSettlement(route, "already-settled");
       return undefined;
     }
     if (claim) {
@@ -227,9 +266,13 @@ export function createPiCreditClaimGate(deps: PiCreditClaimGateDeps): PiCreditCl
       claim.settled = true;
       if (fenceStatus !== "ok") {
         await releaseClaim(route, claim, "ownership-lost");
+        if (claim.creditExhausted || outcome.creditExhausted) return staleCreditSettlement(route, "ownership-lost");
         return undefined;
       }
-      if (claim.creditExhausted || outcome.creditExhausted) return failClaim(route, claim);
+      if (claim.creditExhausted || outcome.creditExhausted) {
+        const recordedUntil = await failClaim(route, claim);
+        return recordedUntil !== undefined ? recordedUntil : staleCreditSettlement(route, "displaced");
+      }
       // A completed model response clears the streak even when the harness
       // check after it failed the job (no verdict / no changes): that
       // outcome arrives as a benign-stop provider-failure flagged
@@ -262,10 +305,7 @@ export function createPiCreditClaimGate(deps: PiCreditClaimGateDeps): PiCreditCl
     } catch {
       throw new PiPoolHoldLedgerError(`pi pool hold write failed for funding pool ${pool}`);
     }
-    if (!recorded) {
-      log(`[diag] pi credit-recovery stale role=${role} route=${route.name} pool=${pool} reason=stale-generation`);
-      return undefined;
-    }
+    if (!recorded) return staleCreditSettlement(route, "stale-generation");
     log(
       `[diag] pi credit-hold role=${role} route=${route.name} pool=${recorded.pool} streak=${recorded.failedRecoveries} next=${new Date(recorded.untilMs).toISOString()}`
     );

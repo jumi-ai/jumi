@@ -14,6 +14,7 @@ import { buildPiAttemptStamp, type PiAttemptRole, type PiAttemptStamp } from "./
 import { hopCreditDeferral, hopTerminalResult, isPiHopPropagatedError } from "./pi_hop_continue.ts";
 import {
   type PiHopAttemptOutcome,
+  type PiHopAttemptSettlement,
   type PiHopGateResult,
   piHopGateForRoute,
   piHopSessionId,
@@ -21,7 +22,7 @@ import {
   resolvePiHopResetAtMs,
 } from "./pi_hop_gate.ts";
 
-export type { PiHopAttemptOutcome, PiHopGateResult } from "./pi_hop_gate.ts";
+export type { PiHopAttemptOutcome, PiHopAttemptSettlement, PiHopGateResult } from "./pi_hop_gate.ts";
 export { resolvePiHopResetAtMs } from "./pi_hop_gate.ts";
 
 import {
@@ -80,7 +81,7 @@ export interface PiHopRequest {
   onAttemptOutcome?: (
     route: PiResolvedRoute,
     outcome: PiHopAttemptOutcome
-  ) => number | undefined | Promise<number | undefined>;
+  ) => PiHopAttemptSettlement | Promise<PiHopAttemptSettlement>;
   onCreditRejected?: (
     route: PiResolvedRoute,
     result: PiAdapterResult

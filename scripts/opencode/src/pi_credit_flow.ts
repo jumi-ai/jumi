@@ -18,7 +18,7 @@
 
 import type { PiAttemptRole, PiAttemptStamp } from "./pi_attempt.ts";
 import { createPiCreditClaimGate } from "./pi_credit_claim.ts";
-import type { PiHopAttemptOutcome, PiHopGateResult } from "./pi_hop.ts";
+import type { PiHopAttemptOutcome, PiHopAttemptSettlement, PiHopGateResult } from "./pi_hop.ts";
 import {
   carriedPiRetryMarker,
   encodePiCreditDeferMarker,
@@ -64,8 +64,8 @@ export interface PiCreditRuntime {
   holdUntil(route: PiResolvedRoute): Promise<number | undefined>;
   /** Recovery gate: atomically claims an expired pool's one attempt. */
   gateRoute(route: PiResolvedRoute): Promise<PiHopGateResult>;
-  /** Settle one gated attempt on its provider outcome. */
-  settleAttempt(route: PiResolvedRoute, outcome: PiHopAttemptOutcome): Promise<number | undefined>;
+  /** Settle one gated attempt on its provider outcome (live hold deadline, stale-credit settlement, or none). */
+  settleAttempt(route: PiResolvedRoute, outcome: PiHopAttemptOutcome): Promise<PiHopAttemptSettlement>;
   /** Extend the live recovery claim for a route, when this job holds one. */
   heartbeatClaim(route: PiResolvedRoute): Promise<boolean>;
   recordCredit(route: PiResolvedRoute): Promise<number | undefined>;
@@ -346,7 +346,7 @@ export async function precheckPiCreditRoutes(
 
 export function piCreditHopCallbacks(runtime: PiCreditRuntime): {
   gateRoute?: (route: PiResolvedRoute) => Promise<PiHopGateResult>;
-  onAttemptOutcome?: (route: PiResolvedRoute, outcome: PiHopAttemptOutcome) => Promise<number | undefined>;
+  onAttemptOutcome?: (route: PiResolvedRoute, outcome: PiHopAttemptOutcome) => Promise<PiHopAttemptSettlement>;
 } {
   if (!runtime.enabled) return {};
   return {
