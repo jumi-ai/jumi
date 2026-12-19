@@ -1,5 +1,8 @@
 import { describe, expect, test } from "bun:test";
+import { rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { buildBoardGroups } from "../src/board.ts";
+import { readConflictLatch } from "../src/conflict.ts";
 import { makeIssueApi, makeReviewApi } from "../src/forge_fake.ts";
 import { encodeInfraMarker } from "../src/infra.ts";
 import type { PiCreditJobHooks } from "../src/pi_credit_flow.ts";
@@ -26,14 +29,14 @@ import {
 } from "../src/pi_pool_hold.ts";
 import type { PiProfileCatalog } from "../src/pi_profiles.ts";
 import { PI_CREDIT_EXHAUSTED_REASON, piAdapterQuota } from "../src/pi_profiles.ts";
-import type { IssueApi } from "../src/ports.ts";
 import { encodeQuotaWaitMarker } from "../src/quota.ts";
 import { MemoryReviewJobStore, type ReviewJobRecord } from "../src/review_jobs.ts";
 import { processEngineTick } from "../src/server.ts";
+import { readStuckLatch } from "../src/stuck.ts";
 import { processWorkerTick } from "../src/worker.ts";
 import { makeConfig, makeIssueJob, makeJob, makeWorkerConfig } from "./fixtures.ts";
 import { withEnv } from "./harness/env.ts";
-import { makeLoopback } from "./harness/loopback.ts";
+import { type LoopbackStep, makeLoopback } from "./harness/loopback.ts";
 import { withTempDirs } from "./harness/temp.ts";
 
 const HEAD = "abc1234def5678abc1234def5678abc1234def56";
@@ -109,7 +112,7 @@ function reviewApi(prOverrides: Record<string, unknown> = {}) {
   });
 }
 
-function workerApi() {
+function workerApi(overrides: Record<string, unknown> = {}) {
   return makeIssueApi({
     getRepo: async () => ({
       name: "demo",
@@ -124,7 +127,81 @@ function workerApi() {
       _repo === "jumi-config" || _repo === ".jumi"
         ? { found: true as const, content: "{}\n" }
         : { found: false as const },
-  } as never) as unknown as IssueApi;
+    ...overrides,
+  } as never);
+}
+
+function git(cwd: string, args: string[]): void {
+  const proc = Bun.spawnSync(["git", ...args], {
+    cwd,
+    stdout: "pipe",
+    stderr: "pipe",
+    env: process.env as Record<string, string>,
+  });
+  if (proc.exitCode !== 0) throw new Error(`git ${args.join(" ")} failed: ${String(proc.stderr)}`);
+}
+
+function gitOut(cwd: string, args: string[]): string {
+  const proc = Bun.spawnSync(["git", ...args], {
+    cwd,
+    stdout: "pipe",
+    stderr: "pipe",
+    env: process.env as Record<string, string>,
+  });
+  if (proc.exitCode !== 0) throw new Error(`git ${args.join(" ")} failed: ${String(proc.stderr)}`);
+  return String(proc.stdout).trim();
+}
+
+async function seedWorkerBare(bare: string, seed: string): Promise<void> {
+  git(process.cwd(), ["init", "-q", seed]);
+  git(seed, ["config", "user.email", "test@example.com"]);
+  git(seed, ["config", "user.name", "test"]);
+  await writeFile(join(seed, "app.txt"), "broken\n");
+  await writeFile(join(seed, "check.sh"), "#!/bin/sh\ngrep -q fixed app.txt\n");
+  git(seed, ["add", "-A"]);
+  git(seed, ["commit", "-qm", "init"]);
+  git(seed, ["branch", "-M", "main"]);
+  git(seed, ["checkout", "-qb", "feature"]);
+  git(process.cwd(), ["clone", "-q", "--bare", seed, bare]);
+}
+
+function cloneWorkerCheckout(bare: string, branch: string) {
+  return async (workdir: string) => {
+    await rm(workdir, { recursive: true, force: true });
+    git(process.cwd(), ["clone", "-q", bare, workdir]);
+    git(workdir, ["checkout", "-qb", branch, "origin/main"]);
+    return { branch, env: { ...process.env, GIT_ALLOW_PROTOCOL: "file" }, cleanup: async () => undefined };
+  };
+}
+
+async function seedConflictBare(bare: string, seed: string): Promise<void> {
+  git(process.cwd(), ["init", "-q", seed]);
+  git(seed, ["config", "user.email", "test@example.com"]);
+  git(seed, ["config", "user.name", "test"]);
+  await writeFile(join(seed, "app.txt"), "common\n");
+  git(seed, ["add", "-A"]);
+  git(seed, ["commit", "-qm", "init"]);
+  git(seed, ["branch", "-M", "main"]);
+  const base = gitOut(seed, ["rev-parse", "HEAD"]);
+  await writeFile(join(seed, "app.txt"), "main version\n");
+  git(seed, ["commit", "-qam", "main change"]);
+  git(seed, ["checkout", "-qb", "feature", base]);
+  await writeFile(join(seed, "app.txt"), "feature version\n");
+  git(seed, ["commit", "-qam", "feature change"]);
+  git(process.cwd(), ["clone", "-q", "--bare", seed, bare]);
+}
+
+function cloneConflictCheckout(bare: string) {
+  return async (workdir: string) => {
+    await rm(workdir, { recursive: true, force: true });
+    git(process.cwd(), ["clone", "-q", bare, workdir]);
+    git(workdir, ["checkout", "-qB", "feature", "origin/feature"]);
+    return {
+      branch: "feature",
+      env: { ...process.env, GIT_ALLOW_PROTOCOL: "file" },
+      cleanup: async () => undefined,
+    };
+  };
 }
 
 describe("pi pool hold ledger and markers", () => {
@@ -169,28 +246,62 @@ describe("pi pool hold ledger and markers", () => {
     const store = new MemoryReviewJobStore();
     await store.enqueue(makeJob({ headSha: HEAD }));
     const leased = await store.lease("engine-1", 30_000, undefined, ["review"]);
+    const rows = (store as unknown as { rows: ReviewJobRecord[] }).rows;
+    const row = rows[0] as unknown as { payload: Record<string, unknown>; resultMarkdown: string | null };
     const hooks = (fence: PiCreditFence): PiCreditJobHooks => ({
       poolHolds: store.piPoolHolds,
       ledger: store,
       fence,
     });
-    const runtime = piCreditRuntimeForJob(
-      hooks({ jobId: leased!.id, leasedBy: "engine-1", generation: 0 }),
-      "review",
-      () => undefined,
-      () => 1000,
-      null
-    );
-    expect(await runtime.recordCredit({ name: "route-a", fundingPool: "pool-a" } as never)).toBeGreaterThan(0);
+    const runtimeFor = (fence: PiCreditFence) =>
+      piCreditRuntimeForJob(
+        hooks(fence),
+        "review",
+        () => undefined,
+        () => 1000,
+        null
+      );
+    expect(
+      await runtimeFor({ jobId: leased!.id, leasedBy: "engine-1", generation: 0 }).recordCredit({
+        name: "route-a",
+        fundingPool: "pool-a",
+      } as never)
+    ).toBeGreaterThan(0);
+    // Stale ownership: another lease holder's fence never writes a hold.
+    await expect(
+      runtimeFor({ jobId: leased!.id, leasedBy: "engine-2", generation: 0 }).recordCredit({
+        name: "route-b",
+        fundingPool: "pool-b",
+      } as never)
+    ).rejects.toThrow("pi credit fence stale");
+    expect(await store.piPoolHolds.getHold("pool-b", 1000)).toBeUndefined();
+    // Stale generation: the row moved to a newer generation than the fence.
+    row.payload = { ...(row.payload ?? {}), generation: 1 };
+    await expect(
+      runtimeFor({ jobId: leased!.id, leasedBy: "engine-1", generation: 0 }).recordCredit({
+        name: "route-b",
+        fundingPool: "pool-b",
+      } as never)
+    ).rejects.toThrow("pi credit fence stale");
+    expect(await store.piPoolHolds.getHold("pool-b", 1000)).toBeUndefined();
+    // A settled result is never reopened by a stale hold write.
+    row.resultMarkdown = "settled result";
+    await expect(
+      runtimeFor({ jobId: leased!.id, leasedBy: "engine-1", generation: 1 }).recordCredit({
+        name: "route-b",
+        fundingPool: "pool-b",
+      } as never)
+    ).rejects.toThrow("pi credit fence stale");
+    expect(await store.piPoolHolds.getHold("pool-b", 1000)).toBeUndefined();
+    row.resultMarkdown = null;
+    // Durable cancellation wins over a hold write.
     await store.markCancelled(leased!.id, "engine-1");
-    const cancelledRuntime = piCreditRuntimeForJob(
-      hooks({ jobId: leased!.id, leasedBy: "engine-1", generation: 0 }),
-      "review",
-      () => undefined,
-      () => 1000,
-      null
-    );
-    await expect(cancelledRuntime.recordCredit({ name: "route-b", fundingPool: "pool-b" } as never)).rejects.toThrow();
+    await expect(
+      runtimeFor({ jobId: leased!.id, leasedBy: "engine-1", generation: 1 }).recordCredit({
+        name: "route-b",
+        fundingPool: "pool-b",
+      } as never)
+    ).rejects.toThrow("pi credit fence cancelled");
     expect(await store.piPoolHolds.getHold("pool-b", 1000)).toBeUndefined();
   });
 });
@@ -857,5 +968,274 @@ describe("pi credit failure settlement and final retry", () => {
     expect(settled).toEqual([stamp]);
     const row = await store.get(leased.id);
     expect(row?.error).toBeNull();
+  });
+});
+
+describe("pi credit worker fallback and verify-resume", () => {
+  test("worker credit rejection on pool A cleans A's dirty checkout and publishes B from a fresh store", async () => {
+    const t0 = Date.UTC(2026, 6, 1);
+    const store = new MemoryReviewJobStore();
+    await store.enqueueIssue(makeIssueJob());
+    await withTempDirs(
+      ["jumi-pi-credit-wh-", "jumi-pi-credit-ww-", "jumi-pi-credit-wb-", "jumi-pi-credit-ws-"],
+      async (home, work, bare, seed) => {
+        await seedWorkerBare(bare!, seed!);
+        const seen: string[] = [];
+        const api = workerApi();
+        const tick = await processWorkerTick(
+          store,
+          makeWorkerConfig({ workdir: work!, home: home!, harnessMode: "pi" }),
+          api,
+          "worker-1",
+          {
+            now: () => t0,
+            piDeployment: deployment(["route-a", "route-b"]),
+            piSeams: {
+              sandboxAvailable: true,
+              prepareCheckout: cloneWorkerCheckout(bare!, "jumi/issue-12-fix-the-thing"),
+              sessionDepsFor: async (route) => {
+                seen.push(route.name);
+                const steps: LoopbackStep[] =
+                  route.name === "route-a"
+                    ? [
+                        {
+                          tool: "edit",
+                          args: { path: "app.txt", edits: [{ oldText: "broken", newText: "pool-a-partial" }] },
+                        },
+                        { tool: "jumi_blocked_on", args: { ref: "#9", reason: "pool-a partial answer" } },
+                        { tool: "jumi_set_pr_body", args: { markdown: "pool-a partial body" } },
+                        { tool: "jumi_set_handoff", args: { notes: "pool-a partial handoff" } },
+                        {
+                          providerError: {
+                            status: 400,
+                            errorMessage: "Your credit balance is too low to access the Anthropic API",
+                          },
+                        },
+                      ]
+                    : [
+                        {
+                          tool: "edit",
+                          args: { path: "app.txt", edits: [{ oldText: "broken", newText: "fixed" }] },
+                        },
+                        { text: "pool-b done" },
+                      ];
+                const { runtime, model } = await makeLoopback(`credit-worker-${route.name}-${Date.now()}`, steps);
+                return { modelRuntime: runtime, model, allowedFetchHosts: ["127.0.0.1"] as const };
+              },
+            },
+          },
+          () => undefined
+        );
+        expect(tick).toBe("processed");
+        expect(seen).toEqual(["route-a", "route-b"]);
+        // A's partial edit was reset before B ran, so B published only its own change.
+        expect(gitOut(bare!, ["show", "jumi/issue-12-fix-the-thing:app.txt"]).trim()).toBe("fixed");
+        const created = api.callsTo("createPullRequest");
+        expect(created).toHaveLength(1);
+        const body = String((created[0]!.args[2] as { body: string }).body);
+        expect(body).not.toContain("pool-a");
+        expect(body).toContain("Pi implement for #12");
+      }
+    );
+    const row = await store.get(1);
+    expect(row?.state).toBe("succeeded");
+    const hold = await store.piPoolHolds.getHold("pool-a", t0);
+    expect(hold?.untilMs).toBe(t0 + PI_CREDIT_POOL_HOLD_DEFAULT_MS);
+    expect(await store.piPoolHolds.getHold("pool-b", t0)).toBeUndefined();
+    expect((await store.checkRoleGate("worker", new Date(t0))).quotaBlocked).toBe(false);
+  });
+
+  test("worker verify-resume credit rejection records the hold without pushing or hopping", async () => {
+    await withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" }, async () => {
+      const t0 = Date.UTC(2026, 6, 1);
+      const store = new MemoryReviewJobStore();
+      await store.enqueueIssue(makeIssueJob());
+      await withTempDirs(
+        ["jumi-pi-credit-vh-", "jumi-pi-credit-vw-", "jumi-pi-credit-vb-", "jumi-pi-credit-vs-"],
+        async (home, work, bare, seed) => {
+          await seedWorkerBare(bare!, seed!);
+          const seen: string[] = [];
+          const api = workerApi({
+            getRepoFile: async (_owner: string, _repo: string, _path: string) =>
+              _repo === "jumi-config" || _repo === ".jumi"
+                ? { found: true as const, content: "{}\n" }
+                : { found: true as const, content: "verify:\n  run: sh check.sh\n" },
+          });
+          const tick = await processWorkerTick(
+            store,
+            makeWorkerConfig({ workdir: work!, home: home!, harnessMode: "pi" }),
+            api,
+            "worker-1",
+            {
+              now: () => t0,
+              piDeployment: deployment(["route-a", "route-b"]),
+              piSeams: {
+                sandboxAvailable: true,
+                prepareCheckout: cloneWorkerCheckout(bare!, "jumi/issue-12-fix-the-thing"),
+                verifyRunScript: async () => ({ status: "failed", exitCode: 1, output: "still broken", durationMs: 1 }),
+                sessionDepsFor: async (route) => {
+                  seen.push(route.name);
+                  if (route.name !== "route-a") throw new Error("verify credit rejection must not hop");
+                  const { runtime, model } = await makeLoopback(`credit-verify-${Date.now()}`, [
+                    {
+                      tool: "edit",
+                      args: { path: "app.txt", edits: [{ oldText: "broken", newText: "intermediate" }] },
+                    },
+                    { tool: "jumi_set_pr_body", args: { markdown: "fix the app" } },
+                    { tool: "jumi_set_handoff", args: { notes: "first pass" } },
+                    { text: "first pass done" },
+                    {
+                      providerError: {
+                        status: 400,
+                        errorMessage: "Your credit balance is too low to access the Anthropic API",
+                      },
+                    },
+                  ]);
+                  return { modelRuntime: runtime, model, allowedFetchHosts: ["127.0.0.1"] as const };
+                },
+              },
+            },
+            () => undefined
+          );
+          expect(tick).toBe("processed");
+          expect(seen).toEqual(["route-a"]);
+          expect(api.callsTo("createPullRequest")).toHaveLength(0);
+          expect(gitOut(bare!, ["branch", "--list", "jumi/issue-12-fix-the-thing"])).toBe("");
+        }
+      );
+      const row = await store.get(1);
+      expect(row?.piOutcome).toBe("ok");
+      const hold = await store.piPoolHolds.getHold("pool-a", t0);
+      expect(hold?.untilMs).toBe(t0 + PI_CREDIT_POOL_HOLD_DEFAULT_MS);
+      expect(await store.piPoolHolds.getHold("pool-b", t0)).toBeUndefined();
+      expect((await store.checkRoleGate("worker", new Date(t0))).quotaBlocked).toBe(false);
+    });
+  });
+});
+
+describe("pi conflict credit deferral", () => {
+  test("two consecutive conflict deferrals on the same pair then run normally due with no merge-failure accounting", async () => {
+    await withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" }, async () => {
+      // Keep the scripted clock ahead of the wall clock RunPiHop compares
+      // credit holds against while still driving every deferral at a fixed
+      // due time.
+      const t0 = Date.now() + 60_000;
+      const store = new MemoryReviewJobStore();
+      await withTempDirs(
+        ["jumi-pi-cdh-", "jumi-pi-cdw-", "jumi-pi-cdb-", "jumi-pi-cds-"],
+        async (home, work, bare, seed) => {
+          await seedConflictBare(bare!, seed!);
+          const realHead = gitOut(bare!, ["rev-parse", "feature"]);
+          const realBase = gitOut(bare!, ["rev-parse", "main"]);
+          await store.enqueueIssue(makeIssueJob({ mode: "conflict", prNumber: 19, headSha: realHead }));
+          const api = workerApi({
+            getPR: async () => ({
+              number: 19,
+              title: "t",
+              body: "b",
+              state: "open" as const,
+              html_url: "x",
+              user: { login: "alice" },
+              head: { ref: "feature", sha: realHead, repo: { full_name: "demo", clone_url: "x" } },
+              base: { ref: "main", sha: realBase },
+              merged: false,
+              created_at: "",
+              updated_at: "",
+            }),
+          });
+          const config = makeWorkerConfig({ workdir: work!, home: home!, harnessMode: "pi" });
+          const latchKey = { owner: "kirmanak", repo: "demo", issueNumber: 12 };
+          const tickAt = (nowMs: number, routeASteps: LoopbackStep[]) =>
+            processWorkerTick(
+              store,
+              config,
+              api,
+              `worker-${nowMs}`,
+              {
+                now: () => nowMs,
+                piDeployment: deployment(["route-a"]),
+                piSeams: {
+                  sandboxAvailable: true,
+                  prepareCheckout: cloneConflictCheckout(bare!),
+                  sessionDepsFor: async (route) => {
+                    if (route.name !== "route-a") throw new Error("no second route expected");
+                    const { runtime, model } = await makeLoopback(
+                      `credit-conflict-${nowMs}-${Date.now()}`,
+                      routeASteps
+                    );
+                    return { modelRuntime: runtime, model, allowedFetchHosts: ["127.0.0.1"] as const };
+                  },
+                },
+              },
+              () => undefined
+            );
+          const commentBodies = () =>
+            [...api.callsTo("createIssueComment"), ...api.callsTo("updateIssueComment")].map((call) =>
+              String(call.args[3] ?? "")
+            );
+          const creditSteps: LoopbackStep[] = [
+            {
+              providerError: {
+                status: 400,
+                errorMessage: "Your credit balance is too low to access the Anthropic API",
+              },
+            },
+          ];
+          // First deferral: the route rejects after the merge starts; the
+          // abort-merge-then-defer path must not record merge-failure state.
+          expect(await tickAt(t0, creditSteps)).toBe("processed");
+          const firstDue = t0 + PI_CREDIT_POOL_HOLD_DEFAULT_MS;
+          let row = await store.get(1);
+          expect(row?.state).toBe("queued");
+          expect(row?.leasedUntil).toBe(firstDue);
+          expect(parsePiCreditDeferMarker(row?.error)).toMatchObject({ pool: "pool-a", untilMs: firstDue });
+          expect(await readConflictLatch(store.skipLatches, latchKey)).toEqual({
+            prNumber: 0,
+            round: 0,
+            lastHeadSha: "",
+            lastBaseSha: "",
+            updatedAt: "",
+          });
+          expect((await readStuckLatch(store.skipLatches, latchKey)).fingerprints).toEqual([]);
+          expect(commentBodies().some((body) => body.includes("Jumi failed"))).toBe(false);
+          // Second consecutive deferral on the same head/base once the hold
+          // expires: refreshed hold defers again, still no merge-throw charge.
+          const secondNow = firstDue + 1;
+          expect(await tickAt(secondNow, creditSteps)).toBe("processed");
+          const secondDue = secondNow + PI_CREDIT_POOL_HOLD_DEFAULT_MS;
+          row = await store.get(1);
+          expect(row?.state).toBe("queued");
+          expect(row?.leasedUntil).toBe(secondDue);
+          expect(parsePiCreditDeferMarker(row?.error)).toMatchObject({ pool: "pool-a", untilMs: secondDue });
+          expect(await readConflictLatch(store.skipLatches, latchKey)).toEqual({
+            prNumber: 0,
+            round: 0,
+            lastHeadSha: "",
+            lastBaseSha: "",
+            updatedAt: "",
+          });
+          expect((await readStuckLatch(store.skipLatches, latchKey)).fingerprints).toEqual([]);
+          expect(commentBodies().some((body) => body.includes("Jumi failed"))).toBe(false);
+          expect((await store.checkRoleGate("worker", new Date(secondNow))).quotaBlocked).toBe(false);
+          // Due time: pool healthy, same pair resolves and publishes normally.
+          const resolveSteps: LoopbackStep[] = [
+            { tool: "write", args: { path: "app.txt", content: "resolved\n" } },
+            { tool: "jumi_set_pr_body", args: { markdown: "resolved" } },
+            { tool: "jumi_set_handoff", args: { notes: "resolved" } },
+            { text: "resolved" },
+          ];
+          expect(await tickAt(secondDue + 1, resolveSteps)).toBe("processed");
+          expect(gitOut(bare!, ["log", "--oneline", "feature"])).toContain("Fix the thing");
+          const after = await readConflictLatch(store.skipLatches, latchKey);
+          expect(after.round).toBe(0);
+          expect(after.lastHeadSha).toBe(realHead);
+          expect(after.lastBaseSha).toBe(realBase);
+          expect(after.mergeThrow).toBeUndefined();
+          expect(after.mergeDefaultFailed).toBeUndefined();
+          expect((await readStuckLatch(store.skipLatches, latchKey)).fingerprints).toEqual([]);
+          expect((await store.get(1))?.state).toBe("succeeded");
+        }
+      );
+    });
   });
 });

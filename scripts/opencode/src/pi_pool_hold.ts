@@ -130,20 +130,22 @@ export class PgPiPoolHoldStore implements PiPoolHoldStore {
     try {
       const rows = asRows<{ pool_id: unknown; held_until: unknown; first_rejected_at: unknown }>(
         await this.sql.unsafe(
-          `WITH written AS (
-             INSERT INTO pi_pool_holds (pool_id, held_until, first_rejected_at, updated_at)
-             VALUES ($1, $2::timestamptz, $3::timestamptz, $3::timestamptz)
-             ON CONFLICT (pool_id) DO UPDATE
-             SET held_until = EXCLUDED.held_until,
-                 first_rejected_at = EXCLUDED.first_rejected_at,
-                 updated_at = EXCLUDED.updated_at
-             WHERE pi_pool_holds.held_until <= $3::timestamptz
-             RETURNING pool_id, held_until, first_rejected_at
-           )
-           SELECT pool_id, held_until, first_rejected_at FROM written
-           UNION ALL
-           SELECT pool_id, held_until, first_rejected_at FROM pi_pool_holds WHERE pool_id = $1
-           LIMIT 1`,
+          `INSERT INTO pi_pool_holds (pool_id, held_until, first_rejected_at, updated_at)
+           VALUES ($1, $2::timestamptz, $3::timestamptz, $3::timestamptz)
+           ON CONFLICT (pool_id) DO UPDATE
+           SET held_until = CASE
+                 WHEN pi_pool_holds.held_until <= $3::timestamptz THEN EXCLUDED.held_until
+                 ELSE pi_pool_holds.held_until
+               END,
+               first_rejected_at = CASE
+                 WHEN pi_pool_holds.held_until <= $3::timestamptz THEN EXCLUDED.first_rejected_at
+                 ELSE pi_pool_holds.first_rejected_at
+               END,
+               updated_at = CASE
+                 WHEN pi_pool_holds.held_until <= $3::timestamptz THEN EXCLUDED.updated_at
+                 ELSE pi_pool_holds.updated_at
+               END
+           RETURNING pool_id, held_until, first_rejected_at`,
           [key, untilIso, nowIso]
         )
       );

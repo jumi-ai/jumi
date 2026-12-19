@@ -1249,7 +1249,7 @@ function isPiFinalRetryBackoffMarker(error: string | null | undefined): boolean 
   return typeof error === "string" && error.startsWith("pi-final-retry:");
 }
 
-function isBackoffMarker(error: string | null | undefined): boolean {
+export function isBackoffMarker(error: string | null | undefined): boolean {
   return (
     isInfraRetryMarker(error) ||
     isQuotaWaitMarker(error) ||

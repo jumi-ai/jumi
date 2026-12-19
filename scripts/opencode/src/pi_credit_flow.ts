@@ -18,7 +18,6 @@ import {
   inspectPiCreditFence,
   isPiCreditDeferError,
   isPiCreditFenceError,
-  isPiCreditWaitMarker,
   PiCreditDeferError,
   type PiCreditFence,
   PiCreditFenceError,
@@ -27,6 +26,7 @@ import {
   type PiPoolHoldStore,
 } from "./pi_pool_hold.ts";
 import { checkPiHandoff, type PiDataScope, type PiProfileCatalog, type PiResolvedRoute } from "./pi_profiles.ts";
+import { isBackoffMarker } from "./review_jobs.ts";
 import { errorMessage } from "./util/error.ts";
 
 export interface PiCreditJobHooks {
@@ -358,23 +358,11 @@ export async function settlePiCreditFailure(opts: {
     logger(`[diag] pi credit stale ${role} job=${row.jobKey} reason=result-settled`);
     return "handled";
   }
-  if (fresh.error && !isPiCreditWaitMarker(fresh.error)) {
-    // Existing backoff markers are replaceable; a non-backoff error is a saved result.
-    const backoff =
-      fresh.error.startsWith("infra-retry:") ||
-      fresh.error.startsWith("quota-wait:") ||
-      fresh.error.startsWith("github-rate-limit-wait:") ||
-      fresh.error.startsWith("ci-lookup-retry:") ||
-      fresh.error.startsWith("ci-wait-") ||
-      fresh.error.startsWith("strict-refresh-wait:") ||
-      fresh.error.startsWith("conflict-wait:") ||
-      fresh.error.startsWith("conflict-lookup-retry:") ||
-      fresh.error.startsWith("pi-conflict-base-moved:") ||
-      fresh.error.startsWith("pi-final-retry:");
-    if (!backoff) {
-      logger(`[diag] pi credit stale ${role} job=${row.jobKey} reason=result-settled`);
-      return "handled";
-    }
+  if (fresh.error && !isBackoffMarker(fresh.error)) {
+    // Existing backoff markers (including credit waits) are replaceable; a
+    // non-backoff error is a saved result.
+    logger(`[diag] pi credit stale ${role} job=${row.jobKey} reason=result-settled`);
+    return "handled";
   }
   const backoffMs = err.kind === "fresh-checkout" ? 0 : Math.max(0, (err.untilMs ?? nowMs) - nowMs);
   const stamp = err.piAttempt ? { harnessMode: "pi" as const, piAttempt: err.piAttempt } : undefined;
