@@ -368,16 +368,16 @@ describe("GithubAPI", () => {
     globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
       const parsed = JSON.parse(init?.body as string) as { query: string; variables: Record<string, unknown> };
       bodies.push(parsed);
-      const data: Record<string, unknown> = {};
+      const repository: Record<string, unknown> = {};
       for (const [key, value] of Object.entries(parsed.variables)) {
         if (!key.startsWith("n")) continue;
         const alias = `p${key.slice(1)}`;
-        data[alias] =
+        repository[alias] =
           value === 1399
             ? null
             : { closingIssuesReferences: { nodes: value === 1397 ? [{ number: 1382 }, { number: 1382 }] : [] } };
       }
-      return Response.json({ data });
+      return Response.json({ data: { repository } });
     }) as unknown as typeof fetch;
 
     const result = await api().listClosingIssuesForPulls("owner", "repo", [1397, 1398, 1399, 1397]);
@@ -395,17 +395,26 @@ describe("GithubAPI", () => {
       const parsed = JSON.parse(init?.body as string) as { variables: Record<string, unknown> };
       const numbers = Object.values(parsed.variables).filter((v) => typeof v === "number");
       sizes.push(numbers.length);
-      const data: Record<string, unknown> = {};
+      const repository: Record<string, unknown> = {};
       numbers.forEach((_n, i) => {
-        data[`p${i}`] = { closingIssuesReferences: { nodes: [] } };
+        repository[`p${i}`] = { closingIssuesReferences: { nodes: [] } };
       });
-      return Response.json({ data });
+      return Response.json({ data: { repository } });
     }) as unknown as typeof fetch;
 
     const numbers = Array.from({ length: 51 }, (_, i) => 2000 + i);
     const result = await api().listClosingIssuesForPulls("owner", "repo", numbers);
     expect(sizes).toEqual([50, 1]);
     expect(result.size).toBe(51);
+  });
+
+  test("treats a missing repository envelope as unanswered closing lookups", async () => {
+    globalThis.fetch = (async (_url: RequestInfo | URL, _init?: RequestInit) =>
+      Response.json({ data: {} })) as unknown as typeof fetch;
+
+    const result = await api().listClosingIssuesForPulls("owner", "repo", [1397, 1398]);
+    expect(result.size).toBe(0);
+    expect(result.has(1397)).toBe(false);
   });
 
   test("submits a pending pull review as COMMENT", async () => {

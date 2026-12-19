@@ -746,6 +746,23 @@ describe("fresh admission marker reset and strict branch-prefix read", () => {
     expect(fixture.listCalls()).toBe(0);
   });
 
+  test("a repository file invalid behind a valid owner file leaves the branch prefix unknown", async () => {
+    // The merged load names the owner file only in its "default not
+    // applied" suffix; the valid owner file passes the owner gate, so
+    // the admission must stay unknown on the lookup ladder (not stand
+    // aside on the default prefix) and never read the PR list.
+    const fixture = await admitFixture([pull()], {
+      getRepoFile: async (_o: string, r: string) => {
+        if (r === ".jumi") return { found: false };
+        if (r === "jumi-config") return { found: true, content: "automerge: true\n" };
+        return { found: true, content: "bogus_key: 1\n" };
+      },
+    });
+    await expect(fixture.admit()).rejects.toThrowError(PiFreshPrLookupError);
+    expect(fixture.listCalls()).toBe(0);
+    expect((await fixture.store.get(fixture.leased.id))?.error).toBe(fixture.marker);
+  });
+
   test("a repository file unreadable behind an owner fallback leaves the prefix unknown", async () => {
     const fixture = await admitFixture([pull()], {
       getRepoFile: async (_o: string, r: string) => {

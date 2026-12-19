@@ -369,10 +369,13 @@ export async function admitFreshGithubPiIssueJob(opts: {
       }
       if (snapshot.state === "no-branch") return undefined;
       if (snapshot.load.state === "invalid") {
-        // An owner-named invalid load (owner file typo or merged
-        // collision) is likewise the owner gate's to settle; only a
-        // repository-file invalid leaves the prefix unknown here.
-        if (snapshot.load.error.includes('owner file ".jumi.yml"')) {
+        // An owner-file-only invalid load (error starting with the
+        // owner-file name) is likewise the owner gate's to settle.
+        // A repository-file invalid also names the owner file in its
+        // "default not applied" suffix, so it must not match here:
+        // like a merged cross-file collision it leaves the prefix
+        // unknown on the lookup ladder below.
+        if (snapshot.load.error.startsWith('owner file ".jumi.yml"')) {
           throw new FreshAdmissionStandAsideError(
             `owner settings invalid for ${job.owner}/${job.repo}: ${snapshot.load.error}`
           );

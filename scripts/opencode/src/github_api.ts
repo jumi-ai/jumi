@@ -1249,9 +1249,9 @@ export class GithubAPI {
         })
         .join("\n");
       const declarations = chunk.map((_, i) => `$n${i}: Int!`).join(", ");
-      const data = await this.graphql<
-        Record<string, { closingIssuesReferences?: { nodes?: Array<{ number?: unknown }> } } | null>
-      >(
+      const data = await this.graphql<{
+        repository?: Record<string, { closingIssuesReferences?: { nodes?: Array<{ number?: unknown }> } } | null>;
+      }>(
         `query ($owner: String!, $name: String!, ${declarations}) {
           repository(owner: $owner, name: $name) {
             ${fields}
@@ -1261,7 +1261,7 @@ export class GithubAPI {
         { owner, repo }
       );
       chunk.forEach((number, i) => {
-        const issues = closingIssueNumbers(data[`p${i}`]?.closingIssuesReferences?.nodes);
+        const issues = closingIssueNumbers(data.repository?.[`p${i}`]?.closingIssuesReferences?.nodes);
         if (issues !== undefined) result.set(number, issues);
       });
     }
