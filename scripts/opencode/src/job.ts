@@ -5,6 +5,7 @@ import { createForge } from "./forge.ts";
 import type { IssueApi } from "./gitea_issues.ts";
 import { logGithubRequests } from "./github_metrics.ts";
 import { JOB_ID_ENV } from "./job_env.ts";
+import { openJobLedgerWithRetry } from "./job_ledger_retry.ts";
 import { refuseAgyJobMode, refuseXaiOAuth } from "./job_requirements.ts";
 import { ensureOpenCodeWellKnownAuth } from "./opencode_auth.ts";
 import type { ReviewApi } from "./review.ts";
@@ -26,6 +27,12 @@ import type { WorkerConfig } from "./worker_config.ts";
 import { loadWorkerConfig } from "./worker_config.ts";
 import type { checkoutPullRequestWorkspace } from "./workspace.ts";
 
+export {
+  JOB_LEDGER_OPEN_INITIAL_DELAY_MS,
+  JOB_LEDGER_OPEN_MAX_DELAY_MS,
+  JOB_LEDGER_OPEN_TIMEOUT_MS,
+  openJobLedgerWithRetry,
+} from "./job_ledger_retry.ts";
 export { JOB_ID_ENV };
 
 export function parseJobId(value: string | undefined): number {
@@ -434,7 +441,10 @@ async function main(): Promise<void> {
 
   let store: ReviewJobStore;
   try {
-    store = await openPgReviewJobStoreForJob(databaseUrl!);
+    store = await openJobLedgerWithRetry(() => openPgReviewJobStoreForJob(databaseUrl!), {
+      logger: (message) => console.error(`[job] ${message}`),
+      signal: shutdown.signal,
+    });
   } catch (err) {
     console.error(`[job] ledger unreachable: ${errorMessage(err)}`);
     process.exit(1);
