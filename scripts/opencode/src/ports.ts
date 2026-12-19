@@ -412,6 +412,19 @@ export interface Forge extends AttachmentSupport {
    * "use the parser".
    */
   listClosingIssues?(owner: string, repo: string, index: number): Promise<number[]>;
+  /**
+   * Batched form of `listClosingIssues` for many PRs at once, so a scan of
+   * every open PR does not spend one request per PR. The returned map has
+   * an entry per answered PR number; a missing entry means the forge did
+   * not answer for that PR (callers that must fail closed treat it as
+   * unknown). Forges without an equivalent leave this undefined and
+   * callers use the per-PR form.
+   */
+  listClosingIssuesForPulls?(
+    owner: string,
+    repo: string,
+    numbers: readonly number[]
+  ): Promise<Map<number, readonly number[]>>;
 }
 
 export type ReviewApi = Pick<

@@ -51,6 +51,13 @@ import {
   piResolveConflictDefaultBranch,
   startPiConflictMerge,
 } from "./pi_conflict_merge.ts";
+import { notePiCreditExhausted, type PiJobCreditExhaustedObservation, piCreditReasonOf } from "./pi_credit.ts";
+import {
+  type PiCreditJobHooks,
+  piCreditHopCallbacks,
+  piCreditRuntimeForJob,
+  precheckPiCreditRoutes,
+} from "./pi_credit_flow.ts";
 import { runPiFirstRunBlockerGate } from "./pi_first_run_gate.ts";
 import { type PiFollowUpFailureAdvance, savePiFailureAndAdvance } from "./pi_followup_failure.ts";
 import { runPiHop } from "./pi_hop.ts";
@@ -68,6 +75,7 @@ import {
   startPiWorkerProvenanceSession,
 } from "./pi_jobs_provenance.ts";
 import { PI_PARENT_GIT_EXPECTED_ORIGIN_ENV, piParentGitEnsureOriginPin, runPiParentGit } from "./pi_parent_git.ts";
+import { effectivePiRetryError } from "./pi_pool_hold.ts";
 import { guardAndPushPiWorkerBranch, settlePiClosedPrCheckoutSkip } from "./pi_pr_close.ts";
 import {
   checkPiHandoff,
@@ -189,6 +197,8 @@ export interface PiJobSeams {
   ) => Promise<{ modelRuntime: unknown; model: unknown; allowedFetchHosts: readonly string[] }>;
   /** Observe the worker prompt the Pi session receives (tests capture feedback). */
   onWorkerPrompt?: (prompt: string) => void;
+  /** Observe one confirmed credit-exhaustion attempt (jumi#1411) when its route's invoke returns; observation only, never changes settlement. */
+  onPiCreditExhausted?: (observation: PiJobCreditExhaustedObservation) => void;
   /** Override the shell-sandbox probe (production probes Landlock for real). */
   sandboxAvailable?: boolean;
   /** Override the review checkout (production prepares a real checkout). */
@@ -218,6 +228,8 @@ export interface PiJobSeams {
   /** Injectable randomness for writer/reviewer routing (tests control the draw). */
   random?: () => number;
 }
+
+export type { PiJobCreditExhaustedObservation } from "./pi_credit.ts";
 
 type PiPersist = (result: PersistReviewResult) => Promise<void>;
 
@@ -362,9 +374,16 @@ export function piSessionToAdapterResult(
  */
 export class PiQuotaWaitError extends QuotaWaitError {
   readonly piAttempt?: PiAttemptStamp;
-  constructor(decision: Extract<QuotaWaitDecision, { action: "requeue" }>, piAttempt?: PiAttemptStamp) {
+  /** Confirmed credit-exhaustion observations from attempts on this job (jumi#1411), when any ran. */
+  readonly creditExhausted?: PiJobCreditExhaustedObservation[];
+  constructor(
+    decision: Extract<QuotaWaitDecision, { action: "requeue" }>,
+    piAttempt?: PiAttemptStamp,
+    creditExhausted?: readonly PiJobCreditExhaustedObservation[]
+  ) {
     super(decision);
     this.piAttempt = piAttempt;
+    if (creditExhausted && creditExhausted.length > 0) this.creditExhausted = [...creditExhausted];
   }
 }
 
@@ -379,15 +398,16 @@ export function piQuotaDecision(
   prevError: string | null | undefined,
   nowMs: number,
   quotaResetAtMs?: number,
-  piAttempt?: PiAttemptStamp
+  piAttempt?: PiAttemptStamp,
+  creditExhausted?: readonly PiJobCreditExhaustedObservation[]
 ): { action: "throw"; error: PiQuotaWaitError } | { action: "exhaust"; reason: string } {
   const retryAfterMs =
     typeof quotaResetAtMs === "number" && Number.isFinite(quotaResetAtMs)
       ? Math.max(0, quotaResetAtMs - nowMs)
       : undefined;
-  const decision = decideQuotaRetry(prevError, nowMs, retryAfterMs);
+  const decision = decideQuotaRetry(effectivePiRetryError(prevError), nowMs, retryAfterMs);
   if (decision.action === "exhaust") return { action: "exhaust", reason: decision.reason };
-  return { action: "throw", error: new PiQuotaWaitError(decision, piAttempt) };
+  return { action: "throw", error: new PiQuotaWaitError(decision, piAttempt, creditExhausted) };
 }
 
 export type PiTransientDecision = { action: "infra-throw"; error: PiInfraRetryError } | { action: "terminal" };
@@ -452,7 +472,7 @@ export function decidePiTransientRetry(
   piAttempt?: PiAttemptStamp,
   followUpFailureAdvance?: PiFollowUpFailureAdvance
 ): PiTransientDecision {
-  const peek = decideInfraRetry(prevError, nowMs);
+  const peek = decideInfraRetry(effectivePiRetryError(prevError), nowMs);
   if (peek.action === "exhaust") {
     return { action: "terminal" };
   }
@@ -506,6 +526,8 @@ export interface PiReviewJobOptions {
   prevError?: string | null;
   persist?: PiPersist;
   seams?: PiJobSeams;
+  /** Shared-ledger funding-pool holds and ownership fence (jumi#1412). */
+  credit?: PiCreditJobHooks;
   ciRelistDelayMs?: number;
   /** Skip the CI gate and review with a no-CI note (the tick sets this after the absent retry budget). */
   assumeNoCi?: boolean;
@@ -797,6 +819,8 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
     }
   }
 
+  const piCredit = piCreditRuntimeForJob(opts.credit, "review", log, () => nowMsOf(opts.seams), opts.prevError);
+  await precheckPiCreditRoutes(piCredit, piReviewRoutes, opts.deployment, repoAllowed, scope);
   const ownWorkspace = opts.seams?.workdirForReview === undefined;
   const workspace =
     opts.seams?.workdirForReview ??
@@ -967,6 +991,7 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
     }
     const piReviewUserPrompt = `${piReviewPrompt(pr, opts.headSha, files, noCiNote)}${piScopeAddition}`;
     const role: PiAttemptRole = "review";
+    const creditObservations: PiJobCreditExhaustedObservation[] = [];
     const hop = await runPiHop({
       routes: piReviewRoutes.length === 1 ? [piReviewRoutes[0]!] : [piReviewRoutes[0]!, piReviewRoutes[1]!],
       catalog: opts.deployment.catalog,
@@ -975,6 +1000,7 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
       scope,
       role,
       lease,
+      ...piCreditHopCallbacks(piCredit),
       invoke: async (route, ctx) => {
         const deps = await depsForRoute(route, ctx.sessionId, opts.seams);
         // Fresh verdict store per route attempt: the abandoned route's
@@ -1001,17 +1027,20 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
           ...(opts.seams?.promptTimer ? { promptTimer: opts.seams.promptTimer } : {}),
           ...(route.effort ? { thinkingLevel: route.effort } : {}),
         });
-        return piSessionToAdapterResult(
+        const adapterResult = piSessionToAdapterResult(
           result.status,
           result.reason,
           "pi review session finished",
           result.provider,
           result.timedOut ? { timedOut: true, timeoutMs: result.timeoutMs } : undefined
         );
+        notePiCreditExhausted(creditObservations, opts.seams, log, role, route, piCreditReasonOf(adapterResult));
+        return adapterResult;
       },
     });
 
     throwIfPiShutdownInterrupted({ ...opts, kind: "review" });
+    if (hop.status === "deferred") throw piCredit.deferredErrorFromHop(hop);
 
     if (hop.status === "ok" && hop.route && hop.stamp) {
       // Only the terminal successful route's own complete verdict may
@@ -1195,7 +1224,13 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
     if (failedKind === "quota") {
       // No saveResult: the tick carries the stamp into `requeueInfra`, and a
       // persisted result would block the requeue.
-      const decision = piQuotaDecision(opts.prevError ?? null, nowMsOf(opts.seams), hop.quotaResetAtMs, stamp);
+      const decision = piQuotaDecision(
+        opts.prevError ?? null,
+        nowMsOf(opts.seams),
+        hop.quotaResetAtMs,
+        stamp,
+        creditObservations
+      );
       if (decision.action === "exhaust") {
         await persistPi({ kind: "error", error: reason, piAttempt: stamp });
         return { status: "skipped", reason: decision.reason };
@@ -1321,6 +1356,8 @@ export interface PiWorkerJobOptions {
   provenanceJob?: PiProvenanceOpts["provenanceJob"];
   /** Finding-response ledger for follow-up pushback (unset keeps the ledger-free path). */
   ledger?: Pick<import("./review_jobs.ts").ReviewJobStore, "recordFindingResponse">;
+  /** Shared-ledger funding-pool holds and ownership fence (jumi#1412). */
+  credit?: PiCreditJobHooks;
   /**
    * Queue for the same-head followup-body review (escalation plus body-only re-review).
    * Unset keeps the no-op path (tests, local/dev without a ledger). Accepts
@@ -1635,6 +1672,7 @@ export async function runPiWorkerJob(
     return { status: "skipped", reason };
   }
 
+  const piCredit = piCreditRuntimeForJob(opts.credit, role, log, () => nowMsOf(opts.seams), opts.prevError);
   let store = new WorkerResultStore();
   // biome-ignore format: compact admission for the file-size ratchet.
   if (opts.kind === "conflict" && opts.prNumber !== undefined) { const { admitPiConflictOrSkip } = await import("./pi_conflict_cap.ts"); const early = await admitPiConflictOrSkip(opts, { api: opts.api, log, firstRoute, role, savePi }); if (early) return early; }
@@ -1954,12 +1992,14 @@ export async function runPiWorkerJob(
   );
   let piVerifyNote: string | undefined;
   let piVerifyQuotaSkip: { status: "skipped"; reason: string } | undefined;
+  const creditObservations: PiJobCreditExhaustedObservation[] = [];
   try {
     opts.seams?.onWorkerPrompt?.(workerPrompt);
   } catch {
     // Observation only; never fail the job.
   }
   try {
+    await precheckPiCreditRoutes(piCredit, piWorkerRoutes, opts.deployment, repoAllowed, scope);
     const piHopBaseline = await capturePiHopBaseline(workdir);
     if (opts.kind === "conflict" && release) {
       const defaultBranch = await piResolveConflictDefaultBranch({
@@ -2011,9 +2051,11 @@ export async function runPiWorkerJob(
       scope,
       role,
       lease,
+      ...piCreditHopCallbacks(piCredit),
       beforeRetry: async ({ previous }) => {
-        // Only the 2xx stream stop needs a clean hop; other hops retain the checkout.
-        if (!isStreamInterruptedHopResult(previous.result)) return true;
+        // A credit rejection also needs a verified clean checkout + fresh store;
+        // other hops retain the checkout.
+        if (!isStreamInterruptedHopResult(previous.result) && !piCreditReasonOf(previous.result)) return true;
         const clean = await resetPiHopWorktreeForCleanHop(
           piHopSnapshots,
           workdir,
@@ -2075,6 +2117,15 @@ export async function runPiWorkerJob(
           });
           if (invoked.verifyNote !== undefined) piVerifyNote = invoked.verifyNote;
           if (invoked.quotaSkip !== undefined) piVerifyQuotaSkip = invoked.quotaSkip;
+          notePiCreditExhausted(
+            creditObservations,
+            opts.seams,
+            log,
+            role,
+            route,
+            invoked.creditExhausted?.reason ?? piCreditReasonOf(invoked.adapterResult)
+          );
+          if (invoked.creditExhausted) await piCredit.recordCredit(route);
           piResult = invoked.adapterResult;
           return piResult;
         } finally {
@@ -2085,6 +2136,12 @@ export async function runPiWorkerJob(
     });
 
     throwIfPiShutdownInterrupted(opts);
+    if (hop.status === "deferred") {
+      if (opts.kind === "conflict" && release && conflictPinned) {
+        await piAbortMerge(workdir, release.env, opts.abortSignal).catch(() => undefined);
+      }
+      throw piCredit.deferredErrorFromHop(hop);
+    }
 
     const stamp =
       hop.stamp ??
@@ -2112,9 +2169,21 @@ export async function runPiWorkerJob(
         await savePi({ kind: "error", error: reason, piAttempt: stamp });
         return { status: "skipped", reason };
       }
+      if (hop.reason === "failed:credit-clean-handoff") {
+        throw piCredit.freshCheckoutError({
+          pool: hop.exhaustedPools[0] ?? "unknown",
+          ...(hop.stamp ? { piAttempt: hop.stamp } : {}),
+        });
+      }
       if (hop.result?.kind === "quota") {
         // No saveResult: the tick carries the stamp into `requeueInfra`.
-        const decision = piQuotaDecision(opts.prevError ?? null, nowMsOf(opts.seams), hop.quotaResetAtMs, stamp);
+        const decision = piQuotaDecision(
+          opts.prevError ?? null,
+          nowMsOf(opts.seams),
+          hop.quotaResetAtMs,
+          stamp,
+          creditObservations
+        );
         if (decision.action === "exhaust") {
           await savePi({ kind: "error", error: reason, piAttempt: stamp });
           return { status: "skipped", reason: decision.reason };
@@ -2183,9 +2252,17 @@ export async function runPiWorkerJob(
     // Verify resume hit quota: same quota-skip path as legacy, no push and
     // no hop. A verify failure never counts as a runner failure.
     if (piVerifyQuotaSkip !== undefined) {
-      await savePi({ kind: "skip", reason: piVerifyQuotaSkip.reason, piAttempt: stamp });
-      await abandonPiWorkerNoPushIntent(piProvenanceOpts, piVerifyQuotaSkip.reason ?? "verify quota skip", log);
-      return piVerifyQuotaSkip;
+      // `invokePiWorkerWithVerify` already fixes the reason (jumi#1417): the
+      // fixed string for typed credit exhaustion, the existing reason for
+      // ordinary quota. Use it unchanged at every surface: the returned
+      // reason, the saved `result_reason`, and the abandoned intent error.
+      // The abort check above already took precedence; a failed save throws
+      // before any return claims the skip, and the best-effort intent abandon
+      // never blocks settlement.
+      const reason = piVerifyQuotaSkip.reason;
+      await savePi({ kind: "skip", reason, piAttempt: stamp });
+      await abandonPiWorkerNoPushIntent(piProvenanceOpts, reason, log);
+      return { status: "skipped", reason };
     }
 
     // Parent-owned release: the session never commits, pushes, or opens a

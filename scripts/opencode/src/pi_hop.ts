@@ -1,28 +1,20 @@
 /**
  * Bounded Pi hop across two scripted routes (jumi#939).
  *
- * The driver tries at most two named routes in order. Before each attempt it
- * re-evaluates privacy (scope via `checkPiHandoff`), funding (deployment
- * allowlist plus repo narrowing), and the destination state (lease held,
- * not cancelled, worktree safe). A quota-exhausted pool is never retried
- * through an alias: the second route is skipped when it shares the exhausted
- * `fundingPool`. Authentication stays distinct from quota (auth never hops
- * as quota and never records a quota reset). Only a reset the provider
- * actually stated is recorded (`quota.resetAtMs`, else `nowMs +
- * retryAfterMs`); anything else stays unknown, never guessed.
- *
- * Fresh provider session per attempt: the driver mints a new session id for
- * every invoke and never replays opaque tool ids or ambiguous side effects
- * (callers must not forward previous tool-call ids; validated edits stay in
- * the checkout and contributor stamps accumulate in `attempts`). A Pi
- * failure never starts a legacy process: this module never imports the
- * legacy engine and returns a terminal result instead.
+ * The driver tries at most two named routes in order, re-evaluating privacy
+ * (`checkPiHandoff`), funding (allowlist plus repo narrowing), lease,
+ * cancellation, and worktree state before each attempt. A quota-exhausted
+ * or credit-held pool is never retried through an alias. Authentication
+ * stays distinct from quota, and only a stated reset is recorded (never
+ * guessed). Fresh provider session per attempt; a Pi failure never starts a
+ * legacy process.
  */
 
 import { buildPiAttemptStamp, type PiAttemptRole, type PiAttemptStamp } from "./pi_attempt.ts";
-import { hopTerminalResult } from "./pi_hop_continue.ts";
+import { hopCreditDeferral, hopTerminalResult, isPiHopPropagatedError } from "./pi_hop_continue.ts";
 import {
   checkPiHandoff,
+  PI_CREDIT_EXHAUSTED_REASON,
   type PiAdapterKind,
   type PiAdapterResult,
   type PiDataScope,
@@ -69,6 +61,11 @@ export interface PiHopRequest {
     attemptIndex: number;
     previous: { route: PiResolvedRoute; result: PiAdapterResult; stamp: PiAttemptStamp };
   }) => boolean | Promise<boolean>;
+  holdUntilMs?: (route: PiResolvedRoute) => number | undefined | Promise<number | undefined>;
+  onCreditRejected?: (
+    route: PiResolvedRoute,
+    result: PiAdapterResult
+  ) => number | undefined | Promise<number | undefined>;
   /** Clock for `retryAfterMs` resolution. Defaults to `Date.now`. */
   nowMs?: () => number;
   /** Fresh session ids. Defaults to `crypto.randomUUID` with a fallback. */
@@ -82,7 +79,7 @@ export interface PiHopAttempt {
   kind: PiAdapterKind;
 }
 
-export type PiHopStatus = "ok" | "refused" | "failed";
+export type PiHopStatus = "ok" | "refused" | "failed" | "deferred";
 
 export interface PiHopResult {
   status: PiHopStatus;
@@ -100,6 +97,8 @@ export interface PiHopResult {
   reason?: string;
   /** Funding pools exhausted by quota on this hop (aliases share one pool). */
   exhaustedPools: string[];
+  creditHeldPools?: string[];
+  holdUntilMs?: number;
 }
 
 function hopSessionId(factory: PiHopRequest["newSessionId"]): string {
@@ -149,14 +148,30 @@ export async function runPiHop(request: PiHopRequest): Promise<PiHopResult> {
   const nowMs = request.nowMs ?? Date.now;
   const attempts: PiHopAttempt[] = [];
   const exhaustedPools = new Set<string>();
+  const admittedRoutes: PiResolvedRoute[] = [];
+  const creditHeldUntil = new Map<string, number>();
   let statedQuotaResetAtMs: number | undefined;
   let continuing: { route: PiResolvedRoute; result: PiAdapterResult; stamp: PiAttemptStamp } | undefined;
   const role = String(request.role ?? "").trim();
+  const deferral = () =>
+    hopCreditDeferral({
+      admittedRoutes,
+      creditHeldUntil,
+      attempts,
+      exhaustedPools,
+      ...(continuing ? { continuing } : {}),
+      ...(statedQuotaResetAtMs !== undefined ? { statedQuotaResetAtMs } : {}),
+    });
 
   for (let index = 0; index < names.length; index++) {
     const name = (names[index] as string).trim();
     if (!name) {
-      return { status: "refused", attempts, exhaustedPools: [...exhaustedPools], reason: "refused:empty-route" };
+      return {
+        status: "refused",
+        attempts,
+        exhaustedPools: [...exhaustedPools],
+        reason: "refused:empty-route",
+      };
     }
     // Destination re-evaluation: privacy + funding through the handoff
     // check (repo narrowing applies at the destination, never widens).
@@ -173,6 +188,8 @@ export async function runPiHop(request: PiHopRequest): Promise<PiHopResult> {
       // route can still serve a private scope the contributor route
       // refused). When nothing remains the hop is refused.
       if (index + 1 < names.length) continue;
+      const deferredAtHandoff = deferral();
+      if (deferredAtHandoff) return deferredAtHandoff;
       if (continuing) return hopTerminalResult({ ...continuing, attempts, exhaustedPools, statedQuotaResetAtMs });
       return {
         status: "refused",
@@ -181,11 +198,14 @@ export async function runPiHop(request: PiHopRequest): Promise<PiHopResult> {
         reason: `refused:handoff:${message.slice(0, 160)}`,
       };
     }
+    admittedRoutes.push(route);
     // An exhausted pool is never retried through an alias: same
     // `fundingPool` means the same quota bucket even when the profile,
     // credential ref, or effort differ.
     if (exhaustedPools.has(route.fundingPool)) {
       if (index + 1 < names.length) continue;
+      const deferredAtAlias = deferral();
+      if (deferredAtAlias) return deferredAtAlias;
       return {
         status: "failed",
         attempts,
@@ -198,10 +218,20 @@ export async function runPiHop(request: PiHopRequest): Promise<PiHopResult> {
     // before every invoke. Any failure refuses the hop without inference.
     try {
       if (await request.lease.isCancelled()) {
-        return { status: "refused", attempts, exhaustedPools: [...exhaustedPools], reason: "refused:cancelled" };
+        return {
+          status: "refused",
+          attempts,
+          exhaustedPools: [...exhaustedPools],
+          reason: "refused:cancelled",
+        };
       }
       if (!(await request.lease.isLeaseHeld())) {
-        return { status: "refused", attempts, exhaustedPools: [...exhaustedPools], reason: "refused:lease-lost" };
+        return {
+          status: "refused",
+          attempts,
+          exhaustedPools: [...exhaustedPools],
+          reason: "refused:lease-lost",
+        };
       }
       if (!(await request.lease.isWorktreeSafe())) {
         return {
@@ -220,6 +250,15 @@ export async function runPiHop(request: PiHopRequest): Promise<PiHopResult> {
         reason: `refused:destination-check:${message.slice(0, 120)}`,
       };
     }
+    const heldUntil = await request.holdUntilMs?.(route);
+    if (heldUntil !== undefined && heldUntil > nowMs()) {
+      creditHeldUntil.set(route.fundingPool, heldUntil);
+      if (index + 1 < names.length) continue;
+      const deferredHeld = deferral();
+      if (deferredHeld) return deferredHeld;
+      if (continuing) return hopTerminalResult({ ...continuing, attempts, exhaustedPools, statedQuotaResetAtMs });
+      return { status: "refused", attempts, exhaustedPools: [...exhaustedPools], reason: "refused:exhausted" };
+    }
     if (index > 0 && continuing && request.beforeRetry) {
       let proceed = true;
       try {
@@ -236,9 +275,17 @@ export async function runPiHop(request: PiHopRequest): Promise<PiHopResult> {
           attempts,
           exhaustedPools: [...exhaustedPools],
           ...(statedQuotaResetAtMs !== undefined ? { quotaResetAtMs: statedQuotaResetAtMs } : {}),
-          reason: "failed:unclean-handoff",
+          reason:
+            continuing.result.kind === "quota" && continuing.result.quota?.reason === PI_CREDIT_EXHAUSTED_REASON
+              ? "failed:credit-clean-handoff"
+              : "failed:unclean-handoff",
         };
       }
+    }
+    const heldAfterRetry = await request.holdUntilMs?.(route);
+    if (heldAfterRetry !== undefined && heldAfterRetry > nowMs()) {
+      creditHeldUntil.set(route.fundingPool, heldAfterRetry);
+      continue;
     }
     // Fresh provider session per attempt: never replay opaque tool ids or
     // ambiguous side effects from a previous attempt.
@@ -247,6 +294,7 @@ export async function runPiHop(request: PiHopRequest): Promise<PiHopResult> {
     try {
       result = await request.invoke(route, { sessionId, attemptIndex: index });
     } catch (err) {
+      if (isPiHopPropagatedError(err)) throw err;
       const message = err instanceof Error ? err.message : String(err);
       const stamp = buildPiAttemptStamp({
         route,
@@ -282,11 +330,24 @@ export async function runPiHop(request: PiHopRequest): Promise<PiHopResult> {
       // pool still reports the backoff the provider stated.
       const resetAtMs = resolvePiHopResetAtMs(result, nowMs());
       if (resetAtMs !== undefined && statedQuotaResetAtMs === undefined) statedQuotaResetAtMs = resetAtMs;
+      if (result.quota?.reason === PI_CREDIT_EXHAUSTED_REASON && request.onCreditRejected) {
+        const creditUntil = await request.onCreditRejected(route, result);
+        if (creditUntil !== undefined && creditUntil > nowMs()) creditHeldUntil.set(route.fundingPool, creditUntil);
+      }
       exhaustedPools.add(route.fundingPool);
       if (index + 1 < names.length) {
         continuing = { route, result, stamp };
         continue;
       }
+      const deferredAtCredit = hopCreditDeferral({
+        admittedRoutes,
+        creditHeldUntil,
+        attempts,
+        exhaustedPools,
+        continuing: { route, result, stamp },
+        statedQuotaResetAtMs,
+      });
+      if (deferredAtCredit) return deferredAtCredit;
       return hopTerminalResult({ route, result, stamp, attempts, exhaustedPools, statedQuotaResetAtMs });
     }
     if (kind === "auth-expired") {
@@ -341,5 +402,8 @@ export async function runPiHop(request: PiHopRequest): Promise<PiHopResult> {
     }
     return hopTerminalResult({ route, result, stamp, attempts, exhaustedPools });
   }
+  const deferredAtEnd = deferral();
+  if (deferredAtEnd) return deferredAtEnd;
+  if (continuing) return hopTerminalResult({ ...continuing, attempts, exhaustedPools, statedQuotaResetAtMs });
   return { status: "refused", attempts, exhaustedPools: [...exhaustedPools], reason: "refused:exhausted" };
 }

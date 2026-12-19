@@ -13,6 +13,7 @@ import { EngineFailedError } from "./engine.ts";
 import { decideInfraRetry } from "./infra.ts";
 import type { PiAttemptStamp } from "./pi_attempt.ts";
 import type { PiJobSeams } from "./pi_jobs.ts";
+import { effectivePiRetryError } from "./pi_pool_hold.ts";
 import type { PersistReviewResult } from "./review.ts";
 import { hasPersistedResult, type ReviewJobRecord, type ReviewJobStore } from "./review_jobs.ts";
 import { errorMessage } from "./util/error.ts";
@@ -410,7 +411,11 @@ async function publishInfraFailureWithRecovery(
  */
 export async function settleInfraFailure(opts: SettleInfraFailureOpts): Promise<void> {
   const { store, row, leasedBy, err, failedRunner, nowMs, harnessMode, role, logger } = opts;
-  const decision = decideInfraRetry(row.error, nowMs, err instanceof EngineFailedError ? err.retryAfterMs : undefined);
+  const decision = decideInfraRetry(
+    effectivePiRetryError(row.error),
+    nowMs,
+    err instanceof EngineFailedError ? err.retryAfterMs : undefined
+  );
   if (decision.action === "exhaust") {
     const savedOutcome = await saveInfraFailureWithReconcile({
       store,

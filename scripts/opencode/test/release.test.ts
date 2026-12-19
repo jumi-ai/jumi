@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -32,7 +33,6 @@ import { allocateReleaseVersion, describeCandidateIdentifier, strongestBump } fr
 import type { BindingStep, ShaBindingDeps } from "../src/release_binding.ts";
 import { allocateShaVersion, assertSingleOwner, describeShaBinding } from "../src/release_binding.ts";
 import { ANTIGRAVITY_HOMELAB_CONSTRAINT } from "../src/runners.ts";
-import { fakeBin, withFakeBins } from "./harness/bins.ts";
 
 const repoRoot = join(process.cwd(), "../..");
 
@@ -1380,7 +1380,8 @@ describe("image labels and no double-build", () => {
     expect(reviewer).toContain("ghcr.io/jumi-ai/jumi-reviewer");
     const nightly = await readFile(join(repoRoot, ".github/workflows/jumi-nightly-release.yml"), "utf8");
     expect(nightly).toContain("imagetools create");
-    expect(nightly).toContain("promote-version-refs");
+    expect(nightly).toContain("allocate-version");
+    expect(nightly).toContain("verify-image-ref");
     expect(nightly).toContain("VERSION_TAG");
     expect(nightly).toContain("LATEST_TAG");
     expect(nightly).not.toContain("${pair##*:}");
@@ -1786,14 +1787,59 @@ describe("gate-verified publish-github", () => {
     type: string;
   }
 
+  // GHCR manifest fixtures: tested digests are sha256 of the exact bytes
+  // the fake registry serves (never invented constants), mirroring the
+  // allocation suite in release_allocation_check.test.ts.
+  const manifestJson = (seed: string): string =>
+    JSON.stringify({
+      schemaVersion: 2,
+      mediaType: "application/vnd.oci.image.manifest.v1+json",
+      config: {
+        mediaType: "application/vnd.oci.image.config.v1+json",
+        digest: `sha256:${createHash("sha256").update(`config:${seed}`).digest("hex")}`,
+        size: 2,
+      },
+      layers: [],
+    });
+  const digestOf = (body: string): string => `sha256:${createHash("sha256").update(body, "utf8").digest("hex")}`;
+  const reviewerManifestBody = manifestJson("reviewer");
+  const workerManifestBody = manifestJson("worker");
+  const reviewerGateDigest = digestOf(reviewerManifestBody);
+  const workerGateDigest = digestOf(workerManifestBody);
+  const reviewerGateImage = "ghcr.io/jumi-ai/jumi-reviewer";
+  const workerGateImage = "ghcr.io/jumi-ai/jumi-worker";
+  const ghcrReleaseKey = (repo: string, ref: string): string => `${repo}@${ref}`;
+  function defaultGhcrManifests(): Map<string, string> {
+    const manifests = new Map<string, string>();
+    for (const [repo, body, digest] of [
+      ["jumi-ai/jumi-reviewer", reviewerManifestBody, reviewerGateDigest],
+      ["jumi-ai/jumi-worker", workerManifestBody, workerGateDigest],
+    ] as const) {
+      manifests.set(ghcrReleaseKey(repo, digest), body);
+      manifests.set(ghcrReleaseKey(repo, "v1.0.1"), body);
+      manifests.set(ghcrReleaseKey(repo, "latest"), body);
+    }
+    return manifests;
+  }
+
   function fakeGitHub(seed?: {
     refs?: Record<string, FakeRef>;
     tagObjects?: Record<string, string>;
     releases?: Record<string, { tag_name: string; draft: boolean }>;
+    /** GHCR manifests keyed `<repo>@<ref>`; null forces a definite miss. */
+    ghcr?: Record<string, string | null>;
+    /** GHCR ref keys whose GET fails with this status instead of serving. */
+    ghcrStatus?: Record<string, number>;
   }) {
     const refs = new Map(Object.entries(seed?.refs ?? {}));
     const tagObjects = new Map(Object.entries(seed?.tagObjects ?? {}));
     const releases = new Map(Object.entries(seed?.releases ?? {}));
+    const ghcrManifests = defaultGhcrManifests();
+    for (const [key, body] of Object.entries(seed?.ghcr ?? {})) {
+      if (body === null) ghcrManifests.delete(key);
+      else ghcrManifests.set(key, body);
+    }
+    const ghcrStatus = new Map(Object.entries(seed?.ghcrStatus ?? {}));
     const calls: { method: string; url: string; body?: unknown }[] = [];
     let tagSeq = 0;
     const fetchImpl = async (input: string, init?: RequestInit) => {
@@ -1801,19 +1847,66 @@ describe("gate-verified publish-github", () => {
       const method = init?.method ?? "GET";
       const body = init?.body ? JSON.parse(String(init.body)) : undefined;
       calls.push({ method, url, body });
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      if (url.startsWith("https://ghcr.io/token")) {
+        return String(headers.Authorization ?? "").startsWith("Basic ")
+          ? new Response(JSON.stringify({ token: "ghcr-pull-token" }), { status: 200 })
+          : new Response(JSON.stringify({ errors: [{ code: "DENIED", message: "denied" }] }), { status: 401 });
+      }
+      const manifestMatch = /\/v2\/(.+)\/manifests\/(.+)$/.exec(url);
+      if (manifestMatch && method === "GET") {
+        if (headers.Authorization !== "Bearer ghcr-pull-token") {
+          return new Response(JSON.stringify({ errors: [{ code: "DENIED", message: "denied" }] }), { status: 401 });
+        }
+        const key = ghcrReleaseKey(decodeURIComponent(manifestMatch[1]!), decodeURIComponent(manifestMatch[2]!));
+        const failStatus = ghcrStatus.get(key);
+        if (failStatus !== undefined) return new Response("throttled", { status: failStatus });
+        const manifestBody = ghcrManifests.get(key);
+        if (!manifestBody) {
+          return new Response(JSON.stringify({ errors: [{ code: "MANIFEST_UNKNOWN", message: "manifest unknown" }] }), {
+            status: 404,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return new Response(manifestBody, {
+          status: 200,
+          headers: {
+            "content-type": "application/vnd.oci.image.manifest.v1+json",
+            "docker-content-digest": digestOf(manifestBody),
+          },
+        });
+      }
+      if (url.includes("/tags?per_page=") && method === "GET") {
+        // Like GitHub's tag list: commit.sha is already peeled.
+        const search = new URL(url).searchParams;
+        const perPage = Number(search.get("per_page") ?? "100");
+        const page = Number(search.get("page") ?? "1");
+        const entries = [...refs.entries()].map(([version, object]) => ({
+          name: version,
+          commit: { sha: object.type === "tag" ? (tagObjects.get(object.sha) ?? object.sha) : object.sha },
+        }));
+        return new Response(JSON.stringify(entries.slice((page - 1) * perPage, page * perPage)), { status: 200 });
+      }
+      if (/\/releases\?/.test(url) && method === "GET") {
+        const search = new URL(url).searchParams;
+        const perPage = Number(search.get("per_page") ?? "100");
+        const page = Number(search.get("page") ?? "1");
+        const entries = [...releases.values()];
+        return new Response(JSON.stringify(entries.slice((page - 1) * perPage, page * perPage)), { status: 200 });
+      }
       const refMatch = /\/git\/ref\/tags\/(.+)$/.exec(url);
       if (refMatch && method === "GET") {
         const ref = refs.get(decodeURIComponent(refMatch[1]!));
         return ref
           ? new Response(JSON.stringify({ object: ref }), { status: 200 })
-          : new Response("Not Found", { status: 404 });
+          : new Response(JSON.stringify({ message: "Not Found" }), { status: 404 });
       }
       const tagObjMatch = /\/git\/tags\/(.+)$/.exec(url);
       if (tagObjMatch && method === "GET") {
         const commit = tagObjects.get(decodeURIComponent(tagObjMatch[1]!));
         return commit
           ? new Response(JSON.stringify({ object: { sha: commit, type: "commit" } }), { status: 200 })
-          : new Response("Not Found", { status: 404 });
+          : new Response(JSON.stringify({ message: "Not Found" }), { status: 404 });
       }
       if (url.endsWith("/git/tags") && method === "POST") {
         tagSeq += 1;
@@ -1831,7 +1924,7 @@ describe("gate-verified publish-github", () => {
         const release = releases.get(decodeURIComponent(releaseMatch[1]!));
         return release
           ? new Response(JSON.stringify(release), { status: 200 })
-          : new Response("Not Found", { status: 404 });
+          : new Response(JSON.stringify({ message: "Not Found" }), { status: 404 });
       }
       if (url.endsWith("/releases") && method === "POST") {
         releases.set(body.tag_name, { tag_name: body.tag_name, draft: false });
@@ -1879,6 +1972,10 @@ describe("gate-verified publish-github", () => {
     token: "t",
     owner: "jumi-ai",
     repo: "jumi",
+    reviewerDigest: reviewerGateDigest,
+    workerDigest: workerGateDigest,
+    reviewerImage: reviewerGateImage,
+    workerImage: workerGateImage,
     sha,
     fetchImpl,
   });
@@ -1943,13 +2040,83 @@ describe("gate-verified publish-github", () => {
     });
   });
 
-  test("version mismatch for the explicit target fails before any GitHub call", async () => {
+  test("a substituted plausible version is vetoed by allocation before any write", async () => {
     await withGateRepo(async (dir, { target }) => {
       const gh = fakeGitHub();
+      // v1.0.2 is a plausible patch advance from the plan, but allocation
+      // recomputed from the plan slot selects the exact v1.0.1; a supplied
+      // version alone confers no authority and cannot retarget the verdict.
       await expect(
         runPublishGitHub({ ...gateOpts(dir, target, gh.fetchImpl), expectedVersion: "v1.0.2" })
-      ).rejects.toThrow(/version mismatch for gate target .*expected v1\.0\.2, release plan binds v1\.0\.1/);
-      expect(gh.calls).toEqual([]);
+      ).rejects.toThrow(/gate allocation veto .*recomputed allocation selects v1\.0\.1, not the bound version/);
+      expect(gh.calls.some((call) => call.method === "POST")).toBe(false);
+    });
+  });
+
+  test("an allocated patch advance publishes and reads back the bound version, not the occupied plan slot", async () => {
+    // Both version manifests already match the tested digests at v1.0.2, so
+    // the allocated slot is on the ordinary forward path (no create hold).
+    const exactV102 = {
+      "jumi-ai/jumi-reviewer@v1.0.2": reviewerManifestBody,
+      "jumi-ai/jumi-worker@v1.0.2": workerManifestBody,
+    };
+    const assertPublishesBoundAdvance = (
+      gh: ReturnType<typeof fakeGitHub>,
+      result: Awaited<ReturnType<typeof runPublishGitHub>>,
+      target: string
+    ) => {
+      expect(result).toEqual({
+        outcome: "published",
+        sha: target,
+        version: "v1.0.2",
+        tagCreated: true,
+        releaseCreated: true,
+        verified: true,
+      });
+      const tagPost = gh.calls.find((call) => call.method === "POST" && call.url.endsWith("/git/tags"));
+      expect(tagPost?.body).toMatchObject({ tag: "v1.0.2", object: target });
+      const created = gh.calls.find((call) => call.method === "POST" && call.url.endsWith("/releases"));
+      expect(created?.body).toMatchObject({ tag_name: "v1.0.2", target_commitish: target });
+      // No write ever targets the occupied plan slot v1.0.1.
+      expect(
+        gh.calls.some((call) => call.method === "POST" && JSON.stringify(call.body ?? "").includes("v1.0.1"))
+      ).toBe(false);
+      // Readback follows creation and reads back the bound v1.0.2.
+      const createIdx = gh.calls.findIndex((call) => call.method === "POST" && call.url.endsWith("/releases"));
+      const refGetAfter = gh.calls.some(
+        (call, index) => index > createIdx && call.method === "GET" && call.url.endsWith("/git/ref/tags/v1.0.2")
+      );
+      const releaseGetAfter = gh.calls.some(
+        (call, index) => index > createIdx && call.method === "GET" && call.url.endsWith("/releases/tags/v1.0.2")
+      );
+      expect(refGetAfter).toBe(true);
+      expect(releaseGetAfter).toBe(true);
+    };
+    // The plan slot is occupied by another SHA's Git tag.
+    await withGateRepo(async (dir, { baseline, target }) => {
+      const gh = fakeGitHub({
+        refs: { "v1.0.1": { sha: baseline, type: "commit" } },
+        ghcr: exactV102,
+      });
+      const result = await runPublishGitHub({
+        ...gateOpts(dir, target, gh.fetchImpl),
+        expectedVersion: "v1.0.2",
+      });
+      assertPublishesBoundAdvance(gh, result, target);
+    });
+    // The plan slot is occupied only by a conflicting GHCR image (no tag).
+    await withGateRepo(async (dir, { target }) => {
+      const gh = fakeGitHub({
+        ghcr: {
+          ...exactV102,
+          "jumi-ai/jumi-reviewer@v1.0.1": manifestJson("other-reviewer"),
+        },
+      });
+      const result = await runPublishGitHub({
+        ...gateOpts(dir, target, gh.fetchImpl),
+        expectedVersion: "v1.0.2",
+      });
+      assertPublishesBoundAdvance(gh, result, target);
     });
   });
 
@@ -1963,7 +2130,7 @@ describe("gate-verified publish-github", () => {
     });
   });
 
-  test("a draft Release behind a matching tag fails readback on the no-op publisher return", async () => {
+  test("a draft Release behind a matching tag vetoes allocation before any write", async () => {
     await withGateRepo(async (dir, { target }) => {
       const gh = fakeGitHub({
         refs: { "v1.0.1": { sha: target, type: "commit" } },
@@ -1971,8 +2138,8 @@ describe("gate-verified publish-github", () => {
       });
       await expect(
         runPublishGitHub({ ...gateOpts(dir, target, gh.fetchImpl), expectedVersion: "v1.0.1" })
-      ).rejects.toThrow(/publication readback mismatch: GitHub Release for v1\.0\.1 is not published/);
-      expect(gh.calls.some((call) => call.method === "POST" && call.url.endsWith("/releases"))).toBe(false);
+      ).rejects.toThrow(/gate allocation veto .*recomputed allocation selects v1\.0\.2, not the bound version/);
+      expect(gh.calls.some((call) => call.method === "POST")).toBe(false);
     });
   });
 
@@ -2075,15 +2242,23 @@ describe("gate-verified publish-github", () => {
   test("check-gate-target CLI validates the actual plan before any write", async () => {
     await withGateRepo(async (dir, { target, workflowHead }) => {
       const script = join(repoRoot, "scripts/opencode/src/release.ts");
-      const run = (args: string[]) => spawnSync("bun", [script, ...args], { cwd: dir, encoding: "utf8" });
-      const ok = run(["check-gate-target", "--target-sha", target, "--version", "v1.0.1"]);
-      expect(ok.status).toBe(0);
-      expect(String(ok.stdout)).toContain('"version":"v1.0.1"');
-      // A well-formed but wrong version is not the plan's version: rejected
-      // by the actual SHA/version binding, not by syntax alone.
-      const wrong = run(["check-gate-target", "--target-sha", target, "--version", "v1.0.2"]);
-      expect(wrong.status).not.toBe(0);
-      expect(`${wrong.stdout}\n${wrong.stderr}`).toContain("version mismatch for gate target");
+      const env = {
+        ...process.env,
+        GITHUB_TOKEN: "t",
+        GITHUB_REPOSITORY: "jumi-ai/jumi",
+        GITHUB_API_URL: "https://api.github.com",
+      };
+      const run = (args: string[]) => spawnSync("bun", [script, ...args], { cwd: dir, encoding: "utf8", env });
+      // The remote allocation half of check-gate-target (exact tuple pass,
+      // substituted-version veto, hold) is exercised over a local fake
+      // GitHub/GHCR server in release_allocation_check.test.ts; here the
+      // local plan half fails closed before any remote call.
+      const noDigests = run(["check-gate-target", "--target-sha", target, "--version", "v1.0.1"]);
+      expect(noDigests.status).not.toBe(0);
+      expect(`${noDigests.stdout}\n${noDigests.stderr}`).toContain("a supplied version alone confers no authority");
+      const outsideRange = run(["check-gate-target", "--target-sha", target, "--version", "v2.0.0"]);
+      expect(outsideRange.status).not.toBe(0);
+      expect(`${outsideRange.stdout}\n${outsideRange.stderr}`).toContain("version mismatch for gate target");
       const workflow = run(["check-gate-target", "--target-sha", workflowHead, "--version", "v1.0.1"]);
       expect(workflow.status).not.toBe(0);
       expect(`${workflow.stdout}\n${workflow.stderr}`).toContain("refusing gate publication");
@@ -2093,63 +2268,6 @@ describe("gate-verified publish-github", () => {
       const unpaired = run(["check-gate-target", "--target-sha", target]);
       expect(unpaired.status).not.toBe(0);
       expect(`${unpaired.stdout}\n${unpaired.stderr}`).toContain("are both required");
-    });
-  });
-
-  test("the nightly CLI chain writes no image on a wrong gate version, and both version refs on the right one", async () => {
-    await withGateRepo(async (dir, { target }) => {
-      const body = [
-        `last=""`,
-        `for a in "$@"; do last="$a"; done`,
-        `case "$*" in *" imagetools create "*) exit 0 ;; esac`,
-        `case "$last" in *@*) echo '{"schemaVersion":2,"config":{},"layers":[]}'; exit 0 ;; *jumi-reviewer:v1.0.1) echo 'Head "https://ghcr.io/v2/jumi-ai/jumi-reviewer/manifests/v1.0.1": 404 Not Found' >&2; exit 1 ;; *jumi-worker:v1.0.1) echo 'Head "https://ghcr.io/v2/jumi-ai/jumi-worker/manifests/v1.0.1": 404 Not Found' >&2; exit 1 ;; esac`,
-      ].join("\n");
-      await withFakeBins({ docker: fakeBin("docker", body) }, async (env) => {
-        const releaseScript = join(repoRoot, "scripts/opencode/src/release.ts");
-        const nightlyScript = join(repoRoot, "scripts/opencode/src/nightly_release.ts");
-        const spawnEnv = { ...process.env, ARGS_LOG: env.argsLog };
-        // The workflow's order under `set -e`: the gate-target check runs
-        // first and promotion only runs when it exits 0.
-        const runChain = (version: string): number => {
-          const gate = spawnSync(
-            "bun",
-            [releaseScript, "check-gate-target", "--target-sha", target, "--version", version],
-            { cwd: dir, encoding: "utf8", env: spawnEnv }
-          );
-          if (gate.status !== 0) return gate.status ?? -1;
-          const promote = spawnSync(
-            "bun",
-            [
-              nightlyScript,
-              "promote-version-refs",
-              "--reviewer-image",
-              "ghcr.io/jumi-ai/jumi-reviewer",
-              "--reviewer-digest",
-              `sha256:${"a".repeat(64)}`,
-              "--worker-image",
-              "ghcr.io/jumi-ai/jumi-worker",
-              "--worker-digest",
-              `sha256:${"b".repeat(64)}`,
-              "--version",
-              version,
-            ],
-            { cwd: dir, encoding: "utf8", env: spawnEnv }
-          );
-          return promote.status ?? -1;
-        };
-        expect(runChain("v1.0.2")).not.toBe(0);
-        const logAfterWrong = existsSync(env.argsLog) ? await readFile(env.argsLog, "utf8") : "";
-        expect(logAfterWrong).toBe("");
-        expect(runChain("v1.0.1")).toBe(0);
-        const log = await readFile(env.argsLog, "utf8");
-        expect(log.match(/imagetools create/g) ?? []).toHaveLength(2);
-        expect(log).toContain(
-          `imagetools create --tag ghcr.io/jumi-ai/jumi-reviewer:v1.0.1 ghcr.io/jumi-ai/jumi-reviewer@sha256:${"a".repeat(64)}`
-        );
-        expect(log).toContain(
-          `imagetools create --tag ghcr.io/jumi-ai/jumi-worker:v1.0.1 ghcr.io/jumi-ai/jumi-worker@sha256:${"b".repeat(64)}`
-        );
-      });
     });
   });
 

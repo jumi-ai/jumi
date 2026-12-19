@@ -1,5 +1,4 @@
 import { describe, expect, test } from "bun:test";
-import { createHash } from "node:crypto";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -53,7 +52,6 @@ import {
   overrideActors,
   parseOverrideActors,
   parseReleaseBlockedBody,
-  promoteVersionRefs,
   resolveCandidatesFromStatuses,
   reviewRecordsToGate,
   shouldTagAndPromote,
@@ -64,8 +62,6 @@ import {
   workflowsReferencingReleaseEnv,
 } from "../src/nightly_release.ts";
 import type { PiProfileCatalog } from "../src/pi_profiles.ts";
-import type { ImagetoolsResult } from "../src/release_publication.ts";
-import { parseVersionDestinationInspect } from "../src/release_publication.ts";
 import {
   listReviewEvalFixtures,
   loadReviewEvalFixture,
@@ -78,7 +74,6 @@ import {
   parseWorkerEvalArgs,
   runWorkerEvalCase,
 } from "../src/worker_eval.ts";
-import { fakeBin, withFakeBins } from "./harness/bins.ts";
 import { withEnv } from "./harness/env.ts";
 
 const repoRoot = join(import.meta.dir, "..", "..", "..");
@@ -877,7 +872,7 @@ describe("nightly releasable target", () => {
     const yaml = await nightlyYaml();
     expect(yaml).toContain("already released as ${VERSION}; skipped ${SKIPPED_COUNT} workflow commits");
     expect(yaml).toContain(
-      "if: steps.gate.outputs.decision == 'inconclusive' || (steps.gate.outputs.decision == 'eval'"
+      "if: steps.gate.outputs.decision == 'inconclusive' || steps.gate.outputs.decision == 'hold' || (steps.gate.outputs.decision == 'eval'"
     );
     // A noop uploads no artifact and reports no failing night.
     expect(yaml).toContain("if: always() && steps.gate.outputs.decision != 'noop'");
@@ -918,17 +913,59 @@ describe("nightly releasable target", () => {
   test("the issue range and both summaries use the target and record the skipped commits", async () => {
     const yaml = await nightlyYaml();
     expect(yaml).toContain(
-      "'{decision:$decision, reason:$reason, head:$head, target:$target, version:$version, skipped:$skipped}'"
+      "'{decision:$decision, reason:$reason, head:$head, target:$target, version:$version, skipped:$skipped, allocation:$allocation}'"
     );
     expect(yaml).toContain("skipped.json");
     expect(yaml).toContain("ships with the next code-only commit");
     // The fallback issue body ranges from the base tag to the target commit.
-    expect(yaml).toContain(
-      '"${{ steps.gate.outputs.base-tag }}" \\\n                "${{ steps.gate.outputs.target-sha }}"'
-    );
-    // The eval summary overwrites summary.json with the same target and the
-    // skipped list.
-    expect(yaml).toContain("evaluateExit:$evaluateExit, skipped:$skipped}");
+    // Both travel via env (see the Report step), never inline substitution.
+    expect(yaml).toContain('"${GATE_BASE_TAG}" \\\n                "${GATE_TARGET_SHA}"');
+    // The eval summary overwrites summary.json with the same target, the
+    // skipped list, and the bound allocation tuple.
+    expect(yaml).toContain("evaluateExit:$evaluateExit, skipped:$skipped, allocation:$allocation}");
+    // Allocation runs before the eval decision and holds before spend.
+    expect(yaml.indexOf("allocate-version")).toBeGreaterThan(yaml.indexOf("check-candidates"));
+    expect(yaml.indexOf("allocate-version")).toBeLessThan(yaml.indexOf('gout "decision=eval"'));
+    expect(yaml).toContain('gout "decision=hold"');
+    expect(yaml).toContain("allocation-hold: proposed");
+    // The hold reason is truncated at the first colon for the issue body's
+    // `reason:` field, so the missing side(s) travel on their own output
+    // and are printed as a dedicated `missing-sides:` line in that body.
+    expect(yaml).toContain('gout "missing-sides=${MISSING_SIDES}"');
+    expect(yaml).toContain("steps.gate.outputs.missing-sides");
+    expect(yaml).toContain("printf 'missing-sides: %s\\n'");
+  });
+
+  test("gate step outputs flatten newlines so multi-line reasons cannot break the output file", async () => {
+    const yaml = await nightlyYaml();
+    // Reasons are built from diagnostic text and raw error files that can
+    // contain newlines; `gout` must flatten them or the runner rejects
+    // the whole $GITHUB_OUTPUT file and the gate fails unreported.
+    expect(yaml).toContain("flat=\"$(printf '%s' \"$1\" | tr '\\r\\n' '  ')\"");
+    expect(yaml).toContain('printf \'%s\\n\' "${flat}" >> "$GITHUB_OUTPUT"');
+    // Allocation evidence is the flat `evidence` string computed by
+    // allocate-version (summarizeAllocationDiagnostics, CR/LF collapsed
+    // in TypeScript); the workflow reads it verbatim and must not
+    // re-implement the formatting in jq.
+    expect(yaml).toContain("jq -r '.evidence'");
+    expect(yaml).not.toContain("gsub(");
+  });
+
+  test("the failing-night steps receive reasons via env, never inline script substitution", async () => {
+    const yaml = await nightlyYaml();
+    // The runner substitutes ${{ }} into run: text before bash parses
+    // it, so a gate reason carrying quotes or $(...) from remote error
+    // evidence would break (or execute in) the Report/Fail steps
+    // before the rolling issue is written. Both steps take every
+    // step output they print through env instead.
+    expect(yaml).toContain("GATE_REASON: ${{ steps.gate.outputs.reason }}");
+    expect(yaml).toContain("EVAL_REASON: ${{ steps.eval.outputs.reason }}");
+    expect(yaml).toContain('"${GATE_REASON}"');
+    expect(yaml).toContain("(${GATE_REASON})");
+    expect(yaml).toContain("(${EVAL_REASON})");
+    expect(yaml).not.toContain('"${{ steps.gate.outputs.reason }}"');
+    expect(yaml).not.toContain('"${{ steps.eval.outputs.reason }}"');
+    expect(yaml).not.toContain("night ${{ steps.");
   });
 
   test("the override publishes the same target the scheduled night resolved", async () => {
@@ -1045,632 +1082,6 @@ describe("gate publication binding", () => {
   });
 });
 
-describe("version destination preflight", () => {
-  // `--raw` fixtures follow the OCI spec shapes buildx `--raw` emits: a
-  // direct manifest's digest is sha256 of its exact bytes, and an index
-  // carries `manifests[].digest` + `platform.{os,architecture}`. Tested
-  // digests are computed from the fixture bytes, never invented constants.
-  const manifestJson = (seed: string): string =>
-    JSON.stringify({
-      schemaVersion: 2,
-      mediaType: "application/vnd.oci.image.manifest.v1+json",
-      config: {
-        mediaType: "application/vnd.oci.image.config.v1+json",
-        digest: `sha256:${createHash("sha256").update(`config:${seed}`).digest("hex")}`,
-        size: 2,
-      },
-      layers: [],
-    });
-  const digestOfManifest = (seed: string): string =>
-    `sha256:${createHash("sha256").update(manifestJson(seed), "utf8").digest("hex")}`;
-  const reviewerManifest = manifestJson("reviewer");
-  const workerManifest = manifestJson("worker");
-  const otherManifest = manifestJson("other");
-  const reviewerDigest = digestOfManifest("reviewer");
-  const workerDigest = digestOfManifest("worker");
-  const otherDigest = digestOfManifest("other");
-  const manifestByDigest = new Map([
-    [reviewerDigest, reviewerManifest],
-    [workerDigest, workerManifest],
-    [otherDigest, otherManifest],
-  ]);
-  const indexJson = (children: Array<{ digest: string; platform?: { os: string; architecture: string } }>): string =>
-    JSON.stringify({
-      schemaVersion: 2,
-      mediaType: "application/vnd.oci.image.index.v1+json",
-      manifests: children.map((child) => ({
-        mediaType: "application/vnd.oci.image.manifest.v1+json",
-        digest: child.digest,
-        ...(child.platform ? { platform: child.platform } : {}),
-      })),
-    });
-  const reviewerTag = "ghcr.io/jumi-ai/jumi-reviewer:v13.0.1";
-  const workerTag = "ghcr.io/jumi-ai/jumi-worker:v13.0.1";
-  const targets = {
-    reviewer: {
-      digest: reviewerDigest,
-      source: `ghcr.io/jumi-ai/jumi-reviewer@${reviewerDigest}`,
-      versionTag: reviewerTag,
-    },
-    worker: { digest: workerDigest, source: `ghcr.io/jumi-ai/jumi-worker@${workerDigest}`, versionTag: workerTag },
-  };
-
-  type Dest =
-    | "absent"
-    | "exact"
-    | "index-child"
-    | "index-wrong-platform"
-    | "index-no-platform"
-    | "index-ambiguous"
-    | "auth-404"
-    | "conflict"
-    | "unreadable";
-
-  function destResult(kind: Dest, tested: string, versionTag: string): ImagetoolsResult {
-    const registry = versionTag.slice(0, versionTag.indexOf("/"));
-    const repoAndTag = versionTag.slice(versionTag.indexOf("/") + 1);
-    const repo = repoAndTag.slice(0, repoAndTag.lastIndexOf(":"));
-    const ver = repoAndTag.slice(repoAndTag.lastIndexOf(":") + 1);
-    const manifestUrl = `https://${registry}/v2/${repo}/manifests/${ver}`;
-    if (kind === "absent") {
-      return { status: 1, stdout: "", stderr: `Head "${manifestUrl}": 404 Not Found` };
-    }
-    if (kind === "auth-404") {
-      return {
-        status: 1,
-        stdout: "",
-        stderr: `ERROR: ${versionTag}: failed to fetch oauth token: Head "https://ghcr.io/token?scope=repository%3A${repo}%3Apull&service=ghcr.io": 404 Not Found`,
-      };
-    }
-    if (kind === "unreadable") return { status: 1, stdout: "", stderr: "dial tcp: connection reset by peer" };
-    if (kind === "conflict") return { status: 0, stdout: `${otherManifest}\n`, stderr: "" };
-    if (kind === "index-child") {
-      return {
-        status: 0,
-        stdout: indexJson([
-          { digest: tested, platform: { os: "linux", architecture: "amd64" } },
-          { digest: otherDigest, platform: { os: "linux", architecture: "arm64" } },
-        ]),
-        stderr: "",
-      };
-    }
-    if (kind === "index-wrong-platform") {
-      return {
-        status: 0,
-        stdout: indexJson([
-          { digest: otherDigest, platform: { os: "linux", architecture: "amd64" } },
-          { digest: tested, platform: { os: "linux", architecture: "arm64" } },
-        ]),
-        stderr: "",
-      };
-    }
-    if (kind === "index-no-platform") {
-      return {
-        status: 0,
-        stdout: indexJson([{ digest: tested }]),
-        stderr: "",
-      };
-    }
-    if (kind === "index-ambiguous") {
-      return {
-        status: 0,
-        stdout: indexJson([
-          { digest: otherDigest, platform: { os: "linux", architecture: "amd64" } },
-          { digest: tested, platform: { os: "linux", architecture: "amd64" } },
-        ]),
-        stderr: "",
-      };
-    }
-    return { status: 0, stdout: `${manifestByDigest.get(tested) ?? otherManifest}\n`, stderr: "" };
-  }
-
-  function fakeRun(dests: Record<"reviewer" | "worker", Dest>) {
-    const calls: string[] = [];
-    const run = (args: string[]): ImagetoolsResult => {
-      calls.push(args.join(" "));
-      if (args[0] === "create") return { status: 0, stdout: "", stderr: "" };
-      const ref = args.at(-1) ?? "";
-      if (ref === reviewerTag) return destResult(dests.reviewer, reviewerDigest, reviewerTag);
-      if (ref === workerTag) return destResult(dests.worker, workerDigest, workerTag);
-      return { status: 0, stdout: `${otherManifest}\n`, stderr: "" };
-    };
-    return { calls, run };
-  }
-
-  const creates = (calls: string[]): string[] => calls.filter((call) => call.startsWith("create "));
-
-  test("absent reviewer plus conflicting worker fails with zero creates after inspecting both", () => {
-    const { calls, run } = fakeRun({ reviewer: "absent", worker: "conflict" });
-    expect(() => promoteVersionRefs({ ...targets, runImagetools: run })).toThrow(
-      /worker destination .* already points at .*not tested digest/
-    );
-    expect(calls).toContain(`inspect --raw ${reviewerTag}`);
-    expect(calls).toContain(`inspect --raw ${workerTag}`);
-    expect(creates(calls)).toEqual([]);
-  });
-
-  test("an unreadable destination fails indeterminate with zero creates", () => {
-    const { calls, run } = fakeRun({ reviewer: "absent", worker: "unreadable" });
-    expect(() => promoteVersionRefs({ ...targets, runImagetools: run })).toThrow(
-      /worker destination .* is indeterminate/
-    );
-    expect(creates(calls)).toEqual([]);
-  });
-
-  test("an auth token endpoint 404 is indeterminate, not absent: zero creates", () => {
-    const { calls, run } = fakeRun({ reviewer: "absent", worker: "auth-404" });
-    expect(() => promoteVersionRefs({ ...targets, runImagetools: run })).toThrow(
-      /worker destination .* is indeterminate/
-    );
-    expect(calls).toContain(`inspect --raw ${reviewerTag}`);
-    expect(calls).toContain(`inspect --raw ${workerTag}`);
-    expect(creates(calls)).toEqual([]);
-  });
-
-  test("a tested digest carried only under a non-amd64 platform in an index conflicts: zero creates", () => {
-    const { calls, run } = fakeRun({ reviewer: "absent", worker: "index-wrong-platform" });
-    expect(() => promoteVersionRefs({ ...targets, runImagetools: run })).toThrow(
-      /worker destination .* already points at .*not tested digest/
-    );
-    expect(calls).toContain(`inspect --raw ${reviewerTag}`);
-    expect(calls).toContain(`inspect --raw ${workerTag}`);
-    expect(creates(calls)).toEqual([]);
-  });
-
-  test("an index child without a platform object is incomplete evidence: zero creates", () => {
-    const { calls, run } = fakeRun({ reviewer: "absent", worker: "index-no-platform" });
-    expect(() => promoteVersionRefs({ ...targets, runImagetools: run })).toThrow(
-      /worker destination .* is indeterminate/
-    );
-    expect(creates(calls)).toEqual([]);
-  });
-
-  test("an index with two linux/amd64 images is ambiguous even when one is tested: zero creates", () => {
-    const { calls, run } = fakeRun({ reviewer: "absent", worker: "index-ambiguous" });
-    expect(() => promoteVersionRefs({ ...targets, runImagetools: run })).toThrow(/worker destination .* is ambiguous/);
-    expect(creates(calls)).toEqual([]);
-  });
-
-  test("exact matches, including through an image index, are left untouched", () => {
-    const { calls, run } = fakeRun({ reviewer: "exact", worker: "index-child" });
-    expect(promoteVersionRefs({ ...targets, runImagetools: run })).toEqual({
-      reviewer: { action: "skipped-exact" },
-      worker: { action: "skipped-exact" },
-    });
-    expect(creates(calls)).toEqual([]);
-  });
-
-  test("a skipped-exact reviewer beside an absent worker still creates the worker", () => {
-    const { calls, run } = fakeRun({ reviewer: "exact", worker: "absent" });
-    expect(promoteVersionRefs({ ...targets, runImagetools: run })).toEqual({
-      reviewer: { action: "skipped-exact" },
-      worker: { action: "created" },
-    });
-    expect(creates(calls)).toEqual([`create --tag ${workerTag} ${targets.worker.source}`]);
-  });
-
-  test("a reviewer exact through an index beside an absent worker still creates the worker", () => {
-    const { calls, run } = fakeRun({ reviewer: "index-child", worker: "absent" });
-    expect(promoteVersionRefs({ ...targets, runImagetools: run })).toEqual({
-      reviewer: { action: "skipped-exact" },
-      worker: { action: "created" },
-    });
-    expect(creates(calls)).toEqual([`create --tag ${workerTag} ${targets.worker.source}`]);
-  });
-
-  test("both absent destinations are created from the exact tested sources", () => {
-    const { calls, run } = fakeRun({ reviewer: "absent", worker: "absent" });
-    expect(promoteVersionRefs({ ...targets, runImagetools: run })).toEqual({
-      reviewer: { action: "created" },
-      worker: { action: "created" },
-    });
-    expect(creates(calls)).toEqual([
-      `create --tag ${reviewerTag} ${targets.reviewer.source}`,
-      `create --tag ${workerTag} ${targets.worker.source}`,
-    ]);
-  });
-
-  test("an unreadable source fails before any destination write", () => {
-    const calls: string[] = [];
-    const run = (args: string[]): ImagetoolsResult => {
-      calls.push(args.join(" "));
-      return { status: 1, stdout: "", stderr: "connection reset by peer" };
-    };
-    expect(() => promoteVersionRefs({ ...targets, runImagetools: run })).toThrow(/reviewer source .* is unreadable/);
-    expect(creates(calls)).toEqual([]);
-  });
-
-  test("inspect parsing stays fail-closed: only a definite exact-manifest not-found is absent", () => {
-    expect(parseVersionDestinationInspect({ status: 0, stdout: "Name: x\n", stderr: "" })).toMatchObject({
-      kind: "indeterminate",
-    });
-    expect(
-      parseVersionDestinationInspect({
-        status: 1,
-        stdout: "",
-        stderr: "denied: requested access to the resource is denied",
-      })
-    ).toMatchObject({ kind: "indeterminate" });
-    // An auth token endpoint answering 404 is not a missing manifest, with
-    // or without the destination ref carried into the same error line.
-    const token404 =
-      'Head "https://ghcr.io/token?scope=repository%3Ajumi-ai%2Fjumi-worker%3Apull&service=ghcr.io": 404 Not Found';
-    expect(parseVersionDestinationInspect({ status: 1, stdout: "", stderr: token404 })).toMatchObject({
-      kind: "indeterminate",
-    });
-    expect(parseVersionDestinationInspect({ status: 1, stdout: "", stderr: token404 }, workerTag)).toMatchObject({
-      kind: "indeterminate",
-    });
-    expect(
-      parseVersionDestinationInspect(
-        {
-          status: 1,
-          stdout: "",
-          stderr: `ERROR: ${workerTag}: failed to fetch oauth token: ${token404}`,
-        },
-        workerTag
-      )
-    ).toMatchObject({ kind: "indeterminate" });
-    expect(
-      parseVersionDestinationInspect(
-        {
-          status: 1,
-          stdout: "",
-          stderr: 'Head "https://ghcr.io/auth?service=ghcr.io": 404 Not Found',
-        },
-        workerTag
-      )
-    ).toMatchObject({ kind: "indeterminate" });
-    // A bare not-found/404 with no destination evidence proves nothing.
-    expect(
-      parseVersionDestinationInspect({ status: 1, stdout: "", stderr: "ERROR: not found" }, workerTag)
-    ).toMatchObject({
-      kind: "indeterminate",
-    });
-    expect(
-      parseVersionDestinationInspect(
-        { status: 1, stdout: "", stderr: 'Head "https://ghcr.io/v2/x": not found' },
-        workerTag
-      )
-    ).toMatchObject({ kind: "indeterminate" });
-    // Definite not-found for the exact destination manifest is absent, in
-    // both the registry-URL and the full-ref error shapes.
-    const manifestUrl = "https://ghcr.io/v2/jumi-ai/jumi-worker/manifests/v13.0.1";
-    expect(
-      parseVersionDestinationInspect(
-        { status: 1, stdout: "", stderr: `Head "${manifestUrl}": 404 Not Found` },
-        workerTag
-      )
-    ).toEqual({ kind: "absent" });
-    expect(
-      parseVersionDestinationInspect({ status: 1, stdout: "", stderr: `Head "${manifestUrl}": not found` })
-    ).toEqual({
-      kind: "absent",
-    });
-    expect(
-      parseVersionDestinationInspect({ status: 1, stdout: "", stderr: `ERROR: ${workerTag}: not found` }, workerTag)
-    ).toEqual({ kind: "absent" });
-    // ...but that URL under another image's version tag is not evidence.
-    expect(
-      parseVersionDestinationInspect(
-        { status: 1, stdout: "", stderr: `Head "${manifestUrl}": 404 Not Found` },
-        reviewerTag
-      )
-    ).toMatchObject({ kind: "indeterminate" });
-  });
-
-  test("inspect --raw parsing of an index counts only the proven linux/amd64 child digest", () => {
-    const amd64 = { os: "linux", architecture: "amd64" };
-    const arm64 = { os: "linux", architecture: "arm64" };
-    expect(
-      parseVersionDestinationInspect({
-        status: 0,
-        stdout: indexJson([
-          { digest: workerDigest, platform: amd64 },
-          { digest: otherDigest, platform: arm64 },
-        ]),
-        stderr: "",
-      })
-    ).toEqual({ kind: "present", digests: [workerDigest] });
-    expect(
-      parseVersionDestinationInspect({
-        status: 0,
-        stdout: indexJson([
-          { digest: otherDigest, platform: amd64 },
-          { digest: workerDigest, platform: arm64 },
-        ]),
-        stderr: "",
-      })
-    ).toEqual({ kind: "present", digests: [otherDigest] });
-    expect(
-      parseVersionDestinationInspect({
-        status: 0,
-        stdout: indexJson([{ digest: workerDigest }]),
-        stderr: "",
-      })
-    ).toMatchObject({ kind: "indeterminate" });
-    // A child digest that is not sha256:<64 hex> is conflicting evidence.
-    expect(
-      parseVersionDestinationInspect({
-        status: 0,
-        stdout: indexJson([{ digest: "sha256:not-hex", platform: amd64 }]),
-        stderr: "",
-      })
-    ).toMatchObject({ kind: "indeterminate" });
-    // An empty index proves nothing about either destination.
-    expect(parseVersionDestinationInspect({ status: 0, stdout: indexJson([]), stderr: "" })).toMatchObject({
-      kind: "indeterminate",
-    });
-    // A direct manifest's digest is sha256 of its exact `--raw` bytes, with
-    // or without the single trailing newline a framing layer may add.
-    expect(parseVersionDestinationInspect({ status: 0, stdout: workerManifest, stderr: "" })).toEqual({
-      kind: "present",
-      digests: [workerDigest],
-    });
-    expect(parseVersionDestinationInspect({ status: 0, stdout: `${workerManifest}\n`, stderr: "" })).toEqual({
-      kind: "present",
-      digests: [workerDigest],
-    });
-    // The human-readable summary is not parsed: non-JSON output stays
-    // indeterminate even when it names the tested digest.
-    expect(
-      parseVersionDestinationInspect({ status: 0, stdout: `Digest:    ${workerDigest}\nManifests:\n`, stderr: "" })
-    ).toMatchObject({ kind: "indeterminate" });
-  });
-});
-
-describe("version destination preflight CLI (fake docker)", () => {
-  // Same OCI `--raw` fixture discipline as the unit suite above: tested
-  // digests are sha256 of the exact manifest bytes the fake docker emits.
-  const manifestJson = (seed: string): string =>
-    JSON.stringify({
-      schemaVersion: 2,
-      mediaType: "application/vnd.oci.image.manifest.v1+json",
-      config: {
-        mediaType: "application/vnd.oci.image.config.v1+json",
-        digest: `sha256:${createHash("sha256").update(`config:${seed}`).digest("hex")}`,
-        size: 2,
-      },
-      layers: [],
-    });
-  const digestOfManifest = (seed: string): string =>
-    `sha256:${createHash("sha256").update(manifestJson(seed), "utf8").digest("hex")}`;
-  const reviewerManifest = manifestJson("reviewer");
-  const workerManifest = manifestJson("worker");
-  const otherManifest = manifestJson("other");
-  const reviewerDigest = digestOfManifest("reviewer");
-  const workerDigest = digestOfManifest("worker");
-  const otherDigest = digestOfManifest("other");
-  const manifestByDigest = new Map([
-    [reviewerDigest, reviewerManifest],
-    [workerDigest, workerManifest],
-    [otherDigest, otherManifest],
-  ]);
-  const indexJson = (children: Array<{ digest: string; platform: { os: string; architecture: string } }>): string =>
-    JSON.stringify({
-      schemaVersion: 2,
-      mediaType: "application/vnd.oci.image.index.v1+json",
-      manifests: children.map((child) => ({
-        mediaType: "application/vnd.oci.image.manifest.v1+json",
-        digest: child.digest,
-        platform: child.platform,
-      })),
-    });
-  const version = "v13.0.1";
-  const absentShellFor = (repo: string): string =>
-    `echo 'Head "https://ghcr.io/v2/jumi-ai/${repo}/manifests/${version}": 404 Not Found' >&2; exit 1`;
-  const reviewerAbsentShell = absentShellFor("jumi-reviewer");
-  const workerAbsentShell = absentShellFor("jumi-worker");
-  const authTokenShell =
-    `echo 'ERROR: ghcr.io/jumi-ai/jumi-worker:${version}: failed to fetch oauth token: ` +
-    `Head "https://ghcr.io/token?scope=repository%3Ajumi-ai%2Fjumi-worker%3Apull&service=ghcr.io": 404 Not Found' >&2; exit 1`;
-  const unreadableShell = `echo "dial tcp: connection reset by peer" >&2; exit 1`;
-  const exactShell = (digest: string): string =>
-    `printf '%s\\n' '${manifestByDigest.get(digest) ?? otherManifest}'; exit 0`;
-  const indexChildShell = (tested: string): string =>
-    `printf '%s\\n' '${indexJson([{ digest: tested, platform: { os: "linux", architecture: "amd64" } }])}'; exit 0`;
-  const wrongPlatformIndexShell: string = `printf '%s\\n' '${indexJson([
-    { digest: otherDigest, platform: { os: "linux", architecture: "amd64" } },
-    { digest: workerDigest, platform: { os: "linux", architecture: "arm64" } },
-  ])}'; exit 0`;
-
-  function fakeDockerBody(reviewerDest: string, workerDest: string): string {
-    return [
-      `last=""`,
-      `for a in "$@"; do last="$a"; done`,
-      `case "$*" in *" imagetools create "*) exit 0 ;; esac`,
-      `case "$last" in`,
-      `  *jumi-reviewer:${version}) ${reviewerDest} ;;`,
-      `  *jumi-worker:${version}) ${workerDest} ;;`,
-      `  *) printf '%s\\n' '${otherManifest}'; exit 0 ;;`,
-      `esac`,
-    ].join("\n");
-  }
-
-  async function runPromoteCli(argsLog: string): Promise<{ code: number; stdout: string; stderr: string }> {
-    const proc = Bun.spawn(
-      [
-        "bun",
-        "src/nightly_release.ts",
-        "promote-version-refs",
-        "--reviewer-image",
-        "ghcr.io/jumi-ai/jumi-reviewer",
-        "--reviewer-digest",
-        reviewerDigest,
-        "--worker-image",
-        "ghcr.io/jumi-ai/jumi-worker",
-        "--worker-digest",
-        workerDigest,
-        "--version",
-        version,
-      ],
-      {
-        cwd: join(repoRoot, "scripts", "opencode"),
-        env: { ...process.env, ARGS_LOG: argsLog },
-        stdout: "pipe",
-        stderr: "pipe",
-      }
-    );
-    const [stdout, stderr, code] = await Promise.all([
-      new Response(proc.stdout).text(),
-      new Response(proc.stderr).text(),
-      proc.exited,
-    ]);
-    return { code, stdout, stderr };
-  }
-
-  async function withFakeDocker(
-    reviewerDest: string,
-    workerDest: string,
-    run: (argsLog: string) => Promise<void>
-  ): Promise<void> {
-    await withFakeBins({ docker: fakeBin("docker", fakeDockerBody(reviewerDest, workerDest)) }, async ({ argsLog }) => {
-      await run(argsLog);
-    });
-  }
-
-  async function readLog(argsLog: string): Promise<string> {
-    return readFile(argsLog, "utf8").catch(() => "");
-  }
-
-  test("absent reviewer ref plus conflicting worker ref: zero writes", async () => {
-    await withFakeDocker(reviewerAbsentShell, exactShell(otherDigest), async (argsLog) => {
-      const result = await runPromoteCli(argsLog);
-      expect(result.code).not.toBe(0);
-      expect(result.stderr).toContain("already points at");
-      const log = await readLog(argsLog);
-      expect(log).toContain(`imagetools inspect --raw ghcr.io/jumi-ai/jumi-reviewer:${version}`);
-      expect(log).toContain(`imagetools inspect --raw ghcr.io/jumi-ai/jumi-worker:${version}`);
-      expect(log.match(/imagetools create/g) ?? []).toHaveLength(0);
-    });
-  });
-
-  test("unreadable worker destination: zero writes", async () => {
-    await withFakeDocker(reviewerAbsentShell, unreadableShell, async (argsLog) => {
-      const result = await runPromoteCli(argsLog);
-      expect(result.code).not.toBe(0);
-      expect(result.stderr).toContain("is indeterminate");
-      const log = await readLog(argsLog);
-      expect(log.match(/imagetools create/g) ?? []).toHaveLength(0);
-    });
-  });
-
-  test("exact matches are not rewritten, including a worker match through an index", async () => {
-    await withFakeDocker(exactShell(reviewerDigest), indexChildShell(workerDigest), async (argsLog) => {
-      const result = await runPromoteCli(argsLog);
-      expect(result.code).toBe(0);
-      const out = JSON.parse(result.stdout) as { reviewer: { action: string }; worker: { action: string } };
-      expect(out.reviewer.action).toBe("skipped-exact");
-      expect(out.worker.action).toBe("skipped-exact");
-      const log = await readLog(argsLog);
-      expect(log.match(/imagetools create/g) ?? []).toHaveLength(0);
-    });
-  });
-
-  test("exact reviewer beside absent worker: only the worker ref is created once", async () => {
-    await withFakeDocker(exactShell(reviewerDigest), workerAbsentShell, async (argsLog) => {
-      const result = await runPromoteCli(argsLog);
-      expect(result.code).toBe(0);
-      const out = JSON.parse(result.stdout) as { reviewer: { action: string }; worker: { action: string } };
-      expect(out.reviewer.action).toBe("skipped-exact");
-      expect(out.worker.action).toBe("created");
-      const log = await readLog(argsLog);
-      expect(log).toContain(
-        `docker buildx imagetools create --tag ghcr.io/jumi-ai/jumi-worker:${version} ghcr.io/jumi-ai/jumi-worker@${workerDigest}`
-      );
-      expect(log).not.toContain(`imagetools create --tag ghcr.io/jumi-ai/jumi-reviewer:${version}`);
-      expect(log.match(/imagetools create/g) ?? []).toHaveLength(1);
-    });
-  });
-
-  test("reviewer exact through an index beside absent worker: only the worker ref is created once", async () => {
-    await withFakeDocker(indexChildShell(reviewerDigest), workerAbsentShell, async (argsLog) => {
-      const result = await runPromoteCli(argsLog);
-      expect(result.code).toBe(0);
-      const out = JSON.parse(result.stdout) as { reviewer: { action: string }; worker: { action: string } };
-      expect(out.reviewer.action).toBe("skipped-exact");
-      expect(out.worker.action).toBe("created");
-      const log = await readLog(argsLog);
-      expect(log).toContain(
-        `docker buildx imagetools create --tag ghcr.io/jumi-ai/jumi-worker:${version} ghcr.io/jumi-ai/jumi-worker@${workerDigest}`
-      );
-      expect(log).not.toContain(`imagetools create --tag ghcr.io/jumi-ai/jumi-reviewer:${version}`);
-      expect(log.match(/imagetools create/g) ?? []).toHaveLength(1);
-    });
-  });
-
-  test("auth token endpoint 404 on the worker destination: zero writes", async () => {
-    await withFakeDocker(reviewerAbsentShell, authTokenShell, async (argsLog) => {
-      const result = await runPromoteCli(argsLog);
-      expect(result.code).not.toBe(0);
-      expect(result.stderr).toContain("is indeterminate");
-      const log = await readLog(argsLog);
-      expect(log).toContain(`imagetools inspect --raw ghcr.io/jumi-ai/jumi-reviewer:${version}`);
-      expect(log).toContain(`imagetools inspect --raw ghcr.io/jumi-ai/jumi-worker:${version}`);
-      expect(log.match(/imagetools create/g) ?? []).toHaveLength(0);
-    });
-  });
-
-  test("tested worker digest only under linux/arm64 in an index: zero writes", async () => {
-    await withFakeDocker(reviewerAbsentShell, wrongPlatformIndexShell, async (argsLog) => {
-      const result = await runPromoteCli(argsLog);
-      expect(result.code).not.toBe(0);
-      expect(result.stderr).toContain("already points at");
-      expect(result.stderr).toContain("not tested digest");
-      const log = await readLog(argsLog);
-      expect(log.match(/imagetools create/g) ?? []).toHaveLength(0);
-    });
-  });
-
-  test("both destinations absent: exactly the two tested digests are created", async () => {
-    await withFakeDocker(reviewerAbsentShell, workerAbsentShell, async (argsLog) => {
-      const result = await runPromoteCli(argsLog);
-      expect(result.code).toBe(0);
-      const out = JSON.parse(result.stdout) as { reviewer: { action: string }; worker: { action: string } };
-      expect(out.reviewer.action).toBe("created");
-      expect(out.worker.action).toBe("created");
-      const log = await readLog(argsLog);
-      expect(log).toContain(
-        `docker buildx imagetools create --tag ghcr.io/jumi-ai/jumi-reviewer:${version} ghcr.io/jumi-ai/jumi-reviewer@${reviewerDigest}`
-      );
-      expect(log).toContain(
-        `docker buildx imagetools create --tag ghcr.io/jumi-ai/jumi-worker:${version} ghcr.io/jumi-ai/jumi-worker@${workerDigest}`
-      );
-      expect(log.match(/imagetools create/g) ?? []).toHaveLength(2);
-    });
-  });
-
-  test("the removed promote-refs CLI falls through to usage without that command", async () => {
-    const proc = Bun.spawn(
-      [
-        "bun",
-        "src/nightly_release.ts",
-        "promote-refs",
-        "--reviewer-image",
-        "ghcr.io/jumi-ai/jumi-reviewer",
-        "--reviewer-digest",
-        reviewerDigest,
-        "--worker-image",
-        "ghcr.io/jumi-ai/jumi-worker",
-        "--worker-digest",
-        workerDigest,
-        "--version",
-        version,
-      ],
-      { cwd: join(repoRoot, "scripts", "opencode"), stdout: "pipe", stderr: "pipe" }
-    );
-    const [stdout, stderr, code] = await Promise.all([
-      new Response(proc.stdout).text(),
-      new Response(proc.stderr).text(),
-      proc.exited,
-    ]);
-    expect(code).toBe(0);
-    expect(stderr).toBe("");
-    expect(stdout).toContain("promote-version-refs");
-    expect(stdout).not.toContain("promote-refs|");
-  });
-});
-
 describe("nightly promotion ordering", () => {
   async function publishScript(): Promise<string> {
     const yaml = await readFile(join(repoRoot, ".github", "workflows", "jumi-nightly-release.yml"), "utf8");
@@ -1680,42 +1091,47 @@ describe("nightly promotion ordering", () => {
     return next < 0 ? yaml.slice(start) : yaml.slice(start, next);
   }
 
-  test("plan check and destination preflight come before publish-github; only latest creates move after", async () => {
+  test("allocation recheck and exact version readback come before publish-github; only latest creates move after, each verified", async () => {
     const yaml = await readFile(join(repoRoot, ".github", "workflows", "jumi-nightly-release.yml"), "utf8");
     expect(yaml).not.toContain("${pair##*:}");
     const script = await publishScript();
-    // One call derives every ref and preflights both destinations;
-    // promote-version-refs returns each ref's source/version/latest fields,
-    // so no separate promote-refs derivation or bash source inspect remains.
-    expect(script).not.toContain("nightly_release.ts promote-refs");
+    // No version-tag create exists anywhere in the publish path: the
+    // allocation recheck (check-gate-target) holds when a create would be
+    // needed, and the only imagetools creates left are the two :latest moves.
+    expect(script).not.toContain("promote-version-refs");
     expect(script).not.toContain("imagetools inspect");
     expect(script).toContain("check-gate-target");
-    expect(script).toContain("promote-version-refs");
+    expect(script).toContain("nightly_release.ts version-refs");
     expect(script).toContain("publish-github");
     expect(script).toContain("'.reviewer.source'");
     expect(script).toContain("'.worker.source'");
     expect(script).toContain("'.reviewer.latestTag'");
     expect(script).toContain("'.worker.latestTag'");
     const gateIndex = script.indexOf("check-gate-target");
-    const promoteVersionIndex = script.indexOf("promote-version-refs");
+    const versionRefsIndex = script.indexOf("nightly_release.ts version-refs");
     const publishIndex = script.indexOf("bun src/release.ts publish-github");
     const verifyIndex = script.indexOf("verify-github --target-sha");
     const firstCreate = script.indexOf("imagetools create");
     const lastCreate = script.lastIndexOf("imagetools create");
+    const reviewerLatestVerify = script.indexOf("verify-image-ref", firstCreate);
+    const workerLatestVerify = script.lastIndexOf("verify-image-ref");
     const versionTagIndex = script.indexOf("VERSION_TAG");
     const latestTagIndex = script.lastIndexOf("LATEST_TAG");
     expect(gateIndex).toBeGreaterThan(-1);
     expect(publishIndex).toBeGreaterThan(-1);
     expect(verifyIndex).toBeGreaterThan(publishIndex);
-    // The actual release-plan check and both destination preflights finish
-    // before publish-github; version creates live inside
-    // promote-version-refs, so the only bash `imagetools create` calls left
-    // are the two :latest moves after the readback.
-    expect(gateIndex).toBeLessThan(promoteVersionIndex);
-    expect(promoteVersionIndex).toBeLessThan(publishIndex);
+    // Version readback finishes before publish-github; each :latest move
+    // is verified before the next dependent action.
+    expect(gateIndex).toBeLessThan(versionRefsIndex);
+    expect(versionRefsIndex).toBeLessThan(publishIndex);
     expect(firstCreate).toBeGreaterThan(verifyIndex);
     expect(script.match(/imagetools create/g) ?? []).toHaveLength(2);
-    expect(versionTagIndex).toBeGreaterThan(promoteVersionIndex);
+    expect(script.match(/verify-image-ref/g) ?? []).toHaveLength(2);
+    expect(script.match(/--ref latest/g) ?? []).toHaveLength(2);
+    expect(reviewerLatestVerify).toBeGreaterThan(firstCreate);
+    expect(lastCreate).toBeGreaterThan(reviewerLatestVerify);
+    expect(workerLatestVerify).toBeGreaterThan(lastCreate);
+    expect(versionTagIndex).toBeGreaterThan(versionRefsIndex);
     expect(versionTagIndex).toBeLessThan(publishIndex);
     expect(latestTagIndex).toBeGreaterThan(publishIndex);
     expect(lastCreate).toBeGreaterThan(publishIndex);
@@ -1726,26 +1142,26 @@ describe("nightly promotion ordering", () => {
     const script = await publishScript();
     const bindingIndex = script.indexOf("check-publication-binding");
     const gateIndex = script.indexOf("check-gate-target");
-    const promoteVersionIndex = script.indexOf("promote-version-refs");
+    const versionRefsIndex = script.indexOf("nightly_release.ts version-refs");
     const firstCreate = script.indexOf("imagetools create");
     const publishIndex = script.indexOf("publish-github --target-sha");
     const verifyIndex = script.indexOf("verify-github --target-sha");
     const latestIndex = script.indexOf("REVIEWER_LATEST_TAG", publishIndex);
     expect(bindingIndex).toBeGreaterThan(-1);
     expect(bindingIndex).toBeLessThan(gateIndex);
-    expect(gateIndex).toBeLessThan(promoteVersionIndex);
+    expect(gateIndex).toBeLessThan(versionRefsIndex);
     expect(bindingIndex).toBeLessThan(firstCreate);
     expect(script).toContain(
       "--candidate-reviewer-digest \"$(printf '%s' \"${CANDIDATES}\" | jq -r '.reviewer.digest')\""
     );
-    // Version promotion (preflight + conditional creates) finishes before
-    // the single GitHub publisher runs; :latest creates come after readback.
-    expect(promoteVersionIndex).toBeLessThan(publishIndex);
+    // The allocation recheck and exact version readback finish before the
+    // single GitHub publisher runs; :latest creates come after readback.
+    expect(versionRefsIndex).toBeLessThan(publishIndex);
     expect(firstCreate).toBeGreaterThan(verifyIndex);
     expect(verifyIndex).toBeGreaterThan(publishIndex);
     expect(latestIndex).toBeGreaterThan(verifyIndex);
-    // The versioned refs are built from the gate digests by
-    // promote-version-refs, so the exact tested digests are what gets promoted.
+    // The versioned refs are built from the gate digests by version-refs,
+    // and publish-github receives the same bound digests.
     expect(script).toContain('--reviewer-digest "${{ steps.gate.outputs.reviewer-digest }}"');
     expect(script).toContain('--worker-digest "${{ steps.gate.outputs.worker-digest }}"');
     // The rolling blocker closes only on a fully successful publish step

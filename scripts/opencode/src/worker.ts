@@ -31,6 +31,12 @@ import { piSeamsWithClock } from "./infra_reconcile.ts";
 import { loadOwnerLoginLists } from "./owner_login_lists.ts";
 import { ownerPolicyField } from "./owner_required_gate.ts";
 import { isPiConflictBaseMovedError } from "./pi_conflict_retry.ts";
+import { settlePiCreditFailure } from "./pi_credit_flow.ts";
+import {
+  admitFreshGithubPiIssueJob,
+  isPiFreshPrLookupError,
+  settlePiFreshPrLookupRetry,
+} from "./pi_fresh_pr_admission.ts";
 import {
   assertPiShutdownReleaseSettled,
   isPiShutdownInterrupted,
@@ -74,6 +80,7 @@ import type { HoldStatusPort } from "./suggestion_hold.ts";
 import type { IssueJob } from "./types.ts";
 import { errorMessage } from "./util/error.ts";
 import type { WorkerConfig } from "./worker_config.ts";
+import { createDispatchFence } from "./worker_dispatch_fence.ts";
 import { publishWorkerFailureRow } from "./worker_failure_publish.ts";
 import { runWorkerCancelCleanup, settleWorkerGenericFailure, settleWorkerInfraFailure } from "./worker_infra_settle.ts";
 import { decodeWorkerJobIntent, settleInvalidWorkerJobIntent } from "./worker_intent.ts";
@@ -1013,19 +1020,10 @@ export async function processWorkerTick(
       });
       if (gated === "processed") return "processed";
     }
+    const fence = createDispatchFence({ store, row, job, leasedBy, logger, stopHeartbeat, settleObservedCancel });
     // Cancel that landed between the lease and the first heartbeat: settle
     // without starting a child at all.
-    try {
-      if (await store.isCancelRequested(row.id)) cancelObserved = true;
-    } catch {
-      // Fall through and run; the heartbeat poll retries the read.
-    }
-    if (cancelObserved) {
-      stopHeartbeat();
-      await settleObservedCancel(job.owner, job.repo, job.issueNumber, issueJobKey(job));
-      await abandonWorkerProvenance(store, row.id, "job cancelled before run without push");
-      return "processed";
-    }
+    if (await fence.cancelBeforeDispatch(cancelObserved)) return "processed";
     const shared = {
       api,
       tracker: api,
@@ -1139,100 +1137,140 @@ export async function processWorkerTick(
         // Fail-open: settlement below still checks (PR, head).
       }
     }
-    const result = strictMergeOnly
-      ? await runFollowUp({
-          ...shared,
-          timeoutMs: effectiveConfig.followupTimeoutMs,
-          conflictTimeoutMs: effectiveConfig.conflictTimeoutMs,
-          maxFollowupRounds: effectiveConfig.maxFollowupRounds,
-          maxConflictRounds: effectiveConfig.maxConflictRounds,
-        })
-      : isPi
-        ? await (async () => {
-            // Pi path: the same lease, role policy, retries, quota holds, and
-            // publication as legacy; only the coding loop is Pi. The modules
-            // load dynamically so legacy never imports Pi.
-            const pi = await import("./pi_jobs.ts");
-            const piKind = row.kind === "conflict" ? "conflict" : row.kind === "follow-up" ? "follow-up" : "implement";
-            return pi.runPiWorkerJob({
-              kind: piKind,
-              owner: row.owner,
-              repo: row.repo,
-              issueNumber: job.issueNumber,
-              ...(job.prNumber !== undefined ? { prNumber: job.prNumber } : {}),
-              ...(job.headSha ? { headSha: job.headSha } : {}),
-              title: job.title,
-              body: job.body,
-              ...(job.defaultBranch ? { defaultBranch: job.defaultBranch } : {}),
-              ...(job.cloneUrl ? { cloneUrl: job.cloneUrl } : {}),
-              ...(job.trigger ? { trigger: job.trigger } : {}),
-              config: {
-                workdir: effectiveConfig.workdir,
-                home: effectiveConfig.home,
-                giteaUrl: effectiveConfig.giteaUrl,
-                giteaToken: effectiveConfig.giteaToken,
-                botUsername: effectiveConfig.botUsername,
-                opencodeTimeoutMs: effectiveConfig.opencodeTimeoutMs,
-                configRequiredOwners: effectiveConfig.configRequiredOwners,
-                ...ownerPolicyField(effectiveConfig),
-              },
-              api,
-              logger,
-              automergeRepos: effectiveConfig.automergeRepos,
-              automergeEnabled: effectiveConfig.automergeEnabled,
-              trustedSenderLogins: effectiveConfig.trustedSenderLogins,
-              maxFollowupRounds: effectiveConfig.maxFollowupRounds,
-              maxConflictRounds: effectiveConfig.maxConflictRounds,
-              followupIgnoreLogins: effectiveConfig.followupIgnoreLogins,
-              blockingQuestionAuthors: effectiveConfig.blockingQuestionAuthors,
-              ignoreConflictsLabel: effectiveConfig.ignoreConflictsLabel,
-              forgeKind: effectiveConfig.forge,
-              verifyEnabled: effectiveConfig.verifyEnabled,
-              verifyTimeoutMaxMs: effectiveConfig.verifyTimeoutMaxMs,
-              verifyAttemptsMax: effectiveConfig.verifyAttemptsMax,
-              setupTimeoutMaxMs: effectiveConfig.setupTimeoutMaxMs,
-              deployment: extras.piDeployment ?? pi.loadPiDeployment(),
-              prevError: row.error,
-              save: (persisted) => store.saveResult(rowId, leasedBy, persisted),
-              abortSignal: abort.signal,
-              ...(extras.processShutdownSignal ? { processShutdownSignal: extras.processShutdownSignal } : {}),
-              provenance: store.provenance,
-              provenanceJob: {
-                jobId: row.id,
-                jobKey: row.jobKey,
-                delivery: row.delivery,
-                kind: row.kind,
-                forge: effectiveConfig.forge,
+    // Fresh GitHub Pi issue admission (jumi#1409), before checkout/setup/
+    // inference; scope guard and recorded-publication priority live in
+    // the gate module. Unknown lookups throw to the retry branch below.
+    const freshAdmission = await admitFreshGithubPiIssueJob({
+      api,
+      store,
+      row,
+      leasedBy,
+      job,
+      kind: row.kind,
+      forge: effectiveConfig.forge,
+      isPi,
+      strictMergeOnly,
+      botUsername: effectiveConfig.botUsername,
+      // The Pi owner gate keeps priority over fresh admission: thread the
+      // same required-owners/gate context `runPiWorkerJob` receives so a
+      // denied owner file settles there instead of as a lookup failure
+      // or a matching-PR skip here.
+      configRequiredOwners: effectiveConfig.configRequiredOwners,
+      ownerGate: ownerPolicyField(effectiveConfig),
+      giteaToken: effectiveConfig.giteaToken,
+      abortSignal: abort.signal,
+      nowMs: () => extras.now?.() ?? Date.now(),
+      logger,
+    });
+    // Admission may have cleared a stale pi-fresh-pr-lookup marker from
+    // the leased row; keep the admitted run's prevError in step so the
+    // consumed backoff marker does not leak into it.
+    if (freshAdmission.admitted) shared.previousError = row.error;
+    // Admission awaited store/forge reads after the pre-dispatch fence:
+    // recheck lease ownership and the cancel mark before dispatching.
+    if (freshAdmission.admitted && (await fence.afterAdmission(cancelObserved))) return "processed";
+    const result = !freshAdmission.admitted
+      ? { status: "skipped" as const, reason: freshAdmission.reason }
+      : strictMergeOnly
+        ? await runFollowUp({
+            ...shared,
+            timeoutMs: effectiveConfig.followupTimeoutMs,
+            conflictTimeoutMs: effectiveConfig.conflictTimeoutMs,
+            maxFollowupRounds: effectiveConfig.maxFollowupRounds,
+            maxConflictRounds: effectiveConfig.maxConflictRounds,
+          })
+        : isPi
+          ? await (async () => {
+              // Pi path: the same lease, role policy, retries, quota holds, and
+              // publication as legacy; only the coding loop is Pi. The modules
+              // load dynamically so legacy never imports Pi.
+              const pi = await import("./pi_jobs.ts");
+              const piKind =
+                row.kind === "conflict" ? "conflict" : row.kind === "follow-up" ? "follow-up" : "implement";
+              return pi.runPiWorkerJob({
+                kind: piKind,
+                owner: row.owner,
+                repo: row.repo,
                 issueNumber: job.issueNumber,
-              },
-              ledger: store,
-              skipLatches: shared.skipLatches,
-              ...(extras.piSeams ? { seams: piSeamsWithClock(extras.piSeams, extras.now) } : {}),
-              reviewQueue: store,
-            });
-          })()
-        : job.mode === "conflict"
-          ? await runConflict({
-              ...shared,
-              timeoutMs: effectiveConfig.conflictTimeoutMs,
-              maxConflictRounds: effectiveConfig.maxConflictRounds,
-            })
-          : job.mode === "follow-up"
-            ? await runFollowUp({
-                ...shared,
-                timeoutMs: effectiveConfig.followupTimeoutMs,
-                conflictTimeoutMs: effectiveConfig.conflictTimeoutMs,
+                ...(job.prNumber !== undefined ? { prNumber: job.prNumber } : {}),
+                ...(job.headSha ? { headSha: job.headSha } : {}),
+                title: job.title,
+                body: job.body,
+                ...(job.defaultBranch ? { defaultBranch: job.defaultBranch } : {}),
+                ...(job.cloneUrl ? { cloneUrl: job.cloneUrl } : {}),
+                ...(job.trigger ? { trigger: job.trigger } : {}),
+                config: {
+                  workdir: effectiveConfig.workdir,
+                  home: effectiveConfig.home,
+                  giteaUrl: effectiveConfig.giteaUrl,
+                  giteaToken: effectiveConfig.giteaToken,
+                  botUsername: effectiveConfig.botUsername,
+                  opencodeTimeoutMs: effectiveConfig.opencodeTimeoutMs,
+                  configRequiredOwners: effectiveConfig.configRequiredOwners,
+                  ...ownerPolicyField(effectiveConfig),
+                },
+                api,
+                logger,
+                automergeRepos: effectiveConfig.automergeRepos,
+                automergeEnabled: effectiveConfig.automergeEnabled,
+                trustedSenderLogins: effectiveConfig.trustedSenderLogins,
                 maxFollowupRounds: effectiveConfig.maxFollowupRounds,
+                maxConflictRounds: effectiveConfig.maxConflictRounds,
+                followupIgnoreLogins: effectiveConfig.followupIgnoreLogins,
+                blockingQuestionAuthors: effectiveConfig.blockingQuestionAuthors,
+                ignoreConflictsLabel: effectiveConfig.ignoreConflictsLabel,
+                forgeKind: effectiveConfig.forge,
+                verifyEnabled: effectiveConfig.verifyEnabled,
+                verifyTimeoutMaxMs: effectiveConfig.verifyTimeoutMaxMs,
+                verifyAttemptsMax: effectiveConfig.verifyAttemptsMax,
+                setupTimeoutMaxMs: effectiveConfig.setupTimeoutMaxMs,
+                deployment: extras.piDeployment ?? pi.loadPiDeployment(),
+                prevError: row.error,
+                save: (persisted) => store.saveResult(rowId, leasedBy, persisted),
+                abortSignal: abort.signal,
+                ...(extras.processShutdownSignal ? { processShutdownSignal: extras.processShutdownSignal } : {}),
+                provenance: store.provenance,
+                provenanceJob: {
+                  jobId: row.id,
+                  jobKey: row.jobKey,
+                  delivery: row.delivery,
+                  kind: row.kind,
+                  forge: effectiveConfig.forge,
+                  issueNumber: job.issueNumber,
+                },
+                ledger: store,
+                credit: {
+                  poolHolds: store.piPoolHolds,
+                  ledger: store,
+                  fence: { jobId: row.id, leasedBy, generation: payloadGenerationOf(row.payload) },
+                },
+                skipLatches: shared.skipLatches,
+                ...(extras.piSeams ? { seams: piSeamsWithClock(extras.piSeams, extras.now) } : {}),
+                reviewQueue: store,
+              });
+            })()
+          : job.mode === "conflict"
+            ? await runConflict({
+                ...shared,
+                timeoutMs: effectiveConfig.conflictTimeoutMs,
                 maxConflictRounds: effectiveConfig.maxConflictRounds,
               })
-            : await runImplement({
-                ...shared,
-                timeoutMs: effectiveConfig.opencodeTimeoutMs,
-                followupTimeoutMs: effectiveConfig.followupTimeoutMs,
-                conflictTimeoutMs: effectiveConfig.conflictTimeoutMs,
-                maxFollowupRounds: effectiveConfig.maxFollowupRounds,
-                maxConflictRounds: effectiveConfig.maxConflictRounds,
-              });
+            : job.mode === "follow-up"
+              ? await runFollowUp({
+                  ...shared,
+                  timeoutMs: effectiveConfig.followupTimeoutMs,
+                  conflictTimeoutMs: effectiveConfig.conflictTimeoutMs,
+                  maxFollowupRounds: effectiveConfig.maxFollowupRounds,
+                  maxConflictRounds: effectiveConfig.maxConflictRounds,
+                })
+              : await runImplement({
+                  ...shared,
+                  timeoutMs: effectiveConfig.opencodeTimeoutMs,
+                  followupTimeoutMs: effectiveConfig.followupTimeoutMs,
+                  conflictTimeoutMs: effectiveConfig.conflictTimeoutMs,
+                  maxFollowupRounds: effectiveConfig.maxFollowupRounds,
+                  maxConflictRounds: effectiveConfig.maxConflictRounds,
+                });
     stopHeartbeat();
     await settleWorkerProvenanceForResult(store, row.id, result as { status?: string; reason?: unknown });
     if (await settleObservedCancel(job.owner, job.repo, job.issueNumber, issueJobKey(job))) {
@@ -1561,6 +1599,26 @@ export async function processWorkerTick(
       const triedSuffix = describeTriedRunnersSuffix(err);
       logger(`worker job ${row.jobKey} failed: ${baseMessage}${triedSuffix ? ` ${triedSuffix}` : ""}`);
     }
+    {
+      const credit = await settlePiCreditFailure({
+        store,
+        row,
+        leasedBy,
+        err,
+        nowMs: () => extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now(),
+        logger,
+        role: "worker",
+      });
+      if (credit === "cancelled") {
+        await settleObservedCancel(row.owner, row.repo, row.issueNumber ?? 0, row.jobKey);
+        await rependWorkerProvenance(store, row.id);
+        return "processed";
+      }
+      if (credit === "handled") {
+        await rependWorkerProvenance(store, row.id);
+        return "processed";
+      }
+    }
     if (isQuotaWaitError(err)) {
       const failedRunner = failedRunnerNameForWorkerRetry(config, err);
       if (extras.runnerCooldowns && failedRunner && typeof store.recordRunnerCooldown === "function") {
@@ -1623,6 +1681,22 @@ export async function processWorkerTick(
         nowMs: Date.now(),
         logger,
         failedRunner: failedRunnerNameForWorkerRetry(config, err),
+      });
+      return "processed";
+    }
+    if (isPiFreshPrLookupError(err)) {
+      // Unknown fresh-admission PR lookup (jumi#1409): same-row bounded
+      // retry with a fresh read next attempt; exhaustion already saved
+      // the lookup reason and settles failed through the generic path.
+      await settlePiFreshPrLookupRetry({
+        store,
+        api,
+        config,
+        row,
+        leasedBy,
+        err,
+        nowMs: extras.now?.() ?? Date.now(),
+        logger,
       });
       return "processed";
     }

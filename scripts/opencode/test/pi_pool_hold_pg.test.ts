@@ -1,0 +1,304 @@
+import { afterAll, beforeAll, beforeEach, expect, test } from "bun:test";
+import { encodeCiPendingWait } from "../src/ci.ts";
+import {
+  encodePiCreditDeferMarker,
+  PI_CREDIT_POOL_HOLD_DEFAULT_MS,
+  parsePiCreditDeferMarker,
+} from "../src/pi_pool_hold.ts";
+import { PgReviewJobStore } from "../src/review_jobs.ts";
+import type { SqlClient } from "../src/sql_client.ts";
+import { makeIssueJob, makeJob } from "./fixtures.ts";
+import { describePg, openTestSqlClient, pgDatabaseUrl } from "./pg.ts";
+
+// Real-ledger parity for credit holds and the deferred-row queue paths:
+// record-hold refresh, the generation/ownership fence on `requeueInfra`,
+// and the enqueue guard that must not re-arm a queued `credit-defer:` row
+// (jumi#1412). Skipped when JUMI_TEST_DATABASE_URL is unset so `bun test`
+// stays green without Docker.
+describePg("pi pool holds against real postgres", () => {
+  let sql!: SqlClient;
+  let store!: PgReviewJobStore;
+
+  beforeAll(async () => {
+    if (!pgDatabaseUrl) return;
+    sql = openTestSqlClient(pgDatabaseUrl);
+    store = new PgReviewJobStore(sql);
+    await store.migrate();
+  });
+
+  afterAll(async () => {
+    await (sql as SqlClient | undefined)?.close?.();
+  });
+
+  function asRows<T>(result: unknown): T[] {
+    return Array.isArray(result) ? (result as T[]) : [];
+  }
+
+  beforeEach(async () => {
+    if (!pgDatabaseUrl) return;
+    await sql.unsafe(
+      `TRUNCATE pi_pool_holds, review_jobs, follow_up_wake_causes, issue_skip_latches, jumi_run_usage RESTART IDENTITY`
+    );
+  });
+
+  test("recordHold is idempotent during a hold and returns the fresh row after expiry", async () => {
+    const t0 = Date.UTC(2026, 6, 1);
+    const first = await store.piPoolHolds.recordHold("pool-a", t0);
+    expect(first).toEqual({
+      pool: "pool-a",
+      untilMs: t0 + PI_CREDIT_POOL_HOLD_DEFAULT_MS,
+      firstRejectedAtMs: t0,
+    });
+
+    const during = await store.piPoolHolds.recordHold("pool-a", t0 + 60_000);
+    expect(during.untilMs).toBe(first.untilMs);
+    expect(during.firstRejectedAtMs).toBe(first.firstRejectedAtMs);
+    expect(await store.piPoolHolds.getHold("pool-a", first.untilMs)).toBeUndefined();
+    expect((await store.piPoolHolds.getHold("pool-a", t0))?.untilMs).toBe(first.untilMs);
+
+    const refreshed = await store.piPoolHolds.recordHold("pool-a", first.untilMs);
+    expect(refreshed.untilMs).toBe(first.untilMs + PI_CREDIT_POOL_HOLD_DEFAULT_MS);
+    expect(refreshed.firstRejectedAtMs).toBe(first.untilMs);
+    expect((await store.piPoolHolds.getHold("pool-a", first.untilMs))?.untilMs).toBe(refreshed.untilMs);
+
+    const other = await store.piPoolHolds.recordHold("pool-b", t0 + 60_000);
+    expect((await store.piPoolHolds.getHold("pool-a", t0 + 60_000))?.untilMs).toBe(refreshed.untilMs);
+    expect((await store.piPoolHolds.getHold("pool-b", t0 + 60_000))?.untilMs).toBe(other.untilMs);
+    expect(other.untilMs).toBe(t0 + 60_000 + PI_CREDIT_POOL_HOLD_DEFAULT_MS);
+  });
+
+  test("requeueInfra fences credit deferrals by lease ownership and payload generation and writes the due time", async () => {
+    const t0 = Date.UTC(2026, 6, 1);
+    const backoffMs = 2 * 60 * 60 * 1000;
+    const due = t0 + backoffMs;
+    await sql.unsafe(
+      `INSERT INTO issue_skip_latches (owner, repo, issue_number, generation) VALUES ('kirmanak', 'demo', 12, 1)`
+    );
+    expect((await store.enqueueIssue(makeIssueJob({ delivery: "credit-pg-1" }))).queued).toBe(true);
+    const leased = await store.lease("worker-1", 60_000, new Date(t0), ["implement"]);
+    expect(leased).toBeDefined();
+    expect(leased!.payload?.generation).toBe(1);
+    const marker = encodePiCreditDeferMarker({ untilMs: due, pool: "pool-a" });
+
+    expect(
+      await store.requeueInfra(leased!.id, "worker-other", backoffMs, marker, new Date(t0), null, undefined, {
+        generation: 1,
+      })
+    ).toBe(false);
+    expect(
+      await store.requeueInfra(leased!.id, "worker-1", backoffMs, marker, new Date(t0), null, undefined, {
+        generation: 0,
+      })
+    ).toBe(false);
+    const untouched = await store.get(leased!.id);
+    expect(untouched?.state).toBe("leased");
+    expect(untouched?.leasedBy).toBe("worker-1");
+    expect(untouched?.error).toBeNull();
+
+    expect(
+      await store.requeueInfra(leased!.id, "worker-1", backoffMs, marker, new Date(t0), null, undefined, {
+        generation: 1,
+      })
+    ).toBe(true);
+    const queued = await store.get(leased!.id);
+    expect(queued?.state).toBe("queued");
+    expect(queued?.leasedBy).toBeNull();
+    expect(queued?.leasedUntil).toBe(due);
+    expect(queued?.error).toBe(marker);
+    expect(parsePiCreditDeferMarker(queued?.error)).toMatchObject({ pool: "pool-a", untilMs: due });
+
+    // The queue does not hand the deferred row out before its due time.
+    expect(await store.lease("worker-2", 60_000, new Date(due - 1), ["implement"])).toBeUndefined();
+    const reclaimed = await store.lease("worker-2", 60_000, new Date(due), ["implement"]);
+    expect(reclaimed?.id).toBe(leased!.id);
+  });
+
+  test("migrate unwraps a legacy jsonb string-scalar payload so the generation fence sees it", async () => {
+    const t0 = Date.UTC(2026, 6, 1);
+    const backoffMs = 6 * 60 * 60 * 1000;
+    const due = t0 + backoffMs;
+    const legacyObject = JSON.stringify({
+      issueNumber: 12,
+      title: "Fix the thing",
+      body: "Please implement this.",
+      htmlUrl: "https://gitea.kirmanak.stream/kirmanak/demo/issues/12",
+      issueUpdatedAt: "2026-05-23T00:00:00Z",
+      defaultBranch: "main",
+      cloneUrl: "https://gitea.kirmanak.stream/kirmanak/demo.git",
+      action: "assigned",
+      generation: 1,
+    });
+    // Pre-#1412 enqueue bound `JSON.stringify(payload)` to `::jsonb`, so Bun
+    // stored a jsonb string scalar (`"{...}"`): `parsePayload` still reads
+    // generation 1 in JS while SQL `payload->>'generation'` is NULL until
+    // `migrate()` repairs it. The non-object scalars prove the cast guard
+    // does not abort the migration transaction.
+    await sql.unsafe(
+      `INSERT INTO review_jobs (
+         job_key, kind, owner, repo, pr_number, head_sha, issue_number, payload, delivery, state, attempt
+       ) VALUES
+         ('implement:kirmanak/demo#12', 'implement', 'kirmanak', 'demo', 0, '', 12, to_jsonb($1::text), 'credit-legacy-object', 'queued', 0),
+         ('follow-up:kirmanak/demo#12', 'follow-up', 'kirmanak', 'demo', 0, '', 12, to_jsonb($2::text), 'credit-legacy-text', 'queued', 0),
+         ('conflict:kirmanak/demo#12', 'conflict', 'kirmanak', 'demo', 0, '', 12, '42'::jsonb, 'credit-legacy-number', 'queued', 0)`,
+      [legacyObject, "not json at all"]
+    );
+    const payloadTypes = async () =>
+      asRows<{ type: unknown; generation: unknown }>(
+        await sql.unsafe(
+          `SELECT jsonb_typeof(payload) AS type, payload->>'generation' AS generation FROM review_jobs ORDER BY id`
+        )
+      );
+    expect((await payloadTypes()).map((row) => String(row.type))).toEqual(["string", "string", "number"]);
+
+    await store.migrate();
+
+    const repaired = await payloadTypes();
+    expect(repaired.map((row) => String(row.type))).toEqual(["object", "string", "number"]);
+    expect(String(repaired[0]?.generation)).toBe("1");
+
+    const leased = await store.lease("worker-1", 60_000, new Date(t0), ["implement"]);
+    expect(leased).toBeDefined();
+    expect(leased!.payload?.generation).toBe(1);
+    const marker = encodePiCreditDeferMarker({ untilMs: due, pool: "pool-a" });
+    expect(
+      await store.requeueInfra(leased!.id, "worker-1", backoffMs, marker, new Date(t0), null, undefined, {
+        generation: 0,
+      })
+    ).toBe(false);
+    expect(
+      await store.requeueInfra(leased!.id, "worker-1", backoffMs, marker, new Date(t0), null, undefined, {
+        generation: 1,
+      })
+    ).toBe(true);
+    const queued = await store.get(leased!.id);
+    expect(queued?.state).toBe("queued");
+    expect(queued?.leasedUntil).toBe(due);
+    expect(queued?.error).toBe(marker);
+    expect(parsePiCreditDeferMarker(queued?.error)).toMatchObject({ pool: "pool-a", untilMs: due });
+  });
+
+  test("the generation fence reads a scalar payload written after migrate (old-image job pod)", async () => {
+    const t0 = Date.UTC(2026, 6, 1);
+    const backoffMs = 6 * 60 * 60 * 1000;
+    const due = t0 + backoffMs;
+    const oldImageScalar = JSON.stringify({
+      issueNumber: 12,
+      title: "Fix the thing",
+      body: "Please implement this.",
+      htmlUrl: "https://gitea.kirmanak.stream/kirmanak/demo/issues/12",
+      issueUpdatedAt: "2026-05-23T00:00:00Z",
+      defaultBranch: "main",
+      cloneUrl: "https://gitea.kirmanak.stream/kirmanak/demo.git",
+      action: "assigned",
+      generation: 1,
+    });
+    // An old-image job pod can still write a jsonb string scalar after the
+    // router's one-time migrate() unwrap already ran: no second migrate here.
+    await sql.unsafe(
+      `INSERT INTO review_jobs (
+         job_key, kind, owner, repo, pr_number, head_sha, issue_number, payload, delivery, state, attempt
+       ) VALUES
+         ('implement:kirmanak/demo#12', 'implement', 'kirmanak', 'demo', 0, '', 12, to_jsonb($1::text), 'credit-post-migrate-scalar', 'queued', 0)`,
+      [oldImageScalar]
+    );
+    const leased = await store.lease("worker-1", 60_000, new Date(t0), ["implement"]);
+    expect(leased).toBeDefined();
+    expect(leased!.payload?.generation).toBe(1);
+    const marker = encodePiCreditDeferMarker({ untilMs: due, pool: "pool-a" });
+    expect(
+      await store.requeueInfra(leased!.id, "worker-1", backoffMs, marker, new Date(t0), null, undefined, {
+        generation: 0,
+      })
+    ).toBe(false);
+    expect(
+      await store.requeueInfra(leased!.id, "worker-1", backoffMs, marker, new Date(t0), null, undefined, {
+        generation: 1,
+      })
+    ).toBe(true);
+    const queued = await store.get(leased!.id);
+    expect(queued?.state).toBe("queued");
+    expect(queued?.leasedUntil).toBe(due);
+    expect(queued?.error).toBe(marker);
+    expect(parsePiCreditDeferMarker(queued?.error)).toMatchObject({ pool: "pool-a", untilMs: due });
+
+    const excluded = await store.peekRunnable(["implement"], 10, new Date(due), [
+      { id: leased!.id, attempt: queued!.attempt, generation: 1 },
+    ]);
+    expect(excluded.some((row) => row.id === leased!.id)).toBe(false);
+    const included = await store.peekRunnable(["implement"], 10, new Date(due), [
+      { id: leased!.id, attempt: queued!.attempt, generation: 0 },
+    ]);
+    expect(included.some((row) => row.id === leased!.id)).toBe(true);
+
+    const reclaimed = await store.lease("worker-2", 60_000, new Date(due), ["implement"]);
+    expect(reclaimed?.id).toBe(leased!.id);
+    expect(reclaimed?.payload?.generation).toBe(1);
+    expect(
+      await store.forceExpireLease(
+        leased!.id,
+        { attempt: reclaimed!.attempt, leasedBy: "worker-2", generation: 0 },
+        new Date(due)
+      )
+    ).toBe(false);
+    expect(
+      await store.forceExpireLease(
+        leased!.id,
+        { attempt: reclaimed!.attempt, leasedBy: "worker-2", generation: 1 },
+        new Date(due)
+      )
+    ).toBe(true);
+
+    await sql.unsafe(
+      `INSERT INTO issue_skip_latches (owner, repo, issue_number, generation) VALUES ('kirmanak', 'demo', 99, 1)`
+    );
+    await sql.unsafe(
+      `INSERT INTO review_jobs (
+         job_key, kind, owner, repo, pr_number, head_sha, issue_number, payload, delivery, state, attempt
+       ) VALUES
+         ('implement:kirmanak/demo#99', 'implement', 'kirmanak', 'demo', 0, '', 99, to_jsonb($1::text), 'credit-post-migrate-scalar-succeeded', 'succeeded', 0),
+         ('implement:kirmanak/demo#99-old', 'implement', 'kirmanak', 'demo', 0, '', 99, to_jsonb($2::text), 'credit-post-migrate-scalar-old', 'succeeded', 0)`,
+      [JSON.stringify({ issueNumber: 99, generation: 1 }), JSON.stringify({ issueNumber: 99, generation: 0 })]
+    );
+    expect(await store.countSucceeded("implement", "kirmanak", "demo", 99)).toBe(1);
+  });
+
+  test("a duplicate enqueue after a credit deferral keeps the marker and due time", async () => {
+    const t0 = Date.UTC(2026, 6, 1);
+    const backoffMs = 6 * 60 * 60 * 1000;
+    const due = t0 + backoffMs;
+    expect((await store.enqueue(makeJob({ headSha: "credit-head", delivery: "credit-d1" }))).queued).toBe(true);
+    const leased = await store.lease("engine-1", 60_000, new Date(t0), ["review"]);
+    expect(leased).toBeDefined();
+    const marker = encodePiCreditDeferMarker({ untilMs: due, pool: "pool-a" });
+    expect(
+      await store.requeueInfra(leased!.id, "engine-1", backoffMs, marker, new Date(t0), null, undefined, {
+        generation: 0,
+      })
+    ).toBe(true);
+
+    // A pending-CI wait refresh for the same key must not overwrite the
+    // credit hold's marker or pull its due time forward.
+    const refreshed = await store.enqueue(
+      makeJob({ headSha: "credit-head", action: "synchronize", delivery: "credit-d2" }),
+      { waitUntilMs: t0 + 60_000, waitMarker: encodeCiPendingWait(t0), nowMs: t0 + 1_000 }
+    );
+    expect(refreshed.queued).toBe(false);
+    const afterWait = await store.get(leased!.id);
+    expect(afterWait?.state).toBe("queued");
+    expect(afterWait?.error).toBe(marker);
+    expect(afterWait?.leasedUntil).toBe(due);
+
+    // A plain duplicate wake likewise leaves the deferred row untouched.
+    const woken = await store.enqueue(
+      makeJob({ headSha: "credit-head", action: "synchronize", delivery: "credit-d3" }),
+      {
+        nowMs: t0 + 2_000,
+      }
+    );
+    expect(woken.queued).toBe(false);
+    const afterWake = await store.get(leased!.id);
+    expect(afterWake?.state).toBe("queued");
+    expect(afterWake?.error).toBe(marker);
+    expect(afterWake?.leasedUntil).toBe(due);
+  });
+});

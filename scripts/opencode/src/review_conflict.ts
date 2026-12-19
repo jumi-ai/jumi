@@ -41,12 +41,12 @@ import { errorMessage } from "./util/error.ts";
 export const MERGE_CONFLICT_WAIT_REASON = "merge conflict with target branch";
 
 /** Router waiting marker for a confirmed conflict. Shares the CI-wait slot. */
-const CONFLICT_WAIT_PREFIX = "conflict-wait:";
+export const CONFLICT_WAIT_PREFIX = "conflict-wait:";
 /** Long fallback so a missed wake does not hide a parked row forever. */
 const CONFLICT_WAIT_FALLBACK_MS = 24 * 60 * 60 * 1000;
 
 /** Bounded unknown-state retries before failing open to ordinary rules. */
-const CONFLICT_LOOKUP_RETRY_PREFIX = "conflict-lookup-retry:";
+export const CONFLICT_LOOKUP_RETRY_PREFIX = "conflict-lookup-retry:";
 const CONFLICT_LOOKUP_BACKOFF_MS = [15_000, 30_000, 60_000, 120_000, 300_000] as const;
 const CONFLICT_LOOKUP_MAX_ATTEMPTS = 5;
 export const CONFLICT_LOOKUP_BUDGET_MS = 10 * 60 * 1000;

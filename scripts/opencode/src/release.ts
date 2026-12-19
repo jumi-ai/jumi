@@ -3,6 +3,11 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { validateEvalSkipOverride, withOverrideNote } from "./nightly_release.ts";
 import { describeCandidateIdentifier } from "./release_allocation.ts";
+import {
+  assertAllocatedGateTarget,
+  gateVersionOutsidePlan,
+  runCheckGateTargetCli,
+} from "./release_allocation_check.ts";
 import { describeShaBinding } from "./release_binding.ts";
 import { publishGitHubRelease, verifyPublishedGitHubRelease } from "./release_publication.ts";
 
@@ -1272,12 +1277,10 @@ export interface PublishGitHubResult {
 }
 
 /**
- * Validate an explicit gate target against the actual release plan: the SHA
- * must resolve, must not touch workflows, and `expectedVersion` (a
- * well-formed `vX.Y.Z` tag) must be the version the plan binds to it. Shared
- * by the nightly pre-write `check-gate-target` CLI and by
- * `runPublishGitHub`, so both reject the same mismatches before any registry
- * or GitHub write. Throws with the gate-publication wording callers match on.
+ * Local gate-target check: the SHA resolves, does not touch workflows, and
+ * `expectedVersion` is the plan version or a later patch in its
+ * major/minor (a reuse plan binds exactly its tag). Alone this confers no
+ * authority — publication also reruns the remote allocation.
  */
 export function validateGateTargetBinding(
   repoDir: string,
@@ -1285,7 +1288,8 @@ export function validateGateTargetBinding(
   expectedVersion: string
 ): { sha: string; plan: ReleasePlan } {
   const version = expectedVersion.trim();
-  if (!parseSemVerTag(version)) {
+  const parsedVersion = parseSemVerTag(version);
+  if (!parsedVersion) {
     throw new Error(`gate version ${JSON.stringify(version)} is not a vX.Y.Z tag`);
   }
   const resolvedSha = gitAllowFail(["rev-parse", `${sha}^{commit}`], repoDir)?.trim() ?? "";
@@ -1296,9 +1300,11 @@ export function validateGateTargetBinding(
       `refusing gate publication for ${resolvedSha}: workflow-touching or non-releasable SHA binds no version (expected ${version}); no tag, Release, or backfill will be attempted for this target`
     );
   }
-  if (plan.version !== version) {
+  if (gateVersionOutsidePlan(plan.version, plan.bump, version)) {
+    const rangeNote =
+      plan.bump === "reuse" ? "" : " (remote allocation may only advance by patch within that major/minor)";
     throw new Error(
-      `version mismatch for gate target ${resolvedSha}: expected ${version}, release plan binds ${plan.version}`
+      `version mismatch for gate target ${resolvedSha}: expected ${version}, release plan binds ${plan.version}${rangeNote}`
     );
   }
   return { sha: resolvedSha, plan };
@@ -1313,8 +1319,16 @@ export async function runPublishGitHub(opts: {
   sha: string;
   /** Gate-verified version for `sha`. When set, publication is bound to this exact pair (see below). */
   expectedVersion?: string;
+  /** Tested candidate digests/images the gate ran; required on the gate-verified path. */
+  reviewerDigest?: string;
+  workerDigest?: string;
+  reviewerImage?: string;
+  workerImage?: string;
+  ghcrBaseUrl?: string;
+  ghcrActor?: string;
   override?: { actor: string; actorType?: string; reason: string; allowlist?: string };
   fetchImpl?: (input: string, init?: RequestInit) => Promise<Response>;
+  ghcrFetchImpl?: (input: string, init?: RequestInit) => Promise<Response>;
 }): Promise<PublishGitHubResult> {
   const { repoDir: root, apiUrl, token, owner, repo, sha, fetchImpl } = opts;
   // An override fails before anything is tagged: a disallowed or bot actor,
@@ -1341,14 +1355,38 @@ export async function runPublishGitHub(opts: {
   // before this returns, so the caller may only then advance `:latest`.
   const expectedVersion = opts.expectedVersion?.trim() ?? "";
   if (expectedVersion) {
-    const { sha: resolvedSha, plan: gatePlan } = validateGateTargetBinding(root, sha, expectedVersion);
+    // Recheck before the first release write (override included): local
+    // plan + fresh remote allocation must select exactly the bound tuple.
+    const local = validateGateTargetBinding(root, sha, expectedVersion);
+    const gatePlan = local.plan;
+    const resolvedSha = local.sha;
+    await assertAllocatedGateTarget({
+      targetSha: resolvedSha,
+      startVersion: gatePlan.version,
+      expectedVersion,
+      reviewerDigest: opts.reviewerDigest?.trim() ?? "",
+      workerDigest: opts.workerDigest?.trim() ?? "",
+      reviewerImage: opts.reviewerImage?.trim() ?? "",
+      workerImage: opts.workerImage?.trim() ?? "",
+      apiUrl,
+      token,
+      owner,
+      repo,
+      ghcrBaseUrl: opts.ghcrBaseUrl,
+      ghcrActor: opts.ghcrActor,
+      githubFetchImpl: fetchImpl,
+      ghcrFetchImpl: opts.ghcrFetchImpl ?? fetchImpl,
+    });
+    // Publication is bound to the gate-allocated version, which may have
+    // advanced by patch past the plan slot above (gatePlan.version). The
+    // plan supplies only the bump and the release notes.
     const gateResult = await publishGitHubRelease({
       apiUrl,
       token,
       owner,
       repo,
       sha: resolvedSha,
-      version: gatePlan.version,
+      version: expectedVersion,
       body: overrideNote ? withOverrideNote(gatePlan.body, overrideNote.actor, overrideNote.reason) : gatePlan.body,
       fetchImpl,
     });
@@ -1358,18 +1396,18 @@ export async function runPublishGitHub(opts: {
       owner,
       repo,
       sha: resolvedSha,
-      version: gatePlan.version,
+      version: expectedVersion,
       fetchImpl,
     });
     const outcome: PublishGitHubOutcome =
       gateResult.tagCreated || gateResult.releaseCreated ? "published" : "already-published";
     console.log(
-      `${outcome === "published" ? "Published" : "Confirmed existing"} ${gatePlan.version} bump=${gatePlan.bump}${overrideNote ? " override" : ""} tagCreated=${gateResult.tagCreated} releaseCreated=${gateResult.releaseCreated} verified=${verified.sha}`
+      `${outcome === "published" ? "Published" : "Confirmed existing"} ${expectedVersion} bump=${gatePlan.bump}${overrideNote ? " override" : ""} tagCreated=${gateResult.tagCreated} releaseCreated=${gateResult.releaseCreated} verified=${verified.sha}`
     );
     return {
       outcome,
       sha: resolvedSha,
-      version: gatePlan.version,
+      version: expectedVersion,
       tagCreated: gateResult.tagCreated,
       releaseCreated: gateResult.releaseCreated,
       verified: true,
@@ -1561,14 +1599,15 @@ async function main(args: string[]): Promise<void> {
     return;
   }
   if (command === "check-gate-target") {
-    const targetSha = flagValue("--target-sha") ?? flagValue("--sha");
-    const version = flagValue("--version") ?? flagValue("--expected-version");
-    if (!targetSha?.trim() || !version?.trim()) {
-      throw new Error("check-gate-target --target-sha <sha> and --version <vX.Y.Z> are both required");
-    }
-    const checked = validateGateTargetBinding(root, targetSha, version);
     process.stdout.write(
-      `${JSON.stringify({ sha: checked.sha, version: checked.plan.version, bump: checked.plan.bump })}\n`
+      await runCheckGateTargetCli({
+        args,
+        env: process.env,
+        validateLocal: (sha, version) => {
+          const local = validateGateTargetBinding(root, sha, version);
+          return { sha: local.sha, planVersion: local.plan.version, bump: local.plan.bump };
+        },
+      })
     );
     return;
   }
@@ -1640,6 +1679,12 @@ async function main(args: string[]): Promise<void> {
       repo,
       sha,
       ...(targetSha !== undefined ? { expectedVersion } : {}),
+      reviewerDigest: flagValue("--reviewer-digest"),
+      workerDigest: flagValue("--worker-digest"),
+      reviewerImage: flagValue("--reviewer-image") ?? process.env.REVIEWER_IMAGE,
+      workerImage: flagValue("--worker-image") ?? process.env.WORKER_IMAGE,
+      ghcrBaseUrl: process.env.GHCR_API_URL || undefined,
+      ghcrActor: process.env.GITHUB_ACTOR || undefined,
       override,
     });
     return;
