@@ -181,28 +181,7 @@ export async function handleDueFinalRetryRow(deps: DueFinalRetryDeps): Promise<b
     return true;
   }
   if (gate.action === "expired") {
-    try {
-      await store.saveResult(row.id, leasedBy, {
-        kind: "error",
-        error: parsedFinal.cause,
-        harnessMode: effectiveConfig.harnessMode ?? "legacy",
-      });
-    } catch {
-      finishHeartbeat();
-      try {
-        await store.expireLease(row.id, leasedBy, new Date(), null);
-      } catch {
-        // best-effort
-      }
-      return true;
-    }
-    const currentExp2 = await store.get(row.id).catch(() => undefined);
-    finishHeartbeat();
-    if (currentExp2) {
-      const published = await publishAndComplete(store, api, effectiveConfig, currentExp2, logger);
-      recordJobCompleted(currentExp2.kind, publishedJobResult(currentExp2, published));
-    }
-    logger(`final-retry expired ${row.jobKey} failed: ${parsedFinal.cause}`);
+    await settleExpired();
     return true;
   }
   if (gate.action === "settle") {
