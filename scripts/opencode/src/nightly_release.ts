@@ -9,6 +9,9 @@
  * - Both candidates must exist with a non-empty digest, build identifier, and
  *   revision for the target SHA (the baked identifier is describe-style and
  *   is never compared to the release version). Otherwise `inconclusive`.
+ * - Before paid evals, `allocate-version` reconciles the semver plan
+ *   against canonical GitHub/GHCR state and binds the tuple in step
+ *   outputs; uncertainty stops before spend and a needed GHCR create holds.
  * - Real-model Pi evals (`worker_eval.ts`, then `review_eval.ts`) run inside
  *   the tested candidate images with `--harness pi --pi-route pi-go-flash
  *   --trials 3` on public Go Flash at `max` with `FORGE=github`, over all
@@ -53,9 +56,11 @@ export {
   NIGHTLY_PI_SKU,
 } from "./nightly_gate_evidence.ts";
 
-import { PROMOTE_DIGEST_RE, promoteVersionRefs, validateGatePublicationBinding } from "./release_publication.ts";
+import { getGhcrManifestState } from "./ghcr_manifest.ts";
+import { allocateForImages } from "./release_allocation_check.ts";
+import { PROMOTE_DIGEST_RE, validateGatePublicationBinding } from "./release_publication.ts";
 
-export { PROMOTE_DIGEST_RE, promoteVersionRefs, validateGatePublicationBinding };
+export { PROMOTE_DIGEST_RE, validateGatePublicationBinding };
 
 /** Default budget (USD) when the `EVAL_BUDGET_USD` repo variable is unset. */
 export const NIGHTLY_EVAL_BUDGET_DEFAULT = 1;
@@ -508,11 +513,11 @@ export function buildPromoteRefs(opts: {
   version: string;
 }): { reviewer: PromoteImageRefs; worker: PromoteImageRefs } {
   const version = opts.version.trim();
-  if (!version) throw new Error("promote-version-refs needs a non-empty version");
+  if (!version) throw new Error("version-refs needs a non-empty version");
   const make = (name: string, image: string, digest: string): PromoteImageRefs => {
     const trimmedImage = image.trim();
     const trimmedDigest = digest.trim();
-    if (!trimmedImage) throw new Error(`promote-version-refs needs a non-empty ${name} image`);
+    if (!trimmedImage) throw new Error(`version-refs needs a non-empty ${name} image`);
     if (!PROMOTE_DIGEST_RE.test(trimmedDigest)) {
       throw new Error(`invalid ${name} digest ${JSON.stringify(digest)} (want sha256:<64 hex>)`);
     }
@@ -996,10 +1001,10 @@ async function main(args: string[]): Promise<void> {
     );
     return;
   }
-  if (command === "promote-version-refs") {
+  if (command === "version-refs") {
     const get = (flag: string): string => {
       const idx = args.indexOf(flag);
-      if (idx < 0 || idx + 1 >= args.length) throw new Error(`promote-version-refs needs ${flag} <value>`);
+      if (idx < 0 || idx + 1 >= args.length) throw new Error(`version-refs needs ${flag} <value>`);
       return args[idx + 1];
     };
     const refs = buildPromoteRefs({
@@ -1009,15 +1014,59 @@ async function main(args: string[]): Promise<void> {
       workerDigest: get("--worker-digest"),
       version: get("--version"),
     });
-    const promoted = promoteVersionRefs({
-      reviewer: { digest: refs.reviewer.digest, source: refs.reviewer.source, versionTag: refs.reviewer.versionTag },
-      worker: { digest: refs.worker.digest, source: refs.worker.source, versionTag: refs.worker.versionTag },
-    });
-    const out = {
-      reviewer: { ...refs.reviewer, action: promoted.reviewer.action },
-      worker: { ...refs.worker, action: promoted.worker.action },
+    process.stdout.write(`${JSON.stringify(refs, null, 2)}\n`);
+    return;
+  }
+  if (command === "allocate-version") {
+    const get = (flag: string): string => {
+      const idx = args.indexOf(flag);
+      if (idx < 0 || idx + 1 >= args.length) throw new Error(`allocate-version needs ${flag} <value>`);
+      return args[idx + 1];
     };
-    process.stdout.write(`${JSON.stringify(out, null, 2)}\n`);
+    const env = readApiEnv();
+    const targetSha = get("--target-sha");
+    const reviewerDigest = get("--reviewer-digest");
+    const workerDigest = get("--worker-digest");
+    const outcome = await allocateForImages({
+      startVersion: get("--version"),
+      targetSha,
+      reviewerDigest,
+      workerDigest,
+      reviewerImage: get("--reviewer-image"),
+      workerImage: get("--worker-image"),
+      ...env,
+      ghcrBaseUrl: process.env.GHCR_API_URL || undefined,
+      ghcrActor: process.env.GITHUB_ACTOR || undefined,
+    });
+    process.stdout.write(`${JSON.stringify(outcome)}\n`);
+    return;
+  }
+  if (command === "verify-image-ref") {
+    const get = (flag: string): string => {
+      const idx = args.indexOf(flag);
+      if (idx < 0 || idx + 1 >= args.length) throw new Error(`verify-image-ref needs ${flag} <value>`);
+      return args[idx + 1];
+    };
+    const env = readApiEnv();
+    const image = get("--image");
+    const ref = get("--ref");
+    const expectedDigest = get("--expected-digest");
+    const state = await getGhcrManifestState({
+      image,
+      ref,
+      expectedDigest,
+      token: env.token,
+      actor: process.env.GITHUB_ACTOR || undefined,
+      baseUrl: process.env.GHCR_API_URL || undefined,
+    });
+    if (state.kind !== "exact") {
+      const pointedAt = state.kind === "conflict" && state.digests.length > 0 ? ` at ${state.digests.join(", ")}` : "";
+      process.stderr.write(
+        `image ref ${image}:${ref} is ${state.kind}${pointedAt}, expected exact ${expectedDigest}: ${state.detail}\n`
+      );
+      process.exit(2);
+    }
+    process.stdout.write(`ok ${image}:${ref} exact ${expectedDigest}\n`);
     return;
   }
   if (command === "latest-tag") {
@@ -1113,7 +1162,7 @@ async function main(args: string[]): Promise<void> {
   }
   process.stdout.write(
     `"usage: nightly_release.ts <budget|pi-catalog|is-head-released|check-candidates|check-publication-binding|evaluate|normalize|expected|` +
-      `latest-tag|open-issues|candidate-status|promote-version-refs|labels|issue-action|issue-body|issue-open|issue-comment|issue-close|` +
+      `latest-tag|open-issues|candidate-status|version-refs|allocate-version|verify-image-ref|labels|issue-action|issue-body|issue-open|issue-comment|issue-close|` +
       `check-override|override-comment|override-issue-action>\\n"`
   );
 }

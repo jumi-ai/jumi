@@ -12,6 +12,14 @@ name: Jumi nightly release
 # (comma-separated, default `kirmanak`; bots never), with a non-empty
 # `reason`, and fails before anything is tagged otherwise. The release notes
 # lead with the skip line and the rolling issue is commented on, never closed.
+#
+# Version allocation runs before paid evals, against canonical GitHub
+# tag/Release ownership and both GHCR version manifests. If the selected
+# version tag would need a GHCR create, the night holds before eval (and
+# again at publication, override included): the proposed tuple is reported
+# on the rolling issue, both destinations stay untouched, and no eval or
+# release write happens. Publication only proceeds when both version refs
+# already match the tested digests exactly.
 
 on:
   schedule:
@@ -89,6 +97,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           GITHUB_API_URL: ${{ github.api_url }}
+          GITHUB_ACTOR: ${{ github.actor }}
         working-directory: scripts/opencode
         run: |
           set -euo pipefail
@@ -104,6 +113,7 @@ jobs:
           TARGET_SHA=""
           VERSION=""
           SKIPPED_JSON="[]"
+          ALLOCATION_JSON="null"
           write_summary() {
             jq -n \
               --arg decision "$1" \
@@ -112,7 +122,8 @@ jobs:
               --arg target "${TARGET_SHA}" \
               --arg version "${VERSION:-}" \
               --argjson skipped "${SKIPPED_JSON:-[]}" \
-              '{decision:$decision, reason:$reason, head:$head, target:$target, version:$version, skipped:$skipped}' \
+              --argjson allocation "${ALLOCATION_JSON:-null}" \
+              '{decision:$decision, reason:$reason, head:$head, target:$target, version:$version, skipped:$skipped, allocation:$allocation}' \
               > "${ARTIFACT_DIR}/summary.json"
           }
           log_skipped() {
@@ -153,11 +164,11 @@ jobs:
             write_summary inconclusive "missing-case: no next version"
             exit 0
           fi
-          gout "version=${VERSION}"
           LATEST_TAG="$(bun src/nightly_release.ts latest-tag)"
           gout "base-tag=${LATEST_TAG}"
           if ! CANDIDATES="$(bun src/nightly_release.ts candidate-status --sha "${TARGET_SHA}" 2>"${ARTIFACT_DIR}/candidate-err.txt")"; then
             REASON="missing-candidate: $(cat "${ARTIFACT_DIR}/candidate-err.txt")"
+            gout "version=${VERSION}"
             gout "decision=inconclusive"
             gout "reason=${REASON}"
             write_summary inconclusive "${REASON}"
@@ -176,15 +187,76 @@ jobs:
             --worker-digest "${WORKER_DIGEST}" \
             --worker-version "${WORKER_VERSION}" \
             --worker-revision "${TARGET_SHA}")"; then
+            gout "version=${VERSION}"
             gout "decision=inconclusive"
             gout "reason=${CHECK}"
             write_summary inconclusive "${CHECK}"
             exit 0
           fi
-          gout "decision=eval"
+          # Authoritative tuple outputs live in step outputs (outside the
+          # eval-writable artifact dir); the eval containers never see the
+          # GitHub/GHCR credentials used for allocation.
           gout "reviewer-digest=${REVIEWER_DIGEST}"
           gout "worker-digest=${WORKER_DIGEST}"
-          write_summary eval "candidates verified; running evals"
+          # Allocate the version before any paid eval: reconcile the
+          # existing semver plan against canonical GitHub tag/Release
+          # ownership and both GHCR version manifests (and both immutable
+          # source refs against their status digests). Uncertain evidence
+          # stops here; a conclusively occupied slot advances by patch.
+          if ! ALLOCATION="$(bun src/nightly_release.ts allocate-version \
+            --target-sha "${TARGET_SHA}" \
+            --version "${VERSION}" \
+            --reviewer-digest "${REVIEWER_DIGEST}" \
+            --worker-digest "${WORKER_DIGEST}" \
+            --reviewer-image "${REVIEWER_IMAGE}" \
+            --worker-image "${WORKER_IMAGE}" 2>"${ARTIFACT_DIR}/allocation-err.txt")"; then
+            REASON="allocation-unknown: $(cat "${ARTIFACT_DIR}/allocation-err.txt")"
+            gout "version=${VERSION}"
+            gout "decision=inconclusive"
+            gout "reason=${REASON}"
+            write_summary inconclusive "${REASON}"
+            exit 0
+          fi
+          printf '%s' "${ALLOCATION}" > "${ARTIFACT_DIR}/allocation.json"
+          ALLOCATION_JSON="$(printf '%s' "${ALLOCATION}" | jq -c '.')"
+          gout "allocation-json=${ALLOCATION_JSON}"
+          ALLOC_KIND="$(printf '%s' "${ALLOCATION}" | jq -r '.kind')"
+          ALLOC_VERSION="$(printf '%s' "${ALLOCATION}" | jq -r '.version')"
+          ALLOC_EVIDENCE="$(printf '%s' "${ALLOCATION}" | jq -r '[.diagnostics[] | select(.disposition != "absent" and .disposition != "matching") | "\(.version) \(.resource) \(.disposition): \(.reason)"] | join("; ")')"
+          if [ "${ALLOC_KIND}" = "already-tagged" ]; then
+            VERSION="${ALLOC_VERSION}"
+            gout "version=${VERSION}"
+            gout "decision=noop"
+            gout "reason=newest releasable commit ${TARGET_SHA} already released as ${VERSION} (canonical allocation); skipped ${SKIPPED_COUNT} workflow commits"
+            write_summary noop "newest releasable commit ${TARGET_SHA} already released as ${VERSION} (canonical allocation); skipped ${SKIPPED_COUNT} workflow commits"
+            exit 0
+          fi
+          if [ "${ALLOC_KIND}" != "selected" ]; then
+            VERSION="${ALLOC_VERSION}"
+            REASON="allocation-${ALLOC_KIND}: slot ${ALLOC_VERSION} for ${TARGET_SHA} reviewer=${REVIEWER_DIGEST} worker=${WORKER_DIGEST}; ${ALLOC_EVIDENCE}"
+            gout "version=${VERSION}"
+            gout "decision=inconclusive"
+            gout "reason=${REASON}"
+            write_summary inconclusive "${REASON}"
+            exit 0
+          fi
+          VERSION="${ALLOC_VERSION}"
+          gout "version=${VERSION}"
+          MISSING_SIDES="$(printf '%s' "${ALLOCATION}" | jq -r '[.missingSides[] | "\(.)-manifest"] | join(",")')"
+          if [ -n "${MISSING_SIDES}" ]; then
+            # Hold before paid eval: either selected version tag would need
+            # a GHCR create and the writer has no enforceable create-only
+            # guarantee. Report the proposed tuple and missing side(s),
+            # leave both untouched, keep the blocker open (no evals, no
+            # release writes) — including for the manual override.
+            REASON="allocation-hold: proposed ${TARGET_SHA} ${VERSION} reviewer=${REVIEWER_DIGEST} worker=${WORKER_DIGEST} needs a create for ${MISSING_SIDES}"
+            gout "decision=hold"
+            gout "reason=${REASON}"
+            write_summary hold "${REASON}"
+            exit 0
+          fi
+          gout "decision=eval"
+          write_summary eval "candidates verified and version allocated; running evals for ${VERSION} at ${TARGET_SHA} reviewer=${REVIEWER_DIGEST} worker=${WORKER_DIGEST}"
 
       - name: Validate eval-skip override
         id: override
@@ -215,6 +287,9 @@ jobs:
           GITHUB_API_URL: ${{ github.api_url }}
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
           JUMI_PI_ALLOWED_ROUTES: pi-go-flash
+          # Via env, not inline substitution: the JSON value must not be
+          # re-parsed by the shell when the summary is rebuilt.
+          ALLOCATION_JSON: ${{ steps.gate.outputs.allocation-json }}
         working-directory: scripts/opencode
         run: |
           set -euo pipefail
@@ -288,12 +363,13 @@ jobs:
             --argjson reviewExit "${REVIEW_EXIT}" \
             --argjson evaluateExit "${EVALUATE_EXIT}" \
             --argjson skipped "$(cat "${NIGHTLY_DIR}/skipped.json")" \
-            '{head:$head, target:$target, version:$version, outcome:$outcome, reason:$reason, reviewerDigest:$reviewer, workerDigest:$worker, budgetUsd:$budget, workerExit:$workerExit, reviewExit:$reviewExit, evaluateExit:$evaluateExit, skipped:$skipped}' \
+            --argjson allocation "${ALLOCATION_JSON}" \
+            '{head:$head, target:$target, version:$version, outcome:$outcome, reason:$reason, reviewerDigest:$reviewer, workerDigest:$worker, budgetUsd:$budget, workerExit:$workerExit, reviewExit:$reviewExit, evaluateExit:$evaluateExit, skipped:$skipped, allocation:$allocation}' \
             > "${NIGHTLY_DIR}/summary.json"
 
       - name: Mint release-issue token
         id: app-token
-        if: steps.gate.outputs.decision == 'inconclusive' || steps.gate.outputs.decision == 'eval'
+        if: steps.gate.outputs.decision == 'inconclusive' || steps.gate.outputs.decision == 'hold' || steps.gate.outputs.decision == 'eval'
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
         with:
           app-id: ${{ vars.JUMI_AI_RELEASES_APP_ID }}
@@ -301,7 +377,7 @@ jobs:
           permission-issues: write
 
       - name: Report a failing night
-        if: steps.gate.outputs.decision == 'inconclusive' || (steps.gate.outputs.decision == 'eval' && steps.eval.outputs.outcome != 'pass' && steps.override.outputs.skipped != 'true')
+        if: steps.gate.outputs.decision == 'inconclusive' || steps.gate.outputs.decision == 'hold' || (steps.gate.outputs.decision == 'eval' && steps.eval.outputs.outcome != 'pass' && steps.override.outputs.skipped != 'true')
         env:
           GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
@@ -394,6 +470,7 @@ jobs:
           OVERRIDE_REASON: ${{ inputs.reason }}
           OVERRIDE_ALLOWLIST: ${{ vars.RELEASE_OVERRIDE_ACTORS }}
           OVERRIDE_SKIPPED: ${{ steps.override.outputs.skipped }}
+          GITHUB_ACTOR: ${{ github.actor }}
         working-directory: scripts/opencode
         run: |
           set -euo pipefail
@@ -420,35 +497,39 @@ jobs:
             --worker-digest "${{ steps.gate.outputs.worker-digest }}" \
             --candidate-reviewer-digest "$(printf '%s' "${CANDIDATES}" | jq -r '.reviewer.digest')" \
             --candidate-worker-digest "$(printf '%s' "${CANDIDATES}" | jq -r '.worker.digest')"
-          # Validate the actual SHA/version release plan before any registry
-          # write: a well-formed but wrong version, or a workflow-touching
-          # target, must not leave versioned images behind. publish-github
-          # re-validates the same binding before it tags.
+          # Version readback before any release write (the allocation
+          # hold is enforced again here, including for the override):
+          # check-gate-target recomputes the local plan from the same
+          # starting slot the gate used, reruns the same remote allocation
+          # (status source identities, canonical Git ownership, Release
+          # state, both version manifests), and requires it to select
+          # exactly the gate-bound version with both version manifests
+          # already exact. Drift vetoes this attempt without retargeting
+          # it; a needed GHCR create holds; nothing is written either way.
+          # Both exact version refs are left untouched (zero version
+          # creates). publish-github re-validates the same allocation
+          # again before its first GitHub write.
           bun src/release.ts check-gate-target \
             --target-sha "${{ steps.gate.outputs.target-sha }}" \
-            --version "${{ steps.gate.outputs.version }}"
-          # Single ref derivation + preflight: promote-version-refs builds
-          # every ref, inspects both tested sources (failing before any
-          # write when either is unreadable) and both version destinations,
-          # creates only confirmed-absent ones from the exact tested
-          # digests, and leaves an exact tested-digest match untouched; a
-          # conflicting or indeterminate destination fails with zero writes.
-          # Tag the tested digests first, so a promotion failure leaves no
-          # GitHub tag or release for a later night to retry.
-          PROMOTED="$(bun src/nightly_release.ts promote-version-refs \
+            --version "${{ steps.gate.outputs.version }}" \
+            --reviewer-digest "${{ steps.gate.outputs.reviewer-digest }}" \
+            --worker-digest "${{ steps.gate.outputs.worker-digest }}" \
+            --reviewer-image "${REVIEWER_IMAGE}" \
+            --worker-image "${WORKER_IMAGE}"
+          VERSION_REFS="$(bun src/nightly_release.ts version-refs \
             --reviewer-image "${REVIEWER_IMAGE}" \
             --reviewer-digest "${{ steps.gate.outputs.reviewer-digest }}" \
             --worker-image "${WORKER_IMAGE}" \
             --worker-digest "${{ steps.gate.outputs.worker-digest }}" \
             --version "${{ steps.gate.outputs.version }}")"
-          REVIEWER_SOURCE="$(printf '%s' "${PROMOTED}" | jq -r '.reviewer.source')"
-          REVIEWER_VERSION_TAG="$(printf '%s' "${PROMOTED}" | jq -r '.reviewer.versionTag')"
-          REVIEWER_LATEST_TAG="$(printf '%s' "${PROMOTED}" | jq -r '.reviewer.latestTag')"
-          WORKER_SOURCE="$(printf '%s' "${PROMOTED}" | jq -r '.worker.source')"
-          WORKER_VERSION_TAG="$(printf '%s' "${PROMOTED}" | jq -r '.worker.versionTag')"
-          WORKER_LATEST_TAG="$(printf '%s' "${PROMOTED}" | jq -r '.worker.latestTag')"
-          echo "reviewer version ref ${REVIEWER_VERSION_TAG}: $(printf '%s' "${PROMOTED}" | jq -r '.reviewer.action')"
-          echo "worker version ref ${WORKER_VERSION_TAG}: $(printf '%s' "${PROMOTED}" | jq -r '.worker.action')"
+          REVIEWER_SOURCE="$(printf '%s' "${VERSION_REFS}" | jq -r '.reviewer.source')"
+          REVIEWER_VERSION_TAG="$(printf '%s' "${VERSION_REFS}" | jq -r '.reviewer.versionTag')"
+          REVIEWER_LATEST_TAG="$(printf '%s' "${VERSION_REFS}" | jq -r '.reviewer.latestTag')"
+          WORKER_SOURCE="$(printf '%s' "${VERSION_REFS}" | jq -r '.worker.source')"
+          WORKER_VERSION_TAG="$(printf '%s' "${VERSION_REFS}" | jq -r '.worker.versionTag')"
+          WORKER_LATEST_TAG="$(printf '%s' "${VERSION_REFS}" | jq -r '.worker.latestTag')"
+          echo "reviewer version ref ${REVIEWER_VERSION_TAG}: exact (verified above, untouched)"
+          echo "worker version ref ${WORKER_VERSION_TAG}: exact (verified above, untouched)"
           EXTRA_ARGS=()
           if [ "${OVERRIDE_SKIPPED}" = "true" ]; then
             EXTRA_ARGS+=(--override-actor "${OVERRIDE_ACTOR}" --override-reason "${OVERRIDE_REASON}" --override-allowlist "${OVERRIDE_ALLOWLIST:-}")
@@ -456,23 +537,35 @@ jobs:
               EXTRA_ARGS+=(--override-actor-type "${OVERRIDE_ACTOR_TYPE}")
             fi
           fi
-          bun src/release.ts publish-github --target-sha "${{ steps.gate.outputs.target-sha }}" --version "${{ steps.gate.outputs.version }}" "${EXTRA_ARGS[@]}"
+          bun src/release.ts publish-github --target-sha "${{ steps.gate.outputs.target-sha }}" --version "${{ steps.gate.outputs.version }}" --reviewer-digest "${{ steps.gate.outputs.reviewer-digest }}" --worker-digest "${{ steps.gate.outputs.worker-digest }}" --reviewer-image "${REVIEWER_IMAGE}" --worker-image "${WORKER_IMAGE}" "${EXTRA_ARGS[@]}"
           # Independent readback before :latest moves: the exact tag must
           # resolve to the gate target and a published Release must exist for
           # it, even when publish-github was a no-op (already published) or
           # only backfilled an older tag. A failure here leaves :latest
           # untouched and keeps the rolling issue open.
           bun src/release.ts verify-github --target-sha "${{ steps.gate.outputs.target-sha }}" --version "${{ steps.gate.outputs.version }}"
-          # Move :latest last, after the readback: a failure here leaves a
-          # release whose :version images exist and only a stale :latest.
+          # Move :latest last, after the readback, verifying each move
+          # with the same exact manifest reader before the next dependent
+          # action: a failed move or readback stops the night here (the
+          # already-moved side, if any, stays as partial-effect evidence
+          # in the step log) and the blocker-closing step below, gated on
+          # success(), never runs.
           docker buildx imagetools create \
             --tag "${REVIEWER_LATEST_TAG}" \
             "${REVIEWER_SOURCE}"
           echo "Promoted ${REVIEWER_SOURCE} to ${REVIEWER_LATEST_TAG}"
+          bun src/nightly_release.ts verify-image-ref \
+            --image "${REVIEWER_IMAGE}" \
+            --ref latest \
+            --expected-digest "${{ steps.gate.outputs.reviewer-digest }}"
           docker buildx imagetools create \
             --tag "${WORKER_LATEST_TAG}" \
             "${WORKER_SOURCE}"
           echo "Promoted ${WORKER_SOURCE} to ${WORKER_LATEST_TAG}"
+          bun src/nightly_release.ts verify-image-ref \
+            --image "${WORKER_IMAGE}" \
+            --ref latest \
+            --expected-digest "${{ steps.gate.outputs.worker-digest }}"
 
       - name: Comment the override on the rolling issue
         if: steps.override.outputs.skipped == 'true' && steps.gate.outputs.decision == 'eval'
@@ -538,7 +631,7 @@ jobs:
           if-no-files-found: warn
 
       - name: Fail the night when the gate did not pass
-        if: always() && (steps.gate.outputs.decision == 'inconclusive' || (steps.gate.outputs.decision == 'eval' && steps.eval.outputs.outcome != 'pass' && steps.override.outputs.skipped != 'true'))
+        if: always() && (steps.gate.outputs.decision == 'inconclusive' || steps.gate.outputs.decision == 'hold' || (steps.gate.outputs.decision == 'eval' && steps.eval.outputs.outcome != 'pass' && steps.override.outputs.skipped != 'true'))
         run: |
           if [ "${{ steps.gate.outputs.decision }}" = "eval" ]; then
             echo "night ${{ steps.eval.outputs.outcome }} (${{ steps.eval.outputs.reason }}); yesterday's release stays current"
