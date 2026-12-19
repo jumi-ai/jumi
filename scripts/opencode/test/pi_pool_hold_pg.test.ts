@@ -176,6 +176,51 @@ describePg("pi pool holds against real postgres", () => {
     expect(parsePiCreditDeferMarker(queued?.error)).toMatchObject({ pool: "pool-a", untilMs: due });
   });
 
+  test("the generation fence reads a scalar payload written after migrate (old-image job pod)", async () => {
+    const t0 = Date.UTC(2026, 6, 1);
+    const backoffMs = 6 * 60 * 60 * 1000;
+    const due = t0 + backoffMs;
+    const oldImageScalar = JSON.stringify({
+      issueNumber: 12,
+      title: "Fix the thing",
+      body: "Please implement this.",
+      htmlUrl: "https://gitea.kirmanak.stream/kirmanak/demo/issues/12",
+      issueUpdatedAt: "2026-05-23T00:00:00Z",
+      defaultBranch: "main",
+      cloneUrl: "https://gitea.kirmanak.stream/kirmanak/demo.git",
+      action: "assigned",
+      generation: 1,
+    });
+    // An old-image job pod can still write a jsonb string scalar after the
+    // router's one-time migrate() unwrap already ran: no second migrate here.
+    await sql.unsafe(
+      `INSERT INTO review_jobs (
+         job_key, kind, owner, repo, pr_number, head_sha, issue_number, payload, delivery, state, attempt
+       ) VALUES
+         ('implement:kirmanak/demo#12', 'implement', 'kirmanak', 'demo', 0, '', 12, to_jsonb($1::text), 'credit-post-migrate-scalar', 'queued', 0)`,
+      [oldImageScalar]
+    );
+    const leased = await store.lease("worker-1", 60_000, new Date(t0), ["implement"]);
+    expect(leased).toBeDefined();
+    expect(leased!.payload?.generation).toBe(1);
+    const marker = encodePiCreditDeferMarker({ untilMs: due, pool: "pool-a" });
+    expect(
+      await store.requeueInfra(leased!.id, "worker-1", backoffMs, marker, new Date(t0), null, undefined, {
+        generation: 0,
+      })
+    ).toBe(false);
+    expect(
+      await store.requeueInfra(leased!.id, "worker-1", backoffMs, marker, new Date(t0), null, undefined, {
+        generation: 1,
+      })
+    ).toBe(true);
+    const queued = await store.get(leased!.id);
+    expect(queued?.state).toBe("queued");
+    expect(queued?.leasedUntil).toBe(due);
+    expect(queued?.error).toBe(marker);
+    expect(parsePiCreditDeferMarker(queued?.error)).toMatchObject({ pool: "pool-a", untilMs: due });
+  });
+
   test("a duplicate enqueue after a credit deferral keeps the marker and due time", async () => {
     const t0 = Date.UTC(2026, 6, 1);
     const backoffMs = 6 * 60 * 60 * 1000;

@@ -1043,6 +1043,19 @@ function kickIdempotencyMismatchOutcome(
   };
 }
 
+/**
+ * Predicate matching a jsonb payload stored as an object string scalar.
+ * Pre-#1412 writers (including old-image job pods still running during a
+ * rollout) bind `JSON.stringify(payload)` to `::jsonb`, so the object lands as
+ * a jsonb string scalar. Shared by the migration unwrap and SQL generation
+ * fences so a row written after the router's one-time migrate() still reads
+ * its generation. The type and prefix guards keep the cast off any other scalar.
+ */
+const PAYLOAD_OBJECT_SCALAR_PREDICATE = `jsonb_typeof(payload) = 'string' AND (payload #>> '{}') ~ '^[[:space:]]*[{]'`;
+
+/** Scalar-aware SQL text extraction for `payload.generation` (NULL when absent). */
+const PAYLOAD_GENERATION_TEXT_EXPR = `COALESCE(payload->>'generation', CASE WHEN ${PAYLOAD_OBJECT_SCALAR_PREDICATE} THEN ((payload #>> '{}')::jsonb)->>'generation' END)`;
+
 export const REVIEW_JOBS_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS review_jobs (
   id BIGSERIAL PRIMARY KEY,
@@ -1103,11 +1116,10 @@ ALTER TABLE review_jobs ADD COLUMN IF NOT EXISTS leased_started_at TIMESTAMPTZ;
 
 -- Pre-#1412 writers bound JSON.stringify(payload) to ::jsonb, so Bun stored
 -- the object as a jsonb string scalar: JS parsePayload still JSON-parses it,
--- but SQL payload->>'generation' is NULL. Unwrap object scalars in place;
--- the type and prefix guards keep the cast off any other scalar.
+-- but SQL payload->>'generation' is NULL. Unwrap object scalars in place.
 UPDATE review_jobs
 SET payload = (payload #>> '{}')::jsonb
-WHERE jsonb_typeof(payload) = 'string' AND (payload #>> '{}') ~ '^[[:space:]]*[{]';
+WHERE ${PAYLOAD_OBJECT_SCALAR_PREDICATE};
 
 CREATE INDEX IF NOT EXISTS review_jobs_queued_kind_created
   ON review_jobs (kind, created_at, id)
@@ -5763,7 +5775,7 @@ export class PgReviewJobStore implements ReviewJobStore {
             AND cancel_requested = FALSE
             AND result_markdown IS NULL AND result_reason IS NULL
             AND ${BACKOFF_ERROR_PREDICATE}
-            AND ($18::text IS NULL OR COALESCE(payload->>'generation', '0') = $18::text)
+            AND ($18::text IS NULL OR COALESCE(${PAYLOAD_GENERATION_TEXT_EXPR}, '0') = $18::text)
            RETURNING id`,
         [
           id,
