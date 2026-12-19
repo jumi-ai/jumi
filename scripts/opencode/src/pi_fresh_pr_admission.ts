@@ -42,20 +42,29 @@
  */
 
 import { sanitizeDependencyReadReason } from "./dependency_read_errors.ts";
-import { extractWorkingIssueNumber, isInScopeJumiPR, pullRequestClosesIssue } from "./gitea_issues.ts";
+import {
+  extractWorkingIssueNumber,
+  isInScopeJumiPR,
+  isJumiPrIdentity,
+  pullRequestClosesIssue,
+} from "./gitea_issues.ts";
 import { isGithubRateLimitError, isGithubRateLimitWaitError } from "./github_rate_limit.ts";
 import { publishFailureWithRecovery, requeueInfraAfterFailure } from "./infra_reconcile.ts";
 import type { IssueApi, Pull } from "./ports.ts";
 import type { IntentRecord } from "./provenance.ts";
 import { loadRepoConventions } from "./repo_settings.ts";
 import { isOwnerFileUnreadableError } from "./repo_settings_owner.ts";
-import { hasPersistedResult, type ReviewJobRecord, type ReviewJobStore } from "./review_jobs.ts";
+import {
+  hasPersistedResult,
+  PI_FRESH_PR_LOOKUP_PREFIX,
+  type ReviewJobRecord,
+  type ReviewJobStore,
+} from "./review_jobs.ts";
 import type { IssueJob } from "./types.ts";
 import { errorMessage } from "./util/error.ts";
 import { publishWorkerFailureRow } from "./worker_failure_publish.ts";
 import { abandonWorkerProvenance, rependWorkerProvenance } from "./worker_provenance.ts";
 
-export const PI_FRESH_PR_LOOKUP_PREFIX = "pi-fresh-pr-lookup:";
 export const PI_FRESH_PR_LOOKUP_MAX_ATTEMPTS = 5;
 
 const PI_FRESH_PR_LOOKUP_BUDGET_MS = 30 * 60 * 1000;
@@ -369,12 +378,15 @@ export async function runFreshGithubPiPrAdmission(args: FreshPiPrAdmissionArgs):
     }
     // Forge closing lookup, reserved for PRs the branch/text rules cannot
     // positively decide and that could still close from commit text:
-    // forks, drafts/WIP, and the wake's hinted PR. Same-repository
-    // eligible PRs are decided by the working-issue rules above.
+    // forks, drafts/WIP, the wake's hinted PR, and same-repository
+    // non-Jumi PRs (a maintainer's feature-branch PR can close from commit
+    // text the visible parser cannot see). Eligible Jumi PRs are decided
+    // by the working-issue rules above.
     if (!matched && prNumber !== undefined && headSha !== undefined && typeof api.listClosingIssues === "function") {
       const forkOrMissingRepo = pr.head?.repo == null || !sameRepo;
       const draftOrWip = pr.draft === true || (titleOk && pr.title.trim().toLowerCase().startsWith("wip:"));
-      if (forkOrMissingRepo || draftOrWip || hintPrNumber === prNumber) {
+      const nonJumiIdentity = !isJumiPrIdentity(pr, args.botUsername, branchPrefix);
+      if (forkOrMissingRepo || draftOrWip || hintPrNumber === prNumber || nonJumiIdentity) {
         if (forgeClosingLookups >= MAX_FORGE_CLOSING_LOOKUPS) {
           incompleteDetail ??= "forge closing lookup bound exceeded";
         } else {

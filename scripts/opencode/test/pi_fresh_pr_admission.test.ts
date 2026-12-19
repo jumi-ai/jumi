@@ -6,7 +6,6 @@ import {
   decidePiFreshPrLookupRetry,
   isPiFreshPrLookupError,
   PI_FRESH_PR_LOOKUP_MAX_ATTEMPTS,
-  PI_FRESH_PR_LOOKUP_PREFIX,
   PiFreshPrLookupError,
   runFreshGithubPiPrAdmission,
 } from "../src/pi_fresh_pr_admission.ts";
@@ -14,7 +13,7 @@ import type { PiJobSeams } from "../src/pi_jobs.ts";
 import { PI_GO_MODEL_ID, PI_GO_PROVIDER_ID } from "../src/pi_opencode_go.ts";
 import type { PiProfileCatalog } from "../src/pi_profiles.ts";
 import type { IssueApi, Pull } from "../src/ports.ts";
-import { MemoryReviewJobStore } from "../src/review_jobs.ts";
+import { MemoryReviewJobStore, PI_FRESH_PR_LOOKUP_PREFIX } from "../src/review_jobs.ts";
 import { processWorkerTick, reclaimExpiredWorkerJobs } from "../src/worker.ts";
 import { makeIssueJob, makeWorkerConfig } from "./fixtures.ts";
 import { withTempDirs } from "./harness/temp.ts";
@@ -159,6 +158,36 @@ describe("fresh GitHub Pi PR admission matching", () => {
       },
     });
     expect((await runFreshGithubPiPrAdmission(verified.args as never)).admitted).toBe(false);
+    expect(seen).toEqual([[OWNER, REPO, 1397]]);
+  });
+
+  test("same-repository non-Jumi PR gets the forge closing lookup", async () => {
+    // A maintainer's feature-branch PR is same-repo, non-draft, and not a
+    // Jumi identity, so neither the branch rule nor the visible parser
+    // (the closing keyword sits in a code span) can decide it. The forge
+    // closing relationship (e.g. from commit text) is decisive.
+    const maintainerPr = pull({
+      body: "```\nFixes #" + ISSUE + "\n```",
+      title: "Fix the thing",
+      user: { login: "maintainer" },
+      head: { ref: "feature-x", sha: LIVE_SHA, repo: { full_name: `${OWNER}/${REPO}` } },
+    });
+    const absent = gateArgs([maintainerPr], { listClosingIssues: async () => [] });
+    expect((await runFreshGithubPiPrAdmission(absent.args as never)).admitted).toBe(true);
+
+    const seen: Array<[string, string, number]> = [];
+    const verified = gateArgs([maintainerPr], {
+      listClosingIssues: async (o: string, r: string, n: number) => {
+        seen.push([o, r, n]);
+        return [ISSUE];
+      },
+    });
+    const result = await runFreshGithubPiPrAdmission(verified.args as never);
+    expect(result.admitted).toBe(false);
+    if (!result.admitted) {
+      expect(result.prNumber).toBe(1397);
+      expect(result.headSha).toBe(LIVE_SHA);
+    }
     expect(seen).toEqual([[OWNER, REPO, 1397]]);
   });
 
@@ -347,6 +376,30 @@ describe("fresh GitHub Pi PR admission unknown decisions", () => {
       },
     });
     await expect(runFreshGithubPiPrAdmission(args as never)).rejects.toThrowError(PiFreshPrLookupError);
+  });
+
+  test("returned non-array results are unknown, not admissions", async () => {
+    const badList = {
+      owner: OWNER,
+      repo: REPO,
+      issueNumber: ISSUE,
+      botUsername: BOT,
+      api: {
+        listOpenPulls: async () => ({ error: "not a list" }),
+      },
+      nowMs: () => 1_700_000_000_000,
+    };
+    await expect(runFreshGithubPiPrAdmission(badList as never)).rejects.toThrowError(PiFreshPrLookupError);
+
+    const maintainerPr = pull({
+      body: "```\nFixes #" + ISSUE + "\n```",
+      user: { login: "maintainer" },
+      head: { ref: "feature-x", sha: LIVE_SHA, repo: { full_name: `${OWNER}/${REPO}` } },
+    });
+    const badClosing = gateArgs([maintainerPr], {
+      listClosingIssues: async () => ({ error: "not a list" }) as never,
+    });
+    await expect(runFreshGithubPiPrAdmission(badClosing.args as never)).rejects.toThrowError(PiFreshPrLookupError);
   });
 
   test("recorded publication bypasses the fresh read entirely", async () => {
@@ -650,6 +703,82 @@ describe("fresh GitHub Pi admission at the leased worker boundary", () => {
           return [pull()];
         },
       })
+    );
+  });
+
+  test("cancellation during the lookup settles cancelled with no skip reason", async () => {
+    await tickFixture(
+      async ({ store, counters, tick }) => {
+        expect(await tick("worker-1")).toBe("processed");
+        const row = await store.get(1);
+        expect(row?.state).toBe("cancelled");
+        expect(row?.resultReason).toBeFalsy();
+        expect(counters).toEqual({ checkout: 0, session: 0 });
+      },
+      (store) => ({
+        listOpenPulls: async () => {
+          await store.cancelQueuedForIssue(OWNER, REPO, ISSUE);
+          return [pull()];
+        },
+      })
+    );
+  });
+
+  test("generation bump during the lookup leaves the new latch and hold intact", async () => {
+    await tickFixture(
+      async ({ store, counters, tick }) => {
+        expect(await tick("worker-1")).toBe("processed");
+        expect(counters).toEqual({ checkout: 0, session: 0 });
+        // The fresh skip reason is non-latching, so the post-bump latch,
+        // hold, and round state survive untouched.
+        const latch = await store.readIssueSkipLatch(OWNER, REPO, ISSUE);
+        expect(latch.generation).toBe(1);
+        expect(latch.skipReason).toBe("stuck: new hold");
+        expect((await store.sits.get(OWNER, REPO, ISSUE))?.reason).toBe("waiting-maintainer");
+        expect((await store.skipLatches.get({ owner: OWNER, repo: REPO, issueNumber: ISSUE })).followup).toEqual({
+          round: 7,
+        });
+      },
+      (store) => ({
+        listOpenPulls: async () => {
+          await store.clearIssueSkipLatch(OWNER, REPO, ISSUE);
+          await store.setIssueSkipReason(OWNER, REPO, ISSUE, "stuck: new hold");
+          await store.sits.remember(OWNER, REPO, ISSUE, "waiting-maintainer");
+          await store.skipLatches.put({ owner: OWNER, repo: REPO, issueNumber: ISSUE }, { followup: { round: 7 } });
+          return [pull()];
+        },
+      })
+    );
+  });
+
+  test("retry returning no match reaches the admitted path after a failed lookup", async () => {
+    let mode: "fail" | "empty" = "fail";
+    const now = 1_700_000_000_000;
+    let clock = now;
+    await tickFixture(
+      async ({ store, api, counters, tick }) => {
+        expect(await tick("worker-1", () => clock)).toBe("processed");
+        const queued = await store.get(1);
+        expect(queued?.state).toBe("queued");
+        expect(queued?.error).toContain(`${PI_FRESH_PR_LOOKUP_PREFIX}1:`);
+        expect(counters).toEqual({ checkout: 0, session: 0 });
+
+        mode = "empty";
+        clock += 10_000;
+        expect(await tick("worker-2", () => clock)).toBe("processed");
+        // Absence after recovery admits: ordinary dispatch reached
+        // checkout (whose seam stops the run) instead of a fresh skip.
+        expect(counters.checkout).toBe(1);
+        const row = await store.get(1);
+        expect(row?.resultReason ?? "").not.toContain("already works on");
+        expect(api.callsTo("listOpenPulls").length).toBeGreaterThanOrEqual(2);
+      },
+      {
+        listOpenPulls: async () => {
+          if (mode === "fail") throw new Error("GitHub API boom \u2192 500: upstream unavailable");
+          return [];
+        },
+      }
     );
   });
 

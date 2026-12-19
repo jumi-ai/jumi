@@ -1228,7 +1228,10 @@ function roleGateStatusFromMs(input: {
   };
 }
 
-const BACKOFF_ERROR_PREDICATE = `(error IS NULL OR error LIKE 'infra-retry:%' OR error LIKE 'quota-wait:%' OR error LIKE '${GITHUB_RATE_LIMIT_WAIT_PREFIX}%' OR error LIKE 'ci-lookup-retry:%' OR error LIKE 'ci-wait-pending:%' OR error LIKE 'ci-wait-absent:%' OR error LIKE 'strict-refresh-wait:%' OR error LIKE 'conflict-wait:%' OR error LIKE 'conflict-lookup-retry:%' OR error LIKE '${PI_CONFLICT_BASE_MOVED_PREFIX}%' OR error LIKE 'pi-final-retry:%' OR error LIKE 'pi-fresh-pr-lookup:%')`;
+/** Fresh Pi PR-admission lookup retry marker prefix (owned here; `pi_fresh_pr_admission.ts` imports it). */
+export const PI_FRESH_PR_LOOKUP_PREFIX = "pi-fresh-pr-lookup:";
+
+const BACKOFF_ERROR_PREDICATE = `(error IS NULL OR error LIKE 'infra-retry:%' OR error LIKE 'quota-wait:%' OR error LIKE '${GITHUB_RATE_LIMIT_WAIT_PREFIX}%' OR error LIKE 'ci-lookup-retry:%' OR error LIKE 'ci-wait-pending:%' OR error LIKE 'ci-wait-absent:%' OR error LIKE 'strict-refresh-wait:%' OR error LIKE 'conflict-wait:%' OR error LIKE 'conflict-lookup-retry:%' OR error LIKE '${PI_CONFLICT_BASE_MOVED_PREFIX}%' OR error LIKE 'pi-final-retry:%' OR error LIKE '${PI_FRESH_PR_LOOKUP_PREFIX}%')`;
 
 function isPiConflictBaseMovedBackoffMarker(error: string | null | undefined): boolean {
   return typeof error === "string" && error.startsWith(PI_CONFLICT_BASE_MOVED_PREFIX);
@@ -1238,10 +1241,8 @@ function isPiFinalRetryBackoffMarker(error: string | null | undefined): boolean 
   return typeof error === "string" && error.startsWith("pi-final-retry:");
 }
 
-// Literal twin of PI_FRESH_PR_LOOKUP_PREFIX in pi_fresh_pr_admission.ts
-// (that module imports this one, so the prefix cannot be imported here).
 function isPiFreshPrLookupBackoffMarker(error: string | null | undefined): boolean {
-  return typeof error === "string" && error.startsWith("pi-fresh-pr-lookup:");
+  return typeof error === "string" && error.startsWith(PI_FRESH_PR_LOOKUP_PREFIX);
 }
 
 function isBackoffMarker(error: string | null | undefined): boolean {
