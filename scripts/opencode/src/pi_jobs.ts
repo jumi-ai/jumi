@@ -51,6 +51,7 @@ import {
   piResolveConflictDefaultBranch,
   startPiConflictMerge,
 } from "./pi_conflict_merge.ts";
+import { notePiCreditExhausted, type PiJobCreditExhaustedObservation, piCreditReasonOf } from "./pi_credit.ts";
 import { runPiFirstRunBlockerGate } from "./pi_first_run_gate.ts";
 import { type PiFollowUpFailureAdvance, savePiFailureAndAdvance } from "./pi_followup_failure.ts";
 import { runPiHop } from "./pi_hop.ts";
@@ -188,6 +189,8 @@ export interface PiJobSeams {
   ) => Promise<{ modelRuntime: unknown; model: unknown; allowedFetchHosts: readonly string[] }>;
   /** Observe the worker prompt the Pi session receives (tests capture feedback). */
   onWorkerPrompt?: (prompt: string) => void;
+  /** Observe one confirmed credit-exhaustion attempt (jumi#1411) when its route's invoke returns; observation only, never changes settlement. */
+  onPiCreditExhausted?: (observation: PiJobCreditExhaustedObservation) => void;
   /** Override the shell-sandbox probe (production probes Landlock for real). */
   sandboxAvailable?: boolean;
   /** Override the review checkout (production prepares a real checkout). */
@@ -217,6 +220,8 @@ export interface PiJobSeams {
   /** Injectable randomness for writer/reviewer routing (tests control the draw). */
   random?: () => number;
 }
+
+export type { PiJobCreditExhaustedObservation } from "./pi_credit.ts";
 
 type PiPersist = (result: PersistReviewResult) => Promise<void>;
 
@@ -361,9 +366,16 @@ export function piSessionToAdapterResult(
  */
 export class PiQuotaWaitError extends QuotaWaitError {
   readonly piAttempt?: PiAttemptStamp;
-  constructor(decision: Extract<QuotaWaitDecision, { action: "requeue" }>, piAttempt?: PiAttemptStamp) {
+  /** Confirmed credit-exhaustion observations from attempts on this job (jumi#1411), when any ran. */
+  readonly creditExhausted?: PiJobCreditExhaustedObservation[];
+  constructor(
+    decision: Extract<QuotaWaitDecision, { action: "requeue" }>,
+    piAttempt?: PiAttemptStamp,
+    creditExhausted?: readonly PiJobCreditExhaustedObservation[]
+  ) {
     super(decision);
     this.piAttempt = piAttempt;
+    if (creditExhausted && creditExhausted.length > 0) this.creditExhausted = [...creditExhausted];
   }
 }
 
@@ -378,7 +390,8 @@ export function piQuotaDecision(
   prevError: string | null | undefined,
   nowMs: number,
   quotaResetAtMs?: number,
-  piAttempt?: PiAttemptStamp
+  piAttempt?: PiAttemptStamp,
+  creditExhausted?: readonly PiJobCreditExhaustedObservation[]
 ): { action: "throw"; error: PiQuotaWaitError } | { action: "exhaust"; reason: string } {
   const retryAfterMs =
     typeof quotaResetAtMs === "number" && Number.isFinite(quotaResetAtMs)
@@ -386,7 +399,7 @@ export function piQuotaDecision(
       : undefined;
   const decision = decideQuotaRetry(prevError, nowMs, retryAfterMs);
   if (decision.action === "exhaust") return { action: "exhaust", reason: decision.reason };
-  return { action: "throw", error: new PiQuotaWaitError(decision, piAttempt) };
+  return { action: "throw", error: new PiQuotaWaitError(decision, piAttempt, creditExhausted) };
 }
 
 export type PiTransientDecision = { action: "infra-throw"; error: PiInfraRetryError } | { action: "terminal" };
@@ -966,6 +979,7 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
     }
     const piReviewUserPrompt = `${piReviewPrompt(pr, opts.headSha, files, noCiNote)}${piScopeAddition}`;
     const role: PiAttemptRole = "review";
+    const creditObservations: PiJobCreditExhaustedObservation[] = [];
     const hop = await runPiHop({
       routes: piReviewRoutes.length === 1 ? [piReviewRoutes[0]!] : [piReviewRoutes[0]!, piReviewRoutes[1]!],
       catalog: opts.deployment.catalog,
@@ -1000,13 +1014,15 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
           ...(opts.seams?.promptTimer ? { promptTimer: opts.seams.promptTimer } : {}),
           ...(route.effort ? { thinkingLevel: route.effort } : {}),
         });
-        return piSessionToAdapterResult(
+        const adapterResult = piSessionToAdapterResult(
           result.status,
           result.reason,
           "pi review session finished",
           result.provider,
           result.timedOut ? { timedOut: true, timeoutMs: result.timeoutMs } : undefined
         );
+        notePiCreditExhausted(creditObservations, opts.seams, log, role, route, piCreditReasonOf(adapterResult));
+        return adapterResult;
       },
     });
 
@@ -1156,7 +1172,13 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
     if (failedKind === "quota") {
       // No saveResult: the tick carries the stamp into `requeueInfra`, and a
       // persisted result would block the requeue.
-      const decision = piQuotaDecision(opts.prevError ?? null, nowMsOf(opts.seams), hop.quotaResetAtMs, stamp);
+      const decision = piQuotaDecision(
+        opts.prevError ?? null,
+        nowMsOf(opts.seams),
+        hop.quotaResetAtMs,
+        stamp,
+        creditObservations
+      );
       if (decision.action === "exhaust") {
         await persistPi({ kind: "error", error: reason, piAttempt: stamp });
         return { status: "skipped", reason: decision.reason };
@@ -1915,6 +1937,7 @@ export async function runPiWorkerJob(
   );
   let piVerifyNote: string | undefined;
   let piVerifyQuotaSkip: { status: "skipped"; reason: string } | undefined;
+  const creditObservations: PiJobCreditExhaustedObservation[] = [];
   try {
     opts.seams?.onWorkerPrompt?.(workerPrompt);
   } catch {
@@ -2036,6 +2059,14 @@ export async function runPiWorkerJob(
           });
           if (invoked.verifyNote !== undefined) piVerifyNote = invoked.verifyNote;
           if (invoked.quotaSkip !== undefined) piVerifyQuotaSkip = invoked.quotaSkip;
+          notePiCreditExhausted(
+            creditObservations,
+            opts.seams,
+            log,
+            role,
+            route,
+            invoked.creditExhausted?.reason ?? piCreditReasonOf(invoked.adapterResult)
+          );
           piResult = invoked.adapterResult;
           return piResult;
         } finally {
@@ -2075,7 +2106,13 @@ export async function runPiWorkerJob(
       }
       if (hop.result?.kind === "quota") {
         // No saveResult: the tick carries the stamp into `requeueInfra`.
-        const decision = piQuotaDecision(opts.prevError ?? null, nowMsOf(opts.seams), hop.quotaResetAtMs, stamp);
+        const decision = piQuotaDecision(
+          opts.prevError ?? null,
+          nowMsOf(opts.seams),
+          hop.quotaResetAtMs,
+          stamp,
+          creditObservations
+        );
         if (decision.action === "exhaust") {
           await savePi({ kind: "error", error: reason, piAttempt: stamp });
           return { status: "skipped", reason: decision.reason };

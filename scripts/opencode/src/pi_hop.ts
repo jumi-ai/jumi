@@ -23,8 +23,10 @@ import { buildPiAttemptStamp, type PiAttemptRole, type PiAttemptStamp } from "./
 import { hopTerminalResult } from "./pi_hop_continue.ts";
 import {
   checkPiHandoff,
+  PI_CREDIT_EXHAUSTED_REASON,
   type PiAdapterKind,
   type PiAdapterResult,
+  type PiCreditExhaustedObservation,
   type PiDataScope,
   type PiProfileCatalog,
   type PiResolvedRoute,
@@ -100,6 +102,8 @@ export interface PiHopResult {
   reason?: string;
   /** Funding pools exhausted by quota on this hop (aliases share one pool). */
   exhaustedPools: string[];
+  /** Per-attempt credit-exhaustion observations (jumi#1411); survives alias skips and fallback success. Absent when none occurred. */
+  creditExhausted?: PiCreditExhaustedObservation[];
 }
 
 function hopSessionId(factory: PiHopRequest["newSessionId"]): string {
@@ -149,6 +153,9 @@ export async function runPiHop(request: PiHopRequest): Promise<PiHopResult> {
   const nowMs = request.nowMs ?? Date.now;
   const attempts: PiHopAttempt[] = [];
   const exhaustedPools = new Set<string>();
+  const creditExhausted: PiCreditExhaustedObservation[] = [];
+  const withCredit = (result: PiHopResult): PiHopResult =>
+    creditExhausted.length > 0 ? { ...result, creditExhausted: [...creditExhausted] } : result;
   let statedQuotaResetAtMs: number | undefined;
   let continuing: { route: PiResolvedRoute; result: PiAdapterResult; stamp: PiAttemptStamp } | undefined;
   const role = String(request.role ?? "").trim();
@@ -156,7 +163,12 @@ export async function runPiHop(request: PiHopRequest): Promise<PiHopResult> {
   for (let index = 0; index < names.length; index++) {
     const name = (names[index] as string).trim();
     if (!name) {
-      return { status: "refused", attempts, exhaustedPools: [...exhaustedPools], reason: "refused:empty-route" };
+      return withCredit({
+        status: "refused",
+        attempts,
+        exhaustedPools: [...exhaustedPools],
+        reason: "refused:empty-route",
+      });
     }
     // Destination re-evaluation: privacy + funding through the handoff
     // check (repo narrowing applies at the destination, never widens).
@@ -173,52 +185,63 @@ export async function runPiHop(request: PiHopRequest): Promise<PiHopResult> {
       // route can still serve a private scope the contributor route
       // refused). When nothing remains the hop is refused.
       if (index + 1 < names.length) continue;
-      if (continuing) return hopTerminalResult({ ...continuing, attempts, exhaustedPools, statedQuotaResetAtMs });
-      return {
+      if (continuing)
+        return withCredit(hopTerminalResult({ ...continuing, attempts, exhaustedPools, statedQuotaResetAtMs }));
+      return withCredit({
         status: "refused",
         attempts,
         exhaustedPools: [...exhaustedPools],
         reason: `refused:handoff:${message.slice(0, 160)}`,
-      };
+      });
     }
     // An exhausted pool is never retried through an alias: same
     // `fundingPool` means the same quota bucket even when the profile,
     // credential ref, or effort differ.
     if (exhaustedPools.has(route.fundingPool)) {
       if (index + 1 < names.length) continue;
-      return {
+      return withCredit({
         status: "failed",
         attempts,
         exhaustedPools: [...exhaustedPools],
         ...(statedQuotaResetAtMs !== undefined ? { quotaResetAtMs: statedQuotaResetAtMs } : {}),
         reason: `failed:pool-exhausted:${route.fundingPool.slice(0, 80)}`,
-      };
+      });
     }
     // Destination state: lease, cancellation, and worktree are re-checked
     // before every invoke. Any failure refuses the hop without inference.
     try {
       if (await request.lease.isCancelled()) {
-        return { status: "refused", attempts, exhaustedPools: [...exhaustedPools], reason: "refused:cancelled" };
+        return withCredit({
+          status: "refused",
+          attempts,
+          exhaustedPools: [...exhaustedPools],
+          reason: "refused:cancelled",
+        });
       }
       if (!(await request.lease.isLeaseHeld())) {
-        return { status: "refused", attempts, exhaustedPools: [...exhaustedPools], reason: "refused:lease-lost" };
+        return withCredit({
+          status: "refused",
+          attempts,
+          exhaustedPools: [...exhaustedPools],
+          reason: "refused:lease-lost",
+        });
       }
       if (!(await request.lease.isWorktreeSafe())) {
-        return {
+        return withCredit({
           status: "refused",
           attempts,
           exhaustedPools: [...exhaustedPools],
           reason: "refused:unsafe-worktree",
-        };
+        });
       }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      return {
+      return withCredit({
         status: "refused",
         attempts,
         exhaustedPools: [...exhaustedPools],
         reason: `refused:destination-check:${message.slice(0, 120)}`,
-      };
+      });
     }
     if (index > 0 && continuing && request.beforeRetry) {
       let proceed = true;
@@ -228,7 +251,7 @@ export async function runPiHop(request: PiHopRequest): Promise<PiHopResult> {
         proceed = false;
       }
       if (!proceed) {
-        return {
+        return withCredit({
           status: "failed",
           route: continuing.route,
           result: continuing.result,
@@ -237,7 +260,7 @@ export async function runPiHop(request: PiHopRequest): Promise<PiHopResult> {
           exhaustedPools: [...exhaustedPools],
           ...(statedQuotaResetAtMs !== undefined ? { quotaResetAtMs: statedQuotaResetAtMs } : {}),
           reason: "failed:unclean-handoff",
-        };
+        });
       }
     }
     // Fresh provider session per attempt: never replay opaque tool ids or
@@ -254,7 +277,7 @@ export async function runPiHop(request: PiHopRequest): Promise<PiHopResult> {
         outcome: "provider-failure",
       });
       attempts.push({ route: route.name, sessionId, stamp, kind: "provider-failure" });
-      return {
+      return withCredit({
         status: "failed",
         route,
         result: { kind: "provider-failure", message: message.slice(0, 500), retryable: false },
@@ -262,7 +285,7 @@ export async function runPiHop(request: PiHopRequest): Promise<PiHopResult> {
         attempts,
         exhaustedPools: [...exhaustedPools],
         reason: "failed:invoke-threw",
-      };
+      });
     }
     const kind: PiAdapterKind = result.kind;
     const stamp = buildPiAttemptStamp({
@@ -272,8 +295,12 @@ export async function runPiHop(request: PiHopRequest): Promise<PiHopResult> {
       usage: result.usage ?? undefined,
     });
     attempts.push({ route: route.name, sessionId, stamp, kind });
+    // Per-attempt typed observation (jumi#1411), recorded where the route is known.
+    if (kind === "quota" && result.quota?.reason === PI_CREDIT_EXHAUSTED_REASON) {
+      creditExhausted.push({ reason: PI_CREDIT_EXHAUSTED_REASON, route: route.name });
+    }
     if (kind === "ok") {
-      return { status: "ok", route, result, stamp, attempts, exhaustedPools: [...exhaustedPools] };
+      return withCredit({ status: "ok", route, result, stamp, attempts, exhaustedPools: [...exhaustedPools] });
     }
     if (kind === "quota") {
       // Record only the stated reset (absolute or retry-after resolved
@@ -287,12 +314,12 @@ export async function runPiHop(request: PiHopRequest): Promise<PiHopResult> {
         continuing = { route, result, stamp };
         continue;
       }
-      return hopTerminalResult({ route, result, stamp, attempts, exhaustedPools, statedQuotaResetAtMs });
+      return withCredit(hopTerminalResult({ route, result, stamp, attempts, exhaustedPools, statedQuotaResetAtMs }));
     }
     if (kind === "auth-expired") {
       // Authentication stays distinct from quota: never a quota reset, never
       // retried as capacity. No hop: the credential (not the pool) failed.
-      return {
+      return withCredit({
         status: "failed",
         route,
         result,
@@ -300,10 +327,10 @@ export async function runPiHop(request: PiHopRequest): Promise<PiHopResult> {
         attempts,
         exhaustedPools: [...exhaustedPools],
         reason: "failed:auth",
-      };
+      });
     }
     if (kind === "cancelled") {
-      return {
+      return withCredit({
         status: "failed",
         route,
         result,
@@ -311,7 +338,7 @@ export async function runPiHop(request: PiHopRequest): Promise<PiHopResult> {
         attempts,
         exhaustedPools: [...exhaustedPools],
         reason: "failed:cancelled",
-      };
+      });
     }
     if (kind === "denied") {
       // Denial (scope, endpoint, entitlement) is terminal for this route;
@@ -320,7 +347,7 @@ export async function runPiHop(request: PiHopRequest): Promise<PiHopResult> {
         continuing = { route, result, stamp };
         continue;
       }
-      return hopTerminalResult({ route, result, stamp, attempts, exhaustedPools });
+      return withCredit(hopTerminalResult({ route, result, stamp, attempts, exhaustedPools }));
     }
     if (kind === "policy") {
       // Provider safety/content-policy refusal is about this prompt, not the
@@ -331,7 +358,7 @@ export async function runPiHop(request: PiHopRequest): Promise<PiHopResult> {
         continuing = { route, result, stamp };
         continue;
       }
-      return hopTerminalResult({ route, result, stamp, attempts, exhaustedPools });
+      return withCredit(hopTerminalResult({ route, result, stamp, attempts, exhaustedPools }));
     }
     // provider-failure: hop only when retryable (transient 5xx/529); a
     // permanent failure is terminal and never becomes a legacy process.
@@ -339,7 +366,7 @@ export async function runPiHop(request: PiHopRequest): Promise<PiHopResult> {
       continuing = { route, result, stamp };
       continue;
     }
-    return hopTerminalResult({ route, result, stamp, attempts, exhaustedPools });
+    return withCredit(hopTerminalResult({ route, result, stamp, attempts, exhaustedPools }));
   }
-  return { status: "refused", attempts, exhaustedPools: [...exhaustedPools], reason: "refused:exhausted" };
+  return withCredit({ status: "refused", attempts, exhaustedPools: [...exhaustedPools], reason: "refused:exhausted" });
 }
