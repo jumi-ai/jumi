@@ -46,7 +46,15 @@ function pull(overrides: Partial<Pull> = {}): Pull {
   };
 }
 
-function gateApi(pulls: Pull[], listClosingIssues?: (o: string, r: string, n: number) => Promise<number[]>) {
+function gateApi(
+  pulls: Pull[],
+  listClosingIssues?: (o: string, r: string, n: number) => Promise<number[]>,
+  listClosingIssuesForPulls?: (
+    o: string,
+    r: string,
+    numbers: readonly number[]
+  ) => Promise<Map<number, readonly number[]>>
+) {
   let listCalls = 0;
   const api = {
     listOpenPulls: async () => {
@@ -54,12 +62,13 @@ function gateApi(pulls: Pull[], listClosingIssues?: (o: string, r: string, n: nu
       return pulls;
     },
     ...(listClosingIssues ? { listClosingIssues } : {}),
+    ...(listClosingIssuesForPulls ? { listClosingIssuesForPulls } : {}),
   };
   return { api, listCalls: () => listCalls };
 }
 
 function gateArgs(pulls: Pull[], extra: Record<string, unknown> = {}) {
-  const { api, listCalls } = gateApi(pulls, extra.listClosingIssues as never);
+  const { api, listCalls } = gateApi(pulls, extra.listClosingIssues as never, extra.listClosingIssuesForPulls as never);
   return {
     args: {
       owner: OWNER,
@@ -72,6 +81,19 @@ function gateArgs(pulls: Pull[], extra: Record<string, unknown> = {}) {
     },
     listCalls,
   };
+}
+
+/** Unrelated same-repo maintainer PRs: non-Jumi identity, so each one needs the forge closing lookup. */
+function manyUnrelated(count: number): Pull[] {
+  return Array.from({ length: count }, (_, i) =>
+    pull({
+      number: 3000 + i,
+      title: `Unrelated ${i}`,
+      body: "unrelated work",
+      user: { login: "maintainer" },
+      head: { ref: `feature-${i}`, sha: `sha${i}`, repo: { full_name: `${OWNER}/${REPO}` } },
+    })
+  );
 }
 
 describe("fresh GitHub Pi PR admission matching", () => {
@@ -230,6 +252,66 @@ describe("fresh GitHub Pi PR admission matching", () => {
     if (!movedResult.admitted) expect(movedResult.reason).toContain(LIVE_SHA);
   });
 
+  test("more than 50 unrelated open PRs admit through one batched forge closing lookup", async () => {
+    const batchCalls: Array<readonly number[]> = [];
+    let singleCalls = 0;
+    const { args } = gateArgs(manyUnrelated(60), {
+      listClosingIssues: async () => {
+        singleCalls++;
+        return [];
+      },
+      listClosingIssuesForPulls: async (_o: string, _r: string, numbers: readonly number[]) => {
+        batchCalls.push([...numbers]);
+        return new Map(numbers.map((n) => [n, [] as readonly number[]]));
+      },
+    });
+    expect((await runFreshGithubPiPrAdmission(args as never)).admitted).toBe(true);
+    expect(batchCalls).toHaveLength(1);
+    expect(batchCalls[0]).toHaveLength(60);
+    expect(singleCalls).toBe(0);
+  });
+
+  test("a forge-verified closer past the 50th candidate suppresses with its live head", async () => {
+    const pulls = manyUnrelated(60);
+    const last = pulls[59]!;
+    const { args } = gateArgs(pulls, {
+      listClosingIssuesForPulls: async (_o: string, _r: string, numbers: readonly number[]) =>
+        new Map(numbers.map((n) => [n, n === last.number ? [ISSUE] : []])),
+    });
+    const result = await runFreshGithubPiPrAdmission(args as never);
+    expect(result.admitted).toBe(false);
+    if (!result.admitted) {
+      expect(result.prNumber).toBe(last.number);
+      expect(result.headSha).toBe(last.head.sha);
+    }
+  });
+
+  test("per-PR forge fallback carries no cap below the scanned list bound", async () => {
+    let calls = 0;
+    const absent = gateArgs(manyUnrelated(60), {
+      listClosingIssues: async () => {
+        calls++;
+        return [];
+      },
+    });
+    expect((await runFreshGithubPiPrAdmission(absent.args as never)).admitted).toBe(true);
+    expect(calls).toBe(60);
+
+    calls = 0;
+    const pulls = manyUnrelated(60);
+    const last = pulls[59]!;
+    const matched = gateArgs(pulls, {
+      listClosingIssues: async (_o: string, _r: string, n: number) => {
+        calls++;
+        return n === last.number ? [ISSUE] : [];
+      },
+    });
+    const result = await runFreshGithubPiPrAdmission(matched.args as never);
+    expect(result.admitted).toBe(false);
+    if (!result.admitted) expect(result.prNumber).toBe(last.number);
+    expect(calls).toBe(60);
+  });
+
   test("complete empty and unrelated reads admit ordinary implementation", async () => {
     expect((await runFreshGithubPiPrAdmission(gateArgs([]).args as never)).admitted).toBe(true);
     const unrelated = gateArgs([
@@ -376,6 +458,26 @@ describe("fresh GitHub Pi PR admission unknown decisions", () => {
       },
     });
     await expect(runFreshGithubPiPrAdmission(args as never)).rejects.toThrowError(PiFreshPrLookupError);
+  });
+
+  test("batched forge closing failure, missing entry, or non-map result is unknown", async () => {
+    const failed = gateArgs(manyUnrelated(3), {
+      listClosingIssuesForPulls: async () => {
+        throw new Error("GraphQL unavailable");
+      },
+    });
+    await expect(runFreshGithubPiPrAdmission(failed.args as never)).rejects.toThrowError(PiFreshPrLookupError);
+
+    const missing = gateArgs(manyUnrelated(3), {
+      listClosingIssuesForPulls: async (_o: string, _r: string, numbers: readonly number[]) =>
+        new Map(numbers.slice(1).map((n) => [n, [] as readonly number[]])),
+    });
+    await expect(runFreshGithubPiPrAdmission(missing.args as never)).rejects.toThrowError(PiFreshPrLookupError);
+
+    const notMap = gateArgs(manyUnrelated(3), {
+      listClosingIssuesForPulls: async () => ({ error: "not a map" }) as never,
+    });
+    await expect(runFreshGithubPiPrAdmission(notMap.args as never)).rejects.toThrowError(PiFreshPrLookupError);
   });
 
   test("returned non-array results are unknown, not admissions", async () => {
@@ -532,7 +634,7 @@ describe("fresh admission marker reset and strict branch-prefix read", () => {
     leased: { id: number };
     marker: string;
     listCalls: () => number;
-    admit: (leasedBy?: string) => Promise<{ admitted: boolean }>;
+    admit: (leasedBy?: string, extra?: Record<string, unknown>) => Promise<{ admitted: boolean }>;
   }> {
     const store = new MemoryReviewJobStore();
     const job = makeIssueJob({
@@ -568,7 +670,7 @@ describe("fresh admission marker reset and strict branch-prefix read", () => {
       leased,
       marker: decision.marker,
       listCalls: () => listCalls,
-      admit: (leasedBy = "worker-2") =>
+      admit: (leasedBy = "worker-2", extra: Record<string, unknown> = {}) =>
         admitFreshGithubPiIssueJob({
           api,
           store,
@@ -581,6 +683,7 @@ describe("fresh admission marker reset and strict branch-prefix read", () => {
           strictMergeOnly: false,
           botUsername: BOT,
           nowMs: () => t0 + decision.backoffMs + 1,
+          ...extra,
         } as never),
     };
   }
@@ -612,13 +715,15 @@ describe("fresh admission marker reset and strict branch-prefix read", () => {
       body: "unrelated work",
       head: { ref: `custom/issue-${ISSUE}-x`, sha: LIVE_SHA, repo: { full_name: `${OWNER}/${REPO}` } },
     });
+    // Owner repos answer a clean 404 so the owner gate passes and only
+    // the repository file read is transiently unreadable.
     const fixture = await admitFixture([customBranchPr], {
       getRepo: async (_o: string, r: string) => {
-        if (r === "jumi-config") throw NOT_FOUND_OWNER;
+        if (r === "jumi-config" || r === ".jumi") throw NOT_FOUND_OWNER;
         return { default_branch: "main" };
       },
       getRepoFile: async (_o: string, r: string) => {
-        if (r === "jumi-config") throw new Error("must not read owner file");
+        if (r === "jumi-config" || r === ".jumi") return { found: false };
         throw new Error("GitHub API GET https://example.invalid/repos/kirmanak/demo/contents/.jumi.yml → 500: boom");
       },
     });
@@ -628,13 +733,14 @@ describe("fresh admission marker reset and strict branch-prefix read", () => {
   });
 
   test("an invalid settings file leaves the branch prefix unknown", async () => {
+    // Same clean-owner discipline: the invalid file is the repository's.
     const fixture = await admitFixture([pull()], {
       getRepo: async (_o: string, r: string) => {
-        if (r === "jumi-config") throw NOT_FOUND_OWNER;
+        if (r === "jumi-config" || r === ".jumi") throw NOT_FOUND_OWNER;
         return { default_branch: "main" };
       },
       getRepoFile: async (_o: string, r: string) =>
-        r === "jumi-config" ? { found: false } : { found: true, content: "bogus_key: 1\n" },
+        r === "jumi-config" || r === ".jumi" ? { found: false } : { found: true, content: "bogus_key: 1\n" },
     });
     await expect(fixture.admit()).rejects.toThrowError(PiFreshPrLookupError);
     expect(fixture.listCalls()).toBe(0);
@@ -663,6 +769,75 @@ describe("fresh admission marker reset and strict branch-prefix read", () => {
     const result = await fixture.admit();
     expect(result.admitted).toBe(false);
     expect(fixture.listCalls()).toBe(1);
+  });
+
+  test("invalid owner file admits to the owner gate before any PR read, even with a matching PR open", async () => {
+    const fixture = await admitFixture([pull()], {
+      getRepo: async (_o: string, r: string) => {
+        if (r === ".jumi") throw NOT_FOUND_OWNER;
+        return { default_branch: "main" };
+      },
+      getRepoFile: async (_o: string, r: string) =>
+        r === "jumi-config" ? { found: true, content: "bogus_key: 1\n" } : { found: false },
+    });
+    expect((await fixture.admit()).admitted).toBe(true);
+    expect(fixture.listCalls()).toBe(0);
+  });
+
+  test("unreadable owner file admits to the owner gate instead of the lookup ladder", async () => {
+    const fixture = await admitFixture([pull()], {
+      getRepo: async (_o: string, r: string) => {
+        if (r === ".jumi") throw NOT_FOUND_OWNER;
+        if (r === "jumi-config")
+          throw new Error("GitHub API GET https://example.invalid/repos/kirmanak/jumi-config → 500: boom");
+        return { default_branch: "main" };
+      },
+      getRepoFile: async () => ({ found: false }),
+    });
+    expect((await fixture.admit()).admitted).toBe(true);
+    expect(fixture.listCalls()).toBe(0);
+  });
+
+  test("missing required owner admits to the owner gate before the PR scan", async () => {
+    const fixture = await admitFixture([pull()]);
+    expect((await fixture.admit("worker-2", { configRequiredOwners: [OWNER] })).admitted).toBe(true);
+    expect(fixture.listCalls()).toBe(0);
+  });
+
+  test("invalid .jumi owner file preempts a matching PR even when the repository file is valid", async () => {
+    const fixture = await admitFixture([pull()], {
+      getRepoFile: async (_o: string, r: string) => {
+        if (r === ".jumi") return { found: true, content: "bogus_key: 1\n" };
+        if (r === "jumi-config") return { found: false };
+        return { found: true, content: "branch_prefix: custom\n" };
+      },
+    });
+    expect((await fixture.admit()).admitted).toBe(true);
+    expect(fixture.listCalls()).toBe(0);
+  });
+
+  test("owner-named invalid settings stand aside when the probe passes on the .jumi winner", async () => {
+    const fixture = await admitFixture([pull()], {
+      getRepoFile: async (_o: string, r: string) => {
+        if (r === ".jumi") return { found: true, content: "automerge: true\n" };
+        if (r === "jumi-config") return { found: true, content: "bogus_key: 1\n" };
+        return { found: false };
+      },
+    });
+    expect((await fixture.admit()).admitted).toBe(true);
+    expect(fixture.listCalls()).toBe(0);
+  });
+
+  test("owner-file read error in the settings snapshot stands aside instead of passing through", async () => {
+    const fixture = await admitFixture([pull()], {
+      getRepoFile: async (_o: string, r: string) => {
+        if (r === ".jumi") return { found: true, content: "automerge: true\n" };
+        if (r === "jumi-config") throw new Error("GitHub API GET https://example.invalid/owner → 500: boom");
+        return { found: false };
+      },
+    });
+    expect((await fixture.admit()).admitted).toBe(true);
+    expect(fixture.listCalls()).toBe(0);
   });
 });
 
@@ -783,6 +958,56 @@ describe("fresh GitHub Pi admission at the leased worker boundary", () => {
       expect(latch.followup).toEqual({ round: 3, prNumber: 1397 });
       expect((await store.sits.get(OWNER, REPO, ISSUE))?.reason).toBe("waiting-maintainer");
     });
+  });
+
+  test("invalid owner file settles the owner-gate skip at the tick boundary, before the PR scan", async () => {
+    await tickFixture(
+      async ({ store, api, counters, tick }) => {
+        expect(await tick("worker-1")).toBe("processed");
+        const row = await store.get(1);
+        expect(row?.state).toBe("skipped");
+        expect(row?.resultReason).toContain(`${OWNER}/.jumi/.jumi.yml is invalid`);
+        expect(row?.resultReason ?? "").not.toContain("already works on");
+        expect(counters).toEqual({ checkout: 0, session: 0 });
+        expect(api.callsTo("listOpenPulls")).toHaveLength(0);
+        expect(api.callsTo("createPullRequest")).toHaveLength(0);
+        const notes = api.callsTo("createIssueComment").map((call) => String(call.args[3] ?? ""));
+        expect(notes.some((note) => note.includes(`${OWNER}/.jumi/.jumi.yml is invalid`))).toBe(true);
+      },
+      {
+        // The invalid file sits in `<owner>/.jumi`, which the tick's
+        // repo-mode snapshot does not read (it passes `full`), while the
+        // owner gate reads it first and denies. A valid repository file
+        // also keeps the mode gate out of the way.
+        getRepoFile: async (_o: string, r: string) => {
+          if (r === ".jumi") return { found: true, content: "bogus_key: 1\n" };
+          if (r === "jumi-config") return { found: false };
+          return { found: true, content: "branch_prefix: custom\n" };
+        },
+      }
+    );
+  });
+
+  test("unreadable owner file settles the owner-gate skip at the tick boundary", async () => {
+    await tickFixture(
+      async ({ store, api, counters, tick }) => {
+        expect(await tick("worker-1")).toBe("processed");
+        const row = await store.get(1);
+        expect(row?.state).toBe("skipped");
+        expect(row?.resultReason).toContain(`${OWNER}/.jumi/.jumi.yml could not be read`);
+        expect(row?.resultReason ?? "").not.toContain("already works on");
+        expect(row?.resultReason ?? "").not.toContain("failed to look up open PRs");
+        expect(counters).toEqual({ checkout: 0, session: 0 });
+        expect(api.callsTo("listOpenPulls")).toHaveLength(0);
+      },
+      {
+        // Blank `<owner>/.jumi` file: the gate's winner reads as
+        // unreadable, while the tick snapshots that only read
+        // `jumi-config` pass `full`, so the owner gate denies.
+        getRepoFile: async (_o: string, r: string) =>
+          r === ".jumi" ? { found: true, content: " \n" } : { found: false },
+      }
+    );
   });
 
   test("replay after interrupted settlement re-reads and lands one effective skip", async () => {

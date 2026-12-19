@@ -1150,6 +1150,12 @@ export async function processWorkerTick(
       isPi,
       strictMergeOnly,
       botUsername: effectiveConfig.botUsername,
+      // The Pi owner gate keeps priority over fresh admission: thread the
+      // same required-owners/gate context `runPiWorkerJob` receives so a
+      // denied owner file settles there instead of as a lookup failure
+      // or a matching-PR skip here.
+      configRequiredOwners: effectiveConfig.configRequiredOwners,
+      ownerGate: ownerPolicyField(effectiveConfig),
       giteaToken: effectiveConfig.giteaToken,
       abortSignal: abort.signal,
       nowMs: () => extras.now?.() ?? Date.now(),

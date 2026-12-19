@@ -40,6 +40,21 @@
  * target, or the durable #1395 first-PR publication record in a
  * post-push phase when the store exposes one) keeps priority: fresh
  * admission stands aside and the existing recovery owns the outcome.
+ *
+ * The Pi owner gate keeps its pre-check priority over all of this: the
+ * worker-tick entry supplies an owner-denial probe that runs before
+ * any other check, and a denial admits so `runPiWorkerJob`'s existing
+ * gate settles the skip with its single denial note naming the owner
+ * file. Owner-file failures surfacing through the branch-prefix
+ * settings read (an owner-named invalid load, or a tagged owner-file
+ * unreadable throw) likewise stand aside to that same gate instead of
+ * entering the lookup ladder; only the repository file's own
+ * unreadable/invalid states stay unknown here. Forge closing lookups
+ * for the many PRs the local rules cannot decide are batched when the
+ * forge offers it (one bounded request per chunk) and otherwise fall
+ * back to per-PR calls bounded by the same scanned-list bound — a
+ * per-PR cap below the list size would fail every fresh run in a
+ * repository with more unrelated open PRs than the cap.
  */
 
 import { sanitizeDependencyReadReason } from "./dependency_read_errors.ts";
@@ -51,6 +66,7 @@ import {
 } from "./gitea_issues.ts";
 import { isGithubRateLimitError, isGithubRateLimitWaitError } from "./github_rate_limit.ts";
 import { publishFailureWithRecovery, requeueInfraAfterFailure } from "./infra_reconcile.ts";
+import { type OwnerDenialGate, type OwnerRequiredOwners, resolveOwnerWorkerDenial } from "./owner_denial.ts";
 import {
   BoundedPiRetryError,
   boundedPiRetryConfig,
@@ -77,8 +93,20 @@ const PI_FRESH_PR_LOOKUP_LADDER = boundedPiRetryConfig(PI_FRESH_PR_LOOKUP_PREFIX
 export const PI_FRESH_PR_LOOKUP_MAX_ATTEMPTS = PI_FRESH_PR_LOOKUP_LADDER.maxAttempts;
 
 const MAX_PULLS_SCANNED = 1_000;
-const MAX_FORGE_CLOSING_LOOKUPS = 50;
 const LOOKUP_DETAIL_MAX_CHARS = 500;
+
+/**
+ * Internal stand-aside signal: the branch-prefix settings read failed
+ * on the owner file, so the Pi owner gate downstream must settle this
+ * wake (its denial note names the owner file) instead of the lookup
+ * ladder. Never escapes `runFreshGithubPiPrAdmission`.
+ */
+class FreshAdmissionStandAsideError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "FreshAdmissionStandAsideError";
+  }
+}
 
 function isPiFreshPrLookupMarker(error: string | null | undefined): boolean {
   return isBoundedRetryMarker(error, PI_FRESH_PR_LOOKUP_PREFIX);
@@ -117,6 +145,11 @@ export type FreshPiPrAdmission =
 
 type FreshPiPrAdmissionApi = Pick<IssueApi, "listOpenPulls"> & {
   listClosingIssues?: (owner: string, repo: string, index: number) => Promise<number[]>;
+  listClosingIssuesForPulls?: (
+    owner: string,
+    repo: string,
+    numbers: readonly number[]
+  ) => Promise<Map<number, readonly number[]>>;
 };
 
 /**
@@ -146,6 +179,12 @@ export interface FreshPiPrAdmissionArgs {
   publishSecrets?: readonly (string | undefined)[];
   /** True when the row already carries a persisted result (recovery owns it). */
   hasPersistedResult?: boolean;
+  /**
+   * Owner-denial probe (the Pi owner gate's default-branch state). Runs
+   * before every other check; a denial admits so the gate downstream
+   * settles the skip and its note. Absent on direct unit calls.
+   */
+  ownerDenial?: () => Promise<string | undefined>;
   /** Provenance intent reader for this job, when a store is available. */
   provenanceIntent?: () => Promise<IntentRecord | undefined>;
   /**
@@ -213,6 +252,16 @@ function liveHeadSha(pr: Pull): string | undefined {
   return typeof sha === "string" && sha.trim() ? sha.trim() : undefined;
 }
 
+/** One open PR from the scan: local verdict first, forge closing second. */
+interface FreshScanEntry {
+  index: number;
+  prNumber?: number;
+  headSha?: string;
+  localMatched: boolean;
+  needsForgeClosing: boolean;
+  forgeMatched: boolean;
+}
+
 function skipReasonFor(owner: string, repo: string, issueNumber: number, prNumber: number, headSha: string): string {
   const head = headSha.slice(0, 64);
   return `open PR #${prNumber} already works on ${owner}/${repo}#${issueNumber} (head ${head})`;
@@ -235,6 +284,10 @@ export async function admitFreshGithubPiIssueJob(opts: {
   isPi: boolean;
   strictMergeOnly: boolean;
   botUsername: string;
+  /** `JUMI_CONFIG_REQUIRED_OWNERS` for the owner-gate probe (see `runPiWorkerJob` config). */
+  configRequiredOwners?: OwnerRequiredOwners;
+  /** Owner-gate context for the probe (mirrors the Pi worker config gate). */
+  ownerGate?: OwnerDenialGate;
   giteaToken?: string;
   abortSignal?: AbortSignal;
   nowMs?: () => number;
@@ -272,6 +325,18 @@ export async function admitFreshGithubPiIssueJob(opts: {
     nowMs: opts.nowMs,
     publishSecrets: [opts.giteaToken],
     hasPersistedResult: hasPersistedResult(row),
+    // Owner gate first (see module doc): the probe mirrors
+    // `runPiWorkerJob`'s gate so an invalid/unreadable/missing-required
+    // owner file settles there, with its note, instead of here as a
+    // lookup failure or a matching-PR skip.
+    ownerDenial: () =>
+      resolveOwnerWorkerDenial(
+        api as never,
+        job.owner,
+        opts.logger ?? (() => undefined),
+        opts.configRequiredOwners,
+        opts.ownerGate
+      ),
     provenanceIntent: store.provenance ? () => store.provenance.getIntent(row.id) : undefined,
     firstPrPublication:
       firstPrPublications && typeof firstPrPublications.get === "function"
@@ -292,9 +357,26 @@ export async function admitFreshGithubPiIssueJob(opts: {
       const snapshot = await loadSettingsSnapshot(api as never, job.owner, job.repo, job.defaultBranch ?? "", {
         rethrowRateLimit: true,
       });
-      if (snapshot.state === "threw") throw snapshot.error;
+      if (snapshot.state === "threw") {
+        // An owner-file read error is the owner gate's state, not a PR
+        // lookup failure: stand aside so that gate settles it.
+        if (isOwnerFileUnreadableError(snapshot.error)) {
+          throw new FreshAdmissionStandAsideError(
+            `owner settings unreadable for ${job.owner}/${job.repo}: ${boundedDetail(snapshot.error)}`
+          );
+        }
+        throw snapshot.error;
+      }
       if (snapshot.state === "no-branch") return undefined;
       if (snapshot.load.state === "invalid") {
+        // An owner-named invalid load (owner file typo or merged
+        // collision) is likewise the owner gate's to settle; only a
+        // repository-file invalid leaves the prefix unknown here.
+        if (snapshot.load.error.includes('owner file ".jumi.yml"')) {
+          throw new FreshAdmissionStandAsideError(
+            `owner settings invalid for ${job.owner}/${job.repo}: ${snapshot.load.error}`
+          );
+        }
         throw new Error(
           `branch-prefix settings invalid for ${job.owner}/${job.repo}@${job.defaultBranch}: ${snapshot.load.error}`
         );
@@ -331,7 +413,9 @@ export async function admitFreshGithubPiIssueJob(opts: {
  * already works on the issue. Throws `PiFreshPrLookupError` for an
  * unknown decision with retry budget left; on exhaustion it saves the
  * lookup failure (when a saver is given) and throws that reason plainly.
- * Rate limits, aborts, and owner-file unreadable errors pass through.
+ * Rate limits and aborts pass through; an owner denial (supplied probe)
+ * or an owner-settings stand-aside from the branch-prefix read admits
+ * so the Pi owner gate downstream settles.
  */
 export async function runFreshGithubPiPrAdmission(args: FreshPiPrAdmissionArgs): Promise<FreshPiPrAdmission> {
   const { owner, repo, issueNumber, api } = args;
@@ -363,6 +447,21 @@ export async function runFreshGithubPiPrAdmission(args: FreshPiPrAdmissionArgs):
     if (isPassThroughError(err, args.abortSignal)) throw err;
     return unknown(boundedDetail(err));
   };
+
+  // Owner gate first: `runPiWorkerJob` checks it before anything else,
+  // so a denied owner file must settle there (skip + single note naming
+  // the file), never as a lookup-ladder failure from the settings read
+  // below and never preempted by a matching open PR's skip reason.
+  if (args.ownerDenial) {
+    let denied: string | undefined;
+    try {
+      denied = await args.ownerDenial();
+    } catch (err) {
+      return classify(err);
+    }
+    throwIfAborted();
+    if (denied) return { admitted: true };
+  }
 
   // Recorded-publication recovery (jumi#1395) keeps priority: a persisted
   // result or an intent that already recorded its PR target is owned by
@@ -403,6 +502,7 @@ export async function runFreshGithubPiPrAdmission(args: FreshPiPrAdmissionArgs):
     try {
       branchPrefix = (await args.loadBranchPrefix()) ?? branchPrefix;
     } catch (err) {
+      if (err instanceof FreshAdmissionStandAsideError) return { admitted: true };
       return classify(err);
     }
     throwIfAborted();
@@ -425,8 +525,17 @@ export async function runFreshGithubPiPrAdmission(args: FreshPiPrAdmissionArgs):
       : undefined;
   const targetRepo = `${owner}/${repo}`;
   let incompleteDetail: string | undefined;
-  let forgeClosingLookups = 0;
+  const entries: FreshScanEntry[] = [];
+  const hasForgeClosing =
+    typeof api.listClosingIssuesForPulls === "function" || typeof api.listClosingIssues === "function";
 
+  // Local pass: working-issue and visible closing-text verdicts need no
+  // forge round-trip. PRs those rules cannot positively decide are
+  // collected for the forge closing pass below instead of being decided
+  // inline, so the closing lookups can batch. The candidate set is
+  // bounded by the same `MAX_PULLS_SCANNED` list bound as the scan, so a
+  // repository with more unrelated open PRs than any per-PR cap still
+  // gets a complete answer.
   for (const [index, pr] of pulls.entries()) {
     if (index >= MAX_PULLS_SCANNED) {
       incompleteDetail ??= `open PR list truncated at ${MAX_PULLS_SCANNED} entries`;
@@ -456,75 +565,115 @@ export async function runFreshGithubPiPrAdmission(args: FreshPiPrAdmissionArgs):
       typeof pr.head?.ref === "string" &&
       typeof pr.head?.repo?.full_name === "string";
 
-    let matched = false;
+    let localMatched = false;
     if (canJudgeWorking && isInScopeJumiPR(pr, owner, repo, args.botUsername, branchPrefix)) {
-      matched = extractWorkingIssueNumber(pr, branchPrefix) === issueNumber;
+      localMatched = extractWorkingIssueNumber(pr, branchPrefix) === issueNumber;
     }
-    if (!matched && prNumber !== undefined && headSha !== undefined && titleOk && bodyOk) {
-      matched = pullRequestClosesIssue(pr, issueNumber);
+    if (!localMatched && prNumber !== undefined && headSha !== undefined && titleOk && bodyOk) {
+      localMatched = pullRequestClosesIssue(pr, issueNumber);
     }
-    // Forge closing lookup, reserved for PRs the branch/text rules cannot
-    // positively decide and that could still close from commit text:
+    // Forge closing lookup candidates: PRs the rules above cannot
+    // positively decide and that could still close from commit text —
     // forks, drafts/WIP, the wake's hinted PR, and same-repository
-    // non-Jumi PRs (a maintainer's feature-branch PR can close from commit
-    // text the visible parser cannot see). Eligible Jumi PRs are decided
-    // by the working-issue rules above.
-    if (!matched && prNumber !== undefined && headSha !== undefined && typeof api.listClosingIssues === "function") {
+    // non-Jumi PRs (a maintainer's feature-branch PR can close from
+    // commit text the visible parser cannot see). Eligible Jumi PRs are
+    // decided by the working-issue rules above.
+    let needsForgeClosing = false;
+    if (!localMatched && prNumber !== undefined && headSha !== undefined && hasForgeClosing) {
       const forkOrMissingRepo = pr.head?.repo == null || !sameRepo;
       const draftOrWip = pr.draft === true || (titleOk && pr.title.trim().toLowerCase().startsWith("wip:"));
       const nonJumiIdentity = !isJumiPrIdentity(pr, args.botUsername, branchPrefix);
-      if (forkOrMissingRepo || draftOrWip || hintPrNumber === prNumber || nonJumiIdentity) {
-        if (forgeClosingLookups >= MAX_FORGE_CLOSING_LOOKUPS) {
-          incompleteDetail ??= "forge closing lookup bound exceeded";
-        } else {
-          forgeClosingLookups++;
-          let closing: number[];
-          try {
-            closing = await api.listClosingIssues(owner, repo, prNumber);
-          } catch (err) {
-            if (isPassThroughError(err, args.abortSignal)) throw err;
-            incompleteDetail ??= `forge closing lookup failed for PR #${prNumber}: ${boundedDetail(err)}`;
-            closing = [];
-          }
-          throwIfAborted();
+      needsForgeClosing = forkOrMissingRepo || draftOrWip || hintPrNumber === prNumber || nonJumiIdentity;
+    }
+    entries.push({ index, prNumber, headSha, localMatched, needsForgeClosing, forgeMatched: false });
+
+    // No local match from this PR: it is a conclusive negative only when
+    // every field a decision path needed was present. Fields that only
+    // the same-repository working-PR path reads (merged, head ref,
+    // author login) do not block a fork/draft negative decided by
+    // visible text and the forge closing relationship.
+    if (!localMatched) {
+      const missing: string[] = [];
+      if (prNumber === undefined) missing.push("number");
+      if (headSha === undefined) missing.push("head.sha");
+      if (!titleOk) missing.push("title");
+      if (!bodyOk) missing.push("body");
+      if (pr.head?.repo === undefined) missing.push("head.repo");
+      else if (pr.head.repo !== null && typeof pr.head.repo.full_name !== "string") missing.push("head.repo.full_name");
+      if (sameRepo) {
+        if (typeof pr.merged !== "boolean") missing.push("merged");
+        if (typeof pr.head?.ref !== "string") missing.push("head.ref");
+        if (typeof pr.user?.login !== "string") missing.push("user.login");
+      }
+      if (missing.length > 0) {
+        const label = prNumber !== undefined ? `PR #${prNumber}` : "an open PR";
+        incompleteDetail ??= `${label} missing decisive field(s): ${missing.join(", ")}`;
+      }
+    }
+  }
+
+  // Forge closing pass over every candidate, batched when the forge
+  // offers it and per-PR otherwise. A positive match anywhere wins over
+  // an earlier incomplete note, exactly as the inline scan behaved.
+  const forgeCandidates = entries.filter((entry) => entry.needsForgeClosing);
+  if (forgeCandidates.length > 0 && typeof api.listClosingIssuesForPulls === "function") {
+    const numbers = [...new Set(forgeCandidates.map((entry) => entry.prNumber as number))];
+    let byNumber: Map<number, readonly number[]> | undefined;
+    try {
+      byNumber = await api.listClosingIssuesForPulls(owner, repo, numbers);
+    } catch (err) {
+      if (isPassThroughError(err, args.abortSignal)) throw err;
+      incompleteDetail ??= `forge closing lookup failed for ${numbers.length} PR(s): ${boundedDetail(err)}`;
+    }
+    throwIfAborted();
+    if (byNumber) {
+      const get = (byNumber as Map<number, readonly number[]>).get;
+      if (typeof get !== "function") {
+        incompleteDetail ??= "forge closing lookup returned no list";
+      } else {
+        for (const entry of forgeCandidates) {
+          const closing = get.call(byNumber, entry.prNumber as number);
           if (!Array.isArray(closing)) {
-            incompleteDetail ??= `forge closing lookup returned no list for PR #${prNumber}`;
-          } else {
-            matched = closing.some((value) => Number(value) === issueNumber);
+            incompleteDetail ??= `forge closing lookup missing PR #${entry.prNumber}`;
+          } else if (closing.some((value) => Number(value) === issueNumber)) {
+            entry.forgeMatched = true;
           }
         }
       }
     }
-    if (matched && prNumber !== undefined && headSha !== undefined) {
-      return {
-        admitted: false,
-        reason: skipReasonFor(owner, repo, issueNumber, prNumber, headSha),
-        prNumber,
-        headSha,
-      };
+  } else if (forgeCandidates.length > 0 && typeof api.listClosingIssues === "function") {
+    // Per-PR fallback (forges without the batched form): list order, and
+    // stop at the first forge match or once past the earliest local
+    // match, mirroring the inline scan's call pattern.
+    const earliestLocal = entries.find((entry) => entry.localMatched)?.index;
+    for (const entry of forgeCandidates) {
+      if (earliestLocal !== undefined && entry.index > earliestLocal) break;
+      let closing: number[];
+      try {
+        closing = await api.listClosingIssues(owner, repo, entry.prNumber as number);
+      } catch (err) {
+        if (isPassThroughError(err, args.abortSignal)) throw err;
+        incompleteDetail ??= `forge closing lookup failed for PR #${entry.prNumber}: ${boundedDetail(err)}`;
+        closing = [];
+      }
+      throwIfAborted();
+      if (!Array.isArray(closing)) {
+        incompleteDetail ??= `forge closing lookup returned no list for PR #${entry.prNumber}`;
+      } else if (closing.some((value) => Number(value) === issueNumber)) {
+        entry.forgeMatched = true;
+        break;
+      }
     }
+  }
 
-    // No match from this PR: it is a conclusive negative only when every
-    // field a decision path needed was present. Fields that only the
-    // same-repository working-PR path reads (merged, head ref, author
-    // login) do not block a fork/draft negative decided by visible text
-    // and the forge closing relationship.
-    const missing: string[] = [];
-    if (prNumber === undefined) missing.push("number");
-    if (headSha === undefined) missing.push("head.sha");
-    if (!titleOk) missing.push("title");
-    if (!bodyOk) missing.push("body");
-    if (pr.head?.repo === undefined) missing.push("head.repo");
-    else if (pr.head.repo !== null && typeof pr.head.repo.full_name !== "string") missing.push("head.repo.full_name");
-    if (sameRepo) {
-      if (typeof pr.merged !== "boolean") missing.push("merged");
-      if (typeof pr.head?.ref !== "string") missing.push("head.ref");
-      if (typeof pr.user?.login !== "string") missing.push("user.login");
-    }
-    if (missing.length > 0) {
-      const label = prNumber !== undefined ? `PR #${prNumber}` : "an open PR";
-      incompleteDetail ??= `${label} missing decisive field(s): ${missing.join(", ")}`;
-    }
+  const matchedEntry = entries.find((entry) => entry.localMatched || entry.forgeMatched);
+  if (matchedEntry && matchedEntry.prNumber !== undefined && matchedEntry.headSha !== undefined) {
+    return {
+      admitted: false,
+      reason: skipReasonFor(owner, repo, issueNumber, matchedEntry.prNumber, matchedEntry.headSha),
+      prNumber: matchedEntry.prNumber,
+      headSha: matchedEntry.headSha,
+    };
   }
 
   if (incompleteDetail) return unknown(incompleteDetail);

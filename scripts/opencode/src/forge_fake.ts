@@ -316,6 +316,11 @@ export function makeForgeApi(overrides: Partial<Forge> = {}): ForgeFake<Forge> {
       record("listClosingIssues", args);
       return [];
     },
+    listClosingIssuesForPulls: async (...args) => {
+      record("listClosingIssuesForPulls", args);
+      const numbers = (args[2] as readonly number[] | undefined) ?? [];
+      return new Map(numbers.map((number) => [number, [] as readonly number[]]));
+    },
     listIssueAttachments: async (...args) => {
       record("listIssueAttachments", args);
       const out: AttachmentMeta[] = [];
