@@ -23,6 +23,16 @@
  * claimant or a request started in an earlier pool generation cannot clear,
  * extend, or advance the current hold. Jobs never migrate the schema; the
  * router's additive `migrate()` creates and extends the table.
+ *
+ * Rollout compatibility: `held_until` stays NOT NULL and meaningful to
+ * pre-#1413 job pods that can run for hours after a rollout. A cleared
+ * pool keeps its expired `held_until` in the past and sets
+ * `hold_cleared_at` (a later old-image `recordHold` that moves
+ * `held_until` past that instant supersedes the clear), and a live
+ * recovery claim mirrors its deadline into `held_until` while the expired
+ * deadline is kept in `pre_recovery_held_until` and restored on release,
+ * so old readers skip a claimed pool and old writers refresh a real hold
+ * after a clear instead of writing into a NULL.
  */
 
 import { EngineFailedError } from "./engine.ts";
@@ -32,7 +42,7 @@ import { RUNNER_CREDIT_COOLDOWN_DEFAULT_MS } from "./runner_cooldown.ts";
 export const PI_POOL_HOLDS_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS pi_pool_holds (
   pool_id TEXT PRIMARY KEY,
-  held_until TIMESTAMPTZ,
+  held_until TIMESTAMPTZ NOT NULL,
   first_rejected_at TIMESTAMPTZ NOT NULL,
   failed_recoveries INTEGER NOT NULL DEFAULT 0,
   generation BIGINT NOT NULL DEFAULT 0,
@@ -40,6 +50,8 @@ CREATE TABLE IF NOT EXISTS pi_pool_holds (
   recovery_claim_until TIMESTAMPTZ,
   recovery_claimed_at TIMESTAMPTZ,
   recovery_claim_owner TEXT,
+  hold_cleared_at TIMESTAMPTZ,
+  pre_recovery_held_until TIMESTAMPTZ,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 ALTER TABLE pi_pool_holds ADD COLUMN IF NOT EXISTS failed_recoveries INTEGER NOT NULL DEFAULT 0;
@@ -48,7 +60,15 @@ ALTER TABLE pi_pool_holds ADD COLUMN IF NOT EXISTS recovery_claim_id TEXT;
 ALTER TABLE pi_pool_holds ADD COLUMN IF NOT EXISTS recovery_claim_until TIMESTAMPTZ;
 ALTER TABLE pi_pool_holds ADD COLUMN IF NOT EXISTS recovery_claimed_at TIMESTAMPTZ;
 ALTER TABLE pi_pool_holds ADD COLUMN IF NOT EXISTS recovery_claim_owner TEXT;
-ALTER TABLE pi_pool_holds ALTER COLUMN held_until DROP NOT NULL;
+ALTER TABLE pi_pool_holds ADD COLUMN IF NOT EXISTS hold_cleared_at TIMESTAMPTZ;
+ALTER TABLE pi_pool_holds ADD COLUMN IF NOT EXISTS pre_recovery_held_until TIMESTAMPTZ;
+UPDATE pi_pool_holds
+SET held_until = COALESCE(first_rejected_at, updated_at, NOW()),
+    hold_cleared_at = COALESCE(hold_cleared_at, updated_at, NOW())
+WHERE held_until IS NULL;
+UPDATE pi_pool_holds SET pre_recovery_held_until = held_until
+WHERE pre_recovery_held_until IS NULL AND recovery_claim_id IS NOT NULL;
+ALTER TABLE pi_pool_holds ALTER COLUMN held_until SET NOT NULL;
 `;
 
 /** Legacy fixed credit cooldown default, reused as the initial pool hold duration. */
@@ -94,8 +114,16 @@ export interface PiPoolHoldRecord {
 /** Full durable pool state, including an expired hold awaiting recovery. */
 export interface PiPoolHoldState {
   pool: string;
-  /** Active or expired hold deadline; null when no hold is in force. */
+  /**
+   * Authoritative active or expired hold deadline; null when the pool was
+   * confirmed recovered (`cleared`). While a recovery claim is live this
+   * stays the expired deadline the claim was taken from; the Postgres
+   * `held_until` column instead mirrors the claim deadline for old-image
+   * readers (see the schema note above).
+   */
   heldUntilMs: number | null;
+  /** True only for a confirmed-recovered pool with no hold in force. */
+  cleared?: boolean;
   firstRejectedAtMs: number;
   failedRecoveries: number;
   generation: number;

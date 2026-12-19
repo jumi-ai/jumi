@@ -34,6 +34,60 @@ describePg("pi pool holds against real postgres", () => {
     return Array.isArray(result) ? (result as T[]) : [];
   }
 
+  function numMs(value: unknown): number | null {
+    return value == null ? null : Number(value);
+  }
+
+  async function rawHold(pool: string) {
+    const rows = asRows<{
+      held_ms: unknown;
+      cleared_ms: unknown;
+      pre_ms: unknown;
+      recovery_claim_id: unknown;
+    }>(
+      await sql.unsafe(
+        `SELECT round(EXTRACT(EPOCH FROM held_until) * 1000)::bigint AS held_ms,
+                round(EXTRACT(EPOCH FROM hold_cleared_at) * 1000)::bigint AS cleared_ms,
+                round(EXTRACT(EPOCH FROM pre_recovery_held_until) * 1000)::bigint AS pre_ms,
+                recovery_claim_id
+         FROM pi_pool_holds WHERE pool_id = $1`,
+        [pool]
+      )
+    );
+    return rows[0];
+  }
+
+  // The pre-#1413 `recordHold` write, verbatim: old job pods still running
+  // during a rolling rollout issue exactly this SQL against the table the
+  // new code migrates.
+  async function oldImageRecordHold(pool: string, nowMs: number, holdMs: number): Promise<number> {
+    const nowIso = new Date(nowMs).toISOString();
+    const untilIso = new Date(nowMs + holdMs).toISOString();
+    const rows = asRows<{ pool_id: unknown; held_until: unknown }>(
+      await sql.unsafe(
+        `INSERT INTO pi_pool_holds (pool_id, held_until, first_rejected_at, updated_at)
+         VALUES ($1, $2::timestamptz, $3::timestamptz, $3::timestamptz)
+         ON CONFLICT (pool_id) DO UPDATE
+         SET held_until = CASE
+               WHEN pi_pool_holds.held_until <= $3::timestamptz THEN EXCLUDED.held_until
+               ELSE pi_pool_holds.held_until
+             END,
+             first_rejected_at = CASE
+               WHEN pi_pool_holds.held_until <= $3::timestamptz THEN EXCLUDED.first_rejected_at
+               ELSE pi_pool_holds.first_rejected_at
+             END,
+             updated_at = CASE
+               WHEN pi_pool_holds.held_until <= $3::timestamptz THEN EXCLUDED.updated_at
+               ELSE pi_pool_holds.updated_at
+             END
+         RETURNING pool_id, held_until`,
+        [pool, untilIso, nowIso]
+      )
+    );
+    const held = rows[0]?.held_until;
+    return held instanceof Date ? held.getTime() : Date.parse(String(held));
+  }
+
   beforeEach(async () => {
     if (!pgDatabaseUrl) return;
     await sql.unsafe(
@@ -178,6 +232,99 @@ describePg("pi pool holds against real postgres", () => {
     const reopened = await holds.recordInitialHold("pool-a", expiry + 2_000, cleared!.generation);
     expect(reopened?.untilMs).toBe(expiry + 2_000 + PI_CREDIT_POOL_HOLD_DEFAULT_MS);
     expect(reopened?.failedRecoveries).toBe(0);
+  });
+
+  test("stored held_until stays meaningful to old-image pods across claims, release, and clear", async () => {
+    const t0 = Date.UTC(2026, 6, 1);
+    const holds = store.piPoolHolds;
+    const initial = await holds.recordInitialHold("pool-a", t0, 0);
+    const expiry = initial!.untilMs;
+
+    const claim = await holds.claimRecovery("pool-a", {
+      token: "claim-a",
+      nowMs: expiry,
+      untilMs: expiry + 60_000,
+    });
+    expect(claim.claimed).toBe(true);
+    // While the claim is live the stored column mirrors its deadline (the
+    // authoritative expired deadline is kept aside), so old readers that
+    // only filter on `held_until > now` skip the pool.
+    let raw = await rawHold("pool-a");
+    expect(numMs(raw?.held_ms)).toBe(expiry + 60_000);
+    expect(numMs(raw?.pre_ms)).toBe(expiry);
+    expect(String(raw?.recovery_claim_id)).toBe("claim-a");
+    // An old-image recordHold during the claim cannot overwrite it.
+    expect(await oldImageRecordHold("pool-a", expiry + 1_000, PI_CREDIT_POOL_HOLD_DEFAULT_MS)).toBe(expiry + 60_000);
+    raw = await rawHold("pool-a");
+    expect(String(raw?.recovery_claim_id)).toBe("claim-a");
+    // Heartbeat moves the mirrored deadline too.
+    expect(await holds.heartbeatRecovery("pool-a", "claim-a", expiry + 1_000, expiry + 120_000)).toBe(true);
+    expect(numMs((await rawHold("pool-a"))?.held_ms)).toBe(expiry + 120_000);
+
+    // Ambiguous release restores the expired deadline in the stored column.
+    expect(await holds.releaseRecovery("pool-a", "claim-a")).toBe(true);
+    raw = await rawHold("pool-a");
+    expect(numMs(raw?.held_ms)).toBe(expiry);
+    expect(numMs(raw?.pre_ms)).toBeNull();
+    expect(raw?.recovery_claim_id).toBeNull();
+    expect((await holds.getPoolState("pool-a"))?.heldUntilMs).toBe(expiry);
+
+    const reclaim = await holds.claimRecovery("pool-a", {
+      token: "claim-b",
+      nowMs: expiry + 2_000,
+      untilMs: expiry + 62_000,
+    });
+    expect(reclaim.claimed).toBe(true);
+    const cleared = await holds.settleRecoverySuccess("pool-a", "claim-b", reclaim.state!.generation, expiry + 2_000);
+    expect(cleared?.heldUntilMs).toBeNull();
+    expect(cleared?.cleared).toBe(true);
+    // A cleared pool keeps a real (past) stored deadline plus the clear
+    // marker instead of NULL, so the old recordHold CASE can refresh it.
+    raw = await rawHold("pool-a");
+    expect(numMs(raw?.held_ms)).toBe(expiry);
+    expect(numMs(raw?.cleared_ms)).toBe(expiry + 2_000);
+    const oldUntil = expiry + 3_000 + PI_CREDIT_POOL_HOLD_DEFAULT_MS;
+    expect(await oldImageRecordHold("pool-a", expiry + 3_000, PI_CREDIT_POOL_HOLD_DEFAULT_MS)).toBe(oldUntil);
+    // The old-image hold supersedes the clear for new readers too.
+    const superseded = await holds.getPoolState("pool-a");
+    expect(superseded?.heldUntilMs).toBe(oldUntil);
+    expect(superseded?.cleared).toBeUndefined();
+    expect((await holds.getHold("pool-a", expiry + 3_000))?.untilMs).toBe(oldUntil);
+    expect(
+      (await holds.claimRecovery("pool-a", { token: "early", nowMs: expiry + 3_000, untilMs: expiry + 63_000 })).claimed
+    ).toBe(false);
+    // Once that hold expires the pool is an ordinary expired hold again:
+    // one claimant may recover it and a confirmed failure advances once.
+    const lateClaim = await holds.claimRecovery("pool-a", {
+      token: "claim-c",
+      nowMs: oldUntil,
+      untilMs: oldUntil + 60_000,
+    });
+    expect(lateClaim.claimed).toBe(true);
+    const failed = await holds.settleRecoveryFailure("pool-a", "claim-c", lateClaim.state!.generation, oldUntil);
+    expect(failed?.failedRecoveries).toBe(1);
+    expect(failed?.untilMs).toBe(oldUntil + 12 * 60 * 60 * 1000);
+  });
+
+  test("migrate backfills a legacy nullable cleared row to a past held_until with a clear marker", async () => {
+    const t0 = Date.UTC(2026, 6, 1);
+    const expiry = t0 + PI_CREDIT_POOL_HOLD_DEFAULT_MS;
+    await sql.unsafe(`ALTER TABLE pi_pool_holds ALTER COLUMN held_until DROP NOT NULL`);
+    await sql.unsafe(
+      `INSERT INTO pi_pool_holds (pool_id, held_until, first_rejected_at, failed_recoveries, generation, updated_at)
+       VALUES ('pool-a', NULL, $1::timestamptz, 0, 2, $2::timestamptz)`,
+      [new Date(t0).toISOString(), new Date(expiry + 1_000).toISOString()]
+    );
+    await store.migrate();
+    const raw = await rawHold("pool-a");
+    expect(numMs(raw?.held_ms)).toBe(t0);
+    expect(numMs(raw?.cleared_ms)).toBe(expiry + 1_000);
+    const state = await store.piPoolHolds.getPoolState("pool-a");
+    expect(state?.heldUntilMs).toBeNull();
+    expect(state?.cleared).toBe(true);
+    expect(state?.generation).toBe(2);
+    const reopened = await store.piPoolHolds.recordInitialHold("pool-a", expiry + 2_000, 2);
+    expect(reopened?.untilMs).toBe(expiry + 2_000 + PI_CREDIT_POOL_HOLD_DEFAULT_MS);
   });
 
   test("requeueInfra fences credit deferrals by lease ownership and payload generation and writes the due time", async () => {

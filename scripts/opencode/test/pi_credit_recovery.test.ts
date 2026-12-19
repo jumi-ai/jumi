@@ -226,6 +226,48 @@ describe("pi credit recovery schedule", () => {
     expect(again?.failedRecoveries).toBe(0);
   });
 
+  test("cleared pools are explicit and a live claim is the hold legacy recordHold/getHold respect", async () => {
+    const store = new MemoryPiPoolHoldStore();
+    const t0 = 1_000_000;
+    const initial = await store.recordInitialHold("pool-a", t0, 0);
+    const expiry = initial!.untilMs;
+    const claim = await store.claimRecovery("pool-a", { token: "claim-a", nowMs: expiry, untilMs: expiry + 60_000 });
+    expect(claim.claimed).toBe(true);
+    // Legacy readers see the live claim as the active hold; a legacy
+    // recordHold during the claim is idempotent at the claim deadline
+    // and must not erase the claimant or advance the streak.
+    expect((await store.getHold("pool-a", expiry + 1_000))?.untilMs).toBe(expiry + 60_000);
+    const legacyDuringClaim = await store.recordHold("pool-a", expiry + 1_000);
+    expect(legacyDuringClaim.untilMs).toBe(expiry + 60_000);
+    expect(legacyDuringClaim.generation).toBe(initial!.generation);
+    expect((await store.getPoolState("pool-a"))?.recoveryClaimId).toBe("claim-a");
+    expect(await store.heartbeatRecovery("pool-a", "claim-a", expiry + 1_000, expiry + 120_000)).toBe(true);
+
+    // Ambiguous release restores the expired hold: still claimable later,
+    // no longer held, streak untouched.
+    expect(await store.releaseRecovery("pool-a", "claim-a")).toBe(true);
+    const released = await store.getPoolState("pool-a");
+    expect(released?.heldUntilMs).toBe(expiry);
+    expect(released?.cleared).toBeUndefined();
+    expect(await store.getHold("pool-a", expiry + 1_000)).toBeUndefined();
+
+    const reclaim = await store.claimRecovery("pool-a", {
+      token: "claim-b",
+      nowMs: expiry + 2_000,
+      untilMs: expiry + 62_000,
+    });
+    expect(reclaim.claimed).toBe(true);
+    const cleared = await store.settleRecoverySuccess("pool-a", "claim-b", reclaim.state!.generation, expiry + 2_000);
+    expect(cleared?.heldUntilMs).toBeNull();
+    expect(cleared?.cleared).toBe(true);
+    expect(await store.getHold("pool-a", expiry + 2_000)).toBeUndefined();
+    // A fresh outage after the clear starts a new six-hour hold at zero.
+    const reopened = await store.recordHold("pool-a", expiry + 3_000);
+    expect(reopened.untilMs).toBe(expiry + 3_000 + 6 * H);
+    expect(reopened.failedRecoveries).toBe(0);
+    expect((await store.getPoolState("pool-a"))?.cleared).toBeUndefined();
+  });
+
   test("overlapping first-outage reports advance the generation only once", async () => {
     const store = new MemoryPiPoolHoldStore();
     const t0 = 1_000_000;

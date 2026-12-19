@@ -4768,6 +4768,8 @@ const REQUIRED_PI_POOL_HOLD_COLUMNS = [
   "recovery_claim_until",
   "recovery_claimed_at",
   "recovery_claim_owner",
+  "hold_cleared_at",
+  "pre_recovery_held_until",
   "updated_at",
 ] as const;
 
