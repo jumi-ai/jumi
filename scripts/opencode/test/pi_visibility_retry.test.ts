@@ -11,6 +11,10 @@ import {
   followUpRevalidationMissingWaits,
   followUpRevalidationRequiresPickupAndSameRepo,
   followUpUnknownDefersAndPublicContinuation,
+  giteaUnreadableRepoKeepsPrivateFallback,
+  githubAbsentVisibilityFieldAdmitsPublic,
+  githubNotFoundIsUnknownVisibilityWait,
+  privateCapableRouteStillDefersUnknown,
   reviewCancellationDuringRead,
   reviewDueCancellationStops,
   reviewNetworkFailureRetriesThenExhausts,
@@ -82,10 +86,26 @@ describe("Pi GitHub visibility retry", () => {
   test("follow-up internal visibility keeps private policy", async () => {
     await followUpInternalKeepsPrivatePolicy(new MemoryReviewJobStore());
   });
+  for (const kind of ["review", "follow-up"] as const) {
+    test(`gitea ${kind} unreadable visibility keeps the private fallback refusal`, async () => {
+      await giteaUnreadableRepoKeepsPrivateFallback(new MemoryReviewJobStore(), kind);
+    });
+    test(`github ${kind} admits public scope when the optional visibility field is absent`, async () => {
+      await githubAbsentVisibilityFieldAdmitsPublic(new MemoryReviewJobStore(), kind);
+    });
+    test(`github ${kind} defers unknown visibility even with a private-capable route`, async () => {
+      await privateCapableRouteStillDefersUnknown(new MemoryReviewJobStore(), kind);
+    });
+  }
+  test("ambiguous 404 repository detail is an unknown-counted visibility wait", async () => {
+    await githubNotFoundIsUnknownVisibilityWait(new MemoryReviewJobStore());
+  });
   test("follow-up unknown defers then continues when public", async () => {
     await followUpUnknownDefersAndPublicContinuation(new MemoryReviewJobStore());
   });
   for (const caseName of [
+    "draft missing head repo",
+    "wip missing head repo",
     "fork",
     "head",
     "closed",

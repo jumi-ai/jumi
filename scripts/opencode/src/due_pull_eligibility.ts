@@ -85,14 +85,9 @@ async function classifyFollowUp(
   policy: DuePullPolicy
 ): Promise<DuePullEligibility> {
   const fullName = `${owner}/${repo}`.toLowerCase();
-  const head = isRecord(pr.head) ? pr.head : undefined;
-  const headRepo = head && isRecord(head.repo) ? head.repo : undefined;
-  const headRepoName = headRepo && typeof headRepo.full_name === "string" ? headRepo.full_name.trim() : "";
-  if (!headRepoName) return { status: "retain", reason: "PR head repository missing" };
-  if (headRepoName.toLowerCase() !== fullName) return { status: "retire", reason: "fork pull request" };
-  if (!head || typeof head.ref !== "string" || !head.ref.trim()) {
-    return { status: "retain", reason: "PR head branch missing" };
-  }
+  // Draft/WIP retire ahead of the head retain checks, matching the original
+  // hold classifier: a draft PR from a deleted fork (`head.repo: null`) is
+  // confirmed ineligible and settles instead of waiting for head detail.
   if (pr.draft === true) return { status: "retire", reason: "draft or WIP pull request" };
   if (typeof pr.title !== "string" || !pr.title.trim()) {
     return { status: "retain", reason: "PR title missing" };
@@ -101,6 +96,14 @@ async function classifyFollowUp(
     return { status: "retire", reason: "draft or WIP pull request" };
   }
   if (typeof pr.draft !== "boolean") return { status: "retain", reason: "PR draft field missing" };
+  const head = isRecord(pr.head) ? pr.head : undefined;
+  const headRepo = head && isRecord(head.repo) ? head.repo : undefined;
+  const headRepoName = headRepo && typeof headRepo.full_name === "string" ? headRepo.full_name.trim() : "";
+  if (!headRepoName) return { status: "retain", reason: "PR head repository missing" };
+  if (headRepoName.toLowerCase() !== fullName) return { status: "retire", reason: "fork pull request" };
+  if (!head || typeof head.ref !== "string" || !head.ref.trim()) {
+    return { status: "retain", reason: "PR head branch missing" };
+  }
   if (!Object.hasOwn(pr, "body") || (pr.body !== null && typeof pr.body !== "string")) {
     return { status: "retain", reason: "PR body missing" };
   }

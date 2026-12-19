@@ -48,6 +48,26 @@ function piDeployment(): PiDeployment {
   return { mode: "pi", catalog: goCatalog(), allowlist: ["pi-go-spark"] };
 }
 
+function privateCapableDeployment(): PiDeployment {
+  return {
+    mode: "pi",
+    catalog: {
+      ...goCatalog(),
+      "pi-sol-private": {
+        provider: "openai",
+        model: "gpt-6.2-sol",
+        effort: "high",
+        endpoint: "https://api.openai.com/v1",
+        fundingPool: "chatgpt-plan-pool",
+        payer: "chatgpt-plan",
+        credentialRef: "env:EXAMPLE_CHATGPT_OSS_CREDENTIAL",
+        scopes: ["public", "private"],
+      },
+    },
+    allowlist: ["pi-sol-private"],
+  };
+}
+
 let loopbackSeq = 0;
 
 function forgeError(status: number, body: string, url = `https://api.github.com/repos/${OWNER}/${REPO}`): Error {
@@ -180,9 +200,11 @@ function nextRepoResult(state: FakeState): RepoResult {
   return next;
 }
 
-function makeGitHubFake(state: FakeState) {
+type HarnessForge = "github" | "gitea";
+
+function makeGitHubFake(state: FakeState, forge: HarnessForge = "github") {
   return makeForgeApi({
-    capabilities: FORGE_CAPABILITIES.github,
+    capabilities: FORGE_CAPABILITIES[forge],
     getPRFiles: async () => [makeFile({ filename: "src/demo.ts" })],
     listCommitStatuses: async () => [{ id: 1, context: "build", status: "success" as const }],
     listCheckRuns: async () => [],
@@ -265,6 +287,8 @@ interface RunContext {
   now: { ms: number };
   sessions: { count: number };
   kind: "review" | "follow-up";
+  forge: HarnessForge;
+  deployment: PiDeployment;
 }
 
 async function seed(store: ReviewJobStore, kind: "review" | "follow-up"): Promise<number> {
@@ -302,6 +326,8 @@ async function makeContext(
     onRepoRead?: () => Promise<void> | void;
     onPrRead?: () => Promise<void> | void;
     onIssueRead?: () => Promise<void> | void;
+    forge?: HarnessForge;
+    deployment?: PiDeployment;
   }
 ): Promise<RunContext> {
   const jobId = await seed(store, opts.kind);
@@ -311,7 +337,8 @@ async function makeContext(
   if (opts.onRepoRead) state.onRepoRead = opts.onRepoRead;
   if (opts.onPrRead) state.onPrRead = opts.onPrRead;
   if (opts.onIssueRead) state.onIssueRead = opts.onIssueRead;
-  const api = makeGitHubFake(state);
+  const forge = opts.forge ?? "github";
+  const api = makeGitHubFake(state, forge);
   return {
     store,
     api,
@@ -322,6 +349,8 @@ async function makeContext(
     now,
     sessions: { count: 0 },
     kind: opts.kind,
+    forge,
+    deployment: opts.deployment ?? piDeployment(),
   };
 }
 
@@ -341,21 +370,21 @@ async function runJob(ctx: RunContext, store: ReviewJobStore = ctx.store) {
     engineConfig: makeConfig({
       workdir: ctx.workdir,
       home: ctx.workdir,
-      forge: "github",
+      forge: ctx.forge,
       harnessMode: "pi",
       opencodeWellKnownUrl: "disabled",
     }),
     workerConfig: makeWorkerConfig({
       workdir: ctx.workdir,
       home: ctx.workdir,
-      forge: "github",
+      forge: ctx.forge,
       harnessMode: "pi",
       opencodeWellKnownUrl: "disabled",
     }),
     api: ctx.api as never,
     engineExtras: {
       now: () => ctx.now.ms,
-      piDeployment: piDeployment(),
+      piDeployment: ctx.deployment,
       piSeams: {
         sandboxAvailable: true,
         workdirForReview: ctx.checkout,
@@ -364,7 +393,7 @@ async function runJob(ctx: RunContext, store: ReviewJobStore = ctx.store) {
     },
     workerExtras: {
       now: () => ctx.now.ms,
-      piDeployment: piDeployment(),
+      piDeployment: ctx.deployment,
       piSeams: {
         sandboxAvailable: true,
         workdirForWorker: ctx.workdir,
@@ -760,6 +789,145 @@ export async function followUpInternalKeepsPrivatePolicy(store: ReviewJobStore):
   });
 }
 
+export async function giteaUnreadableRepoKeepsPrivateFallback(
+  store: ReviewJobStore,
+  kind: "review" | "follow-up"
+): Promise<void> {
+  await withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" }, async () => {
+    const baseNow = Date.now() + 60_000;
+    const ctx = await makeContext(store, {
+      kind,
+      baseNow,
+      forge: "gitea",
+      repoResults: [{ kind: "throw", error: new Error("forge down") }],
+    });
+    await withRunDirs(ctx, async (runCtx) => {
+      const result = await runJob(runCtx);
+      if (result.exitCode !== 0) throw new Error(`gitea ${kind} exit ${result.exitCode}: ${result.reason}`);
+      const row = await store.get(runCtx.jobId);
+      if (row?.state !== "skipped") throw new Error(`gitea ${kind} expected terminal refusal, got ${row?.state}`);
+      const reason = row.error ?? row.resultReason ?? "";
+      if (!reason.includes("unreadable") || !reason.includes("private")) {
+        throw new Error(`gitea ${kind} unexpected refusal reason: ${reason}`);
+      }
+      if (isVisibilityWaitMarker(row.error)) throw new Error(`gitea ${kind} wrote a visibility wait marker`);
+      if (isGithubRateLimitWaitMarker(row.error)) throw new Error(`gitea ${kind} wrote a rate-limit marker`);
+      if (sessionCount(runCtx) !== 0) throw new Error(`gitea ${kind} ran inference`);
+    });
+  });
+}
+
+export async function githubAbsentVisibilityFieldAdmitsPublic(
+  store: ReviewJobStore,
+  kind: "review" | "follow-up"
+): Promise<void> {
+  await withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" }, async () => {
+    const baseNow = Date.now() + 60_000;
+    const ctx = await makeContext(store, {
+      kind,
+      baseNow,
+      repoResults: [{ kind: "value", value: { private: false } }],
+    });
+    await withRunDirs(ctx, async (runCtx) => {
+      const result = await runJob(runCtx);
+      if (result.exitCode !== 0) {
+        throw new Error(`${kind} absent visibility exit ${result.exitCode}: ${result.reason}`);
+      }
+      const row = await store.get(runCtx.jobId);
+      if (!row) throw new Error(`${kind} absent visibility row missing`);
+      const continued =
+        kind === "review" ? row.state === "succeeded" : row.state === "skipped" && row.resultReason === "no-changes";
+      if (!continued) {
+        throw new Error(
+          `${kind} absent visibility expected ordinary continuation, got ${row.state} ${row.resultReason ?? ""} ${row.error ?? ""}`
+        );
+      }
+      if (isVisibilityWaitMarker(row.error)) throw new Error(`${kind} absent visibility wrote a wait marker`);
+      if (row.attempt !== 0) throw new Error(`${kind} absent visibility changed attempt: ${row.attempt}`);
+      if (sessionCount(runCtx) !== 1) {
+        throw new Error(`${kind} absent visibility expected one continuation, got ${sessionCount(runCtx)}`);
+      }
+    });
+  });
+}
+
+export async function githubNotFoundIsUnknownVisibilityWait(store: ReviewJobStore): Promise<void> {
+  await withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" }, async () => {
+    const baseNow = Date.now() + 60_000;
+    const ctx = await makeContext(store, {
+      kind: "review",
+      baseNow,
+      repoResults: [{ kind: "throw", error: forgeError(404, "Not Found") }],
+    });
+    await withRunDirs(ctx, async (runCtx) => {
+      const first = await runJob(runCtx);
+      if (first.exitCode !== 0) throw new Error(`404 first exit ${first.exitCode}: ${first.reason}`);
+      const queued = await store.get(runCtx.jobId);
+      assertWaiting(queued, 60_000, baseNow);
+      const marker = String(queued?.error ?? "");
+      if (!marker.startsWith("visibility-wait:1:0:") || !marker.endsWith(":read-404")) {
+        throw new Error(`404 did not count as the first unknown read: ${marker}`);
+      }
+      if (isGithubRateLimitWaitMarker(queued?.error)) throw new Error("404 used rate-limit accounting");
+      if (sessionCount(runCtx) !== 0) throw new Error("404 ran inference while unknown");
+      await advanceToDue(runCtx);
+      const second = await runJob(runCtx);
+      if (second.exitCode !== 0) throw new Error(`404 second exit ${second.exitCode}: ${second.reason}`);
+      const again = await store.get(runCtx.jobId);
+      assertWaiting(again, 120_000, runCtx.now.ms);
+      const nextMarker = String(again?.error ?? "");
+      if (!nextMarker.startsWith("visibility-wait:2:0:") || !nextMarker.endsWith(":read-404")) {
+        throw new Error(`404 did not count as the second unknown read: ${nextMarker}`);
+      }
+      if (sessionCount(runCtx) !== 0) throw new Error("404 second read ran inference");
+    });
+  });
+}
+
+export async function privateCapableRouteStillDefersUnknown(
+  store: ReviewJobStore,
+  kind: "review" | "follow-up"
+): Promise<void> {
+  await withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" }, async () => {
+    const baseNow = Date.now() + 60_000;
+    const ctx = await makeContext(store, {
+      kind,
+      baseNow,
+      deployment: privateCapableDeployment(),
+      repoResults: [{ kind: "throw", error: new Error("network down") }],
+    });
+    await withRunDirs(ctx, async (runCtx) => {
+      const first = await runJob(runCtx);
+      if (first.exitCode !== 0) throw new Error(`${kind} private route first exit ${first.exitCode}: ${first.reason}`);
+      const queued = await store.get(runCtx.jobId);
+      assertWaiting(queued, 60_000, baseNow);
+      if (sessionCount(runCtx) !== 0) {
+        throw new Error(`${kind} private route ran inference while visibility was unknown`);
+      }
+      await advanceToDue(runCtx);
+      runCtx.state.repoResults = [{ kind: "value", value: privateRepo() }];
+      const due = await runJob(runCtx);
+      if (due.exitCode !== 0) throw new Error(`${kind} private route due exit ${due.exitCode}: ${due.reason}`);
+      const row = await store.get(runCtx.jobId);
+      if (!row) throw new Error(`${kind} private route row missing`);
+      const continued =
+        kind === "review" ? row.state === "succeeded" : row.state === "skipped" && row.resultReason === "no-changes";
+      if (!continued) {
+        throw new Error(
+          `${kind} private route expected ordinary continuation, got ${row.state} ${row.resultReason ?? ""} ${row.error ?? ""}`
+        );
+      }
+      if (row.piProfile !== "pi-sol-private") {
+        throw new Error(`${kind} private route not used: ${row.piProfile}`);
+      }
+      if (row.attempt !== 0) throw new Error(`${kind} private route changed attempt: ${row.attempt}`);
+      if (sessionCount(runCtx) !== 1) {
+        throw new Error(`${kind} private route expected one continuation, got ${sessionCount(runCtx)}`);
+      }
+    });
+  });
+}
+
 export async function followUpUnknownDefersAndPublicContinuation(store: ReviewJobStore): Promise<void> {
   await withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" }, async () => {
     const baseNow = Date.now() + 60_000;
@@ -792,6 +960,8 @@ export async function followUpUnknownDefersAndPublicContinuation(store: ReviewJo
 export async function followUpRevalidationRequiresPickupAndSameRepo(
   store: ReviewJobStore,
   caseName:
+    | "draft missing head repo"
+    | "wip missing head repo"
     | "fork"
     | "head"
     | "closed"
@@ -803,35 +973,39 @@ export async function followUpRevalidationRequiresPickupAndSameRepo(
 ): Promise<void> {
   await withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" }, async () => {
     const item =
-      caseName === "fork"
-        ? { pr: openPr({ head: { ...openPr().head, repo: { full_name: "other/fork" } } }) }
-        : caseName === "head"
-          ? { pr: openPr({ head: { ...openPr().head, sha: "othersha" } }) }
-          : caseName === "closed"
-            ? { pr: openPr({ state: "closed" }) }
-            : caseName === "not picked"
-              ? { pr: openPr({ labels: [] }), issue: { state: "open", labels: [] as Array<{ name: string }> } }
-              : caseName === "jumi label closed issue"
-                ? { pr: openPr(), issue: { state: "closed", labels: [{ name: "jumi" }] } }
-                : caseName === "foreign body issue"
-                  ? {
-                      pr: openPr({
-                        labels: [],
-                        user: { login: "alice" },
-                        head: { ...openPr().head, ref: "feature" },
-                      }),
-                      issue: { state: "open", labels: [{ name: "jumi" }] },
-                    }
-                  : caseName === "bot-authored unpicked"
-                    ? {
-                        pr: openPr({
-                          labels: [],
-                          user: { login: BOT },
-                          head: { ...openPr().head, ref: "feature" },
-                          body: "No issue reference",
-                        }),
-                      }
-                    : { pr: openPr({ labels: [] }), issue: { state: "closed", labels: [{ name: "jumi" }] } };
+      caseName === "draft missing head repo"
+        ? { pr: openPr({ draft: true, head: { ...openPr().head, repo: null } }) }
+        : caseName === "wip missing head repo"
+          ? { pr: openPr({ title: "WIP: fix", draft: false, head: { ...openPr().head, repo: null } }) }
+          : caseName === "fork"
+            ? { pr: openPr({ head: { ...openPr().head, repo: { full_name: "other/fork" } } }) }
+            : caseName === "head"
+              ? { pr: openPr({ head: { ...openPr().head, sha: "othersha" } }) }
+              : caseName === "closed"
+                ? { pr: openPr({ state: "closed" }) }
+                : caseName === "not picked"
+                  ? { pr: openPr({ labels: [] }), issue: { state: "open", labels: [] as Array<{ name: string }> } }
+                  : caseName === "jumi label closed issue"
+                    ? { pr: openPr(), issue: { state: "closed", labels: [{ name: "jumi" }] } }
+                    : caseName === "foreign body issue"
+                      ? {
+                          pr: openPr({
+                            labels: [],
+                            user: { login: "alice" },
+                            head: { ...openPr().head, ref: "feature" },
+                          }),
+                          issue: { state: "open", labels: [{ name: "jumi" }] },
+                        }
+                      : caseName === "bot-authored unpicked"
+                        ? {
+                            pr: openPr({
+                              labels: [],
+                              user: { login: BOT },
+                              head: { ...openPr().head, ref: "feature" },
+                              body: "No issue reference",
+                            }),
+                          }
+                        : { pr: openPr({ labels: [] }), issue: { state: "closed", labels: [{ name: "jumi" }] } };
     const baseNow = Date.now() + 60_000;
     const ctx = await makeContext(store, {
       kind: "follow-up",
