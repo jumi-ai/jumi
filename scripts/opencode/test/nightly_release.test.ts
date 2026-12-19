@@ -929,6 +929,12 @@ describe("nightly releasable target", () => {
     expect(yaml.indexOf("allocate-version")).toBeLessThan(yaml.indexOf('gout "decision=eval"'));
     expect(yaml).toContain('gout "decision=hold"');
     expect(yaml).toContain("allocation-hold: proposed");
+    // The hold reason is truncated at the first colon for the issue body's
+    // `reason:` field, so the missing side(s) travel on their own output
+    // and are printed as a dedicated `missing-sides:` line in that body.
+    expect(yaml).toContain('gout "missing-sides=${MISSING_SIDES}"');
+    expect(yaml).toContain("steps.gate.outputs.missing-sides");
+    expect(yaml).toContain("printf 'missing-sides: %s\\n'");
   });
 
   test("the override publishes the same target the scheduled night resolved", async () => {

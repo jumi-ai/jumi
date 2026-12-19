@@ -2044,6 +2044,73 @@ describe("gate-verified publish-github", () => {
     });
   });
 
+  test("an allocated patch advance publishes and reads back the bound version, not the occupied plan slot", async () => {
+    // Both version manifests already match the tested digests at v1.0.2, so
+    // the allocated slot is on the ordinary forward path (no create hold).
+    const exactV102 = {
+      "jumi-ai/jumi-reviewer@v1.0.2": reviewerManifestBody,
+      "jumi-ai/jumi-worker@v1.0.2": workerManifestBody,
+    };
+    const assertPublishesBoundAdvance = (
+      gh: ReturnType<typeof fakeGitHub>,
+      result: Awaited<ReturnType<typeof runPublishGitHub>>,
+      target: string
+    ) => {
+      expect(result).toEqual({
+        outcome: "published",
+        sha: target,
+        version: "v1.0.2",
+        tagCreated: true,
+        releaseCreated: true,
+        verified: true,
+      });
+      const tagPost = gh.calls.find((call) => call.method === "POST" && call.url.endsWith("/git/tags"));
+      expect(tagPost?.body).toMatchObject({ tag: "v1.0.2", object: target });
+      const created = gh.calls.find((call) => call.method === "POST" && call.url.endsWith("/releases"));
+      expect(created?.body).toMatchObject({ tag_name: "v1.0.2", target_commitish: target });
+      // No write ever targets the occupied plan slot v1.0.1.
+      expect(
+        gh.calls.some((call) => call.method === "POST" && JSON.stringify(call.body ?? "").includes("v1.0.1"))
+      ).toBe(false);
+      // Readback follows creation and reads back the bound v1.0.2.
+      const createIdx = gh.calls.findIndex((call) => call.method === "POST" && call.url.endsWith("/releases"));
+      const refGetAfter = gh.calls.some(
+        (call, index) => index > createIdx && call.method === "GET" && call.url.endsWith("/git/ref/tags/v1.0.2")
+      );
+      const releaseGetAfter = gh.calls.some(
+        (call, index) => index > createIdx && call.method === "GET" && call.url.endsWith("/releases/tags/v1.0.2")
+      );
+      expect(refGetAfter).toBe(true);
+      expect(releaseGetAfter).toBe(true);
+    };
+    // The plan slot is occupied by another SHA's Git tag.
+    await withGateRepo(async (dir, { baseline, target }) => {
+      const gh = fakeGitHub({
+        refs: { "v1.0.1": { sha: baseline, type: "commit" } },
+        ghcr: exactV102,
+      });
+      const result = await runPublishGitHub({
+        ...gateOpts(dir, target, gh.fetchImpl),
+        expectedVersion: "v1.0.2",
+      });
+      assertPublishesBoundAdvance(gh, result, target);
+    });
+    // The plan slot is occupied only by a conflicting GHCR image (no tag).
+    await withGateRepo(async (dir, { target }) => {
+      const gh = fakeGitHub({
+        ghcr: {
+          ...exactV102,
+          "jumi-ai/jumi-reviewer@v1.0.1": manifestJson("other-reviewer"),
+        },
+      });
+      const result = await runPublishGitHub({
+        ...gateOpts(dir, target, gh.fetchImpl),
+        expectedVersion: "v1.0.2",
+      });
+      assertPublishesBoundAdvance(gh, result, target);
+    });
+  });
+
   test("a workflow-touching explicit target fails without the skip/backfill path", async () => {
     await withGateRepo(async (dir, { workflowHead }) => {
       const gh = fakeGitHub();

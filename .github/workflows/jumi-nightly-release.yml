@@ -250,6 +250,7 @@ jobs:
             # leave both untouched, keep the blocker open (no evals, no
             # release writes) — including for the manual override.
             REASON="allocation-hold: proposed ${TARGET_SHA} ${VERSION} reviewer=${REVIEWER_DIGEST} worker=${WORKER_DIGEST} needs a create for ${MISSING_SIDES}"
+            gout "missing-sides=${MISSING_SIDES}"
             gout "decision=hold"
             gout "reason=${REASON}"
             write_summary hold "${REASON}"
@@ -418,8 +419,11 @@ jobs:
                 --out "${BODY_FILE}"
             else
               REASON="$(printf '%s' "${{ steps.gate.outputs.reason }}" | cut -d: -f1)"
-              printf 'outcome: inconclusive\nreason: %s\nversion: %s\nhead: %s\nrange: %s..%s\nreviewer-digest: %s\nworker-digest: %s\nrun: %s\ncases:\n- none\n' \
-                "${REASON}" \
+              printf 'outcome: inconclusive\nreason: %s\n' "${REASON}" > "${BODY_FILE}"
+              if [ -n "${{ steps.gate.outputs.missing-sides }}" ]; then
+                printf 'missing-sides: %s\n' "${{ steps.gate.outputs.missing-sides }}" >> "${BODY_FILE}"
+              fi
+              printf 'version: %s\nhead: %s\nrange: %s..%s\nreviewer-digest: %s\nworker-digest: %s\nrun: %s\ncases:\n- none\n' \
                 "${{ steps.gate.outputs.version }}" \
                 "${{ steps.gate.outputs.target-sha }}" \
                 "${{ steps.gate.outputs.base-tag }}" \
@@ -427,7 +431,7 @@ jobs:
                 "${{ steps.gate.outputs.reviewer-digest }}" \
                 "${{ steps.gate.outputs.worker-digest }}" \
                 "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
-                > "${BODY_FILE}"
+                >> "${BODY_FILE}"
             fi
             LABELS="$(bun src/nightly_release.ts labels "${OUTCOME}" | paste -sd, -)"
             OPEN_ISSUES="$(bun src/nightly_release.ts open-issues)"

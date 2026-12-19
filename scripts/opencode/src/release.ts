@@ -1377,13 +1377,16 @@ export async function runPublishGitHub(opts: {
       githubFetchImpl: fetchImpl,
       ghcrFetchImpl: opts.ghcrFetchImpl ?? fetchImpl,
     });
+    // Publication is bound to the gate-allocated version, which may have
+    // advanced by patch past the plan slot above (gatePlan.version). The
+    // plan supplies only the bump and the release notes.
     const gateResult = await publishGitHubRelease({
       apiUrl,
       token,
       owner,
       repo,
       sha: resolvedSha,
-      version: gatePlan.version,
+      version: expectedVersion,
       body: overrideNote ? withOverrideNote(gatePlan.body, overrideNote.actor, overrideNote.reason) : gatePlan.body,
       fetchImpl,
     });
@@ -1393,18 +1396,18 @@ export async function runPublishGitHub(opts: {
       owner,
       repo,
       sha: resolvedSha,
-      version: gatePlan.version,
+      version: expectedVersion,
       fetchImpl,
     });
     const outcome: PublishGitHubOutcome =
       gateResult.tagCreated || gateResult.releaseCreated ? "published" : "already-published";
     console.log(
-      `${outcome === "published" ? "Published" : "Confirmed existing"} ${gatePlan.version} bump=${gatePlan.bump}${overrideNote ? " override" : ""} tagCreated=${gateResult.tagCreated} releaseCreated=${gateResult.releaseCreated} verified=${verified.sha}`
+      `${outcome === "published" ? "Published" : "Confirmed existing"} ${expectedVersion} bump=${gatePlan.bump}${overrideNote ? " override" : ""} tagCreated=${gateResult.tagCreated} releaseCreated=${gateResult.releaseCreated} verified=${verified.sha}`
     );
     return {
       outcome,
       sha: resolvedSha,
-      version: gatePlan.version,
+      version: expectedVersion,
       tagCreated: gateResult.tagCreated,
       releaseCreated: gateResult.releaseCreated,
       verified: true,
