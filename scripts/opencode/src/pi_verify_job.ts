@@ -12,10 +12,10 @@
 import { join } from "node:path";
 import { EngineFailedError } from "./engine.ts";
 import { preparePiVerifyChild } from "./pi_build_env.ts";
+import { piCreditReasonOf } from "./pi_credit.ts";
 import { piSessionToAdapterResult } from "./pi_jobs.ts";
 import {
   classifyPiProviderOutcome,
-  PI_CREDIT_EXHAUSTED_REASON,
   type PiAdapterResult,
   type PiCreditExhaustedObservation,
   type PiProviderOutcome,
@@ -263,8 +263,9 @@ export async function invokePiWorkerWithVerify(opts: {
         if (resumed.timedOut) throw new EngineFailedError("pi worker resume timed out", false);
         const classified = classifyPiProviderOutcome(resumed.provider, Date.now());
         if ((classified as { kind: string }).kind === "quota") {
-          if (classified.quota?.reason === PI_CREDIT_EXHAUSTED_REASON) {
-            creditExhausted = { reason: PI_CREDIT_EXHAUSTED_REASON, route: opts.routeName };
+          const creditReason = piCreditReasonOf(classified);
+          if (creditReason) {
+            creditExhausted = { reason: creditReason, route: opts.routeName };
           }
           const reason = (classified as { message?: string }).message ?? resumed.provider.errorMessage ?? "quota";
           return { status: "skipped" as const, reason: String(reason).slice(0, 500) };

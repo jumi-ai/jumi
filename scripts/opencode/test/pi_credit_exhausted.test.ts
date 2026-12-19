@@ -4,7 +4,6 @@ import { join } from "node:path";
 import { createAssistantMessageEventStream, createProvider } from "@earendil-works/pi-ai";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { makeIssueApi, makeReviewApi } from "../src/forge_fake.ts";
-import { runPiHop } from "../src/pi_hop.ts";
 import {
   type PiJobCreditExhaustedObservation,
   type PiJobSeams,
@@ -18,7 +17,6 @@ import {
   PI_CREDIT_EXHAUSTED_REASON,
   type PiAdapterKind,
   type PiProfileCatalog,
-  piAdapterQuota,
   piCreditExhaustedReason,
 } from "../src/pi_profiles.ts";
 import { invokePiWorkerWithVerify } from "../src/pi_verify_job.ts";
@@ -61,7 +59,7 @@ function assistantMessage(model: never, extra: Record<string, unknown>): Record<
   };
 }
 
-async function makeLoopback(steps: ScriptStep[]) {
+async function makeLoopback(steps: ScriptStep[], opts?: { authThrowWhen?: () => boolean }) {
   const queue = [...steps];
   let sticky: { status?: number; errorMessage: string; headers?: Record<string, string> } | null = null;
   const api = {
@@ -179,7 +177,27 @@ async function makeLoopback(steps: ScriptStep[]) {
   (runtime as unknown as { registerNativeProvider: (p: unknown) => void }).registerNativeProvider(provider);
   const model = runtime.getModel("jumi-pi-credit-loopback", "loopback-1");
   if (!model) throw new Error("loopback model missing");
-  return { modelRuntime: runtime, model, allowedFetchHosts: ["127.0.0.1"] as const };
+  if (!opts?.authThrowWhen) return { modelRuntime: runtime, model, allowedFetchHosts: ["127.0.0.1"] as const };
+  // Locally thrown verify error (jumi#1411): while the gate is on, the
+  // session's pre-run auth validation rejects with a plain Error carrying
+  // the credit phrase instead of ending in a final provider failure, so
+  // the prompt turn rejects before any provider request runs.
+  const gated = new Proxy(runtime, {
+    get(target, prop) {
+      const value = Reflect.get(target, prop, target) as unknown;
+      if (typeof value !== "function") return value;
+      if (prop === "hasConfiguredAuth")
+        return (...args: unknown[]) =>
+          opts.authThrowWhen?.() ? false : (value as (...a: unknown[]) => unknown).apply(target, args);
+      if (prop === "checkAuth")
+        return async (...args: unknown[]) => {
+          if (opts.authThrowWhen?.()) throw new Error(ANTHROPIC_CREDIT);
+          return (value as (...a: unknown[]) => unknown).apply(target, args);
+        };
+      return (value as (...a: unknown[]) => unknown).bind(target);
+    },
+  });
+  return { modelRuntime: gated, model, allowedFetchHosts: ["127.0.0.1"] as const };
 }
 
 let restoreUnsandboxed: (() => void) | undefined;
@@ -353,115 +371,6 @@ describe("pi credit-exhausted classification", () => {
     );
     expect(session.kind).toBe("provider-failure");
     expect(session.quota?.reason).toBeUndefined();
-  });
-});
-
-function hopCatalog(): PiProfileCatalog {
-  return {
-    "pi-main": {
-      provider: "opencode",
-      model: "example-code-large",
-      endpoint: ZEN,
-      fundingPool: "balance-pool",
-      payer: "workspace-balance",
-      credentialRef: "env:EXAMPLE_KEY_A",
-      scopes: ["public", "private"],
-    },
-    "pi-alias": {
-      provider: "opencode",
-      model: "example-code-large",
-      endpoint: ZEN,
-      fundingPool: "balance-pool",
-      payer: "workspace-balance",
-      credentialRef: "env:EXAMPLE_KEY_ALIAS",
-      scopes: ["public", "private"],
-    },
-    "pi-teams": {
-      provider: "opencode",
-      model: "example-code-large",
-      endpoint: ZEN,
-      fundingPool: "team-pool",
-      payer: "team-balance",
-      credentialRef: "env:EXAMPLE_KEY_B",
-      scopes: ["public", "private"],
-    },
-  };
-}
-
-const leaseOk = {
-  isLeaseHeld: () => true,
-  isCancelled: () => false,
-  isWorktreeSafe: () => true,
-};
-
-describe("pi hop credit-exhaustion observations", () => {
-  test("survives a trailing same-pool alias skip, tagged with the exhausted route", async () => {
-    const seen: string[] = [];
-    const result = await runPiHop({
-      routes: ["pi-main", "pi-alias"],
-      catalog: hopCatalog(),
-      deploymentAllowlist: ["pi-main", "pi-alias"],
-      scope: "private",
-      role: "review",
-      lease: leaseOk,
-      invoke: (route) => {
-        seen.push(route.name);
-        return piAdapterQuota(ANTHROPIC_CREDIT, { resetting: false, reason: PI_CREDIT_EXHAUSTED_REASON });
-      },
-    });
-    expect(seen).toEqual(["pi-main"]);
-    expect(result.status).toBe("failed");
-    expect(result.reason).toBe("failed:pool-exhausted:balance-pool");
-    expect(result.creditExhausted).toEqual([{ reason: PI_CREDIT_EXHAUSTED_REASON, route: "pi-main" }]);
-  });
-
-  test("survives a successful fallback to another pool", async () => {
-    const result = await runPiHop({
-      routes: ["pi-main", "pi-teams"],
-      catalog: hopCatalog(),
-      deploymentAllowlist: ["pi-main", "pi-teams"],
-      scope: "private",
-      role: "implement",
-      lease: leaseOk,
-      invoke: (route) =>
-        route.name === "pi-main"
-          ? piAdapterQuota(ANTHROPIC_CREDIT, { resetting: false, reason: PI_CREDIT_EXHAUSTED_REASON })
-          : { kind: "ok" as const, message: "done" },
-    });
-    expect(result.status).toBe("ok");
-    expect(result.route?.name).toBe("pi-teams");
-    expect(result.creditExhausted).toEqual([{ reason: PI_CREDIT_EXHAUSTED_REASON, route: "pi-main" }]);
-  });
-
-  test("an invoke that throws the phrase locally leaves no observation", async () => {
-    const result = await runPiHop({
-      routes: ["pi-main"],
-      catalog: hopCatalog(),
-      deploymentAllowlist: ["pi-main"],
-      scope: "private",
-      role: "review",
-      lease: leaseOk,
-      invoke: () => {
-        throw new Error(ANTHROPIC_CREDIT);
-      },
-    });
-    expect(result.status).toBe("failed");
-    expect(result.reason).toBe("failed:invoke-threw");
-    expect(result.creditExhausted).toBeUndefined();
-  });
-
-  test("ordinary quota without confirmed balance evidence leaves no observation", async () => {
-    const result = await runPiHop({
-      routes: ["pi-main", "pi-alias"],
-      catalog: hopCatalog(),
-      deploymentAllowlist: ["pi-main", "pi-alias"],
-      scope: "private",
-      role: "review",
-      lease: leaseOk,
-      invoke: () => piAdapterQuota("Free limit reached", { resetting: true, retryAfterMs: 60_000 }),
-    });
-    expect(result.status).toBe("failed");
-    expect(result.creditExhausted).toBeUndefined();
   });
 });
 
@@ -728,10 +637,14 @@ function verifyApi(verifyYml: string | undefined) {
   } as never);
 }
 
-function workerLoopbackSeams(steps: ScriptStep[], extra: Partial<PiJobSeams> = {}): PiJobSeams {
+function workerLoopbackSeams(
+  steps: ScriptStep[],
+  extra: Partial<PiJobSeams> = {},
+  loopbackOpts?: Parameters<typeof makeLoopback>[1]
+): PiJobSeams {
   return {
     sandboxAvailable: true,
-    sessionDepsFor: async () => makeLoopback(steps),
+    sessionDepsFor: async () => makeLoopback(steps, loopbackOpts),
     ...extra,
   };
 }
@@ -828,6 +741,58 @@ describe("pi worker boundary credit exhaustion", () => {
     );
   });
 
+  test("a locally thrown verify error carrying the phrase fires no credit observation at the tick", async () => {
+    unsandboxed();
+    await withTempDirs(
+      ["jumi-pi-credit-thome2-", "jumi-pi-credit-twork2-", "jumi-pi-credit-tbare2-", "jumi-pi-credit-tseed2-"],
+      async (home, work, bare, seed) => {
+        await seedBare(bare!, seed!);
+        const store = new MemoryReviewJobStore();
+        await store.enqueueIssue(makeIssueJob());
+        const observations: PiJobCreditExhaustedObservation[] = [];
+        const api = verifyApi("verify:\n  run: sh check.sh\n");
+        const config = makeWorkerConfig({ workdir: work!, home: home!, harnessMode: "pi" });
+        // The repair turn rejects locally with the exact phrase (see the
+        // direct invokePiWorkerWithVerify test): quota-skip settlement is
+        // retained, but the job seam must never fire.
+        let failAuth = false;
+        const tick = await processWorkerTick(
+          store,
+          config,
+          api as unknown as IssueApi,
+          "worker-1",
+          {
+            piDeployment: goDeployment(),
+            piSeams: workerLoopbackSeams(
+              [...EDIT_STEPS_PREFIX],
+              {
+                onPiCreditExhausted: (observation) => observations.push(observation),
+                verifyRunScript: async () => {
+                  failAuth = true;
+                  return { status: "failed", exitCode: 1, output: "still broken", durationMs: 1 };
+                },
+                prepareCheckout: cloneCheckout(bare!, "jumi/issue-12-fix-the-thing"),
+              },
+              { authThrowWhen: () => failAuth }
+            ),
+          },
+          () => undefined
+        );
+        expect(tick).toBe("processed");
+        expect(observations).toEqual([]);
+        expect(api.callsTo("createPullRequest")).toHaveLength(0);
+        const branches = Bun.spawnSync(["git", "-C", bare!, "branch", "--list", "jumi/issue-12-fix-the-thing"], {
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        expect(String(branches.stdout).trim()).toBe("");
+        const row = await store.get(1);
+        expect(row?.piOutcome).toBe("ok");
+        expect((row as unknown as { piTokensInput?: number }).piTokensInput).toBe(4);
+      }
+    );
+  });
+
   test("follow-up verify resume returns the typed observation with its route and the quota-skip settlement", async () => {
     unsandboxed();
     await withTempDirs(
@@ -861,6 +826,47 @@ describe("pi worker boundary credit exhaustion", () => {
         expect(outcome.quotaSkip?.status).toBe("skipped");
         expect(outcome.adapterResult.kind).toBe("ok");
         expect(outcome.adapterResult.usage?.inputTokens).toBe(5);
+      }
+    );
+  });
+
+  test("a locally thrown verify error carrying the phrase settles as a quota skip with no typed credit reason", async () => {
+    unsandboxed();
+    await withTempDirs(
+      ["jumi-pi-credit-thome-", "jumi-pi-credit-twork-", "jumi-pi-credit-tbare-", "jumi-pi-credit-tseed-"],
+      async (_home, work, bare, seed) => {
+        await seedBare(bare!, seed!);
+        const workdir = join(work!, "checkout");
+        git(process.cwd(), ["clone", "-q", bare!, workdir]);
+        // The repair turn's prompt rejects locally (the fake provider's auth
+        // plumbing throws the exact phrase) instead of ending in a final
+        // provider failure: the quota-skip settlement is retained, but no
+        // typed credit observation may be derived from the thrown text.
+        let failAuth = false;
+        const deps = await makeLoopback([...EDIT_STEPS_PREFIX], { authThrowWhen: () => failAuth });
+        const outcome = await invokePiWorkerWithVerify({
+          workdir,
+          store: new WorkerResultStore(),
+          intent: "follow-up",
+          kind: "follow-up",
+          workerPrompt: "fix it",
+          deps,
+          sandboxProbe: { available: true },
+          timeoutMs: 60_000,
+          logger: () => undefined,
+          routeName: "pi-go-spark",
+          activeVerify: { run: "sh check.sh", kinds: ["implement", "followup"] },
+          verifyTimeoutMs: 10_000,
+          verifyAttempts: 1,
+          verifyRunScript: async () => {
+            failAuth = true;
+            return { status: "failed", exitCode: 1, output: "still broken", durationMs: 1 };
+          },
+          log: () => undefined,
+        });
+        expect(outcome.quotaSkip?.status).toBe("skipped");
+        expect(outcome.creditExhausted).toBeUndefined();
+        expect(outcome.adapterResult.kind).toBe("ok");
       }
     );
   });

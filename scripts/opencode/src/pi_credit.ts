@@ -12,15 +12,14 @@ import type { PiAttemptRole } from "./pi_attempt.ts";
 import {
   PI_CREDIT_EXHAUSTED_REASON,
   type PiAdapterResult,
+  type PiCreditExhaustedObservation,
   type PiQuotaReason,
   type PiResolvedRoute,
 } from "./pi_profiles.ts";
 
-/** Credit-exhaustion observation at a Pi job boundary: role, route, and funding pool that produced it. */
-export interface PiJobCreditExhaustedObservation {
-  reason: PiQuotaReason;
+/** Credit-exhaustion observation at a Pi job boundary: the route-owned signal plus the job role and funding pool that produced it. */
+export interface PiJobCreditExhaustedObservation extends PiCreditExhaustedObservation {
   role: PiAttemptRole;
-  route: string;
   fundingPool: string;
 }
 
