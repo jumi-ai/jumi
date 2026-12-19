@@ -5203,7 +5203,11 @@ export class PgReviewJobStore implements ReviewJobStore {
               job.prNumber ?? 0,
               job.headSha ?? "",
               job.issueNumber,
-              JSON.stringify(payload),
+              // Pass the object, not a pre-stringified string: Bun's driver
+              // JSON-encodes a bound value for a ::jsonb target, so a string
+              // would land as a jsonb string scalar and server-side
+              // `payload->>'generation'` fences would see NULL.
+              payload,
               job.delivery,
             ]
           )
@@ -5347,17 +5351,7 @@ export class PgReviewJobStore implements ReviewJobStore {
            ON CONFLICT (job_key) WHERE state IN ('queued', 'leased')
            DO NOTHING
            RETURNING id`,
-          [
-            key,
-            kind,
-            job.owner,
-            job.repo,
-            job.prNumber ?? 0,
-            job.headSha ?? "",
-            job.issueNumber,
-            JSON.stringify(payload),
-            job.delivery,
-          ]
+          [key, kind, job.owner, job.repo, job.prNumber ?? 0, job.headSha ?? "", job.issueNumber, payload, job.delivery]
         )
       );
       if (inserted.length === 0) {
@@ -7634,7 +7628,7 @@ export class PgReviewJobStore implements ReviewJobStore {
              ON CONFLICT (job_key) WHERE state IN ('queued', 'leased')
              DO NOTHING
              RETURNING *`,
-            [terminal.jobKey, terminal.owner, terminal.repo, input.issueNumber, JSON.stringify(payload), input.delivery]
+            [terminal.jobKey, terminal.owner, terminal.repo, input.issueNumber, payload, input.delivery]
           )
         );
         if (inserted.length === 0) {
@@ -7924,17 +7918,7 @@ export class PgReviewJobStore implements ReviewJobStore {
              ON CONFLICT (job_key) WHERE state IN ('queued', 'leased')
              DO NOTHING
              RETURNING *`,
-            [
-              key,
-              kind,
-              terminal.owner,
-              terminal.repo,
-              closer,
-              headSha,
-              input.issueNumber,
-              JSON.stringify(payload),
-              input.delivery,
-            ]
+            [key, kind, terminal.owner, terminal.repo, closer, headSha, input.issueNumber, payload, input.delivery]
           )
         );
         if (inserted.length === 0) {

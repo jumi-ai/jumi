@@ -133,7 +133,9 @@ export async function pgPromoteOldestPendingTx(
         pending.prNumber,
         pending.headSha,
         pending.issueNumber,
-        JSON.stringify(pending.payload),
+        // Bound object, not a pre-stringified string: Bun JSON-encodes values
+        // for a ::jsonb target, so a string lands as a jsonb string scalar.
+        pending.payload,
         pending.delivery,
       ]
     )
