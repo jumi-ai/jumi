@@ -2213,9 +2213,17 @@ export async function runPiWorkerJob(
     // Verify resume hit quota: same quota-skip path as legacy, no push and
     // no hop. A verify failure never counts as a runner failure.
     if (piVerifyQuotaSkip !== undefined) {
-      await savePi({ kind: "skip", reason: piVerifyQuotaSkip.reason, piAttempt: stamp });
-      await abandonPiWorkerNoPushIntent(piProvenanceOpts, piVerifyQuotaSkip.reason ?? "verify quota skip", log);
-      return piVerifyQuotaSkip;
+      // `invokePiWorkerWithVerify` already fixes the reason (jumi#1417): the
+      // fixed string for typed credit exhaustion, the existing reason for
+      // ordinary quota. Use it unchanged at every surface: the returned
+      // reason, the saved `result_reason`, and the abandoned intent error.
+      // The abort check above already took precedence; a failed save throws
+      // before any return claims the skip, and the best-effort intent abandon
+      // never blocks settlement.
+      const reason = piVerifyQuotaSkip.reason;
+      await savePi({ kind: "skip", reason, piAttempt: stamp });
+      await abandonPiWorkerNoPushIntent(piProvenanceOpts, reason, log);
+      return { status: "skipped", reason };
     }
 
     // Parent-owned release: the session never commits, pushes, or opens a
