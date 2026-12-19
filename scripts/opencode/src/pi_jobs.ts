@@ -51,7 +51,12 @@ import {
   piResolveConflictDefaultBranch,
   startPiConflictMerge,
 } from "./pi_conflict_merge.ts";
-import { notePiCreditExhausted, type PiJobCreditExhaustedObservation, piCreditReasonOf } from "./pi_credit.ts";
+import {
+  notePiCreditExhausted,
+  PI_VERIFY_REPAIR_CREDIT_SKIP_REASON,
+  type PiJobCreditExhaustedObservation,
+  piCreditReasonOf,
+} from "./pi_credit.ts";
 import { runPiFirstRunBlockerGate } from "./pi_first_run_gate.ts";
 import { type PiFollowUpFailureAdvance, savePiFailureAndAdvance } from "./pi_followup_failure.ts";
 import { runPiHop } from "./pi_hop.ts";
@@ -1937,6 +1942,7 @@ export async function runPiWorkerJob(
   );
   let piVerifyNote: string | undefined;
   let piVerifyQuotaSkip: { status: "skipped"; reason: string } | undefined;
+  let piVerifyCreditSkip = false;
   const creditObservations: PiJobCreditExhaustedObservation[] = [];
   try {
     opts.seams?.onWorkerPrompt?.(workerPrompt);
@@ -2059,6 +2065,9 @@ export async function runPiWorkerJob(
           });
           if (invoked.verifyNote !== undefined) piVerifyNote = invoked.verifyNote;
           if (invoked.quotaSkip !== undefined) piVerifyQuotaSkip = invoked.quotaSkip;
+          if (invoked.quotaSkip !== undefined && invoked.creditExhausted?.reason !== undefined) {
+            piVerifyCreditSkip = true;
+          }
           notePiCreditExhausted(
             creditObservations,
             opts.seams,
@@ -2181,9 +2190,17 @@ export async function runPiWorkerJob(
     // Verify resume hit quota: same quota-skip path as legacy, no push and
     // no hop. A verify failure never counts as a runner failure.
     if (piVerifyQuotaSkip !== undefined) {
-      await savePi({ kind: "skip", reason: piVerifyQuotaSkip.reason, piAttempt: stamp });
-      await abandonPiWorkerNoPushIntent(piProvenanceOpts, piVerifyQuotaSkip.reason ?? "verify quota skip", log);
-      return piVerifyQuotaSkip;
+      // Confirmed credit exhaustion on the repair turn settles with the fixed
+      // reason at every surface (jumi#1417): the returned reason, the saved
+      // `result_reason`, and the abandoned intent error. The abort check
+      // above already took precedence; a failed save throws before any
+      // return claims the skip, and the best-effort intent abandon never
+      // blocks settlement. Ordinary quota keeps its existing reason.
+      const reason =
+        piVerifyCreditSkip && opts.kind !== "conflict" ? PI_VERIFY_REPAIR_CREDIT_SKIP_REASON : piVerifyQuotaSkip.reason;
+      await savePi({ kind: "skip", reason, piAttempt: stamp });
+      await abandonPiWorkerNoPushIntent(piProvenanceOpts, reason, log);
+      return { status: "skipped", reason };
     }
 
     // Parent-owned release: the session never commits, pushes, or opens a

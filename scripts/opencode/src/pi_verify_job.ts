@@ -12,7 +12,7 @@
 import { join } from "node:path";
 import { EngineFailedError } from "./engine.ts";
 import { preparePiVerifyChild } from "./pi_build_env.ts";
-import { piCreditReasonOf } from "./pi_credit.ts";
+import { PI_VERIFY_REPAIR_CREDIT_SKIP_REASON, piCreditReasonOf } from "./pi_credit.ts";
 import { piSessionToAdapterResult } from "./pi_jobs.ts";
 import {
   classifyPiProviderOutcome,
@@ -254,7 +254,9 @@ export async function invokePiWorkerWithVerify(opts: {
         if (opts.abortSignal?.aborted) throw new EngineFailedError("pi worker cancelled", false);
         const resumed = await handle.promptTurn(prompt);
         latestProvider = resumed.provider;
-        if (resumed.callerAborted) throw new EngineFailedError("pi worker cancelled", false);
+        // Cancellation takes precedence over any credit classification below.
+        if (opts.abortSignal?.aborted || resumed.callerAborted)
+          throw new EngineFailedError("pi worker cancelled", false);
         if (resumed.escapedPath)
           throw new EngineFailedError(
             `Incomplete worker: codemode file write escaped scratch: ${resumed.escapedPath}`,
@@ -266,6 +268,11 @@ export async function invokePiWorkerWithVerify(opts: {
           const creditReason = piCreditReasonOf(classified);
           if (creditReason) {
             creditExhausted = { reason: creditReason, route: opts.routeName };
+            // Typed credit exhaustion settles with the fixed reason only
+            // (jumi#1417): never copy the provider error text into the skip
+            // reason that later lands in the ledger, intent, logs, board, or
+            // a reclaim comment. Ordinary quota keeps its existing reason.
+            return { status: "skipped" as const, reason: PI_VERIFY_REPAIR_CREDIT_SKIP_REASON };
           }
           const reason = (classified as { message?: string }).message ?? resumed.provider.errorMessage ?? "quota";
           return { status: "skipped" as const, reason: String(reason).slice(0, 500) };
