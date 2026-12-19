@@ -79,6 +79,29 @@ export function payloadGeneration(payload: unknown): number {
   return payloadGenerationOf(payload);
 }
 
+/**
+ * Predicate matching a jsonb payload stored as an object string scalar.
+ * Pre-#1412 writers (including old-image job pods still running during a
+ * rollout) bind `JSON.stringify(payload)` to `::jsonb`, so the object lands as
+ * a jsonb string scalar. Shared by the migration unwrap and SQL generation
+ * fences so a row written after the router's one-time migrate() still reads
+ * its generation. The type and prefix guards keep the cast off any other scalar.
+ */
+export function payloadObjectScalarPredicate(col = "payload"): string {
+  return `jsonb_typeof(${col}) = 'string' AND (${col} #>> '{}') ~ '^[[:space:]]*[{]'`;
+}
+
+/** Scalar-aware SQL text extraction for `payload.generation` (NULL when absent). */
+export function payloadGenerationTextExpr(col = "payload"): string {
+  return `COALESCE(${col}->>'generation', CASE WHEN ${payloadObjectScalarPredicate(col)} THEN ((${col} #>> '{}')::jsonb)->>'generation' END)`;
+}
+
+/** Scalar-aware SQL numeric extraction for `payload.generation` (0 when absent or non-numeric). */
+export function payloadGenerationNumberExpr(col = "payload", cast: "integer" | "bigint" = "integer"): string {
+  const text = payloadGenerationTextExpr(col);
+  return `CASE WHEN ${text} ~ '^-?[0-9]+$' THEN (${text})::${cast} ELSE 0 END`;
+}
+
 export async function pgLatchGenerationTx(
   tx: SqlClient,
   owner: string,
@@ -133,7 +156,9 @@ export async function pgPromoteOldestPendingTx(
         pending.prNumber,
         pending.headSha,
         pending.issueNumber,
-        JSON.stringify(pending.payload),
+        // Bound object, not a pre-stringified string: Bun JSON-encodes values
+        // for a ::jsonb target, so a string lands as a jsonb string scalar.
+        pending.payload,
         pending.delivery,
       ]
     )

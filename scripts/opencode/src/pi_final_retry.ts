@@ -32,6 +32,7 @@
 
 import { parseInfraMarker } from "./infra.ts";
 import type { PiAttemptStamp } from "./pi_attempt.ts";
+import { effectivePiRetryError } from "./pi_pool_hold.ts";
 import type { ReviewApi } from "./ports.ts";
 import type { ReviewJobRecord, ReviewJobStore } from "./review_jobs.ts";
 import { errorMessage } from "./util/error.ts";
@@ -410,7 +411,7 @@ export function finalRetryAccountingFromPrevError(
   nowMs: number
 ): { count: number; firstFailAt: number } {
   try {
-    const parsed = parseInfraMarker(prevError);
+    const parsed = parseInfraMarker(effectivePiRetryError(prevError));
     if (parsed) return { count: parsed.count, firstFailAt: parsed.firstFailAt };
   } catch {
     // fall through to defaults

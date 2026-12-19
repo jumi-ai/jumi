@@ -34,6 +34,7 @@ import {
   requeueInfraAfterFailure,
   settleCancelWithExpiry,
 } from "./infra_reconcile.ts";
+import { effectivePiRetryError } from "./pi_pool_hold.ts";
 import type { IssueApi } from "./ports.ts";
 import type { ReviewJobRecord, ReviewJobStore } from "./review_jobs.ts";
 import { rememberSitBestEffort } from "./router_sits.ts";
@@ -76,7 +77,7 @@ export async function settleWorkerGithubRateLimit(input: SettleWorkerGithubRateL
         ...(err.resetAtMs != null ? { resetAtMs: err.resetAtMs } : {}),
       }
     : decideGithubRateLimitRetry(
-        row.error,
+        effectivePiRetryError(row.error),
         nowMs,
         githubRateLimitRetryAfterMs(err, nowMs),
         githubRateLimitResetAtMs(err)
