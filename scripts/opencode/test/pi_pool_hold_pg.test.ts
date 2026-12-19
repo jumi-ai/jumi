@@ -157,7 +157,10 @@ describePg("pi pool holds against real postgres", () => {
       holds.recordInitialHold("pool-a", t0, 0),
       holds.recordInitialHold("pool-a", t0 + 1_000, 0),
     ]);
-    expect(a?.untilMs).toBe(t0 + PI_CREDIT_POOL_HOLD_DEFAULT_MS);
+    // Either concurrent insert may commit first; both reports must settle
+    // on that one deadline, whichever starter's clock set it.
+    expect(a?.untilMs).toBeDefined();
+    expect([t0 + PI_CREDIT_POOL_HOLD_DEFAULT_MS, t0 + 1_000 + PI_CREDIT_POOL_HOLD_DEFAULT_MS]).toContain(a!.untilMs);
     expect(b?.untilMs).toBe(a?.untilMs);
     expect(b?.generation).toBe(a?.generation);
     expect((await holds.getPoolState("pool-a"))?.generation).toBe(1);

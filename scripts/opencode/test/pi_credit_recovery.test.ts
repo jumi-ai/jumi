@@ -125,6 +125,60 @@ async function seedExpiredHold(store: PiPoolHoldStore, pool: string, t0: number,
   return failAt;
 }
 
+/**
+ * Delegating store that can pause the first claim and run a one-shot hook
+ * before a later state read, so tests interleave a second runtime's claim
+ * settlement between the first runtime's read and its claim update.
+ */
+function gatedClaimStore(underlying: PiPoolHoldStore) {
+  let releaseFirstClaim!: () => void;
+  let claimEntered!: () => void;
+  const firstClaimEntered = new Promise<void>((resolve) => {
+    claimEntered = resolve;
+  });
+  const firstClaimGate = new Promise<void>((resolve) => {
+    releaseFirstClaim = resolve;
+  });
+  let firstClaim = true;
+  let onGetPoolState: (() => Promise<void>) | undefined;
+  const store: PiPoolHoldStore = {
+    recordHold: (pool, nowMs, holdMs) => underlying.recordHold(pool, nowMs, holdMs),
+    recordInitialHold: (pool, nowMs, expectedGeneration) =>
+      underlying.recordInitialHold(pool, nowMs, expectedGeneration),
+    getHold: (pool, nowMs) => underlying.getHold(pool, nowMs),
+    getPoolState: async (pool) => {
+      const hook = onGetPoolState;
+      if (hook) {
+        onGetPoolState = undefined;
+        await hook();
+      }
+      return underlying.getPoolState(pool);
+    },
+    claimRecovery: async (pool, input) => {
+      if (firstClaim) {
+        firstClaim = false;
+        claimEntered();
+        await firstClaimGate;
+      }
+      return underlying.claimRecovery(pool, input);
+    },
+    heartbeatRecovery: (pool, token, nowMs, untilMs) => underlying.heartbeatRecovery(pool, token, nowMs, untilMs),
+    releaseRecovery: (pool, token) => underlying.releaseRecovery(pool, token),
+    settleRecoverySuccess: (pool, token, expectedGeneration, nowMs) =>
+      underlying.settleRecoverySuccess(pool, token, expectedGeneration, nowMs),
+    settleRecoveryFailure: (pool, token, expectedGeneration, nowMs) =>
+      underlying.settleRecoveryFailure(pool, token, expectedGeneration, nowMs),
+  };
+  return {
+    store,
+    firstClaimEntered,
+    releaseFirstClaim: () => releaseFirstClaim(),
+    setGetPoolStateHook: (hook: () => Promise<void>) => {
+      onGetPoolState = hook;
+    },
+  };
+}
+
 describe("pi credit recovery schedule", () => {
   test("six, twelve, twenty-four, twenty-four, then six again after a confirmed recovery", async () => {
     expect(piCreditHoldMsForFailedRecoveries(0)).toBe(6 * H);
@@ -209,6 +263,66 @@ describe("pi credit recovery runtime", () => {
     expect(cleared?.heldUntilMs).toBeNull();
     expect(cleared?.failedRecoveries).toBe(0);
     expect(await worker.gateRoute(routeA)).toEqual({ kind: "proceed" });
+  });
+
+  test("claim lost to a recovery that already cleared proceeds, with no fabricated deadline", async () => {
+    const underlying = new MemoryPiPoolHoldStore();
+    const c = clock(1_000_000);
+    const expiry = await seedExpiredHold(underlying, "pool-a", c.now());
+    c.set(expiry);
+    const gated = gatedClaimStore(underlying);
+    const reviewer = runtimeFor(gated.store, "review", c.now);
+    const worker = runtimeFor(gated.store, "implement", c.now);
+
+    // The reviewer reads the expired hold, then blocks inside its claim.
+    const reviewerGate = reviewer.gateRoute(routeA);
+    await gated.firstClaimEntered;
+    // The worker claims and its recovery succeeds, clearing the pool,
+    // before the reviewer's claim update runs.
+    expect(await worker.gateRoute(routeA)).toEqual({ kind: "proceed" });
+    expect(await worker.settleAttempt(routeA, { kind: "ok" })).toBeUndefined();
+    expect((await underlying.getPoolState("pool-a"))?.heldUntilMs).toBeNull();
+
+    gated.releaseFirstClaim();
+    expect(await reviewerGate).toEqual({ kind: "proceed" });
+    // The reviewer proceeds as an ordinary job on the cleared generation:
+    // a credit rejection from it is a fresh six-hour outage, not a claim
+    // settlement and not a deferral to its own would-be lease deadline.
+    expect(await reviewer.settleAttempt(routeA, { kind: "quota", creditExhausted: true })).toBe(c.now() + 6 * H);
+    expect((await underlying.getPoolState("pool-a"))?.failedRecoveries).toBe(0);
+  });
+
+  test("claim lost to an ambiguous release retries and becomes the recovery claimant", async () => {
+    const underlying = new MemoryPiPoolHoldStore();
+    const c = clock(1_000_000);
+    const expiry = await seedExpiredHold(underlying, "pool-a", c.now());
+    c.set(expiry);
+    const gated = gatedClaimStore(underlying);
+    const reviewer = runtimeFor(gated.store, "review", c.now);
+    const worker = runtimeFor(gated.store, "implement", c.now);
+
+    const reviewerGate = reviewer.gateRoute(routeA);
+    await gated.firstClaimEntered;
+    expect(await worker.gateRoute(routeA)).toEqual({ kind: "proceed" });
+    // The reviewer's claim now runs against the worker's live claim and
+    // loses; before its fresh re-read, the worker settles ambiguous
+    // (provider failure with no completed response), releasing the claim
+    // without clearing or advancing the streak.
+    gated.setGetPoolStateHook(async () => {
+      expect(await worker.settleAttempt(routeA, { kind: "provider-failure" })).toBeUndefined();
+    });
+    gated.releaseFirstClaim();
+    expect(await reviewerGate).toEqual({ kind: "proceed" });
+
+    const claimed = await underlying.getPoolState("pool-a");
+    expect(claimed?.heldUntilMs).toBe(expiry);
+    expect(claimed?.failedRecoveries).toBe(0);
+    expect(claimed?.recoveryClaimId).toBeDefined();
+    expect(await worker.heartbeatClaim(routeA)).toBe(false);
+    expect(await reviewer.heartbeatClaim(routeA)).toBe(true);
+    // The reviewer holds the claim, so its credit exhaustion advances the
+    // streak to the twelve-hour hold rather than recording a fresh one.
+    expect(await reviewer.settleAttempt(routeA, { kind: "quota", creditExhausted: true })).toBe(c.now() + 12 * H);
   });
 
   test("a blocked job defers to the claim deadline at precheck, with no model attempt", async () => {

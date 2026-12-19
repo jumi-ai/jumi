@@ -147,21 +147,31 @@ export function createPiCreditClaimGate(deps: PiCreditClaimGateDeps): PiCreditCl
     const pool = route.fundingPool;
     const existing = attempts.get(pool);
     if (existing?.claim && !existing.claim.settled && !existing.lost) return { kind: "proceed" };
-    const state = await readState(route);
-    if (!state) {
-      attempts.set(pool, { generation: 0 });
-      return { kind: "proceed" };
-    }
-    const nowMs = now();
-    const heldUntil = unavailableUntil(state, nowMs);
-    if (heldUntil !== undefined) {
-      attempts.set(pool, { generation: state!.generation });
-      logSkip(route, heldUntil);
-      return { kind: "held", untilMs: heldUntil };
-    }
-    if (state && state.heldUntilMs !== null && state.heldUntilMs <= nowMs) {
-      // Expired hold: exactly one ordinary job may try the pool now. The
-      // claim is acquired here, at the route, never as a standalone probe.
+    // A lost claim races the winner's settlement. Re-read and re-decide a
+    // bounded number of times rather than inventing a deadline: cleared
+    // (or absent) proceeds, an active hold or live claim holds at that
+    // real deadline, and an expired hold with no live claim (the winner
+    // released ambiguously or its reservation lapsed) retries the claim.
+    for (let claimAttempt = 0; claimAttempt < 3; claimAttempt++) {
+      const state = await readState(route);
+      if (!state) {
+        attempts.set(pool, { generation: 0 });
+        return { kind: "proceed" };
+      }
+      const nowMs = now();
+      const heldUntil = unavailableUntil(state, nowMs);
+      if (heldUntil !== undefined) {
+        attempts.set(pool, { generation: state.generation });
+        logSkip(route, heldUntil);
+        return { kind: "held", untilMs: heldUntil };
+      }
+      if (state.heldUntilMs === null) {
+        attempts.set(pool, { generation: state.generation });
+        return { kind: "proceed" };
+      }
+      // Expired hold with no live claim: exactly one ordinary job may try
+      // the pool now. The claim is acquired here, at the route, never as
+      // a standalone probe.
       const token = newClaimToken();
       const untilMs = nowMs + claimLeaseMs;
       let result: Awaited<ReturnType<typeof store.claimRecovery>>;
@@ -193,14 +203,12 @@ export function createPiCreditClaimGate(deps: PiCreditClaimGateDeps): PiCreditCl
         );
         return { kind: "proceed" };
       }
-      const fresh = (await readState(route)) ?? state;
-      attempts.set(pool, { generation: fresh.generation });
-      const lostUntil = unavailableUntil(fresh, now()) ?? untilMs;
-      logSkip(route, lostUntil);
-      return { kind: "held", untilMs: lostUntil };
+      // Lost the claim: loop to re-read the fresh state and re-decide.
     }
-    attempts.set(pool, { generation: state?.generation ?? 0 });
-    return { kind: "proceed" };
+    // Retries exhausted under churn: no live claim and no real deadline
+    // exist to defer to, and proceeding unclaimed would break the
+    // single-claimant rule, so fail closed for the ordinary retry path.
+    throw new PiPoolHoldLedgerError(`pi pool recovery claim repeatedly lost for funding pool ${pool}`);
   };
 
   const settleAttempt = async (route: PiResolvedRoute, outcome: PiHopAttemptOutcome): Promise<number | undefined> => {
