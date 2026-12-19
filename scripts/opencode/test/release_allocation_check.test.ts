@@ -582,8 +582,16 @@ async function handleRemote(
     const peeled = state.tagObjects.get(decodeURIComponent(tagObjMatch[1]!));
     return peeled ? json({ object: { sha: peeled, type: "commit" } }) : notFound();
   }
-  if (path.endsWith("/git/matching-refs/tags/v") && method === "GET") {
-    return json([...state.refs.entries()].map(([version, object]) => ({ ref: `refs/tags/${version}`, object })));
+  if (path.endsWith("/tags") && method === "GET") {
+    // Like GitHub's tag list: each entry's commit.sha is already peeled
+    // (an annotated tag resolves through its tag object to the commit).
+    const perPage = Number(parsed.searchParams.get("per_page") ?? "100");
+    const page = Number(parsed.searchParams.get("page") ?? "1");
+    const entries = [...state.refs.entries()].map(([version, object]) => ({
+      name: version,
+      commit: { sha: object.type === "tag" ? (state.tagObjects.get(object.sha) ?? object.sha) : object.sha },
+    }));
+    return json(entries.slice((page - 1) * perPage, page * perPage));
   }
   if (path.endsWith("/git/tags") && method === "POST") {
     state.tagObjects.set("tagobj-created", String(body.object));
@@ -600,7 +608,10 @@ async function handleRemote(
     return release && !release.draft ? json(release) : notFound();
   }
   if (path.endsWith("/releases") && method === "GET") {
-    return json([...state.releases.values()]);
+    const perPage = Number(parsed.searchParams.get("per_page") ?? "100");
+    const page = Number(parsed.searchParams.get("page") ?? "1");
+    const entries = [...state.releases.values()];
+    return json(entries.slice((page - 1) * perPage, page * perPage));
   }
   if (path.endsWith("/releases") && method === "POST") {
     state.releases.set(String(body.tag_name), { tag_name: String(body.tag_name), draft: false });
@@ -660,6 +671,36 @@ describe("remote allocation deps over fake GitHub/GHCR", () => {
     seedSources(broken);
     broken.refs.set("v13.0.1", { sha: "tagobj-missing", type: "tag" });
     expect(await allocate(depsOf(broken))).toMatchObject({ kind: "unknown", version: "v13.0.1" });
+  });
+
+  test("a release list longer than five pages still proves an absent slot", async () => {
+    const state = newFakeRemote();
+    seedSources(state);
+    for (let i = 0; i < 550; i += 1) {
+      state.releases.set(`v0.1.${i}`, { tag_name: `v0.1.${i}`, draft: false });
+    }
+    const outcome = await allocate(depsOf(state));
+    expect(outcome).toMatchObject({ kind: "selected", version: "v13.0.1", missingSides: ["reviewer", "worker"] });
+    // 550 entries at 100 per page: five full pages plus a short sixth
+    // page exhaust the list, so absence is proven rather than unknown.
+    expect(state.calls.filter((call) => call.url.includes("/releases?per_page=100")).length).toBe(6);
+  });
+
+  test("hundreds of annotated tags cost one paginated tag list, with no per-tag peel calls", async () => {
+    const state = newFakeRemote();
+    seedSources(state);
+    for (let i = 0; i < 250; i += 1) {
+      state.refs.set(`v2.${i}.0`, { sha: `tagobj-${i}`, type: "tag" });
+      state.tagObjects.set(`tagobj-${i}`, OTHER_SHA);
+    }
+    state.refs.set("v2.250.0", { sha: "tagobj-target", type: "tag" });
+    state.tagObjects.set("tagobj-target", TARGET_SHA);
+    const outcome = await allocate(depsOf(state));
+    expect(outcome).toMatchObject({ kind: "already-tagged", version: "v2.250.0", versions: ["v2.250.0"] });
+    // 251 tags at 100 per page is three list requests; the peeled
+    // commit.sha on each entry makes per-tag object GETs unnecessary.
+    expect(state.calls.filter((call) => call.url.includes("/tags?per_page=100")).length).toBe(3);
+    expect(state.calls.some((call) => call.url.includes("/git/tags/"))).toBe(false);
   });
 
   test("a draft Release without a ref is accounted for through the release list", async () => {
@@ -943,7 +984,7 @@ describe("production CLI allocation and gate binding over HTTP fakes", () => {
         // Zero registry writes of any kind: version refs were already exact.
         expect(calls.some((call) => call.method !== "GET" && call.url.includes("/v2/"))).toBe(false);
         const firstPost = calls.findIndex((call) => call.method === "POST");
-        const allocationGet = calls.findIndex((call) => call.url.includes("/git/matching-refs/"));
+        const allocationGet = calls.findIndex((call) => call.url.includes("/tags?per_page="));
         const versionGet = calls.findIndex((call) => call.url.includes("/manifests/v1.0.1"));
         expect(allocationGet).toBeGreaterThan(-1);
         expect(versionGet).toBeGreaterThan(-1);

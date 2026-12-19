@@ -1876,14 +1876,23 @@ describe("gate-verified publish-github", () => {
           },
         });
       }
-      if (url.includes("/git/matching-refs/tags/v") && method === "GET") {
-        return new Response(
-          JSON.stringify([...refs.entries()].map(([version, object]) => ({ ref: `refs/tags/${version}`, object }))),
-          { status: 200 }
-        );
+      if (url.includes("/tags?per_page=") && method === "GET") {
+        // Like GitHub's tag list: commit.sha is already peeled.
+        const search = new URL(url).searchParams;
+        const perPage = Number(search.get("per_page") ?? "100");
+        const page = Number(search.get("page") ?? "1");
+        const entries = [...refs.entries()].map(([version, object]) => ({
+          name: version,
+          commit: { sha: object.type === "tag" ? (tagObjects.get(object.sha) ?? object.sha) : object.sha },
+        }));
+        return new Response(JSON.stringify(entries.slice((page - 1) * perPage, page * perPage)), { status: 200 });
       }
       if (/\/releases\?/.test(url) && method === "GET") {
-        return new Response(JSON.stringify([...releases.values()]), { status: 200 });
+        const search = new URL(url).searchParams;
+        const perPage = Number(search.get("per_page") ?? "100");
+        const page = Number(search.get("page") ?? "1");
+        const entries = [...releases.values()];
+        return new Response(JSON.stringify(entries.slice((page - 1) * perPage, page * perPage)), { status: 200 });
       }
       const refMatch = /\/git\/ref\/tags\/(.+)$/.exec(url);
       if (refMatch && method === "GET") {

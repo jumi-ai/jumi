@@ -103,9 +103,15 @@ jobs:
           set -euo pipefail
           ARTIFACT_DIR="${RUNNER_TEMP}/nightly-artifact"
           mkdir -p "${ARTIFACT_DIR}"
-          # Single append site for step outputs (SC2129).
+          # Single append site for step outputs (SC2129). Flatten CR/LF in
+          # every value: reasons are built from diagnostic text and raw
+          # error files that can contain newlines, and a bare multi-line
+          # `key=value` entry makes the runner reject the whole output
+          # file, failing the gate before summary/reporting run.
           gout() {
-            printf '%s\n' "$1" >> "$GITHUB_OUTPUT"
+            local flat
+            flat="$(printf '%s' "$1" | tr '\r\n' '  ')"
+            printf '%s\n' "${flat}" >> "$GITHUB_OUTPUT"
           }
           gout "artifact-dir=${ARTIFACT_DIR}"
           HEAD_SHA="$(git rev-parse HEAD)"
@@ -222,7 +228,7 @@ jobs:
           gout "allocation-json=${ALLOCATION_JSON}"
           ALLOC_KIND="$(printf '%s' "${ALLOCATION}" | jq -r '.kind')"
           ALLOC_VERSION="$(printf '%s' "${ALLOCATION}" | jq -r '.version')"
-          ALLOC_EVIDENCE="$(printf '%s' "${ALLOCATION}" | jq -r '[.diagnostics[] | select(.disposition != "absent" and .disposition != "matching") | "\(.version) \(.resource) \(.disposition): \(.reason)"] | join("; ")')"
+          ALLOC_EVIDENCE="$(printf '%s' "${ALLOCATION}" | jq -r '[.diagnostics[] | select(.disposition != "absent" and .disposition != "matching") | "\(.version) \(.resource) \(.disposition): \(.reason | gsub("[\\r\\n]+"; " "))"] | join("; ")')"
           if [ "${ALLOC_KIND}" = "already-tagged" ]; then
             VERSION="${ALLOC_VERSION}"
             gout "version=${VERSION}"

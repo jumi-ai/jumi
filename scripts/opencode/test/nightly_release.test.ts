@@ -937,6 +937,17 @@ describe("nightly releasable target", () => {
     expect(yaml).toContain("printf 'missing-sides: %s\\n'");
   });
 
+  test("gate step outputs flatten newlines so multi-line reasons cannot break the output file", async () => {
+    const yaml = await nightlyYaml();
+    // Reasons are built from diagnostic text and raw error files that can
+    // contain newlines; `gout` must flatten them or the runner rejects
+    // the whole $GITHUB_OUTPUT file and the gate fails unreported.
+    expect(yaml).toContain("flat=\"$(printf '%s' \"$1\" | tr '\\r\\n' '  ')\"");
+    expect(yaml).toContain('printf \'%s\\n\' "${flat}" >> "$GITHUB_OUTPUT"');
+    // Diagnostic evidence is flattened at construction too.
+    expect(yaml).toContain('gsub("[\\\\r\\\\n]+"; " ")');
+  });
+
   test("the override publishes the same target the scheduled night resolved", async () => {
     const yaml = await nightlyYaml();
     // One publish step serves both the passing night and the override, and it

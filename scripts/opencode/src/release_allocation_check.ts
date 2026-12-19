@@ -31,6 +31,15 @@ import { createGitHubReleaseClient, PROMOTE_DIGEST_RE } from "./release_publicat
 /** Finite documented search bound: patch slots examined from the semver plan. */
 export const RELEASE_ALLOCATION_MAX_SLOTS = 100;
 
+/**
+ * Finite documented bound for paginated GitHub list scans (releases and
+ * tags): at 100 entries per page this covers 10,000 entries — far beyond
+ * this repository's few hundred — while still failing closed instead of
+ * paging forever if a list never ends.
+ */
+const RELEASE_ALLOCATION_LIST_MAX_PAGES = 100;
+const GITHUB_LIST_PAGE_SIZE = 100;
+
 export type AllocationSide = "reviewer" | "worker";
 type AllocationResource =
   "git-ref" | "release" | "reviewer-manifest" | "worker-manifest" | "source-reviewer" | "source-worker" | "target-tags";
@@ -349,8 +358,10 @@ function isGitHubNotFoundJson(text: string): boolean {
 }
 
 /**
- * Production read-only deps: canonical GitHub tag/Release lookups (refs
- * peeled through annotated tag objects, drafts accounted for via the
+ * Production read-only deps: canonical GitHub tag/Release lookups (the
+ * single tag ref peeled through its annotated tag object, target
+ * ownership read from the paginated tag list whose entries already carry
+ * the peeled `commit.sha`, drafts accounted for via the paginated
  * release list) and authenticated exact GHCR manifest GETs under the
  * runner's existing token. Never throws out of a lookup; failures are
  * `unknown` evidence.
@@ -449,9 +460,12 @@ export function remoteAllocationDeps(opts: {
         }
         // The by-tag lookup only returns published releases; account for
         // drafts through the authenticated release list (a draft can
-        // exist before its tag ref does).
-        for (let page = 1; page <= 5; page += 1) {
-          const list = await client.request("GET", `/releases?per_page=100&page=${page}`);
+        // exist before its tag ref does). Paginate until a short page
+        // proves the list is exhausted — this repository already has more
+        // releases than a handful of pages, so any small hard cap would
+        // classify every absent slot as unknown.
+        for (let page = 1; page <= RELEASE_ALLOCATION_LIST_MAX_PAGES; page += 1) {
+          const list = await client.request("GET", `/releases?per_page=${GITHUB_LIST_PAGE_SIZE}&page=${page}`);
           if (list.status !== 200) {
             return { kind: "unknown", detail: `GitHub release list -> ${list.status}: ${list.text.slice(0, 200)}` };
           }
@@ -471,44 +485,60 @@ export function remoteAllocationDeps(opts: {
               };
             }
           }
-          if (parsed.length < 100) return { kind: "absent" };
+          if (parsed.length < GITHUB_LIST_PAGE_SIZE) return { kind: "absent" };
         }
-        return { kind: "unknown", detail: "GitHub release list exceeds the searched pages" };
+        return {
+          kind: "unknown",
+          detail: `GitHub release list exceeds the searched pages (bound: ${RELEASE_ALLOCATION_LIST_MAX_PAGES} pages)`,
+        };
       } catch (error) {
         return { kind: "unknown", detail: error instanceof Error ? error.message : String(error) };
       }
     },
     async tagsOwnedByTarget() {
       try {
-        const refs = await client.request("GET", "/git/matching-refs/tags/v");
-        if (refs.status !== 200) {
-          return {
-            kind: "unknown",
-            detail: `GitHub matching-refs tags/v -> ${refs.status}: ${refs.text.slice(0, 200)}`,
-          };
-        }
-        const parsed = JSON.parse(refs.text) as unknown;
-        if (!Array.isArray(parsed)) return { kind: "unknown", detail: "GitHub matching-refs response is not an array" };
-        if (parsed.length >= 1000) return { kind: "unknown", detail: "GitHub matching-refs response may be truncated" };
+        // The paginated tag list gives one request per 100 tags and each
+        // entry's `commit.sha` is already the peeled commit (annotated
+        // tags included), so ownership costs a handful of requests
+        // instead of one tag-object GET per tag — hundreds of sequential
+        // calls against the runner token's hourly budget.
         const versions: string[] = [];
-        for (const entry of parsed) {
-          if (!isRecord(entry) || typeof entry.ref !== "string" || !isRecord(entry.object)) {
-            return { kind: "unknown", detail: "GitHub matching-refs entry is malformed" };
+        for (let page = 1; page <= RELEASE_ALLOCATION_LIST_MAX_PAGES; page += 1) {
+          const tags = await client.request("GET", `/tags?per_page=${GITHUB_LIST_PAGE_SIZE}&page=${page}`);
+          if (tags.status !== 200) {
+            return {
+              kind: "unknown",
+              detail: `GitHub tags list page ${page} -> ${tags.status}: ${tags.text.slice(0, 200)}`,
+            };
           }
-          const version = entry.ref.replace("refs/tags/", "");
-          if (!parseVersionTag(version)) continue;
-          const refSha = typeof entry.object.sha === "string" ? entry.object.sha : "";
-          const refType = typeof entry.object.type === "string" ? entry.object.type : "";
-          if (!refSha || (refType !== "commit" && refType !== "tag")) {
-            return { kind: "unknown", detail: `GitHub matching ref ${entry.ref} is missing a commit/tag object` };
+          const parsed = JSON.parse(tags.text) as unknown;
+          if (!Array.isArray(parsed)) {
+            return { kind: "unknown", detail: "GitHub tags list response is not an array" };
           }
-          const peeled = (await client.peeledCommit(refSha, refType)).trim().toLowerCase();
-          if (!/^[0-9a-f]{40}$/.test(peeled)) {
-            return { kind: "unknown", detail: `GitHub matching ref ${entry.ref} peeled to ${JSON.stringify(peeled)}` };
+          for (const entry of parsed) {
+            if (!isRecord(entry) || typeof entry.name !== "string") {
+              return { kind: "unknown", detail: "GitHub tags list entry is malformed" };
+            }
+            const version = entry.name;
+            if (!parseVersionTag(version)) continue;
+            const commitSha =
+              isRecord(entry.commit) && typeof entry.commit.sha === "string"
+                ? entry.commit.sha.trim().toLowerCase()
+                : "";
+            if (!/^[0-9a-f]{40}$/.test(commitSha)) {
+              return {
+                kind: "unknown",
+                detail: `GitHub tag ${version} does not carry a peeled commit sha (got ${JSON.stringify(commitSha)})`,
+              };
+            }
+            if (commitSha === targetSha) versions.push(version);
           }
-          if (peeled === targetSha) versions.push(version);
+          if (parsed.length < GITHUB_LIST_PAGE_SIZE) return { kind: "ok", versions };
         }
-        return { kind: "ok", versions };
+        return {
+          kind: "unknown",
+          detail: `GitHub tags list exceeds the searched pages (bound: ${RELEASE_ALLOCATION_LIST_MAX_PAGES} pages)`,
+        };
       } catch (error) {
         return { kind: "unknown", detail: error instanceof Error ? error.message : String(error) };
       }
