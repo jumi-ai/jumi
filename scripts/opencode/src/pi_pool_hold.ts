@@ -200,7 +200,12 @@ export function toMs(value: unknown): number {
   return Number.isFinite(n) ? n : 0;
 }
 
-export { MemoryPiPoolHoldStore, PgPiPoolHoldStore } from "./pi_pool_hold_store.ts";
+export {
+  MemoryPiPoolHoldStore,
+  PgPiPoolHoldStore,
+  piPoolHoldRecordFromState,
+  piPoolUnavailableUntil,
+} from "./pi_pool_hold_store.ts";
 
 // --- Markers and errors ---
 

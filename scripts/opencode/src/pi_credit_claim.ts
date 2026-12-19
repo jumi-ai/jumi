@@ -54,7 +54,6 @@ interface RecoveryClaim {
   pool: string;
   token: string;
   generation: number;
-  untilMs: number;
   failedRecoveries: number;
   settled: boolean;
 }
@@ -98,7 +97,6 @@ export function createPiCreditClaimGate(deps: PiCreditClaimGateDeps): PiCreditCl
       capture.lost = true;
       return false;
     }
-    claim.untilMs = now() + claimLeaseMs;
     return true;
   };
 
@@ -220,7 +218,6 @@ export function createPiCreditClaimGate(deps: PiCreditClaimGateDeps): PiCreditCl
           pool,
           token,
           generation: result.state.generation,
-          untilMs,
           failedRecoveries: result.state.failedRecoveries,
           settled: false,
         };

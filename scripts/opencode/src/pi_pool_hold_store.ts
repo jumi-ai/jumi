@@ -43,7 +43,12 @@ function clearClaimFields(state: PiPoolHoldState): void {
   delete state.recoveryClaimOwner;
 }
 
-function stateToRecord(state: PiPoolHoldState, untilMs?: number): PiPoolHoldRecord {
+/**
+ * The one state→record mapping every reader shares: the pool-hold stores
+ * and the credit-hold job flow both project durable pool state onto the
+ * legacy record shape through here, so a new record field is added once.
+ */
+export function piPoolHoldRecordFromState(state: PiPoolHoldState, untilMs?: number): PiPoolHoldRecord {
   const record: PiPoolHoldRecord = {
     pool: state.pool,
     untilMs: untilMs ?? state.heldUntilMs ?? 0,
@@ -69,12 +74,27 @@ function hasLiveClaim(state: PiPoolHoldState | undefined, nowMs: number): boolea
 }
 
 /**
- * Deadline a legacy `recordHold`/`getHold` caller must respect: the live
- * claim deadline while a recovery claim owns the pool, else the hold
- * deadline.
+ * The one pool-availability rule every reader shares: the deadline at
+ * which a pool next becomes available, when it is unavailable at `nowMs`.
+ * A live recovery claim owns the pool, so its deadline governs (in every
+ * reachable state the hold it was claimed from has already expired);
+ * otherwise an active hold deadline governs. Cleared, absent, and expired
+ * pools are available.
+ */
+export function piPoolUnavailableUntil(state: PiPoolHoldState | undefined, nowMs: number): number | undefined {
+  if (!state) return undefined;
+  if (hasLiveClaim(state, nowMs)) return state.recoveryClaimUntilMs;
+  return state.heldUntilMs !== null && state.heldUntilMs > nowMs ? state.heldUntilMs : undefined;
+}
+
+/**
+ * Deadline a legacy `recordHold`/`getHold` caller must respect: the one
+ * shared availability rule (`piPoolUnavailableUntil`), falling back to
+ * the raw hold deadline so an expired hold still reports its past
+ * deadline to callers that filter on `> nowMs` themselves.
  */
 function effectiveRecordUntilMs(state: PiPoolHoldState, nowMs: number): number {
-  return hasLiveClaim(state, nowMs) ? state.recoveryClaimUntilMs! : (state.heldUntilMs ?? 0);
+  return piPoolUnavailableUntil(state, nowMs) ?? state.heldUntilMs ?? 0;
 }
 
 export class MemoryPiPoolHoldStore implements PiPoolHoldStore {
@@ -97,8 +117,9 @@ export class MemoryPiPoolHoldStore implements PiPoolHoldStore {
       // A live recovery claim owns the pool: idempotent at its deadline
       // (mirroring the Postgres `held_until` projection old pods read),
       // never a fresh hold that would erase the claim.
-      if (hasLiveClaim(existing, nowMs)) return stateToRecord(existing!, effectiveRecordUntilMs(existing!, nowMs));
-      if (isActiveHold(existing, nowMs)) return stateToRecord(existing!);
+      if (hasLiveClaim(existing, nowMs))
+        return piPoolHoldRecordFromState(existing!, effectiveRecordUntilMs(existing!, nowMs));
+      if (isActiveHold(existing, nowMs)) return piPoolHoldRecordFromState(existing!);
       const next: PiPoolHoldState = {
         pool: key,
         heldUntilMs: nowMs + normalizeHoldMs(holdMs),
@@ -109,7 +130,7 @@ export class MemoryPiPoolHoldStore implements PiPoolHoldStore {
         generation: (existing?.generation ?? 0) + 1,
       };
       this.holds.set(key, next);
-      return stateToRecord(next);
+      return piPoolHoldRecordFromState(next);
     });
   }
 
@@ -117,7 +138,7 @@ export class MemoryPiPoolHoldStore implements PiPoolHoldStore {
     const key = normalizePool(pool);
     return this.locked(() => {
       const existing = this.holds.get(key);
-      if (isActiveHold(existing, nowMs)) return stateToRecord(existing!);
+      if (isActiveHold(existing, nowMs)) return piPoolHoldRecordFromState(existing!);
       // Expired but not yet recovered: only a recovery claimant may move
       // the pool from here, never an ordinary first-outage report.
       if (existing?.heldUntilMs != null) return undefined;
@@ -130,7 +151,7 @@ export class MemoryPiPoolHoldStore implements PiPoolHoldStore {
         generation: (existing?.generation ?? 0) + 1,
       };
       this.holds.set(key, next);
-      return stateToRecord(next);
+      return piPoolHoldRecordFromState(next);
     });
   }
 
@@ -139,9 +160,9 @@ export class MemoryPiPoolHoldStore implements PiPoolHoldStore {
     if (!existing || existing.heldUntilMs === null) return undefined;
     if (nowMs !== undefined) {
       const untilMs = effectiveRecordUntilMs(existing, nowMs);
-      return untilMs > nowMs ? stateToRecord(existing, untilMs) : undefined;
+      return untilMs > nowMs ? piPoolHoldRecordFromState(existing, untilMs) : undefined;
     }
-    return stateToRecord(existing);
+    return piPoolHoldRecordFromState(existing);
   }
 
   async getPoolState(pool: string): Promise<PiPoolHoldState | undefined> {
@@ -244,7 +265,7 @@ export class MemoryPiPoolHoldStore implements PiPoolHoldStore {
       existing.firstRejectedAtMs = nowMs;
       existing.generation += 1;
       clearClaimFields(existing);
-      return stateToRecord(existing);
+      return piPoolHoldRecordFromState(existing);
     });
   }
 }
@@ -390,7 +411,7 @@ export class PgPiPoolHoldStore implements PiPoolHoldStore {
       const row = rows[0];
       if (!row) throw new Error("pi pool hold write returned no row");
       const state = pgRowToState(row);
-      return stateToRecord(state, effectiveRecordUntilMs(state, nowMs));
+      return piPoolHoldRecordFromState(state, effectiveRecordUntilMs(state, nowMs));
     } catch (err) {
       wrapSqlError(err);
     }
@@ -429,9 +450,9 @@ export class PgPiPoolHoldStore implements PiPoolHoldStore {
         )
       );
       const row = rows[0];
-      if (row) return stateToRecord(pgRowToState(row));
+      if (row) return piPoolHoldRecordFromState(pgRowToState(row));
       const current = await this.readStateRow(key);
-      if (current && isActiveHold(current, nowMs)) return stateToRecord(current);
+      if (current && isActiveHold(current, nowMs)) return piPoolHoldRecordFromState(current);
       return undefined;
     } catch (err) {
       wrapSqlError(err);
@@ -445,9 +466,9 @@ export class PgPiPoolHoldStore implements PiPoolHoldStore {
       if (!state || state.heldUntilMs === null) return undefined;
       if (nowMs !== undefined) {
         const untilMs = effectiveRecordUntilMs(state, nowMs);
-        return untilMs > nowMs ? stateToRecord(state, untilMs) : undefined;
+        return untilMs > nowMs ? piPoolHoldRecordFromState(state, untilMs) : undefined;
       }
-      return stateToRecord(state);
+      return piPoolHoldRecordFromState(state);
     } catch (err) {
       wrapSqlError(err);
     }
@@ -617,7 +638,7 @@ export class PgPiPoolHoldStore implements PiPoolHoldStore {
         )
       );
       const row = rows[0];
-      return row ? stateToRecord(pgRowToState(row)) : undefined;
+      return row ? piPoolHoldRecordFromState(pgRowToState(row)) : undefined;
     } catch (err) {
       wrapSqlError(err);
     }

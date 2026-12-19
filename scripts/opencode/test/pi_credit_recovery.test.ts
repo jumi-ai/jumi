@@ -9,9 +9,12 @@ import {
   isPiCreditDeferError,
   MemoryPiPoolHoldStore,
   PI_CREDIT_POOL_HOLD_DEFAULT_MS,
+  type PiPoolHoldState,
   type PiPoolHoldStore,
   parsePiCreditDeferMarker,
   piCreditHoldMsForFailedRecoveries,
+  piPoolHoldRecordFromState,
+  piPoolUnavailableUntil,
 } from "../src/pi_pool_hold.ts";
 import {
   PI_CREDIT_EXHAUSTED_REASON,
@@ -267,6 +270,50 @@ describe("pi credit recovery schedule", () => {
     expect(reopened.untilMs).toBe(expiry + 3_000 + 6 * H);
     expect(reopened.failedRecoveries).toBe(0);
     expect((await store.getPoolState("pool-a"))?.cleared).toBeUndefined();
+  });
+
+  test("one shared record mapping and availability rule drives store and flow readers", () => {
+    const now = 10_000_000;
+    const base: PiPoolHoldState = {
+      pool: "pool-a",
+      heldUntilMs: now + 60_000,
+      firstRejectedAtMs: now - 60_000,
+      failedRecoveries: 2,
+      generation: 7,
+    };
+    // Active hold with no claim: the hold deadline governs.
+    expect(piPoolUnavailableUntil(base, now)).toBe(now + 60_000);
+    expect(piPoolHoldRecordFromState(base)).toEqual({
+      pool: "pool-a",
+      untilMs: now + 60_000,
+      firstRejectedAtMs: now - 60_000,
+      failedRecoveries: 2,
+      generation: 7,
+    });
+    // A live claim owns the pool: its deadline governs the one rule, and
+    // the record projection carries the claim fields through.
+    const claimed: PiPoolHoldState = {
+      ...base,
+      recoveryClaimId: "claim-a",
+      recoveryClaimUntilMs: now + 30_000,
+    };
+    expect(piPoolUnavailableUntil(claimed, now)).toBe(now + 30_000);
+    expect(piPoolHoldRecordFromState(claimed, piPoolUnavailableUntil(claimed, now))).toEqual({
+      pool: "pool-a",
+      untilMs: now + 30_000,
+      firstRejectedAtMs: now - 60_000,
+      failedRecoveries: 2,
+      generation: 7,
+      recoveryClaimId: "claim-a",
+      recoveryClaimUntilMs: now + 30_000,
+    });
+    // Expired hold with an expired claim, a cleared pool, and an absent
+    // pool are all available.
+    expect(
+      piPoolUnavailableUntil({ ...claimed, heldUntilMs: now - 1, recoveryClaimUntilMs: now - 1 }, now)
+    ).toBeUndefined();
+    expect(piPoolUnavailableUntil({ ...base, heldUntilMs: null, cleared: true }, now)).toBeUndefined();
+    expect(piPoolUnavailableUntil(undefined, now)).toBeUndefined();
   });
 
   test("overlapping first-outage reports advance the generation only once", async () => {

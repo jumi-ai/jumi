@@ -32,6 +32,8 @@ import {
   type PiPoolHoldRecord,
   type PiPoolHoldState,
   type PiPoolHoldStore,
+  piPoolHoldRecordFromState,
+  piPoolUnavailableUntil,
 } from "./pi_pool_hold.ts";
 import { checkPiHandoff, type PiDataScope, type PiProfileCatalog, type PiResolvedRoute } from "./pi_profiles.ts";
 
@@ -123,39 +125,11 @@ function createPiCreditRuntime(opts: {
     }
   };
 
-  const recordFromState = (state: PiPoolHoldState, untilMs: number): PiPoolHoldRecord => {
-    const record: PiPoolHoldRecord = {
-      pool: state.pool,
-      untilMs,
-      firstRejectedAtMs: state.firstRejectedAtMs,
-      failedRecoveries: state.failedRecoveries,
-      generation: state.generation,
-    };
-    if (state.recoveryClaimId !== undefined) record.recoveryClaimId = state.recoveryClaimId;
-    if (state.recoveryClaimUntilMs !== undefined) record.recoveryClaimUntilMs = state.recoveryClaimUntilMs;
-    return record;
-  };
-
-  /** Deadline at which this pool next becomes available, when it is unavailable now. */
-  const unavailableUntil = (state: PiPoolHoldState | undefined, nowMs: number): number | undefined => {
-    if (!state) return undefined;
-    if (state.heldUntilMs !== null && state.heldUntilMs > nowMs) return state.heldUntilMs;
-    if (
-      state.heldUntilMs !== null &&
-      state.recoveryClaimId !== undefined &&
-      state.recoveryClaimUntilMs !== undefined &&
-      state.recoveryClaimUntilMs > nowMs
-    ) {
-      return state.recoveryClaimUntilMs;
-    }
-    return undefined;
-  };
-
   const readHold = async (route: PiResolvedRoute): Promise<PiPoolHoldRecord | undefined> => {
     const state = await readState(route);
     if (!state) return undefined;
-    const untilMs = unavailableUntil(state, now());
-    return untilMs !== undefined ? recordFromState(state, untilMs) : undefined;
+    const untilMs = piPoolUnavailableUntil(state, now());
+    return untilMs !== undefined ? piPoolHoldRecordFromState(state, untilMs) : undefined;
   };
 
   const logSkip = (route: PiResolvedRoute, untilMs: number) => {
@@ -175,7 +149,7 @@ function createPiCreditRuntime(opts: {
         claimLeaseMs,
         claimOwner,
         readState,
-        unavailableUntil,
+        unavailableUntil: piPoolUnavailableUntil,
         logSkip,
       })
     : undefined;
