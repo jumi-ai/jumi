@@ -1324,11 +1324,17 @@ describe("fresh GitHub Pi admission at the leased worker boundary", () => {
       // The structural #1395 store was probed with the GitHub issue key
       // and the gate stood aside before its open-PR scan: no fresh read,
       // no skip settlement, no PR creation or scheduling from this gate.
-      // Dispatch reached checkout (whose seam then stops the run),
-      // where #1395 recovery resumes the recorded publication.
-      expect(keys).toEqual([{ forge: "github", owner: OWNER, repo: REPO, issueNumber: ISSUE }]);
+      // Dispatch reached #1395 recovery, which probes the same store a
+      // second time and resumes the recorded publication before any
+      // checkout or model work; the minimal structural stub record
+      // cannot bind generation/task, so recovery settles it visibly.
+      expect(keys).toEqual([
+        { forge: "github", owner: OWNER, repo: REPO, issueNumber: ISSUE },
+        { forge: "github", owner: OWNER, repo: REPO, issueNumber: ISSUE },
+      ]);
       expect(api.callsTo("listOpenPulls")).toHaveLength(0);
-      expect(counters.checkout).toBe(1);
+      expect(counters.checkout).toBe(0);
+      expect(counters.session).toBe(0);
       const row = await store.get(1);
       expect(row?.resultReason ?? "").not.toContain("already works on");
       expect(api.callsTo("createPullRequest")).toHaveLength(0);

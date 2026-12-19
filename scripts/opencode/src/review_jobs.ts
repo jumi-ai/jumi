@@ -38,6 +38,12 @@ import {
 import { memoryMergeDefaultClearShouldClear } from "./merge_default_clear.ts";
 import { type PiAttemptStamp, piAttemptStampFromRecord, piAttemptStampToRecord } from "./pi_attempt.ts";
 import { PI_CONFLICT_BASE_MOVED_PREFIX } from "./pi_conflict_retry.ts";
+import {
+  MemoryPiFirstPrPublicationStore,
+  PgPiFirstPrPublicationStore,
+  PI_FIRST_PR_PUBLICATION_SCHEMA_SQL,
+  type PiFirstPrPublicationStore,
+} from "./pi_first_pr_store.ts";
 import { PI_FOLLOWUP_ABORT_RECOVERY_SCHEMA_SQL } from "./pi_followup_abort_store.ts";
 import { parseSkipWhy } from "./pr_decision.ts";
 import {
@@ -669,6 +675,8 @@ export interface ReviewJobStore {
   readonly sits: RouterSitStore;
   /** Durable writer provenance for published PR heads. Old heads stay unknown; never guessed from prose. */
   readonly provenance: ProvenanceStore;
+  /** Durable GitHub Pi first-PR publication record per issue (jumi#1395). */
+  readonly firstPrPublications: PiFirstPrPublicationStore;
   /** Previous-round worker notes, keyed by forge/owner/repo/issue. Sibling of the issue latch rows. */
   readonly handoffs: HandoffStore;
   /** Single-slot strict-refresh queue (one active refresh per repo and target branch). */
@@ -1611,6 +1619,7 @@ export class MemoryReviewJobStore implements ReviewJobStore {
   });
   readonly sits = new MemoryRouterSitStore();
   readonly provenance = new MemoryProvenanceStore();
+  readonly firstPrPublications = new MemoryPiFirstPrPublicationStore();
   readonly handoffs = new MemoryHandoffStore();
   readonly strictSlots = new MemoryStrictRefreshSlotStore();
   readonly wakeCauses = new MemoryFollowUpWakeCauseStore();
@@ -4707,6 +4716,7 @@ const REQUIRED_LEDGER_TABLES = [
   "automerge_reconcile_cause",
   "push_confirm",
   "push_confirm_cause",
+  "pi_first_pr_publications",
 ] as const;
 
 const REQUIRED_REVIEW_JOB_COLUMNS = [
@@ -4833,6 +4843,7 @@ export class PgReviewJobStore implements ReviewJobStore {
   readonly skipLatches: PgSkipLatchStore;
   readonly sits: PgRouterSitStore;
   readonly provenance: PgProvenanceStore;
+  readonly firstPrPublications: PgPiFirstPrPublicationStore;
   readonly handoffs: PgHandoffStore;
   readonly strictSlots: PgStrictRefreshSlotStore;
   readonly wakeCauses: PgFollowUpWakeCauseStore;
@@ -4843,6 +4854,7 @@ export class PgReviewJobStore implements ReviewJobStore {
     this.skipLatches = new PgSkipLatchStore(sql);
     this.sits = new PgRouterSitStore(sql);
     this.provenance = new PgProvenanceStore(sql);
+    this.firstPrPublications = new PgPiFirstPrPublicationStore(sql);
     this.handoffs = new PgHandoffStore(sql);
     this.strictSlots = new PgStrictRefreshSlotStore(sql);
     this.wakeCauses = new PgFollowUpWakeCauseStore(sql);
@@ -4860,6 +4872,7 @@ export class PgReviewJobStore implements ReviewJobStore {
         await tx.unsafe(MAINTAINER_WAITS_SCHEMA_SQL);
         await tx.unsafe(REVIEW_KICKS_SCHEMA_SQL);
         await tx.unsafe(PROVENANCE_SCHEMA_SQL);
+        await tx.unsafe(PI_FIRST_PR_PUBLICATION_SCHEMA_SQL);
         // Widen the pr_publication_intents status CHECK for live databases
         // where CREATE TABLE IF NOT EXISTS is a no-op (see provenance.ts).
         await widenPublicationIntentsStatusCheck(tx);

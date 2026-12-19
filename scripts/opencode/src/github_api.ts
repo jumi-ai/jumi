@@ -214,6 +214,10 @@ type GraphqlError = { message?: string };
 const PAGE_SIZE = 50;
 const JOB_PAGE_SIZE = 100;
 const MAX_PAGES = 40;
+// `listPulls` completeness reads (first-PR recovery absence proof) must not
+// reuse the shared 40-page list cap: they page at 100 rows until a short
+// page ends the history, however many pulls the repository has accumulated.
+const PULL_HISTORY_PAGE_SIZE = 100;
 /** PRs per `closingIssuesReferences` batch request (one GraphQL alias each). */
 const CLOSING_BATCH_SIZE = 50;
 const LOG_MAX_BYTES = 1_048_576;
@@ -1200,6 +1204,34 @@ export class GithubAPI {
   async listOpenPulls(owner: string, repo: string): Promise<Pull[]> {
     const pulls = await this.getPages<GithubPR>(`/repos/${this.repoPath(owner, repo)}/pulls?state=open`);
     return pulls.map(toPull);
+  }
+
+  /**
+   * Complete pull history in one state, fully paged (jumi#1395). Pages at
+   * `per_page=100` until a short page without reusing the shared list page
+   * cap: an exactly-full final page is followed by one more page, which
+   * comes back short (empty at the exact end), so repositories past any
+   * fixed page count still resolve completely instead of wedging on an
+   * incomplete error. A non-list page throws incomplete and a thrown read
+   * (including a rate limit, which the caller waits on) propagates
+   * untouched, so callers never treat a partial history as proof of
+   * absence.
+   */
+  async listPulls(owner: string, repo: string, opts?: { state?: "open" | "closed" | "all" }): Promise<Pull[]> {
+    const state = opts?.state ?? "all";
+    if (state !== "open" && state !== "closed" && state !== "all") {
+      throw new Error(`GitHub API listPulls → invalid state ${String(state)}`);
+    }
+    const results: GithubPR[] = [];
+    for (let page = 1; ; page += 1) {
+      const batch = await this.get<GithubPR[]>(
+        `/repos/${this.repoPath(owner, repo)}/pulls?state=${state}&per_page=${PULL_HISTORY_PAGE_SIZE}&page=${page}`
+      );
+      if (!Array.isArray(batch)) throw new Error("GitHub API listPulls → incomplete: page is not a list");
+      results.push(...batch);
+      if (batch.length < PULL_HISTORY_PAGE_SIZE) break;
+    }
+    return results.map(toPull);
   }
 
   /**
