@@ -36,7 +36,12 @@ import {
 import type { PiProfileCatalog } from "../src/pi_profiles.ts";
 import { PI_CREDIT_EXHAUSTED_REASON, piAdapterQuota } from "../src/pi_profiles.ts";
 import { encodeQuotaWaitMarker } from "../src/quota.ts";
-import { MemoryReviewJobStore, type ReviewJobRecord } from "../src/review_jobs.ts";
+import {
+  BACKOFF_ERROR_PREFIXES,
+  isBackoffMarker,
+  MemoryReviewJobStore,
+  type ReviewJobRecord,
+} from "../src/review_jobs.ts";
 import { processEngineTick } from "../src/server.ts";
 import { readStuckLatch } from "../src/stuck.ts";
 import { processWorkerTick } from "../src/worker.ts";
@@ -238,6 +243,9 @@ describe("pi pool hold ledger and markers", () => {
     expect(PI_CREDIT_HANDOFF_RETRY_PREFIX).toBe("credit-handoff-retry:");
     expect(isPiCreditDeferMarker(marker)).toBe(true);
     expect(isPiCreditHandoffRetryMarker(marker)).toBe(false);
+    expect(BACKOFF_ERROR_PREFIXES).toContain(PI_CREDIT_DEFER_PREFIX);
+    expect(BACKOFF_ERROR_PREFIXES).toContain(PI_CREDIT_HANDOFF_RETRY_PREFIX);
+    expect(isBackoffMarker(marker)).toBe(true);
     const parsed: PiCreditDeferMarker | undefined = parsePiCreditDeferMarker(marker);
     expect(parsed?.pool).toBe("pool-a");
     expect(parsed?.untilMs).toBe(2_000_000);
@@ -246,6 +254,7 @@ describe("pi pool hold ledger and markers", () => {
     expect(describePiCreditDeferWait(marker, 1_500_000)).toContain("next eligible at");
     const fresh = encodePiCreditHandoffRetryMarker({ pool: "pool-a" });
     expect(isPiCreditHandoffRetryMarker(fresh)).toBe(true);
+    expect(isBackoffMarker(fresh)).toBe(true);
     expect(describePiCreditDeferWait(fresh, 1_500_000)).toContain("fresh checkout");
   });
 

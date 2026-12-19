@@ -18,6 +18,7 @@
  */
 
 import { EngineFailedError } from "./engine.ts";
+import { payloadGenerationOf } from "./followup_wake_causes.ts";
 import { RUNNER_CREDIT_COOLDOWN_DEFAULT_MS } from "./runner_cooldown.ts";
 import { type SqlClient, wrapSqlError } from "./sql_client.ts";
 
@@ -35,6 +36,8 @@ export const PI_CREDIT_POOL_HOLD_DEFAULT_MS = RUNNER_CREDIT_COOLDOWN_DEFAULT_MS;
 
 export const PI_CREDIT_DEFER_PREFIX = "credit-defer:";
 export const PI_CREDIT_HANDOFF_RETRY_PREFIX = "credit-handoff-retry:";
+/** Every credit wait marker prefix (pool deferral and fresh-checkout retry). */
+export const PI_CREDIT_WAIT_PREFIXES = [PI_CREDIT_DEFER_PREFIX, PI_CREDIT_HANDOFF_RETRY_PREFIX] as const;
 
 export interface PiPoolHoldRecord {
   pool: string;
@@ -277,7 +280,7 @@ export function isPiCreditHandoffRetryMarker(error: string | null | undefined): 
 
 /** Any queued wait marker produced by a Pi credit hold or fresh-checkout retry. */
 export function isPiCreditWaitMarker(error: string | null | undefined): boolean {
-  return isPiCreditDeferMarker(error) || isPiCreditHandoffRetryMarker(error);
+  return typeof error === "string" && PI_CREDIT_WAIT_PREFIXES.some((prefix) => error.startsWith(prefix));
 }
 
 export function parsePiCreditDeferMarker(error: string | null | undefined): PiCreditDeferMarker | undefined {
@@ -429,9 +432,7 @@ export async function inspectPiCreditFence(
   if (!row) return "stale";
   if (row.cancelRequested === true || row.state === "cancelled") return "cancelled";
   if (row.state !== "leased" || row.leasedBy !== fence.leasedBy) return "stale";
-  const payload = row.payload as { generation?: unknown } | null | undefined;
-  const generation = typeof payload?.generation === "number" ? payload.generation : 0;
-  if (generation !== fence.generation) return "stale";
+  if (payloadGenerationOf(row.payload) !== fence.generation) return "stale";
   if (row.resultMarkdown || row.resultReason) return "stale";
   return "ok";
 }

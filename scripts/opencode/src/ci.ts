@@ -98,7 +98,7 @@ export const CI_ABSENT_NOTE = "This repository has no CI checks on this head.";
 export const CI_LOOKUP_BACKOFF_MS = [15_000, 30_000, 60_000, 120_000, 300_000] as const;
 export const CI_LOOKUP_MAX_ATTEMPTS = 8;
 export const CI_LOOKUP_BUDGET_MS = 10 * 60 * 1000;
-const CI_LOOKUP_RETRY_PREFIX = "ci-lookup-retry:";
+export const CI_LOOKUP_RETRY_PREFIX = "ci-lookup-retry:";
 
 /**
  * Router-side waiting markers for review rows whose CI is not yet ready.
@@ -107,8 +107,8 @@ const CI_LOOKUP_RETRY_PREFIX = "ci-lookup-retry:";
  * without any forge access. The CI-completion wake promotes the same row to
  * dispatchable; the Job's own CI check stays as a race backstop.
  */
-const CI_PENDING_WAIT_PREFIX = "ci-wait-pending:";
-const CI_ABSENT_WAIT_PREFIX = "ci-wait-absent:";
+export const CI_PENDING_WAIT_PREFIX = "ci-wait-pending:";
+export const CI_ABSENT_WAIT_PREFIX = "ci-wait-absent:";
 /** Fallback so a missed wake does not hide a pending row forever. */
 const CI_PENDING_WAIT_FALLBACK_MS = 24 * 60 * 60 * 1000;
 

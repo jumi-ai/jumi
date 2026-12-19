@@ -10,6 +10,7 @@
  * synthetic attempt stamp, result save, or partial publication.
  */
 
+import { payloadGenerationOf } from "./followup_wake_causes.ts";
 import type { PiAttemptRole, PiAttemptStamp } from "./pi_attempt.ts";
 import {
   carriedPiRetryMarker,
@@ -298,11 +299,6 @@ type SettleStore = {
 
 export type PiCreditSettleOutcome = "handled" | "cancelled" | "unhandled";
 
-function rowGeneration(row: SettleRow | undefined): number {
-  const payload = row?.payload as { generation?: unknown } | null | undefined;
-  return typeof payload?.generation === "number" ? payload.generation : 0;
-}
-
 /**
  * Handle a Pi credit deferral or fence failure in a tick catch. Returns
  * `"cancelled"` when cancellation wins (caller runs existing cancelled
@@ -350,7 +346,7 @@ export async function settlePiCreditFailure(opts: {
     logger(`[diag] pi credit stale ${role} job=${row.jobKey} reason=lease-lost`);
     return "handled";
   }
-  if (err.generation !== undefined && rowGeneration(fresh) !== err.generation) {
+  if (err.generation !== undefined && payloadGenerationOf(fresh.payload) !== err.generation) {
     logger(`[diag] pi credit stale ${role} job=${row.jobKey} reason=generation-changed`);
     return "handled";
   }
@@ -399,7 +395,7 @@ export async function settlePiCreditFailure(opts: {
       logger(`[diag] pi credit stale ${role} job=${row.jobKey} reason=lease-lost`);
       return "handled";
     }
-    if (err.generation !== undefined && rowGeneration(after) !== err.generation) {
+    if (err.generation !== undefined && payloadGenerationOf(after.payload) !== err.generation) {
       logger(`[diag] pi credit stale ${role} job=${row.jobKey} reason=generation-changed`);
       return "handled";
     }

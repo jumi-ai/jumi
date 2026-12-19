@@ -9,7 +9,15 @@ import {
   handleRecoveryReopen as handleRecoveryReopenForJobs,
   isRecoveryReopenAction,
 } from "./board_recovery_closure.ts";
-import { CI_PENDING_REASON, isCiLookupRetryMarker, isCiWaitMarker, isCiWaitSkipReason } from "./ci.ts";
+import {
+  CI_ABSENT_WAIT_PREFIX,
+  CI_LOOKUP_RETRY_PREFIX,
+  CI_PENDING_REASON,
+  CI_PENDING_WAIT_PREFIX,
+  isCiLookupRetryMarker,
+  isCiWaitMarker,
+  isCiWaitSkipReason,
+} from "./ci.ts";
 import {
   applyQueuedCiWaitChangeMemory,
   applyQueuedCiWaitChangePg,
@@ -27,7 +35,12 @@ import {
 } from "./followup_wake_causes.ts";
 import { GITHUB_RATE_LIMIT_WAIT_PREFIX, isGithubRateLimitWaitMarker } from "./github_rate_limit.ts";
 import { type HandoffStore, ISSUE_HANDOFFS_SCHEMA_SQL, MemoryHandoffStore, PgHandoffStore } from "./handoff.ts";
-import { INFRA_BREAKER_CONSECUTIVE, INFRA_BREAKER_COOLDOWN_MS, isInfraRetryMarker } from "./infra.ts";
+import {
+  INFRA_BREAKER_CONSECUTIVE,
+  INFRA_BREAKER_COOLDOWN_MS,
+  INFRA_RETRY_PREFIX,
+  isInfraRetryMarker,
+} from "./infra.ts";
 import {
   disabledKickWhy,
   isKickableReviewRow,
@@ -38,11 +51,13 @@ import {
 import { memoryMergeDefaultClearShouldClear } from "./merge_default_clear.ts";
 import { type PiAttemptStamp, piAttemptStampFromRecord, piAttemptStampToRecord } from "./pi_attempt.ts";
 import { PI_CONFLICT_BASE_MOVED_PREFIX } from "./pi_conflict_retry.ts";
+import { PI_FINAL_RETRY_PREFIX } from "./pi_final_retry.ts";
 import { PI_FOLLOWUP_ABORT_RECOVERY_SCHEMA_SQL } from "./pi_followup_abort_store.ts";
 import {
   isPiCreditWaitMarker,
   MemoryPiPoolHoldStore,
   PgPiPoolHoldStore,
+  PI_CREDIT_WAIT_PREFIXES,
   PI_POOL_HOLDS_SCHEMA_SQL,
   type PiPoolHoldStore,
 } from "./pi_pool_hold.ts";
@@ -61,10 +76,15 @@ import {
   type PushConfirmStore,
 } from "./push_confirm.ts";
 import type { EnqueueResult } from "./queue.ts";
-import { isQuotaWaitMarker } from "./quota.ts";
+import { QUOTA_WAIT_PREFIX } from "./quota.ts";
 import { canonicalKickCoords, type RequeueForgeSnapshot, requeueForgeRefusal } from "./requeue_gate.ts";
 import { BODY_ONLY_REVIEW_ACTION, isTerminalSkipReason, type PersistReviewResult, reviewJobKey } from "./review.ts";
-import { isConflictLookupRetryMarker, isConflictWaitMarker } from "./review_conflict.ts";
+import {
+  CONFLICT_LOOKUP_RETRY_PREFIX,
+  CONFLICT_WAIT_PREFIX,
+  isConflictLookupRetryMarker,
+  isConflictWaitMarker,
+} from "./review_conflict.ts";
 import type { NewReviewFindingRow, ReviewFindingTotalsRow } from "./review_findings.ts";
 import {
   findingForgeMatches,
@@ -103,6 +123,7 @@ import {
   type SkipLatchStore,
 } from "./skip_latches.ts";
 import { createBunSqlClient, pgTextArrayLiteral, type SqlClient, wrapSqlError } from "./sql_client.ts";
+import { isStrictRefreshWaitMarker, STRICT_REFRESH_WAIT_PREFIX } from "./strict_refresh.ts";
 import {
   cancelStrictRefreshSupersededFollowUpsPg,
   isStrictRefreshMergeOnlyPayload,
@@ -1249,40 +1270,41 @@ function roleGateStatusFromMs(input: {
 /** Fresh Pi PR-admission lookup retry marker prefix (owned here; `pi_fresh_pr_admission.ts` imports it). */
 export const PI_FRESH_PR_LOOKUP_PREFIX = "pi-fresh-pr-lookup:";
 
-const BACKOFF_ERROR_PREDICATE = `(error IS NULL OR error LIKE 'infra-retry:%' OR error LIKE 'quota-wait:%' OR error LIKE '${GITHUB_RATE_LIMIT_WAIT_PREFIX}%' OR error LIKE 'ci-lookup-retry:%' OR error LIKE 'ci-wait-pending:%' OR error LIKE 'ci-wait-absent:%' OR error LIKE 'strict-refresh-wait:%' OR error LIKE 'conflict-wait:%' OR error LIKE 'conflict-lookup-retry:%' OR error LIKE '${PI_CONFLICT_BASE_MOVED_PREFIX}%' OR error LIKE 'pi-final-retry:%' OR error LIKE 'credit-defer:%' OR error LIKE 'credit-handoff-retry:%' OR error LIKE '${PI_FRESH_PR_LOOKUP_PREFIX}%')`;
+/** Every queued backoff/wait marker prefix; drives `isBackoffMarker` and its SQL predicate. */
+export const BACKOFF_ERROR_PREFIXES = [
+  INFRA_RETRY_PREFIX,
+  QUOTA_WAIT_PREFIX,
+  GITHUB_RATE_LIMIT_WAIT_PREFIX,
+  CI_LOOKUP_RETRY_PREFIX,
+  CI_PENDING_WAIT_PREFIX,
+  CI_ABSENT_WAIT_PREFIX,
+  STRICT_REFRESH_WAIT_PREFIX,
+  CONFLICT_WAIT_PREFIX,
+  CONFLICT_LOOKUP_RETRY_PREFIX,
+  PI_CONFLICT_BASE_MOVED_PREFIX,
+  PI_FINAL_RETRY_PREFIX,
+  ...PI_CREDIT_WAIT_PREFIXES,
+  PI_FRESH_PR_LOOKUP_PREFIX,
+] as const;
 
-function isPiConflictBaseMovedBackoffMarker(error: string | null | undefined): boolean {
-  return typeof error === "string" && error.startsWith(PI_CONFLICT_BASE_MOVED_PREFIX);
+function sqlLikePrefixPattern(prefix: string): string {
+  const escaped = prefix.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+  return `${escaped.replace(/'/g, "''")}%`;
 }
 
-function isPiFinalRetryBackoffMarker(error: string | null | undefined): boolean {
-  return typeof error === "string" && error.startsWith("pi-final-retry:");
+function sqlLikeAnyPrefix(column: string, prefixes: readonly string[]): string {
+  return prefixes.map((prefix) => `${column} LIKE '${sqlLikePrefixPattern(prefix)}'`).join(" OR ");
 }
+
+const BACKOFF_ERROR_PREDICATE = `(error IS NULL OR ${sqlLikeAnyPrefix("error", BACKOFF_ERROR_PREFIXES)})`;
+const CREDIT_WAIT_ERROR_GUARD = `NOT (${sqlLikeAnyPrefix("COALESCE(error, '')", PI_CREDIT_WAIT_PREFIXES)})`;
 
 function isPiFreshPrLookupBackoffMarker(error: string | null | undefined): boolean {
   return typeof error === "string" && error.startsWith(PI_FRESH_PR_LOOKUP_PREFIX);
 }
 
 export function isBackoffMarker(error: string | null | undefined): boolean {
-  return (
-    isInfraRetryMarker(error) ||
-    isQuotaWaitMarker(error) ||
-    isGithubRateLimitWaitMarker(error) ||
-    isCiLookupRetryMarker(error) ||
-    isCiWaitMarker(error) ||
-    isStrictRefreshWaitMarker(error) ||
-    isConflictWaitMarker(error) ||
-    isConflictLookupRetryMarker(error) ||
-    isPiConflictBaseMovedBackoffMarker(error) ||
-    isPiFinalRetryBackoffMarker(error) ||
-    isPiCreditWaitMarker(error) ||
-    isPiFreshPrLookupBackoffMarker(error)
-  );
-}
-
-/** Waiting for an authorized strict refresh; shares the CI-wait slot semantics. */
-function isStrictRefreshWaitMarker(error: string | null | undefined): boolean {
-  return typeof error === "string" && error.startsWith("strict-refresh-wait:");
+  return typeof error === "string" && BACKOFF_ERROR_PREFIXES.some((prefix) => error.startsWith(prefix));
 }
 
 /**
@@ -5002,9 +5024,9 @@ export class PgReviewJobStore implements ReviewJobStore {
           await tx.unsafe(
             `UPDATE review_jobs
              SET rewake_requested = CASE WHEN state = 'leased' THEN TRUE ELSE rewake_requested END,
-                 leased_until = CASE WHEN state = 'queued' AND (error IS NULL OR error NOT LIKE '${GITHUB_RATE_LIMIT_WAIT_PREFIX}%') AND COALESCE(error, '') NOT LIKE 'credit-%' AND NOT (COALESCE(error, '') LIKE 'ci-wait-pending:%' AND $3::text LIKE 'ci-wait-pending:%') THEN $2::timestamptz ELSE leased_until END,
-                 error = CASE WHEN state = 'queued' AND (error IS NULL OR error NOT LIKE '${GITHUB_RATE_LIMIT_WAIT_PREFIX}%') AND COALESCE(error, '') NOT LIKE 'credit-%' AND NOT (COALESCE(error, '') LIKE 'ci-wait-pending:%' AND $3::text LIKE 'ci-wait-pending:%') THEN $3 ELSE error END,
-                 updated_at = CASE WHEN state = 'leased' OR error IS NULL OR (error NOT LIKE '${GITHUB_RATE_LIMIT_WAIT_PREFIX}%' AND COALESCE(error, '') NOT LIKE 'credit-%' AND NOT (COALESCE(error, '') LIKE 'ci-wait-pending:%' AND $3::text LIKE 'ci-wait-pending:%')) THEN NOW() ELSE updated_at END
+                 leased_until = CASE WHEN state = 'queued' AND (error IS NULL OR error NOT LIKE '${GITHUB_RATE_LIMIT_WAIT_PREFIX}%') AND ${CREDIT_WAIT_ERROR_GUARD} AND NOT (COALESCE(error, '') LIKE 'ci-wait-pending:%' AND $3::text LIKE 'ci-wait-pending:%') THEN $2::timestamptz ELSE leased_until END,
+                 error = CASE WHEN state = 'queued' AND (error IS NULL OR error NOT LIKE '${GITHUB_RATE_LIMIT_WAIT_PREFIX}%') AND ${CREDIT_WAIT_ERROR_GUARD} AND NOT (COALESCE(error, '') LIKE 'ci-wait-pending:%' AND $3::text LIKE 'ci-wait-pending:%') THEN $3 ELSE error END,
+                 updated_at = CASE WHEN state = 'leased' OR error IS NULL OR (error NOT LIKE '${GITHUB_RATE_LIMIT_WAIT_PREFIX}%' AND ${CREDIT_WAIT_ERROR_GUARD} AND NOT (COALESCE(error, '') LIKE 'ci-wait-pending:%' AND $3::text LIKE 'ci-wait-pending:%')) THEN NOW() ELSE updated_at END
              WHERE job_key = $1 AND state IN ('queued', 'leased')`,
             [key, waitUntilIso, waitMarker]
           );
