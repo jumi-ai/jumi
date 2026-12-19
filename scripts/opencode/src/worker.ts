@@ -79,6 +79,7 @@ import type { HoldStatusPort } from "./suggestion_hold.ts";
 import type { IssueJob } from "./types.ts";
 import { errorMessage } from "./util/error.ts";
 import type { WorkerConfig } from "./worker_config.ts";
+import { createDispatchFence } from "./worker_dispatch_fence.ts";
 import { publishWorkerFailureRow } from "./worker_failure_publish.ts";
 import { runWorkerCancelCleanup, settleWorkerGenericFailure, settleWorkerInfraFailure } from "./worker_infra_settle.ts";
 import { decodeWorkerJobIntent, settleInvalidWorkerJobIntent } from "./worker_intent.ts";
@@ -1018,19 +1019,10 @@ export async function processWorkerTick(
       });
       if (gated === "processed") return "processed";
     }
+    const fence = createDispatchFence({ store, row, job, leasedBy, logger, stopHeartbeat, settleObservedCancel });
     // Cancel that landed between the lease and the first heartbeat: settle
     // without starting a child at all.
-    try {
-      if (await store.isCancelRequested(row.id)) cancelObserved = true;
-    } catch {
-      // Fall through and run; the heartbeat poll retries the read.
-    }
-    if (cancelObserved) {
-      stopHeartbeat();
-      await settleObservedCancel(job.owner, job.repo, job.issueNumber, issueJobKey(job));
-      await abandonWorkerProvenance(store, row.id, "job cancelled before run without push");
-      return "processed";
-    }
+    if (await fence.cancelBeforeDispatch(cancelObserved)) return "processed";
     const shared = {
       api,
       tracker: api,
@@ -1167,6 +1159,9 @@ export async function processWorkerTick(
     // the leased row; keep the admitted run's prevError in step so the
     // consumed backoff marker does not leak into it.
     if (freshAdmission.admitted) shared.previousError = row.error;
+    // Admission awaited store/forge reads after the pre-dispatch fence:
+    // recheck lease ownership and the cancel mark before dispatching.
+    if (freshAdmission.admitted && (await fence.afterAdmission(cancelObserved))) return "processed";
     const result = !freshAdmission.admitted
       ? { status: "skipped" as const, reason: freshAdmission.reason }
       : strictMergeOnly
