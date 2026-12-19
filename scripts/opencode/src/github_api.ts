@@ -214,7 +214,23 @@ type GraphqlError = { message?: string };
 const PAGE_SIZE = 50;
 const JOB_PAGE_SIZE = 100;
 const MAX_PAGES = 40;
+/** PRs per `closingIssuesReferences` batch request (one GraphQL alias each). */
+const CLOSING_BATCH_SIZE = 50;
 const LOG_MAX_BYTES = 1_048_576;
+
+/** Issue numbers from a `closingIssuesReferences` node list, deduped in order. */
+function closingIssueNumbers(nodes: Array<{ number?: unknown }> | undefined): number[] | undefined {
+  if (!Array.isArray(nodes)) return undefined;
+  const seen = new Set<number>();
+  const result: number[] = [];
+  for (const node of nodes) {
+    const value = typeof node?.number === "number" ? node.number : Number(node?.number);
+    if (!Number.isFinite(value) || value <= 0 || seen.has(value)) continue;
+    seen.add(value);
+    result.push(value);
+  }
+  return result;
+}
 
 function actor(user: GithubUser | null | undefined): { login: string } {
   return { login: user?.login ?? "" };
@@ -1207,14 +1223,47 @@ export class GithubAPI {
       { owner, name: repo, number: index },
       { owner, repo }
     );
-    const nodes = data.repository?.pullRequest?.closingIssuesReferences?.nodes ?? [];
-    const seen = new Set<number>();
-    const result: number[] = [];
-    for (const node of nodes) {
-      const value = typeof node?.number === "number" ? node.number : Number(node?.number);
-      if (!Number.isFinite(value) || value <= 0 || seen.has(value)) continue;
-      seen.add(value);
-      result.push(value);
+    return closingIssueNumbers(data.repository?.pullRequest?.closingIssuesReferences?.nodes) ?? [];
+  }
+
+  /**
+   * Batched `closingIssuesReferences` for many PRs: one GraphQL request
+   * per `CLOSING_BATCH_SIZE` PRs, one alias per PR. A PR the forge does
+   * not answer (missing pull request, absent node list) gets no entry, so
+   * fail-closed callers can tell "answered, closes nothing" from unknown.
+   */
+  async listClosingIssuesForPulls(
+    owner: string,
+    repo: string,
+    numbers: readonly number[]
+  ): Promise<Map<number, readonly number[]>> {
+    const wanted = [...new Set(numbers.filter((n) => Number.isInteger(n) && n > 0))];
+    const result = new Map<number, readonly number[]>();
+    for (let start = 0; start < wanted.length; start += CLOSING_BATCH_SIZE) {
+      const chunk = wanted.slice(start, start + CLOSING_BATCH_SIZE);
+      const variables: Record<string, unknown> = { owner, name: repo };
+      const fields = chunk
+        .map((number, i) => {
+          variables[`n${i}`] = number;
+          return `p${i}: pullRequest(number: $n${i}) { closingIssuesReferences(first: 100) { nodes { number } } }`;
+        })
+        .join("\n");
+      const declarations = chunk.map((_, i) => `$n${i}: Int!`).join(", ");
+      const data = await this.graphql<{
+        repository?: Record<string, { closingIssuesReferences?: { nodes?: Array<{ number?: unknown }> } } | null>;
+      }>(
+        `query ($owner: String!, $name: String!, ${declarations}) {
+          repository(owner: $owner, name: $name) {
+            ${fields}
+          }
+        }`,
+        variables,
+        { owner, repo }
+      );
+      chunk.forEach((number, i) => {
+        const issues = closingIssueNumbers(data.repository?.[`p${i}`]?.closingIssuesReferences?.nodes);
+        if (issues !== undefined) result.set(number, issues);
+      });
     }
     return result;
   }
