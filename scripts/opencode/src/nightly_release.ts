@@ -57,7 +57,7 @@ export {
 } from "./nightly_gate_evidence.ts";
 
 import { getGhcrManifestState } from "./ghcr_manifest.ts";
-import { allocateForImages } from "./release_allocation_check.ts";
+import { allocateForImages, allocationEvidence } from "./release_allocation_check.ts";
 import { PROMOTE_DIGEST_RE, validateGatePublicationBinding } from "./release_publication.ts";
 
 export { PROMOTE_DIGEST_RE, validateGatePublicationBinding };
@@ -641,7 +641,7 @@ export async function getLatestReleaseTag(opts: {
   const res = await fetchImpl(url, { headers: githubHeaders(opts.token) });
   if (res.status === 404) return null;
   const text = await res.text().catch(() => "");
-  if (res.status !== 200) throw new Error(`GitHub API GET releases/latest → ${res.status}: ${text.slice(0, 200)}`);
+  if (res.status !== 200) throw new Error(`GitHub API GET releases/latest → ${res.status} (${text.length} bytes)`);
   const parsed = JSON.parse(text) as { tag_name?: string };
   return typeof parsed.tag_name === "string" && parsed.tag_name ? parsed.tag_name : null;
 }
@@ -1038,7 +1038,7 @@ async function main(args: string[]): Promise<void> {
       ghcrBaseUrl: process.env.GHCR_API_URL || undefined,
       ghcrActor: process.env.GITHUB_ACTOR || undefined,
     });
-    process.stdout.write(`${JSON.stringify(outcome)}\n`);
+    process.stdout.write(`${JSON.stringify({ ...outcome, evidence: allocationEvidence(outcome.diagnostics) })}\n`);
     return;
   }
   if (command === "verify-image-ref") {

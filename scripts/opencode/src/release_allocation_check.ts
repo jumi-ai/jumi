@@ -107,11 +107,32 @@ function diag(
   return { version, resource, disposition, reason };
 }
 
+/**
+ * Flatten and cap a thrown message for use in a diagnostic detail.
+ * Details flow into gate reasons and step outputs, so no detail may
+ * embed a raw remote body (quotes, `$(...)`, newlines): producers
+ * report status + byte length instead, and thrown `JSON.parse`
+ * errors — whose messages quote the input — collapse to a fixed
+ * `invalid JSON` wording via `remoteLookupDetail`.
+ */
+function flattenErrorMessage(error: unknown): string {
+  const message = (error instanceof Error ? error.message : String(error)).replace(/[\r\n]+/g, " ").trim();
+  return message.length > 200 ? `${message.slice(0, 200)}...` : message;
+}
+
+function remoteLookupDetail(context: string, error: unknown): string {
+  if (error instanceof SyntaxError || (error instanceof Error && error.name === "SyntaxError")) {
+    return `${context} returned invalid JSON`;
+  }
+  const message = flattenErrorMessage(error);
+  return message ? `${context} failed: ${message}` : `${context} failed`;
+}
+
 async function safe<T>(produce: () => Promise<T>, fallback: (detail: string) => T): Promise<T> {
   try {
     return await produce();
   } catch (error) {
-    return fallback(error instanceof Error ? error.message : String(error));
+    return fallback(flattenErrorMessage(error));
   }
 }
 
@@ -342,6 +363,15 @@ function summarizeAllocationDiagnostics(diagnostics: readonly AllocationDiagnost
     .join("; ");
 }
 
+/**
+ * The single flat evidence string the `allocate-version` CLI emits
+ * (CR/LF collapsed for step-output safety); the workflow reads it
+ * verbatim instead of re-formatting diagnostics in jq.
+ */
+export function allocationEvidence(diagnostics: readonly AllocationDiagnostic[]): string {
+  return summarizeAllocationDiagnostics(diagnostics).replace(/[\r\n]+/g, " ");
+}
+
 type FetchImpl = (input: string, init?: RequestInit) => Promise<Response>;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -415,11 +445,11 @@ export function remoteAllocationDeps(opts: {
             ? { kind: "absent" }
             : {
                 kind: "unknown",
-                detail: `GitHub ref tags/${version} 404 without a Not Found body: ${ref.text.slice(0, 200)}`,
+                detail: `GitHub ref tags/${version} 404 without a Not Found body (${ref.text.length} bytes)`,
               };
         }
         if (ref.status !== 200) {
-          return { kind: "unknown", detail: `GitHub ref tags/${version} -> ${ref.status}: ${ref.text.slice(0, 200)}` };
+          return { kind: "unknown", detail: `GitHub ref tags/${version} -> ${ref.status} (${ref.text.length} bytes)` };
         }
         const parsed = JSON.parse(ref.text) as { object?: { sha?: string; type?: string } };
         const refSha = parsed.object?.sha ?? "";
@@ -431,12 +461,12 @@ export function remoteAllocationDeps(opts: {
         if (!/^[0-9a-f]{40}$/.test(peeled)) {
           return {
             kind: "unknown",
-            detail: `GitHub ref tags/${version} peeled to ${JSON.stringify(peeled)}, not a commit SHA`,
+            detail: `GitHub ref tags/${version} peeled to a non-commit-SHA value (${peeled.length} chars), not a commit SHA`,
           };
         }
         return { kind: "present", sha: peeled };
       } catch (error) {
-        return { kind: "unknown", detail: error instanceof Error ? error.message : String(error) };
+        return { kind: "unknown", detail: remoteLookupDetail(`GitHub ref tags/${version}`, error) };
       }
     },
     async release(version) {
@@ -447,7 +477,7 @@ export function remoteAllocationDeps(opts: {
           if (parsed.tag_name !== version || typeof parsed.draft !== "boolean") {
             return {
               kind: "unknown",
-              detail: `Release for ${version} names tag ${JSON.stringify(parsed.tag_name ?? null)} (draft=${JSON.stringify(parsed.draft ?? null)})`,
+              detail: `Release for ${version} does not name exactly that tag with a boolean draft flag`,
             };
           }
           return parsed.draft ? { kind: "draft" } : { kind: "published" };
@@ -455,7 +485,7 @@ export function remoteAllocationDeps(opts: {
         if (byTag.status !== 404) {
           return {
             kind: "unknown",
-            detail: `GitHub Release tags/${version} -> ${byTag.status}: ${byTag.text.slice(0, 200)}`,
+            detail: `GitHub Release tags/${version} -> ${byTag.status} (${byTag.text.length} bytes)`,
           };
         }
         // The by-tag lookup only returns published releases; account for
@@ -467,7 +497,7 @@ export function remoteAllocationDeps(opts: {
         for (let page = 1; page <= RELEASE_ALLOCATION_LIST_MAX_PAGES; page += 1) {
           const list = await client.request("GET", `/releases?per_page=${GITHUB_LIST_PAGE_SIZE}&page=${page}`);
           if (list.status !== 200) {
-            return { kind: "unknown", detail: `GitHub release list -> ${list.status}: ${list.text.slice(0, 200)}` };
+            return { kind: "unknown", detail: `GitHub release list -> ${list.status} (${list.text.length} bytes)` };
           }
           const parsed = JSON.parse(list.text) as unknown;
           if (!Array.isArray(parsed)) {
@@ -492,7 +522,7 @@ export function remoteAllocationDeps(opts: {
           detail: `GitHub release list exceeds the searched pages (bound: ${RELEASE_ALLOCATION_LIST_MAX_PAGES} pages)`,
         };
       } catch (error) {
-        return { kind: "unknown", detail: error instanceof Error ? error.message : String(error) };
+        return { kind: "unknown", detail: remoteLookupDetail(`GitHub Release lookup for ${version}`, error) };
       }
     },
     async tagsOwnedByTarget() {
@@ -508,7 +538,7 @@ export function remoteAllocationDeps(opts: {
           if (tags.status !== 200) {
             return {
               kind: "unknown",
-              detail: `GitHub tags list page ${page} -> ${tags.status}: ${tags.text.slice(0, 200)}`,
+              detail: `GitHub tags list page ${page} -> ${tags.status} (${tags.text.length} bytes)`,
             };
           }
           const parsed = JSON.parse(tags.text) as unknown;
@@ -528,7 +558,7 @@ export function remoteAllocationDeps(opts: {
             if (!/^[0-9a-f]{40}$/.test(commitSha)) {
               return {
                 kind: "unknown",
-                detail: `GitHub tag ${version} does not carry a peeled commit sha (got ${JSON.stringify(commitSha)})`,
+                detail: `GitHub tag ${version} does not carry a peeled commit sha (got ${commitSha.length} chars)`,
               };
             }
             if (commitSha === targetSha) versions.push(version);
@@ -540,7 +570,7 @@ export function remoteAllocationDeps(opts: {
           detail: `GitHub tags list exceeds the searched pages (bound: ${RELEASE_ALLOCATION_LIST_MAX_PAGES} pages)`,
         };
       } catch (error) {
-        return { kind: "unknown", detail: error instanceof Error ? error.message : String(error) };
+        return { kind: "unknown", detail: remoteLookupDetail("GitHub tags list", error) };
       }
     },
   };

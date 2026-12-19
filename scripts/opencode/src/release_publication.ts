@@ -61,7 +61,9 @@ export function createGitHubReleaseClient(opts: {
     if (refType !== "tag") return refSha;
     const tagObj = await request("GET", `/git/tags/${refSha}`);
     if (tagObj.status !== 200) {
-      throw new Error(`GitHub API GET /git/tags/${refSha} → ${tagObj.status}: ${tagObj.text}`);
+      // Status + byte length only: the raw body must never ride an error
+      // message into a diagnostic that a shell later renders.
+      throw new Error(`GitHub API GET /git/tags/${refSha} → ${tagObj.status} (${tagObj.text.length} bytes)`);
     }
     const parsed = JSON.parse(tagObj.text) as GitHubTagObject;
     const peeled = parsed.object?.sha ?? "";

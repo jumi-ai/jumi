@@ -59,9 +59,16 @@ function bodyText(body: Uint8Array): string {
   return new TextDecoder().decode(body);
 }
 
-function truncate(text: string, max = 200): string {
-  const trimmed = text.trim();
-  return trimmed.length > max ? `${trimmed.slice(0, max)}...` : trimmed;
+/**
+ * Details never embed raw response bodies: a proxy/GHCR error page can
+ * carry quotes, `$(...)`, or newlines that would break (or execute in)
+ * any shell that later renders the diagnostic, so failures report only
+ * the status and the body byte length. Thrown-error messages (fetch
+ * failures, never bodies) are flattened and capped the same way.
+ */
+function errorDetail(error: unknown): string {
+  const message = (error instanceof Error ? error.message : String(error)).replace(/[\r\n]+/g, " ").trim();
+  return message.length > 200 ? `${message.slice(0, 200)}...` : message;
 }
 
 /** sha256 (`sha256:<hex>`) of the exact manifest bytes, terminal newlines included. */
@@ -103,7 +110,7 @@ export function classifyGhcrManifestResponse(
     } catch {
       return {
         kind: "unknown",
-        detail: `manifest GET 404 without an unambiguous MANIFEST_UNKNOWN body: ${truncate(text)}`,
+        detail: `manifest GET 404 without an unambiguous MANIFEST_UNKNOWN body (${response.body.byteLength} bytes)`,
       };
     }
     const errors = isRecord(parsed) ? parsed.errors : undefined;
@@ -112,14 +119,14 @@ export function classifyGhcrManifestResponse(
     }
     return {
       kind: "unknown",
-      detail: `manifest GET 404 is not a single MANIFEST_UNKNOWN error (ambiguous miss): ${truncate(text)}`,
+      detail: `manifest GET 404 is not a single MANIFEST_UNKNOWN error (ambiguous miss, ${response.body.byteLength} bytes)`,
     };
   }
   if (response.status !== 200) {
-    return { kind: "unknown", detail: `manifest GET -> ${response.status}: ${truncate(text)}` };
+    return { kind: "unknown", detail: `manifest GET -> ${response.status} (${response.body.byteLength} bytes)` };
   }
   if (!PROMOTE_DIGEST_RE.test(expectedDigest)) {
-    return { kind: "unknown", detail: `expected digest ${JSON.stringify(expectedDigest)} is not sha256:<64 hex>` };
+    return { kind: "unknown", detail: "expected digest is not sha256:<64 hex>" };
   }
   const computed = digestOfManifestBytes(response.body);
   const header = response.digestHeader?.trim().toLowerCase() ?? "";
@@ -139,25 +146,28 @@ export function classifyGhcrManifestResponse(
   if (!INDEX_MEDIA_TYPES.has(contentType) && !IMAGE_MEDIA_TYPES.has(contentType)) {
     return {
       kind: "unknown",
-      detail: `manifest GET 200 content-type ${JSON.stringify(contentType || null)} is not an image manifest/index media type`,
+      detail: "manifest GET 200 content-type is not an image manifest/index media type",
     };
   }
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
   } catch {
-    return { kind: "unknown", detail: `manifest GET 200 body is not manifest JSON: ${truncate(text)}` };
+    return {
+      kind: "unknown",
+      detail: `manifest GET 200 body is not manifest JSON (${response.body.byteLength} bytes)`,
+    };
   }
   if (!isRecord(parsed) || parsed.schemaVersion !== 2) {
     return {
       kind: "unknown",
-      detail: `manifest GET 200 body is not a schemaVersion 2 manifest object: ${truncate(text)}`,
+      detail: `manifest GET 200 body is not a schemaVersion 2 manifest object (${response.body.byteLength} bytes)`,
     };
   }
   const mediaType = typeof parsed.mediaType === "string" ? parsed.mediaType.trim().toLowerCase() : null;
   if (Array.isArray(parsed.manifests)) {
     if (mediaType !== null && !INDEX_MEDIA_TYPES.has(mediaType)) {
-      return { kind: "unknown", detail: `index mediaType ${JSON.stringify(mediaType)} is not an index media type` };
+      return { kind: "unknown", detail: "index mediaType is not an index media type" };
     }
     if (!INDEX_MEDIA_TYPES.has(contentType)) {
       return { kind: "unknown", detail: `index body served with non-index content-type ${contentType}` };
@@ -193,7 +203,7 @@ export function classifyGhcrManifestResponse(
   if (mediaType !== null && !IMAGE_MEDIA_TYPES.has(mediaType)) {
     return {
       kind: "unknown",
-      detail: `image mediaType ${JSON.stringify(mediaType)} is not an image manifest media type`,
+      detail: "image mediaType is not an image manifest media type",
     };
   }
   if (!IMAGE_MEDIA_TYPES.has(contentType)) {
@@ -204,7 +214,7 @@ export function classifyGhcrManifestResponse(
   if (!hasConfig && !hasLayers) {
     return {
       kind: "unknown",
-      detail: `manifest GET 200 body is neither an index nor an image manifest: ${truncate(text)}`,
+      detail: `manifest GET 200 body is neither an index nor an image manifest (${response.body.byteLength} bytes)`,
     };
   }
   return computed === expectedDigest
@@ -236,10 +246,6 @@ function ghcrRepositoryOf(image: string): string {
 }
 
 type FetchImpl = (input: string, init?: RequestInit) => Promise<Response>;
-
-function errorDetail(error: unknown): string {
-  return truncate(error instanceof Error ? error.message : String(error));
-}
 
 /**
  * Authenticated exact manifest GET for one package ref (`version`, `latest`,
@@ -290,7 +296,7 @@ export async function getGhcrManifestState(opts: {
     if (tokenResponse.status !== 200) {
       return {
         kind: "unknown",
-        detail: `GHCR token exchange for ${repository} -> ${tokenResponse.status}: ${truncate(tokenText)}`,
+        detail: `GHCR token exchange for ${repository} -> ${tokenResponse.status} (${tokenText.length} bytes)`,
       };
     }
     let parsedToken: unknown;
@@ -299,7 +305,7 @@ export async function getGhcrManifestState(opts: {
     } catch {
       return {
         kind: "unknown",
-        detail: `GHCR token exchange for ${repository} returned non-JSON: ${truncate(tokenText)}`,
+        detail: `GHCR token exchange for ${repository} returned non-JSON (${tokenText.length} bytes)`,
       };
     }
     const candidate = isRecord(parsedToken)

@@ -228,7 +228,10 @@ jobs:
           gout "allocation-json=${ALLOCATION_JSON}"
           ALLOC_KIND="$(printf '%s' "${ALLOCATION}" | jq -r '.kind')"
           ALLOC_VERSION="$(printf '%s' "${ALLOCATION}" | jq -r '.version')"
-          ALLOC_EVIDENCE="$(printf '%s' "${ALLOCATION}" | jq -r '[.diagnostics[] | select(.disposition != "absent" and .disposition != "matching") | "\(.version) \(.resource) \(.disposition): \(.reason | gsub("[\\r\\n]+"; " "))"] | join("; ")')"
+          # The flat evidence string is computed by allocate-version
+          # (summarizeAllocationDiagnostics, CR/LF collapsed); read it
+          # verbatim instead of re-formatting diagnostics in jq.
+          ALLOC_EVIDENCE="$(printf '%s' "${ALLOCATION}" | jq -r '.evidence')"
           if [ "${ALLOC_KIND}" = "already-tagged" ]; then
             VERSION="${ALLOC_VERSION}"
             gout "version=${VERSION}"
@@ -385,15 +388,30 @@ jobs:
 
       - name: Report a failing night
         if: steps.gate.outputs.decision == 'inconclusive' || steps.gate.outputs.decision == 'hold' || (steps.gate.outputs.decision == 'eval' && steps.eval.outputs.outcome != 'pass' && steps.override.outputs.skipped != 'true')
+        # Via env, never inline ${{ }} substitution into run: script text:
+        # the runner substitutes expressions before bash parses the
+        # script, so a reason carrying quotes or $(...) from remote
+        # error evidence would break (or execute in) this step before
+        # the rolling issue is written. As env values they stay data.
         env:
           GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           GITHUB_API_URL: ${{ github.api_url }}
+          GATE_DECISION: ${{ steps.gate.outputs.decision }}
+          GATE_REASON: ${{ steps.gate.outputs.reason }}
+          GATE_MISSING_SIDES: ${{ steps.gate.outputs.missing-sides }}
+          GATE_VERSION: ${{ steps.gate.outputs.version }}
+          GATE_TARGET_SHA: ${{ steps.gate.outputs.target-sha }}
+          GATE_BASE_TAG: ${{ steps.gate.outputs.base-tag }}
+          GATE_REVIEWER_DIGEST: ${{ steps.gate.outputs.reviewer-digest }}
+          GATE_WORKER_DIGEST: ${{ steps.gate.outputs.worker-digest }}
+          EVAL_OUTCOME: ${{ steps.eval.outputs.outcome }}
+          EVAL_NIGHTLY_DIR: ${{ steps.eval.outputs.nightly-dir }}
         working-directory: scripts/opencode
         run: |
           set -euo pipefail
-          if [ "${{ steps.gate.outputs.decision }}" = "eval" ]; then
-            OUTCOME="${{ steps.eval.outputs.outcome }}"
+          if [ "${GATE_DECISION}" = "eval" ]; then
+            OUTCOME="${EVAL_OUTCOME}"
           else
             OUTCOME="inconclusive"
           fi
@@ -412,30 +430,30 @@ jobs:
           done
           if [ "${OUTCOME}" = "fail" ] || [ "${OUTCOME}" = "inconclusive" ]; then
             BODY_FILE="${RUNNER_TEMP}/issue-body.txt"
-            if [ "${{ steps.gate.outputs.decision }}" = "eval" ]; then
-              NIGHTLY_DIR="${{ steps.eval.outputs.nightly-dir }}"
+            if [ "${GATE_DECISION}" = "eval" ]; then
+              NIGHTLY_DIR="${EVAL_NIGHTLY_DIR}"
               bun src/nightly_release.ts issue-body \
                 --evaluate-file "${NIGHTLY_DIR}/evaluate.json" \
-                --version "${{ steps.gate.outputs.version }}" \
-                --head-sha "${{ steps.gate.outputs.target-sha }}" \
-                --base-tag "${{ steps.gate.outputs.base-tag }}" \
-                --reviewer-digest "${{ steps.gate.outputs.reviewer-digest }}" \
-                --worker-digest "${{ steps.gate.outputs.worker-digest }}" \
+                --version "${GATE_VERSION}" \
+                --head-sha "${GATE_TARGET_SHA}" \
+                --base-tag "${GATE_BASE_TAG}" \
+                --reviewer-digest "${GATE_REVIEWER_DIGEST}" \
+                --worker-digest "${GATE_WORKER_DIGEST}" \
                 --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
                 --out "${BODY_FILE}"
             else
-              REASON="$(printf '%s' "${{ steps.gate.outputs.reason }}" | cut -d: -f1)"
+              REASON="$(printf '%s' "${GATE_REASON}" | cut -d: -f1)"
               printf 'outcome: inconclusive\nreason: %s\n' "${REASON}" > "${BODY_FILE}"
-              if [ -n "${{ steps.gate.outputs.missing-sides }}" ]; then
-                printf 'missing-sides: %s\n' "${{ steps.gate.outputs.missing-sides }}" >> "${BODY_FILE}"
+              if [ -n "${GATE_MISSING_SIDES}" ]; then
+                printf 'missing-sides: %s\n' "${GATE_MISSING_SIDES}" >> "${BODY_FILE}"
               fi
               printf 'version: %s\nhead: %s\nrange: %s..%s\nreviewer-digest: %s\nworker-digest: %s\nrun: %s\ncases:\n- none\n' \
-                "${{ steps.gate.outputs.version }}" \
-                "${{ steps.gate.outputs.target-sha }}" \
-                "${{ steps.gate.outputs.base-tag }}" \
-                "${{ steps.gate.outputs.target-sha }}" \
-                "${{ steps.gate.outputs.reviewer-digest }}" \
-                "${{ steps.gate.outputs.worker-digest }}" \
+                "${GATE_VERSION}" \
+                "${GATE_TARGET_SHA}" \
+                "${GATE_BASE_TAG}" \
+                "${GATE_TARGET_SHA}" \
+                "${GATE_REVIEWER_DIGEST}" \
+                "${GATE_WORKER_DIGEST}" \
                 "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
                 >> "${BODY_FILE}"
             fi
@@ -642,10 +660,17 @@ jobs:
 
       - name: Fail the night when the gate did not pass
         if: always() && (steps.gate.outputs.decision == 'inconclusive' || steps.gate.outputs.decision == 'hold' || (steps.gate.outputs.decision == 'eval' && steps.eval.outputs.outcome != 'pass' && steps.override.outputs.skipped != 'true'))
+        # Via env for the same reason as the Report step: a free-text
+        # reason must never be substituted into script text.
+        env:
+          GATE_DECISION: ${{ steps.gate.outputs.decision }}
+          GATE_REASON: ${{ steps.gate.outputs.reason }}
+          EVAL_OUTCOME: ${{ steps.eval.outputs.outcome }}
+          EVAL_REASON: ${{ steps.eval.outputs.reason }}
         run: |
-          if [ "${{ steps.gate.outputs.decision }}" = "eval" ]; then
-            echo "night ${{ steps.eval.outputs.outcome }} (${{ steps.eval.outputs.reason }}); yesterday's release stays current"
+          if [ "${GATE_DECISION}" = "eval" ]; then
+            echo "night ${EVAL_OUTCOME} (${EVAL_REASON}); yesterday's release stays current"
           else
-            echo "night ${{ steps.gate.outputs.decision }} (${{ steps.gate.outputs.reason }}); yesterday's release stays current"
+            echo "night ${GATE_DECISION} (${GATE_REASON}); yesterday's release stays current"
           fi
           exit 1

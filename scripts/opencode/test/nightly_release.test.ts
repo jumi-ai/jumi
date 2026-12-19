@@ -918,9 +918,8 @@ describe("nightly releasable target", () => {
     expect(yaml).toContain("skipped.json");
     expect(yaml).toContain("ships with the next code-only commit");
     // The fallback issue body ranges from the base tag to the target commit.
-    expect(yaml).toContain(
-      '"${{ steps.gate.outputs.base-tag }}" \\\n                "${{ steps.gate.outputs.target-sha }}"'
-    );
+    // Both travel via env (see the Report step), never inline substitution.
+    expect(yaml).toContain('"${GATE_BASE_TAG}" \\\n                "${GATE_TARGET_SHA}"');
     // The eval summary overwrites summary.json with the same target, the
     // skipped list, and the bound allocation tuple.
     expect(yaml).toContain("evaluateExit:$evaluateExit, skipped:$skipped, allocation:$allocation}");
@@ -944,8 +943,29 @@ describe("nightly releasable target", () => {
     // the whole $GITHUB_OUTPUT file and the gate fails unreported.
     expect(yaml).toContain("flat=\"$(printf '%s' \"$1\" | tr '\\r\\n' '  ')\"");
     expect(yaml).toContain('printf \'%s\\n\' "${flat}" >> "$GITHUB_OUTPUT"');
-    // Diagnostic evidence is flattened at construction too.
-    expect(yaml).toContain('gsub("[\\\\r\\\\n]+"; " ")');
+    // Allocation evidence is the flat `evidence` string computed by
+    // allocate-version (summarizeAllocationDiagnostics, CR/LF collapsed
+    // in TypeScript); the workflow reads it verbatim and must not
+    // re-implement the formatting in jq.
+    expect(yaml).toContain("jq -r '.evidence'");
+    expect(yaml).not.toContain("gsub(");
+  });
+
+  test("the failing-night steps receive reasons via env, never inline script substitution", async () => {
+    const yaml = await nightlyYaml();
+    // The runner substitutes ${{ }} into run: text before bash parses
+    // it, so a gate reason carrying quotes or $(...) from remote error
+    // evidence would break (or execute in) the Report/Fail steps
+    // before the rolling issue is written. Both steps take every
+    // step output they print through env instead.
+    expect(yaml).toContain("GATE_REASON: ${{ steps.gate.outputs.reason }}");
+    expect(yaml).toContain("EVAL_REASON: ${{ steps.eval.outputs.reason }}");
+    expect(yaml).toContain('"${GATE_REASON}"');
+    expect(yaml).toContain("(${GATE_REASON})");
+    expect(yaml).toContain("(${EVAL_REASON})");
+    expect(yaml).not.toContain('"${{ steps.gate.outputs.reason }}"');
+    expect(yaml).not.toContain('"${{ steps.eval.outputs.reason }}"');
+    expect(yaml).not.toContain("night ${{ steps.");
   });
 
   test("the override publishes the same target the scheduled night resolved", async () => {

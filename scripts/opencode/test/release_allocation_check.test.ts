@@ -14,6 +14,7 @@ import {
   type AllocationDeps,
   type AllocationSide,
   allocateVersionAgainstRemote,
+  allocationEvidence,
   type GitRefState,
   RELEASE_ALLOCATION_MAX_SLOTS,
   type ReleaseState,
@@ -117,6 +118,26 @@ describe("GHCR manifest response classification", () => {
     ).toBe("unknown");
     expect(classifyGhcrManifestResponse(response(429, "slow down"), reviewerDigest).kind).toBe("unknown");
     expect(classifyGhcrManifestResponse(response(503, "unavailable"), reviewerDigest).kind).toBe("unknown");
+  });
+
+  test("raw remote bodies never ride a diagnostic detail (hostile proxy text)", () => {
+    // A proxy/GHCR error page can carry an unbalanced quote, $(...),
+    // backticks, and CR/LF; details report status + byte length only,
+    // so none of it can reach a shell that renders the gate reason.
+    const hostile = '<html>502 "unbalanced $(touch pwned) `id` ; rm -rf /\r\n<script>';
+    for (const status of [404, 429, 502]) {
+      const state = classifyGhcrManifestResponse(response(status, hostile, { digestHeader: null }), reviewerDigest);
+      expect(state.kind).toBe("unknown");
+      expect(state.detail).not.toContain("<html>");
+      expect(state.detail).not.toContain("$(");
+      expect(state.detail).not.toContain("touch");
+      expect(state.detail).not.toContain("\r");
+      expect(state.detail).toContain("bytes)");
+    }
+    const malformed = classifyGhcrManifestResponse(response(200, hostile), reviewerDigest);
+    expect(malformed.kind).toBe("unknown");
+    expect(malformed.detail).not.toContain("<html>");
+    expect(malformed.detail).toContain(`${hostile.length} bytes`);
   });
 
   test("a 200 is validated against its original bytes, header, content type, and shape", () => {
@@ -285,6 +306,21 @@ describe("GHCR authenticated manifest GET", () => {
         })
       ).kind
     ).toBe("unknown");
+
+    // A hostile token-endpoint body is reported by length, never quoted.
+    const hostileToken = async () =>
+      new Response('<html>"$(touch pwned)</html>', { status: 502, headers: { "content-type": "text/html" } });
+    const tokenState = await getGhcrManifestState({
+      image: workerImage,
+      ref: "v1.0.1",
+      expectedDigest: workerDigest,
+      token: "t",
+      fetchImpl: hostileToken,
+    });
+    expect(tokenState.kind).toBe("unknown");
+    expect(tokenState.detail).not.toContain("<html>");
+    expect(tokenState.detail).not.toContain("$(");
+    expect(tokenState.detail).toContain("bytes)");
   });
 });
 
@@ -351,6 +387,28 @@ describe("version allocation against canonical evidence", () => {
       (entry) => entry.version === "v13.0.1" && entry.disposition === "occupied"
     );
     expect(occupied.map((entry) => entry.resource).sort()).toEqual(["reviewer-manifest", "worker-manifest"]);
+  });
+
+  test("allocationEvidence is the flat one-line rendering, CR/LF collapsed", async () => {
+    const { deps } = stubDeps({
+      manifests: {
+        "reviewer@v13.0.1": conflictState(otherDigest),
+        "worker@v13.0.1": unknownState("throttled\r\nretry later"),
+      },
+    });
+    const outcome = await allocate(deps);
+    expect(outcome.kind).toBe("unknown");
+    const evidence = allocationEvidence(outcome.diagnostics);
+    expect(evidence).not.toContain("\r");
+    expect(evidence).not.toContain("\n");
+    expect(evidence).toContain(
+      `v13.0.1 reviewer-manifest occupied: reviewer version manifest conclusively points at ${otherDigest}, not tested digest ${reviewerDigest}`
+    );
+    expect(evidence).toContain("v13.0.1 worker-manifest unknown:");
+    expect(evidence).toContain("throttled retry later");
+    // Absent/matching evidence is excluded from the flat string.
+    const clean = stubDeps({ manifests: { "reviewer@v13.0.1": conflictState(otherDigest) } });
+    expect(allocationEvidence((await allocate(clean.deps)).diagnostics)).not.toContain("absent");
   });
 
   test("occupying the advanced slot advances again; a single conflicting image also advances", async () => {
@@ -732,6 +790,51 @@ describe("remote allocation deps over fake GitHub/GHCR", () => {
     state.manifests.set(`${repoOf(workerImage)}@v13.0.1`, { body: workerIndex, contentType: INDEX_TYPE });
     expect(await allocate(depsOf(state))).toMatchObject({ kind: "selected", version: "v13.0.1", missingSides: [] });
   });
+
+  test("hostile GitHub bodies stay out of lookup details; malformed JSON collapses to a fixed wording", async () => {
+    const hostile = '<html>502 "unbalanced $(touch pwned)\r\nnever rendered</html>';
+    const depsWith = (status: number) =>
+      remoteAllocationDeps({
+        targetSha: TARGET_SHA,
+        reviewerDigest,
+        workerDigest,
+        reviewerImage,
+        workerImage,
+        apiUrl: "https://api.github.com",
+        token: "t",
+        owner: "jumi-ai",
+        repo: "jumi",
+        githubFetchImpl: async () => new Response(hostile, { status, headers: { "content-type": "text/html" } }),
+      });
+    const expectClean = (detail: string) => {
+      expect(detail).not.toContain("<html>");
+      expect(detail).not.toContain("$(");
+      expect(detail).not.toContain("touch");
+      expect(detail).not.toContain("\r");
+    };
+    const down = depsWith(502);
+    const gitRef = await down.gitRef("v13.0.1");
+    expect(gitRef.kind).toBe("unknown");
+    if (gitRef.kind === "unknown") {
+      expectClean(gitRef.detail);
+      expect(gitRef.detail).toContain("502");
+      expect(gitRef.detail).toContain("bytes)");
+    }
+    const release = await down.release("v13.0.1");
+    expect(release.kind).toBe("unknown");
+    if (release.kind === "unknown") expectClean(release.detail);
+    const tags = await down.tagsOwnedByTarget();
+    expect(tags.kind).toBe("unknown");
+    if (tags.kind === "unknown") expectClean(tags.detail);
+    // A 200 carrying HTML fails JSON parsing; the SyntaxError message
+    // quotes the body, so the detail must be the fixed wording only.
+    const badJson = await depsWith(200).gitRef("v13.0.1");
+    expect(badJson.kind).toBe("unknown");
+    if (badJson.kind === "unknown") {
+      expect(badJson.detail).toContain("returned invalid JSON");
+      expectClean(badJson.detail);
+    }
+  });
 });
 
 // --- Production CLIs over a local fake-remote HTTP server -------------------
@@ -879,8 +982,18 @@ describe("production CLI allocation and gate binding over HTTP fakes", () => {
           { cwd: dir, base }
         );
         expect(result.code).toBe(0);
-        const outcome = JSON.parse(result.stdout) as { kind: string; version: string; missingSides: string[] };
+        const outcome = JSON.parse(result.stdout) as {
+          kind: string;
+          version: string;
+          missingSides: string[];
+          evidence: string;
+        };
         expect(outcome).toMatchObject({ kind: "selected", version: "v13.0.2", missingSides: ["reviewer", "worker"] });
+        // The CLI emits the flat evidence string the workflow reads
+        // verbatim: occupied slots only, one line, CR/LF collapsed.
+        expect(outcome.evidence).toContain("v13.0.1 reviewer-manifest occupied:");
+        expect(outcome.evidence).toContain("v13.0.1 worker-manifest occupied:");
+        expect(outcome.evidence).not.toMatch(/[\r\n]/);
       }
     );
   });
