@@ -2,10 +2,15 @@ import { describe, expect, test } from "bun:test";
 import { pickupPolicyForForge } from "../src/github_webhook.ts";
 import { enqueueFollowUpFromReview } from "../src/handover.ts";
 import type { ReviewApi } from "../src/review.ts";
-import { clearPendingHandover, recordPendingHandover, resumePendingHandoffs } from "../src/review_handover_pending.ts";
+import {
+  clearPendingHandover,
+  recordPendingHandover,
+  resumePendingHandoffs,
+  savedEffectiveBlockingQuestionAuthors,
+} from "../src/review_handover_pending.ts";
 import { MemoryReviewJobStore } from "../src/review_jobs.ts";
 import { makeReviewApi } from "./fakes/forge.ts";
-import { makeConfig, makeJob, makePR, makeUser } from "./fixtures.ts";
+import { makeConfig, makeIssue, makeJob, makePR, makeUser } from "./fixtures.ts";
 
 function handoverApi(overrides: Parameters<typeof makeReviewApi>[0] = {}): ReviewApi & { reviews: number } {
   let reviews = 0;
@@ -111,6 +116,169 @@ describe("review handover pending (memory)", () => {
     expect(store.rows.some((row) => row.kind === "follow-up")).toBe(false);
     const second = await resumePendingHandoffs(store, api, config, logger);
     expect(second.completed).toBe(0);
+  });
+
+  test("resumed pending handover uses the saved outcome's blocking authors under changed defaults", async () => {
+    const store = new MemoryReviewJobStore();
+    const api = handoverApi({
+      getPR: async () =>
+        makePR({
+          body: "Fixes #12",
+          user: makeUser({ login: "alice" }),
+          head: { ...makePR().head, ref: "jumi/issue-12-fix", sha: "headsha" },
+        }),
+    });
+    // Router restarted with changed deployment defaults: the author list
+    // that produced the published failure is only in the saved outcome.
+    const config = makeConfig({ blockingQuestionAuthors: [] });
+    const logger = () => undefined;
+    const markdown = "src/foo.ts:12: ❓ q: is the timeout intentional?\n<!-- jumi-check: success -->";
+
+    await store.enqueue(makeJob());
+    const leased = await store.lease("engine-1", 60_000);
+    if (!leased) throw new Error("lease failed");
+    await store.saveResult(leased.id, "engine-1", {
+      kind: "markdown",
+      markdown,
+      recoveryOutcome: {
+        version: 1,
+        state: "failure",
+        reason: "1 open question",
+        statusDescription: "1 open question",
+        comment: markdown,
+        blockingQuestionAuthors: ["alice"],
+        blockingQuestions: 1,
+      },
+    });
+    await recordPendingHandover(store, leased.id, "posted");
+    await store.markPublished(leased.id, "engine-1", { state: "succeeded", reason: "1 open question" });
+
+    const resumed = await resumePendingHandoffs(store, api, config, logger);
+    expect(resumed).toEqual({ completed: 1, failed: 0 });
+    expect(store.rows.filter((row) => row.kind === "follow-up")).toHaveLength(1);
+
+    const again = await resumePendingHandoffs(store, api, config, logger);
+    expect(again.completed).toBe(0);
+    expect(store.rows.filter((row) => row.kind === "follow-up")).toHaveLength(1);
+  });
+
+  test("resumed handover does not union live repo authors into a saved outcome's effective list", async () => {
+    const store = new MemoryReviewJobStore();
+    const api = handoverApi({
+      getPR: async () =>
+        makePR({
+          body: "Fixes #12",
+          user: makeUser({ login: "alice" }),
+          head: { ...makePR().head, ref: "jumi/issue-12-fix", sha: "headsha" },
+        }),
+      // The repository file now names alice, but the saved outcome that
+      // produced this question-only success had an empty effective list.
+      getRepoFile: async (_owner: string, repo: string) =>
+        repo === "demo"
+          ? { found: true as const, content: "blocking_question_authors:\n  - alice\n" }
+          : { found: false as const },
+    });
+    const config = makeConfig({ blockingQuestionAuthors: [] });
+    const logger = () => undefined;
+    const markdown = "src/foo.ts:12: ❓ q: is the timeout intentional?\n<!-- jumi-check: success -->";
+
+    await store.enqueue(makeJob());
+    const leased = await store.lease("engine-1", 60_000);
+    if (!leased) throw new Error("lease failed");
+    await store.saveResult(leased.id, "engine-1", {
+      kind: "markdown",
+      markdown,
+      recoveryOutcome: {
+        version: 1,
+        state: "success",
+        reason: "No blocking issues",
+        statusDescription: "No blocking issues",
+        comment: markdown,
+        blockingQuestionAuthors: [],
+        blockingQuestions: 0,
+      },
+    });
+    await recordPendingHandover(store, leased.id, "posted");
+    await store.markPublished(leased.id, "engine-1", { state: "succeeded", reason: "No blocking issues" });
+
+    const resumed = await resumePendingHandoffs(store, api, config, logger);
+    expect(resumed).toEqual({ completed: 1, failed: 0 });
+    expect(store.rows.filter((row) => row.kind === "follow-up")).toHaveLength(0);
+
+    const again = await resumePendingHandoffs(store, api, config, logger);
+    expect(again.completed).toBe(0);
+    expect(store.rows.filter((row) => row.kind === "follow-up")).toHaveLength(0);
+  });
+
+  test("saved authors are authoritative only on non-GitHub forges", () => {
+    const row = {
+      recoveryOutcome: {
+        version: 1 as const,
+        state: "failure" as const,
+        reason: "1 open question",
+        statusDescription: "1 open question",
+        comment: "src/foo.ts:12: ❓ q: why?",
+        blockingQuestionAuthors: ["alice"],
+        blockingQuestions: 1,
+      },
+    };
+    expect(savedEffectiveBlockingQuestionAuthors(row, [], "gitea")).toEqual({
+      blockingQuestionAuthors: ["alice"],
+      authoritative: true,
+    });
+    expect(savedEffectiveBlockingQuestionAuthors(row, ["bob"], "github")).toEqual({
+      blockingQuestionAuthors: ["bob"],
+      authoritative: false,
+    });
+    expect(savedEffectiveBlockingQuestionAuthors(row, ["bob"], " GitHub ")).toEqual({
+      blockingQuestionAuthors: ["bob"],
+      authoritative: false,
+    });
+  });
+
+  test("GitHub resumed handover keeps the live union instead of a saved outcome's list", async () => {
+    const store = new MemoryReviewJobStore();
+    const api = handoverApi({
+      getPR: async () =>
+        makePR({
+          body: "Fixes #12",
+          user: makeUser({ login: "alice" }),
+          head: { ...makePR().head, ref: "jumi/issue-12-fix", sha: "headsha" },
+        }),
+      getIssue: async () => makeIssue({ labels: [{ name: "jumi" }] }),
+      // Live repository policy names alice; the saved outcome (which GitHub
+      // handover must ignore) had an empty effective list.
+      getRepoFile: async (_owner: string, repo: string) =>
+        repo === "demo"
+          ? { found: true as const, content: "blocking_question_authors:\n  - alice\n" }
+          : { found: false as const },
+    });
+    const config = makeConfig({ forge: "github", blockingQuestionAuthors: [] });
+    const logger = () => undefined;
+    const markdown = "src/foo.ts:12: ❓ q: is the timeout intentional?\n<!-- jumi-check: success -->";
+
+    await store.enqueue(makeJob());
+    const leased = await store.lease("engine-1", 60_000);
+    if (!leased) throw new Error("lease failed");
+    await store.saveResult(leased.id, "engine-1", {
+      kind: "markdown",
+      markdown,
+      recoveryOutcome: {
+        version: 1,
+        state: "success",
+        reason: "No blocking issues",
+        statusDescription: "No blocking issues",
+        comment: markdown,
+        blockingQuestionAuthors: [],
+        blockingQuestions: 0,
+      },
+    });
+    await recordPendingHandover(store, leased.id, "posted");
+    await store.markPublished(leased.id, "engine-1", { state: "succeeded", reason: "No blocking issues" });
+
+    const resumed = await resumePendingHandoffs(store, api, config, logger);
+    expect(resumed).toEqual({ completed: 1, failed: 0 });
+    expect(store.rows.filter((row) => row.kind === "follow-up")).toHaveLength(1);
   });
 
   test("maintainer-only reviews keep the hold pending and sit waiting", async () => {

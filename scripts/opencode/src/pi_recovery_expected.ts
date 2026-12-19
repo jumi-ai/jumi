@@ -1,123 +1,138 @@
 /**
- * Parent-effective status expectation for Pi Gitea recovery (jumi#1281).
+ * Parent-effective status expectation for Pi Gitea recovery (jumi#1281,
+ * jumi#1382).
  *
  * Recomputes the publisher's effective verdict from the saved markdown with
- * the same parent normalization `publishReviewResult` applies (published
- * finding counts, never the model free-text reason; third-review advisory
- * downgrade; blocking-question gate; escalation-bypass enforcement), then
+ * the same shared parent derivation `publishReviewResult` uses: published
+ * finding counts, never the model free-text reason; deployment plus owner and
+ * repository question-author lists; non-maintainer question classification;
+ * effective risk policy; suggestion cap; maintainer opt-out; third-review
+ * advisory downgrade; escalation-bypass enforcement; and review round. Then
  * applies the same forge-limited transform (`omitOpenCodeStderr` + 255-byte
  * truncate). A bare model trailer still yields a concrete effective reason
  * (`No blocking issues` or the published counts), so recovery never matches
  * any same-head terminal status on state alone.
  */
 
-import { CI_ABSENT_NOTE } from "./ci.ts";
-import { selectEffectiveVerdictWithEscalationBypass } from "./ci_escalation.ts";
-import { parseBlockingFindings, partitionRisksForAdvisoryRule } from "./review_findings.ts";
+import type { AutomergeLabelList } from "./automerge_decision.ts";
+import { derivePiReviewOutcome } from "./pi_review_publication.ts";
+import type { Forge } from "./ports.ts";
+import type { RepoPolicyFileApi } from "./repo_policy.ts";
 import {
-  GITEA_STATUS_DESCRIPTION_MAX_BYTES,
-  omitOpenCodeStderr,
-  truncateStatusDescription,
-} from "./status_description.ts";
-import {
-  capSuggestionFindings,
-  countBugFindings,
-  countMaintainerQuestionFindings,
-  countNonMaintainerQuestionFindings,
-  countRiskFindings,
-  countSuggestionFindings,
-  describeBlockingReason,
-  describeSuccessReason,
-  describeSuccessWithNonBlockingRisks,
-  isBlockingQuestionAuthor,
-  keepReviewFindingLines,
-  MAX_SUGGESTION_FINDINGS,
-  openQuestionDescription,
-  parseReviewOutput,
-  THIRD_REVIEW_ADVISORY_ROUND,
-} from "./verdict.ts";
+  needsSingleFilePath,
+  type PublishedReviewOutcome,
+  prepareReviewComment,
+  singleFilePathFromFiles,
+} from "./review_effective.ts";
+import { loadReviewPublishPolicy, type ReviewPublishPolicy, resolveReviewStatusHold } from "./review_publish_policy.ts";
+import type { SkipLatchStore } from "./skip_latches.ts";
+import { errorMessage } from "./util/error.ts";
 
-export interface PiRecoveryExpectedInput {
+export interface PiRecoveryOutcomeInput {
+  api: RepoPolicyFileApi & {
+    getPR(
+      owner: string,
+      repo: string,
+      prNumber: number
+    ): Promise<{
+      user?: { login?: string };
+      labels?: AutomergeLabelList | null;
+      title?: string;
+      body?: string | null;
+      head?: { ref?: string };
+    }>;
+    getPRFiles(owner: string, repo: string, prNumber: number): Promise<readonly { filename?: string }[]>;
+  } & Partial<Pick<Forge, "listIssueTimeline" | "getCollaboratorPermission">>;
+  owner: string;
+  repo: string;
+  prNumber: number;
+  rowId: number | string;
   markdown: string;
+  runner?: string | null;
+  botUsername?: string;
+  automergeEnabled?: boolean;
+  skipLatches?: SkipLatchStore;
   previousFindings?: readonly string[];
   reviewRound?: number;
   blockingQuestionAuthors?: readonly string[];
-  prAuthor?: string | undefined;
-  singleFilePath?: string;
-  escalationBypassCheck?: string | null;
+  trustedSenderLogins?: readonly string[];
+  log?: ((message: string) => void) | undefined;
 }
 
-export function piRecoveryEffectiveDescription(input: PiRecoveryExpectedInput): {
-  state: "success" | "failure" | undefined;
-  reason: string | undefined;
-} {
-  const parsed = parseReviewOutput(input.markdown);
-  if (parsed.verdict.incomplete) return { state: undefined, reason: undefined };
-  const kept = keepReviewFindingLines(parsed.comment, {
-    ...(input.singleFilePath ? { singleFilePath: input.singleFilePath } : {}),
-    keep: [CI_ABSENT_NOTE],
-  });
-  const capped = capSuggestionFindings(kept, {
-    ...(input.singleFilePath ? { singleFilePath: input.singleFilePath } : {}),
-    keep: [CI_ABSENT_NOTE],
-    maxSuggestions: MAX_SUGGESTION_FINDINGS,
-  });
-  const comment = capped.comment;
-  const opts = input.singleFilePath ? { singleFilePath: input.singleFilePath } : {};
-  const publishedBugs = countBugFindings(comment, opts);
-  const publishedRisksTotal = countRiskFindings(comment, opts);
-  const publishedSuggestions = countSuggestionFindings(comment, opts);
-  const _risksBlock = true;
-  const reviewRound = Math.max(1, Math.floor(input.reviewRound ?? 1));
-  let blockingRisks = publishedRisksTotal;
-  let nonBlockingRisks = 0;
-  if (publishedRisksTotal > 0 && reviewRound >= THIRD_REVIEW_ADVISORY_ROUND) {
-    const currRisks = parseBlockingFindings(comment, opts).filter((finding) => finding.severity === "risk");
-    const prevText = (input.previousFindings ?? []).join("\n\n");
-    const prevBlocking = prevText ? parseBlockingFindings(prevText, opts) : [];
-    const split = partitionRisksForAdvisoryRule(currRisks, prevBlocking);
-    blockingRisks = split.blocking.length;
-    nonBlockingRisks = split.advisory.length;
+/**
+ * Resolve the exact effective outcome for a Pi Gitea row from the current
+ * policy and history. Strict: an unreadable forge policy, PR author or
+ * single-file listing throws so recovery withholds writes instead of
+ * guessing a weaker gate; missing/invalid policy files keep their documented
+ * fail-open defaults.
+ */
+export async function resolvePiRecoveryOutcome(
+  opts: PiRecoveryOutcomeInput
+): Promise<PublishedReviewOutcome | undefined> {
+  let prAuthor: string | undefined;
+  let pr: Awaited<ReturnType<typeof opts.api.getPR>> | undefined;
+  try {
+    pr = await opts.api.getPR(opts.owner, opts.repo, opts.prNumber);
+    prAuthor = pr.user?.login;
+  } catch (err) {
+    throw new Error(`pi recovery head unreadable for row ${opts.rowId}: ${errorMessage(err)}`);
   }
-  const publishedFailureReason = describeBlockingReason(publishedBugs, blockingRisks);
-  const publishedMaintainers = countMaintainerQuestionFindings(comment, opts);
-  const countedMaintainers = publishedMaintainers;
-  const publishedSuccessReason =
-    nonBlockingRisks > 0
-      ? describeSuccessWithNonBlockingRisks(publishedSuggestions, nonBlockingRisks, countedMaintainers)
-      : describeSuccessReason(publishedSuggestions, countedMaintainers);
-  const blockingQuestions =
-    !parsed.verdict.incomplete &&
-    parsed.verdict.state === "success" &&
-    isBlockingQuestionAuthor(input.prAuthor, input.blockingQuestionAuthors)
-      ? countNonMaintainerQuestionFindings(comment, opts)
-      : 0;
-  const { rejectedBypass: _rejected, ...effective } = selectEffectiveVerdictWithEscalationBypass({
-    escalationBypassCheck: input.escalationBypassCheck ?? null,
-    resultMarkdown: input.markdown,
-    verdictIncomplete: parsed.verdict.incomplete,
-    verdictState: parsed.verdict.state,
-    verdictDescription: parsed.verdict.description,
-    openMaintainerQuestions: countedMaintainers,
-    blockingQuestions,
-    blockingQuestionDescription: openQuestionDescription(blockingQuestions),
-    publishedFailureDescription: publishedFailureReason,
-    publishedSuccessDescription: publishedSuccessReason || "No blocking issues",
-    hasBlockingContent: publishedBugs > 0 || blockingRisks > 0,
-  });
-  void _rejected;
-  let description = effective.description;
-  if (effective.state === "success") {
-    const carriedFrom = /Carried forward from\s+`([0-9a-f]{7,40})`/i.exec(comment)?.[1];
-    if (carriedFrom) description = `Carried from ${carriedFrom.slice(0, 12)}`;
+  let policy: ReviewPublishPolicy;
+  try {
+    policy = await loadReviewPublishPolicy(
+      {
+        api: opts.api,
+        owner: opts.owner,
+        repo: opts.repo,
+        blockingQuestionAuthors: opts.blockingQuestionAuthors,
+        trustedSenderLogins: opts.trustedSenderLogins,
+        log: opts.log,
+      },
+      { strict: true }
+    );
+  } catch (err) {
+    throw new Error(`pi recovery withholds writes for row ${opts.rowId}: policy unreadable: ${errorMessage(err)}`);
   }
-  return { state: effective.state, reason: description };
-}
-
-/** Forge-limited comparison form of the effective reason. */
-export function piRecoveryTruncatedDescription(reason: string | undefined): string | undefined {
-  if (reason == null) return undefined;
-  return truncateStatusDescription(omitOpenCodeStderr(reason), {
-    maxBytes: GITEA_STATUS_DESCRIPTION_MAX_BYTES,
+  const prepared = prepareReviewComment(opts.markdown);
+  let singleFilePath: string | undefined;
+  if (needsSingleFilePath(prepared.cleanComment)) {
+    try {
+      const files = await opts.api.getPRFiles(opts.owner, opts.repo, opts.prNumber);
+      singleFilePath = singleFilePathFromFiles(opts.markdown, files);
+    } catch (err) {
+      throw new Error(
+        `pi recovery withholds writes for row ${opts.rowId}: single-file path unreadable: ${errorMessage(err)}`
+      );
+    }
+  }
+  return derivePiReviewOutcome({
+    markdown: opts.markdown,
+    policy,
+    runner: opts.runner,
+    previousFindings: opts.previousFindings,
+    reviewRound: opts.reviewRound,
+    prAuthor,
+    singleFilePath,
+    resolveHold: async () => {
+      try {
+        return await resolveReviewStatusHold({
+          api: opts.api,
+          owner: opts.owner,
+          repo: opts.repo,
+          prNumber: opts.prNumber,
+          botUsername: opts.botUsername,
+          pr,
+          policy,
+          automergeEnabled: opts.automergeEnabled,
+          skipLatches: opts.skipLatches,
+          strictLatch: true,
+          log: opts.log,
+        });
+      } catch (err) {
+        throw new Error(
+          `pi recovery withholds writes for row ${opts.rowId}: suggestion hold unreadable: ${errorMessage(err)}`
+        );
+      }
+    },
   });
 }

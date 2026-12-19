@@ -91,7 +91,11 @@ import {
   skipReasonForPR,
 } from "./review.ts";
 import { enqueueReviewWithCiGate } from "./review_gate.ts";
-import { clearPendingHandover, resumePendingHandoffs } from "./review_handover_pending.ts";
+import {
+  clearPendingHandover,
+  resumePendingHandoffs,
+  savedEffectiveBlockingQuestionAuthors,
+} from "./review_handover_pending.ts";
 import {
   createPgReviewJobStore,
   HEARTBEAT_MS,
@@ -1236,6 +1240,11 @@ async function handoverFollowUp(
 ): Promise<void> {
   try {
     const current = await store.get(row.id);
+    const savedAuthors = savedEffectiveBlockingQuestionAuthors(
+      current ?? row,
+      config.blockingQuestionAuthors,
+      config.forge
+    );
     const result = await enqueueFollowUpFromReview({
       store,
       api,
@@ -1244,7 +1253,8 @@ async function handoverFollowUp(
       published,
       markdown: current?.resultMarkdown ?? row.resultMarkdown,
       maxFollowupRounds: config.maxFollowupRounds,
-      blockingQuestionAuthors: config.blockingQuestionAuthors,
+      blockingQuestionAuthors: savedAuthors.blockingQuestionAuthors,
+      blockingQuestionAuthorsEffective: savedAuthors.authoritative,
       logger,
       trust: {
         ...(config.webhookSecret ? { webhookSecret: config.webhookSecret } : {}),
@@ -2108,6 +2118,11 @@ export async function processEngineTick(
       assertPiShutdownReleaseSettled(outcome, row.jobKey);
       return "processed";
     }
+    // settleFailedEngineRow owns the cancellation/ownership precedence and
+    // the single publication attempt for a saved result; capture its runner
+    // (jumi#1382) so a failed publication expires the lease under the
+    // runner that actually saved the result, not the thrown error's.
+    let persistedRunner: string | null | undefined;
     const settlement = await settleFailedEngineRow({
       store,
       api,
@@ -2116,6 +2131,9 @@ export async function processEngineTick(
       leasedBy,
       jobKey: row.jobKey,
       logger,
+      onPersistedResult: (current) => {
+        persistedRunner = current.resultRunner ?? null;
+      },
     });
     const published = settlement === "stopped" || settlement === "cancelled" || settlement === "published";
     if (!published) {
@@ -2123,7 +2141,12 @@ export async function processEngineTick(
         await releaseLeaseOnShutdown(store, row.id, row.jobKey, leasedBy, logger, "engine expire failed");
       } else if (!abort.signal.aborted) {
         try {
-          await store.expireLease(row.id, leasedBy, new Date(), failedRunnerNameForRetry(config, err));
+          await store.expireLease(
+            row.id,
+            leasedBy,
+            new Date(),
+            persistedRunner !== undefined ? persistedRunner : failedRunnerNameForRetry(config, err)
+          );
         } catch (expireErr) {
           logger(`engine expire failed ${row.jobKey}: ${errorMessage(expireErr)}`);
         }
