@@ -320,8 +320,7 @@ export function carriedPiRetryMarker(prevError: string | null | undefined): stri
 /** Unwrap a credit wait marker so existing quota/infra retry budgets continue. */
 export function effectivePiRetryError(prevError: string | null | undefined): string | null | undefined {
   if (!prevError) return prevError;
-  if (isPiCreditWaitMarker(prevError)) return parsePiCreditDeferMarker(prevError)?.carriedMarker;
-  return prevError;
+  return carriedPiRetryMarker(prevError);
 }
 
 export function describePiCreditDeferWait(marker: string | null | undefined, nowMs = Date.now()): string {
