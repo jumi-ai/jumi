@@ -11,6 +11,7 @@ import {
 } from "../src/pi_fresh_pr_admission.ts";
 import type { PiJobSeams } from "../src/pi_jobs.ts";
 import { PI_GO_MODEL_ID, PI_GO_PROVIDER_ID } from "../src/pi_opencode_go.ts";
+import { encodePiCreditDeferMarker } from "../src/pi_pool_hold.ts";
 import type { PiProfileCatalog } from "../src/pi_profiles.ts";
 import type { IssueApi, Pull } from "../src/ports.ts";
 import { MemoryReviewJobStore, PI_FRESH_PR_LOOKUP_PREFIX } from "../src/review_jobs.ts";
@@ -410,6 +411,65 @@ describe("fresh GitHub Pi PR admission unknown decisions", () => {
     expect(saved[0]).toContain(`failed to look up open PRs for ${OWNER}/${REPO}#${ISSUE}`);
     expect(saved[0]).toContain(`after ${PI_FRESH_PR_LOOKUP_MAX_ATTEMPTS} attempts`);
     expect((caught as Error).message).toBe(saved[0]);
+  });
+
+  test("a lookup ladder carried across a credit deferral continues and exhausts without restarting", async () => {
+    const now = 1_700_000_000_000;
+    const fail = {
+      listOpenPulls: async () => {
+        throw new Error("GitHub API boom → 500: upstream unavailable");
+      },
+    };
+    const carried = encodePiCreditDeferMarker({
+      untilMs: now,
+      pool: "pool-a",
+      carriedMarker: `${PI_FRESH_PR_LOOKUP_PREFIX}2:${now}`,
+    });
+    let requeued: unknown;
+    try {
+      await runFreshGithubPiPrAdmission({
+        owner: OWNER,
+        repo: REPO,
+        issueNumber: ISSUE,
+        botUsername: BOT,
+        api: fail,
+        nowMs: () => now,
+        prevError: carried,
+      } as never);
+    } catch (err) {
+      requeued = err;
+    }
+    expect(isPiFreshPrLookupError(requeued)).toBe(true);
+    if (isPiFreshPrLookupError(requeued)) {
+      expect(requeued.marker).toBe(`${PI_FRESH_PR_LOOKUP_PREFIX}3:${now}`);
+    }
+
+    const saved: string[] = [];
+    const exhausted = encodePiCreditDeferMarker({
+      untilMs: now,
+      pool: "pool-a",
+      carriedMarker: `${PI_FRESH_PR_LOOKUP_PREFIX}${PI_FRESH_PR_LOOKUP_MAX_ATTEMPTS - 1}:${now}`,
+    });
+    let caught: unknown;
+    try {
+      await runFreshGithubPiPrAdmission({
+        owner: OWNER,
+        repo: REPO,
+        issueNumber: ISSUE,
+        botUsername: BOT,
+        api: fail,
+        nowMs: () => now,
+        prevError: exhausted,
+        saveLookupFailure: async (reason: string) => {
+          saved.push(reason);
+        },
+      } as never);
+    } catch (err) {
+      caught = err;
+    }
+    expect(isPiFreshPrLookupError(caught)).toBe(false);
+    expect(saved).toHaveLength(1);
+    expect(saved[0]).toContain(`after ${PI_FRESH_PR_LOOKUP_MAX_ATTEMPTS} attempts`);
   });
 
   test("rate limits and aborts pass through unwrapped", async () => {

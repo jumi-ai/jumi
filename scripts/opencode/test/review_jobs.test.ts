@@ -1602,6 +1602,8 @@ describe("PgReviewJobStore.enqueueIssue generation", () => {
       queued: true,
     });
     const insert = captured.find((row) => row.query.includes("INSERT INTO review_jobs"));
-    expect(JSON.parse(String(insert?.params?.[7]))).toMatchObject({ generation: 2, issueNumber: 12 });
+    // Bound as an object for `::jsonb`: Bun JSON-encodes the value itself, so a
+    // pre-stringified string would land as a jsonb string scalar.
+    expect(insert?.params?.[7]).toMatchObject({ generation: 2, issueNumber: 12 });
   });
 });

@@ -7,7 +7,9 @@
 import type { ServiceConfig } from "./config.ts";
 import { recordJobCompleted } from "./control_metrics.ts";
 import { publishedJobResult, publishedState, settleFailedEngineRow } from "./engine_settle.ts";
+import { piSeamsWithClock } from "./infra_reconcile.ts";
 import { ownerPolicyField } from "./owner_required_gate.ts";
+import type { PiAttemptStamp } from "./pi_attempt.ts";
 import {
   checkPiFinalRetryGates,
   encodePiFinalRetryMarker,
@@ -15,6 +17,8 @@ import {
   parsePiFinalRetryMarker,
   tryParkFinalRetryRow,
 } from "./pi_final_retry.ts";
+import { handleFinalRetryCreditFailure, settleFinalRetrySpentFailure } from "./pi_final_retry_credit.ts";
+import { isPiPoolHoldLedgerError } from "./pi_pool_hold.ts";
 import { isPiReviewTimeoutReason } from "./pi_profiles.ts";
 import { isPiShutdownInterrupted, restoreFinalRetryMarkerForShutdown } from "./pi_shutdown_contract.ts";
 import type { ReviewApi } from "./ports.ts";
@@ -134,54 +138,25 @@ export async function handleDueFinalRetryRow(deps: DueFinalRetryDeps): Promise<b
       // best-effort
     }
   };
+  const settleExpired = async (piAttempt?: PiAttemptStamp) => {
+    await settleFinalRetrySpentFailure({
+      store,
+      row,
+      leasedBy,
+      cause: parsedFinal.cause,
+      harnessMode: effectiveConfig.harnessMode ?? "legacy",
+      ...(piAttempt ? { piAttempt } : {}),
+      logger,
+      finishHeartbeat,
+      publishSaved: async (current) => {
+        const published = await publishAndComplete(store, api, effectiveConfig, current, logger);
+        recordJobCompleted(current.kind, publishedJobResult(current, published));
+      },
+    });
+  };
   if (parsedFinal.phase === "spent") {
-    try {
-      const freshSpent = await store.get(row.id);
-      if (!freshSpent || freshSpent.state !== "leased" || freshSpent.leasedBy !== leasedBy) {
-        finishHeartbeat();
-        logger(`engine job ${row.jobKey} cancelled`);
-        return true;
-      }
-      if (freshSpent.resultMarkdown || freshSpent.resultReason) {
-        finishHeartbeat();
-        const published = await publishAndComplete(store, api, effectiveConfig, freshSpent, logger);
-        recordJobCompleted(freshSpent.kind, publishedJobResult(freshSpent, published));
-        return true;
-      }
-      try {
-        await store.saveResult(row.id, leasedBy, {
-          kind: "error",
-          error: parsedFinal.cause,
-          harnessMode: effectiveConfig.harnessMode ?? "legacy",
-        });
-      } catch (saveErr) {
-        finishHeartbeat();
-        logger(`engine final-retry settle failed ${row.jobKey}: ${errorMessage(saveErr)}`);
-        try {
-          await store.expireLease(row.id, leasedBy, new Date(), null);
-        } catch {
-          // best-effort
-        }
-        return true;
-      }
-      const currentSpent = await store.get(row.id).catch(() => undefined);
-      finishHeartbeat();
-      if (currentSpent) {
-        const published = await publishAndComplete(store, api, effectiveConfig, currentSpent, logger);
-        recordJobCompleted(currentSpent.kind, publishedJobResult(currentSpent, published));
-      }
-      logger(`final-retry settled ${row.jobKey} failed: ${parsedFinal.cause}`);
-      return true;
-    } catch (spentErr) {
-      finishHeartbeat();
-      logger(`engine final-retry spent failed ${row.jobKey}: ${errorMessage(spentErr)}`);
-      try {
-        await store.expireLease(row.id, leasedBy, new Date(), null);
-      } catch {
-        // best-effort
-      }
-      return true;
-    }
+    await settleExpired();
+    return true;
   }
   // Expiry is gated, never blind: `checkPiFinalRetryGates` verifies the live
   // PR/head first and reports `expired` only for a verified open and current
@@ -319,48 +294,66 @@ export async function handleDueFinalRetryRow(deps: DueFinalRetryDeps): Promise<b
   }
   try {
     const pi = await import("./pi_jobs.ts");
-    const finalResult = await pi.runPiReviewJob({
-      owner: row.owner,
-      repo: row.repo,
-      prNumber: row.prNumber,
-      headSha: row.headSha,
-      config: {
-        workdir: effectiveConfig.workdir,
-        home: effectiveConfig.home,
-        giteaUrl: effectiveConfig.giteaUrl,
-        giteaToken: effectiveConfig.giteaToken,
-        botUsername: effectiveConfig.botUsername,
-        blockingQuestionAuthors: effectiveConfig.blockingQuestionAuthors,
-        automergeRepos: effectiveConfig.automergeRepos,
-        trustedSenderLogins: effectiveConfig.trustedSenderLogins,
-        opencodeTimeoutMs: effectiveConfig.opencodeTimeoutMs,
-        configRequiredOwners: (effectiveConfig as { configRequiredOwners?: readonly string[] }).configRequiredOwners,
-        ...ownerPolicyField(effectiveConfig),
-      },
-      api,
-      logger,
-      deployment: extras.piDeployment ?? pi.loadPiDeployment(),
-      prevError: row.error ?? extras.previousError ?? null,
-      ...(extras.processShutdownSignal ? { processShutdownSignal: extras.processShutdownSignal } : {}),
-      persist: runExtras.persistResult,
-      abortSignal: abort.signal,
-      provenance: runExtras.provenance,
-      forgeKind: effectiveConfig.forge,
-      // Provider final retries keep the safe owner-denial skip, never the
-      // ordinary review's GitHub rate-limit deferral.
-      deferOwnerGithubRateLimit: false,
-      recordFindings: runExtras.recordFindings,
-      findingLedger: store,
-      webhookSecret: effectiveConfig.webhookSecret,
-      ...(effectiveConfig.forgeIdentity ? { forgeIdentity: effectiveConfig.forgeIdentity } : {}),
-      jobId: String(row.id),
-      ...(runExtras.skipLatches ? { skipLatches: runExtras.skipLatches } : {}),
-      ...(typeof effectiveConfig.automergeEnabled === "boolean"
-        ? { automergeEnabled: effectiveConfig.automergeEnabled }
-        : {}),
-      ...(extras.ciRelistDelayMs !== undefined ? { ciRelistDelayMs: extras.ciRelistDelayMs } : {}),
-      ...(extras.piSeams ? { seams: extras.piSeams } : {}),
-    });
+    let finalResult: Awaited<ReturnType<typeof pi.runPiReviewJob>>;
+    try {
+      finalResult = await pi.runPiReviewJob({
+        owner: row.owner,
+        repo: row.repo,
+        prNumber: row.prNumber,
+        headSha: row.headSha,
+        config: {
+          workdir: effectiveConfig.workdir,
+          home: effectiveConfig.home,
+          giteaUrl: effectiveConfig.giteaUrl,
+          giteaToken: effectiveConfig.giteaToken,
+          botUsername: effectiveConfig.botUsername,
+          blockingQuestionAuthors: effectiveConfig.blockingQuestionAuthors,
+          automergeRepos: effectiveConfig.automergeRepos,
+          trustedSenderLogins: effectiveConfig.trustedSenderLogins,
+          opencodeTimeoutMs: effectiveConfig.opencodeTimeoutMs,
+          configRequiredOwners: (effectiveConfig as { configRequiredOwners?: readonly string[] }).configRequiredOwners,
+          ...ownerPolicyField(effectiveConfig),
+        },
+        api,
+        logger,
+        deployment: extras.piDeployment ?? pi.loadPiDeployment(),
+        prevError: row.error ?? extras.previousError ?? null,
+        ...(extras.processShutdownSignal ? { processShutdownSignal: extras.processShutdownSignal } : {}),
+        persist: runExtras.persistResult,
+        abortSignal: abort.signal,
+        provenance: runExtras.provenance,
+        forgeKind: effectiveConfig.forge,
+        // Provider final retries keep the safe owner-denial skip, never the
+        // ordinary review's GitHub rate-limit deferral.
+        deferOwnerGithubRateLimit: false,
+        recordFindings: runExtras.recordFindings,
+        findingLedger: store,
+        credit: { poolHolds: store.piPoolHolds, ledger: store, fence: { jobId: row.id, leasedBy, generation: 0 } },
+        webhookSecret: effectiveConfig.webhookSecret,
+        ...(effectiveConfig.forgeIdentity ? { forgeIdentity: effectiveConfig.forgeIdentity } : {}),
+        jobId: String(row.id),
+        ...(runExtras.skipLatches ? { skipLatches: runExtras.skipLatches } : {}),
+        ...(typeof effectiveConfig.automergeEnabled === "boolean"
+          ? { automergeEnabled: effectiveConfig.automergeEnabled }
+          : {}),
+        ...(extras.ciRelistDelayMs !== undefined ? { ciRelistDelayMs: extras.ciRelistDelayMs } : {}),
+        ...(extras.piSeams ? { seams: piSeamsWithClock(extras.piSeams, extras.now) } : {}),
+      });
+    } catch (runErr) {
+      const handledCredit = await handleFinalRetryCreditFailure({
+        store,
+        row,
+        leasedBy,
+        err: runErr,
+        marker: parsedFinal,
+        nowMs: dueNowMs,
+        logger,
+        finishHeartbeat,
+        settleExpired,
+      });
+      if (handledCredit) return true;
+      throw runErr;
+    }
     const skippedNoSpend =
       finalResult.status === "skipped" &&
       (finalResult.reason === "CI still pending" ||
@@ -429,6 +422,16 @@ export async function handleDueFinalRetryRow(deps: DueFinalRetryDeps): Promise<b
     return true;
   } catch (finalErr) {
     const finalCause = errorMessage(finalErr) || parsedFinal.cause;
+    if (isPiPoolHoldLedgerError(finalErr)) {
+      finishHeartbeat();
+      logger(`final-retry hold ledger error ${row.jobKey}: ${finalCause.slice(0, 200)}`);
+      try {
+        await store.expireLease(row.id, leasedBy, new Date(), null);
+      } catch {
+        // best-effort bounded lease recovery
+      }
+      return true;
+    }
     if (isPiShutdownInterrupted(finalErr)) {
       let latestRow: Awaited<ReturnType<typeof store.get>>;
       try {

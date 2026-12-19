@@ -39,6 +39,13 @@ import { memoryMergeDefaultClearShouldClear } from "./merge_default_clear.ts";
 import { type PiAttemptStamp, piAttemptStampFromRecord, piAttemptStampToRecord } from "./pi_attempt.ts";
 import { PI_CONFLICT_BASE_MOVED_PREFIX } from "./pi_conflict_retry.ts";
 import { PI_FOLLOWUP_ABORT_RECOVERY_SCHEMA_SQL } from "./pi_followup_abort_store.ts";
+import {
+  isPiCreditWaitMarker,
+  MemoryPiPoolHoldStore,
+  PgPiPoolHoldStore,
+  PI_POOL_HOLDS_SCHEMA_SQL,
+  type PiPoolHoldStore,
+} from "./pi_pool_hold.ts";
 import { parseSkipWhy } from "./pr_decision.ts";
 import {
   MemoryProvenanceStore,
@@ -456,7 +463,9 @@ export interface ReviewJobStore {
      * without a `saveResult`, so a Pi quota attempt carries its stamp here;
      * legacy callers omit it and the row keeps its existing stamp columns.
      */
-    stamp?: { harnessMode?: unknown; piAttempt?: PiAttemptStamp }
+    stamp?: { harnessMode?: unknown; piAttempt?: PiAttemptStamp },
+    /** Optional payload-generation fence for credit deferrals. */
+    fence?: { generation?: number }
   ): Promise<boolean>;
   releaseLease(id: number, leasedBy: string): Promise<boolean>;
   /**
@@ -679,6 +688,8 @@ export interface ReviewJobStore {
   readonly automergeReconcile: AutomergeReconcileStore;
   /** Durable push-confirmation obligation (at most one per PR). */
   readonly pushConfirm: PushConfirmStore;
+  /** Durable Pi funding-pool credit holds (router-migrated, shared ledger). */
+  readonly piPoolHolds: PiPoolHoldStore;
   readIssueSkipLatch(owner: string, repo: string, issueNumber: number): Promise<IssueSkipLatch>;
   clearIssueSkipLatch(owner: string, repo: string, issueNumber: number): Promise<IssueSkipLatch>;
   setIssueSkipReason(owner: string, repo: string, issueNumber: number, reason: string): Promise<void>;
@@ -1238,7 +1249,7 @@ function roleGateStatusFromMs(input: {
 /** Fresh Pi PR-admission lookup retry marker prefix (owned here; `pi_fresh_pr_admission.ts` imports it). */
 export const PI_FRESH_PR_LOOKUP_PREFIX = "pi-fresh-pr-lookup:";
 
-const BACKOFF_ERROR_PREDICATE = `(error IS NULL OR error LIKE 'infra-retry:%' OR error LIKE 'quota-wait:%' OR error LIKE '${GITHUB_RATE_LIMIT_WAIT_PREFIX}%' OR error LIKE 'ci-lookup-retry:%' OR error LIKE 'ci-wait-pending:%' OR error LIKE 'ci-wait-absent:%' OR error LIKE 'strict-refresh-wait:%' OR error LIKE 'conflict-wait:%' OR error LIKE 'conflict-lookup-retry:%' OR error LIKE '${PI_CONFLICT_BASE_MOVED_PREFIX}%' OR error LIKE 'pi-final-retry:%' OR error LIKE '${PI_FRESH_PR_LOOKUP_PREFIX}%')`;
+const BACKOFF_ERROR_PREDICATE = `(error IS NULL OR error LIKE 'infra-retry:%' OR error LIKE 'quota-wait:%' OR error LIKE '${GITHUB_RATE_LIMIT_WAIT_PREFIX}%' OR error LIKE 'ci-lookup-retry:%' OR error LIKE 'ci-wait-pending:%' OR error LIKE 'ci-wait-absent:%' OR error LIKE 'strict-refresh-wait:%' OR error LIKE 'conflict-wait:%' OR error LIKE 'conflict-lookup-retry:%' OR error LIKE '${PI_CONFLICT_BASE_MOVED_PREFIX}%' OR error LIKE 'pi-final-retry:%' OR error LIKE 'credit-defer:%' OR error LIKE 'credit-handoff-retry:%' OR error LIKE '${PI_FRESH_PR_LOOKUP_PREFIX}%')`;
 
 function isPiConflictBaseMovedBackoffMarker(error: string | null | undefined): boolean {
   return typeof error === "string" && error.startsWith(PI_CONFLICT_BASE_MOVED_PREFIX);
@@ -1252,7 +1263,7 @@ function isPiFreshPrLookupBackoffMarker(error: string | null | undefined): boole
   return typeof error === "string" && error.startsWith(PI_FRESH_PR_LOOKUP_PREFIX);
 }
 
-function isBackoffMarker(error: string | null | undefined): boolean {
+export function isBackoffMarker(error: string | null | undefined): boolean {
   return (
     isInfraRetryMarker(error) ||
     isQuotaWaitMarker(error) ||
@@ -1264,6 +1275,7 @@ function isBackoffMarker(error: string | null | undefined): boolean {
     isConflictLookupRetryMarker(error) ||
     isPiConflictBaseMovedBackoffMarker(error) ||
     isPiFinalRetryBackoffMarker(error) ||
+    isPiCreditWaitMarker(error) ||
     isPiFreshPrLookupBackoffMarker(error)
   );
 }
@@ -1616,6 +1628,7 @@ export class MemoryReviewJobStore implements ReviewJobStore {
   readonly wakeCauses = new MemoryFollowUpWakeCauseStore();
   readonly automergeReconcile = new MemoryAutomergeReconcileStore();
   readonly pushConfirm = new MemoryPushConfirmStore();
+  readonly piPoolHolds = new MemoryPiPoolHoldStore();
   private nextId = 1;
   private chain = Promise.resolve();
   private readonly sharedLocks = new Map<string, Promise<void>>();
@@ -1771,6 +1784,7 @@ export class MemoryReviewJobStore implements ReviewJobStore {
           if (row.state === "leased") row.rewakeRequested = true;
           if (row.state !== "queued") continue;
           if (isGithubRateLimitWaitMarker(row.error)) continue;
+          if (isPiCreditWaitMarker(row.error)) continue;
           if (
             isCiWaitMarker(row.error) ||
             isStrictRefreshWaitMarker(row.error) ||
@@ -2304,12 +2318,14 @@ export class MemoryReviewJobStore implements ReviewJobStore {
     marker: string,
     now = new Date(),
     failedRunner?: string | null,
-    stamp?: { harnessMode?: unknown; piAttempt?: PiAttemptStamp }
+    stamp?: { harnessMode?: unknown; piAttempt?: PiAttemptStamp },
+    fence?: { generation?: number }
   ): Promise<boolean> {
     return this.locked(() => {
       const row = this.rows.find((item) => item.id === id);
       if (row?.state !== "leased" || row.leasedBy !== leasedBy) return false;
       if (row.cancelRequested) return false;
+      if (fence?.generation !== undefined && payloadGeneration(row.payload) !== fence.generation) return false;
       if (hasPersistedResult(row)) return false;
       const ts = now.getTime();
       row.state = "queued";
@@ -4707,6 +4723,7 @@ const REQUIRED_LEDGER_TABLES = [
   "automerge_reconcile_cause",
   "push_confirm",
   "push_confirm_cause",
+  "pi_pool_holds",
 ] as const;
 
 const REQUIRED_REVIEW_JOB_COLUMNS = [
@@ -4838,6 +4855,7 @@ export class PgReviewJobStore implements ReviewJobStore {
   readonly wakeCauses: PgFollowUpWakeCauseStore;
   readonly automergeReconcile: PgAutomergeReconcileStore;
   readonly pushConfirm: PgPushConfirmStore;
+  readonly piPoolHolds: PgPiPoolHoldStore;
 
   constructor(private readonly sql: SqlClient) {
     this.skipLatches = new PgSkipLatchStore(sql);
@@ -4848,6 +4866,7 @@ export class PgReviewJobStore implements ReviewJobStore {
     this.wakeCauses = new PgFollowUpWakeCauseStore(sql);
     this.automergeReconcile = new PgAutomergeReconcileStore(sql);
     this.pushConfirm = new PgPushConfirmStore(sql);
+    this.piPoolHolds = new PgPiPoolHoldStore(sql);
   }
 
   async migrate(): Promise<void> {
@@ -4880,6 +4899,7 @@ export class PgReviewJobStore implements ReviewJobStore {
         await tx.unsafe(FOLLOW_UP_WAKE_CAUSES_SCHEMA_SQL);
         await tx.unsafe(AUTOMERGE_RECONCILE_SCHEMA_SQL);
         await tx.unsafe(PUSH_CONFIRM_SCHEMA_SQL);
+        await tx.unsafe(PI_POOL_HOLDS_SCHEMA_SQL);
         // Recovery-board repair suppressions share this ledger: create them
         // here so board reads and in-tx deletes never hit a missing table.
         await ensureRecoveryTables(tx);
@@ -4982,9 +5002,9 @@ export class PgReviewJobStore implements ReviewJobStore {
           await tx.unsafe(
             `UPDATE review_jobs
              SET rewake_requested = CASE WHEN state = 'leased' THEN TRUE ELSE rewake_requested END,
-                 leased_until = CASE WHEN state = 'queued' AND (error IS NULL OR error NOT LIKE '${GITHUB_RATE_LIMIT_WAIT_PREFIX}%') AND NOT (COALESCE(error, '') LIKE 'ci-wait-pending:%' AND $3::text LIKE 'ci-wait-pending:%') THEN $2::timestamptz ELSE leased_until END,
-                 error = CASE WHEN state = 'queued' AND (error IS NULL OR error NOT LIKE '${GITHUB_RATE_LIMIT_WAIT_PREFIX}%') AND NOT (COALESCE(error, '') LIKE 'ci-wait-pending:%' AND $3::text LIKE 'ci-wait-pending:%') THEN $3 ELSE error END,
-                 updated_at = CASE WHEN state = 'leased' OR error IS NULL OR (error NOT LIKE '${GITHUB_RATE_LIMIT_WAIT_PREFIX}%' AND NOT (COALESCE(error, '') LIKE 'ci-wait-pending:%' AND $3::text LIKE 'ci-wait-pending:%')) THEN NOW() ELSE updated_at END
+                 leased_until = CASE WHEN state = 'queued' AND (error IS NULL OR error NOT LIKE '${GITHUB_RATE_LIMIT_WAIT_PREFIX}%') AND COALESCE(error, '') NOT LIKE 'credit-%' AND NOT (COALESCE(error, '') LIKE 'ci-wait-pending:%' AND $3::text LIKE 'ci-wait-pending:%') THEN $2::timestamptz ELSE leased_until END,
+                 error = CASE WHEN state = 'queued' AND (error IS NULL OR error NOT LIKE '${GITHUB_RATE_LIMIT_WAIT_PREFIX}%') AND COALESCE(error, '') NOT LIKE 'credit-%' AND NOT (COALESCE(error, '') LIKE 'ci-wait-pending:%' AND $3::text LIKE 'ci-wait-pending:%') THEN $3 ELSE error END,
+                 updated_at = CASE WHEN state = 'leased' OR error IS NULL OR (error NOT LIKE '${GITHUB_RATE_LIMIT_WAIT_PREFIX}%' AND COALESCE(error, '') NOT LIKE 'credit-%' AND NOT (COALESCE(error, '') LIKE 'ci-wait-pending:%' AND $3::text LIKE 'ci-wait-pending:%')) THEN NOW() ELSE updated_at END
              WHERE job_key = $1 AND state IN ('queued', 'leased')`,
             [key, waitUntilIso, waitMarker]
           );
@@ -5183,7 +5203,11 @@ export class PgReviewJobStore implements ReviewJobStore {
               job.prNumber ?? 0,
               job.headSha ?? "",
               job.issueNumber,
-              JSON.stringify(payload),
+              // Pass the object, not a pre-stringified string: Bun's driver
+              // JSON-encodes a bound value for a ::jsonb target, so a string
+              // would land as a jsonb string scalar and server-side
+              // `payload->>'generation'` fences would see NULL.
+              payload,
               job.delivery,
             ]
           )
@@ -5327,17 +5351,7 @@ export class PgReviewJobStore implements ReviewJobStore {
            ON CONFLICT (job_key) WHERE state IN ('queued', 'leased')
            DO NOTHING
            RETURNING id`,
-          [
-            key,
-            kind,
-            job.owner,
-            job.repo,
-            job.prNumber ?? 0,
-            job.headSha ?? "",
-            job.issueNumber,
-            JSON.stringify(payload),
-            job.delivery,
-          ]
+          [key, kind, job.owner, job.repo, job.prNumber ?? 0, job.headSha ?? "", job.issueNumber, payload, job.delivery]
         )
       );
       if (inserted.length === 0) {
@@ -5687,7 +5701,8 @@ export class PgReviewJobStore implements ReviewJobStore {
     marker: string,
     now = new Date(),
     failedRunner?: string | null,
-    stamp?: { harnessMode?: unknown; piAttempt?: PiAttemptStamp }
+    stamp?: { harnessMode?: unknown; piAttempt?: PiAttemptStamp },
+    fence?: { generation?: number }
   ): Promise<boolean> {
     const modeRaw = (stamp as { harnessMode?: unknown } | undefined)?.harnessMode;
     const modeValue = modeRaw === "pi" ? "pi" : null;
@@ -5718,6 +5733,7 @@ export class PgReviewJobStore implements ReviewJobStore {
             AND cancel_requested = FALSE
             AND result_markdown IS NULL AND result_reason IS NULL
             AND ${BACKOFF_ERROR_PREDICATE}
+            AND ($18::text IS NULL OR COALESCE(payload->>'generation', '0') = $18::text)
            RETURNING id`,
         [
           id,
@@ -5737,6 +5753,7 @@ export class PgReviewJobStore implements ReviewJobStore {
           pi.piTokensOutput,
           pi.piTokensCacheWrite,
           pi.piTokensReasoning,
+          fence?.generation ?? null,
         ]
       )
     );
@@ -7611,7 +7628,7 @@ export class PgReviewJobStore implements ReviewJobStore {
              ON CONFLICT (job_key) WHERE state IN ('queued', 'leased')
              DO NOTHING
              RETURNING *`,
-            [terminal.jobKey, terminal.owner, terminal.repo, input.issueNumber, JSON.stringify(payload), input.delivery]
+            [terminal.jobKey, terminal.owner, terminal.repo, input.issueNumber, payload, input.delivery]
           )
         );
         if (inserted.length === 0) {
@@ -7901,17 +7918,7 @@ export class PgReviewJobStore implements ReviewJobStore {
              ON CONFLICT (job_key) WHERE state IN ('queued', 'leased')
              DO NOTHING
              RETURNING *`,
-            [
-              key,
-              kind,
-              terminal.owner,
-              terminal.repo,
-              closer,
-              headSha,
-              input.issueNumber,
-              JSON.stringify(payload),
-              input.delivery,
-            ]
+            [key, kind, terminal.owner, terminal.repo, closer, headSha, input.issueNumber, payload, input.delivery]
           )
         );
         if (inserted.length === 0) {
