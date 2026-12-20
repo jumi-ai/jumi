@@ -22,7 +22,6 @@ import {
   parseSemVerTag,
   peeledCommitForTag,
   publishGitHubRelease,
-  publishRelease,
   runPublishGitHub,
   shouldSkipImageBuild,
   touchesGitHubWorkflows,
@@ -1385,78 +1384,13 @@ describe("image labels and no double-build", () => {
     expect(nightly).toContain("VERSION_TAG");
     expect(nightly).toContain("LATEST_TAG");
     expect(nightly).not.toContain("${pair##*:}");
-    const release = await readFile(join(repoRoot, ".github/workflows/jumi-release.yml"), "utf8");
-    expect(release).toContain("bun src/release.ts publish-github");
-    expect(release).not.toMatch(/bun src\/release\.ts publish\s*$/m);
-    expect(release).toContain("github.token");
-    expect(release).toContain("contents: write");
-    expect(release).not.toContain("/api/v1");
-    expect(release).not.toContain("GITEA_TOKEN");
-    expect(release).not.toMatch(/^\s*tags:/m);
+    expect(existsSync(join(repoRoot, ".github/workflows/jumi-release.yml"))).toBe(false);
     expect(existsSync(join(repoRoot, ".gitea/workflows/jumi-release.yml"))).toBe(false);
-  });
-});
-
-describe("publishRelease", () => {
-  test("creates annotated tag and release; refuses to move tags; 403 explains no PAT", async () => {
-    const calls: { method: string; url: string; body?: unknown }[] = [];
-    const fetchImpl = async (input: string, init?: RequestInit) => {
-      const url = String(input);
-      const method = init?.method ?? "GET";
-      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
-      calls.push({ method, url, body });
-      if (url.endsWith("/tags/v1.0.0") && method === "GET") return new Response("Not Found", { status: 404 });
-      if (url.endsWith("/tags") && method === "POST") return new Response("{}", { status: 201 });
-      if (url.endsWith("/releases/tags/v1.0.0") && method === "GET") return new Response("Not Found", { status: 404 });
-      if (url.endsWith("/releases") && method === "POST") return new Response("{}", { status: 201 });
-      return new Response("unexpected", { status: 500 });
-    };
-    const result = await publishRelease({
-      serverUrl: "https://gitea.kirmanak.stream",
-      token: "t",
-      owner: "personal",
-      repo: "jumi",
-      sha: "abc",
-      version: "v1.0.0",
-      body: "## GitOps\nnone\n",
-      fetchImpl,
-    });
-    expect(result).toEqual({ tagCreated: true, releaseCreated: true });
-    expect(calls.some((call) => call.method === "POST" && call.url.endsWith("/tags"))).toBe(true);
-    expect(calls.some((call) => call.method === "POST" && call.url.endsWith("/releases"))).toBe(true);
-
-    const moveFetch = async (input: string) => {
-      if (String(input).endsWith("/tags/v1.0.0")) {
-        return new Response(JSON.stringify({ commit: { sha: "old" } }), { status: 200 });
-      }
-      return new Response("no", { status: 500 });
-    };
-    await expect(
-      publishRelease({
-        serverUrl: "https://gitea.kirmanak.stream",
-        token: "t",
-        owner: "personal",
-        repo: "jumi",
-        sha: "new",
-        version: "v1.0.0",
-        body: "x",
-        fetchImpl: moveFetch,
-      })
-    ).rejects.toThrow("immutable tag");
-
-    const forbidden = async () => new Response("nope", { status: 403 });
-    await expect(
-      publishRelease({
-        serverUrl: "https://gitea.kirmanak.stream",
-        token: "t",
-        owner: "personal",
-        repo: "jumi",
-        sha: "abc",
-        version: "v1.0.0",
-        body: "x",
-        fetchImpl: forbidden,
-      })
-    ).rejects.toThrow("Do not add a PAT");
+    expect(nightly).toContain("bun src/release.ts publish-github --target-sha");
+    expect(nightly).toContain("contents: write");
+    expect(nightly).not.toContain("/api/v1");
+    expect(nightly).not.toContain("GITEA_TOKEN");
+    expect(nightly).not.toMatch(/^\s*tags:/m);
   });
 });
 
@@ -1622,162 +1556,6 @@ describe("publishGitHubRelease", () => {
       make_latest: "false",
     });
     expect(created?.body).not.toHaveProperty("target_commitish");
-  });
-
-  test("workflow-only HEAD backfills existing latest without target_commitish and does not mint", async () => {
-    await withRepo(
-      async (dir) => {
-        await mkdir(join(dir, "deploy"));
-        await writeFile(join(dir, "deploy/contract.md"), BASE_CONTRACT);
-        git(["add", "deploy/contract.md"], dir);
-        git(["commit", "-m", "baseline"], dir);
-        git(["tag", "-a", "v1.0.0", "-m", "v1.0.0"], dir);
-        await mkdir(join(dir, ".github/workflows"), { recursive: true });
-        await writeFile(join(dir, ".github/workflows/ci.yml"), "name: ci\non: push\n");
-        git(["add", ".github/workflows/ci.yml"], dir);
-        git(["commit", "-m", "workflow only"], dir);
-      },
-      async (dir) => {
-        const tagSha = peeledCommitForTag(dir, "v1.0.0");
-        const headSha = peeledCommitForTag(dir, "HEAD");
-        expect(tagSha).toBeTruthy();
-        expect(headSha).toBeTruthy();
-        const calls: { method: string; url: string; body?: unknown }[] = [];
-        const fetchImpl = async (input: string, init?: RequestInit) => {
-          const url = String(input);
-          const method = init?.method ?? "GET";
-          const body = init?.body ? JSON.parse(String(init.body)) : undefined;
-          calls.push({ method, url, body });
-          if (url.endsWith("/git/ref/tags/v1.0.0") && method === "GET") {
-            return new Response(JSON.stringify({ object: { sha: tagSha, type: "commit" } }), { status: 200 });
-          }
-          if (url.endsWith("/releases/tags/v1.0.0") && method === "GET") {
-            return new Response("Not Found", { status: 404 });
-          }
-          if (url.endsWith("/releases") && method === "POST") {
-            return new Response("Not Found", { status: 404 });
-          }
-          return new Response("unexpected", { status: 500 });
-        };
-        await expect(
-          runPublishGitHub({
-            repoDir: dir,
-            apiUrl: "https://api.github.com",
-            token: "t",
-            owner: "kirmanak",
-            repo: "jumi",
-            sha: headSha!,
-            fetchImpl,
-          })
-        ).rejects.toThrow("GitHub API POST /releases → 404");
-        expect(calls.some((call) => call.url.includes("v1.0.1"))).toBe(false);
-        const created = calls.find((call) => call.method === "POST" && call.url.endsWith("/releases"));
-        expect(created?.body).toMatchObject({
-          tag_name: "v1.0.0",
-          generate_release_notes: false,
-          make_latest: "true",
-        });
-        expect(created?.body).not.toHaveProperty("target_commitish");
-      }
-    );
-  });
-});
-
-describe("publishGitHubRelease override", () => {
-  async function withHotfixRepo(run: (dir: string, head: string) => Promise<void>): Promise<void> {
-    await withRepo(
-      async (dir) => {
-        await mkdir(join(dir, "deploy"), { recursive: true });
-        await writeFile(join(dir, "deploy/contract.md"), BASE_CONTRACT);
-        git(["add", "deploy/contract.md"], dir);
-        git(["commit", "-m", "baseline"], dir);
-        git(["tag", "-a", "v1.0.0", "-m", "v1.0.0"], dir);
-        await writeFile(join(dir, "fix.txt"), "hotfix\n");
-        git(["add", "fix.txt"], dir);
-        git(["commit", "-m", "hotfix"], dir);
-      },
-      async (dir) => {
-        const head = spawnSync("git", ["rev-parse", "HEAD"], { cwd: dir, encoding: "utf8" }).stdout.trim();
-        await run(dir, head);
-      }
-    );
-  }
-
-  function overrideFetch(calls: { method: string; url: string; body?: unknown }[], known: { tagCommit: string }) {
-    return async (input: string, init?: RequestInit) => {
-      const url = String(input);
-      const method = init?.method ?? "GET";
-      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
-      calls.push({ method, url, body });
-      const refMatch = /\/git\/ref\/tags\/(.+)$/.exec(url);
-      if (refMatch && method === "GET") {
-        // v1.0.1 is new; the v1.0.0 backfill finds its tag already in place.
-        if (refMatch[1] === "v1.0.1") return new Response("Not Found", { status: 404 });
-        return new Response(JSON.stringify({ object: { sha: known.tagCommit, type: "commit" } }), { status: 200 });
-      }
-      if (url.endsWith("/git/tags") && method === "POST") {
-        return new Response(JSON.stringify({ sha: "tagobj" }), { status: 201 });
-      }
-      if (url.endsWith("/git/refs") && method === "POST") return new Response("{}", { status: 201 });
-      const releaseMatch = /\/releases\/tags\/(.+)$/.exec(url);
-      if (releaseMatch && method === "GET") {
-        if (releaseMatch[1] === "v1.0.1") return new Response("Not Found", { status: 404 });
-        return new Response(JSON.stringify({ tag_name: releaseMatch[1] }), { status: 200 });
-      }
-      if (url.endsWith("/releases") && method === "POST") return new Response("{}", { status: 201 });
-      return new Response("unexpected", { status: 500 });
-    };
-  }
-
-  test("allowed actor with a reason releases, with the skip line first in the notes", async () => {
-    await withHotfixRepo(async (dir, head) => {
-      const tagCommit = spawnSync("git", ["rev-parse", "v1.0.0^{commit}"], {
-        cwd: dir,
-        encoding: "utf8",
-      }).stdout.trim();
-      const calls: { method: string; url: string; body?: unknown }[] = [];
-      await runPublishGitHub({
-        repoDir: dir,
-        apiUrl: "https://api.github.com",
-        token: "t",
-        owner: "jumi-ai",
-        repo: "jumi",
-        sha: head,
-        override: { actor: "kirmanak", reason: "hotfix for the outage" },
-        fetchImpl: overrideFetch(calls, { tagCommit }),
-      });
-      expect(calls.some((call) => call.method === "POST" && call.url.endsWith("/git/tags"))).toBe(true);
-      const created = calls.find((call) => call.method === "POST" && call.url.endsWith("/releases"));
-      expect(created?.body).toMatchObject({ tag_name: "v1.0.1" });
-      const notes = String((created?.body as { body?: string } | undefined)?.body ?? "");
-      expect(notes.startsWith("Evals skipped by @kirmanak: hotfix for the outage\n\n## GitOps")).toBe(true);
-    });
-  });
-
-  test("disallowed actor, bot actor, or missing reason fails with nothing tagged", async () => {
-    await withHotfixRepo(async (dir, head) => {
-      for (const override of [
-        { actor: "mallory", reason: "hotfix for the outage" },
-        { actor: "deploy[bot]", reason: "hotfix for the outage" },
-        { actor: "kirmanak", actorType: "Bot", reason: "hotfix for the outage" },
-        { actor: "kirmanak", reason: "   " },
-      ]) {
-        const calls: { method: string; url: string; body?: unknown }[] = [];
-        await expect(
-          runPublishGitHub({
-            repoDir: dir,
-            apiUrl: "https://api.github.com",
-            token: "t",
-            owner: "jumi-ai",
-            repo: "jumi",
-            sha: head,
-            override,
-            fetchImpl: overrideFetch(calls, { tagCommit: head }),
-          })
-        ).rejects.toThrow(/eval skip/);
-        expect(calls).toEqual([]);
-      }
-    });
   });
 });
 
@@ -2143,45 +1921,33 @@ describe("gate-verified publish-github", () => {
     });
   });
 
-  test("the legacy path without an explicit version still reports a distinct skipped backfill", async () => {
-    await withGateRepo(async (dir, { baseline, workflowHead }) => {
-      const gh = fakeGitHub({
-        refs: { "v1.0.0": { sha: baseline, type: "commit" } },
-        releases: { "v1.0.0": { tag_name: "v1.0.0", draft: false } },
-      });
-      const result = await runPublishGitHub(gateOpts(dir, workflowHead, gh.fetchImpl));
-      expect(result).toEqual({
-        outcome: "skipped",
-        sha: workflowHead,
-        version: "v1.0.0",
-        tagCreated: false,
-        releaseCreated: false,
-        verified: false,
-      });
-      expect(gh.calls.some((call) => call.url.includes("v1.0.1"))).toBe(false);
+  test("publication without the gate-bound tuple is refused before any request", async () => {
+    await withGateRepo(async (dir, { workflowHead }) => {
+      const gh = fakeGitHub();
+      await expect(runPublishGitHub(gateOpts(dir, workflowHead, gh.fetchImpl))).rejects.toThrow(
+        /requires the gate-bound tuple/
+      );
+      expect(gh.calls).toEqual([]);
     });
   });
 
-  test("a legacy skip/backfill return does not satisfy readback for the gate target", async () => {
-    await withGateRepo(async (dir, { baseline, target, workflowHead }) => {
-      const gh = fakeGitHub({
-        refs: { "v1.0.0": { sha: baseline, type: "commit" } },
-        releases: { "v1.0.0": { tag_name: "v1.0.0", draft: false } },
-      });
-      const result = await runPublishGitHub(gateOpts(dir, workflowHead, gh.fetchImpl));
-      expect(result.outcome).toBe("skipped");
-      expect(result.version).toBe("v1.0.0");
-      await expect(
-        verifyPublishedGitHubRelease({
-          apiUrl: "https://api.github.com",
-          token: "t",
-          owner: "jumi-ai",
-          repo: "jumi",
-          sha: target,
-          version: "v1.0.1",
-          fetchImpl: gh.fetchImpl,
-        })
-      ).rejects.toThrow(/publication readback failed: GitHub ref tags\/v1\.0\.1 → 404/);
+  test("publish-github CLI without flags refuses and the old publish command is gone", async () => {
+    await withGateRepo(async (dir) => {
+      const script = join(repoRoot, "scripts/opencode/src/release.ts");
+      const env = {
+        ...process.env,
+        GITHUB_TOKEN: "t",
+        GITHUB_REPOSITORY: "jumi-ai/jumi",
+        GITHUB_API_URL: "https://api.github.com",
+      };
+      const noFlags = spawnSync("bun", [script, "publish-github"], { cwd: dir, encoding: "utf8", env });
+      expect(noFlags.status).not.toBe(0);
+      expect(`${noFlags.stdout}\n${noFlags.stderr}`).toContain(
+        "publish-github --target-sha <sha> and --version <vX.Y.Z> must be passed together"
+      );
+      const legacy = spawnSync("bun", [script, "publish"], { cwd: dir, encoding: "utf8", env });
+      expect(legacy.status).not.toBe(0);
+      expect(`${legacy.stdout}\n${legacy.stderr}`).toContain("Unknown command: publish");
     });
   });
 
