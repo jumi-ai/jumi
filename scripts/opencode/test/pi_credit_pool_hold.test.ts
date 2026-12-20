@@ -85,6 +85,16 @@ function catalog(): PiProfileCatalog {
   };
 }
 
+/** Seed an active initial hold expiring at `untilMs` (offset seed: the initial write always runs the default schedule). */
+async function seedHoldUntil(
+  store: { recordInitialHold(pool: string, nowMs: number): Promise<{ untilMs: number } | undefined> },
+  pool: string,
+  untilMs: number
+): Promise<void> {
+  const seeded = await store.recordInitialHold(pool, untilMs - PI_CREDIT_POOL_HOLD_DEFAULT_MS);
+  if (!seeded || seeded.untilMs !== untilMs) throw new Error(`seed hold for ${pool} failed`);
+}
+
 function deployment(allowlist: string[]) {
   return { mode: "pi" as const, catalog: catalog(), allowlist };
 }
@@ -221,17 +231,19 @@ describe("pi pool hold ledger and markers", () => {
     const store = new MemoryPiPoolHoldStore();
     const t0 = 1_000_000;
     expect(PI_CREDIT_POOL_HOLD_DEFAULT_MS).toBe(6 * 60 * 60 * 1000);
-    const first = await store.recordHold("pool-a", t0);
-    expect(first.untilMs).toBe(t0 + PI_CREDIT_POOL_HOLD_DEFAULT_MS);
-    const second = await store.recordHold("pool-a", t0 + 60_000);
-    expect(second.untilMs).toBe(first.untilMs);
+    const first = await store.recordInitialHold("pool-a", t0, 0);
+    expect(first?.untilMs).toBe(t0 + PI_CREDIT_POOL_HOLD_DEFAULT_MS);
+    const second = await store.recordInitialHold("pool-a", t0 + 60_000, 0);
+    expect(second?.untilMs).toBe(first?.untilMs);
     expect(await store.getHold("pool-b", t0 + 60_000)).toBeUndefined();
-    const other = await store.recordHold("pool-b", t0 + 60_000);
-    expect((await store.getHold("pool-a", t0 + 60_000))?.untilMs).toBe(first.untilMs);
-    expect((await store.getHold("pool-b", t0 + 60_000))?.untilMs).toBe(other.untilMs);
-    expect(await store.getHold("pool-a", first.untilMs)).toBeUndefined();
-    const renewed = await store.recordHold("pool-a", first.untilMs);
-    expect(renewed.untilMs).toBe(first.untilMs + PI_CREDIT_POOL_HOLD_DEFAULT_MS);
+    const other = await store.recordInitialHold("pool-b", t0 + 60_000);
+    expect((await store.getHold("pool-a", t0 + 60_000))?.untilMs).toBe(first?.untilMs);
+    expect((await store.getHold("pool-b", t0 + 60_000))?.untilMs).toBe(other?.untilMs);
+    expect(await store.getHold("pool-a", first!.untilMs)).toBeUndefined();
+    // After expiry the pool is pending recovery: an ordinary first-outage
+    // report cannot renew it, only the recovery claimant moves the pool.
+    expect(await store.recordInitialHold("pool-a", first!.untilMs, first!.generation)).toBeUndefined();
+    expect((await store.getPoolState("pool-a"))?.heldUntilMs).toBe(first?.untilMs);
   });
 
   test("markers are machine readable, carry a previous retry budget, and describe the board wait", () => {
@@ -336,7 +348,7 @@ describe("pi hop credit-hold boundaries", () => {
       role: "review",
       lease: { isLeaseHeld: () => true, isCancelled: () => false, isWorktreeSafe: () => true },
       nowMs: () => t0,
-      onCreditRejected: async (route) => (await holds.recordHold(route.fundingPool, t0)).untilMs,
+      onCreditRejected: async (route) => (await holds.recordInitialHold(route.fundingPool, t0))?.untilMs,
       invoke: async (route) => {
         seen.push(route.name);
         if (route.name === "route-a") {
@@ -356,7 +368,7 @@ describe("pi hop credit-hold boundaries", () => {
   test("a held pool skips its alias and defers only when every admitted route is held", async () => {
     const holds = new MemoryPiPoolHoldStore();
     const t0 = 1_000_000;
-    await holds.recordHold("pool-a", t0);
+    await holds.recordInitialHold("pool-a", t0);
     const seen: string[] = [];
     const deferred = await runPiHop({
       routes: ["route-a", "route-alias"],
@@ -381,8 +393,8 @@ describe("pi hop credit-hold boundaries", () => {
   test("two held pools defer to the earliest expiry, while a genuine non-credit failure wins beside a held route", async () => {
     const holds = new MemoryPiPoolHoldStore();
     const t0 = 1_000_000;
-    await holds.recordHold("pool-a", t0, 1000);
-    await holds.recordHold("pool-b", t0, 5000);
+    await seedHoldUntil(holds, "pool-a", t0 + 1000);
+    await seedHoldUntil(holds, "pool-b", t0 + 5000);
     const deferred = await runPiHop({
       routes: ["route-a", "route-b"],
       catalog: catalog(),
@@ -401,7 +413,7 @@ describe("pi hop credit-hold boundaries", () => {
     expect(deferred.creditHeldPools).toEqual(["pool-a", "pool-b"]);
 
     const nonCreditHolds = new MemoryPiPoolHoldStore();
-    await nonCreditHolds.recordHold("pool-b", t0, 5000);
+    await seedHoldUntil(nonCreditHolds, "pool-b", t0 + 5000);
     const nonCredit = await runPiHop({
       routes: ["route-a", "route-b"],
       catalog: catalog(),
@@ -420,7 +432,7 @@ describe("pi hop credit-hold boundaries", () => {
   test("held route beside denied route defers; zero admitted routes keeps the denial path", async () => {
     const holds = new MemoryPiPoolHoldStore();
     const t0 = 1_000_000;
-    await holds.recordHold("pool-a", t0);
+    await holds.recordInitialHold("pool-a", t0);
     const deferred = await runPiHop({
       routes: ["route-a", "route-b"],
       catalog: catalog(),
@@ -477,7 +489,7 @@ describe("pi tick credit deferral", () => {
   test("preheld review row defers to the earliest pool expiry with no model turn and no role gate", async () => {
     const t0 = Date.UTC(2026, 6, 1);
     const store = new MemoryReviewJobStore();
-    await store.piPoolHolds.recordHold("pool-a", t0);
+    await store.piPoolHolds.recordInitialHold("pool-a", t0);
     await store.enqueue(makeJob({ owner: "o", repo: "r", prNumber: 7, headSha: HEAD, delivery: "d1" }));
     await store.enqueue(makeJob({ owner: "o", repo: "r", prNumber: 8, headSha: HEAD, delivery: "d2" }));
     let modelTurns = 0;
@@ -524,7 +536,7 @@ describe("pi tick credit deferral", () => {
   test("preheld worker row defers with no model turn, and stale generation/cancel does not defer", async () => {
     const t0 = Date.UTC(2026, 6, 1);
     const store = new MemoryReviewJobStore();
-    await store.piPoolHolds.recordHold("pool-a", t0);
+    await store.piPoolHolds.recordInitialHold("pool-a", t0);
     await store.enqueueIssue(makeIssueJob());
     await withTempDirs(["jumi-pi-hold-worker-"], async (workdir) => {
       let modelTurns = 0;
@@ -555,6 +567,67 @@ describe("pi tick credit deferral", () => {
     expect(parsePiCreditDeferMarker(row?.error)?.untilMs).toBe(t0 + PI_CREDIT_POOL_HOLD_DEFAULT_MS);
     expect((await store.checkRoleGate("worker", new Date(t0))).quotaBlocked).toBe(false);
   });
+
+  test("stale-generation credit rejection after a concurrent recovery defers the row without a role quota gate", async () => {
+    const t0 = Date.UTC(2026, 6, 1);
+    const store = new MemoryReviewJobStore();
+    await store.enqueue(makeJob({ owner: "o", repo: "r", prNumber: 7, headSha: HEAD, delivery: "stale-1" }));
+    const recheckWindowStart = Date.now();
+    await withTempDirs(["jumi-pi-credit-stale-"], async (workdir) => {
+      const tick = await processEngineTick(
+        store,
+        makeConfig({ harnessMode: "pi", forge: "gitea" }),
+        reviewApi() as never,
+        "engine-1",
+        {
+          now: () => t0,
+          piDeployment: deployment(["route-a"]),
+          piSeams: {
+            sandboxAvailable: true,
+            workdirForReview: workdir!,
+            sessionDepsFor: async () => {
+              // A concurrent outage and confirmed recovery advance the pool
+              // generation while this job's request is in flight, so its
+              // later credit rejection is fenced out of recording a hold.
+              const first = await store.piPoolHolds.recordInitialHold("pool-a", t0, 0);
+              const expiry = first!.untilMs;
+              const claim = await store.piPoolHolds.claimRecovery("pool-a", {
+                token: "concurrent-recovery",
+                nowMs: expiry,
+                untilMs: expiry + 60_000,
+              });
+              expect(claim.claimed).toBe(true);
+              await store.piPoolHolds.settleRecoverySuccess("pool-a", "concurrent-recovery", first!.generation, expiry);
+              const { runtime, model } = await makeLoopback(`credit-stale-${Date.now()}`, [
+                {
+                  providerError: {
+                    status: 400,
+                    errorMessage: "Your credit balance is too low to access the Anthropic API",
+                  },
+                },
+              ]);
+              return { modelRuntime: runtime, model, allowedFetchHosts: ["127.0.0.1"] as const };
+            },
+          },
+        },
+        () => undefined
+      );
+      expect(tick).toBe("processed");
+    });
+    const row = await store.get(1);
+    expect(row?.state).toBe("queued");
+    // Immediate recheck: the stale attempt recorded no hold, so the row
+    // defers to the settle instant (the hop clock) rather than a new hold
+    // expiry, and no role quota gate is set.
+    const marker = parsePiCreditDeferMarker(row?.error);
+    expect(marker?.pool).toBe("pool-a");
+    expect(marker?.untilMs).toBeGreaterThanOrEqual(recheckWindowStart);
+    expect(marker?.untilMs).toBeLessThanOrEqual(Date.now());
+    expect((await store.checkRoleGate("engine", new Date(t0))).quotaBlocked).toBe(false);
+    const state = await store.piPoolHolds.getPoolState("pool-a");
+    expect(state?.heldUntilMs).toBeNull();
+    expect(state?.failedRecoveries).toBe(0);
+  });
 });
 
 describe("pi credit pool selection and cancellation", () => {
@@ -562,8 +635,8 @@ describe("pi credit pool selection and cancellation", () => {
     await withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" }, async () => {
       const t0 = Date.UTC(2026, 6, 1);
       const store = new MemoryReviewJobStore();
-      await store.piPoolHolds.recordHold("pool-a", t0, 6 * 60 * 60 * 1000);
-      await store.piPoolHolds.recordHold("pool-b", t0, 2 * 60 * 60 * 1000);
+      await store.piPoolHolds.recordInitialHold("pool-a", t0);
+      await seedHoldUntil(store.piPoolHolds, "pool-b", t0 + 2 * 60 * 60 * 1000);
       await store.enqueue(makeJob({ owner: "o", repo: "r", prNumber: 7, headSha: HEAD, delivery: "d1" }));
       let turns = 0;
       await processEngineTick(
@@ -777,7 +850,7 @@ describe("pi credit final-review obligation", () => {
         status: 503,
         cause: "provider HTTP 503",
       });
-      await store.piPoolHolds.recordHold("pool-a", t0, 10 * 60 * 1000);
+      await seedHoldUntil(store.piPoolHolds, "pool-a", t0 + 10 * 60 * 1000);
       let now = t0;
       let turns = 0;
       await withTempDirs(["jumi-pi-final-credit-"], async (workdir) => {
@@ -1216,10 +1289,12 @@ describe("pi conflict credit deferral", () => {
           expect((await readStuckLatch(store.skipLatches, latchKey)).fingerprints).toEqual([]);
           expect(commentBodies().some((body) => body.includes("Jumi failed"))).toBe(false);
           // Second consecutive deferral on the same head/base once the hold
-          // expires: refreshed hold defers again, still no merge-throw charge.
+          // expires: the recovery attempt itself rejected, so the failed
+          // recovery backs the pool off twelve hours (jumi#1413), still with
+          // no merge-throw charge.
           const secondNow = firstDue + 1;
           expect(await tickAt(secondNow, creditSteps)).toBe("processed");
-          const secondDue = secondNow + PI_CREDIT_POOL_HOLD_DEFAULT_MS;
+          const secondDue = secondNow + 2 * PI_CREDIT_POOL_HOLD_DEFAULT_MS;
           row = await store.get(1);
           expect(row?.state).toBe("queued");
           expect(row?.leasedUntil).toBe(secondDue);
