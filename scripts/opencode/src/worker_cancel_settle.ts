@@ -24,7 +24,11 @@
  * reread — this settler's or the tick's retry — must not attribute another
  * actor's settlement (e.g. reclaim of the expired lease) to this worker.
  * Only an unknown outcome (a throw that may follow a commit) keeps the
- * attempted-write proof for the reread/retry. Every other outcome — a
+ * attempted-write proof for the reread/retry — and only while no later
+ * reread has disproved it: a definite post-attempt reread (a row in any
+ * other state, or no row) proves the attempt committed nothing and clears
+ * the proof, leaving only a reread that itself failed unknown. Every
+ * other outcome — a
  * missing row, a changed lease owner, a superseded generation, an
  * empty/failed/throwing read, or a still-unsettled lease — returns `false`
  * with no cleanup, leaving the lease to ordinary recovery, which checks
@@ -89,14 +93,16 @@ export function createOwnedWorkerCancelSettler(opts: {
     });
   };
 
-  const reread = async (label: string): Promise<ReviewJobRecord | undefined> => {
+  // A null reread is a failed read (unknown); undefined is a definite
+  // missing row. Callers that need proof distinguish the two.
+  const reread = async (label: string): Promise<ReviewJobRecord | undefined | null> => {
     try {
       const current = await store.get(row.id);
       if (!current) logger(`worker cancel ${label} found no row ${row.jobKey}`);
       return current;
     } catch (readErr) {
       logger(`worker cancel ${label} failed ${row.jobKey}: ${errorMessage(readErr)}`);
-      return undefined;
+      return null;
     }
   };
 
@@ -164,11 +170,18 @@ export function createOwnedWorkerCancelSettler(opts: {
         }
         logger(`worker cancel settle failed ${row.jobKey}: ${errorMessage(settleErr)}`);
         // Unknown outcome only (refusals returned above): post-attempt
-        // reread honors a proven commit (lost ack) once here. On any other
-        // outcome `attemptedWrite` stays set so the tick's own post-attempt
-        // reread can retry this settler — still gated on the same-work
-        // cancelled reread, never on state alone.
+        // reread honors a proven commit (lost ack) once here. A definite
+        // reread that is not this work cancelled proves the attempt
+        // committed nothing (the row is still leased, queued, or gone), so
+        // it clears the attempted-write proof: a cancellation another
+        // actor settles before the tick's retry reread is theirs, not
+        // ours. Only a reread that itself failed (null) keeps the proof
+        // for that retry — still gated on the same-work cancelled reread,
+        // never on state alone.
         const after = await reread("settle reread");
+        if (after !== null && !(after && sameWork(after, row) && after.state === "cancelled")) {
+          attemptedWrite = false;
+        }
         if (!after || !sameWork(after, row) || after.state !== "cancelled") return false;
         await cleanupOnce(after);
         return true;

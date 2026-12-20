@@ -85,7 +85,11 @@ import { createOwnedWorkerCancelSettler, type OwnedWorkerCancelSettler } from ".
 import type { WorkerConfig } from "./worker_config.ts";
 import { createDispatchFence } from "./worker_dispatch_fence.ts";
 import { publishWorkerFailureRow } from "./worker_failure_publish.ts";
-import { runWorkerCancelCleanup, settleWorkerGenericFailure, settleWorkerInfraFailure } from "./worker_infra_settle.ts";
+import {
+  finishCancelledWorkerCleanup,
+  settleWorkerGenericFailure,
+  settleWorkerInfraFailure,
+} from "./worker_infra_settle.ts";
 import { decodeWorkerJobIntent, settleInvalidWorkerJobIntent } from "./worker_intent.ts";
 import {
   fencedSkipLatchesForWorkerJob,
@@ -828,7 +832,24 @@ export async function processWorkerTick(
             await abandonWorkerProvenance(store, row.id, "github rate-limit exhausted without push");
             return true;
           } catch (exhaustErr) {
-            if (isMarkPublishedRefusedError(exhaustErr)) cancelSettler.noteTerminalWriteRefused();
+            if (isMarkPublishedRefusedError(exhaustErr)) {
+              cancelSettler.noteTerminalWriteRefused();
+            } else {
+              // Unknown outcome: a definite reread showing a non-cancelled
+              // row (or no row) proves this attempt committed nothing, so
+              // clear the noted attempt — a cancellation another actor
+              // settles before the tick's retry reread is not ours. A
+              // failed reread (or a cancelled one) keeps the attempt for
+              // the tick recovery's gated settler call.
+              let provedUncommitted = false;
+              try {
+                const after = await store.get(row.id);
+                provedUncommitted = after === undefined || after.state !== "cancelled";
+              } catch {
+                provedUncommitted = false;
+              }
+              if (provedUncommitted) cancelSettler.noteTerminalWriteRefused();
+            }
             logger(`worker visibility exhaust failed ${row.jobKey}: ${errorMessage(exhaustErr)}`);
             return false;
           }
@@ -1021,8 +1042,7 @@ export async function processWorkerTick(
       return true;
     }
     if (!row) return true;
-    await runWorkerCancelCleanup({ api, store, config, row: { ...row, owner, repo, issueNumber }, logger });
-    logger(`${jobKey} cancelled`);
+    await finishCancelledWorkerCleanup({ api, store, config, row: { ...row, owner, repo, issueNumber }, logger });
     return true;
   }
 
@@ -1521,7 +1541,7 @@ export async function processWorkerTick(
       });
     }
     if (published.cancelled) {
-      await runWorkerCancelCleanup({ api, store, config, row, logger });
+      await finishCancelledWorkerCleanup({ api, store, config, row, logger });
       if (
         (job as { strictRefresh?: boolean; mergeOnly?: boolean }).strictRefresh === true &&
         (job as { mergeOnly?: boolean }).mergeOnly === true &&
@@ -1560,7 +1580,6 @@ export async function processWorkerTick(
           // Best-effort.
         }
       }
-      logger(`${issueJobKey(job)} cancelled`);
       return "processed";
     }
     recordJobCompleted(row.kind, state);

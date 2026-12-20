@@ -42,7 +42,7 @@ export interface WorkerInfraSettleOpts {
  * router, so the settling job owns this cleanup; every worker cancel path
  * that settles a cancellation must run it.
  */
-export async function runWorkerCancelCleanup(opts: {
+async function runWorkerCancelCleanup(opts: {
   api: IssueApi;
   store: ReviewJobStore;
   config: { botUsername: string; home: string };
