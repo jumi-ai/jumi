@@ -15,6 +15,7 @@ import type { ReviewApi, ReviewResult } from "./review.ts";
 import { publishReviewResult } from "./review.ts";
 import { type PublishedReviewOutcome, parsePublishedReviewOutcome } from "./review_effective.ts";
 import type { ReviewJobRecord, ReviewJobStore } from "./review_jobs.ts";
+import { consumeSuggestionHoldOrThrow, suggestionHoldLatchKey } from "./suggestion_hold.ts";
 import { errorMessage } from "./util/error.ts";
 
 /**
@@ -67,7 +68,32 @@ export async function publishPiPersistedReview(
     rowId: row.id,
     automergeEnabled: config.automergeEnabled,
     skipLatches: store?.skipLatches,
+    forgeKind: config.forge,
     log: logger,
+  };
+  // Both-effects-present recovery short-circuits the publisher, so a
+  // hold whose pending POST committed but whose reply (and latch
+  // consumption) was lost is consumed here instead: the attributable
+  // pending status on the forge is the evidence the hold was accepted.
+  const consumeRecoveredSuggestionHold = async (
+    holdOutcome: PublishedReviewOutcome | undefined,
+    headPr: { title?: string; body?: string | null; head?: { ref?: string } }
+  ): Promise<void> => {
+    const latchStore = store?.skipLatches;
+    if (!latchStore || !holdOutcome?.suggestionHoldPending) return;
+    // No early return on a non-positive count: while the latch is still
+    // open, the shared consume throws and withholds settlement for bounded
+    // recovery instead of reporting `posted` with a hold no release path
+    // can ever settle. An already consumed latch stays a no-op there, so
+    // replays after a correct consumption are unaffected.
+    await consumeSuggestionHoldOrThrow(
+      latchStore,
+      suggestionHoldLatchKey(row.owner, row.repo, headPr, row.prNumber),
+      row.headSha,
+      holdOutcome.suggestionPosted ?? 0,
+      `row ${row.id}`,
+      logger
+    );
   };
   // One advisory lookup + attribution assembly for both branches below.
   // Lazy (not eager above the store read) so a `savedOutcome` refreshed
@@ -131,12 +157,14 @@ export async function publishPiPersistedReview(
       // gate below before withholding.
       const done = await readAttribution();
       if (done.verdict !== undefined && done.status !== undefined) {
+        let headPr: Awaited<ReturnType<typeof assertPiRecoveryHead>>;
         try {
-          await assertPiRecoveryHead(api, row, { requireOpen: false });
+          headPr = await assertPiRecoveryHead(api, row, { requireOpen: false });
         } catch (err) {
           logger(errorMessage(err));
           throw err;
         }
+        await consumeRecoveredSuggestionHold(done.outcome, headPr);
         logger(`pi recovery row ${row.id} already succeeded: no further writes`);
         return { status: "posted" };
       }
@@ -178,12 +206,14 @@ export async function publishPiPersistedReview(
   const incompleteNoFindings = await settlePiIncompleteNoFindings({ api, row, logger, outcome, statusPresent });
   if (incompleteNoFindings) return incompleteNoFindings;
   if (verdictPresent && statusPresent) {
+    let headPr: Awaited<ReturnType<typeof assertPiRecoveryHead>>;
     try {
-      await assertPiRecoveryHead(api, row, { requireOpen: false });
+      headPr = await assertPiRecoveryHead(api, row, { requireOpen: false });
     } catch (err) {
       logger(errorMessage(err));
       throw err;
     }
+    await consumeRecoveredSuggestionHold(outcome, headPr);
     logger(
       `pi recovery row ${row.id} already published (${attribution.verdict?.kind} ${attribution.verdict?.id}, status ${attribution.status?.state}): no further writes`
     );

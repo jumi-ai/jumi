@@ -29,7 +29,7 @@ import {
   skipReasonForPR,
 } from "../src/review.ts";
 import { ReviewVerdictStore } from "../src/review_verdict_store.ts";
-import { MemorySkipLatchStore } from "../src/skip_latches.ts";
+import { MemorySkipLatchStore, type SkipLatchStore } from "../src/skip_latches.ts";
 import { fingerprintReviewArtifact, readStuckState, stuckMarker, writeStuckState } from "../src/stuck.ts";
 import { buildCheckTrailer } from "../src/verdict.ts";
 import type { GitRunner } from "../src/workspace.ts";
@@ -4535,6 +4535,107 @@ describe("suggestion hold", () => {
     });
     expect(secondStatuses.at(-1)).toMatchObject({ state: "success" });
     expect(secondStatuses.at(-1)?.description).not.toContain("waiting for follow-up");
+  });
+
+  test("a failed pending POST does not consume the hold; the retry posts and consumes it (jumi#1384)", async () => {
+    const { readSuggestionHold } = await import("../src/suggestion_hold.ts");
+    const latches = new MemorySkipLatchStore();
+    const failedStatuses: Array<{ state: string; description?: string }> = [];
+    const failingApi = reviewApi({
+      getPR: async () => makePR({ head: makeBranch({ sha: "headsha" }) }),
+      getPRFiles: async () => [makeFile()],
+      getRepoFile: async () => ({ found: true, content: "automerge: true\n" }),
+      createPullReview: async () => ({ id: 1 }),
+      createCommitStatus: async (_owner, _repo, _sha, status) => {
+        failedStatuses.push(status);
+        throw new Error("status POST lost");
+      },
+    });
+    await expect(
+      publishReviewResult({
+        ...holdOpts,
+        expectedHeadSha: "headsha",
+        resultMarkdown: suggestionMarkdown,
+        api: failingApi,
+        skipLatches: latches,
+        changedFiles: [{ filename: "src/foo.ts" }],
+      })
+    ).rejects.toThrow("status POST lost");
+    expect(failedStatuses.at(-1)).toMatchObject({
+      state: "pending",
+      description: "1 suggestion waiting for follow-up",
+    });
+    const key = { owner: holdOpts.owner, repo: holdOpts.repo, issueNumber: holdOpts.prNumber };
+    expect((await readSuggestionHold(latches, key)).consumed).toBeUndefined();
+    expect(failedStatuses.some((status) => status.state === "success")).toBe(false);
+
+    const retryStatuses: Array<{ state: string; description?: string }> = [];
+    await publishReviewResult({
+      ...holdOpts,
+      expectedHeadSha: "headsha",
+      resultMarkdown: suggestionMarkdown,
+      api: holdApi(retryStatuses, "automerge: true\n"),
+      skipLatches: latches,
+      changedFiles: [{ filename: "src/foo.ts" }],
+    });
+    expect(retryStatuses.at(-1)).toMatchObject({
+      state: "pending",
+      description: "1 suggestion waiting for follow-up",
+    });
+    expect((await readSuggestionHold(latches, key)).consumed).toBe(true);
+    expect(retryStatuses.some((status) => status.state === "success")).toBe(false);
+  });
+
+  test("a latch failure after the pending POST does not settle posted; the retry consumes it (jumi#1384)", async () => {
+    const { readSuggestionHold } = await import("../src/suggestion_hold.ts");
+    const inner = new MemorySkipLatchStore();
+    let failPut = true;
+    const latches: SkipLatchStore = {
+      get: (key) => inner.get(key),
+      put: async (key, patch, fence) => {
+        const followup = patch.followup as { suggestionHold?: unknown } | undefined;
+        if (failPut && followup?.suggestionHold !== undefined) throw new Error("latch write lost");
+        await inner.put(key, patch, fence);
+      },
+      delete: (key) => inner.delete(key),
+    };
+    const key = { owner: holdOpts.owner, repo: holdOpts.repo, issueNumber: holdOpts.prNumber };
+    const firstStatuses: Array<{ state: string; description?: string }> = [];
+    await expect(
+      publishReviewResult({
+        ...holdOpts,
+        expectedHeadSha: "headsha",
+        resultMarkdown: suggestionMarkdown,
+        api: holdApi(firstStatuses, "automerge: true\n"),
+        skipLatches: latches,
+        changedFiles: [{ filename: "src/foo.ts" }],
+      })
+    ).rejects.toThrow(/suggestion hold consumption failed/);
+    // The pending hold reached the forge, but the row must not settle
+    // `posted` with the latch open: every release path keys on it.
+    expect(firstStatuses.at(-1)).toMatchObject({
+      state: "pending",
+      description: "1 suggestion waiting for follow-up",
+    });
+    expect(firstStatuses.some((status) => status.state === "success")).toBe(false);
+    expect((await readSuggestionHold(inner, key)).consumed).toBeUndefined();
+
+    failPut = false;
+    const retryStatuses: Array<{ state: string; description?: string }> = [];
+    const retry = await publishReviewResult({
+      ...holdOpts,
+      expectedHeadSha: "headsha",
+      resultMarkdown: suggestionMarkdown,
+      api: holdApi(retryStatuses, "automerge: true\n"),
+      skipLatches: latches,
+      changedFiles: [{ filename: "src/foo.ts" }],
+    });
+    expect(retry).toEqual({ status: "posted" });
+    expect(retryStatuses.at(-1)).toMatchObject({
+      state: "pending",
+      description: "1 suggestion waiting for follow-up",
+    });
+    expect((await readSuggestionHold(inner, key)).consumed).toBe(true);
   });
 
   test("a non-automerge repo keeps today's success", async () => {

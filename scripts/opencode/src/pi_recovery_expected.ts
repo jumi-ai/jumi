@@ -1,5 +1,5 @@
 /**
- * Parent-effective status expectation for Pi Gitea recovery (jumi#1281,
+ * Parent-effective status expectation for Pi recovery (jumi#1281,
  * jumi#1382).
  *
  * Recomputes the publisher's effective verdict from the saved markdown with
@@ -60,7 +60,7 @@ export interface PiRecoveryOutcomeInput {
 }
 
 /**
- * Resolve the exact effective outcome for a Pi Gitea row from the current
+ * Resolve the exact effective outcome for a Pi row from the current
  * policy and history. Strict: an unreadable forge policy, PR author or
  * single-file listing throws so recovery withholds writes instead of
  * guessing a weaker gate; missing/invalid policy files keep their documented
