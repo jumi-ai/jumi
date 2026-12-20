@@ -3,6 +3,7 @@
   "update": "disable",
   "share": "disabled",
   "snapshots": false,
+  "automations": false,
   "websearch": {"provider": "exa"},
   "skills": [
     "/app/review-skills"
@@ -33,7 +34,8 @@
     }
   },
   "experimental": {
-    "todo": true
+    "todo": true,
+    "subagent_depth": 1
   },
   "permissions": [
     {"action": "read", "resource": "*", "effect": "allow"},
@@ -44,6 +46,16 @@
     {"action": "external_directory", "resource": "*", "effect": "deny"},
     {"action": "external_directory", "resource": "/app/review-skills/**", "effect": "allow"},
     {"action": "subagent", "resource": "*", "effect": "allow"},
+    {"action": "opencode_session_create", "resource": "*", "effect": "deny"},
+    {"action": "opencode_session_prompt", "resource": "*", "effect": "deny"},
+    {"action": "automation_create", "resource": "*", "effect": "deny"},
+    {"action": "automation_list", "resource": "*", "effect": "deny"},
+    {"action": "automation_get", "resource": "*", "effect": "deny"},
+    {"action": "automation_pause", "resource": "*", "effect": "deny"},
+    {"action": "automation_resume", "resource": "*", "effect": "deny"},
+    {"action": "automation_run", "resource": "*", "effect": "deny"},
+    {"action": "automation_update", "resource": "*", "effect": "deny"},
+    {"action": "automation_delete", "resource": "*", "effect": "deny"},
     {"action": "todowrite", "resource": "*", "effect": "allow"},
     {"action": "question", "resource": "*", "effect": "deny"},
     {"action": "webfetch", "resource": "*", "effect": "allow"},

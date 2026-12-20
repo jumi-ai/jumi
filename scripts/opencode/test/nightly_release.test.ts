@@ -799,27 +799,28 @@ describe("nightly Pi profile and budget", () => {
 });
 
 describe("release environment guard", () => {
-  test("only the nightly and manual release workflows reference it, never on pull_request", async () => {
+  test("only the nightly release workflow references it, never on pull_request", async () => {
     const dir = join(repoRoot, ".github", "workflows");
-    const names = ["jumi-nightly-release.yml", "jumi-release.yml", "jumi-reviewer-image.yml", "jumi-worker-image.yml"];
+    const names = [
+      "jumi-nightly-release.yml",
+      "jumi-reviewer-image.yml",
+      "jumi-worker-image.yml",
+      "opencode-checks.yml",
+    ];
     const files: Record<string, string> = {};
     for (const name of names) files[name] = await readFile(join(dir, name), "utf8");
-    expect(workflowsReferencingReleaseEnv(files)).toEqual(["jumi-nightly-release.yml", "jumi-release.yml"]);
-    for (const name of ["jumi-nightly-release.yml", "jumi-release.yml"]) {
-      expect(files[name]).not.toMatch(/pull_request/);
-    }
+    expect(workflowsReferencingReleaseEnv(files)).toEqual(["jumi-nightly-release.yml"]);
+    expect(files["jumi-nightly-release.yml"]).not.toMatch(/pull_request/);
     for (const name of ["jumi-reviewer-image.yml", "jumi-worker-image.yml", "opencode-checks.yml"]) {
-      const text = files[name] ?? (await readFile(join(dir, name), "utf8").catch(() => ""));
-      expect(text).not.toMatch(/environment\s*:\s*['"]?release['"]?/);
+      expect(files[name]).not.toMatch(/environment\s*:\s*['"]?release['"]?/);
     }
   });
 
-  test("manual and nightly releases share one group so they never run together", async () => {
+  test("the nightly release uses one fixed concurrency group independent of ref", async () => {
     const dir = join(repoRoot, ".github", "workflows");
     const nightly = await readFile(join(dir, "jumi-nightly-release.yml"), "utf8");
-    const manual = await readFile(join(dir, "jumi-release.yml"), "utf8");
-    expect(nightly).toMatch(/group:\s*jumi-release-\$\{\{\s*github\.ref\s*\}\}/);
-    expect(manual).toMatch(/group:\s*jumi-release-\$\{\{\s*github\.ref\s*\}\}/);
+    expect(nightly).toMatch(/concurrency:\s*\n\s*group:\s*jumi-release\s*\n\s*cancel-in-progress:\s*false/);
+    expect(nightly).not.toMatch(/group:.*github\.ref/);
   });
 
   test("manual dispatch gains the eval-skip override while the gate still runs without it", async () => {
