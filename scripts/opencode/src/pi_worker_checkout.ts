@@ -10,9 +10,15 @@ import { mkdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { EngineFailedError } from "./engine.ts";
 import { ensureEngineScratchIgnored } from "./engine_scratch.ts";
+import {
+  githubPrReadWaitErrorFrom,
+  isOrdinaryGithubFollowUpPrRead,
+  malformedGithubPrDetailError,
+} from "./github_pr_read.ts";
 import type { PiWorkerJobOptions } from "./pi_jobs.ts";
 import { PI_PARENT_GIT_EXPECTED_ORIGIN_ENV } from "./pi_parent_git.ts";
-import { fetchPrHeadWithCloseRecheck, resolvePrHeadForPiCheckout } from "./pi_pr_close.ts";
+import { dueGithubPrReadRetryValidation, isDueInfraRetryMarker } from "./pi_pool_hold.ts";
+import { fetchPrHeadWithCloseRecheck, PiClosedPrSkip, resolvePrHeadForPiCheckout } from "./pi_pr_close.ts";
 import type { IssueApi, Pull } from "./ports.ts";
 import { gitAuthResolverFor, gitConfigArgs, gitEnv, gitRemoteUrl, runGit, validateCloneUrl } from "./workspace.ts";
 
@@ -105,7 +111,38 @@ export async function preparePiWorkerCheckout(
     const getPR = (opts.api as unknown as { getPR: (o: string, r: string, n: number) => Promise<Pull> }).getPR.bind(
       opts.api
     );
-    const resolved = await resolvePrHeadForPiCheckout(getPR, opts.owner, opts.repo, opts.prNumber);
+    const prReadEligible = isOrdinaryGithubFollowUpPrRead(opts);
+    const prNumber = opts.prNumber;
+    // Due infra-retry lease: fresh detail is validated inside the
+    // resolver, before its closed/merged skip, so malformed detail
+    // (missing state, malformed merged, ...) fails ordinarily for
+    // reclaim instead of settling as a terminal closed-PR skip.
+    // Confirmed obsolete detail still takes the PiClosedPrSkip path.
+    const dueRetryValidatePr =
+      prReadEligible && isDueInfraRetryMarker(opts.prevError)
+        ? (pr: Pull) => {
+            const validation = dueGithubPrReadRetryValidation(opts.prevError, pr, opts.headSha ?? "", prNumber);
+            if (validation?.status === "malformed") {
+              throw malformedGithubPrDetailError(opts.owner, opts.repo, prNumber, validation.reason);
+            }
+            if (validation?.status === "obsolete") throw new PiClosedPrSkip(validation.reason);
+          }
+        : undefined;
+    let resolved: Awaited<ReturnType<typeof resolvePrHeadForPiCheckout>>;
+    try {
+      resolved = await resolvePrHeadForPiCheckout(getPR, opts.owner, opts.repo, prNumber, {
+        validatePr: dueRetryValidatePr,
+      });
+    } catch (err) {
+      // Ordinary follow-up checkout (jumi#1445): a qualifying GitHub
+      // PR-detail 5xx/timeout defers this leased row on the shared infra
+      // ladder. A confirmed close/merge keeps its PiClosedPrSkip settlement.
+      if (!(err instanceof PiClosedPrSkip)) {
+        const wait = githubPrReadWaitErrorFrom(err, prReadEligible);
+        if (wait) throw wait;
+      }
+      throw err;
+    }
     const headRef = resolved.headRef;
     const headClone = resolved.headCloneUrl ?? cloneUrl;
     const fetchHead = (args: string[]): Promise<void> =>

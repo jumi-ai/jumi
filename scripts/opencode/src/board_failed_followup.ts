@@ -1,6 +1,6 @@
 import type { BoardItem, BoardStore } from "./board.ts";
 import { isBoardCandidateClosed } from "./board_recovery_closure.ts";
-import { followUpKickWhy, isStalledOrKilledReason, kickReasonOf } from "./kick.ts";
+import { followUpKickWhy, kickReasonOf } from "./kick.ts";
 import type { ReviewJobRecord } from "./review_jobs.ts";
 
 /** Server-provided effect for queueing a failed follow-up again on the same commit. */
@@ -42,9 +42,10 @@ function failedFollowUpItem(row: ReviewJobRecord, reason: string, forge?: string
  *
  * A failed follow-up with a stalled or killed reason already spent every
  * automatic attempt, so nothing re-queues it: offer the operator kick
- * here instead. The pull counts as in flight only for a queued or leased
- * follow-up (an hourly up-to-date conflict check does not count), and the
- * head must not have moved since the failed row.
+ * here instead. The exact GitHub PR-read exhaustion reason qualifies the
+ * same way (jumi#1445). The pull counts as in flight only for a queued or
+ * leased follow-up (an hourly up-to-date conflict check does not count),
+ * and the head must not have moved since the failed row.
  */
 export async function failedFollowUpKickItems(args: {
   store: Pick<BoardStore, "sits" | "listRowsForNumber">;
@@ -133,7 +134,7 @@ export async function failedFollowUpKickItems(args: {
       if (await isBoardCandidateClosed(store.sits, closedKeys, row.owner, row.repo, issueNumber, issueKey)) continue;
     }
     const reason = kickReasonOf(row);
-    if (reason === "" || !isStalledOrKilledReason(reason) || followUpKickWhy(reason) !== undefined) continue;
+    if (reason === "" || followUpKickWhy(reason) !== undefined) continue;
     if ((row.headSha ?? "").trim() === "") continue;
     if (await headMoved(row, key)) continue;
     items.push(failedFollowUpItem(row, reason, args.forge));

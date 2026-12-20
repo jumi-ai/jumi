@@ -32,16 +32,30 @@ export interface PiPrHeadResolution {
   headCloneUrl: string | null;
 }
 
-/** Resolve the head for a Pi follow-up/conflict checkout, skipping confirmed closes. */
+/**
+ * Resolve the head for a Pi follow-up/conflict checkout, skipping confirmed closes.
+ *
+ * `validatePr`, when supplied, replaces the default closed/merged skip
+ * for this read: it runs on the fetched detail before any close check
+ * and throws `PiClosedPrSkip` for confirmed obsolete detail or an
+ * ordinary error for malformed detail. Due infra-retry leases use it so
+ * malformed detail (missing `state`, malformed `merged`, ...) fails
+ * ordinarily instead of being misread as a confirmed close.
+ */
 export async function resolvePrHeadForPiCheckout(
   getPR: (owner: string, repo: string, prNumber: number) => Promise<Pull>,
   owner: string,
   repo: string,
-  prNumber: number
+  prNumber: number,
+  opts?: { validatePr?: ((pr: Pull) => void) | undefined }
 ): Promise<PiPrHeadResolution> {
   const pr = await getPR(owner, repo, prNumber);
-  const closedReason = piClosedPrReason(pr);
-  if (closedReason) throw new PiClosedPrSkip(closedReason);
+  if (opts?.validatePr) {
+    opts.validatePr(pr);
+  } else {
+    const closedReason = piClosedPrReason(pr);
+    if (closedReason) throw new PiClosedPrSkip(closedReason);
+  }
   return { pr, headRef: pr.head.ref, headCloneUrl: pr.head.repo?.clone_url ?? null };
 }
 

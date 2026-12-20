@@ -9,8 +9,10 @@ import {
   INFRA_MAX_RETRIES,
   INFRA_SPAWN_REASON,
   InfraCircuitBreaker,
+  isGithubPrReadInfraMarker,
   isInfraFailure,
   looksLikeInfraStderr,
+  parseInfraMarker,
 } from "../src/infra.ts";
 
 describe("classifyOpenCodeInfra", () => {
@@ -128,6 +130,24 @@ describe("decideInfraRetry", () => {
   test("exhausts after 8 infra retries", () => {
     const marker = encodeInfraMarker(INFRA_MAX_RETRIES - 1, 1_000);
     expect(decideInfraRetry(marker, 2_000)).toEqual({ action: "exhaust", reason: INFRA_SPAWN_REASON });
+  });
+
+  test("github pr-read suffix rides the shared ladder and parses back", () => {
+    const first = decideInfraRetry(null, 1_000, undefined, { githubPrReadRetry: true });
+    expect(first.action).toBe("requeue");
+    if (first.action !== "requeue") return;
+    expect(first.marker).toBe(encodeInfraMarker(1, 1_000, { githubPrReadRetry: true }));
+    expect(isGithubPrReadInfraMarker(first.marker)).toBe(true);
+    expect(parseInfraMarker(first.marker)).toEqual({ count: 1, firstFailAt: 1_000, githubPrReadRetry: true });
+    // A later plain infra deferral keeps the suffix so reclaim still
+    // preserves the row as a PR-read retry on the same shared budget.
+    const second = decideInfraRetry(first.marker, 4_000);
+    expect(second.action).toBe("requeue");
+    if (second.action !== "requeue") return;
+    expect(second.marker).toBe(encodeInfraMarker(2, 1_000, { githubPrReadRetry: true }));
+    expect(parseInfraMarker(encodeInfraMarker(1, 1_000))).toEqual({ count: 1, firstFailAt: 1_000 });
+    expect(isGithubPrReadInfraMarker(encodeInfraMarker(1, 1_000))).toBe(false);
+    expect(isGithubPrReadInfraMarker(null)).toBe(false);
   });
 
   test("exhausts after 20 minute wall budget", () => {

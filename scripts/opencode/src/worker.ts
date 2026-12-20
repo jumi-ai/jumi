@@ -20,6 +20,8 @@ import { payloadGenerationOf } from "./followup_wake_causes.ts";
 import { createForge } from "./forge.ts";
 import { forgeCapabilities } from "./forge_capabilities.ts";
 import { type IssueApi, upsertWorkerComment } from "./gitea_issues.ts";
+import { GITHUB_PR_READ_EXHAUSTED_REASON } from "./github_pr_read.ts";
+import { handleGithubPrReadTickError } from "./github_pr_read_tick.ts";
 import { isGithubRateLimitError, isGithubRateLimitWaitError } from "./github_rate_limit.ts";
 import { pickupPolicyForForge } from "./github_webhook.ts";
 import { type HandoffStore, handoffsFor } from "./handoff.ts";
@@ -90,6 +92,7 @@ import {
   finishCancelledWorkerCleanup,
   settleWorkerGenericFailure,
   settleWorkerInfraFailure,
+  type WorkerInfraSettleOpts,
 } from "./worker_infra_settle.ts";
 import { decodeWorkerJobIntent, settleInvalidWorkerJobIntent } from "./worker_intent.ts";
 import {
@@ -1304,6 +1307,8 @@ export async function processWorkerTick(
                 blockingQuestionAuthors: effectiveConfig.blockingQuestionAuthors,
                 ignoreConflictsLabel: effectiveConfig.ignoreConflictsLabel,
                 forgeKind: effectiveConfig.forge,
+                strictRefresh: job.strictRefresh === true,
+                mergeOnly: job.mergeOnly === true,
                 verifyEnabled: effectiveConfig.verifyEnabled,
                 verifyTimeoutMaxMs: effectiveConfig.verifyTimeoutMaxMs,
                 verifyAttemptsMax: effectiveConfig.verifyAttemptsMax,
@@ -1639,6 +1644,22 @@ export async function processWorkerTick(
     return "processed";
   } catch (err) {
     stopHeartbeat();
+    // Shared worker infra settlement wiring for the PR-read deferral below
+    // and the generic infra failure further down; only row/err/runner and
+    // the optional PR-read fields differ per call.
+    const settleWorkerInfra = (
+      o: Omit<WorkerInfraSettleOpts, "store" | "api" | "config" | "leasedBy" | "nowMs" | "logger" | "skipLatches">
+    ) =>
+      settleWorkerInfraFailure({
+        store,
+        api,
+        config,
+        leasedBy,
+        logger,
+        skipLatches: workerSkipLatches,
+        nowMs: extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now(),
+        ...o,
+      });
     // Terminal-aware provenance: requeues keep `pending` (fail-closed for retry); terminal exits abandon.
     if (await settleObservedCancel(row.owner, row.repo, row.issueNumber ?? 0, row.jobKey).catch(() => false)) {
       await abandonWorkerProvenance(store, row.id, "job cancelled");
@@ -1708,6 +1729,34 @@ export async function processWorkerTick(
       return "processed";
     }
     if (await handleWorkerVisibilityTickError(err)) return "processed";
+    // GitHub PR-read deferral (jumi#1445): no model ran, so neither the
+    // infra breaker nor a success is recorded; the shared infra ladder
+    // requeues or exhausts with the PR-read reason.
+    if (
+      await handleGithubPrReadTickError(
+        {
+          store,
+          row,
+          leasedBy,
+          nowMs: () => extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now(),
+          role: "worker",
+          logger,
+          onRecovery: () => rependWorkerProvenance(store, row.id),
+          settle: async (current, prReadErr) =>
+            settleWorkerInfra({
+              row: current,
+              err: prReadErr,
+              failedRunner: null,
+              exhaustReason: GITHUB_PR_READ_EXHAUSTED_REASON,
+              expectedGeneration: payloadGenerationOf(row.payload),
+              retryAfterMs: prReadErr.retryAfterMs,
+            }),
+        },
+        err
+      )
+    ) {
+      return "processed";
+    }
     {
       const baseMessage = errorMessage(err);
       const triedSuffix = describeTriedRunnersSuffix(err);
@@ -1850,18 +1899,7 @@ export async function processWorkerTick(
       const failedRunner = failedRunnerNameForWorkerRetry(config, err);
       if (extras.breaker) extras.breaker.recordInfra();
       else await store.recordRoleInfra("worker");
-      await settleWorkerInfraFailure({
-        store,
-        api,
-        config,
-        row,
-        leasedBy,
-        err,
-        failedRunner,
-        nowMs: extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now(),
-        logger,
-        skipLatches: workerSkipLatches,
-      });
+      await settleWorkerInfra({ row, err, failedRunner });
       return "processed";
     }
     if (extras.breaker) extras.breaker.recordModelReached();

@@ -69,7 +69,7 @@ function parseEpochSecondsToMs(value: string | undefined): number | undefined {
   return n * 1000;
 }
 
-function parseRetryAfterToMs(value: string | undefined): number | undefined {
+function parseRetryAfterToMs(value: string | undefined, nowMs = Date.now()): number | undefined {
   if (!value) return undefined;
   const trimmed = value.trim();
   if (!trimmed) return undefined;
@@ -80,8 +80,17 @@ function parseRetryAfterToMs(value: string | undefined): number | undefined {
     return seconds * 1000;
   }
   const at = Date.parse(trimmed);
-  if (Number.isFinite(at)) return Math.max(0, at - Date.now());
+  if (Number.isFinite(at)) return Math.max(0, at - nowMs);
   return undefined;
+}
+
+/**
+ * Parse a raw `Retry-After` header value (delta-seconds or HTTP-date) to a
+ * delay, or undefined when missing/invalid. Unlike the rate-limit info
+ * reader this never derives a delay from `x-ratelimit-reset`.
+ */
+export function parseGithubRetryAfterMs(value: string | undefined, nowMs?: number): number | undefined {
+  return parseRetryAfterToMs(value, nowMs ?? Date.now());
 }
 
 export function normalizeGithubRateLimitHeaders(

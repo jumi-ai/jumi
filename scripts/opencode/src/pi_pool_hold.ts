@@ -37,6 +37,8 @@
 
 import { EngineFailedError } from "./engine.ts";
 import { payloadGenerationOf } from "./followup_wake_causes.ts";
+import { type LivePrDetailValidation, validateLivePrDetailForRetry } from "./github_pr_read.ts";
+import { parseInfraMarker } from "./infra.ts";
 import { RUNNER_CREDIT_COOLDOWN_DEFAULT_MS } from "./runner_cooldown.ts";
 
 export const PI_POOL_HOLDS_SCHEMA_SQL = `
@@ -230,7 +232,42 @@ export {
   parsePiCreditDeferMarker,
 } from "./pi_credit_marker.ts";
 
-import type { PiCreditDeferKind } from "./pi_credit_marker.ts";
+import { effectivePiRetryError, type PiCreditDeferKind } from "./pi_credit_marker.ts";
+
+/**
+ * Parse the shared infra ladder marker after unwrapping any credit wait
+ * marker, so a credit hold deferring a due infra-retry lease cannot hide
+ * the carried marker from due-retry gates (jumi#1445). Undefined when the
+ * effective previous error carries no infra marker.
+ */
+export function parseEffectiveInfraMarker(
+  prevError: string | null | undefined
+): { count: number; firstFailAt: number } | undefined {
+  return parseInfraMarker(effectivePiRetryError(prevError));
+}
+
+/** True when the effective previous error carries an infra ladder marker. */
+export function isDueInfraRetryMarker(prevError: string | null | undefined): boolean {
+  return parseEffectiveInfraMarker(prevError) !== undefined;
+}
+
+/**
+ * Fresh-detail validation for a due infra-retry lease, shared by the three
+ * GitHub pre-model PR reads (jumi#1445): undefined when the effective
+ * previous error carries no infra marker, otherwise the live-detail
+ * validation. PR-read deferral markers survive lease reclaim in the job
+ * store, so a reclaimed row repeats this check with fresh detail instead
+ * of falling through to the ordinary admission/skip paths.
+ */
+export function dueGithubPrReadRetryValidation(
+  prevError: string | null | undefined,
+  pr: unknown,
+  storedHeadSha: string,
+  prNumber?: number | undefined
+): LivePrDetailValidation | undefined {
+  if (!isDueInfraRetryMarker(prevError)) return undefined;
+  return validateLivePrDetailForRetry(pr, storedHeadSha, prNumber);
+}
 
 /** Job-level request to defer the same row without a role gate or result save. */
 export class PiCreditDeferError extends Error {
