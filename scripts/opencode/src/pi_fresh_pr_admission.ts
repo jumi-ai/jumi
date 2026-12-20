@@ -225,9 +225,11 @@ const FIRST_PR_POST_PUSH_PHASES = new Set(["push-attempted", "pushed", "create-c
  * or a post-push phase whose verified push/PR creation is already in
  * flight (persisted result and intent checks miss this window — the
  * implement intent keeps `prNumber: 0` until provenance is confirmed
- * after scheduling). `prepared` and `stopped` rows do not stand aside:
- * recovery can clear a prepared record, or fall through a stopped one,
- * into fresh implementation, so those still take the fresh scan first.
+ * after scheduling). `prepared` rows do not stand aside: recovery can
+ * clear a proven pre-push record into fresh implementation, so those still
+ * take the fresh scan first. A real stopped row (with bound evidence) is
+ * permanent and does not fall through; a minimal structural `{phase:
+ * "stopped"}` fixture still takes the fresh scan.
  */
 function firstPrPublicationStandsAside(row: unknown): boolean {
   if (!row || typeof row !== "object" || Array.isArray(row)) return false;
@@ -240,7 +242,18 @@ function firstPrPublicationStandsAside(row: unknown): boolean {
       : typeof value.phase === "string"
         ? value.phase
         : undefined;
-  if (typeof phase === "string") return FIRST_PR_POST_PUSH_PHASES.has(phase);
+  if (typeof phase === "string") {
+    if (FIRST_PR_POST_PUSH_PHASES.has(phase)) return true;
+    // A real stopped row is permanent evidence (a confirmed push or a
+    // competing branch) and must own its wake before fresh admission: the
+    // minimal structural `{phase:"stopped"}` fixture still falls through.
+    if (phase === "stopped") {
+      const bound =
+        record && typeof record === "object" && !Array.isArray(record) ? (record as Record<string, unknown>) : value;
+      return typeof bound.verifiedSha === "string" && /^[0-9a-f]{6,}$/i.test(bound.verifiedSha);
+    }
+    return false;
+  }
   return "record" in value || "corrupt" in value;
 }
 

@@ -1246,6 +1246,29 @@ export async function processWorkerTick(
                   leaseMs: effectiveLease,
                 },
                 skipLatches: shared.skipLatches,
+                firstPrPublications: store.firstPrPublications,
+                generation: payloadGenerationOf(row.payload),
+                pickupLabel: repoPickup,
+                revalidateLease: async () => {
+                  try {
+                    const fresh = await store.get(row.id);
+                    if (
+                      fresh?.state !== "leased" ||
+                      fresh.leasedBy !== leasedBy ||
+                      fresh.cancelRequested === true ||
+                      payloadGenerationOf(fresh.payload) !== payloadGenerationOf(row.payload)
+                    ) {
+                      return false;
+                    }
+                    if (row.issueNumber != null) {
+                      const latch = await store.readIssueSkipLatch(row.owner, row.repo, row.issueNumber);
+                      if (latch.generation !== payloadGenerationOf(row.payload)) return false;
+                    }
+                    return true;
+                  } catch {
+                    return false;
+                  }
+                },
                 ...(extras.piSeams ? { seams: piSeamsWithClock(extras.piSeams, extras.now) } : {}),
                 reviewQueue: store,
               });

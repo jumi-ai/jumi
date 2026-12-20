@@ -196,6 +196,7 @@ type Preset = "gitea" | "github";
 
 interface EligibleOpts {
   preset: Preset;
+  barePath?: string;
   issueLabels?: string[];
   prLabels?: string[];
   prFiles?: Array<{ filename: string }>;
@@ -213,6 +214,20 @@ interface EligibleApi {
 }
 
 function eligibleApi(opts: EligibleOpts): EligibleApi {
+  const createdPulls: unknown[] = [];
+  const branchSha = (branch: string): string | undefined => {
+    if (!opts.barePath) return undefined;
+    try {
+      const proc = Bun.spawnSync(["git", "-C", opts.barePath, "rev-parse", "--verify", `refs/heads/${branch}`], {
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const out = proc.stdout.toString().trim();
+      return proc.exitCode === 0 && out ? out : undefined;
+    } catch {
+      return undefined;
+    }
+  };
   const scheduled: EligibleApi["scheduled"] = [];
   const notes: string[] = [];
   const addedLabels: string[] = [];
@@ -266,7 +281,7 @@ function eligibleApi(opts: EligibleOpts): EligibleApi {
         assignees: [{ login: "jumi" }],
         updated_at: "2026-05-23T00:00:00Z",
         created_at: "2026-05-23T00:00:00Z",
-        labels: [...(opts.issueLabels ?? [])],
+        labels: [...(opts.issueLabels ?? (opts.preset === "github" ? ["jumi"] : []))],
       }) as never,
     getPR: async (_o: string, _r: string, n: number) =>
       ({
@@ -294,7 +309,7 @@ function eligibleApi(opts: EligibleOpts): EligibleApi {
     ) => {
       const number = 11;
       createdPrNumbers.push(number);
-      return {
+      const created = {
         number,
         title: input.title,
         body: input.body,
@@ -303,7 +318,7 @@ function eligibleApi(opts: EligibleOpts): EligibleApi {
         user: { login: "jumi" },
         head: {
           ref: input.head,
-          sha: "headsha",
+          sha: branchSha(input.head) ?? "headsha",
           repo: { full_name: "kirmanak/demo", clone_url: "https://example.test/kirmanak/demo.git" },
         },
         base: { ref: input.base, sha: "basesha" },
@@ -312,6 +327,8 @@ function eligibleApi(opts: EligibleOpts): EligibleApi {
         updated_at: "2026-05-23T00:00:00Z",
         labels: [...prLabelState],
       } as never;
+      createdPulls.push(created);
+      return created;
     },
   });
   const anyApi = base as unknown as Record<string, unknown>;
@@ -319,6 +336,12 @@ function eligibleApi(opts: EligibleOpts): EligibleApi {
     if (opts.repoFileContent !== undefined && typeof opts.repoFileContent !== "string") return opts.repoFileContent;
     return { found: true, content: opts.repoFileContent ?? "automerge: true\n" };
   };
+  anyApi["getBranchHeadSha"] = async (_o: string, _r: string, branch: string) => {
+    const sha = branchSha(branch);
+    if (!sha) throw new Error(`GitHub API GET /repos/kirmanak/demo/branches/${branch} → 404: Not Found`);
+    return sha;
+  };
+  anyApi["listPulls"] = async () => [...createdPulls];
   anyApi["getPRFiles"] = async () => opts.prFiles ?? [];
   anyApi["getBranch"] = async () =>
     opts.branchProtection ?? { protected: true, enableStatusCheck: true, requiredContexts: [JUMI_REVIEW_CONTEXT] };
@@ -415,7 +438,7 @@ describe("pi implement arms auto-merge", () => {
       await withTempDirs(
         ["jumi-pi-home-", "jumi-pi-work-", "jumi-pi-bare-", "jumi-pi-seed-"],
         async (home, work, bare, seed) => {
-          const fake = eligibleApi({ preset });
+          const fake = eligibleApi({ preset, barePath: bare! });
           const { tick, row } = await runImplementPublication({
             preset,
             api: fake.api,
@@ -566,6 +589,7 @@ describe("pi implement arms auto-merge", () => {
       async (home, work, bare, seed) => {
         const fake = eligibleApi({
           preset: "github",
+          barePath: bare!,
           branchProtection: {
             protected: true,
             strict: true,
