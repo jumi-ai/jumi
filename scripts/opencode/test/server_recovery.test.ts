@@ -245,6 +245,53 @@ describe("strict advisory history reconstruction (jumi#1443)", () => {
     }
   });
 
+  test("own inline container before a later verdict published without the row marker is not a previous finding", async () => {
+    // This row's own batch (container T3, HEAD stamp) sits before its
+    // own verdict at T4, which was published without the per-row marker
+    // and is therefore the latest eligible review. Ordering before that
+    // verdict must not classify the batch as an earlier round: the
+    // preceding review carries no distinct row marker, so the container
+    // falls through to window/head/shape attribution and is excluded.
+    const reviews = [
+      review(201, topBody(91, "prior one"), T(1)),
+      review(202, topBody(92, "prior two"), T(2)),
+      review(203, "", T(3)),
+      review(204, topBody(0, "see inline", { rowMarker: false }), T(4)),
+    ];
+    const result = await resolveSavedOutcomeAdvisoryInputs(
+      historyApi({ reviews, inlines: [raceInline(9001, 203)] }),
+      row(),
+      BOT,
+      { strict: true }
+    );
+    expect(result.previousFindings ?? []).not.toContain(RACE_LINE);
+  });
+
+  test("own inline container before a later older-head verdict is not a previous finding", async () => {
+    // A stale verdict for an older head lands after this row's inline
+    // batch and is the latest eligible review. It is a distinct row,
+    // but its reviewed SHA is not the container's head, so ordering
+    // before it proves nothing about the batch: the HEAD-stamped pure
+    // container inside this row's window is this row's own.
+    const OLD_HEAD = "a".repeat(40);
+    const staleBody =
+      `${MARKER}\n<!-- jumi-review-row: 77 -->\n### Jumi review\n\nReviewed commit: \`${OLD_HEAD}\`\n\n${RUNNER}\n\nstale prior\n\n` +
+      `<!-- jumi-check: success -->`;
+    const reviews = [
+      review(201, topBody(91, "prior one"), T(1)),
+      review(202, topBody(92, "prior two"), T(2)),
+      review(203, "", T(3)),
+      { ...review(204, staleBody, T(4)), commit_id: OLD_HEAD },
+    ];
+    const result = await resolveSavedOutcomeAdvisoryInputs(
+      historyApi({ reviews, inlines: [raceInline(9001, 203)] }),
+      row(),
+      BOT,
+      { strict: true }
+    );
+    expect(result.previousFindings ?? []).not.toContain(RACE_LINE);
+  });
+
   test("earlier-head orphan container inside this row's window stays in previous findings", async () => {
     // A row leased for an older head keeps running after this row is
     // enqueued for HEAD and posts its separate inline batch (commit_id =

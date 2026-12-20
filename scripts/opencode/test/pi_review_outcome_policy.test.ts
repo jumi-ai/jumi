@@ -756,6 +756,41 @@ describe("Pi review policy recovery (jumi#1382)", () => {
     expect(reads).toBe(1);
   });
 
+  test("strict hold resolution throws when the automerge label-admission lookup is unreadable", async () => {
+    // A thrown timeline read behind the `automerge` label converts to
+    // {admitted:false, unreadable:true}. Non-strict resolution keeps the
+    // publisher's fail-closed no-hold answer, but strict recovery must
+    // throw instead of predicting no hold (and therefore plain success)
+    // when a label-forced hold may apply (jumi#1443).
+    const timelineDown = {
+      listIssueTimeline: async () => {
+        throw new Error("503 timeline down");
+      },
+      getCollaboratorPermission: async () => ({ permission: "write", role_name: "write" }),
+    };
+    const resolve = (strictLatch?: boolean) =>
+      resolveReviewStatusHold({
+        api: timelineDown,
+        owner: OWNER,
+        repo: REPO,
+        prNumber: 7,
+        botUsername: BOT,
+        pr: { labels: [{ name: "automerge" }], title: "Add thing", body: "", head: { ref: "feat" } },
+        policy: {
+          blockingQuestionAuthors: [],
+          suggestionCap: 5,
+          settingsForHold: validSettings("automerge: true\n"),
+          holdTrusted: [],
+          defaultBranch: "main",
+        },
+        automergeEnabled: true,
+        ...(strictLatch !== undefined ? { strictLatch } : {}),
+      });
+    await expect(resolve(true)).rejects.toThrow(/label admission unreadable/);
+    await expect(resolve()).resolves.toMatchObject({ holdOptedIn: false, holdForcedByLabel: false });
+    await expect(resolve(false)).resolves.toMatchObject({ holdOptedIn: false, holdForcedByLabel: false });
+  });
+
   test("final posted status models suggestion holds, skip notes, maintainer hold and incomplete-no-findings", () => {
     const policy = {
       blockingQuestionAuthors: [] as string[],

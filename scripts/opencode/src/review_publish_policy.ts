@@ -18,9 +18,9 @@ import { fallbackPolicyDeployment, type RepoPolicyFileApi, resolveRepoPolicy } f
 import {
   effectiveBlockingQuestionAuthors,
   effectiveSuggestionCap,
+  hasRepoUnreadableMarker,
   isMaintainerQuestionsHoldEnabled,
   isOwnerFileUnreadableError,
-  isRepoUnreadableMergedLoad,
   isReviewDraftsEnabled,
   isRiskBlockingEnabled,
   type RepoSettingsLoad,
@@ -155,7 +155,7 @@ export async function loadReviewPublishPolicy(
     }
     settings = holdPolicy.load;
     holdTrusted = holdPolicy.trustedSenderLogins;
-    if (strict && isRepoUnreadableMergedLoad(settings)) {
+    if (strict && hasRepoUnreadableMarker(settings)) {
       // The repository file read failed and only the guarded owner-only
       // fallback landed (owner values plus safeguards, no repo lists or
       // risk policy). That cannot derive a conclusive outcome under
@@ -216,7 +216,10 @@ export interface ReviewStatusHoldResolveInput {
   policy: ReviewPublishPolicy;
   automergeEnabled?: boolean;
   skipLatches?: SkipLatchStore;
-  /** Strict recovery: an unreadable hold latch throws instead of predicting no hold. */
+  /**
+   * Strict recovery: an unreadable hold latch or an unreadable
+   * label-admission lookup throws instead of predicting no hold.
+   */
   strictLatch?: boolean;
   log?: ((message: string) => void) | undefined;
 }
@@ -255,6 +258,14 @@ export async function resolveReviewStatusHold(input: ReviewStatusHoldResolveInpu
       trustedSenderLogins: input.policy.holdTrusted,
       log,
     });
+    // A thrown timeline/collaborator read behind the `automerge` label
+    // must not stand in for a conclusive "label not admitted" under
+    // strict recovery (jumi#1443): that would derive plain success
+    // where a label-forced suggestion hold should have withheld.
+    // Non-strict resolution keeps the publisher's fail-closed answer.
+    if (optIn.unreadable === true && input.strictLatch === true) {
+      throw new Error(`suggestion hold label admission unreadable for ${input.owner}/${input.repo}#${input.prNumber}`);
+    }
     holdOptedIn = optIn.optedIn;
     holdForcedByLabel = optIn.forcedByLabel;
   }

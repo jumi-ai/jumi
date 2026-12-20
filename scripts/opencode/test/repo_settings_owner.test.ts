@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   effectiveCiGateWait,
   effectiveTimeoutMsForKind,
+  hasRepoUnreadableMarker,
   isRepoUnreadableMergedLoad,
   isRetitleAdoptedPrsEnabled,
   isStrictBranchRefreshEnabled,
@@ -493,6 +494,7 @@ describe("owner inheritance registry", () => {
     expect(load.state).toBe("valid");
     if (load.state === "valid") {
       expect(isRepoUnreadableMergedLoad(load)).toBe(true);
+      expect(hasRepoUnreadableMarker(load)).toBe(true);
       // No automerge schedule: automerge off and labels unmatchable.
       expect(load.automerge).toBe(false);
       // No adopted-PR retitle.
@@ -518,9 +520,13 @@ describe("owner inheritance registry", () => {
       expect(load.error).toContain("owner file");
       // Marked as built in the unreadable-repository branch so strict
       // recovery withholds instead of treating this like a readable
-      // invalid repository file (jumi#1443); non-strict callers that
-      // check `invalid` first keep the documented invalid treatment.
-      expect(isRepoUnreadableMergedLoad(load)).toBe(true);
+      // invalid repository file (jumi#1443). The shared non-strict
+      // helper stays false for invalid loads, so callers that do not
+      // check `invalid` first (ci_wait_recovery) keep the documented
+      // invalid treatment (mode off) instead of deferring forever;
+      // only the strict-only marker sees this branch.
+      expect(isRepoUnreadableMergedLoad(load)).toBe(false);
+      expect(hasRepoUnreadableMarker(load)).toBe(true);
       const { repoMode } = await import("../src/repo_settings.ts");
       expect(repoMode(load)).toBe("off");
     }

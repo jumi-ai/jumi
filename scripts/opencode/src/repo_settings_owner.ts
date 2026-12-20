@@ -334,15 +334,28 @@ function cloneSettingValue(value: unknown): unknown {
 }
 
 /**
- * True when an effective load was built while the repository file was
- * unreadable. The guarded valid fallback carries the marker on its
- * settings, and an invalid owner file found in the same unreadable branch
- * carries it on the invalid load, so strict readers can tell that branch
- * apart from a readable invalid file (whose documented fail-open
- * treatment is unchanged for non-strict callers, which check `invalid`
- * first).
+ * True when a valid effective load was built while the repository file
+ * was unreadable (the guarded owner-only fallback). Invalid loads return
+ * false even when they carry the unreadable marker, so non-strict callers
+ * that do not check `invalid` first keep the documented invalid
+ * treatment (e.g. `ci_wait_recovery` settles mode-off) instead of
+ * deferring on settings that are already conclusively invalid. Strict
+ * readers that must tell the unreadable branch apart from a readable
+ * invalid file use `hasRepoUnreadableMarker` instead.
  */
 export function isRepoUnreadableMergedLoad(load: RepoSettingsLoad): boolean {
+  if (load.state === "missing" || load.state === "invalid") return false;
+  return (load as Record<string, unknown>)[REPO_UNREADABLE_MARKER] === true;
+}
+
+/**
+ * Strict-only marker check (jumi#1443): true for any non-missing load
+ * built while the repository file was unreadable, including an invalid
+ * owner-file load from that branch, whose repository lists never landed.
+ * Strict recovery withholds on it; non-strict callers use
+ * `isRepoUnreadableMergedLoad`, which stays false for invalid loads.
+ */
+export function hasRepoUnreadableMarker(load: RepoSettingsLoad): boolean {
   if (load.state === "missing") return false;
   return (load as Record<string, unknown>)[REPO_UNREADABLE_MARKER] === true;
 }

@@ -634,6 +634,37 @@ describe("ci-wait recovery probe", () => {
     }
   });
 
+  test("invalid owner settings behind an unreadable repository file settle mode-off instead of deferring", async () => {
+    // The invalid load from the unreadable-repository branch carries the
+    // strict-only marker, but ci_wait_recovery is a non-strict caller:
+    // the documented invalid treatment (mode off, settle skipped) must
+    // win over the unreadable deferral, unlike the valid owner fallback
+    // above which defers. Before the marker split this parked the row
+    // until the 24h fallback on every tick.
+    const now = 1_700_000_000_000;
+    const store = new MemoryReviewJobStore();
+    await parkPending(store, now);
+    const api = ciApi({
+      getPR: async () => openPr(),
+      getRepoFile: async (_owner: string, repo: string) => {
+        if (repo === ".jumi" || repo === "jumi-config") return { found: true, content: "mode: bogus\n" };
+        throw new Error("GitHub API GET → 503: boom");
+      },
+    });
+    const result = await recoverCiWaitPendingReviewsOnTick({
+      store: store as never,
+      api: api as never,
+      home: "/tmp",
+      nowMs: now + FIVE_MIN,
+      probeState: probeState(),
+    });
+    expect(result.settled).toBe(1);
+    expect(result.deferred).toBe(0);
+    const row = store.rows[0]!;
+    expect(row.state).toBe("skipped");
+    expect(row.resultReason).toBe("repository mode is off");
+  });
+
   test("rate-limited repository and owner settings defer honoring the GitHub reset delay", async () => {
     const base = 1_700_000_000_000;
     const scenarios = ["repository", "owner"] as const;

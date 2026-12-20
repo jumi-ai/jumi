@@ -244,7 +244,28 @@ export async function resolveStrictAdvisoryInputs(
     // makes this an earlier round's container, whatever the window says:
     // it stays in the history under ordinary eligibility.
     if (mismatchingHead && !matchingHead) continue;
-    if (afterPreceding !== null && afterPreceding < 0) continue;
+    // Ordering before `preceding` alone never proves an earlier round:
+    // `preceding` is merely the latest eligible review across the whole
+    // pull, so this row's own inline batch also sits before a later
+    // verdict of its own published without the per-row marker, or before
+    // a stale older-head verdict that landed after the batch. The keep
+    // therefore also requires positive evidence that `preceding` is a
+    // distinct round the container can belong to: a different row marker
+    // (never this row's, never an unmarked verdict this row may have
+    // published itself) and a reviewed SHA matching the container head.
+    // Without both, the container falls through to the window/head/shape
+    // attribution below instead of becoming a previous finding a later
+    // round-three derivation would treat as a repeat.
+    const precedingRowValue = precedingCandidate ? ROW_MARKER_RE.exec(precedingCandidate.body)?.[1] : undefined;
+    const precedingIsDistinctRound = precedingRowValue !== undefined && precedingRowValue !== String(row.id);
+    const precedingMatchesContainerHead =
+      precedingCandidate !== undefined &&
+      headValues.some(
+        (value) => commitMatchesHead(value, precedingCandidate.sha) || commitMatchesHead(precedingCandidate.sha, value)
+      );
+    if (afterPreceding !== null && afterPreceding < 0 && precedingIsDistinctRound && precedingMatchesContainerHead) {
+      continue;
+    }
     // Positive window evidence: predating this row conclusively makes the
     // container an earlier round's, so it stays in the history under
     // ordinary eligibility.

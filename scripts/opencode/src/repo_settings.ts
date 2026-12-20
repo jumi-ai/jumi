@@ -41,6 +41,7 @@ import { globToRegExp } from "./review_md.ts";
 import { errorMessage } from "./util/error.ts";
 
 export {
+  hasRepoUnreadableMarker,
   isOwnerFileUnreadableError,
   isRepoUnreadableMergedLoad,
   loadRepoSettings,

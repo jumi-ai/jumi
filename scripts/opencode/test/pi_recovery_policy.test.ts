@@ -10,6 +10,7 @@ import {
   effects,
   type ForgeEffects,
   HEAD,
+  ONE_SUGGESTION,
   OWNER,
   policyForge,
   QUESTION_ONLY,
@@ -180,6 +181,53 @@ describe("strict Pi recovery policy (jumi#1443)", () => {
     await publishPiPersistedReview(api, cfg(), row, () => undefined, store);
     expect(statusesOf(state).at(-1)).toEqual({ state: "success", description: "No blocking issues" });
     expect((await store.get(row.id))?.recoveryOutcome?.state).toBe("success");
+  });
+
+  test("strict recovery withholds when suggestion-hold label admission is unreadable (jumi#1443)", async () => {
+    // The `automerge` label was added by a trusted maintainer, so a
+    // readable admission lookup forces the one-round suggestion hold
+    // (pending). A thrown timeline read during reclaim must withhold
+    // every write and save no outcome instead of deriving plain success;
+    // a healthy reclaim then posts the pending hold.
+    const store = new MemoryReviewJobStore();
+    const row = await seedRow(store, ONE_SUGGESTION);
+    const state = effects();
+    const prWithLabel = () =>
+      makePR({
+        number: row.prNumber,
+        head: makeBranch({ sha: HEAD }),
+        user: makeUser({ login: "alice" }),
+        state: "open",
+        merged: false,
+        labels: [{ name: "automerge" }] as never,
+      });
+    const repoYaml = "automerge: true\ntrusted_senders:\n  - carol\n";
+    const faulty = policyForge(state, {
+      prNumber: row.prNumber,
+      repoYaml,
+      getPR: async () => prWithLabel(),
+      listIssueTimeline: async () => {
+        throw new Error("503 timeline down");
+      },
+    });
+    const config = cfg({ automergeEnabled: true, trustedSenderLogins: ["carol"] });
+    await expect(publishPiPersistedReview(faulty, config, row, () => undefined, store)).rejects.toThrow(
+      /withholds writes.*suggestion hold unreadable|label admission unreadable/
+    );
+    expect(state.writes).toEqual({ reviews: 0, comments: 0, statuses: 0 });
+    expect((await store.get(row.id))?.recoveryOutcome ?? null).toBeNull();
+    const healthy = policyForge(state, {
+      prNumber: row.prNumber,
+      repoYaml,
+      getPR: async () => prWithLabel(),
+      listIssueTimeline: async () => [{ event: "labeled", label: "automerge", actor: { login: "carol" } }] as never,
+    });
+    await publishPiPersistedReview(healthy, config, row, () => undefined, store);
+    expect(statusesOf(state).at(-1)).toEqual({
+      state: "pending",
+      description: "1 suggestion waiting for follow-up",
+    });
+    expect((await store.get(row.id))?.recoveryOutcome?.postedState).toBe("pending");
   });
 
   test("no-saved-outcome fallback verdict and inline-alone recovery derive round-three advisory success (jumi#1443)", async () => {

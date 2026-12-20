@@ -60,7 +60,7 @@ export async function resolveSuggestionHoldOptIn(opts: {
   labels: AutomergeLabelList | null | undefined;
   trustedSenderLogins?: readonly string[];
   log?: (message: string) => void;
-}): Promise<{ optedIn: boolean; forcedByLabel: boolean }> {
+}): Promise<{ optedIn: boolean; forcedByLabel: boolean; unreadable?: boolean }> {
   const names = resolveLabelNames(opts.settings);
   if (hasLabelCaseInsensitive(opts.labels, names.noAutomergeLabel)) return { optedIn: false, forcedByLabel: false };
   if (hasLabelCaseInsensitive(opts.labels, names.automergeLabel)) {
@@ -75,9 +75,14 @@ export async function resolveSuggestionHoldOptIn(opts: {
       trustedSenderLogins: opts.trustedSenderLogins,
       log: opts.log,
     });
+    // Propagate an unreadable admission lookup instead of letting it
+    // read as a conclusive "not admitted": strict hold resolution
+    // throws on it (withholding writes), while the non-strict publisher
+    // keeps its fail-closed `optedIn: false` answer.
     return {
       optedIn: isAutomergeOptedIn(opts.settings, opts.labels, verdict.admitted),
       forcedByLabel: verdict.admitted,
+      ...(verdict.unreadable === true ? { unreadable: true } : {}),
     };
   }
   return { optedIn: isAutomergeOptedIn(opts.settings, opts.labels, false), forcedByLabel: false };
