@@ -1,6 +1,7 @@
 import { hasLabel } from "./assignee.ts";
 import { MAX_CONFLICT_ROUNDS } from "./conflict.ts";
 import { MAX_FOLLOWUP_ROUNDS } from "./followup.ts";
+import { isSameRepoHead } from "./gitea_admission.ts";
 import { extractWorkingIssueNumber } from "./gitea_issues.ts";
 import type { Pull } from "./ports.ts";
 import { parseSkipWhy } from "./pr_decision.ts";
@@ -45,7 +46,8 @@ async function resolveBoardFeedbackPolicy(
   forgeApi: BoardRepoForge,
   owner: string,
   repo: string,
-  deploymentMaxFollowupRounds = MAX_FOLLOWUP_ROUNDS
+  deploymentMaxFollowupRounds = MAX_FOLLOWUP_ROUNDS,
+  deploymentBlockingQuestionAuthors?: readonly string[]
 ): Promise<BoardFeedbackPolicy> {
   const repoInfo = await forgeApi.getRepo(owner, repo);
   const defaultBranch = repoInfo.default_branch?.trim() ? repoInfo.default_branch : "";
@@ -55,7 +57,7 @@ async function resolveBoardFeedbackPolicy(
       trustedSenderLogins: undefined,
       followupIgnoreLogins: undefined,
       ignoreConflictsLabel: undefined,
-      blockingQuestionAuthors: undefined,
+      blockingQuestionAuthors: deploymentBlockingQuestionAuthors,
       maxFollowupRounds: deploymentMaxFollowupRounds,
       maxConflictRounds: MAX_CONFLICT_ROUNDS,
     },
@@ -85,7 +87,8 @@ async function resolveBoardFeedbackPolicy(
 export function makeBoardFeedbackCeilingResolver(
   forgeApi: unknown,
   forgeKind: string | undefined,
-  deploymentMaxFollowupRounds?: number
+  deploymentMaxFollowupRounds?: number,
+  deploymentBlockingQuestionAuthors?: readonly string[]
 ): ((owner: string, repo: string) => Promise<number | undefined>) | undefined {
   const api = forgeApi as BoardRepoForge | undefined;
   if (!api || (forgeKind ?? "").trim().toLowerCase() !== "github") return undefined;
@@ -94,7 +97,13 @@ export function makeBoardFeedbackCeilingResolver(
     const key = `${owner.toLowerCase()}/${repo.toLowerCase()}`;
     let pending = cache.get(key);
     if (!pending) {
-      pending = resolveBoardFeedbackCeiling(api, owner, repo, deploymentMaxFollowupRounds);
+      pending = resolveBoardFeedbackCeiling(
+        api,
+        owner,
+        repo,
+        deploymentMaxFollowupRounds,
+        deploymentBlockingQuestionAuthors
+      );
       cache.set(key, pending);
     }
     return pending;
@@ -124,7 +133,8 @@ export function makeBoardRoundCapEffectResolver(
   store: ReviewJobStore,
   forgeApi: unknown,
   forgeKind: string | undefined,
-  deploymentMaxFollowupRounds?: number
+  deploymentMaxFollowupRounds?: number,
+  deploymentBlockingQuestionAuthors?: readonly string[]
 ): ((owner: string, repo: string, issueNumber: number) => Promise<string | undefined>) | undefined {
   const api = forgeApi as BoardRepoForge | undefined;
   if (!api || (forgeKind ?? "").trim().toLowerCase() !== "github") return undefined;
@@ -142,6 +152,7 @@ export function makeBoardRoundCapEffectResolver(
             repo,
             issueNumber,
             ...(deploymentMaxFollowupRounds !== undefined ? { deploymentMaxFollowupRounds } : {}),
+            ...(deploymentBlockingQuestionAuthors !== undefined ? { deploymentBlockingQuestionAuthors } : {}),
             logger: () => {},
             actor: "board-read",
           });
@@ -256,10 +267,19 @@ async function resolveBoardFeedbackCeiling(
   forgeApi: BoardRepoForge,
   owner: string,
   repo: string,
-  deploymentMaxFollowupRounds = MAX_FOLLOWUP_ROUNDS
+  deploymentMaxFollowupRounds = MAX_FOLLOWUP_ROUNDS,
+  deploymentBlockingQuestionAuthors?: readonly string[]
 ): Promise<number | undefined> {
   try {
-    return (await resolveBoardFeedbackPolicy(forgeApi, owner, repo, deploymentMaxFollowupRounds)).ceiling;
+    return (
+      await resolveBoardFeedbackPolicy(
+        forgeApi,
+        owner,
+        repo,
+        deploymentMaxFollowupRounds,
+        deploymentBlockingQuestionAuthors
+      )
+    ).ceiling;
   } catch {
     return undefined;
   }
@@ -279,14 +299,6 @@ type RoundCapKickPlanResult =
 
 function isGoneError(err: unknown): boolean {
   return err instanceof Error && (/→ 404\b/.test(err.message) || /→ 410\b/.test(err.message));
-}
-
-function sameRepoPull(pr: Record<string, unknown>, owner: string, repo: string): boolean {
-  const head = pr.head as { repo?: { full_name?: unknown } | null } | undefined;
-  if (head?.repo === null) return false;
-  const full = typeof head?.repo?.full_name === "string" ? head.repo.full_name.trim() : "";
-  if (full) return full.toLowerCase() === `${owner}/${repo}`.toLowerCase();
-  return true;
 }
 
 async function readMaintainerWait(
@@ -313,6 +325,7 @@ async function planRoundCapFeedbackKick(deps: {
   repo: string;
   issueNumber: number;
   deploymentMaxFollowupRounds?: number;
+  deploymentBlockingQuestionAuthors?: readonly string[];
   logger: (message: string) => void;
   actor: string;
 }): Promise<RoundCapKickPlanResult> {
@@ -330,7 +343,8 @@ async function planRoundCapFeedbackKick(deps: {
       forgeApi,
       owner,
       repo,
-      deps.deploymentMaxFollowupRounds ?? MAX_FOLLOWUP_ROUNDS
+      deps.deploymentMaxFollowupRounds ?? MAX_FOLLOWUP_ROUNDS,
+      deps.deploymentBlockingQuestionAuthors
     );
     latch = await store.readIssueSkipLatch(owner, repo, issueNumber);
   } catch (err) {
@@ -389,6 +403,15 @@ async function planRoundCapFeedbackKick(deps: {
   for (const row of followUps) {
     if (row.issueNumber === issueNumber) addCandidate(row.prNumber);
   }
+  // The terminal projection keeps only the newest terminal row per pull, so
+  // an older succeeded closer can hide behind a newer skipped/failed row;
+  // per-candidate recent rows are merged in below before deciding.
+  const succeededByPr = new Map<number, typeof mine>();
+  for (const row of mine) {
+    const group = succeededByPr.get(row.prNumber) ?? [];
+    group.push(row);
+    succeededByPr.set(row.prNumber, group);
+  }
   for (const prNumber of candidates) {
     let pr: Record<string, unknown>;
     try {
@@ -399,27 +422,46 @@ async function planRoundCapFeedbackKick(deps: {
     }
     if (String(pr.state ?? "").toLowerCase() !== "open" || pr.merged === true || pr.draft === true) continue;
     if (extractWorkingIssueNumber(pr as unknown as Pull) !== issueNumber) continue;
-    if (!sameRepoPull(pr, owner, repo)) continue;
-    const head = pr.head as { sha?: unknown } | undefined;
+    const head = pr.head as { sha?: unknown; repo?: { full_name?: unknown } | null } | undefined;
+    if (!isSameRepoHead(head?.repo?.full_name, owner, repo)) continue;
     const headSha = typeof head?.sha === "string" ? head.sha.trim() : "";
     if (!headSha) continue;
-    const reviewRow = mine.find((row) => row.prNumber === prNumber);
-    if (!reviewRow) continue;
-    if ((reviewRow.headSha ?? "").trim() !== headSha) continue;
-    if (reviewRow.harnessMode && reviewRow.harnessMode !== "pi") continue;
+    const succeededRows = [...(succeededByPr.get(prNumber) ?? [])];
+    if (typeof store.listRowsForNumber === "function") {
+      let recent: Awaited<ReturnType<ReviewJobStore["listRowsForNumber"]>>;
+      try {
+        recent = await store.listRowsForNumber(owner, repo, prNumber, 50);
+      } catch (err) {
+        return unavailable(err);
+      }
+      const seen = new Set(succeededRows.map((row) => row.id));
+      for (const row of recent) {
+        if (row.kind !== "review" || row.state !== "succeeded" || seen.has(row.id)) continue;
+        if (row.owner.toLowerCase() !== owner.toLowerCase() || row.repo.toLowerCase() !== repo.toLowerCase()) {
+          continue;
+        }
+        seen.add(row.id);
+        succeededRows.push(row);
+      }
+      succeededRows.sort((a, b) => b.id - a.id);
+    }
     const prAuthor =
       pr.user && typeof pr.user === "object" && typeof (pr.user as { login?: unknown }).login === "string"
         ? (pr.user as { login: string }).login
         : undefined;
-    if (
-      !reviewHasCurrentBlockingWork(
-        reviewRow.resultMarkdown,
-        reviewRow.resultJson,
-        prAuthor,
-        policy.blockingQuestionAuthors
-      )
-    )
-      continue;
+    // Scan every succeeded row for this pull newest-first: a newer row at a
+    // prior head (or without blocking work) must not hide the live closer.
+    let reviewRow: (typeof succeededRows)[number] | undefined;
+    for (const row of succeededRows) {
+      if ((row.headSha ?? "").trim() !== headSha) continue;
+      if (row.harnessMode && row.harnessMode !== "pi") continue;
+      if (!reviewHasCurrentBlockingWork(row.resultMarkdown, row.resultJson, prAuthor, policy.blockingQuestionAuthors)) {
+        continue;
+      }
+      reviewRow = row;
+      break;
+    }
+    if (!reviewRow) continue;
     if (await readMaintainerWait(store, owner, repo, prNumber)) {
       return {
         ok: false,
@@ -549,7 +591,7 @@ export type RoundCapKickPreparation =
 export async function prepareBoardRoundCapKick(
   store: ReviewJobStore,
   forgeApi: BoardRepoForge | undefined,
-  kickOpts: { forge?: string; maxFollowupRounds?: number } | undefined,
+  kickOpts: { forge?: string; maxFollowupRounds?: number; blockingQuestionAuthors?: readonly string[] } | undefined,
   item: {
     owner: string;
     repo: string;
@@ -573,6 +615,9 @@ export async function prepareBoardRoundCapKick(
       expectedSkipReason: item.expectedSkipReason,
       expectedGeneration: item.expectedGeneration,
       deploymentMaxFollowupRounds: kickOpts?.maxFollowupRounds,
+      ...(kickOpts?.blockingQuestionAuthors !== undefined
+        ? { deploymentBlockingQuestionAuthors: kickOpts.blockingQuestionAuthors }
+        : {}),
       logger,
       actor,
     });
@@ -593,6 +638,7 @@ async function prepareRoundCapFeedbackKick(input: {
   expectedSkipReason?: string;
   expectedGeneration?: number;
   deploymentMaxFollowupRounds?: number;
+  deploymentBlockingQuestionAuthors?: readonly string[];
   logger: (message: string) => void;
   actor: string;
 }): Promise<RoundCapKickPreparation | undefined> {
@@ -650,6 +696,9 @@ async function prepareRoundCapFeedbackKick(input: {
     issueNumber,
     ...(input.deploymentMaxFollowupRounds !== undefined
       ? { deploymentMaxFollowupRounds: input.deploymentMaxFollowupRounds }
+      : {}),
+    ...(input.deploymentBlockingQuestionAuthors !== undefined
+      ? { deploymentBlockingQuestionAuthors: input.deploymentBlockingQuestionAuthors }
       : {}),
     logger: input.logger,
     actor: input.actor,

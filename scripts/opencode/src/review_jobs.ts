@@ -7931,8 +7931,16 @@ export class PgReviewJobStore implements ReviewJobStore {
           const prior = await this.findKickByIdempotency(tx, input.idempotencyKey);
           if (prior) return replayPrior(tx, prior);
         }
+        // Lock latch, then sit (the settlement's update order) before the
+        // expected-latch fence so a concurrent reset cannot slip between.
+        const latchRows = asRows<{ generation: unknown; skip_reason: unknown }>(
+          await tx.unsafe(
+            `SELECT generation, skip_reason FROM issue_skip_latches WHERE owner = $1 AND repo = $2 AND issue_number = $3 FOR UPDATE`,
+            [input.owner, input.repo, input.issueNumber]
+          )
+        );
         const sitRows = asRows<{ reason: unknown }>(
-          await tx.unsafe(`SELECT reason FROM router_sits WHERE owner = $1 AND repo = $2 AND number = $3`, [
+          await tx.unsafe(`SELECT reason FROM router_sits WHERE owner = $1 AND repo = $2 AND number = $3 FOR UPDATE`, [
             input.owner,
             input.repo,
             input.issueNumber,
@@ -7971,12 +7979,6 @@ export class PgReviewJobStore implements ReviewJobStore {
             kickLogId: logged.id,
           } as StuckKickOutcome;
         }
-        const latchRows = asRows<{ generation: unknown; skip_reason: unknown }>(
-          await tx.unsafe(
-            `SELECT generation, skip_reason FROM issue_skip_latches WHERE owner = $1 AND repo = $2 AND issue_number = $3`,
-            [input.owner, input.repo, input.issueNumber]
-          )
-        );
         const skipReason = latchRows[0] ? strOrNull(latchRows[0].skip_reason) : null;
         if (!parseSkipWhy(skipReason).latches) {
           const logged = await this.insertImplementKickLog(tx, input, "not-kickable", null, null);
@@ -8071,14 +8073,12 @@ export class PgReviewJobStore implements ReviewJobStore {
         }
         const kind = stuckKickJobKind(input, skipReason);
         const key = `${kind}:${input.owner}/${input.repo}#${closer}:${headSha}`;
-        // Clear the issue skip latch and insert the worker job in one
-        // transaction; the sit row goes away because this enqueue landed.
-        // Conflict-capped latches (and unmergeable pulls) queue conflict
-        // resolution so the click does merge-of-default work instead of a
-        // follow-up that would skip with `no unhandled feedback`.
-        // Never opens a pull request, never unassigns, never labels.
-        // The latch is only mutated after the insert succeeds: a job_key
-        // conflict must leave the latch (and the sit) untouched.
+        // Clear the latch and insert the job in one transaction; the sit
+        // goes away because this enqueue landed. Conflict-capped latches
+        // (and unmergeable pulls) queue conflict resolution instead of a
+        // follow-up that would skip with `no unhandled feedback`. The latch
+        // mutates only after the insert succeeds, so a job_key conflict
+        // leaves the latch and sit untouched.
         const nextGeneration = (latchRows[0] ? num(latchRows[0].generation) : 0) + 1;
         const payload = { ...basePayload, generation: nextGeneration };
         const inserted = asRows<ReviewJobRow>(

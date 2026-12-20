@@ -1321,6 +1321,12 @@ export interface BoardHandlerDeps {
   /** Serving-factory scope for the read-only board filter (unset keeps the view; queued/leased never filtered). */
   scope?: BoardRepoScope;
   maxFollowupRounds?: number;
+  /**
+   * Deployment blocking-question authors (`REVIEW_BLOCKING_QUESTION_AUTHORS`):
+   * the board round-cap recheck unions these with the repository lists,
+   * exactly like handover, or a deployment-only author can never reset.
+   */
+  blockingQuestionAuthors?: readonly string[];
 }
 
 export interface BoardPullForge {
@@ -2468,13 +2474,15 @@ export function createBoardFetchHandler(deps: BoardHandlerDeps) {
     const feedbackCeilingFor = roundCap.makeBoardFeedbackCeilingResolver(
       deps.forgeApi,
       localForge,
-      deps.maxFollowupRounds
+      deps.maxFollowupRounds,
+      deps.blockingQuestionAuthors
     );
     const roundCapEffectFor = roundCap.makeBoardRoundCapEffectResolver(
       deps.store,
       deps.forgeApi,
       localForge,
-      deps.maxFollowupRounds
+      deps.maxFollowupRounds,
+      deps.blockingQuestionAuthors
     );
     const boardOpts: BuildBoardGroupsOpts = { feedbackCeilingFor, roundCapEffectFor };
     const url = new URL(request.url);
@@ -2520,7 +2528,8 @@ export function createBoardFetchHandler(deps: BoardHandlerDeps) {
             deps.forgeApi,
             localForge,
             deps.home,
-            deps.maxFollowupRounds
+            deps.maxFollowupRounds,
+            deps.blockingQuestionAuthors
           );
         },
         runRepair: async () => {
@@ -2549,6 +2558,7 @@ export function createBoardFetchHandler(deps: BoardHandlerDeps) {
           peer: true,
           forge: localForge,
           maxFollowupRounds: deps.maxFollowupRounds,
+          blockingQuestionAuthors: deps.blockingQuestionAuthors,
         });
       }
       const kickActor = boardUsername(request);
@@ -2562,6 +2572,7 @@ export function createBoardFetchHandler(deps: BoardHandlerDeps) {
         home: deps.home,
         forge: localForge,
         maxFollowupRounds: deps.maxFollowupRounds,
+        blockingQuestionAuthors: deps.blockingQuestionAuthors,
       });
     }
     if (pathname === BOARD_BULK_PATH) {
@@ -2852,6 +2863,7 @@ async function handleKick(
     home?: string;
     forge?: string;
     maxFollowupRounds?: number;
+    blockingQuestionAuthors?: readonly string[];
   }
 ): Promise<Response> {
   if (request.method !== "POST") return json(405, { error: "method not allowed" });
@@ -2897,7 +2909,11 @@ async function handleKick(
           peerTimeoutMs: opts?.peerTimeoutMs ?? PEER_KICK_TIMEOUT_MS,
         }
       : undefined;
-  const kickOpts = { forge: opts?.forge, maxFollowupRounds: opts?.maxFollowupRounds };
+  const kickOpts = {
+    forge: opts?.forge,
+    maxFollowupRounds: opts?.maxFollowupRounds,
+    blockingQuestionAuthors: opts?.blockingQuestionAuthors,
+  };
   return handleKickBody(
     body,
     headerKey,
@@ -2930,7 +2946,7 @@ async function handleKickBody(
   peer?: { peerUrl: string; peerToken: string; fetchFn: BoardFetchFn; peerTimeoutMs: number },
   sitActor?: string,
   home?: string,
-  kickOpts?: { forge?: string; maxFollowupRounds?: number }
+  kickOpts?: { forge?: string; maxFollowupRounds?: number; blockingQuestionAuthors?: readonly string[] }
 ): Promise<Response> {
   if (peer && isPeerForgeKick(body)) {
     return handleForwardedKick(headerIdempotencyKey, body, store, logger, {
@@ -3053,7 +3069,8 @@ async function handleMcpKick(
   forgeApi: BoardPullForge | undefined,
   localForge: string,
   home?: string,
-  maxFollowupRounds?: number
+  maxFollowupRounds?: number,
+  blockingQuestionAuthors?: readonly string[]
 ): Promise<Response> {
   const forgeField = peerForgeFieldOf(body);
   if (forgeField !== "" && forgeField !== localForge) {
@@ -3081,7 +3098,7 @@ async function handleMcpKick(
     undefined,
     BOARD_MCP_KICK_ACTOR,
     home,
-    { forge: localForge, maxFollowupRounds }
+    { forge: localForge, maxFollowupRounds, blockingQuestionAuthors }
   );
 }
 
@@ -4046,7 +4063,7 @@ async function handleStuckKickBody(
   logger: (message: string) => void,
   actor: string,
   forgeApi?: BoardPullForge,
-  kickOpts?: { forge?: string; maxFollowupRounds?: number }
+  kickOpts?: { forge?: string; maxFollowupRounds?: number; blockingQuestionAuthors?: readonly string[] }
 ): Promise<Response> {
   const parsed = parseStuckKickBody(body, headerIdempotencyKey);
   if ("error" in parsed) return json(400, { error: parsed.error });

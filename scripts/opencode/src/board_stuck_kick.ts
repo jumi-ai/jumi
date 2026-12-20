@@ -12,7 +12,7 @@ import { errorMessage } from "./util/error.ts";
 export interface StuckKickExecutionInput<R> {
   store: ReviewJobStore;
   forgeApi?: unknown;
-  kickOpts?: { forge?: string; maxFollowupRounds?: number };
+  kickOpts?: { forge?: string; maxFollowupRounds?: number; blockingQuestionAuthors?: readonly string[] };
   parsed: {
     owner: string;
     repo: string;

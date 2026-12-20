@@ -2,7 +2,9 @@ import { hasLabel, isIssuePickedUp, type PickupPolicy } from "./assignee.ts";
 import { maybeResolveCapSuggestions } from "./cap_suggestions.ts";
 import { MAX_CONFLICT_ROUNDS } from "./conflict.ts";
 import { MAX_FOLLOWUP_ROUNDS, readFollowUpLatch } from "./followup.ts";
+import { isSameRepoHead } from "./gitea_admission.ts";
 import { extractWorkingIssueNumber, isAssignedForeignPR, isJumiPrIdentity } from "./gitea_issues.ts";
+import { persistInsertSkipReason, roundCapUnreadableHoldIssue } from "./handover_round_cap_hold.ts";
 import { type HandoverPath, reportBlockingRoundCap } from "./handover_round_cap_report.ts";
 import type { Pull, Repo, ReviewApi, Task } from "./ports.ts";
 import { TOO_MANY_FOLLOWUP_ROUNDS_REASON } from "./pr_decision.ts";
@@ -78,15 +80,6 @@ function isBlockingQuestionTrailer(
   );
 }
 
-/** Same-repository head: a fork (or a deleted fork head) never qualifies. */
-function isSameRepoPull(pr: Pull, owner: string, repo: string): boolean {
-  const headRepo = pr.head?.repo;
-  if (headRepo === null) return false;
-  const full = headRepo?.full_name?.trim();
-  if (full) return full.toLowerCase() === `${owner}/${repo}`.toLowerCase();
-  return true;
-}
-
 export function shouldHandoverFollowUp(opts: {
   published: ReviewResult;
   markdown?: string | null;
@@ -109,37 +102,6 @@ export function shouldHandoverFollowUp(opts: {
   // decide scope. Mixed reviews still hand over for the worker-answerable part.
   if (facts.viewIsMaintainerOnly) return false;
   return handoverWakesFromFacts(facts);
-}
-
-function persistInsertSkipReason(
-  markdown: string | null | undefined,
-  prAuthorLogin?: string | undefined | null,
-  blockingAuthors?: readonly string[] | undefined | null,
-  record?: ReviewRecord | null,
-  trust?: ReviewTrustCtx
-): string | undefined {
-  if (!markdown && !record) return "incomplete";
-  const facts = resolveReviewFacts({
-    body: markdown,
-    record,
-    prAuthorLogin,
-    blockingAuthors,
-    ...(trust ? { trust } : {}),
-  }).facts;
-  if (facts.viewIncomplete) return "incomplete";
-  if (facts.viewState === "failure") return undefined;
-  if (facts.viewState === "success") {
-    if (facts.viewSuggestionCount > 0) return undefined;
-    if (facts.viewBlockingQuestionCount > 0) return undefined;
-    // A success review that names non-blocking 🟡 risks still needs the
-    // follow-up decision below (which reads `followup_on_risks`); the cheap
-    // gate must not skip it as a plain success trailer.
-    if (!facts.incomplete && facts.trailerNonBlockingRiskCount > 0) {
-      return undefined;
-    }
-    return "success trailer";
-  }
-  return "incomplete";
 }
 
 function followUpJobFrom(
@@ -402,6 +364,8 @@ export async function enqueueFollowUpFromReview(
         state: "invalid",
         error: `owner file ".jumi.yml" unreadable: ${errorMessage(err)}`,
       };
+      // Owner-lookup failures are unreadable evidence too (#1420).
+      repoSettingsUnreadable = true;
     } else {
       repoSettings = { state: "missing" };
       repoSettingsUnreadable = true;
@@ -445,6 +409,27 @@ export async function enqueueFollowUpFromReview(
       handoverTrust
     );
     return logSkip("head moved");
+  }
+  // Unreadable settings: a still-current GitHub Pi cap candidate holds its
+  // pending obligation (throw) instead of retiring on fallback evidence.
+  if (repoSettingsUnreadable) {
+    const holdIssueNumber = await roundCapUnreadableHoldIssue({
+      store: opts.store,
+      api: opts.api,
+      row: opts.row,
+      pr,
+      markdown: opts.markdown,
+      record,
+      trust: handoverTrust,
+      botUsername: opts.botUsername,
+      pickupPolicy: effectivePickupPolicy,
+      forgeKind: opts.forgeKind,
+      usesGithubPickup,
+      ceiling: policy.maxFollowupRounds,
+    });
+    if (holdIssueNumber !== undefined) {
+      throw new Error(`round-cap settings unreadable ${opts.row.owner}/${opts.row.repo}#${holdIssueNumber}`);
+    }
   }
   if (repoMode(repoSettings) !== "full") {
     await resolveHeldSuggestion(
@@ -673,9 +658,9 @@ export async function enqueueFollowUpFromReview(
       pr.state === "open" &&
       !pr.merged &&
       pr.draft !== true &&
-      isSameRepoPull(pr, opts.row.owner, opts.row.repo);
+      isSameRepoHead(pr.head?.repo?.full_name, opts.row.owner, opts.row.repo);
     const settleEligible = settleCandidate && repoSettings.state !== "invalid" && !repoSettingsUnreadable;
-    if (settleCandidate && repoSettingsUnreadable && repoSettings.state !== "invalid") {
+    if (settleCandidate && repoSettingsUnreadable) {
       // Unreadable evidence: neither latch nor enqueue; throwing keeps the
       // pending obligation for the next drain, like the busy path below.
       throw new Error(`round-cap settings unreadable ${opts.row.owner}/${opts.row.repo}#${issueNumber}`);

@@ -9,6 +9,7 @@ import { FORGE_CAPABILITIES } from "../src/forge_capabilities.ts";
 import { pickupPolicyForForge } from "../src/github_webhook.ts";
 import { enqueueFollowUpFromReview, TOO_MANY_FOLLOWUP_ROUNDS } from "../src/handover.ts";
 import { kickReasonOf } from "../src/kick.ts";
+import { ownerUnreadableError } from "../src/repo_settings_owner.ts";
 import { recordPendingHandover, resumePendingHandoffs } from "../src/review_handover_pending.ts";
 import { MemoryReviewJobStore, type ReviewJobRecord } from "../src/review_jobs.ts";
 import { stuckMarker } from "../src/stuck.ts";
@@ -38,6 +39,7 @@ interface ApiOpts {
   repoYaml?: string;
   ownerYaml?: string;
   repoFileThrows?: boolean;
+  ownerFileThrows?: boolean;
   headSha?: string;
   prState?: "open" | "closed";
   merged?: boolean;
@@ -57,6 +59,7 @@ function githubApi(opts: ApiOpts = {}) {
     getRepoFile: async (_owner: string, repo: string, path: string) => {
       if (path !== ".jumi.yml") return { found: false as const };
       if (repo === "jumi-config") {
+        if (opts.ownerFileThrows) throw ownerUnreadableError("owner file unreadable");
         return opts.ownerYaml !== undefined
           ? { found: true as const, content: opts.ownerYaml }
           : { found: false as const };
@@ -644,13 +647,18 @@ function liveForge(opts: ApiOpts & { getPrThrows?: boolean } = {}) {
   };
 }
 
-function githubHandler(store: MemoryReviewJobStore, forge: ReturnType<typeof liveForge>) {
+function githubHandler(
+  store: MemoryReviewJobStore,
+  forge: ReturnType<typeof liveForge>,
+  opts: { blockingQuestionAuthors?: readonly string[] } = {}
+) {
   return createBoardFetchHandler({
     store,
     forge: "github",
     peerToken: "tok",
     forgeApi: forge as never,
     maxFollowupRounds: 3,
+    blockingQuestionAuthors: opts.blockingQuestionAuthors,
     getGrantNotice: () => undefined,
     logger: () => {},
   });
@@ -1054,6 +1062,109 @@ describe("round-cap blocking-work recheck counts only blocking questions (#1440)
     expect(body.kind).toBe("follow-up");
     expect(await store.readIssueSkipLatch(OWNER, REPO, ISSUE)).toMatchObject({ skipReason: null });
   });
+
+  test("a question author only in the deployment list is blocking work and resets", async () => {
+    const store = await questionLatchedStore();
+    // No repository/owner list names alice; only the deployment list does.
+    const handler = githubHandler(store, liveForge(), { blockingQuestionAuthors: ["alice"] });
+    const kick = kickOf(await githubBoardKickItem(handler));
+    const latch = await store.readIssueSkipLatch(OWNER, REPO, ISSUE);
+    const res = await handler(
+      boardKickRequest({
+        owner: OWNER,
+        repo: REPO,
+        number: ISSUE,
+        kick: "stuck",
+        effect: kick.effect,
+        expectedSkipReason: kick.expectedSkipReason,
+        expectedGeneration: kick.expectedGeneration,
+        idempotencyKey: "deployment-question-1",
+      })
+    );
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as Record<string, unknown>;
+    expect(body.kind).toBe("follow-up");
+    expect(await store.readIssueSkipLatch(OWNER, REPO, ISSUE)).toEqual({
+      generation: latch.generation + 1,
+      skipReason: null,
+    });
+  });
+});
+
+describe("round-cap reset scans past newer review rows (#1440)", () => {
+  async function laterSucceededReviewRow(
+    store: MemoryReviewJobStore,
+    delivery: string,
+    headSha: string
+  ): Promise<void> {
+    await store.enqueue(makeJob({ owner: OWNER, repo: REPO, prNumber: PR, headSha, delivery }));
+    const leased = await store.lease("engine-2", 60_000, new Date(), ["review"]);
+    if (!leased) throw new Error("lease failed");
+    await store.saveResult(leased.id, "engine-2", { kind: "markdown", markdown: FAILURE_MARKDOWN, harnessMode: "pi" });
+    await store.markPublished(leased.id, "engine-2", { state: "succeeded" });
+  }
+
+  function laterSkippedReviewRow(store: MemoryReviewJobStore): void {
+    // A same-head re-review enqueue dedupes against the succeeded closer, so
+    // seed the newer terminal row directly (the row shape stays the real one).
+    const closer = store.rows.find((row) => row.kind === "review" && row.state === "succeeded");
+    if (!closer) throw new Error("succeeded closer missing");
+    const nextId = Math.max(...store.rows.map((row) => row.id)) + 1;
+    store.rows.push({
+      ...closer,
+      id: nextId,
+      state: "skipped",
+      delivery: "d-later-skipped",
+      jobKey: `review:${OWNER}/${REPO}#${PR}:later-skipped`,
+    });
+  }
+
+  async function kickAfterLaterRow(
+    store: MemoryReviewJobStore,
+    idempotencyKey: string
+  ): Promise<{ status: number; body: Record<string, unknown> }> {
+    const handler = githubHandler(store, liveForge());
+    const res = await handler(
+      boardKickRequest({
+        owner: OWNER,
+        repo: REPO,
+        number: ISSUE,
+        kick: "stuck",
+        idempotencyKey,
+      })
+    );
+    const body = (await res.json()) as Record<string, unknown>;
+    return { status: res.status, body };
+  }
+
+  test("a newer skipped review for the same pull does not hide the succeeded closer", async () => {
+    const { store } = await latchedStore(3);
+    laterSkippedReviewRow(store);
+    // The per-pull terminal projection now reports only the skipped row.
+    const latest = (await store.listTerminalReviews()).find((row) => row.prNumber === PR);
+    expect(latest?.state).toBe("skipped");
+    const latch = await store.readIssueSkipLatch(OWNER, REPO, ISSUE);
+    const { status, body } = await kickAfterLaterRow(store, "later-skipped-1");
+    expect(status).toBe(200);
+    expect(body.kind).toBe("follow-up");
+    expect(body.key).toBe(`follow-up:${OWNER}/${REPO}#${PR}:${HEAD}`);
+    expect(await store.readIssueSkipLatch(OWNER, REPO, ISSUE)).toEqual({
+      generation: latch.generation + 1,
+      skipReason: null,
+    });
+  });
+
+  test("a newer succeeded review at a prior head does not hide the live-head closer", async () => {
+    const { store } = await latchedStore(3);
+    await laterSucceededReviewRow(store, "d-later-prior-head", "a".repeat(40));
+    const latest = (await store.listTerminalReviews()).find((row) => row.prNumber === PR);
+    expect(latest?.headSha).toBe("a".repeat(40));
+    const { status, body } = await kickAfterLaterRow(store, "later-prior-head-1");
+    expect(status).toBe(200);
+    expect(body.kind).toBe("follow-up");
+    expect(body.key).toBe(`follow-up:${OWNER}/${REPO}#${PR}:${HEAD}`);
+    expect(await store.readIssueSkipLatch(OWNER, REPO, ISSUE)).toMatchObject({ skipReason: null });
+  });
 });
 
 describe("round-cap unreadable repo settings hold settlement and reset (#1440)", () => {
@@ -1083,6 +1194,47 @@ describe("round-cap unreadable repo settings hold settlement and reset (#1440)",
     await expect(handover(store, api, row)).rejects.toThrow(/round-cap settings unreadable/);
     expect(await store.readIssueSkipLatch(OWNER, REPO, ISSUE)).toMatchObject({ skipReason: null });
     expect(store.rows.some((entry) => entry.kind === "follow-up")).toBe(false);
+  });
+
+  test("an unreadable owner-file lookup holds the handover instead of retiring it; the readable retry latches", async () => {
+    const store = new MemoryReviewJobStore();
+    await seedLatch(store, 3);
+    const row = await publishedPiRow(store, "d-unreadable-owner-file");
+    const opts: ApiOpts = { ownerFileThrows: true };
+    const api = githubApi(opts);
+    await expect(handover(store, api, row)).rejects.toThrow(/round-cap settings unreadable/);
+    expect(await store.readIssueSkipLatch(OWNER, REPO, ISSUE)).toMatchObject({ skipReason: null });
+    expect(await store.sits.get(OWNER, REPO, ISSUE)).toBeUndefined();
+    expect(store.rows.some((entry) => entry.kind === "follow-up")).toBe(false);
+    opts.ownerFileThrows = false;
+    await handover(store, api, row);
+    expect(await store.readIssueSkipLatch(OWNER, REPO, ISSUE)).toMatchObject({
+      skipReason: TOO_MANY_FOLLOWUP_ROUNDS,
+    });
+    expect(await store.sits.get(OWNER, REPO, ISSUE)).toMatchObject({ reason: "implement-latch" });
+  });
+
+  test("a question-only review under an unreadable repo file holds instead of deciding from the fallback list", async () => {
+    const store = new MemoryReviewJobStore();
+    await seedLatch(store, 3);
+    const row = await publishedPiRow(store, "d-unreadable-question", QUESTION_MARKDOWN);
+    const opts: ApiOpts = { repoFileThrows: true };
+    const api = githubApi(opts);
+    // Alice is allowlisted only by the unreadable repo file: the fallback
+    // list sees an advisory question, so the hold must not retire the
+    // obligation before the readable retry decides it (and latches).
+    await expect(handover(store, api, row, { markdown: QUESTION_MARKDOWN })).rejects.toThrow(
+      /round-cap settings unreadable/
+    );
+    expect(await store.readIssueSkipLatch(OWNER, REPO, ISSUE)).toMatchObject({ skipReason: null });
+    expect(store.rows.some((entry) => entry.kind === "follow-up")).toBe(false);
+    opts.repoFileThrows = false;
+    opts.repoYaml = "blocking_question_authors:\n  - alice\n";
+    await handover(store, api, row, { markdown: QUESTION_MARKDOWN });
+    expect(await store.readIssueSkipLatch(OWNER, REPO, ISSUE)).toMatchObject({
+      skipReason: TOO_MANY_FOLLOWUP_ROUNDS,
+    });
+    expect(await store.sits.get(OWNER, REPO, ISSUE)).toMatchObject({ reason: "implement-latch" });
   });
 
   test("board reset answers 503 under unreadable settings and resets nothing", async () => {

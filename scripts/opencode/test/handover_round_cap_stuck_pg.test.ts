@@ -306,4 +306,77 @@ describePg("GitHub Pi round-cap settlement and kick against real postgres (#1420
     if (ok.status === "ok" && replay.status === "ok") expect(replay.job.id).toBe(ok.job.id);
     expect(await countKind("follow-up")).toBe(1);
   });
+
+  test("a latch change committed while the kick waits on the row lock rejects stale without queueing", async () => {
+    const state: ForgeState = { comments: [], statuses: [] };
+    const api = githubApi(state);
+    await seedLatch(3);
+    const row = await pendingRow("pg-kick-race-d1");
+    await resumePendingHandoffs(store, api as never, config(), () => {});
+    const latch = await store.readIssueSkipLatch(OWNER, REPO, ISSUE);
+    const rivalSql = openTestSqlClient(pgDatabaseUrl);
+    let locked!: () => void;
+    const lockedP = new Promise<void>((resolve) => {
+      locked = resolve;
+    });
+    let release!: () => void;
+    const releaseP = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const strongerReason = "stuck: cannot resolve conflicts (3/3 conflict rounds)";
+    try {
+      const rival = rivalSql.begin(async (tx) => {
+        await tx.unsafe(
+          `SELECT generation, skip_reason FROM issue_skip_latches WHERE owner = $1 AND repo = $2 AND issue_number = $3 FOR UPDATE`,
+          [OWNER, REPO, ISSUE]
+        );
+        locked();
+        await releaseP;
+        await tx.unsafe(
+          `UPDATE issue_skip_latches SET generation = generation + 1, skip_reason = $4, updated_at = NOW()
+           WHERE owner = $1 AND repo = $2 AND issue_number = $3`,
+          [OWNER, REPO, ISSUE, strongerReason]
+        );
+      });
+      await lockedP;
+      const kick = store.stuckKick({
+        owner: OWNER,
+        repo: REPO,
+        issueNumber: ISSUE,
+        kick: "stuck",
+        actor: "operator",
+        idempotencyKey: "pg-race-1",
+        delivery: "pg-race-1",
+        closerPrNumber: PR,
+        headSha: HEAD,
+        syntheticPayload: {
+          issueNumber: ISSUE,
+          title: "Fix the crash",
+          body: "body",
+          htmlUrl: "",
+          issueUpdatedAt: "",
+          defaultBranch: "main",
+          cloneUrl: "",
+          action: "review-failure",
+          trigger: { event: "review-failure", sender: "jumi" },
+        },
+        terminalReviewJobId: row.id,
+        expectedGeneration: latch.generation,
+        expectedSkipReason: TOO_MANY_FOLLOWUP_ROUNDS,
+      });
+      release();
+      const outcome = await kick;
+      await rival;
+      expect(outcome.status).toBe("rejected");
+      if (outcome.status === "rejected") expect(outcome.code).toBe("stale-kick");
+      expect(await store.readIssueSkipLatch(OWNER, REPO, ISSUE)).toEqual({
+        generation: latch.generation + 1,
+        skipReason: strongerReason,
+      });
+      expect(await store.sits.get(OWNER, REPO, ISSUE)).toMatchObject({ reason: "implement-latch" });
+      expect(await countKind("follow-up")).toBe(0);
+    } finally {
+      await rivalSql.close?.();
+    }
+  });
 });
