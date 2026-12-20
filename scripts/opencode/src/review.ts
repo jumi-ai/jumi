@@ -28,7 +28,7 @@ import { registeredEngine } from "./engine_dispatch.ts";
 import { ensureEngineScratchIgnored } from "./engine_scratch.ts";
 import { hasResumableSession, withEngineChain } from "./fallback.ts";
 import { forgeCapabilities } from "./forge_capabilities.ts";
-import { extractClosingIssueNumbers, extractWorkingIssueNumber, isWipOrDraft } from "./gitea_issues.ts";
+import { extractClosingIssueNumbers, isWipOrDraft } from "./gitea_issues.ts";
 import { isGithubRateLimitError, isGithubRateLimitWaitError, throwIfGithubRateLimitWait } from "./github_rate_limit.ts";
 import { extractOriginalTitle } from "./implement.ts";
 import {
@@ -170,7 +170,12 @@ import {
   upsertStuckComment,
   upsertStuckText,
 } from "./stuck.ts";
-import { markSuggestionHoldConsumed, readSuggestionHold } from "./suggestion_hold.ts";
+import {
+  consumeSuggestionHoldOrThrow,
+  readSuggestionHold,
+  suggestionHoldIssueNumber,
+  suggestionHoldLatchKey,
+} from "./suggestion_hold.ts";
 import type { ReviewJob } from "./types.ts";
 import { errorMessage, isAbortError } from "./util/error.ts";
 import { loginEqualsNonEmpty } from "./util/login.ts";
@@ -2050,7 +2055,7 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
         owner: opts.owner,
         repo: opts.repo,
         prNumber: pr.number,
-        issueNumber: extractWorkingIssueNumber(pr) ?? pr.number,
+        issueNumber: suggestionHoldIssueNumber(pr, pr.number),
         botUsername: opts.botUsername,
         settings: settingsForHold,
         labels: pr.labels ?? [],
@@ -2070,7 +2075,7 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
     holdForcedByLabel,
     automergeEnabled: holdDeployOn,
   });
-  const latchKey = { owner: opts.owner, repo: opts.repo, issueNumber: extractWorkingIssueNumber(pr) ?? pr.number };
+  const latchKey = suggestionHoldLatchKey(opts.owner, opts.repo, pr, pr.number);
   let suggestionHoldLatch: "absent" | "unconsumed" | "consumed" | "unavailable" = opts.skipLatches
     ? "consumed"
     : "absent";
@@ -2101,19 +2106,29 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
         suggestionHoldLatch: latch,
       },
     });
-  let finalStatus = computeFinalStatus(suggestionHoldLatch);
+  // Consume the one-hold latch only after the forge accepts the pending
+  // hold status (below, or in the skip-status recovery branch where the
+  // attributable status is already accepted). Marking it consumed before
+  // that POST left a retry reading `consumed` and publishing plain
+  // success for the same review, dropping its outstanding hold.
+  let holdLatchToConsume: number | undefined;
+  const consumeSuggestionHoldLatch = async (count: number): Promise<void> => {
+    const store = opts.skipLatches;
+    if (!store) return;
+    // The pending hold is already on the forge at both call sites (posted
+    // above, or the attributable status in the skip branch), so a latch
+    // failure throws via the shared helper instead of settling `posted`
+    // with the latch open and stranding the required check.
+    await consumeSuggestionHoldOrThrow(store, latchKey, opts.expectedHeadSha, count, reviewLabel, log);
+    logDiagnostic(log, "review_suggestion_hold", {
+      review: reviewLabel,
+      head: opts.expectedHeadSha,
+      suggestions: count,
+    });
+  };
+  const finalStatus = computeFinalStatus(suggestionHoldLatch);
   if (finalStatus.suggestionHoldPending && opts.skipLatches) {
-    try {
-      await markSuggestionHoldConsumed(opts.skipLatches, latchKey, opts.expectedHeadSha, holdSuggestionCount);
-      logDiagnostic(log, "review_suggestion_hold", {
-        review: reviewLabel,
-        head: opts.expectedHeadSha,
-        suggestions: holdSuggestionCount,
-      });
-    } catch (err) {
-      log(`suggestion hold unavailable for ${reviewLabel}: ${errorMessage(err)}`);
-      finalStatus = computeFinalStatus("unavailable");
-    }
+    holdLatchToConsume = holdSuggestionCount;
   }
   state = finalStatus.state;
   description = finalStatus.description;
@@ -2141,14 +2156,15 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
   // A bypassed review that published failure voids the claim: revoke the escalation and handled mark.
   // An accepted claim keeps them only while the maintainer hold actually engaged.
   const heldCount = finalStatus.maintainerHeld ? holdMaintainerCount : 0;
-  await maybeRevokeRejectedEscalation(opts, extractWorkingIssueNumber(pr) ?? opts.prNumber, heldCount, log);
+  await maybeRevokeRejectedEscalation(opts, suggestionHoldIssueNumber(pr, opts.prNumber), heldCount, log);
   // Carried reviews name their source SHA in the status too (applied inside
   // `deriveFinalReviewStatus`), not just the sticky, so the gate itself
   // shows where the verdict came from.
   // Saved-outcome replay: the posted status snapshot from the first
   // publication wins over any live hold evaluation, so recovery never
-  // turns a held or skip-noted status into a plain success. Consume the
-  // one-hold latch if this replay is the first to post the hold.
+  // turns a held or skip-noted status into a plain success. The one-hold
+  // latch is consumed below only once the forge is known to hold this
+  // status (posted here, or already attributable in the skip branch).
   if (
     opts.savedOutcome &&
     (opts.savedOutcome.postedState !== undefined || opts.savedOutcome.postedDescription !== undefined)
@@ -2156,19 +2172,18 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
     state = opts.savedOutcome.postedState ?? state;
     description = opts.savedOutcome.postedDescription ?? description;
     if (opts.savedOutcome.suggestionHoldPending && opts.skipLatches) {
-      try {
-        const hold = await readSuggestionHold(opts.skipLatches, latchKey);
-        if (!hold.consumed) {
-          await markSuggestionHoldConsumed(opts.skipLatches, latchKey, opts.expectedHeadSha, holdSuggestionCount);
-        }
-      } catch (err) {
-        log(`suggestion hold unavailable for ${reviewLabel}: ${errorMessage(err)}`);
-      }
+      // Consume with the saved outcome's committed count, not the live
+      // `holdSuggestionCount`: a cap edit between the first publication
+      // and this replay can drift the live count to zero (or lower),
+      // which would burn the latch with a count no release path can
+      // settle while the forge still shows the committed hold.
+      holdLatchToConsume = opts.savedOutcome.suggestionPosted ?? holdSuggestionCount;
     }
   }
   if (opts.skipStatus) {
     // Idempotent Pi recovery: the attributable verdict status is already on
     // the forge, so no status POST is made for this effect.
+    if (holdLatchToConsume !== undefined) await consumeSuggestionHoldLatch(holdLatchToConsume);
     await logParentDiag(log, "post_review_done", { review: reviewLabel, status: result.status });
     return result;
   }
@@ -2181,6 +2196,7 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
     description,
     opts.reviewRowId != null ? (piStatusTargetUrlForRow(pr.html_url, opts.reviewRowId) ?? pr.html_url) : pr.html_url
   );
+  if (holdLatchToConsume !== undefined) await consumeSuggestionHoldLatch(holdLatchToConsume);
   await logParentDiag(log, "post_review_done", { review: reviewLabel, status: result.status });
   return result;
 }

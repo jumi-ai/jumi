@@ -29,7 +29,12 @@ import type { ReviewRecord } from "./review_verdict_store.ts";
 import { roundCapCloserEligible } from "./round_cap_closer.ts";
 import { rememberMaintainerWaitBestEffort, rememberSitBestEffort } from "./router_sits.ts";
 import { upsertStuckText } from "./stuck.ts";
-import { postSuggestionHoldSuccess, readSuggestionHold, suggestionHoldSkippedDescription } from "./suggestion_hold.ts";
+import {
+  postSuggestionHoldSuccess,
+  readSuggestionHold,
+  suggestionHoldIssueNumber,
+  suggestionHoldSkippedDescription,
+} from "./suggestion_hold.ts";
 import type { IssueJob } from "./types.ts";
 import { errorMessage } from "./util/error.ts";
 
@@ -393,7 +398,7 @@ export async function enqueueFollowUpFromReview(
   // The held `pending` lives on the reviewed head: when the head moved, or
   // when restricted mode means no follow-up will run, the hold must resolve
   // to `success` here — no follow-up job exists afterwards to clear it.
-  const holdKey = extractWorkingIssueNumber(pr) ?? pr.number;
+  const holdKey = suggestionHoldIssueNumber(pr, pr.number);
   if (pr.head.sha !== opts.row.headSha) {
     await resolveHeldSuggestion(
       opts.store,
@@ -464,7 +469,7 @@ export async function enqueueFollowUpFromReview(
         opts.api,
         opts.row.owner,
         opts.row.repo,
-        extractWorkingIssueNumber(pr) ?? pr.number,
+        holdKey,
         opts.row.headSha,
         opts.markdown,
         trailerSkip,

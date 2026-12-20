@@ -1011,12 +1011,14 @@ export async function publishPersistedJob(
   logger: (message: string) => void = log,
   store?: ReviewJobStore
 ): Promise<ReviewResult> {
-  // Pi Gitea idempotent recovery (jumi#1218): reuse the durable outcome and
-  // publish only the effects still missing. Legacy/GitHub rows keep the
-  // existing blind-republish path untouched.
+  // Pi idempotent recovery on both forges (jumi#1218, jumi#1384): reuse
+  // the durable outcome and publish only the effects still missing, so a
+  // consumed suggestion hold or a maintainer hold survives a lost
+  // response, restart or reclaim. Legacy rows keep the existing
+  // blind-republish path untouched.
   try {
-    const { isPiGiteaRecoveryRow } = await import("./pi_review_recovery.ts");
-    if (isPiGiteaRecoveryRow(row, config.forge)) {
+    const { isPiRecoveryRow } = await import("./pi_review_recovery.ts");
+    if (isPiRecoveryRow(row)) {
       const { publishPiPersistedReview } = await import("./pi_recovery_publish.ts");
       return await publishPiPersistedReview(api, config, row, logger, store);
     }
@@ -1025,7 +1027,7 @@ export async function publishPersistedJob(
     // Pi recovery module cannot even load, fall through to the existing
     // blind path only for non-Pi rows. Pi rows withhold writes instead.
     const isPiRow = (row as { harnessMode?: unknown }).harnessMode === "pi";
-    if (isPiRow && (config.forge ?? "gitea") !== "github" && row.resultMarkdown) throw err;
+    if (isPiRow && row.resultMarkdown) throw err;
   }
   // Saved-outcome recovery lives in `server_recovery.ts` (ratchet).
   const { resolveSavedOutcomeAdvisoryInputs } = await import("./server_recovery.ts");
@@ -1245,11 +1247,7 @@ async function handoverFollowUp(
 ): Promise<void> {
   try {
     const current = await store.get(row.id);
-    const savedAuthors = savedEffectiveBlockingQuestionAuthors(
-      current ?? row,
-      config.blockingQuestionAuthors,
-      config.forge
-    );
+    const savedAuthors = savedEffectiveBlockingQuestionAuthors(current ?? row, config.blockingQuestionAuthors);
     const result = await enqueueFollowUpFromReview({
       store,
       api,
