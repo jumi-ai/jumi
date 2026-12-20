@@ -112,6 +112,20 @@ function recordingForge(
   }
   const decide = (info: FaultInfo): FaultDecision => opts.fault?.()?.(info) ?? "ok";
   return makeReviewApi({
+    // Complete public visibility evidence: the GitHub pre-model visibility
+    // admission (jumi#1356, on main) defers a review whose repository detail
+    // carries no `private` flag before any session runs, so the neutral
+    // fake default would never reach the model on the github loop.
+    getRepo: async () => ({
+      name: REPO,
+      full_name: `${OWNER}/${REPO}`,
+      html_url: `https://gitea.example/${OWNER}/${REPO}`,
+      clone_url: `https://gitea.example/${OWNER}/${REPO}.git`,
+      default_branch: "main",
+      owner: { login: OWNER },
+      private: false,
+      visibility: "public",
+    }),
     getRepoFile: async (_owner, repo) => {
       if (repo === ".jumi" || repo === "jumi-config") {
         return opts.ownerYaml !== undefined ? { found: true, content: opts.ownerYaml } : { found: false };
