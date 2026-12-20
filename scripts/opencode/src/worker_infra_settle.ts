@@ -80,6 +80,32 @@ export async function runWorkerCancelCleanup(opts: {
   }
 }
 
+/**
+ * Shared cancelled-worker cleanup tail for an already-settled cancellation:
+ * run the notice/hold cleanup, log the cancellation, then abandon any
+ * pending publication intent. `runWorkerCancelCleanup` already catches its
+ * notice and hold failures, so a cleanup failure never reopens the row and
+ * the independent abandon still runs.
+ */
+export async function finishCancelledWorkerCleanup(opts: {
+  api: IssueApi;
+  store: ReviewJobStore;
+  config: { botUsername: string; home: string };
+  row: ReviewJobRecord;
+  logger: (message: string) => void;
+  provenanceReason?: string;
+}): Promise<void> {
+  await runWorkerCancelCleanup({
+    api: opts.api,
+    store: opts.store,
+    config: opts.config,
+    row: opts.row,
+    logger: opts.logger,
+  });
+  opts.logger(`${opts.row.jobKey} cancelled`);
+  await abandonWorkerProvenance(opts.store, opts.row.id, opts.provenanceReason ?? "job cancelled");
+}
+
 async function settleCancelledWorker(
   opts: WorkerInfraSettleOpts,
   current: ReviewJobRecord,
@@ -97,8 +123,15 @@ async function settleCancelledWorker(
     }
   }
   if (settled) {
-    await runWorkerCancelCleanup({ api, store, config, row: current, logger });
-    logger(`${current.jobKey} cancelled`);
+    await finishCancelledWorkerCleanup({
+      api,
+      store,
+      config,
+      row: current,
+      logger,
+      provenanceReason: settings.provenanceReason,
+    });
+    return;
   }
   await abandonWorkerProvenance(store, current.id, settings.provenanceReason ?? "job cancelled");
 }

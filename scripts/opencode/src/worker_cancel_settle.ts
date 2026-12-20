@@ -28,8 +28,7 @@ import { payloadGenerationOf } from "./followup_wake_causes.ts";
 import type { IssueApi } from "./ports.ts";
 import type { ReviewJobRecord, ReviewJobStore } from "./review_jobs.ts";
 import { errorMessage } from "./util/error.ts";
-import { runWorkerCancelCleanup } from "./worker_infra_settle.ts";
-import { abandonWorkerProvenance } from "./worker_provenance.ts";
+import { finishCancelledWorkerCleanup } from "./worker_infra_settle.ts";
 
 export interface OwnedWorkerCancelSettler {
   /** Settle a durably requested cancellation on this worker's current lease. */
@@ -49,29 +48,6 @@ function sameWork(current: ReviewJobRecord, row: ReviewJobRecord): boolean {
     current.prNumber === row.prNumber &&
     payloadGenerationOf(current.payload) === payloadGenerationOf(row.payload)
   );
-}
-
-async function runCancelCleanupOnce(opts: {
-  store: ReviewJobStore;
-  api: IssueApi;
-  config: { botUsername: string; home: string };
-  row: ReviewJobRecord;
-  logger: (message: string) => void;
-}): Promise<void> {
-  try {
-    await runWorkerCancelCleanup({
-      api: opts.api,
-      store: opts.store,
-      config: opts.config,
-      row: opts.row,
-      logger: opts.logger,
-    });
-  } catch (cleanupErr) {
-    // The row stays cancelled; a cleanup failure never reopens it.
-    opts.logger(`cancel cleanup failed ${opts.row.jobKey}: ${errorMessage(cleanupErr)}`);
-  }
-  await abandonWorkerProvenance(opts.store, opts.row.id, "job cancelled");
-  opts.logger(`${opts.row.jobKey} cancelled`);
 }
 
 /**
@@ -95,7 +71,13 @@ export function createOwnedWorkerCancelSettler(opts: {
     if (cleanupRan) return;
     cleanupRan = true;
     attemptedWrite = false;
-    await runCancelCleanupOnce({ ...opts, row: cancelledRow });
+    await finishCancelledWorkerCleanup({
+      api: opts.api,
+      store: opts.store,
+      config: opts.config,
+      row: cancelledRow,
+      logger: opts.logger,
+    });
   };
 
   const reread = async (label: string): Promise<ReviewJobRecord | undefined> => {
