@@ -123,6 +123,15 @@ export function attributePriorResponses(
 export interface ModelPublicationCandidate {
   body: string;
   sha: string;
+  /**
+   * Stable logical-review identity when the caller can establish one (a
+   * per-row marker or the forge artifact id). Candidates sharing an
+   * identity are one round however often reposted; candidates without
+   * one fall back to body identity. Strict recovery supplies this so
+   * separate same-head reviews with identical text stay distinct while
+   * retries of one row collapse (jumi#1443).
+   */
+  identity?: string;
 }
 
 function isCarryPublication(body: string): boolean {
@@ -168,8 +177,9 @@ export function countDistinctModelRounds(
     const normalized = normalizePublicationBody(body);
     if (!normalized) continue;
     if (excluded !== undefined && normalized === excluded) continue;
-    if (seen.has(normalized)) continue;
-    seen.add(normalized);
+    const key = candidate.identity ? `identity:${candidate.identity}` : normalized;
+    if (seen.has(key)) continue;
+    seen.add(key);
     rounds++;
   }
   return rounds;

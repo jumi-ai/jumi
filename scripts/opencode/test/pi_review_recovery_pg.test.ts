@@ -681,6 +681,100 @@ describePg("Pi Gitea review recovery under the effective policy against real pos
     });
   });
 
+  test("interrupted older writer without a saved outcome recovers round-three advisory success once across two reclaims (jumi#1443)", async () => {
+    await withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" }, async () => {
+      const workdir = await mkdtemp(join(tmpdir(), "jumi-pi-recovery-pg-older-writer-"));
+      await mkdir(join(workdir, "src"), { recursive: true });
+      await writeFile(join(workdir, "src", "demo.ts"), "old\n");
+      try {
+        const state = effects();
+        // Two distinct prior model rounds on this head.
+        const prior = (id: number, priorRow: number, at: string, text: string) =>
+          ({
+            id,
+            body:
+              `<!-- jumi-review:${OWNER}/${REPO}#${PR} -->\n<!-- jumi-review-row: ${priorRow} -->\n### Jumi review\n\n` +
+              `Reviewed commit: \`${HEAD}\`\n\nprior run\n\n${text}\n\n<!-- jumi-check: success -->`,
+            user: { login: BOT },
+            state: "APPROVED",
+            commit_id: HEAD,
+            submitted_at: at,
+          }) as PullReview;
+        state.reviews.push(prior(301, 91, "2026-01-01T00:00:01Z", "prior one"));
+        state.reviews.push(prior(302, 92, "2026-01-01T00:00:02Z", "prior two"));
+        let activeFault: Fault | undefined = (info) =>
+          info.kind === "review" && info.topLevel ? "commit-then-throw" : "ok";
+        const api = recordingForge(state, { fault: () => activeFault });
+        const row = await enqueueLease("pg-older-writer");
+        let sessions = 0;
+        await expect(
+          runPiReviewJob({
+            owner: OWNER,
+            repo: REPO,
+            prNumber: PR,
+            headSha: HEAD,
+            jobId: String(row.id),
+            config: jobRunConfig(workdir, []),
+            api,
+            logger: () => undefined,
+            deployment: { mode: "pi", catalog: catalog(), allowlist: ["route-a"] },
+            persist: async (saved) => {
+              await store.saveResult(row.id, "engine-1", saved as PersistReviewResult);
+            },
+            seams: seamsFor(workdir, RISK_STEPS, () => {
+              sessions += 1;
+            }),
+          })
+        ).rejects.toThrow();
+        // One inference; the inline and the top-level verdict committed
+        // before the lost response; no status yet.
+        expect(sessions).toBe(1);
+        expect(topLevelReviews(state)).toHaveLength(1);
+        expect(state.inlines).toHaveLength(1);
+        expect(rowStatuses(state)).toEqual([]);
+        // The interrupted older writer never saved a recovery outcome:
+        // durable markdown + runner only.
+        await sql.unsafe(`UPDATE review_jobs SET recovery_outcome = NULL WHERE id = $1`, [row.id]);
+        expect((await store.get(row.id))?.recoveryOutcome ?? null).toBeNull();
+
+        activeFault = undefined;
+        await expireLease(row.id);
+        const reclaimConfig = makeConfig({
+          workdir,
+          home: workdir,
+          forge: "gitea",
+          harnessMode: "pi",
+          blockingQuestionAuthors: [],
+          automergeEnabled: false,
+          maxJobAttempts: 5,
+        });
+        await reclaimExpiredJobs(store, api, reclaimConfig, () => undefined);
+        const settled = await store.get(row.id);
+        expect(settled?.state).toBe("succeeded");
+        // Round three with the row's own verdict/inline excluded from
+        // history: the new unproven risk is advisory, not repeated.
+        expect(settled?.recoveryOutcome?.state).toBe("success");
+        expect(settled?.recoveryOutcome?.statusDescription).toBe("1 non-blocking risk");
+        expect(topLevelReviews(state)).toHaveLength(1);
+        expect(state.inlines).toHaveLength(1);
+        expect(rowStatuses(state)).toEqual([{ state: "success", description: "1 non-blocking risk" }]);
+        expect(await countFollowUps()).toBe(1);
+        expect(sessions).toBe(1);
+
+        const writesBefore = { ...state.writes };
+        await reclaimExpiredJobs(store, api, reclaimConfig, () => undefined);
+        expect((await store.get(row.id))?.state).toBe("succeeded");
+        expect(state.writes).toEqual(writesBefore);
+        expect(topLevelReviews(state)).toHaveLength(1);
+        expect(rowStatuses(state)).toHaveLength(1);
+        expect(await countFollowUps()).toBe(1);
+        expect(sessions).toBe(1);
+      } finally {
+        await rm(workdir, { recursive: true, force: true });
+      }
+    });
+  });
+
   test("interrupted suggestion and maintainer holds replay once on both forges (jumi#1384)", async () => {
     await withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" }, async () => {
       const scenarios: Array<{
