@@ -64,6 +64,14 @@ describe("opencode implement config", () => {
     expect(config.experimental?.subagent_depth).toBe(1);
   });
 
+  test("denies session create and prompt, which would bypass the depth pin", () => {
+    // OpenCode 2.6.0 enables local session create/message by default; a child
+    // could otherwise delegate again through a peer session instead of subagent.
+    expect(rulesFor("subagent")).toEqual({ "*": "allow" });
+    expect(rulesFor("opencode_session_create")).toEqual({ "*": "deny" });
+    expect(rulesFor("opencode_session_prompt")).toEqual({ "*": "deny" });
+  });
+
   test("denies webfetch of the forge host for the worker, not just the reviewer", () => {
     // The JSON keeps one star allow; the last-match rules arrive as
     // `permissions` via OPENCODE_CONFIG_CONTENT on every spawn.

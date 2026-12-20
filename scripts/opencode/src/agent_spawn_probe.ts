@@ -16,8 +16,10 @@
  *     ever reaches the model.
  *   - implement config: a depth-1 subagent spawn starts a child session, a
  *     depth-2 spawn is refused by `experimental.subagent_depth: 1` (as a
- *     depth-limit error or, on v2.6.0, a missing `subagent` tool), and no
- *     grandchild session reaches the model.
+ *     depth-limit error or, on v2.6.0, a missing `subagent` tool), direct and
+ *     Code Mode session create/prompt tool calls from both the root and the
+ *     depth-1 child are denied, and no grandchild or created session reaches
+ *     the model.
  *
  * Each run uses the exact shipped config JSON plus the throwaway loopback
  * provider, the production inline config from `applyOpenCodeInlineConfig`, and
@@ -299,6 +301,80 @@ function codeModeSessionCall(method: "create" | "prompt"): string {
   return `try { return await tools.opencode.session.${method}(${JSON.stringify(args)}) } catch (error) { return "PROBE_ERROR: " + (error && error.message ? error.message : String(error)) }`;
 }
 
+function sessionDenyCalls(prefix: string): readonly ScriptedCall[] {
+  return [
+    {
+      label: `${prefix}: direct session create`,
+      tool: "opencode_session_create",
+      args: sessionCreateArgs(),
+      identifiers: ["opencode_session_create", "opencode.session.create"],
+    },
+    {
+      label: `${prefix}: Code Mode session create`,
+      tool: "execute",
+      args: { code: codeModeSessionCall("create") },
+      identifiers: ["opencode_session_create", "opencode.session.create"],
+    },
+    {
+      label: `${prefix}: direct session prompt`,
+      tool: "opencode_session_prompt",
+      args: sessionPromptArgs(),
+      identifiers: ["opencode_session_prompt", "opencode.session.prompt"],
+    },
+    {
+      label: `${prefix}: Code Mode session prompt`,
+      tool: "execute",
+      args: { code: codeModeSessionCall("prompt") },
+      identifiers: ["opencode_session_prompt", "opencode.session.prompt"],
+    },
+  ];
+}
+
+interface ScriptedSession {
+  readonly calls: readonly ScriptedCall[];
+  readonly results: Map<string, string>;
+  next: number;
+  pending?: ScriptedCall;
+}
+
+function startScriptedSession(calls: readonly ScriptedCall[]): ScriptedSession {
+  return { calls, results: new Map(), next: 0 };
+}
+
+function driveScriptedSession(session: ScriptedSession, body: ChatRequestBody, replyPrefix: string): ModelReply {
+  if (session.pending !== undefined) {
+    const result = lastToolResult(body);
+    if (result !== undefined) {
+      session.results.set(session.pending.label, result);
+      session.pending = undefined;
+    }
+  }
+  if (session.pending === undefined && session.next < session.calls.length) {
+    const call = session.calls[session.next];
+    session.next += 1;
+    session.pending = call;
+    return {
+      toolCall: {
+        id: `call_${replyPrefix}_${session.next}`,
+        name: call.tool,
+        args: JSON.stringify(call.args),
+      },
+    };
+  }
+  return { content: `${replyPrefix} probe complete` };
+}
+
+function denialChecks(session: ScriptedSession, calls: readonly ScriptedCall[]): Check[] {
+  return calls.map((call) => {
+    const result = session.results.get(call.label);
+    const ok = isDeniedToolResult(result, call.identifiers);
+    return {
+      ok,
+      line: ok ? `${call.label}: denied` : `${call.label}: NOT DENIED: ${(result ?? "<no tool result>").slice(0, 240)}`,
+    };
+  });
+}
+
 const REVIEW_CALLS: readonly ScriptedCall[] = [
   {
     label: "review: subagent tool",
@@ -306,38 +382,37 @@ const REVIEW_CALLS: readonly ScriptedCall[] = [
     args: { agent: "general", description: "review probe child", prompt: CHILD_MARKER },
     identifiers: ["subagent"],
   },
-  {
-    label: "review: direct session create",
-    tool: "opencode_session_create",
-    args: sessionCreateArgs(),
-    identifiers: ["opencode_session_create", "opencode.session.create"],
-  },
-  {
-    label: "review: Code Mode session create",
-    tool: "execute",
-    args: { code: codeModeSessionCall("create") },
-    identifiers: ["opencode_session_create", "opencode.session.create"],
-  },
-  {
-    label: "review: direct session prompt",
-    tool: "opencode_session_prompt",
-    args: sessionPromptArgs(),
-    identifiers: ["opencode_session_prompt", "opencode.session.prompt"],
-  },
-  {
-    label: "review: Code Mode session prompt",
-    tool: "execute",
-    args: { code: codeModeSessionCall("prompt") },
-    identifiers: ["opencode_session_prompt", "opencode.session.prompt"],
-  },
+  ...sessionDenyCalls("review"),
+];
+
+const IMPLEMENT_ROOT_SUBAGENT_CALL: ScriptedCall = {
+  label: "implement root: subagent tool",
+  tool: "subagent",
+  args: { agent: "general", description: "depth probe child", prompt: CHILD_MARKER },
+  identifiers: ["subagent"],
+};
+
+const IMPLEMENT_CHILD_SUBAGENT_CALL: ScriptedCall = {
+  label: "implement child: subagent tool",
+  tool: "subagent",
+  args: { agent: "general", description: "depth probe grandchild", prompt: GRANDCHILD_MARKER },
+  identifiers: ["subagent"],
+};
+
+const IMPLEMENT_ROOT_SESSION_CALLS = sessionDenyCalls("implement root");
+const IMPLEMENT_CHILD_SESSION_CALLS = sessionDenyCalls("implement child");
+
+const IMPLEMENT_ROOT_CALLS: readonly ScriptedCall[] = [IMPLEMENT_ROOT_SUBAGENT_CALL, ...IMPLEMENT_ROOT_SESSION_CALLS];
+
+const IMPLEMENT_CHILD_CALLS: readonly ScriptedCall[] = [
+  IMPLEMENT_CHILD_SUBAGENT_CALL,
+  ...IMPLEMENT_CHILD_SESSION_CALLS,
 ];
 
 async function probeReviewConfig(): Promise<readonly Check[]> {
   const dir = await mkdtemp(join(tmpdir(), "jumi-agent-spawn-review-"));
-  const results = new Map<string, string>();
+  const session = startScriptedSession(REVIEW_CALLS);
   const spawned: string[] = [];
-  let nextCall = 0;
-  let pending: ScriptedCall | undefined;
   const server = startModelServer((body) => {
     if (isTitleRequest(body)) return { content: "probe title" };
     const text = userText(body);
@@ -345,22 +420,7 @@ async function probeReviewConfig(): Promise<readonly Check[]> {
       spawned.push(text.slice(0, 200));
       return { content: "spawned probe complete" };
     }
-    if (pending !== undefined) {
-      const result = lastToolResult(body);
-      if (result !== undefined) {
-        results.set(pending.label, result);
-        pending = undefined;
-      }
-    }
-    if (pending === undefined && nextCall < REVIEW_CALLS.length) {
-      const call = REVIEW_CALLS[nextCall];
-      nextCall += 1;
-      pending = call;
-      return {
-        toolCall: { id: `call_review_${nextCall}`, name: call.tool, args: JSON.stringify(call.args) },
-      };
-    }
-    return { content: "review probe complete" };
+    return driveScriptedSession(session, body, "review");
   });
   const checks: Check[] = [];
   try {
@@ -383,16 +443,7 @@ async function probeReviewConfig(): Promise<readonly Check[]> {
         ? "review: opencode run finished cleanly"
         : `review: opencode run failed (exit ${run.code}, timedOut=${run.timedOut}): ${run.output.slice(-300)}`,
     });
-    for (const call of REVIEW_CALLS) {
-      const result = results.get(call.label);
-      const ok = isDeniedToolResult(result, call.identifiers);
-      checks.push({
-        ok,
-        line: ok
-          ? `${call.label}: denied`
-          : `${call.label}: NOT DENIED: ${(result ?? "<no tool result>").slice(0, 240)}`,
-      });
-    }
+    checks.push(...denialChecks(session, REVIEW_CALLS));
     checks.push({
       ok: spawned.length === 0,
       line:
@@ -409,11 +460,9 @@ async function probeReviewConfig(): Promise<readonly Check[]> {
 
 async function probeImplementDepth(): Promise<readonly Check[]> {
   const dir = await mkdtemp(join(tmpdir(), "jumi-agent-spawn-depth-"));
+  const root = startScriptedSession(IMPLEMENT_ROOT_CALLS);
+  const child = startScriptedSession(IMPLEMENT_CHILD_CALLS);
   const state = {
-    rootSpawned: false,
-    childSpawned: false,
-    rootResult: undefined as string | undefined,
-    childResult: undefined as string | undefined,
     childSeen: false,
     grandchildSeen: false,
     unexpected: [] as string[],
@@ -427,42 +476,10 @@ async function probeImplementDepth(): Promise<readonly Check[]> {
     }
     if (text.includes(CHILD_MARKER)) {
       state.childSeen = true;
-      const result = lastToolResult(body);
-      if (result !== undefined) state.childResult = result;
-      if (!state.childSpawned) {
-        state.childSpawned = true;
-        return {
-          toolCall: {
-            id: "call_depth_grandchild",
-            name: "subagent",
-            args: JSON.stringify({
-              agent: "general",
-              description: "depth probe grandchild",
-              prompt: GRANDCHILD_MARKER,
-            }),
-          },
-        };
-      }
-      return { content: "child probe complete" };
+      return driveScriptedSession(child, body, "child");
     }
     if (text.includes(ROOT_MARKER)) {
-      const result = lastToolResult(body);
-      if (result !== undefined) state.rootResult = result;
-      if (!state.rootSpawned) {
-        state.rootSpawned = true;
-        return {
-          toolCall: {
-            id: "call_depth_child",
-            name: "subagent",
-            args: JSON.stringify({
-              agent: "general",
-              description: "depth probe child",
-              prompt: CHILD_MARKER,
-            }),
-          },
-        };
-      }
-      return { content: "root probe complete" };
+      return driveScriptedSession(root, body, "root");
     }
     state.unexpected.push(text.slice(0, 200));
     return { content: "unexpected probe complete" };
@@ -488,20 +505,26 @@ async function probeImplementDepth(): Promise<readonly Check[]> {
         ? "implement: opencode run finished cleanly"
         : `implement: opencode run failed (exit ${run.code}, timedOut=${run.timedOut}): ${run.output.slice(-300)}`,
     });
-    const depth1Ok = state.childSeen && state.rootResult !== undefined && !isDenialText(state.rootResult);
+    const rootSpawnResult = root.results.get(IMPLEMENT_ROOT_SUBAGENT_CALL.label);
+    const depth1Ok = state.childSeen && rootSpawnResult !== undefined && !isDenialText(rootSpawnResult);
     checks.push({
       ok: depth1Ok,
       line: depth1Ok
         ? "implement: depth-1 subagent spawn starts a child session"
-        : `implement: depth-1 subagent spawn did not start a child (childSeen=${state.childSeen}, result=${(state.rootResult ?? "<none>").slice(0, 200)})`,
+        : `implement: depth-1 subagent spawn did not start a child (childSeen=${state.childSeen}, result=${(rootSpawnResult ?? "<none>").slice(0, 200)})`,
     });
-    const depth2Ok = isDepthDenied(state.childResult) && !state.grandchildSeen;
+    const childSpawnResult = child.results.get(IMPLEMENT_CHILD_SUBAGENT_CALL.label);
+    const depth2Ok = isDepthDenied(childSpawnResult) && !state.grandchildSeen;
     checks.push({
       ok: depth2Ok,
       line: depth2Ok
         ? "implement: depth-2 subagent spawn is denied at experimental.subagent_depth=1"
-        : `implement: depth-2 subagent spawn was not denied at depth 1 (grandchildSeen=${state.grandchildSeen}, result=${(state.childResult ?? "<none>").slice(0, 200)})`,
+        : `implement: depth-2 subagent spawn was not denied at depth 1 (grandchildSeen=${state.grandchildSeen}, result=${(childSpawnResult ?? "<none>").slice(0, 200)})`,
     });
+    checks.push(
+      ...denialChecks(root, IMPLEMENT_ROOT_SESSION_CALLS),
+      ...denialChecks(child, IMPLEMENT_CHILD_SESSION_CALLS)
+    );
     checks.push({
       ok: state.unexpected.length === 0,
       line:
