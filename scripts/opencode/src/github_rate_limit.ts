@@ -224,7 +224,13 @@ export function isGithubRateLimitError(err: unknown): boolean {
 export function githubRateLimitResetAtMs(err: unknown): number | undefined {
   const shaped = err as RateLimitErrorShape;
   const reset = shaped.githubRateLimit?.resetAtMs;
-  return typeof reset === "number" && Number.isFinite(reset) ? reset : undefined;
+  if (typeof reset === "number" && Number.isFinite(reset)) return reset;
+  // A pre-classified wait error carries the reset it already decided on, so
+  // a visibility wait continuing past it keeps the stated retry/reset wait.
+  const direct = (err as { resetAtMs?: unknown } | null)?.resetAtMs;
+  return err instanceof GithubRateLimitWaitError && typeof direct === "number" && Number.isFinite(direct)
+    ? direct
+    : undefined;
 }
 
 /** Retry-after delay (ms) attached to this rate-limit error, if present. */
@@ -291,6 +297,12 @@ export type GithubRateLimitDecision =
     }
   | { action: "exhaust"; reason: string };
 
+export interface GithubRateLimitRetryState {
+  count: number;
+  firstHitAt: number;
+  resetAtMs?: number | undefined;
+}
+
 export function decideGithubRateLimitRetry(
   prevError: string | null | undefined,
   nowMs: number,
@@ -298,7 +310,29 @@ export function decideGithubRateLimitRetry(
   resetAtMs?: number,
   random: () => number = Math.random
 ): GithubRateLimitDecision {
-  const prev = parseGithubRateLimitMarker(prevError);
+  const parsed = parseGithubRateLimitMarker(prevError);
+  return decideGithubRateLimitRetryFromState(
+    parsed
+      ? {
+          count: parsed.count,
+          firstHitAt: parsed.firstHitAt,
+          ...(parsed.resetAtMs !== undefined ? { resetAtMs: parsed.resetAtMs } : {}),
+        }
+      : undefined,
+    nowMs,
+    waitMs,
+    resetAtMs,
+    random
+  );
+}
+
+export function decideGithubRateLimitRetryFromState(
+  prev: GithubRateLimitRetryState | undefined,
+  nowMs: number,
+  waitMs?: number,
+  resetAtMs?: number,
+  random: () => number = Math.random
+): GithubRateLimitDecision {
   const count = (prev?.count ?? 0) + 1;
   // The attempt cap always bounds stated-reset waits too, so a job that
   // keeps hitting the limit still gives up eventually with the rate-limit
