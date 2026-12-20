@@ -248,12 +248,12 @@ describePg("pi first-pr publication against real postgres", () => {
     expect(row?.record?.verifiedSha).toBe(sha);
     const claimed = { ...pushedRecord(sha), phase: "create-claimed" as const, updatedAt: Date.now() + 1 };
     const results = await Promise.all([
-      reopened.transition(KEY, ["pushed"], claimed),
-      reopened.transition(KEY, ["pushed"], claimed),
+      reopened.transition(KEY, { expected: ["pushed"], record: claimed }),
+      reopened.transition(KEY, { expected: ["pushed"], record: claimed }),
     ]);
     expect(results.filter(Boolean)).toHaveLength(1);
     // A stale expected phase can never advance again.
-    expect(await reopened.transition(KEY, ["pushed"], claimed)).toBe(false);
+    expect(await reopened.transition(KEY, { expected: ["pushed"], record: claimed })).toBe(false);
     const after = await reopened.get(KEY);
     expect(after?.record?.phase).toBe("create-claimed");
     // The same-phase scheduling claim is single-winner too: the second
@@ -265,11 +265,11 @@ describePg("pi first-pr publication against real postgres", () => {
       prUrl: "https://github.com/kirmanak/demo/pull/21",
       updatedAt: Date.now() + 2,
     };
-    expect(await reopened.transition(KEY, ["create-claimed"], created)).toBe(true);
+    expect(await reopened.transition(KEY, { expected: ["create-claimed"], record: created })).toBe(true);
     const schedulingClaimed = { ...created, schedulingAttempted: true, updatedAt: Date.now() + 3 };
     const claimResults = await Promise.all([
-      reopened.transition(KEY, ["created"], schedulingClaimed),
-      reopened.transition(KEY, ["created"], schedulingClaimed),
+      reopened.transition(KEY, { expected: ["created"], record: schedulingClaimed }),
+      reopened.transition(KEY, { expected: ["created"], record: schedulingClaimed }),
     ]);
     expect(claimResults.filter(Boolean)).toHaveLength(1);
     expect((await reopened.get(KEY))?.record?.schedulingAttempted).toBe(true);
@@ -279,10 +279,11 @@ describePg("pi first-pr publication against real postgres", () => {
     expect(await reopened.create(KEY, { ...pushedRecord(sha, 1), jobId: 5555 })).toBe(false);
     // Transfer/adopt is a CAS on expected owner, generation and phase within
     // the original generation; every mismatched guard refuses.
-    expect(await reopened.adopt(KEY, 9999, "created", 5555, 0, Date.now() + 4)).toBe(false);
-    expect(await reopened.adopt(KEY, 4242, "pushed", 5555, 0, Date.now() + 4)).toBe(false);
-    expect(await reopened.adopt(KEY, 4242, "created", 5555, 1, Date.now() + 4)).toBe(false);
-    expect(await reopened.adopt(KEY, 4242, "created", 5555, 0, Date.now() + 5)).toBe(true);
+    const adopt = { expectedJobId: 4242, expectedGeneration: 0, expectedPhase: "created" as const, jobId: 5555 };
+    expect(await reopened.adopt(KEY, { ...adopt, expectedJobId: 9999, updatedAt: Date.now() + 4 })).toBe(false);
+    expect(await reopened.adopt(KEY, { ...adopt, expectedPhase: "pushed", updatedAt: Date.now() + 4 })).toBe(false);
+    expect(await reopened.adopt(KEY, { ...adopt, expectedGeneration: 1, updatedAt: Date.now() + 4 })).toBe(false);
+    expect(await reopened.adopt(KEY, { ...adopt, updatedAt: Date.now() + 5 })).toBe(true);
     const adopted = await reopened.get(KEY);
     expect(adopted?.record?.generation).toBe(0);
     expect(adopted?.record?.jobId).toBe(5555);
@@ -294,11 +295,16 @@ describePg("pi first-pr publication against real postgres", () => {
     expect(adopted?.record?.schedulingAttempted).toBe(true);
     // Stale owner/generation mutations cannot write; a created phase is
     // never demoted to stopped and no stale same-phase mutation lands.
-    expect(await reopened.adopt(KEY, 4242, "created", 6666, 0, Date.now() + 6)).toBe(false);
-    expect(await reopened.transition(KEY, ["created"], { ...adopted!.record!, phase: "stopped" })).toBe(false);
-    expect(await reopened.transition(KEY, ["created"], { ...adopted!.record!, schedulingAttempted: false })).toBe(
-      false
-    );
+    expect(await reopened.adopt(KEY, { ...adopt, jobId: 6666, updatedAt: Date.now() + 6 })).toBe(false);
+    expect(
+      await reopened.transition(KEY, { expected: ["created"], record: { ...adopted!.record!, phase: "stopped" } })
+    ).toBe(false);
+    expect(
+      await reopened.transition(KEY, {
+        expected: ["created"],
+        record: { ...adopted!.record!, schedulingAttempted: false },
+      })
+    ).toBe(false);
     expect(await reopened.create(KEY, { ...pushedRecord(sha, 2), jobId: 6666 })).toBe(false);
     // Even a stopped row stays preserved as evidence: create never replaces it.
     const stopped = {
@@ -308,7 +314,7 @@ describePg("pi first-pr publication against real postgres", () => {
       stopReason: "manual reconciliation",
       updatedAt: Date.now() + 7,
     };
-    expect(await reopened.transition(KEY, ["created"], stopped)).toBe(false);
+    expect(await reopened.transition(KEY, { expected: ["created"], record: stopped })).toBe(false);
     expect(await reopened.create(KEY, pushedRecord(sha, 0))).toBe(false);
     expect((await reopened.get(KEY))?.record?.phase).toBe("created");
   }, 30000);
@@ -319,8 +325,20 @@ describePg("pi first-pr publication against real postgres", () => {
     const store = new PgPiFirstPrPublicationStore(sql);
     expect(await store.create(KEY, pushedRecord(sha))).toBe(true);
     const results = await Promise.all([
-      store.transfer(KEY, 4242, 0, "pushed", 5555, Date.now() + 1),
-      store.transfer(KEY, 4242, 0, "pushed", 6666, Date.now() + 1),
+      store.transfer(KEY, {
+        expectedJobId: 4242,
+        expectedGeneration: 0,
+        expectedPhase: "pushed",
+        jobId: 5555,
+        updatedAt: Date.now() + 1,
+      }),
+      store.transfer(KEY, {
+        expectedJobId: 4242,
+        expectedGeneration: 0,
+        expectedPhase: "pushed",
+        jobId: 6666,
+        updatedAt: Date.now() + 1,
+      }),
     ]);
     expect(results.filter(Boolean)).toHaveLength(1);
     const row = await store.get(KEY);
@@ -331,20 +349,37 @@ describePg("pi first-pr publication against real postgres", () => {
     expect(row?.record?.verifiedSha).toBe(sha);
     // The losing job's stale expected owner/generation can never transfer,
     // a newer generation cannot adopt, and no create replaces the row.
-    expect(await store.transfer(KEY, 4242, 0, "pushed", 7777, Date.now() + 2)).toBe(false);
-    expect(await store.transfer(KEY, winner, 1, "pushed", 7777, Date.now() + 2)).toBe(false);
+    expect(
+      await store.transfer(KEY, {
+        expectedJobId: 4242,
+        expectedGeneration: 0,
+        expectedPhase: "pushed",
+        jobId: 7777,
+        updatedAt: Date.now() + 2,
+      })
+    ).toBe(false);
+    expect(
+      await store.transfer(KEY, {
+        expectedJobId: winner,
+        expectedGeneration: 1,
+        expectedPhase: "pushed",
+        jobId: 7777,
+        updatedAt: Date.now() + 2,
+      })
+    ).toBe(false);
     expect(await store.create(KEY, { ...pushedRecord(sha, 2), jobId: 7777 })).toBe(false);
   }, 30000);
 
-  // One parameterized acceptance scenario, interrupted two ways after the
-  // push lands on the bare remote: the convention GET is rate-limited, or
-  // the worker is lost immediately after push (the first recovery-stage
-  // issue read fails before the convention GET). Both must resume from
-  // the durable PostgreSQL record after restart/reclaim/checkout removal
-  // with one model run, one push and one linked PR on the original SHA.
+  // One parameterized acceptance scenario, interrupted two ways: the
+  // pre-push convention GET is rate-limited (wait before any model or push),
+  // or the worker is lost immediately after push (the first recovery-stage
+  // issue read fails). Both must resume after restart/reclaim and race wakes
+  // with one model run, one push and one linked PR on the original SHA; the
+  // post-push scenario also proves publication from the durable record with
+  // its checkout removed and no second model run.
   for (const scenario of [
     {
-      name: "rate-limited convention GET after push: real worker tick resumed by router reclaim after restart and checkout removal creates one PR with no second model run",
+      name: "rate-limited convention GET before push: real worker tick waits then restart and race wakes create one PR with one implementation and one push",
       interruptImmediatelyAfterPush: false,
     },
     {
@@ -496,20 +531,18 @@ describePg("pi first-pr publication against real postgres", () => {
             pulls.push(pr);
             return pr as never;
           },
-          listIssueDependencies: async () => [] as never,
+          listIssueDependencies: async () => {
+            if (!scenario.interruptImmediatelyAfterPush && !conventionConsumed) {
+              conventionConsumed = true;
+              conventionRateLimited = true;
+            }
+            return [] as never;
+          },
           listOpenPulls: async () => [] as never,
         });
         const anyApi = base as unknown as Record<string, unknown>;
         anyApi["getBranchHeadSha"] = async (_o: string, _r: string, branch: string) => {
           const sha = bareSha(branch);
-          // Arm the convention rate limit once the pushed branch is readable:
-          // the push has landed locally, the next settings GET is limited.
-          // The immediately-after-push scenario never arms it: publication is
-          // interrupted at the recovery issue read, before the convention GET.
-          if (!scenario.interruptImmediatelyAfterPush && sha && branch === BRANCH && !conventionConsumed) {
-            conventionConsumed = true;
-            conventionRateLimited = true;
-          }
           if (!sha) throw new Error(`GitHub API GET /repos/kirmanak/demo/branches/${branch} → 404: Not Found`);
           return sha;
         };
@@ -586,28 +619,38 @@ describePg("pi first-pr publication against real postgres", () => {
 
         const storeA = new PgReviewJobStore(sql);
         await storeA.enqueueIssue(makeIssueJob());
+        const jobRow = (await sql.unsafe("SELECT id FROM review_jobs")) as Array<{ id: unknown }>;
+        const jobId = Number(jobRow[0]!.id);
         await processWorkerTick(storeA, config, base as unknown as never, "worker-a", extras, () => undefined);
-        const pushedSha = bareSha(BRANCH);
-        expect(pushedSha).toBeTruthy();
-        expect(createCalls).toHaveLength(0);
-        expect(modelCalls).toBe(1);
-        const recordA = await storeA.firstPrPublications.get(KEY);
-        expect(recordA?.record?.phase).toBe("pushed");
-        expect(recordA?.record?.verifiedSha).toBe(pushedSha);
-        // The interruption landed after the push: the convention GET was
-        // rate-limited, or the first recovery issue read failed before it.
-        // Either way no create was attempted and the durable record is the
-        // only evidence.
-        expect(conventionRateLimited).toBe(!scenario.interruptImmediatelyAfterPush);
-        expect(getIssueFailuresAfterPush).toBe(0);
-        expect(checkoutCalls).toBe(1);
-
-        // Remove the checkout entirely: the retry must publish from the
-        // durable record alone, without cloning or running the model again.
         const checkoutDir = join(work, "jumi-pi-kirmanak-demo-12");
-        expect(existsSync(checkoutDir)).toBe(true);
-        await rm(checkoutDir, { recursive: true, force: true });
-        expect(existsSync(checkoutDir)).toBe(false);
+        const firstSha = bareSha(BRANCH);
+        if (scenario.interruptImmediatelyAfterPush) {
+          expect(firstSha).toBeTruthy();
+          expect(createCalls).toHaveLength(0);
+          expect(modelCalls).toBe(1);
+          const recordA = await storeA.firstPrPublications.get(KEY);
+          expect(recordA?.record?.phase).toBe("pushed");
+          expect(recordA?.record?.verifiedSha).toBe(firstSha);
+          expect(conventionRateLimited).toBe(false);
+          expect(getIssueFailuresAfterPush).toBe(0);
+          expect(checkoutCalls).toBe(1);
+          // Remove the checkout entirely: the retry must publish from the
+          // durable record alone, without cloning or running the model again.
+          expect(existsSync(checkoutDir)).toBe(true);
+          await rm(checkoutDir, { recursive: true, force: true });
+          expect(existsSync(checkoutDir)).toBe(false);
+        } else {
+          expect(firstSha).toBeUndefined();
+          expect(createCalls).toHaveLength(0);
+          expect(modelCalls).toBe(0);
+          expect(checkoutCalls).toBe(0);
+          expect(existsSync(checkoutDir)).toBe(false);
+          expect(await storeA.firstPrPublications.get(KEY)).toBeUndefined();
+          expect(conventionRateLimited).toBe(true);
+          const waiting = await storeA.get(jobId);
+          expect(waiting?.state).toBe("queued");
+          expect(waiting?.error ?? "").toContain("github-rate-limit-wait");
+        }
         conventionRateLimited = false;
         getIssueFailuresAfterPush = 0;
         fakeNow += 120_000;
@@ -618,10 +661,10 @@ describePg("pi first-pr publication against real postgres", () => {
         const storeB = new PgReviewJobStore(sql);
         await sql.unsafe(
           "UPDATE review_jobs SET state = 'leased', leased_by = 'dead-pod', leased_until = $2::timestamptz WHERE id = $1",
-          [recordA!.record!.jobId, new Date(fakeNow - 1_000).toISOString()]
+          [jobId, new Date(fakeNow - 1_000).toISOString()]
         );
         const reclaimed = await storeB.reclaimExpired(10, new Date(fakeNow), 60_000, ["implement"]);
-        expect(reclaimed.requeued.map((row) => row.id)).toContain(recordA!.record!.jobId);
+        expect(reclaimed.requeued.map((row) => row.id)).toContain(jobId);
         await storeB.enqueueIssue(makeIssueJob({ delivery: "delivery-duplicate" }));
         // Duplicate wakes race the lease: exactly one tick wins the row and
         // publishes; the loser leases nothing.
@@ -630,17 +673,19 @@ describePg("pi first-pr publication against real postgres", () => {
           processWorkerTick(storeB, config, base as unknown as never, "worker-b2", extras, () => undefined),
         ]);
 
-        const row = await storeB.get(recordA!.record!.jobId);
+        const row = await storeB.get(jobId);
         expect(row?.state).toBe("succeeded");
         expect(modelCalls).toBe(1);
         expect(checkoutCalls).toBe(1);
-        expect(existsSync(checkoutDir)).toBe(false);
+        expect(existsSync(checkoutDir)).toBe(!scenario.interruptImmediatelyAfterPush);
         expect(createCalls).toHaveLength(1);
         expect(createCalls[0]?.head).toBe(BRANCH);
         expect(createCalls[0]?.base).toBe("main");
         expect(createCalls[0]?.body).toContain("Fixes #12");
         expect(scheduleCalls).toEqual([21]);
-        expect(bareSha(BRANCH)).toBe(pushedSha);
+        const pushedSha = bareSha(BRANCH);
+        expect(pushedSha).toBeTruthy();
+        if (scenario.interruptImmediatelyAfterPush) expect(pushedSha).toBe(firstSha);
         const finalRecord = await storeB.firstPrPublications.get(KEY);
         expect(finalRecord?.record?.phase).toBe("created");
         expect(finalRecord?.record?.verifiedSha).toBe(pushedSha);

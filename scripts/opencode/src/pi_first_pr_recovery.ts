@@ -108,6 +108,68 @@ export function piFirstPrTaskFingerprint(task: {
   return createHash("sha256").update(payload).digest("hex");
 }
 
+/**
+ * Resolve the repository closing keyword for binding into a first-PR record
+ * before pushing. Unreadable settings throw instead of silently binding a
+ * default, and recognized GitHub limits rethrow so the caller's existing
+ * wait/retry decision preserves reset, Retry-After, attempt and budget.
+ */
+async function resolvePiFirstPrClosingKeyword(
+  ctx: Pick<PiFirstPrContext, "api" | "owner" | "repo">,
+  base: string
+): Promise<string> {
+  const snapshot = await loadSettingsSnapshot(ctx.api, ctx.owner, ctx.repo, base, {
+    rethrowRateLimit: true,
+  });
+  if (snapshot.state === "threw") throw snapshot.error;
+  if (snapshot.state === "no-branch") throw new Error("closing-policy read is unavailable");
+  return conventionsFromLoad(snapshot.load).closingKeyword;
+}
+
+/**
+ * Pre-model closing-policy resolution for a first-PR implement job: a failed
+ * read aborts before checkout/model as a bounded retry (rate limits propagate
+ * to the tick's existing wait), so a retry never reruns an implementation
+ * that already landed. Non-applicable jobs return undefined.
+ */
+export async function resolvePiFirstPrClosingKeywordBeforeModel(args: {
+  api: IssueApi;
+  owner: string;
+  repo: string;
+  defaultBranch?: string;
+  seams?: { skipPush?: boolean };
+  applicable: boolean;
+}): Promise<string | undefined> {
+  if (!args.applicable || args.seams?.skipPush === true) return undefined;
+  if (typeof (args.api as { getRepoFile?: unknown }).getRepoFile !== "function") return undefined;
+  let base = args.defaultBranch?.trim() || undefined;
+  if (!base) {
+    try {
+      const info = await args.api.getRepo(args.owner, args.repo);
+      base =
+        typeof info?.default_branch === "string" && info.default_branch.trim() ? info.default_branch.trim() : undefined;
+    } catch (err) {
+      if (isGithubRateLimitError(err) || isGithubRateLimitWaitError(err)) throw err;
+      throw new EngineFailedError(
+        `pi first-pr base branch cannot be resolved for ${args.owner}/${args.repo}: ${errorMessage(err)}`,
+        true
+      );
+    }
+  }
+  if (!base) {
+    throw new EngineFailedError(`pi first-pr base branch cannot be resolved for ${args.owner}/${args.repo}`, true);
+  }
+  try {
+    return await resolvePiFirstPrClosingKeyword(args, base);
+  } catch (err) {
+    if (isGithubRateLimitError(err) || isGithubRateLimitWaitError(err)) throw err;
+    throw new EngineFailedError(
+      `pi first-pr closing policy unreadable for ${args.owner}/${args.repo}@${base}: ${errorMessage(err)}`,
+      true
+    );
+  }
+}
+
 function keyOf(ctx: PiFirstPrContext): PiFirstPrKey {
   return { forge: "github", owner: ctx.owner, repo: ctx.repo, issueNumber: ctx.issueNumber };
 }
@@ -171,11 +233,7 @@ async function tryTransition(
     throw infraError(ctx, row.record ?? next, "durable mutation owner or generation does not match the read row");
   }
   try {
-    return await ctx.firstPrPublications!.transition(keyOf(ctx), expected, next, {
-      jobId: row.jobId,
-      generation: next.generation,
-      phase: expected,
-    });
+    return await ctx.firstPrPublications!.transition(keyOf(ctx), { expected, record: next });
   } catch (err) {
     const fresh = await rereadRow(ctx, row.record!);
     const landed = fresh?.record;
@@ -238,10 +296,10 @@ async function tryClearPhases(
     });
     try {
       if (
-        await ctx.firstPrPublications!.clear(keyOf(ctx), expected, {
-          jobId: fallback.jobId,
-          generation: fallback.generation,
-          phase: expected,
+        await ctx.firstPrPublications!.clear(keyOf(ctx), {
+          expected,
+          expectedJobId: fallback.jobId,
+          expectedGeneration: fallback.generation,
         })
       ) {
         return undefined;
@@ -665,10 +723,9 @@ async function settleCreatedBody(ctx: PiFirstPrContext, row: PiFirstPrRow): Prom
     let wonScheduling = false;
     let claimError: unknown;
     try {
-      wonScheduling = await ctx.firstPrPublications!.transition(keyOf(ctx), ["created"], attempted, {
-        jobId: row.jobId,
-        generation: record.generation,
-        phase: ["created"],
+      wonScheduling = await ctx.firstPrPublications!.transition(keyOf(ctx), {
+        expected: ["created"],
+        record: attempted,
       });
     } catch (err) {
       claimError = err;
@@ -1254,23 +1311,52 @@ export async function resumePiFirstPrPublication(ctx: PiFirstPrContext): Promise
     if (head.sha !== record.verifiedSha) {
       return stop(ctx, row, `branch head is ${head.sha}, not the verified sha; the uncertain push cannot be proved`);
     }
-    // The branch read awaited the forge: revalidate before recording the
-    // confirmed push durably.
-    await requireLease(ctx, row);
-    const pushedRecord: PiFirstPrRecord = { ...record, phase: "pushed", updatedAt: ctx.nowMs() };
-    const ok = await tryTransition(ctx, row, [record.phase], pushedRecord);
+    // A `prepared` row was stored before the `push-attempted` CAS; step
+    // through that phase before confirming the pushed head so the store's
+    // phase guards accept the transition exactly as the first attempt does.
+    let currentRow = row;
+    let currentRecord = record;
+    if (currentRecord.phase === "prepared") {
+      await requireLease(ctx, currentRow);
+      const attemptedRecord: PiFirstPrRecord = { ...currentRecord, phase: "push-attempted", updatedAt: ctx.nowMs() };
+      const stepped = await tryTransition(ctx, currentRow, ["prepared"], attemptedRecord);
+      if (!stepped) {
+        const fresh = await rereadRow(ctx, currentRecord);
+        if (!fresh?.record) {
+          throw infraError(ctx, currentRecord, "push-attempted transition lost a race; reread shows no record");
+        }
+        if (fresh.record.phase === "pushed") return publishPushed(ctx, fresh);
+        if (fresh.record.phase !== "push-attempted") {
+          throw infraError(
+            ctx,
+            currentRecord,
+            `push-attempted transition lost a race; reread shows phase=${fresh.record.phase}`
+          );
+        }
+        currentRow = fresh;
+        currentRecord = fresh.record;
+      } else {
+        currentRow = { ...currentRow, record: attemptedRecord, updatedAt: attemptedRecord.updatedAt };
+        currentRecord = attemptedRecord;
+      }
+    }
+    // The branch read and phase transition awaited the ledger: revalidate
+    // before recording the confirmed push durably.
+    await requireLease(ctx, currentRow);
+    const pushedRecord: PiFirstPrRecord = { ...currentRecord, phase: "pushed", updatedAt: ctx.nowMs() };
+    const ok = await tryTransition(ctx, currentRow, [currentRecord.phase], pushedRecord);
     if (!ok) {
-      const fresh = await rereadRow(ctx, record);
+      const fresh = await rereadRow(ctx, currentRecord);
       if (fresh?.record?.phase !== "pushed") {
         throw infraError(
           ctx,
-          record,
+          currentRecord,
           `push confirmation lost a race; reread shows phase=${fresh?.record?.phase ?? "absent"}`
         );
       }
       return publishPushed(ctx, fresh);
     }
-    return publishPushed(ctx, { ...row, record: pushedRecord });
+    return publishPushed(ctx, { ...currentRow, record: pushedRecord });
   }
   if (record.phase === "pushed") return publishPushed(ctx, row);
   if (record.phase === "create-claimed") {
@@ -1291,14 +1377,13 @@ async function transferRecordOwnership(
   let moved = false;
   let transferError: unknown;
   try {
-    moved = await ctx.firstPrPublications!.transfer(
-      keyOf(ctx),
-      record.jobId,
-      record.generation,
-      record.phase,
-      targetJobId,
-      updatedAt
-    );
+    moved = await ctx.firstPrPublications!.transfer(keyOf(ctx), {
+      expectedJobId: record.jobId,
+      expectedGeneration: record.generation,
+      expectedPhase: record.phase,
+      jobId: targetJobId,
+      updatedAt,
+    });
   } catch (err) {
     transferError = err;
   }
@@ -1360,6 +1445,8 @@ export interface PiFirstPrAfterCommitArgs extends PiFirstPrContext {
   stamp: PiAttemptStamp;
   contributors: RunnerStamp[];
   publisher?: RunnerStamp | null;
+  /** Parent-resolved closing keyword; absent resolves from settings before the push. */
+  closingKeyword?: string;
 }
 
 /**
@@ -1390,6 +1477,7 @@ export async function publishPiFirstPrAfterCommit(args: PiFirstPrAfterCommitArgs
       throw new EngineFailedError(`pi first-pr base branch cannot be resolved for ${ctx.owner}/${ctx.repo}`, true);
   }
   const secrets = secretsOf(ctx);
+  let closingKeyword: string | undefined = args.closingKeyword?.trim() || undefined;
   const buildRecord = (phase: PiFirstPrPhase, extra?: Partial<PiFirstPrRecord>): PiFirstPrRecord => ({
     version: 1,
     phase,
@@ -1416,6 +1504,7 @@ export async function publishPiFirstPrAfterCommit(args: PiFirstPrAfterCommitArgs
         )
       : null,
     ...(args.verifyNote ? { verifyNote: redactGitSecrets(args.verifyNote, secrets) } : {}),
+    ...(closingKeyword !== undefined ? { closingKeyword } : {}),
     pickupLabel: ctx.pickupLabel?.trim() || DEFAULT_PICKUP_LABEL,
     stamp: args.stamp,
     contributors: [...args.contributors],
@@ -1488,6 +1577,42 @@ export async function publishPiFirstPrAfterCommit(args: PiFirstPrAfterCommitArgs
     }
     await ctx.savePi({ kind: "skip", reason, piAttempt: args.stamp }).catch(() => undefined);
     return { status: "skipped", reason };
+  }
+
+  // Bind the closing policy before the push: a later convention change (or
+  // unreadable settings) must not alter the created PR's closing semantics
+  // for an already-pushed result. Rate-limit waits keep the existing reset/
+  // Retry-After, attempt and budget decision; any other read failure aborts
+  // pre-push as a bounded retry without writing a record or pushing.
+  if (closingKeyword === undefined) {
+    try {
+      closingKeyword = await resolvePiFirstPrClosingKeyword(ctx, base!);
+    } catch (err) {
+      if (isGithubRateLimitWaitError(err)) throw err;
+      if (isGithubRateLimitError(err)) {
+        const now = ctx.nowMs();
+        const decision = decideGithubRateLimitRetry(
+          ctx.prevError ?? null,
+          now,
+          githubRateLimitRetryAfterMs(err, now),
+          githubRateLimitResetAtMs(err),
+          ctx.random ?? Math.random
+        );
+        if (decision.action === "requeue") throw new GithubRateLimitWaitError(decision);
+        const provisional = buildRecord("prepared");
+        const reason = detailReason(ctx, provisional, `GitHub rate-limit wait exhausted: ${causeOf(ctx, err)}`);
+        await requireLease(ctx, {
+          key,
+          jobId: provisional.jobId,
+          record: provisional,
+          corrupt: false,
+          updatedAt: provisional.updatedAt,
+        });
+        await ctx.savePi({ kind: "skip", reason, piAttempt: args.stamp });
+        return { status: "skipped", reason };
+      }
+      throw infraError(ctx, buildRecord("prepared"), `closing-policy read failed before push: ${causeOf(ctx, err)}`);
+    }
   }
 
   const prepared = buildRecord("prepared");

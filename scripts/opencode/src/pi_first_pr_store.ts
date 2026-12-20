@@ -57,7 +57,7 @@ export interface PiFirstPrRecord {
   /** Worker PR description prose, redacted at record time. */
   description: string;
   remaining: RemainingItem[] | null;
-  /** Resolved closing keyword; absent until publication resolves it once. */
+  /** Resolved closing keyword bound into the pre-push record. */
   closingKeyword?: string;
   /** Parent verification receipt line(s), when the hop produced one. */
   verifyNote?: string;
@@ -89,6 +89,25 @@ export interface PiFirstPrRow {
   updatedAt: number;
 }
 
+interface PiFirstPrTransfer {
+  expectedJobId: number;
+  expectedGeneration: number;
+  expectedPhase: PiFirstPrPhase;
+  jobId: number;
+  updatedAt: number;
+}
+
+interface PiFirstPrTransition {
+  expected: readonly PiFirstPrPhase[];
+  record: PiFirstPrRecord;
+}
+
+interface PiFirstPrClear {
+  expected: readonly PiFirstPrPhase[];
+  expectedJobId?: number;
+  expectedGeneration?: number;
+}
+
 export interface PiFirstPrPublicationStore {
   migrate(): Promise<void>;
   get(key: PiFirstPrKey): Promise<PiFirstPrRow | undefined>;
@@ -102,24 +121,19 @@ export interface PiFirstPrPublicationStore {
    * The CAS names the expected owner (job id), generation and phase, and the
    * new owner (which may not cross generations). Cancel/relabel cannot adopt.
    */
-  adopt(key: PiFirstPrKey, ...args: unknown[]): Promise<boolean>;
+  adopt(key: PiFirstPrKey, args: PiFirstPrTransfer): Promise<boolean>;
   /** Explicit alias for same-generation owner transfer. */
-  transfer(key: PiFirstPrKey, ...args: unknown[]): Promise<boolean>;
+  transfer(key: PiFirstPrKey, args: PiFirstPrTransfer): Promise<boolean>;
   /**
    * Advance only from an expected owner, generation and phase. The new record
    * must stay the same owner and generation; a stale mutation is refused.
    */
-  transition(
-    key: PiFirstPrKey,
-    expected: readonly PiFirstPrPhase[],
-    record: PiFirstPrRecord,
-    ...rest: unknown[]
-  ): Promise<boolean>;
+  transition(key: PiFirstPrKey, args: PiFirstPrTransition): Promise<boolean>;
   /**
    * Delete only a row matching the expected phase (and owner/generation when
    * supplied). Used solely for a proven pre-push failure.
    */
-  clear(key: PiFirstPrKey, expected: readonly PiFirstPrPhase[], ...rest: unknown[]): Promise<boolean>;
+  clear(key: PiFirstPrKey, args: PiFirstPrClear): Promise<boolean>;
 }
 
 const PHASES: readonly PiFirstPrPhase[] = [
@@ -149,13 +163,11 @@ function generationOf(value: unknown): number | undefined {
   return n !== undefined && n >= 0 ? n : undefined;
 }
 
-function looksLikeRecord(value: Record<string, unknown>): boolean {
-  return (
-    typeof value.phase === "string" &&
-    isPiFirstPrPhase(value.phase) &&
-    typeof value.branch === "string" &&
-    typeof value.verifiedSha === "string"
-  );
+function normalizePhases(phases: readonly PiFirstPrPhase[]): PiFirstPrPhase[] {
+  if (!Array.isArray(phases)) return [];
+  const out: PiFirstPrPhase[] = [];
+  for (const phase of phases) if (isPiFirstPrPhase(phase) && !out.includes(phase)) out.push(phase);
+  return out;
 }
 
 function allowedPhaseTransition(
@@ -177,224 +189,9 @@ function allowedPhaseTransition(
   return false;
 }
 
-interface ParsedTransition {
-  expectedPhases: PiFirstPrPhase[];
-  record: PiFirstPrRecord;
-  expectedJobId: number;
-  expectedGeneration: number;
-}
-
-function parseTransitionArgs(args: readonly unknown[]): ParsedTransition | undefined {
-  let record: PiFirstPrRecord | undefined;
-  const phases: PiFirstPrPhase[] = [];
-  let guardJobId: number | undefined;
-  let guardGeneration: number | undefined;
-  const numbers: number[] = [];
-  const addPhases = (value: unknown): void => {
-    if (Array.isArray(value)) {
-      for (const entry of value) if (isPiFirstPrPhase(entry) && !phases.includes(entry)) phases.push(entry);
-    } else if (isPiFirstPrPhase(value) && !phases.includes(value)) {
-      phases.push(value);
-    }
-  };
-  for (const arg of args) {
-    if (Array.isArray(arg)) {
-      addPhases(arg);
-      continue;
-    }
-    if (typeof arg === "string") {
-      addPhases(arg);
-      continue;
-    }
-    if (typeof arg === "number" && Number.isInteger(arg)) {
-      numbers.push(arg);
-      continue;
-    }
-    if (arg && typeof arg === "object") {
-      const obj = arg as Record<string, unknown>;
-      if (looksLikeRecord(obj)) {
-        record = obj as unknown as PiFirstPrRecord;
-        continue;
-      }
-      addPhases(obj.phases);
-      addPhases(obj.phase);
-      const owner = positiveIntegerOf(obj.jobId ?? obj.owner ?? obj.ownerJobId ?? obj.expectedJobId);
-      if (owner !== undefined) guardJobId = owner;
-      const gen = generationOf(obj.generation ?? obj.expectedGeneration);
-      if (gen !== undefined) guardGeneration = gen;
-    }
-  }
-  if (!record) return undefined;
-  if (phases.length === 0) return undefined;
-  if (guardJobId === undefined && numbers.length > 0) guardJobId = numbers[0];
-  if (guardGeneration === undefined && numbers.length > 1) guardGeneration = numbers[1];
-  const recordJobId = positiveIntegerOf(record.jobId);
-  const recordGeneration = generationOf(record.generation);
-  if (recordJobId === undefined || recordGeneration === undefined) return undefined;
-  if (!Number.isFinite(record.updatedAt) || record.updatedAt <= 0) return undefined;
-  const expectedJobId = guardJobId ?? recordJobId;
-  const expectedGeneration = guardGeneration ?? recordGeneration;
-  if (expectedJobId !== recordJobId || expectedGeneration !== recordGeneration) return undefined;
-  return { expectedPhases: phases, record, expectedJobId, expectedGeneration };
-}
-
-interface ParsedTransfer {
-  expectedJobId: number;
-  expectedGeneration: number;
-  expectedPhase: PiFirstPrPhase;
-  jobId: number;
-  generation: number;
-  updatedAt: number;
-}
-
-function parseTransferArgs(args: readonly unknown[]): ParsedTransfer | undefined {
-  const objects = args.filter(
-    (arg): arg is Record<string, unknown> => !!arg && typeof arg === "object" && !Array.isArray(arg)
-  );
-  const strings = args.filter((arg): arg is string => typeof arg === "string");
-  const numbers = args.filter((arg): arg is number => typeof arg === "number" && Number.isFinite(arg));
-  let expectedJobId: number | undefined;
-  let expectedGeneration: number | undefined;
-  let expectedPhase: PiFirstPrPhase | undefined;
-  let jobId: number | undefined;
-  let generation: number | undefined;
-  let updatedAt: number | undefined;
-  for (const obj of objects) {
-    const phaseRaw = obj.phase ?? obj.expectedPhase ?? obj.phases;
-    const phaseValue =
-      typeof phaseRaw === "string" && isPiFirstPrPhase(phaseRaw)
-        ? phaseRaw
-        : Array.isArray(phaseRaw)
-          ? phaseRaw.find(isPiFirstPrPhase)
-          : undefined;
-    const hasUpdated = typeof obj.updatedAt === "number" && Number.isFinite(obj.updatedAt);
-    const looksExpected =
-      phaseValue !== undefined || obj.expectedGeneration !== undefined || obj.expectedPhase !== undefined;
-    if ((hasUpdated || obj.newJobId !== undefined) && !looksExpected) {
-      jobId = positiveIntegerOf(obj.jobId ?? obj.owner ?? obj.newJobId) ?? jobId;
-      const nextGen = generationOf(obj.generation ?? obj.newGeneration);
-      if (nextGen !== undefined) generation = nextGen;
-      if (hasUpdated) updatedAt = obj.updatedAt as number;
-      continue;
-    }
-    if (!looksExpected && jobId === undefined && expectedJobId !== undefined) {
-      jobId = positiveIntegerOf(obj.jobId ?? obj.owner ?? obj.newJobId) ?? jobId;
-      const nextGen = generationOf(obj.generation ?? obj.newGeneration);
-      if (nextGen !== undefined) generation = nextGen;
-      if (hasUpdated) updatedAt = obj.updatedAt as number;
-      continue;
-    }
-    const owner = positiveIntegerOf(obj.jobId ?? obj.owner ?? obj.expectedJobId);
-    if (owner !== undefined && expectedJobId === undefined) expectedJobId = owner;
-    const gen = generationOf(obj.generation ?? obj.expectedGeneration);
-    if (gen !== undefined && expectedGeneration === undefined) expectedGeneration = gen;
-    if (phaseValue !== undefined && expectedPhase === undefined) expectedPhase = phaseValue;
-    if (hasUpdated && updatedAt === undefined) updatedAt = obj.updatedAt as number;
-  }
-  if (expectedPhase === undefined && strings.length > 0) {
-    const phaseString = strings.find((s) => isPiFirstPrPhase(s));
-    if (phaseString) expectedPhase = phaseString;
-  }
-  if (objects.length === 0 && args.length > 1 && typeof args[0] === "number") {
-    if (typeof args[1] === "number" && typeof args[2] === "string") {
-      // (expectedJobId, expectedGeneration, expectedPhase, jobId, [generation,] updatedAt)
-      expectedJobId = positiveIntegerOf(args[0]);
-      expectedGeneration = generationOf(args[1]);
-      if (isPiFirstPrPhase(args[2])) expectedPhase = args[2];
-      jobId = positiveIntegerOf(args[3]);
-      if (typeof args[4] === "number" && typeof args[5] === "number") {
-        generation = generationOf(args[4]);
-        updatedAt = args[5];
-      } else if (typeof args[4] === "number") {
-        updatedAt = args[4];
-        generation = expectedGeneration;
-      }
-    } else if (typeof args[1] === "string") {
-      // (expectedJobId, expectedPhase, jobId, generation, updatedAt)
-      expectedJobId = positiveIntegerOf(args[0]);
-      if (isPiFirstPrPhase(args[1])) expectedPhase = args[1];
-      jobId = positiveIntegerOf(args[2]);
-      expectedGeneration = generationOf(args[3]);
-      generation = expectedGeneration;
-      updatedAt = typeof args[4] === "number" ? args[4] : undefined;
-    }
-  } else if (objects.length > 0) {
-    if (jobId === undefined && numbers.length > 0) jobId = positiveIntegerOf(numbers[0]);
-    if (updatedAt === undefined && numbers.length > 1) updatedAt = numbers[numbers.length - 1];
-    if (expectedJobId === undefined && numbers.length > 2) expectedJobId = positiveIntegerOf(numbers[0]);
-    if (expectedGeneration === undefined && numbers.length > 3) {
-      expectedGeneration = generationOf(numbers[1]);
-    }
-    if (generation === undefined && numbers.length > 3) generation = generationOf(numbers[2]);
-  }
-  if (expectedGeneration === undefined) expectedGeneration = generation;
-  if (generation === undefined) generation = expectedGeneration;
-  if (
-    expectedJobId === undefined ||
-    expectedGeneration === undefined ||
-    expectedPhase === undefined ||
-    jobId === undefined ||
-    generation === undefined ||
-    updatedAt === undefined ||
-    !Number.isFinite(updatedAt) ||
-    updatedAt <= 0
-  ) {
-    return undefined;
-  }
-  return { expectedJobId, expectedGeneration, expectedPhase, jobId, generation, updatedAt };
-}
-
-interface ParsedClear {
-  expectedPhases: PiFirstPrPhase[];
-  expectedJobId?: number;
-  expectedGeneration?: number;
-}
-
 /** Only a proven pre-push failure may delete a record; pushes and creations are permanent evidence. */
 function clearablePhases(phases: readonly PiFirstPrPhase[]): PiFirstPrPhase[] {
   return phases.filter((phase) => phase === "prepared" || phase === "push-attempted");
-}
-
-function parseClearArgs(args: readonly unknown[]): ParsedClear | undefined {
-  const expectedPhases: PiFirstPrPhase[] = [];
-  let expectedJobId: number | undefined;
-  let expectedGeneration: number | undefined;
-  const numbers: number[] = [];
-  const addPhases = (value: unknown): void => {
-    if (Array.isArray(value)) {
-      for (const entry of value)
-        if (isPiFirstPrPhase(entry) && !expectedPhases.includes(entry)) expectedPhases.push(entry);
-    } else if (isPiFirstPrPhase(value) && !expectedPhases.includes(value)) {
-      expectedPhases.push(value);
-    }
-  };
-  for (const arg of args) {
-    if (Array.isArray(arg)) {
-      addPhases(arg);
-      continue;
-    }
-    if (typeof arg === "string") {
-      addPhases(arg);
-      continue;
-    }
-    if (typeof arg === "number" && Number.isInteger(arg)) {
-      numbers.push(arg);
-      continue;
-    }
-    if (arg && typeof arg === "object") {
-      const obj = arg as Record<string, unknown>;
-      addPhases(obj.phases);
-      addPhases(obj.phase);
-      const owner = positiveIntegerOf(obj.jobId ?? obj.owner ?? obj.ownerJobId ?? obj.expectedJobId);
-      if (owner !== undefined) expectedJobId = owner;
-      const gen = generationOf(obj.generation ?? obj.expectedGeneration);
-      if (gen !== undefined) expectedGeneration = gen;
-    }
-  }
-  if (expectedJobId === undefined && numbers.length > 0) expectedJobId = positiveIntegerOf(numbers[0]);
-  if (expectedGeneration === undefined && numbers.length > 1) expectedGeneration = generationOf(numbers[1]);
-  if (expectedPhases.length === 0) return undefined;
-  return { expectedPhases, expectedJobId, expectedGeneration };
 }
 
 function isRecordObject(value: unknown): value is Record<string, unknown> {
@@ -577,38 +374,36 @@ export class MemoryPiFirstPrPublicationStore implements PiFirstPrPublicationStor
     return true;
   }
 
-  async adopt(key: PiFirstPrKey, ...args: unknown[]): Promise<boolean> {
-    return this.transfer(key, ...args);
+  async adopt(key: PiFirstPrKey, args: PiFirstPrTransfer): Promise<boolean> {
+    return this.transfer(key, args);
   }
 
-  async transfer(key: PiFirstPrKey, ...args: unknown[]): Promise<boolean> {
-    const parsedArgs = parseTransferArgs(args);
-    if (!parsedArgs) return false;
-    const { expectedJobId, expectedGeneration, expectedPhase, jobId, generation, updatedAt } = parsedArgs;
-    if (!Number.isInteger(jobId) || jobId <= 0) return false;
-    if (!Number.isInteger(generation) || generation < 0) return false;
+  async transfer(key: PiFirstPrKey, args: PiFirstPrTransfer): Promise<boolean> {
+    const { expectedJobId, expectedGeneration, expectedPhase, jobId, updatedAt } = args;
+    if (positiveIntegerOf(expectedJobId) !== expectedJobId) return false;
+    if (generationOf(expectedGeneration) !== expectedGeneration) return false;
+    if (!isPiFirstPrPhase(expectedPhase)) return false;
+    if (positiveIntegerOf(jobId) !== jobId) return false;
     if (!Number.isFinite(updatedAt) || updatedAt <= 0) return false;
     const existing = this.rows.get(storeKey(key));
     if (!existing || existing.jobId !== expectedJobId) return false;
     const parsed = parsePiFirstPrRecord(existing.raw);
     if (!parsed || parsed.phase !== expectedPhase || parsed.phase === "stopped") return false;
     // Same original generation only; cancel/relabel cannot adopt.
-    if (parsed.generation !== expectedGeneration || generation !== parsed.generation) return false;
+    if (parsed.generation !== expectedGeneration) return false;
     if (jobId === parsed.jobId) return false;
     const adopted: PiFirstPrRecord = { ...cloneRecord(parsed), jobId, updatedAt };
     this.rows.set(storeKey(key), { jobId, raw: adopted, updatedAt });
     return true;
   }
 
-  async transition(
-    key: PiFirstPrKey,
-    expected: readonly PiFirstPrPhase[],
-    record: PiFirstPrRecord,
-    ...rest: unknown[]
-  ): Promise<boolean> {
-    const parsedArgs = parseTransitionArgs([expected, record, ...rest]);
-    if (!parsedArgs) return false;
-    const { expectedPhases, record: nextRecord, expectedJobId, expectedGeneration } = parsedArgs;
+  async transition(key: PiFirstPrKey, { expected, record: nextRecord }: PiFirstPrTransition): Promise<boolean> {
+    const expectedPhases = normalizePhases(expected);
+    if (expectedPhases.length === 0) return false;
+    const expectedJobId = positiveIntegerOf(nextRecord.jobId);
+    const expectedGeneration = generationOf(nextRecord.generation);
+    if (expectedJobId === undefined || expectedGeneration === undefined) return false;
+    if (!Number.isFinite(nextRecord.updatedAt) || nextRecord.updatedAt <= 0) return false;
     const existing = this.rows.get(storeKey(key));
     if (!existing || existing.jobId !== expectedJobId) return false;
     const parsed = parsePiFirstPrRecord(existing.raw);
@@ -623,11 +418,10 @@ export class MemoryPiFirstPrPublicationStore implements PiFirstPrPublicationStor
     return true;
   }
 
-  async clear(key: PiFirstPrKey, expected: readonly PiFirstPrPhase[], ...rest: unknown[]): Promise<boolean> {
-    const parsedArgs = parseClearArgs([expected, ...rest]);
-    if (!parsedArgs) return false;
-    const { expectedPhases, expectedJobId, expectedGeneration } = parsedArgs;
-    const clearable = clearablePhases(expectedPhases);
+  async clear(key: PiFirstPrKey, { expected, expectedJobId, expectedGeneration }: PiFirstPrClear): Promise<boolean> {
+    if (expectedJobId !== undefined && positiveIntegerOf(expectedJobId) !== expectedJobId) return false;
+    if (expectedGeneration !== undefined && generationOf(expectedGeneration) !== expectedGeneration) return false;
+    const clearable = clearablePhases(normalizePhases(expected));
     if (clearable.length === 0) return false;
     const existing = this.rows.get(storeKey(key));
     if (!existing) return false;
@@ -733,16 +527,16 @@ export class PgPiFirstPrPublicationStore implements PiFirstPrPublicationStore {
     return rows.length > 0;
   }
 
-  async adopt(key: PiFirstPrKey, ...args: unknown[]): Promise<boolean> {
-    return this.transfer(key, ...args);
+  async adopt(key: PiFirstPrKey, args: PiFirstPrTransfer): Promise<boolean> {
+    return this.transfer(key, args);
   }
 
-  async transfer(key: PiFirstPrKey, ...args: unknown[]): Promise<boolean> {
-    const parsedArgs = parseTransferArgs(args);
-    if (!parsedArgs) return false;
-    const { expectedJobId, expectedGeneration, expectedPhase, jobId, generation, updatedAt } = parsedArgs;
-    if (!Number.isInteger(jobId) || jobId <= 0) return false;
-    if (!Number.isInteger(generation) || generation < 0) return false;
+  async transfer(key: PiFirstPrKey, args: PiFirstPrTransfer): Promise<boolean> {
+    const { expectedJobId, expectedGeneration, expectedPhase, jobId, updatedAt } = args;
+    if (positiveIntegerOf(expectedJobId) !== expectedJobId) return false;
+    if (generationOf(expectedGeneration) !== expectedGeneration) return false;
+    if (!isPiFirstPrPhase(expectedPhase)) return false;
+    if (positiveIntegerOf(jobId) !== jobId) return false;
     if (!Number.isFinite(updatedAt) || updatedAt <= 0) return false;
     const rows = asRows<{ job_id: unknown }>(
       await this.sql.unsafe(
@@ -757,7 +551,6 @@ export class PgPiFirstPrPublicationStore implements PiFirstPrPublicationStore {
            AND CASE WHEN jsonb_typeof(record->'generation') = 'number'
                     THEN (record->'generation')::text::numeric = $10::numeric
                     ELSE false END
-           AND $11::numeric = $10::numeric
          RETURNING job_id`,
         [
           key.forge,
@@ -770,25 +563,19 @@ export class PgPiFirstPrPublicationStore implements PiFirstPrPublicationStore {
           expectedJobId,
           expectedPhase,
           expectedGeneration,
-          generation,
         ]
       )
     );
     return rows.length > 0;
   }
 
-  async transition(
-    key: PiFirstPrKey,
-    expected: readonly PiFirstPrPhase[],
-    record: PiFirstPrRecord,
-    ...rest: unknown[]
-  ): Promise<boolean> {
-    const parsedArgs = parseTransitionArgs([expected, record, ...rest]);
-    if (!parsedArgs) return false;
-    const { expectedPhases, record: parsedRecord, expectedJobId, expectedGeneration } = parsedArgs;
-    record = parsedRecord;
-    if (!Number.isInteger(record.jobId) || record.jobId <= 0) return false;
-    if (!Number.isInteger(record.generation) || record.generation < 0) return false;
+  async transition(key: PiFirstPrKey, { expected, record }: PiFirstPrTransition): Promise<boolean> {
+    const expectedPhases = normalizePhases(expected);
+    if (expectedPhases.length === 0) return false;
+    const expectedJobId = positiveIntegerOf(record.jobId);
+    const expectedGeneration = generationOf(record.generation);
+    if (expectedJobId === undefined || expectedGeneration === undefined) return false;
+    if (!Number.isFinite(record.updatedAt) || record.updatedAt <= 0) return false;
     const rows = asRows<{ job_id: unknown }>(
       await this.sql.unsafe(
         `UPDATE pi_first_pr_publications
@@ -833,59 +620,29 @@ export class PgPiFirstPrPublicationStore implements PiFirstPrPublicationStore {
     return rows.length > 0;
   }
 
-  async clear(key: PiFirstPrKey, expected: readonly PiFirstPrPhase[], ...rest: unknown[]): Promise<boolean> {
-    const parsedArgs = parseClearArgs([expected, ...rest]);
-    if (!parsedArgs) return false;
-    const { expectedPhases, expectedJobId, expectedGeneration } = parsedArgs;
-    const clearable = clearablePhases(expectedPhases);
+  async clear(key: PiFirstPrKey, { expected, expectedJobId, expectedGeneration }: PiFirstPrClear): Promise<boolean> {
+    if (expectedJobId !== undefined && positiveIntegerOf(expectedJobId) !== expectedJobId) return false;
+    if (expectedGeneration !== undefined && generationOf(expectedGeneration) !== expectedGeneration) return false;
+    const clearable = clearablePhases(normalizePhases(expected));
     if (clearable.length === 0) return false;
-    if (expectedJobId !== undefined && expectedGeneration !== undefined) {
-      const rows = asRows<{ job_id: unknown }>(
-        await this.sql.unsafe(
-          `DELETE FROM pi_first_pr_publications
-           WHERE forge = $1 AND owner = $2 AND repo = $3 AND issue_number = $4
-             AND record->>'phase' = ANY($5::text[])
-             AND job_id = $6
-             AND CASE WHEN jsonb_typeof(record->'generation') = 'number'
-                      THEN (record->'generation')::text::numeric = $7::numeric
-                      ELSE false END
-           RETURNING job_id`,
-          [key.forge, key.owner, key.repo, key.issueNumber, [...clearable], expectedJobId, expectedGeneration]
-        )
-      );
-      return rows.length > 0;
-    }
-    if (expectedJobId !== undefined || expectedGeneration !== undefined) {
-      // A partial guard still refuses any mismatching owner/generation.
-      const rows = asRows<{ job_id: unknown }>(
-        await this.sql.unsafe(
-          `DELETE FROM pi_first_pr_publications
-           WHERE forge = $1 AND owner = $2 AND repo = $3 AND issue_number = $4
-             AND record->>'phase' = ANY($5::text[])
-             AND ($6::bigint IS NULL OR job_id = $6)
-             AND ($7::numeric IS NULL OR (jsonb_typeof(record->'generation') = 'number'
-                  AND (record->'generation')::text::numeric = $7::numeric))
-           RETURNING job_id`,
-          [
-            key.forge,
-            key.owner,
-            key.repo,
-            key.issueNumber,
-            [...clearable],
-            expectedJobId ?? null,
-            expectedGeneration ?? null,
-          ]
-        )
-      );
-      return rows.length > 0;
-    }
     const rows = asRows<{ job_id: unknown }>(
       await this.sql.unsafe(
         `DELETE FROM pi_first_pr_publications
          WHERE forge = $1 AND owner = $2 AND repo = $3 AND issue_number = $4
            AND record->>'phase' = ANY($5::text[])
+           AND ($6::bigint IS NULL OR job_id = $6)
+           AND ($7::numeric IS NULL OR (jsonb_typeof(record->'generation') = 'number'
+                AND (record->'generation')::text::numeric = $7::numeric))
          RETURNING job_id`,
-        [key.forge, key.owner, key.repo, key.issueNumber, [...clearable]]
+        [
+          key.forge,
+          key.owner,
+          key.repo,
+          key.issueNumber,
+          [...clearable],
+          expectedJobId ?? null,
+          expectedGeneration ?? null,
+        ]
       )
     );
     return rows.length > 0;

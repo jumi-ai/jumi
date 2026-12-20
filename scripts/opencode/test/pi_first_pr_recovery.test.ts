@@ -219,7 +219,7 @@ interface FakeState {
   issueState: string;
   blockers: Array<{ owner: string; repo: string; number: number; title: string; state: string }>;
   getIssueFailuresAfterPush: number;
-  armConventionRateLimitAfterPush: boolean;
+  armConventionRateLimitBeforePush: boolean;
   conventionRateLimited: boolean;
   conventionConsumed: boolean;
   listPullsInvalidOnce: boolean;
@@ -237,7 +237,7 @@ function defaultState(overrides?: Partial<FakeState>): FakeState {
     issueState: "open",
     blockers: [],
     getIssueFailuresAfterPush: 0,
-    armConventionRateLimitAfterPush: false,
+    armConventionRateLimitBeforePush: false,
     conventionRateLimited: false,
     conventionConsumed: false,
     listPullsInvalidOnce: false,
@@ -399,8 +399,12 @@ async function withHarness<T>(state: FakeState, run: (h: Harness) => Promise<T>)
           }
           return pr as never;
         },
-        listIssueDependencies: async (_o: string, _r: string, index: number) =>
-          index === 12
+        listIssueDependencies: async (_o: string, _r: string, index: number) => {
+          if (index === 12 && state.armConventionRateLimitBeforePush && !state.conventionConsumed) {
+            state.conventionConsumed = true;
+            state.conventionRateLimited = true;
+          }
+          return index === 12
             ? (state.blockers.map((b) => ({
                 owner: b.owner,
                 repo: b.repo,
@@ -413,16 +417,13 @@ async function withHarness<T>(state: FakeState, run: (h: Harness) => Promise<T>)
                 updated_at: "2026-05-23T00:00:00Z",
                 created_at: "2026-05-23T00:00:00Z",
               })) as never)
-            : ([] as never),
+            : ([] as never);
+        },
         listOpenPulls: async () => [] as never,
       });
       const anyApi = base as unknown as Record<string, unknown>;
       anyApi["getBranchHeadSha"] = async (_o: string, _r: string, branch: string) => {
         const sha = bareSha(branch);
-        if (sha && state.armConventionRateLimitAfterPush && !state.conventionConsumed) {
-          state.conventionConsumed = true;
-          state.conventionRateLimited = true;
-        }
         if (!sha) throw new Error(`GitHub API GET /repos/kirmanak/demo/branches/${branch} → 404: Not Found`);
         return sha;
       };
@@ -595,23 +596,26 @@ async function withHarness<T>(state: FakeState, run: (h: Harness) => Promise<T>)
 const firstPrKey = { forge: "github", owner: "kirmanak", repo: "demo", issueNumber: 12 };
 
 describe("github pi first-pr resume after push", () => {
-  test("rate-limited convention GET after push: restart and duplicate wakes create exactly one linked PR", async () => {
-    const state = defaultState({ armConventionRateLimitAfterPush: true });
+  test("rate-limited convention GET before push waits without model or push, then restart and duplicate wakes create exactly one linked PR", async () => {
+    const state = defaultState({ armConventionRateLimitBeforePush: true });
     await withHarness(state, async (h) => {
       await h.tick();
-      const pushedSha = h.bareSha(BRANCH);
-      expect(pushedSha).toBeTruthy();
+      expect(h.bareSha(BRANCH)).toBeUndefined();
       expect(h.createCalls).toHaveLength(0);
-      expect(h.modelCalls()).toBe(1);
-      const record = await h.store.firstPrPublications.get(firstPrKey);
-      expect(record?.record?.phase).toBe("pushed");
-      expect(record?.record?.verifiedSha).toBe(pushedSha);
+      expect(h.modelCalls()).toBe(0);
+      expect(h.checkoutCalls()).toBe(0);
+      expect(await h.store.firstPrPublications.get(firstPrKey)).toBeUndefined();
+      const waiting = await h.row();
+      expect(waiting?.state).toBe("queued");
+      expect(waiting?.error ?? "").toContain("github-rate-limit-wait");
 
       // The rate limit clears; a duplicate wake races the retry.
       state.conventionRateLimited = false;
       await h.store.enqueueIssue(makeIssueJob({ delivery: "delivery-duplicate" }));
       h.releaseRow();
       await Promise.all([h.tick(), h.tick()]);
+      const pushedSha = h.bareSha(BRANCH);
+      expect(pushedSha).toBeTruthy();
       const row = await h.row();
       expect(row?.state).toBe("succeeded");
       expect(h.modelCalls()).toBe(1);
@@ -621,7 +625,6 @@ describe("github pi first-pr resume after push", () => {
       expect(h.createCalls[0]?.base).toBe("main");
       expect(h.createCalls[0]?.body).toContain("Fixes #12");
       expect(h.scheduleCalls).toEqual([21]);
-      expect(h.bareSha(BRANCH)).toBe(pushedSha);
       const lookup = await h.store.provenance.lookupByHead("github", "kirmanak", "demo", pushedSha!);
       expect(lookup.status).toBe("known");
       expect(lookup.contributors.length).toBeGreaterThan(0);
@@ -1390,7 +1393,7 @@ describe("pi first-pr resume unit gates", () => {
     const originalTransition = store.transition.bind(store);
     store.transition = (async (...args: Parameters<typeof originalTransition>) => {
       const result = await originalTransition(...args);
-      if (args[2].schedulingAttempted) leaseHeld = false;
+      if (args[1].record.schedulingAttempted) leaseHeld = false;
       return result;
     }) as typeof store.transition;
     await expect(
@@ -1417,10 +1420,13 @@ describe("pi first-pr resume unit gates", () => {
     await store.create(firstPrKey, original);
     // Transfer/adopt is a CAS on expected owner, generation and phase:
     // wrong owner, wrong phase and any different generation all refuse.
-    expect(await store.adopt(firstPrKey, 12345, "pushed", 111, 3, Date.now())).toBe(false);
-    expect(await store.adopt(firstPrKey, 999, "prepared", 111, 3, Date.now())).toBe(false);
-    expect(await store.adopt(firstPrKey, 999, "pushed", 111, 4, Date.now())).toBe(false);
-    expect(await store.adopt(firstPrKey, 999, "pushed", 111, 2, Date.now())).toBe(false);
+    const transfer = { expectedJobId: 999, expectedGeneration: 3, expectedPhase: "pushed" as const, jobId: 111 };
+    expect(await store.adopt(firstPrKey, { ...transfer, expectedJobId: 12345, updatedAt: Date.now() })).toBe(false);
+    expect(await store.adopt(firstPrKey, { ...transfer, expectedPhase: "prepared", updatedAt: Date.now() })).toBe(
+      false
+    );
+    expect(await store.adopt(firstPrKey, { ...transfer, expectedGeneration: 4, updatedAt: Date.now() })).toBe(false);
+    expect(await store.adopt(firstPrKey, { ...transfer, expectedGeneration: 2, updatedAt: Date.now() })).toBe(false);
     // `create` never replaces an existing row, active or stopped.
     expect(await store.create(firstPrKey, pushedRecord({ generation: 4, jobId: 222 }))).toBe(false);
     expect(await store.create(firstPrKey, pushedRecord({ generation: 9, jobId: 222 }))).toBe(false);
@@ -1744,14 +1750,14 @@ describe("pi first-pr resume unit gates", () => {
     };
     const originalTransition = store.transition.bind(store);
     let flipped = false;
-    store.transition = async (key, expected, record) => {
-      if (!flipped && record.phase === "created" && record.schedulingAttempted) {
+    store.transition = async (key, args) => {
+      if (!flipped && args.record.phase === "created" && args.record.schedulingAttempted) {
         flipped = true;
         // A concurrent attempt lands the claim first; our CAS reports the loss.
-        await originalTransition(key, expected, record);
+        await originalTransition(key, args);
         return false;
       }
-      return originalTransition(key, expected, record);
+      return originalTransition(key, args);
     };
     const saves: unknown[] = [];
     const result = await resumePiFirstPrPublication(unitCtx({ store, provenance, api: api as never, saves }));
@@ -1772,8 +1778,8 @@ describe("pi first-pr resume unit gates", () => {
     });
     await store.create(firstPrKey, created);
     const claimed = { ...created, schedulingAttempted: true, updatedAt: Date.now() + 1 };
-    expect(await store.transition(firstPrKey, ["created"], claimed)).toBe(true);
-    expect(await store.transition(firstPrKey, ["created"], claimed)).toBe(false);
+    expect(await store.transition(firstPrKey, { expected: ["created"], record: claimed })).toBe(true);
+    expect(await store.transition(firstPrKey, { expected: ["created"], record: claimed })).toBe(false);
   });
 
   test("prepared record with a missing branch clears for normal retry", async () => {
@@ -1807,6 +1813,86 @@ describe("pi first-pr resume unit gates", () => {
     expect(JSON.stringify(result)).toContain("branch is missing");
     expect(mutable.createCalls).toBe(0);
     expect((await store.get(firstPrKey))?.record?.phase).toBe("stopped");
+  });
+
+  test("prepared record whose branch already equals the verified sha steps through push-attempted and publishes", async () => {
+    const store = new MemoryPiFirstPrPublicationStore();
+    const provenance = new MemoryProvenanceStore();
+    const mutable = { createCalls: 0, scheduleCalls: 0 };
+    await store.create(firstPrKey, pushedRecord({ phase: "prepared" }));
+    const phases: string[] = [];
+    const originalTransition = store.transition.bind(store);
+    store.transition = async (key, args) => {
+      const result = await originalTransition(key, args);
+      phases.push(`${args.record.phase}:${result}`);
+      return result;
+    };
+    const result = await resumePiFirstPrPublication(unitCtx({ store, provenance, api: unitApi(mutable), saves: [] }));
+    expect(result).toEqual({ status: "pr", htmlUrl: "https://github.com/kirmanak/demo/pull/21", prNumber: 21 });
+    expect(mutable.createCalls).toBe(1);
+    expect(phases).toContain("push-attempted:true");
+    expect(phases).toContain("pushed:true");
+    expect((await store.get(firstPrKey))?.record?.phase).toBe("created");
+  });
+
+  test("closing keyword bound before push survives a later convention change", async () => {
+    const store = new MemoryPiFirstPrPublicationStore();
+    const provenance = new MemoryProvenanceStore();
+    const mutable = { createCalls: 0, scheduleCalls: 0 };
+    const api = unitApi(mutable) as unknown as Record<string, unknown>;
+    let branchReads = 0;
+    api["getBranchHeadSha"] = async () => {
+      branchReads += 1;
+      if (branchReads === 1) {
+        throw new Error("GitHub API GET /repos/kirmanak/demo/branches/x → 404: Not Found");
+      }
+      return SHA_A;
+    };
+    let flipped = false;
+    api["getRepoFile"] = async (_owner: string, repo: string) => {
+      if (repo === "demo") {
+        return { found: true, content: `closing_keyword: ${flipped ? "closes" : "refs"}\n` };
+      }
+      return { found: false };
+    };
+    const originalCreate = api["createPullRequest"] as (
+      owner: string,
+      repo: string,
+      input: { title: string; body: string; head: string; base: string }
+    ) => Promise<unknown>;
+    let createdBody = "";
+    api["createPullRequest"] = async (owner: string, repo: string, input: { body: string }) => {
+      createdBody = input.body;
+      return originalCreate(owner, repo, input as never);
+    };
+    let pushes = 0;
+    const result = await publishPiFirstPrAfterCommit({
+      ...unitCtx({ store, provenance, api: api as never, saves: [] }),
+      runGit: async (args: string[]) => {
+        if (args[0] === "rev-parse") return SHA_A;
+        if (args[0] === "push") {
+          // The durable record already binds the pre-push closing keyword.
+          const beforePush = await store.get(firstPrKey);
+          expect(beforePush?.record?.closingKeyword).toBe("refs");
+          pushes += 1;
+          flipped = true;
+        }
+        return "";
+      },
+      workdir: "/unused",
+      branch: BRANCH,
+      description: "fix the app",
+      remaining: null,
+      stamp: pushedRecord().stamp,
+      contributors: [{ type: PI_GO_PROVIDER_ID, model: PI_GO_MODEL_ID }],
+      publisher: { type: PI_GO_PROVIDER_ID, model: PI_GO_MODEL_ID },
+    });
+    expect(result.status).toBe("pr");
+    expect(pushes).toBe(1);
+    expect(mutable.createCalls).toBe(1);
+    expect(createdBody).toContain("Refs #12");
+    expect(createdBody).not.toContain("Fixes #12");
+    expect((await store.get(firstPrKey))?.record?.closingKeyword).toBe("refs");
   });
 
   test("definite push rejection retries a failed record clear before normal retry", async () => {
@@ -2295,7 +2381,15 @@ describe("pi first-pr original-generation guards and edit handling", () => {
     const store = new MemoryPiFirstPrPublicationStore();
     const original = pushedRecord();
     await store.create(firstPrKey, original);
-    expect(await store.transfer(firstPrKey, 999, 3, "pushed", 111, Date.now())).toBe(true);
+    expect(
+      await store.transfer(firstPrKey, {
+        expectedJobId: 999,
+        expectedGeneration: 3,
+        expectedPhase: "pushed",
+        jobId: 111,
+        updatedAt: Date.now(),
+      })
+    ).toBe(true);
     const moved = await store.get(firstPrKey);
     expect(moved?.jobId).toBe(111);
     expect(moved?.record?.jobId).toBe(111);
@@ -2310,17 +2404,39 @@ describe("pi first-pr original-generation guards and edit handling", () => {
     expect(moved?.record?.contributors).toEqual(original.contributors);
     expect(moved?.record?.publisher).toEqual(original.publisher);
     // Stale expected owner/gen/phase can never transfer or mutate.
-    expect(await store.transfer(firstPrKey, 999, 3, "pushed", 222, Date.now())).toBe(false);
-    expect(await store.transfer(firstPrKey, 111, 4, "pushed", 222, Date.now())).toBe(false);
-    expect(await store.transfer(firstPrKey, 111, 3, "prepared", 222, Date.now())).toBe(false);
+    const movedTransfer = { expectedPhase: "pushed" as const, jobId: 222, updatedAt: Date.now() };
+    expect(await store.transfer(firstPrKey, { ...movedTransfer, expectedJobId: 999, expectedGeneration: 3 })).toBe(
+      false
+    );
+    expect(await store.transfer(firstPrKey, { ...movedTransfer, expectedJobId: 111, expectedGeneration: 4 })).toBe(
+      false
+    );
+    expect(
+      await store.transfer(firstPrKey, {
+        ...movedTransfer,
+        expectedJobId: 111,
+        expectedGeneration: 3,
+        expectedPhase: "prepared",
+      })
+    ).toBe(false);
     const stale = { ...moved!.record!, title: "stale mutation" };
-    expect(await store.transition(firstPrKey, ["pushed"], stale)).toBe(false);
-    expect(await store.transition(firstPrKey, ["pushed"], { ...moved!.record!, jobId: 999 })).toBe(false);
-    expect(await store.transition(firstPrKey, ["pushed"], { ...moved!.record!, generation: 4 })).toBe(false);
+    expect(await store.transition(firstPrKey, { expected: ["pushed"], record: stale })).toBe(false);
+    expect(
+      await store.transition(firstPrKey, { expected: ["pushed"], record: { ...moved!.record!, jobId: 999 } })
+    ).toBe(false);
+    expect(
+      await store.transition(firstPrKey, { expected: ["pushed"], record: { ...moved!.record!, generation: 4 } })
+    ).toBe(false);
     // Deletions are guarded by phase and only clearable pre-push phases.
-    expect(await store.clear(firstPrKey, ["pushed"], { jobId: 111, generation: 3 })).toBe(false);
-    expect(await store.clear(firstPrKey, ["prepared"], { jobId: 999, generation: 3 })).toBe(false);
-    expect(await store.clear(firstPrKey, ["prepared"], { jobId: 111, generation: 4 })).toBe(false);
+    expect(await store.clear(firstPrKey, { expected: ["pushed"], expectedJobId: 111, expectedGeneration: 3 })).toBe(
+      false
+    );
+    expect(await store.clear(firstPrKey, { expected: ["prepared"], expectedJobId: 999, expectedGeneration: 3 })).toBe(
+      false
+    );
+    expect(await store.clear(firstPrKey, { expected: ["prepared"], expectedJobId: 111, expectedGeneration: 4 })).toBe(
+      false
+    );
     expect((await store.get(firstPrKey))?.record?.phase).toBe("pushed");
     expect((await store.get(firstPrKey))?.record?.jobId).toBe(111);
   });
@@ -2333,8 +2449,12 @@ describe("pi first-pr original-generation guards and edit handling", () => {
         ...(phase === "created" ? { prNumber: 21, prUrl: "https://github.com/kirmanak/demo/pull/21" } : {}),
       });
       await store.create(firstPrKey, record);
-      expect(await store.clear(firstPrKey, [phase], { jobId: 999, generation: 3 })).toBe(false);
-      expect(await store.transition(firstPrKey, [phase], { ...record, phase: "stopped" })).toBe(false);
+      expect(await store.clear(firstPrKey, { expected: [phase], expectedJobId: 999, expectedGeneration: 3 })).toBe(
+        false
+      );
+      expect(await store.transition(firstPrKey, { expected: [phase], record: { ...record, phase: "stopped" } })).toBe(
+        false
+      );
       const row = await store.get(firstPrKey);
       expect(row?.record?.phase).toBe(phase);
       expect(row?.record?.verifiedSha).toBe(SHA_A);
@@ -2603,12 +2723,15 @@ describe("pi first-pr original-generation guards and edit handling", () => {
     api["createPullRequest"] = async () => {
       mutable.createCalls += 1;
       const current = await store.get(firstPrKey);
-      await store.transition(firstPrKey, ["create-claimed"], {
-        ...current!.record!,
-        phase: "created",
-        prNumber: 21,
-        prUrl: "https://github.com/kirmanak/demo/pull/21",
-        updatedAt: Date.now(),
+      await store.transition(firstPrKey, {
+        expected: ["create-claimed"],
+        record: {
+          ...current!.record!,
+          phase: "created",
+          prNumber: 21,
+          prUrl: "https://github.com/kirmanak/demo/pull/21",
+          updatedAt: Date.now(),
+        },
       });
       throw new Error("GitHub API POST /repos/kirmanak/demo/pulls → 422: A pull request already exists");
     };

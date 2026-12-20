@@ -139,6 +139,7 @@ import {
   isPiFirstPrRecoveryApplicable,
   type PiFirstPrContext,
   publishPiFirstPrAfterCommit,
+  resolvePiFirstPrClosingKeywordBeforeModel,
   resumePiFirstPrPublication,
 } from "./pi_first_pr_recovery.ts";
 import type { PiFirstPrPublicationStore } from "./pi_first_pr_store.ts";
@@ -1583,6 +1584,10 @@ export async function runPiWorkerJob(
     if (gate) return gate;
   }
 
+  // Bind the first-PR closing policy before any model work: a rate-limited or unreadable settings GET waits/retries before implementation instead of leaving an implementation already run without a durable pre-push record.
+  // biome-ignore format: compact pre-model closing policy for the file-size ratchet.
+  let piClosingKeyword = opts.kind === "implement" ? await resolvePiFirstPrClosingKeywordBeforeModel({ ...opts, applicable: isPiFirstPrRecoveryApplicable(opts) }) : undefined;
+
   // Repository allowed_runners narrows every attempt, retry and hop from the
   // merged default branch only (never the PR head); invalid/empty fails closed.
   const repoRoutes = await resolvePiRepoRoutes({
@@ -1712,7 +1717,6 @@ export async function runPiWorkerJob(
   let followUpBaseSha: string | undefined;
   let followUpGateState: import("./pi_followup_gate.ts").PiFollowUpGateState | undefined;
   let prSeed: string | null | undefined;
-  let piClosingKeyword: string | undefined;
   if (opts.kind === "follow-up" && opts.prNumber !== undefined) {
     const prepared = await preparePiWorkerPrSeed({
       api: opts.api,
@@ -2392,6 +2396,7 @@ export async function runPiWorkerJob(
           log,
           prBody,
           prRemaining: store.getPrRemaining(),
+          ...(piClosingKeyword !== undefined ? { closingKeyword: piClosingKeyword } : {}),
           ...(piVerifyNote !== undefined ? { verifyNote: piVerifyNote } : {}),
           ...(piCollector ? { provenanceCollector: piCollector } : {}),
           ...(conflictPinned !== undefined ? { conflictPinned } : {}),
@@ -2679,7 +2684,7 @@ async function publishPiWorkerRelease(
   } else if (!opts.seams?.skipPush) {
     if (isPiFirstPrRecoveryApplicable(opts)) {
       // biome-ignore format: compact first-PR handoff for the file-size ratchet.
-      return publishPiFirstPrAfterCommit({ ...piFirstPrContextOf(opts, opts.savePi, opts.log), runGit: (a, c) => run(a, c), workdir, branch: release.branch, description: opts.prBody, remaining: opts.prRemaining, verifyNote: opts.verifyNote, stamp: opts.stamp, contributors: opts.provenanceCollector?.getContributors() ?? [], publisher: opts.provenanceCollector?.getPublisher() ?? null });
+      return publishPiFirstPrAfterCommit({ ...piFirstPrContextOf(opts, opts.savePi, opts.log), runGit: (a, c) => run(a, c), workdir, branch: release.branch, description: opts.prBody, remaining: opts.prRemaining, ...(opts.closingKeyword !== undefined ? { closingKeyword: opts.closingKeyword } : {}), verifyNote: opts.verifyNote, stamp: opts.stamp, contributors: opts.provenanceCollector?.getContributors() ?? [], publisher: opts.provenanceCollector?.getPublisher() ?? null });
     }
     await run(["push", "origin", release.branch], workdir);
   }
