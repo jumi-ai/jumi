@@ -1362,6 +1362,8 @@ export interface PiWorkerJobOptions {
   firstPrPublications?: PiFirstPrPublicationStore;
   generation?: number;
   pickupLabel?: string;
+  /** Validated pickup label from the pre-model settings snapshot; wins over the tick-policy `pickupLabel`. */
+  resolvedPickupLabel?: string;
   revalidateLease?: () => Promise<boolean>;
 }
 
@@ -1600,9 +1602,11 @@ export async function runPiWorkerJob(
     if (gate) return gate;
   }
 
-  // Bind the first-PR closing policy before any model work: a rate-limited or unreadable settings GET waits/retries before implementation instead of leaving an implementation already run without a durable pre-push record.
+  // Bind the first-PR closing policy and pickup label before any model work: a rate-limited or unreadable settings GET waits/retries before implementation instead of leaving an implementation already run without a durable pre-push record.
   // biome-ignore format: compact pre-model closing policy for the file-size ratchet.
-  let piClosingKeyword = opts.kind === "implement" ? await resolvePiFirstPrClosingKeywordBeforeModel({ ...opts, applicable: isPiFirstPrRecoveryApplicable(opts) }) : undefined;
+  const piFirstPrPolicy = opts.kind === "implement" ? await resolvePiFirstPrClosingKeywordBeforeModel({ ...opts, applicable: isPiFirstPrRecoveryApplicable(opts) }) : undefined;
+  let piClosingKeyword = piFirstPrPolicy?.closingKeyword;
+  const piResolvedPickupLabel = piFirstPrPolicy?.pickupLabel;
 
   // Repository allowed_runners narrows every attempt, retry and hop from the
   // merged default branch only (never the PR head); invalid/empty fails closed.
@@ -2413,6 +2417,7 @@ export async function runPiWorkerJob(
           prBody,
           prRemaining: store.getPrRemaining(),
           ...(piClosingKeyword !== undefined ? { closingKeyword: piClosingKeyword } : {}),
+          ...(piResolvedPickupLabel !== undefined ? { resolvedPickupLabel: piResolvedPickupLabel } : {}),
           ...(piVerifyNote !== undefined ? { verifyNote: piVerifyNote } : {}),
           ...(piCollector ? { provenanceCollector: piCollector } : {}),
           ...(conflictPinned !== undefined ? { conflictPinned } : {}),
@@ -2522,7 +2527,7 @@ export async function runPiWorkerJob(
 }
 
 // biome-ignore format: compact first-PR context for the file-size ratchet.
-function piFirstPrContextOf(opts: PiWorkerJobOptions, savePi: PiPersist, log: (m: string) => void): PiFirstPrContext { return { api: opts.api, owner: opts.owner, repo: opts.repo, issueNumber: opts.issueNumber, botUsername: opts.config.botUsername, giteaToken: opts.config.giteaToken, defaultBranch: opts.defaultBranch, configRequiredOwners: opts.config.configRequiredOwners, ownerConfig: opts.config, forgeKind: opts.forgeKind, automergeRepos: opts.automergeRepos, automergeEnabled: opts.automergeEnabled, trustedSenderLogins: opts.trustedSenderLogins, log, savePi, provenance: opts.provenance, provenanceJob: opts.provenanceJob, firstPrPublications: opts.firstPrPublications, generation: opts.generation, pickupLabel: opts.pickupLabel, title: opts.title, body: opts.body, revalidateLease: opts.revalidateLease, abortSignal: opts.abortSignal, prevError: opts.prevError, nowMs: () => nowMsOf(opts.seams), random: opts.seams?.random }; }
+function piFirstPrContextOf(opts: PiWorkerJobOptions, savePi: PiPersist, log: (m: string) => void): PiFirstPrContext { return { api: opts.api, owner: opts.owner, repo: opts.repo, issueNumber: opts.issueNumber, botUsername: opts.config.botUsername, giteaToken: opts.config.giteaToken, defaultBranch: opts.defaultBranch, configRequiredOwners: opts.config.configRequiredOwners, ownerConfig: opts.config, forgeKind: opts.forgeKind, automergeRepos: opts.automergeRepos, automergeEnabled: opts.automergeEnabled, trustedSenderLogins: opts.trustedSenderLogins, log, savePi, provenance: opts.provenance, provenanceJob: opts.provenanceJob, firstPrPublications: opts.firstPrPublications, generation: opts.generation, pickupLabel: opts.pickupLabel, resolvedPickupLabel: opts.resolvedPickupLabel, title: opts.title, body: opts.body, revalidateLease: opts.revalidateLease, abortSignal: opts.abortSignal, prevError: opts.prevError, nowMs: () => nowMsOf(opts.seams), random: opts.seams?.random }; }
 
 async function publishPiWorkerRelease(
   opts: PiWorkerJobOptions & {

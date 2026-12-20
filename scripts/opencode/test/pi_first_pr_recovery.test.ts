@@ -1899,6 +1899,82 @@ describe("pi first-pr resume unit gates", () => {
     expect((await store.get(firstPrKey))?.record?.closingKeyword).toBe("refs");
   });
 
+  test("bound pickup label comes from the validated settings snapshot, not the tick-policy fallback", async () => {
+    const store = new MemoryPiFirstPrPublicationStore();
+    const provenance = new MemoryProvenanceStore();
+    const mutable = {
+      createCalls: 0,
+      scheduleCalls: 0,
+      getIssue: async () => ({
+        number: 12,
+        title: "Fix the thing",
+        body: "Please implement this.",
+        state: "open",
+        html_url: "https://github.com/kirmanak/demo/issues/12",
+        user: { login: "alice" },
+        assignee: null,
+        assignees: [],
+        updated_at: "2026-05-23T00:00:00Z",
+        created_at: "2026-05-23T00:00:00Z",
+        labels: ["custom-pickup"],
+      }),
+    };
+    const api = unitApi(mutable) as unknown as Record<string, unknown>;
+    api["getRepoFile"] = async (_owner: string, repo: string) => {
+      if (repo === "demo") return { found: true, content: "pickup_label: custom-pickup\n" };
+      return { found: false };
+    };
+    let branchReads = 0;
+    api["getBranchHeadSha"] = async () => {
+      branchReads += 1;
+      if (branchReads === 1) {
+        throw new Error("GitHub API GET /repos/kirmanak/demo/branches/x → 404: Not Found");
+      }
+      return SHA_A;
+    };
+    let pushes = 0;
+    const result = await publishPiFirstPrAfterCommit({
+      ...unitCtx({ store, provenance, api: api as never, saves: [] }),
+      runGit: async (args: string[]) => {
+        if (args[0] === "rev-parse") return SHA_A;
+        if (args[0] === "push") {
+          const beforePush = await store.get(firstPrKey);
+          expect(beforePush?.record?.pickupLabel).toBe("custom-pickup");
+          pushes += 1;
+        }
+        return "";
+      },
+      workdir: "/unused",
+      branch: BRANCH,
+      description: "fix the app",
+      remaining: null,
+      stamp: pushedRecord().stamp,
+      contributors: [{ type: PI_GO_PROVIDER_ID, model: PI_GO_MODEL_ID }],
+      publisher: { type: PI_GO_PROVIDER_ID, model: PI_GO_MODEL_ID },
+    });
+    expect(result.status).toBe("pr");
+    expect(pushes).toBe(1);
+    expect(mutable.createCalls).toBe(1);
+    expect((await store.get(firstPrKey))?.record?.pickupLabel).toBe("custom-pickup");
+  });
+
+  test("pre-model resolution returns the validated pickup label with the closing keyword", async () => {
+    const mutable = { createCalls: 0, scheduleCalls: 0 };
+    const api = unitApi(mutable) as unknown as Record<string, unknown>;
+    api["getRepoFile"] = async (_owner: string, repo: string) => {
+      if (repo === "demo") return { found: true, content: "pickup_label: custom-pickup\nclosing_keyword: refs\n" };
+      return { found: false };
+    };
+    const policy = await resolvePiFirstPrClosingKeywordBeforeModel({
+      api: api as never,
+      owner: "kirmanak",
+      repo: "demo",
+      defaultBranch: "main",
+      applicable: true,
+    });
+    expect(policy).toEqual({ closingKeyword: "refs", pickupLabel: "custom-pickup" });
+  });
+
   test("definite push rejection retries a failed record clear before normal retry", async () => {
     const store = new MemoryPiFirstPrPublicationStore();
     const provenance = new MemoryProvenanceStore();

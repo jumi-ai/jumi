@@ -49,6 +49,7 @@ import type { RemainingItem } from "./pr_closing.ts";
 import { ProvenanceCollector, type ProvenanceStore } from "./provenance.ts";
 import {
   conventionsFromLoad,
+  effectivePickupLabel,
   isRepoUnreadableMergedLoad,
   loadSettingsSnapshot,
   type RepoConventions,
@@ -80,6 +81,8 @@ export interface PiFirstPrContext {
   firstPrPublications?: PiFirstPrPublicationStore;
   generation?: number;
   pickupLabel?: string;
+  /** Validated pickup label from the same settings snapshot as `closingKeyword`; wins over the tick-policy `pickupLabel`. */
+  resolvedPickupLabel?: string;
   title?: string;
   body?: string;
   revalidateLease?: () => Promise<boolean>;
@@ -114,18 +117,18 @@ export function piFirstPrTaskFingerprint(task: {
 }
 
 /**
- * Resolve the repository conventions (branch prefix and closing keyword)
- * the first-PR record and its publication rechecks depend on. Invalid or
- * unreadable settings (including a merged load behind a valid owner file
- * whose repository file could not be read) throw instead of silently
- * binding defaults, and recognized GitHub limits rethrow so the caller's
- * existing wait/retry decision preserves reset, Retry-After, attempt and
- * budget.
+ * Resolve the repository conventions (branch prefix, closing keyword and
+ * effective pickup label) the first-PR record and its publication rechecks
+ * depend on. Invalid or unreadable settings (including a merged load behind
+ * a valid owner file whose repository file could not be read) throw instead
+ * of silently binding defaults, and recognized GitHub limits rethrow so the
+ * caller's existing wait/retry decision preserves reset, Retry-After,
+ * attempt and budget.
  */
 async function resolvePiFirstPrConventions(
   ctx: Pick<PiFirstPrContext, "api" | "owner" | "repo">,
   base: string
-): Promise<RepoConventions> {
+): Promise<RepoConventions & { pickupLabel: string }> {
   const snapshot = await loadSettingsSnapshot(ctx.api, ctx.owner, ctx.repo, base, {
     rethrowRateLimit: true,
   });
@@ -139,15 +142,7 @@ async function resolvePiFirstPrConventions(
       `repository settings unreadable for ${ctx.owner}/${ctx.repo}@${base}: repository settings file could not be read`
     );
   }
-  return conventionsFromLoad(snapshot.load);
-}
-
-/** Repository closing keyword bound into a first-PR record before pushing. */
-async function resolvePiFirstPrClosingKeyword(
-  ctx: Pick<PiFirstPrContext, "api" | "owner" | "repo">,
-  base: string
-): Promise<string> {
-  return (await resolvePiFirstPrConventions(ctx, base)).closingKeyword;
+  return { ...conventionsFromLoad(snapshot.load), pickupLabel: effectivePickupLabel(snapshot.load) };
 }
 
 /**
@@ -186,10 +181,11 @@ async function bestEffortPiFirstPrBranchPrefix(
 }
 
 /**
- * Pre-model closing-policy resolution for a first-PR implement job: a failed
- * read aborts before checkout/model as a bounded retry (rate limits propagate
- * to the tick's existing wait), so a retry never reruns an implementation
- * that already landed. Non-applicable jobs return undefined.
+ * Pre-model closing-policy and pickup-label resolution for a first-PR
+ * implement job: a failed read aborts before checkout/model as a bounded
+ * retry (rate limits propagate to the tick's existing wait), so a retry
+ * never reruns an implementation that already landed. Non-applicable jobs
+ * return undefined.
  */
 export async function resolvePiFirstPrClosingKeywordBeforeModel(args: {
   api: IssueApi;
@@ -198,7 +194,7 @@ export async function resolvePiFirstPrClosingKeywordBeforeModel(args: {
   defaultBranch?: string;
   seams?: { skipPush?: boolean };
   applicable: boolean;
-}): Promise<string | undefined> {
+}): Promise<{ closingKeyword: string; pickupLabel: string } | undefined> {
   if (!args.applicable || args.seams?.skipPush === true) return undefined;
   if (typeof (args.api as { getRepoFile?: unknown }).getRepoFile !== "function") return undefined;
   let base = args.defaultBranch?.trim() || undefined;
@@ -219,7 +215,8 @@ export async function resolvePiFirstPrClosingKeywordBeforeModel(args: {
     throw new EngineFailedError(`pi first-pr base branch cannot be resolved for ${args.owner}/${args.repo}`, true);
   }
   try {
-    return await resolvePiFirstPrClosingKeyword(args, base);
+    const conventions = await resolvePiFirstPrConventions(args, base);
+    return { closingKeyword: conventions.closingKeyword, pickupLabel: conventions.pickupLabel };
   } catch (err) {
     if (isGithubRateLimitError(err) || isGithubRateLimitWaitError(err)) throw err;
     throw new EngineFailedError(
@@ -1552,6 +1549,7 @@ export async function publishPiFirstPrAfterCommit(args: PiFirstPrAfterCommitArgs
   }
   const secrets = secretsOf(ctx);
   let closingKeyword: string | undefined = args.closingKeyword?.trim() || undefined;
+  let resolvedPickupLabel: string | undefined = args.resolvedPickupLabel?.trim() || undefined;
   const buildRecord = (phase: PiFirstPrPhase, extra?: Partial<PiFirstPrRecord>): PiFirstPrRecord => ({
     version: 1,
     phase,
@@ -1579,7 +1577,7 @@ export async function publishPiFirstPrAfterCommit(args: PiFirstPrAfterCommitArgs
       : null,
     ...(args.verifyNote ? { verifyNote: redactGitSecrets(args.verifyNote, secrets) } : {}),
     ...(closingKeyword !== undefined ? { closingKeyword } : {}),
-    pickupLabel: ctx.pickupLabel?.trim() || DEFAULT_PICKUP_LABEL,
+    pickupLabel: resolvedPickupLabel || ctx.pickupLabel?.trim() || DEFAULT_PICKUP_LABEL,
     stamp: args.stamp,
     contributors: [...args.contributors],
     publisher: args.publisher ?? null,
@@ -1653,14 +1651,17 @@ export async function publishPiFirstPrAfterCommit(args: PiFirstPrAfterCommitArgs
     return { status: "skipped", reason };
   }
 
-  // Bind the closing policy before the push: a later convention change (or
-  // unreadable settings) must not alter the created PR's closing semantics
+  // Bind the closing policy and pickup label before the push: a later
+  // convention change (or unreadable settings) must not alter the created
+  // PR's closing semantics or the pickup label bound as publication evidence
   // for an already-pushed result. Rate-limit waits keep the existing reset/
   // Retry-After, attempt and budget decision; any other read failure aborts
   // pre-push as a bounded retry without writing a record or pushing.
-  if (closingKeyword === undefined) {
+  if (closingKeyword === undefined || resolvedPickupLabel === undefined) {
     try {
-      closingKeyword = await resolvePiFirstPrClosingKeyword(ctx, base!);
+      const conventions = await resolvePiFirstPrConventions(ctx, base!);
+      if (closingKeyword === undefined) closingKeyword = conventions.closingKeyword;
+      if (resolvedPickupLabel === undefined) resolvedPickupLabel = conventions.pickupLabel;
     } catch (err) {
       if (isGithubRateLimitWaitError(err)) throw err;
       if (isGithubRateLimitError(err)) {
@@ -1685,7 +1686,7 @@ export async function publishPiFirstPrAfterCommit(args: PiFirstPrAfterCommitArgs
         await ctx.savePi({ kind: "skip", reason, piAttempt: args.stamp });
         return { status: "skipped", reason };
       }
-      throw infraError(ctx, buildRecord("prepared"), `closing-policy read failed before push: ${causeOf(ctx, err)}`);
+      throw infraError(ctx, buildRecord("prepared"), `conventions read failed before push: ${causeOf(ctx, err)}`);
     }
   }
 
