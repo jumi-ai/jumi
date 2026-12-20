@@ -3,16 +3,18 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ServiceConfig } from "../src/config.ts";
+import { settleFollowUpHold } from "../src/hold_settlement.ts";
 import { type PiJobSeams, type PiReviewJobOptions, runPiReviewJob } from "../src/pi_jobs.ts";
 import type { PiProfileCatalog } from "../src/pi_profiles.ts";
 import { publishPiPersistedReview } from "../src/pi_recovery_publish.ts";
-import type { Check, Comment, PullFile, PullReview, ReviewApi } from "../src/ports.ts";
+import type { Check, Comment, InlineComment, PullFile, PullReview, ReviewApi } from "../src/ports.ts";
 import type { PersistReviewResult } from "../src/review.ts";
 import { PgReviewJobStore, type ReviewJobRecord } from "../src/review_jobs.ts";
 import { reclaimExpiredJobs } from "../src/server.ts";
 import type { SqlClient } from "../src/sql_client.ts";
+import { readSuggestionHold, suggestionHoldCompletedDescription } from "../src/suggestion_hold.ts";
 import { makeReviewApi } from "./fakes/forge.ts";
-import { makeBranch, makeComment, makeConfig, makeFile, makeJob, makePR, makeUser } from "./fixtures.ts";
+import { makeBranch, makeComment, makeConfig, makeFile, makeIssue, makeJob, makePR, makeUser } from "./fixtures.ts";
 import { withEnv } from "./harness/env.ts";
 import { type LoopbackStep, makeLoopback } from "./harness/loopback.ts";
 import { describePg, openTestSqlClient, pgDatabaseUrl } from "./pg.ts";
@@ -61,6 +63,7 @@ type Fault = (info: FaultInfo) => FaultDecision;
 interface Effects {
   reviews: PullReview[];
   comments: Comment[];
+  inlines: InlineComment[];
   statuses: Check[];
   writes: { topReviews: number; inlineReviews: number; comments: number; statuses: number };
   topReviewEvents: string[];
@@ -71,6 +74,7 @@ function effects(): Effects {
   return {
     reviews: [],
     comments: [],
+    inlines: [],
     statuses: [],
     writes: { topReviews: 0, inlineReviews: 0, comments: 0, statuses: 0 },
     topReviewEvents: [],
@@ -91,6 +95,7 @@ function recordingForge(
 ): ReviewApi {
   let commentId = 500;
   let statusId = 500;
+  let inlineId = 7000;
   const headSha = opts.headSha ?? (() => HEAD);
   if (opts.priorComments && opts.priorComments > 0) {
     for (let i = 0; i < opts.priorComments; i++) {
@@ -107,6 +112,20 @@ function recordingForge(
   }
   const decide = (info: FaultInfo): FaultDecision => opts.fault?.()?.(info) ?? "ok";
   return makeReviewApi({
+    // Complete public visibility evidence: the GitHub pre-model visibility
+    // admission (jumi#1356, on main) defers a review whose repository detail
+    // carries no `private` flag before any session runs, so the neutral
+    // fake default would never reach the model on the github loop.
+    getRepo: async () => ({
+      name: REPO,
+      full_name: `${OWNER}/${REPO}`,
+      html_url: `https://gitea.example/${OWNER}/${REPO}`,
+      clone_url: `https://gitea.example/${OWNER}/${REPO}.git`,
+      default_branch: "main",
+      owner: { login: OWNER },
+      private: false,
+      visibility: "public",
+    }),
     getRepoFile: async (_owner, repo) => {
       if (repo === ".jumi" || repo === "jumi-config") {
         return opts.ownerYaml !== undefined ? { found: true, content: opts.ownerYaml } : { found: false };
@@ -126,10 +145,20 @@ function recordingForge(
         user: makeUser({ login: "alice" }),
         head: makeBranch({ sha: headSha() }),
       }),
+    // The closing issue (#12) is picked up on both forges: assigned to the
+    // bot (Gitea pickup) and carrying the `jumi` label (GitHub pickup).
+    // Without the label the GitHub handover legitimately skips the
+    // follow-up as unassigned and releases the suggestion hold, which is
+    // not the picked-up handoff these scenarios mean to exercise.
+    getIssue: async () => makeIssue({ labels: [{ name: "jumi" }] }),
     getPRFiles: async (): Promise<PullFile[]> => [makeFile({ filename: "src/demo.ts" })],
     listPullReviews: async () => [...state.reviews],
     listIssueComments: async () => [...state.comments],
-    listPullReviewComments: async () => [],
+    // Inlines posted inside `createPullReview` are captured below so
+    // reads see what `postPullReview` actually published (an
+    // empty-body inline review ahead of the summary), which is what
+    // the hold-settlement release path reads back.
+    listPullReviewComments: async () => [...state.inlines],
     listCommitStatuses: async () => [{ id: 900, context: "build", status: "success" } as Check, ...state.statuses],
     createPullReview: async (_owner, _repo, _index, review) => {
       const body = (review as { body?: string }).body ?? "";
@@ -141,13 +170,28 @@ function recordingForge(
       }
       const decision = decide({ kind: "review", topLevel });
       if (decision === "throw-before") throw new Error("injected write failure before commit");
+      const reviewId = state.reviews.length + 201;
       state.reviews.push({
-        id: state.reviews.length + 201,
+        id: reviewId,
         body,
         user: { login: BOT },
         state: "APPROVED",
         commit_id: headSha(),
       } as PullReview);
+      const reviewComments =
+        (review as { comments?: Array<{ path?: string; body?: string; new_position?: number }> }).comments ?? [];
+      for (const inline of reviewComments) {
+        const id = ++inlineId;
+        state.inlines.push({
+          id,
+          body: inline.body ?? "",
+          path: inline.path,
+          new_position: inline.new_position,
+          pull_request_review_id: reviewId,
+          user: { login: BOT },
+          html_url: `https://gitea.example/${OWNER}/${REPO}/pulls/${PR}#issuecomment-${id}`,
+        } as InlineComment);
+      }
       if (topLevel) {
         state.writes.topReviews += 1;
         state.topReviewEvents.push(event);
@@ -245,6 +289,13 @@ const BUG_AND_RISK_STEPS: LoopbackStep[] = [
   },
   { tool: "jumi_set_verdict", args: { state: "failure" } },
 ];
+const SUGGESTION_STEPS: LoopbackStep[] = [
+  {
+    tool: "jumi_add_finding",
+    args: { path: "src/demo.ts", line: 1, severity: "suggestion", title: "extract helper", body: "explain" },
+  },
+  { tool: "jumi_set_verdict", args: { state: "success" } },
+];
 const MAINTAINER_STEPS: LoopbackStep[] = [
   {
     tool: "jumi_add_finding",
@@ -266,10 +317,22 @@ describePg("Pi Gitea review recovery under the effective policy against real pos
 
   async function reset(): Promise<void> {
     await store.migrate();
+    // Clear every table migrate() creates, not only the job rows: reclaim
+    // and settlement phases also write reclaim records, kicks, handoffs,
+    // pool holds, cooldowns and provenance, and a leftover row from an
+    // earlier combo (or an earlier suite sharing this database) must not
+    // leak into the next combo's first phase. This mirrors the fresh
+    // memory store the non-Postgres recovery suites start from.
     await sql.unsafe(
-      `TRUNCATE review_jobs, follow_up_wake_causes, review_handover_pending, issue_skip_latches, jumi_run_usage RESTART IDENTITY`
+      `TRUNCATE review_jobs, follow_up_wake_causes, review_handover_pending, issue_skip_latches,
+       jumi_run_usage, role_gates, jumi_job_reclaims, review_kicks, runner_cooldowns,
+       jumi_review_suggestions, jumi_review_findings, router_sits, closed_pulls,
+       maintainer_waits, pr_writer_provenance, pr_publication_intents,
+       pi_first_pr_publications, issue_handoffs, strict_refresh_slots,
+       pi_followup_abort_recoveries, automerge_reconcile, automerge_reconcile_cause,
+       push_confirm, push_confirm_cause, pi_pool_holds, recovery_suppressions,
+       recovery_reopens RESTART IDENTITY CASCADE`
     );
-    await sql.unsafe(`TRUNCATE role_gates`);
   }
 
   beforeAll(async () => {
@@ -614,6 +677,228 @@ describePg("Pi Gitea review recovery under the effective policy against real pos
         expect(rowStatuses(state)).toHaveLength(1);
         expect(await countFollowUps()).toBe(1);
         await rm(workdir, { recursive: true, force: true });
+      }
+    });
+  });
+
+  test("interrupted suggestion and maintainer holds replay once on both forges (jumi#1384)", async () => {
+    await withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" }, async () => {
+      const scenarios: Array<{
+        name: string;
+        steps: LoopbackStep[];
+        repoYaml?: string;
+        expectedDescription: string;
+        expectedHandoffs: number;
+        fault: () => Fault | undefined;
+        shouldReject: boolean;
+        releaseDescription: string;
+      }> = [
+        {
+          name: "suggestion hold interrupted before the pending POST",
+          steps: SUGGESTION_STEPS,
+          repoYaml: "automerge: true\n",
+          expectedDescription: "1 suggestion waiting for follow-up",
+          expectedHandoffs: 1,
+          fault: () => (info) => (info.kind === "status" ? "throw-before" : "ok"),
+          shouldReject: true,
+          releaseDescription: suggestionHoldCompletedDescription(1),
+        },
+        {
+          name: "suggestion hold with a lost pending reply",
+          steps: SUGGESTION_STEPS,
+          repoYaml: "automerge: true\n",
+          expectedDescription: "1 suggestion waiting for follow-up",
+          expectedHandoffs: 1,
+          fault: () => (info) => (info.kind === "status" ? "commit-then-throw" : "ok"),
+          shouldReject: true,
+          releaseDescription: suggestionHoldCompletedDescription(1),
+        },
+        {
+          name: "suggestion hold stopping before settlement",
+          steps: SUGGESTION_STEPS,
+          repoYaml: "automerge: true\n",
+          expectedDescription: "1 suggestion waiting for follow-up",
+          expectedHandoffs: 1,
+          fault: () => undefined,
+          shouldReject: false,
+          releaseDescription: suggestionHoldCompletedDescription(1),
+        },
+        {
+          name: "maintainer hold interrupted before the pending POST",
+          steps: MAINTAINER_STEPS,
+          expectedDescription: "waiting on maintainer: 1 question",
+          expectedHandoffs: 0,
+          fault: () => (info) => (info.kind === "status" ? "throw-before" : "ok"),
+          shouldReject: true,
+          // `settleFollowUpHold`'s trusted-reply release description for
+          // a maintainer-only review with no open suggestions.
+          releaseDescription: "No blocking issues",
+        },
+        {
+          name: "maintainer hold with a lost pending reply",
+          steps: MAINTAINER_STEPS,
+          expectedDescription: "waiting on maintainer: 1 question",
+          expectedHandoffs: 0,
+          fault: () => (info) => (info.kind === "status" ? "commit-then-throw" : "ok"),
+          shouldReject: true,
+          releaseDescription: "No blocking issues",
+        },
+        {
+          name: "maintainer hold stopping before settlement",
+          steps: MAINTAINER_STEPS,
+          expectedDescription: "waiting on maintainer: 1 question",
+          expectedHandoffs: 0,
+          fault: () => undefined,
+          shouldReject: false,
+          releaseDescription: "No blocking issues",
+        },
+      ];
+      for (const forge of ["gitea", "github"] as const) {
+        for (const [index, scenario] of scenarios.entries()) {
+          await reset();
+          const workdir = await mkdtemp(join(tmpdir(), "jumi-pi-hold-recovery-pg-"));
+          await mkdir(join(workdir, "src"), { recursive: true });
+          await writeFile(join(workdir, "src", "demo.ts"), "old\n");
+          const state = effects();
+          let activeFault: Fault | undefined = scenario.fault();
+          const api = recordingForge(state, {
+            fault: () => activeFault,
+            ...(scenario.repoYaml !== undefined ? { repoYaml: scenario.repoYaml } : {}),
+          });
+          const row = await enqueueLease(`pg-hold-${forge}-${index}`);
+          let sessions = 0;
+          let rejected = false;
+          let firstPhaseError = "";
+          let firstPhaseResult = "";
+          try {
+            firstPhaseResult = JSON.stringify(
+              await runPiReviewJob({
+                owner: OWNER,
+                repo: REPO,
+                prNumber: PR,
+                headSha: HEAD,
+                jobId: String(row.id),
+                forgeKind: forge,
+                automergeEnabled: true,
+                skipLatches: store.skipLatches,
+                config: jobRunConfig(workdir, []),
+                api,
+                logger: () => undefined,
+                deployment: { mode: "pi", catalog: catalog(), allowlist: ["route-a"] },
+                persist: async (saved) => {
+                  await store.saveResult(row.id, "engine-1", saved as PersistReviewResult);
+                },
+                seams: seamsFor(workdir, scenario.steps, () => {
+                  sessions += 1;
+                }),
+              })
+            );
+          } catch (err) {
+            rejected = true;
+            firstPhaseError = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
+          }
+          expect({ forge, scenario: scenario.name, rejected }).toEqual({
+            forge,
+            scenario: scenario.name,
+            rejected: scenario.shouldReject,
+          });
+          if (sessions !== 1) {
+            const diagRow = await store.get(row.id);
+            throw new Error(
+              `first phase sessions=${sessions} forge=${forge} scenario=${scenario.name} rejected=${rejected} ` +
+                `result=${firstPhaseResult} error=${firstPhaseError} writes=${JSON.stringify(state.writes)} ` +
+                `rowState=${diagRow?.state ?? "missing"} outcome=${JSON.stringify(diagRow?.recoveryOutcome ?? null)}`
+            );
+          }
+          const saved = await store.get(row.id);
+          expect(saved?.recoveryOutcome?.state).toBe("success");
+          expect(saved?.recoveryOutcome?.postedState).toBe("pending");
+          expect(saved?.recoveryOutcome?.statusDescription).toBe(scenario.expectedDescription);
+
+          activeFault = undefined;
+          await expireLease(row.id);
+          const reclaimConfig = makeConfig({
+            workdir,
+            home: workdir,
+            forge,
+            harnessMode: "pi",
+            blockingQuestionAuthors: [],
+            automergeEnabled: true,
+            maxJobAttempts: 5,
+          });
+          await reclaimExpiredJobs(store, api, reclaimConfig, () => undefined);
+          expect((await store.get(row.id))?.state).toBe("succeeded");
+          expect(topLevelReviews(state)).toHaveLength(1);
+          expect(rowStatuses(state)).toEqual([{ state: "pending", description: scenario.expectedDescription }]);
+          expect(await countFollowUps()).toBe(scenario.expectedHandoffs);
+          expect(sessions).toBe(1);
+          if (scenario.steps === SUGGESTION_STEPS) {
+            const hold = await readSuggestionHold(store.skipLatches, {
+              owner: OWNER,
+              repo: REPO,
+              issueNumber: 12,
+            });
+            expect(hold.consumed).toBe(true);
+            expect(hold.headSha).toBe(HEAD);
+          }
+
+          // Reclaim twice more: no inference rerun, no extra handoff, no
+          // second pending effect, and never an early green.
+          const writesBefore = { ...state.writes };
+          await reclaimExpiredJobs(store, api, reclaimConfig, () => undefined);
+          await reclaimExpiredJobs(store, api, reclaimConfig, () => undefined);
+          expect(state.writes).toEqual(writesBefore);
+          expect(await countFollowUps()).toBe(scenario.expectedHandoffs);
+          expect(sessions).toBe(1);
+
+          // One authorized release through the normal settlement path
+          // resolves the recovered hold: a completed follow-up for the
+          // suggestion hold, a trusted maintainer reply for the
+          // maintainer hold. A wake without that authorization keeps
+          // the maintainer hold first.
+          const settleRelease = (trigger: { event: string; commentId?: number; sender: string }) =>
+            settleFollowUpHold({
+              api,
+              owner: OWNER,
+              repo: REPO,
+              prNumber: PR,
+              latches: store.skipLatches,
+              latchKey: { owner: OWNER, repo: REPO, issueNumber: 12 },
+              intent: { kind: "completed" },
+              trigger,
+              botUsername: BOT,
+              defaultBranch: "main",
+              deploymentTrusted: ["alice"],
+              log: () => undefined,
+            });
+          if (scenario.steps === MAINTAINER_STEPS) {
+            await settleRelease({ event: "workflow_job", sender: "jumi" });
+            expect(rowStatuses(state).some((status) => status.state === "success")).toBe(false);
+            state.comments.push(
+              makeComment({ id: 9100, body: "answered, thanks", user: makeUser({ login: "alice" }) })
+            );
+            await settleRelease({ event: "issue_comment", commentId: 9100, sender: "alice" });
+          } else {
+            await settleRelease({ event: "workflow_job", sender: "jumi" });
+          }
+          expect(rowStatuses(state).filter((status) => status.state === "success")).toEqual([
+            { state: "success", description: scenario.releaseDescription },
+          ]);
+          expect(rowStatuses(state).at(-1)).toEqual({ state: "success", description: scenario.releaseDescription });
+          // Settling again posts nothing more, and replaying recovery
+          // after the release must not rearm the pending status.
+          const writesAfterRelease = { ...state.writes };
+          if (scenario.steps === MAINTAINER_STEPS) {
+            await settleRelease({ event: "issue_comment", commentId: 9100, sender: "alice" });
+          } else {
+            await settleRelease({ event: "workflow_job", sender: "jumi" });
+          }
+          expect(state.writes).toEqual(writesAfterRelease);
+          await reclaimExpiredJobs(store, api, reclaimConfig, () => undefined);
+          expect(state.writes).toEqual(writesAfterRelease);
+          expect(rowStatuses(state).filter((status) => status.state === "pending")).toHaveLength(1);
+          await rm(workdir, { recursive: true, force: true });
+        }
       }
     });
   });

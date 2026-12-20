@@ -11,7 +11,6 @@
 
 import type { AutomergeLabelList } from "./automerge_decision.ts";
 import { resolveSuggestionHoldOptIn } from "./automerge_label_admission.ts";
-import { extractWorkingIssueNumber } from "./gitea_issues.ts";
 import { loadOwnerLoginLists } from "./owner_login_lists.ts";
 import { normalizeBlankTrustedSenders } from "./permissions.ts";
 import type { Forge } from "./ports.ts";
@@ -31,7 +30,7 @@ import {
   suggestionHoldEnabledFor,
 } from "./review_effective.ts";
 import type { SkipLatchStore } from "./skip_latches.ts";
-import { readSuggestionHold } from "./suggestion_hold.ts";
+import { readSuggestionHold, suggestionHoldIssueNumber, suggestionHoldLatchKey } from "./suggestion_hold.ts";
 import { errorMessage } from "./util/error.ts";
 import { MAX_SUGGESTION_FINDINGS } from "./verdict.ts";
 
@@ -218,16 +217,13 @@ export async function resolveReviewStatusHold(input: ReviewStatusHoldResolveInpu
   }
   let holdOptedIn = false;
   let holdForcedByLabel = false;
-  const workingIssue = input.pr
-    ? extractWorkingIssueNumber({ title: input.pr.title ?? "", body: input.pr.body, head: input.pr.head })
-    : undefined;
   if (input.prNumber !== undefined && input.botUsername) {
     const optIn = await resolveSuggestionHoldOptIn({
       api: input.api,
       owner: input.owner,
       repo: input.repo,
       prNumber: input.prNumber,
-      issueNumber: workingIssue ?? input.prNumber,
+      issueNumber: suggestionHoldIssueNumber(input.pr ?? {}, input.prNumber),
       botUsername: input.botUsername,
       settings: settingsForHold,
       labels: input.pr?.labels ?? [],
@@ -251,7 +247,7 @@ export async function resolveReviewStatusHold(input: ReviewStatusHoldResolveInpu
     automergeEnabled,
   });
   if (holdEnabled && input.skipLatches && input.prNumber !== undefined) {
-    const latchKey = { owner: input.owner, repo: input.repo, issueNumber: workingIssue ?? input.prNumber };
+    const latchKey = suggestionHoldLatchKey(input.owner, input.repo, input.pr ?? {}, input.prNumber);
     try {
       const hold = await readSuggestionHold(input.skipLatches, latchKey);
       suggestionHoldLatch = hold.consumed ? "consumed" : "unconsumed";

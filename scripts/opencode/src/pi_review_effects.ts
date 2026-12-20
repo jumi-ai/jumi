@@ -159,6 +159,10 @@ export async function findPiRecoveryVerdict(opts: {
  * context or the running placeholder), another author's artifact (statuses
  * carry no author, so the verdict-body attribution above owns identity),
  * or another review's green status (state/reason mismatch) never matches.
+ * `expectedReason` may list several attributable descriptions (the
+ * pending-hold forms policy drift can swap): a status matches when its
+ * description is one of them, and a row-attributable status matching
+ * none of them still withholds via the mismatch throw below.
  * Throws when the status read is inconclusive.
  */
 export async function findPiRecoveryStatus(opts: {
@@ -167,7 +171,7 @@ export async function findPiRecoveryStatus(opts: {
   repo: string;
   headSha: string;
   expectedState: "success" | "failure" | "pending" | undefined;
-  expectedReason: string | undefined;
+  expectedReason: string | readonly string[] | undefined;
   rowId: number | string;
 }): Promise<Check | undefined> {
   let statuses: Check[] | undefined;
@@ -179,7 +183,12 @@ export async function findPiRecoveryStatus(opts: {
   const mine = (statuses ?? []).filter((status) => (status.context ?? "") === PI_RECOVERY_STATUS_CONTEXT);
   if (mine.length === 0) return undefined;
   const wantRowId = String(opts.rowId);
-  const wantDescription = opts.expectedReason;
+  const wantDescriptions =
+    opts.expectedReason === undefined
+      ? undefined
+      : typeof opts.expectedReason === "string"
+        ? [opts.expectedReason]
+        : opts.expectedReason;
   let mismatched = false;
   for (const status of mine) {
     const state = (status.state ?? status.status ?? "") as string;
@@ -197,14 +206,14 @@ export async function findPiRecoveryStatus(opts: {
       mismatched = true;
       continue;
     }
-    if (wantDescription === undefined) continue;
-    if (description !== wantDescription) {
+    if (wantDescriptions === undefined) continue;
+    if (!wantDescriptions.includes(description)) {
       mismatched = true;
       continue;
     }
     return status;
   }
-  if (mismatched && opts.expectedState !== undefined && wantDescription !== undefined) {
+  if (mismatched && opts.expectedState !== undefined && wantDescriptions !== undefined) {
     throw new Error(
       `pi recovery withholds writes for row ${opts.rowId}: attributable status differs from expected ${opts.expectedState}`
     );

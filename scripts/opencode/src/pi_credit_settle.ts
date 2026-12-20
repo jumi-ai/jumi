@@ -61,29 +61,49 @@ export async function settlePiCreditFailure(opts: {
   role: "engine" | "worker";
 }): Promise<PiCreditSettleOutcome> {
   const { store, row, leasedBy, err, logger, role } = opts;
-  if (isPiCreditFenceError(err)) {
-    if (err.status === "cancelled") return "cancelled";
-    logger(`[diag] pi credit stale ${role} job=${row.jobKey} reason=ownership-changed`);
-    return "handled";
-  }
-  if (!isPiCreditDeferError(err)) return "unhandled";
-  const nowMs = typeof opts.nowMs === "function" ? opts.nowMs() : opts.nowMs;
 
+  const currentNowMs = (): number => (typeof opts.nowMs === "function" ? opts.nowMs() : opts.nowMs);
   const expire = async (reason: string) => {
     if (!store.expireLease) return;
     try {
-      await store.expireLease(row.id, leasedBy, new Date(nowMs));
+      await store.expireLease(row.id, leasedBy, new Date(currentNowMs()));
     } catch (expireErr) {
       logger(`pi credit ${reason} expire failed ${row.jobKey}: ${errorMessage(expireErr)}`);
     }
   };
 
+  if (isPiCreditFenceError(err)) {
+    if (err.status === "cancelled") return "cancelled";
+    let current: SettleRow | undefined;
+    try {
+      current = await store.get(row.id);
+    } catch (readErr) {
+      logger(`pi credit fence reread failed ${row.jobKey}: ${errorMessage(readErr)}`);
+      return "handled";
+    }
+    if (current && (current.cancelRequested === true || current.state === "cancelled")) return "cancelled";
+    if (!current || current.state !== "leased" || current.leasedBy !== leasedBy) {
+      logger(`[diag] pi credit stale ${role} job=${row.jobKey} reason=lease-lost`);
+      return "handled";
+    }
+    if (current.resultMarkdown || current.resultReason || (current.error && !isBackoffMarker(current.error))) {
+      logger(`[diag] pi credit stale ${role} job=${row.jobKey} reason=result-settled`);
+      await expire("result");
+      return "handled";
+    }
+    logger(`[diag] pi credit stale ${role} job=${row.jobKey} reason=ownership-changed`);
+    await expire("stale");
+    return "handled";
+  }
+  if (!isPiCreditDeferError(err)) return "unhandled";
+  const nowMs = currentNowMs();
+  const rowPayload = (row as { payload?: unknown }).payload;
+  const expectedGeneration = err.generation ?? (rowPayload !== undefined ? payloadGenerationOf(rowPayload) : undefined);
   let fresh: SettleRow | undefined;
   try {
     fresh = await store.get(row.id);
   } catch (readErr) {
     logger(`pi credit defer reread failed ${row.jobKey}: ${errorMessage(readErr)}`);
-    await expire("reread");
     return "handled";
   }
   if (fresh && (fresh.cancelRequested === true || fresh.state === "cancelled")) return "cancelled";
@@ -91,23 +111,27 @@ export async function settlePiCreditFailure(opts: {
     logger(`[diag] pi credit stale ${role} job=${row.jobKey} reason=lease-lost`);
     return "handled";
   }
-  if (err.generation !== undefined && payloadGenerationOf(fresh.payload) !== err.generation) {
+  if (expectedGeneration !== undefined && payloadGenerationOf(fresh.payload) !== expectedGeneration) {
     logger(`[diag] pi credit stale ${role} job=${row.jobKey} reason=generation-changed`);
+    await expire("generation-changed");
     return "handled";
   }
   if (fresh.resultMarkdown || fresh.resultReason) {
     logger(`[diag] pi credit stale ${role} job=${row.jobKey} reason=result-settled`);
+    await expire("result");
     return "handled";
   }
   if (fresh.error && !isBackoffMarker(fresh.error)) {
     // Existing backoff markers (including credit waits) are replaceable; a
     // non-backoff error is a saved result.
     logger(`[diag] pi credit stale ${role} job=${row.jobKey} reason=result-settled`);
+    await expire("result");
     return "handled";
   }
   const backoffMs = err.kind === "fresh-checkout" ? 0 : Math.max(0, (err.untilMs ?? nowMs) - nowMs);
   const stamp = err.piAttempt ? { harnessMode: "pi" as const, piAttempt: err.piAttempt } : undefined;
-  const fence = err.generation !== undefined ? { generation: err.generation } : undefined;
+  const fence = expectedGeneration !== undefined ? { generation: expectedGeneration } : undefined;
+  let requeueFailure = "";
   try {
     const ok = await store.requeueInfra(
       row.id,
@@ -128,31 +152,57 @@ export async function settlePiCreditFailure(opts: {
       );
       return "handled";
     }
+    requeueFailure = "refused by ledger";
   } catch (requeueErr) {
-    logger(`pi credit defer requeue failed ${row.jobKey}: ${errorMessage(requeueErr)}`);
-    await expire("requeue");
-    return "handled";
+    requeueFailure = errorMessage(requeueErr);
+    logger(`pi credit defer requeue failed ${row.jobKey}: ${requeueFailure}`);
   }
   try {
     const after = await store.get(row.id);
     if (after && (after.cancelRequested === true || after.state === "cancelled")) return "cancelled";
-    if (!after || after.state !== "leased" || after.leasedBy !== leasedBy) {
+    if (!after) {
+      logger(`pi credit defer reconcile found no row ${row.jobKey}`);
+      return "handled";
+    }
+    if (after.state === "queued") {
+      if (
+        after.leasedBy == null &&
+        after.error === err.marker &&
+        (expectedGeneration === undefined || payloadGenerationOf(after.payload) === expectedGeneration)
+      ) {
+        logger(
+          err.kind === "fresh-checkout"
+            ? `[diag] pi credit-handoff-requeue ${role} job=${row.jobKey} pool=${err.pool} backoff=${backoffMs}`
+            : `[diag] pi credit-defer-requeue ${role} job=${row.jobKey} pool=${err.pool} backoff=${backoffMs}`
+        );
+      } else {
+        logger(`[diag] pi credit defer stopped ${role} job=${row.jobKey} reason=queued-state-confirmed`);
+      }
+      return "handled";
+    }
+    if (after.state !== "leased" || after.leasedBy !== leasedBy) {
       logger(`[diag] pi credit stale ${role} job=${row.jobKey} reason=lease-lost`);
       return "handled";
     }
-    if (err.generation !== undefined && payloadGenerationOf(after.payload) !== err.generation) {
+    if (expectedGeneration !== undefined && payloadGenerationOf(after.payload) !== expectedGeneration) {
       logger(`[diag] pi credit stale ${role} job=${row.jobKey} reason=generation-changed`);
+      await expire("generation-changed");
       return "handled";
     }
     if (after.resultMarkdown || after.resultReason) {
       logger(`[diag] pi credit stale ${role} job=${row.jobKey} reason=result-settled`);
+      await expire("result");
       return "handled";
     }
-    logger(`pi credit defer requeue refused ${row.jobKey}: lease lost or generation changed`);
+    if (after.error && !isBackoffMarker(after.error)) {
+      logger(`[diag] pi credit stale ${role} job=${row.jobKey} reason=result-settled`);
+      await expire("result");
+      return "handled";
+    }
+    logger(`pi credit defer requeue refused ${row.jobKey}: ${requeueFailure || "lease lost or generation changed"}`);
     await expire("refused");
   } catch (rereadErr) {
     logger(`pi credit defer reconcile failed ${row.jobKey}: ${errorMessage(rereadErr)}`);
-    await expire("reconcile");
   }
   return "handled";
 }

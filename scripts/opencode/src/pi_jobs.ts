@@ -43,6 +43,8 @@ import {
   tipTracksAttachments,
   tipTracksEngineScratch,
 } from "./engine_scratch.ts";
+import { isGithubRateLimitWaitMarker } from "./github_rate_limit.ts";
+import { isVisibilityWaitMarker } from "./github_visibility.ts";
 import { decideInfraRetry } from "./infra.ts";
 import { buildPiAttemptStamp, type PiAttemptRole, type PiAttemptStamp } from "./pi_attempt.ts";
 import { maybeQueuePiBodyOnlyReview } from "./pi_body_only_review.ts";
@@ -78,7 +80,7 @@ import {
   startPiWorkerProvenanceSession,
 } from "./pi_jobs_provenance.ts";
 import { PI_PARENT_GIT_EXPECTED_ORIGIN_ENV, piParentGitEnsureOriginPin, runPiParentGit } from "./pi_parent_git.ts";
-import { effectivePiRetryError } from "./pi_pool_hold.ts";
+import { effectivePiRetryError, isPiCreditWaitMarker } from "./pi_pool_hold.ts";
 import { guardAndPushPiWorkerBranch, settlePiClosedPrCheckoutSkip } from "./pi_pr_close.ts";
 import {
   checkPiHandoff,
@@ -561,6 +563,8 @@ export interface PiReviewJobOptions {
   deferOwnerGithubRateLimit?: boolean;
   /** Ledger cancellation check for a visibility-deferred due review. */
   isCancelRequested?: () => Promise<boolean>;
+  /** Due-lease ownership/generation/no-result recheck around visibility reads. */
+  isDueLeaseCurrent?: () => Promise<boolean>;
   /** Provider final retries keep today's visibility refusal (not deferred). */
   deferGithubVisibility?: boolean;
 }
@@ -1094,38 +1098,39 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
         pr.head.ref
       ).catch(() => null);
       const piRunner = `pi:${hop.route.name}`;
-      // The saved-outcome snapshot is for Gitea Pi recovery only (jumi#1382):
-      // GitHub Pi rows keep the live publisher policy and handover decision
-      // exactly as before, so no snapshot is built or persisted for them.
+      // The saved-outcome snapshot covers Pi recovery on both forges
+      // (jumi#1382, jumi#1384): the posted-status decision — including a
+      // one-round suggestion hold or a maintainer-question hold — is
+      // persisted before the first forge write, so a lost response,
+      // restart or reclaim replays that exact decision instead of
+      // re-deriving it from a latch the first attempt already consumed.
       let piPublication: Awaited<ReturnType<typeof buildPiReviewPublication>> | undefined;
-      if ((opts.forgeKind ?? "gitea") !== "github") {
-        piPublication = await buildPiReviewPublication({
-          api: opts.api,
-          owner: opts.owner,
-          repo: opts.repo,
-          prNumber: opts.prNumber,
-          botUsername: opts.config.botUsername,
-          pullRequest: pr,
-          automergeEnabled: opts.automergeEnabled,
-          skipLatches: opts.skipLatches,
-          ...(pr.user?.login !== undefined ? { prAuthor: pr.user.login } : {}),
-          markdown: piMarkdownWithNote,
-          runner: piRunner,
-          files,
-          sameFamilyDisclosure: piSameFamilyDisclosure,
-          previousFindings: priorContext.previousFindings,
-          reviewRound: piReviewRound,
-          ...(escalationBypassCheck ? { escalationBypassCheck } : {}),
-          ...(opts.config.blockingQuestionAuthors
-            ? { blockingQuestionAuthors: opts.config.blockingQuestionAuthors }
-            : {}),
-          ...(opts.config.trustedSenderLogins ? { trustedSenderLogins: opts.config.trustedSenderLogins } : {}),
-          log,
-        }).catch((err) => {
-          log(`pi review outcome unavailable: ${errorMessage(err)}`);
-          return undefined;
-        });
-      }
+      piPublication = await buildPiReviewPublication({
+        api: opts.api,
+        owner: opts.owner,
+        repo: opts.repo,
+        prNumber: opts.prNumber,
+        botUsername: opts.config.botUsername,
+        pullRequest: pr,
+        automergeEnabled: opts.automergeEnabled,
+        skipLatches: opts.skipLatches,
+        ...(pr.user?.login !== undefined ? { prAuthor: pr.user.login } : {}),
+        markdown: piMarkdownWithNote,
+        runner: piRunner,
+        files,
+        sameFamilyDisclosure: piSameFamilyDisclosure,
+        previousFindings: priorContext.previousFindings,
+        reviewRound: piReviewRound,
+        ...(escalationBypassCheck ? { escalationBypassCheck } : {}),
+        ...(opts.config.blockingQuestionAuthors
+          ? { blockingQuestionAuthors: opts.config.blockingQuestionAuthors }
+          : {}),
+        ...(opts.config.trustedSenderLogins ? { trustedSenderLogins: opts.config.trustedSenderLogins } : {}),
+        log,
+      }).catch((err) => {
+        log(`pi review outcome unavailable: ${errorMessage(err)}`);
+        return undefined;
+      });
       throwIfPiShutdownInterrupted({ ...opts, kind: "review" });
       // Durable accepted outcome under current ownership before any verdict
       // write: recovery reuses this exact markdown/runner/record instead of
@@ -1377,6 +1382,8 @@ export interface PiWorkerJobOptions {
   skipLatches?: import("./skip_latches.ts").SkipLatchStore;
   /** Ledger cancellation check for a visibility-deferred due follow-up. */
   isCancelRequested?: () => Promise<boolean>;
+  /** Due-lease ownership/generation/no-result recheck around visibility reads. */
+  isDueLeaseCurrent?: () => Promise<boolean>;
   /** Effective GitHub pickup label (`jumi` when unset). */
   pickupLabel?: string;
   /** Durable GitHub first-PR store + lease/generation/pickup binding (jumi#1395); production wires the ledger. */
@@ -1587,7 +1594,15 @@ export async function runPiWorkerJob(
       opts.owner,
       log,
       opts.config.configRequiredOwners,
-      opts.config
+      opts.config,
+      opts.forgeKind === "github" &&
+        opts.kind === "follow-up" &&
+        opts.prNumber !== undefined &&
+        (isVisibilityWaitMarker(opts.prevError) ||
+          isGithubRateLimitWaitMarker(opts.prevError) ||
+          isPiCreditWaitMarker(opts.prevError))
+        ? { deferGithubRateLimit: true }
+        : undefined
     );
     if (denied) {
       await upsertWorkerComment(

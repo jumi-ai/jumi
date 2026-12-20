@@ -1,6 +1,6 @@
 import { logDiagnostic } from "./diagnostics.ts";
 import { isNotFoundError } from "./forge_errors.ts";
-import { isGithubRateLimitError, isGithubRateLimitWaitError } from "./github_rate_limit.ts";
+import { isGithubLimit } from "./owner_rate_limit_defer.ts";
 import { parseRepoSettingsText, REPO_SETTINGS_PATH } from "./repo_settings.ts";
 import { errorMessage } from "./util/error.ts";
 
@@ -113,10 +113,6 @@ export function isTransientOwnerError(err: unknown): boolean {
     return true;
   }
   return false;
-}
-
-function isGithubLimit(err: unknown): boolean {
-  return isGithubRateLimitError(err) || isGithubRateLimitWaitError(err);
 }
 
 export async function withOwnerRetry<T>(

@@ -10,7 +10,7 @@
  */
 
 import { isNotFoundError } from "./forge_errors.ts";
-import { isGithubRateLimitError } from "./github_rate_limit.ts";
+import { isGithubLimit, markDeferredOwnerRateLimit } from "./owner_rate_limit_defer.ts";
 import { isMissingRequiredOwner, type OwnerDenialGate, type OwnerRequiredOwners } from "./owner_required_gate.ts";
 import {
   isTransientOwnerError,
@@ -78,7 +78,7 @@ export async function loadOwnerState(
   // any local retry or alias fallback so the tick can wait on it.
   const retryOwnerRead = <T>(op: () => Promise<T>): Promise<T> =>
     deferGithubRateLimit
-      ? withOwnerRetry(op, (err) => !isGithubRateLimitError(err) && isTransientOwnerError(err))
+      ? withOwnerRetry(op, (err) => !isGithubLimit(err) && isTransientOwnerError(err))
       : withOwnerRetry(op);
   // Try each settings repository in preference order (`.jumi` wins). A clean
   // file miss on the winner falls through to the alias so single-repo forges
@@ -91,7 +91,7 @@ export async function loadOwnerState(
       const info = await retryOwnerRead(() => getRepo.call(api, trimmedOwner, candidate));
       ownerRef = info?.default_branch?.trim() ? (info.default_branch as string).trim() : "";
     } catch (err) {
-      if (deferGithubRateLimit && isGithubRateLimitError(err)) throw err;
+      if (deferGithubRateLimit && isGithubLimit(err)) throw err;
       if (isNotFoundError(err)) continue;
       const msg = errorMessage(err);
       log?.(`owner settings unreadable for ${trimmedOwner}/${candidate}: ${msg}`);
@@ -113,7 +113,7 @@ export async function loadOwnerState(
         )
       );
     } catch (err) {
-      if (deferGithubRateLimit && isGithubRateLimitError(err)) throw err;
+      if (deferGithubRateLimit && isGithubLimit(err)) throw err;
       if (!isNotFoundError(err)) {
         const msg = errorMessage(err);
         if (sawUnreadable === undefined) sawUnreadable = msg;
@@ -256,21 +256,23 @@ export async function invalidHeadOwnerSettingsFailure(opts: {
   return undefined;
 }
 
-/** Worker-time owner denial: default-branch state only (no head check). Never throws. */
+/** Worker-time owner denial: default-branch state only (no head check). Never throws unless deferring a recognized GitHub limit. */
 export async function resolveOwnerWorkerDenial(
   api: OwnerSettingsFileApi | undefined,
   owner: string,
   log: (message: string) => void,
   requiredOwners?: OwnerRequiredOwners,
-  gate?: OwnerDenialGate | undefined | null
+  gate?: OwnerDenialGate | undefined | null,
+  readOpts?: { deferGithubRateLimit?: boolean }
 ): Promise<string | undefined> {
   try {
-    const state = await loadOwnerState(api, owner, log, requiredOwners, gate);
+    const state = await loadOwnerState(api, owner, log, requiredOwners, gate, readOpts);
     if (isOwnerDenied(state)) {
       log(`owner settings denied for ${ownerFileDisplay(owner)}: ${ownerDenialLogReason(owner, state)}`);
       return ownerDenialReason(owner, state);
     }
   } catch (err) {
+    if (readOpts?.deferGithubRateLimit && isGithubLimit(err)) throw markDeferredOwnerRateLimit(err);
     const detail = errorMessage(err);
     log(`owner settings unreadable for ${ownerFileDisplay(owner)}: ${detail}`);
     return ownerDenialReason(owner, { state: "unreadable", error: detail });
@@ -313,7 +315,7 @@ export async function resolveOwnerReviewDenial(
       return ownerDenialReason(owner, state);
     }
   } catch (err) {
-    if (readOpts?.deferGithubRateLimit && isGithubRateLimitError(err)) throw err;
+    if (readOpts?.deferGithubRateLimit && isGithubLimit(err)) throw err;
     const detail = errorMessage(err);
     log(`owner settings unreadable for ${ownerFileDisplay(owner)}: ${detail}`);
     return ownerDenialReason(owner, { state: "unreadable", error: detail });

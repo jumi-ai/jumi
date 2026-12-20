@@ -329,7 +329,8 @@ describe("saved verdict publication on GitHub", () => {
     return { ...config(), forge: "github" } as ServiceConfig;
   }
 
-  test("sticky fallback keeps the saved disclosure line once before the trailer", async () => {
+  test("Pi recovery keeps the saved disclosure line once before the trailer", async () => {
+    const reviews: string[] = [];
     const comments: string[] = [];
     const api = makeReviewApi({
       getPR: async () => makePR({ number: PR_NUMBER, head: makeBranch({ sha: HEAD }) }),
@@ -337,8 +338,9 @@ describe("saved verdict publication on GitHub", () => {
       listPullReviews: async () => [],
       listPullReviewComments: async () => [],
       listCommitStatuses: async () => [],
-      createPullReview: async () => {
-        throw new Error("native review unavailable");
+      createPullReview: async (_owner, _repo, _index, review) => {
+        reviews.push((review as { body?: string }).body ?? "");
+        return { id: 501 };
       },
       createIssueComment: async (_owner, _repo, _index, body) => {
         comments.push(body);
@@ -352,8 +354,9 @@ describe("saved verdict publication on GitHub", () => {
       () => undefined
     );
     expect(result.status).toBe("posted");
-    expect(comments).toHaveLength(1);
-    const body = comments[0] ?? "";
+    expect(comments).toHaveLength(0);
+    expect(reviews).toHaveLength(1);
+    const body = reviews[0] ?? "";
     expect(body.split(DISCLOSURE_LINE)).toHaveLength(2);
     expect(body.indexOf(DISCLOSURE_LINE)).toBeLessThan(body.indexOf("<!-- jumi-check: success"));
   });
@@ -367,15 +370,18 @@ describe("saved verdict publication on GitHub", () => {
         listPullReviewComments: async () => [],
         listCommitStatuses: async () => [],
       });
-      await publishPersistedJob(
-        api,
-        githubConfig(),
-        { ...row(DISCLOSED_MARKDOWN), harnessMode: "pi" } as ReviewJobRecord,
-        () => undefined
-      );
+      await expect(
+        publishPersistedJob(
+          api,
+          githubConfig(),
+          { ...row(DISCLOSED_MARKDOWN), harnessMode: "pi" } as ReviewJobRecord,
+          () => undefined
+        )
+      ).rejects.toThrow(/head moved|withholds writes|missing head|head unreadable/);
       expect(api.callsTo("createPullReview")).toHaveLength(0);
       expect(api.callsTo("createIssueComment")).toHaveLength(0);
       expect(api.callsTo("updateIssueComment")).toHaveLength(0);
+      expect(api.callsTo("createCommitStatus")).toHaveLength(0);
     }
   });
 });

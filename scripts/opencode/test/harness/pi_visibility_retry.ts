@@ -6,6 +6,7 @@ import { makeForgeApi } from "../../src/forge_fake.ts";
 import { attachGithubPrReadEvidence, GITHUB_PR_READ_EXHAUSTED_REASON } from "../../src/github_pr_read.ts";
 import {
   attachGithubRateLimitInfo,
+  encodeGithubRateLimitMarker,
   githubRateLimitInfoFromParts,
   isGithubRateLimitWaitMarker,
 } from "../../src/github_rate_limit.ts";
@@ -175,6 +176,8 @@ interface FakeState {
   ownerRepoError?: unknown;
   ownerRepoErrorAtRead?: number;
   ownerRepoReads: number;
+  ownerRepoErrorThrows: number;
+  onOwnerRepoRead?: (repo: string) => void;
   commentsError?: unknown;
   createIssueCommentError?: unknown;
   commitStatuses?: Array<{
@@ -195,6 +198,7 @@ function defaultState(nowMs: () => number): FakeState {
     repoResults: [{ kind: "value", value: publicRepo() }],
     repoReads: 0,
     ownerRepoReads: 0,
+    ownerRepoErrorThrows: 0,
     repoSawUnreadable: false,
     readsAfterUnknown: 0,
     unknownSeen: false,
@@ -256,10 +260,12 @@ function makeGitHubFake(state: FakeState, forge: HarnessForge = "github") {
     getRepo: async (owner: string, repo: string) => {
       if (repo !== REPO) {
         state.ownerRepoReads++;
+        state.onOwnerRepoRead?.(repo);
         if (
           state.ownerRepoError !== undefined &&
           (state.ownerRepoErrorAtRead === undefined || state.ownerRepoReads >= state.ownerRepoErrorAtRead)
         ) {
+          state.ownerRepoErrorThrows++;
           await state.onOwnerRepoLimitRead?.();
           throw state.ownerRepoError;
         }
@@ -2014,6 +2020,96 @@ export async function githubPrReadUnreadableReconcileStops(store: ReviewJobStore
       if (row?.resultReason != null || row?.resultMarkdown != null)
         throw new Error("unreadable reconcile saved a result");
       if (sessionCount(runCtx) !== 0) throw new Error("inference ran");
+    });
+  });
+}
+
+export async function followUpSecondOwnerLimitKeepsCarriedWait(
+  store: ReviewJobStore,
+  variant: "primary" | "secondary",
+  carried: "rate" | "unknown"
+): Promise<void> {
+  await withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" }, async () => {
+    const baseNow = Date.now() + 60_000;
+    const ctx = await makeContext(store, { kind: "follow-up", baseNow });
+    await withRunDirs(ctx, async (runCtx) => {
+      // The previous lease deferred before the second owner check: either a raw
+      // preflight GitHub limit (#1041 marker) or one unknown visibility read.
+      const seedLease = "visibility-seed";
+      const leased = await store.leaseJobById(runCtx.jobId, seedLease, 60_000, new Date(baseNow - 120_000));
+      if (!leased.leased) throw new Error(`seeded row could not be leased: ${leased.reason}`);
+      const seeded = await store.requeueInfra(
+        runCtx.jobId,
+        seedLease,
+        0,
+        carried === "rate"
+          ? encodeGithubRateLimitMarker(1, baseNow, baseNow + 90_000)
+          : "visibility-wait:1:0:0:-:read-error",
+        new Date(baseNow - 1)
+      );
+      if (!seeded) throw new Error("seeded row could not be requeued with the carried wait");
+      runCtx.now.ms = baseNow;
+      let jumiOwnerReads = 0;
+      let readsAtLimit = 0;
+      runCtx.state.onOwnerRepoRead = (repo) => {
+        if (repo !== ".jumi") return;
+        jumiOwnerReads++;
+        if (jumiOwnerReads !== 2) return;
+        readsAtLimit = runCtx.state.ownerRepoReads;
+        runCtx.state.ownerRepoError =
+          variant === "primary" ? primary403(baseNow, baseNow + 90_000) : secondary429(baseNow, 75);
+      };
+      const due = await runJob(runCtx);
+      if (due.exitCode !== 0) throw new Error(`${variant}/${carried} due exit ${due.exitCode}: ${due.reason}`);
+      const row = await store.get(runCtx.jobId);
+      if (row?.state !== "queued") {
+        throw new Error(`${variant}/${carried} expected queued wait, got ${row?.state}: ${row?.error}`);
+      }
+      if (!row.error || !isGithubRateLimitWaitMarker(row.error) || !isVisibilityWaitMarker(row.error)) {
+        throw new Error(`${variant}/${carried} second owner limit downgraded marker: ${row.error}`);
+      }
+      const expectedRateCount = carried === "rate" ? 2 : 1;
+      const expectedUnknownCount = carried === "rate" ? 0 : 1;
+      if (
+        !row.error.startsWith(`github-rate-limit-wait:${expectedRateCount}:`) ||
+        !row.error.includes(`:vis:${expectedUnknownCount}:`)
+      ) {
+        throw new Error(`${variant}/${carried} unexpected carried counts: ${row.error}`);
+      }
+      if (jumiOwnerReads !== 2) {
+        throw new Error(`${variant}/${carried} second owner limit read ${jumiOwnerReads} settings repositories`);
+      }
+      if (runCtx.state.ownerRepoReads !== readsAtLimit) {
+        throw new Error(
+          `${variant}/${carried} read owner settings after the limit (${runCtx.state.ownerRepoReads} > ${readsAtLimit})`
+        );
+      }
+      if (runCtx.state.ownerRepoErrorThrows !== 1) {
+        throw new Error(
+          `${variant}/${carried} expected one limited owner call, got ${runCtx.state.ownerRepoErrorThrows}`
+        );
+      }
+      if (row.attempt !== 0) throw new Error(`${variant}/${carried} second owner limit changed attempt`);
+      if (sessionCount(runCtx) !== 0) throw new Error(`${variant}/${carried} second owner limit ran inference`);
+      const wait = (row.leasedUntil ?? 0) - runCtx.now.ms;
+      if (wait < (variant === "primary" ? 88_000 : 73_000)) {
+        throw new Error(`${variant}/${carried} second owner limit lost stated wait: ${wait}`);
+      }
+      await advanceToDue(runCtx);
+      runCtx.state.ownerRepoError = undefined;
+      runCtx.state.ownerRepoErrorAtRead = undefined;
+      runCtx.state.onOwnerRepoRead = undefined;
+      runCtx.state.repoResults = [{ kind: "throw", error: new Error("network down") }];
+      const next = await runJob(runCtx);
+      if (next.exitCode !== 0) throw new Error(`${variant}/${carried} next exit ${next.exitCode}: ${next.reason}`);
+      const after = await store.get(runCtx.jobId);
+      const nextUnknown = carried === "rate" ? 1 : 2;
+      const nextRate = carried === "rate" ? 2 : 1;
+      if (!after || !String(after.error ?? "").startsWith(`visibility-wait:${nextUnknown}:${nextRate}:`)) {
+        throw new Error(`${variant}/${carried} expected unknown count ${nextUnknown}, got ${after?.error}`);
+      }
+      assertWaiting(after, nextUnknown === 1 ? 60_000 : 120_000, runCtx.now.ms);
+      if (sessionCount(runCtx) !== 0) throw new Error(`${variant}/${carried} ran inference on next unknown`);
     });
   });
 }
