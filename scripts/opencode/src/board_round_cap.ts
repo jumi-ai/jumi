@@ -2,11 +2,13 @@ import { hasLabel } from "./assignee.ts";
 import { MAX_CONFLICT_ROUNDS } from "./conflict.ts";
 import { MAX_FOLLOWUP_ROUNDS } from "./followup.ts";
 import { extractWorkingIssueNumber } from "./gitea_issues.ts";
-import { reviewHasCurrentBlockingWork } from "./handover.ts";
 import type { Pull } from "./ports.ts";
 import { parseSkipWhy } from "./pr_decision.ts";
 import { resolveRepoPolicy } from "./repo_policy.ts";
+import { isRepoUnreadableMergedLoad } from "./repo_settings.ts";
+import { resolveReviewFacts } from "./review_facts.ts";
 import type { IssueJobPayload, ReviewJobStore } from "./review_jobs.ts";
+import type { ReviewRecord } from "./review_verdict_store.ts";
 import type { RoundCapLatchedIssue } from "./round_cap_settlement.ts";
 import type { RouterSitRecord } from "./router_sits.ts";
 
@@ -35,6 +37,7 @@ interface BoardFeedbackPolicy {
   pickupLabel: string;
   cloneUrl: string;
   defaultBranch: string;
+  blockingQuestionAuthors: string[];
 }
 
 /** Effective ceiling + pickup label from the default-branch repo policy. Throws on unreadable evidence. */
@@ -61,11 +64,20 @@ async function resolveBoardFeedbackPolicy(
   if (policy.status === "invalid") {
     throw new Error(policy.error ?? "repo settings invalid");
   }
+  // An unreadable repository file (thrown through, or merged over the owner
+  // file with safeguards) leaves the effective ceiling unknown: never reset
+  // from the fallback/deployment ceiling (#1420).
+  if (policy.status === "unreadable" || isRepoUnreadableMergedLoad(policy.load)) {
+    throw new Error("repo settings unreadable");
+  }
   return {
     ceiling: policy.maxFollowupRounds,
     pickupLabel: policy.pickupLabel,
     cloneUrl: repoInfo.clone_url ?? "",
     defaultBranch,
+    blockingQuestionAuthors: policy.blockingQuestionAuthors
+      .map((login) => login.trim())
+      .filter((login) => login !== ""),
   };
 }
 
@@ -98,6 +110,145 @@ export function isRoundCapFeedbackDisabled(
   return (
     sitReason === "implement-latch" && stuckReason.trim() === TOO_MANY_FOLLOWUP_ROUNDS_REASON && feedbackCeiling === 0
   );
+}
+
+/**
+ * Board-read effect resolver for a round-cap sit (#1420): run the same live
+ * plan the confirmation handler runs and name the job it would queue, so a
+ * live unmergeable closer offers the conflict effect the handler requires
+ * instead of the follow-up effect derived from the latch text alone.
+ * Undefined (fall back to the reason-derived effect) on any refusal or
+ * failed lookup; the confirmation recheck stays authoritative.
+ */
+export function makeBoardRoundCapEffectResolver(
+  store: ReviewJobStore,
+  forgeApi: unknown,
+  forgeKind: string | undefined,
+  deploymentMaxFollowupRounds?: number
+): ((owner: string, repo: string, issueNumber: number) => Promise<string | undefined>) | undefined {
+  const api = forgeApi as BoardRepoForge | undefined;
+  if (!api || (forgeKind ?? "").trim().toLowerCase() !== "github") return undefined;
+  const cache = new Map<string, Promise<string | undefined>>();
+  return (owner: string, repo: string, issueNumber: number) => {
+    const key = `${owner.toLowerCase()}/${repo.toLowerCase()}#${issueNumber}`;
+    let pending = cache.get(key);
+    if (!pending) {
+      pending = (async (): Promise<string | undefined> => {
+        try {
+          const planned = await planRoundCapFeedbackKick({
+            store,
+            forgeApi: api,
+            owner,
+            repo,
+            issueNumber,
+            ...(deploymentMaxFollowupRounds !== undefined ? { deploymentMaxFollowupRounds } : {}),
+            logger: () => {},
+            actor: "board-read",
+          });
+          if (!planned.ok) return undefined;
+          return planned.plan.kind === "conflict" ? STUCK_CONFLICT_EFFECT : STUCK_FOLLOWUP_EFFECT;
+        } catch {
+          return undefined;
+        }
+      })();
+      cache.set(key, pending);
+    }
+    return pending;
+  };
+}
+
+/** Current blocking work for the kick recheck (#1420). Green/maintainer-only never qualifies. */
+function reviewHasCurrentBlockingWork(
+  markdown: string | null | undefined,
+  record?: ReviewRecord | null,
+  prAuthorLogin?: string | undefined | null,
+  blockingAuthors?: readonly string[] | undefined | null
+): boolean {
+  if (!markdown && !record) return false;
+  const facts = resolveReviewFacts({ body: markdown, record, prAuthorLogin, blockingAuthors }).facts;
+  if (facts.viewIncomplete) return false;
+  if (facts.viewState === "failure") return true;
+  // An ordinary ❓ blocks only from an allowlisted author; a plain question
+  // on a green review is advisory, never current blocking work.
+  return facts.viewBlockingQuestionCount > 0;
+}
+
+/** Skip latch as the board read needs it: reason plus generation for the kick fence. */
+export interface BoardSkipLatch {
+  skipReason: string | null;
+  generation?: number;
+}
+
+/** Best-effort stuck latch for an implement-latch sit. Never fails the board read. */
+export async function stuckLatchForSit(
+  store: { readIssueSkipLatch?: (owner: string, repo: string, issueNumber: number) => Promise<BoardSkipLatch> },
+  sit: RouterSitRecord
+): Promise<BoardSkipLatch> {
+  if (sit.reason !== "implement-latch") return { skipReason: null };
+  try {
+    const latch = await store.readIssueSkipLatch?.(sit.owner, sit.repo, sit.number);
+    return { skipReason: latch?.skipReason ?? null, generation: latch?.generation };
+  } catch {
+    return { skipReason: null };
+  }
+}
+
+/** Live board-display resolvers shared by the HTTP and MCP board reads. */
+export interface BoardDisplayResolvers {
+  feedbackCeilingFor?: (owner: string, repo: string) => Promise<number | undefined>;
+  roundCapEffectFor?: (owner: string, repo: string, issueNumber: number) => Promise<string | undefined>;
+}
+
+/**
+ * Ceiling and planned effect for one round-cap sit row. Both stay undefined
+ * off a round-cap latch or without the matching resolver.
+ */
+export async function resolveRoundCapSitDisplay(
+  opts: BoardDisplayResolvers | undefined,
+  sit: RouterSitRecord,
+  stuckReason: string | null | undefined
+): Promise<{ feedbackCeiling?: number; roundCapEffect?: string }> {
+  if (sit.reason !== "implement-latch" || (stuckReason ?? "").trim() !== TOO_MANY_FOLLOWUP_ROUNDS_REASON) return {};
+  const feedbackCeiling = opts?.feedbackCeilingFor
+    ? await opts.feedbackCeilingFor(sit.owner, sit.repo).catch(() => undefined)
+    : undefined;
+  const roundCapEffect =
+    opts?.roundCapEffectFor && feedbackCeiling !== 0
+      ? await opts.roundCapEffectFor(sit.owner, sit.repo, sit.number).catch(() => undefined)
+      : undefined;
+  return { feedbackCeiling, roundCapEffect };
+}
+
+/** Expected-latch fields a stuck confirmation sends back (reason + generation shown on the row). */
+export function stuckKickExpectation(
+  stuckReason: string | null | undefined,
+  generation?: number
+): { expectedSkipReason?: string; expectedGeneration?: number } {
+  const trimmed = (stuckReason ?? "").trim();
+  return {
+    ...(trimmed !== "" ? { expectedSkipReason: trimmed } : {}),
+    ...(generation !== undefined && Number.isInteger(generation) && generation >= 0
+      ? { expectedGeneration: generation }
+      : {}),
+  };
+}
+
+/** Expected-latch fields kept from a peer board payload; anything malformed is dropped. */
+export function peerKickExpectation(kick: { expectedSkipReason?: unknown; expectedGeneration?: unknown }): {
+  expectedSkipReason?: string;
+  expectedGeneration?: number;
+} {
+  const trimmed = typeof kick.expectedSkipReason === "string" ? kick.expectedSkipReason.trim() : "";
+  const generation =
+    typeof kick.expectedGeneration === "number" &&
+    Number.isInteger(kick.expectedGeneration) &&
+    kick.expectedGeneration >= 0
+      ? kick.expectedGeneration
+      : undefined;
+  return {
+    ...(trimmed !== "" ? { expectedSkipReason: trimmed.slice(0, 500) } : {}),
+    ...(generation !== undefined ? { expectedGeneration: generation } : {}),
+  };
 }
 
 /** Ceiling-only read for board display; unknown (undefined) on any failure. */
@@ -256,7 +407,19 @@ async function planRoundCapFeedbackKick(deps: {
     if (!reviewRow) continue;
     if ((reviewRow.headSha ?? "").trim() !== headSha) continue;
     if (reviewRow.harnessMode && reviewRow.harnessMode !== "pi") continue;
-    if (!reviewHasCurrentBlockingWork(reviewRow.resultMarkdown, reviewRow.resultJson)) continue;
+    const prAuthor =
+      pr.user && typeof pr.user === "object" && typeof (pr.user as { login?: unknown }).login === "string"
+        ? (pr.user as { login: string }).login
+        : undefined;
+    if (
+      !reviewHasCurrentBlockingWork(
+        reviewRow.resultMarkdown,
+        reviewRow.resultJson,
+        prAuthor,
+        policy.blockingQuestionAuthors
+      )
+    )
+      continue;
     if (await readMaintainerWait(store, owner, repo, prNumber)) {
       return {
         ok: false,
@@ -337,8 +500,6 @@ async function repairRoundCapSits(input: {
   return restored;
 }
 
-export { TOO_MANY_FOLLOWUP_ROUNDS_REASON };
-
 /** Confirm texts naming the job a stuck kick actually queues. */
 export const STUCK_FOLLOWUP_EFFECT = "Clear the stuck latch and queue follow-up on the open closer";
 export const STUCK_CONFLICT_EFFECT = "Clear the stuck latch and queue conflict resolution on the open closer";
@@ -380,14 +541,22 @@ export type RoundCapKickArgs = {
 };
 
 export type RoundCapKickPreparation =
-  { response: { status: number; body: Record<string, unknown> } } | { kickArgs: RoundCapKickArgs };
+  | { response: { status: number; body: Record<string, unknown> } }
+  | { kickArgs: RoundCapKickArgs }
+  | { expectedLatch: { expectedGeneration: number; expectedSkipReason: string } };
 
 /** Board-handler entry for the live recheck; see prepareRoundCapFeedbackKick. */
 export async function prepareBoardRoundCapKick(
   store: ReviewJobStore,
   forgeApi: BoardRepoForge | undefined,
   kickOpts: { forge?: string; maxFollowupRounds?: number } | undefined,
-  item: { owner: string; repo: string; number: number },
+  item: {
+    owner: string;
+    repo: string;
+    number: number;
+    expectedSkipReason?: string;
+    expectedGeneration?: number;
+  },
   confirmedEffect: string | undefined,
   logger: (message: string) => void,
   actor: string
@@ -401,6 +570,8 @@ export async function prepareBoardRoundCapKick(
       repo: item.repo,
       issueNumber: item.number,
       confirmedEffect,
+      expectedSkipReason: item.expectedSkipReason,
+      expectedGeneration: item.expectedGeneration,
       deploymentMaxFollowupRounds: kickOpts?.maxFollowupRounds,
       logger,
       actor,
@@ -419,6 +590,8 @@ async function prepareRoundCapFeedbackKick(input: {
   repo: string;
   issueNumber: number;
   confirmedEffect?: string;
+  expectedSkipReason?: string;
+  expectedGeneration?: number;
   deploymentMaxFollowupRounds?: number;
   logger: (message: string) => void;
   actor: string;
@@ -440,7 +613,35 @@ async function prepareRoundCapFeedbackKick(input: {
     input.logger(`stuck kick unavailable: ${errorMessage(err)}`);
     return { response: { status: 503, body: { error: "queue unavailable" } } };
   }
-  if (latch.skipReason !== TOO_MANY_FOLLOWUP_ROUNDS_REASON) return undefined;
+  // A confirmation that names the latch it was shown (reason and/or
+  // generation from the board item) must still match the current latch:
+  // a stale click never falls through to the unchecked legacy kick, which
+  // would clear a different (e.g. conflict-cap) latch from terminal history.
+  if (
+    (input.expectedSkipReason !== undefined && latch.skipReason !== input.expectedSkipReason) ||
+    (input.expectedGeneration !== undefined && latch.generation !== input.expectedGeneration)
+  ) {
+    const error = "Kick is stale: the latch changed since confirmation; refresh and confirm again.";
+    input.logger(`stuck kick stale-kick actor=${input.actor} ${owner}/${repo}#${issueNumber}: ${error}`);
+    return { response: { status: 409, body: { error, code: "stale-kick" } } };
+  }
+  if (latch.skipReason !== TOO_MANY_FOLLOWUP_ROUNDS_REASON) {
+    if (!latch.skipReason || latch.skipReason.trim() === "") return undefined;
+    // Another stuck latch on the GitHub factory: fence the legacy kick with
+    // the current latch so a race after this read cannot clear a latch the
+    // operator never confirmed, and refuse a confirmation whose effect no
+    // longer names the job this reason queues.
+    const determinedEffect =
+      parseSkipWhy(latch.skipReason).kickKind === "conflict" ? STUCK_CONFLICT_EFFECT : STUCK_FOLLOWUP_EFFECT;
+    if (input.confirmedEffect && input.confirmedEffect !== determinedEffect) {
+      const error = `Job kind changed: this reset now queues ${parseSkipWhy(latch.skipReason).kickKind} resolution. Refresh and confirm again.`;
+      input.logger(`stuck kick conflict actor=${input.actor} ${owner}/${repo}#${issueNumber}: ${error}`);
+      return { response: { status: 409, body: { error, code: "conflict" } } };
+    }
+    return {
+      expectedLatch: { expectedGeneration: latch.generation, expectedSkipReason: latch.skipReason },
+    };
+  }
   const planned = await planRoundCapFeedbackKick({
     store,
     forgeApi: input.forgeApi,

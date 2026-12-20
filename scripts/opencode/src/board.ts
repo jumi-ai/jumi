@@ -210,6 +210,8 @@ interface BoardKick {
   effect: string;
   /** Kick id the page must send back. Absent on legacy payloads. */
   kick: string;
+  expectedSkipReason?: string; // stuck reason shown on this row; the confirmation sends it back
+  expectedGeneration?: number; // stuck generation shown on this row; the confirmation sends it back
 }
 
 export interface BoardItem {
@@ -357,14 +359,20 @@ const SIT_KICK_IDS: Record<string, string> = {
   "push-unregistered": "sit-clear",
 };
 
-function kickForSit(reason: RouterSitReason, stuckReason?: string | null): BoardKick | undefined {
+function kickForSit(
+  reason: RouterSitReason,
+  stuckReason?: string | null,
+  expectedGeneration?: number,
+  effectOverride?: string
+): BoardKick | undefined {
   if (NO_KICK_SITS.has(reason)) return undefined;
   const effect =
     reason === "implement-latch"
-      ? stuckKickEffect(stuckReason)
+      ? (effectOverride ?? stuckKickEffect(stuckReason))
       : (SIT_KICK_EFFECTS[reason] ?? "Remove this board row only");
   const kick = SIT_KICK_IDS[reason] ?? "sit-clear";
-  return { effect, kick };
+  const expected = reason === "implement-latch" ? roundCap.stuckKickExpectation(stuckReason, expectedGeneration) : {};
+  return { effect, kick, ...expected };
 }
 
 /** Server-provided effect for the same-commit requeue kick. The page confirms this text. */
@@ -399,6 +407,7 @@ export const BOARD_KICK_CATALOG_VERSION: string = boardCatalogHash(
     followUpRequeue: FOLLOWUP_REQUEUE_KICK_EFFECT,
     blockedImplement: BLOCKED_IMPLEMENT_KICK_EFFECT,
     stuckConflict: roundCap.STUCK_CONFLICT_EFFECT,
+    stuckExpected: "expected-skip-reason-generation-v1",
     peerForward: "peer-kick-v2",
     bulk: BULK_CATALOG_SUFFIX,
   })
@@ -513,7 +522,9 @@ function sitItem(
   stuckReason?: string | null,
   maintainerWait?: { headSha: string } | null,
   hasMaintainerDetail?: boolean,
-  feedbackCeiling?: number
+  feedbackCeiling?: number,
+  stuckGeneration?: number,
+  roundCapEffect?: string
 ): { item: BoardItem; kickable: boolean } {
   const baseMessage = sitMessage(sit.reason);
   const trimmedStuck = (stuckReason ?? "").trim();
@@ -536,7 +547,7 @@ function sitItem(
   };
   if (forge) item.forge = forge;
   applyMaintainerWaitDecoration(item, sit.reason, maintainerWait, hasMaintainerDetail);
-  const kick = feedbackDisabled ? undefined : kickForSit(sit.reason, stuckReason);
+  const kick = feedbackDisabled ? undefined : kickForSit(sit.reason, stuckReason, stuckGeneration, roundCapEffect);
   if (kick) item.kick = kick;
   return { item, kickable: kick !== undefined };
 }
@@ -550,7 +561,7 @@ export interface BoardStore {
   /** Newest rows for a number (either identity), for the failed-follow-up head check. */
   listRowsForNumber?(owner: string, repo: string, number: number, limit?: number): Promise<ReviewJobRecord[]>;
   /** Stuck skip reason per issue, when the ledger tracks it. Lets an implement-latch sit name conflict resolution. */
-  readIssueSkipLatch?(owner: string, repo: string, issueNumber: number): Promise<{ skipReason: string | null }>;
+  readIssueSkipLatch?(owner: string, repo: string, issueNumber: number): Promise<roundCap.BoardSkipLatch>;
   listRoundCapLatchedIssues?(limit?: number): Promise<roundCap.RoundCapLatchedIssue[]>;
   /** Strict-refresh slots whose retry budget is exhausted. Surfaced as needs_kick. */
   strictSlots?: {
@@ -573,17 +584,6 @@ export interface BoardStore {
     getMaintainerWait?(owner: string, repo: string, prNumber: number): Promise<{ headSha: string } | undefined>;
     remember?(owner: string, repo: string, number: number, reason: RouterSitReason): Promise<void>;
   };
-}
-
-/** Best-effort stuck reason for an implement-latch sit. Never fails the board read. */
-async function stuckReasonForSit(store: BoardStore, sit: RouterSitRecord): Promise<string | null> {
-  if (sit.reason !== "implement-latch") return null;
-  try {
-    const latch = await store.readIssueSkipLatch?.(sit.owner, sit.repo, sit.number);
-    return latch?.skipReason ?? null;
-  } catch {
-    return null;
-  }
 }
 
 function requeueMessage(state: string, reason: string): string {
@@ -656,11 +656,13 @@ export function isBoardRepoInScope(owner: string, repo: string, scope?: BoardRep
   return true;
 }
 
+export type BuildBoardGroupsOpts = roundCap.BoardDisplayResolvers;
+
 export async function buildBoardGroups(
   store: BoardStore,
   forge?: string,
   scope?: BoardRepoScope | null,
-  opts?: { feedbackCeilingFor?: (owner: string, repo: string) => Promise<number | undefined> }
+  opts?: BuildBoardGroupsOpts
 ): Promise<BoardGroups> {
   const [inflight, sits, terminals, terminalImplements, terminalFollowUps, closedPulls] = await Promise.all([
     // Fetch up to the ledger cap (500) so a long queue reports an exact
@@ -833,12 +835,12 @@ export async function buildBoardGroups(
   sits.push(...(await roundCap.repairBoardRoundCapSits(store, sits, inflightKeys)));
   // Resolve stuck reasons up front so an implement-latch sit on a
   // conflict-capped latch names conflict resolution in its kick effect.
-  const stuckReasons = new Map<string, string | null>();
+  const stuckReasons = new Map<string, { skipReason: string | null; generation?: number }>();
   await Promise.all(
     sits.map(async (sit) => {
       stuckReasons.set(
         `${sit.owner.toLowerCase()}/${sit.repo.toLowerCase()}#${sit.number}`,
-        await stuckReasonForSit(store, sit)
+        await roundCap.stuckLatchForSit(store, sit)
       );
     })
   );
@@ -855,17 +857,21 @@ export async function buildBoardGroups(
     if (await shouldSuppressBoardSit(sitCtx, sit, key)) continue;
     if (await isBoardCandidateClosed(store.sits, closedKeys, sit.owner, sit.repo, sit.number, key)) continue;
     const detail = sit.reason === "waiting-maintainer" ? maintainerByKey.get(key) : undefined;
+    const stuckLatch = stuckReasons.get(key) ?? { skipReason: null };
+    const { feedbackCeiling, roundCapEffect } = await roundCap.resolveRoundCapSitDisplay(
+      opts,
+      sit,
+      stuckLatch.skipReason
+    );
     const { item, kickable } = sitItem(
       sit,
       forge,
-      stuckReasons.get(key) ?? null,
+      stuckLatch.skipReason,
       detail ?? null,
       sit.reason === "waiting-maintainer" ? hasMaintainerTable : undefined,
-      opts?.feedbackCeilingFor &&
-        sit.reason === "implement-latch" &&
-        (stuckReasons.get(key) ?? "").trim() === roundCap.TOO_MANY_FOLLOWUP_ROUNDS_REASON
-        ? await opts.feedbackCeilingFor(sit.owner, sit.repo).catch(() => undefined)
-        : undefined
+      feedbackCeiling,
+      stuckLatch.generation,
+      roundCapEffect
     );
     if (kickable) needs_kick.push(item);
     else sitting.push(item);
@@ -913,10 +919,12 @@ function sanitizeBoardItem(value: unknown, fallbackForge: string): BoardItem | u
   if (typeof rec.createdAt === "number" && Number.isFinite(rec.createdAt)) item.createdAt = rec.createdAt;
   if (rec.failingVerdict === true) item.failingVerdict = true;
   if (rec.bulkEligible === true) item.bulkEligible = true;
-  const kick = rec.kick as { effect?: unknown; kick?: unknown } | undefined;
+  const kick = rec.kick as
+    | { effect?: unknown; kick?: unknown; expectedSkipReason?: unknown; expectedGeneration?: unknown }
+    | undefined;
   if (kick && typeof kick === "object" && typeof kick.effect === "string" && kick.effect.trim() !== "") {
     const id = typeof kick.kick === "string" && kick.kick.trim() !== "" ? kick.kick.trim() : "sit-clear";
-    item.kick = { effect: kick.effect, kick: id };
+    item.kick = { effect: kick.effect, kick: id, ...roundCap.peerKickExpectation(kick) };
   }
   return item;
 }
@@ -1202,6 +1210,8 @@ const FORWARD_BODY_FIELDS = new Set([
   "idempotency_key",
   "idempotency-key",
   "effect",
+  "expectedSkipReason",
+  "expectedGeneration",
 ]);
 
 function sanitizeForwardBody(body: unknown): Record<string, unknown> {
@@ -2010,6 +2020,8 @@ function confirmBlock(item, data, confirmIdPrefix) {
         else if (typeof item.headSha === "string" && item.headSha.trim() !== "") payload.commit = item.headSha;
         if (kickId) payload.kick = kickId;
         if (item.kick && typeof item.kick.effect === "string") payload.effect = item.kick.effect;
+        if (item.kick && typeof item.kick.expectedSkipReason === "string" && item.kick.expectedSkipReason.trim() !== "") payload.expectedSkipReason = item.kick.expectedSkipReason;
+        if (item.kick && typeof item.kick.expectedGeneration === "number") payload.expectedGeneration = item.kick.expectedGeneration;
         payload.idempotencyKey = idempotencyKey;
         const res = await fetch("/api/board/kick", {
           method: "POST",
@@ -2458,6 +2470,13 @@ export function createBoardFetchHandler(deps: BoardHandlerDeps) {
       localForge,
       deps.maxFollowupRounds
     );
+    const roundCapEffectFor = roundCap.makeBoardRoundCapEffectResolver(
+      deps.store,
+      deps.forgeApi,
+      localForge,
+      deps.maxFollowupRounds
+    );
+    const boardOpts: BuildBoardGroupsOpts = { feedbackCeilingFor, roundCapEffectFor };
     const url = new URL(request.url);
     if (url.pathname === "/healthz") return json(200, { ok: true });
     const pathname = normalizePathname(url.pathname);
@@ -2484,6 +2503,8 @@ export function createBoardFetchHandler(deps: BoardHandlerDeps) {
         secrets: deps.mcpSecrets ?? [],
         logger,
         canKick,
+        feedbackCeilingFor,
+        roundCapEffectFor,
         ...(deps.githubAppWarnings !== undefined ? { githubAppWarnings: [...deps.githubAppWarnings] } : {}),
         runKick: async (body: unknown, idempotencyKey: string) => {
           // Inner kick logs echo the refusal `why`, which can carry a
@@ -2509,6 +2530,7 @@ export function createBoardFetchHandler(deps: BoardHandlerDeps) {
             actor: BOARD_MCP_KICK_ACTOR,
             localForge,
             scope: deps.scope,
+            boardOpts,
           });
         },
       });
@@ -2588,6 +2610,7 @@ export function createBoardFetchHandler(deps: BoardHandlerDeps) {
         peerToken,
         fetchFn,
         peerTimeoutMs,
+        boardOpts,
       });
     }
     // Device login for one homelab ordinal (Grok and Codex). Not a kick:
@@ -2645,7 +2668,7 @@ export function createBoardFetchHandler(deps: BoardHandlerDeps) {
         if (!hasBearerAuth(request, peerToken)) return json(401, { error: "missing bearer" });
         let groups: BoardGroups;
         try {
-          const localGroups = await buildBoardGroups(deps.store, localForge, deps.scope, { feedbackCeilingFor });
+          const localGroups = await buildBoardGroups(deps.store, localForge, deps.scope, boardOpts);
           groups = withForgeGroups(localGroups, localForge);
         } catch (err) {
           logger(`board unavailable: ${errorMessage(err)}`);
@@ -2680,7 +2703,7 @@ export function createBoardFetchHandler(deps: BoardHandlerDeps) {
       if (!username) return json(401, { error: "missing edge identity" });
       let groups: BoardGroups;
       try {
-        const localGroups = await buildBoardGroups(deps.store, localForge, deps.scope, { feedbackCeilingFor });
+        const localGroups = await buildBoardGroups(deps.store, localForge, deps.scope, boardOpts);
         groups = withForgeGroups(localGroups, localForge);
       } catch (err) {
         logger(`board unavailable: ${errorMessage(err)}`);
@@ -2735,7 +2758,7 @@ export function createBoardFetchHandler(deps: BoardHandlerDeps) {
         if (!hasBearerAuth(request, peerToken)) return json(401, { error: "missing bearer" });
         let groups: BoardGroups;
         try {
-          const localGroups = await buildBoardGroups(deps.store, localForge, deps.scope, { feedbackCeilingFor });
+          const localGroups = await buildBoardGroups(deps.store, localForge, deps.scope, boardOpts);
           groups = withForgeGroups(localGroups, localForge);
         } catch (err) {
           logger(`board unavailable: ${errorMessage(err)}`);
@@ -2772,13 +2795,13 @@ async function runLocalRecoveryRepair(
   store: ReviewJobStore,
   logger: (m: string) => void,
   forgeApi: BoardPullForge | undefined,
-  opts: { actor: string; localForge: string; scope?: BoardRepoScope | null }
+  opts: { actor: string; localForge: string; scope?: BoardRepoScope | null; boardOpts?: BuildBoardGroupsOpts }
 ): Promise<Response> {
   return runLocalRepair(store, logger, forgeApi, {
     actor: opts.actor,
     localForge: opts.localForge,
     scope: opts.scope,
-    loadGroups: (s, f, sc) => buildBoardGroups(s as ReviewJobStore, f, sc as BoardRepoScope),
+    loadGroups: (s, f, sc) => buildBoardGroups(s as ReviewJobStore, f, sc as BoardRepoScope, opts.boardOpts),
   });
 }
 
@@ -2795,6 +2818,7 @@ async function handleRecoveryRepair(
     peerToken?: string;
     fetchFn?: BoardFetchFn;
     peerTimeoutMs?: number;
+    boardOpts?: BuildBoardGroupsOpts;
   }
 ): Promise<Response> {
   return handleBoardRecoveryRepair(request, store, logger, forgeApi, {
@@ -2808,7 +2832,7 @@ async function handleRecoveryRepair(
     peerForge: PEER_FORGE,
     repairPath: BOARD_RECOVERY_REPAIR_PATH,
     maxBytes: PEER_KICK_MAX_BYTES,
-    loadGroups: (s, f, sc) => buildBoardGroups(s as ReviewJobStore, f, sc as BoardRepoScope),
+    loadGroups: (s, f, sc) => buildBoardGroups(s as ReviewJobStore, f, sc as BoardRepoScope, opts.boardOpts),
     isOriginAllowed: (req) => isAllowedBoardOrigin(req),
   });
 }

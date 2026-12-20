@@ -13,7 +13,15 @@ export interface StuckKickExecutionInput<R> {
   store: ReviewJobStore;
   forgeApi?: unknown;
   kickOpts?: { forge?: string; maxFollowupRounds?: number };
-  parsed: { owner: string; repo: string; number: number; kick: string; idempotencyKey: string };
+  parsed: {
+    owner: string;
+    repo: string;
+    number: number;
+    kick: string;
+    idempotencyKey: string;
+    expectedSkipReason?: string;
+    expectedGeneration?: number;
+  };
   actor: string;
   logger: (message: string) => void;
   delivery: string;
@@ -34,7 +42,13 @@ export async function executeStuckKick<R>(input: StuckKickExecutionInput<R>): Pr
     store,
     input.forgeApi as BoardRepoForge | undefined,
     input.kickOpts,
-    parsed,
+    {
+      owner: parsed.owner,
+      repo: parsed.repo,
+      number: parsed.number,
+      expectedSkipReason: parsed.expectedSkipReason,
+      expectedGeneration: parsed.expectedGeneration,
+    },
     typeof body.effect === "string" ? body.effect : undefined,
     logger,
     actor
@@ -42,6 +56,7 @@ export async function executeStuckKick<R>(input: StuckKickExecutionInput<R>): Pr
   if (preparation && "response" in preparation) return respond(preparation.response.status, preparation.response.body);
   const liveArgs: RoundCapKickArgs | undefined =
     preparation && "kickArgs" in preparation ? preparation.kickArgs : undefined;
+  const expectedLatch = preparation && "expectedLatch" in preparation ? preparation.expectedLatch : undefined;
   let outcome: Awaited<ReturnType<ReviewJobStore["stuckKick"]>>;
   try {
     outcome = await store.stuckKick({
@@ -52,7 +67,17 @@ export async function executeStuckKick<R>(input: StuckKickExecutionInput<R>): Pr
       actor,
       idempotencyKey: parsed.idempotencyKey,
       delivery,
-      ...(liveArgs ? liveArgs : mergeable !== undefined ? { mergeable } : {}),
+      ...(liveArgs
+        ? liveArgs
+        : {
+            ...(expectedLatch
+              ? {
+                  expectedGeneration: expectedLatch.expectedGeneration,
+                  expectedSkipReason: expectedLatch.expectedSkipReason,
+                }
+              : {}),
+            ...(mergeable !== undefined ? { mergeable } : {}),
+          }),
       ...(liveArgs || headSha === undefined ? {} : { headSha }),
     });
   } catch (err) {

@@ -35,7 +35,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { z } from "zod";
-import { type BoardItem, buildBoardGroups } from "./board.ts";
+import { type BoardItem, type BuildBoardGroupsOpts, buildBoardGroups } from "./board.ts";
 import { githubRateLimitMarkerResetAtMs, isGithubRateLimitWaitMarker } from "./github_rate_limit.ts";
 import type { ReviewJobStore } from "./review_jobs.ts";
 import { errorMessage } from "./util/error.ts";
@@ -90,6 +90,10 @@ export interface BoardMcpDeps {
    * tool error and never mutates the ledger.
    */
   canKick?: boolean;
+  /** Live follow-up ceiling per repository for round-cap display; same resolver as the HTTP board. */
+  feedbackCeilingFor?: BuildBoardGroupsOpts["feedbackCeilingFor"];
+  /** Live planned effect for a round-cap sit; same resolver as the HTTP board. */
+  roundCapEffectFor?: BuildBoardGroupsOpts["roundCapEffectFor"];
   /**
    * Runs one kick through the same body-level handlers as
    * `POST /api/board/kick` (same validation, refusals, kick-log entries and
@@ -141,7 +145,16 @@ function redactBoardItem(item: BoardItem, secrets: Array<string | undefined>): B
     ...(item.commit !== undefined ? { commit: redact(item.commit, secrets) } : {}),
     ...(item.headSha !== undefined ? { headSha: redact(item.headSha, secrets) } : {}),
     ...(item.kick !== undefined
-      ? { kick: { effect: redact(item.kick.effect, secrets), kick: redact(item.kick.kick, secrets) } }
+      ? {
+          kick: {
+            effect: redact(item.kick.effect, secrets),
+            kick: redact(item.kick.kick, secrets),
+            ...(item.kick.expectedSkipReason !== undefined
+              ? { expectedSkipReason: redact(item.kick.expectedSkipReason, secrets) }
+              : {}),
+            ...(item.kick.expectedGeneration !== undefined ? { expectedGeneration: item.kick.expectedGeneration } : {}),
+          },
+        }
       : {}),
   };
 }
@@ -232,7 +245,10 @@ function createBoardMcpServer(deps: BoardMcpDeps): McpServer {
       try {
         const owner = (args.owner ?? "").trim();
         const repo = (args.repo ?? "").trim();
-        const groups = await buildBoardGroups(store, forge, deps.scope);
+        const groups = await buildBoardGroups(store, forge, deps.scope, {
+          feedbackCeilingFor: deps.feedbackCeilingFor,
+          roundCapEffectFor: deps.roundCapEffectFor,
+        });
         const keep = (item: BoardItem): boolean =>
           (owner === "" || item.owner === owner) && (repo === "" || item.repo === repo);
         const in_progress = groups.in_progress.filter(keep).map((item) => redactBoardItem(item, secrets));
@@ -414,6 +430,20 @@ function createBoardMcpServer(deps: BoardMcpDeps): McpServer {
             .min(1)
             .describe("Kick id from the board row (sit-clear, the requeue id, reopen, implement, stuck)"),
           commit: z.string().optional().describe("Commit SHA (required for requeue kicks, as on the HTTP route)"),
+          effect: z
+            .string()
+            .optional()
+            .describe("Effect text from the board row kick payload (stuck kicks refuse a kind change)"),
+          expected_skip_reason: z
+            .string()
+            .optional()
+            .describe("expectedSkipReason from the board row kick payload (stuck kicks)"),
+          expected_generation: z
+            .number()
+            .int()
+            .nonnegative()
+            .optional()
+            .describe("expectedGeneration from the board row kick payload (stuck kicks)"),
           idempotency_key: z
             .string()
             .optional()
@@ -427,6 +457,9 @@ function createBoardMcpServer(deps: BoardMcpDeps): McpServer {
         number: number;
         kick: string;
         commit?: string;
+        effect?: string;
+        expected_skip_reason?: string;
+        expected_generation?: number;
         idempotency_key?: string;
         forge?: string;
       }) => {
@@ -452,6 +485,11 @@ function createBoardMcpServer(deps: BoardMcpDeps): McpServer {
             body.idempotency_key = args.idempotency_key.trim();
           }
           if (typeof args.forge === "string" && args.forge.trim() !== "") body.forge = args.forge.trim();
+          if (typeof args.effect === "string" && args.effect.trim() !== "") body.effect = args.effect.trim();
+          if (typeof args.expected_skip_reason === "string" && args.expected_skip_reason.trim() !== "") {
+            body.expectedSkipReason = args.expected_skip_reason.trim();
+          }
+          if (typeof args.expected_generation === "number") body.expectedGeneration = args.expected_generation;
           const response = await runKick(body, "");
           let payload: unknown = { error: "kick unavailable" };
           try {

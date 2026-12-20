@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { buildBoardGroups, createBoardFetchHandler } from "../src/board.ts";
 import { STUCK_CONFLICT_EFFECT, STUCK_FOLLOWUP_EFFECT } from "../src/board_round_cap.ts";
 import { readFollowUpLatch } from "../src/followup.ts";
@@ -34,6 +36,8 @@ const ADVISORY_MARKDOWN = "src/demo.ts:1: 🟡 risk: race on retry\n<!-- jumi-ch
 
 interface ApiOpts {
   repoYaml?: string;
+  ownerYaml?: string;
+  repoFileThrows?: boolean;
   headSha?: string;
   prState?: "open" | "closed";
   merged?: boolean;
@@ -51,7 +55,14 @@ function githubApi(opts: ApiOpts = {}) {
     capabilities: FORGE_CAPABILITIES.github,
     getRepo: async () => makeRepo({ default_branch: "main" }),
     getRepoFile: async (_owner: string, repo: string, path: string) => {
-      if (path !== ".jumi.yml" || repo !== REPO) return { found: false as const };
+      if (path !== ".jumi.yml") return { found: false as const };
+      if (repo === "jumi-config") {
+        return opts.ownerYaml !== undefined
+          ? { found: true as const, content: opts.ownerYaml }
+          : { found: false as const };
+      }
+      if (repo !== REPO) return { found: false as const };
+      if (opts.repoFileThrows) throw new Error("forge exploded \u2192 500");
       return opts.repoYaml !== undefined ? { found: true as const, content: opts.repoYaml } : { found: false as const };
     },
     getPR: async () =>
@@ -620,8 +631,14 @@ function liveForge(opts: ApiOpts & { getPrThrows?: boolean } = {}) {
         labels: opts.labels ?? [{ name: "jumi" }],
       }),
     getRepo: async () => makeRepo({ default_branch: "main", clone_url: "https://github.example/kirmanak/demo.git" }),
-    getRepoFile: async (_o: string, _r: string, path: string) =>
-      path === ".jumi.yml" && opts.repoYaml !== undefined ? { found: true, content: opts.repoYaml } : { found: false },
+    getRepoFile: async (_o: string, repo: string, path: string) => {
+      if (path !== ".jumi.yml") return { found: false };
+      if (repo === "jumi-config") {
+        return opts.ownerYaml !== undefined ? { found: true, content: opts.ownerYaml } : { found: false };
+      }
+      if (opts.repoFileThrows && repo === REPO) throw new Error("forge exploded \u2192 500");
+      return opts.repoYaml !== undefined ? { found: true, content: opts.repoYaml } : { found: false };
+    },
     closePullRequest: async () => ({}),
     reopenPullRequest: async () => ({}),
   };
@@ -754,9 +771,17 @@ describe("board round-cap feedback reset live recheck (#1420)", () => {
     expect(read.status).toBe(200);
     const readBody = (await read.json()) as { peers?: Record<string, { needs_kick?: Array<Record<string, unknown>> }> };
     const peerItems = readBody.peers?.github?.needs_kick ?? [];
-    expect(peerItems.some((item) => item.number === ISSUE && (item.kick as { kick?: string })?.kick === "stuck")).toBe(
-      true
+    const peerItem = peerItems.find(
+      (item) => item.number === ISSUE && (item.kick as { kick?: string })?.kick === "stuck"
     );
+    expect(peerItem).toBeDefined();
+    const peerKick = peerItem?.kick as {
+      effect?: string;
+      expectedSkipReason?: string;
+      expectedGeneration?: number;
+    };
+    expect(peerKick.expectedSkipReason).toBe(TOO_MANY_FOLLOWUP_ROUNDS);
+    expect(peerKick.expectedGeneration).toBeTypeOf("number");
     const kicked = await homelab(
       new Request("https://board.test/api/board/kick", {
         method: "POST",
@@ -767,7 +792,9 @@ describe("board round-cap feedback reset live recheck (#1420)", () => {
           number: ISSUE,
           forge: "github",
           kick: "stuck",
-          effect: STUCK_FOLLOWUP_EFFECT,
+          effect: peerKick.effect ?? STUCK_FOLLOWUP_EFFECT,
+          expectedSkipReason: peerKick.expectedSkipReason,
+          expectedGeneration: peerKick.expectedGeneration,
           idempotencyKey: "peer-kick-1",
         }),
       })
@@ -841,5 +868,280 @@ describe("board round-cap sit repair and zero display (#1420)", () => {
     const item = groups.sitting.find((entry) => entry.number === ISSUE);
     expect(item?.message).toContain("disabled (round limit 0)");
     expect(item?.kick).toBeUndefined();
+  });
+});
+
+const CONFLICT_CAP_REASON = "stuck: cannot resolve conflicts (3/3 conflict rounds)";
+const QUESTION_MARKDOWN = "src/demo.ts:1: \u2753 q: is the timeout intentional?\n<!-- jumi-check: success -->";
+
+async function githubBoardKickItem(
+  handler: ReturnType<typeof githubHandler>,
+  issueNumber = ISSUE
+): Promise<Record<string, unknown>> {
+  const res = await handler(new Request("https://board.test/api/board", { headers: { Authorization: "Bearer tok" } }));
+  expect(res.status).toBe(200);
+  const body = (await res.json()) as {
+    needs_kick?: Array<Record<string, unknown>>;
+    sitting?: Array<Record<string, unknown>>;
+  };
+  const item = [...(body.needs_kick ?? []), ...(body.sitting ?? [])].find((entry) => entry.number === issueNumber);
+  if (!item) throw new Error("board item missing");
+  return item;
+}
+
+function kickOf(item: Record<string, unknown>): {
+  effect?: string;
+  kick?: string;
+  expectedSkipReason?: string;
+  expectedGeneration?: number;
+} {
+  return (item.kick ?? {}) as {
+    effect?: string;
+    kick?: string;
+    expectedSkipReason?: string;
+    expectedGeneration?: number;
+  };
+}
+
+describe("round-cap confirmation effects name the planned job (#1440)", () => {
+  test("board offers the conflict effect on a live unmergeable closer and that confirmation lands", async () => {
+    const { store } = await latchedStore(3);
+    const handler = githubHandler(store, liveForge({ mergeable: false }));
+    const item = await githubBoardKickItem(handler);
+    const kick = kickOf(item);
+    expect(kick.kick).toBe("stuck");
+    expect(kick.effect).toBe(STUCK_CONFLICT_EFFECT);
+    expect(kick.expectedSkipReason).toBe(TOO_MANY_FOLLOWUP_ROUNDS);
+    expect(kick.expectedGeneration).toBeTypeOf("number");
+    const res = await handler(
+      boardKickRequest({
+        owner: OWNER,
+        repo: REPO,
+        number: ISSUE,
+        kick: "stuck",
+        effect: kick.effect,
+        expectedSkipReason: kick.expectedSkipReason,
+        expectedGeneration: kick.expectedGeneration,
+        idempotencyKey: "board-conflict-effect-1",
+      })
+    );
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as Record<string, unknown>;
+    expect(body.kind).toBe("conflict");
+    expect(await store.readIssueSkipLatch(OWNER, REPO, ISSUE)).toMatchObject({ skipReason: null });
+  });
+
+  test("board offers the follow-up effect on a mergeable closer", async () => {
+    const { store } = await latchedStore(3);
+    const handler = githubHandler(store, liveForge({ mergeable: true }));
+    const kick = kickOf(await githubBoardKickItem(handler));
+    expect(kick.effect).toBe(STUCK_FOLLOWUP_EFFECT);
+    expect(kick.expectedSkipReason).toBe(TOO_MANY_FOLLOWUP_ROUNDS);
+  });
+
+  test("stale confirmation after the latch became a conflict cap refuses stale-kick; the refreshed item lands", async () => {
+    const { store } = await latchedStore(3);
+    const handler = githubHandler(store, liveForge());
+    const staleKick = kickOf(await githubBoardKickItem(handler));
+    expect(staleKick.expectedSkipReason).toBe(TOO_MANY_FOLLOWUP_ROUNDS);
+    // A conflict wake allowed under the round-cap latch fails to its own cap
+    // and replaces the issue reason while the implement-latch sit stays.
+    await store.enqueueIssue(
+      makeIssueJob({ delivery: "d-conflict-term", mode: "conflict", prNumber: PR, headSha: HEAD, issueNumber: ISSUE })
+    );
+    const leased = await store.lease("worker-c", 60_000, new Date(), ["conflict"]);
+    if (!leased) throw new Error("conflict terminal lease failed");
+    await store.markPublished(leased.id, "worker-c", { state: "skipped", reason: CONFLICT_CAP_REASON });
+    await store.setIssueSkipReason(OWNER, REPO, ISSUE, CONFLICT_CAP_REASON);
+    await store.sits.remember(OWNER, REPO, ISSUE, "implement-latch");
+    const before = await store.readIssueSkipLatch(OWNER, REPO, ISSUE);
+    expect(before.skipReason).toBe(CONFLICT_CAP_REASON);
+
+    const stale = await handler(
+      boardKickRequest({
+        owner: OWNER,
+        repo: REPO,
+        number: ISSUE,
+        kick: "stuck",
+        effect: staleKick.effect,
+        expectedSkipReason: staleKick.expectedSkipReason,
+        expectedGeneration: staleKick.expectedGeneration,
+        idempotencyKey: "stale-conflict-cap-1",
+      })
+    );
+    expect(stale.status).toBe(409);
+    const staleBody = (await stale.json()) as Record<string, unknown>;
+    expect(staleBody.code).toBe("stale-kick");
+    expect(await store.readIssueSkipLatch(OWNER, REPO, ISSUE)).toEqual(before);
+    expect(store.rows.some((entry) => entry.kind === "conflict" && entry.state === "queued")).toBe(false);
+    expect(store.rows.some((entry) => entry.kind === "follow-up" && entry.state === "queued")).toBe(false);
+
+    const freshKick = kickOf(await githubBoardKickItem(handler));
+    expect(freshKick.effect).toBe(STUCK_CONFLICT_EFFECT);
+    expect(freshKick.expectedSkipReason).toBe(CONFLICT_CAP_REASON);
+    const ok = await handler(
+      boardKickRequest({
+        owner: OWNER,
+        repo: REPO,
+        number: ISSUE,
+        kick: "stuck",
+        effect: freshKick.effect,
+        expectedSkipReason: freshKick.expectedSkipReason,
+        expectedGeneration: freshKick.expectedGeneration,
+        idempotencyKey: "fresh-conflict-cap-1",
+      })
+    );
+    expect(ok.status).toBe(200);
+    const okBody = (await ok.json()) as Record<string, unknown>;
+    expect(okBody.kind).toBe("conflict");
+    expect(await store.readIssueSkipLatch(OWNER, REPO, ISSUE)).toMatchObject({ skipReason: null });
+  });
+});
+
+describe("round-cap blocking-work recheck counts only blocking questions (#1440)", () => {
+  async function questionLatchedStore(): Promise<MemoryReviewJobStore> {
+    const store = new MemoryReviewJobStore();
+    await seedLatch(store, 3);
+    const row = await publishedPiRow(store, "d-question", QUESTION_MARKDOWN);
+    // The green question review hands over nowhere (success trailer).
+    await handover(store, githubApi(), row, { markdown: QUESTION_MARKDOWN });
+    expect(await store.readIssueSkipLatch(OWNER, REPO, ISSUE)).toMatchObject({ skipReason: null });
+    await store.setIssueSkipReason(OWNER, REPO, ISSUE, TOO_MANY_FOLLOWUP_ROUNDS);
+    await store.sits.remember(OWNER, REPO, ISSUE, "implement-latch");
+    return store;
+  }
+
+  test("a plain question from a non-allowlisted author is not blocking work", async () => {
+    const store = await questionLatchedStore();
+    const handler = githubHandler(store, liveForge());
+    const kick = kickOf(await githubBoardKickItem(handler));
+    const before = await store.readIssueSkipLatch(OWNER, REPO, ISSUE);
+    const res = await handler(
+      boardKickRequest({
+        owner: OWNER,
+        repo: REPO,
+        number: ISSUE,
+        kick: "stuck",
+        effect: kick.effect,
+        expectedSkipReason: kick.expectedSkipReason,
+        expectedGeneration: kick.expectedGeneration,
+        idempotencyKey: "plain-question-1",
+      })
+    );
+    expect(res.status).toBe(409);
+    expect(await store.readIssueSkipLatch(OWNER, REPO, ISSUE)).toEqual(before);
+    expect(store.rows.some((entry) => entry.kind === "follow-up" && entry.state === "queued")).toBe(false);
+  });
+
+  test("the same question from an allowlisted author is blocking work and resets", async () => {
+    const store = await questionLatchedStore();
+    const handler = githubHandler(store, liveForge({ repoYaml: "blocking_question_authors:\n  - alice\n" }));
+    const kick = kickOf(await githubBoardKickItem(handler));
+    const res = await handler(
+      boardKickRequest({
+        owner: OWNER,
+        repo: REPO,
+        number: ISSUE,
+        kick: "stuck",
+        effect: kick.effect,
+        expectedSkipReason: kick.expectedSkipReason,
+        expectedGeneration: kick.expectedGeneration,
+        idempotencyKey: "blocking-question-1",
+      })
+    );
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as Record<string, unknown>;
+    expect(body.kind).toBe("follow-up");
+    expect(await store.readIssueSkipLatch(OWNER, REPO, ISSUE)).toMatchObject({ skipReason: null });
+  });
+});
+
+describe("round-cap unreadable repo settings hold settlement and reset (#1440)", () => {
+  test("a thrown repository-file read holds the handover; the readable retry latches", async () => {
+    const store = new MemoryReviewJobStore();
+    await seedLatch(store, 3);
+    const row = await publishedPiRow(store, "d-unreadable");
+    const opts: ApiOpts = { repoFileThrows: true };
+    const api = githubApi(opts);
+    await expect(handover(store, api, row)).rejects.toThrow(/round-cap settings unreadable/);
+    expect(await store.readIssueSkipLatch(OWNER, REPO, ISSUE)).toMatchObject({ skipReason: null });
+    expect(await store.sits.get(OWNER, REPO, ISSUE)).toBeUndefined();
+    expect(store.rows.some((entry) => entry.kind === "follow-up")).toBe(false);
+    opts.repoFileThrows = false;
+    await handover(store, api, row);
+    expect(await store.readIssueSkipLatch(OWNER, REPO, ISSUE)).toMatchObject({
+      skipReason: TOO_MANY_FOLLOWUP_ROUNDS,
+    });
+    expect(await store.sits.get(OWNER, REPO, ISSUE)).toMatchObject({ reason: "implement-latch" });
+  });
+
+  test("an owner-merged load with an unreadable repository file also holds", async () => {
+    const store = new MemoryReviewJobStore();
+    await seedLatch(store, 3);
+    const row = await publishedPiRow(store, "d-unreadable-owner");
+    const api = githubApi({ repoFileThrows: true, ownerYaml: "blocking_question_authors:\n  - alice\n" });
+    await expect(handover(store, api, row)).rejects.toThrow(/round-cap settings unreadable/);
+    expect(await store.readIssueSkipLatch(OWNER, REPO, ISSUE)).toMatchObject({ skipReason: null });
+    expect(store.rows.some((entry) => entry.kind === "follow-up")).toBe(false);
+  });
+
+  test("board reset answers 503 under unreadable settings and resets nothing", async () => {
+    for (const forge of [
+      liveForge({ repoFileThrows: true }),
+      liveForge({ repoFileThrows: true, ownerYaml: "blocking_question_authors:\n  - alice\n" }),
+    ]) {
+      const { store } = await latchedStore(3);
+      const handler = githubHandler(store, forge);
+      const before = await store.readIssueSkipLatch(OWNER, REPO, ISSUE);
+      const res = await handler(
+        boardKickRequest({ owner: OWNER, repo: REPO, number: ISSUE, kick: "stuck", idempotencyKey: "unreadable-kick" })
+      );
+      expect(res.status).toBe(503);
+      expect(await store.readIssueSkipLatch(OWNER, REPO, ISSUE)).toEqual(before);
+      expect(store.rows.some((entry) => entry.kind === "follow-up" && entry.state === "queued")).toBe(false);
+    }
+  });
+});
+
+describe("MCP board read at a zero round limit (#1440)", () => {
+  test("the board tool shows why feedback is disabled and offers no stuck reset", async () => {
+    const store = new MemoryReviewJobStore();
+    await store.setIssueSkipReason(OWNER, REPO, ISSUE, TOO_MANY_FOLLOWUP_ROUNDS);
+    await store.sits.remember(OWNER, REPO, ISSUE, "implement-latch");
+    const handler = createBoardFetchHandler({
+      store,
+      forge: "github",
+      peerToken: "tok",
+      mcpToken: "mcp-read-token",
+      forgeApi: liveForge({ repoYaml: "max_followup_rounds: 0\n" }) as never,
+      maxFollowupRounds: 3,
+      getGrantNotice: () => undefined,
+      logger: () => {},
+    });
+    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: handler });
+    const client = new Client({ name: "round-cap-mcp-test", version: "1.0.0" });
+    try {
+      const transport = new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${server.port}/mcp`), {
+        requestInit: { headers: { Authorization: "Bearer mcp-read-token" } },
+      });
+      await client.connect(transport);
+      const board = await client.callTool({ name: "board", arguments: {} });
+      expect(board.isError).toBeFalsy();
+      const rec = board as { content?: Array<{ type?: string; text?: string }> };
+      const text = rec.content?.[0]?.text;
+      if (typeof text !== "string") throw new Error("expected board text content");
+      const groups = JSON.parse(text) as {
+        needs_kick: Array<Record<string, unknown>>;
+        sitting: Array<Record<string, unknown>>;
+      };
+      expect(groups.needs_kick.some((entry) => entry.number === ISSUE)).toBe(false);
+      const item = groups.sitting.find((entry) => entry.number === ISSUE);
+      expect(item).toBeDefined();
+      expect(String(item?.message)).toContain("disabled (round limit 0)");
+      expect(item?.kick).toBeUndefined();
+      await client.close();
+    } finally {
+      server.stop(true);
+    }
   });
 });

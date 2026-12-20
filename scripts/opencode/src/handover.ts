@@ -13,6 +13,7 @@ import {
   isHeadSettingsFailureReason,
   isMaintainerQuestionsHoldEnabled,
   isOwnerFileUnreadableError,
+  isRepoUnreadableMergedLoad,
   type RepoSettingsLoad,
   repoMode,
 } from "./repo_settings.ts";
@@ -75,18 +76,6 @@ function isBlockingQuestionTrailer(
     resolveReviewFacts({ body: markdown, record, prAuthorLogin, blockingAuthors, ...(trust ? { trust } : {}) }).facts
       .viewBlockingQuestionCount > 0
   );
-}
-
-/** Current blocking work for the board kick recheck (#1420). Green/maintainer-only never qualifies. */
-export function reviewHasCurrentBlockingWork(
-  markdown: string | null | undefined,
-  record?: ReviewRecord | null
-): boolean {
-  if (!markdown && !record) return false;
-  const facts = resolveReviewFacts({ body: markdown, record }).facts;
-  if (facts.viewIncomplete) return false;
-  if (facts.viewState === "failure") return true;
-  return facts.nonMaintainerQuestionCount > 0;
 }
 
 /** Same-repository head: a fork (or a deleted fork head) never qualifies. */
@@ -362,6 +351,9 @@ export async function enqueueFollowUpFromReview(
   // backstop for jobs queued before the mode changed.
   const repo = await opts.api.getRepo(opts.row.owner, opts.row.repo);
   let repoSettings: RepoSettingsLoad = { state: "missing" };
+  // Unreadable repository settings (thrown read or owner-merged marker) leave
+  // the effective ceiling unknown: hold the round-cap settlement (#1420).
+  let repoSettingsUnreadable = false;
   let effectiveBlocking: readonly string[] | undefined = opts.blockingQuestionAuthors;
   const deploymentMaxFollowupRounds = opts.maxFollowupRounds ?? MAX_FOLLOWUP_ROUNDS;
   let policy = {
@@ -387,6 +379,7 @@ export async function enqueueFollowUpFromReview(
         { onUnreadable: "throw" }
       );
       repoSettings = repoPolicy.load;
+      if (isRepoUnreadableMergedLoad(repoSettings)) repoSettingsUnreadable = true;
       if (repoPolicy.status === "invalid") {
         opts.logger?.(
           `repo settings invalid for ${opts.row.owner}/${opts.row.repo}@${defaultBranch}: ${repoPolicy.error}`
@@ -411,6 +404,7 @@ export async function enqueueFollowUpFromReview(
       };
     } else {
       repoSettings = { state: "missing" };
+      repoSettingsUnreadable = true;
     }
   }
   // GitHub pickup label from the same default-branch read: Gitea keeps using
@@ -671,16 +665,21 @@ export async function enqueueFollowUpFromReview(
       forgeKind === "github" && opts.row.harnessMode === "pi" && closer !== undefined && !foreign && blockingReview;
     // #1420: still-current blocking GitHub Pi cap refusals latch atomically;
     // busy work throws below so the pending obligation retries next drain.
-    const settleEligible =
+    const settleCandidate =
       reportable &&
       opts.row.kind === "review" &&
       opts.row.state !== "cancelled" &&
       opts.row.state !== "queued" &&
-      repoSettings.state !== "invalid" &&
       pr.state === "open" &&
       !pr.merged &&
       pr.draft !== true &&
       isSameRepoPull(pr, opts.row.owner, opts.row.repo);
+    const settleEligible = settleCandidate && repoSettings.state !== "invalid" && !repoSettingsUnreadable;
+    if (settleCandidate && repoSettingsUnreadable && repoSettings.state !== "invalid") {
+      // Unreadable evidence: neither latch nor enqueue; throwing keeps the
+      // pending obligation for the next drain, like the busy path below.
+      throw new Error(`round-cap settings unreadable ${opts.row.owner}/${opts.row.repo}#${issueNumber}`);
+    }
     if (settleEligible) {
       const latchState = await opts.store.readIssueSkipLatch(opts.row.owner, opts.row.repo, issueNumber);
       const outcome = await opts.store.settleBlockingRoundCapHandover({
