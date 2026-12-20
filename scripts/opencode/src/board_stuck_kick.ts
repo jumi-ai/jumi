@@ -70,12 +70,18 @@ export async function executeStuckKick<R>(input: StuckKickExecutionInput<R>): Pr
       ...(liveArgs
         ? liveArgs
         : {
+            // Without a live preparation (e.g. the Gitea factory, where the
+            // GitHub round-cap recheck returns nothing) the confirmation's
+            // own expected latch still fences the kick in the store.
             ...(expectedLatch
               ? {
                   expectedGeneration: expectedLatch.expectedGeneration,
                   expectedSkipReason: expectedLatch.expectedSkipReason,
                 }
-              : {}),
+              : {
+                  ...(parsed.expectedGeneration !== undefined ? { expectedGeneration: parsed.expectedGeneration } : {}),
+                  ...(parsed.expectedSkipReason !== undefined ? { expectedSkipReason: parsed.expectedSkipReason } : {}),
+                }),
             ...(mergeable !== undefined ? { mergeable } : {}),
           }),
       ...(liveArgs || headSha === undefined ? {} : { headSha }),

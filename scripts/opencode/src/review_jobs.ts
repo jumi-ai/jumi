@@ -3613,7 +3613,7 @@ export class MemoryReviewJobStore implements ReviewJobStore {
           kickLogId: entry.id,
         };
       }
-      const feedbackReset = input.expectedGeneration !== undefined || input.expectedSkipReason !== undefined;
+      const feedbackReset = stuckKickTargetModule.isRoundCapFeedbackReset(latch.skipReason);
       const staleWhy = stuckKickTargetModule.feedbackResetStaleWhy(input, latch.generation ?? 0, latch.skipReason);
       if (staleWhy) {
         const entry = record(null, null, "stale-kick");
@@ -7991,7 +7991,7 @@ export class PgReviewJobStore implements ReviewJobStore {
             kickLogId: logged.id,
           } as StuckKickOutcome;
         }
-        const feedbackReset = input.expectedGeneration !== undefined || input.expectedSkipReason !== undefined;
+        const feedbackReset = stuckKickTargetModule.isRoundCapFeedbackReset(skipReason);
         const staleWhy = stuckKickTargetModule.feedbackResetStaleWhy(
           input,
           latchRows[0] ? num(latchRows[0].generation) : 0,

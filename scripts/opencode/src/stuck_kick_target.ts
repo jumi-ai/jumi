@@ -1,4 +1,5 @@
 import type { IssueJobPayload, ReviewJobRecord, StuckKickInput } from "./review_jobs.ts";
+import { TOO_MANY_FOLLOWUP_ROUNDS_REASON } from "./skip_why_texts.ts";
 import type { SqlClient } from "./sql_client.ts";
 import { asRows } from "./worker_pr_close.ts";
 
@@ -30,7 +31,17 @@ export type StuckKickTarget =
     }
   | { ok: false; code: "not-found" | "not-kickable"; why: string; terminalId: number | null };
 
-/** Stale-confirmation why for a feedback reset, or undefined when the latch still matches. */
+/**
+ * Whether a stuck kick is the round-cap feedback reset. Follows the stored
+ * latch reason only: the expected-latch fence guards the click for every
+ * reason, but payload normalization (and the closer-review refusal) is the
+ * round-cap reset's alone; other reasons replay the terminal payload verbatim.
+ */
+export function isRoundCapFeedbackReset(skipReason: string | null): boolean {
+  return skipReason === TOO_MANY_FOLLOWUP_ROUNDS_REASON;
+}
+
+/** Stale-confirmation fence why, or undefined when the latch still matches the confirmation. */
 export function feedbackResetStaleWhy(
   input: Pick<StuckKickInput, "expectedGeneration" | "expectedSkipReason">,
   generation: number,

@@ -349,6 +349,43 @@ describe("GitHub Pi round-cap handover settlement (#1420)", () => {
     expect(store.rows.filter((entry) => entry.kind === "follow-up")).toHaveLength(0);
   });
 
+  test("a reset landing during the cap forge calls cannot re-latch from the spent round", async () => {
+    const store = new MemoryReviewJobStore();
+    await seedLatch(store, 3);
+    const row = await publishedPiRow(store, "d-cap-race");
+    await recordPendingHandover(store, row.id, "posted");
+    const api = githubApi();
+    let cleared = false;
+    Object.assign(api, {
+      findStickyIssueComment: async () => {
+        if (!cleared) {
+          cleared = true;
+          await store.clearIssueSkipLatch(OWNER, REPO, ISSUE);
+        }
+        return undefined;
+      },
+    });
+    const drained = await resumePendingHandoffs(
+      store,
+      api,
+      makeConfig({ forge: "github", botUsername: "jumi" }),
+      () => {}
+    );
+    expect(cleared).toBe(true);
+    expect(drained).toEqual({ completed: 1, failed: 0 });
+    expect(await store.readIssueSkipLatch(OWNER, REPO, ISSUE)).toEqual({ generation: 1, skipReason: null });
+    expect(await store.sits.get(OWNER, REPO, ISSUE)).toBeUndefined();
+    expect(store.rows.some((entry) => entry.kind === "follow-up")).toBe(false);
+    const second = await resumePendingHandoffs(
+      store,
+      githubApi(),
+      makeConfig({ forge: "github", botUsername: "jumi" }),
+      () => {}
+    );
+    expect(second).toEqual({ completed: 0, failed: 0 });
+    expect(await store.readIssueSkipLatch(OWNER, REPO, ISSUE)).toEqual({ generation: 1, skipReason: null });
+  });
+
   test("same-SHA re-review alone never resets the counter; kick at 3/3 then 1/3 enqueues again", async () => {
     const { store, row } = await latchedStore(3);
     expect((await readFollowUpLatch(store.skipLatches, { owner: OWNER, repo: REPO, issueNumber: ISSUE })).round).toBe(
@@ -628,6 +665,66 @@ describe("stuck kick feedback reset in the ledger (#1420)", () => {
     expect(outcome.job.payload?.mergeOnly).toBeUndefined();
     expect(outcome.job.payload?.trigger).toEqual({ event: "review-failure", sender: "jumi" });
     expect(outcome.job.payload?.action).toBe("review-failure");
+  });
+
+  test("a fenced kick on a non-round-cap latch replays the terminal payload verbatim", async () => {
+    const { store } = await latchedStore(3);
+    const reason = "stuck: same finding repeated";
+    await store.enqueueIssue(
+      makeIssueJob({
+        delivery: "d-verbatim",
+        mode: "follow-up",
+        prNumber: PR,
+        headSha: "oldhead000",
+        issueNumber: ISSUE,
+        action: "issue_comment",
+        mergeOnly: true,
+        strictRefresh: true,
+        strictBaseSha: "base-sha-1",
+        trigger: { event: "issue_comment", commentId: 55, sender: "someone" },
+      })
+    );
+    const leased = await store.lease("worker-v", 60_000, new Date(), ["follow-up"]);
+    if (!leased) throw new Error("verbatim lease failed");
+    await store.markPublished(leased.id, "worker-v", { state: "skipped", reason });
+    await store.setIssueSkipReason(OWNER, REPO, ISSUE, reason);
+    await store.sits.remember(OWNER, REPO, ISSUE, "implement-latch");
+    // A closer review in flight no longer blocks this kick: only the
+    // round-cap feedback reset carries that refusal.
+    await store.enqueue(
+      makeJob({
+        owner: OWNER,
+        repo: REPO,
+        prNumber: PR,
+        headSha: "otherhead00000000000000000000000000001",
+        delivery: "d-review-inflight",
+      })
+    );
+    const latch = await store.readIssueSkipLatch(OWNER, REPO, ISSUE);
+    const outcome = await store.stuckKick({
+      owner: OWNER,
+      repo: REPO,
+      issueNumber: ISSUE,
+      kick: "stuck",
+      actor: "operator",
+      idempotencyKey: "verbatim-kick",
+      delivery: "verbatim-kick",
+      closerPrNumber: PR,
+      headSha: HEAD,
+      expectedGeneration: latch.generation,
+      expectedSkipReason: reason,
+    });
+    expect(outcome.status).toBe("ok");
+    if (outcome.status !== "ok") return;
+    expect(outcome.job.payload?.mergeOnly).toBe(true);
+    expect(outcome.job.payload?.strictRefresh).toBe(true);
+    expect(outcome.job.payload?.strictBaseSha).toBe("base-sha-1");
+    expect(outcome.job.payload?.action).toBe("issue_comment");
+    expect(outcome.job.payload?.trigger).toEqual({ event: "issue_comment", commentId: 55, sender: "someone" });
+    expect(await store.readIssueSkipLatch(OWNER, REPO, ISSUE)).toEqual({
+      generation: latch.generation + 1,
+      skipReason: null,
+    });
   });
 
   test("stale generation, wrong reason and competing review refuse without resetting", async () => {
@@ -921,6 +1018,66 @@ describe("board round-cap feedback reset live recheck (#1420)", () => {
     );
     expect(kicked.status).toBe(200);
     expect(await store.readIssueSkipLatch(OWNER, REPO, ISSUE)).toMatchObject({ skipReason: null });
+  });
+});
+
+describe("board stuck kick stale-confirmation fence on the Gitea factory (#1440)", () => {
+  test("stale expected latch refuses on Gitea and the fresh confirmation lands", async () => {
+    const { store } = await latchedStore(3);
+    await store.enqueueIssue(
+      makeIssueJob({ delivery: "d-gitea-term", mode: "follow-up", prNumber: PR, headSha: HEAD, issueNumber: ISSUE })
+    );
+    const leased = await store.lease("worker-g", 60_000, new Date(), ["follow-up"]);
+    if (!leased) throw new Error("gitea terminal lease failed");
+    await store.markPublished(leased.id, "worker-g", { state: "skipped", reason: TOO_MANY_FOLLOWUP_ROUNDS });
+    await store.setIssueSkipReason(OWNER, REPO, ISSUE, TOO_MANY_FOLLOWUP_ROUNDS);
+    await store.sits.remember(OWNER, REPO, ISSUE, "implement-latch");
+    const handler = createBoardFetchHandler({
+      store,
+      forge: "gitea",
+      peerToken: "tok",
+      forgeApi: liveForge() as never,
+      getGrantNotice: () => undefined,
+      logger: () => {},
+    });
+    const latch = await store.readIssueSkipLatch(OWNER, REPO, ISSUE);
+    const giteaKickRequest = (body: Record<string, unknown>) =>
+      new Request("https://board.test/api/board/kick", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Forwarded-User": "operator" },
+        body: JSON.stringify(body),
+      });
+    const stale = await handler(
+      giteaKickRequest({
+        owner: OWNER,
+        repo: REPO,
+        number: ISSUE,
+        kick: "stuck",
+        expectedSkipReason: TOO_MANY_FOLLOWUP_ROUNDS,
+        expectedGeneration: latch.generation + 9,
+        idempotencyKey: "gitea-stale-1",
+      })
+    );
+    expect(stale.status).toBe(409);
+    const staleBody = (await stale.json()) as Record<string, unknown>;
+    expect(staleBody.code).toBe("stale-kick");
+    expect(await store.readIssueSkipLatch(OWNER, REPO, ISSUE)).toEqual(latch);
+    expect(await store.sits.get(OWNER, REPO, ISSUE)).toMatchObject({ reason: "implement-latch" });
+    expect(store.rows.some((entry) => entry.kind === "follow-up" && entry.state === "queued")).toBe(false);
+    const ok = await handler(
+      giteaKickRequest({
+        owner: OWNER,
+        repo: REPO,
+        number: ISSUE,
+        kick: "stuck",
+        expectedSkipReason: TOO_MANY_FOLLOWUP_ROUNDS,
+        expectedGeneration: latch.generation,
+        idempotencyKey: "gitea-fresh-1",
+      })
+    );
+    expect(ok.status).toBe(200);
+    expect(await store.readIssueSkipLatch(OWNER, REPO, ISSUE)).toMatchObject({ skipReason: null });
+    expect(store.rows.filter((entry) => entry.kind === "follow-up" && entry.state === "queued")).toHaveLength(1);
   });
 });
 

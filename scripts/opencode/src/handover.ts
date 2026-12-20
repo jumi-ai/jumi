@@ -619,6 +619,23 @@ export async function enqueueFollowUpFromReview(
     issueNumber,
   });
   if (followUpLatch.round >= policy.maxFollowupRounds) {
+    const forgeKind = (opts.forgeKind ?? "").trim().toLowerCase() || (usesGithubPickup ? "github" : "gitea");
+    const blockingReview =
+      isCurrentHeadFailureTrailer(opts.markdown, record, handoverTrust) ||
+      isBlockingQuestionTrailer(opts.markdown, pr.user?.login, effectiveBlocking, record, handoverTrust);
+    const reportable =
+      forgeKind === "github" && opts.row.harnessMode === "pi" && closer !== undefined && !foreign && blockingReview;
+    // #1420: still-current blocking GitHub Pi cap refusals latch atomically; busy work throws below so the pending obligation retries next drain. The generation fence is read with the round decision, before the forge calls, so a reset landing during them settles stale instead of re-latching.
+    const settleCandidate =
+      reportable &&
+      opts.row.kind === "review" &&
+      opts.row.state !== "cancelled" &&
+      opts.row.state !== "queued" &&
+      roundCapCloserEligible({ pull: pr, owner: opts.row.owner, repo: opts.row.repo, issueNumber: closer });
+    const settleEligible = settleCandidate && repoSettings.state !== "invalid" && !repoSettingsUnreadable;
+    const latchStateAtCapDecision = settleEligible
+      ? await opts.store.readIssueSkipLatch(opts.row.owner, opts.row.repo, issueNumber)
+      : undefined;
     await upsertStuckText(
       opts.api,
       opts.row.owner,
@@ -653,35 +670,19 @@ export async function enqueueFollowUpFromReview(
       blockingAuthors: effectiveBlocking,
       logger: opts.logger,
     });
-    const forgeKind = (opts.forgeKind ?? "").trim().toLowerCase() || (usesGithubPickup ? "github" : "gitea");
-    const blockingReview =
-      isCurrentHeadFailureTrailer(opts.markdown, record, handoverTrust) ||
-      isBlockingQuestionTrailer(opts.markdown, pr.user?.login, effectiveBlocking, record, handoverTrust);
-    const reportable =
-      forgeKind === "github" && opts.row.harnessMode === "pi" && closer !== undefined && !foreign && blockingReview;
-    // #1420: still-current blocking GitHub Pi cap refusals latch atomically;
-    // busy work throws below so the pending obligation retries next drain.
-    const settleCandidate =
-      reportable &&
-      opts.row.kind === "review" &&
-      opts.row.state !== "cancelled" &&
-      opts.row.state !== "queued" &&
-      roundCapCloserEligible({ pull: pr, owner: opts.row.owner, repo: opts.row.repo, issueNumber: closer });
-    const settleEligible = settleCandidate && repoSettings.state !== "invalid" && !repoSettingsUnreadable;
     if (settleCandidate && repoSettingsUnreadable) {
       // Unreadable evidence: neither latch nor enqueue; throwing keeps the
       // pending obligation for the next drain, like the busy path below.
       throw new Error(`round-cap settings unreadable ${opts.row.owner}/${opts.row.repo}#${issueNumber}`);
     }
-    if (settleEligible) {
-      const latchState = await opts.store.readIssueSkipLatch(opts.row.owner, opts.row.repo, issueNumber);
+    if (settleEligible && latchStateAtCapDecision) {
       const outcome = await opts.store.settleBlockingRoundCapHandover({
         owner: opts.row.owner,
         repo: opts.row.repo,
         issueNumber,
         prNumber: pr.number,
         reviewJobId: opts.row.id,
-        expectedGeneration: latchState.generation,
+        expectedGeneration: latchStateAtCapDecision.generation,
       });
       if (outcome === "busy") throw new Error(`round-cap busy ${opts.row.owner}/${opts.row.repo}#${issueNumber}`);
     }
