@@ -7,9 +7,11 @@ import {
   followUpDuplicateWakePreservesGeneration,
   followUpPreflightCancelLostAckRereadFailureRunsCleanupOnce,
   followUpPreflightCancelLostAckRunsCleanupOnce,
+  followUpPreflightCancelRefusedAfterOtherWorkerSettlement,
   followUpPreflightCancelRunsWorkerCleanup,
   followUpPreflightCancelWinsOverExhaustion,
   followUpPreflightExhaustMarkPublishedLostAckRunsCleanupOnce,
+  followUpPreflightExhaustMarkPublishedRefusedAfterOtherWorkerSettlement,
   followUpPreflightOtherWorkerCancelStopsWithoutCleanup,
   followUpRevalidationRequiresPickupAndSameRepo,
   followUpUnknownDefersAndPublicContinuation,
@@ -117,5 +119,13 @@ describePg("github pi visibility waits against real postgres", () => {
 
   test("other worker's preflight cancel settlement gets no cleanup from the stale worker", async () => {
     await followUpPreflightOtherWorkerCancelStopsWithoutCleanup(store);
+  });
+
+  test("refused cancel write after another actor's settlement runs no cleanup", async () => {
+    await followUpPreflightCancelRefusedAfterOtherWorkerSettlement(store);
+  });
+
+  test("refused exhaustion publish after another actor's settlement runs no cleanup", async () => {
+    await followUpPreflightExhaustMarkPublishedRefusedAfterOtherWorkerSettlement(store);
   });
 });

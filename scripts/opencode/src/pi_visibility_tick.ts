@@ -127,8 +127,9 @@ async function recoverVisibilityLease(
         }
         if (after.state === "cancelled") {
           // Post-attempt reread: retry the settler once for a proven commit
-          // whose ack/reread was lost; its attempted-write gate still denies
-          // cleanup for a cancellation another owner settled meantime.
+          // whose ack/reread was lost (an unknown outcome). Its
+          // attempted-write gate still denies cleanup when the attempt was
+          // a proven fence refusal or another owner settled meanwhile.
           return (await runVisibilityCancel(deps)) ? "cancelled" : "stopped";
         }
         if (after.state !== "leased" || after.leasedBy !== deps.leasedBy) return "stopped";

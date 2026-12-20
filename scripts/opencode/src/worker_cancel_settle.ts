@@ -17,16 +17,23 @@
  * its own never proves this worker settled it: an entry reread that finds
  * `cancelled` without an attempted write is another owner's settlement and
  * gets no cleanup, because the issue-keyed claim/checkpoint/stopped writes
- * could otherwise hit a successor job for the same issue. Every other
- * outcome — a missing row, a changed lease owner, a superseded generation,
- * an empty/failed/throwing read, or a still-unsettled lease — returns
- * `false` with no cleanup, leaving the lease to ordinary recovery, which
- * checks cancellation again.
+ * could otherwise hit a successor job for the same issue. A proven fence
+ * refusal (`MarkCancelledRefusedError`, or `noteTerminalWriteRefused` for
+ * the exhaustion `markPublished`) clears `attemptedWrite` for the same
+ * reason: that write committed nothing, so even a later `cancelled`
+ * reread — this settler's or the tick's retry — must not attribute another
+ * actor's settlement (e.g. reclaim of the expired lease) to this worker.
+ * Only an unknown outcome (a throw that may follow a commit) keeps the
+ * attempted-write proof for the reread/retry. Every other outcome — a
+ * missing row, a changed lease owner, a superseded generation, an
+ * empty/failed/throwing read, or a still-unsettled lease — returns `false`
+ * with no cleanup, leaving the lease to ordinary recovery, which checks
+ * cancellation again.
  */
 
 import { payloadGenerationOf } from "./followup_wake_causes.ts";
 import type { IssueApi } from "./ports.ts";
-import type { ReviewJobRecord, ReviewJobStore } from "./review_jobs.ts";
+import { isMarkCancelledRefusedError, type ReviewJobRecord, type ReviewJobStore } from "./review_jobs.ts";
 import { errorMessage } from "./util/error.ts";
 import { finishCancelledWorkerCleanup } from "./worker_infra_settle.ts";
 
@@ -35,6 +42,8 @@ export interface OwnedWorkerCancelSettler {
   settle: () => Promise<boolean>;
   /** Record that this tick is about to attempt a fenced terminal write. */
   noteTerminalWriteAttempt: () => void;
+  /** Clear a noted attempt the ledger proved refused (nothing committed). */
+  noteTerminalWriteRefused: () => void;
   /** Run cleanup once for a cancellation this tick's terminal write proved. */
   cleanupAfterProvenCancel: () => Promise<void>;
 }
@@ -95,6 +104,9 @@ export function createOwnedWorkerCancelSettler(opts: {
     noteTerminalWriteAttempt: () => {
       if (!cleanupRan) attemptedWrite = true;
     },
+    noteTerminalWriteRefused: () => {
+      if (!cleanupRan) attemptedWrite = false;
+    },
     cleanupAfterProvenCancel: async () => {
       await cleanupOnce(row);
     },
@@ -142,11 +154,20 @@ export function createOwnedWorkerCancelSettler(opts: {
       try {
         await store.markCancelled(row.id, leasedBy);
       } catch (settleErr) {
+        if (isMarkCancelledRefusedError(settleErr)) {
+          // Proven fence refusal: this worker committed nothing, so the
+          // attempt is no proof — clear it before any reread/retry can
+          // attribute another actor's intervening cancellation to us.
+          attemptedWrite = false;
+          logger(`worker cancel settle refused ${row.jobKey}: ${errorMessage(settleErr)}`);
+          return false;
+        }
         logger(`worker cancel settle failed ${row.jobKey}: ${errorMessage(settleErr)}`);
-        // Post-attempt reread: a proven commit (lost ack) is honored once
-        // here. On any other outcome `attemptedWrite` stays set so the
-        // tick's own post-attempt reread can retry this settler — still
-        // gated on the same-work cancelled reread, never on state alone.
+        // Unknown outcome only (refusals returned above): post-attempt
+        // reread honors a proven commit (lost ack) once here. On any other
+        // outcome `attemptedWrite` stays set so the tick's own post-attempt
+        // reread can retry this settler — still gated on the same-work
+        // cancelled reread, never on state alone.
         const after = await reread("settle reread");
         if (!after || !sameWork(after, row) || after.state !== "cancelled") return false;
         await cleanupOnce(after);

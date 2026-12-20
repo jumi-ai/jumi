@@ -21,6 +21,8 @@ import {
   isRouterWaitMarker,
   isUniqueViolation,
   MAX_ATTEMPTS_REASON,
+  MarkCancelledRefusedError,
+  MarkPublishedRefusedError,
   openPgReviewJobStoreForJob,
   PgReviewJobStore,
   QueueUnavailableError,
@@ -326,6 +328,20 @@ describePg("PgReviewJobStore against real postgres", () => {
     expect(await store.expireLease(leased!.id, firstToken, new Date(5_000 + 30_000 + 2))).toBe(false);
     await store.markPublished(leased!.id, secondToken, { state: "succeeded" });
     expect((await store.get(leased!.id))?.state).toBe("succeeded");
+  });
+
+  test("fenced terminal writes throw typed refusals that commit nothing", async () => {
+    await store.enqueue(makeJob());
+    const leased = await store.lease("engine-1", 60_000, new Date(1_000));
+    await expect(store.markCancelled(leased!.id, "other-worker")).rejects.toBeInstanceOf(MarkCancelledRefusedError);
+    await expect(store.markPublished(leased!.id, "other-worker", { state: "succeeded" })).rejects.toBeInstanceOf(
+      MarkPublishedRefusedError
+    );
+    const held = await store.get(leased!.id);
+    expect(held?.state).toBe("leased");
+    expect(held?.leasedBy).toBe("engine-1");
+    await store.markCancelled(leased!.id, "engine-1");
+    expect((await store.get(leased!.id))?.state).toBe("cancelled");
   });
 
   test("concurrent reclaimExpired claims one row once with a single effective token", async () => {

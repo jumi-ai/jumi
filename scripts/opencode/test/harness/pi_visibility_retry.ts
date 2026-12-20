@@ -14,7 +14,12 @@ import { PI_GO_MODEL_ID, PI_GO_PROVIDER_ID } from "../../src/pi_opencode_go.ts";
 import type { PiProfileCatalog } from "../../src/pi_profiles.ts";
 import type { PiDeployment } from "../../src/pi_runtime.ts";
 import type { CheckPayload } from "../../src/ports.ts";
-import type { ReviewJobRecord, ReviewJobStore } from "../../src/review_jobs.ts";
+import {
+  MarkCancelledRefusedError,
+  MarkPublishedRefusedError,
+  type ReviewJobRecord,
+  type ReviewJobStore,
+} from "../../src/review_jobs.ts";
 import { markSuggestionHoldConsumed } from "../../src/suggestion_hold.ts";
 import { makeConfig, makeFile, makeIssueJob, makeJob, makeWorkerConfig } from "../fixtures.ts";
 import { withEnv } from "./env.ts";
@@ -1697,9 +1702,9 @@ export async function followUpPreflightCancelRefusedLeavesRecovery(store: Review
   const refusing = new Proxy(store, {
     get(target, prop, receiver) {
       if (prop === "markCancelled" && armed) {
-        return async () => {
+        return async (id: number) => {
           armed = false;
-          throw new Error("cancel write refused");
+          throw new MarkCancelledRefusedError(id);
         };
       }
       const value = Reflect.get(target, prop, receiver);
@@ -1817,6 +1822,83 @@ export async function followUpPreflightOtherWorkerCancelOnExhaustionStopsWithout
       exhaustSeed: true,
       onLimit: async (runCtx) => {
         await settlePreflightCancelAsOtherWorker(runCtx);
+      },
+    },
+    async (runCtx) => {
+      await assertOtherWorkerCancelStaleRun(runCtx);
+    }
+  );
+}
+
+export async function followUpPreflightCancelRefusedAfterOtherWorkerSettlement(store: ReviewJobStore): Promise<void> {
+  let armed = false;
+  let armedCtx: RunContext | undefined;
+  const refusing = new Proxy(store, {
+    get(target, prop, receiver) {
+      if (prop === "markCancelled" && armed) {
+        return async (id: number) => {
+          armed = false;
+          if (!armedCtx) throw new Error("refused-cancel seed ctx missing");
+          // Another actor settles between this worker's ownership reread and
+          // its fenced update (reclaim of the expired lease), so the update
+          // refuses: this worker committed nothing and must not clean up
+          // either in its own reread or on the tick's retry reread.
+          await settlePreflightCancelAsOtherWorker(armedCtx);
+          throw new MarkCancelledRefusedError(id);
+        };
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  }) as ReviewJobStore;
+  await withPreflightCancelRun(
+    store,
+    {
+      variant: "primary",
+      runStore: refusing,
+      onLimit: async (runCtx) => {
+        await store.cancelQueuedForIssue(OWNER, REPO, ISSUE);
+        armedCtx = runCtx;
+        armed = true;
+      },
+    },
+    async (runCtx) => {
+      await assertOtherWorkerCancelStaleRun(runCtx);
+    }
+  );
+}
+
+export async function followUpPreflightExhaustMarkPublishedRefusedAfterOtherWorkerSettlement(
+  store: ReviewJobStore
+): Promise<void> {
+  let armed = false;
+  let armedCtx: RunContext | undefined;
+  const refusing = new Proxy(store, {
+    get(target, prop, receiver) {
+      if (prop === "markPublished" && armed) {
+        return async (id: number) => {
+          armed = false;
+          if (!armedCtx) throw new Error("refused-publish seed ctx missing");
+          // Same race on the exhaustion write: another actor settles after
+          // this tick noted its terminal-write attempt, so the fenced
+          // publish refuses and the noted attempt must prove nothing.
+          await settlePreflightCancelAsOtherWorker(armedCtx);
+          throw new MarkPublishedRefusedError(id);
+        };
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  }) as ReviewJobStore;
+  await withPreflightCancelRun(
+    store,
+    {
+      variant: "primary",
+      exhaustSeed: true,
+      runStore: refusing,
+      onLimit: async (runCtx) => {
+        armedCtx = runCtx;
+        armed = true;
       },
     },
     async (runCtx) => {

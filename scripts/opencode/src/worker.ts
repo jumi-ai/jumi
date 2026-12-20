@@ -62,6 +62,7 @@ import {
 } from "./repo_settings.ts";
 import {
   HEARTBEAT_MS,
+  isMarkPublishedRefusedError,
   issueJobFromRecord,
   type ReviewJobStore,
   WORKER_JOB_KINDS,
@@ -814,7 +815,10 @@ export async function processWorkerTick(
               // worker cancel cleanup and must not record a sit or completion.
               // A lost-ack throw from `markPublished` instead reaches the
               // tick recovery, whose settler call is gated on the attempted
-              // write noted above and reruns this cleanup exactly once.
+              // write noted above and reruns this cleanup exactly once. A
+              // proven fence refusal clears that noted attempt instead:
+              // this worker committed nothing, so a later cancelled reread
+              // must not attribute another actor's settlement to it.
               await cancelSettler.cleanupAfterProvenCancel();
               return true;
             }
@@ -824,6 +828,7 @@ export async function processWorkerTick(
             await abandonWorkerProvenance(store, row.id, "github rate-limit exhausted without push");
             return true;
           } catch (exhaustErr) {
+            if (isMarkPublishedRefusedError(exhaustErr)) cancelSettler.noteTerminalWriteRefused();
             logger(`worker visibility exhaust failed ${row.jobKey}: ${errorMessage(exhaustErr)}`);
             return false;
           }

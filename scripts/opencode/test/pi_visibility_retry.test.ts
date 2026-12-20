@@ -12,10 +12,12 @@ import {
   followUpPreflightCancelLostAckRunsCleanupOnce,
   followUpPreflightCancelNoticeFailureStillCleansUp,
   followUpPreflightCancelReadFailureLeavesRecovery,
+  followUpPreflightCancelRefusedAfterOtherWorkerSettlement,
   followUpPreflightCancelRefusedLeavesRecovery,
   followUpPreflightCancelRunsWorkerCleanup,
   followUpPreflightCancelWinsOverExhaustion,
   followUpPreflightExhaustMarkPublishedLostAckRunsCleanupOnce,
+  followUpPreflightExhaustMarkPublishedRefusedAfterOtherWorkerSettlement,
   followUpPreflightLeaseLossStopsWithoutCleanup,
   followUpPreflightOtherWorkerCancelOnExhaustionStopsWithoutCleanup,
   followUpPreflightOtherWorkerCancelStopsWithoutCleanup,
@@ -174,6 +176,12 @@ describe("Pi GitHub visibility retry", () => {
   });
   test("refused cancel write on the preflight path leaves recovery without cleanup", async () => {
     await followUpPreflightCancelRefusedLeavesRecovery(new MemoryReviewJobStore());
+  });
+  test("refused cancel write after another actor's settlement runs no cleanup", async () => {
+    await followUpPreflightCancelRefusedAfterOtherWorkerSettlement(new MemoryReviewJobStore());
+  });
+  test("refused exhaustion publish after another actor's settlement runs no cleanup", async () => {
+    await followUpPreflightExhaustMarkPublishedRefusedAfterOtherWorkerSettlement(new MemoryReviewJobStore());
   });
   test("lease loss during the preflight limit stops without cleanup", async () => {
     await followUpPreflightLeaseLossStopsWithoutCleanup(new MemoryReviewJobStore());
