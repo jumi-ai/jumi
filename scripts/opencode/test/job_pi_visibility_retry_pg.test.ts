@@ -5,6 +5,9 @@ import {
   ambiguousSettlementRecoversWithoutOverwrite,
   failedDeferralRecoversThroughLease,
   followUpDuplicateWakePreservesGeneration,
+  followUpPreflightCancelLostAckRunsCleanupOnce,
+  followUpPreflightCancelRunsWorkerCleanup,
+  followUpPreflightCancelWinsOverExhaustion,
   followUpRevalidationRequiresPickupAndSameRepo,
   followUpUnknownDefersAndPublicContinuation,
   reviewCancellationDuringRead,
@@ -87,5 +90,17 @@ describePg("github pi visibility waits against real postgres", () => {
 
   test("visibility exhaust preserves the persisted review result", async () => {
     await visibilityExhaustPreservesPersistedReviewResult(store);
+  });
+
+  test("preflight limit cancel on a due follow-up runs worker cleanup", async () => {
+    await followUpPreflightCancelRunsWorkerCleanup(store, "primary");
+  });
+
+  test("preflight limit cancel wins over visibility exhaustion", async () => {
+    await followUpPreflightCancelWinsOverExhaustion(store);
+  });
+
+  test("lost-ack cancel write on the preflight path runs cleanup once", async () => {
+    await followUpPreflightCancelLostAckRunsCleanupOnce(store);
   });
 });

@@ -1,4 +1,5 @@
 import { join } from "node:path";
+import { claimFilePath, readClaim, writeClaim } from "../../src/claim.ts";
 import { FORGE_CAPABILITIES } from "../../src/forge_capabilities.ts";
 import { forgeRequestError } from "../../src/forge_errors.ts";
 import { makeForgeApi } from "../../src/forge_fake.ts";
@@ -161,10 +162,20 @@ interface FakeState {
   onRepoRead?: () => Promise<void> | void;
   onPrRead?: () => Promise<void> | void;
   onIssueRead?: () => Promise<void> | void;
+  /** Fires on the owner-settings read that is about to hit the limit. */
+  onOwnerRepoLimitRead?: () => Promise<void> | void;
   ownerRepoError?: unknown;
   ownerRepoErrorAtRead?: number;
   ownerRepoReads: number;
   commentsError?: unknown;
+  createIssueCommentError?: unknown;
+  commitStatuses?: Array<{
+    id: number;
+    context: string;
+    status: "pending" | "success" | "failure";
+    description?: string;
+  }>;
+  commitStatusesError?: unknown;
   createCommitStatusError?: unknown;
   pruneComments?: boolean;
 }
@@ -206,7 +217,14 @@ function makeGitHubFake(state: FakeState, forge: HarnessForge = "github") {
   return makeForgeApi({
     capabilities: FORGE_CAPABILITIES[forge],
     getPRFiles: async () => [makeFile({ filename: "src/demo.ts" })],
-    listCommitStatuses: async () => [{ id: 1, context: "build", status: "success" as const }],
+    listCommitStatuses: async () => {
+      if (state.commitStatusesError !== undefined) throw state.commitStatusesError;
+      return state.commitStatuses ?? [{ id: 1, context: "build", status: "success" as const }];
+    },
+    createIssueComment: async (...args: unknown[]) => {
+      if (state.createIssueCommentError !== undefined) throw state.createIssueCommentError;
+      return { id: 999, body: String(args[3] ?? ""), user: { login: BOT }, created_at: "", updated_at: "" };
+    },
     listCheckRuns: async () => [],
     listActionJobs: async () => [],
     listIssueComments: async () => {
@@ -230,6 +248,7 @@ function makeGitHubFake(state: FakeState, forge: HarnessForge = "github") {
           state.ownerRepoError !== undefined &&
           (state.ownerRepoErrorAtRead === undefined || state.ownerRepoReads >= state.ownerRepoErrorAtRead)
         ) {
+          await state.onOwnerRepoLimitRead?.();
           throw state.ownerRepoError;
         }
         return {
@@ -1442,4 +1461,402 @@ export async function followUpRateLimitAfterVisibilityPreservesUnknownBudget(sto
       if (sessionCount(runCtx) !== 0) throw new Error("follow-up ran inference on unknown");
     });
   });
+}
+
+async function seedPreflightCancelFixtures(runCtx: RunContext): Promise<void> {
+  const row = await runCtx.store.get(runCtx.jobId);
+  if (!row) throw new Error("preflight cancel seed row missing");
+  const recorded = await runCtx.store.wakeCauses.record({
+    jobKey: row.jobKey,
+    owner: OWNER,
+    repo: REPO,
+    issueNumber: ISSUE,
+    prNumber: PR,
+    headSha: HEAD,
+    delivery: "visibility-wake-2",
+    payload: row.payload,
+  });
+  if (recorded !== "recorded") throw new Error(`pending wake seed not recorded: ${recorded}`);
+  await runCtx.store.provenance.ensureIntent({
+    forge: "github",
+    owner: OWNER,
+    repo: REPO,
+    issueNumber: ISSUE,
+    prNumber: PR,
+    branch: `jumi/issue-${ISSUE}-fix`,
+    jobId: runCtx.jobId,
+    jobKey: row.jobKey,
+    jobKind: "follow-up",
+    delivery: "visibility-followup",
+  });
+  const stamp = new Date(runCtx.now.ms).toISOString();
+  await writeClaim(claimFilePath(runCtx.workdir, OWNER, REPO, ISSUE), {
+    pid: 999_999,
+    startedAt: stamp,
+    heartbeatAt: stamp,
+    worktree: "",
+    branch: "",
+    issueUpdatedAt: "",
+    headShaAtStart: HEAD,
+  });
+  await markSuggestionHoldConsumed(runCtx.store.skipLatches, { owner: OWNER, repo: REPO, issueNumber: ISSUE }, HEAD, 2);
+}
+
+function heldStatusCalls(runCtx: RunContext) {
+  return runCtx.api
+    .callsTo("createCommitStatus")
+    .filter((call) =>
+      String((call.args[3] as { description?: string } | undefined)?.description ?? "").includes("job cancelled")
+    );
+}
+
+function stoppedCalls(runCtx: RunContext) {
+  return [...runCtx.api.callsTo("createIssueComment"), ...runCtx.api.callsTo("updateIssueComment")].filter((call) =>
+    String(call.args[3] ?? "").includes("stopped")
+  );
+}
+
+async function assertPreflightCancelledCleanup(runCtx: RunContext, opts: { expectStatus: boolean }): Promise<void> {
+  const row = await runCtx.store.get(runCtx.jobId);
+  if (!row) throw new Error("cancelled row missing");
+  if (row.state !== "cancelled") throw new Error(`expected cancelled, got ${row.state} ${row.error ?? ""}`);
+  if (row.leasedBy != null) throw new Error("cancelled row kept its lease");
+  if (row.cancelRequested) throw new Error("cancel flag stayed set");
+  if (row.error != null) throw new Error(`spent wait marker stayed: ${row.error}`);
+  if (row.attempt !== 0) throw new Error(`attempt changed: ${row.attempt}`);
+  if (await runCtx.store.sits.get(OWNER, REPO, ISSUE)) throw new Error("cancelled row recorded a sit");
+  if (sessionCount(runCtx) !== 0) throw new Error("inference ran for cancelled preflight");
+  if (runCtx.api.callsTo("createPullReview").length !== 0) throw new Error("cancelled preflight published a review");
+  const stopped = stoppedCalls(runCtx).length;
+  // Exactly one notice attempt: posted, or thrown by an injected comment
+  // failure while the sibling cleanup below still lands.
+  if (stopped !== 1) throw new Error(`stopped notice attempts ${stopped}, expected 1`);
+  if (await readClaim(claimFilePath(runCtx.workdir, OWNER, REPO, ISSUE))) throw new Error("claim was not cleared");
+  const checkpointDeletes = runCtx.api
+    .callsTo("deleteGitRef")
+    .filter((call) => call.args[2] === `refs/jumi/wip/${ISSUE}`).length;
+  if (checkpointDeletes !== 1) throw new Error(`checkpoint deletes ${checkpointDeletes}, expected 1`);
+  const intent = await runCtx.store.provenance.getIntent(runCtx.jobId);
+  if (intent?.status !== "abandoned") throw new Error(`intent not abandoned: ${intent?.status}`);
+  const held = heldStatusCalls(runCtx);
+  if (held.length !== (opts.expectStatus ? 1 : 0)) throw new Error(`held statuses ${held.length}`);
+  if (opts.expectStatus) {
+    const payload = held[0]?.args[3] as { state?: string } | undefined;
+    if (payload?.state !== "success") throw new Error(`held status state ${payload?.state}`);
+  }
+  const causes = await runCtx.store.wakeCauses.list(row.jobKey);
+  const wake = causes.find((cause) => cause.delivery === "visibility-wake-2");
+  if (!wake || wake.state !== "parked") throw new Error(`pending wake not parked: ${wake?.state}`);
+  if ((await runCtx.store.wakeCauses.countPending(row.jobKey)) !== 0) throw new Error("wake stayed pending");
+}
+
+async function assertNoPreflightCleanup(runCtx: RunContext): Promise<void> {
+  if (stoppedCalls(runCtx).length !== 0) throw new Error("stopped posted without a proven settlement");
+  if (heldStatusCalls(runCtx).length !== 0) throw new Error("held status posted without a proven settlement");
+  const intent = await runCtx.store.provenance.getIntent(runCtx.jobId);
+  if (intent?.status !== "pending") throw new Error(`intent changed without settlement: ${intent?.status}`);
+  if (!(await readClaim(claimFilePath(runCtx.workdir, OWNER, REPO, ISSUE))))
+    throw new Error("claim cleared without settlement");
+  if (runCtx.api.callsTo("deleteGitRef").length !== 0) throw new Error("checkpoint deleted without settlement");
+}
+
+async function withPreflightCancelRun(
+  store: ReviewJobStore,
+  opts: {
+    variant: "primary" | "secondary";
+    exhaustSeed?: boolean;
+    runStore?: ReviewJobStore;
+    setup?: (runCtx: RunContext) => Promise<void> | void;
+    onLimit?: (runCtx: RunContext) => Promise<void> | void;
+  },
+  check: (runCtx: RunContext) => Promise<void>
+): Promise<void> {
+  await withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" }, async () => {
+    const baseNow = Date.now() + 60_000;
+    const ctx = await makeContext(store, {
+      kind: "follow-up",
+      baseNow,
+      repoResults: [{ kind: "throw", error: new Error("network down") }],
+    });
+    await withRunDirs(ctx, async (runCtx) => {
+      const first = await runJob(runCtx);
+      if (first.exitCode !== 0) throw new Error(`first exit ${first.exitCode}: ${first.reason}`);
+      assertWaiting(await store.get(runCtx.jobId), 60_000, baseNow);
+      await seedPreflightCancelFixtures(runCtx);
+      await opts.setup?.(runCtx);
+      await advanceToDue(runCtx);
+      if (opts.exhaustSeed) {
+        const leased = await store.lease("exhaust-seed", 60_000, new Date(runCtx.now.ms), ["follow-up"]);
+        if (leased?.id !== runCtx.jobId) throw new Error("exhaust seed lease failed");
+        const marker = `visibility-wait:0:23:${runCtx.now.ms - 60_000}:-:rate-limit`;
+        const requeued = await store.requeueInfra(runCtx.jobId, "exhaust-seed", 0, marker, new Date(runCtx.now.ms));
+        if (!requeued) throw new Error("exhaust seed requeue refused");
+      }
+      const dueNow = runCtx.now.ms;
+      const resetAt = dueNow + 90_000;
+      runCtx.state.repoResults = [{ kind: "value", value: publicRepo() }];
+      runCtx.state.ownerRepoError = opts.variant === "primary" ? primary403(dueNow, resetAt) : secondary429(dueNow, 75);
+      runCtx.state.ownerRepoErrorAtRead = runCtx.state.ownerRepoReads + 3;
+      let fired = false;
+      runCtx.state.onOwnerRepoLimitRead = async () => {
+        if (fired) return;
+        fired = true;
+        if (opts.onLimit) await opts.onLimit(runCtx);
+        else await store.cancelQueuedForIssue(OWNER, REPO, ISSUE);
+      };
+      const due = await runJob(runCtx, opts.runStore ?? store);
+      if (due.exitCode !== 0) throw new Error(`due exit ${due.exitCode}: ${due.reason}`);
+      if (String(due.reason ?? "").includes("before initialization"))
+        throw new Error(`pre-initialization error: ${due.reason}`);
+      await check(runCtx);
+    });
+  });
+}
+
+export async function followUpPreflightCancelRunsWorkerCleanup(
+  store: ReviewJobStore,
+  variant: "primary" | "secondary"
+): Promise<void> {
+  await withPreflightCancelRun(
+    store,
+    {
+      variant,
+      setup: (runCtx) => {
+        // Empty status history: the recorded-hold fallback still resolves.
+        runCtx.state.commitStatuses = [];
+      },
+    },
+    async (runCtx) => {
+      await assertPreflightCancelledCleanup(runCtx, { expectStatus: true });
+      const dup = await store.enqueueIssue(
+        makeIssueJob({
+          delivery: "visibility-followup",
+          owner: OWNER,
+          repo: REPO,
+          issueNumber: ISSUE,
+          mode: "follow-up",
+          prNumber: PR,
+          headSha: HEAD,
+          title: "Fix the thing",
+          body: "Fixes #12",
+        } as never)
+      );
+      if (dup.queued) throw new Error("duplicate wake reopened cancelled work");
+      const rows = await store.listRowsForNumber(OWNER, REPO, ISSUE, 10);
+      if (rows.length !== 1 || rows[0]?.state !== "cancelled")
+        throw new Error("duplicate wake changed the cancelled row");
+      if (stoppedCalls(runCtx).length !== 1) throw new Error("duplicate wake replayed the stopped notice");
+    }
+  );
+}
+
+export async function followUpPreflightCancelWinsOverExhaustion(store: ReviewJobStore): Promise<void> {
+  await withPreflightCancelRun(store, { variant: "primary", exhaustSeed: true }, async (runCtx) => {
+    await assertPreflightCancelledCleanup(runCtx, { expectStatus: true });
+  });
+}
+
+export async function followUpPreflightCancelLostAckRunsCleanupOnce(store: ReviewJobStore): Promise<void> {
+  let armed = false;
+  const lostAck = new Proxy(store, {
+    get(target, prop, receiver) {
+      if (prop === "markCancelled" && armed) {
+        return async (id: number, leasedBy: string) => {
+          armed = false;
+          await target.markCancelled(id, leasedBy);
+          throw new Error("cancel acknowledgement lost");
+        };
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  }) as ReviewJobStore;
+  await withPreflightCancelRun(
+    store,
+    {
+      variant: "primary",
+      runStore: lostAck,
+      onLimit: async () => {
+        await store.cancelQueuedForIssue(OWNER, REPO, ISSUE);
+        armed = true;
+      },
+    },
+    async (runCtx) => {
+      await assertPreflightCancelledCleanup(runCtx, { expectStatus: true });
+    }
+  );
+}
+
+export async function followUpPreflightCancelRefusedLeavesRecovery(store: ReviewJobStore): Promise<void> {
+  let armed = false;
+  const refusing = new Proxy(store, {
+    get(target, prop, receiver) {
+      if (prop === "markCancelled" && armed) {
+        return async () => {
+          armed = false;
+          throw new Error("cancel write refused");
+        };
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  }) as ReviewJobStore;
+  await withPreflightCancelRun(
+    store,
+    {
+      variant: "secondary",
+      runStore: refusing,
+      onLimit: async () => {
+        await store.cancelQueuedForIssue(OWNER, REPO, ISSUE);
+        armed = true;
+      },
+    },
+    async (runCtx) => {
+      const row = await store.get(runCtx.jobId);
+      if (!row || row.state !== "leased") throw new Error(`refused cancel expected leased recovery, got ${row?.state}`);
+      if (row.leasedBy != null) throw new Error("refused cancel kept the lease owner");
+      if (row.leasedUntil == null || row.leasedUntil >= runCtx.now.ms)
+        throw new Error("refused cancel did not expire the lease");
+      if (!row.cancelRequested) throw new Error("refused cancel lost the cancel mark");
+      if (isVisibilityWaitMarker(row.error) !== true) throw new Error(`refused cancel changed the wait: ${row.error}`);
+      if (sessionCount(runCtx) !== 0) throw new Error("inference ran after refused cancel");
+      await assertNoPreflightCleanup(runCtx);
+      const reclaimed = await store.reclaimExpired(10, new Date(runCtx.now.ms + 1_000), 1_000, ["follow-up"] as never);
+      void reclaimed;
+      const settled = await store.get(runCtx.jobId);
+      if (settled?.state !== "cancelled") throw new Error(`recovery did not settle cancelled: ${settled?.state}`);
+      if (settled.cancelRequested) throw new Error("recovery kept the cancel flag");
+    }
+  );
+}
+
+export async function followUpPreflightLeaseLossStopsWithoutCleanup(store: ReviewJobStore): Promise<void> {
+  await withPreflightCancelRun(
+    store,
+    {
+      variant: "primary",
+      onLimit: async (runCtx) => {
+        const current = await store.get(runCtx.jobId);
+        if (!current?.leasedBy) throw new Error("lease-loss seed found no owner");
+        await store.expireLease(runCtx.jobId, current.leasedBy, new Date(runCtx.now.ms));
+        await store.reclaimExpired(10, new Date(runCtx.now.ms + 1_000), 1_000, ["follow-up"] as never);
+        const other = await store.lease("other-owner", 60_000, new Date(runCtx.now.ms + 1_000), ["follow-up"]);
+        if (other?.leasedBy !== "other-owner") throw new Error("lease-loss seed did not lease to the other owner");
+      },
+    },
+    async (runCtx) => {
+      const row = await store.get(runCtx.jobId);
+      if (row?.state !== "leased" || row.leasedBy !== "other-owner") {
+        throw new Error(`lease loss changed hands: ${row?.state} ${row?.leasedBy}`);
+      }
+      if (sessionCount(runCtx) !== 0) throw new Error("inference ran after lease loss");
+      await assertNoPreflightCleanup(runCtx);
+    }
+  );
+}
+
+export async function followUpPreflightCancelReadFailureLeavesRecovery(
+  store: ReviewJobStore,
+  failure: "throw" | "missing" = "throw"
+): Promise<void> {
+  let armed = false;
+  let readsAfterArm = 0;
+  const failing = new Proxy(store, {
+    get(target, prop, receiver) {
+      if (prop === "get") {
+        return async (id: number) => {
+          if (armed) {
+            readsAfterArm++;
+            if (readsAfterArm === 2) {
+              armed = false;
+              if (failure === "missing") return undefined;
+              throw new Error("ownership read failed");
+            }
+          }
+          return target.get(id);
+        };
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  }) as ReviewJobStore;
+  await withPreflightCancelRun(
+    store,
+    {
+      variant: "primary",
+      runStore: failing,
+      onLimit: async () => {
+        await store.cancelQueuedForIssue(OWNER, REPO, ISSUE);
+        armed = true;
+      },
+    },
+    async (runCtx) => {
+      const row = await store.get(runCtx.jobId);
+      if (!row || row.state !== "leased") throw new Error(`read failure expected leased recovery, got ${row?.state}`);
+      if (row.leasedBy != null) throw new Error("read failure kept the lease owner");
+      if (row.leasedUntil == null || row.leasedUntil >= runCtx.now.ms)
+        throw new Error("read failure did not expire the lease");
+      if (!row.cancelRequested) throw new Error("read failure lost the cancel mark");
+      if (sessionCount(runCtx) !== 0) throw new Error("inference ran after read failure");
+      await assertNoPreflightCleanup(runCtx);
+    }
+  );
+}
+
+export async function followUpPreflightCancelNoticeFailureStillCleansUp(store: ReviewJobStore): Promise<void> {
+  await withPreflightCancelRun(
+    store,
+    {
+      variant: "secondary",
+      setup: (runCtx) => {
+        runCtx.state.createIssueCommentError = new Error("comment post failed");
+      },
+    },
+    async (runCtx) => {
+      await assertPreflightCancelledCleanup(runCtx, { expectStatus: true });
+    }
+  );
+}
+
+export type PreflightHoldVariant =
+  "pending-suggestion" | "already-resolved" | "maintainer" | "superseded" | "status-throw";
+
+export async function followUpPreflightCancelHoldVariants(
+  store: ReviewJobStore,
+  variant: PreflightHoldVariant
+): Promise<void> {
+  const ctxStatus = "jumi/opencode-review";
+  await withPreflightCancelRun(
+    store,
+    {
+      variant: "primary",
+      setup: async (runCtx) => {
+        if (variant === "maintainer") {
+          runCtx.state.commitStatuses = [
+            { id: 1, context: ctxStatus, status: "pending", description: "waiting on maintainer input" },
+          ];
+        } else if (variant === "already-resolved") {
+          runCtx.state.commitStatuses = [
+            { id: 1, context: ctxStatus, status: "success", description: "2 suggestions (follow-up completed)" },
+          ];
+        } else if (variant === "pending-suggestion") {
+          runCtx.state.commitStatuses = [
+            { id: 1, context: ctxStatus, status: "pending", description: "2 suggestions waiting for follow-up" },
+          ];
+        } else if (variant === "status-throw") {
+          runCtx.state.commitStatusesError = new Error("status history read failed");
+        } else {
+          await markSuggestionHoldConsumed(
+            runCtx.store.skipLatches,
+            { owner: OWNER, repo: REPO, issueNumber: ISSUE },
+            "olderhead",
+            2
+          );
+        }
+      },
+    },
+    async (runCtx) => {
+      await assertPreflightCancelledCleanup(runCtx, { expectStatus: variant === "pending-suggestion" });
+    }
+  );
 }

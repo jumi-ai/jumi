@@ -80,6 +80,7 @@ import { describeTriedRunnersSuffix } from "./sticky_failure.ts";
 import type { HoldStatusPort } from "./suggestion_hold.ts";
 import type { IssueJob } from "./types.ts";
 import { errorMessage } from "./util/error.ts";
+import { settleOwnedWorkerCancel } from "./worker_cancel_settle.ts";
 import type { WorkerConfig } from "./worker_config.ts";
 import { createDispatchFence } from "./worker_dispatch_fence.ts";
 import { publishWorkerFailureRow } from "./worker_failure_publish.ts";
@@ -785,11 +786,11 @@ export async function processWorkerTick(
         nowMs: () => extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now(),
         role: "worker",
         logger,
-        onCancel: async () => {
-          const cancelled = await settleObservedCancel(row.owner, row.repo, row.issueNumber ?? 0, row.jobKey);
-          if (cancelled) await abandonWorkerProvenance(store, row.id, "job cancelled");
-          return cancelled;
-        },
+        // The preflight owner-list catch reaches this before the tick's
+        // heartbeat/abort/`settleObservedCancel` state exists, so the tick
+        // settles through the reread-fenced helper instead: only a proven
+        // owned settlement runs the worker cleanup (jumi#1441).
+        onCancel: () => settleOwnedWorkerCancel({ store, api, config, row, leasedBy, logger }),
         onRecovery: () => rependWorkerProvenance(store, row.id),
         onExhausted: async (reason) => {
           try {

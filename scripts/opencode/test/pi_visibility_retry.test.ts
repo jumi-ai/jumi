@@ -7,6 +7,14 @@ import {
   followUpDuplicateWakePreservesGeneration,
   followUpInternalKeepsPrivatePolicy,
   followUpOwnerRateLimitPreservesUnknownBudget,
+  followUpPreflightCancelHoldVariants,
+  followUpPreflightCancelLostAckRunsCleanupOnce,
+  followUpPreflightCancelNoticeFailureStillCleansUp,
+  followUpPreflightCancelReadFailureLeavesRecovery,
+  followUpPreflightCancelRefusedLeavesRecovery,
+  followUpPreflightCancelRunsWorkerCleanup,
+  followUpPreflightCancelWinsOverExhaustion,
+  followUpPreflightLeaseLossStopsWithoutCleanup,
   followUpRateLimitAfterVisibilityPreservesUnknownBudget,
   followUpRevalidationMissingWaits,
   followUpRevalidationRequiresPickupAndSameRepo,
@@ -137,4 +145,41 @@ describe("Pi GitHub visibility retry", () => {
   test("cancelled markPublished during visibility exhaustion runs worker cleanup", async () => {
     await visibilityExhaustCancelRunsWorkerCleanup(new MemoryReviewJobStore());
   });
+  for (const variant of ["primary", "secondary"] as const) {
+    test(`${variant} preflight limit cancel on a due follow-up runs worker cleanup`, async () => {
+      await followUpPreflightCancelRunsWorkerCleanup(new MemoryReviewJobStore(), variant);
+    });
+  }
+  test("preflight limit cancel wins over visibility exhaustion", async () => {
+    await followUpPreflightCancelWinsOverExhaustion(new MemoryReviewJobStore());
+  });
+  test("lost-ack cancel write on the preflight path runs cleanup once", async () => {
+    await followUpPreflightCancelLostAckRunsCleanupOnce(new MemoryReviewJobStore());
+  });
+  test("refused cancel write on the preflight path leaves recovery without cleanup", async () => {
+    await followUpPreflightCancelRefusedLeavesRecovery(new MemoryReviewJobStore());
+  });
+  test("lease loss during the preflight limit stops without cleanup", async () => {
+    await followUpPreflightLeaseLossStopsWithoutCleanup(new MemoryReviewJobStore());
+  });
+  test("failed ownership read on the preflight cancel leaves recovery without cleanup", async () => {
+    await followUpPreflightCancelReadFailureLeavesRecovery(new MemoryReviewJobStore());
+  });
+  test("missing ownership read on the preflight cancel leaves recovery without cleanup", async () => {
+    await followUpPreflightCancelReadFailureLeavesRecovery(new MemoryReviewJobStore(), "missing");
+  });
+  test("stopped notice failure on the preflight cancel still cleans up independently", async () => {
+    await followUpPreflightCancelNoticeFailureStillCleansUp(new MemoryReviewJobStore());
+  });
+  for (const variant of [
+    "pending-suggestion",
+    "already-resolved",
+    "maintainer",
+    "superseded",
+    "status-throw",
+  ] as const) {
+    test(`preflight cancel hold variant ${variant}`, async () => {
+      await followUpPreflightCancelHoldVariants(new MemoryReviewJobStore(), variant);
+    });
+  }
 });
