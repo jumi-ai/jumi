@@ -329,10 +329,12 @@ describe("release workflow write guard", () => {
   test("only the nightly release workflow may write release state across every workflow file", async () => {
     const files = await readWorkflowFiles();
     expect(Object.keys(files)).toContain(NIGHTLY_RELEASE_WORKFLOW);
-    // The nightly itself still exercises every permitted write class.
+    // The nightly itself still exercises every permitted write class
+    // through publish-github (tag reserve, GHCR version refs, Release,
+    // `latest`); the shell carries no imagetools create of its own.
     const nightly = files[NIGHTLY_RELEASE_WORKFLOW] ?? "";
     expect(nightly).toContain("contents: write");
-    expect(nightly).toContain("imagetools create");
+    expect(nightly).not.toContain("imagetools create");
     expect(nightly).toContain("publish-github --target-sha");
     expect(releaseWriterViolations(files)).toEqual([]);
   });

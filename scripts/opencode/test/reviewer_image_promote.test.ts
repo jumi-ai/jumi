@@ -143,13 +143,15 @@ describe("reviewer image promote-before-probe ordering", () => {
     expect(recordBlock).toContain("jumi/candidate-reviewer");
     expect(recordBlock).toContain("digest=${CANDIDATE_DIGEST} version=${VERSION}");
     expect(recordBlock).toContain("/statuses/${GITHUB_SHA}");
-    // The nightly workflow promotes the tested digests after its gate.
+    // The nightly workflow promotes the tested digests after its gate,
+    // through publish-github rather than shell imagetools creates.
     const nightly = await readFile(join(repoRoot, ".github/workflows/jumi-nightly-release.yml"), "utf8");
-    expect(nightly).toContain("imagetools create");
+    expect(nightly).toContain("publish-github --target-sha");
+    expect(nightly).not.toContain("imagetools create");
     expect(nightly).toContain("allocate-version");
-    expect(nightly).toContain("verify-image-ref");
-    expect(nightly).toContain("VERSION_TAG");
-    expect(nightly).toContain("LATEST_TAG");
+    expect(nightly).toContain("partial-release-check");
+    expect(nightly).toContain("reviewer-admission");
+    expect(nightly).not.toContain("VERSION_TAG");
     expect(nightly).not.toContain("${pair##*:}");
   });
 
