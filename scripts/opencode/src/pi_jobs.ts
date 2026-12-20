@@ -13,13 +13,16 @@
  *   `PI_HOP_MAX_ROUTES` and driven by `runPiHop`; a repository may narrow it,
  *   never add to it.
  * - Data scope comes from the forge's repository visibility read at job time:
- *   `private: true`, any visibility other than `public`, or a failed read
- *   means `private`. A private job proceeds only when at least one route in
- *   the chain the hop receives admits the private scope through the existing
- *   handoff check; otherwise it is refused with a clear reason before any
- *   request is sent to the provider, and no legacy runner spawns. Inside the
- *   hop the scope is passed to every handoff check, so a Contributor route
- *   is skipped without a request and the next private-capable route runs.
+ *   `private: true`, any explicit visibility other than `public`, or a failed
+ *   read means `private` (GitHub Pi reviews and ordinary PR follow-ups defer
+ *   unreadable visibility on the same row under the bounded retry budget and
+ *   refuse visibly only on exhaustion). A private job proceeds only when at
+ *   least one route in the chain the hop receives admits the private scope
+ *   through the existing handoff check; otherwise it is refused with a clear
+ *   reason before any request is sent to the provider, and no legacy runner
+ *   spawns. Inside the hop the scope is passed to every handoff check, so a
+ *   Contributor route is skipped without a request and the next
+ *   private-capable route runs.
  * - The Go key arrives fresh via `resolvePiGoApiKey`; the model never holds
  *   the forge token. Session env scrubbing, write scopes, and
  *   `allowedFetchHosts` stay in force.
@@ -87,8 +90,18 @@ import {
   type PiResolvedRoute,
   sanitizePiHarnessIncompleteReason,
 } from "./pi_profiles.ts";
+import {
+  gatePiVisibility,
+  piChainAdmitsPrivateScope,
+  piScopeRefusalReason,
+  prepareFollowUpPrVisibility,
+  prepareReviewPrVisibility,
+} from "./pi_visibility_admission.ts";
+
+export { piChainAdmitsPrivateScope, piScopeRefusalReason };
+
 import type { PiDeployment } from "./pi_runtime.ts";
-import { createPiSessionDepsForRoute, piChainForJob, piEligibleRoutesForJob, piScopeForRepo } from "./pi_runtime.ts";
+import { createPiSessionDepsForRoute, piChainForJob, piEligibleRoutesForJob } from "./pi_runtime.ts";
 import { stagePiWorkerTaskFile } from "./pi_task_brief.ts";
 import { type PiWorkerCheckout, preparePiWorkerCheckout } from "./pi_worker_checkout.ts";
 import {
@@ -255,42 +268,6 @@ function sandboxProbeOf(seams?: PiJobSeams): { available: boolean; reason?: stri
   if (seams?.sandboxAvailable !== undefined) return { available: seams.sandboxAvailable };
   const probe = checkReviewSandbox();
   return { available: probe.available, ...(probe.reason ? { reason: probe.reason } : {}) };
-}
-
-/**
- * True when at least one route in the chain the hop actually receives admits
- * the private scope through the existing handoff check (`scope: "private"`).
- * No second rule: admission is exactly `checkPiHandoff` passing, so a
- * Contributor route is skipped without a request and a private-capable Sol
- * (or Claude, once wired) route runs (jumi#1140).
- */
-export function piChainAdmitsPrivateScope(
-  routeNames: readonly string[],
-  catalog: Parameters<typeof checkPiHandoff>[1],
-  deploymentAllowlist: readonly string[],
-  repoAllowed?: readonly string[]
-): boolean {
-  for (const name of routeNames) {
-    try {
-      checkPiHandoff(name, catalog, deploymentAllowlist, {
-        ...(repoAllowed !== undefined ? { repoAllowed } : {}),
-        scope: "private",
-      });
-      return true;
-    } catch {}
-  }
-  return false;
-}
-
-/**
- * Scope refusal reason. Names the repository and whether the visibility read
- * failed; never a secret, never provider content.
- */
-export function piScopeRefusalReason(owner: string, repo: string, visibilityFailed: boolean): string {
-  return visibilityFailed
-    ? `pi refused: repository visibility for ${owner}/${repo} is unreadable, treating it as private; ` +
-        `Contributor routes serve public scope only`
-    : `pi refused: ${owner}/${repo} is private; Contributor routes serve public scope only`;
 }
 
 async function depsForRoute(
@@ -581,6 +558,10 @@ export interface PiReviewJobOptions {
    * safe owner-denial skip.
    */
   deferOwnerGithubRateLimit?: boolean;
+  /** Ledger cancellation check for a visibility-deferred due review. */
+  isCancelRequested?: () => Promise<boolean>;
+  /** Provider final retries keep today's visibility refusal (not deferred). */
+  deferGithubVisibility?: boolean;
 }
 
 /**
@@ -595,15 +576,16 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
   const persistPi = async (result: PersistReviewResult): Promise<void> => {
     await persist({ ...result, harnessMode: "pi" });
   };
-
-  const pr = await opts.api.getPR(opts.owner, opts.repo, opts.prNumber);
+  const preparedPr = await prepareReviewPrVisibility(opts, persistPi);
+  if (preparedPr.status === "skipped") return { status: "skipped", reason: preparedPr.reason };
+  const pr = preparedPr.pr;
   const early = skipReasonForPR(pr) ?? skipReasonForHeadChange(pr, opts.headSha);
   if (early) {
     log(`${opts.owner}/${opts.repo}#${opts.prNumber} skipped: ${early}`);
     await persistPi({ kind: "skip", reason: early });
     return { status: "skipped", reason: early };
   }
-  if (!(await pullAuthorCanPush(opts.api, opts.owner, opts.repo, pr))) {
+  if (preparedPr.revalidated !== true && !(await pullAuthorCanPush(opts.api, opts.owner, opts.repo, pr))) {
     log(`${opts.owner}/${opts.repo}#${opts.prNumber} skipped: ${PR_AUTHOR_CANNOT_PUSH}`);
     await persistPi({ kind: "skip", reason: PR_AUTHOR_CANNOT_PUSH });
     return { status: "skipped", reason: PR_AUTHOR_CANNOT_PUSH };
@@ -650,11 +632,11 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
     await persistPi({ kind: "skip", reason: MERGE_CONFLICT_WAIT_REASON });
     return { status: "skipped", reason: MERGE_CONFLICT_WAIT_REASON };
   }
-  // Route chain and data scope gate before any CI wait or session: a private,
-  // non-public, or unreadable visibility proceeds only when at least one route
-  // in the chain the hop actually receives admits the private scope through
-  // the existing handoff check; otherwise it refuses with a clear reason and
-  // zero requests sent to the provider, and no legacy runner spawns.
+  // Route chain and data scope gate before any CI wait or session: known
+  // private/non-public visibility proceeds only when a route in the chain the
+  // hop receives admits private scope; unreadable GitHub visibility defers the
+  // same row (no provider request, no terminal denial) until its bounded read
+  // sequence resolves or exhausts.
   // Order-first routing (jumi#1331): with the toggle on, ordering sees the
   // whole eligible allowlist, then the ordered result is capped at
   // `PI_HOP_MAX_ROUTES`. Routing off keeps the pre-capped chain directly.
@@ -707,11 +689,6 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
   });
   const piReviewRoutes = piReviewSelection.routes;
   const piReviewWriters = piReviewSelection.writerFamilies;
-  const { scope, visibilityFailed } = await piScopeForRepo(
-    (owner, repo) => opts.api.getRepo(owner, repo),
-    opts.owner,
-    opts.repo
-  );
   const firstRoute = checkPiHandoff(
     (piReviewRoutes[0] ?? names[0])!,
     opts.deployment.catalog,
@@ -720,19 +697,15 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
       ...(repoAllowed !== undefined ? { repoAllowed } : {}),
     }
   );
-  if (
-    scope === "private" &&
-    !piChainAdmitsPrivateScope(piReviewRoutes, opts.deployment.catalog, opts.deployment.allowlist, repoAllowed)
-  ) {
-    const reason = piScopeRefusalReason(opts.owner, opts.repo, visibilityFailed);
-    log(reason);
-    await persistPi({
-      kind: "error",
-      error: reason,
-      piAttempt: buildPiAttemptStamp({ route: firstRoute, role: "review", outcome: "denied" }),
-    });
-    return { status: "skipped", reason };
-  }
+  const visibilityGate = await gatePiVisibility(
+    { ...opts, repoAllowed },
+    piReviewRoutes,
+    firstRoute,
+    "review",
+    persistPi
+  );
+  if (visibilityGate.status === "skipped") return { status: "skipped", reason: visibilityGate.reason };
+  const { scope } = visibilityGate;
   // Draft / WIP gate mirrors the legacy review dispatch: a draft reviews
   // only when the default branch opts in via `review_drafts`. Fail-open to
   // today's skip so an unreadable file never reviews a draft by accident.
@@ -1397,10 +1370,13 @@ export interface PiWorkerJobOptions {
    * fence. Unset keeps the per-HOME memory fallback (tests, local/dev).
    */
   skipLatches?: import("./skip_latches.ts").SkipLatchStore;
+  /** Ledger cancellation check for a visibility-deferred due follow-up. */
+  isCancelRequested?: () => Promise<boolean>;
+  /** Effective GitHub pickup label (`jumi` when unset). */
+  pickupLabel?: string;
   /** Durable GitHub first-PR store + lease/generation/pickup binding (jumi#1395); production wires the ledger. */
   firstPrPublications?: PiFirstPrPublicationStore;
   generation?: number;
-  pickupLabel?: string;
   /** Validated pickup label from the pre-model settings snapshot; wins over the tick-policy `pickupLabel`. */
   resolvedPickupLabel?: string;
   revalidateLease?: () => Promise<boolean>;
@@ -1689,11 +1665,6 @@ export async function runPiWorkerJob(
     headSha: opts.headSha ?? "",
     log,
   });
-  const { scope, visibilityFailed } = await piScopeForRepo(
-    (owner, repo) => (opts.api as IssueApi).getRepo(owner, repo),
-    opts.owner,
-    opts.repo
-  );
   const firstRoute = checkPiHandoff(
     (piWorkerRoutes[0] ?? names[0])!,
     opts.deployment.catalog,
@@ -1702,19 +1673,12 @@ export async function runPiWorkerJob(
       ...(repoAllowed !== undefined ? { repoAllowed } : {}),
     }
   );
-  if (
-    scope === "private" &&
-    !piChainAdmitsPrivateScope(piWorkerRoutes, opts.deployment.catalog, opts.deployment.allowlist, repoAllowed)
-  ) {
-    const reason = piScopeRefusalReason(opts.owner, opts.repo, visibilityFailed);
-    log(reason);
-    await savePi({
-      kind: "error",
-      error: reason,
-      piAttempt: buildPiAttemptStamp({ route: firstRoute, role, outcome: "denied" }),
-    });
-    return { status: "skipped", reason };
-  }
+  const visibilityPr = await prepareFollowUpPrVisibility(opts, savePi, firstRoute, role);
+  if (visibilityPr.status === "skipped") return { status: "skipped", reason: visibilityPr.reason };
+  const visibilityValidatedPr = visibilityPr.pr;
+  const visibilityGate = await gatePiVisibility({ ...opts, repoAllowed }, piWorkerRoutes, firstRoute, role, savePi);
+  if (visibilityGate.status === "skipped") return { status: "skipped", reason: visibilityGate.reason };
+  const { scope } = visibilityGate;
 
   const piCredit = piCreditRuntimeForJob(opts.credit, role, log, () => nowMsOf(opts.seams), opts.prevError);
   let store = new WorkerResultStore();
@@ -1783,6 +1747,7 @@ export async function runPiWorkerJob(
       repo: opts.repo,
       prNumber: opts.prNumber,
       ...(opts.defaultBranch !== undefined ? { defaultBranch: opts.defaultBranch } : {}),
+      ...(visibilityValidatedPr ? { pr: visibilityValidatedPr } : {}),
       workdir,
       log,
     });

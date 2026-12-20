@@ -40,7 +40,7 @@ import { isInfraFailure } from "./infra.ts";
 import { resolveOwnerReviewDenial } from "./owner_denial.ts";
 import { loadOwnerLoginLists } from "./owner_login_lists.ts";
 import type { OwnerPolicy } from "./owner_settings.ts";
-import { resolvePermissions } from "./permissions.ts";
+import { PR_AUTHOR_CANNOT_PUSH, resolvePermissions } from "./permissions.ts";
 import type { PiAttemptStamp } from "./pi_attempt.ts";
 import { assertPiReviewTimeoutPublication } from "./pi_review_timeout.ts";
 import type {
@@ -1042,7 +1042,7 @@ async function gatePersonalJumiContractEnv(
 }
 
 /** The pull's author cannot push to the base repository: the review ignores it. */
-export const PR_AUTHOR_CANNOT_PUSH = "PR author cannot push to the base repository";
+export { PR_AUTHOR_CANNOT_PUSH };
 
 export function skipReasonForPR(pr: Pull): string | undefined {
   if (pr.state !== "open") return `PR is ${pr.state}`;

@@ -43,6 +43,7 @@ import {
   resolveFollowUpWakeCauseId,
 } from "./followup_wake_causes.ts";
 import { GITHUB_RATE_LIMIT_WAIT_PREFIX, isGithubRateLimitWaitMarker } from "./github_rate_limit.ts";
+import { isVisibilityWaitMarker, VISIBILITY_WAIT_PREFIX } from "./github_visibility.ts";
 import { type HandoffStore, ISSUE_HANDOFFS_SCHEMA_SQL, MemoryHandoffStore, PgHandoffStore } from "./handoff.ts";
 import {
   INFRA_BREAKER_CONSECUTIVE,
@@ -101,7 +102,7 @@ import {
   isConflictLookupRetryMarker,
   isConflictWaitMarker,
 } from "./review_conflict.ts";
-import { type PublishedReviewOutcome, parsePublishedReviewOutcome } from "./review_effective.ts";
+import type { PublishedReviewOutcome } from "./review_effective.ts";
 import type { NewReviewFindingRow, ReviewFindingTotalsRow } from "./review_findings.ts";
 import {
   findingForgeMatches,
@@ -112,7 +113,7 @@ import {
   type ReviewFindingRow,
   selectStrictFindingTarget,
 } from "./review_jobs_findings.ts";
-import { savePgRecoveryOutcome } from "./review_recovery_store.ts";
+import { applyMemoryRecoveryOutcome, recoveryOutcomeField, savePgRecoveryOutcome } from "./review_recovery_store.ts";
 import type { ReviewSuggestionCounts, ReviewSuggestionTotalsRow } from "./review_suggestions.ts";
 import type { ReviewRecord } from "./review_verdict_store.ts";
 import {
@@ -1316,6 +1317,7 @@ export const BACKOFF_ERROR_PREFIXES = [
   INFRA_RETRY_PREFIX,
   QUOTA_WAIT_PREFIX,
   GITHUB_RATE_LIMIT_WAIT_PREFIX,
+  VISIBILITY_WAIT_PREFIX,
   CI_LOOKUP_RETRY_PREFIX,
   CI_PENDING_WAIT_PREFIX,
   CI_ABSENT_WAIT_PREFIX,
@@ -1847,7 +1849,7 @@ export class MemoryReviewJobStore implements ReviewJobStore {
         for (const row of sameKey) {
           if (row.state === "leased") row.rewakeRequested = true;
           if (row.state !== "queued") continue;
-          if (isGithubRateLimitWaitMarker(row.error)) continue;
+          if (isGithubRateLimitWaitMarker(row.error) || isVisibilityWaitMarker(row.error)) continue;
           if (isPiCreditWaitMarker(row.error)) continue;
           if (
             isCiWaitMarker(row.error) ||
@@ -2507,6 +2509,7 @@ export class MemoryReviewJobStore implements ReviewJobStore {
         row.resultReason = result.reason;
         row.resultMarkdown = null;
         delete row.resultJson;
+        if (row.error && isBackoffMarker(row.error)) row.error = null;
         delete row.recoveryOutcome;
       } else {
         row.error = result.error;
@@ -2528,12 +2531,7 @@ export class MemoryReviewJobStore implements ReviewJobStore {
 
   saveRecoveryOutcome(id: number, leasedBy: string, outcome: PublishedReviewOutcome): Promise<void> {
     return this.locked(() => {
-      const row = this.rows.find((item) => item.id === id);
-      if (row?.state !== "leased" || row.leasedBy !== leasedBy) {
-        throw new Error(`cannot save recovery outcome for job ${id}`);
-      }
-      row.recoveryOutcome = outcome;
-      row.updatedAt = Date.now();
+      applyMemoryRecoveryOutcome(this.rows, id, leasedBy, outcome);
     });
   }
 
@@ -3848,6 +3846,7 @@ export class MemoryReviewJobStore implements ReviewJobStore {
           row.leasedBy = null;
           row.leasedUntil = null;
           row.cancelRequested = false;
+          if (row.error && isBackoffMarker(row.error)) row.error = null;
           row.updatedAt = now;
           n++;
         } else if (row.state === "leased") {
@@ -3895,6 +3894,7 @@ export class MemoryReviewJobStore implements ReviewJobStore {
           row.leasedBy = null;
           row.leasedUntil = null;
           row.cancelRequested = false;
+          if (row.error && isBackoffMarker(row.error)) row.error = null;
           row.updatedAt = Date.now();
           n++;
         } else if (row.state === "leased") row.cancelRequested = true;
@@ -3942,6 +3942,7 @@ export class MemoryReviewJobStore implements ReviewJobStore {
       row.leasedUntil = null;
       delete row.leasedStartedAt;
       row.cancelRequested = false;
+      if (row.error && isBackoffMarker(row.error)) row.error = null;
       row.updatedAt = Date.now();
       if (!isFollowUpKind(kind)) return;
       await settleMemoryCancelledFollowUp(
@@ -4644,9 +4645,7 @@ function mapRow(row: ReviewJobRow): ReviewJobRecord {
     // Old rows predate the column and read as absent: omit the field instead
     // of setting null so existing whole-row assertions do not change.
     ...(row.result_json == null ? {} : { resultJson: parseResultJson(row.result_json) ?? null }),
-    ...(row.recovery_outcome == null
-      ? {}
-      : { recoveryOutcome: parsePublishedReviewOutcome(row.recovery_outcome) ?? null }),
+    ...recoveryOutcomeField(row.recovery_outcome),
     resultReason: strOrNull(row.result_reason),
     error: strOrNull(row.error),
     pendingStatusAt: epoch(row.pending_status_at),
@@ -5090,9 +5089,9 @@ export class PgReviewJobStore implements ReviewJobStore {
           await tx.unsafe(
             `UPDATE review_jobs
              SET rewake_requested = CASE WHEN state = 'leased' THEN TRUE ELSE rewake_requested END,
-                 leased_until = CASE WHEN state = 'queued' AND (error IS NULL OR error NOT LIKE '${GITHUB_RATE_LIMIT_WAIT_PREFIX}%') AND ${CREDIT_WAIT_ERROR_GUARD} AND NOT (COALESCE(error, '') LIKE 'ci-wait-pending:%' AND $3::text LIKE 'ci-wait-pending:%') THEN $2::timestamptz ELSE leased_until END,
-                 error = CASE WHEN state = 'queued' AND (error IS NULL OR error NOT LIKE '${GITHUB_RATE_LIMIT_WAIT_PREFIX}%') AND ${CREDIT_WAIT_ERROR_GUARD} AND NOT (COALESCE(error, '') LIKE 'ci-wait-pending:%' AND $3::text LIKE 'ci-wait-pending:%') THEN $3 ELSE error END,
-                 updated_at = CASE WHEN state = 'leased' OR error IS NULL OR (error NOT LIKE '${GITHUB_RATE_LIMIT_WAIT_PREFIX}%' AND ${CREDIT_WAIT_ERROR_GUARD} AND NOT (COALESCE(error, '') LIKE 'ci-wait-pending:%' AND $3::text LIKE 'ci-wait-pending:%')) THEN NOW() ELSE updated_at END
+                 leased_until = CASE WHEN state = 'queued' AND (error IS NULL OR (error NOT LIKE '${GITHUB_RATE_LIMIT_WAIT_PREFIX}%' AND error NOT LIKE '${VISIBILITY_WAIT_PREFIX}%')) AND ${CREDIT_WAIT_ERROR_GUARD} AND NOT (COALESCE(error, '') LIKE 'ci-wait-pending:%' AND $3::text LIKE 'ci-wait-pending:%') THEN $2::timestamptz ELSE leased_until END,
+                 error = CASE WHEN state = 'queued' AND (error IS NULL OR (error NOT LIKE '${GITHUB_RATE_LIMIT_WAIT_PREFIX}%' AND error NOT LIKE '${VISIBILITY_WAIT_PREFIX}%')) AND ${CREDIT_WAIT_ERROR_GUARD} AND NOT (COALESCE(error, '') LIKE 'ci-wait-pending:%' AND $3::text LIKE 'ci-wait-pending:%') THEN $3 ELSE error END,
+                 updated_at = CASE WHEN state = 'leased' OR error IS NULL OR ((error NOT LIKE '${GITHUB_RATE_LIMIT_WAIT_PREFIX}%' AND error NOT LIKE '${VISIBILITY_WAIT_PREFIX}%') AND ${CREDIT_WAIT_ERROR_GUARD} AND NOT (COALESCE(error, '') LIKE 'ci-wait-pending:%' AND $3::text LIKE 'ci-wait-pending:%')) THEN NOW() ELSE updated_at END
              WHERE job_key = $1 AND state IN ('queued', 'leased')`,
             [key, waitUntilIso, waitMarker]
           );
@@ -5995,6 +5994,7 @@ export class PgReviewJobStore implements ReviewJobStore {
         await this.sql.unsafe(
           `UPDATE review_jobs
            SET result_reason = $3, result_markdown = NULL, result_json = NULL, recovery_outcome = NULL, harness_mode = $4,
+               error = CASE WHEN ${BACKOFF_ERROR_PREDICATE} THEN NULL ELSE error END,
                pi_profile = $5, pi_role = $6, pi_model = $7, pi_funding_pool = $8, pi_payer = $9, pi_outcome = $10,
                pi_tokens_input = $11, pi_tokens_cache_read = $12, pi_tokens_output = $13, pi_tokens_cache_write = $14, pi_tokens_reasoning = $15,
                updated_at = NOW()
@@ -6468,6 +6468,7 @@ export class PgReviewJobStore implements ReviewJobStore {
           `UPDATE review_jobs
             SET state = CASE WHEN state = 'queued' THEN 'cancelled' ELSE state END, leased_by = CASE WHEN state = 'queued' THEN NULL ELSE leased_by END,
               leased_until = CASE WHEN state = 'queued' THEN NULL ELSE leased_until END, leased_started_at = CASE WHEN state = 'queued' THEN NULL ELSE leased_started_at END, cancel_requested = CASE WHEN state = 'leased' THEN TRUE WHEN state = 'queued' THEN FALSE ELSE cancel_requested END,
+              error = CASE WHEN state = 'queued' AND ${BACKOFF_ERROR_PREDICATE} THEN NULL ELSE error END,
               updated_at = NOW()
             WHERE owner = $1 AND repo = $2 AND issue_number = $3 AND kind = ANY($4::text[]) AND state IN ('queued', 'leased')
             RETURNING id, state, job_key, kind, payload`,
@@ -6513,7 +6514,7 @@ export class PgReviewJobStore implements ReviewJobStore {
   async cancelQueuedForPull(owner: string, repo: string, prNumber: number): Promise<number> {
     const cancelled = asRows<{ id: unknown; state: unknown }>(
       await this.sql.unsafe(
-        `UPDATE review_jobs SET state = CASE WHEN state = 'queued' THEN 'cancelled' ELSE state END, leased_by = CASE WHEN state = 'queued' THEN NULL ELSE leased_by END, leased_until = CASE WHEN state = 'queued' THEN NULL ELSE leased_until END, leased_started_at = CASE WHEN state = 'queued' THEN NULL ELSE leased_started_at END, cancel_requested = CASE WHEN state = 'leased' THEN TRUE WHEN state = 'queued' THEN FALSE ELSE cancel_requested END, updated_at = NOW() WHERE owner = $1 AND repo = $2 AND pr_number = $3 AND kind = 'review' AND state IN ('queued', 'leased') RETURNING id, state`,
+        `UPDATE review_jobs SET state = CASE WHEN state = 'queued' THEN 'cancelled' ELSE state END, leased_by = CASE WHEN state = 'queued' THEN NULL ELSE leased_by END, leased_until = CASE WHEN state = 'queued' THEN NULL ELSE leased_until END, leased_started_at = CASE WHEN state = 'queued' THEN NULL ELSE leased_started_at END, cancel_requested = CASE WHEN state = 'leased' THEN TRUE WHEN state = 'queued' THEN FALSE ELSE cancel_requested END, error = CASE WHEN state = 'queued' AND ${BACKOFF_ERROR_PREDICATE} THEN NULL ELSE error END, updated_at = NOW() WHERE owner = $1 AND repo = $2 AND pr_number = $3 AND kind = 'review' AND state IN ('queued', 'leased') RETURNING id, state`,
         [owner, repo, prNumber]
       )
     );
@@ -6554,7 +6555,8 @@ export class PgReviewJobStore implements ReviewJobStore {
       }>(
         await tx.unsafe(
           `UPDATE review_jobs SET state = 'cancelled', leased_by = NULL, leased_until = NULL, leased_started_at = NULL,
-             cancel_requested = FALSE, updated_at = NOW()
+             cancel_requested = FALSE,
+             error = CASE WHEN ${BACKOFF_ERROR_PREDICATE} THEN NULL ELSE error END, updated_at = NOW()
            WHERE id = $1 AND leased_by = $2 AND state = 'leased'
            RETURNING id, job_key, kind, owner, repo, issue_number, pr_number, payload`,
           [id, leasedBy]
