@@ -27,6 +27,15 @@ import {
   type QueuedCiWaitPendingRow,
 } from "./ci_wait_row_store.ts";
 import {
+  listTerminalFollowUpsMemory,
+  listTerminalFollowUpsPg,
+  listTerminalImplementsMemory,
+  listTerminalReviewsMemory,
+  memoryFollowUpKickAccess,
+  pgFollowUpKickAccess,
+  queueFailedFollowUpKick,
+} from "./followup_kick.ts";
+import {
   FOLLOW_UP_WAKE_CAUSES_SCHEMA_SQL,
   type FollowUpWakeCauseStore,
   MemoryFollowUpWakeCauseStore,
@@ -53,6 +62,12 @@ import { memoryMergeDefaultClearShouldClear } from "./merge_default_clear.ts";
 import { type PiAttemptStamp, piAttemptStampFromRecord, piAttemptStampToRecord } from "./pi_attempt.ts";
 import { PI_CONFLICT_BASE_MOVED_PREFIX } from "./pi_conflict_retry.ts";
 import { PI_FINAL_RETRY_PREFIX } from "./pi_final_retry.ts";
+import {
+  MemoryPiFirstPrPublicationStore,
+  PgPiFirstPrPublicationStore,
+  PI_FIRST_PR_PUBLICATION_SCHEMA_SQL,
+  type PiFirstPrPublicationStore,
+} from "./pi_first_pr_store.ts";
 import { PI_FOLLOWUP_ABORT_RECOVERY_SCHEMA_SQL } from "./pi_followup_abort_store.ts";
 import {
   isPiCreditWaitMarker,
@@ -640,6 +655,8 @@ export interface ReviewJobStore {
   listTerminalReviews(limit?: number): Promise<ReviewJobRecord[]>;
   /** Terminal implement rows for the operator board blocked kick. No forge calls. Throws when the ledger is down. */
   listTerminalImplements?(limit?: number): Promise<ReviewJobRecord[]>;
+  /** Latest terminal follow-up row per pull for the operator board failed-follow-up kick. No forge calls. Throws when the ledger is down. */
+  listTerminalFollowUps?(limit?: number): Promise<ReviewJobRecord[]>;
   /**
    * Rows where the number is the `prNumber` or the `issueNumber` (issue and
    * pull share one number space), any kind, any state, newest first.
@@ -651,10 +668,14 @@ export interface ReviewJobStore {
   /** Compare-and-swap write on the exact still-queued review row marker; never creates or supersedes rows. */
   applyQueuedCiWaitChange(id: number, expectedMarker: string, change: QueuedCiWaitChange): Promise<boolean>;
   /**
-   * Same-commit requeue for a terminal review row. Bypasses the enqueue
-   * terminal no-op: the terminal row is kept and a new queued row with the
-   * same job key is inserted. An in-flight row for that key is a conflict.
-   * No push, no CI calls, no empty commit. Records the kick call.
+   * Same-commit requeue for a terminal review row, or same-head requeue
+   * for a failed follow-up row whose stalled/killed reason matches the
+   * kick (the failed follow-up spends no further automatic attempts, so
+   * the board kick is its only way back). Bypasses the enqueue terminal
+   * no-op: the terminal row is kept and a new queued row with the same
+   * job key is inserted. An in-flight row for that key (for a follow-up:
+   * any in-flight follow-up for the pull) is a conflict. No push, no CI
+   * calls, no empty commit. Records the kick call.
    */
   requeueKick(input: RequeueKickInput): Promise<RequeueKickOutcome>;
   /**
@@ -704,6 +725,8 @@ export interface ReviewJobStore {
   readonly sits: RouterSitStore;
   /** Durable writer provenance for published PR heads. Old heads stay unknown; never guessed from prose. */
   readonly provenance: ProvenanceStore;
+  /** Durable GitHub Pi first-PR publication record per issue (jumi#1395). */
+  readonly firstPrPublications: PiFirstPrPublicationStore;
   /** Previous-round worker notes, keyed by forge/owner/repo/issue. Sibling of the issue latch rows. */
   readonly handoffs: HandoffStore;
   /** Single-slot strict-refresh queue (one active refresh per repo and target branch). */
@@ -1658,6 +1681,7 @@ export class MemoryReviewJobStore implements ReviewJobStore {
   });
   readonly sits = new MemoryRouterSitStore();
   readonly provenance = new MemoryProvenanceStore();
+  readonly firstPrPublications = new MemoryPiFirstPrPublicationStore();
   readonly handoffs = new MemoryHandoffStore();
   readonly strictSlots = new MemoryStrictRefreshSlotStore();
   readonly wakeCauses = new MemoryFollowUpWakeCauseStore();
@@ -3020,45 +3044,15 @@ export class MemoryReviewJobStore implements ReviewJobStore {
   }
 
   listTerminalReviews(limit?: number): Promise<ReviewJobRecord[]> {
-    return this.locked(() => {
-      const latest = new Map<string, ReviewJobRecord>();
-      for (const row of this.rows) {
-        if (rowKind(row) !== REVIEW_KIND) continue;
-        if (row.state !== "failed" && row.state !== "skipped" && row.state !== "succeeded" && row.state !== "cancelled")
-          continue;
-        const key = `${row.owner.toLowerCase()}/${row.repo.toLowerCase()}#${row.prNumber}`;
-        if ((latest.get(key)?.id ?? 0) < row.id) latest.set(key, row);
-      }
-      const sorted = [...latest.values()].sort((a, b) => b.id - a.id);
-      const cap =
-        limit === undefined
-          ? sorted.length
-          : Number.isFinite(limit) && limit > 0
-            ? Math.min(Math.floor(limit), 500)
-            : 200;
-      return sorted.slice(0, cap).map((row) => ({ ...row }));
-    });
+    return this.locked(() => listTerminalReviewsMemory(this.rows, limit));
   }
 
   listTerminalImplements(limit?: number): Promise<ReviewJobRecord[]> {
-    return this.locked(() => {
-      const latest = new Map<string, ReviewJobRecord>();
-      for (const row of this.rows) {
-        if (rowKind(row) !== "implement") continue;
-        if (row.state !== "succeeded" && row.state !== "skipped") continue;
-        const n = typeof row.issueNumber === "number" && row.issueNumber > 0 ? row.issueNumber : row.prNumber;
-        const key = `${row.owner.toLowerCase()}/${row.repo.toLowerCase()}#${n}`;
-        if ((latest.get(key)?.id ?? 0) < row.id) latest.set(key, row);
-      }
-      const sorted = [...latest.values()].sort((a, b) => b.id - a.id);
-      const cap =
-        limit === undefined
-          ? sorted.length
-          : Number.isFinite(limit) && limit > 0
-            ? Math.min(Math.floor(limit), 500)
-            : 200;
-      return sorted.slice(0, cap).map((row) => ({ ...row }));
-    });
+    return this.locked(() => listTerminalImplementsMemory(this.rows, limit));
+  }
+
+  listTerminalFollowUps(limit?: number): Promise<ReviewJobRecord[]> {
+    return this.locked(() => listTerminalFollowUpsMemory(this.rows, limit));
   }
 
   listRowsForNumber(owner: string, repo: string, number: number, limit = 50): Promise<ReviewJobRecord[]> {
@@ -3154,6 +3148,20 @@ export class MemoryReviewJobStore implements ReviewJobStore {
         )
         .sort((a, b) => a.id - b.id);
       const terminal = terminals.length > 0 ? terminals[terminals.length - 1] : undefined;
+      const followUp = await queueFailedFollowUpKick(
+        memoryFollowUpKickAccess({
+          rows: this.rows,
+          now,
+          allocateId: () => this.nextId++,
+          latchGenerationFor: (row) => this.latchGenerationFor(row.owner, row.repo, row.issueNumber),
+          clearSit: (issueNumber) => this.sits.clear(input.owner, input.repo, issueNumber),
+          recordKick: async (terminalId, newJobId, result) => record(terminalId, newJobId, result),
+          input,
+        }),
+        input,
+        terminal !== undefined
+      );
+      if (followUp) return followUp;
       if (!terminal) {
         const entry = record(null, null, "not-found");
         return {
@@ -4762,6 +4770,7 @@ const REQUIRED_LEDGER_TABLES = [
   "automerge_reconcile_cause",
   "push_confirm",
   "push_confirm_cause",
+  "pi_first_pr_publications",
   "pi_pool_holds",
 ] as const;
 
@@ -4902,6 +4911,7 @@ export class PgReviewJobStore implements ReviewJobStore {
   readonly skipLatches: PgSkipLatchStore;
   readonly sits: PgRouterSitStore;
   readonly provenance: PgProvenanceStore;
+  readonly firstPrPublications: PgPiFirstPrPublicationStore;
   readonly handoffs: PgHandoffStore;
   readonly strictSlots: PgStrictRefreshSlotStore;
   readonly wakeCauses: PgFollowUpWakeCauseStore;
@@ -4913,6 +4923,7 @@ export class PgReviewJobStore implements ReviewJobStore {
     this.skipLatches = new PgSkipLatchStore(sql);
     this.sits = new PgRouterSitStore(sql);
     this.provenance = new PgProvenanceStore(sql);
+    this.firstPrPublications = new PgPiFirstPrPublicationStore(sql);
     this.handoffs = new PgHandoffStore(sql);
     this.strictSlots = new PgStrictRefreshSlotStore(sql);
     this.wakeCauses = new PgFollowUpWakeCauseStore(sql);
@@ -4931,6 +4942,7 @@ export class PgReviewJobStore implements ReviewJobStore {
         await tx.unsafe(MAINTAINER_WAITS_SCHEMA_SQL);
         await tx.unsafe(REVIEW_KICKS_SCHEMA_SQL);
         await tx.unsafe(PROVENANCE_SCHEMA_SQL);
+        await tx.unsafe(PI_FIRST_PR_PUBLICATION_SCHEMA_SQL);
         // Widen the pr_publication_intents status CHECK for live databases
         // where CREATE TABLE IF NOT EXISTS is a no-op (see provenance.ts).
         await widenPublicationIntentsStatusCheck(tx);
@@ -6374,6 +6386,10 @@ export class PgReviewJobStore implements ReviewJobStore {
     return rows.map(mapRow);
   }
 
+  async listTerminalFollowUps(limit?: number): Promise<ReviewJobRecord[]> {
+    return listTerminalFollowUpsPg(this.sql, limit, mapRow);
+  }
+
   async listRowsForNumber(owner: string, repo: string, number: number, limit = 50): Promise<ReviewJobRecord[]> {
     const cap = Number.isFinite(limit) && limit > 0 ? Math.min(Math.floor(limit), 50) : 50;
     const rows = asRows<ReviewJobRow>(
@@ -7287,6 +7303,19 @@ export class PgReviewJobStore implements ReviewJobStore {
           )
         );
         const terminal = terminals[0] ? mapRow(terminals[0]) : undefined;
+        const followUp = await queueFailedFollowUpKick(
+          pgFollowUpKickAccess({
+            tx,
+            mapRow,
+            clearSitTx: (issueNumber) => this.clearSitTx(tx, input.owner, input.repo, issueNumber),
+            insertKickLog: async (terminalId, newJobId, result) =>
+              this.insertKickLog(tx, input, result, terminalId, newJobId),
+            input,
+          }),
+          input,
+          terminal !== undefined
+        );
+        if (followUp) return followUp;
         if (!terminal) {
           const logged = await this.insertKickLog(tx, input, "not-found", null, null);
           return {

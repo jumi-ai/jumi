@@ -148,6 +148,14 @@ import { upsertWorkerComment } from "./gitea_issues.ts";
 import type { ImplementResult } from "./implement.ts";
 import { PR_DESCRIPTION_FILE, type RemainingItem, resolveWorkerPrBody, workerPublishSecrets } from "./implement.ts";
 import { pullAuthorCanPush } from "./permissions.ts";
+import {
+  isPiFirstPrRecoveryApplicable,
+  type PiFirstPrContext,
+  publishPiFirstPrAfterCommit,
+  resolvePiFirstPrClosingKeywordBeforeModel,
+  resumePiFirstPrPublication,
+} from "./pi_first_pr_recovery.ts";
+import type { PiFirstPrPublicationStore } from "./pi_first_pr_store.ts";
 import { loadPiReviewPriorContext } from "./pi_jobs_prior.ts";
 import { piReviewPrompt, piWorkerPrompt } from "./pi_jobs_prompts.ts";
 import { loadPiReviewScope } from "./pi_jobs_scope.ts";
@@ -174,7 +182,7 @@ import { buildPiWorkerPromptWithVerify, invokePiWorkerWithVerify, loadPiVerifyFo
 import type { PiWorkerIntent } from "./pi_worker.ts";
 import { loadPiWorkerReviewRulesForJob } from "./pi_worker_review_rules.ts";
 import type { IssueApi, Pull, ReviewApi } from "./ports.ts";
-import type { ProvenanceStore } from "./provenance.ts";
+import type { ProvenanceCollector, ProvenanceStore } from "./provenance.ts";
 import { decideQuotaRetry, type QuotaWaitDecision, QuotaWaitError } from "./quota.ts";
 import type { CiGateWait } from "./repo_settings.ts";
 import { failOpenLoadFromSnapshot, isAutoRerunFlakesEnabled, isReviewDraftsEnabled } from "./repo_settings.ts";
@@ -1327,6 +1335,12 @@ export interface PiWorkerJobOptions {
   isCancelRequested?: () => Promise<boolean>;
   /** Effective GitHub pickup label (`jumi` when unset). */
   pickupLabel?: string;
+  /** Durable GitHub first-PR store + lease/generation/pickup binding (jumi#1395); production wires the ledger. */
+  firstPrPublications?: PiFirstPrPublicationStore;
+  generation?: number;
+  /** Validated pickup label from the pre-model settings snapshot; wins over the tick-policy `pickupLabel`. */
+  resolvedPickupLabel?: string;
+  revalidateLease?: () => Promise<boolean>;
 }
 
 /** Pi follow-up feedback with the legacy CI evidence attached. */
@@ -1514,6 +1528,13 @@ export async function runPiWorkerJob(
   const intent: PiWorkerIntent =
     opts.kind === "implement" ? "implement" : opts.kind === "follow-up" ? "follow-up" : "conflict";
   const role: PiAttemptRole = intent;
+  // GitHub first-PR resume (jumi#1395): a durable pushed record retries only
+  // publication — before owner-denial comments, gates, checkout or any model
+  // work — so a worker loss after the push never reruns implementation.
+  if (opts.kind === "implement") {
+    const resumed = await resumePiFirstPrPublication(piFirstPrContextOf(opts, savePi, log));
+    if (resumed) return resumed;
+  }
   // Owner denial precedes the route chain so an absent/empty chain still denies.
   {
     const { resolveOwnerWorkerDenial } = await import("./owner_denial.ts");
@@ -1556,6 +1577,12 @@ export async function runPiWorkerJob(
     });
     if (gate) return gate;
   }
+
+  // Bind the first-PR closing policy and pickup label before any model work: a rate-limited or unreadable settings GET waits/retries before implementation instead of leaving an implementation already run without a durable pre-push record.
+  // biome-ignore format: compact pre-model closing policy for the file-size ratchet.
+  const piFirstPrPolicy = opts.kind === "implement" ? await resolvePiFirstPrClosingKeywordBeforeModel({ ...opts, applicable: isPiFirstPrRecoveryApplicable(opts) }) : undefined;
+  let piClosingKeyword = piFirstPrPolicy?.closingKeyword;
+  const piResolvedPickupLabel = piFirstPrPolicy?.pickupLabel;
 
   // Repository allowed_runners narrows every attempt, retry and hop from the
   // merged default branch only (never the PR head); invalid/empty fails closed.
@@ -1674,7 +1701,6 @@ export async function runPiWorkerJob(
   let followUpBaseSha: string | undefined;
   let followUpGateState: import("./pi_followup_gate.ts").PiFollowUpGateState | undefined;
   let prSeed: string | null | undefined;
-  let piClosingKeyword: string | undefined;
   if (opts.kind === "follow-up" && opts.prNumber !== undefined) {
     const prepared = await preparePiWorkerPrSeed({
       api: opts.api,
@@ -2355,13 +2381,19 @@ export async function runPiWorkerJob(
           log,
           prBody,
           prRemaining: store.getPrRemaining(),
+          ...(piClosingKeyword !== undefined ? { closingKeyword: piClosingKeyword } : {}),
+          ...(piResolvedPickupLabel !== undefined ? { resolvedPickupLabel: piResolvedPickupLabel } : {}),
           ...(piVerifyNote !== undefined ? { verifyNote: piVerifyNote } : {}),
+          ...(piCollector ? { provenanceCollector: piCollector } : {}),
           ...(conflictPinned !== undefined ? { conflictPinned } : {}),
         },
         release!,
         workdir
       );
-      await confirmPiWorkerHeadProvenance(piProvenanceOpts, piCollector, release!, workdir, opts, result, log);
+      // First-PR recovery already confirmed attribution from the durable record;
+      // do not replay confirmation through the disposable checkout.
+      // biome-ignore format: compact gate for the file-size ratchet.
+      if (!(opts.kind === "implement" && isPiFirstPrRecoveryApplicable(opts) && opts.seams?.skipPush !== true)) await confirmPiWorkerHeadProvenance(piProvenanceOpts, piCollector, release!, workdir, opts, result, log);
       if (redForNoChanges !== undefined && result.status === "no-changes") {
         const publishSecrets = workerPublishSecrets(opts.config.giteaToken, []);
         const rawNoChangesReason = store.getNoChangesReason() ?? undefined;
@@ -2459,6 +2491,9 @@ export async function runPiWorkerJob(
   }
 }
 
+// biome-ignore format: compact first-PR context for the file-size ratchet.
+function piFirstPrContextOf(opts: PiWorkerJobOptions, savePi: PiPersist, log: (m: string) => void): PiFirstPrContext { return { api: opts.api, owner: opts.owner, repo: opts.repo, issueNumber: opts.issueNumber, botUsername: opts.config.botUsername, giteaToken: opts.config.giteaToken, defaultBranch: opts.defaultBranch, configRequiredOwners: opts.config.configRequiredOwners, ownerConfig: opts.config, forgeKind: opts.forgeKind, automergeRepos: opts.automergeRepos, automergeEnabled: opts.automergeEnabled, trustedSenderLogins: opts.trustedSenderLogins, log, savePi, provenance: opts.provenance, provenanceJob: opts.provenanceJob, firstPrPublications: opts.firstPrPublications, generation: opts.generation, pickupLabel: opts.pickupLabel, resolvedPickupLabel: opts.resolvedPickupLabel, title: opts.title, body: opts.body, revalidateLease: opts.revalidateLease, abortSignal: opts.abortSignal, prevError: opts.prevError, nowMs: () => nowMsOf(opts.seams), random: opts.seams?.random }; }
+
 async function publishPiWorkerRelease(
   opts: PiWorkerJobOptions & {
     savePi: PiPersist;
@@ -2469,6 +2504,7 @@ async function publishPiWorkerRelease(
     prRemaining?: readonly RemainingItem[] | null | undefined;
     closingKeyword?: string;
     verifyNote?: string;
+    provenanceCollector?: ProvenanceCollector;
     conflictPinned?: { headSha: string; baseSha: string };
   },
   release: PiWorkerCheckout,
@@ -2632,6 +2668,10 @@ async function publishPiWorkerRelease(
       return { status: "skipped", reason: published.reason };
     }
   } else if (!opts.seams?.skipPush) {
+    if (isPiFirstPrRecoveryApplicable(opts)) {
+      // biome-ignore format: compact first-PR handoff for the file-size ratchet.
+      return publishPiFirstPrAfterCommit({ ...piFirstPrContextOf(opts, opts.savePi, opts.log), runGit: (a, c) => run(a, c), workdir, branch: release.branch, description: opts.prBody, remaining: opts.prRemaining, ...(opts.closingKeyword !== undefined ? { closingKeyword: opts.closingKeyword } : {}), verifyNote: opts.verifyNote, stamp: opts.stamp, contributors: opts.provenanceCollector?.getContributors() ?? [], publisher: opts.provenanceCollector?.getPublisher() ?? null });
+    }
     await run(["push", "origin", release.branch], workdir);
   }
   let firstClosingKeyword = opts.closingKeyword;

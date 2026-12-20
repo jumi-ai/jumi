@@ -7,6 +7,7 @@ import {
   handleDeviceLoginStart,
   handleDeviceLoginStatus,
 } from "./board_device_login.ts";
+import { FOLLOWUP_REQUEUE_KICK_EFFECT, failedFollowUpKickItems } from "./board_failed_followup.ts";
 import {
   applyMaintainerWaitDecoration,
   loadMaintainerWaitIndex,
@@ -367,6 +368,8 @@ function kickForSit(reason: RouterSitReason, stuckReason?: string | null): Board
 /** Server-provided effect for the same-commit requeue kick. The page confirms this text. */
 export const REQUEUE_KICK_EFFECT = "Rerun the review on the same commit, with no push and no CI rerun";
 
+export { FOLLOWUP_REQUEUE_KICK_EFFECT };
+
 /** Server-provided effect for a blocked-implement re-check kick. The page confirms this text. */
 export const BLOCKED_IMPLEMENT_KICK_EFFECT = "Re-check dependencies and queue implement if nothing blocks it";
 
@@ -391,6 +394,7 @@ export const BOARD_KICK_CATALOG_VERSION: string = boardCatalogHash(
     ids: SIT_KICK_IDS,
     none: [...NO_KICK_SITS].sort(),
     requeue: REQUEUE_KICK_EFFECT,
+    followUpRequeue: FOLLOWUP_REQUEUE_KICK_EFFECT,
     blockedImplement: BLOCKED_IMPLEMENT_KICK_EFFECT,
     stuckConflict: STUCK_CONFLICT_EFFECT,
     peerForward: "peer-kick-v1",
@@ -426,6 +430,7 @@ export function isDismissalSitReason(reason: string | null | undefined): boolean
  */
 export type BoardAttentionKind =
   | "exec-failure"
+  | "followup-failure"
   | "verdict"
   | "stuck-recovery"
   | "blocked"
@@ -446,6 +451,7 @@ export function boardAttentionKindOf(item: BoardItem): BoardAttentionKind {
   if (reason === "shared-ci-wait") return "waiting";
   if (isDismissalSitReason(reason)) return "dismissal";
   if (item.failingVerdict === true) return "verdict";
+  if (reason === "follow-up failed" || item.kick?.effect === FOLLOWUP_REQUEUE_KICK_EFFECT) return "followup-failure";
   if (item.kick?.effect === REQUEUE_KICK_EFFECT) return "exec-failure";
   // Requeue rows without the exact effect string (peer payloads, older
   // images) still read as execution failures when they carry a commit kick.
@@ -532,6 +538,10 @@ export interface BoardStore {
   listInflight(limit?: number): Promise<ReviewJobRecord[]>;
   listTerminalReviews?(limit?: number): Promise<ReviewJobRecord[]>;
   listTerminalImplements?(limit?: number): Promise<ReviewJobRecord[]>;
+  /** Latest terminal follow-up row per pull, for the failed-follow-up kick. */
+  listTerminalFollowUps?(limit?: number): Promise<ReviewJobRecord[]>;
+  /** Newest rows for a number (either identity), for the failed-follow-up head check. */
+  listRowsForNumber?(owner: string, repo: string, number: number, limit?: number): Promise<ReviewJobRecord[]>;
   /** Stuck skip reason per issue, when the ledger tracks it. Lets an implement-latch sit name conflict resolution. */
   readIssueSkipLatch?(owner: string, repo: string, issueNumber: number): Promise<{ skipReason: string | null }>;
   /** Strict-refresh slots whose retry budget is exhausted. Surfaced as needs_kick. */
@@ -642,13 +652,14 @@ export async function buildBoardGroups(
   forge?: string,
   scope?: BoardRepoScope | null
 ): Promise<BoardGroups> {
-  const [inflight, sits, terminals, terminalImplements, closedPulls] = await Promise.all([
+  const [inflight, sits, terminals, terminalImplements, terminalFollowUps, closedPulls] = await Promise.all([
     // Fetch up to the ledger cap (500) so a long queue reports an exact
     // overflow count instead of describing a capped view as exhaustive.
     store.listInflight(500),
     store.sits.list(),
     store.listTerminalReviews ? store.listTerminalReviews() : Promise.resolve([]),
     store.listTerminalImplements ? store.listTerminalImplements() : Promise.resolve([]),
+    store.listTerminalFollowUps ? store.listTerminalFollowUps() : Promise.resolve([]),
     store.sits.listClosedPulls ? store.sits.listClosedPulls() : Promise.resolve([]),
   ]);
   const closedKeys = new Set(
@@ -693,8 +704,7 @@ export async function buildBoardGroups(
   );
   const inflightJobKeys = new Set(inflight.map((row) => row.jobKey));
   // PR numbers with any queued/leased work (review, follow-up, or conflict).
-  // A failing-verdict review row hides while a follow-up for the same pull is
-  // in flight: the follow-up is already addressing the verdict.
+  // Strict slots hide next to any of it (see below).
   const inflightPullKeys = new Set(
     inflight
       .filter((row) => typeof row.prNumber === "number" && Number.isFinite(row.prNumber) && row.prNumber > 0)
@@ -711,8 +721,25 @@ export async function buildBoardGroups(
   }
   const needs_kick: BoardItem[] = [];
   const requeueKeys = new Set<string>();
+  const failedFollowUps = await failedFollowUpKickItems({
+    store,
+    terminalFollowUps,
+    inflight,
+    inflightJobKeys,
+    closedKeys,
+    latestReviewByPull: latestByPull,
+    inScope: (owner, repo) => isBoardRepoInScope(owner, repo, scope),
+    forge,
+  });
+  needs_kick.push(...failedFollowUps.items);
+  for (const key of failedFollowUps.coveredKeys) requeueKeys.add(key);
+  const followUpKickPullKeys = failedFollowUps.pullKeys;
+  const inflightFollowUpPullKeys = failedFollowUps.inflightFollowUpPullKeys;
   for (const row of latestByPull.values()) {
     const key = `${row.owner.toLowerCase()}/${row.repo.toLowerCase()}#${row.prNumber}`;
+    // A failed follow-up kick for this pull replaces the review requeue:
+    // the follow-up is the work that addresses the verdict.
+    if (followUpKickPullKeys.has(key)) continue;
     if (inflightKeys.has(key)) continue;
     if (closedKeys.has(key)) continue;
     if (await isBoardCandidateClosed(store.sits, closedKeys, row.owner, row.repo, row.prNumber, key)) continue;
@@ -720,7 +747,8 @@ export async function buildBoardGroups(
     if (!isKickableReviewRow(row)) continue;
     // A failing-verdict review hides while a follow-up for the same pull is
     // already queued or running: the follow-up is addressing the verdict.
-    if (isFailingVerdictRow(row) && inflightPullKeys.has(key)) continue;
+    // Any other in-flight work (an hourly conflict check) does not hide it.
+    if (isFailingVerdictRow(row) && inflightFollowUpPullKeys.has(key)) continue;
     const reason = kickReasonOf(row);
     if (reason === "") continue;
     if (disabledKickWhy(reason)) continue;
@@ -1514,6 +1542,7 @@ ${SOL_SIGNIN_CARD_HTML}
 <script>
 const PAGE_CATALOG = ${JSON.stringify(catalog)};
 const REQUEUE_EFFECT = ${JSON.stringify(REQUEUE_KICK_EFFECT)};
+const FOLLOWUP_REQUEUE_EFFECT = ${JSON.stringify(FOLLOWUP_REQUEUE_KICK_EFFECT)};
 const BLOCKED_EFFECT = ${JSON.stringify(BLOCKED_IMPLEMENT_KICK_EFFECT)};
 const QUEUE_COLLAPSE_AT = 10;
 const DISMISSAL_REASONS = { "foreign-branch": 1, "no-closer": 1, "no-write-access": 1, "not-labeled": 1 };
@@ -1563,7 +1592,7 @@ function forgeHref(item, data) {
     const path = forge === "github" ? "pull" : "pulls";
     return base + "/" + encodeURIComponent(item.owner) + "/" + encodeURIComponent(item.repo) + "/" + path + "/" + item.number;
   }
-  const path = item.kind === "review" ? (forge === "github" ? "pull" : "pulls") : "issues";
+  const path = item.kind === "review" || item.reason === "follow-up failed" ? (forge === "github" ? "pull" : "pulls") : "issues";
   return base + "/" + encodeURIComponent(item.owner) + "/" + encodeURIComponent(item.repo) + "/" + path + "/" + item.number;
 }
 function isDismissal(item) { return Boolean(item.kick) && DISMISSAL_REASONS[item.reason]; }
@@ -1577,6 +1606,7 @@ function attentionKind(item) {
   if (reason === "shared-ci-wait") return "waiting";
   if (DISMISSAL_REASONS[reason]) return "dismissal";
   if (item.failingVerdict === true) return "verdict";
+  if (reason === "follow-up failed" || (item.kick && item.kick.effect === FOLLOWUP_REQUEUE_EFFECT)) return "followup-failure";
   if (item.kick && item.kick.effect === REQUEUE_EFFECT) return "exec-failure";
   if (item.kind === "review" && item.kick && (item.commit || item.headSha)) return "exec-failure";
   return "waiting";
@@ -1586,6 +1616,7 @@ function shortStatus(item) {
   if (kind === "running") return "Running " + item.kind;
   if (kind === "queued") return "Queued " + item.kind;
   if (kind === "exec-failure") return "Review failed";
+  if (kind === "followup-failure") return "Follow-up failed";
   if (kind === "verdict") return "Findings published";
   if (kind === "stuck-recovery") {
     const effect = item.kick && item.kick.effect ? item.kick.effect : "";
@@ -1619,6 +1650,7 @@ function kickLabelOf(item) {
   }
   if (id === "implement") return "Re-check and queue implement";
   const effect = item.kick && typeof item.kick.effect === "string" ? item.kick.effect : "";
+  if (effect === FOLLOWUP_REQUEUE_EFFECT) return "Queue follow-up again";
   if (effect === REQUEUE_EFFECT) return "Requeue review";
   if ((typeof item.commit === "string" && item.commit.trim() !== "") || (typeof item.headSha === "string" && item.headSha.trim() !== "")) return "Requeue review";
   return "Remove from board";
@@ -1732,6 +1764,7 @@ function renderNeeds(groups, data, forge) {
   const waitingMaintainer = groups.sitting.filter((item) => forgeOf(item, data) === forge && item.reason === "waiting-maintainer" && item.unverified !== true);
   const defs = [
     { key: "exec-failure", title: "Review execution failed", why: "Requeue the same commit; prose stays in detail." },
+    { key: "followup-failure", title: "Follow-up execution failed", why: "Queue follow-up again on the same commit; prose stays in detail." },
     { key: "verdict", title: "Published findings", why: "A failing verdict was published; requeue to address it." },
     { key: "stuck-recovery", title: "Stuck recovery", why: "Clear the latch and queue follow-up or conflict resolution." },
     { key: "blocked", title: "Dependency wait", why: "Re-check dependencies and queue implement when unblocked." },
@@ -1742,6 +1775,7 @@ function renderNeeds(groups, data, forge) {
     let items = [];
     if (def.key === "answer-needed") items = waitingMaintainer;
     else if (def.key === "exec-failure") items = needs.filter((i) => attentionKind(i) === "exec-failure");
+    else if (def.key === "followup-failure") items = needs.filter((i) => attentionKind(i) === "followup-failure");
     else if (def.key === "verdict") items = needs.filter((i) => attentionKind(i) === "verdict");
     else if (def.key === "stuck-recovery") items = needs.filter((i) => attentionKind(i) === "stuck-recovery");
     else if (def.key === "blocked") items = needs.filter((i) => attentionKind(i) === "blocked");
