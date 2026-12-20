@@ -3,6 +3,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { buildBoardGroups, createBoardFetchHandler } from "../src/board.ts";
 import {
+  makeBoardFeedbackCeilingResolver,
   makeBoardRoundCapEffectResolver,
   STUCK_CONFLICT_EFFECT,
   STUCK_FOLLOWUP_EFFECT,
@@ -448,6 +449,77 @@ describe("GitHub Pi round-cap handover settlement (#1420)", () => {
     expect(result?.key).toBe(`follow-up:${OWNER}/${REPO}#${PR}:${HEAD}`);
     expect(store.rows.filter((entry) => entry.kind === "follow-up" && entry.state === "queued")).toHaveLength(1);
     expect(await store.readIssueSkipLatch(OWNER, REPO, ISSUE)).toMatchObject({ skipReason: null });
+  });
+});
+
+describe("round-cap superseded reviews cannot latch or enqueue (#1440)", () => {
+  function pushNewerGreenReviewRow(store: MemoryReviewJobStore, base: ReviewJobRecord): void {
+    // The newer same-head review already published (and completed its own
+    // handover as a plain green skip), so it carries no pending obligation;
+    // seed it directly because a same-head enqueue dedupes against `base`.
+    const nextId = Math.max(...store.rows.map((row) => row.id)) + 1;
+    store.rows.push({
+      ...base,
+      id: nextId,
+      state: "succeeded",
+      delivery: `d-newer-green-${nextId}`,
+      jobKey: `review:${OWNER}/${REPO}#${PR}:newer-green-${nextId}`,
+      resultMarkdown: "looks good\n<!-- jumi-check: success -->",
+    });
+  }
+
+  test("pending replay at the cap latches nothing once a newer green review superseded it", async () => {
+    const store = new MemoryReviewJobStore();
+    await seedLatch(store, 3);
+    const row = await publishedPiRow(store, "d-superseded-cap");
+    await recordPendingHandover(store, row.id, "posted");
+    pushNewerGreenReviewRow(store, row);
+    const drained = await resumePendingHandoffs(
+      store,
+      githubApi(),
+      makeConfig({ forge: "github", botUsername: "jumi" }),
+      () => {}
+    );
+    expect(drained).toEqual({ completed: 1, failed: 0 });
+    expect(await store.readIssueSkipLatch(OWNER, REPO, ISSUE)).toEqual({ generation: 0, skipReason: null });
+    expect(await store.sits.get(OWNER, REPO, ISSUE)).toBeUndefined();
+    expect(store.rows.some((entry) => entry.kind === "follow-up")).toBe(false);
+    // The settlement itself also reports stale for the superseded review.
+    const outcome = await store.settleBlockingRoundCapHandover({
+      owner: OWNER,
+      repo: REPO,
+      issueNumber: ISSUE,
+      prNumber: PR,
+      reviewJobId: row.id,
+      expectedGeneration: 0,
+    });
+    expect(outcome).toBe("stale");
+    expect(await store.readIssueSkipLatch(OWNER, REPO, ISSUE)).toEqual({ generation: 0, skipReason: null });
+    const second = await resumePendingHandoffs(
+      store,
+      githubApi(),
+      makeConfig({ forge: "github", botUsername: "jumi" }),
+      () => {}
+    );
+    expect(second).toEqual({ completed: 0, failed: 0 });
+  });
+
+  test("pending replay below the cap enqueues nothing once a newer green review superseded it", async () => {
+    const store = new MemoryReviewJobStore();
+    await seedLatch(store, 1);
+    const row = await publishedPiRow(store, "d-superseded-below");
+    await recordPendingHandover(store, row.id, "posted");
+    pushNewerGreenReviewRow(store, row);
+    const drained = await resumePendingHandoffs(
+      store,
+      githubApi(),
+      makeConfig({ forge: "github", botUsername: "jumi" }),
+      () => {}
+    );
+    expect(drained).toEqual({ completed: 1, failed: 0 });
+    expect(store.rows.some((entry) => entry.kind === "follow-up")).toBe(false);
+    expect(await store.readIssueSkipLatch(OWNER, REPO, ISSUE)).toEqual({ generation: 0, skipReason: null });
+    expect(await store.sits.get(OWNER, REPO, ISSUE)).toBeUndefined();
   });
 });
 
@@ -1355,6 +1427,45 @@ describe("round-cap unreadable repo settings hold settlement and reset (#1440)",
     expect(await store.sits.get(OWNER, REPO, ISSUE)).toBeUndefined();
   });
 
+  test("an unreadable repo file holds a green advisory review at round zero; the readable retry at ceiling 0 neither enqueues nor latches", async () => {
+    const store = new MemoryReviewJobStore();
+    await seedLatch(store, 0);
+    const row = await publishedPiRow(store, "d-unreadable-advisory", ADVISORY_MARKDOWN);
+    const opts: ApiOpts = { repoFileThrows: true, repoYaml: "max_followup_rounds: 0\n" };
+    const api = githubApi(opts);
+    // The effective ceiling is unknown while the repo file is unreadable (it
+    // can lower it to 0), so a green advisory wake must hold for a readable
+    // retry instead of enqueueing on the fallback ceiling.
+    await expect(handover(store, api, row, { markdown: ADVISORY_MARKDOWN })).rejects.toThrow(
+      /round-cap settings unreadable/
+    );
+    expect(store.rows.some((entry) => entry.kind === "follow-up")).toBe(false);
+    expect(await store.readIssueSkipLatch(OWNER, REPO, ISSUE)).toMatchObject({ skipReason: null });
+    expect(await store.sits.get(OWNER, REPO, ISSUE)).toBeUndefined();
+    opts.repoFileThrows = false;
+    const result = await handover(store, api, row, { markdown: ADVISORY_MARKDOWN });
+    expect(result).toBeUndefined();
+    expect(store.rows.some((entry) => entry.kind === "follow-up")).toBe(false);
+    expect(await store.readIssueSkipLatch(OWNER, REPO, ISSUE)).toMatchObject({ skipReason: null });
+    expect(await store.sits.get(OWNER, REPO, ISSUE)).toBeUndefined();
+  });
+
+  test("an unreadable repo file holds a green suggestion review; the readable retry enqueues below the real ceiling", async () => {
+    const suggestion = "src/demo.ts:1: 💡 simpler: drop the helper\n<!-- jumi-check: success; 1 suggestion -->";
+    const store = new MemoryReviewJobStore();
+    await seedLatch(store, 0);
+    const row = await publishedPiRow(store, "d-unreadable-suggestion", suggestion);
+    const opts: ApiOpts = { repoFileThrows: true, repoYaml: "max_followup_rounds: 2\n" };
+    const api = githubApi(opts);
+    await expect(handover(store, api, row, { markdown: suggestion })).rejects.toThrow(/round-cap settings unreadable/);
+    expect(store.rows.some((entry) => entry.kind === "follow-up")).toBe(false);
+    opts.repoFileThrows = false;
+    const result = await handover(store, api, row, { markdown: suggestion });
+    expect(result?.queued).toBe(true);
+    expect(await store.readIssueSkipLatch(OWNER, REPO, ISSUE)).toMatchObject({ skipReason: null });
+    expect(await store.sits.get(OWNER, REPO, ISSUE)).toBeUndefined();
+  });
+
   test("board reset answers 503 under unreadable settings and resets nothing", async () => {
     for (const forge of [
       liveForge({ repoFileThrows: true }),
@@ -1443,6 +1554,113 @@ describe("round-cap closer candidate bound and board-read effect cache (#1440)",
     const second = await read();
     expect(second.status).toBe(200);
     expect(calls.length).toBe(afterFirst);
+  });
+
+  test("board polls reuse the handler-lived ceiling cache instead of rereading repo policy per request", async () => {
+    const { store } = await latchedStore(3);
+    const base = liveForge();
+    let policyReads = 0;
+    let prReads = 0;
+    const handler = createBoardFetchHandler({
+      store,
+      forge: "github",
+      peerToken: "tok",
+      forgeApi: {
+        ...base,
+        getPR: async () => {
+          prReads++;
+          return base.getPR();
+        },
+        getRepo: async () => {
+          policyReads++;
+          return base.getRepo();
+        },
+        getRepoFile: async (owner: string, repo: string, path: string) => {
+          policyReads++;
+          return base.getRepoFile(owner, repo, path);
+        },
+      } as never,
+      maxFollowupRounds: 3,
+      getGrantNotice: () => undefined,
+      logger: () => {},
+    });
+    const read = () =>
+      handler(new Request("https://board.test/api/board", { headers: { Authorization: "Bearer tok" } }));
+    expect((await read()).status).toBe(200);
+    const policyAfterFirst = policyReads;
+    const prAfterFirst = prReads;
+    expect(policyAfterFirst).toBeGreaterThan(0);
+    expect((await read()).status).toBe(200);
+    expect(policyReads).toBe(policyAfterFirst);
+    expect(prReads).toBe(prAfterFirst);
+  });
+
+  test("an unreadable repo policy is cached for the TTL and short-circuits the effect plan on board reads", async () => {
+    const { store } = await latchedStore(3);
+    const base = liveForge({ repoFileThrows: true });
+    let policyReads = 0;
+    let prReads = 0;
+    const handler = createBoardFetchHandler({
+      store,
+      forge: "github",
+      peerToken: "tok",
+      forgeApi: {
+        ...base,
+        getPR: async () => {
+          prReads++;
+          return base.getPR();
+        },
+        getRepo: async () => {
+          policyReads++;
+          return base.getRepo();
+        },
+        getRepoFile: async (owner: string, repo: string, path: string) => {
+          policyReads++;
+          return base.getRepoFile(owner, repo, path);
+        },
+      } as never,
+      maxFollowupRounds: 3,
+      getGrantNotice: () => undefined,
+      logger: () => {},
+    });
+    const read = () =>
+      handler(new Request("https://board.test/api/board", { headers: { Authorization: "Bearer tok" } }));
+    expect((await read()).status).toBe(200);
+    const policyAfterFirst = policyReads;
+    expect(policyAfterFirst).toBeGreaterThan(0);
+    // The failed ceiling lookup short-circuits the effect plan, so the
+    // closer scan never runs its per-candidate getPR fetches.
+    expect(prReads).toBe(0);
+    expect((await read()).status).toBe(200);
+    expect(policyReads).toBe(policyAfterFirst);
+    expect(prReads).toBe(0);
+  });
+
+  test("the ceiling resolver honours its TTL: zero rescans, the default caches", async () => {
+    const base = liveForge();
+    let reads = 0;
+    const forge = {
+      getRepo: async () => {
+        reads++;
+        return base.getRepo();
+      },
+      getRepoFile: async (owner: string, repo: string, path: string) => {
+        reads++;
+        return base.getRepoFile(owner, repo, path);
+      },
+    };
+    const uncached = makeBoardFeedbackCeilingResolver(forge as never, "github", 3, undefined, 0);
+    if (!uncached) throw new Error("ceiling resolver missing");
+    expect(await uncached(OWNER, REPO)).toBe(3);
+    const afterFirstUncached = reads;
+    expect(await uncached(OWNER, REPO)).toBe(3);
+    expect(reads).toBeGreaterThan(afterFirstUncached);
+    const cached = makeBoardFeedbackCeilingResolver(forge as never, "github", 3);
+    if (!cached) throw new Error("ceiling resolver missing");
+    expect(await cached(OWNER, REPO)).toBe(3);
+    const afterFirstCached = reads;
+    expect(await cached(OWNER, REPO)).toBe(3);
+    expect(reads).toBe(afterFirstCached);
   });
 });
 

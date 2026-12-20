@@ -2,14 +2,17 @@ import { hasLabel, isIssuePickedUp, type PickupPolicy } from "./assignee.ts";
 import { maybeResolveCapSuggestions } from "./cap_suggestions.ts";
 import { MAX_CONFLICT_ROUNDS } from "./conflict.ts";
 import { MAX_FOLLOWUP_ROUNDS, readFollowUpLatch } from "./followup.ts";
-import { isSameRepoHead } from "./gitea_admission.ts";
 import { extractWorkingIssueNumber, isAssignedForeignPR, isJumiPrIdentity } from "./gitea_issues.ts";
-import { persistInsertSkipReason, roundCapUnreadableHoldIssue } from "./handover_round_cap_hold.ts";
+import {
+  hasNewerTerminalReview,
+  persistInsertSkipReason,
+  roundCapUnreadableHoldIssue,
+} from "./handover_round_cap_hold.ts";
 import { type HandoverPath, reportBlockingRoundCap } from "./handover_round_cap_report.ts";
 import type { Pull, Repo, ReviewApi, Task } from "./ports.ts";
 import { TOO_MANY_FOLLOWUP_ROUNDS_REASON } from "./pr_decision.ts";
 import type { EnqueueResult } from "./queue.ts";
-import { resolveRepoPolicy } from "./repo_policy.ts";
+import { resolveRepoPolicyAtRef } from "./repo_policy.ts";
 import {
   effectivePickupLabel,
   isHeadSettingsFailureReason,
@@ -23,6 +26,7 @@ import type { ReviewResult } from "./review.ts";
 import { handoverWakesFromFacts, type ReviewTrustCtx, resolveReviewFacts } from "./review_facts.ts";
 import type { ReviewJobRecord, ReviewJobStore } from "./review_jobs.ts";
 import type { ReviewRecord } from "./review_verdict_store.ts";
+import { roundCapCloserEligible } from "./round_cap_closer.ts";
 import { rememberMaintainerWaitBestEffort, rememberSitBestEffort } from "./router_sits.ts";
 import { upsertStuckText } from "./stuck.ts";
 import { postSuggestionHoldSuccess, readSuggestionHold, suggestionHoldSkippedDescription } from "./suggestion_hold.ts";
@@ -328,18 +332,15 @@ export async function enqueueFollowUpFromReview(
   try {
     const defaultBranch = repo.default_branch?.trim() ? repo.default_branch : "";
     if (defaultBranch) {
-      const repoPolicy = await resolveRepoPolicy(
-        { api: opts.api, owner: opts.row.owner, repo: opts.row.repo, ref: defaultBranch },
-        {
-          trustedSenderLogins: undefined,
-          followupIgnoreLogins: undefined,
-          ignoreConflictsLabel: undefined,
-          blockingQuestionAuthors: opts.blockingQuestionAuthors,
-          maxFollowupRounds: deploymentMaxFollowupRounds,
-          maxConflictRounds: opts.maxConflictRounds ?? MAX_CONFLICT_ROUNDS,
-        },
-        { onUnreadable: "throw" }
-      );
+      const repoPolicy = await resolveRepoPolicyAtRef({
+        api: opts.api,
+        owner: opts.row.owner,
+        repo: opts.row.repo,
+        ref: defaultBranch,
+        blockingQuestionAuthors: opts.blockingQuestionAuthors,
+        maxFollowupRounds: deploymentMaxFollowupRounds,
+        maxConflictRounds: opts.maxConflictRounds ?? MAX_CONFLICT_ROUNDS,
+      });
       repoSettings = repoPolicy.load;
       if (isRepoUnreadableMergedLoad(repoSettings)) repoSettingsUnreadable = true;
       if (repoPolicy.status === "invalid") {
@@ -653,10 +654,7 @@ export async function enqueueFollowUpFromReview(
       opts.row.kind === "review" &&
       opts.row.state !== "cancelled" &&
       opts.row.state !== "queued" &&
-      pr.state === "open" &&
-      !pr.merged &&
-      pr.draft !== true &&
-      isSameRepoHead(pr.head?.repo?.full_name, opts.row.owner, opts.row.repo);
+      roundCapCloserEligible({ pull: pr, owner: opts.row.owner, repo: opts.row.repo, issueNumber: closer });
     const settleEligible = settleCandidate && repoSettings.state !== "invalid" && !repoSettingsUnreadable;
     if (settleCandidate && repoSettingsUnreadable) {
       // Unreadable evidence: neither latch nor enqueue; throwing keeps the
@@ -690,6 +688,18 @@ export async function enqueueFollowUpFromReview(
     return logSkip("round cap");
   }
 
+  // A review superseded by a newer terminal review for the same pull must
+  // not enqueue from stale evidence either (the cap path is fenced inside
+  // the settlement transaction). Scoped to GitHub Pi like the settlement.
+  const enqueueForgeKind = (opts.forgeKind ?? "").trim().toLowerCase() || (usesGithubPickup ? "github" : "gitea");
+  if (
+    enqueueForgeKind === "github" &&
+    opts.row.harnessMode === "pi" &&
+    opts.row.kind === "review" &&
+    (await hasNewerTerminalReview(opts.store, opts.row))
+  ) {
+    return logSkip("superseded by newer review");
+  }
   const triggerEvent = isLeftoverSimplificationTrailer(opts.markdown, record, handoverTrust)
     ? "review-suggestions"
     : "review-failure";
@@ -740,18 +750,15 @@ async function enqueueFollowUpFromHeadSettings(
   try {
     const defaultBranch = repo.default_branch?.trim() ? repo.default_branch : "";
     if (defaultBranch) {
-      const repoPolicy = await resolveRepoPolicy(
-        { api: opts.api, owner: opts.row.owner, repo: opts.row.repo, ref: defaultBranch },
-        {
-          trustedSenderLogins: undefined,
-          followupIgnoreLogins: undefined,
-          ignoreConflictsLabel: undefined,
-          blockingQuestionAuthors: opts.blockingQuestionAuthors,
-          maxFollowupRounds: opts.maxFollowupRounds ?? MAX_FOLLOWUP_ROUNDS,
-          maxConflictRounds: opts.maxConflictRounds ?? MAX_CONFLICT_ROUNDS,
-        },
-        { onUnreadable: "throw" }
-      );
+      const repoPolicy = await resolveRepoPolicyAtRef({
+        api: opts.api,
+        owner: opts.row.owner,
+        repo: opts.row.repo,
+        ref: defaultBranch,
+        blockingQuestionAuthors: opts.blockingQuestionAuthors,
+        maxFollowupRounds: opts.maxFollowupRounds ?? MAX_FOLLOWUP_ROUNDS,
+        maxConflictRounds: opts.maxConflictRounds ?? MAX_CONFLICT_ROUNDS,
+      });
       repoSettings = repoPolicy.load;
       if (repoPolicy.status !== "invalid") {
         maxFollowupRounds = repoPolicy.maxFollowupRounds;

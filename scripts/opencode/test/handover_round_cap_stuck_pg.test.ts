@@ -203,6 +203,45 @@ describePg("GitHub Pi round-cap settlement and kick against real postgres (#1420
     expect(second).toEqual({ completed: 0, failed: 0 });
   });
 
+  test("pending replay superseded by a newer terminal review latches nothing and retires only its obligation", async () => {
+    const state: ForgeState = { comments: [], statuses: [] };
+    const api = githubApi(state);
+    await seedLatch(3);
+    const row = await pendingRow("pg-superseded-d1");
+    expect(await pendingCount()).toBe(1);
+    // A newer review for the same pull publishes a green verdict (its own
+    // handover completes as a plain success skip, so only row A's older
+    // obligation remains pending).
+    await store.enqueue(
+      makeJob({ owner: OWNER, repo: REPO, prNumber: PR, headSha: "a".repeat(40), delivery: "pg-superseded-b1" })
+    );
+    const newer = await store.lease("engine-1", 60_000, new Date(), ["review"]);
+    if (!newer) throw new Error("newer lease failed");
+    await store.saveResult(newer.id, "engine-1", {
+      kind: "markdown",
+      markdown: "looks good\n<!-- jumi-check: success -->",
+      runner: "pi:route-a",
+      harnessMode: "pi",
+    });
+    await store.markPublished(newer.id, "engine-1", { state: "succeeded" });
+    const drained = await resumePendingHandoffs(store, api as never, config(), () => {});
+    expect(drained).toEqual({ completed: 1, failed: 0 });
+    expect(await pendingCount()).toBe(0);
+    expect(await store.readIssueSkipLatch(OWNER, REPO, ISSUE)).toEqual({ generation: 0, skipReason: null });
+    expect(await store.sits.get(OWNER, REPO, ISSUE)).toBeUndefined();
+    expect(await countKind("follow-up")).toBe(0);
+    const outcome = await store.settleBlockingRoundCapHandover({
+      owner: OWNER,
+      repo: REPO,
+      issueNumber: ISSUE,
+      prNumber: PR,
+      reviewJobId: row.id,
+      expectedGeneration: 0,
+    });
+    expect(outcome).toBe("stale");
+    expect(await store.readIssueSkipLatch(OWNER, REPO, ISSUE)).toEqual({ generation: 0, skipReason: null });
+  });
+
   test("competing worker keeps the pending obligation; stale generation retires without latching", async () => {
     const state: ForgeState = { comments: [], statuses: [] };
     const api = githubApi(state);

@@ -1,15 +1,13 @@
 import { hasLabel } from "./assignee.ts";
 import { MAX_CONFLICT_ROUNDS } from "./conflict.ts";
 import { MAX_FOLLOWUP_ROUNDS } from "./followup.ts";
-import { isSameRepoHead } from "./gitea_admission.ts";
-import { extractWorkingIssueNumber } from "./gitea_issues.ts";
-import type { Pull } from "./ports.ts";
 import { parseSkipWhy } from "./pr_decision.ts";
-import { resolveRepoPolicy } from "./repo_policy.ts";
+import { resolveRepoPolicyAtRef } from "./repo_policy.ts";
 import { isRepoUnreadableMergedLoad } from "./repo_settings.ts";
 import { resolveReviewFacts } from "./review_facts.ts";
 import type { IssueJobPayload, ReviewJobStore } from "./review_jobs.ts";
 import type { ReviewRecord } from "./review_verdict_store.ts";
+import { type RoundCapCloserPull, roundCapCloserEligible } from "./round_cap_closer.ts";
 import type { RoundCapLatchedIssue } from "./round_cap_settlement.ts";
 import type { RouterSitRecord } from "./router_sits.ts";
 
@@ -51,18 +49,15 @@ async function resolveBoardFeedbackPolicy(
 ): Promise<BoardFeedbackPolicy> {
   const repoInfo = await forgeApi.getRepo(owner, repo);
   const defaultBranch = repoInfo.default_branch?.trim() ? repoInfo.default_branch : "";
-  const policy = await resolveRepoPolicy(
-    { api: forgeApi as never, owner, repo, ref: defaultBranch },
-    {
-      trustedSenderLogins: undefined,
-      followupIgnoreLogins: undefined,
-      ignoreConflictsLabel: undefined,
-      blockingQuestionAuthors: deploymentBlockingQuestionAuthors,
-      maxFollowupRounds: deploymentMaxFollowupRounds,
-      maxConflictRounds: MAX_CONFLICT_ROUNDS,
-    },
-    { onUnreadable: "throw" }
-  );
+  const policy = await resolveRepoPolicyAtRef({
+    api: forgeApi as never,
+    owner,
+    repo,
+    ref: defaultBranch,
+    maxFollowupRounds: deploymentMaxFollowupRounds,
+    maxConflictRounds: MAX_CONFLICT_ROUNDS,
+    blockingQuestionAuthors: deploymentBlockingQuestionAuthors,
+  });
   if (policy.status === "invalid") {
     throw new Error(policy.error ?? "repo settings invalid");
   }
@@ -83,28 +78,51 @@ async function resolveBoardFeedbackPolicy(
   };
 }
 
-/** Per-read ceiling resolver with a small per-repository cache; undefined off GitHub or without a forge seam. */
+/**
+ * Board-read effect cache lifetime. The resolver instances live on the
+ * board handler, so without an expiry every 15s poll would rerun live
+ * forge reads (and the per-sit closer scan) for every round-cap sit.
+ */
+const BOARD_ROUND_CAP_EFFECT_CACHE_TTL_MS = 30_000;
+
+/**
+ * Handler-lived ceiling resolver with a per-repository TTL cache; undefined
+ * off GitHub or without a forge seam. Built once per board handler (next to
+ * the effect resolver) so polls share one resolution per repository
+ * instead of re-reading repo policy per request. A failed lookup resolves
+ * `undefined` and is cached for the same TTL, so an unreadable repository
+ * costs one resolution per TTL rather than one per poll; the confirmation
+ * path always rechecks fresh and stays authoritative.
+ */
 export function makeBoardFeedbackCeilingResolver(
   forgeApi: unknown,
   forgeKind: string | undefined,
   deploymentMaxFollowupRounds?: number,
-  deploymentBlockingQuestionAuthors?: readonly string[]
+  deploymentBlockingQuestionAuthors?: readonly string[],
+  cacheTtlMs = BOARD_ROUND_CAP_EFFECT_CACHE_TTL_MS
 ): ((owner: string, repo: string) => Promise<number | undefined>) | undefined {
   const api = forgeApi as BoardRepoForge | undefined;
   if (!api || (forgeKind ?? "").trim().toLowerCase() !== "github") return undefined;
-  const cache = new Map<string, Promise<number | undefined>>();
+  const ttlMs = Number.isFinite(cacheTtlMs) && cacheTtlMs > 0 ? cacheTtlMs : 0;
+  const cache = new Map<string, { expiresAt: number; pending: Promise<number | undefined> }>();
   return (owner: string, repo: string) => {
     const key = `${owner.toLowerCase()}/${repo.toLowerCase()}`;
-    let pending = cache.get(key);
-    if (!pending) {
-      pending = resolveBoardFeedbackCeiling(
-        api,
-        owner,
-        repo,
-        deploymentMaxFollowupRounds,
-        deploymentBlockingQuestionAuthors
-      );
-      cache.set(key, pending);
+    const now = Date.now();
+    const hit = cache.get(key);
+    if (hit && hit.expiresAt > now) return hit.pending;
+    if (hit) cache.delete(key);
+    const pending = resolveBoardFeedbackCeiling(
+      api,
+      owner,
+      repo,
+      deploymentMaxFollowupRounds,
+      deploymentBlockingQuestionAuthors
+    );
+    cache.set(key, { expiresAt: now + ttlMs, pending });
+    if (cache.size > 256) {
+      for (const [cachedKey, entry] of cache) {
+        if (entry.expiresAt <= now) cache.delete(cachedKey);
+      }
     }
     return pending;
   };
@@ -120,13 +138,6 @@ export function isRoundCapFeedbackDisabled(
     sitReason === "implement-latch" && stuckReason.trim() === TOO_MANY_FOLLOWUP_ROUNDS_REASON && feedbackCeiling === 0
   );
 }
-
-/**
- * Board-read effect cache lifetime. The resolver instance lives on the
- * board handler, so without an expiry every poll would rerun the live
- * closer scan (bounded, but forge calls) for every round-cap sit.
- */
-const BOARD_ROUND_CAP_EFFECT_CACHE_TTL_MS = 30_000;
 
 /**
  * Board-read effect resolver for a round-cap sit (#1420): run the same live
@@ -247,8 +258,12 @@ export async function resolveRoundCapSitDisplay(
   const feedbackCeiling = opts?.feedbackCeilingFor
     ? await opts.feedbackCeilingFor(sit.owner, sit.repo).catch(() => undefined)
     : undefined;
+  // A failed ceiling lookup (resolver present, ceiling unknown) would only
+  // make the effect plan re-read the same unreadable policy and 503, so
+  // skip it for this read; the confirmation recheck stays authoritative.
+  const ceilingLookupFailed = opts?.feedbackCeilingFor !== undefined && feedbackCeiling === undefined;
   const roundCapEffect =
-    opts?.roundCapEffectFor && feedbackCeiling !== 0
+    opts?.roundCapEffectFor && feedbackCeiling !== 0 && !ceilingLookupFailed
       ? await opts.roundCapEffectFor(sit.owner, sit.repo, sit.number).catch(() => undefined)
       : undefined;
   return { feedbackCeiling, roundCapEffect };
@@ -489,10 +504,17 @@ async function planRoundCapFeedbackKick(deps: {
         return unavailable(fetchedEntry?.error);
       }
       const pr = fetchedEntry.pr;
-      if (String(pr.state ?? "").toLowerCase() !== "open" || pr.merged === true || pr.draft === true) continue;
-      if (extractWorkingIssueNumber(pr as unknown as Pull) !== issueNumber) continue;
+      if (
+        !roundCapCloserEligible({
+          pull: pr as unknown as RoundCapCloserPull,
+          owner,
+          repo,
+          issueNumber,
+        })
+      ) {
+        continue;
+      }
       const head = pr.head as { sha?: unknown; repo?: { full_name?: unknown } | null } | undefined;
-      if (!isSameRepoHead(head?.repo?.full_name, owner, repo)) continue;
       const headSha = typeof head?.sha === "string" ? head.sha.trim() : "";
       if (!headSha) continue;
       const succeededRows = [...(succeededByPr.get(prNumber) ?? [])];

@@ -9,11 +9,12 @@ import { asRows } from "./worker_pr_close.ts";
  * One transaction clears the review's pending handover, persists the exact
  * `stuck: too many follow-up rounds` issue reason (generation and every
  * worker latch cell preserved), and remembers the issue-keyed
- * `implement-latch` sit. A generation change (kick/reset) or a stronger
- * reason/sit makes the settlement stale: only the pending obligation is
- * retired. Competing queued/leased work is busy: nothing mutates and the
- * pending obligation survives for the next drain. Memory and Postgres run
- * the same decision order.
+ * `implement-latch` sit. A generation change (kick/reset), a stronger
+ * reason/sit, or a newer terminal review row for the same pull makes the
+ * settlement stale: only the pending obligation is retired, never a latch
+ * from superseded evidence. Competing queued/leased work is busy: nothing
+ * mutates and the pending obligation survives for the next drain. Memory
+ * and Postgres run the same decision order.
  */
 
 export interface RoundCapHandoverSettlementInput {
@@ -37,6 +38,22 @@ export interface RoundCapLatchedIssue {
 }
 
 const WORKER_KINDS = new Set(["implement", "follow-up", "conflict"]);
+
+/** Terminal review states: a newer row in one of these supersedes an older pending handover. */
+const TERMINAL_REVIEW_STATES = new Set(["succeeded", "skipped", "failed", "cancelled"]);
+
+/** True when a newer terminal review row for the same pull supersedes `reviewJobId`. */
+function hasNewerTerminalReview(rows: readonly ReviewJobRecord[], input: RoundCapHandoverSettlementInput): boolean {
+  return rows.some(
+    (row) =>
+      row.id > input.reviewJobId &&
+      row.kind === "review" &&
+      row.owner === input.owner &&
+      row.repo === input.repo &&
+      row.prNumber === input.prNumber &&
+      TERMINAL_REVIEW_STATES.has(row.state)
+  );
+}
 
 /** Structural view of the memory store internals the settlement needs. */
 interface MemoryStoreInternals {
@@ -63,6 +80,10 @@ export async function memorySettleRoundCapHandover(
     const clearPending = (): void => void internals.__reviewHandoverPending?.delete(input.reviewJobId);
     const state = internals.rows.find((row) => row.id === input.reviewJobId)?.state;
     if (state === undefined || state === "cancelled" || state === "queued") {
+      clearPending();
+      return "stale";
+    }
+    if (hasNewerTerminalReview(internals.rows, input)) {
       clearPending();
       return "stale";
     }
@@ -163,6 +184,18 @@ export async function pgSettleRoundCapHandover(
     );
     const state = rowRows[0] ? String(rowRows[0].state) : undefined;
     if (state === undefined || state === "cancelled" || state === "queued") {
+      await clearPending();
+      return "stale";
+    }
+    const newerRows = asRows<{ one: unknown }>(
+      await tx.unsafe(
+        `SELECT 1 AS one FROM review_jobs
+         WHERE owner = $1 AND repo = $2 AND pr_number = $3 AND kind = 'review' AND id > $4
+           AND state IN ('succeeded', 'skipped', 'failed', 'cancelled') LIMIT 1`,
+        [input.owner, input.repo, input.prNumber, input.reviewJobId]
+      )
+    );
+    if (newerRows.length > 0) {
       await clearPending();
       return "stale";
     }

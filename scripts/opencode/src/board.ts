@@ -2477,13 +2477,13 @@ export function createBoardFetchHandler(deps: BoardHandlerDeps) {
     deps.maxFollowupRounds,
     deps.blockingQuestionAuthors
   );
+  const feedbackCeilingFor = roundCap.makeBoardFeedbackCeilingResolver(
+    deps.forgeApi,
+    localForge,
+    deps.maxFollowupRounds,
+    deps.blockingQuestionAuthors
+  ); // handler-lived TTL cache, shared across polls
   return async function fetch(request: Request): Promise<Response> {
-    const feedbackCeilingFor = roundCap.makeBoardFeedbackCeilingResolver(
-      deps.forgeApi,
-      localForge,
-      deps.maxFollowupRounds,
-      deps.blockingQuestionAuthors
-    );
     const boardOpts: BuildBoardGroupsOpts = { feedbackCeilingFor, roundCapEffectFor };
     const url = new URL(request.url);
     if (url.pathname === "/healthz") return json(200, { ok: true });

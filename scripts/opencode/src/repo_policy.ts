@@ -165,3 +165,33 @@ export async function resolveRepoPolicy(
   if (status === "ok") return { load, status, ...deriveRepoPolicy(load, deployment, owner) };
   return deploymentOnlyPolicy(load, status, deployment, error, owner);
 }
+
+/**
+ * Default-branch policy with deployer baselines unset except the blocking
+ * authors and the two round caps. Shared by the handover and board
+ * round-cap readers (#1420) so both decide from the same deployment
+ * object. Unreadable evidence throws (`onUnreadable: "throw"`); callers
+ * keep their own invalid/unreadable handling around the returned policy.
+ */
+export async function resolveRepoPolicyAtRef(input: {
+  api: RepoPolicyFileApi | undefined;
+  owner: string;
+  repo: string;
+  ref: string;
+  maxFollowupRounds: number;
+  maxConflictRounds: number;
+  blockingQuestionAuthors?: readonly string[] | undefined;
+}): Promise<RepoPolicy> {
+  return resolveRepoPolicy(
+    { api: input.api, owner: input.owner, repo: input.repo, ref: input.ref },
+    {
+      trustedSenderLogins: undefined,
+      followupIgnoreLogins: undefined,
+      ignoreConflictsLabel: undefined,
+      blockingQuestionAuthors: input.blockingQuestionAuthors,
+      maxFollowupRounds: input.maxFollowupRounds,
+      maxConflictRounds: input.maxConflictRounds,
+    },
+    { onUnreadable: "throw" }
+  );
+}
