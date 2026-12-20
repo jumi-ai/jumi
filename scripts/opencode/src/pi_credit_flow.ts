@@ -214,19 +214,11 @@ function createPiCreditRuntime(opts: {
       // now; the hop's later outcome call then no-ops on the settled claim.
       const claimed = await claimGate?.claimCredit(route);
       if (claimed?.handled) return claimed.untilMs;
-      let recorded: PiPoolHoldRecord | undefined;
-      try {
-        recorded = await store.recordInitialHold(pool, now(), claimGate?.generationFor(pool));
-      } catch {
-        throw new PiPoolHoldLedgerError(`pi pool hold write failed for funding pool ${pool}`);
-      }
+      const recorded = await claimGate?.recordOrdinaryCredit(route, claimGate?.generationFor(pool));
       if (!recorded) {
         log(`[diag] pi credit-recovery stale role=${role} route=${route.name} pool=${pool} reason=stale-generation`);
         return undefined;
       }
-      log(
-        `[diag] pi credit-hold role=${role} route=${route.name} pool=${recorded.pool} streak=${recorded.failedRecoveries} next=${new Date(recorded.untilMs).toISOString()}`
-      );
       return recorded.untilMs;
     },
     deferError(input) {

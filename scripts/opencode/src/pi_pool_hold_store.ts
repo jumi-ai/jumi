@@ -11,6 +11,7 @@
 
 import {
   normalizePool,
+  PI_POOL_HOLD_COLUMNS,
   type PiPoolHoldRecord,
   type PiPoolHoldState,
   type PiPoolHoldStore,
@@ -249,8 +250,9 @@ function asRows<T>(result: unknown): T[] {
   return Array.isArray(result) ? (result as T[]) : [];
 }
 
-const POOL_HOLD_COLUMNS =
-  "pool_id, held_until, first_rejected_at, failed_recoveries, generation, recovery_claim_id, recovery_claim_until, recovery_claimed_at, recovery_claim_owner, hold_cleared_at, pre_recovery_held_until";
+// Lazy: this store and `pi_pool_hold.ts` import each other (it re-exports
+// the stores), so the shared const is not initialized at module evaluation.
+const poolHoldColumns = () => PI_POOL_HOLD_COLUMNS.join(", ");
 
 interface PgPoolHoldRow {
   pool_id: unknown;
@@ -318,7 +320,7 @@ export class PgPiPoolHoldStore implements PiPoolHoldStore {
 
   private async readStateRow(key: string): Promise<PiPoolHoldState | undefined> {
     const rows = asRows<PgPoolHoldRow>(
-      await this.sql.unsafe(`SELECT ${POOL_HOLD_COLUMNS} FROM pi_pool_holds WHERE pool_id = $1`, [key])
+      await this.sql.unsafe(`SELECT ${poolHoldColumns()} FROM pi_pool_holds WHERE pool_id = $1`, [key])
     );
     const row = rows[0];
     return row ? pgRowToState(row) : undefined;
@@ -352,7 +354,7 @@ export class PgPiPoolHoldStore implements PiPoolHoldStore {
            WHERE pi_pool_holds.hold_cleared_at IS NOT NULL
              AND pi_pool_holds.hold_cleared_at >= pi_pool_holds.held_until
              AND ($4::bigint IS NULL OR pi_pool_holds.generation = $4::bigint)
-           RETURNING ${POOL_HOLD_COLUMNS}`,
+           RETURNING ${poolHoldColumns()}`,
           [key, untilIso, nowIso, expectedGeneration === undefined ? null : Math.trunc(expectedGeneration)]
         )
       );
@@ -414,7 +416,7 @@ export class PgPiPoolHoldStore implements PiPoolHoldStore {
              AND NOT (hold_cleared_at IS NOT NULL AND hold_cleared_at >= held_until)
              AND held_until <= $4::timestamptz
              AND (recovery_claim_id IS NULL OR recovery_claim_until IS NULL OR recovery_claim_until <= $4::timestamptz)
-           RETURNING ${POOL_HOLD_COLUMNS}`,
+           RETURNING ${poolHoldColumns()}`,
           [key, token, new Date(input.untilMs).toISOString(), nowIso, input.owner ?? null]
         )
       );
@@ -489,7 +491,7 @@ export class PgPiPoolHoldStore implements PiPoolHoldStore {
                updated_at = $4::timestamptz
            WHERE pool_id = $1 AND recovery_claim_id = $2 AND generation = $3::bigint
              AND recovery_claim_until > $4::timestamptz
-           RETURNING ${POOL_HOLD_COLUMNS}`,
+           RETURNING ${poolHoldColumns()}`,
           [key, token, Math.trunc(expectedGeneration), new Date(nowMs).toISOString()]
         )
       );
@@ -540,7 +542,7 @@ export class PgPiPoolHoldStore implements PiPoolHoldStore {
            WHERE pool_id = $1 AND recovery_claim_id = $2 AND generation = $3::bigint
              AND failed_recoveries = $6
              AND recovery_claim_until > $4::timestamptz
-           RETURNING ${POOL_HOLD_COLUMNS}`,
+           RETURNING ${poolHoldColumns()}`,
           [key, token, Math.trunc(expectedGeneration), nowIso, untilIso, current.failedRecoveries]
         )
       );

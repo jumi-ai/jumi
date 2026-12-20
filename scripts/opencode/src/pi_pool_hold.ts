@@ -71,6 +71,22 @@ WHERE pre_recovery_held_until IS NULL AND recovery_claim_id IS NOT NULL;
 ALTER TABLE pi_pool_holds ALTER COLUMN held_until SET NOT NULL;
 `;
 
+/** One `pi_pool_holds` column list: the Postgres store's select list and the ledger schema check both derive from it. */
+export const PI_POOL_HOLD_COLUMNS = [
+  "pool_id",
+  "held_until",
+  "first_rejected_at",
+  "failed_recoveries",
+  "generation",
+  "recovery_claim_id",
+  "recovery_claim_until",
+  "recovery_claimed_at",
+  "recovery_claim_owner",
+  "hold_cleared_at",
+  "pre_recovery_held_until",
+  "updated_at",
+] as const;
+
 /** Legacy fixed credit cooldown default, reused as the initial pool hold duration. */
 export const PI_CREDIT_POOL_HOLD_DEFAULT_MS = RUNNER_CREDIT_COOLDOWN_DEFAULT_MS;
 

@@ -47,6 +47,8 @@ export interface PiCreditClaimGate {
   heartbeatClaim(route: PiResolvedRoute): Promise<boolean>;
   /** Worker verify-repair turns report credit from inside the invoke. */
   claimCredit(route: PiResolvedRoute): Promise<{ handled: true; untilMs: number | undefined } | { handled: false }>;
+  /** Ordinary first-outage hold at the captured generation; undefined when fencing refused the write. */
+  recordOrdinaryCredit(route: PiResolvedRoute, generation: number | undefined): Promise<PiPoolHoldRecord | undefined>;
   generationFor(pool: string): number | undefined;
 }
 
@@ -150,6 +152,24 @@ export function createPiCreditClaimGate(deps: PiCreditClaimGateDeps): PiCreditCl
       `[diag] pi credit-recovery stale role=${role} route=${route.name} pool=${route.fundingPool} reason=${reason} recheck=immediate`
     );
     return PI_HOP_STALE_CREDIT_SETTLEMENT;
+  };
+
+  const recordOrdinaryCredit = async (
+    route: PiResolvedRoute,
+    generation: number | undefined
+  ): Promise<PiPoolHoldRecord | undefined> => {
+    const pool = route.fundingPool;
+    let recorded: PiPoolHoldRecord | undefined;
+    try {
+      recorded = await store.recordInitialHold(pool, now(), generation);
+    } catch {
+      throw new PiPoolHoldLedgerError(`pi pool hold write failed for funding pool ${pool}`);
+    }
+    if (!recorded) return undefined;
+    log(
+      `[diag] pi credit-hold role=${role} route=${route.name} pool=${recorded.pool} streak=${recorded.failedRecoveries} next=${new Date(recorded.untilMs).toISOString()}`
+    );
+    return recorded;
   };
 
   const releaseClaim = async (route: PiResolvedRoute, claim: RecoveryClaim, reason: string): Promise<void> => {
@@ -307,16 +327,8 @@ export function createPiCreditClaimGate(deps: PiCreditClaimGateDeps): PiCreditCl
     if (!outcome.creditExhausted) return undefined;
     const fenceStatus = await inspectPiCreditFence(ledger, fence);
     if (fenceStatus !== "ok") throw new PiCreditFenceError(fenceStatus);
-    let recorded: PiPoolHoldRecord | undefined;
-    try {
-      recorded = await store.recordInitialHold(pool, now(), capture.generation);
-    } catch {
-      throw new PiPoolHoldLedgerError(`pi pool hold write failed for funding pool ${pool}`);
-    }
+    const recorded = await recordOrdinaryCredit(route, capture.generation);
     if (!recorded) return staleCreditSettlement(route, "stale-generation");
-    log(
-      `[diag] pi credit-hold role=${role} route=${route.name} pool=${recorded.pool} streak=${recorded.failedRecoveries} next=${new Date(recorded.untilMs).toISOString()}`
-    );
     return recorded.untilMs;
   };
 
@@ -339,5 +351,6 @@ export function createPiCreditClaimGate(deps: PiCreditClaimGateDeps): PiCreditCl
     generationFor(pool) {
       return attempts.get(pool)?.generation;
     },
+    recordOrdinaryCredit,
   };
 }

@@ -58,6 +58,7 @@ import {
   MemoryPiPoolHoldStore,
   PgPiPoolHoldStore,
   PI_CREDIT_WAIT_PREFIXES,
+  PI_POOL_HOLD_COLUMNS,
   PI_POOL_HOLDS_SCHEMA_SQL,
   type PiPoolHoldStore,
 } from "./pi_pool_hold.ts";
@@ -4758,21 +4759,6 @@ const REQUIRED_LEDGER_TABLES = [
   "pi_pool_holds",
 ] as const;
 
-const REQUIRED_PI_POOL_HOLD_COLUMNS = [
-  "pool_id",
-  "held_until",
-  "first_rejected_at",
-  "failed_recoveries",
-  "generation",
-  "recovery_claim_id",
-  "recovery_claim_until",
-  "recovery_claimed_at",
-  "recovery_claim_owner",
-  "hold_cleared_at",
-  "pre_recovery_held_until",
-  "updated_at",
-] as const;
-
 const REQUIRED_REVIEW_JOB_COLUMNS = [
   "job_key",
   "kind",
@@ -4832,11 +4818,11 @@ export async function assertLedgerSchema(sql: SqlClient): Promise<void> {
   const poolColumns = asRows<{ name: unknown }>(
     await sql.unsafe(
       `SELECT column_name AS name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'pi_pool_holds' AND column_name = ANY($1::text[])`,
-      [pgTextArrayLiteral([...REQUIRED_PI_POOL_HOLD_COLUMNS])]
+      [pgTextArrayLiteral(PI_POOL_HOLD_COLUMNS)]
     )
   );
   const presentPoolColumns = new Set(poolColumns.map((row) => str(row.name)));
-  const missingPoolColumns = [...REQUIRED_PI_POOL_HOLD_COLUMNS].filter((col) => !presentPoolColumns.has(col));
+  const missingPoolColumns = PI_POOL_HOLD_COLUMNS.filter((col) => !presentPoolColumns.has(col));
   if (missingPoolColumns.length > 0) {
     throw new Error(
       `ledger schema is outdated (pi_pool_holds missing columns: ${missingPoolColumns.join(", ")}); router must migrate first`
