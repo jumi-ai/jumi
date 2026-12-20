@@ -141,8 +141,41 @@ function isBuildPushAction(step: Record<string, unknown>): boolean {
   return typeof step.uses === "string" && /build-push-action/i.test(step.uses);
 }
 
-function stepTags(step: Record<string, unknown>): string[] {
-  const inputs = isRecord(step.with) ? step.with : {};
+/**
+ * The only `with` keys a `docker/build-push-action` step may carry. The guard
+ * models `push`/`tags` and treats the rest as inert; any other key (for example
+ * `outputs` or `cache-to`, which can push to a registry on their own) fails
+ * closed rather than passing unevaluated.
+ */
+const BUILD_PUSH_MODELED_INPUTS = new Set([
+  "context",
+  "file",
+  "target",
+  "platforms",
+  "load",
+  "push",
+  "tags",
+  "build-args",
+  "labels",
+  "provenance",
+  "sbom",
+  "no-cache",
+]);
+
+/** Normalized `with` inputs, or null when any key is outside the modeled set. */
+function buildPushInputs(step: Record<string, unknown>): Record<string, unknown> | null {
+  if (step.with === undefined) return {};
+  if (!isRecord(step.with)) return null;
+  const inputs: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(step.with)) {
+    const name = key.toLowerCase();
+    if (!BUILD_PUSH_MODELED_INPUTS.has(name) || Object.hasOwn(inputs, name)) return null;
+    inputs[name] = value;
+  }
+  return inputs;
+}
+
+function stepTags(inputs: Record<string, unknown>): string[] {
   const rawTags = inputs.tags;
   if (typeof rawTags === "string") {
     return rawTags
@@ -159,14 +192,20 @@ function stepTags(step: Record<string, unknown>): string[] {
   return [];
 }
 
-/** A `docker/build-push-action` step is allowed only when it pushes resolvable candidate tags. */
+/**
+ * A `docker/build-push-action` step is allowed only when every input is modeled
+ * and it pushes resolvable candidate tags. An unknown `with` key is a violation
+ * even when `push` is false, because inputs such as `outputs` or `cache-to` can
+ * push to a registry on their own.
+ */
 function stepPushesForbiddenGhcr(step: Record<string, unknown>, env: Assignments): boolean {
-  const inputs = isRecord(step.with) ? step.with : {};
+  const inputs = buildPushInputs(step);
+  if (!inputs) return true;
   const push = inputs.push === undefined ? "" : resolveValue(String(inputs.push), env).trim().toLowerCase();
   // A push flag the guard cannot evaluate counts as pushing.
   if (/[$`{}]/.test(push)) return true;
   if (push === "" || push === "false") return false;
-  const tags = stepTags(step).map((tag) => resolveValue(tag, env));
+  const tags = stepTags(inputs).map((tag) => resolveValue(tag, env));
   if (tags.length === 0) return true;
   return tags.some((tag) => !isCandidateImageRef(tag));
 }
@@ -174,8 +213,9 @@ function stepPushesForbiddenGhcr(step: Record<string, unknown>, env: Assignments
 /**
  * An allowlisted workflow may only push `sha-<SHA>` candidate tags: every
  * GHCR token line must be the `uses:` of a `docker/build-push-action` step,
- * and every such step that pushes must resolve every tag to the candidate
- * form. Anything the guard cannot parse or resolve is a violation.
+ * every such step may use only modeled `with` keys, and every such step that
+ * pushes must resolve every tag to the candidate form. Anything the guard
+ * cannot parse, model or resolve is a violation.
  */
 function allowlistedGhcrOk(text: string, ghcrLines: string[]): boolean {
   let doc: unknown;
@@ -258,11 +298,13 @@ jobs:
 function imageWorkflowFixture(
   tags: string | null,
   push: string | null = "true",
-  candidate = "sha-${GITHUB_SHA}"
+  candidate = "sha-${GITHUB_SHA}",
+  extraInputs: string[] = []
 ): string {
   const inputs: string[] = [];
   if (push !== null) inputs.push(`          push: ${push}`);
   if (tags !== null) inputs.push(`          tags: |\n            ${tags}`);
+  inputs.push(...extraInputs);
   return `name: Fixture image workflow
 on:
   push:
@@ -337,6 +379,18 @@ describe("release workflow write guard", () => {
     {
       name: "an allowlisted workflow pushes with a push flag the guard cannot resolve",
       body: imageWorkflowFixture("${{ env.IMAGE }}:${{ env.CANDIDATE_TAG }}", "${{ env.PUSH }}"),
+    },
+    {
+      name: "an allowlisted workflow pushes latest through a registry build output",
+      body: imageWorkflowFixture("${{ env.IMAGE }}:${{ env.CANDIDATE_TAG }}", "false", "sha-${GITHUB_SHA}", [
+        "          outputs: type=registry,name=ghcr.io/jumi-ai/jumi-worker:latest",
+      ]),
+    },
+    {
+      name: "an allowlisted workflow writes a registry cache destination",
+      body: imageWorkflowFixture("${{ env.IMAGE }}:${{ env.CANDIDATE_TAG }}", "true", "sha-${GITHUB_SHA}", [
+        "          cache-to: type=registry,ref=ghcr.io/jumi-ai/jumi-worker:latest,mode=max",
+      ]),
     },
     {
       name: "an allowlisted workflow pushes without any tags",
