@@ -7,6 +7,7 @@ import { buildImplementPrompt } from "../src/git.ts";
 type Effect = "allow" | "ask" | "deny";
 
 interface OpenCodeImplementConfig {
+  automations?: unknown;
   experimental?: { todo?: boolean; subagent_depth?: number };
   skills?: string[];
   websearch?: unknown;
@@ -70,6 +71,24 @@ describe("opencode implement config", () => {
     expect(rulesFor("subagent")).toEqual({ "*": "allow" });
     expect(rulesFor("opencode_session_create")).toEqual({ "*": "deny" });
     expect(rulesFor("opencode_session_prompt")).toEqual({ "*": "deny" });
+  });
+
+  test("turns automations off and denies every automation tool in both configs", () => {
+    // An automation runs its shell, Code Mode, or prompt action unattended and
+    // outlives the depth-1 bound; neither the root nor a child may schedule one.
+    expect(config.automations).toBe(false);
+    for (const action of [
+      "automation_create",
+      "automation_list",
+      "automation_get",
+      "automation_pause",
+      "automation_resume",
+      "automation_run",
+      "automation_update",
+      "automation_delete",
+    ]) {
+      expect(rulesFor(action)).toEqual({ "*": "deny" });
+    }
   });
 
   test("denies webfetch of the forge host for the worker, not just the reviewer", () => {

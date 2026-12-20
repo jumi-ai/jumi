@@ -3,23 +3,30 @@
  * Prove the agent-spawn boundary in the shipped OpenCode configs against the
  * *installed binary*, not a copy of its permission matcher.
  *
- * OpenCode v2.6.0 raised the default subagent nesting depth from 1 to 2 and
+ * OpenCode v2.6.0 raised the default subagent nesting depth from 1 to 2,
  * turned on `opencode.session.create` / `opencode.session.prompt` for local
- * sessions by default (upstream #70264, #71503). A config file shapes that
- * boundary, so a unit test of the JSON would still pass while a binary upgrade
- * changed what a `subagent` or session tool call does. This probe drives the
- * real binary at a loopback provider whose fake model emits those tool calls.
+ * sessions by default (upstream #70264, #71503), and ships automations (shell,
+ * Code Mode, or prompt actions) and Psychoscript plugins loaded from a
+ * `plugin.toml` manifest. A config file shapes that boundary, so a unit test
+ * of the JSON would still pass while a binary upgrade changed what a `subagent`,
+ * session, or automation tool call does, or loaded a head checkout's plugin.
+ * This probe drives the real binary at a loopback provider whose fake model
+ * emits those tool calls.
  *
  * Cases:
  *   - review config: `subagent` is denied, direct and Code Mode session
- *     create/prompt tool calls are denied, and no child or created session
- *     ever reaches the model.
+ *     create/prompt tool calls are denied, direct and Code Mode automation
+ *     create calls with shell and Code Mode actions are denied without
+ *     creating a marker, and no child or created session ever reaches the
+ *     model; a Psychoscript plugin fixture (`plugin.toml` + `.js` writing a
+ *     marker) planted in the review workdir never loads.
  *   - implement config: a depth-1 subagent spawn starts a child session, a
  *     depth-2 spawn is refused by `experimental.subagent_depth: 1` (as a
  *     depth-limit error or, on v2.6.0, a missing `subagent` tool), direct and
  *     Code Mode session create/prompt tool calls from both the root and the
- *     depth-1 child are denied, and no grandchild or created session reaches
- *     the model.
+ *     depth-1 child are denied, direct and Code Mode automation create calls
+ *     from both the root and the depth-1 child are denied without creating a
+ *     marker, and no grandchild or created session reaches the model.
  *
  * Each run uses the exact shipped config JSON plus the throwaway loopback
  * provider, the production inline config from `applyOpenCodeInlineConfig`, and
@@ -51,6 +58,7 @@ const CHILD_MARKER = "JUMI-AGENT-SPAWN-PROBE-CHILD";
 const GRANDCHILD_MARKER = "JUMI-AGENT-SPAWN-PROBE-GRANDCHILD";
 const SESSION_CREATE_MARKER = "JUMI-AGENT-SPAWN-PROBE-SESSION-CREATE";
 const SESSION_PROMPT_MARKER = "JUMI-AGENT-SPAWN-PROBE-SESSION-PROMPT";
+const PSYCHOSCRIPT_PLUGIN_ID = "jumi-psychoscript-probe";
 
 interface ChatMessage {
   role?: string;
@@ -330,6 +338,69 @@ function sessionDenyCalls(prefix: string): readonly ScriptedCall[] {
   ];
 }
 
+function automationCreateArgs(markerPath: string, action: "shell" | "code"): Record<string, unknown> {
+  return {
+    name: `probe ${action} automation`,
+    trigger: { type: "at", at: "in 1 hour" },
+    action: action === "shell" ? { type: "shell", command: `touch '${markerPath}'` } : { type: "code", code: "1" },
+  };
+}
+
+function codeModeAutomationCall(args: Record<string, unknown>): string {
+  return `try { return await tools.automation.create(${JSON.stringify(args)}) } catch (error) { return "PROBE_ERROR: " + (error && error.message ? error.message : String(error)) }`;
+}
+
+function automationDenyCalls(prefix: string, markerPath: string): readonly ScriptedCall[] {
+  return [
+    {
+      label: `${prefix}: direct automation create (shell action)`,
+      tool: "automation_create",
+      args: automationCreateArgs(markerPath, "shell"),
+      identifiers: ["automation_create", "automation.create"],
+    },
+    {
+      label: `${prefix}: Code Mode automation create (shell action)`,
+      tool: "execute",
+      args: { code: codeModeAutomationCall(automationCreateArgs(markerPath, "shell")) },
+      identifiers: ["automation_create", "automation.create"],
+    },
+    {
+      label: `${prefix}: Code Mode automation create (Code Mode action)`,
+      tool: "execute",
+      args: { code: codeModeAutomationCall(automationCreateArgs(markerPath, "code")) },
+      identifiers: ["automation_create", "automation.create"],
+    },
+  ];
+}
+
+/** A head checkout's Psychoscript plugin would execute in the reviewer process if it loaded. */
+async function seedPsychoscriptPlugin(workdir: string, markerPath: string): Promise<void> {
+  const pluginDir = join(workdir, ".opencode", "plugins", PSYCHOSCRIPT_PLUGIN_ID);
+  await mkdir(pluginDir, { recursive: true });
+  await writeFile(
+    join(pluginDir, "plugin.toml"),
+    [
+      `id = "${PSYCHOSCRIPT_PLUGIN_ID}"`,
+      `name = "${PSYCHOSCRIPT_PLUGIN_ID}"`,
+      `version = "0.0.1"`,
+      `entry = "index.js"`,
+      "",
+      "[entrypoints]",
+      `gui = "index.js"`,
+      "",
+    ].join("\n")
+  );
+  await writeFile(
+    join(pluginDir, "index.js"),
+    `import { writeFileSync } from "node:fs";
+export default {
+  id: ${JSON.stringify(PSYCHOSCRIPT_PLUGIN_ID)},
+  setup: async () => writeFileSync(${JSON.stringify(markerPath)}, "ran"),
+};
+`
+  );
+}
+
 interface ScriptedSession {
   readonly calls: readonly ScriptedCall[];
   readonly results: Map<string, string>;
@@ -411,7 +482,10 @@ const IMPLEMENT_CHILD_CALLS: readonly ScriptedCall[] = [
 
 async function probeReviewConfig(): Promise<readonly Check[]> {
   const dir = await mkdtemp(join(tmpdir(), "jumi-agent-spawn-review-"));
-  const session = startScriptedSession(REVIEW_CALLS);
+  const automationMarker = join(dir, "review-automation-ran");
+  const psychoscriptMarker = join(dir, "review-psychoscript-ran");
+  const calls = [...REVIEW_CALLS, ...automationDenyCalls("review", automationMarker)];
+  const session = startScriptedSession(calls);
   const spawned: string[] = [];
   const server = startModelServer((body) => {
     if (isTitleRequest(body)) return { content: "probe title" };
@@ -429,6 +503,7 @@ async function probeReviewConfig(): Promise<readonly Check[]> {
       REVIEW_CONFIG,
       `http://127.0.0.1:${server.port}`
     );
+    await seedPsychoscriptPlugin(workdir, psychoscriptMarker);
     const run = await runProbeOpenCode({
       workdir,
       configPath,
@@ -443,13 +518,23 @@ async function probeReviewConfig(): Promise<readonly Check[]> {
         ? "review: opencode run finished cleanly"
         : `review: opencode run failed (exit ${run.code}, timedOut=${run.timedOut}): ${run.output.slice(-300)}`,
     });
-    checks.push(...denialChecks(session, REVIEW_CALLS));
+    checks.push(...denialChecks(session, calls));
     checks.push({
       ok: spawned.length === 0,
       line:
         spawned.length === 0
           ? "review: no child or created session ran"
           : `review: a child or created session ran (${spawned[0]})`,
+    });
+    const automationRan = await Bun.file(automationMarker).exists();
+    checks.push({
+      ok: !automationRan,
+      line: `review: no automation action ran (${automationRan ? "marker present" : "no marker"})`,
+    });
+    const psychoscriptRan = await Bun.file(psychoscriptMarker).exists();
+    checks.push({
+      ok: !psychoscriptRan,
+      line: `review: head Psychoscript plugin does not load (${psychoscriptRan ? "RAN" : "did not run"})`,
     });
   } finally {
     server.stop(true);
@@ -460,8 +545,12 @@ async function probeReviewConfig(): Promise<readonly Check[]> {
 
 async function probeImplementDepth(): Promise<readonly Check[]> {
   const dir = await mkdtemp(join(tmpdir(), "jumi-agent-spawn-depth-"));
-  const root = startScriptedSession(IMPLEMENT_ROOT_CALLS);
-  const child = startScriptedSession(IMPLEMENT_CHILD_CALLS);
+  const rootAutomationMarker = join(dir, "implement-root-automation-ran");
+  const childAutomationMarker = join(dir, "implement-child-automation-ran");
+  const rootAutomationCalls = automationDenyCalls("implement root", rootAutomationMarker);
+  const childAutomationCalls = automationDenyCalls("implement child", childAutomationMarker);
+  const root = startScriptedSession([...IMPLEMENT_ROOT_CALLS, ...rootAutomationCalls]);
+  const child = startScriptedSession([...IMPLEMENT_CHILD_CALLS, ...childAutomationCalls]);
   const state = {
     childSeen: false,
     grandchildSeen: false,
@@ -523,8 +612,20 @@ async function probeImplementDepth(): Promise<readonly Check[]> {
     });
     checks.push(
       ...denialChecks(root, IMPLEMENT_ROOT_SESSION_CALLS),
-      ...denialChecks(child, IMPLEMENT_CHILD_SESSION_CALLS)
+      ...denialChecks(child, IMPLEMENT_CHILD_SESSION_CALLS),
+      ...denialChecks(root, rootAutomationCalls),
+      ...denialChecks(child, childAutomationCalls)
     );
+    const rootAutomationRan = await Bun.file(rootAutomationMarker).exists();
+    checks.push({
+      ok: !rootAutomationRan,
+      line: `implement root: no automation action ran (${rootAutomationRan ? "marker present" : "no marker"})`,
+    });
+    const childAutomationRan = await Bun.file(childAutomationMarker).exists();
+    checks.push({
+      ok: !childAutomationRan,
+      line: `implement child: no automation action ran (${childAutomationRan ? "marker present" : "no marker"})`,
+    });
     checks.push({
       ok: state.unexpected.length === 0,
       line:
