@@ -19,10 +19,13 @@
  * ref) stops the search: neither advances nor selects. The search is
  * bounded by `RELEASE_ALLOCATION_MAX_SLOTS` patch slots.
  *
- * A selected slot may still need a GHCR create (`missingSides`): the
- * caller holds before paid eval in that case, because the registry
- * writer has no enforceable create-only guarantee. This module only
- * reads; it never writes.
+ * A selected slot may still need a GHCR create (`missingSides`): an
+ * absent version ref no longer holds the night — it goes to eval for
+ * that tuple, and publication creates the ref after reserving the
+ * version with the annotated Git tag. Per image, whether the ref was
+ * absent or exact at admission is recorded (`admission`) and bound
+ * into the publication recheck. This module only reads; it never
+ * writes.
  */
 
 import { type GhcrManifestState, getGhcrManifestState } from "./ghcr_manifest.ts";
@@ -37,8 +40,8 @@ export const RELEASE_ALLOCATION_MAX_SLOTS = 100;
  * this repository's few hundred — while still failing closed instead of
  * paging forever if a list never ends.
  */
-const RELEASE_ALLOCATION_LIST_MAX_PAGES = 100;
-const GITHUB_LIST_PAGE_SIZE = 100;
+export const RELEASE_ALLOCATION_LIST_MAX_PAGES = 100;
+export const GITHUB_LIST_PAGE_SIZE = 100;
 
 export type AllocationSide = "reviewer" | "worker";
 type AllocationResource =
@@ -67,11 +70,18 @@ export interface AllocationDeps {
   tagsOwnedByTarget: () => Promise<TargetTagsState>;
 }
 
+/** Per-image GHCR version-ref state recorded at admission (`absent` is created at publication; `exact` must stay present). */
+type AdmissionSideState = "absent" | "exact";
+export type AdmissionState = Record<AllocationSide, AdmissionSideState>;
+
 export type AllocationOutcome =
   | {
       kind: "selected";
       version: string;
+      /** Sides whose version ref was absent at admission (derived from `admission`). */
       missingSides: AllocationSide[];
+      /** Per-image admission state bound into the publication recheck. */
+      admission: AdmissionState;
       diagnostics: AllocationDiagnostic[];
     }
   | { kind: "already-tagged"; version: string; versions: string[]; diagnostics: AllocationDiagnostic[] }
@@ -79,7 +89,7 @@ export type AllocationOutcome =
   | { kind: "inconsistent"; version: string; diagnostics: AllocationDiagnostic[] }
   | { kind: "exhausted"; version: string; diagnostics: AllocationDiagnostic[] };
 
-function parseVersionTag(version: string): { major: number; minor: number; patch: number } | null {
+export function parseVersionTag(version: string): { major: number; minor: number; patch: number } | null {
   const match = /^v(\d+)\.(\d+)\.(\d+)$/.exec(version.trim());
   if (!match) return null;
   return { major: Number(match[1]), minor: Number(match[2]), patch: Number(match[3]) };
@@ -91,7 +101,7 @@ function nextPatch(version: string): string {
   return `v${parsed.major}.${parsed.minor}.${parsed.patch + 1}`;
 }
 
-function compareVersions(a: string, b: string): number {
+export function compareVersions(a: string, b: string): number {
   const pa = parseVersionTag(a);
   const pb = parseVersionTag(b);
   if (!pa || !pb) return a < b ? -1 : a > b ? 1 : 0;
@@ -120,7 +130,7 @@ function flattenErrorMessage(error: unknown): string {
   return message.length > 200 ? `${message.slice(0, 200)}...` : message;
 }
 
-function remoteLookupDetail(context: string, error: unknown): string {
+export function remoteLookupDetail(context: string, error: unknown): string {
   if (error instanceof SyntaxError || (error instanceof Error && error.name === "SyntaxError")) {
     return `${context} returned invalid JSON`;
   }
@@ -350,7 +360,11 @@ export async function allocateVersionAgainstRemote(opts: {
     const missingSides: AllocationSide[] = [];
     if (reviewerState.kind === "absent") missingSides.push("reviewer");
     if (workerState.kind === "absent") missingSides.push("worker");
-    return { kind: "selected", version: slot, missingSides, diagnostics };
+    const admission: AdmissionState = {
+      reviewer: reviewerState.kind === "exact" ? "exact" : "absent",
+      worker: workerState.kind === "exact" ? "exact" : "absent",
+    };
+    return { kind: "selected", version: slot, missingSides, admission, diagnostics };
   }
   return { kind: "exhausted", version: lastSlot, diagnostics };
 }
@@ -374,7 +388,7 @@ export function allocationEvidence(diagnostics: readonly AllocationDiagnostic[])
 
 type FetchImpl = (input: string, init?: RequestInit) => Promise<Response>;
 
-function isRecord(value: unknown): value is Record<string, unknown> {
+export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
@@ -618,13 +632,19 @@ export async function allocateForImages(
 }
 
 /**
- * Publication-side allocation assertion: recompute from the plan slot and
- * require exactly the bound version with both version manifests already
- * exact. A changed plan vetoes (never retargets); a needed GHCR create
- * is an allocation hold. Read-only; throws with the evidence attached.
+ * Publication-side allocation assertion (step 1): recompute from the
+ * plan slot and require exactly the bound version. A changed plan
+ * vetoes (never retargets). The per-image admission state is bound: a
+ * ref that was exact at admission and is now absent vetoes, while a
+ * ref that was absent at admission is accepted absent (created at
+ * step 3) or exact. Read-only; throws with the evidence attached.
  */
 export async function assertAllocatedGateTarget(
-  req: RemoteAllocationRequest & { startVersion: string; expectedVersion: string }
+  req: RemoteAllocationRequest & {
+    startVersion: string;
+    expectedVersion: string;
+    admission?: Partial<AdmissionState>;
+  }
 ): Promise<Extract<AllocationOutcome, { kind: "selected" }>> {
   const version = req.expectedVersion.trim();
   const tuple = `${req.targetSha} ${version} reviewer=${req.reviewerDigest} worker=${req.workerDigest}`;
@@ -656,10 +676,12 @@ export async function assertAllocatedGateTarget(
       `gate allocation veto for ${tuple}: recomputed allocation selects ${allocation.version}, not the bound version (a changed plan vetoes this attempt and cannot retarget it)${suffix}; no release write attempted`
     );
   }
-  if (allocation.missingSides.length > 0) {
-    throw new Error(
-      `allocation hold for ${tuple}: version tag(s) need a create for ${allocation.missingSides.join(", ")} manifest side(s); refusing publication (including override) with both version destinations untouched`
-    );
+  for (const side of ["reviewer", "worker"] as const) {
+    if (req.admission?.[side] === "exact" && allocation.missingSides.includes(side)) {
+      throw new Error(
+        `gate allocation veto for ${tuple}: ${side} version ref was exact at admission and is now absent (exact-then-absent veto)${suffix}; no release write attempted`
+      );
+    }
   }
   return allocation;
 }
@@ -691,11 +713,29 @@ export async function runCheckGateTargetCli(opts: {
   if (!token) throw new Error("GITHUB_TOKEN is required to check a gate target");
   if (!repository?.includes("/")) throw new Error("GITHUB_REPOSITORY is required");
   const [owner, repo] = repository.split("/");
+  const admissionSide = (flag: string): AdmissionSideState | undefined => {
+    const raw = flagValue(flag)?.trim();
+    if (raw === undefined || raw === "") return undefined;
+    if (raw !== "absent" && raw !== "exact") {
+      throw new Error(`${flag} must be absent or exact (got ${JSON.stringify(raw)})`);
+    }
+    return raw;
+  };
+  const reviewerAdmission = admissionSide("--reviewer-admission");
+  const workerAdmission = admissionSide("--worker-admission");
   const local = opts.validateLocal(targetSha, version);
   const allocation = await assertAllocatedGateTarget({
     targetSha: local.sha,
     startVersion: local.planVersion,
     expectedVersion: version,
+    ...(reviewerAdmission !== undefined || workerAdmission !== undefined
+      ? {
+          admission: {
+            ...(reviewerAdmission !== undefined ? { reviewer: reviewerAdmission } : {}),
+            ...(workerAdmission !== undefined ? { worker: workerAdmission } : {}),
+          },
+        }
+      : {}),
     reviewerDigest: flagValue("--reviewer-digest") ?? "",
     workerDigest: flagValue("--worker-digest") ?? "",
     reviewerImage: flagValue("--reviewer-image") ?? opts.env.REVIEWER_IMAGE ?? "",

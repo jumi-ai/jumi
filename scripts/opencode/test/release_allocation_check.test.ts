@@ -20,6 +20,7 @@ import {
   type ReleaseState,
   remoteAllocationDeps,
 } from "../src/release_allocation_check.ts";
+import { formatReleaseTagMessage, parseReleaseTagTuple } from "../src/release_publication.ts";
 
 const repoRoot = join(process.cwd(), "../..");
 const TARGET_SHA = "c".repeat(40);
@@ -383,10 +384,24 @@ describe("version allocation against canonical evidence", () => {
     if (outcome.kind !== "selected") throw new Error("expected selected");
     expect(outcome.version).toBe("v13.0.2");
     expect(outcome.missingSides).toEqual(["reviewer", "worker"]);
+    expect(outcome.admission).toEqual({ reviewer: "absent", worker: "absent" });
     const occupied = outcome.diagnostics.filter(
       (entry) => entry.version === "v13.0.1" && entry.disposition === "occupied"
     );
     expect(occupied.map((entry) => entry.resource).sort()).toEqual(["reviewer-manifest", "worker-manifest"]);
+  });
+
+  test("absent GHCR refs reach eval and record absent admission (the old hold case)", async () => {
+    const { deps } = stubDeps({
+      manifests: { "reviewer@v13.0.1": exactState(reviewerDigest) },
+    });
+    const outcome = await allocate(deps);
+    expect(outcome).toMatchObject({
+      kind: "selected",
+      version: "v13.0.1",
+      missingSides: ["worker"],
+      admission: { reviewer: "exact", worker: "absent" },
+    });
   });
 
   test("allocationEvidence is the flat one-line rendering, CR/LF collapsed", async () => {
@@ -562,13 +577,27 @@ interface FakeManifestEntry {
 interface FakeRemote {
   refs: Map<string, { sha: string; type: string }>;
   tagObjects: Map<string, string>;
-  releases: Map<string, { tag_name: string; draft: boolean }>;
+  tagMessages: Map<string, string>;
+  releases: Map<string, { tag_name: string; draft: boolean; body?: string; make_latest?: string }>;
   manifests: Map<string, FakeManifestEntry>;
   calls: Array<{ method: string; url: string }>;
+  /** One-shot: return a winning ref on the next POST /git/refs (422) to simulate a lost create race. */
+  refCreateRace?: (() => { sha: string; type: string } | null) | null;
+  /** Runs after a successful POST /git/refs (e.g. a GHCR push landing between reserve and step 3). */
+  onRefCreated?: (() => void) | null;
 }
 
 function newFakeRemote(): FakeRemote {
-  return { refs: new Map(), tagObjects: new Map(), releases: new Map(), manifests: new Map(), calls: [] };
+  return {
+    refs: new Map(),
+    tagObjects: new Map(),
+    tagMessages: new Map(),
+    releases: new Map(),
+    manifests: new Map(),
+    calls: [],
+    refCreateRace: null,
+    onRefCreated: null,
+  };
 }
 
 const repoOf = (image: string): string => image.slice(image.indexOf("/") + 1);
@@ -627,6 +656,13 @@ async function handleRemote(
       return json({ errors: [{ code: "DENIED", message: "denied" }] }, 401);
     }
     const key = `${decodeURIComponent(manifestMatch[1]!)}@${decodeURIComponent(manifestMatch[2]!)}`;
+    if (method === "PUT") {
+      state.manifests.set(key, { body: bodyText, contentType: headers.get("content-type") ?? undefined });
+      return new Response("", {
+        status: 201,
+        headers: { "docker-content-digest": digestOf(bodyText), location: `/v2/${key}` },
+      });
+    }
     return manifestResponseOf(state.manifests.get(key));
   }
   const body = bodyText ? (JSON.parse(bodyText) as Record<string, unknown>) : {};
@@ -637,8 +673,15 @@ async function handleRemote(
   }
   const tagObjMatch = /\/git\/tags\/(.+)$/.exec(path);
   if (tagObjMatch && method === "GET") {
-    const peeled = state.tagObjects.get(decodeURIComponent(tagObjMatch[1]!));
-    return peeled ? json({ object: { sha: peeled, type: "commit" } }) : notFound();
+    const objectSha = decodeURIComponent(tagObjMatch[1]!);
+    const peeled = state.tagObjects.get(objectSha);
+    return peeled
+      ? json({
+          sha: objectSha,
+          message: state.tagMessages.get(objectSha) ?? "",
+          object: { sha: peeled, type: "commit" },
+        })
+      : notFound();
   }
   if (path.endsWith("/tags") && method === "GET") {
     // Like GitHub's tag list: each entry's commit.sha is already peeled
@@ -653,10 +696,21 @@ async function handleRemote(
   }
   if (path.endsWith("/git/tags") && method === "POST") {
     state.tagObjects.set("tagobj-created", String(body.object));
+    state.tagMessages.set("tagobj-created", String(body.message ?? ""));
     return json({ sha: "tagobj-created" }, 201);
   }
   if (path.endsWith("/git/refs") && method === "POST") {
-    state.refs.set(String(body.ref).replace("refs/tags/", ""), { sha: String(body.sha), type: "tag" });
+    const version = String(body.ref).replace("refs/tags/", "");
+    if (state.refCreateRace) {
+      const winner = state.refCreateRace();
+      state.refCreateRace = null;
+      if (winner) {
+        state.refs.set(version, winner);
+        return json({ message: "Reference already exists" }, 422);
+      }
+    }
+    state.refs.set(version, { sha: String(body.sha), type: "tag" });
+    state.onRefCreated?.();
     return json({}, 201);
   }
   const releaseMatch = /\/releases\/tags\/(.+)$/.exec(path);
@@ -672,7 +726,12 @@ async function handleRemote(
     return json(entries.slice((page - 1) * perPage, page * perPage));
   }
   if (path.endsWith("/releases") && method === "POST") {
-    state.releases.set(String(body.tag_name), { tag_name: String(body.tag_name), draft: false });
+    state.releases.set(String(body.tag_name), {
+      tag_name: String(body.tag_name),
+      draft: false,
+      body: typeof body.body === "string" ? body.body : "",
+      make_latest: typeof body.make_latest === "string" ? body.make_latest : undefined,
+    });
     return json({ tag_name: String(body.tag_name) }, 201);
   }
   return json({ message: "unexpected" }, 500);
@@ -1030,30 +1089,56 @@ describe("production CLI allocation and gate binding over HTTP fakes", () => {
     );
   });
 
-  test("check-gate-target passes the exact tuple read-only and holds a needed create", async () => {
+  test("check-gate-target passes exact and absent-at-admission tuples read-only; exact-then-absent vetoes", async () => {
+    const exactAdmission = ["--reviewer-admission", "exact", "--worker-admission", "exact"];
+    const absentAdmission = ["--reviewer-admission", "absent", "--worker-admission", "absent"];
     await withServerRepo(
       (state) => seedExactVersion(state, "v1.0.1"),
       async ({ state, base, dir, target }) => {
-        const ok = await runCli(join(repoRoot, "scripts/opencode/src/release.ts"), gateTargetArgs(target, "v1.0.1"), {
-          cwd: dir,
-          base,
-        });
+        const ok = await runCli(
+          join(repoRoot, "scripts/opencode/src/release.ts"),
+          gateTargetArgs(target, "v1.0.1", exactAdmission),
+          { cwd: dir, base }
+        );
         expect(ok.code).toBe(0);
         expect(JSON.parse(ok.stdout)).toMatchObject({ sha: target, version: "v1.0.1", planVersion: "v1.0.1" });
+        expect(writes(state)).toEqual([]);
+        // Absent at admission, exact by publication: accepted.
+        const nowExact = await runCli(
+          join(repoRoot, "scripts/opencode/src/release.ts"),
+          gateTargetArgs(target, "v1.0.1", absentAdmission),
+          { cwd: dir, base }
+        );
+        expect(nowExact.code).toBe(0);
         expect(writes(state)).toEqual([]);
       }
     );
 
+    // Absent at admission and still absent: accepted (created at step 3).
     await withServerRepo(
       (state) => seedSources(state),
       async ({ state, base, dir, target }) => {
-        const held = await runCli(join(repoRoot, "scripts/opencode/src/release.ts"), gateTargetArgs(target, "v1.0.1"), {
-          cwd: dir,
-          base,
-        });
-        expect(held.code).not.toBe(0);
-        expect(held.stderr).toContain("allocation hold");
-        expect(held.stderr).toContain("need a create for reviewer, worker");
+        const ok = await runCli(
+          join(repoRoot, "scripts/opencode/src/release.ts"),
+          gateTargetArgs(target, "v1.0.1", absentAdmission),
+          { cwd: dir, base }
+        );
+        expect(ok.code).toBe(0);
+        expect(writes(state)).toEqual([]);
+      }
+    );
+
+    // Exact at admission and now absent: veto, nothing written.
+    await withServerRepo(
+      (state) => seedSources(state),
+      async ({ state, base, dir, target }) => {
+        const vetoed = await runCli(
+          join(repoRoot, "scripts/opencode/src/release.ts"),
+          gateTargetArgs(target, "v1.0.1", exactAdmission),
+          { cwd: dir, base }
+        );
+        expect(vetoed.code).not.toBe(0);
+        expect(vetoed.stderr).toContain("exact at admission and is now absent");
         expect(writes(state)).toEqual([]);
       }
     );
@@ -1076,26 +1161,38 @@ describe("production CLI allocation and gate binding over HTTP fakes", () => {
     );
   });
 
-  test("publish-github on the exact path: zero version creates, allocation before writes, readback after", async () => {
+  test("publish-github exact path: version refs untouched, tag reserved before Release, readback after", async () => {
     await withServerRepo(
       (state) => seedExactVersion(state, "v1.0.1"),
       async ({ state, base, dir, target }) => {
         const admitted = await runCli(
           join(repoRoot, "scripts/opencode/src/release.ts"),
-          gateTargetArgs(target, "v1.0.1"),
+          gateTargetArgs(target, "v1.0.1", ["--reviewer-admission", "exact", "--worker-admission", "exact"]),
           { cwd: dir, base }
         );
         expect(admitted.code).toBe(0);
         state.calls.length = 0;
-        const result = await runCli(join(repoRoot, "scripts/opencode/src/release.ts"), publishArgs(target, "v1.0.1"), {
-          cwd: dir,
-          base,
-        });
+        const result = await runCli(
+          join(repoRoot, "scripts/opencode/src/release.ts"),
+          publishArgs(target, "v1.0.1", [
+            "--reviewer-admission",
+            "exact",
+            "--worker-admission",
+            "exact",
+            "--run-id",
+            "42",
+            "--run-attempt",
+            "1",
+          ]),
+          { cwd: dir, base }
+        );
         expect(result.code).toBe(0);
         expect(result.stdout).toContain("Published v1.0.1");
         const calls = state.calls;
-        // Zero registry writes of any kind: version refs were already exact.
-        expect(calls.some((call) => call.method !== "GET" && call.url.includes("/v2/"))).toBe(false);
+        // Exact version refs are left untouched (no PUT to the version
+        // manifests); only the step-6 `latest` PUTs write to GHCR.
+        expect(calls.some((call) => call.method === "PUT" && call.url.includes("/manifests/v1.0.1"))).toBe(false);
+        expect(calls.filter((call) => call.method === "PUT" && call.url.includes("/manifests/latest")).length).toBe(2);
         const firstPost = calls.findIndex((call) => call.method === "POST");
         const allocationGet = calls.findIndex((call) => call.url.includes("/tags?per_page="));
         const versionGet = calls.findIndex((call) => call.url.includes("/manifests/v1.0.1"));
@@ -1103,9 +1200,18 @@ describe("production CLI allocation and gate binding over HTTP fakes", () => {
         expect(versionGet).toBeGreaterThan(-1);
         expect(firstPost).toBeGreaterThan(allocationGet);
         expect(firstPost).toBeGreaterThan(versionGet);
-        const tagPostBody = state.tagObjects.get("tagobj-created");
-        expect(tagPostBody).toBe(target);
-        // Independent readback GETs follow the release creation.
+        expect(state.tagObjects.get("tagobj-created")).toBe(target);
+        // The reserved tag message carries the machine-readable tuple.
+        expect(parseReleaseTagTuple(state.tagMessages.get("tagobj-created"))).toMatchObject({
+          version: "v1.0.1",
+          sha: target,
+          reviewerDigest,
+          workerDigest,
+          runId: "42",
+          attempt: "1",
+        });
+        // Independent readback GETs follow the release creation, and the
+        // `latest` moves follow the readback.
         const releasePost = calls.findIndex((call) => call.method === "POST" && call.url.endsWith("/releases"));
         const refGetsAfter = calls
           .map((call, index) => ({ call, index }))
@@ -1114,6 +1220,10 @@ describe("production CLI allocation and gate binding over HTTP fakes", () => {
               index > releasePost && call.method === "GET" && call.url.includes("/git/ref/tags/v1.0.1")
           );
         expect(refGetsAfter.length).toBeGreaterThan(0);
+        const firstLatestPut = calls.findIndex(
+          (call) => call.method === "PUT" && call.url.includes("/manifests/latest")
+        );
+        expect(firstLatestPut).toBeGreaterThan(releasePost);
       }
     );
   });
@@ -1148,24 +1258,26 @@ describe("production CLI allocation and gate binding over HTTP fakes", () => {
       }
     );
 
-    // A destination is removed after admission: the slot now needs a create.
+    // A destination exact at admission is removed: the exact-then-absent veto.
     await withServerRepo(
       (state) => seedExactVersion(state, "v1.0.1"),
       async ({ state, base, dir, target }) => {
+        const exactAdmission = ["--reviewer-admission", "exact", "--worker-admission", "exact"];
         const admitted = await runCli(
           join(repoRoot, "scripts/opencode/src/release.ts"),
-          gateTargetArgs(target, "v1.0.1"),
+          gateTargetArgs(target, "v1.0.1", exactAdmission),
           { cwd: dir, base }
         );
         expect(admitted.code).toBe(0);
         state.manifests.delete(`${repoOf(workerImage)}@v1.0.1`);
         state.calls.length = 0;
-        const result = await runCli(join(repoRoot, "scripts/opencode/src/release.ts"), publishArgs(target, "v1.0.1"), {
-          cwd: dir,
-          base,
-        });
+        const result = await runCli(
+          join(repoRoot, "scripts/opencode/src/release.ts"),
+          publishArgs(target, "v1.0.1", exactAdmission),
+          { cwd: dir, base }
+        );
         expect(result.code).not.toBe(0);
-        expect(result.stderr).toContain("allocation hold");
+        expect(result.stderr).toContain("exact at admission and is now absent");
         expect(result.stderr).toContain("worker");
         expect(writes(state)).toEqual([]);
       }
@@ -1216,19 +1328,50 @@ describe("production CLI allocation and gate binding over HTTP fakes", () => {
     );
   });
 
-  test("the override is held like the ordinary path, and a denied override makes no calls", async () => {
+  test("the override follows the same publication order; a denied override makes no calls", async () => {
     await withServerRepo(
       (state) => seedSources(state),
       async ({ state, base, dir, target }) => {
         state.calls.length = 0;
-        const held = await runCli(
+        const published = await runCli(
           join(repoRoot, "scripts/opencode/src/release.ts"),
-          publishArgs(target, "v1.0.1", ["--override-actor", "kirmanak", "--override-reason", "hotfix"]),
+          publishArgs(target, "v1.0.1", [
+            "--override-actor",
+            "kirmanak",
+            "--override-reason",
+            "hotfix",
+            "--reviewer-admission",
+            "absent",
+            "--worker-admission",
+            "absent",
+            "--run-id",
+            "99",
+            "--run-attempt",
+            "3",
+          ]),
           { cwd: dir, base }
         );
-        expect(held.code).not.toBe(0);
-        expect(held.stderr).toContain("allocation hold");
-        expect(writes(state)).toEqual([]);
+        expect(published.code).toBe(0);
+        expect(published.stdout).toContain("Published v1.0.1");
+        // Absent version refs were created, the Release was created, and
+        // `latest` moved — the same order as a passing night.
+        expect(state.manifests.get(`${repoOf(reviewerImage)}@v1.0.1`)?.body).toBe(reviewerBody);
+        expect(state.manifests.get(`${repoOf(workerImage)}@latest`)?.body).toBe(workerBody);
+        const release = state.releases.get("v1.0.1");
+        expect(release?.draft).toBe(false);
+        // Override notes lead with the skip line and carry both digests.
+        expect(release?.body).toContain("Evals skipped by @kirmanak: hotfix");
+        expect(release?.body).toContain(reviewerDigest);
+        expect(release?.body).toContain(workerDigest);
+        // The reserved tag tuple records the override actor and reason.
+        expect(parseReleaseTagTuple(state.tagMessages.get("tagobj-created"))).toMatchObject({
+          version: "v1.0.1",
+          sha: target,
+          runId: "99",
+          attempt: "3",
+          overrideActor: "kirmanak",
+          overrideReason: "hotfix",
+        });
 
         state.calls.length = 0;
         const denied = await runCli(
@@ -1266,6 +1409,364 @@ describe("production CLI allocation and gate binding over HTTP fakes", () => {
         );
         expect(worker.code).not.toBe(0);
         expect(worker.stderr).toContain("is conflict");
+      }
+    );
+  });
+});
+
+describe("publication order 1-6 and half-finished holds over HTTP fakes", () => {
+  const callIndex = (state: FakeRemote, pred: (call: { method: string; url: string }) => boolean): number =>
+    state.calls.findIndex(pred);
+  const partialArgs = (): string[] => [
+    "partial-release-check",
+    "--reviewer-image",
+    reviewerImage,
+    "--worker-image",
+    workerImage,
+  ];
+  const absentAdmission = ["--reviewer-admission", "absent", "--worker-admission", "absent"];
+  const runFlags = ["--run-id", "42", "--run-attempt", "1"];
+
+  test("both refs absent: full order 1-6, Release created after both version readbacks", async () => {
+    await withServerRepo(
+      (state) => seedSources(state),
+      async ({ state, base, dir, target }) => {
+        const result = await runCli(
+          join(repoRoot, "scripts/opencode/src/release.ts"),
+          publishArgs(target, "v1.0.1", [...absentAdmission, ...runFlags]),
+          { cwd: dir, base }
+        );
+        expect(result.code).toBe(0);
+        expect(result.stdout).toContain("Published v1.0.1");
+        const calls = state.calls;
+        const allocationGet = callIndex(state, (c) => c.method === "GET" && c.url.includes("/tags?per_page="));
+        const tagPost = callIndex(state, (c) => c.method === "POST" && c.url.endsWith("/git/tags"));
+        const refPost = callIndex(state, (c) => c.method === "POST" && c.url.endsWith("/git/refs"));
+        const reviewerPut = callIndex(
+          state,
+          (c) => c.method === "PUT" && c.url.includes("jumi-reviewer/manifests/v1.0.1")
+        );
+        const workerPut = callIndex(state, (c) => c.method === "PUT" && c.url.includes("jumi-worker/manifests/v1.0.1"));
+        const releasePost = callIndex(state, (c) => c.method === "POST" && c.url.endsWith("/releases"));
+        const latestPut = callIndex(state, (c) => c.method === "PUT" && c.url.includes("/manifests/latest"));
+        expect(allocationGet).toBeGreaterThan(-1);
+        expect(tagPost).toBeGreaterThan(allocationGet);
+        expect(refPost).toBeGreaterThan(tagPost);
+        expect(reviewerPut).toBeGreaterThan(refPost);
+        expect(workerPut).toBeGreaterThan(refPost);
+        // Both version readbacks (GETs after the PUTs) precede the Release.
+        const readbacksBeforeRelease = calls.filter(
+          (c, i) => i < releasePost && c.method === "GET" && c.url.includes("/manifests/v1.0.1")
+        );
+        expect(readbacksBeforeRelease.length).toBeGreaterThanOrEqual(2);
+        const lastVersionGetBeforeRelease = calls.reduce(
+          (last, c, i) => (i < releasePost && c.method === "GET" && c.url.includes("/manifests/v1.0.1") ? i : last),
+          -1
+        );
+        expect(lastVersionGetBeforeRelease).toBeGreaterThan(Math.max(reviewerPut, workerPut));
+        expect(releasePost).toBeGreaterThan(lastVersionGetBeforeRelease);
+        // Independent verify readback follows Release creation; latest moves last.
+        expect(
+          calls.some((c, i) => i > releasePost && c.method === "GET" && c.url.includes("/git/ref/tags/v1.0.1"))
+        ).toBe(true);
+        expect(latestPut).toBeGreaterThan(releasePost);
+        // Final state: tag reserved with tuple, refs created, Release receipt.
+        expect(state.refs.get("v1.0.1")).toBeDefined();
+        expect(parseReleaseTagTuple(state.tagMessages.get("tagobj-created"))).toMatchObject({
+          version: "v1.0.1",
+          sha: target,
+          reviewerDigest,
+          workerDigest,
+          runId: "42",
+          attempt: "1",
+        });
+        expect(state.manifests.get(`${repoOf(reviewerImage)}@v1.0.1`)?.body).toBe(reviewerBody);
+        expect(state.manifests.get(`${repoOf(workerImage)}@v1.0.1`)?.body).toBe(workerBody);
+        expect(state.manifests.get(`${repoOf(reviewerImage)}@latest`)?.body).toBe(reviewerBody);
+        expect(state.manifests.get(`${repoOf(workerImage)}@latest`)?.body).toBe(workerBody);
+        const release = state.releases.get("v1.0.1");
+        expect(release?.make_latest).toBe("true");
+        expect(release?.body).toContain(reviewerDigest);
+        expect(release?.body).toContain(workerDigest);
+      }
+    );
+  });
+
+  test("one side already exact: that side is skipped and the other created", async () => {
+    await withServerRepo(
+      (state) => {
+        seedSources(state);
+        seedManifest(state, reviewerImage, "v1.0.1", reviewerBody);
+      },
+      async ({ state, base, dir, target }) => {
+        const result = await runCli(
+          join(repoRoot, "scripts/opencode/src/release.ts"),
+          publishArgs(target, "v1.0.1", ["--reviewer-admission", "exact", "--worker-admission", "absent", ...runFlags]),
+          { cwd: dir, base }
+        );
+        expect(result.code).toBe(0);
+        expect(state.calls.some((c) => c.method === "PUT" && c.url.includes("jumi-reviewer/manifests/v1.0.1"))).toBe(
+          false
+        );
+        expect(state.calls.some((c) => c.method === "PUT" && c.url.includes("jumi-worker/manifests/v1.0.1"))).toBe(
+          true
+        );
+        expect(state.releases.has("v1.0.1")).toBe(true);
+      }
+    );
+  });
+
+  test("one side conflicting at step 3: conflict outcome, tag stays, no Release/latest; next night holds", async () => {
+    await withServerRepo(
+      (state) => {
+        seedSources(state);
+        state.onRefCreated = () => seedManifest(state, workerImage, "v1.0.1", otherBody);
+      },
+      async ({ state, base, dir, target }) => {
+        const result = await runCli(
+          join(repoRoot, "scripts/opencode/src/release.ts"),
+          publishArgs(target, "v1.0.1", [...absentAdmission, ...runFlags]),
+          { cwd: dir, base }
+        );
+        expect(result.code).not.toBe(0);
+        expect(result.stderr).toContain("conflict:");
+        expect(result.stderr).toContain("worker");
+        expect(result.stderr).toContain(workerDigest);
+        expect(result.stderr).toContain(otherDigest);
+        // Tag stays reserved; nothing overwrote the conflicting bytes.
+        expect(state.refs.has("v1.0.1")).toBe(true);
+        expect(state.manifests.get(`${repoOf(workerImage)}@v1.0.1`)?.body).toBe(otherBody);
+        expect(state.releases.size).toBe(0);
+        expect(state.calls.some((c) => c.method === "PUT" && c.url.includes("/manifests/latest"))).toBe(false);
+        expect(state.calls.some((c) => c.method === "POST" && c.url.endsWith("/releases"))).toBe(false);
+
+        // The next night's partial check reports the same state and writes nothing.
+        state.calls.length = 0;
+        const partial = await runCli(join(repoRoot, "scripts/opencode/src/nightly_release.ts"), partialArgs(), {
+          cwd: dir,
+          base,
+        });
+        expect(partial.code).toBe(0);
+        const outcome = JSON.parse(partial.stdout) as {
+          kind: string;
+          version: string;
+          tuple: { workerDigest: string } | null;
+          missingSteps: string[];
+          conflicts: Array<{ side: string; image: string; expectedDigest: string; actualDigests: string[] }>;
+        };
+        expect(outcome.kind).toBe("partial-release");
+        expect(outcome.version).toBe("v1.0.1");
+        expect(outcome.tuple?.workerDigest).toBe(workerDigest);
+        expect(outcome.conflicts).toEqual([
+          { side: "worker", image: workerImage, expectedDigest: workerDigest, actualDigests: [otherDigest] },
+        ]);
+        expect(outcome.missingSteps.some((s) => s.startsWith("3") && s.includes("conflict"))).toBe(true);
+        expect(outcome.missingSteps.some((s) => s.startsWith("5"))).toBe(true);
+        expect(writes(state)).toEqual([]);
+      }
+    );
+  });
+
+  test("create-ref race: same commit and tuple continues", async () => {
+    await withServerRepo(
+      (state) => seedSources(state),
+      async ({ state, base, dir, target }) => {
+        state.tagObjects.set("tagobj-winner", target);
+        state.tagMessages.set(
+          "tagobj-winner",
+          formatReleaseTagMessage({
+            version: "v1.0.1",
+            sha: target,
+            reviewerDigest,
+            workerDigest,
+            runId: "7",
+            attempt: "2",
+          })
+        );
+        state.refCreateRace = () => ({ sha: "tagobj-winner", type: "tag" });
+        const result = await runCli(
+          join(repoRoot, "scripts/opencode/src/release.ts"),
+          publishArgs(target, "v1.0.1", [...absentAdmission, ...runFlags]),
+          { cwd: dir, base }
+        );
+        expect(result.code).toBe(0);
+        expect(state.refs.get("v1.0.1")?.sha).toBe("tagobj-winner");
+        expect(state.releases.has("v1.0.1")).toBe(true);
+      }
+    );
+  });
+
+  test("create-ref race: another commit stops before any GHCR or Release write", async () => {
+    await withServerRepo(
+      (state) => seedSources(state),
+      async ({ state, base, dir, target }) => {
+        state.tagObjects.set("tagobj-winner", OTHER_SHA);
+        state.tagMessages.set(
+          "tagobj-winner",
+          formatReleaseTagMessage({
+            version: "v1.0.1",
+            sha: OTHER_SHA,
+            reviewerDigest,
+            workerDigest,
+            runId: "7",
+            attempt: "2",
+          })
+        );
+        state.refCreateRace = () => ({ sha: "tagobj-winner", type: "tag" });
+        const result = await runCli(
+          join(repoRoot, "scripts/opencode/src/release.ts"),
+          publishArgs(target, "v1.0.1", [...absentAdmission, ...runFlags]),
+          { cwd: dir, base }
+        );
+        expect(result.code).not.toBe(0);
+        expect(result.stderr).toContain("tag reserve conflict");
+        expect(result.stderr).toContain("immutable tag");
+        expect(state.releases.size).toBe(0);
+        expect(state.calls.some((c) => c.method === "PUT")).toBe(false);
+      }
+    );
+  });
+
+  test("create-ref race: another tuple on the same commit stops", async () => {
+    await withServerRepo(
+      (state) => seedSources(state),
+      async ({ state, base, dir, target }) => {
+        state.tagObjects.set("tagobj-winner", target);
+        state.tagMessages.set(
+          "tagobj-winner",
+          formatReleaseTagMessage({
+            version: "v1.0.1",
+            sha: target,
+            reviewerDigest,
+            workerDigest: otherDigest,
+            runId: "7",
+            attempt: "2",
+          })
+        );
+        state.refCreateRace = () => ({ sha: "tagobj-winner", type: "tag" });
+        const result = await runCli(
+          join(repoRoot, "scripts/opencode/src/release.ts"),
+          publishArgs(target, "v1.0.1", [...absentAdmission, ...runFlags]),
+          { cwd: dir, base }
+        );
+        expect(result.code).not.toBe(0);
+        expect(result.stderr).toContain("tag reserve conflict");
+        expect(result.stderr).toContain("does not carry the bound tuple");
+        expect(state.releases.size).toBe(0);
+        expect(state.calls.some((c) => c.method === "PUT")).toBe(false);
+      }
+    );
+  });
+
+  test("a tuple tag without a Release holds the night and writes nothing", async () => {
+    await withServerRepo(
+      (state) => {
+        seedSources(state);
+        state.releases.set("v1.0.0", { tag_name: "v1.0.0", draft: false });
+        state.refs.set("v1.0.1", { sha: "tagobj-partial", type: "tag" });
+      },
+      async ({ state, base, dir, target }) => {
+        state.tagObjects.set("tagobj-partial", target);
+        state.tagMessages.set(
+          "tagobj-partial",
+          formatReleaseTagMessage({
+            version: "v1.0.1",
+            sha: target,
+            reviewerDigest,
+            workerDigest,
+            runId: "7",
+            attempt: "2",
+          })
+        );
+        state.calls.length = 0;
+        const partial = await runCli(join(repoRoot, "scripts/opencode/src/nightly_release.ts"), partialArgs(), {
+          cwd: dir,
+          base,
+        });
+        expect(partial.code).toBe(0);
+        const outcome = JSON.parse(partial.stdout) as {
+          kind: string;
+          version: string;
+          sha: string;
+          tuple: { runId: string } | null;
+          missingSteps: string[];
+        };
+        expect(outcome.kind).toBe("partial-release");
+        expect(outcome.version).toBe("v1.0.1");
+        expect(outcome.sha).toBe(target);
+        expect(outcome.tuple?.runId).toBe("7");
+        expect(outcome.missingSteps.some((s) => s.startsWith("3"))).toBe(true);
+        expect(outcome.missingSteps.some((s) => s.startsWith("5"))).toBe(true);
+        expect(outcome.missingSteps.some((s) => s.startsWith("6"))).toBe(true);
+        expect(writes(state)).toEqual([]);
+      }
+    );
+  });
+
+  test("a tag newer than the newest published Release holds even without a tuple; a clean tree passes", async () => {
+    await withServerRepo(
+      (state) => {
+        seedSources(state);
+        state.releases.set("v1.0.0", { tag_name: "v1.0.0", draft: false });
+        state.refs.set("v1.0.0", { sha: OTHER_SHA, type: "commit" });
+        state.refs.set("v1.0.2", { sha: OTHER_SHA, type: "commit" });
+      },
+      async ({ state, base, dir }) => {
+        state.calls.length = 0;
+        const partial = await runCli(join(repoRoot, "scripts/opencode/src/nightly_release.ts"), partialArgs(), {
+          cwd: dir,
+          base,
+        });
+        expect(partial.code).toBe(0);
+        const outcome = JSON.parse(partial.stdout) as {
+          kind: string;
+          version: string;
+          tuple: unknown;
+          missingSteps: string[];
+        };
+        expect(outcome.kind).toBe("partial-release");
+        expect(outcome.version).toBe("v1.0.2");
+        expect(outcome.tuple).toBeNull();
+        expect(outcome.missingSteps.some((s) => s.startsWith("5"))).toBe(true);
+        expect(writes(state)).toEqual([]);
+      }
+    );
+
+    await withServerRepo(
+      (state) => {
+        seedSources(state);
+        state.releases.set("v1.0.0", { tag_name: "v1.0.0", draft: false });
+        state.refs.set("v1.0.0", { sha: OTHER_SHA, type: "commit" });
+      },
+      async ({ base, dir }) => {
+        const partial = await runCli(join(repoRoot, "scripts/opencode/src/nightly_release.ts"), partialArgs(), {
+          cwd: dir,
+          base,
+        });
+        expect(partial.code).toBe(0);
+        expect(JSON.parse(partial.stdout)).toEqual({ kind: "clear" });
+      }
+    );
+  });
+
+  test("an older version publishing while a newer Release exists: no latest move, Release not latest", async () => {
+    await withServerRepo(
+      (state) => {
+        seedSources(state);
+        state.releases.set("v1.0.2", { tag_name: "v1.0.2", draft: false });
+        state.refs.set("v1.0.2", { sha: OTHER_SHA, type: "commit" });
+      },
+      async ({ state, base, dir, target }) => {
+        const result = await runCli(
+          join(repoRoot, "scripts/opencode/src/release.ts"),
+          publishArgs(target, "v1.0.1", [...absentAdmission, ...runFlags]),
+          { cwd: dir, base }
+        );
+        expect(result.code).toBe(0);
+        expect(state.releases.get("v1.0.1")?.make_latest).toBe("false");
+        expect(state.calls.some((c) => c.method === "PUT" && c.url.includes("/manifests/latest"))).toBe(false);
+        expect(state.manifests.get(`${repoOf(reviewerImage)}@latest`)).toBeUndefined();
+        expect(state.manifests.get(`${repoOf(reviewerImage)}@v1.0.1`)?.body).toBe(reviewerBody);
       }
     );
   });

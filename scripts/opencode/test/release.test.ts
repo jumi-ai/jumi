@@ -31,6 +31,12 @@ import {
 import { allocateReleaseVersion, describeCandidateIdentifier, strongestBump } from "../src/release_allocation.ts";
 import type { BindingStep, ShaBindingDeps } from "../src/release_binding.ts";
 import { allocateShaVersion, assertSingleOwner, describeShaBinding } from "../src/release_binding.ts";
+import {
+  formatReleaseTagMessage,
+  highestPublishedReleaseVersion,
+  listPublishedReleaseVersions,
+  parseReleaseTagTuple,
+} from "../src/release_publication.ts";
 import { ANTIGRAVITY_HOMELAB_CONSTRAINT } from "../src/runners.ts";
 
 const repoRoot = join(process.cwd(), "../..");
@@ -1354,8 +1360,8 @@ describe("image labels and no double-build", () => {
     expect(shouldSkipImageBuild("tag")).toBe(true);
     expect(shouldSkipImageBuild("branch")).toBe(false);
     // Push workflows never promote: they probe the sha candidate, then
-    // record a per-image candidate status. Only the nightly workflow moves
-    // VERSION/latest, via imagetools create on the tested digests.
+    // record a per-image candidate status. Only the nightly workflow
+    // reserves versions, creates version refs, and moves `latest`.
     for (const [text, context] of [
       [reviewer, "jumi/candidate-reviewer"],
       [worker, "jumi/candidate-worker"],
@@ -1378,11 +1384,11 @@ describe("image labels and no double-build", () => {
     expect(reviewer).toContain("target: runtime");
     expect(reviewer).toContain("ghcr.io/jumi-ai/jumi-reviewer");
     const nightly = await readFile(join(repoRoot, ".github/workflows/jumi-nightly-release.yml"), "utf8");
-    expect(nightly).toContain("imagetools create");
+    expect(nightly).not.toContain("imagetools create");
+    expect(nightly).toContain("partial-release-check");
     expect(nightly).toContain("allocate-version");
-    expect(nightly).toContain("verify-image-ref");
-    expect(nightly).toContain("VERSION_TAG");
-    expect(nightly).toContain("LATEST_TAG");
+    expect(nightly).toContain("reviewer-admission");
+    expect(nightly).toContain("worker-admission");
     expect(nightly).not.toContain("${pair##*:}");
     expect(existsSync(join(repoRoot, ".github/workflows/jumi-release.yml"))).toBe(false);
     expect(existsSync(join(repoRoot, ".gitea/workflows/jumi-release.yml"))).toBe(false);
@@ -1559,6 +1565,66 @@ describe("publishGitHubRelease", () => {
   });
 });
 
+describe("release tag tuple and highest published release", () => {
+  const tupleDigestA = `sha256:${"a".repeat(64)}`;
+  const tupleDigestB = `sha256:${"b".repeat(64)}`;
+  const tupleSha = "c".repeat(40);
+
+  test("tuple round-trips through the tag message, overrides included", () => {
+    const message = formatReleaseTagMessage({
+      version: "v1.2.3",
+      sha: tupleSha.toUpperCase(),
+      reviewerDigest: tupleDigestA,
+      workerDigest: tupleDigestB,
+      runId: "12345",
+      attempt: "2",
+      overrideActor: "kirmanak",
+      overrideReason: 'hotfix "urgent" now',
+    });
+    expect(parseReleaseTagTuple(message)).toEqual({
+      version: "v1.2.3",
+      sha: tupleSha,
+      reviewerDigest: tupleDigestA,
+      workerDigest: tupleDigestB,
+      runId: "12345",
+      attempt: "2",
+      overrideActor: "kirmanak",
+      overrideReason: 'hotfix "urgent" now',
+    });
+    expect(parseReleaseTagTuple("v1.2.3")).toBeNull();
+    expect(parseReleaseTagTuple("v1.2.3\n\njumi-release-tuple: {not json}")).toBeNull();
+    expect(parseReleaseTagTuple(null)).toBeNull();
+  });
+
+  test("highest published semver comes from the paginated list, drafts excluded", async () => {
+    const page1 = Array.from({ length: 100 }, (_, i) => ({ tag_name: `v0.0.${i}`, draft: false }));
+    const page2 = [
+      { tag_name: "v1.2.3", draft: false },
+      { tag_name: "v1.10.0", draft: false },
+      { tag_name: "v9.9.9", draft: true },
+      { tag_name: "nightly", draft: false },
+    ];
+    const requested: string[] = [];
+    const fetchImpl = async (input: string) => {
+      const url = String(input);
+      requested.push(url);
+      const page = Number(new URL(url).searchParams.get("page") ?? "1");
+      return new Response(JSON.stringify(page === 1 ? page1 : page2), { status: 200 });
+    };
+    const versions = await listPublishedReleaseVersions({
+      apiUrl: "https://api.github.com",
+      token: "t",
+      owner: "jumi-ai",
+      repo: "jumi",
+      fetchImpl,
+    });
+    expect(requested).toHaveLength(2);
+    expect(requested.every((url) => !url.includes("/releases/latest"))).toBe(true);
+    expect(highestPublishedReleaseVersion(versions)).toBe("v1.10.0");
+    expect(highestPublishedReleaseVersion([])).toBeNull();
+  });
+});
+
 describe("gate-verified publish-github", () => {
   interface FakeRef {
     sha: string;
@@ -1608,9 +1674,12 @@ describe("gate-verified publish-github", () => {
     ghcr?: Record<string, string | null>;
     /** GHCR ref keys whose GET fails with this status instead of serving. */
     ghcrStatus?: Record<string, number>;
+    /** Annotated tag messages keyed by tag object sha. */
+    tagMessages?: Record<string, string>;
   }) {
     const refs = new Map(Object.entries(seed?.refs ?? {}));
     const tagObjects = new Map(Object.entries(seed?.tagObjects ?? {}));
+    const tagMessages = new Map(Object.entries(seed?.tagMessages ?? {}));
     const releases = new Map(Object.entries(seed?.releases ?? {}));
     const ghcrManifests = defaultGhcrManifests();
     for (const [key, body] of Object.entries(seed?.ghcr ?? {})) {
@@ -1623,8 +1692,15 @@ describe("gate-verified publish-github", () => {
     const fetchImpl = async (input: string, init?: RequestInit) => {
       const url = String(input);
       const method = init?.method ?? "GET";
-      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
-      calls.push({ method, url, body });
+      const rawBody =
+        init?.body instanceof Uint8Array ? new TextDecoder().decode(init.body) : init?.body ? String(init.body) : "";
+      let body: Record<string, string> | undefined;
+      try {
+        body = rawBody ? (JSON.parse(rawBody) as Record<string, string>) : undefined;
+      } catch {
+        body = undefined;
+      }
+      calls.push({ method, url, body: body ?? rawBody });
       const headers = (init?.headers ?? {}) as Record<string, string>;
       if (url.startsWith("https://ghcr.io/token")) {
         return String(headers.Authorization ?? "").startsWith("Basic ")
@@ -1632,6 +1708,14 @@ describe("gate-verified publish-github", () => {
           : new Response(JSON.stringify({ errors: [{ code: "DENIED", message: "denied" }] }), { status: 401 });
       }
       const manifestMatch = /\/v2\/(.+)\/manifests\/(.+)$/.exec(url);
+      if (manifestMatch && method === "PUT") {
+        if (headers.Authorization !== "Bearer ghcr-pull-token") {
+          return new Response(JSON.stringify({ errors: [{ code: "DENIED", message: "denied" }] }), { status: 401 });
+        }
+        const key = ghcrReleaseKey(decodeURIComponent(manifestMatch[1]!), decodeURIComponent(manifestMatch[2]!));
+        ghcrManifests.set(key, rawBody);
+        return new Response("", { status: 201, headers: { "docker-content-digest": digestOf(rawBody) } });
+      }
       if (manifestMatch && method === "GET") {
         if (headers.Authorization !== "Bearer ghcr-pull-token") {
           return new Response(JSON.stringify({ errors: [{ code: "DENIED", message: "denied" }] }), { status: 401 });
@@ -1681,20 +1765,29 @@ describe("gate-verified publish-github", () => {
       }
       const tagObjMatch = /\/git\/tags\/(.+)$/.exec(url);
       if (tagObjMatch && method === "GET") {
-        const commit = tagObjects.get(decodeURIComponent(tagObjMatch[1]!));
+        const objectSha = decodeURIComponent(tagObjMatch[1]!);
+        const commit = tagObjects.get(objectSha);
         return commit
-          ? new Response(JSON.stringify({ object: { sha: commit, type: "commit" } }), { status: 200 })
+          ? new Response(
+              JSON.stringify({
+                sha: objectSha,
+                message: tagMessages.get(objectSha) ?? "",
+                object: { sha: commit, type: "commit" },
+              }),
+              { status: 200 }
+            )
           : new Response(JSON.stringify({ message: "Not Found" }), { status: 404 });
       }
       if (url.endsWith("/git/tags") && method === "POST") {
         tagSeq += 1;
-        const tagObjectSha = `tagobj-${body.tag}-${tagSeq}`;
-        tagObjects.set(tagObjectSha, body.object);
+        const tagObjectSha = `tagobj-${body!.tag}-${tagSeq}`;
+        tagObjects.set(tagObjectSha, body!.object);
+        tagMessages.set(tagObjectSha, String(body!.message ?? ""));
         return new Response(JSON.stringify({ sha: tagObjectSha }), { status: 201 });
       }
       if (url.endsWith("/git/refs") && method === "POST") {
-        const version = String(body.ref).replace("refs/tags/", "");
-        refs.set(version, { sha: body.sha, type: "tag" });
+        const version = String(body!.ref).replace("refs/tags/", "");
+        refs.set(version, { sha: body!.sha, type: "tag" });
         return new Response("{}", { status: 201 });
       }
       const releaseMatch = /\/releases\/tags\/(.+)$/.exec(url);
@@ -1705,8 +1798,8 @@ describe("gate-verified publish-github", () => {
           : new Response(JSON.stringify({ message: "Not Found" }), { status: 404 });
       }
       if (url.endsWith("/releases") && method === "POST") {
-        releases.set(body.tag_name, { tag_name: body.tag_name, draft: false });
-        return new Response(JSON.stringify({ tag_name: body.tag_name }), { status: 201 });
+        releases.set(body!.tag_name, { tag_name: body!.tag_name, draft: false });
+        return new Response(JSON.stringify({ tag_name: body!.tag_name }), { status: 201 });
       }
       return new Response("unexpected", { status: 500 });
     };
@@ -1772,12 +1865,29 @@ describe("gate-verified publish-github", () => {
         tagCreated: true,
         releaseCreated: true,
         verified: true,
+        versionRefs: [
+          { side: "reviewer", image: reviewerGateImage, ref: "v1.0.1", action: "exact" },
+          { side: "worker", image: workerGateImage, ref: "v1.0.1", action: "exact" },
+        ],
+        makeLatest: true,
+        latestMoved: true,
       });
       const tagPost = gh.calls.find((call) => call.method === "POST" && call.url.endsWith("/git/tags"));
       expect(tagPost?.body).toMatchObject({ tag: "v1.0.1", object: target });
       expect(tagPost?.body).not.toMatchObject({ object: workflowHead });
+      expect(parseReleaseTagTuple(String(((tagPost?.body ?? {}) as { message?: string }).message ?? ""))).toMatchObject(
+        {
+          version: "v1.0.1",
+          sha: target,
+          reviewerDigest: reviewerGateDigest,
+          workerDigest: workerGateDigest,
+        }
+      );
       const created = gh.calls.find((call) => call.method === "POST" && call.url.endsWith("/releases"));
-      expect(created?.body).toMatchObject({ tag_name: "v1.0.1", target_commitish: target });
+      expect(created?.body).toMatchObject({ tag_name: "v1.0.1", make_latest: "true" });
+      expect(created?.body).not.toHaveProperty("target_commitish");
+      expect(String(((created?.body ?? {}) as { body?: string }).body ?? "")).toContain(reviewerGateDigest);
+      expect(String(((created?.body ?? {}) as { body?: string }).body ?? "")).toContain(workerGateDigest);
       // Explicit publication attempts no unrelated backfill.
       expect(gh.calls.some((call) => call.url.includes("v1.0.0"))).toBe(false);
       const createIdx = gh.calls.findIndex((call) => call.method === "POST" && call.url.endsWith("/releases"));
@@ -1800,6 +1910,16 @@ describe("gate-verified publish-github", () => {
       const gh = fakeGitHub({
         refs: { "v1.0.1": { sha: "tagobj-existing", type: "tag" } },
         tagObjects: { "tagobj-existing": target },
+        tagMessages: {
+          "tagobj-existing": formatReleaseTagMessage({
+            version: "v1.0.1",
+            sha: target,
+            reviewerDigest: reviewerGateDigest,
+            workerDigest: workerGateDigest,
+            runId: "previous-run",
+            attempt: "1",
+          }),
+        },
         releases: { "v1.0.1": { tag_name: "v1.0.1", draft: false } },
       });
       const result = await runPublishGitHub({
@@ -1813,8 +1933,16 @@ describe("gate-verified publish-github", () => {
         tagCreated: false,
         releaseCreated: false,
         verified: true,
+        versionRefs: [
+          { side: "reviewer", image: reviewerGateImage, ref: "v1.0.1", action: "exact" },
+          { side: "worker", image: workerGateImage, ref: "v1.0.1", action: "exact" },
+        ],
+        makeLatest: true,
+        latestMoved: true,
       });
-      expect(gh.calls.every((call) => call.method === "GET")).toBe(true);
+      // No GitHub writes; the step-6 `latest` moves are idempotent PUTs.
+      expect(gh.calls.every((call) => call.method !== "POST")).toBe(true);
+      expect(gh.calls.filter((call) => call.method === "PUT" && call.url.includes("/manifests/latest")).length).toBe(2);
     });
   });
 
@@ -1850,11 +1978,18 @@ describe("gate-verified publish-github", () => {
         tagCreated: true,
         releaseCreated: true,
         verified: true,
+        versionRefs: [
+          { side: "reviewer", image: reviewerGateImage, ref: "v1.0.2", action: "exact" },
+          { side: "worker", image: workerGateImage, ref: "v1.0.2", action: "exact" },
+        ],
+        makeLatest: true,
+        latestMoved: true,
       });
       const tagPost = gh.calls.find((call) => call.method === "POST" && call.url.endsWith("/git/tags"));
       expect(tagPost?.body).toMatchObject({ tag: "v1.0.2", object: target });
       const created = gh.calls.find((call) => call.method === "POST" && call.url.endsWith("/releases"));
-      expect(created?.body).toMatchObject({ tag_name: "v1.0.2", target_commitish: target });
+      expect(created?.body).toMatchObject({ tag_name: "v1.0.2", make_latest: "true" });
+      expect(created?.body).not.toHaveProperty("target_commitish");
       // No write ever targets the occupied plan slot v1.0.1.
       expect(
         gh.calls.some((call) => call.method === "POST" && JSON.stringify(call.body ?? "").includes("v1.0.1"))

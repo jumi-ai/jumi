@@ -16,12 +16,26 @@ name: Jumi nightly release
 # lead with the skip line and the rolling issue is commented on, never closed.
 #
 # Version allocation runs before paid evals, against canonical GitHub
-# tag/Release ownership and both GHCR version manifests. If the selected
-# version tag would need a GHCR create, the night holds before eval (and
-# again at publication, override included): the proposed tuple is reported
-# on the rolling issue, both destinations stay untouched, and no eval or
-# release write happens. Publication only proceeds when both version refs
-# already match the tested digests exactly.
+# tag/Release ownership and both GHCR version manifests; an absent GHCR
+# version ref no longer holds — the per-image absent-or-exact admission
+# state is recorded and bound into publication. Publication (passing
+# eval or authorized override) runs in order: recheck the bound tuple,
+# reserve the version with an annotated Git tag carrying the tuple
+# (version, SHA, both tested digests, run id + attempt, override actor
+# and reason when present), create any missing GHCR version ref from the
+# tested candidate (exact refs stay untouched; other bytes are never
+# overwritten and stop the night as a conflict), read both version refs
+# back, create the GitHub Release with both digests in its notes (marked
+# latest only when it is the highest published semver, picked from the
+# paginated release list), and only then move `latest` — never to an
+# older version. GHCR cannot refuse a tag overwrite, so a
+# non-cooperating writer could still race a version push between our
+# check and our write; the owner accepts that risk (no separate
+# publisher identity or registry-side lock is built here). At the start
+# of every night, a half-finished release — a semver tag newer than the
+# newest published Release, or a tuple tag with no Release — holds
+# before target selection and writes nothing, reporting the tag, its
+# tuple, and the missing steps on the rolling issue.
 
 on:
   schedule:
@@ -120,6 +134,34 @@ jobs:
           gout "artifact-dir=${ARTIFACT_DIR}"
           HEAD_SHA="$(git rev-parse HEAD)"
           gout "head-sha=${HEAD_SHA}"
+          # Half-finished state holds before the already-released no-op
+          # and before selecting a target: a semver tag newer than the
+          # newest published Release, or a tuple tag with no Release,
+          # writes nothing and is reported on the rolling issue.
+          if ! PARTIAL_JSON="$(bun src/nightly_release.ts partial-release-check --reviewer-image "${REVIEWER_IMAGE}" --worker-image "${WORKER_IMAGE}" 2>"${ARTIFACT_DIR}/partial-err.txt")"; then
+            REASON="partial-release-check-unknown: $(cat "${ARTIFACT_DIR}/partial-err.txt")"
+            gout "decision=inconclusive"
+            gout "reason=${REASON}"
+            gout "target-sha="
+            printf '%s' "${SKIPPED_JSON}" > "${ARTIFACT_DIR}/skipped.json"
+            write_summary inconclusive "${REASON}"
+            exit 0
+          fi
+          PARTIAL_KIND="$(printf '%s' "${PARTIAL_JSON}" | jq -r '.kind')"
+          if [ "${PARTIAL_KIND}" = "partial-release" ]; then
+            VERSION="$(printf '%s' "${PARTIAL_JSON}" | jq -r '.version')"
+            TARGET_SHA="$(printf '%s' "${PARTIAL_JSON}" | jq -r '.sha')"
+            gout "target-sha=${TARGET_SHA}"
+            gout "version=${VERSION}"
+            gout "reviewer-digest=$(printf '%s' "${PARTIAL_JSON}" | jq -r '.tuple.reviewerDigest // ""')"
+            gout "worker-digest=$(printf '%s' "${PARTIAL_JSON}" | jq -r '.tuple.workerDigest // ""')"
+            gout "partial-report=$(printf '%s' "${PARTIAL_JSON}" | jq -r '.detail')"
+            REASON="partial-release: $(printf '%s' "${PARTIAL_JSON}" | jq -r '.detail')"
+            gout "decision=hold"
+            gout "reason=${REASON}"
+            write_summary hold "${REASON}"
+            exit 0
+          fi
           TARGET_SHA=""
           VERSION=""
           SKIPPED_JSON="[]"
@@ -255,20 +297,13 @@ jobs:
           fi
           VERSION="${ALLOC_VERSION}"
           gout "version=${VERSION}"
-          MISSING_SIDES="$(printf '%s' "${ALLOCATION}" | jq -r '[.missingSides[] | "\(.)-manifest"] | join(",")')"
-          if [ -n "${MISSING_SIDES}" ]; then
-            # Hold before paid eval: either selected version tag would need
-            # a GHCR create and the writer has no enforceable create-only
-            # guarantee. Report the proposed tuple and missing side(s),
-            # leave both untouched, keep the blocker open (no evals, no
-            # release writes) — including for the manual override.
-            REASON="allocation-hold: proposed ${TARGET_SHA} ${VERSION} reviewer=${REVIEWER_DIGEST} worker=${WORKER_DIGEST} needs a create for ${MISSING_SIDES}"
-            gout "missing-sides=${MISSING_SIDES}"
-            gout "decision=hold"
-            gout "reason=${REASON}"
-            write_summary hold "${REASON}"
-            exit 0
-          fi
+          # An absent GHCR version ref no longer holds: the night goes to
+          # eval for this tuple, and publication creates the missing ref
+          # after reserving the version with the annotated tag. Record
+          # per image whether the ref was absent or exact at admission;
+          # publication binds that state (exact-then-absent vetoes).
+          gout "reviewer-admission=$(printf '%s' "${ALLOCATION}" | jq -r '.admission.reviewer')"
+          gout "worker-admission=$(printf '%s' "${ALLOCATION}" | jq -r '.admission.worker')"
           gout "decision=eval"
           write_summary eval "candidates verified and version allocated; running evals for ${VERSION} at ${TARGET_SHA} reviewer=${REVIEWER_DIGEST} worker=${WORKER_DIGEST}"
 
@@ -403,7 +438,7 @@ jobs:
           GITHUB_API_URL: ${{ github.api_url }}
           GATE_DECISION: ${{ steps.gate.outputs.decision }}
           GATE_REASON: ${{ steps.gate.outputs.reason }}
-          GATE_MISSING_SIDES: ${{ steps.gate.outputs.missing-sides }}
+          GATE_PARTIAL_REPORT: ${{ steps.gate.outputs.partial-report }}
           GATE_VERSION: ${{ steps.gate.outputs.version }}
           GATE_TARGET_SHA: ${{ steps.gate.outputs.target-sha }}
           GATE_BASE_TAG: ${{ steps.gate.outputs.base-tag }}
@@ -448,8 +483,8 @@ jobs:
             else
               REASON="$(printf '%s' "${GATE_REASON}" | cut -d: -f1)"
               printf 'outcome: inconclusive\nreason: %s\n' "${REASON}" > "${BODY_FILE}"
-              if [ -n "${GATE_MISSING_SIDES}" ]; then
-                printf 'missing-sides: %s\n' "${GATE_MISSING_SIDES}" >> "${BODY_FILE}"
+              if [ -n "${GATE_PARTIAL_REPORT}" ]; then
+                printf 'partial-release: %s\n' "${GATE_PARTIAL_REPORT}" >> "${BODY_FILE}"
               fi
               printf 'version: %s\nhead: %s\nrange: %s..%s\nreviewer-digest: %s\nworker-digest: %s\nrun: %s\ncases:\n- none\n' \
                 "${GATE_VERSION}" \
@@ -475,18 +510,6 @@ jobs:
             fi
           fi
 
-      - name: Set up Docker Buildx
-        if: steps.eval.outputs.outcome == 'pass' || (steps.override.outputs.skipped == 'true' && steps.gate.outputs.decision == 'eval')
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-
-      - name: Log in to GHCR
-        if: steps.eval.outputs.outcome == 'pass' || (steps.override.outputs.skipped == 'true' && steps.gate.outputs.decision == 'eval')
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
       - name: Publish the release and promote the tested digests
         if: steps.eval.outputs.outcome == 'pass' || (steps.override.outputs.skipped == 'true' && steps.gate.outputs.decision == 'eval')
         env:
@@ -506,19 +529,6 @@ jobs:
         working-directory: scripts/opencode
         run: |
           set -euo pipefail
-          # Race guard: re-check the gate on the same SHA right before
-          # tagging, so a push that landed during the evals cannot ship
-          # untested candidates.
-          LATEST_TAG="$(bun src/nightly_release.ts latest-tag)"
-          if [ -n "${LATEST_TAG}" ]; then
-            TAG_SHA="$(git rev-list -n 1 "${LATEST_TAG}")"
-          else
-            TAG_SHA=""
-          fi
-          if [ "$(bun src/nightly_release.ts is-head-released "${{ steps.gate.outputs.target-sha }}" "${TAG_SHA}")" = "yes" ]; then
-            echo "HEAD was released during the evals; refusing to publish" >&2
-            exit 1
-          fi
           CANDIDATES="$(bun src/nightly_release.ts candidate-status --sha "${{ steps.gate.outputs.target-sha }}")"
           # The re-read candidates must still carry the exact digests the
           # evals ran; a digest mismatch fails before anything is promoted.
@@ -529,39 +539,30 @@ jobs:
             --worker-digest "${{ steps.gate.outputs.worker-digest }}" \
             --candidate-reviewer-digest "$(printf '%s' "${CANDIDATES}" | jq -r '.reviewer.digest')" \
             --candidate-worker-digest "$(printf '%s' "${CANDIDATES}" | jq -r '.worker.digest')"
-          # Version readback before any release write (the allocation
-          # hold is enforced again here, including for the override):
-          # check-gate-target recomputes the local plan from the same
-          # starting slot the gate used, reruns the same remote allocation
-          # (status source identities, canonical Git ownership, Release
-          # state, both version manifests), and requires it to select
-          # exactly the gate-bound version with both version manifests
-          # already exact. Drift vetoes this attempt without retargeting
-          # it; a needed GHCR create holds; nothing is written either way.
-          # Both exact version refs are left untouched (zero version
-          # creates). publish-github re-validates the same allocation
-          # again before its first GitHub write.
+          # Step 1 (recheck): check-gate-target recomputes the local plan
+          # from the same starting slot the gate used and reruns the same
+          # remote allocation (status source identities, canonical Git
+          # ownership, Release state, both version manifests), requiring
+          # exactly the gate-bound version with the per-image admission
+          # state bound (exact-then-absent vetoes; absent-at-admission is
+          # accepted absent or exact). Drift vetoes without retargeting.
+          # publish-github then runs steps 1-6 in order: recheck again,
+          # reserve the annotated tag with its tuple, create any missing
+          # GHCR version ref from the tested candidate (never overwriting
+          # other bytes), read both version refs back, create the Release
+          # with both digests in its notes and read it back independently,
+          # and only then move `latest` (highest released version only),
+          # verifying each move. A step-3 conflict exits non-zero here
+          # with the tag left reserved and no Release or `latest` move.
           bun src/release.ts check-gate-target \
             --target-sha "${{ steps.gate.outputs.target-sha }}" \
             --version "${{ steps.gate.outputs.version }}" \
             --reviewer-digest "${{ steps.gate.outputs.reviewer-digest }}" \
             --worker-digest "${{ steps.gate.outputs.worker-digest }}" \
             --reviewer-image "${REVIEWER_IMAGE}" \
-            --worker-image "${WORKER_IMAGE}"
-          VERSION_REFS="$(bun src/nightly_release.ts version-refs \
-            --reviewer-image "${REVIEWER_IMAGE}" \
-            --reviewer-digest "${{ steps.gate.outputs.reviewer-digest }}" \
             --worker-image "${WORKER_IMAGE}" \
-            --worker-digest "${{ steps.gate.outputs.worker-digest }}" \
-            --version "${{ steps.gate.outputs.version }}")"
-          REVIEWER_SOURCE="$(printf '%s' "${VERSION_REFS}" | jq -r '.reviewer.source')"
-          REVIEWER_VERSION_TAG="$(printf '%s' "${VERSION_REFS}" | jq -r '.reviewer.versionTag')"
-          REVIEWER_LATEST_TAG="$(printf '%s' "${VERSION_REFS}" | jq -r '.reviewer.latestTag')"
-          WORKER_SOURCE="$(printf '%s' "${VERSION_REFS}" | jq -r '.worker.source')"
-          WORKER_VERSION_TAG="$(printf '%s' "${VERSION_REFS}" | jq -r '.worker.versionTag')"
-          WORKER_LATEST_TAG="$(printf '%s' "${VERSION_REFS}" | jq -r '.worker.latestTag')"
-          echo "reviewer version ref ${REVIEWER_VERSION_TAG}: exact (verified above, untouched)"
-          echo "worker version ref ${WORKER_VERSION_TAG}: exact (verified above, untouched)"
+            --reviewer-admission "${{ steps.gate.outputs.reviewer-admission }}" \
+            --worker-admission "${{ steps.gate.outputs.worker-admission }}"
           EXTRA_ARGS=()
           if [ "${OVERRIDE_SKIPPED}" = "true" ]; then
             EXTRA_ARGS+=(--override-actor "${OVERRIDE_ACTOR}" --override-reason "${OVERRIDE_REASON}" --override-allowlist "${OVERRIDE_ALLOWLIST:-}")
@@ -569,35 +570,7 @@ jobs:
               EXTRA_ARGS+=(--override-actor-type "${OVERRIDE_ACTOR_TYPE}")
             fi
           fi
-          bun src/release.ts publish-github --target-sha "${{ steps.gate.outputs.target-sha }}" --version "${{ steps.gate.outputs.version }}" --reviewer-digest "${{ steps.gate.outputs.reviewer-digest }}" --worker-digest "${{ steps.gate.outputs.worker-digest }}" --reviewer-image "${REVIEWER_IMAGE}" --worker-image "${WORKER_IMAGE}" "${EXTRA_ARGS[@]}"
-          # Independent readback before :latest moves: the exact tag must
-          # resolve to the gate target and a published Release must exist for
-          # it, even when publish-github was a no-op (already published) or
-          # only backfilled an older tag. A failure here leaves :latest
-          # untouched and keeps the rolling issue open.
-          bun src/release.ts verify-github --target-sha "${{ steps.gate.outputs.target-sha }}" --version "${{ steps.gate.outputs.version }}"
-          # Move :latest last, after the readback, verifying each move
-          # with the same exact manifest reader before the next dependent
-          # action: a failed move or readback stops the night here (the
-          # already-moved side, if any, stays as partial-effect evidence
-          # in the step log) and the blocker-closing step below, gated on
-          # success(), never runs.
-          docker buildx imagetools create \
-            --tag "${REVIEWER_LATEST_TAG}" \
-            "${REVIEWER_SOURCE}"
-          echo "Promoted ${REVIEWER_SOURCE} to ${REVIEWER_LATEST_TAG}"
-          bun src/nightly_release.ts verify-image-ref \
-            --image "${REVIEWER_IMAGE}" \
-            --ref latest \
-            --expected-digest "${{ steps.gate.outputs.reviewer-digest }}"
-          docker buildx imagetools create \
-            --tag "${WORKER_LATEST_TAG}" \
-            "${WORKER_SOURCE}"
-          echo "Promoted ${WORKER_SOURCE} to ${WORKER_LATEST_TAG}"
-          bun src/nightly_release.ts verify-image-ref \
-            --image "${WORKER_IMAGE}" \
-            --ref latest \
-            --expected-digest "${{ steps.gate.outputs.worker-digest }}"
+          bun src/release.ts publish-github --target-sha "${{ steps.gate.outputs.target-sha }}" --version "${{ steps.gate.outputs.version }}" --reviewer-digest "${{ steps.gate.outputs.reviewer-digest }}" --worker-digest "${{ steps.gate.outputs.worker-digest }}" --reviewer-image "${REVIEWER_IMAGE}" --worker-image "${WORKER_IMAGE}" --reviewer-admission "${{ steps.gate.outputs.reviewer-admission }}" --worker-admission "${{ steps.gate.outputs.worker-admission }}" --run-id "${{ github.run_id }}" --run-attempt "${{ github.run_attempt }}" "${EXTRA_ARGS[@]}"
 
       - name: Comment the override on the rolling issue
         if: steps.override.outputs.skipped == 'true' && steps.gate.outputs.decision == 'eval'

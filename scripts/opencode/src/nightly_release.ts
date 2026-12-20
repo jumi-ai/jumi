@@ -11,7 +11,11 @@
  *   is never compared to the release version). Otherwise `inconclusive`.
  * - Before paid evals, `allocate-version` reconciles the semver plan
  *   against canonical GitHub/GHCR state and binds the tuple in step
- *   outputs; uncertainty stops before spend and a needed GHCR create holds.
+ *   outputs; uncertainty stops before spend, but an absent GHCR
+ *   version ref no longer holds — it goes to eval with its per-image
+ *   admission state recorded. A half-finished release (a tag newer
+ *   than the newest published Release, or a tuple tag with no Release)
+ *   holds before anything else and writes nothing.
  * - Real-model Pi evals (`worker_eval.ts`, then `review_eval.ts`) run inside
  *   the tested candidate images with `--harness pi --pi-route pi-go-flash
  *   --trials 3` on public Go Flash at `max` with `FORGE=github`, over all
@@ -21,8 +25,10 @@
  *   every record proves the nightly route/model/effort, every record carries
  *   complete provider allowance (explicit zero counts), and no record is
  *   inconclusive (that includes `budget-exhausted` / `budget-unmeasurable`).
- * - Pass → tag plus promote both images to the tested digests. Fail or
- *   inconclusive → no tag, no promotion, job fails.
+ * - Pass → publication in order: recheck, reserve the annotated tag
+ *   with its tuple, create/verify the GHCR version refs, create and
+ *   read back the Release, then move `latest` (highest version only).
+ *   Fail or inconclusive → no tag, no promotion, job fails.
  * - A manual `workflow_dispatch` with `skip_evals: true` skips the evals and
  *   releases HEAD's probed candidates like a passing night, when the actor is
  *   allowlisted (`RELEASE_OVERRIDE_ACTORS`, default `kirmanak`, bots never)
@@ -57,6 +63,7 @@ export {
 } from "./nightly_gate_evidence.ts";
 
 import { getGhcrManifestState } from "./ghcr_manifest.ts";
+import { checkPartialRelease } from "./partial_release.ts";
 import { allocateForImages, allocationEvidence } from "./release_allocation_check.ts";
 import { PROMOTE_DIGEST_RE, validateGatePublicationBinding } from "./release_publication.ts";
 
@@ -1017,6 +1024,27 @@ async function main(args: string[]): Promise<void> {
     process.stdout.write(`${JSON.stringify(refs, null, 2)}\n`);
     return;
   }
+  if (command === "partial-release-check") {
+    const get = (flag: string): string => {
+      const idx = args.indexOf(flag);
+      if (idx < 0 || idx + 1 >= args.length) throw new Error(`partial-release-check needs ${flag} <value>`);
+      return args[idx + 1];
+    };
+    const env = readApiEnv();
+    const outcome = await checkPartialRelease({
+      reviewerImage: get("--reviewer-image"),
+      workerImage: get("--worker-image"),
+      ...env,
+      ghcrBaseUrl: process.env.GHCR_API_URL || undefined,
+      ghcrActor: process.env.GITHUB_ACTOR || undefined,
+    });
+    if (outcome.kind === "unknown") {
+      process.stderr.write(`partial-release-check unknown: ${outcome.detail}\n`);
+      process.exit(2);
+    }
+    process.stdout.write(`${JSON.stringify(outcome)}\n`);
+    return;
+  }
   if (command === "allocate-version") {
     const get = (flag: string): string => {
       const idx = args.indexOf(flag);
@@ -1162,7 +1190,7 @@ async function main(args: string[]): Promise<void> {
   }
   process.stdout.write(
     `"usage: nightly_release.ts <budget|pi-catalog|is-head-released|check-candidates|check-publication-binding|evaluate|normalize|expected|` +
-      `latest-tag|open-issues|candidate-status|version-refs|allocate-version|verify-image-ref|labels|issue-action|issue-body|issue-open|issue-comment|issue-close|` +
+      `latest-tag|open-issues|candidate-status|version-refs|partial-release-check|allocate-version|verify-image-ref|labels|issue-action|issue-body|issue-open|issue-comment|issue-close|` +
       `check-override|override-comment|override-issue-action>\\n"`
   );
 }

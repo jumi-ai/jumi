@@ -11,7 +11,7 @@ interface GitHubRefObject {
   url?: string;
 }
 
-interface GitHubRef {
+export interface GitHubRef {
   ref?: string;
   object?: GitHubRefObject;
 }
@@ -19,6 +19,7 @@ interface GitHubRef {
 interface GitHubTagObject {
   sha?: string;
   tag?: string;
+  message?: string;
   object?: GitHubRefObject;
 }
 
@@ -31,6 +32,7 @@ export function createGitHubReleaseClient(opts: {
 }): {
   request: (method: string, path: string, body?: unknown) => Promise<{ status: number; text: string }>;
   peeledCommit: (refSha: string, refType: string) => Promise<string>;
+  tagObject: (refSha: string, refType: string) => Promise<{ peeledSha: string; message: string | null }>;
 } {
   const fetchImpl = opts.fetchImpl ?? fetch;
   const base = `${opts.apiUrl.replace(/\/+$/, "")}/repos/${encodeURIComponent(opts.owner)}/${encodeURIComponent(opts.repo)}`;
@@ -57,8 +59,8 @@ export function createGitHubReleaseClient(opts: {
     return { status: res.status, text };
   }
 
-  async function peeledCommit(refSha: string, refType: string): Promise<string> {
-    if (refType !== "tag") return refSha;
+  async function tagObject(refSha: string, refType: string): Promise<{ peeledSha: string; message: string | null }> {
+    if (refType !== "tag") return { peeledSha: refSha, message: null };
     const tagObj = await request("GET", `/git/tags/${refSha}`);
     if (tagObj.status !== 200) {
       // Status + byte length only: the raw body must never ride an error
@@ -68,10 +70,14 @@ export function createGitHubReleaseClient(opts: {
     const parsed = JSON.parse(tagObj.text) as GitHubTagObject;
     const peeled = parsed.object?.sha ?? "";
     if (!peeled) throw new Error(`GitHub tag object ${refSha} is missing peeled commit`);
-    return peeled;
+    return { peeledSha: peeled, message: typeof parsed.message === "string" ? parsed.message : null };
   }
 
-  return { request, peeledCommit };
+  async function peeledCommit(refSha: string, refType: string): Promise<string> {
+    return (await tagObject(refSha, refType)).peeledSha;
+  }
+
+  return { request, peeledCommit, tagObject };
 }
 
 /**
@@ -137,6 +143,16 @@ export async function verifyPublishedGitHubRelease(opts: {
   return { version: opts.version, sha: peeled, tagName: parsedRelease.tag_name };
 }
 
+export {
+  formatReleaseTagMessage,
+  highestPublishedReleaseVersion,
+  listPublishedReleaseVersions,
+  parseReleaseTagTuple,
+  type ReleaseTagTuple,
+} from "./release_receipt.ts";
+
+import { createPublishedGitHubRelease, reserveReleaseTag } from "./release_receipt.ts";
+
 export async function publishGitHubRelease(opts: {
   apiUrl: string;
   token: string;
@@ -147,87 +163,32 @@ export async function publishGitHubRelease(opts: {
   body: string;
   makeLatest?: boolean;
   skipMissingRelease?: boolean;
+  tagMessage?: string;
   fetchImpl?: (input: string, init?: RequestInit) => Promise<Response>;
 }): Promise<{ tagCreated: boolean; releaseCreated: boolean }> {
-  const { request, peeledCommit } = createGitHubReleaseClient(opts);
-
-  const refPath = `/git/ref/tags/${encodeURIComponent(opts.version)}`;
-  const existingRef = await request("GET", refPath);
-  let tagCreated = false;
-  if (existingRef.status === 200) {
-    const parsed = JSON.parse(existingRef.text) as GitHubRef;
-    const refSha = parsed.object?.sha ?? "";
-    const refType = parsed.object?.type ?? "";
-    if (!refSha) throw new Error(`GitHub ref tags/${opts.version} is missing object sha`);
-    const peeled = await peeledCommit(refSha, refType);
-    if (peeled !== opts.sha) {
-      throw new Error(`Refusing to move immutable tag ${opts.version} from ${peeled} to ${opts.sha}`);
-    }
-  } else if (existingRef.status === 404) {
-    const tagObj = await request("POST", "/git/tags", {
-      tag: opts.version,
-      message: opts.version,
-      object: opts.sha,
-      type: "commit",
-    });
-    if (tagObj.status !== 200 && tagObj.status !== 201) {
-      throw new Error(`GitHub API POST /git/tags → ${tagObj.status}: ${tagObj.text}`);
-    }
-    const parsedTag = JSON.parse(tagObj.text) as { sha?: string };
-    const tagObjectSha = parsedTag.sha ?? "";
-    if (!tagObjectSha) throw new Error("GitHub API POST /git/tags did not return a tag object sha");
-    const ref = await request("POST", "/git/refs", {
-      ref: `refs/tags/${opts.version}`,
-      sha: tagObjectSha,
-    });
-    if (ref.status === 200 || ref.status === 201) {
-      tagCreated = true;
-    } else if (ref.status === 422) {
-      const retry = await request("GET", refPath);
-      if (retry.status !== 200) {
-        throw new Error(`GitHub API POST /git/refs → ${ref.status}: ${ref.text}`);
-      }
-      const reparsed = JSON.parse(retry.text) as GitHubRef;
-      const retrySha = reparsed.object?.sha ?? "";
-      const retryType = reparsed.object?.type ?? "";
-      if (!retrySha) throw new Error(`GitHub ref tags/${opts.version} is missing object sha`);
-      const peeled = await peeledCommit(retrySha, retryType);
-      if (peeled !== opts.sha) {
-        throw new Error(`Refusing to move immutable tag ${opts.version} from ${peeled} to ${opts.sha}`);
-      }
-    } else {
-      throw new Error(`GitHub API POST /git/refs → ${ref.status}: ${ref.text}`);
-    }
-  } else {
-    throw new Error(`GitHub API GET ${refPath} → ${existingRef.status}: ${existingRef.text}`);
-  }
-
-  const existingRelease = await request("GET", `/releases/tags/${encodeURIComponent(opts.version)}`);
-  if (existingRelease.status === 200) {
-    return { tagCreated, releaseCreated: false };
-  }
-  if (existingRelease.status !== 404) {
-    throw new Error(
-      `GitHub API GET /releases/tags/${opts.version} → ${existingRelease.status}: ${existingRelease.text}`
-    );
-  }
-  const createdRelease = await request("POST", "/releases", {
-    tag_name: opts.version,
-    ...(tagCreated ? { target_commitish: opts.sha } : {}),
-    name: opts.version,
-    body: opts.body,
-    draft: false,
-    prerelease: false,
-    generate_release_notes: false,
-    make_latest: opts.makeLatest === false ? "false" : "true",
+  const reserved = await reserveReleaseTag({
+    apiUrl: opts.apiUrl,
+    token: opts.token,
+    owner: opts.owner,
+    repo: opts.repo,
+    sha: opts.sha,
+    version: opts.version,
+    message: opts.tagMessage,
+    fetchImpl: opts.fetchImpl,
   });
-  if (createdRelease.status === 404 && opts.skipMissingRelease) {
-    return { tagCreated, releaseCreated: false };
-  }
-  if (createdRelease.status !== 200 && createdRelease.status !== 201) {
-    throw new Error(`GitHub API POST /releases → ${createdRelease.status}: ${createdRelease.text}`);
-  }
-  return { tagCreated, releaseCreated: true };
+  const created = await createPublishedGitHubRelease({
+    apiUrl: opts.apiUrl,
+    token: opts.token,
+    owner: opts.owner,
+    repo: opts.repo,
+    version: opts.version,
+    body: opts.body,
+    makeLatest: opts.makeLatest,
+    skipMissingRelease: opts.skipMissingRelease,
+    targetCommitish: reserved.tagCreated ? opts.sha : undefined,
+    fetchImpl: opts.fetchImpl,
+  });
+  return { tagCreated: reserved.tagCreated, releaseCreated: created.releaseCreated };
 }
 
 /** Digest shape the gate outputs and the registry promotes (`sha256:` + 64 hex). */
