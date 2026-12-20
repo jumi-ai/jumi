@@ -57,6 +57,15 @@ function raceInline(id: number, reviewId: number | undefined): InlineComment {
   } as InlineComment;
 }
 
+function otherInline(id: number, reviewId: number): InlineComment {
+  return {
+    ...raceInline(id, reviewId),
+    body: `🟡 risk: stale lock in queue\n\n${MARKER}`,
+    path: "src/queue.ts",
+    new_position: 4,
+  } as InlineComment;
+}
+
 const ROW_CREATED_AT = Date.parse("2026-01-01T00:00:00Z");
 
 function row(createdAt: number = ROW_CREATED_AT): ReviewJobRecord {
@@ -162,6 +171,78 @@ describe("strict advisory history reconstruction (jumi#1443)", () => {
     );
     expect(result.reviewRound).toBe(3);
     expect(result.previousFindings ?? []).toContain(RACE_LINE);
+  });
+
+  test("pre-preceding same-head container with an unpublished sibling stays in previous findings", async () => {
+    // A same-head re-review row repeats finding A from the previous
+    // same-head round but not sibling B. That round's inline batch (A+B,
+    // same HEAD stamp) was posted at T(2), before its verdict at T(3) --
+    // the immediately preceding eligible review -- and inside this row's
+    // creation window. The ordering conclusively makes it an earlier
+    // round's container, so the mixed batch must stay in the history
+    // instead of withholding as ambiguous attribution.
+    const reviews = [
+      review(201, topBody(91, "prior one"), T(1)),
+      review(203, "", T(2)),
+      review(202, topBody(92, "prior two"), T(3)),
+      review(204, topBody(ROW_ID, "see inline"), T(5)),
+    ];
+    const result = await resolveSavedOutcomeAdvisoryInputs(
+      historyApi({ reviews, inlines: [raceInline(9001, 203), otherInline(9002, 203)] }),
+      row(),
+      BOT,
+      { strict: true }
+    );
+    expect(result.reviewRound).toBe(3);
+    expect(result.previousFindings ?? []).toContain(RACE_LINE);
+    expect(result.previousFindings ?? []).toContain("src/queue.ts:4: 🟡 risk: stale lock in queue");
+  });
+
+  test("predating same-head container with an unpublished sibling stays in previous findings", async () => {
+    // Same mixed A+B batch, but posted after the preceding eligible
+    // review at T(2) and before this row was created at T(4): the
+    // creation window conclusively makes it an earlier round's.
+    const reviews = [
+      review(201, topBody(91, "prior one"), T(1)),
+      review(202, topBody(92, "prior two"), T(2)),
+      review(203, "", T(3)),
+      review(204, topBody(ROW_ID, "see inline"), T(5)),
+    ];
+    const result = await resolveSavedOutcomeAdvisoryInputs(
+      historyApi({ reviews, inlines: [raceInline(9001, 203), otherInline(9002, 203)] }),
+      row(Date.parse(T(4))),
+      BOT,
+      { strict: true }
+    );
+    expect(result.reviewRound).toBe(3);
+    expect(result.previousFindings ?? []).toContain(RACE_LINE);
+    expect(result.previousFindings ?? []).toContain("src/queue.ts:4: 🟡 risk: stale lock in queue");
+  });
+
+  test("pre-preceding dismissed or non-empty containers stay in previous findings", async () => {
+    // The same ordering evidence must win over the dismissed/pending and
+    // non-empty-body withholding branches, not only over the purity
+    // branch: an earlier round's container that precedes the preceding
+    // eligible review is conclusively not this row's.
+    for (const container of [
+      { ...review(203, "", T(2)), dismissed: true },
+      review(203, "earlier inline batch note", T(2)),
+    ]) {
+      const reviews = [
+        review(201, topBody(91, "prior one"), T(1)),
+        container,
+        review(202, topBody(92, "prior two"), T(3)),
+        review(204, topBody(ROW_ID, "see inline"), T(5)),
+      ];
+      const result = await resolveSavedOutcomeAdvisoryInputs(
+        historyApi({ reviews, inlines: [raceInline(9001, 203)] }),
+        row(),
+        BOT,
+        { strict: true }
+      );
+      expect(result.reviewRound).toBe(3);
+      expect(result.previousFindings ?? []).toContain(RACE_LINE);
+    }
   });
 
   test("earlier-head orphan container inside this row's window stays in previous findings", async () => {

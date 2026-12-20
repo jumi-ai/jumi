@@ -210,6 +210,49 @@ export async function resolveStrictAdvisoryInputs(
       continue;
     }
     const containerReview = container.review;
+    // Conclusive earlier-round evidence is decided before any
+    // ambiguous-attribution withholding below. A same-head re-review row
+    // (a new row for the same head after a failed row) may repeat one
+    // finding from the previous same-head round's inline batch but not
+    // another; that batch was posted before the previous round's verdict
+    // (the preceding eligible review) and predates this row on the same
+    // head. Ordering/window/head evidence therefore conclusively keeps
+    // such a container in the history however mixed, dismissed or
+    // non-empty it is, instead of withholding as ambiguous. Only
+    // containers that remain plausibly this row's reach the withholding
+    // branches below.
+    const containerItem: TopItem = {
+      kind: "review",
+      id: reviewId,
+      at: reviewAt(containerReview),
+      atMs: atMsOf(reviewAt(containerReview)),
+      index: container.index,
+    };
+    const afterPreceding = preceding === undefined ? 1 : compareTopItems(containerItem, preceding);
+    const relevantSiblings = (inlinesByReviewId.get(reviewId) ?? []).filter(
+      (sibling) =>
+        loginEquals(sibling.user?.login, botUsername) &&
+        !isResolvedByBot(sibling, botUsername) &&
+        (sibling.body ?? "").includes(marker)
+    );
+    const headValues = [containerReview.commit_id, ...relevantSiblings.map((sibling) => sibling.commit_id)].filter(
+      (value): value is string => typeof value === "string" && value.trim() !== ""
+    );
+    const matchingHead = headValues.some((value) => commitMatchesHead(value, row.headSha));
+    const mismatchingHead = headValues.some((value) => !commitMatchesHead(value, row.headSha));
+    // Head evidence present and unanimously for another head conclusively
+    // makes this an earlier round's container, whatever the window says:
+    // it stays in the history under ordinary eligibility.
+    if (mismatchingHead && !matchingHead) continue;
+    if (afterPreceding !== null && afterPreceding < 0) continue;
+    // Positive window evidence: predating this row conclusively makes the
+    // container an earlier round's, so it stays in the history under
+    // ordinary eligibility.
+    if (containerItem.atMs !== null && rowCreatedAtMs !== null && containerItem.atMs < rowCreatedAtMs) continue;
+    if (ownTopItem !== undefined) {
+      const beforeOwn = compareTopItems(containerItem, ownTopItem);
+      if (beforeOwn !== null && beforeOwn > 0) continue;
+    }
     if (containerReview.dismissed || isPendingReview(containerReview)) {
       if (inlineAttributionMaterial) withhold("review container is dismissed or pending");
       continue;
@@ -237,21 +280,6 @@ export async function resolveStrictAdvisoryInputs(
     // container after the preceding review. Excluding either would drop
     // a repeated finding from the previous findings, wrongly
     // downgrading round three to advisory success.
-    const relevantSiblings = (inlinesByReviewId.get(reviewId) ?? []).filter(
-      (sibling) =>
-        loginEquals(sibling.user?.login, botUsername) &&
-        !isResolvedByBot(sibling, botUsername) &&
-        (sibling.body ?? "").includes(marker)
-    );
-    const headValues = [containerReview.commit_id, ...relevantSiblings.map((sibling) => sibling.commit_id)].filter(
-      (value): value is string => typeof value === "string" && value.trim() !== ""
-    );
-    const matchingHead = headValues.some((value) => commitMatchesHead(value, row.headSha));
-    const mismatchingHead = headValues.some((value) => !commitMatchesHead(value, row.headSha));
-    // Head evidence present and unanimously for another head conclusively
-    // makes this an earlier round's container, whatever the window says:
-    // it stays in the history under ordinary eligibility.
-    if (mismatchingHead && !matchingHead) continue;
     let impure = false;
     for (const sibling of relevantSiblings) {
       const siblingFingerprint = inlineFingerprint(sibling);
@@ -261,38 +289,23 @@ export async function resolveStrictAdvisoryInputs(
       if (inlineAttributionMaterial) withhold("empty review container mixes findings this row does not publish");
       continue;
     }
-    const containerItem: TopItem = {
-      kind: "review",
-      id: reviewId,
-      at: reviewAt(containerReview),
-      atMs: atMsOf(reviewAt(containerReview)),
-      index: container.index,
-    };
-    const afterPreceding = preceding === undefined ? 1 : compareTopItems(containerItem, preceding);
-    if (afterPreceding !== null && afterPreceding < 0) continue;
     if (afterPreceding === null && inlineAttributionMaterial) {
       withhold("empty review container cannot be ordered against the preceding review");
     }
-    // Positive window evidence: predating this row conclusively makes the
-    // container an earlier round's, so it stays in the history under
-    // ordinary eligibility; a missing container time or row creation time
-    // cannot establish ownership when the attribution is material.
+    // A missing container time or row creation time cannot establish
+    // ownership when the attribution is material.
     if (containerItem.atMs === null || rowCreatedAtMs === null) {
       if (inlineAttributionMaterial) {
         withhold("empty review container creation cannot be placed inside this row's window");
       }
       continue;
     }
-    if (containerItem.atMs < rowCreatedAtMs) continue;
-    if (ownTopItem !== undefined) {
-      const beforeOwn = compareTopItems(containerItem, ownTopItem);
-      if (beforeOwn !== null && beforeOwn > 0) continue;
-      // A cross-kind pair (fallback comment verdict) with equal or absent
-      // timestamps cannot be ordered directly; purity, position after the
-      // preceding review and the creation window still establish ownership
-      // here, because the next eligible verdict is this row's and a later
-      // distinct round reuses these fingerprints instead of reposting them.
-    }
+    // A cross-kind pair (fallback comment verdict) with equal or absent
+    // timestamps cannot be ordered against `ownTopItem` directly; purity,
+    // position after the preceding review and the creation window still
+    // establish ownership here, because the next eligible verdict is this
+    // row's and a later distinct round reuses these fingerprints instead
+    // of reposting them.
     // No positive head ownership (every `commit_id` missing) or
     // contradictory head evidence (some `commit_id` for this head, some
     // for another) cannot establish that this row first published the
