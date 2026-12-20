@@ -7,6 +7,8 @@ import {
   hasPersistedResult,
   isReclaimOwner,
   isUniqueViolation,
+  MarkCancelledRefusedError,
+  MarkPublishedRefusedError,
   MemoryReviewJobStore,
   makeReclaimOwner,
   PgReviewJobStore,
@@ -37,6 +39,20 @@ describe("MemoryReviewJobStore", () => {
     expect(settled?.state).toBe("cancelled");
     expect(settled?.leasedBy).toBeNull();
     expect(await store.isCancelRequested(leased!.id)).toBe(false);
+  });
+
+  test("fenced terminal writes throw typed refusals that commit nothing", async () => {
+    const store = new MemoryReviewJobStore();
+    await store.enqueueIssue(makeIssueJob());
+    const leased = await store.lease("worker-1", 60_000, undefined, WORKER_JOB_KINDS);
+    await expect(store.markCancelled(leased!.id, "other-worker")).rejects.toBeInstanceOf(MarkCancelledRefusedError);
+    await expect(store.markPublished(leased!.id, "other-worker", { state: "succeeded" })).rejects.toBeInstanceOf(
+      MarkPublishedRefusedError
+    );
+    expect(store.rows[0]?.state).toBe("leased");
+    expect(store.rows[0]?.leasedBy).toBe("worker-1");
+    await store.markCancelled(leased!.id, "worker-1");
+    expect(store.rows[0]?.state).toBe("cancelled");
   });
 
   test("cancel settles a queued row immediately", async () => {
