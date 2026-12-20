@@ -3,19 +3,16 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ServiceConfig } from "../src/config.ts";
+import { settleFollowUpHold } from "../src/hold_settlement.ts";
 import { type PiJobSeams, type PiReviewJobOptions, runPiReviewJob } from "../src/pi_jobs.ts";
 import type { PiProfileCatalog } from "../src/pi_profiles.ts";
 import { publishPiPersistedReview } from "../src/pi_recovery_publish.ts";
-import type { Check, Comment, PullFile, PullReview, ReviewApi } from "../src/ports.ts";
+import type { Check, Comment, InlineComment, PullFile, PullReview, ReviewApi } from "../src/ports.ts";
 import type { PersistReviewResult } from "../src/review.ts";
 import { PgReviewJobStore, type ReviewJobRecord } from "../src/review_jobs.ts";
 import { reclaimExpiredJobs } from "../src/server.ts";
 import type { SqlClient } from "../src/sql_client.ts";
-import {
-  postSuggestionHoldSuccessOrThrow,
-  readSuggestionHold,
-  suggestionHoldCompletedDescription,
-} from "../src/suggestion_hold.ts";
+import { readSuggestionHold, suggestionHoldCompletedDescription } from "../src/suggestion_hold.ts";
 import { makeReviewApi } from "./fakes/forge.ts";
 import { makeBranch, makeComment, makeConfig, makeFile, makeIssue, makeJob, makePR, makeUser } from "./fixtures.ts";
 import { withEnv } from "./harness/env.ts";
@@ -66,6 +63,7 @@ type Fault = (info: FaultInfo) => FaultDecision;
 interface Effects {
   reviews: PullReview[];
   comments: Comment[];
+  inlines: InlineComment[];
   statuses: Check[];
   writes: { topReviews: number; inlineReviews: number; comments: number; statuses: number };
   topReviewEvents: string[];
@@ -76,6 +74,7 @@ function effects(): Effects {
   return {
     reviews: [],
     comments: [],
+    inlines: [],
     statuses: [],
     writes: { topReviews: 0, inlineReviews: 0, comments: 0, statuses: 0 },
     topReviewEvents: [],
@@ -96,6 +95,7 @@ function recordingForge(
 ): ReviewApi {
   let commentId = 500;
   let statusId = 500;
+  let inlineId = 7000;
   const headSha = opts.headSha ?? (() => HEAD);
   if (opts.priorComments && opts.priorComments > 0) {
     for (let i = 0; i < opts.priorComments; i++) {
@@ -154,7 +154,11 @@ function recordingForge(
     getPRFiles: async (): Promise<PullFile[]> => [makeFile({ filename: "src/demo.ts" })],
     listPullReviews: async () => [...state.reviews],
     listIssueComments: async () => [...state.comments],
-    listPullReviewComments: async () => [],
+    // Inlines posted inside `createPullReview` are captured below so
+    // reads see what `postPullReview` actually published (an
+    // empty-body inline review ahead of the summary), which is what
+    // the hold-settlement release path reads back.
+    listPullReviewComments: async () => [...state.inlines],
     listCommitStatuses: async () => [{ id: 900, context: "build", status: "success" } as Check, ...state.statuses],
     createPullReview: async (_owner, _repo, _index, review) => {
       const body = (review as { body?: string }).body ?? "";
@@ -166,13 +170,28 @@ function recordingForge(
       }
       const decision = decide({ kind: "review", topLevel });
       if (decision === "throw-before") throw new Error("injected write failure before commit");
+      const reviewId = state.reviews.length + 201;
       state.reviews.push({
-        id: state.reviews.length + 201,
+        id: reviewId,
         body,
         user: { login: BOT },
         state: "APPROVED",
         commit_id: headSha(),
       } as PullReview);
+      const reviewComments =
+        (review as { comments?: Array<{ path?: string; body?: string; new_position?: number }> }).comments ?? [];
+      for (const inline of reviewComments) {
+        const id = ++inlineId;
+        state.inlines.push({
+          id,
+          body: inline.body ?? "",
+          path: inline.path,
+          new_position: inline.new_position,
+          pull_request_review_id: reviewId,
+          user: { login: BOT },
+          html_url: `https://gitea.example/${OWNER}/${REPO}/pulls/${PR}#issuecomment-${id}`,
+        } as InlineComment);
+      }
       if (topLevel) {
         state.writes.topReviews += 1;
         state.topReviewEvents.push(event);
@@ -711,7 +730,9 @@ describePg("Pi Gitea review recovery under the effective policy against real pos
           expectedHandoffs: 0,
           fault: () => (info) => (info.kind === "status" ? "throw-before" : "ok"),
           shouldReject: true,
-          releaseDescription: "maintainer question answered",
+          // `settleFollowUpHold`'s trusted-reply release description for
+          // a maintainer-only review with no open suggestions.
+          releaseDescription: "No blocking issues",
         },
         {
           name: "maintainer hold with a lost pending reply",
@@ -720,7 +741,7 @@ describePg("Pi Gitea review recovery under the effective policy against real pos
           expectedHandoffs: 0,
           fault: () => (info) => (info.kind === "status" ? "commit-then-throw" : "ok"),
           shouldReject: true,
-          releaseDescription: "maintainer question answered",
+          releaseDescription: "No blocking issues",
         },
         {
           name: "maintainer hold stopping before settlement",
@@ -729,7 +750,7 @@ describePg("Pi Gitea review recovery under the effective policy against real pos
           expectedHandoffs: 0,
           fault: () => undefined,
           shouldReject: false,
-          releaseDescription: "maintainer question answered",
+          releaseDescription: "No blocking issues",
         },
       ];
       for (const forge of ["gitea", "github"] as const) {
@@ -830,11 +851,49 @@ describePg("Pi Gitea review recovery under the effective policy against real pos
           expect(await countFollowUps()).toBe(scenario.expectedHandoffs);
           expect(sessions).toBe(1);
 
-          // One authorized release resolves the hold; replaying after it
-          // must not rearm the pending status.
-          await postSuggestionHoldSuccessOrThrow(api, OWNER, REPO, HEAD, scenario.releaseDescription);
+          // One authorized release through the normal settlement path
+          // resolves the recovered hold: a completed follow-up for the
+          // suggestion hold, a trusted maintainer reply for the
+          // maintainer hold. A wake without that authorization keeps
+          // the maintainer hold first.
+          const settleRelease = (trigger: { event: string; commentId?: number; sender: string }) =>
+            settleFollowUpHold({
+              api,
+              owner: OWNER,
+              repo: REPO,
+              prNumber: PR,
+              latches: store.skipLatches,
+              latchKey: { owner: OWNER, repo: REPO, issueNumber: 12 },
+              intent: { kind: "completed" },
+              trigger,
+              botUsername: BOT,
+              defaultBranch: "main",
+              deploymentTrusted: ["alice"],
+              log: () => undefined,
+            });
+          if (scenario.steps === MAINTAINER_STEPS) {
+            await settleRelease({ event: "workflow_job", sender: "jumi" });
+            expect(rowStatuses(state).some((status) => status.state === "success")).toBe(false);
+            state.comments.push(
+              makeComment({ id: 9100, body: "answered, thanks", user: makeUser({ login: "alice" }) })
+            );
+            await settleRelease({ event: "issue_comment", commentId: 9100, sender: "alice" });
+          } else {
+            await settleRelease({ event: "workflow_job", sender: "jumi" });
+          }
+          expect(rowStatuses(state).filter((status) => status.state === "success")).toEqual([
+            { state: "success", description: scenario.releaseDescription },
+          ]);
           expect(rowStatuses(state).at(-1)).toEqual({ state: "success", description: scenario.releaseDescription });
+          // Settling again posts nothing more, and replaying recovery
+          // after the release must not rearm the pending status.
           const writesAfterRelease = { ...state.writes };
+          if (scenario.steps === MAINTAINER_STEPS) {
+            await settleRelease({ event: "issue_comment", commentId: 9100, sender: "alice" });
+          } else {
+            await settleRelease({ event: "workflow_job", sender: "jumi" });
+          }
+          expect(state.writes).toEqual(writesAfterRelease);
           await reclaimExpiredJobs(store, api, reclaimConfig, () => undefined);
           expect(state.writes).toEqual(writesAfterRelease);
           expect(rowStatuses(state).filter((status) => status.state === "pending")).toHaveLength(1);

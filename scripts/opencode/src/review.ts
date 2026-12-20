@@ -2175,7 +2175,12 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
     state = opts.savedOutcome.postedState ?? state;
     description = opts.savedOutcome.postedDescription ?? description;
     if (opts.savedOutcome.suggestionHoldPending && opts.skipLatches) {
-      holdLatchToConsume = holdSuggestionCount;
+      // Consume with the saved outcome's committed count, not the live
+      // `holdSuggestionCount`: a cap edit between the first publication
+      // and this replay can drift the live count to zero (or lower),
+      // which would burn the latch with a count no release path can
+      // settle while the forge still shows the committed hold.
+      holdLatchToConsume = opts.savedOutcome.suggestionPosted ?? holdSuggestionCount;
     }
   }
   if (opts.skipStatus) {

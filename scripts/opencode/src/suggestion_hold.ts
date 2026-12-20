@@ -61,9 +61,16 @@ export async function consumeSuggestionHoldIfOpen(
   count: number
 ): Promise<void> {
   const hold = await readSuggestionHold(store, key);
-  if (!hold.consumed) {
-    await markSuggestionHoldConsumed(store, key, headSha, count);
+  if (hold.consumed) return;
+  // A non-positive count would burn the one-hold latch with a release
+  // no settlement path can use (`readSuggestionHold` drops the count,
+  // `decideHoldSettlement` keeps `zero-count`): withhold the write and
+  // let the caller's bounded recovery retry instead of stranding the
+  // outstanding pending hold.
+  if (!Number.isSafeInteger(count) || count <= 0) {
+    throw new Error(`suggestion hold count must be a positive integer, got ${count}`);
   }
+  await markSuggestionHoldConsumed(store, key, headSha, count);
 }
 
 export function suggestionHoldPendingDescription(count: number): string {

@@ -82,8 +82,13 @@ export async function publishPiPersistedReview(
   ): Promise<void> => {
     const latchStore = store?.skipLatches;
     if (!latchStore || !holdOutcome?.suggestionHoldPending) return;
+    // No early return on a non-positive count: while the latch is still
+    // open, `consumeSuggestionHoldIfOpen` throws and the catch below
+    // withholds settlement for bounded recovery instead of reporting
+    // `posted` with a hold no release path can ever settle. An already
+    // consumed latch stays a no-op there, so replays after a correct
+    // consumption are unaffected.
     const count = holdOutcome.suggestionPosted ?? 0;
-    if (count <= 0) return;
     try {
       await consumeSuggestionHoldIfOpen(
         latchStore,

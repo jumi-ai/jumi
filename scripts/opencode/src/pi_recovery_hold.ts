@@ -35,6 +35,8 @@ interface PiRecoveryPendingHold {
   description: string;
   /** True only for the suggestion hold, whose matched status spends the latch. */
   suggestion: boolean;
+  /** Count named by the matched committed description (`N suggestions waiting...`). */
+  count: number;
 }
 
 /**
@@ -56,7 +58,7 @@ function piRecoveryPendingHolds(outcome: PublishedReviewOutcome, markdown?: stri
     markdown ? countMaintainerQuestionFindings(markdown) : 0
   );
   for (let count = 1; count <= maintainerCount; count++) {
-    holds.push({ description: maintainerHoldPendingDescription(count), suggestion: false });
+    holds.push({ description: maintainerHoldPendingDescription(count), suggestion: false, count });
   }
   const suggestions = Math.max(
     outcome.suggestionPosted ?? 0,
@@ -64,7 +66,7 @@ function piRecoveryPendingHolds(outcome: PublishedReviewOutcome, markdown?: stri
     markdown ? countSuggestionFindings(markdown) : 0
   );
   for (let count = 1; count <= suggestions; count++) {
-    holds.push({ description: suggestionHoldPendingDescription(count), suggestion: true });
+    holds.push({ description: suggestionHoldPendingDescription(count), suggestion: true, count });
   }
   return holds;
 }
@@ -138,7 +140,15 @@ export async function restorePiRecoveryPendingHold(opts: {
     postedDescription: restored.hold.description,
     statusDescription: truncatedStatusDescription(restored.hold.description),
   };
-  if (restored.hold.suggestion) rewritten.suggestionHoldPending = true;
-  else delete rewritten.suggestionHoldPending;
+  if (restored.hold.suggestion) {
+    rewritten.suggestionHoldPending = true;
+    // The committed description is the only evidence of the count the
+    // first publication posted: live inputs (the suggestion cap) can
+    // drift by reclaim time, so the fresh derivation's count may be
+    // lower (or zero). Carry the matched count onto the rewritten
+    // outcome so latch consumption and the later release description
+    // use the committed count, not the drifted one.
+    rewritten.suggestionPosted = restored.hold.count;
+  } else delete rewritten.suggestionHoldPending;
   return { outcome: rewritten, status: restored.status };
 }
