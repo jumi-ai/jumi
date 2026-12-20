@@ -68,22 +68,53 @@ export async function dueLeaseCurrent(
 }
 
 async function expireVisibilityLease(deps: PiVisibilityTickOpts): Promise<void> {
+  await expireVisibilityLeaseLogged(
+    deps.store,
+    deps.row,
+    deps.leasedBy,
+    new Date(visibilityNowMs(deps)),
+    deps.logger,
+    `${deps.role} visibility expire failed`
+  );
+}
+
+export type RowRead = { ok: true; row: ReviewJobRecord | undefined } | { ok: false };
+
+/** Read one job row, logging a ledger failure instead of throwing so every
+ * reconcile caller treats unreadable state the same way. */
+export async function readVisibilityRowLogged(
+  store: Pick<ReviewJobStore, "get">,
+  id: number,
+  logger: (message: string) => void,
+  label: string,
+  jobKey: string
+): Promise<RowRead> {
   try {
-    await deps.store.expireLease(deps.row.id, deps.leasedBy, new Date(visibilityNowMs(deps)), null);
+    return { ok: true, row: await store.get(id) };
   } catch (err) {
-    deps.logger(`${deps.role} visibility expire failed ${deps.row.jobKey}: ${errorMessage(err)}`);
+    logger(`${label} ${jobKey}: ${errorMessage(err)}`);
+    return { ok: false };
   }
 }
 
-type RowRead = { ok: true; row: ReviewJobRecord | undefined } | { ok: false };
+/** Fenced lease release whose ledger failure is logged, never thrown. */
+export async function expireVisibilityLeaseLogged(
+  store: Pick<ReviewJobStore, "expireLease">,
+  row: Pick<ReviewJobRecord, "id" | "jobKey">,
+  leasedBy: string,
+  now: Date,
+  logger: (message: string) => void,
+  label: string
+): Promise<void> {
+  try {
+    await store.expireLease(row.id, leasedBy, now);
+  } catch (err) {
+    logger(`${label} ${row.jobKey}: ${errorMessage(err)}`);
+  }
+}
 
 async function readVisibilityRow(deps: PiVisibilityTickOpts, label: string): Promise<RowRead> {
-  try {
-    return { ok: true, row: await deps.store.get(deps.row.id) };
-  } catch (err) {
-    deps.logger(`${deps.role} ${label} ${deps.row.jobKey}: ${errorMessage(err)}`);
-    return { ok: false };
-  }
+  return readVisibilityRowLogged(deps.store, deps.row.id, deps.logger, `${deps.role} ${label}`, deps.row.jobKey);
 }
 
 type VisibilityExhaustedMark = { cancelled: boolean };
@@ -114,22 +145,6 @@ function isOwnSettledSkip(current: ReviewJobRecord, expected: ReviewJobRecord, r
   );
 }
 
-async function readSettlementRow(
-  store: Pick<ReviewJobStore, "get">,
-  id: number,
-  role: "engine" | "worker",
-  logger: (message: string) => void,
-  label: string,
-  jobKey: string
-): Promise<RowRead> {
-  try {
-    return { ok: true, row: await store.get(id) };
-  } catch (err) {
-    logger(`${role} ${label} failed ${jobKey}: ${errorMessage(err)}`);
-    return { ok: false };
-  }
-}
-
 /** Shared terminal settlement for an exhausted visibility wait: save the
  * visibility error, settle the same row as a skipped job, and reconcile every
  * refused, failed or ambiguous write before retrying or leaving the lease. */
@@ -137,7 +152,7 @@ export async function settleVisibilityExhaustedCore(opts: SettleVisibilityExhaus
   const { store, row, leasedBy, role, reason, logger, harnessMode } = opts;
   let saved = false;
 
-  const before = await readSettlementRow(store, row.id, role, logger, "visibility pre-read", row.jobKey);
+  const before = await readVisibilityRowLogged(store, row.id, logger, `${role} visibility pre-read failed`, row.jobKey);
   if (!before.ok) return false;
   if (!before.row) {
     logger(`${role} visibility pre-read found no row ${row.jobKey}`);
@@ -176,7 +191,13 @@ export async function settleVisibilityExhaustedCore(opts: SettleVisibilityExhaus
       saved = true;
     } catch (saveErr) {
       logger(`${role} visibility exhaust failed ${row.jobKey}: ${errorMessage(saveErr)}`);
-      const read = await readSettlementRow(store, row.id, role, logger, "visibility reconcile read", row.jobKey);
+      const read = await readVisibilityRowLogged(
+        store,
+        row.id,
+        logger,
+        `${role} visibility reconcile read failed`,
+        row.jobKey
+      );
       if (!read.ok || !read.row) return false;
       const current = read.row;
       if (current.cancelRequested === true || current.state === "cancelled") return false;
@@ -213,7 +234,13 @@ export async function settleVisibilityExhaustedCore(opts: SettleVisibilityExhaus
     logger(`${role} visibility exhaust failed ${row.jobKey}: ${errorMessage(markErr)}`);
   }
   if (!outcome) {
-    const after = await readSettlementRow(store, row.id, role, logger, "visibility reconcile read", row.jobKey);
+    const after = await readVisibilityRowLogged(
+      store,
+      row.id,
+      logger,
+      `${role} visibility reconcile read failed`,
+      row.jobKey
+    );
     if (after.ok && after.row) {
       const current = after.row;
       if (isOwnSettledSkip(current, row, reason)) {

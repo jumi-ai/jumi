@@ -6,7 +6,11 @@
  * and reconciles every uncertain write without replacing a saved result.
  */
 import { recordJobCompleted } from "./control_metrics.ts";
-import { settleVisibilityExhaustedCore } from "./pi_visibility_tick_core.ts";
+import {
+  expireVisibilityLeaseLogged,
+  readVisibilityRowLogged,
+  settleVisibilityExhaustedCore,
+} from "./pi_visibility_tick_core.ts";
 import type { IssueApi } from "./ports.ts";
 import type { ReviewJobRecord, ReviewJobStore } from "./review_jobs.ts";
 import { rememberSitBestEffort } from "./router_sits.ts";
@@ -36,34 +40,6 @@ async function cancelCleanupBestEffort(opts: {
   }
 }
 
-async function readWorkerRow(
-  store: Pick<ReviewJobStore, "get">,
-  id: number,
-  logger: (message: string) => void,
-  label: string,
-  jobKey: string
-): Promise<{ ok: true; row: ReviewJobRecord | undefined } | { ok: false }> {
-  try {
-    return { ok: true, row: await store.get(id) };
-  } catch (err) {
-    logger(`worker ${label} failed ${jobKey}: ${errorMessage(err)}`);
-    return { ok: false };
-  }
-}
-
-async function expireWorkerVisibilityLease(
-  store: Pick<ReviewJobStore, "expireLease">,
-  row: ReviewJobRecord,
-  leasedBy: string,
-  logger: (message: string) => void
-): Promise<void> {
-  try {
-    await store.expireLease(row.id, leasedBy, new Date());
-  } catch (err) {
-    logger(`worker visibility expire failed ${row.jobKey}: ${errorMessage(err)}`);
-  }
-}
-
 export async function settleWorkerVisibilityCancel(opts: {
   store: ReviewJobStore;
   api: IssueApi;
@@ -82,12 +58,25 @@ export async function settleWorkerVisibilityCancel(opts: {
     settled = true;
   } catch (err) {
     logger(`worker visibility cancel settle failed ${row.jobKey}: ${errorMessage(err)}`);
-    const read = await readWorkerRow(store, row.id, logger, "visibility cancel reread", row.jobKey);
+    const read = await readVisibilityRowLogged(
+      store,
+      row.id,
+      logger,
+      "worker visibility cancel reread failed",
+      row.jobKey
+    );
     if (!read.ok || !read.row) return true;
     const current = read.row;
     if (current.state === "cancelled") settled = true;
     else if (current.state === "leased" && current.leasedBy === leasedBy) {
-      await expireWorkerVisibilityLease(store, current, leasedBy, logger);
+      await expireVisibilityLeaseLogged(
+        store,
+        current,
+        leasedBy,
+        new Date(),
+        logger,
+        "worker visibility expire failed"
+      );
       await abandonWorkerProvenance(store, row.id, "job cancelled");
       return true;
     } else {

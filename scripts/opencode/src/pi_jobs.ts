@@ -43,6 +43,7 @@ import {
   tipTracksAttachments,
   tipTracksEngineScratch,
 } from "./engine_scratch.ts";
+import { isGithubRateLimitWaitMarker } from "./github_rate_limit.ts";
 import { isVisibilityWaitMarker } from "./github_visibility.ts";
 import { decideInfraRetry } from "./infra.ts";
 import { buildPiAttemptStamp, type PiAttemptRole, type PiAttemptStamp } from "./pi_attempt.ts";
@@ -1591,7 +1592,9 @@ export async function runPiWorkerJob(
       opts.forgeKind === "github" &&
         opts.kind === "follow-up" &&
         opts.prNumber !== undefined &&
-        (isVisibilityWaitMarker(opts.prevError) || isPiCreditWaitMarker(opts.prevError))
+        (isVisibilityWaitMarker(opts.prevError) ||
+          isGithubRateLimitWaitMarker(opts.prevError) ||
+          isPiCreditWaitMarker(opts.prevError))
         ? { deferGithubRateLimit: true }
         : undefined
     );

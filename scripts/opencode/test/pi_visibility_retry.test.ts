@@ -10,6 +10,7 @@ import {
   followUpRateLimitAfterVisibilityPreservesUnknownBudget,
   followUpRevalidationMissingWaits,
   followUpRevalidationRequiresPickupAndSameRepo,
+  followUpSecondOwnerLimitKeepsCarriedWait,
   followUpUnknownDefersAndPublicContinuation,
   giteaUnreadableRepoKeepsPrivateFallback,
   githubAbsentVisibilityFieldAdmitsPublic,
@@ -73,6 +74,13 @@ describe("Pi GitHub visibility retry", () => {
     test(`${variant} preflight owner rate limit keeps the follow-up visibility budget`, async () => {
       await followUpOwnerRateLimitPreservesUnknownBudget(new MemoryReviewJobStore(), variant);
     });
+  }
+  for (const variant of ["primary", "secondary"] as const) {
+    for (const carried of ["rate", "unknown"] as const) {
+      test(`${variant} second owner limit keeps the carried ${carried} wait`, async () => {
+        await followUpSecondOwnerLimitKeepsCarriedWait(new MemoryReviewJobStore(), variant, carried);
+      });
+    }
   }
   test("bot-authored PR without a working issue admits through its pickup label", async () => {
     await followUpBotAuthoredWithoutIssueAdmitsViaPickupLabel(new MemoryReviewJobStore());

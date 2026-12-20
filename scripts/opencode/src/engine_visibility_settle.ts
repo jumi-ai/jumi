@@ -6,10 +6,9 @@
  * handover), and records the board sit best-effort.
  */
 import { recordJobCompleted } from "./control_metrics.ts";
-import { settleVisibilityExhaustedCore } from "./pi_visibility_tick_core.ts";
+import { expireVisibilityLeaseLogged, settleVisibilityExhaustedCore } from "./pi_visibility_tick_core.ts";
 import type { ReviewJobRecord, ReviewJobStore } from "./review_jobs.ts";
 import { rememberSitBestEffort } from "./router_sits.ts";
-import { errorMessage } from "./util/error.ts";
 
 type EngineVisibilityStore = Pick<ReviewJobStore, "get" | "saveResult" | "markPublishedWithHandover" | "expireLease">;
 
@@ -48,11 +47,14 @@ export async function settleEngineVisibilityExhausted(opts: {
       logger(`visibility-exhausted ${current.jobKey}: ${reason}`);
     },
     onForeignPersisted: async (current) => {
-      try {
-        await store.expireLease(current.id, leasedBy, new Date());
-      } catch (err) {
-        logger(`engine visibility expire failed ${current.jobKey}: ${errorMessage(err)}`);
-      }
+      await expireVisibilityLeaseLogged(
+        store,
+        current,
+        leasedBy,
+        new Date(),
+        logger,
+        "engine visibility expire failed"
+      );
       return true;
     },
   });
