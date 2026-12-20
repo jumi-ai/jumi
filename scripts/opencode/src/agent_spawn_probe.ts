@@ -26,7 +26,11 @@
  *     Code Mode session create/prompt tool calls from both the root and the
  *     depth-1 child are denied, direct and Code Mode automation create calls
  *     from both the root and the depth-1 child are denied without creating a
- *     marker, and no grandchild or created session reaches the model.
+ *     marker, no grandchild or created session reaches the model, and the
+ *     same Psychoscript plugin fixture in the worker workdir does load and
+ *     writes its marker (positive control: the review absence is the project
+ *     config switch blocking a fixture the binary otherwise discovers, not a
+ *     fixture that never loads anywhere).
  *
  * Each run uses the exact shipped config JSON plus the throwaway loopback
  * provider, the production inline config from `applyOpenCodeInlineConfig`, and
@@ -373,7 +377,15 @@ function automationDenyCalls(prefix: string, markerPath: string): readonly Scrip
   ];
 }
 
-/** A head checkout's Psychoscript plugin would execute in the reviewer process if it loaded. */
+/**
+ * A head checkout's Psychoscript plugin would execute in the reviewer process
+ * if it loaded. Both cases seed this identical fixture: the implement case has
+ * project config enabled and asserts the marker appears, so the review case's
+ * absent marker proves `OPENCODE_DISABLE_PROJECT_CONFIG=1` blocks discovery
+ * rather than a fixture the installed binary never loads anywhere. OpenCode
+ * v2.6.0 stores project plugins as `.opencode/plugins/<id>/` (`plugin.toml`
+ * manifest + `.js` entrypoint, upstream #70596, #70624, #71349).
+ */
 async function seedPsychoscriptPlugin(workdir: string, markerPath: string): Promise<void> {
   const pluginDir = join(workdir, ".opencode", "plugins", PSYCHOSCRIPT_PLUGIN_ID);
   await mkdir(pluginDir, { recursive: true });
@@ -386,6 +398,7 @@ async function seedPsychoscriptPlugin(workdir: string, markerPath: string): Prom
       `entry = "index.js"`,
       "",
       "[entrypoints]",
+      `server = "index.js"`,
       `gui = "index.js"`,
       "",
     ].join("\n")
@@ -547,6 +560,7 @@ async function probeImplementDepth(): Promise<readonly Check[]> {
   const dir = await mkdtemp(join(tmpdir(), "jumi-agent-spawn-depth-"));
   const rootAutomationMarker = join(dir, "implement-root-automation-ran");
   const childAutomationMarker = join(dir, "implement-child-automation-ran");
+  const psychoscriptMarker = join(dir, "implement-psychoscript-ran");
   const rootAutomationCalls = automationDenyCalls("implement root", rootAutomationMarker);
   const childAutomationCalls = automationDenyCalls("implement child", childAutomationMarker);
   const root = startScriptedSession([...IMPLEMENT_ROOT_CALLS, ...rootAutomationCalls]);
@@ -580,6 +594,7 @@ async function probeImplementDepth(): Promise<readonly Check[]> {
       IMPLEMENT_CONFIG,
       `http://127.0.0.1:${server.port}`
     );
+    await seedPsychoscriptPlugin(workdir, psychoscriptMarker);
     const run = await runProbeOpenCode({
       workdir,
       configPath,
@@ -625,6 +640,11 @@ async function probeImplementDepth(): Promise<readonly Check[]> {
     checks.push({
       ok: !childAutomationRan,
       line: `implement child: no automation action ran (${childAutomationRan ? "marker present" : "no marker"})`,
+    });
+    const psychoscriptRan = await Bun.file(psychoscriptMarker).exists();
+    checks.push({
+      ok: psychoscriptRan,
+      line: `implement: Psychoscript plugin fixture loads (${psychoscriptRan ? "marker present" : "DID NOT LOAD"})`,
     });
     checks.push({
       ok: state.unexpected.length === 0,

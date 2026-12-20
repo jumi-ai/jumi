@@ -221,6 +221,10 @@ describe("reviewer image permissions", () => {
     expect(probe).toContain("tools.automation.create");
     expect(probe).toContain("plugin.toml");
     expect(probe).toContain("seedPsychoscriptPlugin");
+    // The review deny needs a positive control: the identical fixture must load
+    // in the implement run, or its absence in review proves nothing about the switch.
+    expect(probe.split("await seedPsychoscriptPlugin(workdir").length - 1).toBe(2);
+    expect(probe).toContain("implement: Psychoscript plugin fixture loads");
     for (const path of [
       ".gitea/scripts/build-reviewer-image.sh",
       ".gitea/scripts/build-worker-image.sh",
