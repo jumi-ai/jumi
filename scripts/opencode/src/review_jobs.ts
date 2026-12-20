@@ -27,6 +27,15 @@ import {
   type QueuedCiWaitPendingRow,
 } from "./ci_wait_row_store.ts";
 import {
+  listTerminalFollowUpsMemory,
+  listTerminalFollowUpsPg,
+  listTerminalImplementsMemory,
+  listTerminalReviewsMemory,
+  memoryFollowUpKickAccess,
+  pgFollowUpKickAccess,
+  queueFailedFollowUpKick,
+} from "./followup_kick.ts";
+import {
   FOLLOW_UP_WAKE_CAUSES_SCHEMA_SQL,
   type FollowUpWakeCauseStore,
   MemoryFollowUpWakeCauseStore,
@@ -639,6 +648,8 @@ export interface ReviewJobStore {
   listTerminalReviews(limit?: number): Promise<ReviewJobRecord[]>;
   /** Terminal implement rows for the operator board blocked kick. No forge calls. Throws when the ledger is down. */
   listTerminalImplements?(limit?: number): Promise<ReviewJobRecord[]>;
+  /** Latest terminal follow-up row per pull for the operator board failed-follow-up kick. No forge calls. Throws when the ledger is down. */
+  listTerminalFollowUps?(limit?: number): Promise<ReviewJobRecord[]>;
   /**
    * Rows where the number is the `prNumber` or the `issueNumber` (issue and
    * pull share one number space), any kind, any state, newest first.
@@ -650,10 +661,14 @@ export interface ReviewJobStore {
   /** Compare-and-swap write on the exact still-queued review row marker; never creates or supersedes rows. */
   applyQueuedCiWaitChange(id: number, expectedMarker: string, change: QueuedCiWaitChange): Promise<boolean>;
   /**
-   * Same-commit requeue for a terminal review row. Bypasses the enqueue
-   * terminal no-op: the terminal row is kept and a new queued row with the
-   * same job key is inserted. An in-flight row for that key is a conflict.
-   * No push, no CI calls, no empty commit. Records the kick call.
+   * Same-commit requeue for a terminal review row, or same-head requeue
+   * for a failed follow-up row whose stalled/killed reason matches the
+   * kick (the failed follow-up spends no further automatic attempts, so
+   * the board kick is its only way back). Bypasses the enqueue terminal
+   * no-op: the terminal row is kept and a new queued row with the same
+   * job key is inserted. An in-flight row for that key (for a follow-up:
+   * any in-flight follow-up for the pull) is a conflict. No push, no CI
+   * calls, no empty commit. Records the kick call.
    */
   requeueKick(input: RequeueKickInput): Promise<RequeueKickOutcome>;
   /**
@@ -3017,45 +3032,15 @@ export class MemoryReviewJobStore implements ReviewJobStore {
   }
 
   listTerminalReviews(limit?: number): Promise<ReviewJobRecord[]> {
-    return this.locked(() => {
-      const latest = new Map<string, ReviewJobRecord>();
-      for (const row of this.rows) {
-        if (rowKind(row) !== REVIEW_KIND) continue;
-        if (row.state !== "failed" && row.state !== "skipped" && row.state !== "succeeded" && row.state !== "cancelled")
-          continue;
-        const key = `${row.owner.toLowerCase()}/${row.repo.toLowerCase()}#${row.prNumber}`;
-        if ((latest.get(key)?.id ?? 0) < row.id) latest.set(key, row);
-      }
-      const sorted = [...latest.values()].sort((a, b) => b.id - a.id);
-      const cap =
-        limit === undefined
-          ? sorted.length
-          : Number.isFinite(limit) && limit > 0
-            ? Math.min(Math.floor(limit), 500)
-            : 200;
-      return sorted.slice(0, cap).map((row) => ({ ...row }));
-    });
+    return this.locked(() => listTerminalReviewsMemory(this.rows, limit));
   }
 
   listTerminalImplements(limit?: number): Promise<ReviewJobRecord[]> {
-    return this.locked(() => {
-      const latest = new Map<string, ReviewJobRecord>();
-      for (const row of this.rows) {
-        if (rowKind(row) !== "implement") continue;
-        if (row.state !== "succeeded" && row.state !== "skipped") continue;
-        const n = typeof row.issueNumber === "number" && row.issueNumber > 0 ? row.issueNumber : row.prNumber;
-        const key = `${row.owner.toLowerCase()}/${row.repo.toLowerCase()}#${n}`;
-        if ((latest.get(key)?.id ?? 0) < row.id) latest.set(key, row);
-      }
-      const sorted = [...latest.values()].sort((a, b) => b.id - a.id);
-      const cap =
-        limit === undefined
-          ? sorted.length
-          : Number.isFinite(limit) && limit > 0
-            ? Math.min(Math.floor(limit), 500)
-            : 200;
-      return sorted.slice(0, cap).map((row) => ({ ...row }));
-    });
+    return this.locked(() => listTerminalImplementsMemory(this.rows, limit));
+  }
+
+  listTerminalFollowUps(limit?: number): Promise<ReviewJobRecord[]> {
+    return this.locked(() => listTerminalFollowUpsMemory(this.rows, limit));
   }
 
   listRowsForNumber(owner: string, repo: string, number: number, limit = 50): Promise<ReviewJobRecord[]> {
@@ -3151,6 +3136,20 @@ export class MemoryReviewJobStore implements ReviewJobStore {
         )
         .sort((a, b) => a.id - b.id);
       const terminal = terminals.length > 0 ? terminals[terminals.length - 1] : undefined;
+      const followUp = await queueFailedFollowUpKick(
+        memoryFollowUpKickAccess({
+          rows: this.rows,
+          now,
+          allocateId: () => this.nextId++,
+          latchGenerationFor: (row) => this.latchGenerationFor(row.owner, row.repo, row.issueNumber),
+          clearSit: (issueNumber) => this.sits.clear(input.owner, input.repo, issueNumber),
+          recordKick: async (terminalId, newJobId, result) => record(terminalId, newJobId, result),
+          input,
+        }),
+        input,
+        terminal !== undefined
+      );
+      if (followUp) return followUp;
       if (!terminal) {
         const entry = record(null, null, "not-found");
         return {
@@ -6367,6 +6366,10 @@ export class PgReviewJobStore implements ReviewJobStore {
     return rows.map(mapRow);
   }
 
+  async listTerminalFollowUps(limit?: number): Promise<ReviewJobRecord[]> {
+    return listTerminalFollowUpsPg(this.sql, limit, mapRow);
+  }
+
   async listRowsForNumber(owner: string, repo: string, number: number, limit = 50): Promise<ReviewJobRecord[]> {
     const cap = Number.isFinite(limit) && limit > 0 ? Math.min(Math.floor(limit), 50) : 50;
     const rows = asRows<ReviewJobRow>(
@@ -7278,6 +7281,19 @@ export class PgReviewJobStore implements ReviewJobStore {
           )
         );
         const terminal = terminals[0] ? mapRow(terminals[0]) : undefined;
+        const followUp = await queueFailedFollowUpKick(
+          pgFollowUpKickAccess({
+            tx,
+            mapRow,
+            clearSitTx: (issueNumber) => this.clearSitTx(tx, input.owner, input.repo, issueNumber),
+            insertKickLog: async (terminalId, newJobId, result) =>
+              this.insertKickLog(tx, input, result, terminalId, newJobId),
+            input,
+          }),
+          input,
+          terminal !== undefined
+        );
+        if (followUp) return followUp;
         if (!terminal) {
           const logged = await this.insertKickLog(tx, input, "not-found", null, null);
           return {
