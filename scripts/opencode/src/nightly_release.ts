@@ -570,7 +570,7 @@ export function normalizeEvalRecords(
   return [...workerRecordsToGate(workerRows), ...reviewRecordsToGate(reviewRows)];
 }
 
-/** Which workflow files reference the `release` environment (nightly + manual only). */
+/** Which workflow files reference the `release` environment (nightly only). */
 export function workflowsReferencingReleaseEnv(files: Record<string, string>): string[] {
   const names: string[] = [];
   for (const [name, text] of Object.entries(files)) {
