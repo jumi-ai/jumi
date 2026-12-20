@@ -2,9 +2,10 @@ import { describe, expect, test } from "bun:test";
 import { JUMI_REVIEW_CONTEXT } from "../src/ci.ts";
 import type { IssueApi } from "../src/ports.ts";
 import { MarkPublishedRefusedError, MemoryReviewJobStore } from "../src/review_jobs.ts";
+import { processWorkerTick } from "../src/worker.ts";
 import { createOwnedWorkerCancelSettler } from "../src/worker_cancel_settle.ts";
 import { makeIssueApi } from "./fakes/forge.ts";
-import { makeIssueJob } from "./fixtures.ts";
+import { makeIssueJob, makeWorkerConfig } from "./fixtures.ts";
 import { withTempDirs } from "./harness/temp.ts";
 
 function cancelledWorkerApi() {
@@ -313,6 +314,120 @@ describe("owned worker cancel settler proof", () => {
       expect(await settler.settle()).toBe(true);
       expect(stoppedComments(api)).toBe(1);
       expect((await store.provenance.getIntent(row.id))?.status).toBe("abandoned");
+    });
+  });
+});
+
+async function runObservedCancelTick(
+  store: MemoryReviewJobStore,
+  home: string,
+  api: ReturnType<typeof cancelledWorkerApi>
+): Promise<"idle" | "processed"> {
+  return await processWorkerTick(store, makeWorkerConfig({ home }), api, "worker-1", {
+    implement: async () => {
+      await store.cancelQueuedForIssue("kirmanak", "demo", 12);
+      return { status: "cancelled" };
+    },
+  });
+}
+
+async function letAnotherOwnerSettleCancel(store: MemoryReviewJobStore): Promise<void> {
+  await store.expireLease(store.rows[0]!.id, "worker-1", new Date());
+  await store.reclaimExpired(10, new Date(Date.now() + 1_000), 1_000, ["implement"] as never);
+}
+
+describe("normal worker tick cancel proof", () => {
+  test("proven markCancelled refusal after another owner settled runs no cleanup", async () => {
+    await withTempDirs(["jumi-cancel-tick-"], async (home) => {
+      const store = new MemoryReviewJobStore();
+      await store.enqueueIssue(makeIssueJob());
+      const rowId = store.rows[0]!.id;
+      const realMarkCancelled = store.markCancelled.bind(store);
+      let markCalls = 0;
+      store.markCancelled = async (id, leasedBy) => {
+        markCalls++;
+        await letAnotherOwnerSettleCancel(store);
+        return realMarkCancelled(id, leasedBy);
+      };
+      const api = cancelledWorkerApi();
+
+      expect(await runObservedCancelTick(store, home!, api)).toBe("processed");
+      expect(markCalls).toBe(1);
+      expect((await store.get(rowId))?.state).toBe("cancelled");
+      expect(stoppedComments(api)).toBe(0);
+      expect(api.callsTo("createIssueComment")).toHaveLength(0);
+    });
+  });
+
+  test("ledger ack refusal after another owner settled runs no cleanup", async () => {
+    await withTempDirs(["jumi-cancel-tick-"], async (home) => {
+      const store = new MemoryReviewJobStore();
+      await store.enqueueIssue(makeIssueJob());
+      const rowId = store.rows[0]!.id;
+      let markCalls = 0;
+      store.markCancelled = async (): Promise<void> => {
+        markCalls++;
+        await letAnotherOwnerSettleCancel(store);
+        return false as unknown as void;
+      };
+      const api = cancelledWorkerApi();
+
+      expect(await runObservedCancelTick(store, home!, api)).toBe("processed");
+      expect(markCalls).toBe(1);
+      expect((await store.get(rowId))?.state).toBe("cancelled");
+      expect(stoppedComments(api)).toBe(0);
+      expect(api.callsTo("createIssueComment")).toHaveLength(0);
+    });
+  });
+
+  test("unknown cancel write reread as cancelled for different work runs no cleanup", async () => {
+    await withTempDirs(["jumi-cancel-tick-"], async (home) => {
+      const store = new MemoryReviewJobStore();
+      await store.enqueueIssue(makeIssueJob());
+      const rowId = store.rows[0]!.id;
+      let markCalls = 0;
+      store.markCancelled = async () => {
+        markCalls++;
+        const row = store.rows.find((item) => item.id === rowId)!;
+        row.state = "cancelled";
+        row.leasedBy = null;
+        row.leasedUntil = null;
+        row.cancelRequested = false;
+        row.prNumber = 999;
+        throw new Error("cancel acknowledgement lost");
+      };
+      const api = cancelledWorkerApi();
+
+      expect(await runObservedCancelTick(store, home!, api)).toBe("processed");
+      expect(markCalls).toBe(1);
+      expect((await store.get(rowId))?.state).toBe("cancelled");
+      expect(stoppedComments(api)).toBe(0);
+      expect(api.callsTo("createIssueComment")).toHaveLength(0);
+    });
+  });
+
+  test("unknown cancel write reread as same-work cancelled runs cleanup once from the fresh row", async () => {
+    await withTempDirs(["jumi-cancel-tick-"], async (home) => {
+      const store = new MemoryReviewJobStore();
+      await store.enqueueIssue(makeIssueJob());
+      const rowId = store.rows[0]!.id;
+      let markCalls = 0;
+      store.markCancelled = async () => {
+        markCalls++;
+        const row = store.rows.find((item) => item.id === rowId)!;
+        row.state = "cancelled";
+        row.leasedBy = null;
+        row.leasedUntil = null;
+        row.cancelRequested = false;
+        row.error = "settled by this lost ack";
+        throw new Error("cancel acknowledgement lost");
+      };
+      const api = cancelledWorkerApi();
+
+      expect(await runObservedCancelTick(store, home!, api)).toBe("processed");
+      expect(markCalls).toBe(1);
+      expect((await store.get(rowId))?.state).toBe("cancelled");
+      expect(stoppedComments(api)).toBe(1);
     });
   });
 });

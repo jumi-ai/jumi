@@ -62,7 +62,9 @@ import {
 } from "./repo_settings.ts";
 import {
   HEARTBEAT_MS,
+  isMarkCancelledRefusedError,
   issueJobFromRecord,
+  type ReviewJobRecord,
   type ReviewJobStore,
   WORKER_JOB_KINDS,
   workerJobKey,
@@ -80,7 +82,7 @@ import { describeTriedRunnersSuffix } from "./sticky_failure.ts";
 import type { HoldStatusPort } from "./suggestion_hold.ts";
 import type { IssueJob } from "./types.ts";
 import { errorMessage } from "./util/error.ts";
-import { createOwnedWorkerCancelSettler, type OwnedWorkerCancelSettler } from "./worker_cancel_settle.ts";
+import { createOwnedWorkerCancelSettler, type OwnedWorkerCancelSettler, sameWork } from "./worker_cancel_settle.ts";
 import type { WorkerConfig } from "./worker_config.ts";
 import { createDispatchFence } from "./worker_dispatch_fence.ts";
 import { publishWorkerFailureRow } from "./worker_failure_publish.ts";
@@ -1000,16 +1002,28 @@ export async function processWorkerTick(
     // settle is durably confirmed; an unsettled write runs no cleanup and
     // leaves the lease to ordinary recovery.
     abortAndKill();
-    let settled = false;
+    if (!row) return true;
+    let cleanupRow: ReviewJobRecord | undefined;
     try {
       const ack = (await store.markCancelled(rowId, leasedBy)) as unknown;
-      if (ack === false) throw new Error("refused by ledger");
-      settled = true;
+      if (ack === false) {
+        // Proven fence refusal: this worker committed nothing, so a later
+        // cancelled reread belongs to another actor and gets no cleanup.
+        logger(`cancel settle refused ${jobKey}: refused by ledger`);
+        return true;
+      }
+      cleanupRow = { ...row, owner, repo, issueNumber };
     } catch (err) {
+      if (isMarkCancelledRefusedError(err)) {
+        // Proven fence refusal: this worker committed nothing, so a later
+        // cancelled reread belongs to another actor and gets no cleanup.
+        logger(`cancel settle refused ${jobKey}: ${errorMessage(err)}`);
+        return true;
+      }
       logger(`cancel settle failed ${jobKey}: ${errorMessage(err)}`);
       try {
         const fresh = await store.get(rowId);
-        if (fresh?.state === "cancelled") settled = true;
+        if (fresh?.state === "cancelled" && sameWork(fresh, row)) cleanupRow = fresh;
         else {
           if (fresh?.state === "leased" && fresh.leasedBy === leasedBy) {
             try {
@@ -1025,9 +1039,8 @@ export async function processWorkerTick(
         return true;
       }
     }
-    if (!settled) return true;
-    if (!row) return true;
-    await finishCancelledWorkerCleanup({ api, store, config, row: { ...row, owner, repo, issueNumber }, logger });
+    if (!cleanupRow) return true;
+    await finishCancelledWorkerCleanup({ api, store, config, row: cleanupRow, logger });
     return true;
   }
 
