@@ -1,3 +1,4 @@
+import { isNotFoundError } from "./forge_errors.ts";
 import { isGithubRateLimitError, isGithubRateLimitWaitError } from "./github_rate_limit.ts";
 import type { CollaboratorPermission } from "./ports.ts";
 import { errorMessage } from "./util/error.ts";
@@ -238,9 +239,8 @@ export async function canPush(
 }
 
 /**
- * Throwing twin of `canPush`: a successful read answers conclusively
- * (readable `read`/`none` is `false`), while a missing method or thrown
- * lookup rethrows instead of reading as `false`. Blank login stays `false`.
+ * Throwing twin of `canPush`: readable `read`/`none` and a 404 (no collaborator record) answer `false`; a missing
+ * method or any other thrown lookup (5xx/403/rate-limit/network) rethrows. Blank login stays `false`.
  */
 async function canPushStrict(
   api: Partial<PermissionApi> | undefined,
@@ -251,7 +251,12 @@ async function canPushStrict(
   if (typeof login !== "string" || !login.trim()) return false;
   if (!api || typeof api.getCollaboratorPermission !== "function")
     throw new Error("collaborator permission API unavailable");
-  return hasWriteAccessFromPermission(await api.getCollaboratorPermission(owner, repo, login.trim()));
+  try {
+    return hasWriteAccessFromPermission(await api.getCollaboratorPermission(owner, repo, login.trim()));
+  } catch (err) {
+    if (isNotFoundError(err)) return false;
+    throw err;
+  }
 }
 
 /** Whole-login match against a configured list: case-insensitive, surrounding space ignored. */
@@ -308,10 +313,9 @@ export async function senderCanSteer(
 }
 
 /**
- * Throwing twin of `senderCanSteer` (jumi#1443): configured trust-list
- * answers stay conclusive with no lookup; only an unconfigured policy
- * (`undefined`/blank-only) runs the collaborator check, and there a
- * missing method or thrown read rethrows instead of a conclusive denial.
+ * Throwing twin of `senderCanSteer` (jumi#1443): configured trust-list answers stay conclusive with no lookup; only an
+ * unconfigured policy (`undefined`/blank-only) runs the collaborator check, and there a missing method or thrown read
+ * rethrows instead of a conclusive denial — except a 404, a conclusive no-collaborator-record denial.
  */
 export async function senderCanSteerStrict(
   api: Partial<PermissionApi> | undefined,

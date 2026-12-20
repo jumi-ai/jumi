@@ -797,8 +797,9 @@ describe("Pi review policy recovery (jumi#1382)", () => {
     // deployment list) label admission falls back to the collaborator
     // lookup, and `canPush` swallows its failures into `false`. Strict
     // recovery must throw on a thrown or missing lookup instead of
-    // predicting no hold; a successful read decides conclusively and a
-    // configured trust-list denial needs no lookup at all.
+    // predicting no hold; a successful read (or a 404 no-record answer)
+    // decides conclusively and a configured trust-list denial needs no
+    // lookup at all.
     const timeline = async () =>
       [{ event: "labeled", label: { name: "automerge" }, actor: { login: "carol" } }] as never;
     const resolve = (
@@ -850,6 +851,20 @@ describe("Pi review policy recovery (jumi#1382)", () => {
       holdForcedByLabel: true,
     });
     await expect(resolve(readable("read"), undefined, true)).resolves.toMatchObject({
+      holdOptedIn: false,
+      holdForcedByLabel: false,
+    });
+    // A 404 collaborator answer is the conclusive no-collaborator-record
+    // denial (Apps/deleted accounts), like readable `read` above — not
+    // unreadable. Strict resolution decides no label-forced hold instead
+    // of withholding on every reclaim.
+    const notFound = {
+      listIssueTimeline: timeline,
+      getCollaboratorPermission: async () => {
+        throw new Error("GitHub API GET /repos/o/r/collaborators/carol/permission → 404: Not Found");
+      },
+    };
+    await expect(resolve(notFound, undefined, true)).resolves.toMatchObject({
       holdOptedIn: false,
       holdForcedByLabel: false,
     });

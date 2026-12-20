@@ -189,9 +189,10 @@ export async function findLabelAdder(
  * an unreadable history or an untrusted labeller never schedules. When the
  * effective trust list requires the collaborator lookup, an unreadable
  * lookup (missing method or a thrown read) is `unreadable`, never a
- * conclusive denial — only a successful read with no write access (or a
- * configured trust-list answer, which needs no lookup) decides `admitted`
- * conclusively. Shared by the schedule/restore paths and the
+ * conclusive denial — only a successful read with no write access, a
+ * 404 no-collaborator-record answer, or a configured trust-list answer
+ * (which needs no lookup) decides `admitted` conclusively. Shared by
+ * the schedule/restore paths and the
  * settings-preserve gate so the trust check lives in one place.
  */
 export async function isAutomergeLabelAdmitted(opts: {
@@ -244,7 +245,8 @@ export async function isAutomergeLabelAdmitted(opts: {
     // collaborator failure into `false`, which would read as a conclusive
     // "labeller not admitted" and let strict hold resolution derive plain
     // success where a label-forced hold may apply (jumi#1443). The strict
-    // twin rethrows on a missing method or a failed read so the catch
+    // twin rethrows on a missing method or a failed read (except a 404,
+    // which conclusively reports no collaborator record) so the catch
     // below marks the verdict unreadable; admitted stays fail-closed
     // (`false`) for every non-strict caller.
     const admitted = await senderCanSteerStrict(api, opts.owner, opts.repo, adder, opts.trustedSenderLogins);

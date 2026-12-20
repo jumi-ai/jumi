@@ -320,6 +320,28 @@ describe("senderCanSteerStrict", () => {
     );
   });
 
+  test("a 404 collaborator answer is a conclusive no-write denial, not unreadable", async () => {
+    // A forge 404 on the collaborator endpoint is the conclusive "no
+    // collaborator record" answer `canPush` documents (Apps and deleted
+    // accounts get this), the same as a readable `none`/`read`. It must
+    // not rethrow as unreadable, or strict hold resolution would withhold
+    // forever for a labeller the forge will always 404 on. Real failures
+    // (503 above, 403) still rethrow.
+    const notFound = {
+      getCollaboratorPermission: async () => {
+        throw new Error("GitHub API GET /repos/o/r/collaborators/alice/permission → 404: Not Found");
+      },
+    };
+    expect(await senderCanSteerStrict(notFound, "o", "r", "alice")).toBe(false);
+    expect(await senderCanSteerStrict(notFound, "o", "r", "alice", [" ", ""])).toBe(false);
+    const forbidden = {
+      getCollaboratorPermission: async () => {
+        throw new Error("GitHub API GET /repos/o/r/collaborators/alice/permission → 403: Forbidden");
+      },
+    };
+    await expect(senderCanSteerStrict(forbidden, "o", "r", "alice")).rejects.toThrow("403");
+  });
+
   test("a successful read decides conclusively, including a definite no-write answer", async () => {
     const as = (permission: string) => ({ getCollaboratorPermission: async () => ({ permission }) });
     expect(await senderCanSteerStrict(as("write"), "o", "r", "alice")).toBe(true);
