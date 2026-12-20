@@ -308,8 +308,11 @@ describePg("GitHub Pi round-cap settlement and kick against real postgres (#1420
     );
     expect(sitRows.map((entry) => String(entry.reason))).toEqual(["no-changes"]);
 
-    // A mixed-case `implement-latch` sit settles by updating that row, not
-    // by inserting a second folded duplicate beside it.
+    // A mixed-case `implement-latch` sit settles by canonicalizing that
+    // row to the settlement's casing, not by inserting a second folded
+    // duplicate beside it (memory/PG parity: `remember` overwrites the
+    // row with the settlement casing, and exact-case latch/kick reads key
+    // on it).
     await sql.unsafe(
       `TRUNCATE review_jobs, issue_skip_latches, router_sits, review_handover_pending RESTART IDENTITY CASCADE`
     );
@@ -329,11 +332,49 @@ describePg("GitHub Pi round-cap settlement and kick against real postgres (#1420
       expectedRound: 3,
     });
     expect(settled).toBe("settled");
-    expect(await store.sits.get(OWNER, REPO, ISSUE)).toMatchObject({ reason: "implement-latch" });
-    const latchRows = asRows<{ reason: unknown }>(
-      await sql.unsafe(`SELECT reason FROM router_sits WHERE number = $1`, [ISSUE])
+    const sit = await store.sits.get(OWNER, REPO, ISSUE);
+    expect(sit).toMatchObject({ owner: OWNER, repo: REPO, reason: "implement-latch" });
+    const latchRows = asRows<{ owner: unknown; repo: unknown; reason: unknown }>(
+      await sql.unsafe(`SELECT owner, repo, reason FROM router_sits WHERE number = $1`, [ISSUE])
     );
-    expect(latchRows.map((entry) => String(entry.reason))).toEqual(["implement-latch"]);
+    expect(latchRows.map((entry) => `${String(entry.owner)}/${String(entry.repo)}:${String(entry.reason)}`)).toEqual([
+      `${OWNER}/${REPO}:implement-latch`,
+    ]);
+    // The board latch read and the stuck kick both key by the sit's casing:
+    // with the row canonicalized they find the round-cap latch, where a
+    // lingering mixed-case row stranded the reset as `not-kickable`.
+    if (!sit) throw new Error("settled sit missing");
+    expect(await store.readIssueSkipLatch(sit.owner, sit.repo, ISSUE)).toEqual({
+      generation: 0,
+      skipReason: TOO_MANY_FOLLOWUP_ROUNDS,
+    });
+    const kick = await store.stuckKick({
+      owner: sit.owner,
+      repo: sit.repo,
+      issueNumber: ISSUE,
+      kick: "stuck",
+      actor: "operator",
+      idempotencyKey: "pg-case-kick-1",
+      delivery: "pg-case-kick-1",
+      closerPrNumber: PR,
+      headSha: HEAD,
+      syntheticPayload: {
+        issueNumber: ISSUE,
+        title: "Fix the crash",
+        body: "body",
+        htmlUrl: "",
+        issueUpdatedAt: "",
+        defaultBranch: "main",
+        cloneUrl: "",
+        action: "review-failure",
+        trigger: { event: "review-failure", sender: "jumi" },
+      },
+      terminalReviewJobId: row2.id,
+      expectedGeneration: 0,
+      expectedSkipReason: TOO_MANY_FOLLOWUP_ROUNDS,
+    });
+    expect(kick.status).toBe("ok");
+    if (kick.status === "ok") expect(kick.job.kind).toBe("follow-up");
   });
 
   test("synthetic kick without a terminal worker resets in one transaction and dedupes by key", async () => {

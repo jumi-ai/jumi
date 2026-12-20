@@ -298,11 +298,12 @@ export async function pgSettleRoundCapHandover(
       await clearPending();
       return "stale";
     }
-    // Folded upsert like `pgRememberSitRow`: update the matching row only
-    // when every folded row is already `implement-latch`, otherwise insert.
-    // A stronger folded sit appearing after the read rolls the whole
-    // settlement back so no partial stop is exposed; the caller keeps the
-    // pending obligation and the next drain retires it as stale.
+    // Folded sit write: every folded row must already be `implement-latch`
+    // (checked under `FOR UPDATE` below); the folded rows are then replaced
+    // by one exact-cased upsert. A stronger folded sit appearing after the
+    // read rolls the whole settlement back so no partial stop is exposed;
+    // the caller keeps the pending obligation and the next drain retires
+    // it as stale.
     const lockedSitRows = asRows<{ reason: unknown }>(
       await tx.unsafe(
         `SELECT reason FROM router_sits WHERE LOWER(owner) = LOWER($1) AND LOWER(repo) = LOWER($2) AND number = $3 FOR UPDATE`,
@@ -313,26 +314,30 @@ export async function pgSettleRoundCapHandover(
       throw new Error("round-cap sit settlement raced a stronger wait");
     }
     if (lockedSitRows.length > 0) {
+      // Canonicalize the folded row(s) to the settlement's casing, like
+      // memory's `remember` overwriting its row: board latch reads and the
+      // stuck kick key both tables by exact case, so leaving a mixed-case
+      // `Acme/Demo` row in place would strand the latch. Deleting every
+      // folded `implement-latch` row also collapses folded duplicates.
       await tx.unsafe(
-        `UPDATE router_sits SET reason = 'implement-latch', decided_at = NOW(), updated_at = NOW()
+        `DELETE FROM router_sits
          WHERE LOWER(owner) = LOWER($1) AND LOWER(repo) = LOWER($2) AND number = $3 AND reason = 'implement-latch'`,
         [input.owner, input.repo, input.issueNumber]
       );
-    } else {
-      const sitUpsert = asRows<{ reason: unknown }>(
-        await tx.unsafe(
-          `INSERT INTO router_sits (owner, repo, number, reason, decided_at, updated_at)
-           VALUES ($1, $2, $3, 'implement-latch', NOW(), NOW())
-           ON CONFLICT (owner, repo, number)
-           DO UPDATE SET reason = EXCLUDED.reason, decided_at = EXCLUDED.decided_at, updated_at = NOW()
-           WHERE router_sits.reason = 'implement-latch'
-           RETURNING reason`,
-          [input.owner, input.repo, input.issueNumber]
-        )
-      );
-      if (!sitUpsert[0]) {
-        throw new Error("round-cap sit settlement raced a stronger wait");
-      }
+    }
+    const sitUpsert = asRows<{ reason: unknown }>(
+      await tx.unsafe(
+        `INSERT INTO router_sits (owner, repo, number, reason, decided_at, updated_at)
+         VALUES ($1, $2, $3, 'implement-latch', NOW(), NOW())
+         ON CONFLICT (owner, repo, number)
+         DO UPDATE SET reason = EXCLUDED.reason, decided_at = EXCLUDED.decided_at, updated_at = NOW()
+         WHERE router_sits.reason = 'implement-latch'
+         RETURNING reason`,
+        [input.owner, input.repo, input.issueNumber]
+      )
+    );
+    if (!sitUpsert[0]) {
+      throw new Error("round-cap sit settlement raced a stronger wait");
     }
     await clearPending();
     return "settled";
