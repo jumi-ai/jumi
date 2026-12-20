@@ -80,10 +80,15 @@ import { describeTriedRunnersSuffix } from "./sticky_failure.ts";
 import type { HoldStatusPort } from "./suggestion_hold.ts";
 import type { IssueJob } from "./types.ts";
 import { errorMessage } from "./util/error.ts";
+import { createOwnedWorkerCancelSettler, type OwnedWorkerCancelSettler } from "./worker_cancel_settle.ts";
 import type { WorkerConfig } from "./worker_config.ts";
 import { createDispatchFence } from "./worker_dispatch_fence.ts";
 import { publishWorkerFailureRow } from "./worker_failure_publish.ts";
-import { runWorkerCancelCleanup, settleWorkerGenericFailure, settleWorkerInfraFailure } from "./worker_infra_settle.ts";
+import {
+  finishCancelledWorkerCleanup,
+  settleWorkerGenericFailure,
+  settleWorkerInfraFailure,
+} from "./worker_infra_settle.ts";
 import { decodeWorkerJobIntent, settleInvalidWorkerJobIntent } from "./worker_intent.ts";
 import {
   fencedSkipLatchesForWorkerJob,
@@ -96,7 +101,7 @@ import {
   settleWorkerProvenanceForResult,
 } from "./worker_provenance.ts";
 import { settleWorkerGithubRateLimit } from "./worker_rate_limit.ts";
-import { settleWorkerVisibilityCancel, settleWorkerVisibilityExhausted } from "./worker_visibility_settle.ts";
+import { settleWorkerVisibilityExhausted } from "./worker_visibility_settle.ts";
 import { gitAuthResolverFor } from "./workspace.ts";
 
 export { issueJobKey };
@@ -777,6 +782,17 @@ export async function processWorkerTick(
   // and the dispatch catch below, so a visibility-deferred row keeps its
   // wait marker and budgets when the owner read is rate-limited before
   // dispatch instead of restarting an ordinary rate-limit wait.
+  // One settler per tick: it remembers whether this tick attempted a
+  // fenced terminal write, which is the only proof that authorizes the
+  // issue-keyed cancel cleanup (jumi#1441).
+  const cancelSettler: OwnedWorkerCancelSettler = createOwnedWorkerCancelSettler({
+    store,
+    api,
+    config,
+    row,
+    leasedBy,
+    logger,
+  });
   const handleWorkerVisibilityTickError = (err: unknown): Promise<boolean> =>
     handlePiVisibilityTickError(
       {
@@ -786,9 +802,23 @@ export async function processWorkerTick(
         nowMs: () => extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now(),
         role: "worker",
         logger,
-        onCancel: () => settleWorkerVisibilityCancel({ store, api, config, row, leasedBy, logger, abortAndKill }),
+        // The preflight owner-list catch reaches this before the tick's
+        // heartbeat/abort/`settleObservedCancel` state exists, so the tick
+        // settles through the reread-fenced settler instead: only a proven
+        // owned settlement runs the worker cleanup (jumi#1441).
+        onCancel: () => cancelSettler.settle(),
         onRecovery: () => rependWorkerProvenance(store, row.id),
-        onExhausted: (reason) => settleWorkerVisibilityExhausted({ store, api, config, row, leasedBy, reason, logger }),
+        onExhausted: (reason) =>
+          settleWorkerVisibilityExhausted({
+            store,
+            api,
+            config,
+            row,
+            leasedBy,
+            reason,
+            logger,
+            cancelSettler,
+          }),
       },
       err
     );
@@ -997,12 +1027,7 @@ export async function processWorkerTick(
     }
     if (!settled) return true;
     if (!row) return true;
-    try {
-      await runWorkerCancelCleanup({ api, store, config, row: { ...row, owner, repo, issueNumber }, logger });
-    } catch (cleanupErr) {
-      logger(`cancel cleanup failed ${jobKey}: ${errorMessage(cleanupErr)}`);
-    }
-    logger(`${jobKey} cancelled`);
+    await finishCancelledWorkerCleanup({ api, store, config, row: { ...row, owner, repo, issueNumber }, logger });
     return true;
   }
 
@@ -1505,7 +1530,7 @@ export async function processWorkerTick(
       });
     }
     if (published.cancelled) {
-      await runWorkerCancelCleanup({ api, store, config, row, logger });
+      await finishCancelledWorkerCleanup({ api, store, config, row, logger });
       if (
         (job as { strictRefresh?: boolean; mergeOnly?: boolean }).strictRefresh === true &&
         (job as { mergeOnly?: boolean }).mergeOnly === true &&
@@ -1544,7 +1569,6 @@ export async function processWorkerTick(
           // Best-effort.
         }
       }
-      logger(`${issueJobKey(job)} cancelled`);
       return "processed";
     }
     recordJobCompleted(row.kind, state);

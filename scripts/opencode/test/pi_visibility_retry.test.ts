@@ -7,6 +7,20 @@ import {
   followUpDuplicateWakePreservesGeneration,
   followUpInternalKeepsPrivatePolicy,
   followUpOwnerRateLimitPreservesUnknownBudget,
+  followUpPreflightCancelHoldVariants,
+  followUpPreflightCancelLostAckRereadFailureRunsCleanupOnce,
+  followUpPreflightCancelLostAckRunsCleanupOnce,
+  followUpPreflightCancelNoticeFailureStillCleansUp,
+  followUpPreflightCancelReadFailureLeavesRecovery,
+  followUpPreflightCancelRefusedAfterOtherWorkerSettlement,
+  followUpPreflightCancelRefusedLeavesRecovery,
+  followUpPreflightCancelRunsWorkerCleanup,
+  followUpPreflightCancelWinsOverExhaustion,
+  followUpPreflightExhaustMarkPublishedLostAckRunsCleanupOnce,
+  followUpPreflightExhaustMarkPublishedRefusedAfterOtherWorkerSettlement,
+  followUpPreflightLeaseLossStopsWithoutCleanup,
+  followUpPreflightOtherWorkerCancelOnExhaustionStopsWithoutCleanup,
+  followUpPreflightOtherWorkerCancelStopsWithoutCleanup,
   followUpRateLimitAfterVisibilityPreservesUnknownBudget,
   followUpRevalidationMissingWaits,
   followUpRevalidationRequiresPickupAndSameRepo,
@@ -145,4 +159,59 @@ describe("Pi GitHub visibility retry", () => {
   test("cancelled markPublished during visibility exhaustion runs worker cleanup", async () => {
     await visibilityExhaustCancelRunsWorkerCleanup(new MemoryReviewJobStore());
   });
+  for (const variant of ["primary", "secondary"] as const) {
+    test(`${variant} preflight limit cancel on a due follow-up runs worker cleanup`, async () => {
+      await followUpPreflightCancelRunsWorkerCleanup(new MemoryReviewJobStore(), variant);
+    });
+  }
+  test("preflight limit cancel wins over visibility exhaustion", async () => {
+    await followUpPreflightCancelWinsOverExhaustion(new MemoryReviewJobStore());
+  });
+  test("lost-ack cancel write on the preflight path runs cleanup once", async () => {
+    await followUpPreflightCancelLostAckRunsCleanupOnce(new MemoryReviewJobStore());
+  });
+  test("lost-ack cancel write with a failed settler reread runs cleanup once", async () => {
+    await followUpPreflightCancelLostAckRereadFailureRunsCleanupOnce(new MemoryReviewJobStore());
+  });
+  test("lost-ack exhaustion markPublished runs cleanup once", async () => {
+    await followUpPreflightExhaustMarkPublishedLostAckRunsCleanupOnce(new MemoryReviewJobStore());
+  });
+  test("other worker's preflight cancel settlement gets no cleanup from the stale worker", async () => {
+    await followUpPreflightOtherWorkerCancelStopsWithoutCleanup(new MemoryReviewJobStore());
+  });
+  test("other worker's exhaustion cancel settlement gets no cleanup from the stale worker", async () => {
+    await followUpPreflightOtherWorkerCancelOnExhaustionStopsWithoutCleanup(new MemoryReviewJobStore());
+  });
+  test("refused cancel write on the preflight path leaves recovery without cleanup", async () => {
+    await followUpPreflightCancelRefusedLeavesRecovery(new MemoryReviewJobStore());
+  });
+  test("refused cancel write after another actor's settlement runs no cleanup", async () => {
+    await followUpPreflightCancelRefusedAfterOtherWorkerSettlement(new MemoryReviewJobStore());
+  });
+  test("refused exhaustion publish after another actor's settlement runs no cleanup", async () => {
+    await followUpPreflightExhaustMarkPublishedRefusedAfterOtherWorkerSettlement(new MemoryReviewJobStore());
+  });
+  test("lease loss during the preflight limit stops without cleanup", async () => {
+    await followUpPreflightLeaseLossStopsWithoutCleanup(new MemoryReviewJobStore());
+  });
+  test("failed ownership read on the preflight cancel leaves recovery without cleanup", async () => {
+    await followUpPreflightCancelReadFailureLeavesRecovery(new MemoryReviewJobStore());
+  });
+  test("missing ownership read on the preflight cancel leaves recovery without cleanup", async () => {
+    await followUpPreflightCancelReadFailureLeavesRecovery(new MemoryReviewJobStore(), "missing");
+  });
+  test("stopped notice failure on the preflight cancel still cleans up independently", async () => {
+    await followUpPreflightCancelNoticeFailureStillCleansUp(new MemoryReviewJobStore());
+  });
+  for (const variant of [
+    "pending-suggestion",
+    "already-resolved",
+    "maintainer",
+    "superseded",
+    "status-throw",
+  ] as const) {
+    test(`preflight cancel hold variant ${variant}`, async () => {
+      await followUpPreflightCancelHoldVariants(new MemoryReviewJobStore(), variant);
+    });
+  }
 });

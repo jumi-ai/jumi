@@ -5,6 +5,14 @@ import {
   ambiguousSettlementRecoversWithoutOverwrite,
   failedDeferralRecoversThroughLease,
   followUpDuplicateWakePreservesGeneration,
+  followUpPreflightCancelLostAckRereadFailureRunsCleanupOnce,
+  followUpPreflightCancelLostAckRunsCleanupOnce,
+  followUpPreflightCancelRefusedAfterOtherWorkerSettlement,
+  followUpPreflightCancelRunsWorkerCleanup,
+  followUpPreflightCancelWinsOverExhaustion,
+  followUpPreflightExhaustMarkPublishedLostAckRunsCleanupOnce,
+  followUpPreflightExhaustMarkPublishedRefusedAfterOtherWorkerSettlement,
+  followUpPreflightOtherWorkerCancelStopsWithoutCleanup,
   followUpRevalidationRequiresPickupAndSameRepo,
   followUpUnknownDefersAndPublicContinuation,
   reviewCancellationDuringRead,
@@ -87,5 +95,37 @@ describePg("github pi visibility waits against real postgres", () => {
 
   test("visibility exhaust preserves the persisted review result", async () => {
     await visibilityExhaustPreservesPersistedReviewResult(store);
+  });
+
+  test("preflight limit cancel on a due follow-up runs worker cleanup", async () => {
+    await followUpPreflightCancelRunsWorkerCleanup(store, "primary");
+  });
+
+  test("preflight limit cancel wins over visibility exhaustion", async () => {
+    await followUpPreflightCancelWinsOverExhaustion(store);
+  });
+
+  test("lost-ack cancel write on the preflight path runs cleanup once", async () => {
+    await followUpPreflightCancelLostAckRunsCleanupOnce(store);
+  });
+
+  test("lost-ack cancel write with a failed settler reread runs cleanup once", async () => {
+    await followUpPreflightCancelLostAckRereadFailureRunsCleanupOnce(store);
+  });
+
+  test("lost-ack exhaustion markPublished runs cleanup once", async () => {
+    await followUpPreflightExhaustMarkPublishedLostAckRunsCleanupOnce(store);
+  });
+
+  test("other worker's preflight cancel settlement gets no cleanup from the stale worker", async () => {
+    await followUpPreflightOtherWorkerCancelStopsWithoutCleanup(store);
+  });
+
+  test("refused cancel write after another actor's settlement runs no cleanup", async () => {
+    await followUpPreflightCancelRefusedAfterOtherWorkerSettlement(store);
+  });
+
+  test("refused exhaustion publish after another actor's settlement runs no cleanup", async () => {
+    await followUpPreflightExhaustMarkPublishedRefusedAfterOtherWorkerSettlement(store);
   });
 });

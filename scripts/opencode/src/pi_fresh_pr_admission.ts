@@ -755,8 +755,9 @@ export async function settlePiFreshPrLookupRetry(opts: {
   }
   if (outcome.status === "cancelled") {
     if (outcome.settled) {
-      const { runWorkerCancelCleanup } = await import("./worker_infra_settle.ts");
-      await runWorkerCancelCleanup({ api, store, config, row, logger });
+      const { finishCancelledWorkerCleanup } = await import("./worker_infra_settle.ts");
+      await finishCancelledWorkerCleanup({ api, store, config, row, logger });
+      return;
     }
     await abandonWorkerProvenance(store, row.id, "job cancelled");
     return;

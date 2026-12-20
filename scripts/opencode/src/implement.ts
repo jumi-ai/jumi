@@ -2489,7 +2489,12 @@ export async function cancelIssueWork(opts: {
       // Child may have already exited.
     }
   }
-  await upsertWorkerComment(opts.api, opts.owner, opts.repo, opts.issueNumber, opts.botUsername, "stopped");
-  await deleteClaim(claimPath);
-  await deleteCheckpointForIssueViaForge(opts.api, opts.owner, opts.repo, opts.issueNumber);
+  // The claim and checkpoint clears are independent cleanup: they run even
+  // when the stopped notice fails, and the notice error still propagates.
+  try {
+    await upsertWorkerComment(opts.api, opts.owner, opts.repo, opts.issueNumber, opts.botUsername, "stopped");
+  } finally {
+    await deleteClaim(claimPath);
+    await deleteCheckpointForIssueViaForge(opts.api, opts.owner, opts.repo, opts.issueNumber);
+  }
 }

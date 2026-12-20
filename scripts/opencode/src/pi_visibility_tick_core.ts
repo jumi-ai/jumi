@@ -78,11 +78,11 @@ async function expireVisibilityLease(deps: PiVisibilityTickOpts): Promise<void> 
   );
 }
 
-export type RowRead = { ok: true; row: ReviewJobRecord | undefined } | { ok: false };
+type RowRead = { ok: true; row: ReviewJobRecord | undefined } | { ok: false };
 
 /** Read one job row, logging a ledger failure instead of throwing so every
  * reconcile caller treats unreadable state the same way. */
-export async function readVisibilityRowLogged(
+async function readVisibilityRowLogged(
   store: Pick<ReviewJobStore, "get">,
   id: number,
   logger: (message: string) => void,
@@ -115,6 +115,44 @@ export async function expireVisibilityLeaseLogged(
 
 async function readVisibilityRow(deps: PiVisibilityTickOpts, label: string): Promise<RowRead> {
   return readVisibilityRowLogged(deps.store, deps.row.id, deps.logger, `${deps.role} ${label}`, deps.row.jobKey);
+}
+
+/** Strict cancel read: a throw or non-boolean answer is unreadable, never a quiet `false`. */
+async function readVisibilityCancel(deps: PiVisibilityTickOpts, id: number): Promise<boolean | undefined> {
+  try {
+    const value: unknown = await deps.store.isCancelRequested(id);
+    if (typeof value !== "boolean") {
+      deps.logger(`${deps.role} visibility cancel check returned no answer ${deps.row.jobKey}`);
+      return undefined;
+    }
+    return value;
+  } catch (err) {
+    deps.logger(`${deps.role} visibility cancel check failed ${deps.row.jobKey}: ${errorMessage(err)}`);
+    return undefined;
+  }
+}
+
+/** Reread logs its own failure; null means the read threw, undefined means no row. */
+async function rereadVisibilityRow(deps: PiVisibilityTickOpts): Promise<ReviewJobRecord | undefined | null> {
+  try {
+    const row = await deps.store.get(deps.row.id);
+    if (!row) deps.logger(`${deps.role} visibility reread found no row ${deps.row.jobKey}`);
+    return row;
+  } catch (err) {
+    deps.logger(`${deps.role} visibility reread failed ${deps.row.jobKey}: ${errorMessage(err)}`);
+    return null;
+  }
+}
+
+/** Run the tick cancel settlement, logging a throw as unsettled. */
+async function runVisibilityCancel(deps: PiVisibilityTickOpts): Promise<boolean> {
+  if (!deps.onCancel) return false;
+  try {
+    return await deps.onCancel();
+  } catch (err) {
+    deps.logger(`${deps.role} visibility cancel settle failed ${deps.row.jobKey}: ${errorMessage(err)}`);
+    return false;
+  }
 }
 
 type VisibilityExhaustedMark = { cancelled: boolean };
@@ -267,68 +305,66 @@ async function recoverVisibilityLease(
   deps: PiVisibilityTickOpts,
   opts?: { forceCancel?: boolean }
 ): Promise<"cancelled" | "recovered" | "stopped" | "uncertain"> {
-  const read = await readVisibilityRow(deps, "visibility reread failed");
-  if (!read.ok) return "stopped";
-  const current = read.row;
-  if (!current) {
-    deps.logger(`${deps.role} visibility reread found no row ${deps.row.jobKey}`);
-    return "stopped";
+  const current = await rereadVisibilityRow(deps);
+  if (current == null) {
+    await expireVisibilityLease(deps);
+    return "uncertain";
   }
-  if (current.state === "cancelled") return "cancelled";
+  if (current.state === "cancelled") {
+    // The worker settler decides proof: cleanup only when this tick
+    // attempted the terminal write; another owner's unattributed
+    // cancellation returns false here and stops with no cleanup.
+    if (deps.role === "worker" && deps.onCancel) {
+      return (await runVisibilityCancel(deps)) ? "cancelled" : "stopped";
+    }
+    return "cancelled";
+  }
   if (current.state !== "leased" || current.leasedBy !== deps.leasedBy) return "stopped";
 
   let cancel = opts?.forceCancel === true || current.cancelRequested === true;
   if (!cancel) {
+    const read = await readVisibilityCancel(deps, current.id);
+    if (read === undefined) {
+      await expireVisibilityLease(deps);
+      return "uncertain";
+    }
+    cancel = read;
+  }
+  if (cancel) {
+    if (deps.onCancel) {
+      if (await runVisibilityCancel(deps)) return "cancelled";
+      if (deps.role === "worker") {
+        // Unproven settlement: never bare-cancel or clean up blindly; expire
+        // the still-owned lease for ordinary recovery, which rechecks cancel.
+        const after = await rereadVisibilityRow(deps);
+        if (after == null) {
+          await expireVisibilityLease(deps);
+          return "uncertain";
+        }
+        if (after.state === "cancelled") {
+          // Post-attempt reread: retry the settler once for a proven commit
+          // whose ack/reread was lost (an unknown outcome). Its
+          // attempted-write gate still denies cleanup when the attempt was
+          // a proven fence refusal or another owner settled meanwhile.
+          return (await runVisibilityCancel(deps)) ? "cancelled" : "stopped";
+        }
+        if (after.state !== "leased" || after.leasedBy !== deps.leasedBy) return "stopped";
+        await expireVisibilityLease(deps);
+        return after.cancelRequested === true ? "uncertain" : "recovered";
+      }
+    }
     try {
-      cancel = await deps.store.isCancelRequested(current.id);
+      await deps.store.markCancelled(current.id, deps.leasedBy);
+      deps.logger(`${deps.role} job ${deps.row.jobKey} cancelled`);
+      return "cancelled";
     } catch (err) {
-      deps.logger(`${deps.role} visibility cancel check failed ${deps.row.jobKey}: ${errorMessage(err)}`);
+      deps.logger(`${deps.role} visibility cancel settle failed ${deps.row.jobKey}: ${errorMessage(err)}`);
       await expireVisibilityLease(deps);
       return "uncertain";
     }
   }
-  if (cancel) return await settleVisibilityCancel(deps, current);
   await expireVisibilityLease(deps);
   return "recovered";
-}
-
-async function settleVisibilityCancel(
-  deps: PiVisibilityTickOpts,
-  current: ReviewJobRecord
-): Promise<"cancelled" | "stopped" | "uncertain"> {
-  let settled = false;
-  if (deps.onCancel) {
-    try {
-      settled = await deps.onCancel();
-    } catch (err) {
-      deps.logger(`${deps.role} visibility cancel settle failed ${deps.row.jobKey}: ${errorMessage(err)}`);
-    }
-  }
-  if (!settled) {
-    try {
-      const ack = (await deps.store.markCancelled(current.id, deps.leasedBy)) as unknown;
-      if (ack === false) throw new Error("refused by ledger");
-      deps.logger(`${deps.role} job ${deps.row.jobKey} cancelled`);
-      settled = true;
-    } catch (err) {
-      deps.logger(`${deps.role} visibility cancel settle failed ${deps.row.jobKey}: ${errorMessage(err)}`);
-    }
-  }
-  const read = await readVisibilityRow(deps, "visibility cancel reread failed");
-  if (!read.ok) return "stopped";
-  const after = read.row;
-  if (!after) {
-    deps.logger(`${deps.role} visibility cancel reread found no row ${deps.row.jobKey}`);
-    return "stopped";
-  }
-  if (after.state === "cancelled") return "cancelled";
-  if (after.state === "leased" && after.leasedBy === deps.leasedBy) {
-    // The cancel write did not settle durably: release the still-owned lease
-    // for ordinary recovery instead of claiming success or running cleanup.
-    await expireVisibilityLease(deps);
-    return "uncertain";
-  }
-  return "stopped";
 }
 
 type VisibilityWaitRequeue = {
@@ -393,16 +429,11 @@ async function reconcileWaitRequeueFailure(
 }
 
 async function handleVisibilityWaitRequeue(deps: PiVisibilityTickOpts, wait: VisibilityWaitRequeue): Promise<boolean> {
-  let cancelRequested = deps.row.cancelRequested === true;
-  if (!cancelRequested) {
-    try {
-      cancelRequested = await deps.store.isCancelRequested(deps.row.id);
-    } catch (readErr) {
-      deps.logger(`${deps.role} visibility cancel check failed ${deps.row.jobKey}: ${errorMessage(readErr)}`);
-      const outcome = await recoverVisibilityLease(deps);
-      if (outcome === "recovered" || outcome === "uncertain") await deps.onRecovery?.();
-      return true;
-    }
+  const cancelRequested = await readVisibilityCancel(deps, deps.row.id);
+  if (cancelRequested === undefined) {
+    const outcome = await recoverVisibilityLease(deps);
+    if (outcome === "recovered" || outcome === "uncertain") await deps.onRecovery?.();
+    return true;
   }
   if (cancelRequested) {
     await recoverVisibilityLease(deps, { forceCancel: true });
@@ -435,16 +466,11 @@ async function handleVisibilityWaitRequeue(deps: PiVisibilityTickOpts, wait: Vis
 }
 
 async function handleVisibilityExhaust(deps: PiVisibilityTickOpts, reason: string, nowMs: number): Promise<boolean> {
-  let cancelRequested = deps.row.cancelRequested === true;
-  if (!cancelRequested) {
-    try {
-      cancelRequested = await deps.store.isCancelRequested(deps.row.id);
-    } catch (readErr) {
-      deps.logger(`${deps.role} visibility cancel check failed ${deps.row.jobKey}: ${errorMessage(readErr)}`);
-      const outcome = await recoverVisibilityLease(deps);
-      if (outcome === "recovered" || outcome === "uncertain") await deps.onRecovery?.();
-      return true;
-    }
+  const cancelRequested = await readVisibilityCancel(deps, deps.row.id);
+  if (cancelRequested === undefined) {
+    const outcome = await recoverVisibilityLease(deps);
+    if (outcome === "recovered" || outcome === "uncertain") await deps.onRecovery?.();
+    return true;
   }
   if (cancelRequested) {
     await recoverVisibilityLease(deps, { forceCancel: true });
@@ -466,13 +492,18 @@ async function handleVisibilityExhaust(deps: PiVisibilityTickOpts, reason: strin
 }
 
 async function stopForPersistedVisibilityResult(deps: PiVisibilityTickOpts): Promise<boolean> {
-  const read = await readVisibilityRow(deps, "visibility ownership reread failed");
-  if (!read.ok) {
+  const current = await rereadVisibilityRow(deps);
+  if (current === null) {
     const outcome = await recoverVisibilityLease(deps);
     if (outcome === "recovered" || outcome === "uncertain") await deps.onRecovery?.();
     return true;
   }
-  const current = read.row;
+  if (current?.state === "cancelled") {
+    // Gated worker settler: cleanup only on this tick's proven terminal
+    // write; an unattributed cancellation stops here with no cleanup.
+    if (deps.role === "worker" && deps.onCancel) await runVisibilityCancel(deps);
+    return true;
+  }
   if (!current || current.state !== "leased" || current.leasedBy !== deps.leasedBy) {
     deps.logger(`${deps.role} visibility exhaust stopped ${deps.row.jobKey}: lease not owned`);
     return true;
