@@ -187,6 +187,8 @@ export async function resumePendingHandoffs(
         maxFollowupRounds: config.maxFollowupRounds,
         blockingQuestionAuthors: savedAuthors.blockingQuestionAuthors,
         blockingQuestionAuthorsEffective: savedAuthors.authoritative,
+        handoverPath: "pending-replay",
+        forgeKind: config.forge,
         logger,
         trust: {
           ...(config.webhookSecret ? { webhookSecret: config.webhookSecret } : {}),

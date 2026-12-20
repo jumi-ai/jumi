@@ -51,6 +51,7 @@ import {
 } from "./github_rate_limit.ts";
 import { handleGithubWebhook, pickupPolicyForForge } from "./github_webhook.ts";
 import { enqueueFollowUpFromReview } from "./handover.ts";
+import type { HandoverPath } from "./handover_round_cap_report.ts";
 import { harnessModeMatches, normalizeHarnessMode, throwIfPiHarness } from "./harness_mode.ts";
 import { type InfraCircuitBreaker, isInfraFailure } from "./infra.ts";
 import { piSeamsWithClock, settleInfraFailure } from "./infra_reconcile.ts";
@@ -1237,7 +1238,8 @@ async function handoverFollowUp(
   config: ServiceConfig,
   row: ReviewJobRecord,
   published: ReviewResult,
-  logger: (message: string) => void
+  logger: (message: string) => void,
+  handoverPath: HandoverPath
 ): Promise<void> {
   try {
     const current = await store.get(row.id);
@@ -1256,6 +1258,8 @@ async function handoverFollowUp(
       maxFollowupRounds: config.maxFollowupRounds,
       blockingQuestionAuthors: savedAuthors.blockingQuestionAuthors,
       blockingQuestionAuthorsEffective: savedAuthors.authoritative,
+      handoverPath,
+      forgeKind: config.forge,
       logger,
       trust: {
         ...(config.webhookSecret ? { webhookSecret: config.webhookSecret } : {}),
@@ -1292,7 +1296,7 @@ export async function publishAndCompleteJob(
     await clearPendingHandover(store, row.id).catch(() => undefined);
     return { ...result, cancelled: true };
   }
-  await handoverFollowUp(store, api, config, row, result, logger);
+  await handoverFollowUp(store, api, config, row, result, logger, "saved-result");
   return result;
 }
 
@@ -1863,7 +1867,7 @@ export async function processEngineTick(
       // pending handover and skip the follow-up, mirroring publishAndCompleteJob.
       await clearPendingHandover(store, row.id).catch(() => undefined);
     } else {
-      await handoverFollowUp(store, api, config, row, result, logger);
+      await handoverFollowUp(store, api, config, row, result, logger, "direct");
     }
     if (extras.breaker) extras.breaker.recordModelReached();
     else await store.recordRoleSuccess("engine");
