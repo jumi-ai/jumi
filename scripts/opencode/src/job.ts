@@ -5,7 +5,7 @@ import { createForge } from "./forge.ts";
 import type { IssueApi } from "./gitea_issues.ts";
 import { logGithubRequests } from "./github_metrics.ts";
 import { JOB_ID_ENV } from "./job_env.ts";
-import { openJobLedgerWithRetry } from "./job_ledger_retry.ts";
+import { openJobLedgerOrExit } from "./job_ledger_retry.ts";
 import { refuseAgyJobMode, refuseXaiOAuth } from "./job_requirements.ts";
 import { ensureOpenCodeWellKnownAuth } from "./opencode_auth.ts";
 import type { ReviewApi } from "./review.ts";
@@ -31,6 +31,7 @@ export {
   JOB_LEDGER_OPEN_INITIAL_DELAY_MS,
   JOB_LEDGER_OPEN_MAX_DELAY_MS,
   JOB_LEDGER_OPEN_TIMEOUT_MS,
+  openJobLedgerOrExit,
   openJobLedgerWithRetry,
 } from "./job_ledger_retry.ts";
 export { JOB_ID_ENV };
@@ -439,27 +440,13 @@ async function main(): Promise<void> {
   const shutdown = new AbortController();
   installProcessShutdown(shutdown, logger);
 
-  let store: ReviewJobStore;
-  try {
-    store = await openJobLedgerWithRetry(() => openPgReviewJobStoreForJob(databaseUrl!), {
-      logger: (message) => console.error(`[job] ${message}`),
-      signal: shutdown.signal,
-    });
-  } catch (err) {
-    if (shutdown.signal.aborted) {
-      // SIGTERM/SIGINT during the startup wait is the pre-lease idle case:
-      // no row was leased, so exit 0 (the README shutdown contract) and let
-      // dispatch delete a succeeded Job, leaving the row queued with no
-      // attempt spent. Exiting 1 here would make dispatch force-expire the
-      // still-queued row and burn an attempt on work that never ran.
-      console.log(
-        `[job] shutdown during ledger startup: ${errorMessage(err)}; exiting 0 with the row still queued and unleased`
-      );
-      process.exit(0);
-    }
-    console.error(`[job] ledger unreachable: ${errorMessage(err)}`);
-    process.exit(1);
-  }
+  const store = await openJobLedgerOrExit({
+    open: () => openPgReviewJobStoreForJob(databaseUrl!),
+    signal: shutdown.signal,
+  });
+  // Unreachable with the default exit (process.exit); an injected exit that
+  // returns ends main here instead of running without a store.
+  if (!store) return;
 
   try {
     await ensureOpenCodeWellKnownAuth({

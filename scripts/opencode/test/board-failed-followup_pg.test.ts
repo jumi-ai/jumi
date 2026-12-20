@@ -33,6 +33,9 @@ describePg("failed follow-up board kick on postgres (#1425)", () => {
         `INSERT INTO review_jobs (job_key, kind, owner, repo, pr_number, head_sha, issue_number, payload, delivery, state)
          VALUES ('conflict:kirmanak/demo#7:${HEAD_SHA}', 'conflict', 'kirmanak', 'demo', 7, '${HEAD_SHA}', 12, '${PAYLOAD}'::jsonb, 'd-cf', 'succeeded')`
       );
+      // The board card covers sits at both the pull and closing-issue keys.
+      await store.sits.remember("kirmanak", "demo", 12, "terminal-result");
+      await store.sits.remember("kirmanak", "demo", 7, "terminal-result");
 
       const listed = await store.listTerminalFollowUps?.();
       expect(listed).toBeDefined();
@@ -84,6 +87,10 @@ describePg("failed follow-up board kick on postgres (#1425)", () => {
 
       const after = await buildBoardGroups(store);
       expect(after.needs_kick.filter((item) => item.kind === "follow-up")).toHaveLength(0);
+      // The kick cleared both covered sits; neither resurfaces in `sitting`
+      // next to the queued follow-up.
+      expect((await store.sits.list()).filter((sit) => sit.reason === "terminal-result")).toHaveLength(0);
+      expect(after.sitting.filter((item) => item.reason === "terminal-result")).toHaveLength(0);
     } finally {
       await sql.close?.();
     }

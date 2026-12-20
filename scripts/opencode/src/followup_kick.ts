@@ -114,7 +114,8 @@ export interface FailedFollowUpKickAccess {
     payload: NonNullable<ReviewJobRecord["payload"]>,
     canonical: { owner: string; repo: string } | null
   ) => Promise<ReviewJobRecord | undefined>;
-  clearIssueSit: (issueNumber: number) => Promise<void>;
+  /** Clear the sit at `number` (the pull number and/or the closing issue number). */
+  clearSit: (number: number) => Promise<void>;
   recordKick: (terminalId: number | null, newJobId: number | null, result: string) => Promise<KickLogRecord>;
 }
 
@@ -181,7 +182,15 @@ export async function queueFailedFollowUpKick(
     canonicalKickCoords(input.forge?.canonicalFullName)
   );
   if (!job) return rejected("conflict", conflictWhy, "conflict");
-  if (terminal.issueNumber != null) await access.clearIssueSit(terminal.issueNumber);
+  // The failed-follow-up board card covered sits at both the pull key and
+  // the closing-issue key, so the kick must clear both: the queued row's
+  // primary number is the issue, leaving the pull sit behind would make
+  // its `terminal-result` sit resurface in `sitting` next to the running
+  // follow-up.
+  await access.clearSit(input.prNumber);
+  if (terminal.issueNumber != null && terminal.issueNumber !== input.prNumber) {
+    await access.clearSit(terminal.issueNumber);
+  }
   const logged = await access.recordKick(terminal.id, job.id, "ok");
   return { status: "ok", job, terminalId: terminal.id, deduped: false, kickLogId: logged.id };
 }
@@ -231,7 +240,7 @@ export function memoryFollowUpKickAccess(args: {
       args.rows.push(job);
       return { ...job };
     },
-    clearIssueSit: args.clearSit,
+    clearSit: args.clearSit,
     recordKick: args.recordKick,
   };
 }
@@ -253,7 +262,7 @@ export function pgFollowUpKickAccess(args: {
         : pgLatchGenerationTx(args.tx, row.owner, row.repo, row.issueNumber),
     insert: (row, payload, canonical) =>
       insertQueuedFollowUpPg(args.tx, row, payload, canonical, args.input.delivery, args.mapRow),
-    clearIssueSit: args.clearSitTx,
+    clearSit: args.clearSitTx,
     recordKick: args.insertKickLog,
   };
 }

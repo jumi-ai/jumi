@@ -10,6 +10,7 @@ import {
   JOB_LEDGER_OPEN_MAX_DELAY_MS,
   JOB_LEDGER_OPEN_TIMEOUT_MS,
   loadJobConfigs,
+  openJobLedgerOrExit,
   openJobLedgerWithRetry,
   parseJobId,
   runOneShotJob,
@@ -136,6 +137,65 @@ describe("ledger startup retry", () => {
     expect(delays).toEqual([2, 4, 4]);
     expect(logs).toHaveLength(3);
     expect(opens).toBe(4);
+  });
+
+  test("opener keeps failing past the window without an abort exits 1 (ledger unreachable)", async () => {
+    // The job-mode branch in `openJobLedgerOrExit` main calls: inject a
+    // short window and a capturing exit (production default is
+    // `process.exit`), with no abort signal, so a regression that exits 0
+    // on a real outage fails here.
+    let clock = 0;
+    const exits: number[] = [];
+    const logs: string[] = [];
+    const errors: string[] = [];
+    const store = await openJobLedgerOrExit({
+      open: async () => {
+        throw new Error("Failed to connect");
+      },
+      signal: new AbortController().signal,
+      retryOptions: {
+        initialDelayMs: 2,
+        maxDelayMs: 8,
+        timeoutMs: 10,
+        now: () => clock,
+        sleep: async (ms) => {
+          clock += ms;
+        },
+      },
+      exit: (code) => {
+        exits.push(code);
+      },
+      log: (message) => logs.push(message),
+      logError: (message) => errors.push(message),
+    });
+    expect(store).toBeUndefined();
+    expect(exits).toEqual([1]);
+    expect(errors).toContain("[job] ledger unreachable: Failed to connect");
+    expect(logs).toHaveLength(0);
+  });
+
+  test("shutdown abort during the startup wait exits 0, not 1", async () => {
+    const controller = new AbortController();
+    const exits: number[] = [];
+    const logs: string[] = [];
+    const errors: string[] = [];
+    const store = await openJobLedgerOrExit({
+      open: async () => {
+        controller.abort();
+        throw new Error("Failed to connect");
+      },
+      signal: controller.signal,
+      retryOptions: { initialDelayMs: 2, maxDelayMs: 8, timeoutMs: 10_000 },
+      exit: (code) => {
+        exits.push(code);
+      },
+      log: (message) => logs.push(message),
+      logError: (message) => errors.push(message),
+    });
+    expect(store).toBeUndefined();
+    expect(exits).toEqual([0]);
+    expect(logs.join("\n")).toContain("shutdown during ledger startup");
+    expect(errors).toHaveLength(0);
   });
 });
 
@@ -672,6 +732,65 @@ describe("one-shot job secrets file", () => {
       await Bun.sleep(50);
     }
     expect(output).toContain("shutdown during ledger startup");
+  });
+
+  test("ledger opener keeps failing past a short window: process exits 1", async () => {
+    // Real-process counterpart of the seam test above: drive
+    // `openJobLedgerOrExit` with its default `process.exit` and a short
+    // injected window, so a window expiry that exits 0 (or returns without
+    // exiting) fails on the child status, not just a captured callback.
+    const dir = await mkdtemp(join(tmpdir(), "jumi-job-ledger-exit-"));
+    try {
+      const driver = join(dir, "driver.ts");
+      const jobTs = join(import.meta.dir, "../src/job.ts");
+      await writeFile(
+        driver,
+        [
+          `import { openJobLedgerOrExit } from ${JSON.stringify(jobTs)};`,
+          `const store = await openJobLedgerOrExit({`,
+          `  open: async () => { throw new Error("Failed to connect"); },`,
+          `  retryOptions: { initialDelayMs: 5, maxDelayMs: 10, timeoutMs: 30 },`,
+          `});`,
+          `if (store) process.exit(42);`,
+          ``,
+        ].join("\n")
+      );
+      const child = spawn(process.execPath, ["run", driver], {
+        cwd: join(import.meta.dir, ".."),
+        env: {
+          PATH: process.env.PATH ?? "/usr/bin:/bin",
+          HOME: process.env.HOME ?? tmpdir(),
+          TMPDIR: process.env.TMPDIR ?? "/tmp",
+        },
+      });
+      let output = "";
+      child.stdout?.on("data", (chunk) => {
+        output += String(chunk);
+      });
+      child.stderr?.on("data", (chunk) => {
+        output += String(chunk);
+      });
+      const exited = new Promise<number | null>((resolve) => {
+        child.once("exit", (code) => resolve(code));
+      });
+      const code = await Promise.race([
+        exited,
+        Bun.sleep(30_000).then(() => {
+          child.kill("SIGKILL");
+          return exited;
+        }),
+      ]);
+      expect(code).toBe(1);
+      // The final stderr chunk can land just after the exit event.
+      const deadline = Date.now() + 5_000;
+      while (!output.includes("[job] ledger unreachable: Failed to connect") && Date.now() < deadline) {
+        await Bun.sleep(50);
+      }
+      expect(output).toContain("[job] ledger unreachable: Failed to connect");
+      expect(output).not.toContain("shutdown during ledger startup");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });
 

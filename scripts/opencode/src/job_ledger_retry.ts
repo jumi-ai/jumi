@@ -77,3 +77,49 @@ export async function openJobLedgerWithRetry<T>(
     }
   }
 }
+
+/**
+ * Open the job ledger waiting out a transient outage, or leave via `exit`
+ * (process exit by default): a shutdown abort exits 0 (pre-lease idle; no
+ * row was leased, so dispatch deleting the succeeded Job leaves the row
+ * queued with no attempt spent), while the window expiring without an
+ * abort exits 1 with `ledger unreachable`. Returns undefined only when an
+ * injected `exit` returns instead of terminating, which only tests do;
+ * production callers must not continue without a store.
+ */
+export async function openJobLedgerOrExit<T>(deps: {
+  open: () => Promise<T>;
+  signal?: AbortSignal;
+  retryOptions?: {
+    initialDelayMs?: number;
+    maxDelayMs?: number;
+    timeoutMs?: number;
+    sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+    now?: () => number;
+  };
+  exit?: (code: number) => void;
+  log?: (message: string) => void;
+  logError?: (message: string) => void;
+}): Promise<T | undefined> {
+  const exit = deps.exit ?? ((code: number) => process.exit(code));
+  const log = deps.log ?? ((message: string) => console.log(message));
+  const logError = deps.logError ?? ((message: string) => console.error(message));
+  try {
+    return await openJobLedgerWithRetry(deps.open, {
+      ...deps.retryOptions,
+      logger: (message) => logError(`[job] ${message}`),
+      signal: deps.signal,
+    });
+  } catch (err) {
+    if (deps.signal?.aborted) {
+      log(
+        `[job] shutdown during ledger startup: ${errorMessage(err)}; exiting 0 with the row still queued and unleased`
+      );
+      exit(0);
+      return undefined;
+    }
+    logError(`[job] ledger unreachable: ${errorMessage(err)}`);
+    exit(1);
+    return undefined;
+  }
+}

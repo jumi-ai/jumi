@@ -111,6 +111,9 @@ describe("board failed follow-up kick (#1425)", () => {
     const terminalId = await seedFailedFollowUp(store);
     await seedUpToDateConflict(store);
     await store.sits.remember("kirmanak", "demo", 12, "terminal-result");
+    // A review deduped against a terminal row also records the sit on the
+    // pull key; the board card covers both keys while it is shown.
+    await store.sits.remember("kirmanak", "demo", 7, "terminal-result");
 
     const groups = await buildBoardGroups(store);
     expect(groups.in_progress).toHaveLength(0);
@@ -171,6 +174,11 @@ describe("board failed follow-up kick (#1425)", () => {
     const after = await buildBoardGroups(store);
     expect(after.needs_kick.filter((item) => item.kind === "follow-up")).toHaveLength(0);
     expect(after.in_progress.some((item) => item.kind === "follow-up")).toBe(true);
+    // The kick cleared both covered sits: the pull-key sit must not
+    // resurface in `sitting` next to the queued follow-up, whose primary
+    // number is the issue so only the issue key stays in flight.
+    expect((await store.sits.list()).filter((sit) => sit.reason === "terminal-result")).toHaveLength(0);
+    expect(after.sitting.filter((item) => item.reason === "terminal-result")).toHaveLength(0);
   });
 
   test("closed pull shows nothing", async () => {
