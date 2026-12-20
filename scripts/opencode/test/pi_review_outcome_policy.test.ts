@@ -2,12 +2,11 @@ import { describe, expect, test } from "bun:test";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ServiceConfig } from "../src/config.ts";
 import { settleFollowUpHold } from "../src/hold_settlement.ts";
 import { type PiJobSeams, runPiReviewJob } from "../src/pi_jobs.ts";
 import type { PiProfileCatalog } from "../src/pi_profiles.ts";
 import { publishPiPersistedReview } from "../src/pi_recovery_publish.ts";
-import type { Check, Comment, InlineComment, PullFile, PullReview, ReviewApi } from "../src/ports.ts";
+import type { Check, PullReview, ReviewApi } from "../src/ports.ts";
 import { parseRepoSettingsText } from "../src/repo_settings.ts";
 import { derivePublishedReviewOutcome } from "../src/review_effective.ts";
 import { MemoryReviewJobStore } from "../src/review_jobs.ts";
@@ -19,161 +18,35 @@ import {
   suggestionHoldCompletedDescription,
 } from "../src/suggestion_hold.ts";
 import { makeReviewApi } from "./fakes/forge.ts";
-import { makeBranch, makeComment, makeConfig, makeFile, makeJob, makePR, makeUser } from "./fixtures.ts";
+import { makeBranch, makeComment, makePR, makeUser } from "./fixtures.ts";
 import { withEnv } from "./harness/env.ts";
 import { makeLoopback } from "./harness/loopback.ts";
 
-const OWNER = "kirmanak";
-const REPO = "demo";
-const BOT = "jumi";
-const RUNNER = "pi:route-a";
-const HEAD = "0123456789abcdef0123456789abcdef01234567";
-
-let nextPr = 7;
-let nextReq = 0;
-
-function cfg(overrides: Partial<ServiceConfig> = {}): ServiceConfig {
-  return makeConfig({
-    forge: "gitea",
-    botUsername: BOT,
-    blockingQuestionAuthors: [],
-    automergeEnabled: false,
-    allowedRepos: [],
-    trustedSenderLogins: [],
-    ...overrides,
-  });
-}
-
-interface ForgeEffects {
-  reviews: PullReview[];
-  comments: Comment[];
-  inlines: InlineComment[];
-  statuses: Check[];
-  writes: { reviews: number; comments: number; statuses: number };
-}
-
-function effects(): ForgeEffects {
-  return {
-    reviews: [],
-    comments: [],
-    inlines: [],
-    statuses: [],
-    writes: { reviews: 0, comments: 0, statuses: 0 },
-  };
-}
-
-function policyForge(
-  state: ForgeEffects,
-  opts: {
-    ownerYaml?: string;
-    repoYaml?: string;
-    repoError?: string;
-    repoFileError?: string;
-    getPR?: () => Promise<ReturnType<typeof makePR>>;
-    files?: PullFile[];
-    prNumber?: number;
-    listIssueTimeline?: NonNullable<ReviewApi["listIssueTimeline"]>;
-  } = {}
-): ReviewApi {
-  let commentId = 100;
-  return makeReviewApi({
-    getRepo: async (_owner: string, repo: string) => {
-      if (opts.repoError && repo === ".jumi") throw new Error(opts.repoError);
-      // Pre-model GitHub visibility admission (jumi#1356) needs complete
-      // public evidence on the repository detail read.
-      return { default_branch: "main", private: false, visibility: "public" } as never;
-    },
-    getRepoFile: async (_owner: string, repo: string) => {
-      if (opts.repoFileError && repo === REPO) throw new Error(opts.repoFileError);
-      if (opts.repoError && repo === REPO) throw new Error(opts.repoError);
-      if (repo === ".jumi" || repo === "jumi-config") {
-        return opts.ownerYaml !== undefined ? { found: true, content: opts.ownerYaml } : { found: false };
-      }
-      if (repo === REPO) {
-        return opts.repoYaml !== undefined ? { found: true, content: opts.repoYaml } : { found: false };
-      }
-      return { found: false };
-    },
-    getPR: async () =>
-      opts.getPR
-        ? await opts.getPR()
-        : makePR({
-            number: opts.prNumber ?? nextPr,
-            head: makeBranch({ sha: HEAD }),
-            user: makeUser({ login: "alice" }),
-            state: "open",
-            merged: false,
-          }),
-    ...(opts.listIssueTimeline ? { listIssueTimeline: opts.listIssueTimeline } : {}),
-    getPRFiles: async () => opts.files ?? [makeFile({ filename: "src/demo.ts" })],
-    listPullReviews: async () => state.reviews,
-    listIssueComments: async () => state.comments,
-    listPullReviewComments: async () => [...state.inlines],
-    listCommitStatuses: async () => [{ id: 900, context: "build", status: "success" }, ...state.statuses] as Check[],
-    createPullReview: async (_owner, _repo, _index, review) => {
-      state.writes.reviews += 1;
-      const body = (review as { body?: string }).body ?? "";
-      state.reviews.push({
-        id: state.reviews.length + 1,
-        body,
-        user: { login: BOT },
-        state: "APPROVED",
-        commit_id: HEAD,
-      } as PullReview);
-      return { id: state.reviews.length };
-    },
-    createIssueComment: async (_owner, _repo, _index, body) => {
-      state.writes.comments += 1;
-      const comment = makeComment({ id: ++commentId, body, user: makeUser({ login: BOT }) });
-      state.comments.push(comment);
-      return comment;
-    },
-    createCommitStatus: async (_owner, _repo, _sha, status) => {
-      state.writes.statuses += 1;
-      const check = {
-        // Monotonic past directly seeded statuses (ids 800+rowId), so
-        // `latestStatuses` settlement reads see this write as newest.
-        id: state.statuses.reduce((max, seeded) => Math.max(max, seeded.id ?? 0), 0) + 1,
-        context: status.context,
-        state: status.state,
-        description: status.description,
-        target_url: status.target_url,
-      } as Check;
-      state.statuses.push(check);
-      return status;
-    },
-  });
-}
-
-async function seedRow(
-  store: MemoryReviewJobStore,
-  markdown: string,
-  opts: { outcome?: ReturnType<typeof derivePublishedReviewOutcome> } = {}
-) {
-  const prNumber = nextPr++;
-  nextReq += 1;
-  await store.enqueue(
-    makeJob({
-      owner: OWNER,
-      repo: REPO,
-      prNumber,
-      headSha: HEAD,
-      delivery: `pi-policy-${nextReq}`,
-    })
-  );
-  const leased = await store.lease("worker-1", 60_000);
-  if (!leased) throw new Error("lease failed");
-  await store.saveResult(leased.id, "worker-1", {
-    kind: "markdown",
-    markdown,
-    runner: RUNNER,
-    harnessMode: "pi",
-    ...(opts.outcome ? { recoveryOutcome: opts.outcome } : {}),
-  });
-  const row = await store.get(leased.id);
-  if (!row) throw new Error("row missing");
-  return row;
-}
+// Shared recording-forge harness (jumi#1443 follow-up): the strict-recovery
+// tests that used `policyForge`/`seedRow` moved to `pi_recovery_policy.test.ts`
+// so this file stays under 2,000 lines; both files import the harness.
+import {
+  BOT,
+  BUG_AND_RISK,
+  cfg,
+  effects,
+  FAILURE_NO_FINDINGS,
+  type ForgeEffects,
+  HEAD,
+  MAINTAINER_ONLY,
+  ONE_SUGGESTION,
+  OWNER,
+  piPolicyLoopbackName,
+  policyForge,
+  QUESTION_ONLY,
+  REPO,
+  RISK_ONLY,
+  RUNNER,
+  SUGGESTION_AND_MAINTAINER,
+  SUGGESTIONS,
+  seedRow,
+  statusesOf,
+} from "./harness/pi_recovery_policy.ts";
 
 interface OneShotSaved {
   kind: string;
@@ -239,7 +112,7 @@ async function runOneShotReview(opts: {
         workdirForReview: workdir,
         sessionDepsFor: async () => {
           sessions += 1;
-          const { runtime, model } = await makeLoopback(`jumi-pi-policy-${nextReq++}`, [
+          const { runtime, model } = await makeLoopback(piPolicyLoopbackName(), [
             {
               tool: "jumi_add_finding",
               args: { path: "src/demo.ts", line: 1, severity: opts.severity, title: opts.title, body: "explain" },
@@ -278,13 +151,6 @@ async function runOneShotReview(opts: {
   } finally {
     await rm(workdir, { recursive: true, force: true });
   }
-}
-
-function statusesOf(state: ForgeEffects): Array<{ state?: string; description?: string }> {
-  return state.statuses.map((status) => ({
-    state: status.state ?? status.status,
-    description: status.description,
-  }));
 }
 
 /** Seed the attributable top-level verdict for `row` exactly as the publisher wrote it. */
@@ -346,22 +212,6 @@ function heldSuggestionOutcome(): NonNullable<ReturnType<typeof derivePublishedR
   return outcome;
 }
 
-const QUESTION_ONLY = "src/demo.ts:1: ❓ q: why is this needed?\n<!-- jumi-check: success -->";
-const RISK_ONLY = "src/demo.ts:1: 🟡 risk: race in cache\n<!-- jumi-check: failure -->";
-const BUG_AND_RISK =
-  "src/demo.ts:1: 🔴 bug: crash on empty input\nsrc/demo.ts:2: 🟡 risk: race in cache\n<!-- jumi-check: failure -->";
-const MAINTAINER_ONLY = "src/demo.ts:1: ❓ maintainer: please file the follow-up issue\n<!-- jumi-check: success -->";
-const SUGGESTION_AND_MAINTAINER =
-  "src/demo.ts:1: ❓ maintainer: please file the follow-up issue\nsrc/demo.ts:2: 💡 simpler: one\n<!-- jumi-check: success -->";
-const ONE_SUGGESTION = "src/demo.ts:1: 💡 simpler: one\n<!-- jumi-check: success -->";
-const FAILURE_NO_FINDINGS = "src/demo.ts:1: ❓ q: why is this needed?\n<!-- jumi-check: failure -->";
-const SUGGESTIONS = [
-  "src/demo.ts:1: 💡 simpler: one",
-  "src/demo.ts:1: 💡 simpler: two",
-  "src/demo.ts:1: 💡 simpler: three",
-  "<!-- jumi-check: success -->",
-].join("\n");
-
 describe("Pi review policy recovery (jumi#1382)", () => {
   test("normal one-shot saves the policy-derived effective outcome before publication", async () => {
     const workdir = await mkdtemp(join(tmpdir(), "jumi-pi-outcome-policy-"));
@@ -395,7 +245,7 @@ describe("Pi review policy recovery (jumi#1382)", () => {
           workdirForReview: workdir,
           sessionDepsFor: async () => {
             sessions += 1;
-            const { runtime, model } = await makeLoopback(`jumi-pi-policy-${nextReq++}`, [
+            const { runtime, model } = await makeLoopback(piPolicyLoopbackName(), [
               {
                 tool: "jumi_add_finding",
                 args: {
@@ -677,197 +527,6 @@ describe("Pi review policy recovery (jumi#1382)", () => {
         status: { state: testCase.state, description: testCase.description },
       });
       expect((await store.get(row.id))?.recoveryOutcome?.state).toBe(testCase.state);
-    }
-  });
-
-  test("strict recovery withholds on inconclusive policy and recovers on a healthy reclaim (jumi#1443)", async () => {
-    const ownerYaml = "trusted_senders:\n  - carol\n";
-    const cases: Array<{
-      name: string;
-      markdown: string;
-      repoYaml: string;
-      faulty: (state: ForgeEffects, prNumber: number) => ReviewApi;
-      expected: { state: "success" | "failure"; description: string };
-    }> = [
-      {
-        name: "repository settings GET fails behind a valid owner file (blocking question)",
-        markdown: QUESTION_ONLY,
-        repoYaml: "blocking_question_authors:\n  - alice\n",
-        faulty: (state, prNumber) =>
-          policyForge(state, {
-            prNumber,
-            ownerYaml,
-            repoYaml: "blocking_question_authors:\n  - alice\n",
-            repoFileError: "503 settings down",
-          }),
-        expected: { state: "failure", description: "1 open question" },
-      },
-      {
-        name: "repository settings GET fails behind a valid owner file (advisory risk)",
-        markdown: RISK_ONLY,
-        repoYaml: "blocking_risks: false\n",
-        faulty: (state, prNumber) =>
-          policyForge(state, {
-            prNumber,
-            ownerYaml,
-            repoYaml: "blocking_risks: false\n",
-            repoFileError: "503 settings down",
-          }),
-        expected: { state: "success", description: "1 non-blocking risk" },
-      },
-      {
-        name: "blank default branch",
-        markdown: RISK_ONLY,
-        repoYaml: "blocking_risks: false\n",
-        faulty: (state, prNumber) =>
-          makeReviewApi({
-            ...(policyForge(state, { prNumber, ownerYaml, repoYaml: "blocking_risks: false\n" }) as object),
-            getRepo: async () => ({ default_branch: "" }) as never,
-          }) as ReviewApi,
-        expected: { state: "success", description: "1 non-blocking risk" },
-      },
-      {
-        name: "repository lookup throws 503",
-        markdown: RISK_ONLY,
-        repoYaml: "blocking_risks: false\n",
-        faulty: (state, prNumber) =>
-          makeReviewApi({
-            ...(policyForge(state, { prNumber, ownerYaml, repoYaml: "blocking_risks: false\n" }) as object),
-            getRepo: async (_owner: string, repo: string) => {
-              if (repo === REPO) throw new Error("503 unavailable");
-              return { default_branch: "main", private: false, visibility: "public" } as never;
-            },
-          }) as ReviewApi,
-        expected: { state: "success", description: "1 non-blocking risk" },
-      },
-    ];
-    for (const testCase of cases) {
-      const store = new MemoryReviewJobStore();
-      const row = await seedRow(store, testCase.markdown);
-      const state = effects();
-      await expect(
-        publishPiPersistedReview(testCase.faulty(state, row.prNumber), cfg(), row, () => undefined, store)
-      ).rejects.toThrow(/policy unreadable|withholds writes|unreadable/);
-      expect({ case: testCase.name, writes: state.writes }).toEqual({
-        case: testCase.name,
-        writes: { reviews: 0, comments: 0, statuses: 0 },
-      });
-      expect((await store.get(row.id))?.recoveryOutcome ?? null).toBeNull();
-      // A subsequent healthy reclaim derives the correct outcome afresh.
-      const healthy = policyForge(state, { prNumber: row.prNumber, ownerYaml, repoYaml: testCase.repoYaml });
-      await publishPiPersistedReview(healthy, cfg(), row, () => undefined, store);
-      expect({ case: testCase.name, status: statusesOf(state).at(-1) ?? null }).toEqual({
-        case: testCase.name,
-        status: testCase.expected,
-      });
-      expect((await store.get(row.id))?.recoveryOutcome?.state).toBe(testCase.expected.state);
-    }
-  });
-
-  test("strict recovery withholds when the required PR author is unreadable (jumi#1443)", async () => {
-    const store = new MemoryReviewJobStore();
-    const row = await seedRow(store, QUESTION_ONLY);
-    const state = effects();
-    const prWithAuthor = (login: string) =>
-      makePR({
-        number: row.prNumber,
-        head: makeBranch({ sha: HEAD }),
-        user: makeUser({ login }),
-        state: "open",
-        merged: false,
-      });
-    const faulty = policyForge(state, {
-      prNumber: row.prNumber,
-      repoYaml: "blocking_question_authors:\n  - alice\n",
-      getPR: async () => prWithAuthor(""),
-    });
-    await expect(publishPiPersistedReview(faulty, cfg(), row, () => undefined, store)).rejects.toThrow(
-      /PR author unreadable/
-    );
-    expect(state.writes).toEqual({ reviews: 0, comments: 0, statuses: 0 });
-    expect((await store.get(row.id))?.recoveryOutcome ?? null).toBeNull();
-    const healthy = policyForge(state, {
-      prNumber: row.prNumber,
-      repoYaml: "blocking_question_authors:\n  - alice\n",
-      getPR: async () => prWithAuthor("alice"),
-    });
-    await publishPiPersistedReview(healthy, cfg(), row, () => undefined, store);
-    expect(statusesOf(state).at(-1)).toEqual({ state: "failure", description: "1 open question" });
-  });
-
-  test("no-saved-outcome fallback verdict and inline-alone recovery derive round-three advisory success (jumi#1443)", async () => {
-    const seedPriors = (state: ForgeEffects, rowId: number) => {
-      const marker = `<!-- jumi-review:${OWNER}/${REPO}#${rowId} -->`;
-      const prior = (id: number, priorRow: number, at: string, text: string) =>
-        ({
-          id,
-          body:
-            `${marker}\n<!-- jumi-review-row: ${priorRow} -->\n### Jumi review\n\n` +
-            `Reviewed commit: \`${HEAD}\`\n\n${RUNNER}\n\n${text}\n\n<!-- jumi-check: success -->`,
-          user: { login: BOT },
-          state: "APPROVED",
-          commit_id: HEAD,
-          submitted_at: at,
-        }) as PullReview;
-      state.reviews.push(prior(201, 91, "2026-01-01T00:00:01Z", "prior one"));
-      state.reviews.push(prior(202, 92, "2026-01-01T00:00:02Z", "prior two"));
-      state.reviews.push({
-        id: 203,
-        body: "",
-        user: { login: BOT },
-        state: "COMMENTED",
-        commit_id: HEAD,
-        submitted_at: "2026-01-01T00:00:03Z",
-      } as PullReview);
-      state.inlines.push({
-        id: 9001,
-        body: `🟡 risk: race in cache\n\n${marker}`,
-        path: "src/demo.ts",
-        new_position: 1,
-        pull_request_review_id: 203,
-        user: { login: BOT },
-        html_url: `https://gitea.example/${OWNER}/${REPO}/pulls/${rowId}#issuecomment-9001`,
-      } as InlineComment);
-      return marker;
-    };
-    // Fallback comment verdict present, status missing: publish only the status.
-    {
-      const store = new MemoryReviewJobStore();
-      const row = await seedRow(store, RISK_ONLY);
-      const state = effects();
-      const marker = seedPriors(state, row.prNumber);
-      state.comments.push(
-        makeComment({
-          id: 777,
-          body:
-            `${marker}\n<!-- jumi-review-row: ${row.id} -->\n### Jumi review\n\n` +
-            `Reviewed commit: \`${HEAD}\`\n\n${RUNNER}\n\nsee inline\n\n<!-- jumi-check: success -->`,
-          user: makeUser({ login: BOT }),
-          created_at: "2026-01-01T00:00:04Z",
-          updated_at: "2026-01-01T00:00:04Z",
-        })
-      );
-      const api = policyForge(state, { prNumber: row.prNumber });
-      await publishPiPersistedReview(api, cfg(), row, () => undefined, store);
-      expect(state.writes).toEqual({ reviews: 0, comments: 0, statuses: 1 });
-      expect(statusesOf(state)).toEqual([{ state: "success", description: "1 non-blocking risk" }]);
-      expect((await store.get(row.id))?.recoveryOutcome?.state).toBe("success");
-      // Replay with both effects present writes nothing.
-      await publishPiPersistedReview(api, cfg(), row, () => undefined, store);
-      expect(state.writes).toEqual({ reviews: 0, comments: 0, statuses: 1 });
-    }
-    // Inline alone: the existing inline is reused, verdict + status post once.
-    {
-      const store = new MemoryReviewJobStore();
-      const row = await seedRow(store, RISK_ONLY);
-      const state = effects();
-      seedPriors(state, row.prNumber);
-      const api = policyForge(state, { prNumber: row.prNumber });
-      await publishPiPersistedReview(api, cfg(), row, () => undefined, store);
-      expect(state.writes.reviews).toBe(1);
-      expect(state.inlines).toHaveLength(1);
-      expect(statusesOf(state)).toEqual([{ state: "success", description: "1 non-blocking risk" }]);
-      expect((await store.get(row.id))?.recoveryOutcome?.state).toBe("success");
     }
   });
 

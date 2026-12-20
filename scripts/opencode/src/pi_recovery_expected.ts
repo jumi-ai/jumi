@@ -110,9 +110,11 @@ export async function resolvePiRecoveryOutcome(
   // in a successful verdict could block on it (jumi#1443): a missing or
   // blank login there cannot stand in for the author list check, so
   // withhold instead of deriving a green outcome. Questions that cannot
-  // block (failure/incomplete verdicts, maintainer questions) never need it.
+  // block (failure/incomplete verdicts, maintainer questions, or an empty
+  // effective blocking-author list, where no author can block) never need it.
   if (
     !prAuthor &&
+    (policy.blockingQuestionAuthors?.length ?? 0) > 0 &&
     !prepared.parsed.verdict.incomplete &&
     prepared.parsed.verdict.state === "success" &&
     countNonMaintainerQuestionFindings(prepared.cleanComment, { singleFilePath }) > 0

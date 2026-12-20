@@ -333,9 +333,17 @@ function cloneSettingValue(value: unknown): unknown {
   return value;
 }
 
-/** True when an effective load was built while the repository file was unreadable. */
+/**
+ * True when an effective load was built while the repository file was
+ * unreadable. The guarded valid fallback carries the marker on its
+ * settings, and an invalid owner file found in the same unreadable branch
+ * carries it on the invalid load, so strict readers can tell that branch
+ * apart from a readable invalid file (whose documented fail-open
+ * treatment is unchanged for non-strict callers, which check `invalid`
+ * first).
+ */
 export function isRepoUnreadableMergedLoad(load: RepoSettingsLoad): boolean {
-  if (load.state !== "valid") return false;
+  if (load.state === "missing") return false;
   return (load as Record<string, unknown>)[REPO_UNREADABLE_MARKER] === true;
 }
 
@@ -457,7 +465,14 @@ export async function loadRepoSettings(
       // An invalid owner file with no usable repository file denies: return
       // the owner-named error so callers fail closed (mode off, empty trust)
       // instead of throwing, which callers treat as unreadable (fail-open).
-      if (!ownerParsed.ok) return { state: "invalid", error: ownerParsed.error };
+      // The unreadable marker rides along so strict recovery (jumi#1443)
+      // withholds instead of mistaking this for a readable invalid file:
+      // the repository lists never landed, so no conclusive policy exists.
+      if (!ownerParsed.ok) {
+        const invalid = { state: "invalid", error: ownerParsed.error } as RepoSettingsLoad & Record<string, unknown>;
+        invalid[REPO_UNREADABLE_MARKER] = true;
+        return invalid;
+      }
       const guarded = applyUnreadableRepoSafeguards(ownerParsed.settings);
       return { state: "valid", ...guarded };
     }

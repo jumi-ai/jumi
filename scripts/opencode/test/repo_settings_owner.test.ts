@@ -516,6 +516,11 @@ describe("owner inheritance registry", () => {
     expect(load.state).toBe("invalid");
     if (load.state === "invalid") {
       expect(load.error).toContain("owner file");
+      // Marked as built in the unreadable-repository branch so strict
+      // recovery withholds instead of treating this like a readable
+      // invalid repository file (jumi#1443); non-strict callers that
+      // check `invalid` first keep the documented invalid treatment.
+      expect(isRepoUnreadableMergedLoad(load)).toBe(true);
       const { repoMode } = await import("../src/repo_settings.ts");
       expect(repoMode(load)).toBe("off");
     }

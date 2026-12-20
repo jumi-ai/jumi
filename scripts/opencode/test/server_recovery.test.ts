@@ -57,7 +57,9 @@ function raceInline(id: number, reviewId: number | undefined): InlineComment {
   } as InlineComment;
 }
 
-function row(): ReviewJobRecord {
+const ROW_CREATED_AT = Date.parse("2026-01-01T00:00:00Z");
+
+function row(createdAt: number = ROW_CREATED_AT): ReviewJobRecord {
   return {
     id: ROW_ID,
     owner: OWNER,
@@ -66,6 +68,7 @@ function row(): ReviewJobRecord {
     headSha: HEAD,
     resultMarkdown: MARKDOWN,
     resultRunner: RUNNER,
+    createdAt,
   } as unknown as ReviewJobRecord;
 }
 
@@ -137,7 +140,33 @@ describe("strict advisory history reconstruction (jumi#1443)", () => {
     expect(result.reviewRound).toBe(5);
   });
 
+  test("earlier round's orphan inline container predating this row stays in previous findings", async () => {
+    // An earlier round posted its inline batch at T(3) and then left no
+    // eligible verdict (its verdict POST failed or was dismissed), so the
+    // pure container sits after the preceding eligible review at T(2).
+    // It predates this row (created at T(4)), so ordering alone must not
+    // attribute it to this row: it stays in the history and the repeated
+    // risk is a previous finding, not a new round-three advisory.
+    const reviews = [
+      review(201, topBody(91, "prior one"), T(1)),
+      review(202, topBody(92, "prior two"), T(2)),
+      review(203, "", T(3)),
+      review(204, topBody(ROW_ID, "see inline"), T(5)),
+    ];
+    const result = await resolveSavedOutcomeAdvisoryInputs(
+      historyApi({ reviews, inlines: [raceInline(9001, 203)] }),
+      row(Date.parse(T(4))),
+      BOT,
+      { strict: true }
+    );
+    expect(result.reviewRound).toBe(3);
+    expect(result.previousFindings ?? []).toContain(RACE_LINE);
+  });
+
   test("inline alone (no own top-level verdict yet) is excluded from previous findings", async () => {
+    // The container at T(3) falls inside this row's window (the row was
+    // created at T(0) by the `row()` default), which is the positive
+    // evidence that this row first published the inline.
     const reviews = [
       review(201, topBody(91, "prior one"), T(1)),
       review(202, topBody(92, "prior two"), T(2)),
@@ -197,11 +226,14 @@ describe("strict advisory history reconstruction (jumi#1443)", () => {
       runner: RUNNER,
       harnessMode: "pi",
     });
+    // Forge times relative to the leased row's real creation time: the
+    // priors predate it, its own inline container and verdict follow it.
+    const at = (offsetMs: number) => new Date(leased.createdAt + offsetMs).toISOString();
     const reviews = [
-      review(201, topBody(91, "prior one"), T(1)),
-      review(202, topBody(92, "prior two"), T(2)),
-      review(203, "", T(3)),
-      review(204, topBody(leased.id, "see inline"), T(4)),
+      review(201, topBody(91, "prior one"), at(-2_000)),
+      review(202, topBody(92, "prior two"), at(-1_000)),
+      review(203, "", at(1_000)),
+      review(204, topBody(leased.id, "see inline"), at(2_000)),
     ];
     const api = makeReviewApi({
       listPullReviews: async () => reviews,

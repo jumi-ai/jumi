@@ -73,6 +73,12 @@ export async function resolveStrictAdvisoryInputs(
   botUsername: string
 ): Promise<{ previousFindings?: string[]; reviewRound?: number }> {
   const marker = markerFor(row.owner, row.repo, row.prNumber);
+  // Earliest instant this row could have published anything: its creation.
+  // A separate empty-body inline container created before it belongs to an
+  // earlier round (whose verdict may have failed or been dismissed, leaving
+  // no eligible review of its own), never to this row (jumi#1443).
+  const rowCreatedAtMs =
+    typeof row.createdAt === "number" && Number.isFinite(row.createdAt) && row.createdAt > 0 ? row.createdAt : null;
   const comments = await api.listIssueComments(row.owner, row.repo, row.prNumber);
   const reviews = await api.listPullReviews(row.owner, row.repo, row.prNumber);
   const inlines = await api.listPullReviewComments(row.owner, row.repo, row.prNumber, reviews);
@@ -229,8 +235,15 @@ export async function resolveStrictAdvisoryInputs(
     }
     // Separate empty-body container (the publisher's inline batch): it is
     // this row's only when every open inline in it is a current finding
-    // (a mixed batch belongs to an unidentifiable round) and it sits after
-    // the immediately preceding eligible review.
+    // (a mixed batch belongs to an unidentifiable round), it sits after
+    // the immediately preceding eligible review, and its creation falls
+    // inside this row's own window (at or after the row was created).
+    // Ordering after the preceding review alone does not prove ownership:
+    // an earlier round that posted its inline batch and then left no
+    // eligible verdict (the verdict POST failed, or it was later dismissed)
+    // leaves exactly such a pure container after the preceding review, and
+    // excluding it would drop a repeated finding from the previous
+    // findings, wrongly downgrading round three to advisory success.
     let impure = false;
     for (const sibling of inlinesByReviewId.get(reviewId) ?? []) {
       if (!loginEquals(sibling.user?.login, botUsername)) continue;
@@ -255,14 +268,25 @@ export async function resolveStrictAdvisoryInputs(
     if (afterPreceding === null && inlineAttributionMaterial) {
       withhold("empty review container cannot be ordered against the preceding review");
     }
+    // Positive window evidence: predating this row conclusively makes the
+    // container an earlier round's, so it stays in the history under
+    // ordinary eligibility; a missing container time or row creation time
+    // cannot establish ownership when the attribution is material.
+    if (containerItem.atMs === null || rowCreatedAtMs === null) {
+      if (inlineAttributionMaterial) {
+        withhold("empty review container creation cannot be placed inside this row's window");
+      }
+      continue;
+    }
+    if (containerItem.atMs < rowCreatedAtMs) continue;
     if (ownTopItem !== undefined) {
       const beforeOwn = compareTopItems(containerItem, ownTopItem);
       if (beforeOwn !== null && beforeOwn > 0) continue;
       // A cross-kind pair (fallback comment verdict) with equal or absent
-      // timestamps cannot be ordered directly; purity plus position after
-      // the preceding review still establishes ownership here, because the
-      // next eligible verdict is this row's and a later distinct round
-      // reuses these fingerprints instead of reposting them.
+      // timestamps cannot be ordered directly; purity, position after the
+      // preceding review and the creation window still establish ownership
+      // here, because the next eligible verdict is this row's and a later
+      // distinct round reuses these fingerprints instead of reposting them.
     }
     ownInlineIds.add(inline.id);
   }
