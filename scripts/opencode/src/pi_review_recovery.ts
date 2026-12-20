@@ -1,6 +1,6 @@
 /**
  * Idempotent top-level verdict + status recovery for Gitea Pi model reviews
- * (jumi#1218).
+ * (jumi#1218, jumi#1382).
  *
  * A completed Pi review can reach the forge before Jumi holds a durable
  * result: a lost POST response or an interrupted settlement leaves a visible
@@ -17,11 +17,11 @@
  *   handling, carry, worker publication and follow-up decisions are
  *   preserved as-is.
  * - Attribution is strict: marker + exact head SHA + bot author + runner
- *   stamp + matching `jumi-check` state. A pending CI status, an empty
- *   inline container, another author's artifact, or another review's green
- *   status never acknowledges this review. Historical rows without the new
- *   durable evidence stay readable but their ambiguous artifacts are never
- *   claimed.
+ *   stamp + matching `jumi-check` state and effective status description. A
+ *   pending CI status, an empty inline container, another author's artifact,
+ *   or another review's green status never acknowledges this review.
+ *   Historical rows without the new durable evidence stay readable but their
+ *   ambiguous artifacts are never claimed.
  * - An unknown forge response alone never authorizes a fallback comment or
  *   another POST: only a confirmed review rejection (self-review) may use
  *   the existing fallback path. When ownership, head, or prior effects
@@ -32,55 +32,18 @@
  *   stay on the forge.
  */
 
-import { piRecoveryEffectiveDescription, piRecoveryTruncatedDescription } from "./pi_recovery_expected.ts";
-import type { Check, Comment, PullReview } from "./ports.ts";
-import type { ReviewApi } from "./review.ts";
-import { CHECK_CONTEXT as REVIEW_CHECK_CONTEXT } from "./review.ts";
+import { piRecoveryEffectiveDescription, piRecoveryTruncatedDescription } from "./pi_recovery_description.ts";
+import { resolvePiRecoveryOutcome } from "./pi_recovery_expected.ts";
+import { findPiRecoveryStatus, findPiRecoveryVerdict } from "./pi_review_effects.ts";
+import type { ReviewApi, ReviewResult } from "./review.ts";
+import {
+  INCOMPLETE_NO_FINDINGS_REASON,
+  type PublishedReviewOutcome,
+  postedStatusOfOutcome,
+} from "./review_effective.ts";
 import type { ReviewJobRecord, ReviewJobStore } from "./review_jobs.ts";
+import type { SkipLatchStore } from "./skip_latches.ts";
 import { errorMessage } from "./util/error.ts";
-
-/** Verdict status context shared with `review.ts` (`CHECK_CONTEXT`). */
-const PI_RECOVERY_STATUS_CONTEXT = REVIEW_CHECK_CONTEXT;
-
-/** Placeholder description for the running status; never acknowledges a final verdict. */
-const RUNNING_STATUS_DESCRIPTION = "Jumi review is running";
-
-function markerFor(owner: string, repo: string, prNumber: number): string {
-  return `<!-- jumi-review:${owner}/${repo}#${prNumber} -->`;
-}
-
-function loginEquals(a: string | undefined, b: string | undefined): boolean {
-  if (!a || !b) return false;
-  return a.toLowerCase() === b.toLowerCase();
-}
-
-const REVIEWED_COMMIT_RE = /Reviewed commit:\s*`([0-9a-fA-F]{7,40})`/;
-const ROW_MARKER_RE = /<!--\s*jumi-review-row:\s*([^\s>]+)\s*-->/;
-const ROW_TARGET_RE = /#jumi-review-row-([^\s#&]+)\s*$/;
-const CHECK_STATE_RE = /<!--\s*jumi-check:\s*(success|failure)(?:\s*;\s*(?:(?!-->).)*?)?\s*-->/i;
-
-function reviewedHeadOf(body: string): string | undefined {
-  const match = REVIEWED_COMMIT_RE.exec(body);
-  return match?.[1];
-}
-
-function checkStateOf(body: string): "success" | "failure" | undefined {
-  const match = CHECK_STATE_RE.exec(body);
-  if (!match) return undefined;
-  return match[1]?.toLowerCase() === "success" ? "success" : "failure";
-}
-
-function _checkReasonOf(body: string): string | undefined {
-  const match = /<!--\s*jumi-check:\s*(?:success|failure)\s*;\s*((?:(?!-->).)*?)\s*-->/i.exec(body);
-  if (!match) return undefined;
-  return (match[1] ?? "").trim() || undefined;
-}
-
-/** True for pending (unsubmitted) Gitea/GitHub reviews; never a top-level verdict. */
-function isPendingReview(review: PullReview): boolean {
-  const blob = `${review.state ?? ""} ${review.type ?? ""}`.toLowerCase();
-  return blob.includes("pending");
-}
 
 /**
  * True when this row is eligible for Pi Gitea verdict/status recovery:
@@ -102,6 +65,8 @@ export function isPiGiteaRecoveryRow(
 export interface PiRecoveryAttribution {
   verdict?: { kind: "review" | "comment"; id: number };
   status?: { id?: number; state: string; description?: string };
+  /** Effective outcome used to recognize this recovery (saved or freshly derived). */
+  outcome?: PublishedReviewOutcome;
 }
 
 /**
@@ -175,186 +140,29 @@ export async function assertPiRecoveryHead(
   }
 }
 
-function verdictBodyMatches(opts: {
-  body: string;
-  marker: string;
-  headSha: string;
-  botUsername: string;
-  login: string | undefined;
-  runner: string | null | undefined;
-  expectedState: "success" | "failure" | undefined;
-  rowId: number | string;
-}): boolean {
-  if (!opts.body.includes(opts.marker)) return false;
-  const rowMatch = ROW_MARKER_RE.exec(opts.body);
-  if (!rowMatch || rowMatch[1] !== String(opts.rowId)) return false;
-  const head = reviewedHeadOf(opts.body);
-  if (!head || head !== opts.headSha) return false;
-  if (!loginEquals(opts.login, opts.botUsername)) return false;
-  // Another author's artifact never acknowledges: the login check above
-  // already rejects it; an empty body or a marker-only container also fails
-  // the header/trailer checks below.
-  if (!opts.body.includes("### Jumi review")) return false;
-  const state = checkStateOf(opts.body);
-  if (opts.expectedState !== undefined) {
-    if (state !== opts.expectedState) return false;
-  } else if (state === undefined) {
-    return false;
-  }
-  if (opts.runner) {
-    if (!opts.body.includes(opts.runner)) return false;
-  } else {
-    // Without runner attribution the artifact is ambiguous: historical rows
-    // lacking the new evidence must not claim it. Require the runner stamp
-    // line to be present in some form is too strict for old bodies, so
-    // instead require an exact finding trail? Conservative: do not claim.
-    return false;
-  }
-  return true;
-}
-
 /**
- * Recognize the top-level verdict attributable to this exact logical review.
- * Reads both submitted pull reviews and fallback issue comments; either form
- * satisfies the verdict effect. Returns undefined when the effect is known
- * to be missing. Throws when the forge read is inconclusive so callers make
- * no blind POST.
+ * Settle an incomplete-no-findings outcome whose failure status is already
+ * attributable: the publisher posts no verdict for this outcome, so a
+ * present status means recovery is done. Returns the skipped result, or
+ * undefined when the caller should publish the missing status. Throws on
+ * a moved/unreadable head (exact-head check only; no write is needed).
  */
-async function findPiRecoveryVerdict(opts: {
+export async function settlePiIncompleteNoFindings(opts: {
   api: ReviewApi;
-  owner: string;
-  repo: string;
-  prNumber: number;
-  headSha: string;
-  botUsername: string;
-  runner: string | null | undefined;
-  expectedState: "success" | "failure" | undefined;
-  rowId: number | string;
-}): Promise<{ kind: "review" | "comment"; id: number } | undefined> {
-  const marker = markerFor(opts.owner, opts.repo, opts.prNumber);
-  let reviews: PullReview[] | undefined;
+  row: Pick<ReviewJobRecord, "owner" | "repo" | "prNumber" | "headSha" | "id">;
+  logger: (message: string) => void;
+  outcome: PublishedReviewOutcome | undefined;
+  statusPresent: boolean;
+}): Promise<ReviewResult | undefined> {
+  if (!opts.outcome?.incompleteNoFindings || !opts.statusPresent) return undefined;
   try {
-    reviews = await opts.api.listPullReviews(opts.owner, opts.repo, opts.prNumber);
+    await assertPiRecoveryHead(opts.api, opts.row, { requireOpen: false });
   } catch (err) {
-    throw new Error(`pi recovery verdict unreadable: ${errorMessage(err)}`);
+    opts.logger(errorMessage(err));
+    throw err;
   }
-  let comments: Comment[] | undefined;
-  try {
-    comments = await opts.api.listIssueComments(opts.owner, opts.repo, opts.prNumber);
-  } catch (err) {
-    throw new Error(`pi recovery verdict unreadable: ${errorMessage(err)}`);
-  }
-  for (const review of reviews ?? []) {
-    if (!review || review.dismissed) continue;
-    if (isPendingReview(review)) continue;
-    const body = typeof review.body === "string" ? review.body : (review.content ?? "");
-    if (!body) continue;
-    if (
-      verdictBodyMatches({
-        body,
-        marker,
-        headSha: opts.headSha,
-        botUsername: opts.botUsername,
-        login: review.user?.login,
-        runner: opts.runner,
-        expectedState: opts.expectedState,
-        rowId: opts.rowId,
-      })
-    ) {
-      return { kind: "review", id: review.id };
-    }
-  }
-  for (const comment of comments ?? []) {
-    const body = comment.body ?? "";
-    if (!body) continue;
-    if (
-      verdictBodyMatches({
-        body,
-        marker,
-        headSha: opts.headSha,
-        botUsername: opts.botUsername,
-        login: comment.user?.login,
-        runner: opts.runner,
-        expectedState: opts.expectedState,
-        rowId: opts.rowId,
-      })
-    ) {
-      return { kind: "comment", id: comment.id };
-    }
-  }
-  return undefined;
-}
-
-/**
- * Recognize the verdict status attributable to this exact logical review.
- * Only a `jumi/opencode-review` status on this head with the expected
- * terminal state acknowledges the review. A pending CI status (other
- * context or the running placeholder), another author's artifact (statuses
- * carry no author, so the verdict-body attribution above owns identity),
- * or another review's green status (state/reason mismatch) never matches.
- * Throws when the status read is inconclusive.
- */
-async function findPiRecoveryStatus(opts: {
-  api: ReviewApi;
-  owner: string;
-  repo: string;
-  headSha: string;
-  expectedState: "success" | "failure" | undefined;
-  expectedReason: string | undefined;
-  rowId: number | string;
-}): Promise<Check | undefined> {
-  let statuses: Check[] | undefined;
-  try {
-    statuses = await opts.api.listCommitStatuses(opts.owner, opts.repo, opts.headSha);
-  } catch (err) {
-    throw new Error(`pi recovery status unreadable: ${errorMessage(err)}`);
-  }
-  const mine = (statuses ?? []).filter((status) => (status.context ?? "") === PI_RECOVERY_STATUS_CONTEXT);
-  if (mine.length === 0) return undefined;
-  const wantRowId = String(opts.rowId);
-  const wantDescription = opts.expectedReason;
-  for (const status of mine) {
-    const state = (status.state ?? status.status ?? "") as string;
-    if (!state) continue;
-    if (opts.expectedState !== undefined && state !== opts.expectedState) continue;
-    if (state === "pending") continue;
-    const description = (status.description ?? "").trim();
-    if (description === RUNNING_STATUS_DESCRIPTION) continue;
-    const target = (status.target_url ?? "").trim();
-    const rowFragment = ROW_TARGET_RE.exec(target)?.[1];
-    if (rowFragment !== wantRowId) continue;
-    if (wantDescription === undefined) continue;
-    if (description !== wantDescription) continue;
-    return status;
-  }
-  return undefined;
-}
-
-/** Single-file path for `L<n>:` findings; undefined keeps today's counting exactly. */
-async function singleFilePathForRecovery(
-  api: ReviewApi,
-  owner: string,
-  repo: string,
-  prNumber: number,
-  markdown: string
-): Promise<string | undefined> {
-  let needs = false;
-  for (const original of markdown.split(/\r?\n/)) {
-    const line = original.trim().replace(/^(?:[-*]|\d+\.)\s+/, "");
-    if (/^L\d+:\s+\S/.test(line)) {
-      needs = true;
-      break;
-    }
-  }
-  if (!needs) return undefined;
-  try {
-    const files = await api.getPRFiles(owner, repo, prNumber);
-    const names = [...new Set(files.map((file) => file.filename).filter((name) => typeof name === "string" && name))];
-    if (names.length === 1) return names[0];
-  } catch {
-    /* fail-open: count without the path */
-  }
-  return undefined;
+  opts.logger(`pi recovery row ${opts.row.id} incomplete-no-findings status already published: no further writes`);
+  return { status: "skipped", reason: INCOMPLETE_NO_FINDINGS_REASON };
 }
 
 /**
@@ -373,32 +181,75 @@ export async function readPiRecoveryAttribution(opts: {
   rowId: number | string;
   previousFindings?: readonly string[];
   reviewRound?: number;
+  savedOutcome?: PublishedReviewOutcome | null;
+  blockingQuestionAuthors?: readonly string[];
+  trustedSenderLogins?: readonly string[];
+  automergeEnabled?: boolean;
+  skipLatches?: SkipLatchStore;
+  log?: ((message: string) => void) | undefined;
 }): Promise<PiRecoveryAttribution> {
-  const singleFilePath = await singleFilePathForRecovery(opts.api, opts.owner, opts.repo, opts.prNumber, opts.markdown);
-  const effective = piRecoveryEffectiveDescription({
-    markdown: opts.markdown,
-    ...(opts.previousFindings ? { previousFindings: opts.previousFindings } : {}),
-    ...(opts.reviewRound !== undefined ? { reviewRound: opts.reviewRound } : {}),
-    ...(singleFilePath ? { singleFilePath } : {}),
-  });
-  const expectedTruncated = piRecoveryTruncatedDescription(effective.reason);
-  const verdict = await findPiRecoveryVerdict({
-    api: opts.api,
-    owner: opts.owner,
-    repo: opts.repo,
-    prNumber: opts.prNumber,
-    headSha: opts.headSha,
-    botUsername: opts.botUsername,
-    runner: opts.runner,
-    expectedState: effective.state,
-    rowId: opts.rowId,
-  });
+  let outcome = opts.savedOutcome ?? undefined;
+  if (!outcome) {
+    outcome = await resolvePiRecoveryOutcome({
+      api: opts.api,
+      owner: opts.owner,
+      repo: opts.repo,
+      prNumber: opts.prNumber,
+      rowId: opts.rowId,
+      markdown: opts.markdown,
+      runner: opts.runner,
+      ...(opts.previousFindings ? { previousFindings: opts.previousFindings } : {}),
+      ...(opts.reviewRound !== undefined ? { reviewRound: opts.reviewRound } : {}),
+      ...(opts.blockingQuestionAuthors ? { blockingQuestionAuthors: opts.blockingQuestionAuthors } : {}),
+      ...(opts.trustedSenderLogins ? { trustedSenderLogins: opts.trustedSenderLogins } : {}),
+      botUsername: opts.botUsername,
+      automergeEnabled: opts.automergeEnabled,
+      skipLatches: opts.skipLatches,
+      log: opts.log,
+    });
+  }
+  // Verdict trailer state and final posted status state differ when a hold
+  // posts `pending`: the verdict stays success/failure, the status is the
+  // hold. The incomplete-no-findings outcome posts no verdict at all.
+  let expectedState: "success" | "failure" | undefined;
+  let expectedStatusState: "success" | "failure" | "pending" | undefined;
+  let expectedTruncated: string | undefined;
+  let skipVerdictSearch = false;
+  if (outcome) {
+    expectedState = outcome.state;
+    expectedStatusState = postedStatusOfOutcome(outcome).state;
+    expectedTruncated = outcome.statusDescription;
+    skipVerdictSearch = outcome.incompleteNoFindings === true;
+    if (skipVerdictSearch) expectedState = undefined;
+  } else {
+    // `resolvePiRecoveryOutcome` returns undefined only for an incomplete
+    // verdict: no effective state/description exists to expect, so the
+    // attribution searches below run with both undefined (unchanged).
+    const effective = piRecoveryEffectiveDescription(opts.markdown);
+    expectedState = effective.state;
+    expectedStatusState = effective.state;
+    expectedTruncated = piRecoveryTruncatedDescription(effective.reason);
+  }
+  const attributionRunner = outcome?.runner ?? opts.runner;
+  const verdict = skipVerdictSearch
+    ? undefined
+    : await findPiRecoveryVerdict({
+        api: opts.api,
+        owner: opts.owner,
+        repo: opts.repo,
+        prNumber: opts.prNumber,
+        headSha: opts.headSha,
+        botUsername: opts.botUsername,
+        runner: attributionRunner,
+        expectedState,
+        rowId: opts.rowId,
+      });
   const status = await findPiRecoveryStatus({
     api: opts.api,
     owner: opts.owner,
     repo: opts.repo,
     headSha: opts.headSha,
-    expectedState: effective.state,
+    expectedState: expectedStatusState,
     expectedReason: expectedTruncated,
     rowId: opts.rowId,
   });
@@ -410,5 +261,6 @@ export async function readPiRecoveryAttribution(opts: {
       state: String(status.state ?? status.status ?? ""),
       ...(status.description !== undefined ? { description: status.description } : {}),
     };
+  if (outcome !== undefined) out.outcome = outcome;
   return out;
 }

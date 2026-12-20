@@ -2,6 +2,7 @@ import type { ServiceConfig } from "./config.ts";
 import { pickupPolicyForForge } from "./github_webhook.ts";
 import { enqueueFollowUpFromReview } from "./handover.ts";
 import type { ReviewApi, ReviewResult } from "./review.ts";
+import { parsePublishedReviewOutcome } from "./review_effective.ts";
 import type { ReviewJobStore } from "./review_jobs.ts";
 import { defaultForgeIdentity } from "./review_meta.ts";
 import type { SqlClient } from "./sql_client.ts";
@@ -102,6 +103,31 @@ async function listPendingHandovers(store: ReviewJobStore, limit = 100): Promise
 }
 
 /**
+ * Blocking question authors for a handover decision: a saved outcome's
+ * list is the effective list that produced the published verdict, so
+ * neither an immediate nor a resumed handover re-decides eligibility
+ * under changed deployment or owner/repository policy. Shared by
+ * `handoverFollowUp` and `resumePendingHandoffs`. Without a saved outcome
+ * the deployment fallback is only a baseline and the live union still
+ * applies (`authoritative: false`). GitHub keeps the live union exactly
+ * as before jumi#1382, so a saved outcome is never authoritative there
+ * (Pi one-shot no longer saves one for GitHub rows; this also covers any
+ * row persisted before that gate).
+ */
+export function savedEffectiveBlockingQuestionAuthors(
+  row: { recoveryOutcome?: unknown } | null | undefined,
+  fallback: readonly string[] | undefined,
+  forgeKind?: string | null
+): { blockingQuestionAuthors: readonly string[] | undefined; authoritative: boolean } {
+  if ((forgeKind ?? "gitea").trim().toLowerCase() === "github") {
+    return { blockingQuestionAuthors: fallback, authoritative: false };
+  }
+  const saved = parsePublishedReviewOutcome(row?.recoveryOutcome);
+  if (!saved) return { blockingQuestionAuthors: fallback, authoritative: false };
+  return { blockingQuestionAuthors: saved.blockingQuestionAuthors, authoritative: true };
+}
+
+/**
  * Finish owed handovers without spawning the reviewer or posting another
  * review. Only terminal review rows that can still hand over are drained:
  * queued/leased rows wait for the normal reclaim path to settle them first,
@@ -150,6 +176,7 @@ export async function resumePendingHandoffs(
         continue;
       }
       const published = { status: pending.publishedStatus } as ReviewResult;
+      const savedAuthors = savedEffectiveBlockingQuestionAuthors(row, config.blockingQuestionAuthors, config.forge);
       const result = await enqueueFollowUpFromReview({
         store,
         api,
@@ -158,7 +185,8 @@ export async function resumePendingHandoffs(
         published,
         markdown: row.resultMarkdown,
         maxFollowupRounds: config.maxFollowupRounds,
-        blockingQuestionAuthors: config.blockingQuestionAuthors,
+        blockingQuestionAuthors: savedAuthors.blockingQuestionAuthors,
+        blockingQuestionAuthorsEffective: savedAuthors.authoritative,
         logger,
         trust: {
           ...(config.webhookSecret ? { webhookSecret: config.webhookSecret } : {}),

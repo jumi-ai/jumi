@@ -43,6 +43,47 @@ export function isAutomergeOptedIn(
 }
 
 /**
+ * Resolve the review suggestion-hold opt-in for one PR: the publisher and
+ * the saved-outcome derivation share this so a snapshot taken before the
+ * first forge write decides the hold exactly as the publisher would.
+ * `no-automerge` vetoes whoever added it; an `automerge` label counts only
+ * when its labeller is admitted (see `isAutomergeLabelAdmitted`).
+ */
+export async function resolveSuggestionHoldOptIn(opts: {
+  api: Partial<Pick<AutomergeApi, "listIssueTimeline" | "getCollaboratorPermission">>;
+  owner: string;
+  repo: string;
+  prNumber: number;
+  issueNumber?: number;
+  botUsername: string;
+  settings: RepoSettingsLoad;
+  labels: AutomergeLabelList | null | undefined;
+  trustedSenderLogins?: readonly string[];
+  log?: (message: string) => void;
+}): Promise<{ optedIn: boolean; forcedByLabel: boolean }> {
+  const names = resolveLabelNames(opts.settings);
+  if (hasLabelCaseInsensitive(opts.labels, names.noAutomergeLabel)) return { optedIn: false, forcedByLabel: false };
+  if (hasLabelCaseInsensitive(opts.labels, names.automergeLabel)) {
+    const verdict = await isAutomergeLabelAdmitted({
+      api: opts.api as Pick<AutomergeApi, "listIssueTimeline" | "getCollaboratorPermission">,
+      owner: opts.owner,
+      repo: opts.repo,
+      prNumber: opts.prNumber,
+      issueNumber: opts.issueNumber,
+      automergeLabel: names.automergeLabel,
+      botUsername: opts.botUsername,
+      trustedSenderLogins: opts.trustedSenderLogins,
+      log: opts.log,
+    });
+    return {
+      optedIn: isAutomergeOptedIn(opts.settings, opts.labels, verdict.admitted),
+      forcedByLabel: verdict.admitted,
+    };
+  }
+  return { optedIn: isAutomergeOptedIn(opts.settings, opts.labels, false), forcedByLabel: false };
+}
+
+/**
  * Repository-relative paths left out of the review per the loaded
  * default-branch settings. Missing, invalid, or empty means no exclusions.
  * The settings file itself is never left out. Shared by the restore path

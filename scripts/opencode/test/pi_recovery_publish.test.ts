@@ -5,7 +5,7 @@ import type { Check, CheckPayload, Comment, PullReview } from "../src/ports.ts";
 import type { ReviewJobRecord, ReviewJobStore } from "../src/review_jobs.ts";
 import { publishPersistedJob } from "../src/server.ts";
 import { makeReviewApi } from "./fakes/forge.ts";
-import { makeBranch, makeComment, makePR } from "./fixtures.ts";
+import { makeBranch, makeComment, makeFile, makePR } from "./fixtures.ts";
 
 /**
  * Suppression coverage for Pi persisted-outcome recovery (jumi#1218):
@@ -92,6 +92,7 @@ function fakeForge(opts: {
   statuses: Check[];
   prState?: string;
   prMerged?: boolean;
+  headSettingsInvalid?: boolean;
 }) {
   const writes = { reviews: 0, comments: 0, commentUpdates: 0, submits: 0, statuses: 0 };
   const postedReviews: Array<{ body?: string }> = [];
@@ -131,6 +132,13 @@ function fakeForge(opts: {
       postedStatus = { ...status };
       return status;
     },
+    ...(opts.headSettingsInvalid
+      ? {
+          getPRFiles: async () => [makeFile({ filename: ".jumi.yml" })],
+          getRepoFile: async (_owner: string, repo: string) =>
+            repo === REPO ? { found: true as const, content: "automerge: 1\n" } : { found: false as const },
+        }
+      : {}),
   });
   return { api, writes, postedStatus: () => postedStatus, postedReviews, postedComments };
 }
@@ -180,6 +188,33 @@ describe("publishPiPersistedReview suppression", () => {
     expect(writes.reviews).toBe(1);
     expect(writes.statuses).toBe(1);
     expect(postedStatus()?.state).toBe("success");
+  });
+
+  test("saved success replay still fails an invalid head settings file instead of publishing green", async () => {
+    const { api, writes, postedStatus, postedReviews } = fakeForge({
+      reviews: [],
+      comments: [],
+      statuses: [],
+      headSettingsInvalid: true,
+    });
+    const saved = row();
+    saved.recoveryOutcome = {
+      version: 1,
+      state: "success",
+      reason: "No blocking issues",
+      statusDescription: "No blocking issues",
+      comment: "Looks good",
+      runner: RUNNER,
+    };
+    const result = await publishPiPersistedReview(api, config(), saved, () => undefined);
+    expect(result.status).toBe("skipped");
+    expect(result.reason).toContain(".jumi.yml is invalid");
+    expect(writes.reviews).toBe(0);
+    expect(writes.comments).toBe(0);
+    expect(postedReviews).toHaveLength(0);
+    expect(writes.statuses).toBe(1);
+    expect(postedStatus()?.state).toBe("failure");
+    expect(postedStatus()?.description).toContain(".jumi.yml is invalid");
   });
 
   test("both effects present on a merged PR still reports posted with no writes", async () => {
