@@ -4,7 +4,7 @@
  *
  * Only structured evidence qualifies: an HTTP 500-599 attached by the
  * GitHub REST client to its GET failure, or a typed/coded transport timeout
- * from that request. Message text alone (a provider 503, a hand-written
+ * the client attached to that GET request. Message text alone (a provider 503, a hand-written
  * `→ 503` string) never qualifies, and aborts never qualify. The evidence
  * rides on the thrown error so it survives seed preparation unchanged.
  *
@@ -27,11 +27,11 @@ export function isGithubPrReadExhaustedReason(reason: string | null | undefined)
 
 /** Structured evidence the GitHub REST client attaches to a failed request. */
 export interface GithubPrReadEvidence {
-  /** Request method as sent (`GET` for PR detail); absent on bare timeouts. */
+  /** Request method as sent (`GET` for PR detail). */
   method?: string | undefined;
   /** HTTP status for response failures. */
   status?: number | undefined;
-  /** True for a typed/coded transport timeout (no response received). */
+  /** True for a client-attached typed/coded transport timeout on this request. */
   timeout?: boolean | undefined;
   /** Valid `Retry-After` header delay in ms; reset headers never set this. */
   retryAfterMs?: number | undefined;
@@ -121,6 +121,10 @@ function errorCodeOf(value: unknown): string | undefined {
  * True for a typed or coded transport timeout: a `TimeoutError` (the
  * `AbortSignal.timeout` DOMException name) or a known timeout error code,
  * on the error itself or its direct cause. Message text never counts.
+ * This only recognises the error shape; qualification additionally
+ * requires the GitHub client to have attached GET evidence for the
+ * request that produced it (see `qualifyingGithubPrReadFailure`), so a
+ * token-fetch timeout with no attachment never qualifies.
  */
 export function isTypedOrCodedTimeout(err: unknown): boolean {
   let current: unknown = err;
@@ -160,21 +164,26 @@ function isServerErrorStatus(status: number | undefined): status is number {
  * client-attached rate-limit status (set on every GitHub error response)
  * counts as structured HTTP evidence without a method, because the only
  * callers are the named PR-detail GET sites. A typed/coded timeout counts
- * with or without an attachment. Aborts and every 4xx never qualify.
+ * only as client-attached GET timeout evidence: an unattached timeout
+ * (for example a GitHub App installation-token fetch, which runs before
+ * the request) never qualifies. Aborts and every 4xx never qualify.
  */
 export function qualifyingGithubPrReadFailure(err: unknown): GithubPrReadEvidence | undefined {
   if (isAbortLike(err)) return undefined;
   const evidence = githubPrReadEvidenceOf(err);
   if (evidence) {
     if (evidence.method !== undefined && evidence.method.toUpperCase() !== "GET") return undefined;
-    if (evidence.timeout === true) return evidence;
+    if (evidence.timeout === true) {
+      // Attached timeouts qualify only as GET evidence from the request
+      // itself (`GithubAPI` attaches `{ method, timeout: true }`).
+      return evidence.method?.toUpperCase() === "GET" ? evidence : undefined;
+    }
     if (isServerErrorStatus(evidence.status)) {
       if (evidence.method !== undefined && evidence.method.toUpperCase() !== "GET") return undefined;
       return evidence;
     }
     return undefined;
   }
-  if (!isAbortLike(err) && isTypedOrCodedTimeout(err)) return { timeout: true };
   const status = rateLimitStatusOf(err);
   if (isServerErrorStatus(status)) return { status };
   return undefined;

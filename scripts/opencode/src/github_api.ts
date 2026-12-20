@@ -790,7 +790,16 @@ export class GithubAPI {
       });
     }
     if (res.status === 204) return { body: undefined as T, headers: res.headers };
-    return { body: (await res.json()) as T, headers: res.headers };
+    try {
+      return { body: (await res.json()) as T, headers: res.headers };
+    } catch (err) {
+      // A typed/coded timeout while reading the response body (for
+      // example UND_ERR_BODY_TIMEOUT) is still a timeout from this
+      // request, so it carries the same attached evidence as a fetch
+      // timeout above. Other body errors keep their current handling.
+      if (isTypedOrCodedTimeout(err)) attachGithubPrReadEvidence(err, { method, timeout: true });
+      throw err;
+    }
   }
 
   private async requestText(path: string, maxBytes = LOG_MAX_BYTES): Promise<string> {

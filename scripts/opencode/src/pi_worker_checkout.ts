@@ -112,9 +112,29 @@ export async function preparePiWorkerCheckout(
       opts.api
     );
     const prReadEligible = isOrdinaryGithubFollowUpPrRead(opts);
+    const prNumber = opts.prNumber;
+    // Due infra-retry lease: fresh detail is validated inside the
+    // resolver, before its closed/merged skip, so malformed detail
+    // (missing state, malformed merged, ...) fails ordinarily for
+    // reclaim instead of settling as a terminal closed-PR skip.
+    // Confirmed obsolete detail still takes the PiClosedPrSkip path.
+    const dueRetryValidatePr =
+      prReadEligible && parseInfraMarker(opts.prevError)
+        ? (pr: Pull) => {
+            const validation = validateLivePrDetailForRetry(pr, opts.headSha ?? "", prNumber);
+            if (validation.status === "malformed") {
+              throw new Error(
+                `github PR detail malformed for ${opts.owner}/${opts.repo}#${prNumber}: ${validation.reason}`
+              );
+            }
+            if (validation.status === "obsolete") throw new PiClosedPrSkip(validation.reason);
+          }
+        : undefined;
     let resolved: Awaited<ReturnType<typeof resolvePrHeadForPiCheckout>>;
     try {
-      resolved = await resolvePrHeadForPiCheckout(getPR, opts.owner, opts.repo, opts.prNumber);
+      resolved = await resolvePrHeadForPiCheckout(getPR, opts.owner, opts.repo, prNumber, {
+        validatePr: dueRetryValidatePr,
+      });
     } catch (err) {
       // Ordinary follow-up checkout (jumi#1445): a qualifying GitHub
       // PR-detail 5xx/timeout defers this leased row on the shared infra
@@ -124,18 +144,6 @@ export async function preparePiWorkerCheckout(
         if (wait) throw wait;
       }
       throw err;
-    }
-    if (prReadEligible && parseInfraMarker(opts.prevError)) {
-      // Due infra-retry lease: fresh detail must be well-formed and on the
-      // stored head before any fetch; moved work takes the existing skip
-      // path and malformed detail fails ordinarily.
-      const validation = validateLivePrDetailForRetry(resolved.pr, opts.headSha ?? "", opts.prNumber);
-      if (validation.status === "malformed") {
-        throw new Error(
-          `github PR detail malformed for ${opts.owner}/${opts.repo}#${opts.prNumber}: ${validation.reason}`
-        );
-      }
-      if (validation.status === "obsolete") throw new PiClosedPrSkip(validation.reason);
     }
     const headRef = resolved.headRef;
     const headClone = resolved.headCloneUrl ?? cloneUrl;

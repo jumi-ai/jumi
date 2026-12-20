@@ -125,17 +125,39 @@ describe("github PR-read evidence qualification", () => {
     expect(qualifyingGithubPrReadFailure(err)?.status).toBe(503);
   });
 
-  test("typed and coded timeouts qualify; aborts and timeout text do not", () => {
-    expect(qualifyingGithubPrReadFailure(new DOMException("timed out", "TimeoutError"))?.timeout).toBe(true);
+  test("only client-attached GET timeout evidence qualifies; unattached timeouts do not", () => {
+    // A typed/coded timeout with no client-attached evidence (for example
+    // a token-fetch timeout, which happens before the request) never
+    // qualifies, however timeout-shaped the error is.
+    const domTimeout = new DOMException("timed out", "TimeoutError");
+    expect(qualifyingGithubPrReadFailure(domTimeout)).toBeUndefined();
+    expect(
+      qualifyingGithubPrReadFailure(attachGithubPrReadEvidence(domTimeout, { method: "GET", timeout: true }))?.timeout
+    ).toBe(true);
     const coded = Object.assign(new TypeError("fetch failed"), {
       cause: Object.assign(new Error("connect timeout"), { code: "UND_ERR_CONNECT_TIMEOUT" }),
     });
-    expect(qualifyingGithubPrReadFailure(coded)?.timeout).toBe(true);
+    expect(qualifyingGithubPrReadFailure(coded)).toBeUndefined();
+    expect(
+      qualifyingGithubPrReadFailure(attachGithubPrReadEvidence(coded, { method: "GET", timeout: true }))?.timeout
+    ).toBe(true);
     const timedOut = Object.assign(new Error("timed out"), { code: "ETIMEDOUT" });
-    expect(qualifyingGithubPrReadFailure(timedOut)?.timeout).toBe(true);
+    expect(qualifyingGithubPrReadFailure(timedOut)).toBeUndefined();
+    expect(
+      qualifyingGithubPrReadFailure(attachGithubPrReadEvidence(timedOut, { method: "GET", timeout: true }))?.timeout
+    ).toBe(true);
+    // Attached timeout evidence without a GET method is not GET evidence.
+    expect(
+      qualifyingGithubPrReadFailure(attachGithubPrReadEvidence(new Error("boom"), { timeout: true }))
+    ).toBeUndefined();
     expect(qualifyingGithubPrReadFailure(new DOMException("aborted", "AbortError"))).toBeUndefined();
     const abortedCoded = Object.assign(new Error("aborted"), { name: "AbortError" });
     expect(qualifyingGithubPrReadFailure(abortedCoded)).toBeUndefined();
+    expect(
+      qualifyingGithubPrReadFailure(
+        attachGithubPrReadEvidence(new DOMException("aborted", "AbortError"), { method: "GET", timeout: true })
+      )
+    ).toBeUndefined();
   });
 
   test("retry-after floor: valid raises, oversized caps at 60s, missing uses ladder", () => {
@@ -227,6 +249,72 @@ describe("github PR-read evidence from the real client", () => {
     const err = await tickError(() => api.getPR(OWNER, REPO, 7));
     expect(githubPrReadEvidenceOf(err)).toBeUndefined();
     expect(qualifyingGithubPrReadFailure(err)).toBeUndefined();
+    // Token-fetch timeouts run before the request and carry no attached
+    // evidence, so they keep token-failure handling instead of becoming
+    // PR-read deferrals on the infra ladder.
+    for (const tokenError of [
+      new DOMException("timed out", "TimeoutError"),
+      Object.assign(new TypeError("fetch failed"), {
+        cause: Object.assign(new Error("connect timeout"), { code: "UND_ERR_CONNECT_TIMEOUT" }),
+      }),
+      Object.assign(new Error("timed out"), { code: "ETIMEDOUT" }),
+    ]) {
+      const tokenApi = new GithubAPI({
+        auth: {
+          getInstallationToken: async () => {
+            throw tokenError;
+          },
+        },
+        apiUrl: "https://api.github.com",
+      });
+      const tokenErr = await tickError(() => tokenApi.getPR(OWNER, REPO, 7));
+      expect(githubPrReadEvidenceOf(tokenErr)).toBeUndefined();
+      expect(qualifyingGithubPrReadFailure(tokenErr)).toBeUndefined();
+      expect(githubPrReadWaitErrorFrom(tokenErr, true)).toBeUndefined();
+    }
+  });
+
+  test("response-body timeouts attach GET timeout evidence; other body errors do not", async () => {
+    const bodyTimeout = Object.assign(new Error("body timeout"), { code: "UND_ERR_BODY_TIMEOUT" });
+    const restoreTimeout = stubFetch(
+      async () =>
+        ({
+          ok: true,
+          status: 200,
+          headers: new Headers({ "content-type": "application/json" }),
+          json: async () => {
+            throw bodyTimeout;
+          },
+        }) as unknown as Response
+    );
+    try {
+      const api = new GithubAPI({ token: "tok", apiUrl: "https://api.github.com" });
+      const err = await tickError(() => api.getPR(OWNER, REPO, 7));
+      expect(githubPrReadEvidenceOf(err)).toMatchObject({ method: "GET", timeout: true });
+      expect(qualifyingGithubPrReadFailure(err)?.timeout).toBe(true);
+      expect(githubPrReadWaitErrorFrom(err, true)?.evidence.timeout).toBe(true);
+    } finally {
+      restoreTimeout();
+    }
+    const restoreBadBody = stubFetch(
+      async () =>
+        ({
+          ok: true,
+          status: 200,
+          headers: new Headers({ "content-type": "application/json" }),
+          json: async () => {
+            throw new SyntaxError("Unexpected token");
+          },
+        }) as unknown as Response
+    );
+    try {
+      const api = new GithubAPI({ token: "tok", apiUrl: "https://api.github.com" });
+      const err = await tickError(() => api.getPR(OWNER, REPO, 7));
+      expect(githubPrReadEvidenceOf(err)).toBeUndefined();
+      expect(qualifyingGithubPrReadFailure(err)).toBeUndefined();
+    } finally {
+      restoreBadBody();
+    }
   });
 });
 
@@ -529,6 +617,127 @@ describe("ordinary follow-up checkout and seed sites", () => {
         );
         expect(moved).toBeInstanceOf(PiClosedPrSkip);
         expect((moved as Error).message).toBe(`PR head changed from ${HEAD} to ${head}`);
+      } finally {
+        stop();
+      }
+    });
+  });
+
+  test("due-retry malformed checkout detail fails ordinarily, not as a closed-PR skip", async () => {
+    await withTempDirs(["jumi-pr-read-origin-", "jumi-pr-read-work-"], async (root, workRoot) => {
+      const { origin, head, stop } = await seedOrigin(root!);
+      const basePr = {
+        number: 7,
+        title: "Fix",
+        body: "",
+        state: "open",
+        html_url: "https://github.com/kirmanak/demo/pull/7",
+        user: { login: "jumi" },
+        head: {
+          ref: "feature",
+          sha: head,
+          repo: { full_name: `${OWNER}/${REPO}`, clone_url: `${origin}/${OWNER}/${REPO}.git` },
+        },
+        base: { ref: "main", sha: "base" },
+        merged: false,
+        created_at: "",
+        updated_at: "",
+      };
+      const dueOpts = { headSha: head, prevError: encodeInfraMarker(1, Date.now()) };
+      try {
+        // Healthy due-retry detail on the stored head still checks out.
+        const healthyDue = await preparePiWorkerCheckout(
+          checkoutOpts(
+            origin,
+            checkoutApi(origin, async () => basePr),
+            dueOpts
+          ),
+          join(workRoot!, "checkout"),
+          () => undefined
+        );
+        expect(healthyDue.branch).toBe("feature");
+        expect(healthyDue.headSha).toBe(head);
+        await healthyDue.cleanup();
+
+        // Missing state must not become a terminal closed-PR skip: the
+        // due-retry validator runs before the resolver's close check.
+        const missingState = await tickError(() =>
+          preparePiWorkerCheckout(
+            checkoutOpts(
+              origin,
+              checkoutApi(origin, async () => ({ ...basePr, state: undefined })),
+              dueOpts
+            ),
+            join(workRoot!, "checkout"),
+            () => undefined
+          )
+        );
+        expect(missingState).not.toBeInstanceOf(PiClosedPrSkip);
+        expect(isGithubPrReadWaitError(missingState)).toBe(false);
+        expect((missingState as Error).message).toContain("github PR detail malformed");
+        expect((missingState as Error).message).toContain("PR state missing");
+
+        // A truthy non-boolean merged flag is malformed, not merged work.
+        const malformedMerged = await tickError(() =>
+          preparePiWorkerCheckout(
+            checkoutOpts(
+              origin,
+              checkoutApi(origin, async () => ({ ...basePr, merged: "yes" })),
+              dueOpts
+            ),
+            join(workRoot!, "checkout"),
+            () => undefined
+          )
+        );
+        expect(malformedMerged).not.toBeInstanceOf(PiClosedPrSkip);
+        expect(isGithubPrReadWaitError(malformedMerged)).toBe(false);
+        expect((malformedMerged as Error).message).toContain("github PR detail malformed");
+        expect((malformedMerged as Error).message).toContain("PR merged state malformed");
+
+        // Confirmed obsolete detail keeps the existing skip settlement.
+        const closed = await tickError(() =>
+          preparePiWorkerCheckout(
+            checkoutOpts(
+              origin,
+              checkoutApi(origin, async () => ({ ...basePr, state: "closed" })),
+              dueOpts
+            ),
+            join(workRoot!, "checkout"),
+            () => undefined
+          )
+        );
+        expect(closed).toBeInstanceOf(PiClosedPrSkip);
+        expect((closed as Error).message).toBe("PR is closed");
+        const merged = await tickError(() =>
+          preparePiWorkerCheckout(
+            checkoutOpts(
+              origin,
+              checkoutApi(origin, async () => ({ ...basePr, merged: true })),
+              dueOpts
+            ),
+            join(workRoot!, "checkout"),
+            () => undefined
+          )
+        );
+        expect(merged).toBeInstanceOf(PiClosedPrSkip);
+        expect((merged as Error).message).toBe("PR is already merged");
+
+        // Outside a due retry the resolver keeps its existing close skip.
+        const notDue = await tickError(() =>
+          preparePiWorkerCheckout(
+            checkoutOpts(
+              origin,
+              checkoutApi(origin, async () => ({ ...basePr, state: undefined })),
+              {
+                headSha: head,
+              }
+            ),
+            join(workRoot!, "checkout"),
+            () => undefined
+          )
+        );
+        expect(notDue).toBeInstanceOf(PiClosedPrSkip);
+        expect((notDue as Error).message).toBe("PR is closed");
       } finally {
         stop();
       }
