@@ -1,5 +1,6 @@
 /**
- * Pi Gitea one-shot review pre-save outcome snapshot (jumi#1382).
+ * Pi one-shot review pre-save outcome snapshot for both forges
+ * (jumi#1382, jumi#1384).
  *
  * The effective verdict/status depends on mutable default-branch policy
  * (question-author lists, risk policy, suggestion cap, maintainer opt-out)

@@ -1,7 +1,7 @@
 /**
  * Shared parent-effective publication calculation for reviews (jumi#1382).
  *
- * `publishReviewResult` and Pi Gitea recovery must derive the same comment,
+ * `publishReviewResult` and Pi recovery must derive the same comment,
  * finding counts, trailer and status description from one saved outcome.
  * Keeping the pure derivation in one module prevents recovery from
  * re-implementing the publisher (question authors, risk policy, suggestion
@@ -453,7 +453,7 @@ export function truncatedStatusDescription(reason: string): string {
   });
 }
 
-/** Outcome computed before the first forge write for Pi Gitea recovery. */
+/** Outcome computed before the first forge write for Pi recovery. */
 export function derivePublishedReviewOutcome(input: {
   markdown: string;
   policy: EffectiveReviewPolicy & { suggestionCap: number };
