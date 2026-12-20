@@ -1120,38 +1120,39 @@ export async function runPiReviewJob(opts: PiReviewJobOptions): Promise<ReviewRe
         pr.head.ref
       ).catch(() => null);
       const piRunner = `pi:${hop.route.name}`;
-      // The saved-outcome snapshot is for Gitea Pi recovery only (jumi#1382):
-      // GitHub Pi rows keep the live publisher policy and handover decision
-      // exactly as before, so no snapshot is built or persisted for them.
+      // The saved-outcome snapshot covers Pi recovery on both forges
+      // (jumi#1382, jumi#1384): the posted-status decision — including a
+      // one-round suggestion hold or a maintainer-question hold — is
+      // persisted before the first forge write, so a lost response,
+      // restart or reclaim replays that exact decision instead of
+      // re-deriving it from a latch the first attempt already consumed.
       let piPublication: Awaited<ReturnType<typeof buildPiReviewPublication>> | undefined;
-      if ((opts.forgeKind ?? "gitea") !== "github") {
-        piPublication = await buildPiReviewPublication({
-          api: opts.api,
-          owner: opts.owner,
-          repo: opts.repo,
-          prNumber: opts.prNumber,
-          botUsername: opts.config.botUsername,
-          pullRequest: pr,
-          automergeEnabled: opts.automergeEnabled,
-          skipLatches: opts.skipLatches,
-          ...(pr.user?.login !== undefined ? { prAuthor: pr.user.login } : {}),
-          markdown: piMarkdownWithNote,
-          runner: piRunner,
-          files,
-          sameFamilyDisclosure: piSameFamilyDisclosure,
-          previousFindings: priorContext.previousFindings,
-          reviewRound: piReviewRound,
-          ...(escalationBypassCheck ? { escalationBypassCheck } : {}),
-          ...(opts.config.blockingQuestionAuthors
-            ? { blockingQuestionAuthors: opts.config.blockingQuestionAuthors }
-            : {}),
-          ...(opts.config.trustedSenderLogins ? { trustedSenderLogins: opts.config.trustedSenderLogins } : {}),
-          log,
-        }).catch((err) => {
-          log(`pi review outcome unavailable: ${errorMessage(err)}`);
-          return undefined;
-        });
-      }
+      piPublication = await buildPiReviewPublication({
+        api: opts.api,
+        owner: opts.owner,
+        repo: opts.repo,
+        prNumber: opts.prNumber,
+        botUsername: opts.config.botUsername,
+        pullRequest: pr,
+        automergeEnabled: opts.automergeEnabled,
+        skipLatches: opts.skipLatches,
+        ...(pr.user?.login !== undefined ? { prAuthor: pr.user.login } : {}),
+        markdown: piMarkdownWithNote,
+        runner: piRunner,
+        files,
+        sameFamilyDisclosure: piSameFamilyDisclosure,
+        previousFindings: priorContext.previousFindings,
+        reviewRound: piReviewRound,
+        ...(escalationBypassCheck ? { escalationBypassCheck } : {}),
+        ...(opts.config.blockingQuestionAuthors
+          ? { blockingQuestionAuthors: opts.config.blockingQuestionAuthors }
+          : {}),
+        ...(opts.config.trustedSenderLogins ? { trustedSenderLogins: opts.config.trustedSenderLogins } : {}),
+        log,
+      }).catch((err) => {
+        log(`pi review outcome unavailable: ${errorMessage(err)}`);
+        return undefined;
+      });
       throwIfPiShutdownInterrupted({ ...opts, kind: "review" });
       // Durable accepted outcome under current ownership before any verdict
       // write: recovery reuses this exact markdown/runner/record instead of

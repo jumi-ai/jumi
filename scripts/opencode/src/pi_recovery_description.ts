@@ -1,17 +1,23 @@
 /**
- * Fallback effective-status expectation for Pi Gitea recovery (jumi#1382).
+ * Effective-status description expectations for Pi recovery (jumi#1382,
+ * jumi#1384): the no-outcome fallback, forge-limited description forms,
+ * and the pending merge-hold description a success outcome would post.
  *
- * Used only when no saved or strictly resolved outcome exists.
- * `resolvePiRecoveryOutcome` returns a `PublishedReviewOutcome` for every
- * non-incomplete verdict (`derivePublishedReviewOutcome` returns
- * `undefined` only for `parsed.verdict.incomplete`), so this fallback only
- * ever runs on an incomplete markdown — where there is no effective state
- * or description to expect. The non-incomplete derivation lives solely in
- * `derivePublishedReviewOutcome`; duplicating it here would force every
- * policy/count change to mirror a second copy.
+ * The fallback is used only when no saved or strictly resolved outcome
+ * exists. `resolvePiRecoveryOutcome` returns a `PublishedReviewOutcome`
+ * for every non-incomplete verdict (`derivePublishedReviewOutcome`
+ * returns `undefined` only for `parsed.verdict.incomplete`), so this
+ * fallback only ever runs on an incomplete markdown — where there is no
+ * effective state or description to expect. The non-incomplete
+ * derivation lives solely in `derivePublishedReviewOutcome`; duplicating
+ * it here would force every policy/count change to mirror a second copy.
  */
 
+import type { PublishedReviewOutcome } from "./review_effective.ts";
 import { prepareReviewComment, truncatedStatusDescription } from "./review_effective.ts";
+import { GITHUB_STATUS_DESCRIPTION_MAX_CHARS, truncateStatusDescription } from "./status_description.ts";
+import { suggestionHoldPendingDescription } from "./suggestion_hold.ts";
+import { countMaintainerQuestionFindings, maintainerHoldPendingDescription } from "./verdict.ts";
 
 export function piRecoveryEffectiveDescription(markdown: string): {
   state: undefined;
@@ -30,4 +36,35 @@ export function piRecoveryEffectiveDescription(markdown: string): {
 export function piRecoveryTruncatedDescription(reason: string | undefined): string | undefined {
   if (reason == null) return undefined;
   return truncatedStatusDescription(reason);
+}
+
+/**
+ * Forge-limited form of an expected status description: outcome
+ * descriptions carry the publisher's Gitea-byte truncation, and the
+ * GitHub status adapter additionally truncates to its character limit,
+ * so a GitHub recovery must expect that stored form.
+ */
+export function piRecoveryForgeDescription(description: string, forgeKind?: string | null): string {
+  if ((forgeKind ?? "").trim().toLowerCase() !== "github") return description;
+  return truncateStatusDescription(description, { maxChars: GITHUB_STATUS_DESCRIPTION_MAX_CHARS });
+}
+
+/**
+ * The pending hold description this outcome would post, when its success
+ * verdict carries an open maintainer question or held suggestions.
+ * Maintainer text wins over suggestion text, mirroring the publisher.
+ */
+export function piRecoveryPendingHold(
+  outcome: PublishedReviewOutcome
+): { description: string; suggestion: boolean } | undefined {
+  const maintainerCount = countMaintainerQuestionFindings(outcome.comment, {
+    singleFilePath: outcome.singleFilePath,
+  });
+  const suggestions = outcome.suggestionPosted ?? 0;
+  const suggestionHeld = suggestions > 0 && (outcome.blockingQuestions ?? 0) === 0;
+  if (maintainerCount > 0) {
+    return { description: maintainerHoldPendingDescription(maintainerCount), suggestion: suggestionHeld };
+  }
+  if (suggestionHeld) return { description: suggestionHoldPendingDescription(suggestions), suggestion: true };
+  return undefined;
 }

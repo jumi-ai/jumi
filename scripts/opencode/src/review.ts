@@ -170,7 +170,7 @@ import {
   upsertStuckComment,
   upsertStuckText,
 } from "./stuck.ts";
-import { markSuggestionHoldConsumed, readSuggestionHold } from "./suggestion_hold.ts";
+import { consumeSuggestionHoldIfOpen, readSuggestionHold } from "./suggestion_hold.ts";
 import type { ReviewJob } from "./types.ts";
 import { errorMessage, isAbortError } from "./util/error.ts";
 import { loginEqualsNonEmpty } from "./util/login.ts";
@@ -2101,19 +2101,29 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
         suggestionHoldLatch: latch,
       },
     });
-  let finalStatus = computeFinalStatus(suggestionHoldLatch);
-  if (finalStatus.suggestionHoldPending && opts.skipLatches) {
+  // Consume the one-hold latch only after the forge accepts the pending
+  // hold status (below, or in the skip-status recovery branch where the
+  // attributable status is already accepted). Marking it consumed before
+  // that POST left a retry reading `consumed` and publishing plain
+  // success for the same review, dropping its outstanding hold.
+  let holdLatchToConsume: number | undefined;
+  const consumeSuggestionHoldLatch = async (count: number): Promise<void> => {
+    const store = opts.skipLatches;
+    if (!store) return;
     try {
-      await markSuggestionHoldConsumed(opts.skipLatches, latchKey, opts.expectedHeadSha, holdSuggestionCount);
+      await consumeSuggestionHoldIfOpen(store, latchKey, opts.expectedHeadSha, count);
       logDiagnostic(log, "review_suggestion_hold", {
         review: reviewLabel,
         head: opts.expectedHeadSha,
-        suggestions: holdSuggestionCount,
+        suggestions: count,
       });
     } catch (err) {
       log(`suggestion hold unavailable for ${reviewLabel}: ${errorMessage(err)}`);
-      finalStatus = computeFinalStatus("unavailable");
     }
+  };
+  const finalStatus = computeFinalStatus(suggestionHoldLatch);
+  if (finalStatus.suggestionHoldPending && opts.skipLatches) {
+    holdLatchToConsume = holdSuggestionCount;
   }
   state = finalStatus.state;
   description = finalStatus.description;
@@ -2147,8 +2157,9 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
   // shows where the verdict came from.
   // Saved-outcome replay: the posted status snapshot from the first
   // publication wins over any live hold evaluation, so recovery never
-  // turns a held or skip-noted status into a plain success. Consume the
-  // one-hold latch if this replay is the first to post the hold.
+  // turns a held or skip-noted status into a plain success. The one-hold
+  // latch is consumed below only once the forge is known to hold this
+  // status (posted here, or already attributable in the skip branch).
   if (
     opts.savedOutcome &&
     (opts.savedOutcome.postedState !== undefined || opts.savedOutcome.postedDescription !== undefined)
@@ -2156,19 +2167,13 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
     state = opts.savedOutcome.postedState ?? state;
     description = opts.savedOutcome.postedDescription ?? description;
     if (opts.savedOutcome.suggestionHoldPending && opts.skipLatches) {
-      try {
-        const hold = await readSuggestionHold(opts.skipLatches, latchKey);
-        if (!hold.consumed) {
-          await markSuggestionHoldConsumed(opts.skipLatches, latchKey, opts.expectedHeadSha, holdSuggestionCount);
-        }
-      } catch (err) {
-        log(`suggestion hold unavailable for ${reviewLabel}: ${errorMessage(err)}`);
-      }
+      holdLatchToConsume = holdSuggestionCount;
     }
   }
   if (opts.skipStatus) {
     // Idempotent Pi recovery: the attributable verdict status is already on
     // the forge, so no status POST is made for this effect.
+    if (holdLatchToConsume !== undefined) await consumeSuggestionHoldLatch(holdLatchToConsume);
     await logParentDiag(log, "post_review_done", { review: reviewLabel, status: result.status });
     return result;
   }
@@ -2181,6 +2186,7 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
     description,
     opts.reviewRowId != null ? (piStatusTargetUrlForRow(pr.html_url, opts.reviewRowId) ?? pr.html_url) : pr.html_url
   );
+  if (holdLatchToConsume !== undefined) await consumeSuggestionHoldLatch(holdLatchToConsume);
   await logParentDiag(log, "post_review_done", { review: reviewLabel, status: result.status });
   return result;
 }

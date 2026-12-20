@@ -1,6 +1,6 @@
 /**
- * Idempotent top-level verdict + status recovery for Gitea Pi model reviews
- * (jumi#1218, jumi#1382).
+ * Idempotent top-level verdict + status recovery for Pi model reviews on
+ * both forges (jumi#1218, jumi#1382, jumi#1384).
  *
  * A completed Pi review can reach the forge before Jumi holds a durable
  * result: a lost POST response or an interrupted settlement leaves a visible
@@ -10,8 +10,8 @@
  * effects that are still missing.
  *
  * Scope is deliberately narrow:
- * - Gitea Pi model reviews only (`harnessMode === "pi"`, non-GitHub forge).
- *   Legacy and GitHub behavior is untouched.
+ * - Pi model reviews only (`harnessMode === "pi"`) on either forge.
+ *   Legacy rows keep the existing blind-republish path untouched.
  * - Top-level verdict (submitted pull review or fallback issue comment) and
  *   its verdict status (`jumi/opencode-review` commit status) only. Inline
  *   handling, carry, worker publication and follow-up decisions are
@@ -19,9 +19,11 @@
  * - Attribution is strict: marker + exact head SHA + bot author + runner
  *   stamp + matching `jumi-check` state and effective status description. A
  *   pending CI status, an empty inline container, another author's artifact,
- *   or another review's green status never acknowledges this review.
- *   Historical rows without the new durable evidence stay readable but their
- *   ambiguous artifacts are never claimed.
+ *   or another review's green status never acknowledges this review. A
+ *   pending merge-hold status acknowledges this review only when the saved
+ *   outcome expects `pending`, or an attributable pending hold for this
+ *   exact row is on the forge. Historical rows without the new durable
+ *   evidence stay readable but their ambiguous artifacts are never claimed.
  * - An unknown forge response alone never authorizes a fallback comment or
  *   another POST: only a confirmed review rejection (self-review) may use
  *   the existing fallback path. When ownership, head, or prior effects
@@ -32,7 +34,12 @@
  *   stay on the forge.
  */
 
-import { piRecoveryEffectiveDescription, piRecoveryTruncatedDescription } from "./pi_recovery_description.ts";
+import {
+  piRecoveryEffectiveDescription,
+  piRecoveryForgeDescription,
+  piRecoveryPendingHold,
+  piRecoveryTruncatedDescription,
+} from "./pi_recovery_description.ts";
 import { resolvePiRecoveryOutcome } from "./pi_recovery_expected.ts";
 import { findPiRecoveryStatus, findPiRecoveryVerdict } from "./pi_review_effects.ts";
 import type { ReviewApi, ReviewResult } from "./review.ts";
@@ -40,24 +47,20 @@ import {
   INCOMPLETE_NO_FINDINGS_REASON,
   type PublishedReviewOutcome,
   postedStatusOfOutcome,
+  truncatedStatusDescription,
 } from "./review_effective.ts";
 import type { ReviewJobRecord, ReviewJobStore } from "./review_jobs.ts";
 import type { SkipLatchStore } from "./skip_latches.ts";
 import { errorMessage } from "./util/error.ts";
 
 /**
- * True when this row is eligible for Pi Gitea verdict/status recovery:
- * a Pi-harness review row with a durable markdown outcome on a non-GitHub
- * forge. Callers pass the effective forge kind (`config.forge`, default
- * gitea). Legacy rows, GitHub rows, and rows without a durable outcome
- * keep the existing paths untouched.
+ * True when this row is eligible for Pi verdict/status recovery on either
+ * forge: a Pi-harness review row with a durable markdown outcome. Legacy
+ * rows and rows without a durable outcome keep the existing paths
+ * untouched.
  */
-export function isPiGiteaRecoveryRow(
-  row: Pick<ReviewJobRecord, "harnessMode" | "resultMarkdown">,
-  forgeKind?: string | null
-): boolean {
+export function isPiRecoveryRow(row: Pick<ReviewJobRecord, "harnessMode" | "resultMarkdown">): boolean {
   if ((row.harnessMode ?? "legacy") !== "pi") return false;
-  if ((forgeKind ?? "gitea").trim().toLowerCase() === "github") return false;
   if (!row.resultMarkdown) return false;
   return true;
 }
@@ -118,8 +121,14 @@ export async function assertPiRecoveryHead(
   api: ReviewApi,
   row: Pick<ReviewJobRecord, "owner" | "repo" | "prNumber" | "headSha" | "id">,
   options?: { requireOpen?: boolean }
-): Promise<void> {
-  let pr: { head: { sha: string }; state: string; merged?: boolean };
+): Promise<{ title?: string; body?: string | null; head?: { ref?: string } }> {
+  let pr: {
+    title?: string;
+    body?: string | null;
+    head: { sha: string; ref?: string };
+    state: string;
+    merged?: boolean;
+  };
   try {
     pr = await api.getPR(row.owner, row.repo, row.prNumber);
   } catch (err) {
@@ -132,12 +141,15 @@ export async function assertPiRecoveryHead(
   if (current !== row.headSha) {
     throw new Error(`pi recovery withholds writes for row ${row.id}: head moved ${row.headSha} -> ${current}`);
   }
-  if (options?.requireOpen === false) return;
+  if (options?.requireOpen === false) {
+    return { title: pr.title, body: pr.body, head: pr.head };
+  }
   const state = (pr as { state?: string }).state;
   const merged = (pr as { merged?: boolean }).merged;
   if (merged === true || (typeof state === "string" && state !== "open")) {
     throw new Error(`pi recovery withholds writes for row ${row.id}: PR is ${merged === true ? "merged" : state}`);
   }
+  return { title: pr.title, body: pr.body, head: pr.head };
 }
 
 /**
@@ -186,6 +198,7 @@ export async function readPiRecoveryAttribution(opts: {
   trustedSenderLogins?: readonly string[];
   automergeEnabled?: boolean;
   skipLatches?: SkipLatchStore;
+  forgeKind?: string | null;
   log?: ((message: string) => void) | undefined;
 }): Promise<PiRecoveryAttribution> {
   let outcome = opts.savedOutcome ?? undefined;
@@ -218,7 +231,7 @@ export async function readPiRecoveryAttribution(opts: {
   if (outcome) {
     expectedState = outcome.state;
     expectedStatusState = postedStatusOfOutcome(outcome).state;
-    expectedTruncated = outcome.statusDescription;
+    expectedTruncated = piRecoveryForgeDescription(outcome.statusDescription, opts.forgeKind);
     skipVerdictSearch = outcome.incompleteNoFindings === true;
     if (skipVerdictSearch) expectedState = undefined;
   } else {
@@ -244,7 +257,7 @@ export async function readPiRecoveryAttribution(opts: {
         expectedState,
         rowId: opts.rowId,
       });
-  const status = await findPiRecoveryStatus({
+  let effectiveStatus = await findPiRecoveryStatus({
     api: opts.api,
     owner: opts.owner,
     repo: opts.repo,
@@ -253,13 +266,50 @@ export async function readPiRecoveryAttribution(opts: {
     expectedReason: expectedTruncated,
     rowId: opts.rowId,
   });
+  // No-saved-outcome rows: a freshly derived outcome reads the one-hold
+  // latch live, so a first attempt that already consumed it derives plain
+  // success even though its pending hold reached the forge. An attributable
+  // pending hold for this exact row (never a placeholder, unrelated CI, or
+  // an earlier row) restores the pending expectation instead of an early
+  // green. A saved outcome is authoritative and never overridden here.
+  if (
+    !opts.savedOutcome &&
+    outcome &&
+    !effectiveStatus &&
+    !outcome.incompleteNoFindings &&
+    outcome.state === "success" &&
+    postedStatusOfOutcome(outcome).state === "success"
+  ) {
+    const hold = piRecoveryPendingHold(outcome);
+    if (hold) {
+      const holdStatus = await findPiRecoveryStatus({
+        api: opts.api,
+        owner: opts.owner,
+        repo: opts.repo,
+        headSha: opts.headSha,
+        expectedState: "pending",
+        expectedReason: piRecoveryForgeDescription(truncatedStatusDescription(hold.description), opts.forgeKind),
+        rowId: opts.rowId,
+      });
+      if (holdStatus) {
+        outcome = {
+          ...outcome,
+          postedState: "pending",
+          postedDescription: hold.description,
+          statusDescription: truncatedStatusDescription(hold.description),
+          ...(hold.suggestion ? { suggestionHoldPending: true } : {}),
+        };
+        effectiveStatus = holdStatus;
+      }
+    }
+  }
   const out: PiRecoveryAttribution = {};
   if (verdict) out.verdict = verdict;
-  if (status)
+  if (effectiveStatus)
     out.status = {
-      ...(status.id !== undefined ? { id: status.id } : {}),
-      state: String(status.state ?? status.status ?? ""),
-      ...(status.description !== undefined ? { description: status.description } : {}),
+      ...(effectiveStatus.id !== undefined ? { id: effectiveStatus.id } : {}),
+      state: String(effectiveStatus.state ?? effectiveStatus.status ?? ""),
+      ...(effectiveStatus.description !== undefined ? { description: effectiveStatus.description } : {}),
     };
   if (outcome !== undefined) out.outcome = outcome;
   return out;

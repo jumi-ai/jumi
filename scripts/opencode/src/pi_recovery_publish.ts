@@ -5,6 +5,7 @@
  */
 
 import type { ServiceConfig } from "./config.ts";
+import { extractWorkingIssueNumber } from "./gitea_issues.ts";
 import {
   assertPiRecoveryHead,
   assertPiRecoveryOwnership,
@@ -15,6 +16,7 @@ import type { ReviewApi, ReviewResult } from "./review.ts";
 import { publishReviewResult } from "./review.ts";
 import { type PublishedReviewOutcome, parsePublishedReviewOutcome } from "./review_effective.ts";
 import type { ReviewJobRecord, ReviewJobStore } from "./review_jobs.ts";
+import { consumeSuggestionHoldIfOpen } from "./suggestion_hold.ts";
 import { errorMessage } from "./util/error.ts";
 
 /**
@@ -67,7 +69,37 @@ export async function publishPiPersistedReview(
     rowId: row.id,
     automergeEnabled: config.automergeEnabled,
     skipLatches: store?.skipLatches,
+    forgeKind: config.forge,
     log: logger,
+  };
+  // Both-effects-present recovery short-circuits the publisher, so a
+  // hold whose pending POST committed but whose reply (and latch
+  // consumption) was lost is consumed here instead: the attributable
+  // pending status on the forge is the evidence the hold was accepted.
+  const consumeRecoveredSuggestionHold = async (
+    holdOutcome: PublishedReviewOutcome | undefined,
+    headPr: { title?: string; body?: string | null; head?: { ref?: string } }
+  ): Promise<void> => {
+    const latchStore = store?.skipLatches;
+    if (!latchStore || !holdOutcome?.suggestionHoldPending) return;
+    const count = holdOutcome.suggestionPosted ?? 0;
+    if (count <= 0) return;
+    try {
+      await consumeSuggestionHoldIfOpen(
+        latchStore,
+        {
+          owner: row.owner,
+          repo: row.repo,
+          issueNumber:
+            extractWorkingIssueNumber({ title: headPr.title ?? "", body: headPr.body, head: headPr.head }) ??
+            row.prNumber,
+        },
+        row.headSha,
+        count
+      );
+    } catch (err) {
+      logger(`suggestion hold unavailable for row ${row.id}: ${errorMessage(err)}`);
+    }
   };
   // One advisory lookup + attribution assembly for both branches below.
   // Lazy (not eager above the store read) so a `savedOutcome` refreshed
@@ -131,12 +163,14 @@ export async function publishPiPersistedReview(
       // gate below before withholding.
       const done = await readAttribution();
       if (done.verdict !== undefined && done.status !== undefined) {
+        let headPr: Awaited<ReturnType<typeof assertPiRecoveryHead>>;
         try {
-          await assertPiRecoveryHead(api, row, { requireOpen: false });
+          headPr = await assertPiRecoveryHead(api, row, { requireOpen: false });
         } catch (err) {
           logger(errorMessage(err));
           throw err;
         }
+        await consumeRecoveredSuggestionHold(done.outcome, headPr);
         logger(`pi recovery row ${row.id} already succeeded: no further writes`);
         return { status: "posted" };
       }
@@ -178,12 +212,14 @@ export async function publishPiPersistedReview(
   const incompleteNoFindings = await settlePiIncompleteNoFindings({ api, row, logger, outcome, statusPresent });
   if (incompleteNoFindings) return incompleteNoFindings;
   if (verdictPresent && statusPresent) {
+    let headPr: Awaited<ReturnType<typeof assertPiRecoveryHead>>;
     try {
-      await assertPiRecoveryHead(api, row, { requireOpen: false });
+      headPr = await assertPiRecoveryHead(api, row, { requireOpen: false });
     } catch (err) {
       logger(errorMessage(err));
       throw err;
     }
+    await consumeRecoveredSuggestionHold(outcome, headPr);
     logger(
       `pi recovery row ${row.id} already published (${attribution.verdict?.kind} ${attribution.verdict?.id}, status ${attribution.status?.state}): no further writes`
     );

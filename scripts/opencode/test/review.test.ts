@@ -4537,6 +4537,55 @@ describe("suggestion hold", () => {
     expect(secondStatuses.at(-1)?.description).not.toContain("waiting for follow-up");
   });
 
+  test("a failed pending POST does not consume the hold; the retry posts and consumes it (jumi#1384)", async () => {
+    const { readSuggestionHold } = await import("../src/suggestion_hold.ts");
+    const latches = new MemorySkipLatchStore();
+    const failedStatuses: Array<{ state: string; description?: string }> = [];
+    const failingApi = reviewApi({
+      getPR: async () => makePR({ head: makeBranch({ sha: "headsha" }) }),
+      getPRFiles: async () => [makeFile()],
+      getRepoFile: async () => ({ found: true, content: "automerge: true\n" }),
+      createPullReview: async () => ({ id: 1 }),
+      createCommitStatus: async (_owner, _repo, _sha, status) => {
+        failedStatuses.push(status);
+        throw new Error("status POST lost");
+      },
+    });
+    await expect(
+      publishReviewResult({
+        ...holdOpts,
+        expectedHeadSha: "headsha",
+        resultMarkdown: suggestionMarkdown,
+        api: failingApi,
+        skipLatches: latches,
+        changedFiles: [{ filename: "src/foo.ts" }],
+      })
+    ).rejects.toThrow("status POST lost");
+    expect(failedStatuses.at(-1)).toMatchObject({
+      state: "pending",
+      description: "1 suggestion waiting for follow-up",
+    });
+    const key = { owner: holdOpts.owner, repo: holdOpts.repo, issueNumber: holdOpts.prNumber };
+    expect((await readSuggestionHold(latches, key)).consumed).toBeUndefined();
+    expect(failedStatuses.some((status) => status.state === "success")).toBe(false);
+
+    const retryStatuses: Array<{ state: string; description?: string }> = [];
+    await publishReviewResult({
+      ...holdOpts,
+      expectedHeadSha: "headsha",
+      resultMarkdown: suggestionMarkdown,
+      api: holdApi(retryStatuses, "automerge: true\n"),
+      skipLatches: latches,
+      changedFiles: [{ filename: "src/foo.ts" }],
+    });
+    expect(retryStatuses.at(-1)).toMatchObject({
+      state: "pending",
+      description: "1 suggestion waiting for follow-up",
+    });
+    expect((await readSuggestionHold(latches, key)).consumed).toBe(true);
+    expect(retryStatuses.some((status) => status.state === "success")).toBe(false);
+  });
+
   test("a non-automerge repo keeps today's success", async () => {
     const statuses: Array<{ state: string; description?: string }> = [];
     await publishReviewResult({

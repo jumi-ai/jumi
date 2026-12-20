@@ -48,6 +48,24 @@ export async function markSuggestionHoldConsumed(
   });
 }
 
+/**
+ * Consume the one hold for this latch generation unless a consumption
+ * already landed (by this row's first attempt, or by a newer row whose
+ * decision must not be replaced by a stale replay). Callers invoke this
+ * only once the forge is known to hold the pending status.
+ */
+export async function consumeSuggestionHoldIfOpen(
+  store: SkipLatchStore,
+  key: SkipLatchKey,
+  headSha: string,
+  count: number
+): Promise<void> {
+  const hold = await readSuggestionHold(store, key);
+  if (!hold.consumed) {
+    await markSuggestionHoldConsumed(store, key, headSha, count);
+  }
+}
+
 export function suggestionHoldPendingDescription(count: number): string {
   return `${count} suggestion${count === 1 ? "" : "s"} waiting for follow-up`;
 }

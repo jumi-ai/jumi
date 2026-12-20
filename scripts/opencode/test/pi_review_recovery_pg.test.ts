@@ -11,6 +11,11 @@ import type { PersistReviewResult } from "../src/review.ts";
 import { PgReviewJobStore, type ReviewJobRecord } from "../src/review_jobs.ts";
 import { reclaimExpiredJobs } from "../src/server.ts";
 import type { SqlClient } from "../src/sql_client.ts";
+import {
+  postSuggestionHoldSuccessOrThrow,
+  readSuggestionHold,
+  suggestionHoldCompletedDescription,
+} from "../src/suggestion_hold.ts";
 import { makeReviewApi } from "./fakes/forge.ts";
 import { makeBranch, makeComment, makeConfig, makeFile, makeJob, makePR, makeUser } from "./fixtures.ts";
 import { withEnv } from "./harness/env.ts";
@@ -244,6 +249,13 @@ const BUG_AND_RISK_STEPS: LoopbackStep[] = [
     args: { path: "src/demo.ts", line: 2, severity: "risk", title: "race", body: "race in cache" },
   },
   { tool: "jumi_set_verdict", args: { state: "failure" } },
+];
+const SUGGESTION_STEPS: LoopbackStep[] = [
+  {
+    tool: "jumi_add_finding",
+    args: { path: "src/demo.ts", line: 1, severity: "suggestion", title: "extract helper", body: "explain" },
+  },
+  { tool: "jumi_set_verdict", args: { state: "success" } },
 ];
 const MAINTAINER_STEPS: LoopbackStep[] = [
   {
@@ -614,6 +626,176 @@ describePg("Pi Gitea review recovery under the effective policy against real pos
         expect(rowStatuses(state)).toHaveLength(1);
         expect(await countFollowUps()).toBe(1);
         await rm(workdir, { recursive: true, force: true });
+      }
+    });
+  });
+
+  test("interrupted suggestion and maintainer holds replay once on both forges (jumi#1384)", async () => {
+    await withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" }, async () => {
+      const scenarios: Array<{
+        name: string;
+        steps: LoopbackStep[];
+        repoYaml?: string;
+        expectedDescription: string;
+        expectedHandoffs: number;
+        fault: () => Fault | undefined;
+        shouldReject: boolean;
+        releaseDescription: string;
+      }> = [
+        {
+          name: "suggestion hold interrupted before the pending POST",
+          steps: SUGGESTION_STEPS,
+          repoYaml: "automerge: true\n",
+          expectedDescription: "1 suggestion waiting for follow-up",
+          expectedHandoffs: 1,
+          fault: () => (info) => (info.kind === "status" ? "throw-before" : "ok"),
+          shouldReject: true,
+          releaseDescription: suggestionHoldCompletedDescription(1),
+        },
+        {
+          name: "suggestion hold with a lost pending reply",
+          steps: SUGGESTION_STEPS,
+          repoYaml: "automerge: true\n",
+          expectedDescription: "1 suggestion waiting for follow-up",
+          expectedHandoffs: 1,
+          fault: () => (info) => (info.kind === "status" ? "commit-then-throw" : "ok"),
+          shouldReject: true,
+          releaseDescription: suggestionHoldCompletedDescription(1),
+        },
+        {
+          name: "suggestion hold stopping before settlement",
+          steps: SUGGESTION_STEPS,
+          repoYaml: "automerge: true\n",
+          expectedDescription: "1 suggestion waiting for follow-up",
+          expectedHandoffs: 1,
+          fault: () => undefined,
+          shouldReject: false,
+          releaseDescription: suggestionHoldCompletedDescription(1),
+        },
+        {
+          name: "maintainer hold interrupted before the pending POST",
+          steps: MAINTAINER_STEPS,
+          expectedDescription: "waiting on maintainer: 1 question",
+          expectedHandoffs: 0,
+          fault: () => (info) => (info.kind === "status" ? "throw-before" : "ok"),
+          shouldReject: true,
+          releaseDescription: "maintainer question answered",
+        },
+        {
+          name: "maintainer hold with a lost pending reply",
+          steps: MAINTAINER_STEPS,
+          expectedDescription: "waiting on maintainer: 1 question",
+          expectedHandoffs: 0,
+          fault: () => (info) => (info.kind === "status" ? "commit-then-throw" : "ok"),
+          shouldReject: true,
+          releaseDescription: "maintainer question answered",
+        },
+        {
+          name: "maintainer hold stopping before settlement",
+          steps: MAINTAINER_STEPS,
+          expectedDescription: "waiting on maintainer: 1 question",
+          expectedHandoffs: 0,
+          fault: () => undefined,
+          shouldReject: false,
+          releaseDescription: "maintainer question answered",
+        },
+      ];
+      for (const forge of ["gitea", "github"] as const) {
+        for (const [index, scenario] of scenarios.entries()) {
+          await reset();
+          const workdir = await mkdtemp(join(tmpdir(), "jumi-pi-hold-recovery-pg-"));
+          await mkdir(join(workdir, "src"), { recursive: true });
+          await writeFile(join(workdir, "src", "demo.ts"), "old\n");
+          const state = effects();
+          let activeFault: Fault | undefined = scenario.fault();
+          const api = recordingForge(state, {
+            fault: () => activeFault,
+            ...(scenario.repoYaml !== undefined ? { repoYaml: scenario.repoYaml } : {}),
+          });
+          const row = await enqueueLease(`pg-hold-${forge}-${index}`);
+          let sessions = 0;
+          let rejected = false;
+          try {
+            await runPiReviewJob({
+              owner: OWNER,
+              repo: REPO,
+              prNumber: PR,
+              headSha: HEAD,
+              jobId: String(row.id),
+              forgeKind: forge,
+              automergeEnabled: true,
+              skipLatches: store.skipLatches,
+              config: jobRunConfig(workdir, []),
+              api,
+              logger: () => undefined,
+              deployment: { mode: "pi", catalog: catalog(), allowlist: ["route-a"] },
+              persist: async (saved) => {
+                await store.saveResult(row.id, "engine-1", saved as PersistReviewResult);
+              },
+              seams: seamsFor(workdir, scenario.steps, () => {
+                sessions += 1;
+              }),
+            });
+          } catch {
+            rejected = true;
+          }
+          expect({ forge, scenario: scenario.name, rejected }).toEqual({
+            forge,
+            scenario: scenario.name,
+            rejected: scenario.shouldReject,
+          });
+          expect(sessions).toBe(1);
+          const saved = await store.get(row.id);
+          expect(saved?.recoveryOutcome?.state).toBe("success");
+          expect(saved?.recoveryOutcome?.postedState).toBe("pending");
+          expect(saved?.recoveryOutcome?.statusDescription).toBe(scenario.expectedDescription);
+
+          activeFault = undefined;
+          await expireLease(row.id);
+          const reclaimConfig = makeConfig({
+            workdir,
+            home: workdir,
+            forge,
+            harnessMode: "pi",
+            blockingQuestionAuthors: [],
+            automergeEnabled: true,
+            maxJobAttempts: 5,
+          });
+          await reclaimExpiredJobs(store, api, reclaimConfig, () => undefined);
+          expect((await store.get(row.id))?.state).toBe("succeeded");
+          expect(topLevelReviews(state)).toHaveLength(1);
+          expect(rowStatuses(state)).toEqual([{ state: "pending", description: scenario.expectedDescription }]);
+          expect(await countFollowUps()).toBe(scenario.expectedHandoffs);
+          expect(sessions).toBe(1);
+          if (scenario.steps === SUGGESTION_STEPS) {
+            const hold = await readSuggestionHold(store.skipLatches, {
+              owner: OWNER,
+              repo: REPO,
+              issueNumber: 12,
+            });
+            expect(hold.consumed).toBe(true);
+            expect(hold.headSha).toBe(HEAD);
+          }
+
+          // Reclaim twice more: no inference rerun, no extra handoff, no
+          // second pending effect, and never an early green.
+          const writesBefore = { ...state.writes };
+          await reclaimExpiredJobs(store, api, reclaimConfig, () => undefined);
+          await reclaimExpiredJobs(store, api, reclaimConfig, () => undefined);
+          expect(state.writes).toEqual(writesBefore);
+          expect(await countFollowUps()).toBe(scenario.expectedHandoffs);
+          expect(sessions).toBe(1);
+
+          // One authorized release resolves the hold; replaying after it
+          // must not rearm the pending status.
+          await postSuggestionHoldSuccessOrThrow(api, OWNER, REPO, HEAD, scenario.releaseDescription);
+          expect(rowStatuses(state).at(-1)).toEqual({ state: "success", description: scenario.releaseDescription });
+          const writesAfterRelease = { ...state.writes };
+          await reclaimExpiredJobs(store, api, reclaimConfig, () => undefined);
+          expect(state.writes).toEqual(writesAfterRelease);
+          expect(rowStatuses(state).filter((status) => status.state === "pending")).toHaveLength(1);
+          await rm(workdir, { recursive: true, force: true });
+        }
       }
     });
   });
