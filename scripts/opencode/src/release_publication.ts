@@ -5,6 +5,8 @@
  * publication to the exact digests an eval ran.
  */
 
+import { parseVersionTag } from "./semver.ts";
+
 interface GitHubRefObject {
   sha?: string;
   type?: string;
@@ -217,7 +219,7 @@ export function validateGatePublicationBinding(opts: {
     };
   }
   const version = opts.version.trim();
-  if (!/^v\d+\.\d+\.\d+$/.test(version)) {
+  if (!parseVersionTag(version)) {
     return {
       ok: false,
       reason: "version-mismatch",

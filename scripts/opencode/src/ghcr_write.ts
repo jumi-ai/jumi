@@ -5,14 +5,9 @@
  * `ghcr_manifest.ts` by the file-size ratchet; reads stay there.
  */
 
-import { exchangeGhcrToken, fetchGhcrManifest, type GhcrCallOpts, ghcrRepositoryOf } from "./ghcr_auth.ts";
+import { errorDetail, exchangeGhcrToken, fetchGhcrManifest, type GhcrCallOpts, ghcrRepositoryOf } from "./ghcr_auth.ts";
 import { digestOfManifestBytes, getGhcrManifestState, IMAGE_MEDIA_TYPES } from "./ghcr_manifest.ts";
 import { PROMOTE_DIGEST_RE } from "./release_publication.ts";
-
-function errorDetail(error: unknown): string {
-  const message = (error instanceof Error ? error.message : String(error)).replace(/[\r\n]+/g, " ").trim();
-  return message.length > 200 ? `${message.slice(0, 200)}...` : message;
-}
 
 export type GhcrPutOutcome = { kind: "created" } | { kind: "unknown"; detail: string };
 

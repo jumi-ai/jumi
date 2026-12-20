@@ -1749,6 +1749,83 @@ describe("publication order 1-6 and half-finished holds over HTTP fakes", () => 
     );
   });
 
+  test("a published tuple Release whose latest move failed holds on step 6; exact latest clears", async () => {
+    const seedPublished =
+      (reviewerLatestBody: string) =>
+      (state: FakeRemote): void => {
+        seedExactVersion(state, "v1.0.1");
+        seedManifest(state, reviewerImage, "latest", reviewerLatestBody);
+        seedManifest(state, workerImage, "latest", workerBody);
+        state.releases.set("v1.0.1", { tag_name: "v1.0.1", draft: false });
+        state.refs.set("v1.0.1", { sha: "tagobj-published", type: "tag" });
+      };
+    const seedPublishedTuple = (state: FakeRemote, target: string, peeledSha: string): void => {
+      state.tagObjects.set("tagobj-published", peeledSha);
+      state.tagMessages.set(
+        "tagobj-published",
+        formatReleaseTagMessage({
+          version: "v1.0.1",
+          sha: target,
+          reviewerDigest,
+          workerDigest,
+          runId: "7",
+          attempt: "2",
+        })
+      );
+    };
+
+    // Step 5 created the Release, then the step-6 latest move stopped:
+    // the reviewer :latest is still on the previous digest.
+    await withServerRepo(seedPublished(otherBody), async ({ state, base, dir, target }) => {
+      seedPublishedTuple(state, target, target);
+      state.calls.length = 0;
+      const partial = await runCli(join(repoRoot, "scripts/opencode/src/nightly_release.ts"), partialArgs(), {
+        cwd: dir,
+        base,
+      });
+      expect(partial.code).toBe(0);
+      const outcome = JSON.parse(partial.stdout) as {
+        kind: string;
+        version: string;
+        tuple: { reviewerDigest: string } | null;
+        missingSteps: string[];
+      };
+      expect(outcome.kind).toBe("partial-release");
+      expect(outcome.version).toBe("v1.0.1");
+      expect(outcome.tuple?.reviewerDigest).toBe(reviewerDigest);
+      expect(outcome.missingSteps.some((s) => s.startsWith("6") && s.includes("reviewer"))).toBe(true);
+      expect(outcome.missingSteps.some((s) => s.startsWith("5"))).toBe(false);
+      expect(writes(state)).toEqual([]);
+    });
+
+    // Both :latest refs exact at the tuple digests: the release is complete.
+    await withServerRepo(seedPublished(reviewerBody), async ({ state, base, dir, target }) => {
+      seedPublishedTuple(state, target, target);
+      const partial = await runCli(join(repoRoot, "scripts/opencode/src/nightly_release.ts"), partialArgs(), {
+        cwd: dir,
+        base,
+      });
+      expect(partial.code).toBe(0);
+      expect(JSON.parse(partial.stdout)).toEqual({ kind: "clear" });
+    });
+
+    // A published tuple tag peeling to another commit than its tuple
+    // carries is not a complete release either.
+    await withServerRepo(seedPublished(reviewerBody), async ({ state, base, dir, target }) => {
+      seedPublishedTuple(state, target, OTHER_SHA);
+      state.calls.length = 0;
+      const partial = await runCli(join(repoRoot, "scripts/opencode/src/nightly_release.ts"), partialArgs(), {
+        cwd: dir,
+        base,
+      });
+      expect(partial.code).toBe(0);
+      const outcome = JSON.parse(partial.stdout) as { kind: string; missingSteps: string[] };
+      expect(outcome.kind).toBe("partial-release");
+      expect(outcome.missingSteps.some((s) => s.startsWith("2"))).toBe(true);
+      expect(writes(state)).toEqual([]);
+    });
+  });
+
   test("an older version publishing while a newer Release exists: no latest move, Release not latest", async () => {
     await withServerRepo(
       (state) => {

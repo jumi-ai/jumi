@@ -18,7 +18,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 /** Flattened, capped error text: never a raw response body (see `ghcr_manifest.ts`). */
-function errorDetail(error: unknown): string {
+export function errorDetail(error: unknown): string {
   const message = (error instanceof Error ? error.message : String(error)).replace(/[\r\n]+/g, " ").trim();
   return message.length > 200 ? `${message.slice(0, 200)}...` : message;
 }

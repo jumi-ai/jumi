@@ -12,13 +12,13 @@ import {
 } from "./release_allocation_check.ts";
 import { describeShaBinding } from "./release_binding.ts";
 import { type ReleaseTagTuple, verifyPublishedGitHubRelease } from "./release_publication.ts";
+import { parseVersionTag } from "./semver.ts";
 
 export { publishGitHubRelease, verifyPublishedGitHubRelease } from "./release_publication.ts";
 
 export const CONTRACT_PATH = "deploy/contract.md";
 export const REVIEWER_LOADER_PATH = "scripts/opencode/src/config.ts";
 export const WORKER_LOADER_PATH = "scripts/opencode/src/worker_config.ts";
-const SEMVER_TAG = /^v(\d+)\.(\d+)\.(\d+)$/;
 /** Env helpers the loaders call; their own declarations read the caller's `name`, not an env name. */
 const ENV_HELPERS = ["requireEnv", "requirePem", "optionalEnv", "intEnv", "csvEnv"];
 /** Call site of an env helper; the arguments are split by a paren scan, not by the regex. */
@@ -99,9 +99,7 @@ export interface ReleasePlan {
 }
 
 export function parseSemVerTag(tag: string): SemVer | null {
-  const match = SEMVER_TAG.exec(tag.trim());
-  if (!match) return null;
-  return { major: Number(match[1]), minor: Number(match[2]), patch: Number(match[3]) };
+  return parseVersionTag(tag);
 }
 
 export function formatSemVerTag(version: SemVer): string {

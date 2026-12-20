@@ -1,7 +1,8 @@
 /**
  * Half-finished release detection for the nightly gate: a semver tag
- * newer than the newest published Release, or a tag carrying the
- * publication tuple with no published Release, holds the night before
+ * newer than the newest published Release, a tag carrying the
+ * publication tuple with no published Release, or the newest published
+ * tuple tag whose `:latest` move never landed, holds the night before
  * target selection and writes nothing. Split out of
  * `release_allocation_check.ts` by the file-size ratchet.
  */
@@ -9,11 +10,7 @@
 import { type GhcrManifestState, getGhcrManifestState } from "./ghcr_manifest.ts";
 import {
   type AllocationSide,
-  compareVersions,
-  GITHUB_LIST_PAGE_SIZE,
-  isRecord,
-  parseVersionTag,
-  RELEASE_ALLOCATION_LIST_MAX_PAGES,
+  listSemVerTags,
   type RemoteAllocationRequest,
   remoteLookupDetail,
 } from "./release_allocation_check.ts";
@@ -24,12 +21,15 @@ import {
   parseReleaseTagTuple,
   type ReleaseTagTuple,
 } from "./release_receipt.ts";
+import { compareVersions, parseVersionTag } from "./semver.ts";
 
 /**
  * Half-finished release detection, run at the start of every night
  * before the already-released no-op and before selecting a target: a
- * semver tag newer than the newest published Release, or a tag carrying
- * the publication tuple with no published Release, holds the night and
+ * semver tag newer than the newest published Release, a tag carrying
+ * the publication tuple with no published Release, or the newest
+ * published tuple tag whose step-6 `:latest` move is missing (the
+ * Release was created, then publication stopped), holds the night and
  * writes nothing. The report names the tag, its tuple, and which of
  * publication steps 3–6 are missing (a post-reservation GHCR conflict
  * included) — distinct from allocation-time occupancy. Automatic
@@ -94,12 +94,33 @@ async function detectPartialRelease(deps: PartialReleaseDeps): Promise<PartialRe
           break;
         }
       }
+      if (!candidate && newestPublishedRelease !== null) {
+        // A release that stopped after step 5 (its Release exists) but
+        // before or during step 6 leaves `:latest` on the previous
+        // digest: the newest published tuple tag is the candidate, and
+        // the checks below report it half-finished instead of clear. A
+        // published tag with no tuple is a legacy/historical release;
+        // it cannot be verified against a tuple and stays clear.
+        const tag = tags.find((entry) => entry.version === newestPublishedRelease);
+        if (tag) {
+          const tuple = await deps.tagTuple(tag.version);
+          if (tuple) candidate = { version: tag.version, sha: tag.sha, tuple };
+        }
+      }
     }
     if (!candidate) return { kind: "clear" };
 
     const missingSteps: string[] = [];
     const conflicts: PartialReleaseConflict[] = [];
     if (candidate.tuple) {
+      if (
+        candidate.tuple.version !== candidate.version ||
+        candidate.tuple.sha.trim().toLowerCase() !== candidate.sha.trim().toLowerCase()
+      ) {
+        missingSteps.push(
+          `2 reserve tag (tag ${candidate.version} peels to ${candidate.sha}, tuple carries version=${candidate.tuple.version} sha=${candidate.tuple.sha})`
+        );
+      }
       const tupleDigests: Record<AllocationSide, string> = {
         reviewer: candidate.tuple.reviewerDigest,
         worker: candidate.tuple.workerDigest,
@@ -157,6 +178,13 @@ async function detectPartialRelease(deps: PartialReleaseDeps): Promise<PartialRe
         missingSteps.push("5 create GitHub Release");
       }
       missingSteps.push("6 move latest (tag carries no tuple to verify against)");
+    }
+
+    // The published fallback candidate is half-finished only when a
+    // step is actually missing: a newest published tuple tag whose
+    // version refs and `:latest` are all exact is a complete release.
+    if (publishedSet.has(candidate.version) && missingSteps.length === 0 && conflicts.length === 0) {
+      return { kind: "clear" };
     }
 
     const tupleSummary = candidate.tuple
@@ -222,33 +250,9 @@ function remotePartialReleaseDeps(opts: PartialReleaseRequest): PartialReleaseDe
   return {
     images,
     async listTags() {
-      const tags: Array<{ version: string; sha: string }> = [];
-      for (let page = 1; page <= RELEASE_ALLOCATION_LIST_MAX_PAGES; page += 1) {
-        const list = await client.request("GET", `/tags?per_page=${GITHUB_LIST_PAGE_SIZE}&page=${page}`);
-        if (list.status !== 200) {
-          throw new Error(`GitHub tags list page ${page} -> ${list.status} (${list.text.length} bytes)`);
-        }
-        const parsed = JSON.parse(list.text) as unknown;
-        if (!Array.isArray(parsed)) throw new Error("GitHub tags list response is not an array");
-        for (const entry of parsed) {
-          if (!isRecord(entry) || typeof entry.name !== "string") {
-            throw new Error("GitHub tags list entry is malformed");
-          }
-          if (!parseVersionTag(entry.name)) continue;
-          const commitSha =
-            isRecord(entry.commit) && typeof entry.commit.sha === "string" ? entry.commit.sha.trim().toLowerCase() : "";
-          if (!/^[0-9a-f]{40}$/.test(commitSha)) {
-            throw new Error(
-              `GitHub tag ${entry.name} does not carry a peeled commit sha (got ${commitSha.length} chars)`
-            );
-          }
-          tags.push({ version: entry.name, sha: commitSha });
-        }
-        if (parsed.length < GITHUB_LIST_PAGE_SIZE) return tags;
-      }
-      throw new Error(
-        `GitHub tags list exceeds the searched pages (bound: ${RELEASE_ALLOCATION_LIST_MAX_PAGES} pages)`
-      );
+      const listed = await listSemVerTags((method, path, body) => client.request(method, path, body));
+      if (listed.kind === "unknown") throw new Error(listed.detail);
+      return listed.tags;
     },
     async listReleases() {
       const versions = await listPublishedReleaseVersions(githubOpts);

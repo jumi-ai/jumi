@@ -30,6 +30,7 @@
 
 import { type GhcrManifestState, getGhcrManifestState } from "./ghcr_manifest.ts";
 import { createGitHubReleaseClient, PROMOTE_DIGEST_RE } from "./release_publication.ts";
+import { compareVersions, parseVersionTag } from "./semver.ts";
 
 /** Finite documented search bound: patch slots examined from the semver plan. */
 export const RELEASE_ALLOCATION_MAX_SLOTS = 100;
@@ -40,8 +41,8 @@ export const RELEASE_ALLOCATION_MAX_SLOTS = 100;
  * this repository's few hundred — while still failing closed instead of
  * paging forever if a list never ends.
  */
-export const RELEASE_ALLOCATION_LIST_MAX_PAGES = 100;
-export const GITHUB_LIST_PAGE_SIZE = 100;
+const RELEASE_ALLOCATION_LIST_MAX_PAGES = 100;
+const GITHUB_LIST_PAGE_SIZE = 100;
 
 export type AllocationSide = "reviewer" | "worker";
 type AllocationResource =
@@ -89,23 +90,10 @@ export type AllocationOutcome =
   | { kind: "inconsistent"; version: string; diagnostics: AllocationDiagnostic[] }
   | { kind: "exhausted"; version: string; diagnostics: AllocationDiagnostic[] };
 
-export function parseVersionTag(version: string): { major: number; minor: number; patch: number } | null {
-  const match = /^v(\d+)\.(\d+)\.(\d+)$/.exec(version.trim());
-  if (!match) return null;
-  return { major: Number(match[1]), minor: Number(match[2]), patch: Number(match[3]) };
-}
-
 function nextPatch(version: string): string {
   const parsed = parseVersionTag(version);
   if (!parsed) throw new Error(`cannot advance patch of ${JSON.stringify(version)}`);
   return `v${parsed.major}.${parsed.minor}.${parsed.patch + 1}`;
-}
-
-export function compareVersions(a: string, b: string): number {
-  const pa = parseVersionTag(a);
-  const pb = parseVersionTag(b);
-  if (!pa || !pb) return a < b ? -1 : a > b ? 1 : 0;
-  return pa.major - pb.major || pa.minor - pb.minor || pa.patch - pb.patch;
 }
 
 function diag(
@@ -388,7 +376,7 @@ export function allocationEvidence(diagnostics: readonly AllocationDiagnostic[])
 
 type FetchImpl = (input: string, init?: RequestInit) => Promise<Response>;
 
-export function isRecord(value: unknown): value is Record<string, unknown> {
+function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
@@ -399,6 +387,56 @@ function isGitHubNotFoundJson(text: string): boolean {
   } catch {
     return false;
   }
+}
+
+/**
+ * Paginated semver tag scan shared by allocation ownership and the
+ * start-of-night partial-release check: one request per 100 tags, and
+ * each entry's `commit.sha` is already the peeled commit (annotated
+ * tags included), so a scan costs a handful of requests instead of one
+ * tag-object GET per tag — hundreds of sequential calls against the
+ * runner token's hourly budget. A semver entry without a peeled 40-hex
+ * commit is `unknown` evidence, never skipped. Invalid JSON throws
+ * (a SyntaxError) so each caller reports it in its own wording.
+ */
+export async function listSemVerTags(
+  request: (method: string, path: string, body?: unknown) => Promise<{ status: number; text: string }>
+): Promise<{ kind: "ok"; tags: Array<{ version: string; sha: string }> } | { kind: "unknown"; detail: string }> {
+  const tags: Array<{ version: string; sha: string }> = [];
+  for (let page = 1; page <= RELEASE_ALLOCATION_LIST_MAX_PAGES; page += 1) {
+    const list = await request("GET", `/tags?per_page=${GITHUB_LIST_PAGE_SIZE}&page=${page}`);
+    if (list.status !== 200) {
+      return {
+        kind: "unknown",
+        detail: `GitHub tags list page ${page} -> ${list.status} (${list.text.length} bytes)`,
+      };
+    }
+    const parsed = JSON.parse(list.text) as unknown;
+    if (!Array.isArray(parsed)) {
+      return { kind: "unknown", detail: "GitHub tags list response is not an array" };
+    }
+    for (const entry of parsed) {
+      if (!isRecord(entry) || typeof entry.name !== "string") {
+        return { kind: "unknown", detail: "GitHub tags list entry is malformed" };
+      }
+      const version = entry.name;
+      if (!parseVersionTag(version)) continue;
+      const commitSha =
+        isRecord(entry.commit) && typeof entry.commit.sha === "string" ? entry.commit.sha.trim().toLowerCase() : "";
+      if (!/^[0-9a-f]{40}$/.test(commitSha)) {
+        return {
+          kind: "unknown",
+          detail: `GitHub tag ${version} does not carry a peeled commit sha (got ${commitSha.length} chars)`,
+        };
+      }
+      tags.push({ version, sha: commitSha });
+    }
+    if (parsed.length < GITHUB_LIST_PAGE_SIZE) return { kind: "ok", tags };
+  }
+  return {
+    kind: "unknown",
+    detail: `GitHub tags list exceeds the searched pages (bound: ${RELEASE_ALLOCATION_LIST_MAX_PAGES} pages)`,
+  };
 }
 
 /**
@@ -541,47 +579,11 @@ export function remoteAllocationDeps(opts: {
     },
     async tagsOwnedByTarget() {
       try {
-        // The paginated tag list gives one request per 100 tags and each
-        // entry's `commit.sha` is already the peeled commit (annotated
-        // tags included), so ownership costs a handful of requests
-        // instead of one tag-object GET per tag — hundreds of sequential
-        // calls against the runner token's hourly budget.
-        const versions: string[] = [];
-        for (let page = 1; page <= RELEASE_ALLOCATION_LIST_MAX_PAGES; page += 1) {
-          const tags = await client.request("GET", `/tags?per_page=${GITHUB_LIST_PAGE_SIZE}&page=${page}`);
-          if (tags.status !== 200) {
-            return {
-              kind: "unknown",
-              detail: `GitHub tags list page ${page} -> ${tags.status} (${tags.text.length} bytes)`,
-            };
-          }
-          const parsed = JSON.parse(tags.text) as unknown;
-          if (!Array.isArray(parsed)) {
-            return { kind: "unknown", detail: "GitHub tags list response is not an array" };
-          }
-          for (const entry of parsed) {
-            if (!isRecord(entry) || typeof entry.name !== "string") {
-              return { kind: "unknown", detail: "GitHub tags list entry is malformed" };
-            }
-            const version = entry.name;
-            if (!parseVersionTag(version)) continue;
-            const commitSha =
-              isRecord(entry.commit) && typeof entry.commit.sha === "string"
-                ? entry.commit.sha.trim().toLowerCase()
-                : "";
-            if (!/^[0-9a-f]{40}$/.test(commitSha)) {
-              return {
-                kind: "unknown",
-                detail: `GitHub tag ${version} does not carry a peeled commit sha (got ${commitSha.length} chars)`,
-              };
-            }
-            if (commitSha === targetSha) versions.push(version);
-          }
-          if (parsed.length < GITHUB_LIST_PAGE_SIZE) return { kind: "ok", versions };
-        }
+        const listed = await listSemVerTags((method, path, body) => client.request(method, path, body));
+        if (listed.kind === "unknown") return listed;
         return {
-          kind: "unknown",
-          detail: `GitHub tags list exceeds the searched pages (bound: ${RELEASE_ALLOCATION_LIST_MAX_PAGES} pages)`,
+          kind: "ok" as const,
+          versions: listed.tags.filter((tag) => tag.sha === targetSha).map((tag) => tag.version),
         };
       } catch (error) {
         return { kind: "unknown", detail: remoteLookupDetail("GitHub tags list", error) };

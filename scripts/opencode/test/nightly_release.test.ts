@@ -937,6 +937,10 @@ describe("nightly releasable target", () => {
     // selection (and thus before the already-released no-op), holding
     // with its report carried on a dedicated output line in the body.
     expect(yaml.indexOf("partial-release-check")).toBeLessThan(yaml.indexOf("releasable-sha"));
+    // The partial branch exits through write_summary, so its defaults
+    // and definition must exist before the check runs (set -u).
+    expect(yaml.indexOf('SKIPPED_JSON="[]"')).toBeLessThan(yaml.indexOf("partial-release-check"));
+    expect(yaml.indexOf("write_summary() {")).toBeLessThan(yaml.indexOf("partial-release-check"));
     expect(yaml).toContain('gout "decision=hold"');
     expect(yaml).toContain("partial-release: $(printf");
     expect(yaml).toContain("steps.gate.outputs.partial-report");

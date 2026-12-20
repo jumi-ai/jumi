@@ -9,7 +9,6 @@ import { getGhcrManifestState } from "./ghcr_manifest.ts";
 import { ensureGhcrVersionRef, putGhcrManifestFromDigest } from "./ghcr_write.ts";
 import { verifyPublishedGitHubRelease } from "./release_publication.ts";
 import {
-  compareReleaseVersions,
   createPublishedGitHubRelease,
   formatReleaseTagMessage,
   highestPublishedReleaseVersion,
@@ -17,6 +16,7 @@ import {
   type ReleaseTagTuple,
   reserveReleaseTag,
 } from "./release_receipt.ts";
+import { compareVersions } from "./semver.ts";
 
 type PublishGitHubOutcome = "published" | "already-published" | "conflict";
 
@@ -162,7 +162,7 @@ export async function publishGateReleaseInOrder(opts: {
   // tag + Release readback.
   const githubOpts = { apiUrl, token, owner, repo, fetchImpl };
   const highestBefore = highestPublishedReleaseVersion(await listPublishedReleaseVersions(githubOpts));
-  const makeLatest = highestBefore === null || compareReleaseVersions(expectedVersion, highestBefore) >= 0;
+  const makeLatest = highestBefore === null || compareVersions(expectedVersion, highestBefore) >= 0;
   const body = opts.body;
   const createdRelease = await createPublishedGitHubRelease({
     ...githubOpts,

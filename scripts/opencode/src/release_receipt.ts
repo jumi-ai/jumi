@@ -6,6 +6,7 @@
  */
 
 import { createGitHubReleaseClient, type GitHubRef, PROMOTE_DIGEST_RE } from "./release_publication.ts";
+import { compareVersions, parseVersionTag } from "./semver.ts";
 
 /** Machine-readable tuple carried in the reserved annotated tag's message. */
 export interface ReleaseTagTuple {
@@ -61,7 +62,7 @@ export function parseReleaseTagTuple(message: string | null | undefined): Releas
   const attempt =
     typeof record.attempt === "string" || typeof record.attempt === "number" ? String(record.attempt).trim() : "";
   if (
-    !/^v\d+\.\d+\.\d+$/.test(version) ||
+    !parseVersionTag(version) ||
     !/^[0-9a-f]{40}$/.test(sha) ||
     !PROMOTE_DIGEST_RE.test(reviewerDigest) ||
     !PROMOTE_DIGEST_RE.test(workerDigest) ||
@@ -254,20 +255,6 @@ export async function createPublishedGitHubRelease(opts: {
 
 const RELEASE_LIST_MAX_PAGES = 100;
 
-function parseSemVerParts(version: string): { major: number; minor: number; patch: number } | null {
-  const match = /^v(\d+)\.(\d+)\.(\d+)$/.exec(version.trim());
-  if (!match) return null;
-  return { major: Number(match[1]), minor: Number(match[2]), patch: Number(match[3]) };
-}
-
-/** Numeric semver comparison for `vX.Y.Z` tags (either side unparseable falls back to string order). */
-export function compareReleaseVersions(a: string, b: string): number {
-  const pa = parseSemVerParts(a);
-  const pb = parseSemVerParts(b);
-  if (!pa || !pb) return a < b ? -1 : a > b ? 1 : 0;
-  return pa.major - pb.major || pa.minor - pb.minor || pa.patch - pb.patch;
-}
-
 /**
  * Every published (non-draft) semver Release version, from the paginated
  * release list — never `/releases/latest`, whose pick is GitHub's own.
@@ -296,7 +283,7 @@ export async function listPublishedReleaseVersions(opts: {
       const record = entry as { tag_name?: unknown; draft?: unknown };
       if (typeof record.tag_name !== "string") throw new Error("GitHub release list entry is malformed");
       if (record.draft === true) continue;
-      if (parseSemVerParts(record.tag_name)) versions.push(record.tag_name);
+      if (parseVersionTag(record.tag_name)) versions.push(record.tag_name);
     }
     if (parsed.length < 100) return versions;
   }
@@ -307,8 +294,8 @@ export async function listPublishedReleaseVersions(opts: {
 export function highestPublishedReleaseVersion(versions: readonly string[]): string | null {
   let best: string | null = null;
   for (const version of versions) {
-    if (!parseSemVerParts(version)) continue;
-    if (best === null || compareReleaseVersions(version, best) > 0) best = version;
+    if (!parseVersionTag(version)) continue;
+    if (best === null || compareVersions(version, best) > 0) best = version;
   }
   return best;
 }
