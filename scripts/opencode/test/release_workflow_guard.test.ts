@@ -13,565 +13,209 @@ interface WorkflowViolation {
   kind: ForbiddenWrite;
 }
 
-type Assignments = Map<string, Set<string>>;
-
-/** Drop full-line YAML comments so explanatory prose cannot trip the write guards. */
-function stripComments(text: string): string {
-  return text
-    .split("\n")
-    .filter((line) => !line.trimStart().startsWith("#"))
-    .join("\n");
-}
-
-const SHA_PLACEHOLDER = "<sha>";
-
-const RELEASE_OR_TAG_ENDPOINT =
-  /(?:\/git\/refs\b|\/git\/tags\b|\/releases\b|\/api\/v1\/repos\/[^\s"'`]+\/(?:tags|releases)\b)/;
-const API_WRITE_METHOD =
-  /(?:-X\s*(?:POST|PUT|PATCH|DELETE)\b|--request(?:\s+|=)(?:POST|PUT|PATCH|DELETE)\b|--method(?:\s+|=)(?:POST|PUT|PATCH|DELETE)\b|\bmethod\s*[:=]\s*['"]?(?:POST|PUT|PATCH|DELETE)\b)/i;
-const CURL_BODY_FLAG =
-  /(?:^|\s)(?:--data(?:-[a-z]+)?(?:=|\s|$)|--json(?:=|\s|$)|--form(?:=|\s|$)|--upload-file(?:=|\s|$)|-[A-Za-z]*[dFT][A-Za-z]*(?=\s|$|=|@|['"]))/;
-const CURL_GET_FLAG = /(?:^|\s)(?:-G\b|--get\b)/;
-const GH_API_BODY_FLAG = /(?:^|\s)(?:-f|--field|-F|--raw-field|--input)(?:\s|=|$)/;
-
-const GIT_TAG_CREATE = /\bgit\s+(?:-C\s+\S+\s+)?tag\b(?!\s+(?:-l|--list)\b)/;
-const GH_RELEASE_CREATE = /\bgh\s+release\s+create\b/;
-const RELEASE_ACTION = /\b(?:softprops\/action-gh-release|ncipollo\/release-action|actions\/create-release)\b/;
-const RELEASE_TS_PUBLISH = /\brelease\.ts\s+(?:publish-github|publish)\b/;
-const GRAPHQL_TAG_OR_RELEASE_WRITE = /\b(?:createRef|createRelease)\b/;
-
-const CONTENTS_WRITE = /\bcontents\s*:\s*['"]?write\b/;
-const WRITE_ALL = /\bpermissions\s*:\s*['"]?write-all\b/;
-
+const SHA = "<sha>";
 const CANDIDATE_TAG_NAME = /^sha-(?:<sha>|[0-9a-f]{7,40})$/i;
 
-function isNightlyRelease(workflow: string): boolean {
-  return workflow === NIGHTLY_RELEASE_WORKFLOW;
-}
+/**
+ * Release-write tokens, matched as substrings anywhere on a comment-stripped
+ * line. The guard deliberately parses no workflow or shell grammar: a new
+ * legitimate construct goes in `GHCR_WRITE_ALLOWLIST` with a reason, and
+ * everything else fails closed.
+ */
+const GHCR_WRITE_TOKENS = [/build-push-action/i, /imagetools/i, /crane/i, /oras/i, /docker\s+push/i, /--push/i];
 
-function unquote(text: string): string {
-  let value = text.trim();
-  for (let pass = 0; pass < 2; pass++) {
-    if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
-      value = value.slice(1, -1);
-    }
-  }
-  return value;
-}
+const GIT_RELEASE_TOKENS = [
+  /--tags/i,
+  /git.*tag/i,
+  /gh\s+release/i,
+  /\/releases/i,
+  /\/git\/(?:refs|tags)/i,
+  /createRelease|createRef/i,
+  /action-gh-release|release-action|create-release/i,
+  /release\.ts\s+publish/i,
+];
 
-/** Extract a shell assignment's value: quoted string, or the first token. */
-function shellAssignmentValue(rest: string): string {
-  const text = rest.trim();
-  if (text.startsWith('"') || text.startsWith("'")) {
-    const quote = text[0];
-    let value = "";
-    for (let i = 1; i < text.length; i++) {
-      const ch = text[i];
-      if (quote === '"' && ch === "\\" && i + 1 < text.length) {
-        value += text[++i];
-        continue;
-      }
-      if (ch === quote) break;
-      value += ch;
-    }
-    return value;
-  }
-  const end = text.search(/[\s;&|]/);
-  return end === -1 ? text : text.slice(0, end);
-}
+const PERMISSION_WRITE_TOKENS = [/contents\s*:\s*['"]?write/i, /write-all/i];
 
 /**
- * Collect in-file variable values from YAML env entries, `$GITHUB_ENV` writes,
- * and shell assignments so tags/refspecs reached through a variable resolve.
+ * The only non-nightly workflows allowed to contain GHCR-write tokens, each
+ * with the reason it is safe. Every pushed tag in an allowlisted file must
+ * resolve to the `sha-<SHA>` candidate form; a tag or push flag the guard
+ * cannot resolve is a violation, not a pass.
  */
-function collectAssignments(body: string): Assignments {
-  const assignments: Assignments = new Map();
-  const add = (name: string, raw: string): void => {
-    const value = unquote(raw);
-    if (!value) return;
-    const existing = assignments.get(name) ?? new Set<string>();
-    existing.add(value);
-    assignments.set(name, existing);
-  };
+const GHCR_WRITE_ALLOWLIST: Record<string, string> = {
+  "jumi-worker-image.yml": "pushes only the sha-<SHA> candidate worker tag the probes verify",
+  "jumi-reviewer-image.yml": "pushes only the sha-<SHA> candidate reviewer tag the probes verify",
+  "opencode-checks.yml": "builds both images with load: true and never pushes",
+};
 
-  for (const line of body.split("\n")) {
-    // YAML env entry (`IMAGE: ...`); lowercase keys (name/uses/run/with) are skipped.
-    const yaml = /^\s*(?:-\s+)?([A-Z][A-Z0-9_]*):\s+(.+?)\s*$/.exec(line);
-    if (yaml) add(yaml[1], yaml[2]);
+type Assignments = Map<string, Set<string>>;
 
-    // Step output into $GITHUB_ENV: echo "KEY=value" >> "$GITHUB_ENV".
-    if (/\bGITHUB_ENV\b/.test(line) && line.includes(">>")) {
-      const before = line.slice(0, line.indexOf(">>"));
-      for (const match of before.matchAll(/\b([A-Z][A-Z0-9_]*)=([^\s"']+)/g)) {
-        add(match[1], match[2]);
-      }
-    }
-
-    // Shell assignment in a run step: KEY=value, KEY="value", KEY=$(...).
-    const shell = /^\s*(?:export\s+)?([A-Z][A-Z0-9_]*)=(.*)$/.exec(line);
-    if (shell) add(shell[1], shellAssignmentValue(shell[2]));
-  }
-  return assignments;
+/** A `#` at line start or after whitespace starts a YAML or shell comment. */
+function stripComment(line: string): string {
+  const index = line.search(/(?:^|\s)#/);
+  return index < 0 ? line : line.slice(0, index);
 }
 
-/** Expand in-file variables and `github.sha`; unresolved expressions stay visible. */
-function resolveValue(raw: string, assignments: Assignments): string {
-  let text = unquote(raw);
+function matchedLines(text: string, tokens: RegExp[]): string[] {
+  const lines: string[] = [];
+  for (const raw of text.split("\n")) {
+    const line = stripComment(raw);
+    if (line.trim() && tokens.some((token) => token.test(line))) lines.push(line);
+  }
+  return lines;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+/** Literal env values and `KEY=value` assignments in the file, for tag resolution. */
+function workflowEnv(doc: unknown): Assignments {
+  const env: Assignments = new Map();
+  const record = (name: string, value: string): void => {
+    if (name === "GITHUB_SHA" || !value) return;
+    const values = env.get(name) ?? new Set<string>();
+    values.add(value);
+    env.set(name, values);
+  };
+  const visit = (node: unknown): void => {
+    if (Array.isArray(node)) {
+      for (const item of node) visit(item);
+      return;
+    }
+    if (!isRecord(node)) return;
+    for (const [key, value] of Object.entries(node)) {
+      if (key === "env" && isRecord(value)) {
+        for (const [name, raw] of Object.entries(value)) {
+          if (typeof raw === "string") record(name, raw);
+        }
+      }
+      if (typeof value === "string") {
+        for (const match of value.matchAll(/\b([A-Z][A-Z0-9_]*)=(?:"([^"]*)"|'([^']*)'|([^\s"';]+))/g)) {
+          record(match[1], match[2] ?? match[3] ?? match[4] ?? "");
+        }
+      }
+      visit(value);
+    }
+  };
+  visit(doc);
+  return env;
+}
+
+/** Expand `${{ env.X }}`, `$X`, and `${{ github.sha }}`; ambiguous or unknown names stay unresolved. */
+function resolveValue(raw: string, env: Assignments): string {
   const lookup = (name: string): string | null => {
-    if (name === "GITHUB_SHA") return SHA_PLACEHOLDER;
-    const values = assignments.get(name);
+    if (name === "GITHUB_SHA") return SHA;
+    const values = env.get(name);
     if (!values || values.size !== 1) return null;
     return [...values][0];
   };
-  for (let pass = 0; pass < 12; pass++) {
-    let next = text;
-    next = next.replace(/\$\{\{\s*github\.sha\s*\}\}/gi, SHA_PLACEHOLDER);
-    next = next.replace(
-      /\$\{\{\s*env\.([A-Za-z_][A-Za-z0-9_]*)\s*\}\}/g,
-      (match: string, name: string) => lookup(name) ?? match
-    );
-    next = next.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (match: string, name: string) => lookup(name) ?? match);
-    next = next.replace(/\$([A-Za-z_][A-Za-z0-9_]*)/g, (match: string, name: string) => lookup(name) ?? match);
+  let text = raw.trim();
+  for (let pass = 0; pass < 10; pass++) {
+    const next = text
+      .replace(/\$\{\{\s*github\.sha\s*\}\}/gi, SHA)
+      .replace(/\$\{\{\s*env\.([A-Za-z_][A-Za-z0-9_]*)\s*\}\}/g, (match: string, name: string) => lookup(name) ?? match)
+      .replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (match: string, name: string) => lookup(name) ?? match)
+      .replace(/\$([A-Za-z_][A-Za-z0-9_]*)/g, (match: string, name: string) => lookup(name) ?? match);
     if (next === text) break;
     text = next;
   }
   return text;
 }
 
-function hasUnresolved(text: string): boolean {
-  return /[$`]|\{\{|\}\}|\s/.test(text);
-}
-
 function imageTag(ref: string): string | null {
   const base = ref.includes("@") ? ref.slice(0, ref.indexOf("@")) : ref;
-  const lastSlash = base.lastIndexOf("/");
-  const afterSlash = lastSlash >= 0 ? base.slice(lastSlash + 1) : base;
+  const afterSlash = base.slice(base.lastIndexOf("/") + 1);
   const colon = afterSlash.lastIndexOf(":");
   return colon < 0 ? null : afterSlash.slice(colon + 1);
 }
 
-function isCandidateTagName(tag: string): boolean {
-  return !hasUnresolved(tag) && CANDIDATE_TAG_NAME.test(tag);
-}
-
 function isCandidateImageRef(ref: string): boolean {
-  if (hasUnresolved(ref)) return false;
+  if (/[$`{}'"\s]/.test(ref)) return false;
   const tag = imageTag(ref);
-  return tag !== null && isCandidateTagName(tag);
+  return tag !== null && CANDIDATE_TAG_NAME.test(tag);
 }
 
-/** Split a shell line on quotes and operators, preserving quoted expressions. */
-function shellWords(text: string): string[] {
-  const words: string[] = [];
-  let current = "";
-  let quote: '"' | "'" | null = null;
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i];
-    if (quote) {
-      if (quote === '"' && ch === "\\" && i + 1 < text.length) {
-        current += text[++i];
-        continue;
-      }
-      if (ch === quote) quote = null;
-      else current += ch;
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      quote = ch;
-      continue;
-    }
-    if (/\s/.test(ch)) {
-      if (current) {
-        words.push(current);
-        current = "";
-      }
-      continue;
-    }
-    current += ch;
-  }
-  if (current) words.push(current);
-  return words;
+function isBuildPushAction(step: Record<string, unknown>): boolean {
+  return typeof step.uses === "string" && /build-push-action/i.test(step.uses);
 }
 
-function commandSegments(line: string): string[] {
-  const segments: string[] = [];
-  let current = "";
-  let quote: '"' | "'" | null = null;
-  let depth = 0;
-  const push = (): void => {
-    const text = current.trim();
-    if (text) segments.push(text);
-    current = "";
-  };
-  for (let i = 0; i < line.length; i++) {
-    const ch = line[i];
-    const next = line[i + 1];
-    if (quote) {
-      current += ch;
-      if (quote === '"' && ch === "\\" && i + 1 < line.length) {
-        current += line[++i];
-        continue;
-      }
-      if (ch === quote) quote = null;
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      quote = ch;
-      current += ch;
-      continue;
-    }
-    if (ch === "$" && next === "(") {
-      depth++;
-      current += ch;
-      continue;
-    }
-    if (ch === ")" && depth > 0) {
-      depth--;
-      current += ch;
-      continue;
-    }
-    if (depth === 0 && ch === ";") {
-      push();
-      continue;
-    }
-    if (depth === 0 && ch === "|") {
-      push();
-      if (next === "|") i++;
-      continue;
-    }
-    if (depth === 0 && ch === "&" && next === "&") {
-      push();
-      i++;
-      continue;
-    }
-    current += ch;
+function stepTags(step: Record<string, unknown>): string[] {
+  const inputs = isRecord(step.with) ? step.with : {};
+  const rawTags = inputs.tags;
+  if (typeof rawTags === "string") {
+    return rawTags
+      .split(/[\n,]/)
+      .map((tag) => tag.trim())
+      .filter(Boolean);
   }
-  push();
-  return segments;
+  if (Array.isArray(rawTags)) {
+    return rawTags
+      .filter((tag): tag is string => typeof tag === "string")
+      .map((tag) => tag.trim())
+      .filter(Boolean);
+  }
+  return [];
 }
 
-/** Join backslash continuations and split a run script into logical command lines. */
-function logicalCommandLines(script: string): string[] {
-  const result: string[] = [];
-  let buffer = "";
-  for (const raw of script.split("\n")) {
-    const line = raw.trim();
-    if (!line || line.startsWith("#")) continue;
-    if (line.endsWith("\\")) {
-      buffer += `${buffer ? " " : ""}${line.slice(0, -1).trimEnd()}`;
-      continue;
-    }
-    buffer += `${buffer ? " " : ""}${line}`;
-    result.push(buffer);
-    buffer = "";
-  }
-  if (buffer) result.push(buffer);
-  return result;
+/** A `docker/build-push-action` step is allowed only when it pushes resolvable candidate tags. */
+function stepPushesForbiddenGhcr(step: Record<string, unknown>, env: Assignments): boolean {
+  const inputs = isRecord(step.with) ? step.with : {};
+  const push = inputs.push === undefined ? "" : resolveValue(String(inputs.push), env).trim().toLowerCase();
+  // A push flag the guard cannot evaluate counts as pushing.
+  if (/[$`{}]/.test(push)) return true;
+  if (push === "" || push === "false") return false;
+  const tags = stepTags(step).map((tag) => resolveValue(tag, env));
+  if (tags.length === 0) return true;
+  return tags.some((tag) => !isCandidateImageRef(tag));
 }
 
-function extractRunScripts(body: string): string[] {
-  const lines = body.split("\n");
-  const scripts: string[] = [];
-  for (let i = 0; i < lines.length; i++) {
-    const match = /^(\s*)(?:-\s+)?run:\s*(.*)$/.exec(lines[i]);
-    if (!match) continue;
-    const keyIndent = match[1].length;
-    const rest = match[2].trim();
-    if (/^[|>][+-]?$/.test(rest) || rest === "") {
-      const scriptLines: string[] = [];
-      let j = i + 1;
-      for (; j < lines.length; j++) {
-        const line = lines[j];
-        if (!line.trim()) {
-          scriptLines.push("");
-          continue;
-        }
-        const indent = /^(\s*)/.exec(line)?.[1].length ?? 0;
-        if (indent <= keyIndent) break;
-        scriptLines.push(line);
-      }
-      scripts.push(scriptLines.join("\n"));
-      i = j - 1;
-    } else {
-      scripts.push(unquote(rest));
+/**
+ * An allowlisted workflow may only push `sha-<SHA>` candidate tags: every
+ * GHCR token line must be the `uses:` of a `docker/build-push-action` step,
+ * and every such step that pushes must resolve every tag to the candidate
+ * form. Anything the guard cannot parse or resolve is a violation.
+ */
+function allowlistedGhcrOk(text: string, ghcrLines: string[]): boolean {
+  let doc: unknown;
+  try {
+    doc = Bun.YAML.parse(text);
+  } catch {
+    return false;
+  }
+  if (!isRecord(doc) || !isRecord(doc.jobs)) return false;
+  const env = workflowEnv(doc);
+  const actionSteps: Array<Record<string, unknown>> = [];
+  for (const job of Object.values(doc.jobs)) {
+    if (!isRecord(job) || !Array.isArray(job.steps)) continue;
+    for (const step of job.steps) {
+      if (isRecord(step) && isBuildPushAction(step)) actionSteps.push(step);
     }
   }
-  return scripts;
-}
-
-function yamlListItemBlocks(body: string): string[] {
-  const blocks: string[] = [];
-  let current: string[] | null = null;
-  let currentIndent = -1;
-  const flush = (): void => {
-    if (current) {
-      blocks.push(current.join("\n"));
-      current = null;
-    }
-  };
-  for (const line of body.split("\n")) {
-    const item = /^(\s*)-\s/.exec(line);
-    if (item) {
-      const indent = item[1].length;
-      if (current && indent > currentIndent) {
-        current.push(line);
-        continue;
-      }
-      flush();
-      current = [line];
-      currentIndent = indent;
-      continue;
-    }
-    if (!current) continue;
-    const indent = /^(\s*)/.exec(line)?.[1].length ?? 0;
-    if (!line.trim() || indent > currentIndent) current.push(line);
-    else flush();
+  const actionUses = new Set(actionSteps.map((step) => step.uses as string));
+  // One GHCR token line per build-push-action step: a second token line, even
+  // a duplicated `uses:`, is a construct the guard does not evaluate.
+  if (ghcrLines.length !== actionSteps.length) return false;
+  for (const line of ghcrLines) {
+    const uses = /^\s*(?:-\s+)?uses:\s*['"]?(docker\/build-push-action[^\s'"]*)['"]?\s*$/.exec(line);
+    if (!uses || !actionUses.has(uses[1])) return false;
   }
-  flush();
-  return blocks;
-}
-
-function yamlFieldValues(block: string, key: string): string[] {
-  const lines = block.split("\n");
-  const values: string[] = [];
-  const pattern = new RegExp(`^(\\s*)${key}:\\s*(.*)$`);
-  for (let i = 0; i < lines.length; i++) {
-    const match = pattern.exec(lines[i]);
-    if (!match) continue;
-    const keyIndent = match[1].length;
-    const rest = match[2].trim();
-    if (/^[|>][+-]?$/.test(rest)) {
-      for (let j = i + 1; j < lines.length; j++) {
-        const line = lines[j];
-        if (!line.trim()) continue;
-        const indent = /^(\s*)/.exec(line)?.[1].length ?? 0;
-        if (indent <= keyIndent) break;
-        const entry = line.trim().replace(/^-\s+/, "");
-        if (entry) values.push(entry);
-      }
-      continue;
-    }
-    if (rest) {
-      const scalar = unquote(rest);
-      if (scalar.startsWith("[") && scalar.endsWith("]")) {
-        for (const part of scalar.slice(1, -1).split(",")) {
-          const item = unquote(part);
-          if (item) values.push(item);
-        }
-      } else {
-        values.push(scalar);
-      }
-      continue;
-    }
-    for (let j = i + 1; j < lines.length; j++) {
-      const line = lines[j];
-      if (!line.trim()) continue;
-      const indent = /^(\s*)/.exec(line)?.[1].length ?? 0;
-      if (indent <= keyIndent) break;
-      const item = /^\s*-\s+(.+?)\s*$/.exec(line);
-      if (item) values.push(unquote(item[1]));
-    }
-  }
-  return values;
-}
-
-function optionValues(args: string[], short: string, long: string[]): string[] {
-  const values: string[] = [];
-  for (let i = 0; i < args.length; i++) {
-    const arg = args[i];
-    if (arg === short || long.includes(arg)) {
-      if (i + 1 < args.length) values.push(args[++i]);
-      continue;
-    }
-    const longEq = long.find((name) => arg.startsWith(`${name}=`));
-    if (longEq) {
-      values.push(arg.slice(longEq.length + 1));
-      continue;
-    }
-    if (arg.startsWith(`${short}=`)) {
-      values.push(arg.slice(short.length + 1));
-      continue;
-    }
-    if (arg.startsWith(short) && !arg.startsWith("--") && arg.length > short.length) {
-      values.push(arg.slice(short.length));
-    }
-  }
-  return values;
-}
-
-function positionalArgs(args: string[]): string[] {
-  return args.filter((arg) => !arg.startsWith("-"));
-}
-
-/** A `docker/build-push-action` step that pushes only candidate tags is allowed. */
-function actionPushesForbiddenGhcr(body: string, assignments: Assignments): boolean {
-  for (const block of yamlListItemBlocks(body)) {
-    if (!/^\s*uses:\s*docker\/build-push-action(?:@|\s|$)/m.test(block)) continue;
-    const pushValues = yamlFieldValues(block, "push");
-    if (pushValues.length === 0) continue;
-    const pushes = pushValues.some((value) => resolveValue(value, assignments).trim().toLowerCase() !== "false");
-    if (!pushes) continue;
-    const tags = yamlFieldValues(block, "tags");
-    if (tags.length === 0) return true;
-    if (tags.some((tag) => !isCandidateImageRef(resolveValue(tag, assignments)))) return true;
-  }
-  return false;
-}
-
-function segmentPushesForbiddenGhcr(segment: string, assignments: Assignments): boolean {
-  const forbiddenRef = (raw: string): boolean => !isCandidateImageRef(resolveValue(raw, assignments));
-  const forbiddenTagName = (raw: string): boolean => !isCandidateTagName(resolveValue(raw, assignments));
-  const argsAfter = (pattern: RegExp): string[] | null => {
-    const match = pattern.exec(segment);
-    if (!match) return null;
-    return shellWords(segment.slice(match.index + match[0].length));
-  };
-
-  const pushArgs = argsAfter(/\bdocker\s+push\b/);
-  if (pushArgs) {
-    const refs: string[] = [];
-    for (let i = 0; i < pushArgs.length; i++) {
-      const arg = pushArgs[i];
-      if (arg === "--all-tags" || arg === "-a") return true;
-      if (arg === "--platform") {
-        i++;
-        continue;
-      }
-      if (arg.startsWith("-")) continue;
-      refs.push(arg);
-    }
-    if (refs.length === 0 || refs.some(forbiddenRef)) return true;
-  }
-
-  const imagetoolsArgs = argsAfter(/\bdocker\s+buildx\s+imagetools\s+create\b/);
-  if (imagetoolsArgs) {
-    const tags = optionValues(imagetoolsArgs, "-t", ["--tag"]);
-    if (tags.length === 0 || tags.some(forbiddenRef)) return true;
-  }
-
-  const buildxArgs = argsAfter(/\bdocker\s+buildx\s+(?:build|bake)\b/);
-  if (buildxArgs) {
-    const outputs = optionValues(buildxArgs, "-o", ["--output"]);
-    const pushes =
-      buildxArgs.some((arg) => arg === "--push" || /^--push=(?:true|1)$/i.test(arg)) ||
-      outputs.some((value) => /type=registry|push=true/i.test(value));
-    if (pushes) {
-      const tags = optionValues(buildxArgs, "-t", ["--tag"]);
-      if (tags.length === 0 || tags.some(forbiddenRef)) return true;
-    }
-  }
-
-  const manifestArgs = argsAfter(/\bdocker\s+manifest\s+push\b/);
-  if (manifestArgs) {
-    const refs = positionalArgs(manifestArgs);
-    if (refs.length === 0 || refs.some(forbiddenRef)) return true;
-  }
-
-  for (const tool of ["crane", "oras"] as const) {
-    const match = new RegExp(`\\b${tool}\\s+(tag|copy|cp|push)\\b`).exec(segment);
-    if (!match) continue;
-    const sub = match[1];
-    const args = positionalArgs(shellWords(segment.slice(match.index + match[0].length)));
-    if (sub === "tag") {
-      const tagArg = args[1];
-      if (!tagArg || forbiddenTagName(tagArg)) return true;
-    } else if (sub === "copy" || sub === "cp") {
-      const dest = args[1];
-      if (!dest || forbiddenRef(dest)) return true;
-    } else {
-      const refs = args.filter((arg) => /[:@]/.test(arg) || arg.startsWith("ghcr.io/"));
-      if (refs.length === 0 || refs.some(forbiddenRef)) return true;
-    }
-  }
-  return false;
-}
-
-function segmentWritesGitTagPush(segment: string): boolean {
-  const match = /\bgit\s+push\b/.exec(segment);
-  if (!match) return false;
-  const args = shellWords(segment.slice(match.index + match[0].length));
-  const positionals: string[] = [];
-  const flagsWithValue = new Set(["--repo", "-o", "--push-option", "--receive-pack", "--exec"]);
-  for (let i = 0; i < args.length; i++) {
-    const arg = args[i];
-    if (arg === "--tags" || arg === "--follow-tags" || arg === "--mirror" || arg === "--all") return true;
-    if (flagsWithValue.has(arg)) {
-      i++;
-      continue;
-    }
-    if (arg.startsWith("-")) continue;
-    positionals.push(arg);
-  }
-  for (const refspec of positionals.slice(1)) {
-    // A tag hidden behind a shell or GitHub variable is rejected.
-    if (/[$`]|\{\{/.test(refspec)) return true;
-    if (/(?:^|\/)refs\/tags(?:\/|$)/.test(refspec)) return true;
-    const dst = refspec.includes(":") ? refspec.slice(refspec.indexOf(":") + 1) : refspec;
-    if (/^(?:v?\d+\.\d+\.\d+|latest)$/i.test(dst)) return true;
-  }
-  return false;
-}
-
-/** curl/gh API calls that create or move a tag or Release, explicit or implicit POST. */
-function lineWritesReleaseApi(line: string): boolean {
-  if (!RELEASE_OR_TAG_ENDPOINT.test(line)) return false;
-  if (/\bcurl\b/.test(line)) {
-    if (API_WRITE_METHOD.test(line)) return true;
-    if (CURL_GET_FLAG.test(line)) return false;
-    return CURL_BODY_FLAG.test(line);
-  }
-  if (/\bgh\s+api\b/.test(line)) {
-    if (API_WRITE_METHOD.test(line)) return true;
-    const explicitGet = /(?:-X|--method)(?:\s+|=)GET\b/i.test(line);
-    return !explicitGet && GH_API_BODY_FLAG.test(line);
-  }
-  return false;
-}
-
-function bodyWritesReleaseApi(body: string): boolean {
-  for (const match of body.matchAll(new RegExp(RELEASE_OR_TAG_ENDPOINT.source, "g"))) {
-    const index = match.index ?? 0;
-    const start = Math.max(0, index - 400);
-    const end = Math.min(body.length, index + match[0].length + 400);
-    if (API_WRITE_METHOD.test(body.slice(start, end))) return true;
-  }
-  return false;
-}
-
-function scanRunScripts(body: string, assignments: Assignments): { ghcr: boolean; release: boolean } {
-  const result = { ghcr: false, release: false };
-  for (const script of extractRunScripts(body)) {
-    for (const line of logicalCommandLines(script)) {
-      if (lineWritesReleaseApi(line)) result.release = true;
-      for (const segment of commandSegments(line)) {
-        if (segmentPushesForbiddenGhcr(segment, assignments)) result.ghcr = true;
-        if (segmentWritesGitTagPush(segment)) result.release = true;
-      }
-    }
-  }
-  return result;
+  return !actionSteps.some((step) => stepPushesForbiddenGhcr(step, env));
 }
 
 function workflowViolations(workflow: string, text: string): WorkflowViolation[] {
-  const body = stripComments(text);
-  const assignments = collectAssignments(body);
-  const scriptScan = scanRunScripts(body, assignments);
   const violations: WorkflowViolation[] = [];
-  if (actionPushesForbiddenGhcr(body, assignments) || scriptScan.ghcr) {
+  const ghcrLines = matchedLines(text, GHCR_WRITE_TOKENS);
+  const allowlisted =
+    ghcrLines.length > 0 && Object.hasOwn(GHCR_WRITE_ALLOWLIST, workflow) && allowlistedGhcrOk(text, ghcrLines);
+  if (ghcrLines.length > 0 && !allowlisted) {
     violations.push({ workflow, kind: "ghcr-release-tag" });
   }
-  if (
-    GIT_TAG_CREATE.test(body) ||
-    GH_RELEASE_CREATE.test(body) ||
-    RELEASE_ACTION.test(body) ||
-    RELEASE_TS_PUBLISH.test(body) ||
-    GRAPHQL_TAG_OR_RELEASE_WRITE.test(body) ||
-    bodyWritesReleaseApi(body) ||
-    scriptScan.release
-  ) {
+  if (matchedLines(text, GIT_RELEASE_TOKENS).length > 0) {
     violations.push({ workflow, kind: "git-tag-or-release" });
   }
-  if (CONTENTS_WRITE.test(body) || WRITE_ALL.test(body)) {
+  if (matchedLines(text, PERMISSION_WRITE_TOKENS).length > 0) {
     violations.push({ workflow, kind: "contents-write" });
   }
   return violations;
@@ -580,7 +224,7 @@ function workflowViolations(workflow: string, text: string): WorkflowViolation[]
 /** Every workflow except the nightly release workflow must be free of release writes. */
 function releaseWriterViolations(files: Record<string, string>): WorkflowViolation[] {
   return Object.entries(files)
-    .filter(([workflow]) => !isNightlyRelease(workflow))
+    .filter(([workflow]) => workflow !== NIGHTLY_RELEASE_WORKFLOW)
     .flatMap(([workflow, text]) => workflowViolations(workflow, text));
 }
 
@@ -601,26 +245,41 @@ async function readWorkflowFiles(dir = WORKFLOWS_DIR): Promise<Record<string, st
   return files;
 }
 
-function candidateIdiomFixture(candidateTag: string): string {
-  return `name: Fixture release writer
+const fixtureHeader = `name: Fixture release writer
 on:
   workflow_dispatch:
 jobs:
   write:
+    runs-on: ubuntu-latest
+    steps:
+`;
+
+/** A workflow named like an allowlisted image workflow, with the given build-push inputs. */
+function imageWorkflowFixture(
+  tags: string | null,
+  push: string | null = "true",
+  candidate = "sha-${GITHUB_SHA}"
+): string {
+  const inputs: string[] = [];
+  if (push !== null) inputs.push(`          push: ${push}`);
+  if (tags !== null) inputs.push(`          tags: |\n            ${tags}`);
+  return `name: Fixture image workflow
+on:
+  push:
+    branches: [main]
+jobs:
+  image:
     runs-on: ubuntu-latest
     env:
       IMAGE: ghcr.io/jumi-ai/jumi-worker
     steps:
       - name: Compute candidate tag
         run: |
-          echo "CANDIDATE_TAG=${candidateTag}" >> "\${GITHUB_ENV}"
+          echo "CANDIDATE_TAG=${candidate}" >> "\${GITHUB_ENV}"
       - name: Build and push candidate image
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
-          context: .
-          push: true
-          tags: |
-            \${{ env.IMAGE }}:\${{ env.CANDIDATE_TAG }}
+${inputs.join("\n")}
 `;
 }
 
@@ -636,20 +295,67 @@ describe("release workflow write guard", () => {
     expect(releaseWriterViolations(files)).toEqual([]);
   });
 
-  test("allows the candidate build-push idiom that resolves only to sha-<SHA>", () => {
-    expect(releaseWriterViolations({ "fixture-candidate.yml": candidateIdiomFixture("sha-${GITHUB_SHA}") })).toEqual(
+  test("every GHCR write allowlist entry names an existing workflow with a reason", async () => {
+    const files = await readWorkflowFiles();
+    for (const [workflow, reason] of Object.entries(GHCR_WRITE_ALLOWLIST)) {
+      expect(Object.keys(files)).toContain(workflow);
+      expect(reason.trim().length).toBeGreaterThan(0);
+    }
+  });
+
+  test("allows allowlisted image workflows that push only the sha-<SHA> candidate tag", () => {
+    const files = {
+      "jumi-worker-image.yml": imageWorkflowFixture("${{ env.IMAGE }}:${{ env.CANDIDATE_TAG }}"),
+      "jumi-reviewer-image.yml": imageWorkflowFixture("${{ env.IMAGE }}:${{ env.CANDIDATE_TAG }}"),
+    };
+    expect(releaseWriterViolations(files)).toEqual([]);
+  });
+
+  test("allows an allowlisted workflow that builds with load and never pushes", () => {
+    expect(releaseWriterViolations({ "opencode-checks.yml": imageWorkflowFixture("jumi-worker:ci", null) })).toEqual(
       []
     );
   });
 
-  const fixtureHeader = `name: Fixture release writer
-on:
-  workflow_dispatch:
-jobs:
-  write:
-    runs-on: ubuntu-latest
-    steps:
-`;
+  const allowlistFixtures: Array<{ name: string; body: string }> = [
+    {
+      name: "an allowlisted workflow pushes latest",
+      body: imageWorkflowFixture("${{ env.IMAGE }}:latest"),
+    },
+    {
+      name: "an allowlisted workflow pushes a version tag through the candidate variable",
+      body: imageWorkflowFixture("${{ env.IMAGE }}:${{ env.CANDIDATE_TAG }}", "true", "latest"),
+    },
+    {
+      name: "an allowlisted workflow pushes a tag the guard cannot resolve",
+      body: imageWorkflowFixture("${{ env.IMAGE }}:${{ env.UNKNOWN_TAG }}"),
+    },
+    {
+      name: "an allowlisted workflow pushes a tag derived from a step output",
+      body: imageWorkflowFixture("${{ env.IMAGE }}:v${{ steps.gate.outputs.version }}"),
+    },
+    {
+      name: "an allowlisted workflow pushes with a push flag the guard cannot resolve",
+      body: imageWorkflowFixture("${{ env.IMAGE }}:${{ env.CANDIDATE_TAG }}", "${{ env.PUSH }}"),
+    },
+    {
+      name: "an allowlisted workflow pushes without any tags",
+      body: imageWorkflowFixture(null),
+    },
+    {
+      name: "an allowlisted workflow pushes from a shell step",
+      body: `${fixtureHeader}      - name: Push latest
+        run: docker push ghcr.io/jumi-ai/jumi-worker:latest
+`,
+    },
+  ];
+
+  for (const fixture of allowlistFixtures) {
+    test(`fails when ${fixture.name}`, () => {
+      const violations = releaseWriterViolations({ "jumi-worker-image.yml": fixture.body });
+      expect(violations.map((violation) => violation.kind)).toContain("ghcr-release-tag");
+    });
+  }
 
   const fixtures: Array<{ name: string; kind: ForbiddenWrite; body: string }> = [
     {
@@ -674,22 +380,12 @@ jobs:
 `,
     },
     {
-      name: "candidate build-push idiom with CANDIDATE_TAG=latest",
-      kind: "ghcr-release-tag",
-      body: candidateIdiomFixture("latest"),
-    },
-    {
-      name: "candidate build-push idiom with CANDIDATE_TAG=v1.2.3",
-      kind: "ghcr-release-tag",
-      body: candidateIdiomFixture("v1.2.3"),
-    },
-    {
-      name: "docker push with a tag variable assigned in-file",
+      name: "docker push pushes a tag variable assigned in-file",
       kind: "ghcr-release-tag",
       body: `${fixtureHeader}      - name: Push variable tag
         run: |
           TAG=v1.2.3
-          docker push ghcr.io/jumi-ai/jumi-worker:\$TAG
+          docker push ghcr.io/jumi-ai/jumi-worker:$TAG
 `,
     },
     {
@@ -707,6 +403,21 @@ jobs:
 `,
     },
     {
+      name: "a compact build-push-action step pushes latest",
+      kind: "ghcr-release-tag",
+      body: `${fixtureHeader}      - name: Build and push
+        uses: docker/build-push-action@v7
+        with:
+          push: true
+          tags: ghcr.io/jumi-ai/jumi-worker:latest
+`,
+    },
+    {
+      name: "a workflow that is not allowlisted uses the candidate build-push idiom",
+      kind: "ghcr-release-tag",
+      body: imageWorkflowFixture("${{ env.IMAGE }}:${{ env.CANDIDATE_TAG }}"),
+    },
+    {
       name: "git tag creation and push",
       kind: "git-tag-or-release",
       body: `${fixtureHeader}      - name: Create tag
@@ -716,12 +427,26 @@ jobs:
 `,
     },
     {
+      name: "git push of a tag refspec with a global option",
+      kind: "git-tag-or-release",
+      body: `${fixtureHeader}      - name: Push tag
+        run: git -C /tmp/checkout push origin --tags
+`,
+    },
+    {
+      name: "git tag creation with a global option",
+      kind: "git-tag-or-release",
+      body: `${fixtureHeader}      - name: Create tag
+        run: git -C . tag v1.2.3
+`,
+    },
+    {
       name: "git push of a variable refspec",
       kind: "git-tag-or-release",
       body: `${fixtureHeader}      - name: Push tag variable
         run: |
           TAG=v1.2.3
-          git push origin \$TAG
+          git push origin $TAG
 `,
     },
     {
@@ -746,10 +471,30 @@ jobs:
 `,
     },
     {
+      name: "GitHub API tag creation through an Octokit route verb",
+      kind: "git-tag-or-release",
+      body: `${fixtureHeader}      - name: Create ref with github-script
+        uses: actions/github-script@v8
+        with:
+          script: |
+            await github.request("POST /repos/{owner}/{repo}/git/refs", { ref: "refs/tags/v1.2.3" })
+`,
+    },
+    {
       name: "GitHub API Release creation through curl implicit POST",
       kind: "git-tag-or-release",
       body: `${fixtureHeader}      - name: Post release payload
         run: curl -sS -d @payload.json "https://api.github.com/repos/jumi-ai/jumi/releases"
+`,
+    },
+    {
+      name: "GitHub API Release creation through an Octokit route verb",
+      kind: "git-tag-or-release",
+      body: `${fixtureHeader}      - name: Create release with github-script
+        uses: actions/github-script@v8
+        with:
+          script: |
+            await github.request("POST /repos/{owner}/{repo}/releases", { tag_name: "v1.2.3" })
 `,
     },
     {
@@ -760,6 +505,20 @@ on:
   workflow_dispatch:
 permissions:
   contents: write
+jobs:
+  write:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
+`,
+    },
+    {
+      name: "write-all permissions",
+      kind: "contents-write",
+      body: `name: Fixture release writer
+on:
+  workflow_dispatch:
+permissions: write-all
 jobs:
   write:
     runs-on: ubuntu-latest
