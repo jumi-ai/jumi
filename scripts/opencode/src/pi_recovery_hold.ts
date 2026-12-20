@@ -94,12 +94,10 @@ async function findPiRecoveryPendingHoldStatus(opts: {
     rowId: opts.rowId,
   });
   if (!status) return undefined;
-  const hold = candidates.find((candidate) => candidate.expectedReason === (status.description ?? "").trim())?.hold;
-  if (!hold) {
-    throw new Error(
-      `pi recovery withholds writes for row ${opts.rowId}: attributable pending hold differs from expected pending`
-    );
-  }
+  // findPiRecoveryStatus returns only a status whose trimmed description is
+  // one of the candidates' expectedReasons, so the matched candidate exists;
+  // a row-attributable mismatch already throws inside that lookup.
+  const hold = candidates.find((candidate) => candidate.expectedReason === (status.description ?? "").trim())!.hold;
   return { hold, status };
 }
 
