@@ -145,6 +145,7 @@ import type { ConflictResult } from "./conflict.ts";
 import type { FollowUpResult } from "./followup.ts";
 import type { ForgeKind } from "./forge.ts";
 import { upsertWorkerComment } from "./gitea_issues.ts";
+import { isOrdinaryGithubFollowUpPrRead } from "./github_pr_read.ts";
 import type { ImplementResult } from "./implement.ts";
 import { PR_DESCRIPTION_FILE, type RemainingItem, resolveWorkerPrBody, workerPublishSecrets } from "./implement.ts";
 import { pullAuthorCanPush } from "./permissions.ts";
@@ -1339,6 +1340,10 @@ export interface PiWorkerJobOptions {
   ignoreConflictsLabel?: string | undefined;
   /** Forge kind for auto-merge (Gitea merge style vs GitHub auto-merge). Unset defaults to `gitea`. */
   forgeKind?: ForgeKind;
+  /** Strict-refresh follow-up: excluded from ordinary follow-up PR-read deferral (jumi#1445). */
+  strictRefresh?: boolean;
+  /** Merge-only follow-up: excluded from ordinary follow-up PR-read deferral (jumi#1445). */
+  mergeOnly?: boolean;
   /** Global verify kill switch (mirrors legacy implement/follow-up). Unset defaults on. */
   verifyEnabled?: boolean;
   /** Deployer maximum for repository `verify` runs. Unset defaults to 10 minutes. */
@@ -1741,16 +1746,34 @@ export async function runPiWorkerJob(
   let followUpGateState: import("./pi_followup_gate.ts").PiFollowUpGateState | undefined;
   let prSeed: string | null | undefined;
   if (opts.kind === "follow-up" && opts.prNumber !== undefined) {
-    const prepared = await preparePiWorkerPrSeed({
-      api: opts.api,
-      owner: opts.owner,
-      repo: opts.repo,
-      prNumber: opts.prNumber,
-      ...(opts.defaultBranch !== undefined ? { defaultBranch: opts.defaultBranch } : {}),
-      ...(visibilityValidatedPr ? { pr: visibilityValidatedPr } : {}),
-      workdir,
-      log,
-    });
+    let prepared: Awaited<ReturnType<typeof preparePiWorkerPrSeed>>;
+    try {
+      prepared = await preparePiWorkerPrSeed({
+        api: opts.api,
+        owner: opts.owner,
+        repo: opts.repo,
+        prNumber: opts.prNumber,
+        ...(opts.defaultBranch !== undefined ? { defaultBranch: opts.defaultBranch } : {}),
+        ...(visibilityValidatedPr ? { pr: visibilityValidatedPr } : {}),
+        // Ordinary GitHub follow-up seed read (jumi#1445): qualifying
+        // PR-detail failures defer on the shared infra ladder with their
+        // evidence intact; a due-retry obsolete detail skips below.
+        prReadRetry: {
+          eligible: isOrdinaryGithubFollowUpPrRead(opts),
+          prevError: opts.prevError ?? null,
+          headSha: opts.headSha ?? "",
+        },
+        workdir,
+        log,
+      });
+    } catch (err) {
+      const skipped = await settlePiClosedPrCheckoutSkip({ err, saveSkip: savePi, route: firstRoute, role });
+      if (skipped) {
+        await release?.cleanup().catch(() => undefined);
+        return skipped;
+      }
+      throw err;
+    }
     if (seamWorkdir !== undefined) {
       // Test seam: the caller observes the workdir diff, so drop the
       // parent-staged seed file again instead of leaking it into the

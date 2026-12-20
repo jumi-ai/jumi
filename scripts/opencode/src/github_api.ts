@@ -3,6 +3,7 @@ import { FORGE_CAPABILITIES, type ForgeCapabilities } from "./forge_capabilities
 import { forgeRequestError, isForbiddenError, isNotFoundError } from "./forge_errors.ts";
 import { GITHUB_API_URL, GITHUB_GIT_USERNAME, type GithubTokenTarget } from "./github_auth.ts";
 import { type GithubComponent, githubRouteTemplate, recordGithubResponse } from "./github_metrics.ts";
+import { attachGithubPrReadEvidence, githubPrReadRetryAfterMs, isTypedOrCodedTimeout } from "./github_pr_read.ts";
 import {
   attachGithubRateLimitInfo,
   githubRateLimitInfoFromParts,
@@ -747,16 +748,25 @@ export class GithubAPI {
     const url = `${this.base}${path}`;
     const resolvedTarget = target ?? repoTargetFromPath(path);
     const token = await this.accessToken(resolvedTarget);
-    const res = await this.fetchGithub(
-      path,
-      url,
-      {
-        method,
-        headers: this.headerRecord(token),
-        body: body !== undefined ? JSON.stringify(body) : undefined,
-      },
-      resolvedTarget
-    );
+    let res: Response;
+    try {
+      res = await this.fetchGithub(
+        path,
+        url,
+        {
+          method,
+          headers: this.headerRecord(token),
+          body: body !== undefined ? JSON.stringify(body) : undefined,
+        },
+        resolvedTarget
+      );
+    } catch (err) {
+      // Only a typed/coded transport timeout from this request carries
+      // retryable evidence; token failures (above) and aborts keep their
+      // current handling with no attachment.
+      if (isTypedOrCodedTimeout(err)) attachGithubPrReadEvidence(err, { method, timeout: true });
+      throw err;
+    }
     if (!res.ok) {
       const text = await res.text().catch(() => "");
       const info = githubRateLimitInfoFromParts({
@@ -772,7 +782,12 @@ export class GithubAPI {
         body: text,
         secrets: [token, this.staticToken],
       });
-      throw attachGithubRateLimitInfo(err, info);
+      const retryAfterMs = githubPrReadRetryAfterMs(res.headers);
+      throw attachGithubPrReadEvidence(attachGithubRateLimitInfo(err, info), {
+        method,
+        status: res.status,
+        ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+      });
     }
     if (res.status === 204) return { body: undefined as T, headers: res.headers };
     return { body: (await res.json()) as T, headers: res.headers };

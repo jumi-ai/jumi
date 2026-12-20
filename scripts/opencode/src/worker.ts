@@ -20,6 +20,8 @@ import { payloadGenerationOf } from "./followup_wake_causes.ts";
 import { createForge } from "./forge.ts";
 import { forgeCapabilities } from "./forge_capabilities.ts";
 import { type IssueApi, upsertWorkerComment } from "./gitea_issues.ts";
+import { GITHUB_PR_READ_EXHAUSTED_REASON } from "./github_pr_read.ts";
+import { handleGithubPrReadTickError } from "./github_pr_read_tick.ts";
 import { isGithubRateLimitError, isGithubRateLimitWaitError } from "./github_rate_limit.ts";
 import { pickupPolicyForForge } from "./github_webhook.ts";
 import { type HandoffStore, handoffsFor } from "./handoff.ts";
@@ -1267,6 +1269,8 @@ export async function processWorkerTick(
                 blockingQuestionAuthors: effectiveConfig.blockingQuestionAuthors,
                 ignoreConflictsLabel: effectiveConfig.ignoreConflictsLabel,
                 forgeKind: effectiveConfig.forge,
+                strictRefresh: job.strictRefresh === true,
+                mergeOnly: job.mergeOnly === true,
                 verifyEnabled: effectiveConfig.verifyEnabled,
                 verifyTimeoutMaxMs: effectiveConfig.verifyTimeoutMaxMs,
                 verifyAttemptsMax: effectiveConfig.verifyAttemptsMax,
@@ -1668,6 +1672,42 @@ export async function processWorkerTick(
       return "processed";
     }
     if (await handleWorkerVisibilityTickError(err)) return "processed";
+    // GitHub PR-read deferral (jumi#1445): no model ran, so neither the
+    // infra breaker nor a success is recorded; the shared infra ladder
+    // requeues or exhausts with the PR-read reason.
+    if (
+      await handleGithubPrReadTickError(
+        {
+          store,
+          row,
+          leasedBy,
+          nowMs: () => extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now(),
+          role: "worker",
+          logger,
+          onRecovery: () => rependWorkerProvenance(store, row.id),
+          settle: async (current, prReadErr) => {
+            await settleWorkerInfraFailure({
+              store,
+              api,
+              config,
+              row: current,
+              leasedBy,
+              err: prReadErr,
+              failedRunner: null,
+              nowMs: extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now(),
+              logger,
+              skipLatches: workerSkipLatches,
+              exhaustReason: GITHUB_PR_READ_EXHAUSTED_REASON,
+              expectedGeneration: payloadGenerationOf(row.payload),
+              retryAfterMs: prReadErr.retryAfterMs,
+            });
+          },
+        },
+        err
+      )
+    ) {
+      return "processed";
+    }
     {
       const baseMessage = errorMessage(err);
       const triedSuffix = describeTriedRunnersSuffix(err);

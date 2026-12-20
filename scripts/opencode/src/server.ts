@@ -43,6 +43,8 @@ import {
   webhookPolicyFor,
 } from "./gitea_admission.ts";
 import { renderGithubMetrics } from "./github_metrics.ts";
+import { GITHUB_PR_READ_EXHAUSTED_REASON } from "./github_pr_read.ts";
+import { handleGithubPrReadTickError } from "./github_pr_read_tick.ts";
 import {
   decideGithubRateLimitRetry,
   githubRateLimitResetAtMs,
@@ -1922,6 +1924,54 @@ export async function processEngineTick(
               reason,
               harnessMode: config.harnessMode,
             }),
+        },
+        err
+      ))
+    ) {
+      return "processed";
+    }
+    // GitHub PR-read deferral (jumi#1445): no model ran, so neither the
+    // infra breaker nor a success is recorded; the shared infra ladder
+    // requeues or exhausts with the PR-read reason.
+    if (
+      !shutdown &&
+      !abort.signal.aborted &&
+      (await handleGithubPrReadTickError(
+        {
+          store,
+          row,
+          leasedBy,
+          nowMs: () => extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now(),
+          role: "engine",
+          logger,
+          settle: async (current, prReadErr) => {
+            await settleInfraFailure({
+              store,
+              row: current,
+              leasedBy,
+              err: prReadErr,
+              failedRunner: null,
+              nowMs: extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now(),
+              harnessMode: "pi",
+              role: "engine",
+              logger,
+              exhaustReason: GITHUB_PR_READ_EXHAUSTED_REASON,
+              expectedGeneration: payloadGenerationOf(row.payload),
+              retryAfterMs: prReadErr.retryAfterMs,
+              publish: async (saved) => {
+                const published = await publishAndCompleteJob(store, api, config, saved, logger);
+                recordJobCompleted(saved.kind, publishedJobResult(saved, published));
+                if (published.cancelled) logger(`${row.jobKey} cancelled`);
+                else
+                  logger(
+                    `infra-published ${row.jobKey} failed: ${saved.error ?? saved.resultReason ?? "saved failure"}`
+                  );
+              },
+              onCancelled: (currentRow, settled) => {
+                if (settled) logger(`engine job ${currentRow.jobKey} cancelled`);
+              },
+            });
+          },
         },
         err
       ))

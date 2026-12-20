@@ -16,6 +16,7 @@
  */
 
 import { classifyDuePullEligibility, type DuePullPolicy } from "./due_pull_eligibility.ts";
+import { githubPrReadWaitErrorFrom, validateLivePrDetailForRetry } from "./github_pr_read.ts";
 import {
   decideVisibilityWait,
   formatVisibilityExhaustedReason,
@@ -27,6 +28,7 @@ import {
   readGithubVisibilityScope,
   visibilityFailureFromError,
 } from "./github_visibility.ts";
+import { parseInfraMarker } from "./infra.ts";
 import { buildPiAttemptStamp, type PiAttemptRole, type PiAttemptStamp } from "./pi_attempt.ts";
 import { checkPiHandoff, type PiDataScope, type PiResolvedRoute } from "./pi_profiles.ts";
 import { type PiDeployment, piChainForJob, piEligibleRoutesForJob, piScopeForRepo } from "./pi_runtime.ts";
@@ -307,7 +309,30 @@ export async function prepareReviewPrVisibility(
 ): Promise<VisibilityEarlyOutcome> {
   const log = logOf(job.logger);
   if (!visibilityGateApplies(job, "review") || !isVisibilityWaitMarker(job.prevError)) {
-    return { status: "continue", pr: await job.api.getPR(job.owner, job.repo, job.prNumber as number) };
+    let pr: Pull;
+    try {
+      pr = await job.api.getPR(job.owner, job.repo, job.prNumber as number);
+    } catch (err) {
+      // Ordinary review admission (jumi#1445): a qualifying GitHub PR-detail
+      // 5xx/timeout defers this leased row on the shared infra ladder
+      // instead of spending a review attempt. Visibility-deferred due
+      // leases never reach here and keep their revalidation waits.
+      const wait = githubPrReadWaitErrorFrom(err, visibilityGateApplies(job, "review"));
+      if (wait) throw wait;
+      throw err;
+    }
+    if (parseInfraMarker(job.prevError)) {
+      // Due infra-retry lease: fresh detail must be present and well-formed
+      // before inference; closed/merged/moved detail keeps the caller's
+      // existing skip path, malformed detail fails ordinarily.
+      const validation = validateLivePrDetailForRetry(pr, job.headSha ?? "", job.prNumber);
+      if (validation.status === "malformed") {
+        throw new Error(
+          `github PR detail malformed for ${job.owner}/${job.repo}#${job.prNumber}: ${validation.reason}`
+        );
+      }
+    }
+    return { status: "continue", pr };
   }
   const names = routeNamesForJob(job);
   const revalidation = await revalidateDueVisibility({

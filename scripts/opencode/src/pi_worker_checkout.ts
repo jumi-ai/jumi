@@ -10,9 +10,15 @@ import { mkdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { EngineFailedError } from "./engine.ts";
 import { ensureEngineScratchIgnored } from "./engine_scratch.ts";
+import {
+  githubPrReadWaitErrorFrom,
+  isOrdinaryGithubFollowUpPrRead,
+  validateLivePrDetailForRetry,
+} from "./github_pr_read.ts";
+import { parseInfraMarker } from "./infra.ts";
 import type { PiWorkerJobOptions } from "./pi_jobs.ts";
 import { PI_PARENT_GIT_EXPECTED_ORIGIN_ENV } from "./pi_parent_git.ts";
-import { fetchPrHeadWithCloseRecheck, resolvePrHeadForPiCheckout } from "./pi_pr_close.ts";
+import { fetchPrHeadWithCloseRecheck, PiClosedPrSkip, resolvePrHeadForPiCheckout } from "./pi_pr_close.ts";
 import type { IssueApi, Pull } from "./ports.ts";
 import { gitAuthResolverFor, gitConfigArgs, gitEnv, gitRemoteUrl, runGit, validateCloneUrl } from "./workspace.ts";
 
@@ -105,7 +111,32 @@ export async function preparePiWorkerCheckout(
     const getPR = (opts.api as unknown as { getPR: (o: string, r: string, n: number) => Promise<Pull> }).getPR.bind(
       opts.api
     );
-    const resolved = await resolvePrHeadForPiCheckout(getPR, opts.owner, opts.repo, opts.prNumber);
+    const prReadEligible = isOrdinaryGithubFollowUpPrRead(opts);
+    let resolved: Awaited<ReturnType<typeof resolvePrHeadForPiCheckout>>;
+    try {
+      resolved = await resolvePrHeadForPiCheckout(getPR, opts.owner, opts.repo, opts.prNumber);
+    } catch (err) {
+      // Ordinary follow-up checkout (jumi#1445): a qualifying GitHub
+      // PR-detail 5xx/timeout defers this leased row on the shared infra
+      // ladder. A confirmed close/merge keeps its PiClosedPrSkip settlement.
+      if (!(err instanceof PiClosedPrSkip)) {
+        const wait = githubPrReadWaitErrorFrom(err, prReadEligible);
+        if (wait) throw wait;
+      }
+      throw err;
+    }
+    if (prReadEligible && parseInfraMarker(opts.prevError)) {
+      // Due infra-retry lease: fresh detail must be well-formed and on the
+      // stored head before any fetch; moved work takes the existing skip
+      // path and malformed detail fails ordinarily.
+      const validation = validateLivePrDetailForRetry(resolved.pr, opts.headSha ?? "", opts.prNumber);
+      if (validation.status === "malformed") {
+        throw new Error(
+          `github PR detail malformed for ${opts.owner}/${opts.repo}#${opts.prNumber}: ${validation.reason}`
+        );
+      }
+      if (validation.status === "obsolete") throw new PiClosedPrSkip(validation.reason);
+    }
     const headRef = resolved.headRef;
     const headClone = resolved.headCloneUrl ?? cloneUrl;
     const fetchHead = (args: string[]): Promise<void> =>

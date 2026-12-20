@@ -139,6 +139,8 @@ export async function requeueInfraAfterFailure(opts: {
   now: Date;
   failedRunner: string | null;
   stamp?: { harnessMode?: unknown; piAttempt?: PiAttemptStamp };
+  /** Payload-generation fence for the requeue write, when the caller owns one. */
+  fence?: { generation?: number };
   role: InfraRole;
   logger: (message: string) => void;
 }): Promise<InfraRequeueOutcome> {
@@ -158,7 +160,7 @@ export async function requeueInfraAfterFailure(opts: {
   let acknowledged = false;
   let failure = "";
   try {
-    acknowledged = await store.requeueInfra(row.id, leasedBy, backoffMs, marker, now, failedRunner, stamp);
+    acknowledged = await store.requeueInfra(row.id, leasedBy, backoffMs, marker, now, failedRunner, stamp, opts.fence);
     if (!acknowledged) failure = "refused by ledger";
   } catch (err) {
     failure = errorMessage(err);
@@ -357,6 +359,12 @@ export interface SettleInfraFailureOpts {
   harnessMode: string;
   role: InfraRole;
   logger: (message: string) => void;
+  /** Terminal reason saved on ladder exhaustion (defaults to the decision reason). */
+  exhaustReason?: string | undefined;
+  /** Payload generation the lease was taken under; fences the requeue write. */
+  expectedGeneration?: number | undefined;
+  /** Stated retry delay floor, when the failure carries one outside `EngineFailedError`. */
+  retryAfterMs?: number | undefined;
   /** Publish one saved failure; throw to trigger lease expiry and recovery. */
   publish: (saved: ReviewJobRecord, origin: InfraPublishOrigin) => Promise<void>;
   onCancelled?: (row: ReviewJobRecord, settled: boolean) => Promise<void> | void;
@@ -414,14 +422,14 @@ export async function settleInfraFailure(opts: SettleInfraFailureOpts): Promise<
   const decision = decideInfraRetry(
     effectivePiRetryError(row.error),
     nowMs,
-    err instanceof EngineFailedError ? err.retryAfterMs : undefined
+    opts.retryAfterMs ?? (err instanceof EngineFailedError ? err.retryAfterMs : undefined)
   );
   if (decision.action === "exhaust") {
     const savedOutcome = await saveInfraFailureWithReconcile({
       store,
       row,
       leasedBy,
-      result: terminalInfraFailureResult(err, decision.reason, harnessMode),
+      result: terminalInfraFailureResult(err, opts.exhaustReason ?? decision.reason, harnessMode),
       failedRunner,
       role,
       logger,
@@ -463,6 +471,7 @@ export async function settleInfraFailure(opts: SettleInfraFailureOpts): Promise<
     now: new Date(nowMs),
     failedRunner,
     ...(piAttempt ? { stamp: { harnessMode: "pi", piAttempt } } : {}),
+    ...(opts.expectedGeneration !== undefined ? { fence: { generation: opts.expectedGeneration } } : {}),
     role,
     logger,
   });
