@@ -10,14 +10,6 @@ import { loginEquals } from "./util/login.ts";
 // by row/container attribution, separate same-head reviews are preserved,
 // and material attribution that cannot be established throws.
 
-const REVIEWED_COMMIT_RE = /Reviewed commit:\s*`([0-9a-fA-F]{7,40})`/;
-const ROW_MARKER_RE = /<!--\s*jumi-review-row:\s*([^\s>]+)\s*-->/;
-const CHECK_TRAILER_RE = /<!--\s*jumi-check:\s*(?:success|failure)(?:\s*;\s*(?:(?!-->).)*?)?\s*-->/i;
-
-function markerFor(owner: string, repo: string, prNumber: number): string {
-  return `<!-- jumi-review:${owner}/${repo}#${prNumber} -->`;
-}
-
 function timeOf(at: string): number {
   const parsed = Date.parse(at);
   return Number.isFinite(parsed) ? parsed : 0;
@@ -46,14 +38,6 @@ function isPendingReview(review: PullReview): boolean {
   return blob.includes("pending");
 }
 
-/** Mirrors `review_delta.isResolvedByBot`: a thread Jumi closed itself. */
-function isResolvedByBot(inline: InlineComment, botUsername: string): boolean {
-  const slug = (login: string) => login.toLowerCase().replace(/\[bot\]$/, "");
-  const resolver = inline.resolver?.login;
-  if (!resolver) return inline.resolved === true;
-  return slug(resolver) === slug(botUsername);
-}
-
 /**
  * Order two top-level artifacts. Distinct timestamps win; otherwise the
  * position inside its own forge list decides (reviews compare with
@@ -72,6 +56,12 @@ export async function resolveStrictAdvisoryInputs(
   row: ReviewJobRecord,
   botUsername: string
 ): Promise<{ previousFindings?: string[]; reviewRound?: number }> {
+  const { findPreviousReview, isResolvedByBot, selectEligibleReviewCandidates } = await import("./review_delta.ts");
+  const { countDistinctModelRounds } = await import("./review_findings.ts");
+  const { commitMatchesHead, parseReviewedCommitSha } = await import("./followup.ts");
+  const { CHECK_STATE_RE, REVIEWED_COMMIT_RE, ROW_MARKER_RE, markerFor } = await import("./pi_review_effects.ts");
+  const { needsSingleFilePath, prepareReviewComment, singleFilePathFromFiles } = await import("./review_effective.ts");
+  const { findingFingerprint, parseReviewFindings } = await import("./verdict.ts");
   const marker = markerFor(row.owner, row.repo, row.prNumber);
   // Earliest instant this row could have published anything: its creation.
   // A separate empty-body inline container created before it belongs to an
@@ -85,11 +75,6 @@ export async function resolveStrictAdvisoryInputs(
   if (!Array.isArray(comments) || !Array.isArray(reviews) || !Array.isArray(inlines)) {
     throw new Error("forge history list unavailable");
   }
-  const { findPreviousReview } = await import("./review_delta.ts");
-  const { countDistinctModelRounds } = await import("./review_findings.ts");
-  const { isJumiPullReviewWriteup, isJumiReviewSticky, parseReviewedCommitSha } = await import("./followup.ts");
-  const { needsSingleFilePath, prepareReviewComment, singleFilePathFromFiles } = await import("./review_effective.ts");
-  const { findingFingerprint, parseReviewFindings } = await import("./verdict.ts");
 
   // The recovering row's own top-level effect, identified exactly like the
   // verdict recognition in `pi_review_effects.ts`: bot author, repository
@@ -130,34 +115,36 @@ export async function resolveStrictAdvisoryInputs(
     (review) => !isOwnTop(review.body ?? review.content ?? "", review.user?.login)
   );
 
-  // The immediately preceding eligible review, mirrored from
-  // `findPreviousReview` (comments first, then reviews, stable time sort)
-  // over the history with this row's own top-level effect removed.
-  const eligible: TopItem[] = [];
+  // The immediately preceding eligible review, from the shared
+  // `findPreviousReview` selector over the history with this row's own
+  // top-level effect removed. TopItem indices stay in the unfiltered
+  // lists (own review/comment items above use those too) so
+  // `compareTopItems` tie-breaks compare like with like.
+  const eligibleCandidates = selectEligibleReviewCandidates({
+    comments: filteredComments,
+    reviews: filteredReviews,
+    botUsername,
+    marker,
+  });
   const eligibleReviewIds = new Set<number>();
-  filteredComments.forEach((comment) => {
-    const body = comment.body ?? "";
-    if (!isJumiReviewSticky(comment, botUsername)) return;
-    if (!parseReviewedCommitSha(body)) return;
-    const at = comment.updated_at || comment.created_at || "";
-    eligible.push({ kind: "comment", id: comment.id, at, atMs: atMsOf(at), index: comments.indexOf(comment) });
-  });
-  filteredReviews.forEach((review) => {
-    if (review.dismissed) return;
-    if (!isJumiPullReviewWriteup(review, botUsername)) return;
-    const body = review.body ?? review.content ?? "";
-    if (!parseReviewedCommitSha(body) && !review.commit_id) return;
-    const at = reviewAt(review);
-    eligible.push({
-      kind: "review",
-      id: review.id,
-      at,
-      atMs: atMsOf(at),
-      index: reviews.indexOf(review),
-    });
-    if (typeof review.id === "number") eligibleReviewIds.add(review.id);
-  });
-  const preceding = [...eligible].sort((a, b) => timeOf(a.at) - timeOf(b.at)).at(-1);
+  for (const candidate of eligibleCandidates) {
+    if (candidate.kind === "review" && typeof candidate.id === "number") eligibleReviewIds.add(candidate.id);
+  }
+  const precedingCandidate = [...eligibleCandidates].sort((a, b) => timeOf(a.at) - timeOf(b.at)).at(-1);
+  const preceding: TopItem | undefined = precedingCandidate
+    ? {
+        kind: precedingCandidate.kind,
+        id: precedingCandidate.id,
+        at: precedingCandidate.at,
+        atMs: atMsOf(precedingCandidate.at),
+        index:
+          precedingCandidate.review !== undefined
+            ? reviews.indexOf(precedingCandidate.review)
+            : precedingCandidate.comment !== undefined
+              ? comments.indexOf(precedingCandidate.comment)
+              : precedingCandidate.index,
+      }
+    : undefined;
   // `findPreviousReview` folds the open bot inlines into the previous
   // findings only when that preceding review is a pull review; inline
   // attribution is material only in that case.
@@ -236,19 +223,37 @@ export async function resolveStrictAdvisoryInputs(
     // Separate empty-body container (the publisher's inline batch): it is
     // this row's only when every open inline in it is a current finding
     // (a mixed batch belongs to an unidentifiable round), it sits after
-    // the immediately preceding eligible review, and its creation falls
-    // inside this row's own window (at or after the row was created).
-    // Ordering after the preceding review alone does not prove ownership:
-    // an earlier round that posted its inline batch and then left no
-    // eligible verdict (the verdict POST failed, or it was later dismissed)
-    // leaves exactly such a pure container after the preceding review, and
-    // excluding it would drop a repeated finding from the previous
-    // findings, wrongly downgrading round three to advisory success.
+    // the immediately preceding eligible review, its creation falls
+    // inside this row's own window (at or after the row was created), and
+    // it carries positive head ownership: the container's `commit_id` or
+    // every sibling inline's `commit_id` is this row's head, stamped by
+    // `postPullReview` at publication. The window alone cannot prove
+    // ownership: a row leased for an older head keeps running after a
+    // push enqueues this row for a newer head and may post its inline
+    // batch inside this row's window, and ordering after the preceding
+    // review alone cannot either: an earlier round that posted its
+    // inline batch and then left no eligible verdict (the verdict POST
+    // failed, or it was later dismissed) leaves exactly such a pure
+    // container after the preceding review. Excluding either would drop
+    // a repeated finding from the previous findings, wrongly
+    // downgrading round three to advisory success.
+    const relevantSiblings = (inlinesByReviewId.get(reviewId) ?? []).filter(
+      (sibling) =>
+        loginEquals(sibling.user?.login, botUsername) &&
+        !isResolvedByBot(sibling, botUsername) &&
+        (sibling.body ?? "").includes(marker)
+    );
+    const headValues = [containerReview.commit_id, ...relevantSiblings.map((sibling) => sibling.commit_id)].filter(
+      (value): value is string => typeof value === "string" && value.trim() !== ""
+    );
+    const matchingHead = headValues.some((value) => commitMatchesHead(value, row.headSha));
+    const mismatchingHead = headValues.some((value) => !commitMatchesHead(value, row.headSha));
+    // Head evidence present and unanimously for another head conclusively
+    // makes this an earlier round's container, whatever the window says:
+    // it stays in the history under ordinary eligibility.
+    if (mismatchingHead && !matchingHead) continue;
     let impure = false;
-    for (const sibling of inlinesByReviewId.get(reviewId) ?? []) {
-      if (!loginEquals(sibling.user?.login, botUsername)) continue;
-      if (isResolvedByBot(sibling, botUsername)) continue;
-      if (!(sibling.body ?? "").includes(marker)) continue;
+    for (const sibling of relevantSiblings) {
       const siblingFingerprint = inlineFingerprint(sibling);
       if (siblingFingerprint === undefined || !currentFingerprints.has(siblingFingerprint)) impure = true;
     }
@@ -288,6 +293,16 @@ export async function resolveStrictAdvisoryInputs(
       // here, because the next eligible verdict is this row's and a later
       // distinct round reuses these fingerprints instead of reposting them.
     }
+    // No positive head ownership (every `commit_id` missing) or
+    // contradictory head evidence (some `commit_id` for this head, some
+    // for another) cannot establish that this row first published the
+    // container when the attribution is material.
+    if (!matchingHead || mismatchingHead) {
+      if (inlineAttributionMaterial) {
+        withhold("empty review container has no positive ownership of this row's head");
+      }
+      continue;
+    }
     ownInlineIds.add(inline.id);
   }
   const filteredInlines = inlines.filter((inline) => !ownInlineIds.has(inline.id));
@@ -302,20 +317,24 @@ export async function resolveStrictAdvisoryInputs(
 
   // Distinct completed rounds, excluding this row: identity is the row
   // marker when present (a retry/reclaim of one row collapses, separate
-  // same-head reviews with identical text stay distinct), else the forge
-  // artifact id. Empty containers, carries and comments without a
-  // completed trailer add no round (enforced by `countDistinctModelRounds`).
+  // same-head reviews with identical text stay distinct). A candidate
+  // without a row marker (a legacy republication) carries no identity, so
+  // `countDistinctModelRounds` keys it by its normalized body: identical
+  // marker-less republishes are retries of one round and collapse, as on
+  // the fresh path, instead of inflating the third-review round. Empty
+  // containers, carries and comments without a completed trailer add no
+  // round (enforced by `countDistinctModelRounds`).
   const candidates: ModelPublicationCandidate[] = [];
-  const identityOf = (body: string, fallback: string): string | undefined => {
+  const identityOf = (body: string): string | undefined => {
     const rowValue = ROW_MARKER_RE.exec(body)?.[1];
-    return rowValue !== undefined ? `row:${rowValue}` : fallback || undefined;
+    return rowValue !== undefined ? `row:${rowValue}` : undefined;
   };
   for (const comment of filteredComments) {
     const body = comment.body ?? "";
     if (!body.includes(marker) || !loginEquals(comment.user?.login, botUsername)) continue;
     const sha = parseReviewedCommitSha(body);
     if (!sha) {
-      if (CHECK_TRAILER_RE.test(body)) {
+      if (CHECK_STATE_RE.test(body)) {
         throw new Error(`completed bot comment ${comment.id} has no reviewed SHA for row ${row.id}`);
       }
       continue;
@@ -323,7 +342,7 @@ export async function resolveStrictAdvisoryInputs(
     candidates.push({
       body,
       sha,
-      identity: identityOf(body, typeof comment.id === "number" ? `comment:${comment.id}` : ""),
+      identity: identityOf(body),
     });
   }
   for (const review of filteredReviews) {
@@ -332,7 +351,7 @@ export async function resolveStrictAdvisoryInputs(
     if (!body.includes(marker) || !loginEquals(review.user?.login, botUsername)) continue;
     const sha = parseReviewedCommitSha(body) ?? review.commit_id;
     if (!sha) {
-      if (CHECK_TRAILER_RE.test(body)) {
+      if (CHECK_STATE_RE.test(body)) {
         throw new Error(`completed bot review ${review.id} has no reviewed SHA for row ${row.id}`);
       }
       continue;
@@ -340,7 +359,7 @@ export async function resolveStrictAdvisoryInputs(
     candidates.push({
       body,
       sha,
-      identity: identityOf(body, typeof review.id === "number" ? `review:${review.id}` : ""),
+      identity: identityOf(body),
     });
   }
 

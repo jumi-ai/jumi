@@ -135,9 +135,10 @@ describe("strict advisory history reconstruction (jumi#1443)", () => {
     ];
     const result = await resolveSavedOutcomeAdvisoryInputs(historyApi({ reviews }), row(), BOT, { strict: true });
     // Prior logical rounds: row 91 (retry collapsed), legacy artifacts 301
-    // and 302 (identical text, distinct reviews), row 92. Carry + empty
-    // container add none. Current row is round five.
-    expect(result.reviewRound).toBe(5);
+    // and 302 (identical marker-less text: one republished round, keyed by
+    // normalized body), row 92. Carry + empty container add none. Current
+    // row is round four.
+    expect(result.reviewRound).toBe(4);
   });
 
   test("earlier round's orphan inline container predating this row stays in previous findings", async () => {
@@ -163,10 +164,84 @@ describe("strict advisory history reconstruction (jumi#1443)", () => {
     expect(result.previousFindings ?? []).toContain(RACE_LINE);
   });
 
+  test("earlier-head orphan container inside this row's window stays in previous findings", async () => {
+    // A row leased for an older head keeps running after this row is
+    // enqueued for HEAD and posts its separate inline batch (commit_id =
+    // the older head) after this row's creation. Its verdict POST is then
+    // lost, leaving a pure orphan container after the preceding eligible
+    // review and inside this row's window. The creation window alone must
+    // not attribute it to this row: the head stamps prove an earlier
+    // round, so the repeated risk stays a previous finding.
+    const OLD_HEAD = "a".repeat(40);
+    const reviews = [
+      review(201, topBody(91, "prior one"), T(1)),
+      review(202, topBody(92, "prior two"), T(2)),
+      { ...review(203, "", T(3)), commit_id: OLD_HEAD },
+      review(204, topBody(ROW_ID, "see inline"), T(4)),
+    ];
+    const result = await resolveSavedOutcomeAdvisoryInputs(
+      historyApi({ reviews, inlines: [{ ...raceInline(9001, 203), commit_id: OLD_HEAD }] }),
+      row(),
+      BOT,
+      { strict: true }
+    );
+    expect(result.reviewRound).toBe(3);
+    expect(result.previousFindings ?? []).toContain(RACE_LINE);
+  });
+
+  test("separate container with no head stamp on container or inlines withholds when material", async () => {
+    const reviews = [
+      review(201, topBody(91, "prior one"), T(1)),
+      review(202, topBody(92, "prior two"), T(2)),
+      { ...review(203, "", T(3)), commit_id: undefined },
+      review(204, topBody(ROW_ID, "see inline"), T(4)),
+    ];
+    // raceInline carries no commit_id either, so nothing positively stamps
+    // the container with this row's head.
+    await expect(
+      resolveSavedOutcomeAdvisoryInputs(historyApi({ reviews, inlines: [raceInline(9001, 203)] }), row(), BOT, {
+        strict: true,
+      })
+    ).rejects.toThrow(/history unreadable|attribution ambiguous/);
+  });
+
+  test("separate container attributed by sibling inline head stamps alone", async () => {
+    const reviews = [
+      review(201, topBody(91, "prior one"), T(1)),
+      review(202, topBody(92, "prior two"), T(2)),
+      { ...review(203, "", T(3)), commit_id: undefined },
+    ];
+    const result = await resolveSavedOutcomeAdvisoryInputs(
+      historyApi({ reviews, inlines: [{ ...raceInline(9001, 203), commit_id: HEAD }] }),
+      row(),
+      BOT,
+      { strict: true }
+    );
+    expect(result.reviewRound).toBe(3);
+    expect(result.previousFindings ?? []).not.toContain(RACE_LINE);
+  });
+
+  test("identical marker-less legacy republishes collapse; distinct marker-less bodies count separately", async () => {
+    // One legacy round republished on reclaim (same body, per-publish meta
+    // block stripped by normalization) is one round, not two; a distinct
+    // marker-less body is a second round. The recovering row is round
+    // three, never inflated by the republish.
+    const legacyOne = topBody(0, "legacy one", { rowMarker: false });
+    const reviews = [
+      review(301, legacyOne, T(1)),
+      review(302, `${legacyOne}\n<!-- jumi-review:meta {"signed":2} -->`, T(2)),
+      review(303, topBody(0, "legacy two", { rowMarker: false }), T(3)),
+      review(304, topBody(ROW_ID, "current"), T(4)),
+    ];
+    const result = await resolveSavedOutcomeAdvisoryInputs(historyApi({ reviews }), row(), BOT, { strict: true });
+    expect(result.reviewRound).toBe(3);
+  });
+
   test("inline alone (no own top-level verdict yet) is excluded from previous findings", async () => {
     // The container at T(3) falls inside this row's window (the row was
-    // created at T(0) by the `row()` default), which is the positive
-    // evidence that this row first published the inline.
+    // created at T(0) by the `row()` default) and its container carries
+    // this row's head stamp, which is the positive evidence that this
+    // row first published the inline.
     const reviews = [
       review(201, topBody(91, "prior one"), T(1)),
       review(202, topBody(92, "prior two"), T(2)),

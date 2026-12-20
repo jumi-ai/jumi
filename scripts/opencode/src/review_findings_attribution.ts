@@ -125,11 +125,11 @@ export interface ModelPublicationCandidate {
   sha: string;
   /**
    * Stable logical-review identity when the caller can establish one (a
-   * per-row marker or the forge artifact id). Candidates sharing an
-   * identity are one round however often reposted; candidates without
-   * one fall back to body identity. Strict recovery supplies this so
-   * separate same-head reviews with identical text stay distinct while
-   * retries of one row collapse (jumi#1443).
+   * per-row marker). Candidates sharing an identity are one round however
+   * often reposted; candidates without one fall back to body identity, so
+   * identical marker-less republishes collapse into one round. Strict
+   * recovery supplies this so separate same-head reviews with identical
+   * text stay distinct while retries of one row collapse (jumi#1443).
    */
   identity?: string;
 }
