@@ -1,0 +1,547 @@
+/**
+ * Nightly verdict record: the proof a later night reads back before it
+ * finishes an interrupted reservation without re-running evals.
+ *
+ * A passing (or authorized override) night stores this record as a
+ * workflow artifact of its own run attempt *before* it reserves the
+ * version tag. The artifact is scoped by the GitHub Actions API to that
+ * exact run + attempt, so a later run can list/download it for the
+ * run/attempt named in the tag tuple and compare it field-by-field with
+ * the tuple. A tag alone proves nothing (anyone with contents write can
+ * mint one); the conjunction of (a) the run-attempt record showing this
+ * repository's nightly workflow on the default branch, (b) the verdict
+ * artifact of that attempt, and (c) an exact tuple match plus a
+ * pass/authorized-override outcome is the provenance gate. Anything
+ * missing, mismatched, or unreadable fails closed.
+ */
+
+import { inflateRawSync } from "node:zlib";
+import { validateEvalSkipOverride } from "./release_override.ts";
+import { formatReleaseTagMessage, parseReleaseTagTuple, type ReleaseTagTuple } from "./release_receipt.ts";
+
+export const NIGHTLY_VERDICT_WORKFLOW_PATH = ".github/workflows/jumi-nightly-release.yml";
+const VERDICT_RECORD_KIND = "jumi-nightly-verdict";
+const VERDICT_ENTRY_NAME = "verdict.json";
+const MAX_VERDICT_ZIP_BYTES = 16 * 1024 * 1024;
+const MAX_VERDICT_ENTRY_BYTES = 1024 * 1024;
+const MAX_VERDICT_ARTIFACT_PAGES = 10;
+
+export type NightlyVerdictOutcome = "pass" | "override" | "fail" | "inconclusive";
+
+export interface NightlyVerdictRecord {
+  kind: typeof VERDICT_RECORD_KIND;
+  outcome: NightlyVerdictOutcome;
+  tuple: ReleaseTagTuple;
+}
+
+/** Artifact name carrying one attempt's verdict record (unique per run attempt). */
+export function nightlyVerdictArtifactName(runId: string, attempt: string): string {
+  return `jumi-nightly-verdict-${runId.trim()}-${attempt.trim()}`;
+}
+
+function normalizeTuple(tuple: ReleaseTagTuple): ReleaseTagTuple {
+  const normalized: ReleaseTagTuple = {
+    version: tuple.version.trim(),
+    sha: tuple.sha.trim().toLowerCase(),
+    reviewerDigest: tuple.reviewerDigest.trim(),
+    workerDigest: tuple.workerDigest.trim(),
+    runId: (tuple.runId ?? "").trim(),
+    attempt: (tuple.attempt ?? "").trim(),
+  };
+  if (tuple.overrideActor?.trim()) normalized.overrideActor = tuple.overrideActor.trim();
+  if (tuple.overrideReason?.trim()) normalized.overrideReason = tuple.overrideReason.trim();
+  return normalized;
+}
+
+function tupleKey(tuple: ReleaseTagTuple): string {
+  const normalized = normalizeTuple(tuple);
+  return JSON.stringify([
+    normalized.version,
+    normalized.sha,
+    normalized.reviewerDigest,
+    normalized.workerDigest,
+    normalized.runId,
+    normalized.attempt,
+    normalized.overrideActor ?? "",
+    normalized.overrideReason ?? "",
+  ]);
+}
+
+/**
+ * Build the verdict record for a night that is about to publish. The
+ * tuple is round-tripped through the annotated-tag message format so the
+ * record carries exactly the fields the reserved tag will carry; a
+ * malformed tuple is refused here, before any artifact upload.
+ */
+export function buildNightlyVerdictRecord(opts: {
+  version: string;
+  sha: string;
+  reviewerDigest: string;
+  workerDigest: string;
+  runId: string;
+  attempt: string;
+  outcome: NightlyVerdictOutcome;
+  overrideActor?: string;
+  overrideReason?: string;
+}): NightlyVerdictRecord {
+  const isOverride = opts.outcome === "override";
+  const actor = opts.overrideActor?.trim() ?? "";
+  const reason = opts.overrideReason?.trim() ?? "";
+  if (isOverride && (!actor || !reason)) {
+    throw new Error("verdict record for an override outcome needs the override actor and reason");
+  }
+  if (!isOverride && (actor || reason)) {
+    throw new Error("verdict record for a non-override outcome must not carry an override actor or reason");
+  }
+  const tuple = normalizeTuple({
+    version: opts.version,
+    sha: opts.sha,
+    reviewerDigest: opts.reviewerDigest,
+    workerDigest: opts.workerDigest,
+    runId: opts.runId,
+    attempt: opts.attempt,
+    ...(isOverride ? { overrideActor: actor, overrideReason: reason } : {}),
+  });
+  const parsed = parseReleaseTagTuple(formatReleaseTagMessage(tuple));
+  if (!parsed) throw new Error("verdict tuple is not a well-formed release tuple");
+  return { kind: VERDICT_RECORD_KIND, outcome: opts.outcome, tuple: parsed };
+}
+
+/** Parse a verdict record's JSON text; null for anything malformed (never throws). */
+export function parseNightlyVerdictRecord(text: string): NightlyVerdictRecord | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
+  const record = parsed as { kind?: unknown; outcome?: unknown; tuple?: unknown };
+  if (record.kind !== VERDICT_RECORD_KIND) return null;
+  if (
+    record.outcome !== "pass" &&
+    record.outcome !== "override" &&
+    record.outcome !== "fail" &&
+    record.outcome !== "inconclusive"
+  ) {
+    return null;
+  }
+  if (typeof record.tuple !== "object" || record.tuple === null || Array.isArray(record.tuple)) return null;
+  const raw = record.tuple as Record<string, unknown>;
+  const asString = (value: unknown): string => (typeof value === "string" ? value : "");
+  const tuple = normalizeTuple({
+    version: asString(raw.version),
+    sha: asString(raw.sha),
+    reviewerDigest: asString(raw.reviewerDigest),
+    workerDigest: asString(raw.workerDigest),
+    runId: asString(raw.runId),
+    attempt: typeof raw.attempt === "number" ? String(raw.attempt) : asString(raw.attempt),
+    ...(asString(raw.overrideActor) ? { overrideActor: asString(raw.overrideActor) } : {}),
+    ...(asString(raw.overrideReason) ? { overrideReason: asString(raw.overrideReason) } : {}),
+  });
+  const roundTripped = parseReleaseTagTuple(formatReleaseTagMessage(tuple));
+  if (!roundTripped || tupleKey(roundTripped) !== tupleKey(tuple)) return null;
+  return { kind: VERDICT_RECORD_KIND, outcome: record.outcome, tuple: roundTripped };
+}
+
+/** Exact tuple equality after the same normalization the tag message applies. */
+export function verdictTupleMatches(record: NightlyVerdictRecord, tuple: ReleaseTagTuple): boolean {
+  return tupleKey(record.tuple) === tupleKey(tuple);
+}
+
+export interface NightlyRunAttemptInfo {
+  runId: string;
+  attempt: string;
+  workflowPath: string;
+  headBranch: string;
+  headRepositoryFullName: string | null;
+}
+
+/**
+ * Provenance check 1: the run named in the tuple is this repository's
+ * nightly workflow run attempt on the default branch. Returns a failure
+ * detail, or null when proven. Fails closed on every missing field.
+ */
+export function runProvenanceFailure(
+  tuple: ReleaseTagTuple,
+  run: NightlyRunAttemptInfo,
+  opts: { repoFullName: string; defaultBranch: string }
+): string | null {
+  const runId = tuple.runId.trim();
+  const attempt = tuple.attempt.trim();
+  if (!/^\d+$/.test(runId) || !/^\d+$/.test(attempt)) {
+    return `tag tuple run ${runId || "(empty)"} attempt ${attempt || "(empty)"} is not a workflow run id + attempt`;
+  }
+  if (run.runId !== runId || run.attempt !== attempt) {
+    return `workflow run record is ${run.runId}/${run.attempt}, not the tuple run ${runId}/${attempt}`;
+  }
+  if (run.workflowPath !== NIGHTLY_VERDICT_WORKFLOW_PATH) {
+    return `run ${runId} attempt ${attempt} belongs to workflow ${run.workflowPath || "(unknown)"}, not ${NIGHTLY_VERDICT_WORKFLOW_PATH}`;
+  }
+  if (!run.headBranch || run.headBranch !== opts.defaultBranch) {
+    return `run ${runId} attempt ${attempt} ran on branch ${run.headBranch || "(unknown)"}, not the default branch ${opts.defaultBranch}`;
+  }
+  if (!run.headRepositoryFullName || run.headRepositoryFullName.toLowerCase() !== opts.repoFullName.toLowerCase()) {
+    return `run ${runId} attempt ${attempt} ran from repository ${run.headRepositoryFullName || "(unknown)"}, not ${opts.repoFullName}`;
+  }
+  return null;
+}
+
+/**
+ * Provenance check 2: the verdict record read back from that run
+ * attempt exists, matches the tag tuple exactly, and its outcome is a
+ * pass or an override allowed by today's rule. Returns a failure
+ * detail, or null when proven.
+ */
+export function verdictProvenanceFailure(
+  tuple: ReleaseTagTuple,
+  record: NightlyVerdictRecord | null,
+  opts: { overrideAllowlistRaw?: string | null }
+): string | null {
+  if (!record) {
+    return `no verdict record for run ${tuple.runId} attempt ${tuple.attempt} (tags reserved before verdict records existed are never finished)`;
+  }
+  if (!verdictTupleMatches(record, tuple)) {
+    return `verdict record for run ${tuple.runId} attempt ${tuple.attempt} does not match the tag tuple exactly`;
+  }
+  if (record.outcome === "pass") {
+    if (tuple.overrideActor || tuple.overrideReason) {
+      return `verdict outcome is pass but the tuple carries an override actor/reason`;
+    }
+    return null;
+  }
+  if (record.outcome === "override") {
+    const actor = tuple.overrideActor?.trim() ?? "";
+    const reason = tuple.overrideReason?.trim() ?? "";
+    if (!actor || !reason) return `verdict outcome is override but the tuple carries no override actor/reason`;
+    const checked = validateEvalSkipOverride({ skip: true, actor, allowlistRaw: opts.overrideAllowlistRaw, reason });
+    if (!checked.ok) return `override verdict does not satisfy today's override rule: ${checked.message}`;
+    return null;
+  }
+  return `verdict outcome is ${record.outcome}, not pass or an authorized override`;
+}
+
+// --- Minimal zip reader for the single verdict entry -------------------------
+// The Actions artifact download is a zip; the verdict file inside it is
+// small. This reader walks the central directory, inflates (or stores)
+// the one named entry, and verifies its CRC-32. Bounds fail closed.
+
+const CRC32_TABLE: number[] = (() => {
+  const table: number[] = [];
+  for (let n = 0; n < 256; n += 1) {
+    let c = n;
+    for (let k = 0; k < 8; k += 1) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    table.push(c >>> 0);
+  }
+  return table;
+})();
+
+function crc32(data: Uint8Array): number {
+  let crc = 0xffffffff;
+  for (const byte of data) {
+    crc = (CRC32_TABLE[(crc ^ byte) & 0xff] as number) ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+/** Extract one entry (exact path, else unique basename match) from zip bytes as text. Throws fixed-wording errors. */
+export function extractZipEntryText(data: Uint8Array, entryName: string): string {
+  if (data.length > MAX_VERDICT_ZIP_BYTES)
+    throw new Error(`verdict artifact zip exceeds ${MAX_VERDICT_ZIP_BYTES} bytes`);
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  const findSignature = (signature: number): number => {
+    const start = Math.max(0, data.length - 22 - 65536);
+    for (let offset = data.length - 22; offset >= start; offset -= 1) {
+      if (view.getUint32(offset, true) === signature) return offset;
+    }
+    return -1;
+  };
+  const eocd = findSignature(0x06054b50);
+  if (eocd < 0) throw new Error("verdict artifact zip has no end-of-central-directory record");
+  const entryCount = view.getUint16(eocd + 10, true);
+  const cdOffset = view.getUint32(eocd + 16, true);
+  if (entryCount === 0xffff || cdOffset === 0xffffffff) {
+    throw new Error("verdict artifact zip uses zip64, which the verdict reader does not accept");
+  }
+  if (entryCount > 100) throw new Error("verdict artifact zip has too many entries");
+  interface ZipEntryCandidate {
+    name: string;
+    method: number;
+    flags: number;
+    crc: number;
+    compressedSize: number;
+    uncompressedSize: number;
+    localOffset: number;
+  }
+  const entries: ZipEntryCandidate[] = [];
+  let cursor = cdOffset;
+  const decoder = new TextDecoder();
+  for (let index = 0; index < entryCount; index += 1) {
+    if (cursor + 46 > data.length || view.getUint32(cursor, true) !== 0x02014b50) {
+      throw new Error("verdict artifact zip central directory is malformed");
+    }
+    const nameLength = view.getUint16(cursor + 28, true);
+    const extraLength = view.getUint16(cursor + 30, true);
+    const commentLength = view.getUint16(cursor + 32, true);
+    const nameStart = cursor + 46;
+    if (nameStart + nameLength > data.length) throw new Error("verdict artifact zip entry name is truncated");
+    entries.push({
+      flags: view.getUint16(cursor + 8, true),
+      method: view.getUint16(cursor + 10, true),
+      crc: view.getUint32(cursor + 16, true),
+      compressedSize: view.getUint32(cursor + 20, true),
+      uncompressedSize: view.getUint32(cursor + 24, true),
+      localOffset: view.getUint32(cursor + 42, true),
+      name: decoder.decode(data.subarray(nameStart, nameStart + nameLength)).replace(/\\/g, "/"),
+    });
+    cursor = nameStart + nameLength + extraLength + commentLength;
+  }
+  const basename = (name: string): string => name.split("/").pop() ?? name;
+  const exact = entries.filter((entry) => entry.name === entryName || entry.name === `./${entryName}`);
+  const matches = exact.length > 0 ? exact : entries.filter((entry) => basename(entry.name) === entryName);
+  if (matches.length === 0) throw new Error(`verdict artifact zip has no ${entryName} entry`);
+  if (matches.length > 1) throw new Error(`verdict artifact zip has multiple ${entryName} entries`);
+  const entry = matches[0] as ZipEntryCandidate;
+  if ((entry.flags & 0x1) !== 0) throw new Error("verdict artifact zip entry is encrypted");
+  if (entry.uncompressedSize > MAX_VERDICT_ENTRY_BYTES) {
+    throw new Error(`verdict artifact entry exceeds ${MAX_VERDICT_ENTRY_BYTES} bytes`);
+  }
+  const at = entry.localOffset;
+  if (at + 30 > data.length || view.getUint32(at, true) !== 0x04034b50) {
+    throw new Error("verdict artifact zip local header is malformed");
+  }
+  const dataStart = at + 30 + view.getUint16(at + 26, true) + view.getUint16(at + 28, true);
+  const dataEnd = dataStart + entry.compressedSize;
+  if (dataEnd > data.length) throw new Error("verdict artifact zip entry data is truncated");
+  const compressed = data.subarray(dataStart, dataEnd);
+  let decompressed: Uint8Array;
+  if (entry.method === 0) {
+    decompressed = compressed;
+  } else if (entry.method === 8) {
+    decompressed = inflateRawSync(compressed);
+  } else {
+    throw new Error(`verdict artifact zip entry uses unsupported compression method ${entry.method}`);
+  }
+  if (decompressed.length !== entry.uncompressedSize) {
+    throw new Error("verdict artifact zip entry size does not match the central directory");
+  }
+  if (crc32(decompressed) !== entry.crc) throw new Error("verdict artifact zip entry CRC-32 does not match");
+  return decoder.decode(decompressed);
+}
+
+// --- GitHub Actions API reads (run attempt, artifacts, default branch) -------
+
+export interface NightlyVerdictApiOpts {
+  apiUrl: string;
+  token: string;
+  owner: string;
+  repo: string;
+  fetchImpl?: (input: string, init?: RequestInit) => Promise<Response>;
+}
+
+function apiBase(opts: NightlyVerdictApiOpts): string {
+  return `${opts.apiUrl.replace(/\/+$/, "")}/repos/${encodeURIComponent(opts.owner)}/${encodeURIComponent(opts.repo)}`;
+}
+
+function apiHeaders(opts: NightlyVerdictApiOpts): Record<string, string> {
+  return {
+    Authorization: `Bearer ${opts.token}`,
+    Accept: "application/vnd.github+json",
+    "X-GitHub-Api-Version": "2022-11-28",
+    "User-Agent": "jumi",
+  };
+}
+
+async function getJson(
+  opts: NightlyVerdictApiOpts,
+  path: string
+): Promise<{ status: number; json: unknown; bytes: number }> {
+  const fetchImpl = opts.fetchImpl ?? fetch;
+  const res = await fetchImpl(`${apiBase(opts)}${path}`, { headers: apiHeaders(opts) });
+  const buf = await res.arrayBuffer().catch(() => new ArrayBuffer(0));
+  let json: unknown = null;
+  if (res.status === 200) {
+    try {
+      json = JSON.parse(new TextDecoder().decode(buf)) as unknown;
+    } catch {
+      json = null;
+    }
+  }
+  return { status: res.status, json, bytes: buf.byteLength };
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+/** Default branch of this repository, or unknown evidence (status + bytes only). */
+export async function fetchDefaultBranch(
+  opts: NightlyVerdictApiOpts
+): Promise<{ kind: "ok"; branch: string } | { kind: "unknown"; detail: string }> {
+  try {
+    const res = await getJson(opts, "");
+    if (res.status !== 200) {
+      return { kind: "unknown", detail: `GitHub repo GET -> ${res.status} (${res.bytes} bytes)` };
+    }
+    const record = asRecord(res.json);
+    const branch = typeof record?.default_branch === "string" ? record.default_branch.trim() : "";
+    if (!branch) return { kind: "unknown", detail: "GitHub repo GET carries no default_branch" };
+    return { kind: "ok", branch };
+  } catch (error) {
+    return {
+      kind: "unknown",
+      detail: `GitHub repo GET failed: ${error instanceof Error ? error.message : String(error)}`,
+    };
+  }
+}
+
+/** One workflow run attempt record, or unknown evidence (status + bytes only; bodies never ride along). */
+export async function fetchWorkflowRunAttempt(
+  opts: NightlyVerdictApiOpts & { runId: string; attempt: string }
+): Promise<{ kind: "ok"; run: NightlyRunAttemptInfo } | { kind: "unknown"; detail: string }> {
+  const path = `/actions/runs/${encodeURIComponent(opts.runId)}/attempts/${encodeURIComponent(opts.attempt)}`;
+  try {
+    const res = await getJson(opts, path);
+    if (res.status !== 200) {
+      return {
+        kind: "unknown",
+        detail: `GitHub run attempt GET ${opts.runId}/${opts.attempt} -> ${res.status} (${res.bytes} bytes)`,
+      };
+    }
+    const record = asRecord(res.json);
+    const headRepo = asRecord(record?.head_repository);
+    const idValue = record?.id;
+    const attemptValue = record?.run_attempt;
+    const runId = typeof idValue === "number" ? String(idValue) : typeof idValue === "string" ? idValue : "";
+    const attempt =
+      typeof attemptValue === "number" ? String(attemptValue) : typeof attemptValue === "string" ? attemptValue : "";
+    if (!record || !runId || !attempt) {
+      return { kind: "unknown", detail: `GitHub run attempt ${opts.runId}/${opts.attempt} record is malformed` };
+    }
+    return {
+      kind: "ok",
+      run: {
+        runId,
+        attempt,
+        workflowPath: typeof record.path === "string" ? record.path : "",
+        headBranch: typeof record.head_branch === "string" ? record.head_branch : "",
+        headRepositoryFullName:
+          typeof headRepo?.full_name === "string" && headRepo.full_name.trim() ? headRepo.full_name.trim() : null,
+      },
+    };
+  } catch (error) {
+    return {
+      kind: "unknown",
+      detail: `GitHub run attempt GET ${opts.runId}/${opts.attempt} failed: ${error instanceof Error ? error.message : String(error)}`,
+    };
+  }
+}
+
+export type NightlyVerdictFetch =
+  | { kind: "ok"; record: NightlyVerdictRecord }
+  | { kind: "missing"; detail: string }
+  | { kind: "unknown"; detail: string };
+
+/**
+ * Read the verdict artifact of one run attempt back: list that
+ * attempt's artifacts, require exactly one unexpired verdict artifact,
+ * download its zip, and parse the record inside. A missing artifact is
+ * `missing`; every read/parse failure is `unknown` — both hold, but the
+ * report keeps them distinct.
+ */
+export async function fetchNightlyVerdict(
+  opts: NightlyVerdictApiOpts & { runId: string; attempt: string }
+): Promise<NightlyVerdictFetch> {
+  const expectedName = nightlyVerdictArtifactName(opts.runId, opts.attempt);
+  try {
+    const matches: Array<{ id: number; expired: boolean }> = [];
+    let sawExpired = false;
+    let collected = 0;
+    for (let page = 1; page <= MAX_VERDICT_ARTIFACT_PAGES; page += 1) {
+      const path =
+        `/actions/runs/${encodeURIComponent(opts.runId)}/attempts/${encodeURIComponent(opts.attempt)}` +
+        `/artifacts?per_page=100&page=${page}`;
+      const res = await getJson(opts, path);
+      if (res.status !== 200) {
+        return {
+          kind: "unknown",
+          detail: `GitHub attempt artifacts GET ${opts.runId}/${opts.attempt} -> ${res.status} (${res.bytes} bytes)`,
+        };
+      }
+      const listRecord = asRecord(res.json);
+      const entries = Array.isArray(listRecord?.artifacts) ? listRecord.artifacts : null;
+      if (!entries) {
+        return { kind: "unknown", detail: `GitHub attempt artifacts ${opts.runId}/${opts.attempt} is malformed` };
+      }
+      collected += entries.length;
+      for (const entry of entries) {
+        const record = asRecord(entry);
+        if (!record || record.name !== expectedName) continue;
+        const id = typeof record.id === "number" ? record.id : Number(record.id);
+        if (!Number.isFinite(id) || id <= 0) continue;
+        if (record.expired === true) {
+          sawExpired = true;
+          continue;
+        }
+        matches.push({ id, expired: false });
+      }
+      const totalCount = typeof listRecord?.total_count === "number" ? listRecord.total_count : undefined;
+      if (entries.length < 100 || (totalCount !== undefined && collected >= totalCount)) break;
+      if (page === MAX_VERDICT_ARTIFACT_PAGES) {
+        return {
+          kind: "unknown",
+          detail: `GitHub attempt artifacts ${opts.runId}/${opts.attempt} exceeds the searched pages`,
+        };
+      }
+    }
+    if (matches.length === 0) {
+      return {
+        kind: "missing",
+        detail: sawExpired
+          ? `verdict artifact ${expectedName} for run ${opts.runId} attempt ${opts.attempt} is expired`
+          : `no verdict artifact ${expectedName} for run ${opts.runId} attempt ${opts.attempt}`,
+      };
+    }
+    if (matches.length > 1) {
+      return {
+        kind: "unknown",
+        detail: `multiple verdict artifacts named ${expectedName} for run ${opts.runId} attempt ${opts.attempt}`,
+      };
+    }
+    const artifactId = (matches[0] as { id: number }).id;
+    const fetchImpl = opts.fetchImpl ?? fetch;
+    const res = await fetchImpl(`${apiBase(opts)}/actions/artifacts/${artifactId}/zip`, { headers: apiHeaders(opts) });
+    const lengthHeader = Number(res.headers?.get?.("content-length") ?? "");
+    if (Number.isFinite(lengthHeader) && lengthHeader > MAX_VERDICT_ZIP_BYTES) {
+      return { kind: "unknown", detail: `verdict artifact ${artifactId} zip exceeds ${MAX_VERDICT_ZIP_BYTES} bytes` };
+    }
+    const buf = await res.arrayBuffer().catch(() => new ArrayBuffer(0));
+    if (res.status !== 200) {
+      return {
+        kind: "unknown",
+        detail: `GitHub artifact zip GET ${artifactId} -> ${res.status} (${buf.byteLength} bytes)`,
+      };
+    }
+    let text: string;
+    try {
+      text = extractZipEntryText(new Uint8Array(buf), VERDICT_ENTRY_NAME);
+    } catch (error) {
+      return {
+        kind: "unknown",
+        detail: `verdict artifact ${expectedName}: ${error instanceof Error ? error.message : String(error)}`,
+      };
+    }
+    const record = parseNightlyVerdictRecord(text);
+    if (!record) {
+      return { kind: "unknown", detail: `verdict artifact ${expectedName} does not carry a valid verdict record` };
+    }
+    return { kind: "ok", record };
+  } catch (error) {
+    return {
+      kind: "unknown",
+      detail: `verdict artifact read for run ${opts.runId} attempt ${opts.attempt} failed: ${error instanceof Error ? error.message : String(error)}`,
+    };
+  }
+}

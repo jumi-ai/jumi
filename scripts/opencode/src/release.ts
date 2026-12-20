@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { type PublishGitHubResult, publishGateReleaseInOrder } from "./gate_release_order.ts";
+import { type PublishGitHubResult, publishGateReleaseInOrder, releaseBodyWithImages } from "./gate_release_order.ts";
 import { validateEvalSkipOverride, withOverrideNote } from "./nightly_release.ts";
 import { describeCandidateIdentifier } from "./release_allocation.ts";
 import {
@@ -1307,10 +1307,7 @@ export async function runPublishGitHub(opts: {
     const notesBody = overrideNote
       ? withOverrideNote(gatePlan.body, overrideNote.actor, overrideNote.reason)
       : gatePlan.body;
-    const body =
-      `${notesBody}\n\n## Images\n\n` +
-      sides.map(({ side, image, digest }) => `- ${side}: \`${image}@${digest}\``).join("\n") +
-      "\n";
+    const body = releaseBodyWithImages(notesBody, sides);
     return publishGateReleaseInOrder({
       apiUrl,
       token,

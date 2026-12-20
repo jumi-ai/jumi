@@ -13,10 +13,12 @@
  *   against canonical GitHub/GHCR state and binds the tuple in step
  *   outputs; uncertainty stops before spend, but an absent GHCR
  *   version ref no longer holds — it goes to eval with its per-image
- *   admission state recorded. A half-finished release (a tag newer
- *   than the newest published Release, a tuple tag with no Release, or
- *   the newest published tuple tag whose `:latest` move never landed)
- *   holds before anything else and writes nothing.
+ *   admission state recorded. Before anything else, `reconcile-releases`
+ *   finishes proven half-finished reservations (verdict record stored
+ *   by the tagged run attempt before its tag, matched exactly) from
+ *   their first missing step, oldest first, repairs a stale `latest`,
+ *   and holds the night — writing nothing further — at the first
+ *   unproven or conflicting reservation.
  * - Real-model Pi evals (`worker_eval.ts`, then `review_eval.ts`) run inside
  *   the tested candidate images with `--harness pi --pi-route pi-go-flash
  *   --trials 3` on public Go Flash at `max` with `FORGE=github`, over all
@@ -39,6 +41,7 @@
  *   model output, transcripts, or record free text).
  */
 
+import { spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import {
   gateEvidenceFromRow,
@@ -63,10 +66,30 @@ export {
   NIGHTLY_PI_SKU,
 } from "./nightly_gate_evidence.ts";
 
-import { checkPartialRelease } from "./partial_release.ts";
+import { buildNightlyVerdictRecord } from "./nightly_verdict.ts";
 import { allocateForImages, allocationEvidence } from "./release_allocation_check.ts";
+import {
+  buildOverrideIssueComment,
+  decideOverrideIssueAction,
+  validateEvalSkipOverride,
+  withOverrideNote,
+} from "./release_override.ts";
 import { validateGatePublicationBinding } from "./release_publication.ts";
+import { reconcileRemoteReleases } from "./release_resume.ts";
 
+export {
+  buildOverrideIssueComment,
+  buildOverrideReleasePrefix,
+  decideOverrideIssueAction,
+  type EvalSkipValidation,
+  isBotActor,
+  isOverrideActorAllowed,
+  OVERRIDE_ACTORS_DEFAULT,
+  overrideActors,
+  parseOverrideActors,
+  validateEvalSkipOverride,
+  withOverrideNote,
+} from "./release_override.ts";
 export { validateGatePublicationBinding };
 
 /** Default budget (USD) when the `EVAL_BUDGET_USD` repo variable is unset. */
@@ -366,97 +389,6 @@ export function decideIssueAction(opts: {
 }): "open" | "comment" | "close" | "none" {
   if (opts.outcome === "pass") return opts.existingOpen ? "close" : "none";
   return opts.existingOpen ? "comment" : "open";
-}
-
-/** Default allowlist for the manual eval-skip override (`RELEASE_OVERRIDE_ACTORS` repo variable). */
-export const OVERRIDE_ACTORS_DEFAULT = "kirmanak";
-
-/** Parse the `RELEASE_OVERRIDE_ACTORS` repo variable (comma-separated logins). */
-export function parseOverrideActors(raw: string | undefined | null): string[] {
-  return (raw ?? "")
-    .split(",")
-    .map((entry) => entry.trim())
-    .filter(Boolean);
-}
-
-/** Allowlist in force: the variable, or the default when it is unset or empty. */
-export function overrideActors(raw: string | undefined | null): string[] {
-  const parsed = parseOverrideActors(raw);
-  return parsed.length > 0 ? parsed : [OVERRIDE_ACTORS_DEFAULT];
-}
-
-/** Bots can never skip evals, whatever the allowlist says. */
-export function isBotActor(actor: string, actorType?: string): boolean {
-  if ((actorType ?? "").trim().toLowerCase() === "bot") return true;
-  return /\[bot\]$/i.test(actor.trim());
-}
-
-/** Case-insensitive allowlist check; bots are refused before it is consulted. */
-export function isOverrideActorAllowed(
-  actor: string,
-  allowlistRaw: string | undefined | null,
-  actorType?: string
-): boolean {
-  const login = actor.trim();
-  if (!login || isBotActor(login, actorType)) return false;
-  const allowed = new Set(overrideActors(allowlistRaw).map((entry) => entry.toLowerCase()));
-  return allowed.has(login.toLowerCase());
-}
-
-export type EvalSkipValidation =
-  { ok: true; skipped: boolean; actor?: string; reason?: string } | { ok: false; message: string };
-
-/**
- * Gate the manual eval skip: without `skip` the night runs as usual; with it
- * the actor must be allowlisted (never a bot) and the reason non-empty.
- * The workflow runs this before anything is tagged.
- */
-export function validateEvalSkipOverride(opts: {
-  skip: boolean;
-  actor: string;
-  actorType?: string;
-  allowlistRaw?: string | null;
-  reason?: string;
-}): EvalSkipValidation {
-  if (!opts.skip) return { ok: true, skipped: false };
-  const actor = opts.actor.trim();
-  const reason = opts.reason ?? "";
-  if (!actor) return { ok: false, message: "eval skip refused: no actor" };
-  if (isBotActor(actor, opts.actorType)) return { ok: false, message: `eval skip refused for bot actor ${actor}` };
-  if (!reason.trim()) return { ok: false, message: "eval skip needs a non-empty reason" };
-  if (!isOverrideActorAllowed(actor, opts.allowlistRaw, opts.actorType)) {
-    return { ok: false, message: `eval skip refused for actor ${actor}: not in RELEASE_OVERRIDE_ACTORS` };
-  }
-  return { ok: true, skipped: true, actor, reason };
-}
-
-/** First line of an override release's notes: who skipped the evals and why, verbatim. */
-export function buildOverrideReleasePrefix(actor: string, reason: string): string {
-  return `Evals skipped by @${actor.trim()}: ${reason}`;
-}
-
-/** Override release notes: the skip line first, then the usual contract body. */
-export function withOverrideNote(body: string, actor: string, reason: string): string {
-  return `${buildOverrideReleasePrefix(actor, reason)}\n\n${body}`;
-}
-
-/** Override comment on the rolling issue: links the release, and the issue stays open. */
-export function buildOverrideIssueComment(opts: {
-  version: string;
-  headSha: string;
-  actor: string;
-  reason: string;
-  runUrl: string;
-}): string {
-  return (
-    `Override release: ${opts.version} for ${opts.headSha.trim().toLowerCase()} ` +
-    `by @${opts.actor.trim()}: ${opts.reason}\nrun: ${opts.runUrl.trim()}\n`
-  );
-}
-
-/** An override never opens or closes the rolling issue: comment when one is open. */
-export function decideOverrideIssueAction(existingOpen: boolean): "comment" | "none" {
-  return existingOpen ? "comment" : "none";
 }
 
 /** Commit-status contexts the push image workflows post once every probe passes. */
@@ -956,25 +888,68 @@ async function main(args: string[]): Promise<void> {
     );
     return;
   }
-  if (command === "partial-release-check") {
+  if (command === "reconcile-releases") {
     const get = (flag: string): string => {
       const idx = args.indexOf(flag);
-      if (idx < 0 || idx + 1 >= args.length) throw new Error(`partial-release-check needs ${flag} <value>`);
+      if (idx < 0 || idx + 1 >= args.length) throw new Error(`reconcile-releases needs ${flag} <value>`);
       return args[idx + 1];
     };
     const env = readApiEnv();
-    const outcome = await checkPartialRelease({
+    const toplevel = spawnSync("git", ["rev-parse", "--show-toplevel"], { encoding: "utf8" });
+    const repoDir = toplevel.status === 0 ? toplevel.stdout.trim() : process.cwd();
+    const { computeReleaseForSha } = await import("./release.ts");
+    const outcome = await reconcileRemoteReleases({
       reviewerImage: get("--reviewer-image"),
       workerImage: get("--worker-image"),
       ...env,
       ghcrBaseUrl: process.env.GHCR_API_URL || undefined,
       ghcrActor: process.env.GITHUB_ACTOR || undefined,
+      overrideAllowlistRaw: process.env.RELEASE_OVERRIDE_ACTORS || undefined,
+      releaseBodyForTuple: (tuple) => {
+        const plan = computeReleaseForSha(repoDir, tuple.sha);
+        if (!plan) {
+          throw new Error(
+            `no release plan for resumed tag ${tuple.version} at ${tuple.sha}; refusing to invent release notes`
+          );
+        }
+        return tuple.overrideActor && tuple.overrideReason
+          ? withOverrideNote(plan.body, tuple.overrideActor, tuple.overrideReason)
+          : plan.body;
+      },
     });
     if (outcome.kind === "unknown") {
-      process.stderr.write(`partial-release-check unknown: ${outcome.detail}\n`);
+      process.stderr.write(`reconcile-releases unknown: ${outcome.detail}\n`);
       process.exit(2);
     }
     process.stdout.write(`${JSON.stringify(outcome)}\n`);
+    return;
+  }
+  if (command === "verdict-record") {
+    const get = (flag: string): string => {
+      const idx = args.indexOf(flag);
+      if (idx < 0 || idx + 1 >= args.length) throw new Error(`verdict-record needs ${flag} <value>`);
+      return args[idx + 1];
+    };
+    const getOptional = (flag: string): string | undefined => {
+      const idx = args.indexOf(flag);
+      return idx >= 0 && idx + 1 < args.length ? args[idx + 1] : undefined;
+    };
+    const outcomeRaw = get("--outcome");
+    if (outcomeRaw !== "pass" && outcomeRaw !== "override") {
+      throw new Error("verdict-record --outcome must be pass or override");
+    }
+    const record = buildNightlyVerdictRecord({
+      version: get("--version"),
+      sha: get("--target-sha"),
+      reviewerDigest: get("--reviewer-digest"),
+      workerDigest: get("--worker-digest"),
+      runId: get("--run-id"),
+      attempt: get("--run-attempt"),
+      outcome: outcomeRaw,
+      overrideActor: getOptional("--override-actor"),
+      overrideReason: getOptional("--override-reason"),
+    });
+    writeFileSync(get("--out"), `${JSON.stringify(record, null, 2)}\n`);
     return;
   }
   if (command === "allocate-version") {
@@ -1094,7 +1069,7 @@ async function main(args: string[]): Promise<void> {
   }
   process.stdout.write(
     `"usage: nightly_release.ts <budget|pi-catalog|check-candidates|check-publication-binding|evaluate|normalize|expected|` +
-      `latest-tag|open-issues|candidate-status|partial-release-check|allocate-version|labels|issue-action|issue-body|issue-open|issue-comment|issue-close|` +
+      `latest-tag|open-issues|candidate-status|reconcile-releases|verdict-record|allocate-version|labels|issue-action|issue-body|issue-open|issue-comment|issue-close|` +
       `check-override|override-comment|override-issue-action>\\n"`
   );
 }

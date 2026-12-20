@@ -10,6 +10,7 @@ import {
   type GhcrManifestState,
   getGhcrManifestState,
 } from "../src/ghcr_manifest.ts";
+import { buildNightlyVerdictRecord, nightlyVerdictArtifactName } from "../src/nightly_verdict.ts";
 import {
   type AllocationDeps,
   type AllocationSide,
@@ -580,6 +581,8 @@ interface FakeRemote {
   tagMessages: Map<string, string>;
   releases: Map<string, { tag_name: string; draft: boolean; body?: string; make_latest?: string }>;
   manifests: Map<string, FakeManifestEntry>;
+  runs: Map<string, Record<string, unknown>>;
+  artifacts: Map<string, Array<{ id: number; name: string; expired?: boolean; zip: Uint8Array }>>;
   calls: Array<{ method: string; url: string }>;
   /** One-shot: return a winning ref on the next POST /git/refs (422) to simulate a lost create race. */
   refCreateRace?: (() => { sha: string; type: string } | null) | null;
@@ -594,6 +597,8 @@ function newFakeRemote(): FakeRemote {
     tagMessages: new Map(),
     releases: new Map(),
     manifests: new Map(),
+    runs: new Map(),
+    artifacts: new Map(),
     calls: [],
     refCreateRace: null,
     onRefCreated: null,
@@ -615,6 +620,143 @@ function seedExactVersion(state: FakeRemote, version: string): void {
   seedSources(state);
   seedManifest(state, reviewerImage, version, reviewerBody);
   seedManifest(state, workerImage, version, workerBody);
+}
+
+// Minimal stored-entry zip writer for verdict artifacts (independent of the
+// production reader: its CRC/sizes are recomputed here from the bytes).
+function crc32Of(data: Uint8Array): number {
+  let crc = 0xffffffff;
+  for (const byte of data) {
+    crc ^= byte;
+    for (let k = 0; k < 8; k += 1) crc = crc & 1 ? 0xedb88320 ^ (crc >>> 1) : crc >>> 1;
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function storedZip(entries: Array<{ name: string; data: string }>): Uint8Array {
+  const encoder = new TextEncoder();
+  const chunks: Uint8Array[] = [];
+  const central: Uint8Array[] = [];
+  let offset = 0;
+  const header = (size: number, fill: (view: DataView) => void): Uint8Array => {
+    const buf = new ArrayBuffer(size);
+    fill(new DataView(buf));
+    return new Uint8Array(buf);
+  };
+  for (const entry of entries) {
+    const nameBytes = encoder.encode(entry.name);
+    const dataBytes = encoder.encode(entry.data);
+    const crc = crc32Of(dataBytes);
+    const local = header(30, (view) => {
+      view.setUint32(0, 0x04034b50, true);
+      view.setUint16(4, 20, true);
+      view.setUint16(8, 0, true);
+      view.setUint32(14, crc, true);
+      view.setUint32(18, dataBytes.length, true);
+      view.setUint32(22, dataBytes.length, true);
+      view.setUint16(26, nameBytes.length, true);
+    });
+    chunks.push(local, nameBytes, dataBytes);
+    central.push(
+      header(46, (view) => {
+        view.setUint32(0, 0x02014b50, true);
+        view.setUint16(10, 0, true);
+        view.setUint32(16, crc, true);
+        view.setUint32(20, dataBytes.length, true);
+        view.setUint32(24, dataBytes.length, true);
+        view.setUint16(28, nameBytes.length, true);
+        view.setUint32(42, offset, true);
+      }),
+      nameBytes
+    );
+    offset += local.length + nameBytes.length + dataBytes.length;
+  }
+  const centralBytes = central.reduce((sum, chunk) => sum + chunk.length, 0);
+  const eocd = header(22, (view) => {
+    view.setUint32(0, 0x06054b50, true);
+    view.setUint16(8, entries.length, true);
+    view.setUint16(10, entries.length, true);
+    view.setUint32(12, centralBytes, true);
+    view.setUint32(16, offset, true);
+  });
+  const out = new Uint8Array(offset + centralBytes + 22);
+  let at = 0;
+  for (const chunk of [...chunks, ...central, eocd]) {
+    out.set(chunk, at);
+    at += chunk.length;
+  }
+  return out;
+}
+
+let verdictArtifactSeq = 0;
+
+/**
+ * Seed an interrupted reservation exactly as a crashed night left it: the
+ * annotated tag with its tuple, the workflow run attempt record, and the
+ * verdict artifact of that attempt. Options distort one provenance leg at
+ * a time for the hold cases; `verdict: "missing"` seeds no artifact.
+ */
+function seedReservation(
+  state: FakeRemote,
+  opts: {
+    version: string;
+    sha: string;
+    runId?: string;
+    attempt?: string;
+    reviewerDigest?: string;
+    workerDigest?: string;
+    overrideActor?: string;
+    overrideReason?: string;
+    runPath?: string;
+    runBranch?: string;
+    runRepo?: string;
+    verdict?: "pass" | "override" | "fail" | "missing" | "mismatch";
+    artifactRunId?: string;
+    artifactAttempt?: string;
+  }
+): void {
+  const tuple = {
+    version: opts.version,
+    sha: opts.sha,
+    reviewerDigest: opts.reviewerDigest ?? reviewerDigest,
+    workerDigest: opts.workerDigest ?? workerDigest,
+    runId: opts.runId ?? "42",
+    attempt: opts.attempt ?? "1",
+    ...(opts.overrideActor ? { overrideActor: opts.overrideActor, overrideReason: opts.overrideReason } : {}),
+  };
+  const tagSha = `tagobj-${opts.version}`;
+  state.refs.set(opts.version, { sha: tagSha, type: "tag" });
+  state.tagObjects.set(tagSha, opts.sha);
+  state.tagMessages.set(tagSha, formatReleaseTagMessage(tuple));
+  state.runs.set(`${tuple.runId}/${tuple.attempt}`, {
+    id: Number(tuple.runId),
+    run_attempt: Number(tuple.attempt),
+    path: opts.runPath ?? ".github/workflows/jumi-nightly-release.yml",
+    head_branch: opts.runBranch ?? "main",
+    head_repository: { full_name: opts.runRepo ?? "jumi-ai/jumi" },
+  });
+  const verdictKind = opts.verdict ?? (opts.overrideActor ? "override" : "pass");
+  if (verdictKind === "missing") return;
+  const record = buildNightlyVerdictRecord({
+    version: tuple.version,
+    sha: tuple.sha,
+    reviewerDigest: tuple.reviewerDigest,
+    workerDigest: verdictKind === "mismatch" ? otherDigest : tuple.workerDigest,
+    runId: tuple.runId,
+    attempt: tuple.attempt,
+    outcome: verdictKind === "mismatch" ? "pass" : verdictKind,
+    overrideActor: opts.overrideActor,
+    overrideReason: opts.overrideReason,
+  });
+  const key = `${opts.artifactRunId ?? tuple.runId}/${opts.artifactAttempt ?? tuple.attempt}`;
+  verdictArtifactSeq += 1;
+  state.artifacts.set(key, [
+    {
+      id: 9000 + verdictArtifactSeq,
+      name: nightlyVerdictArtifactName(tuple.runId, tuple.attempt),
+      zip: storedZip([{ name: "verdict.json", data: `${JSON.stringify(record)}\n` }]),
+    },
+  ]);
 }
 
 function manifestResponseOf(entry: FakeManifestEntry | undefined): Response {
@@ -666,6 +808,40 @@ async function handleRemote(
     return manifestResponseOf(state.manifests.get(key));
   }
   const body = bodyText ? (JSON.parse(bodyText) as Record<string, unknown>) : {};
+  if (method === "GET" && path === "/repos/jumi-ai/jumi") {
+    return json({ full_name: "jumi-ai/jumi", default_branch: "main" });
+  }
+  const runAttemptMatch = /\/actions\/runs\/(\d+)\/attempts\/(\d+)$/.exec(path);
+  if (runAttemptMatch && method === "GET") {
+    const run = state.runs.get(`${runAttemptMatch[1]}/${runAttemptMatch[2]}`);
+    return run ? json(run) : notFound();
+  }
+  const attemptArtifactsMatch = /\/actions\/runs\/(\d+)\/attempts\/(\d+)\/artifacts$/.exec(path);
+  if (attemptArtifactsMatch && method === "GET") {
+    const perPage = Number(parsed.searchParams.get("per_page") ?? "100");
+    const page = Number(parsed.searchParams.get("page") ?? "1");
+    const all = state.artifacts.get(`${attemptArtifactsMatch[1]}/${attemptArtifactsMatch[2]}`) ?? [];
+    return json({
+      total_count: all.length,
+      artifacts: all
+        .slice((page - 1) * perPage, page * perPage)
+        .map((a) => ({ id: a.id, name: a.name, expired: a.expired ?? false })),
+    });
+  }
+  const artifactZipMatch = /\/actions\/artifacts\/(\d+)\/zip$/.exec(path);
+  if (artifactZipMatch && method === "GET") {
+    const artifactId = Number(artifactZipMatch[1]);
+    for (const list of state.artifacts.values()) {
+      const found = list.find((a) => a.id === artifactId);
+      if (found) {
+        return new Response(found.zip.slice().buffer as ArrayBuffer, {
+          status: 200,
+          headers: { "content-type": "application/zip", "content-length": String(found.zip.length) },
+        });
+      }
+    }
+    return notFound();
+  }
   const refMatch = /\/git\/ref\/tags\/(.+)$/.exec(path);
   if (refMatch && method === "GET") {
     const ref = state.refs.get(decodeURIComponent(refMatch[1]!));
@@ -1391,7 +1567,7 @@ describe("publication order 1-6 and half-finished holds over HTTP fakes", () => 
   const callIndex = (state: FakeRemote, pred: (call: { method: string; url: string }) => boolean): number =>
     state.calls.findIndex(pred);
   const partialArgs = (): string[] => [
-    "partial-release-check",
+    "reconcile-releases",
     "--reviewer-image",
     reviewerImage,
     "--worker-image",
@@ -1513,28 +1689,23 @@ describe("publication order 1-6 and half-finished holds over HTTP fakes", () => 
         expect(state.calls.some((c) => c.method === "PUT" && c.url.includes("/manifests/latest"))).toBe(false);
         expect(state.calls.some((c) => c.method === "POST" && c.url.endsWith("/releases"))).toBe(false);
 
-        // The next night's partial check reports the same state and writes nothing.
+        // The next night's reconcile reports the same state and writes
+        // nothing: this reservation predates verdict records (the direct
+        // publish above stored none), so it is held unproven — with the
+        // worker conflict named in the missing-steps report.
         state.calls.length = 0;
         const partial = await runCli(join(repoRoot, "scripts/opencode/src/nightly_release.ts"), partialArgs(), {
           cwd: dir,
           base,
         });
         expect(partial.code).toBe(0);
-        const outcome = JSON.parse(partial.stdout) as {
-          kind: string;
-          version: string;
-          tuple: { workerDigest: string } | null;
-          missingSteps: string[];
-          conflicts: Array<{ side: string; image: string; expectedDigest: string; actualDigests: string[] }>;
-        };
-        expect(outcome.kind).toBe("partial-release");
-        expect(outcome.version).toBe("v1.0.1");
-        expect(outcome.tuple?.workerDigest).toBe(workerDigest);
-        expect(outcome.conflicts).toEqual([
-          { side: "worker", image: workerImage, expectedDigest: workerDigest, actualDigests: [otherDigest] },
-        ]);
-        expect(outcome.missingSteps.some((s) => s.startsWith("3") && s.includes("conflict"))).toBe(true);
-        expect(outcome.missingSteps.some((s) => s.startsWith("5"))).toBe(true);
+        const outcome = JSON.parse(partial.stdout) as { kind: string; heldVersion: string; detail: string };
+        expect(outcome.kind).toBe("hold");
+        expect(outcome.heldVersion).toBe("v1.0.1");
+        expect(outcome.detail).toContain(workerDigest);
+        expect(outcome.detail).toContain(otherDigest);
+        expect(outcome.detail).toContain("3 create GHCR version ref (worker conflict");
+        expect(outcome.detail).toContain("5 create GitHub Release");
         expect(writes(state)).toEqual([]);
       }
     );
@@ -1659,24 +1830,27 @@ describe("publication order 1-6 and half-finished holds over HTTP fakes", () => 
         expect(partial.code).toBe(0);
         const outcome = JSON.parse(partial.stdout) as {
           kind: string;
-          version: string;
-          sha: string;
-          tuple: { runId: string } | null;
-          missingSteps: string[];
+          heldVersion: string;
+          heldSha: string;
+          detail: string;
         };
-        expect(outcome.kind).toBe("partial-release");
-        expect(outcome.version).toBe("v1.0.1");
-        expect(outcome.sha).toBe(target);
-        expect(outcome.tuple?.runId).toBe("7");
-        expect(outcome.missingSteps.some((s) => s.startsWith("3"))).toBe(true);
-        expect(outcome.missingSteps.some((s) => s.startsWith("5"))).toBe(true);
-        expect(outcome.missingSteps.some((s) => s.startsWith("6"))).toBe(true);
+        // No verdict artifact exists for run 7/2: held unproven (never
+        // finished), with every missing publication step reported.
+        expect(outcome.kind).toBe("hold");
+        expect(outcome.heldVersion).toBe("v1.0.1");
+        expect(outcome.heldSha).toBe(target);
+        expect(outcome.detail).toContain("run=7 attempt=2");
+        expect(outcome.detail).toContain("3 create GHCR version ref");
+        expect(outcome.detail).toContain("5 create GitHub Release");
+        expect(outcome.detail).toContain("6 move latest");
+        // No run record can be read back for run 7/2: provenance unreadable.
+        expect(outcome.detail).toContain("provenance unreadable");
         expect(writes(state)).toEqual([]);
       }
     );
   });
 
-  test("a tag newer than the newest published Release holds even without a tuple; a clean tree passes", async () => {
+  test("a tag newer than the newest published Release holds even without a tuple; a clean published tree passes", async () => {
     await withServerRepo(
       (state) => {
         seedSources(state);
@@ -1691,23 +1865,20 @@ describe("publication order 1-6 and half-finished holds over HTTP fakes", () => 
           base,
         });
         expect(partial.code).toBe(0);
-        const outcome = JSON.parse(partial.stdout) as {
-          kind: string;
-          version: string;
-          tuple: unknown;
-          missingSteps: string[];
-        };
-        expect(outcome.kind).toBe("partial-release");
-        expect(outcome.version).toBe("v1.0.2");
-        expect(outcome.tuple).toBeNull();
-        expect(outcome.missingSteps.some((s) => s.startsWith("5"))).toBe(true);
+        const outcome = JSON.parse(partial.stdout) as { kind: string; heldVersion: string; detail: string };
+        expect(outcome.kind).toBe("hold");
+        expect(outcome.heldVersion).toBe("v1.0.2");
+        expect(outcome.detail).toContain("tuple none");
+        expect(outcome.detail).toContain("5 create GitHub Release");
         expect(writes(state)).toEqual([]);
       }
     );
 
     await withServerRepo(
       (state) => {
-        seedSources(state);
+        seedExactVersion(state, "v1.0.0");
+        seedManifest(state, reviewerImage, "latest", reviewerBody);
+        seedManifest(state, workerImage, "latest", workerBody);
         state.releases.set("v1.0.0", { tag_name: "v1.0.0", draft: false });
         state.refs.set("v1.0.0", { sha: OTHER_SHA, type: "commit" });
       },
@@ -1717,12 +1888,12 @@ describe("publication order 1-6 and half-finished holds over HTTP fakes", () => 
           base,
         });
         expect(partial.code).toBe(0);
-        expect(JSON.parse(partial.stdout)).toEqual({ kind: "clear" });
+        expect(JSON.parse(partial.stdout)).toMatchObject({ kind: "clear", resumed: [] });
       }
     );
   });
 
-  test("a published tuple Release whose latest move failed holds on step 6; exact latest clears", async () => {
+  test("a published tuple Release whose latest move failed (no verdict) holds on step 6; exact latest clears", async () => {
     const seedPublished =
       (reviewerLatestBody: string) =>
       (state: FakeRemote): void => {
@@ -1757,17 +1928,15 @@ describe("publication order 1-6 and half-finished holds over HTTP fakes", () => 
         base,
       });
       expect(partial.code).toBe(0);
-      const outcome = JSON.parse(partial.stdout) as {
-        kind: string;
-        version: string;
-        tuple: { reviewerDigest: string } | null;
-        missingSteps: string[];
-      };
-      expect(outcome.kind).toBe("partial-release");
-      expect(outcome.version).toBe("v1.0.1");
-      expect(outcome.tuple?.reviewerDigest).toBe(reviewerDigest);
-      expect(outcome.missingSteps.some((s) => s.startsWith("6") && s.includes("reviewer"))).toBe(true);
-      expect(outcome.missingSteps.some((s) => s.startsWith("5"))).toBe(false);
+      const outcome = JSON.parse(partial.stdout) as { kind: string; heldVersion: string; detail: string };
+      // The Release exists (no step-5 gap) and step 6 is missing for the
+      // reviewer, but no verdict record proves run 7/2: held, unwritten.
+      expect(outcome.kind).toBe("hold");
+      expect(outcome.heldVersion).toBe("v1.0.1");
+      expect(outcome.detail).toContain(reviewerDigest);
+      expect(outcome.detail).toContain("6 move latest (reviewer");
+      expect(outcome.detail).not.toContain("5 create GitHub Release");
+      expect(outcome.detail).toContain("provenance unreadable");
       expect(writes(state)).toEqual([]);
     });
 
@@ -1779,7 +1948,7 @@ describe("publication order 1-6 and half-finished holds over HTTP fakes", () => 
         base,
       });
       expect(partial.code).toBe(0);
-      expect(JSON.parse(partial.stdout)).toEqual({ kind: "clear" });
+      expect(JSON.parse(partial.stdout)).toMatchObject({ kind: "clear", resumed: [] });
     });
 
     // A published tuple tag peeling to another commit than its tuple
@@ -1792,9 +1961,10 @@ describe("publication order 1-6 and half-finished holds over HTTP fakes", () => 
         base,
       });
       expect(partial.code).toBe(0);
-      const outcome = JSON.parse(partial.stdout) as { kind: string; missingSteps: string[] };
-      expect(outcome.kind).toBe("partial-release");
-      expect(outcome.missingSteps.some((s) => s.startsWith("2"))).toBe(true);
+      const outcome = JSON.parse(partial.stdout) as { kind: string; heldVersion: string; detail: string };
+      expect(outcome.kind).toBe("hold");
+      expect(outcome.heldVersion).toBe("v1.0.1");
+      expect(outcome.detail).toContain("2 reserve tag");
       expect(writes(state)).toEqual([]);
     });
   });
@@ -1817,6 +1987,346 @@ describe("publication order 1-6 and half-finished holds over HTTP fakes", () => 
         expect(state.calls.some((c) => c.method === "PUT" && c.url.includes("/manifests/latest"))).toBe(false);
         expect(state.manifests.get(`${repoOf(reviewerImage)}@latest`)).toBeUndefined();
         expect(state.manifests.get(`${repoOf(reviewerImage)}@v1.0.1`)?.body).toBe(reviewerBody);
+      }
+    );
+  });
+
+  test("interrupted after the tag: the next night finishes it with no duplicate writes", async () => {
+    await withServerRepo(
+      (state) => seedSources(state),
+      async ({ state, base, dir, target }) => {
+        seedReservation(state, { version: "v1.0.1", sha: target });
+        state.calls.length = 0;
+        const result = await runCli(join(repoRoot, "scripts/opencode/src/nightly_release.ts"), partialArgs(), {
+          cwd: dir,
+          base,
+        });
+        expect(result.code).toBe(0);
+        const outcome = JSON.parse(result.stdout) as {
+          kind: string;
+          resumed: Array<{ version: string; sha: string }>;
+          detail: string;
+        };
+        expect(outcome.kind).toBe("clear");
+        expect(outcome.resumed).toEqual([{ version: "v1.0.1", sha: target }]);
+        // The tag already exists: only the missing steps are written.
+        expect(state.calls.some((c) => c.method === "POST" && c.url.endsWith("/git/tags"))).toBe(false);
+        expect(state.calls.some((c) => c.method === "POST" && c.url.endsWith("/git/refs"))).toBe(false);
+        expect(state.manifests.get(`${repoOf(reviewerImage)}@v1.0.1`)?.body).toBe(reviewerBody);
+        expect(state.manifests.get(`${repoOf(workerImage)}@v1.0.1`)?.body).toBe(workerBody);
+        expect(state.manifests.get(`${repoOf(reviewerImage)}@latest`)?.body).toBe(reviewerBody);
+        expect(state.manifests.get(`${repoOf(workerImage)}@latest`)?.body).toBe(workerBody);
+        const release = state.releases.get("v1.0.1");
+        expect(release?.make_latest).toBe("true");
+        expect(release?.body).toContain(`${reviewerImage}@${reviewerDigest}`);
+        expect(release?.body).toContain(`${workerImage}@${workerDigest}`);
+
+        // A second reconcile is a pure no-op: every step already exact.
+        state.calls.length = 0;
+        const again = await runCli(join(repoRoot, "scripts/opencode/src/nightly_release.ts"), partialArgs(), {
+          cwd: dir,
+          base,
+        });
+        expect(JSON.parse(again.stdout)).toMatchObject({ kind: "clear", resumed: [] });
+        expect(writes(state)).toEqual([]);
+      }
+    );
+  });
+
+  test("interrupted after one GHCR ref and after both: each finishes from the next step", async () => {
+    await withServerRepo(
+      (state) => seedSources(state),
+      async ({ state, base, dir, target }) => {
+        seedReservation(state, { version: "v1.0.1", sha: target });
+        seedManifest(state, reviewerImage, "v1.0.1", reviewerBody);
+        state.calls.length = 0;
+        const result = await runCli(join(repoRoot, "scripts/opencode/src/nightly_release.ts"), partialArgs(), {
+          cwd: dir,
+          base,
+        });
+        expect(result.code).toBe(0);
+        expect(JSON.parse(result.stdout)).toMatchObject({ kind: "clear" });
+        expect(state.calls.some((c) => c.method === "PUT" && c.url.includes("jumi-reviewer/manifests/v1.0.1"))).toBe(
+          false
+        );
+        expect(state.calls.some((c) => c.method === "PUT" && c.url.includes("jumi-worker/manifests/v1.0.1"))).toBe(
+          true
+        );
+        expect(state.releases.has("v1.0.1")).toBe(true);
+      }
+    );
+
+    await withServerRepo(
+      (state) => seedExactVersion(state, "v1.0.1"),
+      async ({ state, base, dir, target }) => {
+        seedReservation(state, { version: "v1.0.1", sha: target });
+        state.calls.length = 0;
+        const result = await runCli(join(repoRoot, "scripts/opencode/src/nightly_release.ts"), partialArgs(), {
+          cwd: dir,
+          base,
+        });
+        expect(result.code).toBe(0);
+        expect(state.calls.some((c) => c.method === "PUT" && c.url.includes("/manifests/v1.0.1"))).toBe(false);
+        expect(state.calls.some((c) => c.method === "POST" && c.url.endsWith("/releases"))).toBe(true);
+        expect(state.manifests.get(`${repoOf(reviewerImage)}@latest`)?.body).toBe(reviewerBody);
+      }
+    );
+  });
+
+  test("interrupted after the Release: recorded digests verify, only latest moves; wrong digests hold", async () => {
+    const releaseBody = `- reviewer: \`${reviewerImage}@${reviewerDigest}\`\n- worker: \`${workerImage}@${workerDigest}\`\n`;
+    await withServerRepo(
+      (state) => seedExactVersion(state, "v1.0.1"),
+      async ({ state, base, dir, target }) => {
+        seedReservation(state, { version: "v1.0.1", sha: target });
+        state.releases.set("v1.0.1", { tag_name: "v1.0.1", draft: false, body: releaseBody });
+        seedManifest(state, reviewerImage, "latest", otherBody);
+        seedManifest(state, workerImage, "latest", otherBody);
+        state.calls.length = 0;
+        const result = await runCli(join(repoRoot, "scripts/opencode/src/nightly_release.ts"), partialArgs(), {
+          cwd: dir,
+          base,
+        });
+        expect(result.code).toBe(0);
+        expect(JSON.parse(result.stdout)).toMatchObject({ kind: "clear" });
+        expect(state.calls.some((c) => c.method === "POST" && c.url.endsWith("/releases"))).toBe(false);
+        expect(state.calls.some((c) => c.method === "PUT" && c.url.includes("/manifests/v1.0.1"))).toBe(false);
+        expect(state.manifests.get(`${repoOf(reviewerImage)}@latest`)?.body).toBe(reviewerBody);
+        expect(state.manifests.get(`${repoOf(workerImage)}@latest`)?.body).toBe(workerBody);
+      }
+    );
+
+    // An existing Release recording other digests is not a receipt.
+    await withServerRepo(
+      (state) => seedExactVersion(state, "v1.0.1"),
+      async ({ state, base, dir, target }) => {
+        seedReservation(state, { version: "v1.0.1", sha: target });
+        state.releases.set("v1.0.1", {
+          tag_name: "v1.0.1",
+          draft: false,
+          body: `- reviewer: \`${reviewerImage}@${otherDigest}\`\n`,
+        });
+        seedManifest(state, reviewerImage, "latest", otherBody);
+        seedManifest(state, workerImage, "latest", otherBody);
+        state.calls.length = 0;
+        const result = await runCli(join(repoRoot, "scripts/opencode/src/nightly_release.ts"), partialArgs(), {
+          cwd: dir,
+          base,
+        });
+        expect(result.code).toBe(0);
+        const outcome = JSON.parse(result.stdout) as { kind: string; detail: string };
+        expect(outcome.kind).toBe("hold");
+        expect(outcome.detail).toContain("does not record reviewer image");
+        expect(writes(state)).toEqual([]);
+      }
+    );
+  });
+
+  test("interrupted between the two latest moves: only the stale side moves", async () => {
+    await withServerRepo(
+      (state) => seedExactVersion(state, "v1.0.1"),
+      async ({ state, base, dir, target }) => {
+        seedReservation(state, { version: "v1.0.1", sha: target });
+        state.releases.set("v1.0.1", {
+          tag_name: "v1.0.1",
+          draft: false,
+          body: `- reviewer: \`${reviewerImage}@${reviewerDigest}\`\n- worker: \`${workerImage}@${workerDigest}\`\n`,
+        });
+        seedManifest(state, reviewerImage, "latest", reviewerBody);
+        seedManifest(state, workerImage, "latest", otherBody);
+        state.calls.length = 0;
+        const result = await runCli(join(repoRoot, "scripts/opencode/src/nightly_release.ts"), partialArgs(), {
+          cwd: dir,
+          base,
+        });
+        expect(result.code).toBe(0);
+        expect(JSON.parse(result.stdout)).toMatchObject({ kind: "clear" });
+        expect(state.calls.some((c) => c.method === "PUT" && c.url.includes("jumi-reviewer/manifests/latest"))).toBe(
+          false
+        );
+        expect(state.calls.some((c) => c.method === "PUT" && c.url.includes("jumi-worker/manifests/latest"))).toBe(
+          true
+        );
+        expect(state.manifests.get(`${repoOf(workerImage)}@latest`)?.body).toBe(workerBody);
+      }
+    );
+  });
+
+  test("two reservations without Releases finish in ascending order; latest ends on the highest", async () => {
+    await withServerRepo(
+      (state) => seedSources(state),
+      async ({ state, base, dir, target }) => {
+        seedManifest(state, reviewerImage, thirdDigest, thirdBody);
+        seedManifest(state, workerImage, otherDigest, otherBody);
+        seedReservation(state, { version: "v1.0.1", sha: target });
+        seedReservation(state, {
+          version: "v1.0.2",
+          sha: target,
+          runId: "43",
+          reviewerDigest: thirdDigest,
+          workerDigest: otherDigest,
+        });
+        state.calls.length = 0;
+        const result = await runCli(join(repoRoot, "scripts/opencode/src/nightly_release.ts"), partialArgs(), {
+          cwd: dir,
+          base,
+        });
+        expect(result.code).toBe(0);
+        const outcome = JSON.parse(result.stdout) as { kind: string; resumed: Array<{ version: string; sha: string }> };
+        expect(outcome.kind).toBe("clear");
+        expect(outcome.resumed.map((entry) => entry.version)).toEqual(["v1.0.1", "v1.0.2"]);
+        expect([...state.releases.keys()]).toEqual(["v1.0.1", "v1.0.2"]);
+        const v101Release = callIndex(state, (c) => c.method === "POST" && c.url.endsWith("/releases"));
+        const v102Refs = state.calls.findIndex(
+          (c, i) => i > v101Release && c.method === "PUT" && c.url.includes("jumi-reviewer/manifests/v1.0.2")
+        );
+        expect(v102Refs).toBeGreaterThan(v101Release);
+        expect(state.manifests.get(`${repoOf(reviewerImage)}@latest`)?.body).toBe(thirdBody);
+        expect(state.manifests.get(`${repoOf(workerImage)}@latest`)?.body).toBe(otherBody);
+      }
+    );
+  });
+
+  test("unproven reservations hold with nothing written: run, verdict, and outcome legs", async () => {
+    type SeedOpts = Omit<Parameters<typeof seedReservation>[1], "version" | "sha">;
+    const cases: Array<{ name: string; opts: SeedOpts }> = [
+      { name: "run from another workflow", opts: { runPath: ".github/workflows/other.yml" } },
+      { name: "run from another branch", opts: { runBranch: "feature-x" } },
+      { name: "run from another repo", opts: { runRepo: "fork/jumi" } },
+      { name: "missing verdict record", opts: { verdict: "missing" } },
+      { name: "mismatched verdict record", opts: { verdict: "mismatch" } },
+      { name: "failing verdict outcome", opts: { verdict: "fail" } },
+      { name: "verdict stored by another attempt", opts: { artifactAttempt: "2" } },
+    ];
+    for (const testCase of cases) {
+      await withServerRepo(
+        (state) => seedSources(state),
+        async ({ state, base, dir, target }) => {
+          seedReservation(state, { version: "v1.0.1", sha: target, ...testCase.opts });
+          state.calls.length = 0;
+          const result = await runCli(join(repoRoot, "scripts/opencode/src/nightly_release.ts"), partialArgs(), {
+            cwd: dir,
+            base,
+          });
+          expect(result.code, testCase.name).toBe(0);
+          const outcome = JSON.parse(result.stdout) as { kind: string; heldVersion: string; detail: string };
+          expect(outcome.kind, testCase.name).toBe("hold");
+          expect(outcome.heldVersion, testCase.name).toBe("v1.0.1");
+          expect(outcome.detail, testCase.name).toContain("unproven");
+          expect(writes(state), testCase.name).toEqual([]);
+          expect(state.releases.size, testCase.name).toBe(0);
+        }
+      );
+    }
+  });
+
+  test("override reservation resumes with its skip notes; a denied override actor holds", async () => {
+    await withServerRepo(
+      (state) => seedSources(state),
+      async ({ state, base, dir, target }) => {
+        seedReservation(state, {
+          version: "v1.0.1",
+          sha: target,
+          overrideActor: "kirmanak",
+          overrideReason: "hotfix needed",
+        });
+        state.calls.length = 0;
+        const result = await runCli(join(repoRoot, "scripts/opencode/src/nightly_release.ts"), partialArgs(), {
+          cwd: dir,
+          base,
+        });
+        expect(result.code).toBe(0);
+        const outcome = JSON.parse(result.stdout) as {
+          kind: string;
+          resumed: Array<{
+            version: string;
+            sha: string;
+            override?: { actor: string; reason: string; runId: string; attempt: string };
+          }>;
+        };
+        expect(outcome.kind).toBe("clear");
+        expect(outcome.resumed).toEqual([
+          {
+            version: "v1.0.1",
+            sha: target,
+            override: { actor: "kirmanak", reason: "hotfix needed", runId: "42", attempt: "1" },
+          },
+        ]);
+        expect(state.releases.get("v1.0.1")?.body?.startsWith("Evals skipped by @kirmanak: hotfix needed")).toBe(true);
+      }
+    );
+
+    await withServerRepo(
+      (state) => seedSources(state),
+      async ({ state, base, dir, target }) => {
+        seedReservation(state, {
+          version: "v1.0.1",
+          sha: target,
+          overrideActor: "mallory",
+          overrideReason: "hotfix needed",
+        });
+        state.calls.length = 0;
+        const result = await runCli(join(repoRoot, "scripts/opencode/src/nightly_release.ts"), partialArgs(), {
+          cwd: dir,
+          base,
+        });
+        const outcome = JSON.parse(result.stdout) as { kind: string; detail: string };
+        expect(outcome.kind).toBe("hold");
+        expect(outcome.detail).toContain("today's override rule");
+        expect(writes(state)).toEqual([]);
+      }
+    );
+  });
+
+  test("a proven reservation whose GHCR ref now conflicts stays held with no Release or latest move", async () => {
+    await withServerRepo(
+      (state) => seedSources(state),
+      async ({ state, base, dir, target }) => {
+        seedReservation(state, { version: "v1.0.1", sha: target });
+        seedManifest(state, workerImage, "v1.0.1", otherBody);
+        state.calls.length = 0;
+        const result = await runCli(join(repoRoot, "scripts/opencode/src/nightly_release.ts"), partialArgs(), {
+          cwd: dir,
+          base,
+        });
+        expect(result.code).toBe(0);
+        const outcome = JSON.parse(result.stdout) as { kind: string; detail: string };
+        expect(outcome.kind).toBe("hold");
+        expect(outcome.detail).toContain("finish stopped (conflict)");
+        expect(outcome.detail).toContain(otherDigest);
+        expect(state.releases.size).toBe(0);
+        expect(state.calls.some((c) => c.method === "PUT" && c.url.includes("/manifests/latest"))).toBe(false);
+        expect(state.manifests.get(`${repoOf(workerImage)}@v1.0.1`)?.body).toBe(otherBody);
+      }
+    );
+  });
+
+  test("stale latest with all Releases present (legacy tag): repaired to the highest version only", async () => {
+    await withServerRepo(
+      (state) => seedExactVersion(state, "v1.0.1"),
+      async ({ state, base, dir, target }) => {
+        void target;
+        state.releases.set("v1.0.1", { tag_name: "v1.0.1", draft: false });
+        state.refs.set("v1.0.1", { sha: OTHER_SHA, type: "commit" });
+        seedManifest(state, reviewerImage, "latest", otherBody);
+        seedManifest(state, workerImage, "latest", workerBody);
+        state.calls.length = 0;
+        const result = await runCli(join(repoRoot, "scripts/opencode/src/nightly_release.ts"), partialArgs(), {
+          cwd: dir,
+          base,
+        });
+        expect(result.code).toBe(0);
+        const outcome = JSON.parse(result.stdout) as {
+          kind: string;
+          resumed: Array<{ version: string; sha: string; latestRepair?: boolean }>;
+        };
+        expect(outcome.kind).toBe("clear");
+        expect(outcome.resumed).toEqual([{ version: "v1.0.1", sha: OTHER_SHA, latestRepair: true }]);
+        expect(state.calls.some((c) => c.method === "PUT" && c.url.includes("jumi-worker/manifests/latest"))).toBe(
+          false
+        );
+        expect(state.manifests.get(`${repoOf(reviewerImage)}@latest`)?.body).toBe(reviewerBody);
+        expect(writes(state).some((c) => c.method === "POST")).toBe(false);
       }
     );
   });

@@ -197,7 +197,12 @@ export async function reserveReleaseTag(opts: {
 /**
  * Create the published GitHub Release for an already-reserved tag
  * (publication step 5). An existing published Release for the exact tag
- * is left untouched; a draft in the slot fails closed.
+ * is left untouched — unless `expectedReleaseDigests` is given, in which
+ * case its recorded body must carry each `image@digest` before it counts
+ * as the receipt (a Release recording other bytes is a hold, never a
+ * silent receipt). A draft in the slot fails closed. `body` may be lazy:
+ * it is only built when a Release actually has to be created, so a
+ * resume that finds the receipt never rebuilds the notes.
  */
 export async function createPublishedGitHubRelease(opts: {
   apiUrl: string;
@@ -205,10 +210,11 @@ export async function createPublishedGitHubRelease(opts: {
   owner: string;
   repo: string;
   version: string;
-  body: string;
+  body: string | (() => string | Promise<string>);
   makeLatest?: boolean;
   targetCommitish?: string;
   skipMissingRelease?: boolean;
+  expectedReleaseDigests?: Array<{ side: string; image: string; digest: string }>;
   fetchImpl?: (input: string, init?: RequestInit) => Promise<Response>;
 }): Promise<{ releaseCreated: boolean }> {
   const { request } = createGitHubReleaseClient(opts);
@@ -229,6 +235,17 @@ export async function createPublishedGitHubRelease(opts: {
     if (parsed.draft === true) {
       throw new Error(`a draft Release occupies ${version}; refusing to publish over it`);
     }
+    if (opts.expectedReleaseDigests && opts.expectedReleaseDigests.length > 0) {
+      const recordedBody = (parsed as { body?: unknown }).body;
+      for (const expected of opts.expectedReleaseDigests) {
+        const needle = `${expected.image}@${expected.digest}`;
+        if (typeof recordedBody !== "string" || !recordedBody.includes(needle)) {
+          throw new Error(
+            `existing Release for ${version} does not record ${expected.side} image ${needle}; refusing to treat it as the receipt`
+          );
+        }
+      }
+    }
     return { releaseCreated: false };
   }
   if (existingRelease.status !== 404) {
@@ -238,7 +255,7 @@ export async function createPublishedGitHubRelease(opts: {
     tag_name: version,
     ...(opts.targetCommitish ? { target_commitish: opts.targetCommitish } : {}),
     name: version,
-    body: opts.body,
+    body: typeof opts.body === "function" ? await opts.body() : opts.body,
     draft: false,
     prerelease: false,
     generate_release_notes: false,

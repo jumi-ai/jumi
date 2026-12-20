@@ -2,7 +2,11 @@
  * Nightly publication order steps 2-6 (reserve the tag, create and read
  * back the GHCR version refs, create and read back the Release, then
  * move `latest`). Split out of `release.ts` by the file-size ratchet;
- * the step-1 recheck and CLI stay there.
+ * the step-1 recheck and CLI stay there. The same steps finish an
+ * interrupted reserved release on a later night (`finishReservedReleaseInOrder`):
+ * every step is guarded (exact refs untouched, absent created, other
+ * bytes a reported conflict, an existing Release's recorded digests
+ * verified), so a resume writes only what is actually missing.
  */
 
 import { getGhcrManifestState } from "./ghcr_manifest.ts";
@@ -48,7 +52,7 @@ export interface PublishGitHubResult {
   versionRefs: PublishVersionRefAction[];
   /** True when the Release was marked GitHub's latest (highest published semver). */
   makeLatest: boolean;
-  /** True only when step 6 moved both `latest` refs (never for an older version). */
+  /** True only when step 6 left both `latest` refs at this version (moved or already exact; never for an older version). */
   latestMoved: boolean;
   /** Set only on the step-3 `conflict` outcome: the tag stays, no Release/`latest` followed. */
   conflict?: PublishGitHubConflict;
@@ -62,12 +66,7 @@ export interface GateReleaseSide {
 
 type FetchImpl = (input: string, init?: RequestInit) => Promise<Response>;
 
-/**
- * Run publication steps 2-6 for the already-rechecked bound tuple.
- * Stops at the first failure; a step-3 conflict returns the `conflict`
- * outcome (tag left reserved, no Release or `latest` move).
- */
-export async function publishGateReleaseInOrder(opts: {
+export interface PublicationStepsOpts {
   apiUrl: string;
   token: string;
   owner: string;
@@ -78,10 +77,46 @@ export async function publishGateReleaseInOrder(opts: {
   version: string;
   tuple: ReleaseTagTuple;
   sides: readonly GateReleaseSide[];
-  body: string;
-  bump: string;
+  /** Release notes body, or a lazy builder invoked only when a Release must be created. */
+  body: string | (() => string | Promise<string>);
+  bump?: string;
   override: boolean;
-}): Promise<PublishGitHubResult> {
+  /** Completion log sink (default: console.log). Resumes pass a quiet sink so stdout stays machine-readable. */
+  logLine?: (line: string) => void;
+}
+
+/** Append the `## Images` section recording each side's tested `image@digest` (the receipt a later readback verifies). */
+export function releaseBodyWithImages(body: string, sides: readonly GateReleaseSide[]): string {
+  return (
+    `${body}\n\n## Images\n\n` +
+    sides.map(({ side, image, digest }) => `- ${side}: \`${image}@${digest}\``).join("\n") +
+    "\n"
+  );
+}
+
+/**
+ * Run publication steps 2-6 for the already-rechecked bound tuple.
+ * Stops at the first failure; a step-3 conflict returns the `conflict`
+ * outcome (tag left reserved, no Release or `latest` move).
+ */
+export async function publishGateReleaseInOrder(
+  opts: PublicationStepsOpts & { bump: string }
+): Promise<PublishGitHubResult> {
+  return runPublicationSteps2To6(opts);
+}
+
+/**
+ * Finish an already-reserved release (its tag tuple was proven by the
+ * caller) from the first missing step. Identical guards to first
+ * publication; the tag reservation validates the existing ref instead
+ * of creating one, and the notes body stays lazy so an existing
+ * Release (verified by its recorded digests) never rebuilds it.
+ */
+export async function finishReservedReleaseInOrder(opts: PublicationStepsOpts): Promise<PublishGitHubResult> {
+  return runPublicationSteps2To6({ bump: "resume", ...opts, logLine: opts.logLine ?? (() => undefined) });
+}
+
+async function runPublicationSteps2To6(opts: PublicationStepsOpts & { bump: string }): Promise<PublishGitHubResult> {
   const { apiUrl, token, owner, repo, fetchImpl } = opts;
   const expectedVersion = opts.version;
   const resolvedSha = opts.sha;
@@ -169,6 +204,7 @@ export async function publishGateReleaseInOrder(opts: {
     version: expectedVersion,
     body,
     makeLatest,
+    expectedReleaseDigests: sides.map(({ side, image, digest }) => ({ side, image, digest })),
   });
   const verified = await verifyPublishedGitHubRelease({ ...githubOpts, sha: resolvedSha, version: expectedVersion });
   // Step 6 (`latest` last): recheck this is still the highest released
@@ -178,6 +214,16 @@ export async function publishGateReleaseInOrder(opts: {
   let latestMoved = false;
   if (highestAfter === expectedVersion) {
     for (const { side, image, digest } of sides) {
+      // Guarded move: a `latest` already at the tested digest (an
+      // interrupted run may have moved one side) is left untouched —
+      // only the side that is missing or wrong is PUT, then read back.
+      const before = await getGhcrManifestState({ ...ghcrOpts, image, ref: "latest", expectedDigest: digest });
+      if (before.kind === "exact") continue;
+      if (before.kind === "unknown") {
+        throw new Error(
+          `latest move for ${side} ${image}:latest is unknown: ${before.detail}; verified Release ${expectedVersion} stays published`
+        );
+      }
       const put = await putGhcrManifestFromDigest({ ...ghcrOpts, image, ref: "latest", expectedDigest: digest });
       if (put.kind === "unknown") {
         throw new Error(
@@ -197,7 +243,7 @@ export async function publishGateReleaseInOrder(opts: {
   }
   const outcome: PublishGitHubOutcome =
     reserved.tagCreated || createdRelease.releaseCreated ? "published" : "already-published";
-  console.log(
+  (opts.logLine ?? console.log)(
     `${outcome === "published" ? "Published" : "Confirmed existing"} ${expectedVersion} bump=${opts.bump}${opts.override ? " override" : ""} tagCreated=${reserved.tagCreated} releaseCreated=${createdRelease.releaseCreated} verified=${verified.sha}`
   );
   return {

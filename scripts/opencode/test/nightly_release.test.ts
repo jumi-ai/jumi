@@ -923,18 +923,28 @@ describe("nightly releasable target", () => {
     expect(yaml).toContain('gout "worker-admission=$(printf');
     expect(yaml).not.toContain("allocation-hold");
     expect(yaml).not.toContain("missing-sides");
-    // The half-finished check runs first: before releasable-sha target
-    // selection (and thus before the already-released no-op), holding
-    // with its report carried on a dedicated output line in the body.
-    expect(yaml.indexOf("partial-release-check")).toBeLessThan(yaml.indexOf("releasable-sha"));
-    // The partial branch exits through write_summary, so its defaults
+    // Reconciliation runs first: before releasable-sha target selection
+    // (and thus before the already-released no-op), holding with its
+    // report carried on a dedicated output line in the body. The
+    // override allowlist reaches the gate so provenance re-applies
+    // today's rule to resumed override reservations.
+    expect(yaml.indexOf("reconcile-releases")).toBeLessThan(yaml.indexOf("releasable-sha"));
+    expect(yaml).toContain("RELEASE_OVERRIDE_ACTORS: ${{ vars.RELEASE_OVERRIDE_ACTORS }}");
+    // The hold branch exits through write_summary, so its defaults
     // and definition must exist before the check runs (set -u).
-    expect(yaml.indexOf('SKIPPED_JSON="[]"')).toBeLessThan(yaml.indexOf("partial-release-check"));
-    expect(yaml.indexOf("write_summary() {")).toBeLessThan(yaml.indexOf("partial-release-check"));
+    expect(yaml.indexOf('SKIPPED_JSON="[]"')).toBeLessThan(yaml.indexOf("reconcile-releases"));
+    expect(yaml.indexOf("write_summary() {")).toBeLessThan(yaml.indexOf("reconcile-releases"));
     expect(yaml).toContain('gout "decision=hold"');
     expect(yaml).toContain("partial-release: $(printf");
     expect(yaml).toContain("steps.gate.outputs.partial-report");
     expect(yaml).toContain("printf 'partial-release: %s\\n'");
+    // A resumed override is commented on (never closed that night): the
+    // gate exports its versions, a dedicated step comments from the
+    // reconcile record, and the close step is suppressed for that run.
+    expect(yaml).toContain('gout "resumed-override-versions=');
+    expect(yaml).toContain("- name: Comment a resumed override release on the rolling issue");
+    expect(yaml).toContain("steps.gate.outputs.resumed-override-versions != ''");
+    expect(yaml).toContain("steps.gate.outputs.resumed-override-versions == ''");
   });
 
   test("gate step outputs flatten newlines so multi-line reasons cannot break the output file", async () => {
@@ -1059,6 +1069,18 @@ describe("nightly promotion ordering", () => {
     expect(script).toContain("publish-github");
     expect(script).toContain('--run-id "${{ github.run_id }}"');
     expect(script).toContain('--run-attempt "${{ github.run_attempt }}"');
+    // The verdict record is stored and uploaded before publication:
+    // only a night whose attempt-scoped artifact exists may reserve
+    // the tag a later night's provenance check will match against.
+    const verdictIndex = yaml.indexOf("verdict-record");
+    const verdictUploadIndex = yaml.indexOf(
+      "name: jumi-nightly-verdict-${{ github.run_id }}-${{ github.run_attempt }}"
+    );
+    const publishStepIndex = yaml.indexOf("- name: Publish the release and promote the tested digests");
+    expect(verdictIndex).toBeGreaterThan(-1);
+    expect(verdictUploadIndex).toBeGreaterThan(verdictIndex);
+    expect(publishStepIndex).toBeGreaterThan(verdictUploadIndex);
+    expect(yaml).toContain("--outcome override --override-actor");
     const bindingIndex = script.indexOf("check-publication-binding");
     const gateIndex = script.indexOf("check-gate-target");
     const publishIndex = script.indexOf("bun src/release.ts publish-github");
@@ -1086,8 +1108,11 @@ describe("nightly promotion ordering", () => {
     expect(script).toContain('--reviewer-digest "${{ steps.gate.outputs.reviewer-digest }}"');
     expect(script).toContain('--worker-digest "${{ steps.gate.outputs.worker-digest }}"');
     // The rolling blocker closes only on a fully successful publish step
-    // (which includes steps 1-6 and both :latest moves inside it).
-    expect(yaml).toContain("if: success() && steps.eval.outputs.outcome == 'pass'");
+    // (which includes steps 1-6 and both :latest moves inside it), and
+    // never on a night that resumed an override reservation.
+    expect(yaml).toContain(
+      "if: success() && steps.eval.outputs.outcome == 'pass' && steps.gate.outputs.resumed-override-versions == ''"
+    );
     const closeIndex = yaml.indexOf("- name: Close the rolling issue on a passing night");
     const publishStepIndex = yaml.indexOf("- name: Publish the release and promote the tested digests");
     expect(closeIndex).toBeGreaterThan(publishStepIndex);

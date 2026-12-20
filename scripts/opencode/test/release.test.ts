@@ -1385,7 +1385,7 @@ describe("image labels and no double-build", () => {
     expect(reviewer).toContain("ghcr.io/jumi-ai/jumi-reviewer");
     const nightly = await readFile(join(repoRoot, ".github/workflows/jumi-nightly-release.yml"), "utf8");
     expect(nightly).not.toContain("imagetools create");
-    expect(nightly).toContain("partial-release-check");
+    expect(nightly).toContain("reconcile-releases");
     expect(nightly).toContain("allocate-version");
     expect(nightly).toContain("reviewer-admission");
     expect(nightly).toContain("worker-admission");
@@ -1669,7 +1669,7 @@ describe("gate-verified publish-github", () => {
   function fakeGitHub(seed?: {
     refs?: Record<string, FakeRef>;
     tagObjects?: Record<string, string>;
-    releases?: Record<string, { tag_name: string; draft: boolean }>;
+    releases?: Record<string, { tag_name: string; draft: boolean; body?: string }>;
     /** GHCR manifests keyed `<repo>@<ref>`; null forces a definite miss. */
     ghcr?: Record<string, string | null>;
     /** GHCR ref keys whose GET fails with this status instead of serving. */
@@ -1920,7 +1920,13 @@ describe("gate-verified publish-github", () => {
             attempt: "1",
           }),
         },
-        releases: { "v1.0.1": { tag_name: "v1.0.1", draft: false } },
+        releases: {
+          "v1.0.1": {
+            tag_name: "v1.0.1",
+            draft: false,
+            body: `- reviewer: \`${reviewerGateImage}@${reviewerGateDigest}\`\n- worker: \`${workerGateImage}@${workerGateDigest}\`\n`,
+          },
+        },
       });
       const result = await runPublishGitHub({
         ...gateOpts(dir, target, gh.fetchImpl),
@@ -1940,9 +1946,10 @@ describe("gate-verified publish-github", () => {
         makeLatest: true,
         latestMoved: true,
       });
-      // No GitHub writes; the step-6 `latest` moves are idempotent PUTs.
+      // No GitHub writes; both `latest` refs already exact, so the guarded
+      // step-6 move writes nothing at all (no duplicate PUTs on a re-run).
       expect(gh.calls.every((call) => call.method !== "POST")).toBe(true);
-      expect(gh.calls.filter((call) => call.method === "PUT" && call.url.includes("/manifests/latest")).length).toBe(2);
+      expect(gh.calls.filter((call) => call.method === "PUT")).toEqual([]);
     });
   });
 
