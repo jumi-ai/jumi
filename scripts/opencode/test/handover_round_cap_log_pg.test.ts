@@ -453,8 +453,6 @@ describePg("GitHub Pi handover round-cap operator report against real postgres",
       const api = githubApi(state);
       await seedLatch(3);
       await store.setIssueSkipReason(OWNER, REPO, ISSUE, "stuck: same finding repeated");
-      await store.sits.remember(OWNER, REPO, PR, "terminal-result");
-      await store.sits.remember(OWNER, REPO, ISSUE, "no-changes");
       const row = await enqueueLease("pending-state-d1");
       await store.saveResult(row.id, "engine-1", {
         kind: "markdown",
@@ -463,6 +461,10 @@ describePg("GitHub Pi handover round-cap operator report against real postgres",
         harnessMode: "pi",
       });
       await store.markPublishedWithHandover(row.id, "engine-1", { state: "succeeded" }, "posted");
+      // Seed sits after the review enqueue: enqueueing a review clears the
+      // pull's own sit by design. These stronger sits predate the pending replay.
+      await store.sits.remember(OWNER, REPO, PR, "terminal-result");
+      await store.sits.remember(OWNER, REPO, ISSUE, "no-changes");
       const logs: string[] = [];
       const resumed = await resumePendingHandoffs(
         store,
