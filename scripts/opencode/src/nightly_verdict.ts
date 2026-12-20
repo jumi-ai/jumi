@@ -146,6 +146,39 @@ export function parseNightlyVerdictRecord(text: string): NightlyVerdictRecord | 
   return { kind: VERDICT_RECORD_KIND, outcome: record.outcome, tuple: roundTripped };
 }
 
+/**
+ * Caller-supplied run/attempt echoes for hold reports: only the
+ * numeric shape a real workflow run carries is ever emitted; any
+ * other tag text collapses to a fixed placeholder so a minted tag
+ * cannot smuggle markup into the rolling issue through a detail.
+ */
+function safeRunAttemptEcho(value: string): string {
+  return /^\d+$/.test(value.trim()) ? value.trim() : "(invalid)";
+}
+
+/** True when the tuple names a numeric workflow run id + attempt (check before any read keyed on them). */
+export function hasNumericRunAttempt(tuple: ReleaseTagTuple): boolean {
+  return /^\d+$/.test(tuple.runId.trim()) && /^\d+$/.test(tuple.attempt.trim());
+}
+
+function safePathEcho(value: string): string {
+  const trimmed = value.trim();
+  if (!trimmed) return "(unknown)";
+  return /^[A-Za-z0-9._/-]+$/.test(trimmed) ? trimmed : "(invalid)";
+}
+
+function safeBranchEcho(value: string): string {
+  const trimmed = value.trim();
+  if (!trimmed) return "(unknown)";
+  return /^[A-Za-z0-9._/-]+$/.test(trimmed) ? trimmed : "(invalid)";
+}
+
+function safeRepositoryEcho(value: string | null): string {
+  if (!value?.trim()) return "(unknown)";
+  const trimmed = value.trim();
+  return /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(trimmed) ? trimmed : "(invalid)";
+}
+
 /** Exact tuple equality after the same normalization the tag message applies. */
 export function verdictTupleMatches(record: NightlyVerdictRecord, tuple: ReleaseTagTuple): boolean {
   return tupleKey(record.tuple) === tupleKey(tuple);
@@ -172,19 +205,21 @@ export function runProvenanceFailure(
   const runId = tuple.runId.trim();
   const attempt = tuple.attempt.trim();
   if (!/^\d+$/.test(runId) || !/^\d+$/.test(attempt)) {
-    return `tag tuple run ${runId || "(empty)"} attempt ${attempt || "(empty)"} is not a workflow run id + attempt`;
+    // Fixed wording: the raw tuple text is caller-supplied tag data
+    // and must never be echoed into the rolling-issue hold report.
+    return "tag tuple run/attempt is not a workflow run id + attempt";
   }
   if (run.runId !== runId || run.attempt !== attempt) {
-    return `workflow run record is ${run.runId}/${run.attempt}, not the tuple run ${runId}/${attempt}`;
+    return `workflow run record is ${safeRunAttemptEcho(run.runId)}/${safeRunAttemptEcho(run.attempt)}, not the tuple run ${runId}/${attempt}`;
   }
   if (run.workflowPath !== NIGHTLY_VERDICT_WORKFLOW_PATH) {
-    return `run ${runId} attempt ${attempt} belongs to workflow ${run.workflowPath || "(unknown)"}, not ${NIGHTLY_VERDICT_WORKFLOW_PATH}`;
+    return `run ${runId} attempt ${attempt} belongs to workflow ${safePathEcho(run.workflowPath)}, not ${NIGHTLY_VERDICT_WORKFLOW_PATH}`;
   }
   if (!run.headBranch || run.headBranch !== opts.defaultBranch) {
-    return `run ${runId} attempt ${attempt} ran on branch ${run.headBranch || "(unknown)"}, not the default branch ${opts.defaultBranch}`;
+    return `run ${runId} attempt ${attempt} ran on branch ${safeBranchEcho(run.headBranch)}, not the default branch ${safeBranchEcho(opts.defaultBranch)}`;
   }
   if (!run.headRepositoryFullName || run.headRepositoryFullName.toLowerCase() !== opts.repoFullName.toLowerCase()) {
-    return `run ${runId} attempt ${attempt} ran from repository ${run.headRepositoryFullName || "(unknown)"}, not ${opts.repoFullName}`;
+    return `run ${runId} attempt ${attempt} ran from repository ${safeRepositoryEcho(run.headRepositoryFullName)}, not ${safeRepositoryEcho(opts.repoFullName)}`;
   }
   return null;
 }
@@ -200,11 +235,13 @@ export function verdictProvenanceFailure(
   record: NightlyVerdictRecord | null,
   opts: { overrideAllowlistRaw?: string | null }
 ): string | null {
+  const runEcho = safeRunAttemptEcho(tuple.runId);
+  const attemptEcho = safeRunAttemptEcho(tuple.attempt);
   if (!record) {
-    return `no verdict record for run ${tuple.runId} attempt ${tuple.attempt} (tags reserved before verdict records existed are never finished)`;
+    return `no verdict record for run ${runEcho} attempt ${attemptEcho} (tags reserved before verdict records existed are never finished)`;
   }
   if (!verdictTupleMatches(record, tuple)) {
-    return `verdict record for run ${tuple.runId} attempt ${tuple.attempt} does not match the tag tuple exactly`;
+    return `verdict record for run ${runEcho} attempt ${attemptEcho} does not match the tag tuple exactly`;
   }
   if (record.outcome === "pass") {
     if (tuple.overrideActor || tuple.overrideReason) {
@@ -217,10 +254,13 @@ export function verdictProvenanceFailure(
     const reason = tuple.overrideReason?.trim() ?? "";
     if (!actor || !reason) return `verdict outcome is override but the tuple carries no override actor/reason`;
     const checked = validateEvalSkipOverride({ skip: true, actor, allowlistRaw: opts.overrideAllowlistRaw, reason });
-    if (!checked.ok) return `override verdict does not satisfy today's override rule: ${checked.message}`;
+    // The validator's message interpolates the caller-supplied actor;
+    // the hold report carries only this fixed wording.
+    if (!checked.ok) return "override verdict does not satisfy today's override rule";
     return null;
   }
-  return `verdict outcome is ${record.outcome}, not pass or an authorized override`;
+  const outcomeEcho = record.outcome === "fail" || record.outcome === "inconclusive" ? record.outcome : "(invalid)";
+  return `verdict outcome is ${outcomeEcho}, not pass or an authorized override`;
 }
 
 // --- Minimal zip reader for the single verdict entry -------------------------
@@ -391,11 +431,8 @@ export async function fetchDefaultBranch(
     const branch = typeof record?.default_branch === "string" ? record.default_branch.trim() : "";
     if (!branch) return { kind: "unknown", detail: "GitHub repo GET carries no default_branch" };
     return { kind: "ok", branch };
-  } catch (error) {
-    return {
-      kind: "unknown",
-      detail: `GitHub repo GET failed: ${error instanceof Error ? error.message : String(error)}`,
-    };
+  } catch {
+    return { kind: "unknown", detail: "GitHub repo GET failed" };
   }
 }
 
@@ -403,41 +440,45 @@ export async function fetchDefaultBranch(
 export async function fetchWorkflowRunAttempt(
   opts: NightlyVerdictApiOpts & { runId: string; attempt: string }
 ): Promise<{ kind: "ok"; run: NightlyRunAttemptInfo } | { kind: "unknown"; detail: string }> {
-  const path = `/actions/runs/${encodeURIComponent(opts.runId)}/attempts/${encodeURIComponent(opts.attempt)}`;
+  const runId = opts.runId.trim();
+  const attempt = opts.attempt.trim();
+  // Validate before any read (and before either value can be echoed):
+  // a non-numeric tuple run/attempt is caller-supplied tag text.
+  if (!/^\d+$/.test(runId) || !/^\d+$/.test(attempt)) {
+    return { kind: "unknown", detail: "GitHub run attempt GET is not a workflow run id + attempt" };
+  }
+  const path = `/actions/runs/${encodeURIComponent(runId)}/attempts/${encodeURIComponent(attempt)}`;
   try {
     const res = await getJson(opts, path);
     if (res.status !== 200) {
       return {
         kind: "unknown",
-        detail: `GitHub run attempt GET ${opts.runId}/${opts.attempt} -> ${res.status} (${res.bytes} bytes)`,
+        detail: `GitHub run attempt GET ${runId}/${attempt} -> ${res.status} (${res.bytes} bytes)`,
       };
     }
     const record = asRecord(res.json);
     const headRepo = asRecord(record?.head_repository);
     const idValue = record?.id;
     const attemptValue = record?.run_attempt;
-    const runId = typeof idValue === "number" ? String(idValue) : typeof idValue === "string" ? idValue : "";
-    const attempt =
+    const recordRunId = typeof idValue === "number" ? String(idValue) : typeof idValue === "string" ? idValue : "";
+    const recordAttempt =
       typeof attemptValue === "number" ? String(attemptValue) : typeof attemptValue === "string" ? attemptValue : "";
-    if (!record || !runId || !attempt) {
-      return { kind: "unknown", detail: `GitHub run attempt ${opts.runId}/${opts.attempt} record is malformed` };
+    if (!record || !recordRunId || !recordAttempt) {
+      return { kind: "unknown", detail: `GitHub run attempt ${runId}/${attempt} record is malformed` };
     }
     return {
       kind: "ok",
       run: {
-        runId,
-        attempt,
+        runId: recordRunId,
+        attempt: recordAttempt,
         workflowPath: typeof record.path === "string" ? record.path : "",
         headBranch: typeof record.head_branch === "string" ? record.head_branch : "",
         headRepositoryFullName:
           typeof headRepo?.full_name === "string" && headRepo.full_name.trim() ? headRepo.full_name.trim() : null,
       },
     };
-  } catch (error) {
-    return {
-      kind: "unknown",
-      detail: `GitHub run attempt GET ${opts.runId}/${opts.attempt} failed: ${error instanceof Error ? error.message : String(error)}`,
-    };
+  } catch {
+    return { kind: "unknown", detail: `GitHub run attempt GET ${runId}/${attempt} failed` };
   }
 }
 
@@ -458,24 +499,31 @@ export type NightlyVerdictFetch =
 export async function fetchNightlyVerdict(
   opts: NightlyVerdictApiOpts & { runId: string; attempt: string }
 ): Promise<NightlyVerdictFetch> {
-  const expectedName = nightlyVerdictArtifactName(opts.runId, opts.attempt);
+  const runId = opts.runId.trim();
+  const attempt = opts.attempt.trim();
+  // Same numeric gate as the run-attempt read, before the artifact
+  // name is built or any detail can echo the raw tuple values.
+  if (!/^\d+$/.test(runId) || !/^\d+$/.test(attempt)) {
+    return { kind: "unknown", detail: "verdict artifact read is not a workflow run id + attempt" };
+  }
+  const expectedName = nightlyVerdictArtifactName(runId, attempt);
   try {
     const matches: Array<{ id: number; expired: boolean }> = [];
     let sawExpired = false;
     let collected = 0;
     for (let page = 1; page <= MAX_VERDICT_ARTIFACT_PAGES; page += 1) {
-      const path = `/actions/runs/${encodeURIComponent(opts.runId)}/artifacts?per_page=100&page=${page}`;
+      const path = `/actions/runs/${encodeURIComponent(runId)}/artifacts?per_page=100&page=${page}`;
       const res = await getJson(opts, path);
       if (res.status !== 200) {
         return {
           kind: "unknown",
-          detail: `GitHub run artifacts GET ${opts.runId} -> ${res.status} (${res.bytes} bytes)`,
+          detail: `GitHub run artifacts GET ${runId} -> ${res.status} (${res.bytes} bytes)`,
         };
       }
       const listRecord = asRecord(res.json);
       const entries = Array.isArray(listRecord?.artifacts) ? listRecord.artifacts : null;
       if (!entries) {
-        return { kind: "unknown", detail: `GitHub run artifacts ${opts.runId} is malformed` };
+        return { kind: "unknown", detail: `GitHub run artifacts ${runId} is malformed` };
       }
       collected += entries.length;
       for (const entry of entries) {
@@ -494,7 +542,7 @@ export async function fetchNightlyVerdict(
       if (page === MAX_VERDICT_ARTIFACT_PAGES) {
         return {
           kind: "unknown",
-          detail: `GitHub run artifacts ${opts.runId} exceeds the searched pages`,
+          detail: `GitHub run artifacts ${runId} exceeds the searched pages`,
         };
       }
     }
@@ -502,14 +550,14 @@ export async function fetchNightlyVerdict(
       return {
         kind: "missing",
         detail: sawExpired
-          ? `verdict artifact ${expectedName} for run ${opts.runId} attempt ${opts.attempt} is expired`
-          : `no verdict artifact ${expectedName} for run ${opts.runId} attempt ${opts.attempt}`,
+          ? `verdict artifact ${expectedName} for run ${runId} attempt ${attempt} is expired`
+          : `no verdict artifact ${expectedName} for run ${runId} attempt ${attempt}`,
       };
     }
     if (matches.length > 1) {
       return {
         kind: "unknown",
-        detail: `multiple verdict artifacts named ${expectedName} for run ${opts.runId} attempt ${opts.attempt}`,
+        detail: `multiple verdict artifacts named ${expectedName} for run ${runId} attempt ${attempt}`,
       };
     }
     const artifactId = (matches[0] as { id: number }).id;
@@ -530,9 +578,14 @@ export async function fetchNightlyVerdict(
     try {
       text = extractZipEntryText(new Uint8Array(buf), VERDICT_ENTRY_NAME);
     } catch (error) {
+      // Only this reader's own fixed-wording errors ride along; a
+      // zlib/decoder message collapses to a fixed malformed-zip line.
+      const message = error instanceof Error ? error.message : "";
       return {
         kind: "unknown",
-        detail: `verdict artifact ${expectedName}: ${error instanceof Error ? error.message : String(error)}`,
+        detail: message.startsWith("verdict artifact")
+          ? `verdict artifact ${expectedName}: ${message}`
+          : `verdict artifact ${expectedName} zip is malformed`,
       };
     }
     const record = parseNightlyVerdictRecord(text);
@@ -540,10 +593,7 @@ export async function fetchNightlyVerdict(
       return { kind: "unknown", detail: `verdict artifact ${expectedName} does not carry a valid verdict record` };
     }
     return { kind: "ok", record };
-  } catch (error) {
-    return {
-      kind: "unknown",
-      detail: `verdict artifact read for run ${opts.runId} attempt ${opts.attempt} failed: ${error instanceof Error ? error.message : String(error)}`,
-    };
+  } catch {
+    return { kind: "unknown", detail: `verdict artifact read for run ${runId} attempt ${attempt} failed` };
   }
 }

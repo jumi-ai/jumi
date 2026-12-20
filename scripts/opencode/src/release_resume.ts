@@ -23,6 +23,7 @@ import {
   fetchDefaultBranch,
   fetchNightlyVerdict,
   fetchWorkflowRunAttempt,
+  hasNumericRunAttempt,
   type NightlyRunAttemptInfo,
   type NightlyVerdictFetch,
   runProvenanceFailure,
@@ -69,14 +70,16 @@ function flat(text: string): string {
 }
 
 /**
- * Fixed-wording producer shapes on the finish path (GitHub status +
- * byte-length lines, invalid-JSON lines, and the tag/Release/GHCR
- * conflict and readback templates whose substitutions are validated
- * digests, versions and side names). A detail matching none of these
- * is unstructured remote/error text and never reaches the issue.
+ * Fixed-wording producer shapes for every reconcile detail component
+ * (candidate summaries, provenance and verdict failures, GitHub
+ * status + byte-length lines, invalid-JSON lines, and the
+ * tag/Release/GHCR conflict and readback templates whose
+ * substitutions are validated digests, versions and side names). A
+ * detail matching none of these is unstructured remote/error text
+ * and never reaches the issue.
  */
-const STRUCTURED_FINISH_DETAIL =
-  /(?:→|->)\s*\d{3}\s*\(\d+ bytes\)|returned invalid JSON|tag reserve conflict:|step 3 conflict on (?:reviewer|worker) |does not record (?:reviewer|worker) image |names tag .* instead; refusing|a draft Release occupies |GitHub release list (?:is not an array|entry is malformed|exceeds the searched pages)|is missing (?:object sha|peeled commit)|did not return a tag object sha|publication readback (?:failed|mismatch):|GHCR version ref create for (?:reviewer|worker) |latest move for (?:reviewer|worker) |latest readback failed:|no release plan for resumed tag |GitHub API 403 |manifest (?:GET|PUT) |source manifest |GHCR token exchange |returned non-JSON|returned no token|missing GHCR (?:pull )?credential|missing manifest ref|expected digest is not sha256:<64 hex>|direct manifest digest sha256:|index (?:linux\/amd64 child|identifies no|child evidence|with no child|body served)|image manifest body served|ambiguous index:|header\/body disagreement|has no valid Docker-Content-Digest header|body is not (?:manifest JSON|a schemaVersion 2 manifest object)|body is neither an index nor an image manifest|content-type is not|is not an (?:index|image manifest) media type|MANIFEST_UNKNOWN/;
+const STRUCTURED_DETAIL =
+  /(?:→|->)\s*\d{3}\s*\(\d+ bytes\)|returned invalid JSON|tag reserve conflict:|step 3 conflict on (?:reviewer|worker) |does not record (?:reviewer|worker) image |names tag .* instead; refusing|a draft Release occupies |GitHub release list (?:is not an array|entry is malformed|exceeds the searched pages)|is missing (?:object sha|peeled commit)|did not return a tag object sha|publication readback (?:failed|mismatch):|GHCR version ref create for (?:reviewer|worker) |latest move for (?:reviewer|worker) |latest readback failed:|no release plan for resumed tag |GitHub API 403 |manifest (?:GET|PUT) |source manifest |GHCR token exchange |returned non-JSON|returned no token|missing GHCR (?:pull )?credential|missing manifest ref|expected digest is not sha256:<64 hex>|direct manifest digest sha256:|index (?:linux\/amd64 child|identifies no|child evidence|with no child|body served)|image manifest body served|ambiguous index:|header\/body disagreement|has no valid Docker-Content-Digest header|body is not (?:manifest JSON|a schemaVersion 2 manifest object)|body is neither an index nor an image manifest|content-type is not|is not an (?:index|image manifest) media type|MANIFEST_UNKNOWN|missing steps:|newest published Release|post-reservation conflict on (?:reviewer|worker) expected sha256:|tuple version=|is not a workflow run id|not the tuple run|belongs to workflow|not the default branch|ran from repository|no verdict record for run|does not match the tag tuple exactly|verdict outcome is|carries an override actor\/reason|carries no override actor\/reason|override verdict does not satisfy|the tag carries no release tuple|the tuple does not match the tag it rides on|GitHub repo GET (?:carries no default_branch|failed)|record is malformed|GitHub run attempt GET \d+\/\d+ failed|GitHub run artifacts \d+ is malformed|GitHub run artifacts \d+ exceeds the searched pages|verdict artifact jumi-nightly-verdict-\d+-\d+ for run \d+ attempt \d+ is expired|no verdict artifact jumi-nightly-verdict-|multiple verdict artifacts named|verdict artifact \d+ zip exceeds|verdict artifact jumi-nightly-verdict-\d+-\d+: verdict artifact|verdict artifact jumi-nightly-verdict-\d+-\d+ zip is malformed|does not carry a valid verdict record|verdict artifact read for run \d+ attempt \d+ failed|manifest evidence is uncertain|version ref to repair latest from|version ref does not identify one linux\/amd64 digest|latest repair (?:PUT is unknown|readback is)|stale latest for highest published release|no half-finished release|resumed v\d+\.\d+\.\d+(?:, v\d+\.\d+\.\d+)*/;
 
 /**
  * Characters no fixed producer template emits: markup, quotes, shell
@@ -86,7 +89,9 @@ const STRUCTURED_FINISH_DETAIL =
  */
 function hasRemoteTextMarkers(text: string): boolean {
   const withoutArrows = text.replace(/->/g, "");
-  if (/[<"'`#*|[\]{}]$\\/.test(withoutArrows)) return true;
+  // The one fixed producer phrase carrying an apostrophe.
+  const withoutFixedPhrases = withoutArrows.replace(/today's override rule/g, "");
+  if (/[<"'`#*|[\]{}]$\\/.test(withoutFixedPhrases)) return true;
   if (withoutArrows.replace(/@sha256:[0-9a-f]{64}/g, "").includes("@")) return true;
   for (const ch of text) {
     const code = ch.codePointAt(0) ?? 0;
@@ -96,17 +101,19 @@ function hasRemoteTextMarkers(text: string): boolean {
 }
 
 /**
- * Hold detail for a stopped finish: only structured diagnostics may
- * reach the rolling issue. A remote body riding an error message
- * after an HTTP status (`→ 502: <body>`) collapses to status + byte
- * count (its prefix survives only marker-free); a SyntaxError from
- * a bare JSON.parse, whose message quotes the input, collapses to
- * a fixed invalid-JSON wording; anything else that is not a
- * recognised fixed-wording shape, or carries remote-text markers,
- * collapses to a byte count. The raw text stays on stderr in the
- * run log (see the `finish` catch below).
+ * Sanitizer for every reconcile detail component and for the
+ * composed hold detail (not only the finish detail): only
+ * structured, marker-free diagnostics may reach the rolling issue.
+ * A remote body riding an error message after an HTTP status
+ * (`→ 502: <body>`) collapses to status + byte count (its prefix
+ * survives only marker-free); a SyntaxError from a bare
+ * JSON.parse, whose message quotes the input, collapses to a fixed
+ * invalid-JSON wording; anything else that is not a recognised
+ * fixed-wording shape, or carries remote-text markers, collapses
+ * to a byte count. The raw text stays on stderr in the run log
+ * (see the `finish` catch below).
  */
-function sanitizedFinishDetail(detail: string): string {
+function sanitizedDetail(detail: string): string {
   const flattened = flat(detail);
   const byteLength = new TextEncoder().encode(flattened).byteLength;
   const httpBody = /^(.*?)(?:→|->)\s*(\d{3})\s*:\s*(.*)$/.exec(flattened);
@@ -128,7 +135,7 @@ function sanitizedFinishDetail(detail: string): string {
   ) {
     return `returned invalid JSON (${byteLength} bytes)`;
   }
-  if (hasRemoteTextMarkers(flattened) || !STRUCTURED_FINISH_DETAIL.test(flattened)) {
+  if (hasRemoteTextMarkers(flattened) || !STRUCTURED_DETAIL.test(flattened)) {
     return `unstructured detail (${byteLength} bytes; full detail in run log)`;
   }
   return flattened;
@@ -161,7 +168,7 @@ function resumedEntry(tuple: ReleaseTagTuple): ResumedRelease {
 export async function reconcileReleases(deps: ReconcileDeps): Promise<ReconcileOutcome> {
   const enumeration = await deps.enumerate();
   if (enumeration.kind === "unknown") {
-    return { kind: "unknown", resumed: [], detail: flat(enumeration.detail) };
+    return { kind: "unknown", resumed: [], detail: sanitizedDetail(enumeration.detail) };
   }
   const resumed: ResumedRelease[] = [];
   const hold = (version: string, sha: string, detail: string): ReconcileOutcome => ({
@@ -169,11 +176,13 @@ export async function reconcileReleases(deps: ReconcileDeps): Promise<ReconcileO
     resumed,
     heldVersion: version,
     heldSha: sha,
-    detail: flat(detail),
+    // Final backstop: every component was sanitized at its compose
+    // site below, and the composed detail passes the same collapse.
+    detail: sanitizedDetail(detail),
   });
 
   for (const candidate of enumeration.candidates) {
-    const base = candidateDetail(candidate, enumeration.newestPublishedRelease);
+    const base = sanitizedDetail(candidateDetail(candidate, enumeration.newestPublishedRelease));
     const tuple = candidate.tuple;
     if (!tuple) {
       return hold(
@@ -183,44 +192,58 @@ export async function reconcileReleases(deps: ReconcileDeps): Promise<ReconcileO
       );
     }
     if (tuple.version !== candidate.version || tuple.sha.trim().toLowerCase() !== candidate.sha.trim().toLowerCase()) {
+      return hold(candidate.version, candidate.sha, `${base}; unproven: the tuple does not match the tag it rides on`);
+    }
+    // Numeric run/attempt gate before any provenance read keyed on
+    // them: the raw tuple values are caller-supplied tag text and
+    // must neither be fetched with nor echoed into the hold report.
+    if (!hasNumericRunAttempt(tuple)) {
       return hold(
         candidate.version,
         candidate.sha,
-        `${base}; unproven: the tuple does not match the tag it rides on (tuple version=${tuple.version} sha=${tuple.sha})`
+        `${base}; unproven: tag tuple run/attempt is not a workflow run id + attempt`
       );
     }
     const branch = await deps.defaultBranch();
     if (branch.kind === "unknown") {
-      return hold(candidate.version, candidate.sha, `${base}; provenance unreadable: ${branch.detail}`);
+      return hold(
+        candidate.version,
+        candidate.sha,
+        `${base}; provenance unreadable: ${sanitizedDetail(branch.detail)}`
+      );
     }
     const run = await deps.runAttempt(tuple);
     if (run.kind === "unknown") {
-      return hold(candidate.version, candidate.sha, `${base}; provenance unreadable: ${run.detail}`);
+      return hold(candidate.version, candidate.sha, `${base}; provenance unreadable: ${sanitizedDetail(run.detail)}`);
     }
     const runFailure = runProvenanceFailure(tuple, run.run, {
       repoFullName: deps.repoFullName,
       defaultBranch: branch.branch,
     });
     if (runFailure) {
-      return hold(candidate.version, candidate.sha, `${base}; unproven: ${runFailure}`);
+      return hold(candidate.version, candidate.sha, `${base}; unproven: ${sanitizedDetail(runFailure)}`);
     }
     const verdict = await deps.verdict(tuple);
     if (verdict.kind === "unknown") {
-      return hold(candidate.version, candidate.sha, `${base}; provenance unreadable: ${verdict.detail}`);
+      return hold(
+        candidate.version,
+        candidate.sha,
+        `${base}; provenance unreadable: ${sanitizedDetail(verdict.detail)}`
+      );
     }
     const verdictFailure = verdictProvenanceFailure(tuple, verdict.kind === "ok" ? verdict.record : null, {
       overrideAllowlistRaw: deps.overrideAllowlistRaw,
     });
     if (verdictFailure) {
-      const extra = verdict.kind === "missing" ? ` (${verdict.detail})` : "";
-      return hold(candidate.version, candidate.sha, `${base}; unproven: ${verdictFailure}${extra}`);
+      const extra = verdict.kind === "missing" ? ` (${sanitizedDetail(verdict.detail)})` : "";
+      return hold(candidate.version, candidate.sha, `${base}; unproven: ${sanitizedDetail(verdictFailure)}${extra}`);
     }
     const finished = await deps.finish(tuple);
     if (finished.kind !== "finished") {
       return hold(
         candidate.version,
         candidate.sha,
-        `${base}; finish stopped (${finished.kind}): ${sanitizedFinishDetail(finished.detail)}`
+        `${base}; finish stopped (${finished.kind}): ${sanitizedDetail(finished.detail)}`
       );
     }
     resumed.push(resumedEntry(tuple));
@@ -235,13 +258,13 @@ export async function reconcileReleases(deps: ReconcileDeps): Promise<ReconcileO
     if (!superseded) {
       const repair = await deps.repairLegacyLatest(highest.version);
       if (repair.kind === "unknown") {
-        return { kind: "unknown", resumed, detail: flat(repair.detail) };
+        return { kind: "unknown", resumed, detail: sanitizedDetail(repair.detail) };
       }
       if (repair.kind === "hold") {
         return hold(
           highest.version,
           highest.sha,
-          `stale latest for highest published release ${highest.version}: ${repair.detail}`
+          `stale latest for highest published release ${highest.version}: ${sanitizedDetail(repair.detail)}`
         );
       }
       if (repair.movedSides.length > 0) {
@@ -253,8 +276,9 @@ export async function reconcileReleases(deps: ReconcileDeps): Promise<ReconcileO
   return {
     kind: "clear",
     resumed,
-    detail:
-      resumed.length > 0 ? `resumed ${resumed.map((entry) => entry.version).join(", ")}` : "no half-finished release",
+    detail: sanitizedDetail(
+      resumed.length > 0 ? `resumed ${resumed.map((entry) => entry.version).join(", ")}` : "no half-finished release"
+    ),
   };
 }
 

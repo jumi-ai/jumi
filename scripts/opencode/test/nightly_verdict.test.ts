@@ -2,6 +2,8 @@ import { describe, expect, test } from "bun:test";
 import {
   buildNightlyVerdictRecord,
   extractZipEntryText,
+  fetchNightlyVerdict,
+  fetchWorkflowRunAttempt,
   NIGHTLY_VERDICT_WORKFLOW_PATH,
   type NightlyRunAttemptInfo,
   nightlyVerdictArtifactName,
@@ -118,7 +120,95 @@ describe("verdict provenance", () => {
     );
     expect(runProvenanceFailure(tuple, { ...run, headRepositoryFullName: null }, opts)).toContain("not jumi-ai/jumi");
     expect(runProvenanceFailure(tuple, { ...run, attempt: "2" }, opts)).toContain("not the tuple run");
-    expect(runProvenanceFailure({ ...tuple, runId: "previous-run" }, run, opts)).toContain("not a workflow run id");
+    const nonNumeric = runProvenanceFailure({ ...tuple, runId: "previous-run" }, run, opts);
+    expect(nonNumeric).toContain("not a workflow run id");
+    expect(nonNumeric).not.toContain("previous-run");
+  });
+
+  test("hostile forge/tag text is never echoed into provenance failures", () => {
+    const opts = { repoFullName: "jumi-ai/jumi", defaultBranch: "main" };
+    const hostilePath = runProvenanceFailure(tuple, { ...run, workflowPath: "<script>@evil" }, opts);
+    expect(hostilePath).toContain("belongs to workflow (invalid)");
+    expect(hostilePath).not.toContain("<script>");
+    expect(hostilePath).not.toContain("@evil");
+    const hostileBranch = runProvenanceFailure(tuple, { ...run, headBranch: "feat/<b>#x@evil" }, opts);
+    expect(hostileBranch).toContain("ran on branch (invalid), not the default branch main");
+    expect(hostileBranch).not.toContain("<b>");
+    expect(hostileBranch).not.toContain("#x");
+    expect(hostileBranch).not.toContain("@evil");
+    const hostileRepo = runProvenanceFailure(tuple, { ...run, headRepositoryFullName: "<evil>@x/y" }, opts);
+    expect(hostileRepo).toContain("ran from repository (invalid), not jumi-ai/jumi");
+    expect(hostileRepo).not.toContain("<evil>");
+    const hostileTuple = runProvenanceFailure({ ...tuple, runId: "42<script>@evil", attempt: "1`x`" }, run, opts);
+    expect(hostileTuple).toContain("is not a workflow run id + attempt");
+    expect(hostileTuple).not.toContain("<script>");
+    expect(hostileTuple).not.toContain("@evil");
+    expect(hostileTuple).not.toContain("`x`");
+    // Safe-shaped neighbours are still reported verbatim.
+    expect(runProvenanceFailure(tuple, { ...run, headBranch: "release/1.2" }, opts)).toContain("release/1.2");
+    expect(runProvenanceFailure(tuple, { ...run, workflowPath: ".github/workflows/other.yml" }, opts)).toContain(
+      ".github/workflows/other.yml"
+    );
+  });
+
+  test("verdict failures never echo a hostile override actor or run text", () => {
+    const hostileTuple = {
+      ...tuple,
+      runId: "<run>@evil",
+      overrideActor: "<mallory>@evil",
+      overrideReason: "<reason>#x",
+    };
+    const hostileRecord = buildNightlyVerdictRecord({ ...hostileTuple, outcome: "override" });
+    const overrideFailure = verdictProvenanceFailure(hostileTuple, hostileRecord, { overrideAllowlistRaw: "kirmanak" });
+    expect(overrideFailure).toContain("today's override rule");
+    expect(overrideFailure).not.toContain("<mallory>");
+    expect(overrideFailure).not.toContain("@evil");
+    expect(overrideFailure).not.toContain("<reason>");
+    const missing = verdictProvenanceFailure(hostileTuple, null, {});
+    expect(missing).toContain("no verdict record for run (invalid) attempt 1");
+    expect(missing).not.toContain("<run>");
+  });
+
+  test("run-attempt and verdict reads refuse non-numeric ids before any fetch", async () => {
+    let fetches = 0;
+    const fetchImpl = async () => {
+      fetches += 1;
+      throw new Error("must not be called");
+    };
+    const apiOpts = { apiUrl: "https://api.github.com", token: "t", owner: "jumi-ai", repo: "jumi", fetchImpl };
+    const runRead = await fetchWorkflowRunAttempt({ ...apiOpts, runId: "42<script>", attempt: "1" });
+    expect(runRead.kind).toBe("unknown");
+    if (runRead.kind === "unknown") {
+      expect(runRead.detail).toContain("is not a workflow run id + attempt");
+      expect(runRead.detail).not.toContain("<script>");
+    }
+    const verdictRead = await fetchNightlyVerdict({ ...apiOpts, runId: "42", attempt: "x<y>" });
+    expect(verdictRead.kind).toBe("unknown");
+    if (verdictRead.kind === "unknown") {
+      expect(verdictRead.detail).toContain("is not a workflow run id + attempt");
+      expect(verdictRead.detail).not.toContain("x<y>");
+    }
+    expect(fetches).toBe(0);
+  });
+
+  test("a non-200 run-attempt read reports status + bytes only, never the body", async () => {
+    const hostile = "<html>502 @evil $(touch pwned)</html>";
+    const read = await fetchWorkflowRunAttempt({
+      apiUrl: "https://api.github.com",
+      token: "t",
+      owner: "jumi-ai",
+      repo: "jumi",
+      runId: "42",
+      attempt: "1",
+      fetchImpl: async () => new Response(hostile, { status: 404 }),
+    });
+    expect(read.kind).toBe("unknown");
+    if (read.kind === "unknown") {
+      expect(read.detail).toContain(`GitHub run attempt GET 42/1 -> 404 (${hostile.length} bytes)`);
+      expect(read.detail).not.toContain("<html>");
+      expect(read.detail).not.toContain("@evil");
+      expect(read.detail).not.toContain("touch");
+    }
   });
 
   test("pass and authorized-override verdicts prove; everything else fails", () => {

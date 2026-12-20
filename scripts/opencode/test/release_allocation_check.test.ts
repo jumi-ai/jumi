@@ -2355,6 +2355,8 @@ describe("publication order 1-6 and half-finished holds over HTTP fakes", () => 
     const cases: Array<{ name: string; opts: SeedOpts }> = [
       { name: "run from another workflow", opts: { runPath: ".github/workflows/other.yml" } },
       { name: "run from another branch", opts: { runBranch: "feature-x" } },
+      { name: "run from a hostile branch name", opts: { runBranch: "feat/<b>#evil@x" } },
+      { name: "non-numeric tuple run id", opts: { runId: "42<evil>" } },
       { name: "run from another repo", opts: { runRepo: "fork/jumi" } },
       { name: "missing verdict record", opts: { verdict: "missing" } },
       { name: "mismatched verdict record", opts: { verdict: "mismatch" } },
@@ -2376,6 +2378,11 @@ describe("publication order 1-6 and half-finished holds over HTTP fakes", () => 
           expect(outcome.kind, testCase.name).toBe("hold");
           expect(outcome.heldVersion, testCase.name).toBe("v1.0.1");
           expect(outcome.detail, testCase.name).toContain("unproven");
+          // Hostile branch/run text from the tag or the run record
+          // never reaches the rolling-issue hold report verbatim.
+          expect(outcome.detail, testCase.name).not.toContain("<");
+          expect(outcome.detail, testCase.name).not.toContain("@evil");
+          expect(outcome.detail, testCase.name).not.toContain("#evil");
           expect(writes(state), testCase.name).toEqual([]);
           expect(state.releases.size, testCase.name).toBe(0);
         }

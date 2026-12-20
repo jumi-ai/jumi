@@ -15,7 +15,7 @@ import {
   type RemoteAllocationRequest,
   remoteLookupDetail,
 } from "./release_allocation_check.ts";
-import { createGitHubReleaseClient } from "./release_publication.ts";
+import { createGitHubReleaseClient, PROMOTE_DIGEST_RE } from "./release_publication.ts";
 import {
   highestPublishedReleaseVersion,
   listPublishedReleaseVersions,
@@ -134,12 +134,43 @@ async function assessCandidate(
   return { kind: "ok", missingSteps, conflicts };
 }
 
+/**
+ * Echoes for hold reports: a field is emitted only in the shape a
+ * real reservation carries (semver tag, 40-hex SHA, sha256 digest,
+ * numeric run id + attempt, login-shaped override actor); anything
+ * else collapses to a fixed placeholder. The override reason is
+ * free text from the dispatching actor, so only its presence is
+ * reported, never its contents.
+ */
+function safeVersionEcho(value: string): string {
+  return parseVersionTag(value.trim()) ? value.trim() : "(invalid)";
+}
+
+function safeShaEcho(value: string): string {
+  return /^[0-9a-f]{40}$/i.test(value.trim()) ? value.trim().toLowerCase() : "(invalid)";
+}
+
+function safeDigestEcho(value: string): string {
+  return PROMOTE_DIGEST_RE.test(value.trim()) ? value.trim() : "(invalid)";
+}
+
+function safeNumericEcho(value: string): string {
+  return /^\d+$/.test(value.trim()) ? value.trim() : "(invalid)";
+}
+
+function safeActorEcho(value: string): string {
+  return /^[A-Za-z0-9-]+$/.test(value.trim()) ? value.trim() : "(invalid)";
+}
+
 function tupleSummary(tuple: ReleaseTagTuple | null): string {
   if (!tuple) return "none";
+  const override =
+    tuple.overrideActor || tuple.overrideReason
+      ? ` overrideActor=${tuple.overrideActor ? safeActorEcho(tuple.overrideActor) : "(absent)"} overrideReason=${tuple.overrideReason ? "(present)" : "(absent)"}`
+      : "";
   return (
-    `version=${tuple.version} sha=${tuple.sha} reviewer=${tuple.reviewerDigest} ` +
-    `worker=${tuple.workerDigest} run=${tuple.runId} attempt=${tuple.attempt}` +
-    (tuple.overrideActor ? ` overrideActor=${tuple.overrideActor} overrideReason=${tuple.overrideReason ?? ""}` : "")
+    `version=${safeVersionEcho(tuple.version)} sha=${safeShaEcho(tuple.sha)} reviewer=${safeDigestEcho(tuple.reviewerDigest)} ` +
+    `worker=${safeDigestEcho(tuple.workerDigest)} run=${safeNumericEcho(tuple.runId)} attempt=${safeNumericEcho(tuple.attempt)}${override}`
   );
 }
 
@@ -150,12 +181,12 @@ export function candidateDetail(candidate: ReleaseCandidateInfo, newestPublished
       ? `; post-reservation conflict on ${candidate.conflicts
           .map(
             (entry) =>
-              `${entry.side} expected ${entry.expectedDigest} actual ${entry.actualDigests.join(", ") || "(none)"}`
+              `${entry.side} expected ${safeDigestEcho(entry.expectedDigest)} actual ${entry.actualDigests.map(safeDigestEcho).join(", ") || "(none)"}`
           )
           .join("; ")}`
       : "";
   return (
-    `tag ${candidate.version} on ${candidate.sha}; newest published Release ${newestPublishedRelease ?? "none"}; ` +
+    `tag ${safeVersionEcho(candidate.version)} on ${safeShaEcho(candidate.sha)}; newest published Release ${newestPublishedRelease ? safeVersionEcho(newestPublishedRelease) : "none"}; ` +
     `tuple ${tupleSummary(candidate.tuple)}; missing steps: ${candidate.missingSteps.join("; ")}${conflictSummary}`
   ).replace(/[\r\n]+/g, " ");
 }

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { buildNightlyVerdictRecord, type NightlyVerdictRecord } from "../src/nightly_verdict.ts";
-import type { ReleaseCandidateInfo, ReleaseEnumeration } from "../src/partial_release.ts";
+import { candidateDetail, type ReleaseCandidateInfo, type ReleaseEnumeration } from "../src/partial_release.ts";
 import type { ReleaseTagTuple } from "../src/release_receipt.ts";
 import { type ReconcileDeps, reconcileReleases } from "../src/release_resume.ts";
 
@@ -199,11 +199,208 @@ describe("reconcileReleases ordering and holds", () => {
     }
   });
 
+  test("hostile forge run fields never reach the hold detail", async () => {
+    const hostileRuns: Array<
+      Partial<{ workflowPath: string; headBranch: string; headRepositoryFullName: string | null }>
+    > = [
+      { workflowPath: "<script>@evil" },
+      { headBranch: "feat/<b>#x@evil" },
+      { headRepositoryFullName: "<evil>@x/y" },
+    ];
+    for (const hostileRun of hostileRuns) {
+      const { deps, finished } = stubDeps();
+      deps.runAttempt = async (tuple) => ({
+        kind: "ok",
+        run: {
+          runId: tuple.runId,
+          attempt: tuple.attempt,
+          workflowPath: ".github/workflows/jumi-nightly-release.yml",
+          headBranch: "main",
+          headRepositoryFullName: "jumi-ai/jumi",
+          ...hostileRun,
+        },
+      });
+      const outcome = await reconcileReleases(deps);
+      expect(outcome.kind).toBe("hold");
+      expect(finished).toEqual([]);
+      if (outcome.kind !== "hold") throw new Error("expected hold");
+      expect(outcome.detail).toContain("unproven");
+      expect(outcome.detail).not.toContain("<script>");
+      expect(outcome.detail).not.toContain("<b>");
+      expect(outcome.detail).not.toContain("<evil>");
+      expect(outcome.detail).not.toContain("@evil");
+      expect(outcome.detail).not.toContain("#x");
+    }
+  });
+
+  test("a non-numeric tuple run holds before any provenance read, echoing nothing raw", async () => {
+    const { deps, finished } = stubDeps({
+      enumeration: {
+        kind: "ok",
+        candidates: [candidateFor("v1.0.1", "42<evil>@x")],
+        newestPublishedRelease: null,
+        highestPublished: null,
+      },
+    });
+    let branchReads = 0;
+    let runReads = 0;
+    deps.defaultBranch = async () => {
+      branchReads += 1;
+      return { kind: "ok", branch: "main" };
+    };
+    deps.runAttempt = async (tuple) => {
+      runReads += 1;
+      return {
+        kind: "ok",
+        run: {
+          runId: tuple.runId,
+          attempt: tuple.attempt,
+          workflowPath: ".github/workflows/jumi-nightly-release.yml",
+          headBranch: "main",
+          headRepositoryFullName: "jumi-ai/jumi",
+        },
+      };
+    };
+    const outcome = await reconcileReleases(deps);
+    expect(outcome.kind).toBe("hold");
+    expect(finished).toEqual([]);
+    expect(branchReads).toBe(0);
+    expect(runReads).toBe(0);
+    if (outcome.kind !== "hold") throw new Error("expected hold");
+    expect(outcome.detail).toContain("is not a workflow run id + attempt");
+    expect(outcome.detail).toContain("run=(invalid)");
+    expect(outcome.detail).not.toContain("<evil>");
+    expect(outcome.detail).not.toContain("@x");
+  });
+
+  test("hostile override tuple fields are validated or dropped in the hold detail", async () => {
+    const hostileTuple: ReleaseTagTuple = {
+      ...tupleFor("v1.0.1", "42"),
+      overrideActor: "<mallory>@evil",
+      overrideReason: "<reason>#x`y`",
+    };
+    const { deps, finished } = stubDeps({
+      enumeration: {
+        kind: "ok",
+        candidates: [{ ...candidateFor("v1.0.1", "42"), tuple: hostileTuple }],
+        newestPublishedRelease: null,
+        highestPublished: null,
+      },
+    });
+    const outcome = await reconcileReleases(deps);
+    expect(outcome.kind).toBe("hold");
+    expect(finished).toEqual([]);
+    if (outcome.kind !== "hold") throw new Error("expected hold");
+    expect(outcome.detail).toContain("overrideActor=(invalid) overrideReason=(present)");
+    expect(outcome.detail).toContain("today's override rule");
+    expect(outcome.detail).not.toContain("<mallory>");
+    expect(outcome.detail).not.toContain("<reason>");
+    expect(outcome.detail).not.toContain("@evil");
+    expect(outcome.detail).not.toContain("#x");
+  });
+
+  test("hostile unreadable-provenance tails are sanitized in the hold detail", async () => {
+    const hostile = "<html>502 @evil $(touch pwned)</html>";
+    const legs: Array<(deps: ReconcileDeps) => void> = [
+      (deps) => {
+        deps.defaultBranch = async () => ({ kind: "unknown", detail: `${hostile} -> 502: ${hostile}` });
+      },
+      (deps) => {
+        deps.runAttempt = async () => ({ kind: "unknown", detail: `${hostile} -> 502: ${hostile}` });
+      },
+      (deps) => {
+        deps.verdict = async () => ({ kind: "unknown", detail: `${hostile} -> 502: ${hostile}` });
+      },
+    ];
+    for (const breakLeg of legs) {
+      const { deps, finished } = stubDeps();
+      breakLeg(deps);
+      const outcome = await reconcileReleases(deps);
+      expect(outcome.kind).toBe("hold");
+      expect(finished).toEqual([]);
+      if (outcome.kind !== "hold") throw new Error("expected hold");
+      expect(outcome.detail).toContain("provenance unreadable");
+      expect(outcome.detail).toContain("remote request");
+      expect(outcome.detail).not.toContain("<html>");
+      expect(outcome.detail).not.toContain("@evil");
+      expect(outcome.detail).not.toContain("touch");
+    }
+  });
+
+  test("candidateDetail validates every echoed tuple and conflict field", () => {
+    const hostile: ReleaseCandidateInfo = {
+      version: "v<evil>",
+      sha: "<sha>@evil",
+      tuple: {
+        version: "<version>",
+        sha: "<tuple-sha>",
+        reviewerDigest: "<reviewer>",
+        workerDigest: "<worker>",
+        runId: "42<evil>",
+        attempt: "<attempt>",
+        overrideActor: "<mallory>@evil",
+        overrideReason: "<reason>#x",
+      },
+      published: false,
+      missingSteps: ["5 create GitHub Release"],
+      conflicts: [
+        {
+          side: "worker",
+          image: "ghcr.io/jumi-ai/jumi-worker",
+          expectedDigest: "<expected>",
+          actualDigests: ["<actual>"],
+        },
+      ],
+    };
+    const detail = candidateDetail(hostile, "<newest>");
+    expect(detail).toContain("run=(invalid) attempt=(invalid)");
+    expect(detail).toContain("overrideActor=(invalid) overrideReason=(present)");
+    expect(detail).not.toContain("<evil>");
+    expect(detail).not.toContain("<sha>");
+    expect(detail).not.toContain("<mallory>");
+    expect(detail).not.toContain("<reason>");
+    expect(detail).not.toContain("<expected>");
+    expect(detail).not.toContain("<actual>");
+    expect(detail).not.toContain("<newest>");
+    expect(detail).not.toContain("@evil");
+  });
+
   test("unknown enumeration is inconclusive, never a hold that writes", async () => {
     const { deps, finished } = stubDeps({ enumeration: { kind: "unknown", detail: "tags list 502" } });
     const outcome = await reconcileReleases(deps);
     expect(outcome).toMatchObject({ kind: "unknown", resumed: [] });
     expect(finished).toEqual([]);
+  });
+
+  test("a hostile unknown-enumeration detail is sanitized, never echoed", async () => {
+    const hostile = "<html>502 @evil $(touch pwned)</html>";
+    const { deps, finished } = stubDeps({
+      enumeration: { kind: "unknown", detail: `${hostile} -> 502: ${hostile}` },
+    });
+    const outcome = await reconcileReleases(deps);
+    expect(outcome.kind).toBe("unknown");
+    expect(finished).toEqual([]);
+    expect(outcome.detail).not.toContain("<html>");
+    expect(outcome.detail).not.toContain("@evil");
+    expect(outcome.detail).not.toContain("touch");
+  });
+
+  test("a hostile tuple/tag mismatch echoes neither side raw", async () => {
+    const mismatched: ReleaseCandidateInfo = {
+      ...candidateFor("v1.0.1", "42"),
+      tuple: { ...tupleFor("v1.0.1", "42"), version: "<evil-version>", sha: "<evil-sha>@evil" },
+    };
+    const { deps, finished } = stubDeps({
+      enumeration: { kind: "ok", candidates: [mismatched], newestPublishedRelease: null, highestPublished: null },
+    });
+    const outcome = await reconcileReleases(deps);
+    expect(outcome.kind).toBe("hold");
+    expect(finished).toEqual([]);
+    if (outcome.kind !== "hold") throw new Error("expected hold");
+    expect(outcome.detail).toContain("tuple does not match the tag it rides on");
+    expect(outcome.detail).not.toContain("<evil-version>");
+    expect(outcome.detail).not.toContain("<evil-sha>");
+    expect(outcome.detail).not.toContain("@evil");
   });
 
   test("a tuple that does not match its tag holds before any provenance read", async () => {
@@ -267,6 +464,21 @@ describe("reconcileReleases stale-latest repair", () => {
     if (outcome.kind !== "hold") throw new Error("expected hold");
     expect(outcome.heldVersion).toBe("v1.0.1");
     expect(outcome.detail).toContain("stale latest");
+  });
+
+  test("a hostile legacy-repair hold detail is sanitized in the hold report", async () => {
+    const hostile = "<html>502 @evil $(touch pwned)</html>";
+    const { deps } = stubDeps({
+      enumeration: legacyEnumeration(),
+      legacy: { kind: "hold", detail: `${hostile} -> 502: ${hostile}` },
+    });
+    const outcome = await reconcileReleases(deps);
+    expect(outcome.kind).toBe("hold");
+    if (outcome.kind !== "hold") throw new Error("expected hold");
+    expect(outcome.detail).toContain("stale latest");
+    expect(outcome.detail).not.toContain("<html>");
+    expect(outcome.detail).not.toContain("@evil");
+    expect(outcome.detail).not.toContain("touch");
   });
 
   test("a clear tree with a tuple highest release performs no repair", async () => {

@@ -19,10 +19,14 @@ name: Jumi nightly release
 # tag/Release ownership and both GHCR version manifests; an absent GHCR
 # version ref no longer holds — the per-image absent-or-exact admission
 # state is recorded and bound into publication. Publication (passing
-# eval or authorized override) runs in order: recheck the bound tuple,
-# store the verdict record (the tuple, the pass/override outcome and,
-# for an override, its actor and reason) as a `jumi-nightly-verdict`
-# artifact of this run attempt, reserve the version with an annotated
+# eval or authorized override) runs in order: recheck the bound tuple
+# in a preflight step before any verdict is stored (an explicit veto
+# there leaves no verdict artifact for this attempt), store the
+# verdict record (the tuple, the pass/override outcome and, for an
+# override, its actor and reason) as a `jumi-nightly-verdict`
+# artifact of this run attempt, then run publish-github (which
+# rechecks the tuple again as its step 1, the accepted residual race
+# with the preflight) to reserve the version with an annotated
 # Git tag carrying the tuple (version, SHA, both tested digests, run
 # id + attempt, override actor and reason when present), create any
 # missing GHCR version ref from the tested candidate (exact refs stay
@@ -577,6 +581,52 @@ jobs:
               --body-file "${RUNNER_TEMP}/resumed-override-body.txt"
           done
 
+      - name: Recheck the bound tuple before storing the verdict record
+        if: steps.eval.outputs.outcome == 'pass' || (steps.override.outputs.skipped == 'true' && steps.gate.outputs.decision == 'eval')
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_API_URL: ${{ github.api_url }}
+        working-directory: scripts/opencode
+        run: |
+          set -euo pipefail
+          # Preflight rechecks run BEFORE the verdict record is stored
+          # and uploaded below: an explicit veto here (candidate digest
+          # drift, another tag on the target, a freed earlier slot, a
+          # superseding release, a removed/replaced destination, or
+          # any changed plan) fails the night with no verdict artifact
+          # for this attempt, so nothing is left that could later prove
+          # a minted tag carrying this tuple. publish-github rechecks
+          # again as its step 1 before reserving the tag; that residual
+          # race between this preflight and that inner recheck is the
+          # accepted window (see the header and README).
+          CANDIDATES="$(bun src/nightly_release.ts candidate-status --sha "${{ steps.gate.outputs.target-sha }}")"
+          # The re-read candidates must still carry the exact digests the
+          # evals ran; a digest mismatch fails before anything is promoted.
+          bun src/nightly_release.ts check-publication-binding \
+            --target-sha "${{ steps.gate.outputs.target-sha }}" \
+            --version "${{ steps.gate.outputs.version }}" \
+            --reviewer-digest "${{ steps.gate.outputs.reviewer-digest }}" \
+            --worker-digest "${{ steps.gate.outputs.worker-digest }}" \
+            --candidate-reviewer-digest "$(printf '%s' "${CANDIDATES}" | jq -r '.reviewer.digest')" \
+            --candidate-worker-digest "$(printf '%s' "${CANDIDATES}" | jq -r '.worker.digest')"
+          # Step 1 (recheck): check-gate-target recomputes the local plan
+          # from the same starting slot the gate used and reruns the same
+          # remote allocation (status source identities, canonical Git
+          # ownership, Release state, both version manifests), requiring
+          # exactly the gate-bound version with the per-image admission
+          # state bound (exact-then-absent vetoes; absent-at-admission is
+          # accepted absent or exact). Drift vetoes without retargeting.
+          bun src/release.ts check-gate-target \
+            --target-sha "${{ steps.gate.outputs.target-sha }}" \
+            --version "${{ steps.gate.outputs.version }}" \
+            --reviewer-digest "${{ steps.gate.outputs.reviewer-digest }}" \
+            --worker-digest "${{ steps.gate.outputs.worker-digest }}" \
+            --reviewer-image "${REVIEWER_IMAGE}" \
+            --worker-image "${WORKER_IMAGE}" \
+            --reviewer-admission "${{ steps.gate.outputs.reviewer-admission }}" \
+            --worker-admission "${{ steps.gate.outputs.worker-admission }}"
+
       - name: Store the passing verdict record
         id: verdict
         if: steps.eval.outputs.outcome == 'pass' || (steps.override.outputs.skipped == 'true' && steps.gate.outputs.decision == 'eval')
@@ -650,40 +700,19 @@ jobs:
         working-directory: scripts/opencode
         run: |
           set -euo pipefail
-          CANDIDATES="$(bun src/nightly_release.ts candidate-status --sha "${{ steps.gate.outputs.target-sha }}")"
-          # The re-read candidates must still carry the exact digests the
-          # evals ran; a digest mismatch fails before anything is promoted.
-          bun src/nightly_release.ts check-publication-binding \
-            --target-sha "${{ steps.gate.outputs.target-sha }}" \
-            --version "${{ steps.gate.outputs.version }}" \
-            --reviewer-digest "${{ steps.gate.outputs.reviewer-digest }}" \
-            --worker-digest "${{ steps.gate.outputs.worker-digest }}" \
-            --candidate-reviewer-digest "$(printf '%s' "${CANDIDATES}" | jq -r '.reviewer.digest')" \
-            --candidate-worker-digest "$(printf '%s' "${CANDIDATES}" | jq -r '.worker.digest')"
-          # Step 1 (recheck): check-gate-target recomputes the local plan
-          # from the same starting slot the gate used and reruns the same
-          # remote allocation (status source identities, canonical Git
-          # ownership, Release state, both version manifests), requiring
-          # exactly the gate-bound version with the per-image admission
-          # state bound (exact-then-absent vetoes; absent-at-admission is
-          # accepted absent or exact). Drift vetoes without retargeting.
-          # publish-github then runs steps 1-6 in order: recheck again,
-          # reserve the annotated tag with its tuple, create any missing
-          # GHCR version ref from the tested candidate (never overwriting
-          # other bytes), read both version refs back, create the Release
-          # with both digests in its notes and read it back independently,
-          # and only then move `latest` (highest released version only),
-          # verifying each move. A step-3 conflict exits non-zero here
-          # with the tag left reserved and no Release or `latest` move.
-          bun src/release.ts check-gate-target \
-            --target-sha "${{ steps.gate.outputs.target-sha }}" \
-            --version "${{ steps.gate.outputs.version }}" \
-            --reviewer-digest "${{ steps.gate.outputs.reviewer-digest }}" \
-            --worker-digest "${{ steps.gate.outputs.worker-digest }}" \
-            --reviewer-image "${REVIEWER_IMAGE}" \
-            --worker-image "${WORKER_IMAGE}" \
-            --reviewer-admission "${{ steps.gate.outputs.reviewer-admission }}" \
-            --worker-admission "${{ steps.gate.outputs.worker-admission }}"
+          # The preflight step above already rechecked the bound tuple
+          # (candidate-status, check-publication-binding and
+          # check-gate-target) before the verdict record was stored, so
+          # an explicit veto there left no verdict artifact. This step
+          # runs only publish-github, which runs steps 1-6 in order:
+          # recheck again as step 1, reserve the annotated tag with its
+          # tuple, create any missing GHCR version ref from the tested
+          # candidate (never overwriting other bytes), read both
+          # version refs back, create the Release with both digests in
+          # its notes and read it back independently, and only then
+          # move `latest` (highest released version only), verifying
+          # each move. A step-3 conflict exits non-zero here with the
+          # tag left reserved and no Release or `latest` move.
           EXTRA_ARGS=()
           if [ "${OVERRIDE_SKIPPED}" = "true" ]; then
             EXTRA_ARGS+=(--override-actor "${OVERRIDE_ACTOR}" --override-reason "${OVERRIDE_REASON}" --override-allowlist "${OVERRIDE_ALLOWLIST:-}")
