@@ -17,7 +17,7 @@ import {
   suggestionHoldCompletedDescription,
 } from "../src/suggestion_hold.ts";
 import { makeReviewApi } from "./fakes/forge.ts";
-import { makeBranch, makeComment, makeConfig, makeFile, makeJob, makePR, makeUser } from "./fixtures.ts";
+import { makeBranch, makeComment, makeConfig, makeFile, makeIssue, makeJob, makePR, makeUser } from "./fixtures.ts";
 import { withEnv } from "./harness/env.ts";
 import { type LoopbackStep, makeLoopback } from "./harness/loopback.ts";
 import { describePg, openTestSqlClient, pgDatabaseUrl } from "./pg.ts";
@@ -131,6 +131,12 @@ function recordingForge(
         user: makeUser({ login: "alice" }),
         head: makeBranch({ sha: headSha() }),
       }),
+    // The closing issue (#12) is picked up on both forges: assigned to the
+    // bot (Gitea pickup) and carrying the `jumi` label (GitHub pickup).
+    // Without the label the GitHub handover legitimately skips the
+    // follow-up as unassigned and releases the suggestion hold, which is
+    // not the picked-up handoff these scenarios mean to exercise.
+    getIssue: async () => makeIssue({ labels: [{ name: "jumi" }] }),
     getPRFiles: async (): Promise<PullFile[]> => [makeFile({ filename: "src/demo.ts" })],
     listPullReviews: async () => [...state.reviews],
     listIssueComments: async () => [...state.comments],
