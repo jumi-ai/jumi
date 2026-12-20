@@ -17,7 +17,7 @@ import {
   reviewPrReadExhaustsAtTwentyMinutes,
   reviewPrReadNonQualifyingNoWait,
   reviewPrReadRetryAfterRaisesFloor,
-} from "./harness/pi_visibility_retry.ts";
+} from "./harness/github_pr_read.ts";
 import { describePg, openTestSqlClient, pgDatabaseUrl } from "./pg.ts";
 
 describePg("github pi PR-read waits against real postgres", () => {

@@ -54,7 +54,7 @@ import {
   reviewPrReadExhaustsAtTwentyMinutes,
   reviewPrReadNonQualifyingNoWait,
   reviewPrReadRetryAfterRaisesFloor,
-} from "./harness/pi_visibility_retry.ts";
+} from "./harness/github_pr_read.ts";
 import { withTempDirs } from "./harness/temp.ts";
 
 const OWNER = "kirmanak";
