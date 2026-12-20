@@ -109,19 +109,16 @@ async function listPendingHandovers(store: ReviewJobStore, limit = 100): Promise
  * under changed deployment or owner/repository policy. Shared by
  * `handoverFollowUp` and `resumePendingHandoffs`. Without a saved outcome
  * the deployment fallback is only a baseline and the live union still
- * applies (`authoritative: false`). GitHub keeps the live union exactly
- * as before jumi#1382, so a saved outcome is never authoritative there
- * (Pi one-shot no longer saves one for GitHub rows; this also covers any
- * row persisted before that gate).
+ * applies (`authoritative: false`). Pi one-shot saves a saved outcome for
+ * rows on both forges (jumi#1382, jumi#1384), so a saved outcome is
+ * authoritative on Gitea and GitHub alike: recovery publishes the saved
+ * verdict and handover must decide eligibility under the same policy,
+ * never re-unioning a live list that changed since the review.
  */
 export function savedEffectiveBlockingQuestionAuthors(
   row: { recoveryOutcome?: unknown } | null | undefined,
-  fallback: readonly string[] | undefined,
-  forgeKind?: string | null
+  fallback: readonly string[] | undefined
 ): { blockingQuestionAuthors: readonly string[] | undefined; authoritative: boolean } {
-  if ((forgeKind ?? "gitea").trim().toLowerCase() === "github") {
-    return { blockingQuestionAuthors: fallback, authoritative: false };
-  }
   const saved = parsePublishedReviewOutcome(row?.recoveryOutcome);
   if (!saved) return { blockingQuestionAuthors: fallback, authoritative: false };
   return { blockingQuestionAuthors: saved.blockingQuestionAuthors, authoritative: true };
@@ -176,7 +173,7 @@ export async function resumePendingHandoffs(
         continue;
       }
       const published = { status: pending.publishedStatus } as ReviewResult;
-      const savedAuthors = savedEffectiveBlockingQuestionAuthors(row, config.blockingQuestionAuthors, config.forge);
+      const savedAuthors = savedEffectiveBlockingQuestionAuthors(row, config.blockingQuestionAuthors);
       const result = await enqueueFollowUpFromReview({
         store,
         api,

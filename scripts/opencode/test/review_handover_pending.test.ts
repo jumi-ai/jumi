@@ -210,7 +210,7 @@ describe("review handover pending (memory)", () => {
     expect(store.rows.filter((row) => row.kind === "follow-up")).toHaveLength(0);
   });
 
-  test("saved authors are authoritative only on non-GitHub forges", () => {
+  test("saved authors are authoritative when a saved outcome exists", () => {
     const row = {
       recoveryOutcome: {
         version: 1 as const,
@@ -222,21 +222,29 @@ describe("review handover pending (memory)", () => {
         blockingQuestions: 1,
       },
     };
-    expect(savedEffectiveBlockingQuestionAuthors(row, [], "gitea")).toEqual({
+    // Forge-agnostic: Pi saves the outcome on Gitea and GitHub alike
+    // (jumi#1384), so the saved list wins over any deployment fallback.
+    expect(savedEffectiveBlockingQuestionAuthors(row, [])).toEqual({
       blockingQuestionAuthors: ["alice"],
       authoritative: true,
     });
-    expect(savedEffectiveBlockingQuestionAuthors(row, ["bob"], "github")).toEqual({
+    expect(savedEffectiveBlockingQuestionAuthors(row, ["bob"])).toEqual({
+      blockingQuestionAuthors: ["alice"],
+      authoritative: true,
+    });
+    // Without a saved outcome the fallback stays a non-authoritative
+    // baseline and the live union still applies downstream.
+    expect(savedEffectiveBlockingQuestionAuthors(null, ["bob"])).toEqual({
       blockingQuestionAuthors: ["bob"],
       authoritative: false,
     });
-    expect(savedEffectiveBlockingQuestionAuthors(row, ["bob"], " GitHub ")).toEqual({
+    expect(savedEffectiveBlockingQuestionAuthors({}, ["bob"])).toEqual({
       blockingQuestionAuthors: ["bob"],
       authoritative: false,
     });
   });
 
-  test("GitHub resumed handover keeps the live union instead of a saved outcome's list", async () => {
+  test("GitHub resumed handover keeps a saved outcome's list instead of the live union", async () => {
     const store = new MemoryReviewJobStore();
     const api = handoverApi({
       getPR: async () =>
@@ -246,8 +254,9 @@ describe("review handover pending (memory)", () => {
           head: { ...makePR().head, ref: "jumi/issue-12-fix", sha: "headsha" },
         }),
       getIssue: async () => makeIssue({ labels: [{ name: "jumi" }] }),
-      // Live repository policy names alice; the saved outcome (which GitHub
-      // handover must ignore) had an empty effective list.
+      // Live repository policy now names alice, but the saved outcome had
+      // an empty effective list: a `.jumi.yml` edit between the review and
+      // the reclaim must not turn the saved success into a follow-up.
       getRepoFile: async (_owner: string, repo: string) =>
         repo === "demo"
           ? { found: true as const, content: "blocking_question_authors:\n  - alice\n" }
@@ -278,7 +287,11 @@ describe("review handover pending (memory)", () => {
 
     const resumed = await resumePendingHandoffs(store, api, config, logger);
     expect(resumed).toEqual({ completed: 1, failed: 0 });
-    expect(store.rows.filter((row) => row.kind === "follow-up")).toHaveLength(1);
+    expect(store.rows.filter((row) => row.kind === "follow-up")).toHaveLength(0);
+
+    const again = await resumePendingHandoffs(store, api, config, logger);
+    expect(again.completed).toBe(0);
+    expect(store.rows.filter((row) => row.kind === "follow-up")).toHaveLength(0);
   });
 
   test("maintainer-only reviews keep the hold pending and sit waiting", async () => {
