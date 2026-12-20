@@ -14,10 +14,11 @@
  * persisted result). This module keeps only the GitHub decision and the
  * terminal `markPublished` confirmation. Cancellation and ownership loss
  * win; a refused, failed, or unclear write is never reported as a
- * successful wait. A settled cancellation runs the shared worker cancel
- * cleanup (`runWorkerCancelCleanup`: the `stopped` note and the follow-up
- * hold resolution) exactly like the other worker cancel paths, because
- * the router only flags leased rows and posts nothing for them.
+ * successful wait. A settled cancellation runs the shared cancelled-worker
+ * cleanup tail (`finishCancelledWorkerCleanup`: the `stopped` note, the
+ * follow-up hold resolution, and the provenance abandon) exactly like the
+ * other worker cancel paths, because the router only flags leased rows
+ * and posts nothing for them.
  */
 
 import { recordJobCompleted } from "./control_metrics.ts";
@@ -39,7 +40,7 @@ import type { IssueApi } from "./ports.ts";
 import type { ReviewJobRecord, ReviewJobStore } from "./review_jobs.ts";
 import { rememberSitBestEffort } from "./router_sits.ts";
 import { errorMessage } from "./util/error.ts";
-import { runWorkerCancelCleanup } from "./worker_infra_settle.ts";
+import { finishCancelledWorkerCleanup } from "./worker_infra_settle.ts";
 import { abandonWorkerProvenance, rependWorkerProvenance } from "./worker_provenance.ts";
 
 export interface SettleWorkerGithubRateLimitInput {
@@ -62,7 +63,10 @@ export async function settleWorkerGithubRateLimit(input: SettleWorkerGithubRateL
   // router posts nothing for leased rows, only flagging them). An
   // unsettled one does not: expiry/recovery owns the row from here.
   const settleCancelledRateLimit = async (cleanupRow: ReviewJobRecord, settled: boolean): Promise<void> => {
-    if (settled) await runWorkerCancelCleanup({ api, store, config, row: cleanupRow, logger });
+    if (settled) {
+      await finishCancelledWorkerCleanup({ api, store, config, row: cleanupRow, logger });
+      return;
+    }
     await abandonWorkerProvenance(store, row.id, "job cancelled");
   };
 
