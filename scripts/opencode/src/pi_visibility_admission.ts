@@ -23,6 +23,7 @@ import {
   isVisibilityWaitMarker,
   PiVisibilityCancelledError,
   PiVisibilitySettleError,
+  PiVisibilityStoppedError,
   PiVisibilityWaitError,
   readGithubVisibilityScope,
   visibilityFailureFromError,
@@ -94,6 +95,7 @@ export interface VisibilityJobLike {
   logger?: ((message: string) => void) | undefined;
   seams?: { nowMs?: () => number } | undefined;
   isCancelRequested?: (() => Promise<boolean>) | undefined;
+  isDueLeaseCurrent?: (() => Promise<boolean>) | undefined;
   deployment: PiDeployment;
   repoAllowed?: readonly string[] | undefined;
   forgeKind?: string | undefined;
@@ -119,7 +121,10 @@ type VisibilityRevalidation =
   | { status: "wait"; failure: GithubVisibilityFailure };
 
 type VisibilityCancelCheck =
-  { status: "active" } | { status: "cancelled" } | { status: "wait"; failure: GithubVisibilityFailure };
+  | { status: "active" }
+  | { status: "cancelled" }
+  | { status: "stopped" }
+  | { status: "wait"; failure: GithubVisibilityFailure };
 
 async function checkVisibilityCancellation(
   isCancelRequested: (() => Promise<boolean>) | undefined
@@ -129,6 +134,19 @@ async function checkVisibilityCancellation(
     return (await isCancelRequested()) ? { status: "cancelled" } : { status: "active" };
   } catch (err) {
     return { status: "wait", failure: visibilityFailureFromError(err, "cancellation recheck read failed") };
+  }
+}
+
+async function checkVisibilityAccess(
+  isCancelRequested: (() => Promise<boolean>) | undefined,
+  isDueLeaseCurrent: (() => Promise<boolean>) | undefined
+): Promise<VisibilityCancelCheck> {
+  const cancelled = await checkVisibilityCancellation(isCancelRequested);
+  if (cancelled.status !== "active" || typeof isDueLeaseCurrent !== "function") return cancelled;
+  try {
+    return (await isDueLeaseCurrent()) ? { status: "active" } : { status: "stopped" };
+  } catch (err) {
+    return { status: "wait", failure: visibilityFailureFromError(err, "lease revalidation read failed") };
   }
 }
 
@@ -146,12 +164,15 @@ async function revalidateDueVisibility(opts: {
   policy: DuePullPolicy;
   issueNumber?: number | undefined;
   isCancelRequested?: (() => Promise<boolean>) | undefined;
+  isDueLeaseCurrent?: (() => Promise<boolean>) | undefined;
 }): Promise<VisibilityRevalidation> {
-  const firstCancel = await checkVisibilityCancellation(opts.isCancelRequested);
+  const firstCancel = await checkVisibilityAccess(opts.isCancelRequested, opts.isDueLeaseCurrent);
   if (firstCancel.status === "cancelled") return { status: "cancelled" };
+  if (firstCancel.status === "stopped") throw new PiVisibilityStoppedError();
   if (firstCancel.status === "wait") return classificationWait(firstCancel.failure);
 
-  let result: Awaited<ReturnType<typeof classifyDuePullEligibility>>;
+  let result: Awaited<ReturnType<typeof classifyDuePullEligibility>> | undefined;
+  let classifyFailure: GithubVisibilityFailure | undefined;
   try {
     result = await classifyDuePullEligibility({
       api: opts.api,
@@ -164,16 +185,23 @@ async function revalidateDueVisibility(opts: {
       policy: opts.policy,
     });
   } catch (err) {
-    return classificationWait(visibilityFailureFromError(err, "PR revalidation read failed"));
+    classifyFailure = visibilityFailureFromError(err, "PR revalidation read failed");
   }
+  const lastCancel = await checkVisibilityAccess(opts.isCancelRequested, opts.isDueLeaseCurrent);
+  if (lastCancel.status === "cancelled") return { status: "cancelled" };
+  if (lastCancel.status === "stopped") throw new PiVisibilityStoppedError();
+  if (classifyFailure) return classificationWait(classifyFailure);
+  if (lastCancel.status === "wait") return classificationWait(lastCancel.failure);
+  if (!result)
+    return classificationWait({
+      kind: "unknown",
+      causeCode: "revalidation",
+      causeLabel: "PR revalidation unavailable",
+    });
   if (result.status === "retain") {
     return classificationWait({ kind: "unknown", causeCode: "revalidation", causeLabel: result.reason });
   }
   if (result.status === "retire") return { status: "stale", reason: result.reason };
-
-  const lastCancel = await checkVisibilityCancellation(opts.isCancelRequested);
-  if (lastCancel.status === "cancelled") return { status: "cancelled" };
-  if (lastCancel.status === "wait") return classificationWait(lastCancel.failure);
   return { status: "eligible", pr: result.pr as unknown as Pull };
 }
 
@@ -319,6 +347,7 @@ export async function prepareReviewPrVisibility(
     mode: "review",
     policy: { botUsername: "" },
     isCancelRequested: job.isCancelRequested,
+    isDueLeaseCurrent: job.isDueLeaseCurrent,
   });
   const outcome = await settleDueRevalidation(revalidation, {
     prevError: job.prevError,
@@ -354,6 +383,7 @@ export async function prepareFollowUpPrVisibility(
       ...(job.pickupLabel !== undefined ? { pickupLabel: job.pickupLabel } : {}),
     },
     isCancelRequested: job.isCancelRequested,
+    isDueLeaseCurrent: job.isDueLeaseCurrent,
   });
   const outcome = await settleDueRevalidation(revalidation, {
     prevError: job.prevError,
@@ -392,6 +422,7 @@ export async function gatePiVisibility(
       nowMs: nowMsOf(job.seams),
       log,
       isCancelRequested: job.isCancelRequested,
+      isDueLeaseCurrent: job.isDueLeaseCurrent,
       persistExhausted: (reason) =>
         persistVisibilityResult(persist, {
           kind: "error",
@@ -414,11 +445,15 @@ export async function gatePiVisibility(
   ) {
     const reason = piScopeRefusalReason(job.owner, job.repo, visibilityFailed);
     log(reason);
-    await persist({
-      kind: "error",
-      error: reason,
-      piAttempt: buildPiAttemptStamp({ route: firstRoute, role, outcome: "denied" }),
-    });
+    try {
+      await persist({
+        kind: "error",
+        error: reason,
+        piAttempt: buildPiAttemptStamp({ route: firstRoute, role, outcome: "denied" }),
+      });
+    } catch (err) {
+      throw new PiVisibilitySettleError(reason, err);
+    }
     return { status: "skipped", reason };
   }
   return { status: "continue", scope };
@@ -432,20 +467,24 @@ async function admitGithubVisibilityScope(opts: {
   nowMs: number;
   log: (message: string) => void;
   isCancelRequested?: (() => Promise<boolean>) | undefined;
+  isDueLeaseCurrent?: (() => Promise<boolean>) | undefined;
   persistExhausted: (reason: string) => Promise<void>;
 }): Promise<{ status: "continue"; scope: "public" | "private" } | { status: "skipped"; reason: string }> {
   const recheck = isVisibilityWaitMarker(opts.prevError);
   const check = async (): Promise<
-    { status: "cancelled" } | { status: "wait"; failure: GithubVisibilityFailure } | { status: "ok" }
+    | { status: "ok" }
+    | { status: "cancelled" }
+    | { status: "stopped" }
+    | { status: "wait"; failure: GithubVisibilityFailure }
   > => {
     if (!recheck) return { status: "ok" };
-    const cancelled = await checkVisibilityCancellation(opts.isCancelRequested);
-    if (cancelled.status === "active") return { status: "ok" };
-    if (cancelled.status === "cancelled") return { status: "cancelled" };
-    return cancelled;
+    const access = await checkVisibilityAccess(opts.isCancelRequested, opts.isDueLeaseCurrent);
+    if (access.status === "active") return { status: "ok" };
+    return access;
   };
   const before = await check();
   if (before.status === "cancelled") throw new PiVisibilityCancelledError();
+  if (before.status === "stopped") throw new PiVisibilityStoppedError();
   if (before.status === "wait") {
     return await deferOrExhaustVisibility({
       prevError: opts.prevError,
@@ -458,24 +497,25 @@ async function admitGithubVisibilityScope(opts: {
     });
   }
   const scope = await readGithubVisibilityScope((owner, repo) => opts.api.getRepo(owner, repo), opts.owner, opts.repo);
-  if (scope.state === "unknown") {
+  const after = await check();
+  if (after.status === "cancelled") throw new PiVisibilityCancelledError();
+  if (after.status === "stopped") throw new PiVisibilityStoppedError();
+  if (after.status === "wait") {
     return await deferOrExhaustVisibility({
       prevError: opts.prevError,
       nowMs: opts.nowMs,
-      failure: scope.failure,
+      failure: scope.state === "unknown" ? scope.failure : after.failure,
       owner: opts.owner,
       repo: opts.repo,
       log: opts.log,
       settleExhausted: opts.persistExhausted,
     });
   }
-  const after = await check();
-  if (after.status === "cancelled") throw new PiVisibilityCancelledError();
-  if (after.status === "wait") {
+  if (scope.state === "unknown") {
     return await deferOrExhaustVisibility({
       prevError: opts.prevError,
       nowMs: opts.nowMs,
-      failure: after.failure,
+      failure: scope.failure,
       owner: opts.owner,
       repo: opts.repo,
       log: opts.log,

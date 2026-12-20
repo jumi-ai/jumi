@@ -1422,6 +1422,15 @@ async function settleCiAbsent(
       deployment: extras.piDeployment ?? pi.loadPiDeployment(),
       prevError: row.error ?? extras.previousError ?? null,
       isCancelRequested: () => store.isCancelRequested(row.id),
+      isDueLeaseCurrent: async () => {
+        const fresh = await store.get(row.id);
+        return (
+          fresh?.state === "leased" &&
+          fresh.leasedBy === leasedBy &&
+          payloadGenerationOf(fresh.payload) === payloadGenerationOf(row.payload) &&
+          !hasPersistedResult(fresh)
+        );
+      },
       provenance: extras.provenance ?? store.provenance,
       forgeKind: config.forge,
       recordFindings:
@@ -1700,10 +1709,11 @@ export async function processEngineTick(
           }
           if (fresh.cancelRequested || hasPersistedResult(fresh)) return;
         }
-        await store.saveResult(row.id, leasedBy, {
+        const ack = (await store.saveResult(row.id, leasedBy, {
           ...persisted,
           harnessMode: effectiveConfig.harnessMode ?? "legacy",
-        });
+        })) as unknown;
+        if (ack === false) throw new Error(`cannot save result for job ${row.id}`);
       },
       recordSuggestions:
         extras.recordSuggestions ??
@@ -1777,6 +1787,15 @@ export async function processEngineTick(
             deployment: extras.piDeployment ?? pi.loadPiDeployment(),
             prevError: row.error ?? extras.previousError ?? null,
             isCancelRequested: () => store.isCancelRequested(row.id),
+            isDueLeaseCurrent: async () => {
+              const fresh = await store.get(row.id);
+              return (
+                fresh?.state === "leased" &&
+                fresh.leasedBy === leasedBy &&
+                payloadGenerationOf(fresh.payload) === payloadGenerationOf(row.payload) &&
+                !hasPersistedResult(fresh)
+              );
+            },
             persist: runExtras.persistResult,
             abortSignal: abort.signal,
             ...(extras.processShutdownSignal ? { processShutdownSignal: extras.processShutdownSignal } : {}),

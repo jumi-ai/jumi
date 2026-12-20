@@ -25,6 +25,7 @@ import {
   isGithubRateLimitError,
   isGithubRateLimitWaitError,
 } from "./github_rate_limit.ts";
+import { carriedPiRetryMarker } from "./pi_credit_marker.ts";
 
 export const VISIBILITY_WAIT_PREFIX = "visibility-wait:";
 
@@ -216,13 +217,19 @@ function parseVisibilityWaitState(error: string | null | undefined): GithubVisib
   return undefined;
 }
 
+function visibilityMarkerSource(error: string | null | undefined): string | undefined {
+  return carriedPiRetryMarker(error);
+}
+
 function parsePriorVisibilityWaitState(error: string | null | undefined): GithubVisibilityWaitState | undefined {
-  const visibility = parseVisibilityWaitState(error);
+  const source = visibilityMarkerSource(error);
+  if (!source) return undefined;
+  const visibility = parseVisibilityWaitState(source);
   if (visibility) return visibility;
-  if (typeof error !== "string" || !error.startsWith(GITHUB_RATE_LIMIT_WAIT_PREFIX)) return undefined;
+  if (!source.startsWith(GITHUB_RATE_LIMIT_WAIT_PREFIX)) return undefined;
   // A row previously deferred by the ordinary #1041 rate-limit wait still
   // carries its count/first-hit/reset for a following visibility read.
-  const parts = error.slice(GITHUB_RATE_LIMIT_WAIT_PREFIX.length).split(":");
+  const parts = source.slice(GITHUB_RATE_LIMIT_WAIT_PREFIX.length).split(":");
   if (parts.length < 3) return undefined;
   const rateCount = parseNonNegativeInt(parts[0]);
   const rateFirstHitAt = parseNonNegativeInt(parts[1]);
@@ -239,7 +246,8 @@ function parsePriorVisibilityWaitState(error: string | null | undefined): Github
 }
 
 export function isVisibilityWaitMarker(error: string | null | undefined): boolean {
-  return parseVisibilityWaitState(error) !== undefined;
+  const source = visibilityMarkerSource(error);
+  return source !== undefined && parseVisibilityWaitState(source) !== undefined;
 }
 
 function encodeVisibilityWaitMarker(state: GithubVisibilityWaitState): string {
@@ -451,6 +459,13 @@ export class PiVisibilityCancelledError extends Error {
   }
 }
 
+export class PiVisibilityStoppedError extends Error {
+  constructor() {
+    super("repository visibility deferred lease lost");
+    this.name = "PiVisibilityStoppedError";
+  }
+}
+
 export function isPiVisibilityWaitError(err: unknown): err is PiVisibilityWaitError {
   return err instanceof PiVisibilityWaitError;
 }
@@ -461,4 +476,8 @@ export function isPiVisibilitySettleError(err: unknown): err is PiVisibilitySett
 
 export function isPiVisibilityCancelledError(err: unknown): err is PiVisibilityCancelledError {
   return err instanceof PiVisibilityCancelledError;
+}
+
+export function isPiVisibilityStoppedError(err: unknown): err is PiVisibilityStoppedError {
+  return err instanceof PiVisibilityStoppedError;
 }

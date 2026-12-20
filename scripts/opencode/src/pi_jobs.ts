@@ -43,6 +43,7 @@ import {
   tipTracksAttachments,
   tipTracksEngineScratch,
 } from "./engine_scratch.ts";
+import { isVisibilityWaitMarker } from "./github_visibility.ts";
 import { decideInfraRetry } from "./infra.ts";
 import { buildPiAttemptStamp, type PiAttemptRole, type PiAttemptStamp } from "./pi_attempt.ts";
 import { maybeQueuePiBodyOnlyReview } from "./pi_body_only_review.ts";
@@ -78,7 +79,7 @@ import {
   startPiWorkerProvenanceSession,
 } from "./pi_jobs_provenance.ts";
 import { PI_PARENT_GIT_EXPECTED_ORIGIN_ENV, piParentGitEnsureOriginPin, runPiParentGit } from "./pi_parent_git.ts";
-import { effectivePiRetryError } from "./pi_pool_hold.ts";
+import { effectivePiRetryError, isPiCreditWaitMarker } from "./pi_pool_hold.ts";
 import { guardAndPushPiWorkerBranch, settlePiClosedPrCheckoutSkip } from "./pi_pr_close.ts";
 import {
   checkPiHandoff,
@@ -560,6 +561,8 @@ export interface PiReviewJobOptions {
   deferOwnerGithubRateLimit?: boolean;
   /** Ledger cancellation check for a visibility-deferred due review. */
   isCancelRequested?: () => Promise<boolean>;
+  /** Due-lease ownership/generation/no-result recheck around visibility reads. */
+  isDueLeaseCurrent?: () => Promise<boolean>;
   /** Provider final retries keep today's visibility refusal (not deferred). */
   deferGithubVisibility?: boolean;
 }
@@ -1372,6 +1375,8 @@ export interface PiWorkerJobOptions {
   skipLatches?: import("./skip_latches.ts").SkipLatchStore;
   /** Ledger cancellation check for a visibility-deferred due follow-up. */
   isCancelRequested?: () => Promise<boolean>;
+  /** Due-lease ownership/generation/no-result recheck around visibility reads. */
+  isDueLeaseCurrent?: () => Promise<boolean>;
   /** Effective GitHub pickup label (`jumi` when unset). */
   pickupLabel?: string;
   /** Durable GitHub first-PR store + lease/generation/pickup binding (jumi#1395); production wires the ledger. */
@@ -1582,7 +1587,13 @@ export async function runPiWorkerJob(
       opts.owner,
       log,
       opts.config.configRequiredOwners,
-      opts.config
+      opts.config,
+      opts.forgeKind === "github" &&
+        opts.kind === "follow-up" &&
+        opts.prNumber !== undefined &&
+        (isVisibilityWaitMarker(opts.prevError) || isPiCreditWaitMarker(opts.prevError))
+        ? { deferGithubRateLimit: true }
+        : undefined
     );
     if (denied) {
       await upsertWorkerComment(

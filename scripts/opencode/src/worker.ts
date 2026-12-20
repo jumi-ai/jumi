@@ -62,6 +62,7 @@ import {
 } from "./repo_settings.ts";
 import {
   HEARTBEAT_MS,
+  hasPersistedResult,
   issueJobFromRecord,
   type ReviewJobStore,
   WORKER_JOB_KINDS,
@@ -96,6 +97,7 @@ import {
   settleWorkerProvenanceForResult,
 } from "./worker_provenance.ts";
 import { settleWorkerGithubRateLimit } from "./worker_rate_limit.ts";
+import { settleWorkerVisibilityCancel, settleWorkerVisibilityExhausted } from "./worker_visibility_settle.ts";
 import { gitAuthResolverFor } from "./workspace.ts";
 
 export { issueJobKey };
@@ -785,35 +787,9 @@ export async function processWorkerTick(
         nowMs: () => extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now(),
         role: "worker",
         logger,
-        onCancel: async () => {
-          const cancelled = await settleObservedCancel(row.owner, row.repo, row.issueNumber ?? 0, row.jobKey);
-          if (cancelled) await abandonWorkerProvenance(store, row.id, "job cancelled");
-          return cancelled;
-        },
+        onCancel: () => settleWorkerVisibilityCancel({ store, api, config, row, leasedBy, logger, abortAndKill }),
         onRecovery: () => rependWorkerProvenance(store, row.id),
-        onExhausted: async (reason) => {
-          try {
-            await store.saveResult(row.id, leasedBy, { kind: "error", error: reason, harnessMode: "pi" });
-            const published = await store.markPublished(row.id, leasedBy, { state: "skipped", reason });
-            if (published.cancelled) {
-              // A cancel that landed between the tick's cancel poll and this
-              // write settled the row cancelled atomically: it still owes the
-              // worker cancel cleanup and must not record a sit or completion.
-              await runWorkerCancelCleanup({ api, store, config, row, logger });
-              logger(`${row.jobKey} cancelled`);
-              await abandonWorkerProvenance(store, row.id, "job cancelled");
-              return true;
-            }
-            await rememberSitBestEffort(store.sits, row.owner, row.repo, row.issueNumber ?? 0, reason, logger);
-            recordJobCompleted(row.kind, "skipped");
-            logger(`visibility-exhausted ${row.jobKey}: ${reason}`);
-            await abandonWorkerProvenance(store, row.id, "github rate-limit exhausted without push");
-            return true;
-          } catch (exhaustErr) {
-            logger(`worker visibility exhaust failed ${row.jobKey}: ${errorMessage(exhaustErr)}`);
-            return false;
-          }
-        },
+        onExhausted: (reason) => settleWorkerVisibilityExhausted({ store, api, config, row, leasedBy, reason, logger }),
       },
       err
     );
@@ -995,14 +971,38 @@ export async function processWorkerTick(
     // settle is durably confirmed; an unsettled write runs no cleanup and
     // leaves the lease to ordinary recovery.
     abortAndKill();
+    let settled = false;
     try {
-      await store.markCancelled(rowId, leasedBy);
+      const ack = (await store.markCancelled(rowId, leasedBy)) as unknown;
+      if (ack === false) throw new Error("refused by ledger");
+      settled = true;
     } catch (err) {
       logger(`cancel settle failed ${jobKey}: ${errorMessage(err)}`);
-      return true;
+      try {
+        const fresh = await store.get(rowId);
+        if (fresh?.state === "cancelled") settled = true;
+        else {
+          if (fresh?.state === "leased" && fresh.leasedBy === leasedBy) {
+            try {
+              await store.expireLease(rowId, leasedBy, new Date());
+            } catch (expireErr) {
+              logger(`cancel settle expire failed ${jobKey}: ${errorMessage(expireErr)}`);
+            }
+          }
+          return true;
+        }
+      } catch (readErr) {
+        logger(`cancel settle reread failed ${jobKey}: ${errorMessage(readErr)}`);
+        return true;
+      }
     }
+    if (!settled) return true;
     if (!row) return true;
-    await runWorkerCancelCleanup({ api, store, config, row: { ...row, owner, repo, issueNumber }, logger });
+    try {
+      await runWorkerCancelCleanup({ api, store, config, row: { ...row, owner, repo, issueNumber }, logger });
+    } catch (cleanupErr) {
+      logger(`cancel cleanup failed ${jobKey}: ${errorMessage(cleanupErr)}`);
+    }
     logger(`${jobKey} cancelled`);
     return true;
   }
@@ -1274,8 +1274,20 @@ export async function processWorkerTick(
                 deployment: extras.piDeployment ?? pi.loadPiDeployment(),
                 prevError: row.error,
                 isCancelRequested: () => store.isCancelRequested(rowId),
+                isDueLeaseCurrent: async () => {
+                  const fresh = await store.get(rowId);
+                  return (
+                    fresh?.state === "leased" &&
+                    fresh.leasedBy === leasedBy &&
+                    payloadGenerationOf(fresh.payload) === payloadGenerationOf(row.payload) &&
+                    !hasPersistedResult(fresh)
+                  );
+                },
                 ...(repoPickup !== undefined ? { pickupLabel: repoPickup } : {}),
-                save: (persisted) => store.saveResult(rowId, leasedBy, persisted),
+                save: async (persisted) => {
+                  const ack = (await store.saveResult(rowId, leasedBy, persisted)) as unknown;
+                  if (ack === false) throw new Error("save refused by ledger");
+                },
                 abortSignal: abort.signal,
                 ...(extras.processShutdownSignal ? { processShutdownSignal: extras.processShutdownSignal } : {}),
                 provenance: store.provenance,
@@ -1684,8 +1696,10 @@ export async function processWorkerTick(
         role: "worker",
       });
       if (credit === "cancelled") {
-        await settleObservedCancel(row.owner, row.repo, row.issueNumber ?? 0, row.jobKey);
-        await rependWorkerProvenance(store, row.id);
+        await settleObservedCancel(row.owner, row.repo, row.issueNumber ?? 0, row.jobKey).catch((cancelErr) => {
+          logger(`worker cancel settle failed ${row.jobKey}: ${errorMessage(cancelErr)}`);
+        });
+        await abandonWorkerProvenance(store, row.id, "job cancelled");
         return "processed";
       }
       if (credit === "handled") {
