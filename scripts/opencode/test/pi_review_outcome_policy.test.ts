@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ServiceConfig } from "../src/config.ts";
+import { settleFollowUpHold } from "../src/hold_settlement.ts";
 import { type PiJobSeams, runPiReviewJob } from "../src/pi_jobs.ts";
 import type { PiProfileCatalog } from "../src/pi_profiles.ts";
 import { publishPiPersistedReview } from "../src/pi_recovery_publish.ts";
@@ -12,7 +13,11 @@ import { derivePublishedReviewOutcome } from "../src/review_effective.ts";
 import { MemoryReviewJobStore } from "../src/review_jobs.ts";
 import { effectivePolicyFromPublishPolicy, resolveReviewStatusHold } from "../src/review_publish_policy.ts";
 import { MemorySkipLatchStore, type SkipLatchStore } from "../src/skip_latches.ts";
-import { readSuggestionHold } from "../src/suggestion_hold.ts";
+import {
+  markSuggestionHoldConsumed,
+  readSuggestionHold,
+  suggestionHoldCompletedDescription,
+} from "../src/suggestion_hold.ts";
 import { makeReviewApi } from "./fakes/forge.ts";
 import { makeBranch, makeComment, makeConfig, makeFile, makeJob, makePR, makeUser } from "./fixtures.ts";
 import { withEnv } from "./harness/env.ts";
@@ -122,7 +127,9 @@ function policyForge(
     createCommitStatus: async (_owner, _repo, _sha, status) => {
       state.writes.statuses += 1;
       const check = {
-        id: state.statuses.length + 1,
+        // Monotonic past directly seeded statuses (ids 800+rowId), so
+        // `latestStatuses` settlement reads see this write as newest.
+        id: state.statuses.reduce((max, seeded) => Math.max(max, seeded.id ?? 0), 0) + 1,
         context: status.context,
         state: status.state,
         description: status.description,
@@ -276,11 +283,72 @@ function statusesOf(state: ForgeEffects): Array<{ state?: string; description?: 
   }));
 }
 
+/** Seed the attributable top-level verdict for `row` exactly as the publisher wrote it. */
+function seedAttributableVerdict(state: ForgeEffects, row: { id: number; prNumber: number }, markdown: string): void {
+  state.reviews.push({
+    id: 900 + row.id,
+    body:
+      `<!-- jumi-review:${OWNER}/${REPO}#${row.prNumber} -->\n` +
+      `<!-- jumi-review-row: ${row.id} -->\n### Jumi review\n\nReviewed commit: \`${HEAD}\`\n\n${RUNNER}\n\n${markdown}\n`,
+    user: { login: BOT },
+    state: "APPROVED",
+    commit_id: HEAD,
+  } as PullReview);
+}
+
+/** Seed a commit status carrying `rowId`'s target fragment. */
+function seedRowStatus(
+  state: ForgeEffects,
+  rowId: number | string,
+  statusState: string,
+  description: string,
+  context = "jumi/opencode-review"
+): void {
+  state.statuses.push({
+    id: 800 + Number(rowId),
+    context,
+    state: statusState,
+    description,
+    target_url: `https://gitea.example/${OWNER}/${REPO}/pulls/7#jumi-review-row-${rowId}`,
+  } as Check);
+}
+
+function jumiStatuses(state: ForgeEffects): Array<{ state?: string; description?: string }> {
+  return state.statuses
+    .filter((status) => status.context === "jumi/opencode-review")
+    .map((status) => ({ state: status.state ?? status.status, description: status.description }));
+}
+
+function heldSuggestionOutcome(): NonNullable<ReturnType<typeof derivePublishedReviewOutcome>> {
+  const parsedSettings = parseRepoSettingsText("automerge: true\n");
+  if (!parsedSettings.ok) throw new Error(`settings fixture invalid: ${parsedSettings.error}`);
+  const outcome = derivePublishedReviewOutcome({
+    markdown: ONE_SUGGESTION,
+    runner: RUNNER,
+    policy: {
+      blockingQuestionAuthors: [],
+      risksBlock: true,
+      maintainerQuestionsHoldEnabled: true,
+      suggestionCap: 5,
+    },
+    statusHold: {
+      settingsForHold: { state: "valid", ...parsedSettings.settings },
+      holdOptedIn: true,
+      automergeEnabled: true,
+      suggestionHoldLatch: "unconsumed",
+    },
+  });
+  if (!outcome) throw new Error("held suggestion outcome missing");
+  return outcome;
+}
+
 const QUESTION_ONLY = "src/demo.ts:1: ❓ q: why is this needed?\n<!-- jumi-check: success -->";
 const RISK_ONLY = "src/demo.ts:1: 🟡 risk: race in cache\n<!-- jumi-check: failure -->";
 const BUG_AND_RISK =
   "src/demo.ts:1: 🔴 bug: crash on empty input\nsrc/demo.ts:2: 🟡 risk: race in cache\n<!-- jumi-check: failure -->";
 const MAINTAINER_ONLY = "src/demo.ts:1: ❓ maintainer: please file the follow-up issue\n<!-- jumi-check: success -->";
+const SUGGESTION_AND_MAINTAINER =
+  "src/demo.ts:1: ❓ maintainer: please file the follow-up issue\nsrc/demo.ts:2: 💡 simpler: one\n<!-- jumi-check: success -->";
 const ONE_SUGGESTION = "src/demo.ts:1: 💡 simpler: one\n<!-- jumi-check: success -->";
 const FAILURE_NO_FINDINGS = "src/demo.ts:1: ❓ q: why is this needed?\n<!-- jumi-check: failure -->";
 const SUGGESTIONS = [
@@ -396,7 +464,7 @@ describe("Pi review policy recovery (jumi#1382)", () => {
     expect(hold.consumed).toBeUndefined();
   });
 
-  test("GitHub Pi one-shot saves no recovery outcome and publishes the live policy", async () => {
+  test("GitHub Pi one-shot saves the recovery outcome and publishes it (jumi#1384)", async () => {
     const { result, saved, state } = await runOneShotReview({
       severity: "question",
       title: "why?",
@@ -405,7 +473,9 @@ describe("Pi review policy recovery (jumi#1382)", () => {
     });
     expect(result.status).toBe("posted");
     expect(saved).toHaveLength(1);
-    expect(saved[0]?.recoveryOutcome).toBeUndefined();
+    expect(saved[0]?.recoveryOutcome?.state).toBe("failure");
+    expect(saved[0]?.recoveryOutcome?.postedState).toBe("failure");
+    expect(saved[0]?.recoveryOutcome?.statusDescription).toBe("1 open question");
     expect(statusesOf(state).at(-1)).toEqual({ state: "failure", description: "1 open question" });
   });
 
@@ -1088,6 +1158,694 @@ describe("Pi review policy recovery (jumi#1382)", () => {
       expect(again).toEqual({ status: "skipped", reason: "Incomplete review: no findings" });
       expect(state.writes.statuses).toBe(1);
       expect(state.reviews).toHaveLength(0);
+    }
+  });
+
+  // Interrupted hold publication (jumi#1384): a one-round suggestion hold
+  // or a maintainer hold must survive consumption-before-POST, a lost
+  // pending reply, and stop-before-settlement on both forges, reclaim
+  // after reclaim, with exactly one attributable pending effect and no
+  // early green.
+  test("saved suggestion hold consumed before its POST finishes once on both forges", async () => {
+    for (const forge of ["gitea", "github"] as const) {
+      const store = new MemoryReviewJobStore();
+      const row = await seedRow(store, ONE_SUGGESTION, { outcome: heldSuggestionOutcome() });
+      // Legacy interruption state: the first attempt consumed the latch
+      // but its pending POST never reached the forge.
+      await markSuggestionHoldConsumed(
+        store.skipLatches,
+        { owner: OWNER, repo: REPO, issueNumber: row.prNumber },
+        HEAD,
+        1
+      );
+      const state = effects();
+      seedAttributableVerdict(state, row, ONE_SUGGESTION);
+      const api = policyForge(state, { prNumber: row.prNumber, repoYaml: "automerge: true\n" });
+      const result = await publishPiPersistedReview(
+        api,
+        cfg({ forge, automergeEnabled: true }),
+        row,
+        () => undefined,
+        store
+      );
+      expect({ forge, result }).toEqual({ forge, result: { status: "posted" } });
+      expect(jumiStatuses(state)).toEqual([{ state: "pending", description: "1 suggestion waiting for follow-up" }]);
+      expect(state.writes).toEqual({ reviews: 0, comments: 0, statuses: 1 });
+      // Reclaim again: the committed hold is recognized, never greened.
+      const again = await publishPiPersistedReview(
+        api,
+        cfg({ forge, automergeEnabled: true }),
+        row,
+        () => undefined,
+        store
+      );
+      expect(again).toEqual({ status: "posted" });
+      expect(state.writes.statuses).toBe(1);
+      expect(jumiStatuses(state).some((status) => status.state === "success")).toBe(false);
+    }
+  });
+
+  test("only this row's attributable pending hold satisfies recovery on both forges", async () => {
+    for (const forge of ["gitea", "github"] as const) {
+      const cases: Array<{
+        name: string;
+        seed: (state: ForgeEffects, rowId: number) => void;
+        expectedStatusWrites: number;
+      }> = [
+        {
+          name: "committed pending hold (lost reply / before settlement)",
+          seed: (state, rowId) => seedRowStatus(state, rowId, "pending", "1 suggestion waiting for follow-up"),
+          expectedStatusWrites: 0,
+        },
+        {
+          name: "earlier row's pending hold",
+          seed: (state, rowId) => seedRowStatus(state, rowId + 999, "pending", "1 suggestion waiting for follow-up"),
+          expectedStatusWrites: 1,
+        },
+        {
+          name: "running placeholder",
+          seed: (state) =>
+            state.statuses.push({
+              id: 700,
+              context: "jumi/opencode-review",
+              state: "pending",
+              description: "Jumi review is running",
+              target_url: "https://gitea.example/kirmanak/demo/pulls/7",
+            } as Check),
+          expectedStatusWrites: 1,
+        },
+        {
+          name: "unrelated pending CI",
+          seed: (state) =>
+            state.statuses.push({ id: 701, context: "build", state: "pending", description: "ci running" } as Check),
+          expectedStatusWrites: 1,
+        },
+      ];
+      for (const testCase of cases) {
+        const store = new MemoryReviewJobStore();
+        const row = await seedRow(store, ONE_SUGGESTION, { outcome: heldSuggestionOutcome() });
+        // The latch starts unconsumed: a lost pending reply (or stop
+        // before settlement) reaches recovery before consumption, and
+        // recovery must consume it once the hold is known accepted.
+        const state = effects();
+        seedAttributableVerdict(state, row, ONE_SUGGESTION);
+        testCase.seed(state, row.id);
+        const api = policyForge(state, { prNumber: row.prNumber, repoYaml: "automerge: true\n" });
+        const result = await publishPiPersistedReview(
+          api,
+          cfg({ forge, automergeEnabled: true }),
+          row,
+          () => undefined,
+          store
+        );
+        expect({ forge, case: testCase.name, result }).toEqual({
+          forge,
+          case: testCase.name,
+          result: { status: "posted" },
+        });
+        expect(state.writes.statuses).toBe(testCase.expectedStatusWrites);
+        expect(
+          (await readSuggestionHold(store.skipLatches, { owner: OWNER, repo: REPO, issueNumber: row.prNumber }))
+            .consumed
+        ).toBe(true);
+        expect(jumiStatuses(state).at(-1)).toEqual({
+          state: "pending",
+          description: "1 suggestion waiting for follow-up",
+        });
+        expect(jumiStatuses(state).some((status) => status.state === "success")).toBe(false);
+        if (testCase.expectedStatusWrites === 1) {
+          // The one finished hold carries this row's fragment.
+          const posted = state.statuses.at(-1);
+          expect(posted?.target_url ?? "").toContain(`#jumi-review-row-${row.id}`);
+        }
+        // Reclaim twice: no further writes, still no green.
+        await publishPiPersistedReview(api, cfg({ forge, automergeEnabled: true }), row, () => undefined, store);
+        expect(state.writes.statuses).toBe(testCase.expectedStatusWrites);
+      }
+    }
+  });
+
+  test("no-saved-outcome row keeps its committed pending hold instead of publishing green", async () => {
+    // Suggestion hold: the latch was consumed by the first attempt, so a
+    // live re-derivation alone predicts plain success.
+    {
+      const store = new MemoryReviewJobStore();
+      const row = await seedRow(store, ONE_SUGGESTION);
+      await markSuggestionHoldConsumed(
+        store.skipLatches,
+        { owner: OWNER, repo: REPO, issueNumber: row.prNumber },
+        HEAD,
+        1
+      );
+      const state = effects();
+      seedAttributableVerdict(state, row, ONE_SUGGESTION);
+      seedRowStatus(state, row.id, "pending", "1 suggestion waiting for follow-up");
+      const api = policyForge(state, { prNumber: row.prNumber, repoYaml: "automerge: true\n" });
+      const result = await publishPiPersistedReview(api, cfg({ automergeEnabled: true }), row, () => undefined, store);
+      expect(result).toEqual({ status: "posted" });
+      expect(state.writes).toEqual({ reviews: 0, comments: 0, statuses: 0 });
+      expect(jumiStatuses(state)).toEqual([{ state: "pending", description: "1 suggestion waiting for follow-up" }]);
+      expect((await store.get(row.id))?.recoveryOutcome?.postedState).toBe("pending");
+      expect((await store.get(row.id))?.recoveryOutcome?.suggestionHoldPending).toBe(true);
+    }
+    // Maintainer hold: the opt-out flipped live after the pending hold
+    // committed; the outstanding hold still wins for this row.
+    {
+      const store = new MemoryReviewJobStore();
+      const row = await seedRow(store, MAINTAINER_ONLY);
+      const state = effects();
+      seedAttributableVerdict(state, row, MAINTAINER_ONLY);
+      seedRowStatus(state, row.id, "pending", "waiting on maintainer: 1 question");
+      const api = policyForge(state, {
+        prNumber: row.prNumber,
+        repoYaml: "maintainer_questions_hold_merge: false\n",
+      });
+      const result = await publishPiPersistedReview(api, cfg({ automergeEnabled: true }), row, () => undefined, store);
+      expect(result).toEqual({ status: "posted" });
+      expect(state.writes).toEqual({ reviews: 0, comments: 0, statuses: 0 });
+      expect(jumiStatuses(state)).toEqual([{ state: "pending", description: "waiting on maintainer: 1 question" }]);
+      expect((await store.get(row.id))?.recoveryOutcome?.postedState).toBe("pending");
+    }
+  });
+
+  test("no-saved-outcome row with both findings keeps the committed hold kind instead of guessing", async () => {
+    // Suggestion hold committed while the maintainer opt-out is live off:
+    // the publisher posted the suggestion pending (maintainer held off),
+    // so recovery must recognize that form — not throw on a maintainer
+    // guess — and restore it as the suggestion hold.
+    {
+      const store = new MemoryReviewJobStore();
+      const row = await seedRow(store, SUGGESTION_AND_MAINTAINER);
+      await markSuggestionHoldConsumed(
+        store.skipLatches,
+        { owner: OWNER, repo: REPO, issueNumber: row.prNumber },
+        HEAD,
+        1
+      );
+      const state = effects();
+      seedAttributableVerdict(state, row, SUGGESTION_AND_MAINTAINER);
+      seedRowStatus(state, row.id, "pending", "1 suggestion waiting for follow-up");
+      const api = policyForge(state, {
+        prNumber: row.prNumber,
+        repoYaml: "automerge: true\nmaintainer_questions_hold_merge: false\n",
+      });
+      const result = await publishPiPersistedReview(api, cfg({ automergeEnabled: true }), row, () => undefined, store);
+      expect(result).toEqual({ status: "posted" });
+      expect(state.writes).toEqual({ reviews: 0, comments: 0, statuses: 0 });
+      expect(jumiStatuses(state)).toEqual([{ state: "pending", description: "1 suggestion waiting for follow-up" }]);
+      const saved = (await store.get(row.id))?.recoveryOutcome;
+      expect(saved?.postedState).toBe("pending");
+      expect(saved?.postedDescription).toBe("1 suggestion waiting for follow-up");
+      expect(saved?.suggestionHoldPending).toBe(true);
+    }
+    // Maintainer hold committed, suggestion hold never engaged (latch
+    // still open), live opt-out flipped off: recovery restores the
+    // maintainer hold and must not spend the one-hold latch on a
+    // suggestion hold that was never posted.
+    {
+      const store = new MemoryReviewJobStore();
+      const row = await seedRow(store, SUGGESTION_AND_MAINTAINER);
+      const state = effects();
+      seedAttributableVerdict(state, row, SUGGESTION_AND_MAINTAINER);
+      seedRowStatus(state, row.id, "pending", "waiting on maintainer: 1 question");
+      const api = policyForge(state, {
+        prNumber: row.prNumber,
+        repoYaml: "maintainer_questions_hold_merge: false\n",
+      });
+      const result = await publishPiPersistedReview(api, cfg({ automergeEnabled: true }), row, () => undefined, store);
+      expect(result).toEqual({ status: "posted" });
+      expect(state.writes).toEqual({ reviews: 0, comments: 0, statuses: 0 });
+      expect(jumiStatuses(state)).toEqual([{ state: "pending", description: "waiting on maintainer: 1 question" }]);
+      const saved = (await store.get(row.id))?.recoveryOutcome;
+      expect(saved?.postedState).toBe("pending");
+      expect(saved?.postedDescription).toBe("waiting on maintainer: 1 question");
+      expect(saved?.suggestionHoldPending).toBeUndefined();
+      expect(
+        (await readSuggestionHold(store.skipLatches, { owner: OWNER, repo: REPO, issueNumber: row.prNumber })).consumed
+      ).toBeUndefined();
+    }
+  });
+
+  test("no-saved-outcome pending derivation keeps the committed hold kind under opt-out, latch, and cap drift", async () => {
+    // Suggestion hold committed while the maintainer opt-out was off and
+    // the latch was spent by the first attempt; the reclaim enables the
+    // maintainer hold, so the live derivation now yields maintainer
+    // `pending`. The committed suggestion hold wins instead of throwing
+    // a description mismatch.
+    {
+      const store = new MemoryReviewJobStore();
+      const row = await seedRow(store, SUGGESTION_AND_MAINTAINER);
+      await markSuggestionHoldConsumed(
+        store.skipLatches,
+        { owner: OWNER, repo: REPO, issueNumber: row.prNumber },
+        HEAD,
+        1
+      );
+      const state = effects();
+      seedAttributableVerdict(state, row, SUGGESTION_AND_MAINTAINER);
+      seedRowStatus(state, row.id, "pending", "1 suggestion waiting for follow-up");
+      const api = policyForge(state, { prNumber: row.prNumber, repoYaml: "automerge: true\n" });
+      const result = await publishPiPersistedReview(api, cfg({ automergeEnabled: true }), row, () => undefined, store);
+      expect(result).toEqual({ status: "posted" });
+      expect(state.writes).toEqual({ reviews: 0, comments: 0, statuses: 0 });
+      expect(jumiStatuses(state)).toEqual([{ state: "pending", description: "1 suggestion waiting for follow-up" }]);
+      const saved = (await store.get(row.id))?.recoveryOutcome;
+      expect(saved?.postedState).toBe("pending");
+      expect(saved?.postedDescription).toBe("1 suggestion waiting for follow-up");
+      expect(saved?.suggestionHoldPending).toBe(true);
+    }
+    // Reverse drift: maintainer hold committed while the suggestion hold
+    // was not engaged (latch still open); the reclaim disables the
+    // maintainer hold and enables the suggestion hold, so the live
+    // derivation yields suggestion `pending`. The committed maintainer
+    // hold wins and the suggestion latch is not spent.
+    {
+      const store = new MemoryReviewJobStore();
+      const row = await seedRow(store, SUGGESTION_AND_MAINTAINER);
+      const state = effects();
+      seedAttributableVerdict(state, row, SUGGESTION_AND_MAINTAINER);
+      seedRowStatus(state, row.id, "pending", "waiting on maintainer: 1 question");
+      const api = policyForge(state, {
+        prNumber: row.prNumber,
+        repoYaml: "automerge: true\nmaintainer_questions_hold_merge: false\n",
+      });
+      const result = await publishPiPersistedReview(api, cfg({ automergeEnabled: true }), row, () => undefined, store);
+      expect(result).toEqual({ status: "posted" });
+      expect(state.writes).toEqual({ reviews: 0, comments: 0, statuses: 0 });
+      expect(jumiStatuses(state)).toEqual([{ state: "pending", description: "waiting on maintainer: 1 question" }]);
+      const saved = (await store.get(row.id))?.recoveryOutcome;
+      expect(saved?.postedState).toBe("pending");
+      expect(saved?.postedDescription).toBe("waiting on maintainer: 1 question");
+      expect(saved?.suggestionHoldPending).toBeUndefined();
+      expect(
+        (await readSuggestionHold(store.skipLatches, { owner: OWNER, repo: REPO, issueNumber: row.prNumber })).consumed
+      ).toBeUndefined();
+    }
+    // Same-description drift: maintainer hold committed while the
+    // suggestion hold was not engaged; the reclaim enables the suggestion
+    // hold with the maintainer hold still on, so the live derivation
+    // posts the same maintainer description but guesses
+    // `suggestionHoldPending`. The matched maintainer kind clears the
+    // guess and must not spend the latch.
+    {
+      const store = new MemoryReviewJobStore();
+      const row = await seedRow(store, SUGGESTION_AND_MAINTAINER);
+      const state = effects();
+      seedAttributableVerdict(state, row, SUGGESTION_AND_MAINTAINER);
+      seedRowStatus(state, row.id, "pending", "waiting on maintainer: 1 question");
+      const api = policyForge(state, { prNumber: row.prNumber, repoYaml: "automerge: true\n" });
+      const result = await publishPiPersistedReview(api, cfg({ automergeEnabled: true }), row, () => undefined, store);
+      expect(result).toEqual({ status: "posted" });
+      expect(state.writes).toEqual({ reviews: 0, comments: 0, statuses: 0 });
+      const saved = (await store.get(row.id))?.recoveryOutcome;
+      expect(saved?.postedDescription).toBe("waiting on maintainer: 1 question");
+      expect(saved?.suggestionHoldPending).toBeUndefined();
+      expect(
+        (await readSuggestionHold(store.skipLatches, { owner: OWNER, repo: REPO, issueNumber: row.prNumber })).consumed
+      ).toBeUndefined();
+    }
+    // Cap drift: three suggestions committed the hold at the first
+    // attempt's cap; the reclaim lowers the cap to one, so the live
+    // derivation counts one. The row's own committed count still
+    // matches and is pinned as the posted description.
+    {
+      const store = new MemoryReviewJobStore();
+      const row = await seedRow(store, SUGGESTIONS);
+      const state = effects();
+      seedAttributableVerdict(state, row, SUGGESTIONS);
+      seedRowStatus(state, row.id, "pending", "3 suggestions waiting for follow-up");
+      const api = policyForge(state, {
+        prNumber: row.prNumber,
+        repoYaml: "automerge: true\nmax_suggestions: 1\n",
+      });
+      const result = await publishPiPersistedReview(api, cfg({ automergeEnabled: true }), row, () => undefined, store);
+      expect(result).toEqual({ status: "posted" });
+      expect(state.writes).toEqual({ reviews: 0, comments: 0, statuses: 0 });
+      const saved = (await store.get(row.id))?.recoveryOutcome;
+      expect(saved?.postedState).toBe("pending");
+      expect(saved?.postedDescription).toBe("3 suggestions waiting for follow-up");
+      expect(saved?.suggestionHoldPending).toBe(true);
+      // The latch spends the committed count (3), not the drifted live
+      // count (1), so the release description matches the posted hold.
+      expect(saved?.suggestionPosted).toBe(3);
+      const hold = await readSuggestionHold(store.skipLatches, {
+        owner: OWNER,
+        repo: REPO,
+        issueNumber: row.prNumber,
+      });
+      expect(hold).toEqual({ consumed: true, headSha: HEAD, count: 3 });
+      await publishPiPersistedReview(api, cfg({ automergeEnabled: true }), row, () => undefined, store);
+      expect(state.writes.statuses).toBe(0);
+    }
+    // Fresh `pending` with nothing committed finishes the missing hold
+    // once, then replays with no further write.
+    {
+      const store = new MemoryReviewJobStore();
+      const row = await seedRow(store, SUGGESTION_AND_MAINTAINER);
+      const state = effects();
+      seedAttributableVerdict(state, row, SUGGESTION_AND_MAINTAINER);
+      const api = policyForge(state, {
+        prNumber: row.prNumber,
+        repoYaml: "automerge: true\nmaintainer_questions_hold_merge: false\n",
+      });
+      const result = await publishPiPersistedReview(api, cfg({ automergeEnabled: true }), row, () => undefined, store);
+      expect(result).toEqual({ status: "posted" });
+      expect(state.writes.statuses).toBe(1);
+      expect(jumiStatuses(state)).toEqual([{ state: "pending", description: "1 suggestion waiting for follow-up" }]);
+      expect(
+        (await readSuggestionHold(store.skipLatches, { owner: OWNER, repo: REPO, issueNumber: row.prNumber })).consumed
+      ).toBe(true);
+      await publishPiPersistedReview(api, cfg({ automergeEnabled: true }), row, () => undefined, store);
+      expect(state.writes.statuses).toBe(1);
+    }
+  });
+
+  test("both-effects recovery does not settle posted when the recovered hold latch write fails", async () => {
+    const store = new MemoryReviewJobStore();
+    const row = await seedRow(store, ONE_SUGGESTION, { outcome: heldSuggestionOutcome() });
+    const state = effects();
+    seedAttributableVerdict(state, row, ONE_SUGGESTION);
+    seedRowStatus(state, row.id, "pending", "1 suggestion waiting for follow-up");
+    const inner = store.skipLatches;
+    const originalPut = inner.put.bind(inner);
+    let failPut = true;
+    inner.put = async (key, patch, fence) => {
+      const followup = patch.followup as { suggestionHold?: unknown } | undefined;
+      if (failPut && followup?.suggestionHold !== undefined) throw new Error("latch write lost");
+      await originalPut(key, patch, fence);
+    };
+    const api = policyForge(state, { prNumber: row.prNumber, repoYaml: "automerge: true\n" });
+    await expect(
+      publishPiPersistedReview(api, cfg({ automergeEnabled: true }), row, () => undefined, store)
+    ).rejects.toThrow(/suggestion hold consumption failed/);
+    expect(state.writes).toEqual({ reviews: 0, comments: 0, statuses: 0 });
+    expect(
+      (await readSuggestionHold(inner, { owner: OWNER, repo: REPO, issueNumber: row.prNumber })).consumed
+    ).toBeUndefined();
+    // The bounded retry with the latch writable again consumes the hold
+    // once and reports posted without any further forge writes.
+    failPut = false;
+    const retry = await publishPiPersistedReview(api, cfg({ automergeEnabled: true }), row, () => undefined, store);
+    expect(retry).toEqual({ status: "posted" });
+    expect(state.writes).toEqual({ reviews: 0, comments: 0, statuses: 0 });
+    expect((await readSuggestionHold(inner, { owner: OWNER, repo: REPO, issueNumber: row.prNumber })).consumed).toBe(
+      true
+    );
+  });
+
+  test("saved maintainer hold finishes once when missing and never overwrites when present", async () => {
+    for (const forge of ["gitea", "github"] as const) {
+      for (const statusPresent of [false, true]) {
+        const store = new MemoryReviewJobStore();
+        const outcome = derivePublishedReviewOutcome({
+          markdown: MAINTAINER_ONLY,
+          runner: RUNNER,
+          policy: {
+            blockingQuestionAuthors: [],
+            risksBlock: true,
+            maintainerQuestionsHoldEnabled: true,
+            suggestionCap: 5,
+          },
+        });
+        expect(outcome?.postedState).toBe("pending");
+        const row = await seedRow(store, MAINTAINER_ONLY, { outcome: outcome ?? undefined });
+        const state = effects();
+        seedAttributableVerdict(state, row, MAINTAINER_ONLY);
+        if (statusPresent) seedRowStatus(state, row.id, "pending", "waiting on maintainer: 1 question");
+        const api = policyForge(state, { prNumber: row.prNumber });
+        const result = await publishPiPersistedReview(
+          api,
+          cfg({ forge, automergeEnabled: true }),
+          row,
+          () => undefined,
+          store
+        );
+        expect({ forge, statusPresent, result }).toEqual({ forge, statusPresent, result: { status: "posted" } });
+        expect(state.writes.statuses).toBe(statusPresent ? 0 : 1);
+        expect(jumiStatuses(state).at(-1)).toEqual({
+          state: "pending",
+          description: "waiting on maintainer: 1 question",
+        });
+        await publishPiPersistedReview(api, cfg({ forge, automergeEnabled: true }), row, () => undefined, store);
+        expect(state.writes.statuses).toBe(statusPresent ? 0 : 1);
+        expect(jumiStatuses(state).some((status) => status.state === "success")).toBe(false);
+      }
+    }
+  });
+
+  test("replay after release does not rearm the hold, and a new review on the same SHA posts plain success", async () => {
+    const store = new MemoryReviewJobStore();
+    const row = await seedRow(store, ONE_SUGGESTION, { outcome: heldSuggestionOutcome() });
+    const state = effects();
+    const api = policyForge(state, { prNumber: row.prNumber, repoYaml: "automerge: true\n" });
+    await publishPiPersistedReview(api, cfg({ automergeEnabled: true }), row, () => undefined, store);
+    expect(jumiStatuses(state)).toEqual([{ state: "pending", description: "1 suggestion waiting for follow-up" }]);
+    expect(
+      (await readSuggestionHold(store.skipLatches, { owner: OWNER, repo: REPO, issueNumber: row.prNumber })).consumed
+    ).toBe(true);
+    await store.markPublished(row.id, "worker-1", { state: "succeeded" });
+    // The authorized release through the normal follow-up settlement
+    // path: a completed follow-up posts exactly one success.
+    await settleFollowUpHold({
+      api,
+      owner: OWNER,
+      repo: REPO,
+      prNumber: row.prNumber,
+      latches: store.skipLatches,
+      latchKey: { owner: OWNER, repo: REPO, issueNumber: row.prNumber },
+      intent: { kind: "completed" },
+      trigger: { event: "workflow_job", sender: "jumi" },
+      botUsername: BOT,
+      defaultBranch: "main",
+      log: () => undefined,
+    });
+    expect(jumiStatuses(state).filter((status) => status.state === "success")).toEqual([
+      { state: "success", description: suggestionHoldCompletedDescription(1) },
+    ]);
+    const writesAfterRelease = { ...state.writes };
+    const settled = await store.get(row.id);
+    const replay = await publishPiPersistedReview(
+      api,
+      cfg({ automergeEnabled: true }),
+      settled ?? row,
+      () => undefined,
+      store
+    );
+    expect(replay).toEqual({ status: "posted" });
+    expect(state.writes).toEqual(writesAfterRelease);
+    expect(jumiStatuses(state).at(-1)).toEqual({
+      state: "success",
+      description: "1 suggestion (follow-up completed)",
+    });
+    // A new review on the same SHA (new row, latch already consumed)
+    // derives plain success; the released hold is not rearmed for it.
+    const consumedOutcome = derivePublishedReviewOutcome({
+      markdown: ONE_SUGGESTION,
+      runner: RUNNER,
+      policy: {
+        blockingQuestionAuthors: [],
+        risksBlock: true,
+        maintainerQuestionsHoldEnabled: true,
+        suggestionCap: 5,
+      },
+      statusHold: {
+        settingsForHold: validSettings("automerge: true\n"),
+        holdOptedIn: true,
+        automergeEnabled: true,
+        suggestionHoldLatch: "consumed",
+      },
+    });
+    expect(consumedOutcome?.postedState).toBe("success");
+    const row2 = await seedRow(store, ONE_SUGGESTION, { outcome: consumedOutcome ?? undefined });
+    const api2 = policyForge(state, { prNumber: row2.prNumber, repoYaml: "automerge: true\n" });
+    await publishPiPersistedReview(api2, cfg({ automergeEnabled: true }), row2, () => undefined, store);
+    expect(jumiStatuses(state).at(-1)).toEqual({ state: "success", description: "1 suggestion" });
+    expect(
+      state.statuses.filter(
+        (status) => status.state === "pending" && (status.target_url ?? "").includes(`#jumi-review-row-${row2.id}`)
+      )
+    ).toHaveLength(0);
+  });
+
+  test("cap lowered to zero still consumes the committed suggestion count on recovery", async () => {
+    // Both effects committed but the latch write was lost with the POST
+    // reply, and a settings edit lowered `max_suggestions` to 0 before
+    // reclaim: the fresh derivation counts zero suggestions, yet the
+    // committed pending hold for this row is the evidence. Recovery
+    // must spend the latch with the committed count (3), not return
+    // silently with the latch open.
+    {
+      const store = new MemoryReviewJobStore();
+      const row = await seedRow(store, SUGGESTIONS);
+      const state = effects();
+      seedAttributableVerdict(state, row, SUGGESTIONS);
+      seedRowStatus(state, row.id, "pending", "3 suggestions waiting for follow-up");
+      const api = policyForge(state, {
+        prNumber: row.prNumber,
+        repoYaml: "automerge: true\nmax_suggestions: 0\n",
+      });
+      const result = await publishPiPersistedReview(api, cfg({ automergeEnabled: true }), row, () => undefined, store);
+      expect(result).toEqual({ status: "posted" });
+      expect(state.writes).toEqual({ reviews: 0, comments: 0, statuses: 0 });
+      const saved = (await store.get(row.id))?.recoveryOutcome;
+      expect(saved?.postedDescription).toBe("3 suggestions waiting for follow-up");
+      expect(saved?.suggestionPosted).toBe(3);
+      expect(
+        await readSuggestionHold(store.skipLatches, { owner: OWNER, repo: REPO, issueNumber: row.prNumber })
+      ).toEqual({ consumed: true, headSha: HEAD, count: 3 });
+    }
+    // Same drift with the verdict missing: the publisher finishes only
+    // the verdict and consumes the latch in the skip-status branch,
+    // again with the committed count rather than the live zero.
+    {
+      const store = new MemoryReviewJobStore();
+      const row = await seedRow(store, SUGGESTIONS);
+      const state = effects();
+      seedRowStatus(state, row.id, "pending", "3 suggestions waiting for follow-up");
+      const api = policyForge(state, {
+        prNumber: row.prNumber,
+        repoYaml: "automerge: true\nmax_suggestions: 0\n",
+      });
+      const result = await publishPiPersistedReview(api, cfg({ automergeEnabled: true }), row, () => undefined, store);
+      expect(result).toEqual({ status: "posted" });
+      expect(state.writes.statuses).toBe(0);
+      expect(state.writes.reviews).toBe(1);
+      expect((await store.get(row.id))?.recoveryOutcome?.suggestionPosted).toBe(3);
+      expect(
+        await readSuggestionHold(store.skipLatches, { owner: OWNER, repo: REPO, issueNumber: row.prNumber })
+      ).toEqual({ consumed: true, headSha: HEAD, count: 3 });
+    }
+  });
+
+  test("recovered holds release exactly once through the normal settlement paths", async () => {
+    // Suggestion hold recovered under a drifted cap (committed 3, live
+    // cap 1): the completed follow-up settlement releases with the
+    // committed count, a second settlement posts nothing, and replaying
+    // recovery afterwards does not rearm the pending hold.
+    {
+      const store = new MemoryReviewJobStore();
+      const row = await seedRow(store, SUGGESTIONS);
+      const state = effects();
+      seedAttributableVerdict(state, row, SUGGESTIONS);
+      seedRowStatus(state, row.id, "pending", "3 suggestions waiting for follow-up");
+      const api = policyForge(state, {
+        prNumber: row.prNumber,
+        repoYaml: "automerge: true\nmax_suggestions: 1\n",
+      });
+      await publishPiPersistedReview(api, cfg({ automergeEnabled: true }), row, () => undefined, store);
+      expect(
+        await readSuggestionHold(store.skipLatches, { owner: OWNER, repo: REPO, issueNumber: row.prNumber })
+      ).toEqual({ consumed: true, headSha: HEAD, count: 3 });
+      const settle = () =>
+        settleFollowUpHold({
+          api,
+          owner: OWNER,
+          repo: REPO,
+          prNumber: row.prNumber,
+          latches: store.skipLatches,
+          latchKey: { owner: OWNER, repo: REPO, issueNumber: row.prNumber },
+          intent: { kind: "completed" },
+          trigger: { event: "workflow_job", sender: "jumi" },
+          botUsername: BOT,
+          defaultBranch: "main",
+          log: () => undefined,
+        });
+      await settle();
+      expect(jumiStatuses(state).filter((status) => status.state === "success")).toEqual([
+        { state: "success", description: "3 suggestions (follow-up completed)" },
+      ]);
+      const writesAfterRelease = { ...state.writes };
+      await settle();
+      expect(state.writes).toEqual(writesAfterRelease);
+      await publishPiPersistedReview(api, cfg({ automergeEnabled: true }), row, () => undefined, store);
+      expect(state.writes).toEqual(writesAfterRelease);
+      expect(jumiStatuses(state).filter((status) => status.state === "pending")).toHaveLength(1);
+    }
+    // Maintainer hold recovered with the latch still open: a wake with
+    // no authorized reply keeps the hold; a trusted maintainer reply
+    // through `settleFollowUpHold` releases it exactly once.
+    {
+      const store = new MemoryReviewJobStore();
+      const row = await seedRow(store, MAINTAINER_ONLY);
+      const state = effects();
+      seedAttributableVerdict(state, row, MAINTAINER_ONLY);
+      seedRowStatus(state, row.id, "pending", "waiting on maintainer: 1 question");
+      const api = policyForge(state, { prNumber: row.prNumber, repoYaml: "automerge: true\n" });
+      await publishPiPersistedReview(api, cfg({ automergeEnabled: true }), row, () => undefined, store);
+      expect(state.writes).toEqual({ reviews: 0, comments: 0, statuses: 0 });
+      expect(
+        (await readSuggestionHold(store.skipLatches, { owner: OWNER, repo: REPO, issueNumber: row.prNumber })).consumed
+      ).toBeUndefined();
+      const settle = (trigger: { event: string; commentId?: number; sender: string }) =>
+        settleFollowUpHold({
+          api,
+          owner: OWNER,
+          repo: REPO,
+          prNumber: row.prNumber,
+          latches: store.skipLatches,
+          latchKey: { owner: OWNER, repo: REPO, issueNumber: row.prNumber },
+          intent: { kind: "completed" },
+          trigger,
+          botUsername: BOT,
+          defaultBranch: "main",
+          deploymentTrusted: ["alice"],
+          log: () => undefined,
+        });
+      await settle({ event: "workflow_job", sender: "jumi" });
+      expect(jumiStatuses(state).some((status) => status.state === "success")).toBe(false);
+      state.comments.push(makeComment({ id: 7777, body: "answered, thanks", user: makeUser({ login: "alice" }) }));
+      await settle({ event: "issue_comment", commentId: 7777, sender: "alice" });
+      expect(jumiStatuses(state).filter((status) => status.state === "success")).toEqual([
+        { state: "success", description: "No blocking issues" },
+      ]);
+      const writesAfterRelease = { ...state.writes };
+      await settle({ event: "issue_comment", commentId: 7777, sender: "alice" });
+      expect(state.writes).toEqual(writesAfterRelease);
+      await publishPiPersistedReview(api, cfg({ automergeEnabled: true }), row, () => undefined, store);
+      expect(state.writes).toEqual(writesAfterRelease);
+    }
+  });
+
+  test("moved head and cancellation withhold hold writes", async () => {
+    // Moved head: even with both effects committed for the old head, a
+    // stale publisher writes nothing.
+    {
+      const store = new MemoryReviewJobStore();
+      const row = await seedRow(store, ONE_SUGGESTION, { outcome: heldSuggestionOutcome() });
+      const state = effects();
+      seedAttributableVerdict(state, row, ONE_SUGGESTION);
+      seedRowStatus(state, row.id, "pending", "1 suggestion waiting for follow-up");
+      const api = policyForge(state, {
+        prNumber: row.prNumber,
+        repoYaml: "automerge: true\n",
+        getPR: async () =>
+          makePR({
+            number: row.prNumber,
+            head: makeBranch({ sha: "fedcba9876543210fedcba9876543210fedcba98" }),
+            user: makeUser({ login: "alice" }),
+            state: "open",
+            merged: false,
+          }),
+      });
+      await expect(
+        publishPiPersistedReview(api, cfg({ automergeEnabled: true }), row, () => undefined, store)
+      ).rejects.toThrow(/head moved/);
+      expect(state.writes).toEqual({ reviews: 0, comments: 0, statuses: 0 });
+      expect(jumiStatuses(state)).toHaveLength(1);
+    }
+    // Cancellation lands before reclaim: no verdict or status write.
+    {
+      const store = new MemoryReviewJobStore();
+      const row = await seedRow(store, ONE_SUGGESTION, { outcome: heldSuggestionOutcome() });
+      const stored = store.rows.find((candidate) => candidate.id === row.id);
+      if (!stored) throw new Error("row missing");
+      stored.cancelRequested = true;
+      const state = effects();
+      const api = policyForge(state, { prNumber: row.prNumber, repoYaml: "automerge: true\n" });
+      await expect(
+        publishPiPersistedReview(api, cfg({ automergeEnabled: true }), row, () => undefined, store)
+      ).rejects.toThrow(/cancel/);
+      expect(state.writes).toEqual({ reviews: 0, comments: 0, statuses: 0 });
     }
   });
 });
