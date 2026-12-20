@@ -230,6 +230,16 @@ jobs:
           docker run --rm "${IMAGE}@${{ steps.build.outputs.digest }}" \
             sh -c 'cd /app/scripts/opencode && timeout 600 bun src/webfetch_probe.ts'
 
+      - name: Verify the agent spawn boundary against the opencode binary
+        if: ${{ env.VERSION != '' }}
+        # OpenCode v2.6.0 raises the default subagent depth and enables session
+        # create/prompt tools; only the installed binary proves the shipped
+        # configs enforce the review deny and the implement depth pin.
+        run: |
+          set -euo pipefail
+          docker run --rm "${IMAGE}@${{ steps.build.outputs.digest }}" \
+            sh -c 'cd /app/scripts/opencode && timeout 600 bun src/agent_spawn_probe.ts'
+
       - name: Verify quota reads against the opencode binary
         if: ${{ env.VERSION != '' }}
         # The quota reads swallow SQLite errors, so an opencode bump that changes

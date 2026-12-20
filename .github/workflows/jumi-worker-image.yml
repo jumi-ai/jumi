@@ -280,6 +280,11 @@ jobs:
           # jumi-worker tool and drive a set_pr_body call into the parent store.
           docker run --rm "${TEST_TAG}" \
             sh -c 'cd /app/scripts/opencode && timeout 600 bun src/opencode_worker_probe.ts'
+          # OpenCode v2.6.0 raises the default subagent depth and enables session
+          # create/prompt tools; the installed binary must keep the review deny
+          # and the implement depth pin in the shipped configs.
+          docker run --rm "${TEST_TAG}" \
+            sh -c 'cd /app/scripts/opencode && timeout 600 bun src/agent_spawn_probe.ts'
 
           docker run --rm "${TEST_TAG}" agy --version
           # `--version` only proves the binary is there. The worker is the

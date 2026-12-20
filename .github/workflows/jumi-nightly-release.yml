@@ -2,9 +2,11 @@ name: Jumi nightly release
 
 # Once a night, on main HEAD only, gated on real-model Pi evals run inside
 # the tested candidate images. Push workflows never tag or promote; this is
-# the only workflow that moves `:vX.Y.Z` / `:latest` or creates releases.
-# The gate starts blocking from its first night: run via workflow_dispatch
-# before relying on it.
+# the only workflow that moves `:vX.Y.Z` / `:latest`, creates Git tags or
+# Releases, and holds `contents: write`. Its `workflow_dispatch` is also the
+# only manual release path (plain dispatch runs the same gate and evals;
+# there is no separate release workflow). The gate starts blocking from its
+# first night: run via workflow_dispatch before relying on it.
 #
 # Manual override: `workflow_dispatch` with `skip_evals: true` skips the Pi
 # evals and releases HEAD's probed candidates like a passing night. The skip
@@ -38,8 +40,10 @@ on:
         default: ""
         type: string
 
+# One fixed release lock across every ref: two dispatches from different
+# refs must never write release state at the same time.
 concurrency:
-  group: jumi-release-${{ github.ref }}
+  group: jumi-release
   cancel-in-progress: false
 
 permissions:
