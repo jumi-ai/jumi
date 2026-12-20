@@ -14,6 +14,7 @@ interface OpenCodeReviewConfig {
   model?: unknown;
   small_model?: unknown;
   plugins?: unknown;
+  automations?: unknown;
   experimental?: { hook?: unknown };
   providers?: {
     xai?: {
@@ -67,8 +68,29 @@ describe("opencode review config", () => {
     expect(defaultFor("websearch")).toBe("allow");
     expect(defaultFor("edit")).toBe("allow");
     expect(defaultFor("subagent")).toBe("deny");
+    expect(defaultFor("opencode_session_create")).toBe("deny");
+    expect(defaultFor("opencode_session_prompt")).toBe("deny");
     expect(defaultFor("todowrite")).toBe("deny");
     expect(defaultFor("question")).toBe("deny");
+  });
+
+  test("turns automations off and denies every automation tool", () => {
+    // OpenCode 2.6.0 automations run shell, Code Mode, or prompt actions
+    // unattended; a prompt-injected reviewer must not be able to schedule one
+    // outside the shell sandbox or the session depth boundary.
+    expect(config.automations).toBe(false);
+    for (const action of [
+      "automation_create",
+      "automation_list",
+      "automation_get",
+      "automation_pause",
+      "automation_resume",
+      "automation_run",
+      "automation_update",
+      "automation_delete",
+    ]) {
+      expect(defaultFor(action)).toBe("deny");
+    }
   });
 
   test("allows every skill the reviewer can discover: image, fleet, and checkout", () => {
@@ -186,6 +208,34 @@ describe("reviewer image permissions", () => {
     }
     // src/ is what carries the probe (and the map it imports) into the image.
     expect(dockerfile).toContain("COPY scripts/opencode/src ./src");
+  });
+
+  test("runs the agent spawn boundary probe on the binary in every image verification path", () => {
+    // OpenCode v2.6.0 raises the default subagent depth, enables session
+    // create/prompt, and ships automations and Psychoscript plugins; only the
+    // installed binary proves the shipped configs keep the reviewer boundary
+    // and pin the worker nesting depth.
+    expect(existsSync(join(repoRoot, "scripts/opencode/src/agent_spawn_probe.ts"))).toBe(true);
+    const probe = readFileSync(join(repoRoot, "scripts/opencode/src/agent_spawn_probe.ts"), "utf8");
+    expect(probe).toContain("automation_create");
+    expect(probe).toContain("tools.automation.create");
+    expect(probe).toContain("plugin.toml");
+    expect(probe).toContain("seedPsychoscriptPlugin");
+    // The review deny needs a positive control: the identical fixture must load
+    // in the implement run, or its absence in review proves nothing about the switch.
+    expect(probe.split("await seedPsychoscriptPlugin(workdir").length - 1).toBe(2);
+    expect(probe).toContain("implement: Psychoscript plugin fixture loads");
+    for (const path of [
+      ".gitea/scripts/build-reviewer-image.sh",
+      ".gitea/scripts/build-worker-image.sh",
+      ".github/workflows/jumi-reviewer-image.yml",
+      ".github/workflows/jumi-worker-image.yml",
+      ".github/workflows/opencode-checks.yml",
+    ]) {
+      expect(readFileSync(join(repoRoot, path), "utf8")).toContain("bun src/agent_spawn_probe.ts");
+    }
+    const checks = readFileSync(join(repoRoot, ".github/workflows/opencode-checks.yml"), "utf8");
+    expect(checks.split("bun src/agent_spawn_probe.ts").length - 1).toBe(2);
   });
 
   test("runs the quota probe on the binary in every image verification path", () => {

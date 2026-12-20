@@ -42,6 +42,7 @@ import {
   isPiShutdownInterrupted,
   releasePiShutdownLease,
 } from "./pi_shutdown_contract.ts";
+import { handlePiVisibilityTickError } from "./pi_visibility_tick.ts";
 import { conflictJobIfUnmergeable, pushedPrNumber } from "./pickup.ts";
 import { parseSkipWhy } from "./pr_decision.ts";
 import { ReviewQueue } from "./queue.ts";
@@ -771,6 +772,51 @@ export async function processWorkerTick(
         ? effectiveFollowupMs
         : effectiveImplementMs;
   const effectiveLease = effectiveLeaseMs(config.leaseMs, effectiveTimeoutForLease);
+  // One visibility tick handler shared by the preflight owner-list lookup
+  // and the dispatch catch below, so a visibility-deferred row keeps its
+  // wait marker and budgets when the owner read is rate-limited before
+  // dispatch instead of restarting an ordinary rate-limit wait.
+  const handleWorkerVisibilityTickError = (err: unknown): Promise<boolean> =>
+    handlePiVisibilityTickError(
+      {
+        store,
+        row,
+        leasedBy,
+        nowMs: () => extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now(),
+        role: "worker",
+        logger,
+        onCancel: async () => {
+          const cancelled = await settleObservedCancel(row.owner, row.repo, row.issueNumber ?? 0, row.jobKey);
+          if (cancelled) await abandonWorkerProvenance(store, row.id, "job cancelled");
+          return cancelled;
+        },
+        onRecovery: () => rependWorkerProvenance(store, row.id),
+        onExhausted: async (reason) => {
+          try {
+            await store.saveResult(row.id, leasedBy, { kind: "error", error: reason, harnessMode: "pi" });
+            const published = await store.markPublished(row.id, leasedBy, { state: "skipped", reason });
+            if (published.cancelled) {
+              // A cancel that landed between the tick's cancel poll and this
+              // write settled the row cancelled atomically: it still owes the
+              // worker cancel cleanup and must not record a sit or completion.
+              await runWorkerCancelCleanup({ api, store, config, row, logger });
+              logger(`${row.jobKey} cancelled`);
+              await abandonWorkerProvenance(store, row.id, "job cancelled");
+              return true;
+            }
+            await rememberSitBestEffort(store.sits, row.owner, row.repo, row.issueNumber ?? 0, reason, logger);
+            recordJobCompleted(row.kind, "skipped");
+            logger(`visibility-exhausted ${row.jobKey}: ${reason}`);
+            await abandonWorkerProvenance(store, row.id, "github rate-limit exhausted without push");
+            return true;
+          } catch (exhaustErr) {
+            logger(`worker visibility exhaust failed ${row.jobKey}: ${errorMessage(exhaustErr)}`);
+            return false;
+          }
+        },
+      },
+      err
+    );
   // Repository `trusted_senders` (intersection, never widening),
   // `followup_ignore_logins` (union), `ignore_conflicts_label` (override), and
   // `pickup_label` (GitHub only) all come from the same default-branch read
@@ -792,6 +838,7 @@ export async function processWorkerTick(
       await rependWorkerProvenance(store, row.id);
       return "processed";
     }
+    if (await handleWorkerVisibilityTickError(err)) return "processed";
     await settleWorkerGithubRateLimit({
       store,
       api,
@@ -1226,6 +1273,8 @@ export async function processWorkerTick(
                 setupTimeoutMaxMs: effectiveConfig.setupTimeoutMaxMs,
                 deployment: extras.piDeployment ?? pi.loadPiDeployment(),
                 prevError: row.error,
+                isCancelRequested: () => store.isCancelRequested(rowId),
+                ...(repoPickup !== undefined ? { pickupLabel: repoPickup } : {}),
                 save: (persisted) => store.saveResult(rowId, leasedBy, persisted),
                 abortSignal: abort.signal,
                 ...(extras.processShutdownSignal ? { processShutdownSignal: extras.processShutdownSignal } : {}),
@@ -1618,6 +1667,7 @@ export async function processWorkerTick(
       await rependWorkerProvenance(store, row.id);
       return "processed";
     }
+    if (await handleWorkerVisibilityTickError(err)) return "processed";
     {
       const baseMessage = errorMessage(err);
       const triedSuffix = describeTriedRunnersSuffix(err);

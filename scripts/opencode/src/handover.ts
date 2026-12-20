@@ -3,6 +3,7 @@ import { maybeResolveCapSuggestions } from "./cap_suggestions.ts";
 import { MAX_CONFLICT_ROUNDS } from "./conflict.ts";
 import { MAX_FOLLOWUP_ROUNDS, readFollowUpLatch } from "./followup.ts";
 import { extractWorkingIssueNumber, isAssignedForeignPR, isJumiPrIdentity } from "./gitea_issues.ts";
+import { type HandoverPath, reportBlockingRoundCap } from "./handover_round_cap_report.ts";
 import type { Pull, Repo, ReviewApi, Task } from "./ports.ts";
 import { TOO_MANY_FOLLOWUP_ROUNDS_REASON } from "./pr_decision.ts";
 import type { EnqueueResult } from "./queue.ts";
@@ -247,10 +248,18 @@ export async function enqueueFollowUpFromReview(
     logger?: (message: string) => void;
     /** Signed-block verification coordinates for this handover decision. */
     trust?: ReviewTrustCtx;
+    /** Operator-log path that produced this handover decision. */
+    handoverPath?: HandoverPath;
+    /** Forge kind for the handover decision (GitHub/Gitea). */
+    forgeKind?: string;
   } & PickupPolicy
 ): Promise<EnqueueResult | undefined> {
   const logSkip = (reason: string): undefined => {
-    opts.logger?.(`persist-insert skipped: ${reason}`);
+    try {
+      opts.logger?.(`persist-insert skipped: ${reason}`);
+    } catch {
+      // Best-effort operator reporting: settlement and retries stay unchanged.
+    }
     return undefined;
   };
 
@@ -333,11 +342,12 @@ export async function enqueueFollowUpFromReview(
   const repo = await opts.api.getRepo(opts.row.owner, opts.row.repo);
   let repoSettings: RepoSettingsLoad = { state: "missing" };
   let effectiveBlocking: readonly string[] | undefined = opts.blockingQuestionAuthors;
+  const deploymentMaxFollowupRounds = opts.maxFollowupRounds ?? MAX_FOLLOWUP_ROUNDS;
   let policy = {
     followupOnSuggestions: true,
     followupOnRisks: true,
     blockingRisks: true,
-    maxFollowupRounds: opts.maxFollowupRounds ?? MAX_FOLLOWUP_ROUNDS,
+    maxFollowupRounds: deploymentMaxFollowupRounds,
     maxConflictRounds: opts.maxConflictRounds ?? MAX_CONFLICT_ROUNDS,
   };
   try {
@@ -350,7 +360,7 @@ export async function enqueueFollowUpFromReview(
           followupIgnoreLogins: undefined,
           ignoreConflictsLabel: undefined,
           blockingQuestionAuthors: opts.blockingQuestionAuthors,
-          maxFollowupRounds: opts.maxFollowupRounds ?? MAX_FOLLOWUP_ROUNDS,
+          maxFollowupRounds: deploymentMaxFollowupRounds,
           maxConflictRounds: opts.maxConflictRounds ?? MAX_CONFLICT_ROUNDS,
         },
         { onUnreadable: "throw" }
@@ -632,6 +642,22 @@ export async function enqueueFollowUpFromReview(
       blockingAuthors: effectiveBlocking,
       logger: opts.logger,
     });
+    const forgeKind = (opts.forgeKind ?? "").trim().toLowerCase() || (usesGithubPickup ? "github" : "gitea");
+    const blockingReview =
+      isCurrentHeadFailureTrailer(opts.markdown, record, handoverTrust) ||
+      isBlockingQuestionTrailer(opts.markdown, pr.user?.login, effectiveBlocking, record, handoverTrust);
+    if (forgeKind === "github" && opts.row.harnessMode === "pi" && closer !== undefined && !foreign && blockingReview) {
+      reportBlockingRoundCap({
+        logger: opts.logger,
+        row: opts.row,
+        issueNumber,
+        prNumber: pr.number,
+        path: opts.handoverPath ?? "direct",
+        round: followUpLatch.round,
+        deploymentCeiling: deploymentMaxFollowupRounds,
+        effectiveCeiling: policy.maxFollowupRounds,
+      });
+    }
     return logSkip("round cap");
   }
 
