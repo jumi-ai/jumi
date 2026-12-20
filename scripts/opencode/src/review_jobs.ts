@@ -197,11 +197,10 @@ export const WORKER_JOB_KINDS: readonly JobKind[] = ["implement", "follow-up", "
 
 /**
  * Fence refusal from `markCancelled`: the `leased_by`/`state = 'leased'`
- * update matched zero rows, so the transaction rolled back and the caller
- * provably did not commit the cancellation. Distinct from an unknown
- * outcome (a throw after commit, e.g. a lost acknowledgement), where the
- * caller must reread durable row state before treating the cancellation
- * as its own settlement.
+ * update matched zero rows, so the caller provably did not commit the
+ * cancellation. Distinct from an unknown outcome (a throw after commit,
+ * e.g. a lost acknowledgement), where the caller must reread durable row
+ * state before treating the cancellation as its own settlement.
  */
 export class MarkCancelledRefusedError extends Error {
   constructor(id: number) {
@@ -4910,7 +4909,8 @@ export async function assertLedgerSchema(sql: SqlClient): Promise<void> {
 /**
  * Single fenced terminal transition shared by `markPublished` and
  * `markPublishedWithHandover` so semantics cannot drift. Returns the settled
- * row; throws `MarkPublishedRefusedError` when nothing matched.
+ * row, or null when nothing matched; callers throw the typed refusal only
+ * after `begin` (the SQL client wraps in-transaction throws as queue errors).
  */
 async function pgMarkPublishedUpdate(
   sql: SqlClient,
@@ -4926,7 +4926,7 @@ async function pgMarkPublishedUpdate(
   issueNumber: number | null;
   prNumber: number;
   payload: unknown;
-}> {
+} | null> {
   // Cancel wins atomically like the rewake branch: a mark that lands after
   // the tick's final poll settles to `cancelled` instead of publishing.
   const rows = asRows<{
@@ -4955,7 +4955,7 @@ async function pgMarkPublishedUpdate(
       [id, leasedBy, outcome.state, outcome.reason ?? null, isCiRewakeOutcome(outcome)]
     )
   );
-  if (rows.length === 0) throw new MarkPublishedRefusedError(id);
+  if (rows.length === 0) return null;
   const row = rows[0];
   return {
     state: str(row.state),
@@ -6100,7 +6100,7 @@ export class PgReviewJobStore implements ReviewJobStore {
     leasedBy: string,
     outcome: { state: "succeeded" | "skipped" | "failed"; reason?: string; parkWakesReason?: string }
   ): Promise<{ cancelled: boolean; promoted: number; parked: number }> {
-    return this.sql.begin(async (tx) => {
+    const result = await this.sql.begin(async (tx) => {
       const keyRows = asRows<{ job_key: unknown; kind: unknown }>(
         await tx.unsafe(`SELECT job_key, kind FROM review_jobs WHERE id = $1`, [id])
       );
@@ -6110,6 +6110,7 @@ export class PgReviewJobStore implements ReviewJobStore {
         await pgLockWakeKeys(tx, [jobKey]);
       }
       const settled = await pgMarkPublishedUpdate(tx, id, leasedBy, outcome);
+      if (!settled) return null;
       if (!isFollowUpKind(settled.kind) || settled.state === "queued") {
         return { cancelled: settled.state === "cancelled", promoted: 0, parked: 0 };
       }
@@ -6148,6 +6149,8 @@ export class PgReviewJobStore implements ReviewJobStore {
       const promoted = await pgPromoteOldestPendingTx(tx, this.wakeCauses, settled.jobKey);
       return { cancelled: false, promoted, parked };
     });
+    if (!result) throw new MarkPublishedRefusedError(id);
+    return result;
   }
 
   async markPublishedWithHandover(
@@ -6156,7 +6159,7 @@ export class PgReviewJobStore implements ReviewJobStore {
     outcome: { state: "succeeded" | "skipped" | "failed"; reason?: string; parkWakesReason?: string },
     publishedStatus: "posted" | "updated" | "skipped"
   ): Promise<{ cancelled: boolean; promoted: number; parked: number }> {
-    return this.sql.begin(async (tx) => {
+    const result = await this.sql.begin(async (tx) => {
       const keyRows = asRows<{ job_key: unknown; kind: unknown }>(
         await tx.unsafe(`SELECT job_key, kind FROM review_jobs WHERE id = $1`, [id])
       );
@@ -6166,6 +6169,7 @@ export class PgReviewJobStore implements ReviewJobStore {
         await pgLockWakeKeys(tx, [jobKey]);
       }
       const settled = await pgMarkPublishedUpdate(tx, id, leasedBy, outcome);
+      if (!settled) return null;
       if (settled.state === "cancelled") {
         await tx.unsafe(`DELETE FROM review_handover_pending WHERE review_job_id = $1`, [id]);
         if (!isFollowUpKind(settled.kind)) return { cancelled: true, promoted: 0, parked: 0 };
@@ -6213,6 +6217,8 @@ export class PgReviewJobStore implements ReviewJobStore {
       const promoted = await pgPromoteOldestPendingTx(tx, this.wakeCauses, settled.jobKey);
       return { cancelled: false, promoted, parked };
     });
+    if (!result) throw new MarkPublishedRefusedError(id);
+    return result;
   }
 
   async reclaimExpired(
@@ -6573,7 +6579,8 @@ export class PgReviewJobStore implements ReviewJobStore {
   }
 
   async markCancelled(id: number, leasedBy: string): Promise<void> {
-    await this.sql.begin(async (tx) => {
+    // `landed` false = fence matched nothing; refusal thrown after `begin`.
+    const landed = await this.sql.begin(async (tx) => {
       const keyRows = asRows<{ job_key: unknown; kind: unknown }>(
         await tx.unsafe(`SELECT job_key, kind FROM review_jobs WHERE id = $1`, [id])
       );
@@ -6601,9 +6608,9 @@ export class PgReviewJobStore implements ReviewJobStore {
           [id, leasedBy]
         )
       );
-      if (rows.length === 0) throw new MarkCancelledRefusedError(id);
+      if (rows.length === 0) return false;
       const row = rows[0];
-      if (!isFollowUpKind(str(row.kind))) return;
+      if (!isFollowUpKind(str(row.kind))) return true;
       await settlePgCancelledFollowUp(
         tx,
         this.wakeCauses,
@@ -6618,7 +6625,9 @@ export class PgReviewJobStore implements ReviewJobStore {
         },
         false
       );
+      return true;
     });
+    if (!landed) throw new MarkCancelledRefusedError(id);
   }
 
   async countSucceeded(kind: JobKind, owner: string, repo: string, issueNumber: number): Promise<number> {
