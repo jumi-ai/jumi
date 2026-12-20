@@ -2118,7 +2118,15 @@ export async function publishReviewResult(opts: PublishReviewOptions): Promise<R
         suggestions: count,
       });
     } catch (err) {
-      log(`suggestion hold unavailable for ${reviewLabel}: ${errorMessage(err)}`);
+      // The pending hold is already on the forge (posted above, or the
+      // attributable status in the skip branch): swallowing this failure
+      // would settle the row `posted` with the latch still open, and every
+      // release path keys on the consumed flag, stranding the required
+      // check `pending` with no wake. Surface it so the caller withholds
+      // settlement and the bounded recovery retries the consumption.
+      const message = `suggestion hold consumption failed for ${reviewLabel}: ${errorMessage(err)}`;
+      log(message);
+      throw new Error(message);
     }
   };
   const finalStatus = computeFinalStatus(suggestionHoldLatch);

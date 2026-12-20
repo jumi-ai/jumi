@@ -49,22 +49,33 @@ export function piRecoveryForgeDescription(description: string, forgeKind?: stri
   return truncateStatusDescription(description, { maxChars: GITHUB_STATUS_DESCRIPTION_MAX_CHARS });
 }
 
+export interface PiRecoveryPendingHold {
+  description: string;
+  /** True only for the suggestion hold, whose matched status spends the latch. */
+  suggestion: boolean;
+}
+
 /**
- * The pending hold description this outcome would post, when its success
- * verdict carries an open maintainer question or held suggestions.
- * Maintainer text wins over suggestion text, mirroring the publisher.
+ * Every pending hold description this outcome could have posted:
+ * maintainer form (publisher precedence) and suggestion form. Both
+ * stay candidates because the live inputs deciding which one posted
+ * (maintainer opt-out, one-hold latch) drift by reclaim time; the
+ * matcher in `pi_recovery_hold.ts` derives the kind from the
+ * committed status. Holds exist only on a success trailer with no
+ * blocking question, mirroring `deriveFinalReviewStatus`.
  */
-export function piRecoveryPendingHold(
-  outcome: PublishedReviewOutcome
-): { description: string; suggestion: boolean } | undefined {
+export function piRecoveryPendingHolds(outcome: PublishedReviewOutcome): PiRecoveryPendingHold[] {
+  if (outcome.state !== "success" || (outcome.blockingQuestions ?? 0) !== 0) return [];
+  const holds: PiRecoveryPendingHold[] = [];
   const maintainerCount = countMaintainerQuestionFindings(outcome.comment, {
     singleFilePath: outcome.singleFilePath,
   });
-  const suggestions = outcome.suggestionPosted ?? 0;
-  const suggestionHeld = suggestions > 0 && (outcome.blockingQuestions ?? 0) === 0;
   if (maintainerCount > 0) {
-    return { description: maintainerHoldPendingDescription(maintainerCount), suggestion: suggestionHeld };
+    holds.push({ description: maintainerHoldPendingDescription(maintainerCount), suggestion: false });
   }
-  if (suggestionHeld) return { description: suggestionHoldPendingDescription(suggestions), suggestion: true };
-  return undefined;
+  const suggestions = outcome.suggestionPosted ?? 0;
+  if (suggestions > 0) {
+    holds.push({ description: suggestionHoldPendingDescription(suggestions), suggestion: true });
+  }
+  return holds;
 }

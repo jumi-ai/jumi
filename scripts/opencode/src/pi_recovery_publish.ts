@@ -98,7 +98,14 @@ export async function publishPiPersistedReview(
         count
       );
     } catch (err) {
-      logger(`suggestion hold unavailable for row ${row.id}: ${errorMessage(err)}`);
+      // Both effects are on the forge but the latch is still open:
+      // reporting `posted` would strand the required check `pending`
+      // with no wake, because every release path keys on the consumed
+      // flag. Surface the failure so settlement/handoff are withheld
+      // and the bounded recovery retries the consumption.
+      const message = `suggestion hold consumption failed for row ${row.id}: ${errorMessage(err)}`;
+      logger(message);
+      throw new Error(message);
     }
   };
   // One advisory lookup + attribution assembly for both branches below.

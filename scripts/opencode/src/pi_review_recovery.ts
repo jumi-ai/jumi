@@ -37,10 +37,11 @@
 import {
   piRecoveryEffectiveDescription,
   piRecoveryForgeDescription,
-  piRecoveryPendingHold,
+  piRecoveryPendingHolds,
   piRecoveryTruncatedDescription,
 } from "./pi_recovery_description.ts";
 import { resolvePiRecoveryOutcome } from "./pi_recovery_expected.ts";
+import { findPiRecoveryPendingHoldStatus } from "./pi_recovery_hold.ts";
 import { findPiRecoveryStatus, findPiRecoveryVerdict } from "./pi_review_effects.ts";
 import type { ReviewApi, ReviewResult } from "./review.ts";
 import {
@@ -266,12 +267,10 @@ export async function readPiRecoveryAttribution(opts: {
     expectedReason: expectedTruncated,
     rowId: opts.rowId,
   });
-  // No-saved-outcome rows: a freshly derived outcome reads the one-hold
-  // latch live, so a first attempt that already consumed it derives plain
-  // success even though its pending hold reached the forge. An attributable
-  // pending hold for this exact row (never a placeholder, unrelated CI, or
-  // an earlier row) restores the pending expectation instead of an early
-  // green. A saved outcome is authoritative and never overridden here.
+  // No-saved-outcome rows: a freshly derived outcome reads the one-hold latch
+  // live, so a first attempt that already consumed it derives plain success
+  // even though its pending hold reached the forge. An attributable pending
+  // hold for this exact row restores it instead of an early green.
   if (
     !opts.savedOutcome &&
     outcome &&
@@ -280,26 +279,26 @@ export async function readPiRecoveryAttribution(opts: {
     outcome.state === "success" &&
     postedStatusOfOutcome(outcome).state === "success"
   ) {
-    const hold = piRecoveryPendingHold(outcome);
-    if (hold) {
-      const holdStatus = await findPiRecoveryStatus({
+    const holds = piRecoveryPendingHolds(outcome);
+    if (holds.length > 0) {
+      const restored = await findPiRecoveryPendingHoldStatus({
         api: opts.api,
         owner: opts.owner,
         repo: opts.repo,
         headSha: opts.headSha,
-        expectedState: "pending",
-        expectedReason: piRecoveryForgeDescription(truncatedStatusDescription(hold.description), opts.forgeKind),
         rowId: opts.rowId,
+        holds,
+        forgeKind: opts.forgeKind,
       });
-      if (holdStatus) {
+      if (restored) {
         outcome = {
           ...outcome,
           postedState: "pending",
-          postedDescription: hold.description,
-          statusDescription: truncatedStatusDescription(hold.description),
-          ...(hold.suggestion ? { suggestionHoldPending: true } : {}),
+          postedDescription: restored.hold.description,
+          statusDescription: truncatedStatusDescription(restored.hold.description),
+          ...(restored.hold.suggestion ? { suggestionHoldPending: true } : {}),
         };
-        effectiveStatus = holdStatus;
+        effectiveStatus = restored.status;
       }
     }
   }

@@ -343,6 +343,8 @@ const RISK_ONLY = "src/demo.ts:1: 🟡 risk: race in cache\n<!-- jumi-check: fai
 const BUG_AND_RISK =
   "src/demo.ts:1: 🔴 bug: crash on empty input\nsrc/demo.ts:2: 🟡 risk: race in cache\n<!-- jumi-check: failure -->";
 const MAINTAINER_ONLY = "src/demo.ts:1: ❓ maintainer: please file the follow-up issue\n<!-- jumi-check: success -->";
+const SUGGESTION_AND_MAINTAINER =
+  "src/demo.ts:1: ❓ maintainer: please file the follow-up issue\nsrc/demo.ts:2: 💡 simpler: one\n<!-- jumi-check: success -->";
 const ONE_SUGGESTION = "src/demo.ts:1: 💡 simpler: one\n<!-- jumi-check: success -->";
 const FAILURE_NO_FINDINGS = "src/demo.ts:1: ❓ q: why is this needed?\n<!-- jumi-check: failure -->";
 const SUGGESTIONS = [
@@ -1320,6 +1322,97 @@ describe("Pi review policy recovery (jumi#1382)", () => {
       expect(jumiStatuses(state)).toEqual([{ state: "pending", description: "waiting on maintainer: 1 question" }]);
       expect((await store.get(row.id))?.recoveryOutcome?.postedState).toBe("pending");
     }
+  });
+
+  test("no-saved-outcome row with both findings keeps the committed hold kind instead of guessing", async () => {
+    // Suggestion hold committed while the maintainer opt-out is live off:
+    // the publisher posted the suggestion pending (maintainer held off),
+    // so recovery must recognize that form — not throw on a maintainer
+    // guess — and restore it as the suggestion hold.
+    {
+      const store = new MemoryReviewJobStore();
+      const row = await seedRow(store, SUGGESTION_AND_MAINTAINER);
+      await markSuggestionHoldConsumed(
+        store.skipLatches,
+        { owner: OWNER, repo: REPO, issueNumber: row.prNumber },
+        HEAD,
+        1
+      );
+      const state = effects();
+      seedAttributableVerdict(state, row, SUGGESTION_AND_MAINTAINER);
+      seedRowStatus(state, row.id, "pending", "1 suggestion waiting for follow-up");
+      const api = policyForge(state, {
+        prNumber: row.prNumber,
+        repoYaml: "automerge: true\nmaintainer_questions_hold_merge: false\n",
+      });
+      const result = await publishPiPersistedReview(api, cfg({ automergeEnabled: true }), row, () => undefined, store);
+      expect(result).toEqual({ status: "posted" });
+      expect(state.writes).toEqual({ reviews: 0, comments: 0, statuses: 0 });
+      expect(jumiStatuses(state)).toEqual([{ state: "pending", description: "1 suggestion waiting for follow-up" }]);
+      const saved = (await store.get(row.id))?.recoveryOutcome;
+      expect(saved?.postedState).toBe("pending");
+      expect(saved?.postedDescription).toBe("1 suggestion waiting for follow-up");
+      expect(saved?.suggestionHoldPending).toBe(true);
+    }
+    // Maintainer hold committed, suggestion hold never engaged (latch
+    // still open), live opt-out flipped off: recovery restores the
+    // maintainer hold and must not spend the one-hold latch on a
+    // suggestion hold that was never posted.
+    {
+      const store = new MemoryReviewJobStore();
+      const row = await seedRow(store, SUGGESTION_AND_MAINTAINER);
+      const state = effects();
+      seedAttributableVerdict(state, row, SUGGESTION_AND_MAINTAINER);
+      seedRowStatus(state, row.id, "pending", "waiting on maintainer: 1 question");
+      const api = policyForge(state, {
+        prNumber: row.prNumber,
+        repoYaml: "maintainer_questions_hold_merge: false\n",
+      });
+      const result = await publishPiPersistedReview(api, cfg({ automergeEnabled: true }), row, () => undefined, store);
+      expect(result).toEqual({ status: "posted" });
+      expect(state.writes).toEqual({ reviews: 0, comments: 0, statuses: 0 });
+      expect(jumiStatuses(state)).toEqual([{ state: "pending", description: "waiting on maintainer: 1 question" }]);
+      const saved = (await store.get(row.id))?.recoveryOutcome;
+      expect(saved?.postedState).toBe("pending");
+      expect(saved?.postedDescription).toBe("waiting on maintainer: 1 question");
+      expect(saved?.suggestionHoldPending).toBeUndefined();
+      expect(
+        (await readSuggestionHold(store.skipLatches, { owner: OWNER, repo: REPO, issueNumber: row.prNumber })).consumed
+      ).toBeUndefined();
+    }
+  });
+
+  test("both-effects recovery does not settle posted when the recovered hold latch write fails", async () => {
+    const store = new MemoryReviewJobStore();
+    const row = await seedRow(store, ONE_SUGGESTION, { outcome: heldSuggestionOutcome() });
+    const state = effects();
+    seedAttributableVerdict(state, row, ONE_SUGGESTION);
+    seedRowStatus(state, row.id, "pending", "1 suggestion waiting for follow-up");
+    const inner = store.skipLatches;
+    const originalPut = inner.put.bind(inner);
+    let failPut = true;
+    inner.put = async (key, patch, fence) => {
+      const followup = patch.followup as { suggestionHold?: unknown } | undefined;
+      if (failPut && followup?.suggestionHold !== undefined) throw new Error("latch write lost");
+      await originalPut(key, patch, fence);
+    };
+    const api = policyForge(state, { prNumber: row.prNumber, repoYaml: "automerge: true\n" });
+    await expect(
+      publishPiPersistedReview(api, cfg({ automergeEnabled: true }), row, () => undefined, store)
+    ).rejects.toThrow(/suggestion hold consumption failed/);
+    expect(state.writes).toEqual({ reviews: 0, comments: 0, statuses: 0 });
+    expect(
+      (await readSuggestionHold(inner, { owner: OWNER, repo: REPO, issueNumber: row.prNumber })).consumed
+    ).toBeUndefined();
+    // The bounded retry with the latch writable again consumes the hold
+    // once and reports posted without any further forge writes.
+    failPut = false;
+    const retry = await publishPiPersistedReview(api, cfg({ automergeEnabled: true }), row, () => undefined, store);
+    expect(retry).toEqual({ status: "posted" });
+    expect(state.writes).toEqual({ reviews: 0, comments: 0, statuses: 0 });
+    expect((await readSuggestionHold(inner, { owner: OWNER, repo: REPO, issueNumber: row.prNumber })).consumed).toBe(
+      true
+    );
   });
 
   test("saved maintainer hold finishes once when missing and never overwrites when present", async () => {
