@@ -273,22 +273,37 @@ export type LivePrDetailValidation =
 const PR_CLOSED_REASON = "PR is closed";
 const PR_MERGED_REASON = "PR is already merged";
 
+function isDetailRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function sameSha(a: string, b: string): boolean {
+  return a.trim().toLowerCase() === b.trim().toLowerCase();
+}
+
 /**
- * Fresh-detail gate for a due infra-retry lease: the live PR must be open
- * and unmerged (per the Pull mapping, where both merge fields absent or
- * null read as unmerged) with a nonempty `head.sha` matching the stored
- * head. Closed/merged/moved detail is obsolete work for the existing skip
- * paths; anything missing or malformed stops work as an ordinary failure.
+ * Shared live PR-detail gate for due GitHub work (jumi#1445): the live PR
+ * must be the queued PR, open and unmerged (per the Pull mapping, where
+ * both merge fields absent or null read as unmerged) with a nonempty
+ * `head.sha` matching the stored head (case-insensitively, as a SHA).
+ * Callers map the result onto their own settlement: due-pull eligibility
+ * (visibility revalidation, the follow-up CI hold) retires on obsolete
+ * and retains on malformed, while the PR-read infra retry skips on
+ * obsolete and stops work as an ordinary failure on malformed.
  */
-export function validateLivePrDetailForRetry(
+export function validateLivePrDetail(
   pr: unknown,
   storedHeadSha: string,
   expectedPrNumber?: number | undefined
 ): LivePrDetailValidation {
   const malformed = (reason: string): LivePrDetailValidation => ({ status: "malformed", reason });
-  if (!isRecordValue(pr)) return malformed("PR detail missing");
-  if (expectedPrNumber !== undefined && pr.number !== expectedPrNumber) {
-    return malformed("PR detail number does not match the queued pull request");
+  if (!isDetailRecord(pr)) return malformed("PR detail missing");
+  if (expectedPrNumber !== undefined) {
+    if (pr.number !== expectedPrNumber) {
+      return malformed("PR detail number does not match the queued pull request");
+    }
+  } else if (typeof pr.number !== "number" || !Number.isFinite(pr.number) || pr.number <= 0) {
+    return malformed("PR number missing");
   }
   const state = typeof pr.state === "string" ? pr.state.trim().toLowerCase() : "";
   if (state === "") return malformed("PR state missing");
@@ -303,16 +318,25 @@ export function validateLivePrDetailForRetry(
   const mergedAbsent = pr.merged == null && mergedAt == null;
   if (pr.merged !== false && !mergedAbsent) return malformed("PR merged state malformed");
 
-  const head = isRecordValue(pr.head) ? pr.head : undefined;
+  const head = isDetailRecord(pr.head) ? pr.head : undefined;
   if (!head) return malformed("PR head missing");
   const liveSha = typeof head.sha === "string" ? head.sha.trim() : "";
   if (liveSha === "") return malformed("PR head SHA missing");
   const stored = (storedHeadSha ?? "").trim();
   if (stored === "") return malformed("stored PR head SHA missing");
-  if (liveSha !== stored) {
+  if (!sameSha(liveSha, stored)) {
     return { status: "obsolete", reason: `PR head changed from ${stored} to ${liveSha}` };
   }
   return { status: "ok" };
+}
+
+/** Fresh-detail gate for a due infra-retry lease; see `validateLivePrDetail`. */
+export function validateLivePrDetailForRetry(
+  pr: unknown,
+  storedHeadSha: string,
+  expectedPrNumber?: number | undefined
+): LivePrDetailValidation {
+  return validateLivePrDetail(pr, storedHeadSha, expectedPrNumber);
 }
 
 /**

@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { buildBoardGroups, FOLLOWUP_REQUEUE_KICK_EFFECT } from "../src/board.ts";
+import { classifyDuePullEligibility } from "../src/due_pull_eligibility.ts";
 import { queueFailedFollowUpKick } from "../src/followup_kick.ts";
 import { forgeRequestError } from "../src/forge_errors.ts";
 import { makeReviewApi } from "../src/forge_fake.ts";
@@ -16,6 +17,7 @@ import {
   isGithubPrDetailGet,
   isGithubPrReadWaitError,
   qualifyingGithubPrReadFailure,
+  validateLivePrDetail,
   validateLivePrDetailForRetry,
 } from "../src/github_pr_read.ts";
 import { handleGithubPrReadTickError } from "../src/github_pr_read_tick.ts";
@@ -458,6 +460,60 @@ describe("live PR detail validation for due retries", () => {
     expect(validateLivePrDetailForRetry({ ...base, merged: "yes" }, HEAD, 7).status).toBe("malformed");
     expect(validateLivePrDetailForRetry(base, "", 7).status).toBe("malformed");
     expect(validateLivePrDetailForRetry(base, HEAD, 9).status).toBe("malformed");
+    expect(validateLivePrDetail({ state: "open", merged: false, head: { sha: HEAD } }, HEAD)).toEqual({
+      status: "malformed",
+      reason: "PR number missing",
+    });
+  });
+
+  test("head SHA comparison is case-insensitive, matching due-pull eligibility", () => {
+    expect(validateLivePrDetailForRetry({ ...base, head: { sha: HEAD.toUpperCase() } }, HEAD, 7)).toEqual({
+      status: "ok",
+    });
+    expect(validateLivePrDetail({ ...base, head: { sha: HEAD } }, HEAD.toUpperCase(), 7)).toEqual({ status: "ok" });
+  });
+
+  test("due-pull eligibility maps the shared validator: obsolete retires, malformed retains", async () => {
+    const reviewApi = (pr: unknown) => ({
+      getPR: async () => pr,
+      getCollaboratorPermission: async () => ({ permission: "write" }),
+    });
+    const classify = (pr: unknown, headSha: string = HEAD) =>
+      classifyDuePullEligibility({
+        api: reviewApi(pr),
+        owner: OWNER,
+        repo: REPO,
+        prNumber: 7,
+        headSha,
+        mode: "review",
+        policy: { botUsername: "jumi[bot]" },
+      });
+    const head = { sha: HEAD.toUpperCase(), ref: "feature", repo: { full_name: `${OWNER}/${REPO}` } };
+    // Both merge fields absent reads as unmerged (the Pull mapping
+    // default), and the uppercase head SHA still matches the stored head.
+    const eligible = await classify({ number: 7, state: "open", head, user: { login: "someone" } });
+    expect(eligible.status).toBe("eligible");
+    expect(await classify({ ...base, state: "closed" })).toEqual({ status: "retire", reason: "PR is closed" });
+    expect(await classify({ ...base, merged: true })).toEqual({
+      status: "retire",
+      reason: "PR is already merged",
+    });
+    expect(await classify({ ...base, head: { sha: "moved" } })).toEqual({
+      status: "retire",
+      reason: `PR head changed from ${HEAD} to moved`,
+    });
+    expect(await classify({ ...base, state: undefined })).toEqual({
+      status: "retain",
+      reason: "PR state missing",
+    });
+    expect(await classify({ ...base, merged: "yes" })).toEqual({
+      status: "retain",
+      reason: "PR merged state malformed",
+    });
+    expect(await classify({ ...base, number: 9 })).toEqual({
+      status: "retain",
+      reason: "PR detail number does not match the queued pull request",
+    });
   });
 
   test("effective infra marker unwraps credit waits, including handoff retries", () => {

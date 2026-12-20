@@ -52,9 +52,9 @@ function makeApi(opts: { ci?: CiState; feedback?: boolean; pr?: Record<string, u
   };
   const ci = opts.ci ?? "pending";
   const api = {
-    getPR: async () => {
+    getPR: async (_owner: string, _repo: string, prNumber: number) => {
       calls.getPR++;
-      return openPr(opts.pr);
+      return openPr({ number: prNumber, ...opts.pr });
     },
     getIssue: async () => {
       calls.getIssue++;
