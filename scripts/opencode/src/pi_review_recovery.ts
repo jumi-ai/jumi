@@ -37,18 +37,16 @@
 import {
   piRecoveryEffectiveDescription,
   piRecoveryForgeDescription,
-  piRecoveryPendingHolds,
   piRecoveryTruncatedDescription,
 } from "./pi_recovery_description.ts";
 import { resolvePiRecoveryOutcome } from "./pi_recovery_expected.ts";
-import { findPiRecoveryPendingHoldStatus } from "./pi_recovery_hold.ts";
+import { restorePiRecoveryPendingHold } from "./pi_recovery_hold.ts";
 import { findPiRecoveryStatus, findPiRecoveryVerdict } from "./pi_review_effects.ts";
 import type { ReviewApi, ReviewResult } from "./review.ts";
 import {
   INCOMPLETE_NO_FINDINGS_REASON,
   type PublishedReviewOutcome,
   postedStatusOfOutcome,
-  truncatedStatusDescription,
 } from "./review_effective.ts";
 import type { ReviewJobRecord, ReviewJobStore } from "./review_jobs.ts";
 import type { SkipLatchStore } from "./skip_latches.ts";
@@ -258,46 +256,36 @@ export async function readPiRecoveryAttribution(opts: {
         expectedState,
         rowId: opts.rowId,
       });
-  let effectiveStatus = await findPiRecoveryStatus({
-    api: opts.api,
-    owner: opts.owner,
-    repo: opts.repo,
-    headSha: opts.headSha,
-    expectedState: expectedStatusState,
-    expectedReason: expectedTruncated,
-    rowId: opts.rowId,
-  });
-  // No-saved-outcome rows: a freshly derived outcome reads the one-hold latch
-  // live, so a first attempt that already consumed it derives plain success
-  // even though its pending hold reached the forge. An attributable pending
-  // hold for this exact row restores it instead of an early green.
-  if (
-    !opts.savedOutcome &&
-    outcome &&
-    !effectiveStatus &&
-    !outcome.incompleteNoFindings &&
-    outcome.state === "success" &&
-    postedStatusOfOutcome(outcome).state === "success"
-  ) {
-    const holds = piRecoveryPendingHolds(outcome);
-    if (holds.length > 0) {
-      const restored = await findPiRecoveryPendingHoldStatus({
-        api: opts.api,
-        owner: opts.owner,
-        repo: opts.repo,
-        headSha: opts.headSha,
-        rowId: opts.rowId,
-        holds,
-        forgeKind: opts.forgeKind,
-      });
+  // No-saved-outcome rows derive their hold inputs live, so the fresh
+  // outcome can name a different posted form than the first attempt
+  // committed; this row's attributable pending hold is authoritative.
+  const freshPostedState = outcome ? postedStatusOfOutcome(outcome).state : undefined;
+  const holdRestoreEligible = !opts.savedOutcome && outcome?.state === "success" && !outcome.incompleteNoFindings;
+  let effectiveStatus: Awaited<ReturnType<typeof findPiRecoveryStatus>> = undefined;
+  // Fresh `pending` restores first: the single-description lookup below
+  // would throw on the other committed hold form's description.
+  if (holdRestoreEligible && outcome && freshPostedState === "pending") {
+    const restored = await restorePiRecoveryPendingHold({ ...opts, outcome });
+    if (restored) {
+      outcome = restored.outcome;
+      effectiveStatus = restored.status;
+    }
+  }
+  if (!effectiveStatus) {
+    effectiveStatus = await findPiRecoveryStatus({
+      api: opts.api,
+      owner: opts.owner,
+      repo: opts.repo,
+      headSha: opts.headSha,
+      expectedState: expectedStatusState,
+      expectedReason: expectedTruncated,
+      rowId: opts.rowId,
+    });
+    // Fresh `success` restores only after the plain-success match above.
+    if (!effectiveStatus && holdRestoreEligible && outcome && freshPostedState === "success") {
+      const restored = await restorePiRecoveryPendingHold({ ...opts, outcome });
       if (restored) {
-        outcome = {
-          ...outcome,
-          postedState: "pending",
-          postedDescription: restored.hold.description,
-          statusDescription: truncatedStatusDescription(restored.hold.description),
-          ...(restored.hold.suggestion ? { suggestionHoldPending: true } : {}),
-        };
+        outcome = restored.outcome;
         effectiveStatus = restored.status;
       }
     }
