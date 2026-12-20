@@ -7,7 +7,8 @@ import { buildImplementPrompt } from "../src/git.ts";
 type Effect = "allow" | "ask" | "deny";
 
 interface OpenCodeImplementConfig {
-  experimental?: { todo?: boolean };
+  automations?: unknown;
+  experimental?: { todo?: boolean; subagent_depth?: number };
   skills?: string[];
   websearch?: unknown;
   permissions: { action: string; resource: string; effect: Effect }[];
@@ -58,6 +59,36 @@ describe("opencode implement config", () => {
 
   test("keeps the todo tool, which OpenCode 2 turns off unless opted in", () => {
     expect(config.experimental?.todo).toBe(true);
+  });
+
+  test("pins subagent nesting to 1, because OpenCode 2.6.0 defaults to 2", () => {
+    expect(config.experimental?.subagent_depth).toBe(1);
+  });
+
+  test("denies session create and prompt, which would bypass the depth pin", () => {
+    // OpenCode 2.6.0 enables local session create/message by default; a child
+    // could otherwise delegate again through a peer session instead of subagent.
+    expect(rulesFor("subagent")).toEqual({ "*": "allow" });
+    expect(rulesFor("opencode_session_create")).toEqual({ "*": "deny" });
+    expect(rulesFor("opencode_session_prompt")).toEqual({ "*": "deny" });
+  });
+
+  test("turns automations off and denies every automation tool in both configs", () => {
+    // An automation runs its shell, Code Mode, or prompt action unattended and
+    // outlives the depth-1 bound; neither the root nor a child may schedule one.
+    expect(config.automations).toBe(false);
+    for (const action of [
+      "automation_create",
+      "automation_list",
+      "automation_get",
+      "automation_pause",
+      "automation_resume",
+      "automation_run",
+      "automation_update",
+      "automation_delete",
+    ]) {
+      expect(rulesFor(action)).toEqual({ "*": "deny" });
+    }
   });
 
   test("denies webfetch of the forge host for the worker, not just the reviewer", () => {

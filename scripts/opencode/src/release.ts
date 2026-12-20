@@ -962,92 +962,6 @@ function repoRoot(cwd = process.cwd()): string {
   return git(["rev-parse", "--show-toplevel"], cwd);
 }
 
-interface GiteaTag {
-  name?: string;
-  commit?: { sha?: string };
-  id?: string;
-}
-
-export async function publishRelease(opts: {
-  serverUrl: string;
-  token: string;
-  owner: string;
-  repo: string;
-  sha: string;
-  version: string;
-  body: string;
-  fetchImpl?: (input: string, init?: RequestInit) => Promise<Response>;
-}): Promise<{ tagCreated: boolean; releaseCreated: boolean }> {
-  const fetchImpl = opts.fetchImpl ?? fetch;
-  const base = `${opts.serverUrl.replace(/\/+$/, "")}/api/v1/repos/${encodeURIComponent(opts.owner)}/${encodeURIComponent(opts.repo)}`;
-  const headers = {
-    Authorization: `token ${opts.token}`,
-    "Content-Type": "application/json",
-    Accept: "application/json",
-  };
-
-  async function request(method: string, path: string, body?: unknown): Promise<{ status: number; text: string }> {
-    const res = await fetchImpl(`${base}${path}`, {
-      method,
-      headers,
-      body: body !== undefined ? JSON.stringify(body) : undefined,
-    });
-    const text = await res.text().catch(() => "");
-    if (res.status === 403) {
-      throw new Error(
-        `Gitea API 403 ${method} ${path}. The default Actions token cannot write tags/releases. Do not add a PAT; fix token permissions.`
-      );
-    }
-    return { status: res.status, text };
-  }
-
-  const existingTag = await request("GET", `/tags/${encodeURIComponent(opts.version)}`);
-  let tagCreated = false;
-  if (existingTag.status === 200) {
-    const parsed = JSON.parse(existingTag.text) as GiteaTag;
-    const sha = parsed.commit?.sha ?? parsed.id ?? "";
-    if (sha && sha !== opts.sha) {
-      throw new Error(`Refusing to move immutable tag ${opts.version} from ${sha} to ${opts.sha}`);
-    }
-  } else if (existingTag.status === 404) {
-    const created = await request("POST", "/tags", {
-      tag_name: opts.version,
-      target: opts.sha,
-      message: opts.version,
-    });
-    if (created.status !== 200 && created.status !== 201) {
-      throw new Error(`Gitea API POST /tags → ${created.status}: ${created.text}`);
-    }
-    tagCreated = true;
-  } else {
-    throw new Error(`Gitea API GET /tags/${opts.version} → ${existingTag.status}: ${existingTag.text}`);
-  }
-
-  const existingRelease = await request("GET", `/releases/tags/${encodeURIComponent(opts.version)}`);
-  let releaseCreated = false;
-  if (existingRelease.status === 200) {
-    return { tagCreated, releaseCreated };
-  }
-  if (existingRelease.status !== 404) {
-    throw new Error(
-      `Gitea API GET /releases/tags/${opts.version} → ${existingRelease.status}: ${existingRelease.text}`
-    );
-  }
-  const createdRelease = await request("POST", "/releases", {
-    tag_name: opts.version,
-    target_commitish: opts.sha,
-    name: opts.version,
-    body: opts.body,
-    draft: false,
-    prerelease: false,
-  });
-  if (createdRelease.status !== 200 && createdRelease.status !== 201) {
-    throw new Error(`Gitea API POST /releases → ${createdRelease.status}: ${createdRelease.text}`);
-  }
-  releaseCreated = true;
-  return { tagCreated, releaseCreated };
-}
-
 export function touchesGitHubWorkflows(repoDir: string, sha = "HEAD"): boolean {
   const out =
     gitAllowFail(
@@ -1263,16 +1177,16 @@ export function releaseBodyForTag(repoDir: string, tag: string): string {
   });
 }
 
-export type PublishGitHubOutcome = "published" | "already-published" | "skipped";
+export type PublishGitHubOutcome = "published" | "already-published";
 
 export interface PublishGitHubResult {
   outcome: PublishGitHubOutcome;
   sha: string;
-  /** Tag this call published, confirmed, or (on the legacy skip path) backfilled; null when none. */
-  version: string | null;
+  /** Gate-bound version this call published or confirmed. */
+  version: string;
   tagCreated: boolean;
   releaseCreated: boolean;
-  /** True only on the explicit gate-target path, which read back tag + Release after publishing. */
+  /** True after the gate-target path read back tag + Release following publication. */
   verified: boolean;
 }
 
@@ -1297,7 +1211,7 @@ export function validateGateTargetBinding(
   const plan = computeReleaseForSha(repoDir, resolvedSha);
   if (!plan || touchesGitHubWorkflows(repoDir, resolvedSha)) {
     throw new Error(
-      `refusing gate publication for ${resolvedSha}: workflow-touching or non-releasable SHA binds no version (expected ${version}); no tag, Release, or backfill will be attempted for this target`
+      `refusing gate publication for ${resolvedSha}: workflow-touching or non-releasable SHA binds no version (expected ${version}); no tag or Release will be attempted for this target`
     );
   }
   if (gateVersionOutsidePlan(plan.version, plan.bump, version)) {
@@ -1317,7 +1231,7 @@ export async function runPublishGitHub(opts: {
   owner: string;
   repo: string;
   sha: string;
-  /** Gate-verified version for `sha`. When set, publication is bound to this exact pair (see below). */
+  /** Gate-verified version for `sha`; publication is bound to this exact pair (required). */
   expectedVersion?: string;
   /** Tested candidate digests/images the gate ran; required on the gate-verified path. */
   reviewerDigest?: string;
@@ -1349,10 +1263,10 @@ export async function runPublishGitHub(opts: {
   // the gate-verified SHA and version as arguments, never via `GITHUB_SHA`
   // (GitHub overwrites that default variable, so it names the workflow
   // dispatch SHA, not the releasable target below HEAD). Any mismatch fails
-  // before a single tag/Release/backfill call; a workflow-touching target is
-  // a failure here, never the legacy skip+backfill. On success the exact tag
-  // and Release are read back independently (even when both already existed)
-  // before this returns, so the caller may only then advance `:latest`.
+  // before a single tag/Release call; a workflow-touching target always
+  // fails. On success the exact tag and Release are read back independently
+  // (even when both already existed) before this returns, so the caller may
+  // only then advance `:latest`.
   const expectedVersion = opts.expectedVersion?.trim() ?? "";
   if (expectedVersion) {
     // Recheck before the first release write (override included): local
@@ -1413,126 +1327,9 @@ export async function runPublishGitHub(opts: {
       verified: true,
     };
   }
-  const plan = computeReleaseForSha(root, sha);
-  const latest = latestSemverTag(root);
-  if (plan?.bump === "reuse") {
-    const result = await publishGitHubRelease({
-      apiUrl,
-      token,
-      owner,
-      repo,
-      sha,
-      version: plan.version,
-      body: plan.body,
-      fetchImpl,
-    });
-    console.log(
-      `Published ${plan.version} bump=reuse tagCreated=${result.tagCreated} releaseCreated=${result.releaseCreated}`
-    );
-    const older = listSemverTags(root).filter((tag) => tag !== plan.version);
-    const previousLatest = older.at(-1) ?? null;
-    if (previousLatest && previousLatest !== plan.version) {
-      const tagCommit = peeledCommitForTag(root, previousLatest);
-      if (tagCommit) {
-        const backfill = await publishGitHubRelease({
-          apiUrl,
-          token,
-          owner,
-          repo,
-          sha: tagCommit,
-          version: previousLatest,
-          body: releaseBodyForTag(root, previousLatest),
-          makeLatest: false,
-          skipMissingRelease: true,
-          fetchImpl,
-        });
-        console.log(
-          `Backfilled ${previousLatest} tagCreated=${backfill.tagCreated} releaseCreated=${backfill.releaseCreated}`
-        );
-      }
-    }
-    return {
-      outcome: result.tagCreated || result.releaseCreated ? "published" : "already-published",
-      sha,
-      version: plan.version,
-      tagCreated: result.tagCreated,
-      releaseCreated: result.releaseCreated,
-      verified: false,
-    };
-  }
-  if (!plan || touchesGitHubWorkflows(root, sha)) {
-    console.log(
-      `Skipping ${plan ? `new version ${plan.version}` : "workflow-touching SHA"} on ${sha}; backfilling latest tag if needed`
-    );
-    let backfilledVersion: string | null = null;
-    let backfillTagCreated = false;
-    let backfillReleaseCreated = false;
-    if (latest) {
-      const tagCommit = peeledCommitForTag(root, latest);
-      if (tagCommit) {
-        const backfill = await publishGitHubRelease({
-          apiUrl,
-          token,
-          owner,
-          repo,
-          sha: tagCommit,
-          version: latest,
-          body: releaseBodyForTag(root, latest),
-          fetchImpl,
-        });
-        console.log(`Backfilled ${latest} tagCreated=${backfill.tagCreated} releaseCreated=${backfill.releaseCreated}`);
-        backfilledVersion = latest;
-        backfillTagCreated = backfill.tagCreated;
-        backfillReleaseCreated = backfill.releaseCreated;
-      }
-    }
-    return {
-      outcome: "skipped",
-      sha,
-      version: backfilledVersion,
-      tagCreated: backfillTagCreated,
-      releaseCreated: backfillReleaseCreated,
-      verified: false,
-    };
-  }
-  const result = await publishGitHubRelease({
-    apiUrl,
-    token,
-    owner,
-    repo,
-    sha,
-    version: plan.version,
-    body: overrideNote ? withOverrideNote(plan.body, overrideNote.actor, overrideNote.reason) : plan.body,
-    fetchImpl,
-  });
-  console.log(
-    `Published ${plan.version} bump=${plan.bump}${overrideNote ? " override" : ""} tagCreated=${result.tagCreated} releaseCreated=${result.releaseCreated}`
+  throw new Error(
+    "publish-github requires the gate-bound tuple: --target-sha <sha> and --version <vX.Y.Z> with both tested digests and images; no tag or Release is written without it"
   );
-  if (latest && latest !== plan.version) {
-    const tagCommit = peeledCommitForTag(root, latest);
-    if (tagCommit) {
-      const backfill = await publishGitHubRelease({
-        apiUrl,
-        token,
-        owner,
-        repo,
-        sha: tagCommit,
-        version: latest,
-        body: releaseBodyForTag(root, latest),
-        makeLatest: false,
-        fetchImpl,
-      });
-      console.log(`Backfilled ${latest} tagCreated=${backfill.tagCreated} releaseCreated=${backfill.releaseCreated}`);
-    }
-  }
-  return {
-    outcome: result.tagCreated || result.releaseCreated ? "published" : "already-published",
-    sha,
-    version: plan.version,
-    tagCreated: result.tagCreated,
-    releaseCreated: result.releaseCreated,
-    verified: false,
-  };
 }
 
 async function main(args: string[]): Promise<void> {
@@ -1542,9 +1339,9 @@ async function main(args: string[]): Promise<void> {
     const idx = args.indexOf(flag);
     return idx >= 0 && idx + 1 < args.length ? args[idx + 1] : undefined;
   };
-  // Note: `computeRelease` is the legacy HEAD-based derivation kept for the `release-body` /
-  // `publish` CLI paths and their pinned tests. `next-version` prints the candidate build
-  // identifier (`candidateIdentifierForSha`); `publish-github` and `releasable-sha` use the
+  // Note: `computeRelease` is the legacy HEAD-based derivation kept for the `release-body`
+  // CLI path and its pinned tests. `next-version` prints the candidate build identifier
+  // (`candidateIdentifierForSha`); `publish-github` and `releasable-sha` use the
   // release-time binding via `computeReleaseForSha`, so the HEAD plan is computed lazily
   // only where it is used.
   if (command === "next-version") {
@@ -1570,31 +1367,6 @@ async function main(args: string[]): Promise<void> {
   if (command === "skip-build") {
     process.stdout.write(
       `${shouldSkipImageBuild(process.env.REF_TYPE ?? process.env.GITHUB_REF_TYPE ?? "") ? "yes" : "no"}\n`
-    );
-    return;
-  }
-  if (command === "publish") {
-    const plan = computeRelease(root);
-    const token = process.env.GITHUB_TOKEN || process.env.GITEA_TOKEN;
-    const repository = process.env.GITHUB_REPOSITORY;
-    const serverUrl = process.env.GITHUB_SERVER_URL || process.env.GITEA_URL;
-    const sha = process.env.GITHUB_SHA;
-    if (!token) throw new Error("GITHUB_TOKEN is required to publish a release");
-    if (!repository?.includes("/")) throw new Error("GITHUB_REPOSITORY is required");
-    if (!serverUrl) throw new Error("GITHUB_SERVER_URL is required");
-    if (!sha) throw new Error("GITHUB_SHA is required");
-    const [owner, repo] = repository.split("/");
-    const result = await publishRelease({
-      serverUrl,
-      token,
-      owner,
-      repo,
-      sha,
-      version: plan.version,
-      body: plan.body,
-    });
-    console.log(
-      `Published ${plan.version} bump=${plan.bump} tagCreated=${result.tagCreated} releaseCreated=${result.releaseCreated}`
     );
     return;
   }
@@ -1635,26 +1407,23 @@ async function main(args: string[]): Promise<void> {
     return;
   }
   if (command === "publish-github") {
+    // The nightly gate passes its target explicitly: GitHub does not allow a
+    // workflow to overwrite the default `GITHUB_SHA`, so that variable names
+    // the workflow dispatch SHA even when a step tries to set it to the
+    // releasable target below HEAD. The gate-bound tuple is mandatory: the
+    // legacy GITHUB_SHA-only path (no tested digests/version) is gone.
+    const targetSha = flagValue("--target-sha") ?? flagValue("--sha");
+    const expectedVersion = flagValue("--version") ?? flagValue("--expected-version");
+    if (!targetSha?.trim() || !expectedVersion?.trim()) {
+      throw new Error("publish-github --target-sha <sha> and --version <vX.Y.Z> must be passed together");
+    }
     const token = process.env.GITHUB_TOKEN;
     const repository = process.env.GITHUB_REPOSITORY;
     const apiUrl = process.env.GITHUB_API_URL || "https://api.github.com";
     if (!token) throw new Error("GITHUB_TOKEN is required to publish a release");
     if (!repository?.includes("/")) throw new Error("GITHUB_REPOSITORY is required");
     const [owner, repo] = repository.split("/");
-    // The nightly gate passes its target explicitly: GitHub does not allow a
-    // workflow to overwrite the default `GITHUB_SHA`, so that variable names
-    // the workflow dispatch SHA even when a step tries to set it to the
-    // releasable target below HEAD. Explicit flags win over it entirely.
-    const targetSha = flagValue("--target-sha") ?? flagValue("--sha");
-    const expectedVersion = flagValue("--version") ?? flagValue("--expected-version");
-    if (
-      (targetSha !== undefined || expectedVersion !== undefined) &&
-      (!targetSha?.trim() || !expectedVersion?.trim())
-    ) {
-      throw new Error("publish-github --target-sha <sha> and --version <vX.Y.Z> must be passed together");
-    }
-    const sha = targetSha ?? process.env.GITHUB_SHA;
-    if (!sha) throw new Error("GITHUB_SHA is required (or pass --target-sha and --version explicitly)");
+    const sha = targetSha;
     const overrideActor = flagValue("--override-actor");
     const overrideReason = flagValue("--override-reason");
     let override: { actor: string; actorType?: string; reason: string; allowlist?: string } | undefined;
@@ -1678,7 +1447,7 @@ async function main(args: string[]): Promise<void> {
       owner,
       repo,
       sha,
-      ...(targetSha !== undefined ? { expectedVersion } : {}),
+      expectedVersion,
       reviewerDigest: flagValue("--reviewer-digest"),
       workerDigest: flagValue("--worker-digest"),
       reviewerImage: flagValue("--reviewer-image") ?? process.env.REVIEWER_IMAGE,
