@@ -1,0 +1,140 @@
+import { describe, test } from "bun:test";
+import { MemoryReviewJobStore } from "../src/review_jobs.ts";
+import {
+  ambiguousSettlementRecoversWithoutOverwrite,
+  failedDeferralRecoversThroughLease,
+  followUpBotAuthoredWithoutIssueAdmitsViaPickupLabel,
+  followUpDuplicateWakePreservesGeneration,
+  followUpInternalKeepsPrivatePolicy,
+  followUpOwnerRateLimitPreservesUnknownBudget,
+  followUpRateLimitAfterVisibilityPreservesUnknownBudget,
+  followUpRevalidationMissingWaits,
+  followUpRevalidationRequiresPickupAndSameRepo,
+  followUpUnknownDefersAndPublicContinuation,
+  giteaUnreadableRepoKeepsPrivateFallback,
+  githubAbsentVisibilityFieldAdmitsPublic,
+  githubNotFoundIsUnknownVisibilityWait,
+  privateCapableRouteStillDefersUnknown,
+  reviewCancellationDuringRead,
+  reviewDueCancellationStops,
+  reviewNetworkFailureRetriesThenExhausts,
+  reviewOwnerRateLimitExhaustsVisibly,
+  reviewOwnerRateLimitPreservesUnknownBudget,
+  reviewPlain403IsUnknownNotRateLimit,
+  reviewPrimaryAndSecondaryLimitsUseRateLimitWait,
+  reviewPrivateAndInternalKeepPrivatePolicy,
+  reviewRateLimitsExhaustAt24,
+  reviewStaleAndClosedSettleWithoutInference,
+  reviewUnknownDefersThenPublicContinuation,
+  visibilityExhaustCancelRunsWorkerCleanup,
+  visibilityExhaustPreservesPersistedReviewResult,
+} from "./harness/pi_visibility_retry.ts";
+
+describe("Pi GitHub visibility retry", () => {
+  test("review unknown defers, duplicate wakes/restart keep the wait, public due runs once", async () => {
+    await reviewUnknownDefersThenPublicContinuation(new MemoryReviewJobStore());
+  });
+  test("review network failures use 1/2/5 minutes then settle on the fourth", async () => {
+    await reviewNetworkFailureRetriesThenExhausts(new MemoryReviewJobStore());
+  });
+  test("plain 403 is an unknown visibility failure, not a rate limit", async () => {
+    await reviewPlain403IsUnknownNotRateLimit(new MemoryReviewJobStore());
+  });
+  for (const variant of ["primary", "secondary"] as const) {
+    test(`${variant} visibility limit uses rate-limit accounting and continues when due`, async () => {
+      await reviewPrimaryAndSecondaryLimitsUseRateLimitWait(new MemoryReviewJobStore(), variant);
+    });
+  }
+  test("recognized visibility rate limits cap at 24 failed reads", async () => {
+    await reviewRateLimitsExhaustAt24(new MemoryReviewJobStore());
+  });
+  for (const variant of ["private", "internal"] as const) {
+    test(`${variant} visibility keeps private policy`, async () => {
+      await reviewPrivateAndInternalKeepPrivatePolicy(new MemoryReviewJobStore(), variant);
+    });
+  }
+  for (const caseName of ["closed", "merged", "merged_at", "head"] as const) {
+    test(`stale review (${caseName}) settles without inference`, async () => {
+      await reviewStaleAndClosedSettleWithoutInference(new MemoryReviewJobStore(), caseName);
+    });
+  }
+  for (const variant of ["primary", "secondary"] as const) {
+    test(`${variant} owner rate limit keeps the visibility unknown budget`, async () => {
+      await reviewOwnerRateLimitPreservesUnknownBudget(new MemoryReviewJobStore(), variant);
+    });
+  }
+  test("owner rate limit exhaustion settles visibly with both causes", async () => {
+    await reviewOwnerRateLimitExhaustsVisibly(new MemoryReviewJobStore());
+  });
+  test("follow-up rate limit keeps the visibility unknown budget", async () => {
+    await followUpRateLimitAfterVisibilityPreservesUnknownBudget(new MemoryReviewJobStore());
+  });
+  for (const variant of ["primary", "secondary"] as const) {
+    test(`${variant} preflight owner rate limit keeps the follow-up visibility budget`, async () => {
+      await followUpOwnerRateLimitPreservesUnknownBudget(new MemoryReviewJobStore(), variant);
+    });
+  }
+  test("bot-authored PR without a working issue admits through its pickup label", async () => {
+    await followUpBotAuthoredWithoutIssueAdmitsViaPickupLabel(new MemoryReviewJobStore());
+  });
+  test("cancellation wins during the visibility read", async () => {
+    await reviewCancellationDuringRead(new MemoryReviewJobStore());
+  });
+  test("due lease cancellation stops before inference", async () => {
+    await reviewDueCancellationStops(new MemoryReviewJobStore());
+  });
+  test("follow-up internal visibility keeps private policy", async () => {
+    await followUpInternalKeepsPrivatePolicy(new MemoryReviewJobStore());
+  });
+  for (const kind of ["review", "follow-up"] as const) {
+    test(`gitea ${kind} unreadable visibility keeps the private fallback refusal`, async () => {
+      await giteaUnreadableRepoKeepsPrivateFallback(new MemoryReviewJobStore(), kind);
+    });
+    test(`github ${kind} admits public scope when the optional visibility field is absent`, async () => {
+      await githubAbsentVisibilityFieldAdmitsPublic(new MemoryReviewJobStore(), kind);
+    });
+    test(`github ${kind} defers unknown visibility even with a private-capable route`, async () => {
+      await privateCapableRouteStillDefersUnknown(new MemoryReviewJobStore(), kind);
+    });
+  }
+  test("ambiguous 404 repository detail is an unknown-counted visibility wait", async () => {
+    await githubNotFoundIsUnknownVisibilityWait(new MemoryReviewJobStore());
+  });
+  test("follow-up unknown defers then continues when public", async () => {
+    await followUpUnknownDefersAndPublicContinuation(new MemoryReviewJobStore());
+  });
+  for (const caseName of [
+    "draft missing head repo",
+    "wip missing head repo",
+    "fork",
+    "head",
+    "closed",
+    "not picked",
+    "issue closed",
+    "jumi label closed issue",
+    "foreign body issue",
+    "bot-authored unpicked",
+  ] as const) {
+    test(`follow-up revalidation settles ineligible (${caseName})`, async () => {
+      await followUpRevalidationRequiresPickupAndSameRepo(new MemoryReviewJobStore(), caseName);
+    });
+  }
+  test("failed follow-up revalidation waits under the same bounds", async () => {
+    await followUpRevalidationMissingWaits(new MemoryReviewJobStore());
+  });
+  test("failed deferral recovers through lease expiry", async () => {
+    await failedDeferralRecoversThroughLease(new MemoryReviewJobStore());
+  });
+  test("ambiguous settlement recovers without overwriting", async () => {
+    await ambiguousSettlementRecoversWithoutOverwrite(new MemoryReviewJobStore());
+  });
+  test("duplicate follow-up wake keeps the wait and generation", async () => {
+    await followUpDuplicateWakePreservesGeneration(new MemoryReviewJobStore());
+  });
+  test("visibility exhaust on a publish rate limit preserves the persisted review result", async () => {
+    await visibilityExhaustPreservesPersistedReviewResult(new MemoryReviewJobStore());
+  });
+  test("cancelled markPublished during visibility exhaustion runs worker cleanup", async () => {
+    await visibilityExhaustCancelRunsWorkerCleanup(new MemoryReviewJobStore());
+  });
+});

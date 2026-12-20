@@ -441,6 +441,7 @@ describe("follow-up CI hold recovery decisions", () => {
   test("changed head and lost pickup retire silently without a worker job", async () => {
     for (const state of [
       { name: "head", pr: { head: { sha: "d".repeat(40), ref: "feature", repo: { full_name: "o/r" } } } },
+      { name: "draft-deleted-fork", pr: { draft: true, head: { sha: HEAD, ref: "feature", repo: null } } },
       { name: "issue-closed", issue: { state: "closed", labels: [{ name: "jumi" }] } },
       { name: "label-removed", issue: { state: "open", labels: [] } },
     ]) {

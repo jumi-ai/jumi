@@ -76,7 +76,9 @@ function policyForge(
   return makeReviewApi({
     getRepo: async (_owner: string, repo: string) => {
       if (opts.repoError && repo === ".jumi") throw new Error(opts.repoError);
-      return { default_branch: "main" } as never;
+      // Pre-model GitHub visibility admission (jumi#1356) needs complete
+      // public evidence on the repository detail read.
+      return { default_branch: "main", private: false, visibility: "public" } as never;
     },
     getRepoFile: async (_owner: string, repo: string) => {
       if (opts.repoError && repo === REPO) throw new Error(opts.repoError);

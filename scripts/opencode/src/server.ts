@@ -30,6 +30,7 @@ import {
 import { formatBytes, logDiagnostic, sampleMemory } from "./diagnostics.ts";
 import type { Engine } from "./engine.ts";
 import { thrownRunner } from "./engine.ts";
+import { settleEngineRateLimitGiveUp, settleEngineVisibilityExhausted } from "./engine_rate_limit_settle.ts";
 import { publishedJobResult, publishedState, settleFailedEngineRow } from "./engine_settle.ts";
 import { payloadGenerationOf, webhookWakeDeliveryFallback } from "./followup_wake_causes.ts";
 import { createForge, type Forge, type Tracker } from "./forge.ts";
@@ -51,6 +52,7 @@ import {
 } from "./github_rate_limit.ts";
 import { handleGithubWebhook, pickupPolicyForForge } from "./github_webhook.ts";
 import { enqueueFollowUpFromReview } from "./handover.ts";
+import type { HandoverPath } from "./handover_round_cap_report.ts";
 import { harnessModeMatches, normalizeHarnessMode, throwIfPiHarness } from "./harness_mode.ts";
 import { type InfraCircuitBreaker, isInfraFailure } from "./infra.ts";
 import { piSeamsWithClock, settleInfraFailure } from "./infra_reconcile.ts";
@@ -67,6 +69,7 @@ import {
   isPiShutdownInterrupted,
   releasePiShutdownLease,
 } from "./pi_shutdown_contract.ts";
+import { handlePiVisibilityTickError } from "./pi_visibility_tick.ts";
 import type { EnqueueResult } from "./queue.ts";
 import { isQuotaWaitError, type QuotaCooldown } from "./quota.ts";
 import { handleReclaimPublishFailure } from "./reclaim_publish.ts";
@@ -1239,7 +1242,8 @@ async function handoverFollowUp(
   config: ServiceConfig,
   row: ReviewJobRecord,
   published: ReviewResult,
-  logger: (message: string) => void
+  logger: (message: string) => void,
+  handoverPath: HandoverPath
 ): Promise<void> {
   try {
     const current = await store.get(row.id);
@@ -1258,6 +1262,8 @@ async function handoverFollowUp(
       maxFollowupRounds: config.maxFollowupRounds,
       blockingQuestionAuthors: savedAuthors.blockingQuestionAuthors,
       blockingQuestionAuthorsEffective: savedAuthors.authoritative,
+      handoverPath,
+      forgeKind: config.forge,
       logger,
       trust: {
         ...(config.webhookSecret ? { webhookSecret: config.webhookSecret } : {}),
@@ -1294,7 +1300,7 @@ export async function publishAndCompleteJob(
     await clearPendingHandover(store, row.id).catch(() => undefined);
     return { ...result, cancelled: true };
   }
-  await handoverFollowUp(store, api, config, row, result, logger);
+  await handoverFollowUp(store, api, config, row, result, logger, "saved-result");
   return result;
 }
 
@@ -1417,6 +1423,7 @@ async function settleCiAbsent(
       logger,
       deployment: extras.piDeployment ?? pi.loadPiDeployment(),
       prevError: row.error ?? extras.previousError ?? null,
+      isCancelRequested: () => store.isCancelRequested(row.id),
       provenance: extras.provenance ?? store.provenance,
       forgeKind: config.forge,
       recordFindings:
@@ -1771,6 +1778,7 @@ export async function processEngineTick(
             logger,
             deployment: extras.piDeployment ?? pi.loadPiDeployment(),
             prevError: row.error ?? extras.previousError ?? null,
+            isCancelRequested: () => store.isCancelRequested(row.id),
             persist: runExtras.persistResult,
             abortSignal: abort.signal,
             ...(extras.processShutdownSignal ? { processShutdownSignal: extras.processShutdownSignal } : {}),
@@ -1865,7 +1873,7 @@ export async function processEngineTick(
       // pending handover and skip the follow-up, mirroring publishAndCompleteJob.
       await clearPendingHandover(store, row.id).catch(() => undefined);
     } else {
-      await handoverFollowUp(store, api, config, row, result, logger);
+      await handoverFollowUp(store, api, config, row, result, logger, "direct");
     }
     if (extras.breaker) extras.breaker.recordModelReached();
     else await store.recordRoleSuccess("engine");
@@ -1888,6 +1896,40 @@ export async function processEngineTick(
           : `engine job ${row.jobKey} failed: ${baseMessage}${triedSuffix ? ` ${triedSuffix}` : ""}`
     );
     stopHeartbeat();
+    if (
+      !shutdown &&
+      !abort.signal.aborted &&
+      (await handlePiVisibilityTickError(
+        {
+          store,
+          row,
+          leasedBy,
+          nowMs: () => extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now(),
+          role: "engine",
+          logger,
+          onCancel: () =>
+            settleEngineRateLimitCancel(
+              store,
+              row,
+              leasedBy,
+              logger,
+              extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now()
+            ),
+          onExhausted: (reason) =>
+            settleEngineVisibilityExhausted({
+              store,
+              row,
+              leasedBy,
+              logger,
+              reason,
+              harnessMode: config.harnessMode,
+            }),
+        },
+        err
+      ))
+    ) {
+      return "processed";
+    }
     if (!shutdown && !abort.signal.aborted) {
       const credit = await settlePiCreditFailure({
         store,
@@ -2035,48 +2077,22 @@ export async function processEngineTick(
       // Rate-limit give-up settles best-effort: GitHub writes run while the
       // limit is still active, so they must never fail the settle or cost an
       // attempt. The ledger reason stays the rate-limit reason for requeue.
-      try {
-        await store.saveResult(row.id, leasedBy, {
-          kind: "error",
-          error: decision.reason,
-          harnessMode: config.harnessMode ?? "legacy",
-        });
-      } catch (saveErr) {
-        logger(`engine rate-limit exhaust failed ${row.jobKey}: ${errorMessage(saveErr)}`);
+      const settled = await settleEngineRateLimitGiveUp({
+        store,
+        api,
+        config,
+        row,
+        leasedBy,
+        logger,
+        reason: decision.reason,
+        settleCancel: () => settleEngineRateLimitCancel(store, row, leasedBy, logger, nowMs),
+      });
+      if (!settled) {
         try {
           await store.expireLease(row.id, leasedBy, new Date(nowMs), failedRunnerNameForRetry(config, err));
         } catch (expireErr) {
           logger(`engine expire failed ${row.jobKey}: ${errorMessage(expireErr)}`);
         }
-        return "processed";
-      }
-      if (await settleEngineRateLimitCancel(store, row, leasedBy, logger, nowMs)) return "processed";
-      try {
-        const current = await store.get(row.id);
-        if (current) {
-          try {
-            const published = await publishAndCompleteJob(store, api, config, current, logger);
-            recordJobCompleted(current.kind, publishedJobResult(current, published));
-          } catch (publishErr) {
-            // Best-effort while still rate-limited: settle the ledger
-            // without GitHub so no attempt is used.
-            logger(`engine rate-limit publish best-effort ${row.jobKey}: ${errorMessage(publishErr)}`);
-            try {
-              const after = await store.get(row.id);
-              if (after && after.leasedBy === leasedBy && hasPersistedResult(after)) {
-                await store
-                  .markPublishedWithHandover(row.id, leasedBy, { state: "failed", reason: decision.reason }, "skipped")
-                  .catch(() => undefined);
-                recordJobCompleted(row.kind, "failed");
-              }
-            } catch {
-              // Best-effort: the saved rate-limit reason already settles.
-            }
-          }
-        }
-        logger(`github-rate-limit-exhausted ${row.jobKey}: ${decision.reason}`);
-      } catch (exhaustErr) {
-        logger(`engine rate-limit exhaust failed ${row.jobKey}: ${errorMessage(exhaustErr)}`);
       }
       return "processed";
     }

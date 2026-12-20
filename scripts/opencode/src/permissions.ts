@@ -4,6 +4,9 @@ import { errorMessage } from "./util/error.ts";
 
 export type { CollaboratorPermission };
 
+/** Review refusal reason for a fork author without write access to the base repository. */
+export const PR_AUTHOR_CANNOT_PUSH = "PR author cannot push to the base repository";
+
 export type PermissionApi = {
   getCollaboratorPermission(owner: string, repo: string, username: string): Promise<CollaboratorPermission>;
   /** GitHub only: the permissions an App's installations hold, e.g. `{ contents: "write" }`. */
@@ -290,13 +293,50 @@ export async function senderCanSteer(
   return canPush(api, owner, repo, login, rethrowRateLimit);
 }
 
+type PullAuthorPermissionApi = {
+  getCollaboratorPermission?: (
+    owner: string,
+    repo: string,
+    username: string
+  ) => Promise<CollaboratorPermission | undefined>;
+};
+
 /**
- * A pull's author can push to the base repository. A head branch that already
- * lives on the base repository is proof. A fork head is not: only the
- * collaborator lookup (`canPush`) counts there. An App manifest is never
- * consulted, because `GET /apps/{slug}` reports the permissions the app
- * requests, not a repo-scoped installation — anyone can mint an app requesting
- * `contents: write` and open a fork PR as `<app>[bot]`.
+ * Tri-state fork-head author eligibility shared by `pullAuthorCanPush` and
+ * due-work revalidation. A head branch that already lives on the base
+ * repository is `"yes"`; otherwise only the collaborator lookup counts, an App
+ * manifest is never consulted because `GET /apps/{slug}` reports the
+ * permissions the app requests, not a repo-scoped installation — anyone can
+ * mint an app requesting `contents: write` and open a fork PR as
+ * `<app>[bot]`. Only recognized GitHub rate limits throw so limit-aware
+ * callers can defer on them.
+ */
+export async function pullAuthorPushAccess(
+  api: PullAuthorPermissionApi | undefined,
+  owner: string,
+  repo: string,
+  pr: { user?: { login?: string } | null; head?: { repo?: { full_name?: string } | null } | null }
+): Promise<"yes" | "no" | "unavailable"> {
+  const headRepo = pr.head?.repo?.full_name;
+  if (typeof headRepo === "string" && headRepo.trim().toLowerCase() === `${owner}/${repo}`.toLowerCase()) {
+    return "yes";
+  }
+  const login = pr.user?.login;
+  if (typeof login !== "string" || !login.trim()) return "unavailable";
+  if (!api || typeof api.getCollaboratorPermission !== "function") return "unavailable";
+  try {
+    const permission = await api.getCollaboratorPermission(owner, repo, login.trim());
+    return hasWriteAccessFromPermission(permission) ? "yes" : "no";
+  } catch (err) {
+    if (isGithubRateLimitError(err) || isGithubRateLimitWaitError(err)) throw err;
+    return "unavailable";
+  }
+}
+
+/**
+ * Boolean wrapper around `pullAuthorPushAccess`; lookup failures, including
+ * recognized rate limits, fail closed as `false` for legacy and ordinary Pi
+ * callers.
  */
 export async function pullAuthorCanPush(
   api: Partial<PermissionApi> | undefined,
@@ -304,9 +344,11 @@ export async function pullAuthorCanPush(
   repo: string,
   pr: { user?: { login?: string } | null; head?: { repo?: { full_name?: string } | null } | null }
 ): Promise<boolean> {
-  const headRepo = pr.head?.repo?.full_name;
-  if (typeof headRepo === "string" && headRepo.toLowerCase() === `${owner}/${repo}`.toLowerCase()) return true;
-  return canPush(api, owner, repo, pr.user?.login);
+  try {
+    return (await pullAuthorPushAccess(api, owner, repo, pr)) === "yes";
+  } catch {
+    return false;
+  }
 }
 
 /**
