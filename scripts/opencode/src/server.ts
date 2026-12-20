@@ -69,7 +69,7 @@ import {
   isPiShutdownInterrupted,
   releasePiShutdownLease,
 } from "./pi_shutdown_contract.ts";
-import { handlePiVisibilityTickError } from "./pi_visibility_tick.ts";
+import { dueLeaseCurrent, handlePiVisibilityTickError } from "./pi_visibility_tick.ts";
 import type { EnqueueResult } from "./queue.ts";
 import { isQuotaWaitError, type QuotaCooldown } from "./quota.ts";
 import { handleReclaimPublishFailure } from "./reclaim_publish.ts";
@@ -1420,6 +1420,7 @@ async function settleCiAbsent(
       deployment: extras.piDeployment ?? pi.loadPiDeployment(),
       prevError: row.error ?? extras.previousError ?? null,
       isCancelRequested: () => store.isCancelRequested(row.id),
+      isDueLeaseCurrent: () => dueLeaseCurrent(store, row.id, leasedBy, row.payload),
       provenance: extras.provenance ?? store.provenance,
       forgeKind: config.forge,
       recordFindings:
@@ -1698,10 +1699,11 @@ export async function processEngineTick(
           }
           if (fresh.cancelRequested || hasPersistedResult(fresh)) return;
         }
-        await store.saveResult(row.id, leasedBy, {
+        const ack = (await store.saveResult(row.id, leasedBy, {
           ...persisted,
           harnessMode: effectiveConfig.harnessMode ?? "legacy",
-        });
+        })) as unknown;
+        if (ack === false) throw new Error(`cannot save result for job ${row.id}`);
       },
       recordSuggestions:
         extras.recordSuggestions ??
@@ -1775,6 +1777,7 @@ export async function processEngineTick(
             deployment: extras.piDeployment ?? pi.loadPiDeployment(),
             prevError: row.error ?? extras.previousError ?? null,
             isCancelRequested: () => store.isCancelRequested(row.id),
+            isDueLeaseCurrent: () => dueLeaseCurrent(store, row.id, leasedBy, row.payload),
             persist: runExtras.persistResult,
             abortSignal: abort.signal,
             ...(extras.processShutdownSignal ? { processShutdownSignal: extras.processShutdownSignal } : {}),
