@@ -702,6 +702,9 @@ describePg("Pi Gitea review recovery under the effective policy against real pos
           }) as PullReview;
         state.reviews.push(prior(301, 91, "2026-01-01T00:00:01Z", "prior one"));
         state.reviews.push(prior(302, 92, "2026-01-01T00:00:02Z", "prior two"));
+        // The seeded priors are themselves top-level reviews, so this
+        // row's own verdict raises the count by exactly one from here.
+        const seededTopReviews = topLevelReviews(state).length;
         let activeFault: Fault | undefined = (info) =>
           info.kind === "review" && info.topLevel ? "commit-then-throw" : "ok";
         const api = recordingForge(state, { fault: () => activeFault });
@@ -729,7 +732,7 @@ describePg("Pi Gitea review recovery under the effective policy against real pos
         // One inference; the inline and the top-level verdict committed
         // before the lost response; no status yet.
         expect(sessions).toBe(1);
-        expect(topLevelReviews(state)).toHaveLength(1);
+        expect(topLevelReviews(state)).toHaveLength(seededTopReviews + 1);
         expect(state.inlines).toHaveLength(1);
         expect(rowStatuses(state)).toEqual([]);
         // The interrupted older writer never saved a recovery outcome:
@@ -755,7 +758,7 @@ describePg("Pi Gitea review recovery under the effective policy against real pos
         // history: the new unproven risk is advisory, not repeated.
         expect(settled?.recoveryOutcome?.state).toBe("success");
         expect(settled?.recoveryOutcome?.statusDescription).toBe("1 non-blocking risk");
-        expect(topLevelReviews(state)).toHaveLength(1);
+        expect(topLevelReviews(state)).toHaveLength(seededTopReviews + 1);
         expect(state.inlines).toHaveLength(1);
         expect(rowStatuses(state)).toEqual([{ state: "success", description: "1 non-blocking risk" }]);
         expect(await countFollowUps()).toBe(1);
@@ -765,7 +768,7 @@ describePg("Pi Gitea review recovery under the effective policy against real pos
         await reclaimExpiredJobs(store, api, reclaimConfig, () => undefined);
         expect((await store.get(row.id))?.state).toBe("succeeded");
         expect(state.writes).toEqual(writesBefore);
-        expect(topLevelReviews(state)).toHaveLength(1);
+        expect(topLevelReviews(state)).toHaveLength(seededTopReviews + 1);
         expect(rowStatuses(state)).toHaveLength(1);
         expect(await countFollowUps()).toBe(1);
         expect(sessions).toBe(1);
