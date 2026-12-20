@@ -13,6 +13,19 @@
 import { buildPiAttemptStamp, type PiAttemptRole, type PiAttemptStamp } from "./pi_attempt.ts";
 import { hopCreditDeferral, hopTerminalResult, isPiHopPropagatedError } from "./pi_hop_continue.ts";
 import {
+  type PiHopAttemptOutcome,
+  type PiHopAttemptSettlement,
+  type PiHopGateResult,
+  piHopGateForRoute,
+  piHopSessionId,
+  piHopSettleOutcome,
+  resolvePiHopResetAtMs,
+} from "./pi_hop_gate.ts";
+
+export type { PiHopAttemptOutcome, PiHopAttemptSettlement, PiHopGateResult } from "./pi_hop_gate.ts";
+export { resolvePiHopResetAtMs } from "./pi_hop_gate.ts";
+
+import {
   checkPiHandoff,
   PI_CREDIT_EXHAUSTED_REASON,
   type PiAdapterKind,
@@ -62,6 +75,13 @@ export interface PiHopRequest {
     previous: { route: PiResolvedRoute; result: PiAdapterResult; stamp: PiAttemptStamp };
   }) => boolean | Promise<boolean>;
   holdUntilMs?: (route: PiResolvedRoute) => number | undefined | Promise<number | undefined>;
+  /** Recovery-aware gate (jumi#1413); replaces `holdUntilMs` when present. */
+  gateRoute?: (route: PiResolvedRoute) => PiHopGateResult | Promise<PiHopGateResult>;
+  /** Settle one attempt's provider outcome (jumi#1413); replaces `onCreditRejected`. */
+  onAttemptOutcome?: (
+    route: PiResolvedRoute,
+    outcome: PiHopAttemptOutcome
+  ) => PiHopAttemptSettlement | Promise<PiHopAttemptSettlement>;
   onCreditRejected?: (
     route: PiResolvedRoute,
     result: PiAdapterResult
@@ -101,30 +121,6 @@ export interface PiHopResult {
   holdUntilMs?: number;
 }
 
-function hopSessionId(factory: PiHopRequest["newSessionId"]): string {
-  try {
-    const custom = factory?.();
-    if (typeof custom === "string" && custom.trim()) return custom.trim();
-  } catch {}
-  try {
-    const uuid = globalThis.crypto?.randomUUID?.();
-    if (typeof uuid === "string" && uuid) return uuid;
-  } catch {}
-  return `pi-hop-${Date.now().toString(36)}-${Math.floor(Math.random() * 2 ** 32).toString(36)}`;
-}
-
-/** Resolve `retryAfterMs` against `nowMs`. Returns undefined when unstated. */
-export function resolvePiHopResetAtMs(result: PiAdapterResult, nowMs: number = Date.now()): number | undefined {
-  if (result.kind !== "quota") return undefined;
-  const quota = result.quota;
-  if (!quota) return undefined;
-  if (typeof quota.resetAtMs === "number" && Number.isFinite(quota.resetAtMs)) return quota.resetAtMs;
-  if (typeof quota.retryAfterMs === "number" && Number.isFinite(quota.retryAfterMs)) {
-    return nowMs + quota.retryAfterMs;
-  }
-  return undefined;
-}
-
 function isAllowedOutcomeForHop(kind: PiAdapterKind, retryable: boolean | undefined): boolean {
   // Hop on capacity/transport problems a different pool could fix, and on
   // provider safety/policy refusals (about this prompt, not the pool).
@@ -162,6 +158,28 @@ export async function runPiHop(request: PiHopRequest): Promise<PiHopResult> {
       ...(continuing ? { continuing } : {}),
       ...(statedQuotaResetAtMs !== undefined ? { statedQuotaResetAtMs } : {}),
     });
+  const gateForRoute = (route: PiResolvedRoute): Promise<PiHopGateResult> =>
+    piHopGateForRoute({ gateRoute: request.gateRoute, holdUntilMs: request.holdUntilMs, route, nowMs });
+  const settleOutcome = (
+    route: PiResolvedRoute,
+    result: PiAdapterResult | undefined,
+    kind: PiAdapterKind,
+    creditExhausted: boolean,
+    opts?: { swallow?: boolean }
+  ): Promise<void> =>
+    piHopSettleOutcome(
+      {
+        onAttemptOutcome: request.onAttemptOutcome,
+        onCreditRejected: request.onCreditRejected,
+        creditHeldUntil,
+        nowMs,
+      },
+      route,
+      result,
+      kind,
+      creditExhausted,
+      opts
+    );
 
   for (let index = 0; index < names.length; index++) {
     const name = (names[index] as string).trim();
@@ -250,9 +268,15 @@ export async function runPiHop(request: PiHopRequest): Promise<PiHopResult> {
         reason: `refused:destination-check:${message.slice(0, 120)}`,
       };
     }
-    const heldUntil = await request.holdUntilMs?.(route);
-    if (heldUntil !== undefined && heldUntil > nowMs()) {
-      creditHeldUntil.set(route.fundingPool, heldUntil);
+    let gate: PiHopGateResult;
+    try {
+      gate = await gateForRoute(route);
+    } catch (err) {
+      await settleOutcome(route, undefined, "provider-failure", false, { swallow: true });
+      throw err;
+    }
+    if (gate.kind === "held") {
+      creditHeldUntil.set(route.fundingPool, gate.untilMs);
       if (index + 1 < names.length) continue;
       const deferredHeld = deferral();
       if (deferredHeld) return deferredHeld;
@@ -267,6 +291,9 @@ export async function runPiHop(request: PiHopRequest): Promise<PiHopResult> {
         proceed = false;
       }
       if (!proceed) {
+        // No model call runs on this route: release any recovery claim
+        // without clearing or advancing the streak.
+        await settleOutcome(route, undefined, "provider-failure", false, { swallow: true });
         return {
           status: "failed",
           route: continuing.route,
@@ -282,19 +309,28 @@ export async function runPiHop(request: PiHopRequest): Promise<PiHopResult> {
         };
       }
     }
-    const heldAfterRetry = await request.holdUntilMs?.(route);
-    if (heldAfterRetry !== undefined && heldAfterRetry > nowMs()) {
-      creditHeldUntil.set(route.fundingPool, heldAfterRetry);
+    let gateAfterRetry: PiHopGateResult;
+    try {
+      gateAfterRetry = await gateForRoute(route);
+    } catch (err) {
+      await settleOutcome(route, undefined, "provider-failure", false, { swallow: true });
+      throw err;
+    }
+    if (gateAfterRetry.kind === "held") {
+      creditHeldUntil.set(route.fundingPool, gateAfterRetry.untilMs);
       continue;
     }
     // Fresh provider session per attempt: never replay opaque tool ids or
     // ambiguous side effects from a previous attempt.
-    const sessionId = hopSessionId(request.newSessionId);
+    const sessionId = piHopSessionId(request.newSessionId);
     let result: PiAdapterResult;
     try {
       result = await request.invoke(route, { sessionId, attemptIndex: index });
     } catch (err) {
-      if (isPiHopPropagatedError(err)) throw err;
+      if (isPiHopPropagatedError(err)) {
+        await settleOutcome(route, undefined, "provider-failure", false, { swallow: true });
+        throw err;
+      }
       const message = err instanceof Error ? err.message : String(err);
       const stamp = buildPiAttemptStamp({
         route,
@@ -302,6 +338,7 @@ export async function runPiHop(request: PiHopRequest): Promise<PiHopResult> {
         outcome: "provider-failure",
       });
       attempts.push({ route: route.name, sessionId, stamp, kind: "provider-failure" });
+      await settleOutcome(route, undefined, "provider-failure", false, { swallow: true });
       return {
         status: "failed",
         route,
@@ -320,6 +357,11 @@ export async function runPiHop(request: PiHopRequest): Promise<PiHopResult> {
       usage: result.usage ?? undefined,
     });
     attempts.push({ route: route.name, sessionId, stamp, kind });
+    // Recovery settlement rides the provider outcome of this invoke, before
+    // any hop/job continuation: a completed response clears even if the
+    // job later fails locally, and confirmed credit exhaustion on any turn
+    // of the attempt was already flagged by the invoke wrapper.
+    await settleOutcome(route, result, kind, kind === "quota" && result.quota?.reason === PI_CREDIT_EXHAUSTED_REASON);
     if (kind === "ok") {
       return { status: "ok", route, result, stamp, attempts, exhaustedPools: [...exhaustedPools] };
     }
@@ -330,10 +372,6 @@ export async function runPiHop(request: PiHopRequest): Promise<PiHopResult> {
       // pool still reports the backoff the provider stated.
       const resetAtMs = resolvePiHopResetAtMs(result, nowMs());
       if (resetAtMs !== undefined && statedQuotaResetAtMs === undefined) statedQuotaResetAtMs = resetAtMs;
-      if (result.quota?.reason === PI_CREDIT_EXHAUSTED_REASON && request.onCreditRejected) {
-        const creditUntil = await request.onCreditRejected(route, result);
-        if (creditUntil !== undefined && creditUntil > nowMs()) creditHeldUntil.set(route.fundingPool, creditUntil);
-      }
       exhaustedPools.add(route.fundingPool);
       if (index + 1 < names.length) {
         continuing = { route, result, stamp };
