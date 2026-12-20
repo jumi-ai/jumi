@@ -171,12 +171,21 @@ function recordingForge(
       const decision = decide({ kind: "review", topLevel });
       if (decision === "throw-before") throw new Error("injected write failure before commit");
       const reviewId = state.reviews.length + 201;
+      // Real forges stamp every submitted review (and its inlines) with
+      // creation/submission times (`toPullReview`/`toInlineComment` in
+      // `api.ts` carry them through); strict recovery places a separate
+      // empty-body inline container inside the recovering row's window
+      // by that stamp, so an unstamped container withholds the outcome.
+      const submittedAt = new Date().toISOString();
       state.reviews.push({
         id: reviewId,
         body,
         user: { login: BOT },
         state: "APPROVED",
         commit_id: headSha(),
+        submitted_at: submittedAt,
+        updated_at: submittedAt,
+        created_at: submittedAt,
       } as PullReview);
       const reviewComments =
         (review as { comments?: Array<{ path?: string; body?: string; new_position?: number }> }).comments ?? [];
@@ -189,6 +198,8 @@ function recordingForge(
           new_position: inline.new_position,
           pull_request_review_id: reviewId,
           user: { login: BOT },
+          created_at: submittedAt,
+          updated_at: submittedAt,
           html_url: `https://gitea.example/${OWNER}/${REPO}/pulls/${PR}#issuecomment-${id}`,
         } as InlineComment);
       }
@@ -202,7 +213,16 @@ function recordingForge(
     createIssueComment: async (_owner, _repo, _index, body) => {
       const decision = decide({ kind: "comment", topLevel: body.includes("### Jumi review") });
       if (decision === "throw-before") throw new Error("injected write failure before commit");
-      state.comments.push(makeComment({ id: ++commentId, body, user: makeUser({ login: BOT }) }));
+      const createdAt = new Date().toISOString();
+      state.comments.push(
+        makeComment({
+          id: ++commentId,
+          body,
+          user: makeUser({ login: BOT }),
+          created_at: createdAt,
+          updated_at: createdAt,
+        })
+      );
       state.writes.comments += 1;
       if (decision === "commit-then-throw") throw new Error("injected lost POST response");
       return state.comments[state.comments.length - 1]!;
