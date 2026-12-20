@@ -237,6 +237,23 @@ export async function canPush(
   }
 }
 
+/**
+ * Throwing twin of `canPush`: a successful read answers conclusively
+ * (readable `read`/`none` is `false`), while a missing method or thrown
+ * lookup rethrows instead of reading as `false`. Blank login stays `false`.
+ */
+async function canPushStrict(
+  api: Partial<PermissionApi> | undefined,
+  owner: string,
+  repo: string,
+  login: string | undefined
+): Promise<boolean> {
+  if (typeof login !== "string" || !login.trim()) return false;
+  if (!api || typeof api.getCollaboratorPermission !== "function")
+    throw new Error("collaborator permission API unavailable");
+  return hasWriteAccessFromPermission(await api.getCollaboratorPermission(owner, repo, login.trim()));
+}
+
 /** Whole-login match against a configured list: case-insensitive, surrounding space ignored. */
 export function isListedLogin(login: string | undefined | null, logins: readonly string[] | undefined): boolean {
   const key = loginKey(login);
@@ -287,10 +304,38 @@ export async function senderCanSteer(
   trustedSenderLogins?: readonly string[] | null,
   rethrowRateLimit = false
 ): Promise<boolean> {
-  if (trustedSenderLogins == null) return canPush(api, owner, repo, login, rethrowRateLimit);
+  return senderCanSteerCore(login, trustedSenderLogins, () => canPush(api, owner, repo, login, rethrowRateLimit));
+}
+
+/**
+ * Throwing twin of `senderCanSteer` (jumi#1443): configured trust-list
+ * answers stay conclusive with no lookup; only an unconfigured policy
+ * (`undefined`/blank-only) runs the collaborator check, and there a
+ * missing method or thrown read rethrows instead of a conclusive denial.
+ */
+export async function senderCanSteerStrict(
+  api: Partial<PermissionApi> | undefined,
+  owner: string,
+  repo: string,
+  login: string | undefined,
+  trustedSenderLogins?: readonly string[] | null
+): Promise<boolean> {
+  return senderCanSteerCore(login, trustedSenderLogins, () => canPushStrict(api, owner, repo, login));
+}
+
+/**
+ * Shared steer policy: a configured list answers with no lookup; an
+ * unconfigured one (`null`/`undefined`/blank-only) delegates to `lookup`.
+ */
+async function senderCanSteerCore(
+  login: string | undefined,
+  trustedSenderLogins: readonly string[] | null | undefined,
+  lookup: () => Promise<boolean>
+): Promise<boolean> {
+  if (trustedSenderLogins == null) return lookup();
   if (trustedSenderLogins.length === 0) return false;
   if (hasTrustedSenders(trustedSenderLogins)) return isListedLogin(login, trustedSenderLogins);
-  return canPush(api, owner, repo, login, rethrowRateLimit);
+  return lookup();
 }
 
 type PullAuthorPermissionApi = {

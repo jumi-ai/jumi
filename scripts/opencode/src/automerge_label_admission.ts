@@ -4,7 +4,7 @@ import {
   hasLabelCaseInsensitive,
   resolveLabelNames,
 } from "./automerge_decision.ts";
-import { senderCanSteer } from "./permissions.ts";
+import { senderCanSteerStrict } from "./permissions.ts";
 import type { Forge, IssueTimelineEvent } from "./ports.ts";
 import { compileReviewExcludePatterns, partitionReviewExcludedFiles, type RepoSettingsLoad } from "./repo_settings.ts";
 import { errorMessage } from "./util/error.ts";
@@ -186,9 +186,13 @@ export async function findLabelAdder(
  * whoever added it (safe direction). `automerge` only counts when the person
  * who added it passes the same sender check a handover needs today
  * (`TRUSTED_SENDER_LOGINS` when set, write access otherwise). Fail closed:
- * an unreadable history or an untrusted labeller never schedules. Shared by
- * the schedule/restore paths and the settings-preserve gate so the trust
- * check lives in one place.
+ * an unreadable history or an untrusted labeller never schedules. When the
+ * effective trust list requires the collaborator lookup, an unreadable
+ * lookup (missing method or a thrown read) is `unreadable`, never a
+ * conclusive denial — only a successful read with no write access (or a
+ * configured trust-list answer, which needs no lookup) decides `admitted`
+ * conclusively. Shared by the schedule/restore paths and the
+ * settings-preserve gate so the trust check lives in one place.
  */
 export async function isAutomergeLabelAdmitted(opts: {
   api: Pick<AutomergeApi, "listIssueTimeline" | "getCollaboratorPermission">;
@@ -236,7 +240,14 @@ export async function isAutomergeLabelAdmitted(opts: {
   }
   try {
     const api = opts.api as Partial<Pick<Forge, "getCollaboratorPermission">>;
-    const admitted = await senderCanSteer(api, opts.owner, opts.repo, adder, opts.trustedSenderLogins);
+    // Strict lookup: `canPush` behind `senderCanSteer` swallows every
+    // collaborator failure into `false`, which would read as a conclusive
+    // "labeller not admitted" and let strict hold resolution derive plain
+    // success where a label-forced hold may apply (jumi#1443). The strict
+    // twin rethrows on a missing method or a failed read so the catch
+    // below marks the verdict unreadable; admitted stays fail-closed
+    // (`false`) for every non-strict caller.
+    const admitted = await senderCanSteerStrict(api, opts.owner, opts.repo, adder, opts.trustedSenderLogins);
     return admitted ? { admitted: true, adder } : { admitted: false, adder };
   } catch (err) {
     log(`automerge sender check failed for ${opts.owner}/${opts.repo}#${opts.prNumber}: ${errorMessage(err)}`);

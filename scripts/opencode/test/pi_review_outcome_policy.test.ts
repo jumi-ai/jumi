@@ -791,6 +791,80 @@ describe("Pi review policy recovery (jumi#1382)", () => {
     await expect(resolve(false)).resolves.toMatchObject({ holdOptedIn: false, holdForcedByLabel: false });
   });
 
+  test("strict hold resolution throws when the collaborator permission lookup is unreadable", async () => {
+    // The collaborator half of the timeline case above (jumi#1443): with
+    // no configured trust list (`holdTrusted: undefined`, e.g. an unset
+    // deployment list) label admission falls back to the collaborator
+    // lookup, and `canPush` swallows its failures into `false`. Strict
+    // recovery must throw on a thrown or missing lookup instead of
+    // predicting no hold; a successful read decides conclusively and a
+    // configured trust-list denial needs no lookup at all.
+    const timeline = async () =>
+      [{ event: "labeled", label: { name: "automerge" }, actor: { login: "carol" } }] as never;
+    const resolve = (
+      api: Parameters<typeof resolveReviewStatusHold>[0]["api"],
+      holdTrusted: readonly string[] | undefined,
+      strictLatch?: boolean
+    ) =>
+      resolveReviewStatusHold({
+        api,
+        owner: OWNER,
+        repo: REPO,
+        prNumber: 7,
+        botUsername: BOT,
+        pr: { labels: [{ name: "automerge" }], title: "Add thing", body: "", head: { ref: "feat" } },
+        policy: {
+          blockingQuestionAuthors: [],
+          suggestionCap: 5,
+          settingsForHold: validSettings("automerge: true\n"),
+          holdTrusted,
+          defaultBranch: "main",
+        },
+        automergeEnabled: true,
+        ...(strictLatch !== undefined ? { strictLatch } : {}),
+      });
+    const throwing = {
+      listIssueTimeline: timeline,
+      getCollaboratorPermission: async () => {
+        throw new Error("503 collaborator permission down");
+      },
+    };
+    await expect(resolve(throwing, undefined, true)).rejects.toThrow(/label admission unreadable/);
+    // Non-strict resolution keeps the publisher's fail-closed no-hold answer.
+    await expect(resolve(throwing, undefined)).resolves.toMatchObject({ holdOptedIn: false, holdForcedByLabel: false });
+    await expect(resolve(throwing, undefined, false)).resolves.toMatchObject({
+      holdOptedIn: false,
+      holdForcedByLabel: false,
+    });
+    // A missing lookup method is unreadable too, not a conclusive denial.
+    await expect(resolve({ listIssueTimeline: timeline }, undefined, true)).rejects.toThrow(
+      /label admission unreadable/
+    );
+    // Readable answers decide: write admits (label-forced hold), read denies.
+    const readable = (permission: string) => ({
+      listIssueTimeline: timeline,
+      getCollaboratorPermission: async () => ({ permission, role_name: permission }),
+    });
+    await expect(resolve(readable("write"), undefined, true)).resolves.toMatchObject({
+      holdOptedIn: true,
+      holdForcedByLabel: true,
+    });
+    await expect(resolve(readable("read"), undefined, true)).resolves.toMatchObject({
+      holdOptedIn: false,
+      holdForcedByLabel: false,
+    });
+    // Configured trust-list answers never consult the lookup, so the
+    // throwing collaborator read cannot make them unreadable.
+    await expect(resolve(throwing, ["alice"], true)).resolves.toMatchObject({
+      holdOptedIn: false,
+      holdForcedByLabel: false,
+    });
+    await expect(resolve(throwing, ["carol"], true)).resolves.toMatchObject({
+      holdOptedIn: true,
+      holdForcedByLabel: true,
+    });
+  });
+
   test("final posted status models suggestion holds, skip notes, maintainer hold and incomplete-no-findings", () => {
     const policy = {
       blockingQuestionAuthors: [] as string[],
