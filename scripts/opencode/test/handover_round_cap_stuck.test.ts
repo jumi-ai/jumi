@@ -386,6 +386,57 @@ describe("GitHub Pi round-cap handover settlement (#1420)", () => {
     expect(await store.readIssueSkipLatch(OWNER, REPO, ISSUE)).toEqual({ generation: 1, skipReason: null });
   });
 
+  test("a reset between the round read and settlement cannot re-latch the spent round", async () => {
+    const store = new MemoryReviewJobStore();
+    await seedLatch(store, 3);
+    const row = await publishedPiRow(store, "d-round-reset-race");
+    await recordPendingHandover(store, row.id, "posted");
+    // The round read returns the spent round, then a reset (generation bump,
+    // cleared cells and sit) lands before the settlement fence is checked.
+    const originalGet = store.skipLatches.get.bind(store.skipLatches);
+    let cleared = false;
+    store.skipLatches.get = async (...args: Parameters<typeof originalGet>) => {
+      const record = await originalGet(...args);
+      if (!cleared && (record.followup as { round?: number }).round === 3) {
+        cleared = true;
+        await store.clearIssueSkipLatch(OWNER, REPO, ISSUE);
+      }
+      return record;
+    };
+    const drained = await resumePendingHandoffs(
+      store,
+      githubApi(),
+      makeConfig({ forge: "github", botUsername: "jumi" }),
+      () => {}
+    );
+    expect(cleared).toBe(true);
+    expect(drained).toEqual({ completed: 1, failed: 0 });
+    expect(await store.readIssueSkipLatch(OWNER, REPO, ISSUE)).toEqual({ generation: 1, skipReason: null });
+    expect(await store.sits.get(OWNER, REPO, ISSUE)).toBeUndefined();
+    expect(store.rows.some((entry) => entry.kind === "follow-up")).toBe(false);
+  });
+
+  test("settlement with a stale expected round retires without latching", async () => {
+    const store = new MemoryReviewJobStore();
+    await seedLatch(store, 3);
+    const row = await publishedPiRow(store, "d-expected-round");
+    // Round cleared without a generation bump: the observed-round fence
+    // alone must keep the settlement from latching spent evidence.
+    await store.skipLatches.put({ owner: OWNER, repo: REPO, issueNumber: ISSUE }, { followup: {} });
+    const outcome = await store.settleBlockingRoundCapHandover({
+      owner: OWNER,
+      repo: REPO,
+      issueNumber: ISSUE,
+      prNumber: PR,
+      reviewJobId: row.id,
+      expectedGeneration: 0,
+      expectedRound: 3,
+    });
+    expect(outcome).toBe("stale");
+    expect(await store.readIssueSkipLatch(OWNER, REPO, ISSUE)).toEqual({ generation: 0, skipReason: null });
+    expect(await store.sits.get(OWNER, REPO, ISSUE)).toBeUndefined();
+  });
+
   test("same-SHA re-review alone never resets the counter; kick at 3/3 then 1/3 enqueues again", async () => {
     const { store, row } = await latchedStore(3);
     expect((await readFollowUpLatch(store.skipLatches, { owner: OWNER, repo: REPO, issueNumber: ISSUE })).round).toBe(
@@ -558,6 +609,33 @@ describe("round-cap superseded reviews cannot latch or enqueue (#1440)", () => {
     expect(store.rows.some((entry) => entry.kind === "follow-up")).toBe(false);
     expect(await store.readIssueSkipLatch(OWNER, REPO, ISSUE)).toEqual({ generation: 0, skipReason: null });
     expect(await store.sits.get(OWNER, REPO, ISSUE)).toBeUndefined();
+  });
+
+  test("unreadable settings still retire a superseded pending obligation", async () => {
+    const store = new MemoryReviewJobStore();
+    await seedLatch(store, 3);
+    const row = await publishedPiRow(store, "d-superseded-unreadable");
+    await recordPendingHandover(store, row.id, "posted");
+    pushNewerGreenReviewRow(store, row);
+    // Supersession is ledger-only evidence: it retires the obligation even
+    // though the unreadable-settings hold would otherwise throw forever.
+    const drained = await resumePendingHandoffs(
+      store,
+      githubApi({ repoFileThrows: true }),
+      makeConfig({ forge: "github", botUsername: "jumi" }),
+      () => {}
+    );
+    expect(drained).toEqual({ completed: 1, failed: 0 });
+    expect(await store.readIssueSkipLatch(OWNER, REPO, ISSUE)).toEqual({ generation: 0, skipReason: null });
+    expect(await store.sits.get(OWNER, REPO, ISSUE)).toBeUndefined();
+    expect(store.rows.some((entry) => entry.kind === "follow-up")).toBe(false);
+    const second = await resumePendingHandoffs(
+      store,
+      githubApi({ repoFileThrows: true }),
+      makeConfig({ forge: "github", botUsername: "jumi" }),
+      () => {}
+    );
+    expect(second).toEqual({ completed: 0, failed: 0 });
   });
 });
 
@@ -1098,6 +1176,24 @@ describe("board round-cap sit repair and zero display (#1420)", () => {
     await strong.sits.remember(OWNER, REPO, ISSUE, "no-changes");
     await buildBoardGroups(strong, "github", null, { feedbackCeilingFor: async () => 3 });
     expect(await strong.sits.get(OWNER, REPO, ISSUE)).toMatchObject({ reason: "no-changes" });
+  });
+
+  test("a closed latched issue is not resurrected by board-read sit repair", async () => {
+    const store = new MemoryReviewJobStore();
+    await store.setIssueSkipReason(OWNER, REPO, ISSUE, TOO_MANY_FOLLOWUP_ROUNDS);
+    await store.sits.remember(OWNER, REPO, ISSUE, "implement-latch");
+    // The close handler clears the sit and records the closure; the latch
+    // row keeps the stuck reason. The next board read must not re-create
+    // the sit the close handler just deleted.
+    await store.sits.clear(OWNER, REPO, ISSUE);
+    await store.sits.markPullClosed?.(OWNER, REPO, ISSUE);
+    const groups = await buildBoardGroups(store, "github", null, { feedbackCeilingFor: async () => 3 });
+    expect(await store.sits.get(OWNER, REPO, ISSUE)).toBeUndefined();
+    expect(groups.needs_kick.some((entry) => entry.number === ISSUE)).toBe(false);
+    expect(groups.sitting.some((entry) => entry.number === ISSUE)).toBe(false);
+    expect(await store.readIssueSkipLatch(OWNER, REPO, ISSUE)).toMatchObject({
+      skipReason: TOO_MANY_FOLLOWUP_ROUNDS,
+    });
   });
 
   test("a failed restore retains the latch and retries on the next read", async () => {
@@ -1984,6 +2080,22 @@ describe("round-cap fail-closed follow-ups (#1440 round 5)", () => {
       },
     };
     const restored = await repairBoardRoundCapSits(store as never, new Set());
+    expect(restored).toEqual([]);
+    expect(remembered).toBe(false);
+  });
+
+  test("sit repair skips a closed latched issue even when its sit is missing", async () => {
+    let remembered = false;
+    const store = {
+      listRoundCapLatchedIssues: async () => [{ owner: OWNER, repo: REPO, issueNumber: ISSUE }],
+      sits: {
+        get: async () => undefined,
+        remember: async () => {
+          remembered = true;
+        },
+      },
+    };
+    const restored = await repairBoardRoundCapSits(store as never, new Set(), new Set([`${OWNER}/${REPO}#${ISSUE}`]));
     expect(restored).toEqual([]);
     expect(remembered).toBe(false);
   });

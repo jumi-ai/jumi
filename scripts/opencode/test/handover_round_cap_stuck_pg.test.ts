@@ -283,6 +283,59 @@ describePg("GitHub Pi round-cap settlement and kick against real postgres (#1420
     expect(await store.sits.get(OWNER, REPO, ISSUE)).toBeUndefined();
   });
 
+  test("settlement folds sit case: a mixed-case stronger sit wins, a mixed-case implement-latch updates in place", async () => {
+    await seedLatch(3);
+    const row = await pendingRow("pg-case-strong-d1");
+    // Stronger sit stored under a different case than the review row.
+    await sql.unsafe(
+      `INSERT INTO router_sits (owner, repo, number, reason, decided_at, updated_at) VALUES ($1, $2, $3, 'no-changes', NOW(), NOW())`,
+      [OWNER.toUpperCase(), REPO.toUpperCase(), ISSUE]
+    );
+    const stale = await store.settleBlockingRoundCapHandover({
+      owner: OWNER,
+      repo: REPO,
+      issueNumber: ISSUE,
+      prNumber: PR,
+      reviewJobId: row.id,
+      expectedGeneration: 0,
+      expectedRound: 3,
+    });
+    expect(stale).toBe("stale");
+    expect(await store.readIssueSkipLatch(OWNER, REPO, ISSUE)).toEqual({ generation: 0, skipReason: null });
+    expect(await store.sits.get(OWNER, REPO, ISSUE)).toMatchObject({ reason: "no-changes" });
+    const sitRows = asRows<{ reason: unknown }>(
+      await sql.unsafe(`SELECT reason FROM router_sits WHERE number = $1`, [ISSUE])
+    );
+    expect(sitRows.map((entry) => String(entry.reason))).toEqual(["no-changes"]);
+
+    // A mixed-case `implement-latch` sit settles by updating that row, not
+    // by inserting a second folded duplicate beside it.
+    await sql.unsafe(
+      `TRUNCATE review_jobs, issue_skip_latches, router_sits, review_handover_pending RESTART IDENTITY CASCADE`
+    );
+    await seedLatch(3);
+    const row2 = await pendingRow("pg-case-latch-d1");
+    await sql.unsafe(
+      `INSERT INTO router_sits (owner, repo, number, reason, decided_at, updated_at) VALUES ($1, $2, $3, 'implement-latch', NOW(), NOW())`,
+      [OWNER.toUpperCase(), REPO.toUpperCase(), ISSUE]
+    );
+    const settled = await store.settleBlockingRoundCapHandover({
+      owner: OWNER,
+      repo: REPO,
+      issueNumber: ISSUE,
+      prNumber: PR,
+      reviewJobId: row2.id,
+      expectedGeneration: 0,
+      expectedRound: 3,
+    });
+    expect(settled).toBe("settled");
+    expect(await store.sits.get(OWNER, REPO, ISSUE)).toMatchObject({ reason: "implement-latch" });
+    const latchRows = asRows<{ reason: unknown }>(
+      await sql.unsafe(`SELECT reason FROM router_sits WHERE number = $1`, [ISSUE])
+    );
+    expect(latchRows.map((entry) => String(entry.reason))).toEqual(["implement-latch"]);
+  });
+
   test("synthetic kick without a terminal worker resets in one transaction and dedupes by key", async () => {
     const state: ForgeState = { comments: [], statuses: [] };
     const api = githubApi(state);

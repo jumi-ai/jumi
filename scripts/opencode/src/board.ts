@@ -832,7 +832,7 @@ export async function buildBoardGroups(
   }
   const sitting: BoardItem[] = [];
   // Repair missing round-cap sits; failures retry on the next read.
-  sits.push(...(await roundCap.repairBoardRoundCapSits(store, inflightKeys)));
+  sits.push(...(await roundCap.repairBoardRoundCapSits(store, inflightKeys, closedKeys)));
   // Resolve stuck reasons up front so an implement-latch sit on a
   // conflict-capped latch names conflict resolution in its kick effect.
   const stuckReasons = new Map<string, { skipReason: string | null; generation?: number }>();

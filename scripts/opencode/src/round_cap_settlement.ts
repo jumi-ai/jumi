@@ -25,6 +25,12 @@ export interface RoundCapHandoverSettlementInput {
   reviewJobId: number;
   /** Issue latch generation read when the cap decision was made. */
   expectedGeneration: number;
+  /**
+   * Follow-up round observed at the cap decision. When present, the stored
+   * round must still meet it inside the settlement, so a round clear that
+   * lands without a generation bump cannot re-latch from spent evidence.
+   */
+  expectedRound?: number;
 }
 
 export type RoundCapHandoverSettlementOutcome = "settled" | "stale" | "busy";
@@ -55,9 +61,27 @@ function hasNewerTerminalReview(rows: readonly ReviewJobRecord[], input: RoundCa
   );
 }
 
+/** Follow-up round stored in one latch cell (object or JSON text). */
+function followupRound(cell: unknown): number {
+  let parsed: unknown = cell;
+  if (typeof parsed === "string") {
+    try {
+      parsed = JSON.parse(parsed);
+    } catch {
+      return 0;
+    }
+  }
+  if (!parsed || typeof parsed !== "object") return 0;
+  const round = Number((parsed as { round?: unknown }).round);
+  return Number.isFinite(round) ? round : 0;
+}
+
 /** Structural view of the memory store internals the settlement needs. */
 interface MemoryStoreInternals {
   rows: ReviewJobRecord[];
+  skipLatches?: {
+    get(key: { owner: string; repo: string; issueNumber: number }): Promise<{ followup: unknown }>;
+  };
   sits: {
     get(owner: string, repo: string, number: number): Promise<{ reason: string } | undefined>;
     remember(owner: string, repo: string, number: number, reason: "implement-latch"): Promise<void>;
@@ -92,6 +116,15 @@ export async function memorySettleRoundCapHandover(
     if (latch.generation !== input.expectedGeneration) {
       clearPending();
       return "stale";
+    }
+    if (input.expectedRound !== undefined) {
+      const cells = internals.skipLatches
+        ? await internals.skipLatches.get({ owner: input.owner, repo: input.repo, issueNumber: input.issueNumber })
+        : undefined;
+      if (!cells || followupRound(cells.followup) < input.expectedRound) {
+        clearPending();
+        return "stale";
+      }
     }
     if (latch.skipReason !== null && latch.skipReason !== TOO_MANY_FOLLOWUP_ROUNDS_REASON) {
       clearPending();
@@ -199,9 +232,9 @@ export async function pgSettleRoundCapHandover(
       await clearPending();
       return "stale";
     }
-    const latchRows = asRows<{ generation: unknown; skip_reason: unknown }>(
+    const latchRows = asRows<{ generation: unknown; skip_reason: unknown; followup: unknown }>(
       await tx.unsafe(
-        `SELECT generation, skip_reason FROM issue_skip_latches WHERE owner = $1 AND repo = $2 AND issue_number = $3`,
+        `SELECT generation, skip_reason, followup FROM issue_skip_latches WHERE owner = $1 AND repo = $2 AND issue_number = $3`,
         [input.owner, input.repo, input.issueNumber]
       )
     );
@@ -215,18 +248,24 @@ export async function pgSettleRoundCapHandover(
       await clearPending();
       return "stale";
     }
+    if (input.expectedRound !== undefined && followupRound(latchRows[0]?.followup) < input.expectedRound) {
+      await clearPending();
+      return "stale";
+    }
     if (skipReason !== null && skipReason !== TOO_MANY_FOLLOWUP_ROUNDS_REASON) {
       await clearPending();
       return "stale";
     }
+    // Sits fold case everywhere else (`LOWER(owner)=LOWER($1)`): a stronger
+    // sit stored as `Acme/Demo` must win over a settlement for `acme/demo`,
+    // matching the memory store's case-insensitive sit key.
     const sitRows = asRows<{ reason: unknown }>(
-      await tx.unsafe(`SELECT reason FROM router_sits WHERE owner = $1 AND repo = $2 AND number = $3`, [
-        input.owner,
-        input.repo,
-        input.issueNumber,
-      ])
+      await tx.unsafe(
+        `SELECT reason FROM router_sits WHERE LOWER(owner) = LOWER($1) AND LOWER(repo) = LOWER($2) AND number = $3`,
+        [input.owner, input.repo, input.issueNumber]
+      )
     );
-    if (sitRows[0] && String(sitRows[0].reason) !== "implement-latch") {
+    if (sitRows.some((row) => String(row.reason) !== "implement-latch")) {
       await clearPending();
       return "stale";
     }
@@ -259,22 +298,41 @@ export async function pgSettleRoundCapHandover(
       await clearPending();
       return "stale";
     }
-    const sitUpsert = asRows<{ reason: unknown }>(
+    // Folded upsert like `pgRememberSitRow`: update the matching row only
+    // when every folded row is already `implement-latch`, otherwise insert.
+    // A stronger folded sit appearing after the read rolls the whole
+    // settlement back so no partial stop is exposed; the caller keeps the
+    // pending obligation and the next drain retires it as stale.
+    const lockedSitRows = asRows<{ reason: unknown }>(
       await tx.unsafe(
-        `INSERT INTO router_sits (owner, repo, number, reason, decided_at, updated_at)
-         VALUES ($1, $2, $3, 'implement-latch', NOW(), NOW())
-         ON CONFLICT (owner, repo, number)
-         DO UPDATE SET reason = EXCLUDED.reason, decided_at = EXCLUDED.decided_at, updated_at = NOW()
-         WHERE router_sits.reason = 'implement-latch'
-         RETURNING reason`,
+        `SELECT reason FROM router_sits WHERE LOWER(owner) = LOWER($1) AND LOWER(repo) = LOWER($2) AND number = $3 FOR UPDATE`,
         [input.owner, input.repo, input.issueNumber]
       )
     );
-    if (!sitUpsert[0]) {
-      // A stronger wait claimed the sit after the read: roll the whole
-      // settlement back so no partial stop is exposed; the caller keeps
-      // the pending obligation and the next drain retires it as stale.
+    if (lockedSitRows.some((row) => String(row.reason) !== "implement-latch")) {
       throw new Error("round-cap sit settlement raced a stronger wait");
+    }
+    if (lockedSitRows.length > 0) {
+      await tx.unsafe(
+        `UPDATE router_sits SET reason = 'implement-latch', decided_at = NOW(), updated_at = NOW()
+         WHERE LOWER(owner) = LOWER($1) AND LOWER(repo) = LOWER($2) AND number = $3 AND reason = 'implement-latch'`,
+        [input.owner, input.repo, input.issueNumber]
+      );
+    } else {
+      const sitUpsert = asRows<{ reason: unknown }>(
+        await tx.unsafe(
+          `INSERT INTO router_sits (owner, repo, number, reason, decided_at, updated_at)
+           VALUES ($1, $2, $3, 'implement-latch', NOW(), NOW())
+           ON CONFLICT (owner, repo, number)
+           DO UPDATE SET reason = EXCLUDED.reason, decided_at = EXCLUDED.decided_at, updated_at = NOW()
+           WHERE router_sits.reason = 'implement-latch'
+           RETURNING reason`,
+          [input.owner, input.repo, input.issueNumber]
+        )
+      );
+      if (!sitUpsert[0]) {
+        throw new Error("round-cap sit settlement raced a stronger wait");
+      }
     }
     await clearPending();
     return "settled";

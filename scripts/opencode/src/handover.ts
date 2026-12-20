@@ -4,8 +4,9 @@ import { MAX_CONFLICT_ROUNDS } from "./conflict.ts";
 import { MAX_FOLLOWUP_ROUNDS, readFollowUpLatch } from "./followup.ts";
 import { extractWorkingIssueNumber, isAssignedForeignPR, isJumiPrIdentity } from "./gitea_issues.ts";
 import {
-  hasNewerTerminalReview,
+  isSupersededGitHubPiReview,
   persistInsertSkipReason,
+  readRoundCapDecision,
   roundCapUnreadableHoldIssue,
 } from "./handover_round_cap_hold.ts";
 import { type HandoverPath, reportBlockingRoundCap } from "./handover_round_cap_report.ts";
@@ -26,7 +27,6 @@ import type { ReviewResult } from "./review.ts";
 import { handoverWakesFromFacts, type ReviewTrustCtx, resolveReviewFacts } from "./review_facts.ts";
 import type { ReviewJobRecord, ReviewJobStore } from "./review_jobs.ts";
 import type { ReviewRecord } from "./review_verdict_store.ts";
-import { roundCapCloserEligible } from "./round_cap_closer.ts";
 import { rememberMaintainerWaitBestEffort, rememberSitBestEffort } from "./router_sits.ts";
 import { upsertStuckText } from "./stuck.ts";
 import {
@@ -416,6 +416,12 @@ export async function enqueueFollowUpFromReview(
     );
     return logSkip("head moved");
   }
+  // Ledger-only supersession retires even under unreadable settings (see `isSupersededGitHubPiReview`).
+  if (
+    repoSettingsUnreadable &&
+    (await isSupersededGitHubPiReview(opts.store, opts.row, opts.forgeKind, usesGithubPickup))
+  )
+    return logSkip("superseded by newer review");
   // Unreadable settings: a still-current GitHub Pi cap candidate holds its
   // pending obligation (throw) instead of retiring on fallback evidence.
   if (repoSettingsUnreadable) {
@@ -618,29 +624,27 @@ export async function enqueueFollowUpFromReview(
     }
   }
 
-  const followUpLatch = await readFollowUpLatch(opts.store.skipLatches, {
-    owner: opts.row.owner,
-    repo: opts.row.repo,
+  // Generation-before-round fence and settle eligibility: see `readRoundCapDecision`.
+  const capDecision = await readRoundCapDecision({
+    store: opts.store,
+    row: opts.row,
+    pr,
+    closer,
+    foreign,
     issueNumber,
+    markdown: opts.markdown,
+    record,
+    trust: handoverTrust,
+    prAuthorLogin: pr.user?.login,
+    blockingAuthors: effectiveBlocking,
+    forgeKind: opts.forgeKind,
+    usesGithubPickup,
+    settingsInvalid: repoSettings.state === "invalid",
+    settingsUnreadable: repoSettingsUnreadable,
   });
+  const followUpLatch = capDecision.followUpLatch;
   if (followUpLatch.round >= policy.maxFollowupRounds) {
-    const forgeKind = (opts.forgeKind ?? "").trim().toLowerCase() || (usesGithubPickup ? "github" : "gitea");
-    const blockingReview =
-      isCurrentHeadFailureTrailer(opts.markdown, record, handoverTrust) ||
-      isBlockingQuestionTrailer(opts.markdown, pr.user?.login, effectiveBlocking, record, handoverTrust);
-    const reportable =
-      forgeKind === "github" && opts.row.harnessMode === "pi" && closer !== undefined && !foreign && blockingReview;
-    // #1420: still-current blocking GitHub Pi cap refusals latch atomically; busy work throws below so the pending obligation retries next drain. The generation fence is read with the round decision, before the forge calls, so a reset landing during them settles stale instead of re-latching.
-    const settleCandidate =
-      reportable &&
-      opts.row.kind === "review" &&
-      opts.row.state !== "cancelled" &&
-      opts.row.state !== "queued" &&
-      roundCapCloserEligible({ pull: pr, owner: opts.row.owner, repo: opts.row.repo, issueNumber: closer });
-    const settleEligible = settleCandidate && repoSettings.state !== "invalid" && !repoSettingsUnreadable;
-    const latchStateAtCapDecision = settleEligible
-      ? await opts.store.readIssueSkipLatch(opts.row.owner, opts.row.repo, issueNumber)
-      : undefined;
+    const latchStateAtCapDecision = capDecision.latchState;
     await upsertStuckText(
       opts.api,
       opts.row.owner,
@@ -675,12 +679,12 @@ export async function enqueueFollowUpFromReview(
       blockingAuthors: effectiveBlocking,
       logger: opts.logger,
     });
-    if (settleCandidate && repoSettingsUnreadable) {
+    if (capDecision.settleCandidate && repoSettingsUnreadable) {
       // Unreadable evidence: neither latch nor enqueue; throwing keeps the
       // pending obligation for the next drain, like the busy path below.
       throw new Error(`round-cap settings unreadable ${opts.row.owner}/${opts.row.repo}#${issueNumber}`);
     }
-    if (settleEligible && latchStateAtCapDecision) {
+    if (capDecision.settleEligible && latchStateAtCapDecision) {
       const outcome = await opts.store.settleBlockingRoundCapHandover({
         owner: opts.row.owner,
         repo: opts.row.repo,
@@ -688,10 +692,11 @@ export async function enqueueFollowUpFromReview(
         prNumber: pr.number,
         reviewJobId: opts.row.id,
         expectedGeneration: latchStateAtCapDecision.generation,
+        expectedRound: followUpLatch.round,
       });
       if (outcome === "busy") throw new Error(`round-cap busy ${opts.row.owner}/${opts.row.repo}#${issueNumber}`);
     }
-    if (reportable) {
+    if (capDecision.reportable) {
       reportBlockingRoundCap({
         logger: opts.logger,
         row: opts.row,
@@ -706,18 +711,9 @@ export async function enqueueFollowUpFromReview(
     return logSkip("round cap");
   }
 
-  // A review superseded by a newer terminal review for the same pull must
-  // not enqueue from stale evidence either (the cap path is fenced inside
-  // the settlement transaction). Scoped to GitHub Pi like the settlement.
-  const enqueueForgeKind = (opts.forgeKind ?? "").trim().toLowerCase() || (usesGithubPickup ? "github" : "gitea");
-  if (
-    enqueueForgeKind === "github" &&
-    opts.row.harnessMode === "pi" &&
-    opts.row.kind === "review" &&
-    (await hasNewerTerminalReview(opts.store, opts.row))
-  ) {
+  // Superseded reviews must not enqueue from stale evidence either (the cap path is fenced in the settlement).
+  if (await isSupersededGitHubPiReview(opts.store, opts.row, opts.forgeKind, usesGithubPickup))
     return logSkip("superseded by newer review");
-  }
   const triggerEvent = isLeftoverSimplificationTrailer(opts.markdown, record, handoverTrust)
     ? "review-suggestions"
     : "review-failure";

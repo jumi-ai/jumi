@@ -1,7 +1,8 @@
+import { type FollowUpState, readFollowUpLatch } from "./followup.ts";
 import { extractWorkingIssueNumber } from "./gitea_issues.ts";
 import type { Pull, ReviewApi } from "./ports.ts";
 import { handoverWakesFromFacts, type ReviewTrustCtx, resolveReviewFacts } from "./review_facts.ts";
-import type { ReviewJobRecord, ReviewJobStore } from "./review_jobs.ts";
+import type { IssueSkipLatch, ReviewJobRecord, ReviewJobStore } from "./review_jobs.ts";
 import type { ReviewRecord } from "./review_verdict_store.ts";
 import { roundCapCloserEligible } from "./round_cap_closer.ts";
 
@@ -35,7 +36,7 @@ const TERMINAL_REVIEW_STATES = new Set(["succeeded", "skipped", "failed", "cance
  * propagate: neither enqueue nor latch on unreadable evidence, and the
  * pending obligation survives for the next drain.
  */
-export async function hasNewerTerminalReview(
+async function hasNewerTerminalReview(
   store: Pick<ReviewJobStore, "listRowsForNumber">,
   row: ReviewJobRecord
 ): Promise<boolean> {
@@ -50,6 +51,89 @@ export async function hasNewerTerminalReview(
       sib.prNumber === row.prNumber &&
       TERMINAL_REVIEW_STATES.has(sib.state)
   );
+}
+
+/**
+ * True when a GitHub Pi review row was superseded by a newer terminal
+ * review for the same pull. Ledger-only evidence: definitive even while
+ * repo settings are unreadable, so the caller can retire the pending
+ * obligation instead of holding it on fallback evidence. Lookup failures
+ * propagate, keeping the obligation for the next drain.
+ */
+export async function isSupersededGitHubPiReview(
+  store: Pick<ReviewJobStore, "listRowsForNumber">,
+  row: ReviewJobRecord,
+  forgeKind: string | undefined,
+  usesGithubPickup: boolean
+): Promise<boolean> {
+  const kind = (forgeKind ?? "").trim().toLowerCase() || (usesGithubPickup ? "github" : "gitea");
+  if (kind !== "github" || row.harnessMode !== "pi" || row.kind !== "review") return false;
+  return hasNewerTerminalReview(store, row);
+}
+
+export interface RoundCapDecision {
+  followUpLatch: FollowUpState;
+  latchState: IssueSkipLatch | undefined;
+  reportable: boolean;
+  settleCandidate: boolean;
+  settleEligible: boolean;
+}
+
+/**
+ * Cap-decision reads in fence order (#1420): latch generation BEFORE the
+ * follow-up round, so a reset landing after the generation read either
+ * shows up in the round read (below cap) or fails the generation fence in
+ * the settlement. Reading the generation after the round takes the two
+ * from different snapshots and could re-latch a spent round a reset had
+ * already cleared; the settlement also rechecks `followUpLatch.round`
+ * against the stored cell via `expectedRound`.
+ */
+export async function readRoundCapDecision(input: {
+  store: Pick<ReviewJobStore, "readIssueSkipLatch" | "skipLatches">;
+  row: ReviewJobRecord;
+  pr: Pull;
+  closer: number | undefined;
+  foreign: boolean;
+  issueNumber: number;
+  markdown: string | null | undefined;
+  record?: ReviewRecord | null;
+  trust?: ReviewTrustCtx;
+  prAuthorLogin?: string | undefined | null;
+  blockingAuthors?: readonly string[] | undefined | null;
+  forgeKind?: string;
+  usesGithubPickup: boolean;
+  settingsInvalid: boolean;
+  settingsUnreadable: boolean;
+}): Promise<RoundCapDecision> {
+  const { row, pr, closer } = input;
+  const forgeKind = (input.forgeKind ?? "").trim().toLowerCase() || (input.usesGithubPickup ? "github" : "gitea");
+  const facts = resolveReviewFacts({
+    body: input.markdown,
+    record: input.record,
+    prAuthorLogin: input.prAuthorLogin,
+    blockingAuthors: input.blockingAuthors,
+    ...(input.trust ? { trust: input.trust } : {}),
+  }).facts;
+  const blockingReview =
+    (!facts.viewIncomplete && facts.viewState === "failure") || facts.viewBlockingQuestionCount > 0;
+  const reportable =
+    forgeKind === "github" && row.harnessMode === "pi" && closer !== undefined && !input.foreign && blockingReview;
+  const settleCandidate =
+    reportable &&
+    row.kind === "review" &&
+    row.state !== "cancelled" &&
+    row.state !== "queued" &&
+    roundCapCloserEligible({ pull: pr, owner: row.owner, repo: row.repo, issueNumber: closer });
+  const settleEligible = settleCandidate && !input.settingsInvalid && !input.settingsUnreadable;
+  const latchState = settleEligible
+    ? await input.store.readIssueSkipLatch(row.owner, row.repo, input.issueNumber)
+    : undefined;
+  const followUpLatch = await readFollowUpLatch(input.store.skipLatches, {
+    owner: row.owner,
+    repo: row.repo,
+    issueNumber: input.issueNumber,
+  });
+  return { followUpLatch, latchState, reportable, settleCandidate, settleEligible };
 }
 
 export function persistInsertSkipReason(

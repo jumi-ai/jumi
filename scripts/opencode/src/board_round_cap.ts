@@ -1,4 +1,5 @@
 import { hasLabel } from "./assignee.ts";
+import { isBoardCandidateClosed } from "./board_recovery_closure.ts";
 import { MAX_CONFLICT_ROUNDS } from "./conflict.ts";
 import { MAX_FOLLOWUP_ROUNDS } from "./followup.ts";
 import { parseSkipWhy } from "./pr_decision.ts";
@@ -632,6 +633,8 @@ async function repairRoundCapSits(input: {
   busyKeys: ReadonlySet<string>;
   getSit(owner: string, repo: string, issueNumber: number): Promise<RouterSitRecord | undefined>;
   remember(owner: string, repo: string, issueNumber: number): Promise<void>;
+  /** Closed/suppressed latched issues are never resurrected (close handler cleared the sit deliberately). */
+  isClosed?(entry: RoundCapLatchedIssue): Promise<boolean>;
 }): Promise<RouterSitRecord[]> {
   const handled = new Set<string>();
   const restored: RouterSitRecord[] = [];
@@ -639,6 +642,10 @@ async function repairRoundCapSits(input: {
     const key = `${entry.owner.toLowerCase()}/${entry.repo.toLowerCase()}#${entry.issueNumber}`;
     if (handled.has(key) || input.busyKeys.has(key)) continue;
     try {
+      if (input.isClosed && (await input.isClosed(entry))) {
+        handled.add(key);
+        continue;
+      }
       if (await input.getSit(entry.owner, entry.repo, entry.issueNumber)) {
         handled.add(key);
         continue;
@@ -668,7 +675,9 @@ export const STUCK_CONFLICT_EFFECT = "Clear the stuck latch and queue conflict r
 /**
  * Board-read repair entry: restore missing round-cap sits for latched
  * issues with no competing in-flight work, probing each issue's sit by
- * key. Never throws to the caller.
+ * key. Closed/suppressed issues are skipped (when the caller supplies
+ * the board's closed-marker keys) so a close handler's sit clear is
+ * never resurrected. Never throws to the caller.
  */
 export async function repairBoardRoundCapSits(
   store: {
@@ -678,14 +687,22 @@ export async function repairBoardRoundCapSits(
       remember?(owner: string, repo: string, number: number, reason: "implement-latch"): Promise<void>;
     };
   },
-  busyKeys: ReadonlySet<string>
+  busyKeys: ReadonlySet<string>,
+  closedKeys?: ReadonlySet<string>
 ): Promise<RouterSitRecord[]> {
   try {
     const latched = await store.listRoundCapLatchedIssues?.(200);
     if (!latched?.length || !store.sits.remember || typeof store.sits.get !== "function") return [];
+    const closedSet = closedKeys ? new Set(closedKeys) : undefined;
     return await repairRoundCapSits({
       latched,
       busyKeys,
+      ...(closedSet
+        ? {
+            isClosed: (entry: RoundCapLatchedIssue) =>
+              isBoardCandidateClosed(store.sits, closedSet, entry.owner, entry.repo, entry.issueNumber),
+          }
+        : {}),
       getSit: (o, r, n) => store.sits.get!(o, r, n),
       remember: (o, r, n) => store.sits.remember!(o, r, n, "implement-latch"),
     });
