@@ -28,8 +28,11 @@ function defaultLedgerSleep(ms: number, signal?: AbortSignal): Promise<void> {
  * refuses new connections while existing pooled ones keep working, so a
  * one-shot pod that starts mid-restart used to exit 1 and burn a whole
  * attempt per pod). Retries with backoff until the total window elapses,
- * then rethrows the last error so the caller exits 1 as before. No row is
- * leased while waiting, so no attempt is spent.
+ * then rethrows the last error so the caller exits 1 as before. A shutdown
+ * abort during the wait also rethrows the last error; the caller checks
+ * its signal and exits 0 instead, so a graceful termination before any
+ * lease spends no attempt. No row is leased while waiting, so no attempt
+ * is spent.
  */
 export async function openJobLedgerWithRetry<T>(
   open: () => Promise<T>,

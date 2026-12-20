@@ -446,6 +446,17 @@ async function main(): Promise<void> {
       signal: shutdown.signal,
     });
   } catch (err) {
+    if (shutdown.signal.aborted) {
+      // SIGTERM/SIGINT during the startup wait is the pre-lease idle case:
+      // no row was leased, so exit 0 (the README shutdown contract) and let
+      // dispatch delete a succeeded Job, leaving the row queued with no
+      // attempt spent. Exiting 1 here would make dispatch force-expire the
+      // still-queued row and burn an attempt on work that never ran.
+      console.log(
+        `[job] shutdown during ledger startup: ${errorMessage(err)}; exiting 0 with the row still queued and unleased`
+      );
+      process.exit(0);
+    }
     console.error(`[job] ledger unreachable: ${errorMessage(err)}`);
     process.exit(1);
   }

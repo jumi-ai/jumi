@@ -88,4 +88,45 @@ describePg("failed follow-up board kick on postgres (#1425)", () => {
       await sql.close?.();
     }
   });
+
+  test("succeeded follow-up after the failed row blocks a stale failed-follow-up kick", async () => {
+    const sql = openTestSqlClient(pgDatabaseUrl);
+    try {
+      const store = new PgReviewJobStore(sql);
+      await store.migrate();
+      await sql.unsafe(
+        `TRUNCATE review_jobs, follow_up_wake_causes, issue_skip_latches, review_kicks, router_sits RESTART IDENTITY`
+      );
+      await sql.unsafe(
+        `INSERT INTO review_jobs (job_key, kind, owner, repo, pr_number, head_sha, issue_number, payload, delivery, state, result_reason)
+         VALUES ('follow-up:kirmanak/demo#7:${HEAD_SHA}', 'follow-up', 'kirmanak', 'demo', 7, '${HEAD_SHA}', 12, '${PAYLOAD}'::jsonb, 'd-fu', 'failed', '${REASON}')`
+      );
+      await sql.unsafe(
+        `INSERT INTO review_jobs (job_key, kind, owner, repo, pr_number, head_sha, issue_number, payload, delivery, state)
+         VALUES ('follow-up:kirmanak/demo#7:${HEAD_SHA}', 'follow-up', 'kirmanak', 'demo', 7, '${HEAD_SHA}', 12, '${PAYLOAD}'::jsonb, 'd-fu-ok', 'succeeded')`
+      );
+
+      const listed = await store.listTerminalFollowUps?.();
+      expect(listed!.find((r) => r.prNumber === 7)?.state).toBe("succeeded");
+      const groups = await buildBoardGroups(store);
+      expect(groups.needs_kick.filter((item) => item.kind === "follow-up")).toHaveLength(0);
+
+      const outcome = await store.requeueKick({
+        owner: "kirmanak",
+        repo: "demo",
+        prNumber: 7,
+        headSha: HEAD_SHA,
+        kick: REASON,
+        actor: "operator",
+        idempotencyKey: "pg-fu-stale-after-success",
+        delivery: "board-kick:pg-test",
+      });
+      expect(outcome.status).toBe("rejected");
+      if (outcome.status !== "rejected") throw new Error("expected rejected kick");
+      expect(outcome.code).toBe("not-found");
+      expect((await store.listInflight(200)).filter((r) => r.kind === "follow-up")).toHaveLength(0);
+    } finally {
+      await sql.close?.();
+    }
+  });
 });

@@ -654,7 +654,9 @@ describe("one-shot job secrets file", () => {
     expect(output).toContain("ledger unreachable attempt 1");
     expect(output).not.toContain("bad config");
     expect(output).not.toContain("ENOENT");
-    // Shutdown aborts the startup wait; job mode then exits 1 as before.
+    // Shutdown aborts the startup wait before any row is leased: job mode
+    // exits 0 (the pre-lease idle case), so dispatch deletes a succeeded
+    // Job and spends no attempt on the still-queued row.
     child.kill("SIGTERM");
     const code = await Promise.race([
       exited,
@@ -663,7 +665,13 @@ describe("one-shot job secrets file", () => {
         return exited;
       }),
     ]);
-    expect(code).toBe(1);
+    expect(code).toBe(0);
+    // The final stdout/stderr chunk can land just after the exit event.
+    const shutdownDeadline = Date.now() + 5_000;
+    while (!output.includes("shutdown during ledger startup") && Date.now() < shutdownDeadline) {
+      await Bun.sleep(50);
+    }
+    expect(output).toContain("shutdown during ledger startup");
   });
 });
 

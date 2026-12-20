@@ -46,6 +46,29 @@ async function seedFailedFollowUp(
   return leased.id;
 }
 
+async function seedSucceededFollowUp(
+  store: MemoryReviewJobStore,
+  opts: { prNumber?: number; issueNumber?: number; headSha?: string } = {}
+): Promise<number> {
+  const prNumber = opts.prNumber ?? 7;
+  const issueNumber = opts.issueNumber ?? 12;
+  const headSha = opts.headSha ?? HEAD_SHA;
+  await store.enqueueIssue(
+    makeIssueJob({
+      delivery: `d-fu-ok-${prNumber}-${headSha.slice(0, 6)}`,
+      issueNumber,
+      mode: "follow-up",
+      prNumber,
+      headSha,
+    })
+  );
+  const leased = await store.lease("worker", 60_000, new Date(), ["follow-up"]);
+  if (!leased) throw new Error("expected a follow-up lease");
+  await store.saveResult(leased.id, "worker", { kind: "markdown", markdown: "done" });
+  await store.markPublished(leased.id, "worker", { state: "succeeded" });
+  return leased.id;
+}
+
 async function seedUpToDateConflict(
   store: MemoryReviewJobStore,
   opts: { prNumber?: number; issueNumber?: number; headSha?: string } = {}
@@ -243,6 +266,35 @@ describe("board failed follow-up kick (#1425)", () => {
     const body = (await refused.json()) as Record<string, unknown>;
     expect(body.code).toBe("stale-kick");
     expect(body.terminalJobId).toBe(terminalId);
+    expect(await store.listInflight(200)).toHaveLength(0);
+  });
+
+  test("succeeded follow-up after the failed row blocks a stale failed-follow-up kick", async () => {
+    const store = new MemoryReviewJobStore();
+    const failedId = await seedFailedFollowUp(store);
+    const succeededId = await seedSucceededFollowUp(store);
+    expect(succeededId).toBeGreaterThan(failedId);
+
+    // The board offers nothing for the superseded failure.
+    expect((await buildBoardGroups(store)).needs_kick.filter((i) => i.kind === "follow-up")).toHaveLength(0);
+
+    // A stale kick with a fresh idempotency key (a second kick after the
+    // first kick's follow-up succeeded, or an operator's still-open tab)
+    // queues nothing on the already-addressed head.
+    const handler = createBoardFetchHandler({ store, getGrantNotice: () => undefined, logger: () => {} });
+    const refused = await handler(
+      kickRequest({
+        owner: "kirmanak",
+        repo: "demo",
+        number: 7,
+        commit: HEAD_SHA,
+        kick: MAX_ATTEMPTS_REASON,
+        idempotencyKey: "fu-stale-after-success",
+      })
+    );
+    expect(refused.status).toBe(404);
+    const body = (await refused.json()) as Record<string, unknown>;
+    expect(body.code).toBe("not-found");
     expect(await store.listInflight(200)).toHaveLength(0);
   });
 

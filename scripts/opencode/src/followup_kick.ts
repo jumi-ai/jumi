@@ -67,11 +67,17 @@ export function listTerminalFollowUpsMemory(rows: readonly ReviewJobRecord[], li
   );
 }
 
-function findFailedFollowUpMemory(
+/**
+ * The newest *terminal* follow-up at the coordinates, returned only when
+ * that row is the failed one. A newer terminal follow-up at the same head
+ * (succeeded/skipped/cancelled) supersedes an older failed row, so a stale
+ * kick addressing it must not re-queue past it.
+ */
+function findTerminalFollowUpMemory(
   rows: readonly ReviewJobRecord[],
   input: { owner: string; repo: string; prNumber: number; headSha: string }
 ): ReviewJobRecord | undefined {
-  return rows
+  const latest = rows
     .filter(
       (row) =>
         row.kind === "follow-up" &&
@@ -79,9 +85,10 @@ function findFailedFollowUpMemory(
         row.repo === input.repo &&
         row.prNumber === input.prNumber &&
         row.headSha === input.headSha &&
-        row.state === "failed"
+        (row.state === "failed" || row.state === "skipped" || row.state === "succeeded" || row.state === "cancelled")
     )
     .sort((a, b) => b.id - a.id)[0];
+  return latest?.state === "failed" ? latest : undefined;
 }
 
 function followUpInFlightMemory(
@@ -116,9 +123,10 @@ type RejectedCode = Extract<RequeueKickOutcome, { status: "rejected" }>["code"];
 /**
  * Queue a failed follow-up again on its head when the kick addresses it.
  * Returns undefined when the kick does not address a failed follow-up (no
- * such row at the coordinates, or a reason mismatch while a review
- * terminal exists for the ordinary review requeue to answer), so the
- * caller falls through to the review path unchanged.
+ * such row at the coordinates, the newest terminal follow-up there is not
+ * the failed one, or a reason mismatch while a review terminal exists for
+ * the ordinary review requeue to answer), so the caller falls through to
+ * the review path unchanged.
  */
 export async function queueFailedFollowUpKick(
   access: FailedFollowUpKickAccess,
@@ -189,7 +197,7 @@ export function memoryFollowUpKickAccess(args: {
   input: { owner: string; repo: string; prNumber: number; headSha: string; delivery: string };
 }): FailedFollowUpKickAccess {
   return {
-    findTerminal: async () => findFailedFollowUpMemory(args.rows, args.input),
+    findTerminal: async () => findTerminalFollowUpMemory(args.rows, args.input),
     isInFlight: async () => followUpInFlightMemory(args.rows, args.input),
     generationFor: async (row) =>
       row.issueNumber == null ? payloadGeneration(row.payload) : args.latchGenerationFor(row),
@@ -237,7 +245,7 @@ export function pgFollowUpKickAccess(args: {
   input: { owner: string; repo: string; prNumber: number; headSha: string; delivery: string };
 }): FailedFollowUpKickAccess {
   return {
-    findTerminal: () => findFailedFollowUpPg(args.tx, args.input, args.mapRow),
+    findTerminal: () => findTerminalFollowUpPg(args.tx, args.input, args.mapRow),
     isInFlight: () => followUpInFlightPg(args.tx, args.input),
     generationFor: async (row) =>
       row.issueNumber == null
@@ -269,18 +277,21 @@ export async function listTerminalFollowUpsPg(
   return rows.map((row) => mapRow(row as never));
 }
 
-async function findFailedFollowUpPg(
+/** Postgres twin of {@link findTerminalFollowUpMemory} (see its doc). */
+async function findTerminalFollowUpPg(
   tx: SqlClient,
   input: { owner: string; repo: string; prNumber: number; headSha: string },
   mapRow: PgRowMapper
 ): Promise<ReviewJobRecord | undefined> {
   const rows = asRows<Record<string, unknown>>(
     await tx.unsafe(
-      `SELECT * FROM review_jobs WHERE owner = $1 AND repo = $2 AND pr_number = $3 AND head_sha = $4 AND kind = 'follow-up' AND state = 'failed' ORDER BY id DESC LIMIT 1`,
+      `SELECT * FROM review_jobs WHERE owner = $1 AND repo = $2 AND pr_number = $3 AND head_sha = $4 AND kind = 'follow-up' AND state IN ('failed', 'skipped', 'succeeded', 'cancelled') ORDER BY id DESC LIMIT 1`,
       [input.owner, input.repo, input.prNumber, input.headSha]
     )
   );
-  return rows[0] ? mapRow(rows[0] as never) : undefined;
+  if (!rows[0]) return undefined;
+  const latest = mapRow(rows[0] as never);
+  return latest.state === "failed" ? latest : undefined;
 }
 
 async function followUpInFlightPg(
