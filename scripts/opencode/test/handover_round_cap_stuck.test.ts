@@ -2,7 +2,11 @@ import { describe, expect, test } from "bun:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { buildBoardGroups, createBoardFetchHandler } from "../src/board.ts";
-import { STUCK_CONFLICT_EFFECT, STUCK_FOLLOWUP_EFFECT } from "../src/board_round_cap.ts";
+import {
+  makeBoardRoundCapEffectResolver,
+  STUCK_CONFLICT_EFFECT,
+  STUCK_FOLLOWUP_EFFECT,
+} from "../src/board_round_cap.ts";
 import { readFollowUpLatch } from "../src/followup.ts";
 import { buildAttemptLatchPayload } from "../src/followup_latch.ts";
 import { FORGE_CAPABILITIES } from "../src/forge_capabilities.ts";
@@ -664,6 +668,41 @@ function githubHandler(
   });
 }
 
+/** Per-number forge fake: PR open only when `closerOpen` and the number is the closer PR. */
+function countingForge(calls: number[], closerOpen = true) {
+  return {
+    getPR: async (_owner: string, _repo: string, n: number) => {
+      calls.push(n);
+      const open = closerOpen && n === PR;
+      return makePR({
+        number: n,
+        body: open ? `Fixes #${ISSUE}` : "Fixes #9999",
+        state: open ? "open" : "closed",
+        merged: !open,
+        draft: false,
+        mergeable: true,
+        user: makeUser({ login: "alice" }),
+        head: makeBranch({
+          ref: "feature",
+          sha: HEAD,
+          repo: makeRepo({ full_name: `${OWNER}/${REPO}` }),
+        }),
+      });
+    },
+    getIssue: async () =>
+      makeIssue({
+        number: ISSUE,
+        title: "Fix the crash",
+        body: "issue body",
+        html_url: `https://github.example/${OWNER}/${REPO}/issues/${ISSUE}`,
+        state: "open",
+        labels: [{ name: "jumi" }],
+      }),
+    getRepo: async () => makeRepo({ default_branch: "main", clone_url: "https://github.example/kirmanak/demo.git" }),
+    getRepoFile: async () => ({ found: false as const }),
+  };
+}
+
 function boardKickRequest(body: Record<string, unknown>): Request {
   return new Request("https://board.test/api/board/kick", {
     method: "POST",
@@ -1165,6 +1204,49 @@ describe("round-cap reset scans past newer review rows (#1440)", () => {
     expect(body.key).toBe(`follow-up:${OWNER}/${REPO}#${PR}:${HEAD}`);
     expect(await store.readIssueSkipLatch(OWNER, REPO, ISSUE)).toMatchObject({ skipReason: null });
   });
+
+  test("a closer named by no live cell still resets when its newest terminal row is skipped", async () => {
+    const store = new MemoryReviewJobStore();
+    // The follow-up cell still names the prior pull (999); settlement
+    // preserves cells, so only the terminal-review scan can surface PR.
+    await seedLatch(store, 3, 999);
+    const row = await publishedPiRow(store, "d-closer-not-in-cell");
+    await handover(store, githubApi(), row);
+    expect(await store.readIssueSkipLatch(OWNER, REPO, ISSUE)).toMatchObject({
+      skipReason: TOO_MANY_FOLLOWUP_ROUNDS,
+    });
+    laterSkippedReviewRow(store);
+    const latest = (await store.listTerminalReviews()).find((entry) => entry.prNumber === PR);
+    expect(latest?.state).toBe("skipped");
+    const calls: number[] = [];
+    const handler = createBoardFetchHandler({
+      store,
+      forge: "github",
+      peerToken: "tok",
+      forgeApi: countingForge(calls) as never,
+      maxFollowupRounds: 3,
+      getGrantNotice: () => undefined,
+      logger: () => {},
+    });
+    const latch = await store.readIssueSkipLatch(OWNER, REPO, ISSUE);
+    const res = await handler(
+      boardKickRequest({
+        owner: OWNER,
+        repo: REPO,
+        number: ISSUE,
+        kick: "stuck",
+        idempotencyKey: "closer-not-in-cell-1",
+      })
+    );
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as Record<string, unknown>;
+    expect(body.kind).toBe("follow-up");
+    expect(body.key).toBe(`follow-up:${OWNER}/${REPO}#${PR}:${HEAD}`);
+    expect(await store.readIssueSkipLatch(OWNER, REPO, ISSUE)).toEqual({
+      generation: latch.generation + 1,
+      skipReason: null,
+    });
+  });
 });
 
 describe("round-cap unreadable repo settings hold settlement and reset (#1440)", () => {
@@ -1237,6 +1319,42 @@ describe("round-cap unreadable repo settings hold settlement and reset (#1440)",
     expect(await store.sits.get(OWNER, REPO, ISSUE)).toMatchObject({ reason: "implement-latch" });
   });
 
+  test("an unreadable repo file holds below the fallback ceiling when the repo ceiling is lower; the readable retry latches", async () => {
+    const store = new MemoryReviewJobStore();
+    // Round 1 is below the deployment fallback (3) but at the repository
+    // ceiling (1) once readable: the unreadable attempt must still hold.
+    await seedLatch(store, 1);
+    const row = await publishedPiRow(store, "d-unreadable-below-fallback");
+    const opts: ApiOpts = { repoFileThrows: true, repoYaml: "max_followup_rounds: 1\n" };
+    const api = githubApi(opts);
+    await expect(handover(store, api, row)).rejects.toThrow(/round-cap settings unreadable/);
+    expect(await store.readIssueSkipLatch(OWNER, REPO, ISSUE)).toMatchObject({ skipReason: null });
+    expect(await store.sits.get(OWNER, REPO, ISSUE)).toBeUndefined();
+    expect(store.rows.some((entry) => entry.kind === "follow-up")).toBe(false);
+    opts.repoFileThrows = false;
+    await handover(store, api, row);
+    expect(await store.readIssueSkipLatch(OWNER, REPO, ISSUE)).toMatchObject({
+      skipReason: TOO_MANY_FOLLOWUP_ROUNDS,
+    });
+    expect(await store.sits.get(OWNER, REPO, ISSUE)).toMatchObject({ reason: "implement-latch" });
+    expect(store.rows.some((entry) => entry.kind === "follow-up")).toBe(false);
+  });
+
+  test("an unreadable repo file holds at round zero; the readable retry enqueues below the real ceiling", async () => {
+    const store = new MemoryReviewJobStore();
+    await seedLatch(store, 0);
+    const row = await publishedPiRow(store, "d-unreadable-round-zero");
+    const opts: ApiOpts = { repoFileThrows: true, repoYaml: "max_followup_rounds: 2\n" };
+    const api = githubApi(opts);
+    await expect(handover(store, api, row)).rejects.toThrow(/round-cap settings unreadable/);
+    expect(store.rows.some((entry) => entry.kind === "follow-up")).toBe(false);
+    opts.repoFileThrows = false;
+    const result = await handover(store, api, row);
+    expect(result?.queued).toBe(true);
+    expect(await store.readIssueSkipLatch(OWNER, REPO, ISSUE)).toMatchObject({ skipReason: null });
+    expect(await store.sits.get(OWNER, REPO, ISSUE)).toBeUndefined();
+  });
+
   test("board reset answers 503 under unreadable settings and resets nothing", async () => {
     for (const forge of [
       liveForge({ repoFileThrows: true }),
@@ -1252,6 +1370,79 @@ describe("round-cap unreadable repo settings hold settlement and reset (#1440)",
       expect(await store.readIssueSkipLatch(OWNER, REPO, ISSUE)).toEqual(before);
       expect(store.rows.some((entry) => entry.kind === "follow-up" && entry.state === "queued")).toBe(false);
     }
+  });
+});
+
+describe("round-cap closer candidate bound and board-read effect cache (#1440)", () => {
+  function pushTerminalReviewRow(store: MemoryReviewJobStore, prNumber: number, state: ReviewJobRecord["state"]): void {
+    const base = store.rows.find((row) => row.kind === "review" && row.state === "succeeded");
+    if (!base) throw new Error("succeeded base row missing");
+    const nextId = Math.max(...store.rows.map((row) => row.id)) + 1;
+    store.rows.push({
+      ...base,
+      id: nextId,
+      state,
+      prNumber,
+      delivery: `bound-${nextId}`,
+      jobKey: `review:${OWNER}/${REPO}#${prNumber}:bound-${nextId}`,
+    });
+  }
+
+  test("closer discovery fetches only the bounded newest terminal candidates", async () => {
+    const { store } = await latchedStore(3);
+    for (let prNumber = 1000; prNumber < 1120; prNumber++) pushTerminalReviewRow(store, prNumber, "succeeded");
+    const calls: number[] = [];
+    const resolver = makeBoardRoundCapEffectResolver(store, countingForge(calls, false) as never, "github", 3);
+    if (!resolver) throw new Error("effect resolver missing");
+    const effect = await resolver(OWNER, REPO, ISSUE);
+    expect(effect).toBeUndefined();
+    // The follow-up cell candidate plus at most 50 recent terminal pulls,
+    // never every reviewed pull in the repository (120 seeded here).
+    expect(calls.length).toBeGreaterThan(0);
+    expect(calls.length).toBeLessThanOrEqual(51);
+    expect(calls).not.toContain(1000);
+  });
+
+  test("the effect resolver caches its plan across reads until the TTL expires", async () => {
+    const { store } = await latchedStore(3);
+    const calls: number[] = [];
+    const forge = countingForge(calls) as never;
+    const resolver = makeBoardRoundCapEffectResolver(store, forge, "github", 3);
+    if (!resolver) throw new Error("effect resolver missing");
+    expect(await resolver(OWNER, REPO, ISSUE)).toBe(STUCK_FOLLOWUP_EFFECT);
+    const afterFirst = calls.length;
+    expect(afterFirst).toBeGreaterThan(0);
+    expect(await resolver(OWNER, REPO, ISSUE)).toBe(STUCK_FOLLOWUP_EFFECT);
+    expect(calls.length).toBe(afterFirst);
+    const uncached = makeBoardRoundCapEffectResolver(store, forge, "github", 3, undefined, 0);
+    if (!uncached) throw new Error("effect resolver missing");
+    await uncached(OWNER, REPO, ISSUE);
+    const afterUncachedFirst = calls.length;
+    await uncached(OWNER, REPO, ISSUE);
+    expect(calls.length).toBeGreaterThan(afterUncachedFirst);
+  });
+
+  test("repeated board reads on one handler do not rerun the closer scan", async () => {
+    const { store } = await latchedStore(3);
+    const calls: number[] = [];
+    const handler = createBoardFetchHandler({
+      store,
+      forge: "github",
+      peerToken: "tok",
+      forgeApi: countingForge(calls) as never,
+      maxFollowupRounds: 3,
+      getGrantNotice: () => undefined,
+      logger: () => {},
+    });
+    const read = () =>
+      handler(new Request("https://board.test/api/board", { headers: { Authorization: "Bearer tok" } }));
+    const first = await read();
+    expect(first.status).toBe(200);
+    const afterFirst = calls.length;
+    expect(afterFirst).toBeGreaterThan(0);
+    const second = await read();
+    expect(second.status).toBe(200);
+    expect(calls.length).toBe(afterFirst);
   });
 });
 

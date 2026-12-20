@@ -414,7 +414,6 @@ export async function enqueueFollowUpFromReview(
   // pending obligation (throw) instead of retiring on fallback evidence.
   if (repoSettingsUnreadable) {
     const holdIssueNumber = await roundCapUnreadableHoldIssue({
-      store: opts.store,
       api: opts.api,
       row: opts.row,
       pr,
@@ -425,7 +424,6 @@ export async function enqueueFollowUpFromReview(
       pickupPolicy: effectivePickupPolicy,
       forgeKind: opts.forgeKind,
       usesGithubPickup,
-      ceiling: policy.maxFollowupRounds,
     });
     if (holdIssueNumber !== undefined) {
       throw new Error(`round-cap settings unreadable ${opts.row.owner}/${opts.row.repo}#${holdIssueNumber}`);

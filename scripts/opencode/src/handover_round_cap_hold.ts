@@ -1,10 +1,9 @@
 import { isIssuePickedUp, type PickupPolicy } from "./assignee.ts";
-import { readFollowUpLatch } from "./followup.ts";
 import { isSameRepoHead } from "./gitea_admission.ts";
 import { extractWorkingIssueNumber } from "./gitea_issues.ts";
 import type { Pull, ReviewApi } from "./ports.ts";
 import { type ReviewTrustCtx, resolveReviewFacts } from "./review_facts.ts";
-import type { ReviewJobRecord, ReviewJobStore } from "./review_jobs.ts";
+import type { ReviewJobRecord } from "./review_jobs.ts";
 import type { ReviewRecord } from "./review_verdict_store.ts";
 
 /**
@@ -14,8 +13,10 @@ import type { ReviewRecord } from "./review_verdict_store.ts";
  * GitHub Pi review that could be blocking at the cap must neither latch nor
  * retire its pending obligation on fallback evidence: the caller throws and
  * the next drain re-evaluates with fresh evidence. Definitive ineligibility
- * (closed/draft/fork pull, no closer, unpicked issue, below the fallback
- * ceiling) keeps the ordinary skips untouched.
+ * (closed/draft/fork pull, no closer, unpicked issue) keeps the ordinary
+ * skips untouched. The fallback (deployment/owner-file) ceiling is never
+ * the gate here: a repository file can lower it, so any round could be at
+ * or over the real ceiling while settings are unreadable.
  */
 
 export function persistInsertSkipReason(
@@ -69,11 +70,12 @@ function isPotentiallyBlockingForUnreadableSettings(
 /**
  * Working issue to hold the pending handover for, or undefined when the
  * review is not a still-current GitHub Pi cap candidate under unreadable
- * settings. Forge and latch read failures propagate: unreadable evidence
- * holds the obligation instead of retiring it.
+ * settings. Holds regardless of the stored round: with the effective
+ * ceiling unknown, no round is provably below it. Forge read failures
+ * propagate: unreadable evidence holds the obligation instead of retiring
+ * it.
  */
 export async function roundCapUnreadableHoldIssue(input: {
-  store: ReviewJobStore;
   api: Pick<ReviewApi, "getIssue">;
   row: ReviewJobRecord;
   pr: Pull;
@@ -84,7 +86,6 @@ export async function roundCapUnreadableHoldIssue(input: {
   pickupPolicy: PickupPolicy;
   forgeKind?: string;
   usesGithubPickup: boolean;
-  ceiling: number;
 }): Promise<number | undefined> {
   const { row, pr } = input;
   if (row.kind !== "review" || row.harnessMode !== "pi") return undefined;
@@ -98,10 +99,5 @@ export async function roundCapUnreadableHoldIssue(input: {
   if (closer === undefined) return undefined;
   const issue = await input.api.getIssue(row.owner, row.repo, closer);
   if (issue.state !== "open" || !isIssuePickedUp(issue, input.pickupPolicy)) return undefined;
-  const latch = await readFollowUpLatch(input.store.skipLatches, {
-    owner: row.owner,
-    repo: row.repo,
-    issueNumber: closer,
-  });
-  return latch.round >= input.ceiling ? closer : undefined;
+  return closer;
 }

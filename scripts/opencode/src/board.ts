@@ -2470,15 +2470,15 @@ export function createBoardFetchHandler(deps: BoardHandlerDeps) {
       mcpKickArmed = true;
     }
   }
+  const roundCapEffectFor = roundCap.makeBoardRoundCapEffectResolver(
+    deps.store,
+    deps.forgeApi,
+    localForge,
+    deps.maxFollowupRounds,
+    deps.blockingQuestionAuthors
+  );
   return async function fetch(request: Request): Promise<Response> {
     const feedbackCeilingFor = roundCap.makeBoardFeedbackCeilingResolver(
-      deps.forgeApi,
-      localForge,
-      deps.maxFollowupRounds,
-      deps.blockingQuestionAuthors
-    );
-    const roundCapEffectFor = roundCap.makeBoardRoundCapEffectResolver(
-      deps.store,
       deps.forgeApi,
       localForge,
       deps.maxFollowupRounds,

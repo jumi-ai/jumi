@@ -122,47 +122,71 @@ export function isRoundCapFeedbackDisabled(
 }
 
 /**
+ * Board-read effect cache lifetime. The resolver instance lives on the
+ * board handler, so without an expiry every poll would rerun the live
+ * closer scan (bounded, but forge calls) for every round-cap sit.
+ */
+const BOARD_ROUND_CAP_EFFECT_CACHE_TTL_MS = 30_000;
+
+/**
  * Board-read effect resolver for a round-cap sit (#1420): run the same live
  * plan the confirmation handler runs and name the job it would queue, so a
  * live unmergeable closer offers the conflict effect the handler requires
  * instead of the follow-up effect derived from the latch text alone.
  * Undefined (fall back to the reason-derived effect) on any refusal or
- * failed lookup; the confirmation recheck stays authoritative.
+ * failed lookup; the confirmation recheck stays authoritative. Definitive
+ * plans (including a stale no-closer refusal) are cached for the TTL;
+ * failed lookups (503) are not cached and retry on the next read.
  */
 export function makeBoardRoundCapEffectResolver(
   store: ReviewJobStore,
   forgeApi: unknown,
   forgeKind: string | undefined,
   deploymentMaxFollowupRounds?: number,
-  deploymentBlockingQuestionAuthors?: readonly string[]
+  deploymentBlockingQuestionAuthors?: readonly string[],
+  cacheTtlMs = BOARD_ROUND_CAP_EFFECT_CACHE_TTL_MS
 ): ((owner: string, repo: string, issueNumber: number) => Promise<string | undefined>) | undefined {
   const api = forgeApi as BoardRepoForge | undefined;
   if (!api || (forgeKind ?? "").trim().toLowerCase() !== "github") return undefined;
-  const cache = new Map<string, Promise<string | undefined>>();
+  const ttlMs = Number.isFinite(cacheTtlMs) && cacheTtlMs > 0 ? cacheTtlMs : 0;
+  const cache = new Map<string, { expiresAt: number; pending: Promise<string | undefined> }>();
   return (owner: string, repo: string, issueNumber: number) => {
     const key = `${owner.toLowerCase()}/${repo.toLowerCase()}#${issueNumber}`;
-    let pending = cache.get(key);
-    if (!pending) {
-      pending = (async (): Promise<string | undefined> => {
-        try {
-          const planned = await planRoundCapFeedbackKick({
-            store,
-            forgeApi: api,
-            owner,
-            repo,
-            issueNumber,
-            ...(deploymentMaxFollowupRounds !== undefined ? { deploymentMaxFollowupRounds } : {}),
-            ...(deploymentBlockingQuestionAuthors !== undefined ? { deploymentBlockingQuestionAuthors } : {}),
-            logger: () => {},
-            actor: "board-read",
-          });
-          if (!planned.ok) return undefined;
-          return planned.plan.kind === "conflict" ? STUCK_CONFLICT_EFFECT : STUCK_FOLLOWUP_EFFECT;
-        } catch {
+    const now = Date.now();
+    const hit = cache.get(key);
+    if (hit && hit.expiresAt > now) return hit.pending;
+    if (hit) cache.delete(key);
+    const holder: { pending?: Promise<string | undefined> } = {};
+    holder.pending = (async (): Promise<string | undefined> => {
+      try {
+        const planned = await planRoundCapFeedbackKick({
+          store,
+          forgeApi: api,
+          owner,
+          repo,
+          issueNumber,
+          ...(deploymentMaxFollowupRounds !== undefined ? { deploymentMaxFollowupRounds } : {}),
+          ...(deploymentBlockingQuestionAuthors !== undefined ? { deploymentBlockingQuestionAuthors } : {}),
+          logger: () => {},
+          actor: "board-read",
+        });
+        if (!planned.ok) {
+          // A 503 is transient evidence, not a plan: retry on the next read.
+          if (planned.status === 503 && cache.get(key)?.pending === holder.pending) cache.delete(key);
           return undefined;
         }
-      })();
-      cache.set(key, pending);
+        return planned.plan.kind === "conflict" ? STUCK_CONFLICT_EFFECT : STUCK_FOLLOWUP_EFFECT;
+      } catch {
+        if (cache.get(key)?.pending === holder.pending) cache.delete(key);
+        return undefined;
+      }
+    })();
+    const pending = holder.pending as Promise<string | undefined>;
+    cache.set(key, { expiresAt: now + ttlMs, pending });
+    if (cache.size > 256) {
+      for (const [cachedKey, entry] of cache) {
+        if (entry.expiresAt <= now) cache.delete(cachedKey);
+      }
     }
     return pending;
   };
@@ -285,6 +309,13 @@ async function resolveBoardFeedbackCeiling(
   }
 }
 
+/** Terminal-per-pull rows fetched for closer discovery (newest first). */
+const TERMINAL_REVIEW_SCAN_LIMIT = 500;
+/** Recent terminal pulls added as closer candidates after the issue-linked ones. */
+const MAX_TERMINAL_CLOSER_CANDIDATES = 50;
+/** Parallelism for closer `getPR` fetches; evaluation stays in priority order. */
+const CLOSER_PR_FETCH_CONCURRENCY = 8;
+
 interface RoundCapKickPlan {
   closerPrNumber: number;
   headSha: string;
@@ -384,118 +415,159 @@ async function planRoundCapFeedbackKick(deps: {
   const cells = await store.skipLatches.get({ owner, repo, issueNumber });
   const followup = cells.followup as { prNumber?: unknown } | null;
   addCandidate(followup?.prNumber);
+  // Issue-linked candidates next, bounded by the per-number row window:
+  // worker rows recorded against this issue name their pull directly.
+  if (typeof store.listRowsForNumber === "function") {
+    let issueRows: Awaited<ReturnType<ReviewJobStore["listRowsForNumber"]>>;
+    try {
+      issueRows = await store.listRowsForNumber(owner, repo, issueNumber, 50);
+    } catch (err) {
+      return unavailable(err);
+    }
+    for (const row of issueRows) {
+      if (row.issueNumber === issueNumber) addCandidate(row.prNumber);
+    }
+  } else {
+    const followUps = (await store.listTerminalFollowUps?.(200)) ?? [];
+    for (const row of followUps) {
+      if (row.issueNumber === issueNumber) addCandidate(row.prNumber);
+    }
+  }
+  // Recent terminal reviews for this repository in ANY terminal state: the
+  // per-pull projection keeps only the newest terminal row, so a succeeded
+  // closer hiding behind a newer skipped/failed row must still surface as a
+  // candidate (the per-candidate scan below filters to succeeded rows).
+  // Newest-first and capped, so a board read never scans every pull ever
+  // reviewed in the repository.
   let reviews: Awaited<ReturnType<ReviewJobStore["listTerminalReviews"]>> = [];
   try {
-    reviews = await store.listTerminalReviews();
+    reviews = await store.listTerminalReviews(TERMINAL_REVIEW_SCAN_LIMIT);
   } catch (err) {
     return unavailable(err);
   }
   const mine = reviews
-    .filter(
-      (row) =>
-        row.owner.toLowerCase() === owner.toLowerCase() &&
-        row.repo.toLowerCase() === repo.toLowerCase() &&
-        row.state === "succeeded"
-    )
+    .filter((row) => row.owner.toLowerCase() === owner.toLowerCase() && row.repo.toLowerCase() === repo.toLowerCase())
     .sort((a, b) => b.id - a.id);
-  for (const row of mine) addCandidate(row.prNumber);
-  const followUps = (await store.listTerminalFollowUps?.()) ?? [];
-  for (const row of followUps) {
-    if (row.issueNumber === issueNumber) addCandidate(row.prNumber);
-  }
-  // The terminal projection keeps only the newest terminal row per pull, so
-  // an older succeeded closer can hide behind a newer skipped/failed row;
-  // per-candidate recent rows are merged in below before deciding.
   const succeededByPr = new Map<number, typeof mine>();
   for (const row of mine) {
+    if (row.state !== "succeeded") continue;
     const group = succeededByPr.get(row.prNumber) ?? [];
     group.push(row);
     succeededByPr.set(row.prNumber, group);
   }
-  for (const prNumber of candidates) {
-    let pr: Record<string, unknown>;
-    try {
-      pr = await forgeApi.getPR(owner, repo, prNumber);
-    } catch (err) {
-      if (isGoneError(err)) continue;
-      return unavailable(err);
-    }
-    if (String(pr.state ?? "").toLowerCase() !== "open" || pr.merged === true || pr.draft === true) continue;
-    if (extractWorkingIssueNumber(pr as unknown as Pull) !== issueNumber) continue;
-    const head = pr.head as { sha?: unknown; repo?: { full_name?: unknown } | null } | undefined;
-    if (!isSameRepoHead(head?.repo?.full_name, owner, repo)) continue;
-    const headSha = typeof head?.sha === "string" ? head.sha.trim() : "";
-    if (!headSha) continue;
-    const succeededRows = [...(succeededByPr.get(prNumber) ?? [])];
-    if (typeof store.listRowsForNumber === "function") {
-      let recent: Awaited<ReturnType<ReviewJobStore["listRowsForNumber"]>>;
-      try {
-        recent = await store.listRowsForNumber(owner, repo, prNumber, 50);
-      } catch (err) {
-        return unavailable(err);
+  let terminalCandidates = 0;
+  for (const row of mine) {
+    if (terminalCandidates >= MAX_TERMINAL_CLOSER_CANDIDATES) break;
+    const before = candidates.length;
+    addCandidate(row.prNumber);
+    if (candidates.length > before) terminalCandidates++;
+  }
+  // Fetch closer pulls in small parallel chunks, but evaluate them strictly
+  // in priority order: a match or a non-gone forge error at an earlier
+  // candidate decides before later candidates are considered, exactly as
+  // the sequential scan did. Candidates after a match in the same chunk
+  // are fetched but never evaluated.
+  for (let offset = 0; offset < candidates.length; offset += CLOSER_PR_FETCH_CONCURRENCY) {
+    const chunk = candidates.slice(offset, offset + CLOSER_PR_FETCH_CONCURRENCY);
+    const fetched = await Promise.all(
+      chunk.map(async (candidatePrNumber) => {
+        try {
+          return {
+            ok: true as const,
+            pr: (await forgeApi.getPR(owner, repo, candidatePrNumber)) as Record<string, unknown>,
+          };
+        } catch (err) {
+          return { ok: false as const, error: err };
+        }
+      })
+    );
+    for (let fetchedIndex = 0; fetchedIndex < fetched.length; fetchedIndex++) {
+      const prNumber = chunk[fetchedIndex] as number;
+      const fetchedEntry = fetched[fetchedIndex];
+      if (!fetchedEntry?.ok) {
+        if (isGoneError(fetchedEntry?.error)) continue;
+        return unavailable(fetchedEntry?.error);
       }
-      const seen = new Set(succeededRows.map((row) => row.id));
-      for (const row of recent) {
-        if (row.kind !== "review" || row.state !== "succeeded" || seen.has(row.id)) continue;
-        if (row.owner.toLowerCase() !== owner.toLowerCase() || row.repo.toLowerCase() !== repo.toLowerCase()) {
+      const pr = fetchedEntry.pr;
+      if (String(pr.state ?? "").toLowerCase() !== "open" || pr.merged === true || pr.draft === true) continue;
+      if (extractWorkingIssueNumber(pr as unknown as Pull) !== issueNumber) continue;
+      const head = pr.head as { sha?: unknown; repo?: { full_name?: unknown } | null } | undefined;
+      if (!isSameRepoHead(head?.repo?.full_name, owner, repo)) continue;
+      const headSha = typeof head?.sha === "string" ? head.sha.trim() : "";
+      if (!headSha) continue;
+      const succeededRows = [...(succeededByPr.get(prNumber) ?? [])];
+      if (typeof store.listRowsForNumber === "function") {
+        let recent: Awaited<ReturnType<ReviewJobStore["listRowsForNumber"]>>;
+        try {
+          recent = await store.listRowsForNumber(owner, repo, prNumber, 50);
+        } catch (err) {
+          return unavailable(err);
+        }
+        const seen = new Set(succeededRows.map((row) => row.id));
+        for (const row of recent) {
+          if (row.kind !== "review" || row.state !== "succeeded" || seen.has(row.id)) continue;
+          if (row.owner.toLowerCase() !== owner.toLowerCase() || row.repo.toLowerCase() !== repo.toLowerCase()) {
+            continue;
+          }
+          seen.add(row.id);
+          succeededRows.push(row);
+        }
+        succeededRows.sort((a, b) => b.id - a.id);
+      }
+      const prAuthor =
+        pr.user && typeof pr.user === "object" && typeof (pr.user as { login?: unknown }).login === "string"
+          ? (pr.user as { login: string }).login
+          : undefined;
+      // Scan every succeeded row for this pull newest-first: a newer row at a
+      // prior head (or without blocking work) must not hide the live closer.
+      let reviewRow: (typeof succeededRows)[number] | undefined;
+      for (const row of succeededRows) {
+        if ((row.headSha ?? "").trim() !== headSha) continue;
+        if (row.harnessMode && row.harnessMode !== "pi") continue;
+        if (
+          !reviewHasCurrentBlockingWork(row.resultMarkdown, row.resultJson, prAuthor, policy.blockingQuestionAuthors)
+        ) {
           continue;
         }
-        seen.add(row.id);
-        succeededRows.push(row);
+        reviewRow = row;
+        break;
       }
-      succeededRows.sort((a, b) => b.id - a.id);
-    }
-    const prAuthor =
-      pr.user && typeof pr.user === "object" && typeof (pr.user as { login?: unknown }).login === "string"
-        ? (pr.user as { login: string }).login
-        : undefined;
-    // Scan every succeeded row for this pull newest-first: a newer row at a
-    // prior head (or without blocking work) must not hide the live closer.
-    let reviewRow: (typeof succeededRows)[number] | undefined;
-    for (const row of succeededRows) {
-      if ((row.headSha ?? "").trim() !== headSha) continue;
-      if (row.harnessMode && row.harnessMode !== "pi") continue;
-      if (!reviewHasCurrentBlockingWork(row.resultMarkdown, row.resultJson, prAuthor, policy.blockingQuestionAuthors)) {
-        continue;
+      if (!reviewRow) continue;
+      if (await readMaintainerWait(store, owner, repo, prNumber)) {
+        return {
+          ok: false,
+          status: 409,
+          error: "Kick refused: an unresolved maintainer hold owns this pull; resetting would erase it.",
+          code: "conflict",
+        };
       }
-      reviewRow = row;
-      break;
-    }
-    if (!reviewRow) continue;
-    if (await readMaintainerWait(store, owner, repo, prNumber)) {
+      const mergeable = pr.mergeable === false ? false : pr.mergeable === true ? true : null;
+      const kind: RoundCapKickPlan["kind"] =
+        mergeable === false || parseSkipWhy(TOO_MANY_FOLLOWUP_ROUNDS_REASON).kickKind === "conflict"
+          ? "conflict"
+          : "follow-up";
       return {
-        ok: false,
-        status: 409,
-        error: "Kick refused: an unresolved maintainer hold owns this pull; resetting would erase it.",
-        code: "conflict",
+        ok: true,
+        plan: {
+          closerPrNumber: prNumber,
+          headSha,
+          kind,
+          generation: latch.generation,
+          reviewJobId: reviewRow.id,
+          payload: {
+            issueNumber,
+            title: typeof issue.title === "string" ? issue.title : "",
+            body: typeof issue.body === "string" ? issue.body : "",
+            htmlUrl: typeof issue.html_url === "string" ? issue.html_url : "",
+            issueUpdatedAt: typeof issue.updated_at === "string" ? issue.updated_at : "",
+            defaultBranch: policy.defaultBranch || "main",
+            cloneUrl: policy.cloneUrl,
+            action: "review-failure",
+            trigger: { event: "review-failure", sender: "jumi" },
+          },
+        },
       };
     }
-    const mergeable = pr.mergeable === false ? false : pr.mergeable === true ? true : null;
-    const kind: RoundCapKickPlan["kind"] =
-      mergeable === false || parseSkipWhy(TOO_MANY_FOLLOWUP_ROUNDS_REASON).kickKind === "conflict"
-        ? "conflict"
-        : "follow-up";
-    return {
-      ok: true,
-      plan: {
-        closerPrNumber: prNumber,
-        headSha,
-        kind,
-        generation: latch.generation,
-        reviewJobId: reviewRow.id,
-        payload: {
-          issueNumber,
-          title: typeof issue.title === "string" ? issue.title : "",
-          body: typeof issue.body === "string" ? issue.body : "",
-          htmlUrl: typeof issue.html_url === "string" ? issue.html_url : "",
-          issueUpdatedAt: typeof issue.updated_at === "string" ? issue.updated_at : "",
-          defaultBranch: policy.defaultBranch || "main",
-          cloneUrl: policy.cloneUrl,
-          action: "review-failure",
-          trigger: { event: "review-failure", sender: "jumi" },
-        },
-      },
-    };
   }
   return {
     ok: false,
