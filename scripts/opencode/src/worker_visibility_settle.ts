@@ -6,9 +6,9 @@
  * and reconciles every uncertain write without replacing a saved result.
  */
 import { recordJobCompleted } from "./control_metrics.ts";
-import { payloadGenerationOf } from "./followup_wake_causes.ts";
+import { settleVisibilityExhaustedCore } from "./pi_visibility_tick_core.ts";
 import type { IssueApi } from "./ports.ts";
-import { hasPersistedResult, type ReviewJobRecord, type ReviewJobStore } from "./review_jobs.ts";
+import type { ReviewJobRecord, ReviewJobStore } from "./review_jobs.ts";
 import { rememberSitBestEffort } from "./router_sits.ts";
 import { errorMessage } from "./util/error.ts";
 import { runWorkerCancelCleanup } from "./worker_infra_settle.ts";
@@ -115,10 +115,6 @@ async function workerVisibilitySkipEffects(opts: {
   await abandonWorkerProvenance(store, row.id, "github rate-limit exhausted without push");
 }
 
-function isOwnResult(row: ReviewJobRecord, reason: string): boolean {
-  return row.error === reason || row.resultReason === reason;
-}
-
 export async function settleWorkerVisibilityExhausted(opts: {
   store: ReviewJobStore;
   api: IssueApi;
@@ -128,113 +124,23 @@ export async function settleWorkerVisibilityExhausted(opts: {
   reason: string;
   logger: (message: string) => void;
 }): Promise<boolean> {
-  const { store, row, leasedBy, logger, reason } = opts;
-  let saved = false;
-
-  const before = await readWorkerRow(store, row.id, logger, "visibility pre-read", row.jobKey);
-  if (!before.ok || !before.row) return false;
-  const base = before.row;
-  if (base.cancelRequested === true || base.state === "cancelled") return false;
-  if (base.state !== "leased" || base.leasedBy !== leasedBy) {
-    if (
-      base.state === "skipped" &&
-      isOwnResult(base, reason) &&
-      payloadGenerationOf(base.payload) === payloadGenerationOf(row.payload)
-    ) {
-      logger(`worker visibility exhaust kept settled row ${row.jobKey}`);
-      return true;
-    }
-    logger(`worker visibility exhaust stopped ${row.jobKey}: lease not owned`);
-    return true;
-  }
-  if (payloadGenerationOf(base.payload) !== payloadGenerationOf(row.payload)) {
-    logger(`worker visibility exhaust stopped ${row.jobKey}: generation changed`);
-    return false;
-  }
-  if (hasPersistedResult(base)) {
-    if (!isOwnResult(base, reason)) {
-      logger(`worker visibility exhaust kept persisted result ${row.jobKey}`);
-      return false;
-    }
-    saved = true;
-  }
-
-  if (!saved) {
-    try {
-      const ack = (await store.saveResult(row.id, leasedBy, {
-        kind: "error",
-        error: reason,
-        harnessMode: "pi",
-      })) as unknown;
-      if (ack === false) throw new Error("refused by ledger");
-      saved = true;
-    } catch (saveErr) {
-      logger(`worker visibility exhaust failed ${row.jobKey}: ${errorMessage(saveErr)}`);
-      const read = await readWorkerRow(store, row.id, logger, "visibility reconcile read", row.jobKey);
-      if (!read.ok || !read.row) return false;
-      const current = read.row;
-      if (current.cancelRequested === true || current.state === "cancelled") return false;
-      if (current.state !== "leased" || current.leasedBy !== leasedBy) {
-        if (
-          current.state === "skipped" &&
-          isOwnResult(current, reason) &&
-          payloadGenerationOf(current.payload) === payloadGenerationOf(row.payload)
-        ) {
-          logger(`worker visibility exhaust kept settled row ${row.jobKey}`);
-          return true;
-        }
-        logger(`worker visibility exhaust stopped ${row.jobKey}: lease not owned`);
-        return true;
-      }
-      if (payloadGenerationOf(current.payload) !== payloadGenerationOf(row.payload)) {
-        logger(`worker visibility exhaust stopped ${row.jobKey}: generation changed`);
-        return false;
-      }
-      if (!hasPersistedResult(current)) return false;
-      if (!isOwnResult(current, reason)) {
-        logger(`worker visibility exhaust kept persisted result ${row.jobKey}`);
-        return false;
-      }
-      saved = true;
-    }
-  }
-  if (!saved) return false;
-
-  let published: Awaited<ReturnType<ReviewJobStore["markPublished"]>> | undefined;
-  try {
-    const ack = (await store.markPublished(row.id, leasedBy, { state: "skipped", reason })) as unknown;
-    if (!ack || typeof (ack as { cancelled?: unknown }).cancelled !== "boolean") {
-      throw new Error("refused by ledger");
-    }
-    published = ack as Awaited<ReturnType<ReviewJobStore["markPublished"]>>;
-  } catch (markErr) {
-    logger(`worker visibility exhaust failed ${row.jobKey}: ${errorMessage(markErr)}`);
-    const read = await readWorkerRow(store, row.id, logger, "visibility reconcile read", row.jobKey);
-    if (read.ok && read.row) {
-      const current = read.row;
-      if (
-        current.state === "skipped" &&
-        isOwnResult(current, reason) &&
-        payloadGenerationOf(current.payload) === payloadGenerationOf(row.payload)
-      ) {
-        await workerVisibilitySkipEffects({ store, row: current, reason, logger });
-        return true;
-      }
-      if (current.state === "cancelled") {
-        await cancelCleanupBestEffort({ api: opts.api, store, config: opts.config, row, logger });
-        logger(`${row.jobKey} cancelled`);
-        await abandonWorkerProvenance(store, row.id, "job cancelled");
-        return true;
-      }
-    }
-    return false;
-  }
-  if (published.cancelled) {
-    await cancelCleanupBestEffort({ api: opts.api, store, config: opts.config, row, logger });
-    logger(`${row.jobKey} cancelled`);
-    await abandonWorkerProvenance(store, row.id, "job cancelled");
-    return true;
-  }
-  await workerVisibilitySkipEffects({ store, row, reason, logger });
-  return true;
+  const { store, api, config, row, leasedBy, reason, logger } = opts;
+  return settleVisibilityExhaustedCore({
+    store,
+    row,
+    leasedBy,
+    role: "worker",
+    reason,
+    logger,
+    harnessMode: "pi",
+    markSkipped: (target, leaseOwner, skipReason) =>
+      store.markPublished(target.id, leaseOwner, { state: "skipped", reason: skipReason }),
+    onSkipped: (current) => workerVisibilitySkipEffects({ store, row: current, reason, logger }),
+    onCancelled: async () => {
+      await cancelCleanupBestEffort({ api, store, config, row, logger });
+      logger(`${row.jobKey} cancelled`);
+      await abandonWorkerProvenance(store, row.id, "job cancelled");
+    },
+    onForeignPersisted: async () => false,
+  });
 }

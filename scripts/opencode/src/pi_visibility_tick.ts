@@ -13,6 +13,7 @@ import {
   type PiVisibilityTickOpts,
 } from "./pi_visibility_tick_core.ts";
 
+export { dueLeaseCurrent } from "./pi_visibility_tick_core.ts";
 export type { PiVisibilityTickOpts };
 
 export function handlePiVisibilityTickError(deps: PiVisibilityTickOpts, err: unknown): Promise<boolean> {

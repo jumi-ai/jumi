@@ -42,7 +42,7 @@ import {
   isPiShutdownInterrupted,
   releasePiShutdownLease,
 } from "./pi_shutdown_contract.ts";
-import { handlePiVisibilityTickError } from "./pi_visibility_tick.ts";
+import { dueLeaseCurrent, handlePiVisibilityTickError } from "./pi_visibility_tick.ts";
 import { conflictJobIfUnmergeable, pushedPrNumber } from "./pickup.ts";
 import { parseSkipWhy } from "./pr_decision.ts";
 import { ReviewQueue } from "./queue.ts";
@@ -62,7 +62,6 @@ import {
 } from "./repo_settings.ts";
 import {
   HEARTBEAT_MS,
-  hasPersistedResult,
   issueJobFromRecord,
   type ReviewJobStore,
   WORKER_JOB_KINDS,
@@ -1274,15 +1273,7 @@ export async function processWorkerTick(
                 deployment: extras.piDeployment ?? pi.loadPiDeployment(),
                 prevError: row.error,
                 isCancelRequested: () => store.isCancelRequested(rowId),
-                isDueLeaseCurrent: async () => {
-                  const fresh = await store.get(rowId);
-                  return (
-                    fresh?.state === "leased" &&
-                    fresh.leasedBy === leasedBy &&
-                    payloadGenerationOf(fresh.payload) === payloadGenerationOf(row.payload) &&
-                    !hasPersistedResult(fresh)
-                  );
-                },
+                isDueLeaseCurrent: () => dueLeaseCurrent(store, rowId, leasedBy, row.payload),
                 ...(repoPickup !== undefined ? { pickupLabel: repoPickup } : {}),
                 save: async (persisted) => {
                   const ack = (await store.saveResult(rowId, leasedBy, persisted)) as unknown;

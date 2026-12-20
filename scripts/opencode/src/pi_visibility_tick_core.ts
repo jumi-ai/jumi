@@ -50,6 +50,23 @@ function generationOf(row: ReviewJobRecord): number {
   return payloadGenerationOf(row.payload);
 }
 
+/** Fenced check that the due lease is still held by this owner in the same
+ * generation with no persisted result. */
+export async function dueLeaseCurrent(
+  store: Pick<ReviewJobStore, "get">,
+  id: number,
+  leasedBy: string,
+  payload: unknown
+): Promise<boolean> {
+  const fresh = await store.get(id);
+  return (
+    fresh?.state === "leased" &&
+    fresh.leasedBy === leasedBy &&
+    payloadGenerationOf(fresh.payload) === payloadGenerationOf(payload) &&
+    !hasPersistedResult(fresh)
+  );
+}
+
 async function expireVisibilityLease(deps: PiVisibilityTickOpts): Promise<void> {
   try {
     await deps.store.expireLease(deps.row.id, deps.leasedBy, new Date(visibilityNowMs(deps)), null);
@@ -67,6 +84,156 @@ async function readVisibilityRow(deps: PiVisibilityTickOpts, label: string): Pro
     deps.logger(`${deps.role} ${label} ${deps.row.jobKey}: ${errorMessage(err)}`);
     return { ok: false };
   }
+}
+
+type VisibilityExhaustedMark = { cancelled: boolean };
+
+type SettleVisibilityExhaustedCoreOpts = {
+  store: Pick<ReviewJobStore, "get" | "saveResult">;
+  row: ReviewJobRecord;
+  leasedBy: string;
+  role: "engine" | "worker";
+  reason: string;
+  logger: (message: string) => void;
+  harnessMode: string;
+  markSkipped: (row: ReviewJobRecord, leasedBy: string, reason: string) => Promise<VisibilityExhaustedMark>;
+  onSkipped: (row: ReviewJobRecord) => Promise<void>;
+  onCancelled: (row: ReviewJobRecord) => Promise<void>;
+  onForeignPersisted: (row: ReviewJobRecord) => Promise<boolean>;
+};
+
+function isOwnVisibilityResult(row: ReviewJobRecord, reason: string): boolean {
+  return row.error === reason || row.resultReason === reason;
+}
+
+function isOwnSettledSkip(current: ReviewJobRecord, expected: ReviewJobRecord, reason: string): boolean {
+  return (
+    current.state === "skipped" &&
+    isOwnVisibilityResult(current, reason) &&
+    payloadGenerationOf(current.payload) === payloadGenerationOf(expected.payload)
+  );
+}
+
+async function readSettlementRow(
+  store: Pick<ReviewJobStore, "get">,
+  id: number,
+  role: "engine" | "worker",
+  logger: (message: string) => void,
+  label: string,
+  jobKey: string
+): Promise<RowRead> {
+  try {
+    return { ok: true, row: await store.get(id) };
+  } catch (err) {
+    logger(`${role} ${label} failed ${jobKey}: ${errorMessage(err)}`);
+    return { ok: false };
+  }
+}
+
+/** Shared terminal settlement for an exhausted visibility wait: save the
+ * visibility error, settle the same row as a skipped job, and reconcile every
+ * refused, failed or ambiguous write before retrying or leaving the lease. */
+export async function settleVisibilityExhaustedCore(opts: SettleVisibilityExhaustedCoreOpts): Promise<boolean> {
+  const { store, row, leasedBy, role, reason, logger, harnessMode } = opts;
+  let saved = false;
+
+  const before = await readSettlementRow(store, row.id, role, logger, "visibility pre-read", row.jobKey);
+  if (!before.ok) return false;
+  if (!before.row) {
+    logger(`${role} visibility pre-read found no row ${row.jobKey}`);
+    return false;
+  }
+  const base = before.row;
+  if (base.cancelRequested === true || base.state === "cancelled") return false;
+  if (base.state !== "leased" || base.leasedBy !== leasedBy) {
+    if (isOwnSettledSkip(base, row, reason)) {
+      logger(`${role} visibility exhaust kept settled row ${row.jobKey}`);
+      return true;
+    }
+    logger(`${role} visibility exhaust stopped ${row.jobKey}: lease not owned`);
+    return true;
+  }
+  if (payloadGenerationOf(base.payload) !== payloadGenerationOf(row.payload)) {
+    logger(`${role} visibility exhaust stopped ${row.jobKey}: generation changed`);
+    return false;
+  }
+  if (hasPersistedResult(base)) {
+    if (!isOwnVisibilityResult(base, reason)) {
+      logger(`${role} visibility exhaust kept persisted result ${row.jobKey}`);
+      return await opts.onForeignPersisted(base);
+    }
+    saved = true;
+  }
+
+  if (!saved) {
+    try {
+      const ack = (await store.saveResult(row.id, leasedBy, {
+        kind: "error",
+        error: reason,
+        harnessMode,
+      })) as unknown;
+      if (ack === false) throw new Error("refused by ledger");
+      saved = true;
+    } catch (saveErr) {
+      logger(`${role} visibility exhaust failed ${row.jobKey}: ${errorMessage(saveErr)}`);
+      const read = await readSettlementRow(store, row.id, role, logger, "visibility reconcile read", row.jobKey);
+      if (!read.ok || !read.row) return false;
+      const current = read.row;
+      if (current.cancelRequested === true || current.state === "cancelled") return false;
+      if (current.state !== "leased" || current.leasedBy !== leasedBy) {
+        if (isOwnSettledSkip(current, row, reason)) {
+          logger(`${role} visibility exhaust kept settled row ${row.jobKey}`);
+          return true;
+        }
+        logger(`${role} visibility exhaust stopped ${row.jobKey}: lease not owned`);
+        return true;
+      }
+      if (payloadGenerationOf(current.payload) !== payloadGenerationOf(row.payload)) {
+        logger(`${role} visibility exhaust stopped ${row.jobKey}: generation changed`);
+        return false;
+      }
+      if (!hasPersistedResult(current)) return false;
+      if (!isOwnVisibilityResult(current, reason)) {
+        logger(`${role} visibility exhaust kept persisted result ${row.jobKey}`);
+        return false;
+      }
+      saved = true;
+    }
+  }
+  if (!saved) return false;
+
+  let outcome: VisibilityExhaustedMark | undefined;
+  try {
+    const marked = (await opts.markSkipped(row, leasedBy, reason)) as unknown;
+    if (!marked || typeof (marked as { cancelled?: unknown }).cancelled !== "boolean") {
+      throw new Error("refused by ledger");
+    }
+    outcome = marked as VisibilityExhaustedMark;
+  } catch (markErr) {
+    logger(`${role} visibility exhaust failed ${row.jobKey}: ${errorMessage(markErr)}`);
+  }
+  if (!outcome) {
+    const after = await readSettlementRow(store, row.id, role, logger, "visibility reconcile read", row.jobKey);
+    if (after.ok && after.row) {
+      const current = after.row;
+      if (isOwnSettledSkip(current, row, reason)) {
+        await opts.onSkipped(current);
+        return true;
+      }
+      if (current.state === "cancelled") {
+        await opts.onCancelled(current);
+        return true;
+      }
+      if (current.cancelRequested === true) return false;
+    }
+    return false;
+  }
+  if (outcome.cancelled) {
+    await opts.onCancelled(row);
+    return true;
+  }
+  await opts.onSkipped(row);
+  return true;
 }
 
 async function recoverVisibilityLease(
