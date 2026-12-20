@@ -3,7 +3,13 @@ import { FORGE_CAPABILITIES, type ForgeCapabilities } from "./forge_capabilities
 import { forgeRequestError, isForbiddenError, isNotFoundError } from "./forge_errors.ts";
 import { GITHUB_API_URL, GITHUB_GIT_USERNAME, type GithubTokenTarget } from "./github_auth.ts";
 import { type GithubComponent, githubRouteTemplate, recordGithubResponse } from "./github_metrics.ts";
-import { attachGithubPrReadEvidence, githubPrReadRetryAfterMs, isTypedOrCodedTimeout } from "./github_pr_read.ts";
+import {
+  attachGithubPrReadEvidence,
+  GITHUB_PR_DETAIL_TIMEOUT_MS,
+  githubPrReadRetryAfterMs,
+  isGithubPrDetailGet,
+  isTypedOrCodedTimeout,
+} from "./github_pr_read.ts";
 import {
   attachGithubRateLimitInfo,
   githubRateLimitInfoFromParts,
@@ -56,6 +62,12 @@ export type GithubAPIOptions = {
   auth?: GithubAuth;
   apiUrl?: string;
   component?: GithubComponent;
+  /**
+   * Bounded timeout in ms for the GET PR-detail request only (default
+   * `GITHUB_PR_DETAIL_TIMEOUT_MS`); invalid values fall back to the
+   * default. Other endpoints keep their previous unbounded fetch.
+   */
+  prDetailTimeoutMs?: number;
 };
 
 type GithubUser = { login?: string; type?: string };
@@ -673,6 +685,7 @@ export class GithubAPI {
   private readonly auth: GithubAuth | undefined;
   private readonly base: string;
   private readonly component: GithubComponent;
+  private readonly prDetailTimeoutMs: number;
   private viewerLogin: string | undefined;
   private viewerDatabaseId: number | undefined;
 
@@ -683,6 +696,10 @@ export class GithubAPI {
     this.auth = opts.auth;
     this.base = (opts.apiUrl ?? GITHUB_API_URL).replace(/\/+$/, "");
     this.component = opts.component ?? "unknown";
+    this.prDetailTimeoutMs =
+      opts.prDetailTimeoutMs !== undefined && Number.isFinite(opts.prDetailTimeoutMs) && opts.prDetailTimeoutMs > 0
+        ? opts.prDetailTimeoutMs
+        : GITHUB_PR_DETAIL_TIMEOUT_MS;
   }
 
   private async fetchGithub(
@@ -757,13 +774,19 @@ export class GithubAPI {
           method,
           headers: this.headerRecord(token),
           body: body !== undefined ? JSON.stringify(body) : undefined,
+          // Only the PR-detail GET carries the bounded timeout signal:
+          // a stall then surfaces as a `TimeoutError` from this request
+          // (fetch and body read alike) that the PR-read deferral
+          // recognises. All other endpoints are unchanged.
+          ...(isGithubPrDetailGet(method, path) ? { signal: AbortSignal.timeout(this.prDetailTimeoutMs) } : {}),
         },
         resolvedTarget
       );
     } catch (err) {
       // Only a typed/coded transport timeout from this request carries
-      // retryable evidence; token failures (above) and aborts keep their
-      // current handling with no attachment.
+      // retryable evidence; token failures (above, before this request
+      // and its signal exist) and aborts keep their current handling
+      // with no attachment.
       if (isTypedOrCodedTimeout(err)) attachGithubPrReadEvidence(err, { method, timeout: true });
       throw err;
     }
@@ -793,10 +816,11 @@ export class GithubAPI {
     try {
       return { body: (await res.json()) as T, headers: res.headers };
     } catch (err) {
-      // A typed/coded timeout while reading the response body (for
-      // example UND_ERR_BODY_TIMEOUT) is still a timeout from this
-      // request, so it carries the same attached evidence as a fetch
-      // timeout above. Other body errors keep their current handling.
+      // A typed/coded timeout while reading the response body (the
+      // PR-detail timeout signal firing during `res.json()` surfaces
+      // `TimeoutError` here too) is still a timeout from this request,
+      // so it carries the same attached evidence as a fetch timeout
+      // above. Other body errors keep their current handling.
       if (isTypedOrCodedTimeout(err)) attachGithubPrReadEvidence(err, { method, timeout: true });
       throw err;
     }

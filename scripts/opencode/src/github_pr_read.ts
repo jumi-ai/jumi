@@ -25,6 +25,26 @@ export function isGithubPrReadExhaustedReason(reason: string | null | undefined)
   return typeof reason === "string" && reason.trim() === GITHUB_PR_READ_EXHAUSTED_REASON;
 }
 
+/**
+ * Bounded timeout for the GET PR-detail request (jumi#1445 follow-up):
+ * the GitHub client bounds that request with `AbortSignal.timeout`
+ * using this default, so a stall surfaces as a `TimeoutError` the
+ * deferral can recognise instead of hanging the lease. Every other
+ * endpoint keeps its previous unbounded fetch. 30s is generous for
+ * this small JSON read while still bounding a stall well inside the
+ * shared infra budget.
+ */
+export const GITHUB_PR_DETAIL_TIMEOUT_MS = 30_000;
+
+/**
+ * True only for the exact route `GithubAPI.getPR` sends: a GET of
+ * `/repos/{owner}/{repo}/pulls/{number}` with no subroute or query.
+ * PATCHes of the same path and list/file/review subroutes never match.
+ */
+export function isGithubPrDetailGet(method: string, path: string): boolean {
+  return method.toUpperCase() === "GET" && /^\/repos\/[^/]+\/[^/]+\/pulls\/\d+$/.test(path);
+}
+
 /** Structured evidence the GitHub REST client attaches to a failed request. */
 export interface GithubPrReadEvidence {
   /** Request method as sent (`GET` for PR detail). */
@@ -98,12 +118,14 @@ export function githubPrReadRetryAfterMs(
   return parseGithubRetryAfterMs(raw, nowMs);
 }
 
-const TIMEOUT_CODES = new Set([
-  "ETIMEDOUT",
-  "UND_ERR_CONNECT_TIMEOUT",
-  "UND_ERR_HEADERS_TIMEOUT",
-  "UND_ERR_BODY_TIMEOUT",
-]);
+// The production timeout shape is the `TimeoutError` DOMException
+// from the bounded signal the GitHub client passes on the PR-detail GET
+// (Bun's fetch rejects both the fetch and a stalled `res.json()` body
+// read with it). `ETIMEDOUT` is kept only as a generic coded shape a
+// transport may surface on the error or its cause; Node-undici
+// `UND_ERR_*` codes never occur on Bun's native fetch and are not
+// recognised.
+const TIMEOUT_CODES = new Set(["ETIMEDOUT"]);
 
 function errorNameOf(value: unknown): string | undefined {
   return isRecordValue(value) && typeof (value as { name?: unknown }).name === "string"
@@ -119,8 +141,9 @@ function errorCodeOf(value: unknown): string | undefined {
 
 /**
  * True for a typed or coded transport timeout: a `TimeoutError` (the
- * `AbortSignal.timeout` DOMException name) or a known timeout error code,
- * on the error itself or its direct cause. Message text never counts.
+ * `AbortSignal.timeout` DOMException the GitHub client bounds the
+ * PR-detail GET with) or an `ETIMEDOUT` code, on the error itself or
+ * its direct cause. Message text never counts.
  * This only recognises the error shape; qualification additionally
  * requires the GitHub client to have attached GET evidence for the
  * request that produced it (see `qualifyingGithubPrReadFailure`), so a

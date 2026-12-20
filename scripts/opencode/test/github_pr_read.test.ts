@@ -8,10 +8,12 @@ import { makeReviewApi } from "../src/forge_fake.ts";
 import { GithubAPI } from "../src/github_api.ts";
 import {
   attachGithubPrReadEvidence,
+  GITHUB_PR_DETAIL_TIMEOUT_MS,
   GITHUB_PR_READ_EXHAUSTED_REASON,
   GithubPrReadWaitError,
   githubPrReadEvidenceOf,
   githubPrReadWaitErrorFrom,
+  isGithubPrDetailGet,
   isGithubPrReadWaitError,
   qualifyingGithubPrReadFailure,
   validateLivePrDetailForRetry,
@@ -56,6 +58,21 @@ const OWNER = "kirmanak";
 const REPO = "demo";
 const HEAD = "headsha";
 const PR_URL = `https://api.github.com/repos/${OWNER}/${REPO}/pulls/7`;
+
+function prDetailJson(number: number) {
+  return {
+    number,
+    title: "t",
+    body: "",
+    state: "open",
+    html_url: `https://github.com/${OWNER}/${REPO}/pull/${number}`,
+    user: { login: "jumi" },
+    head: { ref: "feature", sha: HEAD, repo: { full_name: `${OWNER}/${REPO}` } },
+    base: { ref: "main", sha: "base" },
+    created_at: "2026-01-01T00:00:00Z",
+    updated_at: "2026-01-01T00:00:00Z",
+  };
+}
 
 function evidenceError(status: number, extra: { method?: string; retryAfterMs?: number } = {}): Error {
   const err = forgeRequestError({
@@ -141,7 +158,7 @@ describe("github PR-read evidence qualification", () => {
       qualifyingGithubPrReadFailure(attachGithubPrReadEvidence(domTimeout, { method: "GET", timeout: true }))?.timeout
     ).toBe(true);
     const coded = Object.assign(new TypeError("fetch failed"), {
-      cause: Object.assign(new Error("connect timeout"), { code: "UND_ERR_CONNECT_TIMEOUT" }),
+      cause: Object.assign(new Error("connect timeout"), { code: "ETIMEDOUT" }),
     });
     expect(qualifyingGithubPrReadFailure(coded)).toBeUndefined();
     expect(
@@ -261,7 +278,7 @@ describe("github PR-read evidence from the real client", () => {
     for (const tokenError of [
       new DOMException("timed out", "TimeoutError"),
       Object.assign(new TypeError("fetch failed"), {
-        cause: Object.assign(new Error("connect timeout"), { code: "UND_ERR_CONNECT_TIMEOUT" }),
+        cause: Object.assign(new Error("connect timeout"), { code: "ETIMEDOUT" }),
       }),
       Object.assign(new Error("timed out"), { code: "ETIMEDOUT" }),
     ]) {
@@ -281,7 +298,7 @@ describe("github PR-read evidence from the real client", () => {
   });
 
   test("response-body timeouts attach GET timeout evidence; other body errors do not", async () => {
-    const bodyTimeout = Object.assign(new Error("body timeout"), { code: "UND_ERR_BODY_TIMEOUT" });
+    const bodyTimeout = new DOMException("timed out", "TimeoutError");
     const restoreTimeout = stubFetch(
       async () =>
         ({
@@ -320,6 +337,78 @@ describe("github PR-read evidence from the real client", () => {
       expect(qualifyingGithubPrReadFailure(err)).toBeUndefined();
     } finally {
       restoreBadBody();
+    }
+  });
+
+  test("only the PR-detail GET carries a bounded timeout signal", async () => {
+    expect(GITHUB_PR_DETAIL_TIMEOUT_MS).toBe(30_000);
+    expect(isGithubPrDetailGet("GET", `/repos/${OWNER}/${REPO}/pulls/7`)).toBe(true);
+    expect(isGithubPrDetailGet("PATCH", `/repos/${OWNER}/${REPO}/pulls/7`)).toBe(false);
+    expect(isGithubPrDetailGet("GET", `/repos/${OWNER}/${REPO}/pulls/7/files`)).toBe(false);
+    expect(isGithubPrDetailGet("GET", `/repos/${OWNER}/${REPO}/pulls?state=open`)).toBe(false);
+    const inits: Array<RequestInit | undefined> = [];
+    const restore = stubFetch(async (url, init) => {
+      inits.push(init);
+      return Promise.resolve(Response.json(String(url).includes("/files") ? [] : prDetailJson(7)));
+    });
+    try {
+      const api = new GithubAPI({ token: "tok", apiUrl: "https://api.github.com" });
+      await api.getPR(OWNER, REPO, 7);
+      await api.updatePullRequestBody(OWNER, REPO, 7, "body");
+      await api.getPRFiles(OWNER, REPO, 7);
+      expect(inits).toHaveLength(3);
+      expect(inits[0]?.signal).toBeInstanceOf(AbortSignal);
+      expect(inits[0]?.signal?.aborted).toBe(false);
+      // The PATCH of the same path and the files subroute are not the
+      // PR-detail GET, so they keep their previous unbounded fetch.
+      expect(inits[1]?.signal).toBeUndefined();
+      expect(inits[2]?.signal).toBeUndefined();
+    } finally {
+      restore();
+    }
+  });
+
+  test("a stalled PR-detail response times out through the real Bun fetch signal", async () => {
+    // Loopback server, real global fetch: PR 8 stalls before headers and
+    // PR 9 stalls mid-body. The bounded signal must surface Bun's own
+    // `TimeoutError` DOMException on both paths (no hand-built error),
+    // and the client must attach GET timeout evidence to it.
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req) {
+        const path = new URL(req.url).pathname;
+        if (path.endsWith("/pulls/8")) return new Promise<Response>(() => undefined);
+        if (path.endsWith("/pulls/9")) {
+          return new Response(
+            new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.enqueue(new TextEncoder().encode('{"number":9,'));
+              },
+            }),
+            { headers: { "content-type": "application/json" } }
+          );
+        }
+        return Response.json(prDetailJson(7));
+      },
+    });
+    try {
+      const api = new GithubAPI({
+        token: "tok",
+        apiUrl: `http://127.0.0.1:${server.port}`,
+        prDetailTimeoutMs: 75,
+      });
+      const ok = await api.getPR(OWNER, REPO, 7);
+      expect(ok.number).toBe(7);
+      for (const stalledPr of [8, 9]) {
+        const err = await tickError(() => api.getPR(OWNER, REPO, stalledPr));
+        expect((err as { name?: unknown }).name).toBe("TimeoutError");
+        expect(githubPrReadEvidenceOf(err)).toMatchObject({ method: "GET", timeout: true });
+        expect(qualifyingGithubPrReadFailure(err)?.timeout).toBe(true);
+        expect(githubPrReadWaitErrorFrom(err, true)?.evidence.timeout).toBe(true);
+      }
+    } finally {
+      server.stop(true);
     }
   });
 });
