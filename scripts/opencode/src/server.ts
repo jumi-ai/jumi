@@ -2406,6 +2406,7 @@ export async function startReviewer(config: ServiceConfig, deps: StartReviewerDe
               config.boardMcpKickToken,
             ],
             forgeApi: boardForge,
+            maxFollowupRounds: config.maxFollowupRounds,
             home: config.home,
             githubAppWarnings,
             scope: { allowedOrgs: config.allowedOrgs, allowedRepos: config.allowedRepos },

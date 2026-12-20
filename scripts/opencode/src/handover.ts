@@ -77,6 +77,27 @@ function isBlockingQuestionTrailer(
   );
 }
 
+/** Current blocking work for the board kick recheck (#1420). Green/maintainer-only never qualifies. */
+export function reviewHasCurrentBlockingWork(
+  markdown: string | null | undefined,
+  record?: ReviewRecord | null
+): boolean {
+  if (!markdown && !record) return false;
+  const facts = resolveReviewFacts({ body: markdown, record }).facts;
+  if (facts.viewIncomplete) return false;
+  if (facts.viewState === "failure") return true;
+  return facts.nonMaintainerQuestionCount > 0;
+}
+
+/** Same-repository head: a fork (or a deleted fork head) never qualifies. */
+function isSameRepoPull(pr: Pull, owner: string, repo: string): boolean {
+  const headRepo = pr.head?.repo;
+  if (headRepo === null) return false;
+  const full = headRepo?.full_name?.trim();
+  if (full) return full.toLowerCase() === `${owner}/${repo}`.toLowerCase();
+  return true;
+}
+
 export function shouldHandoverFollowUp(opts: {
   published: ReviewResult;
   markdown?: string | null;
@@ -646,7 +667,33 @@ export async function enqueueFollowUpFromReview(
     const blockingReview =
       isCurrentHeadFailureTrailer(opts.markdown, record, handoverTrust) ||
       isBlockingQuestionTrailer(opts.markdown, pr.user?.login, effectiveBlocking, record, handoverTrust);
-    if (forgeKind === "github" && opts.row.harnessMode === "pi" && closer !== undefined && !foreign && blockingReview) {
+    const reportable =
+      forgeKind === "github" && opts.row.harnessMode === "pi" && closer !== undefined && !foreign && blockingReview;
+    // #1420: still-current blocking GitHub Pi cap refusals latch atomically;
+    // busy work throws below so the pending obligation retries next drain.
+    const settleEligible =
+      reportable &&
+      opts.row.kind === "review" &&
+      opts.row.state !== "cancelled" &&
+      opts.row.state !== "queued" &&
+      repoSettings.state !== "invalid" &&
+      pr.state === "open" &&
+      !pr.merged &&
+      pr.draft !== true &&
+      isSameRepoPull(pr, opts.row.owner, opts.row.repo);
+    if (settleEligible) {
+      const latchState = await opts.store.readIssueSkipLatch(opts.row.owner, opts.row.repo, issueNumber);
+      const outcome = await opts.store.settleBlockingRoundCapHandover({
+        owner: opts.row.owner,
+        repo: opts.row.repo,
+        issueNumber,
+        prNumber: pr.number,
+        reviewJobId: opts.row.id,
+        expectedGeneration: latchState.generation,
+      });
+      if (outcome === "busy") throw new Error(`round-cap busy ${opts.row.owner}/${opts.row.repo}#${issueNumber}`);
+    }
+    if (reportable) {
       reportBlockingRoundCap({
         logger: opts.logger,
         row: opts.row,
