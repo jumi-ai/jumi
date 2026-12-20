@@ -421,8 +421,6 @@ export async function enqueueFollowUpFromReview(
       markdown: opts.markdown,
       record,
       trust: handoverTrust,
-      botUsername: opts.botUsername,
-      pickupPolicy: effectivePickupPolicy,
       forgeKind: opts.forgeKind,
       usesGithubPickup,
     });
@@ -513,6 +511,20 @@ export async function enqueueFollowUpFromReview(
   const issueNumber = closer ?? pr.number;
   const issue = foreign ? pr : await opts.api.getIssue(opts.row.owner, opts.row.repo, issueNumber);
   if (!foreign && (issue.state !== "open" || !isIssuePickedUp(issue, effectivePickupPolicy))) {
+    // Unreadable settings leave the pickup label unknown (fallback `jumi`):
+    // a GitHub Pi handover on an open issue holds its pending obligation
+    // for a readable retry instead of retiring it on fallback evidence. A
+    // closed issue is definitive either way and retires below.
+    const unreadableForgeKind = (opts.forgeKind ?? "").trim().toLowerCase() || (usesGithubPickup ? "github" : "gitea");
+    if (
+      repoSettingsUnreadable &&
+      issue.state === "open" &&
+      unreadableForgeKind === "github" &&
+      opts.row.kind === "review" &&
+      opts.row.harnessMode === "pi"
+    ) {
+      throw new Error(`round-cap settings unreadable ${opts.row.owner}/${opts.row.repo}#${issueNumber}`);
+    }
     await resolveHeldSuggestion(
       opts.store,
       opts.api,

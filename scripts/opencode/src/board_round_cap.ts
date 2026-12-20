@@ -3,7 +3,7 @@ import { MAX_CONFLICT_ROUNDS } from "./conflict.ts";
 import { MAX_FOLLOWUP_ROUNDS } from "./followup.ts";
 import { parseSkipWhy } from "./pr_decision.ts";
 import { resolveRepoPolicyAtRef } from "./repo_policy.ts";
-import { isRepoUnreadableMergedLoad } from "./repo_settings.ts";
+import { isRepoUnreadableMergedLoad, type RepoMode } from "./repo_settings.ts";
 import { resolveReviewFacts } from "./review_facts.ts";
 import type { IssueJobPayload, ReviewJobStore } from "./review_jobs.ts";
 import type { ReviewRecord } from "./review_verdict_store.ts";
@@ -33,6 +33,7 @@ export interface BoardRepoForge {
 
 interface BoardFeedbackPolicy {
   ceiling: number;
+  mode: RepoMode;
   pickupLabel: string;
   cloneUrl: string;
   defaultBranch: string;
@@ -69,6 +70,7 @@ async function resolveBoardFeedbackPolicy(
   }
   return {
     ceiling: policy.maxFollowupRounds,
+    mode: policy.mode,
     pickupLabel: policy.pickupLabel,
     cloneUrl: repoInfo.clone_url ?? "",
     defaultBranch,
@@ -203,16 +205,21 @@ export function makeBoardRoundCapEffectResolver(
   };
 }
 
-/** Current blocking work for the kick recheck (#1420). Green/maintainer-only never qualifies. */
-function reviewHasCurrentBlockingWork(
+/**
+ * Current blocking-work decision for the kick recheck (#1420): true/false
+ * when the verdict is complete (blocking or green), undefined when the
+ * evidence is incomplete or absent and the row must not decide.
+ * Green/maintainer-only never qualifies as blocking.
+ */
+function reviewBlockingWorkDecision(
   markdown: string | null | undefined,
   record?: ReviewRecord | null,
   prAuthorLogin?: string | undefined | null,
   blockingAuthors?: readonly string[] | undefined | null
-): boolean {
-  if (!markdown && !record) return false;
+): boolean | undefined {
+  if (!markdown && !record) return undefined;
   const facts = resolveReviewFacts({ body: markdown, record, prAuthorLogin, blockingAuthors }).facts;
-  if (facts.viewIncomplete) return false;
+  if (facts.viewIncomplete) return undefined;
   if (facts.viewState === "failure") return true;
   // An ordinary ❓ blocks only from an allowlisted author; a plain question
   // on a green review is advisory, never current blocking work.
@@ -405,6 +412,14 @@ async function planRoundCapFeedbackKick(deps: {
       code: "not-kickable",
     };
   }
+  if (policy.mode !== "full") {
+    return {
+      ok: false,
+      status: 422,
+      error: `Repository mode is ${policy.mode}: implementation work is restricted, so the feedback reset is refused. Set mode: full before resetting the latch.`,
+      code: "not-kickable",
+    };
+  }
   if (!forgeApi.getIssue) return unavailable(new Error("forge issue lookup unavailable"));
   let issue: Record<string, unknown>;
   try {
@@ -540,18 +555,23 @@ async function planRoundCapFeedbackKick(deps: {
         pr.user && typeof pr.user === "object" && typeof (pr.user as { login?: unknown }).login === "string"
           ? (pr.user as { login: string }).login
           : undefined;
-      // Scan every succeeded row for this pull newest-first: a newer row at a
-      // prior head (or without blocking work) must not hide the live closer.
+      // Only the newest complete succeeded Pi verdict at the live head
+      // decides this candidate: when it is green the candidate is refused
+      // instead of falling back to an older blocking row at the same head.
+      // Incomplete rows never decide; rows at prior heads (or from another
+      // harness) are skipped.
       let reviewRow: (typeof succeededRows)[number] | undefined;
       for (const row of succeededRows) {
         if ((row.headSha ?? "").trim() !== headSha) continue;
         if (row.harnessMode && row.harnessMode !== "pi") continue;
-        if (
-          !reviewHasCurrentBlockingWork(row.resultMarkdown, row.resultJson, prAuthor, policy.blockingQuestionAuthors)
-        ) {
-          continue;
-        }
-        reviewRow = row;
+        const blocking = reviewBlockingWorkDecision(
+          row.resultMarkdown,
+          row.resultJson,
+          prAuthor,
+          policy.blockingQuestionAuthors
+        );
+        if (blocking === undefined) continue;
+        if (blocking) reviewRow = row;
         break;
       }
       if (!reviewRow) continue;
@@ -601,23 +621,28 @@ async function planRoundCapFeedbackKick(deps: {
 
 /**
  * Restore missing implement-latch sits for round-cap latched issues with no
- * competing in-flight work and no stronger sit. A failed remember leaves
- * the latch intact for the next board read. Returns the restored records.
+ * competing in-flight work and no stronger sit. Existence is probed by key
+ * (`sits.get`), never from the board's capped sits list: any sit already
+ * stored for the issue — including one past the list cap — is left alone.
+ * A failed probe or remember leaves the latch intact for the next board
+ * read. Returns the restored records.
  */
 async function repairRoundCapSits(input: {
   latched: readonly RoundCapLatchedIssue[];
-  sits: readonly RouterSitRecord[];
   busyKeys: ReadonlySet<string>;
+  getSit(owner: string, repo: string, issueNumber: number): Promise<RouterSitRecord | undefined>;
   remember(owner: string, repo: string, issueNumber: number): Promise<void>;
 }): Promise<RouterSitRecord[]> {
-  const existing = new Set(
-    input.sits.map((sit) => `${sit.owner.toLowerCase()}/${sit.repo.toLowerCase()}#${sit.number}`)
-  );
+  const handled = new Set<string>();
   const restored: RouterSitRecord[] = [];
   for (const entry of input.latched) {
     const key = `${entry.owner.toLowerCase()}/${entry.repo.toLowerCase()}#${entry.issueNumber}`;
-    if (existing.has(key) || input.busyKeys.has(key)) continue;
+    if (handled.has(key) || input.busyKeys.has(key)) continue;
     try {
+      if (await input.getSit(entry.owner, entry.repo, entry.issueNumber)) {
+        handled.add(key);
+        continue;
+      }
       await input.remember(entry.owner, entry.repo, entry.issueNumber);
     } catch {
       continue;
@@ -631,7 +656,7 @@ async function repairRoundCapSits(input: {
       decidedAt: now,
       updatedAt: now,
     });
-    existing.add(key);
+    handled.add(key);
   }
   return restored;
 }
@@ -642,23 +667,26 @@ export const STUCK_CONFLICT_EFFECT = "Clear the stuck latch and queue conflict r
 
 /**
  * Board-read repair entry: restore missing round-cap sits for latched
- * issues with no competing in-flight work. Never throws to the caller.
+ * issues with no competing in-flight work, probing each issue's sit by
+ * key. Never throws to the caller.
  */
 export async function repairBoardRoundCapSits(
   store: {
     listRoundCapLatchedIssues?(limit?: number): Promise<RoundCapLatchedIssue[]>;
-    sits: { remember?(owner: string, repo: string, number: number, reason: "implement-latch"): Promise<void> };
+    sits: {
+      get?(owner: string, repo: string, number: number): Promise<RouterSitRecord | undefined>;
+      remember?(owner: string, repo: string, number: number, reason: "implement-latch"): Promise<void>;
+    };
   },
-  sits: readonly RouterSitRecord[],
   busyKeys: ReadonlySet<string>
 ): Promise<RouterSitRecord[]> {
   try {
     const latched = await store.listRoundCapLatchedIssues?.(200);
-    if (!latched?.length || !store.sits.remember) return [];
+    if (!latched?.length || !store.sits.remember || typeof store.sits.get !== "function") return [];
     return await repairRoundCapSits({
       latched,
-      sits,
       busyKeys,
+      getSit: (o, r, n) => store.sits.get!(o, r, n),
       remember: (o, r, n) => store.sits.remember!(o, r, n, "implement-latch"),
     });
   } catch {

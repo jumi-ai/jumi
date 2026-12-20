@@ -1,4 +1,3 @@
-import { type PickupPolicy } from "./assignee.ts";
 import { extractWorkingIssueNumber } from "./gitea_issues.ts";
 import type { Pull, ReviewApi } from "./ports.ts";
 import { handoverWakesFromFacts, type ReviewTrustCtx, resolveReviewFacts } from "./review_facts.ts";
@@ -14,8 +13,12 @@ import { roundCapCloserEligible } from "./round_cap_closer.ts";
  * all (failure, leftover suggestions, advisory risks, blocking questions)
  * must neither latch nor enqueue nor retire its pending obligation on
  * fallback evidence: the caller throws and the next drain re-evaluates
- * with fresh evidence. Definitive ineligibility (closed/draft/fork pull,
- * no closer, unpicked issue) keeps the ordinary skips untouched. The
+ * with fresh evidence. Pickup is never decided here: under unreadable
+ * settings the policy label is only the fallback `jumi`, so a custom
+ * `pickup_label` repository would look unpicked and lose its obligation.
+ * Only the issue's open state (definitive either way) is validated.
+ * Definitive ineligibility (closed/draft/fork pull, no closer, closed
+ * issue) keeps the ordinary skips untouched. The
  * fallback (deployment/owner-file) ceiling is never the gate here: a
  * repository file can lower it (even to 0), so any round could be at or
  * over the real ceiling while settings are unreadable.
@@ -116,8 +119,6 @@ export async function roundCapUnreadableHoldIssue(input: {
   markdown: string | null | undefined;
   record?: ReviewRecord | null;
   trust?: ReviewTrustCtx;
-  botUsername: string;
-  pickupPolicy: PickupPolicy;
   forgeKind?: string;
   usesGithubPickup: boolean;
 }): Promise<number | undefined> {
@@ -131,6 +132,9 @@ export async function roundCapUnreadableHoldIssue(input: {
   const closer = extractWorkingIssueNumber(pr);
   if (closer === undefined) return undefined;
   const issue = await input.api.getIssue(row.owner, row.repo, closer);
+  // No pickupPolicy: under unreadable settings the label is the fallback
+  // `jumi`, never evidence the issue was unpicked. The open check inside
+  // the predicate is definitive and still applies.
   if (
     !roundCapCloserEligible({
       pull: pr,
@@ -138,7 +142,6 @@ export async function roundCapUnreadableHoldIssue(input: {
       repo: row.repo,
       issueNumber: closer,
       issue,
-      pickupPolicy: input.pickupPolicy,
     })
   ) {
     return undefined;

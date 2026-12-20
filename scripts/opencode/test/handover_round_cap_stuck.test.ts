@@ -5,6 +5,7 @@ import { buildBoardGroups, createBoardFetchHandler } from "../src/board.ts";
 import {
   makeBoardFeedbackCeilingResolver,
   makeBoardRoundCapEffectResolver,
+  repairBoardRoundCapSits,
   STUCK_CONFLICT_EFFECT,
   STUCK_FOLLOWUP_EFFECT,
 } from "../src/board_round_cap.ts";
@@ -1704,5 +1705,161 @@ describe("MCP board read at a zero round limit (#1440)", () => {
     } finally {
       server.stop(true);
     }
+  });
+});
+
+describe("round-cap fail-closed follow-ups (#1440 round 5)", () => {
+  test("unreadable settings never retire on the fallback pickup label for custom pickup_label repos; the readable retry latches", async () => {
+    const store = new MemoryReviewJobStore();
+    await seedLatch(store, 3);
+    const row = await publishedPiRow(store, "d-unreadable-custom-pickup");
+    const opts: ApiOpts = {
+      repoFileThrows: true,
+      repoYaml: "pickup_label: custom-pickup\n",
+      labels: [{ name: "custom-pickup" }],
+    };
+    const api = githubApi(opts);
+    // The issue carries only the custom label, so the fallback `jumi`
+    // policy would call it unpicked and retire the obligation; under
+    // unreadable settings pickup must not be decided at all.
+    await expect(handover(store, api, row)).rejects.toThrow(/round-cap settings unreadable/);
+    expect(await store.readIssueSkipLatch(OWNER, REPO, ISSUE)).toMatchObject({ skipReason: null });
+    expect(await store.sits.get(OWNER, REPO, ISSUE)).toBeUndefined();
+    expect(store.rows.some((entry) => entry.kind === "follow-up")).toBe(false);
+    opts.repoFileThrows = false;
+    await handover(store, api, row);
+    expect(await store.readIssueSkipLatch(OWNER, REPO, ISSUE)).toMatchObject({
+      skipReason: TOO_MANY_FOLLOWUP_ROUNDS,
+    });
+    expect(await store.sits.get(OWNER, REPO, ISSUE)).toMatchObject({ reason: "implement-latch" });
+  });
+
+  test("board reset in a restricted-mode repository refuses without clearing the latch or queueing work", async () => {
+    for (const mode of ["review-only", "off"]) {
+      const { store } = await latchedStore(3);
+      const handler = githubHandler(store, liveForge({ repoYaml: `mode: ${mode}\n` }));
+      const before = await store.readIssueSkipLatch(OWNER, REPO, ISSUE);
+      const res = await handler(
+        boardKickRequest({ owner: OWNER, repo: REPO, number: ISSUE, kick: "stuck", idempotencyKey: `mode-${mode}` })
+      );
+      expect(res.status).toBe(422);
+      const body = (await res.json()) as Record<string, unknown>;
+      expect(body.code).toBe("not-kickable");
+      expect(String(body.error)).toContain(mode);
+      expect(await store.readIssueSkipLatch(OWNER, REPO, ISSUE)).toEqual(before);
+      expect(await store.sits.get(OWNER, REPO, ISSUE)).toMatchObject({ reason: "implement-latch" });
+      expect(store.rows.some((entry) => entry.state === "queued" && entry.kind !== "review")).toBe(false);
+    }
+  });
+
+  function pushNewerSucceededRow(store: MemoryReviewJobStore, overrides: Partial<ReviewJobRecord>): void {
+    const base = store.rows.find((row) => row.kind === "review" && row.state === "succeeded");
+    if (!base) throw new Error("succeeded base row missing");
+    const nextId = Math.max(...store.rows.map((row) => row.id)) + 1;
+    store.rows.push({
+      ...base,
+      ...overrides,
+      id: nextId,
+      delivery: `d-newer-kick-${nextId}`,
+      jobKey: `review:${OWNER}/${REPO}#${PR}:newer-kick-${nextId}`,
+    });
+  }
+
+  test("board reset refuses when the newest succeeded review at the live head is green, never falling back to the older blocking row", async () => {
+    const { store } = await latchedStore(3);
+    pushNewerSucceededRow(store, {
+      resultMarkdown: "looks good\n<!-- jumi-check: success -->",
+      resultJson: null,
+    });
+    const handler = githubHandler(store, liveForge());
+    const before = await store.readIssueSkipLatch(OWNER, REPO, ISSUE);
+    const res = await handler(
+      boardKickRequest({
+        owner: OWNER,
+        repo: REPO,
+        number: ISSUE,
+        kick: "stuck",
+        idempotencyKey: "newest-green-kick",
+      })
+    );
+    expect(res.status).toBe(409);
+    const body = (await res.json()) as Record<string, unknown>;
+    expect(body.code).toBe("stale-kick");
+    expect(await store.readIssueSkipLatch(OWNER, REPO, ISSUE)).toEqual(before);
+    expect(await store.sits.get(OWNER, REPO, ISSUE)).toMatchObject({ reason: "implement-latch" });
+    expect(store.rows.some((entry) => entry.kind === "follow-up" && entry.state === "queued")).toBe(false);
+  });
+
+  test("an incomplete newest succeeded row at the live head does not hide the older blocking row", async () => {
+    const { store } = await latchedStore(3);
+    pushNewerSucceededRow(store, { resultMarkdown: null, resultJson: null });
+    const handler = githubHandler(store, liveForge());
+    const res = await handler(
+      boardKickRequest({
+        owner: OWNER,
+        repo: REPO,
+        number: ISSUE,
+        kick: "stuck",
+        effect: STUCK_FOLLOWUP_EFFECT,
+        idempotencyKey: "newest-incomplete-kick",
+      })
+    );
+    expect(res.status).toBe(200);
+    expect(await store.readIssueSkipLatch(OWNER, REPO, ISSUE)).toMatchObject({ skipReason: null });
+  });
+
+  test("sit repair probes the issue sit by key: an existing stronger sit past the capped list is left alone", async () => {
+    let remembered = false;
+    const store = {
+      listRoundCapLatchedIssues: async () => [{ owner: OWNER, repo: REPO, issueNumber: ISSUE }],
+      sits: {
+        get: async () => ({
+          owner: OWNER,
+          repo: REPO,
+          number: ISSUE,
+          reason: "no-changes",
+          decidedAt: 1,
+          updatedAt: 1,
+        }),
+        remember: async () => {
+          remembered = true;
+        },
+      },
+    };
+    const restored = await repairBoardRoundCapSits(store as never, new Set());
+    expect(restored).toEqual([]);
+    expect(remembered).toBe(false);
+  });
+
+  test("sit repair writes implement-latch only when no sit exists for the key, and stays hands-off when the probe fails", async () => {
+    let remembered = 0;
+    const missing = {
+      listRoundCapLatchedIssues: async () => [{ owner: OWNER, repo: REPO, issueNumber: ISSUE }],
+      sits: {
+        get: async () => undefined,
+        remember: async () => {
+          remembered++;
+        },
+      },
+    };
+    const restored = await repairBoardRoundCapSits(missing as never, new Set());
+    expect(remembered).toBe(1);
+    expect(restored).toHaveLength(1);
+    expect(restored[0]).toMatchObject({ owner: OWNER, repo: REPO, number: ISSUE, reason: "implement-latch" });
+
+    let rememberedOnFailure = false;
+    const failingProbe = {
+      listRoundCapLatchedIssues: async () => [{ owner: OWNER, repo: REPO, issueNumber: ISSUE }],
+      sits: {
+        get: async (): Promise<never> => {
+          throw new Error("sit store exploded");
+        },
+        remember: async () => {
+          rememberedOnFailure = true;
+        },
+      },
+    };
+    expect(await repairBoardRoundCapSits(failingProbe as never, new Set())).toEqual([]);
+    expect(rememberedOnFailure).toBe(false);
   });
 });
