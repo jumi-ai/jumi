@@ -47,6 +47,8 @@
     {"action": "external_directory", "resource": "~/.config/opencode/skill/**", "effect": "allow"},
     {"action": "external_directory", "resource": "~/.config/opencode/skills/**", "effect": "allow"},
     {"action": "subagent", "resource": "*", "effect": "deny"},
+    {"action": "opencode_session_create", "resource": "*", "effect": "deny"},
+    {"action": "opencode_session_prompt", "resource": "*", "effect": "deny"},
     {"action": "todowrite", "resource": "*", "effect": "deny"},
     {"action": "question", "resource": "*", "effect": "deny"},
     {"action": "webfetch", "resource": "*", "effect": "allow"},

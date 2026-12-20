@@ -33,7 +33,8 @@
     }
   },
   "experimental": {
-    "todo": true
+    "todo": true,
+    "subagent_depth": 1
   },
   "permissions": [
     {"action": "read", "resource": "*", "effect": "allow"},

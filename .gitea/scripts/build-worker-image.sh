@@ -413,6 +413,16 @@ verify_worker_skills() {
     echo "opencode worker probe failed against the installed opencode binary" >&2
     exit 1
   fi
+  # OpenCode v2.6.0 raised the default subagent nesting depth and enabled
+  # session create/prompt tools. Drive the installed binary with the shipped
+  # configs so the review deny and the implement depth pin are enforced by the
+  # binary, not a JSON shape check.
+  if ! buildah run "${ctr}" -- \
+    sh -c 'cd /app/scripts/opencode && timeout 600 bun src/agent_spawn_probe.ts'; then
+    buildah rm "${ctr}" >/dev/null 2>&1 || true
+    echo "agent spawn boundary probe failed against the installed opencode binary" >&2
+    exit 1
+  fi
   # Offline Pi plus legacy regressions (#940): same probe as the reviewer
   # image (real Pi SDK sessions at in-container loopback, structured verdict
   # plus worker diff and fixture test, legacy dispatch without Pi credentials,

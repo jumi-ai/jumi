@@ -7,7 +7,7 @@ import { buildImplementPrompt } from "../src/git.ts";
 type Effect = "allow" | "ask" | "deny";
 
 interface OpenCodeImplementConfig {
-  experimental?: { todo?: boolean };
+  experimental?: { todo?: boolean; subagent_depth?: number };
   skills?: string[];
   websearch?: unknown;
   permissions: { action: string; resource: string; effect: Effect }[];
@@ -58,6 +58,10 @@ describe("opencode implement config", () => {
 
   test("keeps the todo tool, which OpenCode 2 turns off unless opted in", () => {
     expect(config.experimental?.todo).toBe(true);
+  });
+
+  test("pins subagent nesting to 1, because OpenCode 2.6.0 defaults to 2", () => {
+    expect(config.experimental?.subagent_depth).toBe(1);
   });
 
   test("denies webfetch of the forge host for the worker, not just the reviewer", () => {

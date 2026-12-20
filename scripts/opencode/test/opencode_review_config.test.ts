@@ -67,6 +67,8 @@ describe("opencode review config", () => {
     expect(defaultFor("websearch")).toBe("allow");
     expect(defaultFor("edit")).toBe("allow");
     expect(defaultFor("subagent")).toBe("deny");
+    expect(defaultFor("opencode_session_create")).toBe("deny");
+    expect(defaultFor("opencode_session_prompt")).toBe("deny");
     expect(defaultFor("todowrite")).toBe("deny");
     expect(defaultFor("question")).toBe("deny");
   });
@@ -186,6 +188,24 @@ describe("reviewer image permissions", () => {
     }
     // src/ is what carries the probe (and the map it imports) into the image.
     expect(dockerfile).toContain("COPY scripts/opencode/src ./src");
+  });
+
+  test("runs the agent spawn boundary probe on the binary in every image verification path", () => {
+    // OpenCode v2.6.0 raises the default subagent depth and enables session
+    // create/prompt; only the installed binary proves the shipped configs keep
+    // the reviewer boundary and pin the worker nesting depth.
+    expect(existsSync(join(repoRoot, "scripts/opencode/src/agent_spawn_probe.ts"))).toBe(true);
+    for (const path of [
+      ".gitea/scripts/build-reviewer-image.sh",
+      ".gitea/scripts/build-worker-image.sh",
+      ".github/workflows/jumi-reviewer-image.yml",
+      ".github/workflows/jumi-worker-image.yml",
+      ".github/workflows/opencode-checks.yml",
+    ]) {
+      expect(readFileSync(join(repoRoot, path), "utf8")).toContain("bun src/agent_spawn_probe.ts");
+    }
+    const checks = readFileSync(join(repoRoot, ".github/workflows/opencode-checks.yml"), "utf8");
+    expect(checks.split("bun src/agent_spawn_probe.ts").length - 1).toBe(2);
   });
 
   test("runs the quota probe on the binary in every image verification path", () => {
