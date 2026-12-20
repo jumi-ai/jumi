@@ -335,6 +335,8 @@ export interface PiAdapterResult {
   retryAfterMs?: number;
   /** Final model-response HTTP status that ended the turn, when the provider stated one. */
   providerStatus?: number;
+  /** True only when the last provider turn was a benign normal stop (jumi#1413): assistant `stop=stop`, a captured 2xx, and no provider error or caller cancellation, even when a harness check after it (no verdict, no changes) failed the job. Recovery settlement uses this to clear the credit streak; the job's own kind/message/retryability stay unchanged. Absent for auth, cancellation, transient, timeout, and no-model-call outcomes. */
+  providerCompleted?: boolean;
 }
 
 /** True only when the adapter reported usage. Missing (`undefined`) is not zero. */

@@ -312,6 +312,7 @@ export async function handleDueFinalRetryRow(deps: DueFinalRetryDeps): Promise<b
           poolHolds: store.piPoolHolds,
           ledger: store,
           fence: { jobId: row.id, leasedBy, generation: payloadGenerationOf(row.payload) },
+          leaseMs: deps.effectiveLease,
         },
         webhookSecret: effectiveConfig.webhookSecret,
         ...(effectiveConfig.forgeIdentity ? { forgeIdentity: effectiveConfig.forgeIdentity } : {}),

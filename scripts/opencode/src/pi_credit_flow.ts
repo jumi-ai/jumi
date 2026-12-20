@@ -1,34 +1,41 @@
 /**
- * Pi credit-hold job runtime and tick settlement (jumi#1412).
+ * Pi credit-hold job runtime and tick settlement (jumi#1412, recovery
+ * backoff jumi#1413).
  *
  * Keeps pool-hold policy out of `pi_jobs.ts`, `server.ts`, and `worker.ts`
  * for the file-size ratchet. The runtime checks the already-selected,
  * bounded route chain against the shared ledger, records a hold at the
  * attempt boundary, and turns an all-held admitted chain into a same-row
- * deferral. The settlement helper handles that deferral in engine and
- * worker ticks without a role quota/infra gate, exhausted-quota latch,
- * synthetic attempt stamp, result save, or partial publication.
+ * deferral. After a hold expires, the first ordinary job reaching the
+ * route atomically claims the one recovery attempt for that pool; the
+ * claim follows the owner job's lease via fenced heartbeats and settles on
+ * the attempt's provider outcome (completed response clears the streak,
+ * confirmed credit exhaustion advances it, anything else releases it).
+ * The settlement helper handles deferrals in engine and worker ticks
+ * without a role quota/infra gate, exhausted-quota latch, synthetic
+ * attempt stamp, result save, or partial publication.
  */
 
-import { payloadGenerationOf } from "./followup_wake_causes.ts";
 import type { PiAttemptRole, PiAttemptStamp } from "./pi_attempt.ts";
+import { createPiCreditClaimGate } from "./pi_credit_claim.ts";
+import type { PiHopAttemptOutcome, PiHopAttemptSettlement, PiHopGateResult } from "./pi_hop.ts";
 import {
   carriedPiRetryMarker,
   encodePiCreditDeferMarker,
   encodePiCreditHandoffRetryMarker,
   inspectPiCreditFence,
-  isPiCreditDeferError,
-  isPiCreditFenceError,
+  PI_CREDIT_RECOVERY_CLAIM_DEFAULT_MS,
   PiCreditDeferError,
   type PiCreditFence,
   PiCreditFenceError,
   PiPoolHoldLedgerError,
   type PiPoolHoldRecord,
+  type PiPoolHoldState,
   type PiPoolHoldStore,
+  piPoolHoldRecordFromState,
+  piPoolUnavailableUntil,
 } from "./pi_pool_hold.ts";
 import { checkPiHandoff, type PiDataScope, type PiProfileCatalog, type PiResolvedRoute } from "./pi_profiles.ts";
-import { isBackoffMarker } from "./review_jobs.ts";
-import { errorMessage } from "./util/error.ts";
 
 export interface PiCreditJobHooks {
   /** Ledger-backed pool holds. Absent keeps the pre-hold behavior. */
@@ -36,6 +43,8 @@ export interface PiCreditJobHooks {
   /** Ledger read for fencing ownership/generation/cancellation. */
   ledger?: { get(id: number): Promise<unknown> };
   fence?: PiCreditFence;
+  /** Owner job lease duration; mirrored as the recovery reservation window. */
+  leaseMs?: number;
 }
 
 interface PiCreditAdmittedRoutes {
@@ -54,7 +63,12 @@ export interface PiCreditRuntime {
     repoAllowed?: readonly string[];
     scope?: PiDataScope;
   }): Promise<PiCreditAdmittedRoutes>;
-  holdUntil(route: PiResolvedRoute): Promise<number | undefined>;
+  /** Recovery gate: atomically claims an expired pool's one attempt. */
+  gateRoute(route: PiResolvedRoute): Promise<PiHopGateResult>;
+  /** Settle one gated attempt on its provider outcome (live hold deadline, stale-credit settlement, or none). */
+  settleAttempt(route: PiResolvedRoute, outcome: PiHopAttemptOutcome): Promise<PiHopAttemptSettlement>;
+  /** Extend the live recovery claim for a route, when this job holds one. */
+  heartbeatClaim(route: PiResolvedRoute): Promise<boolean>;
   recordCredit(route: PiResolvedRoute): Promise<number | undefined>;
   deferError(input: {
     attempted: boolean;
@@ -94,23 +108,51 @@ function createPiCreditRuntime(opts: {
   const carried = () => carriedPiRetryMarker(opts.prevError ?? null);
   const generation = fence?.generation;
 
-  const readHold = async (route: PiResolvedRoute): Promise<PiPoolHoldRecord | undefined> => {
+  const claimLeaseMs = (() => {
+    const raw = opts.hooks?.leaseMs;
+    return typeof raw === "number" && Number.isFinite(raw) && raw > 0
+      ? Math.trunc(raw)
+      : PI_CREDIT_RECOVERY_CLAIM_DEFAULT_MS;
+  })();
+  const claimOwner = fence ? `job:${fence.jobId}:${fence.leasedBy}` : undefined;
+
+  const readState = async (route: PiResolvedRoute): Promise<PiPoolHoldState | undefined> => {
     if (!store) return undefined;
-    let record: PiPoolHoldRecord | undefined;
     try {
-      record = await store.getHold(route.fundingPool);
+      return await store.getPoolState(route.fundingPool);
     } catch {
       throw new PiPoolHoldLedgerError(`pi pool hold lookup failed for funding pool ${route.fundingPool}`);
     }
-    if (!record) return undefined;
-    return record.untilMs > now() ? record : undefined;
   };
 
-  const logSkip = (route: PiResolvedRoute, hold: PiPoolHoldRecord) => {
+  const readHold = async (route: PiResolvedRoute): Promise<PiPoolHoldRecord | undefined> => {
+    const state = await readState(route);
+    if (!state) return undefined;
+    const untilMs = piPoolUnavailableUntil(state, now());
+    return untilMs !== undefined ? piPoolHoldRecordFromState(state, untilMs) : undefined;
+  };
+
+  const logSkip = (route: PiResolvedRoute, untilMs: number) => {
     log(
-      `[diag] pi credit-hold skip role=${role} route=${route.name} pool=${route.fundingPool} next=${new Date(hold.untilMs).toISOString()}`
+      `[diag] pi credit-hold skip role=${role} route=${route.name} pool=${route.fundingPool} next=${new Date(untilMs).toISOString()}`
     );
   };
+
+  const claimGate = store
+    ? createPiCreditClaimGate({
+        store,
+        fence,
+        ledger,
+        now,
+        role,
+        log,
+        claimLeaseMs,
+        claimOwner,
+        readState,
+        unavailableUntil: piPoolUnavailableUntil,
+        logSkip,
+      })
+    : undefined;
 
   const runtime: PiCreditRuntime = {
     enabled: Boolean(store),
@@ -133,7 +175,7 @@ function createPiCreditRuntime(opts: {
         const hold = await readHold(route);
         if (hold) {
           result.held.push({ route, hold });
-          logSkip(route, hold);
+          logSkip(route, hold.untilMs);
         } else {
           result.healthy.push(route);
         }
@@ -152,26 +194,31 @@ function createPiCreditRuntime(opts: {
       }
       return result;
     },
-    async holdUntil(route) {
-      if (!store) return undefined;
-      const hold = await readHold(route);
-      if (!hold) return undefined;
-      logSkip(route, hold);
-      return hold.untilMs;
+    async gateRoute(route) {
+      return claimGate ? claimGate.gateRoute(route) : { kind: "proceed" as const };
+    },
+    async settleAttempt(route, outcome) {
+      return claimGate?.settleAttempt(route, outcome);
+    },
+    async heartbeatClaim(route) {
+      return claimGate ? claimGate.heartbeatClaim(route) : false;
     },
     async recordCredit(route) {
       if (!store) return undefined;
       const fenceStatus = await inspectPiCreditFence(ledger, fence);
       if (fenceStatus !== "ok") throw new PiCreditFenceError(fenceStatus);
-      let recorded: PiPoolHoldRecord;
-      try {
-        recorded = await store.recordHold(route.fundingPool, now());
-      } catch {
-        throw new PiPoolHoldLedgerError(`pi pool hold write failed for funding pool ${route.fundingPool}`);
+      const pool = route.fundingPool;
+      // Worker verify-repair turns report confirmed credit exhaustion from
+      // inside the invoke, before the hop sees the (ok) adapter result. For
+      // a recovery claimant that settles the attempt as a failed recovery
+      // now; the hop's later outcome call then no-ops on the settled claim.
+      const claimed = await claimGate?.claimCredit(route);
+      if (claimed?.handled) return claimed.untilMs;
+      const recorded = await claimGate?.recordOrdinaryCredit(route, claimGate?.generationFor(pool));
+      if (!recorded) {
+        log(`[diag] pi credit-recovery stale role=${role} route=${route.name} pool=${pool} reason=stale-generation`);
+        return undefined;
       }
-      log(
-        `[diag] pi credit-hold role=${role} route=${route.name} pool=${recorded.pool} next=${new Date(recorded.untilMs).toISOString()}`
-      );
       return recorded.untilMs;
     },
     deferError(input) {
@@ -256,158 +303,14 @@ export async function precheckPiCreditRoutes(
 }
 
 export function piCreditHopCallbacks(runtime: PiCreditRuntime): {
-  holdUntilMs?: (route: PiResolvedRoute) => Promise<number | undefined>;
-  onCreditRejected?: (route: PiResolvedRoute) => Promise<number | undefined>;
+  gateRoute?: (route: PiResolvedRoute) => Promise<PiHopGateResult>;
+  onAttemptOutcome?: (route: PiResolvedRoute, outcome: PiHopAttemptOutcome) => Promise<PiHopAttemptSettlement>;
 } {
   if (!runtime.enabled) return {};
   return {
-    holdUntilMs: (route) => runtime.holdUntil(route),
-    onCreditRejected: (route) => runtime.recordCredit(route),
+    gateRoute: (route) => runtime.gateRoute(route),
+    onAttemptOutcome: (route, outcome) => runtime.settleAttempt(route, outcome),
   };
 }
 
-// --- Tick settlement ---
-
-type SettleRow = {
-  id: number;
-  jobKey: string;
-  state: string;
-  leasedBy: string | null;
-  cancelRequested?: boolean;
-  payload?: unknown;
-  resultMarkdown?: string | null;
-  resultReason?: string | null;
-  resultRunner?: string | null;
-  error?: string | null;
-};
-
-type SettleStore = {
-  get(id: number): Promise<SettleRow | undefined>;
-  requeueInfra(
-    id: number,
-    leasedBy: string,
-    backoffMs: number,
-    marker: string,
-    now?: Date,
-    failedRunner?: string | null,
-    stamp?: { harnessMode?: unknown; piAttempt?: PiAttemptStamp },
-    fence?: { generation?: number }
-  ): Promise<boolean>;
-  expireLease?(id: number, leasedBy: string, now?: Date, failedRunner?: string | null): Promise<boolean>;
-  isCancelRequested?(id: number): Promise<boolean>;
-};
-
-export type PiCreditSettleOutcome = "handled" | "cancelled" | "unhandled";
-
-/**
- * Handle a Pi credit deferral or fence failure in a tick catch. Returns
- * `"cancelled"` when cancellation wins (caller runs existing cancelled
- * settlement/cleanup only after confirming it durably), `"handled"` when
- * the same-row deferral or stale stop is complete, and `"unhandled"` for
- * every other error (quota/infra/generic paths stay unchanged).
- */
-export async function settlePiCreditFailure(opts: {
-  store: SettleStore;
-  row: { id: number; jobKey: string; owner?: string; repo?: string; issueNumber?: number | null };
-  leasedBy: string;
-  err: unknown;
-  nowMs: number | (() => number);
-  logger: (message: string) => void;
-  role: "engine" | "worker";
-}): Promise<PiCreditSettleOutcome> {
-  const { store, row, leasedBy, err, logger, role } = opts;
-  if (isPiCreditFenceError(err)) {
-    if (err.status === "cancelled") return "cancelled";
-    logger(`[diag] pi credit stale ${role} job=${row.jobKey} reason=ownership-changed`);
-    return "handled";
-  }
-  if (!isPiCreditDeferError(err)) return "unhandled";
-  const nowMs = typeof opts.nowMs === "function" ? opts.nowMs() : opts.nowMs;
-
-  const expire = async (reason: string) => {
-    if (!store.expireLease) return;
-    try {
-      await store.expireLease(row.id, leasedBy, new Date(nowMs));
-    } catch (expireErr) {
-      logger(`pi credit ${reason} expire failed ${row.jobKey}: ${errorMessage(expireErr)}`);
-    }
-  };
-
-  let fresh: SettleRow | undefined;
-  try {
-    fresh = await store.get(row.id);
-  } catch (readErr) {
-    logger(`pi credit defer reread failed ${row.jobKey}: ${errorMessage(readErr)}`);
-    await expire("reread");
-    return "handled";
-  }
-  if (fresh && (fresh.cancelRequested === true || fresh.state === "cancelled")) return "cancelled";
-  if (!fresh || fresh.state !== "leased" || fresh.leasedBy !== leasedBy) {
-    logger(`[diag] pi credit stale ${role} job=${row.jobKey} reason=lease-lost`);
-    return "handled";
-  }
-  if (err.generation !== undefined && payloadGenerationOf(fresh.payload) !== err.generation) {
-    logger(`[diag] pi credit stale ${role} job=${row.jobKey} reason=generation-changed`);
-    return "handled";
-  }
-  if (fresh.resultMarkdown || fresh.resultReason) {
-    logger(`[diag] pi credit stale ${role} job=${row.jobKey} reason=result-settled`);
-    return "handled";
-  }
-  if (fresh.error && !isBackoffMarker(fresh.error)) {
-    // Existing backoff markers (including credit waits) are replaceable; a
-    // non-backoff error is a saved result.
-    logger(`[diag] pi credit stale ${role} job=${row.jobKey} reason=result-settled`);
-    return "handled";
-  }
-  const backoffMs = err.kind === "fresh-checkout" ? 0 : Math.max(0, (err.untilMs ?? nowMs) - nowMs);
-  const stamp = err.piAttempt ? { harnessMode: "pi" as const, piAttempt: err.piAttempt } : undefined;
-  const fence = err.generation !== undefined ? { generation: err.generation } : undefined;
-  try {
-    const ok = await store.requeueInfra(
-      row.id,
-      leasedBy,
-      backoffMs,
-      err.marker,
-      new Date(nowMs),
-      fresh.resultRunner ?? null,
-      stamp,
-      fence
-    );
-    if (ok) {
-      const next = err.untilMs !== undefined ? new Date(err.untilMs).toISOString() : new Date(nowMs).toISOString();
-      logger(
-        err.kind === "fresh-checkout"
-          ? `[diag] pi credit-handoff-requeue ${role} job=${row.jobKey} pool=${err.pool} backoff=${backoffMs}`
-          : `[diag] pi credit-defer-requeue ${role} job=${row.jobKey} pool=${err.pool} next=${next} backoff=${backoffMs}`
-      );
-      return "handled";
-    }
-  } catch (requeueErr) {
-    logger(`pi credit defer requeue failed ${row.jobKey}: ${errorMessage(requeueErr)}`);
-    await expire("requeue");
-    return "handled";
-  }
-  try {
-    const after = await store.get(row.id);
-    if (after && (after.cancelRequested === true || after.state === "cancelled")) return "cancelled";
-    if (!after || after.state !== "leased" || after.leasedBy !== leasedBy) {
-      logger(`[diag] pi credit stale ${role} job=${row.jobKey} reason=lease-lost`);
-      return "handled";
-    }
-    if (err.generation !== undefined && payloadGenerationOf(after.payload) !== err.generation) {
-      logger(`[diag] pi credit stale ${role} job=${row.jobKey} reason=generation-changed`);
-      return "handled";
-    }
-    if (after.resultMarkdown || after.resultReason) {
-      logger(`[diag] pi credit stale ${role} job=${row.jobKey} reason=result-settled`);
-      return "handled";
-    }
-    logger(`pi credit defer requeue refused ${row.jobKey}: lease lost or generation changed`);
-    await expire("refused");
-  } catch (rereadErr) {
-    logger(`pi credit defer reconcile failed ${row.jobKey}: ${errorMessage(rereadErr)}`);
-    await expire("reconcile");
-  }
-  return "handled";
-}
+export { settlePiCreditFailure } from "./pi_credit_settle.ts";

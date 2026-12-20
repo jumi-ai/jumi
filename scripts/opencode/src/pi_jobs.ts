@@ -339,7 +339,12 @@ export function piSessionToAdapterResult(
     if (provider?.stopReason === "error" || provider?.stopReason === "aborted") {
       return classifyPiProviderOutcome(provider ?? null);
     }
-    return { kind: "ok", message, ...telemetry };
+    return {
+      kind: "ok",
+      message,
+      ...(isPiBenignNormalStop(provider) ? { providerCompleted: true as const } : {}),
+      ...telemetry,
+    };
   }
   // Harness-owned incomplete after a normal model stop: assistant
   // `stop=stop`, a captured 2xx, and no provider error or caller
@@ -349,7 +354,18 @@ export function piSessionToAdapterResult(
     const safe = sanitizePiHarnessIncompleteReason(reason, message);
     const extra: { providerStatus?: number } = {};
     if (provider?.status !== undefined) extra.providerStatus = provider.status;
-    return { kind: "provider-failure", message: safe, retryable: false, ...extra, ...telemetry };
+    // The provider completed normally; only the harness check after it
+    // failed (no verdict / no changes / guard cause). Flag the completion
+    // for credit-recovery settlement (jumi#1413) while keeping this
+    // terminal provider-failure result for the job itself unchanged.
+    return {
+      kind: "provider-failure",
+      message: safe,
+      retryable: false,
+      providerCompleted: true,
+      ...extra,
+      ...telemetry,
+    };
   }
   const classified = classifyPiProviderOutcome(provider ?? null);
   if (

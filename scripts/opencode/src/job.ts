@@ -5,6 +5,7 @@ import { createForge } from "./forge.ts";
 import type { IssueApi } from "./gitea_issues.ts";
 import { logGithubRequests } from "./github_metrics.ts";
 import { JOB_ID_ENV } from "./job_env.ts";
+import { openJobLedgerOrExit } from "./job_ledger_retry.ts";
 import { refuseAgyJobMode, refuseXaiOAuth } from "./job_requirements.ts";
 import { ensureOpenCodeWellKnownAuth } from "./opencode_auth.ts";
 import type { ReviewApi } from "./review.ts";
@@ -26,6 +27,13 @@ import type { WorkerConfig } from "./worker_config.ts";
 import { loadWorkerConfig } from "./worker_config.ts";
 import type { checkoutPullRequestWorkspace } from "./workspace.ts";
 
+export {
+  JOB_LEDGER_OPEN_INITIAL_DELAY_MS,
+  JOB_LEDGER_OPEN_MAX_DELAY_MS,
+  JOB_LEDGER_OPEN_TIMEOUT_MS,
+  openJobLedgerOrExit,
+  openJobLedgerWithRetry,
+} from "./job_ledger_retry.ts";
 export { JOB_ID_ENV };
 
 export function parseJobId(value: string | undefined): number {
@@ -432,13 +440,13 @@ async function main(): Promise<void> {
   const shutdown = new AbortController();
   installProcessShutdown(shutdown, logger);
 
-  let store: ReviewJobStore;
-  try {
-    store = await openPgReviewJobStoreForJob(databaseUrl!);
-  } catch (err) {
-    console.error(`[job] ledger unreachable: ${errorMessage(err)}`);
-    process.exit(1);
-  }
+  const store = await openJobLedgerOrExit({
+    open: () => openPgReviewJobStoreForJob(databaseUrl!),
+    signal: shutdown.signal,
+  });
+  // Unreachable with the default exit (process.exit); an injected exit that
+  // returns ends main here instead of running without a store.
+  if (!store) return;
 
   try {
     await ensureOpenCodeWellKnownAuth({

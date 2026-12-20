@@ -112,7 +112,7 @@ function isRepoMutexReason(reason: string): boolean {
   return reason === "claim is live" || reason === "repo-mutex";
 }
 
-function isStalledOrKilledReason(reason: string): boolean {
+export function isStalledOrKilledReason(reason: string): boolean {
   const text = reason.toLowerCase();
   if (text.includes("stalled")) return true;
   if (text.includes("killed")) return true;
@@ -136,9 +136,12 @@ function isHeadMovedIncompleteReason(reason: string): boolean {
 
 /**
  * Terminal review failures that must stay status lines. Returns the `why`
- * for the 422, or undefined when the reason may be kicked.
+ * for the 422, or undefined when the reason may be kicked. With
+ * `allowStalledOrKilled` the stalled/killed refusal is skipped: a failed
+ * follow-up is never reclaimed by the lease loop once settled, so its
+ * stalled/killed reason is exactly what makes it kickable again.
  */
-export function disabledKickWhy(reason: string): string | undefined {
+function disabledKickWhyMode(reason: string, allowStalledOrKilled: boolean): string | undefined {
   if (isAuthFailureReason(reason)) {
     return (
       "No kick: provider auth is dead for this commit. " +
@@ -163,7 +166,7 @@ export function disabledKickWhy(reason: string): string | undefined {
   if (isBlockedDependencyReason(reason)) {
     return "No kick: a blocked dependency stays a status line until the blocker clears.";
   }
-  if (isStalledOrKilledReason(reason)) {
+  if (!allowStalledOrKilled && isStalledOrKilledReason(reason)) {
     return "No kick: a stalled or killed job is reclaimed by the lease loop, never auto-retried by this endpoint.";
   }
   if (isHeadChangedReason(reason)) {
@@ -188,6 +191,24 @@ export function disabledKickWhy(reason: string): string | undefined {
     );
   }
   return undefined;
+}
+
+export function disabledKickWhy(reason: string): string | undefined {
+  return disabledKickWhyMode(reason, false);
+}
+
+/**
+ * `why` a failed follow-up row must stay a status line, or undefined when
+ * its reason may be kicked. Only a stalled or killed reason qualifies
+ * (`max attempts exceeded` included): the row already spent its automatic
+ * attempts, so nothing reclaims it and an operator kick is the only way
+ * back. Every other disabled reason still refuses.
+ */
+export function followUpKickWhy(reason: string): string | undefined {
+  if (!isStalledOrKilledReason(reason)) {
+    return "No kick: only a failed follow-up with a stalled or killed reason can be queued again.";
+  }
+  return disabledKickWhyMode(reason, true);
 }
 
 /**
