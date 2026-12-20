@@ -47,7 +47,12 @@ import { abandonPiWorkerNoPushIntent, preparePiWorkerProvenance } from "./pi_pro
 import type { IssueApi, Pull } from "./ports.ts";
 import type { RemainingItem } from "./pr_closing.ts";
 import { ProvenanceCollector, type ProvenanceStore } from "./provenance.ts";
-import { conventionsFromLoad, loadSettingsSnapshot, type RepoConventions } from "./repo_settings.ts";
+import {
+  conventionsFromLoad,
+  isRepoUnreadableMergedLoad,
+  loadSettingsSnapshot,
+  type RepoConventions,
+} from "./repo_settings.ts";
 import { DEFAULT_PICKUP_LABEL } from "./repo_settings_shared.ts";
 import type { PersistReviewResult } from "./review.ts";
 import type { RunnerStamp } from "./runners.ts";
@@ -110,10 +115,12 @@ export function piFirstPrTaskFingerprint(task: {
 
 /**
  * Resolve the repository conventions (branch prefix and closing keyword)
- * the first-PR record and its publication rechecks depend on. Unreadable
- * settings throw instead of silently binding defaults, and recognized
- * GitHub limits rethrow so the caller's existing wait/retry decision
- * preserves reset, Retry-After, attempt and budget.
+ * the first-PR record and its publication rechecks depend on. Invalid or
+ * unreadable settings (including a merged load behind a valid owner file
+ * whose repository file could not be read) throw instead of silently
+ * binding defaults, and recognized GitHub limits rethrow so the caller's
+ * existing wait/retry decision preserves reset, Retry-After, attempt and
+ * budget.
  */
 async function resolvePiFirstPrConventions(
   ctx: Pick<PiFirstPrContext, "api" | "owner" | "repo">,
@@ -124,6 +131,14 @@ async function resolvePiFirstPrConventions(
   });
   if (snapshot.state === "threw") throw snapshot.error;
   if (snapshot.state === "no-branch") throw new Error("repository conventions read is unavailable");
+  if (snapshot.load.state === "invalid") {
+    throw new Error(`repository settings invalid for ${ctx.owner}/${ctx.repo}@${base}: ${snapshot.load.error}`);
+  }
+  if (isRepoUnreadableMergedLoad(snapshot.load)) {
+    throw new Error(
+      `repository settings unreadable for ${ctx.owner}/${ctx.repo}@${base}: repository settings file could not be read`
+    );
+  }
   return conventionsFromLoad(snapshot.load);
 }
 

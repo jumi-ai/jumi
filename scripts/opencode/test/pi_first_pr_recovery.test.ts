@@ -5,12 +5,14 @@ import { join } from "node:path";
 import { createAssistantMessageEventStream, createProvider } from "@earendil-works/pi-ai";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { JUMI_REVIEW_CONTEXT } from "../src/ci.ts";
+import { EngineFailedError } from "../src/engine.ts";
 import { makeIssueApi } from "../src/forge_fake.ts";
 import { encodeGithubRateLimitMarker, isGithubRateLimitWaitError } from "../src/github_rate_limit.ts";
 import {
   type PiFirstPrContext,
   piFirstPrTaskFingerprint,
   publishPiFirstPrAfterCommit,
+  resolvePiFirstPrClosingKeywordBeforeModel,
   resumePiFirstPrPublication,
 } from "../src/pi_first_pr_recovery.ts";
 import { MemoryPiFirstPrPublicationStore, type PiFirstPrRecord } from "../src/pi_first_pr_store.ts";
@@ -2783,6 +2785,85 @@ describe("pi first-pr original-generation guards and edit handling", () => {
     expect(result).toEqual({ status: "pr", htmlUrl: "https://github.com/kirmanak/demo/pull/21", prNumber: 21 });
     expect(mutable.createCalls).toBe(0);
     expect((await store.get(firstPrKey))?.record?.phase).toBe("created");
+  });
+
+  test("invalid repository settings behind a valid owner file retry before claim and never create", async () => {
+    const store = new MemoryPiFirstPrPublicationStore();
+    const provenance = new MemoryProvenanceStore();
+    const mutable = { createCalls: 0, scheduleCalls: 0 };
+    const saves: unknown[] = [];
+    await store.create(firstPrKey, pushedRecord({ jobId: 111 }));
+    const api = unitApi(mutable) as unknown as Record<string, unknown>;
+    api["getRepoFile"] = async (_owner: string, repo: string) => {
+      if (repo === ".jumi") return { found: false };
+      if (repo === "jumi-config") return { found: true, content: "automerge: true\n" };
+      return { found: true, content: "bogus_key: true\n" };
+    };
+    let thrown: unknown;
+    try {
+      await resumePiFirstPrPublication(unitCtx({ store, provenance, api: api as never, saves }));
+    } catch (err) {
+      thrown = err;
+    }
+    expect(String(thrown)).toContain("phase=pushed");
+    expect(String(thrown)).toContain("recheck inconclusive");
+    expect(String(thrown)).toContain("settings invalid");
+    expect(mutable.createCalls).toBe(0);
+    expect(saves).toEqual([]);
+    expect((await store.get(firstPrKey))?.record?.phase).toBe("pushed");
+  });
+
+  test("repository settings unreadable behind a valid owner file retry before claim and never create", async () => {
+    const store = new MemoryPiFirstPrPublicationStore();
+    const provenance = new MemoryProvenanceStore();
+    const mutable = { createCalls: 0, scheduleCalls: 0 };
+    const saves: unknown[] = [];
+    await store.create(firstPrKey, pushedRecord({ jobId: 111 }));
+    const api = unitApi(mutable) as unknown as Record<string, unknown>;
+    api["getRepoFile"] = async (_owner: string, repo: string) => {
+      if (repo === ".jumi") return { found: false };
+      if (repo === "jumi-config") return { found: true, content: "automerge: true\n" };
+      throw new Error("GitHub API GET /repos/kirmanak/demo/contents/.jumi.yml \u2192 500: boom");
+    };
+    let thrown: unknown;
+    try {
+      await resumePiFirstPrPublication(unitCtx({ store, provenance, api: api as never, saves }));
+    } catch (err) {
+      thrown = err;
+    }
+    expect(String(thrown)).toContain("phase=pushed");
+    expect(String(thrown)).toContain("recheck inconclusive");
+    expect(String(thrown)).toContain("settings unreadable");
+    expect(mutable.createCalls).toBe(0);
+    expect(saves).toEqual([]);
+    expect((await store.get(firstPrKey))?.record?.phase).toBe("pushed");
+  });
+
+  test("pre-model closing-policy read refuses invalid repository settings as a bounded retry", async () => {
+    const mutable = { createCalls: 0, scheduleCalls: 0 };
+    const api = unitApi(mutable) as unknown as Record<string, unknown>;
+    api["getRepoFile"] = async (_owner: string, repo: string) => {
+      if (repo === ".jumi") return { found: false };
+      if (repo === "jumi-config") return { found: true, content: "automerge: true\n" };
+      return { found: true, content: "bogus_key: true\n" };
+    };
+    let thrown: unknown;
+    try {
+      await resolvePiFirstPrClosingKeywordBeforeModel({
+        api: api as never,
+        owner: "kirmanak",
+        repo: "demo",
+        defaultBranch: "main",
+        applicable: true,
+      });
+    } catch (err) {
+      thrown = err;
+    }
+    expect(thrown).toBeInstanceOf(EngineFailedError);
+    expect((thrown as EngineFailedError).infra).toBe(true);
+    expect(String(thrown)).toContain("closing policy unreadable");
+    expect(String(thrown)).toContain("settings invalid");
+    expect(mutable.createCalls).toBe(0);
   });
 
   test("lost create with empty post-submit history stops for manual reconciliation once", async () => {
