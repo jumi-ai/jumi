@@ -550,16 +550,24 @@ function parsePullHistory(value: unknown): PullHistoryEntry[] {
   });
 }
 
-async function readPullHistory(ctx: PiFirstPrContext): Promise<PullHistoryEntry[]> {
+async function readCompletePulls(
+  ctx: PiFirstPrContext,
+  owner: string,
+  repo: string,
+  state: "open" | "all"
+): Promise<unknown> {
   const listPulls = (ctx.api as { listPulls?: unknown }).listPulls;
-  if (typeof listPulls !== "function") throw new Error("complete pull history read is unavailable");
-  const raw = await (listPulls as (o: string, r: string, opts?: { state?: string }) => Promise<unknown>).call(
+  if (typeof listPulls !== "function") throw new Error("complete pull list read is unavailable");
+  return (listPulls as (o: string, r: string, opts?: { state?: string }) => Promise<unknown>).call(
     ctx.api,
-    ctx.owner,
-    ctx.repo,
-    { state: "all" }
+    owner,
+    repo,
+    { state }
   );
-  return parsePullHistory(raw);
+}
+
+async function readPullHistory(ctx: PiFirstPrContext): Promise<PullHistoryEntry[]> {
+  return parsePullHistory(await readCompletePulls(ctx, ctx.owner, ctx.repo, "all"));
 }
 
 function sameRepoFullName(fullName: string | null, ctx: PiFirstPrContext): boolean {
@@ -960,7 +968,11 @@ function checkedBlockerApi(ctx: PiFirstPrContext): {
       return deps;
     },
     listOpenPulls: async (owner, repo) => {
-      const pulls = await ctx.api.listOpenPulls(owner, repo);
+      // The shared `listOpenPulls` is capped at MAX_PAGES (2,000 pulls) and
+      // silently truncates, so a large repository's blocker lookup could miss
+      // an open working PR. Read the complete open list instead, the same way
+      // the pull-history absence proof does.
+      const pulls = await readCompletePulls(ctx, owner, repo, "open");
       if (!Array.isArray(pulls)) throw new Error("native blocker pull list is not a list");
       for (const pr of pulls) {
         if (!pr || typeof pr !== "object" || Array.isArray(pr)) {
@@ -1052,7 +1064,7 @@ async function publishPushed(ctx: PiFirstPrContext, row: PiFirstPrRow): Promise<
 
   if (
     typeof (ctx.api as { listIssueDependencies?: unknown }).listIssueDependencies !== "function" ||
-    typeof (ctx.api as { listOpenPulls?: unknown }).listOpenPulls !== "function"
+    typeof (ctx.api as { listPulls?: unknown }).listPulls !== "function"
   ) {
     return inconclusive(ctx, row, new Error("native blocker read is unavailable"));
   }

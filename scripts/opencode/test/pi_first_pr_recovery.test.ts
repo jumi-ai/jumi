@@ -2774,23 +2774,63 @@ describe("pi first-pr original-generation guards and edit handling", () => {
           ] as never)
         : ([] as never);
     // The blocker is closed and its only open closer is a working PR on the
-    // custom-prefix branch; its visible title/body carries no linkage.
-    api["listOpenPulls"] = async () =>
-      [
+    // custom-prefix branch; its visible title/body carries no linkage. The
+    // capped listOpenPulls read returns empty (a large repository truncates
+    // past 2,000 open pulls) and must not prove the blocker resolved.
+    api["listOpenPulls"] = async () => [] as never;
+    let requestedState: string | undefined;
+    api["listPulls"] = async (_owner: string, _repo: string, opts?: { state?: string }) => {
+      requestedState = opts?.state;
+      return [
         {
           number: 41,
           title: "Rework the widget",
           body: "A maintainer description with no visible keyword reference.",
           state: "open",
-          head: { ref: "work/issue-7-rework-the-widget" },
+          merged: false,
+          html_url: "https://github.com/kirmanak/demo/pull/41",
+          user: { login: "jumi" },
+          head: {
+            ref: "work/issue-7-rework-the-widget",
+            sha: "e".repeat(40),
+            repo: { full_name: "kirmanak/demo", clone_url: "https://github.com/kirmanak/demo.git" },
+          },
+          base: { ref: "main", sha: "basesha" },
+          created_at: "2026-05-23T00:00:00Z",
+          updated_at: "2026-05-23T00:00:00Z",
+          labels: [],
         },
-      ] as never;
+      ];
+    };
     const result = await resumePiFirstPrPublication(unitCtx({ store, provenance, api: api as never, saves }));
     expect(result?.status).toBe("skipped");
     expect(JSON.stringify(result)).toContain("blocked on #7");
+    expect(requestedState).toBe("open");
     expect(mutable.createCalls).toBe(0);
     expect(mutable.scheduleCalls).toBe(0);
     expect((await store.get(firstPrKey))?.record?.phase).toBe("stopped");
+  });
+
+  test("native blocker recheck treats unavailable complete listPulls as inconclusive even with listOpenPulls", async () => {
+    const store = new MemoryPiFirstPrPublicationStore();
+    const provenance = new MemoryProvenanceStore();
+    const mutable = { createCalls: 0, scheduleCalls: 0 };
+    const saves: unknown[] = [];
+    await store.create(firstPrKey, pushedRecord({ jobId: 111 }));
+    const api = unitApi(mutable) as unknown as Record<string, unknown>;
+    api["listOpenPulls"] = async () => [] as never;
+    api["listPulls"] = undefined;
+    let thrown: unknown;
+    try {
+      await resumePiFirstPrPublication(unitCtx({ store, provenance, api: api as never, saves }));
+    } catch (err) {
+      thrown = err;
+    }
+    expect(String(thrown)).toContain("phase=pushed");
+    expect(String(thrown)).toContain("native blocker read is unavailable");
+    expect(mutable.createCalls).toBe(0);
+    expect(saves).toEqual([]);
+    expect((await store.get(firstPrKey))?.record?.phase).toBe("pushed");
   });
 
   test("custom branch prefix: a competing prior pull on a custom-prefix issue branch stops the create", async () => {
