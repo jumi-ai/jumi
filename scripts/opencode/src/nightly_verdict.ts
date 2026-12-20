@@ -267,6 +267,16 @@ export function verdictProvenanceFailure(
 // The Actions artifact download is a zip; the verdict file inside it is
 // small. This reader walks the central directory, inflates (or stores)
 // the one named entry, and verifies its CRC-32. Bounds fail closed.
+// Both archive endings are accepted: the classic end-of-central-directory
+// record and, when its fields carry the Zip64 sentinel values, the Zip64
+// end-of-central-directory locator + record that precede it (PKZIP APPNOTE,
+// zip64 extensions: locator signature 0x07064b50, record signature
+// 0x06064b50). Per-entry Zip64 extra fields (extra-field id 0x0001) supply
+// any size/offset the central header capped at 0xffffffff. The artifact
+// service owns which dialect it serves; a reader that only accepted the
+// classic ending would fail closed on every Zip64 artifact and hold every
+// interrupted reservation forever, so sentinel values redirect to the
+// Zip64 record instead of rejecting the archive.
 
 const CRC32_TABLE: number[] = (() => {
   const table: number[] = [];
@@ -300,10 +310,33 @@ export function extractZipEntryText(data: Uint8Array, entryName: string): string
   };
   const eocd = findSignature(0x06054b50);
   if (eocd < 0) throw new Error("verdict artifact zip has no end-of-central-directory record");
-  const entryCount = view.getUint16(eocd + 10, true);
-  const cdOffset = view.getUint32(eocd + 16, true);
-  if (entryCount === 0xffff || cdOffset === 0xffffffff) {
-    throw new Error("verdict artifact zip uses zip64, which the verdict reader does not accept");
+  let entryCount = view.getUint16(eocd + 10, true);
+  let cdOffset = view.getUint32(eocd + 16, true);
+  const cdSize = view.getUint32(eocd + 12, true);
+  if (entryCount === 0xffff || cdOffset === 0xffffffff || cdSize === 0xffffffff) {
+    // Zip64: the 20-byte locator sits immediately before the classic
+    // record and names the Zip64 end-of-central-directory record,
+    // whose 64-bit fields then carry the real counts/offsets.
+    const locator = eocd - 20;
+    if (locator < 0 || view.getUint32(locator, true) !== 0x07064b50) {
+      throw new Error("verdict artifact zip64 locator is malformed");
+    }
+    const recordOffset = view.getBigUint64(locator + 8, true);
+    if (recordOffset > BigInt(data.length)) {
+      throw new Error("verdict artifact zip64 end-of-central-directory is malformed");
+    }
+    const record = Number(recordOffset);
+    if (record + 56 > data.length || view.getUint32(record, true) !== 0x06064b50) {
+      throw new Error("verdict artifact zip64 end-of-central-directory is malformed");
+    }
+    const zip64EntryCount = view.getBigUint64(record + 32, true);
+    if (zip64EntryCount > 100n) throw new Error("verdict artifact zip has too many entries");
+    const zip64CdOffset = view.getBigUint64(record + 48, true);
+    if (zip64CdOffset > BigInt(data.length)) {
+      throw new Error("verdict artifact zip64 end-of-central-directory is malformed");
+    }
+    entryCount = Number(zip64EntryCount);
+    cdOffset = Number(zip64CdOffset);
   }
   if (entryCount > 100) throw new Error("verdict artifact zip has too many entries");
   interface ZipEntryCandidate {
@@ -327,13 +360,55 @@ export function extractZipEntryText(data: Uint8Array, entryName: string): string
     const commentLength = view.getUint16(cursor + 32, true);
     const nameStart = cursor + 46;
     if (nameStart + nameLength > data.length) throw new Error("verdict artifact zip entry name is truncated");
+    let compressedSize = view.getUint32(cursor + 20, true);
+    let uncompressedSize = view.getUint32(cursor + 24, true);
+    let localOffset = view.getUint32(cursor + 42, true);
+    if (compressedSize === 0xffffffff || uncompressedSize === 0xffffffff || localOffset === 0xffffffff) {
+      // Zip64 extra field (id 0x0001): 64-bit values in the fixed order
+      // uncompressed size, compressed size, local-header offset, disk
+      // start — each present only when its central-header field carries
+      // the 0xffffffff sentinel. Bounds reuse the checks below (entry
+      // size cap, truncated data, local-header range).
+      const extraStart = nameStart + nameLength;
+      const extraEnd = extraStart + extraLength;
+      if (extraEnd > data.length) throw new Error("verdict artifact zip entry name is truncated");
+      let extraCursor = extraStart;
+      let zip64: bigint[] | null = null;
+      while (extraCursor + 4 <= extraEnd) {
+        const fieldId = view.getUint16(extraCursor, true);
+        const fieldSize = view.getUint16(extraCursor + 2, true);
+        const fieldEnd = extraCursor + 4 + fieldSize;
+        if (fieldEnd > extraEnd) throw new Error("verdict artifact zip entry zip64 extra is malformed");
+        if (fieldId === 0x0001) {
+          zip64 = [];
+          for (let at = extraCursor + 4; at + 8 <= fieldEnd; at += 8) zip64.push(view.getBigUint64(at, true));
+          if ((fieldEnd - (extraCursor + 4)) % 8 !== 0) {
+            throw new Error("verdict artifact zip entry zip64 extra is malformed");
+          }
+        }
+        extraCursor = fieldEnd;
+      }
+      if (!zip64) throw new Error("verdict artifact zip entry zip64 extra is malformed");
+      let zip64Index = 0;
+      const take = (): number => {
+        const value = zip64[zip64Index];
+        zip64Index += 1;
+        if (value === undefined || value > BigInt(Number.MAX_SAFE_INTEGER)) {
+          throw new Error("verdict artifact zip entry zip64 extra is malformed");
+        }
+        return Number(value);
+      };
+      if (uncompressedSize === 0xffffffff) uncompressedSize = take();
+      if (compressedSize === 0xffffffff) compressedSize = take();
+      if (localOffset === 0xffffffff) localOffset = take();
+    }
     entries.push({
       flags: view.getUint16(cursor + 8, true),
       method: view.getUint16(cursor + 10, true),
       crc: view.getUint32(cursor + 16, true),
-      compressedSize: view.getUint32(cursor + 20, true),
-      uncompressedSize: view.getUint32(cursor + 24, true),
-      localOffset: view.getUint32(cursor + 42, true),
+      compressedSize,
+      uncompressedSize,
+      localOffset,
       name: decoder.decode(data.subarray(nameStart, nameStart + nameLength)).replace(/\\/g, "/"),
     });
     cursor = nameStart + nameLength + extraLength + commentLength;

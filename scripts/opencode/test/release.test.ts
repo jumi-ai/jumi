@@ -2259,7 +2259,11 @@ describe("gate-verified publish-github", () => {
         sha: "abc",
         fetchImpl: fakeGitHub({ refs: { "v1.0.1": { sha: "other", type: "commit" } } }).fetchImpl,
       })
-    ).rejects.toThrow(/publication readback mismatch: tag v1\.0\.1 resolves to other, expected gate target abc/);
+      // Non-40-hex forge/caller SHAs echo only as the fixed placeholder:
+      // a markup-bearing object.sha must never ride the diagnostic.
+    ).rejects.toThrow(
+      /publication readback mismatch: tag v1\.0\.1 resolves to \(invalid\), expected gate target \(invalid\)/
+    );
     await expect(
       verifyPublishedGitHubRelease({
         ...base,
@@ -2285,6 +2289,40 @@ describe("gate-verified publish-github", () => {
     await expect(
       verifyPublishedGitHubRelease({ ...base, sha: "ABC", fetchImpl: annotated.fetchImpl })
     ).resolves.toEqual({ version: "v1.0.1", sha: "abc", tagName: "v1.0.1" });
+  });
+
+  test("hostile forge object SHAs never echo into readback or tag-object errors", async () => {
+    const base = { apiUrl: "https://api.github.com", token: "t", owner: "jumi-ai", repo: "jumi", version: "v1.0.1" };
+    const hostileSha = "<img src=x onerror=alert(1)>";
+    // A commit ref carrying markup in object.sha: the mismatch error
+    // carries only the validated placeholder, never the markup.
+    const mismatch = await verifyPublishedGitHubRelease({
+      ...base,
+      sha: "abc",
+      fetchImpl: fakeGitHub({ refs: { "v1.0.1": { sha: hostileSha, type: "commit" } } }).fetchImpl,
+    }).catch((error: unknown) => error);
+    expect(mismatch).toBeInstanceOf(Error);
+    const mismatchMessage = mismatch instanceof Error ? mismatch.message : "";
+    expect(mismatchMessage).toContain("resolves to (invalid)");
+    expect(mismatchMessage).not.toContain("<img");
+    expect(mismatchMessage).not.toContain("onerror");
+    // An annotated ref whose tag object cannot be peeled (empty peeled
+    // sha) or cannot be fetched (hostile refSha in the path): both
+    // diagnostics echo only the placeholder, and the request path is
+    // percent-encoded so traversal text cannot escape /git/tags/.
+    const missingPeeled = fakeGitHub({
+      refs: { "v1.0.1": { sha: hostileSha, type: "tag" } },
+      tagObjects: { [hostileSha]: "" },
+    });
+    const peeledError = await verifyPublishedGitHubRelease({
+      ...base,
+      sha: "abc",
+      fetchImpl: missingPeeled.fetchImpl,
+    }).catch((error: unknown) => error);
+    const peeledMessage = peeledError instanceof Error ? peeledError.message : "";
+    expect(peeledMessage).not.toContain("<img");
+    expect(peeledMessage).not.toContain("onerror");
+    expect(peeledMessage).toContain("(invalid)");
   });
 });
 

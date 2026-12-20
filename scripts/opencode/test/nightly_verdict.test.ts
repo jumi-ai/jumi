@@ -259,6 +259,126 @@ describe("verdict artifact zip reader", () => {
     });
   });
 
+  // Zip64 dialect built byte-for-byte from the PKZIP APPNOTE layout
+  // (Zip64 EOCD locator 0x07064b50 + record 0x06064b50, per-entry
+  // 0x0001 extra carrying the sentinel-capped sizes/offset): the
+  // reader must accept the ending the artifact service may serve,
+  // not reject every Zip64 archive as unreadable provenance.
+  function crc32Of(data: Uint8Array): number {
+    let crc = 0xffffffff;
+    for (const byte of data) {
+      crc ^= byte;
+      for (let bit = 0; bit < 8; bit += 1) crc = crc & 1 ? 0xedb88320 ^ (crc >>> 1) : crc >>> 1;
+    }
+    return (crc ^ 0xffffffff) >>> 0;
+  }
+
+  function zip64VerdictZip(text: string): Uint8Array {
+    const encoder = new TextEncoder();
+    const name = encoder.encode("verdict.json");
+    const data = encoder.encode(text);
+    const crc = crc32Of(data);
+    const parts: Uint8Array[] = [];
+    const push = (bytes: Uint8Array) => parts.push(bytes);
+    const block = (size: number, fill: (view: DataView) => void) => {
+      const bytes = new Uint8Array(size);
+      fill(new DataView(bytes.buffer));
+      push(bytes);
+      return bytes;
+    };
+    // Local header: both sizes sentinel-capped, Zip64 extra carries them.
+    block(30, (view) => {
+      view.setUint32(0, 0x04034b50, true);
+      view.setUint16(4, 45, true);
+      view.setUint32(14, crc, true);
+      view.setUint32(18, 0xffffffff, true);
+      view.setUint32(22, 0xffffffff, true);
+      view.setUint16(26, name.length, true);
+      view.setUint16(28, 20, true);
+    });
+    push(name);
+    block(20, (view) => {
+      view.setUint16(0, 0x0001, true);
+      view.setUint16(2, 16, true);
+      view.setBigUint64(4, BigInt(data.length), true);
+      view.setBigUint64(12, BigInt(data.length), true);
+    });
+    push(data);
+    const cdOffset = parts.reduce((sum, part) => sum + part.length, 0);
+    const centralSize = 46 + name.length + 28;
+    block(46, (view) => {
+      view.setUint32(0, 0x02014b50, true);
+      view.setUint16(4, 45, true);
+      view.setUint16(6, 45, true);
+      view.setUint32(16, crc, true);
+      view.setUint32(20, 0xffffffff, true);
+      view.setUint32(24, 0xffffffff, true);
+      view.setUint16(28, name.length, true);
+      view.setUint16(30, 28, true);
+      view.setUint32(42, 0xffffffff, true);
+    });
+    push(name);
+    block(28, (view) => {
+      view.setUint16(0, 0x0001, true);
+      view.setUint16(2, 24, true);
+      view.setBigUint64(4, BigInt(data.length), true);
+      view.setBigUint64(12, BigInt(data.length), true);
+      view.setBigUint64(20, 0n, true);
+    });
+    const recordOffset = cdOffset + centralSize;
+    block(56, (view) => {
+      view.setUint32(0, 0x06064b50, true);
+      view.setBigUint64(4, 44n, true);
+      view.setUint16(12, 45, true);
+      view.setUint16(14, 45, true);
+      view.setBigUint64(24, 1n, true);
+      view.setBigUint64(32, 1n, true);
+      view.setBigUint64(40, BigInt(centralSize), true);
+      view.setBigUint64(48, BigInt(cdOffset), true);
+    });
+    block(20, (view) => {
+      view.setUint32(0, 0x07064b50, true);
+      view.setBigUint64(8, BigInt(recordOffset), true);
+      view.setUint32(16, 1, true);
+    });
+    block(22, (view) => {
+      view.setUint32(0, 0x06054b50, true);
+      view.setUint16(8, 0xffff, true);
+      view.setUint16(10, 0xffff, true);
+      view.setUint32(12, 0xffffffff, true);
+      view.setUint32(16, 0xffffffff, true);
+    });
+    const out = new Uint8Array(parts.reduce((sum, part) => sum + part.length, 0));
+    let at = 0;
+    for (const part of parts) {
+      out.set(part, at);
+      at += part.length;
+    }
+    return out;
+  }
+
+  test("extracts the verdict record from a Zip64 archive (zip64 EOCD + entry extra)", () => {
+    const record = buildNightlyVerdictRecord({ ...tuple, outcome: "pass" });
+    const text = extractZipEntryText(zip64VerdictZip(JSON.stringify(record)), "verdict.json");
+    expect(parseNightlyVerdictRecord(text)).toEqual(record);
+  });
+
+  test("a Zip64 sentinel with a malformed locator or record fails closed", () => {
+    const record = buildNightlyVerdictRecord({ ...tuple, outcome: "pass" });
+    const brokenLocator = zip64VerdictZip(JSON.stringify(record));
+    // Corrupt the locator signature (20 bytes before the classic EOCD).
+    brokenLocator[brokenLocator.length - 42] = 0;
+    expect(() => extractZipEntryText(brokenLocator, "verdict.json")).toThrow("zip64 locator is malformed");
+    const brokenRecord = zip64VerdictZip(JSON.stringify(record));
+    // Point the locator at a record offset past the end of the archive:
+    // locator+8 within the last 42 bytes (locator 20 + classic EOCD 22).
+    const view = new DataView(brokenRecord.buffer, brokenRecord.byteOffset, brokenRecord.byteLength);
+    view.setBigUint64(brokenRecord.length - 42 + 8, BigInt(brokenRecord.length + 100), true);
+    expect(() => extractZipEntryText(brokenRecord, "verdict.json")).toThrow(
+      "zip64 end-of-central-directory is malformed"
+    );
+  });
+
   test("corrupt bytes, a missing entry, and a CRC mismatch all fail closed", () => {
     const bytes = Uint8Array.from(atob(realZipBase64), (ch) => ch.charCodeAt(0));
     expect(() => extractZipEntryText(new Uint8Array([1, 2, 3]), "verdict.json")).toThrow("no end-of-central-directory");

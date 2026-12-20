@@ -5,7 +5,7 @@
  * `ghcr_manifest.ts` by the file-size ratchet; reads stay there.
  */
 
-import { errorDetail, exchangeGhcrToken, fetchGhcrManifest, type GhcrCallOpts, ghcrRepositoryOf } from "./ghcr_auth.ts";
+import { exchangeGhcrToken, fetchGhcrManifest, type GhcrCallOpts, ghcrRepositoryOf } from "./ghcr_auth.ts";
 import { digestOfManifestBytes, getGhcrManifestState, IMAGE_MEDIA_TYPES } from "./ghcr_manifest.ts";
 import { PROMOTE_DIGEST_RE } from "./release_publication.ts";
 
@@ -32,8 +32,8 @@ export async function putGhcrManifestFromDigest(
   let repository: string;
   try {
     repository = ghcrRepositoryOf(opts.image);
-  } catch (error) {
-    return { kind: "unknown", detail: errorDetail(error) };
+  } catch {
+    return { kind: "unknown", detail: "invalid GHCR image reference" };
   }
   const source = await fetchGhcrManifest({ ...opts, ref: expectedDigest });
   if (source.kind === "unknown") return source;
@@ -88,8 +88,8 @@ export async function putGhcrManifestFromDigest(
       },
       body: new Uint8Array(body),
     });
-  } catch (error) {
-    return { kind: "unknown", detail: `manifest PUT ${repository}:${ref} failed: ${errorDetail(error)}` };
+  } catch {
+    return { kind: "unknown", detail: `manifest PUT ${repository}:${ref} failed` };
   }
   const responseBody = await response.arrayBuffer().catch(() => new ArrayBuffer(0));
   if (response.status === 200 || response.status === 201) return { kind: "created" };

@@ -5,7 +5,7 @@
  * the GitHub client and independent readback stay there.
  */
 
-import { createGitHubReleaseClient, type GitHubRef, PROMOTE_DIGEST_RE } from "./release_publication.ts";
+import { createGitHubReleaseClient, type GitHubRef, PROMOTE_DIGEST_RE, safeShaEcho } from "./release_publication.ts";
 import { compareVersions, parseVersionTag } from "./semver.ts";
 
 /** Machine-readable tuple carried in the reserved annotated tag's message. */
@@ -140,8 +140,10 @@ export async function reserveReleaseTag(opts: {
   const validateExisting = async (refSha: string, refType: string): Promise<ReserveReleaseTagResult> => {
     const { peeledSha, message } = await tagObject(refSha, refType);
     if (peeledSha.trim().toLowerCase() !== sha) {
+      // Both SHAs are forge/caller text in an error that can reach a
+      // hold report: echo only the validated 40-hex shape.
       throw new Error(
-        `tag reserve conflict: refusing to move immutable tag ${version} from ${peeledSha} to ${opts.sha}`
+        `tag reserve conflict: refusing to move immutable tag ${version} from ${safeShaEcho(peeledSha)} to ${safeShaEcho(opts.sha)}`
       );
     }
     const tuple = parseReleaseTagTuple(message);

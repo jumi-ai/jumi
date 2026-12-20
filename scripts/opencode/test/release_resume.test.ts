@@ -199,6 +199,53 @@ describe("reconcileReleases ordering and holds", () => {
     }
   });
 
+  test("a known producer phrase no longer smuggles arbitrary tail text past the sanitizer", async () => {
+    // The forge object.sha echo used to ride a recognised template
+    // (`publication readback mismatch: … resolves to <sha>`) into the
+    // rolling issue: markup survived because the marker regex could
+    // never match, and plain words survived because the allowlist
+    // only needed the phrase to appear somewhere. Both now collapse:
+    // markup by the marker class, plain words by the anchored clause
+    // templates (the substitution must be a validated 40-hex SHA).
+    const smuggled: Array<{ detail: string; forbidden: string[] }> = [
+      {
+        detail: `publication readback mismatch: tag v1.0.1 resolves to <img src=x onerror=alert(1)>, expected gate target ${sha}`,
+        forbidden: ["<img", "onerror", "alert"],
+      },
+      {
+        detail: "publication readback mismatch: tag v1.0.1 resolves to evil plain words, expected gate target abc",
+        forbidden: ["evil plain words"],
+      },
+      {
+        detail: `GitHub tag object ${sha} is missing peeled commit for <script>alert(1)</script>`,
+        forbidden: ["<script>", "alert"],
+      },
+    ];
+    for (const { detail, forbidden } of smuggled) {
+      const { deps, finished } = stubDeps({
+        finishResults: new Map([["v1.0.1", "failed"]]),
+        finishDetails: new Map([["v1.0.1", detail]]),
+      });
+      const outcome = await reconcileReleases(deps);
+      expect(outcome.kind).toBe("hold");
+      expect(finished).toEqual(["v1.0.1"]);
+      if (outcome.kind !== "hold") throw new Error("expected hold");
+      expect(outcome.detail).toContain("unstructured detail");
+      for (const text of forbidden) expect(outcome.detail).not.toContain(text);
+    }
+    // The same template with a real 40-hex substitution still passes
+    // through unchanged: anchoring rejects smuggled shapes, not the
+    // legitimate diagnostics.
+    const legitimate = `publication readback mismatch: tag v1.0.1 resolves to ${"d".repeat(40)}, expected gate target ${sha}`;
+    const { deps } = stubDeps({
+      finishResults: new Map([["v1.0.1", "failed"]]),
+      finishDetails: new Map([["v1.0.1", legitimate]]),
+    });
+    const outcome = await reconcileReleases(deps);
+    if (outcome.kind !== "hold") throw new Error("expected hold");
+    expect(outcome.detail).toContain(`finish stopped (failed): ${legitimate}`);
+  });
+
   test("hostile forge run fields never reach the hold detail", async () => {
     const hostileRuns: Array<
       Partial<{ workflowPath: string; headBranch: string; headRepositoryFullName: string | null }>

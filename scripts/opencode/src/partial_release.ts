@@ -9,12 +9,7 @@
  */
 
 import { type GhcrManifestState, getGhcrManifestState } from "./ghcr_manifest.ts";
-import {
-  type AllocationSide,
-  listSemVerTags,
-  type RemoteAllocationRequest,
-  remoteLookupDetail,
-} from "./release_allocation_check.ts";
+import { type AllocationSide, listSemVerTags, type RemoteAllocationRequest } from "./release_allocation_check.ts";
 import { createGitHubReleaseClient, PROMOTE_DIGEST_RE } from "./release_publication.ts";
 import {
   highestPublishedReleaseVersion,
@@ -263,7 +258,14 @@ async function enumerateReleaseCandidates(deps: PartialReleaseDeps): Promise<Rel
     candidates.sort((a, b) => compareVersions(a.version, b.version));
     return { kind: "ok", candidates, newestPublishedRelease, highestPublished };
   } catch (error) {
-    return { kind: "unknown", detail: remoteLookupDetail("release enumeration", error) };
+    // Fixed wording only: this detail feeds the rolling-issue hold
+    // report, so a thrown message (which may quote a remote body)
+    // never rides along; the raw error stays in the run log.
+    const invalidJson = error instanceof SyntaxError || (error instanceof Error && error.name === "SyntaxError");
+    return {
+      kind: "unknown",
+      detail: invalidJson ? "release enumeration returned invalid JSON" : "release enumeration failed",
+    };
   }
 }
 

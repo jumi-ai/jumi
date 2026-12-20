@@ -25,6 +25,18 @@ interface GitHubTagObject {
   object?: GitHubRefObject;
 }
 
+/**
+ * A forge-supplied object SHA, echoed into diagnostics only in the
+ * 40-hex shape a real commit/tag object carries; anything else
+ * collapses to a fixed placeholder so a hostile or proxied API
+ * response cannot smuggle markup into a hold report through a
+ * ref/tag-object field.
+ */
+export function safeShaEcho(value: string): string {
+  const trimmed = value.trim();
+  return /^[0-9a-f]{40}$/i.test(trimmed) ? trimmed : "(invalid)";
+}
+
 export function createGitHubReleaseClient(opts: {
   apiUrl: string;
   token: string;
@@ -63,20 +75,23 @@ export function createGitHubReleaseClient(opts: {
 
   async function tagObject(refSha: string, refType: string): Promise<{ peeledSha: string; message: string | null }> {
     if (refType !== "tag") return { peeledSha: refSha, message: null };
-    const tagObj = await request("GET", `/git/tags/${refSha}`);
+    const tagObj = await request("GET", `/git/tags/${encodeURIComponent(refSha)}`);
     if (tagObj.status !== 200) {
       // Status + byte length only: the raw body must never ride an error
-      // message into a diagnostic that a shell later renders.
-      throw new Error(`GitHub API GET /git/tags/${refSha} → ${tagObj.status} (${tagObj.text.length} bytes)`);
+      // message into a diagnostic that a shell later renders, and the
+      // forge-supplied refSha is echoed only as a validated SHA.
+      throw new Error(
+        `GitHub API GET /git/tags/${safeShaEcho(refSha)} → ${tagObj.status} (${tagObj.text.length} bytes)`
+      );
     }
     let parsed: GitHubTagObject;
     try {
       parsed = JSON.parse(tagObj.text) as GitHubTagObject;
     } catch {
-      throw new Error(`GitHub API GET /git/tags/${refSha} returned invalid JSON`);
+      throw new Error(`GitHub API GET /git/tags/${safeShaEcho(refSha)} returned invalid JSON`);
     }
     const peeled = parsed.object?.sha ?? "";
-    if (!peeled) throw new Error(`GitHub tag object ${refSha} is missing peeled commit`);
+    if (!peeled) throw new Error(`GitHub tag object ${safeShaEcho(refSha)} is missing peeled commit`);
     return { peeledSha: peeled, message: typeof parsed.message === "string" ? parsed.message : null };
   }
 
@@ -109,7 +124,7 @@ export async function verifyPublishedGitHubRelease(opts: {
   const ref = await request("GET", refPath);
   if (ref.status !== 200) {
     throw new Error(
-      `publication readback failed: GitHub ref tags/${opts.version} → ${ref.status} (${ref.text.length} bytes, expected a tag resolving to ${opts.sha})`
+      `publication readback failed: GitHub ref tags/${opts.version} → ${ref.status} (${ref.text.length} bytes, expected a tag resolving to ${safeShaEcho(opts.sha)})`
     );
   }
   let parsedRef: GitHubRef;
@@ -132,7 +147,7 @@ export async function verifyPublishedGitHubRelease(opts: {
   }
   if (peeled.trim().toLowerCase() !== expectedSha) {
     throw new Error(
-      `publication readback mismatch: tag ${opts.version} resolves to ${peeled}, expected gate target ${opts.sha}`
+      `publication readback mismatch: tag ${opts.version} resolves to ${safeShaEcho(peeled)}, expected gate target ${safeShaEcho(opts.sha)}`
     );
   }
   const release = await request("GET", `/releases/tags/${encodeURIComponent(opts.version)}`);

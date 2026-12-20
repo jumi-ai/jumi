@@ -17,11 +17,14 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-/** Flattened, capped error text: never a raw response body (see `ghcr_manifest.ts`). */
-export function errorDetail(error: unknown): string {
-  const message = (error instanceof Error ? error.message : String(error)).replace(/[\r\n]+/g, " ").trim();
-  return message.length > 200 ? `${message.slice(0, 200)}...` : message;
-}
+/**
+ * Fixed wording for a thrown local fetch/parse failure. The thrown
+ * message never rides a detail: details can reach a hold report,
+ * and thrown text is the one place unstructured (possibly remote-
+ * influenced) wording could otherwise be interpolated verbatim.
+ * The raw error stays with the caller that caught it if it logs it.
+ */
+const INVALID_IMAGE_DETAIL = "invalid GHCR image reference";
 
 /** Repository path (`owner/name`) of a GHCR image ref, tag/digest stripped. */
 export function ghcrRepositoryOf(image: string): string {
@@ -74,8 +77,8 @@ export async function exchangeGhcrToken(
         "User-Agent": "jumi",
       },
     });
-  } catch (error) {
-    return { detail: `GHCR token exchange failed for ${opts.repository}: ${errorDetail(error)}` };
+  } catch {
+    return { detail: `GHCR token exchange failed for ${opts.repository}` };
   }
   const tokenText = await tokenResponse.text().catch(() => "");
   if (tokenResponse.status !== 200) {
@@ -110,8 +113,8 @@ export async function fetchGhcrManifest(opts: GhcrCallOpts & { ref: string }): P
   let repository: string;
   try {
     repository = ghcrRepositoryOf(opts.image);
-  } catch (error) {
-    return { kind: "unknown", detail: errorDetail(error) };
+  } catch {
+    return { kind: "unknown", detail: INVALID_IMAGE_DETAIL };
   }
   const exchanged = await exchangeGhcrToken({
     ...opts,
@@ -131,8 +134,8 @@ export async function fetchGhcrManifest(opts: GhcrCallOpts & { ref: string }): P
         "User-Agent": "jumi",
       },
     });
-  } catch (error) {
-    return { kind: "unknown", detail: `manifest GET ${repository}:${ref} failed: ${errorDetail(error)}` };
+  } catch {
+    return { kind: "unknown", detail: `manifest GET ${repository}:${ref} failed` };
   }
   const body = new Uint8Array(await response.arrayBuffer().catch(() => new ArrayBuffer(0)));
   return {
