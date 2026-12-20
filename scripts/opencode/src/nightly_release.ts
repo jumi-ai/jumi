@@ -14,7 +14,8 @@
  *   outputs; uncertainty stops before spend, but an absent GHCR
  *   version ref no longer holds — it goes to eval with its per-image
  *   admission state recorded. A half-finished release (a tag newer
- *   than the newest published Release, or a tuple tag with no Release)
+ *   than the newest published Release, a tuple tag with no Release, or
+ *   the newest published tuple tag whose `:latest` move never landed)
  *   holds before anything else and writes nothing.
  * - Real-model Pi evals (`worker_eval.ts`, then `review_eval.ts`) run inside
  *   the tested candidate images with `--harness pi --pi-route pi-go-flash
@@ -62,12 +63,11 @@ export {
   NIGHTLY_PI_SKU,
 } from "./nightly_gate_evidence.ts";
 
-import { getGhcrManifestState } from "./ghcr_manifest.ts";
 import { checkPartialRelease } from "./partial_release.ts";
 import { allocateForImages, allocationEvidence } from "./release_allocation_check.ts";
-import { PROMOTE_DIGEST_RE, validateGatePublicationBinding } from "./release_publication.ts";
+import { validateGatePublicationBinding } from "./release_publication.ts";
 
-export { PROMOTE_DIGEST_RE, validateGatePublicationBinding };
+export { validateGatePublicationBinding };
 
 /** Default budget (USD) when the `EVAL_BUDGET_USD` repo variable is unset. */
 export const NIGHTLY_EVAL_BUDGET_DEFAULT = 1;
@@ -177,12 +177,6 @@ export function reviewRecordsToGate(
     ...(row.inconclusiveReason ? { inconclusiveReason: row.inconclusiveReason } : {}),
     ...gateEvidenceFromRow(row),
   }));
-}
-
-/** HEAD is already released when the latest tag peels to the same commit. */
-export function isHeadReleased(headSha: string, latestTagSha: string | null): boolean {
-  if (!latestTagSha) return false;
-  return headSha.trim().toLowerCase() === latestTagSha.trim().toLowerCase();
 }
 
 /** Map one inconclusive reason to its budget category (or a generic eval reason). */
@@ -503,45 +497,6 @@ export function resolveCandidatesFromStatuses(
   return { ok: true, reviewer: images.reviewer as CandidateImage, worker: images.worker as CandidateImage };
 }
 
-export interface PromoteImageRefs {
-  image: string;
-  digest: string;
-  source: string;
-  versionTag: string;
-  latestTag: string;
-}
-
-/** Build registry refs from the gate's digests without bash string slicing. */
-export function buildPromoteRefs(opts: {
-  reviewerImage: string;
-  reviewerDigest: string;
-  workerImage: string;
-  workerDigest: string;
-  version: string;
-}): { reviewer: PromoteImageRefs; worker: PromoteImageRefs } {
-  const version = opts.version.trim();
-  if (!version) throw new Error("version-refs needs a non-empty version");
-  const make = (name: string, image: string, digest: string): PromoteImageRefs => {
-    const trimmedImage = image.trim();
-    const trimmedDigest = digest.trim();
-    if (!trimmedImage) throw new Error(`version-refs needs a non-empty ${name} image`);
-    if (!PROMOTE_DIGEST_RE.test(trimmedDigest)) {
-      throw new Error(`invalid ${name} digest ${JSON.stringify(digest)} (want sha256:<64 hex>)`);
-    }
-    return {
-      image: trimmedImage,
-      digest: trimmedDigest,
-      source: `${trimmedImage}@${trimmedDigest}`,
-      versionTag: `${trimmedImage}:${version}`,
-      latestTag: `${trimmedImage}:latest`,
-    };
-  };
-  return {
-    reviewer: make("reviewer", opts.reviewerImage, opts.reviewerDigest),
-    worker: make("worker", opts.workerImage, opts.workerDigest),
-  };
-}
-
 /**
  * Expected gate cases for a full night: every shipped worker fixture plus
  * every shipped review fixture in both halves.
@@ -782,13 +737,6 @@ async function main(args: string[]): Promise<void> {
     process.stdout.write(`${JSON.stringify(defaultNightlyPiCatalog(), null, 2)}\n`);
     return;
   }
-  if (command === "is-head-released") {
-    const head = args[1] ?? process.env.GITHUB_SHA ?? "";
-    const tag = args[2] ?? process.env.LATEST_TAG_SHA ?? "";
-    if (!head) throw new Error("is-head-released needs <head-sha> (or GITHUB_SHA)");
-    process.stdout.write(`${isHeadReleased(head, tag || null) ? "yes" : "no"}\n`);
-    return;
-  }
   if (command === "check-candidates") {
     const get = (flag: string): string => {
       const idx = args.indexOf(flag);
@@ -1008,22 +956,6 @@ async function main(args: string[]): Promise<void> {
     );
     return;
   }
-  if (command === "version-refs") {
-    const get = (flag: string): string => {
-      const idx = args.indexOf(flag);
-      if (idx < 0 || idx + 1 >= args.length) throw new Error(`version-refs needs ${flag} <value>`);
-      return args[idx + 1];
-    };
-    const refs = buildPromoteRefs({
-      reviewerImage: get("--reviewer-image"),
-      reviewerDigest: get("--reviewer-digest"),
-      workerImage: get("--worker-image"),
-      workerDigest: get("--worker-digest"),
-      version: get("--version"),
-    });
-    process.stdout.write(`${JSON.stringify(refs, null, 2)}\n`);
-    return;
-  }
   if (command === "partial-release-check") {
     const get = (flag: string): string => {
       const idx = args.indexOf(flag);
@@ -1067,34 +999,6 @@ async function main(args: string[]): Promise<void> {
       ghcrActor: process.env.GITHUB_ACTOR || undefined,
     });
     process.stdout.write(`${JSON.stringify({ ...outcome, evidence: allocationEvidence(outcome.diagnostics) })}\n`);
-    return;
-  }
-  if (command === "verify-image-ref") {
-    const get = (flag: string): string => {
-      const idx = args.indexOf(flag);
-      if (idx < 0 || idx + 1 >= args.length) throw new Error(`verify-image-ref needs ${flag} <value>`);
-      return args[idx + 1];
-    };
-    const env = readApiEnv();
-    const image = get("--image");
-    const ref = get("--ref");
-    const expectedDigest = get("--expected-digest");
-    const state = await getGhcrManifestState({
-      image,
-      ref,
-      expectedDigest,
-      token: env.token,
-      actor: process.env.GITHUB_ACTOR || undefined,
-      baseUrl: process.env.GHCR_API_URL || undefined,
-    });
-    if (state.kind !== "exact") {
-      const pointedAt = state.kind === "conflict" && state.digests.length > 0 ? ` at ${state.digests.join(", ")}` : "";
-      process.stderr.write(
-        `image ref ${image}:${ref} is ${state.kind}${pointedAt}, expected exact ${expectedDigest}: ${state.detail}\n`
-      );
-      process.exit(2);
-    }
-    process.stdout.write(`ok ${image}:${ref} exact ${expectedDigest}\n`);
     return;
   }
   if (command === "latest-tag") {
@@ -1189,8 +1093,8 @@ async function main(args: string[]): Promise<void> {
     return;
   }
   process.stdout.write(
-    `"usage: nightly_release.ts <budget|pi-catalog|is-head-released|check-candidates|check-publication-binding|evaluate|normalize|expected|` +
-      `latest-tag|open-issues|candidate-status|version-refs|partial-release-check|allocate-version|verify-image-ref|labels|issue-action|issue-body|issue-open|issue-comment|issue-close|` +
+    `"usage: nightly_release.ts <budget|pi-catalog|check-candidates|check-publication-binding|evaluate|normalize|expected|` +
+      `latest-tag|open-issues|candidate-status|partial-release-check|allocate-version|labels|issue-action|issue-body|issue-open|issue-comment|issue-close|` +
       `check-override|override-comment|override-issue-action>\\n"`
   );
 }

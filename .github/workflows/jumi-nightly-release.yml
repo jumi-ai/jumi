@@ -157,8 +157,9 @@ jobs:
           }
           # Half-finished state holds before the already-released no-op
           # and before selecting a target: a semver tag newer than the
-          # newest published Release, or a tuple tag with no Release,
-          # writes nothing and is reported on the rolling issue.
+          # newest published Release, a tuple tag with no Release, or
+          # the newest published tuple tag whose `:latest` move never
+          # landed, writes nothing and is reported on the rolling issue.
           if ! PARTIAL_JSON="$(bun src/nightly_release.ts partial-release-check --reviewer-image "${REVIEWER_IMAGE}" --worker-image "${WORKER_IMAGE}" 2>"${ARTIFACT_DIR}/partial-err.txt")"; then
             REASON="partial-release-check-unknown: $(cat "${ARTIFACT_DIR}/partial-err.txt")"
             gout "decision=inconclusive"

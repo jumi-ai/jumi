@@ -11,7 +11,6 @@ import {
 import {
   buildOverrideIssueComment,
   buildOverrideReleasePrefix,
-  buildPromoteRefs,
   buildReleaseBlockedBody,
   CANDIDATE_STATUS_CONTEXTS,
   categorizeInconclusive,
@@ -30,7 +29,6 @@ import {
   getCommitStatusStates,
   getLatestReleaseTag,
   isBotActor,
-  isHeadReleased,
   isOverrideActorAllowed,
   isSafeNightlyCron,
   issueBodyFromEvaluation,
@@ -100,14 +98,6 @@ function trials(
     ...(verdict === "inconclusive" ? { inconclusiveReason: reason ?? "eval timeout" } : {}),
   }));
 }
-
-describe("head already released is a no-op", () => {
-  test("same sha means no-op; different sha means run", () => {
-    expect(isHeadReleased("ABC", "abc")).toBe(true);
-    expect(isHeadReleased("abc", "def")).toBe(false);
-    expect(isHeadReleased("abc", null)).toBe(false);
-  });
-});
 
 describe("candidate gate", () => {
   const head = "abc123";
@@ -986,57 +976,6 @@ describe("nightly releasable target", () => {
     expect(yaml).not.toContain("GITHUB_SHA: ${{ steps.gate.outputs.target-sha }}");
     expect(yaml).toContain("publish-github --target-sha");
     expect(yaml.split("bun src/release.ts releasable-sha").length - 1).toBe(1);
-  });
-});
-
-describe("buildPromoteRefs helper", () => {
-  const reviewerDigest = `sha256:${"a".repeat(64)}`;
-  const workerDigest = `sha256:${"b".repeat(64)}`;
-
-  test("real-format digests keep the sha256 prefix with version and latest targets", () => {
-    const refs = buildPromoteRefs({
-      reviewerImage: "ghcr.io/jumi-ai/jumi-reviewer",
-      reviewerDigest,
-      workerImage: "ghcr.io/jumi-ai/jumi-worker",
-      workerDigest,
-      version: "v11.9.15",
-    });
-    expect(refs.reviewer.source).toBe(`ghcr.io/jumi-ai/jumi-reviewer@${reviewerDigest}`);
-    expect(refs.reviewer.versionTag).toBe("ghcr.io/jumi-ai/jumi-reviewer:v11.9.15");
-    expect(refs.reviewer.latestTag).toBe("ghcr.io/jumi-ai/jumi-reviewer:latest");
-    expect(refs.worker.source).toBe(`ghcr.io/jumi-ai/jumi-worker@${workerDigest}`);
-    expect(refs.worker.versionTag).toBe("ghcr.io/jumi-ai/jumi-worker:v11.9.15");
-    expect(refs.worker.latestTag).toBe("ghcr.io/jumi-ai/jumi-worker:latest");
-  });
-
-  test("a digest without the sha256 prefix throws naming the image", () => {
-    const bareHex = "46b8edd0d23e23e5f746006be69b2f3ba7c251176b683cc28e3d1995693ec163";
-    expect(() =>
-      buildPromoteRefs({
-        reviewerImage: "ghcr.io/jumi-ai/jumi-reviewer",
-        reviewerDigest: bareHex,
-        workerImage: "ghcr.io/jumi-ai/jumi-worker",
-        workerDigest,
-        version: "v11.9.15",
-      })
-    ).toThrow(/reviewer/);
-  });
-
-  test("empty, wrong-length, and non-hex digests throw", () => {
-    const base = {
-      reviewerImage: "ghcr.io/jumi-ai/jumi-reviewer",
-      workerImage: "ghcr.io/jumi-ai/jumi-worker",
-      version: "v11.9.15",
-    };
-    expect(() => buildPromoteRefs({ ...base, reviewerDigest: "", workerDigest })).toThrow(/reviewer/);
-    expect(() => buildPromoteRefs({ ...base, reviewerDigest, workerDigest: "" })).toThrow(/worker/);
-    expect(() => buildPromoteRefs({ ...base, reviewerDigest: "sha256:abc", workerDigest })).toThrow(/reviewer/);
-    expect(() => buildPromoteRefs({ ...base, reviewerDigest, workerDigest: `sha256:${"z".repeat(64)}` })).toThrow(
-      /worker/
-    );
-    expect(() => buildPromoteRefs({ ...base, reviewerDigest: `sha256:${"a".repeat(63)}`, workerDigest })).toThrow(
-      /reviewer/
-    );
   });
 });
 

@@ -109,7 +109,7 @@ Renovate PRs automerge behind the required checks, so this review is their only 
 - The contract change matches its semver rules, and each env heading matches what the loader does (#71).
 - Publish jobs keep the `github.repository` guard (#18).
 - A version the release flow skips is never published as an image tag (#19).
-- In `jumi-nightly-release.yml`, the annotated Git tag reserves the version first (its message carries the tuple: version, SHA, both tested digests, run id + attempt, override actor/reason); both GHCR version refs are then created (never overwriting other bytes) and verified before the Release is created, and `:latest` moves last, only for the highest released version. A failed or conflicting versioned creation must prevent the Release and any `latest` move; a half-finished release (tag newer than the newest published Release, or a tuple tag with no Release) holds the next night and writes nothing.
+- In `jumi-nightly-release.yml`, the annotated Git tag reserves the version first (its message carries the tuple: version, SHA, both tested digests, run id + attempt, override actor/reason); both GHCR version refs are then created (never overwriting other bytes) and verified before the Release is created, and `:latest` moves last, only for the highest released version. A failed or conflicting versioned creation must prevent the Release and any `latest` move; a half-finished release (tag newer than the newest published Release, a tuple tag with no Release, or the newest published tuple tag whose `:latest` move never landed) holds the next night and writes nothing.
 
 ## forge_webfetch.ts, child_git_proxy.ts, opencode-*.json, attachments.ts
 

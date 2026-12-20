@@ -1385,33 +1385,6 @@ describe("production CLI allocation and gate binding over HTTP fakes", () => {
       }
     );
   });
-
-  test("verify-image-ref confirms latest exactly and fails a partial latest", async () => {
-    await withServerRepo(
-      (state) => {
-        seedExactVersion(state, "v1.0.1");
-        seedManifest(state, reviewerImage, "latest", reviewerBody);
-        seedManifest(state, workerImage, "latest", otherBody);
-      },
-      async ({ base, dir }) => {
-        const reviewer = await runCli(
-          join(repoRoot, "scripts/opencode/src/nightly_release.ts"),
-          ["verify-image-ref", "--image", reviewerImage, "--ref", "latest", "--expected-digest", reviewerDigest],
-          { cwd: dir, base }
-        );
-        expect(reviewer.code).toBe(0);
-        // The worker :latest never landed on the tested digest: its failed
-        // verification is what stops the workflow before success/closure.
-        const worker = await runCli(
-          join(repoRoot, "scripts/opencode/src/nightly_release.ts"),
-          ["verify-image-ref", "--image", workerImage, "--ref", "latest", "--expected-digest", workerDigest],
-          { cwd: dir, base }
-        );
-        expect(worker.code).not.toBe(0);
-        expect(worker.stderr).toContain("is conflict");
-      }
-    );
-  });
 });
 
 describe("publication order 1-6 and half-finished holds over HTTP fakes", () => {
