@@ -284,10 +284,22 @@ describePg("Pi Gitea review recovery under the effective policy against real pos
 
   async function reset(): Promise<void> {
     await store.migrate();
+    // Clear every table migrate() creates, not only the job rows: reclaim
+    // and settlement phases also write reclaim records, kicks, handoffs,
+    // pool holds, cooldowns and provenance, and a leftover row from an
+    // earlier combo (or an earlier suite sharing this database) must not
+    // leak into the next combo's first phase. This mirrors the fresh
+    // memory store the non-Postgres recovery suites start from.
     await sql.unsafe(
-      `TRUNCATE review_jobs, follow_up_wake_causes, review_handover_pending, issue_skip_latches, jumi_run_usage RESTART IDENTITY`
+      `TRUNCATE review_jobs, follow_up_wake_causes, review_handover_pending, issue_skip_latches,
+       jumi_run_usage, role_gates, jumi_job_reclaims, review_kicks, runner_cooldowns,
+       jumi_review_suggestions, jumi_review_findings, router_sits, closed_pulls,
+       maintainer_waits, pr_writer_provenance, pr_publication_intents,
+       pi_first_pr_publications, issue_handoffs, strict_refresh_slots,
+       pi_followup_abort_recoveries, automerge_reconcile, automerge_reconcile_cause,
+       push_confirm, push_confirm_cause, pi_pool_holds, recovery_suppressions,
+       recovery_reopens RESTART IDENTITY CASCADE`
     );
-    await sql.unsafe(`TRUNCATE role_gates`);
   }
 
   beforeAll(async () => {
@@ -721,36 +733,48 @@ describePg("Pi Gitea review recovery under the effective policy against real pos
           const row = await enqueueLease(`pg-hold-${forge}-${index}`);
           let sessions = 0;
           let rejected = false;
+          let firstPhaseError = "";
+          let firstPhaseResult = "";
           try {
-            await runPiReviewJob({
-              owner: OWNER,
-              repo: REPO,
-              prNumber: PR,
-              headSha: HEAD,
-              jobId: String(row.id),
-              forgeKind: forge,
-              automergeEnabled: true,
-              skipLatches: store.skipLatches,
-              config: jobRunConfig(workdir, []),
-              api,
-              logger: () => undefined,
-              deployment: { mode: "pi", catalog: catalog(), allowlist: ["route-a"] },
-              persist: async (saved) => {
-                await store.saveResult(row.id, "engine-1", saved as PersistReviewResult);
-              },
-              seams: seamsFor(workdir, scenario.steps, () => {
-                sessions += 1;
-              }),
-            });
-          } catch {
+            firstPhaseResult = JSON.stringify(
+              await runPiReviewJob({
+                owner: OWNER,
+                repo: REPO,
+                prNumber: PR,
+                headSha: HEAD,
+                jobId: String(row.id),
+                forgeKind: forge,
+                automergeEnabled: true,
+                skipLatches: store.skipLatches,
+                config: jobRunConfig(workdir, []),
+                api,
+                logger: () => undefined,
+                deployment: { mode: "pi", catalog: catalog(), allowlist: ["route-a"] },
+                persist: async (saved) => {
+                  await store.saveResult(row.id, "engine-1", saved as PersistReviewResult);
+                },
+                seams: seamsFor(workdir, scenario.steps, () => {
+                  sessions += 1;
+                }),
+              })
+            );
+          } catch (err) {
             rejected = true;
+            firstPhaseError = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
           }
           expect({ forge, scenario: scenario.name, rejected }).toEqual({
             forge,
             scenario: scenario.name,
             rejected: scenario.shouldReject,
           });
-          expect(sessions).toBe(1);
+          if (sessions !== 1) {
+            const diagRow = await store.get(row.id);
+            throw new Error(
+              `first phase sessions=${sessions} forge=${forge} scenario=${scenario.name} rejected=${rejected} ` +
+                `result=${firstPhaseResult} error=${firstPhaseError} writes=${JSON.stringify(state.writes)} ` +
+                `rowState=${diagRow?.state ?? "missing"} outcome=${JSON.stringify(diagRow?.recoveryOutcome ?? null)}`
+            );
+          }
           const saved = await store.get(row.id);
           expect(saved?.recoveryOutcome?.state).toBe("success");
           expect(saved?.recoveryOutcome?.postedState).toBe("pending");
