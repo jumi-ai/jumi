@@ -92,6 +92,7 @@ import {
   finishCancelledWorkerCleanup,
   settleWorkerGenericFailure,
   settleWorkerInfraFailure,
+  type WorkerInfraSettleOpts,
 } from "./worker_infra_settle.ts";
 import { decodeWorkerJobIntent, settleInvalidWorkerJobIntent } from "./worker_intent.ts";
 import {
@@ -1643,6 +1644,22 @@ export async function processWorkerTick(
     return "processed";
   } catch (err) {
     stopHeartbeat();
+    // Shared worker infra settlement wiring for the PR-read deferral below
+    // and the generic infra failure further down; only row/err/runner and
+    // the optional PR-read fields differ per call.
+    const settleWorkerInfra = (
+      o: Omit<WorkerInfraSettleOpts, "store" | "api" | "config" | "leasedBy" | "nowMs" | "logger" | "skipLatches">
+    ) =>
+      settleWorkerInfraFailure({
+        store,
+        api,
+        config,
+        leasedBy,
+        logger,
+        skipLatches: workerSkipLatches,
+        nowMs: extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now(),
+        ...o,
+      });
     // Terminal-aware provenance: requeues keep `pending` (fail-closed for retry); terminal exits abandon.
     if (await settleObservedCancel(row.owner, row.repo, row.issueNumber ?? 0, row.jobKey).catch(() => false)) {
       await abandonWorkerProvenance(store, row.id, "job cancelled");
@@ -1725,23 +1742,15 @@ export async function processWorkerTick(
           role: "worker",
           logger,
           onRecovery: () => rependWorkerProvenance(store, row.id),
-          settle: async (current, prReadErr) => {
-            await settleWorkerInfraFailure({
-              store,
-              api,
-              config,
+          settle: async (current, prReadErr) =>
+            settleWorkerInfra({
               row: current,
-              leasedBy,
               err: prReadErr,
               failedRunner: null,
-              nowMs: extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now(),
-              logger,
-              skipLatches: workerSkipLatches,
               exhaustReason: GITHUB_PR_READ_EXHAUSTED_REASON,
               expectedGeneration: payloadGenerationOf(row.payload),
               retryAfterMs: prReadErr.retryAfterMs,
-            });
-          },
+            }),
         },
         err
       )
@@ -1890,18 +1899,7 @@ export async function processWorkerTick(
       const failedRunner = failedRunnerNameForWorkerRetry(config, err);
       if (extras.breaker) extras.breaker.recordInfra();
       else await store.recordRoleInfra("worker");
-      await settleWorkerInfraFailure({
-        store,
-        api,
-        config,
-        row,
-        leasedBy,
-        err,
-        failedRunner,
-        nowMs: extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now(),
-        logger,
-        skipLatches: workerSkipLatches,
-      });
+      await settleWorkerInfra({ row, err, failedRunner });
       return "processed";
     }
     if (extras.breaker) extras.breaker.recordModelReached();

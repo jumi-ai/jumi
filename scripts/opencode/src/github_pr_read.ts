@@ -14,7 +14,7 @@
  * count/backoff/budget, and the tick settlement requeues or exhausts.
  */
 
-import { parseGithubRetryAfterMs } from "./github_rate_limit.ts";
+import { normalizeGithubRateLimitHeaders, parseGithubRetryAfterMs } from "./github_rate_limit.ts";
 import { isAbortError } from "./util/error.ts";
 
 /** Terminal reason saved when the shared infra budget runs out on PR reads. */
@@ -101,21 +101,7 @@ export function githubPrReadRetryAfterMs(
   headers: Headers | Record<string, string | string[] | undefined | null> | undefined,
   nowMs?: number
 ): number | undefined {
-  if (!headers) return undefined;
-  let raw: string | undefined;
-  if (typeof (headers as Headers).get === "function") {
-    raw = (headers as Headers).get("retry-after") ?? undefined;
-  } else {
-    const rec = headers as Record<string, string | string[] | undefined | null>;
-    for (const key of Object.keys(rec)) {
-      if (key.toLowerCase() === "retry-after") {
-        const value = rec[key];
-        raw = Array.isArray(value) ? value[0] : (value ?? undefined);
-        break;
-      }
-    }
-  }
-  return parseGithubRetryAfterMs(raw, nowMs);
+  return parseGithubRetryAfterMs(normalizeGithubRateLimitHeaders(headers).retryAfter, nowMs);
 }
 
 // The production timeout shape is the `TimeoutError` DOMException
