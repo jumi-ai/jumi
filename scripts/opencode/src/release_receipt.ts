@@ -94,7 +94,17 @@ function releaseTagTupleMatches(tuple: ReleaseTagTuple | null, expected: Release
 
 function describeParsedTuple(tuple: ReleaseTagTuple | null): string {
   if (!tuple) return "no machine-readable jumi-release-tuple";
-  return `tuple version=${tuple.version} sha=${tuple.sha} reviewer=${tuple.reviewerDigest} worker=${tuple.workerDigest} run=${tuple.runId} attempt=${tuple.attempt}`;
+  // Run/attempt are caller-supplied tag text: echo them only in the
+  // numeric shape a real workflow run carries, never verbatim (the
+  // conflict message can reach a hold report).
+  const run = /^\d+$/.test(tuple.runId) ? tuple.runId : "(invalid)";
+  const attempt = /^\d+$/.test(tuple.attempt) ? tuple.attempt : "(invalid)";
+  return `tuple version=${tuple.version} sha=${tuple.sha} reviewer=${tuple.reviewerDigest} worker=${tuple.workerDigest} run=${run} attempt=${attempt}`;
+}
+
+/** A remote-supplied tag name, echoed only when it is a plain version tag. */
+function safeRemoteTagName(value: unknown): string {
+  return typeof value === "string" && parseVersionTag(value) ? value : "(not a version tag)";
 }
 
 export interface ReserveReleaseTagResult {
@@ -239,7 +249,7 @@ export async function createPublishedGitHubRelease(opts: {
     }
     if (parsed.tag_name !== undefined && parsed.tag_name !== version) {
       throw new Error(
-        `GitHub Release for ${version} names tag ${JSON.stringify(parsed.tag_name)} instead; refusing to treat it as the receipt`
+        `GitHub Release for ${version} names tag ${safeRemoteTagName(parsed.tag_name)} instead; refusing to treat it as the receipt`
       );
     }
     if (parsed.draft === true) {
@@ -303,7 +313,14 @@ export async function listPublishedReleaseVersions(opts: {
     if (list.status !== 200) {
       throw new Error(`GitHub release list -> ${list.status} (${list.text.length} bytes)`);
     }
-    const parsed = JSON.parse(list.text) as unknown;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(list.text) as unknown;
+    } catch {
+      // Fixed wording only: a thrown SyntaxError quotes the remote
+      // input, and this list feeds hold details on the finish path.
+      throw new Error("GitHub release list returned invalid JSON");
+    }
     if (!Array.isArray(parsed)) throw new Error("GitHub release list is not an array");
     for (const entry of parsed) {
       if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {

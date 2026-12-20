@@ -1088,6 +1088,16 @@ describe("nightly promotion ordering", () => {
     expect(verdictUploadIndex).toBeGreaterThan(verdictIndex);
     expect(publishStepIndex).toBeGreaterThan(verdictUploadIndex);
     expect(yaml).toContain("--outcome override --override-actor");
+    // The verdict record is the provenance a later night trusts, so
+    // the trusted write must not land in the eval-writable artifact
+    // directory (chmodded a+rwx and bind-mounted read-write into both
+    // eval containers as /nightly): a candidate there could
+    // pre-create verdict.json as a symlink escaping the mount, or as
+    // a read-only file failing the write after paid evals. It is
+    // written in RUNNER_TEMP proper and uploaded from that path.
+    expect(yaml).toContain('VERDICT_FILE="${RUNNER_TEMP}/verdict.json"');
+    expect(yaml).not.toContain('"${ARTIFACT_DIR}/verdict.json"');
+    expect(yaml).not.toContain("${ARTIFACT_DIR}/verdict.json");
     const bindingIndex = script.indexOf("check-publication-binding");
     const gateIndex = script.indexOf("check-gate-target");
     const publishIndex = script.indexOf("bun src/release.ts publish-github");

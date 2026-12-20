@@ -69,18 +69,69 @@ function flat(text: string): string {
 }
 
 /**
+ * Fixed-wording producer shapes on the finish path (GitHub status +
+ * byte-length lines, invalid-JSON lines, and the tag/Release/GHCR
+ * conflict and readback templates whose substitutions are validated
+ * digests, versions and side names). A detail matching none of these
+ * is unstructured remote/error text and never reaches the issue.
+ */
+const STRUCTURED_FINISH_DETAIL =
+  /(?:→|->)\s*\d{3}\s*\(\d+ bytes\)|returned invalid JSON|tag reserve conflict:|step 3 conflict on (?:reviewer|worker) |does not record (?:reviewer|worker) image |names tag .* instead; refusing|a draft Release occupies |GitHub release list (?:is not an array|entry is malformed|exceeds the searched pages)|is missing (?:object sha|peeled commit)|did not return a tag object sha|publication readback (?:failed|mismatch):|GHCR version ref create for (?:reviewer|worker) |latest move for (?:reviewer|worker) |latest readback failed:|no release plan for resumed tag |GitHub API 403 |manifest (?:GET|PUT) |source manifest |GHCR token exchange |returned non-JSON|returned no token|missing GHCR (?:pull )?credential|missing manifest ref|expected digest is not sha256:<64 hex>|direct manifest digest sha256:|index (?:linux\/amd64 child|identifies no|child evidence|with no child|body served)|image manifest body served|ambiguous index:|header\/body disagreement|has no valid Docker-Content-Digest header|body is not (?:manifest JSON|a schemaVersion 2 manifest object)|body is neither an index nor an image manifest|content-type is not|is not an (?:index|image manifest) media type|MANIFEST_UNKNOWN/;
+
+/**
+ * Characters no fixed producer template emits: markup, quotes, shell
+ * and markdown metacharacters a remote body could smuggle into the
+ * rolling issue. `@` is legitimate only in `image@sha256:<digest>`;
+ * `>` only as part of an ASCII `->` status arrow.
+ */
+function hasRemoteTextMarkers(text: string): boolean {
+  const withoutArrows = text.replace(/->/g, "");
+  if (/[<"'`#*|[\]{}]$\\/.test(withoutArrows)) return true;
+  if (withoutArrows.replace(/@sha256:[0-9a-f]{64}/g, "").includes("@")) return true;
+  for (const ch of text) {
+    const code = ch.codePointAt(0) ?? 0;
+    if (code < 0x20 || code === 0x7f) return true;
+  }
+  return false;
+}
+
+/**
  * Hold detail for a stopped finish: only structured diagnostics may
- * reach the rolling issue, so a remote body riding an error message
+ * reach the rolling issue. A remote body riding an error message
  * after an HTTP status (`→ 502: <body>`) collapses to status + byte
- * count. Fixed-wording errors (tag conflicts, digest mismatches)
- * carry no body and pass through unchanged.
+ * count (its prefix survives only marker-free); a SyntaxError from
+ * a bare JSON.parse, whose message quotes the input, collapses to
+ * a fixed invalid-JSON wording; anything else that is not a
+ * recognised fixed-wording shape, or carries remote-text markers,
+ * collapses to a byte count. The raw text stays on stderr in the
+ * run log (see the `finish` catch below).
  */
 function sanitizedFinishDetail(detail: string): string {
   const flattened = flat(detail);
+  const byteLength = new TextEncoder().encode(flattened).byteLength;
   const httpBody = /^(.*?)(?:→|->)\s*(\d{3})\s*:\s*(.*)$/.exec(flattened);
-  if (!httpBody) return flattened;
-  const droppedBytes = new TextEncoder().encode(httpBody[3] ?? "").byteLength;
-  return `${httpBody[1]}→ ${httpBody[2]} (${droppedBytes} bytes)`;
+  if (httpBody) {
+    const droppedBytes = new TextEncoder().encode(httpBody[3] ?? "").byteLength;
+    const prefix = httpBody[1] ?? "";
+    // The prefix survives only as recognised producer wording: a
+    // marker-free but unstructured prefix collapses with its body.
+    const recognisedPrefix =
+      /GitHub API|publication|GHCR|latest|tag reserve|manifest|source manifest|release list/.test(prefix);
+    return !prefix.trim() || !recognisedPrefix || hasRemoteTextMarkers(prefix)
+      ? `remote request → ${httpBody[2]} (${droppedBytes} bytes)`
+      : `${prefix}→ ${httpBody[2]} (${droppedBytes} bytes)`;
+  }
+  if (
+    /SyntaxError:|JSON Parse error|Unexpected token|Unrecognized token|Unexpected end of JSON input|is not valid JSON/.test(
+      flattened
+    )
+  ) {
+    return `returned invalid JSON (${byteLength} bytes)`;
+  }
+  if (hasRemoteTextMarkers(flattened) || !STRUCTURED_FINISH_DETAIL.test(flattened)) {
+    return `unstructured detail (${byteLength} bytes; full detail in run log)`;
+  }
+  return flattened;
 }
 
 function resumedEntry(tuple: ReleaseTagTuple): ResumedRelease {

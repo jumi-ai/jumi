@@ -148,13 +148,17 @@ export async function verifyPublishedGitHubRelease(opts: {
     throw new Error(`publication readback failed: GitHub Release for tag ${opts.version} returned invalid JSON`);
   }
   if (parsedRelease.tag_name !== opts.version) {
-    throw new Error(
-      `publication readback mismatch: GitHub Release tag_name ${JSON.stringify(parsedRelease.tag_name ?? null)} != ${opts.version}`
-    );
+    // Echo the remote tag_name only as a plain version tag: quoting it
+    // verbatim would ride remote text into publication diagnostics.
+    const remoteTag =
+      typeof parsedRelease.tag_name === "string" && parseVersionTag(parsedRelease.tag_name)
+        ? parsedRelease.tag_name
+        : "(not a version tag)";
+    throw new Error(`publication readback mismatch: GitHub Release tag_name ${remoteTag} != ${opts.version}`);
   }
   if (parsedRelease.draft !== false) {
     throw new Error(
-      `publication readback mismatch: GitHub Release for ${opts.version} is not published (draft=${JSON.stringify(parsedRelease.draft ?? null)})`
+      `publication readback mismatch: GitHub Release for ${opts.version} is not published (draft is not false)`
     );
   }
   return { version: opts.version, sha: peeled, tagName: parsedRelease.tag_name };

@@ -581,7 +581,6 @@ jobs:
         id: verdict
         if: steps.eval.outputs.outcome == 'pass' || (steps.override.outputs.skipped == 'true' && steps.gate.outputs.decision == 'eval')
         env:
-          ARTIFACT_DIR: ${{ steps.gate.outputs.artifact-dir }}
           TARGET_SHA: ${{ steps.gate.outputs.target-sha }}
           VERSION: ${{ steps.gate.outputs.version }}
           REVIEWER_DIGEST: ${{ steps.gate.outputs.reviewer-digest }}
@@ -598,8 +597,14 @@ jobs:
           # override actor/reason) is written inside this run attempt
           # and uploaded by the next step. Publication below only runs
           # when both steps succeeded, so a reservation without a stored
-          # verdict can never be created by this workflow.
-          VERDICT_FILE="${ARTIFACT_DIR}/verdict.json"
+          # verdict can never be created by this workflow. The file
+          # lives in RUNNER_TEMP proper, outside ARTIFACT_DIR: that
+          # directory is chmodded a+rwx and bind-mounted read-write
+          # into both untrusted eval containers as /nightly, so a
+          # candidate could pre-create verdict.json there (symlink or
+          # read-only file) and redirect or fail this trusted write;
+          # the record also has no place in the eval artifact upload.
+          VERDICT_FILE="${RUNNER_TEMP}/verdict.json"
           EXTRA_ARGS=()
           if [ "${OVERRIDE_SKIPPED}" = "true" ]; then
             EXTRA_ARGS+=(--outcome override --override-actor "${OVERRIDE_ACTOR}" --override-reason "${OVERRIDE_REASON}")

@@ -117,15 +117,26 @@ describe("reconcileReleases ordering and holds", () => {
   });
 
   test("a finish conflict or failure holds at that candidate without touching later ones", async () => {
+    const otherDigest = `sha256:${"d".repeat(64)}`;
+    // Real fixed-wording producer shapes: the step-3 conflict line the
+    // remote finish builds, and a status + byte-length failure.
+    const structured: Record<string, string> = {
+      conflict:
+        `step 3 conflict on reviewer ghcr.io/jumi-ai/jumi-reviewer:v1.0.1: expected ${reviewerDigest}, ` +
+        `actual ${otherDigest}; tag v1.0.1 stays reserved, no Release or latest move follows`,
+      failed: "GitHub API POST /releases → 502 (57 bytes)",
+    };
     for (const kind of ["conflict", "failed"] as const) {
-      const { deps, finished } = stubDeps({ finishResults: new Map([["v1.0.1", kind]]) });
+      const { deps, finished } = stubDeps({
+        finishResults: new Map([["v1.0.1", kind]]),
+        finishDetails: new Map([["v1.0.1", structured[kind]!]]),
+      });
       const outcome = await reconcileReleases(deps);
       expect(outcome.kind).toBe("hold");
       expect(finished).toEqual(["v1.0.1"]);
       if (outcome.kind !== "hold") throw new Error("expected hold");
-      expect(outcome.detail).toContain(`finish stopped (${kind})`);
-      // Fixed-wording (body-free) details pass through unchanged.
-      expect(outcome.detail).toContain(`${kind} detail for v1.0.1`);
+      // Structured fixed-wording details pass through unchanged.
+      expect(outcome.detail).toContain(`finish stopped (${kind}): ${structured[kind]}`);
     }
   });
 
@@ -145,6 +156,46 @@ describe("reconcileReleases ordering and holds", () => {
       expect(outcome.detail).not.toContain("<html>");
       expect(outcome.detail).not.toContain("@evil");
       expect(outcome.detail).not.toContain("touch");
+    }
+  });
+
+  test("unstructured finish text and JSON.parse SyntaxErrors never reach the hold detail", async () => {
+    const hostile = "<html>502 @evil $(touch pwned)</html>";
+    const cases: Array<{ detail: string; collapsed: string }> = [
+      // A V8-style SyntaxError quoting the remote body verbatim.
+      { detail: `Unexpected token '<', "${hostile}" is not valid JSON`, collapsed: "returned invalid JSON" },
+      // A Bun-style SyntaxError from the same bare parse.
+      { detail: "JSON Parse error: Unrecognized token '<'", collapsed: "returned invalid JSON" },
+      // Arbitrary unstructured error text with no remote markers.
+      { detail: "some random finish wibble happened", collapsed: "unstructured detail" },
+      // A recognised template smuggling remote header text after it.
+      {
+        detail:
+          `source manifest bytes do not prove tested digest ${reviewerDigest} ` +
+          `(computed ${reviewerDigest}, header ${hostile})`,
+        collapsed: "unstructured detail",
+      },
+      // A hostile prefix riding an HTTP-body detail.
+      { detail: `${hostile} → 502: ${hostile}`, collapsed: "remote request → 502" },
+      // A plain unstructured prefix on an HTTP-body detail.
+      { detail: "some random wibble → 502: body text here", collapsed: "remote request → 502" },
+    ];
+    for (const { detail, collapsed } of cases) {
+      const { deps, finished } = stubDeps({
+        finishResults: new Map([["v1.0.1", "failed"]]),
+        finishDetails: new Map([["v1.0.1", detail]]),
+      });
+      const outcome = await reconcileReleases(deps);
+      expect(outcome.kind).toBe("hold");
+      expect(finished).toEqual(["v1.0.1"]);
+      if (outcome.kind !== "hold") throw new Error("expected hold");
+      expect(outcome.detail).toContain(collapsed);
+      expect(outcome.detail).not.toContain("<html>");
+      expect(outcome.detail).not.toContain("@evil");
+      expect(outcome.detail).not.toContain("touch");
+      expect(outcome.detail).not.toContain("wibble");
+      expect(outcome.detail).not.toContain("Unexpected");
+      expect(outcome.detail).not.toContain("Unrecognized");
     }
   });
 

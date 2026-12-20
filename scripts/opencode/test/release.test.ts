@@ -1670,6 +1670,28 @@ describe("release tag tuple and highest published release", () => {
     expect(highestPublishedReleaseVersion(versions)).toBe("v1.10.0");
     expect(highestPublishedReleaseVersion([])).toBeNull();
   });
+
+  test("a 200 HTML release-list body collapses to the fixed invalid-JSON wording", async () => {
+    // A proxy/HTML 200 from the release-list endpoint: the thrown
+    // SyntaxError would quote the body, so the error must be the
+    // fixed wording only (this list feeds resumed-finish holds).
+    const hostile = '<html>502 @evil $(touch pwned) "unbalanced</html>';
+    const fetchImpl = async () => new Response(hostile, { status: 200, headers: { "content-type": "text/html" } });
+    const error = await listPublishedReleaseVersions({
+      apiUrl: "https://api.github.com",
+      token: "t",
+      owner: "jumi-ai",
+      repo: "jumi",
+      fetchImpl,
+    }).catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(Error);
+    if (!(error instanceof Error)) throw new Error("expected listPublishedReleaseVersions to throw");
+    expect(error.message).toBe("GitHub release list returned invalid JSON");
+    expect(error.message).not.toContain("<html>");
+    expect(error.message).not.toContain("@evil");
+    expect(error.message).not.toContain("touch");
+    expect(error.message).not.toContain("unbalanced");
+  });
 });
 
 describe("gate-verified publish-github", () => {
@@ -2254,7 +2276,7 @@ describe("gate-verified publish-github", () => {
           releases: { "v1.0.1": { tag_name: "v9.9.9", draft: false } },
         }).fetchImpl,
       })
-    ).rejects.toThrow(/publication readback mismatch: GitHub Release tag_name "v9\.9\.9" != v1\.0\.1/);
+    ).rejects.toThrow(/publication readback mismatch: GitHub Release tag_name v9\.9\.9 != v1\.0\.1/);
     const annotated = fakeGitHub({
       refs: { "v1.0.1": { sha: "tagobj1", type: "tag" } },
       tagObjects: { tagobj1: "abc" },

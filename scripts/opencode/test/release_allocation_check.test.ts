@@ -10,6 +10,7 @@ import {
   type GhcrManifestState,
   getGhcrManifestState,
 } from "../src/ghcr_manifest.ts";
+import { putGhcrManifestFromDigest } from "../src/ghcr_write.ts";
 import { buildNightlyVerdictRecord, nightlyVerdictArtifactName } from "../src/nightly_verdict.ts";
 import {
   type AllocationDeps,
@@ -140,6 +141,43 @@ describe("GHCR manifest response classification", () => {
     expect(malformed.kind).toBe("unknown");
     expect(malformed.detail).not.toContain("<html>");
     expect(malformed.detail).toContain(`${hostile.length} bytes`);
+  });
+
+  test("hostile registry digest/content-type headers never ride a PUT detail", async () => {
+    // The source-manifest readback for a version-ref PUT echoes its
+    // Docker-Content-Digest and content-type headers into the detail;
+    // a hostile registry could put markup there, so both are shown
+    // only in validated shape (digest regex / plain token-token).
+    const hostile = "<html>502 @evil $(touch pwned)</html>";
+    const putWithHeaders = (headers: Record<string, string>) =>
+      putGhcrManifestFromDigest({
+        image: reviewerImage,
+        token: "token",
+        ref: "v1.0.1",
+        expectedDigest: reviewerDigest,
+        fetchImpl: async (input) => {
+          const url = String(input);
+          if (url.includes("/token")) {
+            return new Response(JSON.stringify({ token: "pull-token" }), { status: 200 });
+          }
+          return new Response(reviewerBody, { status: 200, headers });
+        },
+      });
+    const badDigest = await putWithHeaders({ "content-type": IMAGE_TYPE, "docker-content-digest": hostile });
+    expect(badDigest.kind).toBe("unknown");
+    if (badDigest.kind !== "unknown") throw new Error("expected unknown");
+    expect(badDigest.detail).toContain("do not prove tested digest");
+    expect(badDigest.detail).toContain("header (invalid)");
+    expect(badDigest.detail).not.toContain("<html>");
+    expect(badDigest.detail).not.toContain("@evil");
+    expect(badDigest.detail).not.toContain("touch");
+    const badType = await putWithHeaders({ "content-type": hostile, "docker-content-digest": reviewerDigest });
+    expect(badType.kind).toBe("unknown");
+    if (badType.kind !== "unknown") throw new Error("expected unknown");
+    expect(badType.detail).toContain("content-type (invalid) is not an image manifest media type");
+    expect(badType.detail).not.toContain("<html>");
+    expect(badType.detail).not.toContain("@evil");
+    expect(badType.detail).not.toContain("touch");
   });
 
   test("a 200 is validated against its original bytes, header, content type, and shape", () => {
@@ -590,6 +628,8 @@ interface FakeRemote {
   onRefCreated?: (() => void) | null;
   /** When set, POST /releases answers this status/body instead of creating (hostile-body probe). */
   releaseCreateError?: { status: number; body: string } | null;
+  /** When set, GET /releases answers this body with 200 after that many successful list responses (finish-path invalid-JSON probe). */
+  releaseListHtmlAfterOkCalls?: { okCalls: number; body: string } | null;
 }
 
 function newFakeRemote(): FakeRemote {
@@ -605,6 +645,7 @@ function newFakeRemote(): FakeRemote {
     refCreateRace: null,
     onRefCreated: null,
     releaseCreateError: null,
+    releaseListHtmlAfterOkCalls: null,
   };
 }
 
@@ -908,6 +949,16 @@ async function handleRemote(
     return release && !release.draft ? json(release) : notFound();
   }
   if (path.endsWith("/releases") && method === "GET") {
+    if (state.releaseListHtmlAfterOkCalls) {
+      const priorListGets =
+        state.calls.filter((call) => call.method === "GET" && call.url.includes("/releases?per_page=")).length - 1;
+      if (priorListGets >= state.releaseListHtmlAfterOkCalls.okCalls) {
+        return new Response(state.releaseListHtmlAfterOkCalls.body, {
+          status: 200,
+          headers: { "content-type": "text/html" },
+        });
+      }
+    }
     const perPage = Number(parsed.searchParams.get("per_page") ?? "100");
     const page = Number(parsed.searchParams.get("page") ?? "1");
     const entries = [...state.releases.values()];
@@ -2109,6 +2160,38 @@ describe("publication order 1-6 and half-finished holds over HTTP fakes", () => 
         expect(outcome.detail).not.toContain("touch");
         expect(outcome.detail).not.toContain("unbalanced");
         expect(state.releases.has("v1.0.1")).toBe(false);
+      }
+    );
+  });
+
+  test("a non-JSON release list during the resumed finish holds with the fixed wording only", async () => {
+    const hostile = '<html>502 @evil $(touch pwned) "unbalanced</html>';
+    await withServerRepo(
+      (state) => seedSources(state),
+      async ({ state, base, dir, target }) => {
+        seedReservation(state, { version: "v1.0.1", sha: target });
+        // Both version refs already exact: the finish reaches the
+        // release-list read (step 5) with no GHCR write before it.
+        seedExactVersion(state, "v1.0.1");
+        // Enumeration's list succeeds; the finish's list answers HTML.
+        state.releaseListHtmlAfterOkCalls = { okCalls: 1, body: hostile };
+        state.calls.length = 0;
+        const result = await runCli(join(repoRoot, "scripts/opencode/src/nightly_release.ts"), partialArgs(), {
+          cwd: dir,
+          base,
+        });
+        expect(result.code).toBe(0);
+        const outcome = JSON.parse(result.stdout) as { kind: string; heldVersion: string; detail: string };
+        expect(outcome.kind).toBe("hold");
+        expect(outcome.heldVersion).toBe("v1.0.1");
+        expect(outcome.detail).toContain("finish stopped (failed)");
+        expect(outcome.detail).toContain("GitHub release list returned invalid JSON");
+        expect(outcome.detail).not.toContain("<html>");
+        expect(outcome.detail).not.toContain("@evil");
+        expect(outcome.detail).not.toContain("touch");
+        expect(outcome.detail).not.toContain("unbalanced");
+        expect(state.releases.has("v1.0.1")).toBe(false);
+        expect(writes(state)).toEqual([]);
       }
     );
   });

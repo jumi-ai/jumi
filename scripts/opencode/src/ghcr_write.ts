@@ -47,16 +47,25 @@ export async function putGhcrManifestFromDigest(
   const computed = digestOfManifestBytes(body);
   const header = digestHeader?.trim().toLowerCase() ?? "";
   const mediaType = (contentType ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
+  // Remote header text is never echoed verbatim into a detail (it can
+  // reach a hold report): a digest header is shown only when it is a
+  // validated sha256 digest, a content type only as a plain token/token.
+  const headerText = !header ? "(none)" : PROMOTE_DIGEST_RE.test(header) ? header : "(invalid)";
+  const mediaTypeText = !mediaType
+    ? "(none)"
+    : /^[a-z0-9][a-z0-9.+-]*\/[a-z0-9][a-z0-9.+-]*$/.test(mediaType)
+      ? mediaType
+      : "(invalid)";
   if (computed !== expectedDigest || header !== computed) {
     return {
       kind: "unknown",
-      detail: `source manifest bytes do not prove tested digest ${expectedDigest} (computed ${computed}, header ${header || "(none)"})`,
+      detail: `source manifest bytes do not prove tested digest ${expectedDigest} (computed ${computed}, header ${headerText})`,
     };
   }
   if (!IMAGE_MEDIA_TYPES.has(mediaType)) {
     return {
       kind: "unknown",
-      detail: `source manifest content-type ${mediaType || "(none)"} is not an image manifest media type`,
+      detail: `source manifest content-type ${mediaTypeText} is not an image manifest media type`,
     };
   }
   const fetchImpl = opts.fetchImpl ?? fetch;
