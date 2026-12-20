@@ -47,7 +47,7 @@ import { abandonPiWorkerNoPushIntent, preparePiWorkerProvenance } from "./pi_pro
 import type { IssueApi, Pull } from "./ports.ts";
 import type { RemainingItem } from "./pr_closing.ts";
 import { ProvenanceCollector, type ProvenanceStore } from "./provenance.ts";
-import { conventionsFromLoad, loadSettingsSnapshot } from "./repo_settings.ts";
+import { conventionsFromLoad, loadSettingsSnapshot, type RepoConventions } from "./repo_settings.ts";
 import { DEFAULT_PICKUP_LABEL } from "./repo_settings_shared.ts";
 import type { PersistReviewResult } from "./review.ts";
 import type { RunnerStamp } from "./runners.ts";
@@ -109,21 +109,65 @@ export function piFirstPrTaskFingerprint(task: {
 }
 
 /**
- * Resolve the repository closing keyword for binding into a first-PR record
- * before pushing. Unreadable settings throw instead of silently binding a
- * default, and recognized GitHub limits rethrow so the caller's existing
- * wait/retry decision preserves reset, Retry-After, attempt and budget.
+ * Resolve the repository conventions (branch prefix and closing keyword)
+ * the first-PR record and its publication rechecks depend on. Unreadable
+ * settings throw instead of silently binding defaults, and recognized
+ * GitHub limits rethrow so the caller's existing wait/retry decision
+ * preserves reset, Retry-After, attempt and budget.
  */
-async function resolvePiFirstPrClosingKeyword(
+async function resolvePiFirstPrConventions(
   ctx: Pick<PiFirstPrContext, "api" | "owner" | "repo">,
   base: string
-): Promise<string> {
+): Promise<RepoConventions> {
   const snapshot = await loadSettingsSnapshot(ctx.api, ctx.owner, ctx.repo, base, {
     rethrowRateLimit: true,
   });
   if (snapshot.state === "threw") throw snapshot.error;
-  if (snapshot.state === "no-branch") throw new Error("closing-policy read is unavailable");
-  return conventionsFromLoad(snapshot.load).closingKeyword;
+  if (snapshot.state === "no-branch") throw new Error("repository conventions read is unavailable");
+  return conventionsFromLoad(snapshot.load);
+}
+
+/** Repository closing keyword bound into a first-PR record before pushing. */
+async function resolvePiFirstPrClosingKeyword(
+  ctx: Pick<PiFirstPrContext, "api" | "owner" | "repo">,
+  base: string
+): Promise<string> {
+  return (await resolvePiFirstPrConventions(ctx, base)).closingKeyword;
+}
+
+/**
+ * Repository conventions for a pre-claim recheck: an unreadable settings
+ * file is an inconclusive recheck (recognized GitHub limits keep their
+ * existing wait), never a silent default that could miss a blocker or
+ * false-stop a custom-prefix linked pull. Returns the settled result
+ * directly when the read is inconclusive.
+ */
+async function resumeConventions(
+  ctx: PiFirstPrContext,
+  row: PiFirstPrRow,
+  base: string
+): Promise<RepoConventions | ImplementResult> {
+  try {
+    return await resolvePiFirstPrConventions(ctx, base);
+  } catch (err) {
+    return inconclusive(ctx, row, err);
+  }
+}
+
+/**
+ * Branch prefix for a read-only details lookup that only names known pulls
+ * in a stop reason: an unreadable settings file falls back to the default
+ * prefix (the stop itself never depends on the lookup).
+ */
+async function bestEffortPiFirstPrBranchPrefix(
+  ctx: Pick<PiFirstPrContext, "api" | "owner" | "repo">,
+  base: string
+): Promise<string | undefined> {
+  try {
+    return (await resolvePiFirstPrConventions(ctx, base)).branchPrefix;
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -518,7 +562,11 @@ function sameRepoFullName(fullName: string | null, ctx: PiFirstPrContext): boole
  * is a same-repository pull linked to this issue. Naming a known pull
  * never authorizes another create.
  */
-async function findKnownPullDetails(ctx: PiFirstPrContext, record: PiFirstPrRecord): Promise<string> {
+async function findKnownPullDetails(
+  ctx: PiFirstPrContext,
+  record: PiFirstPrRecord,
+  branchPrefix?: string
+): Promise<string> {
   try {
     const history = await readPullHistory(ctx);
     const exact = history.find(
@@ -547,7 +595,8 @@ async function findKnownPullDetails(ctx: PiFirstPrContext, record: PiFirstPrReco
         sameRepoFullName(entry.headRepo, ctx) &&
         pullRequestWorkingOnIssue(
           { title: entry.title, body: entry.body, head: { ref: entry.headRef } },
-          ctx.issueNumber
+          ctx.issueNumber,
+          branchPrefix
         )
     );
     if (linked) {
@@ -570,7 +619,12 @@ type CreatedPullInspection =
  * prove a mismatch (and prove nothing about the forge state), so they stay
  * distinct from a definite value conflict.
  */
-function inspectCreatedPull(ctx: PiFirstPrContext, record: PiFirstPrRecord, value: unknown): CreatedPullInspection {
+function inspectCreatedPull(
+  ctx: PiFirstPrContext,
+  record: PiFirstPrRecord,
+  value: unknown,
+  branchPrefix?: string
+): CreatedPullInspection {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     return { kind: "missing", problem: "response is not a pull object" };
   }
@@ -625,7 +679,7 @@ function inspectCreatedPull(ctx: PiFirstPrContext, record: PiFirstPrRecord, valu
   if (headRec.sha.toLowerCase() !== record.verifiedSha) problems.push("head sha does not match the verified sha");
   if (!sameRepoFullName(headRepo, ctx)) problems.push("head repository does not match");
   if (baseRec.ref !== record.base) problems.push("base does not match");
-  if (!pullRequestWorkingOnIssue(pr, ctx.issueNumber)) problems.push("pull is not linked to the issue");
+  if (!pullRequestWorkingOnIssue(pr, ctx.issueNumber, branchPrefix)) problems.push("pull is not linked to the issue");
   if (problems.length > 0) return { kind: "mismatch", problem: problems.join("; ") };
   return { kind: "ok" };
 }
@@ -810,7 +864,11 @@ async function settleCreated(ctx: PiFirstPrContext, row: PiFirstPrRow): Promise<
   } catch (err) {
     return inconclusive(ctx, row, err);
   }
-  const inspection = inspectCreatedPull(ctx, record, pr);
+  // Reverify linkage with the repository branch prefix: a created pull
+  // whose only linkage is its custom-prefix branch must not false-stop.
+  const conventions = await resumeConventions(ctx, row, record.base);
+  if ("status" in conventions) return conventions;
+  const inspection = inspectCreatedPull(ctx, record, pr, conventions.branchPrefix);
   if (inspection.kind === "missing") {
     return inconclusive(ctx, row, new Error(`pull #${record.prNumber} details missing: ${inspection.problem}`));
   }
@@ -986,9 +1044,18 @@ async function publishPushed(ctx: PiFirstPrContext, row: PiFirstPrRow): Promise<
   ) {
     return inconclusive(ctx, row, new Error("native blocker read is unavailable"));
   }
+  // The blocker and competing-pull linkage rechecks resolve issue branches
+  // with the repository's branch prefix (`runPiFirstRunBlockerGate` loads
+  // the same prefix fail-closed), so a closed blocker's open working PR on
+  // a custom-prefix branch still blocks the create. An unreadable settings
+  // file is an inconclusive recheck, never a silent default prefix.
+  const conventions = await resumeConventions(ctx, row, record.base);
+  if ("status" in conventions) return conventions;
   let blockers: Awaited<ReturnType<typeof checkIssueBlockers>>;
   try {
-    blockers = await checkIssueBlockers(checkedBlockerApi(ctx), ctx.owner, ctx.repo, ctx.issueNumber);
+    blockers = await checkIssueBlockers(checkedBlockerApi(ctx), ctx.owner, ctx.repo, ctx.issueNumber, {
+      branchPrefix: conventions.branchPrefix,
+    });
   } catch (err) {
     return inconclusive(ctx, row, err);
   }
@@ -1037,7 +1104,8 @@ async function publishPushed(ctx: PiFirstPrContext, row: PiFirstPrRow): Promise<
     // branch or visible closing/Refs text is a competing publication.
     return pullRequestWorkingOnIssue(
       { title: entry.title, body: entry.body, ...(sameRepo ? { head: { ref: entry.headRef } } : {}) },
-      ctx.issueNumber
+      ctx.issueNumber,
+      conventions.branchPrefix
     );
   };
   const competing = history.find((entry) => sameSourceBranch(entry) || sameSourceHead(entry) || worksOnIssue(entry));
@@ -1050,17 +1118,7 @@ async function publishPushed(ctx: PiFirstPrContext, row: PiFirstPrRow): Promise<
   }
 
   if (record.closingKeyword === undefined) {
-    let keyword: string;
-    try {
-      const snapshot = await loadSettingsSnapshot(ctx.api, ctx.owner, ctx.repo, record.base, {
-        rethrowRateLimit: true,
-      });
-      if (snapshot.state === "threw") throw snapshot.error;
-      if (snapshot.state === "no-branch") throw new Error("closing-policy read is unavailable");
-      keyword = conventionsFromLoad(snapshot.load).closingKeyword;
-    } catch (err) {
-      return inconclusive(ctx, row, err);
-    }
+    const keyword = conventions.closingKeyword;
     await requireLease(ctx, row);
     const landed = await tryTransition(ctx, row, ["pushed"], {
       ...record,
@@ -1130,14 +1188,14 @@ async function publishPushed(ctx: PiFirstPrContext, row: PiFirstPrRow): Promise<
     }
     if (fresh?.record?.phase === "stopped") return stoppedResult(ctx, fresh);
     if (fresh?.record && fresh.record.phase === "create-claimed" && fresh.jobId !== claimedRow.jobId) {
-      const details = await findKnownPullDetails(ctx, fresh.record);
+      const details = await findKnownPullDetails(ctx, fresh.record, conventions.branchPrefix);
       return preservedStop(
         ctx,
         fresh,
         `create ownership moved during an uncertain create${details}: ${causeOf(ctx, err)}`
       );
     }
-    const details = await findKnownPullDetails(ctx, claimedRecord);
+    const details = await findKnownPullDetails(ctx, claimedRecord, conventions.branchPrefix);
     return preservedStop(
       ctx,
       claimedRow,
@@ -1150,11 +1208,11 @@ async function publishPushed(ctx: PiFirstPrContext, row: PiFirstPrRow): Promise<
   // The record stays `create-claimed` and a later attempt stops visibly
   // with the known pull details instead of ever POSTing again.
   await requireLease(ctx, claimedRow);
-  const inspection = inspectCreatedPull(ctx, claimedRecord, pr);
+  const inspection = inspectCreatedPull(ctx, claimedRecord, pr, conventions.branchPrefix);
   const createdPull = pr as Partial<Pull> | undefined;
   const knownPr = `pull #${typeof createdPull?.number === "number" ? createdPull.number : "?"} (${typeof createdPull?.html_url === "string" ? createdPull.html_url : "no url"})`;
   if (inspection.kind === "missing") {
-    const details = await findKnownPullDetails(ctx, claimedRecord);
+    const details = await findKnownPullDetails(ctx, claimedRecord, conventions.branchPrefix);
     return preservedStop(
       ctx,
       claimedRow,
@@ -1179,7 +1237,7 @@ async function publishPushed(ctx: PiFirstPrContext, row: PiFirstPrRow): Promise<
       return preservedStop(
         ctx,
         claimedRow,
-        `created ${knownPr} but the durable completion is unreadable${await findKnownPullDetails(ctx, claimedRecord)}`
+        `created ${knownPr} but the durable completion is unreadable${await findKnownPullDetails(ctx, claimedRecord, conventions.branchPrefix)}`
       );
     }
     if (
@@ -1191,7 +1249,7 @@ async function publishPushed(ctx: PiFirstPrContext, row: PiFirstPrRow): Promise<
       return settleCreatedBody(ctx, fresh);
     }
     if (fresh.record.phase === "stopped") return stoppedResult(ctx, fresh);
-    const details = await findKnownPullDetails(ctx, fresh.record);
+    const details = await findKnownPullDetails(ctx, fresh.record, conventions.branchPrefix);
     return preservedStop(
       ctx,
       fresh,
@@ -1360,7 +1418,8 @@ export async function resumePiFirstPrPublication(ctx: PiFirstPrContext): Promise
   }
   if (record.phase === "pushed") return publishPushed(ctx, row);
   if (record.phase === "create-claimed") {
-    const details = await findKnownPullDetails(ctx, record);
+    const branchPrefix = await bestEffortPiFirstPrBranchPrefix(ctx, record.base);
+    const details = await findKnownPullDetails(ctx, record, branchPrefix);
     return preservedStop(ctx, row, `create may already have started; refusing another create${details}`);
   }
   return settleCreated(ctx, row);

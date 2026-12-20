@@ -27,6 +27,7 @@ import { withTempDirs } from "./harness/temp.ts";
 
 const GO_ENDPOINT = "https://opencode.ai/zen/go/v1";
 const BRANCH = "jumi/issue-12-fix-the-thing";
+const WORK_BRANCH = "work/issue-12-fix-the-thing";
 const SHA_A = "a".repeat(40);
 
 function goCatalog(): PiProfileCatalog {
@@ -1742,11 +1743,11 @@ describe("pi first-pr resume unit gates", () => {
       })
     );
     const api = unitApi(mutable) as unknown as Record<string, unknown>;
-    let repoFileCalls = 0;
-    const originalGetRepoFile = api["getRepoFile"] as (...args: unknown[]) => Promise<unknown>;
-    api["getRepoFile"] = async (...args: unknown[]) => {
-      repoFileCalls += 1;
-      return originalGetRepoFile(...args);
+    let issueReadCalls = 0;
+    const originalGetIssue = api["getIssue"] as (...args: unknown[]) => Promise<unknown>;
+    api["getIssue"] = async (...args: unknown[]) => {
+      issueReadCalls += 1;
+      return originalGetIssue(...args);
     };
     const originalTransition = store.transition.bind(store);
     let flipped = false;
@@ -1762,8 +1763,9 @@ describe("pi first-pr resume unit gates", () => {
     const saves: unknown[] = [];
     const result = await resumePiFirstPrPublication(unitCtx({ store, provenance, api: api as never, saves }));
     expect(result).toEqual({ status: "pr", htmlUrl: "https://github.com/kirmanak/demo/pull/21", prNumber: 21 });
-    // Scheduling reads repo settings first; the loser never entered it.
-    expect(repoFileCalls).toBe(0);
+    // Scheduling copies the issue's automerge label first (it reads the
+    // issue); the loser never entered it.
+    expect(issueReadCalls).toBe(0);
     expect(mutable.scheduleCalls).toBe(0);
     expect(mutable.createCalls).toBe(0);
     expect((await store.get(firstPrKey))?.record?.schedulingAttempted).toBe(true);
@@ -2665,6 +2667,122 @@ describe("pi first-pr original-generation guards and edit handling", () => {
     expect(mutable.createCalls).toBe(0);
     expect(saves).toEqual([]);
     expect((await store.get(firstPrKey))?.record?.phase).toBe("pushed");
+  });
+
+  test("custom branch prefix: a closed blocker's open working PR on the custom branch blocks the create", async () => {
+    const store = new MemoryPiFirstPrPublicationStore();
+    const provenance = new MemoryProvenanceStore();
+    const mutable = { createCalls: 0, scheduleCalls: 0 };
+    const saves: unknown[] = [];
+    await store.create(firstPrKey, pushedRecord({ jobId: 111, branch: WORK_BRANCH }));
+    const api = unitApi(mutable) as unknown as Record<string, unknown>;
+    api["getRepoFile"] = async (_owner: string, repo: string) =>
+      repo === "demo" ? { found: true, content: "branch_prefix: work\n" } : { found: false };
+    api["listIssueDependencies"] = async (_owner: string, _repo: string, index: number) =>
+      index === 12
+        ? ([
+            {
+              owner: "kirmanak",
+              repo: "demo",
+              number: 7,
+              title: "Blocked thing",
+              state: "closed",
+              html_url: "https://github.com/kirmanak/demo/issues/7",
+              body: "",
+              assignee: null,
+              updated_at: "2026-05-23T00:00:00Z",
+              created_at: "2026-05-23T00:00:00Z",
+            },
+          ] as never)
+        : ([] as never);
+    // The blocker is closed and its only open closer is a working PR on the
+    // custom-prefix branch; its visible title/body carries no linkage.
+    api["listOpenPulls"] = async () =>
+      [
+        {
+          number: 41,
+          title: "Rework the widget",
+          body: "A maintainer description with no visible keyword reference.",
+          state: "open",
+          head: { ref: "work/issue-7-rework-the-widget" },
+        },
+      ] as never;
+    const result = await resumePiFirstPrPublication(unitCtx({ store, provenance, api: api as never, saves }));
+    expect(result?.status).toBe("skipped");
+    expect(JSON.stringify(result)).toContain("blocked on #7");
+    expect(mutable.createCalls).toBe(0);
+    expect(mutable.scheduleCalls).toBe(0);
+    expect((await store.get(firstPrKey))?.record?.phase).toBe("stopped");
+  });
+
+  test("custom branch prefix: a competing prior pull on a custom-prefix issue branch stops the create", async () => {
+    const store = new MemoryPiFirstPrPublicationStore();
+    const provenance = new MemoryProvenanceStore();
+    const mutable = { createCalls: 0, scheduleCalls: 0 };
+    const saves: unknown[] = [];
+    await store.create(firstPrKey, pushedRecord({ jobId: 111, branch: WORK_BRANCH }));
+    const api = unitApi(mutable) as unknown as Record<string, unknown>;
+    api["getRepoFile"] = async (_owner: string, repo: string) =>
+      repo === "demo" ? { found: true, content: "branch_prefix: work\n" } : { found: false };
+    api["listPulls"] = async () => [
+      {
+        number: 52,
+        title: "Rework the widget",
+        body: "A maintainer description with no visible keyword reference.",
+        state: "open",
+        merged: false,
+        html_url: "https://github.com/kirmanak/demo/pull/52",
+        user: { login: "jumi" },
+        head: {
+          ref: "work/issue-12-rework-the-widget",
+          sha: "e".repeat(40),
+          repo: { full_name: "kirmanak/demo", clone_url: "https://github.com/kirmanak/demo.git" },
+        },
+        base: { ref: "main", sha: "basesha" },
+        created_at: "2026-05-23T00:00:00Z",
+        updated_at: "2026-05-23T00:00:00Z",
+        labels: [],
+      },
+    ];
+    const result = await resumePiFirstPrPublication(unitCtx({ store, provenance, api: api as never, saves }));
+    expect(result?.status).toBe("skipped");
+    expect(JSON.stringify(result)).toContain("prior pull #52");
+    expect(mutable.createCalls).toBe(0);
+    expect((await store.get(firstPrKey))?.record?.phase).toBe("stopped");
+  });
+
+  test("custom branch prefix: a created pull linked only by its custom-prefix branch still settles", async () => {
+    const store = new MemoryPiFirstPrPublicationStore();
+    const provenance = new MemoryProvenanceStore();
+    const mutable = { createCalls: 0, scheduleCalls: 0 };
+    const saves: unknown[] = [];
+    await store.create(
+      firstPrKey,
+      pushedRecord({
+        jobId: 111,
+        branch: WORK_BRANCH,
+        phase: "created",
+        prNumber: 21,
+        prUrl: "https://github.com/kirmanak/demo/pull/21",
+      })
+    );
+    const api = unitApi(mutable) as unknown as Record<string, unknown>;
+    api["getRepoFile"] = async (_owner: string, repo: string) =>
+      repo === "demo" ? { found: true, content: "branch_prefix: work\n" } : { found: false };
+    const originalGetPR = api["getPR"] as (o: string, r: string, n: number) => Promise<Record<string, unknown>>;
+    api["getPR"] = async (o: string, r: string, n: number) => {
+      const pr = await originalGetPR(o, r, n);
+      return {
+        ...pr,
+        title: "Rework the widget",
+        body: "The visible linkage was edited out of the description.",
+        head: { ...(pr.head as object), ref: WORK_BRANCH },
+      };
+    };
+    const result = await resumePiFirstPrPublication(unitCtx({ store, provenance, api: api as never, saves }));
+    expect(result).toEqual({ status: "pr", htmlUrl: "https://github.com/kirmanak/demo/pull/21", prNumber: 21 });
+    expect(mutable.createCalls).toBe(0);
+    expect((await store.get(firstPrKey))?.record?.phase).toBe("created");
   });
 
   test("lost create with empty post-submit history stops for manual reconciliation once", async () => {
