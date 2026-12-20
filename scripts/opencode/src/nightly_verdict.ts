@@ -4,11 +4,13 @@
  *
  * A passing (or authorized override) night stores this record as a
  * workflow artifact of its own run attempt *before* it reserves the
- * version tag. The artifact is scoped by the GitHub Actions API to that
- * exact run + attempt, so a later run can list/download it for the
- * run/attempt named in the tag tuple and compare it field-by-field with
- * the tuple. A tag alone proves nothing (anyone with contents write can
- * mint one); the conjunction of (a) the run-attempt record showing this
+ * version tag. GitHub lists artifacts per workflow run (there is no
+ * attempt-scoped artifacts route), so a later run lists that run's
+ * artifacts and selects the exact `jumi-nightly-verdict-<run id>-<attempt>`
+ * name the tag tuple names — the name scopes it to that attempt — then
+ * downloads it and compares it field-by-field with the tuple. A tag
+ * alone proves nothing (anyone with contents write can mint one); the
+ * conjunction of (a) the run-attempt record showing this
  * repository's nightly workflow on the default branch, (b) the verdict
  * artifact of that attempt, and (c) an exact tuple match plus a
  * pass/authorized-override outcome is the provenance gate. Anything
@@ -445,11 +447,13 @@ export type NightlyVerdictFetch =
   | { kind: "unknown"; detail: string };
 
 /**
- * Read the verdict artifact of one run attempt back: list that
- * attempt's artifacts, require exactly one unexpired verdict artifact,
- * download its zip, and parse the record inside. A missing artifact is
- * `missing`; every read/parse failure is `unknown` — both hold, but the
- * report keeps them distinct.
+ * Read the verdict artifact of one run attempt back: list the run's
+ * artifacts (`GET /actions/runs/{run_id}/artifacts` — GitHub has no
+ * attempt-scoped artifacts route; attempts share the run id), select
+ * the exact `jumi-nightly-verdict-<run id>-<attempt>` name, require
+ * exactly one unexpired match, download its zip, and parse the record
+ * inside. A missing artifact is `missing`; every read/parse failure
+ * is `unknown` — both hold, but the report keeps them distinct.
  */
 export async function fetchNightlyVerdict(
   opts: NightlyVerdictApiOpts & { runId: string; attempt: string }
@@ -460,20 +464,18 @@ export async function fetchNightlyVerdict(
     let sawExpired = false;
     let collected = 0;
     for (let page = 1; page <= MAX_VERDICT_ARTIFACT_PAGES; page += 1) {
-      const path =
-        `/actions/runs/${encodeURIComponent(opts.runId)}/attempts/${encodeURIComponent(opts.attempt)}` +
-        `/artifacts?per_page=100&page=${page}`;
+      const path = `/actions/runs/${encodeURIComponent(opts.runId)}/artifacts?per_page=100&page=${page}`;
       const res = await getJson(opts, path);
       if (res.status !== 200) {
         return {
           kind: "unknown",
-          detail: `GitHub attempt artifacts GET ${opts.runId}/${opts.attempt} -> ${res.status} (${res.bytes} bytes)`,
+          detail: `GitHub run artifacts GET ${opts.runId} -> ${res.status} (${res.bytes} bytes)`,
         };
       }
       const listRecord = asRecord(res.json);
       const entries = Array.isArray(listRecord?.artifacts) ? listRecord.artifacts : null;
       if (!entries) {
-        return { kind: "unknown", detail: `GitHub attempt artifacts ${opts.runId}/${opts.attempt} is malformed` };
+        return { kind: "unknown", detail: `GitHub run artifacts ${opts.runId} is malformed` };
       }
       collected += entries.length;
       for (const entry of entries) {
@@ -492,7 +494,7 @@ export async function fetchNightlyVerdict(
       if (page === MAX_VERDICT_ARTIFACT_PAGES) {
         return {
           kind: "unknown",
-          detail: `GitHub attempt artifacts ${opts.runId}/${opts.attempt} exceeds the searched pages`,
+          detail: `GitHub run artifacts ${opts.runId} exceeds the searched pages`,
         };
       }
     }

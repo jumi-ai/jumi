@@ -748,12 +748,17 @@ function seedReservation(
     overrideActor: opts.overrideActor,
     overrideReason: opts.overrideReason,
   });
-  const key = `${opts.artifactRunId ?? tuple.runId}/${opts.artifactAttempt ?? tuple.attempt}`;
+  // The artifact carries the storing run/attempt in its name, as the
+  // workflow's upload step names it; distorting the storing attempt
+  // therefore also distorts the name the provenance filter selects by.
+  const storedRunId = opts.artifactRunId ?? tuple.runId;
+  const storedAttempt = opts.artifactAttempt ?? tuple.attempt;
+  const key = `${storedRunId}/${storedAttempt}`;
   verdictArtifactSeq += 1;
   state.artifacts.set(key, [
     {
       id: 9000 + verdictArtifactSeq,
-      name: nightlyVerdictArtifactName(tuple.runId, tuple.attempt),
+      name: nightlyVerdictArtifactName(storedRunId, storedAttempt),
       zip: storedZip([{ name: "verdict.json", data: `${JSON.stringify(record)}\n` }]),
     },
   ]);
@@ -816,11 +821,15 @@ async function handleRemote(
     const run = state.runs.get(`${runAttemptMatch[1]}/${runAttemptMatch[2]}`);
     return run ? json(run) : notFound();
   }
-  const attemptArtifactsMatch = /\/actions\/runs\/(\d+)\/attempts\/(\d+)\/artifacts$/.exec(path);
-  if (attemptArtifactsMatch && method === "GET") {
+  // GitHub lists artifacts per workflow run across all attempts (there is
+  // no attempt-scoped artifacts route); the caller filters by exact name.
+  const runArtifactsMatch = /\/actions\/runs\/(\d+)\/artifacts$/.exec(path);
+  if (runArtifactsMatch && method === "GET") {
     const perPage = Number(parsed.searchParams.get("per_page") ?? "100");
     const page = Number(parsed.searchParams.get("page") ?? "1");
-    const all = state.artifacts.get(`${attemptArtifactsMatch[1]}/${attemptArtifactsMatch[2]}`) ?? [];
+    const all = [...state.artifacts.entries()]
+      .filter(([key]) => key.split("/")[0] === runArtifactsMatch[1])
+      .flatMap(([, list]) => list);
     return json({
       total_count: all.length,
       artifacts: all
