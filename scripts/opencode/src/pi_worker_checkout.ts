@@ -15,9 +15,9 @@ import {
   isOrdinaryGithubFollowUpPrRead,
   validateLivePrDetailForRetry,
 } from "./github_pr_read.ts";
-import { parseInfraMarker } from "./infra.ts";
 import type { PiWorkerJobOptions } from "./pi_jobs.ts";
 import { PI_PARENT_GIT_EXPECTED_ORIGIN_ENV } from "./pi_parent_git.ts";
+import { parseEffectiveInfraMarker } from "./pi_pool_hold.ts";
 import { fetchPrHeadWithCloseRecheck, PiClosedPrSkip, resolvePrHeadForPiCheckout } from "./pi_pr_close.ts";
 import type { IssueApi, Pull } from "./ports.ts";
 import { gitAuthResolverFor, gitConfigArgs, gitEnv, gitRemoteUrl, runGit, validateCloneUrl } from "./workspace.ts";
@@ -119,7 +119,7 @@ export async function preparePiWorkerCheckout(
     // reclaim instead of settling as a terminal closed-PR skip.
     // Confirmed obsolete detail still takes the PiClosedPrSkip path.
     const dueRetryValidatePr =
-      prReadEligible && parseInfraMarker(opts.prevError)
+      prReadEligible && parseEffectiveInfraMarker(opts.prevError)
         ? (pr: Pull) => {
             const validation = validateLivePrDetailForRetry(pr, opts.headSha ?? "", prNumber);
             if (validation.status === "malformed") {

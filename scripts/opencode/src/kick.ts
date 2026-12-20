@@ -209,7 +209,7 @@ export function disabledKickWhy(reason: string): string | undefined {
  */
 export function followUpKickWhy(reason: string): string | undefined {
   if (!isStalledOrKilledReason(reason) && !isGithubPrReadExhaustedReason(reason)) {
-    return "No kick: only a failed follow-up with a stalled or killed reason can be queued again.";
+    return "No kick: only a failed follow-up with a stalled or killed reason or the exact GitHub PR read retries exhausted reason can be queued again.";
   }
   return disabledKickWhyMode(reason, true);
 }

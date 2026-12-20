@@ -21,8 +21,14 @@ import { attachGithubRateLimitInfo, githubRateLimitInfoFromParts } from "../src/
 import { decideInfraRetry, encodeInfraMarker, INFRA_SPAWN_REASON } from "../src/infra.ts";
 import { followUpKickWhy } from "../src/kick.ts";
 import type { PiWorkerJobOptions } from "../src/pi_jobs.ts";
+import {
+  encodePiCreditDeferMarker,
+  encodePiCreditHandoffRetryMarker,
+  parseEffectiveInfraMarker,
+} from "../src/pi_pool_hold.ts";
 import { preparePiWorkerPrSeed } from "../src/pi_pr_body.ts";
 import { guardAndPushPiWorkerBranch, PiClosedPrSkip } from "../src/pi_pr_close.ts";
+import { prepareReviewPrVisibility } from "../src/pi_visibility_admission.ts";
 import { preparePiWorkerCheckout } from "../src/pi_worker_checkout.ts";
 import { MemoryReviewJobStore, RECLAIM_PUBLISH_MAX_FAILURES } from "../src/review_jobs.ts";
 import { reclaimExpiredJobs } from "../src/server.ts";
@@ -362,6 +368,37 @@ describe("live PR detail validation for due retries", () => {
     expect(validateLivePrDetailForRetry({ ...base, merged: "yes" }, HEAD, 7).status).toBe("malformed");
     expect(validateLivePrDetailForRetry(base, "", 7).status).toBe("malformed");
     expect(validateLivePrDetailForRetry(base, HEAD, 9).status).toBe("malformed");
+  });
+
+  test("effective infra marker unwraps credit waits, including handoff retries", () => {
+    const firstFailAt = 1_800_000_000_000;
+    const carried = encodeInfraMarker(2, firstFailAt);
+    expect(parseEffectiveInfraMarker(carried)).toEqual({ count: 2, firstFailAt });
+    expect(
+      parseEffectiveInfraMarker(
+        encodePiCreditDeferMarker({ untilMs: firstFailAt + 1000, pool: "pool-a", carriedMarker: carried })
+      )
+    ).toEqual({ count: 2, firstFailAt });
+    expect(
+      parseEffectiveInfraMarker(
+        encodePiCreditHandoffRetryMarker({ pool: "pool-a", carriedMarker: encodeInfraMarker(3, firstFailAt) })
+      )
+    ).toEqual({ count: 3, firstFailAt });
+    // A credit wait carrying no (or a non-infra) marker is not a due infra retry.
+    expect(
+      parseEffectiveInfraMarker(encodePiCreditDeferMarker({ untilMs: firstFailAt + 1000, pool: "pool-a" }))
+    ).toBeUndefined();
+    expect(
+      parseEffectiveInfraMarker(
+        encodePiCreditDeferMarker({
+          untilMs: firstFailAt + 1000,
+          pool: "pool-a",
+          carriedMarker: "quota-retry:1:2",
+        })
+      )
+    ).toBeUndefined();
+    expect(parseEffectiveInfraMarker(null)).toBeUndefined();
+    expect(parseEffectiveInfraMarker(undefined)).toBeUndefined();
   });
 });
 
@@ -741,6 +778,168 @@ describe("ordinary follow-up checkout and seed sites", () => {
       } finally {
         stop();
       }
+    });
+  });
+
+  test("credit-wrapped due-retry checkout still validates moved and malformed detail", async () => {
+    await withTempDirs(["jumi-pr-read-origin-", "jumi-pr-read-work-"], async (root, workRoot) => {
+      const { origin, head, stop } = await seedOrigin(root!);
+      const basePr = {
+        number: 7,
+        title: "Fix",
+        body: "",
+        state: "open",
+        html_url: "https://github.com/kirmanak/demo/pull/7",
+        user: { login: "jumi" },
+        head: {
+          ref: "feature",
+          sha: head,
+          repo: { full_name: `${OWNER}/${REPO}`, clone_url: `${origin}/${OWNER}/${REPO}.git` },
+        },
+        base: { ref: "main", sha: "base" },
+        merged: false,
+        created_at: "",
+        updated_at: "",
+      };
+      // A pool credit hold requeues the due lease carrying the infra marker
+      // inside its credit-wait marker (jumi#1412/#1445): validation must
+      // look through the wrapper, not at the raw previous error.
+      const firstFailAt = Date.now();
+      const wrapped = encodePiCreditDeferMarker({
+        untilMs: firstFailAt + 60_000,
+        pool: "pool-a",
+        carriedMarker: encodeInfraMarker(1, firstFailAt),
+      });
+      try {
+        // Healthy wrapped due-retry detail on the stored head still checks out.
+        const healthyDue = await preparePiWorkerCheckout(
+          checkoutOpts(
+            origin,
+            checkoutApi(origin, async () => basePr),
+            { headSha: head, prevError: wrapped }
+          ),
+          join(workRoot!, "checkout"),
+          () => undefined
+        );
+        expect(healthyDue.branch).toBe("feature");
+        expect(healthyDue.headSha).toBe(head);
+        await healthyDue.cleanup();
+
+        // Moved head: the wrapped marker must not let the follow-up run on
+        // a head the job was not triggered for.
+        const moved = await tickError(() =>
+          preparePiWorkerCheckout(
+            checkoutOpts(
+              origin,
+              checkoutApi(origin, async () => basePr),
+              { headSha: HEAD, prevError: wrapped }
+            ),
+            join(workRoot!, "checkout"),
+            () => undefined
+          )
+        );
+        expect(moved).toBeInstanceOf(PiClosedPrSkip);
+        expect((moved as Error).message).toBe(`PR head changed from ${HEAD} to ${head}`);
+
+        // Malformed detail fails ordinarily for reclaim, not as a terminal
+        // closed-PR skip from the resolver's close check.
+        const malformed = await tickError(() =>
+          preparePiWorkerCheckout(
+            checkoutOpts(
+              origin,
+              checkoutApi(origin, async () => ({ ...basePr, state: undefined })),
+              { headSha: head, prevError: wrapped }
+            ),
+            join(workRoot!, "checkout"),
+            () => undefined
+          )
+        );
+        expect(malformed).not.toBeInstanceOf(PiClosedPrSkip);
+        expect((malformed as Error).message).toContain("github PR detail malformed");
+        expect((malformed as Error).message).toContain("PR state missing");
+      } finally {
+        stop();
+      }
+    });
+  });
+
+  test("credit-wrapped due-retry seed and review admission still validate detail", async () => {
+    await withTempDirs(["jumi-pr-read-seed-"], async (root) => {
+      const workdir = join(root!, "work");
+      await mkdir(workdir, { recursive: true });
+      const firstFailAt = Date.now();
+      const wrapped = encodePiCreditDeferMarker({
+        untilMs: firstFailAt + 60_000,
+        pool: "pool-a",
+        carriedMarker: encodeInfraMarker(1, firstFailAt),
+      });
+      const prDetail = (extra: Record<string, unknown>) => ({
+        number: 7,
+        title: "Fix",
+        body: "",
+        state: "open",
+        html_url: "https://github.com/kirmanak/demo/pull/7",
+        user: { login: "jumi" },
+        head: { ref: "feature", sha: HEAD, repo: null },
+        base: { ref: "main", sha: "base" },
+        merged: false,
+        ...extra,
+      });
+      const seedWith = (pr: unknown) =>
+        preparePiWorkerPrSeed({
+          api: { getPR: async () => pr } as never,
+          owner: OWNER,
+          repo: REPO,
+          prNumber: 7,
+          workdir,
+          log: () => undefined,
+          prReadRetry: { eligible: true, prevError: wrapped, headSha: HEAD },
+        });
+
+      const closed = await tickError(() => seedWith(prDetail({ state: "closed" })));
+      expect(closed).toBeInstanceOf(PiClosedPrSkip);
+      expect((closed as Error).message).toBe("PR is closed");
+
+      const moved = await tickError(() => seedWith(prDetail({ head: { ref: "feature", sha: "moved", repo: null } })));
+      expect(moved).toBeInstanceOf(PiClosedPrSkip);
+      expect((moved as Error).message).toBe(`PR head changed from ${HEAD} to moved`);
+
+      // Malformed seed detail keeps the fail-open undefined seed (the caller
+      // then fails ordinarily) instead of proceeding blind on the live pull.
+      const malformed = await seedWith(prDetail({ state: undefined }));
+      expect(malformed.pr).toBeUndefined();
+
+      // Ordinary review admission shares the same due-retry gate: malformed
+      // detail throws before any result is persisted, healthy detail continues.
+      const reviewJob = (pr: unknown) =>
+        ({
+          api: { getPR: async () => pr },
+          owner: OWNER,
+          repo: REPO,
+          prNumber: 7,
+          headSha: HEAD,
+          prevError: wrapped,
+          forgeKind: "github",
+          deployment: { mode: "pi", catalog: {}, allowlist: [] },
+          config: { botUsername: "jumi" },
+          logger: () => undefined,
+        }) as never;
+      let persisted = false;
+      const persist = async () => {
+        persisted = true;
+      };
+      const malformedReview = await tickError(() =>
+        prepareReviewPrVisibility(reviewJob(prDetail({ state: undefined })), persist)
+      );
+      expect(isGithubPrReadWaitError(malformedReview)).toBe(false);
+      expect((malformedReview as Error).message).toContain("github PR detail malformed");
+      expect((malformedReview as Error).message).toContain("PR state missing");
+      expect(persisted).toBe(false);
+
+      const healthyReview = await prepareReviewPrVisibility(reviewJob(prDetail({})), persist);
+      expect(healthyReview.status).toBe("continue");
+      if (healthyReview.status === "continue") expect(healthyReview.pr.number).toBe(7);
+      expect(persisted).toBe(false);
     });
   });
 

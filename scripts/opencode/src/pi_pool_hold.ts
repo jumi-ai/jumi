@@ -37,6 +37,7 @@
 
 import { EngineFailedError } from "./engine.ts";
 import { payloadGenerationOf } from "./followup_wake_causes.ts";
+import { parseInfraMarker } from "./infra.ts";
 import { RUNNER_CREDIT_COOLDOWN_DEFAULT_MS } from "./runner_cooldown.ts";
 
 export const PI_POOL_HOLDS_SCHEMA_SQL = `
@@ -326,6 +327,18 @@ export function carriedPiRetryMarker(prevError: string | null | undefined): stri
 export function effectivePiRetryError(prevError: string | null | undefined): string | null | undefined {
   if (!prevError) return prevError;
   return carriedPiRetryMarker(prevError);
+}
+
+/**
+ * Parse the shared infra ladder marker after unwrapping any credit wait
+ * marker, so a credit hold deferring a due infra-retry lease cannot hide
+ * the carried marker from due-retry gates (jumi#1445). Undefined when the
+ * effective previous error carries no infra marker.
+ */
+export function parseEffectiveInfraMarker(
+  prevError: string | null | undefined
+): { count: number; firstFailAt: number } | undefined {
+  return parseInfraMarker(effectivePiRetryError(prevError));
 }
 
 export function describePiCreditDeferWait(marker: string | null | undefined, nowMs = Date.now()): string {

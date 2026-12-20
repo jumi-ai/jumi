@@ -28,8 +28,8 @@ import {
   readGithubVisibilityScope,
   visibilityFailureFromError,
 } from "./github_visibility.ts";
-import { parseInfraMarker } from "./infra.ts";
 import { buildPiAttemptStamp, type PiAttemptRole, type PiAttemptStamp } from "./pi_attempt.ts";
+import { parseEffectiveInfraMarker } from "./pi_pool_hold.ts";
 import { checkPiHandoff, type PiDataScope, type PiResolvedRoute } from "./pi_profiles.ts";
 import { type PiDeployment, piChainForJob, piEligibleRoutesForJob, piScopeForRepo } from "./pi_runtime.ts";
 import type { Pull, Repo } from "./ports.ts";
@@ -321,7 +321,7 @@ export async function prepareReviewPrVisibility(
       if (wait) throw wait;
       throw err;
     }
-    if (parseInfraMarker(job.prevError)) {
+    if (parseEffectiveInfraMarker(job.prevError)) {
       // Due infra-retry lease: fresh detail must be present and well-formed
       // before inference; closed/merged/moved detail keeps the caller's
       // existing skip path, malformed detail fails ordinarily.

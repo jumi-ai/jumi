@@ -21,7 +21,7 @@ import {
   seedPullRequestDescription,
   wrapJumiPrBody,
 } from "./implement.ts";
-import { parseInfraMarker } from "./infra.ts";
+import { parseEffectiveInfraMarker } from "./pi_pool_hold.ts";
 import { PiClosedPrSkip } from "./pi_pr_close.ts";
 import type { IssueApi, Pull } from "./ports.ts";
 import { isOwnerFileUnreadableError, loadRepoConventions } from "./repo_settings.ts";
@@ -102,7 +102,7 @@ export async function preparePiWorkerPrSeed(opts: {
       return { prSeed: undefined, closingKeyword: undefined, pr: undefined };
     }
     pr = live;
-    if (opts.pr === undefined && opts.prReadRetry?.eligible && parseInfraMarker(opts.prReadRetry.prevError)) {
+    if (opts.pr === undefined && opts.prReadRetry?.eligible && parseEffectiveInfraMarker(opts.prReadRetry.prevError)) {
       // Due infra-retry lease: the seed read must present well-formed
       // detail on the stored head. Malformed detail keeps the fail-open
       // undefined seed (the caller then fails ordinarily); confirmed
