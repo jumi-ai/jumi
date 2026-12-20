@@ -1143,27 +1143,26 @@ export async function reclaimExpiredJobs(
   } catch (err) {
     logger(`strict refresh tick expire failed: ${errorMessage(err)}`);
   }
-  // GitHub pending-CI review probe (jumi#1355): recover rows parked on a
-  // missed CI completion before any harness selection. Ledger-only scan;
-  // at most one due probe per minute per router, oldest first.
+  // Pending-CI review probe (jumi#1355, jumi#1429): recover GitHub and Gitea
+  // rows parked on a missed CI completion before any harness selection.
+  // Ledger-only scan; at most one due probe per minute per router, oldest first.
   try {
-    if ((config.forge ?? "gitea").toLowerCase() === "github") {
-      const { recoverCiWaitPendingReviewsOnTick } = await import("./ci_wait_recovery.ts");
-      const nowMs = typeof opts === "number" ? opts : typeof opts?.now === "function" ? opts.now() : opts?.nowMs;
-      await recoverCiWaitPendingReviewsOnTick({
-        store: store as never,
-        api: api as never,
-        home: config.home,
-        logger,
-        probeKey: config,
-        ...(nowMs !== undefined ? { nowMs } : {}),
-        repositoryPolicy: {
-          allowedOrgs: config.allowedOrgs,
-          allowedRepos: config.allowedRepos,
-          deniedRepos: config.deniedRepos ?? [],
-        },
-      });
-    }
+    const { recoverCiWaitPendingReviewsOnTick } = await import("./ci_wait_recovery.ts");
+    const nowMs = typeof opts === "number" ? opts : typeof opts?.now === "function" ? opts.now() : opts?.nowMs;
+    await recoverCiWaitPendingReviewsOnTick({
+      store: store as never,
+      api: api as never,
+      home: config.home,
+      logger,
+      probeKey: config,
+      forgeKind: config.forge,
+      ...(nowMs !== undefined ? { nowMs } : {}),
+      repositoryPolicy: {
+        allowedOrgs: config.allowedOrgs,
+        allowedRepos: config.allowedRepos,
+        deniedRepos: config.deniedRepos ?? [],
+      },
+    });
   } catch (err) {
     logger(`ci-wait review recovery failed: ${errorMessage(err)}`);
   }

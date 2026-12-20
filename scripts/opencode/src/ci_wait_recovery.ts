@@ -1,5 +1,5 @@
 /**
- * Router-side recovery probe for GitHub reviews parked on `ci-wait-pending`.
+ * Router-side recovery probe for GitHub and Gitea reviews parked on `ci-wait-pending`.
  *
  * A missed CI-completion webhook otherwise leaves the row parked until its
  * 24-hour dispatch fallback. This module scans only queued `review_jobs` rows
@@ -17,7 +17,8 @@
  *
  * Missing decisive fields, returned failures and thrown reads authorize no
  * promotion or retirement; the next probe is scheduled when due, respecting
- * GitHub rate-limit delays. Every write is a compare-and-swap on the exact
+ * GitHub rate-limit delays on GitHub only (on Gitea a thrown read just
+ * schedules the next probe). Every write is a compare-and-swap on the exact
  * queued marker, so a webhook, cancellation or another tick that advanced the
  * row is never recreated, reparked or settled. Failed or uncertain writes are
  * reread and retried with backoff. At the original fallback the router stops
@@ -371,8 +372,18 @@ function createGateApi(api: CiWaitRecoveryApi, onFailure: () => void): CiGateRes
   return gate as unknown as CiGateResolverApi;
 }
 
-function deferOutcome(reason: string, err?: unknown, nowMs?: number): ProbeOutcome {
-  const delayMs = err !== undefined && nowMs !== undefined ? githubLimitDelayMs(err, nowMs) : undefined;
+function ciWaitForgeKind(deps: CiWaitRecoveryDeps): string {
+  return (deps.forgeKind ?? deps.policy?.forgeKind ?? deps.repositoryPolicy?.forgeKind ?? "").trim().toLowerCase();
+}
+
+function githubRateLimitBackoffFor(deps: CiWaitRecoveryDeps): boolean {
+  const forgeKind = ciWaitForgeKind(deps);
+  return forgeKind === "" || forgeKind === "github";
+}
+
+function deferOutcome(reason: string, err?: unknown, nowMs?: number, githubRateLimitBackoff = true): ProbeOutcome {
+  const delayMs =
+    githubRateLimitBackoff && err !== undefined && nowMs !== undefined ? githubLimitDelayMs(err, nowMs) : undefined;
   return { action: "reschedule", log: reason, ...(delayMs !== undefined ? { delayMs } : {}) };
 }
 
@@ -432,17 +443,19 @@ async function probeWaitingRow(
   nowMs: number
 ): Promise<ProbeOutcome> {
   const api = deps.api;
-  if (typeof api.getPR !== "function") return deferOutcome("PR read unavailable");
+  const githubRateLimitBackoff = githubRateLimitBackoffFor(deps);
+  const defer = (reason: string, err?: unknown) => deferOutcome(reason, err, nowMs, githubRateLimitBackoff);
+  if (typeof api.getPR !== "function") return defer("PR read unavailable");
   let rawPr: unknown;
   try {
     rawPr = await api.getPR(row.owner, row.repo, row.prNumber);
   } catch (err) {
-    return deferOutcome(`PR discovery failed: ${errorMessage(err)}`, err, nowMs);
+    return defer(`PR discovery failed: ${errorMessage(err)}`, err);
   }
-  if (!isRecord(rawPr)) return deferOutcome("PR detail missing");
+  if (!isRecord(rawPr)) return defer("PR detail missing");
   const pr = rawPr as FreshPr;
   const state = trimmedString(pr.state).toLowerCase();
-  if (!state) return deferOutcome("PR state missing");
+  if (!state) return defer("PR state missing");
   if (state === "closed") {
     const merged = pr.merged === true || isMergedAt(pr.merged_at);
     return {
@@ -452,16 +465,16 @@ async function probeWaitingRow(
       log: merged ? "PR merged" : "PR closed",
     };
   }
-  if (state !== "open") return deferOutcome(`PR state uncertain: ${state}`);
+  if (state !== "open") return defer(`PR state uncertain: ${state}`);
   if (pr.merged === true || isMergedAt(pr.merged_at)) {
     return { action: "settle", state: "cancelled", reason: "PR is already merged", log: "PR merged" };
   }
-  if (pr.merged !== false) return deferOutcome("PR merged state missing");
+  if (pr.merged !== false) return defer("PR merged state missing");
 
   const head = isRecord(pr.head) ? pr.head : undefined;
   const liveSha = trimmedString(head?.sha);
   const storedSha = trimmedString(row.headSha);
-  if (!liveSha || !storedSha) return deferOutcome("PR head identity missing");
+  if (!liveSha || !storedSha) return defer("PR head identity missing");
   if (liveSha.toLowerCase() !== storedSha.toLowerCase()) {
     return {
       action: "settle",
@@ -472,15 +485,15 @@ async function probeWaitingRow(
   }
   const headRepo = isRecord(head?.repo) ? head.repo : undefined;
   const headRepoFullName = trimmedString(headRepo?.full_name);
-  if (!headRepoFullName) return deferOutcome("PR head repository identity missing");
+  if (!headRepoFullName) return defer("PR head repository identity missing");
   const base = isRecord(pr.base) ? pr.base : undefined;
   const baseRef = trimmedString(base?.ref);
-  if (!baseRef) return deferOutcome("PR base ref missing");
-  if (typeof pr.title !== "string") return deferOutcome("PR title missing");
+  if (!baseRef) return defer("PR base ref missing");
+  if (typeof pr.title !== "string") return defer("PR title missing");
   const title = pr.title;
-  if (!title.trim()) return deferOutcome("PR title missing");
+  if (!title.trim()) return defer("PR title missing");
   if (pr.draft !== undefined && pr.draft !== null && typeof pr.draft !== "boolean") {
-    return deferOutcome("PR draft field invalid");
+    return defer("PR draft field invalid");
   }
   const draft = pr.draft === true;
 
@@ -496,9 +509,9 @@ async function probeWaitingRow(
     try {
       repoInfo = await api.getRepo(row.owner, row.repo);
     } catch (err) {
-      return deferOutcome(`repository policy repo read failed: ${errorMessage(err)}`, err, nowMs);
+      return defer(`repository policy repo read failed: ${errorMessage(err)}`, err);
     }
-    if (!isRecord(repoInfo)) return deferOutcome("repository policy repo detail missing");
+    if (!isRecord(repoInfo)) return defer("repository policy repo detail missing");
     defaultBranch = trimmedString(repoInfo.default_branch);
   }
   const policyRef = defaultBranch || baseRef;
@@ -533,12 +546,12 @@ async function probeWaitingRow(
       repoPolicy = fallbackProbePolicy();
     }
   } catch (err) {
-    return deferOutcome(`repository policy unreadable: ${errorMessage(err)}`, err, nowMs);
+    return defer(`repository policy unreadable: ${errorMessage(err)}`, err);
   }
   // Partial settings (an unreadable repository file falling back to owner or
   // deployment defaults) must authorize neither promotion nor retirement.
   if (repoPolicy.status === "unreadable" || isRepoUnreadableMergedLoad(repoPolicy.load)) {
-    return deferOutcome("repository policy unreadable; settings incomplete");
+    return defer("repository policy unreadable; settings incomplete");
   }
   if (repoPolicy.mode === "off") {
     return { action: "settle", state: "skipped", reason: REPO_MODE_OFF_REASON, log: REPO_MODE_OFF_REASON };
@@ -566,9 +579,9 @@ async function probeWaitingRow(
       policy: repoPolicy,
     });
   } catch (err) {
-    return deferOutcome(`CI gate read failed: ${errorMessage(err)}`, err, nowMs);
+    return defer(`CI gate read failed: ${errorMessage(err)}`, err);
   }
-  if (gateFailed) return deferOutcome("CI gate evidence incomplete");
+  if (gateFailed) return defer("CI gate evidence incomplete");
 
   const evidence = createEvidenceApi(api, storedSha);
   let ci: CiInspection;
@@ -586,11 +599,11 @@ async function probeWaitingRow(
       ...(gate.wait !== "required" ? { wait: gate.wait } : {}),
     });
   } catch (err) {
-    return deferOutcome(`CI inspection failed: ${errorMessage(err)}`, err, nowMs);
+    return defer(`CI inspection failed: ${errorMessage(err)}`, err);
   }
   const evidenceFailure = evidence.failures();
-  if (evidenceFailure) return deferOutcome(`CI evidence failed: ${evidenceFailure}`);
-  if (ci.lookupFailed) return deferOutcome("CI inspection returned failures");
+  if (evidenceFailure) return defer(`CI evidence failed: ${evidenceFailure}`);
+  if (ci.lookupFailed) return defer("CI inspection returned failures");
   if (gate.wait === "none") return { action: "promote", log: "confirmed wait=none" };
   if (ci.pending) return { action: "reschedule", log: "CI pending" };
   if (ci.failed.length > 0) return { action: "promote", log: "CI settled red" };
@@ -801,7 +814,7 @@ function applyChangeFor(
 }
 
 /**
- * Router recovery tick for queued GitHub `ci-wait-pending` review rows.
+ * Router recovery tick for queued GitHub and Gitea `ci-wait-pending` review rows.
  * Bounded ledger scan; at most one probe start per minute per router, oldest
  * due first. Never throws to the caller.
  */
@@ -819,8 +832,8 @@ export async function recoverCiWaitPendingReviewsOnTick(deps: CiWaitRecoveryDeps
     conflicts: 0,
     writeRetries: 0,
   };
-  const forgeKind = (deps.forgeKind ?? deps.policy?.forgeKind ?? "").trim().toLowerCase();
-  if (forgeKind && forgeKind !== "github") return result;
+  const forgeKind = ciWaitForgeKind(deps);
+  if (forgeKind && forgeKind !== "github" && forgeKind !== "gitea") return result;
   await retryPendingWrites({ store: deps.store, state, nowMs, log, result });
   if (state.lastProbeStartMs !== undefined && nowMs >= state.lastProbeStartMs) {
     if (nowMs - state.lastProbeStartMs < CI_WAIT_PROBE_MINUTE_MS) return result;
