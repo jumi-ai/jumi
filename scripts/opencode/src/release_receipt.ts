@@ -145,7 +145,12 @@ export async function reserveReleaseTag(opts: {
   };
 
   const parseRef = (text: string): { refSha: string; refType: string } => {
-    const parsed = JSON.parse(text) as GitHubRef;
+    let parsed: GitHubRef;
+    try {
+      parsed = JSON.parse(text) as GitHubRef;
+    } catch {
+      throw new Error(`GitHub ref tags/${version} returned invalid JSON`);
+    }
     const refSha = parsed.object?.sha ?? "";
     const refType = parsed.object?.type ?? "";
     if (!refSha) throw new Error(`GitHub ref tags/${version} is missing object sha`);
@@ -158,7 +163,7 @@ export async function reserveReleaseTag(opts: {
     return validateExisting(refSha, refType);
   }
   if (existingRef.status !== 404) {
-    throw new Error(`GitHub API GET ${refPath} → ${existingRef.status}: ${existingRef.text}`);
+    throw new Error(`GitHub API GET ${refPath} → ${existingRef.status} (${existingRef.text.length} bytes)`);
   }
   const tagObj = await request("POST", "/git/tags", {
     tag: version,
@@ -167,9 +172,14 @@ export async function reserveReleaseTag(opts: {
     type: "commit",
   });
   if (tagObj.status !== 200 && tagObj.status !== 201) {
-    throw new Error(`GitHub API POST /git/tags → ${tagObj.status}: ${tagObj.text}`);
+    throw new Error(`GitHub API POST /git/tags → ${tagObj.status} (${tagObj.text.length} bytes)`);
   }
-  const parsedTag = JSON.parse(tagObj.text) as { sha?: string };
+  let parsedTag: { sha?: string };
+  try {
+    parsedTag = JSON.parse(tagObj.text) as { sha?: string };
+  } catch {
+    throw new Error("GitHub API POST /git/tags returned invalid JSON");
+  }
   const tagObjectSha = parsedTag.sha ?? "";
   if (!tagObjectSha) throw new Error("GitHub API POST /git/tags did not return a tag object sha");
   const ref = await request("POST", "/git/refs", {
@@ -186,12 +196,12 @@ export async function reserveReleaseTag(opts: {
   if (ref.status === 422) {
     const retry = await request("GET", refPath);
     if (retry.status !== 200) {
-      throw new Error(`GitHub API POST /git/refs → ${ref.status}: ${ref.text}`);
+      throw new Error(`GitHub API POST /git/refs → ${ref.status} (${ref.text.length} bytes)`);
     }
     const { refSha, refType } = parseRef(retry.text);
     return validateExisting(refSha, refType);
   }
-  throw new Error(`GitHub API POST /git/refs → ${ref.status}: ${ref.text}`);
+  throw new Error(`GitHub API POST /git/refs → ${ref.status} (${ref.text.length} bytes)`);
 }
 
 /**
@@ -249,7 +259,9 @@ export async function createPublishedGitHubRelease(opts: {
     return { releaseCreated: false };
   }
   if (existingRelease.status !== 404) {
-    throw new Error(`GitHub API GET /releases/tags/${version} → ${existingRelease.status}: ${existingRelease.text}`);
+    throw new Error(
+      `GitHub API GET /releases/tags/${version} → ${existingRelease.status} (${existingRelease.text.length} bytes)`
+    );
   }
   const createdRelease = await request("POST", "/releases", {
     tag_name: version,
@@ -265,7 +277,7 @@ export async function createPublishedGitHubRelease(opts: {
     return { releaseCreated: false };
   }
   if (createdRelease.status !== 200 && createdRelease.status !== 201) {
-    throw new Error(`GitHub API POST /releases → ${createdRelease.status}: ${createdRelease.text}`);
+    throw new Error(`GitHub API POST /releases → ${createdRelease.status} (${createdRelease.text.length} bytes)`);
   }
   return { releaseCreated: true };
 }

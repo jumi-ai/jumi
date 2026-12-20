@@ -945,6 +945,13 @@ describe("nightly releasable target", () => {
     expect(yaml).toContain("- name: Comment a resumed override release on the rolling issue");
     expect(yaml).toContain("steps.gate.outputs.resumed-override-versions != ''");
     expect(yaml).toContain("steps.gate.outputs.resumed-override-versions == ''");
+    // The reconcile record lives outside the eval-writable artifact
+    // directory (chmodded and bind-mounted read-write into the eval
+    // containers): the resumed-override comment step reads provenance
+    // fields from the RUNNER_TEMP copy, never from that directory.
+    expect(yaml).toContain('printf \'%s\' "${RECONCILE_JSON}" > "${RUNNER_TEMP}/reconcile.json"');
+    expect(yaml).not.toContain('"${ARTIFACT_DIR}/reconcile.json"');
+    expect(yaml).toContain("jq -c '.resumed[] | select(.override)' \"${RUNNER_TEMP}/reconcile.json\"");
   });
 
   test("gate step outputs flatten newlines so multi-line reasons cannot break the output file", async () => {

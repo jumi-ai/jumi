@@ -68,6 +68,21 @@ function flat(text: string): string {
   return text.replace(/[\r\n]+/g, " ").trim();
 }
 
+/**
+ * Hold detail for a stopped finish: only structured diagnostics may
+ * reach the rolling issue, so a remote body riding an error message
+ * after an HTTP status (`→ 502: <body>`) collapses to status + byte
+ * count. Fixed-wording errors (tag conflicts, digest mismatches)
+ * carry no body and pass through unchanged.
+ */
+function sanitizedFinishDetail(detail: string): string {
+  const flattened = flat(detail);
+  const httpBody = /^(.*?)(?:→|->)\s*(\d{3})\s*:\s*(.*)$/.exec(flattened);
+  if (!httpBody) return flattened;
+  const droppedBytes = new TextEncoder().encode(httpBody[3] ?? "").byteLength;
+  return `${httpBody[1]}→ ${httpBody[2]} (${droppedBytes} bytes)`;
+}
+
 function resumedEntry(tuple: ReleaseTagTuple): ResumedRelease {
   return {
     version: tuple.version,
@@ -151,7 +166,11 @@ export async function reconcileReleases(deps: ReconcileDeps): Promise<ReconcileO
     }
     const finished = await deps.finish(tuple);
     if (finished.kind !== "finished") {
-      return hold(candidate.version, candidate.sha, `${base}; finish stopped (${finished.kind}): ${finished.detail}`);
+      return hold(
+        candidate.version,
+        candidate.sha,
+        `${base}; finish stopped (${finished.kind}): ${sanitizedFinishDetail(finished.detail)}`
+      );
     }
     resumed.push(resumedEntry(tuple));
   }
@@ -275,7 +294,11 @@ function remoteReconcileDeps(req: ReconcileRemoteRequest): ReconcileDeps {
         }
         return { kind: "finished" };
       } catch (error) {
-        return { kind: "failed", detail: flat(error instanceof Error ? error.message : String(error)) };
+        const raw = flat(error instanceof Error ? error.message : String(error));
+        // Raw error text (which may embed a remote body) stays in the
+        // run log on stderr only; the hold detail is sanitized above.
+        process.stderr.write(`reconcile finish failed: ${raw}\n`);
+        return { kind: "failed", detail: raw };
       }
     },
     async repairLegacyLatest(version) {

@@ -27,6 +27,7 @@ interface StubOverrides {
   enumeration?: ReleaseEnumeration;
   verdicts?: Map<string, NightlyVerdictRecord | null>;
   finishResults?: Map<string, "finished" | "conflict" | "failed">;
+  finishDetails?: Map<string, string>;
   legacy?:
     | { kind: "clear"; movedSides: string[] }
     | { kind: "hold"; detail: string }
@@ -71,7 +72,10 @@ function stubDeps(overrides: StubOverrides = {}) {
       finished.push(tuple.version);
       const result = overrides.finishResults?.get(tuple.version) ?? "finished";
       if (result === "finished") return { kind: "finished" };
-      return { kind: result, detail: `${result} detail for ${tuple.version}` };
+      return {
+        kind: result,
+        detail: overrides.finishDetails?.get(tuple.version) ?? `${result} detail for ${tuple.version}`,
+      };
     },
     repairLegacyLatest: async (version) => {
       repaired.push(version);
@@ -120,6 +124,27 @@ describe("reconcileReleases ordering and holds", () => {
       expect(finished).toEqual(["v1.0.1"]);
       if (outcome.kind !== "hold") throw new Error("expected hold");
       expect(outcome.detail).toContain(`finish stopped (${kind})`);
+      // Fixed-wording (body-free) details pass through unchanged.
+      expect(outcome.detail).toContain(`${kind} detail for v1.0.1`);
+    }
+  });
+
+  test("a finish failure carrying a raw remote body is sanitized in the hold detail", async () => {
+    const hostile = "<html>502 @evil $(touch pwned)</html>";
+    for (const arrow of ["→", "->"] as const) {
+      const { deps, finished } = stubDeps({
+        finishResults: new Map([["v1.0.1", "failed"]]),
+        finishDetails: new Map([["v1.0.1", `GitHub API POST /releases ${arrow} 502: ${hostile}`]]),
+      });
+      const outcome = await reconcileReleases(deps);
+      expect(outcome.kind).toBe("hold");
+      expect(finished).toEqual(["v1.0.1"]);
+      if (outcome.kind !== "hold") throw new Error("expected hold");
+      expect(outcome.detail).toContain("GitHub API POST /releases → 502");
+      expect(outcome.detail).toContain(`(${new TextEncoder().encode(hostile).byteLength} bytes)`);
+      expect(outcome.detail).not.toContain("<html>");
+      expect(outcome.detail).not.toContain("@evil");
+      expect(outcome.detail).not.toContain("touch");
     }
   });
 

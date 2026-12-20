@@ -189,7 +189,11 @@ jobs:
             write_summary inconclusive "${REASON}"
             exit 0
           fi
-          printf '%s' "${RECONCILE_JSON}" > "${ARTIFACT_DIR}/reconcile.json"
+          # Outside ARTIFACT_DIR: that directory is chmodded a+rwx and
+          # bind-mounted read-write into the eval containers below, so
+          # nothing trusted may be read back from it after evals. The
+          # resumed-override comment step reads this copy instead.
+          printf '%s' "${RECONCILE_JSON}" > "${RUNNER_TEMP}/reconcile.json"
           gout "resumed-versions=$(printf '%s' "${RECONCILE_JSON}" | jq -r '[.resumed[].version] | join(",")')"
           gout "resumed-override-versions=$(printf '%s' "${RECONCILE_JSON}" | jq -r '[.resumed[] | select(.override) | .version] | join(",")')"
           RECONCILE_KIND="$(printf '%s' "${RECONCILE_JSON}" | jq -r '.kind')"
@@ -543,7 +547,6 @@ jobs:
           GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           GITHUB_API_URL: ${{ github.api_url }}
-          ARTIFACT_DIR: ${{ steps.gate.outputs.artifact-dir }}
           SERVER_URL: ${{ github.server_url }}
         working-directory: scripts/opencode
         run: |
@@ -557,7 +560,11 @@ jobs:
             exit 0
           fi
           ISSUE_NUMBER="$(printf '%s' "${OPEN_ISSUES}" | jq -r '.[0].number')"
-          jq -c '.resumed[] | select(.override)' "${ARTIFACT_DIR}/reconcile.json" | while IFS= read -r ENTRY; do
+          # The reconcile record lives in RUNNER_TEMP, outside the
+          # eval-writable artifact directory bind-mounted at /nightly:
+          # provenance fields posted from it must not be rewritable by
+          # a run inside the eval containers.
+          jq -c '.resumed[] | select(.override)' "${RUNNER_TEMP}/reconcile.json" | while IFS= read -r ENTRY; do
             bun src/nightly_release.ts override-comment \
               --version "$(printf '%s' "${ENTRY}" | jq -r '.version')" \
               --head-sha "$(printf '%s' "${ENTRY}" | jq -r '.sha')" \

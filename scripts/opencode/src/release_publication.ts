@@ -69,7 +69,12 @@ export function createGitHubReleaseClient(opts: {
       // message into a diagnostic that a shell later renders.
       throw new Error(`GitHub API GET /git/tags/${refSha} → ${tagObj.status} (${tagObj.text.length} bytes)`);
     }
-    const parsed = JSON.parse(tagObj.text) as GitHubTagObject;
+    let parsed: GitHubTagObject;
+    try {
+      parsed = JSON.parse(tagObj.text) as GitHubTagObject;
+    } catch {
+      throw new Error(`GitHub API GET /git/tags/${refSha} returned invalid JSON`);
+    }
     const peeled = parsed.object?.sha ?? "";
     if (!peeled) throw new Error(`GitHub tag object ${refSha} is missing peeled commit`);
     return { peeledSha: peeled, message: typeof parsed.message === "string" ? parsed.message : null };
@@ -104,10 +109,15 @@ export async function verifyPublishedGitHubRelease(opts: {
   const ref = await request("GET", refPath);
   if (ref.status !== 200) {
     throw new Error(
-      `publication readback failed: GitHub ref tags/${opts.version} → ${ref.status} (expected a tag resolving to ${opts.sha}): ${ref.text}`
+      `publication readback failed: GitHub ref tags/${opts.version} → ${ref.status} (${ref.text.length} bytes, expected a tag resolving to ${opts.sha})`
     );
   }
-  const parsedRef = JSON.parse(ref.text) as GitHubRef;
+  let parsedRef: GitHubRef;
+  try {
+    parsedRef = JSON.parse(ref.text) as GitHubRef;
+  } catch {
+    throw new Error(`publication readback failed: GitHub ref tags/${opts.version} returned invalid JSON`);
+  }
   const refSha = parsedRef.object?.sha ?? "";
   const refType = parsedRef.object?.type ?? "";
   if (!refSha) {
@@ -128,10 +138,15 @@ export async function verifyPublishedGitHubRelease(opts: {
   const release = await request("GET", `/releases/tags/${encodeURIComponent(opts.version)}`);
   if (release.status !== 200) {
     throw new Error(
-      `publication readback failed: GitHub Release for tag ${opts.version} → ${release.status}: ${release.text}`
+      `publication readback failed: GitHub Release for tag ${opts.version} → ${release.status} (${release.text.length} bytes)`
     );
   }
-  const parsedRelease = JSON.parse(release.text) as { tag_name?: string; draft?: boolean };
+  let parsedRelease: { tag_name?: string; draft?: boolean };
+  try {
+    parsedRelease = JSON.parse(release.text) as { tag_name?: string; draft?: boolean };
+  } catch {
+    throw new Error(`publication readback failed: GitHub Release for tag ${opts.version} returned invalid JSON`);
+  }
   if (parsedRelease.tag_name !== opts.version) {
     throw new Error(
       `publication readback mismatch: GitHub Release tag_name ${JSON.stringify(parsedRelease.tag_name ?? null)} != ${opts.version}`

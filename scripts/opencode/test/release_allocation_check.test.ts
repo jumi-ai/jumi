@@ -588,6 +588,8 @@ interface FakeRemote {
   refCreateRace?: (() => { sha: string; type: string } | null) | null;
   /** Runs after a successful POST /git/refs (e.g. a GHCR push landing between reserve and step 3). */
   onRefCreated?: (() => void) | null;
+  /** When set, POST /releases answers this status/body instead of creating (hostile-body probe). */
+  releaseCreateError?: { status: number; body: string } | null;
 }
 
 function newFakeRemote(): FakeRemote {
@@ -602,6 +604,7 @@ function newFakeRemote(): FakeRemote {
     calls: [],
     refCreateRace: null,
     onRefCreated: null,
+    releaseCreateError: null,
   };
 }
 
@@ -911,6 +914,9 @@ async function handleRemote(
     return json(entries.slice((page - 1) * perPage, page * perPage));
   }
   if (path.endsWith("/releases") && method === "POST") {
+    if (state.releaseCreateError) {
+      return new Response(state.releaseCreateError.body, { status: state.releaseCreateError.status });
+    }
     state.releases.set(String(body.tag_name), {
       tag_name: String(body.tag_name),
       draft: false,
@@ -2038,6 +2044,71 @@ describe("publication order 1-6 and half-finished holds over HTTP fakes", () => 
         });
         expect(JSON.parse(again.stdout)).toMatchObject({ kind: "clear", resumed: [] });
         expect(writes(state)).toEqual([]);
+      }
+    );
+  });
+
+  test("resumed notes diff from the allocation base, not the semver-previous tag on another commit", async () => {
+    await withServerRepo(
+      (state) => seedSources(state),
+      async ({ state, base, dir, target }) => {
+        // As in the workflow checkout (fetch-tags): an intervening
+        // semver tag on a side commit plus the reserved tag locally on
+        // the target. The old reuse path diffed the resumed Release
+        // against the side contract; the allocation base is v1.0.0.
+        git(["checkout", "-b", "side", "HEAD~1"], dir);
+        await writeFile(
+          join(dir, "deploy/contract.md"),
+          "# Deploy contract\n\n### reviewer\n\n#### required env\n- `SIDE_ONLY_REQUIRED`\n\n### worker\n\n#### required env\n"
+        );
+        git(["add", "deploy/contract.md"], dir);
+        git(["commit", "-m", "side contract"], dir);
+        git(["tag", "-a", "v1.0.1", "-m", "v1.0.1"], dir);
+        git(["checkout", "main"], dir);
+        git(["tag", "-a", "v1.0.2", "-m", "v1.0.2", target], dir);
+        seedReservation(state, { version: "v1.0.2", sha: target });
+        state.calls.length = 0;
+        const result = await runCli(join(repoRoot, "scripts/opencode/src/nightly_release.ts"), partialArgs(), {
+          cwd: dir,
+          base,
+        });
+        expect(result.code).toBe(0);
+        expect(JSON.parse(result.stdout)).toMatchObject({
+          kind: "clear",
+          resumed: [{ version: "v1.0.2", sha: target }],
+        });
+        const release = state.releases.get("v1.0.2");
+        expect(release?.body).toContain("code fix");
+        expect(release?.body).not.toContain("SIDE_ONLY_REQUIRED");
+        expect(release?.body).not.toContain("side contract");
+      }
+    );
+  });
+
+  test("a hostile GitHub body on the resumed finish path never reaches the hold detail", async () => {
+    const hostile = '<html>502 @evil $(touch pwned) "unbalanced</html>';
+    await withServerRepo(
+      (state) => seedSources(state),
+      async ({ state, base, dir, target }) => {
+        seedReservation(state, { version: "v1.0.1", sha: target });
+        state.releaseCreateError = { status: 502, body: hostile };
+        state.calls.length = 0;
+        const result = await runCli(join(repoRoot, "scripts/opencode/src/nightly_release.ts"), partialArgs(), {
+          cwd: dir,
+          base,
+        });
+        expect(result.code).toBe(0);
+        const outcome = JSON.parse(result.stdout) as { kind: string; heldVersion: string; detail: string };
+        expect(outcome.kind).toBe("hold");
+        expect(outcome.heldVersion).toBe("v1.0.1");
+        expect(outcome.detail).toContain("finish stopped (failed)");
+        expect(outcome.detail).toContain("GitHub API POST /releases → 502");
+        expect(outcome.detail).toContain("bytes)");
+        expect(outcome.detail).not.toContain("<html>");
+        expect(outcome.detail).not.toContain("@evil");
+        expect(outcome.detail).not.toContain("touch");
+        expect(outcome.detail).not.toContain("unbalanced");
+        expect(state.releases.has("v1.0.1")).toBe(false);
       }
     );
   });

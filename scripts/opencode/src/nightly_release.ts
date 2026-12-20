@@ -897,7 +897,7 @@ async function main(args: string[]): Promise<void> {
     const env = readApiEnv();
     const toplevel = spawnSync("git", ["rev-parse", "--show-toplevel"], { encoding: "utf8" });
     const repoDir = toplevel.status === 0 ? toplevel.stdout.trim() : process.cwd();
-    const { computeReleaseForSha } = await import("./release.ts");
+    const { releaseBodyFromAllocationBase } = await import("./release.ts");
     const outcome = await reconcileRemoteReleases({
       reviewerImage: get("--reviewer-image"),
       workerImage: get("--worker-image"),
@@ -906,15 +906,18 @@ async function main(args: string[]): Promise<void> {
       ghcrActor: process.env.GITHUB_ACTOR || undefined,
       overrideAllowlistRaw: process.env.RELEASE_OVERRIDE_ACTORS || undefined,
       releaseBodyForTuple: (tuple) => {
-        const plan = computeReleaseForSha(repoDir, tuple.sha);
-        if (!plan) {
+        // The reserved tag is present locally, so the plan walk would
+        // take its reuse branch and diff from the semver-previous tag;
+        // rebuild from the allocation base of the tuple SHA instead.
+        const body = releaseBodyFromAllocationBase(repoDir, tuple.sha, tuple.version);
+        if (body === null) {
           throw new Error(
             `no release plan for resumed tag ${tuple.version} at ${tuple.sha}; refusing to invent release notes`
           );
         }
         return tuple.overrideActor && tuple.overrideReason
-          ? withOverrideNote(plan.body, tuple.overrideActor, tuple.overrideReason)
-          : plan.body;
+          ? withOverrideNote(body, tuple.overrideActor, tuple.overrideReason)
+          : body;
       },
     });
     if (outcome.kind === "unknown") {

@@ -22,6 +22,7 @@ import {
   parseSemVerTag,
   peeledCommitForTag,
   publishGitHubRelease,
+  releaseBodyFromAllocationBase,
   runPublishGitHub,
   shouldSkipImageBuild,
   touchesGitHubWorkflows,
@@ -1241,6 +1242,52 @@ describe("sha-pinned version binding", () => {
         expect(computeReleaseForSha(dir, shaA)?.bump).toBe("reuse");
         expect(computeReleaseForSha(dir, shaB)?.version).toBe("v1.0.2");
         expect(peeledCommitForTag(dir, "v1.0.1")).toBe(shaA);
+      }
+    );
+  });
+
+  test("resumed body rebuilds from the allocation base, not the semver-previous tag", async () => {
+    let target = "";
+    await withRepo(
+      async (dir) => {
+        await mkdir(join(dir, "deploy"));
+        await writeFile(join(dir, "deploy/contract.md"), BASE_CONTRACT);
+        git(["add", "deploy/contract.md"], dir);
+        git(["commit", "-m", "baseline"], dir);
+        git(["tag", "-a", "v1.0.0", "-m", "v1.0.0"], dir);
+        // Intervening semver tag on a side commit whose contract differs:
+        // it is the semver-previous tag of the reserved version but is
+        // not an ancestor of the target.
+        git(["checkout", "-b", "side"], dir);
+        await writeFile(
+          join(dir, "deploy/contract.md"),
+          addListItem(BASE_CONTRACT, "worker", "optional env", "SIDE_ONLY")
+        );
+        git(["add", "deploy/contract.md"], dir);
+        git(["commit", "-m", "side contract"], dir);
+        git(["tag", "-a", "v1.0.1", "-m", "v1.0.1"], dir);
+        git(["checkout", "main"], dir);
+        await writeFile(join(dir, "fix.txt"), "fix\n");
+        git(["add", "fix.txt"], dir);
+        git(["commit", "-m", "target fix"], dir);
+        target = spawnSync("git", ["rev-parse", "HEAD"], { cwd: dir, encoding: "utf8" }).stdout.trim();
+      },
+      async (dir) => {
+        // Before the reservation tag existed, the plan allocated v1.0.2
+        // (patch past the occupied v1.0.1) from base v1.0.0.
+        const before = computeReleaseForSha(dir, target);
+        expect(before?.version).toBe("v1.0.2");
+        if (!before) throw new Error("expected a release plan before the reserved tag existed");
+        git(["tag", "-a", "v1.0.2", "-m", "v1.0.2", target], dir);
+        const reuse = computeReleaseForSha(dir, target);
+        expect(reuse?.bump).toBe("reuse");
+        expect(reuse?.body).toContain("SIDE_ONLY");
+        // The resumed notes must equal the original allocation body,
+        // not the reuse body diffed against the side commit.
+        const resumed = releaseBodyFromAllocationBase(dir, target, "v1.0.2");
+        expect(resumed).toBe(before.body);
+        expect(resumed).not.toContain("SIDE_ONLY");
+        expect(resumed).toContain("target fix");
       }
     );
   });
