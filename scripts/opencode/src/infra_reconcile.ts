@@ -10,6 +10,7 @@
  */
 
 import { EngineFailedError } from "./engine.ts";
+import { isGithubPrReadWaitError } from "./github_pr_read.ts";
 import { decideInfraRetry } from "./infra.ts";
 import type { PiAttemptStamp } from "./pi_attempt.ts";
 import type { PiJobSeams } from "./pi_jobs.ts";
@@ -422,7 +423,11 @@ export async function settleInfraFailure(opts: SettleInfraFailureOpts): Promise<
   const decision = decideInfraRetry(
     effectivePiRetryError(row.error),
     nowMs,
-    opts.retryAfterMs ?? (err instanceof EngineFailedError ? err.retryAfterMs : undefined)
+    opts.retryAfterMs ?? (err instanceof EngineFailedError ? err.retryAfterMs : undefined),
+    // A GitHub PR-read deferral (jumi#1445) carries the PR-read suffix so
+    // lease reclaim preserves the marker and the next lease repeats the
+    // fresh-detail checks.
+    isGithubPrReadWaitError(err) ? { githubPrReadRetry: true } : undefined
   );
   if (decision.action === "exhaust") {
     const savedOutcome = await saveInfraFailureWithReconcile({

@@ -46,9 +46,11 @@ import { GITHUB_RATE_LIMIT_WAIT_PREFIX, isGithubRateLimitWaitMarker } from "./gi
 import { isVisibilityWaitMarker, VISIBILITY_WAIT_PREFIX } from "./github_visibility.ts";
 import { type HandoffStore, ISSUE_HANDOFFS_SCHEMA_SQL, MemoryHandoffStore, PgHandoffStore } from "./handoff.ts";
 import {
+  GITHUB_PR_READ_INFRA_MARKER_SUFFIX,
   INFRA_BREAKER_CONSECUTIVE,
   INFRA_BREAKER_COOLDOWN_MS,
   INFRA_RETRY_PREFIX,
+  isGithubPrReadInfraMarker,
   isInfraRetryMarker,
 } from "./infra.ts";
 import {
@@ -2736,7 +2738,13 @@ export class MemoryReviewJobStore implements ReviewJobStore {
         }
         row.attempt += 1;
         row.updatedAt = ts;
-        if (isInfraRetryMarker(row.error) || isPiFreshPrLookupBackoffMarker(row.error)) row.error = null;
+        // GitHub PR-read markers survive reclaim (jumi#1445) so a reclaimed
+        // due row repeats its fresh-detail checks; plain infra markers clear.
+        if (
+          (isInfraRetryMarker(row.error) && !isGithubPrReadInfraMarker(row.error)) ||
+          isPiFreshPrLookupBackoffMarker(row.error)
+        )
+          row.error = null;
         if (row.attempt >= maxAttempts) {
           const reason = maxAttemptsReasonFor(rowKind(row));
           const lostKind = rowKind(row);
@@ -6344,7 +6352,7 @@ export class PgReviewJobStore implements ReviewJobStore {
                  leased_by = NULL,
                  leased_until = NULL,
                  leased_started_at = NULL,
-                 error = CASE WHEN error LIKE 'infra-retry:%' OR error LIKE '${PI_FRESH_PR_LOOKUP_PREFIX}%' THEN NULL ELSE error END,
+                 error = CASE WHEN (error LIKE 'infra-retry:%' AND error NOT LIKE '%${GITHUB_PR_READ_INFRA_MARKER_SUFFIX}') OR error LIKE '${PI_FRESH_PR_LOOKUP_PREFIX}%' THEN NULL ELSE error END,
                  updated_at = NOW()
              WHERE id = $1 AND state = 'leased' AND cancel_requested = FALSE
              RETURNING *`,

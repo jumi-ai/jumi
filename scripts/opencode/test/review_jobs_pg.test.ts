@@ -305,6 +305,18 @@ describePg("PgReviewJobStore against real postgres", () => {
     expect(stored?.leasedUntil ?? 0).toBeGreaterThan(Date.now());
   });
 
+  test("github pr-read marker survives reclaim so the fresh-detail check repeats", async () => {
+    await store.enqueue(makeJob());
+    const leased = await store.lease("engine-1", 1, new Date(1_000));
+    const marker = encodeInfraMarker(2, 1_000, { githubPrReadRetry: true });
+    await store.requeueInfra(leased!.id, "engine-1", 1, marker, new Date(1_000));
+    await store.lease("engine-1", 1, new Date(2_000));
+    const result = await store.reclaimExpired(5, new Date(5_000));
+    expect(result.requeued[0]?.attempt).toBe(1);
+    expect(result.requeued[0]?.error).toBe(marker);
+    expect((await store.get(leased!.id))?.error).toBe(marker);
+  });
+
   test("sequential reclaims supersede: first holder acknowledge rejected, second succeeds", async () => {
     await store.enqueue(makeJob());
     const leased = await store.lease("dead-engine", 1, new Date(1_000));

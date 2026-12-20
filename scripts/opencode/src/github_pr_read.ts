@@ -314,3 +314,11 @@ export function validateLivePrDetailForRetry(
   }
   return { status: "ok" };
 }
+
+/**
+ * Ordinary failure for malformed detail on a due retry, worded once for
+ * every pre-model read site so the failure/reclaim path cannot drift.
+ */
+export function malformedGithubPrDetailError(owner: string, repo: string, prNumber: number, reason: string): Error {
+  return new Error(`github PR detail malformed for ${owner}/${repo}#${prNumber}: ${reason}`);
+}

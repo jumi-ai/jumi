@@ -16,7 +16,7 @@
  */
 
 import { classifyDuePullEligibility, type DuePullPolicy } from "./due_pull_eligibility.ts";
-import { githubPrReadWaitErrorFrom, validateLivePrDetailForRetry } from "./github_pr_read.ts";
+import { githubPrReadWaitErrorFrom, malformedGithubPrDetailError } from "./github_pr_read.ts";
 import {
   decideVisibilityWait,
   formatVisibilityExhaustedReason,
@@ -29,7 +29,7 @@ import {
   visibilityFailureFromError,
 } from "./github_visibility.ts";
 import { buildPiAttemptStamp, type PiAttemptRole, type PiAttemptStamp } from "./pi_attempt.ts";
-import { parseEffectiveInfraMarker } from "./pi_pool_hold.ts";
+import { dueGithubPrReadRetryValidation } from "./pi_pool_hold.ts";
 import { checkPiHandoff, type PiDataScope, type PiResolvedRoute } from "./pi_profiles.ts";
 import { type PiDeployment, piChainForJob, piEligibleRoutesForJob, piScopeForRepo } from "./pi_runtime.ts";
 import type { Pull, Repo } from "./ports.ts";
@@ -321,16 +321,12 @@ export async function prepareReviewPrVisibility(
       if (wait) throw wait;
       throw err;
     }
-    if (parseEffectiveInfraMarker(job.prevError)) {
-      // Due infra-retry lease: fresh detail must be present and well-formed
-      // before inference; closed/merged/moved detail keeps the caller's
-      // existing skip path, malformed detail fails ordinarily.
-      const validation = validateLivePrDetailForRetry(pr, job.headSha ?? "", job.prNumber);
-      if (validation.status === "malformed") {
-        throw new Error(
-          `github PR detail malformed for ${job.owner}/${job.repo}#${job.prNumber}: ${validation.reason}`
-        );
-      }
+    // Due infra-retry lease: fresh detail must be present and well-formed
+    // before inference; closed/merged/moved detail keeps the caller's
+    // existing skip path, malformed detail fails ordinarily.
+    const validation = dueGithubPrReadRetryValidation(job.prevError, pr, job.headSha ?? "", job.prNumber);
+    if (validation?.status === "malformed") {
+      throw malformedGithubPrDetailError(job.owner, job.repo, job.prNumber as number, validation.reason);
     }
     return { status: "continue", pr };
   }

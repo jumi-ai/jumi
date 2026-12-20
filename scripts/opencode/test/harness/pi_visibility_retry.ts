@@ -10,7 +10,7 @@ import {
   isGithubRateLimitWaitMarker,
 } from "../../src/github_rate_limit.ts";
 import { isVisibilityWaitMarker } from "../../src/github_visibility.ts";
-import { isInfraRetryMarker, parseInfraMarker } from "../../src/infra.ts";
+import { isGithubPrReadInfraMarker, isInfraRetryMarker, parseInfraMarker } from "../../src/infra.ts";
 import { runOneShotJob } from "../../src/job.ts";
 import { PI_GO_MODEL_ID, PI_GO_PROVIDER_ID } from "../../src/pi_opencode_go.ts";
 import type { PiProfileCatalog } from "../../src/pi_profiles.ts";
@@ -1835,6 +1835,47 @@ export async function followUpPrReadDueMovedHeadSkips(store: ReviewJobStore): Pr
   });
 }
 
+export async function followUpPrReadReclaimedMalformedThenMovedSkips(store: ReviewJobStore): Promise<void> {
+  await withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" }, async () => {
+    const baseNow = Date.now() + 60_000;
+    const ctx = await makeContext(store, { kind: "follow-up", baseNow, prError: prReadError(503) });
+    await withRunDirs(ctx, async (runCtx) => {
+      const first = await runJob(runCtx);
+      if (first.exitCode !== 0) throw new Error(`first exit ${first.exitCode}`);
+      assertPrReadWaiting(await store.get(runCtx.jobId), 2_000, baseNow, 1);
+      await advanceToDue(runCtx);
+      runCtx.state.prError = undefined;
+      // Malformed detail on the due lease fails ordinarily (no skip), then
+      // lease recovery reclaims the row charged one attempt.
+      runCtx.state.pr = openPr({ head: { ref: "feature", repo: { full_name: `${OWNER}/${REPO}` } } });
+      const malformed = await runJob(runCtx);
+      if (malformed.exitCode !== 0) throw new Error(`malformed exit ${malformed.exitCode}: ${malformed.reason}`);
+      const malformedRow = await store.get(runCtx.jobId);
+      if (malformedRow?.state === "skipped" || malformedRow?.state === "succeeded") {
+        throw new Error(`malformed detail settled as ${malformedRow?.state}: ${malformedRow?.error ?? ""}`);
+      }
+      if (sessionCount(runCtx) !== 0) throw new Error("inference ran on malformed due follow-up");
+      const reclaimed = await store.reclaimExpired(5, new Date(runCtx.now.ms + 1_000), 1_000, ["follow-up"] as never);
+      if (reclaimed.requeued.length !== 1) throw new Error("reclaim did not requeue the ordinary failure");
+      const after = await store.get(runCtx.jobId);
+      if (!isGithubPrReadInfraMarker(after?.error)) {
+        throw new Error(`reclaim dropped the pr-read marker: ${after?.error}`);
+      }
+      // A moved head after reclaim still takes the obsolete skip instead of
+      // checking out the live branch and running on the new head.
+      runCtx.state.pr = openPr({ head: { ...openPr().head, sha: "movedsha" } });
+      const moved = await runJob(runCtx);
+      if (moved.exitCode !== 0) throw new Error(`moved exit ${moved.exitCode}: ${moved.reason}`);
+      const row = await store.get(runCtx.jobId);
+      if (row?.state !== "skipped")
+        throw new Error(`expected skipped moved reclaimed row, got ${row?.state} ${row?.error ?? ""}`);
+      const reason = row?.resultReason ?? row?.error ?? "";
+      if (reason !== `PR head changed from ${HEAD} to movedsha`) throw new Error(`unexpected reason: ${reason}`);
+      if (sessionCount(runCtx) !== 0) throw new Error("inference ran on moved reclaimed row");
+    });
+  });
+}
+
 export async function reviewPrReadDueMissingHeadFailsOrdinarily(store: ReviewJobStore): Promise<void> {
   await withEnv({ JUMI_ALLOW_UNSANDBOXED_REVIEWS: "1" }, async () => {
     const baseNow = Date.now() + 60_000;
@@ -1859,9 +1900,29 @@ export async function reviewPrReadDueMissingHeadFailsOrdinarily(store: ReviewJob
       const reclaimed = await store.reclaimExpired(5, new Date(runCtx.now.ms + 1_000), 1_000, ["review"] as never);
       if (reclaimed.requeued.length !== 1) throw new Error("reclaim did not requeue the ordinary failure");
       const after = await store.get(runCtx.jobId);
-      if (after?.state !== "queued" || isInfraRetryMarker(after?.error)) {
-        throw new Error("reclaim kept the pr-read wait");
+      // The PR-read marker survives reclaim (jumi#1445 follow-up): the
+      // reclaimed row is still a PR-read retry, so its next lease repeats
+      // the fresh-detail check instead of skipping on malformed detail.
+      if (after?.state !== "queued" || !isGithubPrReadInfraMarker(after?.error)) {
+        throw new Error(`reclaim dropped the pr-read marker: ${after?.error}`);
       }
+      if (parseInfraMarker(after?.error)?.count !== 1) throw new Error(`reclaim reset the ladder: ${after?.error}`);
+      const rerun = await runJob(runCtx);
+      if (rerun.exitCode !== 0) throw new Error(`reclaimed exit ${rerun.exitCode}: ${rerun.reason}`);
+      const rerunRow = await store.get(runCtx.jobId);
+      if (rerunRow?.state === "skipped" || rerunRow?.state === "succeeded") {
+        throw new Error(`reclaimed malformed detail settled as ${rerunRow?.state}: ${rerunRow?.error ?? ""}`);
+      }
+      if (parseInfraMarker(rerunRow?.error)?.count !== 1) {
+        throw new Error(`reclaimed malformed detail advanced the ladder: ${rerunRow?.error}`);
+      }
+      if (sessionCount(runCtx) !== 0) throw new Error("inference ran on reclaimed missing head");
+      const reclaimedAgain = await store.reclaimExpired(5, new Date(runCtx.now.ms + 2_000), 1_000, ["review"] as never);
+      if (reclaimedAgain.requeued.length !== 1) throw new Error("second reclaim did not requeue");
+      runCtx.state.pr = openPr();
+      const recovered = await runJob(runCtx);
+      if (recovered.exitCode !== 0) throw new Error(`recovered exit ${recovered.exitCode}: ${recovered.reason}`);
+      if (sessionCount(runCtx) !== 1) throw new Error("valid detail after reclaim did not reach inference");
     });
   });
 }

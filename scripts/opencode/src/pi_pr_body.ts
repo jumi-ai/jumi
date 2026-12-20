@@ -8,7 +8,7 @@
 
 import { rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { githubPrReadWaitErrorFrom, validateLivePrDetailForRetry } from "./github_pr_read.ts";
+import { githubPrReadWaitErrorFrom } from "./github_pr_read.ts";
 import {
   buildPullRequestBody,
   buildRefreshedWorkerPrBody,
@@ -21,7 +21,7 @@ import {
   seedPullRequestDescription,
   wrapJumiPrBody,
 } from "./implement.ts";
-import { parseEffectiveInfraMarker } from "./pi_pool_hold.ts";
+import { dueGithubPrReadRetryValidation } from "./pi_pool_hold.ts";
 import { PiClosedPrSkip } from "./pi_pr_close.ts";
 import type { IssueApi, Pull } from "./ports.ts";
 import { isOwnerFileUnreadableError, loadRepoConventions } from "./repo_settings.ts";
@@ -102,19 +102,24 @@ export async function preparePiWorkerPrSeed(opts: {
       return { prSeed: undefined, closingKeyword: undefined, pr: undefined };
     }
     pr = live;
-    if (opts.pr === undefined && opts.prReadRetry?.eligible && parseEffectiveInfraMarker(opts.prReadRetry.prevError)) {
+    if (opts.pr === undefined && opts.prReadRetry?.eligible) {
       // Due infra-retry lease: the seed read must present well-formed
       // detail on the stored head. Malformed detail keeps the fail-open
       // undefined seed (the caller then fails ordinarily); confirmed
       // obsolete detail takes the existing skip signal.
-      const validation = validateLivePrDetailForRetry(live, opts.prReadRetry.headSha ?? "", opts.prNumber);
-      if (validation.status === "malformed") {
+      const validation = dueGithubPrReadRetryValidation(
+        opts.prReadRetry.prevError,
+        live,
+        opts.prReadRetry.headSha ?? "",
+        opts.prNumber
+      );
+      if (validation?.status === "malformed") {
         opts.log(
           `pi pr seed unavailable for ${opts.owner}/${opts.repo}#${opts.prNumber}: pull request detail malformed (${validation.reason})`
         );
         return { prSeed: undefined, closingKeyword: undefined, pr: undefined };
       }
-      if (validation.status === "obsolete") throw new PiClosedPrSkip(validation.reason);
+      if (validation?.status === "obsolete") throw new PiClosedPrSkip(validation.reason);
     }
     try {
       // Null/omitted bodies normalize to empty (GitHub) / empty input (Gitea).

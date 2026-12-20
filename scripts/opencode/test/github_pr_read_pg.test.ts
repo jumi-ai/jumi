@@ -4,6 +4,7 @@ import type { SqlClient } from "../src/sql_client.ts";
 import {
   followUpPrReadDueMovedHeadSkips,
   followUpPrReadExhaustsByTime,
+  followUpPrReadReclaimedMalformedThenMovedSkips,
   followUpPrReadSeed503DefersThenRecovers,
   githubPrReadLostAckReconcilesQueued,
   githubPrReadRefusedRequeueRecoversThroughLease,
@@ -87,6 +88,10 @@ describePg("github pi PR-read waits against real postgres", () => {
 
   test("due moved follow-up skips without inference", async () => {
     await followUpPrReadDueMovedHeadSkips(store);
+  });
+
+  test("reclaimed follow-up repeats fresh checks: malformed fails, moved skips", async () => {
+    await followUpPrReadReclaimedMalformedThenMovedSkips(store);
   });
 
   test("due missing head fails ordinarily without a wait", async () => {

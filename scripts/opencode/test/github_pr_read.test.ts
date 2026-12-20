@@ -39,6 +39,7 @@ import { git, startOrigin } from "./harness/git.ts";
 import {
   followUpPrReadDueMovedHeadSkips,
   followUpPrReadExhaustsByTime,
+  followUpPrReadReclaimedMalformedThenMovedSkips,
   followUpPrReadSeed503DefersThenRecovers,
   githubPrReadLostAckReconcilesQueued,
   githubPrReadRefusedRequeueRecoversThroughLease,
@@ -526,6 +527,9 @@ describe("github PR-read deferral against the ledger (memory)", () => {
   });
   test("due moved follow-up skips without inference", async () => {
     await followUpPrReadDueMovedHeadSkips(new MemoryReviewJobStore());
+  });
+  test("reclaimed follow-up repeats fresh checks: malformed fails, moved skips", async () => {
+    await followUpPrReadReclaimedMalformedThenMovedSkips(new MemoryReviewJobStore());
   });
   test("due missing head fails ordinarily without a wait", async () => {
     await reviewPrReadDueMissingHeadFailsOrdinarily(new MemoryReviewJobStore());

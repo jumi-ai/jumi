@@ -13,11 +13,11 @@ import { ensureEngineScratchIgnored } from "./engine_scratch.ts";
 import {
   githubPrReadWaitErrorFrom,
   isOrdinaryGithubFollowUpPrRead,
-  validateLivePrDetailForRetry,
+  malformedGithubPrDetailError,
 } from "./github_pr_read.ts";
 import type { PiWorkerJobOptions } from "./pi_jobs.ts";
 import { PI_PARENT_GIT_EXPECTED_ORIGIN_ENV } from "./pi_parent_git.ts";
-import { parseEffectiveInfraMarker } from "./pi_pool_hold.ts";
+import { dueGithubPrReadRetryValidation, isDueInfraRetryMarker } from "./pi_pool_hold.ts";
 import { fetchPrHeadWithCloseRecheck, PiClosedPrSkip, resolvePrHeadForPiCheckout } from "./pi_pr_close.ts";
 import type { IssueApi, Pull } from "./ports.ts";
 import { gitAuthResolverFor, gitConfigArgs, gitEnv, gitRemoteUrl, runGit, validateCloneUrl } from "./workspace.ts";
@@ -119,15 +119,13 @@ export async function preparePiWorkerCheckout(
     // reclaim instead of settling as a terminal closed-PR skip.
     // Confirmed obsolete detail still takes the PiClosedPrSkip path.
     const dueRetryValidatePr =
-      prReadEligible && parseEffectiveInfraMarker(opts.prevError)
+      prReadEligible && isDueInfraRetryMarker(opts.prevError)
         ? (pr: Pull) => {
-            const validation = validateLivePrDetailForRetry(pr, opts.headSha ?? "", prNumber);
-            if (validation.status === "malformed") {
-              throw new Error(
-                `github PR detail malformed for ${opts.owner}/${opts.repo}#${prNumber}: ${validation.reason}`
-              );
+            const validation = dueGithubPrReadRetryValidation(opts.prevError, pr, opts.headSha ?? "", prNumber);
+            if (validation?.status === "malformed") {
+              throw malformedGithubPrDetailError(opts.owner, opts.repo, prNumber, validation.reason);
             }
-            if (validation.status === "obsolete") throw new PiClosedPrSkip(validation.reason);
+            if (validation?.status === "obsolete") throw new PiClosedPrSkip(validation.reason);
           }
         : undefined;
     let resolved: Awaited<ReturnType<typeof resolvePrHeadForPiCheckout>>;
