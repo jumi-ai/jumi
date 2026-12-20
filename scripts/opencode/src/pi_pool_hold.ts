@@ -11,28 +11,104 @@
  * accounts. Pool IDs come only from the deployment profile catalog, never
  * from repository input or secret-derived values.
  *
- * The default hold is the legacy fixed six-hour credit cooldown, not a
- * provider reset. Recording another rejection during an active hold is
- * idempotent and never slides its deadline. Jobs never migrate the schema;
- * the router's additive `migrate()` creates the table.
+ * The default schedule (jumi#1413) is six hours for the first confirmed
+ * rejection, twelve hours after one confirmed failed recovery, then
+ * twenty-four hours after each subsequent confirmed failed recovery (cap),
+ * each measured from that rejection. These are policy defaults in code,
+ * not provider resets and not repository knobs. Recording another rejection
+ * during an active hold is idempotent and never slides its deadline.
+ * After expiry the first ordinary eligible job atomically claims the
+ * recovery attempt for its pool; the claim carries a distinct fencing
+ * token plus the pool generation it was taken from, so a displaced
+ * claimant or a request started in an earlier pool generation cannot clear,
+ * extend, or advance the current hold. Jobs never migrate the schema; the
+ * router's additive `migrate()` creates and extends the table.
+ *
+ * Rollout compatibility: `held_until` stays NOT NULL and meaningful to
+ * pre-#1413 job pods that can run for hours after a rollout. A cleared
+ * pool keeps its expired `held_until` in the past and sets
+ * `hold_cleared_at` (a later old-image writer that moves
+ * `held_until` past that instant supersedes the clear), and a live
+ * recovery claim mirrors its deadline into `held_until` while the expired
+ * deadline is kept in `pre_recovery_held_until` and restored on release,
+ * so old readers skip a claimed pool and old writers refresh a real hold
+ * after a clear instead of writing into a NULL.
  */
 
 import { EngineFailedError } from "./engine.ts";
 import { payloadGenerationOf } from "./followup_wake_causes.ts";
 import { RUNNER_CREDIT_COOLDOWN_DEFAULT_MS } from "./runner_cooldown.ts";
-import { type SqlClient, wrapSqlError } from "./sql_client.ts";
 
 export const PI_POOL_HOLDS_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS pi_pool_holds (
   pool_id TEXT PRIMARY KEY,
   held_until TIMESTAMPTZ NOT NULL,
   first_rejected_at TIMESTAMPTZ NOT NULL,
+  failed_recoveries INTEGER NOT NULL DEFAULT 0,
+  generation BIGINT NOT NULL DEFAULT 0,
+  recovery_claim_id TEXT,
+  recovery_claim_until TIMESTAMPTZ,
+  recovery_claimed_at TIMESTAMPTZ,
+  recovery_claim_owner TEXT,
+  hold_cleared_at TIMESTAMPTZ,
+  pre_recovery_held_until TIMESTAMPTZ,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+ALTER TABLE pi_pool_holds ADD COLUMN IF NOT EXISTS failed_recoveries INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE pi_pool_holds ADD COLUMN IF NOT EXISTS generation BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE pi_pool_holds ADD COLUMN IF NOT EXISTS recovery_claim_id TEXT;
+ALTER TABLE pi_pool_holds ADD COLUMN IF NOT EXISTS recovery_claim_until TIMESTAMPTZ;
+ALTER TABLE pi_pool_holds ADD COLUMN IF NOT EXISTS recovery_claimed_at TIMESTAMPTZ;
+ALTER TABLE pi_pool_holds ADD COLUMN IF NOT EXISTS recovery_claim_owner TEXT;
+ALTER TABLE pi_pool_holds ADD COLUMN IF NOT EXISTS hold_cleared_at TIMESTAMPTZ;
+ALTER TABLE pi_pool_holds ADD COLUMN IF NOT EXISTS pre_recovery_held_until TIMESTAMPTZ;
+UPDATE pi_pool_holds
+SET held_until = COALESCE(first_rejected_at, updated_at, NOW()),
+    hold_cleared_at = COALESCE(hold_cleared_at, updated_at, NOW())
+WHERE held_until IS NULL;
+UPDATE pi_pool_holds SET pre_recovery_held_until = held_until
+WHERE pre_recovery_held_until IS NULL AND recovery_claim_id IS NOT NULL;
+ALTER TABLE pi_pool_holds ALTER COLUMN held_until SET NOT NULL;
 `;
 
-/** Legacy fixed credit cooldown default, reused as the pool hold duration. */
+/** One `pi_pool_holds` column list: the Postgres store's select list and the ledger schema check both derive from it. */
+export const PI_POOL_HOLD_COLUMNS = [
+  "pool_id",
+  "held_until",
+  "first_rejected_at",
+  "failed_recoveries",
+  "generation",
+  "recovery_claim_id",
+  "recovery_claim_until",
+  "recovery_claimed_at",
+  "recovery_claim_owner",
+  "hold_cleared_at",
+  "pre_recovery_held_until",
+  "updated_at",
+] as const;
+
+/** Legacy fixed credit cooldown default, reused as the initial pool hold duration. */
 export const PI_CREDIT_POOL_HOLD_DEFAULT_MS = RUNNER_CREDIT_COOLDOWN_DEFAULT_MS;
+
+/** Cap for later failed recoveries: twenty-four hours from the failed recovery. */
+const PI_CREDIT_RECOVERY_HOLD_CAP_MS = 4 * PI_CREDIT_POOL_HOLD_DEFAULT_MS;
+
+/**
+ * One schedule in code (jumi#1413): six hours before any failed recovery,
+ * twelve after the first confirmed failed recovery, then the twenty-four
+ * hour cap after each subsequent one. Not a provider reset.
+ */
+export function piCreditHoldMsForFailedRecoveries(failedRecoveries: number): number {
+  const n = Number.isFinite(failedRecoveries) ? Math.max(0, Math.trunc(failedRecoveries)) : 0;
+  return Math.min(PI_CREDIT_POOL_HOLD_DEFAULT_MS * 2 ** n, PI_CREDIT_RECOVERY_HOLD_CAP_MS);
+}
+
+/**
+ * Default recovery reservation window when a job runtime does not pass its
+ * job lease duration. The claimant's heartbeat extends it while its job
+ * lease lives, so this bounds only a claimant that vanishes silently.
+ */
+export const PI_CREDIT_RECOVERY_CLAIM_DEFAULT_MS = 30 * 60 * 1000;
 
 export const PI_CREDIT_DEFER_PREFIX = "credit-defer:";
 export const PI_CREDIT_HANDOFF_RETRY_PREFIX = "credit-handoff-retry:";
@@ -43,27 +119,86 @@ export interface PiPoolHoldRecord {
   pool: string;
   untilMs: number;
   firstRejectedAtMs: number;
+  /** Consecutive confirmed failed recoveries (0 before the first one). */
+  failedRecoveries: number;
+  /** Fencing generation; advances on every hold create/clear/advance. */
+  generation: number;
+  recoveryClaimId?: string;
+  recoveryClaimUntilMs?: number;
+}
+
+/** Full durable pool state, including an expired hold awaiting recovery. */
+export interface PiPoolHoldState {
+  pool: string;
+  /**
+   * Authoritative active or expired hold deadline; null when the pool was
+   * confirmed recovered (`cleared`). While a recovery claim is live this
+   * stays the expired deadline the claim was taken from; the Postgres
+   * `held_until` column instead mirrors the claim deadline for old-image
+   * readers (see the schema note above).
+   */
+  heldUntilMs: number | null;
+  /** True only for a confirmed-recovered pool with no hold in force. */
+  cleared?: boolean;
+  firstRejectedAtMs: number;
+  failedRecoveries: number;
+  generation: number;
+  recoveryClaimId?: string;
+  recoveryClaimUntilMs?: number;
+  recoveryClaimedAtMs?: number;
+  recoveryClaimOwner?: string;
 }
 
 export interface PiPoolHoldStore {
-  /** Record one confirmed rejection. Idempotent while active; never slides the deadline. */
-  recordHold(pool: string, nowMs: number, holdMs?: number): Promise<PiPoolHoldRecord>;
+  /**
+   * Record the first rejection of an ordinary attempt, fenced on the pool
+   * generation captured when that attempt reached the route. Returns the
+   * existing active hold when one already covers the pool; undefined when
+   * the captured generation is stale or recovery is already pending, so a
+   * rejection from a request started before an outage (or before a
+   * confirmed recovery) cannot reopen or advance the pool.
+   */
+  recordInitialHold(pool: string, nowMs: number, expectedGeneration?: number): Promise<PiPoolHoldRecord | undefined>;
   /** Active hold for one pool (filtered when `nowMs` is given), or undefined when absent. */
   getHold(pool: string, nowMs?: number): Promise<PiPoolHoldRecord | undefined>;
+  /** Full pool state regardless of expiry, or undefined when the pool was never held. */
+  getPoolState(pool: string): Promise<PiPoolHoldState | undefined>;
+  /**
+   * Atomically claim the single recovery attempt for an expired hold.
+   * Succeeds only when no live claim exists; an expired claim may be taken
+   * over by a fresh claimant with a new token.
+   */
+  claimRecovery(
+    pool: string,
+    input: { token: string; nowMs: number; untilMs: number; owner?: string }
+  ): Promise<{ claimed: boolean; state?: PiPoolHoldState }>;
+  /** Extend a live claim. False for a displaced or already-expired claimant. */
+  heartbeatRecovery(pool: string, token: string, nowMs: number, untilMs: number): Promise<boolean>;
+  /** Release a claim without clearing or advancing the streak (ambiguous outcome). */
+  releaseRecovery(pool: string, token: string): Promise<boolean>;
+  /** Clear the streak for the live claimant only; displaced results are ignored. */
+  settleRecoverySuccess(
+    pool: string,
+    token: string,
+    expectedGeneration: number,
+    nowMs: number
+  ): Promise<PiPoolHoldState | undefined>;
+  /** Advance the streak and hold again for the live claimant only. */
+  settleRecoveryFailure(
+    pool: string,
+    token: string,
+    expectedGeneration: number,
+    nowMs: number
+  ): Promise<PiPoolHoldRecord | undefined>;
 }
 
-function normalizePool(pool: string): string {
+export function normalizePool(pool: string): string {
   const trimmed = String(pool ?? "").trim();
   if (!trimmed) throw new Error("pi pool hold requires a non-empty funding pool");
   return trimmed;
 }
 
-function normalizeHoldMs(holdMs: number | undefined): number {
-  if (typeof holdMs === "number" && Number.isFinite(holdMs) && holdMs > 0) return Math.trunc(holdMs);
-  return PI_CREDIT_POOL_HOLD_DEFAULT_MS;
-}
-
-function toMs(value: unknown): number {
+export function toMs(value: unknown): number {
   if (value instanceof Date) return value.getTime();
   if (typeof value === "number" && Number.isFinite(value)) return value;
   if (typeof value === "string" && value.trim() !== "") {
@@ -74,117 +209,12 @@ function toMs(value: unknown): number {
   return Number.isFinite(n) ? n : 0;
 }
 
-export class MemoryPiPoolHoldStore implements PiPoolHoldStore {
-  private readonly holds = new Map<string, PiPoolHoldRecord>();
-  private chain = Promise.resolve();
-
-  private locked<T>(fn: () => T | Promise<T>): Promise<T> {
-    const run = this.chain.then(fn, fn);
-    this.chain = run.then(
-      () => undefined,
-      () => undefined
-    );
-    return run;
-  }
-
-  recordHold(pool: string, nowMs: number, holdMs?: number): Promise<PiPoolHoldRecord> {
-    const key = normalizePool(pool);
-    return this.locked(() => {
-      const existing = this.holds.get(key);
-      if (existing && existing.untilMs > nowMs) return { ...existing };
-      const next: PiPoolHoldRecord = {
-        pool: key,
-        untilMs: nowMs + normalizeHoldMs(holdMs),
-        firstRejectedAtMs: nowMs,
-      };
-      this.holds.set(key, next);
-      return { ...next };
-    });
-  }
-
-  async getHold(pool: string, nowMs?: number): Promise<PiPoolHoldRecord | undefined> {
-    const existing = this.holds.get(normalizePool(pool));
-    if (!existing) return undefined;
-    if (nowMs !== undefined && existing.untilMs <= nowMs) return undefined;
-    return { ...existing };
-  }
-}
-
-function asRows<T>(result: unknown): T[] {
-  return Array.isArray(result) ? (result as T[]) : [];
-}
-
-export class PgPiPoolHoldStore implements PiPoolHoldStore {
-  constructor(private readonly sql: SqlClient) {}
-
-  async recordHold(pool: string, nowMs: number, holdMs?: number): Promise<PiPoolHoldRecord> {
-    const key = normalizePool(pool);
-    const nowIso = new Date(nowMs).toISOString();
-    const untilIso = new Date(nowMs + normalizeHoldMs(holdMs)).toISOString();
-    try {
-      const rows = asRows<{ pool_id: unknown; held_until: unknown; first_rejected_at: unknown }>(
-        await this.sql.unsafe(
-          `INSERT INTO pi_pool_holds (pool_id, held_until, first_rejected_at, updated_at)
-           VALUES ($1, $2::timestamptz, $3::timestamptz, $3::timestamptz)
-           ON CONFLICT (pool_id) DO UPDATE
-           SET held_until = CASE
-                 WHEN pi_pool_holds.held_until <= $3::timestamptz THEN EXCLUDED.held_until
-                 ELSE pi_pool_holds.held_until
-               END,
-               first_rejected_at = CASE
-                 WHEN pi_pool_holds.held_until <= $3::timestamptz THEN EXCLUDED.first_rejected_at
-                 ELSE pi_pool_holds.first_rejected_at
-               END,
-               updated_at = CASE
-                 WHEN pi_pool_holds.held_until <= $3::timestamptz THEN EXCLUDED.updated_at
-                 ELSE pi_pool_holds.updated_at
-               END
-           RETURNING pool_id, held_until, first_rejected_at`,
-          [key, untilIso, nowIso]
-        )
-      );
-      const row = rows[0];
-      if (!row) throw new Error("pi pool hold write returned no row");
-      return {
-        pool: String(row.pool_id),
-        untilMs: toMs(row.held_until),
-        firstRejectedAtMs: toMs(row.first_rejected_at),
-      };
-    } catch (err) {
-      wrapSqlError(err);
-    }
-  }
-
-  async getHold(pool: string, nowMs?: number): Promise<PiPoolHoldRecord | undefined> {
-    const key = normalizePool(pool);
-    try {
-      const rows =
-        nowMs === undefined
-          ? asRows<{ pool_id: unknown; held_until: unknown; first_rejected_at: unknown }>(
-              await this.sql.unsafe(
-                `SELECT pool_id, held_until, first_rejected_at FROM pi_pool_holds WHERE pool_id = $1`,
-                [key]
-              )
-            )
-          : asRows<{ pool_id: unknown; held_until: unknown; first_rejected_at: unknown }>(
-              await this.sql.unsafe(
-                `SELECT pool_id, held_until, first_rejected_at FROM pi_pool_holds
-                 WHERE pool_id = $1 AND held_until > $2::timestamptz`,
-                [key, new Date(nowMs).toISOString()]
-              )
-            );
-      const row = rows[0];
-      if (!row) return undefined;
-      return {
-        pool: String(row.pool_id),
-        untilMs: toMs(row.held_until),
-        firstRejectedAtMs: toMs(row.first_rejected_at),
-      };
-    } catch (err) {
-      wrapSqlError(err);
-    }
-  }
-}
+export {
+  MemoryPiPoolHoldStore,
+  PgPiPoolHoldStore,
+  piPoolHoldRecordFromState,
+  piPoolUnavailableUntil,
+} from "./pi_pool_hold_store.ts";
 
 // --- Markers and errors ---
 

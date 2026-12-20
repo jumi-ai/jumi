@@ -1243,6 +1243,7 @@ export async function processWorkerTick(
                   poolHolds: store.piPoolHolds,
                   ledger: store,
                   fence: { jobId: row.id, leasedBy, generation: payloadGenerationOf(row.payload) },
+                  leaseMs: effectiveLease,
                 },
                 skipLatches: shared.skipLatches,
                 ...(extras.piSeams ? { seams: piSeamsWithClock(extras.piSeams, extras.now) } : {}),

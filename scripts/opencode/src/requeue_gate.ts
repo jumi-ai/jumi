@@ -14,11 +14,17 @@ export interface RequeueForgeSnapshot {
   state?: string;
   merged?: boolean;
   canonicalFullName?: string;
+  /** Live PR head when the forge reported one; absent means unchecked. */
+  headSha?: string;
 }
 
 /** Minimal forge surface for the requeue gate; both forges satisfy it. */
 export interface RequeueGateForge {
-  getPR(owner: string, repo: string, index: number): Promise<{ state: string; merged: boolean }>;
+  getPR(
+    owner: string,
+    repo: string,
+    index: number
+  ): Promise<{ state: string; merged: boolean; head?: { sha?: unknown } | null }>;
   getRepo?(owner: string, repo: string): Promise<{ default_branch?: string; full_name?: string }>;
 }
 
@@ -78,7 +84,7 @@ export async function fetchRequeueForgeSnapshot(
   actor: string
 ): Promise<RequeueForgeSnapshot | undefined | "unavailable"> {
   if (!forgeApi) return undefined;
-  let pr: { state: string; merged: boolean };
+  let pr: { state: string; merged: boolean; head?: { sha?: unknown } | null };
   try {
     pr = await forgeApi.getPR(parsed.owner, parsed.repo, parsed.number);
   } catch (err) {
@@ -88,16 +94,18 @@ export async function fetchRequeueForgeSnapshot(
     );
     return "unavailable";
   }
-  if (pr.merged || pr.state !== "open") return { state: pr.state, merged: pr.merged };
-  if (!forgeApi.getRepo) return { state: pr.state, merged: pr.merged };
+  const headSha = typeof pr.head?.sha === "string" && pr.head.sha.trim() !== "" ? pr.head.sha.trim() : undefined;
+  const base = { state: pr.state, merged: pr.merged, ...(headSha ? { headSha } : {}) };
+  if (pr.merged || pr.state !== "open") return base;
+  if (!forgeApi.getRepo) return base;
   try {
     const repo = await forgeApi.getRepo(parsed.owner, parsed.repo);
     const fullName = typeof repo?.full_name === "string" ? repo.full_name.trim() : "";
-    if (fullName) return { state: pr.state, merged: pr.merged, canonicalFullName: fullName };
+    if (fullName) return { ...base, canonicalFullName: fullName };
   } catch (err) {
     logger(
       `kick repo lookup failed actor=${actor} ${parsed.owner}/${parsed.repo}#${parsed.number}: ${errorMessage(err)}`
     );
   }
-  return { state: pr.state, merged: pr.merged };
+  return base;
 }
