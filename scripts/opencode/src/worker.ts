@@ -80,10 +80,15 @@ import { describeTriedRunnersSuffix } from "./sticky_failure.ts";
 import type { HoldStatusPort } from "./suggestion_hold.ts";
 import type { IssueJob } from "./types.ts";
 import { errorMessage } from "./util/error.ts";
+import { createOwnedWorkerCancelSettler, type OwnedWorkerCancelSettler } from "./worker_cancel_settle.ts";
 import type { WorkerConfig } from "./worker_config.ts";
 import { createDispatchFence } from "./worker_dispatch_fence.ts";
 import { publishWorkerFailureRow } from "./worker_failure_publish.ts";
-import { runWorkerCancelCleanup, settleWorkerGenericFailure, settleWorkerInfraFailure } from "./worker_infra_settle.ts";
+import {
+  finishCancelledWorkerCleanup,
+  settleWorkerGenericFailure,
+  settleWorkerInfraFailure,
+} from "./worker_infra_settle.ts";
 import { decodeWorkerJobIntent, settleInvalidWorkerJobIntent } from "./worker_intent.ts";
 import {
   fencedSkipLatchesForWorkerJob,
@@ -776,6 +781,17 @@ export async function processWorkerTick(
   // and the dispatch catch below, so a visibility-deferred row keeps its
   // wait marker and budgets when the owner read is rate-limited before
   // dispatch instead of restarting an ordinary rate-limit wait.
+  // One settler per tick: it remembers whether this tick attempted a
+  // fenced terminal write, which is the only proof that authorizes the
+  // issue-keyed cancel cleanup (jumi#1441).
+  const cancelSettler: OwnedWorkerCancelSettler = createOwnedWorkerCancelSettler({
+    store,
+    api,
+    config,
+    row,
+    leasedBy,
+    logger,
+  });
   const handleWorkerVisibilityTickError = (err: unknown): Promise<boolean> =>
     handlePiVisibilityTickError(
       {
@@ -785,23 +801,28 @@ export async function processWorkerTick(
         nowMs: () => extras.now?.() ?? extras.piSeams?.nowMs?.() ?? Date.now(),
         role: "worker",
         logger,
-        onCancel: async () => {
-          const cancelled = await settleObservedCancel(row.owner, row.repo, row.issueNumber ?? 0, row.jobKey);
-          if (cancelled) await abandonWorkerProvenance(store, row.id, "job cancelled");
-          return cancelled;
-        },
+        // The preflight owner-list catch reaches this before the tick's
+        // heartbeat/abort/`settleObservedCancel` state exists, so the tick
+        // settles through the reread-fenced settler instead: only a proven
+        // owned settlement runs the worker cleanup (jumi#1441).
+        onCancel: () => cancelSettler.settle(),
         onRecovery: () => rependWorkerProvenance(store, row.id),
         onExhausted: async (reason) => {
           try {
             await store.saveResult(row.id, leasedBy, { kind: "error", error: reason, harnessMode: "pi" });
+            cancelSettler.noteTerminalWriteAttempt();
             const published = await store.markPublished(row.id, leasedBy, { state: "skipped", reason });
             if (published.cancelled) {
               // A cancel that landed between the tick's cancel poll and this
               // write settled the row cancelled atomically: it still owes the
               // worker cancel cleanup and must not record a sit or completion.
-              await runWorkerCancelCleanup({ api, store, config, row, logger });
-              logger(`${row.jobKey} cancelled`);
-              await abandonWorkerProvenance(store, row.id, "job cancelled");
+              // A lost-ack throw from `markPublished` instead reaches the
+              // tick recovery, whose settler call is gated on the attempted
+              // write noted above and reruns this cleanup exactly once. A
+              // proven fence refusal clears that noted attempt instead:
+              // this worker committed nothing, so a later cancelled reread
+              // must not attribute another actor's settlement to it.
+              await cancelSettler.cleanupAfterProvenCancel();
               return true;
             }
             await rememberSitBestEffort(store.sits, row.owner, row.repo, row.issueNumber ?? 0, reason, logger);
@@ -810,6 +831,12 @@ export async function processWorkerTick(
             await abandonWorkerProvenance(store, row.id, "github rate-limit exhausted without push");
             return true;
           } catch (exhaustErr) {
+            // The settler owns the post-attempt proof reset: a proven
+            // fence refusal clears the noted attempt, and an unknown
+            // outcome rereads against the same-work cancelled predicate
+            // (a failed reread there keeps the attempt for the tick
+            // recovery's gated settler call).
+            await cancelSettler.noteTerminalWriteFailure(exhaustErr);
             logger(`worker visibility exhaust failed ${row.jobKey}: ${errorMessage(exhaustErr)}`);
             return false;
           }
@@ -1002,8 +1029,7 @@ export async function processWorkerTick(
       return true;
     }
     if (!row) return true;
-    await runWorkerCancelCleanup({ api, store, config, row: { ...row, owner, repo, issueNumber }, logger });
-    logger(`${jobKey} cancelled`);
+    await finishCancelledWorkerCleanup({ api, store, config, row: { ...row, owner, repo, issueNumber }, logger });
     return true;
   }
 
@@ -1502,7 +1528,7 @@ export async function processWorkerTick(
       });
     }
     if (published.cancelled) {
-      await runWorkerCancelCleanup({ api, store, config, row, logger });
+      await finishCancelledWorkerCleanup({ api, store, config, row, logger });
       if (
         (job as { strictRefresh?: boolean; mergeOnly?: boolean }).strictRefresh === true &&
         (job as { mergeOnly?: boolean }).mergeOnly === true &&
@@ -1541,7 +1567,6 @@ export async function processWorkerTick(
           // Best-effort.
         }
       }
-      logger(`${issueJobKey(job)} cancelled`);
       return "processed";
     }
     recordJobCompleted(row.kind, state);
